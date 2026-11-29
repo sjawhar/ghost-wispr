@@ -176,6 +176,12 @@ func newCallState(ctx context.Context, cfg *callLinkConfig) *callState {
 	switch {
 	case err == nil:
 		s.versions = versions
+		// The call pool's bridge named no version this Pi accepts at its
+		// last link: the link stays version_mismatch, as before the
+		// restart, until a link that shares one, so the page keeps its line.
+		if _, common := call.Choose(call.Accepted, versions); !common {
+			s.link = call.LinkVersionMismatch
+		}
 	case !errors.Is(err, os.ErrNotExist):
 		s.log.Warn("the call pool's last link versions are unreadable; /api/status gives none until its bridge links again", "path", s.path, "error", err)
 	}

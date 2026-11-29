@@ -107,6 +107,43 @@ func TestThePiKeepsTheBridgesLastVersions(t *testing.T) {
 	}
 }
 
+// TestAVersionMismatchShowsAfterARestart fails if a Pi that restarts after
+// the call pool's bridge named no link version it accepts says its link is
+// down rather than version_mismatch, with both lists, until that bridge dials
+// again, up to 60 s later: the page's line "Calls wait for an update" reads
+// link version_mismatch, and would be gone meanwhile. The controls: a
+// restart after a link that shared a version says down, and a link that
+// shares one after the restart says up.
+func TestAVersionMismatchShowsAfterARestart(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		versions []int
+		link     string
+	}{
+		{"after a version mismatch", []int{2}, call.LinkVersionMismatch},
+		{"control: after a link that shared a version", []int{1, 2}, call.LinkDown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			first := newLinkRigWith(t, linkRigOptions{dir: dir})
+			b, _ := first.dial(linkCallAccount)
+			b.hello(tc.versions, "")
+			first.waitFor("the call pool's versions", func() bool { return equalInts(first.link.State().LinkVersions, tc.versions) })
+			first.link.state.waitKept()
+			first.stopApp()
+			r := newLinkRigWith(t, linkRigOptions{dir: dir})
+			got := r.statusCall()
+			bridge, _ := statusInts(got["link_versions"])
+			pi, _ := statusInts(got["pi_link_versions"])
+			if got["link"] != tc.link || !equalInts(bridge, tc.versions) || !equalInts(pi, []int{1}) {
+				t.Errorf("at the start after the restart GET /api/status's call = %v, want link %s, link_versions %v and pi_link_versions [1]", got, tc.link, tc.versions)
+			}
+			r.linkUp(linkCallAccount, []int{1}, "")
+			r.waitLink(call.LinkUp)
+		})
+	}
+}
+
 // readFile is path's content, or "" when it cannot be read.
 func readFile(path string) string {
 	data, err := os.ReadFile(path)
