@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -86,6 +87,32 @@ func TestThePiConfigCarriesATable(t *testing.T) {
 	}
 	if api == 0 {
 		t.Error("no account row on api: the developer boxes' identities are not admitted")
+	}
+}
+
+// TestTheCallPoolHasTheCallPreference fails if the office Pi's release config
+// gives call_preference to another call row than the call pool's: the
+// preferred account takes /call from the other, and the callfault build
+// (callfaultAuth) keeps only the call row without the preference. With the
+// flag on the test pool's row, a test bridge would take /call from a real
+// meeting, and the callfault build would admit the call pool's bridge.
+func TestTheCallPoolHasTheCallPreference(t *testing.T) {
+	var preferred, other []string
+	for _, row := range loadPiConfig(t).Auth.Rows {
+		if row.Kind != config.PrincipalAccount || row.Routes != config.RoutesCall {
+			continue
+		}
+		if row.CallPreference {
+			preferred = append(preferred, row.Email)
+		} else {
+			other = append(other, row.Email)
+		}
+	}
+	if len(preferred) != 1 || !strings.HasPrefix(preferred[0], "ghost-wispr-call@") {
+		t.Errorf("the call rows with call_preference = %q, want the call pool's alone (ghost-wispr-call@...)", preferred)
+	}
+	if len(other) != 1 || !strings.HasPrefix(other[0], "ghost-wispr-call-test@") {
+		t.Errorf("the call rows without call_preference = %q, want the test pool's alone (ghost-wispr-call-test@...)", other)
 	}
 }
 
