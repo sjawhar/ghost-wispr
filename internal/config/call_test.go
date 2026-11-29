@@ -1,10 +1,14 @@
 package config
 
 import (
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/sjawhar/ghost-wispr/internal/call"
 )
 
 // chars is n characters of two bytes each: a limit counted in bytes refuses
@@ -141,6 +145,62 @@ func TestASetOfCallTextsWithOneMissingIsWithheld(t *testing.T) {
 	// Hello), so a unit with no call block still gives one.
 	if cfg.Call.JitterTargetMS != 80 {
 		t.Fatalf("with no call block, the jitter target = %d, want 80", cfg.Call.JitterTargetMS)
+	}
+}
+
+// TestAJitterTargetOutsideItsBoundsIsRefused fails if call.jitter_target_ms
+// under 40 or over 260 is taken, or is refused with no warning that names it
+// and its value: under 40 ms is below the Wi-Fi's budget of the one-way delay
+// change (spec "Limits"), and over 260 ms the call input's 300 ms buffer
+// cannot hold the target, the frame its playback starts on and a frame of
+// margin, so the call would play at another target than the one the bridge
+// is given. The target then falls back to 80 ms, and the texts stay. 40 and
+// 260 pass with no warning; 260 is the most the call input's buffer takes as
+// it is.
+func TestAJitterTargetOutsideItsBoundsIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		setting, want int
+		warns         bool
+	}{
+		{40, 40, false},
+		{120, 120, false},
+		{260, 260, false},
+		{39, 80, true},
+		{261, 80, true},
+		{0, 80, true},
+		{-20, 80, true},
+	} {
+		c := atTheLimit()
+		c.JitterTargetMS = tc.setting
+		cfg, warnings := loadCall(t, &c)
+		var named []string
+		for _, w := range warnings {
+			if strings.Contains(w, "call.jitter_target_ms") {
+				named = append(named, w)
+			}
+		}
+		switch {
+		case tc.warns && (len(named) != 1 || !strings.Contains(named[0], " "+strconv.Itoa(tc.setting)+" ")):
+			t.Errorf("jitter_target_ms %d: warnings naming it = %q, want one that names it and its value", tc.setting, named)
+		case !tc.warns && len(named) > 0:
+			t.Errorf("jitter_target_ms %d: warned %q, want no warning", tc.setting, named)
+		}
+		if cfg.Call.JitterTargetMS != tc.want {
+			t.Errorf("jitter_target_ms %d: the target = %d, want %d", tc.setting, cfg.Call.JitterTargetMS, tc.want)
+		}
+		if !cfg.Call.HasTexts() {
+			t.Errorf("jitter_target_ms %d: the call texts were withheld; a target fault leaves them", tc.setting)
+		}
+	}
+	// The bound is the call input's: its jitter buffer plays at 260 ms as it
+	// is, and at no more.
+	for _, tc := range []struct{ target, plays time.Duration }{
+		{260 * time.Millisecond, 260 * time.Millisecond},
+		{261 * time.Millisecond, 260 * time.Millisecond},
+	} {
+		if got := call.NewJitterBuffer(24000, call.FrameSamples(call.StreamCallMix), tc.target).Target(); got != tc.plays {
+			t.Errorf("the call mix's jitter buffer at a target of %v plays at %v, want %v", tc.target, got, tc.plays)
+		}
 	}
 }
 

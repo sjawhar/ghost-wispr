@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/sjawhar/ghost-wispr/internal/call"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
 
 	"gopkg.in/yaml.v3"
@@ -219,6 +220,33 @@ func (c *Call) HasTexts() bool {
 	return true
 }
 
+// The jitter target's bounds, in milliseconds (spec "Limits"). The least is
+// 40 ms, the Wi-Fi's budget of the one-way delay change. The most is what
+// the call input's jitter buffer (call.JitterLimit, 300 ms) holds with the
+// 20 ms frame its playback starts on and one frame more of margin: 260 ms,
+// the most call.NewJitterBuffer takes as it is.
+const (
+	MinJitterTargetMS = 40
+	MaxJitterTargetMS = int((call.JitterLimit - 2*callFrame) / time.Millisecond)
+)
+
+// callFrame is one frame of the call link, 20 ms (C2).
+const callFrame = 20 * time.Millisecond
+
+// defaultJitterTargetMS is the target until check c-link measures the link.
+const defaultJitterTargetMS = int(call.DefaultJitterTarget / time.Millisecond)
+
+// JitterTarget is the call's jitter target, the one the call input plays at
+// and the unit gives the bridge: call.jitter_target_ms, or the default
+// target when the setting is outside its bounds, as Load leaves it with a
+// warning (validateJitterTarget).
+func (c *Call) JitterTarget() time.Duration {
+	if c.JitterTargetMS < MinJitterTargetMS || c.JitterTargetMS > MaxJitterTargetMS {
+		return call.DefaultJitterTarget
+	}
+	return time.Duration(c.JitterTargetMS) * time.Millisecond
+}
+
 // callText is one call text and its setting.
 type callText struct{ key, value string }
 
@@ -351,7 +379,7 @@ func defaults() Config {
 		},
 		// The bridge refuses a first message with no jitter target, and
 		// 80 ms is the target before the link is measured.
-		Call: Call{JitterTargetMS: 80},
+		Call: Call{JitterTargetMS: defaultJitterTargetMS},
 	}
 }
 
@@ -894,6 +922,7 @@ func validate(cfg *Config) []string {
 	warnings = append(warnings, validateVoice(cfg)...)
 	warnings = append(warnings, validateAuth(&cfg.Auth)...)
 	warnings = append(warnings, validateCall(&cfg.Call)...)
+	warnings = append(warnings, validateJitterTarget(&cfg.Call)...)
 	return warnings
 }
 
@@ -967,6 +996,21 @@ func validateCall(c *Call) []string {
 	}
 	c.BotName, c.Notices = "", Notices{}
 	return []string{fmt.Sprintf("The call texts are withheld, so no bot joins a call, until each notice is at most %d characters, the most Meet takes in one chat message: %s.", noticeLimit, strings.Join(over, "; "))}
+}
+
+// validateJitterTarget refuses a jitter target outside its bounds with a
+// warning, and keeps the default target: under the floor the Wi-Fi's share
+// of the delay change would make more frames late than the target allows,
+// and over the top the call input's buffer could not hold the target, so it
+// would play at another one than the unit gives the bridge.
+func validateJitterTarget(c *Call) []string {
+	ms := c.JitterTargetMS
+	if ms >= MinJitterTargetMS && ms <= MaxJitterTargetMS {
+		return nil
+	}
+	c.JitterTargetMS = defaultJitterTargetMS
+	return []string{fmt.Sprintf("Invalid call.jitter_target_ms %d — it must be %d to %d: at least the Wi-Fi's budget of the call's delay change, and at most what the call's %d ms jitter buffer holds with a frame of margin; using %d.",
+		ms, MinJitterTargetMS, MaxJitterTargetMS, call.JitterLimit/time.Millisecond, defaultJitterTargetMS)}
 }
 
 // validateVoice warns about a voice that cannot speak as configured.

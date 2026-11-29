@@ -173,7 +173,8 @@ concierge:
   envoy_url: http://envoy-hub.tail12ec1c.ts.net:9020
 # What the Pi gives the call bridge in its first message: the bot's name, the notices the bot posts
 # in the meeting's chat (each at most 500 characters, a paused notice with the resume hint or
-# office_only after it too), and the jitter buffer's target, which both sides use.
+# office_only after it too), and the jitter buffer's target, which both sides use: 40 to 260 ms, or
+# the unit warns and uses 80.
 call:
   bot_name: "Ghost Wispr (recording for Theorem)"
   jitter_target_ms: 80

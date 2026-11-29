@@ -111,7 +111,7 @@ type callState struct {
 func newCallState(ctx context.Context, cfg *callLinkConfig) *callState {
 	s := &callState{
 		ctx: ctx, clock: cfg.Clock, gate: cfg.Gate, speaker: cfg.Speaker,
-		target: time.Duration(jitterTargetMS(cfg.Call.JitterTargetMS)) * time.Millisecond,
+		target: cfg.Call.JitterTarget(),
 		build:  cfg.Build, path: filepath.Join(cfg.DataDir, callLinkVersionsFile), log: cfg.Log,
 		state: call.CallNone, link: call.LinkDown,
 	}
@@ -123,15 +123,6 @@ func newCallState(ctx context.Context, cfg *callLinkConfig) *callState {
 		s.log.Warn("the call pool's last link versions are unreadable; /api/status gives none until its bridge links again", "path", s.path, "error", err)
 	}
 	return s
-}
-
-// jitterTargetMS is call.jitter_target_ms, or the default target when the
-// setting gives none: the hello must carry one above 0.
-func jitterTargetMS(ms int) int {
-	if ms <= 0 {
-		return int(call.DefaultJitterTarget / time.Millisecond)
-	}
-	return ms
 }
 
 // readLinkVersions reads the list callLinkVersionsFile keeps: a JSON array

@@ -147,12 +147,13 @@ func wireCallLink(appCtx context.Context, hooks *server.ControlHooks, capture *c
 
 // hello is the Pi's first message on each connection: its build, its link
 // versions, the call's texts (none when the settings withhold them, so the
-// bridge makes no bot), the jitter target, and the gate's state.
+// bridge makes no bot), the jitter target its call input plays at, and the
+// gate's state.
 func (l *piLink) hello() *call.Hello {
 	st := l.cfg.GateState()
 	return &call.Hello{
 		Build: l.cfg.Build, LinkVersions: call.Accepted, Texts: callTexts(&l.cfg.Call),
-		JitterTargetMS: jitterTargetMS(l.cfg.Call.JitterTargetMS), State: &st,
+		JitterTargetMS: int(l.state.target / time.Millisecond), State: &st,
 	}
 }
 

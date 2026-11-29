@@ -38,9 +38,10 @@ log_level: info
 #     - {kind: account, email: call-bridge@example-project.iam.gserviceaccount.com, routes: call, call_preference: true}
 
 # The call bridge's texts and setting, which the unit gives it in its first message: the bot's
-# name, the notices the bot posts in the meeting's chat, and the jitter buffer's target. Each
-# notice is at most 500 characters, a paused notice with resume_hint or office_only after it too;
-# with one missing or longer, the unit withholds them all, with a warning, and no bot joins a call.
+# name, the notices the bot posts in the meeting's chat, and the jitter buffer's target, 40 to 260
+# ms (outside them, the unit warns and uses 80). Each notice is at most 500 characters, a paused
+# notice with resume_hint or office_only after it too; with one missing or longer, the unit
+# withholds them all, with a warning, and no bot joins a call.
 # call:
 #   bot_name: "Meeting recorder (recording)"
 #   jitter_target_ms: 80

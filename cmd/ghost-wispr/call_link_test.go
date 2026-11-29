@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -77,6 +78,39 @@ func TestThePisHelloCarriesItsCallTexts(t *testing.T) {
 	}
 	if string(hello["texts"]) != "null" {
 		t.Errorf("with the texts withheld, the hello's texts = %s, want null", hello["texts"])
+	}
+}
+
+// TestThePisHelloCarriesTheJitterTargetItsCallInputUses fails if the jitter
+// target the Pi's hello gives the bridge is not the one its call input's
+// jitter buffer plays at: the bridge paces the office stream at the hello's
+// target (spec "The call input"), so the two sides would hold different
+// delays. A setting outside the target's bounds, 40 to 260 ms, which config
+// refuses, gives both the default 80 ms.
+func TestThePisHelloCarriesTheJitterTargetItsCallInputUses(t *testing.T) {
+	for _, tc := range []struct {
+		setting int
+		want    time.Duration
+	}{
+		{120, 120 * time.Millisecond},
+		{300, call.DefaultJitterTarget},
+		{20, call.DefaultJitterTarget},
+	} {
+		t.Run(fmt.Sprintf("jitter_target_ms %d", tc.setting), func(t *testing.T) {
+			settings := linkCallSettings()
+			settings.JitterTargetMS = tc.setting
+			r := newLinkRigWith(t, linkRigOptions{call: &settings})
+			b, hello := r.dial(linkCallAccount)
+			b.hello([]int{1}, "admitted")
+			b.send(chatCheck("passed", linkEventID))
+			r.waitFor("the live call's call input", func() bool { return len(r.speaker.made()) == 1 })
+			// The call input's jitter buffer, as audio.Output.CallInput makes
+			// it for the call mix's 24 kHz.
+			plays := call.NewJitterBuffer(24000, call.FrameSamples(call.StreamCallMix), r.speaker.made()[0].cfg.TargetDepth).Target()
+			if sent := time.Duration(hello.JitterTargetMS) * time.Millisecond; sent != tc.want || plays != tc.want {
+				t.Errorf("the hello's jitter target = %v and the call input plays at %v; want both %v", sent, plays, tc.want)
+			}
+		})
 	}
 }
 
