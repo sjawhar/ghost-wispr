@@ -14,3 +14,18 @@ type realClock struct{}
 
 func (realClock) Now() time.Time                         { return time.Now() }
 func (realClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+
+// ticker ticks every d in real time (realTimeClock).
+func (realClock) ticker(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTicker(d)
+	return t.C, t.Stop
+}
+
+// realTimeClock is a clock that runs in real time, as the release bridge's
+// does: it gives the call mix its beat, a frame every 20 ms to a Pi that
+// counts the link down after 250 ms with no message. A test's fakeClock
+// moves only when the test moves it, so it gives no beat, and the call mix
+// on it sends only the frames Attendee's audio fills.
+type realTimeClock interface {
+	ticker(d time.Duration) (c <-chan time.Time, stop func())
+}

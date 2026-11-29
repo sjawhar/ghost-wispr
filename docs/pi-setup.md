@@ -41,6 +41,10 @@ client ID and the service account's unique ID, the Dispatch and Envoy hub addres
 recordings that no deploy step may change. No file of the release holds a secret, and no release
 holds the local settings file ("Settings saved on the page").
 
+Each release also has `ghost-wispr-callfault-linux-arm64`, with its `.sha256`: the Pi's callfault
+build of the same commit. No update installs it; a member runs it for one live check ("Run the
+callfault build").
+
 ## Prerequisites
 
 A new Pi needs these before `provision.sh` runs. Each is in place for the office Pi.
@@ -600,6 +604,154 @@ sudo tailscale set --accept-routes=false
 ```
 
 Then fix the overlap, as above. Run the block again after the fix.
+
+## The API's authorization
+
+Each request to the Pi's page and API passes one authorization before any route runs. Its table is
+`auth` in `deploy/pi/files/ghost-wispr.yaml`; a pull request changes it, and the nightly update
+installs it with its release. The settings page cannot change it (`PATCH /api/config` refuses the
+field). Each request has one principal, the first of these that applies:
+
+1. **The Pi itself**: a request to `127.0.0.1:8080` with no `X-Forwarded-For` header, such as
+   `update.sh`'s reads of `/api/status`. Serve sets that header on each request it passes on.
+2. **An account**: a request with `Authorization: Bearer <Google ID token>`. The token must be signed
+   by Google with RS256, have the audience `https://ghost-wispr.tail12ec1c.ts.net` (`public_url`) and
+   Google's issuer, be unexpired, and carry a verified `email`; the account's row must name that
+   `email` exactly. A token that fails one of these makes the request `invalid`: it never falls back
+   to another principal. With no `public_url`, every token is `invalid`.
+3. **A member**: a request from a tailnet address that Serve passed with `Tailscale-User-Login`,
+   which Serve sets only for a person's own device, whose part after the last `@` equals one of
+   `member_domains` exactly (`theorem.dev`).
+4. **Nobody**: anything else, such as a tagged device or a pod that sends no token. A request whose
+   `X-Forwarded-For` holds more than one address, or one that is not an address, is nobody's.
+
+A refusal is 401 for nobody, an `invalid` token or an account the table does not name, and 403 for a
+principal whose row does not hold the route. The authorization fails closed: with no table it
+refuses `/call` and every request from outside the tailnet's addresses but the Pi's own, and serves
+the rest as before; with a table but no `public_url` it refuses the same, and the table judges the
+rest.
+
+A row's `routes` is `api`, every route but `/call`, or `call`, `/call` alone. The Pi, the members and
+each developer box identity have `api`. The call pool's and the test pool's accounts have `call`, and
+the call pool's row has `call_preference`: its bridge takes `/call` from the test pool's. The flag
+belongs on an account's `call` row: on another row the Pi drops it, with a warning, and with the
+flag on the rows of two accounts it leaves the whole table out, with a warning, and so refuses
+`/call` and every request from outside the tailnet.
+
+The release ships with `enforce: false`, the observe period. `/call`, each request from the call
+pools' subnet `10.126.0.64/26`, and the two pool accounts on every route but `/call` are enforced from
+the start: the pool accounts open `/call` and reach nothing else. Each other request that the table
+would refuse is served as before and logged on the Pi as `AUTH-WOULD-REFUSE kind=<kind> principal=<name>
+route=<pattern> source=<address>`; each refusal as `AUTH-REFUSED`, with its status; and each hour an
+`AUTH-COUNT` line counts the requests served and refused by kind and by source range. No line holds a
+query, a body or the `Authorization` header.
+
+Read the observe period from a tailnet member device, in a Ghost Wispr checkout:
+
+```bash
+deploy/pi/auth-report.sh --since 2026-12-01
+```
+
+It reads the Pi's journal over SSH as `ghost-wispr`, and changes nothing. For each UTC day from
+`--since` (default: 7 days ago) to `--until` (default: yesterday, the last whole day) it prints the
+day's summed `AUTH-COUNT` lines, each caller the table would refuse with its count, and each
+refusal. For a caller with no identity (`kind=nobody` or `kind=invalid`) it also prints its source
+addresses, the first 10, so that the machine can be found.
+
+An `AUTH-COUNT` line counts the requests since the line before it: the unit writes one each hour,
+and one when it stops, so a restart such as the nightly update's loses no count. A day counts only
+when its lines cover it whole: no two lines in a row, from the last line before the day to the
+first line after it, are more than 65 minutes apart. Otherwise the day is `PARTIAL`, and the report
+names the first stretch no line covers: the unit was down for more than 5 minutes, stopped without
+its last line (a crash, a kill or a power cut), or has not yet written the line that counts the
+day's last hour. The unit writes each `AUTH-` line whatever its `log_level`, so no level leaves a
+gap or drops a would-refuse line. A day with no `AUTH-COUNT` line is `UNKNOWN`. The report cannot
+tell a unit that was down from one that served requests it did not count, so neither kind of day
+proves anything. An `AUTH-` line of a form the report does not read also makes it `UNKNOWN`, and
+the report names the line: a change of the unit's lines must never read as a clean report. It exits
+0 when each day is covered and no caller would be refused, 1 when a caller would be refused, and 3
+when a day is `PARTIAL` or `UNKNOWN` or a line is unread.
+
+A day on which the callfault build ran (see "Run the callfault build") is always `PARTIAL`. The
+report reads the journal of `ghost-wispr.service` alone, and the callfault build serves the API as
+`ghost-wispr-callfault.service` for up to 2 hours: the release's stop line, the fault run, and the
+hour to the release's first line after it leave more than 65 minutes with no `AUTH-COUNT` line. The
+report cannot count that day, so the 7 days in which it names no caller start again after each
+callfault run. Plan live checks that run the callfault build before the 7 days start, or after
+`enforce` is true.
+
+Each caller the report names either switches to an ID token, or gets a row by a pull request to
+`deploy/pi/files/ghost-wispr.yaml`; the 7 days then start again for it. An agent on a `tag:devbox`
+VM gets its token from the VM's metadata server:
+
+```bash
+curl -s -H 'Metadata-Flavor: Google' \
+  'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience=https://ghost-wispr.tail12ec1c.ts.net&format=full'
+```
+
+or, for an account it impersonates, with `gcloud auth print-identity-token
+--audiences=https://ghost-wispr.tail12ec1c.ts.net --include-email` (a token of an impersonated
+account carries `email` only with `--include-email`). It sends the token as
+`Authorization: Bearer <token>`. After at least 7 days in which the report names no caller that must
+keep access, a pull request sets `enforce: true`.
+
+## Run the callfault build
+
+The callfault build is the Pi's binary of a release's commit, built with the tag `callfault`. A
+member runs it on the Pi in place of the release, for a live check that links the call bridge's
+test pool to the Pi; no agent runs it against the office Pi. It differs from the release in three
+ways:
+
+- Its `/call` admits the test pool's account alone. Its table is the release's `auth` table without
+  the `call` rows of the account that has `call_preference`, the call pool's, so no real meeting's
+  bridge reaches a test build, and that account is refused on every route from the start (401), as
+  the release keeps it off every route but `/call`. Every `api` row stays.
+- Its first message on the link, and `call.build` in `/api/status`, name `callfault`. The call pool's
+  bridge makes no bot while the Pi names it, and the Pi's page says "A test build runs. Calls wait
+  for the release."
+- It takes `--fault NAME` for each fault the check needs, and refuses a name it does not know. It
+  knows `skew_no_drift`: the Pi plays the call 300 ppm slower than the bridge sends it, with the drift
+  control off, so the call's jitter buffer fills to its 300 ms bound within the hour. That is the
+  control of the live check of the drift control (`c-rate-drift`).
+
+It shares the release's data directory. A call it keeps in `call-state.json` names the callfault
+build, and the release does not take it up when it starts again: a fault run that ends in a test
+call holds neither the release's microphone nor the nightly update. The same holds the other way.
+
+Run it from a tailnet member device, in a Ghost Wispr checkout. With no `--fault`, the build runs with
+no fault.
+
+```bash
+deploy/pi/callfault-run.sh --fault skew_no_drift
+```
+
+Over SSH as `ghost-wispr`, the script reads the commit the Pi runs from `/api/version` on the Pi. It
+downloads that commit's release's `ghost-wispr-callfault-linux-arm64`, checks it against the
+release's `.sha256`, and copies it to `$XDG_RUNTIME_DIR/ghost-wispr-callfault/` on the Pi, which a
+reboot clears. Then it checks the copy, and that the binary takes each fault. Only then does it stop
+`ghost-wispr.service` and start the binary as the transient user unit `ghost-wispr-callfault`. That
+unit is the one Ghost Wispr process, with the release's config, data directory, environment and
+listener; nothing else on the Pi changes. It stops after 2 hours (`RuntimeMaxSec=2h`). Whatever ends
+it, its `ExecStopPost` turns the light off and starts `ghost-wispr.service` again. A start of
+`ghost-wispr.service`, such as the nightly update's, ends the unit first (`Conflicts=`).
+
+The script refuses, and changes nothing, when a fault run already runs or the recorder is busy (it
+records a session, or holds a call whose `state` is not `none`, the nightly update's rule), both
+read before anything is downloaded; when no release names the Pi's commit or that release has no
+callfault build; when the binary or its copy does not match the release's `.sha256`; or when the
+binary refuses a fault. On the Pi it reads the recorder's status again just before the stop, as a
+meeting can start during the download, and refuses then too. When the stop of `ghost-wispr.service`
+fails, it starts `ghost-wispr.service` again, says its state, and starts no fault build; when the
+unit does not start, it starts `ghost-wispr.service` again.
+
+Read the run's unit, or end it before its 2 hours:
+
+```bash
+ssh ghost-wispr@ghost-wispr 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user status ghost-wispr-callfault.service'
+ssh ghost-wispr@ghost-wispr 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop ghost-wispr-callfault.service'
+```
+
+After it ends, `ghost-wispr.service` is active again, and `/api/status` gives `call.build` `release`.
 
 ## The model gateway
 

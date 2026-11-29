@@ -1005,6 +1005,13 @@ func main() {
 	// app's (logging.WithholdGoogleSDKLogging).
 	googleSDKLogging := logging.WithholdGoogleSDKLogging()
 	configPath := config.PathFromEnvironment()
+	// The callfault build's --fault flags come off the arguments first, and an
+	// unknown fault exits 2 here (fault_callfault.go); the release build takes
+	// none, so its subcommands refuse a --fault (fault_release.go).
+	os.Args = takeFaultFlags(os.Args, os.Stderr, os.Exit)
+	if len(os.Args) > 1 && os.Args[1] == "link-versions" {
+		os.Exit(runLinkVersionsCommand(os.Args[1:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "google-id-token" {
 		cfg, _, err := config.Load(configPath)
 		if err != nil {
@@ -1042,6 +1049,11 @@ func main() {
 		// crowd the cause out of the 300 bytes accept-voice.sh keeps.
 		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
 		os.Exit(runPlaySoundCommand(context.Background(), os.Args[1:], configPath, nil, os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "call-click" {
+		// Its stderr is for why it failed, as play-sound's.
+		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
+		os.Exit(runCallClickCommand(os.Args[1:], configPath, nil, time.Now, os.Stdout, os.Stderr))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "issue-holder" {
 		// Its stderr is for why it failed: the scratch ledger's start-up notes
@@ -1820,19 +1832,22 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		}
 		return err
 	}
+	// The call bridge's link on /call, with the call's state on /api/status;
+	// its links end with the app's context (README "API"). It is made before
+	// the microphone starts: after a restart in the middle of a call, it holds
+	// the gate from the start, until the bridge gives its pause state again
+	// (callStateFile). The speaker plays its call mix once the output exists,
+	// below.
+	callLink := wireCallLink(ctx, controlHooks, capture, &cfg.Call, filepath.Dir(dbPath), appLogger)
 	// booted closes once start-up has sent its component statuses.
 	booted := make(chan struct{})
 	deferred, err := startMicrophone(ctx, &micLoops, capture, booted, startMic, retryMic)
 	switch {
-	case deferred && capture.isLightHeld() && !capture.IsPaused():
-		startupStatus.Mic = config.ComponentState{Name: "mic", Status: captureLightUnavailable, Message: "Microphone closed: the recording light is not confirmed red"}
-		if cfg.LiveTranscriptionKey() != "" {
-			startupStatus.Deepgram = config.ComponentState{Name: "deepgram", Status: captureLightUnavailable, Message: "Deepgram connects once the recording light is confirmed red"}
-		}
 	case deferred:
-		startupStatus.Mic = config.ComponentState{Name: "mic", Status: storage.ComponentStatusPaused, Message: "Microphone closed while capture is paused"}
+		mic, deepgram := deferredStartStatus(capture)
+		startupStatus.Mic = mic
 		if cfg.LiveTranscriptionKey() != "" {
-			startupStatus.Deepgram = config.ComponentState{Name: "deepgram", Status: storage.ComponentStatusPaused, Message: "Deepgram connects when capture resumes"}
+			startupStatus.Deepgram = deepgram
 		}
 	case errors.Is(err, errLightNotConfirmed):
 		_, status := micStartFailureMessages(err)
@@ -1864,6 +1879,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			}
 		}
 		output = audio.NewOutput(outputCfg)
+		callLink.playOn(output)
 		log.Printf("speaker output enabled (device=%q)", cfg.SpeakerDevice)
 	}
 
@@ -2057,6 +2073,10 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		deepgramHealth = &resilientClientProxy{ref: &resilientRef}
 	}
 	healthChecker := server.NewDefaultHealthChecker(deepgramHealth, store, micStatus, captureReadiness{capture: capture, mic: micStatus}, llmTracker)
+	// The API's one authorization, of the loaded config's table, which the
+	// settings page cannot change; its AUTH-COUNT line is written each hour
+	// while the app runs (README "API").
+	authCounted := wireAuthorization(ctx, controlHooks, cfg.Auth, cfg.PublicURL, server.GoogleTokenValidator(), appLogger, time.Hour)
 	handler, err := server.HandlerWithLogger(assets, hub, store, controlHooks, authToken, healthChecker, appLogger, searchQueryClient(embeddingClient, cfg.Embedding.Model, warningRegistry), cfgStore)
 	if err != nil {
 		panic(fmt.Sprintf("build http handler failed: %v", err))
@@ -2156,6 +2176,14 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		},
 	}
 	steps.run(shutdownWait)
+	// The stop ended the app's context; the authorization writes its last
+	// AUTH-COUNT then, which the observe report needs to read the hour this
+	// stop cuts as observed. It takes no time, so a second is ample.
+	select {
+	case <-authCounted:
+	case <-time.After(time.Second):
+		slog.Warn("the authorization's last AUTH-COUNT was not written within 1 s of the stop")
+	}
 }
 
 // micStreamer is the capture device the mic loop drives. Open opens a fresh
@@ -2606,11 +2634,58 @@ func holdMicWhilePaused(ctx context.Context, capture *captureGate, streamer micS
 func waitWhilePaused(ctx context.Context, capture *captureGate, logf func(string, ...any), hub *server.Hub) bool {
 	logf("microphone closed: capture paused")
 	if hub != nil {
-		if capture.isLightHeld() && !capture.IsPaused() {
-			hub.BroadcastComponentStatus("mic", captureLightUnavailable, "Microphone closed: the recording light is not confirmed red")
-		} else {
-			hub.BroadcastComponentStatus("mic", storage.ComponentStatusPaused, "Microphone closed while capture is paused")
-		}
+		status, message := closedMicStatus(capture)
+		hub.BroadcastComponentStatus("mic", status, message)
 	}
 	return capture.waitResumed(ctx)
+}
+
+// closedMicStatus is the microphone's status while the gate is closed, and
+// why: paused, or, with the switch on, held for the recording light or for
+// the call's link.
+func closedMicStatus(capture *captureGate) (status, message string) {
+	switch {
+	case capture.IsPaused():
+	case capture.isLightHeld():
+		return captureLightUnavailable, "Microphone closed: the recording light is not confirmed red"
+	case capture.isLinkHeld():
+		return captureLinkLost, "Microphone closed: the call's link to its bridge is lost"
+	}
+	return storage.ComponentStatusPaused, "Microphone closed while capture is paused"
+}
+
+// deferredStartStatus is the start-up status of a microphone whose start
+// waits for the gate to open (startMicrophone deferred it), and that of
+// Deepgram, which connects once the microphone has started: paused, or held
+// for the recording light or for the call's link, as after a restart in the
+// middle of a call.
+func deferredStartStatus(capture *captureGate) (mic, deepgram config.ComponentState) {
+	status, message := closedMicStatus(capture)
+	waits := "Deepgram connects when capture resumes"
+	switch status {
+	case captureLightUnavailable:
+		waits = "Deepgram connects once the recording light is confirmed red"
+	case captureLinkLost:
+		waits = "Deepgram connects once the call's bridge links again"
+	}
+	return config.ComponentState{Name: "mic", Status: status, Message: message},
+		config.ComponentState{Name: "deepgram", Status: status, Message: waits}
+}
+
+// wireAuthorization sets hooks.Authorizer, the server's one authorization,
+// to that of the table this build serves for table (piTable: table itself
+// in the release, callfaultAuth's in the callfault build), for Google ID
+// tokens whose audience is publicURL, checked by v: Google's published keys
+// (server.GoogleTokenValidator) in main. It writes that authorizer's
+// AUTH-COUNT line each period until ctx ends: the handler built with hooks
+// counts its requests there, and one last line when ctx ends; the channel it
+// returns closes once that line is written.
+func wireAuthorization(ctx context.Context, hooks *server.ControlHooks, table config.Auth, publicURL string, v server.TokenValidator, logger *slog.Logger, every time.Duration) <-chan struct{} {
+	hooks.Authorizer = server.NewAuthorizer(piTable(table), publicURL, v, logger, time.Now)
+	counted := make(chan struct{})
+	go func() {
+		defer close(counted)
+		hooks.Authorizer.RunCounts(ctx, every)
+	}()
+	return counted
 }

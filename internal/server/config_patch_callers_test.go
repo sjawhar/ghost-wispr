@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"reflect"
 	"testing"
 )
 
@@ -81,6 +82,43 @@ func TestPatchConfigRefusesInputAfterItsObject(t *testing.T) {
 		h := newConfigHandler(t, cfgStore, &ControlHooks{})
 		if rr := patchConfig(h, "{\"silence_timeout\":\"19s\"}\n  "); rr.Code != http.StatusOK || cfgStore.Get().SilenceTimeout != "19s" {
 			t.Fatalf("PATCH of one object = %d %s, silence_timeout %q; want 200 and 19s", rr.Code, rr.Body.String(), cfgStore.Get().SilenceTimeout)
+		}
+	})
+}
+
+// TestPatchConfigRefusesTheAuthorizationAndTheCallSettings fails if PATCH
+// /api/config takes an auth or a call field, or saves any part of a body
+// that names one: the authorization table and the call's texts and jitter
+// target are the release config's alone (README "Who may use the API",
+// docs/pi-setup.md), so no settings save widens who may use the API, or
+// changes what the bot posts. Its control: the body's other field alone is
+// taken.
+func TestPatchConfigRefusesTheAuthorizationAndTheCallSettings(t *testing.T) {
+	for name, body := range map[string]string{
+		"auth.enforce":          `{"silence_timeout":"19s","auth":{"enforce":true}}`,
+		"auth.rows":             `{"silence_timeout":"19s","auth":{"rows":[{"kind":"account","email":"agent@example-project.iam.gserviceaccount.com","routes":"api"}]}}`,
+		"call.jitter_target_ms": `{"silence_timeout":"19s","call":{"jitter_target_ms":120}}`,
+		"call.bot_name":         `{"silence_timeout":"19s","call":{"bot_name":"Another bot"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfgStore, _ := newProvidersConfigStore(t)
+			before := cfgStore.Get()
+			h := newConfigHandler(t, cfgStore, &ControlHooks{})
+			if rr := patchConfig(h, body); rr.Code != http.StatusBadRequest {
+				t.Fatalf("PATCH %s = %d %s, want 400", body, rr.Code, rr.Body.String())
+			}
+			after := cfgStore.Get()
+			if after.SilenceTimeout != before.SilenceTimeout || !reflect.DeepEqual(after.Auth, before.Auth) || !reflect.DeepEqual(after.Call, before.Call) {
+				t.Fatalf("a refused PATCH saved: silence_timeout %q (was %q), auth %+v (was %+v), call %+v (was %+v)",
+					after.SilenceTimeout, before.SilenceTimeout, after.Auth, before.Auth, after.Call, before.Call)
+			}
+		})
+	}
+	t.Run("control: the other field alone", func(t *testing.T) {
+		cfgStore, _ := newProvidersConfigStore(t)
+		h := newConfigHandler(t, cfgStore, &ControlHooks{})
+		if rr := patchConfig(h, `{"silence_timeout":"19s"}`); rr.Code != http.StatusOK || cfgStore.Get().SilenceTimeout != "19s" {
+			t.Fatalf("PATCH of silence_timeout alone = %d %s, silence_timeout %q; want 200 and 19s", rr.Code, rr.Body.String(), cfgStore.Get().SilenceTimeout)
 		}
 	})
 }

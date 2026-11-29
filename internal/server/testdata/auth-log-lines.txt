@@ -1,0 +1,24 @@
+# The authorization's log lines as the authorizer writes them, one "name<TAB>message" a line.
+# TestTheAuthLogLinesAreTheReportsFixture (authz_lines_test.go) holds the authorizer to these lines,
+# and deploy/pi/auth_report_test.sh builds its fixture journal from them alone. Change the lines'
+# form here and in auth-report.sh together.
+count-quiet	AUTH-COUNT served=pi:0,member:0,account:0,nobody:0,invalid:0 refused=pi:0,member:0,account:0,nobody:0,invalid:0 sources=tailnet:0,loopback:0,10.126.0.64/26:0,pods:0,other:0
+would-nobody-1	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/status" source=100.64.1.2
+would-nobody-2	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/status" source=100.64.1.3
+would-nobody-pod	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/sessions/{id}" source=10.1.2.3
+would-nobody-many-01	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/sessions" source=100.64.3.1
+would-nobody-many-02	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/sessions" source=100.64.3.2
+would-nobody-many-03	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/sessions" source=100.64.3.3
+would-nobody-many-04	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/sessions" source=100.64.3.4
+would-nobody-many-05	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/sessions" source=100.64.3.5
+would-nobody-many-06	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/sessions" source=100.64.3.6
+would-nobody-many-07	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/sessions" source=100.64.3.7
+would-nobody-many-08	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/sessions" source=100.64.3.8
+would-nobody-many-09	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/sessions" source=100.64.3.9
+would-nobody-many-10	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/sessions" source=100.64.3.10
+would-nobody-many-11	AUTH-WOULD-REFUSE kind=nobody principal=- route="GET /api/sessions" source=100.64.3.11
+would-account	AUTH-WOULD-REFUSE kind=account principal=dev-x@example-project.iam.gserviceaccount.com route="GET /api/sessions" source=100.64.2.2
+would-member-quoted	AUTH-WOULD-REFUSE kind=member principal="o'neil smith@example.com" route="GET /api/status" source=100.101.102.103
+would-invalid	AUTH-WOULD-REFUSE kind=invalid principal=- route="GET /api/status" source=100.64.4.4
+refused-call	AUTH-REFUSED kind=nobody principal=- route="GET /call" source=10.126.0.70 status=401
+count-busy	AUTH-COUNT served=pi:0,member:1,account:1,nobody:14,invalid:1 refused=pi:0,member:0,account:0,nobody:1,invalid:0 sources=tailnet:16,loopback:0,10.126.0.64/26:1,pods:1,other:0

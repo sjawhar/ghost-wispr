@@ -78,7 +78,7 @@ func TestADeletesRawEraseRunsAsWorkTheStopWaitsFor(t *testing.T) {
 		}
 		real(ctx, store, reservations)
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{GoStoreWork: manager.Go}, "", nil, configStoreWithAudioDir(t, dir))
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{GoStoreWork: manager.Go}, "", nil, configStoreWithAudioDir(t, dir))
 	if err != nil {
 		t.Fatal(err)
 	}

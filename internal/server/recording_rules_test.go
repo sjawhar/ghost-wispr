@@ -41,7 +41,7 @@ func TestGetConfigServesTheRecordingRules(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+			h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 				sessionsByDate: map[string][]storage.Session{},
 				sessions:       map[string]storage.Session{},
 				segments:       map[string][]transcribe.Segment{},

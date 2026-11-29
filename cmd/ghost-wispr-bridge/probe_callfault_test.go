@@ -352,8 +352,8 @@ func TestProbeNetworkLogsNoErrorText(t *testing.T) {
 	closed := ln.Addr().String()
 	_ = ln.Close()
 	log := &faultLog{}
-	p := probeTargets{piAddr: closed, piName: "pi.example.com", audience: faultAudience,
-		metadataURL: "http://" + closed + "/" + sentinel, forgedLogin: "probe@example.com",
+	p := probeTargets{pi: piTarget{addr: closed, name: "pi.example.com", audience: faultAudience,
+		metadataURL: "http://" + closed + "/" + sentinel}, forgedLogin: "probe@example.com",
 		dnsAddr: closed, publicDNS: closed}
 	probeNetwork(t.Context(), &p, log.logger())
 	lines := log.lines(t)

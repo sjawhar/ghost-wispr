@@ -60,14 +60,22 @@ func TestAWebhookRetryIsNotAcknowledgedBeforeDelivery(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("the retry neither waited nor returned")
 	}
+	// The canceled attempt returns before the test takes an event: with a
+	// reader on the events at the same time, its delivery select could take
+	// the send as well as the cancel.
 	cancel()
+	select {
+	case code := <-first:
+		if code != http.StatusServiceUnavailable {
+			t.Errorf("canceled attempt returned %d, want 503", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the canceled attempt did not return")
+	}
 	select {
 	case <-events:
 	case <-time.After(time.Second):
 		t.Fatal("the retry did not deliver after the original request was canceled")
-	}
-	if code := <-first; code != http.StatusServiceUnavailable {
-		t.Errorf("canceled attempt returned %d, want 503", code)
 	}
 	if code := <-second; code != http.StatusOK {
 		t.Errorf("delivered retry returned %d, want 200", code)

@@ -341,7 +341,7 @@ func TestGCPassHoldsAudioWhenConfigAPIStopsDriveSync(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("configure GC: %v", err)
 			}
-			handler, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{}, "", nil, cfgStore)
+			handler, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{}, "", nil, cfgStore)
 			if err != nil {
 				t.Fatalf("handler: %v", err)
 			}

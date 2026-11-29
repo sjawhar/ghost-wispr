@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Tests deploy/pi/build-deploy-tarball.sh, the one script that builds the Pi's deploy tarball, and
 # the steps of .github/workflows/release.yml that build and publish it (dispatch://INFRA-5935/spec
-# R5; the plan's contracts C2 and C6). Each expectation is written out here, not read from the
-# script: the 15 files, the source and the mode of each, and the fields of the manifest.
+# R5; the plan's contracts C2 and C6), and the Pi's callfault build beside the binary
+# (dispatch://INFRA-5904, T4.5). Each expectation is written out here, not read from the script: the
+# 15 files, the source and the mode of each, the fields of the manifest, and the two go builds.
 #
 # The tarball has one top directory, ghost-wispr-pi-deploy/, and each file is directly in it: the
 # ten files that the nightly update installs, the five provisioning files, and manifest.json. Each
@@ -12,8 +13,8 @@
 # answers with exit 2 and the line `unknown subcommand "link-versions"`. Any other answer fails the
 # build.
 #
-# The binary is a fake, and gh is a fake that records its arguments, so a pass does not show a
-# published release.
+# The binary is a fake, go is a fake that records its arguments and writes a fake binary, and gh is a
+# fake that records its arguments, so a pass does not show a published release.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -51,11 +52,12 @@ readonly expected_files=(
   'ghost-wispr-update.timer deploy/pi/files/ghost-wispr-update.timer 644'
   'serve.conf deploy/pi/files/serve.conf 644'
 )
-# The seven assets of each release: the binary, the deploy tarball, the GPT-Live probe built for the
-# Pi (dispatch://INFRA-5935/spec R24), each with its .sha256, and the notices.
+# The nine assets of each release: the binary, the deploy tarball, the GPT-Live probe built for the
+# Pi (dispatch://INFRA-5935/spec R24), and the Pi's callfault build, which a member runs on the Pi
+# for one live check (deploy/pi/callfault-run.sh), each with its .sha256, and the notices.
 readonly expected_assets=(ghost-wispr-linux-arm64 ghost-wispr-linux-arm64.sha256 ghost-wispr-pi-deploy.tar.gz
   ghost-wispr-pi-deploy.tar.gz.sha256 gptlive-probe-linux-arm64 gptlive-probe-linux-arm64.sha256
-  THIRD_PARTY_NOTICES.md)
+  ghost-wispr-callfault-linux-arm64 ghost-wispr-callfault-linux-arm64.sha256 THIRD_PARTY_NOTICES.md)
 
 declare -A source_of=() mode_of=()
 names=()
@@ -436,15 +438,96 @@ tarball_commit=$(grep -x ' *BUILD_SHA: .*' <<<"$tarball_step") || fail 'the buil
 [[ $tarball_commit == "$binary_commit" ]] \
   || fail "the build step sets [${tarball_commit#"${tarball_commit%%[! ]*}"}], not the binary's [${binary_commit#"${binary_commit%%[! ]*}"}]"
 
-name="the release job's step builds the tarball of the release's commit and binary"
-# A checkout after the binary's build and self-test: the repository, the binary and its .sha256.
+name="the release job builds the binary and the callfault binary of the release's commit"
+# A checkout before the binaries' build: the repository. The fake go writes a fake binary that
+# answers link-versions with [1,2], with a last line that names the build's tags, so the two
+# binaries differ.
 checkout=$work/checkout
-mkdir -- "$checkout"
+mkdir -- "$checkout" "$work/go-bin"
 ln -s -- "$repo_root/deploy" "$checkout/deploy"
 ln -s -- "$repo_root/wait-for-network.sh" "$checkout/wait-for-network.sh"
 cp -p -- "$repo_root/THIRD_PARTY_NOTICES.md" "$checkout/"
-fake_binary "$checkout/ghost-wispr-linux-arm64" '[1,2]' '' 0
-(cd -- "$checkout" && sha256sum ghost-wispr-linux-arm64 >ghost-wispr-linux-arm64.sha256)
+fake_binary "$work/built-binary" '[1,2]' '' 0
+cat >"$work/go-bin/go" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_GO_LOG"
+out='' tags=''
+while (($# > 0)); do
+  case $1 in
+    -o) out=$2; shift 2 ;;
+    -tags) tags=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[[ -n $out ]] || { echo 'fake go: no -o' >&2; exit 1; }
+{ cat -- "$FAKE_GO_BINARY"; printf '# tags: %s\n' "$tags"; } >"$out"
+chmod 0755 "$out"
+EOF
+chmod 0755 "$work/go-bin/go"
+workflow_block arm64-build-command >"$work/binaries-step.sh" \
+  || fail "release.yml has no command between '# arm64-build-command:start' and '# arm64-build-command:end'"
+[[ $binary_step == *'# arm64-build-command:start'* ]] || fail "the binaries' build command is not the step that runs go build"
+(cd -- "$checkout" && BUILD_SHA=$commit FAKE_GO_LOG=$work/go.log FAKE_GO_BINARY=$work/built-binary PATH="$work/go-bin:$PATH" \
+  bash --noprofile --norc -eo pipefail "$work/binaries-step.sh") || fail "the step exited $?"
+mapfile -t go_runs <"$work/go.log"
+((${#go_runs[@]} == 2)) || fail "the step ran go ${#go_runs[@]} times, not twice: $(paste -sd '|' "$work/go.log")"
+# build_of OUTPUT TAGS: the step ran one go build of ./cmd/ghost-wispr with TAGS, of the release's
+# commit, into OUTPUT, and OUTPUT.sha256 is the line sha256sum prints for OUTPUT.
+build_of() {
+  local run matches=0
+  for run in "${go_runs[@]}"; do
+    [[ " $run " == *" -o $1 "* ]] || continue
+    matches=$((matches + 1))
+    [[ $run == 'build -tags '"$2"' '* && $run == *' ./cmd/ghost-wispr' ]] \
+      || fail "the step built $1 as [go $run], not go build -tags $2 of ./cmd/ghost-wispr"
+    [[ $run == *"-X main.Commit=$commit "* ]] || fail "the step built $1 as [go $run], not of commit $commit"
+  done
+  ((matches == 1)) || fail "the step built $1 $matches times"
+  [[ $(tail -n 1 "$checkout/$1") == "# tags: $2" ]] || fail "$1 is not the binary go built with -tags $2"
+  [[ $(<"$checkout/$1.sha256") == "$(cd -- "$checkout" && sha256sum "$1")" ]] \
+    || fail "$1.sha256 holds [$(<"$checkout/$1.sha256")], not the line sha256sum prints for $1"
+}
+build_of ghost-wispr-linux-arm64 kws
+build_of ghost-wispr-callfault-linux-arm64 kws,callfault
+
+name="the release job runs the callfault binary once on arm64 before it uploads it"
+workflow_block callfault-self-test-command >"$work/callfault-check.sh" \
+  || fail "release.yml has no command between '# callfault-self-test-command:start' and '# callfault-self-test-command:end'"
+check_line=$(line_of '# callfault-self-test-command:start') || fail 'the callfault check is not a step of the release job'
+binaries_line=$(line_of '# arm64-build-command:start')
+upload_line=$(line_of 'uses: actions/upload-artifact@')
+((binaries_line < check_line && check_line < upload_line)) \
+  || fail "the binaries' build is at line $binaries_line, the callfault check at $check_line and the upload at $upload_line of the job"
+# fake_callfault DIR MODE writes DIR/ghost-wispr-callfault-linux-arm64, which records each run's
+# arguments in DIR/args. As the callfault build (MODE good) it takes skew_no_drift, refuses any
+# other fault with exit 2, and prints its link versions; MODE any takes every fault, MODE broken
+# fails every run, as a binary that cannot start on arm64 does.
+fake_callfault() {
+  mkdir -p -- "$1"
+  cat >"$1/ghost-wispr-callfault-linux-arm64" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$1/args"
+[[ $2 != broken ]] || exit 126
+if [[ \${1:-} == --fault && \${2:-} != skew_no_drift && $2 == good ]]; then exit 2; fi
+[[ \$* != link-versions ]] || echo '[1]'
+exit 0
+EOF
+  chmod 0755 "$1/ghost-wispr-callfault-linux-arm64"
+}
+fake_callfault "$work/check-good" good
+(cd -- "$work/check-good" && bash --noprofile --norc -e "$work/callfault-check.sh") >"$work/why" 2>&1 \
+  || fail "the check failed the callfault build: $(<"$work/why")"
+[[ $(paste -sd '|' "$work/check-good/args") == '--fault skew_no_drift help|--fault no_such_fault help|link-versions' ]] \
+  || fail "the check ran the binary as [$(paste -sd '|' "$work/check-good/args")]"
+for mode in any broken; do
+  fake_callfault "$work/check-$mode" "$mode"
+  if (cd -- "$work/check-$mode" && bash --noprofile --norc -e "$work/callfault-check.sh") >"$work/why" 2>&1; then
+    fail "control: the check passed a callfault binary that is $mode"
+  fi
+done
+
+name="the release job's step builds the tarball of the release's commit and binary"
+# The checkout after the binaries' build and the self-test.
 (cd -- "$checkout" && BUILD_SHA=$commit bash --noprofile --norc -eo pipefail "$work/build-step.sh") \
   || fail "the step exited $?"
 check_sum_asset "$checkout" || fail "the step's .sha256 does not name its tarball"
@@ -469,8 +552,9 @@ apt_line=$(line_of 'install -y --no-install-recommends') || fail 'the release jo
 probe_line=$(line_of '# probe-build-command:start')
 ((apt_line < probe_line && probe_line < upload_line)) \
   || fail "the audio packages install at line $apt_line, the probe builds at $probe_line and the upload is at $upload_line of the job"
-mkdir -- "$work/go-bin"
-cat >"$work/go-bin/go" <<'EOF'
+# Its own directory: the arm64 build's case above made go-bin with a fake go of its own.
+mkdir -- "$work/probe-go-bin"
+cat >"$work/probe-go-bin/go" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >"$FAKE_GO_ARGS"
 out=
@@ -481,8 +565,8 @@ done
 [[ -n $out ]] || { echo 'fake go: no -o' >&2; exit 2; }
 printf '#!/bin/sh\necho fake probe\n' >"$out"
 EOF
-chmod 0755 "$work/go-bin/go"
-(cd -- "$checkout" && BUILD_SHA=$commit FAKE_GO_ARGS=$work/go.args PATH="$work/go-bin:$PATH" \
+chmod 0755 "$work/probe-go-bin/go"
+(cd -- "$checkout" && BUILD_SHA=$commit FAKE_GO_ARGS=$work/go.args PATH="$work/probe-go-bin:$PATH" \
   bash --noprofile --norc -eo pipefail "$work/probe-step.sh") || fail "the probe step exited $?"
 mapfile -t go_args <"$work/go.args"
 [[ ${go_args[0]:-} == build ]] || fail "the probe step ran go ${go_args[*]}, not go build"
@@ -518,7 +602,7 @@ if grep -q 'working-directory:' <<<"$publish_job"; then
   fail "the publish job sets a working-directory, but the download step puts the assets in the job's working directory"
 fi
 
-name='the release job uploads the seven assets to the publish job'
+name='the release job uploads the nine assets to the publish job'
 upload_paths=$(awk '
   /^ *path: [|]$/ { paths = 1; match($0, /^ */); indent = RLENGTH; next }
   paths { match($0, /^ */); if (RLENGTH <= indent) exit; sub(/^ +/, ""); print }' <<<"$upload_step")
@@ -535,7 +619,7 @@ while IFS= read -r path; do
   cp -p -- "$checkout/$path" "$publish/"
 done <<<"$upload_paths"
 
-name='the publish job releases the seven assets'
+name='the publish job releases the nine assets'
 mkdir -- "$work/bin"
 cat >"$work/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -571,6 +655,12 @@ name="the published tarball's manifest names the published binary"
 check_sum_asset "$publish" || fail "the published .sha256 does not name the published tarball"
 published_dir=$(unpack "$publish/ghost-wispr-pi-deploy.tar.gz" "$work/published.unpacked")
 check_manifest "$published_dir" "$commit" "$publish/ghost-wispr-linux-arm64" || fail "the published manifest does not match"
+
+name="the published callfault binary is the callfault build, and its .sha256 names it"
+(cd -- "$publish" && sha256sum --check --quiet ghost-wispr-callfault-linux-arm64.sha256) >"$work/why" 2>&1 \
+  || fail "the published .sha256 does not name the published callfault binary: $(<"$work/why")"
+[[ $(tail -n 1 "$publish/ghost-wispr-callfault-linux-arm64") == '# tags: kws,callfault' ]] \
+  || fail 'the published ghost-wispr-callfault-linux-arm64 is not the build with -tags kws,callfault'
 
 printf 'release publish test passed: the deploy set, %d failing link-versions answers, the stage, and the workflow\n' \
   "${#failed_cases[@]}"

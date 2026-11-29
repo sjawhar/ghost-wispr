@@ -89,7 +89,7 @@ func TestASummaryWhoseEndWasNotStoredIsTakenAgainInThisRun(t *testing.T) {
 
 			// The next backlog, as main wires POST /api/sessions/backfill.
 			later := backlogUntilStop(stopTestManager(t, store), newOnlineSummaries(store, fixedSummarizerOf(fixedSummarizer{}), hub, publish))
-			h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{SummarizeBacklog: later}, "", nil)
+			h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{SummarizeBacklog: later}, "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}

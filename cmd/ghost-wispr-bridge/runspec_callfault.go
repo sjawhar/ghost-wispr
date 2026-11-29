@@ -20,7 +20,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
 )
 
-// The bridge's faults of slice 3 (plan C8).
+// The bridge's faults (plan C8): slice 3's, and slice 4's alert_lines_once.
 const (
 	faultFakePi                = "fake_pi"
 	faultProbeNetwork          = "probe_network"
@@ -28,11 +28,13 @@ const (
 	faultChatCheckAlwaysPasses = "chat_check_always_passes"
 	faultNoticeJoinOnly        = "notice_join_only"
 	faultLongLines             = "long_lines"
+	faultAlertLinesOnce        = "alert_lines_once"
 )
 
 var knownFaults = []string{
 	faultFakePi, faultProbeNetwork, faultExitBridge,
 	faultChatCheckAlwaysPasses, faultNoticeJoinOnly, faultLongLines,
+	faultAlertLinesOnce,
 }
 
 // runSpecLongest is the longest run: the end time is at most this long
@@ -170,15 +172,22 @@ type runSpecCalendar struct {
 	event calendar.Event
 }
 
+// runSpecOrganizer is the organizer of the run spec's event. A test run has
+// no calendar event, so no organizer, and C2's event needs one: every call
+// message and the hello name the call's event. The address is under the
+// reserved .invalid domain, so it names no person and reaches nobody.
+const runSpecOrganizer = "live-check@run-spec.invalid"
+
 // newRunSpecCalendar holds spec's event from start. The event's id comes
 // from the end time, so a restarted bridge of the same run finds its bot's
 // event again.
 func newRunSpecCalendar(spec *runSpec, start time.Time) *runSpecCalendar {
 	return &runSpecCalendar{event: calendar.Event{
-		ID:      "run-spec-" + strconv.FormatInt(spec.EndTime.Unix(), 10),
-		MeetURL: spec.MeetURL,
-		Start:   start,
-		End:     spec.EndTime,
+		ID:        "run-spec-" + strconv.FormatInt(spec.EndTime.Unix(), 10),
+		Organizer: runSpecOrganizer,
+		MeetURL:   spec.MeetURL,
+		Start:     start,
+		End:       spec.EndTime,
 	}}
 }
 

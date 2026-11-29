@@ -68,7 +68,7 @@ func (b *bridge) restore(ctx context.Context) {
 		}
 		acted++
 		lb := newLiveBot(bt.ID, bt.Nonce, &ev, now)
-		lb.adopted, lb.state, lb.leaving = true, bt.State, leavingState(bt.State)
+		lb.adopted, lb.state, lb.leaving, lb.joinAt = true, bt.State, leavingState(bt.State), bt.JoinAt
 		b.restoreBot(lb)
 		// A bot whose record holds no event yet (one Attendee scheduled for
 		// its join_at) counts from the bridge's start, the first time this
@@ -137,11 +137,13 @@ func (b *bridge) addExtra(ctx context.Context, lb *liveBot) {
 }
 
 // adoptInCall rebuilds a joined bot's call: its admission from its record,
-// then its roster from Attendee's join and leave events (A3) and its chat
-// lines for the check, read beside the loop until each read succeeds.
+// its LINK-STATS from now, then its roster from Attendee's join and leave
+// events (A3) and its chat lines for the check, read beside the loop until
+// each read succeeds.
 func (b *bridge) adoptInCall(ctx context.Context, lb *liveBot, bt *bot, now time.Time) {
 	lb.admitted = admission(bt.Events, now)
 	lb.lastSocket = now
+	b.beginLinkStats(now)
 	// Chat times have whole seconds: the echo of the notice posted after the
 	// admission may carry the admission's second.
 	lb.echoFrom = lb.admitted.Truncate(time.Second)

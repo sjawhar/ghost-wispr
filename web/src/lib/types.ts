@@ -206,6 +206,34 @@ export interface SessionDetailResponse {
   segments: Segment[]
 }
 
+// GET /api/status's call: the call's state on the Pi, its link to the call
+// bridge, the Pi's build, both sides' link versions, and the bridge's last
+// rate fault in the call.
+export interface CallStatus {
+  // none; checking from a bot's join until its chat check; live after it.
+  state: 'none' | 'checking' | 'live'
+  event: string
+  // version_mismatch after the call pool's bridge named no version the Pi
+  // accepts.
+  link: 'up' | 'down' | 'version_mismatch'
+  hears_room: boolean
+  build: 'release' | 'callfault'
+  // The list the call pool's bridge named at its last link; absent until it
+  // has linked once.
+  link_versions?: number[]
+  pi_link_versions: number[]
+  // null until the bridge reports a rate fault, and again from the next
+  // call's start; absent from a unit older than it.
+  rate_fault?: RateFault | null
+}
+
+// A rate fault of the call bridge: the rate it counted on the call's audio,
+// and when the Pi took it (RFC 3339).
+export interface RateFault {
+  samples_per_second: number
+  at: string
+}
+
 export interface StatusResponse {
   paused: boolean
   capturing: boolean
@@ -216,6 +244,8 @@ export interface StatusResponse {
   notices?: string[]
   active_session_id: string
   active_session_started_at: string
+  // Absent from a unit with no call link.
+  call?: CallStatus
 }
 
 export interface SearchResult {

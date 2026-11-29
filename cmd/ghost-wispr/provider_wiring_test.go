@@ -66,7 +66,7 @@ func TestASavedKeyReachesTheProvidersCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil,
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil,
 		&server.ControlHooks{ProviderStatuses: providerStatuses(cfgStore)}, "", nil, cfgStore)
 	if err != nil {
 		t.Fatal(err)

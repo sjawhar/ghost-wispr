@@ -21,7 +21,7 @@ import (
 // health's hold, "" when it reports none.
 func statusGCHold(t *testing.T, health *gcHealth) string {
 	t.Helper()
-	handler, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{GCHold: health.Hold}, "", nil)
+	handler, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{GCHold: health.Hold}, "", nil)
 	if err != nil {
 		t.Fatalf("handler: %v", err)
 	}

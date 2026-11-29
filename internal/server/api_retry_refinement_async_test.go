@@ -24,7 +24,7 @@ func TestRetryRefinementRespondsBeforeSlowRecordingRestore(t *testing.T) {
 	restoring := make(chan struct{})
 	releaseRestore := make(chan struct{})
 	refined := make(chan struct{})
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		RetryRefinement: func(context.Context, string) error {
 			close(restoring)
 			<-releaseRestore
@@ -72,7 +72,7 @@ func TestRetryRefinementReturnsRecordingAvailabilityError(t *testing.T) {
 		segments: map[string][]transcribe.Segment{},
 	}
 	retried := make(chan struct{}, 1)
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		RefinementRecordingAvailable: func(context.Context, string) error {
 			return errors.New("the recording was removed from this unit and its Drive folder is deleted")
 		},
@@ -109,7 +109,7 @@ func TestRetryRefinementRefusesNeverRecordedSession(t *testing.T) {
 		segments: map[string][]transcribe.Segment{},
 	}
 	retried := make(chan struct{}, 1)
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		RefinementRecordingAvailable: func(context.Context, string) error {
 			return errors.New("no recording is available on this unit or Drive")
 		},

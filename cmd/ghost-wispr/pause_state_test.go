@@ -171,7 +171,7 @@ func TestPauseHTTPPersists(t *testing.T) {
 	capture := newCaptureGate(nil, nil, nil)
 	controls := newPersistentControls(store, capture.Pause, capture, nil)
 	pause, resume := controls.Pause, controls.Resume
-	handler, err := server.Handler(
+	handler, err := piHandler(
 		fstest.MapFS{"index.html": {Data: []byte("ok")}},
 		server.NewHub(),
 		store,
@@ -347,7 +347,7 @@ func TestRefusedResumeHTTPReturns500(t *testing.T) {
 	capture.Pause()
 	capture.beforeResumeRequest = func() error { return errors.New("recording light stayed off") }
 	controls := newPersistentControls(store, capture.Pause, capture, nil)
-	handler, err := server.Handler(
+	handler, err := piHandler(
 		fstest.MapFS{"index.html": {Data: []byte("ok")}},
 		server.NewHub(),
 		store,
@@ -470,7 +470,7 @@ func TestPersistentControlsAnnounceHTTPAndPowerTransitions(t *testing.T) {
 			capture,
 			func(paused bool) { statuses = append(statuses, paused) },
 		)
-		handler, err := server.Handler(
+		handler, err := piHandler(
 			fstest.MapFS{"index.html": {Data: []byte("ok")}},
 			server.NewHub(),
 			&storage.SQLiteStore{},

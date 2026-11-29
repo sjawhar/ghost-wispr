@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -231,4 +233,87 @@ func TestAnExpiredRunSpecMakesNoBotAndNoLink(t *testing.T) {
 			faultNoMeetURL(t, log)
 		})
 	}
+}
+
+// C8's alert_lines_once gives c-alerts (4) one line for each of two alerts
+// in a test pool run: the first webhook is refused as if its signature were
+// wrong, with one marked WEBHOOK-REFUSED reason=signature line at WARNING,
+// and the bridge writes one marked POOL-PATCH-FAILED count=0 status=403
+// permission=fault line at ERROR. Attendee's retry of the refused delivery,
+// correctly signed, is taken. Control: a run without the fault takes the
+// first delivery, and writes neither line.
+func TestAlertLinesOnceRefusesOneWebhookAndWritesOnePatchLine(t *testing.T) {
+	const (
+		refused = "WEBHOOK-REFUSED reason=signature"
+		patch   = "POOL-PATCH-FAILED count=0 status=403 permission=fault"
+	)
+	// run applies a run spec of faults with the webhook receiver in the
+	// bridge's deps, then posts one webhook, correctly signed, and Attendee's
+	// retry of it. It gives each post's status, the webhooks the receiver
+	// took, and the run's log.
+	run := func(t *testing.T, faults ...string) ([]int, int, *faultLog) {
+		t.Helper()
+		log := &faultLog{}
+		events := make(chan webhookEvent, 4)
+		recv, err := newWebhookReceiver(webhookTestSecret, events, log.logger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		deps := bridgeDeps{Clock: newFakeClock(faultStart), Log: log.logger(), Receiver: recv}
+		s := settings{RunSpecFile: faultWriteSpec(t, faultSpec(faultStart.Add(time.Hour), faults...))}
+		if stop, err := applyRunSpec(t.Context(), &s, &deps, faultEnv{exit: func(int) { t.Error("the bridge exited") }}); stop || err != nil {
+			t.Fatalf("applyRunSpec = stop %v, err %v; want false, nil", stop, err)
+		}
+		body, signature := webhookSignedLog(t, "alert-lines-once")
+		var codes []int
+		for range 2 {
+			codes = append(codes, webhookPost(t, recv, body, signature))
+		}
+		return codes, len(webhookTaken(events)), log
+	}
+	// count gives how many of the log's lines have the message msg, and fails
+	// the test when one of them is not a marked bridge line at severity.
+	count := func(t *testing.T, log *faultLog, msg, severity string) int {
+		t.Helper()
+		n := 0
+		for _, line := range log.lines(t) {
+			if line.Message != msg {
+				continue
+			}
+			n++
+			var m map[string]any
+			if err := json.Unmarshal([]byte(line.Raw), &m); err != nil {
+				t.Fatalf("a line is not one JSON object: %s", line.Raw)
+			}
+			if err := loglineMark(m, "bridge"); err != nil || line.Severity != severity {
+				t.Errorf("the line %q = %s, want a marked bridge line at %s (%v)", msg, line.Raw, severity, err)
+			}
+		}
+		return n
+	}
+	t.Run("alert_lines_once", func(t *testing.T) {
+		codes, taken, log := run(t, "alert_lines_once")
+		if want := []int{http.StatusUnauthorized, http.StatusOK}; !slices.Equal(codes, want) || taken != 1 {
+			t.Fatalf("the delivery and its retry answered %v, %d taken; want %v, 1: the first refused as unsigned, the retry taken", codes, taken, want)
+		}
+		if n := count(t, log, refused, "WARNING"); n != 1 {
+			t.Fatalf("%q lines = %d, want 1", refused, n)
+		}
+		if n := count(t, log, patch, "ERROR"); n != 1 {
+			t.Fatalf("%q lines = %d, want 1", patch, n)
+		}
+	})
+	t.Run("no fault (control)", func(t *testing.T) {
+		codes, taken, log := run(t)
+		if want := []int{http.StatusOK, http.StatusOK}; !slices.Equal(codes, want) || taken != 1 {
+			t.Fatalf("the delivery and its retry answered %v, %d taken; want %v, 1: the first taken, the retry a repeat", codes, taken, want)
+		}
+		for _, msg := range []string{refused, patch} {
+			for _, line := range log.lines(t) {
+				if strings.HasPrefix(line.Message, strings.Fields(msg)[0]) {
+					t.Fatalf("a run without the fault wrote %s", line.Raw)
+				}
+			}
+		}
+	})
 }

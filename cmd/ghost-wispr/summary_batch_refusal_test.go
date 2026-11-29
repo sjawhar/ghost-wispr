@@ -107,7 +107,7 @@ func postBatchBackfill(t *testing.T, held *heldConfig, summaries *summarizers, s
 	backfill := newBatchBackfill(store, summaries.summarizer, held,
 		newSummaryBatchSubmitter(store, hub, summaries, held),
 		backlogUntilStop(stopTestManager(t, store), newOnlineSummaries(store, summaries.summarizer, hub, func(string) {})))
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store,
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store,
 		&server.ControlHooks{BatchBackfill: backfill}, "", nil)
 	if err != nil {
 		t.Fatal(err)

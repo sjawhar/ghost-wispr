@@ -61,7 +61,7 @@ func newProvidersConfigStore(t *testing.T) (*config.Store, string) {
 
 func newConfigHandler(t *testing.T, cfgStore *config.Store, controls *ControlHooks) http.Handler {
 	t.Helper()
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},

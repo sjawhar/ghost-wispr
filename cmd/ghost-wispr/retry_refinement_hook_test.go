@@ -60,7 +60,7 @@ func TestRetryRefinementHookRestoresThenEnablesDeletion(t *testing.T) {
 	}, registry).retryRefinement
 
 	deleted := make(chan struct{}, 1)
-	handler, err := server.Handler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), store, &server.ControlHooks{
+	handler, err := piHandler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), store, &server.ControlHooks{
 		RefinementRecordingAvailable: func(context.Context, string) error {
 			current, err := store.GetSession("restored")
 			if err != nil {

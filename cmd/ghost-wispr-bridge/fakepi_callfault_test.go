@@ -56,12 +56,12 @@ func TestFakePiAcceptsVersionOneAndDropsAudio(t *testing.T) {
 		t.Fatalf("a bridge that names [1 2]: Send = %v, up %v; want nil, true", err, pi.Up())
 	}
 	for i := range 50 {
-		if err := pi.SendAudio(faultFrame(call.StreamCallMix, uint32(i))); err != nil {
+		if err := pi.SendAudio(1, faultFrame(call.StreamCallMix, uint32(i))); err != nil {
 			t.Fatalf("SendAudio: %v", err)
 		}
 	}
 	for i := range 3 {
-		if err := pi.SendAudio(faultFrame(call.StreamParticipant, uint32(i))); err != nil {
+		if err := pi.SendAudio(1, faultFrame(call.StreamParticipant, uint32(i))); err != nil {
 			t.Fatalf("SendAudio: %v", err)
 		}
 	}
@@ -89,7 +89,7 @@ func TestFakePiAcceptsVersionOneAndDropsAudio(t *testing.T) {
 	if other.Up() {
 		t.Fatal("the fake Pi is up with a bridge that names only version 2")
 	}
-	if err := other.SendAudio(faultFrame(call.StreamCallMix, 0)); err == nil {
+	if err := other.SendAudio(1, faultFrame(call.StreamCallMix, 0)); err == nil {
 		t.Fatal("SendAudio on a link with no common version: no error")
 	}
 	if err := other.Send(call.Control{Type: call.TypeCall, Call: &call.Call{}}); err == nil {

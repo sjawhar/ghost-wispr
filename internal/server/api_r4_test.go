@@ -24,7 +24,7 @@ func TestDeleteSegmentAPIRefusesWhileASpliceIsPending(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 	hook := func(context.Context, string, int64, int) error { return storage.ErrSegmentSplicePending }
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{DeleteSegment: hook, DeleteSegmentText: hook}, "", nil)
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{DeleteSegment: hook, DeleteSegmentText: hook}, "", nil)
 	if err != nil {
 		t.Fatalf("handler: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestDeleteSegmentAPIRefusesWhileRecordingRestores(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 	hook := func(context.Context, string, int64, int) error { return restoreInProgressError{} }
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{DeleteSegment: hook, DeleteSegmentText: hook}, "", nil)
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{DeleteSegment: hook, DeleteSegmentText: hook}, "", nil)
 	if err != nil {
 		t.Fatalf("handler: %v", err)
 	}

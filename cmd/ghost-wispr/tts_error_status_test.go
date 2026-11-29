@@ -77,7 +77,7 @@ func TestASpeechErrorShowsNoRoomWord(t *testing.T) {
 			if quoted != 1 || status.Status != tts.StatusFailed {
 				t.Fatalf("the provider quoted the planted word %d times and the request is %q, want 1 and failed", quoted, status.Status)
 			}
-			h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{
+			h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{
 				GetLogs: sink.GetLogs,
 				TTSStatus: func(id string) (map[string]any, bool) {
 					s, ok := o.Status(id)
