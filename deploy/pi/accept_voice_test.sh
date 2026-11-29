@@ -1370,8 +1370,9 @@ def arecord(args):
 
     # last is the clock read of the loop's last pass (begun before the first), up to which every
     # sample not lost is written; lag_until is when arecord-lag's lag ends. Both are None until the
-    # capture begins.
+    # capture begins. worst is the longest a written sample has waited unwritten so far.
     last = lag_until = None
+    worst = 0
 
     def overran(now):
         """Report an overrun when the oldest sample not yet in the file, captured at last (BEHIND_MS
@@ -1380,7 +1381,9 @@ def arecord(args):
         than its two periods, its buffer and the interrupt's 1 ms. NOW is read after the write
         that holds the sample lands, so that a stall between a clock read and its write counts too.
         arecord-lag reported its own overrun as its lag began, and its lag counts no more."""
+        nonlocal worst
         held = now - last + BEHIND_MS
+        worst = max(worst, held)
         if held > FAKE_RESIDENCY_MS and not (lag_until is not None and now < lag_until):
             overrun(held)
 
@@ -1541,9 +1544,31 @@ def arecord(args):
         # prints the suspend recovery arecord prints unless -q (alsa-utils aplay.c, suspend()).
         clipped, shown, said_unwatched = None, "RUNNING", False
         write_stalls = 2 if "arecord-write-stall" in SCENARIO else 0
+        start_at_sampler, started_at = "arecord-start-at-sampler" in SCENARIO, None
         while True:
             time.sleep(0.005)
             t = now_ms()
+            # arecord-start-at-sampler: once the driver's sampler prints its start ("started US",
+            # the time of its last read before the header), the capture is dated from it, the
+            # earliest start the driver's evidence allows: every sample written so far moves that
+            # much earlier, the file catches up with silence, and render places each sound from that
+            # start (the recordings log's last entry). Each sample written so far then waited that
+            # much longer unwritten, so a wait past the buffer is reported now, as the capture would
+            # have overrun: no floor the sampler read can claim more than the fake gave.
+            if start_at_sampler and started_at is None:
+                try:
+                    with open(path + ".sampler") as g:
+                        said = re.search(r"^started ([0-9]+)$", g.read(), re.M)
+                except OSError:
+                    said = None
+                if said:
+                    started_at = -(-int(said.group(1)) // 1000)
+                    shift = begun - started_at
+                    begun, last = started_at, last - shift
+                    log_to("recordings", "%s %d" % (path, begun))
+                    log_to("start-synced", "%d %d" % (begun, shift))
+                    if worst + shift > FAKE_RESIDENCY_MS:
+                        overrun(worst + shift)
             if unlock is not None and t >= unlock[2]:
                 os.chmod(unlock[0], unlock[1])
                 unlock = None
@@ -2464,8 +2489,11 @@ chime_counted() {
 # be held to the chime path. An overrun is a real break in the recording, so after one the time
 # between a chime and its answer does not count in the file's samples (Sol's review of #156 at
 # 053df77c). So where the fake arecord truly overran (its own log, overruns), which the driver must
-# name, the case falls back to first_audio: capture_unbroken prints a NOTE, checks the fallback's
-# NOTE, and is false, and the caller holds the case to what the fallback can say. It counts nothing:
+# name, the case falls back to first_audio: capture_unbroken prints a NOTE and is false, and the
+# caller holds the case to what the fallback can say. The driver prints the fallback's per-answer
+# NOTE ("the recording is not shown continuous") only once it classifies a stop's next answer, and
+# an early UNKNOWN of the start-only bounds can come before that, so the NOTE is checked only where
+# the driver got that far (fallback_classified; Sol's review of #213 at 9ed005e0). It counts nothing:
 # a case with no overrun can still fall back by design (no audible lines, a disruption), so only a
 # chime case whose own chime-relative checks passed counts (chime_counted).
 capture_unbroken() {
@@ -2476,7 +2504,7 @@ capture_unbroken() {
   else
     return 0
   fi
-  expect_line "$1" 'the recording is not shown continuous'
+  fallback_classified "$1" && expect_line "$1" 'the recording is not shown continuous'
   return 1
 }
 
@@ -2509,10 +2537,40 @@ expect_discontinuity() {
   check_failed "$name: with no overrun from the fake, no line holds $(printf '"%s" ' "$@"); output: $(tr '\n' '|' <"$root/$name/out")"
 }
 
+# After an overrun the recording's early bounds come from its start alone, and a sampler the load held
+# back before arecord's header leaves them too early to decide some windows. The driver then reads
+# UNKNOWN for one of these reasons, and which one it reaches first depends on how early the start
+# was. Before it classifies a stop's next answer after its chime (start_only_early_re): the chime's
+# own window, or the speech up to the stop. After it (classified_re), once it has printed the
+# per-answer NOTE that the recording is not shown continuous: the answer against its first_audio,
+# the tail's late bound, or the calibration; the fallback's own FAIL is such a line too.
+readonly start_only_early_re="^UNKNOWN: playback-cancel stop [0-9]+: (the rig microphone did not hear the speech up to the stop, so it cannot time the cancel|a sound at the rig microphone starts between -?[0-9]+ and -?[0-9]+ ms from the next question's wake_heard, so whether it is the chime, or audio before it, is not known|a sound at the rig microphone may start where the next question's chime belongs before the one that certainly does)"
+readonly classified_re="^(UNKNOWN: playback-cancel stop [0-9]+: a sound at the rig microphone starts between -?[0-9]+ and -?[0-9]+ ms from the next answer's first audio, after the chime|UNKNOWN: playback-cancel: stop [0-9]+'s speech was heard at the rig microphone up to |UNKNOWN: playback-cancel: (a sound at the rig microphone (starts between .* from when ghost-wispr play-sound played the wake sound alone, so whether it is|may start before the one that starts while ghost-wispr play-sound played the wake sound alone, so which one is) the wake sound is not known|another sound at the rig microphone may start )|FAIL: playback-cancel stop [0-9]+: a sound at the rig microphone starts -?[0-9]+ ms after the next question's chime ends)"
+
+# fallback_classified NAME: NAME's driver reached the classification of a stop's next answer after
+# its chime: it passed, or it printed a line it prints only after that (classified_re).
+fallback_classified() {
+  passed "$1" || grep -Eq -- "$classified_re" "$root/$1/out"
+}
+
+# expect_start_only_verdict NAME: a good cancel whose recording fell back to its start-only bounds (a
+# true overrun, or an UNWATCHED the fake agrees with: capture_unbroken): never FAIL, and PASS or an
+# UNKNOWN those bounds permit (start_only_early_re, classified_re). Any other UNKNOWN, such as a
+# poller that never saw the stream, is no answer of imprecise bounds and fails (Sol's review of #213
+# at 9ed005e0, where cancel-slow-wc and cancel-long-wake read the first early reason).
+expect_start_only_verdict() {
+  expect_rc "$1" 0 2
+  expect_no_line "$1" 'FAIL: playback-cancel'
+  if ! passed "$1" && ! grep -Eq -e "$start_only_early_re" -e "$classified_re" -- "$root/$1/out"; then
+    check_failed "$1: after its fallback to the start-only bounds, no line is an UNKNOWN those bounds permit; output: $(tr '\n' '|' <"$root/$1/out")"
+  fi
+}
+
 # expect_load_case NAME: a load case. With no overrun, it must PASS, each answer timed against its
 # chime: an UNKNOWN there stays a failure of the acceptance line. Only in a run where the fake truly
-# overran (capture_unbroken) may it fall back to first_audio, and then it must not FAIL; it may read
-# UNKNOWN, #146's stated limit, the honest answer across a break in the recording.
+# overran (capture_unbroken) may it fall back to first_audio, and then it must not FAIL: PASS, or an
+# UNKNOWN the start-only bounds permit (expect_start_only_verdict), #146's stated limit, the honest
+# answer across a break in the recording.
 expect_load_case() {
   if chime_case "$1"; then
     expect_rc "$1" 0
@@ -2521,8 +2579,7 @@ expect_load_case() {
     chime_counted "$1"
     return
   fi
-  expect_rc "$1" 0 2
-  expect_no_line "$1" 'FAIL: playback-cancel'
+  expect_start_only_verdict "$1"
   first_audio_counted "$1"
 }
 
@@ -2957,6 +3014,17 @@ launch cancel-leak-in-queue-latency long,asound,stop-rounds-2,leak-in-queue,devi
 launch cancel-latency long,asound,stop-rounds-2,device-latency-25 yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-no-audible long,asound,stop-rounds-2,no-audible yes -- $cancel_args
+# The same good cancel with the fake's capture dated from the driver's own start: the sampler's last
+# read before arecord's header, which the sampler prints ("started US") once the first samples land
+# (arecord-start-at-sampler), the earliest start the driver's evidence allows. Every early bound
+# taken from the start is then exact but for the clock's 200 ppm and the 2 ms the microphone may
+# take, so the answer, heard 30 ms after its first_audio, is placed after it however late the
+# sampler, arecord or the driver ran, as long as the stop rounds fall in the recording's first two
+# minutes (200 ppm of 2 minutes is 24 ms); an overrun the load brings changes nothing, as the
+# start-only bounds are the exact ones. A PASS against first_audio in every run: the positive
+# fixture of first_audio_cases (Sol's review of #213 at 9ed005e0).
+# shellcheck disable=SC2086
+launch cancel-no-audible-exact-start long,asound,stop-rounds-2,no-audible,arecord-start-at-sampler yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-leak-in-queue-no-audible long,asound,stop-rounds-2,leak-in-queue,no-audible yes -- $cancel_args
 # shellcheck disable=SC2086
@@ -4085,22 +4153,39 @@ if capture_unbroken cancel-no-audible; then
     expect_line cancel-no-audible "from the next answer's first audio, after the chime, so whether it is audio of the cancelled answer is not known"
   fi
 else
-  expect_rc cancel-no-audible 0 2
+  expect_start_only_verdict cancel-no-audible
 fi
 first_audio_counted cancel-no-audible
 expect_no_line cancel-no-audible "FAIL: playback-cancel"
 expect_restored cancel-no-audible
+# cancel-no-audible-exact-start places its answers after their first_audio whatever the load, so it
+# passes against first_audio in every run and counts toward first_audio_cases; a driver that reads
+# UNKNOWN on the first_audio path fails it, and the guard with it.
+fake_overran cancel-no-audible-exact-start || true
+expect_rc cancel-no-audible-exact-start 0
+expect_line cancel-no-audible-exact-start "PASS: playback-cancel: no stop's speech was heard at the rig microphone 20 ms after it"
+expect_line cancel-no-audible-exact-start "so a sound after its chime is timed against the answer's first_audio"
+[[ -s $root/cancel-no-audible-exact-start/state/start-synced ]] \
+  || check_failed "cancel-no-audible-exact-start: the fake did not date its capture from the driver's start"
+first_audio_counted cancel-no-audible-exact-start
+expect_restored cancel-no-audible-exact-start
 expect_rc cancel-leak-in-queue-no-audible 0 2
-capture_unbroken cancel-leak-in-queue-no-audible \
-  && expect_line cancel-leak-in-queue-no-audible 'the timing log gives no audible times for the chime and the answer, so a sound after its chime is timed against the answer'
+if capture_unbroken cancel-leak-in-queue-no-audible; then
+  expect_line cancel-leak-in-queue-no-audible 'the timing log gives no audible times for the chime and the answer, so a sound after its chime is timed against the answer'
+else
+  expect_start_only_verdict cancel-leak-in-queue-no-audible
+fi
 expect_no_line cancel-leak-in-queue-no-audible "FAIL: playback-cancel"
 expect_restored cancel-leak-in-queue-no-audible
 expect_rc cancel-leak-before-first-no-audible 1
 expect_line cancel-leak-before-first-no-audible "after the next question's chime ends, before its answer's first audio"
 expect_restored cancel-leak-before-first-no-audible
 expect_rc cancel-leak-in-queue-disrupted 0 2
-capture_unbroken cancel-leak-in-queue-disrupted \
-  && expect_line cancel-leak-in-queue-disrupted "the speaker had 1 disruptions (replays, underruns or failures) between the chime's audible time and the answer's"
+if capture_unbroken cancel-leak-in-queue-disrupted; then
+  expect_line cancel-leak-in-queue-disrupted "the speaker had 1 disruptions (replays, underruns or failures) between the chime's audible time and the answer's"
+else
+  expect_start_only_verdict cancel-leak-in-queue-disrupted
+fi
 expect_no_line cancel-leak-in-queue-disrupted "FAIL: playback-cancel"
 expect_restored cancel-leak-in-queue-disrupted
 if chime_case cancel-leak-in-queue-own-audible; then
@@ -4163,8 +4248,7 @@ expect_restored cancel-clock-fast
 if capture_unbroken cancel-clock-slow; then
   expect_rc cancel-clock-slow 0
 else
-  expect_rc cancel-clock-slow 0 2
-  expect_no_line cancel-clock-slow "FAIL: playback-cancel"
+  expect_start_only_verdict cancel-clock-slow
 fi
 expect_restored cancel-clock-slow
 # A 21 ms tail with the rig clock 200 ppm fast: over the bound at its late bound, and never over it
@@ -4351,8 +4435,10 @@ if ((chime_cases == 0)); then
   fi
 fi
 printf 'NOTE: %d cases decided by the chime path\n' "$chime_cases"
+# cancel-no-audible-exact-start passes against first_audio in every run of a sound driver, so a run
+# that counts no such pass has a driver that reads UNKNOWN on that path, or a fixture that broke.
 ((first_audio_cases > 0)) \
-  || check_failed "0 good cancels decided against the answer's first_audio: each such case read UNKNOWN, so the path was not tested"
+  || check_failed "0 good cancels decided against the answer's first_audio, not even cancel-no-audible-exact-start, whose answers its fake places after their first_audio: the first_audio path was not tested"
 printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_audio_cases"
 
 # The driver compares times on the monotonic clock only: bash's wall clock serves journalctl's
