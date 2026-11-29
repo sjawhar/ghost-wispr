@@ -107,8 +107,8 @@ type callState struct {
 	gate     linkHold
 	target   time.Duration // the call input's jitter target
 	build    string
-	path     string // of callLinkVersionsFile
-	callPath string // of callStateFile
+	path     string               // of callLinkVersionsFile
+	callPath string               // of callStateFile
 	syncFile func(*os.File) error // syncs a kept file, or its directory, to the disk
 	log      *slog.Logger
 
@@ -185,7 +185,7 @@ func newCallState(ctx context.Context, cfg *callLinkConfig) *callState {
 		defer s.mu.Unlock()
 		s.kept.Broadcast()
 	})
-	go s.keep(callEffects{call: saved, versions: s.versions})
+	go s.keep(&callEffects{call: saved, versions: s.versions})
 	s.waitKept()
 	return s
 }
@@ -571,7 +571,7 @@ func (s *callState) settle() {
 // lost and back meanwhile releases the gate as soon as keep holds it, or
 // never holds it. Applied is what the gate and the files held when keep
 // started; a write that fails is logged, and the next ask tries it again.
-func (s *callState) keep(applied callEffects) {
+func (s *callState) keep(applied *callEffects) {
 	defer func() {
 		s.mu.Lock()
 		s.keepEnded = true

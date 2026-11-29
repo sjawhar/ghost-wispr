@@ -145,7 +145,9 @@ func TestTheAuthLinesAreWrittenAtEveryLogLevel(t *testing.T) {
 				mux.HandleFunc(pattern, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 			}
 			h := a.Wrap(mux, mux)
-			send := func(c caller, target string) { h.ServeHTTP(httptest.NewRecorder(), c.request(http.MethodGet, target, nil)) }
+			send := func(c caller, target string) {
+				h.ServeHTTP(httptest.NewRecorder(), c.request(http.MethodGet, target, nil))
+			}
 			a.LogCount()
 			level.Set(logging.ParseLevel("error")) // the highest log_level, for a while inside the hour
 			send(viaServe("100.64.1.2"), "/api/status")

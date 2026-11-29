@@ -64,11 +64,10 @@ func testTable(enforce bool) config.Auth {
 
 // caller is who sends a test request, and how it reaches the listener.
 type caller struct {
-	remote        string   // the connection's address
-	forwardedFor  []string // each X-Forwarded-For header
-	login         string   // Tailscale-User-Login
-	token         string   // the bearer token
-	authorization []string // each Authorization header as written, in place of the token's
+	remote       string   // the connection's address
+	forwardedFor []string // each X-Forwarded-For header
+	login        string   // Tailscale-User-Login
+	token        string   // the bearer token
 }
 
 // thePi is a process on the Pi itself.
@@ -94,9 +93,6 @@ func (c caller) request(method, target string, body io.Reader) *http.Request {
 	}
 	if c.token != "" {
 		r.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	for _, value := range c.authorization {
-		r.Header.Add("Authorization", value)
 	}
 	return r
 }
@@ -639,9 +635,15 @@ func TestTheAuthorizationHeaderNamesOneBearerToken(t *testing.T) {
 		{"a bare Bearer", []string{"Bearer"}, invalid},
 		{"Bearer and a space", []string{"Bearer "}, invalid},
 	} {
-		c := member
-		c.authorization = tc.values
-		if _, p := rig.get(t, c, "/api/status"); p != tc.want {
+		r := member.request(http.MethodGet, "/api/status", nil)
+		for _, value := range tc.values {
+			r.Header.Add("Authorization", value)
+		}
+		rig.handler.ServeHTTP(httptest.NewRecorder(), r) // observed: every request is served
+		rig.mu.Lock()
+		p := rig.served[len(rig.served)-1]
+		rig.mu.Unlock()
+		if p != tc.want {
 			t.Errorf("%s: a member's request with those Authorization headers is %+v, want %+v", tc.name, p, tc.want)
 		}
 	}
