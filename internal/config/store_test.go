@@ -226,6 +226,30 @@ func TestStore_Get_ReturnsCopyOfPresets(t *testing.T) {
 	}
 }
 
+// TestStore_Get_ReturnsCopyOfTheAuthTable fails if a change to the auth
+// table of a config Get returned changes the store's: the authorization
+// table is the Pi's access control, and only a config load sets it.
+func TestStore_Get_ReturnsCopyOfTheAuthTable(t *testing.T) {
+	clearEnv(t)
+	path := writeConfig(t, "auth:\n  member_domains: [example.com]\n  rows:\n    - {kind: member, routes: api}\n")
+	store, _, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+
+	cfg := store.Get()
+	if len(cfg.Auth.Rows) != 1 || len(cfg.Auth.MemberDomains) != 1 {
+		t.Fatalf("auth loaded as %+v, want one row and one member domain", cfg.Auth)
+	}
+	cfg.Auth.Rows[0] = AuthRow{Kind: PrincipalAccount, Email: "x@example-project.iam.gserviceaccount.com", Routes: RoutesCall}
+	cfg.Auth.MemberDomains[0] = "evil.example"
+
+	cfg2 := store.Get()
+	if cfg2.Auth.Rows[0].Kind != PrincipalMember || cfg2.Auth.MemberDomains[0] != "example.com" {
+		t.Fatalf("a change to a copy's auth table reached the store: %+v", cfg2.Auth)
+	}
+}
+
 // TestStore_ConcurrentAccess fails if concurrent saves lose one another's
 // change, in memory or in the local settings file: each adds its own preset,
 // and a store reopened from the files must hold all of them.
