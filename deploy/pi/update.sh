@@ -29,6 +29,28 @@ if [[ ! -r $lib ]]; then
 fi
 # shellcheck source=/dev/null
 source "$lib"
+# The functions of pi-lib.sh that this script calls. A run cut short between its renames of update.sh
+# and pi-lib.sh, by the launcher's limit or a power cut, can leave this script beside an older
+# library, such as one with no durable_rename. Each install and each rollback would then fail at
+# the first call, with exit 10, which the launcher counts as an ordinary failure, and the Pi would
+# keep the half-replaced pair until the 11th failed run. So, before it changes anything, this script
+# exits 2, a broken update.sh, when its library lacks one of them: the launcher then runs
+# update.sh.prev with pi-lib.sh.prev, a pair that ran together, at once, and that pair installs the
+# release again (GPT-6.1 Sol's review of #212, round 2). update_test.sh's whole-set holds that this
+# list names each pi-lib.sh function the script calls.
+readonly LIB_FUNCTIONS=(durable_rename durable_remove render_config env_kept_lines env_secret_lines
+  config_override_names manager_override_names unit_drop_ins serve_conf_lines device_tailnet_name
+  serve_lines_from_status bootstrap_drift journald_conf_values journald_value journald_expected
+  journald_running journald_differences)
+lib_missing=()
+for lib_function in "${LIB_FUNCTIONS[@]}"; do
+  declare -F "$lib_function" >/dev/null || lib_missing+=("$lib_function")
+done
+if ((${#lib_missing[@]})); then
+  printf 'ghost-wispr update: its library %s does not define %s, so it is another release'\''s library; nothing was changed, and the launcher runs update.sh.prev\n' \
+    "$lib" "${lib_missing[*]}" >&2
+  exit 2
+fi
 
 readonly DEPLOY_DIR="${GHOST_WISPR_DEPLOY_DIR:-/opt/ghost-wispr}"
 readonly UNIT_DIR="${GHOST_WISPR_UNIT_DIR:-${HOME:-/home/ghost-wispr}/.config/systemd/user}"
@@ -52,8 +74,11 @@ readonly CERTIFICATE_JOURNAL="$DEPLOY_DIR/device.crt.version.new"
 # A rollback reads the status of a recorder whose state it could not read again every RECHECK_EVERY
 # seconds, and at most ROLLBACK_READS times.
 readonly RECHECK_EVERY=120 ROLLBACK_READS=3
-# The deploy set, with the binary, ghost-wispr (C2).
-readonly SET_FILES=(ghost-wispr.yaml pi.env update.sh pi-lib.sh wait-for-network.sh wait-for-time-sync.sh
+# The deploy set, with the binary, ghost-wispr (C2). pi-lib.sh goes in before update.sh: a run cut
+# short between the two then leaves the update.sh before beside the new library, which runs while
+# each library only adds functions, and a library that lacks a function update.sh calls makes it
+# exit 2 before it changes anything (LIB_FUNCTIONS).
+readonly SET_FILES=(ghost-wispr.yaml pi.env pi-lib.sh update.sh wait-for-network.sh wait-for-time-sync.sh
   ghost-wispr.service 99-ghost-wispr.rules logind-power-key.conf journald-ghost-wispr.conf)
 readonly PROVISIONING_FILES=(provision.sh ghost-wispr-update-launcher.sh ghost-wispr-update.service
   ghost-wispr-update.timer serve.conf)

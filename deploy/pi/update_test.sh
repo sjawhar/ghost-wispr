@@ -20,13 +20,13 @@ readonly pi="$work_dir/pi"
 readonly opt="$pi/opt" units="$pi/units" root="$pi/root" state="$pi/state" device_key="$pi/key.pem"
 readonly releases="$work_dir/releases" bin="$work_dir/bin" timeout_bin="$work_dir/timeout-bin" fakes="$work_dir/fakes"
 
-# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), and the two of GPT-6.1 Sol's
-# review of #212, durable-writes and power-cut, each of which begin names.
+# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), and those of GPT-6.1 Sol's
+# reviews of #212, durable-writes, power-cut and half-replaced-updater, each of which begin names.
 readonly case_names=(whole-set system-files-unchanged env-lines local-settings-untouched override-refused
   drop-in-refused rollback-whole-set journald-activation partial-install same-commit-different-set transition
   no-binary-yet prev-copy-by-rename busy-session busy-call busy-during-download held-link-versions bad-manifest
   secrets-only-change secrets-read-fails pi-secrets-hangs certificate release-and-certificate secrets-mode
-  drift launcher unit-limits durable-writes power-cut)
+  drift launcher half-replaced-updater unit-limits durable-writes power-cut)
 current_case=setup
 ran_cases=' '
 
@@ -1385,6 +1385,27 @@ if ! sourced=$(
   fail "pi-lib.sh could not be sourced beside its caller's readonly DEPLOY_DIR and fail: $sourced"
 fi
 [[ $sourced == "the caller's fail" ]] || fail "pi-lib.sh changed its caller's fail or variables: $sourced"
+
+# update.sh's LIB_FUNCTIONS, which it checks its library defines before it changes anything
+# (half-replaced-updater), names each pi-lib.sh function update.sh calls, and only those. A call it
+# does not name would make a run on an older library fail at that call with exit 10, which the
+# launcher counts as an ordinary failure. Calls are read from every line but the list's and the
+# comment lines.
+lib_defined=$(sed -n 's/^\([a-z_][a-z_0-9]*\)() {$/\1/p' "$repo_root/deploy/pi/pi-lib.sh" | LC_ALL=C sort)
+[[ -n $lib_defined ]] || fail "control: no function definition read from pi-lib.sh"
+lib_named=$(awk '/^readonly LIB_FUNCTIONS=\(/ { on = 1 } on { last = /\)$/; gsub(/^readonly LIB_FUNCTIONS=\(|\)$/, ""); print } on && last { exit }' \
+  "$repo_root/deploy/pi/update.sh" | tr -s ' ' '\n' | grep . | LC_ALL=C sort)
+[[ -n $lib_named ]] || fail "update.sh has no LIB_FUNCTIONS list"
+lib_called=$(
+  awk '/^readonly LIB_FUNCTIONS=\(/ { on = 1 } !on && !/^[[:space:]]*#/ { print } on && /\)$/ { on = 0 }' \
+    "$repo_root/deploy/pi/update.sh" >"$work_dir/update-calls.sh"
+  while IFS= read -r function_name; do
+    if grep -qw -- "$function_name" "$work_dir/update-calls.sh"; then printf '%s\n' "$function_name"; fi
+  done <<<"$lib_defined"
+)
+[[ $lib_called == *durable_rename* ]] || fail "control: the read of update.sh's calls found no call of durable_rename"
+[[ $lib_named == "$lib_called" ]] || fail "update.sh's LIB_FUNCTIONS is not the set of pi-lib.sh functions it calls:
+$(diff <(printf '%s\n' "$lib_named") <(printf '%s\n' "$lib_called") || true)"
 
 # The config renderer: pi-lib.sh's render_config_with_drive, render_config and deployed_drive_id.
 # With a shared drive it keeps every template setting but the drive's three, adds the quoted drive
@@ -3657,6 +3678,58 @@ echo 10 >"$opt/update.failed-runs"
 run_launcher
 [[ $status == 10 && $(failed_runs) == 0 && $out != *'running update.sh.prev'* ]] \
   || fail "no update.sh.prev, the 11th failed run: exit $status, count $(failed_runs), output $out; want exit 10 and the count 0"
+
+# ---------------------------------------------------------------------------------------------------
+# half-replaced-updater: a run cut short between its renames of update.sh and pi-lib.sh, by the
+# launcher's limit or a power cut, leaves the update.sh of one release beside the pi-lib.sh of
+# another. Here the Pi runs main's pair at commit 533c7247 (testdata/update-533c7247), whose
+# pi-lib.sh has no durable_rename, and that update.sh installs this branch's set, update.sh before
+# pi-lib.sh as it orders the set, and is killed at its rename onto pi-lib.sh. The next night the
+# launcher runs this branch's update.sh on main's pi-lib.sh. It finds the functions it needs missing
+# and exits 2, a broken update.sh, before it changes anything, so the launcher runs update.sh.prev
+# with pi-lib.sh.prev, main's whole pair, at once, and that pair installs this branch's whole set.
+# Break it catches: an update.sh that runs on with a library that lacks what it calls, so its
+# install and its rollback each fail with exit 10, which the launcher counts as an ordinary failure:
+# the Pi keeps the half-replaced pair until the 11th failed run (GPT-6.1 Sol's review of #212, round 2).
+begin half-replaced-updater
+readonly base_pair=$script_dir/testdata/update-533c7247
+# The fixture is main's update.sh and pi-lib.sh at 533c7247, byte for byte (git show
+# 533c7247:deploy/pi/update.sh), so the case runs the pair a Pi ran before this branch.
+[[ $(sha "$base_pair/update.sh") == f12e81ef75cd4ccaf7ea86eb13acd1e974858b0c2218e963866033922c233e25 \
+  && $(sha "$base_pair/pi-lib.sh") == 07c441ab417e8f11376c2613ec5427042a7b315934b8ca1e778bc5bcf9e575a1 ]] \
+  || fail "$base_pair is not main's update.sh and pi-lib.sh at 533c7247"
+commit_base=$(printf '1%.0s' {1..40})
+commit_target=$(printf '2%.0s' {1..40})
+make_release base "$commit_base"
+for file in update.sh pi-lib.sh; do
+  { cat -- "$base_pair/$file" && printf '# release base\n'; } >"$releases/base/ghost-wispr-pi-deploy/$file"
+done
+pack_release base
+make_release target "$commit_target"
+pack_release target
+new_pi
+install_set base
+printf 'pi-lib.sh 1\n' >"$state/kill-at-rename"
+release=target run_update
+what="half-replaced-updater, main's update.sh killed at its rename onto pi-lib.sh"
+[[ $status == 137 && ! -e $state/kill-at-rename ]] || fail "$what: the run was not killed there: exit $status; output: $out"
+for file in update.sh pi-lib.sh; do
+  cmp -s -- "$releases/base/ghost-wispr-pi-deploy/$file" "$opt/$file.prev" || fail "$what: $file.prev is not main's $file"
+done
+if ! cmp -s -- "$releases/target/ghost-wispr-pi-deploy/update.sh" "$opt/update.sh" \
+  || ! cmp -s -- "$releases/base/ghost-wispr-pi-deploy/pi-lib.sh" "$opt/pi-lib.sh"; then
+  fail "$what: control: the Pi does not have this branch's update.sh beside main's pi-lib.sh"
+fi
+release=target run_launcher
+what='half-replaced-updater, the next night'
+if [[ $status != 0 || $out != *'ghost-wispr launcher: update.sh exited 2; running update.sh.prev'* ]] \
+  || ! grep -Fqx "ghost-wispr update: installed commit $commit_target (invocation test-invocation-9)" <<<"$out"; then
+  fail "$what: exit $status, failed runs $(failed_runs), output $out; want update.sh to exit 2 and update.sh.prev to install this branch's set"
+fi
+grep -Fq 'does not define durable_rename' <<<"$out" || fail "$what: update.sh did not name the function its library lacks: $out"
+expect_set_of "$what" target
+expect_verified "$what" target
+[[ $(failed_runs) == 0 ]] || fail "$what: the launcher counted $(failed_runs) failed runs, want 0"
 
 # ---------------------------------------------------------------------------------------------------
 # unit-limits: the update unit's one time limit is TimeoutStartSec=infinity, and it runs the

@@ -1166,6 +1166,13 @@ file exists, under the same limit. The launcher counts the runs that failed in a
 runs no `update.sh.prev`. A fallback run of `update.sh.prev` that installs a release keeps
 `update.sh.prev` and `pi-lib.sh.prev` as they are: they are the scripts that run, and a copy of the
 broken `update.sh` there would leave no update that runs once a second such release installs.
+A run cut short between its renames of `pi-lib.sh` and `update.sh` leaves one release's `update.sh`
+beside another's `pi-lib.sh`. `pi-lib.sh` goes in first, so the `update.sh` before reads the new
+library, which runs while a library only adds functions. `update.sh` checks, before it changes
+anything, that its `pi-lib.sh` defines each function it calls, and exits 2 when one is missing, so
+the launcher runs `update.sh.prev` and `pi-lib.sh.prev`, a pair that ran together, at once. That
+pair installs the release again. The update before this one installed `update.sh` first: a Pi
+whose update to this release is cut short there recovers this way the next night.
 
 At its start, each run, `update.sh secrets` too, puts right a certificate swap that a run cut short
 ("Renew the X.509 certificate"). Then it removes each staging directory

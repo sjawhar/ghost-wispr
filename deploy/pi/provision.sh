@@ -928,8 +928,11 @@ put_file "$script_dir/ghost-wispr-update-launcher.sh" "$DEPLOY_DIR/ghost-wispr-u
 for unit in ghost-wispr-update.service ghost-wispr-update.timer; do
   put_file "$script_dir/$unit" "$UNIT_DIR/$unit" 0644 || fail "could not install $unit"
 done
-put_file "$script_dir/update.sh" "$DEPLOY_DIR/update.sh" 0755 || fail "could not install update.sh"
+# pi-lib.sh before update.sh, as update.sh orders the set: a run cut short between the two leaves the
+# update.sh before beside the new library, and an update.sh beside a library that lacks a function
+# it calls exits 2, so the launcher runs update.sh.prev.
 put_file "$script_dir/pi-lib.sh" "$DEPLOY_DIR/pi-lib.sh" 0755 || fail "could not install pi-lib.sh"
+put_file "$script_dir/update.sh" "$DEPLOY_DIR/update.sh" 0755 || fail "could not install update.sh"
 put_file "$script_dir/pi.env" "$DEPLOY_DIR/pi.env" 0644 || fail "could not install pi.env"
 
 if $groups_changed; then
