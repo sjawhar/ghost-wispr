@@ -178,10 +178,13 @@ func callTexts(c *config.Call) *call.Texts {
 
 // linkConn is one connection of the link.
 type linkConn struct {
-	conn    *websocket.Conn
-	bridge  server.CallBridge
-	heard   atomic.Int64 // when the bridge's last message came, Unix nanoseconds on the link's clock
-	dropped int          // messages the reader could not take; read once it has ended
+	conn   *websocket.Conn
+	bridge server.CallBridge
+	heard  atomic.Int64 // when the bridge's last message came, Unix nanoseconds on the link's clock
+	// dropped counts the messages the reader did not take: an unreadable
+	// one, a frame Frames had no room for, a later hello. Only the reader
+	// writes it, and Serve reads it once the reader has ended.
+	dropped int
 }
 
 // heardControl is a control message of the bridge, and when it came.
@@ -306,16 +309,12 @@ func (l *piLink) run(ctx context.Context, lc *linkConn, q *call.SendQueue, contr
 		}
 		select {
 		case hc := <-controls:
-			switch hc.c.Type {
-			case call.TypePong:
-				if down {
-					down = false
-					l.state.linkBack(lc.bridge)
-				}
-			case call.TypeHello: // a second hello on one connection is dropped
-				lc.dropped++
-			default:
+			switch {
+			case hc.c.Type != call.TypePong:
 				l.state.apply(&hc.c, hc.at)
+			case down:
+				down = false
+				l.state.linkBack(lc.bridge)
 			}
 		case <-readDone:
 			return websocket.CloseGoingAway, "", "ended"
@@ -339,12 +338,14 @@ func earlier(a, b time.Time) time.Time {
 // read takes the bridge's messages until the connection fails or ctx ends.
 // Each message, readable or not, counts as heard. The call mix goes to the
 // call input here, so it never waits on the loop; a participant's frame goes
-// to Frames, and each control message to the loop. A pong's round trip is
-// counted here too, in the connection's order, so a frame read after it
-// finds it counted.
+// to Frames, and each control message to the loop, but a hello after the
+// first: the hello comes once on a connection, so a later one is dropped. A
+// pong's round trip is counted here too, in the connection's order, so a
+// frame read after it finds it counted.
 func (l *piLink) read(ctx context.Context, lc *linkConn, controls chan<- heardControl) error {
 	var buf bytes.Buffer
 	var f call.Frame // reused: the call input copies what it takes
+	helloSeen := false
 	for {
 		kind, r, err := lc.conn.NextReader()
 		if err != nil {
@@ -363,10 +364,11 @@ func (l *piLink) read(ctx context.Context, lc *linkConn, controls chan<- heardCo
 			continue
 		}
 		c, err := call.ParseControl(buf.Bytes())
-		if err != nil {
+		if err != nil || (c.Type == call.TypeHello && helloSeen) {
 			lc.dropped++
 			continue
 		}
+		helloSeen = helloSeen || c.Type == call.TypeHello
 		if c.Pong != nil {
 			// The pong echoes the ping's send time on the Pi's clock, so the
 			// round trip needs no offset. One that echoes a later time is

@@ -513,3 +513,46 @@ func TestCallSocketDoesNotHoldTheStop(t *testing.T) {
 		t.Errorf("at the app's stop the link ended with %v, want a close going away", ce)
 	}
 }
+
+// TestTheLinkCountsEachMessageItDrops fails if a second hello on one
+// connection, or a frame the Pi cannot read, is left out of the link's end
+// line (dropped=), or if two goroutines count them with no lock: the loop
+// took each later hello while the reader counted the frames, which go test
+// -race reports. The bridge sends a hello and then a frame, again and again,
+// so the reader counts a frame while the loop may still count the hello
+// before it; one pair finds that order about one time in three.
+func TestTheLinkCountsEachMessageItDrops(t *testing.T) {
+	const pairs = 50
+	logs := &linkLog{}
+	r := newLinkRigWith(t, linkRigOptions{log: logs.logger()})
+	b := r.linkUp(linkCallAccount, []int{1}, "")
+	r.waitLink(call.LinkUp)
+	for range pairs {
+		b.hello([]int{1}, "") // a later hello on the same connection
+		if err := b.conn.WriteMessage(websocket.BinaryMessage, []byte{0xff}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A frame after them all: once it reaches Frames, the Pi has read them.
+	b.frame(call.StreamParticipant, 0, 1, make([]int16, call.FrameSamples(call.StreamParticipant)))
+	select {
+	case <-r.link.Frames():
+	case <-time.After(testWait):
+		t.Fatal("control: the frame after the dropped ones never reached Frames")
+	}
+	b.drop()
+	var ended string
+	r.waitFor("the link's end line", func() bool {
+		for line := range strings.Lines(logs.String()) {
+			var record struct{ Msg string }
+			if json.Unmarshal([]byte(line), &record) == nil && strings.HasPrefix(record.Msg, "CALL-LINK ended ") {
+				ended = record.Msg
+				return true
+			}
+		}
+		return false
+	})
+	if want := fmt.Sprintf(" dropped=%d ", 2*pairs); !strings.Contains(ended+" ", want) {
+		t.Errorf("the link's end line = %q, want%s: each later hello and each unreadable frame", ended, strings.TrimRight(want, " "))
+	}
+}
