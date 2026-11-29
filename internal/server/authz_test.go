@@ -64,10 +64,11 @@ func testTable(enforce bool) config.Auth {
 
 // caller is who sends a test request, and how it reaches the listener.
 type caller struct {
-	remote       string   // the connection's address
-	forwardedFor []string // each X-Forwarded-For header
-	login        string   // Tailscale-User-Login
-	token        string   // the bearer token
+	remote        string   // the connection's address
+	forwardedFor  []string // each X-Forwarded-For header
+	login         string   // Tailscale-User-Login
+	token         string   // the bearer token
+	authorization []string // each Authorization header as written, in place of the token's
 }
 
 // thePi is a process on the Pi itself.
@@ -93,6 +94,9 @@ func (c caller) request(method, target string, body io.Reader) *http.Request {
 	}
 	if c.token != "" {
 		r.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	for _, value := range c.authorization {
+		r.Header.Add("Authorization", value)
 	}
 	return r
 }
@@ -606,6 +610,40 @@ func TestABadTokenNeverFallsBackToTheLogin(t *testing.T) {
 	want := `AUTH-WOULD-REFUSE kind=invalid principal=- route="GET /api/status" source=` + tailnetAddr
 	if got := withPrefix(observed.log.messages(t), "AUTH-"); !slices.Equal(got, []string{want}) {
 		t.Errorf("auth log = %q, want %q", got, want)
+	}
+}
+
+// TestTheAuthorizationHeaderNamesOneBearerToken fails if a request with a
+// second Authorization header beside a bearer one, in either order, is taken
+// as the token's account, which a proxy that adds its own header would give;
+// if the scheme's case decides whether a token counts (RFC 9110 makes it
+// case-insensitive); or if a bare Bearer with no token is taken as no
+// token at all, which would let the request fall back to the member's
+// login. Each such request names a token the authorizer cannot read, and is
+// invalid. The control, the same token alone, is its account.
+func TestTheAuthorizationHeaderNamesOneBearerToken(t *testing.T) {
+	rig := newAuthzRig(t, testTable(false), testAudience)
+	dev := rig.keys.rs256(t, idClaims(devAccount))
+	member := viaServe(tailnetAddr).withLogin(memberLogin)
+	invalid := Principal{Kind: principalInvalid, Name: "-"}
+	account := Principal{Kind: config.PrincipalAccount, Name: devAccount}
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   Principal
+	}{
+		{"control: the token alone", []string{"Bearer " + dev}, account},
+		{"Basic, then Bearer", []string{"Basic eDp5", "Bearer " + dev}, invalid},
+		{"Bearer, then Basic", []string{"Bearer " + dev, "Basic eDp5"}, invalid},
+		{"a lowercase bearer", []string{"bearer " + dev}, account},
+		{"a bare Bearer", []string{"Bearer"}, invalid},
+		{"Bearer and a space", []string{"Bearer "}, invalid},
+	} {
+		c := member
+		c.authorization = tc.values
+		if _, p := rig.get(t, c, "/api/status"); p != tc.want {
+			t.Errorf("%s: a member's request with those Authorization headers is %+v, want %+v", tc.name, p, tc.want)
+		}
 	}
 }
 
