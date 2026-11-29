@@ -1,0 +1,300 @@
+package call
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+)
+
+// The call mix's stream on the Pi (C2 stream 1) and the office stream on the
+// bridge (stream 3): the two streams a jitter buffer holds.
+const (
+	mixRate, mixFrame       = 24000, 480
+	officeRate, officeFrame = 16000, 320
+)
+
+// level is one frame of samples that all hold v, so a test can tell which
+// frame each sample it reads came from.
+func level(v int16, n int) []int16 {
+	pcm := make([]int16, n)
+	for i := range pcm {
+		pcm[i] = v
+	}
+	return pcm
+}
+
+// frameLevels reads the buffer one frame at a time, k frames, and returns the
+// value of each frame read, failing the test if a frame read holds more than
+// one value: it must line up with the frames pushed.
+func frameLevels(t *testing.T, b *JitterBuffer, frame, k int) []int16 {
+	t.Helper()
+	got := make([]int16, 0, k)
+	buf := make([]int16, frame)
+	for range k {
+		b.Read(buf)
+		for _, s := range buf {
+			if s != buf[0] {
+				t.Fatalf("a frame read holds %d and %d: the reads do not line up with the frames", buf[0], s)
+			}
+		}
+		got = append(got, buf[0])
+	}
+	return got
+}
+
+// TestJitterBufferStartsAtTheTarget fails if the buffer plays a frame before
+// it holds its target and a frame, so that the frame that came last waits the
+// target before it plays, or does not play once it does. Reads before then
+// give silence and do not move the read position: the frames wait.
+func TestJitterBufferStartsAtTheTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		rate, frame   int
+		target        time.Duration
+		framesToStart int
+	}{
+		{"the call mix at 80 ms", mixRate, mixFrame, 80 * time.Millisecond, 5},
+		{"the call mix at 120 ms", mixRate, mixFrame, 120 * time.Millisecond, 7},
+		{"the office stream at 40 ms", officeRate, officeFrame, 40 * time.Millisecond, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewJitterBuffer(tc.rate, tc.frame, tc.target)
+			if got, want := b.MeanTarget(), tc.target+10*time.Millisecond; got != want {
+				t.Fatalf("mean target = %v, want %v: the target and half a 20 ms frame", got, want)
+			}
+			for k := range tc.framesToStart - 1 {
+				b.Push(uint32(k), level(int16(k+1), tc.frame))
+				if got := frameLevels(t, b, tc.frame, 1); got[0] != 0 || b.Playing() {
+					t.Fatalf("with %v held, under the %v target and a frame, a read gave %d and playing is %t; want silence and waiting", b.Depth(), tc.target, got[0], b.Playing())
+				}
+			}
+			b.Push(uint32(tc.framesToStart-1), level(int16(tc.framesToStart), tc.frame))
+			if d := b.Depth(); d != tc.target+20*time.Millisecond {
+				t.Fatalf("depth = %v after %d frames, want %v and a frame", d, tc.framesToStart, tc.target)
+			}
+			want := make([]int16, tc.framesToStart)
+			for k := range want {
+				want[k] = int16(k + 1)
+			}
+			if got := frameLevels(t, b, tc.frame, tc.framesToStart); !slices.Equal(got, want) || !b.Playing() {
+				t.Fatalf("at the target the reads gave %v (playing %t), want every frame in order: %v", got, b.Playing(), want)
+			}
+		})
+	}
+}
+
+// TestJitterBufferOrdersBySequence fails if frames that come out of order play
+// in the order they came rather than by sequence number.
+func TestJitterBufferOrdersBySequence(t *testing.T) {
+	b := NewJitterBuffer(mixRate, mixFrame, 80*time.Millisecond)
+	for _, seq := range []uint32{10, 12, 11, 14, 13} {
+		b.Push(seq, level(int16(seq), mixFrame))
+	}
+	if got, want := frameLevels(t, b, mixFrame, 5), []int16{10, 11, 12, 13, 14}; !slices.Equal(got, want) {
+		t.Fatalf("frames played %v, want %v", got, want)
+	}
+	if s := b.Stats(); s.Frames != 5 || s.Late != 0 || s.Repeated != 0 || s.Missing != 0 {
+		t.Fatalf("stats = %+v, want 5 frames and nothing else counted", s)
+	}
+}
+
+// TestJitterBufferDropsTheOldestBeyondItsLimit fails if the buffer holds more
+// than JitterLimit from its read position to its newest frame's end, or drops
+// anything but the oldest audio to stay within it, or does not count it.
+func TestJitterBufferDropsTheOldestBeyondItsLimit(t *testing.T) {
+	b := NewJitterBuffer(mixRate, mixFrame, 80*time.Millisecond)
+	for k := range 20 { // 400 ms
+		b.Push(uint32(k), level(int16(k+1), mixFrame))
+		if d := b.Depth(); d > JitterLimit {
+			t.Fatalf("depth = %v after frame %d, over the %v limit", d, k, JitterLimit)
+		}
+	}
+	if d := b.Depth(); d != JitterLimit {
+		t.Fatalf("depth = %v, want the %v limit", d, JitterLimit)
+	}
+	if s := b.Stats(); s.Dropped != 5 {
+		t.Fatalf("dropped = %d frames, want the 5 oldest (100 ms)", s.Dropped)
+	}
+	want := make([]int16, 15)
+	for k := range want {
+		want[k] = int16(k + 6)
+	}
+	if got := frameLevels(t, b, mixFrame, 15); !slices.Equal(got, want) {
+		t.Fatalf("frames played %v, want the newest 15: %v", got, want)
+	}
+
+	// Mid-frame: the read position inside a frame, the limit still counts
+	// from it, and the dropped frame is the one being read.
+	b = NewJitterBuffer(mixRate, mixFrame, 80*time.Millisecond)
+	for k := range 15 {
+		b.Push(uint32(k), level(int16(k+1), mixFrame))
+	}
+	half := make([]int16, mixFrame/2)
+	b.Read(half)
+	b.Push(15, level(16, mixFrame))
+	if d := b.Depth(); d > JitterLimit {
+		t.Fatalf("depth = %v with the read position mid-frame, over the %v limit", d, JitterLimit)
+	}
+	if s := b.Stats(); s.Dropped != 1 {
+		t.Fatalf("dropped = %d frames, want the one being read", s.Dropped)
+	}
+	if got := frameLevels(t, b, mixFrame, 1); got[0] != 2 {
+		t.Fatalf("after the drop the next frame read is %d, want frame 2", got[0])
+	}
+}
+
+// TestJitterBufferCountsALateAndARepeatedFrame fails if a frame whose time has
+// played, or a frame the buffer already holds, changes what plays or goes
+// uncounted.
+func TestJitterBufferCountsALateAndARepeatedFrame(t *testing.T) {
+	b := NewJitterBuffer(mixRate, mixFrame, 40*time.Millisecond)
+	for seq := uint32(0); seq < 3; seq++ {
+		b.Push(seq, level(int16(seq+1), mixFrame))
+	}
+	if got := frameLevels(t, b, mixFrame, 2); !slices.Equal(got, []int16{1, 2}) {
+		t.Fatalf("first two frames %v, want [1 2]", got)
+	}
+	b.Push(1, level(99, mixFrame)) // its time has played
+	b.Push(2, level(98, mixFrame)) // held already
+	b.Push(3, level(4, mixFrame))
+	if got := frameLevels(t, b, mixFrame, 2); !slices.Equal(got, []int16{3, 4}) {
+		t.Fatalf("next frames %v, want [3 4]: a late or repeated frame changed what played", got)
+	}
+	if s := b.Stats(); s.Late != 1 || s.Repeated != 1 || s.Frames != 4 {
+		t.Fatalf("stats = %+v, want 4 frames taken, 1 late, 1 repeated", s)
+	}
+}
+
+// TestJitterBufferPlaysSilenceForAMissingFrame fails if the buffer closes up a
+// frame that never came (which would move every later frame early), plays
+// anything but silence for it, or does not count it.
+func TestJitterBufferPlaysSilenceForAMissingFrame(t *testing.T) {
+	b := NewJitterBuffer(mixRate, mixFrame, 80*time.Millisecond)
+	for _, seq := range []uint32{0, 1, 3, 4} {
+		b.Push(seq, level(int16(seq+1), mixFrame))
+	}
+	if got, want := frameLevels(t, b, mixFrame, 5), []int16{1, 2, 0, 4, 5}; !slices.Equal(got, want) {
+		t.Fatalf("frames played %v, want %v", got, want)
+	}
+	if s := b.Stats(); s.Missing != 1 {
+		t.Fatalf("missing = %d, want 1", s.Missing)
+	}
+}
+
+// TestJitterBufferWaitsForTheTargetAgainAfterRunningEmpty fails if a buffer
+// that ran empty plays each frame as it comes, with no depth left for the next
+// delay, rather than starting again at its target depth, or does not count
+// the underrun.
+func TestJitterBufferWaitsForTheTargetAgainAfterRunningEmpty(t *testing.T) {
+	b := NewJitterBuffer(mixRate, mixFrame, 20*time.Millisecond)
+	b.Push(0, level(1, mixFrame))
+	b.Push(1, level(2, mixFrame))
+	if got := frameLevels(t, b, mixFrame, 3); !slices.Equal(got, []int16{1, 2, 0}) {
+		t.Fatalf("frames played %v, want [1 2 0]: the two frames, then silence", got)
+	}
+	if b.Playing() || b.Stats().Underruns != 1 {
+		t.Fatalf("playing %t, underruns %d after running empty; want waiting and 1", b.Playing(), b.Stats().Underruns)
+	}
+	b.Push(2, level(3, mixFrame))
+	if got := frameLevels(t, b, mixFrame, 1); got[0] != 0 {
+		t.Fatalf("with one frame held, under the target, a read gave %d; want silence", got[0])
+	}
+	b.Push(3, level(4, mixFrame))
+	if got := frameLevels(t, b, mixFrame, 2); !slices.Equal(got, []int16{3, 4}) {
+		t.Fatalf("at the target again the reads gave %v, want [3 4]", got)
+	}
+
+	// After running empty, frames lost on the way leave a gap before the
+	// next frame: the buffer starts again at that frame, not at the gap.
+	b = NewJitterBuffer(mixRate, mixFrame, 20*time.Millisecond)
+	b.Push(0, level(1, mixFrame))
+	b.Push(1, level(2, mixFrame))
+	frameLevels(t, b, mixFrame, 3)
+	b.Push(5, level(6, mixFrame))
+	b.Push(6, level(7, mixFrame))
+	if got := frameLevels(t, b, mixFrame, 2); !slices.Equal(got, []int16{6, 7}) {
+		t.Fatalf("after a gap the reads gave %v, want [6 7]: the gap is not played", got)
+	}
+	if s := b.Stats(); s.Missing != 0 {
+		t.Fatalf("missing = %d, want 0: no frame time inside the played audio went missing", s.Missing)
+	}
+}
+
+// TestJitterBufferStartsAgainAtASequenceJump fails if a frame whose sequence
+// number lies further from the frames held than the buffer can hold, ahead or
+// behind, as from a bridge that started again, silences the call: the buffer
+// starts again from it, at its target depth, and counts it.
+func TestJitterBufferStartsAgainAtASequenceJump(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		next uint32
+	}{
+		{"ahead", 1000},
+		{"behind", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewJitterBuffer(mixRate, mixFrame, 20*time.Millisecond)
+			b.Push(500, level(1, mixFrame))
+			b.Push(501, level(2, mixFrame))
+			frameLevels(t, b, mixFrame, 2)
+			b.Push(tc.next, level(7, mixFrame))
+			b.Push(tc.next+1, level(8, mixFrame))
+			if got := frameLevels(t, b, mixFrame, 2); !slices.Equal(got, []int16{7, 8}) {
+				t.Fatalf("after the jump the reads gave %v, want [7 8]", got)
+			}
+			if s := b.Stats(); s.Restarts != 1 || s.Late != 0 {
+				t.Fatalf("stats = %+v, want 1 restart and nothing late", s)
+			}
+		})
+	}
+}
+
+// TestJitterBufferFollowsTheSequenceAcrossItsWrap fails if sequence numbers
+// that wrap past 2^32 - 1 to 0 are taken as a jump rather than the next frames.
+func TestJitterBufferFollowsTheSequenceAcrossItsWrap(t *testing.T) {
+	b := NewJitterBuffer(mixRate, mixFrame, 60*time.Millisecond)
+	for k, seq := range []uint32{1<<32 - 2, 1<<32 - 1, 0, 1} {
+		b.Push(seq, level(int16(k+1), mixFrame))
+	}
+	if got, want := frameLevels(t, b, mixFrame, 4), []int16{1, 2, 3, 4}; !slices.Equal(got, want) {
+		t.Fatalf("frames played %v, want %v", got, want)
+	}
+	if s := b.Stats(); s.Restarts != 0 {
+		t.Fatalf("restarts = %d, want 0", s.Restarts)
+	}
+}
+
+// TestJitterBufferRefusesAFrameOfAnotherLength fails if a frame of another
+// length than the stream's 20 ms is taken.
+func TestJitterBufferRefusesAFrameOfAnotherLength(t *testing.T) {
+	b := NewJitterBuffer(mixRate, mixFrame, 20*time.Millisecond)
+	for _, n := range []int{0, mixFrame - 1, mixFrame + 1, officeFrame} {
+		b.Push(0, level(5, n))
+	}
+	if s := b.Stats(); s.Refused != 4 || s.Frames != 0 || b.Depth() != 0 {
+		t.Fatalf("stats = %+v, depth %v; want 4 refused and nothing held", s, b.Depth())
+	}
+}
+
+// TestJitterBufferKeepsItsTargetInBounds fails if a target outside what the
+// buffer can hold is taken as given: no target is no depth, and a target at
+// the limit would drop audio at every frame.
+func TestJitterBufferKeepsItsTargetInBounds(t *testing.T) {
+	for _, tc := range []struct {
+		target, want time.Duration
+	}{
+		{0, DefaultJitterTarget},
+		{-time.Second, DefaultJitterTarget},
+		{5 * time.Millisecond, 20 * time.Millisecond},
+		{JitterLimit, JitterLimit - 40*time.Millisecond},
+		{time.Second, JitterLimit - 40*time.Millisecond},
+		{100 * time.Millisecond, 100 * time.Millisecond},
+	} {
+		t.Run(fmt.Sprint(tc.target), func(t *testing.T) {
+			if got := NewJitterBuffer(mixRate, mixFrame, tc.target).Target(); got != tc.want {
+				t.Fatalf("target %v became %v, want %v", tc.target, got, tc.want)
+			}
+		})
+	}
+}

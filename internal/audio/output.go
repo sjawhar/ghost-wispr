@@ -194,7 +194,9 @@ type AudibleEvent struct {
 // 15 dB down (duckGain), so that the two never clip together; its gain moves
 // over one frame, and down before the sound starts. Cancel silences an input
 // before the next frame: it takes back what the device holds
-// (PlaybackStream.Drop) and plays the other inputs' part of it again.
+// (PlaybackStream.Drop) and plays the other inputs' part of it again. A call
+// input (CallInput) is pulled instead: the mixer takes 10 ms of the call from
+// it at each frame, and it keeps the stream open until its Close.
 //
 // On Linux the stream is the ALSA playback PCM the Device setting names, and
 // nothing else: no capture device, and no PortAudio, whose initialization
@@ -206,6 +208,9 @@ type Output struct {
 	mu     sync.Mutex
 	inputs map[string]*outputInput
 	order  []*outputInput // in the order they were made
+	// calls are the call inputs (CallInput), in the order they were made:
+	// each counts as queued until its Close.
+	calls  []*CallInput
 	closed bool
 	// closeNow asks the mixer to close its stream before its next frame, for
 	// a PortAudio teardown (stopForTeardown) or Close.
@@ -956,9 +961,13 @@ func (in *outputInput) land(j int, pb *Playback) {
 }
 
 // run is the Output's mixer: it waits for audio, then plays a stream until
-// the stream has been idle for IdleClose, and again.
+// the stream has been idle for IdleClose, and again. While a call input is
+// open, a stream that fails or does not open is tried again only after
+// callRetry: the call input stays queued for the whole call, so the mixer
+// would otherwise open the device again at once, again and again.
 func (o *Output) run() {
 	defer close(o.done)
+	failing := false
 	for {
 		o.mu.Lock()
 		for !o.closed && !o.queued() {
@@ -972,12 +981,45 @@ func (o *Output) run() {
 		if closed {
 			return
 		}
-		o.play()
+		if err := o.play(); err != nil && o.callOpen() {
+			if !failing {
+				slog.Warn("speaker stream failed with the call's input open; trying again each second", "error", err)
+			}
+			failing = true
+			o.waitToRetry()
+		} else {
+			failing = false
+		}
 	}
 }
 
-// queued reports whether any input holds audio. The caller holds mu.
+// callRetry is how long the mixer waits, with a call input open, before it
+// opens a stream again after one failed or did not open.
+const callRetry = time.Second
+
+// callOpen reports whether a call input is open.
+func (o *Output) callOpen() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.calls) > 0
+}
+
+// waitToRetry waits callRetry, or less if a Write or Close wakes the mixer.
+func (o *Output) waitToRetry() {
+	timer := time.NewTimer(callRetry)
+	defer timer.Stop()
+	select {
+	case <-o.wake:
+	case <-timer.C:
+	}
+}
+
+// queued reports whether any input holds audio, or a call input is open.
+// The caller holds mu.
 func (o *Output) queued() bool {
+	if len(o.calls) > 0 {
+		return true
+	}
 	for _, in := range o.order {
 		if in.n > 0 {
 			return true
@@ -987,8 +1029,9 @@ func (o *Output) queued() bool {
 }
 
 // play opens a stream and mixes into it until it has been idle for
-// IdleClose, or fails, or a teardown or Close asks it to close.
-func (o *Output) play() {
+// IdleClose, or fails, or a teardown or Close asks it to close. It returns
+// why the stream failed or did not open, or nil.
+func (o *Output) play() (failed error) {
 	// Where playback goes through PortAudio (not Linux), PortAudio must not be
 	// torn down while the stream is open: hold the output guard from before it
 	// opens until after it closes (deferred first, so it is released last). A
@@ -1003,6 +1046,7 @@ func (o *Output) play() {
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("speaker output panic recovered", "panic", r)
+			failed = fmt.Errorf("speaker output: %v", r)
 		}
 	}()
 	var stream PlaybackStream
@@ -1020,14 +1064,15 @@ func (o *Output) play() {
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("speaker output panic recovered", "panic", r)
-			o.fail(fmt.Errorf("speaker output: %v", r))
+			failed = fmt.Errorf("speaker output: %v", r)
+			o.fail(failed)
 		}
 	}()
 	// The audible events still held belong to this stream: they go before it
 	// closes, on every path out (a failure, a teardown, Close, idle).
 	defer o.dropTimed()
 	if o.closing() {
-		return
+		return nil
 	}
 	var rate int
 	var err error
@@ -1036,12 +1081,15 @@ func (o *Output) play() {
 		err = fmt.Errorf("the stream reports %d Hz", rate)
 	}
 	if err != nil {
-		o.fail(fmt.Errorf("open speaker stream: %w", err))
-		return
+		failed = fmt.Errorf("open speaker stream: %w", err)
+		o.fail(failed)
+		return failed
 	}
 	if err := o.mix(stream, rate); err != nil {
 		o.fail(err)
+		return err
 	}
+	return nil
 }
 
 // closing reports whether a teardown or Close asks the mixer to close.
@@ -1404,13 +1452,18 @@ func (o *Output) emitEndLocked(in *outputInput, at time.Time, atMono int64) {
 	o.emit(&e)
 }
 
-// mixFrame mixes the inputs' next frame into frame, keeps each one's part in
-// its history, and reports whether any input had audio. The caller holds mu.
+// mixFrame mixes the inputs' next frame into frame, the call inputs' with
+// them, keeps each one's part in its history, and reports whether any input
+// had audio or a call input is open. The caller holds mu.
 func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time.Time) (active bool) {
 	clear(sum)
 	o.mixed++
 	voice, chime := o.inputs[InputVoice], o.inputs[InputChime]
 	from, to, hold := o.duck(voice, chime)
+	// The call plays 10 dB down while the voice or the chime has audio to
+	// play at the frame's start, the frame that holds back the chime for the
+	// voice to go down included.
+	callDown := (voice != nil && !voice.idle()) || (chime != nil && !chime.idle())
 	for _, in := range o.order {
 		if len(in.contrib) != len(frame) || len(in.history) != hist {
 			in.contrib, in.history, in.held, in.histPos = make([]float32, len(frame)), make([]float32, hist), make([]uint32, hist), 0
@@ -1499,6 +1552,12 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 		copy(in.landedBy, in.landedBy[len(frame):])
 		clear(in.landedBy[k:])
 	}
+	// Each call input gives the frame 10 ms of the call, silence when its
+	// buffer is empty, and keeps the stream open until its Close.
+	for _, c := range o.calls {
+		c.mix(sum, rate, hist, callDown, now)
+		active = true
+	}
 	for i, s := range sum {
 		frame[i] = clip(s)
 	}
@@ -1580,19 +1639,28 @@ func (o *Output) retake(redo []int16, sum []float32) {
 		part := redo[start:min(start+len(sum), len(redo))]
 		clear(sum)
 		for _, in := range o.order {
-			h := len(in.history)
-			if h == 0 {
-				continue // begun since the mixer last ran: it played nothing here
-			}
-			for i := range part {
-				sum[i] += in.history[(in.histPos-len(redo)+start+i+2*h)%h]
-			}
+			addHistory(sum[:len(part)], in.history, in.histPos, len(redo)-start)
+		}
+		for _, c := range o.calls {
+			addHistory(sum[:len(part)], c.history, c.histPos, len(redo)-start)
 		}
 		for i := range part {
 			part[i] = clip(sum[i])
 		}
 	}
 	o.changed()
+}
+
+// addHistory adds to sum an input's part in the stream from back positions
+// before the end of its history, a ring that ends at end.
+func addHistory(sum, history []float32, end, back int) {
+	h := len(history)
+	if h == 0 {
+		return // begun since the mixer last ran: it played nothing here
+	}
+	for i := range sum {
+		sum[i] += history[(end-back+i+2*h)%h]
+	}
 }
 
 // endSpeeches ends every speech under way, as the stream closes. The caller
