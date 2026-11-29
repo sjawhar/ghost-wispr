@@ -171,11 +171,12 @@ func (m *callMix) linkReady(answered uint64) bool {
 
 // publishMix gives the call mix the loop's state it reads, and names the
 // call's bot for the rate count; runBridge calls it at the end of each turn
-// of its loop, and release as it frees the call. A bot that is leaving, by
-// the bridge's leave or the meeting's end, is counted no more: its audio
-// stops while its ended webhook may come many seconds later, so the window
-// it cuts short is not a fault. It stores a new gate only when the gate
-// changed, so a turn allocates nothing.
+// of its loop (publish), and release as it frees the call. A bot that is
+// leaving, by the bridge's leave or the meeting's end, is counted no more:
+// its audio stops while its ended webhook may come many seconds later, so
+// the window it cuts short is not a fault. It builds the gate as a value and
+// stores a new one only when the gate changed, so a turn that changes
+// nothing allocates nothing.
 func (b *bridge) publishMix() {
 	if b.mix == nil {
 		return
@@ -197,5 +198,7 @@ func (b *bridge) publishMix() {
 	if cur != nil && *cur == g {
 		return
 	}
-	b.mix.gate.Store(&g)
+	stored := new(mixGate)
+	*stored = g
+	b.mix.gate.Store(stored)
 }

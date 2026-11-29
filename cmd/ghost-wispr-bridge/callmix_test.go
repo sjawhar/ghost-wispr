@@ -88,6 +88,27 @@ func TestTheCallMixQueuesAFrameOnlyOnTheLinkUpItChecked(t *testing.T) {
 	}
 }
 
+// runBridge's loop gives the call mix and the link their state at the end of
+// every turn, many times a second in a call (each webhook, each result of a
+// call beside it, each tick): a turn that changes nothing they read
+// allocates nothing. The bridge here has a bot in the call, its gate open,
+// and the release link client, which takes the bridge's hello.
+func TestALoopTurnThatChangesNothingAllocatesNothingToPublish(t *testing.T) {
+	h, _ := joinOneBot(t)
+	h.inCall()
+	h.b.link = newLinkClient(&settings{}, nil, h.clk, newLogger(io.Discard, "bridge", slog.LevelDebug))
+	h.b.publish()
+	if g := h.b.mix.gate.Load(); g == nil || g.nonce == "" {
+		t.Fatalf("the call mix's gate = %+v, want it open for the bot in the call", g)
+	}
+	if h.b.helloPub == nil || h.b.helloPub.BotState != botInCall {
+		t.Fatalf("the hello the link takes = %+v, want the bot in the call", h.b.helloPub)
+	}
+	if allocs := testing.AllocsPerRun(100, h.b.publish); allocs != 0 {
+		t.Fatalf("a turn's publish allocates %v times, want 0", allocs)
+	}
+}
+
 // mixChunk is one of Attendee's mixed audio messages from the bot of nonce:
 // n samples, each v, received at at.
 func mixChunk(nonce string, v int16, n int, at time.Time) *audioIn {
