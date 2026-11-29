@@ -43,9 +43,15 @@ func (b *bridge) linkAlive() bool {
 // After linkLostAfter with the link down, the call's bot, once launched,
 // gets the lost notice when it was admitted, then leaves for a lost link.
 // In both cases the next bot comes from a pass once the link is back (R14).
+// A link that dials the Pi itself is not down before its first dial has
+// ended: a bridge just started, which may find such a bot at Attendee,
+// does not know yet.
 func (b *bridge) watchLink(ctx context.Context, now time.Time) {
 	if b.linkAlive() {
 		b.linkDownAt = time.Time{}
+		return
+	}
+	if r, ok := b.link.(linkRunner); ok && !r.dialed() {
 		return
 	}
 	if b.linkDownAt.IsZero() {

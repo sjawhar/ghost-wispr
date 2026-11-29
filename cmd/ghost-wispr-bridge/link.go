@@ -78,6 +78,9 @@ var errLinkDown = errors.New("the link to the Pi is down")
 // a test run with fake_pi, or with a refused run spec, reaches no Pi.
 type linkRunner interface {
 	run(ctx context.Context)
+	// dialed tells whether the first dial has ended, up or failed: before,
+	// a bridge just started does not know whether the link is down.
+	dialed() bool
 }
 
 // helloAnswerer is a link that answers the Pi's hello itself at each
@@ -184,6 +187,7 @@ type linkClient struct {
 	frames chan *call.Frame
 	stats  linkCounts
 	answer atomic.Pointer[call.Hello] // the bridge's hello the loop gave last; nil before
+	ended  atomic.Bool                // the first dial ended: the link came up, or the dial failed
 
 	mu sync.Mutex
 	// pause gives the pause state each pong and each hello of the link
@@ -238,6 +242,7 @@ func (l *linkClient) run(ctx context.Context) {
 	for {
 		started := l.clock.Now()
 		a := l.attempt(ctx)
+		l.ended.Store(true)
 		if ctx.Err() != nil {
 			return
 		}
@@ -263,6 +268,10 @@ func (l *linkClient) run(ctx context.Context) {
 		}
 	}
 }
+
+// dialed tells whether the first dial has ended: the link came up, or the
+// dial failed (linkRunner).
+func (l *linkClient) dialed() bool { return l.ended.Load() }
 
 // attempt mints a token, dials, and serves the link it opens until the
 // link ends.
@@ -346,6 +355,7 @@ func (l *linkClient) serve(ctx context.Context, conn *websocket.Conn) linkAttemp
 		l.bridgeHello, l.selfGen, l.selfHello = true, l.gen, reply
 	}
 	l.mu.Unlock()
+	l.ended.Store(true)
 	l.stats.up(l.clock.Now())
 	if common {
 		l.log.Info("LINK up version=" + strconv.Itoa(version))

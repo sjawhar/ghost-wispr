@@ -1,10 +1,14 @@
 package main
 
 import (
+	"net/http"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
+	"github.com/sjawhar/ghost-wispr/internal/call"
 )
 
 // The spec, "Keepalive and a lost link", step 4: after 2 minutes with the
@@ -206,4 +210,65 @@ func TestALinkBlipBeforeThePendingBotsWindowKeepsTheBot(t *testing.T) {
 	if n := len(h.api.callsOf("CreateBot")); n != 1 {
 		t.Fatalf("bots made = %d, want the first alone", n)
 	}
+}
+
+// A restarted bridge does not know the link is down before its first dial
+// has ended: the dial's ID token, TLS handshake and the Pi's hello take a few
+// round trips, and longer at a cold start. A tick before then counts no link
+// down, so it removes no bot Attendee holds for a join_at within 60 s, and
+// the link that comes up keeps the bot. Control: once a first dial the Pi
+// refused has ended, the next tick removes the bot.
+func TestARestartedBridgeCountsNoLinkDownBeforeItsFirstDialEnds(t *testing.T) {
+	joinAt := botT0.Add(30 * time.Second)
+	restarted := func(t *testing.T) *linkBridge {
+		t.Helper()
+		ev := botCalEvent("ev1", joinAt, joinAt.Add(30*time.Minute))
+		ev.Joins = 1
+		r := newLinkBridge(t, linkPiHello(call.BuildRelease, 1), ev)
+		r.api.bots = append(r.api.bots, &bot{ID: "bot_1", State: stateScheduled, EventID: "ev1", Nonce: "nonce-1", JoinAt: joinAt,
+			Events: []botEvent{{Type: "join_requested", At: botT0.Add(-time.Minute)}}})
+		return r
+	}
+	cancelled := func(r *linkBridge) bool {
+		return slices.ContainsFunc(r.logs.messages(t), func(m string) bool { return strings.HasPrefix(m, "BOT-CANCEL") })
+	}
+	t.Run("the first dial waits on a slow metadata server", func(t *testing.T) {
+		r := restarted(t)
+		release := r.md.hold(t)
+		r.run(t)
+		clockWaitFor(t, func() bool { return len(r.md.requests()) == 1 }, "the first dial's token request")
+		for range 3 {
+			r.clk.BlockUntil(t, 1)
+			r.clk.Advance(time.Second)
+		}
+		r.clk.BlockUntil(t, 1) // the third tick ran
+		if removed := r.api.callsOf("Remove"); len(removed) != 0 || cancelled(r) {
+			t.Fatalf("3 ticks after the restart, its first dial not ended: Remove calls %+v, BOT-CANCEL %v; want none: the link is not known down",
+				removed, cancelled(r))
+		}
+		release()
+		clockWaitFor(t, r.link.Up, "the link up")
+		for range 3 {
+			r.clk.BlockUntil(t, 1)
+			r.clk.Advance(time.Second)
+		}
+		r.clk.BlockUntil(t, 1)
+		if removed := r.api.callsOf("Remove"); len(removed) != 0 || cancelled(r) {
+			t.Fatalf("with the link up: Remove calls %+v, BOT-CANCEL %v; want none", removed, cancelled(r))
+		}
+	})
+	t.Run("the first dial refused (control)", func(t *testing.T) {
+		r := restarted(t)
+		r.pi.setRefuse(http.StatusServiceUnavailable)
+		r.run(t)
+		clockWaitFor(t, func() bool {
+			return slices.ContainsFunc(r.logs.messages(t), func(m string) bool { return strings.HasPrefix(m, "LINK-DIAL-FAILED") })
+		}, "the first dial's failure")
+		r.clk.BlockUntil(t, 2) // the loop's tick and the next dial
+		r.clk.Advance(time.Second)
+		clockWaitFor(t, func() bool { return len(r.api.callsOf("Remove")) == 1 }, "the bot's removal")
+		if !cancelled(r) {
+			t.Fatal("no BOT-CANCEL line for the removal")
+		}
+	})
 }

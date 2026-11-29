@@ -387,10 +387,13 @@ func (c *linkConn) close(code int, reason string) {
 // linkMetadata is Cloud Run's metadata server for ID tokens: it keeps each
 // request, answers 403 to one without Metadata-Flavor: Google, as the real
 // one does, and gives a new token for each request: id-token-1, id-token-2.
+// While held, it answers nothing until release, as a slow metadata server at
+// a cold start.
 type linkMetadata struct {
 	srv  *httptest.Server
 	mu   sync.Mutex
 	reqs []*http.Request
+	held chan struct{} // closed by release; nil: not held
 }
 
 func startLinkMetadata(t *testing.T) *linkMetadata {
@@ -399,8 +402,15 @@ func startLinkMetadata(t *testing.T) *linkMetadata {
 	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m.mu.Lock()
 		m.reqs = append(m.reqs, r.Clone(context.Background()))
-		n := len(m.reqs)
+		n, held := len(m.reqs), m.held
 		m.mu.Unlock()
+		if held != nil {
+			select {
+			case <-held:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if r.Header.Get("Metadata-Flavor") != "Google" {
 			http.Error(w, "missing Metadata-Flavor", http.StatusForbidden)
 			return
@@ -416,6 +426,20 @@ func (m *linkMetadata) requests() []*http.Request {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return slices.Clone(m.reqs)
+}
+
+// hold makes the metadata server answer nothing until the release it gives,
+// which the test's end calls too.
+func (m *linkMetadata) hold(t *testing.T) (release func()) {
+	t.Helper()
+	held := make(chan struct{})
+	m.mu.Lock()
+	m.held = held
+	m.mu.Unlock()
+	var once sync.Once
+	release = func() { once.Do(func() { close(held) }) }
+	t.Cleanup(release)
+	return release
 }
 
 // linkPiHello is the Pi's hello of build naming versions, with the texts.
@@ -1232,9 +1256,11 @@ func linkNextNotPong(t *testing.T, c *linkConn) call.Control {
 }
 
 // linkBridge is runBridge with the release link client to a fake Pi, a fake
-// Attendee and calendar, and the channels of Attendee's webhooks and audio.
+// metadata server, a fake Attendee and calendar, and the channels of
+// Attendee's webhooks and audio.
 type linkBridge struct {
 	pi       *linkPi
+	md       *linkMetadata
 	link     *linkClient
 	api      *fakeAttendee
 	cal      *fakeCalendar
@@ -1242,6 +1268,7 @@ type linkBridge struct {
 	webhooks chan webhookEvent
 	audio    chan audioIn
 	logs     *botLogs
+	s        settings
 }
 
 // startLinkBridge runs runBridge until the test ends, linked to a Pi whose
@@ -1249,22 +1276,36 @@ type linkBridge struct {
 // evs in the calendar.
 func startLinkBridge(t *testing.T, hello *call.Hello, evs ...calendar.Event) *linkBridge {
 	t.Helper()
+	r := newLinkBridge(t, hello, evs...)
+	r.run(t)
+	return r
+}
+
+// newLinkBridge makes the fakes of a linkBridge, which run starts: a test
+// may set them up first, as Attendee's bots that a restarted bridge finds.
+func newLinkBridge(t *testing.T, hello *call.Hello, evs ...calendar.Event) *linkBridge {
+	t.Helper()
 	ca := newLinkCA(t)
-	md := startLinkMetadata(t)
 	clk := newFakeClock(botT0)
 	r := &linkBridge{
-		pi: startLinkPi(t, ca, linkPiName, hello), api: newFakeAttendee(clk), cal: newFakeCalendar(clk, evs...), clk: clk,
+		pi: startLinkPi(t, ca, linkPiName, hello), md: startLinkMetadata(t), api: newFakeAttendee(clk), cal: newFakeCalendar(clk, evs...), clk: clk,
 		webhooks: make(chan webhookEvent), audio: make(chan audioIn, audioQueue), logs: &botLogs{},
 	}
-	s := linkSettings(r.pi, md)
-	s.AudioPort, s.WebhookPort, s.BridgeKey = 9443, 9081, []byte("bridge-key")
+	r.s = linkSettings(r.pi, r.md)
+	r.s.AudioPort, r.s.WebhookPort, r.s.BridgeKey = 9443, 9081, []byte("bridge-key")
+	r.link = newLinkClient(&r.s, ca.roots, clk, newLogger(r.logs, "bridge", slog.LevelDebug))
+	return r
+}
+
+// run runs runBridge until the test ends.
+func (r *linkBridge) run(t *testing.T) {
+	t.Helper()
 	log := newLogger(r.logs, "bridge", slog.LevelDebug)
-	r.link = newLinkClient(&s, ca.roots, clk, log)
-	deps := bridgeDeps{API: r.api, Link: r.link, Calendar: r.cal, Clock: clk, Log: log,
+	deps := bridgeDeps{API: r.api, Link: r.link, Calendar: r.cal, Clock: r.clk, Log: log,
 		Webhooks: r.webhooks, Audio: r.audio, Sockets: &botSockets{}}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- runBridge(ctx, s, deps) }()
+	go func() { done <- runBridge(ctx, r.s, deps) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -1276,5 +1317,4 @@ func startLinkBridge(t *testing.T, hello *call.Hello, evs ...calendar.Event) *li
 			t.Error("runBridge did not return after its context ended")
 		}
 	})
-	return r
 }
