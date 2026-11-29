@@ -1186,6 +1186,7 @@ func OpenAPISpec() map[string]any {
 					"security":    []map[string][]string{{"bearerAuth": {}}},
 					"responses": map[string]any{
 						"101": map[string]any{"description": "The link is open"},
+						"400": map[string]any{"description": "Not a WebSocket handshake, such as a HEAD: it takes nothing from the bridge that holds /call"},
 						"401": map[string]any{"description": "No token, or a token that fails a test"},
 						"403": map[string]any{"description": "A principal the table does not admit to /call, or a handshake whose Origin names another site"},
 						"409": map[string]any{"description": "Another call bridge holds /call"},

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,17 +22,30 @@ const callRouteWait = 10 * time.Second
 
 // callStub stands in for the Pi's link behind /call: it records each bridge
 // it serves, and serves each until its client closes, or its context ends,
-// when it closes the connection as going away, as the link does.
+// when it closes the connection as going away, as the link does; with
+// endAfter set, only once endAfter is closed too, as a link whose end waits
+// on the gate or a write.
 type callStub struct {
-	mu     sync.Mutex
-	served []CallBridge
+	mu       sync.Mutex
+	served   []CallBridge
+	ends     int // the links served that have ended
+	endAfter chan struct{}
 }
 
 func (s *callStub) serve(ctx context.Context, conn *websocket.Conn, bridge CallBridge) {
 	s.mu.Lock()
 	s.served = append(s.served, bridge)
+	endAfter := s.endAfter
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.ends++
+		s.mu.Unlock()
+	}()
 	stop := context.AfterFunc(ctx, func() {
+		if endAfter != nil {
+			<-endAfter
+		}
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, ""), time.Now().Add(time.Second))
 		_ = conn.Close()
 	})
@@ -50,12 +64,20 @@ func (s *callStub) bridges() []CallBridge {
 	return slices.Clone(s.served)
 }
 
+func (s *callStub) ended() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ends
+}
+
 // callRouteRig is the server's whole handler, with the spec's table and
 // real ID tokens, and a callStub behind /call, listening on a real socket.
+// serving counts the requests the handler has not yet returned from.
 type callRouteRig struct {
-	keys   *keyServer
-	stub   *callStub
-	server *httptest.Server
+	keys    *keyServer
+	stub    *callStub
+	server  *httptest.Server
+	serving atomic.Int32
 }
 
 // newCallRouteRig is the rig with the spec's table (testTable).
@@ -77,7 +99,11 @@ func newCallRouteRigWith(t *testing.T, table config.Auth) *callRouteRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rig.server = httptest.NewServer(h)
+	rig.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rig.serving.Add(1)
+		defer rig.serving.Add(-1)
+		h.ServeHTTP(w, r)
+	}))
 	t.Cleanup(rig.server.Close)
 	return rig
 }
@@ -215,5 +241,95 @@ func TestTheCallPoolTakesCallFromTheTestPool(t *testing.T) {
 			t.Fatalf("the link served %+v, want %+v", got, want)
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// stillUp fails the test if a link the stub serves ends within a moment.
+func stillUp(t *testing.T, what string, stub *callStub) {
+	t.Helper()
+	time.Sleep(200 * time.Millisecond) // a takeover ends the holder's link at once
+	if n := stub.ended(); n != 0 {
+		t.Fatalf("%s: %d links ended, want the holder's still up", what, n)
+	}
+}
+
+// TestOnlyAHandshakeTakesCall fails if a request to /call that is not a
+// WebSocket handshake, a HEAD, which the route's GET pattern also matches,
+// or a GET without the upgrade, takes /call from its holder, or is answered
+// other than 400: the call pool's account would end the test pool's link
+// with a request that links nothing. The control, the call pool's real
+// handshake, takes /call.
+func TestOnlyAHandshakeTakesCall(t *testing.T) {
+	rig := newCallRouteRig(t)
+	test := rig.mustDial(t, testPoolAccount)
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		req, err := http.NewRequest(method, rig.server.URL+"/call", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Forwarded-For", callAddr)
+		req.Header.Set("Authorization", "Bearer "+rig.keys.rs256(t, idClaims(callAccount)))
+		resp, err := rig.server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s /call with no WebSocket upgrade, by the call pool's bridge: answered %d, want 400", method, resp.StatusCode)
+		}
+		stillUp(t, method+" /call by the call pool's bridge", rig.stub)
+	}
+	rig.mustDial(t, callAccount)
+	ended(t, test)
+}
+
+// TestATakeoverWaitEndsWithItsRequest fails if a bridge that takes /call
+// from a holder whose link is slow to end, and gives up before it ends,
+// leaves its request waiting for that end: its client has gone, and dials
+// again. It fails too if /call is free before the old holder's link has
+// ended, as the link serves one bridge at a time, or is not free once it has.
+func TestATakeoverWaitEndsWithItsRequest(t *testing.T) {
+	rig := newCallRouteRig(t)
+	endAfter := make(chan struct{})
+	rig.stub.endAfter = endAfter
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			close(endAfter)
+		}
+	}
+	t.Cleanup(release)
+	test := rig.mustDial(t, testPoolAccount)
+	header := http.Header{}
+	header.Set("X-Forwarded-For", callAddr)
+	header.Set("Authorization", "Bearer "+rig.keys.rs256(t, idClaims(callAccount)))
+	impatient := websocket.Dialer{HandshakeTimeout: 300 * time.Millisecond}
+	if conn, _, err := impatient.Dial("ws"+strings.TrimPrefix(rig.server.URL, "http")+"/call", header); err == nil {
+		_ = conn.Close()
+		t.Fatal("control: the takeover finished before the old holder's link ended")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for rig.serving.Load() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("2 s after its client gave up, %d requests are served, want 1, the old holder's: the takeover still waits for the old holder's link", rig.serving.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, status := rig.dial(t, testPoolAccount); status != http.StatusConflict {
+		t.Errorf("a client while the old holder's link has not ended: answered %d, want 409", status)
+	}
+	release()
+	ended(t, test)
+	deadline = time.Now().Add(callRouteWait)
+	for {
+		conn, status := rig.dial(t, callAccount)
+		if conn != nil {
+			break
+		}
+		if status != http.StatusConflict || time.Now().After(deadline) {
+			t.Fatalf("once the old holder's link ended, the call pool's bridge answered %d, want the socket", status)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

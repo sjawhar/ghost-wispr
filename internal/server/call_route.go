@@ -2,9 +2,11 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/gorilla/websocket"
@@ -78,8 +80,15 @@ func (s *callSocket) serve(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "this caller may not use this route")
 		return
 	}
+	if !isCallHandshake(r) {
+		writeJSONError(w, http.StatusBadRequest, "/call takes a WebSocket handshake alone")
+		return
+	}
 	bridge := CallBridge{Account: p.Name, Preferred: s.authz.callPreferred(p.Name)}
-	h, holder := s.take(r.Context(), bridge)
+	h, holder, err := s.take(r.Context(), bridge)
+	if err != nil {
+		return // the bridge gave up before /call was free, and reads no answer
+	}
 	if h == nil {
 		s.logger.Info(fmt.Sprintf("CALL-REFUSED bridge=%s holder=%s status=409", logName(bridge.Account), logName(holder.Account)))
 		writeJSONError(w, http.StatusConflict, "another call bridge holds /call")
@@ -95,6 +104,16 @@ func (s *callSocket) serve(w http.ResponseWriter, r *http.Request) {
 	serve(h.ctx, conn, bridge)
 }
 
+// isCallHandshake reports whether r is a WebSocket handshake callUpgrader
+// takes: a GET with the upgrade's headers, version 13 and a key of 16 bytes.
+// Anything else, such as a HEAD, which the route's GET pattern matches too,
+// gets 400 before it can take /call from its holder.
+func isCallHandshake(r *http.Request) bool {
+	key, err := base64.StdEncoding.DecodeString(r.Header.Get("Sec-Websocket-Key"))
+	return r.Method == http.MethodGet && websocket.IsWebSocketUpgrade(r) &&
+		strings.TrimSpace(r.Header.Get("Sec-Websocket-Version")) == "13" && err == nil && len(key) == 16
+}
+
 // take makes bridge the holder of /call, and returns it, once the holder
 // before it, which it may take /call from, has ended; or returns nil and
 // the bridge that holds /call. A bridge takes /call from an earlier
@@ -103,13 +122,15 @@ func (s *callSocket) serve(w http.ResponseWriter, r *http.Request) {
 // other at each dial, so neither takes it from the other. A bridge holds
 // /call from the moment it takes it, so a third client meanwhile gets 409;
 // and the link serves one bridge at a time, since the old holder's link
-// closes as soon as its context ends.
-func (s *callSocket) take(ctx context.Context, bridge CallBridge) (*callHolder, CallBridge) {
+// closes as soon as its context ends. The wait for the old holder ends with
+// ctx, the bridge's request, with ctx's error: the new holder then keeps
+// /call until the old holder's link has ended, and frees it.
+func (s *callSocket) take(ctx context.Context, bridge CallBridge) (*callHolder, CallBridge, error) {
 	s.mu.Lock()
 	old := s.holder
 	if old != nil && old.bridge.Account != bridge.Account && (old.bridge.Preferred || !bridge.Preferred) {
 		s.mu.Unlock()
-		return nil, old.bridge
+		return nil, old.bridge, nil
 	}
 	hctx, cancel := context.WithCancel(ctx)
 	h := &callHolder{bridge: bridge, ctx: hctx, cancel: cancel, done: make(chan struct{})}
@@ -118,9 +139,17 @@ func (s *callSocket) take(ctx context.Context, bridge CallBridge) (*callHolder, 
 	if old != nil {
 		s.logger.Info(fmt.Sprintf("CALL-TAKEN bridge=%s from=%s", logName(bridge.Account), logName(old.bridge.Account)))
 		old.cancel()
-		<-old.done
+		select {
+		case <-old.done:
+		case <-ctx.Done():
+			go func() {
+				<-old.done
+				s.release(h)
+			}()
+			return nil, CallBridge{}, ctx.Err()
+		}
 	}
-	return h, CallBridge{}
+	return h, CallBridge{}, nil
 }
 
 // release ends h's hold of /call.
