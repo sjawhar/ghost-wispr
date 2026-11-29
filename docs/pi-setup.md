@@ -245,7 +245,10 @@ restarts the recorder, and a restart ends a conversation that is being recorded.
 
    It makes `~/.config/ghost-wispr-identity/key.pem`, mode 0600, and prints the key's certificate
    request, with the subject `CN=ghost-wispr`. It refuses when the key exists. The key never leaves
-   the Pi.
+   the Pi. It writes the key under a temporary name beside `key.pem`, syncs it to the card, renames
+   it, and syncs the directory, and the directory's parent when it made the directory, before it
+   prints the request: a power cut leaves no `key.pem` or the whole key, never an empty one that
+   the next `--key` would refuse. A temporary that a run cut short left goes at the next `--key`.
 3. Open a pull request in agent-infra that adds the request to `ghostWisprCSRs` in
    `bootstrap/ghostwispridentity.go`, as the value of its `ghost-wispr` entry: only that entry's
    certificate goes to `ghost-wispr-device-certificate`. When the pull request merges, the

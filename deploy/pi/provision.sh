@@ -673,21 +673,43 @@ make_staging_dir() {
 
 # provision_key makes the Pi's P-256 key, mode 0600 in a directory of mode 0700, and prints its
 # certificate request for CN=ghost-wispr on standard output. The key never leaves the Pi, and it
-# refuses while the key exists.
+# refuses while the key exists. The key is the Pi's only one, so it goes in place durably (GPT-6.1
+# Sol's review of #212, round 2): each directory this makes is synced into its parent, openssl
+# writes the key under a temporary name in its directory, and pi-lib.sh's durable_rename syncs it,
+# renames it over IDENTITY_KEY and syncs the directory. A power cut then leaves no key or the whole
+# key, never an empty key.pem, which the next --key would refuse as the Pi's key. Only then does it
+# print the request, for a key that is on the card. Each temporary that an earlier run cut short
+# left goes first: it may hold a key no certificate was asked for, and none stops this run.
 provision_key() {
   (($# == 0)) || fail 'usage: provision.sh --key'
   require_service_user
-  local dir
+  local dir parent tmp request made=()
   [[ ! -e $IDENTITY_KEY && ! -L $IDENTITY_KEY ]] \
     || fail "$IDENTITY_KEY exists: the Pi has its key, and nothing was changed. A new key needs a new certificate request in the infrastructure's bootstrap"
   dir=$(dirname -- "$IDENTITY_KEY")
-  if ! (umask 077 && mkdir -p -- "$dir" && openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-    -keyout "$IDENTITY_KEY" -subj /CN=ghost-wispr); then
-    rm -f -- "$IDENTITY_KEY"
+  # The directories that mkdir -p makes.
+  parent=$dir
+  while [[ ! -e $parent && ! -L $parent ]]; do
+    made+=("$parent")
+    parent=$(dirname -- "$parent")
+  done
+  (umask 077 && mkdir -p -- "$dir") || fail "could not make $dir"
+  chmod 0700 "$dir" || fail "could not make $dir mode 0700"
+  for parent in "${made[@]}"; do
+    sync -- "$(dirname -- "$parent")" || fail "could not sync the directory that holds $parent"
+  done
+  rm -f -- "$dir/.${IDENTITY_KEY##*/}.provision."* || fail "could not remove the temporary keys of runs cut short in $dir"
+  tmp=$(mktemp -p "$dir" ".${IDENTITY_KEY##*/}.provision.XXXXXX") || fail "could not make a temporary file in $dir"
+  if ! request=$(umask 077 && openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "$tmp" -subj /CN=ghost-wispr); then
+    rm -f -- "$tmp"
     fail 'openssl could not make the key and its certificate request'
   fi
-  chmod 0700 "$dir"
-  chmod 0600 "$IDENTITY_KEY"
+  if ! { chmod 0600 "$tmp" && durable_rename "$tmp" "$IDENTITY_KEY"; }; then
+    rm -f -- "$tmp"
+    fail "could not put the key in place as $IDENTITY_KEY and sync it, so its certificate request is not printed"
+  fi
+  printf '%s\n' "$request"
   printf 'ghost-wispr provision: made %s; its certificate request is above\n' "$IDENTITY_KEY" >&2
 }
 

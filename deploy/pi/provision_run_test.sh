@@ -206,7 +206,8 @@ exec "$TEST_REAL_OPENSSL" "$@"
 EOF
 # sync, mv and rm log each call in $TEST_LOG.fs, in the order they ran, which testdata/durable-writes
 # reads for the order of pi-lib.sh's durable_rename and durable_remove (expect_durable). sync syncs
-# nothing: the test's files need not reach a disk. mv and rm are the real ones.
+# nothing: the test's files need not reach a disk. mv and rm are the real ones, but a rename onto
+# the path TEST_MV_FAIL names fails, and renames nothing.
 cat >"$bin/sync" <<'EOF'
 #!/usr/bin/env bash
 [[ -z ${TEST_LOG:-} ]] || printf 'sync %s\n' "$*" >>"$TEST_LOG.fs"
@@ -214,6 +215,10 @@ EOF
 cat >"$bin/mv" <<'EOF'
 #!/usr/bin/env bash
 [[ -z ${TEST_LOG:-} ]] || printf 'mv %s\n' "$*" >>"$TEST_LOG.fs"
+if [[ -n ${TEST_MV_FAIL:-} && ${!#} == "$TEST_MV_FAIL" ]]; then
+  printf 'mv: cannot move to %s: made to fail\n' "$TEST_MV_FAIL" >&2
+  exit 1
+fi
 exec /bin/mv "$@"
 EOF
 cat >"$bin/rm" <<'EOF'
@@ -3063,12 +3068,23 @@ rm -f -- "$TEST_MANAGER_ENV" "$TEST_MANAGER_ENV_PENDING"
 # ---------------------------------------------------------------------------------------------------
 # key: provision.sh --key makes the Pi's P-256 key, mode 0600 in a directory of mode 0700, and
 # prints its certificate request for CN=ghost-wispr, for the infrastructure's bootstrap. The key
-# never leaves the Pi, so a second --key refuses and keeps it.
+# never leaves the Pi, so a second --key refuses and keeps it. The key goes in place durably: openssl
+# writes it under a temporary name beside it, which pi-lib.sh's durable_rename syncs, renames over
+# key.pem and then syncs the directory, after the directory it made is synced into its parent; so a
+# power cut leaves no key.pem or the whole key, never an empty key.pem that the next --key refuses
+# as the Pi's key (GPT-6.1 Sol's review of #212, round 2). A rename that fails leaves no key and
+# prints no request. A temporary an earlier run cut short left, empty or part written, never stops
+# the next --key, and goes: it may hold a key that no certificate was asked for.
 begin key
 new_pi
 rm -rf -- "$key_dir"
+rm -f -- "$TEST_LOG.fs"
 run_provision "$stage" --key
 expect_ran 'provision.sh --key'
+expect_durable 'provision.sh --key' "$TEST_LOG.fs" "$key_dir" rename "$key"
+awk -v made="sync -- ${key_dir%/*}" -v key="$key" '$0 == made { synced = NR } $1 == "mv" && $NF == key { renamed = NR }
+  END { exit !(synced && renamed && synced < renamed) }' "$TEST_LOG.fs" \
+  || fail "provision.sh --key did not sync ${key_dir%/*}, the parent of the directory it made, before the key went in: $(<"$TEST_LOG.fs")"
 [[ -f $key ]] || fail "provision.sh --key made no key at $key"
 [[ $(stat -c %a -- "$key") == 600 && $(stat -c %a -- "$key_dir") == 700 ]] \
   || fail "the key has mode $(stat -c %a -- "$key") in a directory of mode $(stat -c %a -- "$key_dir"), not 600 in 700"
@@ -3085,6 +3101,24 @@ before=$(sha "$key")
 run_provision "$stage" --key
 expect_refused 'a second --key' "$key"
 [[ $(sha "$key") == "$before" ]] || fail 'a second --key changed the key'
+# A rename of the key that fails: no key, no temporary, no request, and a failed run.
+new_pi
+rm -f -- "$key"
+TEST_MV_FAIL=$key run_provision "$stage" --key
+expect_refused '--key whose rename fails' 'could not put the key in place'
+[[ ! -e $key && -z $(find "$key_dir" -mindepth 1 -maxdepth 1 -name '.*') ]] \
+  || fail "--key whose rename fails left: $(ls -A -- "$key_dir")"
+! grep -q 'CERTIFICATE REQUEST' "$work_dir/out" || fail "--key whose rename fails printed a certificate request: $(<"$work_dir/out")"
+# Two temporaries of earlier runs cut short, one empty and one part written: --key makes the key, and
+# removes them.
+new_pi
+rm -f -- "$key"
+: >"$key_dir/.key.pem.provision.Empty1"
+printf '%s\n' 'the first bytes of a key that a cut stopped' >"$key_dir/.key.pem.provision.Part22"
+run_provision "$stage" --key
+expect_ran 'provision.sh --key after two temporaries of runs cut short'
+openssl pkey -in "$key" -noout >/dev/null 2>&1 || fail '--key after two temporaries of runs cut short made no key that reads'
+[[ $(ls -A -- "$key_dir") == key.pem ]] || fail "--key after two temporaries of runs cut short left: $(ls -A -- "$key_dir")"
 
 # ---------------------------------------------------------------------------------------------------
 # certificate: provision.sh --certificate FILE installs the Pi's first certificate, byte for byte
