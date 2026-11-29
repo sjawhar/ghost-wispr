@@ -7,11 +7,13 @@ package envoy
 // agent stream frames (legion packages/envoy/infra/core/permissions.go,
 // SessionPermissions).
 //
-// Each publish carries the topic, source, summary and payload Envoy's Ghost
-// Wispr webhook normalizer makes from the same event (legion
-// packages/envoy/internal/contracts/normalize.go, GhostWisprEnvelope and
-// ghostWisprPayload). The listener mints the envelope's source_event_id itself
-// (contracts.MessageEnvelope), so a dedupe_key of the webhook's shape,
+// Each publish carries the topic, source, summary and payload that this file
+// fixes for each event. It is the shape Envoy's Ghost Wispr webhook normalizer
+// made from the same event (legion packages/envoy/internal/contracts/normalize.go,
+// GhostWisprEnvelope and ghostWisprPayload, at 9a8fe5f9) before legion removed
+// that unused route, and consumers of notifications.ghostwispr.> read it. The
+// listener mints the envelope's source_event_id itself
+// (contracts.MessageEnvelope), so a dedupe_key of the old webhook's shape,
 // "ghostwispr.<delivery>", would name no event there: the stream would store
 // every resend, and no host would drop one. The event's idempotency key instead
 // is a UUID named by its delivery id, which the listener makes the dedupe key
@@ -242,8 +244,8 @@ func retryable(err error) bool {
 		refusal.Status >= http.StatusInternalServerError
 }
 
-// publishBody builds the publish of ev: the topic, summary and payload the
-// webhook normalizer made from the webhook body (eventBody) for the same event.
+// publishBody builds the publish of ev: the topic, summary and payload of the
+// shape this file fixes, from the event's body (eventBody).
 func publishBody(eventType EventType, delivery string, ev Event, now time.Time) (publishRequest, error) {
 	raw, err := eventBody(eventType, ev.SessionID, ev.SummaryVersion, ev.Payload, now)
 	if err != nil {

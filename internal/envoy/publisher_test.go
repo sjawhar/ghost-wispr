@@ -159,8 +159,8 @@ func (l *hubListener) requests() []map[string]any {
 	return append([]map[string]any(nil), l.published...)
 }
 
-// payloadOf decodes a publish's payload, the JSON object of strings the
-// webhook normalizer wrote.
+// payloadOf decodes a publish's payload, the JSON object of strings that
+// publishBody writes.
 func payloadOf(t *testing.T, body map[string]any) map[string]string {
 	t.Helper()
 	raw, _ := body["payload"].(string)
@@ -213,8 +213,9 @@ func summaryReadyEvent(version int) Event {
 }
 
 // TestClientPublishesTheWebhookEnvelope fails if a publish through the hub's
-// listener gives consumers another topic, source, summary or payload than
-// Envoy's Ghost Wispr webhook normalizer made from the same event (legion
+// listener gives consumers another topic, source, summary or payload than the
+// shape publisher.go fixes, which Envoy's Ghost Wispr webhook normalizer made
+// from the same event before legion removed that unused route (legion
 // packages/envoy/internal/contracts/normalize.go GhostWisprEnvelope and
 // ghostWisprPayload, at 9a8fe5f9), or carries a field the listener would turn
 // into another envelope: a chosen dedupe_key, which names no event once the
