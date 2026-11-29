@@ -20,13 +20,18 @@ const callMixSamples = 480
 // and the call mix every 20 ms is what keeps it up, so the call mix keeps
 // that beat when Attendee's audio stops (a pause, its socket reconnecting).
 // When Attendee's audio has filled no frame for mixLate past the next
-// frame's time, the call mix sends silence, one frame on each beat, until
+// frame's time, the call mix sends silence, a frame each 20 ms, until
 // Attendee's audio fills frames again. mixLate is above the jitter of
 // Attendee's 10 ms messages, so ordinary jitter puts no silence in the
-// call; the Pi then hears nothing for at most 20 + 60 ms plus one beat.
+// call; the Pi then hears nothing for at most 20 + 60 ms plus one beat. A
+// ticker drops the ticks a busy receiver does not take, so a late beat makes
+// up the silence frames the beats it missed owed, up to mixCatchUp of them;
+// after a longer stall it starts again from now, since a burst would only
+// add delay at the Pi.
 const (
 	callMixBeat = 20 * time.Millisecond
 	mixLate     = 60 * time.Millisecond
+	mixCatchUp  = 5
 )
 
 // mixGate is what the call mix reads of runBridge's loop, which alone
@@ -57,9 +62,8 @@ type callMix struct {
 	log   *slog.Logger
 	gate  atomic.Pointer[mixGate]
 
-	// The rate count of the call's bot, from its creation: the call mix adds
-	// each of its messages as it takes it, and the loop closes the windows
-	// that end with no audio and names the bot.
+	// The rate count of the call's bot: the call mix adds each of its
+	// messages as it takes it, and the loop names the bot.
 	rateMu  sync.Mutex
 	rateBot string // the nonce of the bot counted; "" with no bot
 	rate    rateCount
@@ -135,7 +139,8 @@ func (m *callMix) take(a *audioIn) {
 // beat runs every 20 ms. When the gate and the link are open and Attendee's
 // audio has filled no frame for mixLate past the next frame's time, or the
 // call mix is quiet already, it sends the frame being filled with silence
-// for the rest, so the Pi keeps a frame every 20 ms whatever Attendee sends.
+// for the rest, and the silence frames the beats it missed owed, so the Pi
+// keeps a frame each 20 ms whatever Attendee sends.
 func (m *callMix) beat() {
 	g := m.gate.Load()
 	gen, _, ok := m.open(g)
@@ -148,8 +153,17 @@ func (m *callMix) beat() {
 	switch {
 	case m.due.IsZero():
 		m.due = now // the beat starts on this gate and link-up: a frame is due now
-	case m.quiet || !now.Before(m.due.Add(mixLate)):
-		m.send(gen, now, true)
+		return
+	case !m.quiet && now.Before(m.due.Add(mixLate)):
+		return // Attendee's audio may still come
+	case !m.quiet || now.Sub(m.due) > mixCatchUp*callMixBeat:
+		m.due = now // the silence starts from now
+	}
+	// Each frame due by now, within a half beat of jitter.
+	for range mixCatchUp {
+		if now.Before(m.due.Add(-callMixBeat/2)) || !m.send(gen, now, true) {
+			return
+		}
 	}
 }
 
@@ -192,12 +206,19 @@ func (m *callMix) follow(g *mixGate, gen uint64) {
 }
 
 // send sends the frame being filled, silence past its samples, as the next
-// frame of stream 1 on link-up gen, stamped at; the next frame is due 20 ms
-// after now. quiet says it went on the beat.
+// frame of stream 1 on link-up gen, stamped at. quiet says it went on the
+// beat: the next silence frame is due 20 ms after this one's due time.
+// Otherwise it is Attendee's audio, and the next frame is due 20 ms after
+// now.
 func (m *callMix) send(gen uint64, at time.Time, quiet bool) bool {
 	clear(m.pcm[m.n:])
 	m.n = 0
-	m.due, m.quiet = m.clock.Now().Add(callMixBeat), quiet
+	if quiet {
+		m.due = m.due.Add(callMixBeat)
+	} else {
+		m.due = m.clock.Now().Add(callMixBeat)
+	}
+	m.quiet = quiet
 	f := call.Frame{Stream: call.StreamCallMix, Seq: m.seq, ClockUS: at.UnixMicro(), PCM: m.pcm[:]}
 	m.seq++
 	return m.link.SendAudio(gen, f) == nil // false: the link went down, or came back, since the check
@@ -222,16 +243,8 @@ func (m *callMix) rateFor(nonce string) {
 	defer m.rateMu.Unlock()
 	if nonce != m.rateBot {
 		m.rateBot = nonce
-		m.rate.start, m.rate.samples = time.Time{}, 0
+		m.rate.start = time.Time{} // the next sample starts a new window
 	}
-}
-
-// closeRate closes the rate count's windows that ended at or before until,
-// so a window with no audio reports too.
-func (m *callMix) closeRate(until time.Time) {
-	m.rateMu.Lock()
-	defer m.rateMu.Unlock()
-	m.reportRate(m.rate.close(until))
 }
 
 // reportRate logs each closed window's rate, and tells the Pi of a fault
@@ -265,19 +278,16 @@ func (m *callMix) linkReady(answered uint64) bool {
 
 // publishMix gives the call mix the loop's state it reads, and names the
 // call's bot for the rate count; runBridge calls it at the end of each turn
-// of its loop (publish), and release as it frees the call. A bot that is
-// leaving, by the bridge's leave or the meeting's end, is counted no more:
-// its audio stops while its ended webhook may come many seconds later, so
-// the window it cuts short is not a fault. It builds the gate as a value and
-// stores a new one only when the gate changed, so a turn that changes
-// nothing allocates nothing.
+// of its loop (publish), and release as it frees the call. It builds the
+// gate as a value and stores a new one only when the gate changed, so a
+// turn that changes nothing allocates nothing.
 func (b *bridge) publishMix() {
 	if b.mix == nil {
 		return
 	}
 	bot := ""
-	if lb := b.bot; lb != nil && !lb.leaving && !leavingState(lb.state) {
-		bot = lb.nonce
+	if b.bot != nil {
+		bot = b.bot.nonce
 	}
 	b.mix.rateFor(bot)
 	cur := b.mix.gate.Load()

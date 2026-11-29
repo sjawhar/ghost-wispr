@@ -343,8 +343,8 @@ func logID(id string) string {
 }
 
 // tick runs once a second: the run's end time, the bot's time bounds, a link
-// that is down, the rate count's windows, the kept messages and the owed
-// ones a link took, the waiting deletions, and the pass every 30 s.
+// that is down, the kept messages and the owed ones a link took, the waiting
+// deletions, and the pass every 30 s.
 func (b *bridge) tick(ctx context.Context) {
 	now := b.clock.Now()
 	// A failed restart read waits for the join pass's period: each read of
@@ -363,7 +363,6 @@ func (b *bridge) tick(ctx context.Context) {
 	b.watchLink(ctx, now)
 	b.linkStatsTick(now)
 	b.pollOthers(ctx, now)
-	b.closeRate(now)
 	b.confirmSent(ctx, now)
 	b.flushKept()
 	b.deleteDue(ctx, now)
@@ -703,15 +702,6 @@ func (b *bridge) post(ctx context.Context, lb *liveBot, text, kind string) bool 
 	}
 	b.log.Info(fmt.Sprintf("CHAT-POST kind=%s bot=%s", kind, lb.id))
 	return true
-}
-
-// closeRate closes the rate count's windows that ended a grace before now,
-// so a window with no audio reports too. The call mix counts the samples
-// as it takes them (callmix.go).
-func (b *bridge) closeRate(now time.Time) {
-	if b.mix != nil {
-		b.mix.closeRate(now.Add(-rateGrace))
-	}
 }
 
 // onLink takes the Pi's messages. Each hello is a link-up: the bridge answers

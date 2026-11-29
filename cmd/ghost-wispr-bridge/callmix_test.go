@@ -267,8 +267,7 @@ func TestBridgeSendsNothingWhileTheLinkIsDown(t *testing.T) {
 
 // The release wiring end to end: runBridge with the release link client to a
 // fake Pi over TLS carries the call mix of its bot to the Pi after the chat
-// check, as 20 ms frames of stream 1, and still hands the audio to its loop's
-// rate count.
+// check, as 20 ms frames of stream 1, and counts it for the rate count.
 func TestTheBridgeCarriesTheCallMixToThePi(t *testing.T) {
 	r := startLinkBridge(t, linkPiHello(call.BuildRelease, 1), botCalEvent("ev1", botT0.Add(2*time.Minute), botT0.Add(32*time.Minute)))
 	clockWaitFor(t, func() bool { return len(r.api.createdSettings()) == 1 }, "the event's bot")
@@ -305,10 +304,11 @@ func TestTheBridgeCarriesTheCallMixToThePi(t *testing.T) {
 		}
 	}
 
-	// The rate count names the bot at the end of the loop's turn that made
-	// it, so the audio of before the check may come before or after that:
-	// its window starts at botT0 or at passAt, and closes by passAt + 10 s.
-	r.audio <- *mixChunk(nonce, 2, 240, passAt.Add(rateWindow))
+	// 10 s of the call's audio, continuous from the check's pass, gives the
+	// rate count's first window.
+	for i := range 1001 {
+		r.audio <- *mixChunk(nonce, 2, 240, passAt.Add(time.Duration(i)*10*time.Millisecond))
+	}
 	clockWaitFor(t, func() bool { return strings.Contains(r.logs.String(), "RATE samples_per_second=") }, "the rate count's first window")
 }
 
@@ -432,5 +432,80 @@ func TestTheCallMixGoesOnALinkUpTheLinkAnsweredOnlyWithTheCallInCall(t *testing.
 				t.Fatalf("frames on link-up 2, which the link answered with %s = %d, want %d", c.state, got, c.sent)
 			}
 		})
+	}
+}
+
+// The call mix's silence frames are not Attendee's audio: the rate count
+// counts none of their samples, and they do not hide a gap in Attendee's
+// audio from it. Attendee sends 1 s, then nothing for 9.5 s while the beat
+// sends silence, then 11 s: the window that held the gap gives no verdict,
+// and the window from the audio after it reads 24,000.
+func TestSilenceFramesAreNotAttendeesAudioToTheRateCount(t *testing.T) {
+	h, _ := joinOneBot(t)
+	h.inCall()
+	t0 := h.clk.Now()
+	feed := func(from time.Time, d time.Duration) {
+		for at := from; at.Before(from.Add(d)); at = at.Add(20 * time.Millisecond) {
+			h.b.mix.take(rateMixed(h, callMixSamples, at))
+		}
+	}
+	feed(t0, time.Second)
+	h.clk.Advance(time.Second)
+	for range 475 { // 9.5 s of beats
+		h.clk.Advance(callMixBeat)
+		h.b.mix.beat()
+	}
+	silent := 0
+	for _, f := range h.link.sentFrames() {
+		if mixSamples(&f, 0) {
+			silent++
+		}
+	}
+	if silent < 470 {
+		t.Fatalf("silence frames in Attendee's 9.5 s gap = %d, want one each beat after the first 60 ms", silent)
+	}
+	feed(t0.Add(10500*time.Millisecond), 11*time.Second)
+	if got, want := rateLines(h, t), []string{"RATE samples_per_second=24000"}; !slices.Equal(got, want) {
+		t.Fatalf("rate lines = %q, want %q: the window from the audio after the gap alone", got, want)
+	}
+}
+
+// A ticker drops the ticks a busy receiver does not take, so the call mix's
+// goroutine can miss beats on a loaded host. Once quiet, a late beat makes up
+// the frames the missed beats owed, up to 100 ms of them, so the Pi still
+// gets 20 ms of audio for each 20 ms; after a longer stall the beat starts
+// again from now, as a burst would only add delay at the Pi.
+func TestTheBeatMakesUpTheBeatsItMissed(t *testing.T) {
+	h, _ := joinOneBot(t)
+	h.inCall()
+	t0 := h.clk.Now()
+	for at := t0; at.Before(t0.Add(time.Second)); at = at.Add(20 * time.Millisecond) {
+		h.b.mix.take(rateMixed(h, callMixSamples, at))
+	}
+	silent := func() int {
+		n := 0
+		for _, f := range h.link.sentFrames() {
+			if mixSamples(&f, 0) {
+				n++
+			}
+		}
+		return n
+	}
+	for _, step := range []struct {
+		after time.Duration
+		sent  int
+	}{
+		{time.Second, 1},      // Attendee's audio stopped long ago: quiet from now
+		{callMixBeat, 1},      // the next beat on time
+		{5 * callMixBeat, 5},  // four beats missed: this one makes them up
+		{15 * callMixBeat, 1}, // a 300 ms stall: no burst, the beat starts again
+		{callMixBeat, 1},      // on time again
+	} {
+		before := silent()
+		h.clk.Advance(step.after)
+		h.b.mix.beat()
+		if got := silent() - before; got != step.sent {
+			t.Fatalf("silence frames from a beat %v after the last = %d, want %d", step.after, got, step.sent)
+		}
 	}
 }

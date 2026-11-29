@@ -7,7 +7,6 @@ import (
 	"net"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -287,7 +286,6 @@ type liveRig struct {
 	id       string
 	nonce    string
 	checkAt  time.Time // when the passed chat check came at the Pi
-	logs     *botLogs
 }
 
 func startLiveRig(t *testing.T) *liveRig {
@@ -304,8 +302,7 @@ func startLiveRig(t *testing.T) *liveRig {
 	s := linkSettings(r.pi, md)
 	s.PiAddress = relay.addr()
 	s.AudioPort, s.WebhookPort, s.BridgeKey = 9443, 9081, []byte("bridge-key")
-	r.logs = &botLogs{}
-	log := newLogger(r.logs, "bridge", slog.LevelDebug)
+	log := newLogger(io.Discard, "bridge", slog.LevelDebug)
 	r.link = newLinkClient(&s, ca.roots, clk, log)
 	deps := bridgeDeps{
 		API: r.api, Link: r.link, Clock: clk, Log: log, Webhooks: r.webhooks, Audio: r.audio, Sockets: &botSockets{},
@@ -389,23 +386,6 @@ func TestTheCallMixKeepsItsCadenceThroughAGapInAttendeesAudio(t *testing.T) {
 	}
 	if n, silent := r.side.mixFrames(gapTo.Add(200*time.Millisecond), end); n == 0 || silent == n {
 		t.Fatalf("frames after Attendee's audio came back = %d, %d of them silence; want its audio", n, silent)
-	}
-
-	// The rate count counts Attendee's samples alone: its first 10 s window
-	// holds 2 s at 24,000 a second, though the Pi got about 4 s of frames.
-	r.clk.jump(rateWindow)
-	var rates []string
-	clockWaitFor(t, func() bool {
-		rates = rates[:0]
-		for _, m := range r.logs.messages(t) {
-			if strings.HasPrefix(m, "RATE samples_per_second=") {
-				rates = append(rates, m)
-			}
-		}
-		return len(rates) > 0
-	}, "the rate count's first window")
-	if want := "RATE samples_per_second=4800"; rates[0] != want {
-		t.Fatalf("the rate count's first window = %q, want %q: Attendee's 2 s of audio, and no silence frame", rates[0], want)
 	}
 }
 

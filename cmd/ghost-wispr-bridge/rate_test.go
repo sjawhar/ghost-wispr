@@ -35,12 +35,28 @@ func rateLines(h *botHarness, t *testing.T) []string {
 	return out
 }
 
-// rateFeedTotal gives the bridge one window of mixed audio of total samples
-// at the clock's now, then the next window's first frame, which closes it.
+// rateFeedTotal gives the bridge one window of mixed audio of total samples,
+// in 500 frames of 20 ms from the clock's now, then the next window's first
+// frame, which closes it.
 func rateFeedTotal(h *botHarness, total int) {
 	start := h.clk.Now()
-	h.b.mix.take(rateMixed(h, total, start))
+	for i := range 500 {
+		n := total*(i+1)/500 - total*i/500
+		h.b.mix.take(rateMixed(h, n, start.Add(time.Duration(i)*20*time.Millisecond)))
+	}
 	h.b.mix.take(rateMixed(h, 480, start.Add(rateWindow)))
+}
+
+// rateRun feeds rate samples a second of mixed audio in 20 ms frames stamped
+// from from for d, and moves the bridge's clock along with it, one tick a
+// second, so the loop's ticks run as the audio comes.
+func rateRun(h *botHarness, rate int, from time.Time, d time.Duration) {
+	for at := from; at.Before(from.Add(d)); at = at.Add(20 * time.Millisecond) {
+		for at.Sub(h.clk.Now()) >= tickEvery {
+			h.advance(tickEvery)
+		}
+		h.b.mix.take(rateMixed(h, rate/50, at))
+	}
 }
 
 func TestTheRateCountReportsAFault(t *testing.T) {
@@ -92,37 +108,64 @@ func TestTheRateCountReportsAFault(t *testing.T) {
 	}
 }
 
-// The rate count closes each 10 s window on the bridge's clock: a window
-// with no mixed audio reports 0 and a fault, and audio after a gap counts in
-// the window it came in, never over a longer span taken as 10 s.
-func TestTheRateCountClosesWindowsOnTheClock(t *testing.T) {
+// The rate count judges a window of continuous audio only: a window that
+// holds a gap of more than 200 ms in Attendee's audio gives no verdict, and
+// the next window starts at the audio after the gap. Attendee's mixed audio
+// flows in silence too, so such a gap is a pause or its audio socket
+// reconnecting, not a wrong sample rate; and ± 1 % of a window is 100 ms of
+// audio, so a rule that judged every window read each gap as a fault, which
+// the Pi's page then showed for the rest of the call. Each case runs at
+// 24,000 a second, with the loop's ticks, and gives a RATE line for each
+// window of continuous audio and no fault.
+func TestAGapInAttendeesAudioGivesNoRateFault(t *testing.T) {
+	type run struct{ from, d time.Duration }
+	for _, c := range []struct {
+		name    string
+		runs    []run
+		until   time.Duration
+		windows int
+	}{
+		{"a 3 s pause inside a window", []run{{0, 14 * time.Second}, {17 * time.Second, 14 * time.Second}}, 33 * time.Second, 2},
+		{"a 2.5 s socket reconnect across a window's end", []run{{0, 18500 * time.Millisecond}, {21 * time.Second, 12 * time.Second}}, 35 * time.Second, 2},
+		{"25 s with no audio, a reconnect at Attendee's third try", []run{{0, rateWindow + 20*time.Millisecond}, {35 * time.Second, 5 * time.Second}}, 42 * time.Second, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, _ := joinOneBot(t)
+			h.inCall()
+			t0 := h.clk.Now()
+			for _, r := range c.runs {
+				rateRun(h, 24000, t0.Add(r.from), r.d)
+			}
+			h.advanceTo(t0.Add(c.until))
+			want := slices.Repeat([]string{"RATE samples_per_second=24000"}, c.windows)
+			if got := rateLines(h, t); !slices.Equal(got, want) {
+				t.Fatalf("rate lines = %q, want %q: a window with a gap gives no verdict", got, want)
+			}
+			if faults := h.link.sentOf(call.TypeRateFault); len(faults) != 0 {
+				t.Fatalf("rate_fault controls = %+v, want none", faults)
+			}
+		})
+	}
+}
+
+// The fault the rate count is for: a sample rate mislabelled, as PulseAudio
+// at 44.1 kHz under a 48 kHz label gives about 22,050 a second
+// (research-attendee-md section 1.6). Its audio flows with no gap, so its
+// first window gives the fault at that window's end, and the Pi hears it.
+func TestASteadyWrongRateStillFaultsWithinItsWindow(t *testing.T) {
 	h, _ := joinOneBot(t)
 	h.inCall()
 	t0 := h.clk.Now()
-	feed := func(from time.Time, frames int) {
-		for i := range frames {
-			h.b.mix.take(rateMixed(h, 480, from.Add(time.Duration(i)*20*time.Millisecond)))
-		}
+	rateRun(h, 22050, t0, rateWindow+20*time.Millisecond)
+	if now := h.clk.Now(); now.After(t0.Add(rateWindow)) {
+		t.Fatalf("the feed ended at %v, after the window's end %v", now, t0.Add(rateWindow))
 	}
-	feed(t0, 500) // 10 s at 24,000 a second, then nothing for 25 s
-	h.advanceTo(t0.Add(35 * time.Second))
-	feed(t0.Add(35*time.Second), 250) // 5 s of the window from 30 s
-	h.advanceTo(t0.Add(42 * time.Second))
-	want := []string{
-		"RATE samples_per_second=24000",
-		"RATE samples_per_second=0", "RATE-FAULT samples_per_second=0",
-		"RATE samples_per_second=0", "RATE-FAULT samples_per_second=0",
-		"RATE samples_per_second=12000", "RATE-FAULT samples_per_second=12000",
-	}
+	want := []string{"RATE samples_per_second=22050", "RATE-FAULT samples_per_second=22050"}
 	if got := rateLines(h, t); !slices.Equal(got, want) {
-		t.Fatalf("rate lines = %q, want %q", got, want)
+		t.Fatalf("rate lines at the first window's end = %q, want %q", got, want)
 	}
-	var sent []int
-	for _, c := range h.link.sentOf(call.TypeRateFault) {
-		sent = append(sent, c.RateFault.SamplesPerSecond)
-	}
-	if want := []int{0, 0, 12000}; !slices.Equal(sent, want) {
-		t.Fatalf("rate_fault controls = %v, want %v", sent, want)
+	if faults := h.link.sentOf(call.TypeRateFault); len(faults) != 1 || faults[0].RateFault.SamplesPerSecond != 22050 {
+		t.Fatalf("rate_fault controls = %+v, want one of 22050", faults)
 	}
 }
 
