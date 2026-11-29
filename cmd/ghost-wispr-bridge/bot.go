@@ -114,8 +114,8 @@ const (
 // waits for has its own bound. Beside it run the link's dial loop, when the
 // link dials (linkRunner), and the call mix, which takes Attendee's audio,
 // carries it to the Pi and counts its rate, and never waits on the loop;
-// each turn of the loop ends by giving the call mix the state it reads
-// (publishMix).
+// each turn of the loop ends by giving the call mix and the link the state
+// they read (publish).
 //
 //nolint:gocritic // hugeParam: the contract passes settings and bridgeDeps by value
 func runBridge(ctx context.Context, s settings, deps bridgeDeps) error {
@@ -136,7 +136,7 @@ func runBridge(ctx context.Context, s settings, deps bridgeDeps) error {
 		}()
 	}
 	b.start(ctx)
-	b.publishMix()
+	b.publish()
 	var recv <-chan call.Message
 	if b.link != nil {
 		recv = b.link.Recv()
@@ -160,7 +160,7 @@ func runBridge(ctx context.Context, s settings, deps bridgeDeps) error {
 			}
 			b.onLink(ctx, m)
 		}
-		b.publishMix()
+		b.publish()
 	}
 }
 
@@ -204,6 +204,9 @@ type bridge struct {
 	// mix carries the call's mixed audio to the Pi, and counts its rate,
 	// beside the loop (callmix.go); nil with no link.
 	mix *callMix
+	// helloPub is the bridge's hello the loop gave a link that answers the
+	// Pi's hellos itself (helloAnswerer) last; nil before.
+	helloPub *call.Hello
 	// linkDownAt is the first tick that found the link down since it was
 	// last up; zero while it is up (lost.go).
 	linkDownAt time.Time
@@ -710,10 +713,10 @@ func (b *bridge) closeRate(now time.Time) {
 }
 
 // onLink takes the Pi's messages. Each hello is a link-up: the bridge answers
-// it first with its own hello (A1), then sends what waited, the owed controls
-// the link before it took and may have lost included, then makes a pass. The
-// link answers the Pi's pings itself (link.go); the Pi's other messages are
-// later slices' work.
+// it first with its own hello (A1), unless the link answered it already,
+// then sends what waited, the owed controls the link before it took and may
+// have lost included, then makes a pass. The link answers the Pi's pings
+// itself (link.go); the Pi's other messages are later slices' work.
 func (b *bridge) onLink(ctx context.Context, m call.Message) {
 	if m.Control == nil || m.Control.Type != call.TypeHello {
 		return
@@ -730,26 +733,94 @@ func (b *bridge) onLink(ctx context.Context, m call.Message) {
 	b.joinPass(ctx)
 }
 
-// sendHello answers the Pi's hello: the build, the link versions, the pause
-// state and the call (A1). The bridge keeps no pause state before the pause
-// work (T7), so it reports none. It answers the link-up the link is on
-// before the send: a link that comes back during the send is a new link-up,
-// whose hello the bridge answers when it takes it.
-func (b *bridge) sendHello() {
-	if b.link == nil {
-		return
-	}
-	gen := b.link.Generation()
+// bridgeHello is the bridge's hello: the build, the link versions and the
+// call (A1). The bridge keeps no pause state before the pause work (T7):
+// the link adds its own (linkClient.pauseState), and the hello the loop
+// sends itself reports none.
+func (b *bridge) bridgeHello() call.Hello {
 	h := call.Hello{Build: bridgeBuild, LinkVersions: call.Accepted, BotState: b.botState()}
 	if b.bot != nil {
 		ev := callEvent(&b.bot.event)
 		h.Event = &ev
 	}
+	return h
+}
+
+// sendHello answers the Pi's hello. It answers the link-up the link is on
+// before the send: a link that comes back during the send is a new link-up,
+// whose hello the bridge answers when it takes it. A link that answered the
+// link-up itself drops this hello, and when the call it answered with,
+// the loop's at the end of an earlier turn, is not the call now, the bridge
+// tells the Pi the call now (correctCall).
+func (b *bridge) sendHello() {
+	if b.link == nil {
+		return
+	}
+	gen := b.link.Generation()
+	h := b.bridgeHello()
 	if err := b.link.Send(call.Control{Type: call.TypeHello, Hello: &h}); err != nil {
 		b.log.Warn("LINK-SEND-FAILED type=hello", "error", errorClass(err))
 		return
 	}
 	b.answered = gen
+	if ha, ok := b.link.(helloAnswerer); ok {
+		if sent, ok := ha.answeredWith(gen); ok {
+			b.correctCall(&sent)
+		}
+	}
+}
+
+// correctCall tells the Pi the call as it is now when sent, the hello the
+// link answered the link-up with, reports another: the loop changed the
+// call during the turn the link-up came in. The Pi's call state follows a
+// call message as it follows a hello.
+func (b *bridge) correctCall(sent *call.Hello) {
+	switch lb := b.bot; {
+	case lb != nil:
+		if state := b.botState(); sent.BotState != state || !sameEvent(sent.Event, &lb.event) {
+			b.sendCall(&lb.event, state)
+		}
+	case sent.Event != nil:
+		b.send(&call.Control{Type: call.TypeCall, Call: &call.Call{Event: *sent.Event, BotState: botLeft}})
+	}
+}
+
+// publish gives what runs beside the loop the loop's state it reads, at the
+// end of each turn: the call mix its gate and the call's bot (publishMix),
+// and a link that answers the Pi's hellos itself the bridge's hello
+// (publishHello).
+func (b *bridge) publish() {
+	b.publishMix()
+	b.publishHello()
+}
+
+// publishHello gives a link that answers the Pi's hellos itself
+// (helloAnswerer) the hello the loop would send now. It makes a new one only
+// when the call changed, so a turn allocates nothing.
+func (b *bridge) publishHello() {
+	ha, ok := b.link.(helloAnswerer)
+	if !ok {
+		return
+	}
+	var ev *calendar.Event
+	if b.bot != nil {
+		ev = &b.bot.event
+	}
+	if p := b.helloPub; p != nil && p.BotState == b.botState() && sameEvent(p.Event, ev) {
+		return
+	}
+	h := b.bridgeHello()
+	b.helloPub = &h
+	ha.answerWith(&h)
+}
+
+// sameEvent tells whether a hello's or a call message's event is e: both
+// none, or the same id, organizer, start and end.
+func sameEvent(a *call.Event, e *calendar.Event) bool {
+	if a == nil || e == nil {
+		return a == nil && e == nil
+	}
+	return a.ID == e.ID && a.Organizer == e.Organizer && a.Start.Equal(e.Start) && a.End.Equal(e.End)
 }
 
 // linkReady: the link is up on the link-up whose hello the bridge answered,

@@ -18,17 +18,23 @@ import (
 // statsPi is the Pi's side of one connection in the LINK-STATS tests: it
 // sends its hello, pings every 100 ms, and reads all the bridge sends,
 // counting its audio frames by stream and its control messages by type, and
-// keeping the real time each call-mix frame came, the seq of each pong and
-// the bot's state of each call message.
+// keeping the real time each call-mix frame came, the seq of each pong, the
+// bridge's hellos, and the bot's state of each call message. sentAt is when
+// it sent its hello, and helloAt and pongAt when the bridge's first hello and
+// first pong came.
 type statsPi struct {
-	c    *linkConn
-	stop func()
+	c      *linkConn
+	stop   func()
+	sentAt time.Time
 
 	mu       sync.Mutex
 	frames   [call.StreamWisprChime + 1]int
 	mixAt    []time.Time
 	controls map[string]int
 	pongs    map[uint64]bool
+	hellos   []call.Hello
+	helloAt  time.Time
+	pongAt   time.Time
 	states   []string
 }
 
@@ -36,6 +42,7 @@ func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 	t.Helper()
 	p := &statsPi{c: c, controls: map[string]int{}, pongs: map[uint64]bool{}}
 	c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+	p.sentAt = time.Now()
 	p.stop = c.keepAlive()
 	t.Cleanup(p.stop)
 	go func() {
@@ -44,13 +51,14 @@ func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 			if err != nil {
 				return
 			}
+			at := time.Now()
 			p.mu.Lock()
 			if kind == websocket.BinaryMessage {
 				var f call.Frame
 				if call.ParseFrame(data, &f) == nil {
 					p.frames[f.Stream]++
 					if f.Stream == call.StreamCallMix {
-						p.mixAt = append(p.mixAt, time.Now())
+						p.mixAt = append(p.mixAt, at)
 					}
 				}
 			} else if ctrl, err := call.ParseControl(data); err == nil {
@@ -58,6 +66,14 @@ func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 				switch ctrl.Type {
 				case call.TypePong:
 					p.pongs[ctrl.Pong.Seq] = true
+					if p.pongAt.IsZero() {
+						p.pongAt = at
+					}
+				case call.TypeHello:
+					p.hellos = append(p.hellos, *ctrl.Hello)
+					if p.helloAt.IsZero() {
+						p.helloAt = at
+					}
 				case call.TypeCall:
 					p.states = append(p.states, ctrl.Call.BotState)
 				}
@@ -66,6 +82,21 @@ func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 		}
 	}()
 	return p
+}
+
+// bridgeHellos gives the bridge's hellos on this connection, and when the
+// first one and the first pong came; zero for none.
+func (p *statsPi) bridgeHellos() (hellos []call.Hello, helloAt, pongAt time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.hellos), p.helloAt, p.pongAt
+}
+
+// callStates gives the bot's state of each call message on this connection.
+func (p *statsPi) callStates() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.states)
 }
 
 func (p *statsPi) framesOf(stream uint8) int {

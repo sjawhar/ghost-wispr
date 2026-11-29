@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -77,6 +78,20 @@ var errLinkDown = errors.New("the link to the Pi is down")
 // a test run with fake_pi, or with a refused run spec, reaches no Pi.
 type linkRunner interface {
 	run(ctx context.Context)
+}
+
+// helloAnswerer is a link that answers the Pi's hello itself at each
+// link-up, with the bridge's hello runBridge's loop gave it last, so a
+// link-up never waits on the loop: the Pi closes a link whose bridge hello
+// has not come within 750 ms, and the loop waits up to 5 s on Attendee. The
+// loop's own answer to that link-up then finds it answered.
+type helloAnswerer interface {
+	// answerWith gives the hello to answer the next link-ups with; the link
+	// keeps h and never changes it.
+	answerWith(h *call.Hello)
+	// answeredWith gives the hello the link answered link-up gen with
+	// itself, if it did.
+	answeredWith(gen uint64) (call.Hello, bool)
 }
 
 // piTarget is where the bridge's link goes: the Pi's address with its port,
@@ -154,12 +169,13 @@ func (p *piTarget) dial(ctx context.Context, token string) (*websocket.Conn, *ht
 
 // linkClient is the release bridge's link to the Pi (C2), a call.PiLink.
 // Its dial loop, run, opens one link at a time with a fresh ID token. At
-// each link-up it puts the Pi's hello on Recv; it answers each of the Pi's
-// pings itself with a pong that gives the pause state, so the keepalive
-// does not wait on runBridge's loop; its reader puts the Pi's frames on
-// their own channel, which never makes it wait; and it writes the bridge's
-// messages through one call.SendQueue for each link-up. It counts what it
-// carries over the bot's call for LINK-STATS (linkstats.go).
+// each link-up it answers the Pi's hello with the bridge's (helloAnswerer)
+// and puts the Pi's hello on Recv; it answers each of the Pi's pings itself
+// with a pong that gives the pause state, so the keepalive does not wait on
+// runBridge's loop; its reader puts the Pi's frames on their own channel,
+// which never makes it wait; and it writes the bridge's messages through
+// one call.SendQueue for each link-up. It counts what it carries over the
+// bot's call for LINK-STATS (linkstats.go).
 type linkClient struct {
 	pi     piTarget
 	clock  clock
@@ -167,10 +183,12 @@ type linkClient struct {
 	recv   chan call.Message
 	frames chan *call.Frame
 	stats  linkCounts
+	answer atomic.Pointer[call.Hello] // the bridge's hello the loop gave last; nil before
 
 	mu sync.Mutex
-	// pause gives the pause state each pong carries. Until the chat's pause
-	// work (slice 7) it is notPaused; that work sets it.
+	// pause gives the pause state each pong and each hello of the link
+	// carries. Until the chat's pause work (slice 7) it is notPaused; that
+	// work sets it.
 	pause       func() (paused bool, chatTime string)
 	hello       call.Hello      // the Pi's last hello
 	up          bool            // the Pi's hello came on the connection open now
@@ -178,6 +196,8 @@ type linkClient struct {
 	gen         uint64          // link-ups so far
 	queue       *call.SendQueue // the open link's; nil while down
 	bridgeHello bool            // the open link took the bridge's hello
+	selfGen     uint64          // the last link-up the link answered itself; 0 for none
+	selfHello   call.Hello      // the hello it answered that link-up with
 }
 
 // notPaused is the pause state before the chat's pause work (slice 7): not
@@ -310,9 +330,21 @@ func (l *linkClient) serve(ctx context.Context, conn *websocket.Conn) linkAttemp
 		cancel()
 	}()
 	version, common := call.Choose(call.Accepted, hello.LinkVersions)
+	// The bridge's hello as the loop gave it last, with the link's pause
+	// state, goes first on the new link-up: the Pi waits for it, and the
+	// pongs wait behind it, at most 750 ms.
+	answer := l.answer.Load()
+	var reply call.Hello
+	if answer != nil {
+		reply = *answer
+		reply.Paused, reply.PauseChatTime = l.pauseState()
+	}
 	l.mu.Lock()
 	l.hello, l.up, l.common, l.queue, l.bridgeHello = *hello, true, common, q, false
 	l.gen++
+	if answer != nil && q.Send(&call.Control{Type: call.TypeHello, Hello: &reply}) == nil {
+		l.bridgeHello, l.selfGen, l.selfHello = true, l.gen, reply
+	}
 	l.mu.Unlock()
 	l.stats.up(l.clock.Now())
 	if common {
@@ -413,14 +445,34 @@ func (l *linkClient) read(ctx context.Context, conn *websocket.Conn, q *call.Sen
 // pong answers a ping on q: its seq and pi_clock_us, the bridge's clock,
 // and the pause state. The queue holds it until the bridge's hello has gone.
 func (l *linkClient) pong(q *call.SendQueue, p *call.Ping) {
-	l.mu.Lock()
-	pause := l.pause
-	l.mu.Unlock()
-	paused, chatTime := pause()
+	paused, chatTime := l.pauseState()
 	_ = q.Send(&call.Control{Type: call.TypePong, Pong: &call.Pong{
 		Seq: p.Seq, PiClockUS: p.PiClockUS, BridgeClockUS: l.clock.Now().UnixMicro(),
 		Paused: paused, PauseChatTime: chatTime,
 	}})
+}
+
+// pauseState is the pause state the link's pongs and hellos carry.
+func (l *linkClient) pauseState() (paused bool, chatTime string) {
+	l.mu.Lock()
+	pause := l.pause
+	l.mu.Unlock()
+	return pause()
+}
+
+// answerWith gives the hello to answer the next link-ups with
+// (helloAnswerer).
+func (l *linkClient) answerWith(h *call.Hello) { l.answer.Store(h) }
+
+// answeredWith gives the hello the link answered link-up gen with itself,
+// if it did (helloAnswerer).
+func (l *linkClient) answeredWith(gen uint64) (call.Hello, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if gen == 0 || l.selfGen != gen {
+		return call.Hello{}, false
+	}
+	return l.selfHello, true
 }
 
 // deliver puts m on Recv, and reports false when the link ended first.
@@ -461,10 +513,12 @@ func (l *linkClient) Hello() call.Hello {
 
 // Send queues a control message on the open link, and fails while the link
 // is down. A link-up takes one hello of the bridge: another on the same
-// link-up is dropped with no error. The bridge answers the link-up it reads
-// at the time of its send, so after a link-up that came while its loop was
-// busy, its answer to the old hello opens the new link-up, and its answer
-// to the new hello finds that link-up answered.
+// link-up is dropped with no error. Once the loop has given the link its
+// hello, the link answers each link-up itself, and the loop's answer finds
+// it answered. Before, the bridge answers the link-up it reads at the time
+// of its send, so after a link-up that came while its loop was busy, its
+// answer to the old hello opens the new link-up, and its answer to the new
+// hello finds that link-up answered.
 //
 //nolint:gocritic // hugeParam: call.PiLink passes the control by value
 func (l *linkClient) Send(c call.Control) error {

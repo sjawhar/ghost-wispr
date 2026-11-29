@@ -761,14 +761,14 @@ func (h *botHarness) start() {
 
 // settle applies the results of the calls that run beside the bridge's
 // loop, as runBridge's loop does, until none runs, then waits for delete_data,
-// and ends as each turn of the loop ends: the call mix's gate follows the
-// bridge's state.
+// and ends as each turn of the loop ends: what runs beside the loop follows
+// the bridge's state (publish).
 func (h *botHarness) settle() {
 	for h.b.inflight > 0 {
 		h.b.take(<-h.b.results)
 	}
 	h.b.bg.Wait()
-	h.b.publishMix()
+	h.b.publish()
 }
 
 // advance moves the clock d forward, one tick a second.
