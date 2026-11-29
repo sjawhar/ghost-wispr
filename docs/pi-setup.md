@@ -633,9 +633,10 @@ A row's `routes` is `api`, every route but `/call`, or `call`, `/call` alone. Th
 each developer box identity have `api`. The call pool's and the test pool's accounts have `call`, and
 the call pool's row has `call_preference`: its bridge takes `/call` from the test pool's.
 
-The release ships with `enforce: false`, the observe period. `/call`, and each request from the call
-pools' subnet `10.126.0.64/26`, are enforced from the start. Each other request that the table would
-refuse is served as before and logged on the Pi as `AUTH-WOULD-REFUSE kind=<kind> principal=<name>
+The release ships with `enforce: false`, the observe period. `/call`, each request from the call
+pools' subnet `10.126.0.64/26`, and the two pool accounts on every route but `/call` are enforced from
+the start: the pool accounts open `/call` and reach nothing else. Each other request that the table
+would refuse is served as before and logged on the Pi as `AUTH-WOULD-REFUSE kind=<kind> principal=<name>
 route=<pattern> source=<address>`; each refusal as `AUTH-REFUSED`, with its status; and each hour an
 `AUTH-COUNT` line counts the requests served and refused by kind and by source range. No line holds a
 query, a body or the `Authorization` header.

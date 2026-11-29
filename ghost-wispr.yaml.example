@@ -26,7 +26,8 @@ log_level: info
 # its routes: api (every route but /call) or call (/call, the call bridge's link). With no rows, or
 # no public_url, the unit refuses /call and each request from outside the tailnet but its own.
 # While enforce is false, a request the rows would refuse is served and logged as
-# AUTH-WOULD-REFUSE, except on /call and from the call pools' subnet.
+# AUTH-WOULD-REFUSE, except on /call, from the call pools' subnet, and for an account whose rows
+# name /call alone, on every other route.
 # auth:
 #   enforce: false
 #   member_domains: [example.com]

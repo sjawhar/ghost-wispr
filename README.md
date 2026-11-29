@@ -930,9 +930,11 @@ auth:
 
 While `enforce` is false, a request the table would refuse is served, and logged as
 `AUTH-WOULD-REFUSE` with its kind, principal, route pattern and source, so each caller that needs a
-row or a token shows before the table is enforced. `/call`, and each request from the call pools'
-subnet, `10.126.0.64/26`, are refused from the start. Each refusal is logged as `AUTH-REFUSED`, and
-an `AUTH-COUNT` line each hour counts the requests served and refused by kind and by source range.
+row or a token shows before the table is enforced. Three parts of the table are enforced from the
+start: `/call`, each request from the call pools' subnet, `10.126.0.64/26`, and an account whose rows
+name `/call` alone, a call pool's, on every other route. So the pool accounts open `/call` and reach
+nothing else, and no other caller opens `/call`. Each refusal is logged as `AUTH-REFUSED`, and an
+`AUTH-COUNT` line each hour counts the requests served and refused by kind and by source range.
 No line holds a query, a body or the `Authorization` header. An agent on a Google Cloud VM gets its
 token from the VM's metadata server with `format=full`, or with
 `gcloud auth print-identity-token --audiences=<public_url> --include-email`.

@@ -7,10 +7,11 @@ public_url: https://ghost-wispr.tail12ec1c.ts.net
 # The API's authorization (README "API"): before any route runs, each request's principal, the
 # first of the Pi itself, the Google account of an ID token for public_url, and a member's
 # Tailscale login, is checked against these rows. Until enforce is true, a request the rows would
-# refuse is served and logged as AUTH-WOULD-REFUSE, except on /call and from the call pools'
-# subnet, 10.126.0.64/26, where the rows always hold. enforce turns true once 7 days of the log
-# (deploy/pi/auth-report.sh) name no caller left without a row or a token. A new developer box
-# identity (agent-infra box-identity) gets its row by a pull request.
+# refuse is served and logged as AUTH-WOULD-REFUSE, except on /call, from the call pools' subnet,
+# 10.126.0.64/26, and for the two call pool accounts on every other route, where the rows always
+# hold. enforce turns true once 7 days of the log (deploy/pi/auth-report.sh) name no caller left
+# without a row or a token. A new developer box identity (agent-infra box-identity) gets its row by
+# a pull request.
 auth:
   enforce: false
   member_domains: [theorem.dev]

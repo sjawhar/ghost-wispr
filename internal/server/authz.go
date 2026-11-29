@@ -212,10 +212,11 @@ func routeSetOf(routes string) routeSet {
 // Google account of a bearer token, a member by Serve's login, nobody; and
 // checks it against the table before any route runs. While the table is
 // only observed (auth.enforce false), a request it would refuse is served
-// and logged as AUTH-WOULD-REFUSE, except on /call and from the call pools'
-// subnet, where it always holds. With no table, or no public_url, it
-// refuses /call and every caller outside the tailnet but the Pi itself, and
-// serves the rest as before the table.
+// and logged as AUTH-WOULD-REFUSE, except on /call, from the call pools'
+// subnet, and for an account whose rows open /call alone (a call pool's),
+// where it always holds. With no table, or no public_url, it refuses /call
+// and every caller outside the tailnet but the Pi itself, and serves the
+// rest as before the table.
 type Authorizer struct {
 	enforce   bool
 	table     bool
@@ -392,7 +393,11 @@ func tokenAlgorithm(token string) string {
 // judge is the table's answer for principal p from source on a route: 0 to
 // serve it, or the status of the refusal, 401 when p is no principal the
 // table names and 403 when its row does not hold the route; and whether the
-// refusal holds or is only logged.
+// refusal holds or is only logged. A refusal holds whatever auth.enforce
+// says on /call and from the call pools' subnet, which no caller of the API
+// used before the table, and for an account whose rows open /call alone: a
+// call pool's account reaches no other route (R17), and no caller of the
+// API before the table presents one.
 func (a *Authorizer) judge(p Principal, source requestSource, call bool) (status int, holds bool) {
 	if !a.table || a.audience == "" {
 		if call || (!source.pi && !source.inTailnet()) {
@@ -426,7 +431,8 @@ func (a *Authorizer) judge(p Principal, source requestSource, call bool) (status
 	if status == 0 {
 		return 0, false
 	}
-	return status, call || a.enforce || callSubnet.Contains(source.addr)
+	pool := p.Kind == config.PrincipalAccount && routes == routesCall
+	return status, call || a.enforce || pool || callSubnet.Contains(source.addr)
 }
 
 func refuse(w http.ResponseWriter, status int) {

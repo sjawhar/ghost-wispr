@@ -774,6 +774,31 @@ func TestObserveModeNeverAppliesToCallOrTheCallSubnet(t *testing.T) {
 	}
 }
 
+// TestAPoolAccountIsRefusedOnTheAPIFromTheStart fails if, while the table is
+// only observed, a call pool's account reaches an API route from the tailnet
+// or a pod: the pool accounts open /call and reach no other route (R17), and
+// no caller of today's API presents one, so their refusal holds from the
+// start, as /call's and the call subnet's do. Its controls: the same tokens
+// still open /call from there, and a caller the table has no row for is
+// still served on the API and only logged.
+func TestAPoolAccountIsRefusedOnTheAPIFromTheStart(t *testing.T) {
+	rig := newAuthzRig(t, testTable(false), testAudience)
+	var want []string
+	for _, account := range []string{callAccount, testPoolAccount} {
+		token := rig.keys.rs256(t, idClaims(account))
+		for _, source := range []string{tailnetAddr, podAddr} {
+			rig.want(t, account+" from "+source+" on the API", viaServe(source).withToken(token), "/api/status", http.StatusForbidden)
+			want = append(want, `AUTH-REFUSED kind=account principal=`+account+` route="GET /api/status" source=`+source+` status=403`)
+		}
+		rig.want(t, "control: "+account+"'s token on /call", viaServe(tailnetAddr).withToken(token), "/call", http.StatusOK)
+	}
+	rig.want(t, "control: an unlisted account from the tailnet, observed", viaServe(tailnetAddr).withToken(rig.keys.rs256(t, idClaims(unlistedAccount))), "/api/status", http.StatusOK)
+	want = append(want, `AUTH-WOULD-REFUSE kind=account principal=`+unlistedAccount+` route="GET /api/status" source=`+tailnetAddr)
+	if got := withPrefix(rig.log.messages(t), "AUTH-"); !slices.Equal(got, want) {
+		t.Errorf("auth log =\n%q\nwant\n%q", got, want)
+	}
+}
+
 // TestTheAuthLogHoldsNoQueryBodyOrAuthorization fails if an AUTH- line holds
 // a request's query, body or Authorization header, or lets a principal's
 // name pass for another field.
@@ -1033,8 +1058,8 @@ func TestNoRouteIsOutsideTheAuthorization(t *testing.T) {
 
 // TestTheBridgeTokenReachesNoOtherRoute walks every route the server
 // registers but /call with a valid token of the call pool's account: each
-// answers 403, in observe mode from the call pools' subnet, and enforced
-// from a tailnet address.
+// answers 403, in observe mode from the call pools' subnet and from a
+// tailnet address, and enforced from a tailnet address.
 func TestTheBridgeTokenReachesNoOtherRoute(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1042,6 +1067,7 @@ func TestTheBridgeTokenReachesNoOtherRoute(t *testing.T) {
 		source  string
 	}{
 		{"observe mode, from the call pools' subnet", false, callAddr},
+		{"observe mode, from a tailnet address", false, tailnetAddr},
 		{"enforced, from a tailnet address", true, tailnetAddr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
