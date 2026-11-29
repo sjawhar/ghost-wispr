@@ -489,13 +489,17 @@ func countList(names []string, counts []int) string {
 
 // RunCounts writes an AUTH-COUNT line each period until ctx ends, also for a
 // period with no request, so a day with no line is a day the unit did not
-// run or did not log.
+// run or did not log; and one last line when ctx ends, of the requests since
+// the period's line, so a stop, as the nightly update's restart, loses no
+// count. The observe report (deploy/pi/auth-report.sh) reads a gap between
+// two lines longer than a period and its slack as time unobserved.
 func (a *Authorizer) RunCounts(ctx context.Context, every time.Duration) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			a.LogCount()
 			return
 		case <-ticker.C:
 			a.LogCount()

@@ -96,3 +96,31 @@ func TestTheAuthorizerMainWiresCountsTheHandlersRequests(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestTheWiredCountsEndWithTheirLastLine fails if the channel wireAuthorization
+// gives does not close once the app's context has ended and the counts' last
+// AUTH-COUNT line, of the requests since the hour's line, is written: main
+// waits on it before it exits, so a restart loses no count.
+func TestTheWiredCountsEndWithTheirLastLine(t *testing.T) {
+	out := &authLog{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hooks := &server.ControlHooks{}
+	done := wireAuthorization(ctx, hooks, config.Auth{}, "", server.GoogleTokenValidator(), slog.New(slog.NewJSONHandler(out, nil)), time.Hour)
+	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, hooks, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+	r.RemoteAddr = "127.0.0.1:41000"
+	h.ServeHTTP(httptest.NewRecorder(), r)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wired counts did not end within 5 s of the app's stop")
+	}
+	if !strings.Contains(out.String(), `"msg":"AUTH-COUNT served=pi:1,`) {
+		t.Fatalf("at the app's stop the wired counts wrote no AUTH-COUNT with the Pi's request:\n%s", out.String())
+	}
+}

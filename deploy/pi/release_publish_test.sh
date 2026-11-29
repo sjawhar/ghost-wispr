@@ -489,6 +489,42 @@ build_of() {
 build_of ghost-wispr-linux-arm64 kws
 build_of ghost-wispr-callfault-linux-arm64 kws,callfault
 
+name="the release job runs the callfault binary once on arm64 before it uploads it"
+workflow_block callfault-self-test-command >"$work/callfault-check.sh" \
+  || fail "release.yml has no command between '# callfault-self-test-command:start' and '# callfault-self-test-command:end'"
+check_line=$(line_of '# callfault-self-test-command:start') || fail 'the callfault check is not a step of the release job'
+binaries_line=$(line_of '# arm64-build-command:start')
+upload_line=$(line_of 'uses: actions/upload-artifact@')
+((binaries_line < check_line && check_line < upload_line)) \
+  || fail "the binaries' build is at line $binaries_line, the callfault check at $check_line and the upload at $upload_line of the job"
+# fake_callfault DIR MODE writes DIR/ghost-wispr-callfault-linux-arm64, which records each run's
+# arguments in DIR/args. As the callfault build (MODE good) it takes skew_no_drift, refuses any
+# other fault with exit 2, and prints its link versions; MODE any takes every fault, MODE broken
+# fails every run, as a binary that cannot start on arm64 does.
+fake_callfault() {
+  mkdir -p -- "$1"
+  cat >"$1/ghost-wispr-callfault-linux-arm64" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$1/args"
+[[ $2 != broken ]] || exit 126
+if [[ \${1:-} == --fault && \${2:-} != skew_no_drift && $2 == good ]]; then exit 2; fi
+[[ \$* != link-versions ]] || echo '[1]'
+exit 0
+EOF
+  chmod 0755 "$1/ghost-wispr-callfault-linux-arm64"
+}
+fake_callfault "$work/check-good" good
+(cd -- "$work/check-good" && bash --noprofile --norc -e "$work/callfault-check.sh") >"$work/why" 2>&1 \
+  || fail "the check failed the callfault build: $(<"$work/why")"
+[[ $(paste -sd '|' "$work/check-good/args") == '--fault skew_no_drift help|--fault no_such_fault help|link-versions' ]] \
+  || fail "the check ran the binary as [$(paste -sd '|' "$work/check-good/args")]"
+for mode in any broken; do
+  fake_callfault "$work/check-$mode" "$mode"
+  if (cd -- "$work/check-$mode" && bash --noprofile --norc -e "$work/callfault-check.sh") >"$work/why" 2>&1; then
+    fail "control: the check passed a callfault binary that is $mode"
+  fi
+done
+
 name="the release job's step builds the tarball of the release's commit and binary"
 # The checkout after the binaries' build and the self-test.
 (cd -- "$checkout" && BUILD_SHA=$commit bash --noprofile --norc -eo pipefail "$work/build-step.sh") \

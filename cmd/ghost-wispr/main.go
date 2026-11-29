@@ -2072,7 +2072,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// The API's one authorization, of the loaded config's table, which the
 	// settings page cannot change; its AUTH-COUNT line is written each hour
 	// while the app runs (README "API").
-	wireAuthorization(ctx, controlHooks, cfg.Auth, cfg.PublicURL, server.GoogleTokenValidator(), appLogger, time.Hour)
+	authCounted := wireAuthorization(ctx, controlHooks, cfg.Auth, cfg.PublicURL, server.GoogleTokenValidator(), appLogger, time.Hour)
 	// The call bridge's link on /call, with the call's state on /api/status;
 	// its links end with the app's context (README "API").
 	wireCallLink(ctx, controlHooks, capture, output, &cfg.Call, filepath.Dir(dbPath), appLogger)
@@ -2175,6 +2175,14 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		},
 	}
 	steps.run(shutdownWait)
+	// The stop ended the app's context; the authorization writes its last
+	// AUTH-COUNT then, which the observe report needs to read the hour this
+	// stop cuts as observed. It takes no time, so a second is ample.
+	select {
+	case <-authCounted:
+	case <-time.After(time.Second):
+		slog.Warn("the authorization's last AUTH-COUNT was not written within 1 s of the stop")
+	}
 }
 
 // micStreamer is the capture device the mic loop drives. Open opens a fresh
@@ -2645,8 +2653,14 @@ func waitWhilePaused(ctx context.Context, capture *captureGate, logf func(string
 // tokens whose audience is publicURL, checked by v: Google's published keys
 // (server.GoogleTokenValidator) in main. It writes that authorizer's
 // AUTH-COUNT line each period until ctx ends: the handler built with hooks
-// counts its requests there.
-func wireAuthorization(ctx context.Context, hooks *server.ControlHooks, table config.Auth, publicURL string, v server.TokenValidator, logger *slog.Logger, every time.Duration) {
+// counts its requests there, and one last line when ctx ends; the channel it
+// returns closes once that line is written.
+func wireAuthorization(ctx context.Context, hooks *server.ControlHooks, table config.Auth, publicURL string, v server.TokenValidator, logger *slog.Logger, every time.Duration) <-chan struct{} {
 	hooks.Authorizer = server.NewAuthorizer(piTable(table), publicURL, v, logger, time.Now)
-	go hooks.Authorizer.RunCounts(ctx, every)
+	counted := make(chan struct{})
+	go func() {
+		defer close(counted)
+		hooks.Authorizer.RunCounts(ctx, every)
+	}()
+	return counted
 }

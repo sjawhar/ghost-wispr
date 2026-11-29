@@ -59,7 +59,9 @@ exec bash -c "$command"
 EOF
 
 # The fake curl serves the file of TEST_WEB that its URL names (each character outside
-# [A-Za-z0-9._-] made _), and fails as curl -f does on a 404 when there is none.
+# [A-Za-z0-9._-] made _), and fails as curl -f does on a 404 when there is none. A file with the
+# suffix .<n> answers the n-th request of its URL in place of it, as a status that changes between
+# two reads.
 cat >"$bin/curl" <<'EOF'
 #!/usr/bin/env bash
 out='' url=''
@@ -72,6 +74,8 @@ while (($# > 0)); do
 done
 printf '%s\n' "$url" >>"$TEST_LOG/curl"
 file=$TEST_WEB/${url//[^A-Za-z0-9._-]/_}
+asked=$(grep -cxF -- "$url" "$TEST_LOG/curl")
+[[ ! -f $file.$asked ]] || file=$file.$asked
 if [[ ! -f $file ]]; then
   echo "curl: (22) The requested URL returned error: 404" >&2
   exit 22
@@ -80,7 +84,8 @@ if [[ -n $out ]]; then cp -- "$file" "$out"; else cat -- "$file"; fi
 EOF
 
 # The fake systemctl keeps each user unit's state in TEST_UNITS/<unit>.state and logs each start and
-# stop to TEST_LOG/events.
+# stop to TEST_LOG/events. TEST_FAIL_STOP makes a stop fail and change nothing, as a stop that
+# times out does.
 cat >"$bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 [[ ${1:-} == --user ]] || { echo "fake systemctl: not a user manager's command: $*" >&2; exit 1; }
@@ -102,6 +107,11 @@ case $verb in
     [[ $have == active ]]
     ;;
   start | stop)
+    if [[ $verb == stop && -n ${TEST_FAIL_STOP:-} ]]; then
+      printf 'failed stop %s\n' "$unit" >>"$TEST_LOG/events"
+      echo "Job for $unit failed." >&2
+      exit 1
+    fi
     printf '%s %s\n' "$verb" "$unit" >>"$TEST_LOG/events"
     if [[ $verb == start ]]; then echo active >"$state"; else echo inactive >"$state"; fi
     ;;
@@ -177,6 +187,8 @@ serve_release ghost-wispr-linux-arm64 ghost-wispr-linux-arm64.sha256 \
 serve "$download/ghost-wispr-callfault-linux-arm64" "$work/ghost-wispr-callfault-linux-arm64"
 serve "$download/ghost-wispr-callfault-linux-arm64.sha256" "$work/ghost-wispr-callfault-linux-arm64.sha256"
 serve_text http://127.0.0.1:8080/api/version "{\"commit\":\"$commit\",\"version\":\"dev\"}"
+readonly idle_status='{"active_session_id":"","call":{"state":"none","link":"down","build":"release"}}'
+serve_text http://127.0.0.1:8080/api/status "$idle_status"
 
 # --- The cases.
 
@@ -310,6 +322,12 @@ refused() {
   [[ -z $(events) && $(state ghost-wispr) == active ]] || fail "the Pi saw [$(events)]; ghost-wispr.service is $(state ghost-wispr)"
 }
 
+# no_download: the run fetched nothing from the release and copied nothing to the Pi.
+no_download() {
+  ! grep -Fq "$download/" "$TEST_LOG/curl" || fail "the run downloaded from the release: $(paste -sd ' ' "$TEST_LOG/curl")"
+  ! grep -Fq 'cat >' "$TEST_LOG/ssh" || fail 'the run copied a file to the Pi'
+}
+
 start_case 'an unknown fault is refused before the release stops'
 refused 'unknown fault "no_such_fault"' --fault no_such_fault
 
@@ -317,6 +335,33 @@ start_case 'a second run is refused while one runs'
 echo active >"$TEST_UNITS/ghost-wispr-callfault.state"
 refused 'ghost-wispr-callfault.service already runs'
 [[ $(state ghost-wispr-callfault) == active ]] || fail 'the first run was stopped'
+no_download
+
+start_case 'a recorder that records a session is refused before any download'
+serve_text http://127.0.0.1:8080/api/status '{"active_session_id":"20261128150000","call":null}'
+refused 'the recorder is busy (active session)'
+no_download
+serve_text http://127.0.0.1:8080/api/status "$idle_status"
+
+start_case 'a call that starts during the download is refused just before the stop'
+serve_text http://127.0.0.1:8080/api/status.2 '{"active_session_id":"","call":{"state":"checking"}}'
+refused 'the recorder is busy (call checking); ghost-wispr.service was not stopped'
+grep -Fqx "$download/ghost-wispr-callfault-linux-arm64" "$TEST_LOG/curl" || fail 'the run did not download the binary before its second read'
+(($(grep -cxF http://127.0.0.1:8080/api/status "$TEST_LOG/curl") == 2)) \
+  || fail "the run read /api/status $(grep -cxF http://127.0.0.1:8080/api/status "$TEST_LOG/curl") times, not twice"
+unserve http://127.0.0.1:8080/api/status.2
+
+start_case 'a stop that fails starts the release again and starts no fault build'
+rc=0
+export TEST_FAIL_STOP=1
+run_script --fault skew_no_drift || rc=$?
+unset TEST_FAIL_STOP
+((rc == 1)) || fail "exit $rc, want 1: $(<"$work/out")"
+grep -Fq 'ghost-wispr.service did not stop; it was started again, and is active; the fault build was not started' "$work/out" \
+  || fail "the output does not say what the failed stop left: $(<"$work/out")"
+[[ $(events) == 'failed stop ghost-wispr.service|start ghost-wispr.service' && $(state ghost-wispr) == active ]] \
+  || fail "the Pi saw [$(events)]; ghost-wispr.service is $(state ghost-wispr)"
+[[ $(state ghost-wispr-callfault) == inactive ]] || fail 'a fault unit runs after the failed stop'
 
 start_case 'a binary that does not match its .sha256 is refused'
 printf 'x' >>"$TEST_WEB/${download//[^A-Za-z0-9._-]/_}_ghost-wispr-callfault-linux-arm64"

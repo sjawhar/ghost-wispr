@@ -51,6 +51,10 @@ done
 pi_env=${GHOST_WISPR_PI_ENV:-$script_dir/files/pi.env}
 # shellcheck source=files/pi.env
 source "$pi_env" || usage_error "cannot read the Pi deployment settings in $pi_env"
+# The rule of a busy recorder, update.sh's: PI_LIB_BUSY_REASON_FILTER.
+[[ -r $script_dir/pi-lib.sh ]] || usage_error "cannot read $script_dir/pi-lib.sh, the rules this script shares with update.sh"
+# shellcheck source=pi-lib.sh
+source "$script_dir/pi-lib.sh"
 readonly PI="ghost-wispr@$PI_HOST"
 readonly RELEASES_API="${GHOST_WISPR_RELEASES_API:-https://api.github.com/repos/sjawhar/ghost-wispr/releases}"
 readonly ASSET=ghost-wispr-callfault-linux-arm64
@@ -73,6 +77,21 @@ version=$(ssh -n "${SSH_OPTIONS[@]}" "$PI" curl -fsS --max-time 10 http://127.0.
 commit=$(jq -r 'if type == "object" then (.commit // "") else "" end' <<<"$version" 2>/dev/null) || commit=
 [[ $commit =~ ^[0-9a-f]{40}$ ]] \
   || fail "GET /api/version on $PI_HOST answered no commit (${commit:-none}); nothing was changed"
+
+# A fault run that already runs, and a recorder that records a session or holds a call, are refused
+# before anything is downloaded: the stop would end the session's recording, or drop the call's
+# link, and the bot would leave the meeting. The busy rule is update.sh's; the Pi's side reads the
+# status again just before the stop, as the download takes a while.
+# shellcheck disable=SC2016 # The Pi's shell expands it.
+fault_state=$(ssh -n "${SSH_OPTIONS[@]}" "$PI" \
+  'XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} systemctl --user is-active ghost-wispr-callfault.service' 2>"$tmp/err") || true
+[[ -n $fault_state ]] || fail "cannot read whether a fault run runs on $PI_HOST: $(tail -n 1 "$tmp/err"); nothing was changed"
+[[ $fault_state != active ]] \
+  || fail "ghost-wispr-callfault.service already runs on $PI_HOST; nothing was changed. Stop it first (docs/pi-setup.md, \"Run the callfault build\")"
+recorder=$(ssh -n "${SSH_OPTIONS[@]}" "$PI" curl -fsS --max-time 10 http://127.0.0.1:8080/api/status 2>"$tmp/err") \
+  || fail "cannot read the recorder's status from GET /api/status on $PI_HOST: $(tail -n 1 "$tmp/err"); nothing was changed"
+busy=$(jq -r "$PI_LIB_BUSY_REASON_FILTER" <<<"$recorder" 2>/dev/null) || busy='status unreadable'
+[[ -z $busy ]] || fail "the recorder is busy ($busy); nothing was changed. Run it when no session records and no call holds the Pi"
 
 # The release of that commit, from GitHub's release list: newest first, 100 releases a page, until a
 # page holds it, holds fewer than 100 releases (the last page), or repeats the page before it.
@@ -112,11 +131,15 @@ ssh "${SSH_OPTIONS[@]}" "$PI" \
   <"$tmp/$ASSET" 2>"$tmp/err" \
   || fail "cannot copy $ASSET to $PI_HOST: $(tail -n 1 "$tmp/err"); ghost-wispr.service was not stopped"
 
-# The Pi's side. It refuses while a fault run is active, and when the copy differs from the release's
-# binary or the binary refuses a fault; only then does it stop the release and start the unit. A unit
-# that does not start leaves the release started again.
+# The Pi's side. It refuses while a fault run is active, when the copy differs from the release's
+# binary or the binary refuses a fault, and when the recorder became busy during the download, read
+# just before the stop with the same rule (its text sent as the script's first line); only then
+# does it stop the release and start the unit. A stop that fails, or a unit that does not start,
+# leaves the release started again, and says so.
 status=0
-ssh "${SSH_OPTIONS[@]}" "$PI" bash -s -- "$want" ${faults[@]+"${faults[@]}"} <<'REMOTE' || status=$?
+{
+  printf 'busy_filter=%q\n' "$PI_LIB_BUSY_REASON_FILTER"
+  cat <<'REMOTE'
 set -euo pipefail
 # The rest of this script is this shell's input: each command below that could read its input reads
 # /dev/null instead.
@@ -146,7 +169,18 @@ if ! "$binary" ${args[@]+"${args[@]}"} help </dev/null >/dev/null 2>"$dir/check.
   echo "the callfault build refuses the run: $(tail -n 1 "$dir/check.err"); ghost-wispr.service was not stopped" >&2
   exit 1
 fi
-systemctl --user stop ghost-wispr.service </dev/null
+recorder=$(curl -fsS --max-time 10 http://127.0.0.1:8080/api/status </dev/null 2>/dev/null) || recorder=
+busy=$(jq -r "$busy_filter" <<<"$recorder" 2>/dev/null) || busy='status unreadable'
+[[ -n $recorder ]] || busy='status unreadable'
+if [[ -n $busy ]]; then
+  echo "the recorder is busy ($busy); ghost-wispr.service was not stopped" >&2
+  exit 1
+fi
+if ! systemctl --user stop ghost-wispr.service </dev/null; then
+  systemctl --user start ghost-wispr.service </dev/null || true
+  echo "ghost-wispr.service did not stop; it was started again, and is $(systemctl --user is-active ghost-wispr.service </dev/null); the fault build was not started" >&2
+  exit 1
+fi
 # The release's own process settings (deploy/pi/files/ghost-wispr.service): the fault build is the
 # one Ghost Wispr process, with its config, data directory and environment.
 if ! systemd-run --user --unit=ghost-wispr-callfault --collect --quiet \
@@ -162,6 +196,7 @@ if ! systemd-run --user --unit=ghost-wispr-callfault --collect --quiet \
   exit 1
 fi
 REMOTE
+} | ssh "${SSH_OPTIONS[@]}" "$PI" bash -s -- "$want" ${faults[@]+"${faults[@]}"} || status=$?
 ((status == 0)) || fail "the fault run did not start on $PI_HOST (exit $status); the line above says what changed"
 
 printf 'callfault-run: ghost-wispr-callfault.service runs the callfault build of %s (commit %s), faults: %s\n' \

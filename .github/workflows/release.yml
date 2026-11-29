@@ -148,6 +148,22 @@ jobs:
           ldd ghost-wispr-linux-arm64
           ./ghost-wispr-linux-arm64 kws-selftest internal/wake/local/testdata/*.wav
 
+      # The Pi's callfault build, run once on arm64 before it is published, so that its first run is
+      # not on the office Pi: it takes its fault, refuses a fault it does not know with exit 2, and
+      # names its link versions (deploy/pi/release_publish_test.sh runs this block).
+      - name: Run the callfault build once
+        run: |
+          # callfault-self-test-command:start
+          ./ghost-wispr-callfault-linux-arm64 --fault skew_no_drift help >/dev/null
+          status=0
+          ./ghost-wispr-callfault-linux-arm64 --fault no_such_fault help >/dev/null 2>&1 || status=$?
+          if [ "$status" -ne 2 ]; then
+            echo "the callfault build answered an unknown fault with exit $status, not 2" >&2
+            exit 1
+          fi
+          ./ghost-wispr-callfault-linux-arm64 link-versions
+          # callfault-self-test-command:end
+
       # The Pi's deploy set (dispatch://INFRA-5935/spec R5): the files the nightly update installs
       # with this binary, the provisioning files, and a manifest that names this commit, this
       # binary's SHA-256 and the link versions this binary accepts. The build asks the binary, so it

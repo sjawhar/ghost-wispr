@@ -647,11 +647,23 @@ deploy/pi/auth-report.sh --since 2026-12-01
 ```
 
 It reads the Pi's journal over SSH as `ghost-wispr`, and changes nothing. For each UTC day from
-`--since` (default: 7 days ago) to `--until` (default: today) it prints the day's summed
-`AUTH-COUNT` lines (`lines=24` is a whole day), each caller the table would refuse with its count,
-and each refusal. A day with no `AUTH-COUNT` line is `UNKNOWN`: the unit did not run, or did not
-log, so the day proves nothing. It exits 0 when each day has its counts and no caller would be
-refused, 1 when a caller would be refused, and 3 when a day is `UNKNOWN`.
+`--since` (default: 7 days ago) to `--until` (default: yesterday, the last whole day) it prints the
+day's summed `AUTH-COUNT` lines, each caller the table would refuse with its count, and each
+refusal. For a caller with no identity (`kind=nobody` or `kind=invalid`) it also prints its source
+addresses, the first 10, so that the machine can be found.
+
+An `AUTH-COUNT` line counts the requests since the line before it: the unit writes one each hour,
+and one when it stops, so a restart such as the nightly update's loses no count. A day counts only
+when its lines cover it whole: no two lines in a row, from the last line before the day to the
+first line after it, are more than 65 minutes apart. Otherwise the day is `PARTIAL`, and the report
+names the first stretch no line covers: the unit was down for more than 5 minutes, stopped without
+its last line (a crash, a kill or a power cut), logged below `info`, or has not yet written the line
+that counts the day's last hour. A day with no `AUTH-COUNT` line is `UNKNOWN`. The report cannot
+tell a unit that was down from one that served requests it did not count, so neither kind of day
+proves anything. An `AUTH-` line of a form the report does not read also makes it `UNKNOWN`, and
+the report names the line: a change of the unit's lines must never read as a clean report. It exits
+0 when each day is covered and no caller would be refused, 1 when a caller would be refused, and 3
+when a day is `PARTIAL` or `UNKNOWN` or a line is unread.
 
 Each caller the report names either switches to an ID token, or gets a row by a pull request to
 `deploy/pi/files/ghost-wispr.yaml`; the 7 days then start again for it. An agent on a `tag:devbox`
@@ -703,10 +715,14 @@ listener; nothing else on the Pi changes. It stops after 2 hours (`RuntimeMaxSec
 it, its `ExecStopPost` turns the light off and starts `ghost-wispr.service` again. A start of
 `ghost-wispr.service`, such as the nightly update's, ends the unit first (`Conflicts=`).
 
-The script refuses, and changes nothing, when a fault run already runs, when no release names the
-Pi's commit or that release has no callfault build, when the binary or its copy does not match the
-release's `.sha256`, or when the binary refuses a fault. When the unit does not start, it starts
-`ghost-wispr.service` again.
+The script refuses, and changes nothing, when a fault run already runs or the recorder is busy (it
+records a session, or holds a call whose `state` is not `none`, the nightly update's rule), both
+read before anything is downloaded; when no release names the Pi's commit or that release has no
+callfault build; when the binary or its copy does not match the release's `.sha256`; or when the
+binary refuses a fault. On the Pi it reads the recorder's status again just before the stop, as a
+meeting can start during the download, and refuses then too. When the stop of `ghost-wispr.service`
+fails, it starts `ghost-wispr.service` again, says its state, and starts no fault build; when the
+unit does not start, it starts `ghost-wispr.service` again.
 
 Read the run's unit, or end it before its 2 hours:
 
