@@ -352,7 +352,28 @@ type privateFile interface {
 	Close() error
 }
 
-type osPrivateFileSystem struct{}
+// syncedDirectory is the directory that osPrivateFileSystem's SyncDir syncs:
+// the *os.File os.Open gives, or a test's wrapper of one.
+type syncedDirectory interface {
+	Sync() error
+	Close() error
+}
+
+// osPrivateFileSystem is the operating system's file system. Its
+// openDirectory opens the directory SyncDir syncs: openDirectory below in the
+// binary; in a test, a wrapper of the real directory that records its calls
+// and can fail them.
+type osPrivateFileSystem struct {
+	openDirectory func(name string) (syncedDirectory, error)
+}
+
+func openDirectory(name string) (syncedDirectory, error) {
+	directory, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return directory, nil
+}
 
 func (osPrivateFileSystem) CreateTemp(dir, pattern string) (privateFile, error) {
 	file, err := os.CreateTemp(dir, pattern)
@@ -366,8 +387,10 @@ func (osPrivateFileSystem) Rename(oldPath, newPath string) error { return os.Ren
 
 func (osPrivateFileSystem) Remove(path string) error { return os.Remove(path) }
 
-func (osPrivateFileSystem) SyncDir(dir string) error {
-	directory, err := os.Open(dir)
+// SyncDir syncs the directory dir, and closes it also when the sync fails: it
+// returns the sync's error and the close's, each that failed.
+func (fs osPrivateFileSystem) SyncDir(dir string) error {
+	directory, err := fs.openDirectory(dir)
 	if err != nil {
 		return err
 	}
@@ -380,9 +403,11 @@ func (osPrivateFileSystem) SyncDir(dir string) error {
 // writes a temporary file in dir, syncs it, renames it over the target, and
 // syncs dir so the rename itself is on the disk. A failed directory sync is
 // returned: the file is then in place and whole, and only whether the rename
-// survives a power cut is unknown.
+// survives a power cut is unknown. A write that fails before its rename is
+// done closes the temporary file, when it is still open, and removes it; a
+// close or a removal that fails then is returned with the failure.
 func writePrivateFile(dir, name string, contents []byte) error {
-	return writePrivateFileWith(osPrivateFileSystem{}, dir, name, contents)
+	return writePrivateFileWith(osPrivateFileSystem{openDirectory: openDirectory}, dir, name, contents)
 }
 
 func writePrivateFileWith(fs privateFileSystem, dir, name string, contents []byte) (err error) {
@@ -391,23 +416,29 @@ func writePrivateFileWith(fs privateFileSystem, dir, name string, contents []byt
 		return err
 	}
 	temporaryPath := temporary.Name()
+	open := true
 	defer func() {
+		if open {
+			if closeErr := temporary.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}
 		if temporaryPath != "" {
-			_ = fs.Remove(temporaryPath)
+			if removeErr := fs.Remove(temporaryPath); removeErr != nil {
+				err = errors.Join(err, removeErr)
+			}
 		}
 	}()
 	if err := temporary.Chmod(0o600); err != nil {
-		_ = temporary.Close()
 		return err
 	}
 	if _, err := temporary.Write(contents); err != nil {
-		_ = temporary.Close()
 		return err
 	}
 	if err := temporary.Sync(); err != nil {
-		_ = temporary.Close()
 		return err
 	}
+	open = false
 	if err := temporary.Close(); err != nil {
 		return err
 	}
