@@ -428,8 +428,11 @@ func helloCall(h *call.Hello) (state, event string) {
 // apply takes the bridge's call, chat_check and rate_fault messages, which
 // came at at. A bot that asks to join or is admitted makes its call
 // checking; one in the call after its chat check, or that chat check, makes
-// it live; the bot's leave ends it. A rate_fault is kept as the call's last
-// (C5's rate_fault). The other messages are later slices' work.
+// it live; the bot's leave ends it. A message that changes the call's state
+// or event is logged, once: a bot that asks to join and is then admitted,
+// or a chat check followed by the bot in the call, is one change each. A
+// rate_fault is kept as the call's last (C5's rate_fault). The other
+// messages are later slices' work.
 func (s *callState) apply(c *call.Control, at time.Time) {
 	s.change.Lock()
 	defer s.change.Unlock()
@@ -441,6 +444,7 @@ func (s *callState) apply(c *call.Control, at time.Time) {
 		return
 	}
 	s.mu.Lock()
+	was, wasEvent := s.state, s.event
 	switch {
 	case c.Call != nil && (c.Call.BotState == "joining" || c.Call.BotState == "admitted"):
 		s.setCallLocked(call.CallChecking, c.Call.Event.ID, at)
@@ -456,7 +460,9 @@ func (s *callState) apply(c *call.Control, at time.Time) {
 	}
 	state, event := s.state, s.event
 	s.mu.Unlock()
-	s.log.Info(fmt.Sprintf("CALL state=%s event=%s", state, event))
+	if state != was || event != wasEvent {
+		s.log.Info(fmt.Sprintf("CALL state=%s event=%s", state, event))
+	}
 	s.settle()
 }
 

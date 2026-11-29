@@ -730,33 +730,99 @@ func (b *linkBridge) ended() {
 	}
 }
 
-// TestASecondConnectionOfOneAccountTakesCallOnlyFromASilentLink fails if a
-// dial of the account that holds /call takes it while the Pi still hears
-// that account's link: two instances of one pool would then end each
-// other's link once a second. It fails too if the dial does not take /call
-// once the Pi has heard nothing on the holder's link for 250 ms, the link's
-// silence bound in a call, as from a bridge that dials again after a loss
-// only it saw.
-func TestASecondConnectionOfOneAccountTakesCallOnlyFromASilentLink(t *testing.T) {
-	r := newLinkRig(t)
-	b := r.linkUp(linkCallAccount, []int{1}, "")
-	r.waitLink(call.LinkUp)
-	if conn, resp, err := r.dialRaw(linkCallAccount); err == nil {
-		_ = conn.Close()
-		t.Fatal("a second connection of the holder's account took /call while the Pi heard the holder's link")
-	} else if resp == nil || resp.StatusCode != http.StatusConflict {
-		t.Fatalf("a second connection of the holder's account while the Pi heard the holder's link: %v, want 409", err)
+// dialStatus is the status a dial of /call as account answers: 101 when it
+// takes /call, else the refusal's.
+func (r *linkRig) dialStatus(account string) int {
+	r.t.Helper()
+	conn, resp, err := r.dialRaw(account)
+	if err == nil {
+		r.t.Cleanup(func() { _ = conn.Close() })
+		return http.StatusSwitchingProtocols
 	}
-	// The holder's link still carries frames.
-	b.frame(call.StreamParticipant, 0, 1, make([]int16, call.FrameSamples(call.StreamParticipant)))
+	if resp == nil {
+		r.t.Fatalf("dial /call as %s: %v", account, err)
+	}
+	return resp.StatusCode
+}
+
+// heardAfter has the bridge send a participant's frame, and waits until it
+// reaches Frames: the Pi has heard everything the bridge sent before it.
+func (r *linkRig) heardAfter(b *linkBridge, seq uint32) {
+	r.t.Helper()
+	b.frame(call.StreamParticipant, 0, seq, make([]int16, call.FrameSamples(call.StreamParticipant)))
 	select {
 	case <-r.link.Frames():
 	case <-time.After(testWait):
-		t.Fatal("the holder's link carried no frame after the refused dial")
+		r.t.Fatal("the bridge's frame never reached Frames")
 	}
-	r.clock.Advance(liveLinkSilence) // nothing heard on the holder's link since
-	r.dial(linkCallAccount)
-	b.ended()
+}
+
+// TestASecondConnectionOfOneAccountTakesCallOnlyFromASilentLink fails if a
+// dial of the account that holds /call takes it while the Pi still hears
+// that account's link, as two instances of one pool would from each other;
+// or if it does not take /call once the link has been silent for the bound
+// that counts it down in its state: 250 ms in a call after the chat check,
+// where the call mix comes every 20 ms, else 750 ms, where the bridge sends
+// only a pong each 250 ms and is silent for nearly that long before each.
+func TestASecondConnectionOfOneAccountTakesCallOnlyFromASilentLink(t *testing.T) {
+	t.Run("outside a call: 750 ms", func(t *testing.T) {
+		r := newLinkRig(t)
+		b := r.linkUp(linkCallAccount, []int{1}, "")
+		r.waitLink(call.LinkUp)
+		r.clock.Advance(pingEvery)
+		b.pong(b.ping())
+		r.heardAfter(b, 1) // the last message, at 250 ms
+		for _, step := range []time.Duration{240 * time.Millisecond, 20 * time.Millisecond} {
+			r.clock.Advance(step)
+			silence := r.clock.Now().Sub(linkT0.Add(pingEvery))
+			if status := r.dialStatus(linkCallAccount); status != http.StatusConflict {
+				t.Fatalf("outside a call, a dial of the holder's account %v after its last message answered %d, want 409", silence, status)
+			}
+		}
+		r.clock.Advance(500 * time.Millisecond) // 760 ms of silence
+		if status := r.dialStatus(linkCallAccount); status != http.StatusSwitchingProtocols {
+			t.Fatalf("outside a call, a dial of the holder's account 760 ms after its last message answered %d, want the socket", status)
+		}
+	})
+	t.Run("in a call after the chat check: 250 ms", func(t *testing.T) {
+		r := newLinkRig(t)
+		b := r.liveCall() // the last message, the chat check, at 0 ms
+		r.clock.Advance(240 * time.Millisecond)
+		if status := r.dialStatus(linkCallAccount); status != http.StatusConflict {
+			t.Fatalf("in a call, a dial of the holder's account 240 ms after its last message answered %d, want 409", status)
+		}
+		r.clock.Advance(20 * time.Millisecond)
+		if status := r.dialStatus(linkCallAccount); status != http.StatusSwitchingProtocols {
+			t.Fatalf("in a call, a dial of the holder's account 260 ms after its last message answered %d, want the socket", status)
+		}
+		b.ended()
+	})
+}
+
+// TestEachChangeOfTheCallIsLoggedOnce fails if a message of the bridge that
+// leaves the call's state and event as they were writes a CALL line: a bot
+// that asks to join and is then admitted is one change, to checking, and a
+// chat check that passed followed by the bot in the call is one, to live.
+// The control: each real change, and the call's end, writes its line.
+func TestEachChangeOfTheCallIsLoggedOnce(t *testing.T) {
+	logs := &linkLog{}
+	r := newLinkRigWith(t, linkRigOptions{log: logs.logger()})
+	b := r.linkUp(linkCallAccount, []int{1}, "")
+	r.waitLink(call.LinkUp)
+	for _, c := range []*call.Control{callControl("joining"), callControl("admitted"), chatCheck("passed", linkEventID), callControl("in_call"), callControl("left")} {
+		b.send(c)
+	}
+	// The call is none before the first message too, so the test waits for
+	// the end's own line: every message before it was taken first.
+	r.waitFor("the call's end line", func() bool {
+		ended, _ := linkMessages(logs, "CALL state=none ")
+		return len(ended) > 0
+	})
+	got, _ := linkMessages(logs, "CALL state=")
+	want := []string{"CALL state=checking event=" + linkEventID, "CALL state=live event=" + linkEventID, "CALL state=none event="}
+	if !slices.Equal(got, want) {
+		t.Errorf("the call's lines = %q, want %q: one for each change", got, want)
+	}
 }
 
 // TestAGateHoldNeverWaitsForTheDisk fails if a lost link in a call holds the

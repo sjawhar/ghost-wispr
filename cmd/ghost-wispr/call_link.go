@@ -123,17 +123,26 @@ func newPiLink(appCtx context.Context, cfg *callLinkConfig) *piLink {
 // State is the call's state for GET /api/status.
 func (l *piLink) State() call.Status { return l.state.status() }
 
-// Silent reports whether the link has heard nothing from the bridge it
-// serves for liveLinkSilence, the link's silence bound in a call, or serves
-// none (server.ControlHooks.CallSilent): the bridge answers each ping within
-// that, so a dial of the same account then comes from a bridge whose own
-// link is down, and takes /call; before that it is another instance of the
-// pool, which must not end this one's link.
+// Silent reports whether the link serves no bridge, or has heard nothing
+// from the one it serves for the bound that counts the link down in the
+// call's state (server.ControlHooks.CallSilent): liveLinkSilence in a call
+// after the chat check, where the call mix comes every 20 ms, else
+// linkSilence, where the bridge sends only a pong each 250 ms and is silent
+// for nearly that long before each. A dial of the same account then comes
+// from a bridge whose own link is down, and takes /call; before that it is
+// another instance of the pool, which must not end this one's link.
 func (l *piLink) Silent() bool {
 	l.mu.Lock()
 	lc := l.current
 	l.mu.Unlock()
-	return lc == nil || l.clock.Now().Sub(time.Unix(0, lc.heard.Load())) >= liveLinkSilence
+	if lc == nil {
+		return true
+	}
+	bound := linkSilence
+	if l.state.live() {
+		bound = liveLinkSilence
+	}
+	return l.clock.Now().Sub(time.Unix(0, lc.heard.Load())) >= bound
 }
 
 // Frames gives each participant's frame the bridge sends.

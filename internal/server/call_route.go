@@ -35,7 +35,7 @@ type CallBridge struct {
 // has the call preference (the call pool's) takes /call from a holder
 // without it (the test pool's), whose link closes first. A bridge of the
 // account that holds /call takes it from that account's earlier connection
-// once the link has heard nothing on it for its silence bound in a call
+// once the link has heard nothing on it for the bound that counts it down
 // (ControlHooks.CallSilent): the Pi still holds it after a loss only the
 // bridge saw. Before that the dial comes from another instance of the pool,
 // whose link must not end this one's. Any other client while one holds

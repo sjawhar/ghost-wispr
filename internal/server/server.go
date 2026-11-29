@@ -225,9 +225,9 @@ type ControlHooks struct {
 	// at a time. nil answers /call with 503.
 	ServeCall func(ctx context.Context, conn *websocket.Conn, bridge CallBridge)
 	// CallSilent reports whether the call link has heard nothing from the
-	// bridge it serves for its silence bound in a call, or serves none: a
-	// dial of the account that holds /call takes it only then. nil counts
-	// as silent.
+	// bridge it serves for the bound that counts the link down in the call's
+	// state, or serves none: a dial of the account that holds /call takes it
+	// only then. nil counts as silent.
 	CallSilent func() bool
 	// CallStatus is GET /api/status's call object; nil leaves it out.
 	CallStatus func() call.Status
