@@ -39,7 +39,7 @@ func TestAReadBeforeTheSessionExistsIsUsed(t *testing.T) {
 // hears that its question was left for it. The record's spec read never
 // answers, and its bound is longer than the answer's, so the answer ends at
 // its bound, the production 8 s: the ask's result must be in by then, and on
-// a loaded sami-devbox it was not by a 2 s one. Each row has a rig of its
+// a loaded 288-CPU machine it was not by a 2 s one. Each row has a rig of its
 // own, so the rows run in parallel.
 func TestAnAskTurnAsksOnceTheHolderIsKnown(t *testing.T) {
 	t.Parallel()

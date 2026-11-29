@@ -12,9 +12,11 @@ The recorder is reachable only through Tailscale Serve at
 ## The release and its deploy set
 
 Each Ghost Wispr release has the binary `ghost-wispr-linux-arm64` and the Pi's deploy set,
-`ghost-wispr-pi-deploy.tar.gz`, each with its `.sha256`. The tarball has one directory,
-`ghost-wispr-pi-deploy/`, the release directory. It holds these files and `manifest.json`, which
-names the release's commit and the SHA-256 of the binary and of each other file:
+`ghost-wispr-pi-deploy.tar.gz`, each with its `.sha256`. It also has `gptlive-probe-linux-arm64`,
+the GPT-Live probe built for the Pi, with its `.sha256`, which no deploy step installs ("Probe voice
+B (GPT-Live)"). The tarball has one directory, `ghost-wispr-pi-deploy/`, the release directory. It
+holds these files and `manifest.json`, which names the release's commit and the SHA-256 of the
+binary and of each other file:
 
 | Files | Installed by | On the Pi |
 | --- | --- | --- |
@@ -1527,7 +1529,7 @@ the unit.
 WebSocket. It opens no microphone or speaker. It still must never run while
 the Pi records or a session is active.
 
-From the laptop or devbox, check the unit **before you copy or run
+From a tailnet member device, check the unit **before you copy or run
 anything**:
 
 ```bash
@@ -1541,23 +1543,48 @@ The program reads the same endpoint at its start, and again after
 the final guard; the pre-copy check prevents an accidental probe file from
 reaching a meeting.
 
-Build the arm64 binary on `sami-devbox`, copy the binary and a 16 kHz mono
-question WAV into a private `mktemp -d` on the Pi, and run it as
-`ghost-wispr`, with the workload identity ids of the `openai` provider in
-`deploy/pi/files/ghost-wispr.yaml`:
+Each release publishes the probe built for the Pi, `gptlive-probe-linux-arm64`, with its `.sha256`
+("The release and its deploy set"). On the member device, make a 16 kHz mono 16-bit WAV of a
+question, such as "Wispr, what is the status of issue ABC-123?", with any text-to-speech engine,
+and copy it into a private directory on the Pi:
 
 ```bash
-sudo -u ghost-wispr ./gptlive-probe \
+d=$(ssh ghost-wispr@ghost-wispr 'mktemp -d') &&
+scp question.wav "ghost-wispr@ghost-wispr:$d/" &&
+printf '%s\n' "$d"
+```
+
+Run the steps below on the Pi as `ghost-wispr`, in the directory that the block printed. Download
+the latest release's probe and check it. The block makes the probe executable only after
+`sha256sum` prints `gptlive-probe-linux-arm64: OK`:
+
+<!-- runbook_blocks_test.sh: probe-download -->
+```bash
+u=https://github.com/sjawhar/ghost-wispr/releases/latest/download &&
+curl -fsSLO "$u/gptlive-probe-linux-arm64" &&
+curl -fsSLO "$u/gptlive-probe-linux-arm64.sha256" &&
+sha256sum -c gptlive-probe-linux-arm64.sha256 &&
+chmod 0700 gptlive-probe-linux-arm64
+```
+
+The latest release is the one the Pi runs when check 1 of `check-deploy.sh` passes. Otherwise set
+`u` to `https://github.com/sjawhar/ghost-wispr/releases/download/$t`, where `$t` is the tag that
+the block of "The release the Pi runs" finds. Run the probe with the workload identity ids of the
+`openai` provider in `deploy/pi/files/ghost-wispr.yaml`:
+
+```bash
+./gptlive-probe-linux-arm64 \
   --identity-provider-id idp_b2d6c7c4ac719ef0764eba89 \
   --service-account-id user-cd72c7d9a1bb41594ed3c6e7 \
   --ask question.wav
 ```
 
-It first runs a wrong-audience control, then checks the token exchange,
-session, three spoken turns, the delegated question and the backend answer.
-It exits nonzero if the unit stops being paused and idle, the backend answer
-is not spoken, or a speech's first word reaches the own-speech filter more
-than 300 ms after its audio starts. Remove the private directory afterwards.
+Its first line names the commit it was built from, the release's. It first runs a wrong-audience
+control, then checks the token exchange, session, three spoken turns, the delegated question and the
+backend answer. It exits nonzero if the unit stops being paused and idle, the backend answer is not
+spoken, or a speech's first word reaches the own-speech filter more than 300 ms after its audio
+starts. Remove the private directory afterwards, from the member device:
+`ssh ghost-wispr@ghost-wispr "rm -r -- '$d'"`.
 
 `--observe-delegation spoken` or `--observe-delegation silent` replaces the
 round trip with one delegation watched for 20 s from the question's end: the

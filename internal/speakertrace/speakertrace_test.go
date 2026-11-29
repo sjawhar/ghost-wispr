@@ -76,7 +76,7 @@ func passIt(mu *sync.Mutex) {
 // and under load Linux took its thread away for long enough to make the turn
 // mostly running. The goroutines start here, before the trace, and wait for
 // the stall: started inside it, they were the mixer computing, 4,608 of them
-// on sami-devbox's 288 processors, and at a load of 400 a turn that failed
+// on a machine with 288 processors, and at a load of 400 a turn that failed
 // spent 94 of its 188 ms running. It leaves GOMAXPROCS alone: changing it
 // stops the world under the trace.
 func crowd(d time.Duration) (stall func()) {
