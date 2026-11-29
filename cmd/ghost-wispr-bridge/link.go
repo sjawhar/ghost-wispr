@@ -51,10 +51,16 @@ const (
 	// it drops the oldest (spec, "The call input"). Older audio would only
 	// be dropped there.
 	linkQueueFrames = 15
-	// linkRecvQueue is the room for the Pi's messages before runBridge's
-	// loop takes them. Control messages wait for the loop; an audio frame
-	// that finds no room is dropped and counted.
+	// linkRecvQueue is the room for the Pi's control messages before
+	// runBridge's loop takes them; one waits for room. The Pi sends a few a
+	// minute (state, post, cancel), so the loop's longest wait on Attendee
+	// does not fill it.
 	linkRecvQueue = 64
+	// linkFrameQueue is the room for the Pi's audio frames before they are
+	// taken: 1.28 s of a stream. A frame that finds no room is dropped and
+	// counted; frames never wait, so they never hold up a control message,
+	// nor the reader that answers the Pi's pings.
+	linkFrameQueue = 64
 	// The close of a Pi that shares no link version with the bridge (C2).
 	linkVersionClose  = 4001
 	linkVersionReason = "link_version"
@@ -150,15 +156,17 @@ func (p *piTarget) dial(ctx context.Context, token string) (*websocket.Conn, *ht
 // Its dial loop, run, opens one link at a time with a fresh ID token. At
 // each link-up it puts the Pi's hello on Recv; it answers each of the Pi's
 // pings itself with a pong that gives the pause state, so the keepalive
-// does not wait on runBridge's loop; and it writes the bridge's messages
-// through one call.SendQueue for each link-up. It counts what it carries
-// over the bot's call for LINK-STATS (linkstats.go).
+// does not wait on runBridge's loop; its reader puts the Pi's frames on
+// their own channel, which never makes it wait; and it writes the bridge's
+// messages through one call.SendQueue for each link-up. It counts what it
+// carries over the bot's call for LINK-STATS (linkstats.go).
 type linkClient struct {
-	pi    piTarget
-	clock clock
-	log   *slog.Logger
-	recv  chan call.Message
-	stats linkCounts
+	pi     piTarget
+	clock  clock
+	log    *slog.Logger
+	recv   chan call.Message
+	frames chan *call.Frame
+	stats  linkCounts
 
 	mu sync.Mutex
 	// pause gives the pause state each pong carries. Until the chat's pause
@@ -183,7 +191,8 @@ func notPaused() (bool, string) { return false, "" }
 func newLinkClient(s *settings, roots *x509.CertPool, clk clock, log *slog.Logger) *linkClient {
 	return &linkClient{
 		pi:    piTarget{addr: withPort(s.PiAddress, "443"), name: s.PiName, audience: s.PiAudience, metadataURL: s.MetadataURL, roots: roots},
-		clock: clk, log: log, recv: make(chan call.Message, linkRecvQueue), pause: notPaused,
+		clock: clk, log: log, recv: make(chan call.Message, linkRecvQueue), frames: make(chan *call.Frame, linkFrameQueue),
+		pause: notPaused,
 	}
 }
 
@@ -357,9 +366,9 @@ func readHello(conn *websocket.Conn) (*call.Hello, error) {
 
 // read takes the Pi's messages until one fails to come within linkSilence
 // or the link fails, and gives how many it dropped: a message it cannot
-// read, a second hello, or a frame Recv has no room for. A ping is the
+// read, a second hello, or a frame Frames has no room for. A ping is the
 // link's own, answered here. Each other control message waits for room on
-// Recv; the Pi sends few.
+// Recv, which holds no frame; the Pi sends few.
 func (l *linkClient) read(ctx context.Context, conn *websocket.Conn, q *call.SendQueue) (int, error) {
 	var buf bytes.Buffer
 	dropped := 0
@@ -381,7 +390,7 @@ func (l *linkClient) read(ctx context.Context, conn *websocket.Conn, q *call.Sen
 			}
 			l.stats.read(f, l.clock.Now())
 			select {
-			case l.recv <- call.Message{Frame: f}:
+			case l.frames <- f:
 			default:
 				dropped++
 			}
@@ -493,9 +502,13 @@ func (l *linkClient) SendAudio(gen uint64, f call.Frame) error {
 	return l.queue.SendAudio(f)
 }
 
-// Recv gives the Pi's messages: at each link-up first its hello, then each
-// control message but its pings, and its audio frames.
+// Recv gives the Pi's control messages: at each link-up first its hello,
+// then each control message but its pings.
 func (l *linkClient) Recv() <-chan call.Message { return l.recv }
+
+// Frames gives the Pi's audio frames. The office stream's pacer takes them
+// from slice 5; in slice 4 the Pi sends none (C2).
+func (l *linkClient) Frames() <-chan *call.Frame { return l.frames }
 
 // Up tells whether a link is open and its hello came.
 func (l *linkClient) Up() bool {

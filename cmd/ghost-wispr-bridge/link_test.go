@@ -1039,6 +1039,54 @@ func TestEachPingGetsAPongWithThePauseState(t *testing.T) {
 	}
 }
 
+// The link's reader answers the Pi's pings itself, so it must never wait on
+// what runBridge's loop has not taken: in a call the Pi counts the link down
+// after 250 ms with no message, and the loop waits up to 5 s on Attendee.
+// Here nothing takes the link's messages. The Pi sends 100 frames of the
+// office stream, more than any queue of the link holds, then a state, then
+// pings: each ping still gets its pong, and the state waits on Recv.
+func TestAControlAfterAFullFrameQueueStopsNoPong(t *testing.T) {
+	ca := newLinkCA(t)
+	pi := startLinkPi(t, ca, linkPiName, nil)
+	md := startLinkMetadata(t)
+	l, _ := startTestLink(t, pi, md, newFakeClock(botT0))
+
+	c := pi.next(t)
+	c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+	linkRecvHello(t, l)
+	if err := l.Send(linkBridgeHello()); err != nil {
+		t.Fatalf("Send(the bridge's hello): %v", err)
+	}
+	if got := c.nextControl(t); got.Type != call.TypeHello {
+		t.Fatalf("the bridge's first message = %+v, want its hello", got)
+	}
+	for seq := range uint32(100) {
+		f := call.Frame{Stream: call.StreamOffice, Seq: seq, ClockUS: botT0.UnixMicro(), PCM: make([]int16, call.FrameSamples(call.StreamOffice))}
+		if err := c.write(websocket.BinaryMessage, call.AppendFrame(nil, f)); err != nil {
+			t.Fatalf("the Pi's write of frame %d: %v", seq, err)
+		}
+	}
+	c.send(t, call.Control{Type: call.TypeState, State: &call.State{State: "listening", PauseSource: "office_control"}})
+	for seq := uint64(1); seq <= 5; seq++ {
+		c.ping(t, seq, int64(seq))
+		if got := c.nextControl(t); got.Type != call.TypePong || got.Pong.Seq != seq {
+			t.Fatalf("the answer to ping %d = %+v, want its pong", seq, got)
+		}
+	}
+	if m := linkRecv(t, l); m.Control == nil || m.Control.Type != call.TypeState || m.Control.State.State != "listening" {
+		t.Fatalf("the link's next message = %+v, want the Pi's state", m)
+	}
+	linkNoMessage(t, l)
+	// The frames wait on their own channel, the oldest first; those past its
+	// room were dropped.
+	if n := len(l.Frames()); n != linkFrameQueue {
+		t.Fatalf("frames waiting = %d, want the %d the channel holds", n, linkFrameQueue)
+	}
+	if f := <-l.Frames(); f.Stream != call.StreamOffice || f.Seq != 0 {
+		t.Fatalf("the first frame waiting = stream %d seq %d, want the office stream's frame 0", f.Stream, f.Seq)
+	}
+}
+
 // call.PiLink: Generation is one more at each link-up before its hello is on
 // Recv; Send and SendAudio fail while the link is down; and a link-up takes
 // one hello of the bridge, a second on it dropped with no error. The bridge

@@ -558,6 +558,9 @@ func (l *fakeLink) refusedSends() int {
 
 func (l *fakeLink) Recv() <-chan call.Message { return l.recv }
 
+// Frames gives no frame: the bridge's tests send it no audio from the Pi.
+func (l *fakeLink) Frames() <-chan *call.Frame { return nil }
+
 func (l *fakeLink) Up() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()

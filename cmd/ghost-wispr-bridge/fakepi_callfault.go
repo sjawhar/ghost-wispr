@@ -114,6 +114,9 @@ func (p *fakePi) SendAudio(gen uint64, f call.Frame) error {
 
 func (p *fakePi) Recv() <-chan call.Message { return p.recv }
 
+// Frames gives no frame: the fake Pi sends no audio.
+func (p *fakePi) Frames() <-chan *call.Frame { return nil }
+
 func (p *fakePi) Up() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
