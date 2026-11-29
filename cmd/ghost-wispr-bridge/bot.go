@@ -766,7 +766,7 @@ func (b *bridge) sendHello() {
 	}
 	b.answered = gen
 	if ha, ok := b.link.(helloAnswerer); ok {
-		if sent, ok := ha.answeredWith(gen); ok {
+		if sent, _, ok := ha.answeredWith(gen); ok {
 			b.correctCall(&sent)
 		}
 	}

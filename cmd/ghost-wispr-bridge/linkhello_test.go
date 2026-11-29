@@ -75,11 +75,11 @@ func TestALinkUpWhileTheLoopIsHeldGetsTheBridgesHelloAtOnce(t *testing.T) {
 	case <-time.After(clockWaitLimit):
 		t.Fatal("the held consent post did not end with its 5 s")
 	}
-	// The call mix reaches the Pi once the loop has answered the link-up.
-	clockWaitFor(t, func() bool {
-		r.audio <- *mixChunk(r.nonce, 1, callMixSamples, r.clk.Now())
-		return r.side.framesOf(call.StreamCallMix) > 0
-	}, "the call mix on the link-up the loop answered")
+	// The loop takes the link-up's hello from Recv once it is free, and ends
+	// that turn before it takes the next webhook; one for a bot it does not
+	// know changes nothing. Then all the loop sent has reached the Pi.
+	clockWaitFor(t, func() bool { return len(r.link.Recv()) == 0 }, "the loop to take the link-up's hello")
+	r.webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: "bot-of-another-bridge", State: &stateChange{New: "joining", Old: "ready"}}
 	r.sync()
 	if hellos, _, _ := r.side.bridgeHellos(); len(hellos) != 1 {
 		t.Fatalf("the bridge's hellos on the link-up = %d, want 1", len(hellos))

@@ -93,8 +93,8 @@ type helloAnswerer interface {
 	// keeps h and never changes it.
 	answerWith(h *call.Hello)
 	// answeredWith gives the hello the link answered link-up gen with
-	// itself, if it did.
-	answeredWith(gen uint64) (call.Hello, bool)
+	// itself, and when that link-up came, if it did.
+	answeredWith(gen uint64) (h call.Hello, upAt time.Time, ok bool)
 }
 
 // piTarget is where the bridge's link goes: the Pi's address with its port,
@@ -202,6 +202,7 @@ type linkClient struct {
 	bridgeHello bool            // the open link took the bridge's hello
 	selfGen     uint64          // the last link-up the link answered itself; 0 for none
 	selfHello   call.Hello      // the hello it answered that link-up with
+	selfAt      time.Time       // when that link-up came, on the bridge's clock
 }
 
 // notPaused is the pause state before the chat's pause work (slice 7): not
@@ -348,15 +349,16 @@ func (l *linkClient) serve(ctx context.Context, conn *websocket.Conn) linkAttemp
 		reply = *answer
 		reply.Paused, reply.PauseChatTime = l.pauseState()
 	}
+	upAt := l.clock.Now()
 	l.mu.Lock()
 	l.hello, l.up, l.common, l.queue, l.bridgeHello = *hello, true, common, q, false
 	l.gen++
 	if answer != nil && q.Send(&call.Control{Type: call.TypeHello, Hello: &reply}) == nil {
-		l.bridgeHello, l.selfGen, l.selfHello = true, l.gen, reply
+		l.bridgeHello, l.selfGen, l.selfHello, l.selfAt = true, l.gen, reply, upAt
 	}
 	l.mu.Unlock()
 	l.ended.Store(true)
-	l.stats.up(l.clock.Now())
+	l.stats.up(upAt)
 	if common {
 		l.log.Info("LINK up version=" + strconv.Itoa(version))
 	} else {
@@ -475,14 +477,14 @@ func (l *linkClient) pauseState() (paused bool, chatTime string) {
 func (l *linkClient) answerWith(h *call.Hello) { l.answer.Store(h) }
 
 // answeredWith gives the hello the link answered link-up gen with itself,
-// if it did (helloAnswerer).
-func (l *linkClient) answeredWith(gen uint64) (call.Hello, bool) {
+// and when that link-up came, if it did (helloAnswerer).
+func (l *linkClient) answeredWith(gen uint64) (call.Hello, time.Time, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if gen == 0 || l.selfGen != gen {
-		return call.Hello{}, false
+		return call.Hello{}, time.Time{}, false
 	}
-	return l.selfHello, true
+	return l.selfHello, l.selfAt, true
 }
 
 // deliver puts m on Recv, and reports false when the link ended first.

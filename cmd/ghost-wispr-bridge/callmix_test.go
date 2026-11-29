@@ -394,3 +394,43 @@ func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
 		t.Fatalf("rate lines = %q, want %q: every sample counted, though the loop waited", rates, want)
 	}
 }
+
+// selfAnsweredLink is the tests' fake link, which answered its open link-up
+// itself with hello at upAt (helloAnswerer).
+type selfAnsweredLink struct {
+	*fakeLink
+	hello call.Hello
+	upAt  time.Time
+}
+
+func (l *selfAnsweredLink) answerWith(*call.Hello) {}
+
+func (l *selfAnsweredLink) answeredWith(gen uint64) (call.Hello, time.Time, bool) {
+	return l.hello, l.upAt, gen == l.Generation()
+}
+
+// On a link-up the link answered itself, which the loop has not answered
+// yet, the call mix sends only when the link's hello told the Pi the bot is
+// in the call: a hello that said admitted, from the loop's turn before the
+// chat check's pass, leaves the Pi without the call live, and the loop's own
+// answer brings the call message first.
+func TestTheCallMixGoesOnALinkUpTheLinkAnsweredOnlyWithTheCallInCall(t *testing.T) {
+	for _, c := range []struct {
+		state string
+		sent  int
+	}{{botInCall, 1}, {botAdmitted, 0}} {
+		t.Run(c.state, func(t *testing.T) {
+			clk := newFakeClock(botT0)
+			fl := newFakeLink()
+			fl.set(true, linkPiHello(call.BuildRelease, 1))
+			fl.set(true, linkPiHello(call.BuildRelease, 1)) // link-up 2, which the loop has not answered
+			link := &selfAnsweredLink{fakeLink: fl, hello: call.Hello{BotState: c.state}, upAt: botT0}
+			m := &callMix{link: link, clock: clk, log: newLogger(io.Discard, "bridge", slog.LevelDebug)}
+			m.gate.Store(&mixGate{nonce: "n", answered: 1, since: botT0.Add(-time.Minute)})
+			m.take(mixChunk("n", 1, callMixSamples, botT0.Add(time.Millisecond)))
+			if got := len(fl.sentFrames()); got != c.sent {
+				t.Fatalf("frames on link-up 2, which the link answered with %s = %d, want %d", c.state, got, c.sent)
+			}
+		})
+	}
+}
