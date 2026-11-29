@@ -72,12 +72,15 @@ func (s *callStub) ended() int {
 
 // callRouteRig is the server's whole handler, with the spec's table and
 // real ID tokens, and a callStub behind /call, listening on a real socket.
-// serving counts the requests the handler has not yet returned from.
+// serving counts the requests the handler has not yet returned from; hears
+// says whether the link still hears the bridge it serves (CallSilent), false
+// by default.
 type callRouteRig struct {
 	keys    *keyServer
 	stub    *callStub
 	server  *httptest.Server
 	serving atomic.Int32
+	hears   atomic.Bool
 }
 
 // newCallRouteRig is the rig with the spec's table (testTable).
@@ -94,6 +97,7 @@ func newCallRouteRigWith(t *testing.T, table config.Auth) *callRouteRig {
 	hooks := &ControlHooks{
 		Authorizer: NewAuthorizer(table, testAudience, keys.validator(t), discardLogger(), time.Now),
 		ServeCall:  rig.stub.serve,
+		CallSilent: func() bool { return !rig.hears.Load() },
 	}
 	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{}, hooks, "", nil)
 	if err != nil {
@@ -193,9 +197,9 @@ func TestCallSocketRefusesASecondClient(t *testing.T) {
 }
 
 // TestABridgeThatDialsAgainTakesCallFromItsOwnLink fails if a bridge that
-// dials /call again while the Pi still holds its earlier connection gets
-// 409, or if that earlier connection does not end: a bridge dials only while
-// its own link is down, so the Pi's connection is stale, and with a 409 the
+// dials /call again while the Pi still holds its earlier connection, which
+// the link no longer hears, gets 409, or if that earlier connection does not
+// end: the bridge dials because its own link is down, and with a 409 the
 // call would wait out the Pi's silence bound before its link came back. It
 // holds for each pool's account.
 func TestABridgeThatDialsAgainTakesCallFromItsOwnLink(t *testing.T) {
@@ -218,6 +222,24 @@ func TestABridgeThatDialsAgainTakesCallFromItsOwnLink(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestABridgeOfTheHoldersAccountWaitsForItsLinkToGoSilent fails if a dial of
+// the holder's account takes /call while the link still hears the holder,
+// or ends the holder's link: two instances of one pool would end each
+// other's link once a second. The control: once the link no longer hears
+// the holder, the dial takes /call and the holder's link ends.
+func TestABridgeOfTheHoldersAccountWaitsForItsLinkToGoSilent(t *testing.T) {
+	rig := newCallRouteRig(t)
+	rig.hears.Store(true)
+	first := rig.mustDial(t, callAccount)
+	if _, status := rig.dial(t, callAccount); status != http.StatusConflict {
+		t.Errorf("a second connection of the holder's account while the link hears the holder: answered %d, want 409", status)
+	}
+	stillUp(t, "a second connection of the holder's account", rig.stub)
+	rig.hears.Store(false)
+	rig.mustDial(t, callAccount)
+	ended(t, first)
 }
 
 // TestTheCallPoolTakesCallFromTheTestPool fails if the call pool's bridge,

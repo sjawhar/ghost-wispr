@@ -26,29 +26,23 @@ import (
 const callLinkVersionsFile = "call-link-versions.json"
 
 // callStateFile, beside callLinkVersionsFile, keeps the call the Pi is in,
-// its state, its event and its bridge's account, while it is in one: a Pi
-// that restarts in the middle of a call has no link from its start, and a
-// chat pause cannot reach it until the bridge links again (spec "Keepalive
-// and a lost link"), so it holds the gate from its start as for a lost link.
-// The file is written whole by a rename, and removed when the call ends.
+// its state, its event, its bridge's account and the build that kept it,
+// while it is in one: a Pi that restarts in the middle of a call has no link
+// from its start, and a chat pause cannot reach it until the bridge links
+// again (spec "Keepalive and a lost link"), so it holds the gate from its
+// start as for a lost link. The file is written whole by a rename, and
+// removed when the call ends.
 const callStateFile = "call-state.json"
 
 // savedCall is what callStateFile holds: the call's state, checking or live,
-// its event id, and the account of the bridge whose call it is.
+// its event id, the account of the bridge whose call it is, and the build
+// that kept it (call.BuildRelease or BuildCallfault).
 type savedCall struct {
 	State  string `json:"state"`
 	Event  string `json:"event"`
 	Bridge string `json:"bridge,omitempty"`
+	Build  string `json:"build,omitempty"`
 }
-
-// helloVerdict is what the Pi makes of a bridge's hello (helloFrom).
-type helloVerdict int
-
-const (
-	helloLinked    helloVerdict = iota // a link version both accept: the link is up
-	helloNoVersion                     // no link version both accept
-	helloCallHeld                      // another bridge's call goes on, and this bridge has no preference
-)
 
 // callLostAfter is how long a call's link may stay down before the Pi takes
 // the call as over. The bridge counts its link down after 750 ms of silence,
@@ -62,15 +56,19 @@ const callLostAfter = 2*time.Minute + 15*time.Second
 // linkClock is the time the link and the call state read: the wall clock in
 // the release, a fake one a test moves. At takes a time, not a wait, so a
 // deadline holds however late it is armed: one already passed fires at once.
+// AfterFunc runs f once t has come, as time.AfterFunc does, and holds no
+// goroutine while it waits; a test's clock runs f when it moves past t.
 type linkClock interface {
 	Now() time.Time
 	At(t time.Time) <-chan time.Time
+	AfterFunc(t time.Time, f func())
 }
 
 type realClock struct{}
 
 func (realClock) Now() time.Time                  { return time.Now() }
 func (realClock) At(t time.Time) <-chan time.Time { return time.After(time.Until(t)) }
+func (realClock) AfterFunc(t time.Time, f func()) { time.AfterFunc(time.Until(t), f) }
 
 // linkHold is the capture gate's hold for a lost link (captureGate).
 type linkHold interface {
@@ -97,12 +95,13 @@ type callSpeaker func(cfg audio.CallInputConfig) callInputSink
 // link is down, the call input while the call is live with its link up, and
 // the call's readings for the live checks: the bridge's last rate fault and
 // the stats, each kept from the call's start until the next call's. Its
-// changes run one at a time (change), in memory; the gate's hold and the
-// kept files follow them on a goroutine of their own (keep), so no change,
-// and no link's loop that makes one, waits on the gate or the disk. Reads
-// (mu) never wait on either.
+// changes run one at a time (change), in memory; the gate's hold follows
+// them on a goroutine of its own, and the kept files on another (follow),
+// so no change, and no link's loop that makes one, waits on the gate or the
+// disk, and no hold of the gate waits on the disk. Reads (mu) never wait on
+// either.
 type callState struct {
-	ctx      context.Context // the app's: the lost call's timer and keep end with it
+	ctx      context.Context // the app's: the lost call's timer and the followers end with it
 	clock    linkClock
 	gate     linkHold
 	target   time.Duration // the call input's jitter target
@@ -122,7 +121,7 @@ type callState struct {
 	link     string     // call.LinkUp, LinkDown or LinkVersionMismatch
 	versions []int      // the call pool's bridge's list at its last link; nil before
 	input    callInputSink
-	back     chan struct{} // closed when the link is up again after a loss
+	back     chan struct{} // a token of the link's last loss, nil once it is up again: the loss's end rule acts only while it is the last
 	// The call's readings: the bridge's last rate fault; the delay change of
 	// the call mix's frames while the call is live; the round trips of the
 	// pings in the call; the late frames of the call's closed call inputs;
@@ -135,14 +134,21 @@ type callState struct {
 	downs      int
 	gaps       []int64
 	downAt     time.Time
-	// What settle last asked keep for (want), how many asks there were, and
-	// how many keep has carried out; kept signals each ask and each one
-	// carried out, and keep's end (keepEnded).
-	want      callEffects
-	asked     uint64
-	done      uint64
-	kept      *sync.Cond
-	keepEnded bool
+	// What settle last asked for (want), and how many asks there were; the
+	// gate's follower and the files' each count the asks they carried out.
+	// kept signals each ask, each one carried out, and a follower's end.
+	want       callEffects
+	asked      uint64
+	gateFollow follower
+	fileFollow follower
+	kept       *sync.Cond
+}
+
+// follower is one of the call state's two followers (follow): done counts
+// the asks it carried out, and ended says it stopped with the app.
+type follower struct {
+	done  uint64
+	ended bool
 }
 
 // callEffects are what the call state keeps outside itself: the gate's hold
@@ -191,19 +197,24 @@ func newCallState(ctx context.Context, cfg *callLinkConfig) *callState {
 		defer s.mu.Unlock()
 		s.kept.Broadcast()
 	})
-	go s.keep(&callEffects{call: saved, versions: s.versions})
+	go s.follow(&s.gateFollow, s.holdGate())
+	go s.follow(&s.fileFollow, s.keepFiles(&callEffects{call: saved, versions: s.versions}))
 	s.waitKept()
 	return s
 }
 
-// restoreCall takes up the call callStateFile keeps, if any, and gives it,
-// or no call: the Pi stopped in it, so its link is down from the start. As
-// for a link lost in a call, the gate is held until the bridge's hello gives
-// its pause state, and the call ends once its link has stayed down for
-// callLostAfter, counted from this start. The down counts in the call's
-// readings, which start again empty. A file that cannot be read holds
-// nothing, with a warning: it is written whole by a rename, so only a
-// damaged disk leaves one.
+// restoreCall takes up the call callStateFile keeps, if any, and gives what
+// the file holds, or no call: the Pi stopped in it, so its link is down from
+// the start. As for a link lost in a call, the gate is held until the
+// bridge's hello gives its pause state, and the call ends once its link has
+// stayed down for callLostAfter, counted from this start. The down counts in
+// the call's readings, which start again empty. A file that cannot be read
+// holds nothing, with a warning: it is written whole by a rename, so only a
+// damaged disk leaves one. A call the other build kept is not taken up, and
+// its file is removed: the callfault build shares the release's data
+// directory, and a fault run that ends in a test call would otherwise have
+// the release hold the gate, and show a call that holds the nightly update,
+// for a call no release bridge is in.
 func (s *callState) restoreCall() savedCall {
 	saved, err := readSavedCall(s.callPath)
 	switch {
@@ -215,13 +226,18 @@ func (s *callState) restoreCall() savedCall {
 	}
 	s.change.Lock()
 	defer s.change.Unlock()
+	if saved.Build != s.build {
+		s.log.Warn(fmt.Sprintf("CALL-LINK restart_ignored state=%s event=%s kept_by=%s build=%s", saved.State, saved.Event, saved.Build, s.build))
+		s.settle() // no call: the file is removed
+		return saved
+	}
 	now := s.clock.Now()
 	back := make(chan struct{})
 	s.mu.Lock()
 	s.state, s.event, s.bridge, s.back = saved.State, saved.Event, saved.Bridge, back
 	s.downs, s.downAt = 1, now
 	s.mu.Unlock()
-	go s.endIfLost(s.clock.At(now.Add(callLostAfter)), back)
+	s.clock.AfterFunc(now.Add(callLostAfter), func() { s.endIfLost(back) })
 	s.log.Warn(fmt.Sprintf("CALL-LINK down reason=restart state=%s event=%s", saved.State, saved.Event))
 	s.settle()
 	return saved
@@ -336,55 +352,60 @@ func (s *callState) pinged(rtt time.Duration) {
 	}
 }
 
-// helloFrom takes the bridge's hello, and gives the Pi's verdict. The call
-// pool's bridge's list is kept (D20), also when it shares none, which the
-// nightly update reads. With no common version the link is
-// version_mismatch when the call pool's bridge named the list: the page's
-// line then names the list /api/status gives; the test pool's leaves it.
-// While a call goes on, only its own bridge, or the call pool's, which has
-// the preference, takes the link: a hello of another bridge, such as the
-// test pool's while the call pool's link is lost, changes neither the call
-// nor the gate's hold, so that bridge's link closes. Once the Pi takes the
-// hello, it calls up, then the link is up, the call is what the hello says,
-// and the gate's hold ends: the hello gives the bridge's pause state.
-func (s *callState) helloFrom(bridge server.CallBridge, h *call.Hello, up func()) helloVerdict {
+// heldOut reports whether bridge's link is kept out of the call that goes
+// on: a call of another bridge, and bridge without the call preference, as
+// the test pool's while the call pool's link is lost. Only the call's own
+// bridge, or the call pool's, changes the call, so the link closes such a
+// bridge's connection before its hello: the bridge counts no link up and
+// runs no join pass, and it dials again each second until the call is over.
+// The call cannot become another bridge's meanwhile: /call serves one
+// connection at a time, and only that connection's messages start a call.
+func (s *callState) heldOut(bridge server.CallBridge) bool {
+	s.mu.Lock()
+	held := s.state != call.CallNone && bridge.Account != s.bridge && !bridge.Preferred
+	holder, state := s.bridge, s.state
+	s.mu.Unlock()
+	if held {
+		s.log.Warn(fmt.Sprintf("CALL-LINK call_held bridge=%s holder=%s state=%s", server.LogName(bridge.Account), server.LogName(holder), state))
+	}
+	return held
+}
+
+// helloFrom takes the bridge's hello, and reports whether it names a link
+// version the Pi accepts. The call pool's bridge's list is kept (D20), also
+// when it shares none, which the nightly update reads. With a common
+// version the link is up, the call is what the hello says and whose bridge
+// it is, and the gate's hold ends: the hello gives the bridge's pause state.
+// With none, the link is version_mismatch when the call pool's bridge named
+// the list: the page's line then names the list /api/status gives; the test
+// pool's leaves it.
+func (s *callState) helloFrom(bridge server.CallBridge, h *call.Hello) bool {
 	s.change.Lock()
 	defer s.change.Unlock()
 	_, common := call.Choose(call.Accepted, h.LinkVersions)
+	now := s.clock.Now()
 	s.mu.Lock()
 	if bridge.Preferred && !slices.Equal(s.versions, h.LinkVersions) {
 		s.versions = slices.Clone(h.LinkVersions)
 	}
-	if !common && bridge.Preferred {
+	switch {
+	case common:
+		s.bridge, s.link = bridge.Account, call.LinkUp
+		s.endDownLocked(now)
+		state, event := helloCall(h)
+		s.setCallLocked(state, event, now)
+		s.back = nil
+	case bridge.Preferred:
 		s.link = call.LinkVersionMismatch
 	}
-	held := common && s.state != call.CallNone && bridge.Account != s.bridge && !bridge.Preferred
-	holder, state := s.bridge, s.state
 	s.mu.Unlock()
-	switch {
-	case !common:
+	if common {
+		s.log.Info(fmt.Sprintf("CALL-LINK up bridge=%s versions=%s", server.LogName(bridge.Account), joinVersions(h.LinkVersions)))
+	} else {
 		s.log.Warn(fmt.Sprintf("CALL-LINK version_mismatch bridge=%s bridge_versions=%s pi_versions=%s", server.LogName(bridge.Account), joinVersions(h.LinkVersions), joinVersions(call.Accepted)))
-		s.settle()
-		return helloNoVersion
-	case held:
-		s.log.Warn(fmt.Sprintf("CALL-LINK call_held bridge=%s holder=%s state=%s", server.LogName(bridge.Account), server.LogName(holder), state))
-		return helloCallHeld
 	}
-	up()
-	now := s.clock.Now()
-	s.mu.Lock()
-	s.bridge, s.link = bridge.Account, call.LinkUp
-	s.endDownLocked(now)
-	state, event := helloCall(h)
-	s.setCallLocked(state, event, now)
-	if s.back != nil {
-		close(s.back)
-		s.back = nil
-	}
-	s.mu.Unlock()
-	s.log.Info(fmt.Sprintf("CALL-LINK up bridge=%s versions=%s", server.LogName(bridge.Account), joinVersions(h.LinkVersions)))
 	s.settle()
-	return helloLinked
+	return common
 }
 
 // helloCall is the call the bridge's hello reports: a bot that waits or is
@@ -472,10 +493,7 @@ func (s *callState) linkBack(bridge server.CallBridge) {
 	s.mu.Lock()
 	s.link = call.LinkUp
 	s.endDownLocked(s.clock.Now())
-	if s.back != nil {
-		close(s.back)
-		s.back = nil
-	}
+	s.back = nil
 	s.mu.Unlock()
 	s.log.Info("CALL-LINK up bridge=" + server.LogName(bridge.Account))
 	s.settle()
@@ -503,20 +521,17 @@ func (s *callState) lost(why string) {
 	}
 	s.mu.Unlock()
 	if state != call.CallNone {
-		after := s.clock.At(s.clock.Now().Add(callLostAfter))
-		go s.endIfLost(after, back)
+		s.clock.AfterFunc(s.clock.Now().Add(callLostAfter), func() { s.endIfLost(back) })
 	}
 	s.log.Warn(fmt.Sprintf("CALL-LINK down reason=%s state=%s", why, state))
 	s.settle()
 }
 
-// endIfLost ends the call once after fires, unless the link was back first.
-func (s *callState) endIfLost(after <-chan time.Time, back <-chan struct{}) {
-	select {
-	case <-after:
-	case <-back:
-		return
-	case <-s.ctx.Done():
+// endIfLost ends the call whose link went down at the loss back names, once
+// callLostAfter has passed: unless the link was back first (back is no
+// longer the last loss's), the call has ended, or the app has stopped.
+func (s *callState) endIfLost(back chan struct{}) {
+	if s.ctx.Err() != nil {
 		return
 	}
 	s.change.Lock()
@@ -532,13 +547,13 @@ func (s *callState) endIfLost(after <-chan time.Time, back <-chan struct{}) {
 	s.settle()
 }
 
-// settle brings the call input in line with the state, and asks keep to
-// bring the gate's hold and the saved call in line too: the gate is held
-// while a call's link is not up, the call input is open while the call is
-// live with its link up, and callStateFile holds the call while there is
-// one. The call input opens and closes here, at once, so no frame of the
-// call mix plays outside a live call with its link up. The caller holds
-// change.
+// settle brings the call input in line with the state, and asks the
+// followers to bring the gate's hold and the kept files in line too: the
+// gate is held while a call's link is not up, the call input is open while
+// the call is live with its link up, and callStateFile holds the call while
+// there is one, with this build's name. The call input opens and closes
+// here, at once, so no frame of the call mix plays outside a live call with
+// its link up. The caller holds change.
 func (s *callState) settle() {
 	s.mu.Lock()
 	up := s.link == call.LinkUp
@@ -552,7 +567,7 @@ func (s *callState) settle() {
 	inCall := s.state != call.CallNone
 	saved := savedCall{State: s.state, Event: s.event}
 	if inCall {
-		saved.Bridge = s.bridge
+		saved.Bridge, saved.Build = s.bridge, s.build
 	}
 	s.want = callEffects{hold: inCall && !up, call: saved, versions: s.versions}
 	s.asked++
@@ -569,63 +584,82 @@ func (s *callState) settle() {
 	}
 }
 
-// keep carries out settle's asks until the app stops, and then the last one
-// left: it holds or releases the gate, and writes the saved call and the
-// call pool's link versions, as the latest ask wants. Each ask gives the
-// whole state, so the asks that come while keep waits on the gate or the
-// disk are carried out as one, the latest, never out of their order: a link
-// lost and back meanwhile releases the gate as soon as keep holds it, or
-// never holds it. Applied is what the gate and the files held when keep
-// started; a write that fails is logged, and the next ask tries it again.
-func (s *callState) keep(applied *callEffects) {
+// follow carries out settle's asks with apply, until the app stops and then
+// the last one left, and counts them in f. There are two followers: the
+// gate's hold (holdGate) and the kept files (keepFiles), so a hold never
+// waits for a write to the disk, which an SD card under the recorder's own
+// writes can take hundreds of milliseconds to sync. Each ask gives the whole
+// state, so the asks that come while a follower waits are carried out as
+// one, the latest, never out of their order: a link lost and back meanwhile
+// releases the gate as soon as the follower holds it, or never holds it.
+func (s *callState) follow(f *follower, apply func(want *callEffects)) {
 	defer func() {
 		s.mu.Lock()
-		s.keepEnded = true
+		f.ended = true
 		s.kept.Broadcast()
 		s.mu.Unlock()
 	}()
 	for {
 		s.mu.Lock()
-		for s.done == s.asked && s.ctx.Err() == nil {
+		for f.done == s.asked && s.ctx.Err() == nil {
 			s.kept.Wait()
 		}
-		if s.done == s.asked {
+		if f.done == s.asked {
 			s.mu.Unlock()
 			return
 		}
 		want, asked := s.want, s.asked
 		s.mu.Unlock()
+		apply(&want)
+		s.mu.Lock()
+		f.done = asked
+		s.kept.Broadcast()
+		s.mu.Unlock()
+	}
+}
+
+// holdGate is the gate's follower's work: it holds or releases the gate as
+// an ask wants. The gate is not held when the follower starts.
+func (s *callState) holdGate() func(want *callEffects) {
+	held := false
+	return func(want *callEffects) {
 		switch {
-		case want.hold && !applied.hold:
+		case want.hold && !held:
 			s.gate.HoldForLink()
-		case !want.hold && applied.hold:
+		case !want.hold && held:
 			s.gate.ReleaseLinkHold()
 		}
-		applied.hold = want.hold
+		held = want.hold
+	}
+}
+
+// keepFiles is the files' follower's work: it writes the saved call and the
+// call pool's link versions as an ask wants. Applied is what the files held
+// when the follower started; a write that fails is logged, and the next ask
+// tries it again.
+func (s *callState) keepFiles(applied *callEffects) func(want *callEffects) {
+	return func(want *callEffects) {
 		if want.call != applied.call && s.save(want.call) {
 			applied.call = want.call
 		}
 		if want.versions != nil && !slices.Equal(want.versions, applied.versions) && s.saveVersions(want.versions) {
 			applied.versions = want.versions
 		}
-		s.mu.Lock()
-		s.done = asked
-		s.kept.Broadcast()
-		s.mu.Unlock()
 	}
 }
 
-// waitKept waits until a change under way has asked keep, and keep has
-// carried out that ask and every one before it, or has ended with the app.
-// A change shows in status before its ask, so a reader that saw it waits
-// here for its gate hold and its file. The caller holds no change.
+// waitKept waits until a change under way has asked the followers, and each
+// has carried out that ask and every one before it, or has ended with the
+// app. A change shows in status before its ask, so a reader that saw it
+// waits here for its gate hold and its files. The caller holds no change.
 func (s *callState) waitKept() {
 	s.change.Lock()
 	s.mu.Lock()
 	asked := s.asked
 	s.change.Unlock()
 	defer s.mu.Unlock()
-	for s.done < asked && !s.keepEnded {
+	caughtUp := func(f *follower) bool { return f.done >= asked || f.ended }
+	for !caughtUp(&s.gateFollow) || !caughtUp(&s.fileFollow) {
 		s.kept.Wait()
 	}
 }
@@ -724,10 +758,10 @@ func joinVersions(vs []int) string {
 	return strings.Join(parts, ",")
 }
 
-// gateStates is what gateCallState reads of the capture gate (captureGate).
+// gateStates is what gateCallState reads of the capture gate (captureGate):
+// the microphone's state and the gate's count of closings, read together.
 type gateStates interface {
-	voiceStamp() (closings int, open bool)
-	micState() micState
+	helloState() (micState, int)
 }
 
 // gateCallState is the state the Pi's hello gives: the gate's state and its
@@ -735,11 +769,10 @@ type gateStates interface {
 // gate keeps no source of a pause, so listening reads as the office's
 // control and closed as the office's close; and the call never hears the
 // room before the call capture carries the office to the bridge. The state
-// is read once, so a pause meanwhile cannot give a state and a source that
-// disagree.
+// and the closings are read once, together, so a pause meanwhile cannot give
+// a state, a source and a count that disagree.
 func gateCallState(g gateStates) call.State {
-	closings, _ := g.voiceStamp()
-	state := g.micState()
+	state, closings := g.helloState()
 	st := call.State{State: state.String(), Closings: closings, PauseSource: "none"}
 	switch state {
 	case micListening:

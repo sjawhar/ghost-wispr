@@ -34,10 +34,12 @@ type CallBridge struct {
 // callSocket serves /call to one bridge at a time. A bridge whose account
 // has the call preference (the call pool's) takes /call from a holder
 // without it (the test pool's), whose link closes first. A bridge of the
-// account that holds /call takes it from that account's earlier connection,
-// which the Pi still holds after a loss only the bridge saw: a bridge dials
-// only while its own link is down. Any other client while one holds /call
-// gets 409.
+// account that holds /call takes it from that account's earlier connection
+// once the link has heard nothing on it for its silence bound in a call
+// (ControlHooks.CallSilent): the Pi still holds it after a loss only the
+// bridge saw. Before that the dial comes from another instance of the pool,
+// whose link must not end this one's. Any other client while one holds
+// /call gets 409.
 type callSocket struct {
 	controls *ControlHooks
 	authz    *Authorizer
@@ -115,20 +117,17 @@ func isCallHandshake(r *http.Request) bool {
 }
 
 // take makes bridge the holder of /call, and returns it, once the holder
-// before it, which it may take /call from, has ended; or returns nil and
-// the bridge that holds /call. A bridge takes /call from an earlier
-// connection of its own account, and a preferred bridge from a holder
-// without the preference; two preferred accounts would take it from each
-// other at each dial, so neither takes it from the other. A bridge holds
-// /call from the moment it takes it, so a third client meanwhile gets 409;
-// and the link serves one bridge at a time, since the old holder's link
-// closes as soon as its context ends. The wait for the old holder ends with
-// ctx, the bridge's request, with ctx's error: the new holder then keeps
-// /call until the old holder's link has ended, and frees it.
+// before it, which it may take /call from (mayTake), has ended; or returns
+// nil and the bridge that holds /call. A bridge holds /call from the moment
+// it takes it, so a third client meanwhile gets 409; and the link serves one
+// bridge at a time, since the old holder's link closes as soon as its
+// context ends. The wait for the old holder ends with ctx, the bridge's
+// request, with ctx's error: the new holder then keeps /call until the old
+// holder's link has ended, and frees it.
 func (s *callSocket) take(ctx context.Context, bridge CallBridge) (*callHolder, CallBridge, error) {
 	s.mu.Lock()
 	old := s.holder
-	if old != nil && old.bridge.Account != bridge.Account && (old.bridge.Preferred || !bridge.Preferred) {
+	if old != nil && !s.mayTake(old.bridge, bridge) {
 		s.mu.Unlock()
 		return nil, old.bridge, nil
 	}
@@ -150,6 +149,18 @@ func (s *callSocket) take(ctx context.Context, bridge CallBridge) (*callHolder, 
 		}
 	}
 	return h, CallBridge{}, nil
+}
+
+// mayTake reports whether bridge takes /call from holder: from a holder of
+// its own account whose link has gone silent (CallSilent, silent when nil),
+// and, as a preferred bridge, from a holder without the preference. Two
+// preferred accounts would take it from each other at each dial, so neither
+// takes it from the other.
+func (s *callSocket) mayTake(holder, bridge CallBridge) bool {
+	if holder.Account == bridge.Account {
+		return s.controls.CallSilent == nil || s.controls.CallSilent()
+	}
+	return bridge.Preferred && !holder.Preferred
 }
 
 // release ends h's hold of /call.

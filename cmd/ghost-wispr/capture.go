@@ -308,6 +308,11 @@ func (g *captureGate) pauseTo(kind pauseKind) {
 func (g *captureGate) micState() micState {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.micStateLocked()
+}
+
+// micStateLocked is micState; the caller holds mu.
+func (g *captureGate) micStateLocked() micState {
 	switch {
 	case !g.switchOff:
 		return micRecording
@@ -316,6 +321,15 @@ func (g *captureGate) micState() micState {
 	default:
 		return micClosed
 	}
+}
+
+// helloState is the microphone's state and the gate's count of closings,
+// read under one lock, so a closing between two reads cannot give the call
+// link's hello a state and a count that disagree (gateCallState).
+func (g *captureGate) helloState() (micState, int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.micStateLocked(), g.closings
 }
 
 // inClosedState reports whether the microphone is in the closed state: the

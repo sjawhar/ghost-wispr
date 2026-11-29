@@ -100,18 +100,22 @@ func (linkTokens) Validate(_ context.Context, token, audience string) (*idtoken.
 }
 
 // fakeLinkClock is a clock that moves only when a test moves it. At
-// registers a waiter; Advance moves the time and fires each waiter whose
-// time came. The link reads every time bound off it, so a test decides when
-// 250 ms, 750 ms or the call's 2 minutes have passed.
+// registers a waiter, and AfterFunc a function; Advance moves the time,
+// fires each waiter whose time came, and runs each such function before it
+// returns, so a test that moved the clock past the call's end rule has seen
+// the rule act, or not. The link reads every time bound off it, so a test
+// decides when 250 ms, 750 ms or the call's 2 minutes have passed.
 type fakeLinkClock struct {
 	mu      sync.Mutex
 	now     time.Time
 	waiters []linkWaiter
 }
 
+// linkWaiter is a waiter of At (ch) or of AfterFunc (f).
 type linkWaiter struct {
 	at time.Time
 	ch chan time.Time
+	f  func()
 }
 
 func (c *fakeLinkClock) Now() time.Time {
@@ -132,22 +136,42 @@ func (c *fakeLinkClock) At(t time.Time) <-chan time.Time {
 	return ch
 }
 
-// Advance moves the time forward by d and fires each waiter whose time is at
-// or before the new time.
-func (c *fakeLinkClock) Advance(d time.Duration) {
+// AfterFunc runs f when Advance moves the time to t or past it; at once, on
+// its own goroutine, as time.AfterFunc does, when t has come already.
+func (c *fakeLinkClock) AfterFunc(t time.Time, f func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !t.After(c.now) {
+		go f()
+		return
+	}
+	c.waiters = append(c.waiters, linkWaiter{at: t, f: f})
+}
+
+// Advance moves the time forward by d, fires each waiter whose time is at or
+// before the new time, and runs each function whose time came, in their
+// order, before it returns.
+func (c *fakeLinkClock) Advance(d time.Duration) {
+	c.mu.Lock()
 	c.now = c.now.Add(d)
 	sort.SliceStable(c.waiters, func(i, j int) bool { return c.waiters[i].at.Before(c.waiters[j].at) })
 	kept := c.waiters[:0]
+	var due []func()
 	for _, w := range c.waiters {
-		if w.at.After(c.now) {
+		switch {
+		case w.at.After(c.now):
 			kept = append(kept, w)
-			continue
+		case w.f != nil:
+			due = append(due, w.f)
+		default:
+			w.ch <- c.now
 		}
-		w.ch <- c.now
 	}
 	c.waiters = kept
+	c.mu.Unlock()
+	for _, f := range due {
+		f()
+	}
 }
 
 // fakeCallInput is the call's input of a fake speaker: it keeps each frame
@@ -239,6 +263,7 @@ type linkRigOptions struct {
 	hooks func(*server.ControlHooks)
 	log   *slog.Logger // the link's log; discarded when nil
 	sync  func(*os.File) error
+	build string // the Pi's build: call.BuildRelease when empty
 	// wired builds the link as main does (wireCallLink): the wall clock and
 	// no speaker.
 	wired bool
@@ -268,12 +293,16 @@ func newLinkRigWith(t *testing.T, opts linkRigOptions) *linkRig {
 	if opts.wired {
 		r.link = wireCallLink(appCtx, hooks, r.gate, &settings, opts.dir, logger)
 	} else {
+		build := opts.build
+		if build == "" {
+			build = call.BuildRelease
+		}
 		r.link = newPiLink(appCtx, &callLinkConfig{
-			Build: call.BuildRelease, Call: settings, DataDir: opts.dir, Clock: r.clock,
+			Build: build, Call: settings, DataDir: opts.dir, Clock: r.clock,
 			Gate: r.gate, GateState: func() call.State { return gateCallState(r.gate) },
 			Speaker: r.speaker.callInput, Log: logger, Sync: opts.sync,
 		})
-		hooks.ServeCall, hooks.CallStatus = r.link.Serve, r.link.State
+		hooks.ServeCall, hooks.CallStatus, hooks.CallSilent = r.link.Serve, r.link.State, r.link.Silent
 	}
 	if serve := hooks.ServeCall; serve != nil {
 		hooks.ServeCall = func(ctx context.Context, conn *websocket.Conn, bridge server.CallBridge) {
@@ -393,23 +422,17 @@ func (r *linkRig) apiStatusAs(account, source string) int {
 	return resp.StatusCode
 }
 
-// dial opens /call as account's bridge and reads the Pi's hello, its first
-// message. It dials again while the Pi answers 409: the bridge before it
-// holds /call for the moment its link takes to end, and a real bridge dials
-// again each second.
-func (r *linkRig) dial(account string) (*linkBridge, *call.Hello) {
+// dialConn opens /call as account's bridge, and reads nothing. It dials
+// again while the Pi answers 409: the bridge before it holds /call for the
+// moment its link takes to end, and a real bridge dials again each second.
+func (r *linkRig) dialConn(account string) *linkBridge {
 	r.t.Helper()
 	deadline := time.Now().Add(testWait)
 	for {
 		conn, resp, err := r.dialRaw(account)
 		if err == nil {
-			b := &linkBridge{t: r.t, conn: conn}
 			r.t.Cleanup(func() { _ = conn.Close() })
-			m := b.read()
-			if m.Control == nil || m.Control.Type != call.TypeHello {
-				r.t.Fatalf("the Pi's first message = %+v, want its hello", m)
-			}
-			return b, m.Control.Hello
+			return &linkBridge{t: r.t, conn: conn}
 		}
 		if resp == nil || resp.StatusCode != http.StatusConflict || time.Now().After(deadline) {
 			status := 0
@@ -420,6 +443,18 @@ func (r *linkRig) dial(account string) (*linkBridge, *call.Hello) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// dial opens /call as account's bridge (dialConn) and reads the Pi's hello,
+// its first message.
+func (r *linkRig) dial(account string) (*linkBridge, *call.Hello) {
+	r.t.Helper()
+	b := r.dialConn(account)
+	m := b.read()
+	if m.Control == nil || m.Control.Type != call.TypeHello {
+		r.t.Fatalf("the Pi's first message = %+v, want its hello", m)
+	}
+	return b, m.Control.Hello
 }
 
 // linkUp dials /call as account's bridge and answers the Pi's hello with

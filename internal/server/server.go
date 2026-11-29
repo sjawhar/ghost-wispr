@@ -224,6 +224,11 @@ type ControlHooks struct {
 	// before it returns. /call serves one bridge at a time, so it runs once
 	// at a time. nil answers /call with 503.
 	ServeCall func(ctx context.Context, conn *websocket.Conn, bridge CallBridge)
+	// CallSilent reports whether the call link has heard nothing from the
+	// bridge it serves for its silence bound in a call, or serves none: a
+	// dial of the account that holds /call takes it only then. nil counts
+	// as silent.
+	CallSilent func() bool
 	// CallStatus is GET /api/status's call object; nil leaves it out.
 	CallStatus func() call.Status
 	// RouteHandler, when set, is given each route as it registers, with its

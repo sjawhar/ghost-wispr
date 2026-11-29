@@ -538,20 +538,14 @@ func TestARateFaultShowsInTheStatusAndOnThePage(t *testing.T) {
 	none("the next call")
 }
 
-// isServing reports whether the link serves a connection.
-func (r *linkRig) isServing() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.serving > 0
-}
-
 // TestOnlyTheCallsBridgeOrTheCallPoolsChangesTheCall fails if a bridge
 // without the call preference (the test pool's) that links while another
 // bridge's call goes on, its link lost, changes that call or ends the gate's
 // hold: its hello says no bot, so the call would end, and the office would
 // record while the meeting's chat pause cannot reach the gate. That
-// bridge's link is closed with 1013 call_held, also after a Pi restart in
-// the call, and the call's own bridge links again as before. A restart
+// bridge's link is closed with 1013 call_held before the Pi's hello, so it
+// never counts a link up and runs no join pass, also after a Pi restart in
+// the call; and the call's own bridge links again as before. A restart
 // keeps whose call it is, so the test pool's bridge takes its own call back
 // after one. The controls: the call pool's bridge, which has the
 // preference, ends a test pool's call it links in; and once the call is
@@ -559,16 +553,12 @@ func (r *linkRig) isServing() bool {
 func TestOnlyTheCallsBridgeOrTheCallPoolsChangesTheCall(t *testing.T) {
 	refused := func(t *testing.T, r *linkRig) {
 		t.Helper()
-		tb, _ := r.dial(linkTestAccount)
-		tb.hello([]int{1}, "")
-		r.waitFor("the test pool's link to end, or the call to change", func() bool {
-			return r.link.State().State != call.CallLive || !r.gate.isLinkHeld() || !r.isServing()
-		})
-		if s := r.link.State(); s.State != call.CallLive || s.Event != linkEventID || s.Link != call.LinkDown || !r.gate.isLinkHeld() {
-			t.Fatalf("the test pool's hello in the call pool's call: the call is %+v, the gate held %t; want it live, its link down and the gate held", s, r.gate.isLinkHeld())
-		}
+		tb := r.dialConn(linkTestAccount)
 		if ce := tb.closed(); ce == nil || ce.Code != websocket.CloseTryAgainLater || ce.Text != "call_held" {
 			t.Errorf("the test pool's link ended with %v, want a close 1013 call_held", ce)
+		}
+		if s := r.link.State(); s.State != call.CallLive || s.Event != linkEventID || s.Link != call.LinkDown || !r.gate.isLinkHeld() {
+			t.Fatalf("the test pool's link in the call pool's call: the call is %+v, the gate held %t; want it live, its link down and the gate held", s, r.gate.isLinkHeld())
 		}
 		r.linkUp(linkCallAccount, []int{1}, "in_call")
 		r.waitFor("the hold released at the call pool's hello", func() bool { return !r.gate.isLinkHeld() })
@@ -589,7 +579,9 @@ func TestOnlyTheCallsBridgeOrTheCallPoolsChangesTheCall(t *testing.T) {
 	})
 	t.Run("control: the call pool's bridge ends the test pool's call", func(t *testing.T) {
 		r := newLinkRig(t)
-		r.linkUp(linkTestAccount, []int{1}, "admitted").drop()
+		b := r.linkUp(linkTestAccount, []int{1}, "admitted")
+		r.waitState(call.CallChecking) // the hello is taken before the drop
+		b.drop()
 		r.waitHeld()
 		r.linkUp(linkCallAccount, []int{1}, "")
 		r.waitState(call.CallNone)
@@ -624,18 +616,17 @@ func TestOnlyTheCallsBridgeOrTheCallPoolsChangesTheCall(t *testing.T) {
 }
 
 // pausingGate is a gate whose state moves on at each read, as a pause or a
-// resume between two reads does: each micState gives the next of states.
+// resume between two reads does: each read gives the next of states, and
+// one closing more than the read before, from 3.
 type pausingGate struct {
 	states []micState
 	reads  int
 }
 
-func (g *pausingGate) voiceStamp() (int, bool) { return 3, true }
-
-func (g *pausingGate) micState() micState {
-	s := g.states[min(g.reads, len(g.states)-1)]
+func (g *pausingGate) helloState() (micState, int) {
+	s, closings := g.states[min(g.reads, len(g.states)-1)], 3+g.reads
 	g.reads++
-	return s
+	return s, closings
 }
 
 // TestTheHellosStateIsOneReadOfTheGate fails if the hello's state and its
@@ -656,5 +647,69 @@ func TestTheHellosStateIsOneReadOfTheGate(t *testing.T) {
 			t.Errorf("a hello read while the gate moved from %s to %s gives state %q, pause_source %q, closings %d; want %q, %q and 3",
 				tc.first, tc.then, st.State, st.PauseSource, st.Closings, tc.state, tc.source)
 		}
+	}
+}
+
+// closingGate is a gate that closed once more between two reads: its state
+// and closings read together are listening and 4.
+type closingGate struct{}
+
+func (closingGate) helloState() (micState, int) { return micListening, 4 }
+
+// TestTheHellosClosingsComeWithItsState fails if the hello's closings count
+// and its state come from two reads of the gate: a pause between them gives
+// a hello whose closings are one closing off from its state, which slice 7
+// reads to match a chat pause to the closing it made.
+func TestTheHellosClosingsComeWithItsState(t *testing.T) {
+	if st := gateCallState(closingGate{}); st.State != "listening" || st.Closings != 4 || st.PauseSource != "office_control" {
+		t.Errorf("the hello gives state %q, closings %d, pause_source %q; want listening, 4 and office_control, read together", st.State, st.Closings, st.PauseSource)
+	}
+	g := newCaptureGate(nil, nil, nil)
+	g.Pause()
+	closings, _ := g.voiceStamp()
+	if state, n := g.helloState(); state != g.micState() || n != closings || n == 0 {
+		t.Errorf("control: a paused gate's state and closings read together = %s and %d, want %s and %d (not 0)", state, n, g.micState(), closings)
+	}
+}
+
+// TestARestartTakesUpOnlyACallItsOwnBuildKept fails if a Pi started as one
+// build takes up a call that the other build kept when it stopped: the
+// callfault build shares the release's data directory, and a fault run that
+// ends in a test call would have the release hold the gate, and show a call
+// that holds the nightly update, for a call no release bridge is in. The
+// other build's file is removed. The control: a build takes up its own call.
+func TestARestartTakesUpOnlyACallItsOwnBuildKept(t *testing.T) {
+	for _, tc := range []struct {
+		name, wrote, reads string
+		account            string
+		held               bool
+	}{
+		{"the release after the callfault build", call.BuildCallfault, call.BuildRelease, linkTestAccount, false},
+		{"the callfault build after the release", call.BuildRelease, call.BuildCallfault, linkCallAccount, false},
+		{"control: the release after the release", call.BuildRelease, call.BuildRelease, linkCallAccount, true},
+		{"control: the callfault build after the callfault build", call.BuildCallfault, call.BuildCallfault, linkTestAccount, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			first := newLinkRigWith(t, linkRigOptions{dir: dir, build: tc.wrote})
+			first.linkUp(tc.account, []int{1}, "admitted")
+			first.waitState(call.CallChecking)
+			first.link.state.waitKept()
+			first.stopApp()
+			first.waitLink(call.LinkDown)
+			path := filepath.Join(dir, callStateFile)
+			if readFile(path) == "" {
+				t.Fatalf("UNKNOWN: the %s build kept no call in %s", tc.wrote, path)
+			}
+			r := newLinkRigWith(t, linkRigOptions{dir: dir, build: tc.reads})
+			s := r.link.State()
+			if held := r.gate.isLinkHeld(); held != tc.held || (s.State == call.CallChecking) != tc.held {
+				t.Errorf("the %s build, started after the %s build stopped in a call: the call is %+v and the gate held %t; want held and checking %t", tc.reads, tc.wrote, s, held, tc.held)
+			}
+			r.link.state.waitKept()
+			if kept := readFile(path) != ""; kept != tc.held {
+				t.Errorf("after the start the call is kept in %s: %t, want %t", path, kept, tc.held)
+			}
+		})
 	}
 }

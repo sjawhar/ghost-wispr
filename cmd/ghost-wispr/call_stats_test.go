@@ -192,7 +192,7 @@ func TestTheCallToOfficeP999IsOverTheWholeCall(t *testing.T) {
 	})
 	t.Cleanup(s.waitKept) // the call's file is written before its directory is removed
 	ev := linkEvent
-	if s.helloFrom(server.CallBridge{Account: linkCallAccount, Preferred: true}, &call.Hello{Build: call.BuildRelease, LinkVersions: []int{1}, BotState: "in_call", Event: &ev}, func() {}) != helloLinked {
+	if !s.helloFrom(server.CallBridge{Account: linkCallAccount, Preferred: true}, &call.Hello{Build: call.BuildRelease, LinkVersions: []int{1}, BotState: "in_call", Event: &ev}) {
 		t.Fatal("the bridge's hello named no common version")
 	}
 	if !s.live() {

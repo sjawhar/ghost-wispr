@@ -49,10 +49,10 @@ const (
 	// The close for a bridge that shares no link version with the Pi (C2).
 	linkVersionClose  = 4001
 	linkVersionReason = "link_version"
-	// The close for a bridge without the call preference whose hello comes
-	// while another bridge's call goes on (helloFrom): 1013, try again
-	// later. The bridge dials again each second, and links once the call is
-	// over.
+	// The close for a bridge without the call preference that dials while
+	// another bridge's call goes on (callState.heldOut): 1013, try again
+	// later, before the Pi's hello. The bridge dials again each second, and
+	// links once the call is over.
 	callHeldReason = "call_held"
 )
 
@@ -99,8 +99,9 @@ type piLink struct {
 	log    *slog.Logger
 	frames chan call.Frame
 
-	mu    sync.Mutex
-	queue *call.SendQueue // the up link's; nil while none is up
+	mu      sync.Mutex
+	queue   *call.SendQueue // the up link's; nil while none is up
+	current *linkConn       // the connection Serve serves; nil while none
 }
 
 // newPiLink is the call link of cfg. Its links end when appCtx does: the
@@ -121,6 +122,19 @@ func newPiLink(appCtx context.Context, cfg *callLinkConfig) *piLink {
 
 // State is the call's state for GET /api/status.
 func (l *piLink) State() call.Status { return l.state.status() }
+
+// Silent reports whether the link has heard nothing from the bridge it
+// serves for liveLinkSilence, the link's silence bound in a call, or serves
+// none (server.ControlHooks.CallSilent): the bridge answers each ping within
+// that, so a dial of the same account then comes from a bridge whose own
+// link is down, and takes /call; before that it is another instance of the
+// pool, which must not end this one's link.
+func (l *piLink) Silent() bool {
+	l.mu.Lock()
+	lc := l.current
+	l.mu.Unlock()
+	return lc == nil || l.clock.Now().Sub(time.Unix(0, lc.heard.Load())) >= liveLinkSilence
+}
 
 // Frames gives each participant's frame the bridge sends.
 func (l *piLink) Frames() <-chan call.Frame { return l.frames }
@@ -151,7 +165,7 @@ func wireCallLink(appCtx context.Context, hooks *server.ControlHooks, capture *c
 		GateState: func() call.State { return gateCallState(capture) }, Log: log,
 	}
 	link := newPiLink(appCtx, &cfg)
-	hooks.ServeCall, hooks.CallStatus = link.Serve, link.State
+	hooks.ServeCall, hooks.CallStatus, hooks.CallSilent = link.Serve, link.State, link.Silent
 	return link
 }
 
@@ -205,13 +219,24 @@ type heardControl struct {
 
 // Serve serves bridge's connection until ctx or the app's context ends, the
 // bridge shares no link version, or the link is lost; then it closes conn.
+// A bridge the call that goes on keeps out (callState.heldOut) gets a close
+// 1013 call_held before the Pi's hello.
 func (l *piLink) Serve(ctx context.Context, conn *websocket.Conn, bridge server.CallBridge) {
+	if l.state.heldOut(bridge) {
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, callHeldReason), time.Now().Add(time.Second))
+		_ = conn.Close()
+		l.log.Info(fmt.Sprintf("CALL-LINK ended bridge=%s reason=call_held dropped=0 error=none", server.LogName(bridge.Account)))
+		return
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(l.appCtx, cancel)()
 
 	lc := &linkConn{conn: conn, bridge: bridge}
 	lc.heard.Store(l.clock.Now().UnixNano())
+	l.mu.Lock()
+	l.current = lc
+	l.mu.Unlock()
 	q := call.NewSendQueue(linkQueueFrames)
 	wrote := make(chan struct{})       // the writer ended
 	writeFailed := make(chan struct{}) // it ended on a failed write, before ctx
@@ -240,6 +265,9 @@ func (l *piLink) Serve(ctx context.Context, conn *websocket.Conn, bridge server.
 	l.mu.Lock()
 	if l.queue == q {
 		l.queue = nil
+	}
+	if l.current == lc {
+		l.current = nil
 	}
 	l.mu.Unlock()
 	cancel()
@@ -279,18 +307,14 @@ func (l *piLink) run(ctx context.Context, lc *linkConn, q *call.SendQueue, contr
 		}
 	}
 	// The link's queue takes CallLink's messages from the moment the link
-	// counts up, and never on a link that shares no version, or that
-	// another bridge's call keeps out.
-	open := func() {
+	// counts up, and never on a link that shares no version.
+	if _, common := call.Choose(call.Accepted, hello.c.Hello.LinkVersions); common {
 		l.mu.Lock()
 		l.queue = q
 		l.mu.Unlock()
 	}
-	switch l.state.helloFrom(lc.bridge, hello.c.Hello, open) {
-	case helloNoVersion:
+	if !l.state.helloFrom(lc.bridge, hello.c.Hello) {
 		return linkVersionClose, linkVersionReason, "version_mismatch"
-	case helloCallHeld:
-		return websocket.CloseTryAgainLater, callHeldReason, "call_held"
 	}
 
 	// Each bound is a time, not a wait: a turn of the loop that runs late

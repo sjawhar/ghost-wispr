@@ -670,6 +670,14 @@ the report names the line: a change of the unit's lines must never read as a cle
 0 when each day is covered and no caller would be refused, 1 when a caller would be refused, and 3
 when a day is `PARTIAL` or `UNKNOWN` or a line is unread.
 
+A day on which the callfault build ran (see "Run the callfault build") is always `PARTIAL`. The
+report reads the journal of `ghost-wispr.service` alone, and the callfault build serves the API as
+`ghost-wispr-callfault.service` for up to 2 hours: the release's stop line, the fault run, and the
+hour to the release's first line after it leave more than 65 minutes with no `AUTH-COUNT` line. The
+report cannot count that day, so the 7 days in which it names no caller start again after each
+callfault run. Plan live checks that run the callfault build before the 7 days start, or after
+`enforce` is true.
+
 Each caller the report names either switches to an ID token, or gets a row by a pull request to
 `deploy/pi/files/ghost-wispr.yaml`; the 7 days then start again for it. An agent on a `tag:devbox`
 VM gets its token from the VM's metadata server:
@@ -703,6 +711,10 @@ ways:
   knows `skew_no_drift`: the Pi plays the call 300 ppm slower than the bridge sends it, with the drift
   control off, so the call's jitter buffer fills to its 300 ms bound within the hour. That is the
   control of the live check of the drift control (`c-rate-drift`).
+
+It shares the release's data directory. A call it keeps in `call-state.json` names the callfault
+build, and the release does not take it up when it starts again: a fault run that ends in a test
+call holds neither the release's microphone nor the nightly update. The same holds the other way.
 
 Run it from a tailnet member device, in a Ghost Wispr checkout. With no `--fault`, the build runs with
 no fault.

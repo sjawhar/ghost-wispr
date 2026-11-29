@@ -3,13 +3,16 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -220,7 +223,7 @@ func TestALostLinkHoldsTheGate(t *testing.T) {
 		r.waitLink(call.LinkUp)
 		b.drop()
 		r.waitLink(call.LinkDown)
-		time.Sleep(50 * time.Millisecond) // a hold would follow the link's end at once
+		r.link.state.waitKept() // the gate's part of the link's end is carried out
 		if r.gate.isClosed() || r.gate.isLinkHeld() {
 			t.Errorf("a lost link outside a call closed the gate (%t) or held it (%t)", r.gate.isClosed(), r.gate.isLinkHeld())
 		}
@@ -339,8 +342,8 @@ func TestACallWhoseBridgeNeverComesBackEndsAfterItsLeave(t *testing.T) {
 		b := r.liveCall()
 		b.drop()
 		r.waitHeld()
-		r.clock.Advance(2 * time.Minute) // the bridge posts the lost notice and leaves now
-		time.Sleep(50 * time.Millisecond)
+		r.clock.Advance(2 * time.Minute) // the bridge posts the lost notice and leaves now; an end rule due by now has run
+		r.link.state.waitKept()
 		if s := r.link.State(); s.State != call.CallLive || !r.gate.isLinkHeld() {
 			t.Fatalf("at the bridge's leave the call is %+v and the gate held %t; want it live and held until the leave is done", s, r.gate.isLinkHeld())
 		}
@@ -369,7 +372,7 @@ func TestACallWhoseBridgeNeverComesBackEndsAfterItsLeave(t *testing.T) {
 			b2.frame(call.StreamCallMix, 0, seq, mixPCM(0))
 			r.waitFor("the frame in the call input", func() bool { return len(in.frames()) == int(seq) })
 		}
-		time.Sleep(50 * time.Millisecond)
+		r.link.state.waitKept()
 		if s := r.link.State(); s.State != call.CallLive || s.Link != call.LinkUp || r.gate.isLinkHeld() {
 			t.Errorf("a call whose bridge came back = %+v, held %t; want it live with the link up", s, r.gate.isLinkHeld())
 		}
@@ -647,8 +650,7 @@ func TestTheLinkLogWritesAnAccountAsTheAuthLogDoes(t *testing.T) {
 	r.waitFor("the hold released at the pong", func() bool { return !r.gate.isLinkHeld() })
 	b.drop()
 	r.waitHeld()
-	tb, _ := r.dial(linkTestAccount)
-	tb.hello([]int{1}, "")
+	tb := r.dialConn(linkTestAccount)
 	if ce := tb.closed(); ce == nil || ce.Code != websocket.CloseTryAgainLater {
 		t.Fatalf("control: the test pool's link in the odd bridge's call ended with %v, want 1013", ce)
 	}
@@ -710,4 +712,82 @@ func TestTheLinksEndLineNamesItsReadErrorByClass(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ended reads until b's link ends, past any ping the Pi sends meanwhile, and
+// fails the test unless it ends within testWait.
+func (b *linkBridge) ended() {
+	b.t.Helper()
+	_ = b.conn.SetReadDeadline(time.Now().Add(testWait))
+	for {
+		if _, _, err := b.conn.ReadMessage(); err != nil {
+			var ne interface{ Timeout() bool }
+			if errors.As(err, &ne) && ne.Timeout() {
+				b.t.Fatalf("the link did not end within %v", testWait)
+			}
+			return
+		}
+	}
+}
+
+// TestASecondConnectionOfOneAccountTakesCallOnlyFromASilentLink fails if a
+// dial of the account that holds /call takes it while the Pi still hears
+// that account's link: two instances of one pool would then end each
+// other's link once a second. It fails too if the dial does not take /call
+// once the Pi has heard nothing on the holder's link for 250 ms, the link's
+// silence bound in a call, as from a bridge that dials again after a loss
+// only it saw.
+func TestASecondConnectionOfOneAccountTakesCallOnlyFromASilentLink(t *testing.T) {
+	r := newLinkRig(t)
+	b := r.linkUp(linkCallAccount, []int{1}, "")
+	r.waitLink(call.LinkUp)
+	if conn, resp, err := r.dialRaw(linkCallAccount); err == nil {
+		_ = conn.Close()
+		t.Fatal("a second connection of the holder's account took /call while the Pi heard the holder's link")
+	} else if resp == nil || resp.StatusCode != http.StatusConflict {
+		t.Fatalf("a second connection of the holder's account while the Pi heard the holder's link: %v, want 409", err)
+	}
+	// The holder's link still carries frames.
+	b.frame(call.StreamParticipant, 0, 1, make([]int16, call.FrameSamples(call.StreamParticipant)))
+	select {
+	case <-r.link.Frames():
+	case <-time.After(testWait):
+		t.Fatal("the holder's link carried no frame after the refused dial")
+	}
+	r.clock.Advance(liveLinkSilence) // nothing heard on the holder's link since
+	r.dial(linkCallAccount)
+	b.ended()
+}
+
+// TestAGateHoldNeverWaitsForTheDisk fails if a lost link in a call holds the
+// gate only once a save of call-state.json, which syncs the disk, is done:
+// an SD card under the recorder's own writes can take hundreds of
+// milliseconds to sync, and the office would record meanwhile while a chat
+// pause cannot reach the gate. The save here waits in its sync until the
+// test ends.
+func TestAGateHoldNeverWaitsForTheDisk(t *testing.T) {
+	block := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	var armed atomic.Bool
+	slowSync := func(f *os.File) error {
+		if armed.Load() && strings.HasPrefix(filepath.Base(f.Name()), "."+callStateFile+"-") {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-block
+		}
+		return f.Sync()
+	}
+	r := newLinkRigWith(t, linkRigOptions{sync: slowSync})
+	t.Cleanup(func() { close(block) }) // before the rig's own cleanup, which waits for the save
+	armed.Store(true)
+	b := r.linkUp(linkCallAccount, []int{1}, "admitted") // the call starts: its save waits in its sync
+	select {
+	case <-entered:
+	case <-time.After(testWait):
+		t.Fatal("UNKNOWN: the call's save never reached its sync")
+	}
+	b.drop()
+	r.waitHeld()
 }
