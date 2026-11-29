@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 
+	"github.com/sjawhar/ghost-wispr/internal/call"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 )
 
@@ -166,13 +167,91 @@ var envoyPayloadSchema = map[string]any{
 	},
 }
 
+// apiSecurity is the security of each route but /call (README "Who may use
+// the API"): an agent or a service presents a Google ID token for public_url
+// (bearerAuth) of an account the table names; a unit that sets
+// GHOST_WISPR_AUTH_TOKEN also takes Basic auth (basicAuth), before the table.
+// The unit itself and a member's own device, through Tailscale Serve, need
+// neither: the table names them by where the request comes from.
+var apiSecurity = []map[string][]string{{"bearerAuth": {}}, {"basicAuth": {}}}
+
+// callStatusSchema is GET /api/status's call object, as call.Status gives it
+// (C5).
+var callStatusSchema = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"state": map[string]any{
+			"type":        "string",
+			"enum":        []string{call.CallNone, call.CallChecking, call.CallLive},
+			"description": "none; checking from a bot's join until its chat check; live after it, also while paused. Kept with event across restarts, so a restart in a call holds the gate as for a lost link until the bridge links again, or the call ends 2 minutes 15 seconds later.",
+		},
+		"event": map[string]any{"type": "string", "description": "The call's event id; empty with no call"},
+		"link": map[string]any{
+			"type":        "string",
+			"enum":        []string{call.LinkUp, call.LinkDown, call.LinkVersionMismatch},
+			"description": "up from the bridge's hello with a link version both sides accept; down; version_mismatch after the call pool's bridge named no link version this unit accepts",
+		},
+		"hears_room": map[string]any{"type": "boolean", "description": "Whether the call hears the office"},
+		"build":      map[string]any{"type": "string", "enum": []string{call.BuildRelease, call.BuildCallfault}, "description": "This unit's build"},
+		"link_versions": map[string]any{
+			"type": "array", "items": map[string]any{"type": "integer"},
+			"description": "The list the call pool's bridge named at its last link, kept across restarts; absent until that bridge has linked once",
+		},
+		"pi_link_versions": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "The list this unit accepts"},
+		"rate_fault": map[string]any{
+			"type":        []string{"object", "null"},
+			"description": "null, or the bridge's last report that the call's audio was off its rate, until the next call starts",
+			"properties": map[string]any{
+				"samples_per_second": map[string]any{"type": "integer"},
+				"at":                 map[string]any{"type": "string", "format": "date-time", "description": "When the report came, on this unit's clock"},
+			},
+		},
+		"stats": map[string]any{
+			"type":        "object",
+			"description": "The call's readings for the live checks, from its start until the next call's",
+			"properties": map[string]any{
+				"delay_ms": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"call_to_office": map[string]any{
+							"type":        []string{"object", "null"},
+							"description": "The p50, p99 and p999 of the call mix's one-way delay change, in ms: each frame's receive time less its sender's clock, less the call's smallest, from 1 ms buckets 2 seconds either side of the first frame's; null before a frame",
+							"properties": map[string]any{
+								"p50":  map[string]any{"type": "integer"},
+								"p99":  map[string]any{"type": "integer"},
+								"p999": map[string]any{"type": "integer"},
+							},
+						},
+					},
+				},
+				"delay_out_of_range": map[string]any{"type": "integer", "description": "The frames outside delay_ms's buckets"},
+				"ping_rtt_ms": map[string]any{
+					"type":        []string{"object", "null"},
+					"description": "The p50, p999 and longest of the pings' round trips, in ms; null before one",
+					"properties": map[string]any{
+						"p50":  map[string]any{"type": "integer"},
+						"p999": map[string]any{"type": "integer"},
+						"max":  map[string]any{"type": "integer"},
+					},
+				},
+				"late_frames": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"call_input": map[string]any{"type": "integer", "description": "Call mix frames that came after their time had played"}},
+				},
+				"link_down_count":   map[string]any{"type": "integer", "description": "The link's downs in the call, the one a restart in it makes included"},
+				"link_down_gaps_ms": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Each ended link-down's length, in order"},
+			},
+		},
+	},
+}
+
 // OpenAPISpec returns the OpenAPI 3.1.0 specification for the Ghost Wispr API.
 func OpenAPISpec() map[string]any {
 	return map[string]any{
 		"openapi": "3.1.0",
 		"info": map[string]any{
 			"title":       "Ghost Wispr API",
-			"description": "REST API for Ghost Wispr meeting transcription and summarization. Every POST, PATCH, PUT and DELETE, and the /ws WebSocket handshake, whose Origin header names another site (or null) gets 403: only the host the request came to and the unit's public_url are accepted. A request with no Origin header, such as curl's, is accepted.",
+			"description": "REST API for Ghost Wispr meeting transcription and summarization. One authorization admits each request before any route runs (README \"Who may use the API\"): every route but /call admits the unit itself and a member's own device through Tailscale Serve, with no credential, and an agent or a service by a Google ID token for public_url of an account the table names (bearerAuth); /call admits only the call pools' accounts, also by that token. A unit that sets GHOST_WISPR_AUTH_TOKEN also takes Basic auth (basicAuth), before the table. Every POST, PATCH, PUT and DELETE, and the /ws and /call WebSocket handshakes, whose Origin header names another site (or null) gets 403: only the host the request came to and the unit's public_url are accepted. A request with no Origin header, such as curl's, is accepted.",
 			"version":     "1.0.0",
 		},
 		"servers": []map[string]any{
@@ -217,7 +296,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Get version info",
 					"description": "Returns build version, commit hash, and build time",
 					"tags":        []string{"system"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"200": map[string]any{
 							"description": "Version information",
@@ -244,7 +323,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Full-text search",
 					"description": "Search across all sessions with optional date and preset filters",
 					"tags":        []string{"search"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "q",
@@ -296,7 +375,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Semantic search",
 					"description": "Search across sessions using semantic similarity (embedding-based). The response model is the model reported by the embedding provider for that query.",
 					"tags":        []string{"search"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "q",
@@ -344,7 +423,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Poll for events",
 					"description": "Get events with cursor-based pagination and optional type filtering",
 					"tags":        []string{"events"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "cursor",
@@ -381,7 +460,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Start a new session",
 					"description": "Begin recording a new meeting session",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"requestBody": map[string]any{
 						"content": map[string]any{
 							"application/json": map[string]any{
@@ -409,7 +488,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Stop current session",
 					"description": "Stop the currently active session",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"200": map[string]any{
 							"description": "Session stopped",
@@ -422,7 +501,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Stop specific session",
 					"description": "Stop a specific session by ID",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -446,7 +525,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "List sessions",
 					"description": "Get sessions for a specific date",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "date",
@@ -475,7 +554,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Aggregate sessions",
 					"description": "Get aggregated session statistics grouped by date or preset",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "group_by",
@@ -518,7 +597,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Get session details",
 					"description": "Retrieve full details and segments for a specific session",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -538,7 +617,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Update session",
 					"description": "Update session title",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -570,7 +649,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Delete session",
 					"description": "Delete a session, the sessions merged into it, every stored event that names one of them (so /api/events no longer serves their transcript, summary, or refinement, summary and sync statuses), every GET /api/status warning that names one of them, their words in the search index, and their audio files. Every connected web client is sent a session_deleted websocket event with their ids only. The deleted rows and events are then erased from the database's write-ahead log and the pre-migration backup.",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -597,7 +676,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Merge sessions",
 					"description": "Merge multiple sessions into one",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"requestBody": map[string]any{
 						"content": map[string]any{
 							"application/json": map[string]any{
@@ -631,7 +710,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Get session audio",
 					"description": "Download audio file for a session",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -659,7 +738,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Get session segments",
 					"description": "Get transcript segments for a session with optional speaker filter",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -688,7 +767,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Delete one session segment",
 					"description": "Permanently remove one ended session segment, by the action mode names. mode=text (\"Delete text\") removes the segment's words from the transcript, the refined transcript, the summary (made again), search, embeddings and stored events, on the session and every session merged into it, and records where the words are in the recording, which it leaves unchanged, so a later refinement leaves them out; the Drive transcript and summary are updated in place by the next sync, so their links stay and their version history keeps the old text. mode=text_and_audio (\"Delete text and audio\") also cuts the segment out of the recording and replaces the session's transcript, summary and recording files in Drive, deleting the old files with their version history, so their links change. The cut reaches 0.45 s past the segment's words on each side, into the neighbouring speech, and a batch transcription of the cut recording must hear none of the segment's words within 0.5 s of the cut beyond the neighbouring words there; a check must also hear the cut, or it is tried once more: it must hold words, and a word within 0.5 s of the cut when the cut leaves neighbouring words there. A cut with a word heard, or that no check could hear, is widened to 0.6 s, then 0.8 s, and the deletion refused, changing nothing, when the widest cut is too. The check, and a later \"Delete text\", use the batch model that timed the segment's words, which a merged session's recordings can each have their own of. Either refusal puts a status warning naming the session and the segment's time, never its words, kept in the database across restarts and merges until the segment's words are gone (by \"Delete text\", a later cut, or the session's deletion); a later cut of a touching neighbour trims the refused span rather than dropping it. Either mode refuses, changing nothing, a segment whose words cannot be found in the recording.",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -732,7 +811,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Get context window",
 					"description": "Get transcript segments around a specific query match",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -768,7 +847,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "List the questions to agents",
 					"description": "The questions the meeting voice sent the agents that hold issues, in this session and in the sessions merged into it, oldest first: the issue, the agent it went to, where each question stands, when it was asked and when its answer was spoken, and the agent's answer as written. The written answer is the agent's own text and can quote the asker. The unit keeps it with the session, and only deleting the session erases it.",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -812,7 +891,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "List the agents that joined the meeting",
 					"description": "The agents that joined this recording session's meeting and have not left, in the order they joined. An agent joins, asks for the floor and leaves with Envoy messages to the unit's own Envoy session; it leaves when it says so, when the session ends, or when Envoy lists it as not live for 10 minutes. The list lives only while the session records: an ended session lists none.",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -852,7 +931,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "The message that tells an agent to join the meeting",
 					"description": "The message a person sends an agent through Dispatch (the Agents page, or dispatch send-to-agent) to have it join the meeting the unit records: the unit's Envoy session id and the whole floor protocol, so an agent with an older copy of the Ghost Wispr skill can follow it. It changes nothing.",
 					"tags":        []string{"voice"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "issue",
@@ -886,7 +965,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Resummarize session",
 					"description": "Generate a new summary for a session with optional preset. The session keeps its title and current summary until the new one is stored; if making it fails, it keeps them, and summary_status becomes failed with summary_error saying why (error_message keeps the last sync's error); a completed summary clears summary_error",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -920,7 +999,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Retry summary generation",
 					"description": "Retry generating summary for a session",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -942,7 +1021,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Retry sync",
 					"description": "Start syncing the session to Google Drive again, in the background: a session waiting for its retry, or whose retries ran out (failed), or whose Drive folder was deleted (REMOTE_DELETED) once Drive shows the folder restored. A session synced before keeps its Drive folder.",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -973,7 +1052,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Retry refinement",
 					"description": "Retry refining session summary",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "id",
@@ -1000,7 +1079,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Get available dates",
 					"description": "List all dates with recorded sessions",
 					"tags":        []string{"sessions"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"200": map[string]any{
 							"description": "List of dates",
@@ -1015,7 +1094,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Pause recording",
 					"description": "Stop microphone capture: no audio reaches the recording or Deepgram, the active session ends, and no session starts until resume. A recording unit goes to listening while the paused listener can run (voice.paused_listener on, in a build that has it, with the Jabra's mute button attached): the light goes off and only the listener holds the microphone, for the start phrase alone. Otherwise, and always without the listener, it goes to closed: the microphone closes. A paused unit stays as it is.",
 					"tags":        []string{"control"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"204": map[string]any{
 							"description": "Paused",
@@ -1031,7 +1110,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Resume recording",
 					"description": "Resume a persisted pause. A configured, present recording light confirms red before the request returns, then confirms it again before the gate opens. A later failure keeps capture paused and sends status_changed to clients. Audio flows once the paused session has ended and the microphone restarts.",
 					"tags":        []string{"control"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"204": map[string]any{
 							"description": "Resume request accepted; clients receive status_changed if a later gate-open check refuses capture",
@@ -1047,7 +1126,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Close the microphone",
 					"description": "Move the unit to closed from every state, as the Jabra's mute button does: no audio reaches the recording or Deepgram, the active session ends, the paused listener stops, the microphone closes, and the Jabra's ring shows Muted. Only a resume opens it again.",
 					"tags":        []string{"control"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"204": map[string]any{
 							"description": "Closed",
@@ -1066,7 +1145,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "End current session",
 					"description": "End the currently active session",
 					"tags":        []string{"control"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"204": map[string]any{
 							"description": "Session ended",
@@ -1079,13 +1158,38 @@ func OpenAPISpec() map[string]any {
 			"/api/status": map[string]any{
 				"get": map[string]any{
 					"summary":     "Get system status",
-					"description": "Get current system status: paused (the pause switch, on in both listening and closed), capturing (the microphone is capturing and audio is flowing), capture_state (paused while the microphone is closed, listening while the switch is off and only the paused listener holds the microphone, for the start phrase alone, with the light off, light_unavailable while the switch is on but the recording light is missing or does not read back red, so nothing is captured until it does, link_lost while the switch is on but a call's link to the call bridge is lost, so nothing is captured until the bridge links again or the call ends 2 minutes 15 seconds after the loss, resuming from a resume until the microphone has started, or the start failed, for at most 30 seconds, or for as long as the microphone waits for speech on the Jabra to end before it opens, stalled, mic_unavailable, no_audio once no audio has reached the recording for 2 seconds: the microphone is closed, and the recording light off, until it opens again, or capturing), kept_raw_recordings and kept_raw_bytes (every raw recording the app keeps in the audio directory: those of sessions that ended without a recording, which it tries again to save after every Drive sync sweep, those beside a saved recording, which it erases once Drive has it, and those it neither saves nor erases; a warning that tells these apart once they take more than a tenth of the audio budget, or as soon as there is one when the budget is 0, no limit), kept_raw_by_hand (the sessions of the raw recordings the app neither saves nor erases, which wait for a person to recover or delete them), gc_hold (null, or the last GC pass held back because it could not check that Drive still has the sessions: reason, since, disk_used_bytes and disk_total_bytes of the audio directory's filesystem; with a warning), unverified_sessions (sessions synced by an earlier version that GC keeps until a sync re-checks their documents on Drive; with a warning while there are any), unit_only_sessions (sessions marked REMOTE_DELETED whose audio is still on this unit: their Drive folder is gone or unreadable, so the unit holds the only copy; with a warning while there are any, until a retry syncs them), notices (what the web UI shows apart from warnings, about a state the configuration chose: while it names an Envoy hub (envoy_hub_url) with envoy_enabled false, one notice says no session event goes to the hub and each completed summary waits until Envoy is on again, and, with no concierge.envoy_url, that the voice cannot ask an issue's agent; empty otherwise), the active session, and call: state (none, checking from a bot's join until its chat check, live after it), event (the call's event id), link (up, down, or version_mismatch after the call pool's bridge named no link version this unit accepts), hears_room, build (release or callfault), link_versions (the list the call pool's bridge named at its last link, kept across restarts; absent until that bridge has linked once), pi_link_versions (the list this unit accepts), rate_fault (null, or the bridge's last report that the call's audio was off its rate, samples_per_second and at, until the next call starts) and stats (the call's readings for the live checks, from its start until the next call's: delay_ms.call_to_office with the p50, p99 and p999 of the call mix's one-way delay change, each frame's receive time less its sender's clock, less the call's smallest, from 1 ms buckets 2 seconds either side of the first frame's, null before a frame; delay_out_of_range, the frames outside those buckets; ping_rtt_ms with the p50, p999 and max of the pings' round trips, null before one; late_frames.call_input; link_down_count; and link_down_gaps_ms, each ended link-down's length, in order)",
+					"description": "Get current system status: paused (the pause switch, on in both listening and closed), capturing (the microphone is capturing and audio is flowing), capture_state (paused while the microphone is closed, listening while the switch is off and only the paused listener holds the microphone, for the start phrase alone, with the light off, light_unavailable while the switch is on but the recording light is missing or does not read back red, so nothing is captured until it does, link_lost while the switch is on but a call's link to the call bridge is lost, also from a start in the middle of a call, so nothing is captured until the bridge links again or the call ends 2 minutes 15 seconds after the loss, resuming from a resume until the microphone has started, or the start failed, for at most 30 seconds, or for as long as the microphone waits for speech on the Jabra to end before it opens, stalled, mic_unavailable, no_audio once no audio has reached the recording for 2 seconds: the microphone is closed, and the recording light off, until it opens again, or capturing), kept_raw_recordings and kept_raw_bytes (every raw recording the app keeps in the audio directory: those of sessions that ended without a recording, which it tries again to save after every Drive sync sweep, those beside a saved recording, which it erases once Drive has it, and those it neither saves nor erases; a warning that tells these apart once they take more than a tenth of the audio budget, or as soon as there is one when the budget is 0, no limit), kept_raw_by_hand (the sessions of the raw recordings the app neither saves nor erases, which wait for a person to recover or delete them), gc_hold (null, or the last GC pass held back because it could not check that Drive still has the sessions: reason, since, disk_used_bytes and disk_total_bytes of the audio directory's filesystem; with a warning), unverified_sessions (sessions synced by an earlier version that GC keeps until a sync re-checks their documents on Drive; with a warning while there are any), unit_only_sessions (sessions marked REMOTE_DELETED whose audio is still on this unit: their Drive folder is gone or unreadable, so the unit holds the only copy; with a warning while there are any, until a retry syncs them), notices (what the web UI shows apart from warnings, about a state the configuration chose: while it names an Envoy hub (envoy_hub_url) with envoy_enabled false, one notice says no session event goes to the hub and each completed summary waits until Envoy is on again, and, with no concierge.envoy_url, that the voice cannot ask an issue's agent; empty otherwise), the active session, and call: the call and the call bridge's link, as the 200 answer's schema gives them",
 					"tags":        []string{"system"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"200": map[string]any{
 							"description": "System status",
+							"content": map[string]any{
+								"application/json": map[string]any{
+									"schema": map[string]any{
+										"type":       "object",
+										"properties": map[string]any{"call": callStatusSchema},
+									},
+								},
+							},
 						},
+					},
+				},
+			},
+
+			// The call bridge's link
+			"/call": map[string]any{
+				"get": map[string]any{
+					"summary":     "The call bridge's link",
+					"description": "A WebSocket for the call bridge alone (the link of README \"WS /call\"): the authorization admits only the accounts whose rows name /call, by a Google ID token for public_url, and refuses every other caller from the start, also while auth.enforce is false. One bridge at a time: the account the table gives call_preference takes /call from another holder, whose link closes; a bridge that dials again takes /call from its own earlier connection; any other second client gets 409. The unit sends its hello first.",
+					"tags":        []string{"call"},
+					"security":    []map[string][]string{{"bearerAuth": {}}},
+					"responses": map[string]any{
+						"101": map[string]any{"description": "The link is open"},
+						"401": map[string]any{"description": "No token, or a token that fails a test"},
+						"403": map[string]any{"description": "A principal the table does not admit to /call, or a handshake whose Origin names another site"},
+						"409": map[string]any{"description": "Another call bridge holds /call"},
+						"503": map[string]any{"description": "This unit runs no call link"},
 					},
 				},
 			},
@@ -1096,7 +1200,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Get available presets",
 					"description": "List all available summary presets",
 					"tags":        []string{"config"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"200": map[string]any{
 							"description": "Available presets",
@@ -1111,7 +1215,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Get configuration",
 					"description": "Get current application configuration",
 					"tags":        []string{"config"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"200": map[string]any{
 							"description": "Configuration",
@@ -1125,7 +1229,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Update configuration",
 					"description": "Update application configuration (JSON merge patch)",
 					"tags":        []string{"config"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"requestBody": map[string]any{
 						"content": map[string]any{
 							"application/json": map[string]any{"schema": configSchema},
@@ -1152,7 +1256,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Check the model providers",
 					"description": "Each provider the configuration names: how the unit signs in to it and whether that worked, and the roles in use that call it. A check signs in (a key is set, a Google token is minted, an OpenAI token is exchanged) and, where the API has a cheap read the credential must pass, makes it. Checks are kept for 5 minutes; refresh=1 checks every provider now. No key or token is served.",
 					"tags":        []string{"config"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "refresh",
@@ -1209,7 +1313,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Speak text through the speaker",
 					"description": "Speaks text with the text-to-speech role (tts.model), in voice or tts.voice. It waits in its queue while a voice exchange holds the speaker, and answers once the speech is synthesized, with the model and voice that spoke in the X-Ghost-Wispr-TTS-Model and X-Ghost-Wispr-TTS-Voice headers.",
 					"tags":        []string{"tts"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"requestBody": map[string]any{
 						"required": true,
 						"content": map[string]any{
@@ -1245,7 +1349,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Test preset",
 					"description": "Test a summary preset on a specific session",
 					"tags":        []string{"config"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "name",
@@ -1280,7 +1384,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Generate preset",
 					"description": "Generate a new summary preset from description",
 					"tags":        []string{"config"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"requestBody": map[string]any{
 						"content": map[string]any{
 							"application/json": map[string]any{
@@ -1306,7 +1410,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Refine preset",
 					"description": "Refine an existing preset based on feedback",
 					"tags":        []string{"config"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"requestBody": map[string]any{
 						"content": map[string]any{
 							"application/json": map[string]any{
@@ -1335,7 +1439,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Restore from Google Drive",
 					"description": "Restore sessions from Google Drive backup",
 					"tags":        []string{"backup"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"200": map[string]any{
 							"description": "Restore result",
@@ -1350,7 +1454,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Get logs",
 					"description": "Retrieve application logs",
 					"tags":        []string{"system"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"parameters": []map[string]any{
 						{
 							"name":        "level",
@@ -1388,7 +1492,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Diagnose microphone",
 					"description": "Run microphone diagnostics",
 					"tags":        []string{"diagnostic"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"200": map[string]any{
 							"description": "Diagnostic report",
@@ -1403,7 +1507,7 @@ func OpenAPISpec() map[string]any {
 					"summary":     "Inject Deepgram disconnect fault",
 					"description": "Trigger a Deepgram disconnection (test mode only)",
 					"tags":        []string{"test"},
-					"security":    []map[string][]string{{"basicAuth": {}}},
+					"security":    apiSecurity,
 					"responses": map[string]any{
 						"200": map[string]any{
 							"description": "Fault injected",
@@ -1462,16 +1566,20 @@ func OpenAPISpec() map[string]any {
 		},
 		"components": map[string]any{
 			"securitySchemes": map[string]any{
+				"bearerAuth": map[string]any{
+					"type":         "http",
+					"scheme":       "bearer",
+					"bearerFormat": "JWT",
+					"description":  "A Google ID token whose audience is the unit's public_url, signed RS256 by Google, unexpired, with a verified email that names an account the authorization table (auth.rows) admits to the route. A token that fails a test gets 401, and never falls back to another identity.",
+				},
 				"basicAuth": map[string]any{
 					"type":        "http",
 					"scheme":      "basic",
-					"description": "HTTP Basic Authentication with username 'ghost-wispr' and token from GHOST_WISPR_AUTH_TOKEN environment variable",
+					"description": "HTTP Basic Authentication with username 'ghost-wispr' and token from GHOST_WISPR_AUTH_TOKEN environment variable, only on a unit that sets it; it applies before the authorization table, and the office Pi sets none",
 				},
 			},
 		},
-		"security": []map[string][]string{
-			{"basicAuth": {}},
-		},
+		"security": apiSecurity,
 	}
 }
 
