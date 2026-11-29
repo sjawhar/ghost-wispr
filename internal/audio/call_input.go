@@ -143,11 +143,12 @@ func (c *CallInput) Close() {
 
 // mix adds the call's next frame to sum, at rate: len(sum) samples, 10 ms of
 // the stream. It takes the input samples the resampler needs from the jitter
-// buffer, gives the drift control the buffer's mean depth over the frame,
-// and moves its gain over the frame from where it was to 10 dB down while
-// down, else to full. It keeps its part in history and the level of what it
-// played. It allocates only when the stream's rate or frame changes. The
-// caller holds the Output's mu.
+// buffer, resamples them, and then gives the drift control the buffer's mean
+// depth over the frame: a new correction applies from the next frame, so the
+// resampler takes exactly what was read. It moves its gain over the frame
+// from where it was to 10 dB down while down, else to full. It keeps its part
+// in history and the level of what it played. It allocates only when the
+// stream's rate or frame changes. The caller holds the Output's mu.
 func (c *CallInput) mix(sum []float32, rate, hist int, down bool, now time.Time) {
 	n := len(sum)
 	if c.rs == nil || c.rs.To() != rate {
@@ -165,30 +166,31 @@ func (c *CallInput) mix(sum []float32, rate, hist int, down bool, now time.Time)
 	c.jitter.Read(c.in[:need])
 	after, playing := c.jitter.Depth(), c.jitter.Playing()
 	c.jmu.Unlock()
+	c.rs.Process(c.contrib, c.in[:need])
 	switch {
 	case !playing:
-		// Waiting for the target depth: the depth says nothing of the
-		// clocks.
+		// Waiting to start: the depth says nothing of the clocks.
 		c.drift.Hold()
 	case c.drift.Observe((before+after)/2, outputFrame):
 		c.rs.SetCorrection(c.drift.Correction())
 	}
-	c.rs.Process(c.contrib, c.in[:need])
 	from, to := c.gain, float32(1)
 	if down {
 		to = callDuckGain
 	}
 	c.gain = to
-	for i := range c.contrib {
-		v := c.contrib[i] * (from + (to-from)*float32(i+1)/float32(n))
-		c.contrib[i] = v
+	contrib, history, pos, sumSq := c.contrib, c.history, c.histPos, c.sumSq
+	for i, s := range contrib {
+		v := s * (from + (to-from)*float32(i+1)/float32(n))
+		contrib[i] = v
 		sum[i] += v
-		c.sumSq += float64(v) * float64(v)
-		c.history[c.histPos] = v
-		if c.histPos++; c.histPos == hist {
-			c.histPos = 0
+		sumSq += float64(v) * float64(v)
+		history[pos] = v
+		if pos++; pos == hist {
+			pos = 0
 		}
 	}
+	c.histPos, c.sumSq = pos, sumSq
 	// A 20 ms frame is two of the mixer's: once both are in, it counts as
 	// audible if its RMS is over callAudible.
 	if !c.levelHalf {

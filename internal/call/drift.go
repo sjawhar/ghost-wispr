@@ -1,6 +1,7 @@
 package call
 
 import (
+	"fmt"
 	"math"
 	"time"
 )
@@ -172,7 +173,8 @@ func (r *Resampler) SetCorrection(c float64) {
 func (r *Resampler) Correction() float64 { return r.correction }
 
 // Need is how many input samples Process takes to make n output samples, at
-// the correction set.
+// the correction set. A correction set between Need and Process would change
+// that count, so set it before Need.
 func (r *Resampler) Need(n int) int {
 	return int((r.frac + uint64(n)*r.step) >> 32)
 }
@@ -183,22 +185,23 @@ func (r *Resampler) MaxNeed(n int) int {
 	return int(math.Ceil(float64(n)*float64(r.from)/float64(r.to)*(1+MaxCorrection))) + 1
 }
 
-// Process fills out with output samples, taking the input samples it needs,
-// Need(len(out)), from in in order, and returns how many it took. A short in
-// is padded with silence, and what lies past Need is left.
-func (r *Resampler) Process(out []float32, in []int16) (took int) {
+// Process fills out with output samples, taking the input samples in, which
+// must be exactly Need(len(out)): any other count would drop or repeat input,
+// and Process panics on it, as on an index out of range.
+func (r *Resampler) Process(out []float32, in []int16) {
+	if need := r.Need(len(out)); len(in) != need {
+		panic(fmt.Sprintf("call: Resampler.Process given %d input samples for %d output samples, which need %d", len(in), len(out), need))
+	}
 	// The state lives in locals for the loop, written back after it.
 	frac, step, pos, taps := r.frac, r.step, r.pos, r.taps
 	coefs, window := r.coefs, r.window
+	took := 0
 	for i := range out {
 		phase := int(frac >> phaseShift)
 		out[i] = dot(coefs[phase*taps:(phase+1)*taps], window[pos:pos+taps])
 		frac += step
 		for ; frac >= 1<<32; frac -= 1 << 32 {
-			var s float32
-			if took < len(in) {
-				s = float32(in[took])
-			}
+			s := float32(in[took])
 			took++
 			window[pos], window[pos+taps] = s, s
 			if pos++; pos == taps {
@@ -207,7 +210,6 @@ func (r *Resampler) Process(out []float32, in []int16) (took int) {
 		}
 	}
 	r.frac, r.pos = frac, pos
-	return took
 }
 
 // dot is the filter's output: the sum of each coefficient times its input

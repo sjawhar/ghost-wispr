@@ -69,9 +69,13 @@ func TestDriftControlCorrectsOnceASecond(t *testing.T) {
 	}
 }
 
+// specBound is the spec's bound on the drift control's correction, 500 ppm,
+// written out so that a wider MaxCorrection fails the tests that hold it.
+const specBound = 500e-6
+
 // TestDriftControlIsBoundedTo500ppm fails if the correction ever leaves
-// ±MaxCorrection, or stays at its bound once the error turns: a bound that
-// let the integral wind up would hold the wrong correction for minutes.
+// ±500 ppm, or stays at its bound once the error turns: a bound that let the
+// integral wind up would hold the wrong correction for minutes.
 func TestDriftControlIsBoundedTo500ppm(t *testing.T) {
 	for _, sign := range []float64{1, -1} {
 		t.Run(fmt.Sprintf("sign %g", sign), func(t *testing.T) {
@@ -79,12 +83,12 @@ func TestDriftControlIsBoundedTo500ppm(t *testing.T) {
 			off := time.Duration(sign * float64(200*time.Millisecond))
 			for range 1000 * 100 { // 1000 s at the bound
 				d.Observe(80*time.Millisecond+off, 10*time.Millisecond)
-				if c := d.Correction(); math.Abs(c) > MaxCorrection {
-					t.Fatalf("correction %g, beyond ±%g", c, MaxCorrection)
+				if c := d.Correction(); math.Abs(c) > specBound {
+					t.Fatalf("correction %g, beyond ±%g", c, specBound)
 				}
 			}
-			if c := d.Correction(); c != sign*MaxCorrection {
-				t.Fatalf("after 1000 s %v off the target the correction is %g, want %g", off, c, sign*MaxCorrection)
+			if c := d.Correction(); c != sign*specBound {
+				t.Fatalf("after 1000 s %v off the target the correction is %g, want %g", off, c, sign*specBound)
 			}
 			for range 100 { // one second 5 ms off the other way
 				d.Observe(80*time.Millisecond-off/40, 10*time.Millisecond)
@@ -146,7 +150,7 @@ func TestDriftControlHoldDropsTheSecondUnderWay(t *testing.T) {
 	}
 	// Without the Hold the 99 observations a second off would have pushed
 	// the correction to the bound.
-	if d.Correction() >= MaxCorrection {
+	if d.Correction() >= specBound {
 		t.Fatalf("correction %g: the second under way before the Hold counted", d.Correction())
 	}
 }
@@ -229,8 +233,7 @@ func TestResamplerPlaysAToneCleanly(t *testing.T) {
 
 // TestResamplerTakesEveryInputSample fails if the resampler drops or repeats
 // an input sample: over an hour of 10 ms frames whose correction changes each
-// second, it must take exactly the input its ratio asks for, and Process must
-// take exactly what Need said.
+// second, it must take exactly the input its ratio asks for.
 func TestResamplerTakesEveryInputSample(t *testing.T) {
 	for _, tc := range []struct{ from, to int }{{24000, 48000}, {24000, 44100}, {16000, 16000}, {24000, 16000}} {
 		t.Run(fmt.Sprintf("%d to %d", tc.from, tc.to), func(t *testing.T) {
@@ -248,9 +251,7 @@ func TestResamplerTakesEveryInputSample(t *testing.T) {
 					if need > len(in) {
 						t.Fatalf("Need(%d) = %d over MaxNeed %d", frame, need, len(in))
 					}
-					if got := r.Process(out, in[:need]); got != need {
-						t.Fatalf("Process took %d input samples, Need said %d", got, need)
-					}
+					r.Process(out, in[:need])
 					took += int64(need)
 					want += float64(frame) * float64(tc.from) / float64(tc.to) * (1 + r.Correction())
 				}
@@ -262,12 +263,33 @@ func TestResamplerTakesEveryInputSample(t *testing.T) {
 	}
 }
 
+// TestResamplerRefusesAnInputOfAnotherLength fails if Process takes other
+// than the Need samples for its output, which would drop or repeat input, as
+// a caller that set the correction between Need and Process would give it.
+func TestResamplerRefusesAnInputOfAnotherLength(t *testing.T) {
+	r := NewResampler(24000, 48000)
+	out := make([]float32, 480)
+	in := make([]int16, r.MaxNeed(480))
+	need := r.Need(480)
+	for _, n := range []int{need - 1, need + 1} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("Process took %d input samples for 480 output samples, which need %d", n, need)
+				}
+			}()
+			r.Process(out, in[:n])
+		}()
+	}
+	r.Process(out, in[:need]) // the count it needs is taken
+}
+
 // TestResamplerKeepsItsCorrectionInBounds fails if SetCorrection takes a
-// correction past ±MaxCorrection, beyond what MaxNeed allows for.
+// correction past ±500 ppm, beyond what MaxNeed allows for.
 func TestResamplerKeepsItsCorrectionInBounds(t *testing.T) {
 	r := NewResampler(24000, 48000)
 	for _, tc := range []struct{ set, want float64 }{
-		{0.01, MaxCorrection}, {-0.01, -MaxCorrection}, {100e-6, 100e-6},
+		{0.01, specBound}, {-0.01, -specBound}, {100e-6, 100e-6},
 	} {
 		r.SetCorrection(tc.set)
 		if got := r.Correction(); got != tc.want {

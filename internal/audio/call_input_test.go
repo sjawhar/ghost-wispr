@@ -9,8 +9,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/sjawhar/ghost-wispr/internal/call"
 )
 
 // callMixFrame is one frame of the call mix: 20 ms at 24 kHz (C2 stream 1).
@@ -219,7 +217,7 @@ func TestCallInputCorrectsAtMost500ppm(t *testing.T) {
 	var dropped uint64
 	callSkewRun(s, skew, 4*time.Minute, func(at, _ time.Duration) {
 		c := s.c.rs.Correction()
-		if math.Abs(c) > call.MaxCorrection {
+		if math.Abs(c) > 500e-6 {
 			t.Fatalf("at %v the correction is %+.1f ppm, beyond ±500 ppm", at, c*1e6)
 		}
 		hi, lo = max(hi, c), min(lo, c)
@@ -232,11 +230,11 @@ func TestCallInputCorrectsAtMost500ppm(t *testing.T) {
 		took := read()
 		rate := float64(took-last)/(10*24000) - 1
 		last = took
-		if math.Abs(rate) > call.MaxCorrection+10e-6 {
+		if math.Abs(rate) > 510e-6 {
 			t.Fatalf("over the 10 s to %v the call input took the call mix at %+.0f ppm, beyond ±500 ppm", at, rate*1e6)
 		}
 	})
-	if hi != call.MaxCorrection || lo != -call.MaxCorrection {
+	if hi != 500e-6 || lo != -500e-6 {
 		t.Fatalf("the correction ran from %+.1f to %+.1f ppm; want it at each 500 ppm bound", lo*1e6, hi*1e6)
 	}
 	if st := s.c.Stats(); dropped == 0 || st.Underruns == 0 {
