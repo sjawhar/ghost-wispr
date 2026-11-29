@@ -65,8 +65,9 @@ func TestJitterBufferStartsAtTheTarget(t *testing.T) {
 			}
 			for k := range tc.framesToStart - 1 {
 				b.Push(uint32(k), level(int16(k+1), tc.frame))
+				held := b.Depth()
 				if got := frameLevels(t, b, tc.frame, 1); got[0] != 0 || b.Playing() {
-					t.Fatalf("with %v held, under the %v target and a frame, a read gave %d and playing is %t; want silence and waiting", b.Depth(), tc.target, got[0], b.Playing())
+					t.Fatalf("with %v held, under the %v target and a frame, a read gave %d and playing is %t; want silence and waiting", held, tc.target, got[0], b.Playing())
 				}
 			}
 			b.Push(uint32(tc.framesToStart-1), level(int16(tc.framesToStart), tc.frame))
