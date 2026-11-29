@@ -66,7 +66,13 @@ func applyRunSpec(ctx context.Context, s *settings, deps *bridgeDeps, env faultE
 
 	if spec.has(faultAlertLinesOnce) {
 		// c-alerts (4): one line for each of the "Webhook refused" and the
-		// "Pool change refused" alerts, in the test pool's run.
+		// "Pool change refused" alerts, in the test pool's run. "Once" is
+		// once for each bridge process: a restart of the container in the
+		// same run arms the refusal and writes the pool line again, so that
+		// run posts each alert twice. Attendee takes the refusal's 401 as a
+		// failed attempt and retries it (bots/tasks/deliver_webhook_task.py
+		// at v1.100.6: a non-2xx status raises, and Celery retries up to 3
+		// attempts), so the run loses no webhook.
 		deps.Receiver.refuseFirst()
 		deps.Log.Error("POOL-PATCH-FAILED count=0 status=403 permission=fault")
 	}
@@ -92,5 +98,6 @@ func applyRunSpec(ctx context.Context, s *settings, deps *bridgeDeps, env faultE
 
 // refuseFirst makes the receiver refuse the next webhook as if its signature
 // were wrong (alert_lines_once): one WEBHOOK-REFUSED reason=signature line
-// and a 401, after which Attendee's retry of that delivery is taken.
+// and a 401, after which Attendee's retry of that delivery is taken. It is
+// armed once for each bridge process, at the run spec's start.
 func (r *webhookReceiver) refuseFirst() { r.refuseNext.Store(true) }
