@@ -599,6 +599,71 @@ sudo tailscale set --accept-routes=false
 
 Then fix the overlap, as above. Run the block again after the fix.
 
+## The API's authorization
+
+Each request to the Pi's page and API passes one authorization before any route runs. Its table is
+`auth` in `deploy/pi/files/ghost-wispr.yaml`; a pull request changes it, and the nightly update
+installs it with its release. The settings page cannot change it (`PATCH /api/config` refuses the
+field). Each request has one principal, the first of these that applies:
+
+1. **The Pi itself**: a request to `127.0.0.1:8080` with no `X-Forwarded-For` header, such as
+   `update.sh`'s reads of `/api/status`. Serve sets that header on each request it passes on.
+2. **An account**: a request with `Authorization: Bearer <Google ID token>`. The token must be signed
+   by Google with RS256, have the audience `https://ghost-wispr.tail12ec1c.ts.net` (`public_url`) and
+   Google's issuer, be unexpired, and carry a verified `email`; the account's row must name that
+   `email` exactly. A token that fails one of these makes the request `invalid`: it never falls back
+   to another principal. With no `public_url`, every token is `invalid`.
+3. **A member**: a request from a tailnet address that Serve passed with `Tailscale-User-Login`,
+   which Serve sets only for a person's own device, whose part after the last `@` equals one of
+   `member_domains` exactly (`theorem.dev`).
+4. **Nobody**: anything else, such as a tagged device or a pod that sends no token. A request whose
+   `X-Forwarded-For` holds more than one address, or one that is not an address, is nobody's.
+
+A refusal is 401 for nobody, an `invalid` token or an account the table does not name, and 403 for a
+principal whose row does not hold the route. The authorization fails closed: with no table it
+refuses `/call` and every request from outside the tailnet's addresses but the Pi's own, and serves
+the rest as before; with a table but no `public_url` it refuses the same, and the table judges the
+rest.
+
+A row's `routes` is `api`, every route but `/call`, or `call`, `/call` alone. The Pi, the members and
+each developer box identity have `api`. The call pool's and the test pool's accounts have `call`, and
+the call pool's row has `call_preference`: its bridge takes `/call` from the test pool's.
+
+The release ships with `enforce: false`, the observe period. `/call`, and each request from the call
+pools' subnet `10.126.0.64/26`, are enforced from the start. Each other request that the table would
+refuse is served as before and logged on the Pi as `AUTH-WOULD-REFUSE kind=<kind> principal=<name>
+route=<pattern> source=<address>`; each refusal as `AUTH-REFUSED`, with its status; and each hour an
+`AUTH-COUNT` line counts the requests served and refused by kind and by source range. No line holds a
+query, a body or the `Authorization` header.
+
+Read the observe period from a tailnet member device, in a Ghost Wispr checkout:
+
+```bash
+deploy/pi/auth-report.sh --since 2026-12-01
+```
+
+It reads the Pi's journal over SSH as `ghost-wispr`, and changes nothing. For each UTC day from
+`--since` (default: 7 days ago) to `--until` (default: today) it prints the day's summed
+`AUTH-COUNT` lines (`lines=24` is a whole day), each caller the table would refuse with its count,
+and each refusal. A day with no `AUTH-COUNT` line is `UNKNOWN`: the unit did not run, or did not
+log, so the day proves nothing. It exits 0 when each day has its counts and no caller would be
+refused, 1 when a caller would be refused, and 3 when a day is `UNKNOWN`.
+
+Each caller the report names either switches to an ID token, or gets a row by a pull request to
+`deploy/pi/files/ghost-wispr.yaml`; the 7 days then start again for it. An agent on a `tag:devbox`
+VM gets its token from the VM's metadata server:
+
+```bash
+curl -s -H 'Metadata-Flavor: Google' \
+  'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience=https://ghost-wispr.tail12ec1c.ts.net&format=full'
+```
+
+or, for an account it impersonates, with `gcloud auth print-identity-token
+--audiences=https://ghost-wispr.tail12ec1c.ts.net --include-email` (a token of an impersonated
+account carries `email` only with `--include-email`). It sends the token as
+`Authorization: Bearer <token>`. After at least 7 days in which the report names no caller that must
+keep access, a pull request sets `enforce: true`.
+
 ## The model gateway
 
 The Pi's search embeddings move to Theorem's model gateway, the LiteLLM proxy at
