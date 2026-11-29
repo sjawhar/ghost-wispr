@@ -212,6 +212,14 @@ type bridge struct {
 	// linkDownAt is the first tick that found the link down since it was
 	// last up; zero while it is up (lost.go).
 	linkDownAt time.Time
+	// statsNext is when the call's next LINK-STATS line is due; zero outside
+	// a call (linkstats.go).
+	statsNext time.Time
+	// lateBotOutput counts the frames the bridge wrote to bot_output after
+	// their time in the call, for LINK-STATS. Slice 4 writes nothing to
+	// bot_output; the pacer that writes the office stream there (slice 5,
+	// botoutput.go) adds each frame it writes late.
+	lateBotOutput int
 
 	results  chan func() // results of the calls beside the loop, applied on it
 	inflight int         // calls beside the loop whose result the loop has not applied
@@ -353,6 +361,7 @@ func (b *bridge) tick(ctx context.Context) {
 		b.botTick(ctx, lb, now)
 	}
 	b.watchLink(ctx, now)
+	b.linkStatsTick(now)
 	b.pollOthers(ctx, now)
 	b.closeRate(now)
 	b.confirmSent(ctx, now)
@@ -593,14 +602,15 @@ func (b *bridge) onWebhook(ctx context.Context, ev webhookEvent) {
 	}
 }
 
-// admit starts the call at the admission at: the consent notice and the
-// chat check's 30 s.
+// admit starts the call at the admission at: its LINK-STATS, the consent
+// notice and the chat check's 30 s.
 func (b *bridge) admit(ctx context.Context, lb *liveBot, at time.Time) {
 	lb.admitted, lb.lastSocket = at, at
+	now := b.clock.Now()
+	b.beginLinkStats(now)
 	b.log.Info(fmt.Sprintf("JOIN-TIME seconds=%d create_seconds=%d",
 		int(at.Sub(b.startedAt)/time.Second), int(at.Sub(lb.created)/time.Second)))
 	b.sendCall(&lb.event, botAdmitted)
-	now := b.clock.Now()
 	b.consentAtJoin(ctx, lb, now, now)
 	if b.faults.ChatCheckAlwaysPasses {
 		lb.check.state = checkPassed
@@ -865,9 +875,11 @@ func (b *bridge) endBot(ctx context.Context, lb *liveBot, bt *bot) {
 	b.release(ctx, lb)
 }
 
-// release frees the call of its bot: its socket secret is retired, the Pi
-// hears that it left, and the next pass may make the next event's bot.
+// release frees the call of its bot: its last LINK-STATS line is logged, its
+// socket secret is retired, the Pi hears that it left, and the next pass may
+// make the next event's bot.
 func (b *bridge) release(ctx context.Context, lb *liveBot) {
+	b.endLinkStats(b.clock.Now())
 	b.sockets.Retire(lb.nonce)
 	b.sendCall(&lb.event, botLeft)
 	b.bot = nil

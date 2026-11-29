@@ -151,12 +151,14 @@ func (p *piTarget) dial(ctx context.Context, token string) (*websocket.Conn, *ht
 // each link-up it puts the Pi's hello on Recv; it answers each of the Pi's
 // pings itself with a pong that gives the pause state, so the keepalive
 // does not wait on runBridge's loop; and it writes the bridge's messages
-// through one call.SendQueue for each link-up.
+// through one call.SendQueue for each link-up. It counts what it carries
+// over the bot's call for LINK-STATS (linkstats.go).
 type linkClient struct {
 	pi    piTarget
 	clock clock
 	log   *slog.Logger
 	recv  chan call.Message
+	stats linkCounts
 
 	mu sync.Mutex
 	// pause gives the pause state each pong carries. Until the chat's pause
@@ -183,6 +185,9 @@ func newLinkClient(s *settings, roots *x509.CertPool, clk clock, log *slog.Logge
 		clock: clk, log: log, recv: make(chan call.Message, linkRecvQueue), pause: notPaused,
 	}
 }
+
+// counts gives what the link carried over the bot's call (linkCounter).
+func (l *linkClient) counts() *linkCounts { return &l.stats }
 
 // linkAttempt is how one dial ended.
 type linkAttempt struct {
@@ -286,7 +291,7 @@ func (l *linkClient) serve(ctx context.Context, conn *websocket.Conn) linkAttemp
 	wrote := make(chan struct{})
 	go func() {
 		defer close(wrote)
-		_ = q.Serve(lctx, linkWriter{conn})
+		_ = q.Serve(lctx, linkWriter{conn: conn, counts: &l.stats})
 		cancel()
 	}()
 	version, common := call.Choose(call.Accepted, hello.LinkVersions)
@@ -294,6 +299,7 @@ func (l *linkClient) serve(ctx context.Context, conn *websocket.Conn) linkAttemp
 	l.hello, l.up, l.queue, l.bridgeHello = *hello, true, q, false
 	l.gen++
 	l.mu.Unlock()
+	l.stats.up(l.clock.Now())
 	if common {
 		l.log.Info("LINK up version=" + strconv.Itoa(version))
 	} else {
@@ -305,6 +311,7 @@ func (l *linkClient) serve(ctx context.Context, conn *websocket.Conn) linkAttemp
 	l.mu.Lock()
 	l.up, l.queue = false, nil
 	l.mu.Unlock()
+	l.stats.down(l.clock.Now())
 	cancel()
 	<-wrote
 	closeCode := "none"
@@ -366,6 +373,7 @@ func (l *linkClient) read(ctx context.Context, conn *websocket.Conn, q *call.Sen
 				dropped++
 				continue
 			}
+			l.stats.read(f, l.clock.Now())
 			select {
 			case l.recv <- call.Message{Frame: f}:
 			default:
@@ -410,12 +418,22 @@ func (l *linkClient) deliver(ctx context.Context, m call.Message) bool {
 	}
 }
 
-// linkWriter writes one message of the link's queue within linkSilence.
-type linkWriter struct{ conn *websocket.Conn }
+// linkWriter writes one message of the link's queue within linkSilence, and
+// counts each frame it wrote.
+type linkWriter struct {
+	conn   *websocket.Conn
+	counts *linkCounts
+}
 
 func (w linkWriter) WriteMessage(kind int, b []byte) error {
 	_ = w.conn.SetWriteDeadline(time.Now().Add(linkSilence))
-	return w.conn.WriteMessage(kind, b)
+	if err := w.conn.WriteMessage(kind, b); err != nil {
+		return err
+	}
+	if kind == websocket.BinaryMessage {
+		w.counts.wrote(b[0])
+	}
+	return nil
 }
 
 // Hello gives the Pi's last hello: the zero Hello before the first link-up,

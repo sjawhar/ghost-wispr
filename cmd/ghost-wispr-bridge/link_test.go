@@ -1116,11 +1116,11 @@ func linkNextNotPong(t *testing.T, c *linkConn) call.Control {
 	}
 }
 
-// linkBridge is runBridge with the release link client to an auto fake Pi,
-// a fake Attendee and calendar, and the channels of Attendee's webhooks and
-// audio.
+// linkBridge is runBridge with the release link client to a fake Pi, a fake
+// Attendee and calendar, and the channels of Attendee's webhooks and audio.
 type linkBridge struct {
 	pi       *linkPi
+	link     *linkClient
 	api      *fakeAttendee
 	cal      *fakeCalendar
 	clk      *fakeClock
@@ -1130,7 +1130,8 @@ type linkBridge struct {
 }
 
 // startLinkBridge runs runBridge until the test ends, linked to a Pi whose
-// hello is hello, with evs in the calendar.
+// hello is hello (nil: the test gives each connection's hello itself), with
+// evs in the calendar.
 func startLinkBridge(t *testing.T, hello *call.Hello, evs ...calendar.Event) *linkBridge {
 	t.Helper()
 	ca := newLinkCA(t)
@@ -1143,7 +1144,8 @@ func startLinkBridge(t *testing.T, hello *call.Hello, evs ...calendar.Event) *li
 	s := linkSettings(r.pi, md)
 	s.AudioPort, s.WebhookPort, s.BridgeKey = 9443, 9081, []byte("bridge-key")
 	log := newLogger(r.logs, "bridge", slog.LevelDebug)
-	deps := bridgeDeps{API: r.api, Link: newLinkClient(&s, ca.roots, clk, log), Calendar: r.cal, Clock: clk, Log: log,
+	r.link = newLinkClient(&s, ca.roots, clk, log)
+	deps := bridgeDeps{API: r.api, Link: r.link, Calendar: r.cal, Clock: clk, Log: log,
 		Webhooks: r.webhooks, Audio: r.audio, Sockets: &botSockets{}}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
