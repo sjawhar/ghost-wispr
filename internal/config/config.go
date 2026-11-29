@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"slices"
@@ -193,8 +194,30 @@ type AuthRow struct {
 	Email  string `yaml:"email,omitempty"`
 	Routes string `yaml:"routes"` // RoutesCall or RoutesAPI
 	// CallPreference marks the account that takes /call from a holder
-	// without it.
+	// without it. It belongs on an account's call row alone (CallPreferred).
 	CallPreference bool `yaml:"call_preference,omitempty"`
+}
+
+// CallPreferred are the accounts the table gives the call preference: each
+// account with a call row that has call_preference. The flag on any other
+// row gives nothing, and Load drops it from such a row with a warning. The
+// release's authorizer and the callfault build's table both read this one
+// rule, so the account a release prefers is the one the callfault build
+// keeps off /call.
+func (a *Auth) CallPreferred() map[string]bool {
+	preferred := map[string]bool{}
+	for i := range a.Rows {
+		if row := &a.Rows[i]; row.holdsCallPreference() {
+			preferred[row.Email] = true
+		}
+	}
+	return preferred
+}
+
+// holdsCallPreference reports whether r gives its account the call
+// preference: an account's call row with call_preference.
+func (r *AuthRow) holdsCallPreference() bool {
+	return r.CallPreference && r.Kind == PrincipalAccount && r.Email != "" && r.Routes == RoutesCall
 }
 
 // Call holds what the unit gives the call bridge in its first message: the
@@ -929,7 +952,13 @@ func validate(cfg *Config) []string {
 // validateAuth leaves out, with a warning, each authorization row that
 // admits nobody: one whose principal or routes the authorizer does not know,
 // or an account row with no email. A typo would otherwise leave its caller
-// refused with nothing saying why.
+// refused with nothing saying why. It drops call_preference, with a warning,
+// from a row that is not an account's call row, where it would give nothing
+// (CallPreferred). And it leaves out the whole table, with a warning, when
+// more than one account has the preference: each would answer the other 409
+// for good, and the callfault build could not tell which account it must
+// keep off /call. With no table the unit refuses /call and every caller
+// outside the tailnet, and serves the rest, until one account keeps it.
 func validateAuth(a *Auth) []string {
 	var warnings []string
 	var kept []AuthRow
@@ -947,9 +976,18 @@ func validateAuth(a *Auth) []string {
 			warnings = append(warnings, fmt.Sprintf("auth.rows[%d]: %s — the row admits nobody, and is left out.", i, fault))
 			continue
 		}
+		if row.CallPreference && !row.holdsCallPreference() {
+			warnings = append(warnings, fmt.Sprintf("auth.rows[%d]: call_preference belongs on an account's call row — it is dropped from this one.", i))
+			row.CallPreference = false
+		}
 		kept = append(kept, row)
 	}
 	a.Rows = kept
+	if preferred := slices.Sorted(maps.Keys(a.CallPreferred())); len(preferred) > 1 {
+		warnings = append(warnings, fmt.Sprintf("auth: call_preference is on the call rows of %d accounts, %s — one account at most may take /call from another, so the table is left out: /call and every caller outside the tailnet are refused until one account keeps it.",
+			len(preferred), strings.Join(preferred, ", ")))
+		a.Rows = nil
+	}
 	return warnings
 }
 

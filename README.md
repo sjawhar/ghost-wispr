@@ -914,8 +914,10 @@ Before any route runs, Ghost Wispr resolves who each request comes from, the fir
 The table `auth` in `ghost-wispr.yaml` says which of them may use which routes. Each row names a
 kind, `pi`, `member`, or `account` with the account's exact `email`, and its routes: `api`, every
 route but `/call`, or `call`, `/call` alone, the call bridge's link. `call_preference` marks the
-account that takes `/call` from another holder. A caller the table does not name gets `401`, and a
-caller on a route outside its row gets `403`. The settings page cannot change the table.
+account that takes `/call` from another holder, and belongs on that account's `call` row: on any
+other row it is dropped, with a warning, and a table that gives it to more than one account is left
+out whole, with a warning, so the unit runs as with no table. A caller the table does not name gets
+`401`, and a caller on a route outside its row gets `403`. The settings page cannot change the table.
 
 ```yaml
 auth:

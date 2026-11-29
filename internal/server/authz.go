@@ -245,7 +245,7 @@ type Authorizer struct {
 	pi        routeSet
 	member    routeSet
 	accounts  map[string]routeSet
-	preferred map[string]bool // the accounts with the call preference
+	preferred map[string]bool // the accounts with the call preference (config.Auth.CallPreferred)
 	domains   map[string]bool
 	validator TokenValidator
 	log       *slog.Logger
@@ -275,7 +275,7 @@ func NewAuthorizer(cfg config.Auth, audience string, v TokenValidator, log *slog
 		table:     len(cfg.Rows) > 0,
 		audience:  audience,
 		accounts:  map[string]routeSet{},
-		preferred: map[string]bool{},
+		preferred: cfg.CallPreferred(),
 		domains:   map[string]bool{},
 		validator: v,
 		log:       logging.WithModule(log, "server"),
@@ -291,9 +291,6 @@ func NewAuthorizer(cfg config.Auth, audience string, v TokenValidator, log *slog
 		case config.PrincipalAccount:
 			if row.Email != "" {
 				a.accounts[row.Email] |= routes
-				if row.CallPreference {
-					a.preferred[row.Email] = true
-				}
 			}
 		}
 	}

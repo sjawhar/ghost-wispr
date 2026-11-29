@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -244,4 +245,109 @@ auth:
 	if len(cfg.Auth.Rows) != len(want) || cfg.Auth.Rows[0] != want[0] || cfg.Auth.Rows[1] != want[1] {
 		t.Fatalf("rows kept = %+v, want %+v", cfg.Auth.Rows, want)
 	}
+}
+
+// TestCallPreferenceBelongsToOneAccountsCallRow fails if call_preference
+// stays, or is dropped with nothing saying why, on a row that is not an
+// account's call row: the authorizer would give that account the
+// preference on /call while the callfault build, which drops the preferred
+// account's call rows, kept them, so the call pool's bridge would reach a
+// test build. It fails too if a table that prefers two accounts is taken:
+// each would answer the other 409 for good, and the callfault build could not
+// tell the test pool's account. Such a table is left out whole, with a
+// warning that names both, so the unit runs as with no table: /call and every
+// caller outside the tailnet are refused. Two preferred rows of one account
+// name one account, and are kept.
+func TestCallPreferenceBelongsToOneAccountsCallRow(t *testing.T) {
+	const (
+		dev      = "dev-ada@example-project.iam.gserviceaccount.com"
+		pool     = "call-bridge@example-project.iam.gserviceaccount.com"
+		testPool = "call-bridge-test@example-project.iam.gserviceaccount.com"
+	)
+	t.Run("a flag on another row is dropped with a warning", func(t *testing.T) {
+		clearEnv(t)
+		cfg, warnings, err := Load(writeConfig(t, `
+auth:
+  rows:
+    - {kind: pi, routes: api, call_preference: true}
+    - {kind: account, email: `+dev+`, routes: api, call_preference: true}
+    - {kind: member, routes: call, call_preference: true}
+    - {kind: account, email: `+pool+`, routes: call, call_preference: true}
+    - {kind: account, email: `+testPool+`, routes: call}
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var named []string
+		for _, w := range warnings {
+			if strings.Contains(w, "call_preference") {
+				named = append(named, w)
+			}
+		}
+		if len(named) != 3 {
+			t.Fatalf("warnings naming call_preference = %q, want one for each of rows 0, 1 and 2", named)
+		}
+		for i, w := range named {
+			if !strings.Contains(w, "auth.rows["+strconv.Itoa(i)+"]") {
+				t.Errorf("warning %d, %q, does not name auth.rows[%d]", i, w, i)
+			}
+		}
+		want := []AuthRow{
+			{Kind: PrincipalPi, Routes: RoutesAPI},
+			{Kind: PrincipalAccount, Email: dev, Routes: RoutesAPI},
+			{Kind: PrincipalMember, Routes: RoutesCall},
+			{Kind: PrincipalAccount, Email: pool, Routes: RoutesCall, CallPreference: true},
+			{Kind: PrincipalAccount, Email: testPool, Routes: RoutesCall},
+		}
+		if !slices.Equal(cfg.Auth.Rows, want) {
+			t.Errorf("rows = %+v, want %+v", cfg.Auth.Rows, want)
+		}
+	})
+	t.Run("a table that prefers two accounts is left out", func(t *testing.T) {
+		clearEnv(t)
+		cfg, warnings, err := Load(writeConfig(t, `
+auth:
+  member_domains: [example.com]
+  rows:
+    - {kind: member, routes: api}
+    - {kind: account, email: `+pool+`, routes: call, call_preference: true}
+    - {kind: account, email: `+testPool+`, routes: call, call_preference: true}
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var named []string
+		for _, w := range warnings {
+			if strings.Contains(w, "call_preference") {
+				named = append(named, w)
+			}
+		}
+		if len(named) != 1 || !strings.Contains(named[0], pool) || !strings.Contains(named[0], testPool) {
+			t.Errorf("warnings naming call_preference = %q, want one that names both accounts", named)
+		}
+		if cfg.Auth.Rows != nil {
+			t.Errorf("rows = %+v, want none: a table that prefers two accounts is left out", cfg.Auth.Rows)
+		}
+	})
+	t.Run("control: two preferred rows of one account are kept", func(t *testing.T) {
+		clearEnv(t)
+		cfg, warnings, err := Load(writeConfig(t, `
+auth:
+  rows:
+    - {kind: account, email: `+pool+`, routes: call, call_preference: true}
+    - {kind: account, email: `+pool+`, routes: call, call_preference: true}
+    - {kind: account, email: `+testPool+`, routes: call}
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range warnings {
+			if strings.Contains(w, "call_preference") {
+				t.Errorf("a warning names call_preference: %q", w)
+			}
+		}
+		if len(cfg.Auth.Rows) != 3 {
+			t.Errorf("rows = %+v, want all three", cfg.Auth.Rows)
+		}
+	})
 }

@@ -78,3 +78,64 @@ func TestAFaultBuildAdmitsTheTestPoolAlone(t *testing.T) {
 		})
 	}
 }
+
+// TestBothBuildsReadTheCallPreferenceOneWay fails if the release's
+// authorizer and the callfault build's table (callfaultAuth) disagree on
+// which account has the call preference: the release gives it to an account
+// whose call row has call_preference, and the callfault build drops every
+// call row of that account, so its bridge reaches no test build. A flag on
+// an api row gives the preference to nobody in either build: the account
+// then takes /call from nobody, and the callfault build keeps its call row,
+// as for any account without the preference. A table from config has no
+// such flag (TestCallPreferenceBelongsToOneAccountsCallRow); these tables
+// are built here, as a caller could.
+func TestBothBuildsReadTheCallPreferenceOneWay(t *testing.T) {
+	pi := config.AuthRow{Kind: config.PrincipalPi, Routes: config.RoutesAPI}
+	callRow := func(email string, preferred bool) config.AuthRow {
+		return config.AuthRow{Kind: config.PrincipalAccount, Email: email, Routes: config.RoutesCall, CallPreference: preferred}
+	}
+	for _, tc := range []struct {
+		name      string
+		rows      []config.AuthRow
+		preferred bool // the release prefers linkCallAccount, and the callfault build refuses it
+	}{
+		{"a second call row of the preferred account", []config.AuthRow{pi, callRow(linkCallAccount, true), callRow(linkCallAccount, false), callRow(linkTestAccount, false)}, true},
+		{"the flag on the account's api row", []config.AuthRow{
+			pi, callRow(linkCallAccount, false),
+			{Kind: config.PrincipalAccount, Email: linkCallAccount, Routes: config.RoutesAPI, CallPreference: true},
+			callRow(linkTestAccount, false),
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := config.Auth{Rows: tc.rows}
+			r := newLinkRigWith(t, linkRigOptions{hooks: func(h *server.ControlHooks) {
+				h.Authorizer = server.NewAuthorizer(release, linkAudience, linkTokens{}, discardLogger, time.Now)
+			}})
+			r.dial(linkTestAccount)
+			conn, resp, err := r.dialRaw(linkCallAccount)
+			took := err == nil
+			if took {
+				_ = conn.Close()
+			} else if resp == nil || resp.StatusCode != http.StatusConflict {
+				t.Fatalf("control: the release answered %s's dial with %v, want the socket or 409", linkCallAccount, err)
+			}
+			if took != tc.preferred {
+				t.Errorf("the release's /call: %s took it from the test pool's bridge: %t, want %t", linkCallAccount, took, tc.preferred)
+			}
+
+			fault := newLinkRigWith(t, linkRigOptions{hooks: func(h *server.ControlHooks) {
+				h.Authorizer = server.NewAuthorizer(callfaultAuth(release), linkAudience, linkTokens{}, discardLogger, time.Now)
+			}})
+			conn, resp, err = fault.dialRaw(linkCallAccount)
+			admitted := err == nil
+			if admitted {
+				_ = conn.Close()
+			} else if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("control: the callfault build answered %s's dial with %v, want the socket or 401", linkCallAccount, err)
+			}
+			if admitted == tc.preferred {
+				t.Errorf("the callfault build admits %s on /call: %t, want %t", linkCallAccount, admitted, !tc.preferred)
+			}
+		})
+	}
+}

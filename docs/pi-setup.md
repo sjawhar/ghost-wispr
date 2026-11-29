@@ -631,7 +631,10 @@ rest.
 
 A row's `routes` is `api`, every route but `/call`, or `call`, `/call` alone. The Pi, the members and
 each developer box identity have `api`. The call pool's and the test pool's accounts have `call`, and
-the call pool's row has `call_preference`: its bridge takes `/call` from the test pool's.
+the call pool's row has `call_preference`: its bridge takes `/call` from the test pool's. The flag
+belongs on an account's `call` row: on another row the Pi drops it, with a warning, and with the
+flag on the rows of two accounts it leaves the whole table out, with a warning, and so refuses
+`/call` and every request from outside the tailnet.
 
 The release ships with `enforce: false`, the observe period. `/call`, each request from the call
 pools' subnet `10.126.0.64/26`, and the two pool accounts on every route but `/call` are enforced from
@@ -689,8 +692,8 @@ test pool to the Pi; no agent runs it against the office Pi. It differs from the
 ways:
 
 - Its `/call` admits the test pool's account alone. Its table is the release's `auth` table without
-  the `call` row that holds `call_preference`, the call pool's row, so no real meeting's bridge
-  reaches a test build. Every `api` row stays.
+  the `call` rows of the account that has `call_preference`, the call pool's, so no real meeting's
+  bridge reaches a test build. Every `api` row stays.
 - Its first message on the link, and `call.build` in `/api/status`, name `callfault`. The call pool's
   bridge makes no bot while the Pi names it, and the Pi's page says "A test build runs. Calls wait
   for the release."
