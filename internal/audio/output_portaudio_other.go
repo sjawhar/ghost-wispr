@@ -13,10 +13,11 @@ import (
 // Output holds PortAudio's output guard (outputs) while its stream is open.
 var playbackUsesPortAudio = true
 
-// openSpeakerStream opens a PortAudio output stream, on systems without ALSA,
+// OpenSpeakerStream opens a PortAudio output stream, on systems without ALSA,
 // on the device speaker_device names (portAudioOutputDevice), at its default
-// rate, with frames of outputFrame. PortAudio must be initialized.
-func openSpeakerStream(deviceName string) (PlaybackStream, int, error) {
+// rate, with frames of outputFrame. PortAudio must be initialized. Its stream
+// cannot tell its delay.
+func OpenSpeakerStream(deviceName string) (PlaybackStream, int, error) {
 	devices, err := portaudio.Devices()
 	if err != nil {
 		return nil, 0, fmt.Errorf("list output devices: %w", err)

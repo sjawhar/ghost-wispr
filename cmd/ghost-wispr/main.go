@@ -1050,6 +1050,11 @@ func main() {
 		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
 		os.Exit(runPlaySoundCommand(context.Background(), os.Args[1:], configPath, nil, os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "call-click" {
+		// Its stderr is for why it failed, as play-sound's.
+		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
+		os.Exit(runCallClickCommand(os.Args[1:], configPath, nil, time.Now, os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "issue-holder" {
 		// Its stderr is for why it failed: the scratch ledger's start-up notes
 		// would crowd the cause out of the 300 bytes accept-voice.sh keeps.

@@ -111,7 +111,7 @@ type OutputConfig struct {
 	// OutputIdleClose.
 	IdleClose time.Duration
 	// Open opens a stream on the device and reports its rate; nil opens the
-	// speaker device (openSpeakerStream). Tests set it.
+	// speaker device (OpenSpeakerStream). Tests set it.
 	Open func(device string) (stream PlaybackStream, rate int, err error)
 	// Underrun, when set, runs on the mixer's goroutine after each write in
 	// which the stream found the device run dry, as the speaker trace saves
@@ -474,7 +474,7 @@ func NewOutput(cfg OutputConfig) *Output {
 		cfg.IdleClose = OutputIdleClose
 	}
 	if cfg.Open == nil {
-		cfg.Open = openSpeakerStream
+		cfg.Open = OpenSpeakerStream
 	}
 	o := &Output{
 		cfg:       cfg,
