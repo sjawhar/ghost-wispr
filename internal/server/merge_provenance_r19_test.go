@@ -72,7 +72,7 @@ func TestDeleteRouteNamesAnUntraceableMergeHistory(t *testing.T) {
 	if target == 0 {
 		t.Fatal("control: the untimed row is missing from m2")
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		DeleteSegmentText: func(_ context.Context, sessionID string, segmentID int64, revision int) error {
 			return store.DeleteRefinedSegmentText(sessionID, segmentID, revision)
 		},

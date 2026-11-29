@@ -11,9 +11,10 @@ import (
 )
 
 // originPolicy keeps pages on other sites from using the unit through a
-// tailnet member's browser. The unit has no login, so a page anywhere on the
-// internet could otherwise open /ws and read the live transcript, or send a
-// POST that ends someone's pause.
+// member's browser. The browser's device carries the member's login on every
+// request, whichever page sent it, so a page anywhere on the internet could
+// otherwise open /ws and read the live transcript, or send a POST that ends
+// someone's pause.
 //
 // A request from a browser page names the page's origin in its Origin header:
 // always for a WebSocket handshake, and for every POST, PATCH, PUT and DELETE.
@@ -60,9 +61,9 @@ func (p originPolicy) publicOrigin() *url.URL {
 	return public
 }
 
-// guard refuses, with 403, a request from another site's page that opens the
-// WebSocket (GET /ws) or can change something (any method but GET, HEAD and
-// OPTIONS).
+// guard refuses, with 403, a request from another site's page that opens a
+// WebSocket (GET of a socketRoutes path) or can change something (any method
+// but GET, HEAD and OPTIONS).
 func (p originPolicy) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if checksOrigin(r) && !p.allows(r) {
@@ -78,7 +79,7 @@ func (p originPolicy) guard(next http.Handler) http.Handler {
 func checksOrigin(r *http.Request) bool {
 	switch r.Method {
 	case http.MethodGet:
-		return r.URL.Path == "/ws"
+		return isSocketRoute(r.URL.Path)
 	case http.MethodHead, http.MethodOptions:
 		return false
 	default:

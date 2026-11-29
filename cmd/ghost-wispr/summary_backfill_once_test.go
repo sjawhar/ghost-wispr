@@ -142,7 +142,7 @@ func TestABackfillDuringTheStartsBacklogSummarizesEachSessionOnce(t *testing.T) 
 		online(ctx, ids)
 		close(routeDone)
 	}))
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store,
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store,
 		&server.ControlHooks{BatchBackfill: backfill}, "", nil)
 	if err != nil {
 		t.Fatal(err)

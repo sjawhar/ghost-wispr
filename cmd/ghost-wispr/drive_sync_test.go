@@ -151,7 +151,7 @@ func TestDriveSyncFollowsTheLastOfTwoConcurrentSettingsChanges(t *testing.T) {
 		<-release // starting a syncer talks to Drive: slow
 		return &countingSyncer{}, nil
 	}, func(sessionSyncer) {})
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), db, &server.ControlHooks{}, "", nil, cfgStore)
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), db, &server.ControlHooks{}, "", nil, cfgStore)
 	if err != nil {
 		t.Fatalf("handler: %v", err)
 	}

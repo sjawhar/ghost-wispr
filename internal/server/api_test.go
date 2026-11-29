@@ -284,7 +284,7 @@ func TestAPISessionsList(t *testing.T) {
 	}
 
 	hub := NewHub()
-	h, err := Handler(testStaticFS(t), hub, store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), hub, store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -321,7 +321,7 @@ func TestAPISearchReturnsResults(t *testing.T) {
 		},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -354,7 +354,7 @@ func TestAPISearchEmptyQueryReturnsEmptyArray(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -395,7 +395,7 @@ func TestSpeakerFilter_ByName(t *testing.T) {
 		},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -436,7 +436,7 @@ func TestSpeakerFilter_ByIndex(t *testing.T) {
 		},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -471,7 +471,7 @@ func TestAPISessionDetail(t *testing.T) {
 		dates: []string{"2026-02-26"},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -498,7 +498,7 @@ func TestAPISessionDetailCarriesStoredSegmentIDs(t *testing.T) {
 			"s1": {{ID: 42, Text: "stored segment"}},
 		},
 	}
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("handler: %v", err)
 	}
@@ -529,7 +529,7 @@ func TestDeleteSession_Success(t *testing.T) {
 	}
 
 	var deletedSessions []string
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{OnSessionDeleted: func(sessionIDs []string) {
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{OnSessionDeleted: func(sessionIDs []string) {
 		deletedSessions = sessionIDs
 	}}, "", nil)
 	if err != nil {
@@ -570,7 +570,7 @@ func deleteSessionWithRecording(t *testing.T, audio []byte, finish func(string, 
 		sessions:       map[string]storage.Session{"s1": {ID: "s1", AudioPath: recording}},
 		segments:       map[string][]transcribe.Segment{},
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -608,7 +608,7 @@ func TestDeleteSession_ErasesWhatTheDeletedRowNamed(t *testing.T) {
 		segments:         map[string][]transcribe.Segment{},
 		deletedAudioPath: deleted,
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,7 +664,7 @@ func TestDeleteSession_ErasesARecordingMovedWithTheAudioDir(t *testing.T) {
 		sessions:       map[string]storage.Session{"s1": {ID: "s1", AudioPath: filepath.Join(oldDir, "s1.mp3")}},
 		segments:       map[string][]transcribe.Segment{},
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, newDir))
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, newDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -704,7 +704,7 @@ func TestAPIAudioServesARecordingMovedWithTheAudioDir(t *testing.T) {
 		sessions:       map[string]storage.Session{"s1": {ID: "s1", AudioPath: filepath.Join("old", "s1.mp3")}},
 		segments:       map[string][]transcribe.Segment{},
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, "new"))
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, "new"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -783,7 +783,7 @@ func TestDeleteSession_ZeroesItsRawPCM(t *testing.T) {
 		sessions:       map[string]storage.Session{"s1": {ID: "s1", AudioPath: saved}},
 		segments:       map[string][]transcribe.Segment{},
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, dir))
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, dir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -851,7 +851,7 @@ func TestDeleteSession_ErasesEveryAudioFileOfTheSession(t *testing.T) {
 		sessions:       map[string]storage.Session{"s1": {ID: "s1", Status: storage.SessionEnded}},
 		segments:       map[string][]transcribe.Segment{},
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, dir))
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, dir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -912,7 +912,7 @@ func TestDeleteSession_LeavesTheFilesARemainingSessionNames(t *testing.T) {
 		},
 		segments: map[string][]transcribe.Segment{},
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, dir))
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, dir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -997,7 +997,7 @@ func TestDeleteSession_ClearsItsRecordOnceEveryFileIsOff(t *testing.T) {
 				sessions:       map[string]storage.Session{"s1": {ID: "s1", Status: storage.SessionEnded, AudioPath: saved}},
 				segments:       map[string][]transcribe.Segment{},
 			}
-			h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, dir))
+			h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, dir))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1031,7 +1031,7 @@ func TestDeleteSession_HoldsTheSessionsAudioWhileItErases(t *testing.T) {
 	}
 	var held []string
 	rowAtHold, savedAtHold, released := false, false, false
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		HoldSessionAudio: func(sessionIDs []string) func() {
 			held = sessionIDs
 			_, err := store.GetSession("s1")
@@ -1081,7 +1081,7 @@ func TestDeleteSessionKeepsItsRowWhenRawPCMCannotBeHidden(t *testing.T) {
 		sessions:       map[string]storage.Session{"s1": {ID: "s1", AudioPath: filepath.Join(dir, "s1.mp3")}},
 		segments:       map[string][]transcribe.Segment{},
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, dir))
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, dir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1144,7 +1144,7 @@ func TestDeleteSession_NotFound(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -1166,7 +1166,7 @@ func TestDeleteSession_InvalidID(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -1246,7 +1246,7 @@ func TestDeleteSegmentAPI(t *testing.T) {
 				sessions[session.ID] = session
 			}
 			store := &apiStoreStub{sessionsByDate: map[string][]storage.Session{}, sessions: sessions, segments: map[string][]transcribe.Segment{}}
-			handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+			handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 				DeleteSegment: func(ctx context.Context, sessionID string, segmentID int64, _ int) error {
 					return tc.hook(ctx, sessionID, segmentID)
 				},
@@ -1284,7 +1284,7 @@ func TestMergeSession_Success(t *testing.T) {
 	}
 
 	var mergedSessions []string
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{OnSessionsMerged: func(sessionIDs []string) {
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{OnSessionsMerged: func(sessionIDs []string) {
 		mergedSessions = slices.Clone(sessionIDs)
 	}}, "", nil)
 	if err != nil {
@@ -1332,7 +1332,7 @@ func TestMergeSession_TooFewSessions(t *testing.T) {
 		dates:    nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -1360,7 +1360,7 @@ func TestMergeSession_SessionNotFound(t *testing.T) {
 		dates:    nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -1397,7 +1397,7 @@ func TestMergeSession_RefusesASessionThatOwesADriveReplacement(t *testing.T) {
 	if _, err := store.DB().Exec(`UPDATE sessions SET drive_replace_pending = 1 WHERE id = '20261106110000'`); err != nil {
 		t.Fatal(err)
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -1436,7 +1436,7 @@ func TestDeleteSession_RefusesASessionThatOwesADriveReplacement(t *testing.T) {
 	if _, err := store.DB().Exec(`UPDATE sessions SET drive_replace_pending = 1 WHERE id = ?`, id); err != nil {
 		t.Fatal(err)
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -1477,7 +1477,7 @@ func TestAPIAudioRange(t *testing.T) {
 		dates:    []string{"2026-02-26"},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -1521,7 +1521,7 @@ func TestAPIResponsesAreNotKeptByBrowsers(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{"s1": {{ID: 1, Text: "words on the unit"}}},
 		dates:          []string{"2026-02-26"},
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1545,7 +1545,7 @@ func TestAPIDates(t *testing.T) {
 		dates:          []string{"2026-02-26", "2026-02-25"},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -1570,7 +1570,7 @@ func TestAPIAudioPathTraversalBlocked(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -1593,7 +1593,7 @@ func TestAPIStatusWithWarnings(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		IsPaused: func() bool { return false },
 		Warnings: func() []string {
 			return []string{"Deepgram API key not configured"}
@@ -1637,7 +1637,7 @@ func TestAPIStatusNoWarnings(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -1671,7 +1671,7 @@ func TestAPIStatusWithActiveSession(t *testing.T) {
 	}
 
 	startedAt := time.Date(2026, 3, 22, 18, 4, 5, 123456789, time.UTC)
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		ActiveSession: func() (string, time.Time) {
 			return "session-123", startedAt
 		},
@@ -1705,7 +1705,7 @@ func TestAPIStatusWithNoActiveSession(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		ActiveSession: func() (string, time.Time) {
 			return "", time.Time{}
 		},
@@ -1741,7 +1741,7 @@ func TestAPIStatusReportsCapturing(t *testing.T) {
 		{name: "not capturing", hook: func() bool { return false }, want: false},
 		{name: "no mic wiring", hook: nil, want: false},
 	} {
-		h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+		h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 			sessionsByDate: map[string][]storage.Session{},
 			sessions:       map[string]storage.Session{},
 			segments:       map[string][]transcribe.Segment{},
@@ -1769,7 +1769,7 @@ func TestAPIStatusReportsCapturing(t *testing.T) {
 // A resume that has not brought the microphone back past the stall limit is
 // reported in the status and as a warning the UI shows, not as paused.
 func TestAPIStatusReportsAStalledCapture(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -1833,7 +1833,7 @@ func TestAPIStatusReportsKeptRawRecordings(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			kept := tc.kept
-			h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+			h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 				sessionsByDate: map[string][]storage.Session{},
 				sessions:       map[string]storage.Session{},
 				segments:       map[string][]transcribe.Segment{},
@@ -1881,7 +1881,7 @@ func TestGetPresets(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		Presets: func() map[string]config.Preset {
 			return map[string]config.Preset{
 				"brief": {
@@ -1931,7 +1931,7 @@ func TestGetPresetsEmpty(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -1967,7 +1967,7 @@ func TestResummarize(t *testing.T) {
 	}
 
 	called := make(chan resummarizeCall, 1)
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		Resummarize: func(ctx context.Context, sessionID, preset string) error {
 			called <- resummarizeCall{sessionID: sessionID, preset: preset}
 			return nil
@@ -2007,7 +2007,7 @@ func TestResummarizeNotConfigured(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -2029,7 +2029,7 @@ func TestResummarizeInvalidSessionID(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		Resummarize: func(ctx context.Context, sessionID, preset string) error {
 			return nil
 		},
@@ -2056,7 +2056,7 @@ func TestAPI_Resummarize_InvalidJSONReturns400(t *testing.T) {
 	}
 
 	called := make(chan struct{}, 1)
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		Resummarize: func(ctx context.Context, sessionID, preset string) error {
 			called <- struct{}{}
 			return nil
@@ -2090,7 +2090,7 @@ func TestAPI_Resummarize_ValidRequestStill202(t *testing.T) {
 	}
 
 	called := make(chan struct{}, 1)
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		Resummarize: func(ctx context.Context, sessionID, preset string) error {
 			called <- struct{}{}
 			return nil
@@ -2126,7 +2126,7 @@ func TestAPI_SessionAudio_RejectsAbsolutePath(t *testing.T) {
 		dates:    nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -2141,7 +2141,7 @@ func TestAPI_SessionAudio_RejectsAbsolutePath(t *testing.T) {
 }
 
 func TestEndSession_Success(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2162,7 +2162,7 @@ func TestEndSession_Success(t *testing.T) {
 }
 
 func TestEndSession_NoActiveSession(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2183,7 +2183,7 @@ func TestEndSession_NoActiveSession(t *testing.T) {
 }
 
 func TestEndSession_InternalError(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2204,7 +2204,7 @@ func TestEndSession_InternalError(t *testing.T) {
 }
 
 func TestEndSession_NotConfigured(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2224,7 +2224,7 @@ func TestEndSession_NotConfigured(t *testing.T) {
 
 func TestAPI_GeneratePreset_MissingDescription(t *testing.T) {
 	cfgStore := newTestConfigStore(t)
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2250,7 +2250,7 @@ func TestAPI_GeneratePreset_MissingDescription(t *testing.T) {
 
 func TestAPI_GeneratePreset_Success(t *testing.T) {
 	cfgStore := newTestConfigStore(t)
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2291,7 +2291,7 @@ func TestAPI_GeneratePreset_Success(t *testing.T) {
 
 func TestAPI_RefinePreset_MissingFields(t *testing.T) {
 	cfgStore := newTestConfigStore(t)
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2327,7 +2327,7 @@ func TestAPI_RefinePreset_MissingFields(t *testing.T) {
 
 func TestAPI_RefinePreset_UnknownPreset(t *testing.T) {
 	cfgStore := newTestConfigStore(t)
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2353,7 +2353,7 @@ func TestAPI_RefinePreset_UnknownPreset(t *testing.T) {
 
 func TestAPI_RefinePreset_Success(t *testing.T) {
 	cfgStore := newTestConfigStore(t)
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2400,7 +2400,7 @@ func TestAPI_RefinePreset_Success(t *testing.T) {
 
 func TestAPI_GetConfig_ExposesGDriveSyncAndGCDefaults(t *testing.T) {
 	cfgStore := newTestConfigStore(t)
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2447,7 +2447,7 @@ func TestAPI_GetConfig_ExposesGDriveSyncAndGCDefaults(t *testing.T) {
 
 func TestAPI_PatchConfig_UpdatesGDriveSyncAndGC(t *testing.T) {
 	cfgStore := newTestConfigStore(t)
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2514,7 +2514,7 @@ func TestAPI_PatchConfig_RefusedPatchChangesNothing(t *testing.T) {
 	}
 	var announced atomic.Int32
 	cfgStore.OnChange(func(config.Config) { announced.Add(1) })
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2560,7 +2560,7 @@ func assertNoLocalSettings(t *testing.T, path string) {
 // negative limit is refused.
 func TestAPI_PatchConfig_AcceptsNoGCLimit(t *testing.T) {
 	cfgStore := newTestConfigStore(t)
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2655,7 +2655,7 @@ func TestFaultInjectionDisabledWithoutTestMode(t *testing.T) {
 	}
 
 	closed := false
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		FaultDeepgramDisconnect: func() error {
 			closed = true
 			return nil
@@ -2686,7 +2686,7 @@ func TestFaultInjectionEnabledWithTestMode(t *testing.T) {
 	}
 
 	closed := false
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		FaultDeepgramDisconnect: func() error {
 			closed = true
 			return nil
@@ -2725,7 +2725,7 @@ func TestFaultInjectionNoHandler(t *testing.T) {
 	}
 
 	// No FaultDeepgramDisconnect set
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("handler: %v", err)
 	}
@@ -2742,7 +2742,7 @@ func TestFaultInjectionNoHandler(t *testing.T) {
 // --- Manual Session Trigger Tests ---
 
 func TestManualSessionStart_Success(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2777,7 +2777,7 @@ func TestManualSessionStart_Success(t *testing.T) {
 }
 
 func TestManualSessionStart_NoBody(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2803,7 +2803,7 @@ func TestManualSessionStart_NoBody(t *testing.T) {
 }
 
 func TestManualSessionStart_AlreadyActive(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2826,7 +2826,7 @@ func TestManualSessionStart_AlreadyActive(t *testing.T) {
 }
 
 func TestManualSessionStart_CapturePaused(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2852,7 +2852,7 @@ func TestManualSessionStart_CapturePaused(t *testing.T) {
 }
 
 func TestManualSessionStart_NotConfigured(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2872,7 +2872,7 @@ func TestManualSessionStart_NotConfigured(t *testing.T) {
 
 func TestManualSessionStop_ByID_Success(t *testing.T) {
 	stopped := ""
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2907,7 +2907,7 @@ func TestManualSessionStop_ByID_Success(t *testing.T) {
 }
 
 func TestManualSessionStop_ByID_NotFound(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2930,7 +2930,7 @@ func TestManualSessionStop_ByID_NotFound(t *testing.T) {
 }
 
 func TestManualSessionStop_ByID_InvalidID(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2952,7 +2952,7 @@ func TestManualSessionStop_ByID_InvalidID(t *testing.T) {
 
 func TestManualSessionStop_Current_Success(t *testing.T) {
 	called := false
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -2987,7 +2987,7 @@ func TestManualSessionStop_Current_Success(t *testing.T) {
 }
 
 func TestManualSessionStop_Current_NoActive(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -3008,7 +3008,7 @@ func TestManualSessionStop_Current_NoActive(t *testing.T) {
 }
 
 func TestManualSessionStop_NotConfigured(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 		sessionsByDate: map[string][]storage.Session{},
 		sessions:       map[string]storage.Session{},
 		segments:       map[string][]transcribe.Segment{},
@@ -3046,7 +3046,7 @@ func TestAPISessionDetail_IncludesTranscriptSource(t *testing.T) {
 		dates: []string{"2026-03-23"},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -3093,7 +3093,7 @@ func TestCurrentTranscriptEndpoint_WithActiveSession(t *testing.T) {
 		dates: []string{"2026-03-23"},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		ActiveSession: func() (string, time.Time) { return "s1", started },
 	}, "", nil)
 	if err != nil {
@@ -3136,7 +3136,7 @@ func TestCurrentTranscriptEndpoint_NoActiveSession(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		ActiveSession: func() (string, time.Time) { return "", time.Time{} },
 	}, "", nil)
 	if err != nil {
@@ -3172,7 +3172,7 @@ func TestCurrentTranscriptEndpoint_WithSinceFilter(t *testing.T) {
 		dates: []string{"2026-03-23"},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		ActiveSession: func() (string, time.Time) { return "s1", started },
 	}, "", nil)
 	if err != nil {
@@ -3342,7 +3342,7 @@ func TestSemanticSearch_Success(t *testing.T) {
 }
 
 func TestSemanticSearch_NoClient(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{}, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{}, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -3408,7 +3408,7 @@ func TestContextEndpoint_Success(t *testing.T) {
 		},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -3464,7 +3464,7 @@ func TestContextEndpoint_DefaultSeconds(t *testing.T) {
 		},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -3495,7 +3495,7 @@ func TestContextEndpoint_SessionNotFound(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -3523,7 +3523,7 @@ func TestContextEndpoint_NoMatch(t *testing.T) {
 		},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -3547,7 +3547,7 @@ func TestContextEndpoint_MissingQuery(t *testing.T) {
 		segments: map[string][]transcribe.Segment{},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -3592,7 +3592,7 @@ func TestAggregateEndpoint_Success(t *testing.T) {
 		},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -3677,7 +3677,7 @@ func TestAggregateEndpoint_InvalidGroupBy(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -3698,7 +3698,7 @@ func TestOpenAPISpec(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -4069,7 +4069,7 @@ func testNonRegressionStatus(t *testing.T) {
 		dates:          nil,
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		IsPaused: func() bool { return false },
 		Warnings: func() []string { return []string{} },
 	}, "", nil)
@@ -4110,7 +4110,7 @@ func testNonRegressionDates(t *testing.T) {
 		dates:          []string{"2026-03-25", "2026-03-24"},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -4146,7 +4146,7 @@ func testNonRegressionSearch(t *testing.T) {
 		},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -4180,7 +4180,7 @@ func testNonRegressionPause(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		Pause: func() error {
 			called = true
 			return nil
@@ -4210,7 +4210,7 @@ func testNonRegressionResume(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		Resume: func() error {
 			called = true
 			return nil
@@ -4240,7 +4240,7 @@ func testNonRegressionConfig(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, cfgStore)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, cfgStore)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -4273,7 +4273,7 @@ func testNonRegressionVersion(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -4303,7 +4303,7 @@ func testNonRegressionPresets(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		Presets: func() map[string]config.Preset {
 			return map[string]config.Preset{
 				"default": {
@@ -4530,7 +4530,7 @@ func TestTTSSpeakReportsProviderModelAndVoiceInHeaders(t *testing.T) {
 		providerModel   = "provider-tts-model"
 		providerVoice   = "provider-tts-voice"
 	)
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{}, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{}, &ControlHooks{
 		TTSSpeak: func(text, voice string) (string, error) {
 			if text == "" || voice != providerVoice {
 				return "", errors.New("unexpected speech request")
@@ -4580,7 +4580,7 @@ func TestSessionDetailReportsProviderModels(t *testing.T) {
 		},
 		segments: map[string][]transcribe.Segment{"provider-models": {}},
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler: %v", err)
 	}
@@ -4607,7 +4607,7 @@ func TestSessionDetailReportsProviderModels(t *testing.T) {
 }
 
 func TestTTSSpeakReturnsBadGatewayAfterSynthesisFailure(t *testing.T) {
-	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{}, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{}, &ControlHooks{
 		TTSSpeak: func(string, string) (string, error) { return "failed-request", nil },
 		TTSWaitForSynthesis: func(context.Context, string) (map[string]any, error) {
 			return map[string]any{"status": tts.StatusFailed, "error": "provider refused synthesis"}, nil
@@ -4641,7 +4641,7 @@ func TestTTSSpeakNamesTheStepThatFailed(t *testing.T) {
 		{"playback failed: open speaker stream: example", http.StatusServiceUnavailable, "TTS playback failed: open speaker stream: example"},
 		{"synthesis failed: deepgram answered HTTP 400", http.StatusBadGateway, "TTS synthesis failed: deepgram answered HTTP 400"},
 	} {
-		h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{}, &ControlHooks{
+		h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{}, &ControlHooks{
 			TTSSpeak: func(string, string) (string, error) { return "failed-request", nil },
 			TTSWaitForSynthesis: func(context.Context, string) (map[string]any, error) {
 				return map[string]any{"status": tts.StatusFailed, "model": "tts-example", "voice": "Kore", "error": tc.status}, nil
@@ -4748,7 +4748,7 @@ func TestDeleteSessionHidesEveryMergedSourceRawPCM(t *testing.T) {
 			filepath.Join(audioDir, "later-source.pcm"),
 		},
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), checkedStore, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
+	h, err := piHandler(testStaticFS(t), NewHub(), checkedStore, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4776,7 +4776,7 @@ func TestDeleteSessionHidesEveryMergedSourceRawPCM(t *testing.T) {
 
 func TestDeleteSessionRestoresMergedSourcesWhenRowDeleteFails(t *testing.T) {
 	store, audioDir, raw := newMergedDeleteStore(t)
-	h, err := Handler(testStaticFS(t), NewHub(), &deleteSessionErrorStore{SQLiteStore: store, err: errors.New("database unavailable")}, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
+	h, err := piHandler(testStaticFS(t), NewHub(), &deleteSessionErrorStore{SQLiteStore: store, err: errors.New("database unavailable")}, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4804,7 +4804,7 @@ func TestDeleteSessionRestoresEarlierRawPCMWhenALaterHideFails(t *testing.T) {
 		return original(reservation)
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4842,7 +4842,7 @@ func TestDeleteSessionRefusesNestedMergeTarget(t *testing.T) {
 	if err := store.MergeSessions("outer", []string{"middle", "outer-sibling"}, started, started.Add(121*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4863,7 +4863,7 @@ func TestDeleteSessionRefusesAnActiveMergedSource(t *testing.T) {
 	if _, err := store.DB().Exec(`UPDATE sessions SET status = ? WHERE id = 'source'`, storage.SessionActive); err != nil {
 		t.Fatal(err)
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4886,7 +4886,7 @@ func TestRetryRefinementWithoutLocalAudioStartsRestore(t *testing.T) {
 		segments: map[string][]transcribe.Segment{},
 	}
 	started := make(chan string, 1)
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		RetryRefinement: func(_ context.Context, sessionID string) error {
 			started <- sessionID
 			return nil

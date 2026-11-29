@@ -31,7 +31,7 @@ func deleteModeHandler(t *testing.T, withSession bool, ran *[]string) http.Handl
 			return nil
 		}
 	}
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		DeleteSegment:     hook("text_and_audio"),
 		DeleteSegmentText: hook("text"),
 	}, "", nil)
@@ -101,7 +101,7 @@ func TestDeleteSegmentAPIAnswersARefusalForAnUnrefinedSession(t *testing.T) {
 				segments:       map[string][]transcribe.Segment{},
 			}
 			refuse := func(context.Context, string, int64, int) error { return tc.refusal }
-			handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{DeleteSegment: refuse, DeleteSegmentText: refuse}, "", nil)
+			handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{DeleteSegment: refuse, DeleteSegmentText: refuse}, "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -127,7 +127,7 @@ func TestDeleteSegmentAPIRequiresTranscriptRevision(t *testing.T) {
 		segments: map[string][]transcribe.Segment{},
 	}
 	called := false
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		DeleteSegmentText: func(context.Context, string, int64, int) error {
 			called = true
 			return nil
@@ -156,7 +156,7 @@ func TestDeleteSegmentAPIAllowsTextOnlyForAnUntimedSegment(t *testing.T) {
 		segments: map[string][]transcribe.Segment{},
 	}
 	deleted := false
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		DeleteSegmentText: func(_ context.Context, sessionID string, segmentID int64, revision int) error {
 			if sessionID != "s1" || segmentID != 42 || revision != 0 {
 				t.Fatalf("text deletion = session:%q segment:%d revision:%d", sessionID, segmentID, revision)
@@ -182,7 +182,7 @@ func TestDeleteSegmentAPIRefusesAudioForAnUntimedRevision(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 	called := false
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		DeleteSegment: func(context.Context, string, int64, int) error {
 			called = true
 			return nil
@@ -272,7 +272,7 @@ func TestDeleteSegmentAPIRefusesStaleRevision(t *testing.T) {
 		},
 		segments: map[string][]transcribe.Segment{},
 	}
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		DeleteSegmentText: func(context.Context, string, int64, int) error {
 			return storage.ErrStaleTranscriptRevision
 		},

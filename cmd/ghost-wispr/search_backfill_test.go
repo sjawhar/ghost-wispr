@@ -197,7 +197,7 @@ func TestASavedKeyIndexesTheSessionsTheStartMissed(t *testing.T) {
 	warnings := newWarningsRegistry()
 	indexer := newSearchIndexer(t.Context(), nil, client, model, cfg.Embedding.Model, store, warnings)
 	indexer.followSignIn(cfgStore)
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{}, "", nil, cfgStore)
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{}, "", nil, cfgStore)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +302,7 @@ func TestARoleSaveThenAKeySaveReachesTheSearchClients(t *testing.T) {
 	// saved last; the indexer follows embedding.model's sign-in.
 	onConfigChange(cfgStore, func(cfg *config.Config) { unitProviders.of(cfg) })
 	indexer.followSignIn(cfgStore)
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{}, "", nil, cfgStore)
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{}, "", nil, cfgStore)
 	if err != nil {
 		t.Fatal(err)
 	}

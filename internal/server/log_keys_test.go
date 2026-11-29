@@ -31,7 +31,7 @@ func TestNoServerLogRecordRepeatsAKey(t *testing.T) {
 	}()
 
 	checker := &MockHealthChecker{}
-	h, err := HandlerWithLogger(testStaticFS(t), hub, nil, &ControlHooks{}, "", checker, logger, nil)
+	h, err := fromThePi(HandlerWithLogger(testStaticFS(t), hub, nil, &ControlHooks{}, "", checker, logger, nil))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4,6 +4,32 @@ silence_timeout: 300s
 # The address tailscale serve publishes (provision.sh TAILSCALE_HOSTNAME): the web UI accepts
 # requests from pages there, and Envoy events link to sessions under it.
 public_url: https://ghost-wispr.tail12ec1c.ts.net
+# The API's authorization (README "API"): before any route runs, each request's principal, the
+# first of the Pi itself, the Google account of an ID token for public_url, and a member's
+# Tailscale login, is checked against these rows. Until enforce is true, a request the rows would
+# refuse is served and logged as AUTH-WOULD-REFUSE, except on /call and from the call pools'
+# subnet, 10.126.0.64/26, where the rows always hold. enforce turns true once 7 days of the log
+# (deploy/pi/auth-report.sh) name no caller left without a row or a token. A new developer box
+# identity (agent-infra box-identity) gets its row by a pull request.
+auth:
+  enforce: false
+  member_domains: [theorem.dev]
+  rows:
+    - {kind: pi, routes: api}
+    - {kind: member, routes: api}
+    - {kind: account, email: dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com, routes: api}
+    - {kind: account, email: dev-jason@autoformalization.iam.gserviceaccount.com, routes: api}
+    - {kind: account, email: dev-jason@theorem-research.iam.gserviceaccount.com, routes: api}
+    - {kind: account, email: dev-aengus@autoformalization.iam.gserviceaccount.com, routes: api}
+    - {kind: account, email: dev-rajashree@autoformalization.iam.gserviceaccount.com, routes: api}
+    - {kind: account, email: dev-archana@autoformalization.iam.gserviceaccount.com, routes: api}
+    - {kind: account, email: dev-harshikaa@theorem-research.iam.gserviceaccount.com, routes: api}
+    - {kind: account, email: dev-tewaro@theorem-research.iam.gserviceaccount.com, routes: api}
+    - {kind: account, email: dev-adria@theorem-research.iam.gserviceaccount.com, routes: api}
+    - {kind: account, email: nickolai-agent@theorem-research.iam.gserviceaccount.com, routes: api}
+    # The call pool's bridge, which takes /call from the test pool's.
+    - {kind: account, email: ghost-wispr-call@theorem-agent-infra.iam.gserviceaccount.com, routes: call, call_preference: true}
+    - {kind: account, email: ghost-wispr-call-test@theorem-agent-infra.iam.gserviceaccount.com, routes: call}
 # The office's recording rules: the web UI shows each under Recording rules, as written here.
 recording_rules:
   - Record only while the light is on.
@@ -144,3 +170,19 @@ concierge:
   model: vertex/gemini-3.5-flash-lite
   dispatch_url: https://dispatch.tail12ec1c.ts.net
   envoy_url: http://envoy-hub.tail12ec1c.ts.net:9020
+# What the Pi gives the call bridge in its first message: the bot's name, the notices the bot posts
+# in the meeting's chat (each at most 500 characters, a paused notice with the resume hint or
+# office_only after it too), and the jitter buffer's target, which both sides use.
+call:
+  bot_name: "Ghost Wispr (recording for Theorem)"
+  jitter_target_ms: 80
+  notices:
+    consent: "Ghost Wispr is recording this meeting for Theorem staff. Its notes go to its Google Drive folder and its web page, which only Theorem staff read. To pause it, type 'wispr pause' here, or press the button in the office."
+    paused_open: "Ghost Wispr is paused and records nothing. The call still hears the office."
+    paused_closed: "Ghost Wispr is paused and records nothing. The office's microphone is closed."
+    starts_paused: "The office is paused, so the call does not hear it. Ghost Wispr records nothing until it resumes."
+    starts_closed: "The office's microphone is closed, so the call does not hear it. Ghost Wispr records nothing. Only the office can open its microphone."
+    resume_hint: "Type 'wispr resume' to resume."
+    office_only: "Only the office can open its microphone."
+    resumed: "Ghost Wispr is recording again."
+    lost: "Ghost Wispr lost the office and left the call."

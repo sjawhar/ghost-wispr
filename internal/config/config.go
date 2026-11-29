@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/sjawhar/ghost-wispr/internal/logging"
 
@@ -149,6 +150,111 @@ type Concierge struct {
 	EnvoyURL    string `yaml:"envoy_url"`
 }
 
+// The principals an authorization row (Auth) names, and the two sets of
+// routes a row admits its principal to.
+const (
+	// PrincipalPi is the unit itself: a request on the loopback with no
+	// X-Forwarded-For header, which Tailscale Serve sets on each request it
+	// passes.
+	PrincipalPi = "pi"
+	// PrincipalMember is a Tailscale login in one of Auth.MemberDomains.
+	PrincipalMember = "member"
+	// PrincipalAccount is the Google account that a valid Google ID token
+	// names, matched to the row's email exactly.
+	PrincipalAccount = "account"
+	// RoutesCall is /call alone, the call bridge's link.
+	RoutesCall = "call"
+	// RoutesAPI is every route but /call.
+	RoutesAPI = "api"
+)
+
+// Auth is the API's authorization table (README "API"): which principal may
+// use which routes. With no rows, or no public_url, the unit serves itself
+// and tailnet addresses alone, and refuses /call.
+type Auth struct {
+	// Enforce refuses each request the table does not admit. While it is
+	// false, such a request is served and logged as AUTH-WOULD-REFUSE,
+	// except on /call and from the call pools' subnet, where the table
+	// always applies.
+	Enforce bool `yaml:"enforce"`
+	// MemberDomains are the domains of the members' Tailscale logins: a
+	// login is a member's when the part after its last @ is one of them,
+	// exactly.
+	MemberDomains []string  `yaml:"member_domains"`
+	Rows          []AuthRow `yaml:"rows"`
+}
+
+// AuthRow admits one principal to one set of routes.
+type AuthRow struct {
+	Kind string `yaml:"kind"` // PrincipalPi, PrincipalMember or PrincipalAccount
+	// Email is an account row's Google account, as its ID token's email
+	// claim names it.
+	Email  string `yaml:"email,omitempty"`
+	Routes string `yaml:"routes"` // RoutesCall or RoutesAPI
+	// CallPreference marks the account that takes /call from a holder
+	// without it.
+	CallPreference bool `yaml:"call_preference,omitempty"`
+}
+
+// Call holds what the unit gives the call bridge in its first message: the
+// bot's name, the notices the bot posts in the meeting's chat, and the
+// jitter buffer's target, which both sides use. The texts may name the
+// company, so they are settings, never the bridge's own.
+type Call struct {
+	BotName        string  `yaml:"bot_name"`
+	JitterTargetMS int     `yaml:"jitter_target_ms"`
+	Notices        Notices `yaml:"notices"`
+}
+
+// HasTexts reports whether c holds every call text: the bot's name and each
+// notice. Load withholds them all, leaving each one empty, when one is
+// missing or longer than a chat message takes, so the unit gives the bridge
+// every text or none, and the bridge makes no bot without them.
+func (c *Call) HasTexts() bool {
+	for _, text := range c.texts() {
+		if text.value == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// callText is one call text and its setting.
+type callText struct{ key, value string }
+
+// texts are c's texts, each with its setting, the bot's name first.
+func (c *Call) texts() []callText {
+	n := &c.Notices
+	return []callText{
+		{"call.bot_name", c.BotName},
+		{"call.notices.consent", n.Consent},
+		{"call.notices.paused_open", n.PausedOpen},
+		{"call.notices.paused_closed", n.PausedClosed},
+		{"call.notices.starts_paused", n.StartsPaused},
+		{"call.notices.starts_closed", n.StartsClosed},
+		{"call.notices.resume_hint", n.ResumeHint},
+		{"call.notices.office_only", n.OfficeOnly},
+		{"call.notices.resumed", n.Resumed},
+		{"call.notices.lost", n.Lost},
+	}
+}
+
+// Notices are the texts the bot posts in the meeting's chat. A paused notice
+// (PausedOpen, PausedClosed, StartsPaused) is posted with ResumeHint after
+// it when a chat pause made the pause, and PausedClosed with OfficeOnly
+// after it otherwise, each joined by one space.
+type Notices struct {
+	Consent      string `yaml:"consent"`
+	PausedOpen   string `yaml:"paused_open"`
+	PausedClosed string `yaml:"paused_closed"`
+	StartsPaused string `yaml:"starts_paused"`
+	StartsClosed string `yaml:"starts_closed"`
+	ResumeHint   string `yaml:"resume_hint"`
+	OfficeOnly   string `yaml:"office_only"`
+	Resumed      string `yaml:"resumed"`
+	Lost         string `yaml:"lost"`
+}
+
 type Config struct {
 	DBPath                string   `yaml:"db_path"`
 	AudioDir              string   `yaml:"audio_dir"`
@@ -188,6 +294,8 @@ type Config struct {
 	TTS                           TTS                 `yaml:"tts"`
 	Voice                         Voice               `yaml:"voice"`
 	Concierge                     Concierge           `yaml:"concierge"`
+	Auth                          Auth                `yaml:"auth"`
+	Call                          Call                `yaml:"call"`
 
 	// Secrets — env vars only, never serialized to YAML.
 	// ProviderKeys are the keys of the api_key providers, by the variable
@@ -241,6 +349,9 @@ func defaults() Config {
 			DGAgent:               DGAgent{Provider: "deepgram"},
 			PausedListenerThreads: 1,
 		},
+		// The bridge refuses a first message with no jitter target, and
+		// 80 ms is the target before the link is measured.
+		Call: Call{JitterTargetMS: 80},
 	}
 }
 
@@ -781,7 +892,81 @@ func validate(cfg *Config) []string {
 	}
 
 	warnings = append(warnings, validateVoice(cfg)...)
+	warnings = append(warnings, validateAuth(&cfg.Auth)...)
+	warnings = append(warnings, validateCall(&cfg.Call)...)
 	return warnings
+}
+
+// validateAuth leaves out, with a warning, each authorization row that
+// admits nobody: one whose principal or routes the authorizer does not know,
+// or an account row with no email. A typo would otherwise leave its caller
+// refused with nothing saying why.
+func validateAuth(a *Auth) []string {
+	var warnings []string
+	var kept []AuthRow
+	for i, row := range a.Rows {
+		var fault string
+		switch {
+		case row.Kind != PrincipalPi && row.Kind != PrincipalMember && row.Kind != PrincipalAccount:
+			fault = fmt.Sprintf("kind %q is none of pi, member and account", row.Kind)
+		case row.Routes != RoutesCall && row.Routes != RoutesAPI:
+			fault = fmt.Sprintf("routes %q is neither call nor api", row.Routes)
+		case row.Kind == PrincipalAccount && row.Email == "":
+			fault = "an account row needs the account's email"
+		}
+		if fault != "" {
+			warnings = append(warnings, fmt.Sprintf("auth.rows[%d]: %s — the row admits nobody, and is left out.", i, fault))
+			continue
+		}
+		kept = append(kept, row)
+	}
+	a.Rows = kept
+	return warnings
+}
+
+// noticeLimit is the most characters Meet takes in one chat message.
+const noticeLimit = 500
+
+// validateCall withholds every call text, with a warning that names each
+// fault, when one is missing, or when a notice, alone or with the text
+// posted after it, is over noticeLimit: the bot would post a cut notice, or
+// none. The unit still starts and records; it offers no call until the
+// texts are corrected. A config that sets no call text has none to check.
+func validateCall(c *Call) []string {
+	texts := c.texts()
+	var missing []string
+	for _, text := range texts {
+		if text.value == "" {
+			missing = append(missing, text.key+" is empty")
+		}
+	}
+	if len(missing) == len(texts) {
+		return nil
+	}
+	if len(missing) > 0 {
+		c.BotName, c.Notices = "", Notices{}
+		return []string{"The call texts are withheld, so no bot joins a call, until every one is set: " + strings.Join(missing, "; ") + "."}
+	}
+	n := &c.Notices
+	posted := make([]callText, 0, len(texts)+4)
+	posted = append(posted, texts[1:]...)
+	posted = append(posted,
+		callText{"call.notices.paused_open with call.notices.resume_hint after it", n.PausedOpen + " " + n.ResumeHint},
+		callText{"call.notices.paused_closed with call.notices.resume_hint after it", n.PausedClosed + " " + n.ResumeHint},
+		callText{"call.notices.paused_closed with call.notices.office_only after it", n.PausedClosed + " " + n.OfficeOnly},
+		callText{"call.notices.starts_paused with call.notices.resume_hint after it", n.StartsPaused + " " + n.ResumeHint},
+	)
+	var over []string
+	for _, text := range posted {
+		if count := utf8.RuneCountInString(text.value); count > noticeLimit {
+			over = append(over, fmt.Sprintf("%s is %d characters", text.key, count))
+		}
+	}
+	if len(over) == 0 {
+		return nil
+	}
+	c.BotName, c.Notices = "", Notices{}
+	return []string{fmt.Sprintf("The call texts are withheld, so no bot joins a call, until each notice is at most %d characters, the most Meet takes in one chat message: %s.", noticeLimit, strings.Join(over, "; "))}
 }
 
 // validateVoice warns about a voice that cannot speak as configured.

@@ -35,7 +35,7 @@ func TestR13MergeRouteRefinesBeforeDeletion(t *testing.T) {
 		}
 	}
 	refined := make(chan struct{}, 1)
-	h, err := server.Handler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), store, &server.ControlHooks{
+	h, err := piHandler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), store, &server.ControlHooks{
 		OnSessionMerged: func(_ context.Context, sessionID string) {
 			session, err := store.GetSession(sessionID)
 			if err != nil {

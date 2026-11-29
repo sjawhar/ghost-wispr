@@ -15,7 +15,7 @@ import (
 func serveJoined(t *testing.T, hooks *ControlHooks, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	store := &apiStoreStub{sessions: map[string]storage.Session{"s1": {ID: "s1", Status: storage.SessionActive}}}
-	h, err := Handler(testStaticFS(t), NewHub(), store, hooks, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, hooks, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}

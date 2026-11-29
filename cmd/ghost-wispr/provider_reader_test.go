@@ -96,7 +96,7 @@ func TestAStaleReaderDoesNotRestoreAReplacedKey(t *testing.T) {
 	}
 	queries := searchQueryClient(client, cfg.Embedding.Model, newWarningsRegistry())
 	onConfigChange(cfgStore, func(cfg *config.Config) { unitProviders.of(cfg) })
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{}, "", nil, cfgStore)
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{}, "", nil, cfgStore)
 	if err != nil {
 		t.Fatal(err)
 	}

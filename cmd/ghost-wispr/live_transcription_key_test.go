@@ -100,7 +100,7 @@ func TestAReconnectAfterAKeySaveUsesTheSavedKey(t *testing.T) {
 	unitProviders.follow(cfgStore)
 	t.Cleanup(func() { unitProviders.follow(nil) })
 	onConfigChange(cfgStore, func(cfg *config.Config) { unitProviders.of(cfg) })
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{}, "", nil, cfgStore)
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{}, "", nil, cfgStore)
 	if err != nil {
 		t.Fatal(err)
 	}

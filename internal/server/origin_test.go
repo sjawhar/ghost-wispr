@@ -24,7 +24,7 @@ func originTestHandler(t *testing.T, called *[]string, cfgStore ...*config.Store
 		segments:       map[string][]transcribe.Segment{},
 	}
 	record := func(name string) { *called = append(*called, name) }
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		Pause:  func() error { record("pause"); return nil },
 		Close:  func() error { record("close"); return nil },
 		Resume: func() error { record("resume"); return nil },

@@ -95,7 +95,7 @@ Settings live in `ghost-wispr.yaml`, the release config (see `ghost-wispr.yaml.e
 
 The settings page saves its changes in the local settings file, `ghost-wispr.local.yaml`, beside `ghost-wispr.yaml`. For `GHOST_WISPR_CONFIG=/srv/unit.yaml`, the file is `/srv/unit.local.yaml`. Ghost Wispr reads that file over the release config: a map merges key by key, and any other value, a list too, replaces the release value. A save writes only the settings it changes, into the file as it is: settings saved before stay. A setting saved back to the release config's value leaves the file, and the file goes when no setting is left. A summary preset is a map too: a save writes only the preset fields it changed, so a new release config can still change the preset's other fields. A preset deleted on the page stays deleted, the built-in `default` preset too. A save never writes `ghost-wispr.yaml`, so a new release config keeps the saved settings. A save never writes a value that an environment variable gives, such as `GHOST_WISPR_JABRA_MUTE_BUTTON` in `.env`: the variable applies while it is set, and once it is removed, the saved setting or the release config's applies. To remove the saved settings, delete `ghost-wispr.local.yaml` and restart Ghost Wispr.
 
-In `ghost-wispr.local.yaml`, `null` deletes an entry of `providers`, of `summarization.presets` or of a provider's `labels`. A `null` on another setting, such as `voice: null`, is an error. When Ghost Wispr cannot read or parse `ghost-wispr.local.yaml`, or a value in it does not fit its setting, it warns at start and in `GET /api/status`, and uses the release config alone. The warning, `local_settings` in `GET /api/config` and the refusal of a save give the kind of fault and, where yaml names one, its line, such as `a value that does not fit its setting at line 4` or `not valid YAML near line 2`, and never a value or a key of the file: any client that reaches the recorder can read the first two when `GHOST_WISPR_AUTH_TOKEN` is unset. Until you correct or remove that file and restart Ghost Wispr, each save on the settings page (`PATCH /api/config`) is refused with 400, so a save does not replace the settings in the file.
+In `ghost-wispr.local.yaml`, `null` deletes an entry of `providers`, of `summarization.presets` or of a provider's `labels`. A `null` on another setting, such as `voice: null`, is an error. When Ghost Wispr cannot read or parse `ghost-wispr.local.yaml`, or a value in it does not fit its setting, it warns at start and in `GET /api/status`, and uses the release config alone. The warning, `local_settings` in `GET /api/config` and the refusal of a save give the kind of fault and, where yaml names one, its line, such as `a value that does not fit its setting at line 4` or `not valid YAML near line 2`, and never a value or a key of the file: every caller the API serves ([Who may use the API](#who-may-use-the-api)) can read the first two. Until you correct or remove that file and restart Ghost Wispr, each save on the settings page (`PATCH /api/config`) is refused with 400, so a save does not replace the settings in the file.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
@@ -888,11 +888,59 @@ provisioning steps, the update's lines and the acceptance checks.
 | `GET` | `/api/status` | `paused` (the switch: on in listening and in closed), `capturing` (audio is flowing), `capture_state` (`paused` in closed, `listening` while only the paused listener holds the microphone, `light_unavailable` while the switch is on but the recording light is missing or does not read back red, `resuming` from a resume until the microphone has started, or the start failed, for at most 30 s, or for as long as the microphone waits for speech on the Jabra to end before it opens (Deepgram then connects in the background), `stalled`, `mic_unavailable`, `no_audio` once no audio has reached the recording for 2 s: the microphone is closed, and the light off, until it opens again, or `capturing`), `kept_raw_recordings` and `kept_raw_bytes` (every raw `.pcm` recording the app keeps: those of sessions that ended without a recording, which it tries again to save after every Drive sync sweep, those beside a saved recording, which it erases once Drive has it, and those it neither saves nor erases), `kept_raw_by_hand` (the sessions of those last ones, which wait for a person), `gc_hold` (null, or the last GC pass held back because Drive sync is off, has no folder, or cannot verify that Drive still has the session audio), `unverified_sessions` (sessions an earlier version synced that GC keeps until a sync re-checks their Drive documents), `unit_only_sessions` (sessions kept on this unit only, with their audio, because their Drive folder is gone or unreadable; with a warning while there are any), and the active session |
 | `WS` | `/ws` | Real-time events (transcripts, session state) |
 
-With no `GHOST_WISPR_AUTH_TOKEN`, as on the Pi, tailnet membership is the only access control. So that a page on another site,
-open in a tailnet member's browser, cannot use it, the `/ws` handshake and every `POST`, `PATCH`,
-`PUT` and `DELETE` whose `Origin` header names another site (or `null`) get `403`. The accepted
-origins are the host the request came to and `public_url`. A client that sends no `Origin`, such
-as `curl` or an agent, is not affected.
+### Who may use the API
+
+Before any route runs, Ghost Wispr resolves who each request comes from, the first of:
+
+1. **The unit itself**: a request on the loopback with no `X-Forwarded-For` header, such as the
+   nightly update's reads of `/api/status`. Tailscale Serve sets that header on each request it
+   passes, to the client's one address, which is then the request's source. A request whose
+   header holds more than one address, or one that is not an address, is nobody's.
+2. **A Google account**: a request with `Authorization: Bearer <Google ID token>`. The token must be
+   signed RS256 with Google's keys, which the unit fetches from Google and keeps for the max-age of
+   their answer, for the audience `public_url`, unexpired, from Google's issuer, with a verified
+   `email`, which names the account. A token that fails any of these is refused, and the request
+   never falls back to another identity. With no `public_url`, every token is refused.
+3. **A member**: a request through Serve from a tailnet address, with the `Tailscale-User-Login` that
+   Serve sets for a person's own device, whose domain, the part after its last `@`, is one of
+   `auth.member_domains`.
+4. **Nobody**: anything else, such as a tagged device or a routed address with no token.
+
+The table `auth` in `ghost-wispr.yaml` says which of them may use which routes. Each row names a
+kind, `pi`, `member`, or `account` with the account's exact `email`, and its routes: `api`, every
+route but `/call`, or `call`, `/call` alone, the call bridge's link. `call_preference` marks the
+account that takes `/call` from another holder. A caller the table does not name gets `401`, and a
+caller on a route outside its row gets `403`. The settings page cannot change the table.
+
+```yaml
+auth:
+  enforce: false
+  member_domains: [example.com]
+  rows:
+    - {kind: pi, routes: api}
+    - {kind: member, routes: api}
+    - {kind: account, email: agent-box@example-project.iam.gserviceaccount.com, routes: api}
+    - {kind: account, email: call-bridge@example-project.iam.gserviceaccount.com, routes: call, call_preference: true}
+```
+
+While `enforce` is false, a request the table would refuse is served, and logged as
+`AUTH-WOULD-REFUSE` with its kind, principal, route pattern and source, so each caller that needs a
+row or a token shows before the table is enforced. `/call`, and each request from the call pools'
+subnet, `10.126.0.64/26`, are refused from the start. Each refusal is logged as `AUTH-REFUSED`, and
+an `AUTH-COUNT` line each hour counts the requests served and refused by kind and by source range.
+No line holds a query, a body or the `Authorization` header. An agent on a Google Cloud VM gets its
+token from the VM's metadata server with `format=full`, or with
+`gcloud auth print-identity-token --audiences=<public_url> --include-email`.
+
+With no table, or no `public_url`, the unit refuses `/call` and each request from outside the
+tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) but its own, and serves the rest. Basic auth, when
+`GHOST_WISPR_AUTH_TOKEN` is set, applies before the table.
+
+So that a page on another site, open in a member's browser, cannot use the API with that member's
+login, a WebSocket handshake (`/ws`, `/call`) and every `POST`, `PATCH`, `PUT` and `DELETE` whose
+`Origin` header names another site (or `null`) get `403`. The accepted origins are the host the
+request came to and `public_url`. A client that sends no `Origin`, such as `curl`, an agent or the
+call bridge, is not affected.
 
 ### Envoy events
 

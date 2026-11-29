@@ -44,7 +44,7 @@ func TestSettingsFollowTheLastOfTwoConcurrentChanges(t *testing.T) {
 		defer mu.Unlock()
 		applied = cfg.SilenceTimeout
 	})
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), db, &server.ControlHooks{}, "", nil, cfgStore)
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), db, &server.ControlHooks{}, "", nil, cfgStore)
 	if err != nil {
 		t.Fatalf("handler: %v", err)
 	}

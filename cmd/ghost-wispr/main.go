@@ -2057,6 +2057,10 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		deepgramHealth = &resilientClientProxy{ref: &resilientRef}
 	}
 	healthChecker := server.NewDefaultHealthChecker(deepgramHealth, store, micStatus, captureReadiness{capture: capture, mic: micStatus}, llmTracker)
+	// The API's one authorization, of the loaded config's table, which the
+	// settings page cannot change; its AUTH-COUNT line is written each hour
+	// while the app runs (README "API").
+	wireAuthorization(ctx, controlHooks, cfg.Auth, cfg.PublicURL, appLogger, time.Hour)
 	handler, err := server.HandlerWithLogger(assets, hub, store, controlHooks, authToken, healthChecker, appLogger, searchQueryClient(embeddingClient, cfg.Embedding.Model, warningRegistry), cfgStore)
 	if err != nil {
 		panic(fmt.Sprintf("build http handler failed: %v", err))
@@ -2613,4 +2617,14 @@ func waitWhilePaused(ctx context.Context, capture *captureGate, logf func(string
 		}
 	}
 	return capture.waitResumed(ctx)
+}
+
+// wireAuthorization sets hooks.Authorizer, the server's one authorization,
+// to that of table, for Google ID tokens whose audience is publicURL,
+// checked with Google's published keys (idtoken). It writes that
+// authorizer's AUTH-COUNT line each period until ctx ends: the handler
+// built with hooks counts its requests there.
+func wireAuthorization(ctx context.Context, hooks *server.ControlHooks, table config.Auth, publicURL string, logger *slog.Logger, every time.Duration) {
+	hooks.Authorizer = server.NewAuthorizer(table, publicURL, server.GoogleTokenValidator(), logger, time.Now)
+	go hooks.Authorizer.RunCounts(ctx, every)
 }

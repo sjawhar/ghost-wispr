@@ -37,7 +37,7 @@ func TestAPIStatusReportsAGCHold(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+			h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 				sessionsByDate: map[string][]storage.Session{},
 				sessions:       map[string]storage.Session{},
 				segments:       map[string][]transcribe.Segment{},
@@ -87,7 +87,7 @@ func TestAPIStatusReportsUnverifiedSessions(t *testing.T) {
 		1: "1 older session is kept until its Drive documents are re-checked, the next time it is synced (when its title or summary changes).",
 		3: "3 older sessions are kept until their Drive documents are re-checked, each the next time it is synced (when its title or summary changes).",
 	} {
-		h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+		h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 			sessionsByDate: map[string][]storage.Session{},
 			sessions:       map[string]storage.Session{},
 			segments:       map[string][]transcribe.Segment{},
@@ -123,7 +123,7 @@ func TestAPIStatusReportsSessionsKeptOnThisUnitOnly(t *testing.T) {
 		1: "1 session is kept on this unit only, because its Drive folder is gone or unreadable; retry sync once the folder is back, or, if its Drive folder was deleted on purpose, remove the session from this unit",
 		3: "3 sessions are kept on this unit only, because their Drive folder is gone or unreadable; retry sync once the folder is back, or, if a session's Drive folder was deleted on purpose, remove the session from this unit",
 	} {
-		h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{
+		h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
 			sessionsByDate: map[string][]storage.Session{},
 			sessions:       map[string]storage.Session{},
 			segments:       map[string][]transcribe.Segment{},

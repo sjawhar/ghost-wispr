@@ -223,7 +223,7 @@ func TestNoRequestWritesTheStoreAfterTheStop(t *testing.T) {
 		},
 	})
 	wireSegmentDeletion(hooks, warnings, refused, deletion)
-	handler, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, hooks, "", nil, cfgStore)
+	handler, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, hooks, "", nil, cfgStore)
 	if err != nil {
 		t.Fatal(err)
 	}

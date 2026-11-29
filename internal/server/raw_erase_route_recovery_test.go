@@ -54,7 +54,7 @@ func TestDeleteSessionRouteRestoresMergedRawAfterStopBeforeCommit(t *testing.T) 
 	audioDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store := routeMergedStore(t, dbPath, audioDir)
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestDeleteSessionRouteReusesAReservedRawErase(t *testing.T) {
 		close(finished)
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestDeleteSessionRetryKeepsItsReservationWhenTheRowDeleteRefuses(t *testing
 		t.Fatal(err)
 	}
 
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, audioDir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestDeleteSessionZeroesRawWhenItsRowDisappears(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = held.Close() })
-	h, err := Handler(testStaticFS(t), NewHub(), rowGoneStore{store}, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, dir))
+	h, err := piHandler(testStaticFS(t), NewHub(), rowGoneStore{store}, &ControlHooks{}, "", nil, configStoreWithAudioDir(t, dir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +299,7 @@ func TestDeleteSessionRefreshesRawWarningWhenFreshRestoreFails(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 	refreshed := false
-	h, err := Handler(testStaticFS(t), NewHub(), &deleteSessionErrorStore{SQLiteStore: store, err: errors.New("row delete failed")}, &ControlHooks{
+	h, err := piHandler(testStaticFS(t), NewHub(), &deleteSessionErrorStore{SQLiteStore: store, err: errors.New("row delete failed")}, &ControlHooks{
 		RefreshRawEraseWarnings: func() { refreshed = true },
 	}, "", nil, configStoreWithAudioDir(t, dir))
 	if err != nil {
