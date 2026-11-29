@@ -68,6 +68,49 @@ func TestTheBotLeavesAfter2MinutesWithoutTheLink(t *testing.T) {
 	}
 }
 
+// A link that is back, even for less than one of the watchdog's ticks, ends
+// the loss: the next loss counts its 2 minutes from its own start. A link
+// back 119.1 s into a loss and down again 100 ms later, before the next tick
+// saw it up, must not leave 2 s into the new loss with the old loss's start.
+// Control: the same link back through a tick, which the watchdog saw.
+func TestALinkBackBetweenTicksStartsTheLossAgain(t *testing.T) {
+	for _, throughATick := range []bool{false, true} {
+		name := "back between two ticks"
+		if throughATick {
+			name = "control: back through a tick"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, _ := joinOneBot(t)
+			h.inCall()
+			h.linkDown()
+			h.advance(119 * time.Second)
+			h.clk.Advance(100 * time.Millisecond)
+			h.linkUp(botPiHello(botTexts()))
+			if !h.b.linkAlive() {
+				t.Fatal("the link that came back shares no link version")
+			}
+			if throughATick {
+				h.advance(time.Second)
+			}
+			h.clk.Advance(100 * time.Millisecond)
+			h.linkDown()
+			secondDownAt := h.clk.Now()
+			h.advance(3 * time.Second)
+			if leaves := h.api.callsOf("Leave"); len(leaves) != 0 {
+				t.Fatalf("the bot left %v into a new loss after the link came back, want 2 minutes", leaves[0].At.Sub(secondDownAt))
+			}
+			h.advance(2 * time.Minute)
+			leaves := h.api.callsOf("Leave")
+			if len(leaves) != 1 {
+				t.Fatalf("leaves 2 minutes into the new loss = %d, want 1", len(leaves))
+			}
+			if d := leaves[0].At.Sub(secondDownAt); d < 2*time.Minute || d > 2*time.Minute+2*time.Second {
+				t.Fatalf("the bot left %v into the new loss, want 2 minutes", d)
+			}
+		})
+	}
+}
+
 // lostPendingBot starts a bridge whose event starts 4 minutes after it, puts
 // the link up, and gives the bot it made, scheduled for its join_at at the
 // event's start, and that join_at.

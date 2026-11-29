@@ -209,8 +209,8 @@ type bridge struct {
 	// helloPub is the bridge's hello the loop gave a link that answers the
 	// Pi's hellos itself (helloAnswerer) last; nil before.
 	helloPub *call.Hello
-	// linkDownAt is the first tick that found the link down since it was
-	// last up; zero while it is up (lost.go).
+	// linkDownAt is the first tick that found the link down since its last
+	// link-up with a common version; zero while it is up (lost.go, onLink).
 	linkDownAt time.Time
 	// statsNext is when the call's next LINK-STATS line is due; zero outside
 	// a call (linkstats.go).
@@ -707,11 +707,19 @@ func (b *bridge) post(ctx context.Context, lb *liveBot, text, kind string) bool 
 // onLink takes the Pi's messages. Each hello is a link-up: the bridge answers
 // it first with its own hello (A1), unless the link answered it already,
 // then sends what waited, the owed controls the link before it took and may
-// have lost included, then makes a pass. The link answers the Pi's pings
-// itself (link.go); the Pi's other messages are later slices' work.
+// have lost included, then makes a pass. A hello that shares a link version
+// ends the loss the watchdog counts (lost.go), even when the link drops again
+// before its next tick, so the next loss counts its 2 minutes from its own
+// start. The link answers the Pi's pings itself (link.go); the Pi's other
+// messages are later slices' work.
 func (b *bridge) onLink(ctx context.Context, m call.Message) {
 	if m.Control == nil || m.Control.Type != call.TypeHello {
 		return
+	}
+	if m.Control.Hello != nil {
+		if _, ok := call.Choose(call.Accepted, m.Control.Hello.LinkVersions); ok {
+			b.linkDownAt = time.Time{}
+		}
 	}
 	b.resendSent()
 	now := b.clock.Now()
