@@ -552,8 +552,9 @@ apt_line=$(line_of 'install -y --no-install-recommends') || fail 'the release jo
 probe_line=$(line_of '# probe-build-command:start')
 ((apt_line < probe_line && probe_line < upload_line)) \
   || fail "the audio packages install at line $apt_line, the probe builds at $probe_line and the upload is at $upload_line of the job"
-mkdir -- "$work/go-bin"
-cat >"$work/go-bin/go" <<'EOF'
+# Its own directory: the arm64 build's case above made go-bin with a fake go of its own.
+mkdir -- "$work/probe-go-bin"
+cat >"$work/probe-go-bin/go" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >"$FAKE_GO_ARGS"
 out=
@@ -564,8 +565,8 @@ done
 [[ -n $out ]] || { echo 'fake go: no -o' >&2; exit 2; }
 printf '#!/bin/sh\necho fake probe\n' >"$out"
 EOF
-chmod 0755 "$work/go-bin/go"
-(cd -- "$checkout" && BUILD_SHA=$commit FAKE_GO_ARGS=$work/go.args PATH="$work/go-bin:$PATH" \
+chmod 0755 "$work/probe-go-bin/go"
+(cd -- "$checkout" && BUILD_SHA=$commit FAKE_GO_ARGS=$work/go.args PATH="$work/probe-go-bin:$PATH" \
   bash --noprofile --norc -eo pipefail "$work/probe-step.sh") || fail "the probe step exited $?"
 mapfile -t go_args <"$work/go.args"
 [[ ${go_args[0]:-} == build ]] || fail "the probe step ran go ${go_args[*]}, not go build"
