@@ -90,7 +90,7 @@ func (s *callSocket) serve(w http.ResponseWriter, r *http.Request) {
 		return // the bridge gave up before /call was free, and reads no answer
 	}
 	if h == nil {
-		s.logger.Info(fmt.Sprintf("CALL-REFUSED bridge=%s holder=%s status=409", logName(bridge.Account), logName(holder.Account)))
+		s.logger.Info(fmt.Sprintf("CALL-REFUSED bridge=%s holder=%s status=409", LogName(bridge.Account), LogName(holder.Account)))
 		writeJSONError(w, http.StatusConflict, "another call bridge holds /call")
 		return
 	}
@@ -137,7 +137,7 @@ func (s *callSocket) take(ctx context.Context, bridge CallBridge) (*callHolder, 
 	s.holder = h
 	s.mu.Unlock()
 	if old != nil {
-		s.logger.Info(fmt.Sprintf("CALL-TAKEN bridge=%s from=%s", logName(bridge.Account), logName(old.bridge.Account)))
+		s.logger.Info(fmt.Sprintf("CALL-TAKEN bridge=%s from=%s", LogName(bridge.Account), LogName(old.bridge.Account)))
 		old.cancel()
 		select {
 		case <-old.done:

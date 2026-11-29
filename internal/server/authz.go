@@ -249,7 +249,13 @@ type Authorizer struct {
 	domains   map[string]bool
 	validator TokenValidator
 	log       *slog.Logger
-	now       func() time.Time
+	// audit writes the AUTH- lines whatever log_level says (unleveled): the
+	// observe report (deploy/pi/auth-report.sh) counts a day whose
+	// AUTH-COUNT lines cover it, so a level that dropped the would-refuse
+	// lines between two counts, or the counts, would read as a caller the
+	// table admits, or a day unobserved.
+	audit *slog.Logger
+	now   func() time.Time
 	// startFailed logs, once for the unit's run, that the validator could
 	// not be made: it is tried again at each token, which a line each time
 	// would flood the journal with, as the bridge dials every second.
@@ -267,9 +273,10 @@ type authCount struct {
 }
 
 // NewAuthorizer is the authorization of cfg's table, for tokens whose
-// audience is audience (public_url), checked by v. It logs to log, and
-// takes the time from now.
+// audience is audience (public_url), checked by v. It logs to log, its
+// AUTH- lines whatever log's level, and takes the time from now.
 func NewAuthorizer(cfg config.Auth, audience string, v TokenValidator, log *slog.Logger, now func() time.Time) *Authorizer {
+	log = logging.WithModule(log, "server")
 	a := &Authorizer{
 		enforce:   cfg.Enforce,
 		table:     len(cfg.Rows) > 0,
@@ -278,7 +285,8 @@ func NewAuthorizer(cfg config.Auth, audience string, v TokenValidator, log *slog
 		preferred: cfg.CallPreferred(),
 		domains:   map[string]bool{},
 		validator: v,
-		log:       logging.WithModule(log, "server"),
+		log:       log,
+		audit:     slog.New(unleveled{log.Handler()}),
 		now:       now,
 	}
 	for _, row := range cfg.Rows {
@@ -315,13 +323,13 @@ func (a *Authorizer) Wrap(mux *http.ServeMux, next http.Handler) http.Handler {
 		a.tally(p, source, status != 0 && holds)
 		if status != 0 {
 			_, pattern := mux.Handler(r)
-			fields := fmt.Sprintf("kind=%s principal=%s route=%s source=%s", p.Kind, logName(p.Name), strconv.Quote(pattern), source)
+			fields := fmt.Sprintf("kind=%s principal=%s route=%s source=%s", p.Kind, LogName(p.Name), strconv.Quote(pattern), source)
 			if holds {
-				a.log.Warn(fmt.Sprintf("AUTH-REFUSED %s status=%d", fields, status))
+				a.audit.Warn(fmt.Sprintf("AUTH-REFUSED %s status=%d", fields, status))
 				refuse(w, status)
 				return
 			}
-			a.log.Info("AUTH-WOULD-REFUSE " + fields)
+			a.audit.Info("AUTH-WOULD-REFUSE " + fields)
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
 	})
@@ -474,10 +482,11 @@ func refuse(w http.ResponseWriter, status int) {
 	writeJSONError(w, status, "this caller may not use this route")
 }
 
-// logName is a principal's name as the auth log writes it: quoted when it
-// holds anything but letters, digits and @._+-, so a name cannot pass for
-// another field.
-func logName(name string) string {
+// LogName is a principal's name, an account's email, as the log writes it:
+// quoted when it holds anything but letters, digits and @._+-, so a name
+// cannot pass for another field. The call link's lines write a bridge's
+// account with it too.
+func LogName(name string) string {
 	if name != "" && !strings.ContainsFunc(name, quotedInLog) {
 		return name
 	}
@@ -509,10 +518,24 @@ func (a *Authorizer) LogCount() {
 	count := a.count
 	a.count = authCount{}
 	a.mu.Unlock()
-	a.log.Info("AUTH-COUNT served=" + countList(principalKinds[:], count.served[:]) +
+	a.audit.Info("AUTH-COUNT served=" + countList(principalKinds[:], count.served[:]) +
 		" refused=" + countList(principalKinds[:], count.refused[:]) +
 		" sources=" + countList(rangeNames[:], count.sources[:]))
 }
+
+// unleveled is a handler that writes each record whatever its level: the
+// level of the handler it wraps, which the settings' log_level sets, decides
+// nothing. Its records still reach that handler's writer, so GET /api/logs
+// and the journal see them as any other line.
+type unleveled struct{ slog.Handler }
+
+func (unleveled) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h unleveled) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return unleveled{h.Handler.WithAttrs(attrs)}
+}
+
+func (h unleveled) WithGroup(name string) slog.Handler { return unleveled{h.Handler.WithGroup(name)} }
 
 // countList is "name:count" for each name, joined by commas.
 func countList(names []string, counts []int) string {

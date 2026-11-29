@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -605,4 +606,108 @@ func TestTheLinkPingsWhileAnotherHolderHasTheGate(t *testing.T) {
 	r.waitLink(call.LinkUp)
 	r.waitFor("the hold released once the gate's control was free", func() bool { return !r.gate.isLinkHeld() })
 	waitOpen(t, r.gate)
+}
+
+// linkMessages are the messages of the link's log lines that start with
+// prefix, and the lines whole.
+func linkMessages(logs *linkLog, prefix string) (messages, lines []string) {
+	for line := range strings.Lines(logs.String()) {
+		var record struct{ Msg string }
+		if json.Unmarshal([]byte(line), &record) == nil && strings.HasPrefix(record.Msg, prefix) {
+			messages = append(messages, record.Msg)
+			lines = append(lines, line)
+		}
+	}
+	return messages, lines
+}
+
+// TestTheLinkLogWritesAnAccountAsTheAuthLogDoes fails if a CALL-LINK line
+// names a bridge's account other than as the authorization's log does
+// (server.LogName): quoted when it holds anything but letters, digits and
+// @._+-, so an account cannot pass for another field. The account here holds
+// a space and a quote. The lines: the link up at the hello and at a pong
+// after a silence in a call, the holder of a call that keeps another bridge
+// out, and the link's end.
+func TestTheLinkLogWritesAnAccountAsTheAuthLogDoes(t *testing.T) {
+	const odd = "o'neil bridge@example-project.iam.gserviceaccount.com"
+	quoted := strconv.Quote(odd)
+	table := linkTable()
+	table.Rows = append(table.Rows, config.AuthRow{Kind: config.PrincipalAccount, Email: odd, Routes: config.RoutesCall})
+	logs := &linkLog{}
+	r := newLinkRigWith(t, linkRigOptions{log: logs.logger(), hooks: func(h *server.ControlHooks) {
+		h.Authorizer = server.NewAuthorizer(table, linkAudience, linkTokens{}, discardLogger, time.Now)
+	}})
+	b := r.linkUp(odd, []int{1}, "admitted")
+	b.send(chatCheck("passed", linkEventID))
+	r.waitState(call.CallLive)
+	r.clock.Advance(250 * time.Millisecond)
+	p := b.ping()
+	r.waitHeld()
+	b.pong(p)
+	r.waitFor("the hold released at the pong", func() bool { return !r.gate.isLinkHeld() })
+	b.drop()
+	r.waitHeld()
+	tb, _ := r.dial(linkTestAccount)
+	tb.hello([]int{1}, "")
+	if ce := tb.closed(); ce == nil || ce.Code != websocket.CloseTryAgainLater {
+		t.Fatalf("control: the test pool's link in the odd bridge's call ended with %v, want 1013", ce)
+	}
+	want := []string{
+		"CALL-LINK up bridge=" + quoted + " versions=1",
+		"CALL-LINK up bridge=" + quoted,
+		"CALL-LINK ended bridge=" + quoted + " reason=ended ",
+		"CALL-LINK call_held bridge=" + linkTestAccount + " holder=" + quoted + " ",
+	}
+	// The test pool's refused link ends last: its end line follows every
+	// line the test reads.
+	r.waitFor("the test pool's end line", func() bool {
+		ended, _ := linkMessages(logs, "CALL-LINK ended bridge="+linkTestAccount+" ")
+		return len(ended) > 0
+	})
+	messages, _ := linkMessages(logs, "CALL-LINK ")
+	for _, w := range want {
+		if !slices.ContainsFunc(messages, func(m string) bool { return m == w || strings.HasPrefix(m, w) && strings.HasSuffix(w, " ") }) {
+			t.Errorf("no line %q in the link's lines %q", w, messages)
+		}
+	}
+	for _, m := range messages {
+		if strings.Contains(m, "="+odd) {
+			t.Errorf("a line names the account unquoted: %q", m)
+		}
+	}
+}
+
+// TestTheLinksEndLineNamesItsReadErrorByClass fails if the CALL-LINK ended
+// line, at a link the Pi ended or one the bridge dropped, holds the read
+// error's text, which names the connection's addresses, or does not name
+// its class: closed for the Pi's own close, close_1006 for a connection the
+// bridge dropped with no close message.
+func TestTheLinksEndLineNamesItsReadErrorByClass(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(*linkRig, *linkBridge)
+		want string
+	}{
+		{"the Pi ends a silent link", func(r *linkRig, _ *linkBridge) { r.clock.Advance(linkSilence) }, "reason=silent dropped=0 error=closed"},
+		{"the bridge drops the link", func(_ *linkRig, b *linkBridge) { b.drop() }, "reason=ended dropped=0 error=close_1006"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &linkLog{}
+			r := newLinkRigWith(t, linkRigOptions{log: logs.logger()})
+			b := r.linkUp(linkCallAccount, []int{1}, "")
+			r.waitLink(call.LinkUp)
+			tc.end(r, b)
+			var messages, lines []string
+			r.waitFor("the link's end line", func() bool {
+				messages, lines = linkMessages(logs, "CALL-LINK ended ")
+				return len(messages) > 0
+			})
+			if want := "CALL-LINK ended bridge=" + linkCallAccount + " " + tc.want; messages[0] != want {
+				t.Errorf("the end line = %q, want %q", messages[0], want)
+			}
+			if strings.Contains(lines[0], "127.0.0.1") {
+				t.Errorf("the end line holds an address: %s", lines[0])
+			}
+		})
+	}
 }

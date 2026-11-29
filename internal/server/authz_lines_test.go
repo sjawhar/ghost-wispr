@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/logging"
 )
 
 // authLogLinesFile holds the authorization's log lines as the authorizer
@@ -104,5 +106,61 @@ func TestTheCountIsLoggedWhenItsContextEnds(t *testing.T) {
 	counts := withPrefix(rig.log.messages(t), "AUTH-COUNT")
 	if len(counts) != 1 || !strings.HasPrefix(counts[0], "AUTH-COUNT served=pi:1,") {
 		t.Fatalf("at the end of its context the count logged %q, want one AUTH-COUNT with the Pi's request", counts)
+	}
+}
+
+// appMessages are the messages of the app logger's JSON lines in b
+// (logging.New writes the message under "message").
+func appMessages(t *testing.T, b *lockedBuffer) []string {
+	t.Helper()
+	var messages []string
+	for line := range strings.Lines(b.String()) {
+		var record struct {
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("a log line is not JSON: %q", line)
+		}
+		messages = append(messages, record.Message)
+	}
+	return messages
+}
+
+// TestTheAuthLinesAreWrittenAtEveryLogLevel fails if a log_level, set at the
+// start or changed while the unit runs, drops one kind of AUTH- line and
+// keeps another: the observe report counts a day whose AUTH-COUNT lines
+// cover it, so a would-refuse line dropped between two counts would read as
+// a caller the table admits. The logger is the app's (logging.New on a
+// level the settings change).
+func TestTheAuthLinesAreWrittenAtEveryLogLevel(t *testing.T) {
+	keys := newKeyServer(t)
+	for _, name := range []string{"debug", "info", "warn", "error"} {
+		t.Run(name, func(t *testing.T) {
+			level := new(slog.LevelVar)
+			level.Set(logging.ParseLevel(name))
+			log := &lockedBuffer{}
+			a := NewAuthorizer(testTable(false), testAudience, keys.validator(t), logging.New(log, level), time.Now)
+			mux := http.NewServeMux()
+			for _, pattern := range []string{"GET /call", "GET /api/status"} {
+				mux.HandleFunc(pattern, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+			}
+			h := a.Wrap(mux, mux)
+			send := func(c caller, target string) { h.ServeHTTP(httptest.NewRecorder(), c.request(http.MethodGet, target, nil)) }
+			a.LogCount()
+			level.Set(logging.ParseLevel("error")) // the highest log_level, for a while inside the hour
+			send(viaServe("100.64.1.2"), "/api/status")
+			level.Set(logging.ParseLevel(name))
+			send(viaServe(callAddr), "/call")
+			a.LogCount()
+			var got []string
+			for _, m := range appMessages(t, log) {
+				if kind, _, _ := strings.Cut(m, " "); strings.HasPrefix(kind, "AUTH-") {
+					got = append(got, kind)
+				}
+			}
+			if want := []string{"AUTH-COUNT", "AUTH-WOULD-REFUSE", "AUTH-REFUSED", "AUTH-COUNT"}; !slices.Equal(got, want) {
+				t.Errorf("at log_level %s the AUTH- lines are %q, want %q", name, got, want)
+			}
+		})
 	}
 }

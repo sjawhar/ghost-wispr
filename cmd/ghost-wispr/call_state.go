@@ -357,11 +357,11 @@ func (s *callState) helloFrom(bridge server.CallBridge, h *call.Hello, up func()
 	s.mu.Unlock()
 	switch {
 	case !common:
-		s.log.Warn(fmt.Sprintf("CALL-LINK version_mismatch bridge=%s bridge_versions=%s pi_versions=%s", bridge.Account, joinVersions(h.LinkVersions), joinVersions(call.Accepted)))
+		s.log.Warn(fmt.Sprintf("CALL-LINK version_mismatch bridge=%s bridge_versions=%s pi_versions=%s", server.LogName(bridge.Account), joinVersions(h.LinkVersions), joinVersions(call.Accepted)))
 		s.settle()
 		return helloNoVersion
 	case held:
-		s.log.Warn(fmt.Sprintf("CALL-LINK call_held bridge=%s holder=%s state=%s", bridge.Account, holder, state))
+		s.log.Warn(fmt.Sprintf("CALL-LINK call_held bridge=%s holder=%s state=%s", server.LogName(bridge.Account), server.LogName(holder), state))
 		return helloCallHeld
 	}
 	up()
@@ -376,7 +376,7 @@ func (s *callState) helloFrom(bridge server.CallBridge, h *call.Hello, up func()
 		s.back = nil
 	}
 	s.mu.Unlock()
-	s.log.Info(fmt.Sprintf("CALL-LINK up bridge=%s versions=%s", bridge.Account, joinVersions(h.LinkVersions)))
+	s.log.Info(fmt.Sprintf("CALL-LINK up bridge=%s versions=%s", server.LogName(bridge.Account), joinVersions(h.LinkVersions)))
 	s.settle()
 	return helloLinked
 }
@@ -471,7 +471,7 @@ func (s *callState) linkBack(bridge server.CallBridge) {
 		s.back = nil
 	}
 	s.mu.Unlock()
-	s.log.Info("CALL-LINK up bridge=" + bridge.Account)
+	s.log.Info("CALL-LINK up bridge=" + server.LogName(bridge.Account))
 	s.settle()
 }
 

@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -220,7 +221,7 @@ func (l *piLink) Serve(ctx context.Context, conn *websocket.Conn, bridge server.
 		// short is not a failure. The line names the error's class, never
 		// its text, which names the connection's addresses.
 		if err := q.Serve(ctx, linkWriter{conn}); ctx.Err() == nil {
-			l.log.Warn(fmt.Sprintf("CALL-LINK write_failed bridge=%s error=%s", bridge.Account, linkErrorClass(err)))
+			l.log.Warn(fmt.Sprintf("CALL-LINK write_failed bridge=%s error=%s", server.LogName(bridge.Account), linkErrorClass(err)))
 			close(writeFailed)
 		}
 		cancel()
@@ -249,7 +250,7 @@ func (l *piLink) Serve(ctx context.Context, conn *websocket.Conn, bridge server.
 	if errors.Is(readErr, context.Canceled) {
 		readErr = nil
 	}
-	l.log.Info(fmt.Sprintf("CALL-LINK ended bridge=%s reason=%s dropped=%d", bridge.Account, why, lc.dropped), "error", readErr)
+	l.log.Info(fmt.Sprintf("CALL-LINK ended bridge=%s reason=%s dropped=%d error=%s", server.LogName(bridge.Account), why, lc.dropped, linkErrorClass(readErr)))
 	l.state.lost(why)
 }
 
@@ -431,12 +432,21 @@ func (w linkWriter) WriteMessage(kind int, b []byte) error {
 	return w.conn.WriteMessage(kind, b)
 }
 
-// linkErrorClass names a failed write of the link by its class, for a log
-// line: timeout (the bridge took nothing for linkSilence), closed (the
-// connection was closed), network (it failed, as at a reset), or other.
+// linkErrorClass names a failed write or read of the link by its class, for
+// a log line, never by its text, which names the connection's addresses:
+// none (no error, as at the link's own end), close_<code> (the bridge's close
+// message, or 1006 for a connection that ended with none), timeout (the
+// bridge took nothing for linkSilence), closed (the connection was closed,
+// as the Pi does at the link's end), network (it failed, as at a reset), or
+// other.
 func linkErrorClass(err error) string {
+	var closeErr *websocket.CloseError
 	var netErr net.Error
 	switch {
+	case err == nil:
+		return "none"
+	case errors.As(err, &closeErr):
+		return "close_" + strconv.Itoa(closeErr.Code)
 	case errors.As(err, &netErr) && netErr.Timeout():
 		return "timeout"
 	case errors.Is(err, net.ErrClosed), errors.Is(err, websocket.ErrCloseSent):

@@ -22,9 +22,9 @@
 # hour and one when the unit stops. So the lines cover a day whole when no two lines in a row, from
 # the last line before the day to the first line after it, are more than 65 minutes apart: an hour
 # and 5 minutes for a restart. A stop that writes no last line (a crash, a kill), a restart that
-# takes longer, hours logged below info, or a day whose last hour no line has counted yet, leave a
-# gap, and the day is PARTIAL: the report cannot tell a unit that was down from one that served
-# requests it did not count, so it does not guess.
+# takes longer, or a day whose last hour no line has counted yet, leave a gap, and the day is
+# PARTIAL: the report cannot tell a unit that was down from one that served requests it did not
+# count, so it does not guess. The unit writes every AUTH- line whatever its log_level.
 # Exit status: 0 when every day is covered whole and no caller would be refused, 1 when every day
 # is covered whole and a caller would be refused, 2 for a usage error, 3 when a day is PARTIAL or
 # UNKNOWN, the journal cannot be read, or an AUTH- line is of no form this report reads (a change

@@ -937,13 +937,15 @@ start: `/call`, each request from the call pools' subnet, `10.126.0.64/26`, and 
 name `/call` alone, a call pool's, on every other route. So the pool accounts open `/call` and reach
 nothing else, and no other caller opens `/call`. Each refusal is logged as `AUTH-REFUSED`, and an
 `AUTH-COUNT` line each hour counts the requests served and refused by kind and by source range.
-No line holds a query, a body or the `Authorization` header. An agent on a Google Cloud VM gets its
+No line holds a query, a body or the `Authorization` header, and each `AUTH-` line is written
+whatever `log_level` says, so the observe report sees every one. An agent on a Google Cloud VM gets its
 token from the VM's metadata server with `format=full`, or with
 `gcloud auth print-identity-token --audiences=<public_url> --include-email`.
 
 With no table, or no `public_url`, the unit refuses `/call` and each request from outside the
 tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) but its own, and serves the rest. Basic auth, when
-`GHOST_WISPR_AUTH_TOKEN` is set, applies before the table.
+`GHOST_WISPR_AUTH_TOKEN` is set, applies before the table: it refuses every request without that
+Basic header, so no bearer token reaches the table, and the call bridge cannot link while it is set.
 
 So that a page on another site, open in a member's browser, cannot use the API with that member's
 login, a WebSocket handshake (`/ws`, `/call`) and every `POST`, `PATCH`, `PUT` and `DELETE` whose

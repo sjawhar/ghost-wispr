@@ -661,8 +661,9 @@ and one when it stops, so a restart such as the nightly update's loses no count.
 when its lines cover it whole: no two lines in a row, from the last line before the day to the
 first line after it, are more than 65 minutes apart. Otherwise the day is `PARTIAL`, and the report
 names the first stretch no line covers: the unit was down for more than 5 minutes, stopped without
-its last line (a crash, a kill or a power cut), logged below `info`, or has not yet written the line
-that counts the day's last hour. A day with no `AUTH-COUNT` line is `UNKNOWN`. The report cannot
+its last line (a crash, a kill or a power cut), or has not yet written the line that counts the
+day's last hour. The unit writes each `AUTH-` line whatever its `log_level`, so no level leaves a
+gap or drops a would-refuse line. A day with no `AUTH-COUNT` line is `UNKNOWN`. The report cannot
 tell a unit that was down from one that served requests it did not count, so neither kind of day
 proves anything. An `AUTH-` line of a form the report does not read also makes it `UNKNOWN`, and
 the report names the line: a change of the unit's lines must never read as a clean report. It exits
