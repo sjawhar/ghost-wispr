@@ -284,7 +284,10 @@ func TestTheBridgeCarriesTheCallMixToThePi(t *testing.T) {
 		}
 	}
 
-	r.audio <- *mixChunk(nonce, 2, 240, botT0.Add(rateWindow))
+	// The rate count names the bot at the end of the loop's turn that made
+	// it, so the audio of before the check may come before or after that:
+	// its window starts at botT0 or at passAt, and closes by passAt + 10 s.
+	r.audio <- *mixChunk(nonce, 2, 240, passAt.Add(rateWindow))
 	clockWaitFor(t, func() bool { return strings.Contains(r.logs.String(), "RATE samples_per_second=") }, "the rate count's first window")
 }
 
