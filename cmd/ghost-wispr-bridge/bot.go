@@ -34,16 +34,18 @@ type audioSockets interface {
 	Connected() bool       // the taken bot's socket is open now
 }
 
-// bridgeDeps is what runBridge works with, so each test gives it fakes.
+// bridgeDeps is what runBridge works with, so each test gives it fakes, and
+// what the callfault build's faults change before it runs (applyFaults).
 type bridgeDeps struct {
 	API      attendeeAPI
-	Link     call.PiLink // nil: no link (the release build until T4.4's client); the bridge then makes no bot and sends nothing
+	Link     call.PiLink // nil: no link; the bridge then makes no bot and sends nothing. A linkRunner's dial loop runs beside runBridge's loop
 	Calendar calendar.Reader
 	Clock    clock
 	Log      *slog.Logger
 	Faults   faultSet
 	Webhooks <-chan webhookEvent // Attendee's webhooks (webhook.go)
-	Audio    <-chan audioIn      // Attendee's audio (audiosocket.go)
+	Receiver *webhookReceiver    // the receiver that takes them; runBridge reads only Webhooks, and the callfault build's alert_lines_once arms it
+	Audio    <-chan audioIn      // Attendee's audio (audiosocket.go), which the call mix takes; the loop never waits on it
 	Sockets  audioSockets        // required: the audio socket, or a test's fake of it
 }
 
@@ -111,13 +113,32 @@ const (
 // bot from the calendar, checks its chat, posts its notices, makes it leave,
 // and deletes Attendee's copies after it. Its loop keeps every time bound:
 // the reads of the calendar and of Attendee run beside it, and each call it
-// waits for has its own bound.
+// waits for has its own bound. Beside it run the link's dial loop, when the
+// link dials (linkRunner), and the call mix, which takes Attendee's audio,
+// carries it to the Pi and counts its rate, and never waits on the loop;
+// each turn of the loop ends by giving the call mix and the link the state
+// they read (publish).
 //
 //nolint:gocritic // hugeParam: the contract passes settings and bridgeDeps by value
 func runBridge(ctx context.Context, s settings, deps bridgeDeps) error {
 	b := newBridge(&s, &deps)
 	defer b.bg.Wait()
+	if r, ok := b.link.(linkRunner); ok {
+		b.bg.Add(1)
+		go func() {
+			defer b.bg.Done()
+			r.run(ctx)
+		}()
+	}
+	if b.mix != nil && deps.Audio != nil {
+		b.bg.Add(1)
+		go func() {
+			defer b.bg.Done()
+			b.mix.run(ctx, deps.Audio)
+		}()
+	}
 	b.start(ctx)
+	b.publish()
 	var recv <-chan call.Message
 	if b.link != nil {
 		recv = b.link.Recv()
@@ -134,8 +155,6 @@ func runBridge(ctx context.Context, s settings, deps bridgeDeps) error {
 			b.take(apply)
 		case ev := <-b.webhooks:
 			b.onWebhook(ctx, ev)
-		case a := <-b.audio:
-			b.onAudio(ctx, &a)
 		case m, ok := <-recv:
 			if !ok {
 				recv = nil
@@ -143,6 +162,7 @@ func runBridge(ctx context.Context, s settings, deps bridgeDeps) error {
 			}
 			b.onLink(ctx, m)
 		}
+		b.publish()
 	}
 }
 
@@ -158,7 +178,6 @@ type bridge struct {
 	faults   faultSet
 	sockets  audioSockets
 	webhooks <-chan webhookEvent
-	audio    <-chan audioIn
 
 	startedAt   time.Time
 	restored    bool      // Attendee's bots were read; no bot is made before
@@ -179,11 +198,28 @@ type bridge struct {
 	records     map[string]*eventRecord // events' pending records (pending.go)
 	deleteOwed  map[string][]owedDelete // Done ends' delete_data waiting for the done mark
 	idle        bool                    // the run spec's end_time passed: no more bots
-	rate        rateCount
 
 	// passAfterWrite: a pass's next bot waits for a write of its event's
 	// record, whose end makes the pass again.
 	passAfterWrite bool
+
+	// mix carries the call's mixed audio to the Pi, and counts its rate,
+	// beside the loop (callmix.go); nil with no link.
+	mix *callMix
+	// helloPub is the bridge's hello the loop gave a link that answers the
+	// Pi's hellos itself (helloAnswerer) last; nil before.
+	helloPub *call.Hello
+	// linkDownAt is the first tick that found the link down since its last
+	// link-up with a common version; zero while it is up (lost.go, onLink).
+	linkDownAt time.Time
+	// statsNext is when the call's next LINK-STATS line is due; zero outside
+	// a call (linkstats.go).
+	statsNext time.Time
+	// lateBotOutput counts the frames the bridge wrote to bot_output after
+	// their time in the call, for LINK-STATS. Slice 4 writes nothing to
+	// bot_output; the pacer that writes the office stream there (slice 5,
+	// botoutput.go) adds each frame it writes late.
+	lateBotOutput int
 
 	results  chan func() // results of the calls beside the loop, applied on it
 	inflight int         // calls beside the loop whose result the loop has not applied
@@ -213,10 +249,11 @@ type liveBot struct {
 	state      string // Attendee's last state of the bot that the bridge read
 	event      calendar.Event
 	created    time.Time // the bridge's CreateBot; for a bot a restarted bridge found, its record's first event, else the bridge's start; never zero
+	joinAt     time.Time // the join_at the bot was made with: the bridge's own settings, or Attendee's record; zero for none. The event's start may have moved since
 	adopted    bool      // a restarted bridge found the bot in Attendee's list
 	extra      bool      // a second live bot a restarted bridge found: it leaves, and only an end the bridge did not ask for decides its event
 	superseded bool      // an older bot of its event, or one whose event is done or gone: its end decides nothing
-	cancelled  bool      // removed before its admission, as its event no longer asks for it: its end decides nothing
+	cancelled  bool      // removed before its admission, as its event no longer asks for it or the link was down in the last 60 s before its join_at: its end decides nothing
 
 	admitted   time.Time // Attendee's admission; zero before
 	check      chatCheck
@@ -246,13 +283,17 @@ func newLiveBot(id, nonce string, ev *calendar.Event, now time.Time) *liveBot {
 }
 
 func newBridge(s *settings, d *bridgeDeps) *bridge {
-	return &bridge{
+	b := &bridge{
 		s: s, api: d.API, link: d.Link, cal: d.Calendar, clock: d.Clock, log: d.Log, faults: d.Faults,
-		sockets: d.Sockets, webhooks: d.Webhooks, audio: d.Audio,
+		sockets: d.Sockets, webhooks: d.Webhooks,
 		others: map[string]*liveBot{}, done: map[string]bool{}, markOwed: map[string]bool{},
 		writing: map[string]bool{}, records: map[string]*eventRecord{}, deleteOwed: map[string][]owedDelete{},
 		results: make(chan func()),
 	}
+	if d.Link != nil {
+		b.mix = &callMix{link: d.Link, clock: d.Clock, log: d.Log}
+	}
+	return b
 }
 
 // beside runs do's call beside the loop, bounded by limit, and hands the
@@ -301,9 +342,9 @@ func logID(id string) string {
 	return id
 }
 
-// tick runs once a second: the run's end time, the bot's time bounds, the
-// rate count's windows, the kept messages and the owed ones a link took, the
-// waiting deletions, and the pass every 30 s.
+// tick runs once a second: the run's end time, the bot's time bounds, a link
+// that is down, the kept messages and the owed ones a link took, the waiting
+// deletions, and the pass every 30 s.
 func (b *bridge) tick(ctx context.Context) {
 	now := b.clock.Now()
 	// A failed restart read waits for the join pass's period: each read of
@@ -319,8 +360,9 @@ func (b *bridge) tick(ctx context.Context) {
 		b.readAdopted(ctx, lb)
 		b.botTick(ctx, lb, now)
 	}
+	b.watchLink(ctx, now)
+	b.linkStatsTick(now)
 	b.pollOthers(ctx, now)
-	b.closeRate(now)
 	b.confirmSent(ctx, now)
 	b.flushKept()
 	b.deleteDue(ctx, now)
@@ -454,7 +496,7 @@ func (b *bridge) depart(ctx context.Context, lb *liveBot, limit time.Duration) e
 
 // leave asks Attendee to make the call's bot leave, for kind's reason, once
 // the reason is on the event's record, so a restart of the bridge before the
-// bot's end reads why it left (spec, the table of ends). T4.4's lost link
+// bot's end reads why it left (spec, the table of ends). watchLink (lost.go)
 // calls it with EndLinkLost. After a failed chat check the record's write
 // and the leave are bounded by what is left of its 10 s (R2).
 func (b *bridge) leave(ctx context.Context, kind calendar.BotEnd) {
@@ -559,14 +601,15 @@ func (b *bridge) onWebhook(ctx context.Context, ev webhookEvent) {
 	}
 }
 
-// admit starts the call at the admission at: the consent notice and the
-// chat check's 30 s.
+// admit starts the call at the admission at: its LINK-STATS, the consent
+// notice and the chat check's 30 s.
 func (b *bridge) admit(ctx context.Context, lb *liveBot, at time.Time) {
 	lb.admitted, lb.lastSocket = at, at
+	now := b.clock.Now()
+	b.beginLinkStats(now)
 	b.log.Info(fmt.Sprintf("JOIN-TIME seconds=%d create_seconds=%d",
 		int(at.Sub(b.startedAt)/time.Second), int(at.Sub(lb.created)/time.Second)))
 	b.sendCall(&lb.event, botAdmitted)
-	now := b.clock.Now()
 	b.consentAtJoin(ctx, lb, now, now)
 	if b.faults.ChatCheckAlwaysPasses {
 		lb.check.state = checkPassed
@@ -661,45 +704,22 @@ func (b *bridge) post(ctx context.Context, lb *liveBot, text, kind string) bool 
 	return true
 }
 
-// onAudio counts the call's mixed audio against the bridge's clock (R10's
-// rate count). Audio from a connection of another bot than the call's is
-// not the call's. Carrying it to the Pi is T4.4's call mix.
-func (b *bridge) onAudio(_ context.Context, a *audioIn) {
-	lb := b.bot
-	if !a.Mixed || lb == nil || a.Nonce != lb.nonce {
-		return
-	}
-	at := a.At
-	if at.IsZero() {
-		at = b.clock.Now()
-	}
-	b.reportRate(b.rate.add(at, len(a.PCM)))
-}
-
-// closeRate closes the rate count's windows that ended a grace before now,
-// so a window with no audio reports too.
-func (b *bridge) closeRate(now time.Time) {
-	b.reportRate(b.rate.close(now.Add(-rateGrace)))
-}
-
-// reportRate logs each closed window's rate, and tells the Pi of a fault.
-func (b *bridge) reportRate(windows []int) {
-	for _, sps := range windows {
-		b.log.Info(fmt.Sprintf("RATE samples_per_second=%d", sps))
-		if rateFault(sps) {
-			b.log.Warn(fmt.Sprintf("RATE-FAULT samples_per_second=%d", sps))
-			b.send(&call.Control{Type: call.TypeRateFault, RateFault: &call.RateFault{SamplesPerSecond: sps}})
-		}
-	}
-}
-
 // onLink takes the Pi's messages. Each hello is a link-up: the bridge answers
-// it first with its own hello (A1), then sends what waited, the owed controls
-// the link before it took and may have lost included, then makes a pass. The
-// Pi's other messages are the link's later work (T4.4 on).
+// it first with its own hello (A1), unless the link answered it already,
+// then sends what waited, the owed controls the link before it took and may
+// have lost included, then makes a pass. A hello that shares a link version
+// ends the loss the watchdog counts (lost.go), even when the link drops again
+// before its next tick, so the next loss counts its 2 minutes from its own
+// start. The link answers the Pi's pings itself (link.go); the Pi's other
+// messages are later slices' work.
 func (b *bridge) onLink(ctx context.Context, m call.Message) {
 	if m.Control == nil || m.Control.Type != call.TypeHello {
 		return
+	}
+	if m.Control.Hello != nil {
+		if _, ok := call.Choose(call.Accepted, m.Control.Hello.LinkVersions); ok {
+			b.linkDownAt = time.Time{}
+		}
 	}
 	b.resendSent()
 	now := b.clock.Now()
@@ -713,26 +733,94 @@ func (b *bridge) onLink(ctx context.Context, m call.Message) {
 	b.joinPass(ctx)
 }
 
-// sendHello answers the Pi's hello: the build, the link versions, the pause
-// state and the call (A1). The bridge keeps no pause state before the pause
-// work (T7), so it reports none. It answers the link-up the link is on
-// before the send: a link that comes back during the send is a new link-up,
-// whose hello the bridge answers when it takes it.
-func (b *bridge) sendHello() {
-	if b.link == nil {
-		return
-	}
-	gen := b.link.Generation()
+// bridgeHello is the bridge's hello: the build, the link versions and the
+// call (A1). The bridge keeps no pause state before the pause work (T7):
+// the link adds its own (linkClient.pauseState), and the hello the loop
+// sends itself reports none.
+func (b *bridge) bridgeHello() call.Hello {
 	h := call.Hello{Build: bridgeBuild, LinkVersions: call.Accepted, BotState: b.botState()}
 	if b.bot != nil {
 		ev := callEvent(&b.bot.event)
 		h.Event = &ev
 	}
+	return h
+}
+
+// sendHello answers the Pi's hello. It answers the link-up the link is on
+// before the send: a link that comes back during the send is a new link-up,
+// whose hello the bridge answers when it takes it. A link that answered the
+// link-up itself drops this hello, and when the call it answered with,
+// the loop's at the end of an earlier turn, is not the call now, the bridge
+// tells the Pi the call now (correctCall).
+func (b *bridge) sendHello() {
+	if b.link == nil {
+		return
+	}
+	gen := b.link.Generation()
+	h := b.bridgeHello()
 	if err := b.link.Send(call.Control{Type: call.TypeHello, Hello: &h}); err != nil {
 		b.log.Warn("LINK-SEND-FAILED type=hello", "error", errorClass(err))
 		return
 	}
 	b.answered = gen
+	if ha, ok := b.link.(helloAnswerer); ok {
+		if sent, _, ok := ha.answeredWith(gen); ok {
+			b.correctCall(&sent)
+		}
+	}
+}
+
+// correctCall tells the Pi the call as it is now when sent, the hello the
+// link answered the link-up with, reports another: the loop changed the
+// call during the turn the link-up came in. The Pi's call state follows a
+// call message as it follows a hello.
+func (b *bridge) correctCall(sent *call.Hello) {
+	switch lb := b.bot; {
+	case lb != nil:
+		if state := b.botState(); sent.BotState != state || !sameEvent(sent.Event, &lb.event) {
+			b.sendCall(&lb.event, state)
+		}
+	case sent.Event != nil:
+		b.send(&call.Control{Type: call.TypeCall, Call: &call.Call{Event: *sent.Event, BotState: botLeft}})
+	}
+}
+
+// publish gives what runs beside the loop the loop's state it reads, at the
+// end of each turn: the call mix its gate and the call's bot (publishMix),
+// and a link that answers the Pi's hellos itself the bridge's hello
+// (publishHello).
+func (b *bridge) publish() {
+	b.publishMix()
+	b.publishHello()
+}
+
+// publishHello gives a link that answers the Pi's hellos itself
+// (helloAnswerer) the hello the loop would send now. It makes a new one only
+// when the call changed, so a turn allocates nothing.
+func (b *bridge) publishHello() {
+	ha, ok := b.link.(helloAnswerer)
+	if !ok {
+		return
+	}
+	var ev *calendar.Event
+	if b.bot != nil {
+		ev = &b.bot.event
+	}
+	if p := b.helloPub; p != nil && p.BotState == b.botState() && sameEvent(p.Event, ev) {
+		return
+	}
+	h := b.bridgeHello()
+	b.helloPub = &h
+	ha.answerWith(&h)
+}
+
+// sameEvent tells whether a hello's or a call message's event is e: both
+// none, or the same id, organizer, start and end.
+func sameEvent(a *call.Event, e *calendar.Event) bool {
+	if a == nil || e == nil {
+		return a == nil && e == nil
+	}
+	return a.ID == e.ID && a.Organizer == e.Organizer && a.Start.Equal(e.Start) && a.End.Equal(e.End)
 }
 
 // linkReady: the link is up on the link-up whose hello the bridge answered,
@@ -830,13 +918,16 @@ func (b *bridge) endBot(ctx context.Context, lb *liveBot, bt *bot) {
 	b.release(ctx, lb)
 }
 
-// release frees the call of its bot: its socket secret is retired, the Pi
-// hears that it left, and the next pass may make the next event's bot.
+// release frees the call of its bot: its last LINK-STATS line is logged, its
+// socket secret is retired, the Pi hears that it left, the call mix carries
+// and counts its audio no more, and the next pass may make the next event's
+// bot.
 func (b *bridge) release(ctx context.Context, lb *liveBot) {
+	b.endLinkStats(b.clock.Now())
 	b.sockets.Retire(lb.nonce)
 	b.sendCall(&lb.event, botLeft)
 	b.bot = nil
-	b.rate = rateCount{}
+	b.publishMix()
 	b.endedBot = lb
 	b.joinPass(ctx)
 }

@@ -196,7 +196,7 @@ func TestCertificateExpiryTickRaisesWarning(t *testing.T) {
 
 func statusWarnings(t *testing.T, registry *warningsRegistry) []string {
 	t.Helper()
-	handler, err := server.Handler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), nil, &server.ControlHooks{Warnings: registry.List}, "", nil)
+	handler, err := piHandler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), nil, &server.ControlHooks{Warnings: registry.List}, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

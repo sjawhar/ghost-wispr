@@ -127,6 +127,41 @@ describe('App', () => {
     expect(screen.queryByTestId('warnings-banner')).toBeNull()
   })
 
+  // The page reads the call from GET /api/status, at its load and with each
+  // poll: it failed while the page read no call.
+  it('shows In a call from the status, and drops it once the call ends', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const call = {
+      state: 'live',
+      event: 'event-1',
+      link: 'up',
+      hears_room: false,
+      build: 'release',
+      link_versions: [1],
+      pi_link_versions: [1],
+    }
+    const more: Record<string, unknown> = {
+      '/api/status': { paused: false, capturing: true, capture_state: '', warnings: [], call },
+    }
+    stubUnit(rules, {}, more)
+    render(App)
+
+    expect(await screen.findByText('In a call')).toBeTruthy()
+
+    more['/api/status'] = {
+      paused: false,
+      capturing: true,
+      capture_state: '',
+      warnings: [],
+      call: { ...call, state: 'none', event: '' },
+    }
+    await vi.advanceTimersByTimeAsync(5000)
+
+    await waitFor(() => {
+      expect(screen.queryByText('In a call')).toBeNull()
+    })
+  })
+
   // The session's page shows its questions to agents with its other data,
   // reads them again when an answer lands and when it is spoken, and shows
   // none once the session is deleted: it failed while the page showed none.

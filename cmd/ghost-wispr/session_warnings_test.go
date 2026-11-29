@@ -127,7 +127,7 @@ func TestADeletedSessionLeavesNoStatusWarningNamingIt(t *testing.T) {
 		OnSessionDeleted: sessionsDeletedHook(store, registry),
 		Warnings:         apiStatusWarnings(registry, newRefusedCuts(store)),
 	}
-	handler, err := server.Handler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), store, hooks, "", nil, cfgStore)
+	handler, err := piHandler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), store, hooks, "", nil, cfgStore)
 	if err != nil {
 		t.Fatal(err)
 	}

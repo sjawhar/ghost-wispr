@@ -101,12 +101,13 @@ func failedPart(err error) string {
 }
 
 // audioQueue is the room for Attendee's audio messages between the audio
-// socket and runBridge's loop: about 2 s of the call mix in 10 ms messages.
+// socket and the call mix, which never waits on runBridge's loop: about
+// 2.5 s of the call mix in 10 ms messages.
 const audioQueue = 256
 
-// serveBridge wires the bridge to Attendee, the calendar and its servers
-// (health, webhooks, audio socket), and runs them all until ctx ends or one
-// fails.
+// serveBridge wires the bridge to Attendee, the calendar, the Pi's link and
+// its servers (health, webhooks, audio socket), and runs them all until ctx
+// ends or one fails.
 func serveBridge(ctx context.Context, s *settings, log *slog.Logger) error {
 	cert, err := loadAudioCert(s.TLSCert, s.TLSKeyFile)
 	if err != nil {
@@ -140,11 +141,12 @@ func serveBridge(ctx context.Context, s *settings, log *slog.Logger) error {
 	sock := newAudioSocket(s.BridgeKey, audio, clk.Now)
 	deps := &bridgeDeps{
 		API:      newAttendeeClient(s.AttendeeURL, s.AttendeeAPIKey),
-		Link:     nil, // the release build has no link until T4.4's client
+		Link:     newLinkClient(s, nil, clk, log), // the system's roots check the Pi's certificate
 		Calendar: calendar.NewReader(svc, calendar.Filter{OrgDomains: s.OrgDomains, Testers: s.Testers, BotUser: s.CalendarUser}),
 		Clock:    clk,
 		Log:      log,
 		Webhooks: webhooks,
+		Receiver: receiver,
 		Audio:    audio,
 		Sockets:  sock,
 	}

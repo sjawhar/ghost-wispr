@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
+  import CallBanner from './components/CallBanner.svelte'
   import ConsentRule from './components/ConsentRule.svelte'
   import Controls from './components/Controls.svelte'
   import SettingsPage from './components/SettingsPage.svelte'
@@ -16,6 +17,7 @@
     loadJoinedAgents,
     loadVoiceTasks,
     removeSession,
+    setCall,
     setCapturing,
     setCaptureState,
     setDates,
@@ -198,6 +200,7 @@
         setCapturing(status.capturing)
         setWarnings(status.warnings)
         setNotices(status.notices ?? [])
+        setCall(status.call)
         setDates(dates)
         setPresets(presets)
 
@@ -253,6 +256,7 @@
           setCapturing(status.capturing)
           setWarnings(status.warnings)
           setNotices(status.notices ?? [])
+          setCall(status.call)
         })
         .catch((error) => {
           void error
@@ -335,6 +339,8 @@
         {/each}
       </aside>
     {/if}
+
+    <CallBanner call={appState.call} />
 
     <section class="layout">
       <LivePanel

@@ -112,6 +112,10 @@ type fakeAttendee struct {
 	participantFails int            // the next ParticipantEvents calls that fail
 	chatReadFails    int            // the next ChatMessages calls that fail
 	leaveFails       map[string]int // the next Leave calls of a bot that fail
+
+	// chatHold, when set, runs first in the next Chat call, outside the
+	// fake's lock: a stalled post.
+	chatHold func(ctx context.Context)
 }
 
 var errFakeAttendeeDown = errors.New("attendee did not answer")
@@ -135,7 +139,7 @@ func (a *fakeAttendee) find(id string) *bot {
 }
 
 // CreateBot makes a bot as Attendee does: scheduled when it has a join_at,
-// else joining.
+// else joining, with its join_at in its record.
 //
 //nolint:gocritic // hugeParam: attendeeAPI passes botSettings by value
 func (a *fakeAttendee) CreateBot(_ context.Context, s botSettings) (bot, error) {
@@ -156,7 +160,7 @@ func (a *fakeAttendee) CreateBot(_ context.Context, s botSettings) (bot, error) 
 	if !s.JoinAt.IsZero() {
 		state = "scheduled"
 	}
-	b := &bot{ID: fmt.Sprintf("bot_%d", len(a.bots)+1), State: state, EventID: s.EventID, Nonce: s.Nonce,
+	b := &bot{ID: fmt.Sprintf("bot_%d", len(a.bots)+1), State: state, EventID: s.EventID, Nonce: s.Nonce, JoinAt: s.JoinAt,
 		Events: []botEvent{{Type: "join_requested", At: a.clock.Now()}}}
 	a.bots = append(a.bots, b)
 	a.created = append(a.created, s)
@@ -167,7 +171,14 @@ func (a *fakeAttendee) CreateBot(_ context.Context, s botSettings) (bot, error) 
 	return *b, nil
 }
 
-func (a *fakeAttendee) Chat(_ context.Context, botID, text string) error {
+func (a *fakeAttendee) Chat(ctx context.Context, botID, text string) error {
+	a.mu.Lock()
+	hold := a.chatHold
+	a.chatHold = nil
+	a.mu.Unlock()
+	if hold != nil {
+		hold(ctx)
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.stop.isDead() {
@@ -484,15 +495,17 @@ func (c *fakeCalendar) callsOf(op string) []botCall {
 }
 
 // fakeLink is the bridge's link to the Pi: up or down, the Pi's last hello,
-// its link-ups so far, and every control message the bridge sent while it
-// was up.
+// its link-ups so far, every control message and audio frame the bridge sent
+// while it was up, and how many sends the bridge tried while it was down.
 type fakeLink struct {
-	mu    sync.Mutex
-	up    bool
-	gen   uint64
-	hello call.Hello
-	sent  []call.Control
-	recv  chan call.Message
+	mu      sync.Mutex
+	up      bool
+	gen     uint64
+	hello   call.Hello
+	sent    []call.Control
+	frames  []call.Frame
+	refused int
+	recv    chan call.Message
 }
 
 func newFakeLink() *fakeLink { return &fakeLink{recv: make(chan call.Message, 16)} }
@@ -508,22 +521,45 @@ func (l *fakeLink) Send(c call.Control) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.up {
+		l.refused++
 		return errors.New("the link is down")
 	}
 	l.sent = append(l.sent, c)
 	return nil
 }
 
-func (l *fakeLink) SendAudio(call.Frame) error {
+// SendAudio keeps a copy of f: the sender may reuse f.PCM, as a SendQueue
+// lets it. It refuses a frame for another link-up than the open one.
+func (l *fakeLink) SendAudio(gen uint64, f call.Frame) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.up {
+	if !l.up || gen != l.gen {
+		l.refused++
 		return errors.New("the link is down")
 	}
+	f.PCM = slices.Clone(f.PCM)
+	l.frames = append(l.frames, f)
 	return nil
 }
 
+// sentFrames gives the audio frames the bridge sent, in order.
+func (l *fakeLink) sentFrames() []call.Frame {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.frames)
+}
+
+// refusedSends counts the sends the bridge tried while the link was down.
+func (l *fakeLink) refusedSends() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.refused
+}
+
 func (l *fakeLink) Recv() <-chan call.Message { return l.recv }
+
+// Frames gives no frame: the bridge's tests send it no audio from the Pi.
+func (l *fakeLink) Frames() <-chan *call.Frame { return nil }
 
 func (l *fakeLink) Up() bool {
 	l.mu.Lock()
@@ -724,12 +760,15 @@ func (h *botHarness) start() {
 }
 
 // settle applies the results of the calls that run beside the bridge's
-// loop, as runBridge's loop does, until none runs, then waits for delete_data.
+// loop, as runBridge's loop does, until none runs, then waits for delete_data,
+// and ends as each turn of the loop ends: what runs beside the loop follows
+// the bridge's state (publish).
 func (h *botHarness) settle() {
 	for h.b.inflight > 0 {
 		h.b.take(<-h.b.results)
 	}
 	h.b.bg.Wait()
+	h.b.publish()
 }
 
 // advance moves the clock d forward, one tick a second.

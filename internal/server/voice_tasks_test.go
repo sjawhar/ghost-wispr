@@ -38,7 +38,7 @@ func voiceTasksStore(tasks map[string][]storage.VoiceTask) *apiStoreStub {
 // auth password when it is not empty.
 func getVoiceTasks(t *testing.T, store SessionStore, token, password, sessionID string) *httptest.ResponseRecorder {
 	t.Helper()
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, token, nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, token, nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -236,7 +236,7 @@ func TestVoiceTasksOnTheUnitsStoreGoWithTheSessionDelete(t *testing.T) {
 	if err := cfgStore.Update(func(cfg *config.Config) { cfg.AudioDir = t.TempDir() }); err != nil {
 		t.Fatal(err)
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, cfgStore)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, cfgStore)
 	if err != nil {
 		t.Fatal(err)
 	}

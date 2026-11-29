@@ -19,7 +19,7 @@ import (
 func backlogTakes(t *testing.T, store *storage.SQLiteStore, status string) {
 	t.Helper()
 	later := backlogUntilStop(stopTestManager(t, store), newOnlineSummaries(store, fixedSummarizerOf(fixedSummarizer{}), &recordingBroadcaster{}, func(string) {}))
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{SummarizeBacklog: later}, "", nil)
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{SummarizeBacklog: later}, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

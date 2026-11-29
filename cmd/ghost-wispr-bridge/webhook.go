@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -78,6 +79,10 @@ type webhookReceiver struct {
 	key    []byte
 	events chan<- webhookEvent
 	log    *slog.Logger
+	// refuseNext refuses the next webhook as if its signature were wrong:
+	// the callfault build's alert_lines_once sets it (refuseFirst), and the
+	// release build never does.
+	refuseNext atomic.Bool
 
 	mu      sync.Mutex
 	recent  recentKeys
@@ -121,18 +126,18 @@ func (r *webhookReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, webhookBodyLimit))
 	if err != nil {
-		r.log.Warn("WEBHOOK-REFUSED", "reason", "body")
+		r.log.Warn("WEBHOOK-REFUSED reason=body")
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if !r.signedByAttendee(body, req.Header.Get("X-Webhook-Signature")) {
-		r.log.Warn("WEBHOOK-REFUSED", "reason", "signature")
+	if r.refuseNext.CompareAndSwap(true, false) || !r.signedByAttendee(body, req.Header.Get("X-Webhook-Signature")) {
+		r.log.Warn("WEBHOOK-REFUSED reason=signature")
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
 	var env webhookEnvelope
 	if err := json.Unmarshal(body, &env); err != nil || env.IdempotencyKey == "" {
-		r.log.Warn("WEBHOOK-REFUSED", "reason", "envelope")
+		r.log.Warn("WEBHOOK-REFUSED reason=envelope")
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}

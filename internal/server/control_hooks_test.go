@@ -19,7 +19,7 @@ func TestPauseControlFailureIsReported(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 	statusChanged := false
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		Pause:           func() error { return errors.New("write capture state") },
 		OnStatusChanged: func(paused bool) { statusChanged = paused },
 	}, "", nil)
@@ -45,7 +45,7 @@ func TestResumeControlFailureIsReported(t *testing.T) {
 		segments:       map[string][]transcribe.Segment{},
 	}
 	statusChanged := false
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{
 		Resume:          func() error { return errors.New("write capture state") },
 		OnStatusChanged: func(bool) { statusChanged = true },
 	}, "", nil)

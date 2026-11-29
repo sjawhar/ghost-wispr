@@ -30,7 +30,7 @@ func TestASettingsChangeKeepsTheLogSink(t *testing.T) {
 	cfgStore := appLogConfigStore(t)
 	var stdout bytes.Buffer
 	_, sink := startAppLogger(cfgStore, &stdout)
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{GetLogs: sink.GetLogs}, "", nil, cfgStore)
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{GetLogs: sink.GetLogs}, "", nil, cfgStore)
 	if err != nil {
 		t.Fatalf("handler: %v", err)
 	}

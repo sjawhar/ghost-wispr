@@ -36,7 +36,7 @@ func mergeRouteStore(t *testing.T, started time.Time, ended ...string) *storage.
 
 func postMerge(t *testing.T, store *storage.SQLiteStore, ids ...string) *httptest.ResponseRecorder {
 	t.Helper()
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestAutoMergeSplitsAtARecordingSessionAndLogsTheSkip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatalf("Handler failed: %v", err)
 	}

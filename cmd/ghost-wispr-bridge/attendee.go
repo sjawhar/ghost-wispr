@@ -42,6 +42,7 @@ type bot struct {
 	EventID string     // from the bot's metadata
 	Nonce   string     // from the bot's metadata
 	Events  []botEvent // Attendee's bot events, oldest first
+	JoinAt  time.Time  // the bot's join_at; zero when it has none (null)
 }
 
 // botEvent is one of a bot's events: its type and sub type as Attendee's API
@@ -326,12 +327,16 @@ type attendeeBot struct {
 		SubType   string    `json:"sub_type"`
 		CreatedAt time.Time `json:"created_at"`
 	} `json:"events"`
+	JoinAt *time.Time `json:"join_at"`
 }
 
 func (b *attendeeBot) bot() bot {
 	out := bot{ID: b.ID, State: b.State}
 	out.EventID, _ = b.Metadata[botMetadataEventID].(string)
 	out.Nonce, _ = b.Metadata[botMetadataNonce].(string)
+	if b.JoinAt != nil {
+		out.JoinAt = *b.JoinAt
+	}
 	if len(b.Events) > 0 {
 		out.Events = make([]botEvent, len(b.Events))
 		for i, e := range b.Events {

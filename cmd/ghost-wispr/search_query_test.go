@@ -19,7 +19,7 @@ import (
 // main wires it.
 func searchHandler(t *testing.T, store *storage.SQLiteStore, queries embedding.Client) http.Handler {
 	t.Helper()
-	h, err := server.HandlerWithLogger(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{}, "", nil, slog.Default(), queries)
+	h, err := fromThePi(server.HandlerWithLogger(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{}, "", nil, slog.Default(), queries))
 	if err != nil {
 		t.Fatal(err)
 	}

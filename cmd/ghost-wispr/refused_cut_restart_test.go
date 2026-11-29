@@ -62,7 +62,7 @@ func unitServerHearing(t *testing.T, store *storage.SQLiteStore, recording strin
 	hooks := &server.ControlHooks{}
 	refused := newRefusedCuts(store)
 	wireSegmentDeletion(hooks, newWarningsRegistry(), refused, refusingRunner(store, recording, heard, refused))
-	handler, err := server.Handler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), store, hooks, "", nil)
+	handler, err := piHandler(fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok"), Mode: fs.ModePerm}}, server.NewHub(), store, hooks, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

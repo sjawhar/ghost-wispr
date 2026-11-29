@@ -46,16 +46,21 @@ func TestWordsCountAsTheyArriveUntilABargeIn(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		// 2 s of speech; its first three words go out ahead of their audio,
-		// and one more after the barge-in, before the server stops.
-		streamSpeech(c, 2*time.Second, map[int]string{0: "w0", 1: "w1", 2: "w2", 8: "after the cut"}, cut)
+		// The speech until the barge-in, its first three words ahead of
+		// their audio. It outlasts nextSpeech's and waitSamples' waits.
+		streamSpeech(c, 2*testWait, map[int]string{0: "w0", 1: "w1", 2: "w2"}, cut)
 	}()
 	p := out.nextSpeech(t)
 	p.waitSamples(t, SampleRate/2) // 500 ms played
 	s.Interrupt()
-	time.Sleep(400 * time.Millisecond) // the server goes on 0.4 s, past the word at 0.8 s
 	close(cut)
 	<-done
+	// The cut speech goes on for 0.4 s, one more word ahead of its audio.
+	// The word goes out only once Interrupt has returned: the barge-in comes
+	// once 500 ms has played, and a slow player plays it later than the
+	// server streams it, so a word sent at a fixed point of the stream can
+	// arrive before the barge-in, and count.
+	streamSpeech(c, 400*time.Millisecond, map[int]string{0: "after the cut"}, nil)
 
 	time.Sleep(speechGap + 200*time.Millisecond)
 	streamSpeech(c, 300*time.Millisecond, map[int]string{0: "b0"}, nil)

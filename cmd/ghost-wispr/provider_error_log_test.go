@@ -51,7 +51,7 @@ func TestAProviderErrorPutsNoRoomWordInTheLog(t *testing.T) {
 			keepDefaultLogger(t)
 			var stdout bytes.Buffer
 			_, sink := startAppLogger(appLogConfigStore(t), &stdout) // the app's logger, as main builds it
-			h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{GetLogs: sink.GetLogs}, "", nil, nil)
+			h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{GetLogs: sink.GetLogs}, "", nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

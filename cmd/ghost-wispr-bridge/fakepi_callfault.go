@@ -96,11 +96,11 @@ func (p *fakePi) Send(c call.Control) error {
 	return nil
 }
 
-// SendAudio drops f and counts it.
-func (p *fakePi) SendAudio(f call.Frame) error {
+// SendAudio drops f and counts it, while the link is up on its one link-up.
+func (p *fakePi) SendAudio(gen uint64, f call.Frame) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.up {
+	if !p.up || gen != 1 {
 		return errFakePiDown
 	}
 	switch f.Stream {
@@ -113,6 +113,9 @@ func (p *fakePi) SendAudio(f call.Frame) error {
 }
 
 func (p *fakePi) Recv() <-chan call.Message { return p.recv }
+
+// Frames gives no frame: the fake Pi sends no audio.
+func (p *fakePi) Frames() <-chan *call.Frame { return nil }
 
 func (p *fakePi) Up() bool {
 	p.mu.Lock()

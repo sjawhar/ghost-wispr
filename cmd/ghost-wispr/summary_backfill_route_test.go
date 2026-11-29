@@ -115,7 +115,7 @@ func TestTheOnlineBackfillRouteSummarizesAClaimedSessionOnce(t *testing.T) {
 	manager := stopTestManager(t, store)
 	online := newOnlineSummaries(store, summaries.summarizer, hub, func(string) {})
 	// The hooks as main wires them (wireStoreWork).
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, &server.ControlHooks{
 		Resummarize:      resummarizeUntilStop(manager, store, summaries.summarizer, hub, func(string) {}),
 		SummarizeBacklog: backlogUntilStop(manager, online),
 	}, "", nil)

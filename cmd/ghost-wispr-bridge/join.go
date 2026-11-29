@@ -157,7 +157,7 @@ func (b *bridge) resolveAttempt(ctx context.Context) bool {
 			continue
 		}
 		lb := newLiveBot(bt.ID, at.nonce, &at.event, at.at)
-		lb.created, lb.state = at.at, bt.State
+		lb.created, lb.state, lb.joinAt = at.at, bt.State, bt.JoinAt
 		lb.lastPoll = time.Time{} // its record is read at the next tick
 		b.bot = lb
 		b.log.Info(fmt.Sprintf("BOT-FOUND bot=%s event=%s joins=%d", bt.ID, at.event.ID, at.joins))
@@ -204,8 +204,9 @@ func (b *bridge) createBot(ctx context.Context, ev *calendar.Event, texts *call.
 	ev.Joins = joins
 	socketURL := fmt.Sprintf("wss://localhost:%d%s%s", b.s.AudioPort, audioSocketPath, socketSecret(b.s.BridgeKey, nonce))
 	webhookURL := fmt.Sprintf("http://localhost:%d%s", b.s.WebhookPort, webhookPath)
+	settings := botSettingsFor(*ev, *texts, nonce, socketURL, webhookURL, now)
 	cctx, cancel = context.WithTimeout(ctx, callLimit)
-	bt, err := b.api.CreateBot(cctx, botSettingsFor(*ev, *texts, nonce, socketURL, webhookURL, now))
+	bt, err := b.api.CreateBot(cctx, settings)
 	cancel()
 	if err != nil {
 		b.log.Warn(fmt.Sprintf("BOT-CREATE-FAILED event=%s joins=%d", ev.ID, joins), "error", errorClass(err))
@@ -213,7 +214,7 @@ func (b *bridge) createBot(ctx context.Context, ev *calendar.Event, texts *call.
 		return
 	}
 	lb := newLiveBot(bt.ID, nonce, ev, now)
-	lb.created, lb.state = now, bt.State
+	lb.created, lb.state, lb.joinAt = now, bt.State, settings.JoinAt
 	b.bot = lb
 	b.log.Info(fmt.Sprintf("BOT-CREATED bot=%s event=%s joins=%d", bt.ID, ev.ID, joins))
 	b.sendCall(ev, botJoining)

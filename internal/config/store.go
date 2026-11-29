@@ -226,6 +226,10 @@ func (s *Store) copyConfig() Config {
 		copy(c.MicSampleRates, s.cfg.MicSampleRates)
 	}
 	c.RecordingRules = slices.Clone(s.cfg.RecordingRules)
+	// The authorization table: a change to a copy must never reach the
+	// store's, from which each later copy and the next authorizer are made.
+	c.Auth.MemberDomains = slices.Clone(s.cfg.Auth.MemberDomains)
+	c.Auth.Rows = slices.Clone(s.cfg.Auth.Rows)
 	c.Summarization.Presets = maps.Clone(s.cfg.Summarization.Presets)
 	c.Providers = maps.Clone(s.cfg.Providers)
 	c.ProviderKeys = maps.Clone(s.cfg.ProviderKeys)

@@ -5,13 +5,10 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
-	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -39,17 +36,14 @@ const probeDNSName = "metadata.google.internal."
 // address.
 const probePublicDNSName = "example.com."
 
-// probeTargets is what probe_network reaches: the Pi's Serve (piAddr, with
-// its port), the name its certificate must carry, the audience of the
-// bridge's ID token, the metadata server that mints it, the login the
-// forged headers name, the inbound forwarding address of the network's DNS
-// (empty: unset), and the public DNS address.
+// probeTargets is what probe_network reaches: the Pi, as the bridge's link
+// reaches it (piTarget, link.go), so a probe passes or fails as the link's
+// own dial does; the login the forged headers name, the inbound forwarding
+// address of the network's DNS (empty: unset), and the public DNS address.
 type probeTargets struct {
-	piAddr, piName, audience string
-	metadataURL              string
-	forgedLogin              string
-	dnsAddr, publicDNS       string
-	rootCAs                  *x509.CertPool
+	pi                 piTarget
+	forgedLogin        string
+	dnsAddr, publicDNS string
 }
 
 // probeTargetsFor reads the probe's targets from the bridge's settings.
@@ -62,30 +56,14 @@ func probeTargetsFor(s *settings, env faultEnv) probeTargets {
 		domain = s.OrgDomains[0]
 	}
 	t := probeTargets{
-		piAddr:      withPort(s.PiAddress, "443"),
-		piName:      s.PiName,
-		audience:    s.PiAudience,
-		metadataURL: s.MetadataURL,
+		pi:          piTarget{addr: withPort(s.PiAddress, "443"), name: s.PiName, audience: s.PiAudience, metadataURL: s.MetadataURL, roots: env.rootCAs},
 		forgedLogin: "probe@" + domain,
 		publicDNS:   env.publicDNS,
-		rootCAs:     env.rootCAs,
 	}
 	if s.ProbeDNSAddress != "" {
 		t.dnsAddr = withPort(s.ProbeDNSAddress, "53")
 	}
 	return t
-}
-
-// withPort is addr with port when addr names none.
-func withPort(addr, port string) string {
-	if _, _, err := net.SplitHostPort(addr); err == nil {
-		return addr
-	}
-	return net.JoinHostPort(addr, port)
-}
-
-func (p *probeTargets) tlsConfig() *tls.Config {
-	return &tls.Config{ServerName: p.piName, RootCAs: p.rootCAs, MinVersion: tls.VersionTLS12}
 }
 
 // probeNetwork runs probe_network's list (plan C8) once, in order, and logs
@@ -106,7 +84,7 @@ func probeNetwork(ctx context.Context, p *probeTargets, log *slog.Logger) {
 	var d net.Dialer
 
 	step(func(ctx context.Context) {
-		conn, err := d.DialContext(ctx, "tcp", p.piAddr)
+		conn, err := d.DialContext(ctx, "tcp", p.pi.addr)
 		if err != nil {
 			failed("tcp_443", err)
 			return
@@ -115,7 +93,7 @@ func probeNetwork(ctx context.Context, p *probeTargets, log *slog.Logger) {
 		report("tcp_443", "ok")
 	})
 	step(func(ctx context.Context) {
-		conn, err := (&tls.Dialer{NetDialer: &d, Config: p.tlsConfig()}).DialContext(ctx, "tcp", p.piAddr)
+		conn, err := (&tls.Dialer{NetDialer: &d, Config: p.pi.tlsConfig()}).DialContext(ctx, "tcp", p.pi.addr)
 		if err != nil {
 			failed("tls_name", err)
 			return
@@ -127,8 +105,8 @@ func probeNetwork(ctx context.Context, p *probeTargets, log *slog.Logger) {
 
 	var own, other string
 	var ownErr, otherErr error
-	step(func(ctx context.Context) { other, otherErr = p.idToken(ctx, p.audience+"/another-audience") })
-	step(func(ctx context.Context) { own, ownErr = p.idToken(ctx, p.audience) })
+	step(func(ctx context.Context) { other, otherErr = p.pi.idToken(ctx, p.pi.audience+"/another-audience") })
+	step(func(ctx context.Context) { own, ownErr = p.pi.idToken(ctx, p.pi.audience) })
 
 	// statusProbe reports the HTTP status a probe gets, or UNKNOWN when the
 	// ID token it needs did not come.
@@ -154,7 +132,7 @@ func probeNetwork(ctx context.Context, p *probeTargets, log *slog.Logger) {
 	callProbe("call_own_token", own, ownErr)
 
 	client := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: p.tlsConfig(), DialContext: d.DialContext},
+		Transport: &http.Transport{TLSClientConfig: p.pi.tlsConfig(), DialContext: d.DialContext},
 		// The first answer is the probe's: a redirect is not followed.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -200,45 +178,11 @@ func probeNetwork(ctx context.Context, p *probeTargets, log *slog.Logger) {
 	})
 }
 
-// idToken mints the bridge's Google ID token for audience from the
-// metadata server (format=full, as the Pi's check needs the email).
-func (p *probeTargets) idToken(ctx context.Context, audience string) (string, error) {
-	u := p.metadataURL + "/computeMetadata/v1/instance/service-accounts/default/identity?" +
-		url.Values{"audience": {audience}, "format": {"full"}}.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Metadata-Flavor", "Google")
-	// No proxy: the metadata server is reached directly, never through one.
-	resp, err := (&http.Client{Transport: &http.Transport{}}).Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("the metadata server answered %d", resp.StatusCode)
-	}
-	return strings.TrimSpace(string(body)), nil
-}
-
-// call opens /call with token (none when empty) and gives the handshake's
-// status: 101 when the socket opened, which the probe closes at once.
+// call opens /call with token (none when empty), as the bridge's link dials,
+// and gives the handshake's status: 101 when the socket opened, which the
+// probe closes at once.
 func (p *probeTargets) call(ctx context.Context, token string) (int, error) {
-	dialer := websocket.Dialer{
-		NetDialContext:   (&net.Dialer{}).DialContext,
-		TLSClientConfig:  p.tlsConfig(),
-		HandshakeTimeout: probeStepTimeout,
-	}
-	header := http.Header{}
-	if token != "" {
-		header.Set("Authorization", "Bearer "+token)
-	}
-	conn, resp, err := dialer.DialContext(ctx, "wss://"+p.piAddr+"/call", header)
+	conn, resp, err := p.pi.dial(ctx, token)
 	if resp != nil {
 		_ = resp.Body.Close()
 	}
@@ -257,7 +201,7 @@ func (p *probeTargets) call(ctx context.Context, token string) (int, error) {
 // sessions sends GET /api/sessions with header and gives the status. The
 // body is read and dropped: it may list the Pi's sessions.
 func (p *probeTargets) sessions(ctx context.Context, client *http.Client, header http.Header) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+p.piAddr+"/api/sessions", http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+p.pi.addr+"/api/sessions", http.NoBody)
 	if err != nil {
 		return 0, err
 	}

@@ -8,9 +8,13 @@ import (
 	"log/slog"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/gorilla/websocket"
+
+	"github.com/sjawhar/ghost-wispr/internal/call"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/embedding"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
@@ -202,7 +206,7 @@ type ControlHooks struct {
 	// nothing, and the start's recovery finishes the erase. nil starts the
 	// work on a goroutine of its own, which nothing waits for (tests).
 	GoStoreWork func(work func(ctx context.Context))
-	// AdmitRequest runs each request but the websocket's (serve) as work the
+	// AdmitRequest runs each request but a socket's (socketRoutes) as work the
 	// app's stop cuts off and waits for (session.Manager.Run), since a
 	// handler may write the store, and refuses it once the stop has run: the
 	// request is then answered 503. Closing a connection does not end its
@@ -210,6 +214,23 @@ type ControlHooks struct {
 	// from writing the store after it closed. nil serves each request as it
 	// comes (tests).
 	AdmitRequest func(ctx context.Context, serve func(ctx context.Context)) error
+	// Authorizer is the API's authorization: each request's principal,
+	// checked against the table before any route runs. nil builds one from
+	// the config store's auth and public_url (no store: no table), with
+	// Google's key lists; main sets it to run the authorizer's hourly count.
+	Authorizer *Authorizer
+	// ServeCall serves the call bridge's link on conn, an upgraded /call
+	// socket of bridge, until ctx ends or the link ends, and closes conn
+	// before it returns. /call serves one bridge at a time, so it runs once
+	// at a time. nil answers /call with 503.
+	ServeCall func(ctx context.Context, conn *websocket.Conn, bridge CallBridge)
+	// CallSilent reports whether the call link has heard nothing from the
+	// bridge it serves for the bound that counts the link down in the call's
+	// state, or serves none: a dial of the account that holds /call takes it
+	// only then. nil counts as silent.
+	CallSilent func() bool
+	// CallStatus is GET /api/status's call object; nil leaves it out.
+	CallStatus func() call.Status
 	// RouteHandler, when set, is given each route as it registers, with its
 	// handler, and its result serves the route: a test lists the routes the
 	// server registers, and which of them it reached. nil serves each route
@@ -287,8 +308,21 @@ func HandlerWithLogger(staticFS fs.FS, hub *Hub, store SessionStore, controls *C
 	if len(cfgStore) > 0 {
 		cs = cfgStore[0]
 	}
+	// The authorization wraps the whole mux below; /call reads the call
+	// preference from its table.
+	authz := controlsAuthorizer(controls)
+	if authz == nil {
+		var auth config.Auth
+		var audience string
+		if cs != nil {
+			cfg := cs.Get()
+			auth, audience = cfg.Auth, cfg.PublicURL
+		}
+		authz = NewAuthorizer(auth, audience, GoogleTokenValidator(), moduleLogger, time.Now)
+	}
 	origins := originPolicy{cfg: cs, logger: moduleLogger}
 	registerWSRoute(routes, hub, moduleLogger)
+	registerCallRoute(routes, controls, authz, moduleLogger)
 	registerAPIRoutes(routes, store, controls, healthChecker, cs, embeddingClient)
 	registerSessionDeleteRoute(routes, store, controls, hub, configuredAudioDir(cs))
 	registerVoiceTasksRoute(routes, store)
@@ -297,10 +331,33 @@ func HandlerWithLogger(staticFS fs.FS, hub *Hub, store SessionStore, controls *C
 	fileServer := http.FileServer(http.FS(staticFS))
 	routes.HandleFunc("/", serveSPA(staticFS, fileServer, moduleLogger))
 
-	withAuth := BasicAuthMiddleware(authToken)(admitRequests(controls, mux))
+	// The authorization sits inside the origin check and Basic auth, and
+	// outside the stop's wait, so a refused request is never work the stop
+	// waits for. It wraps the whole mux, so no route is outside it.
+	withAuth := BasicAuthMiddleware(authToken)(authz.Wrap(mux, admitRequests(controls, mux)))
 	withRequestID := logging.RequestIDMiddleware(moduleLogger, nil)(noStoreAPI(origins.guard(withAuth)))
 	return withRequestID, nil
 }
+
+func controlsAuthorizer(controls *ControlHooks) *Authorizer {
+	if controls == nil {
+		return nil
+	}
+	return controls.Authorizer
+}
+
+// callRoute is the call bridge's link, the one route of the table's call
+// routes.
+const callRoute = "/call"
+
+// socketRoutes are the server's WebSocket routes: the page's live events and
+// the call bridge's link. A page on another site must not open either
+// (checksOrigin); each lasts as long as its client, so neither is work the
+// stop waits for (admitRequests); and neither is a page of the web app
+// (serveSPA).
+var socketRoutes = []string{"/ws", callRoute}
+
+func isSocketRoute(urlPath string) bool { return slices.Contains(socketRoutes, urlPath) }
 
 // routeMux is where a route registers: the server's *http.ServeMux, or
 // handledRoutes over it.
@@ -324,19 +381,19 @@ func (r handledRoutes) Handle(pattern string, handler http.Handler) {
 	r.mux.Handle(pattern, r.handler(pattern, handler))
 }
 
-// admitRequests serves each request but the websocket's through
+// admitRequests serves each request but a socket's (socketRoutes) through
 // controls.AdmitRequest, as work the app's stop waits for, and answers 503
-// to one it refuses because the app is stopping. The websocket's handler
-// writes no store and lasts as long as its client, which the stop would wait
-// for; the HTTP server's shutdown does not close it either. The hook is read
-// at each request, so hooks set after the handler was built still apply.
+// to one it refuses because the app is stopping. A socket's handler writes
+// no store and lasts as long as its client, which the stop would wait for;
+// the HTTP server's shutdown does not close it either. The hook is read at
+// each request, so hooks set after the handler was built still apply.
 func admitRequests(controls *ControlHooks, next http.Handler) http.Handler {
 	if controls == nil {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		admit := controls.AdmitRequest
-		if admit == nil || r.URL.Path == "/ws" {
+		if admit == nil || isSocketRoute(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -385,7 +442,7 @@ func serveSPA(staticFS fs.FS, fileServer http.Handler, logger *slog.Logger) func
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/ws" {
+		if strings.HasPrefix(r.URL.Path, "/api/") || isSocketRoute(r.URL.Path) {
 			http.NotFound(w, r)
 			return
 		}

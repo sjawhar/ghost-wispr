@@ -34,7 +34,7 @@ func TestMergedSourceSegmentsRouteHidesStaleRows(t *testing.T) {
 	if _, err := store.DB().Exec(`INSERT INTO segments(session_id, speaker, text, start_time, end_time, timestamp) VALUES('a', 0, 'stale source text', 0, 1, ?)`, started.UTC().Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestMergedDetailSendsZeroRevisionForUntimedSegments(t *testing.T) {
 	if err := store.MergeSessions("merged", []string{"without-recording", "with-recording"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	handler, err := Handler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
+	handler, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

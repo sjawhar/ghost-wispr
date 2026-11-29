@@ -26,7 +26,7 @@ func (pingOK) Ping(context.Context) error { return nil }
 // readiness answers GET /healthz/ready through the app's HTTP handler.
 func readiness(t *testing.T, checker server.HealthChecker) (int, server.HealthzReadyResponse) {
 	t.Helper()
-	handler, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{}, "", checker)
+	handler, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, &server.ControlHooks{}, "", checker)
 	if err != nil {
 		t.Fatalf("handler: %v", err)
 	}

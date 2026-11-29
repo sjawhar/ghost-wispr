@@ -208,7 +208,7 @@ func TestPollingAJobThisUnitNeverSubmittedAnswers404(t *testing.T) {
 	u := newBatchClaimUnit(t)
 	batch := u.submit(t)
 	u.held.change(func(c *config.Config) { c.Summarization.Model = "gateway/chat-example" })
-	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), u.store, &server.ControlHooks{
+	h, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), u.store, &server.ControlHooks{
 		BatchPoll: newSummaryBatchPoller(u.store, u.hub, u.summaries, u.held, func(string) {}),
 	}, "", nil)
 	if err != nil {

@@ -236,6 +236,53 @@ func TestAWebhookWithABadSignatureIsDropped(t *testing.T) {
 	})
 }
 
+// C9: each refused webhook writes one marked WARNING line whose message is
+// WEBHOOK-REFUSED reason=<body|signature|envelope>, which the live-check
+// report prints from the message and the "Webhook refused" alert matches.
+// The line holds no word of the body.
+func TestEachRefusedWebhookNamesItsReasonInTheMessage(t *testing.T) {
+	const sentinel = "zebra-sentinel-4471"
+	secret, err := base64.StdEncoding.DecodeString(webhookTestSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign := func(body string) string {
+		mac := hmac.New(sha256.New, secret)
+		mac.Write([]byte(body))
+		return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	}
+	noKey := `{"bot_id":"bot_1","data":{"message":"` + sentinel + `"},"trigger":"bot_logs.update"}` // signed, with no idempotency_key
+	for _, c := range []struct {
+		reason, body, signature string
+	}{
+		{"body", sentinel + strings.Repeat("x", webhookBodyLimit), "x"},
+		{"signature", `{"message":"` + sentinel + `"}`, sign("another body")},
+		{"envelope", noKey, sign(noKey)},
+	} {
+		t.Run(c.reason, func(t *testing.T) {
+			logs := &botLogs{}
+			r, err := newWebhookReceiver(webhookTestSecret, make(chan webhookEvent, 1), newLogger(logs, "bridge", slog.LevelDebug))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if code := webhookPost(t, r, []byte(c.body), c.signature); code < 400 {
+				t.Fatalf("status %d, want a refusal", code)
+			}
+			lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+			var m map[string]any
+			if len(lines) != 1 || json.Unmarshal([]byte(lines[0]), &m) != nil {
+				t.Fatalf("log = %q, want one JSON line", lines)
+			}
+			if want := "WEBHOOK-REFUSED reason=" + c.reason; m["message"] != want || m["severity"] != "WARNING" || loglineMark(m, "bridge") != nil {
+				t.Fatalf("the line = %s, want a marked WARNING line %q", lines[0], want)
+			}
+			if strings.Contains(lines[0], sentinel) {
+				t.Fatalf("the line holds a word of the body: %s", lines[0])
+			}
+		})
+	}
+}
+
 // webhookSignedLog makes a bot_logs.update webhook whose body is already in
 // sign_payload's form (sorted keys, no spaces, ASCII only), so its signature
 // is the HMAC of its own bytes, made here without the code under test.

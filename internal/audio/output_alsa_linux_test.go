@@ -1358,3 +1358,53 @@ func TestASpeechEndsOnlyOnceTheDeviceCannotGiveItBack(t *testing.T) {
 		}
 	}
 }
+
+// snapshotPCM is a fakePCM whose status snapshots are the ones a test gives,
+// in order.
+type snapshotPCM struct {
+	*fakePCM
+	snapshots []pcmStatus
+}
+
+func (p *snapshotPCM) status() pcmStatus {
+	st := p.snapshots[0]
+	p.snapshots = p.snapshots[1:]
+	return st
+}
+
+// TestTheSpeakerStreamsDelayIsWhatItHoldsAndHasInFlightWhileItRuns fails if
+// alsaStream.Delay, which ghost-wispr call-click adds to a write's time, is
+// not the PCM's status delay at its rate (what the PCM holds and what is in
+// flight to the speaker: 1,776 frames at 48 kHz is 37 ms) while both of its
+// status snapshots show the PCM running from one trigger, or if it gives a
+// delay when it does not run, when its second snapshot shows the stop a
+// first snapshot's XRUN made (playPosition), or when a status fails.
+func TestTheSpeakerStreamsDelayIsWhatItHoldsAndHasInFlightWhileItRuns(t *testing.T) {
+	running := pcmStatus{running: true, delay: 1776, trigger: 7}
+	for _, tc := range []struct {
+		name      string
+		snapshots []pcmStatus
+		want      time.Duration
+		wantErr   bool
+	}{
+		{name: "running", snapshots: []pcmStatus{running, running}, want: 37 * time.Millisecond},
+		{name: "not yet started", snapshots: []pcmStatus{{avail: 100}, {avail: 100}}, wantErr: true},
+		{name: "stopped by an XRUN the first snapshot found", snapshots: []pcmStatus{{running: true, trigger: 7}, {trigger: 8}}, wantErr: true},
+		{name: "a failed status", snapshots: []pcmStatus{running, {rc: -int(syscall.EIO)}}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pcm := &snapshotPCM{fakePCM: newFakePCM(48000, 3840), snapshots: tc.snapshots}
+			s := newALSAStream(pcm, "test", alsaParams{rate: 48000, channels: 2, period: 480, buffer: 3840})
+			got, err := s.Delay()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("Delay = %v, want an error", got)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("Delay = %v, %v; want %v", got, err, tc.want)
+			}
+		})
+	}
+}

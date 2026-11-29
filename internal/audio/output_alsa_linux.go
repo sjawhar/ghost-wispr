@@ -166,6 +166,23 @@ func (s *alsaStream) playPosition() (playPosition, bool) {
 	return playPosition{running: running, delay: max(0, first.delay), trigger: first.trigger, before: before, after: after, wall: wall}, true
 }
 
+// Delay is how long a frame written now waits before the speaker plays it:
+// the PCM's delay (snd_pcm_delay's figure, what it holds and what is in
+// flight past its buffer) at its rate, read as playPosition reads it. It
+// fails while the PCM does not run, as before its start threshold, when the
+// delay says nothing of when a frame plays, and when its status cannot be
+// read. ghost-wispr call-click adds it to the time of a write.
+func (s *alsaStream) Delay() (time.Duration, error) {
+	pos, ok := s.playPosition()
+	switch {
+	case !ok:
+		return 0, errors.New("alsa: the speaker's status cannot be read")
+	case !pos.running:
+		return 0, errors.New("alsa: the speaker's PCM does not run, so its delay is not when a frame plays")
+	}
+	return frameTime(pos.delay, s.params.rate), nil
+}
+
 // breaks reports how many times the PCM's playback broke (broke): what it
 // held may then play at another time than an account read before said.
 func (s *alsaStream) breaks() int { return s.broke }
@@ -440,10 +457,11 @@ func alsaErr(what string, rc int) error {
 	return fmt.Errorf("alsa: %s: %w", what, syscall.Errno(-rc))
 }
 
-// openSpeakerStream opens the ALSA playback PCM that deviceName, the
+// OpenSpeakerStream opens the ALSA playback PCM that deviceName, the
 // speaker_device setting, names (playbackDevice), and nothing else, at its
-// native rate, with alsaPeriod and alsaBuffer.
-func openSpeakerStream(deviceName string) (PlaybackStream, int, error) {
+// native rate, with alsaPeriod and alsaBuffer. Its stream tells its delay
+// (alsaStream.Delay).
+func OpenSpeakerStream(deviceName string) (PlaybackStream, int, error) {
 	device, cards := playbackDevice(deviceName)
 	pcm, params, err := openALSAPlayback(device, alsaRates, alsaPeriod, alsaBuffer)
 	if err != nil {
