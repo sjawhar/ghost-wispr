@@ -27,20 +27,32 @@ func faultTestTable() config.Auth {
 
 // TestAFaultBuildAdmitsTheTestPoolAlone fails if callfaultAuth's table, the
 // one the Pi's callfault build serves, admits the call pool's bridge on
-// /call or refuses the test pool's, or drops or changes anything else of the
-// release's table, or changes the table it is given. The control, the
-// release's table itself, admits the call pool's bridge: so the refusal is
-// the fault table's, not the test token's.
+// /call or refuses the test pool's, or serves the call pool's account on an
+// API route, which the release refuses from the start (R17), or drops or
+// changes anything else of the release's table, or changes the table it is
+// given. The control, the release's table itself, admits the call pool's
+// bridge: so the refusal is the fault table's, not the test token's.
 func TestAFaultBuildAdmitsTheTestPoolAlone(t *testing.T) {
 	release := faultTestTable()
+	release.Enforce = false // observe mode, as the release ships
 	fault := callfaultAuth(release)
 	want := faultTestTable()
+	want.Enforce = false
 	want.Rows = append(want.Rows[:3], want.Rows[4])
+	want.Barred = []string{linkCallAccount}
 	if !reflect.DeepEqual(fault, want) {
-		t.Errorf("callfaultAuth gave\n%+v\nwant every api row and the test pool's call row alone:\n%+v", fault, want)
+		t.Errorf("callfaultAuth gave\n%+v\nwant every api row, the test pool's call row alone, and the call pool's account barred:\n%+v", fault, want)
 	}
-	if !reflect.DeepEqual(release, faultTestTable()) {
+	given := faultTestTable()
+	given.Enforce = false
+	if !reflect.DeepEqual(release, given) {
 		t.Errorf("callfaultAuth changed the table it was given: %+v", release)
+	}
+	r := newLinkRigWith(t, linkRigOptions{hooks: func(h *server.ControlHooks) {
+		h.Authorizer = server.NewAuthorizer(fault, linkAudience, linkTokens{}, discardLogger, time.Now)
+	}})
+	if status := r.apiStatusAs(linkCallAccount, "100.64.1.2"); status != http.StatusUnauthorized {
+		t.Errorf("the fault table answered the call pool's token on GET /api/status from a tailnet address with %d, want 401", status)
 	}
 
 	for _, tc := range []struct {

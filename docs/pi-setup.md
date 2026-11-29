@@ -694,7 +694,8 @@ ways:
 
 - Its `/call` admits the test pool's account alone. Its table is the release's `auth` table without
   the `call` rows of the account that has `call_preference`, the call pool's, so no real meeting's
-  bridge reaches a test build. Every `api` row stays.
+  bridge reaches a test build, and that account is refused on every route from the start (401), as
+  the release keeps it off every route but `/call`. Every `api` row stays.
 - Its first message on the link, and `call.build` in `/api/status`, name `callfault`. The call pool's
   bridge makes no bot while the Pi names it, and the Pi's page says "A test build runs. Calls wait
   for the release."

@@ -61,6 +61,35 @@ func TestTheFaultBuildsAuthorizerAppliesTheCallfaultTable(t *testing.T) {
 	}
 }
 
+// TestTheFaultBuildRefusesTheCallPoolEverywhere fails if the callfault
+// build's server, wired as main wires it with the release's table in observe
+// mode, serves the call pool's account on an API route from a tailnet
+// address, or admits it on /call: the release refuses it there from the start
+// (R17: the pool accounts reach no other route), and a test build must not
+// reach it any further. The control: the test pool's account, whose call row
+// the callfault build keeps, links on /call and is refused on the API too, so
+// the tokens and the sources are the ones the server reads.
+func TestTheFaultBuildRefusesTheCallPoolEverywhere(t *testing.T) {
+	r := faultRig(t)
+	for _, source := range []string{"100.64.1.2", linkBridgeAddr} {
+		if status := r.apiStatusAs(linkCallAccount, source); status != http.StatusUnauthorized {
+			t.Errorf("the callfault build's GET /api/status answered the call pool's token from %s with %d, want 401", source, status)
+		}
+		if status := r.apiStatusAs(linkTestAccount, source); status != http.StatusForbidden {
+			t.Errorf("control: the callfault build's GET /api/status answered the test pool's token from %s with %d, want 403", source, status)
+		}
+	}
+	if conn, resp, err := r.dialRaw(linkCallAccount); err == nil {
+		_ = conn.Close()
+		t.Error("the callfault build's /call admitted the call pool's bridge")
+	} else if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("the callfault build's /call answered the call pool's bridge with %v, want 401", err)
+	}
+	if _, hello := r.dial(linkTestAccount); hello == nil {
+		t.Fatal("control: the callfault build's /call sent the test pool's bridge no hello")
+	}
+}
+
 // TestTheFaultBuildNamesItselfInItsHelloAndStatus fails if the callfault
 // build's hello or GET /api/status's call.build does not name callfault: the
 // call pool's bridge makes no bot while the Pi runs it, and the Pi's page

@@ -375,6 +375,24 @@ func (r *linkRig) dialRaw(account string) (*websocket.Conn, *http.Response, erro
 	return websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(r.server.URL, "http")+"/call", header)
 }
 
+// apiStatusAs is the status GET /api/status answers account's token from
+// source, through Serve.
+func (r *linkRig) apiStatusAs(account, source string) int {
+	r.t.Helper()
+	req, err := http.NewRequest(http.MethodGet, r.server.URL+"/api/status", nil)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	req.Header.Set("X-Forwarded-For", source)
+	req.Header.Set("Authorization", "Bearer "+linkToken(account))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
 // dial opens /call as account's bridge and reads the Pi's hello, its first
 // message. It dials again while the Pi answers 409: the bridge before it
 // holds /call for the moment its link takes to end, and a real bridge dials

@@ -245,6 +245,7 @@ type Authorizer struct {
 	pi        routeSet
 	member    routeSet
 	accounts  map[string]routeSet
+	barred    map[string]bool // refused on every route from the start (config.Auth.Barred)
 	preferred map[string]bool // the accounts with the call preference (config.Auth.CallPreferred)
 	domains   map[string]bool
 	validator TokenValidator
@@ -282,6 +283,7 @@ func NewAuthorizer(cfg config.Auth, audience string, v TokenValidator, log *slog
 		table:     len(cfg.Rows) > 0,
 		audience:  audience,
 		accounts:  map[string]routeSet{},
+		barred:    map[string]bool{},
 		preferred: cfg.CallPreferred(),
 		domains:   map[string]bool{},
 		validator: v,
@@ -301,6 +303,9 @@ func NewAuthorizer(cfg config.Auth, audience string, v TokenValidator, log *slog
 				a.accounts[row.Email] |= routes
 			}
 		}
+	}
+	for _, account := range cfg.Barred {
+		a.barred[account] = true
 	}
 	for _, domain := range cfg.MemberDomains {
 		a.domains[domain] = true
@@ -435,7 +440,9 @@ func tokenAlgorithm(token string) string {
 // says on /call and from the call pools' subnet, which no caller of the API
 // used before the table, and for an account whose rows open /call alone: a
 // call pool's account reaches no other route (R17), and no caller of the
-// API before the table presents one.
+// API before the table presents one. A barred account is one the table
+// names nowhere (401), whatever its rows, and its refusal holds too: the
+// callfault build bars the call pool's account, whose call rows it drops.
 func (a *Authorizer) judge(p Principal, source requestSource, call bool) (status int, holds bool) {
 	if !a.table || a.audience == "" {
 		if call || (!source.pi && !source.inTailnet()) {
@@ -446,6 +453,7 @@ func (a *Authorizer) judge(p Principal, source requestSource, call bool) (status
 		}
 	}
 	var routes routeSet
+	barred := false
 	switch p.Kind {
 	case config.PrincipalPi:
 		routes = a.pi
@@ -453,7 +461,8 @@ func (a *Authorizer) judge(p Principal, source requestSource, call bool) (status
 		routes = a.member
 	case config.PrincipalAccount:
 		var listed bool
-		if routes, listed = a.accounts[p.Name]; !listed {
+		routes, listed = a.accounts[p.Name]
+		if barred = a.barred[p.Name]; barred || !listed {
 			status = http.StatusUnauthorized
 		}
 	default:
@@ -470,7 +479,7 @@ func (a *Authorizer) judge(p Principal, source requestSource, call bool) (status
 		return 0, false
 	}
 	pool := p.Kind == config.PrincipalAccount && routes == routesCall
-	return status, call || a.enforce || pool || callSubnet.Contains(source.addr)
+	return status, call || a.enforce || pool || barred || callSubnet.Contains(source.addr)
 }
 
 func refuse(w http.ResponseWriter, status int) {

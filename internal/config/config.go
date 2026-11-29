@@ -184,6 +184,12 @@ type Auth struct {
 	// exactly.
 	MemberDomains []string  `yaml:"member_domains"`
 	Rows          []AuthRow `yaml:"rows"`
+	// Barred are accounts refused on every route from the start, whatever
+	// Enforce says, and never admitted by a row. No setting holds it: the
+	// callfault build bars the call pool's account, whose call rows its
+	// table drops, so that account reaches a test build nowhere, as the
+	// release keeps it off every route but /call.
+	Barred []string `yaml:"-"`
 }
 
 // AuthRow admits one principal to one set of routes.
