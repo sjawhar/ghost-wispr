@@ -51,9 +51,11 @@ readonly expected_files=(
   'ghost-wispr-update.timer deploy/pi/files/ghost-wispr-update.timer 644'
   'serve.conf deploy/pi/files/serve.conf 644'
 )
-# The five assets of each release.
+# The seven assets of each release: the binary, the deploy tarball, the GPT-Live probe built for the
+# Pi (dispatch://INFRA-5935/spec R24), each with its .sha256, and the notices.
 readonly expected_assets=(ghost-wispr-linux-arm64 ghost-wispr-linux-arm64.sha256 ghost-wispr-pi-deploy.tar.gz
-  ghost-wispr-pi-deploy.tar.gz.sha256 THIRD_PARTY_NOTICES.md)
+  ghost-wispr-pi-deploy.tar.gz.sha256 gptlive-probe-linux-arm64 gptlive-probe-linux-arm64.sha256
+  THIRD_PARTY_NOTICES.md)
 
 declare -A source_of=() mode_of=()
 names=()
@@ -451,6 +453,47 @@ step_dir=$(unpack "$checkout/ghost-wispr-pi-deploy.tar.gz" "$work/step.unpacked"
 check_set "$step_dir" || fail "the files of the step's tarball are not the deploy set"
 check_manifest "$step_dir" "$commit" "$checkout/ghost-wispr-linux-arm64" || fail "the step's manifest does not match"
 
+# The GPT-Live probe that the runbook downloads to the Pi (docs/pi-setup.md, "Probe voice B
+# (GPT-Live)"). A fake go records its arguments and writes the file -o names, so a pass shows the
+# command, not a probe that runs on the Pi; the step's own run of the probe in CI shows that.
+name="the release job builds the GPT-Live probe of the release's commit for arm64"
+workflow_block probe-build-command >"$work/probe-step.sh" \
+  || fail "release.yml has no command between '# probe-build-command:start' and '# probe-build-command:end'"
+[[ $release_job == *'# probe-build-command:start'* ]] || fail 'the probe build command is not a step of the release job'
+probe_step=$(step_holding '# probe-build-command:start') || fail 'the release job has no step that builds the probe'
+probe_commit=$(grep -x ' *BUILD_SHA: .*' <<<"$probe_step") || fail "the probe's step sets no BUILD_SHA"
+[[ $probe_commit == "$binary_commit" ]] \
+  || fail "the probe's step sets [${probe_commit#"${probe_commit%%[! ]*}"}], not the binary's [${binary_commit#"${binary_commit%%[! ]*}"}]"
+# The probe links PortAudio, as the binary does, so it builds after the audio packages install.
+apt_line=$(line_of 'install -y --no-install-recommends') || fail 'the release job installs no audio packages'
+probe_line=$(line_of '# probe-build-command:start')
+((apt_line < probe_line && probe_line < upload_line)) \
+  || fail "the audio packages install at line $apt_line, the probe builds at $probe_line and the upload is at $upload_line of the job"
+mkdir -- "$work/go-bin"
+cat >"$work/go-bin/go" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$FAKE_GO_ARGS"
+out=
+while (($#)); do
+  [[ $1 != -o ]] || { out=${2:-}; shift; }
+  shift
+done
+[[ -n $out ]] || { echo 'fake go: no -o' >&2; exit 2; }
+printf '#!/bin/sh\necho fake probe\n' >"$out"
+EOF
+chmod 0755 "$work/go-bin/go"
+(cd -- "$checkout" && BUILD_SHA=$commit FAKE_GO_ARGS=$work/go.args PATH="$work/go-bin:$PATH" \
+  bash --noprofile --norc -eo pipefail "$work/probe-step.sh") || fail "the probe step exited $?"
+mapfile -t go_args <"$work/go.args"
+[[ ${go_args[0]:-} == build ]] || fail "the probe step ran go ${go_args[*]}, not go build"
+[[ ${go_args[-1]} == ./cmd/gptlive-probe ]] || fail "the probe step builds ${go_args[-1]}, not ./cmd/gptlive-probe"
+[[ " ${go_args[*]} " == *' -o gptlive-probe-linux-arm64 '* ]] \
+  || fail "the probe step does not write gptlive-probe-linux-arm64: go ${go_args[*]}"
+[[ " ${go_args[*]} " == *"-X main.buildCommit=$commit"* ]] \
+  || fail "the probe does not carry the release's commit in main.buildCommit: go ${go_args[*]}"
+[[ $(<"$checkout/gptlive-probe-linux-arm64.sha256") == "$(cd -- "$checkout" && sha256sum gptlive-probe-linux-arm64)" ]] \
+  || fail "the probe's .sha256 is [$(<"$checkout/gptlive-probe-linux-arm64.sha256")], not the line sha256sum prints for the probe"
+
 name="the publish job needs the release job and downloads its artifact"
 publish_job=$(job_block publish) || fail 'release.yml has no publish job'
 needs=$(grep -x '    needs: .*' <<<"$publish_job") || fail 'the publish job has no needs: line'
@@ -475,7 +518,7 @@ if grep -q 'working-directory:' <<<"$publish_job"; then
   fail "the publish job sets a working-directory, but the download step puts the assets in the job's working directory"
 fi
 
-name='the release job uploads the five assets to the publish job'
+name='the release job uploads the seven assets to the publish job'
 upload_paths=$(awk '
   /^ *path: [|]$/ { paths = 1; match($0, /^ */); indent = RLENGTH; next }
   paths { match($0, /^ */); if (RLENGTH <= indent) exit; sub(/^ +/, ""); print }' <<<"$upload_step")
@@ -492,7 +535,7 @@ while IFS= read -r path; do
   cp -p -- "$checkout/$path" "$publish/"
 done <<<"$upload_paths"
 
-name='the publish job releases the five assets'
+name='the publish job releases the seven assets'
 mkdir -- "$work/bin"
 cat >"$work/bin/gh" <<'EOF'
 #!/usr/bin/env bash
