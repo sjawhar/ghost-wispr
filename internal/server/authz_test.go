@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -15,8 +16,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"google.golang.org/api/idtoken"
+	"google.golang.org/api/option"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 )
@@ -178,8 +183,16 @@ type authzRig struct {
 
 func newAuthzRig(t *testing.T, table config.Auth, audience string) *authzRig {
 	t.Helper()
-	rig := &authzRig{keys: newKeyServer(t), log: &lockedBuffer{}}
-	rig.authz = NewAuthorizer(table, audience, rig.keys.validator(t), slog.New(slog.NewJSONHandler(rig.log, nil)), time.Now)
+	keys := newKeyServer(t)
+	return newAuthzRigWith(t, table, audience, keys, keys.validator(t))
+}
+
+// newAuthzRigWith is the rig with keys as Google's key lists, and tokens
+// checked by v.
+func newAuthzRigWith(t *testing.T, table config.Auth, audience string, keys *keyServer, v TokenValidator) *authzRig {
+	t.Helper()
+	rig := &authzRig{keys: keys, log: &lockedBuffer{}}
+	rig.authz = NewAuthorizer(table, audience, v, slog.New(slog.NewJSONHandler(rig.log, nil)), time.Now)
 	mux := http.NewServeMux()
 	for _, pattern := range []string{"GET /call", "GET /api/status", "/"} {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -727,6 +740,56 @@ func TestAKeyFetchFailureRefusesTokensAndKeepsMembersAndThePi(t *testing.T) {
 	rig.want(t, "the Pi while the keys cannot be fetched", thePi(), "/api/status", http.StatusOK)
 	rig.keys.failing.Store(false)
 	rig.want(t, "control: the token once the keys answer", dev, "/api/status", http.StatusOK)
+}
+
+// TestAValidatorThatFailsToStartIsLoggedOnceAndTriedAgain fails if, when
+// Google's token validator cannot be made (idtoken.NewValidator fails), the
+// unit says nothing, says it at each token, names a token in what it says,
+// or never makes the validator again: every token, the call bridge's too,
+// would be refused until a restart nobody would know to make. Its control:
+// once the validator can be made, the next token is admitted, and the
+// validator made then is kept.
+func TestAValidatorThatFailsToStartIsLoggedOnceAndTriedAgain(t *testing.T) {
+	keys := newKeyServer(t)
+	var failing atomic.Bool
+	failing.Store(true)
+	var starts atomic.Int32
+	v := &googleKeys{
+		opts: []idtoken.ClientOption{option.WithHTTPClient(&http.Client{Transport: keys})},
+		start: func(ctx context.Context, opts ...idtoken.ClientOption) (*idtoken.Validator, error) {
+			starts.Add(1)
+			if failing.Load() {
+				return nil, errors.New("the client certificate source cannot be read")
+			}
+			return idtoken.NewValidator(ctx, opts...)
+		},
+	}
+	rig := newAuthzRigWith(t, testTable(true), testAudience, keys, v)
+	token := keys.rs256(t, idClaims(devAccount))
+	dev := viaServe(tailnetAddr).withToken(token)
+	rig.want(t, "a token while the validator cannot be made", dev, "/api/status", http.StatusUnauthorized)
+	rig.want(t, "a second token while the validator cannot be made", dev, "/api/status", http.StatusUnauthorized)
+	if n := starts.Load(); n != 2 {
+		t.Errorf("after two tokens the validator was made %d times, want twice: once for each token", n)
+	}
+	failing.Store(false)
+	rig.want(t, "control: a token once the validator can be made", dev, "/api/status", http.StatusOK)
+	rig.want(t, "control: a token after it", dev, "/api/status", http.StatusOK)
+	if n := starts.Load(); n != 3 {
+		t.Errorf("after the validator was made, it was made %d times in all, want 3: it is kept once made", n)
+	}
+	var said []string
+	for _, m := range rig.log.messages(t) {
+		if strings.Contains(m, "token validator") {
+			said = append(said, m)
+		}
+	}
+	if len(said) != 1 {
+		t.Errorf("lines about the token validator = %q, want one", said)
+	}
+	if strings.Contains(rig.log.String(), token) || !strings.Contains(rig.log.String(), "client certificate source") {
+		t.Errorf("the log names the token, or not why the validator could not be made:\n%s", rig.log.String())
+	}
 }
 
 // TestObserveModeServesAndLogsATailnetOrPodCaller fails if, while the table

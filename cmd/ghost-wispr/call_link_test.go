@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -451,6 +453,34 @@ func TestCallLinkSendNeedsAnOpenLink(t *testing.T) {
 	b.drop()
 	r.waitLink(call.LinkDown)
 	r.waitFor("Send to fail once the link ended", func() bool { return r.link.Send(state) != nil })
+}
+
+// TestAFailedLinkWriteIsLoggedByItsClass fails if a write of the Pi's link
+// that fails ends the link with no line saying why, or with a line that
+// holds more than the error's class, such as its text, which names the
+// connection's addresses: the line's whole message is checked. The bridge
+// reads nothing, so the Pi's messages fill both sockets' buffers, and a
+// write waits out its bound. The messages are chat lines, which the Pi
+// never sends: the one control message of any length its queue takes.
+func TestAFailedLinkWriteIsLoggedByItsClass(t *testing.T) {
+	logs := &linkLog{}
+	r := newLinkRigWith(t, linkRigOptions{log: logs.logger()})
+	b := r.linkUp(linkCallAccount, []int{1}, "")
+	r.waitLink(call.LinkUp)
+	if tcp, ok := b.conn.UnderlyingConn().(*net.TCPConn); ok {
+		_ = tcp.SetReadBuffer(4096)
+	}
+	line := call.Control{Type: call.TypeChat, Chat: &call.Chat{SenderID: "filler", Text: strings.Repeat("x", 60<<10), ChatTime: linkT0.Format(time.RFC3339)}}
+	// 12 MB, more than both sockets' buffers hold. The queue refuses more
+	// once the link has ended, which a failed write may do before the last.
+	for range 200 {
+		if r.link.Send(line) != nil {
+			break
+		}
+	}
+	want := `"msg":"CALL-LINK write_failed bridge=` + linkCallAccount + ` error=timeout"`
+	r.waitFor("the failed write's line", func() bool { return strings.Contains(logs.String(), want) })
+	r.waitLink(call.LinkDown)
 }
 
 // TestCallSocketDoesNotHoldTheStop fails if the store's stop waits for an

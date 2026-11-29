@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -61,25 +62,45 @@ type TokenValidator interface {
 // idtoken.Validator, which fetches them when a token first needs them and
 // keeps them for the max-age of their answer. It makes the validator at the
 // first token, with opts (the release passes none), so a handler that never
-// sees a token makes no HTTP client.
+// sees a token makes no HTTP client. While the validator cannot be made, it
+// refuses the token with a validatorStartError, and tries again at the next
+// token: making it reads the process's settings and the client certificate
+// files they name, and fetches no key, so a try costs little, and a failure
+// that passes, such as a file not yet readable, then needs no restart.
 func GoogleTokenValidator(opts ...idtoken.ClientOption) TokenValidator {
-	return &googleKeys{opts: opts}
+	return &googleKeys{opts: opts, start: idtoken.NewValidator}
 }
 
 type googleKeys struct {
-	opts      []idtoken.ClientOption
-	once      sync.Once
-	validator *idtoken.Validator
-	err       error
+	opts  []idtoken.ClientOption
+	start func(context.Context, ...idtoken.ClientOption) (*idtoken.Validator, error) // idtoken.NewValidator
+
+	mu        sync.Mutex
+	validator *idtoken.Validator // nil until one is made
 }
 
 func (g *googleKeys) Validate(ctx context.Context, token, audience string) (*idtoken.Payload, error) {
-	g.once.Do(func() { g.validator, g.err = idtoken.NewValidator(context.Background(), g.opts...) })
-	if g.err != nil {
-		return nil, g.err
+	g.mu.Lock()
+	if g.validator == nil {
+		v, err := g.start(context.Background(), g.opts...)
+		if err != nil {
+			g.mu.Unlock()
+			return nil, &validatorStartError{err: err}
+		}
+		g.validator = v
 	}
-	return g.validator.Validate(ctx, token, audience)
+	v := g.validator
+	g.mu.Unlock()
+	return v.Validate(ctx, token, audience)
 }
+
+// validatorStartError is a token's refusal because the token validator
+// could not be made: err says why, and names no token.
+type validatorStartError struct{ err error }
+
+func (e *validatorStartError) Error() string { return "make the token validator: " + e.err.Error() }
+
+func (e *validatorStartError) Unwrap() error { return e.err }
 
 // Google's two spellings of its ID tokens' issuer. idtoken checks no issuer.
 const (
@@ -229,6 +250,10 @@ type Authorizer struct {
 	validator TokenValidator
 	log       *slog.Logger
 	now       func() time.Time
+	// startFailed logs, once for the unit's run, that the validator could
+	// not be made: it is tried again at each token, which a line each time
+	// would flood the journal with, as the bridge dials every second.
+	startFailed sync.Once
 
 	mu    sync.Mutex
 	count authCount
@@ -354,7 +379,9 @@ func bearerToken(r *http.Request) (token string, named bool) {
 // audience, so with no public_url every token is refused. idtoken checks no
 // issuer and no email, so the token must name Google's issuer and a verified
 // email. The expiry is checked again against the authorizer's own clock, so
-// it holds whichever validator checks the token.
+// it holds whichever validator checks the token. A validator that cannot be
+// made refuses every token; the first such refusal is logged, with why and
+// no token.
 func (a *Authorizer) account(ctx context.Context, token string) Principal {
 	if a.audience == "" || tokenAlgorithm(token) != "RS256" {
 		return invalidPrincipal
@@ -362,6 +389,12 @@ func (a *Authorizer) account(ctx context.Context, token string) Principal {
 	ctx, cancel := context.WithTimeout(ctx, keyFetchTimeout)
 	defer cancel()
 	payload, err := a.validator.Validate(ctx, token, a.audience)
+	var start *validatorStartError
+	if errors.As(err, &start) {
+		a.startFailed.Do(func() {
+			a.log.Warn("the token validator could not be made: every bearer token is refused until it is, and it is tried again at each token", "error", start.err)
+		})
+	}
 	if err != nil || !a.now().Before(time.Unix(payload.Expires, 0)) ||
 		(payload.Issuer != googleIssuer && payload.Issuer != googleIssuerBare) {
 		return invalidPrincipal

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -203,8 +204,11 @@ func (l *piLink) Serve(ctx context.Context, conn *websocket.Conn, bridge server.
 	writeFailed := make(chan struct{}) // it ended on a failed write, before ctx
 	go func() {
 		defer close(wrote)
-		_ = q.Serve(ctx, linkWriter{conn})
-		if ctx.Err() == nil {
+		// A write that failed ends the link; one the link's own end cut
+		// short is not a failure. The line names the error's class, never
+		// its text, which names the connection's addresses.
+		if err := q.Serve(ctx, linkWriter{conn}); ctx.Err() == nil {
+			l.log.Warn(fmt.Sprintf("CALL-LINK write_failed bridge=%s error=%s", bridge.Account, linkErrorClass(err)))
 			close(writeFailed)
 		}
 		cancel()
@@ -410,4 +414,21 @@ type linkWriter struct{ conn *websocket.Conn }
 func (w linkWriter) WriteMessage(kind int, b []byte) error {
 	_ = w.conn.SetWriteDeadline(time.Now().Add(linkSilence))
 	return w.conn.WriteMessage(kind, b)
+}
+
+// linkErrorClass names a failed write of the link by its class, for a log
+// line: timeout (the bridge took nothing for linkSilence), closed (the
+// connection was closed), network (it failed, as at a reset), or other.
+func linkErrorClass(err error) string {
+	var netErr net.Error
+	switch {
+	case errors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	case errors.Is(err, net.ErrClosed), errors.Is(err, websocket.ErrCloseSent):
+		return "closed"
+	case errors.As(err, &netErr):
+		return "network"
+	default:
+		return "other"
+	}
 }

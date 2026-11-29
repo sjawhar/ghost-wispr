@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -234,6 +236,7 @@ type linkRigOptions struct {
 	dir   string       // the data directory; t.TempDir() when empty
 	call  *config.Call // linkCallSettings() when nil
 	hooks func(*server.ControlHooks)
+	log   *slog.Logger // the link's log; discarded when nil
 	// wired builds the link as main does (wireCallLink): the wall clock and
 	// no speaker.
 	wired bool
@@ -250,6 +253,10 @@ func newLinkRigWith(t *testing.T, opts linkRigOptions) *linkRig {
 	if opts.call != nil {
 		settings = *opts.call
 	}
+	logger := discardLogger
+	if opts.log != nil {
+		logger = opts.log
+	}
 	r := &linkRig{t: t, clock: &fakeLinkClock{now: linkT0}, gate: newCaptureGate(nil, nil, nil), speaker: &fakeSpeaker{}}
 	appCtx, stopApp := context.WithCancel(context.Background())
 	r.stopApp = stopApp
@@ -257,12 +264,12 @@ func newLinkRigWith(t *testing.T, opts linkRigOptions) *linkRig {
 		Authorizer: server.NewAuthorizer(linkTable(), linkAudience, linkTokens{}, discardLogger, time.Now),
 	}
 	if opts.wired {
-		r.link = wireCallLink(appCtx, hooks, r.gate, &settings, opts.dir, discardLogger)
+		r.link = wireCallLink(appCtx, hooks, r.gate, &settings, opts.dir, logger)
 	} else {
 		r.link = newPiLink(appCtx, &callLinkConfig{
 			Build: call.BuildRelease, Call: settings, DataDir: opts.dir, Clock: r.clock,
 			Gate: r.gate, GateState: func() call.State { return gateCallState(r.gate) },
-			Speaker: r.speaker.callInput, Log: discardLogger,
+			Speaker: r.speaker.callInput, Log: logger,
 		})
 		hooks.ServeCall, hooks.CallStatus = r.link.Serve, r.link.State
 	}
@@ -560,3 +567,25 @@ func mixPCM(base int16) []int16 {
 	}
 	return pcm
 }
+
+// linkLog keeps the JSON lines of a link's log, which the link's goroutines
+// write while a test reads them.
+type linkLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *linkLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *linkLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// logger is a logger that writes to l.
+func (l *linkLog) logger() *slog.Logger { return slog.New(slog.NewJSONHandler(l, nil)) }
