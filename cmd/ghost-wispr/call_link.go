@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,11 @@ const (
 	// The close for a bridge that shares no link version with the Pi (C2).
 	linkVersionClose  = 4001
 	linkVersionReason = "link_version"
+	// The close for a bridge without the call preference whose hello comes
+	// while another bridge's call goes on (helloFrom): 1013, try again
+	// later. The bridge dials again each second, and links once the call is
+	// over.
+	callHeldReason = "call_held"
 )
 
 // errLinkDown is the error of CallLink's Send while no link is up.
@@ -73,6 +79,9 @@ type callLinkConfig struct {
 	GateState func() call.State // the gate's state, for the hello
 	Speaker   callSpeaker       // nil on a unit with no speaker
 	Log       *slog.Logger
+	// Sync syncs a kept file, or its directory, to the disk: (*os.File).Sync
+	// when nil; a test sees each sync.
+	Sync func(*os.File) error
 }
 
 // piLink is the Pi's side of the call link (C2), behind /call: it serves
@@ -269,14 +278,18 @@ func (l *piLink) run(ctx context.Context, lc *linkConn, q *call.SendQueue, contr
 		}
 	}
 	// The link's queue takes CallLink's messages from the moment the link
-	// counts up, and never on a link that shares no version.
-	if _, common := call.Choose(call.Accepted, hello.c.Hello.LinkVersions); common {
+	// counts up, and never on a link that shares no version, or that
+	// another bridge's call keeps out.
+	open := func() {
 		l.mu.Lock()
 		l.queue = q
 		l.mu.Unlock()
 	}
-	if !l.state.helloFrom(lc.bridge, hello.c.Hello) {
+	switch l.state.helloFrom(lc.bridge, hello.c.Hello, open) {
+	case helloNoVersion:
 		return linkVersionClose, linkVersionReason, "version_mismatch"
+	case helloCallHeld:
+		return websocket.CloseTryAgainLater, callHeldReason, "call_held"
 	}
 
 	// Each bound is a time, not a wait: a turn of the loop that runs late

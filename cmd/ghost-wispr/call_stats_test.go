@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"slices"
 	"testing"
 	"time"
@@ -187,12 +186,13 @@ func TestTheCallToOfficeP999IsOverTheWholeCall(t *testing.T) {
 	clock := &fakeLinkClock{now: linkT0}
 	speaker := &fakeSpeaker{}
 	settings := linkCallSettings()
-	s := newCallState(context.Background(), &callLinkConfig{
+	s := newCallState(t.Context(), &callLinkConfig{
 		Build: call.BuildRelease, Call: settings, DataDir: t.TempDir(), Clock: clock,
 		Gate: newCaptureGate(nil, nil, nil), Speaker: speaker.callInput, Log: discardLogger,
 	})
+	t.Cleanup(s.waitKept) // the call's file is written before its directory is removed
 	ev := linkEvent
-	if !s.helloFrom(server.CallBridge{Account: linkCallAccount, Preferred: true}, &call.Hello{Build: call.BuildRelease, LinkVersions: []int{1}, BotState: "in_call", Event: &ev}) {
+	if s.helloFrom(server.CallBridge{Account: linkCallAccount, Preferred: true}, &call.Hello{Build: call.BuildRelease, LinkVersions: []int{1}, BotState: "in_call", Event: &ev}, func() {}) != helloLinked {
 		t.Fatal("the bridge's hello named no common version")
 	}
 	if !s.live() {

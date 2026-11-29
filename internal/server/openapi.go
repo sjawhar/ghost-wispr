@@ -1181,7 +1181,7 @@ func OpenAPISpec() map[string]any {
 			"/call": map[string]any{
 				"get": map[string]any{
 					"summary":     "The call bridge's link",
-					"description": "A WebSocket for the call bridge alone (the link of README \"WS /call\"): the authorization admits only the accounts whose rows name /call, by a Google ID token for public_url, and refuses every other caller from the start, also while auth.enforce is false. One bridge at a time: the account the table gives call_preference takes /call from another holder, whose link closes; a bridge that dials again takes /call from its own earlier connection; any other second client gets 409. The unit sends its hello first.",
+					"description": "A WebSocket for the call bridge alone (the link of README \"WS /call\"): the authorization admits only the accounts whose rows name /call, by a Google ID token for public_url, and refuses every other caller from the start, also while auth.enforce is false. One bridge at a time: the account the table gives call_preference takes /call from another holder, whose link closes; a bridge that dials again takes /call from its own earlier connection; any other second client gets 409. The unit sends its hello first. While a call goes on, only its own bridge or the preferred one changes it: another bridge's link closes after its hello with 1013 call_held.",
 					"tags":        []string{"call"},
 					"security":    []map[string][]string{{"bearerAuth": {}}},
 					"responses": map[string]any{

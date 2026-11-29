@@ -556,3 +556,53 @@ func TestTheLinkCountsEachMessageItDrops(t *testing.T) {
 		t.Errorf("the link's end line = %q, want%s: each later hello and each unreadable frame", ended, strings.TrimRight(want, " "))
 	}
 }
+
+// TestTheLinkPingsWhileAnotherHolderHasTheGate fails if the Pi's pings stop
+// while another holder has the capture gate's control for 1 s, as a slow
+// light confirm or a store write does, and the link has the gate's hold to
+// change meanwhile: the bridge counts the Pi silent after 750 ms and drops
+// the link. In a live call the bridge goes quiet for 250 ms at each step, so
+// the Pi counts the link down and asks the gate for its hold, and the
+// bridge's pong brings the link back; the gate holds and releases once its
+// control is free, and ends open.
+func TestTheLinkPingsWhileAnotherHolderHasTheGate(t *testing.T) {
+	r := newLinkRig(t)
+	b := r.liveCall()
+	r.gate.control.Lock() // another holder, for 1 s
+	held := time.Now()
+	free := make(chan struct{})
+	go func() {
+		time.Sleep(time.Second)
+		r.gate.control.Unlock()
+		close(free)
+	}()
+	t.Cleanup(func() { <-free })
+	for k := 1; k <= 3; k++ {
+		r.clock.Advance(250 * time.Millisecond)
+		_ = b.conn.SetReadDeadline(held.Add(900 * time.Millisecond))
+		kind, data, err := b.conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("ping %d did not come while another holder had the gate's control: %v; the call is %+v", k, err, r.link.State())
+		}
+		c, err := call.ParseControl(data)
+		if kind != websocket.TextMessage || err != nil || c.Ping == nil {
+			t.Fatalf("the Pi's message %d = %q, want a ping", k, data)
+		}
+		b.pong(c.Ping)
+		// A frame after the pong: once it reaches Frames, the Pi has read the
+		// pong before the clock moves on.
+		b.frame(call.StreamParticipant, 0, uint32(k), make([]int16, call.FrameSamples(call.StreamParticipant)))
+		select {
+		case <-r.link.Frames():
+		case <-time.After(testWait):
+			t.Fatal("control: the frame after the pong never reached Frames")
+		}
+	}
+	if time.Since(held) >= time.Second {
+		t.Fatalf("UNKNOWN: the pings took %v, longer than the gate's control was held", time.Since(held))
+	}
+	<-free
+	r.waitLink(call.LinkUp)
+	r.waitFor("the hold released once the gate's control was free", func() bool { return !r.gate.isLinkHeld() })
+	waitOpen(t, r.gate)
+}

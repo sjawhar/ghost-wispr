@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -237,6 +238,7 @@ type linkRigOptions struct {
 	call  *config.Call // linkCallSettings() when nil
 	hooks func(*server.ControlHooks)
 	log   *slog.Logger // the link's log; discarded when nil
+	sync  func(*os.File) error
 	// wired builds the link as main does (wireCallLink): the wall clock and
 	// no speaker.
 	wired bool
@@ -269,7 +271,7 @@ func newLinkRigWith(t *testing.T, opts linkRigOptions) *linkRig {
 		r.link = newPiLink(appCtx, &callLinkConfig{
 			Build: call.BuildRelease, Call: settings, DataDir: opts.dir, Clock: r.clock,
 			Gate: r.gate, GateState: func() call.State { return gateCallState(r.gate) },
-			Speaker: r.speaker.callInput, Log: logger,
+			Speaker: r.speaker.callInput, Log: logger, Sync: opts.sync,
 		})
 		hooks.ServeCall, hooks.CallStatus = r.link.Serve, r.link.State
 	}
@@ -302,6 +304,9 @@ func newLinkRigWith(t *testing.T, opts linkRigOptions) *linkRig {
 			defer r.mu.Unlock()
 			return r.serving == 0
 		})
+		// The last asks of the gate and the data directory are carried out
+		// before the directory is removed.
+		r.link.state.waitKept()
 	})
 	return r
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -8,8 +9,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/sjawhar/ghost-wispr/internal/call"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -83,6 +87,7 @@ func TestThePiKeepsTheBridgesLastVersions(t *testing.T) {
 		t.Errorf("after the test pool's link the call pool's versions = %v, want [1 4]", got)
 	}
 
+	first.link.state.waitKept() // the versions are written before the next start reads them
 	restarted := newLinkRigWith(t, linkRigOptions{dir: dir})
 	if got := restarted.link.State().LinkVersions; !equalInts(got, []int{1, 4}) {
 		t.Fatalf("after a restart the call pool's versions = %v, want [1 4]", got)
@@ -92,6 +97,7 @@ func TestThePiKeepsTheBridgesLastVersions(t *testing.T) {
 	if ce := m.closed(); ce == nil || ce.Code != 4001 {
 		t.Fatalf("control: a hello with no common version was not refused: %v", ce)
 	}
+	restarted.link.state.waitKept()
 	again := newLinkRigWith(t, linkRigOptions{dir: dir})
 	if got := again.link.State().LinkVersions; !equalInts(got, []int{2, 3}) {
 		t.Errorf("after a restart that followed a link with no common version, the versions = %v, want [2 3]", got)
@@ -101,10 +107,120 @@ func TestThePiKeepsTheBridgesLastVersions(t *testing.T) {
 	}
 }
 
+// readFile is path's content, or "" when it cannot be read.
+func readFile(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+// TestAFailedVersionsWriteIsTriedAgainAtTheNextChange fails if a write of
+// the call pool's link versions that failed is not tried again at the call
+// state's next change: the Pi took the list as kept, so the same list at
+// the next link was not written either, and a restart read the older list,
+// or none, which update.sh's hold reads as no bridge linked.
+func TestAFailedVersionsWriteIsTriedAgainAtTheNextChange(t *testing.T) {
+	dir := t.TempDir()
+	logs := &linkLog{}
+	r := newLinkRigWith(t, linkRigOptions{dir: dir, log: logs.logger()})
+	path := filepath.Join(dir, callLinkVersionsFile)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	b := r.linkUp(linkCallAccount, []int{1, 2}, "")
+	r.waitLink(call.LinkUp)
+	r.link.state.waitKept()
+	if got := readFile(path); got != "" || !strings.Contains(logs.String(), "link versions were not kept") {
+		t.Fatalf("UNKNOWN: in a directory the Pi cannot write, the versions file holds %q and the log %q; want no file and the failure logged", got, logs.String())
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b.send(callControl("joining")) // the next change
+	r.waitState(call.CallChecking)
+	r.link.state.waitKept()
+	if got := readFile(path); got != "[1,2]\n" {
+		t.Errorf("after the failed write and the next change, the versions file holds %q, want [1,2]", got)
+	}
+}
+
+// TestAnUnreadableVersionsFileIsReadAsNoneAndReplaced fails if an empty or
+// corrupt versions file at the start, as a power cut can leave one, is
+// taken as a list, or read with no warning that names it, or is not
+// replaced at the call pool's next link.
+func TestAnUnreadableVersionsFileIsReadAsNoneAndReplaced(t *testing.T) {
+	for _, content := range []string{"", "[1,", "[]", "[0]", `{"versions":[1]}`} {
+		t.Run(fmt.Sprintf("%q", content), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, callLinkVersionsFile)
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			logs := &linkLog{}
+			r := newLinkRigWith(t, linkRigOptions{dir: dir, log: logs.logger()})
+			if v, present := r.statusCall()["link_versions"]; present {
+				t.Errorf("GET /api/status's link_versions = %v, want it absent", v)
+			}
+			if !strings.Contains(logs.String(), "link versions are unreadable") || !strings.Contains(logs.String(), path) {
+				t.Errorf("the log = %q, want a warning that names %s", logs.String(), path)
+			}
+			r.linkUp(linkCallAccount, []int{1}, "")
+			r.waitLink(call.LinkUp)
+			r.link.state.waitKept()
+			if got := readFile(path); got != "[1]\n" {
+				t.Errorf("after the call pool's link the versions file holds %q, want [1]", got)
+			}
+		})
+	}
+}
+
+// TestTheKeptFilesAreSyncedAroundTheirRename fails if a file the call state
+// keeps, the call pool's link versions or the call, is not synced to the
+// disk before the rename that puts it in place, or its directory after:
+// after a power cut the first write could leave an empty file, which reads
+// as none, and the nightly update's hold and the gate's hold after a restart
+// in a call would fail open.
+func TestTheKeptFilesAreSyncedAroundTheirRename(t *testing.T) {
+	dir := t.TempDir()
+	type synced struct{ name, versions, call string }
+	var mu sync.Mutex
+	var syncs []synced
+	record := func(f *os.File) error {
+		mu.Lock()
+		defer mu.Unlock()
+		syncs = append(syncs, synced{f.Name(), readFile(filepath.Join(dir, callLinkVersionsFile)), readFile(filepath.Join(dir, callStateFile))})
+		return f.Sync()
+	}
+	r := newLinkRigWith(t, linkRigOptions{dir: dir, sync: record})
+	r.linkUp(linkCallAccount, []int{1, 2}, "admitted")
+	r.waitState(call.CallChecking)
+	r.link.state.waitKept()
+	mu.Lock()
+	defer mu.Unlock()
+	for _, file := range []struct {
+		name string
+		kept func(synced) bool
+	}{
+		{callLinkVersionsFile, func(s synced) bool { return s.versions == "[1,2]\n" }},
+		{callStateFile, func(s synced) bool { return strings.Contains(s.call, `"checking"`) }},
+	} {
+		before := slices.IndexFunc(syncs, func(s synced) bool {
+			return strings.HasPrefix(s.name, filepath.Join(dir, "."+file.name+"-")) && !file.kept(s)
+		})
+		after := slices.IndexFunc(syncs, func(s synced) bool { return s.name == dir && file.kept(s) })
+		if before < 0 || after < before {
+			t.Errorf("%s: its temporary file synced before the rename at %d, its directory after it at %d, of the syncs %+v; want both, in that order", file.name, before, after, syncs)
+		}
+	}
+}
+
 // inACall makes r's call pool bridge's call checking (its bot admitted) or
 // live (its chat check passed too), and stops r's app, as a Pi restart
 // does: the link ends, and only the data directory is left for the next
-// start.
+// start. The call is kept (waitKept) before the stop.
 func (r *linkRig) inACall(state string) {
 	r.t.Helper()
 	if state == call.CallLive {
@@ -113,6 +229,7 @@ func (r *linkRig) inACall(state string) {
 		r.linkUp(linkCallAccount, []int{1}, "admitted")
 		r.waitState(call.CallChecking)
 	}
+	r.link.state.waitKept()
 	r.stopApp()
 	r.waitLink(call.LinkDown)
 }
@@ -164,6 +281,7 @@ func TestAPiRestartInACallHoldsTheGate(t *testing.T) {
 		r.waitState(call.CallNone)
 		r.waitFor("the hold released at the end rule", func() bool { return !r.gate.isLinkHeld() })
 		waitOpen(t, r.gate)
+		r.link.state.waitKept() // the ended call is removed from the data directory
 		again := newLinkRigWith(t, linkRigOptions{dir: dir})
 		if s := again.link.State(); s.State != call.CallNone || again.gate.isClosed() || again.gate.isLinkHeld() {
 			t.Errorf("control: a start after the call ended: the call is %+v, the gate closed %t, held %t; want none and open", s, again.gate.isClosed(), again.gate.isLinkHeld())
@@ -381,4 +499,89 @@ func TestARateFaultShowsInTheStatusAndOnThePage(t *testing.T) {
 	b2.send(nextCallControl("joining"))
 	r.waitState(call.CallChecking)
 	none("the next call")
+}
+
+// isServing reports whether the link serves a connection.
+func (r *linkRig) isServing() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.serving > 0
+}
+
+// TestOnlyTheCallsBridgeOrTheCallPoolsChangesTheCall fails if a bridge
+// without the call preference (the test pool's) that links while another
+// bridge's call goes on, its link lost, changes that call or ends the gate's
+// hold: its hello says no bot, so the call would end, and the office would
+// record while the meeting's chat pause cannot reach the gate. That
+// bridge's link is closed with 1013 call_held, also after a Pi restart in
+// the call, and the call's own bridge links again as before. A restart
+// keeps whose call it is, so the test pool's bridge takes its own call back
+// after one. The controls: the call pool's bridge, which has the
+// preference, ends a test pool's call it links in; and once the call is
+// over, the test pool's bridge links.
+func TestOnlyTheCallsBridgeOrTheCallPoolsChangesTheCall(t *testing.T) {
+	refused := func(t *testing.T, r *linkRig) {
+		t.Helper()
+		tb, _ := r.dial(linkTestAccount)
+		tb.hello([]int{1}, "")
+		r.waitFor("the test pool's link to end, or the call to change", func() bool {
+			return r.link.State().State != call.CallLive || !r.gate.isLinkHeld() || !r.isServing()
+		})
+		if s := r.link.State(); s.State != call.CallLive || s.Event != linkEventID || s.Link != call.LinkDown || !r.gate.isLinkHeld() {
+			t.Fatalf("the test pool's hello in the call pool's call: the call is %+v, the gate held %t; want it live, its link down and the gate held", s, r.gate.isLinkHeld())
+		}
+		if ce := tb.closed(); ce == nil || ce.Code != websocket.CloseTryAgainLater || ce.Text != "call_held" {
+			t.Errorf("the test pool's link ended with %v, want a close 1013 call_held", ce)
+		}
+		r.linkUp(linkCallAccount, []int{1}, "in_call")
+		r.waitFor("the hold released at the call pool's hello", func() bool { return !r.gate.isLinkHeld() })
+		if s := r.link.State(); s.State != call.CallLive || s.Link != call.LinkUp {
+			t.Errorf("after the call pool's hello the call is %+v, want it live with the link up", s)
+		}
+	}
+	t.Run("the test pool's bridge in the call pool's call", func(t *testing.T) {
+		r := newLinkRig(t)
+		r.liveCall().drop()
+		r.waitHeld()
+		refused(t, r)
+	})
+	t.Run("the test pool's bridge after a restart in the call pool's call", func(t *testing.T) {
+		dir := t.TempDir()
+		newLinkRigWith(t, linkRigOptions{dir: dir}).inACall(call.CallLive)
+		refused(t, newLinkRigWith(t, linkRigOptions{dir: dir}))
+	})
+	t.Run("control: the call pool's bridge ends the test pool's call", func(t *testing.T) {
+		r := newLinkRig(t)
+		r.linkUp(linkTestAccount, []int{1}, "admitted").drop()
+		r.waitHeld()
+		r.linkUp(linkCallAccount, []int{1}, "")
+		r.waitState(call.CallNone)
+		r.waitFor("the hold released", func() bool { return !r.gate.isLinkHeld() })
+	})
+	t.Run("control: the test pool's bridge once the call is over", func(t *testing.T) {
+		r := newLinkRig(t)
+		b := r.liveCall()
+		b.send(callControl("left"))
+		r.waitState(call.CallNone)
+		b.drop()
+		r.waitLink(call.LinkDown)
+		r.linkUp(linkTestAccount, []int{1}, "admitted")
+		r.waitState(call.CallChecking)
+		r.waitLink(call.LinkUp)
+	})
+	t.Run("the test pool's bridge takes its own call back after a restart", func(t *testing.T) {
+		dir := t.TempDir()
+		first := newLinkRigWith(t, linkRigOptions{dir: dir})
+		first.linkUp(linkTestAccount, []int{1}, "admitted")
+		first.waitState(call.CallChecking)
+		first.link.state.waitKept()
+		first.stopApp()
+		first.waitLink(call.LinkDown)
+		r := newLinkRigWith(t, linkRigOptions{dir: dir})
+		r.linkUp(linkTestAccount, []int{1}, "admitted")
+		r.waitFor("the hold released at the test pool's hello", func() bool { return !r.gate.isLinkHeld() })
+		if s := r.link.State(); s.State != call.CallChecking || s.Link != call.LinkUp {
+			t.Errorf("after the test pool's hello the call is %+v, want it checking with the link up", s)
+		}
+	})
 }
