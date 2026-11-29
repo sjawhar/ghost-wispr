@@ -334,15 +334,66 @@ func piSecretsUsage(stdout io.Writer, format string, args ...any) int {
 	return 2
 }
 
-func writePrivateFile(dir, name string, contents []byte) (err error) {
-	temporary, err := os.CreateTemp(dir, "."+name+"-")
+// privateFileSystem is what writePrivateFile writes through: the operating
+// system's file system, or a test's record of the calls.
+type privateFileSystem interface {
+	CreateTemp(dir, pattern string) (privateFile, error)
+	Rename(oldPath, newPath string) error
+	Remove(path string) error
+	SyncDir(dir string) error
+}
+
+// privateFile is the temporary file writePrivateFile fills.
+type privateFile interface {
+	Name() string
+	Chmod(mode os.FileMode) error
+	Write(p []byte) (int, error)
+	Sync() error
+	Close() error
+}
+
+type osPrivateFileSystem struct{}
+
+func (osPrivateFileSystem) CreateTemp(dir, pattern string) (privateFile, error) {
+	file, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return nil, err
+	}
+	return file, nil
+}
+
+func (osPrivateFileSystem) Rename(oldPath, newPath string) error { return os.Rename(oldPath, newPath) }
+
+func (osPrivateFileSystem) Remove(path string) error { return os.Remove(path) }
+
+func (osPrivateFileSystem) SyncDir(dir string) error {
+	directory, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := directory.Sync()
+	return errors.Join(syncErr, directory.Close())
+}
+
+// writePrivateFile replaces dir/name with contents, mode 0600, so that after a
+// power cut the file holds either its old contents or the whole new ones: it
+// writes a temporary file in dir, syncs it, renames it over the target, and
+// syncs dir so the rename itself is on the disk. A failed directory sync is
+// returned: the file is then in place and whole, and only whether the rename
+// survives a power cut is unknown.
+func writePrivateFile(dir, name string, contents []byte) error {
+	return writePrivateFileWith(osPrivateFileSystem{}, dir, name, contents)
+}
+
+func writePrivateFileWith(fs privateFileSystem, dir, name string, contents []byte) (err error) {
+	temporary, err := fs.CreateTemp(dir, "."+name+"-")
 	if err != nil {
 		return err
 	}
 	temporaryPath := temporary.Name()
 	defer func() {
 		if temporaryPath != "" {
-			_ = os.Remove(temporaryPath)
+			_ = fs.Remove(temporaryPath)
 		}
 	}()
 	if err := temporary.Chmod(0o600); err != nil {
@@ -353,14 +404,18 @@ func writePrivateFile(dir, name string, contents []byte) (err error) {
 		_ = temporary.Close()
 		return err
 	}
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return err
+	}
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(temporaryPath, filepath.Join(dir, name)); err != nil {
+	if err := fs.Rename(temporaryPath, filepath.Join(dir, name)); err != nil {
 		return err
 	}
 	temporaryPath = ""
-	return nil
+	return fs.SyncDir(dir)
 }
 
 // stageCertificate stages, as device.crt in the request's out directory, the
