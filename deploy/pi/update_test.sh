@@ -20,12 +20,13 @@ readonly pi="$work_dir/pi"
 readonly opt="$pi/opt" units="$pi/units" root="$pi/root" state="$pi/state" device_key="$pi/key.pem"
 readonly releases="$work_dir/releases" bin="$work_dir/bin" timeout_bin="$work_dir/timeout-bin" fakes="$work_dir/fakes"
 
-# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), each of which begin names.
+# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), and the two of GPT-6.1 Sol's
+# review of #212, durable-writes and power-cut, each of which begin names.
 readonly case_names=(whole-set system-files-unchanged env-lines local-settings-untouched override-refused
   drop-in-refused rollback-whole-set journald-activation partial-install same-commit-different-set transition
   no-binary-yet prev-copy-by-rename busy-session busy-call busy-during-download held-link-versions bad-manifest
   secrets-only-change secrets-read-fails pi-secrets-hangs certificate release-and-certificate secrets-mode
-  drift launcher unit-limits)
+  drift launcher unit-limits durable-writes power-cut)
 current_case=setup
 ran_cases=' '
 
@@ -583,8 +584,13 @@ cat >"$bin/mv" <<'EOF'
 # $TEST_STATE/fail-rename holding NAME makes that rename fail, once. $TEST_STATE/kill-at-rename
 # holding "NAME N" makes the Nth rename onto NAME of a run kill the script that runs mv with
 # SIGKILL instead, as the launcher's limit or a power cut ends a run: that rename does not happen.
+# Each call is first a step of a power cut ($TEST_FAKES/power-cut, while one is armed), and each
+# rename it makes is a line in $TEST_STATE/fs.log (see the fake sync).
 set -euo pipefail
 state=${TEST_STATE:-} deploy=${GHOST_WISPR_DEPLOY_DIR:-} target=${!#}
+if [[ -f $state/cut/at ]]; then
+  "${TEST_FAKES:?}/power-cut" mv "$@"
+fi
 if [[ -n $state && -n $deploy && $target == "$deploy"/* ]]; then
   name=${target#"$deploy"/}
   if [[ -f $state/fail-rename && $(<"$state/fail-rename") == "$name" ]]; then
@@ -604,7 +610,141 @@ if [[ -n $state && -n $deploy && $target == "$deploy"/* ]]; then
     fi
   fi
 fi
+if [[ -n $state ]]; then
+  printf 'mv %s\n' "$*" >>"$state/fs.log"
+fi
 exec /bin/mv "$@"
+EOF
+
+cat >"$bin/sync" <<'EOF'
+#!/usr/bin/env bash
+# The fake sync. It syncs nothing: the test's files need not reach a disk. Each call is first a step
+# of a power cut ($TEST_FAKES/power-cut, while one is armed), then a line in $TEST_STATE/fs.log,
+# beside each rename of the fake mv and each removal of the fake rm, in the order they ran:
+# testdata/durable-writes reads that order, which pi-lib.sh's durable_rename and durable_remove keep.
+set -euo pipefail
+state=${TEST_STATE:-}
+if [[ -f $state/cut/at ]]; then
+  "${TEST_FAKES:?}/power-cut" sync "$@"
+fi
+if [[ -n $state ]]; then
+  printf 'sync %s\n' "$*" >>"$state/fs.log"
+fi
+EOF
+
+cat >"$bin/rm" <<'EOF'
+#!/usr/bin/env bash
+# The fake rm: the real one, but each call is first a step of a power cut ($TEST_FAKES/power-cut,
+# while one is armed), then a line in $TEST_STATE/fs.log (see the fake sync).
+set -euo pipefail
+state=${TEST_STATE:-}
+if [[ -f $state/cut/at ]]; then
+  "${TEST_FAKES:?}/power-cut" rm "$@"
+fi
+if [[ -n $state ]]; then
+  printf 'rm %s\n' "$*" >>"$state/fs.log"
+fi
+exec /bin/rm "$@"
+EOF
+
+cat >"$bin/stat" <<'EOF'
+#!/usr/bin/env bash
+# The fake stat: the real one, but `stat -c %d -- DIR` for the directory that $TEST_STATE/other-device
+# names prints a device that no other path has, so update.sh's put_in_place finds DIR on another file
+# system than its staging directory, as a Pi whose home directory is on its own file system.
+if [[ $# == 4 && $1 == -c && $2 == %d && $3 == -- && -f ${TEST_STATE:-}/other-device && $4 == "$(<"$TEST_STATE/other-device")" ]]; then
+  echo 4294967295
+  exit 0
+fi
+exec /bin/stat "$@"
+EOF
+
+cat >"$fakes/power-cut" <<'EOF'
+#!/usr/bin/env bash
+# power-cut COMMAND ARGUMENT...: the fake Pi's power cut, which the fake sync, mv and rm run before
+# each of their calls, while $TEST_STATE/cut/at names a step. Each call whose last argument is the
+# deploy directory or a path in it is a step, counted in cut/steps. Before the step that cut/at
+# names, it notes what a disk holds after a power cut: in cut/synced, each file's contents that a
+# sync wrote, as "INODE SHA256" (arm_power_cut notes every file the run starts with); in
+# cut/pending, each rename onto, or removal of, a file directly in the deploy directory since that
+# directory's last sync, with a copy of what the file held before. At that step, before its call,
+# the power goes. With cut/policy "lose", each pending rename and removal is undone, newest first;
+# with "keep", each stays. Then each file directly in the deploy directory whose contents no sync
+# wrote loses them: it is left empty. That is what a file system may do at a power cut to a rename,
+# a removal or a write that no sync made durable, at its worst for each of the two policies. Last,
+# it notes the step in cut/done and kills every process of the run with SIGKILL: its process group,
+# which run_update gives to the run's update.sh alone when cut_session is set.
+set -euo pipefail
+state=${TEST_STATE:?} deploy=${GHOST_WISPR_DEPLOY_DIR:-}
+cut=$state/cut
+[[ -n $deploy && -f $cut/at ]] || exit 0
+command=$1
+shift
+path=${!#}
+[[ $path == "$deploy" || $path == "$deploy"/* ]] || exit 0
+step=$(($(cat -- "$cut/steps" 2>/dev/null || echo 0) + 1))
+echo "$step" >"$cut/steps"
+# synced FILE notes FILE's contents as on the disk.
+synced() {
+  local sum
+  sum=$(sha256sum -- "$1")
+  printf '%s %s\n' "$(/bin/stat -c %i -- "$1")" "${sum%% *}" >>"$cut/synced"
+}
+# copy FILE prints the path of a copy of FILE, or - when there is no FILE.
+copy() {
+  if [[ -f $1 ]]; then
+    /bin/cp -p -- "$1" "$cut/copy.$step"
+    printf '%s\n' "$cut/copy.$step"
+  else
+    printf -- '-\n'
+  fi
+}
+if ((step < $(<"$cut/at"))); then
+  case $command in
+    sync)
+      if [[ $path == "$deploy" ]]; then
+        : >"$cut/pending"
+      elif [[ -f $path ]]; then
+        synced "$path"
+      fi
+      ;;
+    mv)
+      if [[ ${path%/*} == "$deploy" ]]; then
+        printf 'mv %s %s %s\n' "${*: -2:1}" "$path" "$(copy "$path")" >>"$cut/pending"
+      fi
+      ;;
+    rm)
+      if [[ ${path%/*} == "$deploy" && -f $path ]]; then
+        printf 'rm - %s %s\n' "$path" "$(copy "$path")" >>"$cut/pending"
+      fi
+      ;;
+  esac
+  exit 0
+fi
+printf '%s\n' "$step" >"$cut/done"
+if [[ $(<"$cut/policy") == lose ]]; then
+  while read -r op source target before; do
+    if [[ $op == mv ]]; then
+      if [[ -d ${source%/*} ]]; then /bin/mv -f -- "$target" "$source"; else /bin/rm -f -- "$target"; fi
+    fi
+    if [[ $before != - ]]; then
+      /bin/cp -p -- "$before" "$target"
+      synced "$target"
+    fi
+  done < <(tac -- "$cut/pending")
+fi
+while IFS= read -r -d '' file; do
+  sum=$(sha256sum -- "$file")
+  grep -Fqx -- "$(/bin/stat -c %i -- "$file") ${sum%% *}" "$cut/synced" || : >"$file"
+done < <(find "$deploy" -maxdepth 1 -type f -print0)
+stat=$(</proc/$$/stat)
+read -r _ _ group _ <<<"${stat##*) }"
+leader=$(tr '\0' ' ' <"/proc/$group/cmdline" 2>/dev/null || true)
+if [[ $leader != *"$deploy/update.sh "* ]]; then
+  printf 'power-cut: the run is not in a process group of its own (group %s: %s): set cut_session\n' "$group" "$leader" >>"$state/errors"
+  exit 1
+fi
+kill -KILL -- "-$group"
 EOF
 
 cat >"$timeout_bin/timeout" <<'EOF'
@@ -1111,10 +1251,13 @@ $(diff <(printf '%s\n' "$2") <(printf '%s\n' "$now") || true)"
 
 # run_update [ARGUMENT] runs the fake Pi's installed update.sh (or $updater), as the launcher does,
 # from its working directory, with release $release the latest; its output is in $out and its exit
-# status in $status. The test fails on anything the fakes found that update.sh must never do.
+# status in $status. With $cut_session set, update.sh runs in a session and process group of its
+# own, which a power cut kills whole (power-cut). The test fails on anything the fakes found that
+# update.sh must never do.
 run_update() {
   echo 1000 >"$state/clock"
   status=0
+  # shellcheck disable=SC2086 # setsid and its option are two words, or none.
   out=$(cd -- "$opt" && env PATH="$bin:$timeout_bin:$PATH" \
     TEST_STATE="$state" TEST_RELEASES="$releases" TEST_RELEASE="${release:-none}" TEST_FAKES="$fakes" \
     TEST_PI_SECRETS="$fakes/pi-secrets" TEST_BUSY_PID="$work_dir/busy.pid" \
@@ -1125,7 +1268,7 @@ run_update() {
     GHOST_WISPR_RELEASE_API=https://test.invalid/releases/latest \
     GHOST_WISPR_STATUS_URL=http://127.0.0.1:8080/api/status \
     GHOST_WISPR_VERSION_URL=http://127.0.0.1:8080/api/version \
-    "${updater:-$opt/update.sh}" "$@" 2>&1) || status=$?
+    ${cut_session:+setsid --wait} "${updater:-$opt/update.sh}" "$@" 2>&1) || status=$?
   if [[ -s $state/errors ]]; then
     fail "the fakes saw what update.sh must never do: $(<"$state/errors"); its output: $out"
   fi
@@ -3586,6 +3729,239 @@ expect_run 'a journald restart of 5 real seconds' 0 "ghost-wispr update: install
 [[ $(grep -c 'timeout=30s systemctl restart systemd-journald journald=' "$state/sudo.log") == 1 ]] \
   || fail "a journald restart of 5 real seconds: did not restart journald once, under its 30 s bound: $(<"$state/sudo.log")"
 [[ $(<"$state/clock") -lt 1100 ]] || fail "a journald restart of 5 real seconds: the test's clock moved $(($(<"$state/clock") - 1000)) s, as for a call that hung"
+
+# ---------------------------------------------------------------------------------------------------
+begin durable-writes
+# durable-writes: each installed copy of the Pi's secrets and certificate, and of the rest of its
+# deploy set, goes in place by pi-lib.sh's durable_rename: the file, written in full, is synced, then
+# renamed over its target, then the target's directory is synced. So are the .prev copies, the
+# certificate's journal and version file, deploy.verified and ghost-wispr.yaml.before-release-config.
+# Each removal that a later step counts on (the journal, the version file, a .prev copy, the old
+# ghost-wispr.verified) is followed by a sync of its directory (durable_remove). After a power cut
+# each such file is then whole, old or new, and no later step went ahead on a change that the cut
+# undid (power-cut, next, cuts the certificate swap at each step). The order is read from the fake
+# mv, rm and sync, which log each call in fs.log, by testdata/durable-writes. Breaks it catches: a
+# rename with no sync of its file just before it, or of its directory just after it; a removal with
+# no sync of its directory after it; a writer that does not go through durable_rename, such as the
+# secrets-only path's own mv.
+durable=$script_dir/testdata/durable-writes
+# The check itself first: a log in durable_rename's order passes; one without each sync fails; one
+# with nothing in the directories it checks is UNKNOWN (exit 2), never a pass.
+# planted_log WANT LINE...: the check of a log of LINEs, in /d, exits WANT.
+planted_log() {
+  local want=$1 got=0
+  shift
+  printf '%s\n' "$@" >"$work_dir/planted.log"
+  "$durable" "$work_dir/planted.log" /d >"$work_dir/planted.out" 2>&1 || got=$?
+  [[ $got == "$want" ]] || fail "control: the check of the log [$*] exited $got, want $want: $(<"$work_dir/planted.out")"
+}
+planted_log 0 'sync -- /d/.f.tmp' 'mv -f -- /d/.f.tmp /d/f' 'sync -- /d' 'rm -f -- /d/g' 'sync -- /d' \
+  'rm -rf -- /d/.stage' 'mv -f -- /e/.f /e/f'
+planted_log 1 'mv -f -- /d/.f.tmp /d/f' 'sync -- /d'
+planted_log 1 'sync -- /d/.f.tmp' 'mv -f -- /d/.f.tmp /d/f'
+planted_log 1 'sync -- /d/.f.tmp' 'mv -f -- /d/.f.tmp /d/f' 'sync -- /e'
+planted_log 1 'sync -- /d/.f.tmp' 'rm -f -- /d/.f.tmp' 'mv -f -- /d/.f.tmp /d/f' 'sync -- /d'
+planted_log 1 'rm -f -- /d/g'
+planted_log 2 'rm -rf -- /d/.stage' 'sync -- /e/.f' 'mv -f -- /e/.f /e/f' 'sync -- /e'
+planted_log 2
+
+durable_broken=''
+# expect_durable WHAT [rename PATH | remove PATH]...: the run's renames into, and removals from, the
+# deploy and unit directories keep the order (testdata/durable-writes), and it renamed a file onto
+# each PATH after rename, and removed each PATH after remove. Each break goes into durable_broken, so
+# that the case names them all at its end.
+expect_durable() {
+  local what=$1 result
+  shift
+  result=$("$durable" "$state/fs.log" "$opt" "$units" 2>&1) || durable_broken+="$what: $result"$'\n'
+  while (($#)); do
+    awk -v kind="$1" -v target="$2" '$1 == (kind == "rename" ? "mv" : "rm") && $NF == target { found = 1 } END { exit !found }' \
+      "$state/fs.log" || durable_broken+="$what: no $1 of $2"$'\n'
+    shift 2
+  done
+}
+# A release, a certificate and new secrets installed together, from the set deploy.verified lists,
+# with the unit directory on another file system than the deploy directory: put_in_place copies the
+# unit beside its target first.
+new_pi
+install_set a
+printf '1\n' >"$opt/device.crt.version"
+printf 'NEW CERTIFICATE\n' >"$state/certificate"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+printf '%s\n' "$units" >"$state/other-device"
+release=b run_update
+what='durable-writes, a release with a certificate and new secrets'
+expect_run "$what" 0 "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)" \
+  'ghost-wispr update: installed certificate version 2, not after 2027-11-26T00:00:00Z' 'ghost-wispr update: installed secrets'
+expect_set_of "$what" b
+expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+[[ $(<"$opt/device.crt") == 'NEW CERTIFICATE' && $(<"$opt/device.crt.version") == 2 && $(stat -c %a -- "$opt/device.crt") == 644 \
+  && $(stat -c %a -- "$opt/device.crt.version") == 644 ]] \
+  || fail "$what: device.crt is [$(<"$opt/device.crt")], mode $(stat -c %a -- "$opt/device.crt"), and device.crt.version [$(<"$opt/device.crt.version")], mode $(stat -c %a -- "$opt/device.crt.version"); want the new pair, mode 644"
+grep -Fqx "mv -f -- $units/.ghost-wispr.service.new $units/ghost-wispr.service" "$state/fs.log" \
+  || fail "$what: put_in_place did not copy the unit beside it, on the other file system: $(<"$state/fs.log")"
+names=()
+for file in "${set_files[@]}" .env ghost-wispr device.crt device.crt.version; do
+  case $file in
+    99-ghost-wispr.rules | logind-power-key.conf | journald-ghost-wispr.conf) ;;
+    *) names+=(rename "$(installed_path "$file")") ;;
+  esac
+  names+=(rename "$opt/$file.prev")
+done
+expect_durable "$what" "${names[@]}" rename "$opt/device.crt.version.new" remove "$opt/device.crt.version.new" \
+  rename "$opt/deploy.verified"
+# The first install of this update.sh: the old config kept, and the old record removed.
+old_pi
+release=b run_update
+what='durable-writes, the first install, with no deploy.verified'
+expect_run "$what" 0 "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)"
+expect_durable "$what" rename "$opt/ghost-wispr.yaml.before-release-config" remove "$opt/ghost-wispr.verified"
+# The old update.sh's ghost-wispr.prev removed before the swap, which nothing shows is older or not.
+old_pi
+rm -f -- "$state/active"
+sha "$releases/a/ghost-wispr-linux-arm64" >"$opt/ghost-wispr.verified"
+release=broken run_update
+what='durable-writes, the old ghost-wispr.prev removed'
+expect_run "$what" 10
+[[ ! -e $opt/ghost-wispr.prev ]] || fail "$what: ghost-wispr.prev stayed"
+expect_durable "$what" remove "$opt/ghost-wispr.prev"
+# A rollback: each file of the set back from its .prev copy, and the certificate pair with it.
+new_pi
+install_set a
+printf '1\n' >"$opt/device.crt.version"
+save_installed "$work_dir/before-a"
+printf 'NEW CERTIFICATE\n' >"$state/certificate"
+release=broken run_update
+what='durable-writes, a rollback'
+expect_run "$what" 10
+expect_installed_is "$what" "$work_dir/before-a" "${set_files[@]}" .env ghost-wispr device.crt device.crt.version
+names=()
+for file in "${set_files[@]}" .env ghost-wispr; do
+  case $file in
+    99-ghost-wispr.rules | logind-power-key.conf | journald-ghost-wispr.conf) ;;
+    *) names+=(rename "$(installed_path "$file")") ;;
+  esac
+done
+expect_durable "$what" "${names[@]}" rename "$opt/device.crt" rename "$opt/device.crt.version"
+# A rollback to a Pi that had no version file removes the one the refresh put in.
+new_pi
+install_set b
+printf 'NEW CERTIFICATE\n' >"$state/certificate"
+touch -- "$state/version-mute.after-restart"
+release=b run_update
+what='durable-writes, a rollback to no version file'
+expect_run "$what" 10
+[[ $(<"$opt/device.crt") == 'INSTALLED CERTIFICATE' && ! -e $opt/device.crt.version ]] \
+  || fail "$what: device.crt is [$(<"$opt/device.crt")] with a version file $(cat -- "$opt/device.crt.version" 2>/dev/null || echo missing); want the old one and none"
+expect_durable "$what" remove "$opt/device.crt.version"
+# update.sh secrets: the new .env.
+new_pi
+install_set b
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+run_update secrets
+what='durable-writes, update.sh secrets'
+expect_run "$what" 0 'ghost-wispr update: installed secrets'
+expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+expect_durable "$what" rename "$opt/.env"
+# A journal of a run cut short before its certificate went in, which the next run removes.
+new_pi
+install_set b
+printf 'version 2\nsha256 %s\n' "$(printf 'NEW CERTIFICATE\n' | sha256sum | cut -d' ' -f1)" >"$opt/device.crt.version.new"
+run_update secrets
+what='durable-writes, a journal removed'
+expect_run "$what" 0 "ghost-wispr update: removed $opt/device.crt.version.new, of a run cut short before its certificate went in; device.crt and device.crt.version stay as they are"
+expect_durable "$what" remove "$opt/device.crt.version.new"
+[[ -z $durable_broken ]] || fail "a rename or a removal that a power cut can undo after a later step counted on it:
+$durable_broken"
+
+# The helpers with the real coreutils sync, which a file and a directory argument each sync alone:
+# the target holds the new file and the temporary name is gone; a removal removes; a file that
+# cannot be synced (missing here) fails the rename and renames nothing.
+real=$work_dir/real-sync
+mkdir -p -- "$real"
+printf 'old\n' >"$real/target"
+printf 'new\n' >"$real/.target.tmp"
+lib durable_rename "$real/.target.tmp" "$real/target" || fail 'durable_rename failed with the real sync'
+[[ $(<"$real/target") == new && ! -e $real/.target.tmp ]] || fail "durable_rename with the real sync left: $(ls -A -- "$real")"
+lib durable_remove "$real/target" || fail 'durable_remove failed with the real sync'
+[[ ! -e $real/target ]] || fail 'durable_remove with the real sync did not remove the file'
+lib durable_remove "$real/target" || fail 'durable_remove failed on a file that is already gone'
+printf 'old\n' >"$real/target"
+if lib durable_rename "$real/missing" "$real/target" 2>/dev/null; then
+  fail 'durable_rename of a file that cannot be synced succeeded'
+fi
+[[ $(<"$real/target") == old ]] || fail 'durable_rename of a file that cannot be synced changed the target'
+
+# ---------------------------------------------------------------------------------------------------
+begin power-cut
+# power-cut: a power cut at any step of a certificate swap leaves a pair that the next run puts
+# right, the new certificate with its version or the old one with its own, and no journal. The fake
+# power-cut stops a refresh at each step of its own in turn, a step being each sync, rename and
+# removal in the deploy directory, and leaves what a disk may hold then: each rename or removal that
+# no later sync of its directory made durable undone, or kept, as the policy says, and each file
+# whose contents no sync wrote empty. The refresh stages NEW CERTIFICATE (version 2) over INSTALLED
+# CERTIFICATE (version 1); in its second form the recorder does not answer after the restart, so its
+# rollback swaps the old pair back in, and the cut reaches each step of that swap too. Breaks it
+# catches: a journal renamed in with no sync of its contents, so the cut leaves it empty, the next run
+# removes it unread, and the new certificate keeps the old version; a certificate renamed in unsynced,
+# left empty; a journal removed before the version file's rename is on the disk; the version file
+# written before the certificate.
+# cut_run POLICY AT: on release b with certificate version 1, a refresh (and with $rollback set, its
+# rollback) runs in a process group of its own, until the power goes at its step AT with POLICY.
+# $cut is the step of the cut, or empty when the run ended before step AT.
+cut_run() {
+  local file inode
+  new_pi
+  install_set b
+  printf '1\n' >"$opt/device.crt.version"
+  printf 'NEW CERTIFICATE\n' >"$state/certificate"
+  if [[ -n $rollback ]]; then touch -- "$state/version-mute.after-restart"; fi
+  mkdir -p -- "$state/cut"
+  printf '%s\n' "$2" >"$state/cut/at"
+  printf '%s\n' "$1" >"$state/cut/policy"
+  : >"$state/cut/pending"
+  : >"$state/cut/synced"
+  # What the Pi holds before the run is on its disk.
+  while IFS= read -r -d '' file; do
+    inode=$(stat -c %i -- "$file")
+    printf '%s %s\n' "$inode" "$(sha "$file")" >>"$state/cut/synced"
+  done < <(find "$opt" -maxdepth 1 -type f -print0)
+  cut_session=1 release=b run_update
+  cut=$(cat -- "$state/cut/done" 2>/dev/null || true)
+  rm -rf -- "$state/cut"
+  rm -f -- "$state/certificate" "$state/version-mute" "$state/version-mute.after-restart"
+}
+for policy in keep lose; do
+  for rollback in '' 1; do
+    what="power-cut, $policy, a refresh${rollback:+ and its rollback}"
+    at=1
+    while :; do
+      cut_run "$policy" "$at"
+      if [[ -z $cut ]]; then
+        break
+      fi
+      release=b run_update
+      expect_run "$what, cut at step $at, then a run" 0
+      pair="$(<"$opt/device.crt") / $(cat -- "$opt/device.crt.version" 2>/dev/null || echo missing)"
+      [[ ($pair == 'NEW CERTIFICATE / 2' || $pair == 'INSTALLED CERTIFICATE / 1') && ! -e $opt/device.crt.version.new ]] \
+        || fail "$what, cut at step $at, then a run: device.crt / device.crt.version is [$pair], and the journal [$(cat -- "$opt/device.crt.version.new" 2>/dev/null || echo none)]; want the new pair or the old one, and no journal"
+      at=$((at + 1))
+    done
+    # The run that ended before its cut is the run with no power cut.
+    if [[ -n $rollback ]]; then
+      expect_run "$what, no cut" 10
+      expect_pair "$what, no cut" 'INSTALLED CERTIFICATE' 1
+    else
+      expect_run "$what, no cut" 0 'ghost-wispr update: installed certificate version 2, not after 2027-11-26T00:00:00Z'
+      expect_pair "$what, no cut" 'NEW CERTIFICATE' 2
+    fi
+    # A check that cut nowhere has not passed: the swap alone is a dozen steps.
+    ((at > 12)) || fail "$what: the power went at $((at - 1)) steps, fewer than the swap has"
+    printf 'update test: %s: the power went at each of %d steps\n' "$what" "$((at - 1))"
+  done
+done
 
 for name in "${case_names[@]}"; do
   [[ $ran_cases == *" $name "* ]] || fail "the case $name of c-update never ran"

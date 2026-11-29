@@ -69,8 +69,8 @@ fail() {
   exit 1
 }
 
-# pi-lib.sh, beside this script in the release and in a checkout's deploy/pi/, holds the override
-# checks, the config renderer and the Serve parser that update.sh uses too.
+# pi-lib.sh, beside this script in the release and in a checkout's deploy/pi/, holds the durable
+# write, the override checks, the config renderer and the Serve parser that update.sh uses too.
 [[ -r $script_dir/pi-lib.sh ]] || fail "cannot read $script_dir/pi-lib.sh"
 # shellcheck source=/dev/null
 source "$script_dir/pi-lib.sh"
@@ -195,12 +195,13 @@ refuse_input() {
 }
 
 # put_file SOURCE TARGET MODE installs SOURCE as TARGET with MODE, by a copy to a temporary name
-# beside TARGET and a rename, so a reader of the old file, such as a running update.sh, reads it to
-# its end, and no reader sees half a file.
+# beside TARGET and pi-lib.sh's durable_rename, so a reader of the old file, such as a running
+# update.sh, reads it to its end, no reader sees half a file, and after a power cut TARGET is the old
+# file or the whole new one.
 put_file() {
   local tmp
   tmp=$(mktemp -p "$(dirname -- "$2")" ".${2##*/}.provision.XXXXXX") || return 1
-  if ! install -m "$3" -- "$1" "$tmp" || ! mv -f -- "$tmp" "$2"; then
+  if ! install -m "$3" -- "$1" "$tmp" || ! durable_rename "$tmp" "$2"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -271,10 +272,11 @@ set_file_path() {
 # certificate with its version file: a failed install that staged a newer certificate puts back
 # device.crt.prev, which must be the certificate the Pi runs, not the one before it. A file the Pi
 # does not have, such as device.crt.version before its first nightly certificate, loses its old
-# copy, so the .prev copies are one set. Each copy goes to a temporary name and then a rename, so a
-# running update.sh.prev reads its own file to its end. Where the installed set is not the one
-# deploy.verified lists, its .prev copies already hold the set verified last, and stay. A Pi with no
-# deploy.verified has no verified set to keep.
+# copy, so the .prev copies are one set. Each copy goes to a temporary name and then pi-lib.sh's
+# durable_rename, so a running update.sh.prev reads its own file to its end, and a power cut leaves
+# the old copy or the whole new one; the copy of a file the Pi does not have goes by durable_remove.
+# Where the installed set is not the one deploy.verified lists, its .prev copies already hold the
+# set verified last, and stay. A Pi with no deploy.verified has no verified set to keep.
 keep_verified_set() {
   local verified=$DEPLOY_DIR/deploy.verified name line want path have commit replaces=false
   local -a lines verified_names=()
@@ -311,10 +313,10 @@ keep_verified_set() {
   for name in "${verified_names[@]}" .env device.crt device.crt.version; do
     path=$(set_file_path "$name")
     if [[ -f $path ]]; then
-      { cp --preserve=mode -- "$path" "$DEPLOY_DIR/.$name.prev.tmp" && mv -f -- "$DEPLOY_DIR/.$name.prev.tmp" "$DEPLOY_DIR/$name.prev"; } \
+      { cp --preserve=mode -- "$path" "$DEPLOY_DIR/.$name.prev.tmp" && durable_rename "$DEPLOY_DIR/.$name.prev.tmp" "$DEPLOY_DIR/$name.prev"; } \
         || fail "could not keep $path as $DEPLOY_DIR/$name.prev"
     else
-      rm -f -- "$DEPLOY_DIR/$name.prev" || fail "could not remove $DEPLOY_DIR/$name.prev"
+      durable_remove "$DEPLOY_DIR/$name.prev" || fail "could not remove $DEPLOY_DIR/$name.prev"
     fi
   done
   printf 'ghost-wispr provision: kept the set of commit %s, which the Pi runs, as its .prev copies, so a failed install of this release rolls back to it\n' "$commit"

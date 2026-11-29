@@ -1995,6 +1995,18 @@ cat >"$root/bin/sudo" <<'EOF'
 shift
 exec env GW_FAKE_ROOT=1 "$@"
 EOF
+# sync and mv log each call in the case's $GW_FAKE_STATE/fs.log, in the order they ran, which
+# testdata/durable-writes reads for the order of pi-lib.sh's durable_rename (expect_restored). sync
+# syncs nothing: the test's files need not reach a disk. mv is the real one.
+cat >"$root/bin/sync" <<'EOF'
+#!/usr/bin/env bash
+[[ -z ${GW_FAKE_STATE:-} ]] || printf 'sync %s\n' "$*" >>"$GW_FAKE_STATE/fs.log"
+EOF
+cat >"$root/bin/mv" <<'EOF'
+#!/usr/bin/env bash
+[[ -z ${GW_FAKE_STATE:-} ]] || printf 'mv %s\n' "$*" >>"$GW_FAKE_STATE/fs.log"
+exec /bin/mv "$@"
+EOF
 chmod +x "$root/bin/"*
 # The sigint case's sleep. The driver's first 0.1 s poll after its question has played, in the
 # foreground (where Ctrl-C is not ignored), is a child that handles Ctrl-C itself and exits 0, as many
@@ -2035,13 +2047,15 @@ for name, words in (("question", "question"), ("go-ahead", "go-ahead"), ("mentio
 EOF
 
 # new_case NAME [ENV]: a fake Pi for one case, paused with no session, its .env ENV (the original
-# by default), its saved capture state 1 and its Envoy session id, with the service running.
-# Prints its directory.
+# by default), mode 0640, its saved capture state 1 and its Envoy session id, with the service
+# running. Prints its directory. The .env's mode is not the 0600 of the Pi's, nor that of a new file:
+# a write that did not keep it shows (expect_restored).
 new_case() {
   local dir="$root/$1" env=${2:-$original_env} name
   mkdir -p "$dir/state" "$dir/tmp" "$dir/deploy" "$dir/questions" "$dir/talkovers" "$dir/backchannels" \
     "$dir/asound/card3/pcm0p/sub0"
   printf '%s' "$env" >"$dir/deploy/.env"
+  chmod 0640 "$dir/deploy/.env"
   cp -- "$dir/deploy/.env" "$dir/env.original"
   printf '%s' "$config_yaml" >"$dir/deploy/ghost-wispr.yaml"
   printf '#!/usr/bin/env bash\nexec python3 %q binary "$@"\n' "$fakepi" >"$dir/deploy/ghost-wispr"
@@ -2175,11 +2189,18 @@ expect_no_line() {
   fi
 }
 
-# expect_restored NAME: the .env is byte for byte the original, the saved capture state is 1, and
-# the service runs again, paused, with the original .env.
+# expect_restored NAME: the .env is byte for byte the original, in its mode, the saved capture state
+# is 1, and the service runs again, paused, with the original .env. Each .env the driver wrote went
+# in place by pi-lib.sh's durable_rename (testdata/durable-writes reads the fake sync's and mv's log),
+# the restore's last: a power cut leaves the old .env or the whole new one, never an empty one.
 expect_restored() {
-  local dir="$root/$1" starts
+  local dir="$root/$1" starts result last
   cmp -s -- "$dir/env.original" "$dir/deploy/.env" || check_failed "$1: .env is not byte for byte the original"
+  [[ $(stat -c %a -- "$dir/deploy/.env") == 640 ]] || check_failed "$1: .env has mode $(stat -c %a -- "$dir/deploy/.env"), not its 640"
+  result=$("$repo_root/deploy/pi/testdata/durable-writes" "$dir/state/fs.log" "$dir/deploy" 2>&1) \
+    || check_failed "$1: the driver wrote .env otherwise than by durable_rename: $result"
+  last=$(awk -v deploy="$dir/deploy/" '$1 == "mv" && index($NF, deploy) == 1 { last = $NF } END { print last }' "$dir/state/fs.log" 2>/dev/null)
+  [[ $last == "$dir/deploy/.env" ]] || check_failed "$1: the restore's last rename into the deploy directory was onto ${last:-nothing}, not .env"
   [[ $(saved_row "$dir") == 1 ]] || check_failed "$1: the saved capture state is $(saved_row "$dir"), want 1"
   GW_FAKE_STATE="$dir/state" "$root/bin/systemctl" --user is-active ghost-wispr.service >/dev/null 2>&1 \
     || check_failed "$1: the service is not running after the restore"

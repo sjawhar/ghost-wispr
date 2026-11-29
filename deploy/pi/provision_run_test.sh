@@ -204,6 +204,23 @@ if [[ -n ${TEST_OPENSSL_HANG:-} && ${1:-} == req ]]; then
 fi
 exec "$TEST_REAL_OPENSSL" "$@"
 EOF
+# sync, mv and rm log each call in $TEST_LOG.fs, in the order they ran, which testdata/durable-writes
+# reads for the order of pi-lib.sh's durable_rename and durable_remove (expect_durable). sync syncs
+# nothing: the test's files need not reach a disk. mv and rm are the real ones.
+cat >"$bin/sync" <<'EOF'
+#!/usr/bin/env bash
+[[ -z ${TEST_LOG:-} ]] || printf 'sync %s\n' "$*" >>"$TEST_LOG.fs"
+EOF
+cat >"$bin/mv" <<'EOF'
+#!/usr/bin/env bash
+[[ -z ${TEST_LOG:-} ]] || printf 'mv %s\n' "$*" >>"$TEST_LOG.fs"
+exec /bin/mv "$@"
+EOF
+cat >"$bin/rm" <<'EOF'
+#!/usr/bin/env bash
+[[ -z ${TEST_LOG:-} ]] || printf 'rm %s\n' "$*" >>"$TEST_LOG.fs"
+exec /bin/rm "$@"
+EOF
 
 # The fake sudo logs each command. It runs install -d, less -o and -g, which need root; keeps what is
 # installed from standard input as $TEST_LOG.installed-NAME; runs tailscale through the fake below;
@@ -1194,6 +1211,24 @@ said() { grep -Fq -- "$1" "$work_dir/out"; }
 # update's journal does.
 serve_journaled() { grep -Fq -- "$1" "$TEST_LOG.serve-journal" 2>/dev/null; }
 update_journaled() { grep -Fq -- "$1" "$work_dir/journal" 2>/dev/null; }
+# expect_durable WHAT LOG DIRS [rename PATH | remove PATH]...: LOG, a run's $TEST_LOG.fs, holds its
+# renames into and removals from the directories DIRS (one word each) in the order of pi-lib.sh's
+# durable_rename and durable_remove (testdata/durable-writes), a rename onto each PATH after rename,
+# and a removal of each PATH after remove. The launcher's count of failed runs is left out: only
+# provision.sh installs the launcher, which reads a count that a power cut empties as 0.
+expect_durable() {
+  local what=$1 log=$2 result
+  local -a dirs
+  read -ra dirs <<<"$3"
+  shift 3
+  grep -v ' [^ ]*/update\.failed-runs$' "$log" >"$log.checked" || true
+  result=$("$script_dir/testdata/durable-writes" "$log.checked" "${dirs[@]}" 2>&1) || fail "$what: $result"
+  while (($#)); do
+    awk -v kind="$1" -v target="$2" '$1 == (kind == "rename" ? "mv" : "rm") && $NF == target { found = 1 } END { exit !found }' "$log" \
+      || fail "$what: no $1 of $2: $(<"$log")"
+    shift 2
+  done
+}
 # expect_busy WHAT WHY: the run refused a busy recorder in its own words and named the Serve unit's
 # journal, whose line, not the run's output, says WHY.
 expect_busy() {
@@ -1389,6 +1424,7 @@ TEST_JOURNAL=$work_dir/journal run_provision "$work_dir/p2-stage"
 cp -- "$TEST_LOG" "$work_dir/first.log"
 cp -- "$work_dir/out" "$work_dir/first.out"
 cp -- "$TEST_LOG.events" "$work_dir/first.events"
+cp -- "$TEST_LOG.fs" "$work_dir/first.fs"
 for file in join systemd-run systemd-run-args installed-route-overlap-check installed-serve-apply provision-units; do
   if [[ -f $TEST_LOG.$file ]]; then
     cp -- "$TEST_LOG.$file" "$first_join/${file#installed-}"
@@ -1479,14 +1515,20 @@ cp -- "$deploy/google-credentials.json" "$work_dir/google-credentials.json"
 cp -- "$deploy/certificate_config.json" "$work_dir/certificate_config.json"
 
 # bootstrap-files: the launcher, the update unit and the timer come from the release's directory,
-# with update.sh, pi-lib.sh and pi.env, each byte for byte, with its mode.
+# with update.sh, pi-lib.sh and pi.env, each byte for byte, with its mode. Each goes in place, as the
+# credential files do, by pi-lib.sh's durable_rename (put_file): a power cut leaves the old file or
+# the whole new one.
 begin bootstrap-files
+names=()
 for entry in "ghost-wispr-update-launcher.sh $deploy 755" "ghost-wispr-update.service $units 644" \
   "ghost-wispr-update.timer $units 644" "update.sh $deploy 755" "pi-lib.sh $deploy 755" "pi.env $deploy 644"; do
   read -r name dir mode <<<"$entry"
   cmp -s -- "$stage/$name" "$dir/$name" || fail "$dir/$name is not the release's $name"
   [[ $(stat -c %a -- "$dir/$name") == "$mode" ]] || fail "$dir/$name has mode $(stat -c %a -- "$dir/$name"), not $mode"
+  names+=(rename "$dir/$name")
 done
+expect_durable 'the first run' "$work_dir/first.fs" "$deploy $units" "${names[@]}" \
+  rename "$deploy/google-credentials.json" rename "$deploy/certificate_config.json"
 
 # no-env-no-system-files: the nightly update owns .env, the config, the udev rule, the logind
 # setting and the journald setting. provision.sh writes none of them, and reloads none of udev,
@@ -1756,6 +1798,7 @@ for history in 'with a version file' 'with no version file'; do
     pi_version=7
   fi
   release_a=$(installed_set)
+  rm -f -- "$TEST_LOG.fs"
   real_provision d
   expect_refused "release d with certificate version 8, $history" 'the nightly update failed'
   [[ ! -s $TEST_LOG.errors ]] || fail "release d, $history: $(<"$TEST_LOG.errors")"
@@ -1773,6 +1816,16 @@ for history in 'with a version file' 'with no version file'; do
     || fail "device.crt.version.prev is [$(certificate_file device.crt.version.prev)], want [$pi_version], $history"
   [[ $(certificate_file device.crt.version) == "$pi_version" ]] \
     || fail "after the failed install of release d, $history, device.crt.version is [$(certificate_file device.crt.version)], want [$pi_version]"
+  # provision.sh's .prev copies and its update.sh, and the update's swap and rollback, each go in
+  # place by pi-lib.sh's durable_rename, and the .prev copy of a version file the Pi does not have
+  # goes by durable_remove: a power cut leaves no .prev copy empty, and no stale one back.
+  if [[ $pi_version == missing ]]; then
+    version_prev=(remove "$deploy/device.crt.version.prev")
+  else
+    version_prev=(rename "$deploy/device.crt.version.prev")
+  fi
+  expect_durable "release d, $history" "$TEST_LOG.fs" "$deploy $units" rename "$deploy/update.sh" \
+    rename "$deploy/update.sh.prev" rename "$deploy/device.crt.prev" rename "$deploy/device.crt" "${version_prev[@]}"
 done
 
 # bootstrap-repair: a bootstrap file that is broken on a Pi that runs release a, here an update unit
@@ -3041,11 +3094,14 @@ for entry in 'other.pem another key' 'bad.pem no PEM certificate' 'two.pem not o
   expect_refused "the certificate ${entry%% *}" "${entry#* }"
   [[ ! -e $deploy/device.crt ]] || fail "provision.sh --certificate installed ${entry%% *}"
 done
+rm -f -- "$TEST_LOG.fs"
 run_provision "$stage" --certificate "$work_dir/good.pem"
 expect_ran 'provision.sh --certificate with the certificate for the key'
 cmp -s -- "$work_dir/good.pem" "$deploy/device.crt" || fail "$deploy/device.crt is not the certificate given"
 [[ $(stat -c %a -- "$deploy/device.crt") == 644 ]] || fail "device.crt has mode $(stat -c %a -- "$deploy/device.crt"), not 644"
 said 'not after' || fail "provision.sh --certificate did not say when the certificate ends: $(<"$work_dir/out")"
+# It goes in place by pi-lib.sh's durable_rename: a power cut leaves no device.crt or the whole one.
+expect_durable 'provision.sh --certificate' "$TEST_LOG.fs" "$deploy" rename "$deploy/device.crt"
 run_provision "$stage" --certificate "$work_dir/good.pem"
 expect_refused 'a second certificate' 'exists'
 cmp -s -- "$work_dir/good.pem" "$deploy/device.crt" || fail 'a second --certificate changed device.crt'
@@ -3240,7 +3296,7 @@ printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-1 '# GHOST_WISPR_CONFIG=/srv/elsew
 cp -- "$models_dir/.env" "$work_dir/models.env"
 manager_env 'GHOST_WISPR_CONFIG_DIR=/srv/elsewhere' 'GHOST_WISPR_ENVOY_ENABLED_BEFORE=true' \
   'LESSOPEN=GHOST_WISPR_CONFIG=/srv/elsewhere' "GHOST_WISPR_DISPATCH_TOKEN=\$'first\\nGHOST_WISPR_CONFIG=x'"
-rm -f -- "$TEST_LOG.errors"
+rm -f -- "$TEST_LOG.errors" "$TEST_LOG.fs"
 run_models || fail "--models refused a .env and a user manager's environment that set no override: $(<"$work_dir/out")"
 [[ ! -s $TEST_LOG.errors ]] || fail "--models: $(<"$TEST_LOG.errors")"
 [[ $(head -n 4 "$TEST_LOG") == "$models_reads" ]] \
@@ -3252,6 +3308,7 @@ diff <(awk '!/^(gdrive_folder_id|gdrive_sync_enabled|gc_enabled):/' "$stage/ghos
   <(awk '!/^(gdrive_folder_id|gdrive_sync_enabled|gc_enabled):/' "$models_dir/ghost-wispr.yaml") >&2 \
   || fail "--models did not install the release's template with the shared drive (diff above)"
 [[ $(stat -c %a -- "$models_dir/ghost-wispr.yaml") == 640 ]] || fail "the config has mode $(stat -c %a -- "$models_dir/ghost-wispr.yaml"), not 640"
+expect_durable '--models' "$TEST_LOG.fs" "$models_dir" rename "$models_dir/ghost-wispr.yaml"
 cmp -s -- "$work_dir/models.env" "$models_dir/.env" || fail '--models changed .env, which the nightly update owns'
 grep -Fxq 'systemctl --user restart ghost-wispr.service' "$TEST_LOG" || fail "--models did not restart the recorder: $(<"$TEST_LOG")"
 grep -qF 'Settings saved on the page stay in the local settings file' "$work_dir/out" \

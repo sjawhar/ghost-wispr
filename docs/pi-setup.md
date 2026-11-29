@@ -41,6 +41,15 @@ client ID and the service account's unique ID, the Dispatch and Envoy hub addres
 recordings that no deploy step may change. No file of the release holds a secret, and no release
 holds the local settings file ("Settings saved on the page").
 
+`update.sh` and `provision.sh` put each file they install in `/opt/ghost-wispr/` and
+`~/.config/systemd/user/` in place the same way, with `pi-lib.sh`'s `durable_rename`: the file is
+written in full beside its target, synced to the card, renamed over the target, and then the
+directory is synced. So after a power cut each such file, `.env` and `device.crt` among them, is the
+old file or the whole new one, never an empty one, and so is each `.prev` copy. The sync is
+coreutils `sync FILE`, which syncs that one file or directory (Raspberry Pi OS Trixie has GNU
+coreutils 9.7; `sync FILE` came in 8.24). The three system files go in with `sudo -n install`, which
+does not sync them.
+
 ## Prerequisites
 
 A new Pi needs these before `provision.sh` runs. Each is in place for the office Pi.
@@ -480,9 +489,13 @@ later than the installed `device.crt`, so it would never stage the installed cer
 no later run would put the pair right. So `update.sh` first writes the journal
 `/opt/ghost-wispr/device.crt.version.new`, which holds the version the pair gets (or `none`, for no
 version file) and the SHA-256 of the new certificate. Then it renames the certificate over
-`device.crt`, then writes or removes `device.crt.version`, and then removes the journal. A rollback
-puts the pair back the same way, from `device.crt.prev` and the number in
-`device.crt.version.prev`. At its start, each run, `update.sh secrets` too, reads a journal that a
+`device.crt`, then writes or removes `device.crt.version`, and then removes the journal. Each step
+is on the card before the next starts: the journal, the certificate and the version file are each
+synced before their rename, and the directory after each rename and removal ("The release and its
+deploy set"). So a power cut at any step leaves what a run cut short there leaves, never an empty
+journal or certificate, and no step's change is lost after a later one. A rollback puts the pair
+back the same way, from `device.crt.prev` and the number in `device.crt.version.prev`. At its
+start, each run, `update.sh secrets` too, reads a journal that a
 run cut short left. When the installed `device.crt` has the journal's SHA-256, the run finishes the
 pair, and prints
 `ghost-wispr update: finished the certificate swap that a run cut short: device.crt.version is <version>`.
@@ -1604,11 +1617,13 @@ speech it received.
 `deploy/pi/accept-voice.sh` runs slice 1 of the meeting voice on the loopback, so nothing plays in
 the room and nothing of the room is recorded. The Pi's release does not hold the driver, so copy it
 to the Pi from a tailnet member device, in a checkout of the commit the Pi runs (its
-`/api/version`), with `recording-times.awk`, which the driver reads beside itself:
+`/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads beside itself
+(each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s `durable_rename`, in the
+mode the `.env` has: "The release and its deploy set"):
 
 ```bash
 d=$(ssh ghost-wispr@ghost-wispr 'mktemp -d') &&
-scp deploy/pi/accept-voice.sh deploy/pi/recording-times.awk "ghost-wispr@ghost-wispr:$d/" &&
+scp deploy/pi/accept-voice.sh deploy/pi/recording-times.awk deploy/pi/pi-lib.sh "ghost-wispr@ghost-wispr:$d/" &&
 printf '%s\n' "$d"
 ```
 

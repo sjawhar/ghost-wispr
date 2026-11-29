@@ -431,7 +431,7 @@ write_verified() {
     done
     printf '%s  ghost-wispr\n' "$binary_sha256"
   } >"$VERIFIED.tmp" || return 1
-  mv -f -- "$VERIFIED.tmp" "$VERIFIED"
+  durable_rename "$VERIFIED.tmp" "$VERIFIED"
 }
 
 # running_image_is_installed: the image the recorder's main process runs is the installed binary (by
@@ -460,8 +460,9 @@ old_record_names_binary() {
 }
 
 # keep_previous NAME... copies each installed file NAME to NAME.prev in DEPLOY_DIR, by a copy to a
-# temporary name and a rename, so a kill leaves the old copy or the new one. A NAME the Pi does not
-# have loses its old copy, so the .prev copies are one set. While this script runs as
+# temporary name and pi-lib.sh's durable_rename, so a kill or a power cut leaves the old copy or the
+# whole new one. A NAME the Pi does not have loses its old copy (durable_remove), so the .prev copies
+# are one set. Each copy is on the disk before the swap that it backs up. While this script runs as
 # update.sh.prev, the launcher's fallback after a release's update.sh broke, it keeps
 # update.sh.prev and pi-lib.sh.prev as they are: they are the scripts that run, and a copy of the
 # broken update.sh there would leave no update that runs once a second such release installs.
@@ -474,54 +475,59 @@ keep_previous() {
     path=$(installed_path "$name")
     if [[ -f $path ]]; then
       cp --preserve=mode -- "$path" "$DEPLOY_DIR/.$name.prev.tmp" || fail "could not keep $path as $DEPLOY_DIR/$name.prev"
-      mv -f -- "$DEPLOY_DIR/.$name.prev.tmp" "$DEPLOY_DIR/$name.prev" || fail "could not keep $path as $DEPLOY_DIR/$name.prev"
+      durable_rename "$DEPLOY_DIR/.$name.prev.tmp" "$DEPLOY_DIR/$name.prev" || fail "could not keep $path as $DEPLOY_DIR/$name.prev"
     else
-      rm -f -- "$DEPLOY_DIR/$name.prev" || fail "could not remove $DEPLOY_DIR/$name.prev"
+      durable_remove "$DEPLOY_DIR/$name.prev" || fail "could not remove $DEPLOY_DIR/$name.prev"
     fi
   done
 }
 
 # put_in_place FILE PATH installs FILE at PATH by a rename, through a copy in PATH's directory when
 # FILE is on another filesystem: a copy over a binary that runs fails with "Text file busy", and a
-# rename leaves a reader of the old file, such as a running update.sh, reading it to its end.
+# rename leaves a reader of the old file, such as a running update.sh, reading it to its end. The
+# rename is pi-lib.sh's durable_rename: after a power cut PATH is the old file or the whole new one,
+# and the rename is on the disk before the caller's next step.
 put_in_place() {
   local file=$1 path=$2 dir
   dir=$(dirname -- "$path")
   mkdir -p -- "$dir" || return 1
   if [[ $(stat -c %d -- "$(dirname -- "$file")") == "$(stat -c %d -- "$dir")" ]]; then
-    mv -f -- "$file" "$path"
+    durable_rename "$file" "$path"
     return
   fi
   cp --preserve=mode -- "$file" "$dir/.${path##*/}.new" || return 1
-  mv -f -- "$dir/.${path##*/}.new" "$path"
+  durable_rename "$dir/.${path##*/}.new" "$path"
 }
 
 # install_certificate_pair FILE VERSION installs FILE as device.crt, and VERSION (a number, or none
-# for no version file) as device.crt.version, as one change that a kill cannot split: it writes the
-# journal CERTIFICATE_JOURNAL first, then renames FILE over device.crt, then writes or removes the
-# version file (finish_certificate_pair). A run cut short in between leaves the journal, which the
-# next run finishes or drops (reconcile_certificate_journal). Each step is a rename or a removal.
+# for no version file) as device.crt.version, as one change that neither a kill nor a power cut can
+# split: it writes the journal CERTIFICATE_JOURNAL first, then renames FILE over device.crt, then
+# writes or removes the version file, and then removes the journal (finish_certificate_pair). Each
+# step is a rename or a removal by pi-lib.sh's durable_rename or durable_remove, so each is on the
+# disk, a renamed file's contents with it, before the next step starts: a power cut leaves what a
+# kill at that point leaves, never a journal or a certificate that is empty. A run cut short in
+# between leaves the journal, which the next run finishes or drops (reconcile_certificate_journal).
 install_certificate_pair() {
   local file=$1 version=$2 sha
   sha=$(sum "$file") || return 1
   printf 'version %s\nsha256 %s\n' "$version" "$sha" >"$DEPLOY_DIR/.device.crt.version.new.tmp" || return 1
   chmod 0644 "$DEPLOY_DIR/.device.crt.version.new.tmp" || return 1
-  mv -f -- "$DEPLOY_DIR/.device.crt.version.new.tmp" "$CERTIFICATE_JOURNAL" || return 1
+  durable_rename "$DEPLOY_DIR/.device.crt.version.new.tmp" "$CERTIFICATE_JOURNAL" || return 1
   put_in_place "$file" "$DEPLOY_DIR/device.crt" || return 1
   finish_certificate_pair "$version"
 }
 
 # finish_certificate_pair VERSION makes device.crt.version VERSION, mode 0644, by a rename, or
-# removes it for none, then removes the journal.
+# removes it for none, then removes the journal, once the version file's change is on the disk.
 finish_certificate_pair() {
   local tmp=$DEPLOY_DIR/.device.crt.version.tmp
   if [[ $1 == none ]]; then
-    rm -f -- "$DEPLOY_DIR/device.crt.version" || return 1
-  elif ! { printf '%s\n' "$1" >"$tmp" && chmod 0644 "$tmp" && mv -f -- "$tmp" "$DEPLOY_DIR/device.crt.version"; }; then
+    durable_remove "$DEPLOY_DIR/device.crt.version" || return 1
+  elif ! { printf '%s\n' "$1" >"$tmp" && chmod 0644 "$tmp" && durable_rename "$tmp" "$DEPLOY_DIR/device.crt.version"; }; then
     rm -f -- "$tmp"
     return 1
   fi
-  rm -f -- "$CERTIFICATE_JOURNAL"
+  durable_remove "$CERTIFICATE_JOURNAL"
 }
 
 # reconcile_certificate_journal puts right a certificate pair that a run cut short left: with the
@@ -546,7 +552,7 @@ reconcile_certificate_journal() {
     printf 'ghost-wispr update: finished the certificate swap that a run cut short: device.crt.version is %s\n' "$version"
     return 0
   fi
-  rm -f -- "$CERTIFICATE_JOURNAL" || fail "could not remove $CERTIFICATE_JOURNAL"
+  durable_remove "$CERTIFICATE_JOURNAL" || fail "could not remove $CERTIFICATE_JOURNAL"
   printf 'ghost-wispr update: removed %s, of a run cut short before its certificate went in; device.crt and device.crt.version stay as they are\n' \
     "$CERTIFICATE_JOURNAL"
 }
@@ -1028,7 +1034,7 @@ install_release() {
     # binary, so no rollback may put it back.
     printf 'ghost-wispr update: ghost-wispr.service is stopped, and %s does not name the installed binary, so %s, which may be older than that binary, is removed, and the installed files are not kept as the previous release\n' \
       "$OLD_VERIFIED" "$DEPLOY_DIR/ghost-wispr.prev"
-    rm -f -- "$DEPLOY_DIR/ghost-wispr.prev" || fail "could not remove $DEPLOY_DIR/ghost-wispr.prev; nothing was installed"
+    durable_remove "$DEPLOY_DIR/ghost-wispr.prev" || fail "could not remove $DEPLOY_DIR/ghost-wispr.prev; nothing was installed"
   elif [[ -f $BINARY ]]; then
     printf 'ghost-wispr update: ghost-wispr.service is stopped, and %s does not name the installed binary, so the installed files are not kept as the previous release\n' \
       "$OLD_VERIFIED"
@@ -1049,7 +1055,7 @@ install_release() {
   if [[ ! -f $VERIFIED && -f $DEPLOY_DIR/ghost-wispr.yaml && ! -e $DEPLOY_DIR/ghost-wispr.yaml.before-release-config ]]; then
     cp --preserve=mode -- "$DEPLOY_DIR/ghost-wispr.yaml" "$DEPLOY_DIR/.ghost-wispr.yaml.before-release-config.tmp" \
       || fail "could not keep $DEPLOY_DIR/ghost-wispr.yaml as ghost-wispr.yaml.before-release-config; nothing was installed"
-    mv -f -- "$DEPLOY_DIR/.ghost-wispr.yaml.before-release-config.tmp" "$DEPLOY_DIR/ghost-wispr.yaml.before-release-config" \
+    durable_rename "$DEPLOY_DIR/.ghost-wispr.yaml.before-release-config.tmp" "$DEPLOY_DIR/ghost-wispr.yaml.before-release-config" \
       || fail "could not keep $DEPLOY_DIR/ghost-wispr.yaml as ghost-wispr.yaml.before-release-config; nothing was installed"
   fi
 
@@ -1064,7 +1070,7 @@ install_release() {
   wait_for_commit "$release_commit" \
     || rollback "the new release did not answer /api/version with commit $release_commit and /api/status with a status it could read within 120 s"
   write_verified || fail "the new release runs, but $VERIFIED could not be written; the next run installs it again"
-  rm -f -- "$OLD_VERIFIED"
+  durable_remove "$OLD_VERIFIED"
   printf 'ghost-wispr update: installed commit %s (invocation %s)\n' "$release_commit" "${INVOCATION_ID:-none}"
   print_installed_certificate
   if $env_changed; then
@@ -1156,7 +1162,7 @@ secrets_mode() {
   if cmp -s -- "$stage/new/.env" "$DEPLOY_DIR/.env"; then
     return 0
   fi
-  mv -f -- "$stage/new/.env" "$DEPLOY_DIR/.env" || fail "could not install the new .env"
+  durable_rename "$stage/new/.env" "$DEPLOY_DIR/.env" || fail "could not install the new .env"
   printf 'ghost-wispr update: installed secrets\n'
 }
 
