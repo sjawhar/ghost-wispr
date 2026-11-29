@@ -484,15 +484,17 @@ func (c *fakeCalendar) callsOf(op string) []botCall {
 }
 
 // fakeLink is the bridge's link to the Pi: up or down, the Pi's last hello,
-// its link-ups so far, and every control message the bridge sent while it
-// was up.
+// its link-ups so far, every control message and audio frame the bridge sent
+// while it was up, and how many sends the bridge tried while it was down.
 type fakeLink struct {
-	mu    sync.Mutex
-	up    bool
-	gen   uint64
-	hello call.Hello
-	sent  []call.Control
-	recv  chan call.Message
+	mu      sync.Mutex
+	up      bool
+	gen     uint64
+	hello   call.Hello
+	sent    []call.Control
+	frames  []call.Frame
+	refused int
+	recv    chan call.Message
 }
 
 func newFakeLink() *fakeLink { return &fakeLink{recv: make(chan call.Message, 16)} }
@@ -508,19 +510,39 @@ func (l *fakeLink) Send(c call.Control) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.up {
+		l.refused++
 		return errors.New("the link is down")
 	}
 	l.sent = append(l.sent, c)
 	return nil
 }
 
-func (l *fakeLink) SendAudio(call.Frame) error {
+// SendAudio keeps a copy of f: the sender may reuse f.PCM, as a SendQueue
+// lets it.
+func (l *fakeLink) SendAudio(f call.Frame) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.up {
+		l.refused++
 		return errors.New("the link is down")
 	}
+	f.PCM = slices.Clone(f.PCM)
+	l.frames = append(l.frames, f)
 	return nil
+}
+
+// sentFrames gives the audio frames the bridge sent, in order.
+func (l *fakeLink) sentFrames() []call.Frame {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.frames)
+}
+
+// refusedSends counts the sends the bridge tried while the link was down.
+func (l *fakeLink) refusedSends() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.refused
 }
 
 func (l *fakeLink) Recv() <-chan call.Message { return l.recv }
@@ -724,12 +746,15 @@ func (h *botHarness) start() {
 }
 
 // settle applies the results of the calls that run beside the bridge's
-// loop, as runBridge's loop does, until none runs, then waits for delete_data.
+// loop, as runBridge's loop does, until none runs, then waits for delete_data,
+// and ends as each turn of the loop ends: the call mix's gate follows the
+// bridge's state.
 func (h *botHarness) settle() {
 	for h.b.inflight > 0 {
 		h.b.take(<-h.b.results)
 	}
 	h.b.bg.Wait()
+	h.b.publishMix()
 }
 
 // advance moves the clock d forward, one tick a second.
