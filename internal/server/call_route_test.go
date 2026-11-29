@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/sjawhar/ghost-wispr/internal/config"
 )
 
 // callRouteWait bounds each real-time wait of the /call route's tests.
@@ -56,12 +58,19 @@ type callRouteRig struct {
 	server *httptest.Server
 }
 
+// newCallRouteRig is the rig with the spec's table (testTable).
 func newCallRouteRig(t *testing.T) *callRouteRig {
+	t.Helper()
+	return newCallRouteRigWith(t, testTable(false))
+}
+
+// newCallRouteRigWith is the rig with table.
+func newCallRouteRigWith(t *testing.T, table config.Auth) *callRouteRig {
 	t.Helper()
 	keys := newKeyServer(t)
 	rig := &callRouteRig{keys: keys, stub: &callStub{}}
 	hooks := &ControlHooks{
-		Authorizer: NewAuthorizer(testTable(false), testAudience, keys.validator(t), discardLogger(), time.Now),
+		Authorizer: NewAuthorizer(table, testAudience, keys.validator(t), discardLogger(), time.Now),
 		ServeCall:  rig.stub.serve,
 	}
 	h, err := Handler(testStaticFS(t), NewHub(), &apiStoreStub{}, hooks, "", nil)
@@ -113,27 +122,38 @@ func ended(t *testing.T, conn *websocket.Conn) {
 }
 
 // TestCallSocketRefusesASecondClient fails if /call serves a second client
-// while one holds it, whatever the newcomer's pool when the holder has the
-// call preference, or a newcomer with no preference over a holder without
-// it; or if the next client is not served once the holder has left.
+// of another account while one holds it, when the newcomer has no
+// preference over the holder: the test pool's bridge while the call pool's
+// holds /call, a bridge without the preference while another without it
+// holds /call, and a preferred bridge while another preferred one holds it
+// (two would take /call from each other at each dial); or if the next client
+// is not served once the holder has left. The two last pairs need a table
+// with a third and a fourth call account, which the release's does not have.
 func TestCallSocketRefusesASecondClient(t *testing.T) {
-	for _, holder := range []string{callAccount, testPoolAccount} {
-		t.Run(holder, func(t *testing.T) {
-			rig := newCallRouteRig(t)
-			first := rig.mustDial(t, holder)
-			newcomers := []string{testPoolAccount}
-			if holder == callAccount {
-				newcomers = append(newcomers, callAccount)
-			}
-			for _, account := range newcomers {
-				if _, status := rig.dial(t, account); status != http.StatusConflict {
-					t.Errorf("a second client, %s, while %s holds /call: answered %d, want 409", account, holder, status)
-				}
+	const (
+		otherPoolAccount      = "ghost-wispr-call-other@example-project.iam.gserviceaccount.com"
+		otherPreferredAccount = "ghost-wispr-call-b@example-project.iam.gserviceaccount.com"
+	)
+	table := testTable(false)
+	table.Rows = append(table.Rows,
+		config.AuthRow{Kind: config.PrincipalAccount, Email: otherPoolAccount, Routes: config.RoutesCall},
+		config.AuthRow{Kind: config.PrincipalAccount, Email: otherPreferredAccount, Routes: config.RoutesCall, CallPreference: true},
+	)
+	for _, tc := range []struct{ holder, newcomer string }{
+		{callAccount, testPoolAccount},
+		{testPoolAccount, otherPoolAccount},
+		{callAccount, otherPreferredAccount},
+	} {
+		t.Run(tc.holder+" then "+tc.newcomer, func(t *testing.T) {
+			rig := newCallRouteRigWith(t, table)
+			first := rig.mustDial(t, tc.holder)
+			if _, status := rig.dial(t, tc.newcomer); status != http.StatusConflict {
+				t.Errorf("a second client, %s, while %s holds /call: answered %d, want 409", tc.newcomer, tc.holder, status)
 			}
 			_ = first.Close()
 			deadline := time.Now().Add(callRouteWait)
 			for {
-				conn, status := rig.dial(t, testPoolAccount)
+				conn, status := rig.dial(t, tc.newcomer)
 				if conn != nil {
 					break
 				}
@@ -141,6 +161,34 @@ func TestCallSocketRefusesASecondClient(t *testing.T) {
 					t.Fatalf("control: once the holder left, a new client answered %d, want the socket", status)
 				}
 				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}
+
+// TestABridgeThatDialsAgainTakesCallFromItsOwnLink fails if a bridge that
+// dials /call again while the Pi still holds its earlier connection gets
+// 409, or if that earlier connection does not end: a bridge dials only while
+// its own link is down, so the Pi's connection is stale, and with a 409 the
+// call would wait out the Pi's silence bound before its link came back. It
+// holds for each pool's account.
+func TestABridgeThatDialsAgainTakesCallFromItsOwnLink(t *testing.T) {
+	for _, account := range []string{callAccount, testPoolAccount} {
+		t.Run(account, func(t *testing.T) {
+			rig := newCallRouteRig(t)
+			stale := rig.mustDial(t, account)
+			rig.mustDial(t, account)
+			ended(t, stale)
+			// The client's dial returns at the upgrade, a moment before the
+			// link takes the bridge.
+			bridge := CallBridge{Account: account, Preferred: account == callAccount}
+			want := []CallBridge{bridge, bridge}
+			deadline := time.Now().Add(callRouteWait)
+			for got := rig.stub.bridges(); !slices.Equal(got, want); got = rig.stub.bridges() {
+				if len(got) > len(want) || time.Now().After(deadline) {
+					t.Fatalf("the link served %+v, want %+v", got, want)
+				}
+				time.Sleep(time.Millisecond)
 			}
 		})
 	}

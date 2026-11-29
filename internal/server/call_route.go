@@ -31,8 +31,11 @@ type CallBridge struct {
 
 // callSocket serves /call to one bridge at a time. A bridge whose account
 // has the call preference (the call pool's) takes /call from a holder
-// without it (the test pool's), whose link closes first; any other client
-// while one holds /call gets 409.
+// without it (the test pool's), whose link closes first. A bridge of the
+// account that holds /call takes it from that account's earlier connection,
+// which the Pi still holds after a loss only the bridge saw: a bridge dials
+// only while its own link is down. Any other client while one holds /call
+// gets 409.
 type callSocket struct {
 	controls *ControlHooks
 	authz    *Authorizer
@@ -94,14 +97,17 @@ func (s *callSocket) serve(w http.ResponseWriter, r *http.Request) {
 
 // take makes bridge the holder of /call, and returns it, once the holder
 // before it, which it may take /call from, has ended; or returns nil and
-// the bridge that holds /call. A preferred bridge holds /call from the
-// moment it takes it, so a third client meanwhile gets 409; and the link
-// serves one bridge at a time, since the old holder's link closes as soon
-// as its context ends.
+// the bridge that holds /call. A bridge takes /call from an earlier
+// connection of its own account, and a preferred bridge from a holder
+// without the preference; two preferred accounts would take it from each
+// other at each dial, so neither takes it from the other. A bridge holds
+// /call from the moment it takes it, so a third client meanwhile gets 409;
+// and the link serves one bridge at a time, since the old holder's link
+// closes as soon as its context ends.
 func (s *callSocket) take(ctx context.Context, bridge CallBridge) (*callHolder, CallBridge) {
 	s.mu.Lock()
 	old := s.holder
-	if old != nil && (old.bridge.Preferred || !bridge.Preferred) {
+	if old != nil && old.bridge.Account != bridge.Account && (old.bridge.Preferred || !bridge.Preferred) {
 		s.mu.Unlock()
 		return nil, old.bridge
 	}
