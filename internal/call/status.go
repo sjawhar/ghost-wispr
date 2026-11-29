@@ -33,6 +33,56 @@ type Status struct {
 	// link, kept across restarts; absent until that bridge has linked once.
 	LinkVersions   []int `json:"link_versions,omitempty"`
 	PiLinkVersions []int `json:"pi_link_versions"` // Accepted
+	// RateFault is the bridge's last rate_fault since the call started; nil
+	// (JSON null) until one, and from the next call's start.
+	RateFault *RateFaultReport `json:"rate_fault"`
+	Stats     Stats            `json:"stats"`
+}
+
+// RateFaultReport is a rate_fault of the bridge: the rate it counted on
+// Attendee's audio socket, and when the Pi took it.
+type RateFaultReport struct {
+	SamplesPerSecond int       `json:"samples_per_second"`
+	At               time.Time `json:"at"`
+}
+
+// Stats are the live checks' readings of a call (C5), each over the whole
+// call, from its start until the next call's: the delay change of the call
+// mix's frames to the office (DelayChange), how many lay outside its
+// buckets, the round trips of the Pi's pings, the call input's late frames,
+// and the link's downs. A down is counted when it starts, and its length is
+// in LinkDownGapsMS once it ends, at the link's return or the call's end.
+type Stats struct {
+	DelayMS         DelayStats `json:"delay_ms"`
+	DelayOutOfRange uint64     `json:"delay_out_of_range"`
+	PingRTTMS       *PingRTT   `json:"ping_rtt_ms"` // nil before a pong in the call
+	LateFrames      LateFrames `json:"late_frames"`
+	LinkDownCount   int        `json:"link_down_count"`
+	LinkDownGapsMS  []int64    `json:"link_down_gaps_ms"`
+}
+
+// DelayStats are the call's delay changes, in milliseconds.
+type DelayStats struct {
+	CallToOffice *DelayQuantiles `json:"call_to_office"` // nil before the call's first frame
+}
+
+// DelayQuantiles are a DelayChange's p50, p99 and p99.9, in milliseconds.
+type DelayQuantiles struct {
+	P50  int64 `json:"p50"`
+	P99  int64 `json:"p99"`
+	P999 int64 `json:"p999"`
+}
+
+// PingRTT are a RoundTrips' p50 and p99.9 and its longest, in milliseconds.
+type PingRTT struct {
+	P50  int64 `json:"p50"`
+	P999 int64 `json:"p999"`
+	Max  int64 `json:"max"`
+}
+
+// LateFrames counts the frames that came after their time had played.
+type LateFrames struct {
+	CallInput uint64 `json:"call_input"` // the call's inputs of the speaker, the closed ones too
 }
 
 // msBuckets is the number of 1 ms buckets of a DelayChange or a RoundTrips:
@@ -66,8 +116,8 @@ func (b *buckets) add(i int64) (outside bool) {
 
 // quantile is the bucket that holds the per-mille quantile by nearest rank:
 // the ⌈perMille·n/1000⌉-th smallest value, in whole numbers, since a float
-// product can round a rank up (99.9 % of 10,000 to 9,991). With no value it
-// is 0.
+// product can round a rank up (99.9/100 × 10,000 is 9,990.000000000002, so
+// rank 9,991). With no value it is 0.
 func (b *buckets) quantile(perMille int) int64 {
 	rank := (uint64(max(perMille, 0))*b.n + 999) / 1000
 	rank = max(1, min(rank, b.n))

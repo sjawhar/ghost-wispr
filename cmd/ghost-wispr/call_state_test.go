@@ -176,3 +176,59 @@ func TestTheStatusCallStateIsOneOfTheThree(t *testing.T) {
 	r.linkUp(linkCallAccount, []int{1}, "joining")
 	step("a bridge back with its bot asking to join", call.CallChecking)
 }
+
+// TestARateFaultShowsInTheStatusAndOnThePage fails if GET /api/status's
+// call.rate_fault is not null before the bridge reports a rate fault; is not
+// the bridge's last rate_fault, {"samples_per_second": n, "at": the time it
+// came on the Pi's clock, in RFC 3339}, from then on in that call, through a
+// lost link and after the call ends, so the page still warns once the call
+// is over; or is not null again once the next call starts. The page's half,
+// the warning while it is set, is the test of the same name in
+// web/src/components/__tests__/CallBanner.test.ts.
+func TestARateFaultShowsInTheStatusAndOnThePage(t *testing.T) {
+	r := newLinkRig(t)
+	shows := func(what string, samplesPerSecond int, at time.Time) {
+		t.Helper()
+		var last any
+		r.waitFor(what, func() bool {
+			last = r.statusCall()["rate_fault"]
+			got, ok := last.(map[string]any)
+			if !ok || len(got) != 2 || got["samples_per_second"] != float64(samplesPerSecond) {
+				return false
+			}
+			s, _ := got["at"].(string)
+			came, err := time.Parse(time.RFC3339, s)
+			return err == nil && came.Equal(at)
+		})
+	}
+	none := func(what string) {
+		t.Helper()
+		got, present := r.statusCall()["rate_fault"]
+		if !present || got != nil {
+			t.Fatalf("%s: call.rate_fault = %v (present %v), want null", what, got, present)
+		}
+	}
+	none("before any call")
+	b := r.liveCall()
+	none("in a call with no rate fault")
+	r.clock.Advance(100 * time.Millisecond)
+	b.send(rateFaultControl(12000))
+	shows("the first rate fault", 12000, linkT0.Add(100*time.Millisecond))
+	r.clock.Advance(100 * time.Millisecond)
+	b.send(rateFaultControl(22050))
+	shows("the last rate fault", 22050, linkT0.Add(200*time.Millisecond))
+
+	b.drop()
+	r.waitHeld()
+	shows("the call's link lost", 22050, linkT0.Add(200*time.Millisecond))
+	b2 := r.linkUp(linkCallAccount, []int{1}, "in_call")
+	r.waitLink(call.LinkUp)
+	shows("the call's bridge back", 22050, linkT0.Add(200*time.Millisecond))
+	b2.send(callControl("left"))
+	r.waitState(call.CallNone)
+	shows("the call over", 22050, linkT0.Add(200*time.Millisecond))
+
+	b2.send(nextCallControl("joining"))
+	r.waitState(call.CallChecking)
+	none("the next call")
+}

@@ -54,10 +54,11 @@ type linkHold interface {
 }
 
 // callInputSink is the call's input of the speaker (audio.CallInput): the
-// call mix's frames go into it, and it closes at the call's end or the
-// link's loss.
+// call mix's frames go into it, it counts what its jitter buffer did with
+// them, and it closes at the call's end or the link's loss.
 type callInputSink interface {
 	Push(seq uint32, pcm []int16)
+	Stats() call.JitterStats
 	Close()
 }
 
@@ -67,10 +68,12 @@ type callSpeaker func(cfg audio.CallInputConfig) callInputSink
 
 // callState is the Pi's state of the call (C5): the call's state and event
 // as the bridge reports them, the link, the call pool's last link versions,
-// the gate's hold while a call's link is down, and the call input while the
-// call is live with its link up. Its changes run one at a time (change), and
-// each one that holds or releases the gate does so before the next starts;
-// reads (mu) never wait on the gate.
+// the gate's hold while a call's link is down, the call input while the
+// call is live with its link up, and the call's readings for the live
+// checks: the bridge's last rate fault and the stats, each kept from the
+// call's start until the next call's. Its changes run one at a time
+// (change), and each one that holds or releases the gate does so before the
+// next starts; reads (mu) never wait on the gate.
 type callState struct {
 	ctx     context.Context // the app's: the lost call's timer ends with it
 	clock   linkClock
@@ -91,6 +94,18 @@ type callState struct {
 	held     bool       // the gate is held for the lost link
 	input    callInputSink
 	back     chan struct{} // closed when the link is up again after a loss
+	// The call's readings: the bridge's last rate fault; the delay change of
+	// the call mix's frames while the call is live; the round trips of the
+	// pings in the call; the late frames of the call's closed call inputs;
+	// and the link's downs in the call, the lengths of those that ended, and
+	// when the open one started (zero with none).
+	rateFault  *call.RateFaultReport
+	delays     call.DelayChange
+	pings      call.RoundTrips
+	lateClosed uint64
+	downs      int
+	gaps       []int64
+	downAt     time.Time
 }
 
 func newCallState(ctx context.Context, cfg *callLinkConfig) *callState {
@@ -141,10 +156,32 @@ func readLinkVersions(path string) ([]int, error) {
 func (s *callState) status() call.Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return call.Status{
+	st := call.Status{
 		State: s.state, Event: s.event, Link: s.link, Build: s.build,
 		LinkVersions: slices.Clone(s.versions), PiLinkVersions: slices.Clone(call.Accepted),
+		Stats: call.Stats{
+			DelayOutOfRange: s.delays.OutOfRange(),
+			LateFrames:      call.LateFrames{CallInput: s.lateClosed},
+			LinkDownCount:   s.downs,
+			LinkDownGapsMS:  append([]int64{}, s.gaps...),
+		},
 	}
+	if s.rateFault != nil {
+		fault := *s.rateFault
+		st.RateFault = &fault
+	}
+	if s.delays.Count() > 0 {
+		st.Stats.DelayMS.CallToOffice = &call.DelayQuantiles{
+			P50: s.delays.QuantileMS(500), P99: s.delays.QuantileMS(990), P999: s.delays.QuantileMS(999),
+		}
+	}
+	if s.pings.Count() > 0 {
+		st.Stats.PingRTTMS = &call.PingRTT{P50: s.pings.QuantileMS(500), P999: s.pings.QuantileMS(999), Max: s.pings.MaxMS()}
+	}
+	if s.input != nil {
+		st.Stats.LateFrames.CallInput += s.input.Stats().Late
+	}
+	return st
 }
 
 // live reports whether the call is live: its chat check passed.
@@ -154,14 +191,28 @@ func (s *callState) live() bool {
 	return s.state == call.CallLive
 }
 
-// callMix plays a frame of the call mix: only while the call is live with
-// its link up, when a call input is open.
-func (s *callState) callMix(seq uint32, pcm []int16) {
+// callMix takes a frame of the call mix and the frame's raw difference, its
+// receive time less its header's sender clock: the difference counts in the
+// call's delay change while the call is live, and the frame plays while a
+// call input is open, with the call live and its link up.
+func (s *callState) callMix(seq uint32, pcm []int16, diff time.Duration) {
 	s.mu.Lock()
+	if s.state == call.CallLive {
+		s.delays.Add(diff)
+	}
 	in := s.input
 	s.mu.Unlock()
 	if in != nil {
 		in.Push(seq, pcm)
+	}
+}
+
+// pinged counts the round trip of a ping the bridge answered, in a call.
+func (s *callState) pinged(rtt time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != call.CallNone {
+		s.pings.Add(rtt)
 	}
 }
 
@@ -176,6 +227,7 @@ func (s *callState) helloFrom(bridge server.CallBridge, h *call.Hello) bool {
 	s.change.Lock()
 	defer s.change.Unlock()
 	_, common := call.Choose(call.Accepted, h.LinkVersions)
+	now := s.clock.Now()
 	s.mu.Lock()
 	keep := bridge.Preferred && !slices.Equal(s.versions, h.LinkVersions)
 	if keep {
@@ -184,7 +236,9 @@ func (s *callState) helloFrom(bridge server.CallBridge, h *call.Hello) bool {
 	switch {
 	case common:
 		s.link = call.LinkUp
-		s.state, s.event = helloCall(h)
+		s.endDownLocked(now)
+		state, event := helloCall(h)
+		s.setCallLocked(state, event, now)
 		if s.back != nil {
 			close(s.back)
 			s.back = nil
@@ -224,23 +278,31 @@ func helloCall(h *call.Hello) (state, event string) {
 	}
 }
 
-// apply takes the bridge's call and chat_check messages. A bot that asks
-// to join or is admitted makes its call checking; one in the call after its
-// chat check, or that chat check, makes it live; the bot's leave ends it.
-// The other messages are later slices' work.
-func (s *callState) apply(c *call.Control) {
+// apply takes the bridge's call, chat_check and rate_fault messages, which
+// came at at. A bot that asks to join or is admitted makes its call
+// checking; one in the call after its chat check, or that chat check, makes
+// it live; the bot's leave ends it. A rate_fault is kept as the call's last
+// (C5's rate_fault). The other messages are later slices' work.
+func (s *callState) apply(c *call.Control, at time.Time) {
 	s.change.Lock()
 	defer s.change.Unlock()
+	if c.RateFault != nil {
+		s.mu.Lock()
+		s.rateFault = &call.RateFaultReport{SamplesPerSecond: c.RateFault.SamplesPerSecond, At: at}
+		s.mu.Unlock()
+		s.log.Warn(fmt.Sprintf("CALL-RATE-FAULT samples_per_second=%d", c.RateFault.SamplesPerSecond))
+		return
+	}
 	s.mu.Lock()
 	switch {
 	case c.Call != nil && (c.Call.BotState == "joining" || c.Call.BotState == "admitted"):
-		s.state, s.event = call.CallChecking, c.Call.Event.ID
+		s.setCallLocked(call.CallChecking, c.Call.Event.ID, at)
 	case c.Call != nil && c.Call.BotState == "in_call":
-		s.state, s.event = call.CallLive, c.Call.Event.ID
+		s.setCallLocked(call.CallLive, c.Call.Event.ID, at)
 	case c.Call != nil && c.Call.BotState == "left" && c.Call.Event.ID == s.event:
-		s.state, s.event = call.CallNone, ""
+		s.setCallLocked(call.CallNone, "", at)
 	case c.ChatCheck != nil && c.ChatCheck.Result == "passed" && c.ChatCheck.Event == s.event && s.state == call.CallChecking:
-		s.state = call.CallLive
+		s.setCallLocked(call.CallLive, s.event, at)
 	default:
 		s.mu.Unlock()
 		return
@@ -251,6 +313,31 @@ func (s *callState) apply(c *call.Control) {
 	s.settle()
 }
 
+// setCallLocked sets the call's state and event at now. A call that starts,
+// from none, starts its readings again: no rate fault and empty stats. A
+// call that ends ends its open link-down, if any. The caller holds mu.
+func (s *callState) setCallLocked(state, event string, now time.Time) {
+	switch {
+	case s.state == call.CallNone && state != call.CallNone:
+		s.rateFault = nil
+		s.delays.Reset()
+		s.pings.Reset()
+		s.lateClosed, s.downs, s.gaps, s.downAt = 0, 0, s.gaps[:0], time.Time{}
+	case s.state != call.CallNone && state == call.CallNone:
+		s.endDownLocked(now)
+	}
+	s.state, s.event = state, event
+}
+
+// endDownLocked ends the call's open link-down at now, and keeps its length.
+// The caller holds mu.
+func (s *callState) endDownLocked(now time.Time) {
+	if !s.downAt.IsZero() {
+		s.gaps = append(s.gaps, now.Sub(s.downAt).Milliseconds())
+		s.downAt = time.Time{}
+	}
+}
+
 // linkBack takes the bridge's pong while the Pi counts the link down: it
 // gives the bridge's pause state, so the link is up again and the hold ends.
 func (s *callState) linkBack(bridge server.CallBridge) {
@@ -258,6 +345,7 @@ func (s *callState) linkBack(bridge server.CallBridge) {
 	defer s.change.Unlock()
 	s.mu.Lock()
 	s.link = call.LinkUp
+	s.endDownLocked(s.clock.Now())
 	if s.back != nil {
 		close(s.back)
 		s.back = nil
@@ -283,6 +371,10 @@ func (s *callState) lost(why string) {
 	back := make(chan struct{})
 	s.back = back
 	state := s.state
+	if state != call.CallNone {
+		s.downs++
+		s.downAt = s.clock.Now()
+	}
 	s.mu.Unlock()
 	if state != call.CallNone {
 		after := s.clock.At(s.clock.Now().Add(callLostAfter))
@@ -308,7 +400,7 @@ func (s *callState) endIfLost(after <-chan time.Time, back <-chan struct{}) {
 		s.mu.Unlock()
 		return
 	}
-	s.state, s.event = call.CallNone, ""
+	s.setCallLocked(call.CallNone, "", s.clock.Now())
 	s.mu.Unlock()
 	s.log.Warn(fmt.Sprintf("CALL state=none reason=link_down_%ds", int(callLostAfter/time.Second)))
 	s.settle()
@@ -328,6 +420,7 @@ func (s *callState) settle() {
 	var closing callInputSink
 	if !wantInput && s.input != nil {
 		closing, s.input = s.input, nil
+		s.lateClosed += closing.Stats().Late
 	}
 	open := wantInput && s.input == nil && s.speaker != nil
 	s.mu.Unlock()

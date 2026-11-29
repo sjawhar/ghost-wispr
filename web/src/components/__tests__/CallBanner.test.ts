@@ -54,11 +54,39 @@ describe('CallBanner', () => {
     ).toBeTruthy()
   })
 
-  // While the Pi runs the callfault build, the call pool's bridge makes no
-  // bot: the page says why calls wait.
-  it('says a test build runs while the Pi runs the callfault build', () => {
-    render(CallBanner, { call: { ...idle, build: 'callfault' } })
+  // TestAFaultBuildSaysCallsWaitForTheRelease: while the Pi runs the
+  // callfault build, the call pool's bridge makes no bot, and the page says
+  // why calls wait; the release build says nothing of it.
+  it('TestAFaultBuildSaysCallsWaitForTheRelease', () => {
+    const line = 'A test build runs. Calls wait for the release.'
+    const { unmount } = render(CallBanner, { call: { ...idle, build: 'callfault' } })
+    expect(screen.getByText(line)).toBeTruthy()
+    unmount()
 
-    expect(screen.getByText('A test build runs. Calls wait for the release.')).toBeTruthy()
+    render(CallBanner, { call: { ...idle, build: 'release' } })
+    expect(screen.queryByText(line)).toBeNull()
+  })
+
+  // TestARateFaultShowsInTheStatusAndOnThePage, the page's half (the
+  // status's is the Go test of the same name in cmd/ghost-wispr): while
+  // call.rate_fault is set the page warns, with the rate the bridge counted;
+  // with it null, as from the next call's start, or absent, it does not.
+  it('TestARateFaultShowsInTheStatusAndOnThePage', () => {
+    const warning = "The call's audio rate is off: 22,050 samples a second"
+    const fault = { samples_per_second: 22050, at: '2026-11-28T15:00:00.2Z' }
+    const { unmount } = render(CallBanner, {
+      call: { ...idle, state: 'live', event: 'event-1', link: 'up', rate_fault: fault },
+    })
+    expect(screen.getByText(warning)).toBeTruthy()
+    unmount()
+
+    for (const call of [
+      { ...idle, state: 'checking' as const, event: 'event-2', rate_fault: null },
+      idle,
+    ]) {
+      const { unmount: drop } = render(CallBanner, { call })
+      expect(screen.queryByText(/audio rate is off/)).toBeNull()
+      drop()
+    }
   })
 })

@@ -305,7 +305,7 @@ func (l *piLink) run(ctx context.Context, lc *linkConn, q *call.SendQueue, contr
 			case call.TypeHello: // a second hello on one connection is dropped
 				lc.dropped++
 			default:
-				l.state.apply(&hc.c)
+				l.state.apply(&hc.c, hc.at)
 			}
 		case <-readDone:
 			return websocket.CloseGoingAway, "", "ended"
@@ -329,7 +329,9 @@ func earlier(a, b time.Time) time.Time {
 // read takes the bridge's messages until the connection fails or ctx ends.
 // Each message, readable or not, counts as heard. The call mix goes to the
 // call input here, so it never waits on the loop; a participant's frame goes
-// to Frames, and each control message to the loop.
+// to Frames, and each control message to the loop. A pong's round trip is
+// counted here too, in the connection's order, so a frame read after it
+// finds it counted.
 func (l *piLink) read(ctx context.Context, lc *linkConn, controls chan<- heardControl) error {
 	var buf bytes.Buffer
 	var f call.Frame // reused: the call input copies what it takes
@@ -345,7 +347,7 @@ func (l *piLink) read(ctx context.Context, lc *linkConn, controls chan<- heardCo
 		at := l.clock.Now()
 		lc.heard.Store(at.UnixNano())
 		if kind == websocket.BinaryMessage {
-			if !l.frame(buf.Bytes(), &f) {
+			if !l.frame(buf.Bytes(), &f, at) {
 				lc.dropped++
 			}
 			continue
@@ -355,6 +357,14 @@ func (l *piLink) read(ctx context.Context, lc *linkConn, controls chan<- heardCo
 			lc.dropped++
 			continue
 		}
+		if c.Pong != nil {
+			// The pong echoes the ping's send time on the Pi's clock, so the
+			// round trip needs no offset. One that echoes a later time is
+			// not a ping's.
+			if rtt := at.Sub(time.UnixMicro(c.Pong.PiClockUS)); rtt >= 0 {
+				l.state.pinged(rtt)
+			}
+		}
 		select {
 		case controls <- heardControl{c: c, at: at}:
 		case <-ctx.Done():
@@ -363,16 +373,17 @@ func (l *piLink) read(ctx context.Context, lc *linkConn, controls chan<- heardCo
 	}
 }
 
-// frame takes one of the bridge's frames, and reports false for one it
-// drops: unreadable, of a stream the bridge does not send, or a
-// participant's that finds Frames full.
-func (l *piLink) frame(b []byte, f *call.Frame) bool {
+// frame takes one of the bridge's frames, received at at, and reports false
+// for one it drops: unreadable, of a stream the bridge does not send, or a
+// participant's that finds Frames full. The call mix's frame goes to the
+// call state with its raw difference, at less its header's sender clock.
+func (l *piLink) frame(b []byte, f *call.Frame, at time.Time) bool {
 	if call.ParseFrame(b, f) != nil {
 		return false
 	}
 	switch f.Stream {
 	case call.StreamCallMix:
-		l.state.callMix(f.Seq, f.PCM)
+		l.state.callMix(f.Seq, f.PCM, at.Sub(time.UnixMicro(f.ClockUS)))
 		return true
 	case call.StreamParticipant:
 		out := *f

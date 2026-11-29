@@ -148,12 +148,14 @@ func (c *fakeLinkClock) Advance(d time.Duration) {
 }
 
 // fakeCallInput is the call's input of a fake speaker: it keeps each frame
-// pushed into it, and whether it was closed.
+// pushed into it and whether it was closed, and reports the late frames a
+// test sets as its jitter buffer's.
 type fakeCallInput struct {
 	cfg    audio.CallInputConfig
 	mu     sync.Mutex
 	pushed []call.Frame
 	closed bool
+	late   uint64
 }
 
 func (in *fakeCallInput) Push(seq uint32, pcm []int16) {
@@ -166,6 +168,18 @@ func (in *fakeCallInput) Close() {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	in.closed = true
+}
+
+func (in *fakeCallInput) Stats() call.JitterStats {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return call.JitterStats{Frames: uint64(len(in.pushed)), Late: in.late}
+}
+
+func (in *fakeCallInput) setLate(n uint64) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.late = n
 }
 
 func (in *fakeCallInput) frames() []call.Frame {
@@ -430,7 +444,13 @@ func (b *linkBridge) hello(versions []int, botState string) {
 
 func (b *linkBridge) frame(stream, index uint8, seq uint32, pcm []int16) {
 	b.t.Helper()
-	data := call.AppendFrame(nil, call.Frame{Stream: stream, Index: index, Seq: seq, ClockUS: linkT0.UnixMicro(), PCM: pcm})
+	b.frameSent(stream, index, seq, linkT0.UnixMicro(), pcm)
+}
+
+// frameSent sends a frame whose header gives clockUS as its sender's clock.
+func (b *linkBridge) frameSent(stream, index uint8, seq uint32, clockUS int64, pcm []int16) {
+	b.t.Helper()
+	data := call.AppendFrame(nil, call.Frame{Stream: stream, Index: index, Seq: seq, ClockUS: clockUS, PCM: pcm})
 	if err := b.conn.WriteMessage(websocket.BinaryMessage, data); err != nil {
 		b.t.Fatal(err)
 	}
@@ -508,6 +528,28 @@ func callControl(botState string) *call.Control {
 
 func chatCheck(result, event string) *call.Control {
 	return &call.Control{Type: call.TypeChatCheck, ChatCheck: &call.ChatCheck{Result: result, Event: event}}
+}
+
+// nextEvent is the event of the call after linkEvent's.
+var nextEvent = call.Event{ID: "event-2", Organizer: "organizer@example.com", Start: linkT0.Add(2 * time.Hour), End: linkT0.Add(3 * time.Hour)}
+
+// nextCallControl is the bridge's call message of nextEvent's call.
+func nextCallControl(botState string) *call.Control {
+	return &call.Control{Type: call.TypeCall, Call: &call.Call{Event: nextEvent, BotState: botState}}
+}
+
+func rateFaultControl(samplesPerSecond int) *call.Control {
+	return &call.Control{Type: call.TypeRateFault, RateFault: &call.RateFault{SamplesPerSecond: samplesPerSecond}}
+}
+
+// statusStats is GET /api/status's call.stats.
+func (r *linkRig) statusStats() map[string]any {
+	r.t.Helper()
+	stats, ok := r.statusCall()["stats"].(map[string]any)
+	if !ok {
+		r.t.Fatalf("GET /api/status's call has no stats object: %v", r.statusCall())
+	}
+	return stats
 }
 
 // mixPCM is one 20 ms frame of the call mix whose samples start at base.
