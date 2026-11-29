@@ -166,6 +166,7 @@ type linkClient struct {
 	pause       func() (paused bool, chatTime string)
 	hello       call.Hello      // the Pi's last hello
 	up          bool            // the Pi's hello came on the connection open now
+	common      bool            // the open link shares a link version with the bridge
 	gen         uint64          // link-ups so far
 	queue       *call.SendQueue // the open link's; nil while down
 	bridgeHello bool            // the open link took the bridge's hello
@@ -301,7 +302,7 @@ func (l *linkClient) serve(ctx context.Context, conn *websocket.Conn) linkAttemp
 	}()
 	version, common := call.Choose(call.Accepted, hello.LinkVersions)
 	l.mu.Lock()
-	l.hello, l.up, l.queue, l.bridgeHello = *hello, true, q, false
+	l.hello, l.up, l.common, l.queue, l.bridgeHello = *hello, true, common, q, false
 	l.gen++
 	l.mu.Unlock()
 	l.stats.up(l.clock.Now())
@@ -479,16 +480,17 @@ func (l *linkClient) Send(c call.Control) error {
 	return nil
 }
 
-// SendAudio queues a frame on the open link, encoded at once, and fails
-// while the link is down.
-func (l *linkClient) SendAudio(f call.Frame) error {
+// SendAudio queues a frame, encoded at once, on the open link when it is
+// link-up gen and shares a link version with the bridge, and fails
+// otherwise: the check and the queue are one hold of the lock, so a frame
+// checked against one link-up never goes out on the next.
+func (l *linkClient) SendAudio(gen uint64, f call.Frame) error {
 	l.mu.Lock()
-	q := l.queue
-	l.mu.Unlock()
-	if q == nil {
+	defer l.mu.Unlock()
+	if l.queue == nil || l.gen != gen || !l.common {
 		return errLinkDown
 	}
-	return q.SendAudio(f)
+	return l.queue.SendAudio(f)
 }
 
 // Recv gives the Pi's messages: at each link-up first its hello, then each

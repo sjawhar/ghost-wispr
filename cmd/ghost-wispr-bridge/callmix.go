@@ -103,8 +103,8 @@ func (m *callMix) take(a *audioIn) {
 		m.n = 0
 		f := call.Frame{Stream: call.StreamCallMix, Seq: m.seq, ClockUS: at.UnixMicro(), PCM: m.pcm[:]}
 		m.seq++
-		if m.link.SendAudio(f) != nil {
-			return // the link went down since the check
+		if m.link.SendAudio(g.answered, f) != nil {
+			return // the link went down, or came back on a link-up not yet answered, since the check
 		}
 	}
 }

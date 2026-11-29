@@ -807,7 +807,7 @@ func TestADeadLinkCountsDownWithin750ms(t *testing.T) {
 					return
 				case <-time.After(20 * time.Millisecond):
 				}
-				_ = l.SendAudio(f)
+				_ = l.SendAudio(1, f)
 				f.Seq++
 			}
 		}()
@@ -956,7 +956,7 @@ func TestALinkWriteFailureIsLoggedByItsClass(t *testing.T) {
 				return
 			default:
 			}
-			if l.SendAudio(f) != nil {
+			if l.SendAudio(l.Generation(), f) != nil {
 				time.Sleep(time.Millisecond) // down: wait for the next link
 			}
 			f.Seq++
@@ -1084,7 +1084,7 @@ func TestEachLinkUpRaisesGenerationBeforeItsHello(t *testing.T) {
 			if err := l.Send(call.Control{Type: call.TypeRateFault, RateFault: &call.RateFault{SamplesPerSecond: 22050}}); err == nil {
 				t.Fatal("Send while the link is down: no error")
 			}
-			if err := l.SendAudio(call.Frame{Stream: call.StreamCallMix, PCM: make([]int16, 480)}); err == nil {
+			if err := l.SendAudio(gen, call.Frame{Stream: call.StreamCallMix, PCM: make([]int16, 480)}); err == nil {
 				t.Fatal("SendAudio while the link is down: no error")
 			}
 			clk.BlockUntil(t, 1)

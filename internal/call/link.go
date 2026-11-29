@@ -19,12 +19,14 @@ type Message struct {
 // link that writes through a SendQueue holds back whatever is sent before
 // that hello until the hello has gone. Generation tells the link-ups apart:
 // a link can drop and come back before the bridge takes the new hello, and
-// what the dropped link took may be lost.
+// what the dropped link took may be lost. SendAudio checks the link-up and
+// queues the frame as one step, so a frame checked against one link-up never
+// goes out on the next.
 type PiLink interface {
-	Hello() Hello            // the Pi's last hello; the zero Hello (no LinkVersions) before the first
-	Send(c Control) error    // an error while the link is down
-	SendAudio(f Frame) error // an error while the link is down
-	Recv() <-chan Message    // the Pi's messages; after each link-up the first is the Pi's hello
+	Hello() Hello                        // the Pi's last hello; the zero Hello (no LinkVersions) before the first
+	Send(c Control) error                // an error while the link is down
+	SendAudio(gen uint64, f Frame) error // queues f only while the link is up on link-up gen and shares a link version with the bridge; an error otherwise
+	Recv() <-chan Message                // the Pi's messages; after each link-up the first is the Pi's hello
 	Up() bool
 	Generation() uint64 // the link-ups so far: 0 before the first; one more at each link-up, before its hello is on Recv
 }

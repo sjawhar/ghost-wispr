@@ -529,11 +529,11 @@ func (l *fakeLink) Send(c call.Control) error {
 }
 
 // SendAudio keeps a copy of f: the sender may reuse f.PCM, as a SendQueue
-// lets it.
-func (l *fakeLink) SendAudio(f call.Frame) error {
+// lets it. It refuses a frame for another link-up than the open one.
+func (l *fakeLink) SendAudio(gen uint64, f call.Frame) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.up {
+	if !l.up || gen != l.gen {
 		l.refused++
 		return errors.New("the link is down")
 	}

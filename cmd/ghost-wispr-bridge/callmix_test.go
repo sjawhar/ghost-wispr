@@ -2,13 +2,91 @@ package main
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/sjawhar/ghost-wispr/internal/call"
 )
+
+// relinkOnHello is the release link client, whose Hello, the last read of
+// the call mix's check that the link is ready, first drops the link and
+// opens the next link-up, once: the call mix's goroutine paused between its
+// check and its send for as long as a dial takes.
+type relinkOnHello struct {
+	*linkClient
+	once   sync.Once
+	relink func()
+}
+
+func (r *relinkOnHello) Hello() call.Hello {
+	r.once.Do(r.relink)
+	return r.linkClient.Hello()
+}
+
+// The spec's table of streams: a frame goes to the Pi only on the link-up
+// whose hello the bridge answered, so no frame holds audio of both sides of
+// a time down. The call mix checks the link-up and then queues the frame;
+// when the link drops and comes back between the two, the frame must not go
+// out on the new link-up. The frame of the next link-up's audio, sent after
+// the bridge's answer, must.
+func TestTheCallMixQueuesAFrameOnlyOnTheLinkUpItChecked(t *testing.T) {
+	ca := newLinkCA(t)
+	pi := startLinkPi(t, ca, linkPiName, nil)
+	md := startLinkMetadata(t)
+	clk := newFakeClock(botT0)
+	l, _ := startTestLink(t, pi, md, clk)
+	up := func() *linkConn {
+		c := pi.next(t)
+		c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+		linkRecvHello(t, l)
+		if err := l.Send(linkBridgeHello()); err != nil {
+			t.Fatalf("Send(the bridge's hello): %v", err)
+		}
+		if got := c.nextControl(t); got.Type != call.TypeHello {
+			t.Fatalf("the bridge's first message = %+v, want its hello", got)
+		}
+		return c
+	}
+	first := up()
+	var second *linkConn
+	link := &relinkOnHello{linkClient: l, relink: func() {
+		first.close(websocket.CloseNormalClosure, "")
+		clockWaitFor(t, func() bool { return !l.Up() }, "link-up 1 down")
+		clk.BlockUntil(t, 1)
+		clk.Advance(time.Second)
+		second = up()
+	}}
+	m := &callMix{link: link, clock: clk, log: newLogger(io.Discard, "bridge", slog.LevelDebug)}
+	m.gate.Store(&mixGate{nonce: "n", answered: 1, since: botT0})
+	m.take(mixChunk("n", 1, callMixSamples, clk.Now()))
+	if second == nil || l.Generation() != 2 {
+		t.Fatalf("the link did not come back during the call mix's send: generation %d", l.Generation())
+	}
+
+	m.gate.Store(&mixGate{nonce: "n", answered: 2, since: clk.Now()})
+	m.take(mixChunk("n", 9, callMixSamples, clk.Now()))
+	for {
+		kind, data := second.next(t)
+		if kind != websocket.BinaryMessage {
+			continue
+		}
+		var f call.Frame
+		if err := call.ParseFrame(data, &f); err != nil {
+			t.Fatalf("the bridge sent a frame the Pi cannot read: %v", err)
+		}
+		if !mixSamples(&f, 9) {
+			t.Fatalf("link-up 2's first frame holds %d…, the audio checked against link-up 1; want link-up 2's audio, all 9", f.PCM[0])
+		}
+		return
+	}
+}
 
 // mixChunk is one of Attendee's mixed audio messages from the bot of nonce:
 // n samples, each v, received at at.
@@ -274,13 +352,20 @@ func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
 			releasedAt.Sub(heldAt), n, gap)
 	}
 
-	r.stepTo(r.clk.Now().Add(tickEvery))
-	var rates []string
-	for _, m := range r.logs.messages(t) {
-		if strings.HasPrefix(m, "RATE") {
-			rates = append(rates, m)
+	// The send of the last message returns once it is in the audio queue;
+	// the call mix counts it, which closes the window, a moment later.
+	rateLinesOf := func() []string {
+		var out []string
+		for _, m := range r.logs.messages(t) {
+			if strings.HasPrefix(m, "RATE") {
+				out = append(out, m)
+			}
 		}
+		return out
 	}
+	clockWaitFor(t, func() bool { return len(rateLinesOf()) > 0 }, "the window's RATE line")
+	r.stepTo(r.clk.Now().Add(tickEvery))
+	rates := rateLinesOf()
 	if want := []string{"RATE samples_per_second=24000"}; !slices.Equal(rates, want) {
 		t.Fatalf("rate lines = %q, want %q: every sample counted, though the loop waited", rates, want)
 	}
