@@ -1,0 +1,450 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/sjawhar/ghost-wispr/internal/call"
+	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/session"
+)
+
+// TestThePisHelloCarriesItsCallTexts fails if the Pi's first message is not
+// its hello, with its build, its link versions, the texts of its call
+// settings, the jitter target and the gate's state; if it gives texts while
+// its settings withhold them (the bridge must then make no bot); or if it
+// pings before the bridge's hello names a version both accept.
+func TestThePisHelloCarriesItsCallTexts(t *testing.T) {
+	r := newLinkRig(t)
+	conn, _, err := r.dialRaw(linkCallAccount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &linkBridge{t: t, conn: conn}
+	t.Cleanup(func() { _ = conn.Close() })
+	kind, data, err := b.readRaw()
+	if err != nil || kind != websocket.TextMessage {
+		t.Fatalf("the Pi's first message: %d %q %v; want its hello as text", kind, data, err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	closings, _ := r.gate.voiceStamp()
+	want := map[string]any{
+		"type": "hello", "build": "release", "link_versions": []any{1.0}, "jitter_target_ms": 80.0,
+		"texts": map[string]any{
+			"bot_name": "Test bot (recording)", "consent": "The test bot records this meeting.",
+			"paused_open": "The test bot is paused.", "paused_closed": "The test bot is paused, the room closed.",
+			"starts_paused": "The room is paused.", "starts_closed": "The room is closed.",
+			"resume_hint": "Type resume to resume.", "office_only": "Only the room can open.",
+			"resumed": "The test bot records again.", "lost": "The test bot lost the room.",
+		},
+		"state": map[string]any{"state": "recording", "closings": float64(closings), "pause_source": "none", "hears_room": false},
+	}
+	if gotJSON, wantJSON := mustJSON(t, got), mustJSON(t, want); gotJSON != wantJSON {
+		t.Errorf("the Pi's hello =\n%s\nwant\n%s", gotJSON, wantJSON)
+	}
+	// No ping before the bridge's hello: with none within 750 ms, the link
+	// ends.
+	r.clock.Advance(time.Second)
+	if ce := b.closed(); ce == nil {
+		t.Error("the link with no bridge hello ended with no close")
+	}
+
+	withheld := config.Call{JitterTargetMS: 80} // Load withholds every text when one is missing
+	r2 := newLinkRigWith(t, linkRigOptions{call: &withheld})
+	conn2, _, err := r2.dialRaw(linkCallAccount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn2.Close() })
+	_, data, err = (&linkBridge{t: t, conn: conn2}).readRaw()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hello map[string]json.RawMessage
+	if err := json.Unmarshal(data, &hello); err != nil {
+		t.Fatal(err)
+	}
+	if string(hello["texts"]) != "null" {
+		t.Errorf("with the texts withheld, the hello's texts = %s, want null", hello["texts"])
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// TestMainWiresTheCallLink fails if the link main wires (wireCallLink) does
+// not serve /call with the settings' texts, does not give GET /api/status
+// its call with the release's build, or keeps the call pool's versions
+// anywhere but the data directory.
+func TestMainWiresTheCallLink(t *testing.T) {
+	dir := t.TempDir()
+	r := newLinkRigWith(t, linkRigOptions{dir: dir, wired: true})
+	b, hello := r.dial(linkCallAccount)
+	if hello.Build != call.BuildRelease || hello.Texts == nil || hello.Texts.BotName != "Test bot (recording)" {
+		t.Errorf("the wired link's hello = %+v, want the release's build and the settings' texts", hello)
+	}
+	b.hello([]int{1, 2}, "")
+	r.waitFor("the call pool's versions kept", func() bool {
+		data, err := os.ReadFile(filepath.Join(dir, "call-link-versions.json"))
+		return err == nil && string(data) == "[1,2]\n"
+	})
+	if got := r.statusCall(); got["build"] != call.BuildRelease {
+		t.Errorf("GET /api/status's call = %v, want build release", got)
+	}
+}
+
+// TestThePiPingsEvery250ms fails if the Pi's pings do not come every 250 ms
+// from the link-up, with one more seq each and the Pi's clock: the bridge's
+// pongs echo them, and keep the link up.
+func TestThePiPingsEvery250ms(t *testing.T) {
+	r := newLinkRig(t)
+	b := r.linkUp(linkCallAccount, []int{1}, "")
+	r.waitLink(call.LinkUp)
+	for k := 1; k <= 4; k++ {
+		r.clock.Advance(250 * time.Millisecond)
+		p := b.ping()
+		at := linkT0.Add(time.Duration(k) * 250 * time.Millisecond)
+		if p.Seq != uint64(k) || p.PiClockUS != at.UnixMicro() {
+			t.Fatalf("ping %d = seq %d at %v, want seq %d at %v", k, p.Seq, time.UnixMicro(p.PiClockUS).UTC(), k, at)
+		}
+		b.pong(p)
+		// A frame after the pong: once it reaches Frames, the Pi has read the
+		// pong before the clock moves on.
+		b.frame(call.StreamParticipant, 0, uint32(k), make([]int16, call.FrameSamples(call.StreamParticipant)))
+		select {
+		case <-r.link.Frames():
+		case <-time.After(testWait):
+			t.Fatal("control: the frame after the pong never reached Frames")
+		}
+	}
+	if got := r.link.State().Link; got != call.LinkUp {
+		t.Errorf("after 1 s of answered pings the link is %q, want up", got)
+	}
+}
+
+// TestALostLinkHoldsTheGate fails if a lost link in a call, after the chat
+// check or before it, leaves the capture gate open, or holds it any way
+// but the link's hold (a pause, or the light's); or if a lost link outside a
+// call touches the gate.
+func TestALostLinkHoldsTheGate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		botState string
+		pass     bool
+		want     string
+	}{
+		{"in a call after the chat check", "admitted", true, call.CallLive},
+		{"in a call before the chat check", "admitted", false, call.CallChecking},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newLinkRig(t)
+			b := r.linkUp(linkCallAccount, []int{1}, tc.botState)
+			if tc.pass {
+				b.send(chatCheck("passed", linkEventID))
+			}
+			r.waitState(tc.want)
+			if r.gate.isClosed() {
+				t.Fatal("control: the gate is closed before the loss")
+			}
+			b.drop()
+			r.waitHeld()
+			if r.gate.IsPaused() || r.gate.isLightHeld() {
+				t.Errorf("a lost link held the gate as a pause (%t) or for the light (%t)", r.gate.IsPaused(), r.gate.isLightHeld())
+			}
+			if got := r.gate.captureState(fakeMicState(false)); got != captureLinkLost {
+				t.Errorf("capture state with the link lost = %q, want %q", got, captureLinkLost)
+			}
+			if s := r.link.State(); s.Link != call.LinkDown || s.State != tc.want {
+				t.Errorf("the call after the loss = %+v, want the link down and the call still %s", s, tc.want)
+			}
+		})
+	}
+	t.Run("control: outside a call", func(t *testing.T) {
+		r := newLinkRig(t)
+		b := r.linkUp(linkCallAccount, []int{1}, "")
+		r.waitLink(call.LinkUp)
+		b.drop()
+		r.waitLink(call.LinkDown)
+		time.Sleep(50 * time.Millisecond) // a hold would follow the link's end at once
+		if r.gate.isClosed() || r.gate.isLinkHeld() {
+			t.Errorf("a lost link outside a call closed the gate (%t) or held it (%t)", r.gate.isClosed(), r.gate.isLinkHeld())
+		}
+	})
+}
+
+// TestInACallTheLinkIsDownAfter250ms fails if, in a call after the chat
+// check, the Pi counts the link down later than 250 ms after the bridge's
+// last message, or sooner; or if before the chat check it counts it down
+// sooner than 750 ms, when the call mix does not yet come every 20 ms.
+func TestInACallTheLinkIsDownAfter250ms(t *testing.T) {
+	t.Run("after the chat check: 250 ms", func(t *testing.T) {
+		r := newLinkRig(t)
+		b := r.liveCall()
+		inputs := r.speaker.made()
+		if len(inputs) != 1 {
+			t.Fatalf("call inputs at the chat check = %d, want 1", len(inputs))
+		}
+		r.clock.Advance(10 * time.Millisecond)
+		b.frame(call.StreamCallMix, 0, 1, mixPCM(0)) // the bridge's last message, at 10 ms
+		r.waitFor("the frame in the call input", func() bool { return len(inputs[0].frames()) == 1 })
+		r.clock.Advance(240 * time.Millisecond)
+		b.ping() // the Pi's wake at 250 ms has run: 240 ms of silence
+		if r.gate.isLinkHeld() || r.link.State().Link != call.LinkUp {
+			t.Fatalf("after 240 ms of silence in a call the link is %q and the gate held %t; want up and open", r.link.State().Link, r.gate.isLinkHeld())
+		}
+		r.clock.Advance(10 * time.Millisecond)
+		r.waitHeld()
+		r.waitLink(call.LinkDown)
+		if !inputs[0].isClosed() {
+			t.Error("the call input still plays after the link went down")
+		}
+	})
+	t.Run("before the chat check: 750 ms", func(t *testing.T) {
+		r := newLinkRig(t)
+		b := r.linkUp(linkCallAccount, []int{1}, "admitted")
+		r.waitState(call.CallChecking)
+		for k := 1; k <= 2; k++ {
+			r.clock.Advance(250 * time.Millisecond)
+			b.ping() // unanswered
+			if r.gate.isLinkHeld() || r.link.State().Link != call.LinkUp {
+				t.Fatalf("after %d ms of silence before the chat check the link is %q; want up", 250*k, r.link.State().Link)
+			}
+		}
+		r.clock.Advance(250 * time.Millisecond)
+		r.waitHeld()
+		r.waitLink(call.LinkDown)
+		if ce := b.closed(); ce == nil {
+			t.Error("the Pi ended the silent link with no close")
+		}
+	})
+}
+
+// TestTheHoldEndsOnlyAfterTheBridgesPauseState fails if the gate a lost link
+// held opens before the bridge's own hello, which gives its pause state:
+// at the new connection, or at the Pi's hello on it.
+func TestTheHoldEndsOnlyAfterTheBridgesPauseState(t *testing.T) {
+	r := newLinkRig(t)
+	b := r.liveCall()
+	b.drop()
+	r.waitHeld()
+	b2, _ := r.dial(linkCallAccount) // the Pi took the new connection and sent its hello
+	if !r.gate.isLinkHeld() || !r.gate.isClosed() || r.link.State().Link != call.LinkDown {
+		t.Fatalf("at the reconnect, before the bridge's hello: the gate held %t, closed %t, link %q; want held, closed and down",
+			r.gate.isLinkHeld(), r.gate.isClosed(), r.link.State().Link)
+	}
+	b2.hello([]int{1}, "in_call")
+	r.waitFor("the hold released at the bridge's hello", func() bool { return !r.gate.isLinkHeld() })
+	waitOpen(t, r.gate)
+	if s := r.link.State(); s.Link != call.LinkUp || s.State != call.CallLive {
+		t.Errorf("after the bridge's hello the call is %+v, want the link up and live", s)
+	}
+	r.waitFor("a new call input for the live call", func() bool { return len(r.speaker.made()) == 2 })
+}
+
+// TestAPongWithItsPauseStateEndsTheHold fails if, once the Pi counted a
+// silent link down in a call, a message without the bridge's pause state (a
+// frame) releases the hold, or the next pong does not.
+func TestAPongWithItsPauseStateEndsTheHold(t *testing.T) {
+	r := newLinkRig(t)
+	b := r.liveCall()
+	r.clock.Advance(250 * time.Millisecond)
+	p := b.ping() // the silence check ran before the ping
+	r.waitHeld()
+	b.frame(call.StreamCallMix, 0, 9, mixPCM(9))
+	b.frame(call.StreamParticipant, 1, 1, make([]int16, call.FrameSamples(call.StreamParticipant)))
+	select {
+	case <-r.link.Frames(): // both frames were read, in order
+	case <-time.After(testWait):
+		t.Fatal("control: the participant's frame never reached Frames")
+	}
+	if !r.gate.isLinkHeld() || r.link.State().Link != call.LinkDown {
+		t.Fatalf("a frame ended the hold: held %t, link %q", r.gate.isLinkHeld(), r.link.State().Link)
+	}
+	if inputs := r.speaker.made(); len(inputs) != 1 || len(inputs[0].frames()) != 0 {
+		t.Fatalf("the frame that came while the link was down reached a call input: %d inputs", len(inputs))
+	}
+	b.pong(p)
+	r.waitFor("the hold released at the pong", func() bool { return !r.gate.isLinkHeld() })
+	waitOpen(t, r.gate)
+	r.waitLink(call.LinkUp)
+	r.waitFor("a new call input for the live call", func() bool { return len(r.speaker.made()) == 2 })
+	b.frame(call.StreamCallMix, 0, 10, mixPCM(10))
+	in := r.speaker.made()[1]
+	r.waitFor("the frame after the pong in the new call input", func() bool { return len(in.frames()) == 1 })
+}
+
+// TestACallWhoseBridgeNeverComesBackEndsAfterItsLeave fails if a call whose
+// link stays down past the bridge's 2-minute leave keeps call.state live, or
+// the gate held, which would hold a nightly update and the office's
+// recording for ever; or if it ends the call before the bridge has left, or
+// one whose link came back.
+func TestACallWhoseBridgeNeverComesBackEndsAfterItsLeave(t *testing.T) {
+	t.Run("the bridge never comes back", func(t *testing.T) {
+		r := newLinkRig(t)
+		b := r.liveCall()
+		b.drop()
+		r.waitHeld()
+		r.clock.Advance(2 * time.Minute) // the bridge posts the lost notice and leaves now
+		time.Sleep(50 * time.Millisecond)
+		if s := r.link.State(); s.State != call.CallLive || !r.gate.isLinkHeld() {
+			t.Fatalf("at the bridge's leave the call is %+v and the gate held %t; want it live and held until the leave is done", s, r.gate.isLinkHeld())
+		}
+		r.clock.Advance(callLostAfter - 2*time.Minute)
+		r.waitState(call.CallNone)
+		if s := r.link.State(); s.Event != "" || s.Link != call.LinkDown {
+			t.Errorf("the ended call = %+v, want no event and the link down", s)
+		}
+		r.waitFor("the hold released", func() bool { return !r.gate.isLinkHeld() })
+		waitOpen(t, r.gate)
+	})
+	t.Run("control: a bridge back before its leave", func(t *testing.T) {
+		r := newLinkRig(t)
+		b := r.liveCall()
+		b.drop()
+		r.waitHeld()
+		r.clock.Advance(119 * time.Second)
+		b2 := r.linkUp(linkCallAccount, []int{1}, "in_call")
+		r.waitLink(call.LinkUp)
+		r.waitFor("a new call input for the live call", func() bool { return len(r.speaker.made()) == 2 })
+		in := r.speaker.made()[1]
+		// Past the loss's end, the call mix keeps the link up: each frame
+		// is read before the clock moves on.
+		for seq := uint32(1); r.clock.Now().Before(linkT0.Add(callLostAfter + time.Second)); seq++ {
+			r.clock.Advance(200 * time.Millisecond)
+			b2.frame(call.StreamCallMix, 0, seq, mixPCM(0))
+			r.waitFor("the frame in the call input", func() bool { return len(in.frames()) == int(seq) })
+		}
+		time.Sleep(50 * time.Millisecond)
+		if s := r.link.State(); s.State != call.CallLive || s.Link != call.LinkUp || r.gate.isLinkHeld() {
+			t.Errorf("a call whose bridge came back = %+v, held %t; want it live with the link up", s, r.gate.isLinkHeld())
+		}
+	})
+}
+
+// TestACallMixFrameOnTheLinkReachesTheCallInput fails if a frame of the call
+// mix that comes after the chat check does not reach the speaker's call
+// input as it came, if one before the chat check or after the call's end
+// does, or if the call input is not made at the jitter target of the Pi's
+// settings, or is left open after the call.
+func TestACallMixFrameOnTheLinkReachesTheCallInput(t *testing.T) {
+	r := newLinkRig(t)
+	b := r.linkUp(linkCallAccount, []int{1}, "admitted")
+	r.waitState(call.CallChecking)
+	b.frame(call.StreamCallMix, 0, 5, mixPCM(5)) // before the chat check
+	b.send(chatCheck("passed", linkEventID))
+	r.waitState(call.CallLive)
+	r.waitFor("the live call's call input", func() bool { return len(r.speaker.made()) >= 1 })
+	inputs := r.speaker.made()
+	if len(inputs) != 1 {
+		t.Fatalf("call inputs once live = %d, want 1", len(inputs))
+	}
+	if got := inputs[0].cfg.TargetDepth; got != 80*time.Millisecond {
+		t.Errorf("the call input's target depth = %v, want call.jitter_target_ms's 80 ms", got)
+	}
+	if n := len(inputs[0].frames()); n != 0 {
+		t.Fatalf("frames in the call input from before the chat check = %d, want 0", n)
+	}
+	b.frame(call.StreamCallMix, 0, 6, mixPCM(6))
+	r.waitFor("the frame after the chat check", func() bool { return len(inputs[0].frames()) == 1 })
+	if f := inputs[0].frames()[0]; f.Seq != 6 || !slices.Equal(f.PCM, mixPCM(6)) {
+		t.Errorf("the call input got seq %d, want the frame as sent, seq 6", f.Seq)
+	}
+	b.send(callControl("left"))
+	r.waitState(call.CallNone)
+	r.waitFor("the call input closed at the call's end", inputs[0].isClosed)
+	b.frame(call.StreamCallMix, 0, 7, mixPCM(7))
+	b.send(callControl("joining")) // read after the frame
+	r.waitState(call.CallChecking)
+	if n := len(inputs[0].frames()); n != 1 || len(r.speaker.made()) != 1 {
+		t.Errorf("after the call's end: %d frames, %d call inputs; want the one frame and no new input", n, len(r.speaker.made()))
+	}
+}
+
+// TestAParticipantFrameReachesFrames fails if a participant's frame (stream
+// 2) does not reach CallLink's Frames as it came, or if a frame of the call
+// mix does.
+func TestAParticipantFrameReachesFrames(t *testing.T) {
+	r := newLinkRig(t)
+	b := r.liveCall()
+	b.frame(call.StreamCallMix, 0, 1, mixPCM(1))
+	pcm := make([]int16, call.FrameSamples(call.StreamParticipant))
+	pcm[7] = 77
+	b.frame(call.StreamParticipant, 3, 42, pcm)
+	select {
+	case f := <-r.link.Frames():
+		if f.Stream != call.StreamParticipant || f.Index != 3 || f.Seq != 42 || !slices.Equal(f.PCM, pcm) {
+			t.Errorf("Frames gave stream %d index %d seq %d, want the participant's frame: stream 2, index 3, seq 42", f.Stream, f.Index, f.Seq)
+		}
+	case <-time.After(testWait):
+		t.Fatal("the participant's frame never reached Frames")
+	}
+}
+
+// TestCallLinkSendNeedsAnOpenLink fails if CallLink's Send queues a message
+// while no link is up, or does not put one on an open link.
+func TestCallLinkSendNeedsAnOpenLink(t *testing.T) {
+	r := newLinkRig(t)
+	state := call.Control{Type: call.TypeState, State: &call.State{State: "listening", PauseSource: "office_control"}}
+	if err := r.link.Send(state); err == nil {
+		t.Fatal("Send with no link returned no error")
+	}
+	b := r.linkUp(linkCallAccount, []int{1}, "")
+	r.waitLink(call.LinkUp)
+	if err := r.link.Send(state); err != nil {
+		t.Fatal(err)
+	}
+	if m := b.read(); m.Control == nil || m.Control.Type != call.TypeState || m.Control.State.State != "listening" {
+		t.Fatalf("the bridge read %+v, want the state sent", m)
+	}
+	b.drop()
+	r.waitLink(call.LinkDown)
+	r.waitFor("Send to fail once the link ended", func() bool { return r.link.Send(state) != nil })
+}
+
+// TestCallSocketDoesNotHoldTheStop fails if the store's stop waits for an
+// open /call socket, as it waits for each request it admitted; or if the
+// socket outlives the app's stop.
+func TestCallSocketDoesNotHoldTheStop(t *testing.T) {
+	db := openResumeStore(t, filepath.Join(t.TempDir(), "call.db"))
+	manager := session.NewManager(db, nil, nil, nil, session.NewDetector(time.Hour), 0)
+	r := newLinkRigWith(t, linkRigOptions{hooks: func(h *server.ControlHooks) { h.AdmitRequest = admitRequestsThrough(manager) }})
+	b := r.linkUp(linkCallAccount, []int{1}, "")
+	r.waitLink(call.LinkUp)
+	ctx, cancel := context.WithTimeout(context.Background(), testWait)
+	defer cancel()
+	stopped := goDone(func() { recoverAtStart(db).stop(ctx, manager, lifecyclePublishWait) })
+	if !returnedWithin(stopped, 2*time.Second) {
+		t.Fatal("the store's stop waited for the open /call socket")
+	}
+	resp, err := r.server.Client().Get(r.server.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 503 {
+		t.Fatalf("control: after the store's stop, GET /api/status answered %d, want 503: the stop does not admit requests", resp.StatusCode)
+	}
+	r.clock.Advance(250 * time.Millisecond)
+	b.pong(b.ping()) // the socket is still open after the store's stop
+	r.stopApp()
+	if ce := b.closed(); ce == nil || ce.Code != websocket.CloseGoingAway {
+		t.Errorf("at the app's stop the link ended with %v, want a close going away", ce)
+	}
+}

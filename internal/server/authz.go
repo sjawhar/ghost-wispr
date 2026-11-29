@@ -223,6 +223,7 @@ type Authorizer struct {
 	pi        routeSet
 	member    routeSet
 	accounts  map[string]routeSet
+	preferred map[string]bool // the accounts with the call preference
 	domains   map[string]bool
 	validator TokenValidator
 	log       *slog.Logger
@@ -248,6 +249,7 @@ func NewAuthorizer(cfg config.Auth, audience string, v TokenValidator, log *slog
 		table:     len(cfg.Rows) > 0,
 		audience:  audience,
 		accounts:  map[string]routeSet{},
+		preferred: map[string]bool{},
 		domains:   map[string]bool{},
 		validator: v,
 		log:       logging.WithModule(log, "server"),
@@ -263,6 +265,9 @@ func NewAuthorizer(cfg config.Auth, audience string, v TokenValidator, log *slog
 		case config.PrincipalAccount:
 			if row.Email != "" {
 				a.accounts[row.Email] |= routes
+				if row.CallPreference {
+					a.preferred[row.Email] = true
+				}
 			}
 		}
 	}
@@ -271,6 +276,10 @@ func NewAuthorizer(cfg config.Auth, audience string, v TokenValidator, log *slog
 	}
 	return a
 }
+
+// callPreferred reports whether the table gives account the call
+// preference: its bridge takes /call from a holder without it.
+func (a *Authorizer) callPreferred(account string) bool { return a.preferred[account] }
 
 // Wrap serves each request next serves once the table admits it, with its
 // principal on its context (PrincipalFrom), and answers 401 or 403 to one it

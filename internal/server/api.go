@@ -1385,7 +1385,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			}
 		}
 		keptByHand := append([]string{}, kept.ByHand...)
-		writeJSON(w, http.StatusOK, map[string]any{
+		status := map[string]any{
 			"paused":                    paused,
 			"capturing":                 capturing,
 			"capture_state":             captureState,
@@ -1399,7 +1399,14 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			"unit_only_sessions":        unitOnly,
 			"active_session_id":         activeSessionID,
 			"active_session_started_at": activeSessionStartedAt,
-		})
+		}
+		// The call's state, link and both sides' link versions: the Pi's
+		// update waits while a call runs, and holds a release the call
+		// pool's bridge shares no link version with.
+		if controls.CallStatus != nil {
+			status["call"] = controls.CallStatus()
+		}
+		writeJSON(w, http.StatusOK, status)
 	})
 
 	mux.HandleFunc("GET /api/presets", func(w http.ResponseWriter, r *http.Request) {

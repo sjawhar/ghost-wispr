@@ -1,0 +1,396 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/call"
+	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/server"
+)
+
+const (
+	// linkSilence is how long the link may go with no message from the
+	// bridge before the Pi ends it (spec, "Keepalive and a lost link"): the
+	// bridge answers each ping, every 250 ms. A write that cannot finish in
+	// that time ends the link too: the bridge has read nothing for as long.
+	linkSilence = 750 * time.Millisecond
+	// liveLinkSilence is the same bound in a call after the chat check,
+	// when the call mix comes every 20 ms: the Pi then counts the link down,
+	// and holds the gate, after 250 ms. It keeps the connection until
+	// linkSilence, so the bridge's next pong can end the hold.
+	liveLinkSilence = 250 * time.Millisecond
+	// pingEvery is the Pi's keepalive (C2).
+	pingEvery = 250 * time.Millisecond
+	// linkQueueFrames is how many of the Pi's frames may wait to be written:
+	// 300 ms of its 24 kHz streams, the most the bridge's jitter buffer holds
+	// before it drops the oldest. Older audio would only be dropped there.
+	linkQueueFrames = 15
+	// linkControlQueue is the room for the bridge's control messages before
+	// the link's loop takes them; the bridge sends few.
+	linkControlQueue = 16
+	// linkFramesQueue is the room for participants' frames before Frames'
+	// reader takes them: a second of one participant. A frame that finds
+	// no room is dropped and counted.
+	linkFramesQueue = 50
+	// The close for a bridge that shares no link version with the Pi (C2).
+	linkVersionClose  = 4001
+	linkVersionReason = "link_version"
+)
+
+// errLinkDown is the error of CallLink's Send while no link is up.
+var errLinkDown = errors.New("the call link is down")
+
+// CallLink is the Pi's call link, for the slices that use the call: its
+// state for /api/status, the participants' frames, and the Pi's control
+// messages to the bridge.
+type CallLink interface {
+	State() call.Status
+	Frames() <-chan call.Frame // each participant's frame (stream 2) the bridge sends
+	Send(c call.Control) error // errLinkDown while no link is up
+}
+
+var _ CallLink = (*piLink)(nil)
+
+// callLinkConfig is what the call link is built from.
+type callLinkConfig struct {
+	Build     string      // the hello's build: call.BuildRelease, or the callfault build's
+	Call      config.Call // the texts and the jitter target the hello carries
+	DataDir   string      // where callLinkVersionsFile is kept
+	Clock     linkClock
+	Gate      linkHold
+	GateState func() call.State // the gate's state, for the hello
+	Speaker   callSpeaker       // nil on a unit with no speaker
+	Log       *slog.Logger
+}
+
+// piLink is the Pi's side of the call link (C2), behind /call: it serves
+// one bridge's connection at a time (server.ControlHooks.ServeCall). It
+// sends its hello first, takes the bridge's, and with a link version both
+// accept it pings every 250 ms, plays the call mix (stream 1) on the
+// speaker's call input while the call is live, and gives the participants'
+// frames (stream 2) to Frames. The call's state is callState's.
+type piLink struct {
+	appCtx context.Context
+	cfg    callLinkConfig
+	state  *callState
+	clock  linkClock
+	log    *slog.Logger
+	frames chan call.Frame
+
+	mu    sync.Mutex
+	queue *call.SendQueue // the up link's; nil while none is up
+}
+
+// newPiLink is the call link of cfg. Its links end when appCtx does: the
+// app's stop ends the socket, which the HTTP server's shutdown does not.
+func newPiLink(appCtx context.Context, cfg *callLinkConfig) *piLink {
+	c := *cfg
+	if c.Clock == nil {
+		c.Clock = realClock{}
+	}
+	if c.Log == nil {
+		c.Log = slog.Default()
+	}
+	return &piLink{
+		appCtx: appCtx, cfg: c, state: newCallState(appCtx, &c), clock: c.Clock, log: c.Log,
+		frames: make(chan call.Frame, linkFramesQueue),
+	}
+}
+
+// State is the call's state for GET /api/status.
+func (l *piLink) State() call.Status { return l.state.status() }
+
+// Frames gives each participant's frame the bridge sends.
+func (l *piLink) Frames() <-chan call.Frame { return l.frames }
+
+// Send queues a control message on the up link, and fails while none is up.
+//
+//nolint:gocritic // hugeParam: CallLink passes the control by value, as call.PiLink does
+func (l *piLink) Send(c call.Control) error {
+	l.mu.Lock()
+	q := l.queue
+	l.mu.Unlock()
+	if q == nil {
+		return errLinkDown
+	}
+	return q.Send(&c)
+}
+
+// wireCallLink serves /call with the Pi's call link and gives GET
+// /api/status its call: the release's build, the hello's texts and jitter
+// target from settings, the gate's hold and state from capture, the call
+// mix on output's call input (nowhere on a unit with no speaker), and the
+// call pool's link versions kept in dataDir.
+func wireCallLink(appCtx context.Context, hooks *server.ControlHooks, capture *captureGate, output *audio.Output, settings *config.Call, dataDir string, log *slog.Logger) *piLink {
+	cfg := callLinkConfig{
+		Build: call.BuildRelease, Call: *settings, DataDir: dataDir, Gate: capture,
+		GateState: func() call.State { return gateCallState(capture) }, Log: log,
+	}
+	if output != nil {
+		cfg.Speaker = func(c audio.CallInputConfig) callInputSink { return output.CallInput(c) }
+	}
+	link := newPiLink(appCtx, &cfg)
+	hooks.ServeCall, hooks.CallStatus = link.Serve, link.State
+	return link
+}
+
+// hello is the Pi's first message on each connection: its build, its link
+// versions, the call's texts (none when the settings withhold them, so the
+// bridge makes no bot), the jitter target, and the gate's state.
+func (l *piLink) hello() *call.Hello {
+	st := l.cfg.GateState()
+	return &call.Hello{
+		Build: l.cfg.Build, LinkVersions: call.Accepted, Texts: callTexts(&l.cfg.Call),
+		JitterTargetMS: jitterTargetMS(l.cfg.Call.JitterTargetMS), State: &st,
+	}
+}
+
+// callTexts are the hello's texts of c, or nil when c withholds them.
+func callTexts(c *config.Call) *call.Texts {
+	if !c.HasTexts() {
+		return nil
+	}
+	n := &c.Notices
+	return &call.Texts{
+		BotName: c.BotName, Consent: n.Consent, PausedOpen: n.PausedOpen, PausedClosed: n.PausedClosed,
+		StartsPaused: n.StartsPaused, StartsClosed: n.StartsClosed, ResumeHint: n.ResumeHint,
+		OfficeOnly: n.OfficeOnly, Resumed: n.Resumed, Lost: n.Lost,
+	}
+}
+
+// linkConn is one connection of the link.
+type linkConn struct {
+	conn    *websocket.Conn
+	bridge  server.CallBridge
+	heard   atomic.Int64 // when the bridge's last message came, Unix nanoseconds on the link's clock
+	dropped int          // messages the reader could not take; read once it has ended
+}
+
+// heardControl is a control message of the bridge, and when it came.
+type heardControl struct {
+	c  call.Control
+	at time.Time
+}
+
+// Serve serves bridge's connection until ctx or the app's context ends, the
+// bridge shares no link version, or the link is lost; then it closes conn.
+func (l *piLink) Serve(ctx context.Context, conn *websocket.Conn, bridge server.CallBridge) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(l.appCtx, cancel)()
+
+	lc := &linkConn{conn: conn, bridge: bridge}
+	lc.heard.Store(l.clock.Now().UnixNano())
+	q := call.NewSendQueue(linkQueueFrames)
+	wrote := make(chan struct{})       // the writer ended
+	writeFailed := make(chan struct{}) // it ended on a failed write, before ctx
+	go func() {
+		defer close(wrote)
+		_ = q.Serve(ctx, linkWriter{conn})
+		if ctx.Err() == nil {
+			close(writeFailed)
+		}
+		cancel()
+	}()
+	controls := make(chan heardControl, linkControlQueue)
+	readDone := make(chan struct{})
+	var readErr error
+	go func() {
+		defer close(readDone)
+		readErr = l.read(ctx, lc, controls)
+	}()
+
+	_ = q.Send(&call.Control{Type: call.TypeHello, Hello: l.hello()})
+	code, text, why := l.run(ctx, lc, q, controls, readDone, writeFailed)
+
+	l.mu.Lock()
+	if l.queue == q {
+		l.queue = nil
+	}
+	l.mu.Unlock()
+	cancel()
+	<-wrote
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, text), time.Now().Add(time.Second))
+	_ = conn.Close()
+	<-readDone
+	if errors.Is(readErr, context.Canceled) {
+		readErr = nil
+	}
+	l.log.Info(fmt.Sprintf("CALL-LINK ended bridge=%s reason=%s dropped=%d", bridge.Account, why, lc.dropped), "error", readErr)
+	l.state.lost(why)
+}
+
+// run takes the bridge's hello, then keeps the link until it ends, and gives
+// the close to send and why the link ended.
+func (l *piLink) run(ctx context.Context, lc *linkConn, q *call.SendQueue, controls <-chan heardControl, readDone, writeFailed <-chan struct{}) (code int, text, why string) {
+	helloBy := l.clock.Now().Add(linkSilence)
+	var hello heardControl
+	for hello.c.Hello == nil {
+		select {
+		case hc := <-controls:
+			if hc.c.Type != call.TypeHello {
+				return websocket.CloseProtocolError, "", "no_hello_first"
+			}
+			hello = hc
+		case <-readDone:
+			return websocket.CloseGoingAway, "", "ended"
+		case <-writeFailed:
+			return websocket.CloseGoingAway, "", "write_failed"
+		case <-ctx.Done():
+			return websocket.CloseGoingAway, "", "stopped"
+		case <-l.clock.At(helloBy):
+			if !l.clock.Now().Before(helloBy) {
+				return websocket.CloseGoingAway, "", "no_hello"
+			}
+		}
+	}
+	// The link's queue takes CallLink's messages from the moment the link
+	// counts up, and never on a link that shares no version.
+	if _, common := call.Choose(call.Accepted, hello.c.Hello.LinkVersions); common {
+		l.mu.Lock()
+		l.queue = q
+		l.mu.Unlock()
+	}
+	if !l.state.helloFrom(lc.bridge, hello.c.Hello) {
+		return linkVersionClose, linkVersionReason, "version_mismatch"
+	}
+
+	// Each bound is a time, not a wait: a turn of the loop that runs late
+	// acts at once on a bound that has passed.
+	nextPing := hello.at.Add(pingEvery)
+	var seq uint64
+	down := false // counted down in a call, the connection kept for a pong
+	for {
+		now := l.clock.Now()
+		heard := time.Unix(0, lc.heard.Load())
+		silence := now.Sub(heard)
+		if silence >= linkSilence {
+			return websocket.CloseGoingAway, "", "silent"
+		}
+		if !down && silence >= liveLinkSilence && l.state.live() {
+			down = true
+			l.state.lost("silent_in_call")
+		}
+		if !now.Before(nextPing) {
+			seq++
+			_ = q.Send(&call.Control{Type: call.TypePing, Ping: &call.Ping{Seq: seq, PiClockUS: now.UnixMicro()}})
+			nextPing = nextPing.Add(pingEvery)
+			if !nextPing.After(now) {
+				nextPing = now.Add(pingEvery)
+			}
+		}
+		next := earlier(nextPing, heard.Add(linkSilence))
+		if !down && l.state.live() {
+			next = earlier(next, heard.Add(liveLinkSilence))
+		}
+		select {
+		case hc := <-controls:
+			switch hc.c.Type {
+			case call.TypePong:
+				if down {
+					down = false
+					l.state.linkBack(lc.bridge)
+				}
+			case call.TypeHello: // a second hello on one connection is dropped
+				lc.dropped++
+			default:
+				l.state.apply(&hc.c)
+			}
+		case <-readDone:
+			return websocket.CloseGoingAway, "", "ended"
+		case <-writeFailed:
+			return websocket.CloseGoingAway, "", "write_failed"
+		case <-ctx.Done():
+			return websocket.CloseGoingAway, "", "stopped"
+		case <-l.clock.At(next):
+		}
+	}
+}
+
+// earlier is the earlier of two times.
+func earlier(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
+// read takes the bridge's messages until the connection fails or ctx ends.
+// Each message, readable or not, counts as heard. The call mix goes to the
+// call input here, so it never waits on the loop; a participant's frame goes
+// to Frames, and each control message to the loop.
+func (l *piLink) read(ctx context.Context, lc *linkConn, controls chan<- heardControl) error {
+	var buf bytes.Buffer
+	var f call.Frame // reused: the call input copies what it takes
+	for {
+		kind, r, err := lc.conn.NextReader()
+		if err != nil {
+			return err
+		}
+		buf.Reset()
+		if _, err := buf.ReadFrom(r); err != nil {
+			return err
+		}
+		at := l.clock.Now()
+		lc.heard.Store(at.UnixNano())
+		if kind == websocket.BinaryMessage {
+			if !l.frame(buf.Bytes(), &f) {
+				lc.dropped++
+			}
+			continue
+		}
+		c, err := call.ParseControl(buf.Bytes())
+		if err != nil {
+			lc.dropped++
+			continue
+		}
+		select {
+		case controls <- heardControl{c: c, at: at}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// frame takes one of the bridge's frames, and reports false for one it
+// drops: unreadable, of a stream the bridge does not send, or a
+// participant's that finds Frames full.
+func (l *piLink) frame(b []byte, f *call.Frame) bool {
+	if call.ParseFrame(b, f) != nil {
+		return false
+	}
+	switch f.Stream {
+	case call.StreamCallMix:
+		l.state.callMix(f.Seq, f.PCM)
+		return true
+	case call.StreamParticipant:
+		out := *f
+		out.PCM = slices.Clone(f.PCM)
+		select {
+		case l.frames <- out:
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// linkWriter writes one message of the link's queue within linkSilence.
+type linkWriter struct{ conn *websocket.Conn }
+
+func (w linkWriter) WriteMessage(kind int, b []byte) error {
+	_ = w.conn.SetWriteDeadline(time.Now().Add(linkSilence))
+	return w.conn.WriteMessage(kind, b)
+}

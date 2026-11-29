@@ -12,6 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gorilla/websocket"
+
+	"github.com/sjawhar/ghost-wispr/internal/call"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/embedding"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
@@ -216,6 +219,13 @@ type ControlHooks struct {
 	// the config store's auth and public_url (no store: no table), with
 	// Google's key lists; main sets it to run the authorizer's hourly count.
 	Authorizer *Authorizer
+	// ServeCall serves the call bridge's link on conn, an upgraded /call
+	// socket of bridge, until ctx ends or the link ends, and closes conn
+	// before it returns. /call serves one bridge at a time, so it runs once
+	// at a time. nil answers /call with 503.
+	ServeCall func(ctx context.Context, conn *websocket.Conn, bridge CallBridge)
+	// CallStatus is GET /api/status's call object; nil leaves it out.
+	CallStatus func() call.Status
 	// RouteHandler, when set, is given each route as it registers, with its
 	// handler, and its result serves the route: a test lists the routes the
 	// server registers, and which of them it reached. nil serves each route
@@ -293,8 +303,21 @@ func HandlerWithLogger(staticFS fs.FS, hub *Hub, store SessionStore, controls *C
 	if len(cfgStore) > 0 {
 		cs = cfgStore[0]
 	}
+	// The authorization wraps the whole mux below; /call reads the call
+	// preference from its table.
+	authz := controlsAuthorizer(controls)
+	if authz == nil {
+		var auth config.Auth
+		var audience string
+		if cs != nil {
+			cfg := cs.Get()
+			auth, audience = cfg.Auth, cfg.PublicURL
+		}
+		authz = NewAuthorizer(auth, audience, GoogleTokenValidator(), moduleLogger, time.Now)
+	}
 	origins := originPolicy{cfg: cs, logger: moduleLogger}
 	registerWSRoute(routes, hub, moduleLogger)
+	registerCallRoute(routes, controls, authz, moduleLogger)
 	registerAPIRoutes(routes, store, controls, healthChecker, cs, embeddingClient)
 	registerSessionDeleteRoute(routes, store, controls, hub, configuredAudioDir(cs))
 	registerVoiceTasksRoute(routes, store)
@@ -306,16 +329,6 @@ func HandlerWithLogger(staticFS fs.FS, hub *Hub, store SessionStore, controls *C
 	// The authorization sits inside the origin check and Basic auth, and
 	// outside the stop's wait, so a refused request is never work the stop
 	// waits for. It wraps the whole mux, so no route is outside it.
-	authz := controlsAuthorizer(controls)
-	if authz == nil {
-		var auth config.Auth
-		var audience string
-		if cs != nil {
-			cfg := cs.Get()
-			auth, audience = cfg.Auth, cfg.PublicURL
-		}
-		authz = NewAuthorizer(auth, audience, GoogleTokenValidator(), moduleLogger, time.Now)
-	}
 	withAuth := BasicAuthMiddleware(authToken)(authz.Wrap(mux, admitRequests(controls, mux)))
 	withRequestID := logging.RequestIDMiddleware(moduleLogger, nil)(noStoreAPI(origins.guard(withAuth)))
 	return withRequestID, nil

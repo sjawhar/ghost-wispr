@@ -132,6 +132,9 @@ type routeRequest struct {
 	// stop's wait (session.Manager.Run) that the held dependency keeps
 	// running until the stop: it is sent on its own goroutine.
 	held bool
+	// bridge sends it as the call pool's bridge, from the call pools'
+	// subnet with its token: the table admits only that account to /call.
+	bridge bool
 }
 
 // TestNoRequestWritesTheStoreAfterTheStop drives every route the server
@@ -195,6 +198,9 @@ func TestNoRequestWritesTheStoreAfterTheStop(t *testing.T) {
 	drive := &driveSync{}
 	drive.Set(held)
 	hooks := &server.ControlHooks{}
+	// The Pi on the API and the call pools' accounts on /call, so the walk
+	// reaches /call too.
+	hooks.Authorizer = server.NewAuthorizer(linkTable(), linkAudience, linkTokens{}, discardLogger, time.Now)
 	recorder := newRouteRecorder()
 	hooks.RouteHandler = recorder.handler
 	// The preset routes main enables (review 6004998055 of #132): main's hooks
@@ -248,6 +254,7 @@ func TestNoRequestWritesTheStoreAfterTheStop(t *testing.T) {
 		"POST /api/restore/gdrive":                       {held: true},
 		"POST /api/sessions/batch-backfill":              {held: true},
 		"GET /api/batches/{name...}":                     {path: "/api/batches/batches/held", held: true},
+		"GET /call":                                      {bridge: true},
 	}
 	routes := recorder.routes()
 	for _, want := range []string{"DELETE /api/sessions/{id}", "POST /api/sessions/merge", "POST /api/sessions/{id}/retry-refinement"} {
@@ -259,12 +266,16 @@ func TestNoRequestWritesTheStoreAfterTheStop(t *testing.T) {
 		t.Fatalf("control: UNKNOWN: the server registered %d routes, want every one (about 50)", len(routes))
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
-	send := func(method, path, body string) (*http.Response, error) {
+	send := func(method, path, body string, bridge bool) (*http.Response, error) {
 		request, err := http.NewRequest(method, base+path, bytes.NewBufferString(body))
 		if err != nil {
 			return nil, err
 		}
 		request.Header.Set("Content-Type", "application/json")
+		if bridge {
+			request.Header.Set("X-Forwarded-For", linkBridgeAddr)
+			request.Header.Set("Authorization", "Bearer "+linkToken(linkCallAccount))
+		}
 		return client.Do(request)
 	}
 	var heldRequests sync.WaitGroup
@@ -293,7 +304,7 @@ func TestNoRequestWritesTheStoreAfterTheStop(t *testing.T) {
 			}()
 			continue
 		}
-		response, err := send(method, r.path, r.body)
+		response, err := send(method, r.path, r.body, r.bridge)
 		if err != nil {
 			t.Fatalf("%s %s: %v", method, r.path, err)
 		}
@@ -314,7 +325,7 @@ func TestNoRequestWritesTheStoreAfterTheStop(t *testing.T) {
 	stopServing(shutdownCtx, httpServer, 200*time.Millisecond)
 	recovery.stop(shutdownCtx, manager, lifecyclePublishWait)
 	guard.Close(t)
-	if response, err := send(http.MethodPost, "/api/sessions/start", "{}"); err == nil {
+	if response, err := send(http.MethodPost, "/api/sessions/start", "{}", false); err == nil {
 		_ = response.Body.Close()
 		t.Errorf("the server took a request after it stopped serving: %s", response.Status)
 	}

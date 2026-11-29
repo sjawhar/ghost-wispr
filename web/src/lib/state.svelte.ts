@@ -1,6 +1,7 @@
 import { fetchJoinedAgents, fetchVoiceTasks, requestErrorMessage } from './api'
 import { ComponentStatus as ComponentStatusValue, SummaryStatus } from './types'
 import type {
+  CallStatus,
   ComponentStatusEvent,
   JoinedAgent,
   LiveTranscriptEvent,
@@ -57,6 +58,8 @@ type AppState = {
   dates: string[]
   warnings: string[]
   notices: string[]
+  // GET /api/status's call; undefined from a unit with no call link.
+  call: CallStatus | undefined
   presets: PresetMap
   activeSessionId: string
   activeSessionStartedAt: number
@@ -80,6 +83,7 @@ export const appState = $state<AppState>({
   dates: [],
   warnings: [],
   notices: [],
+  call: undefined,
   presets: {},
   activeSessionId: '',
   activeSessionStartedAt: 0,
@@ -149,6 +153,10 @@ export function setWarnings(warnings: string[]): void {
 
 export function setNotices(notices: string[]): void {
   appState.notices = notices
+}
+
+export function setCall(call: CallStatus | undefined): void {
+  appState.call = call
 }
 
 export function setPresets(presets: PresetMap): void {
@@ -492,6 +500,7 @@ export function resetState(): void {
   appState.activeAudioSessionId = ''
   appState.warnings = []
   appState.notices = []
+  appState.call = undefined
   appState.presets = {}
   appState.interimText = ''
   appState.interimSpeaker = -1

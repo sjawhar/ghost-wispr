@@ -47,6 +47,7 @@ const (
 	captureMicUnavailable   = "mic_unavailable"               // gate open, microphone not capturing
 	captureNoAudio          = "no_audio"                      // gate open, microphone open, no audio reaches the recording
 	captureCapturing        = "capturing"                     // gate open, microphone capturing
+	captureLinkLost         = "link_lost"                     // switch on, gate held closed until the call's bridge links again
 )
 
 // micState is the microphone's state, one of three (INFRA-4592 R1):
@@ -165,6 +166,7 @@ type captureGate struct {
 	pendingPauses   int           // Pause calls that wait for control: a resume then counts the unit as paused
 	requestedPauses int           // pauses asked for (pauseRequested) that Pause has not taken yet
 	lightHeld       bool          // HoldForLight was called and ReleaseLightHold, or a resume that confirmed red, has not been since
+	linkHeld        bool          // HoldForLink was called and ReleaseLinkHold has not been since
 	resumedAt       time.Time     // when Resume last moved the switch on
 	starting        bool          // that Resume's start of the microphone has not finished (finishResume)
 	preparing       bool          // a start waits in beforeMicOpen (prepareMicOpen)
@@ -398,8 +400,9 @@ func (g *captureGate) HoldForLight() {
 }
 
 // ReleaseLightHold lets a gate HoldForLight closed open again, once its
-// closing has settled, if the switch is on. The gate opens only after
-// beforeGateOpen confirms the light red; if it cannot, the hold comes back.
+// closing has settled, if the switch is on and the call's link does not
+// hold it too. The gate opens only after beforeGateOpen confirms the light
+// red; if it cannot, the hold comes back.
 func (g *captureGate) ReleaseLightHold() {
 	g.control.Lock()
 	defer g.control.Unlock()
@@ -410,11 +413,7 @@ func (g *captureGate) ReleaseLightHold() {
 		return
 	}
 	g.lightHeld = false
-	if g.closed && !g.switchOff {
-		g.resumedAt = time.Now()
-		g.starting = true
-		g.startOpening(g.closings, g.settled, true)
-	}
+	g.openAfterHoldLocked()
 }
 
 // isLightHeld reports whether HoldForLight holds the gate.
@@ -422,6 +421,56 @@ func (g *captureGate) isLightHeld() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.lightHeld
+}
+
+// HoldForLink closes the gate, as HoldForLight does, because the call's link
+// to its bridge is lost in a call: until the bridge gives its pause state
+// again, a pause from the call's chat cannot reach the gate (spec,
+// "Keepalive and a lost link"). The switch stays as it is, and no pause is
+// saved; the closing counts as one for every writer of the gate.
+func (g *captureGate) HoldForLink() {
+	g.control.Lock()
+	defer g.control.Unlock()
+
+	g.mu.Lock()
+	g.linkHeld = true
+	g.mu.Unlock()
+	g.closeGate()
+}
+
+// ReleaseLinkHold lets a gate HoldForLink closed open again, as
+// ReleaseLightHold does: once its closing has settled, if the switch is on
+// and the light does not hold it, after beforeGateOpen confirms the light
+// red. A red check that fails then holds the gate for the light.
+func (g *captureGate) ReleaseLinkHold() {
+	g.control.Lock()
+	defer g.control.Unlock()
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.linkHeld {
+		return
+	}
+	g.linkHeld = false
+	g.openAfterHoldLocked()
+}
+
+// isLinkHeld reports whether HoldForLink holds the gate.
+func (g *captureGate) isLinkHeld() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.linkHeld
+}
+
+// openAfterHoldLocked opens a gate whose hold just ended, once its closing
+// has settled, if the switch is on and no other hold holds it. The caller
+// holds control and mu.
+func (g *captureGate) openAfterHoldLocked() {
+	if g.closed && !g.switchOff && !g.lightHeld && !g.linkHeld {
+		g.resumedAt = time.Now()
+		g.starting = true
+		g.startOpening(g.closings, g.settled, true)
+	}
 }
 
 // voiceStamp reports the gate's closings count and whether it is open, for a
@@ -631,10 +680,10 @@ func (g *captureGate) resumeWith(t resumeTicket, persist func() error) error {
 }
 
 // captureState reports what capture is doing: paused (closed) or listening,
-// light_unavailable, resuming or stalled while the gate is closed, resuming
-// until the resume's start has finished (MicHold), then capturing, no_audio
-// while no audio reaches the recording (the mic loop then holds the
-// microphone closed for a while), or mic_unavailable.
+// light_unavailable, link_lost, resuming or stalled while the gate is
+// closed, resuming until the resume's start has finished (MicHold), then
+// capturing, no_audio while no audio reaches the recording (the mic loop
+// then holds the microphone closed for a while), or mic_unavailable.
 func (g *captureGate) captureState(mic interface{ IsOpen() bool }) string {
 	hold := g.MicHold()
 	if hold == "" && g.IsPaused() {
@@ -659,12 +708,12 @@ func (g *captureGate) captureState(mic interface{ IsOpen() bool }) string {
 }
 
 // MicHold reports why capture is not up on purpose: paused, held for the
-// light, or stalled or resuming while the gate is closed; and resuming after
-// the gate opens, until the start that brings the microphone and Deepgram
-// back has finished (finishResume) or the stall limit has passed, and for as
-// long as any start of the microphone waits for the hardware
-// (prepareMicOpen), as when the Jabra's ring must be darkened after speech. It
-// is "" otherwise. Readiness checks read it.
+// light or for the call's lost link, or stalled or resuming while the gate
+// is closed; and resuming after the gate opens, until the start that brings
+// the microphone and Deepgram back has finished (finishResume) or the stall
+// limit has passed, and for as long as any start of the microphone waits for
+// the hardware (prepareMicOpen), as when the Jabra's ring must be darkened
+// after speech. It is "" otherwise. Readiness checks read it.
 func (g *captureGate) MicHold() string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -678,6 +727,8 @@ func (g *captureGate) MicHold() string {
 		return capturePaused
 	case g.lightHeld:
 		return captureLightUnavailable
+	case g.linkHeld:
+		return captureLinkLost
 	case time.Since(g.resumedAt) > g.stallAfter:
 		return captureStalled
 	default:
@@ -698,8 +749,9 @@ func (g *captureGate) startOpening(closing int, settled <-chan struct{}, forLigh
 }
 
 // openAfter opens the gate once closing number closing has settled, if the
-// switch is still on, the light does not hold it, and no later closing has
-// happened. forLight says ReleaseLightHold asked: a refusal from
+// switch is still on, neither the light nor the call's link holds it, and no
+// later closing has happened. forLight says a hold's release asked
+// (ReleaseLightHold, ReleaseLinkHold): a refusal from
 // beforeGateOpen then holds the gate for the light again, where a person's
 // resume is refused and the switch goes off. While no capture device is
 // present, it takes no light check, and so releases no hold (afterGateOpen).
@@ -776,7 +828,7 @@ func (g *captureGate) openAfter(ctx context.Context, closing int, settled <-chan
 	}
 
 	g.mu.Lock()
-	if g.stopBegunLocked(ctx) || !g.closed || g.switchOff || g.lightHeld || g.closings != closing {
+	if g.stopBegunLocked(ctx) || !g.closed || g.switchOff || g.lightHeld || g.linkHeld || g.closings != closing {
 		g.mu.Unlock()
 		abandon(checked)
 		return
@@ -826,12 +878,13 @@ func (g *captureGate) redCheckFailed() {
 }
 
 // canOpen reports whether openAfter for closing number closing may still open
-// the gate: the stop has not begun (Stop), it is closed, the switch is on, the
-// light does not hold it, and no later closing has happened.
+// the gate: the stop has not begun (Stop), it is closed, the switch is on,
+// neither the light nor the call's link holds it, and no later closing has
+// happened.
 func (g *captureGate) canOpen(closing int) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return !g.stopped && (g.stopCtx == nil || g.stopCtx.Err() == nil) && g.closed && !g.switchOff && !g.lightHeld && g.closings == closing
+	return !g.stopped && (g.stopCtx == nil || g.stopCtx.Err() == nil) && g.closed && !g.switchOff && !g.lightHeld && !g.linkHeld && g.closings == closing
 }
 
 func (g *captureGate) confirmMicStart() error {

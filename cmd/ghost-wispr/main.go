@@ -1005,6 +1005,9 @@ func main() {
 	// app's (logging.WithholdGoogleSDKLogging).
 	googleSDKLogging := logging.WithholdGoogleSDKLogging()
 	configPath := config.PathFromEnvironment()
+	if len(os.Args) > 1 && os.Args[1] == "link-versions" {
+		os.Exit(runLinkVersionsCommand(os.Args[1:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "google-id-token" {
 		cfg, _, err := config.Load(configPath)
 		if err != nil {
@@ -2061,6 +2064,9 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// settings page cannot change; its AUTH-COUNT line is written each hour
 	// while the app runs (README "API").
 	wireAuthorization(ctx, controlHooks, cfg.Auth, cfg.PublicURL, appLogger, time.Hour)
+	// The call bridge's link on /call, with the call's state on /api/status;
+	// its links end with the app's context (README "API").
+	wireCallLink(ctx, controlHooks, capture, output, &cfg.Call, filepath.Dir(dbPath), appLogger)
 	handler, err := server.HandlerWithLogger(assets, hub, store, controlHooks, authToken, healthChecker, appLogger, searchQueryClient(embeddingClient, cfg.Embedding.Model, warningRegistry), cfgStore)
 	if err != nil {
 		panic(fmt.Sprintf("build http handler failed: %v", err))
@@ -2610,11 +2616,16 @@ func holdMicWhilePaused(ctx context.Context, capture *captureGate, streamer micS
 func waitWhilePaused(ctx context.Context, capture *captureGate, logf func(string, ...any), hub *server.Hub) bool {
 	logf("microphone closed: capture paused")
 	if hub != nil {
-		if capture.isLightHeld() && !capture.IsPaused() {
-			hub.BroadcastComponentStatus("mic", captureLightUnavailable, "Microphone closed: the recording light is not confirmed red")
-		} else {
-			hub.BroadcastComponentStatus("mic", storage.ComponentStatusPaused, "Microphone closed while capture is paused")
+		status, message := storage.ComponentStatusPaused, "Microphone closed while capture is paused"
+		if !capture.IsPaused() {
+			switch {
+			case capture.isLightHeld():
+				status, message = captureLightUnavailable, "Microphone closed: the recording light is not confirmed red"
+			case capture.isLinkHeld():
+				status, message = captureLinkLost, "Microphone closed: the call's link to its bridge is lost"
+			}
 		}
+		hub.BroadcastComponentStatus("mic", status, message)
 	}
 	return capture.waitResumed(ctx)
 }
