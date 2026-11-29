@@ -189,7 +189,7 @@ type Auth struct {
 	// callfault build bars the call pool's account, whose call rows its
 	// table drops, so that account reaches a test build nowhere, as the
 	// release keeps it off every route but /call.
-	Barred []string `yaml:"-"`
+	Barred map[string]bool `yaml:"-"`
 }
 
 // AuthRow admits one principal to one set of routes.

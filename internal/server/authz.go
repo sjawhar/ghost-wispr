@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -283,7 +284,7 @@ func NewAuthorizer(cfg config.Auth, audience string, v TokenValidator, log *slog
 		table:     len(cfg.Rows) > 0,
 		audience:  audience,
 		accounts:  map[string]routeSet{},
-		barred:    map[string]bool{},
+		barred:    maps.Clone(cfg.Barred),
 		preferred: cfg.CallPreferred(),
 		domains:   map[string]bool{},
 		validator: v,
@@ -303,9 +304,6 @@ func NewAuthorizer(cfg config.Auth, audience string, v TokenValidator, log *slog
 				a.accounts[row.Email] |= routes
 			}
 		}
-	}
-	for _, account := range cfg.Barred {
-		a.barred[account] = true
 	}
 	for _, domain := range cfg.MemberDomains {
 		a.domains[domain] = true

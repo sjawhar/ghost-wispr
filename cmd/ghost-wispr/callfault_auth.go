@@ -2,7 +2,6 @@ package main
 
 import (
 	"maps"
-	"slices"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 )
@@ -38,6 +37,11 @@ func callfaultAuth(cfg config.Auth) config.Auth {
 		rows = append(rows, row)
 	}
 	cfg.Rows = rows
-	cfg.Barred = append(slices.Clone(cfg.Barred), slices.Sorted(maps.Keys(preferred))...)
+	barred := maps.Clone(cfg.Barred)
+	if barred == nil {
+		barred = map[string]bool{}
+	}
+	maps.Copy(barred, preferred)
+	cfg.Barred = barred
 	return cfg
 }

@@ -39,7 +39,7 @@ func TestAFaultBuildAdmitsTheTestPoolAlone(t *testing.T) {
 	want := faultTestTable()
 	want.Enforce = false
 	want.Rows = append(want.Rows[:3], want.Rows[4])
-	want.Barred = []string{linkCallAccount}
+	want.Barred = map[string]bool{linkCallAccount: true}
 	if !reflect.DeepEqual(fault, want) {
 		t.Errorf("callfaultAuth gave\n%+v\nwant every api row, the test pool's call row alone, and the call pool's account barred:\n%+v", fault, want)
 	}
