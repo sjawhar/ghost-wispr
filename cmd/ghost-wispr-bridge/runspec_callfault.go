@@ -20,7 +20,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
 )
 
-// The bridge's faults of slice 3 (plan C8).
+// The bridge's faults (plan C8): slice 3's, and slice 4's alert_lines_once.
 const (
 	faultFakePi                = "fake_pi"
 	faultProbeNetwork          = "probe_network"
@@ -28,11 +28,13 @@ const (
 	faultChatCheckAlwaysPasses = "chat_check_always_passes"
 	faultNoticeJoinOnly        = "notice_join_only"
 	faultLongLines             = "long_lines"
+	faultAlertLinesOnce        = "alert_lines_once"
 )
 
 var knownFaults = []string{
 	faultFakePi, faultProbeNetwork, faultExitBridge,
 	faultChatCheckAlwaysPasses, faultNoticeJoinOnly, faultLongLines,
+	faultAlertLinesOnce,
 }
 
 // runSpecLongest is the longest run: the end time is at most this long

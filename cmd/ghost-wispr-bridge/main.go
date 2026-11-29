@@ -146,6 +146,7 @@ func serveBridge(ctx context.Context, s *settings, log *slog.Logger) error {
 		Clock:    clk,
 		Log:      log,
 		Webhooks: webhooks,
+		Receiver: receiver,
 		Audio:    audio,
 		Sockets:  sock,
 	}

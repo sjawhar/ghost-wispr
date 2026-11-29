@@ -34,7 +34,8 @@ type audioSockets interface {
 	Connected() bool       // the taken bot's socket is open now
 }
 
-// bridgeDeps is what runBridge works with, so each test gives it fakes.
+// bridgeDeps is what runBridge works with, so each test gives it fakes, and
+// what the callfault build's faults change before it runs (applyFaults).
 type bridgeDeps struct {
 	API      attendeeAPI
 	Link     call.PiLink // nil: no link; the bridge then makes no bot and sends nothing. A linkRunner's dial loop runs beside runBridge's loop
@@ -43,6 +44,7 @@ type bridgeDeps struct {
 	Log      *slog.Logger
 	Faults   faultSet
 	Webhooks <-chan webhookEvent // Attendee's webhooks (webhook.go)
+	Receiver *webhookReceiver    // the receiver that takes them; runBridge reads only Webhooks, and the callfault build's alert_lines_once arms it
 	Audio    <-chan audioIn      // Attendee's audio (audiosocket.go), which the call mix takes; the loop never waits on it
 	Sockets  audioSockets        // required: the audio socket, or a test's fake of it
 }
