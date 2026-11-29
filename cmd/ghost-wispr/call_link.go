@@ -128,13 +128,13 @@ func (l *piLink) Send(c call.Control) error {
 }
 
 // wireCallLink serves /call with the Pi's call link and gives GET
-// /api/status its call: the release's build, the hello's texts and jitter
-// target from settings, the gate's hold and state from capture, the call
-// mix on output's call input (nowhere on a unit with no speaker), and the
-// call pool's link versions kept in dataDir.
+// /api/status its call: this build's name (piBuild), the hello's texts and
+// jitter target from settings, the gate's hold and state from capture, the
+// call mix on output's call input (nowhere on a unit with no speaker), and
+// the call pool's link versions kept in dataDir.
 func wireCallLink(appCtx context.Context, hooks *server.ControlHooks, capture *captureGate, output *audio.Output, settings *config.Call, dataDir string, log *slog.Logger) *piLink {
 	cfg := callLinkConfig{
-		Build: call.BuildRelease, Call: *settings, DataDir: dataDir, Gate: capture,
+		Build: piBuild, Call: *settings, DataDir: dataDir, Gate: capture,
 		GateState: func() call.State { return gateCallState(capture) }, Log: log,
 	}
 	if output != nil {

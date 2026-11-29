@@ -39,6 +39,10 @@ client ID and the service account's unique ID, the Dispatch and Envoy hub addres
 recordings that no deploy step may change. No file of the release holds a secret, and no release
 holds the local settings file ("Settings saved on the page").
 
+Each release also has `ghost-wispr-callfault-linux-arm64`, with its `.sha256`: the Pi's callfault
+build of the same commit. No update installs it; a member runs it for one live check ("Run the
+callfault build").
+
 ## Prerequisites
 
 A new Pi needs these before `provision.sh` runs. Each is in place for the office Pi.
@@ -663,6 +667,55 @@ or, for an account it impersonates, with `gcloud auth print-identity-token
 account carries `email` only with `--include-email`). It sends the token as
 `Authorization: Bearer <token>`. After at least 7 days in which the report names no caller that must
 keep access, a pull request sets `enforce: true`.
+
+## Run the callfault build
+
+The callfault build is the Pi's binary of a release's commit, built with the tag `callfault`. A
+member runs it on the Pi in place of the release, for a live check that links the call bridge's
+test pool to the Pi; no agent runs it against the office Pi. It differs from the release in three
+ways:
+
+- Its `/call` admits the test pool's account alone. Its table is the release's `auth` table without
+  the `call` row that holds `call_preference`, the call pool's row, so no real meeting's bridge
+  reaches a test build. Every `api` row stays.
+- Its first message on the link, and `call.build` in `/api/status`, name `callfault`. The call pool's
+  bridge makes no bot while the Pi names it, and the Pi's page says "A test build runs. Calls wait
+  for the release."
+- It takes `--fault NAME` for each fault the check needs, and refuses a name it does not know. It
+  knows `skew_no_drift`: the Pi plays the call 300 ppm slower than the bridge sends it, with the drift
+  control off, so the call's jitter buffer fills to its 300 ms bound within the hour. That is the
+  control of the live check of the drift control (`c-rate-drift`).
+
+Run it from a tailnet member device, in a Ghost Wispr checkout. With no `--fault`, the build runs with
+no fault.
+
+```bash
+deploy/pi/callfault-run.sh --fault skew_no_drift
+```
+
+Over SSH as `ghost-wispr`, the script reads the commit the Pi runs from `/api/version` on the Pi. It
+downloads that commit's release's `ghost-wispr-callfault-linux-arm64`, checks it against the
+release's `.sha256`, and copies it to `$XDG_RUNTIME_DIR/ghost-wispr-callfault/` on the Pi, which a
+reboot clears. Then it checks the copy, and that the binary takes each fault. Only then does it stop
+`ghost-wispr.service` and start the binary as the transient user unit `ghost-wispr-callfault`. That
+unit is the one Ghost Wispr process, with the release's config, data directory, environment and
+listener; nothing else on the Pi changes. It stops after 2 hours (`RuntimeMaxSec=2h`). Whatever ends
+it, its `ExecStopPost` turns the light off and starts `ghost-wispr.service` again. A start of
+`ghost-wispr.service`, such as the nightly update's, ends the unit first (`Conflicts=`).
+
+The script refuses, and changes nothing, when a fault run already runs, when no release names the
+Pi's commit or that release has no callfault build, when the binary or its copy does not match the
+release's `.sha256`, or when the binary refuses a fault. When the unit does not start, it starts
+`ghost-wispr.service` again.
+
+Read the run's unit, or end it before its 2 hours:
+
+```bash
+ssh ghost-wispr@ghost-wispr 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user status ghost-wispr-callfault.service'
+ssh ghost-wispr@ghost-wispr 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop ghost-wispr-callfault.service'
+```
+
+After it ends, `ghost-wispr.service` is active again, and `/api/status` gives `call.build` `release`.
 
 ## The model gateway
 

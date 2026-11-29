@@ -196,6 +196,52 @@ func TestCallInputHoldsTheDepthUnderSkewInNoise(t *testing.T) {
 	}
 }
 
+// TestCallInputWithAFixedCorrectionHasNoDriftControl fails if a call input
+// made with a FixedCorrection ever plays at another correction: the Pi's
+// callfault build's skew_no_drift plays the call mix 300 ppm slow with the
+// drift control off, so that c-rate-drift's control sees the depth leave its
+// bound (plan C8). From a bridge whose clock is the speaker's, its depth must
+// leave the target ± 40 ms and reach the buffer's 300 ms bound, where the
+// oldest audio drops, within 20 minutes (300 ppm moves it 220 ms in 12.2
+// minutes). The control, the same call with no FixedCorrection, holds the
+// depth and drops nothing.
+func TestCallInputWithAFixedCorrectionHasNoDriftControl(t *testing.T) {
+	const target = 80 * time.Millisecond
+	sameClock := func(time.Duration) float64 { return 0 }
+	for _, tc := range []struct {
+		name  string
+		fixed float64
+	}{
+		{"a fixed correction of -300 ppm", -300e-6},
+		{"control: the drift control", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newCallSim(48000, CallInputConfig{TargetDepth: target, FixedCorrection: tc.fixed})
+			var hi, firstOutside time.Duration
+			callSkewRun(s, sameClock, 20*time.Minute, func(at, depth time.Duration) {
+				if tc.fixed != 0 && s.c.rs.Correction() != tc.fixed {
+					t.Fatalf("at %v the correction is %+.1f ppm, want the fixed %+.1f ppm", at, s.c.rs.Correction()*1e6, tc.fixed*1e6)
+				}
+				hi = max(hi, depth)
+				if at > 10*time.Second && firstOutside == 0 && (depth-target).Abs() > 40*time.Millisecond {
+					firstOutside = at
+				}
+			})
+			st := s.c.Stats()
+			t.Logf("the depth rose to %v, first outside %v ± 40 ms at %v; %d frames dropped", hi, target, firstOutside, st.Dropped)
+			if tc.fixed == 0 {
+				if firstOutside != 0 || st.Dropped != 0 {
+					t.Fatalf("with the drift control the depth left %v ± 40 ms at %v and %d frames dropped", target, firstOutside, st.Dropped)
+				}
+				return
+			}
+			if firstOutside == 0 || hi < 290*time.Millisecond || st.Dropped == 0 {
+				t.Fatalf("with the fixed correction the depth rose to %v and %d frames dropped; want it past %v + 40 ms and at the 300 ms bound, dropping", hi, st.Dropped, target)
+			}
+		})
+	}
+}
+
 // TestCallInputCorrectsAtMost500ppm fails if the drift control ever sets the
 // call input's correction beyond ±500 ppm, or the call input takes the call
 // mix more than 500 ppm off the speaker's clock over any 10 s, through a

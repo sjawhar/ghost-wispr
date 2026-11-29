@@ -870,7 +870,11 @@ The release workflow also pushes the call bridge's two images to GitHub's contai
 with the release's tag: `ghcr.io/sjawhar/ghost-wispr-bridge`, the release build, and
 `ghcr.io/sjawhar/ghost-wispr-bridge-test`, the `callfault` build that the test instance runs.
 `deploy/bridge/Dockerfile` builds both, also for each pull request. The release does not wait for
-the images: when their push fails, the Pi still gets its release.
+the images: when their push fails, the Pi still gets its release. Each release also publishes
+`ghost-wispr-callfault-linux-arm64`, with its `.sha256`: the unit's `callfault` build of the same
+commit, whose `/call` admits the test instance's bridge alone. A member runs it on the Pi in place of
+the release for one live check, at most 2 hours, with `deploy/pi/callfault-run.sh` (the runbook's
+"Run the callfault build"); no update installs it.
 
 Follow the [office recorder Pi runbook](docs/pi-setup.md) for the infrastructure the Pi needs, the
 provisioning steps, the update's lines and the acceptance checks.

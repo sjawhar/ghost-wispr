@@ -68,7 +68,7 @@ func TestTheAuthorizerMainWiresCountsTheHandlersRequests(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	hooks := &server.ControlHooks{}
-	wireAuthorization(ctx, hooks, config.Auth{}, "", slog.New(slog.NewJSONHandler(out, nil)), 20*time.Millisecond)
+	wireAuthorization(ctx, hooks, config.Auth{}, "", server.GoogleTokenValidator(), slog.New(slog.NewJSONHandler(out, nil)), 20*time.Millisecond)
 	h, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), nil, hooks, "", nil)
 	if err != nil {
 		t.Fatal(err)

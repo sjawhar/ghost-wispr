@@ -21,6 +21,12 @@ type CallInputConfig struct {
 	// the call plays once its jitter buffer holds this much, and the drift
 	// control holds it there. 0 is call.DefaultJitterTarget.
 	TargetDepth time.Duration
+	// FixedCorrection, when not 0, turns the drift control off: the call
+	// plays this fraction faster than the speaker's clock alone would take
+	// it (call.Resampler.SetCorrection), from its start to its end. Only the
+	// Pi's callfault build sets it, for its fault skew_no_drift, so that the
+	// live check of the drift control (c-rate-drift) can be seen to fail.
+	FixedCorrection float64
 }
 
 // callMixRate is the call mix's rate (C2 stream 1).
@@ -58,6 +64,7 @@ type CallInput struct {
 
 	// The rest is the mixer's, under the Output's mu.
 	drift   *call.DriftControl
+	fixed   float64 // CallInputConfig.FixedCorrection; 0 runs the drift control
 	rs      *call.Resampler
 	in      []int16   // the input samples of the frame being mixed
 	contrib []float32 // its part in the frame being mixed
@@ -87,7 +94,10 @@ type CallInput struct {
 // (SpeechEvent), since it is not Wispr's.
 func (o *Output) CallInput(cfg CallInputConfig) *CallInput {
 	jitter := call.NewJitterBuffer(callMixRate, call.FrameSamples(call.StreamCallMix), cfg.TargetDepth)
-	c := &CallInput{out: o, jitter: jitter, drift: call.NewDriftControl(jitter.MeanTarget()), gain: 1, level: &callLevel{}}
+	c := &CallInput{
+		out: o, jitter: jitter, drift: call.NewDriftControl(jitter.MeanTarget()), fixed: cfg.FixedCorrection,
+		gain: 1, level: &callLevel{},
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.closed {
@@ -145,15 +155,20 @@ func (c *CallInput) Close() {
 // the stream. It takes the input samples the resampler needs from the jitter
 // buffer, resamples them, and then gives the drift control the buffer's mean
 // depth over the frame: a new correction applies from the next frame, so the
-// resampler takes exactly what was read. It moves its gain over the frame
-// from where it was to 10 dB down while down, else to full. It keeps its part
-// in history and the level of what it played. It allocates only when the
-// stream's rate or frame changes. The caller holds the Output's mu.
+// resampler takes exactly what was read. With a fixed correction, no drift
+// control runs. It moves its gain over the frame from where it was to 10 dB
+// down while down, else to full. It keeps its part in history and the level
+// of what it played. It allocates only when the stream's rate or frame
+// changes. The caller holds the Output's mu.
 func (c *CallInput) mix(sum []float32, rate, hist int, down bool, now time.Time) {
 	n := len(sum)
 	if c.rs == nil || c.rs.To() != rate {
 		c.rs = call.NewResampler(callMixRate, rate)
-		c.rs.SetCorrection(c.drift.Correction())
+		if c.fixed != 0 {
+			c.rs.SetCorrection(c.fixed)
+		} else {
+			c.rs.SetCorrection(c.drift.Correction())
+		}
 		c.in = nil
 	}
 	if len(c.contrib) != n || len(c.history) != hist || c.in == nil {
@@ -168,6 +183,8 @@ func (c *CallInput) mix(sum []float32, rate, hist int, down bool, now time.Time)
 	c.jmu.Unlock()
 	c.rs.Process(c.contrib, c.in[:need])
 	switch {
+	case c.fixed != 0:
+		// The fixed correction holds: no drift control (skew_no_drift).
 	case !playing:
 		// Waiting to start: the depth says nothing of the clocks.
 		c.drift.Hold()

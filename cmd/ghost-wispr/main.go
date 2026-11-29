@@ -1005,6 +1005,10 @@ func main() {
 	// app's (logging.WithholdGoogleSDKLogging).
 	googleSDKLogging := logging.WithholdGoogleSDKLogging()
 	configPath := config.PathFromEnvironment()
+	// The callfault build's --fault flags come off the arguments first, and an
+	// unknown fault exits 2 here (fault_callfault.go); the release build takes
+	// none, so its subcommands refuse a --fault (fault_release.go).
+	os.Args = takeFaultFlags(os.Args, os.Stderr, os.Exit)
 	if len(os.Args) > 1 && os.Args[1] == "link-versions" {
 		os.Exit(runLinkVersionsCommand(os.Args[1:], os.Stdout, os.Stderr))
 	}
@@ -2063,7 +2067,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// The API's one authorization, of the loaded config's table, which the
 	// settings page cannot change; its AUTH-COUNT line is written each hour
 	// while the app runs (README "API").
-	wireAuthorization(ctx, controlHooks, cfg.Auth, cfg.PublicURL, appLogger, time.Hour)
+	wireAuthorization(ctx, controlHooks, cfg.Auth, cfg.PublicURL, server.GoogleTokenValidator(), appLogger, time.Hour)
 	// The call bridge's link on /call, with the call's state on /api/status;
 	// its links end with the app's context (README "API").
 	wireCallLink(ctx, controlHooks, capture, output, &cfg.Call, filepath.Dir(dbPath), appLogger)
@@ -2631,11 +2635,13 @@ func waitWhilePaused(ctx context.Context, capture *captureGate, logf func(string
 }
 
 // wireAuthorization sets hooks.Authorizer, the server's one authorization,
-// to that of table, for Google ID tokens whose audience is publicURL,
-// checked with Google's published keys (idtoken). It writes that
-// authorizer's AUTH-COUNT line each period until ctx ends: the handler
-// built with hooks counts its requests there.
-func wireAuthorization(ctx context.Context, hooks *server.ControlHooks, table config.Auth, publicURL string, logger *slog.Logger, every time.Duration) {
-	hooks.Authorizer = server.NewAuthorizer(table, publicURL, server.GoogleTokenValidator(), logger, time.Now)
+// to that of the table this build serves for table (piTable: table itself
+// in the release, callfaultAuth's in the callfault build), for Google ID
+// tokens whose audience is publicURL, checked by v: Google's published keys
+// (server.GoogleTokenValidator) in main. It writes that authorizer's
+// AUTH-COUNT line each period until ctx ends: the handler built with hooks
+// counts its requests there.
+func wireAuthorization(ctx context.Context, hooks *server.ControlHooks, table config.Auth, publicURL string, v server.TokenValidator, logger *slog.Logger, every time.Duration) {
+	hooks.Authorizer = server.NewAuthorizer(piTable(table), publicURL, v, logger, time.Now)
 	go hooks.Authorizer.RunCounts(ctx, every)
 }

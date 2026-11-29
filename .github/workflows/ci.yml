@@ -130,9 +130,10 @@ jobs:
       - name: Format
         run: golangci-lint fmt ./... --diff
 
-      # The call bridge's callfault files, which the kws build above does not compile.
-      - name: Lint the call bridge's fault build
-        run: golangci-lint run --build-tags callfault ./cmd/ghost-wispr-bridge/...
+      # The callfault files of the call bridge and of the Pi, which the kws build above does not
+      # compile.
+      - name: Lint the callfault builds
+        run: golangci-lint run --build-tags callfault ./cmd/ghost-wispr-bridge/... ./cmd/ghost-wispr/...
 
       # A build without the listener is the two-state machine, and must still build and vet.
       - name: Vet the build without the listener
@@ -141,9 +142,11 @@ jobs:
       - name: Test
         run: go test -race -tags kws ./...
 
-      # The test pool's bridge: the callfault build, its run spec and its faults.
-      - name: Test the call bridge's fault build
-        run: go test -race -tags callfault ./cmd/ghost-wispr-bridge/...
+      # The test pool's bridge: the callfault build, its run spec and its faults; and the Pi's
+      # callfault build, whose /call admits the test pool alone (callfaultAuth) and whose faults a
+      # member runs for a live check.
+      - name: Test the callfault builds
+        run: go test -race -tags callfault ./cmd/ghost-wispr-bridge/... ./cmd/ghost-wispr/
 
   # The speaker writes its traces with the unit's Go (speaker_trace_dir), and a Go release that
   # changes the trace format needs a newer golang.org/x/exp to read them (internal/speakertrace).
@@ -231,6 +234,6 @@ jobs:
             deploy/pi/runbook_blocks_test.sh deploy/pi/accept_slice2_test.sh deploy/pi/workflow_pins_test.sh \
             deploy/pi/claim_tailnet_name_test.sh deploy/pi/accept_slice1_test.sh deploy/pi/wait_for_time_sync_test.sh \
             deploy/pi/recording_times_test.sh deploy/pi/accept_voice_test.sh deploy/bridge/release_images_test.sh \
-            deploy/pi/auth_report_test.sh; do
+            deploy/pi/auth_report_test.sh deploy/pi/callfault_run_test.sh; do
             bash "$test"
           done

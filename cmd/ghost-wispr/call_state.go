@@ -341,7 +341,7 @@ func (s *callState) settle() {
 		s.gate.ReleaseLinkHold()
 	}
 	if open {
-		in := s.speaker(audio.CallInputConfig{TargetDepth: s.target})
+		in := s.speaker(faultCallInput(audio.CallInputConfig{TargetDepth: s.target}))
 		s.mu.Lock()
 		s.input = in
 		s.mu.Unlock()

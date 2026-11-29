@@ -91,22 +91,23 @@ func mustJSON(t *testing.T, v any) string {
 
 // TestMainWiresTheCallLink fails if the link main wires (wireCallLink) does
 // not serve /call with the settings' texts, does not give GET /api/status
-// its call with the release's build, or keeps the call pool's versions
-// anywhere but the data directory.
+// its call with this build's name (piBuild: release, or callfault in the
+// callfault build), or keeps the call pool's versions anywhere but the data
+// directory.
 func TestMainWiresTheCallLink(t *testing.T) {
 	dir := t.TempDir()
 	r := newLinkRigWith(t, linkRigOptions{dir: dir, wired: true})
 	b, hello := r.dial(linkCallAccount)
-	if hello.Build != call.BuildRelease || hello.Texts == nil || hello.Texts.BotName != "Test bot (recording)" {
-		t.Errorf("the wired link's hello = %+v, want the release's build and the settings' texts", hello)
+	if hello.Build != piBuild || hello.Texts == nil || hello.Texts.BotName != "Test bot (recording)" {
+		t.Errorf("the wired link's hello = %+v, want this build's name %q and the settings' texts", hello, piBuild)
 	}
 	b.hello([]int{1, 2}, "")
 	r.waitFor("the call pool's versions kept", func() bool {
 		data, err := os.ReadFile(filepath.Join(dir, "call-link-versions.json"))
 		return err == nil && string(data) == "[1,2]\n"
 	})
-	if got := r.statusCall(); got["build"] != call.BuildRelease {
-		t.Errorf("GET /api/status's call = %v, want build release", got)
+	if got := r.statusCall(); got["build"] != piBuild {
+		t.Errorf("GET /api/status's call = %v, want build %q", got, piBuild)
 	}
 }
 
