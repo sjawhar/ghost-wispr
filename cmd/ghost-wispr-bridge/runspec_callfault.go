@@ -172,15 +172,22 @@ type runSpecCalendar struct {
 	event calendar.Event
 }
 
+// runSpecOrganizer is the organizer of the run spec's event. A test run has
+// no calendar event, so no organizer, and C2's event needs one: every call
+// message and the hello name the call's event. The address is under the
+// reserved .invalid domain, so it names no person and reaches nobody.
+const runSpecOrganizer = "live-check@run-spec.invalid"
+
 // newRunSpecCalendar holds spec's event from start. The event's id comes
 // from the end time, so a restarted bridge of the same run finds its bot's
 // event again.
 func newRunSpecCalendar(spec *runSpec, start time.Time) *runSpecCalendar {
 	return &runSpecCalendar{event: calendar.Event{
-		ID:      "run-spec-" + strconv.FormatInt(spec.EndTime.Unix(), 10),
-		MeetURL: spec.MeetURL,
-		Start:   start,
-		End:     spec.EndTime,
+		ID:        "run-spec-" + strconv.FormatInt(spec.EndTime.Unix(), 10),
+		Organizer: runSpecOrganizer,
+		MeetURL:   spec.MeetURL,
+		Start:     start,
+		End:       spec.EndTime,
 	}}
 }
 

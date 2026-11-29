@@ -3,8 +3,12 @@
 package main
 
 import (
+	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/sjawhar/ghost-wispr/internal/call"
 )
@@ -61,5 +65,68 @@ func TestAnExpiredRunSpecDialsNoPi(t *testing.T) {
 				t.Fatalf("TLS handshakes with the Pi = %d after an expired run spec, want none", n)
 			}
 		})
+	}
+}
+
+// The test bridge's bot comes from its run spec, whose event has no
+// calendar organizer; C2's event needs one, so the bridge gives it a fixed
+// one. Its call messages (joining, admitted) and, after the Pi restarts
+// while the bot is in the call, its hello naming the event pass the Pi's
+// ParseControl and reach the Pi, and no send fails.
+func TestTheTestBridgesCallMessagesAndHelloForARunSpecBotReachThePi(t *testing.T) {
+	ca := newLinkCA(t)
+	pi := startLinkPi(t, ca, linkPiName, linkPiHello(call.BuildCallfault, 1))
+	md := startLinkMetadata(t)
+	clk := newFakeClock(faultStart)
+	log := &faultLog{}
+	ls := linkSettings(pi, md)
+	link := newLinkClient(&ls, ca.roots, clk, log.logger())
+	api := newFakeAttendee(clk)
+	webhooks := make(chan webhookEvent)
+	s := settings{RunSpecFile: faultWriteSpec(t, faultSpec(faultStart.Add(time.Hour), "chat_check_always_passes")),
+		BridgeKey: []byte("bridge-key"), AudioPort: 9443, WebhookPort: 9081}
+	deps := bridgeDeps{API: api, Link: link, Clock: clk, Log: log.logger(), Webhooks: webhooks, Sockets: &botSockets{}}
+	b := faultStartBridge(t, &s, &deps)
+
+	// states gives the bot's state of each call message at the Pi, which
+	// controlsOf has read with ParseControl; each must name an organizer.
+	states := func() []string {
+		var out []string
+		for _, c := range pi.controlsOf(t, call.TypeCall) {
+			if c.Call.Event.Organizer == "" {
+				t.Fatalf("a call message at the Pi names no organizer: %+v", c.Call)
+			}
+			out = append(out, c.Call.BotState)
+		}
+		return out
+	}
+	clockWaitFor(t, func() bool { return slices.Contains(states(), botJoining) }, "the joining call message at the Pi")
+	id := api.callsOf("CreateBot")[0].ID
+	api.setBot(id, "joined_recording", botEvent{Type: "joined_meeting", At: clk.Now()})
+	webhooks <- webhookEvent{Trigger: "bot.state_change", BotID: id, State: &stateChange{New: "joined_recording", Old: "joining", EventType: "joined_meeting"}}
+	clockWaitFor(t, func() bool { return slices.Contains(states(), botAdmitted) }, "the admitted call message at the Pi")
+	clockWaitFor(t, func() bool { return len(pi.controlsOf(t, call.TypeChatCheck)) == 1 }, "the passed chat check at the Pi")
+
+	// The Pi restarts while the bot is in the call: the next link-up's hello
+	// names the call.
+	pi.mu.Lock()
+	open := pi.open[len(pi.open)-1]
+	pi.mu.Unlock()
+	open.close(websocket.CloseGoingAway, "")
+	clockWaitFor(t, func() bool { return !link.Up() }, "the link down")
+	clk.BlockUntil(t, 2) // the loop's tick and the link's next dial
+	clk.Advance(time.Second)
+	clockWaitFor(t, func() bool { return len(pi.controlsOf(t, call.TypeHello)) == 2 }, "the bridge's hello on the next link-up")
+	h := pi.controlsOf(t, call.TypeHello)[1].Hello
+	if h.BotState != botInCall || h.Event == nil || h.Event.Organizer == "" || !strings.HasPrefix(h.Event.ID, "run-spec-") {
+		t.Fatalf("the bridge's hello after the Pi's restart = %+v (event %+v), want the run spec's event with its organizer, in_call", h, h.Event)
+	}
+	if err := b.stop(t); err != nil {
+		t.Fatalf("startBridge: %v", err)
+	}
+	for _, line := range log.lines(t) {
+		if strings.HasPrefix(line.Message, "LINK-SEND-FAILED") {
+			t.Fatalf("a send to the Pi failed: %s", line.Raw)
+		}
 	}
 }
