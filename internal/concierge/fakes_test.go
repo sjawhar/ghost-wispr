@@ -591,7 +591,7 @@ func (p *storePool) start() {
 	}
 }
 
-// maxStoreMakers bounds the store pool's makers. On sami-devbox's 288 CPUs,
+// maxStoreMakers bounds the store pool's makers. On a machine with 288 CPUs,
 // 287 makers opened 287 stores at once beside every parallel test, and a
 // test's question then reached Envoy up to 1.6 s after its turn.
 const maxStoreMakers = 8

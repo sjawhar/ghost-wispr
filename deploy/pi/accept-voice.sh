@@ -2506,14 +2506,14 @@ words_heard() {
 # step_joined: verification c-joined-live. The test agent is ghost-wispr joined-probe, an Envoy
 # session of its own beside the unit. It stands for an agent a person invites through Dispatch: it
 # takes the join message the unit gives for --join-issue, as the person would send it, and follows
-# it. The end-to-end run from the devbox sends the same message through Dispatch itself. The checks
-# hold to this run's recording session and to the go-ahead: the pointer names the meeting the
-# agent joined; the agent is told its words were spoken only after the go-ahead ended, with a
-# voice_spoken of that meeting after it; and the rig microphone hears the words after the go-ahead,
-# a sound longer than the wake sound, besides the hand sound. Each clip's end lies between its
-# earliest end and when aplay returned (play_clip), and the words' onset between its two bounds, as
-# playback-cancel times a tail: each check passes only where it holds across both, fails only where
-# it fails across both, and is UNKNOWN otherwise, after any FAIL.
+# it. The end-to-end run from a member's machine sends the same message through Dispatch itself.
+# The checks hold to this run's recording session and to the go-ahead: the pointer names the
+# meeting the agent joined; the agent is told its words were spoken only after the go-ahead ended,
+# with a voice_spoken of that meeting after it; and the rig microphone hears the words after the
+# go-ahead, a sound longer than the wake sound, besides the hand sound. Each clip's end lies between
+# its earliest end and when aplay returned (play_clip), and the words' onset between its two bounds,
+# as playback-cancel times a tail: each check passes only where it holds across both, fails only
+# where it fails across both, and is UNKNOWN otherwise, after any FAIL.
 step_joined() {
   local envoy_url auth session mention_ended mention_end_early floor_at hand_at deadline pointed go_ahead_ended go_ahead_end_early
   local spoken_at outcome told_at gap_unknown='' told_unknown=''

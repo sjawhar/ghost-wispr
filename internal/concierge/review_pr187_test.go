@@ -207,7 +207,7 @@ func TestReview187AKeyQuestionKeepsItsWords(t *testing.T) {
 // TestReview187SideTalkSendsNoQuestion (finding 1): through the real
 // Supervisor, after the one-issue confirmation of a bare number, only a yes
 // sends the question first asked. The exchange stays open a second after the
-// confirmation for the reply: on a loaded sami-devbox the r7 rig's 150 ms
+// confirmation for the reply: on a loaded 288-CPU machine the r7 rig's 150 ms
 // closed before "yes" was heard, and it sent nothing. Each reply has a rig of
 // its own, so the replies run in parallel.
 func TestReview187SideTalkSendsNoQuestion(t *testing.T) {

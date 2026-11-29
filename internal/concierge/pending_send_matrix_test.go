@@ -44,7 +44,7 @@ func (r pendingSendSlowRecords) Events(ctx context.Context, key string, before i
 // on which completes first. The slow send is held until Answer has returned,
 // so it outlasts the answer however slowly the machine runs, and the bound is
 // the production 8 s, so a send that begins late still begins inside it. On
-// a loaded sami-devbox the question reached Envoy up to 1.6 s after the turn:
+// a loaded 288-CPU machine the question reached Envoy up to 1.6 s after the turn:
 // a send of 3 s then ended more than 2 s after a 2 s bound, and a failed send
 // came after it. Each row has a rig of its own, so the rows run in parallel.
 func TestPendingSendMatrix(t *testing.T) {
