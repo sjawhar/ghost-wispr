@@ -304,9 +304,10 @@ func TestTheBridgeCarriesTheCallMixToThePi(t *testing.T) {
 		}
 	}
 
-	// 10 s of the call's audio, continuous from the check's pass, gives the
-	// rate count's first window.
-	for i := range 1001 {
+	// 11 s of the call's audio, continuous from the check's pass, gives the
+	// rate count's first window. The messages above all came at one time, a
+	// burst, so the window starts at the first that comes at the audio's pace.
+	for i := range 1101 {
 		r.audio <- *mixChunk(nonce, 2, 240, passAt.Add(time.Duration(i)*10*time.Millisecond))
 	}
 	clockWaitFor(t, func() bool { return strings.Contains(r.logs.String(), "RATE samples_per_second=") }, "the rate count's first window")

@@ -51,7 +51,19 @@ func rateFeedTotal(h *botHarness, total int) {
 // from from for d, and moves the bridge's clock along with it, one tick a
 // second, so the loop's ticks run as the audio comes.
 func rateRun(h *botHarness, rate int, from time.Time, d time.Duration) {
-	for at := from; at.Before(from.Add(d)); at = at.Add(20 * time.Millisecond) {
+	rateRunStalled(h, rate, from, d, 0, 0)
+}
+
+// rateRunStalled is rateRun with the bridge stalled for stall from stallAt
+// after from: Attendee's frames of the stall wait in the socket and the
+// bridge reads them in one burst at the stall's end, then on time again.
+func rateRunStalled(h *botHarness, rate int, from time.Time, d, stallAt, stall time.Duration) {
+	stallFrom, stallTo := from.Add(stallAt), from.Add(stallAt+stall)
+	for ft := from; ft.Before(from.Add(d)); ft = ft.Add(20 * time.Millisecond) {
+		at := ft
+		if !ft.Before(stallFrom) && ft.Before(stallTo) {
+			at = stallTo
+		}
 		for at.Sub(h.clk.Now()) >= tickEvery {
 			h.advance(tickEvery)
 		}
@@ -166,6 +178,42 @@ func TestASteadyWrongRateStillFaultsWithinItsWindow(t *testing.T) {
 	}
 	if faults := h.link.sentOf(call.TypeRateFault); len(faults) != 1 || faults[0].RateFault.SamplesPerSecond != 22050 {
 		t.Fatalf("rate_fault controls = %+v, want one of 22050", faults)
+	}
+}
+
+// A stall of the bridge itself loses no audio: Attendee goes on sending, its
+// messages wait in the socket, and the bridge reads them in one burst at the
+// stall's end. That backlog is late audio, not a gap and not extra audio: it
+// must not count into the next window, which would then read 24,000 × (10 s
+// + the stall) / 10 s and fault. Each case runs 35 s with the bridge stalled
+// 13 s in; the wrong rate still faults in each window it judges.
+func TestABridgeStallIsNoGapInAttendeesAudio(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		rate  int
+		stall time.Duration
+	}{
+		{"a 300 ms stall at 24,000 a second", 24000, 300 * time.Millisecond},
+		{"a 500 ms stall at 24,000 a second", 24000, 500 * time.Millisecond},
+		{"a 500 ms stall at 22,050 a second", 22050, 500 * time.Millisecond},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, _ := joinOneBot(t)
+			h.inCall()
+			rateRunStalled(h, c.rate, h.clk.Now(), 35*time.Second, 13*time.Second, c.stall)
+			// The window before the stall, and the two after its backlog.
+			window, wantFaults := []string{fmt.Sprintf("RATE samples_per_second=%d", c.rate)}, 0
+			if rateFault(c.rate) {
+				window, wantFaults = append(window, fmt.Sprintf("RATE-FAULT samples_per_second=%d", c.rate)), 3
+			}
+			want := slices.Concat(window, window, window)
+			if got := rateLines(h, t); !slices.Equal(got, want) {
+				t.Fatalf("rate lines = %q, want %q", got, want)
+			}
+			if faults := h.link.sentOf(call.TypeRateFault); len(faults) != wantFaults {
+				t.Fatalf("rate_fault controls = %+v, want %d", faults, wantFaults)
+			}
+		})
 	}
 }
 

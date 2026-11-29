@@ -243,7 +243,7 @@ func (m *callMix) rateFor(nonce string) {
 	defer m.rateMu.Unlock()
 	if nonce != m.rateBot {
 		m.rateBot = nonce
-		m.rate.start = time.Time{} // the next sample starts a new window
+		m.rate = rateCount{closed: m.rate.closed} // the next sample starts a new count
 	}
 }
 
