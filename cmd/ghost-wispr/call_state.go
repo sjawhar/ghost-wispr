@@ -718,15 +718,24 @@ func joinVersions(vs []int) string {
 	return strings.Join(parts, ",")
 }
 
+// gateStates is what gateCallState reads of the capture gate (captureGate).
+type gateStates interface {
+	voiceStamp() (closings int, open bool)
+	micState() micState
+}
+
 // gateCallState is the state the Pi's hello gives: the gate's state and its
 // count of closings. Before the states and controls of a call (slice 5) the
 // gate keeps no source of a pause, so listening reads as the office's
 // control and closed as the office's close; and the call never hears the
-// room before the call capture carries the office to the bridge.
-func gateCallState(g *captureGate) call.State {
+// room before the call capture carries the office to the bridge. The state
+// is read once, so a pause meanwhile cannot give a state and a source that
+// disagree.
+func gateCallState(g gateStates) call.State {
 	closings, _ := g.voiceStamp()
-	st := call.State{State: g.micState().String(), Closings: closings, PauseSource: "none"}
-	switch g.micState() {
+	state := g.micState()
+	st := call.State{State: state.String(), Closings: closings, PauseSource: "none"}
+	switch state {
 	case micListening:
 		st.PauseSource = "office_control"
 	case micClosed:

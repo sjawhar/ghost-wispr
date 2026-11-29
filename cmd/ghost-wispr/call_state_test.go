@@ -585,3 +585,39 @@ func TestOnlyTheCallsBridgeOrTheCallPoolsChangesTheCall(t *testing.T) {
 		}
 	})
 }
+
+// pausingGate is a gate whose state moves on at each read, as a pause or a
+// resume between two reads does: each micState gives the next of states.
+type pausingGate struct {
+	states []micState
+	reads  int
+}
+
+func (g *pausingGate) voiceStamp() (int, bool) { return 3, true }
+
+func (g *pausingGate) micState() micState {
+	s := g.states[min(g.reads, len(g.states)-1)]
+	g.reads++
+	return s
+}
+
+// TestTheHellosStateIsOneReadOfTheGate fails if the hello's state and its
+// pause source come from two reads of the gate: a pause or a resume between
+// them gives a hello whose state is one and whose pause source is the
+// other's, such as recording paused by the office's control.
+func TestTheHellosStateIsOneReadOfTheGate(t *testing.T) {
+	for _, tc := range []struct {
+		first, then   micState
+		state, source string
+	}{
+		{micRecording, micListening, "recording", "none"},
+		{micListening, micClosed, "listening", "office_control"},
+		{micClosed, micRecording, "closed", "office_close"},
+	} {
+		st := gateCallState(&pausingGate{states: []micState{tc.first, tc.then}})
+		if st.State != tc.state || st.PauseSource != tc.source || st.Closings != 3 {
+			t.Errorf("a hello read while the gate moved from %s to %s gives state %q, pause_source %q, closings %d; want %q, %q and 3",
+				tc.first, tc.then, st.State, st.PauseSource, st.Closings, tc.state, tc.source)
+		}
+	}
+}
