@@ -191,8 +191,8 @@ func TestCallInputHoldsTheDepthUnderSkewInNoise(t *testing.T) {
 	if outside > 0 {
 		t.Fatalf("the depth left %v ± 40 ms in %d mix frames, first at %v; it stayed within [%v, %v]", target, outside, firstOutside, lo, hi)
 	}
-	if st := s.c.Stats(); st.Dropped != 0 || st.Underruns != 0 || st.Missing != 0 || st.Late != 0 || st.Restarts != 0 {
-		t.Fatalf("stats = %+v; the drift control must hold the depth without dropping, missing or running out of a frame", st)
+	if st := s.c.Stats(); st.DroppedSamples != 0 || st.Underruns != 0 || st.Missing != 0 || st.Late != 0 || st.Restarts != 0 {
+		t.Fatalf("stats = %+v; the drift control must hold the depth without dropping a sample, missing a frame or running out", st)
 	}
 }
 
@@ -228,15 +228,15 @@ func TestCallInputWithAFixedCorrectionHasNoDriftControl(t *testing.T) {
 				}
 			})
 			st := s.c.Stats()
-			t.Logf("the depth rose to %v, first outside %v ± 40 ms at %v; %d frames dropped", hi, target, firstOutside, st.Dropped)
+			t.Logf("the depth rose to %v, first outside %v ± 40 ms at %v; %d samples (%d frames) of audio dropped", hi, target, firstOutside, st.DroppedSamples, st.Dropped)
 			if tc.fixed == 0 {
-				if firstOutside != 0 || st.Dropped != 0 {
-					t.Fatalf("with the drift control the depth left %v ± 40 ms at %v and %d frames dropped", target, firstOutside, st.Dropped)
+				if firstOutside != 0 || st.DroppedSamples != 0 {
+					t.Fatalf("with the drift control the depth left %v ± 40 ms at %v and %d samples dropped", target, firstOutside, st.DroppedSamples)
 				}
 				return
 			}
-			if firstOutside == 0 || hi < 290*time.Millisecond || st.Dropped == 0 {
-				t.Fatalf("with the fixed correction the depth rose to %v and %d frames dropped; want it past %v + 40 ms and at the 300 ms bound, dropping", hi, st.Dropped, target)
+			if firstOutside == 0 || hi < 290*time.Millisecond || st.DroppedSamples == 0 {
+				t.Fatalf("with the fixed correction the depth rose to %v and %d samples dropped; want it past %v + 40 ms and at the 300 ms bound, dropping", hi, st.DroppedSamples, target)
 			}
 		})
 	}
@@ -268,7 +268,7 @@ func TestCallInputCorrectsAtMost500ppm(t *testing.T) {
 		}
 		hi, lo = max(hi, c), min(lo, c)
 		if at == 2*time.Minute {
-			dropped = s.c.Stats().Dropped
+			dropped = s.c.Stats().DroppedSamples
 		}
 		if at%(10*time.Second) != 0 {
 			return
@@ -284,7 +284,7 @@ func TestCallInputCorrectsAtMost500ppm(t *testing.T) {
 		t.Fatalf("the correction ran from %+.1f to %+.1f ppm; want it at each 500 ppm bound", lo*1e6, hi*1e6)
 	}
 	if st := s.c.Stats(); dropped == 0 || st.Underruns == 0 {
-		t.Fatalf("stats = %+v, %d dropped while fast; a bridge 5000 ppm off must outrun the bound both ways", st, dropped)
+		t.Fatalf("stats = %+v, %d samples dropped while fast; a bridge 5000 ppm off must outrun the bound both ways", st, dropped)
 	}
 }
 
@@ -300,8 +300,8 @@ func TestCallInputDropsTheOldestBeyond300ms(t *testing.T) {
 	if d := s.c.Depth(); d != 300*time.Millisecond {
 		t.Fatalf("depth = %v after 400 ms came at once, want 300 ms", d)
 	}
-	if st := s.c.Stats(); st.Dropped != 5 {
-		t.Fatalf("dropped = %d frames, want the 5 oldest", st.Dropped)
+	if st := s.c.Stats(); st.Dropped != 5 || st.DroppedSamples != 5*callMixFrame {
+		t.Fatalf("dropped = %d frames, %d samples; want the 5 oldest, 2400 samples", st.Dropped, st.DroppedSamples)
 	}
 	var stream []int16
 	for range 50 {

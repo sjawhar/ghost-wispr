@@ -114,8 +114,8 @@ func TestJitterBufferDropsTheOldestBeyondItsLimit(t *testing.T) {
 	if d := b.Depth(); d != JitterLimit {
 		t.Fatalf("depth = %v, want the %v limit", d, JitterLimit)
 	}
-	if s := b.Stats(); s.Dropped != 5 {
-		t.Fatalf("dropped = %d frames, want the 5 oldest (100 ms)", s.Dropped)
+	if s := b.Stats(); s.Dropped != 5 || s.DroppedSamples != 5*mixFrame {
+		t.Fatalf("dropped = %d frames, %d samples; want the 5 oldest (100 ms), 2400 samples", s.Dropped, s.DroppedSamples)
 	}
 	want := make([]int16, 15)
 	for k := range want {
@@ -126,7 +126,8 @@ func TestJitterBufferDropsTheOldestBeyondItsLimit(t *testing.T) {
 	}
 
 	// Mid-frame: the read position inside a frame, the limit still counts
-	// from it, and the dropped frame is the one being read.
+	// from it, and what goes is the rest of the frame being read: half a
+	// frame of audio, no whole frame.
 	b = NewJitterBuffer(mixRate, mixFrame, 80*time.Millisecond)
 	for k := range 15 {
 		b.Push(uint32(k), level(int16(k+1), mixFrame))
@@ -137,11 +138,77 @@ func TestJitterBufferDropsTheOldestBeyondItsLimit(t *testing.T) {
 	if d := b.Depth(); d > JitterLimit {
 		t.Fatalf("depth = %v with the read position mid-frame, over the %v limit", d, JitterLimit)
 	}
-	if s := b.Stats(); s.Dropped != 1 {
-		t.Fatalf("dropped = %d frames, want the one being read", s.Dropped)
+	if s := b.Stats(); s.Dropped != 0 || s.DroppedSamples != mixFrame/2 {
+		t.Fatalf("dropped = %d frames, %d samples; want the half of the frame being read not yet played: 0 frames, %d samples", s.Dropped, s.DroppedSamples, mixFrame/2)
 	}
 	if got := frameLevels(t, b, mixFrame, 1); got[0] != 2 {
 		t.Fatalf("after the drop the next frame read is %d, want frame 2", got[0])
+	}
+}
+
+// TestJitterBufferCountsTheAudioItDrops fails if the dropped counts are not
+// the audio the buffer lost to its bound. Frames come every 20 ms, every 50th
+// lost on the way, and playback takes them 0.5 % slower, as a resampler at
+// the bound of its correction against a bridge further off would: 10 ms reads
+// of 238 or 239 samples, for a simulated minute from a buffer at its 300 ms
+// bound. It loses about 0.5 % of a minute to the bound (7164 samples, 15
+// frames), less the lost frames' share. Each frame that comes then trims a few
+// samples of the frame being read, so a count of the frames a trim touches
+// reads thousands, and a count of the samples a trim passes counts the times
+// of lost frames as audio. The audio lost is measured apart from the counts:
+// every sample pushed, less every sample of a frame that played once the
+// buffer is read out.
+func TestJitterBufferCountsTheAudioItDrops(t *testing.T) {
+	const slow = 1.005
+	b := NewJitterBuffer(mixRate, mixFrame, 80*time.Millisecond)
+	read := make([]int16, mixRate/100)
+	var pushed, played int64
+	var seq uint32
+	push := func() {
+		if seq < 15 || seq%50 != 49 {
+			b.Push(seq, level(int16(seq%30000+1), mixFrame)) // never 0, so a played sample is told from silence
+			pushed += mixFrame
+		}
+		seq++
+	}
+	readOut := func(n int) {
+		b.Read(read[:n])
+		for _, s := range read[:n] {
+			if s != 0 {
+				played++
+			}
+		}
+	}
+	for range 15 { // at the bound from the start
+		push()
+	}
+	// Before read k, at k × 10 ms, every frame due by then has come: frame
+	// seq, from the 16th, at (seq-14) × 20 ms.
+	took := 0
+	for k := range 6000 { // a minute
+		for (int(seq)-14)*2 <= k {
+			push()
+		}
+		next := int(float64(k+1) * float64(len(read)) / slow)
+		readOut(next - took)
+		took = next
+	}
+	if st := b.Stats(); st.Late != 0 || st.Restarts != 0 || st.Underruns != 0 || st.Missing == 0 {
+		t.Fatalf("fixture: stats %+v after the minute, want no late frame, restart or run dry, and the lost frames missing", st)
+	}
+	for b.Depth() > 0 {
+		readOut(len(read))
+	}
+	lost := pushed - played
+	st := b.Stats()
+	if lost < 10*mixFrame || lost > 20*mixFrame {
+		t.Fatalf("fixture: %d samples of audio lost in the minute, want 10 to 20 frames' worth", lost)
+	}
+	if st.Dropped != uint64(lost)/mixFrame {
+		t.Fatalf("dropped = %d frames, want %d: the %d samples of audio lost, in whole frames", st.Dropped, lost/mixFrame, lost)
+	}
+	if st.DroppedSamples != uint64(lost) {
+		t.Fatalf("dropped = %d samples, want the %d samples of audio lost", st.DroppedSamples, lost)
 	}
 }
 

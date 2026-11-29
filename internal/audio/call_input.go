@@ -128,7 +128,8 @@ func (c *CallInput) Depth() time.Duration {
 }
 
 // Stats counts what the jitter buffer did with the call's frames: late,
-// repeated, missing and dropped frames, and runs dry.
+// repeated and missing frames, the audio dropped at its 300 ms bound, in
+// samples and whole frames, and runs dry.
 func (c *CallInput) Stats() call.JitterStats {
 	c.jmu.Lock()
 	defer c.jmu.Unlock()

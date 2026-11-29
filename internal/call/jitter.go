@@ -20,11 +20,17 @@ type JitterStats struct {
 	Late     uint64 // frames that came after their time had played: not taken
 	Repeated uint64 // frames the buffer held already: not taken
 	Restarts uint64 // frames so far from the ones held, ahead or behind, that the buffer started again from them
-	// Dropped counts the frames dropped unplayed, oldest first, to keep the
-	// buffer within JitterLimit; Missing the frame times played as silence
-	// because their frame had not come; Underruns the times the buffer ran
-	// empty while playing and went back to waiting to start.
-	Dropped, Missing, Underruns uint64
+	// Dropped counts the audio dropped unplayed, oldest first, to keep the
+	// buffer within JitterLimit, in whole frames: DroppedSamples over a
+	// frame's samples. At the bound each new frame trims a few samples of the
+	// frame being read, so a trim drops part of a frame, and DroppedSamples
+	// is the exact amount. The times of frames that never came, dropped with
+	// them, are no audio and count in neither.
+	Dropped, DroppedSamples uint64
+	// Missing counts the frame times played as silence because their frame
+	// had not come; Underruns the times the buffer ran empty while playing
+	// and went back to waiting to start.
+	Missing, Underruns uint64
 	// Played counts the samples read while playing, the silence of missing
 	// frames included; Waited the samples of silence read while waiting for
 	// playback to start.
@@ -179,16 +185,18 @@ func (b *JitterBuffer) restart(seq uint32) {
 	b.read, b.end = 0, 0
 }
 
-// drop moves the read position to to, counting each frame held that it
-// passes unplayed.
+// drop moves the read position to to, counting the samples of audio it
+// passes unplayed: the part of each frame held that lies before to, and not
+// the times of frames that never came.
 func (b *JitterBuffer) drop(to int64) {
 	frame := int64(b.frame)
 	for n := b.read / frame; n*frame < to; n++ {
 		if b.held(n) {
-			b.stats.Dropped++
+			b.stats.DroppedSamples += uint64(min(to, (n+1)*frame) - max(b.read, n*frame))
 		}
 	}
 	b.read = to
+	b.stats.Dropped = b.stats.DroppedSamples / uint64(frame)
 }
 
 func (b *JitterBuffer) slot(n int64) int { return int(n % int64(len(b.frameOf))) }
