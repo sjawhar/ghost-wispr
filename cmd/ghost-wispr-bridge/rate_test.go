@@ -143,3 +143,53 @@ func TestAudioOfAnotherBotIsNotCounted(t *testing.T) {
 		t.Fatalf("rate lines from the call's bot's audio = %q, want %q", got, want)
 	}
 }
+
+// R10's rate count is of the call's audio. Once the bot leaves, by the
+// bridge's leave or by the end of the meeting, Attendee's mixed audio stops,
+// and its ended webhook may come many seconds later: the window that the end
+// cut short is not a fault, and the Pi hears no rate_fault for it. Each case
+// feeds 15 s at 24,000 a second, a second at a time on the bridge's clock,
+// then nothing for 15 s before the end; the first window reports 24,000.
+func TestTheEndOfACallReportsNoRateFault(t *testing.T) {
+	// feedTo feeds 24,000 samples a second until to, a second a tick.
+	feedTo := func(h *botHarness, to time.Time) {
+		for h.clk.Now().Before(to) {
+			from := h.clk.Now()
+			for i := range 50 {
+				h.b.mix.take(rateMixed(h, 480, from.Add(time.Duration(i)*20*time.Millisecond)))
+			}
+			h.advance(time.Second)
+		}
+	}
+	check := func(t *testing.T, h *botHarness, id string) {
+		t.Helper()
+		h.advance(15 * time.Second)
+		h.end(id, "ended", botRecord(h.clk.Now(), "leave_requested/user_requested", "left_meeting", "post_processing_completed")...)
+		h.advance(15 * time.Second)
+		if got, want := rateLines(h, t), []string{"RATE samples_per_second=24000"}; !slices.Equal(got, want) {
+			t.Fatalf("rate lines = %q, want %q: the window the end cut short is not a fault", got, want)
+		}
+		if faults := h.link.sentOf(call.TypeRateFault); len(faults) != 0 {
+			t.Fatalf("rate_fault controls = %+v, want none", faults)
+		}
+	}
+	t.Run("the bridge's leave", func(t *testing.T) {
+		h, id := joinOneBot(t)
+		h.inCall()
+		end := botT0.Add(32 * time.Minute)
+		h.advanceTo(end.Add(-15 * time.Second))
+		feedTo(h, end) // the tick at the end, with an empty roster, leaves
+		if leaves := h.api.callsOf("Leave"); len(leaves) != 1 {
+			t.Fatalf("Leave calls at the end with an empty roster = %d, want 1", len(leaves))
+		}
+		check(t, h, id)
+	})
+	t.Run("the meeting's end, with no leave of the bridge", func(t *testing.T) {
+		h, id := joinOneBot(t)
+		h.inCall()
+		from := h.clk.Now()
+		feedTo(h, from.Add(15*time.Second))
+		h.webhook(webhookEvent{Trigger: "bot.state_change", BotID: id, State: &stateChange{New: "post_processing", Old: "joined_recording"}})
+		check(t, h, id)
+	})
+}
