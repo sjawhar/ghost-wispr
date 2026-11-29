@@ -257,7 +257,7 @@ func newLinkRigWith(t *testing.T, opts linkRigOptions) *linkRig {
 		Authorizer: server.NewAuthorizer(linkTable(), linkAudience, linkTokens{}, discardLogger, time.Now),
 	}
 	if opts.wired {
-		r.link = wireCallLink(appCtx, hooks, r.gate, nil, &settings, opts.dir, discardLogger)
+		r.link = wireCallLink(appCtx, hooks, r.gate, &settings, opts.dir, discardLogger)
 	} else {
 		r.link = newPiLink(appCtx, &callLinkConfig{
 			Build: call.BuildRelease, Call: settings, DataDir: opts.dir, Clock: r.clock,

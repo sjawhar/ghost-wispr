@@ -1,13 +1,18 @@
 package main
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/call"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
 var equalInts = slices.Equal[[]int]
@@ -93,6 +98,151 @@ func TestThePiKeepsTheBridgesLastVersions(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "call-link-versions.json")); err != nil {
 		t.Errorf("the versions are not in the data directory: %v", err)
+	}
+}
+
+// inACall makes r's call pool bridge's call checking (its bot admitted) or
+// live (its chat check passed too), and stops r's app, as a Pi restart
+// does: the link ends, and only the data directory is left for the next
+// start.
+func (r *linkRig) inACall(state string) {
+	r.t.Helper()
+	if state == call.CallLive {
+		r.liveCall()
+	} else {
+		r.linkUp(linkCallAccount, []int{1}, "admitted")
+		r.waitState(call.CallChecking)
+	}
+	r.stopApp()
+	r.waitLink(call.LinkDown)
+}
+
+// TestAPiRestartInACallHoldsTheGate fails if, after a Pi restart in the
+// middle of a call, checking or live, the gate is not held from the start,
+// before any link (spec "Keepalive and a lost link", step 1: a chat pause
+// cannot reach the Pi while the link is down); if the hold ends before the
+// bridge's hello gives its pause state (step 3); if it outlasts the call's
+// end rule (callLostAfter) with no bridge; or if a start after the call
+// ended holds the gate. The link main wires (wireCallLink) holds it at once
+// too, which main makes before the microphone starts.
+func TestAPiRestartInACallHoldsTheGate(t *testing.T) {
+	for _, tc := range []struct{ state, botState string }{
+		{call.CallChecking, "admitted"},
+		{call.CallLive, "in_call"},
+	} {
+		t.Run("the bridge's hello ends the hold of a "+tc.state+" call", func(t *testing.T) {
+			dir := t.TempDir()
+			newLinkRigWith(t, linkRigOptions{dir: dir}).inACall(tc.state)
+			r := newLinkRigWith(t, linkRigOptions{dir: dir})
+			if !r.gate.isClosed() || !r.gate.isLinkHeld() {
+				t.Fatalf("at the start after the restart: the gate closed %t, held %t; want held", r.gate.isClosed(), r.gate.isLinkHeld())
+			}
+			if s := r.link.State(); s.State != tc.state || s.Event != linkEventID || s.Link != call.LinkDown {
+				t.Fatalf("at the start after the restart the call is %+v; want %s, event %s, link down", s, tc.state, linkEventID)
+			}
+			b, _ := r.dial(linkCallAccount)
+			if !r.gate.isLinkHeld() {
+				t.Fatal("the link's connection ended the hold before the bridge's hello")
+			}
+			b.hello([]int{1}, tc.botState)
+			r.waitFor("the hold released at the bridge's hello", func() bool { return !r.gate.isLinkHeld() })
+			waitOpen(t, r.gate)
+			if s := r.link.State(); s.State != tc.state || s.Link != call.LinkUp {
+				t.Errorf("after the bridge's hello the call is %+v; want %s with the link up", s, tc.state)
+			}
+		})
+	}
+	t.Run("the call's end rule ends the hold", func(t *testing.T) {
+		dir := t.TempDir()
+		newLinkRigWith(t, linkRigOptions{dir: dir}).inACall(call.CallLive)
+		r := newLinkRigWith(t, linkRigOptions{dir: dir})
+		r.clock.Advance(callLostAfter - time.Second)
+		if s := r.link.State(); s.State != call.CallLive || !r.gate.isLinkHeld() {
+			t.Fatalf("a second before the end rule the call is %+v and the gate held %t; want live and held", s, r.gate.isLinkHeld())
+		}
+		r.clock.Advance(time.Second)
+		r.waitState(call.CallNone)
+		r.waitFor("the hold released at the end rule", func() bool { return !r.gate.isLinkHeld() })
+		waitOpen(t, r.gate)
+		again := newLinkRigWith(t, linkRigOptions{dir: dir})
+		if s := again.link.State(); s.State != call.CallNone || again.gate.isClosed() || again.gate.isLinkHeld() {
+			t.Errorf("control: a start after the call ended: the call is %+v, the gate closed %t, held %t; want none and open", s, again.gate.isClosed(), again.gate.isLinkHeld())
+		}
+	})
+	t.Run("the link main wires holds at once", func(t *testing.T) {
+		dir := t.TempDir()
+		newLinkRigWith(t, linkRigOptions{dir: dir}).inACall(call.CallLive)
+		r := newLinkRigWith(t, linkRigOptions{dir: dir, wired: true})
+		if !r.gate.isClosed() || !r.gate.isLinkHeld() || r.link.State().State != call.CallLive {
+			t.Errorf("as wireCallLink returns after a restart in a live call: the gate closed %t, held %t, the call %+v; want held and live",
+				r.gate.isClosed(), r.gate.isLinkHeld(), r.link.State())
+		}
+	})
+}
+
+// TestMainMakesTheCallLinkBeforeTheMicrophoneStarts fails if main calls
+// wireCallLink, which holds the gate after a restart in a call
+// (TestAPiRestartInACallHoldsTheGate), after it calls startMicrophone: the
+// microphone would open the gate and record the office before the hold.
+// Only calls in main's own body count, not in a function literal that may
+// run later.
+func TestMainMakesTheCallLinkBeforeTheMicrophoneStarts(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := map[string][]token.Pos{}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "main" || fn.Body == nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.FuncLit:
+				return false
+			case *ast.CallExpr:
+				if id, ok := n.Fun.(*ast.Ident); ok && (id.Name == "wireCallLink" || id.Name == "startMicrophone") {
+					calls[id.Name] = append(calls[id.Name], n.Pos())
+				}
+			}
+			return true
+		})
+	}
+	link, mic := calls["wireCallLink"], calls["startMicrophone"]
+	if len(link) != 1 || len(mic) != 1 {
+		t.Fatalf("UNKNOWN: main's body calls wireCallLink %d times and startMicrophone %d times, want once each", len(link), len(mic))
+	}
+	if link[0] > mic[0] {
+		t.Errorf("main calls wireCallLink at %s, after startMicrophone at %s: a restart in a call would record before the gate's hold", fset.Position(link[0]), fset.Position(mic[0]))
+	}
+}
+
+// TestADeferredStartSaysWhatHoldsTheGate fails if the start-up status of a
+// microphone whose start waits for the gate does not say what holds the
+// gate, as the microphone's row does once the unit runs (closedMicStatus):
+// after a restart in a call it is the call's link, not a pause.
+func TestADeferredStartSaysWhatHoldsTheGate(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		close                 func(*captureGate)
+		status, mic, deepgram string
+	}{
+		{"paused", (*captureGate).Pause, storage.ComponentStatusPaused, "paused", "when capture resumes"},
+		{"held for the light", (*captureGate).HoldForLight, captureLightUnavailable, "recording light", "recording light is confirmed red"},
+		{"held for the call's link", (*captureGate).HoldForLink, captureLinkLost, "call's link", "call's bridge links again"},
+		{"paused and held for the call's link", func(g *captureGate) { g.Pause(); g.HoldForLink() }, storage.ComponentStatusPaused, "paused", "when capture resumes"},
+	} {
+		g := newCaptureGate(nil, nil, nil)
+		tc.close(g)
+		mic, deepgram := deferredStartStatus(g)
+		if mic.Name != "mic" || mic.Status != tc.status || !strings.Contains(mic.Message, tc.mic) {
+			t.Errorf("%s: the microphone's start-up status = %+v, want %s and a message naming %q", tc.name, mic, tc.status, tc.mic)
+		}
+		if deepgram.Name != "deepgram" || deepgram.Status != tc.status || !strings.Contains(deepgram.Message, tc.deepgram) {
+			t.Errorf("%s: Deepgram's start-up status = %+v, want %s and a message naming %q", tc.name, deepgram, tc.status, tc.deepgram)
+		}
 	}
 }
 

@@ -1832,19 +1832,22 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		}
 		return err
 	}
+	// The call bridge's link on /call, with the call's state on /api/status;
+	// its links end with the app's context (README "API"). It is made before
+	// the microphone starts: after a restart in the middle of a call, it holds
+	// the gate from the start, until the bridge gives its pause state again
+	// (callStateFile). The speaker plays its call mix once the output exists,
+	// below.
+	callLink := wireCallLink(ctx, controlHooks, capture, &cfg.Call, filepath.Dir(dbPath), appLogger)
 	// booted closes once start-up has sent its component statuses.
 	booted := make(chan struct{})
 	deferred, err := startMicrophone(ctx, &micLoops, capture, booted, startMic, retryMic)
 	switch {
-	case deferred && capture.isLightHeld() && !capture.IsPaused():
-		startupStatus.Mic = config.ComponentState{Name: "mic", Status: captureLightUnavailable, Message: "Microphone closed: the recording light is not confirmed red"}
-		if cfg.LiveTranscriptionKey() != "" {
-			startupStatus.Deepgram = config.ComponentState{Name: "deepgram", Status: captureLightUnavailable, Message: "Deepgram connects once the recording light is confirmed red"}
-		}
 	case deferred:
-		startupStatus.Mic = config.ComponentState{Name: "mic", Status: storage.ComponentStatusPaused, Message: "Microphone closed while capture is paused"}
+		mic, deepgram := deferredStartStatus(capture)
+		startupStatus.Mic = mic
 		if cfg.LiveTranscriptionKey() != "" {
-			startupStatus.Deepgram = config.ComponentState{Name: "deepgram", Status: storage.ComponentStatusPaused, Message: "Deepgram connects when capture resumes"}
+			startupStatus.Deepgram = deepgram
 		}
 	case errors.Is(err, errLightNotConfirmed):
 		_, status := micStartFailureMessages(err)
@@ -1876,6 +1879,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			}
 		}
 		output = audio.NewOutput(outputCfg)
+		callLink.playOn(output)
 		log.Printf("speaker output enabled (device=%q)", cfg.SpeakerDevice)
 	}
 
@@ -2073,9 +2077,6 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// settings page cannot change; its AUTH-COUNT line is written each hour
 	// while the app runs (README "API").
 	authCounted := wireAuthorization(ctx, controlHooks, cfg.Auth, cfg.PublicURL, server.GoogleTokenValidator(), appLogger, time.Hour)
-	// The call bridge's link on /call, with the call's state on /api/status;
-	// its links end with the app's context (README "API").
-	wireCallLink(ctx, controlHooks, capture, output, &cfg.Call, filepath.Dir(dbPath), appLogger)
 	handler, err := server.HandlerWithLogger(assets, hub, store, controlHooks, authToken, healthChecker, appLogger, searchQueryClient(embeddingClient, cfg.Embedding.Model, warningRegistry), cfgStore)
 	if err != nil {
 		panic(fmt.Sprintf("build http handler failed: %v", err))
@@ -2633,18 +2634,42 @@ func holdMicWhilePaused(ctx context.Context, capture *captureGate, streamer micS
 func waitWhilePaused(ctx context.Context, capture *captureGate, logf func(string, ...any), hub *server.Hub) bool {
 	logf("microphone closed: capture paused")
 	if hub != nil {
-		status, message := storage.ComponentStatusPaused, "Microphone closed while capture is paused"
-		if !capture.IsPaused() {
-			switch {
-			case capture.isLightHeld():
-				status, message = captureLightUnavailable, "Microphone closed: the recording light is not confirmed red"
-			case capture.isLinkHeld():
-				status, message = captureLinkLost, "Microphone closed: the call's link to its bridge is lost"
-			}
-		}
+		status, message := closedMicStatus(capture)
 		hub.BroadcastComponentStatus("mic", status, message)
 	}
 	return capture.waitResumed(ctx)
+}
+
+// closedMicStatus is the microphone's status while the gate is closed, and
+// why: paused, or, with the switch on, held for the recording light or for
+// the call's link.
+func closedMicStatus(capture *captureGate) (status, message string) {
+	switch {
+	case capture.IsPaused():
+	case capture.isLightHeld():
+		return captureLightUnavailable, "Microphone closed: the recording light is not confirmed red"
+	case capture.isLinkHeld():
+		return captureLinkLost, "Microphone closed: the call's link to its bridge is lost"
+	}
+	return storage.ComponentStatusPaused, "Microphone closed while capture is paused"
+}
+
+// deferredStartStatus is the start-up status of a microphone whose start
+// waits for the gate to open (startMicrophone deferred it), and that of
+// Deepgram, which connects once the microphone has started: paused, or held
+// for the recording light or for the call's link, as after a restart in the
+// middle of a call.
+func deferredStartStatus(capture *captureGate) (mic, deepgram config.ComponentState) {
+	status, message := closedMicStatus(capture)
+	waits := "Deepgram connects when capture resumes"
+	switch status {
+	case captureLightUnavailable:
+		waits = "Deepgram connects once the recording light is confirmed red"
+	case captureLinkLost:
+		waits = "Deepgram connects once the call's bridge links again"
+	}
+	return config.ComponentState{Name: "mic", Status: status, Message: message},
+		config.ComponentState{Name: "deepgram", Status: status, Message: waits}
 }
 
 // wireAuthorization sets hooks.Authorizer, the server's one authorization,

@@ -129,20 +129,25 @@ func (l *piLink) Send(c call.Control) error {
 
 // wireCallLink serves /call with the Pi's call link and gives GET
 // /api/status its call: this build's name (piBuild), the hello's texts and
-// jitter target from settings, the gate's hold and state from capture, the
-// call mix on output's call input (nowhere on a unit with no speaker), and
-// the call pool's link versions kept in dataDir.
-func wireCallLink(appCtx context.Context, hooks *server.ControlHooks, capture *captureGate, output *audio.Output, settings *config.Call, dataDir string, log *slog.Logger) *piLink {
+// jitter target from settings, the gate's hold and state from capture, and
+// the call pool's link versions and the call the Pi is in, kept in dataDir.
+// main calls it before the microphone starts, so that a restart in a call
+// holds the gate from the start (callStateFile), and gives it the speaker
+// later (playOn).
+func wireCallLink(appCtx context.Context, hooks *server.ControlHooks, capture *captureGate, settings *config.Call, dataDir string, log *slog.Logger) *piLink {
 	cfg := callLinkConfig{
 		Build: piBuild, Call: *settings, DataDir: dataDir, Gate: capture,
 		GateState: func() call.State { return gateCallState(capture) }, Log: log,
 	}
-	if output != nil {
-		cfg.Speaker = func(c audio.CallInputConfig) callInputSink { return output.CallInput(c) }
-	}
 	link := newPiLink(appCtx, &cfg)
 	hooks.ServeCall, hooks.CallStatus = link.Serve, link.State
 	return link
+}
+
+// playOn plays the call mix on output's call input. Until then, and on a
+// unit with no speaker, the call mix goes nowhere.
+func (l *piLink) playOn(output *audio.Output) {
+	l.state.playOn(func(c audio.CallInputConfig) callInputSink { return output.CallInput(c) })
 }
 
 // hello is the Pi's first message on each connection: its build, its link
