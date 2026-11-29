@@ -112,6 +112,10 @@ type fakeAttendee struct {
 	participantFails int            // the next ParticipantEvents calls that fail
 	chatReadFails    int            // the next ChatMessages calls that fail
 	leaveFails       map[string]int // the next Leave calls of a bot that fail
+
+	// chatHold, when set, runs first in the next Chat call, outside the
+	// fake's lock: a stalled post.
+	chatHold func(ctx context.Context)
 }
 
 var errFakeAttendeeDown = errors.New("attendee did not answer")
@@ -167,7 +171,14 @@ func (a *fakeAttendee) CreateBot(_ context.Context, s botSettings) (bot, error) 
 	return *b, nil
 }
 
-func (a *fakeAttendee) Chat(_ context.Context, botID, text string) error {
+func (a *fakeAttendee) Chat(ctx context.Context, botID, text string) error {
+	a.mu.Lock()
+	hold := a.chatHold
+	a.chatHold = nil
+	a.mu.Unlock()
+	if hold != nil {
+		hold(ctx)
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.stop.isDead() {

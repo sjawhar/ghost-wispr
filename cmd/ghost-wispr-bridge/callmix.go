@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,14 +29,24 @@ type mixGate struct {
 // (spec, the table of streams): in a call, after the chat check, in every
 // state of the Pi, and only while the link is up on the link-up the bridge
 // answered with a link version both sides share, so the bridge sends the Pi
-// nothing while the link is down. It runs beside runBridge's loop, which
-// waits on Attendee for up to its call bounds: in a call after the chat
-// check the call mix is the Pi's keepalive, which it counts down after
-// 250 ms with no message (spec, "Keepalive and a lost link").
+// nothing while the link is down. It also counts the call's bot's audio for
+// the rate count (R10). It runs beside runBridge's loop and never waits on
+// it: the loop waits up to its call bounds on Attendee, and in a call after
+// the chat check the call mix is the Pi's keepalive, which it counts down
+// after 250 ms with no message (spec, "Keepalive and a lost link"), while
+// the rate count must see every sample.
 type callMix struct {
 	link  call.PiLink
 	clock clock
+	log   *slog.Logger
 	gate  atomic.Pointer[mixGate]
+
+	// The rate count of the call's bot, from its creation: the call mix adds
+	// each of its messages as it takes it, and the loop closes the windows
+	// that end with no audio and names the bot.
+	rateMu  sync.Mutex
+	rateBot string // the nonce of the bot counted; "" with no bot
+	rate    rateCount
 
 	// Only take's goroutine reads and writes these.
 	pcm  [callMixSamples]int16 // the frame being filled
@@ -42,33 +55,27 @@ type callMix struct {
 	seq  uint32                // the next frame's sequence
 }
 
-// run hands each of Attendee's audio messages from in to the call mix, and
-// then on to out, the loop's, for its rate count, until ctx ends.
-func (m *callMix) run(ctx context.Context, in <-chan audioIn, out chan<- audioIn) {
+// run takes each of Attendee's audio messages from in until ctx ends.
+func (m *callMix) run(ctx context.Context, in <-chan audioIn) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case a := <-in:
 			m.take(&a)
-			select {
-			case out <- a:
-			case <-ctx.Done():
-				return
-			}
 		}
 	}
 }
 
-// take adds a message of Attendee's mixed audio of the call's bot to the
-// frame being filled, and sends each frame it fills: stream 1, the next
-// sequence, and the bridge's clock at the message that filled it. A message
-// the gate or the link does not let through drops the frame being filled
-// too, so no frame holds audio of two bots, two link-ups or both sides of a
-// time down. A message received before the loop gave the call mix the
-// check's pass, or its answer to the link-up, is not carried, though the
-// call mix takes it later, after a wait behind a busy loop: the office hears
-// nothing of the call from before the chat check, or from a time down.
+// take counts a message of Attendee's mixed audio of the call's bot for the
+// rate count, and adds it to the frame being filled, and sends each frame it
+// fills: stream 1, the next sequence, and the bridge's clock at the message
+// that filled it. A message the gate or the link does not let through drops
+// the frame being filled too, so no frame holds audio of two bots, two
+// link-ups or both sides of a time down. A message received before the loop
+// gave the call mix the check's pass, or its answer to the link-up, is not
+// carried: the office hears nothing of the call from before the chat check,
+// or from a time down.
 func (m *callMix) take(a *audioIn) {
 	if !a.Mixed {
 		return
@@ -77,6 +84,7 @@ func (m *callMix) take(a *audioIn) {
 	if at.IsZero() {
 		at = m.clock.Now()
 	}
+	m.countRate(a.Nonce, at, len(a.PCM))
 	g := m.gate.Load()
 	if g == nil || g.nonce == "" || a.Nonce != g.nonce || at.Before(g.since) || !m.linkReady(g.answered) {
 		m.n = 0
@@ -101,6 +109,55 @@ func (m *callMix) take(a *audioIn) {
 	}
 }
 
+// countRate counts n samples of the bot of nonce received at at, when it is
+// the call's bot, and reports each window that at closed. Audio from a
+// connection of another bot than the call's is not the call's.
+func (m *callMix) countRate(nonce string, at time.Time, n int) {
+	m.rateMu.Lock()
+	defer m.rateMu.Unlock()
+	if nonce == "" || nonce != m.rateBot {
+		return
+	}
+	m.reportRate(m.rate.add(at, n))
+}
+
+// rateFor names the call's bot, by its nonce ("" for none), whose audio the
+// rate count counts; another bot starts a new count.
+func (m *callMix) rateFor(nonce string) {
+	m.rateMu.Lock()
+	defer m.rateMu.Unlock()
+	if nonce != m.rateBot {
+		m.rateBot = nonce
+		m.rate.start, m.rate.samples = time.Time{}, 0
+	}
+}
+
+// closeRate closes the rate count's windows that ended at or before until,
+// so a window with no audio reports too.
+func (m *callMix) closeRate(until time.Time) {
+	m.rateMu.Lock()
+	defer m.rateMu.Unlock()
+	m.reportRate(m.rate.close(until))
+}
+
+// reportRate logs each closed window's rate, and tells the Pi of a fault
+// while the link is ready, as the loop's own controls go; m.rateMu is held.
+func (m *callMix) reportRate(windows []int) {
+	for _, sps := range windows {
+		m.log.Info(fmt.Sprintf("RATE samples_per_second=%d", sps))
+		if !rateFault(sps) {
+			continue
+		}
+		m.log.Warn(fmt.Sprintf("RATE-FAULT samples_per_second=%d", sps))
+		if g := m.gate.Load(); g == nil || !m.linkReady(g.answered) {
+			continue
+		}
+		if err := m.link.Send(call.Control{Type: call.TypeRateFault, RateFault: &call.RateFault{SamplesPerSecond: sps}}); err != nil {
+			m.log.Warn("LINK-SEND-FAILED type="+call.TypeRateFault, "error", errorClass(err))
+		}
+	}
+}
+
 // linkReady: the link is up on the link-up the bridge answered, and both
 // sides share a link version, as bridge.linkReady holds for control
 // messages.
@@ -112,13 +169,19 @@ func (m *callMix) linkReady(answered uint64) bool {
 	return ok
 }
 
-// publishMix gives the call mix the loop's state it reads; runBridge calls
-// it at the end of each turn of its loop. It stores a new gate only when the
-// gate changed, so a turn allocates nothing.
+// publishMix gives the call mix the loop's state it reads, and names the
+// call's bot for the rate count; runBridge calls it at the end of each turn
+// of its loop, and release as it frees the call. It stores a new gate only
+// when the gate changed, so a turn allocates nothing.
 func (b *bridge) publishMix() {
 	if b.mix == nil {
 		return
 	}
+	bot := ""
+	if b.bot != nil {
+		bot = b.bot.nonce
+	}
+	b.mix.rateFor(bot)
 	cur := b.mix.gate.Load()
 	g := mixGate{answered: b.answered}
 	if lb := b.bot; lb != nil && lb.check.state == checkPassed {

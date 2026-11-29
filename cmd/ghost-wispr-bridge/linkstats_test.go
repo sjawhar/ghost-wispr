@@ -18,13 +18,15 @@ import (
 // statsPi is the Pi's side of one connection in the LINK-STATS tests: it
 // sends its hello, pings every 100 ms, and reads all the bridge sends,
 // counting its audio frames by stream and its control messages by type, and
-// keeping the seq of each pong and the bot's state of each call message.
+// keeping the real time each call-mix frame came, the seq of each pong and
+// the bot's state of each call message.
 type statsPi struct {
 	c    *linkConn
 	stop func()
 
 	mu       sync.Mutex
 	frames   [call.StreamWisprChime + 1]int
+	mixAt    []time.Time
 	controls map[string]int
 	pongs    map[uint64]bool
 	states   []string
@@ -47,6 +49,9 @@ func serveStatsPi(t *testing.T, c *linkConn) *statsPi {
 				var f call.Frame
 				if call.ParseFrame(data, &f) == nil {
 					p.frames[f.Stream]++
+					if f.Stream == call.StreamCallMix {
+						p.mixAt = append(p.mixAt, time.Now())
+					}
 				}
 			} else if ctrl, err := call.ParseControl(data); err == nil {
 				p.controls[ctrl.Type]++
@@ -67,6 +72,13 @@ func (p *statsPi) framesOf(stream uint8) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.frames[stream]
+}
+
+// mixTimes gives the real time each call-mix frame came.
+func (p *statsPi) mixTimes() []time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.mixAt)
 }
 
 func (p *statsPi) controlsOf(typ string) int {

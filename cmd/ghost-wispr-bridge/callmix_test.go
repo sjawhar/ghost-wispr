@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -19,12 +20,10 @@ func mixChunk(nonce string, v int16, n int, at time.Time) *audioIn {
 	return &audioIn{Mixed: true, PCM: pcm, At: at, Nonce: nonce}
 }
 
-// mixFeed gives one audio message to the call mix, then to the loop, as
-// callMix.run hands each on.
+// mixFeed gives one audio message to the call mix, as callMix.run does.
 func mixFeed(h *botHarness, a *audioIn) {
 	h.t.Helper()
 	h.b.mix.take(a)
-	h.b.onAudio(h.ctx, a)
 }
 
 // mixSamples tells whether every sample of f is v.
@@ -209,4 +208,80 @@ func TestTheBridgeCarriesTheCallMixToThePi(t *testing.T) {
 
 	r.audio <- *mixChunk(nonce, 2, 240, botT0.Add(rateWindow))
 	clockWaitFor(t, func() bool { return strings.Contains(r.logs.String(), "RATE samples_per_second=") }, "the rate count's first window")
+}
+
+// The spec, "Keepalive and a lost link": in a call after the chat check the
+// call mix is the Pi's keepalive, which it counts down after 250 ms with no
+// message. The loop waits up to 5 s on each chat post, leave or removal
+// (loopCallLimit); the call mix must not wait on it. With the loop held 5 s
+// on a consent post, Attendee's 10 ms messages still reach the Pi as a frame
+// every 20 ms, and the rate count (R10) still counts every sample: 10 s at
+// 24,000 a second reports 24,000, and no fault.
+func TestTheCallMixDoesNotWaitOnALoopHeld5sByAChatPost(t *testing.T) {
+	r := newStatsRig(t)
+	r.admit(nil)
+	// No audio yet, so no rate window runs. 11 s after the admission's
+	// consent notice, a join posts the next one at once.
+	r.stepTo(r.clk.Now().Add(noticeWindow + time.Second))
+	start := r.clk.Now()
+	held, released := make(chan time.Time, 1), make(chan time.Time, 1)
+	r.api.fail(func(a *fakeAttendee) {
+		a.chatHold = func(ctx context.Context) {
+			held <- time.Now()
+			<-ctx.Done()
+			released <- time.Now()
+		}
+	})
+	r.participant("spaces/s/devices/p1", "Person One")
+	var heldAt time.Time
+	select {
+	case heldAt = <-held:
+	case <-time.After(clockWaitLimit):
+		t.Fatal("the join's consent notice was not posted")
+	}
+
+	// 10 s and one message of the call mix, timed on the bridge's clock from
+	// start; the first 5 s of it while the loop waits, a message every 10 ms.
+	const messages = 1001
+	for i := range messages {
+		if i < 500 {
+			time.Sleep(time.Until(heldAt.Add(time.Duration(i) * 10 * time.Millisecond)))
+		}
+		r.audio <- *mixChunk(r.nonce, 1, callMixSamples/2, start.Add(time.Duration(i)*10*time.Millisecond))
+	}
+	var releasedAt time.Time
+	select {
+	case releasedAt = <-released:
+	case <-time.After(clockWaitLimit):
+		t.Fatal("the held consent post did not end with its 5 s")
+	}
+	r.sync()
+
+	// Each frame that came while the loop waited, between the hold's two ends.
+	times := []time.Time{heldAt}
+	for _, at := range r.side.mixTimes() {
+		if at.After(heldAt) && at.Before(releasedAt) {
+			times = append(times, at)
+		}
+	}
+	times = append(times, releasedAt)
+	var gap time.Duration
+	for i := 1; i < len(times); i++ {
+		gap = max(gap, times[i].Sub(times[i-1]))
+	}
+	if n := len(times) - 2; gap >= 250*time.Millisecond || n < 200 {
+		t.Fatalf("while the loop waited %v on a chat post, the Pi got %d frames of the call mix, the longest gap %v; want one every 20 ms, no gap of 250 ms",
+			releasedAt.Sub(heldAt), n, gap)
+	}
+
+	r.stepTo(r.clk.Now().Add(tickEvery))
+	var rates []string
+	for _, m := range r.logs.messages(t) {
+		if strings.HasPrefix(m, "RATE") {
+			rates = append(rates, m)
+		}
+	}
+	if want := []string{"RATE samples_per_second=24000"}; !slices.Equal(rates, want) {
+		t.Fatalf("rate lines = %q, want %q: every sample counted, though the loop waited", rates, want)
+	}
 }

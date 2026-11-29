@@ -21,7 +21,7 @@ func rateMixed(h *botHarness, n int, at time.Time) *audioIn {
 func rateFeed(h *botHarness, rate int) {
 	start := h.clk.Now()
 	for i := 0; i <= 500; i++ {
-		h.b.onAudio(h.ctx, rateMixed(h, rate/50, start.Add(time.Duration(i)*20*time.Millisecond)))
+		h.b.mix.take(rateMixed(h, rate/50, start.Add(time.Duration(i)*20*time.Millisecond)))
 	}
 }
 
@@ -39,8 +39,8 @@ func rateLines(h *botHarness, t *testing.T) []string {
 // at the clock's now, then the next window's first frame, which closes it.
 func rateFeedTotal(h *botHarness, total int) {
 	start := h.clk.Now()
-	h.b.onAudio(h.ctx, rateMixed(h, total, start))
-	h.b.onAudio(h.ctx, rateMixed(h, 480, start.Add(rateWindow)))
+	h.b.mix.take(rateMixed(h, total, start))
+	h.b.mix.take(rateMixed(h, 480, start.Add(rateWindow)))
 }
 
 func TestTheRateCountReportsAFault(t *testing.T) {
@@ -101,7 +101,7 @@ func TestTheRateCountClosesWindowsOnTheClock(t *testing.T) {
 	t0 := h.clk.Now()
 	feed := func(from time.Time, frames int) {
 		for i := range frames {
-			h.b.onAudio(h.ctx, rateMixed(h, 480, from.Add(time.Duration(i)*20*time.Millisecond)))
+			h.b.mix.take(rateMixed(h, 480, from.Add(time.Duration(i)*20*time.Millisecond)))
 		}
 	}
 	feed(t0, 500) // 10 s at 24,000 a second, then nothing for 25 s
@@ -133,7 +133,7 @@ func TestAudioOfAnotherBotIsNotCounted(t *testing.T) {
 	h.inCall()
 	start := h.clk.Now()
 	for i := 0; i <= 500; i++ {
-		h.b.onAudio(h.ctx, &audioIn{Mixed: true, PCM: make([]int16, 480), At: start.Add(time.Duration(i) * 20 * time.Millisecond), Nonce: "another-bots-nonce"})
+		h.b.mix.take(&audioIn{Mixed: true, PCM: make([]int16, 480), At: start.Add(time.Duration(i) * 20 * time.Millisecond), Nonce: "another-bots-nonce"})
 	}
 	if got := rateLines(h, t); len(got) != 0 {
 		t.Fatalf("rate lines from another bot's audio = %q, want none", got)

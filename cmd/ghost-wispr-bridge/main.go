@@ -101,8 +101,8 @@ func failedPart(err error) string {
 }
 
 // audioQueue is the room for Attendee's audio messages between the audio
-// socket and the call mix, and again between the call mix and runBridge's
-// loop: about 2 s of the call mix in 10 ms messages.
+// socket and the call mix, which never waits on runBridge's loop: about
+// 2.5 s of the call mix in 10 ms messages.
 const audioQueue = 256
 
 // serveBridge wires the bridge to Attendee, the calendar, the Pi's link and

@@ -43,7 +43,7 @@ type bridgeDeps struct {
 	Log      *slog.Logger
 	Faults   faultSet
 	Webhooks <-chan webhookEvent // Attendee's webhooks (webhook.go)
-	Audio    <-chan audioIn      // Attendee's audio (audiosocket.go)
+	Audio    <-chan audioIn      // Attendee's audio (audiosocket.go), which the call mix takes; the loop never waits on it
 	Sockets  audioSockets        // required: the audio socket, or a test's fake of it
 }
 
@@ -112,9 +112,10 @@ const (
 // and deletes Attendee's copies after it. Its loop keeps every time bound:
 // the reads of the calendar and of Attendee run beside it, and each call it
 // waits for has its own bound. Beside it run the link's dial loop, when the
-// link dials (linkRunner), and the call mix, which takes Attendee's audio
-// first and hands it on to the loop; each turn of the loop ends by giving
-// the call mix the state it reads (publishMix).
+// link dials (linkRunner), and the call mix, which takes Attendee's audio,
+// carries it to the Pi and counts its rate, and never waits on the loop;
+// each turn of the loop ends by giving the call mix the state it reads
+// (publishMix).
 //
 //nolint:gocritic // hugeParam: the contract passes settings and bridgeDeps by value
 func runBridge(ctx context.Context, s settings, deps bridgeDeps) error {
@@ -128,12 +129,10 @@ func runBridge(ctx context.Context, s settings, deps bridgeDeps) error {
 		}()
 	}
 	if b.mix != nil && deps.Audio != nil {
-		mixed := make(chan audioIn, audioQueue)
-		b.audio = mixed
 		b.bg.Add(1)
 		go func() {
 			defer b.bg.Done()
-			b.mix.run(ctx, deps.Audio, mixed)
+			b.mix.run(ctx, deps.Audio)
 		}()
 	}
 	b.start(ctx)
@@ -154,8 +153,6 @@ func runBridge(ctx context.Context, s settings, deps bridgeDeps) error {
 			b.take(apply)
 		case ev := <-b.webhooks:
 			b.onWebhook(ctx, ev)
-		case a := <-b.audio:
-			b.onAudio(ctx, &a)
 		case m, ok := <-recv:
 			if !ok {
 				recv = nil
@@ -179,7 +176,6 @@ type bridge struct {
 	faults   faultSet
 	sockets  audioSockets
 	webhooks <-chan webhookEvent
-	audio    <-chan audioIn
 
 	startedAt   time.Time
 	restored    bool      // Attendee's bots were read; no bot is made before
@@ -200,14 +196,13 @@ type bridge struct {
 	records     map[string]*eventRecord // events' pending records (pending.go)
 	deleteOwed  map[string][]owedDelete // Done ends' delete_data waiting for the done mark
 	idle        bool                    // the run spec's end_time passed: no more bots
-	rate        rateCount
 
 	// passAfterWrite: a pass's next bot waits for a write of its event's
 	// record, whose end makes the pass again.
 	passAfterWrite bool
 
-	// mix carries the call's mixed audio to the Pi beside the loop
-	// (callmix.go); nil with no link.
+	// mix carries the call's mixed audio to the Pi, and counts its rate,
+	// beside the loop (callmix.go); nil with no link.
 	mix *callMix
 	// linkDownAt is the first tick that found the link down since it was
 	// last up; zero while it is up (lost.go).
@@ -285,13 +280,13 @@ func newLiveBot(id, nonce string, ev *calendar.Event, now time.Time) *liveBot {
 func newBridge(s *settings, d *bridgeDeps) *bridge {
 	b := &bridge{
 		s: s, api: d.API, link: d.Link, cal: d.Calendar, clock: d.Clock, log: d.Log, faults: d.Faults,
-		sockets: d.Sockets, webhooks: d.Webhooks, audio: d.Audio,
+		sockets: d.Sockets, webhooks: d.Webhooks,
 		others: map[string]*liveBot{}, done: map[string]bool{}, markOwed: map[string]bool{},
 		writing: map[string]bool{}, records: map[string]*eventRecord{}, deleteOwed: map[string][]owedDelete{},
 		results: make(chan func()),
 	}
 	if d.Link != nil {
-		b.mix = &callMix{link: d.Link, clock: d.Clock}
+		b.mix = &callMix{link: d.Link, clock: d.Clock, log: d.Log}
 	}
 	return b
 }
@@ -705,35 +700,12 @@ func (b *bridge) post(ctx context.Context, lb *liveBot, text, kind string) bool 
 	return true
 }
 
-// onAudio counts the call's mixed audio against the bridge's clock (R10's
-// rate count). Audio from a connection of another bot than the call's is
-// not the call's. The call mix (callmix.go) carried it to the Pi first.
-func (b *bridge) onAudio(_ context.Context, a *audioIn) {
-	lb := b.bot
-	if !a.Mixed || lb == nil || a.Nonce != lb.nonce {
-		return
-	}
-	at := a.At
-	if at.IsZero() {
-		at = b.clock.Now()
-	}
-	b.reportRate(b.rate.add(at, len(a.PCM)))
-}
-
 // closeRate closes the rate count's windows that ended a grace before now,
-// so a window with no audio reports too.
+// so a window with no audio reports too. The call mix counts the samples
+// as it takes them (callmix.go).
 func (b *bridge) closeRate(now time.Time) {
-	b.reportRate(b.rate.close(now.Add(-rateGrace)))
-}
-
-// reportRate logs each closed window's rate, and tells the Pi of a fault.
-func (b *bridge) reportRate(windows []int) {
-	for _, sps := range windows {
-		b.log.Info(fmt.Sprintf("RATE samples_per_second=%d", sps))
-		if rateFault(sps) {
-			b.log.Warn(fmt.Sprintf("RATE-FAULT samples_per_second=%d", sps))
-			b.send(&call.Control{Type: call.TypeRateFault, RateFault: &call.RateFault{SamplesPerSecond: sps}})
-		}
+	if b.mix != nil {
+		b.mix.closeRate(now.Add(-rateGrace))
 	}
 }
 
@@ -876,14 +848,15 @@ func (b *bridge) endBot(ctx context.Context, lb *liveBot, bt *bot) {
 }
 
 // release frees the call of its bot: its last LINK-STATS line is logged, its
-// socket secret is retired, the Pi hears that it left, and the next pass may
-// make the next event's bot.
+// socket secret is retired, the Pi hears that it left, the call mix carries
+// and counts its audio no more, and the next pass may make the next event's
+// bot.
 func (b *bridge) release(ctx context.Context, lb *liveBot) {
 	b.endLinkStats(b.clock.Now())
 	b.sockets.Retire(lb.nonce)
 	b.sendCall(&lb.event, botLeft)
 	b.bot = nil
-	b.rate = rateCount{}
+	b.publishMix()
 	b.endedBot = lb
 	b.joinPass(ctx)
 }
