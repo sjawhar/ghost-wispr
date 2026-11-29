@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -923,6 +924,72 @@ func (r *linkRelay) pump(dst, src net.Conn) {
 			return
 		}
 	}
+}
+
+// A write the link cannot finish ends the link, and the bridge logs why, by
+// the error's class alone (C9: counts, ids, times and states; never an
+// error's text, which names addresses). The Pi pings, so the link reads, but
+// reads nothing: the bridge's frames fill the sockets' buffers, and its
+// write waits out linkSilence.
+func TestALinkWriteFailureIsLoggedByItsClass(t *testing.T) {
+	ca := newLinkCA(t)
+	pi := startLinkPi(t, ca, linkPiName, nil)
+	md := startLinkMetadata(t)
+	l, logs := startTestLink(t, pi, md, newFakeClock(botT0))
+
+	c := pi.next(t)
+	c.send(t, call.Control{Type: call.TypeHello, Hello: linkPiHello(call.BuildRelease, 1)})
+	linkRecvHello(t, l)
+	stop := c.keepAlive()
+	defer stop()
+	if err := l.Send(linkBridgeHello()); err != nil {
+		t.Fatalf("Send(the bridge's hello): %v", err)
+	}
+	quit := make(chan struct{})
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		f := call.Frame{Stream: call.StreamCallMix, PCM: make([]int16, callMixSamples)}
+		for {
+			select {
+			case <-quit:
+				return
+			default:
+			}
+			if l.SendAudio(f) != nil {
+				time.Sleep(time.Millisecond) // down: wait for the next link
+			}
+			f.Seq++
+		}
+	}()
+	defer func() {
+		close(quit)
+		<-sent
+	}()
+
+	var line string
+	clockWaitFor(t, func() bool {
+		for _, raw := range strings.Split(logs.String(), "\n") {
+			if strings.Contains(raw, `"message":"LINK-WRITE-FAILED"`) {
+				line = raw
+				return true
+			}
+		}
+		return false
+	}, "a LINK-WRITE-FAILED line")
+	var m map[string]any
+	if err := json.Unmarshal([]byte(line), &m); err != nil {
+		t.Fatalf("the LINK-WRITE-FAILED line is not one JSON object: %s", line)
+	}
+	if m["error"] != "status=none reason=timeout" || m["severity"] != "WARNING" {
+		t.Fatalf("the LINK-WRITE-FAILED line = %s, want severity WARNING and error status=none reason=timeout", line)
+	}
+	for _, w := range []string{"127.0.0.1", "i/o timeout", "write"} {
+		if strings.Contains(strings.ReplaceAll(line, "LINK-WRITE-FAILED", ""), w) {
+			t.Fatalf("the LINK-WRITE-FAILED line holds the error's text %q: %s", w, line)
+		}
+	}
+	linkWaitDownLine(t, logs)
 }
 
 // C2: the bridge answers each ping with a pong that echoes its seq and

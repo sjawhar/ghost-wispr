@@ -291,7 +291,12 @@ func (l *linkClient) serve(ctx context.Context, conn *websocket.Conn) linkAttemp
 	wrote := make(chan struct{})
 	go func() {
 		defer close(wrote)
-		_ = q.Serve(lctx, linkWriter{conn: conn, counts: &l.stats})
+		// A write that failed ends the link; one the link's own end cut
+		// short is not a failure. The line names the error's class, never
+		// its text.
+		if err := q.Serve(lctx, linkWriter{conn: conn, counts: &l.stats}); lctx.Err() == nil {
+			l.log.Warn("LINK-WRITE-FAILED", "error", errorClass(err))
+		}
 		cancel()
 	}()
 	version, common := call.Choose(call.Accepted, hello.LinkVersions)
