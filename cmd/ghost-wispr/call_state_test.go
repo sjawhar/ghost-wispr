@@ -326,7 +326,8 @@ func TestAPiRestartInACallHoldsTheGate(t *testing.T) {
 	})
 	t.Run("the link main wires holds at once", func(t *testing.T) {
 		dir := t.TempDir()
-		newLinkRigWith(t, linkRigOptions{dir: dir}).inACall(call.CallLive)
+		// The call is kept by this build (piBuild), as main's link keeps it.
+		newLinkRigWith(t, linkRigOptions{dir: dir, build: piBuild}).inACall(call.CallLive)
 		r := newLinkRigWith(t, linkRigOptions{dir: dir, wired: true})
 		if !r.gate.isClosed() || !r.gate.isLinkHeld() || r.link.State().State != call.CallLive {
 			t.Errorf("as wireCallLink returns after a restart in a live call: the gate closed %t, held %t, the call %+v; want held and live",
