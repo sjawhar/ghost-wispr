@@ -261,6 +261,17 @@ if [[ ${1:-} == -n ]]; then
       shift
       exec install "$@"
       ;;
+    # The nightly update puts each system file in place durably: mkdir, sync, mv and rm, each on a
+    # path in the system root.
+    mkdir | sync | mv | rm)
+      for argument in "${@:2}"; do
+        if [[ $argument != -* && $argument != "$GHOST_WISPR_SYSTEM_ROOT"/* ]]; then
+          error "a $1 outside the system root" -n "$@"
+          exit 1
+        fi
+      done
+      exec "$@"
+      ;;
     udevadm) ;;
     systemctl)
       if [[ ${*:2} == 'restart systemd-journald' ]]; then

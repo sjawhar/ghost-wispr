@@ -557,9 +557,24 @@ reconcile_certificate_journal() {
     "$CERTIFICATE_JOURNAL"
 }
 
-# sudo_install SOURCE PATH installs a system file with sudo -n, under its bound.
+# sudo_install SOURCE PATH installs a system file with sudo -n, mode 0644, as pi-lib.sh's
+# durable_rename puts a file in place: it makes PATH's directory, as install -D did, copies SOURCE
+# beside PATH under a dot name that no reader of the directory takes (udev reads *.rules, logind and
+# journald *.conf), syncs the copy, renames it over PATH, and syncs the directory. A power cut then
+# leaves the old file or the whole new one: an empty udev rule would leave the blink(1) and the Jabra
+# without their permissions until a later update. Each sudo -n call runs under its 30 s bound. A copy
+# that did not go in place is removed.
 sudo_install() {
-  timeout 30s sudo -n install -D -m 0644 -- "$1" "$2"
+  local dir tmp
+  dir=$(dirname -- "$2")
+  tmp=$dir/.${2##*/}.tmp
+  timeout 30s sudo -n mkdir -p -- "$dir" || return 1
+  if ! { timeout 30s sudo -n install -m 0644 -- "$1" "$tmp" && timeout 30s sudo -n sync -- "$tmp" \
+    && timeout 30s sudo -n mv -f -- "$tmp" "$2"; }; then
+    timeout 30s sudo -n rm -f -- "$tmp" || true
+    return 1
+  fi
+  timeout 30s sudo -n sync -- "$dir"
 }
 
 # reload_system NAME... reloads udev after the udev rule changed, restarts logind after the logind

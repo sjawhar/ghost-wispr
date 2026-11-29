@@ -420,8 +420,10 @@ EOF
 cat >"$bin/sudo" <<'EOF'
 #!/usr/bin/env bash
 # The fake sudo. It refuses a call without -n, which would wait for a password where nobody can
-# type one. It runs install for real, into GHOST_WISPR_SYSTEM_ROOT alone, and tailscale (the fake),
-# and logs every call with the timeout it runs under, udevadm with the udev rule it would read, the
+# type one. It runs install, mkdir, sync, mv and rm for real (sync, mv and rm through the fakes on
+# PATH, which log them in fs.log), each on paths in GHOST_WISPR_SYSTEM_ROOT alone, and tailscale (the
+# fake), and logs every call with the timeout it runs under, each path past the system root,
+# udevadm with the udev rule it would read, the
 # logind restart with the logind setting, and the journald restart and the journal's flush with the
 # journald setting, in $TEST_STATE/sudo.log. The journald restart, the flush, the rotation and
 # journalctl's read of journald's usage line go to the fake journald ($TEST_FAKES/journald, state in
@@ -471,6 +473,16 @@ case ${1:-} in
     made_to_fail "install ${destination#"$system_root"}"
     printf 'timeout=%s install %s\n' "$under" "${destination#"$system_root"}" >>"$state/sudo.log"
     exec install "${@:2}"
+    ;;
+  mkdir | sync | mv | rm)
+    line=$1
+    for argument in "${@:2}"; do
+      [[ $argument == -* || $argument == "$system_root"/* ]] || unexpected "$@"
+      line+=" ${argument#"$system_root"}"
+    done
+    made_to_fail "$line"
+    printf 'timeout=%s %s\n' "$under" "$line" >>"$state/sudo.log"
+    exec "$@"
     ;;
   udevadm)
     made_to_fail "udevadm ${*:2}"
@@ -795,7 +807,8 @@ if [[ ${1:-} == bash && ${2:-} == -c && ${3:-} == 'exec 3<>/dev/tcp/'* ]]; then
   exit 0
 fi
 hang=$state/timeout-hang.$$
-rm -f -- "$hang"
+# Its own mark goes with the real rm, so that fs.log holds only the calls of the command it runs.
+/bin/rm -f -- "$hang"
 # The command's error output is the caller's; the shell's own notes on its job, such as one that a
 # signal ended, go nowhere, as a real timeout prints none.
 exec 3>&2 2>/dev/null
@@ -821,7 +834,7 @@ while kill -0 "$child" 2>/dev/null; do
 done
 wait "$child"
 status=$?
-rm -f -- "$hang"
+/bin/rm -f -- "$hang"
 status=${ended:-$status}
 case $status in
   124) echo $(($(<"$state/clock") + want)) >"$state/clock" ;;
@@ -1538,11 +1551,16 @@ for line in "timeout=30s udevadm control --reload rules=$rules_sum" "timeout=30s
   "timeout=30s journalctl --flush journald=$journald_sum" 'timeout=10s tailscale serve status --json'; do
   grep -Fqx -- "$line" "$state/sudo.log" || fail "whole-set: sudo ran no $line: $(<"$state/sudo.log")"
 done
-# Each sudo -n install runs under its 30 s bound, as each sudo -n call does (R8).
+# Each system file goes in place as durable_rename puts a file in place, each sudo -n call under its
+# 30 s bound (R8): its directory made, a copy beside it, that copy synced, renamed over it, and the
+# directory synced (durable-writes checks the order).
 for path in /etc/udev/rules.d/99-ghost-wispr.rules /etc/systemd/logind.conf.d/50-ghost-wispr-power-key.conf \
   /etc/systemd/journald.conf.d/90-ghost-wispr.conf; do
-  [[ $(grep -cFx -- "timeout=30s install $path" "$state/sudo.log") == 1 ]] \
-    || fail "whole-set: sudo -n install did not install $path once, under its 30 s bound: $(<"$state/sudo.log")"
+  tmp=${path%/*}/.${path##*/}.tmp
+  for line in "mkdir -p -- ${path%/*}" "install $tmp" "sync -- $tmp" "mv -f -- $tmp $path" "sync -- ${path%/*}"; do
+    [[ $(grep -cFx -- "timeout=30s $line" "$state/sudo.log") == 1 ]] \
+      || fail "whole-set: sudo -n did not run $line once, under its 30 s bound: $(<"$state/sudo.log")"
+  done
 done
 awk '/udevadm control --reload/ { r = NR } /udevadm trigger/ { t = NR } END { exit !(r && t && r < t) }' "$state/sudo.log" \
   || fail "whole-set: udev was not reloaded before its trigger: $(<"$state/sudo.log")"
@@ -1837,11 +1855,15 @@ journald_sum=$(sha "$(installed_path journald-ghost-wispr.conf)")
   && $(grep 'systemd-journald' "$state/sudo.log" | tail -n1) == "timeout=30s systemctl restart systemd-journald journald=$journald_sum" \
   && $(grep 'journalctl --flush' "$state/sudo.log" | tail -n1) == "timeout=30s journalctl --flush journald=$journald_sum" ]] \
   || fail "rollback-whole-set: udev, logind and journald did not read the restored files: $(<"$state/sudo.log")"
-# Each sudo -n install, the release's and the rollback's, ran under its 30 s bound.
+# Each system file went in place durably, the release's and the rollback's, each sudo -n call under
+# its 30 s bound.
 for path in /etc/udev/rules.d/99-ghost-wispr.rules /etc/systemd/logind.conf.d/50-ghost-wispr-power-key.conf \
   /etc/systemd/journald.conf.d/90-ghost-wispr.conf; do
-  [[ $(grep -cFx -- "timeout=30s install $path" "$state/sudo.log") == 2 ]] \
-    || fail "rollback-whole-set: sudo -n install did not install $path for the release and again for the rollback, each under its 30 s bound: $(<"$state/sudo.log")"
+  tmp=${path%/*}/.${path##*/}.tmp
+  for line in "install $tmp" "sync -- $tmp" "mv -f -- $tmp $path"; do
+    [[ $(grep -cFx -- "timeout=30s $line" "$state/sudo.log") == 2 ]] \
+      || fail "rollback-whole-set: sudo -n did not run $line for the release and again for the rollback, each under its 30 s bound: $(<"$state/sudo.log")"
+  done
 done
 
 # A step after the swap that fails rolls the set back as a failed version check does: the install
@@ -1879,9 +1901,10 @@ step_fails() {
     && (-z $last_journald || $last_journald == "timeout=30s journalctl --flush journald=$(sha "$(installed_path journald-ghost-wispr.conf)")") ]] \
     || fail "$what: the user manager, udev, logind and journald did not read the restored files: $(cat -- "$state/systemctl.log" "$state/sudo.log")"
 }
-step_fails 'install of the logind setting' fail-sudo 'install /etc/systemd/logind.conf.d/50-ghost-wispr-power-key.conf' \
+step_fails 'install of the logind setting' fail-sudo 'install /etc/systemd/logind.conf.d/.50-ghost-wispr-power-key.conf.tmp' \
   "could not install the release's files"
-step_fails 'install of the journald setting' fail-sudo 'install /etc/systemd/journald.conf.d/90-ghost-wispr.conf' \
+step_fails 'rename of the journald setting' fail-sudo \
+  'mv -f -- /etc/systemd/journald.conf.d/.90-ghost-wispr.conf.tmp /etc/systemd/journald.conf.d/90-ghost-wispr.conf' \
   "could not install the release's files"
 # The first daemon-reload is the refusal check's, before any change; the second follows the swap.
 step_fails "user manager's reload" fail-daemon-reload-at 2 'could not reload the user manager'
@@ -3767,13 +3790,14 @@ planted_log 2
 
 durable_broken=''
 # expect_durable WHAT [rename PATH | remove PATH]...: the run's renames into, and removals from, the
-# deploy and unit directories keep the order (testdata/durable-writes), and it renamed a file onto
-# each PATH after rename, and removed each PATH after remove. Each break goes into durable_broken, so
-# that the case names them all at its end.
+# deploy and unit directories and the three system files' directories keep the order
+# (testdata/durable-writes), and it renamed a file onto each PATH after rename, and removed each PATH
+# after remove. Each break goes into durable_broken, so that the case names them all at its end.
 expect_durable() {
   local what=$1 result
   shift
-  result=$("$durable" "$state/fs.log" "$opt" "$units" 2>&1) || durable_broken+="$what: $result"$'\n'
+  result=$("$durable" "$state/fs.log" "$opt" "$units" "$root/etc/udev/rules.d" "$root/etc/systemd/logind.conf.d" \
+    "$root/etc/systemd/journald.conf.d" 2>&1) || durable_broken+="$what: $result"$'\n'
   while (($#)); do
     awk -v kind="$1" -v target="$2" '$1 == (kind == "rename" ? "mv" : "rm") && $NF == target { found = 1 } END { exit !found }' \
       "$state/fs.log" || durable_broken+="$what: no $1 of $2"$'\n'
@@ -3803,10 +3827,7 @@ grep -Fqx "mv -f -- $units/.ghost-wispr.service.new $units/ghost-wispr.service" 
   || fail "$what: put_in_place did not copy the unit beside it, on the other file system: $(<"$state/fs.log")"
 names=()
 for file in "${set_files[@]}" .env ghost-wispr device.crt device.crt.version; do
-  case $file in
-    99-ghost-wispr.rules | logind-power-key.conf | journald-ghost-wispr.conf) ;;
-    *) names+=(rename "$(installed_path "$file")") ;;
-  esac
+  names+=(rename "$(installed_path "$file")")
   names+=(rename "$opt/$file.prev")
 done
 expect_durable "$what" "${names[@]}" rename "$opt/device.crt.version.new" remove "$opt/device.crt.version.new" \
@@ -3838,10 +3859,7 @@ expect_run "$what" 10
 expect_installed_is "$what" "$work_dir/before-a" "${set_files[@]}" .env ghost-wispr device.crt device.crt.version
 names=()
 for file in "${set_files[@]}" .env ghost-wispr; do
-  case $file in
-    99-ghost-wispr.rules | logind-power-key.conf | journald-ghost-wispr.conf) ;;
-    *) names+=(rename "$(installed_path "$file")") ;;
-  esac
+  names+=(rename "$(installed_path "$file")")
 done
 expect_durable "$what" "${names[@]}" rename "$opt/device.crt" rename "$opt/device.crt.version"
 # A rollback to a Pi that had no version file removes the one the refresh put in.

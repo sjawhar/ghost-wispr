@@ -51,8 +51,9 @@ written in full beside its target, synced to the card, renamed over the target, 
 directory is synced. So after a power cut each such file, `.env` and `device.crt` among them, is the
 old file or the whole new one, never an empty one, and so is each `.prev` copy. The sync is
 coreutils `sync FILE`, which syncs that one file or directory (Raspberry Pi OS Trixie has GNU
-coreutils 9.7; `sync FILE` came in 8.24). The three system files go in with `sudo -n install`, which
-does not sync them.
+coreutils 9.7; `sync FILE` came in 8.24). The nightly update puts the three system files in place the
+same way, each step with `sudo -n` under its 30 s bound: a copy beside the file under a dot name that
+udev, logind and journald do not read, synced, renamed over the file, and the directory synced.
 
 ## Prerequisites
 
