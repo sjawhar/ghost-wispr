@@ -64,43 +64,118 @@ func TestTheBotLeavesAfter2MinutesWithoutTheLink(t *testing.T) {
 	}
 }
 
-// R14: a bot made with a join_at still ahead would join a call the office
-// cannot reach. When the link goes down before its join_at, the bridge
-// removes it (DELETE /api/v1/bots/{id}, departBot's path), its end deciding
-// nothing, and a new bot comes once the link is back. Control: a bot already
-// in the call stays through the same loss.
-func TestAPendingBotIsRemovedWhenTheLinkGoesDownBeforeItsJoinAt(t *testing.T) {
-	t.Run("a bot scheduled for its join_at", func(t *testing.T) {
-		start := botT0.Add(4 * time.Minute)
-		h := newBotHarness(t, botCalEvent("ev1", start, start.Add(30*time.Minute)))
-		h.start()
-		h.linkUp(botPiHello(botTexts()))
-		created := h.api.createdSettings()
-		if len(created) != 1 || !created[0].JoinAt.Equal(start) {
-			t.Fatalf("bots made = %+v, want one with its join_at at the start", created)
-		}
-		id := h.api.callsOf("CreateBot")[0].ID
+// lostPendingBot starts a bridge whose event starts 4 minutes after it, puts
+// the link up, and gives the bot it made, scheduled for its join_at at the
+// event's start, and that join_at.
+func lostPendingBot(t *testing.T) (*botHarness, string, time.Time) {
+	t.Helper()
+	start := botT0.Add(4 * time.Minute)
+	h := newBotHarness(t, botCalEvent("ev1", start, start.Add(30*time.Minute)))
+	h.start()
+	h.linkUp(botPiHello(botTexts()))
+	created := h.api.createdSettings()
+	if len(created) != 1 || !created[0].JoinAt.Equal(start) {
+		t.Fatalf("bots made = %+v, want one with its join_at at the start", created)
+	}
+	return h, h.api.callsOf("CreateBot")[0].ID, start
+}
 
+// lostRemoved fails the test unless the bridge removed id alone, once, and
+// made it leave never.
+func lostRemoved(t *testing.T, h *botHarness, id string) botCall {
+	t.Helper()
+	removes := h.api.callsOf("Remove")
+	if len(removes) != 1 || removes[0].ID != id {
+		t.Fatalf("removals = %+v, want one of %s", removes, id)
+	}
+	if leaves := h.api.callsOf("Leave"); len(leaves) != 0 {
+		t.Fatalf("Leave calls = %+v, want the removal alone", leaves)
+	}
+	return removes[0]
+}
+
+// lostNotRemoved fails the test when the bridge removed a bot or made one
+// leave.
+func lostNotRemoved(t *testing.T, h *botHarness, when string) {
+	t.Helper()
+	for _, op := range []string{"Remove", "RemoveRefused", "Leave"} {
+		if calls := h.api.callsOf(op); len(calls) != 0 {
+			t.Fatalf("%s calls %s = %+v, want none", op, when, calls)
+		}
+	}
+}
+
+// R14: a bot made with a join_at still ahead would join a call the office
+// cannot reach. When the link is down at a tick from 60 s before the bot's
+// join_at on (Attendee launches a signed-in bot 25 s before it, so 35 s are
+// left for the call), the bridge removes it (DELETE /api/v1/bots/{id},
+// departBot's path), its end deciding nothing, and a new bot comes once the
+// link is back. The window is the bot's own join_at, from its creation or
+// Attendee's record, not the event's start, which can move after the bot
+// was made. Control: a bot already in the call stays through the same loss.
+func TestAPendingBotIsRemovedWhenTheLinkGoesDownBeforeItsJoinAt(t *testing.T) {
+	t.Run("the link down inside the last 60 s before its join_at", func(t *testing.T) {
+		h, id, joinAt := lostPendingBot(t)
+		h.advanceTo(joinAt.Add(-50 * time.Second))
+		lostNotRemoved(t, h, "while the link was up")
 		h.linkDown()
 		h.advance(time.Second)
-		if removes := h.api.callsOf("Remove"); len(removes) != 1 || removes[0].ID != id {
-			t.Fatalf("removals after the link went down = %+v, want one of %s", removes, id)
-		}
-		if n := len(h.api.callsOf("Leave")); n != 0 {
-			t.Fatalf("Leave calls = %d, want the removal alone", n)
-		}
-		h.advance(time.Minute)
+		lostRemoved(t, h, id)
+		h.advance(5 * time.Second)
 		if n := len(h.api.callsOf("CreateBot")); n != 1 {
 			t.Fatalf("bots made while the link is down = %d, want the removed one alone", n)
 		}
 		if h.cal.event("ev1").Done {
 			t.Fatal("the event is done after its bot was removed for the link")
 		}
-
 		h.linkUp(botPiHello(botTexts()))
-		created = h.api.createdSettings()
-		if len(created) != 2 || !created[1].JoinAt.Equal(start) {
-			t.Fatalf("bots made at the link's return = %+v, want a second with its join_at at the start", created)
+		created := h.api.createdSettings()
+		if len(created) != 2 || !created[1].JoinAt.IsZero() {
+			t.Fatalf("bots made at the link's return = %+v, want a second with no join_at, 44 s before the start", created)
+		}
+	})
+	t.Run("the link down since 4 minutes before its join_at", func(t *testing.T) {
+		h, id, joinAt := lostPendingBot(t)
+		h.linkDown()
+		h.advanceTo(joinAt.Add(-61 * time.Second))
+		lostNotRemoved(t, h, "with the link down until 61 s before the join_at")
+		h.advance(2 * time.Second)
+		if at := lostRemoved(t, h, id).At; at.Before(joinAt.Add(-60*time.Second)) || at.After(joinAt.Add(-59*time.Second)) {
+			t.Fatalf("the bot was removed %v before its join_at, want 60 s", joinAt.Sub(at))
+		}
+	})
+	t.Run("the event moved a minute later after its bot was made: the window follows the bot's join_at", func(t *testing.T) {
+		h, id, joinAt := lostPendingBot(t)
+		h.advanceTo(joinAt.Add(-3 * time.Minute))
+		h.cal.change("ev1", func(e *calendar.Event) { e.Start = joinAt.Add(time.Minute) })
+		h.advanceTo(joinAt.Add(-50 * time.Second)) // the passes take the move: 4 minutes away, the bot stays
+		lostNotRemoved(t, h, "after the event moved within 5 minutes")
+		h.linkDown()
+		h.advance(time.Second)
+		lostRemoved(t, h, id)
+	})
+	t.Run("a bot a restarted bridge adopted: the window follows Attendee's join_at", func(t *testing.T) {
+		joinAt := botT0.Add(4 * time.Minute)
+		ev := botCalEvent("ev1", joinAt.Add(time.Minute), joinAt.Add(31*time.Minute)) // moved a minute later after its bot was made
+		ev.Joins = 1
+		h := newBotHarness(t, ev)
+		h.api.bots = append(h.api.bots, &bot{ID: "bot_1", State: stateScheduled, EventID: "ev1", Nonce: "nonce-1", JoinAt: joinAt,
+			Events: []botEvent{{Type: "join_requested", At: botT0.Add(-time.Minute)}}})
+		h.start()
+		h.linkUp(botPiHello(botTexts()))
+		// A loss 3 minutes before Attendee's join_at is outside the window.
+		h.advanceTo(joinAt.Add(-3 * time.Minute))
+		h.linkDown()
+		h.advance(30 * time.Second)
+		lostNotRemoved(t, h, "with the link down from 3 minutes to 2 minutes 30 s before the join_at")
+		h.linkUp(botPiHello(botTexts()))
+		h.advanceTo(joinAt.Add(-50 * time.Second))
+		lostNotRemoved(t, h, "while the link was up")
+		h.linkDown()
+		h.advance(time.Second)
+		lostRemoved(t, h, "bot_1")
+		if n := len(h.api.callsOf("CreateBot")); n != 0 {
+			t.Fatalf("bots made beside the adopted one = %d, want none", n)
 		}
 	})
 	t.Run("a bot in the call (control)", func(t *testing.T) {
@@ -108,10 +183,27 @@ func TestAPendingBotIsRemovedWhenTheLinkGoesDownBeforeItsJoinAt(t *testing.T) {
 		h.inCall()
 		h.linkDown()
 		h.advance(30 * time.Second)
-		for _, op := range []string{"Remove", "RemoveRefused", "Leave"} {
-			if calls := h.api.callsOf(op); len(calls) != 0 {
-				t.Fatalf("%s calls for the bot in the call %s after the link went down = %+v, want none", op, id, calls)
-			}
-		}
+		lostNotRemoved(t, h, "for the bot in the call "+id+" after the link went down")
 	})
+}
+
+// A link that drops 4 minutes before a pending bot's join_at and is back 2
+// minutes before it never reached the bot's window: the bridge removes
+// nothing, the event's count of bots stays, and the same bot joins.
+func TestALinkBlipBeforeThePendingBotsWindowKeepsTheBot(t *testing.T) {
+	h, id, joinAt := lostPendingBot(t)
+	h.linkDown()
+	h.advanceTo(joinAt.Add(-2 * time.Minute))
+	h.linkUp(botPiHello(botTexts()))
+	h.advanceTo(joinAt.Add(10 * time.Second))
+	lostNotRemoved(t, h, "after a link down from 4 to 2 minutes before the join_at")
+	if joins := h.cal.event("ev1").Joins; joins != 1 {
+		t.Fatalf("the event's bots = %d, want the first alone", joins)
+	}
+	if got := h.inCall(); got != id {
+		t.Fatalf("the bot in the call = %s, want the scheduled one, %s", got, id)
+	}
+	if n := len(h.api.callsOf("CreateBot")); n != 1 {
+		t.Fatalf("bots made = %d, want the first alone", n)
+	}
 }

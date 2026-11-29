@@ -15,6 +15,13 @@ import (
 // carry the office, does not stay.
 const linkLostAfter = 2 * time.Minute
 
+// pendingRemoveLead is how long before its join_at a bot still scheduled
+// is removed when the link is down. Attendee launches a signed-in bot 25 s
+// before its join_at (spec, "The bot's settings"), so 60 s leaves 35 s for
+// the removal. A link that is back before then keeps the bot, and the
+// event's count of bots with it.
+const pendingRemoveLead = 60 * time.Second
+
 // linkAlive: a link is open, its hello came, and it shares a link version
 // with the bridge. Unlike linkReady it does not wait for the bridge's
 // answer to the hello, which may still wait on Recv: a link that is back
@@ -28,12 +35,14 @@ func (b *bridge) linkAlive() bool {
 }
 
 // watchLink acts, once a tick, on a link that is down. A bot still
-// scheduled for its join_at would join a call the office cannot reach: it
-// is removed at once, through cancel (DELETE /api/v1/bots/{id}, departBot),
-// and its end decides nothing. After linkLostAfter with the link down, the
-// call's bot gets the lost notice when it was admitted, then leaves for a
-// lost link. In both cases the next bot comes from a pass once the link is
-// back (R14).
+// scheduled for its join_at would join a call the office cannot reach: when
+// the link is down at a tick within pendingRemoveLead of its join_at, it is
+// removed, through cancel (DELETE /api/v1/bots/{id}, departBot), and its
+// end decides nothing; earlier, it is left as it is, and so is the event's
+// count of bots. A scheduled bot with no join_at known is removed at once.
+// After linkLostAfter with the link down, the call's bot, once launched,
+// gets the lost notice when it was admitted, then leaves for a lost link.
+// In both cases the next bot comes from a pass once the link is back (R14).
 func (b *bridge) watchLink(ctx context.Context, now time.Time) {
 	if b.linkAlive() {
 		b.linkDownAt = time.Time{}
@@ -47,6 +56,9 @@ func (b *bridge) watchLink(ctx context.Context, now time.Time) {
 		return
 	}
 	if lb.state == stateScheduled && lb.admitted.IsZero() {
+		if !lb.joinAt.IsZero() && now.Before(lb.joinAt.Add(-pendingRemoveLead)) {
+			return
+		}
 		lb.cancelled = true
 		b.log.Info(fmt.Sprintf("BOT-CANCEL bot=%s event=%s reason=link_down", lb.id, lb.event.ID))
 		b.cancel(ctx, lb)

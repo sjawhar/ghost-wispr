@@ -276,8 +276,8 @@ func TestDeleteDataStopsWhenTheDataIsAlreadyDeleted(t *testing.T) {
 // TestTheAttendeeClientReadsEveryPageOfBotsAndChat holds that the client
 // follows Attendee's cursor pages (CursorPagination, 25 a page,
 // bots/bots_api_views.py:137-139,1050-1052) to the last, and reads each bot's
-// state, its metadata's event id and nonce, its events oldest first, and each
-// chat line's id, sender, text and time.
+// state, its metadata's event id and nonce, its events oldest first, its
+// join_at (none when null), and each chat line's id, sender, text and time.
 func TestTheAttendeeClientReadsEveryPageOfBotsAndChat(t *testing.T) {
 	f := newFakeAttendeeServer(t)
 	bot1 := `{"id":"bot_1","metadata":{"event_id":"evt0001","nonce":"n1"},"meeting_url":"https://meet.google.com/abc-defg-hij","state":"joined_recording",` +
@@ -323,7 +323,7 @@ func TestTheAttendeeClientReadsEveryPageOfBotsAndChat(t *testing.T) {
 	wantBot1 := bot{ID: "bot_1", State: "joined_recording", EventID: "evt0001", Nonce: "n1", Events: []botEvent{
 		{Type: "join_requested", At: time.Date(2026, 12, 1, 16, 59, 35, 1000, time.UTC)},
 		{Type: "joined_meeting", At: time.Date(2026, 12, 1, 17, 0, 3, 0, time.UTC)},
-	}}
+	}, JoinAt: time.Date(2026, 12, 1, 17, 0, 0, 0, time.UTC)}
 	wantBot2 := bot{ID: "bot_2", State: "ended", Events: []botEvent{
 		{Type: "join_requested", At: time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)},
 		{Type: "leave_requested", SubType: "auto_leave_silence", At: time.Date(2026, 12, 1, 16, 0, 0, 500_000_000, time.UTC)},
@@ -366,7 +366,7 @@ func attendeeTestSameBots(t *testing.T, got, want []bot) {
 	}
 	for i := range want {
 		g, w := got[i], want[i]
-		same := g.ID == w.ID && g.State == w.State && g.EventID == w.EventID && g.Nonce == w.Nonce && len(g.Events) == len(w.Events)
+		same := g.ID == w.ID && g.State == w.State && g.EventID == w.EventID && g.Nonce == w.Nonce && g.JoinAt.Equal(w.JoinAt) && len(g.Events) == len(w.Events)
 		for j := 0; same && j < len(w.Events); j++ {
 			same = g.Events[j].Type == w.Events[j].Type && g.Events[j].SubType == w.Events[j].SubType && g.Events[j].At.Equal(w.Events[j].At)
 		}

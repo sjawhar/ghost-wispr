@@ -135,7 +135,7 @@ func (a *fakeAttendee) find(id string) *bot {
 }
 
 // CreateBot makes a bot as Attendee does: scheduled when it has a join_at,
-// else joining.
+// else joining, with its join_at in its record.
 //
 //nolint:gocritic // hugeParam: attendeeAPI passes botSettings by value
 func (a *fakeAttendee) CreateBot(_ context.Context, s botSettings) (bot, error) {
@@ -156,7 +156,7 @@ func (a *fakeAttendee) CreateBot(_ context.Context, s botSettings) (bot, error) 
 	if !s.JoinAt.IsZero() {
 		state = "scheduled"
 	}
-	b := &bot{ID: fmt.Sprintf("bot_%d", len(a.bots)+1), State: state, EventID: s.EventID, Nonce: s.Nonce,
+	b := &bot{ID: fmt.Sprintf("bot_%d", len(a.bots)+1), State: state, EventID: s.EventID, Nonce: s.Nonce, JoinAt: s.JoinAt,
 		Events: []botEvent{{Type: "join_requested", At: a.clock.Now()}}}
 	a.bots = append(a.bots, b)
 	a.created = append(a.created, s)

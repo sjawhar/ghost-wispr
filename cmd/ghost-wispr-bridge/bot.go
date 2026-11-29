@@ -241,10 +241,11 @@ type liveBot struct {
 	state      string // Attendee's last state of the bot that the bridge read
 	event      calendar.Event
 	created    time.Time // the bridge's CreateBot; for a bot a restarted bridge found, its record's first event, else the bridge's start; never zero
+	joinAt     time.Time // the join_at the bot was made with: the bridge's own settings, or Attendee's record; zero for none. The event's start may have moved since
 	adopted    bool      // a restarted bridge found the bot in Attendee's list
 	extra      bool      // a second live bot a restarted bridge found: it leaves, and only an end the bridge did not ask for decides its event
 	superseded bool      // an older bot of its event, or one whose event is done or gone: its end decides nothing
-	cancelled  bool      // removed before its admission, as its event no longer asks for it or the link went down before its join_at: its end decides nothing
+	cancelled  bool      // removed before its admission, as its event no longer asks for it or the link was down in the last 60 s before its join_at: its end decides nothing
 
 	admitted   time.Time // Attendee's admission; zero before
 	check      chatCheck
