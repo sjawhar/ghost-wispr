@@ -289,36 +289,41 @@ func TestCallInputCorrectsAtMost500ppm(t *testing.T) {
 }
 
 // TestCallInputDropsTheOldestBeyond300ms fails if the call input holds more
-// than 300 ms, or drops anything but the oldest audio to stay within it.
-// Twenty frames of 20 ms come at once: the five oldest go, and the speaker
-// plays the newest fifteen in order, and then silence.
+// than 300 ms, or drops anything but the oldest audio to stay within it. The
+// call starts at its target and a frame, five frames of 20 ms; once 10 ms of
+// the first has played, sixteen more come at once. The buffer keeps its
+// newest 300 ms: the rest of the frame under way and the five after it go,
+// and the speaker plays the newest fifteen in order, and then silence. (A
+// burst at a start drops down to the target and a frame instead.)
 func TestCallInputDropsTheOldestBeyond300ms(t *testing.T) {
 	s := newCallSim(48000, CallInputConfig{})
-	for k := range 20 {
+	for k := range 5 {
+		s.c.Push(uint32(k), callFrameOf(int16(100*(k+1))))
+	}
+	s.mix() // playback starts, and takes 10 ms of the first frame
+	for k := 5; k < 21; k++ {
 		s.c.Push(uint32(k), callFrameOf(int16(100*(k+1))))
 	}
 	if d := s.c.Depth(); d != 300*time.Millisecond {
-		t.Fatalf("depth = %v after 400 ms came at once, want 300 ms", d)
+		t.Fatalf("depth = %v after 320 ms came at once over the 90 ms held, want 300 ms", d)
 	}
-	if st := s.c.Stats(); st.Dropped != 5 || st.DroppedSamples != 5*callMixFrame {
-		t.Fatalf("dropped = %d frames, %d samples; want the 5 oldest, 2400 samples", st.Dropped, st.DroppedSamples)
+	if st := s.c.Stats(); st.Dropped != 5 || st.DroppedSamples != 5*callMixFrame+callMixFrame/2 {
+		t.Fatalf("dropped = %d frames, %d samples; want the rest of the first frame and the five after it: 5 frames, 2640 samples", st.Dropped, st.DroppedSamples)
 	}
 	var stream []int16
 	for range 50 {
 		stream = append(stream, s.mix()...)
 	}
-	first := slices.IndexFunc(stream, func(v int16) bool { return v != 0 })
-	if first < 0 {
-		t.Fatal("the call never played")
-	}
-	// Each frame of the call mix is 960 samples at 48 kHz: read each in its
-	// middle, away from the filter's edges.
+	// Each frame of the call mix is 960 samples at 48 kHz: read each near
+	// its middle, away from the filter's edges. The resampler's output lags
+	// what it takes by half its 32 taps, so the stream after the burst
+	// starts 32 samples before the first frame kept.
 	for k := range 15 {
-		if got, want := stream[first+480+960*k], int16(100*(k+6)); got != want {
-			t.Fatalf("frame %d of what played holds %d, want %d: the oldest five dropped and the rest in order", k, got, want)
+		if got, want := stream[480+960*k], int16(100*(k+7)); got != want {
+			t.Fatalf("frame %d of what played after the burst holds %d, want %d: the oldest dropped and the rest in order", k, got, want)
 		}
 	}
-	if tail := stream[first+960*15+64:]; slices.ContainsFunc(tail, func(v int16) bool { return v != 0 }) {
+	if tail := stream[960*15+96:]; slices.ContainsFunc(tail, func(v int16) bool { return v != 0 }) {
 		t.Fatal("the call played on past the 300 ms it held")
 	}
 }

@@ -20,12 +20,13 @@ type JitterStats struct {
 	Late     uint64 // frames that came after their time had played: not taken
 	Repeated uint64 // frames the buffer held already: not taken
 	Restarts uint64 // frames so far from the ones held, ahead or behind, that the buffer started again from them
-	// Dropped counts the audio dropped unplayed, oldest first, to keep the
-	// buffer within JitterLimit, in whole frames: DroppedSamples over a
-	// frame's samples. At the bound each new frame trims a few samples of the
-	// frame being read, so a trim drops part of a frame, and DroppedSamples
-	// is the exact amount. The times of frames that never came, dropped with
-	// them, are no audio and count in neither.
+	// Dropped counts the audio dropped unplayed, oldest first, in whole
+	// frames: DroppedSamples over a frame's samples. Audio goes beyond
+	// JitterLimit, and beyond the target and a frame when playback starts.
+	// At the bound each new frame trims a few samples of the frame being
+	// read, so a trim drops part of a frame, and DroppedSamples is the exact
+	// amount. The times of frames that never came, dropped with them, are no
+	// audio and count in neither.
 	Dropped, DroppedSamples uint64
 	// Missing counts the frame times played as silence because their frame
 	// had not come; Underruns the times the buffer ran empty while playing
@@ -41,16 +42,20 @@ type JitterStats struct {
 // order, so that playback can run on the player's clock while the frames come
 // with the network's delays. Its target is how long each frame waits from its
 // arrival to its playback: playback starts once the buffer holds its target
-// and a frame, so that the frame that came last waits the target, and so does
-// each frame after it while the clocks agree. A frame up to the target late
-// then still plays in its time, so a target at the 99.9th percentile of the
-// delay's change leaves 0.1 % of frames late. It waits so before its first
-// frame, and again each time it runs empty. It holds at most JitterLimit, and
-// drops the oldest audio beyond it. A frame that has not come by its time
-// plays as silence; a frame that comes after its time, or that it holds
-// already, is not taken; each is counted (JitterStats). It reads any number
-// of samples at a time, as a resampler takes them. It is not safe for
-// concurrent use: the caller locks around it.
+// and a frame, and from no more than that, so that the frame that came last
+// waits the target, and so does each frame after it while the clocks agree.
+// A frame up to the target late then still plays in its time, so a target at
+// the 99.9th percentile of the delay's change leaves 0.1 % of frames late. It
+// waits so before its first frame, and again each time it runs empty. A burst
+// that brings more by then, as the frames a stall of the link held back, has
+// its oldest audio dropped down to the target and a frame: started from all
+// of it, playback would run that much late until the drift control, at
+// 500 ppm, won it back. It holds at most JitterLimit, and drops the oldest
+// audio beyond it. A frame that has not come by its time plays as silence; a
+// frame that comes after its time, or that it holds already, is not taken;
+// each is counted (JitterStats). It reads any number of samples at a time, as
+// a resampler takes them. It is not safe for concurrent use: the caller locks
+// around it.
 type JitterBuffer struct {
 	frame         int   // samples in one frame
 	rate          int   // samples a second
@@ -206,15 +211,20 @@ func (b *JitterBuffer) held(n int64) bool { return n >= 0 && b.frameOf[b.slot(n)
 // Read fills dst with the next len(dst) samples: the frames' audio in
 // sequence order, silence for a frame that has not come by its time, and
 // silence until the buffer holds its target and a frame, which moves nothing.
-// A buffer that runs empty while playing waits so again.
+// Playback starts with that much held: the oldest audio beyond it goes. A
+// buffer that runs empty while playing waits so again.
 func (b *JitterBuffer) Read(dst []int16) {
 	frame := int64(b.frame)
 	for i := 0; i < len(dst); {
 		if !b.playing {
-			if !b.started || b.end-b.read < b.target+frame {
+			start := b.target + frame
+			if !b.started || b.end-b.read < start {
 				clear(dst[i:])
 				b.stats.Waited += uint64(len(dst) - i)
 				return
+			}
+			if over := b.end - b.read - start; over > 0 {
+				b.drop(b.read + over)
 			}
 			b.playing = true
 		}

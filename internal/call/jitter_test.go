@@ -102,10 +102,18 @@ func TestJitterBufferOrdersBySequence(t *testing.T) {
 
 // TestJitterBufferDropsTheOldestBeyondItsLimit fails if the buffer holds more
 // than JitterLimit from its read position to its newest frame's end, or drops
-// anything but the oldest audio to stay within it, or does not count it.
+// anything but the oldest audio to stay within it, or does not count it. The
+// frames past the limit come while it plays: a burst at a start drops down to
+// the target and a frame (TestJitterBufferStartsAgainAtItsTargetAfterAStall).
 func TestJitterBufferDropsTheOldestBeyondItsLimit(t *testing.T) {
 	b := NewJitterBuffer(mixRate, mixFrame, 80*time.Millisecond)
-	for k := range 20 { // 400 ms
+	for k := range 5 { // the target and a frame: playback starts
+		b.Push(uint32(k), level(int16(k+1), mixFrame))
+	}
+	if got := frameLevels(t, b, mixFrame, 1); got[0] != 1 {
+		t.Fatalf("the first frame read is %d, want frame 1", got[0])
+	}
+	for k := 5; k < 21; k++ { // 320 ms at once over the 80 ms held
 		b.Push(uint32(k), level(int16(k+1), mixFrame))
 		if d := b.Depth(); d > JitterLimit {
 			t.Fatalf("depth = %v after frame %d, over the %v limit", d, k, JitterLimit)
@@ -119,7 +127,7 @@ func TestJitterBufferDropsTheOldestBeyondItsLimit(t *testing.T) {
 	}
 	want := make([]int16, 15)
 	for k := range want {
-		want[k] = int16(k + 6)
+		want[k] = int16(k + 7)
 	}
 	if got := frameLevels(t, b, mixFrame, 15); !slices.Equal(got, want) {
 		t.Fatalf("frames played %v, want the newest 15: %v", got, want)
@@ -129,12 +137,14 @@ func TestJitterBufferDropsTheOldestBeyondItsLimit(t *testing.T) {
 	// from it, and what goes is the rest of the frame being read: half a
 	// frame of audio, no whole frame.
 	b = NewJitterBuffer(mixRate, mixFrame, 80*time.Millisecond)
-	for k := range 15 {
+	for k := range 5 {
 		b.Push(uint32(k), level(int16(k+1), mixFrame))
 	}
 	half := make([]int16, mixFrame/2)
 	b.Read(half)
-	b.Push(15, level(16, mixFrame))
+	for k := 5; k < 16; k++ {
+		b.Push(uint32(k), level(int16(k+1), mixFrame))
+	}
 	if d := b.Depth(); d > JitterLimit {
 		t.Fatalf("depth = %v with the read position mid-frame, over the %v limit", d, JitterLimit)
 	}
@@ -146,18 +156,86 @@ func TestJitterBufferDropsTheOldestBeyondItsLimit(t *testing.T) {
 	}
 }
 
+// TestJitterBufferStartsAgainAtItsTargetAfterAStall fails if, after a stall of
+// the link longer than the depth the buffer holds, playback starts again at
+// the depth the burst of held-back frames leaves, not at the target and a
+// frame. The link is TCP, so a stall holds back the frames behind it and they
+// come together when it ends: the buffer has run dry and waits, and the burst
+// brings the stall's length of audio at once. Started from all of it, the
+// call would play that much late until the drift control won it back at
+// 500 ppm: 120 ms takes 4 minutes. Started at the target and a frame, the
+// oldest of the burst, late already, goes and is counted. No stall, and a
+// stall shorter than the depth (60 ms), change nothing: no run dry, nothing
+// dropped. Frames are sent every 20 ms and read 10 ms at a time, on a
+// simulated clock of 10 ms ticks; a stall from 10 s holds back the frames sent
+// in it until its end.
+func TestJitterBufferStartsAgainAtItsTargetAfterAStall(t *testing.T) {
+	const target = 80 * time.Millisecond
+	const stallAt = 1000 // ticks
+	frameOf := func(seq uint32) int16 { return int16(seq%30000 + 1) }
+	for _, stall := range []int{0, 6, 20, 29} { // ticks
+		t.Run(fmt.Sprintf("a stall of %d ms", 10*stall), func(t *testing.T) {
+			b := NewJitterBuffer(mixRate, mixFrame, target)
+			read := make([]int16, mixRate/100)
+			var seq uint32
+			end := stallAt + stall
+			var burst time.Duration
+			for k := range 3000 { // 30 s
+				for {
+					at := 2 * int(seq) // sent at seq × 20 ms
+					if at >= stallAt && at < end {
+						at = end
+					}
+					if at > k {
+						break
+					}
+					b.Push(seq, level(frameOf(seq), mixFrame))
+					seq++
+				}
+				if k == end {
+					burst = b.Depth()
+				}
+				b.Read(read)
+				d := b.Depth()
+				if k == end && stall > 0 {
+					if d != target+10*time.Millisecond {
+						t.Fatalf("the stall's frames came to %v, and playback started again at %v: after its first 10 ms read the depth is %v, want %v", burst, d+10*time.Millisecond, d, target+10*time.Millisecond)
+					}
+					if newest := seq - 1; read[0] != frameOf(newest-4) {
+						t.Fatalf("playback started again with frame %d, want %d: the oldest of the newest five, the target and a frame", read[0], frameOf(newest-4))
+					}
+				}
+				if k >= 8 && (k < stallAt || k >= end) && (d < target || d > target+20*time.Millisecond) {
+					t.Fatalf("at %v the depth after a read is %v, want %v to %v: each frame waits the target", time.Duration(k)*10*time.Millisecond, d, target, target+20*time.Millisecond)
+				}
+			}
+			st := b.Stats()
+			if dry := stall*10 > 80; !dry {
+				if st.Underruns != 0 || st.DroppedSamples != 0 {
+					t.Fatalf("stats = %+v; a stall the depth covers runs nothing dry and drops nothing", st)
+				}
+				return
+			}
+			if want := samplesIn(burst-target-20*time.Millisecond, mixRate); st.Underruns != 1 || st.DroppedSamples != uint64(want) {
+				t.Fatalf("stats = %+v; want one run dry, and the %d samples of the %v burst beyond the target and a frame dropped", st, want, burst)
+			}
+		})
+	}
+}
+
 // TestJitterBufferCountsTheAudioItDrops fails if the dropped counts are not
 // the audio the buffer lost to its bound. Frames come every 20 ms, every 50th
 // lost on the way, and playback takes them 0.5 % slower, as a resampler at
 // the bound of its correction against a bridge further off would: 10 ms reads
-// of 238 or 239 samples, for a simulated minute from a buffer at its 300 ms
-// bound. It loses about 0.5 % of a minute to the bound (7164 samples, 15
-// frames), less the lost frames' share. Each frame that comes then trims a few
-// samples of the frame being read, so a count of the frames a trim touches
-// reads thousands, and a count of the samples a trim passes counts the times
-// of lost frames as audio. The audio lost is measured apart from the counts:
-// every sample pushed, less every sample of a frame that played once the
-// buffer is read out.
+// of 238 or 239 samples, for a simulated minute. The buffer starts at its
+// target and a frame, and ten more frames at once take it to 290 ms, near its
+// 300 ms bound, while it plays. It loses about 0.5 % of a minute to the bound
+// (7164 samples, 15 frames), less the lost frames' share. Each frame that
+// comes then trims a few samples of the frame being read, so a count of the
+// frames a trim touches reads thousands, and a count of the samples a trim
+// passes counts the times of lost frames as audio. The audio lost is measured
+// apart from the counts: every sample pushed, less every sample of a frame
+// that played once the buffer is read out.
 func TestJitterBufferCountsTheAudioItDrops(t *testing.T) {
 	const slow = 1.005
 	b := NewJitterBuffer(mixRate, mixFrame, 80*time.Millisecond)
@@ -179,7 +257,13 @@ func TestJitterBufferCountsTheAudioItDrops(t *testing.T) {
 			}
 		}
 	}
-	for range 15 { // at the bound from the start
+	// Playback starts at the target and a frame, and ten more frames at once
+	// take the buffer near its bound while it plays.
+	for range 5 {
+		push()
+	}
+	readOut(len(read))
+	for range 10 {
 		push()
 	}
 	// Before read k, at k × 10 ms, every frame due by then has come: frame
