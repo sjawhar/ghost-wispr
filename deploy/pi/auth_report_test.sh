@@ -54,12 +54,22 @@ cat "$TEST_JOURNAL"
 EOF
 chmod +x "$work_dir/bin/ssh" "$work_dir/bin/sudo" "$work_dir/bin/journalctl"
 
-# entry TIME MSG prints one journal entry of the app: the app's JSON log line as its MESSAGE.
+# Each app line of the fixture goes through logging.New, the logger ghost-wispr.service writes its
+# journal with (deploy/pi/journalrecords), so a report that reads a key the service does not write
+# reads nothing, and fails here.
+repo_root=$(cd -- "$script_dir/../.." && pwd)
+(cd -- "$repo_root" && go build -race=false -o "$work_dir/journal-records" ./deploy/pi/journalrecords) \
+  || fail "cannot build deploy/pi/journalrecords, which needs Go"
+
+# entry TIME MSG prints one journal entry of the app: the line the service's logger writes for a
+# record of MSG, as its MESSAGE.
 entry() {
-  local us
-  us=$(($(date -u -d "$1" +%s) * 1000000 + 123456))
-  jq -cn --arg us "$us" --arg msg "$2" \
-    '{__REALTIME_TIMESTAMP: $us, MESSAGE: ({time: "t", level: "WARN", msg: $msg, module: "server"} | tojson)}'
+  local seconds line
+  seconds=$(date -u -d "$1" +%s)
+  line=$(jq -cn --argjson ns "$((seconds * 1000000000))" --arg msg "$2" \
+    '{time_ns: $ns, level: "WARN", msg: $msg, attrs: [["module", "server"]]}' | "$work_dir/journal-records") \
+    || fail "journal-records refused the record of $1"
+  jq -cn --arg us "$((seconds * 1000000 + 123456))" --arg line "$line" '{__REALTIME_TIMESTAMP: $us, MESSAGE: $line}'
 }
 
 # The fixture: 2026-11-25 has two AUTH-COUNT lines, two would-refuse lines of one caller, one of
@@ -124,7 +134,8 @@ grep -Eq '^_SYSTEMD_USER_UNIT=ghost-wispr.service .*--since=2026-11-25 00:00:00 
   || fail "two-days: journalctl ran as: $(<"$case_dir/journal-argv")"
 grep -Fq 'ghost-wispr@ghost-wispr.example-tailnet.ts.net' "$case_dir/ssh-argv" || fail "two-days: ssh ran as: $(<"$case_dir/ssh-argv")"
 
-# One day with its counts and no caller left: exit 0.
+# One day with its counts and callers the table would refuse: exit 1. The same day with no such
+# caller: exit 0.
 rc=0
 run_case one-day --since 2026-11-25 --until 2026-11-25 || rc=$?
 ((rc == 1)) || fail "one-day: exit $rc, want 1 (callers the table would refuse remain): $(<"$case_dir/out") $(<"$case_dir/err")"

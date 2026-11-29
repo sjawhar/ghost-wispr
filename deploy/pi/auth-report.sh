@@ -85,15 +85,15 @@ if ((status != 0)); then
   exit 3
 fi
 
-# Each app line is a journal entry whose MESSAGE is the app's JSON log line; its msg is what the
-# authorization logged. A MESSAGE that is not that JSON, and a msg that does not begin with AUTH-,
-# are not the authorization's.
+# Each app line is a journal entry whose MESSAGE is the app's JSON log line, as logging.New writes
+# it: the record's text is its "message" key, what the authorization logged. A MESSAGE that is not
+# that JSON, and a message that does not begin with AUTH-, are not the authorization's.
 jq -R -c 'fromjson? | select(type == "object")
   | (.__REALTIME_TIMESTAMP | tonumber?) as $us
   | (.MESSAGE | if type == "string" then (fromjson? // null) else null end) as $line
-  | select($us != null and ($line | type) == "object" and ($line.msg | type) == "string")
-  | select($line.msg | startswith("AUTH-"))
-  | {day: ($us / 1000000 | floor | strftime("%Y-%m-%d")), msg: $line.msg}' "$tmp/journal" >"$tmp/lines"
+  | select($us != null and ($line | type) == "object" and ($line.message | type) == "string")
+  | select($line.message | startswith("AUTH-"))
+  | {day: ($us / 1000000 | floor | strftime("%Y-%m-%d")), msg: $line.message}' "$tmp/journal" >"$tmp/lines"
 
 jq -r -s --args '
   def quoted: "\"(?:[^\"\\\\]|\\\\.)*\"";
