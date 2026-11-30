@@ -121,6 +121,38 @@ func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
 	}
 }
 
+// TestAClientTimeoutIsLoggedAsItsBound fails if a call that the Dispatch
+// client's own Timeout ends is logged as anything but why=bound: Go's client
+// also ends such a call through Request.Cancel, which can return before the
+// request's context reports its deadline. Sol's review of #216 saw 17 of 400
+// such calls logged why=error. It makes 300 calls with a 4 ms Timeout.
+func TestAClientTimeoutIsLoggedAsItsBound(t *testing.T) {
+	held := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	t.Cleanup(held.Close)
+	var logs bytes.Buffer
+	httpClient := newDispatchHTTP(slog.New(slog.NewTextHandler(&logs, nil)))
+	httpClient.Timeout = 4 * time.Millisecond
+	client, err := dispatch.NewClient(held.URL, strings.Repeat("k", 8), httpClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 300 {
+		if _, err := client.Search(context.Background(), "purple elephant budget", 5); err == nil {
+			t.Fatal("control: the search answered")
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	bound := 0
+	for _, line := range lines {
+		if strings.Contains(line, "failed=true why=bound") {
+			bound++
+		}
+	}
+	if bound == 0 || bound != len(lines) {
+		t.Fatalf("%d of %d calls the client's Timeout ended logged why=bound:\n%s", bound, len(lines), strings.Join(lines[:min(len(lines), 5)], "\n"))
+	}
+}
+
 // TestDispatchRoutes fails if a path is named by anything but its route.
 func TestDispatchRoutes(t *testing.T) {
 	for path, want := range map[string]string{
