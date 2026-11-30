@@ -49,7 +49,19 @@ check_failed() {
   failures=$((failures + 1))
 }
 
-root=$(mktemp -d)
+# Every file of the run, the fakes' and the driver's, lives in memory, in /dev/shm. The fakes keep
+# the hardware's pace with file writes and renames, and a busy disk stalls those: on the near-full
+# XFS of a 288-CPU development machine a rename took 41 ms at the median and 168 ms at the most
+# over a minute, and held a fake service in the kernel for over 150 s once, while in /dev/shm the
+# most was 0.6 ms (2026-11-29). A run holds about 75 MB at its end; the test asks for 256 MB free.
+shm_kind=$(stat -f -c %T /dev/shm 2>/dev/null)
+shm_free_kb=$(df -k --output=avail /dev/shm 2>/dev/null | tail -n 1)
+if [[ $shm_kind != tmpfs || ! ${shm_free_kb// /} =~ ^[0-9]+$ ]] || ((shm_free_kb < 256 * 1024)); then
+  printf 'voice acceptance test: /dev/shm is %s with %s KB free; its fakes need a memory filesystem (tmpfs) with 256 MB free to keep their pace\n' \
+    "${shm_kind:-missing}" "${shm_free_kb:-no}"
+  exit 1
+fi
+root=$(mktemp -d -p /dev/shm)
 cleanup() {
   local pid_file
   for pid_file in "$root"/*/state/main.pid; do
@@ -113,6 +125,9 @@ CLOCK = 1.0002 if "clock-fast" in SCENARIO else 0.9998 if "clock-slow" in SCENAR
 # the buffer and 1 ms, as accept-voice.sh's capture_buffer computes it.
 CAPTURE_BUFFER_FRAMES = 240000 if "capture-buffer-5000" in SCENARIO else 12000 if "capture-buffer-250" in SCENARIO else 1920
 FAKE_RESIDENCY_MS = (CAPTURE_BUFFER_FRAMES + 2 * 480) // 48 + 1
+# How far behind the capture the fake arecord keeps its file: 50 ms with arecord-behind, 100 ms with
+# arecord-behind-100, as a loaded machine holds an arecord back.
+BEHIND_MS = 100 if "arecord-behind-100" in SCENARIO else 50 if "arecord-behind" in SCENARIO else 0
 # The scenarios whose rig capture loses audio (capture-gap items in the timeline), as an overrun does.
 CAPTURE_GAPS = {"capture-gap", "capture-gap-after-stop-100", "capture-gap-after-stop-300"}
 
@@ -499,6 +514,21 @@ def process_state(pid):
         return "gone"
 
 
+def samplers_of(path):
+    """The driver's samplers of the recording at PATH: every other process whose arguments hold
+    "record" and PATH."""
+    found = []
+    for pid in os.listdir("/proc"):
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as c:
+                argv = c.read().split(b"\0")
+        except OSError:
+            continue
+        if pid.isdigit() and int(pid) != os.getpid() and b"record" in argv and path.encode() in argv:
+            found.append(int(pid))
+    return found
+
+
 def stop():
     """As systemd stops the unit (systemd.kill(5)): SIGTERM and right after it SIGCONT, so that a
     stopped process can end too; SIGKILL once STOP_TIMEOUT has passed; then wait until the process
@@ -570,30 +600,59 @@ def service():
             else:
                 time.sleep(0.5)
         return
-    # The speaker's /proc status, which this loop rewrites from the timeline. The voice's stops and
-    # the XRUNs are this process's own to apply (drop, show_xrun): each waits on what the status has
-    # shown, not on how soon this loop or a reader of the status runs.
+    # The speaker's /proc status, which this loop rewrites from the timeline when it changes. The
+    # voice's stops and the XRUNs are this process's own to apply (drop, show_xrun): each waits on
+    # what the status has shown, not on how soon this loop or a reader of the status runs. The loop
+    # sleeps until the status can next change or a request comes due (next_change), and looks for
+    # new timeline items every 20 ms in between: the voice appends its items as a clip begins,
+    # ahead of the sounds and requests they hold. So a service whose case has ended neither
+    # rewrites its status nor spins.
     status = os.path.join(ASOUND, "card3", "pcm0p", "sub0", "status")
-    size, items, done = -1, [], set()
+    # late-apply: the service gets to each stop request 7 s after it is due, as a service its
+    # machine's load holds up would.
+    held = 7000 if "late-apply" in SCENARIO else 0
+    size, items, done, shown, wake = -1, [], set(), None, 0
     while test_running():
         try:
             current = os.path.getsize(spath("timeline.jsonl"))
         except OSError:
             current = 0
-        if current != size:
-            size = current
-            items = timeline()
         t = now_ms()
-        # late-apply: the service gets to each stop request 7 s after it is due, as a service its
-        # machine's load holds up would.
-        held = 7000 if "late-apply" in SCENARIO else 0
-        due = [i for i in items if i["kind"] in ("stop-request", "xrun") and i["pid"] == os.getpid() and i["due"] + (held if i["kind"] == "stop-request" else 0) <= t and i["id"] not in done]
-        if due:
-            done.add(due[0]["id"])
-            (show_xrun if due[0]["kind"] == "xrun" else drop)(status, items, due[0])
-            continue
-        replace_status(status, status_text(items, t))
-        time.sleep(0.003)
+        if current != size or t >= wake:
+            if current != size:
+                size = current
+                items = timeline()
+            due = [i for i in items if i["kind"] in ("stop-request", "xrun") and i["pid"] == os.getpid() and i["due"] + (held if i["kind"] == "stop-request" else 0) <= t and i["id"] not in done]
+            if due:
+                done.add(due[0]["id"])
+                (show_xrun if due[0]["kind"] == "xrun" else drop)(status, items, due[0])
+                shown, wake = None, 0
+                continue
+            text = status_text(items, t)
+            if text != shown:
+                replace_status(status, text)
+                shown = text
+            wake = next_change(items, t, done, held)
+        time.sleep(max(1, min(wake - now_ms(), 20)) / 1000)
+
+
+def next_change(items, t, done, held):
+    """The first time after T at which status_text can change or a stop or an XRUN comes due: a
+    sound's start (as slow-status shows it) or end, its cut and the rewind's idle close after it,
+    every millisecond while a stream drains, and each request's due time (HELD later for a stop).
+    FAR when nothing will."""
+    late = 3000 if "slow-status" in SCENARIO else 0
+    times = []
+    for i in items:
+        if i["kind"] == "sound":
+            times += [i["start"] + late, i["end"]]
+            if "cut_at" in i:
+                times += [i["cut_at"], i["cut_at"] + 300]
+                if i.get("drain") and i["cut_at"] <= t < i["end"]:
+                    times.append(t + 1)
+        elif i["kind"] in ("stop-request", "xrun") and i["pid"] == os.getpid() and i["id"] not in done:
+            times.append(i["due"] + (held if i["kind"] == "stop-request" else 0))
+    return min((x for x in times if x > t), default=FAR)
 
 
 def status_text(items, t):
@@ -1309,6 +1368,25 @@ def arecord(args):
         sys.stderr.flush()
         log_to("overruns", "%d %.3f" % (now_ms(), ms))
 
+    # last is the clock read of the loop's last pass (begun before the first), up to which every
+    # sample not lost is written; lag_until is when arecord-lag's lag ends. Both are None until the
+    # capture begins. worst is the longest a written sample has waited unwritten so far.
+    last = lag_until = None
+    worst = 0
+
+    def overran(now):
+        """Report an overrun when the oldest sample not yet in the file, captured at last (BEHIND_MS
+        before it with arecord-behind, which keeps the file that far back), has waited past the
+        buffer by NOW, as a real capture overruns once a captured sample waits unwritten longer
+        than its two periods, its buffer and the interrupt's 1 ms. NOW is read after the write
+        that holds the sample lands, so that a stall between a clock read and its write counts too.
+        arecord-lag reported its own overrun as its lag began, and its lag counts no more."""
+        nonlocal worst
+        held = now - last + BEHIND_MS
+        worst = max(worst, held)
+        if held > FAKE_RESIDENCY_MS and not (lag_until is not None and now < lag_until):
+            overrun(held)
+
     # arecord-terminal-stall (Sol's review of #149 at b7edd969): arecord stalls in a write of audio
     # it already read, its capture overruns, and the sampler is held up for as long. Stopped, arecord
     # ends the held write and closes the substream with no read that would report the overrun. The
@@ -1320,6 +1398,12 @@ def arecord(args):
     stalled = {"sampler": None, "until": None}
 
     def stopped(*_):
+        # Stopped while a sample waits unwritten past the buffer, as a loaded machine can leave the
+        # fake: the capture overran, though arecord reads no more to say so, and an anchor the
+        # sampler read in that wait must keep no floor. The fake reports it here (overran). The
+        # terminal stall shows its XRUN on the substream instead, as its case needs.
+        if last is not None and stalled["sampler"] is None:
+            overran(now_ms())
         if stalled["sampler"] is not None and substream:
             status_path = os.path.join(substream, "status")
             os.unlink(status_path)
@@ -1368,6 +1452,18 @@ def arecord(args):
         else:
             f.write(data)
             f.flush()
+    # sampler-late-N: the sampler's last read before arecord's header comes N ms or more before it,
+    # as a machine that holds the sampler back makes it. The fake stops the driver's sampler of this
+    # recording, waits until it shows as stopped and N ms more, writes its header, and lets the
+    # sampler go once its capture began: the recording's start, that last read, is then N ms early
+    # or more, and so is every early bound taken from the start alone.
+    late_ms = next((int(s[len("sampler-late-"):]) for s in SCENARIO if s.startswith("sampler-late-")), 0)
+    late_samplers = samplers_of(path) if late_ms else []
+    for pid in late_samplers:
+        os.kill(pid, signal.SIGSTOP)
+    while any(process_state(pid)[:7] in ("state R", "state S", "state D") for pid in late_samplers):
+        time.sleep(0.001)
+    time.sleep(late_ms / 1000)
     put(wav_header(0x7FFFFFFF), "wb")
     # The file's first sample is captured once its whole header is written, as arecord's first
     # read starts its capture only then, and stamped in whole milliseconds rounded up, so never
@@ -1378,35 +1474,30 @@ def arecord(args):
     # 8 s, and stops the driver and its sampler (the process that names this arecord and its file)
     # for as long, as a machine that holds them all back does: a sampler that polls on would give
     # up after 5 s. arecord-hold-200 holds the first sample, and what follows it, 200 ms before
-    # writing any, longer than a real arecord can without an overrun, so that a start taken from the
-    # first sample's landing fails at any load: the driver's start still comes no later than the
-    # sample. arecord-locked takes the search right off the file's directory for that hold, so that
-    # every read of its size fails there: a failed read taken for no file yet moves the start into
-    # the hold. arecord-lock-start takes it off for 200 ms from the capture's start with no hold,
-    # while the fake writes on through the fd it holds open, as arecord does: every read of the size
-    # fails there, yet no sample waits, so no overrun, and the recording stays continuous (Sol's
-    # review of #156 at d49d0fe7: cancel-locked's hold always overruns, so no case held the locked
-    # reads to the chime path); unlock is the folder, its mode and when it opens again.
+    # writing any, longer than a real arecord can without an overrun (overran reports it as the
+    # first write lands), so that a start taken from the first sample's landing fails at any load:
+    # the driver's start still comes no later than the sample. arecord-locked takes the search
+    # right off the file's directory for that hold, so that every read of its size fails there: a
+    # failed read taken for no file yet moves the start into the hold. arecord-lock-start takes it
+    # off for 200 ms from the capture's start with no hold, while the fake writes on through the fd
+    # it holds open, as arecord does: every read of the size fails there, yet no sample waits, so no
+    # overrun, and the recording stays continuous (Sol's review of #156 at d49d0fe7: cancel-locked's
+    # hold always overruns, so no case held the locked reads to the chime path); unlock is the
+    # folder, its mode and when it opens again.
     frozen = []
     unlock = None
     try:
         if "arecord-slow-start" in SCENARIO:
             time.sleep(1.5)
         if "arecord-freeze-8s" in SCENARIO:
-            frozen = [os.getppid()]
-            for pid in os.listdir("/proc"):
-                try:
-                    with open("/proc/%s/cmdline" % pid, "rb") as c:
-                        argv = c.read().split(b"\0")
-                except OSError:
-                    continue
-                if pid.isdigit() and int(pid) != os.getpid() and b"record" in argv and path.encode() in argv:
-                    frozen.append(int(pid))
+            frozen = [os.getppid()] + samplers_of(path)
             for pid in frozen:
                 os.kill(pid, signal.SIGSTOP)
             log_to("arecord-froze", " ".join(map(str, frozen)))
             time.sleep(8)
         begun = -(-time.monotonic_ns() // 1_000_000)
+        for pid in late_samplers:
+            os.kill(pid, signal.SIGCONT)
         log_to("recordings", "%s %d" % (path, begun))
         if "arecord-lock-start" in SCENARIO and f is not None:
             folder = os.path.dirname(os.path.abspath(path))
@@ -1414,8 +1505,6 @@ def arecord(args):
             os.chmod(folder, unlock[1] & ~0o111)
             log_to("arecord-locked", folder)
         if "arecord-hold-200" in SCENARIO:
-            # Held longer than the buffer: a real arecord overruns.
-            overrun(200)
             folder = mode = None
             if "arecord-locked" in SCENARIO:
                 folder = os.path.dirname(os.path.abspath(path))
@@ -1434,13 +1523,16 @@ def arecord(args):
         # arecord-overrun loses 250 ms of audio for good, as an arecord overrun does, so that every
         # later sound sits 250 ms earlier in the file (and the recordings log says so for render);
         # arecord-dies ends the recording 1 s later. From the start, arecord-behind keeps the file
-        # 50 ms behind for the whole recording, as a loaded machine does, so that every anchor is
-        # read 50 ms late and no later anchor makes up for it; 50 ms and the loop's 5 ms stay within
-        # the 61 ms a sample may wait unwritten with the Pi's buffer (FAKE_RESIDENCY_MS).
+        # 50 ms behind for the whole recording (BEHIND_MS), as a loaded machine does, so that every
+        # anchor is read 50 ms late and no later anchor makes up for it; 50 ms and the loop's 5 ms
+        # stay within the 61 ms a sample may wait unwritten with the Pi's buffer (FAKE_RESIDENCY_MS).
+        # arecord-behind-100 keeps it 100 ms behind, within the 271 ms of capture-buffer-250.
         # A real arecord overruns when a captured sample waits unwritten longer than its two periods,
-        # its buffer and the interrupt's 1 ms: the fake says so too when its own stall, with the lag
-        # it keeps, leaves a sample unwritten that long, as a loaded machine can hold the fake back.
-        aplays, lag_until, skip, last = read("aplays", "0"), None, 0, now_ms()
+        # its buffer and the interrupt's 1 ms: the fake says so too (overran) when a sample waits
+        # that long before the write that holds it lands, from the capture's start for the first
+        # write, as a loaded machine can hold the fake back anywhere: before a clock read, between
+        # it and its write, or before the first write.
+        aplays, lag_until, skip, last = read("aplays", "0"), None, 0, begun
         # capture-gap: the samples of a capture gap are never written (lost), and arecord reports
         # the overrun that lost them, once.
         lost, gap_reported = 0, False
@@ -1451,9 +1543,32 @@ def arecord(args):
         # then RUNNING again from a new trigger_time, as a prepare and start do; arecord-suspend
         # prints the suspend recovery arecord prints unless -q (alsa-utils aplay.c, suspend()).
         clipped, shown, said_unwatched = None, "RUNNING", False
+        write_stalls = 2 if "arecord-write-stall" in SCENARIO else 0
+        start_at_sampler, started_at = "arecord-start-at-sampler" in SCENARIO, None
         while True:
             time.sleep(0.005)
             t = now_ms()
+            # arecord-start-at-sampler: once the driver's sampler prints its start ("started US",
+            # the time of its last read before the header), the capture is dated from it, the
+            # earliest start the driver's evidence allows: every sample written so far moves that
+            # much earlier, the file catches up with silence, and render places each sound from that
+            # start (the recordings log's last entry). Each sample written so far then waited that
+            # much longer unwritten, so a wait past the buffer is reported now, as the capture would
+            # have overrun: no floor the sampler read can claim more than the fake gave.
+            if start_at_sampler and started_at is None:
+                try:
+                    with open(path + ".sampler") as g:
+                        said = re.search(r"^started ([0-9]+)$", g.read(), re.M)
+                except OSError:
+                    said = None
+                if said:
+                    started_at = -(-int(said.group(1)) // 1000)
+                    shift = begun - started_at
+                    begun, last = started_at, last - shift
+                    log_to("recordings", "%s %d" % (path, begun))
+                    log_to("start-synced", "%d %d" % (begun, shift))
+                    if worst + shift > FAKE_RESIDENCY_MS:
+                        overrun(worst + shift)
             if unlock is not None and t >= unlock[2]:
                 os.chmod(unlock[0], unlock[1])
                 unlock = None
@@ -1465,10 +1580,6 @@ def arecord(args):
                 with open(path + ".sampler", "a") as g:
                     g.write("discontinuous %d UNWATCHED\n" % (time.monotonic_ns() // 1000))
                 said_unwatched = True
-            held = t - last + (50 if "arecord-behind" in SCENARIO else 0)
-            if held > FAKE_RESIDENCY_MS and not (lag_until is not None and t < lag_until):
-                overrun(held)
-            last = t
             if lag_until is None and SCENARIO & {"arecord-lag", "arecord-overrun", "arecord-dies"} and read("aplays", "0") != aplays:
                 lag_until = t + 2000 if "arecord-lag" in SCENARIO else t
                 # Behind by more than the buffer, or losing audio: a real arecord overruns.
@@ -1524,7 +1635,7 @@ def arecord(args):
                 set_state("XRUN")
                 while True:  # no read comes that would report the overrun; SIGTERM ends it
                     time.sleep(1)
-            lag = (1000 if lag_until is not None and t < lag_until else 0) + (50 if "arecord-behind" in SCENARIO else 0)
+            lag = (1000 if lag_until is not None and t < lag_until else 0) + BEHIND_MS
             if SCENARIO & CAPTURE_GAPS:
                 gaps_now = [i for i in timeline() if i["kind"] == "capture-gap" and i["start"] < t]
                 lost = sum(min(t, i["end"]) - i["start"] for i in gaps_now)
@@ -1553,11 +1664,23 @@ def arecord(args):
                     if "sampler-says-unwatched" in SCENARIO:
                         there = "absent"
                     log_to("pid-at-first-sample", there)
+                # arecord-write-stall: the second and third writes each land 33 ms after the clock
+                # read that sets them, as an arecord the machine holds back in its write does. No
+                # two clock reads are then more than about 40 ms apart, yet the oldest sample of the
+                # third write, captured at the second read, waits about 70 ms unwritten: past the
+                # 61 ms the Pi's buffer allows, where a real arecord overruns. The first write,
+                # which also logs pid-at-first-sample, is left alone, so that no stall of its own
+                # adds to the clock reads' spacing.
+                if write_stalls and written:
+                    write_stalls -= 1
+                    time.sleep(0.033)
                 put(bytes(target - written))
                 written = target
                 for pid in frozen:
                     os.kill(pid, signal.SIGCONT)
                 frozen = []
+            overran(now_ms())
+            last = t
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if unlock is not None:
@@ -2366,8 +2489,11 @@ chime_counted() {
 # be held to the chime path. An overrun is a real break in the recording, so after one the time
 # between a chime and its answer does not count in the file's samples (Sol's review of #156 at
 # 053df77c). So where the fake arecord truly overran (its own log, overruns), which the driver must
-# name, the case falls back to first_audio: capture_unbroken prints a NOTE, checks the fallback's
-# NOTE, and is false, and the caller holds the case to what the fallback can say. It counts nothing:
+# name, the case falls back to first_audio: capture_unbroken prints a NOTE and is false, and the
+# caller holds the case to what the fallback can say. The driver prints the fallback's per-answer
+# NOTE ("the recording is not shown continuous") only once it classifies a stop's next answer, and
+# an early UNKNOWN of the start-only bounds can come before that, so the NOTE is checked only where
+# the driver got that far (fallback_classified; Sol's review of #213 at 9ed005e0). It counts nothing:
 # a case with no overrun can still fall back by design (no audible lines, a disruption), so only a
 # chime case whose own chime-relative checks passed counts (chime_counted).
 capture_unbroken() {
@@ -2378,7 +2504,7 @@ capture_unbroken() {
   else
     return 0
   fi
-  expect_line "$1" 'the recording is not shown continuous'
+  fallback_classified "$1" && expect_line "$1" 'the recording is not shown continuous'
   return 1
 }
 
@@ -2411,10 +2537,40 @@ expect_discontinuity() {
   check_failed "$name: with no overrun from the fake, no line holds $(printf '"%s" ' "$@"); output: $(tr '\n' '|' <"$root/$name/out")"
 }
 
+# After an overrun the recording's early bounds come from its start alone, and a sampler the load held
+# back before arecord's header leaves them too early to decide some windows. The driver then reads
+# UNKNOWN for one of these reasons, and which one it reaches first depends on how early the start
+# was. Before it classifies a stop's next answer after its chime (start_only_early_re): the chime's
+# own window, or the speech up to the stop. After it (classified_re), once it has printed the
+# per-answer NOTE that the recording is not shown continuous: the answer against its first_audio,
+# the tail's late bound, or the calibration; the fallback's own FAIL is such a line too.
+readonly start_only_early_re="^UNKNOWN: playback-cancel stop [0-9]+: (the rig microphone did not hear the speech up to the stop, so it cannot time the cancel|a sound at the rig microphone starts between -?[0-9]+ and -?[0-9]+ ms from the next question's wake_heard, so whether it is the chime, or audio before it, is not known|a sound at the rig microphone may start where the next question's chime belongs before the one that certainly does)"
+readonly classified_re="^(UNKNOWN: playback-cancel stop [0-9]+: a sound at the rig microphone starts between -?[0-9]+ and -?[0-9]+ ms from the next answer's first audio, after the chime|UNKNOWN: playback-cancel: stop [0-9]+'s speech was heard at the rig microphone up to |UNKNOWN: playback-cancel: (a sound at the rig microphone (starts between .* from when ghost-wispr play-sound played the wake sound alone, so whether it is|may start before the one that starts while ghost-wispr play-sound played the wake sound alone, so which one is) the wake sound is not known|another sound at the rig microphone may start )|FAIL: playback-cancel stop [0-9]+: a sound at the rig microphone starts -?[0-9]+ ms after the next question's chime ends)"
+
+# fallback_classified NAME: NAME's driver reached the classification of a stop's next answer after
+# its chime: it passed, or it printed a line it prints only after that (classified_re).
+fallback_classified() {
+  passed "$1" || grep -Eq -- "$classified_re" "$root/$1/out"
+}
+
+# expect_start_only_verdict NAME: a good cancel whose recording fell back to its start-only bounds (a
+# true overrun, or an UNWATCHED the fake agrees with: capture_unbroken): never FAIL, and PASS or an
+# UNKNOWN those bounds permit (start_only_early_re, classified_re). Any other UNKNOWN, such as a
+# poller that never saw the stream, is no answer of imprecise bounds and fails (Sol's review of #213
+# at 9ed005e0, where cancel-slow-wc and cancel-long-wake read the first early reason).
+expect_start_only_verdict() {
+  expect_rc "$1" 0 2
+  expect_no_line "$1" 'FAIL: playback-cancel'
+  if ! passed "$1" && ! grep -Eq -e "$start_only_early_re" -e "$classified_re" -- "$root/$1/out"; then
+    check_failed "$1: after its fallback to the start-only bounds, no line is an UNKNOWN those bounds permit; output: $(tr '\n' '|' <"$root/$1/out")"
+  fi
+}
+
 # expect_load_case NAME: a load case. With no overrun, it must PASS, each answer timed against its
 # chime: an UNKNOWN there stays a failure of the acceptance line. Only in a run where the fake truly
-# overran (capture_unbroken) may it fall back to first_audio, and then it must not FAIL; it may read
-# UNKNOWN, #146's stated limit, the honest answer across a break in the recording.
+# overran (capture_unbroken) may it fall back to first_audio, and then it must not FAIL: PASS, or an
+# UNKNOWN the start-only bounds permit (expect_start_only_verdict), #146's stated limit, the honest
+# answer across a break in the recording.
 expect_load_case() {
   if chime_case "$1"; then
     expect_rc "$1" 0
@@ -2423,8 +2579,25 @@ expect_load_case() {
     chime_counted "$1"
     return
   fi
-  expect_rc "$1" 0 2
-  expect_no_line "$1" 'FAIL: playback-cancel'
+  expect_start_only_verdict "$1"
+  first_audio_counted "$1"
+}
+
+# first_audio_counted NAME: count NAME (first_audio_cases) when it passed with its answer timed
+# against the answer's first_audio, the threshold of a case without audible lines or whose capture
+# overran. Such a pass needs the recording's early bounds within the 30 ms the answer is heard after
+# its first_audio, which a loaded machine that holds the sampler back can take away, so each such
+# case may read UNKNOWN instead; a run that counts none tested none of that path, and fails at the end.
+first_audio_cases=0
+first_audio_counted() {
+  if passed "$1" && grep -Fq "so a sound after its chime is timed against the answer's first_audio" "$root/$1/out"; then
+    first_audio_cases=$((first_audio_cases + 1))
+  fi
+}
+
+# passed NAME: NAME's driver exited 0, so the lines only a pass prints are due.
+passed() {
+  [[ $(cat "$root/$1/rc" 2>/dev/null) == 0 ]]
 }
 
 # expect_between NAME GOT LOW HIGH: GOT is a number of milliseconds from LOW to HIGH. NAME starts
@@ -2518,6 +2691,11 @@ launch listener-cpu-hot listener-hot '' -- --step listener-cpu --speech @speech.
 launch wake pass yes -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
 launch wake-lag arecord-lag yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
 launch wake-overrun arecord-overrun yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
+# A pass whose arecord lands its second and third writes 33 ms after the clock reads that set them
+# (arecord-write-stall): no two of its clock reads are 61 ms apart, yet a sample waits about 70 ms
+# unwritten, past the Pi's buffer. The fake must report that overrun and the driver name it, so
+# that no anchor bounds a later time from below by a buffer the sample outstayed: no FAIL.
+launch wake-write-stall arecord-write-stall yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
 launch wake-median wake-380 yes -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
 # The median control with an arecord that reads 1.5 s after its header: a median over 300 ms at the
 # late bounds may be under it at the early ones: UNKNOWN, never FAIL. The pass with the service's
@@ -2528,8 +2706,12 @@ launch wake-median-unsure wake-380,arecord-slow-start,no-capture-params yes -- -
 # The same with the capture substream known, and the chime 600 ms after wake_heard (late-chime): the
 # header-only reads bound the early times, within the 271 ms a sample can stay unwritten with a
 # 250 ms buffer (capture-buffer-250), so the median control fails, its median no less than about
-# 327 ms.
+# 327 ms. An anchor read while arecord lags tightens the early bounds by the lag: past 71 ms, the
+# longest call is over 400 ms even at its early bound, and the step FAILs on it first, as it does
+# with the file kept 100 ms behind (arecord-behind-100), as a loaded machine can hold arecord.
+# Either FAIL is the control's; its early bound never passes the true 600 ms.
 launch wake-median-slow-read late-chime,arecord-slow-start,capture-buffer-250 yes -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
+launch wake-median-slow-read-behind late-chime,arecord-slow-start,capture-buffer-250,arecord-behind-100 yes -- --step wake-sound --calls 3 --question @question.wav --rig-mic "$rig" --event-timeout 10
 launch wake-realtime-step pass,realtime-step yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
 launch wake-max late-chime yes -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig" --event-timeout 10
 launch wake-no-person pass '' -- --step wake-sound --calls 2 --question @question.wav --rig-mic "$rig"
@@ -2710,11 +2892,16 @@ launch cancel long,asound,stop-rounds-2 yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-late-stop long,asound,stop-rounds-2,late-clip yes -- $cancel_args
 # A good cancel recorded by an arecord that holds its first 200 ms before writing it (arecord-hold-200),
-# longer than a real arecord can: still a pass, as the start, read before the header, comes no later
+# longer than a real arecord can: never a FAIL, as the start, read before the header, comes no later
 # than the first sample. A start taken from the first sample's landing would be 200 ms late, and so
-# would every early bound: FAIL.
+# would every early bound: FAIL. The hold overruns, so every early bound comes from the start alone,
+# and the answer, heard 30 ms after its first_audio, is placed after it only while the sampler read
+# just before arecord's header: a pass then, UNKNOWN where the sampler was held back before it, as a
+# loaded machine can hold it, and as sampler-late-60 holds it 60 ms in cancel-held-start-late-sampler.
 # shellcheck disable=SC2086
 launch cancel-held-start long,asound,stop-rounds-2,arecord-hold-200 yes -- $cancel_args
+# shellcheck disable=SC2086
+launch cancel-held-start-late-sampler long,asound,stop-rounds-2,arecord-hold-200,sampler-late-60 yes -- $cancel_args
 # The same with the driver in a German locale (locale-de), whose arecord would print its overrun as
 # "Überlauf": the driver runs arecord with LC_ALL=C, so it still reads the overrun and turns the
 # floor off, and the fake's log and the driver's NOTE agree (Sol's review of #162 at 15c3a91f).
@@ -2827,6 +3014,17 @@ launch cancel-leak-in-queue-latency long,asound,stop-rounds-2,leak-in-queue,devi
 launch cancel-latency long,asound,stop-rounds-2,device-latency-25 yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-no-audible long,asound,stop-rounds-2,no-audible yes -- $cancel_args
+# The same good cancel with the fake's capture dated from the driver's own start: the sampler's last
+# read before arecord's header, which the sampler prints ("started US") once the first samples land
+# (arecord-start-at-sampler), the earliest start the driver's evidence allows. Every early bound
+# taken from the start is then exact but for the clock's 200 ppm and the 2 ms the microphone may
+# take, so the answer, heard 30 ms after its first_audio, is placed after it however late the
+# sampler, arecord or the driver ran, as long as the stop rounds fall in the recording's first two
+# minutes (200 ppm of 2 minutes is 24 ms); an overrun the load brings changes nothing, as the
+# start-only bounds are the exact ones. A PASS against first_audio in every run: the positive
+# fixture of first_audio_cases (Sol's review of #213 at 9ed005e0).
+# shellcheck disable=SC2086
+launch cancel-no-audible-exact-start long,asound,stop-rounds-2,no-audible,arecord-start-at-sampler yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-leak-in-queue-no-audible long,asound,stop-rounds-2,leak-in-queue,no-audible yes -- $cancel_args
 # shellcheck disable=SC2086
@@ -2965,6 +3163,30 @@ launch joined-spoken-slow-start joined,joined-spoken-during-clip,slow-aplay-go-a
 # shellcheck disable=SC2086
 launch joined-told-slow-start joined,joined-told-during-clip,slow-aplay-go-ahead yes -- $joined_args
 wait
+
+# Every case's fake service lives until the test ends. One whose case has ended must neither
+# rewrite the speaker's status nor spin, or the cases that ended load the cases still running: about
+# 50 of them each renamed a status over the last on every pass of a loop that slept 3 ms, and took
+# about 43 ms of CPU a second, and on a busy disk the renames held fake services and the driver's
+# poller in the kernel (__flush_work, xfs_buf_lock), one for over 150 s (2026-11-29). Over a second,
+# the service of cancel, long ended, rewrites its status no time and takes under 10 ms of CPU.
+expect_idle_service() {
+  local pid status ino ino_after cpu cpu_after
+  pid=$(cat "$root/$1/state/main.pid" 2>/dev/null)
+  status=$root/$1/asound/card3/pcm0p/sub0/status
+  if ! [[ $pid =~ ^[0-9]+$ ]] || ! ino=$(stat -c %i "$status" 2>/dev/null) || ! { read -r cpu _ <"/proc/$pid/schedstat"; } 2>/dev/null; then
+    check_failed "$1: no running fake service with a speaker status to watch (pid '$pid')"
+    return
+  fi
+  sleep 1
+  ino_after=$(stat -c %i "$status" 2>/dev/null)
+  { read -r cpu_after _ <"/proc/$pid/schedstat"; } 2>/dev/null || cpu_after=
+  [[ $ino_after == "$ino" ]] || check_failed "$1: its ended case's fake service rewrote the speaker status within a second"
+  if [[ -z $cpu_after ]] || ((cpu_after - cpu >= 10000000)); then
+    check_failed "$1: its ended case's fake service took $(((${cpu_after:-0} - cpu) / 1000000)) ms of CPU in a second, want under 10"
+  fi
+}
+expect_idle_service cancel
 
 # Ctrl-C while the driver waits for voice_wake, then Ctrl-C again while the restore stops the
 # service: each goes to the driver's whole process group, as a terminal sends it. The restore still
@@ -3282,25 +3504,52 @@ expect_rc wake-overrun 2
 expect_line wake-overrun 'UNKNOWN: wake-sound: the longest call from wake_heard to the wake sound at the Jabra: between -100 and '
 expect_no_line wake-overrun 'PASS: wake-sound: '
 expect_restored wake-overrun
-expect_rc wake-median 1
-expect_line wake-median 'more than 300 ms'
-expect_between 'wake-median: the median the negative control reports' "$(measured wake-median 'wake-sound: median')" 301 399
+fake_overran wake-write-stall \
+  || check_failed 'wake-write-stall: the fake held a sample about 70 ms unwritten, past the 61 ms its buffer allows, and logged no overrun'
+expect_rc wake-write-stall 0 2
+expect_no_line wake-write-stall 'FAIL: wake-sound: '
+expect_restored wake-write-stall
+# Decided by the anchors' bound where the capture ran unbroken: FAIL. After an overrun the early
+# bounds come from the start alone, which a sampler held back before arecord's header leaves too
+# early to place the median over 300 ms: FAIL or UNKNOWN, never PASS.
+if floor_decided wake-median; then
+  expect_rc wake-median 1
+  expect_line wake-median 'more than 300 ms'
+  expect_between 'wake-median: the median the negative control reports' "$(measured wake-median 'wake-sound: median')" 301 399
+else
+  expect_rc wake-median 1 2
+  expect_no_line wake-median 'PASS: wake-sound: median'
+fi
 expect_restored wake-median
 expect_rc wake-median-unsure 2
 expect_line wake-median-unsure 'UNKNOWN: wake-sound: the '
 expect_no_line wake-median-unsure 'FAIL: wake-sound: '
 expect_restored wake-median-unsure
 expect_line wake-median-unsure 'NOTE: recording: no capture substream names arecord, so the recording'"'"'s early bounds come from its start alone'
+# late_wake_fail NAME: the early bound, in ms, of NAME's FAIL of wake-sound, by its median or by its
+# longest call ("N ms or more").
+late_wake_fail() {
+  sed -n 's/^FAIL: wake-sound: \(median\|a call took\) \([0-9][0-9]*\) ms or more .*/\2/p' "$root/$1/out" | head -n 1
+}
 if floor_decided wake-median-slow-read; then
   expect_rc wake-median-slow-read 1
-  expect_line wake-median-slow-read 'FAIL: wake-sound: median '
-  expect_line wake-median-slow-read 'more than 300 ms'
+  expect_either_line wake-median-slow-read 'FAIL: wake-sound: median ' 'FAIL: wake-sound: a call took '
+  expect_between "wake-median-slow-read: the FAIL's early bound, the true delay 600 ms" "$(late_wake_fail wake-median-slow-read)" 301 600
 else
   expect_rc wake-median-slow-read 2
   expect_no_line wake-median-slow-read 'FAIL: wake-sound: '
 fi
 expect_no_line wake-median-slow-read 'NOTE: recording: no capture substream'
 expect_restored wake-median-slow-read
+if floor_decided wake-median-slow-read-behind; then
+  expect_rc wake-median-slow-read-behind 1
+  expect_line wake-median-slow-read-behind 'FAIL: wake-sound: a call took '
+  expect_between "wake-median-slow-read-behind: the FAIL's early bound, the true delay 600 ms" "$(late_wake_fail wake-median-slow-read-behind)" 401 600
+else
+  expect_rc wake-median-slow-read-behind 2
+  expect_no_line wake-median-slow-read-behind 'FAIL: wake-sound: '
+fi
+expect_restored wake-median-slow-read-behind
 expect_rc wake-realtime-step 0
 expect_line wake-realtime-step 'PASS: wake-sound: no call passed 400 ms'
 expect_between 'wake-realtime-step: median' "$(measured wake-realtime-step 'wake-sound: median')" 60 280
@@ -3600,26 +3849,36 @@ expect_line barge-backchannel-terminal-stall 'barge-in:'
 expect_no_line barge-backchannel-terminal-stall 'PASS: barge-in: 0 of 1'
 expect_restored barge-backchannel-terminal-stall
 
-# playback-cancel.
+# playback-cancel. Each good cancel is a load case (expect_load_case): decided by its chime where
+# its capture ran unbroken, and after an overrun a pass or UNKNOWN, never FAIL. The lines a pass
+# alone prints are due only after a pass: after an overrun with the sampler held back before
+# arecord's header, as a loaded machine can, the step reads UNKNOWN before it prints them (each
+# such case read so with arecord-hold-200 and sampler-late-100 added, 2026-11-29).
 expect_load_case cancel
 expect_line cancel 'PASS: playback-cancel: the poller sees the speaker'\''s stream run at '
-expect_line cancel 'NOTE: playback-cancel: calibration: the wake sound played alone (ghost-wispr play-sound) is heard at the rig microphone for 200 ms above -50 dB; a chime after a stop may be heard for up to 220 ms (the calibration and 20 ms)'
-expect_line cancel 'NOTE: playback-cancel: the speaker logged 2 cancels: 0 by rewind, 2 by drop'
-expect_line cancel 'PASS: playback-cancel: 0 underruns over '
-expect_line cancel 'can miss a short underrun'
+if passed cancel; then
+  expect_line cancel 'NOTE: playback-cancel: calibration: the wake sound played alone (ghost-wispr play-sound) is heard at the rig microphone for 200 ms above -50 dB; a chime after a stop may be heard for up to 220 ms (the calibration and 20 ms)'
+  expect_line cancel 'NOTE: playback-cancel: the speaker logged 2 cancels: 0 by rewind, 2 by drop'
+  expect_line cancel 'PASS: playback-cancel: 0 underruns over '
+  expect_line cancel 'can miss a short underrun'
+fi
 expect_restored cancel
 # A stop played after a 7 s answer's natural end (late-clip holds the read that first shows each
 # answer's first_audio for 7 s): still played into speech, stopped and timed, as in cancel. The fake
 # held at least the two stop rounds' reads.
-expect_rc cancel-late-stop 0
-expect_line cancel-late-stop "PASS: playback-cancel: no stop's speech was heard at the rig microphone 20 ms after it"
+expect_load_case cancel-late-stop
 held=$(cat "$root/cancel-late-stop/state/late-clip.log" 2>/dev/null | grep -c .)
 ((held >= 2)) || check_failed "cancel-late-stop: the fake held up $held reads, want at least the 2 stop rounds'"
 expect_restored cancel-late-stop
-expect_rc cancel-held-start 0
-expect_line cancel-held-start "PASS: playback-cancel: no stop's speech was heard at the rig microphone 20 ms after it"
-expect_restored cancel-held-start
 expect_line cancel-held-start "NOTE: recording: arecord reported an overrun, so the recording's early bounds come from its start alone"
+expect_load_case cancel-held-start
+expect_restored cancel-held-start
+expect_line cancel-held-start-late-sampler "NOTE: recording: arecord reported an overrun, so the recording's early bounds come from its start alone"
+expect_rc cancel-held-start-late-sampler 2
+expect_either_line cancel-held-start-late-sampler "from the next answer's first audio, after the chime, so whether it is audio of the cancelled answer is not known" \
+  'the rig microphone did not hear the speech up to the stop'
+expect_no_line cancel-held-start-late-sampler 'FAIL: playback-cancel'
+expect_restored cancel-held-start-late-sampler
 expect_line cancel-held-start-de "NOTE: recording: arecord reported an overrun, so the recording's early bounds come from its start alone"
 fake_overran cancel-held-start-de || check_failed 'cancel-held-start-de: the fake logged no overrun, so the case tested no overrun message'
 expect_load_case cancel-held-start-de
@@ -3679,12 +3938,10 @@ expect_no_line cancel-slow-read 'NOTE: recording: no capture substream'
 expect_restored cancel-slow-read
 expect_load_case cancel-slow-start
 expect_restored cancel-slow-start
-expect_rc cancel-rewind 0
-expect_line cancel-rewind "PASS: playback-cancel: no stop's speech was heard at the rig microphone 20 ms after it"
-expect_line cancel-rewind 'NOTE: playback-cancel: the speaker logged 2 cancels: 2 by rewind, 0 by drop'
+expect_load_case cancel-rewind
+passed cancel-rewind && expect_line cancel-rewind 'NOTE: playback-cancel: the speaker logged 2 cancels: 2 by rewind, 0 by drop'
 expect_restored cancel-rewind
-expect_rc cancel-slow-status 0
-expect_line cancel-slow-status "PASS: playback-cancel: no stop's speech was heard at the rig microphone 20 ms after it"
+expect_load_case cancel-slow-status
 expect_restored cancel-slow-status
 # heard_after NAME: the milliseconds a FAIL line says a stop's speech was heard after it, or, from an
 # UNKNOWN line, the late bound: an expected FAIL that comes back UNKNOWN fails on its exit status
@@ -3841,8 +4098,13 @@ expect_restored cancel-leak-chime-slow
 expect_rc cancel-leak-apart-chime 1
 expect_line cancel-leak-apart-chime "FAIL: playback-cancel stop 1: a sound at the rig microphone starts "
 expect_restored cancel-leak-apart-chime
-expect_rc cancel-leak-into-chime 1
-expect_line cancel-leak-into-chime "FAIL: playback-cancel stop 1: the sound at the next question's chime is not the chime alone: it lasts "
+if fake_overran cancel-leak-into-chime; then
+  expect_rc cancel-leak-into-chime 1 2
+  expect_no_line cancel-leak-into-chime "PASS: playback-cancel: no stop's speech was heard"
+else
+  expect_rc cancel-leak-into-chime 1
+  expect_line cancel-leak-into-chime "FAIL: playback-cancel stop 1: the sound at the next question's chime is not the chime alone: it lasts "
+fi
 expect_restored cancel-leak-into-chime
 expect_rc cancel-leak-after-chime 1
 expect_line cancel-leak-after-chime "FAIL: playback-cancel stop 1: a sound at the rig microphone starts "
@@ -3877,26 +4139,53 @@ expect_restored cancel-leak-in-queue-latency
 expect_load_case cancel-latency
 expect_no_line cancel-latency 'the timing log gives no audible times for the chime and the answer'
 expect_restored cancel-latency
+# Without audible lines the answer is timed against its first_audio, 30 ms before the rig hears it:
+# placed after it only while the recording's early bounds are that close, from a sampler that read
+# just before arecord's header or an anchor read while arecord lagged. A pass then; UNKNOWN where a
+# loaded machine held the sampler back first (cancel-held-start-late-sampler shows that UNKNOWN);
+# never a FAIL. first_audio_counted counts the pass.
 if capture_unbroken cancel-no-audible; then
-  expect_rc cancel-no-audible 0
-  expect_line cancel-no-audible "PASS: playback-cancel: no stop's speech was heard at the rig microphone 20 ms after it"
-  expect_line cancel-no-audible 'the timing log gives no audible times for the chime and the answer, so a sound after its chime is timed against the answer'
-else
   expect_rc cancel-no-audible 0 2
-  expect_no_line cancel-no-audible "FAIL: playback-cancel"
+  expect_line cancel-no-audible 'the timing log gives no audible times for the chime and the answer, so a sound after its chime is timed against the answer'
+  if passed cancel-no-audible; then
+    expect_line cancel-no-audible "PASS: playback-cancel: no stop's speech was heard at the rig microphone 20 ms after it"
+  else
+    expect_line cancel-no-audible "from the next answer's first audio, after the chime, so whether it is audio of the cancelled answer is not known"
+  fi
+else
+  expect_start_only_verdict cancel-no-audible
 fi
+first_audio_counted cancel-no-audible
+expect_no_line cancel-no-audible "FAIL: playback-cancel"
 expect_restored cancel-no-audible
+# cancel-no-audible-exact-start places its answers after their first_audio whatever the load, so it
+# passes against first_audio in every run and counts toward first_audio_cases; a driver that reads
+# UNKNOWN on the first_audio path fails it, and the guard with it.
+fake_overran cancel-no-audible-exact-start || true
+expect_rc cancel-no-audible-exact-start 0
+expect_line cancel-no-audible-exact-start "PASS: playback-cancel: no stop's speech was heard at the rig microphone 20 ms after it"
+expect_line cancel-no-audible-exact-start "so a sound after its chime is timed against the answer's first_audio"
+[[ -s $root/cancel-no-audible-exact-start/state/start-synced ]] \
+  || check_failed "cancel-no-audible-exact-start: the fake did not date its capture from the driver's start"
+first_audio_counted cancel-no-audible-exact-start
+expect_restored cancel-no-audible-exact-start
 expect_rc cancel-leak-in-queue-no-audible 0 2
-capture_unbroken cancel-leak-in-queue-no-audible \
-  && expect_line cancel-leak-in-queue-no-audible 'the timing log gives no audible times for the chime and the answer, so a sound after its chime is timed against the answer'
+if capture_unbroken cancel-leak-in-queue-no-audible; then
+  expect_line cancel-leak-in-queue-no-audible 'the timing log gives no audible times for the chime and the answer, so a sound after its chime is timed against the answer'
+else
+  expect_start_only_verdict cancel-leak-in-queue-no-audible
+fi
 expect_no_line cancel-leak-in-queue-no-audible "FAIL: playback-cancel"
 expect_restored cancel-leak-in-queue-no-audible
 expect_rc cancel-leak-before-first-no-audible 1
 expect_line cancel-leak-before-first-no-audible "after the next question's chime ends, before its answer's first audio"
 expect_restored cancel-leak-before-first-no-audible
 expect_rc cancel-leak-in-queue-disrupted 0 2
-capture_unbroken cancel-leak-in-queue-disrupted \
-  && expect_line cancel-leak-in-queue-disrupted "the speaker had 1 disruptions (replays, underruns or failures) between the chime's audible time and the answer's"
+if capture_unbroken cancel-leak-in-queue-disrupted; then
+  expect_line cancel-leak-in-queue-disrupted "the speaker had 1 disruptions (replays, underruns or failures) between the chime's audible time and the answer's"
+else
+  expect_start_only_verdict cancel-leak-in-queue-disrupted
+fi
 expect_no_line cancel-leak-in-queue-disrupted "FAIL: playback-cancel"
 expect_restored cancel-leak-in-queue-disrupted
 if chime_case cancel-leak-in-queue-own-audible; then
@@ -3921,9 +4210,9 @@ expect_rc cancel-gap-after-stop 0 2
 expect_line cancel-gap-after-stop 'NOTE: recording: arecord reported an overrun'
 expect_no_line cancel-gap-after-stop 'FAIL: playback-cancel'
 expect_restored cancel-gap-after-stop
-expect_rc cancel-quiet-chime 0
-expect_line cancel-quiet-chime "PASS: playback-cancel: no stop's speech was heard at the rig microphone 20 ms after it"
-expect_line cancel-quiet-chime 'NOTE: playback-cancel: calibration: the wake sound played alone (ghost-wispr play-sound) is heard at the rig microphone for 130 ms above -50 dB'
+expect_load_case cancel-quiet-chime
+passed cancel-quiet-chime \
+  && expect_line cancel-quiet-chime 'NOTE: playback-cancel: calibration: the wake sound played alone (ghost-wispr play-sound) is heard at the rig microphone for 130 ms above -50 dB'
 expect_restored cancel-quiet-chime
 expect_rc cancel-leak-into-quiet-chime 1
 expect_line cancel-leak-into-quiet-chime "FAIL: playback-cancel stop 1: the sound at the next question's chime is not the chime alone: it lasts "
@@ -3931,11 +4220,11 @@ expect_line cancel-leak-into-quiet-chime "than the calibration, the wake sound p
 expect_restored cancel-leak-into-quiet-chime
 # A louder wake sound, heard for 320 ms: the positive control of the calibration. A fixed bound of
 # 300 ms on the step's first chime returned UNKNOWN here.
-expect_rc cancel-long-wake 0
-expect_line cancel-long-wake 'NOTE: playback-cancel: calibration: the wake sound played alone (ghost-wispr play-sound) is heard at the rig microphone for 320 ms above -50 dB; a chime after a stop may be heard for up to 340 ms (the calibration and 20 ms)'
-expect_line cancel-long-wake "PASS: playback-cancel: no stop's speech was heard at the rig microphone 20 ms after it"
-expect_line cancel-long-wake 'PASS: playback-cancel: 0 underruns over '
-expect_no_line cancel-long-wake 'UNKNOWN: '
+expect_load_case cancel-long-wake
+if passed cancel-long-wake; then
+  expect_line cancel-long-wake 'NOTE: playback-cancel: calibration: the wake sound played alone (ghost-wispr play-sound) is heard at the rig microphone for 320 ms above -50 dB; a chime after a stop may be heard for up to 340 ms (the calibration and 20 ms)'
+  expect_line cancel-long-wake 'PASS: playback-cancel: 0 underruns over '
+fi
 expect_restored cancel-long-wake
 # The calibrated bound still catches a word that runs into the louder chime.
 # After a fake overrun the start-only bounds can leave the chime's window unknown (c33 of #156 read
@@ -3954,13 +4243,12 @@ expect_rc cancel-sound-missing 2
 expect_line cancel-sound-missing 'UNKNOWN: playback-cancel: this build has no ghost-wispr play-sound, which plays the wake sound alone to calibrate the rig'
 expect_no_line cancel-sound-missing 'PASS: playback-cancel: the poller sees'
 expect_restored cancel-sound-missing
-expect_rc cancel-clock-fast 0
+expect_load_case cancel-clock-fast
 expect_restored cancel-clock-fast
 if capture_unbroken cancel-clock-slow; then
   expect_rc cancel-clock-slow 0
 else
-  expect_rc cancel-clock-slow 0 2
-  expect_no_line cancel-clock-slow "FAIL: playback-cancel"
+  expect_start_only_verdict cancel-clock-slow
 fi
 expect_restored cancel-clock-slow
 # A 21 ms tail with the rig clock 200 ppm fast: over the bound at its late bound, and never over it
@@ -3996,8 +4284,10 @@ expect_applied_late() {
   [[ $late == "$2" ]] || check_failed "$1: the fake applied $late of the $2 stops at least 7 s late"
 }
 expect_load_case cancel-late-apply
-expect_line cancel-late-apply 'NOTE: playback-cancel: the speaker logged 2 cancels: 0 by rewind, 2 by drop'
-expect_line cancel-late-apply 'PASS: playback-cancel: 0 underruns over '
+if passed cancel-late-apply; then
+  expect_line cancel-late-apply 'NOTE: playback-cancel: the speaker logged 2 cancels: 0 by rewind, 2 by drop'
+  expect_line cancel-late-apply 'PASS: playback-cancel: 0 underruns over '
+fi
 expect_applied_late cancel-late-apply 2
 expect_restored cancel-late-apply
 
@@ -4145,6 +4435,11 @@ if ((chime_cases == 0)); then
   fi
 fi
 printf 'NOTE: %d cases decided by the chime path\n' "$chime_cases"
+# cancel-no-audible-exact-start passes against first_audio in every run of a sound driver, so a run
+# that counts no such pass has a driver that reads UNKNOWN on that path, or a fixture that broke.
+((first_audio_cases > 0)) \
+  || check_failed "0 good cancels decided against the answer's first_audio, not even cancel-no-audible-exact-start, whose answers its fake places after their first_audio: the first_audio path was not tested"
+printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_audio_cases"
 
 # The driver compares times on the monotonic clock only: bash's wall clock serves journalctl's
 # --since alone, so a step of the wall clock can move no time it compares.
