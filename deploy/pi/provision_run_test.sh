@@ -3092,12 +3092,13 @@ rm -f -- "$TEST_MANAGER_ENV" "$TEST_MANAGER_ENV_PENDING"
 # A directory sync that fails after the rename leaves the whole key in place; the run fails and says
 # to run --key again, and that run, while no certificate is installed, syncs the key and its
 # directory and prints the request for that same key, never a new one (round 3). Once device.crt is
-# installed, --key refuses and keeps the key. The key it keeps must be one ghost-wispr can use, in
-# private modes (round 4): key.pem mode 0600 in a directory of mode 0700, one unencrypted PRIVATE KEY,
-# EC PRIVATE KEY or RSA PRIVATE KEY block with nothing after it, as pi-secrets' readPublicKey reads
-# it, a key that openssl pkey -check passes, and a request whose signature verifies, by the text
-# openssl prints (OpenSSL 3.0's req -verify exits 0 on a failure). Any other key.pem is refused, and
-# nothing changes. request_verifies FILE: the certificate request in FILE verifies, by that text.
+# installed, --key refuses and keeps the key. The key it keeps must be one the Pi can use, in private
+# modes (round 4): key.pem mode 0600 in a directory of mode 0700, and a key that readPublicKey reads,
+# in any layout Go's PEM reader takes, of a kind Go signs with, RSA of 2048 bits or more, and whose
+# request verifies, by the text openssl prints (OpenSSL 3.0's req -verify exits 0 on a failure)
+# (round 5; the Go test TestProvisionKeepsExactlyTheKeysThePiCanUse holds the rule over every common
+# key type and layout). Any other key.pem is refused, and nothing changes. request_verifies FILE: the
+# certificate request in FILE verifies, by that text.
 request_verifies() {
   local said
   said=$(openssl req -in "$1" -noout -verify 2>&1) || return 1
@@ -3244,22 +3245,60 @@ verify_failure=1 reuse_refused 'a key whose request check prints a failure and e
   'does not read as a private key'
 reuse_refused 'a key of mode 644' "$keys/valid.pem" 644 700 'mode 644'
 reuse_refused 'a key in a directory of mode 755' "$keys/valid.pem" 600 755 'mode 755'
+# Round 5: keys that openssl reads and signs with but that the Pi cannot use, as readPublicKey does
+# not read them (GPT-6.1 Sol's review of #212: secp256k1, brainpoolP256r1, Ed448), and an RSA key
+# under 2048 bits, which Go signs with from 1024 but --key refuses on purpose. The Go test
+# TestProvisionKeepsExactlyTheKeysThePiCanUse holds the rule over every common type and layout.
+for entry in 'secp256k1 EC ec_paramgen_curve:secp256k1' 'brainpoolP256r1 EC ec_paramgen_curve:brainpoolP256r1' \
+  'Ed448 ED448 -' 'RSA-1024 RSA rsa_keygen_bits:1024'; do
+  read -r name algorithm option <<<"$entry"
+  options=()
+  [[ $option == - ]] || options=(-pkeyopt "$option")
+  openssl genpkey -algorithm "$algorithm" "${options[@]}" -out "$keys/$name.pem" 2>/dev/null || fail "openssl could not make a $name key"
+  reuse_refused "a $name key" "$keys/$name.pem" 600 700 'does not read as a private key'
+done
 [[ -z $reuse_broken ]] || fail "--key kept a key.pem that ghost-wispr cannot use, or that is not private:
 $reuse_broken"
-# The control: the same valid key, mode 600 in 700, is kept, and its request verifies.
-new_pi
-rm -f -- "$deploy/device.crt"
-cp -- "$keys/valid.pem" "$key"
-chmod 600 "$key"
-chmod 700 "$key_dir"
-run_provision "$stage" --key
-what='--key with a valid key.pem, mode 600 in 700, and no certificate'
-expect_ran "$what"
-sed -n '/^-----BEGIN CERTIFICATE REQUEST-----$/,/^-----END CERTIFICATE REQUEST-----$/p' "$work_dir/out" >"$work_dir/request.pem"
-request_verifies "$work_dir/request.pem" || fail "$what: printed no request that verifies: $(<"$work_dir/out")"
-[[ $(openssl req -in "$work_dir/request.pem" -noout -pubkey) == "$(openssl pkey -in "$key" -pubout)" ]] \
-  || fail "$what: the request is not for key.pem"
-cmp -s -- "$keys/valid.pem" "$key" || fail "$what: changed key.pem"
+# The control, and round 5's layouts: the same valid key, as openssl writes it and in each layout
+# that Go's PEM reader, and so the Pi, reads (GPT-6.1 Sol's review of #212, round 5), mode 600 in
+# 700, is kept byte for byte, and the request printed verifies and is for that key.
+kept_broken=''
+# reuse_kept WHAT FILE: on a Pi with no certificate whose key.pem is FILE, mode 600 in 700, --key
+# keeps it and prints a request that verifies, for the valid key's public key.
+reuse_kept() {
+  local what=$1 file=$2
+  new_pi
+  rm -f -- "$deploy/device.crt"
+  cp -- "$file" "$key"
+  chmod 600 "$key"
+  chmod 700 "$key_dir"
+  run_provision "$stage" --key
+  if ((rc != 0)); then
+    kept_broken+="$what: exited $rc: $(tr '\n' '|' <"$work_dir/out")"$'\n'
+    return
+  fi
+  sed -n '/^-----BEGIN CERTIFICATE REQUEST-----$/,/^-----END CERTIFICATE REQUEST-----$/p' "$work_dir/out" >"$work_dir/request.pem"
+  request_verifies "$work_dir/request.pem" || kept_broken+="$what: printed no request that verifies"$'\n'
+  [[ $(openssl req -in "$work_dir/request.pem" -noout -pubkey) == "$(openssl pkey -in "$keys/valid.pem" -pubout)" ]] \
+    || kept_broken+="$what: the request is not for the key"$'\n'
+  cmp -s -- "$file" "$key" || kept_broken+="$what: changed key.pem"$'\n'
+}
+reuse_kept 'a valid key, as openssl writes it' "$keys/valid.pem"
+sed -E '/^-----/! s/(.{16})/\1 /g' "$keys/valid.pem" >"$keys/spaced.pem"
+reuse_kept 'a valid key with spaces inside its base64' "$keys/spaced.pem"
+sed '/^-----/! s/$/  /' "$keys/valid.pem" >"$keys/trailing-spaces.pem"
+reuse_kept 'a valid key with trailing spaces on its base64 lines' "$keys/trailing-spaces.pem"
+sed '/^-----/ s/$/ \t/' "$keys/valid.pem" >"$keys/boundary-spaces.pem"
+reuse_kept 'a valid key with trailing spaces and a tab on its boundary lines' "$keys/boundary-spaces.pem"
+{ cat -- "$keys/valid.pem" && printf '\n'; } >"$keys/blank-line.pem"
+reuse_kept 'a valid key with a trailing blank line' "$keys/blank-line.pem"
+sed 's/$/\r/' "$keys/valid.pem" >"$keys/crlf.pem"
+reuse_kept 'a valid key with CRLF line ends' "$keys/crlf.pem"
+for layout in spaced trailing-spaces boundary-spaces blank-line crlf; do
+  ! cmp -s -- "$keys/valid.pem" "$keys/$layout.pem" || fail "control: the $layout layout is the valid key's own bytes"
+done
+[[ -z $kept_broken ]] || fail "--key refused a key.pem that the Pi can use, or kept it wrongly:
+$kept_broken"
 # A rename of the key that fails: no key, no temporary, no request, and a failed run.
 new_pi
 rm -f -- "$key"
@@ -3309,6 +3348,20 @@ expect_durable 'provision.sh --certificate' "$TEST_LOG.fs" "$deploy" rename "$de
 run_provision "$stage" --certificate "$work_dir/good.pem"
 expect_refused 'a second certificate' 'exists'
 cmp -s -- "$work_dir/good.pem" "$deploy/device.crt" || fail 'a second --certificate changed device.crt'
+# A key.pem that --key keeps, as the Pi reads it, but that openssl's PEM reader does not: a blank line
+# inside its base64, after a header line. --certificate reads the key's public key as the Pi does
+# (provision.sh's private_key_block), so it installs the certificate for that key.
+new_pi
+rm -rf -- "$deploy"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$work_dir/layout.key" 2>/dev/null \
+  || fail 'openssl could not make the key for the layout'
+awk 'NR == 2 { print "Comment: kept by hand" } { print } NR == 2 { print "" }' "$work_dir/layout.key" >"$key"
+! openssl pkey -in "$key" -pubout >/dev/null 2>&1 || fail "control: openssl's PEM reader reads the key's layout"
+openssl req -x509 -new -key "$work_dir/layout.key" -subj /CN=ghost-wispr -days 2 -out "$work_dir/layout.pem" >/dev/null 2>&1 \
+  || fail 'openssl could not make a certificate for the layout key'
+run_provision "$stage" --certificate "$work_dir/layout.pem"
+expect_ran 'provision.sh --certificate for a key in a layout the Pi reads and openssl does not'
+cmp -s -- "$work_dir/layout.pem" "$deploy/device.crt" || fail "$deploy/device.crt is not the certificate for the layout key"
 
 # ---------------------------------------------------------------------------------------------------
 # models: provision.sh --models DRIVE_ID, run by hand from the release's directory, installs the

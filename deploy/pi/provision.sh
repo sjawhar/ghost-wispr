@@ -671,48 +671,228 @@ make_staging_dir() {
   trap 'rm -rf -- "$staging_dir"' EXIT
 }
 
-# one_private_key_block FILE: FILE is a private key file as pi-secrets' readPublicKey
-# (cmd/ghost-wispr/pi_secrets.go) and the Pi's sign-in read it: past any text before it and any EC
-# PARAMETERS blocks, one PRIVATE KEY, EC PRIVATE KEY or RSA PRIVATE KEY block, with no headers (a
-# legacy encrypted key has them), and nothing but white space after it. It is stricter than
-# readPublicKey in one way: a block with no END line, which Go's pem.Decode skips for a later block,
-# fails it. An ENCRYPTED PRIVATE KEY block fails it, as readPublicKey refuses it.
-one_private_key_block() {
-  awk '
-    { sub(/\r$/, "") }
-    state == "after" { if ($0 !~ /^[[:space:]]*$/) bad = 1; next }
-    state == "in" {
-      if ($0 == "-----END " type "-----") {
-        if (type == "EC PARAMETERS") { state = ""; next }
-        if (headers || !body || (type != "PRIVATE KEY" && type != "EC PRIVATE KEY" && type != "RSA PRIVATE KEY")) bad = 1
-        state = "after"
-        next
+# private_key_block FILE prints the label of the key block that readPublicKey
+# (cmd/ghost-wispr/pi_secrets.go), with which pi-secrets reads the Pi's key, takes from FILE, and on
+# the next line the block's base64; or it prints why readPublicKey takes no block, and fails. It
+# follows readPublicKey, and Go's pem.Decode under it, step for step, so it keeps what they read and
+# refuses what they refuse (GPT-6.1 Sol's review of #212, round 5): any text before the first
+# "-----BEGIN ", a block whose lines or base64 Go does not read passed over for a later one, header
+# lines, spaces and tabs in the base64 and at a line's end, CRLF line ends, EC PARAMETERS blocks
+# passed over, then one PRIVATE KEY, RSA PRIVATE KEY or EC PRIVATE KEY block with only white space
+# after it, Unicode's included. Its DER must then be the label's: PKCS #8 (a version, then a
+# SEQUENCE), PKCS #1 (version 0 or 1, then an INTEGER) or SEC 1 (version 1, then an OCTET STRING), as
+# x509's parsers take each, and end where its SEQUENCE ends. The Go test
+# TestProvisionKeepsExactlyTheKeysThePiCanUse runs this rule and Go over every common key type,
+# encoding and PEM layout. It is stricter than Go in two cases no tool writes: a NUL byte anywhere,
+# and DER bytes after a PKCS #8 or SEC 1 key's SEQUENCE.
+private_key_block() {
+  local size newline_at_end=0
+  if [[ ! -f $1 || ! -r $1 ]] || ! size=$(wc -c <"$1"); then
+    printf '%s\n' 'it cannot be read'
+    return 1
+  fi
+  if (($(tr -d '\000' <"$1" | wc -c) != size)); then
+    printf '%s\n' 'it holds a NUL byte'
+    return 1
+  fi
+  if ((size > 0 && $(tail -c 1 -- "$1" | wc -l) == 1)); then
+    newline_at_end=1
+  fi
+  # shellcheck disable=SC2016 # The program is awk's, with awk's $0.
+  LC_ALL=C awk -v newline_at_end="$newline_at_end" '
+    # first_line(s) is Go'"'"'s pem getLine: the first line of s without its newline, a carriage
+    # return just before that, or spaces and tabs at its end. next_ is what follows the newline.
+    function first_line(s,    i) {
+      i = index(s, "\n")
+      if (i == 0) {
+        line_ = s
+        next_ = ""
+      } else {
+        line_ = substr(s, 1, i - 1)
+        next_ = substr(s, i + 1)
+        if (substr(line_, length(line_)) == "\r") line_ = substr(line_, 1, length(line_) - 1)
       }
-      if (index($0, ":")) headers = 1
-      else if ($0 ~ /^[A-Za-z0-9+\/=]+$/) body = 1
-      else if ($0 !~ /^[[:space:]]*$/) bad = 1
-      next
+      sub(/[ \t]+$/, "", line_)
+      return line_
     }
-    /^-----BEGIN [^-]+-----$/ { type = substr($0, 12, length($0) - 16); state = "in"; headers = 0; body = 0 }
-    END { exit !(state == "after" && !bad) }' "$1"
+    # decode(s) is Go'"'"'s pem.Decode: it sets type_ and b64_ (the base64, without the spaces, tabs
+    # and line ends that Go passes over) of the first block of s that Go reads, and after_ to what
+    # follows its END line; it returns 0 where Go finds none.
+    function decode(s,    rest, kind, line, headers, at, body, trailer, need) {
+      rest = s
+      while (1) {
+        if (substr(rest, 1, 11) == "-----BEGIN ") {
+          rest = substr(rest, 12)
+        } else {
+          at = index(rest, "\n-----BEGIN ")
+          if (at == 0) return 0
+          rest = substr(rest, at + 12)
+        }
+        kind = first_line(rest)
+        rest = next_
+        if (length(kind) < 5 || substr(kind, length(kind) - 4) != "-----") continue
+        kind = substr(kind, 1, length(kind) - 5)
+        headers = 0
+        while (1) {
+          if (rest == "") return 0
+          line = first_line(rest)
+          if (index(line, ":") == 0) break
+          headers++
+          rest = next_
+        }
+        if (headers == 0 && substr(rest, 1, 9) == "-----END ") {
+          body = ""
+          trailer = substr(rest, 10)
+        } else {
+          at = index(rest, "\n-----END ")
+          if (at == 0) continue
+          body = substr(rest, 1, at - 1)
+          trailer = substr(rest, at + 10)
+        }
+        need = length(kind) + 5
+        if (substr(trailer, 1, need) != kind "-----") continue
+        if (first_line(substr(trailer, need + 1)) != "") continue
+        gsub(/[ \t\r\n]/, "", body)
+        if (length(body) % 4 != 0 || body !~ /^[A-Za-z0-9+\/]*=?=?$/) continue
+        type_ = kind
+        b64_ = body
+        after_ = next_
+        return 1
+      }
+    }
+    # all_space(s): s is only white space as Go'"'"'s bytes.TrimSpace takes it, read from its start:
+    # ASCII'"'"'s six, and the UTF-8 of each other Unicode white space character.
+    function all_space(s,    two, three) {
+      while (s != "") {
+        if (index(" \t\n\r\013\014", substr(s, 1, 1))) {
+          s = substr(s, 2)
+          continue
+        }
+        two = substr(s, 1, 2)
+        if (two == "\302\205" || two == "\302\240") {
+          s = substr(s, 3)
+          continue
+        }
+        three = substr(s, 1, 3)
+        if (three == "\341\232\200" || three == "\342\200\250" || three == "\342\200\251" || three == "\342\200\257" \
+          || three == "\342\201\237" || three == "\343\200\200" \
+          || (two == "\342\200" && length(three) == 3 && index("\200\201\202\203\204\205\206\207\210\211\212", substr(three, 3, 1)))) {
+          s = substr(s, 4)
+          continue
+        }
+        return 0
+      }
+      return 1
+    }
+    # byte_at(n) is byte n, from 0, of the DER that b64_ holds.
+    function byte_at(n,    at, i, value, c) {
+      at = int(n / 3) * 4
+      value = 0
+      for (i = 1; i <= 4; i++) {
+        c = substr(b64_, at + i, 1)
+        value = value * 64 + (c == "=" ? 0 : index(alphabet, c) - 1)
+      }
+      if (n % 3 == 0) return int(value / 65536)
+      if (n % 3 == 1) return int(value / 256) % 256
+      return value % 256
+    }
+    function refuse(why) {
+      print why
+      refused = 1
+      exit 1
+    }
+    { data = data $0 "\n" }
+    END {
+      if (refused) exit 1
+      alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+      if (!newline_at_end && data != "") data = substr(data, 1, length(data) - 1)
+      do {
+        if (!decode(data)) refuse("it holds no PEM key block that ghost-wispr reads")
+        data = after_
+      } while (type_ == "EC PARAMETERS")
+      if (!all_space(after_)) refuse("it holds more than white space after its " type_ " block")
+      if (type_ == "PRIVATE KEY") form = "PKCS #8"
+      else if (type_ == "RSA PRIVATE KEY") form = "PKCS #1"
+      else if (type_ == "EC PRIVATE KEY") form = "SEC 1"
+      else refuse("its block is " type_ ", not PRIVATE KEY, RSA PRIVATE KEY or EC PRIVATE KEY")
+      size = length(b64_) / 4 * 3
+      if (substr(b64_, length(b64_)) == "=") size--
+      if (substr(b64_, length(b64_) - 1, 1) == "=") size--
+      if (size < 2 || byte_at(0) != 48) refuse("its " type_ " block holds no DER SEQUENCE")
+      first = byte_at(1)
+      if (first < 128) {
+        content = first
+        header = 2
+      } else if (first == 129 && size > 2 && byte_at(2) >= 128) {
+        content = byte_at(2)
+        header = 3
+      } else if (first == 130 && size > 3 && byte_at(2) > 0) {
+        content = byte_at(2) * 256 + byte_at(3)
+        header = 4
+      } else {
+        refuse("its " type_ " block holds a DER SEQUENCE of a length x509 does not read")
+      }
+      if (header + content != size) refuse("its " type_ " block holds DER that does not end where its SEQUENCE ends")
+      if (size < header + 4 || byte_at(header) != 2 || byte_at(header + 1) != 1) refuse("its " type_ " block holds no " form " key")
+      version = byte_at(header + 2)
+      tag = byte_at(header + 3)
+      if ((form == "PKCS #8" && tag != 48) || (form == "PKCS #1" && (version > 1 || tag != 2)) \
+        || (form == "SEC 1" && (version != 1 || tag != 4))) refuse("its " type_ " block holds no " form " key")
+      print type_
+      print b64_
+    }' "$1"
+}
+
+# block_openssl BLOCK ARGUMENT... runs openssl ARGUMENT... on the DER of BLOCK, private_key_block's
+# output, from a pipe: the key goes to no file.
+block_openssl() {
+  printf '%s\n' "${1#*$'\n'}" | openssl base64 -d -A | openssl "${@:2}"
 }
 
 # usable_private_key FILE prints the certificate request for CN=ghost-wispr made with the private key
-# in FILE when ghost-wispr can use that key: one key block as it reads it (one_private_key_block),
-# whose private and public parts match (openssl pkey -check), and whose request's signature
-# verifies, by the text openssl prints: OpenSSL 3.0's req -verify exits 0 when it prints a failure.
-# Otherwise it prints why not, and fails.
+# in FILE when the Pi can use that key: read it and sign with it, as pi-secrets and the sign-in do.
+# Otherwise it prints why not, and fails. The key must be the block that readPublicKey reads
+# (private_key_block); of a kind readPublicKey reads and Go signs with: RSA, ECDSA on x509's named
+# curves P-224, P-256, P-384 and P-521, or Ed25519, by the algorithm and curve openssl names for its
+# public key (not Ed448, X25519, X448, RSA-PSS, another curve or explicit curve parameters); an RSA
+# key of 2048 bits or more, where Go signs from 1024, as --key never makes RSA and a weak key has no
+# place as the Pi's identity; one whose private and public parts match (openssl pkey -check); and one
+# whose request verifies, by the text openssl prints: OpenSSL 3.0's req -verify exits 0 when it prints
+# a failure. openssl reads the block's DER, never FILE, so the request is made with the key
+# readPublicKey reads. Go derives an EC key's public point from its private scalar, where openssl
+# takes the stored one: a key whose stored point is another key's is read by Go and refused here, as
+# no request openssl makes with it verifies.
 usable_private_key() {
-  local file=$1 request verified
-  if ! one_private_key_block "$file"; then
-    printf '%s\n' 'it is not one unencrypted PRIVATE KEY, EC PRIVATE KEY or RSA PRIVATE KEY block with nothing after it'
+  local block label names bits request verified
+  block=$(private_key_block "$1") || {
+    printf '%s\n' "$block"
     return 1
+  }
+  label=${block%%$'\n'*}
+  names=$(block_openssl "$block" pkey -inform DER -pubout -outform DER 2>/dev/null | openssl asn1parse -inform DER 2>/dev/null \
+    | awk -F: '/ OBJECT / { printf "%s%s", separator, $NF; separator = " " }')
+  case $names in
+    rsaEncryption | 'id-ecPublicKey secp224r1' | 'id-ecPublicKey prime256v1' | 'id-ecPublicKey secp384r1' \
+      | 'id-ecPublicKey secp521r1' | ED25519) ;;
+    *)
+      printf 'its %s block holds a key of a kind ghost-wispr does not read (openssl names it: %s); it reads RSA, ECDSA on P-224, P-256, P-384 or P-521, and Ed25519\n' \
+        "$label" "${names:-nothing}"
+      return 1
+      ;;
+  esac
+  if [[ $names == rsaEncryption ]]; then
+    bits=$(block_openssl "$block" pkey -inform DER -pubout 2>/dev/null | openssl pkey -pubin -noout -text 2>/dev/null \
+      | awk '/Public-Key: \(/ { sub(/.*Public-Key: \(/, ""); print $1 + 0; exit }')
+    if ((${bits:-0} < 2048)); then
+      printf 'its RSA key has %s bits, fewer than 2048\n' "${bits:-no number of}"
+      return 1
+    fi
   fi
-  if ! openssl pkey -in "$file" -passin pass: -check -noout >/dev/null 2>&1; then
+  if ! block_openssl "$block" pkey -inform DER -check -noout >/dev/null 2>&1; then
     printf '%s\n' "openssl pkey -check rejects it, as for a public part that is not its private part's"
     return 1
   fi
-  if ! request=$(openssl req -new -key "$file" -passin pass: -subj /CN=ghost-wispr 2>/dev/null); then
+  if ! request=$(block_openssl "$block" req -new -keyform DER -key /dev/stdin -subj /CN=ghost-wispr 2>/dev/null); then
     printf '%s\n' 'openssl makes no certificate request with it'
     return 1
   fi
@@ -803,12 +983,14 @@ provision_key() {
 }
 
 # provision_certificate FILE installs the Pi's first certificate as DEPLOY_DIR/device.crt, once FILE
-# is one PEM certificate whose public key is the key's. It refuses while device.crt exists: the
-# nightly update installs each renewed certificate.
+# is one PEM certificate whose public key is the key's. It reads the key as the Pi does
+# (private_key_block), so a key that --key kept in a layout openssl's PEM reader does not take still
+# gets its certificate. It refuses while device.crt exists: the nightly update installs each renewed
+# certificate.
 provision_certificate() {
   (($# == 1)) || fail 'usage: provision.sh --certificate FILE'
   require_service_user
-  local file=$1 count certificate_key key end
+  local file=$1 count certificate_key block key end
   [[ -f $IDENTITY_KEY ]] || fail "there is no key at $IDENTITY_KEY: run provision.sh --key first"
   [[ ! -e $DEPLOY_DIR/device.crt ]] \
     || fail "$DEPLOY_DIR/device.crt exists: the nightly update installs each renewed certificate; nothing was changed"
@@ -817,7 +999,8 @@ provision_certificate() {
   ((count == 1)) || fail "$file holds $count PEM certificates, not one; nothing was changed"
   certificate_key=$(openssl x509 -in "$file" -noout -pubkey 2>/dev/null) \
     || fail "$file is no PEM certificate; nothing was changed"
-  key=$(openssl pkey -in "$IDENTITY_KEY" -pubout 2>/dev/null) || fail "cannot read the public key of $IDENTITY_KEY"
+  block=$(private_key_block "$IDENTITY_KEY") || fail "cannot read the key $IDENTITY_KEY: $block"
+  key=$(block_openssl "$block" pkey -inform DER -pubout 2>/dev/null) || fail "cannot read the public key of $IDENTITY_KEY"
   [[ -n $certificate_key && $certificate_key == "$key" ]] \
     || fail "the certificate in $file is for another key than $IDENTITY_KEY; nothing was changed"
   end=$(openssl x509 -in "$file" -noout -enddate) || fail "cannot read the end date of $file"

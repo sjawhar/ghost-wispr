@@ -254,12 +254,17 @@ restarts the recorder, and a restart ends a conversation that is being recorded.
    directory, and prints the request for that same key; it never makes a second key. The key was
    synced before its rename, so it is whole. Once `device.crt` is installed, `--key` refuses while
    the key exists, since a new key needs a new request in the infrastructure's bootstrap. It keeps
-   only a key that its own run would have left, and changes nothing otherwise:
+   only a key the Pi can use, and changes nothing otherwise:
    - `key.pem` of mode 0600 in a directory of mode 0700. A key that other users could read may have
      been copied: remove it, and run `--key` again for a new key. For the directory, run `chmod 700`
      on it, and `--key` again;
-   - one unencrypted `PRIVATE KEY`, `EC PRIVATE KEY` or `RSA PRIVATE KEY` block with nothing after
-     it, as `pi-secrets` and the sign-in read the key;
+   - the one unencrypted `PRIVATE KEY`, `EC PRIVATE KEY` or `RSA PRIVATE KEY` block that `pi-secrets`
+     reads, in any layout its reader takes: text or `EC PARAMETERS` before it, spaces and tabs in its
+     base64, CRLF line ends, white space after it;
+   - of a kind the Pi reads and signs with: ECDSA on P-224, P-256, P-384 or P-521, Ed25519, or RSA of
+     2048 bits or more. The Pi signs with RSA from 1024 bits, but `--key` never makes RSA, and a weak
+     key has no place as the Pi's identity. Not secp256k1, a brainpool curve, Ed448, X25519 or
+     RSA-PSS;
    - a key that `openssl pkey -check` passes, whose certificate request's signature verifies.
 
    Any other `key.pem` is refused with `does not read as a private key that ghost-wispr can use`:
