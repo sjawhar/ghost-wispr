@@ -1450,14 +1450,17 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 		return
 	}
 	if ex.answer == nil && !ex.answering && !ex.misheardHold && ex.turnByName && s.turnOf(ex) == "" &&
+		(ex.wakeSaid.IsZero() || t.saidAfter(ex.wakeSaid)) && !transcript.Quoted(t.Text) &&
 		transcript.CommandOf(t.Text) == transcript.GoAhead && s.invitableLocked() {
 		// "Whisper." and then "Go ahead." in a result of its own, while an
 		// answer or a hand waits: the call has said nothing yet, so these
 		// words are its command, as if one result held both
 		// (dispatch://INFRA-6916). With nothing waiting they are the call's
-		// request ("Go ahead and summarize ABC-12?"), and after a name the
-		// final took back (the misheard-name hold) they are no call at all
-		// (Sol's second review of #216).
+		// request ("Go ahead and summarize ABC-12?"); after a name the final
+		// took back (the misheard-name hold), in a quotation ("“Go ahead.”
+		// is what she said."), or said before the name (a late result of
+		// earlier speech) they are no call at all (Sol's second and third
+		// reviews of #216). A wake with no capture time checks none.
 		s.goAheadCommandLocked(ex, transcript.IssueKeys(t.Text), t.At)
 		return
 	}

@@ -62,6 +62,12 @@ func TestWakePhrasePosition(t *testing.T) {
 		{"Okay so Wispr, stop.", false, "", ""},
 		{"He said, “LINUX, Whisper. Go ahead.”", false, "", ""},
 		{"“LINUX, Whisper. Go ahead.”", false, "", ""},
+		// Inside a quotation that opened in an earlier sentence, with any
+		// mark, or around a name of two words (Sol's third review of #216).
+		{"He said “Okay. LINUX, Whisper, go ahead.”", false, "", ""},
+		{"He said \"Okay. LINUX, Whisper, go ahead.\"", false, "", ""},
+		{"Il a dit « Okay. LINUX, Whisper, go ahead. »", false, "", ""},
+		{"Say, Ghost ‘Wispr, go ahead.’", false, "", ""},
 		{"Tell Whisper, go ahead.", false, "", ""},
 		// "Mister" and the like are a person's address, not the name.
 		{"Mister, what's the status of info 10/27?", false, "", ""},

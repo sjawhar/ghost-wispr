@@ -153,7 +153,8 @@ func New(phrases []string) *Detector {
 // Find returns the first wake phrase that opens a sentence of text, after at
 // most one opener such as "hey". A phrase set off as a name also counts as
 // the second or third word of a sentence when each word before it in the
-// sentence is set off by a comma, none is quoted, and "go ahead" follows it
+// sentence is set off by a comma, the result holds no quotation (Quoted), and
+// "go ahead" follows it
 // ("Yeah. LINUX, Whisper. Go ahead."): the wake rule takes the name in an
 // utterance's first three words (dispatch://INFRA-4592 R4), and words set off
 // that way are an address, not a report of what someone said to Wispr ("Tell
@@ -162,6 +163,10 @@ func New(phrases []string) *Detector {
 // (dispatch://INFRA-6916).
 func (d *Detector) Find(text string) (Match, bool) {
 	tokens := strings.Fields(text)
+	// A quotation anywhere in the result may hold the name, however its
+	// marks fall across sentences and words: the wider scan takes none of it
+	// (Sol's third review of #216).
+	widen := !Quoted(text)
 	sentenceStart := true
 	for i := range tokens {
 		start := sentenceStart
@@ -176,8 +181,8 @@ func (d *Detector) Find(text string) (Match, bool) {
 		if m, ok := d.matchAt(tokens, at); ok {
 			return m, true
 		}
-		for at := i + 1; at <= i+2 && at < len(tokens) && strings.HasSuffix(tokens[at-1], ",") && !quoted(tokens[at-1]); at++ {
-			if m, ok := d.matchAt(tokens, at); ok && !quoted(tokens[at]) && setOff(tokens, m) && CommandOf(m.Rest) == GoAhead {
+		for at := i + 1; widen && at <= i+2 && at < len(tokens) && strings.HasSuffix(tokens[at-1], ","); at++ {
+			if m, ok := d.matchAt(tokens, at); ok && setOff(tokens, m) && CommandOf(m.Rest) == GoAhead {
 				return m, true
 			}
 		}
@@ -193,10 +198,19 @@ func setOff(tokens []string, m Match) bool {
 	return last >= 0 && strings.ContainsAny(tokens[last][len(tokens[last])-1:], ",.!?")
 }
 
-// quoted reports whether token opens or closes a quotation: a report of
-// someone's words, not a call.
-func quoted(token string) bool {
-	return strings.ContainsAny(token, "\"“”„«»‹›「」『』") || strings.HasPrefix(token, "'") || strings.HasPrefix(token, "‘")
+// Quoted reports whether text holds a quotation mark: words reported from
+// someone, not said to Wispr. An apostrophe inside a word ("what's") is no
+// mark; one that opens a word is.
+func Quoted(text string) bool {
+	if strings.ContainsAny(text, "\"“”„«»‹›「」『』‘") {
+		return true
+	}
+	for _, token := range strings.Fields(text) {
+		if strings.HasPrefix(token, "'") {
+			return true
+		}
+	}
+	return false
 }
 
 // matchAt matches a phrase starting at tokens[at].

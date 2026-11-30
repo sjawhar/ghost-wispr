@@ -70,9 +70,9 @@ func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
 	}))
 	t.Cleanup(held.Close)
 	t.Cleanup(func() { close(release) })
-	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	closedURL := closed.URL
-	closed.Close()
+	// Port 1 refuses: a closed test server's port can go to the next test
+	// server this process opens, which then answers.
+	const closedURL = "http://127.0.0.1:1"
 
 	for _, tc := range []struct {
 		name, url, want string
@@ -85,6 +85,14 @@ func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
 		}},
 		{"the caller's bound passed", held.URL, "why=bound", func() (context.Context, context.CancelFunc) {
 			return context.WithTimeout(context.Background(), 100*time.Millisecond)
+		}},
+		// Cancelled before its deadline, and called after it passed: the
+		// cancel is why (Sol's third review of #216).
+		{"the caller cancelled it before its bound", held.URL, "why=cancelled", func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			cancel()
+			time.Sleep(45 * time.Millisecond)
+			return ctx, cancel
 		}},
 		{"control: Dispatch could not be reached", closedURL, "why=error", func() (context.Context, context.CancelFunc) {
 			return context.WithTimeout(context.Background(), 5*time.Second)

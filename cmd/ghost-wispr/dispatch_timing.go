@@ -53,21 +53,23 @@ func (t timedCalls) RoundTrip(request *http.Request) (*http.Response, error) {
 }
 
 // callEnd names why a call whose request context is ctx got no answer at
-// now: "bound" when its deadline has passed, its caller's or the client's
-// timeout (whose own cancel can end the call before the context reports its
-// deadline: Sol's review of #216); "cancelled" when its caller cancelled it
-// (the Concierge took another result, or its exchange ended); else "error"
-// (Dispatch or Envoy refused the connection, or it broke). It never holds
-// the error's text, which names the URL, and so a search's words.
+// now: "cancelled" when its caller cancelled it (the Concierge took another
+// result, or its exchange ended); "bound" when its deadline passed, its
+// caller's or the client's timeout, whose own cancel can end the call before
+// the context reports its deadline (Sol's review of #216); else "error"
+// (Dispatch or Envoy refused the connection, or it broke). A cancel the
+// context already holds wins over a deadline that passed after it (Sol's
+// third review). It never holds the error's text, which names the URL, and
+// so a search's words.
 func callEnd(ctx context.Context, now time.Time) string {
-	if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
-		return "bound"
-	}
 	switch err := ctx.Err(); {
-	case errors.Is(err, context.DeadlineExceeded):
-		return "bound"
 	case errors.Is(err, context.Canceled):
 		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "bound"
+	}
+	if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
+		return "bound"
 	}
 	return "error"
 }

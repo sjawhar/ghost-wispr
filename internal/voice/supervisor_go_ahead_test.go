@@ -286,6 +286,75 @@ func TestReportedSpeechStopsNothing(t *testing.T) {
 	eventually(t, "control: the call to stop stopped the exchange", closed)
 }
 
+// heardSaidAt is heard with each word captured at, 0.2 s apart, and the
+// result arriving at at too, as a late result of earlier speech does.
+func (r *rig) heardSaidAt(text string, at time.Time) {
+	r.t.Helper()
+	r.mu.Lock()
+	closings, start := r.closings, r.start
+	r.start += 5
+	r.mu.Unlock()
+	tr := transcriptOf(text, start, true, true, closings)
+	tr.At = at
+	for i := range tr.Words {
+		tr.Words[i].At = at.Add(time.Duration(i) * 200 * time.Millisecond)
+	}
+	r.s.OnTranscript(&tr)
+}
+
+// TestAQuotedSplitGoAheadIsNoInvitation fails if "“Go ahead.” is what she
+// said.", in a result of its own after "Whisper.", speaks the held answer:
+// quoted words are a report, not a call (Sol's third review of #216).
+func TestAQuotedSplitGoAheadIsNoInvitation(t *testing.T) {
+	c := newFakeConcierge()
+	r := newRig(t, c)
+	holdAgentAnswer(t, r, c)
+	r.heardBy("Whisper.", true, 0)
+	r.waitSession()
+	r.heardBy("“Go ahead.” is what she said.", true, 0)
+	never(t, "a quoted go-ahead spoke the held answer", 400*time.Millisecond, func() bool { return len(r.voice.opened) > 0 })
+	if pendingCount(r) != 1 {
+		t.Fatal("the held answer no longer waits")
+	}
+}
+
+// TestAnOlderSplitResultIsNoInvitation fails if a late result of "Go
+// ahead.", captured 5 s before the "Whisper." that opened the exchange,
+// speaks the held answer: only words said after the name are its call (Sol's
+// third review of #216). The control is the same result captured after the
+// name, which speaks it.
+func TestAnOlderSplitResultIsNoInvitation(t *testing.T) {
+	for _, drives := range []bool{false, true} {
+		for _, after := range []bool{false, true} {
+			name := map[bool]string{false: "voice A", true: "a driving voice"}[drives] + map[bool]string{false: "/said before the name", true: "/control: said after the name"}[after]
+			t.Run(name, func(t *testing.T) {
+				c := newFakeConcierge()
+				var r *rig
+				if drives {
+					r = newDrivingRigWith(t, time.Minute, c)
+				} else {
+					r = newRig(t, c)
+				}
+				holdAgentAnswer(t, r, c)
+				wakeAt := time.Now()
+				r.heardSaidAt("Whisper.", wakeAt)
+				r.waitSession()
+				goAt := wakeAt.Add(-5 * time.Second)
+				if after {
+					goAt = wakeAt.Add(time.Second)
+				}
+				r.heardSaidAt("Go ahead.", goAt)
+				spoke := func() bool { return len(r.voice.opened) > 0 }
+				if after {
+					eventually(t, "the held answer spoken", spoke)
+					return
+				}
+				never(t, "an older result spoke the held answer", 400*time.Millisecond, spoke)
+			})
+		}
+	}
+}
+
 // TestAHeldAnswerStopsWaitingAfterAnswerWait fails if a held answer nobody
 // invites keeps the waiting light on past AnswerWait, as one did for 11
 // minutes in the office on 2026-11-30 (dispatch://INFRA-6916), or is spoken
