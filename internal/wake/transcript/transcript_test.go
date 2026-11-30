@@ -96,6 +96,29 @@ func TestWakePhrasePosition(t *testing.T) {
 	}
 }
 
+// TestGoAheadAsks fails if words after "go ahead" that ask for something
+// ("and summarize ABC-12?") are not told apart from the bare command and the
+// keys an invitation names ("go ahead, ABC-12", "in for forty five hundred
+// and two"): with nothing waiting, only the first is a request
+// (dispatch://INFRA-6916).
+func TestGoAheadAsks(t *testing.T) {
+	for rest, want := range map[string]bool{
+		"go ahead":             false,
+		"Go ahead.":            false,
+		"go on":                false,
+		"go ahead, ABC-12.":    false,
+		"go ahead, INFRA 1027": false,
+		"go ahead, in for forty five hundred and two.": false,
+		"go ahead and summarize ABC-12?":               true,
+		"Go ahead, tell me about the budget.":          true,
+		"go on and ask the agent on ABC-12":            true,
+	} {
+		if got := GoAheadAsks(rest); got != want {
+			t.Errorf("GoAheadAsks(%q) = %v, want %v", rest, got, want)
+		}
+	}
+}
+
 func TestCommands(t *testing.T) {
 	cases := map[string]Command{
 		"stop":                         Stop,

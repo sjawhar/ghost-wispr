@@ -1307,10 +1307,15 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 			return
 		}
 		ex := s.ex
-		if cmd == transcript.GoAhead && ex != nil && ex.drives && ex.answer == nil && !s.invitableLocked() {
-			// Nothing to invite: in a driving voice's exchange the words are
-			// a call like any other, the vendor's to answer ("Wispr, go ahead
-			// and ask ABC-12's agent").
+		if cmd == transcript.GoAhead && (ex == nil || ex.answer == nil) && !s.invitableLocked() &&
+			(ex != nil && ex.drives || !t.IsFinal || transcript.GoAheadAsks(m.Rest)) {
+			// Nothing to invite: the words are a call like any other ("Wispr,
+			// go ahead and summarize ABC-12?"), the Concierge's on voice A, as
+			// the same words split across two results are, and the vendor's
+			// in a driving voice's exchange. An interim decides nothing yet:
+			// more of the call may follow it. Only a final bare go-ahead on
+			// voice A stays the command, which ends the call as before
+			// (dispatch://INFRA-6916).
 			cmd = transcript.Ask
 		}
 		same := ex != nil && ex.answer == nil && ex.sameCall(t, m)

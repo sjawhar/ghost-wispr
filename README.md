@@ -637,7 +637,9 @@ said about Wispr ("Tell Whisper, go ahead") or quoted, it is no call. With voice
 C, the go-ahead also ends the exchange it is said in while an answer or a raised hand waits, the
 one its own "Wispr" opened included, so that exchange's model never takes "go ahead" for a
 question; with nothing waiting, the words are a call that model answers ("Wispr, go ahead and ask
-ABC-12's agent"). An answer nobody invites drops after 60 s, as a raised hand does. It speaks by
+ABC-12's agent"). With voice A and nothing waiting, "Wispr, go ahead and …" is a request to the
+Concierge too; a bare "Wispr, go ahead" then does nothing. An answer nobody invites drops after
+60 s, as a raised hand does. It speaks by
 itself only when nobody has spoken since the question and the light still reads red. "Wispr, never
 mind" cancels the newest question to an agent that has not answered yet; with no such question, it
 drops the meeting's newest answer still waiting, which then never sounds or speaks, and LED 2 stops

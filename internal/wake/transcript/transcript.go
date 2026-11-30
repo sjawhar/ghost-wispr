@@ -332,6 +332,31 @@ func CommandOf(rest string) Command {
 	return Ask
 }
 
+// GoAheadAsks reports whether rest, words CommandOf reads as GoAhead, asks
+// for something past the command and the keys an invitation names: "go
+// ahead and summarize ABC-12?", not "go ahead" or "go ahead, ABC-12". With
+// nothing to invite, such words are a request (dispatch://INFRA-6916).
+func GoAheadAsks(rest string) bool {
+	tokens := keyTokens(rest)
+	inKey := make([]bool, len(tokens))
+	for _, span := range keySpans(tokens, false) {
+		for i := span.from; i < span.to; i++ {
+			inKey[i] = true
+		}
+	}
+	command := 0 // "go ahead", "go on": the two words CommandOf read
+	for i, t := range tokens {
+		switch {
+		case normalise(t.text) == "":
+		case command < 2:
+			command++
+		case !inKey[i]:
+			return true
+		}
+	}
+	return false
+}
+
 // saysHand reports whether words hold "hand" or "hands": "who has a hand
 // up?", not "who handles the budget?".
 func saysHand(words []string) bool {

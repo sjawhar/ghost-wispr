@@ -215,6 +215,53 @@ func TestGoAheadAfterANameInsideASentenceSpeaksTheAnswer(t *testing.T) {
 	}
 }
 
+// TestAGoAheadThatAsksWithNothingWaitingReachesTheConcierge fails if, on
+// voice A with nothing waiting, "Wispr, go ahead and summarize ABC-12?" said
+// as one call ends the exchange instead of handing the request to the
+// Concierge, as the same words split across two results do
+// (TestASplitGoAheadWithNothingWaitingKeepsTheRequest; dispatch://INFRA-6916).
+// It runs with the call's interims, whose bare "Wispr, go ahead" must end
+// nothing before the request comes, and as one final. The control is the
+// bare "Wispr, go ahead." with nothing waiting, which opens no exchange and
+// asks the Concierge nothing, as on main.
+func TestAGoAheadThatAsksWithNothingWaitingReachesTheConcierge(t *testing.T) {
+	const said = "Wispr, go ahead and summarize ABC-12?"
+	t.Run("with its interims", func(t *testing.T) {
+		c := newFakeConcierge("ABC-12 ships tomorrow.")
+		r := newRig(t, c)
+		r.heard("Wispr,", false, false)
+		wake := r.waitSession()
+		r.heard("Wispr, go ahead", false, false)
+		r.heard(said, true, true)
+		if got := r.waitTurn(); !strings.Contains(got, "summarize ABC-12") {
+			t.Fatalf("the Concierge got %q, want the request", got)
+		}
+		if _, _, closed := wake.state(); closed {
+			t.Fatal("the call ended though nothing waited")
+		}
+	})
+	t.Run("one final", func(t *testing.T) {
+		c := newFakeConcierge("ABC-12 ships tomorrow.")
+		r := newRig(t, c)
+		r.heard(said, true, true)
+		r.waitSession()
+		if got := r.waitTurn(); !strings.Contains(got, "summarize ABC-12") {
+			t.Fatalf("the Concierge got %q, want the request", got)
+		}
+	})
+	t.Run("control: the bare go-ahead", func(t *testing.T) {
+		c := newFakeConcierge()
+		r := newRig(t, c)
+		r.heard("Wispr, go ahead.", true, true)
+		never(t, "a bare go-ahead with nothing waiting opened an exchange", 400*time.Millisecond, func() bool { return len(r.voice.opened) > 0 })
+		select {
+		case turn := <-c.asked:
+			t.Fatalf("the Concierge was asked %q", turn)
+		default:
+		}
+	})
+}
+
 // TestASplitGoAheadWithNothingWaitingKeepsTheRequest fails if "Whisper." and
 // then "Go ahead and summarize ABC-12?" in a result of its own, with nothing
 // waiting, ends the call instead of handing the request to the Concierge
