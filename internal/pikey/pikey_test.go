@@ -25,13 +25,15 @@ func pemBoundary(kind, label string) string {
 // that openssl reads from the key it was made from, which check-key's
 // --public-key must print. why names a key where check-key and a Go program that
 // only reads and signs differ on purpose, or where check-key keeps a key that
-// provision.sh --key then refuses.
+// provision.sh --key then refuses. reason, where set, is what check-key's
+// refusal line must say.
 type keyFixture struct {
 	name   string
 	data   string
 	usable bool
 	public string
 	why    string
+	reason string
 }
 
 // keyMaker makes the fixtures' keys with openssl, in dir.
@@ -175,44 +177,52 @@ func keyFixtures(t *testing.T, openssl, dir string) []keyFixture {
 
 	// Each common key type in each encoding it has. Go signs with RSA from
 	// 1024 bits; check-key takes RSA from 2048 on purpose, as --key never makes
-	// RSA and a weak key has no place as the Pi's identity.
+	// RSA and a weak key has no place as the Pi's identity. The Pi signs in to
+	// Google's token service with TLS 1.3, which has no signature scheme for
+	// P-224, and the service offers none for P-521 or Ed25519: a Go TLS server
+	// of its own would take those two, and check-key refuses them on purpose
+	// (GPT-6.1 Sol's review of #212, round 6).
 	const weakRSA = "an RSA key under 2048 bits, which check-key refuses on purpose"
+	const notOffered = "a key Go's TLS 1.3 client signs with, but for which Google's token service offers no signature scheme, which check-key refuses on purpose"
 	for _, key := range []struct {
 		name, algorithm string
 		options         []string
 		traditional     bool
 		usable          bool
-		why             string
+		why, reason     string
 	}{
-		{"RSA 2048", "RSA", []string{"rsa_keygen_bits:2048"}, true, true, ""},
-		{"RSA 3072", "RSA", []string{"rsa_keygen_bits:3072"}, true, true, ""},
-		{"RSA 2048 of three primes", "RSA", []string{"rsa_keygen_bits:2048", "rsa_keygen_primes:3"}, true, true, ""},
-		{"RSA 1024", "RSA", []string{"rsa_keygen_bits:1024"}, true, false, weakRSA},
-		{"RSA 512", "RSA", []string{"rsa_keygen_bits:512"}, true, false, weakRSA + ", and with which Go does not sign"},
-		{"P-224", "EC", []string{"ec_paramgen_curve:P-224"}, true, true, ""},
-		{"P-256", "EC", []string{"ec_paramgen_curve:P-256"}, true, true, ""},
-		{"P-384", "EC", []string{"ec_paramgen_curve:P-384"}, true, true, ""},
-		{"P-521", "EC", []string{"ec_paramgen_curve:P-521"}, true, true, ""},
-		{"secp256k1", "EC", []string{"ec_paramgen_curve:secp256k1"}, true, false, ""},
-		{"brainpoolP256r1", "EC", []string{"ec_paramgen_curve:brainpoolP256r1"}, true, false, ""},
-		{"Ed25519", "ED25519", nil, false, true, ""},
-		{"Ed448", "ED448", nil, false, false, ""},
-		{"X25519", "X25519", nil, false, false, ""},
-		{"X448", "X448", nil, false, false, ""},
-		{"RSA-PSS", "RSA-PSS", []string{"rsa_keygen_bits:2048"}, false, false, ""},
+		{"RSA 2048", "RSA", []string{"rsa_keygen_bits:2048"}, true, true, "", ""},
+		{"RSA 3072", "RSA", []string{"rsa_keygen_bits:3072"}, true, true, "", ""},
+		{"RSA 2048 of three primes", "RSA", []string{"rsa_keygen_bits:2048", "rsa_keygen_primes:3"}, true, true, "", ""},
+		{"RSA 1024", "RSA", []string{"rsa_keygen_bits:1024"}, true, false, weakRSA, "the Pi takes RSA of 2048 bits or more"},
+		{"RSA 512", "RSA", []string{"rsa_keygen_bits:512"}, true, false, weakRSA + ", and with which Go does not sign", ""},
+		{"P-224", "EC", []string{"ec_paramgen_curve:P-224"}, true, false, "",
+			"P-224 has no TLS 1.3 signature scheme, so the Pi cannot sign in with this key"},
+		{"P-256", "EC", []string{"ec_paramgen_curve:P-256"}, true, true, "", ""},
+		{"P-384", "EC", []string{"ec_paramgen_curve:P-384"}, true, true, "", ""},
+		{"P-521", "EC", []string{"ec_paramgen_curve:P-521"}, true, false, notOffered,
+			"the Pi's token service, Google's sts.mtls.googleapis.com, offers no TLS 1.3 signature scheme for P-521, so the Pi cannot sign in with this key"},
+		{"secp256k1", "EC", []string{"ec_paramgen_curve:secp256k1"}, true, false, "", ""},
+		{"brainpoolP256r1", "EC", []string{"ec_paramgen_curve:brainpoolP256r1"}, true, false, "", ""},
+		{"Ed25519", "ED25519", nil, false, false, notOffered,
+			"the Pi's token service, Google's sts.mtls.googleapis.com, offers no TLS 1.3 signature scheme for Ed25519, so the Pi cannot sign in with this key"},
+		{"Ed448", "ED448", nil, false, false, "", ""},
+		{"X25519", "X25519", nil, false, false, "", ""},
+		{"X448", "X448", nil, false, false, "", ""},
+		{"RSA-PSS", "RSA-PSS", []string{"rsa_keygen_bits:2048"}, false, false, "", ""},
 	} {
 		file := strings.NewReplacer(" ", "", "-", "").Replace(key.name)
 		pkcs8, public := k.generate(file, key.algorithm, key.options...)
 		if !key.usable {
 			public = ""
 		}
-		add(keyFixture{name: key.name + ", PKCS #8", data: pkcs8, usable: key.usable, public: public, why: key.why})
+		add(keyFixture{name: key.name + ", PKCS #8", data: pkcs8, usable: key.usable, public: public, why: key.why, reason: key.reason})
 		if key.traditional {
 			encoding := "SEC 1"
 			if key.algorithm == "RSA" {
 				encoding = "PKCS #1"
 			}
-			add(keyFixture{name: key.name + ", " + encoding, data: traditional(file), usable: key.usable, public: public, why: key.why})
+			add(keyFixture{name: key.name + ", " + encoding, data: traditional(file), usable: key.usable, public: public, why: key.why, reason: key.reason})
 		}
 	}
 
@@ -276,11 +286,13 @@ var base64Line = regexp.MustCompile(`^[A-Za-z0-9+/=]{16,}$`)
 // in each of its encodings, one P-256 and one RSA key in each PEM layout that
 // Go's reader allows or refuses, encrypted keys, keys under another encoding's
 // label, and explicit curve parameters (GPT-6.1 Sol's review of #212, round 5).
-// A key it keeps must be one the Pi reads with ReadPublicKey and signs with; one
-// it refuses gets exit 1 and one line that names why. With --public-key it
-// prints the public key openssl reads from the key it was made from. It never
-// prints a line of the key's base64. Each fixture's verdict is held, and the
-// test fails when it saw only one verdict.
+// A key it keeps must be one the Pi reads with ReadPublicKey and signs in with
+// to Google's token service under TLS 1.3 (round 6); one it refuses gets exit 1
+// and one line that names why, and for the key types the sign-in refuses, the
+// reason it names. With --public-key it prints the public key openssl reads
+// from the key it was made from. It never prints a line of the key's base64.
+// Each fixture's verdict is held, and the test fails when it saw only one
+// verdict.
 func TestCheckKey(t *testing.T) {
 	t.Parallel()
 	openssl, err := exec.LookPath("openssl")
@@ -315,13 +327,15 @@ func TestCheckKey(t *testing.T) {
 		if !fixture.usable {
 			refused++
 			if code != 1 || publicCode != 1 || strings.Count(out.String(), "\n") != 1 || !strings.HasPrefix(out.String(), "pi-secrets check-key: ") {
-				t.Errorf("%s: check-key exit %d (%d with --public-key), output %q; want 1 and one line naming why%s", fixture.name, code, publicCode, out.String(), byDesign(fixture))
+				t.Errorf("%s: check-key exit %d (%d with --public-key), output %q; want 1 and one line naming why%s", fixture.name, code, publicCode, out.String(), byDesign(&fixture))
+			} else if !strings.Contains(out.String(), fixture.reason) {
+				t.Errorf("%s: check-key's refusal %q does not say %q", fixture.name, out.String(), fixture.reason)
 			}
 			continue
 		}
 		usable++
 		if code != 0 || out.Len() != 0 {
-			t.Errorf("%s: check-key exit %d, output %q; want 0 and nothing%s", fixture.name, code, out.String(), byDesign(fixture))
+			t.Errorf("%s: check-key exit %d, output %q; want 0 and nothing%s", fixture.name, code, out.String(), byDesign(&fixture))
 			continue
 		}
 		block, rest := pem.Decode(printed.Bytes())
@@ -352,7 +366,7 @@ func TestCheckKey(t *testing.T) {
 }
 
 // byDesign is ", by design: WHY" for a fixture whose verdict is a choice.
-func byDesign(fixture keyFixture) string {
+func byDesign(fixture *keyFixture) string {
 	if fixture.why == "" {
 		return ""
 	}

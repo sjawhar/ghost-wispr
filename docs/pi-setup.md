@@ -270,10 +270,12 @@ restarts the recorder, and a restart ends a conversation that is being recorded.
    - a key the release binary's `ghost-wispr pi-secrets check-key` keeps: the one unencrypted
      `PRIVATE KEY`, `EC PRIVATE KEY` or `RSA PRIVATE KEY` block that `pi-secrets` reads, in any layout
      its reader takes (text or `EC PARAMETERS` before it, spaces and tabs in its base64, CRLF line
-     ends, white space after it), of a kind the Pi reads and signs with: ECDSA on P-224, P-256,
-     P-384 or P-521, Ed25519, or RSA of 2048 bits or more. The Pi signs with RSA from 1024 bits, but
-     `--key` never makes RSA, and a weak key has no place as the Pi's identity. Not secp256k1, a
-     brainpool curve, Ed448, X25519 or RSA-PSS;
+     ends, white space after it), of a kind the Pi signs in with: ECDSA on P-256 or P-384, or RSA of
+     2048 bits or more. The Pi signs in at Google's token service, `sts.mtls.googleapis.com`, with
+     the key as its TLS client certificate's, and the service negotiates TLS 1.3: TLS 1.3 has no
+     signature scheme for P-224, and the service offers none for P-521 or Ed25519. `check-key` names
+     which. The Pi signs with RSA from 1024 bits, but `--key` never makes RSA, and a weak key has no
+     place as the Pi's identity. Not secp256k1, a brainpool curve, Ed448, X25519 or RSA-PSS either;
    - a key from which `openssl` makes a certificate request whose signature verifies. A key in a
      layout `openssl`'s own PEM reader does not take, such as one with a header line, is refused
      here.

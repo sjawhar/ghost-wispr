@@ -704,8 +704,9 @@ release_binary() {
 # kept_key_request FILE prints the certificate request for CN=ghost-wispr made with the private key in
 # FILE when the Pi can use that key; otherwise it prints why not, and fails: with 2 when the release
 # binary cannot run (release_binary), and 1 when the key is refused. The release binary's pi-secrets
-# check-key decides whether the Pi can use the key, with the reader pi-secrets uses: the key signs,
-# and is not RSA under 2048 bits (internal/pikey). openssl then makes the request from FILE, which
+# check-key decides whether the Pi can use the key, with the reader pi-secrets uses: the key is not
+# RSA under 2048 bits, and it signs in under TLS 1.3 by a scheme Google's token service offers, so
+# ECDSA on P-256 or P-384, or RSA (internal/pikey). openssl then makes the request from FILE, which
 # must verify, by the text openssl prints: OpenSSL 3.0's req -verify exits 0 when it prints a
 # failure. So a key openssl's PEM reader does not take, or whose stored public point is not its own
 # (Go derives the point; openssl's request carries the stored one), is refused at that step.

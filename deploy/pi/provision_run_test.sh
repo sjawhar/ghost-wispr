@@ -3262,15 +3262,25 @@ reuse_refused 'a key of mode 644' "$keys/valid.pem" 644 700 'mode 644'
 reuse_refused 'a key in a directory of mode 755' "$keys/valid.pem" 600 755 'mode 755'
 # Round 5: keys that openssl reads and signs with but that the Pi cannot use, as its reader does not
 # read them (GPT-6.1 Sol's review of #212: secp256k1, brainpoolP256r1, Ed448), and an RSA key under
-# 2048 bits, which Go signs with from 1024 but check-key refuses on purpose. internal/pikey's
-# TestCheckKey holds check-key over every common type and layout.
-for entry in 'secp256k1 EC ec_paramgen_curve:secp256k1' 'brainpoolP256r1 EC ec_paramgen_curve:brainpoolP256r1' \
-  'Ed448 ED448 -' 'RSA-1024 RSA rsa_keygen_bits:1024'; do
-  read -r name algorithm option <<<"$entry"
+# 2048 bits, which Go signs with from 1024 but check-key refuses on purpose. Round 6: keys the Pi
+# reads but cannot sign in with at Google's token service under TLS 1.3, each refused with its
+# reason: P-224, for which TLS 1.3 has no signature scheme, and P-521 and Ed25519, whose schemes the
+# service does not offer. internal/pikey's TestCheckKey holds check-key over every common type and
+# layout.
+for entry in 'secp256k1 EC ec_paramgen_curve:secp256k1 does_not_read' \
+  'brainpoolP256r1 EC ec_paramgen_curve:brainpoolP256r1 does_not_read' 'Ed448 ED448 - does_not_read' \
+  'RSA-1024 RSA rsa_keygen_bits:1024 does_not_read' 'P-224 EC ec_paramgen_curve:P-224 no_tls13_scheme' \
+  'P-521 EC ec_paramgen_curve:P-521 not_offered' 'Ed25519 ED25519 - not_offered'; do
+  read -r name algorithm option said <<<"$entry"
   options=()
   [[ $option == - ]] || options=(-pkeyopt "$option")
   openssl genpkey -algorithm "$algorithm" "${options[@]}" -out "$keys/$name.pem" 2>/dev/null || fail "openssl could not make a $name key"
-  reuse_refused "a $name key" "$keys/$name.pem" 600 700 'does not read as a private key'
+  case $said in
+    does_not_read) said='does not read as a private key' ;;
+    no_tls13_scheme) said="$name has no TLS 1.3 signature scheme, so the Pi cannot sign in with this key" ;;
+    not_offered) said="offers no TLS 1.3 signature scheme for $name, so the Pi cannot sign in with this key" ;;
+  esac
+  reuse_refused "a $name key" "$keys/$name.pem" 600 700 "$said"
 done
 [[ -z $reuse_broken ]] || fail "--key kept a key.pem that ghost-wispr cannot use, or that is not private:
 $reuse_broken"
