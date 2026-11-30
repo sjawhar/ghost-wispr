@@ -215,6 +215,10 @@ EOF
 # reads for the order of pi-lib.sh's durable_rename and durable_remove (expect_durable). sync syncs
 # nothing: the test's files need not reach a disk; a sync of the path TEST_SYNC_FAIL names fails. mv
 # and rm are the real ones, but a rename onto the path TEST_MV_FAIL names fails, and renames nothing.
+# The log is for the calls of provision.sh and the update it starts: each fake below renames and
+# removes its own files with /bin/mv and /bin/rm, never through these. A fake's line could otherwise
+# fall between a rename and its directory's sync, as system-unit's removal of its main-PID file, made
+# while the unit's run goes on, did (GPT-6.1 Sol's review of #212, round 4; the key case checks it).
 cat >"$bin/sync" <<'EOF'
 #!/usr/bin/env bash
 [[ -z ${TEST_LOG:-} ]] || printf 'sync %s\n' "$*" >>"$TEST_LOG.fs"
@@ -529,7 +533,7 @@ for _ in {1..600}; do
   main=$(cat -- "$main_file" 2>/dev/null) && [[ -n $main ]] && break
   "$TEST_REAL_SLEEP" 0.05
 done
-rm -f -- "$main_file"
+/bin/rm -f -- "$main_file"
 printf 'ActiveState=active\nActiveEnterTimestamp=%s\nMainPID=%s\n' \
   "$("$TEST_REAL_DATE" -u '+%a %Y-%m-%d %H:%M:%S UTC')" "$main" >"$unit_file"
 # The unit's session, for the test's exit to stop. A unit that starts while the test stops, whose
@@ -545,7 +549,7 @@ for _ in {1..100}; do
   "$TEST_REAL_SLEEP" 0.1
 done
 "${0%/*}/session-signal" KILL "$main"
-rm -f -- "$unit_file"
+/bin/rm -f -- "$unit_file"
 exit "$status"
 EOF
 
@@ -621,7 +625,7 @@ if [[ ${1:-} != --user ]]; then
     reset-failed)
       for unit in "${@:2}"; do
         if grep -qx 'ActiveState=failed' "$TEST_SYSTEM_UNITS/${unit%.service}.service" 2>/dev/null; then
-          rm -f -- "$TEST_SYSTEM_UNITS/${unit%.service}.service"
+          /bin/rm -f -- "$TEST_SYSTEM_UNITS/${unit%.service}.service"
         fi
       done
       ;;
@@ -687,10 +691,10 @@ case "$*" in
     if [[ -f $TEST_UNIT_DIR/ghost-wispr-update.service ]]; then
       cp -- "$TEST_UNIT_DIR/ghost-wispr-update.service" "$TEST_LOG.loaded-update-unit"
     else
-      rm -f -- "$TEST_LOG.loaded-update-unit"
+      /bin/rm -f -- "$TEST_LOG.loaded-update-unit"
     fi
     if [[ -f ${TEST_MANAGER_ENV_PENDING:-} ]]; then
-      mv -f -- "$TEST_MANAGER_ENV_PENDING" "$TEST_MANAGER_ENV"
+      /bin/mv -f -- "$TEST_MANAGER_ENV_PENDING" "$TEST_MANAGER_ENV"
     fi
     ;;
   'is-active --quiet ghost-wispr.service') [[ -f $TEST_STATE/active ]] ;;
@@ -761,7 +765,7 @@ case "$*" in
     ;;
   'restart ghost-wispr.service')
     if [[ ${TEST_REAL_UPDATE:-} == 1 ]]; then
-      rm -f -- "$TEST_STATE/active"
+      /bin/rm -f -- "$TEST_STATE/active"
       commit=$(sed -n 's/^# answers commit //p' "$TEST_DEPLOY/ghost-wispr" 2>/dev/null) || commit=''
       [[ -n $commit ]] || { printf 'ghost-wispr.service: status=203/EXEC\n' >&2; exit 1; }
       printf '%s\n' "$commit" >"$TEST_STATE/running-commit"
@@ -916,7 +920,7 @@ case $1 in
         if [[ $code == 0 ]]; then
           jq --arg port "$4" --arg target "$5" --arg host "$TEST_SERVE_HOST" \
             '.TCP[$port] = {HTTPS: true} | .Web["\($host):\($port)"].Handlers["/"] = {Proxy: $target}' \
-            "$state" >"$state.new" && mv -f -- "$state.new" "$state"
+            "$state" >"$state.new" && /bin/mv -f -- "$state.new" "$state"
         fi
         exit "$code"
         ;;
@@ -927,14 +931,14 @@ case $1 in
           reduce ((.Web // {}) | keys[] | select(endswith(":" + $port))) as $key (.;
             del(.Web[$key].Handlers[$mount])
             | if (.Web[$key].Handlers | length) == 0 then del(.Web[$key]) | del(.TCP[$port]) else . end)' \
-          "$state" >"$state.new" && mv -f -- "$state.new" "$state"
+          "$state" >"$state.new" && /bin/mv -f -- "$state.new" "$state"
         ;;
       --https=[0-9]*' off')
         (($# == 3)) || unexpected "$@"
         port=${2#--https=}
         jq --arg port "$port" \
           'del(.TCP[$port]) | .Web = ((.Web // {}) | with_entries(select(.key | endswith(":" + $port) | not)))' \
-          "$state" >"$state.new" && mv -f -- "$state.new" "$state"
+          "$state" >"$state.new" && /bin/mv -f -- "$state.new" "$state"
         ;;
       *) unexpected "$@" ;;
     esac
@@ -3105,6 +3109,15 @@ rm -rf -- "$key_dir"
 rm -f -- "$TEST_LOG.fs"
 run_provision "$stage" --key
 expect_ran 'provision.sh --key'
+# The log holds the run's own calls, and no call a fake makes for itself. system-unit removed the
+# file that holds the unit's main PID through the logging rm while the run went on: in 22 of 36 runs
+# of this case on a loaded dev box the line fell among the run's own, and in 2, between the temporary
+# key's sync and its rename, failing the order check below with no fault in provision.sh; one run
+# before had it between the rename and the directory's sync (GPT-6.1 Sol's review of #212, round 4).
+# Each line names a path in the Pi's tree, but one: the caller's removal of its unit's start marker.
+outside=$(awk -v pi="$pi" '$NF != pi && index($NF, pi "/") != 1' "$TEST_LOG.fs")
+[[ $(grep -c . <<<"$outside") == 1 && $outside =~ ^rm\ -f\ --\ /.*/tmp\.[A-Za-z0-9]+$ ]] \
+  || fail "provision.sh --key: the log holds calls outside the Pi other than the caller's removal of its start marker: $outside"
 expect_durable 'provision.sh --key' "$TEST_LOG.fs" "$key_dir" rename "$key"
 awk -v made="sync -- ${key_dir%/*}" -v key="$key" '$0 == made { synced = NR } $1 == "mv" && $NF == key { renamed = NR }
   END { exit !(synced && renamed && synced < renamed) }' "$TEST_LOG.fs" \
