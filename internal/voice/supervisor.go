@@ -1325,6 +1325,13 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 			case ex != nil && ex.drives, transcript.GoAheadAsks(m.Rest, projects):
 				cmd = transcript.Ask
 			case !t.IsFinal:
+				if ex != nil && !ex.answering && ex.sameCall(t, m) {
+					// It replaces what this call's earlier interim said ("Wispr,
+					// go", or a request it took back) with nothing yet, so no
+					// timer hands those words over (Sol's second review of
+					// #217).
+					s.turnLocked(ex, t, "")
+				}
 				return
 			}
 		}

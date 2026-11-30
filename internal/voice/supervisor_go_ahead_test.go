@@ -290,6 +290,42 @@ func TestABareGoAheadInterimStartsNothing(t *testing.T) {
 	}
 }
 
+// TestAnInterimTheGoAheadReplacedIsNotAnswered fails if, with nothing
+// waiting on voice A, the words of an interim a bare go-ahead interim
+// replaced are handed to the Concierge once TurnWait passes: "go" from
+// "Wispr, go", or a request the next interim took back (Sol's second review
+// of #217). The real request, when its final comes, reaches the Concierge,
+// and a bare final asks nothing.
+func TestAnInterimTheGoAheadReplacedIsNotAnswered(t *testing.T) {
+	t.Run("a partial go-ahead", func(t *testing.T) {
+		c := newFakeConcierge("ABC-12 ships tomorrow.")
+		r := newRig(t, c)
+		r.heard("Wispr, go", false, false)
+		r.waitSession()
+		r.heard("Wispr, go ahead", false, false)
+		r.heard("Wispr, go ahead and", false, false)
+		time.Sleep(2 * r.s.cfg.TurnWait)
+		r.heard("Wispr, go ahead and summarize ABC-12?", true, true)
+		if got := r.waitTurn(); !strings.Contains(got, "summarize ABC-12") {
+			t.Fatalf("the Concierge got %q first, want the request", got)
+		}
+	})
+	t.Run("a request taken back", func(t *testing.T) {
+		c := newFakeConcierge()
+		r := newRig(t, c)
+		r.heard("Wispr, go ahead and summarize ABC-12", false, false)
+		r.waitSession()
+		r.heard("Wispr, go ahead", false, false)
+		time.Sleep(2 * r.s.cfg.TurnWait)
+		r.heard("Wispr, go ahead.", true, true)
+		select {
+		case turn := <-c.asked:
+			t.Fatalf("the Concierge was asked %q, which the next interim took back", turn)
+		case <-time.After(300 * time.Millisecond):
+		}
+	})
+}
+
 // TestAGoAheadWithPolitenessOrKeysIsNoRequest fails if, with nothing
 // waiting, "Wispr, go ahead, please.", "Wispr, go ahead, ABC-12, please." or
 // "Wispr, go ahead, ABC-12 and XYZ-34." opens an exchange or asks the
