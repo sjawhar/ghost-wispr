@@ -1449,14 +1449,17 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 		s.endLocked(ex, true, "thanks")
 		return
 	}
-	if ex.answer == nil && !ex.answering && ex.turnByName && s.turnOf(ex) == "" && transcript.CommandOf(t.Text) == transcript.GoAhead {
-		// "Whisper." and then "Go ahead." in a result of its own: the call
-		// has said nothing yet, so these words are its command, as if one
-		// result held both (dispatch://INFRA-6916).
-		if !ex.drives || s.invitableLocked() {
-			s.goAheadCommandLocked(ex, transcript.IssueKeys(t.Text), t.At)
-			return
-		}
+	if ex.answer == nil && !ex.answering && !ex.misheardHold && ex.turnByName && s.turnOf(ex) == "" &&
+		transcript.CommandOf(t.Text) == transcript.GoAhead && s.invitableLocked() {
+		// "Whisper." and then "Go ahead." in a result of its own, while an
+		// answer or a hand waits: the call has said nothing yet, so these
+		// words are its command, as if one result held both
+		// (dispatch://INFRA-6916). With nothing waiting they are the call's
+		// request ("Go ahead and summarize ABC-12?"), and after a name the
+		// final took back (the misheard-name hold) they are no call at all
+		// (Sol's second review of #216).
+		s.goAheadCommandLocked(ex, transcript.IssueKeys(t.Text), t.At)
+		return
 	}
 	if ex.answer == nil && !ex.answering && !ex.drives && s.nameAt(t.Words, ex.wakeStart) {
 		// The result still hears the name where the interim wake heard it, but

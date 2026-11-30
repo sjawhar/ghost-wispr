@@ -30,11 +30,12 @@ func TestWakePhrasePosition(t *testing.T) {
 		// The office run of 2026-11-21 heard the name as "Lispr".
 		{"Lispr, what's the status of INFRA ten twenty seven?", true, "Wispr", "what's the status of INFRA ten twenty seven?"},
 		{"Lispr, go ahead.", true, "Wispr", "go ahead."},
-		// A name set off by a mark, as a sentence's second or third word,
-		// before a command: "Yeah. LINUX, Whisper. Go ahead." in the office on
+		// A name set off by a mark as a sentence's second or third word,
+		// after words that are themselves set off by commas, before "go
+		// ahead": "Yeah. LINUX, Whisper. Go ahead." in the office on
 		// 2026-11-30 (dispatch://INFRA-6916).
 		{"Yeah. LINUX, Whisper. Go ahead.", true, "Wispr", "Go ahead."},
-		{"Okay so Wispr, stop.", true, "Wispr", "stop."},
+		{"Right, LINUX, Whisper, go ahead.", true, "Wispr", "go ahead."},
 		// Not calls.
 		{"I will whisper it to you", false, "", ""},
 		{"Whisper it to me later.", false, "", ""},
@@ -50,6 +51,18 @@ func TestWakePhrasePosition(t *testing.T) {
 		{"I think Whisper is great.", false, "", ""},
 		{"Tell them Whisper go ahead.", false, "", ""},
 		{"We said go ahead, Wispr. Go ahead.", false, "", ""},
+		// Reported or quoted speech, and any command but "go ahead", after
+		// such a name (Sol's second review of #216).
+		{"We told Wispr, never mind.", false, "", ""},
+		{"Say “Wispr, stop.”", false, "", ""},
+		{"Tell Lispr, stop.", false, "", ""},
+		{"Tell Whisper, stop.", false, "", ""},
+		{"About Wispr, who has a hand up?", false, "", ""},
+		{"Yeah, Wispr, who has a hand up?", false, "", ""},
+		{"Okay so Wispr, stop.", false, "", ""},
+		{"He said, “LINUX, Whisper. Go ahead.”", false, "", ""},
+		{"“LINUX, Whisper. Go ahead.”", false, "", ""},
+		{"Tell Whisper, go ahead.", false, "", ""},
 		// "Mister" and the like are a person's address, not the name.
 		{"Mister, what's the status of info 10/27?", false, "", ""},
 		{"Miss Murray, what's the status?", false, "", ""},

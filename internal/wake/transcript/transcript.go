@@ -151,11 +151,14 @@ func New(phrases []string) *Detector {
 }
 
 // Find returns the first wake phrase that opens a sentence of text, after at
-// most one opener such as "hey". A phrase set off as a name ("LINUX,
-// Whisper. Go ahead.") also counts as the second or third word of a
-// sentence, but only before a command such as "go ahead": the wake rule
-// takes the name in an utterance's first three words (dispatch://INFRA-4592
-// R4), and a command after a name said that way cannot be talk about Wispr
+// most one opener such as "hey". A phrase set off as a name also counts as
+// the second or third word of a sentence when each word before it in the
+// sentence is set off by a comma, none is quoted, and "go ahead" follows it
+// ("Yeah. LINUX, Whisper. Go ahead."): the wake rule takes the name in an
+// utterance's first three words (dispatch://INFRA-4592 R4), and words set off
+// that way are an address, not a report of what someone said to Wispr ("Tell
+// Whisper, stop.", Sol's second review of #216). Every other command, and
+// every question, needs the name at the sentence's start, as before
 // (dispatch://INFRA-6916).
 func (d *Detector) Find(text string) (Match, bool) {
 	tokens := strings.Fields(text)
@@ -173,8 +176,8 @@ func (d *Detector) Find(text string) (Match, bool) {
 		if m, ok := d.matchAt(tokens, at); ok {
 			return m, true
 		}
-		for at := i + 1; at <= i+2 && at < len(tokens) && !endsSentence(tokens[at-1]); at++ {
-			if m, ok := d.matchAt(tokens, at); ok && setOff(tokens, m) && CommandOf(m.Rest) != Ask {
+		for at := i + 1; at <= i+2 && at < len(tokens) && strings.HasSuffix(tokens[at-1], ",") && !quoted(tokens[at-1]); at++ {
+			if m, ok := d.matchAt(tokens, at); ok && !quoted(tokens[at]) && setOff(tokens, m) && CommandOf(m.Rest) == GoAhead {
 				return m, true
 			}
 		}
@@ -188,6 +191,12 @@ func (d *Detector) Find(text string) (Match, bool) {
 func setOff(tokens []string, m Match) bool {
 	last := len(tokens) - len(strings.Fields(m.Rest)) - 1
 	return last >= 0 && strings.ContainsAny(tokens[last][len(tokens[last])-1:], ",.!?")
+}
+
+// quoted reports whether token opens or closes a quotation: a report of
+// someone's words, not a call.
+func quoted(token string) bool {
+	return strings.ContainsAny(token, "\"“”„«»‹›「」『』") || strings.HasPrefix(token, "'") || strings.HasPrefix(token, "‘")
 }
 
 // matchAt matches a phrase starting at tokens[at].

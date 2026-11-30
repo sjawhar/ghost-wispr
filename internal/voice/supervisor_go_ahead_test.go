@@ -215,6 +215,77 @@ func TestGoAheadAfterANameInsideASentenceSpeaksTheAnswer(t *testing.T) {
 	}
 }
 
+// TestASplitGoAheadWithNothingWaitingKeepsTheRequest fails if "Whisper." and
+// then "Go ahead and summarize ABC-12?" in a result of its own, with nothing
+// waiting, ends the call instead of handing the request to the Concierge
+// (Sol's second review of #216), on voice A or a driving voice.
+func TestASplitGoAheadWithNothingWaitingKeepsTheRequest(t *testing.T) {
+	t.Run("voice A", func(t *testing.T) {
+		c := newFakeConcierge("ABC-12 ships tomorrow.")
+		r := newRig(t, c)
+		r.heardBy("Whisper.", true, 0)
+		wake := r.waitSession()
+		r.heardBy("Go ahead and summarize ABC-12?", true, 0)
+		if got := r.waitTurn(); !strings.Contains(got, "summarize ABC-12") {
+			t.Fatalf("the Concierge got %q, want the request", got)
+		}
+		if _, _, closed := wake.state(); closed {
+			t.Fatal("the call ended though nothing waited")
+		}
+	})
+	t.Run("a driving voice", func(t *testing.T) {
+		r := newDrivingRigWith(t, time.Minute, newFakeConcierge())
+		r.heardBy("Whisper.", true, 0)
+		wake := r.waitSession()
+		r.heardBy("Go ahead and summarize ABC-12?", true, 0)
+		eventually(t, "the request in the exchange", func() bool { return strings.Contains(wake.x.Room().Request, "summarize ABC-12") })
+		if _, _, closed := wake.state(); closed {
+			t.Fatal("the call ended though nothing waited")
+		}
+	})
+}
+
+// TestAGoAheadAfterAMisheardNameIsNoInvitation fails if "Go ahead.", after
+// a wake the final took back ("Whisper networks are a problem."), speaks the
+// held answer: the misheard-name hold admits only a question or a call
+// (Sol's second review of #216). The control is the hold itself, and the
+// exchange ending as misheard once TurnWait passes.
+func TestAGoAheadAfterAMisheardNameIsNoInvitation(t *testing.T) {
+	c := newFakeConcierge()
+	r := newRig(t, c)
+	holdAgentAnswer(t, r, c)
+	r.heardBy("Whisper,", false, 0)
+	wake := r.waitSession()
+	r.heardBy("Whisper networks are a problem.", true, 0)
+	r.s.mu.Lock()
+	held := r.s.ex != nil && r.s.ex.misheardHold
+	r.s.mu.Unlock()
+	if !held {
+		t.Fatal("control: the final that took the name back put the exchange in no misheard-name hold")
+	}
+	r.heardBy("Go ahead.", true, 0)
+	never(t, "a go-ahead after a misheard name spoke the held answer", 400*time.Millisecond, func() bool { return len(r.voice.opened) > 0 })
+	eventually(t, "the misheard wake's exchange ended", func() bool { _, _, closed := wake.state(); return closed })
+	if pendingCount(r) != 1 {
+		t.Fatal("the held answer no longer waits")
+	}
+}
+
+// TestReportedSpeechStopsNothing fails if "Tell Whisper, stop.", said about
+// Wispr, stops an exchange that is answering (Sol's second review of #216).
+// The control, "Whisper, stop.", stops it.
+func TestReportedSpeechStopsNothing(t *testing.T) {
+	c := newFakeConcierge()
+	c.hold = true
+	r := newRig(t, c)
+	sess := r.ask("what is the budget?")
+	closed := func() bool { _, _, closed := sess.state(); return closed }
+	r.heardBy("Tell Whisper, stop.", true, 0)
+	never(t, "reported speech stopped the exchange", 300*time.Millisecond, closed)
+	r.heardBy("Whisper, stop.", true, 0)
+	eventually(t, "control: the call to stop stopped the exchange", closed)
+}
+
 // TestAHeldAnswerStopsWaitingAfterAnswerWait fails if a held answer nobody
 // invites keeps the waiting light on past AnswerWait, as one did for 11
 // minutes in the office on 2026-11-30 (dispatch://INFRA-6916), or is spoken

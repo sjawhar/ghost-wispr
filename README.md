@@ -630,8 +630,10 @@ A quoted word or passage is no take-back, in any quotation marks (`"…"`, `“�
 its answer lands, Wispr plays a rising three-note sound twice after a second in which nobody speaks, the
 blink(1)'s LED 2 flashes green while the unit records (see "Recording light"), and Wispr speaks
 the answer on "Wispr, go ahead" ("Wispr, go ahead, ABC-12" picks one of several), also when the
-transcript pieces it apart: "Whisper." and then "Go ahead." in a result of its own, or the name
-set off as a sentence's second or third word ("Yeah. LINUX, Whisper. Go ahead."). With voice B or
+transcript pieces it apart: "Whisper." and then "Go ahead." in a result of its own while an answer
+or a hand waits (with nothing waiting, those words are the call's request), or the name as a
+sentence's second or third word after words set off by commas ("Yeah. LINUX, Whisper. Go ahead.");
+said about Wispr ("Tell Whisper, go ahead") or quoted, it is no call. With voice B or
 C, the go-ahead also ends the exchange it is said in while an answer or a raised hand waits, the
 one its own "Wispr" opened included, so that exchange's model never takes "go ahead" for a
 question; with nothing waiting, the words are a call that model answers ("Wispr, go ahead and ask
