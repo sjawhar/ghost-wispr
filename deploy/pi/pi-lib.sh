@@ -1,7 +1,8 @@
 # shellcheck shell=bash
-# pi-lib.sh: the functions that deploy/pi/update.sh and deploy/pi/provision.sh share: the config
-# renderer, the .env filter, the override and drop-in checks, and the drift checks of the bootstrap
-# files and Tailscale Serve. Each script sources the pi-lib.sh beside it, and update.sh.prev sources
+# pi-lib.sh: the functions that deploy/pi/update.sh and deploy/pi/provision.sh share: the durable
+# write of a file, the config renderer, the .env filter, the override and drop-in checks, and the
+# drift checks of the bootstrap files and Tailscale Serve. deploy/pi/accept-voice.sh uses the
+# durable write too. Each script sources the pi-lib.sh beside it, and update.sh.prev sources
 # pi-lib.sh.prev, so an old script never runs on a new library. Sourcing it runs nothing. It defines
 # no fail and makes no variable readonly, since each script that sources it defines its own fail and
 # readonly settings. Each local variable of its functions starts with pl_: bash refuses a local
@@ -101,6 +102,33 @@ provision_units_busy() {
 provision_stop_traps() {
   trap 'exit 143' TERM
   trap 'exit 129' HUP
+}
+
+# durable_rename FILE PATH puts FILE in place as PATH so that, after a power cut, PATH holds what it
+# held before or the whole of FILE, never an empty or a part file: it syncs FILE to the disk, renames
+# it over PATH, and then syncs PATH's directory, which holds the rename, so that no later step of
+# the caller goes ahead on a rename that a power cut can still undo. FILE is written in full, with
+# the mode PATH is to have, on PATH's file system: in PATH's directory, or in one beside it, such
+# as update.sh's staging directory. coreutils sync with a file or a directory argument syncs that
+# one alone (fsync(2), GNU coreutils 8.24 and later; the Pi's Raspberry Pi OS Trixie has 9.7); sync
+# -f would sync the whole file system. It fails at the first step that fails: a failed sync of FILE
+# renames nothing, and a failed sync of the directory leaves PATH whole and in place, unknown only
+# whether its rename survives a power cut.
+durable_rename() {
+  local pl_dir
+  pl_dir=$(dirname -- "$2") || return 1
+  sync -- "$1" || return 1
+  mv -f -- "$1" "$2" || return 1
+  sync -- "$pl_dir"
+}
+
+# durable_remove PATH removes PATH, when it exists, and syncs its directory, so that no later step of
+# the caller goes ahead on a removal that a power cut can still undo.
+durable_remove() {
+  local pl_dir
+  pl_dir=$(dirname -- "$1") || return 1
+  rm -f -- "$1" || return 1
+  sync -- "$pl_dir"
 }
 
 valid_drive_id() {

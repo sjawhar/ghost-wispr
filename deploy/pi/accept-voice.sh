@@ -42,6 +42,13 @@ readonly sample_bytes=2
 readonly wav_header_bytes=44
 recording_times=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/recording-times.awk
 readonly recording_times
+# pi-lib.sh, beside this file too, gives durable_rename, by which each write of .env goes in place
+# (replace_env).
+# shellcheck source=pi-lib.sh
+source "${recording_times%/*}/pi-lib.sh" || {
+  printf 'REFUSED: cannot read %s, which the driver reads beside itself\n' "${recording_times%/*}/pi-lib.sh"
+  exit 1
+}
 # Silence on the loopback is digital zeros. A gap of 150 ms ends a sound, so that the chime and the
 # speech after it are two sounds. The rig microphone hears the room, so its threshold is set from the
 # room's own level (calibrate_rig).
@@ -1229,6 +1236,18 @@ service_database() {
   database_of "$pid"
 }
 
+# replace_env: put standard input in place as the unit's .env, in the mode the .env has, through a
+# temporary file beside it that pi-lib.sh's durable_rename syncs and renames over it: after a power
+# cut, .env is the old one or the whole new one, never empty.
+replace_env() {
+  local tmp
+  tmp=$(mktemp -p "$deploy_dir" .env.accept-voice.XXXXXX) || return 1
+  if ! { cat >"$tmp" && chmod --reference="$env_file" -- "$tmp" && durable_rename "$tmp" "$env_file"; }; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
 # restore: put the unit back as the run found it: pause capture, stop the service, write back the
 # .env byte for byte and the saved capture state, start the service, and read it paused. Each
 # step prints its line and the next step runs whatever happened; it returns 1 if any step failed.
@@ -1252,11 +1271,11 @@ restore() {
     printf 'FAIL: restore: could not stop %s\n' "$unit"
     result=1
   fi
-  if cat -- "$saved_env" >"$env_file" && cmp -s -- "$saved_env" "$env_file"; then
+  if replace_env <"$saved_env" && cmp -s -- "$saved_env" "$env_file"; then
     env_restored=true
     pass "restore: .env is byte for byte as before (cmp): $env_file"
   else
-    printf 'FAIL: restore: %s is not the saved copy; put back %s by hand\n' "$env_file" "$saved_env"
+    printf 'FAIL: restore: could not put the saved copy back as %s and sync it; put back %s by hand\n' "$env_file" "$saved_env"
     result=1
   fi
   if [[ $stopped != true ]]; then
@@ -1382,7 +1401,7 @@ start_unit_run() {
   {
     awk -v pattern="^[[:space:]]*(export[[:space:]]+)?($pattern)=" '$0 !~ pattern' "$saved_env"
     printf '%s\n' "$@"
-  } >"$env_file" || fail "loopback: could not write $env_file"
+  } | replace_env || fail "loopback: could not write $env_file"
   restart_wall_s=$EPOCHSECONDS
   service restart || fail "loopback: could not restart $unit"
   wait_for_status "$restart_seconds" || fail "loopback: $unit did not answer within $restart_seconds s of its restart"

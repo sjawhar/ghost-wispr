@@ -69,8 +69,8 @@ fail() {
   exit 1
 }
 
-# pi-lib.sh, beside this script in the release and in a checkout's deploy/pi/, holds the override
-# checks, the config renderer and the Serve parser that update.sh uses too.
+# pi-lib.sh, beside this script in the release and in a checkout's deploy/pi/, holds the durable
+# write, the override checks, the config renderer and the Serve parser that update.sh uses too.
 [[ -r $script_dir/pi-lib.sh ]] || fail "cannot read $script_dir/pi-lib.sh"
 # shellcheck source=/dev/null
 source "$script_dir/pi-lib.sh"
@@ -195,12 +195,13 @@ refuse_input() {
 }
 
 # put_file SOURCE TARGET MODE installs SOURCE as TARGET with MODE, by a copy to a temporary name
-# beside TARGET and a rename, so a reader of the old file, such as a running update.sh, reads it to
-# its end, and no reader sees half a file.
+# beside TARGET and pi-lib.sh's durable_rename, so a reader of the old file, such as a running
+# update.sh, reads it to its end, no reader sees half a file, and after a power cut TARGET is the old
+# file or the whole new one.
 put_file() {
   local tmp
   tmp=$(mktemp -p "$(dirname -- "$2")" ".${2##*/}.provision.XXXXXX") || return 1
-  if ! install -m "$3" -- "$1" "$tmp" || ! mv -f -- "$tmp" "$2"; then
+  if ! install -m "$3" -- "$1" "$tmp" || ! durable_rename "$tmp" "$2"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -271,10 +272,11 @@ set_file_path() {
 # certificate with its version file: a failed install that staged a newer certificate puts back
 # device.crt.prev, which must be the certificate the Pi runs, not the one before it. A file the Pi
 # does not have, such as device.crt.version before its first nightly certificate, loses its old
-# copy, so the .prev copies are one set. Each copy goes to a temporary name and then a rename, so a
-# running update.sh.prev reads its own file to its end. Where the installed set is not the one
-# deploy.verified lists, its .prev copies already hold the set verified last, and stay. A Pi with no
-# deploy.verified has no verified set to keep.
+# copy, so the .prev copies are one set. Each copy goes to a temporary name and then pi-lib.sh's
+# durable_rename, so a running update.sh.prev reads its own file to its end, and a power cut leaves
+# the old copy or the whole new one; the copy of a file the Pi does not have goes by durable_remove.
+# Where the installed set is not the one deploy.verified lists, its .prev copies already hold the
+# set verified last, and stay. A Pi with no deploy.verified has no verified set to keep.
 keep_verified_set() {
   local verified=$DEPLOY_DIR/deploy.verified name line want path have commit replaces=false
   local -a lines verified_names=()
@@ -311,10 +313,10 @@ keep_verified_set() {
   for name in "${verified_names[@]}" .env device.crt device.crt.version; do
     path=$(set_file_path "$name")
     if [[ -f $path ]]; then
-      { cp --preserve=mode -- "$path" "$DEPLOY_DIR/.$name.prev.tmp" && mv -f -- "$DEPLOY_DIR/.$name.prev.tmp" "$DEPLOY_DIR/$name.prev"; } \
+      { cp --preserve=mode -- "$path" "$DEPLOY_DIR/.$name.prev.tmp" && durable_rename "$DEPLOY_DIR/.$name.prev.tmp" "$DEPLOY_DIR/$name.prev"; } \
         || fail "could not keep $path as $DEPLOY_DIR/$name.prev"
     else
-      rm -f -- "$DEPLOY_DIR/$name.prev" || fail "could not remove $DEPLOY_DIR/$name.prev"
+      durable_remove "$DEPLOY_DIR/$name.prev" || fail "could not remove $DEPLOY_DIR/$name.prev"
     fi
   done
   printf 'ghost-wispr provision: kept the set of commit %s, which the Pi runs, as its .prev copies, so a failed install of this release rolls back to it\n' "$commit"
@@ -669,33 +671,161 @@ make_staging_dir() {
   trap 'rm -rf -- "$staging_dir"' EXIT
 }
 
+# release_binary prints the path of the release's binary, ghost-wispr-linux-arm64 beside this
+# release directory, where docs/pi-setup.md "Provision", step 1, downloads it with the release's
+# tarball, once it is the binary the release's manifest.json names (binary_sha256) and executable;
+# otherwise it prints why, and fails, and the binary does not run. --key and --certificate run its
+# pi-secrets check-key, so the Pi's key is read by the one reader pi-secrets and the sign-in use. It
+# reads manifest.json without jq, which a Pi has only once provision.sh has run.
+release_binary() {
+  local binary want have
+  binary=$(dirname -- "$script_dir")/ghost-wispr-linux-arm64
+  want=$(sed -n 's/^.*"binary_sha256": *"\([0-9a-f]\{64\}\)".*$/\1/p' "$script_dir/manifest.json" 2>/dev/null) || want=''
+  if [[ ! $want =~ ^[0-9a-f]{64}$ ]]; then
+    printf '%s names no one binary_sha256, so %s is no release'"'"'s directory\n' "$script_dir/manifest.json" "$script_dir"
+    return 1
+  fi
+  if [[ ! -f $binary ]]; then
+    printf 'there is no release binary at %s: download it with the release, as docs/pi-setup.md "Provision", step 1, does\n' "$binary"
+    return 1
+  fi
+  if ! have=$(sha256sum -- "$binary") || [[ ${have%% *} != "$want" ]]; then
+    printf '%s is not the binary the release'"'"'s manifest.json names (binary_sha256 %s): download the release again, as docs/pi-setup.md "Provision", step 1, does\n' \
+      "$binary" "$want"
+    return 1
+  fi
+  if [[ ! -x $binary ]]; then
+    printf '%s is not executable: download the release again, as docs/pi-setup.md "Provision", step 1, does, which makes it executable once it checks it\n' "$binary"
+    return 1
+  fi
+  printf '%s\n' "$binary"
+}
+
+# kept_key_request FILE prints the certificate request for CN=ghost-wispr made with the private key in
+# FILE when the Pi can use that key; otherwise it prints why not, and fails: with 2 when the release
+# binary cannot run (release_binary), and 1 when the key is refused. The release binary's pi-secrets
+# check-key decides whether the Pi can use the key, with the reader pi-secrets uses: the key is not
+# RSA under 2048 bits, and it signs in under TLS 1.3 by a scheme Google's token service offers, so
+# ECDSA on P-256 or P-384, or RSA (internal/pikey). openssl then makes the request from FILE, which
+# must verify, by the text openssl prints: OpenSSL 3.0's req -verify exits 0 when it prints a
+# failure. So a key openssl's PEM reader does not take, or whose stored public point is not its own
+# (Go derives the point; openssl's request carries the stored one), is refused at that step.
+kept_key_request() {
+  local binary checked request verified
+  binary=$(release_binary) || {
+    printf '%s\n' "$binary"
+    return 2
+  }
+  if ! checked=$("$binary" pi-secrets check-key "$1"); then
+    printf '%s\n' "${checked#*is no key the Pi can use: }"
+    return 1
+  fi
+  if ! request=$(openssl req -new -key "$1" -subj /CN=ghost-wispr 2>/dev/null); then
+    printf '%s\n' 'openssl makes no certificate request with it'
+    return 1
+  fi
+  verified=$(openssl req -noout -verify <<<"$request" 2>&1) || verified=''
+  if [[ $verified != *'verify OK'* || $verified == *'verify failure'* ]]; then
+    printf '%s\n' 'the signature of the certificate request made with it does not verify'
+    return 1
+  fi
+  printf '%s\n' "$request"
+}
+
+# refuse_kept_key WHY fails: the key.pem that --key would keep is no key ghost-wispr can use.
+refuse_kept_key() {
+  fail "$IDENTITY_KEY exists but does not read as a private key that ghost-wispr can use ($1), and no certificate is installed: nothing was changed. Remove it, and run provision.sh --key again"
+}
+
 # provision_key makes the Pi's P-256 key, mode 0600 in a directory of mode 0700, and prints its
-# certificate request for CN=ghost-wispr on standard output. The key never leaves the Pi, and it
-# refuses while the key exists.
+# certificate request for CN=ghost-wispr on standard output. The key never leaves the Pi. The key is
+# the Pi's only one, so it goes in place durably (GPT-6.1 Sol's review of #212, round 2): each
+# directory this makes is synced into its parent, openssl writes the key under a temporary name in
+# its directory, and pi-lib.sh's durable_rename syncs it, renames it over IDENTITY_KEY and syncs the
+# directory. A power cut then leaves no key or the whole key, never an empty key.pem. Only then does
+# it print the request, for a key that is on the card. Each temporary that an earlier run cut short
+# left goes first: it may hold a key no certificate was asked for, and none stops this run.
+#
+# When the key exists it makes no new one. While no certificate is installed (no
+# DEPLOY_DIR/device.crt), as after a run whose sync of the key's directory failed once the key was in
+# place (round 3), it syncs the key and its directory and prints the request for that same key: the
+# key was synced before its rename, so it is whole, and reusing it makes --key safe to run again
+# after any cut, with no second write in a directory whose sync just failed. It keeps only a key
+# that this script's own run would have left (round 4): key.pem of mode 0600 in a directory of mode
+# 0700, and a key the Pi can use, as the release binary's pi-secrets check-key reads it, whose
+# certificate request verifies (kept_key_request). Any other key.pem is refused, and
+# nothing changes; a mode is not set right, since a key that other users could read may have been
+# copied, and no chmod undoes that. With a certificate installed it refuses, as a new key needs a
+# new certificate request in the infrastructure's bootstrap.
 provision_key() {
   (($# == 0)) || fail 'usage: provision.sh --key'
   require_service_user
-  local dir
-  [[ ! -e $IDENTITY_KEY && ! -L $IDENTITY_KEY ]] \
-    || fail "$IDENTITY_KEY exists: the Pi has its key, and nothing was changed. A new key needs a new certificate request in the infrastructure's bootstrap"
+  local dir parent tmp request mode status made=()
   dir=$(dirname -- "$IDENTITY_KEY")
-  if ! (umask 077 && mkdir -p -- "$dir" && openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-    -keyout "$IDENTITY_KEY" -subj /CN=ghost-wispr); then
-    rm -f -- "$IDENTITY_KEY"
+  if [[ -e $IDENTITY_KEY || -L $IDENTITY_KEY ]]; then
+    if [[ -e $DEPLOY_DIR/device.crt || -L $DEPLOY_DIR/device.crt || -L $IDENTITY_KEY || ! -f $IDENTITY_KEY ]]; then
+      fail "$IDENTITY_KEY exists: the Pi has its key, and nothing was changed. A new key needs a new certificate request in the infrastructure's bootstrap"
+    fi
+    mode=$(stat -c %a -- "$IDENTITY_KEY") || fail "cannot read the mode of $IDENTITY_KEY: nothing was changed"
+    [[ $mode == 600 ]] \
+      || fail "$IDENTITY_KEY has mode $mode, not 600: other users may have read it, so no certificate request is made for it, and nothing was changed. Remove it, and run provision.sh --key again, which makes a new key"
+    mode=$(stat -c %a -- "$dir") || fail "cannot read the mode of $dir: nothing was changed"
+    [[ $mode == 700 ]] \
+      || fail "$dir, which holds $IDENTITY_KEY, has mode $mode, not 700, so no certificate request is made for the key, and nothing was changed. Run chmod 700 $dir, and provision.sh --key again"
+    status=0
+    request=$(kept_key_request "$IDENTITY_KEY") || status=$?
+    if ((status == 2)); then
+      fail "$request; nothing was changed"
+    elif ((status != 0)); then
+      refuse_kept_key "$request"
+    fi
+    { sync -- "$IDENTITY_KEY" && sync -- "$dir"; } \
+      || fail "could not sync $IDENTITY_KEY and $dir, so its certificate request is not printed: run provision.sh --key again"
+    printf '%s\n' "$request"
+    printf 'ghost-wispr provision: kept %s, which an earlier --key made and no certificate is installed for; its certificate request is above\n' \
+      "$IDENTITY_KEY" >&2
+    return 0
+  fi
+  # The directories that mkdir -p makes.
+  parent=$dir
+  while [[ ! -e $parent && ! -L $parent ]]; do
+    made+=("$parent")
+    parent=$(dirname -- "$parent")
+  done
+  (umask 077 && mkdir -p -- "$dir") || fail "could not make $dir"
+  chmod 0700 "$dir" || fail "could not make $dir mode 0700"
+  for parent in "${made[@]}"; do
+    sync -- "$(dirname -- "$parent")" || fail "could not sync the directory that holds $parent"
+  done
+  rm -f -- "$dir/.${IDENTITY_KEY##*/}.provision."* || fail "could not remove the temporary keys of runs cut short in $dir"
+  tmp=$(mktemp -p "$dir" ".${IDENTITY_KEY##*/}.provision.XXXXXX") || fail "could not make a temporary file in $dir"
+  if ! request=$(umask 077 && openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "$tmp" -subj /CN=ghost-wispr); then
+    rm -f -- "$tmp"
     fail 'openssl could not make the key and its certificate request'
   fi
-  chmod 0700 "$dir"
-  chmod 0600 "$IDENTITY_KEY"
+  if ! { chmod 0600 "$tmp" && durable_rename "$tmp" "$IDENTITY_KEY"; }; then
+    # durable_rename syncs the file, renames it, then syncs the directory: with the temporary gone
+    # and the key in place, only the directory's sync failed, and the key is whole.
+    if [[ ! -e $tmp && -f $IDENTITY_KEY ]]; then
+      fail "put the key in place as $IDENTITY_KEY, whole, but could not sync $dir, which holds it, so its certificate request is not printed: run provision.sh --key again, which syncs this key and prints its request"
+    fi
+    rm -f -- "$tmp"
+    fail "could not put the key in place as $IDENTITY_KEY and sync it, so its certificate request is not printed"
+  fi
+  printf '%s\n' "$request"
   printf 'ghost-wispr provision: made %s; its certificate request is above\n' "$IDENTITY_KEY" >&2
 }
 
 # provision_certificate FILE installs the Pi's first certificate as DEPLOY_DIR/device.crt, once FILE
-# is one PEM certificate whose public key is the key's. It refuses while device.crt exists: the
-# nightly update installs each renewed certificate.
+# is one PEM certificate whose public key is the key's. It reads the key's public key with the
+# release binary's pi-secrets check-key --public-key, as the Pi reads the key, so a key in a layout
+# openssl's PEM reader does not take still gets its certificate, and a key the Pi cannot use gets
+# none. It refuses while device.crt exists: the nightly update installs each renewed certificate.
 provision_certificate() {
   (($# == 1)) || fail 'usage: provision.sh --certificate FILE'
   require_service_user
-  local file=$1 count certificate_key key end
+  local file=$1 count certificate_key binary key end
   [[ -f $IDENTITY_KEY ]] || fail "there is no key at $IDENTITY_KEY: run provision.sh --key first"
   [[ ! -e $DEPLOY_DIR/device.crt ]] \
     || fail "$DEPLOY_DIR/device.crt exists: the nightly update installs each renewed certificate; nothing was changed"
@@ -704,7 +834,11 @@ provision_certificate() {
   ((count == 1)) || fail "$file holds $count PEM certificates, not one; nothing was changed"
   certificate_key=$(openssl x509 -in "$file" -noout -pubkey 2>/dev/null) \
     || fail "$file is no PEM certificate; nothing was changed"
-  key=$(openssl pkey -in "$IDENTITY_KEY" -pubout 2>/dev/null) || fail "cannot read the public key of $IDENTITY_KEY"
+  binary=$(release_binary) || fail "$binary; nothing was changed"
+  key=$("$binary" pi-secrets check-key --public-key "$IDENTITY_KEY") \
+    || fail "the Pi cannot use its key: ${key#pi-secrets check-key: }; nothing was changed"
+  # openssl writes the public key as the certificate's is written, to compare them as text.
+  key=$(openssl pkey -pubin -pubout <<<"$key" 2>/dev/null) || fail "cannot read the public key of $IDENTITY_KEY"
   [[ -n $certificate_key && $certificate_key == "$key" ]] \
     || fail "the certificate in $file is for another key than $IDENTITY_KEY; nothing was changed"
   end=$(openssl x509 -in "$file" -noout -enddate) || fail "cannot read the end date of $file"
@@ -926,8 +1060,11 @@ put_file "$script_dir/ghost-wispr-update-launcher.sh" "$DEPLOY_DIR/ghost-wispr-u
 for unit in ghost-wispr-update.service ghost-wispr-update.timer; do
   put_file "$script_dir/$unit" "$UNIT_DIR/$unit" 0644 || fail "could not install $unit"
 done
-put_file "$script_dir/update.sh" "$DEPLOY_DIR/update.sh" 0755 || fail "could not install update.sh"
+# pi-lib.sh before update.sh, as update.sh orders the set: a run cut short between the two leaves the
+# update.sh before beside the new library, and an update.sh beside a library that lacks a function
+# it calls exits 2, so the launcher runs update.sh.prev.
 put_file "$script_dir/pi-lib.sh" "$DEPLOY_DIR/pi-lib.sh" 0755 || fail "could not install pi-lib.sh"
+put_file "$script_dir/update.sh" "$DEPLOY_DIR/update.sh" 0755 || fail "could not install update.sh"
 put_file "$script_dir/pi.env" "$DEPLOY_DIR/pi.env" 0644 || fail "could not install pi.env"
 
 if $groups_changed; then

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# durable-writes LOG DIR...: the check, for update_test.sh, provision_run_test.sh and
+# accept_voice_test.sh, that a run's renames and removals in DIR keep the order of pi-lib.sh's
+# durable_rename and durable_remove. LOG is the record that the tests' fake mv, rm and sync write,
+# one call a line, as its words: "mv -f -- SOURCE TARGET", "rm -f -- PATH", "sync -- PATH".
+#
+# Each rename onto a file directly in a DIR must come right after a sync of the file it renames,
+# and right before a sync of that DIR: without the first, a power cut can leave the target empty;
+# without the second, it can lose the rename, after a later step that counted on it. Each removal
+# of a file directly in a DIR must come right before a sync of that DIR, but the removal of a name
+# that starts with a dot, a temporary file or a staging directory, which no step counts on. A sync
+# of a file and the rename after it, and a rename or a removal and the sync after it, have no other
+# call between them.
+#
+# It prints each call that breaks the order and exits 1. It exits 2 with a line that starts UNKNOWN
+# when LOG holds no rename into and no removal from a DIR, or cannot be read: a check that saw
+# nothing has not passed. Otherwise it prints how many it checked and exits 0.
+set -euo pipefail
+if (($# < 2)); then
+  printf 'usage: durable-writes LOG DIR...\n' >&2
+  exit 2
+fi
+log=$1
+shift
+if [[ ! -r $log ]]; then
+  printf 'UNKNOWN: durable-writes cannot read %s\n' "$log"
+  exit 2
+fi
+awk -v dirs="$*" '
+  function parent(path) { sub(/\/[^\/]*$/, "", path); return path }
+  function base(path) { sub(/.*\//, "", path); return path }
+  BEGIN { split(dirs, list, " "); for (i in list) watched[list[i]] = 1 }
+  { call[NR] = $0 }
+  END {
+    checked = 0; broken = 0
+    for (i = 1; i <= NR; i++) {
+      count = split(call[i], word, " ")
+      if (word[1] == "mv") {
+        source = word[count - 1]; target = word[count]; dir = parent(target)
+        if (!(dir in watched)) continue
+        checked++
+        if (call[i - 1] != "sync -- " source) { print "no sync of " source " right before: " call[i]; broken++ }
+        if (call[i + 1] != "sync -- " dir) { print "no sync of " dir " right after: " call[i]; broken++ }
+      } else if (word[1] == "rm") {
+        options = 1
+        for (k = 2; k <= count; k++) {
+          if (options && word[k] == "--") { options = 0; continue }
+          if (options && word[k] ~ /^-/) continue
+          dir = parent(word[k])
+          if (!(dir in watched) || base(word[k]) ~ /^\./) continue
+          checked++
+          if (call[i + 1] != "sync -- " dir) { print "no sync of " dir " right after: " call[i]; broken++ }
+        }
+      }
+    }
+    if (checked == 0) {
+      print "UNKNOWN: the log holds no rename into, and no removal from, " dirs
+      exit 2
+    }
+    if (broken) exit 1
+    printf "%d renames and removals keep the order\n", checked
+  }' "$log"

@@ -9,9 +9,10 @@ import (
 
 // TestHelpListsEverySubcommand fails if ghost-wispr --help, -h or help does
 // not print on stdout, with exit 0, a line that names and describes each
-// subcommand: each one main runs (os.Args[1] == "…" in main.go) and the light
-// commands; or if an unknown subcommand does not print the same list on
-// stderr with exit 2.
+// subcommand: each one main runs (os.Args[1] == "…" in main.go), the light
+// commands, and each subcommand of pi-secrets (args[1] == "…" in
+// pi_secrets.go), as "pi-secrets NAME"; or if an unknown subcommand does not
+// print the same list on stderr with exit 2.
 func TestHelpListsEverySubcommand(t *testing.T) {
 	source, err := os.ReadFile("main.go")
 	if err != nil {
@@ -26,6 +27,18 @@ func TestHelpListsEverySubcommand(t *testing.T) {
 	}
 	for _, m := range named {
 		subcommands = append(subcommands, string(m[1]))
+	}
+	piSecrets, err := os.ReadFile("pi_secrets.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// pi-secrets ran check-key when this test was written.
+	named = regexp.MustCompile(`args\[1\] == "([a-z-]+)"`).FindAllSubmatch(piSecrets, -1)
+	if len(named) < 1 {
+		t.Fatalf("pi_secrets.go names %d subcommands of pi-secrets by args[1], want at least 1: the pattern cannot see them", len(named))
+	}
+	for _, m := range named {
+		subcommands = append(subcommands, "pi-secrets "+string(m[1]))
 	}
 	listsEach := func(t *testing.T, what string, out []byte) {
 		t.Helper()

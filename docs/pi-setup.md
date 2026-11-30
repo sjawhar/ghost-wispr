@@ -45,6 +45,16 @@ Each release also has `ghost-wispr-callfault-linux-arm64`, with its `.sha256`: t
 build of the same commit. No update installs it; a member runs it for one live check ("Run the
 callfault build").
 
+`update.sh` and `provision.sh` put each file they install in `/opt/ghost-wispr/` and
+`~/.config/systemd/user/` in place the same way, with `pi-lib.sh`'s `durable_rename`: the file is
+written in full beside its target, synced to the card, renamed over the target, and then the
+directory is synced. So after a power cut each such file, `.env` and `device.crt` among them, is the
+old file or the whole new one, never an empty one, and so is each `.prev` copy. The sync is
+coreutils `sync FILE`, which syncs that one file or directory (Raspberry Pi OS Trixie has GNU
+coreutils 9.7; `sync FILE` came in 8.24). The nightly update puts the three system files in place the
+same way, each step with `sudo -n` under its 30 s bound: a copy beside the file under a dot name that
+udev, logind and journald do not read, synced, renamed over the file, and the directory synced.
+
 ## Prerequisites
 
 A new Pi needs these before `provision.sh` runs. Each is in place for the office Pi.
@@ -210,7 +220,7 @@ A person provisions the Pi in these steps. Each step runs on the Pi as `ghost-wi
 unless it says where it runs. Provision outside meetings: step 5 starts the nightly update, which
 restarts the recorder, and a restart ends a conversation that is being recorded.
 
-1. On the Pi, download the latest release's deploy set and check it:
+1. On the Pi, download the latest release's deploy set and its binary, and check them:
 
    <!-- runbook_blocks_test.sh: download-latest -->
    ```bash
@@ -218,14 +228,23 @@ restarts the recorder, and a restart ends a conversation that is being recorded.
    u=https://github.com/sjawhar/ghost-wispr/releases/latest/download &&
    curl -fsSLO "$u/ghost-wispr-pi-deploy.tar.gz" &&
    curl -fsSLO "$u/ghost-wispr-pi-deploy.tar.gz.sha256" &&
-   sha256sum -c ghost-wispr-pi-deploy.tar.gz.sha256 &&
+   curl -fsSLO "$u/ghost-wispr-linux-arm64" &&
+   curl -fsSLO "$u/ghost-wispr-linux-arm64.sha256" &&
+   sha256sum -c ghost-wispr-pi-deploy.tar.gz.sha256 ghost-wispr-linux-arm64.sha256 &&
+   chmod 0700 ghost-wispr-linux-arm64 &&
    tar -xzf ghost-wispr-pi-deploy.tar.gz &&
    cd ghost-wispr-pi-deploy
    ```
 
-   `sha256sum` must print `ghost-wispr-pi-deploy.tar.gz: OK`. The shell is then in the release
-   directory, where each later step on the Pi runs. The directory is in `/tmp`, which a reboot
-   empties: in a new SSH session, or after a reboot, run this block again.
+   `sha256sum` must print `ghost-wispr-pi-deploy.tar.gz: OK` and `ghost-wispr-linux-arm64: OK`. The
+   shell is then in the release directory, where each later step on the Pi runs. The binary stays
+   beside it, in the directory it was downloaded to, as the nightly update keeps a release's binary
+   beside its deploy set: the release directory holds what the tarball holds and nothing else.
+   `provision.sh --key` and `--certificate` run the binary's `pi-secrets check-key`, which reads the
+   key with the reader `pi-secrets` uses, once its SHA-256 is the `binary_sha256` of the release's
+   `manifest.json`; they refuse a missing binary, or another release's, and name this step. The
+   directory is in `/tmp`, which a reboot empties: in a new SSH session, or after a reboot, run this
+   block again.
 2. On the Pi, make its key:
 
    <!-- runbook_blocks_test.sh: provision-key -->
@@ -234,8 +253,36 @@ restarts the recorder, and a restart ends a conversation that is being recorded.
    ```
 
    It makes `~/.config/ghost-wispr-identity/key.pem`, mode 0600, and prints the key's certificate
-   request, with the subject `CN=ghost-wispr`. It refuses when the key exists. The key never leaves
-   the Pi.
+   request, with the subject `CN=ghost-wispr`. The key never leaves the Pi. It writes the key under a
+   temporary name beside `key.pem`, syncs it to the card, renames it, and syncs the directory, and
+   the directory's parent when it made the directory, before it prints the request: a power cut
+   leaves no `key.pem` or the whole key, never an empty one. A temporary that a run cut short left
+   goes at the next `--key`. When the sync of the directory fails after the rename, it says that the
+   key is in place and to run `--key` again. Run it again: while no certificate is installed
+   (`/opt/ghost-wispr/device.crt`, step 4), `--key` keeps the key it finds, syncs it and its
+   directory, and prints the request for that same key; it never makes a second key. The key was
+   synced before its rename, so it is whole. Once `device.crt` is installed, `--key` refuses while
+   the key exists, since a new key needs a new request in the infrastructure's bootstrap. It keeps
+   only a key the Pi can use, and changes nothing otherwise:
+   - `key.pem` of mode 0600 in a directory of mode 0700. A key that other users could read may have
+     been copied: remove it, and run `--key` again for a new key. For the directory, run `chmod 700`
+     on it, and `--key` again;
+   - a key the release binary's `ghost-wispr pi-secrets check-key` keeps: the one unencrypted
+     `PRIVATE KEY`, `EC PRIVATE KEY` or `RSA PRIVATE KEY` block that `pi-secrets` reads, in any layout
+     its reader takes (text or `EC PARAMETERS` before it, spaces and tabs in its base64, CRLF line
+     ends, white space after it), of a kind the Pi signs in with: ECDSA on P-256 or P-384, or RSA of
+     2048 bits or more. The Pi signs in at Google's token service, `sts.mtls.googleapis.com`, with
+     the key as its TLS client certificate's, and the service negotiates TLS 1.3: TLS 1.3 has no
+     signature scheme for P-224, and the service offers none for P-521 or Ed25519. `check-key` names
+     which. The Pi signs with RSA from 1024 bits, but `--key` never makes RSA, and a weak key has no
+     place as the Pi's identity. Not secp256k1, a brainpool curve, Ed448, X25519 or RSA-PSS either;
+   - a key from which `openssl` makes a certificate request whose signature verifies. A key in a
+     layout `openssl`'s own PEM reader does not take, such as one with a header line, is refused
+     here.
+
+   Any other `key.pem` is refused with `does not read as a private key that ghost-wispr can use`,
+   and why: remove it, and run `--key` again. `--key` makes a new key without the binary; it runs
+   the binary only to check a key it finds.
 3. Open a pull request in agent-infra that adds the request to `ghostWisprCSRs` in
    `bootstrap/ghostwispridentity.go`, as the value of its `ghost-wispr` entry: only that entry's
    certificate goes to `ghost-wispr-device-certificate`. When the pull request merges, the
@@ -260,8 +307,9 @@ restarts the recorder, and a restart ends a conversation that is being recorded.
    ```
 
    It installs `/opt/ghost-wispr/device.crt` only when the certificate's public key is the public
-   key of `key.pem`. It refuses while `device.crt` exists: the nightly update installs each renewed
-   certificate ("Renew the X.509 certificate").
+   key of `key.pem`, as the release binary's `pi-secrets check-key --public-key` reads it, and only
+   for a key that check keeps. It refuses while `device.crt` exists: the nightly update installs each
+   renewed certificate ("Renew the X.509 certificate").
 5. On the Pi, in the release directory, provision:
 
    <!-- runbook_blocks_test.sh: provision -->
@@ -484,9 +532,13 @@ later than the installed `device.crt`, so it would never stage the installed cer
 no later run would put the pair right. So `update.sh` first writes the journal
 `/opt/ghost-wispr/device.crt.version.new`, which holds the version the pair gets (or `none`, for no
 version file) and the SHA-256 of the new certificate. Then it renames the certificate over
-`device.crt`, then writes or removes `device.crt.version`, and then removes the journal. A rollback
-puts the pair back the same way, from `device.crt.prev` and the number in
-`device.crt.version.prev`. At its start, each run, `update.sh secrets` too, reads a journal that a
+`device.crt`, then writes or removes `device.crt.version`, and then removes the journal. Each step
+is on the card before the next starts: the journal, the certificate and the version file are each
+synced before their rename, and the directory after each rename and removal ("The release and its
+deploy set"). So a power cut at any step leaves what a run cut short there leaves, never an empty
+journal or certificate, and no step's change is lost after a later one. A rollback puts the pair
+back the same way, from `device.crt.prev` and the number in `device.crt.version.prev`. At its
+start, each run, `update.sh secrets` too, reads a journal that a
 run cut short left. When the installed `device.crt` has the journal's SHA-256, the run finishes the
 pair, and prints
 `ghost-wispr update: finished the certificate swap that a run cut short: device.crt.version is <version>`.
@@ -1152,6 +1204,13 @@ file exists, under the same limit. The launcher counts the runs that failed in a
 runs no `update.sh.prev`. A fallback run of `update.sh.prev` that installs a release keeps
 `update.sh.prev` and `pi-lib.sh.prev` as they are: they are the scripts that run, and a copy of the
 broken `update.sh` there would leave no update that runs once a second such release installs.
+A run cut short between its renames of `pi-lib.sh` and `update.sh` leaves one release's `update.sh`
+beside another's `pi-lib.sh`. `pi-lib.sh` goes in first, so the `update.sh` before reads the new
+library, which runs while a library only adds functions. `update.sh` checks, before it changes
+anything, that its `pi-lib.sh` defines each function it calls, and exits 2 when one is missing, so
+the launcher runs `update.sh.prev` and `pi-lib.sh.prev`, a pair that ran together, at once. That
+pair installs the release again. The update before this one installed `update.sh` first: a Pi
+whose update to this release is cut short there recovers this way the next night.
 
 At its start, each run, `update.sh secrets` too, puts right a certificate swap that a run cut short
 ("Renew the X.509 certificate"). Then it removes each staging directory
@@ -1756,11 +1815,13 @@ speech it received.
 `deploy/pi/accept-voice.sh` runs slice 1 of the meeting voice on the loopback, so nothing plays in
 the room and nothing of the room is recorded. The Pi's release does not hold the driver, so copy it
 to the Pi from a tailnet member device, in a checkout of the commit the Pi runs (its
-`/api/version`), with `recording-times.awk`, which the driver reads beside itself:
+`/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads beside itself
+(each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s `durable_rename`, in the
+mode the `.env` has: "The release and its deploy set"):
 
 ```bash
 d=$(ssh ghost-wispr@ghost-wispr 'mktemp -d') &&
-scp deploy/pi/accept-voice.sh deploy/pi/recording-times.awk "ghost-wispr@ghost-wispr:$d/" &&
+scp deploy/pi/accept-voice.sh deploy/pi/recording-times.awk deploy/pi/pi-lib.sh "ghost-wispr@ghost-wispr:$d/" &&
 printf '%s\n' "$d"
 ```
 

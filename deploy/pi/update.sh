@@ -29,6 +29,28 @@ if [[ ! -r $lib ]]; then
 fi
 # shellcheck source=/dev/null
 source "$lib"
+# The functions of pi-lib.sh that this script calls. A run cut short between its renames of update.sh
+# and pi-lib.sh, by the launcher's limit or a power cut, can leave this script beside an older
+# library, such as one with no durable_rename. Each install and each rollback would then fail at
+# the first call, with exit 10, which the launcher counts as an ordinary failure, and the Pi would
+# keep the half-replaced pair until the 11th failed run. So, before it changes anything, this script
+# exits 2, a broken update.sh, when its library lacks one of them: the launcher then runs
+# update.sh.prev with pi-lib.sh.prev, a pair that ran together, at once, and that pair installs the
+# release again (GPT-6.1 Sol's review of #212, round 2). update_test.sh's whole-set holds that this
+# list names each pi-lib.sh function the script calls.
+readonly LIB_FUNCTIONS=(durable_rename durable_remove render_config env_kept_lines env_secret_lines
+  config_override_names manager_override_names unit_drop_ins serve_conf_lines device_tailnet_name
+  serve_lines_from_status bootstrap_drift journald_conf_values journald_value journald_expected
+  journald_running journald_differences)
+lib_missing=()
+for lib_function in "${LIB_FUNCTIONS[@]}"; do
+  declare -F "$lib_function" >/dev/null || lib_missing+=("$lib_function")
+done
+if ((${#lib_missing[@]})); then
+  printf 'ghost-wispr update: its library %s does not define %s, so it is another release'\''s library; nothing was changed, and the launcher runs update.sh.prev\n' \
+    "$lib" "${lib_missing[*]}" >&2
+  exit 2
+fi
 
 readonly DEPLOY_DIR="${GHOST_WISPR_DEPLOY_DIR:-/opt/ghost-wispr}"
 readonly UNIT_DIR="${GHOST_WISPR_UNIT_DIR:-${HOME:-/home/ghost-wispr}/.config/systemd/user}"
@@ -52,8 +74,11 @@ readonly CERTIFICATE_JOURNAL="$DEPLOY_DIR/device.crt.version.new"
 # A rollback reads the status of a recorder whose state it could not read again every RECHECK_EVERY
 # seconds, and at most ROLLBACK_READS times.
 readonly RECHECK_EVERY=120 ROLLBACK_READS=3
-# The deploy set, with the binary, ghost-wispr (C2).
-readonly SET_FILES=(ghost-wispr.yaml pi.env update.sh pi-lib.sh wait-for-network.sh wait-for-time-sync.sh
+# The deploy set, with the binary, ghost-wispr (C2). pi-lib.sh goes in before update.sh: a run cut
+# short between the two then leaves the update.sh before beside the new library, which runs while
+# each library only adds functions, and a library that lacks a function update.sh calls makes it
+# exit 2 before it changes anything (LIB_FUNCTIONS).
+readonly SET_FILES=(ghost-wispr.yaml pi.env pi-lib.sh update.sh wait-for-network.sh wait-for-time-sync.sh
   ghost-wispr.service 99-ghost-wispr.rules logind-power-key.conf journald-ghost-wispr.conf)
 readonly PROVISIONING_FILES=(provision.sh ghost-wispr-update-launcher.sh ghost-wispr-update.service
   ghost-wispr-update.timer serve.conf)
@@ -431,7 +456,7 @@ write_verified() {
     done
     printf '%s  ghost-wispr\n' "$binary_sha256"
   } >"$VERIFIED.tmp" || return 1
-  mv -f -- "$VERIFIED.tmp" "$VERIFIED"
+  durable_rename "$VERIFIED.tmp" "$VERIFIED"
 }
 
 # running_image_is_installed: the image the recorder's main process runs is the installed binary (by
@@ -460,8 +485,9 @@ old_record_names_binary() {
 }
 
 # keep_previous NAME... copies each installed file NAME to NAME.prev in DEPLOY_DIR, by a copy to a
-# temporary name and a rename, so a kill leaves the old copy or the new one. A NAME the Pi does not
-# have loses its old copy, so the .prev copies are one set. While this script runs as
+# temporary name and pi-lib.sh's durable_rename, so a kill or a power cut leaves the old copy or the
+# whole new one. A NAME the Pi does not have loses its old copy (durable_remove), so the .prev copies
+# are one set. Each copy is on the disk before the swap that it backs up. While this script runs as
 # update.sh.prev, the launcher's fallback after a release's update.sh broke, it keeps
 # update.sh.prev and pi-lib.sh.prev as they are: they are the scripts that run, and a copy of the
 # broken update.sh there would leave no update that runs once a second such release installs.
@@ -474,54 +500,59 @@ keep_previous() {
     path=$(installed_path "$name")
     if [[ -f $path ]]; then
       cp --preserve=mode -- "$path" "$DEPLOY_DIR/.$name.prev.tmp" || fail "could not keep $path as $DEPLOY_DIR/$name.prev"
-      mv -f -- "$DEPLOY_DIR/.$name.prev.tmp" "$DEPLOY_DIR/$name.prev" || fail "could not keep $path as $DEPLOY_DIR/$name.prev"
+      durable_rename "$DEPLOY_DIR/.$name.prev.tmp" "$DEPLOY_DIR/$name.prev" || fail "could not keep $path as $DEPLOY_DIR/$name.prev"
     else
-      rm -f -- "$DEPLOY_DIR/$name.prev" || fail "could not remove $DEPLOY_DIR/$name.prev"
+      durable_remove "$DEPLOY_DIR/$name.prev" || fail "could not remove $DEPLOY_DIR/$name.prev"
     fi
   done
 }
 
 # put_in_place FILE PATH installs FILE at PATH by a rename, through a copy in PATH's directory when
 # FILE is on another filesystem: a copy over a binary that runs fails with "Text file busy", and a
-# rename leaves a reader of the old file, such as a running update.sh, reading it to its end.
+# rename leaves a reader of the old file, such as a running update.sh, reading it to its end. The
+# rename is pi-lib.sh's durable_rename: after a power cut PATH is the old file or the whole new one,
+# and the rename is on the disk before the caller's next step.
 put_in_place() {
   local file=$1 path=$2 dir
   dir=$(dirname -- "$path")
   mkdir -p -- "$dir" || return 1
   if [[ $(stat -c %d -- "$(dirname -- "$file")") == "$(stat -c %d -- "$dir")" ]]; then
-    mv -f -- "$file" "$path"
+    durable_rename "$file" "$path"
     return
   fi
   cp --preserve=mode -- "$file" "$dir/.${path##*/}.new" || return 1
-  mv -f -- "$dir/.${path##*/}.new" "$path"
+  durable_rename "$dir/.${path##*/}.new" "$path"
 }
 
 # install_certificate_pair FILE VERSION installs FILE as device.crt, and VERSION (a number, or none
-# for no version file) as device.crt.version, as one change that a kill cannot split: it writes the
-# journal CERTIFICATE_JOURNAL first, then renames FILE over device.crt, then writes or removes the
-# version file (finish_certificate_pair). A run cut short in between leaves the journal, which the
-# next run finishes or drops (reconcile_certificate_journal). Each step is a rename or a removal.
+# for no version file) as device.crt.version, as one change that neither a kill nor a power cut can
+# split: it writes the journal CERTIFICATE_JOURNAL first, then renames FILE over device.crt, then
+# writes or removes the version file, and then removes the journal (finish_certificate_pair). Each
+# step is a rename or a removal by pi-lib.sh's durable_rename or durable_remove, so each is on the
+# disk, a renamed file's contents with it, before the next step starts: a power cut leaves what a
+# kill at that point leaves, never a journal or a certificate that is empty. A run cut short in
+# between leaves the journal, which the next run finishes or drops (reconcile_certificate_journal).
 install_certificate_pair() {
   local file=$1 version=$2 sha
   sha=$(sum "$file") || return 1
   printf 'version %s\nsha256 %s\n' "$version" "$sha" >"$DEPLOY_DIR/.device.crt.version.new.tmp" || return 1
   chmod 0644 "$DEPLOY_DIR/.device.crt.version.new.tmp" || return 1
-  mv -f -- "$DEPLOY_DIR/.device.crt.version.new.tmp" "$CERTIFICATE_JOURNAL" || return 1
+  durable_rename "$DEPLOY_DIR/.device.crt.version.new.tmp" "$CERTIFICATE_JOURNAL" || return 1
   put_in_place "$file" "$DEPLOY_DIR/device.crt" || return 1
   finish_certificate_pair "$version"
 }
 
 # finish_certificate_pair VERSION makes device.crt.version VERSION, mode 0644, by a rename, or
-# removes it for none, then removes the journal.
+# removes it for none, then removes the journal, once the version file's change is on the disk.
 finish_certificate_pair() {
   local tmp=$DEPLOY_DIR/.device.crt.version.tmp
   if [[ $1 == none ]]; then
-    rm -f -- "$DEPLOY_DIR/device.crt.version" || return 1
-  elif ! { printf '%s\n' "$1" >"$tmp" && chmod 0644 "$tmp" && mv -f -- "$tmp" "$DEPLOY_DIR/device.crt.version"; }; then
+    durable_remove "$DEPLOY_DIR/device.crt.version" || return 1
+  elif ! { printf '%s\n' "$1" >"$tmp" && chmod 0644 "$tmp" && durable_rename "$tmp" "$DEPLOY_DIR/device.crt.version"; }; then
     rm -f -- "$tmp"
     return 1
   fi
-  rm -f -- "$CERTIFICATE_JOURNAL"
+  durable_remove "$CERTIFICATE_JOURNAL"
 }
 
 # reconcile_certificate_journal puts right a certificate pair that a run cut short left: with the
@@ -546,14 +577,29 @@ reconcile_certificate_journal() {
     printf 'ghost-wispr update: finished the certificate swap that a run cut short: device.crt.version is %s\n' "$version"
     return 0
   fi
-  rm -f -- "$CERTIFICATE_JOURNAL" || fail "could not remove $CERTIFICATE_JOURNAL"
+  durable_remove "$CERTIFICATE_JOURNAL" || fail "could not remove $CERTIFICATE_JOURNAL"
   printf 'ghost-wispr update: removed %s, of a run cut short before its certificate went in; device.crt and device.crt.version stay as they are\n' \
     "$CERTIFICATE_JOURNAL"
 }
 
-# sudo_install SOURCE PATH installs a system file with sudo -n, under its bound.
+# sudo_install SOURCE PATH installs a system file with sudo -n, mode 0644, as pi-lib.sh's
+# durable_rename puts a file in place: it makes PATH's directory, as install -D did, copies SOURCE
+# beside PATH under a dot name that no reader of the directory takes (udev reads *.rules, logind and
+# journald *.conf), syncs the copy, renames it over PATH, and syncs the directory. A power cut then
+# leaves the old file or the whole new one: an empty udev rule would leave the blink(1) and the Jabra
+# without their permissions until a later update. Each sudo -n call runs under its 30 s bound. A copy
+# that did not go in place is removed.
 sudo_install() {
-  timeout 30s sudo -n install -D -m 0644 -- "$1" "$2"
+  local dir tmp
+  dir=$(dirname -- "$2")
+  tmp=$dir/.${2##*/}.tmp
+  timeout 30s sudo -n mkdir -p -- "$dir" || return 1
+  if ! { timeout 30s sudo -n install -m 0644 -- "$1" "$tmp" && timeout 30s sudo -n sync -- "$tmp" \
+    && timeout 30s sudo -n mv -f -- "$tmp" "$2"; }; then
+    timeout 30s sudo -n rm -f -- "$tmp" || true
+    return 1
+  fi
+  timeout 30s sudo -n sync -- "$dir"
 }
 
 # reload_system NAME... reloads udev after the udev rule changed, restarts logind after the logind
@@ -1028,7 +1074,7 @@ install_release() {
     # binary, so no rollback may put it back.
     printf 'ghost-wispr update: ghost-wispr.service is stopped, and %s does not name the installed binary, so %s, which may be older than that binary, is removed, and the installed files are not kept as the previous release\n' \
       "$OLD_VERIFIED" "$DEPLOY_DIR/ghost-wispr.prev"
-    rm -f -- "$DEPLOY_DIR/ghost-wispr.prev" || fail "could not remove $DEPLOY_DIR/ghost-wispr.prev; nothing was installed"
+    durable_remove "$DEPLOY_DIR/ghost-wispr.prev" || fail "could not remove $DEPLOY_DIR/ghost-wispr.prev; nothing was installed"
   elif [[ -f $BINARY ]]; then
     printf 'ghost-wispr update: ghost-wispr.service is stopped, and %s does not name the installed binary, so the installed files are not kept as the previous release\n' \
       "$OLD_VERIFIED"
@@ -1049,7 +1095,7 @@ install_release() {
   if [[ ! -f $VERIFIED && -f $DEPLOY_DIR/ghost-wispr.yaml && ! -e $DEPLOY_DIR/ghost-wispr.yaml.before-release-config ]]; then
     cp --preserve=mode -- "$DEPLOY_DIR/ghost-wispr.yaml" "$DEPLOY_DIR/.ghost-wispr.yaml.before-release-config.tmp" \
       || fail "could not keep $DEPLOY_DIR/ghost-wispr.yaml as ghost-wispr.yaml.before-release-config; nothing was installed"
-    mv -f -- "$DEPLOY_DIR/.ghost-wispr.yaml.before-release-config.tmp" "$DEPLOY_DIR/ghost-wispr.yaml.before-release-config" \
+    durable_rename "$DEPLOY_DIR/.ghost-wispr.yaml.before-release-config.tmp" "$DEPLOY_DIR/ghost-wispr.yaml.before-release-config" \
       || fail "could not keep $DEPLOY_DIR/ghost-wispr.yaml as ghost-wispr.yaml.before-release-config; nothing was installed"
   fi
 
@@ -1064,7 +1110,7 @@ install_release() {
   wait_for_commit "$release_commit" \
     || rollback "the new release did not answer /api/version with commit $release_commit and /api/status with a status it could read within 120 s"
   write_verified || fail "the new release runs, but $VERIFIED could not be written; the next run installs it again"
-  rm -f -- "$OLD_VERIFIED"
+  durable_remove "$OLD_VERIFIED"
   printf 'ghost-wispr update: installed commit %s (invocation %s)\n' "$release_commit" "${INVOCATION_ID:-none}"
   print_installed_certificate
   if $env_changed; then
@@ -1156,7 +1202,7 @@ secrets_mode() {
   if cmp -s -- "$stage/new/.env" "$DEPLOY_DIR/.env"; then
     return 0
   fi
-  mv -f -- "$stage/new/.env" "$DEPLOY_DIR/.env" || fail "could not install the new .env"
+  durable_rename "$stage/new/.env" "$DEPLOY_DIR/.env" || fail "could not install the new .env"
   printf 'ghost-wispr update: installed secrets\n'
 }
 

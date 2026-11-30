@@ -197,12 +197,49 @@ if [[ -n ${TEST_INSTALL_HANG:-} && $* == "-d -m 0755 -- $TEST_UNIT_DIR" ]]; then
 fi
 exec "$TEST_REAL_INSTALL" "$@"
 EOF
+# With TEST_OPENSSL_VERIFY_FAILURE, a request's signature check fails as OpenSSL 3.0's does: it
+# prints the failure and exits 0.
 cat >"$bin/openssl" <<'EOF'
 #!/usr/bin/env bash
 if [[ -n ${TEST_OPENSSL_HANG:-} && ${1:-} == req ]]; then
   exec hang openssl
 fi
+if [[ -n ${TEST_OPENSSL_VERIFY_FAILURE:-} && ${1:-} == req && " $* " == *' -verify '* ]]; then
+  cat >/dev/null
+  printf 'Certificate request self-signature verify failure\n' >&2
+  exit 0
+fi
 exec "$TEST_REAL_OPENSSL" "$@"
+EOF
+# sync, mv and rm log each call in $TEST_LOG.fs, in the order they ran, which testdata/durable-writes
+# reads for the order of pi-lib.sh's durable_rename and durable_remove (expect_durable). sync syncs
+# nothing: the test's files need not reach a disk; a sync of the path TEST_SYNC_FAIL names fails. mv
+# and rm are the real ones, but a rename onto the path TEST_MV_FAIL names fails, and renames nothing.
+# The log is for the calls of provision.sh and the update it starts: each fake below renames and
+# removes its own files with /bin/mv and /bin/rm, never through these. A fake's line could otherwise
+# fall between a rename and its directory's sync, as system-unit's removal of its main-PID file, made
+# while the unit's run goes on, did (GPT-6.1 Sol's review of #212, round 4; the key case checks it).
+cat >"$bin/sync" <<'EOF'
+#!/usr/bin/env bash
+[[ -z ${TEST_LOG:-} ]] || printf 'sync %s\n' "$*" >>"$TEST_LOG.fs"
+if [[ -n ${TEST_SYNC_FAIL:-} && ${!#} == "$TEST_SYNC_FAIL" ]]; then
+  printf 'sync: error syncing %s: Input/output error (made to fail)\n' "$TEST_SYNC_FAIL" >&2
+  exit 1
+fi
+EOF
+cat >"$bin/mv" <<'EOF'
+#!/usr/bin/env bash
+[[ -z ${TEST_LOG:-} ]] || printf 'mv %s\n' "$*" >>"$TEST_LOG.fs"
+if [[ -n ${TEST_MV_FAIL:-} && ${!#} == "$TEST_MV_FAIL" ]]; then
+  printf 'mv: cannot move to %s: made to fail\n' "$TEST_MV_FAIL" >&2
+  exit 1
+fi
+exec /bin/mv "$@"
+EOF
+cat >"$bin/rm" <<'EOF'
+#!/usr/bin/env bash
+[[ -z ${TEST_LOG:-} ]] || printf 'rm %s\n' "$*" >>"$TEST_LOG.fs"
+exec /bin/rm "$@"
 EOF
 
 # The fake sudo logs each command. It runs install -d, less -o and -g, which need root; keeps what is
@@ -243,6 +280,17 @@ if [[ ${1:-} == -n ]]; then
       fi
       shift
       exec install "$@"
+      ;;
+    # The nightly update puts each system file in place durably: mkdir, sync, mv and rm, each on a
+    # path in the system root.
+    mkdir | sync | mv | rm)
+      for argument in "${@:2}"; do
+        if [[ $argument != -* && $argument != "$GHOST_WISPR_SYSTEM_ROOT"/* ]]; then
+          error "a $1 outside the system root" -n "$@"
+          exit 1
+        fi
+      done
+      exec "$@"
       ;;
     udevadm) ;;
     systemctl)
@@ -485,7 +533,7 @@ for _ in {1..600}; do
   main=$(cat -- "$main_file" 2>/dev/null) && [[ -n $main ]] && break
   "$TEST_REAL_SLEEP" 0.05
 done
-rm -f -- "$main_file"
+/bin/rm -f -- "$main_file"
 printf 'ActiveState=active\nActiveEnterTimestamp=%s\nMainPID=%s\n' \
   "$("$TEST_REAL_DATE" -u '+%a %Y-%m-%d %H:%M:%S UTC')" "$main" >"$unit_file"
 # The unit's session, for the test's exit to stop. A unit that starts while the test stops, whose
@@ -501,7 +549,7 @@ for _ in {1..100}; do
   "$TEST_REAL_SLEEP" 0.1
 done
 "${0%/*}/session-signal" KILL "$main"
-rm -f -- "$unit_file"
+/bin/rm -f -- "$unit_file"
 exit "$status"
 EOF
 
@@ -577,7 +625,7 @@ if [[ ${1:-} != --user ]]; then
     reset-failed)
       for unit in "${@:2}"; do
         if grep -qx 'ActiveState=failed' "$TEST_SYSTEM_UNITS/${unit%.service}.service" 2>/dev/null; then
-          rm -f -- "$TEST_SYSTEM_UNITS/${unit%.service}.service"
+          /bin/rm -f -- "$TEST_SYSTEM_UNITS/${unit%.service}.service"
         fi
       done
       ;;
@@ -643,10 +691,10 @@ case "$*" in
     if [[ -f $TEST_UNIT_DIR/ghost-wispr-update.service ]]; then
       cp -- "$TEST_UNIT_DIR/ghost-wispr-update.service" "$TEST_LOG.loaded-update-unit"
     else
-      rm -f -- "$TEST_LOG.loaded-update-unit"
+      /bin/rm -f -- "$TEST_LOG.loaded-update-unit"
     fi
     if [[ -f ${TEST_MANAGER_ENV_PENDING:-} ]]; then
-      mv -f -- "$TEST_MANAGER_ENV_PENDING" "$TEST_MANAGER_ENV"
+      /bin/mv -f -- "$TEST_MANAGER_ENV_PENDING" "$TEST_MANAGER_ENV"
     fi
     ;;
   'is-active --quiet ghost-wispr.service') [[ -f $TEST_STATE/active ]] ;;
@@ -717,7 +765,7 @@ case "$*" in
     ;;
   'restart ghost-wispr.service')
     if [[ ${TEST_REAL_UPDATE:-} == 1 ]]; then
-      rm -f -- "$TEST_STATE/active"
+      /bin/rm -f -- "$TEST_STATE/active"
       commit=$(sed -n 's/^# answers commit //p' "$TEST_DEPLOY/ghost-wispr" 2>/dev/null) || commit=''
       [[ -n $commit ]] || { printf 'ghost-wispr.service: status=203/EXEC\n' >&2; exit 1; }
       printf '%s\n' "$commit" >"$TEST_STATE/running-commit"
@@ -872,7 +920,7 @@ case $1 in
         if [[ $code == 0 ]]; then
           jq --arg port "$4" --arg target "$5" --arg host "$TEST_SERVE_HOST" \
             '.TCP[$port] = {HTTPS: true} | .Web["\($host):\($port)"].Handlers["/"] = {Proxy: $target}' \
-            "$state" >"$state.new" && mv -f -- "$state.new" "$state"
+            "$state" >"$state.new" && /bin/mv -f -- "$state.new" "$state"
         fi
         exit "$code"
         ;;
@@ -883,14 +931,14 @@ case $1 in
           reduce ((.Web // {}) | keys[] | select(endswith(":" + $port))) as $key (.;
             del(.Web[$key].Handlers[$mount])
             | if (.Web[$key].Handlers | length) == 0 then del(.Web[$key]) | del(.TCP[$port]) else . end)' \
-          "$state" >"$state.new" && mv -f -- "$state.new" "$state"
+          "$state" >"$state.new" && /bin/mv -f -- "$state.new" "$state"
         ;;
       --https=[0-9]*' off')
         (($# == 3)) || unexpected "$@"
         port=${2#--https=}
         jq --arg port "$port" \
           'del(.TCP[$port]) | .Web = ((.Web // {}) | with_entries(select(.key | endswith(":" + $port) | not)))' \
-          "$state" >"$state.new" && mv -f -- "$state.new" "$state"
+          "$state" >"$state.new" && /bin/mv -f -- "$state.new" "$state"
         ;;
       *) unexpected "$@" ;;
     esac
@@ -982,10 +1030,22 @@ payload=$(printf '{"sub":"%s","aud":"%s"}' "$TEST_SUBJECT" "$audience" | base64 
 printf 'eyJhbGciOiJSUzI1NiJ9.%s.c2lnbmF0dXJl\n' "$payload"
 EOF
 
+# The release's check of the Pi's key, ghost-wispr pi-secrets check-key: internal/pikey's RunCheckKey,
+# built from deploy/pi/testdata/check-key, as the release binary cannot be built here without the
+# recorder's C libraries. The fake release binary below runs it.
+(cd -- "$repo_root" && go build -o "$work_dir/check-key" ./deploy/pi/testdata/check-key) >"$work_dir/go-build.out" 2>&1 \
+  || fail "could not build deploy/pi/testdata/check-key, the release binary's check of the key: $(<"$work_dir/go-build.out")"
+export TEST_CHECK_KEY=$work_dir/check-key
+
 # The binary that build-deploy-tarball.sh builds the stage for: it answers link-versions as a
-# binary with no such subcommand does, so the manifest has no link_versions.
+# binary with no such subcommand does, so the manifest has no link_versions, and runs pi-secrets
+# check-key with the release's own check, noting each run in $TEST_LOG.binary.
 cat >"$work_dir/release-binary" <<'EOF'
 #!/usr/bin/env bash
+if [[ ${1:-} == pi-secrets && ${2:-} == check-key ]]; then
+  printf 'pi-secrets check-key %s\n' "${*:3}" >>"$TEST_LOG.binary"
+  exec "$TEST_CHECK_KEY" "${@:3}"
+fi
 [[ $* == link-versions ]] || exit 3
 printf 'unknown subcommand "link-versions"\n' >&2
 exit 2
@@ -1032,13 +1092,15 @@ restage() {
 }
 
 # make_stage DIR writes a release's deploy set into DIR with build-deploy-tarball.sh --stage, the
-# directory the release's tarball holds, with test-pi.env as its pi.env.
+# directory the release's tarball holds, with test-pi.env as its pi.env, and the release's binary
+# beside DIR, where "Provision", step 1, downloads it.
 make_stage() {
   rm -rf -- "$1"
   bash "$repo_root/deploy/pi/build-deploy-tarball.sh" --stage "$release_commit" "$work_dir/release-binary" "$1" \
     >"$work_dir/build.out" 2>&1 || fail "build-deploy-tarball.sh --stage failed: $(<"$work_dir/build.out")"
   [[ -f $1/manifest.json && -f $1/provision.sh ]] || fail "build-deploy-tarball.sh --stage wrote no release directory in $1"
   restage "$1" pi.env "$script_dir/test-pi.env"
+  cp -- "$work_dir/release-binary" "$(dirname -- "$1")/ghost-wispr-linux-arm64"
 }
 
 # new_pi makes the fake Pi as provision.sh --key and --certificate leave it: the key and the first
@@ -1194,6 +1256,24 @@ said() { grep -Fq -- "$1" "$work_dir/out"; }
 # update's journal does.
 serve_journaled() { grep -Fq -- "$1" "$TEST_LOG.serve-journal" 2>/dev/null; }
 update_journaled() { grep -Fq -- "$1" "$work_dir/journal" 2>/dev/null; }
+# expect_durable WHAT LOG DIRS [rename PATH | remove PATH]...: LOG, a run's $TEST_LOG.fs, holds its
+# renames into and removals from the directories DIRS (one word each) in the order of pi-lib.sh's
+# durable_rename and durable_remove (testdata/durable-writes), a rename onto each PATH after rename,
+# and a removal of each PATH after remove. The launcher's count of failed runs is left out: only
+# provision.sh installs the launcher, which reads a count that a power cut empties as 0.
+expect_durable() {
+  local what=$1 log=$2 result
+  local -a dirs
+  read -ra dirs <<<"$3"
+  shift 3
+  grep -v ' [^ ]*/update\.failed-runs$' "$log" >"$log.checked" || true
+  result=$("$script_dir/testdata/durable-writes" "$log.checked" "${dirs[@]}" 2>&1) || fail "$what: $result"
+  while (($#)); do
+    awk -v kind="$1" -v target="$2" '$1 == (kind == "rename" ? "mv" : "rm") && $NF == target { found = 1 } END { exit !found }' "$log" \
+      || fail "$what: no $1 of $2: $(<"$log")"
+    shift 2
+  done
+}
 # expect_busy WHAT WHY: the run refused a busy recorder in its own words and named the Serve unit's
 # journal, whose line, not the run's output, says WHY.
 expect_busy() {
@@ -1389,6 +1469,7 @@ TEST_JOURNAL=$work_dir/journal run_provision "$work_dir/p2-stage"
 cp -- "$TEST_LOG" "$work_dir/first.log"
 cp -- "$work_dir/out" "$work_dir/first.out"
 cp -- "$TEST_LOG.events" "$work_dir/first.events"
+cp -- "$TEST_LOG.fs" "$work_dir/first.fs"
 for file in join systemd-run systemd-run-args installed-route-overlap-check installed-serve-apply provision-units; do
   if [[ -f $TEST_LOG.$file ]]; then
     cp -- "$TEST_LOG.$file" "$first_join/${file#installed-}"
@@ -1479,14 +1560,20 @@ cp -- "$deploy/google-credentials.json" "$work_dir/google-credentials.json"
 cp -- "$deploy/certificate_config.json" "$work_dir/certificate_config.json"
 
 # bootstrap-files: the launcher, the update unit and the timer come from the release's directory,
-# with update.sh, pi-lib.sh and pi.env, each byte for byte, with its mode.
+# with update.sh, pi-lib.sh and pi.env, each byte for byte, with its mode. Each goes in place, as the
+# credential files do, by pi-lib.sh's durable_rename (put_file): a power cut leaves the old file or
+# the whole new one.
 begin bootstrap-files
+names=()
 for entry in "ghost-wispr-update-launcher.sh $deploy 755" "ghost-wispr-update.service $units 644" \
   "ghost-wispr-update.timer $units 644" "update.sh $deploy 755" "pi-lib.sh $deploy 755" "pi.env $deploy 644"; do
   read -r name dir mode <<<"$entry"
   cmp -s -- "$stage/$name" "$dir/$name" || fail "$dir/$name is not the release's $name"
   [[ $(stat -c %a -- "$dir/$name") == "$mode" ]] || fail "$dir/$name has mode $(stat -c %a -- "$dir/$name"), not $mode"
+  names+=(rename "$dir/$name")
 done
+expect_durable 'the first run' "$work_dir/first.fs" "$deploy $units" "${names[@]}" \
+  rename "$deploy/google-credentials.json" rename "$deploy/certificate_config.json"
 
 # no-env-no-system-files: the nightly update owns .env, the config, the udev rule, the logind
 # setting and the journald setting. provision.sh writes none of them, and reloads none of udev,
@@ -1756,6 +1843,7 @@ for history in 'with a version file' 'with no version file'; do
     pi_version=7
   fi
   release_a=$(installed_set)
+  rm -f -- "$TEST_LOG.fs"
   real_provision d
   expect_refused "release d with certificate version 8, $history" 'the nightly update failed'
   [[ ! -s $TEST_LOG.errors ]] || fail "release d, $history: $(<"$TEST_LOG.errors")"
@@ -1773,6 +1861,16 @@ for history in 'with a version file' 'with no version file'; do
     || fail "device.crt.version.prev is [$(certificate_file device.crt.version.prev)], want [$pi_version], $history"
   [[ $(certificate_file device.crt.version) == "$pi_version" ]] \
     || fail "after the failed install of release d, $history, device.crt.version is [$(certificate_file device.crt.version)], want [$pi_version]"
+  # provision.sh's .prev copies and its update.sh, and the update's swap and rollback, each go in
+  # place by pi-lib.sh's durable_rename, and the .prev copy of a version file the Pi does not have
+  # goes by durable_remove: a power cut leaves no .prev copy empty, and no stale one back.
+  if [[ $pi_version == missing ]]; then
+    version_prev=(remove "$deploy/device.crt.version.prev")
+  else
+    version_prev=(rename "$deploy/device.crt.version.prev")
+  fi
+  expect_durable "release d, $history" "$TEST_LOG.fs" "$deploy $units" rename "$deploy/update.sh" \
+    rename "$deploy/update.sh.prev" rename "$deploy/device.crt.prev" rename "$deploy/device.crt" "${version_prev[@]}"
 done
 
 # bootstrap-repair: a bootstrap file that is broken on a Pi that runs release a, here an update unit
@@ -2999,18 +3097,53 @@ rm -f -- "$TEST_MANAGER_ENV" "$TEST_MANAGER_ENV_PENDING"
 # ---------------------------------------------------------------------------------------------------
 # key: provision.sh --key makes the Pi's P-256 key, mode 0600 in a directory of mode 0700, and
 # prints its certificate request for CN=ghost-wispr, for the infrastructure's bootstrap. The key
-# never leaves the Pi, so a second --key refuses and keeps it.
+# never leaves the Pi. The key goes in place durably: openssl writes it under a temporary name
+# beside it, which pi-lib.sh's durable_rename syncs, renames over key.pem and then syncs the
+# directory, after the directory it made is synced into its parent; so a power cut leaves no key.pem
+# or the whole key, never an empty key.pem (GPT-6.1 Sol's review of #212, round 2). A rename that
+# fails leaves no key and prints no request. A temporary an earlier run cut short left, empty or part
+# written, never stops the next --key, and goes: it may hold a key that no certificate was asked for.
+# A directory sync that fails after the rename leaves the whole key in place; the run fails and says
+# to run --key again, and that run, while no certificate is installed, syncs the key and its
+# directory and prints the request for that same key, never a new one (round 3). Once device.crt is
+# installed, --key refuses and keeps the key. The key it keeps must be one the Pi can use, in private
+# modes (round 4): key.pem mode 0600 in a directory of mode 0700; a key the release binary's
+# pi-secrets check-key keeps, the reader pi-secrets uses, which takes any layout Go's PEM reader
+# takes and a key of a kind Go signs with, RSA of 2048 bits or more (internal/pikey's TestCheckKey
+# holds it over every common key type and layout); and a key whose openssl request verifies, by the
+# text openssl prints (OpenSSL 3.0's req -verify exits 0 on a failure). Any other key.pem is refused,
+# and nothing changes. The release binary here is the fake release binary, which runs check-key built
+# from internal/pikey. request_verifies FILE: the certificate request in FILE verifies, by that text.
+request_verifies() {
+  local said
+  said=$(openssl req -in "$1" -noout -verify 2>&1) || return 1
+  [[ $said == *'verify OK'* && $said != *'verify failure'* ]]
+}
 begin key
 new_pi
 rm -rf -- "$key_dir"
+rm -f -- "$TEST_LOG.fs"
 run_provision "$stage" --key
 expect_ran 'provision.sh --key'
+# The log holds the run's own calls, and no call a fake makes for itself. system-unit removed the
+# file that holds the unit's main PID through the logging rm while the run went on: in 22 of 36 runs
+# of this case on a loaded dev box the line fell among the run's own, and in 2, between the temporary
+# key's sync and its rename, failing the order check below with no fault in provision.sh; one run
+# before had it between the rename and the directory's sync (GPT-6.1 Sol's review of #212, round 4).
+# Each line names a path in the Pi's tree, but one: the caller's removal of its unit's start marker.
+outside=$(awk -v pi="$pi" '$NF != pi && index($NF, pi "/") != 1' "$TEST_LOG.fs")
+[[ $(grep -c . <<<"$outside") == 1 && $outside =~ ^rm\ -f\ --\ /.*/tmp\.[A-Za-z0-9]+$ ]] \
+  || fail "provision.sh --key: the log holds calls outside the Pi other than the caller's removal of its start marker: $outside"
+expect_durable 'provision.sh --key' "$TEST_LOG.fs" "$key_dir" rename "$key"
+awk -v made="sync -- ${key_dir%/*}" -v key="$key" '$0 == made { synced = NR } $1 == "mv" && $NF == key { renamed = NR }
+  END { exit !(synced && renamed && synced < renamed) }' "$TEST_LOG.fs" \
+  || fail "provision.sh --key did not sync ${key_dir%/*}, the parent of the directory it made, before the key went in: $(<"$TEST_LOG.fs")"
 [[ -f $key ]] || fail "provision.sh --key made no key at $key"
 [[ $(stat -c %a -- "$key") == 600 && $(stat -c %a -- "$key_dir") == 700 ]] \
   || fail "the key has mode $(stat -c %a -- "$key") in a directory of mode $(stat -c %a -- "$key_dir"), not 600 in 700"
 sed -n '/^-----BEGIN CERTIFICATE REQUEST-----$/,/^-----END CERTIFICATE REQUEST-----$/p' "$work_dir/out" >"$work_dir/request.pem"
 [[ -s $work_dir/request.pem ]] || fail "provision.sh --key printed no certificate request: $(<"$work_dir/out")"
-openssl req -in "$work_dir/request.pem" -noout -verify >/dev/null 2>&1 || fail 'the certificate request does not verify'
+request_verifies "$work_dir/request.pem" || fail 'the certificate request does not verify'
 [[ $(openssl req -in "$work_dir/request.pem" -noout -subject -nameopt RFC2253) == 'subject=CN=ghost-wispr' ]] \
   || fail "the certificate request is for $(openssl req -in "$work_dir/request.pem" -noout -subject -nameopt RFC2253), not CN=ghost-wispr"
 [[ $(openssl req -in "$work_dir/request.pem" -noout -pubkey) == "$(openssl pkey -in "$key" -pubout)" ]] \
@@ -3018,9 +3151,233 @@ openssl req -in "$work_dir/request.pem" -noout -verify >/dev/null 2>&1 || fail '
 key_text=$(openssl pkey -in "$key" -noout -text)
 [[ $key_text == *'ASN1 OID: prime256v1'* ]] || fail "the key is no P-256 key: $key_text"
 before=$(sha "$key")
+# (b) An existing key with a certificate installed: refused, and the key is kept.
+[[ -f $deploy/device.crt ]] || fail 'control: the Pi has no device.crt for the refusal of a second --key'
 run_provision "$stage" --key
-expect_refused 'a second --key' "$key"
+expect_refused 'a second --key, with a certificate installed' "$key exists: the Pi has its key"
 [[ $(sha "$key") == "$before" ]] || fail 'a second --key changed the key'
+! grep -q 'CERTIFICATE REQUEST' "$work_dir/out" || fail "a second --key, with a certificate installed, printed a request: $(<"$work_dir/out")"
+# (a) The directory sync after the rename made to fail: the run fails with the key in place and says
+# to run --key again. The retry, with no certificate installed and the fault gone, prints the request
+# for that key, (c) leaves key.pem byte for byte as it was, and syncs the key and its directory.
+new_pi
+rm -f -- "$key" "$deploy/device.crt"
+TEST_SYNC_FAIL=$key_dir run_provision "$stage" --key
+cp -- "$work_dir/out" "$work_dir/sync-failed.out"
+what='--key whose directory sync fails after the rename'
+((rc != 0)) || fail "$what: exited 0: $(<"$work_dir/out")"
+if [[ ! -f $key ]] || ! openssl pkey -in "$key" -noout >/dev/null 2>&1; then
+  fail "$what: left no key that reads at $key"
+fi
+! grep -q 'CERTIFICATE REQUEST' "$work_dir/out" || fail "$what: printed a request: $(<"$work_dir/out")"
+before=$(sha "$key")
+rm -f -- "$TEST_LOG.fs"
+run_provision "$stage" --key
+what='--key again, after the directory sync failed'
+expect_ran "$what"
+sed -n '/^-----BEGIN CERTIFICATE REQUEST-----$/,/^-----END CERTIFICATE REQUEST-----$/p' "$work_dir/out" >"$work_dir/request.pem"
+request_verifies "$work_dir/request.pem" || fail "$what: printed no request that verifies: $(<"$work_dir/out")"
+[[ $(openssl req -in "$work_dir/request.pem" -noout -subject -nameopt RFC2253) == 'subject=CN=ghost-wispr' ]] \
+  || fail "$what: the request is for $(openssl req -in "$work_dir/request.pem" -noout -subject -nameopt RFC2253), not CN=ghost-wispr"
+[[ $(openssl req -in "$work_dir/request.pem" -noout -pubkey) == "$(openssl pkey -in "$key" -pubout)" ]] \
+  || fail "$what: the request is not for the key in place"
+[[ $(sha "$key") == "$before" && $(stat -c %a -- "$key") == 600 ]] || fail "$what: changed key.pem, or its mode 600"
+if ! grep -Fqx "sync -- $key" "$TEST_LOG.fs" || ! grep -Fqx "sync -- $key_dir" "$TEST_LOG.fs"; then
+  fail "$what: did not sync the key and its directory: $(cat -- "$TEST_LOG.fs" 2>/dev/null)"
+fi
+grep -Fq 'run provision.sh --key again' "$work_dir/sync-failed.out" \
+  || fail "--key whose directory sync fails after the rename did not say to run --key again: $(<"$work_dir/sync-failed.out")"
+# A key.pem that does not read, with no certificate installed and private modes: refused, and nothing
+# changes.
+new_pi
+rm -f -- "$deploy/device.crt"
+: >"$key"
+chmod 600 "$key"
+chmod 700 "$key_dir"
+run_provision "$stage" --key
+expect_refused '--key with an empty key.pem' 'does not read as a private key'
+[[ ! -s $key && $(ls -A -- "$key_dir") == key.pem ]] || fail "--key with an empty key.pem changed $key_dir: $(ls -A -- "$key_dir")"
+# Round 4: keys that openssl makes a request for but that ghost-wispr cannot use, a request whose
+# signature check prints a failure but exits 0, and keys in modes that are not private, each with no
+# certificate installed. Each is refused, with no request, key.pem byte for byte and the two modes
+# as they were. The breaks are collected, so one run names each case a change lets through.
+keys=$work_dir/keys
+mkdir -p -- "$keys"
+if ! openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$keys/valid.pem" 2>/dev/null \
+  || ! openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$keys/other.pem" 2>/dev/null; then
+  fail 'openssl could not make the test keys'
+fi
+# A P-256 key whose stored public point is another key's: its SEC 1 DER ends with the 65-byte point.
+if ! openssl ec -in "$keys/valid.pem" -outform DER -out "$keys/valid.der" 2>/dev/null \
+  || ! openssl pkey -in "$keys/other.pem" -pubout -outform DER -out "$keys/other.pub.der"; then
+  fail 'openssl could not write the test keys as DER'
+fi
+printf '\004' >"$keys/04"
+if ! tail -c 65 "$keys/valid.der" | head -c 1 | cmp -s - "$keys/04" \
+  || ! tail -c 65 "$keys/other.pub.der" | head -c 1 | cmp -s - "$keys/04"; then
+  fail 'control: the DER of a test key does not end with an uncompressed public point'
+fi
+{ head -c "$(($(stat -c %s -- "$keys/valid.der") - 65))" "$keys/valid.der" && tail -c 65 "$keys/other.pub.der"; } \
+  >"$keys/mismatched.der"
+# pem_line BEGIN|END LABEL prints a PEM boundary line. It is built from its parts, so this file holds no
+# literal private-key boundary for the public leak check to stop on.
+pem_line() { printf -- '-----%s %s-----\n' "$1" "$2"; }
+{ pem_line BEGIN 'EC PRIVATE KEY' && base64 -w 64 "$keys/mismatched.der" && pem_line END 'EC PRIVATE KEY'; } \
+  >"$keys/mismatched.pem"
+if openssl pkey -in "$keys/mismatched.pem" -check -noout >/dev/null 2>&1 \
+  || ! openssl req -new -key "$keys/mismatched.pem" -subj /CN=ghost-wispr -out "$keys/mismatched.csr" 2>/dev/null; then
+  fail 'control: the key with another public point passes openssl pkey -check, or openssl makes it no request'
+fi
+! request_verifies "$keys/mismatched.csr" || fail 'control: the request of the key with another public point verifies'
+# The same valid key, encrypted with an empty password; and followed by part of a second key block.
+openssl pkcs8 -topk8 -in "$keys/valid.pem" -passout pass: -out "$keys/encrypted.pem" || fail 'openssl could not encrypt the test key'
+[[ $(head -n 1 "$keys/encrypted.pem") == "$(pem_line BEGIN 'ENCRYPTED PRIVATE KEY')" ]] || fail 'control: the encrypted test key is not ENCRYPTED PRIVATE KEY'
+{ cat -- "$keys/valid.pem" && pem_line BEGIN 'PRIVATE KEY' && printf '%s\n' 'partial second key'; } >"$keys/trailing.pem"
+reuse_broken=''
+# reuse_refused WHAT FILE KEY_MODE DIR_MODE TEXT: on a Pi with no certificate whose key.pem is FILE,
+# in mode KEY_MODE in a directory of mode DIR_MODE, --key is refused and says TEXT, prints no
+# request, and leaves key.pem and both modes as they were. With $verify_failure set, openssl's
+# request check fails as OpenSSL 3.0's does.
+reuse_refused() {
+  local what=$1 file=$2 key_mode=$3 dir_mode=$4 text=$5 want
+  new_pi
+  rm -f -- "$deploy/device.crt"
+  cp -- "$file" "$key"
+  chmod "$key_mode" "$key"
+  chmod "$dir_mode" "$key_dir"
+  want=$(sha "$key")
+  TEST_OPENSSL_VERIFY_FAILURE=${verify_failure:-} run_provision "$stage" --key
+  ((rc != 0)) || reuse_broken+="$what: exited 0, want a refusal"$'\n'
+  grep -Fq -- "$text" "$work_dir/out" || reuse_broken+="$what: did not say \"$text\": $(tr '\n' '|' <"$work_dir/out")"$'\n'
+  ! grep -q 'CERTIFICATE REQUEST' "$work_dir/out" || reuse_broken+="$what: printed a certificate request"$'\n'
+  [[ $(sha "$key") == "$want" && $(stat -c %a -- "$key") == "$key_mode" && $(stat -c %a -- "$key_dir") == "$dir_mode" ]] \
+    || reuse_broken+="$what: changed key.pem or a mode: $(stat -c '%a %n' -- "$key" "$key_dir" | tr '\n' ' ')"$'\n'
+}
+reuse_refused 'a key whose stored public point is another key'"'"'s' "$keys/mismatched.pem" 600 700 'does not read as a private key'
+reuse_refused 'a key encrypted with an empty password' "$keys/encrypted.pem" 600 700 'does not read as a private key'
+reuse_refused 'a key followed by part of a second key block' "$keys/trailing.pem" 600 700 'does not read as a private key'
+verify_failure=1 reuse_refused 'a key whose request check prints a failure and exits 0' "$keys/valid.pem" 600 700 \
+  'does not read as a private key'
+reuse_refused 'a key of mode 644' "$keys/valid.pem" 644 700 'mode 644'
+reuse_refused 'a key in a directory of mode 755' "$keys/valid.pem" 600 755 'mode 755'
+# Round 5: keys that openssl reads and signs with but that the Pi cannot use, as its reader does not
+# read them (GPT-6.1 Sol's review of #212: secp256k1, brainpoolP256r1, Ed448), and an RSA key under
+# 2048 bits, which Go signs with from 1024 but check-key refuses on purpose. Round 6: keys the Pi
+# reads but cannot sign in with at Google's token service under TLS 1.3, each refused with its
+# reason: P-224, for which TLS 1.3 has no signature scheme, and P-521 and Ed25519, whose schemes the
+# service does not offer. internal/pikey's TestCheckKey holds check-key over every common type and
+# layout.
+for entry in 'secp256k1 EC ec_paramgen_curve:secp256k1 does_not_read' \
+  'brainpoolP256r1 EC ec_paramgen_curve:brainpoolP256r1 does_not_read' 'Ed448 ED448 - does_not_read' \
+  'RSA-1024 RSA rsa_keygen_bits:1024 does_not_read' 'P-224 EC ec_paramgen_curve:P-224 no_tls13_scheme' \
+  'P-521 EC ec_paramgen_curve:P-521 not_offered' 'Ed25519 ED25519 - not_offered'; do
+  read -r name algorithm option said <<<"$entry"
+  options=()
+  [[ $option == - ]] || options=(-pkeyopt "$option")
+  openssl genpkey -algorithm "$algorithm" "${options[@]}" -out "$keys/$name.pem" 2>/dev/null || fail "openssl could not make a $name key"
+  case $said in
+    does_not_read) said='does not read as a private key' ;;
+    no_tls13_scheme) said="$name has no TLS 1.3 signature scheme, so the Pi cannot sign in with this key" ;;
+    not_offered) said="offers no TLS 1.3 signature scheme for $name, so the Pi cannot sign in with this key" ;;
+  esac
+  reuse_refused "a $name key" "$keys/$name.pem" 600 700 "$said"
+done
+[[ -z $reuse_broken ]] || fail "--key kept a key.pem that ghost-wispr cannot use, or that is not private:
+$reuse_broken"
+# The control, and round 5's layouts: the same valid key, as openssl writes it and in each layout
+# that Go's PEM reader, and so the Pi, reads (GPT-6.1 Sol's review of #212, round 5), mode 600 in
+# 700, is kept byte for byte, and the request printed verifies and is for that key.
+kept_broken=''
+# reuse_kept WHAT FILE: on a Pi with no certificate whose key.pem is FILE, mode 600 in 700, --key
+# keeps it and prints a request that verifies, for the valid key's public key.
+reuse_kept() {
+  local what=$1 file=$2
+  new_pi
+  rm -f -- "$deploy/device.crt"
+  cp -- "$file" "$key"
+  chmod 600 "$key"
+  chmod 700 "$key_dir"
+  run_provision "$stage" --key
+  if ((rc != 0)); then
+    kept_broken+="$what: exited $rc: $(tr '\n' '|' <"$work_dir/out")"$'\n'
+    return
+  fi
+  sed -n '/^-----BEGIN CERTIFICATE REQUEST-----$/,/^-----END CERTIFICATE REQUEST-----$/p' "$work_dir/out" >"$work_dir/request.pem"
+  request_verifies "$work_dir/request.pem" || kept_broken+="$what: printed no request that verifies"$'\n'
+  [[ $(openssl req -in "$work_dir/request.pem" -noout -pubkey) == "$(openssl pkey -in "$keys/valid.pem" -pubout)" ]] \
+    || kept_broken+="$what: the request is not for the key"$'\n'
+  cmp -s -- "$file" "$key" || kept_broken+="$what: changed key.pem"$'\n'
+}
+reuse_kept 'a valid key, as openssl writes it' "$keys/valid.pem"
+sed -E '/^-----/! s/(.{16})/\1 /g' "$keys/valid.pem" >"$keys/spaced.pem"
+reuse_kept 'a valid key with spaces inside its base64' "$keys/spaced.pem"
+sed '/^-----/! s/$/  /' "$keys/valid.pem" >"$keys/trailing-spaces.pem"
+reuse_kept 'a valid key with trailing spaces on its base64 lines' "$keys/trailing-spaces.pem"
+sed '/^-----/ s/$/ \t/' "$keys/valid.pem" >"$keys/boundary-spaces.pem"
+reuse_kept 'a valid key with trailing spaces and a tab on its boundary lines' "$keys/boundary-spaces.pem"
+{ cat -- "$keys/valid.pem" && printf '\n'; } >"$keys/blank-line.pem"
+reuse_kept 'a valid key with a trailing blank line' "$keys/blank-line.pem"
+sed 's/$/\r/' "$keys/valid.pem" >"$keys/crlf.pem"
+reuse_kept 'a valid key with CRLF line ends' "$keys/crlf.pem"
+for layout in spaced trailing-spaces boundary-spaces blank-line crlf; do
+  ! cmp -s -- "$keys/valid.pem" "$keys/$layout.pem" || fail "control: the $layout layout is the valid key's own bytes"
+done
+[[ -z $kept_broken ]] || fail "--key refused a key.pem that the Pi can use, or kept it wrongly:
+$kept_broken"
+# The release's binary, which --key runs to check a key it would keep (ghost-wispr pi-secrets
+# check-key, the reader pi-secrets uses): a binary whose SHA-256 is not the binary_sha256 of the
+# release's manifest.json, and a missing binary, are each refused before anything runs, with the
+# download step named, the key and its modes unchanged, and no request printed.
+binary=$work_dir/ghost-wispr-linux-arm64
+[[ -x $binary ]] || fail "control: make_stage put no release binary at $binary"
+binary_refused() {
+  local what=$1 text=$2 want
+  new_pi
+  rm -f -- "$deploy/device.crt" "$TEST_LOG.binary"
+  cp -- "$keys/valid.pem" "$key"
+  chmod 600 "$key"
+  chmod 700 "$key_dir"
+  want=$(sha "$key")
+  run_provision "$stage" --key
+  expect_refused "$what" "$text"
+  said '"Provision", step 1' || fail "$what: did not name the download step: $(<"$work_dir/out")"
+  [[ ! -s $TEST_LOG.binary ]] || fail "$what: ran the binary: $(<"$TEST_LOG.binary")"
+  ! grep -q 'CERTIFICATE REQUEST' "$work_dir/out" || fail "$what: printed a certificate request"
+  [[ $(sha "$key") == "$want" && $(stat -c %a -- "$key") == 600 ]] || fail "$what: changed key.pem"
+}
+printf 'x' >>"$binary"
+binary_refused '--key beside a binary that is not the one the manifest names' "is not the binary the release's manifest.json names"
+rm -f -- "$binary"
+binary_refused '--key with no binary beside the release directory' 'there is no release binary'
+cp -- "$work_dir/release-binary" "$binary"
+# The control: the binary in place, the same key is kept, through one run of the binary's check.
+new_pi
+rm -f -- "$deploy/device.crt" "$TEST_LOG.binary"
+cp -- "$keys/valid.pem" "$key"
+chmod 600 "$key"
+chmod 700 "$key_dir"
+run_provision "$stage" --key
+expect_ran '--key with the release binary in place'
+[[ $(grep -c '^pi-secrets check-key ' "$TEST_LOG.binary" 2>/dev/null) == 1 ]] \
+  || fail "--key with the release binary in place did not run its check-key once: $(cat -- "$TEST_LOG.binary" 2>/dev/null)"
+# A rename of the key that fails: no key, no temporary, no request, and a failed run.
+new_pi
+rm -f -- "$key"
+TEST_MV_FAIL=$key run_provision "$stage" --key
+expect_refused '--key whose rename fails' 'could not put the key in place'
+[[ ! -e $key && -z $(find "$key_dir" -mindepth 1 -maxdepth 1 -name '.*') ]] \
+  || fail "--key whose rename fails left: $(ls -A -- "$key_dir")"
+! grep -q 'CERTIFICATE REQUEST' "$work_dir/out" || fail "--key whose rename fails printed a certificate request: $(<"$work_dir/out")"
+# Two temporaries of earlier runs cut short, one empty and one part written: --key makes the key, and
+# removes them.
+new_pi
+rm -f -- "$key"
+: >"$key_dir/.key.pem.provision.Empty1"
+printf '%s\n' 'the first bytes of a key that a cut stopped' >"$key_dir/.key.pem.provision.Part22"
+run_provision "$stage" --key
+expect_ran 'provision.sh --key after two temporaries of runs cut short'
+openssl pkey -in "$key" -noout >/dev/null 2>&1 || fail '--key after two temporaries of runs cut short made no key that reads'
+[[ $(ls -A -- "$key_dir") == key.pem ]] || fail "--key after two temporaries of runs cut short left: $(ls -A -- "$key_dir")"
 
 # ---------------------------------------------------------------------------------------------------
 # certificate: provision.sh --certificate FILE installs the Pi's first certificate, byte for byte
@@ -3041,14 +3398,43 @@ for entry in 'other.pem another key' 'bad.pem no PEM certificate' 'two.pem not o
   expect_refused "the certificate ${entry%% *}" "${entry#* }"
   [[ ! -e $deploy/device.crt ]] || fail "provision.sh --certificate installed ${entry%% *}"
 done
+rm -f -- "$TEST_LOG.fs"
 run_provision "$stage" --certificate "$work_dir/good.pem"
 expect_ran 'provision.sh --certificate with the certificate for the key'
 cmp -s -- "$work_dir/good.pem" "$deploy/device.crt" || fail "$deploy/device.crt is not the certificate given"
 [[ $(stat -c %a -- "$deploy/device.crt") == 644 ]] || fail "device.crt has mode $(stat -c %a -- "$deploy/device.crt"), not 644"
 said 'not after' || fail "provision.sh --certificate did not say when the certificate ends: $(<"$work_dir/out")"
+# It goes in place by pi-lib.sh's durable_rename: a power cut leaves no device.crt or the whole one.
+expect_durable 'provision.sh --certificate' "$TEST_LOG.fs" "$deploy" rename "$deploy/device.crt"
 run_provision "$stage" --certificate "$work_dir/good.pem"
 expect_refused 'a second certificate' 'exists'
 cmp -s -- "$work_dir/good.pem" "$deploy/device.crt" || fail 'a second --certificate changed device.crt'
+# A key.pem that --key keeps, as the Pi reads it, but that openssl's PEM reader does not: a blank line
+# inside its base64, after a header line. --certificate reads the key's public key with the release
+# binary's pi-secrets check-key --public-key, as the Pi does, so it installs the certificate for it.
+new_pi
+rm -rf -- "$deploy"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$work_dir/layout.key" 2>/dev/null \
+  || fail 'openssl could not make the key for the layout'
+awk 'NR == 2 { print "Comment: kept by hand" } { print } NR == 2 { print "" }' "$work_dir/layout.key" >"$key"
+! openssl pkey -in "$key" -pubout >/dev/null 2>&1 || fail "control: openssl's PEM reader reads the key's layout"
+openssl req -x509 -new -key "$work_dir/layout.key" -subj /CN=ghost-wispr -days 2 -out "$work_dir/layout.pem" >/dev/null 2>&1 \
+  || fail 'openssl could not make a certificate for the layout key'
+run_provision "$stage" --certificate "$work_dir/layout.pem"
+expect_ran 'provision.sh --certificate for a key in a layout the Pi reads and openssl does not'
+cmp -s -- "$work_dir/layout.pem" "$deploy/device.crt" || fail "$deploy/device.crt is not the certificate for the layout key"
+# The release binary not the one the manifest names: --certificate refuses before it runs it, with
+# the download step named, and installs nothing.
+new_pi
+rm -rf -- "$deploy"
+rm -f -- "$TEST_LOG.binary"
+cp -- "$work_dir/layout.key" "$key"
+printf 'x' >>"$binary"
+run_provision "$stage" --certificate "$work_dir/layout.pem"
+expect_refused '--certificate beside a binary that is not the one the manifest names' "is not the binary the release's manifest.json names"
+said '"Provision", step 1' || fail "--certificate beside another binary did not name the download step: $(<"$work_dir/out")"
+[[ ! -s $TEST_LOG.binary && ! -e $deploy/device.crt ]] || fail '--certificate beside another binary ran it, or installed the certificate'
+cp -- "$work_dir/release-binary" "$binary"
 
 # ---------------------------------------------------------------------------------------------------
 # models: provision.sh --models DRIVE_ID, run by hand from the release's directory, installs the
@@ -3240,7 +3626,7 @@ printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-1 '# GHOST_WISPR_CONFIG=/srv/elsew
 cp -- "$models_dir/.env" "$work_dir/models.env"
 manager_env 'GHOST_WISPR_CONFIG_DIR=/srv/elsewhere' 'GHOST_WISPR_ENVOY_ENABLED_BEFORE=true' \
   'LESSOPEN=GHOST_WISPR_CONFIG=/srv/elsewhere' "GHOST_WISPR_DISPATCH_TOKEN=\$'first\\nGHOST_WISPR_CONFIG=x'"
-rm -f -- "$TEST_LOG.errors"
+rm -f -- "$TEST_LOG.errors" "$TEST_LOG.fs"
 run_models || fail "--models refused a .env and a user manager's environment that set no override: $(<"$work_dir/out")"
 [[ ! -s $TEST_LOG.errors ]] || fail "--models: $(<"$TEST_LOG.errors")"
 [[ $(head -n 4 "$TEST_LOG") == "$models_reads" ]] \
@@ -3252,6 +3638,7 @@ diff <(awk '!/^(gdrive_folder_id|gdrive_sync_enabled|gc_enabled):/' "$stage/ghos
   <(awk '!/^(gdrive_folder_id|gdrive_sync_enabled|gc_enabled):/' "$models_dir/ghost-wispr.yaml") >&2 \
   || fail "--models did not install the release's template with the shared drive (diff above)"
 [[ $(stat -c %a -- "$models_dir/ghost-wispr.yaml") == 640 ]] || fail "the config has mode $(stat -c %a -- "$models_dir/ghost-wispr.yaml"), not 640"
+expect_durable '--models' "$TEST_LOG.fs" "$models_dir" rename "$models_dir/ghost-wispr.yaml"
 cmp -s -- "$work_dir/models.env" "$models_dir/.env" || fail '--models changed .env, which the nightly update owns'
 grep -Fxq 'systemctl --user restart ghost-wispr.service' "$TEST_LOG" || fail "--models did not restart the recorder: $(<"$TEST_LOG")"
 grep -qF 'Settings saved on the page stay in the local settings file' "$work_dir/out" \

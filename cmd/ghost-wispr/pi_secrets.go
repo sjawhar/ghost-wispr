@@ -26,6 +26,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/googleauth"
+	"github.com/sjawhar/ghost-wispr/internal/pikey"
 )
 
 const piSecretsCommand = "pi-secrets"
@@ -132,10 +133,15 @@ func runPiSecretsCommand(ctx context.Context, args []string, stdout io.Writer, c
 // values. It returns a process exit status so main can keep all diagnostics on
 // stdout, which update.sh captures without exposing a secret in its arguments:
 // 2 for an argument error, 1 when a key's read or check fails, and 0 otherwise.
-// A certificate problem never changes it.
+// A certificate problem never changes it. pi-secrets check-key is the Pi's
+// key check, pikey.RunCheckKey, which provision.sh runs before it keeps a key or
+// installs a certificate for it; it reads no secret.
 func runPiSecrets(ctx context.Context, args []string, stdout io.Writer, defaultCredentials func() (string, error), newReader func(context.Context, string) (secretReader, error), signIn signInCheck) int {
 	if len(args) == 0 || args[0] != piSecretsCommand {
 		return piSecretsUsage(stdout, "expected %s", piSecretsCommand)
+	}
+	if len(args) > 1 && args[1] == "check-key" {
+		return pikey.RunCheckKey(args[2:], stdout)
 	}
 
 	clientCertificatesOffForPiSecrets()
@@ -334,33 +340,119 @@ func piSecretsUsage(stdout io.Writer, format string, args ...any) int {
 	return 2
 }
 
-func writePrivateFile(dir, name string, contents []byte) (err error) {
-	temporary, err := os.CreateTemp(dir, "."+name+"-")
+// privateFileSystem is what writePrivateFile writes through: the operating
+// system's file system, or a test's record of the calls.
+type privateFileSystem interface {
+	CreateTemp(dir, pattern string) (privateFile, error)
+	Rename(oldPath, newPath string) error
+	Remove(path string) error
+	SyncDir(dir string) error
+}
+
+// privateFile is the temporary file writePrivateFile fills.
+type privateFile interface {
+	Name() string
+	Chmod(mode os.FileMode) error
+	Write(p []byte) (int, error)
+	Sync() error
+	Close() error
+}
+
+// syncedDirectory is the directory that osPrivateFileSystem's SyncDir syncs:
+// the *os.File os.Open gives, or a test's wrapper of one.
+type syncedDirectory interface {
+	Sync() error
+	Close() error
+}
+
+// osPrivateFileSystem is the operating system's file system. Its
+// openDirectory opens the directory SyncDir syncs: openDirectory below in the
+// binary; in a test, a wrapper of the real directory that records its calls
+// and can fail them.
+type osPrivateFileSystem struct {
+	openDirectory func(name string) (syncedDirectory, error)
+}
+
+func openDirectory(name string) (syncedDirectory, error) {
+	directory, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return directory, nil
+}
+
+func (osPrivateFileSystem) CreateTemp(dir, pattern string) (privateFile, error) {
+	file, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return nil, err
+	}
+	return file, nil
+}
+
+func (osPrivateFileSystem) Rename(oldPath, newPath string) error { return os.Rename(oldPath, newPath) }
+
+func (osPrivateFileSystem) Remove(path string) error { return os.Remove(path) }
+
+// SyncDir syncs the directory dir, and closes it also when the sync fails: it
+// returns the sync's error and the close's, each that failed.
+func (fs osPrivateFileSystem) SyncDir(dir string) error {
+	directory, err := fs.openDirectory(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := directory.Sync()
+	return errors.Join(syncErr, directory.Close())
+}
+
+// writePrivateFile replaces dir/name with contents, mode 0600, so that after a
+// power cut the file holds either its old contents or the whole new ones: it
+// writes a temporary file in dir, syncs it, renames it over the target, and
+// syncs dir so the rename itself is on the disk. A failed directory sync is
+// returned: the file is then in place and whole, and only whether the rename
+// survives a power cut is unknown. A write that fails before its rename is
+// done closes the temporary file, when it is still open, and removes it; a
+// close or a removal that fails then is returned with the failure.
+func writePrivateFile(dir, name string, contents []byte) error {
+	return writePrivateFileWith(osPrivateFileSystem{openDirectory: openDirectory}, dir, name, contents)
+}
+
+func writePrivateFileWith(fs privateFileSystem, dir, name string, contents []byte) (err error) {
+	temporary, err := fs.CreateTemp(dir, "."+name+"-")
 	if err != nil {
 		return err
 	}
 	temporaryPath := temporary.Name()
+	open := true
 	defer func() {
+		if open {
+			if closeErr := temporary.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}
 		if temporaryPath != "" {
-			_ = os.Remove(temporaryPath)
+			if removeErr := fs.Remove(temporaryPath); removeErr != nil {
+				err = errors.Join(err, removeErr)
+			}
 		}
 	}()
 	if err := temporary.Chmod(0o600); err != nil {
-		_ = temporary.Close()
 		return err
 	}
 	if _, err := temporary.Write(contents); err != nil {
-		_ = temporary.Close()
 		return err
 	}
+	if err := temporary.Sync(); err != nil {
+		return err
+	}
+	open = false
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(temporaryPath, filepath.Join(dir, name)); err != nil {
+	if err := fs.Rename(temporaryPath, filepath.Join(dir, name)); err != nil {
 		return err
 	}
 	temporaryPath = ""
-	return nil
+	return fs.SyncDir(dir)
 }
 
 // stageCertificate stages, as device.crt in the request's out directory, the
@@ -374,7 +466,7 @@ func stageCertificate(ctx context.Context, stdout io.Writer, reader secretReader
 		certificateKept(stdout, 0, "installed certificate cannot be read")
 		return
 	}
-	publicKey, err := readPublicKey(request.keyFile)
+	publicKey, err := pikey.ReadPublicKey(request.keyFile)
 	if err != nil {
 		certificateKept(stdout, 0, "private key cannot be read")
 		return
@@ -566,61 +658,6 @@ func readInstalledCertificate(path string) (*x509.Certificate, error) {
 		return nil, errors.New("not exactly one certificate")
 	}
 	return x509.ParseCertificate(block.Bytes)
-}
-
-// readPublicKey reads the public key of the private key in the PEM file at
-// path: one PKCS #8, PKCS #1 or SEC 1 key block, after any EC PARAMETERS
-// blocks, which openssl ecparam writes before a key unless told -noout. These
-// are the files tls.LoadX509KeyPair, and so the sign-in, reads.
-func readPublicKey(path string) (crypto.PublicKey, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	rest := data
-	for {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			return nil, errors.New("no private key")
-		}
-		if block.Type == "EC PARAMETERS" {
-			continue
-		}
-		if len(bytes.TrimSpace(rest)) != 0 {
-			return nil, errors.New("more than one private key")
-		}
-		return privateKeyPublicKey(block)
-	}
-}
-
-// privateKeyPublicKey is the public key of the private key in block.
-func privateKeyPublicKey(block *pem.Block) (crypto.PublicKey, error) {
-	switch block.Type {
-	case "PRIVATE KEY":
-		key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, err
-		}
-		signer, ok := key.(crypto.Signer)
-		if !ok {
-			return nil, errors.New("unsupported private key")
-		}
-		return signer.Public(), nil
-	case "RSA PRIVATE KEY":
-		key, err := x509.ParsePKCS1PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, err
-		}
-		return &key.PublicKey, nil
-	case "EC PRIVATE KEY":
-		key, err := x509.ParseECPrivateKey(block.Bytes)
-		if err != nil {
-			return nil, err
-		}
-		return &key.PublicKey, nil
-	}
-	return nil, fmt.Errorf("unsupported PEM block %q", block.Type)
 }
 
 func samePublicKey(first, second crypto.PublicKey) (bool, error) {
