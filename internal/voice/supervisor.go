@@ -1298,9 +1298,15 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 		same := ex != nil && ex.answer == nil && ex.sameCall(t, m)
 		switch {
 		case cmd == transcript.GoAhead:
-			if ex != nil && ex.answer == nil && !ex.answering && !ex.drives {
+			if ex != nil && ex.answer == nil && !ex.answering && (!ex.drives || s.invitableLocked()) {
 				// The wake that this invitation's own interim opened, or the
-				// follow-up window of the last call.
+				// follow-up window of the last call. A voice that drives its
+				// turn hears the room itself, and may already have delegated
+				// the call's first words ("Whisper," before "go ahead."): its
+				// exchange, and the Concierge's call with it, ends whenever
+				// an answer or a hand waits, so the invitation speaks that
+				// (dispatch://INFRA-6916). With nothing waiting, the words
+				// are the vendor's to hear ("go ahead and ask ABC-12's agent").
 				s.endLocked(ex, true, "Wispr, go ahead")
 			}
 			s.goAheadLocked(transcript.IssueKeys(m.Rest), t.At)
@@ -2763,10 +2769,7 @@ func (s *Supervisor) followUpLocked(ex *exchange) {
 // while the light reads red: the one whose key the invitation names, else
 // the oldest (R11).
 func (s *Supervisor) goAheadLocked(keys []string, at time.Time) {
-	s.dropEndedLocked()
-	s.dropExpiredLocked(time.Now())
-	s.dropWithdrawnLocked() // asked now, right before an invitation is accepted
-	if !s.cfg.Red() || s.ex != nil || len(s.pending) == 0 {
+	if !s.invitableLocked() || s.ex != nil {
 		return
 	}
 	p := s.pending[0]
@@ -2780,6 +2783,17 @@ func (s *Supervisor) goAheadLocked(keys []string, at time.Time) {
 	s.commands++
 	p.takenAt = s.commands // the later word: a never mind said before no longer drops it
 	s.speakLocked(p, at)
+}
+
+// invitableLocked reports whether "Wispr, go ahead" has something to speak
+// now: the light reads red, and a held answer or a raised hand waits. It first
+// drops what no invitation may speak any more: the answers of a meeting that
+// ended, and the answers and hands that expired or were withdrawn.
+func (s *Supervisor) invitableLocked() bool {
+	s.dropEndedLocked()
+	s.dropExpiredLocked(time.Now())
+	s.dropWithdrawnLocked() // asked now, right before an invitation is accepted
+	return s.cfg.Red() && len(s.pending) > 0
 }
 
 // speakLocked speaks a held answer, a raised hand or a line in an exchange of

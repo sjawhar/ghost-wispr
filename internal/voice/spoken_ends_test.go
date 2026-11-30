@@ -157,8 +157,17 @@ var spokenEnds = map[string]afterSpeech{
 			t.Fatalf("control: the holder's answer said %q", got)
 		}
 	}, afterReport: "a holder's answer takes the floor only while the voice is silent (offerAnswers)"},
+	"Wispr, go ahead": {end: func(t *testing.T, r *rig, c *fakeConcierge, _ *fakeSession) {
+		// An answer that waits for the invitation (it says no asked time):
+		// the go-ahead ends the exchange and speaks it (dispatch://INFRA-6916).
+		c.answers <- PendingAnswer{TaskID: "holder", SessionID: "sess-1", IssueKey: "ABC-12", Text: "It ships tomorrow."}
+		r.waitEvent(EventAnswerReady + ":sess-1")
+		r.heard("Wispr, go ahead.", true, true)
+		if got := waitSaid(t, r.waitSession()); got != "It ships tomorrow." {
+			t.Fatalf("control: the held answer said %q", got)
+		}
+	}},
 
-	"Wispr, go ahead":          {cannot: "it ends only an exchange whose voice does not drive its turn"},
 	"its membership ended":     {cannot: "it ends only an exchange speaking a hand's held answer (handEndedLocked)"},
 	"a new call":               {cannot: "a call in a driving voice's own exchange continues that exchange; it ends one that answers or speaks a held answer"},
 	"the wake was misheard":    {cannot: "it ends only an exchange whose voice does not drive its turn"},

@@ -628,7 +628,10 @@ A quoted word or passage is no take-back, in any quotation marks (`"…"`, `“�
 "Thanks, Wispr" ends the exchange. When the record cannot answer, the Concierge asks the agent that holds the issue. When
 its answer lands, Wispr plays a rising three-note sound twice after a second in which nobody speaks, the
 blink(1)'s LED 2 flashes green while the unit records (see "Recording light"), and Wispr speaks
-the answer on "Wispr, go ahead" ("Wispr, go ahead, ABC-12" picks one of several). It speaks by
+the answer on "Wispr, go ahead" ("Wispr, go ahead, ABC-12" picks one of several). With voice B or
+C, the go-ahead also ends the exchange it is said in while an answer or a raised hand waits, the
+one its own "Wispr" opened included, so that exchange's model never takes "go ahead" for a
+question; with nothing waiting, the words are that model's to hear. It speaks by
 itself only when nobody has spoken since the question and the light still reads red. "Wispr, never
 mind" cancels the newest question to an agent that has not answered yet; with no such question, it
 drops the meeting's newest answer still waiting, which then never sounds or speaks, and LED 2 stops
