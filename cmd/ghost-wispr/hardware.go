@@ -130,6 +130,7 @@ With no subcommand, ghost-wispr runs the recorder. Subcommands:
   link-versions      print the call link versions this build accepts, as a JSON array
   google-id-token    print a Google ID token for --audience AUDIENCE, signed in by google_credentials_file or --credentials FILE
   pi-secrets         read named deployment secrets and a newer device certificate from Secret Manager
+  pi-secrets check-key [--public-key] PATH   exit 0 when the Pi can use the private key at PATH as its identity, else print why and exit 1; --public-key prints its public key
   seed-paused-state  save capture as paused in the recorder's database, and print the database's path
   tts-first-audio    time each sentence on stdin to its first text-to-speech audio (--model, --voice, --clip)
   issue-holder KEY   print the Concierge's issue_holder answer for Dispatch issue KEY

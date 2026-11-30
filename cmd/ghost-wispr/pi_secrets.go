@@ -26,6 +26,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/googleauth"
+	"github.com/sjawhar/ghost-wispr/internal/pikey"
 )
 
 const piSecretsCommand = "pi-secrets"
@@ -132,10 +133,15 @@ func runPiSecretsCommand(ctx context.Context, args []string, stdout io.Writer, c
 // values. It returns a process exit status so main can keep all diagnostics on
 // stdout, which update.sh captures without exposing a secret in its arguments:
 // 2 for an argument error, 1 when a key's read or check fails, and 0 otherwise.
-// A certificate problem never changes it.
+// A certificate problem never changes it. pi-secrets check-key is the Pi's
+// key check, pikey.RunCheckKey, which provision.sh runs before it keeps a key or
+// installs a certificate for it; it reads no secret.
 func runPiSecrets(ctx context.Context, args []string, stdout io.Writer, defaultCredentials func() (string, error), newReader func(context.Context, string) (secretReader, error), signIn signInCheck) int {
 	if len(args) == 0 || args[0] != piSecretsCommand {
 		return piSecretsUsage(stdout, "expected %s", piSecretsCommand)
+	}
+	if len(args) > 1 && args[1] == "check-key" {
+		return pikey.RunCheckKey(args[2:], stdout)
 	}
 
 	clientCertificatesOffForPiSecrets()
@@ -460,7 +466,7 @@ func stageCertificate(ctx context.Context, stdout io.Writer, reader secretReader
 		certificateKept(stdout, 0, "installed certificate cannot be read")
 		return
 	}
-	publicKey, err := readPublicKey(request.keyFile)
+	publicKey, err := pikey.ReadPublicKey(request.keyFile)
 	if err != nil {
 		certificateKept(stdout, 0, "private key cannot be read")
 		return
@@ -652,61 +658,6 @@ func readInstalledCertificate(path string) (*x509.Certificate, error) {
 		return nil, errors.New("not exactly one certificate")
 	}
 	return x509.ParseCertificate(block.Bytes)
-}
-
-// readPublicKey reads the public key of the private key in the PEM file at
-// path: one PKCS #8, PKCS #1 or SEC 1 key block, after any EC PARAMETERS
-// blocks, which openssl ecparam writes before a key unless told -noout. These
-// are the files tls.LoadX509KeyPair, and so the sign-in, reads.
-func readPublicKey(path string) (crypto.PublicKey, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	rest := data
-	for {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			return nil, errors.New("no private key")
-		}
-		if block.Type == "EC PARAMETERS" {
-			continue
-		}
-		if len(bytes.TrimSpace(rest)) != 0 {
-			return nil, errors.New("more than one private key")
-		}
-		return privateKeyPublicKey(block)
-	}
-}
-
-// privateKeyPublicKey is the public key of the private key in block.
-func privateKeyPublicKey(block *pem.Block) (crypto.PublicKey, error) {
-	switch block.Type {
-	case "PRIVATE KEY":
-		key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, err
-		}
-		signer, ok := key.(crypto.Signer)
-		if !ok {
-			return nil, errors.New("unsupported private key")
-		}
-		return signer.Public(), nil
-	case "RSA PRIVATE KEY":
-		key, err := x509.ParsePKCS1PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, err
-		}
-		return &key.PublicKey, nil
-	case "EC PRIVATE KEY":
-		key, err := x509.ParseECPrivateKey(block.Bytes)
-		if err != nil {
-			return nil, err
-		}
-		return &key.PublicKey, nil
-	}
-	return nil, fmt.Errorf("unsupported PEM block %q", block.Type)
 }
 
 func samePublicKey(first, second crypto.PublicKey) (bool, error) {
