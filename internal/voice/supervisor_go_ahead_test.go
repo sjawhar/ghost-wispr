@@ -262,6 +262,70 @@ func TestAGoAheadThatAsksWithNothingWaitingReachesTheConcierge(t *testing.T) {
 	})
 }
 
+// TestABareGoAheadInterimStartsNothing fails if, with nothing waiting, an
+// interim "Wispr, go ahead" that asks nothing yet reads the record ahead for
+// "go ahead" or, once TurnWait passes before its final, hands "go ahead" to
+// the Concierge, which the bare final then cannot stop (Sol's review of
+// #217). The control is the request it may become, which the Concierge gets.
+func TestABareGoAheadInterimStartsNothing(t *testing.T) {
+	c := newFakeConcierge()
+	r := newRig(t, c)
+	r.heard("Wispr,", false, false)
+	r.waitSession()
+	r.heard("Wispr, go ahead", false, false)
+	time.Sleep(2 * r.s.cfg.TurnWait) // past TurnWait, before the final
+	for _, h := range c.heardCalls() {
+		if strings.Contains(strings.ToLower(h.words), "go ahead") {
+			t.Fatalf("the record was read ahead for %q", h.words)
+		}
+	}
+	select {
+	case turn := <-c.asked:
+		t.Fatalf("the Concierge was asked %q before the call's final", turn)
+	default:
+	}
+	r.heard("Wispr, go ahead and summarize ABC-12?", true, true)
+	if got := r.waitTurn(); !strings.Contains(got, "summarize ABC-12") {
+		t.Fatalf("control: the Concierge got %q, want the request", got)
+	}
+}
+
+// TestAGoAheadWithPolitenessOrKeysIsNoRequest fails if, with nothing
+// waiting, "Wispr, go ahead, please.", "Wispr, go ahead, ABC-12, please." or
+// "Wispr, go ahead, ABC-12 and XYZ-34." opens an exchange or asks the
+// Concierge: none asks for anything past the invitation (Sol's review of
+// #217). A request with a number that names no project ("summarize 217") is
+// one, and reaches the Concierge.
+func TestAGoAheadWithPolitenessOrKeysIsNoRequest(t *testing.T) {
+	projects := func(cfg *SupervisorConfig, _ *rig) {
+		cfg.ProjectKeys = func() []string { return []string{"ABC", "XYZ"} }
+	}
+	for _, said := range []string{"Wispr, go ahead, please.", "Wispr, go ahead, ABC-12, please.", "Wispr, go ahead, ABC-12 and XYZ-34."} {
+		t.Run(said, func(t *testing.T) {
+			c := newFakeConcierge()
+			r := newRigWith(t, c, projects)
+			r.heard(said, true, true)
+			never(t, "an invitation with nothing waiting opened an exchange", 400*time.Millisecond, func() bool { return len(r.voice.opened) > 0 })
+			select {
+			case turn := <-c.asked:
+				t.Fatalf("the Concierge was asked %q", turn)
+			default:
+			}
+		})
+	}
+	for _, said := range []string{"Wispr, go ahead, summarize 217?", "Wispr, go on, explain 42?"} {
+		t.Run(said, func(t *testing.T) {
+			c := newFakeConcierge("Done.")
+			r := newRigWith(t, c, projects)
+			r.heard(said, true, true)
+			r.waitSession()
+			if got := r.waitTurn(); !strings.Contains(got, "2") {
+				t.Fatalf("the Concierge got %q, want the request", got)
+			}
+		})
+	}
+}
+
 // TestASplitGoAheadWithNothingWaitingKeepsTheRequest fails if "Whisper." and
 // then "Go ahead and summarize ABC-12?" in a result of its own, with nothing
 // waiting, ends the call instead of handing the request to the Concierge

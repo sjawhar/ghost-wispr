@@ -333,28 +333,41 @@ func CommandOf(rest string) Command {
 }
 
 // GoAheadAsks reports whether rest, words CommandOf reads as GoAhead, asks
-// for something past the command and the keys an invitation names: "go
-// ahead and summarize ABC-12?", not "go ahead" or "go ahead, ABC-12". With
-// nothing to invite, such words are a request (dispatch://INFRA-6916).
-func GoAheadAsks(rest string) bool {
+// for something past the command, the keys an invitation names, and words
+// that only join or soften them: "go ahead and summarize ABC-12?", not "go
+// ahead", "go ahead, ABC-12", "go ahead, please" or "go ahead, ABC-12 and
+// XYZ-34". A key counts only when its project is one of projects, so
+// "summarize 217" is a request; with projects nil, any key form counts. With
+// nothing to invite, words that ask are a request (dispatch://INFRA-6916).
+func GoAheadAsks(rest string, projects []string) bool {
 	tokens := keyTokens(rest)
 	inKey := make([]bool, len(tokens))
 	for _, span := range keySpans(tokens, false) {
+		if project, _, _ := strings.Cut(span.key, "-"); projects != nil && !slices.Contains(projects, project) {
+			continue
+		}
 		for i := span.from; i < span.to; i++ {
 			inKey[i] = true
 		}
 	}
 	command := 0 // "go ahead", "go on": the two words CommandOf read
 	for i, t := range tokens {
-		switch {
-		case normalise(t.text) == "":
+		switch n := normalise(t.text); {
+		case n == "":
 		case command < 2:
 			command++
-		case !inKey[i]:
+		case !inKey[i] && !invitationFiller[n]:
 			return true
 		}
 	}
 	return false
+}
+
+// invitationFiller are words that join or soften an invitation's keys and ask
+// for nothing themselves: "go ahead, please", "ABC-12 and XYZ-34".
+var invitationFiller = map[string]bool{
+	"please": true, "thanks": true, "thank": true, "you": true, "now": true,
+	"and": true, "or": true, "then": true, "okay": true, "ok": true, "so": true,
 }
 
 // saysHand reports whether words hold "hand" or "hands": "who has a hand
