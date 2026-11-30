@@ -30,6 +30,12 @@ func TestWakePhrasePosition(t *testing.T) {
 		// The office run of 2026-11-21 heard the name as "Lispr".
 		{"Lispr, what's the status of INFRA ten twenty seven?", true, "Wispr", "what's the status of INFRA ten twenty seven?"},
 		{"Lispr, go ahead.", true, "Wispr", "go ahead."},
+		// A name set off by a mark as a sentence's second or third word,
+		// after words that are themselves set off by commas, before "go
+		// ahead": "Yeah. LINUX, Whisper. Go ahead." in the office on
+		// 2026-11-30 (dispatch://INFRA-6916).
+		{"Yeah. LINUX, Whisper. Go ahead.", true, "Wispr", "Go ahead."},
+		{"Right, LINUX, Whisper, go ahead.", true, "Wispr", "go ahead."},
 		// Not calls.
 		{"I will whisper it to you", false, "", ""},
 		{"Whisper it to me later.", false, "", ""},
@@ -39,6 +45,37 @@ func TestWakePhrasePosition(t *testing.T) {
 		// word it is talk about the word (Sol's review of #135 at 21bbef7).
 		{"Lispr is what the transcript printed.", false, "", ""},
 		{"Lispr what is the status?", false, "", ""},
+		// Not before a question, and not a name with no mark: the wake rule
+		// for a question is as before.
+		{"Yeah, LINUX, Whisper, what is happening?", false, "", ""},
+		{"I think Whisper is great.", false, "", ""},
+		{"Tell them Whisper go ahead.", false, "", ""},
+		{"We said go ahead, Wispr. Go ahead.", false, "", ""},
+		// Reported or quoted speech, and any command but "go ahead", after
+		// such a name (Sol's second review of #216).
+		{"We told Wispr, never mind.", false, "", ""},
+		{"Say “Wispr, stop.”", false, "", ""},
+		{"Tell Lispr, stop.", false, "", ""},
+		{"Tell Whisper, stop.", false, "", ""},
+		{"About Wispr, who has a hand up?", false, "", ""},
+		{"Yeah, Wispr, who has a hand up?", false, "", ""},
+		{"Okay so Wispr, stop.", false, "", ""},
+		{"He said, “LINUX, Whisper. Go ahead.”", false, "", ""},
+		{"“LINUX, Whisper. Go ahead.”", false, "", ""},
+		// Inside a quotation that opened in an earlier sentence, with any
+		// mark, or around a name of two words (Sol's third review of #216).
+		{"He said “Okay. LINUX, Whisper, go ahead.”", false, "", ""},
+		{"He said \"Okay. LINUX, Whisper, go ahead.\"", false, "", ""},
+		{"Il a dit « Okay. LINUX, Whisper, go ahead. »", false, "", ""},
+		{"Say, Ghost ‘Wispr, go ahead.’", false, "", ""},
+		// A mark after punctuation, a right single mark, a full-width mark
+		// (Sol's fourth review of #216).
+		{"('LINUX, Whisper, go ahead.') is what she said.", false, "", ""},
+		{"’LINUX, Whisper, go ahead.’ is what she said.", false, "", ""},
+		{"＂LINUX, Whisper, go ahead.＂ is what she said.", false, "", ""},
+		// An apostrophe inside a word quotes nothing.
+		{"Yeah. LINUX's, Whisper. Go ahead.", true, "Wispr", "Go ahead."},
+		{"Tell Whisper, go ahead.", false, "", ""},
 		// "Mister" and the like are a person's address, not the name.
 		{"Mister, what's the status of info 10/27?", false, "", ""},
 		{"Miss Murray, what's the status?", false, "", ""},

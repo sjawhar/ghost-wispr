@@ -149,10 +149,16 @@ func (s *Supervisor) handDoneLocked(p *pendingAnswer, outcome HandOutcome) {
 	s.spawn(func() { done(&hand, outcome) })
 }
 
-// dropExpiredLocked takes down the hands that expired by now.
+// dropExpiredLocked takes down the hands that expired by now, and drops the
+// held answers that waited AnswerWait unspoken: they stay in writing on their
+// session's page (R7), and the waiting light stops for them.
 func (s *Supervisor) dropExpiredLocked(now time.Time) {
 	s.pending = slices.DeleteFunc(s.pending, func(p *pendingAnswer) bool {
-		if p.hand == nil || now.Before(p.hand.Expires) {
+		switch {
+		case p.hand == nil && !p.expires.IsZero() && !now.Before(p.expires):
+			s.logf("voice: a held answer waited %v unspoken and was dropped (task %s)", s.cfg.AnswerWait, p.TaskID)
+			return true
+		case p.hand == nil || now.Before(p.hand.Expires):
 			return false
 		}
 		s.handDoneLocked(p, HandExpired)

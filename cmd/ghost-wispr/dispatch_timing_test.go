@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 )
@@ -48,6 +49,115 @@ func TestDispatchCallsAreTimedByRouteOnly(t *testing.T) {
 		if strings.Contains(got, room) {
 			t.Errorf("the log holds %q, the room's words:\n%s", room, got)
 		}
+	}
+}
+
+// TestACallWithNoAnswerSaysWhyItEnded fails if a Dispatch call that returned
+// no answer is logged without why it ended: the Concierge cancelled it (it took
+// the keyword result, or its exchange ended), its own bound passed (the
+// search's 5 s), or the call itself failed. On 2026-11-30 every full search
+// the office Pi made was logged "status=0 failed=true", which read as Dispatch
+// out of reach, though the Concierge had cancelled or bounded each one while
+// Dispatch's full search took 12 to 15 s that day (dispatch://INFRA-6601,
+// dispatch://INFRA-6916).
+func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
+	release := make(chan struct{})
+	held := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(held.Close)
+	t.Cleanup(func() { close(release) })
+	// Port 1 refuses: a closed test server's port can go to the next test
+	// server this process opens, which then answers.
+	const closedURL = "http://127.0.0.1:1"
+
+	for _, tc := range []struct {
+		name, url, want string
+		call            func() (context.Context, context.CancelFunc)
+	}{
+		{"the caller cancelled it", held.URL, "why=cancelled", func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(100*time.Millisecond, cancel)
+			return ctx, cancel
+		}},
+		{"the caller's bound passed", held.URL, "why=bound", func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 100*time.Millisecond)
+		}},
+		// Cancelled before its deadline, and called after it passed: the
+		// cancel is why (Sol's third review of #216).
+		{"the caller cancelled it before its bound", held.URL, "why=cancelled", func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			cancel()
+			time.Sleep(45 * time.Millisecond)
+			return ctx, cancel
+		}},
+		{"control: Dispatch could not be reached", closedURL, "why=error", func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 5*time.Second)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			client, err := dispatch.NewClient(tc.url, strings.Repeat("k", 8), newDispatchHTTP(slog.New(slog.NewTextHandler(&logs, nil))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := tc.call()
+			defer cancel()
+			if _, err := client.Search(ctx, "purple elephant budget", 5); err == nil {
+				t.Fatal("control: the search answered")
+			}
+			got := logs.String()
+			if !strings.Contains(got, `msg="dispatch call" route=search status=0`) || !strings.Contains(got, "failed=true "+tc.want) {
+				t.Errorf("the log lacks failed=true %s:\n%s", tc.want, got)
+			}
+			if strings.Contains(got, "purple") {
+				t.Errorf("the log holds the room's words:\n%s", got)
+			}
+		})
+	}
+	var logs bytes.Buffer
+	client, err := dispatch.NewClient(closedURL, strings.Repeat("k", 8), newDispatchHTTP(slog.New(slog.NewTextHandler(&logs, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = client.Issue(context.Background(), "ABC-12")
+	if strings.Contains(logs.String(), "ABC-12") {
+		t.Errorf("the log of a failed call holds the issue key, the room's words:\n%s", logs.String())
+	}
+}
+
+// TestAClientTimeoutIsLoggedAsItsBound fails if a call that the Dispatch
+// client's own Timeout ends is logged as anything but why=bound: Go's client
+// also ends such a call through Request.Cancel, which can return before the
+// request's context reports its deadline. Sol's review of #216 saw 17 of 400
+// such calls logged why=error. It makes 300 calls with a 4 ms Timeout.
+func TestAClientTimeoutIsLoggedAsItsBound(t *testing.T) {
+	held := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	t.Cleanup(held.Close)
+	var logs bytes.Buffer
+	httpClient := newDispatchHTTP(slog.New(slog.NewTextHandler(&logs, nil)))
+	httpClient.Timeout = 4 * time.Millisecond
+	client, err := dispatch.NewClient(held.URL, strings.Repeat("k", 8), httpClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 300 {
+		if _, err := client.Search(context.Background(), "purple elephant budget", 5); err == nil {
+			t.Fatal("control: the search answered")
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	bound := 0
+	for _, line := range lines {
+		if strings.Contains(line, "failed=true why=bound") {
+			bound++
+		}
+	}
+	if bound == 0 || bound != len(lines) {
+		t.Fatalf("%d of %d calls the client's Timeout ended logged why=bound:\n%s", bound, len(lines), strings.Join(lines[:min(len(lines), 5)], "\n"))
 	}
 }
 

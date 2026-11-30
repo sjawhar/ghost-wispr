@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Deepgram's limits on keyterms for one live request.
@@ -151,9 +152,22 @@ func New(phrases []string) *Detector {
 }
 
 // Find returns the first wake phrase that opens a sentence of text, after at
-// most one opener such as "hey".
+// most one opener such as "hey". A phrase set off as a name also counts as
+// the second or third word of a sentence when each word before it in the
+// sentence is set off by a comma, the result holds no quotation (Quoted), and
+// "go ahead" follows it
+// ("Yeah. LINUX, Whisper. Go ahead."): the wake rule takes the name in an
+// utterance's first three words (dispatch://INFRA-4592 R4), and words set off
+// that way are an address, not a report of what someone said to Wispr ("Tell
+// Whisper, stop.", Sol's second review of #216). Every other command, and
+// every question, needs the name at the sentence's start, as before
+// (dispatch://INFRA-6916).
 func (d *Detector) Find(text string) (Match, bool) {
 	tokens := strings.Fields(text)
+	// A quotation anywhere in the result may hold the name, however its
+	// marks fall across sentences and words: the wider scan takes none of it
+	// (Sol's third review of #216).
+	widen := !Quoted(text)
 	sentenceStart := true
 	for i := range tokens {
 		start := sentenceStart
@@ -168,9 +182,52 @@ func (d *Detector) Find(text string) (Match, bool) {
 		if m, ok := d.matchAt(tokens, at); ok {
 			return m, true
 		}
+		for at := i + 1; widen && at <= i+2 && at < len(tokens) && strings.HasSuffix(tokens[at-1], ","); at++ {
+			if m, ok := d.matchAt(tokens, at); ok && setOff(tokens, m) && CommandOf(m.Rest) == GoAhead {
+				return m, true
+			}
+		}
 	}
 	return Match{}, false
 }
+
+// setOff reports whether the name m matched ends with a mark that sets it
+// off from the words after it, as a name a person calls is: "Whisper." or
+// "Whisper,".
+func setOff(tokens []string, m Match) bool {
+	last := len(tokens) - len(strings.Fields(m.Rest)) - 1
+	return last >= 0 && strings.ContainsAny(tokens[last][len(tokens[last])-1:], ",.!?")
+}
+
+// Quoted reports whether text holds a quotation mark (QuoteMark) that quotes
+// (QuoteAt): words reported from someone, not said to Wispr. An apostrophe
+// inside a word ("what's", "don’t") quotes nothing.
+func Quoted(text string) bool {
+	for i, r := range text {
+		if QuoteMark(r) && QuoteAt(text, i, utf8.RuneLen(r)) {
+			return true
+		}
+	}
+	return false
+}
+
+// QuoteMark reports whether r is a quotation mark in Unicode's terms: the
+// Quotation_Mark property, or an initial or final punctuation mark (Pi,
+// Pf). That holds "“”‘’«»‹›„‚‟‛「」『』＂＇〝〞" and the rest.
+func QuoteMark(r rune) bool {
+	return unicode.In(r, unicode.Quotation_Mark, unicode.Pi, unicode.Pf)
+}
+
+// QuoteAt reports whether the mark at text[i:i+size] quotes, rather than
+// being an apostrophe inside a word ("that's", "don’t").
+func QuoteAt(text string, i, size int) bool {
+	prev, _ := utf8.DecodeLastRuneInString(text[:i])
+	next, _ := utf8.DecodeRuneInString(text[i+size:])
+	return !inWord(prev) || !inWord(next)
+}
+
+// inWord reports whether r is a letter or a digit.
+func inWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
 
 // matchAt matches a phrase starting at tokens[at].
 func (d *Detector) matchAt(tokens []string, at int) (Match, bool) {

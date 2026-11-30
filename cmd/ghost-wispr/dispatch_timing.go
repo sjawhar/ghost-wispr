@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -20,9 +22,10 @@ func newEnvoyHTTP(logger *slog.Logger) *http.Client {
 }
 
 // timedCalls logs each call's route, status and time to the answer's
-// headers, for the fast answer's 8 s bound (R6). It names the route only: a
-// path holds an issue key heard in the room or a session id, and a search's
-// query holds the room's words. A route named "" is not logged.
+// headers, for the fast answer's 8 s bound (R6), and, for a call that got no
+// answer, why it ended (callEnd). It names the route only: a path holds an
+// issue key heard in the room or a session id, and a search's query holds the
+// room's words. A route named "" is not logged.
 type timedCalls struct {
 	msg    string
 	route  func(path string) string
@@ -41,8 +44,34 @@ func (t timedCalls) RoundTrip(request *http.Request) (*http.Response, error) {
 	if response != nil {
 		status = response.StatusCode
 	}
-	t.logger.Info(t.msg, "route", route, "status", status, "ms", time.Since(start).Milliseconds(), "failed", err != nil)
+	attrs := []any{"route", route, "status", status, "ms", time.Since(start).Milliseconds(), "failed", err != nil}
+	if err != nil {
+		attrs = append(attrs, "why", callEnd(request.Context(), time.Now()))
+	}
+	t.logger.Info(t.msg, attrs...)
 	return response, err
+}
+
+// callEnd names why a call whose request context is ctx got no answer at
+// now: "cancelled" when its caller cancelled it (the Concierge took another
+// result, or its exchange ended); "bound" when its deadline passed, its
+// caller's or the client's timeout, whose own cancel can end the call before
+// the context reports its deadline (Sol's review of #216); else "error"
+// (Dispatch or Envoy refused the connection, or it broke). A cancel the
+// context already holds wins over a deadline that passed after it (Sol's
+// third review). It never holds the error's text, which names the URL, and
+// so a search's words.
+func callEnd(ctx context.Context, now time.Time) string {
+	switch err := ctx.Err(); {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "bound"
+	}
+	if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
+		return "bound"
+	}
+	return "error"
 }
 
 // envoyRoute names the listener's routes the Concierge waits on: a session's
