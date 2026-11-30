@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 )
@@ -48,6 +49,75 @@ func TestDispatchCallsAreTimedByRouteOnly(t *testing.T) {
 		if strings.Contains(got, room) {
 			t.Errorf("the log holds %q, the room's words:\n%s", room, got)
 		}
+	}
+}
+
+// TestACallWithNoAnswerSaysWhyItEnded fails if a Dispatch call that returned
+// no answer is logged without why it ended: the Concierge cancelled it (it took
+// the keyword result, or its exchange ended), its own bound passed (the
+// search's 5 s), or the call itself failed. On 2026-11-30 every full search
+// the office Pi made was logged "status=0 failed=true", which read as Dispatch
+// out of reach, though the Concierge had cancelled or bounded each one while
+// Dispatch's full search took 12 to 15 s that day (dispatch://INFRA-6601,
+// dispatch://INFRA-6916).
+func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
+	release := make(chan struct{})
+	held := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(held.Close)
+	t.Cleanup(func() { close(release) })
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closed.URL
+	closed.Close()
+
+	for _, tc := range []struct {
+		name, url, want string
+		call            func() (context.Context, context.CancelFunc)
+	}{
+		{"the caller cancelled it", held.URL, "why=cancelled", func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(100*time.Millisecond, cancel)
+			return ctx, cancel
+		}},
+		{"the caller's bound passed", held.URL, "why=bound", func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 100*time.Millisecond)
+		}},
+		{"control: Dispatch could not be reached", closedURL, "why=error", func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 5*time.Second)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			client, err := dispatch.NewClient(tc.url, strings.Repeat("k", 8), newDispatchHTTP(slog.New(slog.NewTextHandler(&logs, nil))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := tc.call()
+			defer cancel()
+			if _, err := client.Search(ctx, "purple elephant budget", 5); err == nil {
+				t.Fatal("control: the search answered")
+			}
+			got := logs.String()
+			if !strings.Contains(got, `msg="dispatch call" route=search status=0`) || !strings.Contains(got, "failed=true "+tc.want) {
+				t.Errorf("the log lacks failed=true %s:\n%s", tc.want, got)
+			}
+			if strings.Contains(got, "purple") {
+				t.Errorf("the log holds the room's words:\n%s", got)
+			}
+		})
+	}
+	var logs bytes.Buffer
+	client, err := dispatch.NewClient(closedURL, strings.Repeat("k", 8), newDispatchHTTP(slog.New(slog.NewTextHandler(&logs, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = client.Issue(context.Background(), "ABC-12")
+	if strings.Contains(logs.String(), "ABC-12") {
+		t.Errorf("the log of a failed call holds the issue key, the room's words:\n%s", logs.String())
 	}
 }
 
