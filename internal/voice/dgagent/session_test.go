@@ -2080,13 +2080,20 @@ func TestOneAnswerPerTurn(t *testing.T) {
 }
 
 // TestACancelledCallFreesItsTurn fails if, after Deepgram cancels a turn's
-// answer call (the person spoke on), the call it makes again for that turn
-// does not run.
+// answer call while the Concierge still runs it (the person spoke on), the
+// call it makes again for that turn does not run.
+//
+// The Concierge tells the two runs apart by their call, never by the order
+// they start in: the session starts each call's run on a goroutine of its
+// own, so the second call's run can start first, and a Concierge that held
+// whichever run came first held the second call's run and failed the test
+// on CI (dispatch://INFRA-3904).
 func TestACancelledCallFreesItsTurn(t *testing.T) {
 	s := startStandIn(t)
-	var runs atomic.Int32
-	runner := tools(func(ctx context.Context, _ voice.ToolCall) (json.RawMessage, error) {
-		if runs.Add(1) == 1 {
+	firstRuns := make(chan struct{})
+	runner := tools(func(ctx context.Context, c voice.ToolCall) (json.RawMessage, error) {
+		if c.ID == "fc_1" {
+			close(firstRuns)
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
@@ -2096,6 +2103,12 @@ func TestACancelledCallFreesItsTurn(t *testing.T) {
 	c.send(map[string]any{"type": "ConversationText", "role": "user", "content": "what about ABC-12"})
 	c.send(answerCall("fc_1", "what about"))
 	waitEvent(t, sess, voice.EventToolCall)
+	// The cancel comes while the first call's run is running.
+	select {
+	case <-firstRuns:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first call's run did not start within 3s")
+	}
 	c.send(map[string]any{"type": "FunctionCallCancelled", "functions": []any{map[string]any{"id": "fc_1", "name": voice.AnswerTool}}})
 	c.send(answerCall("fc_2", "what about ABC-12"))
 	if msg := c.expect(t, "InjectAgentMessage"); msg["message"] != "ABC-12 is in review." {
