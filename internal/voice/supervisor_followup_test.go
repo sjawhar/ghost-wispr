@@ -113,6 +113,83 @@ func TestSideTalkToADrivingVoiceGetsNoWords(t *testing.T) {
 	}
 }
 
+// TestACancelledCallDecidesNothingOfAFollowUp fails if a driving voice's
+// answer call that its vendor cancels on a follow-up turn whose final has not
+// come ends the exchange as side talk, or keeps running. Deepgram cancels a
+// call when the person speaks on (FunctionCallCancelled), so the turn is not
+// over: its words so far are no question yet, and the call the vendor makes
+// once the turn ends must get the answer. The call is cancelled before its
+// run starts, as Deepgram's cancel can reach dgagent before the run's
+// goroutine does, and while it waits for the turn's final.
+func TestACancelledCallDecidesNothingOfAFollowUp(t *testing.T) {
+	for _, whileWaiting := range []bool{false, true} {
+		name := "cancelled before its run starts"
+		if whileWaiting {
+			name = "cancelled while it waits for the final"
+		}
+		t.Run(name, func(t *testing.T) {
+			c := newFakeConcierge("It ships tomorrow.")
+			r := newDrivingRigWith(t, time.Minute, c)
+			r.s.cfg.FollowUpWait = time.Minute
+			r.heard("Wispr, what is happening?", true, true)
+			sess := r.waitSession()
+			speakAs(t, sess, "The issue is in review since this morning.")
+			r.waitSpeaking()
+			r.speaker.finish(audio.InputVoice) // the follow-up window opens
+			eventually(t, "the follow-up window opened", func() bool {
+				r.s.mu.Lock()
+				defer r.s.mu.Unlock()
+				return r.s.ex != nil && r.s.ex.followUpTimer != nil && len(r.s.ex.spoken) == 0
+			})
+			r.heard("And when will it", false, false) // the follow-up under way, no final yet
+			r.s.mu.Lock()
+			follow, final := r.s.ex.followUpTurn, r.s.ex.turnFinal
+			r.s.mu.Unlock()
+			if !follow || final {
+				t.Fatalf("control: the turn under way is followUpTurn=%v turnFinal=%v, want a follow-up with no final", follow, final)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if !whileWaiting {
+				cancel()
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := sess.x.Tools.Run(ctx, ToolCall{ID: "d1", Name: AnswerTool, Args: json.RawMessage(`{}`)})
+				done <- err
+			}()
+			if whileWaiting {
+				eventually(t, "the call waiting for the turn's final", func() bool {
+					r.s.mu.Lock()
+					defer r.s.mu.Unlock()
+					return r.s.ex.toolCalls > 0
+				})
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Error("the cancelled call returned no error, want its context's")
+				}
+			case <-time.After(testWait):
+				t.Fatal("the cancelled call kept running")
+			}
+			if _, _, closed := sess.state(); closed {
+				t.Fatal("the exchange ended on a call its vendor cancelled before the turn's final")
+			}
+			r.heard(followUp, true, true) // the turn's final: a question
+			out, err := sess.x.Tools.Run(t.Context(), ToolCall{ID: "d2", Name: AnswerTool, Args: json.RawMessage(`{}`)})
+			if err != nil {
+				t.Fatalf("the call after the turn's final: %v", err)
+			}
+			var res AnswerResult
+			if err := json.Unmarshal(out, &res); err != nil || res.Say != "It ships tomorrow." {
+				t.Fatalf("the call after the turn's final got %s (%v), want the Concierge's answer", out, err)
+			}
+		})
+	}
+}
+
 // didYouMean is the Concierge's question when a search has no one clear
 // match; the person's answer to it is no question.
 const didYouMean = "Did you mean ABC-12, Realtime voice, or ABC-13, Wake word?"

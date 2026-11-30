@@ -2324,8 +2324,11 @@ const followUpTurnWait = 1500 * time.Millisecond
 // followUpTurn reports whether the exchange's turn now is side talk in the
 // follow-up window, a turn with no wake phrase that Deepgram did not punctuate
 // as a question, and the turn as heard. It waits up to followUpTurnWait for the
-// turn's final result.
-func (t exchangeTools) followUpTurn(ctx context.Context) (side bool, turn string) {
+// turn's final result. Its error is ctx's when ctx ends before the final: the
+// vendor cancelled the call (Deepgram does when the person speaks on), and the
+// words so far decide nothing of a turn that is not over; or a stop or the
+// exchange's end cancelled it, which ends the exchange already.
+func (t exchangeTools) followUpTurn(ctx context.Context) (side bool, turn string, err error) {
 	s := t.s
 	deadline := time.Now().Add(followUpTurnWait)
 	for {
@@ -2335,11 +2338,15 @@ func (t exchangeTools) followUpTurn(ctx context.Context) (side bool, turn string
 			turn = t.ex.x.AskerTurn
 		}
 		s.mu.Unlock()
-		if !follow {
-			return false, turn
-		}
-		if final || time.Now().After(deadline) || ctx.Err() != nil {
-			return !isQuestion(turn), turn
+		switch {
+		case !follow:
+			return false, turn, nil
+		case final:
+			return !isQuestion(turn), turn, nil
+		case ctx.Err() != nil:
+			return false, turn, ctx.Err()
+		case time.Now().After(deadline):
+			return !isQuestion(turn), turn, nil
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -4328,7 +4335,10 @@ func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, er
 	if err := t.awaitSpokenJudged(ctx); err != nil {
 		return nil, err
 	}
-	side, turn := t.followUpTurn(ctx)
+	side, turn, err := t.followUpTurn(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if side {
 		// Side talk in the follow-up window: no voice answers it, and the
 		// window closes (R10). The vendor gets no words to say.
