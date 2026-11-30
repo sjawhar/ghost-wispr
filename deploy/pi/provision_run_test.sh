@@ -197,10 +197,17 @@ if [[ -n ${TEST_INSTALL_HANG:-} && $* == "-d -m 0755 -- $TEST_UNIT_DIR" ]]; then
 fi
 exec "$TEST_REAL_INSTALL" "$@"
 EOF
+# With TEST_OPENSSL_VERIFY_FAILURE, a request's signature check fails as OpenSSL 3.0's does: it
+# prints the failure and exits 0.
 cat >"$bin/openssl" <<'EOF'
 #!/usr/bin/env bash
 if [[ -n ${TEST_OPENSSL_HANG:-} && ${1:-} == req ]]; then
   exec hang openssl
+fi
+if [[ -n ${TEST_OPENSSL_VERIFY_FAILURE:-} && ${1:-} == req && " $* " == *' -verify '* ]]; then
+  cat >/dev/null
+  printf 'Certificate request self-signature verify failure\n' >&2
+  exit 0
 fi
 exec "$TEST_REAL_OPENSSL" "$@"
 EOF
@@ -3081,8 +3088,17 @@ rm -f -- "$TEST_MANAGER_ENV" "$TEST_MANAGER_ENV_PENDING"
 # A directory sync that fails after the rename leaves the whole key in place; the run fails and says
 # to run --key again, and that run, while no certificate is installed, syncs the key and its
 # directory and prints the request for that same key, never a new one (round 3). Once device.crt is
-# installed, --key refuses and keeps the key. A key.pem that does not read is refused too: nothing
-# made it a key, and the run changes nothing.
+# installed, --key refuses and keeps the key. The key it keeps must be one ghost-wispr can use, in
+# private modes (round 4): key.pem mode 0600 in a directory of mode 0700, one unencrypted PRIVATE KEY,
+# EC PRIVATE KEY or RSA PRIVATE KEY block with nothing after it, as pi-secrets' readPublicKey reads
+# it, a key that openssl pkey -check passes, and a request whose signature verifies, by the text
+# openssl prints (OpenSSL 3.0's req -verify exits 0 on a failure). Any other key.pem is refused, and
+# nothing changes. request_verifies FILE: the certificate request in FILE verifies, by that text.
+request_verifies() {
+  local said
+  said=$(openssl req -in "$1" -noout -verify 2>&1) || return 1
+  [[ $said == *'verify OK'* && $said != *'verify failure'* ]]
+}
 begin key
 new_pi
 rm -rf -- "$key_dir"
@@ -3098,7 +3114,7 @@ awk -v made="sync -- ${key_dir%/*}" -v key="$key" '$0 == made { synced = NR } $1
   || fail "the key has mode $(stat -c %a -- "$key") in a directory of mode $(stat -c %a -- "$key_dir"), not 600 in 700"
 sed -n '/^-----BEGIN CERTIFICATE REQUEST-----$/,/^-----END CERTIFICATE REQUEST-----$/p' "$work_dir/out" >"$work_dir/request.pem"
 [[ -s $work_dir/request.pem ]] || fail "provision.sh --key printed no certificate request: $(<"$work_dir/out")"
-openssl req -in "$work_dir/request.pem" -noout -verify >/dev/null 2>&1 || fail 'the certificate request does not verify'
+request_verifies "$work_dir/request.pem" || fail 'the certificate request does not verify'
 [[ $(openssl req -in "$work_dir/request.pem" -noout -subject -nameopt RFC2253) == 'subject=CN=ghost-wispr' ]] \
   || fail "the certificate request is for $(openssl req -in "$work_dir/request.pem" -noout -subject -nameopt RFC2253), not CN=ghost-wispr"
 [[ $(openssl req -in "$work_dir/request.pem" -noout -pubkey) == "$(openssl pkey -in "$key" -pubout)" ]] \
@@ -3131,7 +3147,7 @@ run_provision "$stage" --key
 what='--key again, after the directory sync failed'
 expect_ran "$what"
 sed -n '/^-----BEGIN CERTIFICATE REQUEST-----$/,/^-----END CERTIFICATE REQUEST-----$/p' "$work_dir/out" >"$work_dir/request.pem"
-openssl req -in "$work_dir/request.pem" -noout -verify >/dev/null 2>&1 || fail "$what: printed no request that verifies: $(<"$work_dir/out")"
+request_verifies "$work_dir/request.pem" || fail "$what: printed no request that verifies: $(<"$work_dir/out")"
 [[ $(openssl req -in "$work_dir/request.pem" -noout -subject -nameopt RFC2253) == 'subject=CN=ghost-wispr' ]] \
   || fail "$what: the request is for $(openssl req -in "$work_dir/request.pem" -noout -subject -nameopt RFC2253), not CN=ghost-wispr"
 [[ $(openssl req -in "$work_dir/request.pem" -noout -pubkey) == "$(openssl pkey -in "$key" -pubout)" ]] \
@@ -3142,13 +3158,95 @@ if ! grep -Fqx "sync -- $key" "$TEST_LOG.fs" || ! grep -Fqx "sync -- $key_dir" "
 fi
 grep -Fq 'run provision.sh --key again' "$work_dir/sync-failed.out" \
   || fail "--key whose directory sync fails after the rename did not say to run --key again: $(<"$work_dir/sync-failed.out")"
-# A key.pem that does not read, with no certificate installed: refused, and nothing changes.
+# A key.pem that does not read, with no certificate installed and private modes: refused, and nothing
+# changes.
 new_pi
 rm -f -- "$deploy/device.crt"
 : >"$key"
+chmod 600 "$key"
+chmod 700 "$key_dir"
 run_provision "$stage" --key
 expect_refused '--key with an empty key.pem' 'does not read as a private key'
 [[ ! -s $key && $(ls -A -- "$key_dir") == key.pem ]] || fail "--key with an empty key.pem changed $key_dir: $(ls -A -- "$key_dir")"
+# Round 4: keys that openssl makes a request for but that ghost-wispr cannot use, a request whose
+# signature check prints a failure but exits 0, and keys in modes that are not private, each with no
+# certificate installed. Each is refused, with no request, key.pem byte for byte and the two modes
+# as they were. The breaks are collected, so one run names each case a change lets through.
+keys=$work_dir/keys
+mkdir -p -- "$keys"
+if ! openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$keys/valid.pem" 2>/dev/null \
+  || ! openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$keys/other.pem" 2>/dev/null; then
+  fail 'openssl could not make the test keys'
+fi
+# A P-256 key whose stored public point is another key's: its SEC 1 DER ends with the 65-byte point.
+if ! openssl ec -in "$keys/valid.pem" -outform DER -out "$keys/valid.der" 2>/dev/null \
+  || ! openssl pkey -in "$keys/other.pem" -pubout -outform DER -out "$keys/other.pub.der"; then
+  fail 'openssl could not write the test keys as DER'
+fi
+printf '\004' >"$keys/04"
+if ! tail -c 65 "$keys/valid.der" | head -c 1 | cmp -s - "$keys/04" \
+  || ! tail -c 65 "$keys/other.pub.der" | head -c 1 | cmp -s - "$keys/04"; then
+  fail 'control: the DER of a test key does not end with an uncompressed public point'
+fi
+{ head -c "$(($(stat -c %s -- "$keys/valid.der") - 65))" "$keys/valid.der" && tail -c 65 "$keys/other.pub.der"; } \
+  >"$keys/mismatched.der"
+# pem_line BEGIN|END LABEL prints a PEM boundary line. It is built from its parts, so this file holds no
+# literal private-key boundary for the public leak check to stop on.
+pem_line() { printf -- '-----%s %s-----\n' "$1" "$2"; }
+{ pem_line BEGIN 'EC PRIVATE KEY' && base64 -w 64 "$keys/mismatched.der" && pem_line END 'EC PRIVATE KEY'; } \
+  >"$keys/mismatched.pem"
+if openssl pkey -in "$keys/mismatched.pem" -check -noout >/dev/null 2>&1 \
+  || ! openssl req -new -key "$keys/mismatched.pem" -subj /CN=ghost-wispr -out "$keys/mismatched.csr" 2>/dev/null; then
+  fail 'control: the key with another public point passes openssl pkey -check, or openssl makes it no request'
+fi
+! request_verifies "$keys/mismatched.csr" || fail 'control: the request of the key with another public point verifies'
+# The same valid key, encrypted with an empty password; and followed by part of a second key block.
+openssl pkcs8 -topk8 -in "$keys/valid.pem" -passout pass: -out "$keys/encrypted.pem" || fail 'openssl could not encrypt the test key'
+[[ $(head -n 1 "$keys/encrypted.pem") == "$(pem_line BEGIN 'ENCRYPTED PRIVATE KEY')" ]] || fail 'control: the encrypted test key is not ENCRYPTED PRIVATE KEY'
+{ cat -- "$keys/valid.pem" && pem_line BEGIN 'PRIVATE KEY' && printf '%s\n' 'partial second key'; } >"$keys/trailing.pem"
+reuse_broken=''
+# reuse_refused WHAT FILE KEY_MODE DIR_MODE TEXT: on a Pi with no certificate whose key.pem is FILE,
+# in mode KEY_MODE in a directory of mode DIR_MODE, --key is refused and says TEXT, prints no
+# request, and leaves key.pem and both modes as they were. With $verify_failure set, openssl's
+# request check fails as OpenSSL 3.0's does.
+reuse_refused() {
+  local what=$1 file=$2 key_mode=$3 dir_mode=$4 text=$5 want
+  new_pi
+  rm -f -- "$deploy/device.crt"
+  cp -- "$file" "$key"
+  chmod "$key_mode" "$key"
+  chmod "$dir_mode" "$key_dir"
+  want=$(sha "$key")
+  TEST_OPENSSL_VERIFY_FAILURE=${verify_failure:-} run_provision "$stage" --key
+  ((rc != 0)) || reuse_broken+="$what: exited 0, want a refusal"$'\n'
+  grep -Fq -- "$text" "$work_dir/out" || reuse_broken+="$what: did not say \"$text\": $(tr '\n' '|' <"$work_dir/out")"$'\n'
+  ! grep -q 'CERTIFICATE REQUEST' "$work_dir/out" || reuse_broken+="$what: printed a certificate request"$'\n'
+  [[ $(sha "$key") == "$want" && $(stat -c %a -- "$key") == "$key_mode" && $(stat -c %a -- "$key_dir") == "$dir_mode" ]] \
+    || reuse_broken+="$what: changed key.pem or a mode: $(stat -c '%a %n' -- "$key" "$key_dir" | tr '\n' ' ')"$'\n'
+}
+reuse_refused 'a key whose stored public point is another key'"'"'s' "$keys/mismatched.pem" 600 700 'does not read as a private key'
+reuse_refused 'a key encrypted with an empty password' "$keys/encrypted.pem" 600 700 'does not read as a private key'
+reuse_refused 'a key followed by part of a second key block' "$keys/trailing.pem" 600 700 'does not read as a private key'
+verify_failure=1 reuse_refused 'a key whose request check prints a failure and exits 0' "$keys/valid.pem" 600 700 \
+  'does not read as a private key'
+reuse_refused 'a key of mode 644' "$keys/valid.pem" 644 700 'mode 644'
+reuse_refused 'a key in a directory of mode 755' "$keys/valid.pem" 600 755 'mode 755'
+[[ -z $reuse_broken ]] || fail "--key kept a key.pem that ghost-wispr cannot use, or that is not private:
+$reuse_broken"
+# The control: the same valid key, mode 600 in 700, is kept, and its request verifies.
+new_pi
+rm -f -- "$deploy/device.crt"
+cp -- "$keys/valid.pem" "$key"
+chmod 600 "$key"
+chmod 700 "$key_dir"
+run_provision "$stage" --key
+what='--key with a valid key.pem, mode 600 in 700, and no certificate'
+expect_ran "$what"
+sed -n '/^-----BEGIN CERTIFICATE REQUEST-----$/,/^-----END CERTIFICATE REQUEST-----$/p' "$work_dir/out" >"$work_dir/request.pem"
+request_verifies "$work_dir/request.pem" || fail "$what: printed no request that verifies: $(<"$work_dir/out")"
+[[ $(openssl req -in "$work_dir/request.pem" -noout -pubkey) == "$(openssl pkey -in "$key" -pubout)" ]] \
+  || fail "$what: the request is not for key.pem"
+cmp -s -- "$keys/valid.pem" "$key" || fail "$what: changed key.pem"
 # A rename of the key that fails: no key, no temporary, no request, and a failed run.
 new_pi
 rm -f -- "$key"

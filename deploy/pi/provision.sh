@@ -671,6 +671,37 @@ make_staging_dir() {
   trap 'rm -rf -- "$staging_dir"' EXIT
 }
 
+# one_private_key_block FILE: FILE is a private key file as pi-secrets' readPublicKey
+# (cmd/ghost-wispr/pi_secrets.go) and the Pi's sign-in read it: past any text before it and any EC
+# PARAMETERS blocks, one PRIVATE KEY, EC PRIVATE KEY or RSA PRIVATE KEY block, with no headers (a
+# legacy encrypted key has them), and nothing but white space after it. It is stricter than
+# readPublicKey in one way: a block with no END line, which Go's pem.Decode skips for a later block,
+# fails it. An ENCRYPTED PRIVATE KEY block fails it, as readPublicKey refuses it.
+one_private_key_block() {
+  awk '
+    { sub(/\r$/, "") }
+    state == "after" { if ($0 !~ /^[[:space:]]*$/) bad = 1; next }
+    state == "in" {
+      if ($0 == "-----END " type "-----") {
+        if (type == "EC PARAMETERS") { state = ""; next }
+        if (headers || !body || (type != "PRIVATE KEY" && type != "EC PRIVATE KEY" && type != "RSA PRIVATE KEY")) bad = 1
+        state = "after"
+        next
+      }
+      if (index($0, ":")) headers = 1
+      else if ($0 ~ /^[A-Za-z0-9+\/=]+$/) body = 1
+      else if ($0 !~ /^[[:space:]]*$/) bad = 1
+      next
+    }
+    /^-----BEGIN [^-]+-----$/ { type = substr($0, 12, length($0) - 16); state = "in"; headers = 0; body = 0 }
+    END { exit !(state == "after" && !bad) }' "$1"
+}
+
+# refuse_kept_key WHY fails: the key.pem that --key would keep is no key ghost-wispr can use.
+refuse_kept_key() {
+  fail "$IDENTITY_KEY exists but does not read as a private key that ghost-wispr can use ($1), and no certificate is installed: nothing was changed. Remove it, and run provision.sh --key again"
+}
+
 # provision_key makes the Pi's P-256 key, mode 0600 in a directory of mode 0700, and prints its
 # certificate request for CN=ghost-wispr on standard output. The key never leaves the Pi. The key is
 # the Pi's only one, so it goes in place durably (GPT-6.1 Sol's review of #212, round 2): each
@@ -684,20 +715,38 @@ make_staging_dir() {
 # DEPLOY_DIR/device.crt), as after a run whose sync of the key's directory failed once the key was in
 # place (round 3), it syncs the key and its directory and prints the request for that same key: the
 # key was synced before its rename, so it is whole, and reusing it makes --key safe to run again
-# after any cut, with no second write in a directory whose sync just failed. A key.pem that does not
-# read as a private key is refused, and nothing changes. With a certificate installed it refuses, as
-# a new key needs a new certificate request in the infrastructure's bootstrap.
+# after any cut, with no second write in a directory whose sync just failed. It keeps only a key
+# that this script's own run would have left (round 4): key.pem of mode 0600 in a directory of mode
+# 0700, one key block as ghost-wispr reads it (one_private_key_block), whose private and public parts
+# match (openssl pkey -check), and whose request's signature verifies, by the text openssl prints:
+# OpenSSL 3.0's req -verify exits 0 when it prints a failure. Any other key.pem is refused, and
+# nothing changes; a mode is not set right, since a key that other users could read may have been
+# copied, and no chmod undoes that. With a certificate installed it refuses, as a new key needs a
+# new certificate request in the infrastructure's bootstrap.
 provision_key() {
   (($# == 0)) || fail 'usage: provision.sh --key'
   require_service_user
-  local dir parent tmp request made=()
+  local dir parent tmp request verified mode made=()
   dir=$(dirname -- "$IDENTITY_KEY")
   if [[ -e $IDENTITY_KEY || -L $IDENTITY_KEY ]]; then
     if [[ -e $DEPLOY_DIR/device.crt || -L $DEPLOY_DIR/device.crt || -L $IDENTITY_KEY || ! -f $IDENTITY_KEY ]]; then
       fail "$IDENTITY_KEY exists: the Pi has its key, and nothing was changed. A new key needs a new certificate request in the infrastructure's bootstrap"
     fi
+    mode=$(stat -c %a -- "$IDENTITY_KEY") || fail "cannot read the mode of $IDENTITY_KEY: nothing was changed"
+    [[ $mode == 600 ]] \
+      || fail "$IDENTITY_KEY has mode $mode, not 600: other users may have read it, so no certificate request is made for it, and nothing was changed. Remove it, and run provision.sh --key again, which makes a new key"
+    mode=$(stat -c %a -- "$dir") || fail "cannot read the mode of $dir: nothing was changed"
+    [[ $mode == 700 ]] \
+      || fail "$dir, which holds $IDENTITY_KEY, has mode $mode, not 700, so no certificate request is made for the key, and nothing was changed. Run chmod 700 $dir, and provision.sh --key again"
+    one_private_key_block "$IDENTITY_KEY" \
+      || refuse_kept_key 'it is not one unencrypted PRIVATE KEY, EC PRIVATE KEY or RSA PRIVATE KEY block with nothing after it'
+    openssl pkey -in "$IDENTITY_KEY" -passin pass: -check -noout >/dev/null 2>&1 \
+      || refuse_kept_key 'openssl pkey -check rejects it, as for a public part that is not its private part'"'"'s'
     request=$(openssl req -new -key "$IDENTITY_KEY" -passin pass: -subj /CN=ghost-wispr) \
-      || fail "$IDENTITY_KEY exists but does not read as a private key, and no certificate is installed: nothing was changed. Remove it, and run provision.sh --key again"
+      || refuse_kept_key 'openssl makes no certificate request with it'
+    verified=$(openssl req -noout -verify <<<"$request" 2>&1) || verified=''
+    [[ $verified == *'verify OK'* && $verified != *'verify failure'* ]] \
+      || refuse_kept_key 'the signature of the certificate request made with it does not verify'
     { sync -- "$IDENTITY_KEY" && sync -- "$dir"; } \
       || fail "could not sync $IDENTITY_KEY and $dir, so its certificate request is not printed: run provision.sh --key again"
     printf '%s\n' "$request"

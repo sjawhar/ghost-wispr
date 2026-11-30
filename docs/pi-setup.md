@@ -253,9 +253,17 @@ restarts the recorder, and a restart ends a conversation that is being recorded.
    (`/opt/ghost-wispr/device.crt`, step 4), `--key` keeps the key it finds, syncs it and its
    directory, and prints the request for that same key; it never makes a second key. The key was
    synced before its rename, so it is whole. Once `device.crt` is installed, `--key` refuses while
-   the key exists, since a new key needs a new request in the infrastructure's bootstrap. A
-   `key.pem` that does not read as a key is refused too, and nothing changes: remove it, and run
-   `--key` again.
+   the key exists, since a new key needs a new request in the infrastructure's bootstrap. It keeps
+   only a key that its own run would have left, and changes nothing otherwise:
+   - `key.pem` of mode 0600 in a directory of mode 0700. A key that other users could read may have
+     been copied: remove it, and run `--key` again for a new key. For the directory, run `chmod 700`
+     on it, and `--key` again;
+   - one unencrypted `PRIVATE KEY`, `EC PRIVATE KEY` or `RSA PRIVATE KEY` block with nothing after
+     it, as `pi-secrets` and the sign-in read the key;
+   - a key that `openssl pkey -check` passes, whose certificate request's signature verifies.
+
+   Any other `key.pem` is refused with `does not read as a private key that ghost-wispr can use`:
+   remove it, and run `--key` again.
 3. Open a pull request in agent-infra that adds the request to `ghostWisprCSRs` in
    `bootstrap/ghostwispridentity.go`, as the value of its `ghost-wispr` entry: only that entry's
    certificate goes to `ghost-wispr-device-certificate`. When the pull request merges, the
