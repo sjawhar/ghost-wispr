@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
 
 // newDispatchHTTP is the Concierge's HTTP client for Dispatch: the dispatch
@@ -16,9 +18,10 @@ func newDispatchHTTP(logger *slog.Logger) *http.Client {
 }
 
 // newEnvoyHTTP is the Envoy listener's HTTP client: the envoy package's 10 s
-// bound, with the Concierge's registry reads and sends timed (timedCalls).
+// bound and its hub transport (envoy.NewHubTransport), with the Concierge's
+// registry reads and sends timed (timedCalls).
 func newEnvoyHTTP(logger *slog.Logger) *http.Client {
-	return &http.Client{Timeout: 10 * time.Second, Transport: timedCalls{msg: "envoy call", route: envoyRoute, next: http.DefaultTransport, logger: logger}}
+	return &http.Client{Timeout: 10 * time.Second, Transport: timedCalls{msg: "envoy call", route: envoyRoute, next: envoy.NewHubTransport(), logger: logger}}
 }
 
 // timedCalls logs each call's route, status and time to the answer's

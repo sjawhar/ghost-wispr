@@ -40,6 +40,25 @@ const DeliverSubjectPrefix = "notifications.envoy.deliver."
 // every 90 seconds.
 const HeartbeatEvery = 60 * time.Second
 
+// HubIdleConnTimeout is how long a connection to the listener may wait idle
+// to be reused: under the listener's own idle limit, about 60 s (a probe on
+// 2026-11-30: kept after 59 s idle, closed after 61 s), which is also
+// HeartbeatEvery. Go's default keeps one 90 s, so a heartbeat reused a
+// connection the listener was closing, and its POST failed with EOF, about
+// 1 in 40 (dispatch://INFRA-6965).
+const HubIdleConnTimeout = 30 * time.Second
+
+// NewHubTransport is the HTTP transport for the listener: Go's default, with
+// HubIdleConnTimeout.
+func NewHubTransport() *http.Transport { return hubTransport(HubIdleConnTimeout) }
+
+// hubTransport is Go's default transport, keeping an idle connection for idle.
+func hubTransport(idle time.Duration) *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.IdleConnTimeout = idle
+	return t
+}
+
 // progressEvery is how often a frame the host still holds is answered
 // progress, which restarts the listener's 60 s ack wait (the relay's
 // "progress" reply, legion packages/envoy/cmd/listener/session_relay.go).
@@ -103,14 +122,15 @@ type Listener struct {
 }
 
 // NewListener returns a client of the listener at baseURL, such as
-// http://listener.example:9020. httpClient nil uses one with a 10 s timeout.
+// http://listener.example:9020. httpClient nil uses one with a 10 s timeout
+// and the hub transport (NewHubTransport).
 func NewListener(baseURL string, httpClient *http.Client) (*Listener, error) {
 	base, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || base.Scheme == "" || base.Host == "" {
 		return nil, fmt.Errorf("envoy: the listener URL %q names no scheme and host", baseURL)
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
+		httpClient = &http.Client{Timeout: 10 * time.Second, Transport: NewHubTransport()}
 	}
 	return &Listener{base: base, http: httpClient}, nil
 }
