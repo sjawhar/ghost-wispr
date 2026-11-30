@@ -220,7 +220,7 @@ A person provisions the Pi in these steps. Each step runs on the Pi as `ghost-wi
 unless it says where it runs. Provision outside meetings: step 5 starts the nightly update, which
 restarts the recorder, and a restart ends a conversation that is being recorded.
 
-1. On the Pi, download the latest release's deploy set and check it:
+1. On the Pi, download the latest release's deploy set and its binary, and check them:
 
    <!-- runbook_blocks_test.sh: download-latest -->
    ```bash
@@ -228,14 +228,23 @@ restarts the recorder, and a restart ends a conversation that is being recorded.
    u=https://github.com/sjawhar/ghost-wispr/releases/latest/download &&
    curl -fsSLO "$u/ghost-wispr-pi-deploy.tar.gz" &&
    curl -fsSLO "$u/ghost-wispr-pi-deploy.tar.gz.sha256" &&
-   sha256sum -c ghost-wispr-pi-deploy.tar.gz.sha256 &&
+   curl -fsSLO "$u/ghost-wispr-linux-arm64" &&
+   curl -fsSLO "$u/ghost-wispr-linux-arm64.sha256" &&
+   sha256sum -c ghost-wispr-pi-deploy.tar.gz.sha256 ghost-wispr-linux-arm64.sha256 &&
+   chmod 0700 ghost-wispr-linux-arm64 &&
    tar -xzf ghost-wispr-pi-deploy.tar.gz &&
    cd ghost-wispr-pi-deploy
    ```
 
-   `sha256sum` must print `ghost-wispr-pi-deploy.tar.gz: OK`. The shell is then in the release
-   directory, where each later step on the Pi runs. The directory is in `/tmp`, which a reboot
-   empties: in a new SSH session, or after a reboot, run this block again.
+   `sha256sum` must print `ghost-wispr-pi-deploy.tar.gz: OK` and `ghost-wispr-linux-arm64: OK`. The
+   shell is then in the release directory, where each later step on the Pi runs. The binary stays
+   beside it, in the directory it was downloaded to, as the nightly update keeps a release's binary
+   beside its deploy set: the release directory holds what the tarball holds and nothing else.
+   `provision.sh --key` and `--certificate` run the binary's `pi-secrets check-key`, which reads the
+   key with the reader `pi-secrets` uses, once its SHA-256 is the `binary_sha256` of the release's
+   `manifest.json`; they refuse a missing binary, or another release's, and name this step. The
+   directory is in `/tmp`, which a reboot empties: in a new SSH session, or after a reboot, run this
+   block again.
 2. On the Pi, make its key:
 
    <!-- runbook_blocks_test.sh: provision-key -->
@@ -258,17 +267,20 @@ restarts the recorder, and a restart ends a conversation that is being recorded.
    - `key.pem` of mode 0600 in a directory of mode 0700. A key that other users could read may have
      been copied: remove it, and run `--key` again for a new key. For the directory, run `chmod 700`
      on it, and `--key` again;
-   - the one unencrypted `PRIVATE KEY`, `EC PRIVATE KEY` or `RSA PRIVATE KEY` block that `pi-secrets`
-     reads, in any layout its reader takes: text or `EC PARAMETERS` before it, spaces and tabs in its
-     base64, CRLF line ends, white space after it;
-   - of a kind the Pi reads and signs with: ECDSA on P-224, P-256, P-384 or P-521, Ed25519, or RSA of
-     2048 bits or more. The Pi signs with RSA from 1024 bits, but `--key` never makes RSA, and a weak
-     key has no place as the Pi's identity. Not secp256k1, a brainpool curve, Ed448, X25519 or
-     RSA-PSS;
-   - a key that `openssl pkey -check` passes, whose certificate request's signature verifies.
+   - a key the release binary's `ghost-wispr pi-secrets check-key` keeps: the one unencrypted
+     `PRIVATE KEY`, `EC PRIVATE KEY` or `RSA PRIVATE KEY` block that `pi-secrets` reads, in any layout
+     its reader takes (text or `EC PARAMETERS` before it, spaces and tabs in its base64, CRLF line
+     ends, white space after it), of a kind the Pi reads and signs with: ECDSA on P-224, P-256,
+     P-384 or P-521, Ed25519, or RSA of 2048 bits or more. The Pi signs with RSA from 1024 bits, but
+     `--key` never makes RSA, and a weak key has no place as the Pi's identity. Not secp256k1, a
+     brainpool curve, Ed448, X25519 or RSA-PSS;
+   - a key from which `openssl` makes a certificate request whose signature verifies. A key in a
+     layout `openssl`'s own PEM reader does not take, such as one with a header line, is refused
+     here.
 
-   Any other `key.pem` is refused with `does not read as a private key that ghost-wispr can use`:
-   remove it, and run `--key` again.
+   Any other `key.pem` is refused with `does not read as a private key that ghost-wispr can use`,
+   and why: remove it, and run `--key` again. `--key` makes a new key without the binary; it runs
+   the binary only to check a key it finds.
 3. Open a pull request in agent-infra that adds the request to `ghostWisprCSRs` in
    `bootstrap/ghostwispridentity.go`, as the value of its `ghost-wispr` entry: only that entry's
    certificate goes to `ghost-wispr-device-certificate`. When the pull request merges, the
@@ -293,8 +305,9 @@ restarts the recorder, and a restart ends a conversation that is being recorded.
    ```
 
    It installs `/opt/ghost-wispr/device.crt` only when the certificate's public key is the public
-   key of `key.pem`. It refuses while `device.crt` exists: the nightly update installs each renewed
-   certificate ("Renew the X.509 certificate").
+   key of `key.pem`, as the release binary's `pi-secrets check-key --public-key` reads it, and only
+   for a key that check keeps. It refuses while `device.crt` exists: the nightly update installs each
+   renewed certificate ("Renew the X.509 certificate").
 5. On the Pi, in the release directory, provision:
 
    <!-- runbook_blocks_test.sh: provision -->

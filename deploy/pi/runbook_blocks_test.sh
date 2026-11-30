@@ -96,8 +96,9 @@ tracked=$(git -C "$repo_root" ls-files) || fail "cannot list the files the check
 [[ -n $tracked ]] || fail "UNKNOWN: git ls-files listed no file in $repo_root, so the test cannot tell what the checkout holds"
 
 # Two published releases, as GitHub serves their assets: commit A, the older, and commit B, the
-# latest. $work_dir/assets/<tag> holds the files build-deploy-tarball.sh writes for each, and a fake
-# GPT-Live probe with its .sha256, as release.yml's probe build writes them.
+# latest. $work_dir/assets/<tag> holds the files build-deploy-tarball.sh writes for each, the binary
+# its manifest.json names with its .sha256, as release.yml's build writes them, and a fake GPT-Live
+# probe with its .sha256, as release.yml's probe build writes them.
 readonly commit_a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa commit_b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 readonly tag_a=v2026.11.25-aaaaaaa tag_b=v2026.11.26-bbbbbbb
 for release in "$commit_a $tag_a" "$commit_b $tag_b"; do
@@ -105,6 +106,9 @@ for release in "$commit_a $tag_a" "$commit_b $tag_b"; do
   mkdir -p "$work_dir/assets/$tag"
   bash "$repo_root/deploy/pi/build-deploy-tarball.sh" "$commit" "$work_dir/ghost-wispr-linux-arm64" "$work_dir/assets/$tag" \
     >"$work_dir/build.out" 2>&1 || fail "deploy/pi/build-deploy-tarball.sh failed: $(<"$work_dir/build.out")"
+  cp -- "$work_dir/ghost-wispr-linux-arm64" "$work_dir/assets/$tag/ghost-wispr-linux-arm64"
+  chmod 0644 "$work_dir/assets/$tag/ghost-wispr-linux-arm64"
+  (cd -- "$work_dir/assets/$tag" && sha256sum ghost-wispr-linux-arm64 >ghost-wispr-linux-arm64.sha256)
   printf '#!/bin/sh\necho fake probe of %s\n' "$commit" >"$work_dir/assets/$tag/gptlive-probe-linux-arm64"
   (cd -- "$work_dir/assets/$tag" && sha256sum gptlive-probe-linux-arm64 >gptlive-probe-linux-arm64.sha256)
 done
@@ -658,6 +662,28 @@ check_download() {
 }
 run_download "$work_dir/download-latest" download-latest
 check_download "$work_dir/download-latest" "$commit_b"
+# The latest release's download also fetches its binary, which provision.sh --key and --certificate
+# run, beside the release directory, checks it against its .sha256, and only then makes it
+# executable: provision.sh finds it there, and checks it against manifest.json too.
+release_parent=$(find "$work_dir/download-latest/tmp" -mindepth 2 -maxdepth 2 -name ghost-wispr-pi-deploy -type d -printf '%h\n')
+[[ -n $release_parent ]] || fail "UNKNOWN: found no release directory under $work_dir/download-latest/tmp"
+grep -Fxq 'ghost-wispr-linux-arm64: OK' "$work_dir/download-latest/out" \
+  || fail "the download-latest block did not check the binary: $(<"$work_dir/download-latest/out")"
+cmp -s -- "$release_parent/ghost-wispr-linux-arm64" "$work_dir/assets/latest/ghost-wispr-linux-arm64" \
+  || fail "the download-latest block did not download the latest release's binary beside the release directory"
+[[ $(stat -c %a -- "$release_parent/ghost-wispr-linux-arm64") == 700 ]] \
+  || fail "the download-latest block left the binary at mode $(stat -c %a -- "$release_parent/ghost-wispr-linux-arm64"), not 700"
+# A binary that does not match its .sha256: the block stops before it makes the binary executable or
+# unpacks the tarball.
+cp -R -- "$work_dir/assets" "$work_dir/binary-tampered-assets"
+printf 'x' >>"$work_dir/binary-tampered-assets/latest/ghost-wispr-linux-arm64"
+TEST_ASSETS_DIR="$work_dir/binary-tampered-assets" run_download "$work_dir/download-latest-binary-tampered" download-latest
+[[ $download_exit != 0 ]] \
+  || fail "the download-latest block succeeded with a binary that does not match its .sha256: $(<"$work_dir/download-latest-binary-tampered/out")"
+tampered_binary=$(find "$work_dir/download-latest-binary-tampered/tmp" -name ghost-wispr-linux-arm64 -print -quit)
+[[ -n $tampered_binary && ! -x $tampered_binary \
+  && -z $(find "$work_dir/download-latest-binary-tampered/tmp" -name ghost-wispr-pi-deploy -print -quit) ]] \
+  || fail "the download-latest block made a binary that does not match its .sha256 executable, or unpacked the tarball"
 run_download "$work_dir/download-commit-a" download-commit
 check_download "$work_dir/download-commit-a" "$commit_a"
 # Commit A's release is on page 2 of the release list, so the block read past page 1.
