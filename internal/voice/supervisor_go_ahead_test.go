@@ -302,19 +302,29 @@ func (r *rig) heardSaidAt(text string, at time.Time) {
 	r.s.OnTranscript(&tr)
 }
 
-// TestAQuotedSplitGoAheadIsNoInvitation fails if "“Go ahead.” is what she
-// said.", in a result of its own after "Whisper.", speaks the held answer:
-// quoted words are a report, not a call (Sol's third review of #216).
+// TestAQuotedSplitGoAheadIsNoInvitation fails if a quoted "Go ahead." in a
+// result of its own after "Whisper." speaks the held answer, whatever the
+// mark: quoted words are a report, not a call (Sol's third and fourth reviews
+// of #216).
 func TestAQuotedSplitGoAheadIsNoInvitation(t *testing.T) {
-	c := newFakeConcierge()
-	r := newRig(t, c)
-	holdAgentAnswer(t, r, c)
-	r.heardBy("Whisper.", true, 0)
-	r.waitSession()
-	r.heardBy("“Go ahead.” is what she said.", true, 0)
-	never(t, "a quoted go-ahead spoke the held answer", 400*time.Millisecond, func() bool { return len(r.voice.opened) > 0 })
-	if pendingCount(r) != 1 {
-		t.Fatal("the held answer no longer waits")
+	for _, said := range []string{
+		"“Go ahead.” is what she said.",
+		"('Go ahead.') is what she said.",
+		"’Go ahead.’ is what she said.",
+		"＂Go ahead.＂ is what she said.",
+	} {
+		t.Run(said, func(t *testing.T) {
+			c := newFakeConcierge()
+			r := newRig(t, c)
+			holdAgentAnswer(t, r, c)
+			r.heardBy("Whisper.", true, 0)
+			r.waitSession()
+			r.heardBy(said, true, 0)
+			never(t, "a quoted go-ahead spoke the held answer", 400*time.Millisecond, func() bool { return len(r.voice.opened) > 0 })
+			if pendingCount(r) != 1 {
+				t.Fatal("the held answer no longer waits")
+			}
+		})
 	}
 }
 

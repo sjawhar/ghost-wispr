@@ -68,6 +68,13 @@ func TestWakePhrasePosition(t *testing.T) {
 		{"He said \"Okay. LINUX, Whisper, go ahead.\"", false, "", ""},
 		{"Il a dit « Okay. LINUX, Whisper, go ahead. »", false, "", ""},
 		{"Say, Ghost ‘Wispr, go ahead.’", false, "", ""},
+		// A mark after punctuation, a right single mark, a full-width mark
+		// (Sol's fourth review of #216).
+		{"('LINUX, Whisper, go ahead.') is what she said.", false, "", ""},
+		{"’LINUX, Whisper, go ahead.’ is what she said.", false, "", ""},
+		{"＂LINUX, Whisper, go ahead.＂ is what she said.", false, "", ""},
+		// An apostrophe inside a word quotes nothing.
+		{"Yeah. LINUX's, Whisper. Go ahead.", true, "Wispr", "Go ahead."},
 		{"Tell Whisper, go ahead.", false, "", ""},
 		// "Mister" and the like are a person's address, not the name.
 		{"Mister, what's the status of info 10/27?", false, "", ""},

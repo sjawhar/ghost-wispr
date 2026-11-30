@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Deepgram's limits on keyterms for one live request.
@@ -198,20 +199,35 @@ func setOff(tokens []string, m Match) bool {
 	return last >= 0 && strings.ContainsAny(tokens[last][len(tokens[last])-1:], ",.!?")
 }
 
-// Quoted reports whether text holds a quotation mark: words reported from
-// someone, not said to Wispr. An apostrophe inside a word ("what's") is no
-// mark; one that opens a word is.
+// Quoted reports whether text holds a quotation mark (QuoteMark) that quotes
+// (QuoteAt): words reported from someone, not said to Wispr. An apostrophe
+// inside a word ("what's", "don’t") quotes nothing.
 func Quoted(text string) bool {
-	if strings.ContainsAny(text, "\"“”„«»‹›「」『』‘") {
-		return true
-	}
-	for _, token := range strings.Fields(text) {
-		if strings.HasPrefix(token, "'") {
+	for i, r := range text {
+		if QuoteMark(r) && QuoteAt(text, i, utf8.RuneLen(r)) {
 			return true
 		}
 	}
 	return false
 }
+
+// QuoteMark reports whether r is a quotation mark in Unicode's terms: the
+// Quotation_Mark property, or an initial or final punctuation mark (Pi,
+// Pf). That holds "“”‘’«»‹›„‚‟‛「」『』＂＇〝〞" and the rest.
+func QuoteMark(r rune) bool {
+	return unicode.In(r, unicode.Quotation_Mark, unicode.Pi, unicode.Pf)
+}
+
+// QuoteAt reports whether the mark at text[i:i+size] quotes, rather than
+// being an apostrophe inside a word ("that's", "don’t").
+func QuoteAt(text string, i, size int) bool {
+	prev, _ := utf8.DecodeLastRuneInString(text[:i])
+	next, _ := utf8.DecodeRuneInString(text[i+size:])
+	return !inWord(prev) || !inWord(next)
+}
+
+// inWord reports whether r is a letter or a digit.
+func inWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
 
 // matchAt matches a phrase starting at tokens[at].
 func (d *Detector) matchAt(tokens []string, at int) (Match, bool) {

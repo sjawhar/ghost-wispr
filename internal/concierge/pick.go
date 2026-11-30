@@ -243,7 +243,7 @@ func afterTakeBack(reply string) string {
 			end, next = start+i, start+i+1
 		}
 		clause := reply[start:end]
-		if (end == len(reply) || reply[end] != '?') && !inSpans(quoted, start, end) && !quotes(clause) && takesBack(clause) {
+		if (end == len(reply) || reply[end] != '?') && !inSpans(quoted, start, end) && !transcript.Quoted(clause) && takesBack(clause) {
 			rest = reply[next:]
 		}
 		start = next
@@ -270,23 +270,8 @@ func TakeBack(finals string) (rest string, taken bool) {
 	return rest, rest != strings.TrimSpace(finals)
 }
 
-// quoteMark reports whether r is a quotation mark in Unicode's terms: the
-// Quotation_Mark property, or an initial or final punctuation mark (Pi,
-// Pf). That holds "“”‘’«»‹›„‚‟‛「」『』＂＇〝〞" and the rest.
-func quoteMark(r rune) bool {
-	return unicode.In(r, unicode.Quotation_Mark, unicode.Pi, unicode.Pf)
-}
-
 // inWord reports whether r is a letter or a digit.
 func inWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
-
-// quoteAt reports whether the mark at text[i:i+size] quotes, rather than
-// being an apostrophe inside a word ("that's", "don’t").
-func quoteAt(text string, i, size int) bool {
-	prev, _ := utf8.DecodeLastRuneInString(text[:i])
-	next, _ := utf8.DecodeRuneInString(text[i+size:])
-	return !inWord(prev) || !inWord(next)
-}
 
 // afterBreak reports whether text[:i] ends where a quotation opens rather
 // than closes: at text's start, after a space or a line (a final's end), or
@@ -311,7 +296,7 @@ type quoteKind struct {
 // any double quotation (“…”, „…“, “…" as speech-to-text mixes them), a single
 // mark any single one, a guillemet any guillemet quotation (« », and » « as
 // some languages write them); corner brackets pair only as opener and
-// closer. Any other quotation mark (quoteMark) is its own kind, which only
+// closer. Any other quotation mark (transcript.QuoteMark) is its own kind, which only
 // the same mark closes: an initial mark (Pi) opens, a final one (Pf)
 // closes, and one that is neither does both (Sol's thirteenth review of
 // #191: ⸂ and ⸅ are no pair).
@@ -331,7 +316,7 @@ var quoteKinds = map[rune]quoteKind{
 	'﹃': {"vertical white corner", true, false}, '﹄': {"vertical white corner", false, true},
 }
 
-// kindOf is the quotation kind of r, a quotation mark (quoteMark).
+// kindOf is the quotation kind of r, a quotation mark (transcript.QuoteMark).
 func kindOf(r rune) quoteKind {
 	if k, ok := quoteKinds[r]; ok {
 		return k
@@ -366,11 +351,11 @@ func quotedSpans(text string) [][2]int {
 	var spans [][2]int
 	var open []quoteOpener
 	for i, r := range text {
-		if !quoteMark(r) {
+		if !transcript.QuoteMark(r) {
 			continue
 		}
 		size := utf8.RuneLen(r)
-		if !quoteAt(text, i, size) {
+		if !transcript.QuoteAt(text, i, size) {
 			continue
 		}
 		k := kindOf(r)
@@ -412,19 +397,6 @@ func inSpans(spans [][2]int, start, end int) bool {
 	for _, span := range spans {
 		if start < span[1] && span[0] < end {
 			return true
-		}
-	}
-	return false
-}
-
-// quotes reports whether clause holds a quote mark (quoteMark) that is not
-// an apostrophe inside a word ("that's all").
-func quotes(clause string) bool {
-	for i, r := range clause {
-		if quoteMark(r) {
-			if quoteAt(clause, i, utf8.RuneLen(r)) {
-				return true
-			}
 		}
 	}
 	return false
