@@ -244,11 +244,18 @@ restarts the recorder, and a restart ends a conversation that is being recorded.
    ```
 
    It makes `~/.config/ghost-wispr-identity/key.pem`, mode 0600, and prints the key's certificate
-   request, with the subject `CN=ghost-wispr`. It refuses when the key exists. The key never leaves
-   the Pi. It writes the key under a temporary name beside `key.pem`, syncs it to the card, renames
-   it, and syncs the directory, and the directory's parent when it made the directory, before it
-   prints the request: a power cut leaves no `key.pem` or the whole key, never an empty one that
-   the next `--key` would refuse. A temporary that a run cut short left goes at the next `--key`.
+   request, with the subject `CN=ghost-wispr`. The key never leaves the Pi. It writes the key under a
+   temporary name beside `key.pem`, syncs it to the card, renames it, and syncs the directory, and
+   the directory's parent when it made the directory, before it prints the request: a power cut
+   leaves no `key.pem` or the whole key, never an empty one. A temporary that a run cut short left
+   goes at the next `--key`. When the sync of the directory fails after the rename, it says that the
+   key is in place and to run `--key` again. Run it again: while no certificate is installed
+   (`/opt/ghost-wispr/device.crt`, step 4), `--key` keeps the key it finds, syncs it and its
+   directory, and prints the request for that same key; it never makes a second key. The key was
+   synced before its rename, so it is whole. Once `device.crt` is installed, `--key` refuses while
+   the key exists, since a new key needs a new request in the infrastructure's bootstrap. A
+   `key.pem` that does not read as a key is refused too, and nothing changes: remove it, and run
+   `--key` again.
 3. Open a pull request in agent-infra that adds the request to `ghostWisprCSRs` in
    `bootstrap/ghostwispridentity.go`, as the value of its `ghost-wispr` entry: only that entry's
    certificate goes to `ghost-wispr-device-certificate`. When the pull request merges, the

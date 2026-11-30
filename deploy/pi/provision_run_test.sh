@@ -206,11 +206,15 @@ exec "$TEST_REAL_OPENSSL" "$@"
 EOF
 # sync, mv and rm log each call in $TEST_LOG.fs, in the order they ran, which testdata/durable-writes
 # reads for the order of pi-lib.sh's durable_rename and durable_remove (expect_durable). sync syncs
-# nothing: the test's files need not reach a disk. mv and rm are the real ones, but a rename onto
-# the path TEST_MV_FAIL names fails, and renames nothing.
+# nothing: the test's files need not reach a disk; a sync of the path TEST_SYNC_FAIL names fails. mv
+# and rm are the real ones, but a rename onto the path TEST_MV_FAIL names fails, and renames nothing.
 cat >"$bin/sync" <<'EOF'
 #!/usr/bin/env bash
 [[ -z ${TEST_LOG:-} ]] || printf 'sync %s\n' "$*" >>"$TEST_LOG.fs"
+if [[ -n ${TEST_SYNC_FAIL:-} && ${!#} == "$TEST_SYNC_FAIL" ]]; then
+  printf 'sync: error syncing %s: Input/output error (made to fail)\n' "$TEST_SYNC_FAIL" >&2
+  exit 1
+fi
 EOF
 cat >"$bin/mv" <<'EOF'
 #!/usr/bin/env bash
@@ -3068,13 +3072,17 @@ rm -f -- "$TEST_MANAGER_ENV" "$TEST_MANAGER_ENV_PENDING"
 # ---------------------------------------------------------------------------------------------------
 # key: provision.sh --key makes the Pi's P-256 key, mode 0600 in a directory of mode 0700, and
 # prints its certificate request for CN=ghost-wispr, for the infrastructure's bootstrap. The key
-# never leaves the Pi, so a second --key refuses and keeps it. The key goes in place durably: openssl
-# writes it under a temporary name beside it, which pi-lib.sh's durable_rename syncs, renames over
-# key.pem and then syncs the directory, after the directory it made is synced into its parent; so a
-# power cut leaves no key.pem or the whole key, never an empty key.pem that the next --key refuses
-# as the Pi's key (GPT-6.1 Sol's review of #212, round 2). A rename that fails leaves no key and
-# prints no request. A temporary an earlier run cut short left, empty or part written, never stops
-# the next --key, and goes: it may hold a key that no certificate was asked for.
+# never leaves the Pi. The key goes in place durably: openssl writes it under a temporary name
+# beside it, which pi-lib.sh's durable_rename syncs, renames over key.pem and then syncs the
+# directory, after the directory it made is synced into its parent; so a power cut leaves no key.pem
+# or the whole key, never an empty key.pem (GPT-6.1 Sol's review of #212, round 2). A rename that
+# fails leaves no key and prints no request. A temporary an earlier run cut short left, empty or part
+# written, never stops the next --key, and goes: it may hold a key that no certificate was asked for.
+# A directory sync that fails after the rename leaves the whole key in place; the run fails and says
+# to run --key again, and that run, while no certificate is installed, syncs the key and its
+# directory and prints the request for that same key, never a new one (round 3). Once device.crt is
+# installed, --key refuses and keeps the key. A key.pem that does not read is refused too: nothing
+# made it a key, and the run changes nothing.
 begin key
 new_pi
 rm -rf -- "$key_dir"
@@ -3098,9 +3106,49 @@ openssl req -in "$work_dir/request.pem" -noout -verify >/dev/null 2>&1 || fail '
 key_text=$(openssl pkey -in "$key" -noout -text)
 [[ $key_text == *'ASN1 OID: prime256v1'* ]] || fail "the key is no P-256 key: $key_text"
 before=$(sha "$key")
+# (b) An existing key with a certificate installed: refused, and the key is kept.
+[[ -f $deploy/device.crt ]] || fail 'control: the Pi has no device.crt for the refusal of a second --key'
 run_provision "$stage" --key
-expect_refused 'a second --key' "$key"
+expect_refused 'a second --key, with a certificate installed' "$key exists: the Pi has its key"
 [[ $(sha "$key") == "$before" ]] || fail 'a second --key changed the key'
+! grep -q 'CERTIFICATE REQUEST' "$work_dir/out" || fail "a second --key, with a certificate installed, printed a request: $(<"$work_dir/out")"
+# (a) The directory sync after the rename made to fail: the run fails with the key in place and says
+# to run --key again. The retry, with no certificate installed and the fault gone, prints the request
+# for that key, (c) leaves key.pem byte for byte as it was, and syncs the key and its directory.
+new_pi
+rm -f -- "$key" "$deploy/device.crt"
+TEST_SYNC_FAIL=$key_dir run_provision "$stage" --key
+cp -- "$work_dir/out" "$work_dir/sync-failed.out"
+what='--key whose directory sync fails after the rename'
+((rc != 0)) || fail "$what: exited 0: $(<"$work_dir/out")"
+if [[ ! -f $key ]] || ! openssl pkey -in "$key" -noout >/dev/null 2>&1; then
+  fail "$what: left no key that reads at $key"
+fi
+! grep -q 'CERTIFICATE REQUEST' "$work_dir/out" || fail "$what: printed a request: $(<"$work_dir/out")"
+before=$(sha "$key")
+rm -f -- "$TEST_LOG.fs"
+run_provision "$stage" --key
+what='--key again, after the directory sync failed'
+expect_ran "$what"
+sed -n '/^-----BEGIN CERTIFICATE REQUEST-----$/,/^-----END CERTIFICATE REQUEST-----$/p' "$work_dir/out" >"$work_dir/request.pem"
+openssl req -in "$work_dir/request.pem" -noout -verify >/dev/null 2>&1 || fail "$what: printed no request that verifies: $(<"$work_dir/out")"
+[[ $(openssl req -in "$work_dir/request.pem" -noout -subject -nameopt RFC2253) == 'subject=CN=ghost-wispr' ]] \
+  || fail "$what: the request is for $(openssl req -in "$work_dir/request.pem" -noout -subject -nameopt RFC2253), not CN=ghost-wispr"
+[[ $(openssl req -in "$work_dir/request.pem" -noout -pubkey) == "$(openssl pkey -in "$key" -pubout)" ]] \
+  || fail "$what: the request is not for the key in place"
+[[ $(sha "$key") == "$before" && $(stat -c %a -- "$key") == 600 ]] || fail "$what: changed key.pem, or its mode 600"
+if ! grep -Fqx "sync -- $key" "$TEST_LOG.fs" || ! grep -Fqx "sync -- $key_dir" "$TEST_LOG.fs"; then
+  fail "$what: did not sync the key and its directory: $(cat -- "$TEST_LOG.fs" 2>/dev/null)"
+fi
+grep -Fq 'run provision.sh --key again' "$work_dir/sync-failed.out" \
+  || fail "--key whose directory sync fails after the rename did not say to run --key again: $(<"$work_dir/sync-failed.out")"
+# A key.pem that does not read, with no certificate installed: refused, and nothing changes.
+new_pi
+rm -f -- "$deploy/device.crt"
+: >"$key"
+run_provision "$stage" --key
+expect_refused '--key with an empty key.pem' 'does not read as a private key'
+[[ ! -s $key && $(ls -A -- "$key_dir") == key.pem ]] || fail "--key with an empty key.pem changed $key_dir: $(ls -A -- "$key_dir")"
 # A rename of the key that fails: no key, no temporary, no request, and a failed run.
 new_pi
 rm -f -- "$key"

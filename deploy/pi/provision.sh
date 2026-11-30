@@ -672,21 +672,39 @@ make_staging_dir() {
 }
 
 # provision_key makes the Pi's P-256 key, mode 0600 in a directory of mode 0700, and prints its
-# certificate request for CN=ghost-wispr on standard output. The key never leaves the Pi, and it
-# refuses while the key exists. The key is the Pi's only one, so it goes in place durably (GPT-6.1
-# Sol's review of #212, round 2): each directory this makes is synced into its parent, openssl
-# writes the key under a temporary name in its directory, and pi-lib.sh's durable_rename syncs it,
-# renames it over IDENTITY_KEY and syncs the directory. A power cut then leaves no key or the whole
-# key, never an empty key.pem, which the next --key would refuse as the Pi's key. Only then does it
-# print the request, for a key that is on the card. Each temporary that an earlier run cut short
+# certificate request for CN=ghost-wispr on standard output. The key never leaves the Pi. The key is
+# the Pi's only one, so it goes in place durably (GPT-6.1 Sol's review of #212, round 2): each
+# directory this makes is synced into its parent, openssl writes the key under a temporary name in
+# its directory, and pi-lib.sh's durable_rename syncs it, renames it over IDENTITY_KEY and syncs the
+# directory. A power cut then leaves no key or the whole key, never an empty key.pem. Only then does
+# it print the request, for a key that is on the card. Each temporary that an earlier run cut short
 # left goes first: it may hold a key no certificate was asked for, and none stops this run.
+#
+# When the key exists it makes no new one. While no certificate is installed (no
+# DEPLOY_DIR/device.crt), as after a run whose sync of the key's directory failed once the key was in
+# place (round 3), it syncs the key and its directory and prints the request for that same key: the
+# key was synced before its rename, so it is whole, and reusing it makes --key safe to run again
+# after any cut, with no second write in a directory whose sync just failed. A key.pem that does not
+# read as a private key is refused, and nothing changes. With a certificate installed it refuses, as
+# a new key needs a new certificate request in the infrastructure's bootstrap.
 provision_key() {
   (($# == 0)) || fail 'usage: provision.sh --key'
   require_service_user
   local dir parent tmp request made=()
-  [[ ! -e $IDENTITY_KEY && ! -L $IDENTITY_KEY ]] \
-    || fail "$IDENTITY_KEY exists: the Pi has its key, and nothing was changed. A new key needs a new certificate request in the infrastructure's bootstrap"
   dir=$(dirname -- "$IDENTITY_KEY")
+  if [[ -e $IDENTITY_KEY || -L $IDENTITY_KEY ]]; then
+    if [[ -e $DEPLOY_DIR/device.crt || -L $DEPLOY_DIR/device.crt || -L $IDENTITY_KEY || ! -f $IDENTITY_KEY ]]; then
+      fail "$IDENTITY_KEY exists: the Pi has its key, and nothing was changed. A new key needs a new certificate request in the infrastructure's bootstrap"
+    fi
+    request=$(openssl req -new -key "$IDENTITY_KEY" -passin pass: -subj /CN=ghost-wispr) \
+      || fail "$IDENTITY_KEY exists but does not read as a private key, and no certificate is installed: nothing was changed. Remove it, and run provision.sh --key again"
+    { sync -- "$IDENTITY_KEY" && sync -- "$dir"; } \
+      || fail "could not sync $IDENTITY_KEY and $dir, so its certificate request is not printed: run provision.sh --key again"
+    printf '%s\n' "$request"
+    printf 'ghost-wispr provision: kept %s, which an earlier --key made and no certificate is installed for; its certificate request is above\n' \
+      "$IDENTITY_KEY" >&2
+    return 0
+  fi
   # The directories that mkdir -p makes.
   parent=$dir
   while [[ ! -e $parent && ! -L $parent ]]; do
@@ -706,6 +724,11 @@ provision_key() {
     fail 'openssl could not make the key and its certificate request'
   fi
   if ! { chmod 0600 "$tmp" && durable_rename "$tmp" "$IDENTITY_KEY"; }; then
+    # durable_rename syncs the file, renames it, then syncs the directory: with the temporary gone
+    # and the key in place, only the directory's sync failed, and the key is whole.
+    if [[ ! -e $tmp && -f $IDENTITY_KEY ]]; then
+      fail "put the key in place as $IDENTITY_KEY, whole, but could not sync $dir, which holds it, so its certificate request is not printed: run provision.sh --key again, which syncs this key and prints its request"
+    fi
     rm -f -- "$tmp"
     fail "could not put the key in place as $IDENTITY_KEY and sync it, so its certificate request is not printed"
   fi
