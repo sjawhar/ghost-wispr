@@ -450,7 +450,8 @@ through; a read that fails, or any other colour, stops capture as above. The rec
 LEDs red while it records and both off when it stops. LED 2, the bottom one, flashes green, half a
 second on and half a second off, while an agent's answer or a joined agent's raised hand waits for
 "Wispr, go ahead" (see "Meeting voice"). It goes back to red once nothing waits: the answer or the
-hand is spoken, "Wispr, never mind" drops the answer, the hand comes down, or its session ends. At
+hand is spoken, "Wispr, never mind" drops the answer, the answer or the hand waits 60 s unspoken
+and drops (an answer stays in writing on the session's page), the hand comes down, or its session ends. At
 a pause, a light hold or shutdown it goes off with LED 1, and it never flashes while the unit does
 not record: in listening and in closed both LEDs are off, and a pause to either ends the session,
 which drops its waiting answers and hands. "Wispr, start recording" in listening brings LED 1 to
@@ -628,10 +629,13 @@ A quoted word or passage is no take-back, in any quotation marks (`"…"`, `“�
 "Thanks, Wispr" ends the exchange. When the record cannot answer, the Concierge asks the agent that holds the issue. When
 its answer lands, Wispr plays a rising three-note sound twice after a second in which nobody speaks, the
 blink(1)'s LED 2 flashes green while the unit records (see "Recording light"), and Wispr speaks
-the answer on "Wispr, go ahead" ("Wispr, go ahead, ABC-12" picks one of several). With voice B or
+the answer on "Wispr, go ahead" ("Wispr, go ahead, ABC-12" picks one of several), also when the
+transcript pieces it apart: "Whisper." and then "Go ahead." in a result of its own, or the name
+set off as a sentence's second or third word ("Yeah. LINUX, Whisper. Go ahead."). With voice B or
 C, the go-ahead also ends the exchange it is said in while an answer or a raised hand waits, the
 one its own "Wispr" opened included, so that exchange's model never takes "go ahead" for a
-question; with nothing waiting, the words are that model's to hear. It speaks by
+question; with nothing waiting, the words are a call that model answers ("Wispr, go ahead and ask
+ABC-12's agent"). An answer nobody invites drops after 60 s, as a raised hand does. It speaks by
 itself only when nobody has spoken since the question and the light still reads red. "Wispr, never
 mind" cancels the newest question to an agent that has not answered yet; with no such question, it
 drops the meeting's newest answer still waiting, which then never sounds or speaks, and LED 2 stops

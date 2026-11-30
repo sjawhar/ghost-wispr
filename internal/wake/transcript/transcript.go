@@ -151,7 +151,12 @@ func New(phrases []string) *Detector {
 }
 
 // Find returns the first wake phrase that opens a sentence of text, after at
-// most one opener such as "hey".
+// most one opener such as "hey". A phrase set off as a name ("LINUX,
+// Whisper. Go ahead.") also counts as the second or third word of a
+// sentence, but only before a command such as "go ahead": the wake rule
+// takes the name in an utterance's first three words (dispatch://INFRA-4592
+// R4), and a command after a name said that way cannot be talk about Wispr
+// (dispatch://INFRA-6916).
 func (d *Detector) Find(text string) (Match, bool) {
 	tokens := strings.Fields(text)
 	sentenceStart := true
@@ -168,8 +173,21 @@ func (d *Detector) Find(text string) (Match, bool) {
 		if m, ok := d.matchAt(tokens, at); ok {
 			return m, true
 		}
+		for at := i + 1; at <= i+2 && at < len(tokens) && !endsSentence(tokens[at-1]); at++ {
+			if m, ok := d.matchAt(tokens, at); ok && setOff(tokens, m) && CommandOf(m.Rest) != Ask {
+				return m, true
+			}
+		}
 	}
 	return Match{}, false
+}
+
+// setOff reports whether the name m matched ends with a mark that sets it
+// off from the words after it, as a name a person calls is: "Whisper." or
+// "Whisper,".
+func setOff(tokens []string, m Match) bool {
+	last := len(tokens) - len(strings.Fields(m.Rest)) - 1
+	return last >= 0 && strings.ContainsAny(tokens[last][len(tokens[last])-1:], ",.!?")
 }
 
 // matchAt matches a phrase starting at tokens[at].

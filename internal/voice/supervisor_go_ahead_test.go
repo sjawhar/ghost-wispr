@@ -2,6 +2,7 @@ package voice
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,10 +136,12 @@ func TestGoAheadInADrivingVoicesFollowUpSpeaksTheAnswer(t *testing.T) {
 }
 
 // TestGoAheadWithNothingWaitingLeavesADrivingVoicesExchange fails if "Wispr,
-// go ahead" with no answer or hand waiting ends a driving voice's exchange:
-// the words are the vendor's to hear, as "Wispr, go ahead and ask the agent
-// on ABC-12" is a request to it. The control is the same words with an
-// answer waiting, which end the exchange.
+// go ahead" with no answer or hand waiting ends a driving voice's exchange,
+// or leaves its words out of the exchange's request, the room's words a
+// vendor's delegation answers (Sol's review of #216: GPT-Live's delegation
+// waited for a request that never came): "Wispr, go ahead and ask the agent
+// on ABC-12" is a request to it. The control is the same words with an answer
+// waiting, which end the exchange.
 func TestGoAheadWithNothingWaitingLeavesADrivingVoicesExchange(t *testing.T) {
 	for _, waiting := range []bool{false, true} {
 		name := "nothing waits"
@@ -160,6 +163,73 @@ func TestGoAheadWithNothingWaitingLeavesADrivingVoicesExchange(t *testing.T) {
 				return
 			}
 			never(t, "the exchange ended with nothing waiting", 300*time.Millisecond, closed)
+			if got := wake.x.Room().Request; !strings.Contains(got, "ask the agent on ABC-12") {
+				t.Fatalf("the exchange's request is %q, want the call's words for the vendor's delegation", got)
+			}
 		})
 	}
+}
+
+// TestGoAheadInItsOwnResultSpeaksTheAnswer fails if "Whisper." and then, in
+// a result of its own, "Go ahead." does not speak the held answer, as in the
+// office at 18:51Z on 2026-11-30, where the Concierge searched Dispatch for
+// "ahead" (dispatch://INFRA-6916). It runs on voice A and on a driving voice.
+func TestGoAheadInItsOwnResultSpeaksTheAnswer(t *testing.T) {
+	for _, drives := range []bool{false, true} {
+		t.Run(map[bool]string{false: "voice A", true: "a driving voice"}[drives], func(t *testing.T) {
+			c := newFakeConcierge()
+			var r *rig
+			if drives {
+				r = newDrivingRigWith(t, time.Minute, c)
+			} else {
+				r = newRig(t, c)
+			}
+			holdAgentAnswer(t, r, c)
+			r.heardBy("Whisper.", true, 0)
+			wake := r.waitSession()
+			r.heardBy("Go ahead.", true, 0)
+			if got := waitSaid(t, r.waitSession()); got != heldAgentAnswer {
+				t.Fatalf("said %q, want the held answer", got)
+			}
+			eventually(t, "the wake exchange ended", func() bool { _, _, closed := wake.state(); return closed })
+			select {
+			case turn := <-c.asked:
+				t.Fatalf("the Concierge was asked %q", turn)
+			case <-time.After(200 * time.Millisecond):
+			}
+		})
+	}
+}
+
+// TestGoAheadAfterANameInsideASentenceSpeaksTheAnswer fails if "Yeah.
+// LINUX, Whisper. Go ahead.", one result in the office at 18:44Z on
+// 2026-11-30, does not speak the held answer: the name is the sentence's
+// second word, not its first (dispatch://INFRA-6916).
+func TestGoAheadAfterANameInsideASentenceSpeaksTheAnswer(t *testing.T) {
+	c := newFakeConcierge()
+	r := newRig(t, c)
+	holdAgentAnswer(t, r, c)
+	r.heardBy("Yeah. LINUX, Whisper. Go ahead.", true, 0)
+	if got := waitSaid(t, r.waitSession()); got != heldAgentAnswer {
+		t.Fatalf("said %q, want the held answer", got)
+	}
+}
+
+// TestAHeldAnswerStopsWaitingAfterAnswerWait fails if a held answer nobody
+// invites keeps the waiting light on past AnswerWait, as one did for 11
+// minutes in the office on 2026-11-30 (dispatch://INFRA-6916), or is spoken
+// on a "Wispr, go ahead" said after it dropped. The control holds the light
+// on before AnswerWait has passed.
+func TestAHeldAnswerStopsWaitingAfterAnswerWait(t *testing.T) {
+	c := newFakeConcierge()
+	light := &fakeWaitingLight{}
+	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) {
+		cfg.WaitingLight = light
+		cfg.AnswerWait = 600 * time.Millisecond
+	})
+	holdAnswer(t, r, light, "t1", heldAgentAnswer)
+	never(t, "control: the light went off before AnswerWait", 300*time.Millisecond, func() bool { return !light.lit() })
+	eventually(t, "the light off once AnswerWait passed", func() bool { return !light.lit() && pendingCount(r) == 0 })
+	r.heard("Wispr, go ahead.", true, true)
+	never(t, "the dropped answer spoke", 400*time.Millisecond, func() bool { return len(r.voice.opened) > 0 })
 }

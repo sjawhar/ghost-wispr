@@ -1053,7 +1053,7 @@ The office Pi's blink(1) (USB `27b8:01ed`, an mk3: its version reply is `0176003
 two LEDs. LED 1, the top one, is the recording light: every check above reads LED 1 alone, and
 only exact red counts. LED 2, the bottom one, is red with LED 1 while the unit records, and flashes
 green, half a second on and half a second off, while an agent's answer waits for "Wispr, go ahead".
-It goes back to red once the answer is spoken, "Wispr, never mind" drops it, or its session ends,
+It goes back to red once the answer is spoken, "Wispr, never mind" drops it, it waits 60 s unspoken and drops, or its session ends,
 and goes off with LED 1 at a pause, a light hold or shutdown; it never flashes while the unit does
 not record, and flashes only while room audio reaches the recording: while the microphone closes
 after a pause or reopens under a red check, LED 2 shows red. A check that finds LED 1 not red writes

@@ -48,6 +48,11 @@ const (
 	// DefaultReplayWindow is how early in a held answer a stop keeps it
 	// pending; cut later, it counts as heard (R11).
 	DefaultReplayWindow = 2 * time.Second
+	// DefaultAnswerWait is how long a held answer waits to be spoken before
+	// it drops unspoken, as a raised hand does (R7, R17): a late answer
+	// interrupts a topic that has moved on, and LED 2 must not flash for
+	// the rest of the meeting (dispatch://INFRA-6916).
+	DefaultAnswerWait = 60 * time.Second
 )
 
 const (
@@ -237,6 +242,7 @@ type SupervisorConfig struct {
 	SoundGap     time.Duration // 0: DefaultSoundGap
 	FollowUpWait time.Duration // 0: DefaultFollowUpWait
 	ReplayWindow time.Duration // 0: DefaultReplayWindow
+	AnswerWait   time.Duration // 0: DefaultAnswerWait
 	// Timing gets the timing events the acceptance driver reads, each with
 	// the recording session it belongs to ("" only while none has started),
 	// both clocks read where its time was taken (monoclock), and no words;
@@ -386,6 +392,9 @@ type pendingAnswer struct {
 	// takenAt is commands when a "Wispr, go ahead" last picked it, 0 before:
 	// a never mind said before that no longer drops it.
 	takenAt uint64
+	// expires is when a held answer drops unspoken: AnswerWait after it
+	// last began to wait. A hand expires at its own Hand.Expires.
+	expires time.Time
 }
 
 type ownWords struct {
@@ -667,6 +676,9 @@ func NewSupervisor(c *SupervisorConfig) *Supervisor {
 	}
 	if cfg.ReplayWindow <= 0 {
 		cfg.ReplayWindow = DefaultReplayWindow
+	}
+	if cfg.AnswerWait <= 0 {
+		cfg.AnswerWait = DefaultAnswerWait
 	}
 	if cfg.Notify == nil {
 		cfg.Notify = func(string, string) {}
@@ -1295,21 +1307,16 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 			return
 		}
 		ex := s.ex
+		if cmd == transcript.GoAhead && ex != nil && ex.drives && ex.answer == nil && !s.invitableLocked() {
+			// Nothing to invite: in a driving voice's exchange the words are
+			// a call like any other, the vendor's to answer ("Wispr, go ahead
+			// and ask ABC-12's agent").
+			cmd = transcript.Ask
+		}
 		same := ex != nil && ex.answer == nil && ex.sameCall(t, m)
 		switch {
 		case cmd == transcript.GoAhead:
-			if ex != nil && ex.answer == nil && !ex.answering && (!ex.drives || s.invitableLocked()) {
-				// The wake that this invitation's own interim opened, or the
-				// follow-up window of the last call. A voice that drives its
-				// turn hears the room itself, and may already have delegated
-				// the call's first words ("Whisper," before "go ahead."): its
-				// exchange, and the Concierge's call with it, ends whenever
-				// an answer or a hand waits, so the invitation speaks that
-				// (dispatch://INFRA-6916). With nothing waiting, the words
-				// are the vendor's to hear ("go ahead and ask ABC-12's agent").
-				s.endLocked(ex, true, "Wispr, go ahead")
-			}
-			s.goAheadLocked(transcript.IssueKeys(m.Rest), t.At)
+			s.goAheadCommandLocked(ex, transcript.IssueKeys(m.Rest), t.At)
 		case cmd == transcript.HandsUp:
 			if !t.IsFinal {
 				return // once, on the final: it says the hands up
@@ -1441,6 +1448,15 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 	if t.IsFinal && ex.answer == nil && s.wake.Thanks(t.Text) {
 		s.endLocked(ex, true, "thanks")
 		return
+	}
+	if ex.answer == nil && !ex.answering && ex.turnByName && s.turnOf(ex) == "" && transcript.CommandOf(t.Text) == transcript.GoAhead {
+		// "Whisper." and then "Go ahead." in a result of its own: the call
+		// has said nothing yet, so these words are its command, as if one
+		// result held both (dispatch://INFRA-6916).
+		if !ex.drives || s.invitableLocked() {
+			s.goAheadCommandLocked(ex, transcript.IssueKeys(t.Text), t.At)
+			return
+		}
 	}
 	if ex.answer == nil && !ex.answering && !ex.drives && s.nameAt(t.Words, ex.wakeStart) {
 		// The result still hears the name where the interim wake heard it, but
@@ -1907,9 +1923,7 @@ func (s *Supervisor) open(ex *exchange, voice Voice, x *Exchange, chime bool) {
 		}
 		if p := ex.answer; p != nil && !p.line && !ex.ended {
 			// Not heard: it waits for "Wispr, go ahead" again.
-			p.needsInvite = true
-			s.pending = append([]*pendingAnswer{p}, s.pending...)
-			s.showWaitingLocked()
+			s.waitAgainLocked(p)
 		}
 		s.endLocked(ex, false, "the voice did not open")
 		return
@@ -2765,6 +2779,32 @@ func (s *Supervisor) followUpLocked(ex *exchange) {
 	ex.timer = time.AfterFunc(s.cfg.FollowUpWait, func() { s.turnWaited(ex) })
 }
 
+// goAheadCommandLocked runs "Wispr, go ahead", heard at at and naming keys,
+// with ex the exchange open, if any. It ends ex when ex speaks no held
+// answer and has not handed its turn to the Concierge: the wake that this
+// invitation's own interim opened, or the follow-up window of the last call.
+// A voice that drives its turn hears the room itself, and may already have
+// delegated the call's first words ("Whisper," before "go ahead."): its
+// exchange, and the Concierge's call with it, ends only when an answer or a
+// hand waits, so the invitation speaks that (dispatch://INFRA-6916). Then it
+// speaks what waits.
+func (s *Supervisor) goAheadCommandLocked(ex *exchange, keys []string, at time.Time) {
+	if ex != nil && ex.answer == nil && !ex.answering && (!ex.drives || s.invitableLocked()) {
+		s.endLocked(ex, true, "Wispr, go ahead")
+	}
+	s.goAheadLocked(keys, at)
+}
+
+// waitAgainLocked puts p, a held answer or a hand the room did not hear, back
+// at the front of what waits for "Wispr, go ahead": an answer waits a new
+// AnswerWait from now.
+func (s *Supervisor) waitAgainLocked(p *pendingAnswer) {
+	p.needsInvite = true
+	p.expires = time.Now().Add(s.cfg.AnswerWait)
+	s.pending = append([]*pendingAnswer{p}, s.pending...)
+	s.showWaitingLocked()
+}
+
 // goAheadLocked speaks a held answer on "Wispr, go ahead", heard at at,
 // while the light reads red: the one whose key the invitation names, else
 // the oldest (R11).
@@ -2880,9 +2920,7 @@ func (s *Supervisor) speakLocked(p *pendingAnswer, turnAt time.Time) {
 			// already put it back.
 			s.mu.Lock()
 			if !ex.ended && !p.line && ex.ctx.Err() == nil {
-				p.needsInvite = true
-				s.pending = append([]*pendingAnswer{p}, s.pending...)
-				s.showWaitingLocked()
+				s.waitAgainLocked(p)
 			}
 			s.mu.Unlock()
 		} else {
@@ -2962,7 +3000,7 @@ func (s *Supervisor) offerAnswers() {
 				stoppedSince := !s.lastStopAt.IsZero() && !s.lastStopAt.Before(a.AskedAt)
 				talkedSince := !s.lastRoomWord.IsZero() && s.lastRoomWord.After(t0)
 				s.arrivals++
-				s.pending = append(s.pending, &pendingAnswer{PendingAnswer: a, arrived: s.arrivals, needsInvite: a.AskedAt.IsZero() || stoppedSince || talkedSince})
+				s.pending = append(s.pending, &pendingAnswer{PendingAnswer: a, arrived: s.arrivals, expires: time.Now().Add(s.cfg.AnswerWait), needsInvite: a.AskedAt.IsZero() || stoppedSince || talkedSince})
 				s.showWaitingLocked()
 				s.timing("answer_ready", a.SessionID, monoclock.Now())
 				select {
@@ -3185,9 +3223,7 @@ func (s *Supervisor) endLocked(ex *exchange, cut bool, reason string) {
 	if p := ex.answer; cut && p != nil && !p.line {
 		switch {
 		case ex.spokeAt.IsZero() || time.Since(ex.spokeAt) < s.cfg.ReplayWindow:
-			p.needsInvite = true
-			s.pending = append([]*pendingAnswer{p}, s.pending...)
-			s.showWaitingLocked()
+			s.waitAgainLocked(p)
 		case p.hand != nil:
 			s.handDoneLocked(p, HandSpoken)
 		default:

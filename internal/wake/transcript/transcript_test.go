@@ -30,6 +30,11 @@ func TestWakePhrasePosition(t *testing.T) {
 		// The office run of 2026-11-21 heard the name as "Lispr".
 		{"Lispr, what's the status of INFRA ten twenty seven?", true, "Wispr", "what's the status of INFRA ten twenty seven?"},
 		{"Lispr, go ahead.", true, "Wispr", "go ahead."},
+		// A name set off by a mark, as a sentence's second or third word,
+		// before a command: "Yeah. LINUX, Whisper. Go ahead." in the office on
+		// 2026-11-30 (dispatch://INFRA-6916).
+		{"Yeah. LINUX, Whisper. Go ahead.", true, "Wispr", "Go ahead."},
+		{"Okay so Wispr, stop.", true, "Wispr", "stop."},
 		// Not calls.
 		{"I will whisper it to you", false, "", ""},
 		{"Whisper it to me later.", false, "", ""},
@@ -39,6 +44,12 @@ func TestWakePhrasePosition(t *testing.T) {
 		// word it is talk about the word (Sol's review of #135 at 21bbef7).
 		{"Lispr is what the transcript printed.", false, "", ""},
 		{"Lispr what is the status?", false, "", ""},
+		// Not before a question, and not a name with no mark: the wake rule
+		// for a question is as before.
+		{"Yeah, LINUX, Whisper, what is happening?", false, "", ""},
+		{"I think Whisper is great.", false, "", ""},
+		{"Tell them Whisper go ahead.", false, "", ""},
+		{"We said go ahead, Wispr. Go ahead.", false, "", ""},
 		// "Mister" and the like are a person's address, not the name.
 		{"Mister, what's the status of info 10/27?", false, "", ""},
 		{"Miss Murray, what's the status?", false, "", ""},
