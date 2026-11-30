@@ -697,6 +697,33 @@ one_private_key_block() {
     END { exit !(state == "after" && !bad) }' "$1"
 }
 
+# usable_private_key FILE prints the certificate request for CN=ghost-wispr made with the private key
+# in FILE when ghost-wispr can use that key: one key block as it reads it (one_private_key_block),
+# whose private and public parts match (openssl pkey -check), and whose request's signature
+# verifies, by the text openssl prints: OpenSSL 3.0's req -verify exits 0 when it prints a failure.
+# Otherwise it prints why not, and fails.
+usable_private_key() {
+  local file=$1 request verified
+  if ! one_private_key_block "$file"; then
+    printf '%s\n' 'it is not one unencrypted PRIVATE KEY, EC PRIVATE KEY or RSA PRIVATE KEY block with nothing after it'
+    return 1
+  fi
+  if ! openssl pkey -in "$file" -passin pass: -check -noout >/dev/null 2>&1; then
+    printf '%s\n' "openssl pkey -check rejects it, as for a public part that is not its private part's"
+    return 1
+  fi
+  if ! request=$(openssl req -new -key "$file" -passin pass: -subj /CN=ghost-wispr 2>/dev/null); then
+    printf '%s\n' 'openssl makes no certificate request with it'
+    return 1
+  fi
+  verified=$(openssl req -noout -verify <<<"$request" 2>&1) || verified=''
+  if [[ $verified != *'verify OK'* || $verified == *'verify failure'* ]]; then
+    printf '%s\n' 'the signature of the certificate request made with it does not verify'
+    return 1
+  fi
+  printf '%s\n' "$request"
+}
+
 # refuse_kept_key WHY fails: the key.pem that --key would keep is no key ghost-wispr can use.
 refuse_kept_key() {
   fail "$IDENTITY_KEY exists but does not read as a private key that ghost-wispr can use ($1), and no certificate is installed: nothing was changed. Remove it, and run provision.sh --key again"
@@ -717,16 +744,14 @@ refuse_kept_key() {
 # key was synced before its rename, so it is whole, and reusing it makes --key safe to run again
 # after any cut, with no second write in a directory whose sync just failed. It keeps only a key
 # that this script's own run would have left (round 4): key.pem of mode 0600 in a directory of mode
-# 0700, one key block as ghost-wispr reads it (one_private_key_block), whose private and public parts
-# match (openssl pkey -check), and whose request's signature verifies, by the text openssl prints:
-# OpenSSL 3.0's req -verify exits 0 when it prints a failure. Any other key.pem is refused, and
+# 0700, and a key ghost-wispr can use (usable_private_key). Any other key.pem is refused, and
 # nothing changes; a mode is not set right, since a key that other users could read may have been
 # copied, and no chmod undoes that. With a certificate installed it refuses, as a new key needs a
 # new certificate request in the infrastructure's bootstrap.
 provision_key() {
   (($# == 0)) || fail 'usage: provision.sh --key'
   require_service_user
-  local dir parent tmp request verified mode made=()
+  local dir parent tmp request mode made=()
   dir=$(dirname -- "$IDENTITY_KEY")
   if [[ -e $IDENTITY_KEY || -L $IDENTITY_KEY ]]; then
     if [[ -e $DEPLOY_DIR/device.crt || -L $DEPLOY_DIR/device.crt || -L $IDENTITY_KEY || ! -f $IDENTITY_KEY ]]; then
@@ -738,15 +763,7 @@ provision_key() {
     mode=$(stat -c %a -- "$dir") || fail "cannot read the mode of $dir: nothing was changed"
     [[ $mode == 700 ]] \
       || fail "$dir, which holds $IDENTITY_KEY, has mode $mode, not 700, so no certificate request is made for the key, and nothing was changed. Run chmod 700 $dir, and provision.sh --key again"
-    one_private_key_block "$IDENTITY_KEY" \
-      || refuse_kept_key 'it is not one unencrypted PRIVATE KEY, EC PRIVATE KEY or RSA PRIVATE KEY block with nothing after it'
-    openssl pkey -in "$IDENTITY_KEY" -passin pass: -check -noout >/dev/null 2>&1 \
-      || refuse_kept_key 'openssl pkey -check rejects it, as for a public part that is not its private part'"'"'s'
-    request=$(openssl req -new -key "$IDENTITY_KEY" -passin pass: -subj /CN=ghost-wispr) \
-      || refuse_kept_key 'openssl makes no certificate request with it'
-    verified=$(openssl req -noout -verify <<<"$request" 2>&1) || verified=''
-    [[ $verified == *'verify OK'* && $verified != *'verify failure'* ]] \
-      || refuse_kept_key 'the signature of the certificate request made with it does not verify'
+    request=$(usable_private_key "$IDENTITY_KEY") || refuse_kept_key "$request"
     { sync -- "$IDENTITY_KEY" && sync -- "$dir"; } \
       || fail "could not sync $IDENTITY_KEY and $dir, so its certificate request is not printed: run provision.sh --key again"
     printf '%s\n' "$request"
