@@ -667,9 +667,11 @@ func (s *session) newIDLocked() string {
 }
 
 // resolve answers the command with client event id, and reports whether
-// one was awaited. The last frame of a delegation's result it answers ends
-// that delegation (openDelegations), here, as the reader reads the server's
-// events.
+// one was awaited. A delegation's result ends that delegation
+// (openDelegations) here, as the reader reads the server's events: once the
+// server has acknowledged every frame of it, or has rejected one, which ends
+// its delivery (appendAll); the acknowledgements still due for the rest
+// then end nothing (Sol's second review of #219).
 func (s *session) resolve(id string, err error) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -680,6 +682,9 @@ func (s *session) resolve(id string, err error) bool {
 	}
 	if d, ends := s.completes[id]; ends {
 		delete(s.completes, id)
+		if err != nil {
+			s.forgetLocked(d)
+		}
 		if !s.awaitsLocked(d) {
 			delete(s.openDelegations, d)
 		}
@@ -696,6 +701,15 @@ func (s *session) awaitsLocked(d string) bool {
 		}
 	}
 	return false
+}
+
+// forgetLocked drops every frame of delegation d's result from completes.
+func (s *session) forgetLocked(d string) {
+	for id, other := range s.completes {
+		if other == d {
+			delete(s.completes, id)
+		}
+	}
 }
 
 // failPending answers every awaited command with err, and every later one.

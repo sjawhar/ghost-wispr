@@ -118,59 +118,75 @@ func TestAHeldSpeechHoldsOnlyItsOwnAudio(t *testing.T) {
 }
 
 // TestADelegationEndsWithTheAcknowledgementOfItsAnswer fails if a speech
-// that starts after the server acknowledged a delegation's answer still finds
-// that delegation open. The speech is then taken as the delegation's, not as
-// GPT-Live answering the room by itself, so a question it answered is asked
-// again with the next one (Sol's review of #219; dispatch://INFRA-6969). The
-// delegation ends where the client reads the acknowledgement, not whenever
-// the goroutine that delivered the answer next runs. It runs on one CPU,
-// where that goroutine waits while the reader reads on. The control waits
-// for that goroutine before the speech.
+// that starts after the server acknowledged a delegation's answer, or
+// rejected a frame of it, still finds that delegation open. The speech is
+// then taken as the delegation's, not as GPT-Live answering the room by
+// itself, so a question it answered is asked again with the next one (Sol's
+// reviews of #219; dispatch://INFRA-6969). The delegation ends where the
+// client reads the server's answer, not whenever the goroutine that delivered
+// it next runs. It runs on one CPU, where that goroutine waits while the
+// reader reads on. Each control waits for that goroutine before the speech.
 func TestADelegationEndsWithTheAcknowledgementOfItsAnswer(t *testing.T) {
-	for _, waitForWorker := range []bool{false, true} {
-		name := "the speech right after the acknowledgement"
-		if waitForWorker {
-			name = "control: the speech after the answer's goroutine ran"
-		}
-		t.Run(name, func(t *testing.T) {
-			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-			tools := newFakeTools(voice.AnswerResult{Say: "ABC-12 ships tomorrow."})
-			x := testExchange(newFakeOutput(), tools)
-			var reports atomic.Int64
-			x.Answered = func(time.Time) { reports.Add(1) }
-			srv := newLiveServer(t)
-			srv.autoAck = false
-			raw, c, _ := openSession(t, srv, x)
-			s := raw.(*session)
-			c.delegate("d1")
-			tools.call(t)
-			answer := c.expect(evCommentaryAppend) // the answer's frame, not yet acknowledged
-			c.audioDelta(tone(SampleRate / 50))    // GPT-Live speaks it: the frame explains this speech
-			time.Sleep(2 * speechGap)              // the model's audio pauses: its next audio is a new speech
-			ack := map[string]any{"type": "session.commentary.appended", "event_id": "ack_" + answer.EventID, "client_event_id": answer.EventID, "start_ms": 0, "end_ms": 0}
+	for _, tc := range []struct {
+		name   string
+		result voice.AnswerResult
+		reject bool // the server rejects the result's first frame, a thinking append, while the commentary still waits
+	}{
+		{"acknowledged", voice.AnswerResult{Say: "ABC-12 ships tomorrow."}, false},
+		{"rejected", voice.AnswerResult{Context: "ABC-12 is in review.", Say: "ABC-12 ships tomorrow."}, true},
+	} {
+		for _, waitForWorker := range []bool{false, true} {
+			name := tc.name + "/the speech right after the server's answer"
 			if waitForWorker {
-				c.send(ack)
-				deadline := time.Now().Add(testWait)
-				for openDelegations(s) != 0 {
-					if time.Now().After(deadline) {
-						t.Fatal("control: the delegation never ended")
-					}
-					time.Sleep(5 * time.Millisecond)
+				name = tc.name + "/control: the speech after the answer's goroutine ran"
+			}
+			t.Run(name, func(t *testing.T) {
+				defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+				tools := newFakeTools(tc.result)
+				x := testExchange(newFakeOutput(), tools)
+				var reports atomic.Int64
+				x.Answered = func(time.Time) { reports.Add(1) }
+				srv := newLiveServer(t)
+				srv.autoAck = false
+				raw, c, _ := openSession(t, srv, x)
+				s := raw.(*session)
+				c.delegate("d1")
+				tools.call(t)
+				var first clientEvent
+				for tc.reject && first.Content != tc.result.Context {
+					first = c.expect(evThinkingAppend) // past the empty one that cancels GPT-Live's own acknowledgement
 				}
-				c.audioDelta(tone(SampleRate / 50))
-			} else {
-				// The acknowledgement and GPT-Live's next speech, back to back.
-				c.writeMu.Lock()
-				_ = c.ws.WriteJSON(ack)
-				_ = c.ws.WriteJSON(map[string]any{"type": evOutputAudioDelta, "delta": base64.StdEncoding.EncodeToString(pcmBytes(tone(SampleRate / 50)))})
-				c.writeMu.Unlock()
-			}
-			c.said("ordered reader barrier")
-			waitEvent(t, s, voice.EventAgentText)
-			if got := reports.Load(); got != 1 {
-				t.Errorf("the speech after the answer's acknowledgement was reported as answering the room %d times, want once", got)
-			}
-		})
+				answer := c.expect(evCommentaryAppend) // the answer's last frame, not yet acknowledged
+				c.audioDelta(tone(SampleRate / 50))    // GPT-Live speaks it: the frames explain this speech
+				time.Sleep(2 * speechGap)              // the model's audio pauses: its next audio is a new speech
+				reply := map[string]any{"type": "session.commentary.appended", "event_id": "ack_" + answer.EventID, "client_event_id": answer.EventID, "start_ms": 0, "end_ms": 0}
+				if tc.reject {
+					reply = map[string]any{"type": evError, "event_id": "event_err", "error": map[string]any{"type": "invalid_request_error", "code": "fixture_active", "message": "Context is rejected while a fixture plays.", "client_event_id": first.EventID}}
+				}
+				if waitForWorker {
+					c.send(reply)
+					deadline := time.Now().Add(testWait)
+					for openDelegations(s) != 0 {
+						if time.Now().After(deadline) {
+							t.Fatal("control: the delegation never ended")
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+					c.audioDelta(tone(SampleRate / 50))
+				} else {
+					// The server's answer and GPT-Live's next speech, back to back.
+					c.writeMu.Lock()
+					_ = c.ws.WriteJSON(reply)
+					_ = c.ws.WriteJSON(map[string]any{"type": evOutputAudioDelta, "delta": base64.StdEncoding.EncodeToString(pcmBytes(tone(SampleRate / 50)))})
+					c.writeMu.Unlock()
+				}
+				c.said("ordered reader barrier")
+				waitEvent(t, s, voice.EventAgentText)
+				if got := reports.Load(); got != 1 {
+					t.Errorf("the speech after the server's answer was reported as answering the room %d times, want once", got)
+				}
+			})
+		}
 	}
 }
 
