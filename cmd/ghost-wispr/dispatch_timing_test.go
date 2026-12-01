@@ -11,7 +11,21 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
+
+// TestTheEnvoyClientUsesTheHubTransport fails if the Concierge's Envoy client,
+// whose session registers every 60 s, keeps a pooled connection past the
+// hub's idle limit, as Go's default transport does (dispatch://INFRA-6965).
+func TestTheEnvoyClientUsesTheHubTransport(t *testing.T) {
+	calls, ok := newEnvoyHTTP(slog.Default()).Transport.(timedCalls)
+	if !ok {
+		t.Fatal("the Envoy client's calls are not timed")
+	}
+	if tr, ok := calls.next.(*http.Transport); !ok || tr.IdleConnTimeout != envoy.HubIdleConnTimeout {
+		t.Fatalf("the Envoy client's transport is %T, want envoy.NewHubTransport's", calls.next)
+	}
+}
 
 // TestDispatchCallsAreTimedByRouteOnly fails if a Dispatch call of the
 // Concierge's client is not logged with its route and time, or the log holds
