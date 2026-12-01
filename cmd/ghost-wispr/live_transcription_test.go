@@ -98,6 +98,7 @@ func TestLiveTranscriptionConnectsAfterATransientFirstDialFailure(t *testing.T) 
 // keeps the query of every handshake it is asked.
 type switchableDeepgram struct {
 	mode    atomic.Int32
+	gate    atomic.Pointer[chan struct{}] // when set, each handshake waits for it to close
 	mu      sync.Mutex
 	conns   []*websocket.Conn
 	queries []url.Values
@@ -112,10 +113,20 @@ func startSwitchableDeepgram(t *testing.T) (*switchableDeepgram, string) {
 	t.Helper()
 	peer := &switchableDeepgram{}
 	upgrader := websocket.Upgrader{}
+	closing := make(chan struct{}) // closes before the server does: a held handshake ends at once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		peer.mu.Lock()
 		peer.queries = append(peer.queries, r.URL.Query())
 		peer.mu.Unlock()
+		if gate := peer.gate.Load(); gate != nil {
+			select {
+			case <-*gate:
+			case <-r.Context().Done():
+				return
+			case <-closing:
+				return
+			}
+		}
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -134,7 +145,13 @@ func startSwitchableDeepgram(t *testing.T) (*switchableDeepgram, string) {
 		}
 	}))
 	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(closing) })
 	return peer, "ws://" + srv.Listener.Addr().String()
+}
+
+// holdHandshakesUntil has every handshake wait until gate closes.
+func (p *switchableDeepgram) holdHandshakesUntil(gate chan struct{}) {
+	p.gate.Store(&gate)
 }
 
 // dropAll closes every connection the peer holds.
@@ -228,6 +245,16 @@ func hubDeepgramStatus(hub *server.Hub) string {
 		}
 	}
 	return ""
+}
+
+// hubDeepgramSeq is the number of the "deepgram" status the hub holds.
+func hubDeepgramSeq(hub *server.Hub) uint64 {
+	for _, event := range hub.SnapshotComponentStatuses() {
+		if event.Component == "deepgram" {
+			return event.Seq
+		}
+	}
+	return 0
 }
 
 // TestTheHubsDeepgramStatusEndsAtTheClientsState fails if the "deepgram"
@@ -496,6 +523,12 @@ func TestALateConnectedNeverHidesACurrentOutage(t *testing.T) {
 		release: make(chan struct{}), end: make(chan struct{}),
 		onceReconnecting: &sync.Once{}, onceConnected: &sync.Once{},
 	}
+	// The first dial's handshake waits until "reconnecting" is stored. The
+	// status callback reports the client's state when it runs, not the change
+	// it was called for, so a callback that waited for a CPU past the dial
+	// reported "connected" and never stored "reconnecting"; main's CI failed
+	// that way on 2026-12-01, run 46573254410.
+	peer.holdHandshakesUntil(store.reconnecting)
 	var released sync.Once
 	free := func() { released.Do(func() { close(store.release) }) }
 	hub := server.NewHub()
@@ -528,11 +561,27 @@ func TestALateConnectedNeverHidesACurrentOutage(t *testing.T) {
 
 	// The held callback and every change behind it run now. A "connected"
 	// announced from here on is one heard of late: the client stays down.
+	// The hub has caught up once it holds the client's state now, the
+	// outage's, by its number; a fixed wait ended before a callback that
+	// waited for a CPU had run, and passed a callback that announces the
+	// stale change (Sol's review of #222). Ten seconds is a hang guard: the
+	// hub catches up in milliseconds.
+	outage := rc.CurrentState().Seq
+	for caughtUp := time.After(10 * time.Second); hubDeepgramSeq(hub) < outage; {
+		select {
+		case <-store.connected:
+			t.Fatalf("during the outage (connected=%t) the pages were told Deepgram is connected; the warning is shown: %t",
+				rc.IsConnected(), notConnectedWarning(warnings))
+		case <-caughtUp:
+			t.Fatalf("the hub never held the outage's status (seq %d); it holds %q, seq %d", outage, hubDeepgramStatus(hub), hubDeepgramSeq(hub))
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 	select {
 	case <-store.connected:
 		t.Fatalf("during the outage (connected=%t) the pages were told Deepgram is connected; the warning is shown: %t",
 			rc.IsConnected(), notConnectedWarning(warnings))
-	case <-time.After(500 * time.Millisecond):
+	default:
 	}
 	if rc.IsConnected() {
 		t.Fatal("the client reconnected, though its reconnect delay is an hour")
