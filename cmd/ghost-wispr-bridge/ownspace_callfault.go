@@ -312,7 +312,10 @@ func (c *meetClient) createSpace(ctx context.Context) (meetSpace, error) {
 	if err := c.call(ctx, http.MethodPost, "spaces", in, &sp); err != nil {
 		return meetSpace{}, err
 	}
-	return sp, sp.check()
+	if err := sp.check(); err != nil {
+		return meetSpace{}, err
+	}
+	return sp, nil
 }
 
 // space reads the space of name (spaces.get).
@@ -324,7 +327,10 @@ func (c *meetClient) space(ctx context.Context, name string) (meetSpace, error) 
 	if err := c.call(ctx, http.MethodGet, name, nil, &sp); err != nil {
 		return meetSpace{}, err
 	}
-	return sp, sp.check()
+	if err := sp.check(); err != nil {
+		return meetSpace{}, err
+	}
+	return sp, nil
 }
 
 // check refuses a space whose name or meeting URI is not Meet's.

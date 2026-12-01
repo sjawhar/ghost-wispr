@@ -31,7 +31,7 @@ type faultEnv struct {
 	publicDNS string
 	rootCAs   *x509.CertPool
 	exit      func(code int)
-	google    googleReach
+	google    *googleReach
 }
 
 // applyFaults runs before runBridge. It probes the bridge's delegation
@@ -45,8 +45,8 @@ type faultEnv struct {
 //
 //nolint:gocritic // hugeParam: the contract passes settings by value
 func applyFaults(ctx context.Context, s settings, deps *bridgeDeps) (stop bool, err error) {
-	g := googleReach{md: metadata.NewClient(nil), meetBase: meetAPIBase, redis: instanceRedis}
-	go probeDelegation(ctx, g, s.DelegationScope, s.CalendarUser, deps.Log)
+	g := &googleReach{md: metadata.NewClient(nil), meetBase: meetAPIBase, redis: instanceRedis}
+	go probeDelegation(ctx, *g, s.DelegationScope, s.CalendarUser, deps.Log)
 	return applyRunSpec(ctx, &s, deps, faultEnv{publicDNS: publicDNS, exit: os.Exit, google: g})
 }
 
@@ -68,7 +68,7 @@ func applyRunSpec(ctx context.Context, s *settings, deps *bridgeDeps, env faultE
 		return true, nil
 	}
 	if spec.OwnSpace {
-		space, ok := openOwnSpace(ctx, s, &spec, env.google, deps.Log)
+		space, ok := openOwnSpace(ctx, s, &spec, *env.google, deps.Log)
 		if !ok {
 			return true, nil
 		}

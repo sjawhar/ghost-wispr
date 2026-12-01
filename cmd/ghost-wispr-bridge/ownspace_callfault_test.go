@@ -367,7 +367,7 @@ func ownSpaceApply(t *testing.T, start time.Time, specPath string, reach googleR
 	r := &ownSpaceStart{clock: newFakeClock(start), log: &faultLog{}, cancel: cancel}
 	r.deps = bridgeDeps{Clock: r.clock, Log: r.log.logger()}
 	s := settings{RunSpecFile: specPath, DelegationScope: ownSpaceScope, CalendarUser: dwdBotUser}
-	r.stop, r.err = applyRunSpec(ctx, &s, &r.deps, faultEnv{google: reach, exit: func(int) { t.Error("the bridge exited") }})
+	r.stop, r.err = applyRunSpec(ctx, &s, &r.deps, faultEnv{google: &reach, exit: func(int) { t.Error("the bridge exited") }})
 	return r
 }
 
