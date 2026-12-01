@@ -1325,11 +1325,12 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 			case ex != nil && ex.drives, transcript.GoAheadAsks(m.Rest, projects):
 				cmd = transcript.Ask
 			case !t.IsFinal:
-				if ex != nil && !ex.answering && ex.sameCall(t, m) {
+				if ex != nil && !ex.answering && ex.sameCall(t, m) && !ex.stale(t) {
 					// It replaces what this call's earlier interim said ("Wispr,
 					// go", or a request it took back) with nothing yet, so no
 					// timer hands those words over (Sol's second review of
-					// #217).
+					// #217). A late result of the call already answered owns
+					// no turn now, and leaves the follow-up's alone (its third).
 					s.turnLocked(ex, t, "")
 				}
 				return
