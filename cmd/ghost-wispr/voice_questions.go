@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -60,14 +63,20 @@ const voiceQuestionsUsage = "usage: ghost-wispr voice questions [--since DATE] [
 // runVoiceCommand is ghost-wispr voice questions: the question log, the test
 // bed of the Concierge's answers, read from the unit's database without
 // writing to it, beside the running unit. A database it cannot read, or one
-// with no question log, exits 1 with why; wrong arguments exit 2.
+// with no question log, exits 1 with why; wrong arguments exit 2. ghost-wispr
+// voice replay is runVoiceReplay, which an interrupt stops with its report.
 func runVoiceCommand(args []string, configPath string, stdout, stderr io.Writer) int {
 	usage := func(problem string) int {
 		_, _ = fmt.Fprintf(stderr, "voice: %s\n%s\n", problem, voiceQuestionsUsage)
 		return 2
 	}
+	if len(args) >= 2 && args[1] == "replay" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runVoiceReplay(ctx, args[2:], configPath, nil, stdout, stderr)
+	}
 	if len(args) < 2 || args[1] != "questions" {
-		return usage("the subcommand is questions")
+		return usage("the subcommand is questions or replay")
 	}
 	flags := flag.NewFlagSet("voice questions", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -126,15 +135,26 @@ func parseSince(text string) (time.Time, error) {
 }
 
 // readQuestionLog reads the questions asked from since on from the unit's
-// database at dbPath, through a read-only connection: the running unit owns
-// the database, and opening it as the unit does backs it up and finishes the
-// unit's erases. While the unit runs, its write-ahead log is there and the
-// connection reads through it. With no log, the unit is stopped and its
-// database whole; a read-only connection would leave an empty log behind,
-// so the database is read as immutable, which opens no file beside it. A
-// unit that starts within that read, a few milliseconds, could checkpoint
-// under it; the command is for a person or an agent beside a running unit.
+// database at dbPath, through a read-only connection (openUnitDatabase).
 func readQuestionLog(dbPath string, since time.Time) ([]storage.VoiceQuestion, error) {
+	db, err := openUnitDatabase(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+	return storage.ReadVoiceQuestions(db, since)
+}
+
+// openUnitDatabase opens the unit's database at dbPath through a read-only
+// connection: the running unit owns the database, and opening it as the unit
+// does backs it up and finishes the unit's erases. While the unit runs, its
+// write-ahead log is there and the connection reads through it. With no log,
+// the unit is stopped and its database whole; a read-only connection would
+// leave an empty log behind, so the database is read as immutable, which
+// opens no file beside it. A unit that starts within that read, a few
+// milliseconds, could checkpoint under it; the commands that read it are for
+// a person or an agent beside a running unit.
+func openUnitDatabase(dbPath string) (*sql.DB, error) {
 	if _, err := os.Stat(dbPath); errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("no database at %s: the unit has kept nothing yet", dbPath)
 	} else if err != nil {
@@ -147,12 +167,7 @@ func readQuestionLog(dbPath string, since time.Time) ([]storage.VoiceQuestion, e
 		return nil, err
 	}
 	dsn := url.URL{Scheme: "file", Path: dbPath, RawQuery: query}
-	db, err := sql.Open("sqlite", dsn.String())
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = db.Close() }()
-	return storage.ReadVoiceQuestions(db, since)
+	return sql.Open("sqlite", dsn.String())
 }
 
 // questionLine is one question as --json prints it; first_audio_ms is null

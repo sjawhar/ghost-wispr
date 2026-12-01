@@ -1,0 +1,165 @@
+package main
+
+import (
+	"cmp"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// line is the call as the text report and the judge read it.
+func (e *envoyReport) line() string {
+	if e.Call == "lookup" {
+		text := fmt.Sprintf("%+.2f s Envoy registry lookup of %s: %s", e.AfterTo, e.Session, e.State)
+		if e.Title != "" {
+			text += fmt.Sprintf(" %q", e.Title)
+		}
+		if e.Error != "" {
+			text += " (error: " + e.Error + ")"
+		}
+		return text
+	}
+	return fmt.Sprintf("%+.2f s Envoy %s to %s [dry] event %s: %s", e.AfterTo, e.Act, e.Session, e.EventID, oneLine(e.Text))
+}
+
+// oneLine is text with its line breaks as " / ".
+func oneLine(text string) string {
+	return strings.Join(strings.Fields(strings.ReplaceAll(text, "\n", " / ")), " ")
+}
+
+// print writes the report for a person.
+func (d *replayDocument) print(w io.Writer) error {
+	var b strings.Builder
+	h := &d.Header
+	fmt.Fprintf(&b, "ghost-wispr voice replay, commit %s\n", h.Commit)
+	for _, s := range h.Sessions {
+		fmt.Fprintf(&b, "session %s (%s): %d segments, %d played\n", s.ID, s.Source, s.Segments, s.Played)
+	}
+	if h.From != "" || h.To != "" {
+		fmt.Fprintf(&b, "window: %s to %s\n", dash(h.From), dash(h.To))
+	}
+	fmt.Fprintf(&b, "input: %s\nclock: %s\n", h.Input, h.Clock)
+	for _, j := range h.Jumps {
+		fmt.Fprintf(&b, "clock jump: session %s, the segment stored %s, %.3f s into its replay, may play up to %.3f s off\n", j.Session, j.RecordedAt, j.AfterStart, j.Size)
+	}
+	fmt.Fprintf(&b, "gap shortening: %s\ntail: %s\nSpeechFinal: %s\nmodel: %s\njudge: %s\nEnvoy: %s\n", h.MaxGap, h.Tail, h.SpeechFinal, h.Model, h.Judge, h.Envoy)
+	for _, j := range h.Joined {
+		fmt.Fprintf(&b, "joined agents: session %s, %s\n", j.Session, j.Agents)
+	}
+	fmt.Fprintf(&b, "unmeasured: %s\nacts: %s\n", h.Unmeasured, h.Acts)
+	if h.Stopped != "" {
+		fmt.Fprintf(&b, "STOPPED %s\n", h.Stopped)
+	}
+	if d.Unknown != "" {
+		fmt.Fprintf(&b, "\nUNKNOWN: %s\n", d.Unknown)
+		_, err := io.WriteString(w, b.String())
+		return err
+	}
+	for i := range d.Requests {
+		d.Requests[i].print(&b)
+	}
+	if len(d.Outside) > 0 {
+		b.WriteString("\nDispatch calls in no request's span:\n")
+		for _, c := range d.Outside {
+			fmt.Fprintf(&b, "  %s %s (%d ms)%s\n", c.Method, c.Argument, c.TookMS, errNote(c.Error))
+		}
+	}
+	if len(d.Replies) > 0 {
+		b.WriteString("\nrecorded replies:\n")
+		for i := range d.Replies {
+			r := &d.Replies[i]
+			fmt.Fprintf(&b, "  %s from %s about %s: %s\n    text: %q\n", r.At, r.From, dash(r.Issue), r.outcome(), oneLine(r.Text))
+		}
+	}
+	fmt.Fprintf(&b, "\nsummary: %d of %d requests useful; %d of %d with no needs useful; judgment: %s\n",
+		d.Summary.Useful, d.Summary.Requests, d.Summary.UsefulNoNeeds, d.Summary.NoNeeds, d.Summary.Judgment)
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+func (r *replyReport) outcome() string {
+	if r.Delivered {
+		return fmt.Sprintf("delivered at %s as from %s to task %s (found by its %s)", r.ReplayedAt, r.AsFrom, r.Task, r.How)
+	}
+	return r.Why
+}
+
+func (r *requestReport) print(b *strings.Builder) {
+	needs := r.Needs
+	if needs == "" {
+		needs = "none"
+	}
+	uncertain := ""
+	if r.ClockUncertain {
+		uncertain = ", clock uncertain"
+	}
+	fmt.Fprintf(b, "\nrequest %s, session %s, %s to %s, needs %s%s\n  said: %q\n", r.ID, r.Session, r.From, r.To, needs, uncertain, r.Said)
+	b.WriteString("  heard (times after its to):\n")
+	for _, q := range r.Heard {
+		fmt.Fprintf(b, "    %+.2f s %s %s: %q -> %q\n", q.AfterTo, q.Outcome, dash(q.IssueKey), q.Heard, q.Answer)
+	}
+	b.WriteString("  Dispatch:\n")
+	for _, c := range r.Dispatch {
+		fmt.Fprintf(b, "    %+.2f s %s %s (%d ms)%s\n", c.AfterTo, c.Method, c.Argument, c.TookMS, errNote(c.Error))
+	}
+	b.WriteString("  Envoy:\n")
+	for i := range r.Envoy {
+		fmt.Fprintf(b, "    %s\n", r.Envoy[i].line())
+	}
+	b.WriteString("  spoken:\n")
+	for _, s := range r.Spoken {
+		fmt.Fprintf(b, "    %+.2f s %s: %q [%s]\n", s.AfterTo, s.Mode, s.Text, s.State)
+	}
+	b.WriteString("  held answers:\n")
+	for i := range r.Held.Delivered {
+		d := &r.Held.Delivered[i]
+		fmt.Fprintf(b, "    delivered: from %s about %s, %s\n      text: %q\n", d.From, dash(d.Issue), d.outcome(), oneLine(d.Text))
+	}
+	for _, s := range r.Held.Spoken {
+		fmt.Fprintf(b, "    spoken: %+.2f s, task %s (%s)\n", s.AfterTo, s.Task, s.IssueKey)
+	}
+	for i := range r.Held.Unused {
+		u := &r.Held.Unused[i]
+		fmt.Fprintf(b, "    unused: from %s about %s, %s\n      text: %q\n", u.From, dash(u.Issue), u.Why, oneLine(u.Text))
+	}
+	if r.FirstAudio != nil {
+		fmt.Fprintf(b, "  first audio: %+.2f s\n", *r.FirstAudio)
+	} else {
+		b.WriteString("  first audio: none\n")
+	}
+	outcomes := make([]string, 0, len(r.Outcomes))
+	for i := range r.Outcomes {
+		outcomes = append(outcomes, r.Outcomes[i].String())
+	}
+	fmt.Fprintf(b, "  accepted outcomes: %s\n  code check: %s, %s\n", strings.Join(outcomes, " | "), mark(r.CodeCheck.Useful), r.CodeCheck.Why)
+	switch {
+	case r.Judge == nil:
+		b.WriteString("  judge: not run\n")
+	case r.Judge.failed():
+		fmt.Fprintf(b, "  judge: failed, %s\n", cmp.Or(r.Judge.Error, "it gave no reason"))
+	default:
+		fmt.Fprintf(b, "  judge: %s, %s\n", mark(r.Judge.Useful), r.Judge.Why)
+	}
+	fmt.Fprintf(b, "  %s\n", r.Result)
+}
+
+func mark(useful bool) string {
+	if useful {
+		return resultUseful
+	}
+	return resultNotUseful
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func errNote(err string) string {
+	if err == "" {
+		return ""
+	}
+	return " error: " + err
+}

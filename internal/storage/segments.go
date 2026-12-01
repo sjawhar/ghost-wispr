@@ -775,6 +775,25 @@ func (s *SQLiteStore) StoredSegments(sessionID string) ([]StoredSegment, error) 
 	return getSegments(s.db, sessionID)
 }
 
+// ReadSessionTranscript reads session id and its segments, oldest first, from
+// db: the store's, or a read-only connection to the unit's database
+// (ghost-wispr voice replay). A session merged into another has no segments
+// of its own. A session db does not hold is sql.ErrNoRows.
+func ReadSessionTranscript(db *sql.DB, id string) (Session, []transcribe.Segment, error) {
+	session, err := getSession(db, id)
+	if err != nil {
+		return Session{}, nil, err
+	}
+	if session.Status == SessionMerged {
+		return session, []transcribe.Segment{}, nil
+	}
+	stored, err := getSegments(db, id)
+	if err != nil {
+		return Session{}, nil, err
+	}
+	return session, transcriptSegments(stored), nil
+}
+
 // transcriptSegments drops the storage bookkeeping from stored segments.
 func transcriptSegments(stored []StoredSegment) []transcribe.Segment {
 	segments := make([]transcribe.Segment, len(stored))

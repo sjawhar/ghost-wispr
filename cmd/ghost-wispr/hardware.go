@@ -136,6 +136,7 @@ With no subcommand, ghost-wispr runs the recorder. Subcommands:
   issue-holder KEY   print the Concierge's issue_holder answer for Dispatch issue KEY
   joined-probe       act as an agent session that joins a meeting, for the joined agents' acceptance (--invitation FILE or --wait-invitation)
   voice questions    print the meeting voice's question log: each turn the Concierge handled and how it ended (--since DATE, --json)
+  voice replay       replay recorded meetings through the meeting voice's Supervisor and Concierge, dry, and report each request of a corpus useful or not (--session, --corpus, --dry-run-acts)
   play-sound NAME    play one of Wispr's sounds (wake, answer, start or error) once on the speaker
   call-click         play one click on the speaker and print when it plays, from the speaker's ALSA delay (CALL-CLICK played_at_us=)
   kws-selftest CLIP  check the paused listener's spotter hears the start phrase in each WAV clip (-tags kws builds)
