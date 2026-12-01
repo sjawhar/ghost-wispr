@@ -73,6 +73,7 @@ func TestSettingsFromEnvReadsEachBridgeSetting(t *testing.T) {
 		ProbeDNSAddress: "10.126.0.2:53",
 		DelegationScope: mainDelegationScope, // the callfault build's alone
 		SigninFront:     true,
+		SigninFrontAddr: "127.0.0.1:8443",
 		MetadataURL:     "http://metadata.google.internal",
 	}
 	if !reflect.DeepEqual(got, want) {

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -23,9 +24,11 @@ import (
 // call's bot's (serveAudioSocket's more): at /attendee/measure/<the secret of
 // its nonce> it takes the measuring bot's connection alone; it drops the
 // call's mix that Attendee sends on it, which reaches neither the call's
-// audio nor its own end; and it carries the bot output to that bot. The
-// call's socket still takes its own bot, and neither path takes the other's
-// secret.
+// audio nor its own end, and reads on: the bot's close after 50 more
+// messages of the mix gets the bridge's answer, which a reader stuck on a
+// message it had nowhere to send never gives; and it carries the bot output
+// to that bot. The call's socket still takes its own bot, and neither path
+// takes the other's secret.
 func TestTheMeasuringSocketTakesOnlyItsBotAndDropsTheMix(t *testing.T) {
 	now := func() time.Time { return audiosocketNow }
 	in := make(chan audioIn, 16)
@@ -106,6 +109,22 @@ func TestTheMeasuringSocketTakesOnlyItsBotAndDropsTheMix(t *testing.T) {
 		t.Fatalf("the measuring bot's mix reached the call's audio: %+v", a)
 	case <-time.After(100 * time.Millisecond):
 	}
+
+	for range 50 {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(mix)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, _, err = conn.ReadMessage()
+	var closed *websocket.CloseError
+	if !errors.As(err, &closed) {
+		t.Fatalf("the bot's close got no answer (%v): the measuring socket's reader no longer reads what its bot sends", err)
+	}
+	clockWaitFor(t, func() bool { return !measure.Connected() }, "the measuring socket to let its closed bot go")
 
 	if _, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1); err != nil {
 		t.Fatalf("the call's socket beside it refused its own bot: %v", err)

@@ -19,6 +19,11 @@ import (
 // (the sign-in contract, section 1).
 const mainDelegationScope = "https://www.googleapis.com/auth/meetings.space.created"
 
+// mainMeasureSocketAnswer is serveBridge's answer to a POST at measure_bot's
+// socket path: 405, as the callfault build mounts that socket there for GET
+// alone.
+const mainMeasureSocketAnswer = http.StatusMethodNotAllowed
+
 // faultLog is a botLogs read by severity too.
 type faultLog struct{ botLogs }
 

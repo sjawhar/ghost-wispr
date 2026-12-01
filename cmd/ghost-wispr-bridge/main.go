@@ -155,7 +155,7 @@ func serveBridge(ctx context.Context, s *settings, log *slog.Logger) error {
 		}
 	}
 	if s.SigninFront {
-		if err := listen("sign-in front port", signinFrontAddr); err != nil {
+		if err := listen("sign-in front port", s.SigninFrontAddr); err != nil {
 			return err
 		}
 	}
@@ -299,8 +299,11 @@ type settings struct {
 	DelegationScope string
 
 	// SigninFront is GHOST_WISPR_SIGNIN_FRONT=1: the bridge serves the
-	// sign-in page's front (signinfront.go).
+	// sign-in page's front (signinfront.go) on SigninFrontAddr.
 	SigninFront bool
+	// SigninFrontAddr is where the front listens, signinFrontAddr. Not a
+	// setting: a test points it at a free port.
+	SigninFrontAddr string
 
 	// MetadataURL is the base URL of Cloud Run's metadata server. Not a
 	// setting: a test points it at its fake.
@@ -373,6 +376,7 @@ func settingsFromEnv(getenv func(string) string) (settings, error) {
 		ProbeDNSAddress: strings.TrimSpace(getenv("BRIDGE_PROBE_DNS_ADDRESS")),
 		DelegationScope: delegationScope(str),
 		SigninFront:     getenv("GHOST_WISPR_SIGNIN_FRONT") == "1",
+		SigninFrontAddr: signinFrontAddr,
 		MetadataURL:     metadataURL,
 	}
 	if len(s.OrgDomains) == 0 {

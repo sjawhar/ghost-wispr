@@ -4,6 +4,7 @@ package main
 
 import (
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,10 @@ import (
 // mainTestEnv: none, as the release build does not read
 // BRIDGE_DELEGATION_SCOPE (the sign-in contract, section 1).
 const mainDelegationScope = ""
+
+// mainMeasureSocketAnswer is serveBridge's answer to a POST at measure_bot's
+// socket path: 404, as the release build has no measuring socket.
+const mainMeasureSocketAnswer = http.StatusNotFound
 
 // faultRunSpecSymbols are functions of the callfault build's run spec path:
 // the run spec's reader, its calendar of one event, the fake Pi, the network
