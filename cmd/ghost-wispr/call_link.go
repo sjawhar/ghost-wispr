@@ -214,6 +214,12 @@ type linkConn struct {
 	conn   *websocket.Conn
 	bridge server.CallBridge
 	heard  atomic.Int64 // when the bridge's last message came, Unix nanoseconds on the link's clock
+	// first is held by the reader from the moment it hears a text message
+	// until it has queued or dropped it, as long as no control is queued
+	// yet; the bridge's hello deadline takes it, so it sees a hello the
+	// reader heard in time but had not yet queued (Sol's second review of
+	// #223).
+	first sync.Mutex
 	// dropped counts the messages the reader did not take: an unreadable
 	// one, a frame Frames had no room for, a later hello. Only the reader
 	// writes it, and Serve reads it once the reader has ended.
@@ -295,19 +301,22 @@ func (l *piLink) Serve(ctx context.Context, conn *websocket.Conn, bridge server.
 	l.state.lost(why)
 }
 
-// run takes the bridge's hello, due by helloBy, then keeps the link until it
-// ends, and gives the close to send and why the link ended. A hello is on
-// time when the reader heard it by helloBy, whether run takes it before or
-// after the deadline comes: run can reach its select late, with the hello
-// and the deadline both ready, and a select picks either (Sol's review of
-// #223).
+// run takes the bridge's hello, due before helloBy, then keeps the link
+// until it ends, and gives the close to send and why the link ended. A hello
+// is on time when the reader heard it before helloBy, whether run takes it
+// before or after the deadline comes (Sol's reviews of #223): run can reach
+// its select late, with the hello and the deadline both ready, and a select
+// picks either; and the reader can have heard the hello and not yet queued
+// it, so at the deadline run takes lc.first, which the reader holds from a
+// message's arrival until it is queued or dropped. A message the reader
+// hears after that is heard at or after helloBy, and is late.
 func (l *piLink) run(ctx context.Context, lc *linkConn, q *call.SendQueue, controls <-chan heardControl, readDone, writeFailed <-chan struct{}, helloBy time.Time) (code int, text, why string) {
 	var hello heardControl
 	take := func(hc heardControl) (code int, why string, ok bool) {
 		switch {
 		case hc.c.Type != call.TypeHello:
 			return websocket.CloseProtocolError, "no_hello_first", false
-		case hc.at.After(helloBy):
+		case !hc.at.Before(helloBy):
 			return websocket.CloseGoingAway, "no_hello", false
 		}
 		hello = hc
@@ -329,13 +338,20 @@ func (l *piLink) run(ctx context.Context, lc *linkConn, q *call.SendQueue, contr
 			if l.clock.Now().Before(helloBy) {
 				continue
 			}
+			lc.first.Lock() // a message heard before now is queued by now
+			var hc heardControl
+			queued := false
 			select {
-			case hc := <-controls: // heard in time, maybe, and not yet taken
-				if code, why, ok := take(hc); !ok {
-					return code, "", why
-				}
+			case hc = <-controls:
+				queued = true
 			default:
+			}
+			lc.first.Unlock()
+			if !queued {
 				return websocket.CloseGoingAway, "", "no_hello"
+			}
+			if code, why, ok := take(hc); !ok {
+				return code, "", why
 			}
 		}
 	}
@@ -412,11 +428,14 @@ func earlier(a, b time.Time) time.Time {
 // to Frames, and each control message to the loop, but a hello after the
 // first: the hello comes once on a connection, so a later one is dropped. A
 // pong's round trip is counted here too, in the connection's order, so a
-// frame read after it finds it counted.
+// frame read after it finds it counted. Until a control is queued, it holds
+// lc.first from a text message's arrival until it is queued or dropped, so
+// the hello deadline sees a hello heard in time (run); the queue is empty
+// then, so queuing the first control never waits.
 func (l *piLink) read(ctx context.Context, lc *linkConn, controls chan<- heardControl) error {
 	var buf bytes.Buffer
 	var f call.Frame // reused: the call input copies what it takes
-	helloSeen := false
+	helloSeen, queuedOne := false, false
 	for {
 		kind, r, err := lc.conn.NextReader()
 		if err != nil {
@@ -426,33 +445,51 @@ func (l *piLink) read(ctx context.Context, lc *linkConn, controls chan<- heardCo
 		if _, err := buf.ReadFrom(r); err != nil {
 			return err
 		}
-		at := l.clock.Now()
-		lc.heard.Store(at.UnixNano())
-		if kind == websocket.BinaryMessage {
-			if !l.frame(buf.Bytes(), &f, at) {
-				lc.dropped++
-			}
-			continue
+		first := kind != websocket.BinaryMessage && !queuedOne
+		if first {
+			lc.first.Lock()
 		}
-		c, err := call.ParseControl(buf.Bytes())
-		if err != nil || (c.Type == call.TypeHello && helloSeen) {
+		queued, err := l.heard(ctx, lc, kind, buf.Bytes(), &f, controls, &helloSeen)
+		if first {
+			lc.first.Unlock()
+			queuedOne = queued
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// heard takes one message of kind, b, heard now on the link's clock, and
+// reports whether it queued a control.
+func (l *piLink) heard(ctx context.Context, lc *linkConn, kind int, b []byte, f *call.Frame, controls chan<- heardControl, helloSeen *bool) (bool, error) {
+	at := l.clock.Now()
+	lc.heard.Store(at.UnixNano())
+	if kind == websocket.BinaryMessage {
+		if !l.frame(b, f, at) {
 			lc.dropped++
-			continue
 		}
-		helloSeen = helloSeen || c.Type == call.TypeHello
-		if c.Pong != nil {
-			// The pong echoes the ping's send time on the Pi's clock, so the
-			// round trip needs no offset. One that echoes a later time is
-			// not a ping's.
-			if rtt := at.Sub(time.UnixMicro(c.Pong.PiClockUS)); rtt >= 0 {
-				l.state.pinged(rtt)
-			}
+		return false, nil
+	}
+	c, err := call.ParseControl(b)
+	if err != nil || (c.Type == call.TypeHello && *helloSeen) {
+		lc.dropped++
+		return false, nil
+	}
+	*helloSeen = *helloSeen || c.Type == call.TypeHello
+	if c.Pong != nil {
+		// The pong echoes the ping's send time on the Pi's clock, so the
+		// round trip needs no offset. One that echoes a later time is not a
+		// ping's.
+		if rtt := at.Sub(time.UnixMicro(c.Pong.PiClockUS)); rtt >= 0 {
+			l.state.pinged(rtt)
 		}
-		select {
-		case controls <- heardControl{c: c, at: at}:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	}
+	select {
+	case controls <- heardControl{c: c, at: at}:
+		return true, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
 	}
 }
 
