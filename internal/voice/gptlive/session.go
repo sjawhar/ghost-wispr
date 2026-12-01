@@ -300,10 +300,17 @@ type session struct {
 	pendingDone         bool
 	delegations         map[string]bool
 	lastAppliedRevision uint64 // newest RoomView revision a delegation applied
-	// openDelegations counts delegations from arrival until they resolve,
-	// silently or with their result (speechStarted).
-	openDelegations int
-	turn            strings.Builder // heard since the last EventUserTurn, for the record only
+	// openDelegations holds the delegations from arrival until they resolve,
+	// silently or with their result (speechStarted). A result resolves its
+	// delegation where the reader reads the server's acknowledgement of its
+	// last frame (resolve, completes), in the order of the server's events: a
+	// speech after that acknowledgement never finds it open, however long
+	// the goroutine that delivered it waits for a CPU (Sol's review of #219).
+	openDelegations map[string]bool
+	// completes holds, by client event id, the delegation whose result that
+	// frame ends (appendAll).
+	completes map[string]string
+	turn      strings.Builder // heard since the last EventUserTurn, for the record only
 	// causedSpeech says the client did something since the last speech began
 	// that can explain the next one: a delegation reached it, or a context
 	// append (a result, a line of the Supervisor's, a delegation's close, the
@@ -321,21 +328,23 @@ var _ voice.Session = (*session)(nil)
 func newSession(ctx context.Context, cfg Config, x *voice.Exchange, conn *websocket.Conn) *session {
 	sctx, cancel := context.WithCancel(ctx)
 	s := &session{
-		cfg:          cfg,
-		x:            *x,
-		conn:         conn,
-		log:          cfg.Logger.With("session_id", x.SessionID),
-		ctx:          sctx,
-		cancel:       cancel,
-		events:       make(chan voice.Event, 64),
-		started:      make(chan struct{}),
-		startErr:     make(chan error, 1),
-		ended:        make(chan struct{}),
-		serverClosed: make(chan struct{}),
-		finished:     make(chan struct{}),
-		pending:      map[string]chan error{},
-		delegations:  map[string]bool{},
-		evWake:       make(chan struct{}, 1),
+		cfg:             cfg,
+		x:               *x,
+		conn:            conn,
+		log:             cfg.Logger.With("session_id", x.SessionID),
+		ctx:             sctx,
+		cancel:          cancel,
+		events:          make(chan voice.Event, 64),
+		started:         make(chan struct{}),
+		startErr:        make(chan error, 1),
+		ended:           make(chan struct{}),
+		serverClosed:    make(chan struct{}),
+		finished:        make(chan struct{}),
+		pending:         map[string]chan error{},
+		delegations:     map[string]bool{},
+		openDelegations: map[string]bool{},
+		completes:       map[string]string{},
+		evWake:          make(chan struct{}, 1),
 	}
 	if x.Room != nil {
 		s.lastAppliedRevision = x.Room().Revision
@@ -595,16 +604,30 @@ func (s *session) send(event any) error {
 type appendItem struct{ typ, content string }
 
 // appendAll sends items on delegationID (nil for the whole session), in
-// order, then waits until the server has acknowledged each.
+// order, then waits until the server has acknowledged each. Every item's
+// client event id is known before the first is sent, so the acknowledgement
+// of a delegation's result can end the delegation only once the server has
+// acknowledged all of it (resolve).
 func (s *session) appendAll(ctx context.Context, delegationID *string, items []appendItem) error {
-	waits := make([]chan error, 0, len(items))
-	for _, item := range items {
-		id, ack := s.track()
-		if err := s.send(contextAppend{Type: item.typ, EventID: id, DelegationID: delegationID, Content: item.content}); err != nil {
-			s.resolve(id, nil)
+	ids := make([]string, len(items))
+	waits := make([]chan error, len(items))
+	for i := range items {
+		ids[i], waits[i] = s.track()
+	}
+	if delegationID != nil {
+		s.mu.Lock()
+		for _, id := range ids {
+			s.completes[id] = *delegationID
+		}
+		s.mu.Unlock()
+	}
+	for i, item := range items {
+		if err := s.send(contextAppend{Type: item.typ, EventID: ids[i], DelegationID: delegationID, Content: item.content}); err != nil {
+			for _, id := range ids[i:] {
+				s.resolve(id, nil)
+			}
 			return err
 		}
-		waits = append(waits, ack)
 	}
 	for _, ack := range waits {
 		select {
@@ -644,7 +667,9 @@ func (s *session) newIDLocked() string {
 }
 
 // resolve answers the command with client event id, and reports whether
-// one was awaited.
+// one was awaited. The last frame of a delegation's result it answers ends
+// that delegation (openDelegations), here, as the reader reads the server's
+// events.
 func (s *session) resolve(id string, err error) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -653,10 +678,29 @@ func (s *session) resolve(id string, err error) bool {
 		delete(s.pending, id)
 		ack <- err
 	}
+	if d, ends := s.completes[id]; ends {
+		delete(s.completes, id)
+		if !s.awaitsLocked(d) {
+			delete(s.openDelegations, d)
+		}
+	}
 	return ok
 }
 
+// awaitsLocked reports whether a frame of delegation d's result still waits
+// for its acknowledgement.
+func (s *session) awaitsLocked(d string) bool {
+	for _, other := range s.completes {
+		if other == d {
+			return true
+		}
+	}
+	return false
+}
+
 // failPending answers every awaited command with err, and every later one.
+// A delegation whose result it fails ends as its delivery returns
+// (resolved).
 func (s *session) failPending(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -664,6 +708,7 @@ func (s *session) failPending(err error) {
 		ack <- err
 		delete(s.pending, id)
 	}
+	clear(s.completes)
 	s.pendingDone = true
 }
 
@@ -866,14 +911,15 @@ func (s *session) onAudio(delta string) {
 	}
 }
 
-// resolved records that a delegation ended, silently or with its result. It
-// marks no cause: the frame that ended it did, as it was written (send).
-// Marking one here, after the send, would land after the speech that frame
-// caused had begun and been counted, and the next speech, GPT-Live's own,
-// would inherit it.
-func (s *session) resolved() {
+// resolved records that delegation id ended, silently or with its result,
+// unless the acknowledgement of its result's last frame already did
+// (resolve). It marks no cause: the frame that ended it did, as it was
+// written (send). Marking one here, after the send, would land after the
+// speech that frame caused had begun and been counted, and the next speech,
+// GPT-Live's own, would inherit it.
+func (s *session) resolved(id string) {
 	s.mu.Lock()
-	s.openDelegations--
+	delete(s.openDelegations, id)
 	s.mu.Unlock()
 }
 
@@ -890,7 +936,7 @@ func (s *session) speechStarted() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	caused := s.causedSpeech.Swap(false)
-	return s.openDelegations == 0 && !caused
+	return len(s.openDelegations) == 0 && !caused
 }
 
 // onHeard keeps what GPT-Live heard the room say, for the user-turn record
@@ -962,7 +1008,7 @@ func (s *session) onDelegation(ev *serverEvent) {
 		return
 	}
 	s.delegations[id] = true
-	s.openDelegations++
+	s.openDelegations[id] = true
 	s.causedSpeech.Store(true) // a delegation reached the client
 	s.wg.Add(1)
 	s.mu.Unlock()
@@ -982,7 +1028,7 @@ func (s *session) ask(id string, arrival *voice.RoomView) {
 	handed := false
 	defer func() {
 		if !handed {
-			s.resolved()
+			s.resolved(id)
 		}
 	}()
 	s.suppressAck(id)
@@ -1134,7 +1180,7 @@ func (s *session) completeSilently(id string) {
 }
 
 func (s *session) answer(call voice.ToolCall) {
-	defer s.resolved() // its result recorded its cause as it was written (send)
+	defer s.resolved(call.ID) // its result recorded its cause as it was written (send)
 	result, err := s.x.Tools.Run(s.ctx, call)
 	if s.ctx.Err() != nil {
 		return
@@ -1282,7 +1328,10 @@ type player struct {
 	muted   bool      // drop the model's audio until it pauses: an interrupted speech
 	cut     bool      // end the speech under way now
 	stopped bool      // the session closed: nothing more plays
-	held    bool      // the speech push began waits for release: its cause is not yet judged
+	// heldAt is where, in queue, the audio of a speech push began starts,
+	// while that speech waits for release; -1 when none waits. The audio
+	// before it, of the speech before, plays on (Sol's review of #219).
+	heldAt int
 	// Every sample the model sends is counted once on arrival and once again
 	// on the path it takes, each where it happens, never derived from the
 	// others: recvFrames must equal the sum of the rest, and a path that
@@ -1298,7 +1347,7 @@ type player struct {
 }
 
 func newPlayer(s *session) *player {
-	return &player{s: s, wake: make(chan struct{}, 1), changed: make(chan struct{})}
+	return &player{s: s, wake: make(chan struct{}, 1), changed: make(chan struct{}), heldAt: -1}
 }
 
 // reportAudio logs every sample the model has sent this session and where
@@ -1355,7 +1404,7 @@ func (p *player) push(pcm []int16, now time.Time) bool {
 		}
 		return false
 	}
-	p.muted, p.held = false, true
+	p.muted, p.heldAt = false, len(p.queue)
 	p.enqueueLocked(pcm)
 	return true
 }
@@ -1363,7 +1412,7 @@ func (p *player) push(pcm []int16, now time.Time) bool {
 // release lets the speech push began play.
 func (p *player) release() {
 	p.mu.Lock()
-	p.held = false
+	p.heldAt = -1
 	p.mu.Unlock()
 	signal(p.wake)
 }
@@ -1373,6 +1422,17 @@ func (p *player) enqueueLocked(pcm []int16) {
 	p.queue = append(p.queue, pcm...)
 	if over := len(p.queue) - maxQueuedAudio; over > 0 {
 		p.queue = p.queue[over:]
+		if p.heldAt > 0 {
+			p.heldAt = max(p.heldAt-over, 0)
+		}
+	}
+}
+
+// dropQueueLocked drops every sample queued, a held speech's with the rest.
+func (p *player) dropQueueLocked() {
+	p.queue = nil
+	if p.heldAt > 0 {
+		p.heldAt = 0
 	}
 }
 
@@ -1389,7 +1449,8 @@ func audible(pcm []int16) bool {
 // under way: the session is closing.
 func (p *player) stop() {
 	p.mu.Lock()
-	p.queue, p.muted, p.cut, p.stopped = nil, true, true, true
+	p.dropQueueLocked()
+	p.muted, p.cut, p.stopped = true, true, true
 	p.mu.Unlock()
 	signal(p.wake)
 }
@@ -1408,7 +1469,8 @@ func (p *player) dropping(now time.Time) bool {
 // rest of it as it arrives.
 func (p *player) interrupt() {
 	p.mu.Lock()
-	p.queue, p.muted, p.cut = nil, true, true
+	p.dropQueueLocked()
+	p.muted, p.cut = true, true
 	p.mu.Unlock()
 	signal(p.wake)
 }
@@ -1462,14 +1524,18 @@ func (p *player) run() {
 		p.mu.Lock()
 		cut := p.cut
 		p.cut = false
-		n := 0
-		if !p.held {
-			n = min(len(p.queue), writeFrame)
+		avail := len(p.queue)
+		if p.heldAt >= 0 {
+			avail = p.heldAt // the audio before the held speech's plays on
 		}
+		n := min(avail, writeFrame)
 		var frame []byte
 		if n > 0 {
 			frame = pcm16Bytes(p.queue[:n])
 			p.queue = p.queue[n:]
+			if p.heldAt >= 0 {
+				p.heldAt -= n
+			}
 		}
 		idle := time.Since(p.last)
 		p.mu.Unlock()
@@ -1496,7 +1562,8 @@ func (p *player) run() {
 				// The Supervisor cancelled the voice input: the rest of this
 				// speech does not play.
 				p.mu.Lock()
-				p.queue, p.muted = nil, true
+				p.dropQueueLocked()
+				p.muted = true
 				p.mu.Unlock()
 				end()
 			}
