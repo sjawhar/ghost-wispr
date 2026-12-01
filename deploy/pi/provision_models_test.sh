@@ -135,12 +135,14 @@ assert_models() {
     'providers.vertex.location: global' \
     'providers.vertex.auth.kind: google' \
     'providers.vertex.labels.owner: sjawhar' \
+    'providers.vertex.labels.project: infra' \
     'providers.vertex.labels.stream: agents-no-stream' \
     'providers.vertex-us.api: vertex' \
     "providers.vertex-us.project: $PI_GCP_PROJECT" \
     'providers.vertex-us.location: us' \
     'providers.vertex-us.auth.kind: google' \
     'providers.vertex-us.labels.owner: sjawhar' \
+    'providers.vertex-us.labels.project: infra' \
     'providers.vertex-us.labels.stream: agents-no-stream' \
     'providers.openai.api: openai' \
     'providers.openai.auth.kind: openai_wif' \

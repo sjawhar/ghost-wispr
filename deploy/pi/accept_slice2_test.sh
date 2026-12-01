@@ -170,7 +170,7 @@ done
 # dropped must fail the self-test, whose drifts include a provider with no labels.
 for provider in vertex vertex-us; do
   source_text=$(<"$driver")
-  needle=".labels == {\"owner\": \$plan[\"providers.$provider.labels.owner\"], \"stream\": \$plan[\"providers.$provider.labels.stream\"]}"
+  needle=".labels == {\"owner\": \$plan[\"providers.$provider.labels.owner\"], \"project\": \$plan[\"providers.$provider.labels.project\"], \"stream\": \$plan[\"providers.$provider.labels.stream\"]}"
   [[ "$source_text" == *"$needle"* ]] || fail "could not plant the mutation of the $provider labels comparison"
   printf '%s' "${source_text/"$needle"/true}" >"$mutated_driver"
   if bash "$mutated_driver" --self-test >/dev/null 2>&1; then

@@ -98,6 +98,36 @@ func TestThePiConfigSearchesOnVertexAIUntilTheGatewayAdmitsThePi(t *testing.T) {
 	}
 }
 
+// TestThePiConfigLabelsItsGeminiSpendWithItsOwnerProjectAndStream fails if
+// the office Pi's config does not name its Vertex AI providers vertex and
+// vertex-us, or if a generate call on one of its Vertex AI providers would
+// carry labels other than exactly owner sjawhar, project infra (the Dispatch
+// project of the recorder's work) and stream agents-no-stream: Vertex AI
+// copies them into Cloud Billing, which attributes the Pi's Gemini spend by
+// them (dispatch://INFRA-1027).
+func TestThePiConfigLabelsItsGeminiSpendWithItsOwnerProjectAndStream(t *testing.T) {
+	clearVoiceEnv(t)
+	cfg, _, err := Load(piConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"vertex", "vertex-us"} {
+		if p, ok := cfg.Providers[name]; !ok || p.API != APIVertex {
+			t.Errorf("the Pi's config has no Vertex AI provider %s: %+v", name, p)
+		}
+	}
+	want := map[string]string{"owner": "sjawhar", "project": "infra", "stream": "agents-no-stream"}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Providers)) {
+		p := cfg.Providers[name]
+		if p.API != APIVertex {
+			continue
+		}
+		if got := p.GenerateLabels(); !maps.Equal(got, want) {
+			t.Errorf("a generate call on %s carries the labels %v, want %v", name, got, want)
+		}
+	}
+}
+
 // TestThePiConfigTurnsEnvoyOnAtTheHub fails if the office Pi's config does not
 // publish to the Envoy hub it names (envoy_enabled, envoy_hub_url), or does not
 // have the Concierge ask an issue's agent through that hub's listener
