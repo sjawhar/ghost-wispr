@@ -313,8 +313,8 @@ assert_running_models() {
 # it, so the template keeps the gateway's entry commented out (deploy/pi/files/ghost-wispr.yaml).
 # shellcheck disable=SC2016 # $project and $plan are jq variables, which assert_running_providers passes.
 expected_running_providers=(
-  'vertex|.api == "vertex" and .project == $project and .location == "global" and .auth.kind == "google" and .labels == {"owner": $plan["providers.vertex.labels.owner"], "stream": $plan["providers.vertex.labels.stream"]}'
-  'vertex-us|.api == "vertex" and .project == $project and .location == "us" and .auth.kind == "google" and .labels == {"owner": $plan["providers.vertex-us.labels.owner"], "stream": $plan["providers.vertex-us.labels.stream"]}'
+  'vertex|.api == "vertex" and .project == $project and .location == "global" and .auth.kind == "google" and .labels == {"owner": $plan["providers.vertex.labels.owner"], "project": $plan["providers.vertex.labels.project"], "stream": $plan["providers.vertex.labels.stream"]}'
+  'vertex-us|.api == "vertex" and .project == $project and .location == "us" and .auth.kind == "google" and .labels == {"owner": $plan["providers.vertex-us.labels.owner"], "project": $plan["providers.vertex-us.labels.project"], "stream": $plan["providers.vertex-us.labels.stream"]}'
   'openai|.api == "openai" and .auth.kind == "openai_wif" and .auth.identity_provider_id == $plan["providers.openai.auth.identity_provider_id"] and .auth.service_account_id == $plan["providers.openai.auth.service_account_id"]'
   'deepgram|.api == "deepgram" and .auth.kind == "api_key" and .auth.env == "GHOST_WISPR_DEEPGRAM_API_KEY"'
 )
@@ -324,8 +324,8 @@ readonly plan_yaml=$script_dir/files/ghost-wispr.yaml
 # The template's settings that expected_running_providers compares with as $plan["<path>"].
 readonly plan_provider_paths=(
   providers.openai.auth.identity_provider_id providers.openai.auth.service_account_id
-  providers.vertex.labels.owner providers.vertex.labels.stream
-  providers.vertex-us.labels.owner providers.vertex-us.labels.stream
+  providers.vertex.labels.owner providers.vertex.labels.project providers.vertex.labels.stream
+  providers.vertex-us.labels.owner providers.vertex-us.labels.project providers.vertex-us.labels.stream
 )
 
 # plan_provider_settings < YAML: prints as one JSON object each setting of plan_provider_paths that
@@ -1196,9 +1196,11 @@ EOF
       "gptlive": "openai/gpt-live-1", "dgagent_provider": "deepgram"},
     "providers": {
       "vertex": {"api": "vertex", "project": $project, "location": "global", "auth": {"kind": "google"},
-        "labels": {"owner": $plan["providers.vertex.labels.owner"], "stream": $plan["providers.vertex.labels.stream"]}},
+        "labels": {"owner": $plan["providers.vertex.labels.owner"], "project": $plan["providers.vertex.labels.project"],
+          "stream": $plan["providers.vertex.labels.stream"]}},
       "vertex-us": {"api": "vertex", "project": $project, "location": "us", "auth": {"kind": "google"},
-        "labels": {"owner": $plan["providers.vertex-us.labels.owner"], "stream": $plan["providers.vertex-us.labels.stream"]}},
+        "labels": {"owner": $plan["providers.vertex-us.labels.owner"], "project": $plan["providers.vertex-us.labels.project"],
+          "stream": $plan["providers.vertex-us.labels.stream"]}},
       "openai": {"api": "openai", "auth": {"kind": "openai_wif",
         "identity_provider_id": $plan["providers.openai.auth.identity_provider_id"],
         "service_account_id": $plan["providers.openai.auth.service_account_id"]}},
@@ -1216,15 +1218,17 @@ EOF
   assert_running_providers "$good_running_config" || fail 'A8 self-test rejected the running providers of the plan'
   # Each id below is well formed and not the template's: OpenAI's ids of another workload identity.
   # A provider the plan does not name, the gateway the template keeps commented out, fails as well,
-  # as do a Vertex AI provider with no labels (a build that ignores them), another label value, or
-  # a label the plan does not set.
+  # as do a Vertex AI provider with no labels (a build that ignores them), one with no project
+  # label, another label value, or a label the plan does not set.
   for drift in '.providers.vertex.project = "other-project"' '.providers["vertex-us"].location = "global"' \
     '.providers.gateway = {"api": "openai", "url": "https://gateway.example.test/v1", "auth": {"kind": "google_id_token", "audience": "example-gateway"}}' \
     '.providers.openai.auth.kind = "api_key"' 'del(.providers.openai.auth.service_account_id)' \
     '.providers.openai.auth.identity_provider_id = "idp-other"' '.providers.openai.auth.service_account_id = "sa-other"' \
     'del(.providers.vertex.labels)' 'del(.providers["vertex-us"].labels)' \
+    'del(.providers.vertex.labels.project)' 'del(.providers["vertex-us"].labels.project)' \
     '.providers.vertex.labels.owner = "other-owner"' '.providers.vertex.labels.stream = "other-stream"' \
     '.providers["vertex-us"].labels.owner = "other-owner"' '.providers["vertex-us"].labels.stream = "other-stream"' \
+    '.providers.vertex.labels.project = "other-project"' '.providers["vertex-us"].labels.project = "other-project"' \
     '.providers.vertex.labels.extra = "other"' '.providers["vertex-us"].labels.extra = "other"' \
     '.providers.deepgram.auth.env = "DEEPGRAM_KEY"' 'del(.providers.deepgram)' 'del(.providers)'; do
     if assert_running_providers "$(jq -c "$drift" <<<"$good_running_config")" 2>/dev/null; then

@@ -901,9 +901,10 @@ in `theorem-agent-infra` at `global` and at the `us` multi-region, signed in wit
 workload identity; `openai`, by OpenAI workload identity; and `deepgram`, by the key that the
 nightly update reads from Secret Manager into `.env` as `GHOST_WISPR_DEEPGRAM_API_KEY` ("The Pi's
 secrets"). Both Vertex AI providers carry
-the labels `owner: sjawhar` and `stream: agents-no-stream`: every Gemini generate call (the
-Concierge, summaries, speech) sends them, and Vertex AI copies them into Cloud Billing, so the Pi's
-Gemini spend is attributed to its owner and stream (dispatch://INFRA-1027); search's embeddings
+the labels `owner: sjawhar`, `project: infra` and `stream: agents-no-stream`: every Gemini generate
+call (the Concierge, summaries, speech) sends them, and Vertex AI copies them into Cloud Billing, so
+the Pi's Gemini spend is attributed to its owner, Dispatch project and stream
+(dispatch://INFRA-1027); search's embeddings
 carry none. The model gateway's `gateway` entry is there commented out, until the gateway admits
 the Pi ("The model gateway"). Its roles:
 `deepgram/nova-3` for live and batch transcription,

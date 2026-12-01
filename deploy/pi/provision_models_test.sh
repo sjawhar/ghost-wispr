@@ -67,8 +67,8 @@ readonly hub_url="http://$hub_host:9020"
 
 # The Pi's two secrets in Secret Manager, which update.sh reads each night through these settings:
 # each name starts with operator-only-, the prefix that holds every box identity off a secret of the
-# project, so no box can read the Pi's Deepgram key or Dispatch token or add a version of either
-# (dispatch://INFRA-5935/spec R3). provision.sh joins the tailnet with the client id and the service
+# project, so no box can read the Pi's Deepgram key or Dispatch token or add a version of either.
+# provision.sh joins the tailnet with the client id and the service
 # account's unique ID, each one token.
 for variable in PI_DEEPGRAM_SECRET PI_DISPATCH_TOKEN_SECRET; do
   [[ ${!variable:-} =~ ^operator-only-[a-z0-9-]+$ ]] \
@@ -135,12 +135,14 @@ assert_models() {
     'providers.vertex.location: global' \
     'providers.vertex.auth.kind: google' \
     'providers.vertex.labels.owner: sjawhar' \
+    'providers.vertex.labels.project: infra' \
     'providers.vertex.labels.stream: agents-no-stream' \
     'providers.vertex-us.api: vertex' \
     "providers.vertex-us.project: $PI_GCP_PROJECT" \
     'providers.vertex-us.location: us' \
     'providers.vertex-us.auth.kind: google' \
     'providers.vertex-us.labels.owner: sjawhar' \
+    'providers.vertex-us.labels.project: infra' \
     'providers.vertex-us.labels.stream: agents-no-stream' \
     'providers.openai.api: openai' \
     'providers.openai.auth.kind: openai_wif' \
