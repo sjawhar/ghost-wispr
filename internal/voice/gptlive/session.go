@@ -833,7 +833,13 @@ func (s *session) onClosed(_ string, started bool) {
 }
 
 // onAudio queues the model's speech to play, unless the session is closing:
-// the playback gate.
+// the playback gate. A speech it begins plays only once the client has
+// judged its cause, and reported a speech that answered the room by itself
+// (Exchange.Answered): the Supervisor judges the speech, at the end the
+// speaker reports, against the question it answered, which that report
+// records. A speech that played first could end before the report, and be
+// judged without it; on a loaded machine the reply to GPT-Live's own "What is
+// its key?" was then no reply (dispatch://INFRA-6969).
 func (s *session) onAudio(delta string) {
 	s.mu.Lock()
 	closing := s.closing
@@ -856,6 +862,7 @@ func (s *session) onAudio(delta string) {
 		if s.speechStarted() && s.x.Answered != nil {
 			s.x.Answered(now) // outside the session's lock: it locks the Supervisor
 		}
+		s.player.release()
 	}
 }
 
@@ -1275,6 +1282,7 @@ type player struct {
 	muted   bool      // drop the model's audio until it pauses: an interrupted speech
 	cut     bool      // end the speech under way now
 	stopped bool      // the session closed: nothing more plays
+	held    bool      // the speech push began waits for release: its cause is not yet judged
 	// Every sample the model sends is counted once on arrival and once again
 	// on the path it takes, each where it happens, never derived from the
 	// others: recvFrames must equal the sum of the rest, and a path that
@@ -1308,8 +1316,10 @@ func (p *player) reportAudio() {
 		"muted_ms", ms(muted), "quiet_ms", ms(quiet), "stopped_ms", ms(stopped))
 }
 
-// push queues the model's audio and reports whether it starts a speech.
-// GPT-Live's audio plays as it comes: its output carries no response or item
+// push queues the model's audio and reports whether it starts a speech. A
+// speech it starts waits only until onAudio has judged its cause (release):
+// it starts that much later, and none of its audio is dropped. GPT-Live's
+// audio otherwise plays as it comes: its output carries no response or item
 // id and has no completion event, so no client rule can tell a delegation's
 // acknowledgement from an answer, and every hold tried either clipped a real
 // answer or let an acknowledgement through (Sol's nineteenth review of #191,
@@ -1345,9 +1355,17 @@ func (p *player) push(pcm []int16, now time.Time) bool {
 		}
 		return false
 	}
-	p.muted = false
+	p.muted, p.held = false, true
 	p.enqueueLocked(pcm)
 	return true
+}
+
+// release lets the speech push began play.
+func (p *player) release() {
+	p.mu.Lock()
+	p.held = false
+	p.mu.Unlock()
+	signal(p.wake)
 }
 
 func (p *player) enqueueLocked(pcm []int16) {
@@ -1444,7 +1462,10 @@ func (p *player) run() {
 		p.mu.Lock()
 		cut := p.cut
 		p.cut = false
-		n := min(len(p.queue), writeFrame)
+		n := 0
+		if !p.held {
+			n = min(len(p.queue), writeFrame)
+		}
 		var frame []byte
 		if n > 0 {
 			frame = pcm16Bytes(p.queue[:n])

@@ -1,7 +1,8 @@
 // Sol's twenty-third review of #191 at 2066336
 // (https://github.com/sjawhar/ghost-wispr/pull/191#pullrequestreview-6083691449):
 // Sol's probes of a reply to GPT-Live's own question, kept as regression
-// tests, unchanged. They read the explicit question the model gets.
+// tests. They read the explicit question the model gets. Each also runs on a
+// slow machine (slowMachine; dispatch://INFRA-6969).
 
 package concierge
 
@@ -21,42 +22,47 @@ import (
 // for accidentally pinning every reply to the original question.
 func TestSol191R23OwnQuestionReplyMeaning(t *testing.T) {
 	const opening = "why is the recorder blocked?"
-	for _, tc := range []struct {
-		name, reply, want string
-		silent, decline   bool
-	}{
-		{"new_question_control", "what is the status of ABC-12?", "what is the status of ABC-12?", false, false},
-		{"key_answers_original", "ABC-12", opening, false, false},
-		{"decline_control", "no, thanks", "", false, true},
-		{"side_talk_control", "okay, let's move on to the realtime voice budget", "", true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r, v, w := openVoiceBOn(t, opening)
-			w.send(map[string]any{"type": "session.output_transcript.delta", "delta": "What is its key?"})
-			vendorSpeaks(t, w, r)
-			r.hearNow(tc.reply, true)
-			sendDelegation(w, "reply", 1000)
-			within(t, v.calls, "reply tool call")
-			raw := within(t, v.results, "reply result")
-			var got voice.AnswerResult
-			if err := json.Unmarshal(raw, &got); err != nil {
-				t.Fatal(err)
-			}
-			t.Logf("reply=%q model-question=%q say=%q holders=%q", tc.reply, modelQuestion(r), got.Say, holderMessages(r))
-			if tc.silent || tc.decline {
-				if modelQuestion(r) != "" || len(holderMessages(r)) != 0 {
-					t.Errorf("side talk/decline reached backend: prompt=%q holder=%q", modelQuestion(r), holderMessages(r))
+	for _, m := range machines {
+		for _, tc := range []struct {
+			name, reply, want string
+			silent, decline   bool
+		}{
+			{"new_question_control", "what is the status of ABC-12?", "what is the status of ABC-12?", false, false},
+			{"key_answers_original", "ABC-12", opening, false, false},
+			{"decline_control", "no, thanks", "", false, true},
+			{"side_talk_control", "okay, let's move on to the realtime voice budget", "", true, false},
+		} {
+			t.Run(tc.name+m.name, func(t *testing.T) {
+				r, v, w := openVoiceBOn(t, opening)
+				if m.slow {
+					slowMachine(r, v)
 				}
-				if tc.silent && got.Say != "" {
-					t.Errorf("side talk answered: %q", got.Say)
+				w.send(map[string]any{"type": "session.output_transcript.delta", "delta": "What is its key?"})
+				vendorSpeaks(t, w, r)
+				r.hearNow(tc.reply, true)
+				sendDelegation(w, "reply", 1000)
+				within(t, v.calls, "reply tool call")
+				raw := within(t, v.results, "reply result")
+				var got voice.AnswerResult
+				if err := json.Unmarshal(raw, &got); err != nil {
+					t.Fatal(err)
 				}
-				if tc.decline && got.Say != "Okay." {
-					t.Errorf("decline=%q, want Okay.", got.Say)
+				t.Logf("reply=%q model-question=%q say=%q holders=%q", tc.reply, modelQuestion(r), got.Say, holderMessages(r))
+				if tc.silent || tc.decline {
+					if modelQuestion(r) != "" || len(holderMessages(r)) != 0 {
+						t.Errorf("side talk/decline reached backend: prompt=%q holder=%q", modelQuestion(r), holderMessages(r))
+					}
+					if tc.silent && got.Say != "" {
+						t.Errorf("side talk answered: %q", got.Say)
+					}
+					if tc.decline && got.Say != "Okay." {
+						t.Errorf("decline=%q, want Okay.", got.Say)
+					}
+				} else if actual := modelQuestion(r); actual != tc.want {
+					t.Errorf("actual model question=%q, want %q; history containing original is insufficient", actual, tc.want)
 				}
-			} else if actual := modelQuestion(r); actual != tc.want {
-				t.Errorf("actual model question=%q, want %q; history containing original is insufficient", actual, tc.want)
-			}
-		})
+			})
+		}
 	}
 }
 

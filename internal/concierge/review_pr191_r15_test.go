@@ -106,14 +106,20 @@ func loopbackVendor(t *testing.T, deepgram bool) (string, <-chan *vendorWire) {
 // tool calls and results are. starts counts the speech starts of its
 // sessions the Supervisor has received, and beforeEvent, when set, runs
 // before each event is handed to the Supervisor, so a test can hold the
-// Supervisor's read of an event (watchedSession).
+// Supervisor's read of an event (watchedSession). slowAnswered and
+// slowDelivery, when set, stand for a loaded machine (dispatch://INFRA-6969):
+// the client's report that a speech answered the room by itself
+// (Exchange.Answered) reaches the Supervisor that much later, and the client
+// delivers an answer's result that much after the answer tool returned it.
 type watchedVoice struct {
-	inner       voice.Voice
-	opened      chan struct{}
-	calls       chan voice.ToolCall
-	results     chan json.RawMessage
-	starts      atomic.Int64
-	beforeEvent atomic.Pointer[func(voice.Event)]
+	inner        voice.Voice
+	opened       chan struct{}
+	calls        chan voice.ToolCall
+	results      chan json.RawMessage
+	starts       atomic.Int64
+	beforeEvent  atomic.Pointer[func(voice.Event)]
+	slowAnswered atomic.Int64 // a time.Duration
+	slowDelivery atomic.Int64 // a time.Duration
 }
 
 func watch(v voice.Voice) *watchedVoice {
@@ -125,6 +131,12 @@ func (*watchedVoice) DrivesTurn() bool { return true }
 func (v *watchedVoice) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
 	opened := *x
 	opened.Tools = watchedTools{inner: x.Tools, v: v}
+	if answered := x.Answered; answered != nil {
+		opened.Answered = func(at time.Time) {
+			time.Sleep(time.Duration(v.slowAnswered.Load()))
+			answered(at)
+		}
+	}
 	s, err := v.inner.Open(ctx, &opened)
 	if err != nil {
 		return s, err
@@ -184,6 +196,7 @@ func (w watchedTools) Run(ctx context.Context, c voice.ToolCall) (json.RawMessag
 	w.v.calls <- c
 	b, err := w.inner.Run(ctx, c)
 	w.v.results <- b
+	time.Sleep(time.Duration(w.v.slowDelivery.Load())) // the client delivers it this much later
 	return b, err
 }
 

@@ -78,6 +78,23 @@ func openVoiceBOn(t *testing.T, opening string) (*cutRig, *watchedVoice, *vendor
 	return r, v, w
 }
 
+// slowMachine has the rig stand for a loaded machine, where the CI runs of
+// 2026-11-30 failed (dispatch://INFRA-6969): the client reports a speech that
+// answered the room by itself, delivers an answer's result, and has its
+// speech played out each 300 ms late.
+func slowMachine(r *cutRig, v *watchedVoice) {
+	v.slowAnswered.Store(int64(300 * time.Millisecond))
+	v.slowDelivery.Store(int64(300 * time.Millisecond))
+	r.speaker.slowDrain.Store(int64(300 * time.Millisecond))
+}
+
+// machines names the two machines each loopback test of a GPT-Live speech
+// runs on.
+var machines = []struct {
+	name string
+	slow bool
+}{{"", false}, {"/on a slow machine", true}}
+
 // TestATurnGPTLiveAnsweredByItselfLeavesTheRequest (finding 1, Sol's
 // TestSol191R21AnsweredWithoutDelegation and
 // TestSol191R21DirectRepeatReachesHolderAgain): GPT-Live answers a question
