@@ -67,8 +67,8 @@ readonly hub_url="http://$hub_host:9020"
 
 # The Pi's two secrets in Secret Manager, which update.sh reads each night through these settings:
 # each name starts with operator-only-, the prefix that holds every box identity off a secret of the
-# project, so no box can read the Pi's Deepgram key or Dispatch token or add a version of either
-# (dispatch://INFRA-5935/spec R3). provision.sh joins the tailnet with the client id and the service
+# project, so no box can read the Pi's Deepgram key or Dispatch token or add a version of either.
+# provision.sh joins the tailnet with the client id and the service
 # account's unique ID, each one token.
 for variable in PI_DEEPGRAM_SECRET PI_DISPATCH_TOKEN_SECRET; do
   [[ ${!variable:-} =~ ^operator-only-[a-z0-9-]+$ ]] \

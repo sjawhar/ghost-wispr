@@ -102,9 +102,8 @@ func TestThePiConfigSearchesOnVertexAIUntilTheGatewayAdmitsThePi(t *testing.T) {
 // the office Pi's config does not name its Vertex AI providers vertex and
 // vertex-us, or if a generate call on one of its Vertex AI providers would
 // carry labels other than exactly owner sjawhar, project infra (the Dispatch
-// project of the recorder's work) and stream agents-no-stream: Vertex AI
-// copies them into Cloud Billing, which attributes the Pi's Gemini spend by
-// them (dispatch://INFRA-1027).
+// project of the recorder's work) and stream agents-no-stream: Vertex AI copies
+// them into Cloud Billing, which attributes the Pi's Gemini spend by them.
 func TestThePiConfigLabelsItsGeminiSpendWithItsOwnerProjectAndStream(t *testing.T) {
 	clearVoiceEnv(t)
 	cfg, _, err := Load(piConfigPath)

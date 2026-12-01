@@ -49,7 +49,7 @@ providers:
   # on its list, so the Pi signs in with a token minted from its own identity and needs no gateway
   # key (docs/pi-setup.md, "The model gateway"). It would serve the Pi embeddings only: it has no
   # Gemini chat or speech model, and no route for streaming audio. It refuses the Pi until
-  # theorem-labs/agent-infra#5187 is merged and applied, and a provider that refuses reads Fails on
+  # its list holds the Pi's account, and a provider that refuses reads Fails on
   # the settings page, so the entry stays commented out until then. The switch, then: this entry
   # uncommented, and embedding.model below set to gateway/gemini-embedding-2.
   # gateway:
@@ -61,7 +61,7 @@ providers:
   # Vertex AI in the Pi's Google project, signed in with a Google access token. The Concierge,
   # summaries and search call Gemini here directly. Each generate call here (the Concierge's and
   # the summaries') carries these labels, which Vertex AI copies into Cloud Billing, so the Pi's
-  # Gemini spend is attributed to its owner, Dispatch project and stream (dispatch://INFRA-1027);
+  # Gemini spend is attributed to its owner, Dispatch project and stream;
   # search's embeddings carry none.
   vertex:
     api: vertex
@@ -109,13 +109,13 @@ summarization:
   model: vertex/gemini-4-carbon
   # A backlog of sessions is summarized online, one call a session, instead of as a batch job,
   # for two reasons: theorem-agent-infra's deny policy vertex-jobs-fence (agent-infra
-  # root/vertexjobfence.go, dispatch://INFRA-3614) refuses every Vertex AI batch job create to
+  # root/vertexjobfence.go) refuses every Vertex AI batch job create to
   # every principal, and genai sends Vertex AI no batch of inlined requests anyway.
   batch_jobs: false
 embedding:
   # gemini-embedding-2 on Vertex AI at global: the model and location of the vectors the Pi
   # already holds, which search labels gemini-embedding-2 whichever provider serves it, so the
-  # deploy embeds no session again. Once theorem-labs/agent-infra#5187 applies, the one-line switch
+  # deploy embeds no session again. Once the gateway lists the Pi's account, the one-line switch
   # to the gateway is `model: gateway/gemini-embedding-2`, with the gateway entry under providers
   # uncommented (docs/pi-setup.md, "The model gateway").
   model: vertex/gemini-embedding-2
@@ -142,7 +142,7 @@ tts:
 indicator_light: blink1
 power_button: true
 # The Jabra's Mute button pauses and resumes, as the power button does (docs/pi-setup.md, "Pause
-# and resume at the unit"). A restart of a paused unit stays paused (defect D9, #75). The office
+# and resume at the unit"). A restart of a paused unit stays paused. The office
 # Pi's .env can override this line with GHOST_WISPR_JABRA_MUTE_BUTTON; update.sh retains that line,
 # and provisioning does not rewrite .env.
 jabra_mute_button: true
@@ -157,8 +157,7 @@ voice:
   engine: tts
   wake_phrases: [Wispr, Ghost Wispr]
   # The paused listener ("Wispr, start recording" while paused) stays off until its false starts
-  # are measured below 0.5 an hour on 10 h of speech, with both of the measurement's controls fired
-  # (dispatch://INFRA-4627).
+  # are measured below 0.5 an hour on 10 h of speech, with both of the measurement's controls fired.
   paused_listener: false
   # Voice B, picked on the settings page: OpenAI's GPT-Live, signed in by OpenAI workload identity.
   gptlive:

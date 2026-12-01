@@ -115,9 +115,8 @@ if bash "$mutated_driver" --self-test >/dev/null 2>&1; then
 fi
 
 # run_row must report a row that returns 2 as NEEDS-PERSON and not count it as a failure; a row
-# that returns 1 is a FAIL. On the office Pi (2026-11-16) the live driver would call A10 without
-# --drive-members and Cert-warning without --cert-test FAIL: after `if "$@"; then ...; fi` with no
-# else branch, $? is the if statement's own 0, not the row's status.
+# that returns 1 is a FAIL. After `if "$@"; then ...; fi` with no else branch,
+# $? is the if statement's own 0, not the row's status.
 run_row_source=$(awk '/^run_row\(\) \{$/ { found = 1 } found { print } found && /^\}$/ { exit }' "$driver")
 [[ -n "$run_row_source" ]] || fail 'could not read run_row from the driver'
 run_row_output=$(
