@@ -104,8 +104,8 @@ func (b *bridge) evalCheck(ctx context.Context, lb *liveBot, now time.Time) {
 // call messages, and on a failure the leave (R2), whose record holds the
 // failed chat_check until a link keeps it. A passed check goes on the
 // event's record with its bot and the echo's sender, so a restart applies
-// that bot no deadline. A passed check under long_lines posts the test
-// lines.
+// that bot no deadline, and is told to checkPassed (measure_bot). A passed
+// check under long_lines posts the test lines.
 func (b *bridge) announceCheck(ctx context.Context, lb *liveBot) {
 	result := checkResultPassed
 	if lb.check.state == checkFailed {
@@ -123,6 +123,9 @@ func (b *bridge) announceCheck(ctx context.Context, lb *liveBot) {
 	r.want.Passed, r.want.Sender = lb.id, lb.check.sender
 	b.writeRecord(ctx, lb.event.ID)
 	b.sendCall(&lb.event, botInCall)
+	if b.checkPassed != nil {
+		b.checkPassed(b.clock.Now())
+	}
 	if b.faults.LongLines && !lb.adopted {
 		for _, n := range longLineLengths {
 			b.post(ctx, lb, longLine(n), fmt.Sprintf("long_line_%d", n))

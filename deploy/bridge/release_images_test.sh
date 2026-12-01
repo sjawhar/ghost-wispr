@@ -2,7 +2,8 @@
 # Tests the call bridge's two images (dispatch://INFRA-5904, the plan's task T3.6 and contract C7):
 # deploy/bridge/Dockerfile, and the bridge-images job of .github/workflows/release.yml, which builds
 # it twice. ghost-wispr-bridge is the release build. ghost-wispr-bridge-test is the callfault build
-# that the test pool runs: its binary holds the run spec's reader, the fake Pi and the network probe.
+# that the test pool runs: its binary holds the run spec's reader, the fake Pi, the network probe,
+# the run's own Meet space and the measuring bot with its embedded mix.wav.
 #
 # The job builds both images on each pull request and on the workflow_run of main, and pushes both
 # to ghcr.io only on that workflow_run. The release job names the release's tag in one step, and the

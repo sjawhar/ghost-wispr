@@ -205,6 +205,7 @@ func (b *bridge) createBot(ctx context.Context, ev *calendar.Event, texts *call.
 	socketURL := fmt.Sprintf("wss://localhost:%d%s%s", b.s.AudioPort, audioSocketPath, socketSecret(b.s.BridgeKey, nonce))
 	webhookURL := fmt.Sprintf("http://localhost:%d%s", b.s.WebhookPort, webhookPath)
 	settings := botSettingsFor(*ev, *texts, nonce, socketURL, webhookURL, now)
+	settings.UseLogin = b.faults.UseLogin
 	cctx, cancel = context.WithTimeout(ctx, callLimit)
 	bt, err := b.api.CreateBot(cctx, settings)
 	cancel()

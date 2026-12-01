@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -143,6 +144,67 @@ func TestABadRunSpecIsRefused(t *testing.T) {
 			delete(spec, "fault_after_s")
 			return faultWriteSpec(t, spec)
 		}, "fault_after_s"},
+		{"the program's empty version", func(t *testing.T) string { return faultWriteFile(t, "{}") }, "meet_url"},
+		{"own_space beside a Meet link", func(t *testing.T) string {
+			spec := faultSpec(end)
+			spec["own_space"], spec["run_id"] = true, "46571262035"
+			return faultWriteSpec(t, spec)
+		}, "own_space"},
+		{"own_space false and no Meet link", func(t *testing.T) string {
+			spec := faultSpec(end)
+			delete(spec, "meet_url")
+			spec["own_space"] = false
+			return faultWriteSpec(t, spec)
+		}, "meet_url"},
+		{"own_space with no run_id", func(t *testing.T) string {
+			spec := faultSpec(end)
+			delete(spec, "meet_url")
+			spec["own_space"] = true
+			return faultWriteSpec(t, spec)
+		}, "run_id"},
+		{"a run_id that is not digits", func(t *testing.T) string {
+			spec := faultSpec(end)
+			spec["run_id"] = "4657x"
+			return faultWriteSpec(t, spec)
+		}, "run_id"},
+		{"a run_id beside a Meet link", func(t *testing.T) string {
+			spec := faultSpec(end)
+			spec["run_id"] = "46571262035"
+			return faultWriteSpec(t, spec)
+		}, ""},
+		{"members with no own space", func(t *testing.T) string {
+			spec := faultSpec(end)
+			spec["members"] = []string{"sami@theorem.dev"}
+			return faultWriteSpec(t, spec)
+		}, "members"},
+		{"a member that is not one address", func(t *testing.T) string {
+			spec := faultSpec(end)
+			delete(spec, "meet_url")
+			spec["own_space"], spec["run_id"] = true, "46571262035"
+			spec["members"] = []string{"Sami <sami@theorem.dev>"}
+			return faultWriteSpec(t, spec)
+		}, "members"},
+		{"use_login that is not true or false", func(t *testing.T) string {
+			spec := faultSpec(end)
+			spec["use_login"] = "yes"
+			return faultWriteSpec(t, spec)
+		}, "malformed"},
+		{"sentinel_audio that is not base64", func(t *testing.T) string {
+			spec := faultSpec(end)
+			spec["sentinel_audio"] = "not base64!"
+			return faultWriteSpec(t, spec)
+		}, "sentinel_audio"},
+		{"sentinel_audio of 4 s and one byte", func(t *testing.T) string {
+			spec := faultSpec(end)
+			spec["sentinel_audio"] = base64.StdEncoding.EncodeToString(make([]byte, 32001))
+			return faultWriteSpec(t, spec)
+		}, "sentinel_audio"},
+		{"sentinel_audio of 4 s", func(t *testing.T) string {
+			spec := faultSpec(end)
+			spec["sentinel_audio"] = base64.StdEncoding.EncodeToString(make([]byte, 32000))
+			return faultWriteSpec(t, spec)
+		}, ""},
+		{"measure_bot with no sentinel words", func(t *testing.T) string { return faultWriteSpec(t, faultSpec(end, "measure_bot")) }, "sentinel"},
 		{"a good run spec", func(t *testing.T) string { return faultWriteSpec(t, faultSpec(end, "fake_pi")) }, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

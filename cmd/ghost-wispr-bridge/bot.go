@@ -24,6 +24,7 @@ type faultSet struct {
 	NoticeJoinOnly        bool      // notice_join_only: the consent notice only at the bot's own join
 	LongLines             bool      // long_lines: after the chat check, post lines of 400, 499, 500, 501 and 2,000 characters
 	LeaveAt               time.Time // the run spec's end_time: leave then whatever the roster, then idle
+	UseLogin              bool      // the run spec's use_login: the bot signs in as the bot user
 }
 
 // audioSockets is the audio socket (audiosocket.go) as runBridge uses it. It
@@ -47,6 +48,13 @@ type bridgeDeps struct {
 	Receiver *webhookReceiver    // the receiver that takes them; runBridge reads only Webhooks, and the callfault build's alert_lines_once arms it
 	Audio    <-chan audioIn      // Attendee's audio (audiosocket.go), which the call mix takes; the loop never waits on it
 	Sockets  audioSockets        // required: the audio socket, or a test's fake of it
+
+	// Measure is the socket of measure_bot's bot, the callfault build's
+	// measuring bot; nil in the release build.
+	Measure botOutput
+	// CheckPassed, when set, is told the time of each chat check that
+	// passes: measure_bot makes its bot 30 s after the first.
+	CheckPassed func(at time.Time)
 }
 
 const (
@@ -178,6 +186,9 @@ type bridge struct {
 	faults   faultSet
 	sockets  audioSockets
 	webhooks <-chan webhookEvent
+	// checkPassed is bridgeDeps.CheckPassed: told of each chat check that
+	// passes; nil when nothing waits on it.
+	checkPassed func(at time.Time)
 
 	startedAt   time.Time
 	restored    bool      // Attendee's bots were read; no bot is made before
@@ -285,7 +296,7 @@ func newLiveBot(id, nonce string, ev *calendar.Event, now time.Time) *liveBot {
 func newBridge(s *settings, d *bridgeDeps) *bridge {
 	b := &bridge{
 		s: s, api: d.API, link: d.Link, cal: d.Calendar, clock: d.Clock, log: d.Log, faults: d.Faults,
-		sockets: d.Sockets, webhooks: d.Webhooks,
+		sockets: d.Sockets, webhooks: d.Webhooks, checkPassed: d.CheckPassed,
 		others: map[string]*liveBot{}, done: map[string]bool{}, markOwed: map[string]bool{},
 		writing: map[string]bool{}, records: map[string]*eventRecord{}, deleteOwed: map[string][]owedDelete{},
 		results: make(chan func()),

@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -12,6 +13,11 @@ import (
 	"testing"
 	"time"
 )
+
+// mainDelegationScope is the delegated scope that settingsFromEnv reads from
+// mainTestEnv: BRIDGE_DELEGATION_SCOPE, which the callfault build requires
+// (the sign-in contract, section 1).
+const mainDelegationScope = "https://www.googleapis.com/auth/meetings.space.created"
 
 // faultLog is a botLogs read by severity too.
 type faultLog struct{ botLogs }
@@ -134,25 +140,33 @@ func TestExitBridgeEndsTheProcessAfterFaultAfterS(t *testing.T) {
 }
 
 // Each of the faults that change the bot's life sets its own flag of
-// faultSet and no other; every run spec sets LeaveAt to its end time; and
-// none of them starts a probe or an exit.
+// faultSet and no other; every run spec sets LeaveAt to its end time, and
+// UseLogin to its use_login, on by default (the sign-in contract, section
+// 3); and none of them starts a probe or an exit.
 func TestEachBotFaultSetsOnlyItsFlag(t *testing.T) {
 	end := faultStart.Add(90 * time.Minute)
 	for _, tc := range []struct {
-		fault string
-		want  faultSet
+		fault    string
+		useLogin any // the run spec's use_login; nil: none
+		want     faultSet
 	}{
-		{"", faultSet{LeaveAt: end}},
-		{"chat_check_always_passes", faultSet{ChatCheckAlwaysPasses: true, LeaveAt: end}},
-		{"notice_join_only", faultSet{NoticeJoinOnly: true, LeaveAt: end}},
-		{"long_lines", faultSet{LongLines: true, LeaveAt: end}},
+		{"", nil, faultSet{LeaveAt: end, UseLogin: true}},
+		{"", false, faultSet{LeaveAt: end}},
+		{"", true, faultSet{LeaveAt: end, UseLogin: true}},
+		{"chat_check_always_passes", nil, faultSet{ChatCheckAlwaysPasses: true, LeaveAt: end, UseLogin: true}},
+		{"notice_join_only", nil, faultSet{NoticeJoinOnly: true, LeaveAt: end, UseLogin: true}},
+		{"long_lines", false, faultSet{LongLines: true, LeaveAt: end}},
 	} {
-		t.Run("fault="+tc.fault, func(t *testing.T) {
+		t.Run(fmt.Sprintf("fault=%s use_login=%v", tc.fault, tc.useLogin), func(t *testing.T) {
 			var faults []string
 			if tc.fault != "" {
 				faults = []string{tc.fault}
 			}
-			r := faultApply(t, &settings{RunSpecFile: faultWriteSpec(t, faultSpec(end, faults...))}, faultEnv{})
+			spec := faultSpec(end, faults...)
+			if tc.useLogin != nil {
+				spec["use_login"] = tc.useLogin
+			}
+			r := faultApply(t, &settings{RunSpecFile: faultWriteSpec(t, spec)}, faultEnv{})
 			if r.stop || r.err != nil {
 				t.Fatalf("applyRunSpec = stop %v, err %v; want false, nil", r.stop, r.err)
 			}

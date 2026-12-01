@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -106,8 +107,9 @@ func failedPart(err error) string {
 const audioQueue = 256
 
 // serveBridge wires the bridge to Attendee, the calendar, the Pi's link and
-// its servers (health, webhooks, audio socket), and runs them all until ctx
-// ends or one fails.
+// its servers (health, webhooks, audio socket, and the sign-in page's front
+// when GHOST_WISPR_SIGNIN_FRONT=1), and runs them all until ctx ends or one
+// fails.
 func serveBridge(ctx context.Context, s *settings, log *slog.Logger) error {
 	cert, err := loadAudioCert(s.TLSCert, s.TLSKeyFile)
 	if err != nil {
@@ -122,19 +124,40 @@ func serveBridge(ctx context.Context, s *settings, log *slog.Logger) error {
 	if err != nil {
 		return &partError{"calendar", err}
 	}
+	var upstream *url.URL // Attendee's web app, behind the sign-in page's front
+	if s.SigninFront {
+		upstream, err = url.Parse(s.AttendeeURL)
+		if err == nil && upstream.Host == "" {
+			err = errors.New("BRIDGE_ATTENDEE_URL names no host")
+		}
+		if err != nil {
+			return &partError{"sign-in front", err}
+		}
+	}
 	var lns []net.Listener
-	for _, l := range []struct {
-		part string
-		port int
-	}{{"health port", s.HealthPort}, {"webhook port", s.WebhookPort}, {"audio socket port", s.AudioPort}} {
-		ln, err := net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(l.port)))
+	listen := func(part, addr string) error {
+		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			for _, open := range lns {
 				_ = open.Close()
 			}
-			return &partError{l.part, err}
+			return &partError{part, err}
 		}
 		lns = append(lns, ln)
+		return nil
+	}
+	for _, l := range []struct {
+		part string
+		port int
+	}{{"health port", s.HealthPort}, {"webhook port", s.WebhookPort}, {"audio socket port", s.AudioPort}} {
+		if err := listen(l.part, net.JoinHostPort("", strconv.Itoa(l.port))); err != nil {
+			return err
+		}
+	}
+	if s.SigninFront {
+		if err := listen("sign-in front port", signinFrontAddr); err != nil {
+			return err
+		}
 	}
 	clk := realClock{}
 	audio := make(chan audioIn, audioQueue)
@@ -150,12 +173,21 @@ func serveBridge(ctx context.Context, s *settings, log *slog.Logger) error {
 		Audio:    audio,
 		Sockets:  sock,
 	}
-	return runAll(ctx,
+	var more []*audioSocket
+	if measure := newMeasureSocket(s.BridgeKey, clk.Now); measure != nil {
+		deps.Measure = measure
+		more = append(more, measure)
+	}
+	parts := []func(context.Context) error{
 		func(ctx context.Context) error { return serveHealth(ctx, lns[0], log) },
 		func(ctx context.Context) error { return serveWebhooks(ctx, lns[1], receiver, log) },
-		func(ctx context.Context) error { return serveAudioSocket(ctx, lns[2], cert, sock, log) },
+		func(ctx context.Context) error { return serveAudioSocket(ctx, lns[2], cert, sock, log, more...) },
 		func(ctx context.Context) error { return startBridge(ctx, s, deps) },
-	)
+	}
+	if s.SigninFront {
+		parts = append(parts, func(ctx context.Context) error { return serveSigninFront(ctx, lns[3], cert, upstream, log) })
+	}
+	return runAll(ctx, parts...)
 }
 
 // startBridge logs BRIDGE-START, applies the test pool's faults, then runs
@@ -261,6 +293,15 @@ type settings struct {
 	// server probe_network queries; optional (A4).
 	ProbeDNSAddress string
 
+	// DelegationScope is BRIDGE_DELEGATION_SCOPE, the scope of the callfault
+	// build's delegated token as the bot user, for the run's own Meet space;
+	// the release build does not read it.
+	DelegationScope string
+
+	// SigninFront is GHOST_WISPR_SIGNIN_FRONT=1: the bridge serves the
+	// sign-in page's front (signinfront.go).
+	SigninFront bool
+
 	// MetadataURL is the base URL of Cloud Run's metadata server. Not a
 	// setting: a test points it at its fake.
 	MetadataURL string
@@ -286,8 +327,11 @@ func refusedSettings(err error) string {
 
 // settingsFromEnv reads C6's bridge settings. Every one is required except
 // BRIDGE_TESTERS (empty after the tester period), BRIDGE_RUN_SPEC_FILE (the
-// test pool's alone) and BRIDGE_PROBE_DNS_ADDRESS (probe_network's). Its
-// error is a settingsRefusal.
+// test pool's alone), BRIDGE_PROBE_DNS_ADDRESS (probe_network's) and
+// GHOST_WISPR_SIGNIN_FRONT, which turns the sign-in page's front on at the
+// exact value 1 alone. BRIDGE_DELEGATION_SCOPE is required in the callfault
+// build, which alone reads it (delegationScope). Its error is a
+// settingsRefusal.
 func settingsFromEnv(getenv func(string) string) (settings, error) {
 	var refused settingsRefusal
 	str := func(key string) string {
@@ -327,6 +371,8 @@ func settingsFromEnv(getenv func(string) string) (settings, error) {
 		HealthPort:      port("BRIDGE_HEALTH_PORT"),
 		RunSpecFile:     strings.TrimSpace(getenv("BRIDGE_RUN_SPEC_FILE")),
 		ProbeDNSAddress: strings.TrimSpace(getenv("BRIDGE_PROBE_DNS_ADDRESS")),
+		DelegationScope: delegationScope(str),
+		SigninFront:     getenv("GHOST_WISPR_SIGNIN_FRONT") == "1",
 		MetadataURL:     metadataURL,
 	}
 	if len(s.OrgDomains) == 0 {

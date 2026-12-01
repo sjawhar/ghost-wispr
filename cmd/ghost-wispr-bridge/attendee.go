@@ -43,6 +43,9 @@ type bot struct {
 	Nonce   string     // from the bot's metadata
 	Events  []botEvent // Attendee's bot events, oldest first
 	JoinAt  time.Time  // the bot's join_at; zero when it has none (null)
+	// Measuring: the bot's metadata names it measure_bot's bot, which has no
+	// event (measurebot_callfault.go).
+	Measuring bool
 }
 
 // botEvent is one of a bot's events: its type and sub type as Attendee's API
@@ -97,10 +100,12 @@ func (e attendeeParticipantEvent) participantEvent() (participantEvent, bool) {
 }
 
 // The bot's metadata keys: the call's event id and the bot's nonce, from
-// which the bridge makes the bot's socket secret again after a restart.
+// which the bridge makes the bot's socket secret again after a restart; and
+// the mark of measure_bot's bot, which has no event.
 const (
 	botMetadataEventID = "event_id"
 	botMetadataNonce   = "nonce"
+	botMetadataMeasure = "measure_bot"
 )
 
 // The bot's settings that do not depend on the call (spec, "The bot's
@@ -134,6 +139,16 @@ type botSettings struct {
 	SocketURL       string // the audio socket, for the mixed and the per-participant audio
 	WebhookURL      string
 	HostWaitSeconds int
+
+	// UseLogin signs the bot in as the bot user
+	// (google_meet_settings.use_login): the callfault build's run spec sets
+	// it, on by default; the release build leaves it off until INFRA-3416's
+	// signed-in join.
+	UseLogin bool
+	// Measuring makes measure_bot's bot of the callfault build: its metadata
+	// names it beside its nonce, with no event id; it takes only the call's
+	// mix on SocketURL, and has no webhook.
+	Measuring bool
 }
 
 // botSettingsFor gives the spec's table "The bot's settings" for the event:
@@ -144,7 +159,8 @@ type botSettings struct {
 // per-participant audio at 16000 on the one socket URL; the bot's own webhook
 // with the four triggers; Attendee's automatic leave held off for the pool's
 // hold, the host wait the seconds to the event's end but at least 600, the
-// waiting room 900; and no sign-in, until INFRA-3416's signed-in join lands.
+// waiting room 900; and no sign-in, which only the callfault build's run
+// spec turns on (use_login) until INFRA-3416's signed-in join lands.
 //
 //nolint:gocritic // hugeParam: the contract passes calendar.Event and call.Texts by value
 func botSettingsFor(ev calendar.Event, texts call.Texts, nonce string, socketURL, webhookURL string, now time.Time) botSettings {
@@ -187,10 +203,10 @@ type attendeeCreateBot struct {
 		Enabled bool `json:"enabled"`
 	} `json:"transcription_settings"`
 	WebsocketSettings struct {
-		Audio               attendeeSocketSettings `json:"audio"`
-		PerParticipantAudio attendeeSocketSettings `json:"per_participant_audio"`
+		Audio               attendeeSocketSettings  `json:"audio"`
+		PerParticipantAudio *attendeeSocketSettings `json:"per_participant_audio,omitempty"`
 	} `json:"websocket_settings"`
-	Webhooks               []attendeeWebhookSettings `json:"webhooks"`
+	Webhooks               []attendeeWebhookSettings `json:"webhooks,omitempty"`
 	AutomaticLeaveSettings struct {
 		SilenceTimeoutSeconds                  int `json:"silence_timeout_seconds"`
 		OnlyParticipantInMeetingTimeoutSeconds int `json:"only_participant_in_meeting_timeout_seconds"`
@@ -209,7 +225,11 @@ func (s botSettings) MarshalJSON() ([]byte, error) {
 	var b attendeeCreateBot
 	b.BotName = s.BotName
 	b.MeetingURL = s.MeetingURL
-	b.Metadata = map[string]string{botMetadataEventID: s.EventID, botMetadataNonce: s.Nonce}
+	if s.Measuring {
+		b.Metadata = map[string]string{botMetadataMeasure: "true", botMetadataNonce: s.Nonce}
+	} else {
+		b.Metadata = map[string]string{botMetadataEventID: s.EventID, botMetadataNonce: s.Nonce}
+	}
 	if !s.JoinAt.IsZero() {
 		joinAt := s.JoinAt.UTC()
 		b.JoinAt = &joinAt
@@ -217,13 +237,17 @@ func (s botSettings) MarshalJSON() ([]byte, error) {
 	b.RecordingSettings.Format = "none"
 	b.TranscriptionSettings.Enabled = false
 	b.WebsocketSettings.Audio = attendeeSocketSettings{URL: s.SocketURL, SampleRate: botMixedRate}
-	b.WebsocketSettings.PerParticipantAudio = attendeeSocketSettings{URL: s.SocketURL, SampleRate: botPerParticipantRate}
-	b.Webhooks = []attendeeWebhookSettings{{URL: s.WebhookURL, Triggers: webhookTriggers}}
+	if !s.Measuring {
+		b.WebsocketSettings.PerParticipantAudio = &attendeeSocketSettings{URL: s.SocketURL, SampleRate: botPerParticipantRate}
+	}
+	if s.WebhookURL != "" {
+		b.Webhooks = []attendeeWebhookSettings{{URL: s.WebhookURL, Triggers: webhookTriggers}}
+	}
 	b.AutomaticLeaveSettings.SilenceTimeoutSeconds = botLeaveSeconds
 	b.AutomaticLeaveSettings.OnlyParticipantInMeetingTimeoutSeconds = botLeaveSeconds
 	b.AutomaticLeaveSettings.WaitForHostToStartMeetingTimeout = s.HostWaitSeconds
 	b.AutomaticLeaveSettings.WaitingRoomTimeoutSeconds = botWaitingRoomSeconds
-	b.GoogleMeetSettings.UseLogin = false // INFRA-3416's signed-in join turns it on
+	b.GoogleMeetSettings.UseLogin = s.UseLogin
 	return json.Marshal(b)
 }
 
@@ -334,6 +358,7 @@ func (b *attendeeBot) bot() bot {
 	out := bot{ID: b.ID, State: b.State}
 	out.EventID, _ = b.Metadata[botMetadataEventID].(string)
 	out.Nonce, _ = b.Metadata[botMetadataNonce].(string)
+	out.Measuring = b.Metadata[botMetadataMeasure] == "true"
 	if b.JoinAt != nil {
 		out.JoinAt = *b.JoinAt
 	}

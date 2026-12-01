@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/call"
 )
@@ -18,3 +19,10 @@ const bridgeBuild = call.BuildRelease
 func applyFaults(context.Context, settings, *bridgeDeps) (stop bool, err error) {
 	return false, nil
 }
+
+// delegationScope gives no scope: the release build has no own Meet space,
+// and reads no BRIDGE_DELEGATION_SCOPE.
+func delegationScope(func(key string) string) string { return "" }
+
+// newMeasureSocket gives no socket: the release build has no measure_bot.
+func newMeasureSocket([]byte, func() time.Time) *audioSocket { return nil }
