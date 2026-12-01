@@ -474,8 +474,9 @@ func TestResilientClient_OnStateChange(t *testing.T) {
 	for deadline := time.Now().Add(10 * time.Second); !seen(StateReconnecting) || !seen(StateConnected); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			mu.Lock()
-			defer mu.Unlock()
-			t.Fatalf("expected StateReconnecting and StateConnected callbacks, got %v", stateChanges)
+			got := slices.Clone(stateChanges)
+			mu.Unlock()
+			t.Fatalf("expected StateReconnecting and StateConnected callbacks, got %v", got)
 		}
 	}
 }
