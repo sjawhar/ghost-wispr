@@ -309,6 +309,58 @@ func TestDeliverReportsTheServersRefusal(t *testing.T) {
 	}
 }
 
+// TestDeliverReportsARefusalOfALaterFrameAtOnce fails if Deliver, whose
+// answer the server refuses at its last frame while an earlier frame waits
+// for its acknowledgement, returns that refusal only once the earlier frame
+// is acknowledged: the caller learns of a failed delivery that much later,
+// or never when that acknowledgement never comes (Sol's third review of
+// #219; dispatch://INFRA-6969). The earlier frame is never acknowledged
+// here. The control acknowledges both frames, and Deliver returns nil.
+func TestDeliverReportsARefusalOfALaterFrameAtOnce(t *testing.T) {
+	for _, refuse := range []bool{true, false} {
+		name := "the last frame refused"
+		if !refuse {
+			name = "control: both frames acknowledged"
+		}
+		t.Run(name, func(t *testing.T) {
+			tools := newFakeTools(voice.AnswerResult{Say: "I asked the agent."})
+			srv := newLiveServer(t)
+			srv.autoAck = false
+			s, c, _ := openSession(t, srv, testExchange(newFakeOutput(), tools))
+			c.delegate("item_2")
+			tools.call(t)
+			c.expect(evCommentaryAppend) // the first answer, left unacknowledged
+
+			late, _ := json.Marshal(voice.AnswerResult{Context: "ABC-12 is in review.", Say: "The agent answered."})
+			done := make(chan error, 1)
+			go func() { done <- s.Deliver(context.Background(), "item_2", late) }()
+			var thinking clientEvent
+			for thinking.Content != "ABC-12 is in review." {
+				thinking = c.expect(evThinkingAppend)
+			}
+			commentary := c.expect(evCommentaryAppend)
+			if refuse {
+				c.send(map[string]any{"type": evError, "event_id": "event_err", "error": map[string]any{"type": "invalid_request_error", "code": "fixture_active", "message": "Commentary is rejected while a fixture plays.", "client_event_id": commentary.EventID}})
+			} else {
+				for _, ev := range []clientEvent{commentary, thinking} { // out of order: either may come first
+					c.send(map[string]any{"type": strings.TrimSuffix(ev.Type, "append") + "appended", "event_id": "ack_" + ev.EventID, "client_event_id": ev.EventID, "start_ms": 0, "end_ms": 0})
+				}
+			}
+			select {
+			case err := <-done:
+				switch {
+				case refuse && (err == nil || !strings.Contains(err.Error(), "fixture_active")):
+					t.Fatalf("Deliver = %v, want the server's fixture_active", err)
+				case !refuse && err != nil:
+					t.Fatalf("control: Deliver = %v, want nil", err)
+				}
+			case <-time.After(testWait):
+				t.Fatal("Deliver did not return once the server had answered its last frame")
+			}
+		})
+	}
+}
+
 func TestSayReturnsOnceGPTLiveHasSpokenTheText(t *testing.T) {
 	out := newFakeOutput()
 	srv := newLiveServer(t)

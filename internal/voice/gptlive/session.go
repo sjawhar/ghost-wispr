@@ -604,15 +604,18 @@ func (s *session) send(event any) error {
 type appendItem struct{ typ, content string }
 
 // appendAll sends items on delegationID (nil for the whole session), in
-// order, then waits until the server has acknowledged each. Every item's
-// client event id is known before the first is sent, so the acknowledgement
-// of a delegation's result can end the delegation only once the server has
-// acknowledged all of it (resolve).
+// order, then waits until the server has acknowledged each, or returns the
+// first refusal as soon as it is read, whichever frame it answers: one
+// channel takes every frame's answer, so a refusal of a later frame does not
+// wait for an earlier frame's acknowledgement (Sol's third review of #219).
+// Every item's client event id is known before the first is sent, so the
+// acknowledgement of a delegation's result can end the delegation only once
+// the server has acknowledged all of it (resolve).
 func (s *session) appendAll(ctx context.Context, delegationID *string, items []appendItem) error {
+	acks := make(chan error, len(items)) // room for every answer: one never read is dropped with acks
 	ids := make([]string, len(items))
-	waits := make([]chan error, len(items))
 	for i := range items {
-		ids[i], waits[i] = s.track()
+		ids[i] = s.track(acks)
 	}
 	if delegationID != nil {
 		s.mu.Lock()
@@ -629,9 +632,9 @@ func (s *session) appendAll(ctx context.Context, delegationID *string, items []a
 			return err
 		}
 	}
-	for _, ack := range waits {
+	for range items {
 		select {
-		case err := <-ack:
+		case err := <-acks:
 			if err != nil {
 				return err
 			}
@@ -642,10 +645,9 @@ func (s *session) appendAll(ctx context.Context, delegationID *string, items []a
 	return nil
 }
 
-// track makes a client event id and the channel its acknowledgement or
-// error arrives on.
-func (s *session) track() (string, chan error) {
-	ack := make(chan error, 1)
+// track makes a client event id whose acknowledgement or error arrives on
+// ack, once; ack has room for it.
+func (s *session) track(ack chan error) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id := s.newIDLocked()
@@ -655,10 +657,10 @@ func (s *session) track() (string, chan error) {
 		} else {
 			ack <- ErrDisconnected
 		}
-		return id, ack
+		return id
 	}
 	s.pending[id] = ack
-	return id, ack
+	return id
 }
 
 func (s *session) newIDLocked() string {
@@ -1158,7 +1160,8 @@ func words(s string) string {
 // awaited in the background: a server slow to acknowledge must not hold up
 // the answer.
 func (s *session) suppressAck(id string) {
-	eventID, ack := s.track()
+	ack := make(chan error, 1)
+	eventID := s.track(ack)
 	if err := s.send(contextAppend{Type: evThinkingAppend, EventID: eventID, DelegationID: &id, Content: ""}); err != nil {
 		s.resolve(eventID, nil)
 		if s.ctx.Err() == nil {
