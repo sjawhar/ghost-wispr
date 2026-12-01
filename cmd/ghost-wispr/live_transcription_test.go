@@ -98,6 +98,7 @@ func TestLiveTranscriptionConnectsAfterATransientFirstDialFailure(t *testing.T) 
 // keeps the query of every handshake it is asked.
 type switchableDeepgram struct {
 	mode    atomic.Int32
+	gate    atomic.Pointer[chan struct{}] // when set, each handshake waits for it to close
 	mu      sync.Mutex
 	conns   []*websocket.Conn
 	queries []url.Values
@@ -116,6 +117,13 @@ func startSwitchableDeepgram(t *testing.T) (*switchableDeepgram, string) {
 		peer.mu.Lock()
 		peer.queries = append(peer.queries, r.URL.Query())
 		peer.mu.Unlock()
+		if gate := peer.gate.Load(); gate != nil {
+			select {
+			case <-*gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -135,6 +143,11 @@ func startSwitchableDeepgram(t *testing.T) (*switchableDeepgram, string) {
 	}))
 	t.Cleanup(srv.Close)
 	return peer, "ws://" + srv.Listener.Addr().String()
+}
+
+// holdHandshakesUntil has every handshake wait until gate closes.
+func (p *switchableDeepgram) holdHandshakesUntil(gate chan struct{}) {
+	p.gate.Store(&gate)
 }
 
 // dropAll closes every connection the peer holds.
@@ -496,6 +509,12 @@ func TestALateConnectedNeverHidesACurrentOutage(t *testing.T) {
 		release: make(chan struct{}), end: make(chan struct{}),
 		onceReconnecting: &sync.Once{}, onceConnected: &sync.Once{},
 	}
+	// The first dial's handshake waits until "reconnecting" is stored. The
+	// status callback reports the client's state when it runs, not the change
+	// it was called for, so a callback that waited for a CPU past the dial
+	// reported "connected" and never stored "reconnecting"; main's CI failed
+	// that way on 2026-12-01, run 46573254410.
+	peer.holdHandshakesUntil(store.reconnecting)
 	var released sync.Once
 	free := func() { released.Do(func() { close(store.release) }) }
 	hub := server.NewHub()
