@@ -1,5 +1,12 @@
 name: Release
 
+# GitHub gives a run of main the commit at main's tip when CI ended, not the commit whose CI ended,
+# so the run list showed runs 46550077068 and 46550450587 both at 03f7fc32, though the second built
+# a8a1f87c. The name of a run of main is the commit that it releases.
+run-name: >-
+  ${{ github.event_name == 'workflow_run' && format('Release of {0}', github.event.workflow_run.head_sha) ||
+  github.event.pull_request.title }}
+
 on:
   pull_request:
   workflow_run:
@@ -294,6 +301,50 @@ jobs:
             gptlive-probe-linux-arm64.sha256 \
             THIRD_PARTY_NOTICES.md \
             --target "$BUILD_SHA" \
+            --latest=false \
             --title "$TAG" \
             --generate-notes
           # release-publish-command:end
+
+  # Latest is the release that the Pi's nightly update installs (deploy/pi/update.sh reads
+  # releases/latest). A run of main starts when CI of its commit ends, and CI runs end in any order:
+  # on 2026-12-01 the release of a8a1f87c was published after the release of its child 03f7fc32,
+  # and became Latest in its place (dispatch://INFRA-7013). So the publish job creates each release
+  # as not Latest, and this job marks Latest the newest release on main, when its commit is main's
+  # tip or a descendant of the commit of the current Latest, or when no release is Latest
+  # (deploy/pi/release-latest.sh). The runs of this job wait for each other, so no two read and set
+  # Latest at once. When a run waits and a newer one starts to wait, GitHub cancels the older one;
+  # the newer one reads every release, so it does what the cancelled one would have done. A run
+  # that hangs keeps the others waiting, so it stops after 10 minutes. The checkout is the
+  # workflow's own commit with all of main's history, and keeps no token
+  # (deploy/pi/release_latest_test.sh).
+  latest:
+    needs: [release, publish]
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-latest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Mark the newest release on main Latest
+        env:
+          BUILD_SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          # release-latest-command:start
+          bash deploy/pi/release-latest.sh "$TAG" "$BUILD_SHA"
+          # release-latest-command:end
