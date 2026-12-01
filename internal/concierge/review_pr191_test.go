@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,12 +25,16 @@ import (
 
 // cutSpeaker is r7Speaker that reports a voice speech's start and its cut,
 // as the speaker output does, queued until FlushSpeech delivers them.
+// slowDrain, when set, is how much longer each playback's Drain takes: a
+// speaker still playing out what the voice queued, as on a loaded machine
+// (dispatch://INFRA-6969).
 type cutSpeaker struct {
 	r7Speaker
-	eventMu sync.Mutex
-	fn      func(audio.SpeechEvent)
-	queue   []audio.SpeechEvent
-	active  *cutPlayback
+	eventMu   sync.Mutex
+	fn        func(audio.SpeechEvent)
+	queue     []audio.SpeechEvent
+	active    *cutPlayback
+	slowDrain atomic.Int64 // a time.Duration
 }
 
 type cutPlayback struct {
@@ -57,6 +62,12 @@ func (p *cutPlayback) Write(ctx context.Context, frame []byte, format audio.Audi
 		}
 	}
 	return nil
+}
+
+// Drain is the playback's Drain, slowDrain later.
+func (p *cutPlayback) Drain(ctx context.Context) error {
+	time.Sleep(time.Duration(p.s.slowDrain.Load()))
+	return p.Playback.Drain(ctx)
 }
 
 func (s *cutSpeaker) Cancel(input string) {

@@ -58,6 +58,24 @@ func vendorSpeaks(t *testing.T, w *vendorWire, r *cutRig) {
 	time.Sleep(600 * time.Millisecond)
 }
 
+// answerDelivered returns once the client has given GPT-Live the result of
+// delegation id, its commentary frame on the loopback wire, as the vendor
+// speaks an answer only once it has it. That frame is a cause of the next
+// speech the client sees (causedSpeech); GPT-Live made to speak the answer
+// sooner races the delivery, and the frame then explains the speech after it
+// (dispatch://INFRA-6969).
+func answerDelivered(t *testing.T, w *vendorWire, id string) {
+	t.Helper()
+	for {
+		var m struct {
+			DelegationID *string `json:"delegation_id"`
+		}
+		if json.Unmarshal(w.next(t, "session.commentary.append"), &m) == nil && m.DelegationID != nil && *m.DelegationID == id {
+			return
+		}
+	}
+}
+
 // openVoiceBOn is openVoiceB with its own opening question, said in one
 // final that ends its utterance.
 func openVoiceBOn(t *testing.T, opening string) (*cutRig, *watchedVoice, *vendorWire) {
@@ -78,6 +96,23 @@ func openVoiceBOn(t *testing.T, opening string) (*cutRig, *watchedVoice, *vendor
 	return r, v, w
 }
 
+// slowMachine has the rig stand for a loaded machine, where the CI runs of
+// 2026-11-30 failed (dispatch://INFRA-6969): the client reports a speech that
+// answered the room by itself, delivers an answer's result, and has its
+// speech played out each 300 ms late.
+func slowMachine(r *cutRig, v *watchedVoice) {
+	v.slowAnswered.Store(int64(300 * time.Millisecond))
+	v.slowDelivery.Store(int64(300 * time.Millisecond))
+	r.speaker.slowDrain.Store(int64(300 * time.Millisecond))
+}
+
+// machines names the two machines each loopback test of a GPT-Live speech
+// runs on.
+var machines = []struct {
+	name string
+	slow bool
+}{{"", false}, {"/on a slow machine", true}}
+
 // TestATurnGPTLiveAnsweredByItselfLeavesTheRequest (finding 1, Sol's
 // TestSol191R21AnsweredWithoutDelegation and
 // TestSol191R21DirectRepeatReachesHolderAgain): GPT-Live answers a question
@@ -91,38 +126,44 @@ func openVoiceBOn(t *testing.T, opening string) (*cutRig, *watchedVoice, *vendor
 // answered question that GPT-Live answers itself.
 func TestATurnGPTLiveAnsweredByItselfLeavesTheRequest(t *testing.T) {
 	const next = "ask ABC-12 if it is merged?"
-	for _, tc := range []struct {
-		name, opening       string
-		delegated, repeated bool
-	}{
-		{"answered by itself", "what time is it?", false, false},
-		{"control: delegated and answered", "what time is it?", true, false},
-		{"a repeat answered by itself", "when will ABC-12 ship?", true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r, v, w := openVoiceBOn(t, tc.opening)
-			if tc.delegated {
-				sendDelegation(w, "initial", 1000)
-				if q := toolWithin(t, v, 2*time.Second); q != tc.opening {
-					t.Fatalf("control: the opening was asked as %q", q)
+	for _, m := range machines {
+		for _, tc := range []struct {
+			name, opening       string
+			delegated, repeated bool
+		}{
+			{"answered by itself", "what time is it?", false, false},
+			{"control: delegated and answered", "what time is it?", true, false},
+			{"a repeat answered by itself", "when will ABC-12 ship?", true, true},
+		} {
+			t.Run(tc.name+m.name, func(t *testing.T) {
+				r, v, w := openVoiceBOn(t, tc.opening)
+				if m.slow {
+					slowMachine(r, v)
 				}
-			}
-			vendorSpeaks(t, w, r) // the opening's answer
-			if tc.repeated {
-				r.hearNow(tc.opening, true)
-				vendorSpeaks(t, w, r) // GPT-Live answers the repeat from its earlier result
-			}
-			r.hearNow(next, true)
-			sendDelegation(w, "next", 3000)
-			if q := toolWithin(t, v, 2*time.Second); q != next {
-				t.Errorf("the tool was asked %q, want only %q", q, next)
-			}
-			for _, m := range holderMessages(r) {
-				if strings.Contains(strings.ToLower(m), "merged") && strings.Contains(strings.ToLower(m), strings.ToLower(tc.opening)) {
-					t.Errorf("the holder got the answered question with the new one: %q", m)
+				if tc.delegated {
+					sendDelegation(w, "initial", 1000)
+					if q := toolWithin(t, v, 2*time.Second); q != tc.opening {
+						t.Fatalf("control: the opening was asked as %q", q)
+					}
+					answerDelivered(t, w, "initial")
 				}
-			}
-		})
+				vendorSpeaks(t, w, r) // the opening's answer
+				if tc.repeated {
+					r.hearNow(tc.opening, true)
+					vendorSpeaks(t, w, r) // GPT-Live answers the repeat from its earlier result
+				}
+				r.hearNow(next, true)
+				sendDelegation(w, "next", 3000)
+				if q := toolWithin(t, v, 2*time.Second); q != next {
+					t.Errorf("the tool was asked %q, want only %q", q, next)
+				}
+				for _, m := range holderMessages(r) {
+					if strings.Contains(strings.ToLower(m), "merged") && strings.Contains(strings.ToLower(m), strings.ToLower(tc.opening)) {
+						t.Errorf("the holder got the answered question with the new one: %q", m)
+					}
+				}
+			})
+		}
 	}
 }
 

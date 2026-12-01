@@ -1,7 +1,8 @@
 // Sol's twenty-second review of #191 at 606c751
 // (https://github.com/sjawhar/ghost-wispr/pull/191#pullrequestreview-6082473039):
 // Sol's probes through the real Supervisor, Concierge and GPT-Live client,
-// kept as regression tests, unchanged. Both fail at 606c751.
+// kept as regression tests. Both fail at 606c751. The first also runs on a
+// slow machine (slowMachine; dispatch://INFRA-6969).
 
 package concierge
 
@@ -19,48 +20,53 @@ import (
 )
 
 func TestSol191R22ClarificationKeyReply(t *testing.T) {
-	for _, reply := range []string{"ABC-12", "what is the status of ABC-12?"} {
-		t.Run(reply, func(t *testing.T) {
-			const question = "what is happening with the recorder?"
-			r, v, w := openVoiceBOn(t, question)
-			w.send(map[string]any{"type": "session.output_transcript.delta", "delta": "What is its key?"})
-			vendorSpeaks(t, w, r)
-			r.hearNow(reply, true)
-			sendDelegation(w, "reply", 1000)
-			call := within(t, v.calls, "key reply call")
-			var a voice.AnswerArgs
-			if err := json.Unmarshal(call.Args, &a); err != nil {
-				t.Fatal(err)
-			}
-			if a.Question != reply {
-				t.Errorf("reply tool question=%q, want %q alone", a.Question, reply)
-			}
-			if !strings.Contains(a.Transcript, question) {
-				t.Errorf("question missing from tool history: %s", a.Transcript)
-			}
-			result := within(t, v.results, "key reply result")
-			var answer voice.AnswerResult
-			_ = json.Unmarshal(result, &answer)
-			if answer.IssueKey != "ABC-12" {
-				t.Errorf("key reply selected %q, result %s", answer.IssueKey, result)
-			}
-			prompt := lastPrompt(r.rig)
-			if prompt == "" {
-				t.Fatalf("model not called: result=%s", result)
-			}
-			// The explicit question the model is asked, not only words
-			// somewhere in its prompt, which the history satisfies anyway
-			// (Sol's twenty-third review of #191): a key said alone answers
-			// the question GPT-Live's own question followed; a question is
-			// asked as itself.
-			want := question
-			if reply != "ABC-12" {
-				want = reply
-			}
-			if got := modelQuestion(r); got != want {
-				t.Errorf("the model was asked %q, want %q", got, want)
-			}
-		})
+	for _, m := range machines {
+		for _, reply := range []string{"ABC-12", "what is the status of ABC-12?"} {
+			t.Run(reply+m.name, func(t *testing.T) {
+				const question = "what is happening with the recorder?"
+				r, v, w := openVoiceBOn(t, question)
+				if m.slow {
+					slowMachine(r, v)
+				}
+				w.send(map[string]any{"type": "session.output_transcript.delta", "delta": "What is its key?"})
+				vendorSpeaks(t, w, r)
+				r.hearNow(reply, true)
+				sendDelegation(w, "reply", 1000)
+				call := within(t, v.calls, "key reply call")
+				var a voice.AnswerArgs
+				if err := json.Unmarshal(call.Args, &a); err != nil {
+					t.Fatal(err)
+				}
+				if a.Question != reply {
+					t.Errorf("reply tool question=%q, want %q alone", a.Question, reply)
+				}
+				if !strings.Contains(a.Transcript, question) {
+					t.Errorf("question missing from tool history: %s", a.Transcript)
+				}
+				result := within(t, v.results, "key reply result")
+				var answer voice.AnswerResult
+				_ = json.Unmarshal(result, &answer)
+				if answer.IssueKey != "ABC-12" {
+					t.Errorf("key reply selected %q, result %s", answer.IssueKey, result)
+				}
+				prompt := lastPrompt(r.rig)
+				if prompt == "" {
+					t.Fatalf("model not called: result=%s", result)
+				}
+				// The explicit question the model is asked, not only words
+				// somewhere in its prompt, which the history satisfies anyway
+				// (Sol's twenty-third review of #191): a key said alone answers
+				// the question GPT-Live's own question followed; a question is
+				// asked as itself.
+				want := question
+				if reply != "ABC-12" {
+					want = reply
+				}
+				if got := modelQuestion(r); got != want {
+					t.Errorf("the model was asked %q, want %q", got, want)
+				}
+			})
+		}
 	}
 }
 
