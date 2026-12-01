@@ -1,0 +1,307 @@
+package main
+
+import (
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
+)
+
+// replayLog is everything a replay saw happen, each with its time on the
+// wall clock and the recorder session that played then (Recording).
+type replayLog struct {
+	// recording is the recorder session that plays, or that played last
+	// (replaySessions.playing); the rig sets it before anything is kept.
+	recording func() string
+
+	mu       sync.Mutex
+	dispatch []dispatchCall
+	lookups  []envoyLookup
+	sends    []envoySend
+	pending  []givenText // texts the voice was given that the engine has not taken
+	spoken   []spokenText
+	timings  []timingEvent
+	segments []playedSegment
+	replies  []replyEntry
+}
+
+type dispatchCall struct {
+	At        time.Time
+	Recording string
+	Took      time.Duration
+	Method    string
+	Argument  string
+	Err       string
+}
+
+// envoyLookup is one registry lookup of an Envoy session (Session).
+type envoyLookup struct {
+	At        time.Time
+	Recording string
+	Session   string
+	State     envoy.SessionState
+	Title     string
+	Err       string
+}
+
+// envoySend is one dry send. One that asks a reply is a question, the act
+// ask_agent; one with NoReply is a notice, which today's Concierge sends only
+// to end, replace or cancel a question (internal/concierge/nevermind.go),
+// and never an act.
+type envoySend struct {
+	At        time.Time
+	Recording string
+	Target    string
+	// Title is the recipient's registry title as the newest lookup that
+	// answered read it when the send began, in any meeting, or as the send's
+	// own lookup read it; TitleRead says a lookup answered at all. A
+	// successful lookup with no title clears an older title; a failed one is
+	// no evidence. A title target is judged on these alone, so a lookup after
+	// the send never changes its score (Sol's fourth and fifth reviews of
+	// #224).
+	Title     string
+	TitleRead bool
+	Text      string
+	NoReply   bool
+	InReplyTo string
+	EventID   string
+	State     envoy.SessionState
+}
+
+// act is the send's kind: ask_agent, or notice.
+func (s *envoySend) act() string {
+	if s.NoReply {
+		return "notice"
+	}
+	return "ask_agent"
+}
+
+type givenText struct {
+	text string
+	mode voice.SayMode
+}
+
+// spokenText is one text voice A synthesised: when, in which mode, how long
+// its audio is, when the speaker played its first frame (zero: never), and
+// whether it played its last.
+type spokenText struct {
+	At        time.Time
+	Recording string
+	Text      string
+	Mode      voice.SayMode
+	Length    time.Duration
+	Played    time.Time
+	Whole     bool
+}
+
+// state is what became of the text: played whole, cut, or never played.
+func (s *spokenText) state() string {
+	switch {
+	case s.Played.IsZero():
+		return "never played"
+	case s.Whole:
+		return "played"
+	}
+	return "cut"
+}
+
+type timingEvent struct {
+	At      time.Time
+	Event   string
+	Session string
+}
+
+type playedSegment struct {
+	At      time.Time
+	Session string
+	Speaker int
+	Text    string
+}
+
+// replyEntry is a recorded reply and what became of it: when the replay
+// delivered it (At), the replayed question it answered (Task, the dry send's
+// event), the session it came as from, how its question was found, and why
+// it was not delivered.
+type replyEntry struct {
+	Reply     corpusReply
+	At        time.Time
+	Delivered bool
+	Task      string
+	AsFrom    string
+	How       string
+	Why       string
+}
+
+// recordingNow is the recorder session that plays, or that played last; ""
+// before any played, or with no hook set. An operation takes it when it
+// begins and keeps it to its entry: one that finishes after the next
+// meeting began is still its own meeting's.
+func (l *replayLog) recordingNow() string {
+	if l.recording == nil {
+		return ""
+	}
+	return l.recording()
+}
+
+// operation is when an operation began, and the recorder session it began in
+// (recordingNow then), for its entry.
+type operation struct {
+	at        time.Time
+	recording string
+}
+
+// begin is an operation beginning now.
+func (l *replayLog) begin() operation { return operation{at: time.Now(), recording: l.recordingNow()} }
+
+// called, lookedUp and sent keep an operation's entry, with the Recording it
+// took when it began.
+func (l *replayLog) called(c *dispatchCall) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dispatch = append(l.dispatch, *c)
+}
+
+func (l *replayLog) lookedUp(c *envoyLookup) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lookups = append(l.lookups, *c)
+}
+
+func (l *replayLog) sent(s *envoySend) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.sends = append(l.sends, *s)
+}
+
+// readOf is session's state and title as the newest lookup that answered
+// read them; ok is false when none answered.
+func (l *replayLog) readOf(session string) (state envoy.SessionState, title string, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.lookups) - 1; i >= 0; i-- {
+		if l.lookups[i].Session == session && l.lookups[i].Err == "" {
+			return l.lookups[i].State, l.lookups[i].Title, true
+		}
+	}
+	return "", "", false
+}
+
+// sendsBefore are the dry sends made before at, oldest first by their send
+// times: two sends running together can be kept in the other order. Two
+// sent at one instant keep the order they were kept in.
+func (l *replayLog) sendsBefore(at time.Time) []envoySend {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var sends []envoySend
+	for i := range l.sends {
+		if l.sends[i].At.Before(at) {
+			sends = append(sends, l.sends[i])
+		}
+	}
+	sort.SliceStable(sends, func(i, j int) bool { return sends[i].At.Before(sends[j].At) })
+	return sends
+}
+
+// given notes the mode of a text voice A was given, for the engine.
+func (l *replayLog) given(text string, mode voice.SayMode) {
+	if strings.TrimSpace(text) == "" {
+		return // voice A says nothing for it
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pending = append(l.pending, givenText{text: text, mode: mode})
+}
+
+// spokenBegin keeps a text the engine was given at at, length long, in the
+// mode voice A was given it: the oldest such text not taken yet. Older texts
+// not taken were interrupted before voice A synthesised them. It returns the
+// text's index, which tags its audio (textTag).
+func (l *replayLog) spokenBegin(text string, at time.Time, length time.Duration) int {
+	recording := l.recordingNow()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry := spokenText{At: at, Recording: recording, Text: text, Length: length}
+	if i := slices.IndexFunc(l.pending, func(g givenText) bool { return g.text == text }); i >= 0 {
+		entry.Mode = l.pending[i].mode
+		l.pending = l.pending[i+1:]
+	}
+	l.spoken = append(l.spoken, entry)
+	return len(l.spoken) - 1
+}
+
+// maxTextTags is how many texts one audio tag tells apart: a tag is a sample
+// value, and the newest text of a tag is meant.
+const maxTextTags = 32000
+
+// textTag is the sample value that tags text i's audio; never 0, so silence
+// carries no tag.
+func textTag(i int) int16 { return int16(i%maxTextTags + 1) }
+
+// textOfTag is the newest text whose audio tag is tag, or -1.
+func (l *replayLog) textOfTag(tag int16) int {
+	if tag <= 0 || int(tag) > maxTextTags {
+		return -1
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	last := len(l.spoken) - 1
+	if last < 0 {
+		return -1
+	}
+	i := last - (last-(int(tag)-1))%maxTextTags
+	if i < 0 || i > last {
+		return -1
+	}
+	return i
+}
+
+// playedFrom notes that the speaker played text i's first frame at at.
+func (l *replayLog) playedFrom(i int, at time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if i < len(l.spoken) && l.spoken[i].Played.IsZero() {
+		l.spoken[i].Played = at
+	}
+}
+
+// playedWhole notes that the speaker played text i through: written of its
+// audio, all of it, played.
+func (l *replayLog) playedWhole(i int, written time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if i < len(l.spoken) && written+time.Millisecond >= l.spoken[i].Length {
+		l.spoken[i].Whole = true
+	}
+}
+
+func (l *replayLog) timed(e *timingEvent) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.timings = append(l.timings, *e)
+}
+
+func (l *replayLog) heard(s *playedSegment) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.segments = append(l.segments, *s)
+}
+
+func (l *replayLog) replied(r *replyEntry) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.replies = append(l.replies, *r)
+}
+
+// snapshot is a copy of what the log holds, for the report.
+func (l *replayLog) snapshot() *replayLog {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return &replayLog{
+		dispatch: slices.Clone(l.dispatch), lookups: slices.Clone(l.lookups), sends: slices.Clone(l.sends),
+		spoken: slices.Clone(l.spoken), timings: slices.Clone(l.timings), segments: slices.Clone(l.segments), replies: slices.Clone(l.replies),
+	}
+}

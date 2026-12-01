@@ -1960,13 +1960,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			return startConcierge(ctx, &current, store, appLogger, func(sessionID string) {
 				hub.BroadcastVoiceEvent("voice_tasks_changed", sessionID)
 			}, roster)
-		}, func(c *concierge.Concierge) {
-			if c == nil { // it stopped: the session hooks reach nothing
-				conciergeSessionHooks.set(nil)
-				return
-			}
-			conciergeSessionHooks.set(c)
-		}, appLogger)
+		}, conciergeSessionHooks.follow, appLogger) // stopped, the session hooks reach nothing
 		conc.followEnabled(cfg.Voice.Enabled) // a failed start is logged; each call then answers unreachable
 		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, conc))
 		// The live transcription asks for no_delay only while the meeting voice
@@ -1984,7 +1978,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 				rc.OptionsChanged()
 			}
 		})
-		if err := startVoice(&voiceDeps{
+		if err := startVoice(withConciergeHooks(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,
 			concierge:   conc,
@@ -1992,21 +1986,16 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			voices:      voices.Voice,
 			enabled:     func() bool { return cfgStore.Get().Voice.Enabled },
 			wakePhrases: cfg.Voice.WakePhrases,
-			timing:      voiceTiming(appLogger),
 			session:     manager.SettledSession,
 			mark:        manager.SessionMark,
 			ofStart:     manager.SessionOfStart,
 			meeting:     manager.MeetingContext,
 			red:         func() bool { return capture.capturing(micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
-			projects:    dispatchProjects.Get,
-			takeBack:    concierge.TakeBack,
-			asks:        concierge.Asks,
 			segment:     joinedLink.OnSegment,
 			handDone:    joinedLink.HandDone,
-			question:    recordQuestion(store, appLogger),
 			waiting:     waitingLED{hardware},
-		}); err != nil {
+		}, dispatchProjects.Get, store, appLogger)); err != nil {
 			slog.Warn("the meeting voice is off", "error", err)
 			warningRegistry.Set("voice", "The meeting voice is off: "+err.Error())
 		}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
@@ -195,7 +196,11 @@ func voiceKeyterms(cfg *config.Config, projects []string) []string {
 
 // voiceDeps is what the voice needs from the rest of the unit.
 type voiceDeps struct {
-	output      *audio.Output // the speaker output; nil without a speaker
+	output *audio.Output // the speaker output; nil without a speaker
+	// speaker is the output as the Supervisor plays through it; nil is the
+	// output itself (voice.SpeakerOf). ghost-wispr voice replay wraps it to
+	// learn what of each text the device played.
+	speaker     voice.Speaker
 	tap         *voice.Tap
 	concierge   voice.Concierge
 	link        *voiceLink
@@ -229,6 +234,29 @@ type waitingLED struct{ hardware *hardwareControl }
 func (l waitingLED) On()  { l.hardware.showWaiting(true) }
 func (l waitingLED) Off() { l.hardware.showWaiting(false) }
 
+// withConciergeHooks sets deps' hooks that come from the Concierge and the
+// unit's logs, as the unit sets them and ghost-wispr voice replay must, so the
+// replay never drifts from the unit: the projects whose spoken keys a turn
+// writes as keys, the Concierge's take-back rule and question gate, the
+// question log on store, and the timing lines on logger. It returns deps.
+func withConciergeHooks(deps *voiceDeps, projects func() []string, store questionStore, logger *slog.Logger) *voiceDeps {
+	deps.projects = projects
+	deps.takeBack = concierge.TakeBack
+	deps.asks = concierge.Asks
+	deps.question = recordQuestion(store, logger)
+	deps.timing = voiceTiming(logger)
+	return deps
+}
+
+// speakerOf is the speaker the Supervisor plays through: deps.speaker, else
+// the output itself.
+func speakerOf(deps *voiceDeps) voice.Speaker {
+	if deps.speaker != nil {
+		return deps.speaker
+	}
+	return voice.SpeakerOf(deps.output)
+}
+
 // startVoice starts the Supervisor over the speaker output, and sets it on
 // deps.link. voice.enabled and the voice are read at each call, so it starts
 // whatever they say; it returns why it cannot start.
@@ -242,7 +270,7 @@ func startVoice(deps *voiceDeps) error {
 	sup := voice.NewSupervisor(&voice.SupervisorConfig{
 		Voice:          deps.voices,
 		Concierge:      deps.concierge,
-		Speaker:        voice.SpeakerOf(deps.output),
+		Speaker:        speakerOf(deps),
 		WakePhrases:    deps.wakePhrases,
 		Session:        deps.session,
 		SessionMark:    deps.mark,

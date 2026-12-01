@@ -136,11 +136,22 @@ func startConcierge(ctx context.Context, cfg *config.Config, store *storage.SQLi
 	return c, stop, nil
 }
 
-// newConcierge builds the Concierge without its Envoy session: its model
-// client on the provider concierge.model names, and Dispatch's record with
-// the unit's own token. With no token or no Dispatch URL the tools say they
-// cannot reach Dispatch yet.
+// newConcierge builds the Concierge without its Envoy session, on
+// conciergeConfig.
 func newConcierge(ctx context.Context, cfg *config.Config, store *storage.SQLiteStore, logger *slog.Logger, changed func(sessionID string), joinedAgents func() []concierge.JoinedAgent) (*concierge.Concierge, error) {
+	conf, err := conciergeConfig(ctx, cfg, store, logger, changed, joinedAgents)
+	if err != nil {
+		return nil, err
+	}
+	return concierge.New(conf)
+}
+
+// conciergeConfig is the Concierge's configuration as the unit builds it: its
+// model client on the provider concierge.model names, and Dispatch's record
+// with the unit's own token. With no token or no Dispatch URL the tools say
+// they cannot reach Dispatch yet. ghost-wispr voice replay builds its
+// Concierge on it too, so the replay never drifts from the unit.
+func conciergeConfig(ctx context.Context, cfg *config.Config, store *storage.SQLiteStore, logger *slog.Logger, changed func(sessionID string), joinedAgents func() []concierge.JoinedAgent) (*concierge.Config, error) {
 	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleConcierge, cfg.Concierge.Model)
 	if err != nil {
 		return nil, fmt.Errorf("concierge: %w", err)
@@ -167,7 +178,7 @@ func newConcierge(ctx context.Context, cfg *config.Config, store *storage.SQLite
 		}
 		records = client
 	}
-	return concierge.New(&concierge.Config{
+	return &concierge.Config{
 		Model:     model,
 		Generator: generator,
 		Records:   records,
@@ -176,7 +187,7 @@ func newConcierge(ctx context.Context, cfg *config.Config, store *storage.SQLite
 		Joined:    joinedAgents,
 		Logger:    logger,
 		Changed:   changed,
-	})
+	}, nil
 }
 
 // envoySession is the unit's Envoy session as the Concierge uses it.
@@ -234,6 +245,17 @@ func (h *conciergeHooks) get() conciergeSessions {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.c
+}
+
+// follow is a lazyConcierge's onStart: the hooks reach the Concierge that
+// started, and nothing once it stopped (nil). A nil *concierge.Concierge is
+// never set: in the interface it would be called.
+func (h *conciergeHooks) follow(c *concierge.Concierge) {
+	if c == nil {
+		h.set(nil)
+		return
+	}
+	h.set(c)
 }
 
 // SessionEnded cancels the questions an ended session still waits on: their
