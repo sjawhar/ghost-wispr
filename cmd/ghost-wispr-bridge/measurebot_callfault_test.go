@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -94,6 +96,41 @@ func measureEqual(t *testing.T, what string, got []int16, from int, want []int16
 	}
 }
 
+// measureHeldChat is Attendee whose answer to the first chat call of line
+// waits until the test frees it, as a slow answer does; entered closes when
+// that call begins.
+type measureHeldChat struct {
+	*fakeAttendee
+	line               string
+	entered, release   chan struct{}
+	holdOnce, freeOnce sync.Once
+}
+
+func (a *measureHeldChat) Chat(ctx context.Context, botID, text string) error {
+	held := false
+	if text == a.line {
+		a.holdOnce.Do(func() { held = true })
+	}
+	if held {
+		close(a.entered)
+		<-a.release
+	}
+	return a.fakeAttendee.Chat(ctx, botID, text)
+}
+
+// free lets the held chat call have its answer.
+func (a *measureHeldChat) free() { a.freeOnce.Do(func() { close(a.release) }) }
+
+// measureWaitLine waits for the measuring bot's n-th MEASURE-BOT-LINE line,
+// which it writes once its spoken sentinel is handed to its audio.
+func measureWaitLine(t *testing.T, h *botHarness, botID string, n int) {
+	t.Helper()
+	prefix := "MEASURE-BOT-LINE bot=" + botID + " n=" + strconv.Itoa(n) + " "
+	clockWaitFor(t, func() bool {
+		return slices.ContainsFunc(h.logs.messages(t), func(m string) bool { return strings.HasPrefix(m, prefix) })
+	}, "the measuring bot's line %d", n)
+}
+
 // TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel holds the callfault
 // build's fault measure_bot (plan T3.34; spec v16, "The bridge's faults"): 30
 // s after the bot's chat check passes, the bridge makes a second bot of the
@@ -101,12 +138,16 @@ func measureEqual(t *testing.T, what string, got []int16, from int, want []int16
 // its own socket, that takes only the call's mix; once it joins, the bridge
 // sends mix.wav as its bot output in a loop at real time, and 60 s after its
 // join and every 10 minutes after, it types the run spec's sentinel words as
-// one chat line and then plays sentinel_audio, decoded from μ-law and
-// resampled to 24 kHz, in place of the mix for its length; it runs no chat
-// check, no link and no command for that bot, and makes it leave at the end
-// time, then deletes its data. A measuring bot that an earlier process of the
-// run left in the call leaves at the start. The release build embeds no
-// mix.wav. Control: a measuring bot that sends no chat line fails this test.
+// one chat line and then, from the first chunk after the chat call's
+// answer, plays sentinel_audio, decoded from μ-law and resampled to 24 kHz,
+// in place of the mix for its length. A chat call that waits 1 s for its
+// answer holds no chunk back: the output keeps one chunk each 100 ms. It runs
+// no chat check, no link and no command for that bot, and makes it leave at
+// the end time, then deletes its data. A measuring bot that an earlier
+// process of the run left in the call leaves at the start. The release build
+// embeds no mix.wav. Controls: a measuring bot that sends no chat line, one
+// whose chat call holds its audio, and one that plays the spoken sentinel
+// before its chat call's answer each fail this test.
 func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 	mix := measureMix(t)
 	const line = "quokka-7731 marmot-2204"
@@ -123,6 +164,9 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 	spec["meet_url"] = botMeetURL
 
 	h := newBotHarness(t)
+	held := &measureHeldChat{fakeAttendee: h.api, line: line, entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(held.free)
+	h.attendee = held
 	h.api.bots = append(h.api.bots, &bot{ID: "bot_old", State: "joined_recording", Nonce: "old-nonce", Measuring: true,
 		Events: []botEvent{{Type: "join_requested", At: start.Add(-time.Hour)}}})
 	out := &measureOutput{}
@@ -215,18 +259,38 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 	if n := len(chatsTo()); n != 0 {
 		t.Fatalf("%d chat lines of the measuring bot before 60 s after its join", n)
 	}
-	h.advanceTo(firstLine.Add(2 * time.Second))
-	clockWaitFor(t, func() bool { n, _ := out.sent(); return n >= chunk(firstLine)+10*2400 }, "the bot output past the first line")
+	// The first line's chat call gets its answer 1 s later on the clock. The
+	// mix plays on through it, one chunk each 100 ms, with no burst after.
+	h.advanceTo(firstLine)
+	select {
+	case <-held.entered:
+	case <-time.After(clockWaitLimit):
+		t.Fatal("the measuring bot posted no chat line 60 s after its join")
+	}
+	for range 10 {
+		h.clk.Advance(100 * time.Millisecond)
+		want := chunk(h.clk.Now()) + 2400
+		clockWaitFor(t, func() bool { n, _ := out.sent(); return n >= want },
+			"the bot output %v after the line's chat call began, before its answer: one chunk each 100 ms", h.clk.Now().Sub(firstLine))
+		if n, _ := out.sent(); n != want {
+			t.Fatalf("%d samples sent %v after the line's chat call began, want %d", n, h.clk.Now().Sub(firstLine), want)
+		}
+	}
+	answered := h.clk.Now()
+	held.free()
+	measureWaitLine(t, h, measuring, 1)
+	h.advance(2 * time.Second)
+	clockWaitFor(t, func() bool { n, _ := out.sent(); return n >= chunk(answered)+20*2400 }, "the bot output past the first line")
 
-	t.Run("60 s after its join it types the sentinel, then plays it, then the mix again", func(t *testing.T) {
+	t.Run("60 s after its join it types the sentinel, then plays it from the chunk after the chat call's answer, then the mix again", func(t *testing.T) {
 		lines := chatsTo()
 		if len(lines) != 1 || lines[0].Text != line {
 			t.Fatalf("the measuring bot's chat lines = %+v, want the one line %q", lines, line)
 		}
 		_, got := out.sent()
-		at := chunk(firstLine)
-		measureEqual(t, "the mix before the line", got, 0, mix[:at])
-		measureEqual(t, "the spoken sentinel after the line", got, at, spoken)
+		at := chunk(answered) + 2400
+		measureEqual(t, "the mix up to the chat call's answer", got, 0, mix[:at])
+		measureEqual(t, "the spoken sentinel after the answer", got, at, spoken)
 		measureEqual(t, "the mix after the spoken sentinel", got, at+len(spoken), mix[at:at+2400])
 	})
 
@@ -245,15 +309,17 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 	})
 
 	secondLine := firstLine.Add(10 * time.Minute)
+	h.advanceTo(secondLine)
+	measureWaitLine(t, h, measuring, 2)
 	h.advanceTo(secondLine.Add(2 * time.Second))
-	clockWaitFor(t, func() bool { n, _ := out.sent(); return n >= chunk(secondLine)+2400 }, "the bot output past the second line")
+	clockWaitFor(t, func() bool { n, _ := out.sent(); return n >= chunk(secondLine)+2*2400 }, "the bot output past the second line")
 	t.Run("every 10 minutes after, it types and plays the sentinel again", func(t *testing.T) {
 		lines := chatsTo()
-		if len(lines) != 2 || lines[1].Text != line || lines[1].At.After(secondLine.Add(2*time.Second)) || lines[1].At.Before(secondLine) {
+		if len(lines) != 2 || lines[1].Text != line || !lines[1].At.Equal(secondLine) {
 			t.Fatalf("the measuring bot's chat lines = %+v, want a second %q at %v", lines, line, secondLine)
 		}
 		_, got := out.sent()
-		measureEqual(t, "the spoken sentinel after the second line", got, chunk(secondLine), spoken)
+		measureEqual(t, "the spoken sentinel from the chunk after the second line's answer", got, chunk(secondLine)+2400, spoken)
 	})
 
 	h.advanceTo(end.Add(time.Second))

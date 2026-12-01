@@ -43,8 +43,8 @@ const (
 	meetTimeout      = 15 * time.Second
 	redisTimeout     = 5 * time.Second
 	redisValueLimit  = 1024
-	spaceEndRead     = 5 * time.Second // the reads of the space after endActiveConference
-	spaceEndReads    = 12              // 60 s of them
+	spaceEndRead     = 5 * time.Second  // between the reads of the space after endActiveConference
+	spaceEndWait     = 60 * time.Second // the reads' bound, from the end call
 	delegationPrefix = "https://www.googleapis.com/auth/"
 )
 
@@ -117,10 +117,11 @@ type ownSpace struct {
 // Redis holds under the run's id, or else a new one, RESTRICTED, whose name
 // it writes there and to which it adds each member. It logs the space's
 // name, meeting URI, where it came from and its config as spaces.create or
-// spaces.get returned it. A failure to sign in, to read Redis, or to make
-// or read the space gives false and an OWN-SPACE-FAILED line: the run then
-// makes no bot. A failed write to Redis or a failed member is logged, and
-// the run goes on.
+// spaces.get returned it. A failure to sign in, to read Redis, to make or
+// read the space, or to write a new space's name to Redis gives false and an
+// OWN-SPACE-FAILED line: the run then makes no bot, and a new space gets no
+// member, since a restart could not find it to remove them. A failed member
+// is logged, and the run goes on.
 func openOwnSpace(ctx context.Context, s *settings, spec *runSpec, g googleReach, log *slog.Logger) (*ownSpace, bool) {
 	failed := func(step string, err error) (*ownSpace, bool) {
 		log.Error("OWN-SPACE-FAILED step="+step, "error", errorClass(err))
@@ -152,7 +153,7 @@ func openOwnSpace(ctx context.Context, s *settings, spec *runSpec, g googleReach
 	log.Info("OWN-SPACE name=" + sp.Name + " meeting_uri=" + sp.MeetingURI + " source=" + source + " config=" + sp.config())
 	if !found {
 		if err := redis.set(ctx, key, sp.Name); err != nil {
-			log.Warn("OWN-SPACE-REDIS-WRITE-FAILED", "error", errorClass(err))
+			return failed("redis_write", err)
 		}
 		for i, email := range spec.Members {
 			m, err := meet.addMember(ctx, sp.Name, email)
@@ -167,15 +168,16 @@ func openOwnSpace(ctx context.Context, s *settings, spec *runSpec, g googleReach
 }
 
 // endAt waits for the end time, then lists the space's members, deletes
-// each, lists them again, ends the space's call, and reads the space every
-// 5 s for up to 60 s until it holds no active conference: "cleared", or
-// UNKNOWN after the last read. A member not deleted keeps entering the space
-// without knocking, and the list after names it.
+// each, lists them again, ends the space's call, and reads the space at once
+// and 5 s after each read returned, until it holds no active conference:
+// "cleared", or UNKNOWN 60 s after the end call. The 60 s run on the clock
+// from the end call, and bound each read by what is left of them, so a slow
+// read, or one with no answer, moves neither the last read nor the UNKNOWN. A
+// member not deleted keeps entering the space without knocking, and the list
+// after names it.
 func (o *ownSpace) endAt(ctx context.Context, clk clock, end time.Time) {
-	select {
-	case <-ctx.Done():
+	if !sleepUntil(ctx, clk, end) {
 		return
-	case <-clk.After(end.Sub(clk.Now())):
 	}
 	for _, name := range o.logMembers(ctx, "before") {
 		if err := o.meet.deleteMember(ctx, name); err != nil {
@@ -186,25 +188,42 @@ func (o *ownSpace) endAt(ctx context.Context, clk clock, end time.Time) {
 	if err := o.meet.endConference(ctx, o.name); err != nil {
 		o.log.Warn("OWN-SPACE-END-FAILED", "error", errorClass(err))
 	}
-	for read := 1; read <= spaceEndReads; read++ {
-		select {
-		case <-ctx.Done():
+	ended := clk.Now()
+	deadline := ended.Add(spaceEndWait)
+	for read, at := 1, ended; at.Before(deadline); read++ {
+		if !sleepUntil(ctx, clk, at) {
 			return
-		case <-clk.After(spaceEndRead):
 		}
-		sp, err := o.meet.space(ctx, o.name)
-		if err != nil {
+		rctx, cancel := context.WithTimeout(ctx, deadline.Sub(clk.Now()))
+		sp, err := o.meet.space(rctx, o.name)
+		cancel()
+		switch {
+		case err != nil:
 			o.log.Warn(fmt.Sprintf("OWN-SPACE-END read=%d active_conference=unread", read), "error", errorClass(err))
-			continue
-		}
-		if !sp.active() {
+		case !sp.active():
 			o.log.Info(fmt.Sprintf("OWN-SPACE-END read=%d active_conference=none", read))
 			o.log.Info("OWN-SPACE-END cleared")
 			return
+		default:
+			o.log.Info(fmt.Sprintf("OWN-SPACE-END read=%d active_conference=present", read))
 		}
-		o.log.Info(fmt.Sprintf("OWN-SPACE-END read=%d active_conference=present", read))
+		at = clk.Now().Add(spaceEndRead)
+	}
+	if !sleepUntil(ctx, clk, deadline) {
+		return
 	}
 	o.log.Warn("OWN-SPACE-END UNKNOWN active_conference after 60s")
+}
+
+// sleepUntil waits on clk until t, at once when t has passed; false when
+// ctx ends first.
+func sleepUntil(ctx context.Context, clk clock, t time.Time) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-clk.After(t.Sub(clk.Now())):
+		return true
+	}
 }
 
 // logMembers logs the space's members by their resource names, when (before

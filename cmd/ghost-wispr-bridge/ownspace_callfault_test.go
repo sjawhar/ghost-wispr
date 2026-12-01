@@ -142,9 +142,11 @@ func (g *ownSpaceGoogle) reach(meet *ownSpaceMeet, redis *ownSpaceRedis) googleR
 	return r
 }
 
-// ownSpaceRequest is one request that the fake Meet API got.
+// ownSpaceRequest is one request that the fake Meet API got, and the
+// bridge's clock when it came (zero before the test gives the fake a clock).
 type ownSpaceRequest struct {
 	Method, Path, Body, Auth string
+	At                       time.Time
 }
 
 // ownSpaceMeet stands in for the Meet REST API v2 at meet.googleapis.com:
@@ -152,17 +154,22 @@ type ownSpaceRequest struct {
 // spaces.members.create, list and delete, in the shapes of Google's
 // reference (developers.google.com/workspace/meet/api/reference/rest/v2).
 // The space's call is active until endActiveConference, and then for
-// clearAfter more reads of spaces.get (-1: always).
+// clearAfter more reads of spaces.get (-1: always). After the end, each read
+// of the space takes getDelay of the bridge's clock, and the hangRead-th
+// gets no answer until its request ends.
 type ownSpaceMeet struct {
 	srv *httptest.Server
 
 	mu         sync.Mutex
+	clock      *fakeClock
 	requests   []ownSpaceRequest
 	members    []ownSpaceMember
 	nextMember int
 	ended      bool
 	readsAfter int
 	clearAfter int
+	getDelay   time.Duration
+	hangRead   int
 }
 
 type ownSpaceMember struct{ Name, Email string }
@@ -175,6 +182,14 @@ func newOwnSpaceMeet(t *testing.T, clearAfter int) *ownSpaceMeet {
 	return m
 }
 
+// setClock gives the fake the bridge's clock, which times each request and
+// each read's delay.
+func (m *ownSpaceMeet) setClock(c *fakeClock) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.clock = c
+}
+
 func (m *ownSpaceMeet) space() string {
 	active := ""
 	if !m.ended || m.clearAfter < 0 || m.readsAfter <= m.clearAfter {
@@ -184,11 +199,40 @@ func (m *ownSpaceMeet) space() string {
 		"config": ` + ownSpaceConfig + `, ` + active + ` "phoneAccess": [], "gatewaySipAccess": []}`
 }
 
-func (m *ownSpaceMeet) serve(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
+// record keeps a request; the caller holds mu.
+func (m *ownSpaceMeet) record(r *http.Request, body []byte) {
+	req := ownSpaceRequest{Method: r.Method, Path: r.URL.Path, Body: string(body), Auth: r.Header.Get("Authorization")}
+	if m.clock != nil {
+		req.At = m.clock.Now()
+	}
+	m.requests = append(m.requests, req)
+}
+
+// hangs records the request when it is the hangRead-th read of the space
+// after the end, which gets no answer.
+func (m *ownSpaceMeet) hangs(r *http.Request, body []byte) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.requests = append(m.requests, ownSpaceRequest{Method: r.Method, Path: r.URL.Path, Body: string(body), Auth: r.Header.Get("Authorization")})
+	if m.hangRead == 0 || !m.ended || r.Method != http.MethodGet || r.URL.Path != "/v2/"+ownSpaceName || m.readsAfter+1 != m.hangRead {
+		return false
+	}
+	m.readsAfter++
+	m.record(r, body)
+	return true
+}
+
+func (m *ownSpaceMeet) serve(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	if m.hangs(r, body) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(30 * time.Second):
+		}
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record(r, body)
 	w.Header().Set("Content-Type", "application/json")
 	reply := func(code int, s string) {
 		w.WriteHeader(code)
@@ -201,6 +245,9 @@ func (m *ownSpaceMeet) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == "/v2/"+ownSpaceName:
 		if m.ended {
 			m.readsAfter++
+			if m.getDelay > 0 {
+				m.clock.Advance(m.getDelay)
+			}
 		}
 		reply(http.StatusOK, m.space())
 	case r.Method == http.MethodPost && r.URL.Path == "/v2/"+ownSpaceName+":endActiveConference":
@@ -239,6 +286,18 @@ func (m *ownSpaceMeet) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// readTimes gives, for each read of the space at or after from, its time
+// less from.
+func (m *ownSpaceMeet) readTimes(from time.Time) []time.Duration {
+	var out []time.Duration
+	for _, r := range m.got() {
+		if r.Method == http.MethodGet && r.Path == "/v2/"+ownSpaceName && !r.At.Before(from) {
+			out = append(out, r.At.Sub(from))
+		}
+	}
+	return out
+}
+
 func (m *ownSpaceMeet) got() []ownSpaceRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -256,12 +315,14 @@ func (m *ownSpaceMeet) calls() []string {
 
 // ownSpaceRedis is the instance's Redis as the test bridge uses it: GET and
 // SET over RESP, the protocol redis-server speaks, with every command kept.
+// With failSet, it refuses each SET as a read-only replica does.
 type ownSpaceRedis struct {
 	ln net.Listener
 
-	mu   sync.Mutex
-	data map[string]string
-	cmds []string
+	mu      sync.Mutex
+	data    map[string]string
+	cmds    []string
+	failSet bool
 }
 
 func newOwnSpaceRedis(t *testing.T) *ownSpaceRedis {
@@ -316,6 +377,8 @@ func (r *ownSpaceRedis) serve(conn net.Conn) {
 			} else {
 				out = "$-1\r\n"
 			}
+		case len(args) == 3 && strings.EqualFold(args[0], "SET") && r.failSet:
+			out = "-READONLY You can't write against a read only replica.\r\n"
 		case len(args) == 3 && strings.EqualFold(args[0], "SET"):
 			r.data[args[1]] = args[2]
 			out = "+OK\r\n"
@@ -333,6 +396,12 @@ func (r *ownSpaceRedis) commands() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.cmds)
+}
+
+func (r *ownSpaceRedis) setFailSet(fail bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failSet = fail
 }
 
 // ownSpaceSpec is a run spec of the run's own space, as the live-check
@@ -381,20 +450,60 @@ func (r *ownSpaceStart) messages(t *testing.T) []string {
 	return out
 }
 
+// endLine gives the end's last line, cleared or UNKNOWN, when the log has it.
+func (r *ownSpaceStart) endLine(t *testing.T) (faultLine, bool) {
+	t.Helper()
+	for _, l := range r.log.lines(t) {
+		if l.Message == "OWN-SPACE-END cleared" || strings.HasPrefix(l.Message, "OWN-SPACE-END UNKNOWN") {
+			return l, true
+		}
+	}
+	return faultLine{}, false
+}
+
+// driveEnd moves the clock to each wait of the run's own space, the end
+// time and each wait after it, in turn, until the end's last line, and gives
+// that line. A wait past limit fails the test.
+func (r *ownSpaceStart) driveEnd(t *testing.T, limit time.Time) faultLine {
+	t.Helper()
+	for {
+		var next time.Time
+		var waits bool
+		clockWaitFor(t, func() bool {
+			if _, ok := r.endLine(t); ok {
+				return true
+			}
+			next, waits = r.clock.Next()
+			return waits
+		}, "the end's next wait or its last line")
+		if l, ok := r.endLine(t); ok {
+			return l
+		}
+		if next.After(limit) {
+			t.Fatalf("the end still waits, at %v, past %v", next, limit)
+		}
+		r.clock.Advance(next.Sub(r.clock.Now()))
+	}
+}
+
 // TestTheTestBridgeMakesKeepsAndEndsItsOwnSpace holds the callfault build's
 // own Meet space (plan T3.34; spec v16, "The test pool"; the sign-in
 // contract): its token is the bot user's by domain-wide delegation for the
 // scope that BRIDGE_DELEGATION_SCOPE names, and a bridge with no such scope
-// does not start; spaces.create sets access RESTRICTED and nothing else; each
-// member is added by email alone; the space's name goes into the instance's
-// Redis under the run's id, so a second start joins the same space and makes
-// none; at the end time the members are listed, deleted and listed again,
-// and the call is ended and read every 5 s until it clears, or UNKNOWN after
-// 60 s. At each start the bridge probes its delegation for its own scope and
-// both calendar scopes, and logs each answer by its error code. Controls: a
-// bridge that asks for calendar.events as its token, sets another access or
-// artifactConfig, leaves the members, skips the end, or makes a new space
-// after a restart fails this test, naming what it did.
+// does not start; spaces.create sets access RESTRICTED and nothing else; the
+// space's name goes into the instance's Redis under the run's id before any
+// member is added by email alone, and a run whose name Redis did not take
+// stops there, so a second start joins the same space and makes none; at the
+// end time the members are listed, deleted and listed again, and the call is
+// ended and read at once and 5 s after each read returned until it clears,
+// or UNKNOWN at 60 s: a slow read or one with no answer moves neither, as
+// each read is bounded by what is left of the 60 s. At each start the bridge
+// probes its delegation for its own scope and both calendar scopes, and logs
+// each answer by its error code. Controls: a bridge that asks for
+// calendar.events as its token, sets another access or artifactConfig,
+// leaves the members, skips the end, makes a new space after a restart, adds
+// members when Redis refused the name, counts twelve reads in place of the
+// 60 s, or does not bound a read fails this test, naming what it did.
 func TestTheTestBridgeMakesKeepsAndEndsItsOwnSpace(t *testing.T) {
 	t.Setenv("GCE_METADATA_HOST", "")
 	members := []string{"sami@theorem.dev", "listener@theorem.dev"}
@@ -535,12 +644,11 @@ func TestTheTestBridgeMakesKeepsAndEndsItsOwnSpace(t *testing.T) {
 				t.Fatalf("the Meet API got %q a second before the end time", got)
 			}
 			second.clock.Advance(time.Second)
-			for read := 1; read <= 2; read++ {
-				at := end.Add(time.Duration(read) * 5 * time.Second)
-				clockWaitFor(t, func() bool { next, ok := second.clock.Next(); return ok && next.Equal(at) }, "the read of the space at %v", at)
-				second.clock.Advance(5 * time.Second)
-				second.log.waitLines(t, "OWN-SPACE-END read=", read)
-			}
+			second.log.waitLines(t, "OWN-SPACE-END read=", 1) // the first read follows the end at once
+			at := end.Add(5 * time.Second)
+			clockWaitFor(t, func() bool { next, ok := second.clock.Next(); return ok && next.Equal(at) }, "the read of the space at %v", at)
+			second.clock.Advance(5 * time.Second)
+			second.log.waitLines(t, "OWN-SPACE-END read=", 2)
 			second.log.waitLines(t, "OWN-SPACE-END cleared", 1)
 			want := []string{
 				"GET /v2/" + ownSpaceName + "/members",
@@ -573,30 +681,103 @@ func TestTheTestBridgeMakesKeepsAndEndsItsOwnSpace(t *testing.T) {
 		})
 	})
 
-	t.Run("a call that does not clear in 60 s is UNKNOWN", func(t *testing.T) {
-		meet := newOwnSpaceMeet(t, -1)
+	// endsUnknown runs a run's own space on meet, whose call never clears,
+	// through its end. It holds that UNKNOWN comes at the end time + 60 s, as
+	// the line says, with no wait after it, and gives the run and the reads'
+	// lines.
+	endsUnknown := func(t *testing.T, meet *ownSpaceMeet) (*ownSpaceStart, []faultLine) {
+		t.Helper()
 		start := ownSpaceApply(t, faultStart, faultWriteSpec(t, ownSpaceSpec(end)), (&ownSpaceGoogle{}).reach(meet, newOwnSpaceRedis(t)))
 		if start.stop || start.err != nil {
 			t.Fatalf("applyRunSpec = stop %v, err %v; want false, nil; log %q", start.stop, start.err, start.messages(t))
 		}
-		clockWaitFor(t, func() bool { next, ok := start.clock.Next(); return ok && next.Equal(end) }, "the wait for the end time")
-		start.clock.Advance(end.Sub(start.clock.Now()))
-		for read := 1; read <= 12; read++ {
-			at := end.Add(time.Duration(read) * 5 * time.Second)
-			clockWaitFor(t, func() bool { next, ok := start.clock.Next(); return ok && next.Equal(at) }, "the read of the space at %v", at)
-			start.clock.Advance(5 * time.Second)
-			start.log.waitLines(t, "OWN-SPACE-END read=", read)
+		meet.setClock(start.clock)
+		last := start.driveEnd(t, end.Add(5*time.Minute))
+		if last.Message != "OWN-SPACE-END UNKNOWN active_conference after 60s" {
+			t.Fatalf("the end's last line = %q, want UNKNOWN", last.Message)
 		}
-		lines := start.log.waitLines(t, "OWN-SPACE-END UNKNOWN", 1)
-		if lines[0].Message != "OWN-SPACE-END UNKNOWN active_conference after 60s" {
-			t.Fatalf("the last line = %q", lines[0].Message)
-		}
-		reads := start.log.waitLines(t, "OWN-SPACE-END read=", 12)
-		if len(reads) != 12 || reads[11].Message != "OWN-SPACE-END read=12 active_conference=present" {
-			t.Fatalf("reads = %v, want 12, the last present", reads)
+		if took := start.clock.Now().Sub(end); took != 60*time.Second {
+			t.Fatalf("UNKNOWN active_conference after 60s came %v after the end time", took)
 		}
 		if next, ok := start.clock.Next(); ok {
 			t.Fatalf("a wait at %v after UNKNOWN: the reads stop at 60 s", next)
+		}
+		return start, start.log.waitLines(t, "OWN-SPACE-END read=", 1)
+	}
+	secs := func(s ...int) []time.Duration {
+		var out []time.Duration
+		for _, n := range s {
+			out = append(out, time.Duration(n)*time.Second)
+		}
+		return out
+	}
+
+	t.Run("a call that does not clear is read every 5 s, and UNKNOWN at 60 s", func(t *testing.T) {
+		meet := newOwnSpaceMeet(t, -1)
+		_, reads := endsUnknown(t, meet)
+		if got, want := meet.readTimes(end), secs(0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55); !slices.Equal(got, want) {
+			t.Fatalf("the space was read at %v after the end time, want %v", got, want)
+		}
+		if len(reads) != 12 || reads[11].Message != "OWN-SPACE-END read=12 active_conference=present" {
+			t.Fatalf("reads = %v, want 12, the last present", reads)
+		}
+	})
+
+	t.Run("reads that take 10 s each do not stretch the 60 s", func(t *testing.T) {
+		meet := newOwnSpaceMeet(t, -1)
+		meet.getDelay = 10 * time.Second
+		_, reads := endsUnknown(t, meet)
+		if got, want := meet.readTimes(end), secs(0, 15, 30, 45); !slices.Equal(got, want) {
+			t.Fatalf("the space was read at %v after the end time, want %v: each read 5 s after the last one returned, none at or after 60 s", got, want)
+		}
+		if len(reads) != 4 {
+			t.Fatalf("reads = %v, want 4", reads)
+		}
+	})
+
+	t.Run("a read that gets no answer ends with the 60 s", func(t *testing.T) {
+		meet := newOwnSpaceMeet(t, -1)
+		meet.hangRead = 12 // the read 55 s after the end time
+		_, reads := endsUnknown(t, meet)
+		if len(reads) != 12 || reads[11].Message != "OWN-SPACE-END read=12 active_conference=unread" || reads[11].Severity != "WARNING" {
+			t.Fatalf("reads = %v, want 12, the last a WARNING that it went unread", reads)
+		}
+	})
+
+	t.Run("a name that Redis refuses stops the run before any member, and a restart makes the space again", func(t *testing.T) {
+		meet := newOwnSpaceMeet(t, 1)
+		redis := newOwnSpaceRedis(t)
+		redis.setFailSet(true)
+		g := &ownSpaceGoogle{}
+		path := faultWriteSpec(t, ownSpaceSpec(end, members...))
+		refused := ownSpaceApply(t, faultStart, path, g.reach(meet, redis))
+		if !refused.stop || refused.err != nil {
+			t.Fatalf("applyRunSpec = stop %v, err %v; want true, nil: a space whose name a restart cannot find gets no member and no bot", refused.stop, refused.err)
+		}
+		if got, want := meet.calls(), []string{"POST /v2/spaces"}; !slices.Equal(got, want) {
+			t.Fatalf("the Meet API got %q, want %q: no member before Redis holds the name", got, want)
+		}
+		lines := refused.log.lines(t)
+		if n := len(lines); n == 0 || lines[n-1].Message != "OWN-SPACE-FAILED step=redis_write" || lines[n-1].Severity != "ERROR" {
+			t.Fatalf("log = %v, want it to end with the ERROR line OWN-SPACE-FAILED step=redis_write", lines)
+		}
+		if next, ok := refused.clock.Next(); ok {
+			t.Fatalf("a wait at %v: a run that stopped has no end to keep", next)
+		}
+		refused.cancel() // the process restarts
+
+		redis.setFailSet(false)
+		again := ownSpaceApply(t, faultStart.Add(time.Minute), path, g.reach(meet, redis))
+		if again.stop || again.err != nil {
+			t.Fatalf("applyRunSpec = stop %v, err %v; want false, nil; log %q", again.stop, again.err, again.messages(t))
+		}
+		want := []string{"POST /v2/spaces", "POST /v2/spaces", "POST /v2/" + ownSpaceName + "/members", "POST /v2/" + ownSpaceName + "/members"}
+		if got := meet.calls(); !slices.Equal(got, want) {
+			t.Fatalf("the Meet API got %q, want %q: the restart makes the space again and adds its members once", got, want)
+		}
+		key := "ghost-wispr:test-space:" + ownSpaceRun
+		if got, want := redis.commands(), []string{"GET " + key, "SET " + key + " " + ownSpaceName, "GET " + key, "SET " + key + " " + ownSpaceName}; !slices.Equal(got, want) {
+			t.Fatalf("Redis got %q, want %q", got, want)
 		}
 	})
 }

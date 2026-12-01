@@ -72,12 +72,14 @@ type measureBot struct {
 	leaveAt  time.Time
 	passed   chan time.Time
 
+	// The audio pacer's own (pace), which only it touches while it runs.
 	mixAt  int     // the next sample of the mix
 	queued []int16 // what is left to play of the spoken sentinel
 	chunk  []int16
-	sent   int  // chunks the socket took
-	unsent int  // chunks it did not: its bot was not connected
-	done   bool // its record reads ended, fatal_error or data_deleted
+	sent   int // chunks the socket took
+	unsent int // chunks it did not: its bot was not connected
+
+	done bool // its record reads ended, fatal_error or data_deleted
 }
 
 // newMeasureBot makes the run spec's measuring bot, for the bridge whose
@@ -146,12 +148,7 @@ func (m *measureBot) run(ctx context.Context) {
 
 // sleepUntil waits on the clock until t; false when ctx ends first.
 func (m *measureBot) sleepUntil(ctx context.Context, t time.Time) bool {
-	select {
-	case <-ctx.Done():
-		return false
-	case <-m.clock.After(t.Sub(m.clock.Now())):
-		return true
-	}
+	return sleepUntil(ctx, m.clock, t)
 }
 
 // waitUntil is sleepUntil, no later than the end time: it reports whether
@@ -258,61 +255,85 @@ func (m *measureBot) awaitJoin(ctx context.Context, id string, created time.Time
 	}
 }
 
-// play sends the bot's output, a chunk every 100 ms from seen at real time,
-// the mix in a loop; types the sentinel's line 60 s after the join and every
-// 10 minutes after, each followed by the spoken sentinel in place of the
-// mix; and reads the bot every 30 s for its end. It ends at the end time or
-// the bot's end. Each step runs at its time on the clock, the end time
-// first on a tie and then a line, so the chunk due with a line carries its
-// sentinel.
+// play runs the bot's call until the end time or the bot's end. Its audio
+// pacer (pace), on a goroutine of its own, sends the bot's output, a chunk
+// every 100 ms from seen at real time; no call to Attendee runs on it, so a
+// slow answer neither holds the output back nor makes it catch up in a
+// burst. Beside it, play types the sentinel's line 60 s after the join and
+// every 10 minutes after, each followed by the spoken sentinel in place of
+// the mix, and reads the bot every 30 s for its end. The end time comes
+// first on a tie, then a line.
 func (m *measureBot) play(ctx context.Context, id string, joined, seen time.Time) {
-	next, line, poll := seen, joined.Add(measureFirstLine), seen.Add(pollEvery)
-	lines := 0
-	for {
-		at, step := m.leaveAt, "end"
-		if line.Before(at) {
-			at, step = line, "line"
+	pctx, stop := context.WithCancel(ctx)
+	spoken := make(chan time.Time, 1)
+	paced := make(chan struct{})
+	go func() {
+		defer close(paced)
+		m.pace(pctx, seen, spoken)
+	}()
+	defer func() {
+		stop()
+		<-paced
+	}()
+	line, poll := joined.Add(measureFirstLine), seen.Add(pollEvery)
+	for n := 1; ; {
+		at := poll
+		if !line.After(poll) {
+			at = line
 		}
-		if next.Before(at) {
-			at, step = next, "chunk"
+		if !at.Before(m.leaveAt) {
+			m.sleepUntil(ctx, m.leaveAt)
+			return
 		}
-		if poll.Before(at) {
-			at, step = poll, "poll"
+		if !m.sleepUntil(ctx, at) {
+			return
 		}
-		if at.After(m.clock.Now()) {
-			if !m.sleepUntil(ctx, at) {
-				return
-			}
+		if at.Equal(line) {
+			m.typeLine(ctx, id, n, spoken)
+			n++
+			line = line.Add(measureLineEvery)
 			continue
 		}
-		switch step {
-		case "end":
+		m.read(ctx, id)
+		if m.done {
 			return
-		case "line":
-			lines++
-			m.typeLine(ctx, id, lines)
-			line = line.Add(measureLineEvery)
-		case "chunk":
-			m.sendChunk()
-			next = next.Add(measureChunk)
-		case "poll":
-			m.read(ctx, id)
-			if m.done {
-				return
-			}
-			poll = poll.Add(pollEvery)
 		}
+		poll = poll.Add(pollEvery)
+	}
+}
+
+// pace sends the bot's output from from on, until ctx ends: at each 100 ms
+// of the clock, the next chunk. A time on spoken is when a line's chat call
+// returned: the spoken sentinel takes the place of the mix from the first
+// chunk after it.
+func (m *measureBot) pace(ctx context.Context, from time.Time, spoken <-chan time.Time) {
+	var after time.Time
+	owed := false
+	for next := from; m.sleepUntil(ctx, next); next = next.Add(measureChunk) {
+		select {
+		case t := <-spoken:
+			after, owed = t, true
+		default:
+		}
+		if owed && next.After(after) {
+			m.queued, owed = m.spoken, false
+		}
+		m.sendChunk()
 	}
 }
 
 // typeLine posts the sentinel's line in the call's chat as the bot, then
-// queues the spoken sentinel. Its log line names the bot and the count,
-// never the words.
-func (m *measureBot) typeLine(ctx context.Context, id string, n int) {
+// hands the spoken sentinel to the audio pacer. Its log line, written after
+// both, names the bot and the count, never the words.
+func (m *measureBot) typeLine(ctx context.Context, id string, n int, spoken chan<- time.Time) {
 	cctx, cancel := context.WithTimeout(ctx, loopCallLimit)
 	err := m.api.Chat(cctx, id, m.line)
 	cancel()
-	m.queued = m.spoken
+	select {
+	case spoken <- m.clock.Now():
+	case <-ctx.Done():
+		return
+	}
 	msg := fmt.Sprintf("MEASURE-BOT-LINE bot=%s n=%d spoken_samples=%d", logID(id), n, len(m.spoken))
 	if err != nil {
 		m.log.Warn(msg+" chat=failed", "error", errorClass(err))
