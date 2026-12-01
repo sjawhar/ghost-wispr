@@ -215,6 +215,153 @@ func TestGoAheadAfterANameInsideASentenceSpeaksTheAnswer(t *testing.T) {
 	}
 }
 
+// TestAGoAheadThatAsksWithNothingWaitingReachesTheConcierge fails if, on
+// voice A with nothing waiting, "Wispr, go ahead and summarize ABC-12?" said
+// as one call ends the exchange instead of handing the request to the
+// Concierge, as the same words split across two results do
+// (TestASplitGoAheadWithNothingWaitingKeepsTheRequest; dispatch://INFRA-6916).
+// It runs with the call's interims, whose bare "Wispr, go ahead" must end
+// nothing before the request comes, and as one final. The control is the
+// bare "Wispr, go ahead." with nothing waiting, which opens no exchange and
+// asks the Concierge nothing, as on main.
+func TestAGoAheadThatAsksWithNothingWaitingReachesTheConcierge(t *testing.T) {
+	const said = "Wispr, go ahead and summarize ABC-12?"
+	t.Run("with its interims", func(t *testing.T) {
+		c := newFakeConcierge("ABC-12 ships tomorrow.")
+		r := newRig(t, c)
+		r.heard("Wispr,", false, false)
+		wake := r.waitSession()
+		r.heard("Wispr, go ahead", false, false)
+		r.heard(said, true, true)
+		if got := r.waitTurn(); !strings.Contains(got, "summarize ABC-12") {
+			t.Fatalf("the Concierge got %q, want the request", got)
+		}
+		if _, _, closed := wake.state(); closed {
+			t.Fatal("the call ended though nothing waited")
+		}
+	})
+	t.Run("one final", func(t *testing.T) {
+		c := newFakeConcierge("ABC-12 ships tomorrow.")
+		r := newRig(t, c)
+		r.heard(said, true, true)
+		r.waitSession()
+		if got := r.waitTurn(); !strings.Contains(got, "summarize ABC-12") {
+			t.Fatalf("the Concierge got %q, want the request", got)
+		}
+	})
+	t.Run("control: the bare go-ahead", func(t *testing.T) {
+		c := newFakeConcierge()
+		r := newRig(t, c)
+		r.heard("Wispr, go ahead.", true, true)
+		never(t, "a bare go-ahead with nothing waiting opened an exchange", 400*time.Millisecond, func() bool { return len(r.voice.opened) > 0 })
+		select {
+		case turn := <-c.asked:
+			t.Fatalf("the Concierge was asked %q", turn)
+		default:
+		}
+	})
+}
+
+// TestABareGoAheadInterimStartsNothing fails if, with nothing waiting, an
+// interim "Wispr, go ahead" that asks nothing yet reads the record ahead for
+// "go ahead" or, once TurnWait passes before its final, hands "go ahead" to
+// the Concierge, which the bare final then cannot stop (Sol's review of
+// #217). The control is the request it may become, which the Concierge gets.
+func TestABareGoAheadInterimStartsNothing(t *testing.T) {
+	c := newFakeConcierge()
+	r := newRig(t, c)
+	r.heard("Wispr,", false, false)
+	r.waitSession()
+	r.heard("Wispr, go ahead", false, false)
+	time.Sleep(2 * r.s.cfg.TurnWait) // past TurnWait, before the final
+	for _, h := range c.heardCalls() {
+		if strings.Contains(strings.ToLower(h.words), "go ahead") {
+			t.Fatalf("the record was read ahead for %q", h.words)
+		}
+	}
+	select {
+	case turn := <-c.asked:
+		t.Fatalf("the Concierge was asked %q before the call's final", turn)
+	default:
+	}
+	r.heard("Wispr, go ahead and summarize ABC-12?", true, true)
+	if got := r.waitTurn(); !strings.Contains(got, "summarize ABC-12") {
+		t.Fatalf("control: the Concierge got %q, want the request", got)
+	}
+}
+
+// TestAnInterimTheGoAheadReplacedIsNotAnswered fails if, with nothing
+// waiting on voice A, the words of an interim a bare go-ahead interim
+// replaced are handed to the Concierge once TurnWait passes: "go" from
+// "Wispr, go", or a request the next interim took back (Sol's second review
+// of #217). The real request, when its final comes, reaches the Concierge,
+// and a bare final asks nothing.
+func TestAnInterimTheGoAheadReplacedIsNotAnswered(t *testing.T) {
+	t.Run("a partial go-ahead", func(t *testing.T) {
+		c := newFakeConcierge("ABC-12 ships tomorrow.")
+		r := newRig(t, c)
+		r.heard("Wispr, go", false, false)
+		r.waitSession()
+		r.heard("Wispr, go ahead", false, false)
+		r.heard("Wispr, go ahead and", false, false)
+		time.Sleep(2 * r.s.cfg.TurnWait)
+		r.heard("Wispr, go ahead and summarize ABC-12?", true, true)
+		if got := r.waitTurn(); !strings.Contains(got, "summarize ABC-12") {
+			t.Fatalf("the Concierge got %q first, want the request", got)
+		}
+	})
+	t.Run("a request taken back", func(t *testing.T) {
+		c := newFakeConcierge()
+		r := newRig(t, c)
+		r.heard("Wispr, go ahead and summarize ABC-12", false, false)
+		r.waitSession()
+		r.heard("Wispr, go ahead", false, false)
+		time.Sleep(2 * r.s.cfg.TurnWait)
+		r.heard("Wispr, go ahead.", true, true)
+		select {
+		case turn := <-c.asked:
+			t.Fatalf("the Concierge was asked %q, which the next interim took back", turn)
+		case <-time.After(300 * time.Millisecond):
+		}
+	})
+}
+
+// TestAGoAheadWithPolitenessOrKeysIsNoRequest fails if, with nothing
+// waiting, "Wispr, go ahead, please.", "Wispr, go ahead, ABC-12, please." or
+// "Wispr, go ahead, ABC-12 and XYZ-34." opens an exchange or asks the
+// Concierge: none asks for anything past the invitation (Sol's review of
+// #217). A request with a number that names no project ("summarize 217") is
+// one, and reaches the Concierge.
+func TestAGoAheadWithPolitenessOrKeysIsNoRequest(t *testing.T) {
+	projects := func(cfg *SupervisorConfig, _ *rig) {
+		cfg.ProjectKeys = func() []string { return []string{"ABC", "XYZ"} }
+	}
+	for _, said := range []string{"Wispr, go ahead, please.", "Wispr, go ahead, ABC-12, please.", "Wispr, go ahead, ABC-12 and XYZ-34."} {
+		t.Run(said, func(t *testing.T) {
+			c := newFakeConcierge()
+			r := newRigWith(t, c, projects)
+			r.heard(said, true, true)
+			never(t, "an invitation with nothing waiting opened an exchange", 400*time.Millisecond, func() bool { return len(r.voice.opened) > 0 })
+			select {
+			case turn := <-c.asked:
+				t.Fatalf("the Concierge was asked %q", turn)
+			default:
+			}
+		})
+	}
+	for _, said := range []string{"Wispr, go ahead, summarize 217?", "Wispr, go on, explain 42?"} {
+		t.Run(said, func(t *testing.T) {
+			c := newFakeConcierge("Done.")
+			r := newRigWith(t, c, projects)
+			r.heard(said, true, true)
+			r.waitSession()
+			if got := r.waitTurn(); !strings.Contains(got, "2") {
+				t.Fatalf("the Concierge got %q, want the request", got)
+			}
+		})
+	}
+}
+
 // TestASplitGoAheadWithNothingWaitingKeepsTheRequest fails if "Whisper." and
 // then "Go ahead and summarize ABC-12?" in a result of its own, with nothing
 // waiting, ends the call instead of handing the request to the Concierge
@@ -286,20 +433,54 @@ func TestReportedSpeechStopsNothing(t *testing.T) {
 	eventually(t, "control: the call to stop stopped the exchange", closed)
 }
 
-// heardSaidAt is heard with each word captured at, 0.2 s apart, and the
-// result arriving at at too, as a late result of earlier speech does.
-func (r *rig) heardSaidAt(text string, at time.Time) {
+// heardSaidAt is heard, a final or an interim, with each word captured at,
+// 0.2 s apart, and the result arriving at at too, as a late result of
+// earlier speech does.
+func (r *rig) heardSaidAt(text string, final bool, at time.Time) {
 	r.t.Helper()
 	r.mu.Lock()
 	closings, start := r.closings, r.start
-	r.start += 5
+	if final {
+		r.start += 5
+	}
 	r.mu.Unlock()
-	tr := transcriptOf(text, start, true, true, closings)
+	tr := transcriptOf(text, start, final, final, closings)
 	tr.At = at
 	for i := range tr.Words {
 		tr.Words[i].At = at.Add(time.Duration(i) * 200 * time.Millisecond)
 	}
 	r.s.OnTranscript(&tr)
+}
+
+// TestALateBareInterimKeepsTheFollowUp fails if, on voice A with nothing
+// waiting, a late interim "Wispr, go ahead" of the call voice A already
+// answered, captured before that answer, takes the place of the follow-up
+// question the room is asking: once TurnWait passes the exchange ends with no
+// follow-up instead of answering it (Sol's third review of #217). The control
+// is the same late result with words that ask, which the follow-up survives.
+func TestALateBareInterimKeepsTheFollowUp(t *testing.T) {
+	const followUpQuestion = "And when will it ship?"
+	for _, late := range []string{"Wispr, go ahead", "control: Wispr, go ahead and summarize ABC-12"} {
+		t.Run(late, func(t *testing.T) {
+			late = strings.TrimPrefix(late, "control: ")
+			c := newFakeConcierge("ABC-12 is in review.")
+			r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.FollowUpWait = time.Minute })
+			wakeAt := time.Now().Add(-5 * time.Second) // the call's words, all before its answer
+			r.heardSaidAt("Wispr, go ahead and summarize ABC-12?", true, wakeAt)
+			sess := r.waitSession()
+			if got := r.waitTurn(); !strings.Contains(got, "summarize ABC-12") {
+				t.Fatalf("control: the Concierge got %q, want the request", got)
+			}
+			waitSaid(t, sess)
+			r.speaker.finish(audio.InputVoice)
+			r.waitEvent("voice_spoken:sess-1")
+			r.heard(followUpQuestion, false, false)
+			r.heardSaidAt(late, false, wakeAt) // a late result of the call already answered
+			if got := r.waitTurn(); got != followUpQuestion {
+				t.Fatalf("the follow-up turn is %q, want %q", got, followUpQuestion)
+			}
+		})
+	}
 }
 
 // TestAQuotedSplitGoAheadIsNoInvitation fails if a quoted "Go ahead." in a
@@ -347,13 +528,13 @@ func TestAnOlderSplitResultIsNoInvitation(t *testing.T) {
 				}
 				holdAgentAnswer(t, r, c)
 				wakeAt := time.Now()
-				r.heardSaidAt("Whisper.", wakeAt)
+				r.heardSaidAt("Whisper.", true, wakeAt)
 				r.waitSession()
 				goAt := wakeAt.Add(-5 * time.Second)
 				if after {
 					goAt = wakeAt.Add(time.Second)
 				}
-				r.heardSaidAt("Go ahead.", goAt)
+				r.heardSaidAt("Go ahead.", true, goAt)
 				spoke := func() bool { return len(r.voice.opened) > 0 }
 				if after {
 					eventually(t, "the held answer spoken", spoke)

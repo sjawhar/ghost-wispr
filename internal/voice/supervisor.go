@@ -1307,11 +1307,34 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 			return
 		}
 		ex := s.ex
-		if cmd == transcript.GoAhead && ex != nil && ex.drives && ex.answer == nil && !s.invitableLocked() {
-			// Nothing to invite: in a driving voice's exchange the words are
-			// a call like any other, the vendor's to answer ("Wispr, go ahead
-			// and ask ABC-12's agent").
-			cmd = transcript.Ask
+		if cmd == transcript.GoAhead && (ex == nil || ex.answer == nil) && !s.invitableLocked() {
+			// Nothing to invite (dispatch://INFRA-6916). Words that ask for
+			// more ("Wispr, go ahead and summarize ABC-12?") are a call like
+			// any other, the Concierge's on voice A, as the same words split
+			// across two results are; in a driving voice's exchange every
+			// go-ahead is the vendor's to hear. An interim that asks nothing
+			// yet does nothing: its final decides, so it reads nothing ahead
+			// and hands no turn (Sol's review of #217). A final bare
+			// go-ahead on voice A stays the command, which ends the call as
+			// before.
+			var projects []string
+			if s.cfg.ProjectKeys != nil {
+				projects = s.cfg.ProjectKeys()
+			}
+			switch {
+			case ex != nil && ex.drives, transcript.GoAheadAsks(m.Rest, projects):
+				cmd = transcript.Ask
+			case !t.IsFinal:
+				if ex != nil && !ex.answering && ex.sameCall(t, m) && !ex.stale(t) {
+					// It replaces what this call's earlier interim said ("Wispr,
+					// go", or a request it took back) with nothing yet, so no
+					// timer hands those words over (Sol's second review of
+					// #217). A late result of the call already answered owns
+					// no turn now, and leaves the follow-up's alone (its third).
+					s.turnLocked(ex, t, "")
+				}
+				return
+			}
 		}
 		same := ex != nil && ex.answer == nil && ex.sameCall(t, m)
 		switch {
