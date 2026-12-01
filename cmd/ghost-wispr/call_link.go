@@ -296,16 +296,29 @@ func (l *piLink) Serve(ctx context.Context, conn *websocket.Conn, bridge server.
 }
 
 // run takes the bridge's hello, due by helloBy, then keeps the link until it
-// ends, and gives the close to send and why the link ended.
+// ends, and gives the close to send and why the link ended. A hello is on
+// time when the reader heard it by helloBy, whether run takes it before or
+// after the deadline comes: run can reach its select late, with the hello
+// and the deadline both ready, and a select picks either (Sol's review of
+// #223).
 func (l *piLink) run(ctx context.Context, lc *linkConn, q *call.SendQueue, controls <-chan heardControl, readDone, writeFailed <-chan struct{}, helloBy time.Time) (code int, text, why string) {
 	var hello heardControl
+	take := func(hc heardControl) (code int, why string, ok bool) {
+		switch {
+		case hc.c.Type != call.TypeHello:
+			return websocket.CloseProtocolError, "no_hello_first", false
+		case hc.at.After(helloBy):
+			return websocket.CloseGoingAway, "no_hello", false
+		}
+		hello = hc
+		return 0, "", true
+	}
 	for hello.c.Hello == nil {
 		select {
 		case hc := <-controls:
-			if hc.c.Type != call.TypeHello {
-				return websocket.CloseProtocolError, "", "no_hello_first"
+			if code, why, ok := take(hc); !ok {
+				return code, "", why
 			}
-			hello = hc
 		case <-readDone:
 			return websocket.CloseGoingAway, "", "ended"
 		case <-writeFailed:
@@ -313,7 +326,15 @@ func (l *piLink) run(ctx context.Context, lc *linkConn, q *call.SendQueue, contr
 		case <-ctx.Done():
 			return websocket.CloseGoingAway, "", "stopped"
 		case <-l.clock.At(helloBy):
-			if !l.clock.Now().Before(helloBy) {
+			if l.clock.Now().Before(helloBy) {
+				continue
+			}
+			select {
+			case hc := <-controls: // heard in time, maybe, and not yet taken
+				if code, why, ok := take(hc); !ok {
+					return code, "", why
+				}
+			default:
 				return websocket.CloseGoingAway, "", "no_hello"
 			}
 		}
