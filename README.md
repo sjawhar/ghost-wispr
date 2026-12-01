@@ -860,6 +860,14 @@ settings (`pi.env`), its units, its update scripts and `provision.sh`, with a `m
 gives the SHA-256 of each file and of the binary. `deploy/pi/build-deploy-tarball.sh` builds it in
 the release workflow.
 
+The release that the Pi installs is the one GitHub marks Latest. Each commit on main gets its
+release when its CI passes, and CI runs end in any order, so the workflow creates each release as
+not Latest. Then `deploy/pi/release-latest.sh`, one run at a time, marks Latest the newest release
+on main. It does so only when that release's commit is main's tip or a descendant of the commit of
+the current Latest, or when no release is Latest. So a release whose CI ends late never replaces a
+newer release as Latest. A Latest set by hand to an older release on main lasts only until the next
+release run; to keep the Pi on an older release, revert the change on main.
+
 - A person provisions a new Pi on the Pi, from the release. `provision.sh --key` makes the Pi's key
   and prints its certificate request. Once the infrastructure repository signs the request,
   `provision.sh --certificate FILE` installs the certificate, and `provision.sh` writes the Google
