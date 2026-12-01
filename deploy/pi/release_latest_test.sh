@@ -376,17 +376,23 @@ check_first() {
   latest_is "$t2" "after the first run, of C2"
 }
 
-# check_same_commit WORKFLOW: a second release of Latest's commit, a day later, leaves Latest; and
-# of two releases of the newest commit when neither is Latest, the one with the higher tag becomes
-# Latest.
+# check_same_commit WORKFLOW: of two releases of one commit, the one with the higher tag is Latest
+# whichever is published first. A release of Latest's commit with a higher tag, a day later,
+# becomes Latest; one with a lower tag leaves Latest and runs no edit; and when neither is Latest,
+# the higher becomes Latest.
 check_same_commit() {
   local again
   again=$(tag "$c4" 2026.12.02)
-  fresh same-commit-$((++cases))
+  fresh same-commit-higher-$((++cases))
   add_release "$t4" "$c4" && set_latest "$t4"
   run_of "$1" "$again" "$c4" || return 1
-  latest_is "$t4" "after a second release of C4" || return 1
-  [[ $(edits) == 0 ]] || why "the second release of C4 ran gh release edit" || return 1
+  latest_is "$again" "after a second release of C4 with the higher tag" || return 1
+
+  fresh same-commit-lower-$((++cases))
+  add_release "$again" "$c4" && set_latest "$again"
+  run_of "$1" "$t4" "$c4" || return 1
+  latest_is "$again" "after a second release of C4 with the lower tag" || return 1
+  [[ $(edits) == 0 ]] || why "the second release of C4, with the lower tag, ran gh release edit" || return 1
 
   fresh two-releases-$((++cases))
   add_release "$t1" "$c1" && set_latest "$t1" && add_release "$again" "$c4"
@@ -603,10 +609,10 @@ expect_control 'a script that reads a Latest target that is no commit id as a co
 expect_control 'a script that marks nothing when no release is Latest' check_first 'after the first run, of C2' \
   's|^if \[\[ -z \$latest_tag \]\]; then$|if false; then|' "$script"
 # shellcheck disable=SC2016 # Each edit is the script's text, which its shell expands.
-expect_control 'a script that marks again the commit that is Latest' check_same_commit 'after a second release of C4' \
-  's|^if \[\[ \$newest == "\$latest_commit" \]\]; then$|if false; then|' "$script"
+expect_control 'a script that marks again the release that is Latest' check_same_commit 'ran gh release edit' \
+  's|^if \[\[ \$newest_tag == "\$latest_tag" \]\]; then$|if false; then|' "$script"
 # shellcheck disable=SC2016 # Each edit is the script's text, which its shell expands.
-expect_control 'a script that takes the lower tag of one commit' check_same_commit 'whose other release has the higher tag' \
+expect_control 'a script that takes the lower tag of one commit' check_same_commit 'C4 with the higher tag, Latest is' \
   's|\$release_tag > |$release_tag < |' "$script"
 expect_control 'a script that counts drafts and prereleases' check_drafts 'the latest command of' \
   's/select((.draft or .prerelease) | not) | //' "$script"

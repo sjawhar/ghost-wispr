@@ -105,7 +105,7 @@ latest_is_now() {
   [[ $now == "$1" ]] || die "marked $1 Latest, but GitHub names [$now] Latest"
 }
 
-if [[ $newest == "$latest_commit" ]]; then
+if [[ $newest_tag == "$latest_tag" ]]; then
   printf 'Latest stays %s, at %s: it is the newest release on main\n' "$latest_tag" "$newest"
   exit 0
 fi
