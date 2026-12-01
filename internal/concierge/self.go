@@ -158,7 +158,12 @@ func (c *Concierge) meetingTasks(sessionID string, lit map[string]bool, now time
 	if !c.recording(sessionID) {
 		return answers, 0, asked
 	}
+	// Read with no write after a send between (persistMu), each task named
+	// by its address: the id its writes give it.
+	c.persistMu.Lock()
 	tasks, err := c.store.VoiceTasks(sessionID)
+	tasks = c.addressed(tasks)
+	c.persistMu.Unlock()
 	if err != nil {
 		c.logger.Warn("concierge could not read a meeting's questions for its state", "session", sessionID, "error", err)
 		return answers, 0, asked
@@ -168,7 +173,7 @@ func (c *Concierge) meetingTasks(sessionID string, lit map[string]bool, now time
 		task := &tasks[i]
 		switch {
 		case task.State == storage.VoiceTaskWorking:
-			asked = append(asked, map[string]any{"id": task.ID, "issue_key": task.IssueKey, "agent": agentOf(task), "asked": ago(now, task.AskedAt)})
+			asked = append(asked, map[string]any{"id": task.ID, "kind": string(task.Kind), "to": task.Target, "issue_key": task.IssueKey, "agent": agentOf(task), "asked": ago(now, task.AskedAt)})
 		case task.State == storage.VoiceTaskDone && task.AnswerWritten != "" && task.DroppedAt == nil:
 			came := task.AskedAt
 			if task.AnsweredAt != nil {

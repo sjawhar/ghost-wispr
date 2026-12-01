@@ -444,7 +444,7 @@ func (r *replayRig) questionFor(session string, reply *corpusReply, at time.Time
 	sends := r.log.sendsBefore(at)
 	for i := range sends {
 		send := &sends[i]
-		if send.NoReply {
+		if send.Reply == envoy.ReplyNone {
 			continue
 		}
 		task, err := r.store.VoiceTask(send.EventID)

@@ -71,11 +71,6 @@ type fakeRecords struct {
 	// projectsBlock, when set, holds each Projects call until it is closed
 	// or the call's context ends.
 	projectsBlock chan struct{}
-	// holderEventsErr, when set, is the answer of issue_holder's reads of
-	// events (holderPage), and of no other read; holderEventsDelay holds
-	// each such read that long, or until its context ends.
-	holderEventsErr   error
-	holderEventsDelay time.Duration
 	// roleHoldersErr, when set, is the answer of every RoleHolders read.
 	roleHoldersErr error
 	// docBlock, when set, holds each DocumentText call (a spec read) until
@@ -192,23 +187,13 @@ func (f *fakeRecords) calls() []string {
 
 // Events gives key's events newest first, paged as Dispatch pages them: an
 // event with no sequence number is numbered by its place, the oldest 1.
-func (f *fakeRecords) Events(ctx context.Context, key string, before int64, limit int) ([]dispatch.Event, error) {
+func (f *fakeRecords) Events(_ context.Context, key string, before int64, limit int) ([]dispatch.Event, error) {
 	f.mu.Lock()
 	f.limits = append(f.limits, limit)
-	err, holderErr, delay, all := f.err, f.holderEventsErr, f.holderEventsDelay, f.events[key]
+	err, all := f.err, f.events[key]
 	f.mu.Unlock()
 	if err != nil {
 		return nil, err
-	}
-	if limit == holderPage && delay > 0 {
-		select {
-		case <-time.After(delay):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	if limit == holderPage && holderErr != nil {
-		return nil, holderErr
 	}
 	var page []dispatch.Event
 	for i := range all {
@@ -301,6 +286,9 @@ type fakeAgents struct {
 	// refused are the ids Envoy's registry refuses as keys (400), beside any
 	// id with a ":".
 	refused map[string]bool
+	// agentsDirectory is Envoy's session list, its roles and the role
+	// publishes (agents_fakes_test.go).
+	agentsDirectory
 }
 
 func (f *fakeAgents) ID() string { return f.id }
@@ -332,6 +320,14 @@ func (f *fakeAgents) Lookup(ctx context.Context, id string) (envoy.SessionInfo, 
 	}
 	if info, ok := f.states[id]; ok {
 		return info, nil
+	}
+	// The registry knows every session Envoy's list holds, in its state.
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.listed {
+		if s := &f.listed[i]; s.SessionID == id {
+			return envoy.SessionInfo{SessionID: id, State: s.State, Title: s.Title, LastSeen: s.LastSeen}, nil
+		}
 	}
 	return envoy.SessionInfo{SessionID: id, State: envoy.StateGone}, nil
 }
@@ -370,7 +366,7 @@ func (f *fakeAgents) Send(ctx context.Context, request *envoy.SendRequest) (envo
 			return envoy.SendResult{}, err
 		}
 	}
-	return envoy.SendResult{EventID: eventID, RecipientState: envoy.StateLive, State: "connected"}, nil
+	return envoy.SendResult{EventID: eventID, RecipientState: f.recipientState(request.Target), State: "connected"}, nil
 }
 
 // scriptedModel answers each GenerateContentStream call with the next turn's
@@ -660,9 +656,10 @@ func (p *storePool) close() {
 	_ = os.RemoveAll(p.root)
 }
 
-// run calls one tool through the exchange's runner and decodes its result. An
-// answer that says Dispatch or Envoy is out of reach, and only such, comes
-// with an error that wraps voice.ErrUnreachable.
+// run calls one tool through the exchange's runner and decodes its result,
+// once a send's writes after it had their first try (settle). An answer that
+// says Dispatch or Envoy is out of reach, and only such, comes with an error
+// that wraps voice.ErrUnreachable.
 func (r *rig) run(t *testing.T, name string, args any) map[string]any {
 	t.Helper()
 	raw, err := json.Marshal(args)
@@ -673,6 +670,7 @@ func (r *rig) run(t *testing.T, name string, args any) map[string]any {
 	if err != nil && !errors.Is(err, voice.ErrUnreachable) {
 		t.Fatalf("Run(%s): %v", name, err)
 	}
+	r.settle(t)
 	var decoded map[string]any
 	if err := json.Unmarshal(result, &decoded); err != nil {
 		t.Fatalf("Run(%s) answered no JSON object: %s", name, result)
@@ -683,8 +681,8 @@ func (r *rig) run(t *testing.T, name string, args any) map[string]any {
 	return decoded
 }
 
-// name makes issue_holder name agent session id, live, in r's exchange, as
-// ask_agent requires before it asks that session.
+// name makes issue_agents give agent session id, live, as an issue's claim
+// in r's exchange.
 func (r *rig) name(t *testing.T, id string) {
 	t.Helper()
 	key := fmt.Sprintf("NAMED-%d", len(r.records.issues)+1)
@@ -692,8 +690,8 @@ func (r *rig) name(t *testing.T, id string) {
 	if _, ok := r.agents.states[id]; !ok {
 		r.agents.states[id] = envoy.SessionInfo{SessionID: id, State: envoy.StateLive}
 	}
-	if holder := r.run(t, "issue_holder", map[string]string{"key": key}); holder["session"] != id {
-		t.Fatalf("issue_holder did not name %s: %v", id, holder)
+	if claim, _ := r.run(t, "issue_agents", map[string]string{"key": key})["claim"].(map[string]any); claim["session"] != id {
+		t.Fatalf("issue_agents did not give %s: %v", id, claim)
 	}
 }
 

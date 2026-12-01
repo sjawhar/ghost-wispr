@@ -19,9 +19,9 @@ import (
 
 // TestCallGoesOnce fails if a call to Wispr that names a joined agent's issue
 // ("Wispr, ask the ABC-12 agent …") reaches that agent as anything but one
-// ask_agent question: no pointer for the call, and issue_holder names the
-// joined agent before the issue's claim. The Concierge's model finds the
-// holder and asks it.
+// ask_agent question: no pointer for the call, and issue_agents gives the
+// joined agent beside the issue's claim. The Concierge's model finds the
+// agent and asks it.
 func TestCallGoesOnce(t *testing.T) {
 	r := newRig(t, nil)
 	r.join(t, "agent-1", "ABC-12")
@@ -35,11 +35,11 @@ func TestCallGoesOnce(t *testing.T) {
 	if err := store.CreateSession("sess-1", meetingStart); err != nil {
 		t.Fatal(err)
 	}
-	// Dispatch says another session holds ABC-12: the joined agent goes
-	// first.
+	// Dispatch says another session holds ABC-12: issue_agents gives the
+	// joined agent beside it.
 	records := &claimedRecords{key: "ABC-12", holder: "claim-holder"}
 	model := &callingModel{rounds: [][]*genai.Part{
-		{{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "issue_holder", Args: map[string]any{"key": "ABC-12"}}}},
+		{{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "issue_agents", Args: map[string]any{"key": "ABC-12"}}}},
 		{{FunctionCall: &genai.FunctionCall{ID: "c2", Name: "ask_agent", Args: map[string]any{"session": "agent-1", "question": "What is left before the release?", "issue_key": "ABC-12"}}}},
 		{{Text: "I asked the agent on ABC-12."}},
 	}}
@@ -63,8 +63,8 @@ func TestCallGoesOnce(t *testing.T) {
 	c.SetAgents(r.agents)
 
 	holder, err := c.IssueHolder(context.Background(), "ABC-12")
-	if err != nil || !strings.Contains(string(holder), `"session":"agent-1"`) || !strings.Contains(string(holder), `"holder":"session"`) {
-		t.Fatalf("issue_holder = %s, %v; want the joined agent-1, live", holder, err)
+	if err != nil || !strings.Contains(string(holder), `"joined":[{"session":"agent-1","state":"live"`) {
+		t.Fatalf("issue_agents = %s, %v; want the joined agent-1, live", holder, err)
 	}
 	call := "Wispr, ask the ABC-12 agent what is left before the release?"
 	r.roster.OnSegment(r.segment(call, true))

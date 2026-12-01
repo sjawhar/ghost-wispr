@@ -193,6 +193,9 @@ const (
 	OutcomeOutage QuestionOutcome = "outage"
 	// OutcomeAskedAgent: the Concierge's model sent a question to an agent.
 	OutcomeAskedAgent QuestionOutcome = "asked_agent"
+	// OutcomeToldAgent: the Concierge's model sent an agent a notice
+	// (tell_agent), and asked it nothing.
+	OutcomeToldAgent QuestionOutcome = "told_agent"
 	// OutcomeStopped: a stop, a barge-in or the end of the meeting cut the
 	// answer before it played to its end.
 	OutcomeStopped QuestionOutcome = "stopped"
@@ -211,7 +214,7 @@ const (
 // QuestionOutcomes are every QuestionOutcome.
 var QuestionOutcomes = []QuestionOutcome{
 	OutcomeAnswered, OutcomeAskedBack, OutcomeSideTalk, OutcomeOutage,
-	OutcomeAskedAgent, OutcomeStopped, OutcomeNeverMind, OutcomeFailed, OutcomeUnconfirmed,
+	OutcomeAskedAgent, OutcomeToldAgent, OutcomeStopped, OutcomeNeverMind, OutcomeFailed, OutcomeUnconfirmed,
 }
 
 // Question is one turn the Concierge handled, as the question log keeps it

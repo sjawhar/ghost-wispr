@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -33,7 +34,7 @@ func TestNeverMindCancelsTheNewestWorkingTask(t *testing.T) {
 		t.Fatalf("sent %d messages, want the two questions and one cancel", len(r.agents.sent))
 	}
 	cancel := r.agents.sent[2]
-	if cancel.Target != "agent-8" || cancel.InReplyTo != "evt-2" || !cancel.NoReply || cancel.IdempotencyKey == "" {
+	if cancel.Target != "agent-8" || cancel.InReplyTo != "evt-2" || cancel.Reply != envoy.ReplyNone || cancel.IdempotencyKey == "" {
 		t.Fatalf("cancel message = %+v", cancel)
 	}
 	if !strings.Contains(cancel.Message, "do not answer") || strings.Contains(cancel.Message, "second question") {
@@ -180,8 +181,10 @@ func TestNeverMindWithAStoppedVoiceCancelsNothing(t *testing.T) {
 	}
 }
 
-// neverMindInRekey is the ledger that runs a never mind right after a
-// question's task takes its Envoy event id, before the Concierge goes on.
+// neverMindInRekey is the ledger that starts a never mind right after a
+// question's task takes its Envoy event id, and waits up to 200 ms for it
+// before the Concierge goes on: a never mind that may not run while the
+// task's writes after its send hold the ledger (persistMu) runs after them.
 type neverMindInRekey struct {
 	Store
 	run func()
@@ -193,7 +196,12 @@ func (s *neverMindInRekey) RekeyVoiceTask(id, newID string) error {
 	}
 	if run := s.run; run != nil {
 		s.run = nil
-		run()
+		done := make(chan struct{})
+		go func() { run(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 	return nil
 }
@@ -208,10 +216,13 @@ func TestANeverMindDuringAQuestionsRekeyLeavesThatQuestion(t *testing.T) {
 	said := r.concierge.QuestionsAsked() // the never mind is said
 	var cancelled bool
 	var neverMindErr error
+	ran := make(chan struct{})
 	r.concierge.store = &neverMindInRekey{Store: r.store, run: func() {
 		cancelled, neverMindErr = r.concierge.NeverMind(context.Background(), "meeting-1", said)
+		close(ran)
 	}}
 	r.ask(t, "agent-8", "later question", "")
+	<-ran
 
 	if neverMindErr != nil || !cancelled {
 		t.Fatalf("NeverMind during the later question's rekey = %v, %v; want the first question cancelled", cancelled, neverMindErr)

@@ -133,7 +133,7 @@ With no subcommand, ghost-wispr runs the recorder. Subcommands:
   pi-secrets check-key [--public-key] PATH   exit 0 when the Pi can use the private key at PATH as its identity, else print why and exit 1; --public-key prints its public key
   seed-paused-state  save capture as paused in the recorder's database, and print the database's path
   tts-first-audio    time each sentence on stdin to its first text-to-speech audio (--model, --voice, --clip)
-  issue-holder KEY   print the Concierge's issue_holder answer for Dispatch issue KEY
+  issue-holder KEY   print the Concierge's issue_agents answer for Dispatch issue KEY
   joined-probe       act as an agent session that joins a meeting, for the joined agents' acceptance (--invitation FILE or --wait-invitation)
   voice questions    print the meeting voice's question log: each turn the Concierge handled and how it ended (--since DATE, --json)
   voice replay       replay recorded meetings through the meeting voice's Supervisor and Concierge, dry, and report each request of a corpus useful or not (--session, --corpus, --dry-run-acts)

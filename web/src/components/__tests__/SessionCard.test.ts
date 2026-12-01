@@ -9,6 +9,7 @@ import {
   SummaryStatus,
   SyncState,
   SyncStatus,
+  VoiceTaskKind,
   VoiceTaskState,
   type SessionSummary,
 } from '../../lib/types'
@@ -201,6 +202,8 @@ describe('SessionCard', () => {
             id: 't1',
             issue_key: 'INFRA-1',
             holder: 'agent',
+            kind: VoiceTaskKind.Question,
+            target: 'agent',
             state: VoiceTaskState.Done,
             asked_at: '2026-11-11T10:00:00Z',
             answer_written: hostile(3),

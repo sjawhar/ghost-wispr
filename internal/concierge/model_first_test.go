@@ -135,7 +135,7 @@ func TestTheModelChoosesEveryTool(t *testing.T) {
 	r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: envoy.StateLive}
 	r.model.turns = [][]*genai.GenerateContentResponse{
 		{chunk(call("c1", "search_issues", map[string]any{"query": "the meeting voice"}, ""))},
-		{chunk(call("c2", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+		{chunk(call("c2", "issue_agents", map[string]any{"key": "ABC-12"}, ""))},
 		{chunk(call("c3", "ask_agent", map[string]any{"session": "agent-7", "question": "Will the tests run in the image?", "issue_key": "ABC-12"}, ""))},
 		{chunk(text("I asked the architect of ABC-12. A sound plays when it answers."))},
 	}
@@ -355,7 +355,7 @@ func TestEndQuietlyEndsTheTurnWhereTheStreamHasIt(t *testing.T) {
 					t.Fatal(err)
 				}
 				r.concierge.keepEarText(&task, "ABC-12 is ready.")
-				r.concierge.remember(&r.exchange, "agent-7", envoy.StateLive)
+				r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: envoy.StateLive}
 				var got want
 				r.exchange.TakeHeld = func(voice.PendingAnswer) bool { got.take++; return true }
 				r.exchange.DropHeld = func(string) bool { got.drop++; return true }
@@ -611,7 +611,7 @@ func TestAModelThatSaysNothingAfterItsToolsIsAskedOnce(t *testing.T) {
 	r.records.issues["ABC-12"] = claimed("ABC-12", "session", "agent-7", "Worker · ABC-12")
 	r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: envoy.StateLive}
 	r.model.turns = [][]*genai.GenerateContentResponse{
-		{chunk(call("c1", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+		{chunk(call("c1", "issue_agents", map[string]any{"key": "ABC-12"}, ""))},
 		{chunk(call("c2", "ask_agent", map[string]any{"session": "agent-7", "question": "Is the tap merged?", "issue_key": "ABC-12"}, ""))},
 		{}, // no words
 		{chunk(text("ABC-12: I asked its agent. A sound plays when its answer comes."))},
@@ -897,7 +897,7 @@ func TestASendInFlightDoesNotHoldTheTurnPastItsEnd(t *testing.T) {
 		t.Run(how, func(t *testing.T) {
 			r := newRig(t)
 			r.concierge.answerBound, r.concierge.ackAfter = 2*time.Second, time.Hour
-			r.concierge.remember(&r.exchange, "agent-7", envoy.StateLive)
+			r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: envoy.StateLive}
 			started := make(chan context.Context, 1)
 			release := make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })

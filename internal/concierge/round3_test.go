@@ -245,9 +245,9 @@ func TestDeletingTheSessionDropsItsStateForGood(t *testing.T) {
 			t.Errorf("lastAsk keeps %v", key)
 		}
 	}
-	for key := range r.concierge.named {
+	for key := range r.concierge.judged {
 		if strings.HasPrefix(key, "meeting-1|") {
-			t.Errorf("named keeps %q", key)
+			t.Errorf("judged keeps %q", key)
 		}
 	}
 	for key := range r.concierge.prefetches {

@@ -171,7 +171,7 @@ func TestOpenAIGeneratorTranslatesATurnBothWays(t *testing.T) {
 		chunkEvent(map[string]any{"role": "assistant"}, ""),
 		textEvent("ABC-12 is "),
 		textEvent("done."),
-		toolEvent(0, "call-b", "issue_holder", `{"ke`),
+		toolEvent(0, "call-b", "issue_agents", `{"ke`),
 		toolEvent(0, "", "", `y":"ABC-12"}`),
 		finishEvent("tool_calls"),
 	})
@@ -206,7 +206,7 @@ func TestOpenAIGeneratorTranslatesATurnBothWays(t *testing.T) {
 	if !reflect.DeepEqual(texts, []string{"ABC-12 is ", "done."}) {
 		t.Errorf("texts %q, want each delta's text in order", texts)
 	}
-	want := &genai.FunctionCall{ID: "call-b", Name: "issue_holder", Args: map[string]any{"key": "ABC-12"}}
+	want := &genai.FunctionCall{ID: "call-b", Name: "issue_agents", Args: map[string]any{"key": "ABC-12"}}
 	if len(calls) != 1 || !reflect.DeepEqual(calls[0], want) {
 		t.Errorf("function calls %+v, want one, %+v", calls, want)
 	}

@@ -40,30 +40,46 @@ func (c *Concierge) NeverMind(ctx context.Context, sessionID string, asked uint6
 	if err := ctx.Err(); err != nil {
 		return false, err // the voice stopped: nothing to cancel for it
 	}
+	// The rows are read and the cancel written with no write after a send
+	// between (persistMu): a row id read here is the row's when it is
+	// ended, and the task is told of by its address.
+	c.persistMu.Lock()
+	task, found, err := c.cancelNewest(sessionID, asked)
+	c.persistMu.Unlock()
+	if err != nil || !found {
+		return false, err
+	}
+	c.tellChanged(sessionID)
+	agent := strings.TrimPrefix(task.Holder, "session:")
+	c.forget(agent, task.ID)
+	c.tellHolderEnded(ctx, &task, agent, storage.VoiceTaskCancelled, "the room no longer needs it")
+	return true, nil
+}
+
+// cancelNewest cancels meeting sessionID's newest working question numbered
+// at most asked, and returns it by its address (addressOf), or found false
+// for none. persistMu is held.
+func (c *Concierge) cancelNewest(sessionID string, asked uint64) (task storage.VoiceTask, found bool, err error) {
 	tasks, err := c.store.VoiceTasks(sessionID)
 	if err != nil {
-		return false, err
+		return task, false, err
 	}
 	slices.SortStableFunc(tasks, func(a, b storage.VoiceTask) int { return cmp.Compare(a.AskedNumber, b.AskedNumber) })
 	for i := len(tasks) - 1; i >= 0; i-- {
-		task := tasks[i]
+		task = tasks[i]
 		if task.State != storage.VoiceTaskWorking || task.AskedNumber > asked {
 			continue
 		}
 		moved, err := c.store.EndVoiceTask(task.ID, storage.VoiceTaskCancelled)
 		if err != nil {
-			return false, err
+			return task, false, err
 		}
-		if !moved {
-			continue
+		if moved {
+			task.ID, task.Holder = c.addressOf(&task)
+			return task, true, nil
 		}
-		c.tellChanged(sessionID)
-		agent := strings.TrimPrefix(task.Holder, "session:")
-		c.forget(agent, task.ID)
-		c.tellHolderEnded(ctx, &task, agent, storage.VoiceTaskCancelled, "the room no longer needs it")
-		return true, nil
 	}
-	return false, nil
+	return storage.VoiceTask{}, false, nil
 }
 
 // tellHolderEnded sends agent a short notice, asking no reply, that task's
@@ -84,7 +100,7 @@ func (c *Concierge) tellHolderEnded(ctx context.Context, task *storage.VoiceTask
 	sent, err := agents.Send(sendCtx, &envoy.SendRequest{
 		Target:         agent,
 		Message:        "Ghost Wispr here. Please do not answer my question" + about + " of " + task.AskedAt.UTC().Format("15:04:05") + " UTC: " + why + ".",
-		NoReply:        true,
+		Reply:          envoy.ReplyNone,
 		IdempotencyKey: uuid.NewSHA1(uuid.NameSpaceOID, []byte("ghost-wispr ended "+task.ID)).String(),
 		InReplyTo:      c.eventOf(task.ID),
 	})

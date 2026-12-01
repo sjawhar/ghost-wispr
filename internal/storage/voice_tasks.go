@@ -21,10 +21,25 @@ const (
 	VoiceTaskReplaced VoiceTaskState = "replaced"
 )
 
+// VoiceTaskKind is what a task sent an agent (R7): a question, which asks a
+// reply, or a notice, which tells the agent something and takes a reply
+// when the agent sends one.
+type VoiceTaskKind string
+
+const (
+	VoiceTaskQuestion VoiceTaskKind = "question"
+	VoiceTaskNotice   VoiceTaskKind = "notice"
+)
+
 // VoiceTask is one row of the voice_tasks ledger. It holds no words of the
 // room: the asker's words went only in the message sent to the agent. Its ID
 // is the Envoy event id of that message once it is sent (RekeyVoiceTask), so
 // an answer that arrives after a restart still finds it by in_reply_to.
+// Kind is a question or a notice; a task made with none is a question.
+// Target is what the message was sent to, "session:<id>" or "role:<name>";
+// Holder is the session that got it, whose reply is the task's answer. A
+// task made with no target, and one from before the column existed, is
+// aimed at its holder.
 // AnswerWritten is the agent's answer as written, which the session's page
 // shows; it is erased with its session. AnsweredAt is when that answer came,
 // and DroppedAt when the room dropped it unheard ("Wispr, never mind", or
@@ -39,6 +54,8 @@ type VoiceTask struct {
 	AskedAt       time.Time
 	IssueKey      string
 	Holder        string
+	Kind          VoiceTaskKind
+	Target        string
 	State         VoiceTaskState
 	AnswerWritten string
 	SpokenAt      *time.Time
@@ -47,7 +64,7 @@ type VoiceTask struct {
 	DroppedAt     *time.Time
 }
 
-const voiceTaskColumns = `id, session_id, asked_at, issue_key, holder, state, answer_written, spoken_at, asked_number, answered_at, dropped_at`
+const voiceTaskColumns = `id, session_id, asked_at, issue_key, holder, kind, target, state, answer_written, spoken_at, asked_number, answered_at, dropped_at`
 
 // CancelWorkingVoiceTasks cancels the tasks of session sessionID still
 // waiting for an answer, as its meeting ends, and returns them, so their
@@ -117,11 +134,19 @@ func (s *SQLiteStore) cancelWorkingVoiceTasksWhere(what, where string, args ...a
 // order is time order ("…00.500000000Z" before "…00.550000000Z").
 const voiceTaskTime = "2006-01-02T15:04:05.000000000Z07:00"
 
-// CreateVoiceTask records a working task, with its asked number, in one
-// statement. Its session must exist.
+// CreateVoiceTask records a working task, with its asked number, kind and
+// target, in one statement: a task with no kind is a question, and one with
+// no target is aimed at its holder. Its session must exist.
 func (s *SQLiteStore) CreateVoiceTask(task *VoiceTask) error {
-	if _, err := s.db.Exec(`INSERT INTO voice_tasks(id, session_id, asked_at, issue_key, holder, state, asked_number) VALUES(?, ?, ?, ?, ?, ?, ?)`,
-		task.ID, task.SessionID, task.AskedAt.UTC().Format(voiceTaskTime), task.IssueKey, task.Holder, VoiceTaskWorking, int64(task.AskedNumber)); err != nil {
+	kind, target := task.Kind, task.Target
+	if kind == "" {
+		kind = VoiceTaskQuestion
+	}
+	if target == "" {
+		target = task.Holder
+	}
+	if _, err := s.db.Exec(`INSERT INTO voice_tasks(id, session_id, asked_at, issue_key, holder, kind, target, state, asked_number) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		task.ID, task.SessionID, task.AskedAt.UTC().Format(voiceTaskTime), task.IssueKey, task.Holder, kind, target, VoiceTaskWorking, int64(task.AskedNumber)); err != nil {
 		return fmt.Errorf("record voice task %s of session %s: %w", task.ID, task.SessionID, err)
 	}
 	return nil
@@ -144,6 +169,17 @@ func (s *SQLiteStore) RekeyVoiceTask(id, newID string) error {
 		return fmt.Errorf("rekey voice task %s: %w", id, err)
 	}
 	return oneRow(result, "rekey voice task "+id)
+}
+
+// SetVoiceTaskHolder gives task id the holder its message reached, when that
+// is another session than the one it was recorded for: a role's holder can
+// change between the role's read and the publish.
+func (s *SQLiteStore) SetVoiceTaskHolder(id, holder string) error {
+	result, err := s.db.Exec(`UPDATE voice_tasks SET holder = ? WHERE id = ?`, holder, id)
+	if err != nil {
+		return fmt.Errorf("set the holder of voice task %s: %w", id, err)
+	}
+	return oneRow(result, "set the holder of voice task "+id)
 }
 
 // DeleteVoiceTask removes a task whose question was never sent.
@@ -265,17 +301,20 @@ func oneRow(result sql.Result, what string) error {
 
 func scanVoiceTask(row interface{ Scan(...any) error }) (VoiceTask, error) {
 	var task VoiceTask
-	var askedAt, state string
+	var askedAt, state, kind string
 	var spokenAt, answeredAt, droppedAt sql.NullString
 	var askedNumber int64
-	if err := row.Scan(&task.ID, &task.SessionID, &askedAt, &task.IssueKey, &task.Holder, &state, &task.AnswerWritten, &spokenAt, &askedNumber, &answeredAt, &droppedAt); err != nil {
+	if err := row.Scan(&task.ID, &task.SessionID, &askedAt, &task.IssueKey, &task.Holder, &kind, &task.Target, &state, &task.AnswerWritten, &spokenAt, &askedNumber, &answeredAt, &droppedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return VoiceTask{}, err
 		}
 		return VoiceTask{}, fmt.Errorf("read voice task: %w", err)
 	}
 	task.AskedNumber = uint64(askedNumber)
-	task.State = VoiceTaskState(state)
+	task.Kind, task.State = VoiceTaskKind(kind), VoiceTaskState(state)
+	if task.Target == "" {
+		task.Target = task.Holder // a row from before the column
+	}
 	var err error
 	if task.AskedAt, err = time.Parse(time.RFC3339Nano, askedAt); err != nil {
 		return VoiceTask{}, fmt.Errorf("read voice task %s asked_at: %w", task.ID, err)

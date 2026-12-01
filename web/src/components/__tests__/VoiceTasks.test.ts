@@ -1,12 +1,14 @@
 import { render, screen, within } from '@testing-library/svelte'
 import { describe, expect, it } from 'vitest'
 import VoiceTasks from '../VoiceTasks.svelte'
-import { VoiceTaskState, type VoiceTask } from '../../lib/types'
+import { VoiceTaskKind, VoiceTaskState, type VoiceTask } from '../../lib/types'
 
 const answered: VoiceTask = {
   id: 'evt-1',
   issue_key: 'ABC-12',
   holder: 'session:agent-7',
+  kind: VoiceTaskKind.Question,
+  target: 'session:agent-7',
   state: VoiceTaskState.Done,
   asked_at: '2026-11-19T09:30:00Z',
   spoken_at: '2026-11-19T09:32:00Z',
@@ -17,6 +19,8 @@ const waiting: VoiceTask = {
   id: 'evt-2',
   issue_key: 'ABC-13',
   holder: 'session:agent-8',
+  kind: VoiceTaskKind.Question,
+  target: 'session:agent-8',
   state: VoiceTaskState.Working,
   asked_at: '2026-11-19T09:31:00Z',
   answer_written: '',
@@ -45,6 +49,23 @@ describe('VoiceTasks', () => {
     expect(second.textContent).toMatch(/Asked .+, not spoken/)
     expect(within(second).queryByTestId('voice-task-answer')).toBeNull()
     expect(within(second).getByText('No answer yet')).toBeTruthy()
+  })
+
+  // A notice is told, not asked, and one sent to a role names the role: it
+  // failed while the page read every message as a question to its holder.
+  it('shows a notice to a role as told to that role', () => {
+    const notice: VoiceTask = {
+      ...waiting,
+      kind: VoiceTaskKind.Notice,
+      target: 'role:abc-controller',
+      holder: 'session:ctl-1',
+    }
+    render(VoiceTasks, { voiceTasks: { tasks: [notice], error: '' } })
+
+    const [row] = within(section()!).getAllByRole('listitem')
+    expect(within(row).getByText('role:abc-controller')).toBeTruthy()
+    expect(row.textContent).toMatch(/Told .+, not spoken/)
+    expect(within(row).getByText('No reply yet')).toBeTruthy()
   })
 
   it.each([

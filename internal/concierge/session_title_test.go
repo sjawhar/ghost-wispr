@@ -32,8 +32,19 @@ func legionIssue(r *rig) {
 	r.records.events["INFRA-17"][0].Payload = json.RawMessage(`{"body":"INFRA-12 waits on this."}`)
 }
 
+// wrote is an event of kind by session id that changes no status.
+func wrote(kind string, at time.Time, id, title string) dispatch.Event {
+	return dispatch.Event{Type: kind, CreatedAt: at, Actor: actor("session", id, title), Payload: json.RawMessage(`{}`)}
+}
+
+// claimTitle is the title of the session issue_agents gives as the claim's.
+func claimTitle(result map[string]any) any {
+	claim, _ := result["claim"].(map[string]any)
+	return claim["title"]
+}
+
 // TestASessionTitleIsSaidWithoutItsSeparator (live on 2026-11-25): the room
-// heard "INFRA-7 is held by Legion architect · INFRA-7": issue_holder gave the
+// heard "INFRA-7 is held by Legion architect · INFRA-7": issue_agents gave the
 // model the session's title as Legion writes it, a separator and the issue's
 // key in it. It fails unless what the tools give the model of a session's
 // title holds no separator, and a Legion session of the issue is its role
@@ -42,8 +53,8 @@ func legionIssue(r *rig) {
 func TestASessionTitleIsSaidWithoutItsSeparator(t *testing.T) {
 	r := newRig(t)
 	legionIssue(r)
-	if holder := r.run(t, "issue_holder", map[string]string{"key": "INFRA-17"}); holder["title"] != "its architect" {
-		t.Errorf("issue_holder title = %q, want %q", holder["title"], "its architect")
+	if title := claimTitle(r.run(t, "issue_agents", map[string]string{"key": "INFRA-17"})); title != "its architect" {
+		t.Errorf("issue_agents title = %q, want %q", title, "its architect")
 	}
 	read := r.run(t, "read_issue", map[string]string{"key": "INFRA-17"})
 	events, _ := read["recent_events"].([]any)
@@ -276,7 +287,7 @@ func markAlone(title, got string) string {
 }
 
 // TestTheHolderToolSaysTheTitlesWords (Sol's review of #198, O2 and O3):
-// through issue_holder, a multiword Legion role is the issue's, and the
+// through issue_agents, a multiword Legion role is the issue's, and the
 // issue's own key inside a title is left out.
 func TestTheHolderToolSaysTheTitlesWords(t *testing.T) {
 	for _, tc := range []struct{ key, title, want string }{
@@ -288,8 +299,8 @@ func TestTheHolderToolSaysTheTitlesWords(t *testing.T) {
 		issue := claimed(tc.key, "session", "agent-7", tc.title)
 		issue.HolderState = "live"
 		r.records.issues[tc.key] = issue
-		if holder := r.run(t, "issue_holder", map[string]string{"key": tc.key}); holder["title"] != tc.want {
-			t.Errorf("issue_holder(%s), session title %q: title %q, want %q", tc.key, tc.title, holder["title"], tc.want)
+		if title := claimTitle(r.run(t, "issue_agents", map[string]string{"key": tc.key})); title != tc.want {
+			t.Errorf("issue_agents(%s), session title %q: title %q, want %q", tc.key, tc.title, title, tc.want)
 		}
 	}
 }

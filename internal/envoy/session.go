@@ -98,13 +98,15 @@ func NATSURLFor(listenerURL string) (string, error) {
 }
 
 // ListenerError is a listener answer that is no success, with the listener's
-// error text and, on a 404 for a session, the state it names.
+// error text and, on a 404 for a session, the state it names. body is the
+// answer as sent, which a caller that reads more of a refusal decodes.
 type ListenerError struct {
 	Path    string
 	Status  int
 	Message string
 	Reason  string
 	State   string
+	body    []byte
 }
 
 func (e *ListenerError) Error() string {
@@ -143,7 +145,9 @@ type SessionInfo struct {
 	LastSeen  time.Time
 }
 
-// Lookup reads whether session id is live. A session the listener does not
+// Lookup reads whether session id is live, unresponsive or gone. It asks
+// with include=unresponsive: without it, the listener answers a session past
+// the live window 404, as it does one gone. A session the listener does not
 // know, or knows as gone, is StateGone with no error.
 func (l *Listener) Lookup(ctx context.Context, id string) (SessionInfo, error) {
 	if err := ValidSessionID(id); err != nil {
@@ -155,7 +159,7 @@ func (l *Listener) Lookup(ctx context.Context, id string) (SessionInfo, error) {
 		Title     string `json:"title"`
 		LastSeen  int64  `json:"last_seen"`
 	}
-	err := l.do(ctx, http.MethodGet, "/v1/registry/"+id, nil, nil, &answer)
+	err := l.do(ctx, http.MethodGet, "/v1/registry/"+id, url.Values{"include": {string(StateUnresponsive)}}, nil, &answer)
 	var listenerErr *ListenerError
 	if errors.As(err, &listenerErr) && listenerErr.Status == http.StatusNotFound {
 		return SessionInfo{SessionID: id, State: StateGone}, nil
@@ -204,7 +208,7 @@ func (l *Listener) do(ctx context.Context, method, path string, query url.Values
 			State  string `json:"state"`
 		}
 		_ = json.Unmarshal(raw, &refusal)
-		return &ListenerError{Path: path, Status: response.StatusCode, Message: refusal.Error, Reason: refusal.Reason, State: refusal.State}
+		return &ListenerError{Path: path, Status: response.StatusCode, Message: refusal.Error, Reason: refusal.Reason, State: refusal.State, body: raw}
 	}
 	if into == nil || len(bytes.TrimSpace(raw)) == 0 {
 		return nil
@@ -693,12 +697,13 @@ func (s *Session) wrote(streamID string, seq uint64) {
 	s.flushResume()
 }
 
-// SendRequest is a message to one session that asks for a reply.
+// SendRequest is a message to one session.
 type SendRequest struct {
 	Target  string
 	Message string
-	// NoReply sends a notice that asks no reply (expects_reply false).
-	NoReply bool
+	// Reply is what the message asks of its recipient: a reply (the zero
+	// value), a reply when one comes, or none (Reply).
+	Reply Reply
 	// IdempotencyKey names this message: a resend under it is dropped as a
 	// repeat.
 	IdempotencyKey string
@@ -719,24 +724,21 @@ type SendResult struct {
 	Duplicate bool
 }
 
-// Send sends a message from this session that requires a reply, or, with
-// NoReply, a notice that asks none.
+// Send sends a message from this session to one session, asking of it what
+// request.Reply says.
 func (s *Session) Send(ctx context.Context, request *SendRequest) (SendResult, error) {
 	if err := ValidSessionID(request.Target); err != nil {
 		return SendResult{}, err
 	}
+	expectsReply, urgency := request.Reply.fields()
 	body := map[string]any{
 		"source":          "agent",
 		"source_session":  s.cfg.SessionID,
 		"target_session":  request.Target,
 		"message":         request.Message,
 		"idempotency_key": request.IdempotencyKey,
-		"expects_reply":   "required",
-		"urgency":         "high",
-	}
-	if request.NoReply {
-		// The listener reads the JSON literal false, never the string.
-		body["expects_reply"], body["urgency"] = false, "med"
+		"expects_reply":   expectsReply,
+		"urgency":         urgency,
 	}
 	if request.InReplyTo != "" {
 		body["in_reply_to"] = request.InReplyTo

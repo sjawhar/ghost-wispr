@@ -265,12 +265,24 @@ export enum VoiceTaskState {
   Replaced = 'replaced',
 }
 
-// One question the voice sent the agent that holds an issue, from GET
-// /api/sessions/{id}/voice-tasks. answer_written is the agent's own text.
+// What a task sent an agent: a question, which asks a reply, or a notice,
+// which tells the agent something and takes a reply when the agent sends one.
+export enum VoiceTaskKind {
+  Question = 'question',
+  Notice = 'notice',
+}
+
+// One message the voice sent an agent, from GET
+// /api/sessions/{id}/voice-tasks: holder is the session it reached, whose
+// reply is the answer, and target what it was sent to, a session
+// (session:<id>) or an Envoy role (role:<name>). answer_written is the
+// agent's own text.
 export interface VoiceTask {
   id: string
   issue_key: string
   holder: string
+  kind: VoiceTaskKind
+  target: string
   state: VoiceTaskState
   asked_at: string
   // When the voice spoke the answer; absent until it does.

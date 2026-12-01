@@ -2191,14 +2191,16 @@ task_field() {
   voice_tasks "$1" | jq -r --arg id "$2" --arg field "$3" '[.[]? | select(.id == $id)][0][$field] // empty' 2>/dev/null
 }
 
-# issue_holder KEY: run ghost-wispr issue-holder, which prints the Concierge's issue_holder tool
-# answer as it is: {"holder":"session","live":true,...}, {"holder":"unresponsive",...},
-# {"holder":"person",...}, {"holder":"none",...} or {"holder":"unknown"}. A refused read (Dispatch
-# out of reach, a bad token) prints nothing, exits 1, and writes the Concierge's JSON log line with
-# the error, then "issue-holder KEY: I cannot reach Dispatch yet.", on stderr; an issue history
-# it could not read far enough to name the holder does the same with "issue-holder KEY: I could
-# not read who works on that issue.". It sets holder_json and holder_kind (session_live,
-# unresponsive, person, none, or the holder as written), or holder_error with the refusal.
+# issue_holder KEY: run ghost-wispr issue-holder, which prints the Concierge's issue_agents tool
+# answer as it is: the issue's claim ({"claim":{"session":...,"holder_state":"live",...}},
+# {"claim":{"person":...}} or {"claim":{"claimant":...,"holder_state":"unknown"}}), its Legion role
+# holders under "roles", the agents that joined the meeting on it under "joined", and, with none of
+# these, the note that no agent works on it. A refused read (Dispatch out of reach, a bad token)
+# prints nothing, exits 1, and writes the Concierge's JSON log line with the error, then
+# "issue-holder KEY: I cannot reach Dispatch yet.", on stderr. It sets holder_json and holder_kind,
+# the claim's case (session_live, unresponsive for a session claim in any other state, person,
+# unknown for a claimant that is no agent session, or none for no claim and no agent at all), or
+# holder_error with the refusal.
 holder_json=
 holder_kind=
 holder_error=
@@ -2207,7 +2209,7 @@ issue_holder() {
   holder_json=$(unit_command issue-holder "$1" 2>"$work_dir/holder.err")
   rc=$?
   subcommand_missing "$rc" "$work_dir/holder.err" \
-    && unknown "$step: this build has no ghost-wispr issue-holder, which the step reads the Concierge's issue_holder through"
+    && unknown "$step: this build has no ghost-wispr issue-holder, which the step reads the Concierge's issue_agents through"
   holder_error=
   if ((rc != 0)); then
     refusal=$(grep -v '^[[:space:]]*$' "$work_dir/holder.err" | tail -n 1 | head -c 300)
@@ -2215,7 +2217,13 @@ issue_holder() {
     holder_error="ghost-wispr issue-holder $1 exited $rc: ${refusal:-nothing on stderr}${cause:+ ($cause)}"
     return 1
   fi
-  holder_kind=$(jq -r 'if .holder == "session" and .live == true then "session_live" else (.holder | strings) end' <<<"$holder_json" 2>/dev/null)
+  holder_kind=$(jq -r '
+    if (.key // "") == "" then empty
+    elif (.claim.person // "") != "" then "person"
+    elif (.claim.session // "") != "" then (if .claim.holder_state == "live" then "session_live" else "unresponsive" end)
+    elif (.claim.claimant // "") != "" then "unknown"
+    elif .claim == null and ((.roles // []) | length) == 0 and ((.joined // []) | length) == 0 then "none"
+    else "agents" end' <<<"$holder_json" 2>/dev/null)
   [[ -n $holder_kind ]] || {
     holder_error="ghost-wispr issue-holder $1 printed no holder: $(head -c 300 <<<"$holder_json")"
     return 1
@@ -2228,7 +2236,7 @@ case_text() {
 }
 
 # step_holder_cases: verification c-find-live. It reads four scratch issues through the
-# Concierge's issue_holder, with the Pi's own token; a refused read is a FAIL, never {none}.
+# Concierge's issue_agents, with the Pi's own token; a refused read is a FAIL, never {none}.
 step_holder_cases() {
   local spec flag key want
   for spec in "--issue-live $issue_live session_live" "--issue-stopped $issue_stopped unresponsive" \

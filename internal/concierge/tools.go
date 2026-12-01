@@ -8,14 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
-
-	"github.com/google/uuid"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
@@ -26,11 +23,6 @@ import (
 // cannotReachDispatch is what a tool answers when Dispatch does not answer,
 // or the unit has no token for it: words the voice can say as they are.
 const cannotReachDispatch = "I cannot reach Dispatch yet."
-
-// holderUnread is issue_holder's answer when the history it needs to name
-// the holder could not be read in time: no holder is named, nobody is asked,
-// and the voice says it could not read who holds the issue (R8).
-const holderUnread = "I could not read who works on that issue."
 
 // cannotReachEnvoy is a tool's answer when the unit has no Envoy session, or
 // Envoy does not answer a lookup.
@@ -54,15 +46,6 @@ const (
 	eventTextChars = 240
 	// documentPage is how much of a document read_document gives at a time.
 	documentPage = 8000
-	// holderPage is how many events issue_holder reads at a time:
-	// Dispatch's largest page.
-	holderPage = 200
-	// holderPages bounds how many pages issue_holder reads: 600 events, the
-	// whole history of 1880 of the 2069 open issues read on 2026-11-25.
-	holderPages = 3
-	// maxQuestionChars bounds an ask_agent question, the room's words that
-	// leave the unit (R7).
-	maxQuestionChars = 300
 )
 
 // sendTimeout bounds one ask_agent send. The send does not stop with the
@@ -137,24 +120,46 @@ func toolSpecs() []ToolSpec {
 			Parameters:  object(nil, map[string]any{}),
 		},
 		{
-			Name:        "issue_holder",
-			Description: "Find who works on an issue: a live agent session that can be asked, an agent session that is not answering, a person, nobody, or a holder nobody knows.",
+			Name:        "issue_agents",
+			Description: "Find the agents that work on an issue: who claims it (an agent session with its state and when it was last seen, or a person), each session that holds one of its Legion roles, with its state, and each agent that joined this meeting on it. Choose from them whom the person means; a note says when no agent works on it.",
 			Parameters:  object([]string{"key"}, map[string]any{"key": key}),
 		},
 		{
+			Name:        "find_agents",
+			Description: "Find agent sessions in Envoy, the agents' messaging service: the sessions whose title or working directory holds some words, or the session that holds a role, such as a project's Legion controller or the research desk. Lists live sessions first, and sessions that are not answering, with when each was last seen, 20 at a time: a note says how many more there are.",
+			Parameters: object(nil, map[string]any{
+				"title":  stringArg("Words the session's title holds, such as an issue key or a project."),
+				"dir":    stringArg("Words the session's working directory holds, such as a repository's name."),
+				"role":   stringArg("A role's name, alone or after its project's key and a dot, such as legion-infra-controller or ABC.research; reads who holds it."),
+				"offset": intArg("List from this many sessions on, as the last answer's note gives it; 0 when not given."),
+			}),
+		},
+		{
 			Name: "ask_agent",
-			Description: "Ask an agent session one question that only it can answer, such as what it found, or what it will do next. " +
+			Description: "Ask an agent one question that only it can answer, such as what it found, or what it will do next: an agent session, by its id, such as one that issue_agents, find_agents or list_joined_agents gives, or the live holder of a role. " +
 				"The answer comes later: a sound plays when it lands, and you hold it for when someone asks. Returns a task id for task_status.",
-			Parameters: object([]string{"session", "question"}, map[string]any{
-				"session":   stringArg("The agent's session id, from issue_holder or list_joined_agents."),
-				"question":  stringArg("The question in the fewest words, quoting the room only where needed. The message carries a link to this meeting's transcript, which the agent can read: point it there for what was said, and never claim that you attach notes or a summary."),
+			Parameters: object([]string{"question"}, map[string]any{
+				"session":   stringArg("The agent's session id. Give a session or a role."),
+				"role":      stringArg("A role whose live holder gets the question."),
+				"question":  stringArg("The question in the fewest words that let the agent act, quoting at most 300 characters of the room. The message carries a link to this meeting's transcript, which the agent can read: point it there for what was said, and never claim that you attach notes or a summary."),
 				"issue_key": stringArg("The issue the question is about, such as ABC-12."),
 			}),
 		},
 		{
+			Name: "tell_agent",
+			Description: "Tell an agent something the room wants it to know, such as a decision, a note or a request to look at something: an agent session, by its id, such as one that issue_agents, find_agents or list_joined_agents gives, or the live holder of a role. " +
+				"The agent takes it as information and makes no change until a person confirms it in Dispatch. If it replies, its reply comes later with a sound. Returns a task id for task_status.",
+			Parameters: object([]string{"message"}, map[string]any{
+				"session":   stringArg("The agent's session id. Give a session or a role."),
+				"role":      stringArg("A role whose live holder gets the message."),
+				"message":   stringArg("What to tell the agent, in the fewest words that let it act, quoting at most 300 characters of the room. The message carries a link to this meeting's transcript, which the agent can read: point it there for what was said, and never claim that you attach notes or a summary."),
+				"issue_key": stringArg("The issue the message is about, such as ABC-12."),
+			}),
+		},
+		{
 			Name:        "task_status",
-			Description: "Read where a question asked with ask_agent in this meeting stands, and its answer once it landed.",
-			Parameters:  object([]string{"id"}, map[string]any{"id": stringArg("The task id ask_agent returned, or a held answer's id.")}),
+			Description: "Read where a question or a message sent to an agent in this meeting stands, and its answer once it landed.",
+			Parameters:  object([]string{"id"}, map[string]any{"id": stringArg("The task id ask_agent or tell_agent returned, or a held answer's id.")}),
 		},
 		{
 			Name:        "list_joined_agents",
@@ -237,12 +242,11 @@ func (c *Concierge) tools(x *voice.Exchange) *runner {
 	return &runner{c: c, x: x}
 }
 
-// IssueHolder answers exactly what the issue_holder tool answers for key, for
-// a caller with no exchange, such as the acceptance driver. The session it
-// names is made askable for no exchange. An Envoy out of reach is in the
-// answer, not in the error.
+// IssueHolder answers exactly what the issue_agents tool answers for key,
+// for a caller with no exchange, such as the acceptance driver. An Envoy out
+// of reach is in the answer, not in the error.
 func (c *Concierge) IssueHolder(ctx context.Context, key string) (json.RawMessage, error) {
-	result, err := (&runner{c: c, x: &voice.Exchange{}}).call(ctx, "issue_holder", map[string]any{"key": key})
+	result, err := (&runner{c: c, x: &voice.Exchange{}}).call(ctx, "issue_agents", map[string]any{"key": key})
 	if err != nil {
 		return nil, err
 	}
@@ -342,10 +346,19 @@ func (r *runner) call(ctx context.Context, name string, args map[string]any) (ma
 		result, err = r.readEvents(ctx, arg("key"), number("before"))
 	case "list_projects":
 		result, err = r.listProjects(ctx)
-	case "issue_holder":
-		result, err = r.issueHolder(ctx, arg("key"))
-	case "ask_agent":
-		result, err = r.askAgent(ctx, arg("session"), arg("question"), arg("issue_key"))
+	case "issue_agents":
+		result, err = r.issueAgents(ctx, arg("key"))
+	case "find_agents":
+		result, err = r.findAgents(ctx, arg("title"), arg("dir"), arg("role"), int(number("offset")))
+	case "ask_agent", "tell_agent":
+		kind, text := storage.VoiceTaskQuestion, arg("question")
+		if name == "tell_agent" {
+			kind, text = storage.VoiceTaskNotice, arg("message")
+		}
+		var target agentTarget
+		if target, err = sendTo(arg("session"), arg("role")); err == nil {
+			result, err = r.sendAgent(ctx, &agentSend{target: target, kind: kind, text: text, issueKey: arg("issue_key")})
+		}
 	case "task_status":
 		result, err = r.taskStatus(arg("id"))
 	case "list_joined_agents":
@@ -681,7 +694,7 @@ func (r *runner) readIssue(ctx context.Context, key string) (map[string]any, err
 	now := r.c.now()
 	// The person the issue is assigned to is named as such: the model took
 	// a field named "assignee" for who holds the issue, which only
-	// issue_holder says.
+	// issue_agents says.
 	result := map[string]any{
 		"key": issue.Key, "title": statusesInWords(issue.Title), "status": spokenStatus(issue.Status), "priority": issue.Priority,
 		"assigned_to": issue.Assignee, "parent": issue.Parent, "open_asks": issue.OpenAsks,
@@ -856,9 +869,25 @@ func cut(s string, max int) string {
 	return s[:end] + "…"
 }
 
-// issueHolder is R5's holder of key: an agent that joined the meeting on it
-// (R17), else its claim's holder, else the session that works it.
-func (r *runner) issueHolder(ctx context.Context, key string) (map[string]any, error) {
+// noAgentWorksIt is issue_agents' note for an issue that no agent session
+// claims, holds a Legion role of, or joined the meeting on.
+const noAgentWorksIt = "No agent works on this issue now."
+
+// rolesUnread is issue_agents' note when Dispatch did not give the issue's
+// Legion role holders; the claim is given all the same.
+const rolesUnread = "I could not read the issue's Legion roles."
+
+// issueAgents is issue_agents (R7): the issue's claim, with holder_state and
+// last_seen, every Legion role holder Dispatch publishes for the issue, and
+// each agent that joined the meeting on it (R17), each with its state. The
+// model chooses whom to ask: no code ranks them. The person the issue is
+// assigned to is named as such, never as a holder. A session Dispatch judged
+// (the claim's holder_state) is in Dispatch's state, which ask_agent and
+// tell_agent then take (judgedByDispatch); every other session is in the
+// state Envoy's registry reads it in, within holderBound. A session Envoy
+// refuses as no session it can hold (400) is left out, and an Envoy that
+// does not answer is the out-of-reach note, R10's error sound.
+func (r *runner) issueAgents(ctx context.Context, key string) (map[string]any, error) {
 	records, err := r.recordsOrTell()
 	if err != nil {
 		return nil, err
@@ -867,239 +896,148 @@ func (r *runner) issueHolder(ctx context.Context, key string) (map[string]any, e
 	if err != nil {
 		return nil, err
 	}
-	if agent, ok := r.c.joinedOn(key); ok {
-		return r.sessionHolder(ctx, key, agent.SessionID, agent.Title), nil
-	}
 	issue, err := records.Issue(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	if issue.Claim != nil {
-		return r.claimHolder(ctx, issue), nil
-	}
-	return r.workerHolder(ctx, records, issue)
-}
-
-// claimHolder is the holder of issue's claim: a person, or a session as
-// Dispatch judged it (holder_state, last_seen): live, unresponsive or gone.
-// Envoy's registry is asked only when Dispatch could not judge (unknown, or a
-// Dispatch that names no holder_state). A claim by an id that is no agent
-// session's, such as the Legion daemon's, is a holder nobody knows.
-func (r *runner) claimHolder(ctx context.Context, issue *dispatch.Issue) map[string]any {
-	claimant := &issue.Claim.Actor
-	switch {
-	case claimant.Kind != "session":
-		return map[string]any{"holder": "person", "person": claimant.ID}
-	case !agentSession(claimant.ID):
-		return unknownHolder()
-	}
-	switch state := envoy.SessionState(issue.HolderState); state {
-	case envoy.StateLive, envoy.StateUnresponsive, envoy.StateGone:
-		var lastSeen time.Time
-		if issue.LastSeen != nil {
-			lastSeen = *issue.LastSeen
-		}
-		return r.heldBy(issue.Key, claimant.ID, claimant.Origin.SessionTitle, state, lastSeen, true)
-	}
-	return r.sessionHolder(ctx, issue.Key, claimant.ID, claimant.Origin.SessionTitle)
-}
-
-// workerHolder is the holder of an issue nobody claims: of the sessions that
-// work it, the one that runs and wrote to it most recently. They are its
-// Legion role holders, all of them, and every session that set its status or
-// claimed it. A session that is none of these and wrote to the issue in
-// passing (another issue's agent, a coordinator) never holds it. An issue
-// with no such session at all falls back to the newest session that wrote
-// to it and runs, as main did. A session runs when Envoy knows it live or
-// unresponsive; one Envoy calls gone, or refuses as no session it can hold
-// (400), is passed over. A role holder that never wrote holds the issue only
-// when it is the one that runs; two cannot be ranked. None runs: nobody is on
-// the issue.
-//
-// Three earlier rules ranked roles by the issue's phase, and each opened a
-// path to the wrong session (Sol's reviews of #193): a fixed order, a phase
-// table, and a ranking on events never read.
-//
-// The events are read newest first, holderPage at a time, until the answer
-// cannot change: a session that set the status long ago may still write, so
-// a running writer that works no role is placed only once the history read
-// says whether it set the status. At most holderPages pages are read, within
-// holderBound. A read that fails, or the bound reached first, means the
-// holder could not be read: the voice says so, as for any holder read that
-// fails (R8), and asks nobody. It never ranks on history it did not read.
-func (r *runner) workerHolder(ctx context.Context, records Records, issue *dispatch.Issue) (map[string]any, error) {
-	search, cancel := context.WithTimeout(ctx, r.c.holderBound)
+	read, cancel := context.WithTimeout(ctx, r.c.holderBound)
 	defer cancel()
-	cannotTell := func(why string, err error) (map[string]any, error) {
+	look := &agentLookups{r: r, ctx: read, key: issue.Key, agents: r.c.currentAgents(), known: map[string]*envoy.SessionInfo{}}
+	if look.agents != nil {
+		look.own = look.agents.ID()
+	}
+	result := map[string]any{"key": issue.Key}
+	if issue.Assignee != "" {
+		result["assigned_to"] = issue.Assignee
+	}
+	if issue.Claim != nil {
+		result["claim"] = look.claim(issue)
+	}
+	holders, err := records.RoleHolders(read, issue.Key)
+	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		r.c.logger.Warn("concierge cannot tell who works an issue", "issue", issue.Key, "why", why, "error", err)
-		return nil, tell(holderUnread)
+		r.c.logger.Warn("concierge could not read an issue's role holders", "issue", issue.Key, "error", err)
+		result["note"] = rolesUnread
 	}
-	agents := r.c.currentAgents()
-	own := ""
-	if agents != nil {
-		own = agents.ID()
-	}
-	isSession := func(id string) bool { return id != "" && id != own && agentSession(id) }
-	holders, err := records.RoleHolders(search, issue.Key)
-	if err != nil {
-		return cannotTell("the role holders could not be read", err)
-	}
-	working := map[string]bool{}
+	var roles []map[string]any
 	for _, holder := range holders {
-		if isSession(holder.Session) {
-			working[holder.Session] = true
+		if entry := look.entry(holder.Session, "", "state"); entry != nil {
+			entry["role"] = holder.Role
+			roles = append(roles, entry)
 		}
 	}
-	type writer struct{ id, title string }
-	type looked struct {
-		info  envoy.SessionInfo
-		title string
-		state lookState
+	if len(roles) > 0 {
+		result["roles"] = roles
 	}
-	var writers []writer
-	wrote := map[string]bool{}
-	seen := map[string]looked{}
-	look := func(id, title string) looked {
-		if done, ok := seen[id]; ok {
-			return done
-		}
-		done := looked{title: title, state: lookRuns}
-		switch info, err := r.liveness(search, agents, id); {
-		case err == nil:
-			done.info = info
-			if info.State == envoy.StateGone {
-				done.state = lookGone
+	var joined []map[string]any
+	if r.c.joined != nil {
+		for _, agent := range r.c.joined() {
+			if agent.IssueKey != issue.Key {
+				continue
 			}
-		case search.Err() != nil:
-			done.state = lookCut
-		case refusedID(err):
-			done.state = lookRefused
-		default:
-			r.c.logger.Warn("concierge could not read an agent's liveness", "session", id, "error", err)
-			done.state = lookOutOfReach
+			if entry := look.entry(agent.SessionID, agent.Title, "state"); entry != nil {
+				joined = append(joined, entry)
+			}
 		}
-		seen[id] = done
-		return done
 	}
-	// held answers for a session look found running, or out of reach; nil
-	// when the bound cut its lookup.
-	held := func(id string, found looked) map[string]any {
-		switch found.state {
-		case lookRuns:
-			return r.heldBy(issue.Key, id, cmp.Or(found.title, found.info.Title), found.info.State, found.info.LastSeen, false)
-		case lookOutOfReach:
-			return r.outOfReachHolder(issue.Key, id, found.title)
+	if len(joined) > 0 {
+		result["joined"] = joined
+	}
+	switch {
+	case look.outOfReach:
+		result["note"] = cannotReachEnvoy
+	case issue.Claim == nil && len(roles) == 0 && len(joined) == 0 && err == nil:
+		result["note"] = noAgentWorksIt
+	}
+	return result, nil
+}
+
+// agentLookups reads the state of each session issue_agents lists, once:
+// Dispatch's judgment of the claim's session, else Envoy's registry. known
+// holds each session read, nil for one Envoy refused; outOfReach is set when
+// Envoy did not answer, or the unit has no Envoy session.
+type agentLookups struct {
+	r          *runner
+	ctx        context.Context
+	key        string
+	agents     Agents
+	own        string
+	known      map[string]*envoy.SessionInfo
+	outOfReach bool
+}
+
+// claim is issue's claim as the model reads it: a person's as such; a
+// session's with its holder_state and last_seen, Dispatch's when Dispatch
+// judged it (live, unresponsive or gone), else Envoy's; and an id that is no
+// agent session, such as the Legion daemon's writer, or one Envoy refuses,
+// as a claimant whose state nobody knows, looked up nowhere.
+func (l *agentLookups) claim(issue *dispatch.Issue) map[string]any {
+	claimant := &issue.Claim.Actor
+	unknown := map[string]any{"claimant": claimant.ID, "holder_state": "unknown"}
+	switch {
+	case claimant.Kind != "session":
+		return map[string]any{"person": claimant.ID}
+	case !agentSession(claimant.ID) || claimant.ID == l.own:
+		return unknown
+	}
+	switch state := envoy.SessionState(issue.HolderState); state {
+	case envoy.StateLive, envoy.StateUnresponsive, envoy.StateGone:
+		info := &envoy.SessionInfo{SessionID: claimant.ID, State: state, Title: claimant.Origin.SessionTitle}
+		if issue.LastSeen != nil {
+			info.LastSeen = *issue.LastSeen
 		}
+		l.known[claimant.ID] = info
+		l.r.c.judgedByDispatch(l.r.x, claimant.ID, state)
+	}
+	if entry := l.entry(claimant.ID, claimant.Origin.SessionTitle, "holder_state"); entry != nil {
+		return entry
+	}
+	return unknown
+}
+
+// entry is session id as issue_agents lists it: its id, its title as said of
+// the issue (sessionName; title, when set, over Envoy's), its state under
+// field, and when it was last seen; nil for an id that is no agent session,
+// the unit's own, or one Envoy refuses.
+func (l *agentLookups) entry(id, title, field string) map[string]any {
+	if !agentSession(id) || id == l.own {
 		return nil
 	}
-	// decide answers once the events read so far settle the holder: nil
-	// when the bound cut a lookup it needed.
-	decide := func(complete bool) (map[string]any, bool) {
-		fallback := complete && len(working) == 0
-		for _, w := range writers {
-			candidate := working[w.id] || fallback
-			if !candidate && complete {
-				continue // in passing
-			}
-			found := look(w.id, w.title)
-			switch {
-			case found.state == lookGone, found.state == lookRefused:
-				continue
-			case !candidate:
-				return nil, false // it may have set the status in an event not read yet
-			}
-			return held(w.id, found), true
-		}
-		if !complete {
-			return nil, false
-		}
-		// No session that works the issue wrote to it and runs. Of the role
-		// holders that never wrote, the one that runs holds it; two that run
-		// cannot be ranked.
-		var silent []string
-		for _, holder := range holders {
-			if !working[holder.Session] || wrote[holder.Session] || slices.Contains(silent, holder.Session) {
-				continue
-			}
-			switch look(holder.Session, "").state {
-			case lookGone, lookRefused:
-			case lookCut:
-				return nil, true
-			default:
-				silent = append(silent, holder.Session)
-			}
-		}
-		switch len(silent) {
-		case 0:
-			return noHolder(issue), true
-		case 1:
-			return held(silent[0], seen[silent[0]]), true
-		}
-		return unknownHolder(), true
+	info, read := l.known[id]
+	if !read {
+		info = l.lookup(id)
+		l.known[id] = info
 	}
-	var before int64
-	for range holderPages {
-		events, err := records.Events(search, issue.Key, before, holderPage)
-		if err != nil {
-			return cannotTell("its events could not be read", err)
-		}
-		for i := range events {
-			event := &events[i]
-			if actor := &event.Actor; actor.Kind == "session" && isSession(actor.ID) {
-				if setsStatus(event) || event.Type == "issue.claimed" {
-					working[actor.ID] = true
-				}
-				if !wrote[actor.ID] {
-					wrote[actor.ID] = true
-					writers = append(writers, writer{actor.ID, actor.Origin.SessionTitle})
-				}
-			}
-		}
-		complete := len(events) < holderPage || events[len(events)-1].Seq <= 1
-		if answer, ok := decide(complete); ok {
-			if answer == nil {
-				return cannotTell("the bound ended a lookup", search.Err())
-			}
-			return answer, nil
-		}
-		before = events[len(events)-1].Seq
+	if info == nil {
+		return nil
 	}
-	return cannotTell("its history is longer than the events read", nil)
+	entry := map[string]any{"session": id, field: string(info.State)}
+	if name := sessionName(cmp.Or(title, info.Title), l.key); name != "" {
+		entry["title"] = name
+	}
+	if !info.LastSeen.IsZero() {
+		entry["last_seen"] = ago(l.r.c.now(), info.LastSeen)
+	}
+	return entry
 }
 
-// lookState is what Envoy's registry says of a session issue_holder weighs.
-type lookState int
-
-const (
-	lookRuns       lookState = iota // live or unresponsive
-	lookGone                        // the registry holds no live session
-	lookRefused                     // the registry refused the id (400)
-	lookOutOfReach                  // Envoy did not answer
-	lookCut                         // issue_holder's own bound ended the read
-)
-
-// liveness reads session id's state from Envoy's registry; with no Envoy
-// session of the unit's, Envoy is out of reach.
-func (r *runner) liveness(ctx context.Context, agents Agents, id string) (envoy.SessionInfo, error) {
-	if agents == nil {
-		return envoy.SessionInfo{}, errors.New("concierge: the unit has no Envoy session")
+// lookup reads session id from Envoy's registry: nil for an id it refuses,
+// state unknown when it does not answer.
+func (l *agentLookups) lookup(id string) *envoy.SessionInfo {
+	if l.agents != nil {
+		info, err := l.r.c.lookup(l.ctx, l.agents, id)
+		switch {
+		case err == nil:
+			return &info
+		case refusedID(err):
+			return nil
+		}
+		l.r.c.logger.Warn("concierge could not read an agent's liveness", "session", id, "error", err)
 	}
-	return r.c.lookup(ctx, agents, id)
-}
-
-// setsStatus reports whether event set its issue's status: an issue.updated
-// whose changed fields name it.
-func setsStatus(event *dispatch.Event) bool {
-	if event.Type != "issue.updated" {
-		return false
-	}
-	var payload struct {
-		Changed []string `json:"changed"`
-	}
-	return json.Unmarshal(event.Payload, &payload) == nil && slices.Contains(payload.Changed, "status")
+	l.outOfReach = true
+	return &envoy.SessionInfo{SessionID: id, State: "unknown"}
 }
 
 // agentSession reports whether id can be a session in Envoy's registry: one
@@ -1118,300 +1056,6 @@ func refusedID(err error) bool {
 	return errors.As(err, &refusal) && refusal.Status == http.StatusBadRequest
 }
 
-// sessionHolder is R5's answer for agent session id from Envoy's registry,
-// for a holder Dispatch gave no liveness of, on issue key. An id the
-// registry refuses is a holder nobody knows.
-func (r *runner) sessionHolder(ctx context.Context, key, id, title string) map[string]any {
-	agents := r.c.currentAgents()
-	if agents == nil {
-		return r.outOfReachHolder(key, id, title)
-	}
-	info, err := r.c.lookup(ctx, agents, id)
-	if err != nil {
-		r.c.logger.Warn("concierge could not read an agent's liveness", "session", id, "error", err)
-		if refusedID(err) {
-			return unknownHolder()
-		}
-		return r.outOfReachHolder(key, id, title)
-	}
-	return r.heldBy(key, id, cmp.Or(title, info.Title), info.State, info.LastSeen, false)
-}
-
-// heldBy is R5's answer for agent session id in state: {session, live}, else
-// {unresponsive} with the state and when the session was last seen. It names
-// the session for ask_agent, and its title as said of issue key
-// (sessionName); byDispatch: Dispatch judged the state.
-func (r *runner) heldBy(key, id, title string, state envoy.SessionState, lastSeen time.Time, byDispatch bool) map[string]any {
-	judged := envoy.SessionState("")
-	if byDispatch {
-		judged = state
-	}
-	r.c.remember(r.x, id, judged)
-	result := map[string]any{"session": id, "title": sessionName(title, key)}
-	if state == envoy.StateLive {
-		result["holder"], result["live"] = "session", true
-		return result
-	}
-	result["holder"], result["state"] = "unresponsive", string(state)
-	if !lastSeen.IsZero() {
-		result["last_seen"] = ago(r.c.now(), lastSeen)
-	}
-	return result
-}
-
-// outOfReachHolder is the answer for agent session id on issue key when
-// Envoy did not answer, or the unit has no Envoy session: R10's error sound.
-func (r *runner) outOfReachHolder(key, id, title string) map[string]any {
-	r.c.remember(r.x, id, "")
-	return map[string]any{"holder": "unresponsive", "state": "unknown", "note": cannotReachEnvoy, "session": id, "title": sessionName(title, key)}
-}
-
-// unknownHolder is the answer when nobody can tell who works the issue: a
-// holder that is no session Envoy can hold, or a history that could not be
-// read. It names no session, so nobody is asked, and it is neither out of
-// reach nor not answering, so the voice says nothing of it.
-func unknownHolder() map[string]any {
-	return map[string]any{"holder": "unknown"}
-}
-
-// noHolder is R5's {none}: no session is on the issue right now. It names
-// the person the issue is assigned to, who is not its holder.
-func noHolder(issue *dispatch.Issue) map[string]any {
-	return map[string]any{"holder": "none", "assigned_to": issue.Assignee}
-}
-
-func (r *runner) askAgent(ctx context.Context, session, question, issueKey string) (map[string]any, error) {
-	if r.x.SessionID == "" {
-		return nil, tell("No meeting is recording, so I cannot ask an agent.")
-	}
-	agents := r.c.currentAgents()
-	if agents == nil {
-		return nil, tell(cannotReachEnvoy)
-	}
-	if envoy.ValidSessionID(session) != nil {
-		return nil, tell("That is not an agent session id; get it from issue_holder.")
-	}
-	if !r.c.wasNamed(r.x, session) {
-		return nil, tell("I can ask only an agent that issue_holder found for this question.")
-	}
-	if question == "" {
-		return nil, tell("Ask what? The question is empty.")
-	}
-	if utf8.RuneCountInString(question) > maxQuestionChars {
-		return nil, tell("The question is too long; ask it in fewer words.")
-	}
-	if issueKey != "" {
-		normalized, err := dispatch.NormalizeIssueKey(issueKey)
-		if err != nil {
-			return nil, err
-		}
-		issueKey = normalized
-	}
-	// Dispatch's judgment wins: a session it read running (live or
-	// unresponsive) when issue_holder named it is asked whatever Envoy's
-	// registry says, which calls a restarting Legion session gone for under
-	// a second. Envoy stores the question for an unresponsive session. Envoy
-	// is asked only for a session Dispatch judged none.
-	switch judged, _ := r.c.dispatchRead(r.x, session); judged {
-	case envoy.StateLive, envoy.StateUnresponsive:
-	case envoy.StateGone:
-		return nil, tell("That agent's session has ended, so it cannot be asked.")
-	default:
-		info, err := r.c.lookup(ctx, agents, session)
-		if err != nil {
-			return nil, tell(cannotReachEnvoy)
-		}
-		if info.State == envoy.StateGone {
-			return nil, tell("That agent's session has ended, so it cannot be asked.")
-		}
-	}
-
-	// A new question to the same holder in the same exchange replaces the
-	// older one; the same question again, while the first waits, is the
-	// first (R7).
-	asker := [2]string{exchangeKey(r.x), session}
-	base := askBase(r.x, session, question)
-	retry := [2]string{asker[0], base}
-	r.c.mu.Lock()
-	last := r.c.lastAsk[asker]
-	unconfirmed := r.c.unsent[retry]
-	key := unconfirmed.key
-	r.c.mu.Unlock()
-	var previous *storage.VoiceTask
-	if last.task != "" {
-		if task, err := r.c.task(last.task); err == nil && task.State == storage.VoiceTaskWorking {
-			if last.base == base {
-				return map[string]any{"task_id": last.task, "note": "Already asked. The answer comes later, with a chime."}, nil
-			}
-			previous = &task
-		}
-	}
-	supersedes := ""
-	if previous != nil {
-		supersedes = last.event
-	}
-	// A retry of a send Envoy did not confirm reuses its key, so a question
-	// Envoy stored is not stored twice; any other send is a new message.
-	if key == "" {
-		key = uuid.NewString()
-	}
-
-	now := r.c.now()
-	if !unconfirmed.at.IsZero() {
-		now = unconfirmed.at
-	}
-	localID := uuid.NewString()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	r.c.mu.Lock()
-	closed, _ := r.c.closedLocked(r.x.SessionID)
-	r.c.mu.Unlock()
-	if closed {
-		return nil, tell("This meeting has ended, so I ask no agent for it.")
-	}
-	// The task's place among the questions asked, in its own row: a never
-	// mind whose mark comes after this number may cancel it.
-	if err := r.c.store.CreateVoiceTask(&storage.VoiceTask{
-		ID: localID, SessionID: r.x.SessionID, AskedAt: now, IssueKey: issueKey, Holder: "session:" + session,
-		AskedNumber: questionsAsked.Add(1),
-	}); err != nil {
-		return nil, fmt.Errorf("record the question: %w", err)
-	}
-	// While the question is on its way, a reply that names its event cannot
-	// find the task yet; Deliver sends such a reply back to come again.
-	r.c.sending(session, +1)
-	defer r.c.sending(session, -1)
-	// A stop that came before the send keeps the room's question in the
-	// unit. A send already begun outlives a stop: the listener may already
-	// hold the question, and the idempotency key makes finishing it safe.
-	if err := ctx.Err(); err != nil {
-		if deleteErr := r.c.store.DeleteVoiceTask(localID); deleteErr != nil {
-			r.c.logger.Warn("concierge could not remove the task of a question it did not send", "task", localID, "error", deleteErr)
-		}
-		r.c.tellChanged(r.x.SessionID)
-		return nil, err
-	}
-	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
-	sent, err := agents.Send(sendCtx, &envoy.SendRequest{
-		Target:         session,
-		Message:        r.c.askMessage(r.x, now, question, issueKey),
-		IdempotencyKey: key,
-		Supersedes:     supersedes,
-	})
-	cancel()
-	r.c.mu.Lock()
-	if closed, _ := r.c.closedLocked(r.x.SessionID); err != nil && !closed {
-		r.c.unsent[retry] = unsentAsk{key: key, at: now}
-	} else {
-		delete(r.c.unsent, retry)
-	}
-	r.c.mu.Unlock()
-	if err != nil {
-		if deleteErr := r.c.store.DeleteVoiceTask(localID); deleteErr != nil {
-			r.c.logger.Warn("concierge could not remove the task of a question it did not send", "task", localID, "error", deleteErr)
-		}
-		r.c.tellChanged(r.x.SessionID)
-		r.c.logger.Warn("concierge could not send a question", "session", session, "error", err)
-		// Envoy that answered and refused (4xx) is reachable: no error
-		// sound. A server fault (5xx) is Envoy out of service.
-		var refused *envoy.ListenerError
-		if errors.As(err, &refused) && refused.Status < http.StatusInternalServerError {
-			return nil, tell(questionRefused)
-		}
-		return nil, tell(questionNotSent)
-	}
-	taskID, event := localID, ""
-	if sent.Duplicate {
-		// Envoy already held this question, from a send it did not confirm:
-		// the holder has it under an event the unit never learned, and may
-		// have answered it already. The task keeps its local id, the event
-		// Envoy named leads to it in case it is the stored one, and the
-		// holder is asked at once to send its answer as a reply to a
-		// request the unit can name.
-		r.c.logger.Info("concierge's question was already with the agent", "task", localID, "session", session)
-		r.c.mu.Lock()
-		r.c.sentAs[sent.EventID] = localID
-		r.c.sessionOf[sent.EventID], r.c.sessionOf[localID] = r.x.SessionID, r.x.SessionID
-		r.c.mu.Unlock()
-	} else {
-		taskID, event = sent.EventID, sent.EventID
-		r.c.mu.Lock()
-		r.c.sentAs[taskID] = localID
-		r.c.sessionOf[taskID], r.c.sessionOf[localID] = r.x.SessionID, r.x.SessionID
-		r.c.mu.Unlock()
-		if err := r.c.store.RekeyVoiceTask(localID, taskID); err != nil {
-			// The task keeps its local id; sentAs keeps leading the question's
-			// event to it, for the reply and for task_status.
-			r.c.logger.Warn("concierge could not key a task by its Envoy event", "task", localID, "event", taskID, "error", err)
-		} else {
-			r.c.mu.Lock()
-			delete(r.c.sentAs, taskID)
-			delete(r.c.sessionOf, localID)
-			r.c.mu.Unlock()
-		}
-	}
-	if previous != nil {
-		replaced, err := r.c.store.EndVoiceTask(previous.ID, storage.VoiceTaskReplaced)
-		if err != nil {
-			r.c.logger.Warn("concierge could not mark a task replaced", "task", previous.ID, "error", err)
-		}
-		if replaced {
-			r.c.forget(session, previous.ID)
-			r.c.tellHolderEnded(ctx, previous, session, storage.VoiceTaskReplaced, "a newer question replaces it")
-		}
-	}
-	r.c.mu.Lock()
-	closed, deleted := r.c.closedLocked(r.x.SessionID)
-	switch {
-	case deleted:
-		// The meeting was deleted while the question was sent: what it held
-		// is gone, and this adds nothing back.
-		delete(r.c.sentAs, taskID)
-		delete(r.c.sessionOf, taskID)
-		delete(r.c.sessionOf, localID)
-	case closed:
-		// The meeting ended while the question was sent: the lead to its
-		// task stays for a late reply, and the question is cancelled like
-		// the meeting's others.
-	default:
-		r.c.lastAsk[asker] = sentAsk{task: taskID, event: event, base: base}
-		r.c.working[session] = append(r.c.working[session], taskID)
-	}
-	r.c.mu.Unlock()
-	if sent.Duplicate && !closed {
-		if task, err := r.c.task(localID); err == nil {
-			r.c.sendAgainRequest(agents, session, &task, "", r.c.answerAgainMessage(&task))
-		}
-	}
-	if closed && !deleted {
-		row := taskID
-		if _, err := r.c.store.VoiceTask(taskID); err != nil {
-			row = localID
-		}
-		if _, err := r.c.store.EndVoiceTask(row, storage.VoiceTaskCancelled); err != nil {
-			r.c.logger.Warn("concierge could not cancel the question of an ended session", "task", row, "error", err)
-		}
-	}
-	if !deleted {
-		r.c.tellChanged(r.x.SessionID)
-	}
-	result := map[string]any{
-		"task_id":         taskID,
-		"recipient_state": string(sent.RecipientState),
-		"note":            "Asked. The answer comes later, with a sound.",
-	}
-	if sent.RecipientState != envoy.StateLive {
-		result["note"] = "Asked, but the agent is not running now; Envoy keeps the question for it, and its answer may take a while."
-	}
-	if t := r.turn; t != nil {
-		t.mu.Lock()
-		t.asked, t.askedKey = true, issueKey
-		t.mu.Unlock()
-	}
-	return result, nil
-}
-
 // sentAsk is an exchange's newest question to an agent: its task, its Envoy
 // event ("" when Envoy did not name it), and its askBase.
 type sentAsk struct{ task, event, base string }
@@ -1421,40 +1065,6 @@ type sentAsk struct{ task, event, base string }
 type unsentAsk struct {
 	key string
 	at  time.Time
-}
-
-// askBase names question to agent session in exchange x, so the same
-// question asked again there is known as such.
-func askBase(x *voice.Exchange, session, question string) string {
-	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("ghost-wispr ask "+exchangeKey(x)+" "+session+" "+question)).String()
-}
-
-// askMessage is the question as the agent reads it: who sends it, that it is
-// read-only, the question, where in the meeting it was asked, and how to
-// answer. It carries the asker's question and nothing else of the room.
-func (c *Concierge) askMessage(x *voice.Exchange, now time.Time, question, issueKey string) string {
-	var b strings.Builder
-	b.WriteString("From the office meeting recorder (Ghost Wispr), on behalf of someone in the room it cannot identify.\n")
-	b.WriteString("This is a read-only question. Make no change because of it unless a person confirms the change in Dispatch.\n\n")
-	if issueKey != "" {
-		fmt.Fprintf(&b, "Question about %s: %s\n\n", issueKey, question)
-	} else {
-		fmt.Fprintf(&b, "Question: %s\n\n", question)
-	}
-	start := x.WakeAt
-	if start.IsZero() || start.After(now) {
-		start = now
-	}
-	fmt.Fprintf(&b, "Asked in Ghost Wispr session %s, %s to %s UTC", x.SessionID, start.UTC().Format("15:04:05"), now.UTC().Format("15:04:05"))
-	if session, err := c.store.GetSession(x.SessionID); err == nil && !session.StartedAt.IsZero() && !start.Before(session.StartedAt) {
-		fmt.Fprintf(&b, " (%s to %s into the session's recording)", clock(start.Sub(session.StartedAt)), clock(now.Sub(session.StartedAt)))
-	}
-	b.WriteString(".")
-	if c.publicURL != "" {
-		fmt.Fprintf(&b, " Its transcript, which honours deletions: %s/api/sessions/%s", strings.TrimRight(c.publicURL, "/"), x.SessionID)
-	}
-	b.WriteString("\n\nReply to this message (envoy_send with in_reply_to) in three sentences or fewer. Your reply is read aloud in the room.")
-	return b.String()
 }
 
 // clock writes d as m:ss, or h:mm:ss from an hour.
@@ -1467,7 +1077,12 @@ func clock(d time.Duration) string {
 }
 
 func (r *runner) taskStatus(id string) (map[string]any, error) {
+	// Read with no write after its send between (persistMu), and named by
+	// its address: the id and holder its writes give it.
+	r.c.persistMu.Lock()
 	task, err := r.c.task(id)
+	address, holder := r.c.addressOf(&task)
+	r.c.persistMu.Unlock()
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && task.SessionID != r.x.SessionID) {
 		return nil, tell("This meeting asked no question with that task id.")
 	}
@@ -1475,8 +1090,8 @@ func (r *runner) taskStatus(id string) (map[string]any, error) {
 		return nil, fmt.Errorf("read task %s: %w", id, err)
 	}
 	result := map[string]any{
-		"task_id": task.ID, "state": string(task.State), "issue_key": task.IssueKey,
-		"holder": strings.TrimPrefix(task.Holder, "session:"), "asked": ago(r.c.now(), task.AskedAt),
+		"task_id": address, "kind": string(task.Kind), "to": task.Target, "state": string(task.State), "issue_key": task.IssueKey,
+		"holder": strings.TrimPrefix(holder, "session:"), "asked": ago(r.c.now(), task.AskedAt),
 		"spoken": task.SpokenAt != nil,
 	}
 	if task.AnswerWritten != "" {
@@ -1489,33 +1104,19 @@ func (r *runner) listJoinedAgents() map[string]any {
 	agents := []map[string]any{}
 	if r.c.joined != nil {
 		for _, agent := range r.c.joined() {
-			r.c.remember(r.x, agent.SessionID, "")
 			agents = append(agents, map[string]any{"session": agent.SessionID, "title": sessionName(agent.Title, agent.IssueKey), "issue_key": agent.IssueKey})
 		}
 	}
 	return map[string]any{"agents": agents}
 }
 
-// joinedOn is the agent that joined the meeting on issue key, if one did.
-func (c *Concierge) joinedOn(key string) (JoinedAgent, bool) {
-	if c.joined == nil {
-		return JoinedAgent{}, false
-	}
-	for _, agent := range c.joined() {
-		if agent.IssueKey == key {
-			return agent, true
-		}
-	}
-	return JoinedAgent{}, false
-}
-
-// namedFor is how long the sessions issue_holder named stay askable in an
+// namedFor is how long the Concierge keeps what it read or heard for an
 // exchange: longer than any exchange.
 const namedFor = time.Hour
 
-// named is the agent sessions the tools named in one exchange, each with the
-// state Dispatch judged it in, empty where Dispatch judged none.
-type named struct {
+// dispatchJudged is the agent sessions Dispatch judged in one exchange, each
+// with the state Dispatch read it in.
+type dispatchJudged struct {
 	at       time.Time
 	sessions map[string]envoy.SessionState
 }
@@ -1525,12 +1126,13 @@ func exchangeKey(x *voice.Exchange) string {
 	return x.SessionID + "|" + x.WakeAt.UTC().Format(time.RFC3339Nano)
 }
 
-// remember makes session askable in x: issue_holder or list_joined_agents
-// named it there; judged is the state Dispatch read it in, empty where
-// Dispatch judged none. An exchange heard before its recording session
-// existed keeps its names under no session id; wasNamed and dispatchRead
-// read both.
-func (c *Concierge) remember(x *voice.Exchange, session string, judged envoy.SessionState) {
+// judgedByDispatch keeps the state Dispatch read session in, as issue_agents
+// gave it in x, so that ask_agent and tell_agent send to a session Dispatch
+// read running while Envoy's registry calls it gone, as it does for under a
+// second while a Legion session restarts. It never refuses a target. An
+// exchange heard before its recording session existed keeps its judgments
+// under no session id; dispatchState reads both.
+func (c *Concierge) judgedByDispatch(x *voice.Exchange, session string, state envoy.SessionState) {
 	if x.SessionID == "" && x.WakeAt.IsZero() {
 		return // no exchange, as IssueHolder's
 	}
@@ -1540,45 +1142,42 @@ func (c *Concierge) remember(x *voice.Exchange, session string, judged envoy.Ses
 	if closed, _ := c.closedLocked(x.SessionID); x.SessionID != "" && closed {
 		return
 	}
-	for key, entry := range c.named {
+	for key, entry := range c.judged {
 		if now.Sub(entry.at) > namedFor {
-			delete(c.named, key)
+			delete(c.judged, key)
 		}
 	}
 	key := exchangeKey(x)
-	entry, ok := c.named[key]
+	entry, ok := c.judged[key]
 	if !ok {
-		entry = &named{at: now, sessions: map[string]envoy.SessionState{}}
-		c.named[key] = entry
+		entry = &dispatchJudged{at: now, sessions: map[string]envoy.SessionState{}}
+		c.judged[key] = entry
 	}
-	entry.sessions[session] = cmp.Or(judged, entry.sessions[session])
+	entry.sessions[session] = state
 }
 
-// wasNamed reports whether the tools named session in x, so ask_agent may ask
-// it, by x's session or, for a read made before that session existed, by its
-// wake alone. Room speech, an issue's text or an agent's answer cannot name a
-// session to ask; only the record's holder or a joined agent is asked.
-func (c *Concierge) wasNamed(x *voice.Exchange, session string) bool {
-	_, named := c.dispatchRead(x, session)
-	return named
-}
-
-// dispatchRead is the state Dispatch read session in when the tools named it
-// in x, empty where Dispatch judged none, and whether they named it at all.
-func (c *Concierge) dispatchRead(x *voice.Exchange, session string) (envoy.SessionState, bool) {
+// dispatchState is the state Dispatch read session in, as issue_agents gave
+// it in x, by x's session or, for a read made before that session existed,
+// by its wake alone; empty where Dispatch judged it in neither.
+func (c *Concierge) dispatchState(x *voice.Exchange, session string) envoy.SessionState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, key := range []string{exchangeKey(x), exchangeKey(&voice.Exchange{WakeAt: x.WakeAt})} {
-		if entry, ok := c.named[key]; ok {
-			if judged, named := entry.sessions[session]; named {
-				return judged, true
+		if entry, ok := c.judged[key]; ok {
+			if state, judged := entry.sessions[session]; judged {
+				return state
 			}
 		}
 	}
-	return "", false
+	return ""
 }
 
-// sending counts the questions on their way to agent session session.
+// roleSend is the in-flight key of the messages on their way to a role: no
+// session id, as none holds a ":".
+const roleSend = "role:"
+
+// sending counts the messages on their way to agent session session, or,
+// under roleSend, to a role.
 func (c *Concierge) sending(session string, delta int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1590,22 +1189,22 @@ func (c *Concierge) sending(session string, delta int) {
 
 // task reads a task by its id, or by the Envoy event of its question while
 // the task still holds its local id, or by the event of the request its
-// agent got to reply again with in_reply_to.
+// agent got to reply again with in_reply_to. The lead is read before the
+// ledger: a rekey lands in the row before its lead goes (landedLocked), so a
+// lead read here names the local id, or the row already has the event.
 func (c *Concierge) task(id string) (storage.VoiceTask, error) {
-	task, err := c.store.VoiceTask(id)
-	if !errors.Is(err, sql.ErrNoRows) {
-		return task, err
-	}
 	c.mu.Lock()
 	local, sent := c.sentAs[id]
 	asked, again := c.againFor[id]
 	c.mu.Unlock()
 	switch {
 	case sent:
-		return c.store.VoiceTask(local)
+		task, err := c.store.VoiceTask(local)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return task, err
+		}
 	case again:
 		return c.task(asked)
-	default:
-		return task, err
 	}
+	return c.store.VoiceTask(id)
 }

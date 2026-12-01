@@ -208,6 +208,31 @@ func TestAVoiceTaskKeepsWhenItsAnswerCameAndWhenItWasDropped(t *testing.T) {
 	}
 }
 
+// TestAVoiceTaskKeepsItsKindAndTarget: a task is a question or a notice
+// (R7), to a session or to a role, and keeps both; a task made with no kind
+// is a question, and one with no target is aimed at its holder.
+func TestAVoiceTaskKeepsItsKindAndTarget(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	if err := store.CreateSession("s1", time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 11, 19, 9, 30, 0, 0, time.UTC)
+	if err := store.CreateVoiceTask(&VoiceTask{ID: "n1", SessionID: "s1", AskedAt: at, Holder: "session:desk-1", Kind: VoiceTaskNotice, Target: "role:wispr-research"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateVoiceTask(&VoiceTask{ID: "q1", SessionID: "s1", AskedAt: at, Holder: "session:agent-7"}); err != nil {
+		t.Fatal(err)
+	}
+	notice, err := store.VoiceTask("n1")
+	if err != nil || notice.Kind != VoiceTaskNotice || notice.Target != "role:wispr-research" || notice.Holder != "session:desk-1" {
+		t.Fatalf("notice = %+v, %v", notice, err)
+	}
+	question, err := store.VoiceTask("q1")
+	if err != nil || question.Kind != VoiceTaskQuestion || question.Target != "session:agent-7" {
+		t.Fatalf("question = %+v, %v; want a question aimed at its holder", question, err)
+	}
+}
+
 // TestAWorkingVoiceTaskCanBeReplacedOrCancelled: only a working task moves to
 // replaced or cancelled; an answer still lands on a replaced one, for the
 // session's page, without making it done.

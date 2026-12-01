@@ -29,6 +29,9 @@ const (
 	// VoiceQuestionAskedAgent: the Concierge's model sent a question to an
 	// agent.
 	VoiceQuestionAskedAgent VoiceQuestionOutcome = "asked_agent"
+	// VoiceQuestionToldAgent: the Concierge's model sent an agent a notice,
+	// and asked it nothing.
+	VoiceQuestionToldAgent VoiceQuestionOutcome = "told_agent"
 	// VoiceQuestionStopped: a stop or a barge-in cut the answer.
 	VoiceQuestionStopped VoiceQuestionOutcome = "stopped"
 	// VoiceQuestionNeverMind: "Wispr, never mind" cut the answer.
@@ -47,7 +50,7 @@ const (
 // hold "picked", which the log still reads.
 var VoiceQuestionOutcomes = []VoiceQuestionOutcome{
 	VoiceQuestionAnswered, VoiceQuestionAskedBack, VoiceQuestionSideTalk, VoiceQuestionOutage,
-	VoiceQuestionAskedAgent, VoiceQuestionStopped, VoiceQuestionNeverMind, VoiceQuestionFailed, VoiceQuestionUnconfirmed,
+	VoiceQuestionAskedAgent, VoiceQuestionToldAgent, VoiceQuestionStopped, VoiceQuestionNeverMind, VoiceQuestionFailed, VoiceQuestionUnconfirmed,
 }
 
 // VoiceQuestion is one row of the voice_questions log: a turn the Concierge

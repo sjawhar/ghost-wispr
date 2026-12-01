@@ -101,7 +101,7 @@ func notices(r *rig, agent string) int {
 	defer r.agents.mu.Unlock()
 	n := 0
 	for _, sent := range r.agents.sent {
-		if sent.NoReply && sent.Target == agent {
+		if sent.Reply == envoy.ReplyNone && sent.Target == agent {
 			n++
 		}
 	}

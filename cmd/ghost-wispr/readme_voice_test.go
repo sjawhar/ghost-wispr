@@ -32,7 +32,7 @@ func TestReadmeStatesVoiceConsent(t *testing.T) {
 		"Voice A, text-to-speech (`voice.engine: tts`), sends no room audio anywhere",
 		"The asker's words after the wake phrase go to the Concierge's model",
 		"The text Wispr speaks goes to the text-to-speech provider",
-		"A question sent to an agent leaves the unit, and deleting the segment or the session cannot recall it",
+		"A message sent to an agent leaves the unit, and deleting the segment or the session cannot recall it",
 		"Deleting a session erases its questions and the answers the agents wrote",
 		"An agent's written answer may quote the asker, and only a session delete erases it: a segment delete does not",
 		"The `voice_tasks` ledger of questions sent to agents holds none of the room's words",
@@ -67,7 +67,7 @@ func TestReadmeStatesVoiceConsent(t *testing.T) {
 		"The settings page turns the voice on or off and picks the voice and the text-to-speech provider, with no restart",
 		"With the voice off, the unit reads no wake phrase and runs no Concierge",
 		// R20: every text recipient, and vendor errors.
-		"so the question also reaches that model's vendor",
+		"so the message also reaches that model's vendor",
 		"A speech vendor's error message that quotes the text to speak is left out of the journal",
 		"`voice_tasks_changed`",
 	} {

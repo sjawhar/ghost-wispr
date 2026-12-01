@@ -482,9 +482,9 @@ func TestTTSFirstAudioUsage(t *testing.T) {
 }
 
 // startFakeDispatch is Dispatch with two issues: ABC-12, which agent session
-// agent-live claims, and ABC-13, which nobody claims and whose newest event
-// is the unit's own session's (own), after one of agent-live's. It refuses
-// any token but token.
+// agent-live claims and no session holds a role of, and ABC-13, which nobody
+// claims and whose Legion roles agent-live and the unit's own session (own)
+// hold. It refuses any token but token.
 func startFakeDispatch(t *testing.T, token, own string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -499,15 +499,12 @@ func startFakeDispatch(t *testing.T, token, own string) *httptest.Server {
 			_, _ = fmt.Fprint(w, `[{"key":"ABC"}]`)
 		case "/api/v1/issues/ABC-12":
 			_, _ = fmt.Fprint(w, `{"key":"ABC-12","title":"Ship it","claim":{"actor":{"kind":"session","id":"agent-live","origin":{"session_title":"Spec writer"}},"at":"2026-11-19T09:00:00Z"}}`)
-		case "/api/v1/issues/ABC-12/events":
-			_, _ = fmt.Fprint(w, `[]`)
+		case "/api/v1/issues/ABC-12/role-holders":
+			_, _ = fmt.Fprint(w, `{"issue":"ABC-12","holders":[]}`)
 		case "/api/v1/issues/ABC-13":
 			_, _ = fmt.Fprint(w, `{"key":"ABC-13","title":"Nobody holds it"}`)
 		case "/api/v1/issues/ABC-13/role-holders":
-			_, _ = fmt.Fprint(w, `{"issue":"ABC-13","holders":[]}`)
-		case "/api/v1/issues/ABC-13/events":
-			_, _ = fmt.Fprintf(w, `[{"type":"comment","created_at":"2026-11-19T10:00:00Z","actor":{"kind":"session","id":%q,"origin":{"session_title":"Ghost Wispr"}}},`+
-				`{"type":"comment","created_at":"2026-11-19T09:00:00Z","actor":{"kind":"session","id":"agent-live","origin":{"session_title":"Spec writer"}}}]`, own)
+			_, _ = fmt.Fprintf(w, `{"issue":"ABC-13","holders":[{"role":"planner","session":%q},{"role":"implementer","session":"agent-live"}]}`, own)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = fmt.Fprint(w, `{"error":"not found","code":"not_found"}`)
@@ -553,10 +550,10 @@ func runIssueHolder(t *testing.T, configPath string, args ...string) cliRun {
 }
 
 // TestIssueHolderPrintsTheToolsAnswer fails if issue-holder does not print,
-// on one line, exactly what the Concierge's issue_holder tool answers with
-// the unit's Dispatch token and Envoy registry (here a live session holder),
-// or if it opens an Envoy session of its own, which would take the running
-// unit's: through the unit's opener, or by any Envoy request but the
+// on one line, exactly what the Concierge's issue_agents tool answers with
+// the unit's Dispatch token and Envoy registry (here a live session's
+// claim), or if it opens an Envoy session of its own, which would take the
+// running unit's: through the unit's opener, or by any Envoy request but the
 // registry read.
 func TestIssueHolderPrintsTheToolsAnswer(t *testing.T) {
 	opened := make(chan struct{}, 1)
@@ -578,7 +575,7 @@ func TestIssueHolderPrintsTheToolsAnswer(t *testing.T) {
 	if run.code != 0 {
 		t.Fatalf("exit %d, stderr %q", run.code, run.stderr)
 	}
-	if want := `{"holder":"session","live":true,"session":"agent-live","title":"Spec writer"}` + "\n"; run.stdout != want {
+	if want := `{"claim":{"holder_state":"live","last_seen":"just now","session":"agent-live","title":"Spec writer"},"key":"ABC-12"}` + "\n"; run.stdout != want {
 		t.Fatalf("printed %q, want the tool's answer %q", run.stdout, want)
 	}
 	select {
@@ -625,11 +622,10 @@ func dirState(t *testing.T, dir string) map[string]string {
 
 // TestIssueHolderReadsTheUnitsSessionAndLeavesItsDatabaseAlone fails if
 // issue-holder, run beside the running unit, does not take the unit's own
-// Envoy session id from the unit's database (an issue nobody claims is held
-// by the newest session that wrote to it other than the unit), or changes
-// anything in the unit's data directory: opening the database as the unit
-// does backs it up, restores and erases the unit's files, and would make the
-// unit an Envoy session id if it had none.
+// Envoy session id from the unit's database (the unit holds no role it can
+// be asked through), or changes anything in the unit's data directory:
+// opening the database as the unit does backs it up, restores and erases the
+// unit's files, and would make the unit an Envoy session id if it had none.
 func TestIssueHolderReadsTheUnitsSessionAndLeavesItsDatabaseAlone(t *testing.T) {
 	configPath := firstAudioUnit(t, "")
 	unit, err := storage.NewSQLiteStore(filepath.Join(filepath.Dir(configPath), "ghost-wispr.db"))
@@ -653,8 +649,8 @@ func TestIssueHolderReadsTheUnitsSessionAndLeavesItsDatabaseAlone(t *testing.T) 
 	if run.code != 0 {
 		t.Fatalf("exit %d, stderr %q", run.code, run.stderr)
 	}
-	if want := `{"holder":"session","live":true,"session":"agent-live","title":"Spec writer"}` + "\n"; run.stdout != want {
-		t.Fatalf("printed %q, want agent-live, the newest writer but the unit (%s): %q", run.stdout, state.SessionID, want)
+	if want := `{"key":"ABC-13","roles":[{"last_seen":"just now","role":"implementer","session":"agent-live","state":"live","title":"Spec writer"}]}` + "\n"; run.stdout != want {
+		t.Fatalf("printed %q, want agent-live alone, not the unit (%s): %q", run.stdout, state.SessionID, want)
 	}
 	after := dirState(t, filepath.Dir(configPath))
 	for name, was := range before {
@@ -694,7 +690,7 @@ func TestIssueHolderGivesAUnitWithoutASessionIdNone(t *testing.T) {
 	before := dirState(t, filepath.Dir(configPath))
 
 	run := runIssueHolder(t, configPath, "ABC-12")
-	if run.code != 0 || run.stdout != `{"holder":"session","live":true,"session":"agent-live","title":"Spec writer"}`+"\n" {
+	if run.code != 0 || run.stdout != `{"claim":{"holder_state":"live","last_seen":"just now","session":"agent-live","title":"Spec writer"},"key":"ABC-12"}`+"\n" {
 		t.Fatalf("exit %d, stdout %q, stderr %q; want 0 and agent-live", run.code, run.stdout, run.stderr)
 	}
 	if after := dirState(t, filepath.Dir(configPath)); !maps.Equal(after, before) {

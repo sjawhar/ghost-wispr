@@ -181,6 +181,8 @@ describe('App', () => {
       id: 'evt-1',
       issue_key: 'ABC-12',
       holder: 'session:agent-7',
+      kind: 'question',
+      target: 'session:agent-7',
       state: 'working',
       asked_at: '2026-11-19T09:10:00Z',
       answer_written: '',

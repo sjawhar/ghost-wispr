@@ -641,7 +641,7 @@ people talking to each other, says nothing and ends the exchange. A follow-up ma
 nothing is read ahead for it while it is said.
 A take-back cancels everything said before it, in Deepgram's words even when a pause splits them: a clause that is "stop", "never mind", "cancel", "forget it", "enough" or "that's all" and nothing else, after a word such as "okay" or "actually", with no question mark. "What about the budget? Okay, never mind" answers nothing, as "Wispr, never mind" answers nothing; a question said after a take-back is answered, and only it: "what about ABC-42? Never mind. What about ABC-12?", and "Wispr, what about ABC-42? Never mind" … "what about ABC-12?", ask about ABC-12 alone. Nothing said before the take-back is read ahead once the take-back is heard, searched, sent to an agent or given to the model, not even as the room's recent words. "Stop the rollout?" and "never mind the budget, what about ABC-12?" are questions, not take-backs. A reply to a question Wispr asked is everything the room said since Wispr asked, in Deepgram's words, even when a pause splits it, never GPT-Live's or the Deepgram agent's own wording of it.
 A quoted word or passage is no take-back, in any quotation marks (`"…"`, `“…”`, `«…»`, `‹…›`, `「…」` and the rest), even when commas or a pause split it, or the opening mark ends a pause: `did ABC-12, "Cancel", ship?` and `does ABC-12 show "Please, cancel, then retry"?` ask about ABC-12, quoted words and all. A mark closes only a quotation of its own kind, so quotations nest (`"Press 'Retry' now, cancel, then retry"`), and a single mark after a word is an apostrophe (`"the users' option, cancel, then retry"`). A straight mark opens after a space or a pause and closes after a word. A quotation never closed quotes nothing: after `does ABC-42 show "Retry?`, "never mind" still takes it back. A take-back cuts its own turn, or the whole reply to Wispr's question, across pauses: once the turn is handed to an answer or ends, words it cancelled, and a question "Wispr, never mind" cancelled, leave every later answer's recent words, and a question the voice asks next is not cut by it. Before that, every model and vendor already reads the room's recent words and the asker's words with the take-back applied, GPT-Live's and the Deepgram agent's opening included, and so does every later send of theirs: the Deepgram agent's asker's words sent as text when it heard no turn, and GPT-Live's next question. Neither keeps the room's words from its opening for later. GPT-Live's next question is what it heard since its last request when no take-back came between the two, else the room's current question or, when a whole turn was taken back and nothing is left to ask, nothing: it ends the request with no spoken line, as it does once the exchange ends. Of two requests that read the room at once, only the later question reaches the record; the earlier one, overtaken, ends the same silent way. Once the exchange ends or its context is cancelled, both vendors read no words and send no empty message: a vendor worker that started before an unpublished Open returned cannot carry private words past the capture gate.
-"Thanks, Wispr" ends the exchange. When only an agent can answer, the Concierge's model asks the agent that works on the issue. When
+"Thanks, Wispr" ends the exchange. When only an agent can answer, the Concierge's model asks one: the agent that works on the issue, any agent session Envoy lists, or the session that holds an Envoy role, such as a project's Legion controller. When the room wants an agent to know something ("tell the architect of ABC-12 the notes are in its spec"), the model tells it, and the agent may reply. When
 its answer lands, Wispr plays a rising three-note sound twice after a second in which nobody speaks, the
 blink(1)'s LED 2 flashes green while the unit records (see "Recording light"), and Wispr speaks
 the answer on "Wispr, go ahead" ("Wispr, go ahead, ABC-12" picks one of several), also when the
@@ -744,18 +744,31 @@ What the voice hears, and where the room's words go:
   log records. A number said after a word that is no project of Dispatch ("the last 30 days") is
   not read as a key. "In for" reads as INFRA only before a number of three or more digits, as
   Deepgram sometimes writes "infra 4592"; "in for thirty minutes" is no key.
-- When only an agent can answer, the Concierge's model asks the agent that works on the issue,
-  over Envoy: one it found with its holder tool, or a joined agent.
-  The message carries the asker's question, framed as a read-only question from someone the unit
-  cannot identify, with the recording session's id and time, not the transcript. A question sent to
-  an agent leaves the unit, and deleting the segment or the session cannot recall it: Envoy keeps
-  messages for 72 hours, and the agent keeps what it read. The agent reads the question with its
-  own model, so the question also reaches that model's vendor.
+- The Concierge's model reaches an agent over Envoy, from the unit's own Envoy session: any agent
+  session it names by its id, such as one its tools gave it (an issue's claim or role holders, a
+  session Envoy lists by its title or directory, or a joined agent), or the live holder of an Envoy
+  role, named alone or after its project's key (`ABC.research`). Which agent to ask is the model's
+  choice, and no code check judges where its target came from. A session Envoy calls gone, or does
+  not know, gets nothing, and Wispr says so. A message to a role is published with `keep: false`,
+  only after a read of the role finds a live holder, so no copy waits for a later holder; with none,
+  Wispr says so, and when the holder was last seen. The holder the publish reached is the one whose
+  reply counts. A session Envoy lists as not answering still gets its message, and Wispr says the
+  agent is not running now.
+  The message carries the model's request in at most 800 characters, quoting the room only where
+  needed, and 1,500 in all: that it is from a person in the meeting room through Wispr, that the
+  reply is read aloud, the recording session's id and time with its transcript's address, and a
+  last line saying it is information, and that the agent makes no write because of it until a
+  person confirms it in Dispatch. It holds no other meeting text. A message sent to an agent leaves
+  the unit, and deleting the segment or the session cannot recall it: Envoy keeps messages for 72
+  hours, and the agent keeps what it read. The agent reads the message with its own model, so the
+  message also reaches that model's vendor. Each message is a row of the `voice_tasks` ledger, a
+  question or a notice, with what it was sent to (`session:<id>` or `role:<name>`), which the
+  session's page shows.
 - The unit keeps each question to Wispr, its answer and how it ended, and deletes them with its session or with a segment its words were heard in.
   This question log (`voice_questions`) is the test bed of the Concierge's answers. Each row holds
   the turn as heard after the wake phrase, the wording of voice B's or voice C's vendor when it
   asked in other words, the voice, the issue taken, the answer Wispr was given to say, the outcome
-  (`answered`, `asked_back`, `side_talk`, `outage`, `asked_agent`, `stopped`,
+  (`answered`, `asked_back`, `side_talk`, `outage`, `asked_agent`, `told_agent`, `stopped`,
   `never_mind`, `failed` or `unconfirmed`; rows from before the model decided each turn may say
   `picked`), when its words were said, and the time to its first
   audio and to its end. A turn the model ended in silence is kept as `side_talk`, and a wake with

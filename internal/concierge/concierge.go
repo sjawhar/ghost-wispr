@@ -114,11 +114,15 @@ type Records interface {
 }
 
 // Agents is the unit's Envoy session as the tools use it; *envoy.Session is
-// one.
+// one. It reads a session, the session list and a role's holder, sends to a
+// session, and publishes to a role (R7).
 type Agents interface {
 	ID() string
 	Lookup(ctx context.Context, id string) (envoy.SessionInfo, error)
+	Sessions(ctx context.Context, title, dir string) ([]envoy.ListedSession, error)
+	Role(ctx context.Context, role string) (envoy.RoleHolder, error)
 	Send(ctx context.Context, request *envoy.SendRequest) (envoy.SendResult, error)
+	Publish(ctx context.Context, request *envoy.PublishRequest) (envoy.PublishResult, error)
 }
 
 // Store is the ledger, the sessions and their transcripts;
@@ -129,6 +133,7 @@ type Store interface {
 	PastMeetings(query string, limit int) ([]storage.PastMeeting, error)
 	CreateVoiceTask(task *storage.VoiceTask) error
 	RekeyVoiceTask(id, newID string) error
+	SetVoiceTaskHolder(id, holder string) error
 	DeleteVoiceTask(id string) error
 	VoiceTask(id string) (storage.VoiceTask, error)
 	VoiceTasks(sessionID string) ([]storage.VoiceTask, error)
@@ -205,11 +210,18 @@ type Concierge struct {
 	stopped  chan struct{}
 	stopOnce sync.Once
 
+	// persistMu is held by each try of a send's writes after it
+	// (persistOnce), and by every read that acts on a task's row id or
+	// holder, or hands them on, while those writes may change them: a never
+	// mind, a replace, a meeting's end, task_status and the model's state.
+	// It is taken before mu, never under it.
+	persistMu sync.Mutex
+
 	mu     sync.Mutex
 	agents Agents
-	// lastAsk is the newest question each exchange sent each agent, by
-	// exchange (exchangeKey) and agent session, so a second question
-	// replaces the first, and the same one again sends nothing (R7).
+	// lastAsk is the newest message of each kind each exchange sent each
+	// target, by exchange (exchangeKey) and kind and target, so a second
+	// question replaces the first, and the same one again sends nothing (R7).
 	lastAsk map[[2]string]sentAsk
 	// unsent is, by exchange and question (askBase), a send Envoy did not
 	// confirm: its idempotency key and its time, which its retry reuses, so
@@ -229,10 +241,17 @@ type Concierge struct {
 	// sentAs leads a sent question's Envoy event to its task's local id
 	// until the task takes the event as its id.
 	sentAs map[string]string
-	// inflight counts the questions on their way to each agent session.
+	// persisting holds, under a sent task's local id and its event, the
+	// writes its row still has to take after its send (persistence), until
+	// they land; persisted counts the persistences that ended, for Deliver.
+	persisting map[string]*persistence
+	persisted  uint64
+	// inflight counts the messages on their way to each agent session, and
+	// under roleSend those to a role, whose holder the publish names.
 	inflight map[string]int
-	// named is, per exchange, the agent sessions ask_agent may ask.
-	named map[string]*named
+	// judged is, per exchange, the agent sessions Dispatch judged and the
+	// state it read each in (judgedByDispatch).
+	judged map[string]*dispatchJudged
 	// queue holds announcements not yet handed to Answers; offering is the
 	// one being handed over now, which closing offerDrop withdraws, and
 	// offerDone closes once the pump is done with it. queued wakes the pump.
@@ -314,8 +333,9 @@ func New(cfg *Config) (*Concierge, error) {
 		againFor:       map[string]string{},
 		againKey:       map[string]string{},
 		sentAs:         map[string]string{},
+		persisting:     map[string]*persistence{},
 		inflight:       map[string]int{},
-		named:          map[string]*named{},
+		judged:         map[string]*dispatchJudged{},
 		queued:         make(chan struct{}, 1),
 		prefetches:     map[string]*prefetch{},
 		histories:      map[string]*history{},
@@ -463,7 +483,10 @@ func (c *Concierge) StopWithin(ctx context.Context) error {
 // the same after a restart, so a reply can still land.
 func (c *Concierge) VoiceOff() {
 	c.Stop()
+	c.persistMu.Lock()
 	cancelled, err := c.store.CancelAllWorkingVoiceTasks()
+	cancelled = c.addressed(cancelled)
+	c.persistMu.Unlock()
 	if err != nil {
 		c.logger.Warn("concierge could not cancel its questions as the voice went off", "error", err)
 		return
@@ -503,7 +526,8 @@ func (c *Concierge) SetAgents(agents Agents) {
 }
 
 // tellHoldersEnded tells the agent of each cancelled task not to answer
-// (tellHolderEnded), all at once, and waits for the sends. It forgets no
+// (tellHolderEnded), all at once, and waits for the sends. Each task names
+// its address (addressed): the holder its message reached. It forgets no
 // reply route: a late reply still lands in the ledger, for the page.
 func (c *Concierge) tellHoldersEnded(tasks []storage.VoiceTask, why string) {
 	var wg sync.WaitGroup
@@ -644,10 +668,11 @@ func (c *Concierge) withdrawLocked(sessionID string) chan struct{} {
 }
 
 // forgetLocked drops what the Concierge holds of meeting sessionID: the
-// agents it named and asked, what it read for it, and its unanswered tasks.
-// With deleted, also the leads from its questions' events and its requests
-// to reply again to their tasks; after an end they stay, so a late reply
-// still lands in the ledger. c.mu is held.
+// agents Dispatch judged and it asked, what it read for it, and its
+// unanswered tasks. With deleted, also the leads from its questions' events,
+// the writes their rows still had to take after their sends, and its
+// requests to reply again to their tasks; after an end they stay, so a late
+// reply still lands in the ledger. c.mu is held.
 func (c *Concierge) forgetLocked(sessionID string, deleted bool) {
 	prefix := sessionID + "|"
 	for key := range c.lastAsk {
@@ -660,9 +685,9 @@ func (c *Concierge) forgetLocked(sessionID string, deleted bool) {
 			delete(c.unsent, key)
 		}
 	}
-	for key := range c.named {
+	for key := range c.judged {
 		if strings.HasPrefix(key, prefix) {
-			delete(c.named, key)
+			delete(c.judged, key)
 		}
 	}
 	for key, p := range c.prefetches {
@@ -682,9 +707,9 @@ func (c *Concierge) forgetLocked(sessionID string, deleted bool) {
 		}
 	}
 	// What exchanges heard before any session existed read and were offered
-	// holds room words: it goes too. The agents named there are only
-	// session ids, which a running exchange may still need: they go with the
-	// gate, or after their hour.
+	// holds room words: it goes too. The agents Dispatch judged there are
+	// only session ids and states, which a running exchange may still need:
+	// they go with the gate, or after their hour.
 	c.forgetEarlyWordsLocked()
 	of := func(id string) bool { return c.sessionOf[id] == sessionID }
 	for agent, ids := range c.working {
@@ -719,6 +744,12 @@ func (c *Concierge) forgetLocked(sessionID string, deleted bool) {
 	for event := range c.sentAs {
 		if of(event) {
 			delete(c.sentAs, event)
+		}
+	}
+	for id, p := range c.persisting {
+		if p.sessionID == sessionID {
+			delete(c.persisting, id)
+			c.persisted++
 		}
 	}
 	for id, session := range c.sessionOf {
@@ -824,7 +855,10 @@ func (c *Concierge) readProjects(ctx context.Context) {
 // rewritten: the answers are kept for the session's page and not announced.
 // A late reply still lands in the ledger.
 func (c *Concierge) SessionEnded(sessionID string) error {
+	c.persistMu.Lock()
 	cancelled, err := c.store.CancelWorkingVoiceTasks(sessionID)
+	cancelled = c.addressed(cancelled)
+	c.persistMu.Unlock()
 	c.mu.Lock()
 	c.closeLocked(sessionID, false)
 	handed := c.withdrawLocked(sessionID)
@@ -846,15 +880,15 @@ func (c *Concierge) SessionEnded(sessionID string) error {
 
 // GateClosed drops what the Concierge holds of exchanges heard before their
 // recording session existed: their reads, the issues offered them, the
-// agents named in them. The Supervisor calls it when the unit stops
+// agents Dispatch judged in them. The Supervisor calls it when the unit stops
 // listening; a session's end and its delete drop the reads and offers too.
 func (c *Concierge) GateClosed() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.forgetEarlyWordsLocked()
-	for key := range c.named {
+	for key := range c.judged {
 		if strings.HasPrefix(key, "|") {
-			delete(c.named, key)
+			delete(c.judged, key)
 		}
 	}
 }
@@ -876,10 +910,10 @@ func (c *Concierge) forgetEarlyWordsLocked() {
 }
 
 // SessionDeleted drops what the Concierge holds of a deleted meeting: its
-// announcements, the agents it named and asked, what it read for it, and its
-// tasks. Once it returns, nothing of the meeting is handed to Answers, and a
-// read or a send still running for it adds nothing back. Its tasks went with
-// its rows, so a late reply finds nothing.
+// announcements, the agents Dispatch judged and it asked, what it read for
+// it, and its tasks. Once it returns, nothing of the meeting is handed to
+// Answers, and a read or a send still running for it adds nothing back. Its
+// tasks went with its rows, so a late reply finds nothing.
 func (c *Concierge) SessionDeleted(sessionID string) {
 	c.mu.Lock()
 	c.closeLocked(sessionID, true)

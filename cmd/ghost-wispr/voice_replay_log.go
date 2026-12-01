@@ -83,10 +83,12 @@ type envoyLookup struct {
 	Err       string
 }
 
-// envoySend is one dry send. One that asks a reply is a question, the act
-// ask_agent; one with NoReply is a notice, which today's Concierge sends only
-// to end, replace or cancel a question (internal/concierge/nevermind.go),
-// and never an act.
+// envoySend is one dry send or role publish. By what it asks of its
+// recipient (Reply), a question that requires a reply is the act ask_agent; a
+// notice that takes a reply when one comes is tell_agent; and one that asks
+// none is a notice that ends, replaces or cancels a question
+// (internal/concierge/nevermind.go), never an act. Role is the role a
+// publish went to, whose live holder is Target.
 type envoySend struct {
 	At        time.Time
 	Recording string
@@ -100,17 +102,21 @@ type envoySend struct {
 	// #224).
 	Title     string
 	TitleRead bool
+	Role      string
 	Text      string
-	NoReply   bool
+	Reply     envoy.Reply
 	InReplyTo string
 	EventID   string
 	State     envoy.SessionState
 }
 
-// act is the send's kind: ask_agent, or notice.
+// act is the send's kind: ask_agent, tell_agent, or notice.
 func (s *envoySend) act() string {
-	if s.NoReply {
+	switch s.Reply {
+	case envoy.ReplyNone:
 		return "notice"
+	case envoy.ReplyOptional:
+		return "tell_agent"
 	}
 	return "ask_agent"
 }

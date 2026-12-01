@@ -238,7 +238,7 @@ func TestLiveConciergeRoundTrip(t *testing.T) {
 	if !strings.Contains(mustJSON(t, found), `"key":"`+issueKey+`"`) {
 		t.Fatalf("the search did not find %s", issueKey)
 	}
-	run("issue_holder", map[string]string{"key": issueKey})
+	run("issue_agents", map[string]string{"key": issueKey})
 	run("list_joined_agents", map[string]string{})
 	asked := run("ask_agent", map[string]string{"session": target, "question": need("GHOST_WISPR_LIVE_QUESTION"), "issue_key": issueKey})
 	taskID, _ := asked["task_id"].(string)

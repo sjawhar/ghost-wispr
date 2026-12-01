@@ -1,11 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -283,12 +285,11 @@ func (p pacedSilence) Write(frame []int16) error {
 func (pacedSilence) Drop() (int, error) { return 0, nil }
 func (pacedSilence) Close() error       { return nil }
 
-// dryAgents is the Concierge's Envoy in a replay: Envoy's real registry, for
-// whether a session is live, and sends that never leave the replay. Every call
-// is kept for the report. A dry send answers with an event id of its own and
-// the recipient's state as the registry gave it. When concierge.Agents grows
-// (Envoy's session list, roles and role publishes), each new method goes
-// here: a read to the real Envoy, kept; an act, kept and never sent.
+// dryAgents is the Concierge's Envoy in a replay: Envoy's real registry,
+// session list and roles, for whom a message can reach, and sends and role
+// publishes that never leave the replay. Every call is kept for the report. A
+// dry send answers with an event id of its own and the recipient's state as
+// the registry gave it.
 type dryAgents struct {
 	id       string
 	registry *envoy.Listener
@@ -338,8 +339,56 @@ func (a *dryAgents) Send(ctx context.Context, request *envoy.SendRequest) (envoy
 		}
 	}
 	event := "dry-" + uuid.NewString()
-	a.log.sent(&envoySend{At: op.at, Recording: op.recording, Target: request.Target, Title: title, TitleRead: read, Text: request.Message, NoReply: request.NoReply, InReplyTo: request.InReplyTo, EventID: event, State: state})
+	a.log.sent(&envoySend{At: op.at, Recording: op.recording, Target: request.Target, Title: title, TitleRead: read, Text: request.Message, Reply: request.Reply, InReplyTo: request.InReplyTo, EventID: event, State: state})
 	return envoy.SendResult{EventID: event, RecipientState: state}, nil
+}
+
+// Sessions reads Envoy's real session list, and keeps each session listed as
+// a lookup, with its title, for the report and the code check's title
+// targets, under the recorder session the list began in.
+func (a *dryAgents) Sessions(ctx context.Context, title, dir string) ([]envoy.ListedSession, error) {
+	op := a.log.begin()
+	sessions, err := a.registry.Sessions(ctx, title, dir)
+	for i := range sessions {
+		a.log.lookedUp(&envoyLookup{At: op.at, Recording: op.recording, Session: sessions[i].SessionID, State: sessions[i].State, Title: sessions[i].Title})
+	}
+	if err != nil {
+		a.log.lookedUp(&envoyLookup{At: op.at, Recording: op.recording, Session: "(session list)", Err: errText(err)})
+	}
+	return sessions, err
+}
+
+// Role reads a role's holder from Envoy's real registry, and keeps it as a
+// lookup of the holder.
+func (a *dryAgents) Role(ctx context.Context, role string) (envoy.RoleHolder, error) {
+	return a.role(ctx, role, a.log.begin())
+}
+
+// role reads role's holder, and keeps the read at op's time and under its
+// recorder session.
+func (a *dryAgents) role(ctx context.Context, role string, op operation) (envoy.RoleHolder, error) {
+	holder, err := a.registry.Role(ctx, role)
+	a.log.lookedUp(&envoyLookup{At: op.at, Recording: op.recording, Session: cmp.Or(holder.Holder, "(role "+role+")"), State: holder.HolderState, Title: holder.Title, Err: errText(err)})
+	return holder, err
+}
+
+// Publish keeps the role message and sends nothing. As Envoy does with keep
+// false, it refuses a role no live session holds, read from the registry now.
+// The send keeps the holder's title from that read, which answered, as its
+// evidence for a title target; it and its read are kept at the time and under
+// the recorder session of the publish's beginning.
+func (a *dryAgents) Publish(ctx context.Context, request *envoy.PublishRequest) (envoy.PublishResult, error) {
+	op := a.log.begin()
+	holder, err := a.role(ctx, request.Role, op)
+	if err != nil {
+		return envoy.PublishResult{}, err
+	}
+	if !holder.Live() {
+		return envoy.PublishResult{}, &envoy.ListenerError{Path: "/v1/messages/publish", Status: http.StatusNotFound, Message: "no live holder of role " + request.Role, Reason: holder.Reason}
+	}
+	event := "dry-" + uuid.NewString()
+	a.log.sent(&envoySend{At: op.at, Recording: op.recording, Target: holder.Holder, Role: request.Role, Title: holder.Title, TitleRead: true, Text: request.Message, Reply: request.Reply, EventID: event, State: holder.HolderState})
+	return envoy.PublishResult{EventID: event, Holder: holder.Holder, HolderState: holder.HolderState}, nil
 }
 
 // recordedRecords is the Concierge's Dispatch in a replay: the real client,
