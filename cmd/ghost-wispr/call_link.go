@@ -268,8 +268,12 @@ func (l *piLink) Serve(ctx context.Context, conn *websocket.Conn, bridge server.
 		readErr = l.read(ctx, lc, controls)
 	}()
 
+	// The bridge's hello is due linkSilence after the Pi's is queued, counted
+	// from before the Pi's goes out: a bridge, or a clock, that answers at
+	// once never finds the deadline not yet set (INFRA-7110).
+	helloBy := l.clock.Now().Add(linkSilence)
 	_ = q.Send(&call.Control{Type: call.TypeHello, Hello: l.hello()})
-	code, text, why := l.run(ctx, lc, q, controls, readDone, writeFailed)
+	code, text, why := l.run(ctx, lc, q, controls, readDone, writeFailed, helloBy)
 
 	l.mu.Lock()
 	if l.queue == q {
@@ -291,10 +295,9 @@ func (l *piLink) Serve(ctx context.Context, conn *websocket.Conn, bridge server.
 	l.state.lost(why)
 }
 
-// run takes the bridge's hello, then keeps the link until it ends, and gives
-// the close to send and why the link ended.
-func (l *piLink) run(ctx context.Context, lc *linkConn, q *call.SendQueue, controls <-chan heardControl, readDone, writeFailed <-chan struct{}) (code int, text, why string) {
-	helloBy := l.clock.Now().Add(linkSilence)
+// run takes the bridge's hello, due by helloBy, then keeps the link until it
+// ends, and gives the close to send and why the link ended.
+func (l *piLink) run(ctx context.Context, lc *linkConn, q *call.SendQueue, controls <-chan heardControl, readDone, writeFailed <-chan struct{}, helloBy time.Time) (code int, text, why string) {
 	var hello heardControl
 	for hello.c.Hello == nil {
 		select {
