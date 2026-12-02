@@ -287,7 +287,7 @@ func (r *measurementResults) Message(message *api.MessageResponse) error {
 
 func (r *measurementResults) Error(*api.ErrorResponse) error {
 	r.mu.Lock()
-	r.err = fmt.Errorf("Deepgram reported a stream error")
+	r.err = fmt.Errorf("deepgram reported a stream error")
 	r.mu.Unlock()
 	return nil
 }
@@ -396,7 +396,7 @@ func streamMeasurementPart(ctx context.Context, audio []byte, key string, cfg *c
 	if err, closed := results.streamState(); err != nil {
 		return err
 	} else if !closed {
-		return fmt.Errorf("Deepgram stream closed without completion")
+		return fmt.Errorf("deepgram stream closed without completion")
 	}
 	if err := checkSafeUnit(ctx, statusURL); err != nil {
 		return err
