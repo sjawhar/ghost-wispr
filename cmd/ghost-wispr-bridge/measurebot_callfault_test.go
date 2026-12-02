@@ -577,16 +577,30 @@ func measureRun(t *testing.T, do func(ctx context.Context)) {
 	})
 }
 
-// measureSpy is an output that closes entered when its first send begins.
+// measureSpy is an output that keeps each send's deadline and closes
+// entered when its first send begins.
 type measureSpy struct {
 	botOutput
 	once    sync.Once
 	entered chan struct{}
+
+	mu sync.Mutex
+	by []time.Time
 }
 
 func (s *measureSpy) SendBotOutput(pcm []int16, by time.Time) error {
+	s.mu.Lock()
+	s.by = append(s.by, by)
+	s.mu.Unlock()
 	s.once.Do(func() { close(s.entered) })
 	return s.botOutput.SendBotOutput(pcm, by)
+}
+
+// deadlines gives the deadline of each send so far.
+func (s *measureSpy) deadlines() []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.by)
 }
 
 // measurePipeListener gives an http.Server one connection, then nothing
@@ -678,9 +692,16 @@ func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
 		api.bots = append(api.bots, &bot{ID: id, State: "joined_not_recording", Events: []botEvent{{Type: "joined_meeting", At: t0.Add(4 * time.Second)}}})
 		return api
 	}
+	// leaveAt holds that the bot is asked to leave at the end time, and
+	// soon in real time: a step that waits past the end time on its own
+	// call timeout, seconds later, is not bounded by the end time.
 	leaveAt := func(t *testing.T, api *fakeAttendee, end time.Time) {
 		t.Helper()
+		began := time.Now()
 		clockWaitFor(t, func() bool { return len(api.callsOf("Leave")) > 0 }, "the leave at the end time, with the clock held there")
+		if took := time.Since(began); took > time.Second {
+			t.Fatalf("the leave came %v of real time after the clock reached the end time: a step of the call is not bounded by the end time", took)
+		}
 		if left := api.callsOf("Leave"); len(left) != 1 || left[0].ID != id || !left[0].At.Equal(end) {
 			t.Fatalf("leaves %+v, want one of %s at the end time %v", left, id, end)
 		}
@@ -768,10 +789,11 @@ func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
 			t.Fatal("no write began at the join read's return")
 		}
 		clk.Advance(end.Sub(clk.Now()))
-		began := time.Now()
 		leaveAt(t, api, end)
-		if took := time.Since(began); took > time.Second {
-			t.Fatalf("the leave came %v after the clock reached the end time: the write to the bot that reads nothing held it", took)
+		// The end time falls in the first slot, so that slot's write is
+		// bounded by the end time, not by the slot's end 50 ms later.
+		if by := spy.deadlines(); len(by) == 0 || !by[0].Equal(end) {
+			t.Fatalf("the writes' deadlines are %v, want the first at the end time %v", by, end)
 		}
 	})
 }
