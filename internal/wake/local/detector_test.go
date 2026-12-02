@@ -111,8 +111,8 @@ func TestStageTwoAcceptsOnlyStart(t *testing.T) {
 
 // TestStageTwoChecksTheDetectorsMark fails if stage 2 checks "STAR" in a
 // detector built for another keyword, as the false-wake measurement's control
-// is (cmd/measure-wake -control-keyword): its hits must count when stage 2's
-// text holds that keyword, and only then.
+// is (ghost-wispr measure wake -control-keyword): its hits must count when
+// stage 2's text holds that keyword, and only then.
 func TestStageTwoChecksTheDetectorsMark(t *testing.T) {
 	for _, tc := range []struct {
 		mark, text string

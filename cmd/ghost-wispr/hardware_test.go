@@ -59,6 +59,12 @@ func TestLightOffSubcommandSendsOff(t *testing.T) {
 	}
 }
 
+func TestCommandsUsageNamesMeasureWake(t *testing.T) {
+	if !strings.Contains(commandsUsage, "\n  measure wake ") {
+		t.Fatalf("commandsUsage does not name measure wake:\n%s", commandsUsage)
+	}
+}
+
 func TestLightOffSubcommandWithoutDeviceSucceeds(t *testing.T) {
 	original := openBlink1Command
 	openBlink1Command = func(string, string) (indicator.Light, error) { return nil, indicator.ErrNoBlink1 }

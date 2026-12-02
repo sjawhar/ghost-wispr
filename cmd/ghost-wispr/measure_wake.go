@@ -1,63 +1,27 @@
-// Command measure-wake measures the paused listener's spotter on stored
-// audio, never on a room: its false starts per hour of speech that holds no
-// start phrase, its hits on recordings of the phrase, and its CPU per second
-// of audio (INFRA-4592, checks c-listener-accuracy and c-listener-cpu). It
-// needs a build with the spotter: go run -tags kws ./cmd/measure-wake.
-//
-//	measure-wake -mode listener -audio DIR [-phrases DIR] [-splice DIR]
-//
-// -audio is a tree of 16 kHz mono 16-bit WAV files of speech with no start
-// phrase, such as LibriSpeech or synthetic speech. The files of each
-// directory are streamed in order as one continuous stream, in 100 ms
-// buffers, as the microphone delivers them; each directory starts a new
-// stream. Every phrase the listener accepts in it is a false start.
-//
-// -splice is a directory of start-phrase clips, spliced into the -audio
-// streams once every -splice-every of audio: the first control, which shows
-// the listener can hear the phrase in that speech, so that 0 false starts is
-// not a deaf listener's. A wake within 2 s of a spliced clip's end counts as a
-// spliced hit, not a false start, and the spliced audio is not counted in the
-// hours. With no -splice, the clips of -phrases are spliced in.
-//
-// The second control runs the same pipeline and counter on the same speech,
-// unspliced, with a keyword the speech says often, -control-keyword ("AND
-// THEN"), in place of the start phrase (check c-listener-accuracy). It must
-// count at least -control-min hits: else the counter is not shown to see
-// spontaneous hits in that speech, and 0 false starts proves nothing.
-//
-// -phrases is a directory whose subdirectories are cells (a person at a
-// distance), each holding WAV files of one start phrase each; each clip is
-// played between seconds of silence, and is a hit if the listener accepts it.
-//
-// The run prints key=value lines, then a verdict: FAIL when it read at least
-// -min-hours with at least -limit false starts per hour, or with -phrases
-// heard fewer than -min-hit-rate of them; PASS when it read at least
-// -min-hours with fewer than -limit false starts per hour, both controls
-// fired, and with -phrases every cell holds at least -min-cell clips and it
-// heard at least -min-hit-rate of them; UNKNOWN otherwise: too little audio,
-// a small cell, or a control that did not fire.
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/wake/local"
 )
 
-func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, newDetector))
-}
+const defaultStatusURL = "http://localhost:8080/api/status"
+
+var measurementStatusEvery = 30 * time.Second
 
 type options struct {
 	mode           string
@@ -71,6 +35,8 @@ type options struct {
 	stage2         bool
 	controlKeyword string
 	controlMin     int
+	statusURL      string
+	status         *measurementStatus
 	// keyword, when set, is what the detector listens for in place of the
 	// start phrase, with stage 2 checking it: the control's (keywordLine).
 	keyword    string
@@ -85,9 +51,43 @@ type options struct {
 	detector func(*options) (*local.Detector, error)
 }
 
-func run(args []string, stdout, stderr io.Writer, detector func(*options) (*local.Detector, error)) int {
+// runMeasureWake measures the paused listener's spotter on stored audio,
+// never on a room: its false starts per hour of speech that holds no start
+// phrase, its hits on recordings of the phrase, and its CPU per second of
+// audio. The release binary includes the spotter when it is built with the
+// kws tag.
+//
+//	ghost-wispr measure wake -mode listener -audio DIR [-phrases DIR] [-splice DIR]
+//
+// -audio is a tree of 16 kHz mono 16-bit WAV files of speech with no start
+// phrase. The files of each directory are streamed in order as one continuous
+// stream, in 100 ms buffers; each directory starts a new stream. Every phrase
+// the listener accepts in it is a false start.
+//
+// -splice is a directory of start-phrase clips, spliced into the -audio
+// streams once every -splice-every of audio: the first control, which shows
+// the listener can hear the phrase in that speech. A wake within 2 s of a
+// spliced clip's end counts as a spliced hit, not a false start, and the
+// spliced audio is not counted in the hours. With no -splice, the clips of
+// -phrases are spliced in.
+//
+// The second control runs the same pipeline and counter on the same speech,
+// unspliced, with a keyword the speech says often, -control-keyword ("AND
+// THEN"), in place of the start phrase. It must count at least
+// -control-min hits.
+//
+// -phrases is a directory whose subdirectories are cells, each holding WAV
+// files of one start phrase each; each clip is played between seconds of
+// silence and is a hit if the listener accepts it.
+//
+// Before it reads audio and every 30 seconds during processing, the command
+// requires -status-url (http://localhost:8080/api/status by default) to
+// report a paused recorder with no active session. It prints UNKNOWN when that
+// status is unavailable or unsafe, audio is too short, a cell is too small,
+// or a control does not fire.
+func runMeasureWake(args []string, stdout, stderr io.Writer, detector func(*options) (*local.Detector, error)) int {
 	o := options{detector: detector}
-	flags := flag.NewFlagSet("measure-wake", flag.ContinueOnError)
+	flags := flag.NewFlagSet("measure wake", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.StringVar(&o.mode, "mode", "listener", "what to measure: listener")
 	flags.StringVar(&o.audio, "audio", "", "tree of WAV speech with no start phrase")
@@ -106,24 +106,34 @@ func run(args []string, stdout, stderr io.Writer, detector func(*options) (*loca
 	flags.Float64Var(&o.minHitRate, "min-hit-rate", 0.9, "the share of -phrases the verdict needs")
 	flags.IntVar(&o.minCell, "min-cell", 10, "the fewest clips a cell of -phrases may hold")
 	flags.BoolVar(&o.each, "each", false, "with -phrases, print each clip: whether stage 1 fired and whether the listener heard it")
+	flags.StringVar(&o.statusURL, "status-url", defaultStatusURL, "the local /api/status endpoint; it must say paused with no active recorder session")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
 	if o.mode != "listener" {
-		_, _ = fmt.Fprintf(stderr, "measure-wake: -mode %q: only listener is measured here\n", o.mode)
+		_, _ = fmt.Fprintf(stderr, "measure wake: -mode %q: only listener is measured here\n", o.mode)
 		return 2
 	}
 	if o.audio == "" && o.phrases == "" {
-		_, _ = fmt.Fprintln(stderr, "measure-wake: give -audio, -phrases or both")
+		_, _ = fmt.Fprintln(stderr, "measure wake: give -audio, -phrases or both")
 		return 2
 	}
 	if o.parallel < 1 {
-		_, _ = fmt.Fprintf(stderr, "measure-wake: -parallel %d: at least 1\n", o.parallel)
+		_, _ = fmt.Fprintf(stderr, "measure wake: -parallel %d: at least 1\n", o.parallel)
 		return 2
 	}
+	if err := checkSafeUnit(context.Background(), o.statusURL); err != nil {
+		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
+		return 1
+	}
+	o.status = newMeasurementStatus(o.statusURL)
 	verdict, err := measure(&o, stdout)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "measure-wake: %v\n", err)
+		if o.status.Failed(err) {
+			_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "measure wake: %v\n", err)
+		}
 		return 1
 	}
 	_, _ = fmt.Fprintln(stdout, verdict)
@@ -131,6 +141,98 @@ func run(args []string, stdout, stderr io.Writer, detector func(*options) (*loca
 		return 1
 	}
 	return 0
+}
+
+// checkSafeUnit refuses a measurement while the recorder can hold a meeting.
+// It runs before the command reads audio or opens a detector, so no measurement
+// can compete with the room or send its audio to a vendor.
+func checkSafeUnit(ctx context.Context, url string) error {
+	if url == "" {
+		url = defaultStatusURL
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return fmt.Errorf("status request: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("read status: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("status: HTTP %d", resp.StatusCode)
+	}
+	var status struct {
+		Paused          *bool   `json:"paused"`
+		Capturing       *bool   `json:"capturing"`
+		ActiveSessionID *string `json:"active_session_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&status); err != nil {
+		return fmt.Errorf("decode status: %w", err)
+	}
+	if status.Paused == nil || status.Capturing == nil || status.ActiveSessionID == nil {
+		return fmt.Errorf("decode status: required recorder state is absent")
+	}
+	if !*status.Paused || *status.Capturing || *status.ActiveSessionID != "" {
+		return fmt.Errorf("refusing to run while recording (paused=%t, capturing=%t, active_session_id_empty=%t)", *status.Paused, *status.Capturing, *status.ActiveSessionID == "")
+	}
+	return nil
+}
+
+// measurementStatus polls the recorder at most every 30 seconds during a
+// measurement. runMeasureWake reads it before creating this status; once a
+// later read fails or recording starts, every worker stops on the same error.
+type measurementStatus struct {
+	url     string
+	mu      sync.Mutex
+	next    time.Time
+	failure error
+}
+
+func newMeasurementStatus(url string) *measurementStatus {
+	return &measurementStatus{url: url, next: time.Now().Add(measurementStatusEvery)}
+}
+
+func (s *measurementStatus) Check(force bool) error {
+	if s == nil {
+		return nil
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if s.failure != nil {
+		err := s.failure
+		s.mu.Unlock()
+		return err
+	}
+	if !force && now.Before(s.next) {
+		s.mu.Unlock()
+		return nil
+	}
+	s.next = now.Add(measurementStatusEvery)
+	s.mu.Unlock()
+
+	err := checkSafeUnit(context.Background(), s.url)
+	if err == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.failure == nil {
+		s.failure = err
+	}
+	err = s.failure
+	s.mu.Unlock()
+	return err
+}
+
+func (s *measurementStatus) Failed(err error) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failure == err
 }
 
 func newDetector(o *options) (*local.Detector, error) {
@@ -189,6 +291,9 @@ func measure(o *options, out io.Writer) (string, error) {
 		}
 		verdicts = append(verdicts, v)
 	}
+	if err := o.status.Check(true); err != nil {
+		return "UNKNOWN", err
+	}
 	switch {
 	case slices.Contains(verdicts, "FAIL"):
 		return "FAIL", nil
@@ -229,25 +334,25 @@ func streams(root string) ([][]string, error) {
 	return out, nil
 }
 
-// feed gives pcm to d in 100 ms buffers, and calls heard with the sample
-// offset, within pcm, of each buffer that ended an accepted phrase.
-func feed(d *local.Detector, pcm []int16, heard func(at int)) {
+// feedChecked gives pcm to d in 100 ms buffers, calls heard with the sample
+// offset of each accepted phrase, and returns the audio it processed before a
+// status check stopped it.
+func feedChecked(d *local.Detector, pcm []int16, heard func(at int), check func() error) (int, error) {
 	const buffer = local.SampleRate / 10
+	processed := 0
 	for at := 0; at < len(pcm); at += buffer {
+		if check != nil {
+			if err := check(); err != nil {
+				return processed, err
+			}
+		}
 		end := min(at+buffer, len(pcm))
 		if d.Write(pcm[at:end]) {
 			heard(end)
 		}
+		processed = end
 	}
-}
-
-// cpuTime is the process's user and system CPU time.
-func cpuTime() time.Duration {
-	var usage syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
-		return 0
-	}
-	return time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
+	return processed, nil
 }
 
 // speechCounts are what one detector counted on its share of -audio.
@@ -271,14 +376,18 @@ func (c *speechCounts) add(o speechCounts) {
 // speech, straight after the speech, as a person says it after others talk.
 // Each stream ends with 2 s of silence, not counted in the hours, in which a
 // phrase at its very end is heard, as it would be in a stream that goes on.
-func countStreams(d *local.Detector, all [][]string, worker, workers int, spliced [][]int16, spliceEvery int) (speechCounts, error) {
+func countStreams(d *local.Detector, all [][]string, worker, workers int, spliced [][]int16, spliceEvery int, status *measurementStatus) (speechCounts, error) {
 	var c speechCounts
 	sinceSplice := 0
 	silence := make([]int16, 2*local.SampleRate)
-	speech := func(pcm []int16) {
+	speech := func(pcm []int16, count bool) error {
 		before := d.StageOneHits()
-		feed(d, pcm, func(int) { c.falseStarts++ })
+		processed, err := feedChecked(d, pcm, func(int) { c.falseStarts++ }, func() error { return status.Check(false) })
+		if count {
+			c.samples += processed
+		}
 		c.stageOneInSpeech += d.StageOneHits() - before
+		return err
 	}
 	for i := worker; i < len(all); i += workers {
 		d.Reset()
@@ -288,8 +397,9 @@ func countStreams(d *local.Detector, all [][]string, worker, workers int, splice
 				return c, err
 			}
 			c.files++
-			c.samples += len(pcm)
-			speech(pcm)
+			if err := speech(pcm, true); err != nil {
+				return c, err
+			}
 			sinceSplice += len(pcm)
 			if len(spliced) > 0 && sinceSplice >= spliceEvery {
 				sinceSplice = 0
@@ -298,13 +408,17 @@ func countStreams(d *local.Detector, all [][]string, worker, workers int, splice
 				// The clip, then 2 s of silence, inside which its wake must
 				// come: neither is counted in the hours.
 				heard := false
-				feed(d, slices.Concat(clip, silence), func(int) { heard = true })
+				if _, err := feedChecked(d, slices.Concat(clip, silence), func(int) { heard = true }, func() error { return status.Check(false) }); err != nil {
+					return c, err
+				}
 				if heard {
 					c.splicedHeard++
 				}
 			}
 		}
-		speech(silence)
+		if err := speech(silence, false); err != nil {
+			return c, err
+		}
 	}
 	return c, nil
 }
@@ -335,7 +449,7 @@ func countAll(o *options, all [][]string, spliced [][]int16, spliceEvery int) (s
 	)
 	for worker, d := range detectors {
 		wg.Go(func() {
-			c, err := countStreams(d, all, worker, o.parallel, spliced, spliceEvery)
+			c, err := countStreams(d, all, worker, o.parallel, spliced, spliceEvery, o.status)
 			mu.Lock()
 			defer mu.Unlock()
 			total.add(c)
@@ -387,20 +501,9 @@ func measureFalseStarts(o *options, out io.Writer) (string, error) {
 		return "", err
 	}
 	spliceEvery := int(o.spliceEvery.Seconds() * local.SampleRate)
-	started := cpuTime()
+	started := processCPU()
 	total, err := countAll(o, all, spliced, spliceEvery)
-	if err != nil {
-		return "", err
-	}
-	used := cpuTime() - started
-	// The control runs after the listener, so the CPU above is the listener's.
-	// It is the same pipeline, listening for the common keyword instead.
-	control := *o
-	control.keyword, control.decoys = strings.Join(strings.Fields(strings.ToUpper(o.controlKeyword)), " "), ""
-	controlCounts, err := countAll(&control, all, nil, 0)
-	if err != nil {
-		return "", err
-	}
+	used := processCPU() - started
 
 	hours := float64(total.samples) / local.SampleRate / 3600
 	perHour, stageOnePerHour := 0.0, 0.0
@@ -414,14 +517,29 @@ func measureFalseStarts(o *options, out io.Writer) (string, error) {
 	}
 	_, _ = fmt.Fprintf(out, "audio_files=%d audio_hours=%.3f false_starts=%d false_starts_per_hour=%.3f\n",
 		total.files, hours, total.falseStarts, perHour)
+	_, _ = fmt.Fprintf(out, "audio_samples=%d audio_seconds=%.3f\n", total.samples, float64(total.samples)/local.SampleRate)
 	_, _ = fmt.Fprintf(out, "stage1_hits_in_speech=%d stage1_hits_per_hour=%.3f\n", total.stageOneInSpeech, stageOnePerHour)
 	_, _ = fmt.Fprintf(out, "cpu_seconds_per_audio_second=%.4f\n", cpuShare)
 	_, _ = fmt.Fprintf(out, "spliced_clips=%d spliced_heard=%d\n", total.splicedClips, total.splicedHeard)
-	controlPerHour := 0.0
-	if hours > 0 {
-		controlPerHour = float64(controlCounts.falseStarts) / hours
+	if err != nil {
+		return "", err
 	}
-	_, _ = fmt.Fprintf(out, "control_keyword=%q control_hits=%d control_hits_per_hour=%.3f\n", control.keyword, controlCounts.falseStarts, controlPerHour)
+
+	// The control runs after the listener, so the CPU above is the listener's.
+	// It is the same pipeline, listening for the common keyword instead.
+	control := *o
+	control.keyword, control.decoys = strings.Join(strings.Fields(strings.ToUpper(o.controlKeyword)), " "), ""
+	controlCounts, err := countAll(&control, all, nil, 0)
+	controlHours := float64(controlCounts.samples) / local.SampleRate / 3600
+	controlPerHour := 0.0
+	if controlHours > 0 {
+		controlPerHour = float64(controlCounts.falseStarts) / controlHours
+	}
+	_, _ = fmt.Fprintf(out, "control_keyword=%q control_hits=%d control_audio_samples=%d control_hits_per_hour=%.3f\n",
+		control.keyword, controlCounts.falseStarts, controlCounts.samples, controlPerHour)
+	if err != nil {
+		return "", err
+	}
 	switch {
 	case total.files == 0:
 		_, _ = fmt.Fprintf(out, "UNKNOWN: no WAV file read under %s\n", o.audio)
@@ -470,19 +588,27 @@ func measurePhrases(o *options, out io.Writer) (string, error) {
 		sort.Strings(clips)
 		cells++
 		cellHits := 0
-		for _, clip := range clips {
+		for i, clip := range clips {
+			if err := o.status.Check(false); err != nil {
+				_, _ = fmt.Fprintf(out, "cell=%s clips=%d heard=%d\n", entry.Name(), i, cellHits)
+				return "", err
+			}
 			pcm, err := local.ReadWAV(clip)
 			if err != nil {
 				return "", err
 			}
 			d.Reset()
 			heard, before := false, d.StageOneHits()
-			feed(d, slices.Concat(silence, pcm, silence), func(int) { heard = true })
+			_, feedErr := feedChecked(d, slices.Concat(silence, pcm, silence), func(int) { heard = true }, func() error { return o.status.Check(false) })
 			if heard {
 				cellHits++
 			}
 			if o.each {
 				_, _ = fmt.Fprintf(out, "clip=%s/%s stage1=%d heard=%t\n", entry.Name(), filepath.Base(clip), d.StageOneHits()-before, heard)
+			}
+			if feedErr != nil {
+				_, _ = fmt.Fprintf(out, "cell=%s clips=%d heard=%d\n", entry.Name(), i+1, cellHits)
+				return "", feedErr
 			}
 		}
 		total += len(clips)
