@@ -30,6 +30,7 @@ const (
 	handshakeTimeout = 15 * time.Second
 	writeTimeout     = 5 * time.Second
 	closeWait        = 400 * time.Millisecond
+	heldSpeechGap    = 100 * time.Millisecond
 )
 
 var (
@@ -169,6 +170,7 @@ type session struct {
 	nextSpeech   uint64
 	current      *speech
 	heldSpeech   uint64
+	heldAudioAt  time.Time
 	pendingSaid  []string
 	heardText    strings.Builder
 	heardAt      time.Time
@@ -441,7 +443,7 @@ func (s *session) responseTerminal(delegationID string, failed bool, code string
 		}
 	}
 	if !failed && len(response.calls) == 0 && response.speechID == 0 && s.current != nil {
-		if owner := s.speechOwnerLocked(s.current.id); owner == nil || owner == response {
+		if owner := s.speechOwnerLocked(s.current.id); owner == nil || owner == response || owner.delegationID == delegationID {
 			response.speechID = s.current.id
 		}
 	}
@@ -609,11 +611,7 @@ func (s *session) said(text string) {
 	active := s.current
 	if active == nil {
 		if s.holdAudio || s.heldSpeech != 0 {
-			if s.heldSpeech == 0 {
-				s.nextSpeech++
-				s.heldSpeech = s.nextSpeech
-			}
-			id := s.heldSpeech
+			id := s.heldSpeechLocked(now)
 			s.appendHeldLocked(text, now)
 			s.mu.Unlock()
 			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: now})
@@ -637,6 +635,19 @@ func (s *session) said(text string) {
 	s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: now})
 }
 
+// A held input has no Output callback. Use the same 100ms audio gap to
+// separate its speeches, without treating backend completion as a boundary.
+func (s *session) heldSpeechLocked(now time.Time) uint64 {
+	if s.heldSpeech != 0 && (s.heldAudioAt.IsZero() || now.Sub(s.heldAudioAt) < heldSpeechGap) {
+		return s.heldSpeech
+	}
+	s.flushHeldLocked()
+	s.nextSpeech++
+	s.heldSpeech = s.nextSpeech
+	s.heldAudioAt = time.Time{}
+	return s.heldSpeech
+}
+
 func (s *session) outputAudio(delta string) {
 	pcm, err := base64.StdEncoding.DecodeString(delta)
 	if err != nil || len(pcm) == 0 || len(pcm)%2 != 0 {
@@ -648,11 +659,10 @@ func (s *session) outputAudio(delta string) {
 		return
 	}
 	if s.holdAudio {
-		if s.heldSpeech == 0 {
-			s.nextSpeech++
-			s.heldSpeech = s.nextSpeech
-		}
-		s.observeSpeechLocked(s.heldSpeech, true)
+		now := time.Now()
+		id := s.heldSpeechLocked(now)
+		s.heldAudioAt = now
+		s.observeSpeechLocked(id, true)
 		s.mu.Unlock()
 		return
 	}
@@ -668,6 +678,7 @@ func (s *session) outputAudio(delta string) {
 		}
 		s.pendingSaid = nil
 		s.heldSpeech = 0
+		s.heldAudioAt = time.Time{}
 		s.current = active
 		go s.play(active)
 	}
@@ -883,6 +894,7 @@ func (s *session) HoldAudio(hold bool) {
 		if active != nil {
 			id = active.id
 			s.heldSpeech = id
+			s.heldAudioAt = time.Now()
 			active.mu.Lock()
 			texts = append(texts, active.texts...)
 			active.texts = nil
@@ -899,6 +911,7 @@ func (s *session) HoldAudio(hold bool) {
 	} else {
 		s.flushHeldLocked()
 		s.heldSpeech = 0
+		s.heldAudioAt = time.Time{}
 	}
 	s.mu.Unlock()
 	for _, text := range texts {
