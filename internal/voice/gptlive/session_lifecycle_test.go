@@ -165,3 +165,60 @@ func TestReopenedSessionRejectsAnEarlierSpeechCallback(t *testing.T) {
 		t.Fatalf("own speech = %d, want %d", event.Speech, nextID)
 	}
 }
+
+func TestClosedStateIgnoresAlreadyDispatchedServerEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*session)
+	}{
+		{"delegation", func(s *session) {
+			event := &serverEvent{}
+			event.Delegation.ID, event.Delegation.Target, event.Delegation.ResponseID = "late", "responses", "response"
+			s.delegationCreated(event)
+		}},
+		{"response created", func(s *session) { s.responseCreated("late", "response") }},
+		{"function call", func(s *session) { s.functionCall("late", &responseItem{CallID: "call", Name: "read"}) }},
+		{"response completed", func(s *session) { s.responseTerminal("late", false, "") }},
+		{"response failed", func(s *session) { s.responseTerminal("late", true, "failure") }},
+		{"invalid envelope", func(s *session) { s.responseEvent(&serverEvent{Event: []byte("{")}) }},
+		{"heard", func(s *session) { s.heard("late room text") }},
+		{"said", func(s *session) { s.said("late answer") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+				return nil, 0, errors.New("no audio expected after closure")
+			}})
+			t.Cleanup(func() { _ = output.Close() })
+			s, _ := openLifecycleSession(t, output, nil)
+			// Reproduce the teardown state after it cleared the maps but before
+			// cancellation reaches a handler that already passed handle's check.
+			s.mu.Lock()
+			s.closed = true
+			clear(s.delegations)
+			clear(s.responses)
+			clear(s.calls)
+			s.mu.Unlock()
+			t.Cleanup(func() {
+				s.mu.Lock()
+				s.closed = false
+				s.mu.Unlock()
+			})
+			tc.run(s)
+			s.mu.Lock()
+			changed := len(s.delegations) != 0 || len(s.responses) != 0 || len(s.calls) != 0 || s.heardText.Len() != 0 || s.heldText.Len() != 0 || len(s.pendingSaid) != 0
+			s.mu.Unlock()
+			if changed {
+				t.Error("post-close event changed conversation state")
+			}
+			s.emit(&voice.TalkEvent{Kind: voice.Heard, Text: "event barrier"})
+			select {
+			case event := <-s.Events():
+				if event.Kind != voice.Heard || event.Text != "event barrier" {
+					t.Fatalf("post-close event was not ignored: %+v", event)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("event barrier was not delivered")
+			}
+		})
+	}
+}

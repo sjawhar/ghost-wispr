@@ -314,11 +314,15 @@ func (s *session) handle(event *serverEvent) {
 	case evOutputAudioDelta:
 		s.outputAudio(event.Delta)
 	case evError:
+		code := event.Error.Code
+		if code == "" {
+			code = "backend_error"
+		}
 		select {
 		case <-s.started:
-			s.backendError(event.Error.Code)
+			s.backendError(code)
 		default:
-			s.finish(fmt.Errorf("gptlive: backend %s", event.Error.Code))
+			s.finish(fmt.Errorf("gptlive: backend %s", code))
 		}
 	}
 }
@@ -328,6 +332,11 @@ func (s *session) delegationCreated(event *serverEvent) {
 		return
 	}
 	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.lastSpeech = nil
 	if _, found := s.delegations[event.Delegation.ID]; !found {
 		s.delegations[event.Delegation.ID] = &delegationState{handedAt: time.Now()}
 	}
@@ -375,6 +384,11 @@ func (s *session) responseCreated(delegationID, responseID string) {
 		return
 	}
 	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.lastSpeech = nil
 	delegation := s.delegations[delegationID]
 	if delegation == nil {
 		s.mu.Unlock()
@@ -401,6 +415,10 @@ func (s *session) responseLocked(responseID, delegationID string) *responseState
 
 func (s *session) functionCall(delegationID string, item *responseItem) {
 	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
 	delegation := s.delegations[delegationID]
 	if delegation == nil || delegation.responseID == "" {
 		s.mu.Unlock()
@@ -437,6 +455,11 @@ func decodedArguments(raw json.RawMessage) json.RawMessage {
 
 func (s *session) responseTerminal(delegationID string, failed bool, code string) {
 	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.lastSpeech = nil
 	delegation := s.delegations[delegationID]
 	if delegation == nil || delegation.responseID == "" {
 		s.mu.Unlock()
@@ -585,7 +608,6 @@ func (s *session) flushHeardLocked() {
 }
 
 func (s *session) appendHeldLocked(text string, at time.Time) {
-	s.flushHeardLocked()
 	appendFragment(&s.heldText, &s.heldAt, text, at)
 }
 
@@ -620,6 +642,10 @@ func (s *session) heard(text string) {
 	}
 	now := time.Now()
 	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
 	s.lastSpeech = nil
 	appendFragment(&s.heardText, &s.heardAt, text, now)
 	s.mu.Unlock()
@@ -632,6 +658,10 @@ func (s *session) said(text string) {
 	}
 	now := time.Now()
 	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
 	active := s.current
 	if active == nil {
 		if last := s.lastSpeech; last != nil {
@@ -675,6 +705,7 @@ func (s *session) heldSpeechLocked(now time.Time) uint64 {
 		return s.heldSpeech
 	}
 	s.flushHeldLocked()
+	s.flushHeardLocked()
 	s.heldSpeech = speechOwners.Add(1)
 	s.heldAudioAt = time.Time{}
 	return s.heldSpeech
@@ -686,7 +717,7 @@ func (s *session) outputAudio(delta string) {
 		return
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -821,6 +852,12 @@ func (s *session) onSpeech(event audio.SpeechEvent) {
 }
 
 func (s *session) backendError(code string) {
+	s.mu.Lock()
+	closed := s.closed || s.ctx.Err() != nil
+	s.mu.Unlock()
+	if closed {
+		return
+	}
 	if code == "" {
 		code = "backend_error"
 	}
@@ -932,6 +969,7 @@ func (s *session) HoldAudio(hold bool) {
 	s.holdAudio = hold
 	active := s.current
 	if hold {
+		s.lastSpeech = nil
 		if active != nil {
 			id = active.id
 			s.heldSpeech = id
@@ -983,9 +1021,6 @@ func (s *session) Saved() []voice.SeedTurn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := append([]voice.SeedTurn(nil), s.saved...)
-	if s.heardText.Len() != 0 {
-		out = append(out, voice.SeedTurn{Role: "user", Text: s.heardText.String(), At: s.heardAt})
-	}
 	if s.heldText.Len() != 0 {
 		out = append(out, voice.SeedTurn{Role: "assistant", Text: s.heldText.String(), At: s.heldAt})
 	}
@@ -995,6 +1030,9 @@ func (s *session) Saved() []voice.SeedTurn {
 			out = append(out, voice.SeedTurn{Role: "assistant", Text: s.current.savedText.String(), At: s.current.savedAt})
 		}
 		s.current.mu.Unlock()
+	}
+	if s.heardText.Len() != 0 {
+		out = append(out, voice.SeedTurn{Role: "user", Text: s.heardText.String(), At: s.heardAt})
 	}
 	return out
 }
@@ -1133,7 +1171,6 @@ func (s *session) finishLocked(err error) {
 	clear(s.delegations)
 	clear(s.responses)
 	clear(s.calls)
-	s.flushHeardLocked()
 	active := s.current
 	s.current = nil
 	if active != nil {
@@ -1141,6 +1178,7 @@ func (s *session) finishLocked(err error) {
 		active.stop()
 	}
 	s.flushHeldLocked()
+	s.flushHeardLocked()
 	s.mu.Unlock()
 	s.cancel()
 	_ = s.conn.Close()

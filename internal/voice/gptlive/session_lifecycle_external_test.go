@@ -118,11 +118,9 @@ func TestHeldQuestionsRemainBeforeTheirAnswers(t *testing.T) {
 func TestTranscriptAfterAudioEndStaysWithItsSpeech(t *testing.T) {
 	for _, tc := range []struct {
 		name, prefix, late string
-		hold               bool
 	}{
-		{"late suffix", "The answer ", "finishes late.", false},
-		{"entire transcript late", "", "The answer finishes late.", false},
-		{"hold after audio end", "The answer ", "finishes late.", true},
+		{"late suffix", "The answer ", "finishes late."},
+		{"entire transcript late", "", "The answer finishes late."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conversation, conn, _, _ := open(t)
@@ -136,9 +134,6 @@ func TestTranscriptAfterAudioEndStaysWithItsSpeech(t *testing.T) {
 				waitEvent(t, conversation, voice.Said)
 			}
 			ended := waitEvent(t, conversation, voice.SpeechEnded)
-			if tc.hold {
-				conversation.HoldAudio(true)
-			}
 			conn.OutputTranscript(tc.late)
 			said := waitEvent(t, conversation, voice.Said)
 			if said.Text != tc.late || said.Speech != started.Speech || ended.Speech != started.Speech {
@@ -147,7 +142,6 @@ func TestTranscriptAfterAudioEndStaysWithItsSpeech(t *testing.T) {
 			assertSavedTexts(t, conversation, []string{"user:question?", "assistant:The answer finishes late."})
 			conn.InputTranscript("next question?")
 			waitEvent(t, conversation, voice.Heard)
-			conversation.HoldAudio(false)
 			conn.OutputTranscript("Next answer.")
 			conn.OutputAudio([]int16{2000, 2000})
 			next := waitEvent(t, conversation, voice.SpeechStarted)
@@ -175,6 +169,10 @@ func assertSavedTexts(t *testing.T, conversation voice.Conversation, want []stri
 
 func TestRejectedStartReturnsTheCodeAndClosesWithoutAudio(t *testing.T) {
 	assertRejectedStart(t, func(conn *gptlivetest.Conn) { conn.Error("invalid_backend_model") }, "invalid_backend_model")
+}
+
+func TestRejectedStartWithoutACodeUsesTheBackendErrorFallback(t *testing.T) {
+	assertRejectedStart(t, func(conn *gptlivetest.Conn) { conn.Error("") }, "backend_error")
 }
 
 func TestSessionClosedBeforeStartedFailsOpenPromptly(t *testing.T) {
