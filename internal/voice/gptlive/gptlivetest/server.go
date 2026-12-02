@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -181,7 +182,9 @@ func decodeClientEvent(raw []byte) (ClientEvent, error) {
 	}
 	event.Raw = append(event.Raw[:0], raw...)
 	var decoded struct {
-		Session struct {
+		DelegationID json.RawMessage            `json:"delegation_id"`
+		Item         map[string]json.RawMessage `json:"item"`
+		Session      struct {
 			Input []struct {
 				Role    string `json:"role"`
 				Content []struct {
@@ -193,6 +196,12 @@ func decodeClientEvent(raw []byte) (ClientEvent, error) {
 	}
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return ClientEvent{}, err
+	}
+	if event.Type == SessionThinking && string(decoded.DelegationID) != "null" {
+		return ClientEvent{}, fmt.Errorf("thinking context requires explicit null delegation_id: %s", raw)
+	}
+	if event.Type == ResponseItemCreate && (event.Item.Type != "function_call_output" || len(decoded.Item) != 3 || decoded.Item["call_id"] == nil || decoded.Item["output"] == nil) {
+		return ClientEvent{}, fmt.Errorf("function output requires function_call_output, call_id and output only: %s", raw)
 	}
 	for _, input := range decoded.Session.Input {
 		for _, content := range input.Content {
@@ -217,17 +226,6 @@ func (c *Conn) Expect(t testing.TB, want string) ClientEvent {
 	case event := <-c.events:
 		if event.Type != want {
 			t.Fatalf("client event %q, want %q: %s", event.Type, want, event.Raw)
-		}
-		if want == ResponseItemCreate {
-			var output struct {
-				Item map[string]json.RawMessage `json:"item"`
-			}
-			if err := json.Unmarshal(event.Raw, &output); err != nil {
-				t.Fatalf("decode function output: %v", err)
-			}
-			if len(output.Item) != 3 || output.Item["type"] == nil || output.Item["call_id"] == nil || output.Item["output"] == nil {
-				t.Fatalf("function output fields = %s, want type, call_id, output only", event.Raw)
-			}
 		}
 		return event
 	case <-time.After(defaultWait):
@@ -320,6 +318,24 @@ func (c *Conn) OutputTranscript(text string) {
 
 // SessionClosed confirms the session.close request.
 func (c *Conn) SessionClosed() { c.send(map[string]any{"type": "session.closed"}) }
+
+// Error rejects a start or reports a session error without closing the socket.
+func (c *Conn) Error(code string) {
+	c.send(map[string]any{"type": "error", "error": map[string]any{"code": code}})
+}
+
+// Done closes when the client tears down the connection.
+func (c *Conn) Done() <-chan struct{} { return c.done }
+
+// RequireQuiet rejects any client message during wait.
+func (c *Conn) RequireQuiet(t testing.TB, wait time.Duration) {
+	t.Helper()
+	select {
+	case event := <-c.events:
+		t.Fatalf("unexpected client event %q: %s", event.Type, event.Raw)
+	case <-time.After(wait):
+	}
+}
 
 func (c *Conn) responseEvent(delegationID string, event any) {
 	message := map[string]any{"type": "response.event", "event": event}

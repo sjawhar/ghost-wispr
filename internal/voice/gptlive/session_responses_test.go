@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +37,7 @@ func TestTheSessionDeclaresResponsesDelegationWithTheTools(t *testing.T) {
 	}
 	s1 := set("dispatch_search", "dispatch_read", "wispr_state", "transcript", "past_meetings")
 	s3 := join(s1, "agents", "ask_agent", "tell_agent")
-	s4 := join(s3, "file_issue")
+	s4 := join(s3, "file_issue", "comment", "ask_person", "put_notes", "undo")
 	s7 := join(s4, "github_file", "github_pulls", "github_pull", "github_commits")
 	sets := []struct {
 		name      string
@@ -128,8 +129,8 @@ func TestTheSessionDeclaresResponsesDelegationWithTheTools(t *testing.T) {
 				t.Fatalf("delegation tools = %+v, want web search and each declared function", responses.Tools)
 			}
 			for _, want := range tc.functions {
-				if !hasTool(responses.Tools, want.Name) {
-					t.Errorf("delegation does not declare function %q", want.Name)
+				if !hasTool(responses.Tools, want) {
+					t.Errorf("delegation does not declare the complete function %+v", want)
 				}
 			}
 			if err := checkPromptRoutes(responses.Instructions, tc.functions); err != nil {
@@ -170,7 +171,7 @@ func TestAFunctionCallRunsAndItsResultContinuesTheResponse(t *testing.T) {
 		t.Fatalf("Answer: %v", err)
 	}
 	result := conn.Expect(t, gptlivetest.ResponseItemCreate)
-	if result.Item.CallID != "call-1" || result.Item.Output != "The issue is in progress." {
+	if result.Item.Type != "function_call_output" || result.Item.CallID != "call-1" || result.Item.Output != "The issue is in progress." {
 		t.Fatalf("function output = %+v", result.Item)
 	}
 	conn.ResponseCompleted("delegation-1")
@@ -240,7 +241,7 @@ func TestACallReportsItsDelegationsTime(t *testing.T) {
 	defer closeConversation(t, conversation)
 
 	firstAt := conn.DelegationCreated("delegation-1", "response-1")
-	time.Sleep(20 * time.Millisecond)
+	serverBarrier(t, conversation, conn)
 	secondAt := conn.DelegationCreated("delegation-2", "response-2")
 	conn.ResponseCreated("delegation-1", "response-1")
 	conn.FunctionCall("delegation-1", "call-1", "dispatch_search", json.RawMessage(`{"query":"INFRA-7459"}`))
@@ -322,17 +323,52 @@ func function(name string) tools.Function {
 	return tools.Function{
 		Name:        name,
 		Description: "Test function " + name,
-		Parameters:  json.RawMessage(`{"type":"object","additionalProperties":false}`),
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1}},"required":["query"],"additionalProperties":false}`),
 	}
 }
 
-func hasTool(tools []gptlivetest.Tool, name string) bool {
-	for _, tool := range tools {
-		if tool.Name == name {
-			return true
+func hasTool(wireTools []gptlivetest.Tool, want tools.Function) bool {
+	for _, tool := range wireTools {
+		if tool.Name != want.Name {
+			continue
 		}
+		var gotParameters, wantParameters any
+		if json.Unmarshal(tool.Parameters, &gotParameters) != nil || json.Unmarshal(want.Parameters, &wantParameters) != nil {
+			return false
+		}
+		return tool.Type == "function" && tool.Description == want.Description && reflect.DeepEqual(gotParameters, wantParameters)
 	}
 	return false
+}
+
+func TestFunctionDeclarationChecksRejectIncompleteContracts(t *testing.T) {
+	want := function("dispatch_search")
+	valid := gptlivetest.Tool{Type: "function", Name: want.Name, Description: want.Description, Parameters: want.Parameters}
+	if !hasTool([]gptlivetest.Tool{valid}, want) {
+		t.Fatal("complete declaration was rejected")
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*gptlivetest.Tool)
+	}{
+		{"type", func(tool *gptlivetest.Tool) { tool.Type = "mcp" }},
+		{"description", func(tool *gptlivetest.Tool) { tool.Description = "" }},
+		{"missing schema", func(tool *gptlivetest.Tool) { tool.Parameters = nil }},
+		{"incomplete properties", func(tool *gptlivetest.Tool) {
+			tool.Parameters = json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`)
+		}},
+		{"missing required", func(tool *gptlivetest.Tool) {
+			tool.Parameters = json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1}},"additionalProperties":false}`)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := valid
+			tc.change(&bad)
+			if hasTool([]gptlivetest.Tool{bad}, want) {
+				t.Fatal("incomplete declaration passed the wire assertion")
+			}
+		})
+	}
 }
 
 type fixture struct {

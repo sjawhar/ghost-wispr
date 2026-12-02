@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -130,9 +131,9 @@ func transcriptResult(lines []string) Result {
 	if encoded := encode(lines, false); len(encoded) <= maxTranscriptOutput {
 		return Result{Status: StatusOK, Output: encoded}
 	}
-	kept := make([]string, 0, len(lines))
+	var kept []string
 	for i := len(lines) - 1; i >= 0; i-- {
-		candidate := append([]string{lines[i]}, kept...)
+		candidate := lines[i:]
 		if len(encode(candidate, true)) > maxTranscriptOutput {
 			break
 		}
@@ -145,24 +146,20 @@ func transcriptResult(lines []string) Result {
 }
 
 func trimTranscriptLine(line string, encode func([]string, bool) string) string {
-	for len(encode([]string{line}, true)) > maxTranscriptOutput && len(line) > 0 {
-		limit := len(line) - (len(encode([]string{line}, true)) - maxTranscriptOutput)
-		if limit < 1 {
-			limit = 1
+	label, text, _ := strings.Cut(line, ": ")
+	prefix := label + ": … "
+	// Search the JSON-encoded size, including escaping and the retained label.
+	// Align each candidate forward so the newest suffix always stays intact.
+	start := sort.Search(len(text)+1, func(start int) bool {
+		for start < len(text) && !utf8.RuneStart(text[start]) {
+			start++
 		}
-		line = truncateUTF8(line, limit)
+		return len(encode([]string{prefix + text[start:]}, true)) <= maxTranscriptOutput
+	})
+	for start < len(text) && !utf8.RuneStart(text[start]) {
+		start++
 	}
-	return line
-}
-
-func truncateUTF8(text string, maxBytes int) string {
-	if len(text) <= maxBytes {
-		return text
-	}
-	for maxBytes > 0 && !utf8.RuneStart(text[maxBytes]) {
-		maxBytes--
-	}
-	return text[:maxBytes]
+	return prefix + text[start:]
 }
 
 func pastMeetings(_ context.Context, cfg *Config, call *Call) Result {

@@ -204,7 +204,11 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		}
 		s.mu.Unlock()
 	}()
-	return handler.run(callCtx, &call)
+	result := handler.run(callCtx, &call)
+	if callCtx.Err() != nil {
+		return Result{Status: StatusCancelled}
+	}
+	return result
 }
 
 // Heard gives the act runner one room word. Acts are added in S4-3.

@@ -39,3 +39,25 @@ func TestFunctionCallSendsArgumentJSONAsAString(t *testing.T) {
 		t.Fatalf("function call wire envelope = %+v", envelope)
 	}
 }
+
+func TestDecoderRejectsInvalidOutputsAndMissingNullDelegation(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		valid     bool
+	}{
+		{"output control", `{"type":"response.item.create","item":{"type":"function_call_output","call_id":"call","output":"result"}}`, true},
+		{"wrong output discriminator", `{"type":"response.item.create","item":{"type":"function_call","call_id":"call","output":"result"}}`, false},
+		{"missing output", `{"type":"response.item.create","item":{"type":"function_call_output","call_id":"call"}}`, false},
+		{"extra output field", `{"type":"response.item.create","item":{"type":"function_call_output","call_id":"call","output":"result","name":"tool"}}`, false},
+		{"null control", `{"type":"session.thinking.append","delegation_id":null,"content":"context"}`, true},
+		{"omitted delegation", `{"type":"session.thinking.append","content":"context"}`, false},
+		{"non-null delegation", `{"type":"session.thinking.append","delegation_id":"delegation","content":"context"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := decodeClientEvent([]byte(tc.raw))
+			if (err == nil) != tc.valid {
+				t.Fatalf("decode valid=%t error=%v, want valid=%t", err == nil, err, tc.valid)
+			}
+		})
+	}
+}

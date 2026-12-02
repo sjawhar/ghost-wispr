@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -38,6 +39,10 @@ var (
 	ErrClosed       = errors.New("gptlive: conversation closed")
 	ErrDisconnected = errors.New("gptlive: Live connection ended")
 )
+
+// Output delivers queued callbacks to the listeners installed at delivery time.
+// Owners must remain unique when a conversation is replaced on the same Output.
+var speechOwners atomic.Uint64
 
 // Config configures one GPT-Live voice.
 type Config struct {
@@ -125,6 +130,9 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 	defer timer.Stop()
 	select {
 	case <-s.started:
+		if s.ctx.Err() != nil {
+			return nil, ErrClosed
+		}
 		go s.pumpAudio()
 		return s, nil
 	case err := <-s.startErr:
@@ -167,8 +175,8 @@ type session struct {
 	closed       bool
 	holdAudio    bool
 	resampler    resampler
-	nextSpeech   uint64
 	current      *speech
+	lastSpeech   *speech
 	heldSpeech   uint64
 	heldAudioAt  time.Time
 	pendingSaid  []string
@@ -194,16 +202,17 @@ type speech struct {
 	id       uint64
 	playback *audio.Playback
 
-	mu        sync.Mutex
-	frames    [][]byte
-	texts     []string
-	savedText strings.Builder
-	savedAt   time.Time
-	started   bool
-	stopped   bool
-	wake      chan struct{}
-	done      chan struct{}
-	once      sync.Once
+	mu         sync.Mutex
+	frames     [][]byte
+	texts      []string
+	savedText  strings.Builder
+	savedAt    time.Time
+	started    bool
+	savedIndex int
+	stopped    bool
+	wake       chan struct{}
+	done       chan struct{}
+	once       sync.Once
 }
 
 type delegationState struct {
@@ -291,6 +300,9 @@ func (s *session) handle(event *serverEvent) {
 		default:
 			close(s.closedAck)
 		}
+		if s.ctx.Err() == nil {
+			s.finish(nil)
+		}
 	case evDelegationCreated:
 		s.delegationCreated(event)
 	case evResponseEvent:
@@ -302,7 +314,12 @@ func (s *session) handle(event *serverEvent) {
 	case evOutputAudioDelta:
 		s.outputAudio(event.Delta)
 	case evError:
-		s.backendError(event.Error.Code)
+		select {
+		case <-s.started:
+			s.backendError(event.Error.Code)
+		default:
+			s.finish(fmt.Errorf("gptlive: backend %s", event.Error.Code))
+		}
 	}
 }
 
@@ -568,6 +585,7 @@ func (s *session) flushHeardLocked() {
 }
 
 func (s *session) appendHeldLocked(text string, at time.Time) {
+	s.flushHeardLocked()
 	appendFragment(&s.heldText, &s.heldAt, text, at)
 }
 
@@ -586,7 +604,12 @@ func (s *session) saveSpeechLocked(active *speech) {
 	if active.savedText.Len() == 0 {
 		return
 	}
-	s.saved = append(s.saved, voice.SeedTurn{Role: "assistant", Text: active.savedText.String(), At: active.savedAt})
+	if active.savedIndex < 0 {
+		active.savedIndex = len(s.saved)
+		s.saved = append(s.saved, voice.SeedTurn{Role: "assistant", Text: active.savedText.String(), At: active.savedAt})
+	} else {
+		s.saved[active.savedIndex].Text += active.savedText.String()
+	}
 	active.savedText.Reset()
 	active.savedAt = time.Time{}
 }
@@ -597,6 +620,7 @@ func (s *session) heard(text string) {
 	}
 	now := time.Now()
 	s.mu.Lock()
+	s.lastSpeech = nil
 	appendFragment(&s.heardText, &s.heardAt, text, now)
 	s.mu.Unlock()
 	s.emit(&voice.TalkEvent{Kind: voice.Heard, Text: text, At: now})
@@ -610,6 +634,15 @@ func (s *session) said(text string) {
 	s.mu.Lock()
 	active := s.current
 	if active == nil {
+		if last := s.lastSpeech; last != nil {
+			last.mu.Lock()
+			appendFragment(&last.savedText, &last.savedAt, text, now)
+			last.mu.Unlock()
+			s.saveSpeechLocked(last)
+			s.mu.Unlock()
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: last.id, At: now})
+			return
+		}
 		if s.holdAudio || s.heldSpeech != 0 {
 			id := s.heldSpeechLocked(now)
 			s.appendHeldLocked(text, now)
@@ -642,8 +675,7 @@ func (s *session) heldSpeechLocked(now time.Time) uint64 {
 		return s.heldSpeech
 	}
 	s.flushHeldLocked()
-	s.nextSpeech++
-	s.heldSpeech = s.nextSpeech
+	s.heldSpeech = speechOwners.Add(1)
 	s.heldAudioAt = time.Time{}
 	return s.heldSpeech
 }
@@ -670,8 +702,8 @@ func (s *session) outputAudio(delta string) {
 	if active == nil {
 		s.flushHeardLocked()
 		s.flushHeldLocked()
-		s.nextSpeech++
-		active = &speech{id: s.nextSpeech, playback: s.start.Out.Begin(audio.InputVoice, s.nextSpeech), wake: make(chan struct{}, 1), done: make(chan struct{})}
+		id := speechOwners.Add(1)
+		active = &speech{id: id, savedIndex: -1, playback: s.start.Out.Begin(audio.InputVoice, id), wake: make(chan struct{}, 1), done: make(chan struct{})}
 		for _, text := range s.pendingSaid {
 			active.texts = append(active.texts, text)
 			appendFragment(&active.savedText, &active.savedAt, text, time.Now())
@@ -680,6 +712,7 @@ func (s *session) outputAudio(delta string) {
 		s.heldSpeech = 0
 		s.heldAudioAt = time.Time{}
 		s.current = active
+		s.lastSpeech = nil
 		go s.play(active)
 	}
 	s.observeSpeechLocked(active.id, false)
@@ -771,11 +804,16 @@ func (s *session) onSpeech(event audio.SpeechEvent) {
 	}
 
 	s.mu.Lock()
+	if (s.current == nil || s.current.id != id) && s.heldSpeech != id {
+		s.mu.Unlock()
+		return
+	}
 	if s.current != nil && s.current.id == id {
 		active := s.current
 		s.saveSpeechLocked(active)
 		active.stop()
 		s.current = nil
+		s.lastSpeech = active
 		s.endSpeechLocked(id, event.Cancelled)
 	}
 	s.mu.Unlock()
@@ -879,7 +917,10 @@ func (s *session) Answer(ctx context.Context, callID string, result tools.Result
 	continueResponse := response.terminal && s.continueLocked(response)
 	s.mu.Unlock()
 	if continueResponse {
-		return s.sendContext(ctx, responseCreate{Type: evResponseCreate})
+		if err := s.sendContext(ctx, responseCreate{Type: evResponseCreate}); err != nil {
+			s.finish(err)
+			return err
+		}
 	}
 	return nil
 }
@@ -969,7 +1010,7 @@ func (s *session) Close() error {
 	go func() {
 		var result error
 		s.closeOnce.Do(func() {
-			result = s.trySendFor(simpleEvent{Type: evSessionClose}, min(100*time.Millisecond, time.Until(deadline)))
+			result = s.trySendCloseFor(min(100*time.Millisecond, time.Until(deadline)))
 			if result == nil {
 				select {
 				case <-s.closedAck:
@@ -997,7 +1038,7 @@ func (s *session) pumpAudio() {
 		case <-s.ctx.Done():
 			return
 		case frame, ok := <-s.start.Audio:
-			if !ok {
+			if !ok || s.ctx.Err() != nil {
 				return
 			}
 			pcm := s.resampler.convert(frame)
@@ -1005,7 +1046,9 @@ func (s *session) pumpAudio() {
 				continue
 			}
 			if err := s.send(inputAudioAppend{Type: evInputAudioAppend, Audio: encodePCM(pcm)}); err != nil {
-				s.finish(err)
+				if s.ctx.Err() == nil {
+					s.finish(err)
+				}
 				return
 			}
 		}
@@ -1025,22 +1068,22 @@ func (s *session) send(event any) error { return s.sendFor(event, writeTimeout) 
 func (s *session) sendFor(event any, timeout time.Duration) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.sendLocked(event, timeout)
+	return s.sendLocked(event, timeout, false)
 }
 
-func (s *session) trySendFor(event any, timeout time.Duration) error {
+func (s *session) trySendCloseFor(timeout time.Duration) error {
 	if !s.writeMu.TryLock() {
 		return errors.New("gptlive: socket writer is busy")
 	}
 	defer s.writeMu.Unlock()
-	return s.sendLocked(event, timeout)
+	return s.sendLocked(simpleEvent{Type: evSessionClose}, timeout, true)
 }
 
-func (s *session) sendLocked(event any, timeout time.Duration) error {
+func (s *session) sendLocked(event any, timeout time.Duration, closing bool) error {
 	s.mu.Lock()
 	closed := s.closed
 	s.mu.Unlock()
-	if closed {
+	if closed || !closing && s.ctx.Err() != nil {
 		return ErrClosed
 	}
 	_ = s.conn.SetWriteDeadline(time.Now().Add(timeout))
@@ -1087,6 +1130,9 @@ func (s *session) finishLocked(err error) {
 		return
 	}
 	s.closed = true
+	clear(s.delegations)
+	clear(s.responses)
+	clear(s.calls)
 	s.flushHeardLocked()
 	active := s.current
 	s.current = nil
@@ -1104,12 +1150,16 @@ func (s *session) finishLocked(err error) {
 	if s.removeSpeech != nil {
 		s.removeSpeech()
 	}
+	startErr := err
+	if startErr == nil {
+		startErr = ErrClosed
+	}
+	select {
+	case s.startErr <- startErr:
+	default:
+	}
 	var terminalErr *voice.TalkEvent
 	if err != nil && !errors.Is(err, context.Canceled) {
-		select {
-		case s.startErr <- err:
-		default:
-		}
 		terminalErr = &voice.TalkEvent{Kind: voice.Err, Err: err, At: time.Now()}
 	}
 	s.eventMu.Lock()

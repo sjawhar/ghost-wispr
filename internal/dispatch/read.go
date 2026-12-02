@@ -157,7 +157,10 @@ func (c *Client) readItem(ctx context.Context, ref *reference) (Item, error) {
 			Body string `json:"body"`
 		} `json:"comment"`
 		Ask struct {
-			Question string `json:"question"`
+			Question string          `json:"question"`
+			State    string          `json:"state"`
+			Options  json.RawMessage `json:"options"`
+			Answer   json.RawMessage `json:"answer"`
 		} `json:"ask"`
 		Message struct {
 			ID   string `json:"id"`
@@ -168,7 +171,7 @@ func (c *Client) readItem(ctx context.Context, ref *reference) (Item, error) {
 			Body string `json:"body"`
 		} `json:"replies"`
 	}
-	var path, text string
+	var path, text, status string
 	switch ref.kind {
 	case referenceComment:
 		path = "/api/v1/comments/" + ref.id
@@ -187,6 +190,13 @@ func (c *Client) readItem(ctx context.Context, ref *reference) (Item, error) {
 		text = answer.Comment.Body
 	case referenceAsk:
 		text = answer.Ask.Question
+		status = answer.Ask.State
+		if len(answer.Ask.Options) != 0 {
+			text += "\nOptions: " + string(answer.Ask.Options)
+		}
+		if len(answer.Ask.Answer) != 0 && string(answer.Ask.Answer) != "null" {
+			text += "\nAnswer: " + string(answer.Ask.Answer)
+		}
 	case referenceMessage:
 		if answer.Message.ID == ref.id {
 			text = answer.Message.Body
@@ -202,7 +212,7 @@ func (c *Client) readItem(ctx context.Context, ref *reference) (Item, error) {
 			return Item{}, refuseReference("message %q was not returned in its thread", ref.id)
 		}
 	}
-	return Item{Kind: string(ref.kind), Ref: ref.ref, Text: text}, nil
+	return Item{Kind: string(ref.kind), Ref: ref.ref, Status: status, Text: text}, nil
 }
 
 func parseReference(raw string) (reference, error) {

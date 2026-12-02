@@ -7,14 +7,16 @@ import (
 
 func TestHeldSpeechUsesTheHundredMillisecondAudioBoundary(t *testing.T) {
 	at := time.Unix(100, 0)
-	s := &session{nextSpeech: 1, heldSpeech: 1, heldAudioAt: at}
+	s := &session{}
+	first := s.heldSpeechLocked(at)
+	s.heldAudioAt = at
 	s.appendHeldLocked("first answer", at)
-	if id := s.heldSpeechLocked(at.Add(99 * time.Millisecond)); id != 1 {
-		t.Fatalf("speech after 99ms without audio = %d, want the first speech", id)
+	if id := s.heldSpeechLocked(at.Add(99 * time.Millisecond)); id != first {
+		t.Fatalf("speech after 99ms without audio = %d, want the first speech %d", id, first)
 	}
 	id := s.heldSpeechLocked(at.Add(100 * time.Millisecond))
-	if id == 0 || id == 1 {
-		t.Fatalf("speech after 100ms without audio = %d, want a new speech", id)
+	if id == 0 || id == first {
+		t.Fatalf("speech after 100ms without audio = %d, want a new speech after %d", id, first)
 	}
 	if saved := s.Saved(); len(saved) != 1 || saved[0].Text != "first answer" {
 		t.Fatalf("Saved after the held audio boundary = %+v, want the completed first answer", saved)
