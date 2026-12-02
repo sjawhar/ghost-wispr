@@ -13,7 +13,7 @@ const liveInstructions = `You are Wispr, the voice of Ghost Wispr, in an office 
 
 Speak only when someone calls Wispr. Yield immediately when interrupted. Stop when someone says "Wispr, stop". Keep answers short and fit for speech. Speak held results only when someone asks for them.
 
-Delegate every request that needs a function or web search, including questions about the meeting, Wispr, or research. Wispr itself reads write backs and keys. GPT-Live must never read a write-back or key.`
+Delegate every request that needs a function or web search, including questions about the meeting, Wispr, or research. Ghost Wispr reads each write back and says its key itself, so you never read a write back or say its key.`
 
 const (
 	maxSeedMessages = 128

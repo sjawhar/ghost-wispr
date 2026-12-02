@@ -19,6 +19,74 @@ func serverBarrier(t *testing.T, conversation voice.Conversation, conn *gptlivet
 	waitEvent(t, conversation, voice.Heard)
 }
 
+func TestAnAcknowledgementBeforeCompletionCannotFinishTheAnswer(t *testing.T) {
+	conversation, conn, _, _ := open(t)
+	defer closeConversation(t, conversation)
+	conn.DelegationCreated("delegation-1", "response-1")
+	conn.ResponseCreated("delegation-1", "response-1")
+	conn.OutputAudio([]int16{1000, 1000})
+	waitEvent(t, conversation, voice.SpeechStarted)
+	waitEvent(t, conversation, voice.SpeechEnded)
+	conn.ResponseCompleted("delegation-1")
+	serverBarrier(t, conversation, conn)
+	if got := conversation.Pending(); got != 1 {
+		t.Fatalf("Pending after an acknowledgement ended before completion = %d, want 1 until the answer", got)
+	}
+	conn.OutputAudio([]int16{1000, 1000})
+	waitEvent(t, conversation, voice.SpeechStarted)
+	waitEvent(t, conversation, voice.SpeechEnded)
+	if got := conversation.Pending(); got != 0 {
+		t.Fatalf("Pending after the later answer ended = %d, want 0", got)
+	}
+}
+
+func TestAPlayingAnswerDroppedBeforeCompletionStillFinishesTheDelegation(t *testing.T) {
+	conversation, conn, _, _ := open(t)
+	defer closeConversation(t, conversation)
+	conn.DelegationCreated("delegation-1", "response-1")
+	conn.ResponseCreated("delegation-1", "response-1")
+	conn.OutputAudio([]int16{1000, 1000})
+	waitEvent(t, conversation, voice.SpeechStarted)
+	conversation.HoldAudio(true)
+	waitEvent(t, conversation, voice.SpeechEnded)
+	conn.ResponseCompleted("delegation-1")
+	serverBarrier(t, conversation, conn)
+	if got := conversation.Pending(); got != 0 {
+		t.Fatalf("Pending after the playing answer was dropped before completion = %d, want 0", got)
+	}
+}
+
+func TestACompletedDelegationCannotAdoptAnotherDelegationsCurrentSpeech(t *testing.T) {
+	conversation, conn, _, _ := open(t)
+	defer closeConversation(t, conversation)
+	conn.DelegationCreated("delegation-1", "response-1")
+	conn.ResponseCreated("delegation-1", "response-1")
+	conn.ResponseCompleted("delegation-1")
+	firstAudio := make([]int16, 4800)
+	firstAudio[0] = 1000
+	conn.OutputAudio(firstAudio)
+	waitEvent(t, conversation, voice.SpeechStarted)
+	conn.DelegationCreated("delegation-2", "response-2")
+	conn.ResponseCreated("delegation-2", "response-2")
+	conn.ResponseCompleted("delegation-2")
+	// A further frame of the current speech must not assign it to response-2.
+	conn.OutputAudio([]int16{1000, 1000})
+	serverBarrier(t, conversation, conn)
+	if got := conversation.Pending(); got != 2 {
+		t.Fatalf("Pending while the first answer plays = %d, want 2", got)
+	}
+	conversation.HoldAudio(true)
+	waitEvent(t, conversation, voice.SpeechEnded)
+	if got := conversation.Pending(); got != 1 {
+		t.Fatalf("Pending after only delegation-1's current speech was dropped = %d, want delegation-2 until its own answer", got)
+	}
+	conn.OutputAudio([]int16{1000, 1000})
+	serverBarrier(t, conversation, conn)
+	if got := conversation.Pending(); got != 0 {
+		t.Fatalf("Pending after delegation-2's own answer was dropped = %d, want 0", got)
+	}
+}
+
 func TestHoldBeforeCompletionReleasesDroppedAnswer(t *testing.T) {
 	conversation, conn, _, fixture := open(t)
 	defer closeConversation(t, conversation)

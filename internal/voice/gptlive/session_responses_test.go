@@ -121,8 +121,8 @@ func TestTheSessionDeclaresResponsesDelegationWithTheTools(t *testing.T) {
 			if !strings.Contains(string(start.Raw), `"store":false`) {
 				t.Fatalf("session.start does not disable storage: %s", start.Raw)
 			}
-			if !strings.Contains(start.Session.Instructions, "GPT-Live must never read a write-back or key.") {
-				t.Fatalf("live instructions do not forbid reading write-backs and keys: %s", start.Session.Instructions)
+			if !strings.Contains(start.Session.Instructions, "Ghost Wispr reads each write back and says its key itself, so you never read a write back or say its key.") {
+				t.Fatalf("live instructions do not directly forbid the model from reading write backs or saying their keys: %s", start.Session.Instructions)
 			}
 			if len(responses.Tools) != len(tc.functions)+1 || responses.Tools[0].Type != "web_search" {
 				t.Fatalf("delegation tools = %+v, want web search and each declared function", responses.Tools)
