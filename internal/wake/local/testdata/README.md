@@ -3,8 +3,8 @@
 Synthetic speech, 16 kHz mono 16-bit PCM. No clip is a recording of a person or of a room. "Wispr" is
 spelled "Whisper" for the synthesizers, as people say it. The clips are a fixed subset of the 518
 start phrases and 800 near misses the keyword-spotter research made (gap-GapKWS.md §3), chosen with
-`go run -tags kws ./cmd/measure-wake -mode listener -phrases DIR -each`, which lists what each clip
-does in the listener as it is built.
+`ghost-wispr measure wake -mode listener -phrases DIR -each -status-url URL`, which lists what each
+clip does in the listener as it is built. URL must report a paused recorder with no active session.
 
 | Clip | Text | Voice, speed | In the listener |
 | --- | --- | --- | --- |

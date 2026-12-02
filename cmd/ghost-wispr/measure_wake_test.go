@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/wake/local"
 )
@@ -17,9 +22,9 @@ import (
 // tool counts, not how well the model hears: the real spotter's own tests are
 // internal/wake/local's, and its accuracy is what this tool measures.
 
-// phraseSample marks a test clip's start phrase: the fake spotter hears a
-// buffer that holds it.
-const phraseSample = 4242
+// measureWakePhraseSample marks a test clip's start phrase: the fake spotter
+// hears a buffer that holds it.
+const measureWakePhraseSample = 4242
 
 // commonSample marks the common keyword of the speech, "and then": only the
 // control's detector, built for -control-keyword, hears it.
@@ -30,12 +35,12 @@ const commonSample = 4243
 // once.
 const phraseSeconds = 0.1
 
-// markSpotter is stage 1: the listener's hears phraseSample, and the
-// control's commonSample.
+// markSpotter is stage 1: the listener's hears measureWakePhraseSample, and
+// the control's commonSample.
 type markSpotter struct{ control bool }
 
 func (s markSpotter) Accept(samples []float32) bool {
-	mark := phraseSample
+	mark := measureWakePhraseSample
 	if s.control {
 		mark = commonSample
 	}
@@ -49,6 +54,19 @@ type textVerifier string
 
 func (v textVerifier) Text([]float32) string { return string(v) }
 func (textVerifier) Close()                  {}
+
+type blockingVerifier struct {
+	started chan<- struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (v *blockingVerifier) Text([]float32) string {
+	v.once.Do(func() { close(v.started) })
+	<-v.release
+	return "WHISPER START RECORDING"
+}
+func (*blockingVerifier) Close() {}
 
 // fakeDetector is the tool's detector on the fake stages; stage 2 refuses
 // every hit when -stage2 is on and refuse is set. A detector built for a
@@ -64,7 +82,7 @@ func fakeDetector(refuse bool) func(*options) (*local.Detector, error) {
 }
 
 // writeWAV writes seconds of 16 kHz mono PCM16 to dir/name, every sample
-// value, so that value phraseSample is a start phrase and any other is speech.
+// value, so that value measureWakePhraseSample is a start phrase and any other is speech.
 func writeWAV(t *testing.T, dir, name string, seconds float64, value int16) {
 	t.Helper()
 	samples := int(seconds * local.SampleRate)
@@ -94,9 +112,125 @@ func writeWAV(t *testing.T, dir, name string, seconds float64, value int16) {
 
 func runTool(t *testing.T, refuse bool, args ...string) (int, string) {
 	t.Helper()
+	if !slices.ContainsFunc(args, func(arg string) bool { return arg == "-status-url" || strings.HasPrefix(arg, "-status-url=") }) {
+		args = append(args, "-status-url", safeMeasureStatus(t))
+	}
 	var out bytes.Buffer
-	code := run(args, &out, &out, fakeDetector(refuse))
+	code := runMeasureWake(args, &out, &out, fakeDetector(refuse))
 	return code, out.String()
+}
+
+func safeMeasureStatus(t *testing.T) string {
+	t.Helper()
+	status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"paused":true,"capturing":false,"active_session_id":""}`))
+	}))
+	t.Cleanup(status.Close)
+	return status.URL
+}
+
+func safeStatusThen(t *testing.T, safeCalls int, failureStatus int) string {
+	t.Helper()
+	calls := 0
+	status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		if calls <= safeCalls {
+			_, _ = w.Write([]byte(`{"paused":true,"capturing":false,"active_session_id":""}`))
+			return
+		}
+		w.WriteHeader(failureStatus)
+		_, _ = w.Write([]byte(`{"paused":true,"capturing":false,"active_session_id":""}`))
+	}))
+	t.Cleanup(status.Close)
+	return status.URL
+}
+
+func shortMeasurementStatusPoll(t *testing.T) {
+	t.Helper()
+	old := measurementStatusEvery
+	measurementStatusEvery = time.Nanosecond
+	t.Cleanup(func() { measurementStatusEvery = old })
+}
+
+func shortMeasurementStatusBackgroundPoll(t *testing.T) {
+	t.Helper()
+	oldEvery := measurementStatusEvery
+	oldPoll := measurementStatusPollEvery
+	measurementStatusEvery = time.Nanosecond
+	measurementStatusPollEvery = time.Nanosecond
+	t.Cleanup(func() {
+		measurementStatusEvery = oldEvery
+		measurementStatusPollEvery = oldPoll
+	})
+}
+
+func TestMeasurementStatusReportsFailedPollWhenStopped(t *testing.T) {
+	shortMeasurementStatusBackgroundPoll(t)
+	pollStarted := make(chan struct{})
+	release := make(chan struct{})
+	status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(pollStarted)
+		<-release
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(status.Close)
+
+	s := newMeasurementStatus(status.URL)
+	stop := s.startPolling()
+	<-pollStarted
+	done := make(chan error, 1)
+	go func() { done <- stop() }()
+	select {
+	case err := <-done:
+		t.Fatalf("stop returned before the poll completed: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "status: HTTP 503") {
+		t.Fatalf("stop error = %v, want status HTTP 503", err)
+	}
+}
+
+// TestMeasureWakeRefusesWhileRecording fails if a measurement can inspect
+// audio after /api/status says the recorder is recording. It must stop before
+// it reads the requested audio or opens a detector.
+func TestMeasureWakeRefusesWhileRecording(t *testing.T) {
+	status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"paused":false,"capturing":true,"active_session_id":"meeting-1"}`))
+	}))
+	t.Cleanup(status.Close)
+
+	opened := false
+	var out bytes.Buffer
+	code := runMeasureWake([]string{"-status-url", status.URL, "-phrases", t.TempDir()}, &out, &out, func(*options) (*local.Detector, error) {
+		opened = true
+		return nil, fmt.Errorf("detector opened while recording")
+	})
+	if opened {
+		t.Fatal("measurement opened a detector while recording")
+	}
+	requireOutput(t, code, out.String(), 1, "refusing to run while recording")
+	if strings.Contains(out.String(), "boost=") {
+		t.Fatalf("measurement started while recording:\n%s", out.String())
+	}
+}
+
+func TestMeasureWakePrintsUnknownWhenRecordingStartsDuringTheRun(t *testing.T) {
+	requests := 0
+	status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		if requests == 1 {
+			_, _ = w.Write([]byte(`{"paused":true,"capturing":false,"active_session_id":""}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"paused":false,"capturing":true,"active_session_id":"meeting-1"}`))
+	}))
+	t.Cleanup(status.Close)
+	root := t.TempDir()
+	writeWAV(t, filepath.Join(root, "phrases", "person"), "start.wav", phraseSeconds, measureWakePhraseSample)
+	var out bytes.Buffer
+	code := runMeasureWake([]string{"-status-url", status.URL, "-phrases", filepath.Join(root, "phrases"), "-min-cell", "1", "-min-hit-rate", "0"}, &out, &out, fakeDetector(false))
+	requireOutput(t, code, out.String(), 1, "UNKNOWN: refusing to run while recording")
 }
 
 func requireOutput(t *testing.T, code int, text string, wantCode int, want ...string) {
@@ -109,6 +243,185 @@ func requireOutput(t *testing.T, code int, text string, wantCode int, want ...st
 			t.Fatalf("output lacks %q:\n%s", line, text)
 		}
 	}
+}
+
+func TestMeasureWakeRejectsIncompleteOrFailedStatus(t *testing.T) {
+	root := t.TempDir()
+	phrases := filepath.Join(root, "phrases")
+	writeWAV(t, filepath.Join(phrases, "person"), "start.wav", phraseSeconds, measureWakePhraseSample)
+
+	cases := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantCode   int
+		want       string
+	}{
+		{name: "safe", statusCode: http.StatusOK, body: `{"paused":true,"capturing":false,"active_session_id":""}`, wantCode: 0, want: "PASS"},
+		{name: "missing active session", statusCode: http.StatusOK, body: `{"paused":true,"capturing":false}`, wantCode: 1, want: "UNKNOWN: decode status: required recorder state is absent"},
+		{name: "null active session", statusCode: http.StatusOK, body: `{"paused":true,"capturing":false,"active_session_id":null}`, wantCode: 1, want: "UNKNOWN: decode status: required recorder state is absent"},
+		{name: "unavailable", statusCode: http.StatusServiceUnavailable, body: `{"paused":true,"capturing":false,"active_session_id":""}`, wantCode: 1, want: "UNKNOWN: status: HTTP 503"},
+		{name: "recording", statusCode: http.StatusOK, body: `{"paused":false,"capturing":true,"active_session_id":"meeting-1"}`, wantCode: 1, want: "UNKNOWN: refusing to run while recording"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.statusCode)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(status.Close)
+
+			code, text := runTool(t, false, "-status-url", status.URL, "-phrases", phrases, "-min-cell", "1", "-min-hit-rate", "0")
+			requireOutput(t, code, text, tc.wantCode, tc.want)
+		})
+	}
+}
+
+func TestMeasureWakeReportsOnlyProcessedAudioWhenStatusFails(t *testing.T) {
+	shortMeasurementStatusPoll(t)
+	root := t.TempDir()
+	writeWAV(t, filepath.Join(root, "audio", "stream"), "speech.wav", 1, 100)
+
+	code, text := runTool(t, false, "-status-url", safeStatusThen(t, 2, http.StatusServiceUnavailable), "-audio", filepath.Join(root, "audio"), "-min-hours", "0")
+	requireOutput(t, code, text, 1,
+		"audio_files=1 ",
+		"audio_samples=1600 audio_seconds=0.100",
+		"UNKNOWN: status: HTTP 503",
+	)
+}
+
+func TestMeasureWakePollsStatusDuringPhraseCell(t *testing.T) {
+	shortMeasurementStatusPoll(t)
+	root := t.TempDir()
+	phrases := filepath.Join(root, "phrases")
+	writeWAV(t, filepath.Join(phrases, "person"), "start.wav", phraseSeconds, measureWakePhraseSample)
+
+	code, text := runTool(t, false, "-status-url", safeStatusThen(t, 13, http.StatusServiceUnavailable), "-phrases", phrases, "-min-cell", "1", "-min-hit-rate", "0")
+	requireOutput(t, code, text, 1,
+		"cell=person clips=1 heard=1",
+		"UNKNOWN: status: HTTP 503",
+	)
+}
+
+func TestMeasureWakePollsStatusWhileStageTwoBlocks(t *testing.T) {
+	shortMeasurementStatusBackgroundPoll(t)
+	root := t.TempDir()
+	phrases := filepath.Join(root, "phrases")
+	writeWAV(t, filepath.Join(phrases, "person"), "start.wav", phraseSeconds, measureWakePhraseSample)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	polled := make(chan struct{})
+	var polledOnce sync.Once
+	status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case <-started:
+			polledOnce.Do(func() { close(polled) })
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			_, _ = w.Write([]byte(`{"paused":true,"capturing":false,"active_session_id":""}`))
+		}
+	}))
+	t.Cleanup(status.Close)
+
+	var out bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runMeasureWake([]string{"-status-url", status.URL, "-phrases", phrases, "-min-cell", "1", "-min-hit-rate", "0"}, &out, &out, func(*options) (*local.Detector, error) {
+			return local.NewDetectorOf(markSpotter{}, &blockingVerifier{started: started, release: release}), nil
+		})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stage-two inference did not start")
+	}
+	select {
+	case <-polled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("status was not polled while stage-two inference blocked")
+	}
+	close(release)
+	requireOutput(t, <-done, out.String(), 1, "UNKNOWN: status: HTTP 503")
+}
+
+func TestMeasureWakeDoesNotCountAnUnprocessedPhraseClip(t *testing.T) {
+	shortMeasurementStatusPoll(t)
+	root := t.TempDir()
+	phrases := filepath.Join(root, "phrases")
+	writeWAV(t, filepath.Join(phrases, "person"), "start.wav", phraseSeconds, measureWakePhraseSample)
+
+	code, text := runTool(t, false, "-status-url", safeStatusThen(t, 2, http.StatusServiceUnavailable), "-phrases", phrases, "-min-cell", "1", "-min-hit-rate", "0")
+	requireOutput(t, code, text, 1,
+		"cell=person clips=0 heard=0",
+		"UNKNOWN: status: HTTP 503",
+	)
+}
+
+func TestMeasureWakeKeepsSpliceHitBeforeInterruptedSilence(t *testing.T) {
+	shortMeasurementStatusPoll(t)
+	root := t.TempDir()
+	writeWAV(t, filepath.Join(root, "audio", "stream"), "speech.wav", 1, 100)
+	writeWAV(t, filepath.Join(root, "splice"), "start.wav", phraseSeconds, measureWakePhraseSample)
+
+	code, text := runTool(t, false, "-status-url", safeStatusThen(t, 12, http.StatusServiceUnavailable),
+		"-audio", filepath.Join(root, "audio"),
+		"-splice", filepath.Join(root, "splice"),
+		"-splice-every", "1s",
+		"-min-hours", "0",
+	)
+	requireOutput(t, code, text, 1,
+		"spliced_clips=1 spliced_heard=1",
+		"UNKNOWN: status: HTTP 503",
+	)
+}
+
+// TestMeasureWakeReportsCompletedClipsWhenStatusStopsBeforeTheNextClip fails
+// if a status poll between clips omits the completed part of the cell.
+func TestMeasureWakeReportsCompletedClipsWhenStatusStopsBeforeTheNextClip(t *testing.T) {
+	shortMeasurementStatusPoll(t)
+	root := t.TempDir()
+	phrases := filepath.Join(root, "phrases")
+	writeWAV(t, filepath.Join(phrases, "person"), "first.wav", phraseSeconds, measureWakePhraseSample)
+	writeWAV(t, filepath.Join(phrases, "person"), "second.wav", phraseSeconds, measureWakePhraseSample)
+
+	code, text := runTool(t, false, "-status-url", safeStatusThen(t, 23, http.StatusServiceUnavailable), "-phrases", phrases, "-min-cell", "1", "-min-hit-rate", "0")
+	requireOutput(t, code, text, 1,
+		"cell=person clips=1 heard=1",
+		"UNKNOWN: status: HTTP 503",
+	)
+}
+
+func TestMeasureWakeNamesItsSubcommand(t *testing.T) {
+	var stderr bytes.Buffer
+	code := runMeasureWake([]string{"-mode", "transcript", "-phrases", "ignored"}, io.Discard, &stderr, fakeDetector(false))
+	requireOutput(t, code, stderr.String(), 2, `measure wake: -mode "transcript"`)
+
+	stderr.Reset()
+	code = runMeasureWake([]string{"-help"}, io.Discard, &stderr, fakeDetector(false))
+	requireOutput(t, code, stderr.String(), 2, "Usage of measure wake:")
+}
+
+func TestMeasureWakeReportsProcessedControlWhenStatusFails(t *testing.T) {
+	shortMeasurementStatusPoll(t)
+	root := t.TempDir()
+	audio := filepath.Join(root, "audio", "stream")
+	speechWithCommonWord(t, audio, 1)
+	writeWAV(t, filepath.Join(root, "splice"), "start.wav", phraseSeconds, measureWakePhraseSample)
+
+	code, text := runTool(t, false,
+		"-status-url", safeStatusThen(t, 95, http.StatusServiceUnavailable),
+		"-audio", filepath.Join(root, "audio"),
+		"-splice", filepath.Join(root, "splice"),
+		"-splice-every", "1s",
+		"-min-hours", "0",
+		"-control-min", "1",
+	)
+	requireOutput(t, code, text, 1,
+		`control_keyword="AND THEN" control_hits=0 control_audio_samples=1600`,
+		"UNKNOWN: status: HTTP 503",
+	)
 }
 
 // speechWithCommonWord writes a stream of speech that says the common
@@ -129,7 +442,7 @@ func speechWithCommonWord(t *testing.T, dir string, n int) {
 func TestSplicedPhrasesAreNotFalseStarts(t *testing.T) {
 	root := t.TempDir()
 	speechWithCommonWord(t, filepath.Join(root, "audio", "chapter"), 1)
-	writeWAV(t, filepath.Join(root, "splice"), "start.wav", phraseSeconds, phraseSample)
+	writeWAV(t, filepath.Join(root, "splice"), "start.wav", phraseSeconds, measureWakePhraseSample)
 	code, text := runTool(t, false, "-audio", filepath.Join(root, "audio"), "-splice", filepath.Join(root, "splice"), "-splice-every", "1s", "-min-hours", "0", "-control-min", "1")
 	requireOutput(t, code, text, 0, "false_starts=0 ", "spliced_clips=", `control_keyword="AND THEN" control_hits=1 `, "PASS")
 	if strings.Contains(text, "spliced_heard=0") {
@@ -143,7 +456,7 @@ func TestSplicedPhrasesAreNotFalseStarts(t *testing.T) {
 func TestAFalseStartFails(t *testing.T) {
 	root := t.TempDir()
 	writeWAV(t, filepath.Join(root, "audio", "chapter"), "1-speech.wav", 1, 100)
-	writeWAV(t, filepath.Join(root, "audio", "chapter"), "2-start.wav", phraseSeconds, phraseSample)
+	writeWAV(t, filepath.Join(root, "audio", "chapter"), "2-start.wav", phraseSeconds, measureWakePhraseSample)
 	code, text := runTool(t, false, "-audio", filepath.Join(root, "audio"), "-min-hours", "0")
 	requireOutput(t, code, text, 1, "false_starts=1 ", "stage1_hits_in_speech=1 ", "FAIL")
 }
@@ -155,8 +468,8 @@ func TestAFalseStartFails(t *testing.T) {
 // it too.
 func TestStageTwoRefusalsAreCountedApart(t *testing.T) {
 	root := t.TempDir()
-	writeWAV(t, filepath.Join(root, "audio", "chapter"), "start.wav", phraseSeconds, phraseSample)
-	writeWAV(t, filepath.Join(root, "splice"), "start.wav", phraseSeconds, phraseSample)
+	writeWAV(t, filepath.Join(root, "audio", "chapter"), "start.wav", phraseSeconds, measureWakePhraseSample)
+	writeWAV(t, filepath.Join(root, "splice"), "start.wav", phraseSeconds, measureWakePhraseSample)
 	code, text := runTool(t, true, "-audio", filepath.Join(root, "audio"), "-min-hours", "0")
 	requireOutput(t, code, text, 1, "false_starts=0 ", "stage1_hits_in_speech=1 ", "UNKNOWN: no start phrase was spliced into the speech")
 	code, text = runTool(t, true, "-audio", filepath.Join(root, "audio"), "-min-hours", "0", "-splice", filepath.Join(root, "splice"), "-splice-every", "1ms")
@@ -173,7 +486,7 @@ func TestStageTwoRefusalsAreCountedApart(t *testing.T) {
 func TestTheControlMustFireToPass(t *testing.T) {
 	root := t.TempDir()
 	writeWAV(t, filepath.Join(root, "audio", "chapter"), "speech.wav", 3, 100)
-	writeWAV(t, filepath.Join(root, "splice"), "start.wav", phraseSeconds, phraseSample)
+	writeWAV(t, filepath.Join(root, "splice"), "start.wav", phraseSeconds, measureWakePhraseSample)
 	code, text := runTool(t, false, "-audio", filepath.Join(root, "audio"), "-splice", filepath.Join(root, "splice"), "-splice-every", "1s", "-min-hours", "0")
 	requireOutput(t, code, text, 1, "false_starts=0 ", "control_hits=0 ", `UNKNOWN: the common-keyword control heard "AND THEN" 0 times, fewer than 10`)
 
@@ -192,11 +505,11 @@ func TestTheControlMustFireToPass(t *testing.T) {
 func TestTheControlRunsTheSamePipeline(t *testing.T) {
 	root := t.TempDir()
 	speechWithCommonWord(t, filepath.Join(root, "audio", "chapter"), 1)
-	writeWAV(t, filepath.Join(root, "splice"), "start.wav", phraseSeconds, phraseSample)
+	writeWAV(t, filepath.Join(root, "splice"), "start.wav", phraseSeconds, measureWakePhraseSample)
 	var built []options
 	var fedSplice []*bool
 	var out bytes.Buffer
-	run([]string{"-audio", filepath.Join(root, "audio"), "-splice", filepath.Join(root, "splice"), "-splice-every", "1s", "-min-hours", "0",
+	runMeasureWake([]string{"-status-url", safeMeasureStatus(t), "-audio", filepath.Join(root, "audio"), "-splice", filepath.Join(root, "splice"), "-splice-every", "1s", "-min-hours", "0",
 		"-boost", "1.5", "-threshold", "0.2", "-decoys", "stop", "-control-keyword", "the man"}, &out, &out, func(o *options) (*local.Detector, error) {
 		built = append(built, *o)
 		fed := new(bool)
@@ -227,7 +540,7 @@ type spliceSpotter struct {
 }
 
 func (s spliceSpotter) Accept(samples []float32) bool {
-	if slices.Contains(samples, float32(phraseSample)/32768) {
+	if slices.Contains(samples, float32(measureWakePhraseSample)/32768) {
 		*s.fed = true
 	}
 	return s.markSpotter.Accept(samples)
@@ -282,7 +595,7 @@ func TestThePhrasesAreTheSpliceByDefault(t *testing.T) {
 	root := t.TempDir()
 	speechWithCommonWord(t, filepath.Join(root, "audio", "chapter"), 1)
 	for i := range 10 {
-		writeWAV(t, filepath.Join(root, "phrases", "person1-1m"), "start"+string(rune('a'+i))+".wav", phraseSeconds, phraseSample)
+		writeWAV(t, filepath.Join(root, "phrases", "person1-1m"), "start"+string(rune('a'+i))+".wav", phraseSeconds, measureWakePhraseSample)
 	}
 	code, text := runTool(t, false, "-audio", filepath.Join(root, "audio"), "-phrases", filepath.Join(root, "phrases"), "-splice-every", "1s", "-min-hours", "0", "-control-min", "1")
 	requireOutput(t, code, text, 0, "spliced_clips=", "control_hits=1 ", "cell=person1-1m clips=10 heard=10", "PASS")
@@ -297,7 +610,7 @@ func TestThePhrasesAreTheSpliceByDefault(t *testing.T) {
 func TestTooLittleIsUnknown(t *testing.T) {
 	root := t.TempDir()
 	writeWAV(t, filepath.Join(root, "audio", "chapter"), "speech.wav", 1, 100)
-	writeWAV(t, filepath.Join(root, "phrases", "person1-1m"), "start.wav", phraseSeconds, phraseSample)
+	writeWAV(t, filepath.Join(root, "phrases", "person1-1m"), "start.wav", phraseSeconds, measureWakePhraseSample)
 	code, text := runTool(t, false, "-audio", filepath.Join(root, "audio"), "-phrases", filepath.Join(root, "phrases"))
 	requireOutput(t, code, text, 1, "UNKNOWN: 0.000 h of audio, fewer than 10 h", "cell=person1-1m clips=1 heard=1", "UNKNOWN: cell person1-1m holds 1 clips, fewer than 10")
 	if !strings.HasSuffix(strings.TrimSpace(text), "UNKNOWN") {
@@ -315,7 +628,7 @@ func TestTooLittleIsUnknown(t *testing.T) {
 func TestParallelDetectorsCountEveryStream(t *testing.T) {
 	root := t.TempDir()
 	for _, stream := range []string{"one", "two", "three"} {
-		writeWAV(t, filepath.Join(root, "audio", stream), "start.wav", phraseSeconds, phraseSample)
+		writeWAV(t, filepath.Join(root, "audio", stream), "start.wav", phraseSeconds, measureWakePhraseSample)
 	}
 	code, text := runTool(t, false, "-audio", filepath.Join(root, "audio"), "-min-hours", "0", "-parallel", "2")
 	requireOutput(t, code, text, 1, "audio_files=3 ", "false_starts=3 ", "stage1_hits_in_speech=3 ")
@@ -326,7 +639,7 @@ func TestParallelDetectorsCountEveryStream(t *testing.T) {
 func TestPhraseCellsAreCounted(t *testing.T) {
 	root := t.TempDir()
 	for i := range 10 {
-		writeWAV(t, filepath.Join(root, "phrases", "heard"), "start"+string(rune('a'+i))+".wav", phraseSeconds, phraseSample)
+		writeWAV(t, filepath.Join(root, "phrases", "heard"), "start"+string(rune('a'+i))+".wav", phraseSeconds, measureWakePhraseSample)
 		writeWAV(t, filepath.Join(root, "phrases", "missed"), "start"+string(rune('a'+i))+".wav", 0.5, 100)
 	}
 	code, text := runTool(t, false, "-phrases", filepath.Join(root, "phrases"))
@@ -339,7 +652,7 @@ func TestPhraseCellsAreCounted(t *testing.T) {
 // refusals kept a near miss out.
 func TestEachClipIsListed(t *testing.T) {
 	root := t.TempDir()
-	writeWAV(t, filepath.Join(root, "phrases", "cell"), "a.wav", phraseSeconds, phraseSample)
+	writeWAV(t, filepath.Join(root, "phrases", "cell"), "a.wav", phraseSeconds, measureWakePhraseSample)
 	writeWAV(t, filepath.Join(root, "phrases", "cell"), "b.wav", 0.5, 100)
 	code, text := runTool(t, true, "-phrases", filepath.Join(root, "phrases"), "-each", "-min-cell", "1", "-min-hit-rate", "0")
 	requireOutput(t, code, text, 0, "clip=cell/a.wav stage1=1 heard=false", "clip=cell/b.wav stage1=0 heard=false")
