@@ -145,6 +145,22 @@ func TestMeasureWakePrintsUnknownWhenRecordingStartsDuringTheRun(t *testing.T) {
 	requireOutput(t, code, out.String(), 1, "UNKNOWN: refusing to run while recording")
 }
 
+func TestMeasureWakePrintsPartialCountsWhenStatusReadFails(t *testing.T) {
+	root := t.TempDir()
+	writeWAV(t, filepath.Join(root, "audio", "chapter"), "speech.wav", 1, 100)
+	status := newMeasurementStatus("http://status.invalid")
+	status.failure = fmt.Errorf("status read failed")
+	o := &options{audio: filepath.Join(root, "audio"), detector: fakeDetector(false), status: status, parallel: 1}
+	var out bytes.Buffer
+	_, err := measureFalseStarts(o, &out)
+	if err == nil {
+		t.Fatal("status failure did not stop the measurement")
+	}
+	if !strings.Contains(out.String(), "audio_files=1") || !strings.Contains(out.String(), "interrupted=true") {
+		t.Fatalf("partial output %q lacks counts and interruption", out.String())
+	}
+}
+
 func requireOutput(t *testing.T, code int, text string, wantCode int, want ...string) {
 	t.Helper()
 	if code != wantCode {

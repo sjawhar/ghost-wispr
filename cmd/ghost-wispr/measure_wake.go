@@ -517,7 +517,13 @@ func measureFalseStarts(o *options, out io.Writer) (string, error) {
 	started := cpuTime()
 	total, err := countAll(o, all, spliced, spliceEvery)
 	if err != nil {
-		return "", err
+		hours := float64(total.samples) / local.SampleRate / 3600
+		perHour := 0.0
+		if hours > 0 {
+			perHour = float64(total.falseStarts) / hours
+		}
+		_, _ = fmt.Fprintf(out, "audio_files=%d audio_hours=%.3f false_starts=%d false_starts_per_hour=%.3f interrupted=true\n", total.files, hours, total.falseStarts, perHour)
+		return "UNKNOWN", err
 	}
 	used := cpuTime() - started
 	// The control runs after the listener, so the CPU above is the listener's.

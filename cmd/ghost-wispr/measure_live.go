@@ -87,6 +87,9 @@ func runMeasureTranscript(args []string, stdout, stderr io.Writer) int {
 		for _, positionOn := range positions {
 			results, err := streamMeasurement(context.Background(), audio, transcriptKeyterms(keytermsOn), statusURL, false)
 			if err != nil {
+				if results != nil {
+					_, _ = fmt.Fprintf(stdout, "keyterms=%s position=%s audio_hours=%.3f transcript_results=%d interrupted=true\n", onOff(keytermsOn), onOff(positionOn), float64(len(audio))/(2*local.SampleRate*3600), len(results.Text))
+				}
 				_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
 				return 1
 			}
@@ -348,7 +351,7 @@ func streamMeasurement(ctx context.Context, audio []byte, keyterms []string, sta
 	for _, part := range parts {
 		results.prepare(part.offset)
 		if err := streamMeasurementPart(ctx, part.audio, key, &cfg, opts, results, statusURL); err != nil {
-			return nil, err
+			return results, err
 		}
 	}
 	results.mu.Lock()
@@ -444,6 +447,9 @@ func runMeasureLabels(args []string, stdout, stderr io.Writer) int {
 
 	results, err := streamMeasurement(context.Background(), audio, nil, statusURL, true)
 	if err != nil {
+		if results != nil {
+			_, _ = fmt.Fprintf(stdout, "vendor=deepgram transcript_results=%d diarization_words=%d interrupted=true\n", len(results.Text), len(results.Speakers))
+		}
 		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
 		return 1
 	}
