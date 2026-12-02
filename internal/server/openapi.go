@@ -866,11 +866,13 @@ func OpenAPISpec() map[string]any {
 										"type": "array",
 										"items": map[string]any{
 											"type":     "object",
-											"required": []string{"id", "issue_key", "holder", "state", "asked_at", "answer_written"},
+											"required": []string{"id", "issue_key", "holder", "kind", "target", "state", "asked_at", "answer_written"},
 											"properties": map[string]any{
-												"id":             map[string]any{"type": "string", "description": "The Envoy event id of the message that carried the question"},
-												"issue_key":      map[string]any{"type": "string", "description": "The issue the question is about"},
-												"holder":         map[string]any{"type": "string", "description": "The agent the question went to, as its Envoy address (session:<id>)"},
+												"id":             map[string]any{"type": "string", "description": "The Envoy event id of the message"},
+												"issue_key":      map[string]any{"type": "string", "description": "The issue the message is about"},
+												"holder":         map[string]any{"type": "string", "description": "The agent session the message reached, as its Envoy address (session:<id>); its reply is the answer"},
+												"kind":           map[string]any{"type": "string", "enum": []string{"question", "notice"}, "description": "question: it asks a reply; notice: it tells the agent something, and takes a reply when the agent sends one"},
+												"target":         map[string]any{"type": "string", "description": "What the message was sent to: an agent session (session:<id>) or an Envoy role (role:<name>), whose holder got it"},
 												"state":          map[string]any{"type": "string", "enum": []string{"working", "done", "cancelled", "replaced"}, "description": "working: no answer yet; done: the agent answered; cancelled: the exchange that asked ended before an answer; replaced: a later question to the same agent took its place"},
 												"asked_at":       map[string]any{"type": "string", "format": "date-time"},
 												"answered_at":    map[string]any{"type": "string", "format": "date-time", "description": "When the agent's answer came; absent until it does, and for a question asked before the unit kept it"},

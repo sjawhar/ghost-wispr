@@ -75,17 +75,17 @@ func decodeVoiceTasks(t *testing.T, rr *httptest.ResponseRecorder) []map[string]
 func TestVoiceTasksShowEachQuestionAndTheWrittenAnswer(t *testing.T) {
 	spoken, answered, dropped := voiceTaskAsked.Add(2*time.Minute), voiceTaskAsked.Add(time.Minute), voiceTaskAsked.Add(4*time.Minute)
 	store := voiceTasksStore(map[string][]storage.VoiceTask{"s1": {
-		{ID: "evt-1", SessionID: "s1", AskedAt: voiceTaskAsked, IssueKey: "ABC-12", Holder: "session:agent-7", State: storage.VoiceTaskDone, AnswerWritten: "It merged.\n<b>x</b> & more", SpokenAt: &spoken, AnsweredAt: &answered},
-		{ID: "evt-2", SessionID: "s1", AskedAt: voiceTaskAsked.Add(time.Minute), IssueKey: "ABC-13", Holder: "session:agent-8", State: storage.VoiceTaskWorking},
-		{ID: "evt-3", SessionID: "s1", AskedAt: voiceTaskAsked.Add(2 * time.Minute), IssueKey: "ABC-14", Holder: "session:agent-9", State: storage.VoiceTaskDone, AnswerWritten: "Not yet.", AnsweredAt: &spoken, DroppedAt: &dropped},
+		{ID: "evt-1", SessionID: "s1", AskedAt: voiceTaskAsked, IssueKey: "ABC-12", Holder: "session:agent-7", Kind: storage.VoiceTaskQuestion, Target: "session:agent-7", State: storage.VoiceTaskDone, AnswerWritten: "It merged.\n<b>x</b> & more", SpokenAt: &spoken, AnsweredAt: &answered},
+		{ID: "evt-2", SessionID: "s1", AskedAt: voiceTaskAsked.Add(time.Minute), IssueKey: "ABC-13", Holder: "session:agent-8", Kind: storage.VoiceTaskNotice, Target: "role:abc-controller", State: storage.VoiceTaskWorking},
+		{ID: "evt-3", SessionID: "s1", AskedAt: voiceTaskAsked.Add(2 * time.Minute), IssueKey: "ABC-14", Holder: "session:agent-9", Kind: storage.VoiceTaskQuestion, Target: "session:agent-9", State: storage.VoiceTaskDone, AnswerWritten: "Not yet.", AnsweredAt: &spoken, DroppedAt: &dropped},
 	}})
 
 	got := decodeVoiceTasks(t, getVoiceTasks(t, store, "", "", "s1"))
 
 	want := []map[string]any{
-		{"id": "evt-1", "issue_key": "ABC-12", "holder": "session:agent-7", "state": "done", "asked_at": "2026-11-19T09:30:00Z", "answered_at": "2026-11-19T09:31:00Z", "spoken_at": "2026-11-19T09:32:00Z", "answer_written": "It merged.\n<b>x</b> & more"},
-		{"id": "evt-2", "issue_key": "ABC-13", "holder": "session:agent-8", "state": "working", "asked_at": "2026-11-19T09:31:00Z", "answer_written": ""},
-		{"id": "evt-3", "issue_key": "ABC-14", "holder": "session:agent-9", "state": "done", "asked_at": "2026-11-19T09:32:00Z", "answered_at": "2026-11-19T09:32:00Z", "dropped_at": "2026-11-19T09:34:00Z", "answer_written": "Not yet."},
+		{"id": "evt-1", "issue_key": "ABC-12", "holder": "session:agent-7", "kind": "question", "target": "session:agent-7", "state": "done", "asked_at": "2026-11-19T09:30:00Z", "answered_at": "2026-11-19T09:31:00Z", "spoken_at": "2026-11-19T09:32:00Z", "answer_written": "It merged.\n<b>x</b> & more"},
+		{"id": "evt-2", "issue_key": "ABC-13", "holder": "session:agent-8", "kind": "notice", "target": "role:abc-controller", "state": "working", "asked_at": "2026-11-19T09:31:00Z", "answer_written": ""},
+		{"id": "evt-3", "issue_key": "ABC-14", "holder": "session:agent-9", "kind": "question", "target": "session:agent-9", "state": "done", "asked_at": "2026-11-19T09:32:00Z", "answered_at": "2026-11-19T09:32:00Z", "dropped_at": "2026-11-19T09:34:00Z", "answer_written": "Not yet."},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("voice tasks =\n%v\nwant\n%v", got, want)

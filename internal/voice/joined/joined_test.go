@@ -31,7 +31,7 @@ func TestJoinAndLeaveMessages(t *testing.T) {
 	}
 	membership := members[0].ID
 	welcome := r.agents.to("agent-1")[0]
-	if !welcome.NoReply || welcome.InReplyTo == "" {
+	if welcome.Reply != envoy.ReplyNone || welcome.InReplyTo == "" {
 		t.Fatalf("the join's answer %+v, want a notice in reply to the join", welcome)
 	}
 	for _, want := range []string{"sess-1", "https://recorder.example/api/sessions/sess-1", "ghost-wispr floor", "ghost-wispr leave"} {
@@ -160,7 +160,7 @@ func TestPointerHoldsNoWords(t *testing.T) {
 			t.Errorf("the pointer does not say %q:\n%s", want, pointer.Message)
 		}
 	}
-	if !pointer.NoReply {
+	if pointer.Reply != envoy.ReplyNone {
 		t.Error("the pointer asks the agent for a reply")
 	}
 }

@@ -56,7 +56,7 @@ func TestSolNamedKeyAllowsLaterSentencesWithoutTheKey(t *testing.T) {
 }
 
 // TestSolExplicitAskReachesUnresponsiveHolder: ask_agent sends the question
-// to the holder issue_holder found, live or unresponsive, and keeps a
+// to the holder issue_agents found, live or unresponsive, and keeps a
 // working task for the meeting, the issue and the holder.
 func TestSolExplicitAskReachesUnresponsiveHolder(t *testing.T) {
 	for _, state := range []envoy.SessionState{envoy.StateLive, envoy.StateUnresponsive} {

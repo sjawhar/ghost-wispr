@@ -19,7 +19,11 @@ func (e *envoyReport) line() string {
 		}
 		return text
 	}
-	return fmt.Sprintf("%+.2f s Envoy %s to %s [dry] event %s: %s", e.AfterTo, e.Act, e.Session, e.EventID, oneLine(e.Text))
+	to := e.Session
+	if e.Role != "" {
+		to = "role " + e.Role + " (" + e.Session + ")"
+	}
+	return fmt.Sprintf("%+.2f s Envoy %s to %s [dry] event %s: %s", e.AfterTo, e.Act, to, e.EventID, oneLine(e.Text))
 }
 
 // oneLine is text with its line breaks as " / ".

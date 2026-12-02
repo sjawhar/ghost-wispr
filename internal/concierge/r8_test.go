@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/genai"
 
@@ -13,27 +14,29 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
-// TestAQuestionToAnAgentIsAtMost300Characters: R7 bounds the words a
-// question carries out of the unit to 300 characters. A question of 300 goes;
-// one of 301 sends nothing and records no task.
-func TestAQuestionToAnAgentIsAtMost300Characters(t *testing.T) {
+// TestAQuestionToAnAgentIsWithinR7sBounds: R7 bounds what a message carries
+// out of the unit: the model's request at most maxRequestChars, the whole
+// message at most 1,500 characters. A request of maxRequestChars goes; one
+// character more sends nothing and records no task. (The 300 characters
+// quoted from the room are the model's to keep, as its tools tell it.)
+func TestAQuestionToAnAgentIsWithinR7sBounds(t *testing.T) {
 	r := newRig(t)
 	r.name(t, "agent-7")
-	long := strings.Repeat("é", 301)
+	long := strings.Repeat("é", maxRequestChars+1)
 	if result := r.run(t, "ask_agent", map[string]string{"session": "agent-7", "question": long}); result["error"] == nil {
-		t.Fatalf("a question of 301 characters was sent: %v", result)
+		t.Fatalf("a request of %d characters was sent: %v", maxRequestChars+1, result)
 	}
 	if len(r.agents.sent) != 0 {
-		t.Fatalf("sent %d messages for a question of 301 characters", len(r.agents.sent))
+		t.Fatalf("sent %d messages for a request of %d characters", len(r.agents.sent), maxRequestChars+1)
 	}
 	if tasks, err := r.store.VoiceTasks("meeting-1"); err != nil || len(tasks) != 0 {
 		t.Fatalf("tasks = %+v, %v; want none", tasks, err)
 	}
 	if result := r.run(t, "ask_agent", map[string]string{"session": "agent-7", "question": long[:len(long)-len("é")]}); result["error"] != nil {
-		t.Fatalf("a question of 300 characters was refused: %v", result)
+		t.Fatalf("a request of %d characters was refused: %v", maxRequestChars, result)
 	}
-	if len(r.agents.sent) != 1 {
-		t.Fatalf("sent %d messages for a question of 300 characters, want 1", len(r.agents.sent))
+	if len(r.agents.sent) != 1 || utf8.RuneCountInString(r.agents.sent[0].Message) > maxMessageChars {
+		t.Fatalf("sent %+v, want one message within %d characters", r.agents.sent, maxMessageChars)
 	}
 }
 
@@ -373,7 +376,7 @@ func TestAnExplicitAskQueuesForAnUnresponsiveHolder(t *testing.T) {
 			delete(r.agents.states, "agent-7") // Envoy calls it gone; Dispatch's judgment wins.
 		}
 		r.model.turns = [][]*genai.GenerateContentResponse{
-			{chunk(call("c1", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+			{chunk(call("c1", "issue_agents", map[string]any{"key": "ABC-12"}, ""))},
 			{chunk(call("c2", "ask_agent", map[string]any{"session": "agent-7", "question": "is the tap merged", "issue_key": "ABC-12"}, ""))},
 			{chunk(text("ABC-12 is in review."))},
 		}

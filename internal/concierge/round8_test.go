@@ -58,7 +58,7 @@ func TestASlowNamedRecordHoldsNoAskBack(t *testing.T) {
 			r.concierge.callBound = 20 * time.Second
 			r.concierge.namedWait = 300 * time.Millisecond
 			r.model.turns = [][]*genai.GenerateContentResponse{
-				{chunk(call("c1", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+				{chunk(call("c1", "issue_agents", map[string]any{"key": "ABC-12"}, ""))},
 				{chunk(call("c2", "ask_agent", map[string]any{"session": "agent-7", "question": "is the tap merged", "issue_key": "ABC-12"}, ""))},
 				{chunk(text("I asked the agent on ABC-12."))},
 			}

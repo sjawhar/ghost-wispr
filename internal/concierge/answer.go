@@ -30,7 +30,8 @@ Do what the person asks:
 - Read before you answer. Dispatch is the team's issue tracker: search it, and read an issue, its documents and its events. The meeting's transcript, the answers you hold and your own state are yours to read too.
 - An agent's answer to a question you sent is held until someone asks for it. When someone asks what an agent said or found, asks what you have, or tells you to go ahead, speak that answer with speak_held, also when it was spoken before: never say an agent's answer in your own words. Your state lists the answers you hold, and which were spoken: on "go ahead", speak one that was not spoken yet, unless the person names another.
 - For a question about you, Wispr, or about your light, your sounds or your commands, use your state and wispr_help.
-- Ask an agent only what only it knows. Find who works on an issue with issue_holder, ask with ask_agent, then say in one sentence that you asked and that a sound plays when its answer comes.
+- Ask an agent only what only it knows. Find who works on an issue with issue_agents, or any agent session or role with find_agents. Ask with ask_agent, then say in one sentence that you asked and that a sound plays when its answer comes.
+- When the room wants an agent to know something, such as a decision or a note, tell it with tell_agent, then say in one sentence whom you told. A role such as a project's Legion controller takes requests for new work.
 - If the words were not for you (people talking to each other), call end_quietly and say nothing. Words that give you a task are for you, even said as a remark ("Wispr can check that for us"): do the task, reading the meeting's last minutes for what to check, or say in a few words that you will.
 - You cannot change anything in Dispatch. If someone asks you to change something, say that you cannot do that yet.
 
@@ -64,8 +65,8 @@ const (
 	// spend the turn.
 	lookupBound = 2 * time.Second
 	callBound   = 3 * time.Second
-	// holderBound bounds issue_holder's whole read of an unclaimed issue:
-	// its role holders, its events a page at a time, and Envoy's lookups.
+	// holderBound bounds issue_agents' reads after the issue's: its role
+	// holders, and Envoy's lookups of the sessions it lists.
 	holderBound = callBound
 	// keywordBound bounds Dispatch's keyword search, which answers in about
 	// 0.2 to 1.0 s.
@@ -219,9 +220,9 @@ func (c *Concierge) answer(parent context.Context, x *voice.Exchange, turn strin
 		c.logger.Warn("concierge's model failed after it spoke", "error", err)
 		err = nil
 	}
-	switch {
-	case t.askedAgent():
-		x.Outcome = voice.OutcomeAskedAgent
+	switch sent := t.sentAgent(); {
+	case sent != "":
+		x.Outcome = sent
 	case len(said) > 0 && strings.HasSuffix(strings.TrimSpace(said[len(said)-1]), "?"):
 		x.Outcome = voice.OutcomeAskedBack
 	default:
@@ -257,10 +258,10 @@ type turnRun struct {
 
 	mu sync.Mutex
 	// quiet: the model ended the turn in silence (end_quietly). asked: a
-	// question went to an agent, about askedKey. heldKey is the issue of a
-	// held answer spoken.
-	quiet, asked      bool
-	askedKey, heldKey string
+	// question went to an agent; told: a notice did; either about
+	// askedKey. heldKey is the issue of a held answer spoken.
+	quiet, asked, told bool
+	askedKey, heldKey  string
 }
 
 func (t *turnRun) ended() bool {
@@ -294,10 +295,18 @@ func (t *turnRun) earFailed(ctx context.Context, reason string) error {
 	return t.sp.sayText(ctx, fallback, voice.Fact)
 }
 
-func (t *turnRun) askedAgent() bool {
+// sentAgent is the outcome of what the turn sent agents: a question, a
+// notice, or nothing ("").
+func (t *turnRun) sentAgent() voice.QuestionOutcome {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.asked
+	switch {
+	case t.asked:
+		return voice.OutcomeAskedAgent
+	case t.told:
+		return voice.OutcomeToldAgent
+	}
+	return ""
 }
 
 // issueKey is the issue the turn was about, for the question log: the one

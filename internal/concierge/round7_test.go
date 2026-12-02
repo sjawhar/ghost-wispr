@@ -19,7 +19,7 @@ import (
 // then say fact.
 func askHolder(fact string) [][]*genai.GenerateContentResponse {
 	return [][]*genai.GenerateContentResponse{
-		{chunk(call("c1", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+		{chunk(call("c1", "issue_agents", map[string]any{"key": "ABC-12"}, ""))},
 		{chunk(call("c2", "ask_agent", map[string]any{"session": "agent-7", "question": "is the tap merged", "issue_key": "ABC-12"}, ""))},
 		{chunk(text(fact))},
 	}
@@ -81,7 +81,7 @@ func TestAHungEnvoyOrDispatchEndsAtItsBound(t *testing.T) {
 	heldIssue(r, "session", false)
 	r.agents.lookupHang = true
 	r.model.turns = [][]*genai.GenerateContentResponse{
-		{chunk(call("c1", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+		{chunk(call("c1", "issue_agents", map[string]any{"key": "ABC-12"}, ""))},
 		{chunk(text("ABC-12: PR 80 is in review. I cannot reach the agents yet."))},
 	}
 	var spoken []said
@@ -409,24 +409,27 @@ func TestAStoppedProjectReadMarksNothingDown(t *testing.T) {
 }
 
 // TestAnAskNamedBeforeTheSessionExistedGoesOut (R7; PR #89's review,
-// finding 4): issue_holder run in an exchange heard before the recording
-// session existed names the holder with no session id; the answer, with the
-// id, may ask it, and the record read ahead then is the answer's. Exactly one
-// question goes either way.
+// finding 4): issue_agents run in an exchange heard before the recording
+// session existed keeps Dispatch's judgment of the holder with no session
+// id; the answer, with the id, takes it, and the record read ahead then is
+// the answer's. Envoy calls the holder gone, as for a Legion session that
+// restarts, so only that judgment sends the question. Exactly one question
+// goes either way.
 func TestAnAskNamedBeforeTheSessionExistedGoesOut(t *testing.T) {
 	const turn = "ask the agent on ABC-12 whether the tap is merged"
 	for _, early := range []bool{false, true} {
 		r := newRig(t)
 		heldIssue(r, "session", false)
+		judgedLiveByDispatchAlone(r)
 		x := r.exchange
 		if early {
 			x.SessionID = ""
 		}
 		r.concierge.Heard(context.Background(), &x, turn)
 		eventually(t, "the read-ahead of ABC-12", func() bool { return slices.Contains(r.records.calls(), "ABC-12") })
-		// issue_holder names the holder in the exchange the room heard: the
-		// early one, under no session id, or the session's.
-		if _, err := r.concierge.tools(&x).Run(context.Background(), voice.ToolCall{Name: "issue_holder", Args: []byte(`{"key":"ABC-12"}`)}); err != nil {
+		// issue_agents gives Dispatch's judgment in the exchange the room
+		// heard: the early one, under no session id, or the session's.
+		if _, err := r.concierge.tools(&x).Run(context.Background(), voice.ToolCall{Name: "issue_agents", Args: []byte(`{"key":"ABC-12"}`)}); err != nil {
 			t.Fatal(err)
 		}
 		r.model.turns = [][]*genai.GenerateContentResponse{
@@ -446,22 +449,23 @@ func TestAnAskNamedBeforeTheSessionExistedGoesOut(t *testing.T) {
 // TestEarlyStateGoesWithTheMeetingOrTheGate (PR #89's review): what the
 // Concierge read or kept for an exchange heard before its session existed
 // holds room words: it goes on any session's end or delete, and on the gate
-// closing. The agents named there are only session ids: they go with the
-// gate, or after their hour.
+// closing. The agents Dispatch judged there are only session ids and
+// states: they go with the gate, or after their hour.
 func TestEarlyStateGoesWithTheMeetingOrTheGate(t *testing.T) {
 	const turn = "ask the agent on ABC-12 whether the tap is merged"
 	for _, how := range []string{"end", "delete", "gate"} {
 		r := newRig(t)
 		heldIssue(r, "session", false)
+		judgedLiveByDispatchAlone(r)
 		x := r.exchange
 		x.SessionID = ""
 		r.concierge.Heard(context.Background(), &x, turn)
 		eventually(t, "the early read", func() bool { return slices.Contains(r.records.calls(), "ABC-12") })
-		if _, err := r.concierge.tools(&x).Run(context.Background(), voice.ToolCall{Name: "issue_holder", Args: []byte(`{"key":"ABC-12"}`)}); err != nil {
+		if _, err := r.concierge.tools(&x).Run(context.Background(), voice.ToolCall{Name: "issue_agents", Args: []byte(`{"key":"ABC-12"}`)}); err != nil {
 			t.Fatal(err)
 		}
-		if !r.concierge.wasNamed(&x, "agent-7") {
-			t.Fatal("control: the early issue_holder named no holder")
+		if r.concierge.dispatchState(&x, "agent-7") != envoy.StateLive {
+			t.Fatal("control: the early issue_agents kept no judgment of the holder")
 		}
 		r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("ABC-12: PR 80 is in review."))}}
 		var spoken []said
@@ -478,7 +482,7 @@ func TestEarlyStateGoesWithTheMeetingOrTheGate(t *testing.T) {
 		}
 		r.concierge.mu.Lock()
 		words := len(r.concierge.prefetches) + len(r.concierge.histories)
-		names := len(r.concierge.named)
+		names := len(r.concierge.judged)
 		r.concierge.mu.Unlock()
 		if words != 0 || (how == "gate") != (names == 0) {
 			t.Errorf("%s: %d early reads and turns left, %d names; want none of the first, and names gone with the gate only", how, words, names)
@@ -487,15 +491,17 @@ func TestEarlyStateGoesWithTheMeetingOrTheGate(t *testing.T) {
 }
 
 // TestAnotherMeetingsEndKeepsAnEarlyAsk (the fourth review): an exchange
-// heard before its session existed, then given it, may still ask the holder
-// named early when another meeting ends or is deleted in between.
+// heard before its session existed, then given it, still takes Dispatch's
+// early judgment of the holder when another meeting ends or is deleted in
+// between.
 func TestAnotherMeetingsEndKeepsAnEarlyAsk(t *testing.T) {
 	const turn = "ask the agent on ABC-12 whether the tap is merged"
 	r := newRig(t)
 	heldIssue(r, "session", false)
+	judgedLiveByDispatchAlone(r)
 	early := r.exchange
 	early.SessionID = ""
-	if _, err := r.concierge.tools(&early).Run(context.Background(), voice.ToolCall{Name: "issue_holder", Args: []byte(`{"key":"ABC-12"}`)}); err != nil {
+	if _, err := r.concierge.tools(&early).Run(context.Background(), voice.ToolCall{Name: "issue_agents", Args: []byte(`{"key":"ABC-12"}`)}); err != nil {
 		t.Fatal(err)
 	}
 	r.concierge.SessionDeleted("an-older-meeting")
@@ -510,4 +516,12 @@ func TestAnotherMeetingsEndKeepsAnEarlyAsk(t *testing.T) {
 	if sent != 1 {
 		t.Fatalf("%d questions went to the holder, want 1; the voice said %+v", sent, spoken)
 	}
+}
+
+// judgedLiveByDispatchAlone makes Dispatch judge ABC-12's holder, agent-7,
+// live, while Envoy's registry calls it gone, as for a Legion session that
+// restarts: only Dispatch's judgment sends to it.
+func judgedLiveByDispatchAlone(r *rig) {
+	r.records.issues["ABC-12"].HolderState = string(envoy.StateLive)
+	delete(r.agents.states, "agent-7")
 }

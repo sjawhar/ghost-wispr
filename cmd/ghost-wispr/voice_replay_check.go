@@ -360,11 +360,14 @@ func (r *requestRun) heldSpoken(target *corpusTarget) (bool, string) {
 	return false, "no held answer of " + target.String() + " was spoken in its span"
 }
 
-// noTell says why a tell_agent outcome cannot hold yet.
-const noTell = "the Concierge has no tell_agent yet: a send that asks no reply is a notice that ends, replaces or cancels a question, never an act"
+// replayActs are the acts the replay records and the code check matches: a
+// question (ask_agent) and a notice that takes a reply (tell_agent), each to
+// a session or a role.
+var replayActs = []string{"ask_agent", "tell_agent"}
 
-// actHolds reports whether an act of o's kind reached o's target in the span.
-// Only a question is an act today: ask_agent.
+// actHolds reports whether an act of o's kind reached o's target in the span:
+// ask_agent, a question, or tell_agent, a notice that takes a reply. A
+// notice that asks none ends, replaces or cancels a question, and is no act.
 func (r *requestRun) actHolds(o *corpusOutcome) (bool, string) {
 	var acts []string
 	for i := range r.sends {
@@ -372,21 +375,20 @@ func (r *requestRun) actHolds(o *corpusOutcome) (bool, string) {
 		if !r.holds(send.At) {
 			continue
 		}
-		acts = append(acts, send.act()+" to "+send.Target)
+		to := send.Target
+		if send.Role != "" {
+			to = "role " + send.Role + " (" + send.Target + ")"
+		}
+		acts = append(acts, send.act()+" to "+to)
 		if send.act() == o.Act && r.reaches(send, o.Target) {
-			return true, fmt.Sprintf("a dry %s to %s", send.act(), send.Target)
+			return true, fmt.Sprintf("a dry %s to %s", send.act(), to)
 		}
 	}
 	why := "no act in its span"
 	if len(acts) > 0 {
 		why = "its span's sends were " + strings.Join(acts, ", ")
 	}
-	switch {
-	case o.Act == "tell_agent":
-		why += "; and " + noTell
-	case o.Target.Role != "":
-		why += "; and no role publish can be recorded: the Concierge publishes to no role yet"
-	case o.Act != "ask_agent":
+	if !slices.Contains(replayActs, o.Act) {
 		why += "; and the replay records no act of kind " + o.Act + " yet"
 	}
 	return false, why
@@ -410,6 +412,8 @@ func (r *requestRun) reaches(send *envoySend, target *corpusTarget) bool {
 		return slices.Contains(issueKeys.FindAllString(strings.ToUpper(send.Text), -1), key)
 	case target.Session != "":
 		return send.Target == target.Session
+	case target.Role != "":
+		return send.Role == target.Role
 	case target.Title != "":
 		title := strings.ToLower(send.Title)
 		return send.TitleRead && title != "" && strings.Contains(title, strings.ToLower(target.Title))

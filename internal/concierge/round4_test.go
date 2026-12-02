@@ -41,19 +41,23 @@ func TestAReplyToTheRequestLandsAfterTheMeetingEnded(t *testing.T) {
 
 // TestAReplyLandsAfterTheMeetingEndedWhenItsRekeyFailed: the task kept its
 // local id; the meeting ends while the question is sent; the reply that names
-// the question's event still lands.
+// the question's event comes again while the rekey fails, and lands once it
+// does, under the event.
 func TestAReplyLandsAfterTheMeetingEndedWhenItsRekeyFailed(t *testing.T) {
 	r := newRig(t)
-	r.concierge.store = failingRekey{r.store}
+	ledger := &failingRekeys{Store: r.store, failing: true}
+	r.concierge.store = ledger
 	r.name(t, "agent-7")
 	r.agents.onSend = func(context.Context, string) error { return r.concierge.SessionEnded("meeting-1") }
 	r.run(t, "ask_agent", map[string]string{"session": "agent-7", "question": "q"})
-	if err := r.concierge.Deliver(context.Background(), &envoy.Message{EventID: "m", SourceSession: "agent-7", InReplyTo: "evt-1", Text: "late"}); err != nil {
-		t.Fatal(err)
+	late := &envoy.Message{EventID: "m", SourceSession: "agent-7", InReplyTo: "evt-1", Text: "late"}
+	if err := r.concierge.Deliver(context.Background(), late); err == nil {
+		t.Fatal("the reply answered done while the rekey fails, want it to come again")
 	}
-	tasks, err := r.store.VoiceTasks("meeting-1")
-	if err != nil || len(tasks) != 1 || tasks[0].AnswerWritten != "late" {
-		t.Fatalf("tasks = %+v, %v; want the late answer kept", tasks, err)
+	ledger.release()
+	deliverUntilTaken(t, r.concierge, late)
+	if task, err := r.store.VoiceTask("evt-1"); err != nil || task.AnswerWritten != "late" {
+		t.Fatalf("task evt-1 = %+v, %v; want the late answer kept", task, err)
 	}
 }
 
@@ -204,8 +208,8 @@ func TestASessionTitleIsSpokenWithoutEmoji(t *testing.T) {
 	const title = "🍓 PI:\u200d Deploy the unit \u0007🚀"
 	r.records.issues["ABC-12"] = claimed("ABC-12", "session", "agent-7", title)
 	r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: envoy.StateLive, Title: title}
-	if holder := r.run(t, "issue_holder", map[string]string{"key": "ABC-12"}); holder["title"] != "PI: Deploy the unit" {
-		t.Errorf("holder title = %q", holder["title"])
+	if title := claimTitle(r.run(t, "issue_agents", map[string]string{"key": "ABC-12"})); title != "PI: Deploy the unit" {
+		t.Errorf("claim title = %q", title)
 	}
 	r.records.issues["ABC-13"] = &dispatch.Issue{Key: "ABC-13", Status: "backlog"}
 	r.records.events["ABC-13"] = []dispatch.Event{{Type: "comment.created", CreatedAt: testNow, Actor: actor("session", "agent-7", title)}}

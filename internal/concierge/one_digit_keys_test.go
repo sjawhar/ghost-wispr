@@ -132,7 +132,7 @@ func TestAOneDigitKeyIsAnsweredFromItsRecord(t *testing.T) {
 	r = newRig(t)
 	oneDigitIssue(r)
 	r.model.turns = [][]*genai.GenerateContentResponse{
-		{chunk(call("c1", "issue_holder", map[string]any{"key": "INFRA-7"}, ""))},
+		{chunk(call("c1", "issue_agents", map[string]any{"key": "INFRA-7"}, ""))},
 		{chunk(call("c2", "ask_agent", map[string]any{"session": "agent-7", "question": "Is it merged?", "issue_key": "INFRA-7"}, ""))},
 		{chunk(text("INFRA-7 is in progress."))},
 	}

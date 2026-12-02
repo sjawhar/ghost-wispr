@@ -319,7 +319,7 @@ func (clipTimer) close() {}
 const issueHolderUsage = "usage: ghost-wispr issue-holder KEY"
 
 // runIssueHolderCommand is ghost-wispr issue-holder KEY: the Concierge's
-// issue_holder tool for KEY, run as the voice runs it, with the unit's
+// issue_agents tool for KEY, run as the voice runs it, with the unit's
 // Dispatch token and Envoy's registry, for the acceptance driver. It prints
 // the tool's answer and a newline. An answer that is an error, such as a
 // token Dispatch refuses, exits 1 with it on stderr, after the Concierge's
@@ -328,7 +328,7 @@ const issueHolderUsage = "usage: ghost-wispr issue-holder KEY"
 // It runs beside the running unit and changes nothing of it. It opens no
 // Envoy session, since the unit holds the unit's, and only reads the unit's
 // database, for the unit's own session id. The Concierge's question ledger,
-// which issue_holder does not write, is a scratch database of its own.
+// which issue_agents does not write, is a scratch database of its own.
 func runIssueHolderCommand(ctx context.Context, args []string, configPath string, stdout, stderr io.Writer) int {
 	if len(args) != 2 {
 		_, _ = fmt.Fprintln(stderr, issueHolderUsage)
@@ -405,6 +405,10 @@ func (r envoyRegistry) ID() string { return r.id }
 
 func (envoyRegistry) Send(context.Context, *envoy.SendRequest) (envoy.SendResult, error) {
 	return envoy.SendResult{}, errors.New("issue-holder asks no agent")
+}
+
+func (envoyRegistry) Publish(context.Context, *envoy.PublishRequest) (envoy.PublishResult, error) {
+	return envoy.PublishResult{}, errors.New("issue-holder tells no role")
 }
 
 // unitEnvoySession reads the unit's own Envoy session id from its database

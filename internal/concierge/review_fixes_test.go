@@ -98,20 +98,24 @@ type failingRekey struct{ *storage.SQLiteStore }
 func (failingRekey) RekeyVoiceTask(string, string) error { return errors.New("database is locked") }
 
 // TestAReplyFindsATaskWhoseRekeyFailed: when the task keeps its local id,
-// the reply that names the question's event still finds it, and so does
-// task_status.
+// task_status still finds it by the question's event, and the reply that
+// names the event comes again (errStillWriting) and stores nothing, rather
+// than be judged by a row whose id the rekey still has to change.
 func TestAReplyFindsATaskWhoseRekeyFailed(t *testing.T) {
 	r := newRig(t)
 	r.concierge.store = failingRekey{r.store}
 	if result := r.ask(t, "agent-7", "is it merged", ""); result["task_id"] != "evt-1" {
 		t.Fatalf("ask_agent = %v, want the event id", result)
 	}
-	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("It merged."))}}
-	if err := r.concierge.Deliver(context.Background(), &envoy.Message{EventID: "r", SourceSession: "agent-7", InReplyTo: "evt-1", Text: "It merged."}); err != nil {
-		t.Fatal(err)
+	if status := r.run(t, "task_status", map[string]string{"id": "evt-1"}); status["state"] != "working" || status["task_id"] != "evt-1" {
+		t.Fatalf("task_status = %v, want the task, working, by its event", status)
 	}
-	if status := r.run(t, "task_status", map[string]string{"id": "evt-1"}); status["state"] != "done" || status["answer"] != "It merged." {
-		t.Fatalf("task_status = %v, want done with the answer", status)
+	err := r.concierge.Deliver(context.Background(), &envoy.Message{EventID: "r", SourceSession: "agent-7", InReplyTo: "evt-1", Text: "It merged."})
+	if !errors.Is(err, errStillWriting) {
+		t.Fatalf("the reply = %v, want errStillWriting, so that it comes again", err)
+	}
+	if status := r.run(t, "task_status", map[string]string{"id": "evt-1"}); status["state"] != "working" || status["answer"] != nil {
+		t.Fatalf("task_status = %v, want it working, with no answer", status)
 	}
 }
 
@@ -138,6 +142,7 @@ func TestAStopDuringTheSendKeepsTheQuestion(t *testing.T) {
 	if deadline <= 0 || deadline > sendTimeout {
 		t.Errorf("the send's deadline is %v away, want at most %v", deadline, sendTimeout)
 	}
+	r.settle(t)
 	if task, err := r.store.VoiceTask("evt-1"); err != nil || task.State != storage.VoiceTaskWorking {
 		t.Fatalf("task = %+v, %v; want the sent question kept, working", task, err)
 	}
@@ -167,7 +172,7 @@ func TestTheRoundAfterTheLastToolCallMayCallNone(t *testing.T) {
 	r.records.issues["ABC-12"] = claimed("ABC-12", "session", "agent-7", "Worker")
 	r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: envoy.StateLive}
 	for range maxToolCalls + 1 {
-		r.model.turns = append(r.model.turns, []*genai.GenerateContentResponse{chunk(call("c", "issue_holder", map[string]any{"key": "ABC-12"}, ""))})
+		r.model.turns = append(r.model.turns, []*genai.GenerateContentResponse{chunk(call("c", "issue_agents", map[string]any{"key": "ABC-12"}, ""))})
 	}
 	var spoken []said
 	if err := r.concierge.Answer(context.Background(), &r.exchange, "x", recorder(&spoken)); err == nil {
@@ -223,32 +228,6 @@ func TestNoAnnouncementForASessionDeletedDuringTheRewrite(t *testing.T) {
 	case answer := <-r.concierge.Answers():
 		t.Fatalf("announced an answer of a deleted meeting: %+v", answer)
 	case <-time.After(300 * time.Millisecond):
-	}
-}
-
-// TestAskAgentAsksOnlyASessionThisExchangeWasTold: the model may ask only a
-// session that issue_holder named in this exchange, so room speech, an
-// issue's text or an agent's answer cannot steer a question to any session.
-func TestAskAgentAsksOnlyASessionThisExchangeWasTold(t *testing.T) {
-	r := newRig(t)
-	r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: envoy.StateLive}
-	ask := map[string]string{"session": "agent-7", "question": "q"}
-	if result := r.run(t, "ask_agent", ask); result["error"] == nil || len(r.agents.sent) != 0 {
-		t.Fatalf("asked a session nobody named: %v", result)
-	}
-	r.name(t, "agent-7")
-	if result := r.run(t, "ask_agent", ask); result["error"] != nil || len(r.agents.sent) != 1 {
-		t.Fatalf("ask_agent of a named session = %v", result)
-	}
-	other := r.exchange
-	other.WakeAt = other.WakeAt.Add(time.Minute)
-	raw, _ := json.Marshal(ask)
-	result, err := r.concierge.tools(&other).Run(context.Background(), voice.ToolCall{Name: "ask_agent", Args: raw})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(result), "error") || len(r.agents.sent) != 1 {
-		t.Fatalf("another exchange asked a session it was never told: %s", result)
 	}
 }
 

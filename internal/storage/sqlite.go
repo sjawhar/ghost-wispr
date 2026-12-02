@@ -965,7 +965,9 @@ func (s *SQLiteStore) init(dbPath string) error {
 	// among the questions asked, a number and no words; a row from before the
 	// column existed keeps 0, asked first. answered_at is when the agent's
 	// answer came, and dropped_at when the room dropped it unheard; a row
-	// from before those columns has neither.
+	// from before those columns has neither. kind is question or notice, and
+	// target what the message went to ("session:<id>" or "role:<name>"); a
+	// row from before those columns is a question aimed at its holder.
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS voice_tasks (
 			id TEXT PRIMARY KEY,
@@ -973,6 +975,8 @@ func (s *SQLiteStore) init(dbPath string) error {
 			asked_at TEXT NOT NULL,
 			issue_key TEXT NOT NULL DEFAULT '',
 			holder TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL DEFAULT 'question' CHECK (kind IN ('question', 'notice')),
+			target TEXT NOT NULL DEFAULT '',
 			state TEXT NOT NULL DEFAULT 'working' CHECK (state IN ('working', 'done', 'cancelled', 'replaced')),
 			answer_written TEXT NOT NULL DEFAULT '',
 			spoken_at TEXT,
@@ -985,7 +989,10 @@ func (s *SQLiteStore) init(dbPath string) error {
 	`); err != nil {
 		return fmt.Errorf("create voice_tasks table: %w", err)
 	}
-	for _, column := range []string{"asked_number INTEGER NOT NULL DEFAULT 0", "answered_at TEXT", "dropped_at TEXT"} {
+	for _, column := range []string{
+		"asked_number INTEGER NOT NULL DEFAULT 0", "answered_at TEXT", "dropped_at TEXT",
+		"kind TEXT NOT NULL DEFAULT 'question' CHECK (kind IN ('question', 'notice'))", "target TEXT NOT NULL DEFAULT ''",
+	} {
 		if _, err := s.db.Exec(`ALTER TABLE voice_tasks ADD COLUMN ` + column); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("migrate voice_tasks %s: %w", strings.Fields(column)[0], err)
 		}

@@ -91,7 +91,7 @@ func issueTitle(client *dispatch.Client) func(context.Context, string) (string, 
 }
 
 // joinedAgentsOf is the roster as the Concierge lists it (list_joined_agents
-// and issue_holder); nil with no roster.
+// and issue_agents); nil with no roster.
 func joinedAgentsOf(roster *joined.Roster) func() []concierge.JoinedAgent {
 	if roster == nil {
 		return nil

@@ -42,6 +42,7 @@ func answerTurn(t *testing.T, r *rig, turn string) []said {
 	if err := r.concierge.Answer(context.Background(), &r.exchange, turn, recorder(&spoken)); err != nil {
 		t.Fatalf("Answer(%q): %v", turn, err)
 	}
+	r.settle(t)
 	return spoken
 }
 
@@ -139,7 +140,7 @@ func TestTheAskRunsBesideTheFacts(t *testing.T) {
 		}
 	}
 	r.model.turns = [][]*genai.GenerateContentResponse{
-		{chunk(call("c1", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+		{chunk(call("c1", "issue_agents", map[string]any{"key": "ABC-12"}, ""))},
 		{chunk(text(fact+" "), call("c2", "ask_agent", map[string]any{"session": "agent-7", "question": "is the tap merged", "issue_key": "ABC-12"}, ""))},
 		{chunk(text("I asked its agent."))},
 	}
@@ -244,14 +245,14 @@ func TestAskAgentMessage(t *testing.T) {
 		t.Fatalf("idempotency keys %q then %q, want one key reused", first, retry)
 	}
 	sent := r.agents.sent[0]
-	if sent.Target != "agent-7" || sent.NoReply {
+	if sent.Target != "agent-7" || sent.Reply != envoy.ReplyRequired {
 		t.Fatalf("send = %+v, want a reply asked of agent-7", sent)
 	}
-	want := "From the office meeting recorder (Ghost Wispr), on behalf of someone in the room it cannot identify.\n" +
-		"This is a read-only question. Make no change because of it unless a person confirms the change in Dispatch.\n\n" +
+	want := "From the office meeting recorder (Ghost Wispr), for a person in the meeting room. Your reply is read aloud in the room.\n\n" +
 		"Question about ABC-12: is the tap merged yet\n\n" +
-		"Asked in Ghost Wispr session meeting-1, 09:59:52 to 10:00:00 UTC (19:52 to 20:00 into the session's recording). Its transcript, which honours deletions: https://unit.example/api/sessions/meeting-1\n\n" +
-		"Reply to this message (envoy_send with in_reply_to) in three sentences or fewer. Your reply is read aloud in the room."
+		"Said in Ghost Wispr session meeting-1, 09:59:52 to 10:00:00 UTC (19:52 to 20:00 into the session's recording). Its transcript, which honours deletions: https://unit.example/api/sessions/meeting-1\n\n" +
+		"Reply to this message (envoy_send with in_reply_to) in three sentences or fewer.\n\n" +
+		informationLine
 	if sent.Message != want {
 		t.Fatalf("message =\n%s\nwant\n%s", sent.Message, want)
 	}
@@ -285,7 +286,7 @@ func TestARepeatedQuestionKeepsItsAnswer(t *testing.T) {
 	r.run(t, "ask_agent", ask)
 	asked := 0
 	for _, m := range r.agents.sent {
-		if !m.NoReply && strings.Contains(m.Message, ": is the tap merged\n") {
+		if m.Reply == envoy.ReplyRequired && strings.Contains(m.Message, ": is the tap merged\n") {
 			asked++
 		}
 	}
@@ -313,7 +314,7 @@ func TestARepeatedQuestionKeepsItsAnswer(t *testing.T) {
 	if task, err := r.store.VoiceTask(taskID); err != nil || task.State != storage.VoiceTaskWorking {
 		t.Fatalf("the retry's task %q = %+v, %v; want working", taskID, task, err)
 	}
-	if len(r.agents.sent) != 2 || r.agents.sent[1].NoReply || !strings.Contains(r.agents.sent[1].Message, "send that answer again") {
+	if len(r.agents.sent) != 2 || r.agents.sent[1].Reply != envoy.ReplyRequired || !strings.Contains(r.agents.sent[1].Message, "send that answer again") {
 		t.Fatalf("sent %+v; want, at once, the request to send the answer again", r.agents.sent)
 	}
 	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("Yes."))}}
@@ -326,14 +327,14 @@ func TestARepeatedQuestionKeepsItsAnswer(t *testing.T) {
 }
 
 // TestNothingSentToAPersonOrNone (c-ask-holder, R7): with {person} or
-// {none}, issue_holder names no session, so ask_agent sends nothing, even on
+// {none}, issue_agents names no session, so ask_agent sends nothing, even on
 // "ask", and the model answers from the record.
 func TestNothingSentToAPersonOrNone(t *testing.T) {
 	for _, holder := range []string{"person", "none"} {
 		r := newRig(t)
 		heldIssue(r, holder, false)
 		r.model.turns = [][]*genai.GenerateContentResponse{
-			{chunk(call("c1", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+			{chunk(call("c1", "issue_agents", map[string]any{"key": "ABC-12"}, ""))},
 			{chunk(call("c2", "ask_agent", map[string]any{"session": "agent-7", "question": "is the tap merged", "issue_key": "ABC-12"}, ""))},
 			{chunk(text("ABC-12: PR 80 is in review."))},
 		}
@@ -370,7 +371,7 @@ func TestLedgerStates(t *testing.T) {
 	}
 	notices := 0
 	for _, sent := range r.agents.sent {
-		if sent.NoReply {
+		if sent.Reply == envoy.ReplyNone {
 			notices++
 			if sent.InReplyTo != "evt-2" || !strings.Contains(sent.Message, "replaces it") {
 				t.Errorf("replace notice = %+v", sent)
@@ -386,13 +387,14 @@ func TestLedgerStates(t *testing.T) {
 	r.records.issues["OTHER-1"] = claimed("OTHER-1", "session", "agent-7", "Worker")
 	tools := r.concierge.tools(&other)
 	raw, _ := json.Marshal(map[string]string{"key": "OTHER-1"})
-	if _, err := tools.Run(context.Background(), voice.ToolCall{Name: "issue_holder", Args: raw}); err != nil {
+	if _, err := tools.Run(context.Background(), voice.ToolCall{Name: "issue_agents", Args: raw}); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ = json.Marshal(map[string]string{"session": "agent-7", "question": "fourth"})
 	if _, err := tools.Run(context.Background(), voice.ToolCall{Name: "ask_agent", Args: raw}); err != nil {
 		t.Fatal(err)
 	}
+	r.settle(t)
 	if task, _ := r.store.VoiceTask("evt-5"); task.State != storage.VoiceTaskWorking {
 		t.Fatalf("the question of another exchange replaced: evt-5 %s", task.State)
 	}
@@ -442,7 +444,7 @@ func TestLedgerStoresNoRoomWords(t *testing.T) {
 }
 
 // TestIssueHolderIsTheToolsAnswer: IssueHolder, for the acceptance driver,
-// answers exactly what the issue_holder tool answers.
+// answers exactly what the issue_agents tool answers.
 func TestIssueHolderIsTheToolsAnswer(t *testing.T) {
 	r := newRig(t)
 	heldIssue(r, "session", false)
@@ -451,7 +453,7 @@ func TestIssueHolderIsTheToolsAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(map[string]string{"key": "ABC-12"})
-	want, err := r.concierge.tools(&r.exchange).Run(context.Background(), voice.ToolCall{Name: "issue_holder", Args: raw})
+	want, err := r.concierge.tools(&r.exchange).Run(context.Background(), voice.ToolCall{Name: "issue_agents", Args: raw})
 	if err != nil {
 		t.Fatal(err)
 	}

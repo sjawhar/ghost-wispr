@@ -53,6 +53,20 @@ func (f *fakeAgents) Send(_ context.Context, request *envoy.SendRequest) (envoy.
 	return envoy.SendResult{EventID: fmt.Sprintf("evt-out-%d", len(f.sent)), RecipientState: envoy.StateLive, State: "connected"}, nil
 }
 
+// Sessions lists none, and Role finds no holder: these tests name agents
+// by joining.
+func (f *fakeAgents) Sessions(context.Context, string, string) ([]envoy.ListedSession, error) {
+	return nil, nil
+}
+
+func (f *fakeAgents) Role(_ context.Context, role string) (envoy.RoleHolder, error) {
+	return envoy.RoleHolder{Role: role, Reason: "unclaimed"}, nil
+}
+
+func (f *fakeAgents) Publish(_ context.Context, request *envoy.PublishRequest) (envoy.PublishResult, error) {
+	return envoy.PublishResult{}, fmt.Errorf("fake: no session holds role %s", request.Role)
+}
+
 func (f *fakeAgents) setState(id string, info envoy.SessionInfo) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

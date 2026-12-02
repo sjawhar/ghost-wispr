@@ -1860,7 +1860,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 
    `reach`, `holder-cases` and `tts-first-audio` change nothing on the unit; the others restore it as
    in point 4. `holder-cases` runs `ghost-wispr issue-holder KEY`, which prints the Concierge's
-   answer for the issue's holder without opening an Envoy session; `tts-first-audio` runs
+   `issue_agents` answer, the issue's claim and its Legion role holders, each with its state, without
+   opening an Envoy session, and checks the claim; `tts-first-audio` runs
    `ghost-wispr tts-first-audio --model PROVIDER/MODEL` for each `--model` (by default the unit's
    `tts.model`), which times each sentence to its first audio frame and plays nothing. To compare
    Vertex AI's locations and Aura, and run the whole-clip control:

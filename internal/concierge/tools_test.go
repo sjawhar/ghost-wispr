@@ -27,8 +27,10 @@ func TestToolSpecsDeclareEveryTool(t *testing.T) {
 		"read_document":      {"key", "document"},
 		"read_events":        {"key"},
 		"list_projects":      nil,
-		"issue_holder":       {"key"},
-		"ask_agent":          {"session", "question"},
+		"issue_agents":       {"key"},
+		"find_agents":        nil,
+		"ask_agent":          {"question"},
+		"tell_agent":         {"message"},
 		"task_status":        {"id"},
 		"list_joined_agents": nil,
 		"wispr_state":        nil,
@@ -156,7 +158,7 @@ func TestReadIssueGivesStatusSpecSummaryAndRecentEvents(t *testing.T) {
 
 // TestReadIssueSaysWhoClaimsIt: read_issue gives the issue's claim, by its
 // session's name as said of the issue, with Dispatch's judgment of that
-// session and its ages; issue_holder alone says who holds it.
+// session and its ages; issue_agents alone says who holds it.
 func TestReadIssueSaysWhoClaimsIt(t *testing.T) {
 	r := newRig(t)
 	issue := claimed("ABC-12", "session", "agent-7", "Legion architect · ABC-12")
@@ -202,34 +204,33 @@ func claimed(key, kind, id, title string) *dispatch.Issue {
 	return &dispatch.Issue{Key: key, Status: "in_progress", Claim: &dispatch.Claim{Actor: actor(kind, id, title), At: testNow.Add(-time.Hour)}}
 }
 
-// TestIssueHolderCases (c-find): issue_holder's four answers. A live session
-// gives {session, live}; an unresponsive or gone one {unresponsive}; a
-// person's claim {person}, whom ask_agent never asks; no claim and no session
-// in the events {none}.
+// TestIssueHolderCases (c-find): issue_agents's claim in each case. A live
+// session's holder_state is live; an unresponsive or gone one's says so, with
+// when it was last seen; a person's claim is the person, whom ask_agent never
+// asks; with no claim and no role holder, no agent works on the issue.
 func TestIssueHolderCases(t *testing.T) {
 	r := newRig(t)
 	r.records.issues["ABC-12"] = claimed("ABC-12", "session", "agent-7", "Legion architect")
 	r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: envoy.StateLive, Title: "Legion architect", LastSeen: testNow.Add(-time.Minute)}
-	result := r.run(t, "issue_holder", map[string]string{"key": "ABC-12"})
-	if result["holder"] != "session" || result["session"] != "agent-7" || result["live"] != true || result["title"] != "Legion architect" {
-		t.Fatalf("live holder = %v", result)
+	claimOf := func(key string) map[string]any {
+		claim, _ := r.run(t, "issue_agents", map[string]string{"key": key})["claim"].(map[string]any)
+		return claim
 	}
-
+	if claim := claimOf("ABC-12"); claim["session"] != "agent-7" || claim["holder_state"] != "live" || claim["title"] != "Legion architect" {
+		t.Fatalf("live claim = %v", claim)
+	}
 	r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: envoy.StateUnresponsive, LastSeen: testNow.Add(-20 * time.Minute)}
-	result = r.run(t, "issue_holder", map[string]string{"key": "ABC-12"})
-	if result["holder"] != "unresponsive" || result["session"] != "agent-7" || result["last_seen"] != "20 minutes ago" {
-		t.Fatalf("unresponsive holder = %v", result)
+	if claim := claimOf("ABC-12"); claim["holder_state"] != "unresponsive" || claim["session"] != "agent-7" || claim["last_seen"] != "20 minutes ago" {
+		t.Fatalf("unresponsive claim = %v", claim)
 	}
 	delete(r.agents.states, "agent-7")
-	result = r.run(t, "issue_holder", map[string]string{"key": "ABC-12"})
-	if result["holder"] != "unresponsive" || result["state"] != "gone" {
-		t.Fatalf("gone holder = %v", result)
+	if claim := claimOf("ABC-12"); claim["holder_state"] != "gone" {
+		t.Fatalf("gone claim = %v", claim)
 	}
 
 	r.records.issues["ABC-13"] = claimed("ABC-13", "user", "lead@example.com", "")
-	result = r.run(t, "issue_holder", map[string]string{"key": "ABC-13"})
-	if result["holder"] != "person" || result["person"] != "lead@example.com" {
-		t.Fatalf("person holder = %v", result)
+	if claim := claimOf("ABC-13"); claim["person"] != "lead@example.com" || claim["session"] != nil {
+		t.Fatalf("person claim = %v", claim)
 	}
 	if asked := r.run(t, "ask_agent", map[string]string{"session": "lead@example.com", "question": "q"}); asked["error"] == nil || len(r.agents.sent) != 0 {
 		t.Fatalf("ask_agent asked a person: %v, %d sent", asked, len(r.agents.sent))
@@ -237,34 +238,15 @@ func TestIssueHolderCases(t *testing.T) {
 
 	r.records.issues["ABC-14"] = &dispatch.Issue{Key: "ABC-14", Status: "backlog", Assignee: "lead@example.com"}
 	r.records.events["ABC-14"] = []dispatch.Event{{Type: "issue.created", Actor: actor("user", "lead@example.com", "")}}
-	result = r.run(t, "issue_holder", map[string]string{"key": "ABC-14"})
-	if result["holder"] != "none" || result["assigned_to"] != "lead@example.com" {
-		t.Fatalf("no holder = %v", result)
-	}
-}
-
-// TestHolderFromEventsWithNoClaim (c-find): with no claim, the holder is the
-// newest session in the issue's events, other than this unit.
-func TestHolderFromEventsWithNoClaim(t *testing.T) {
-	r := newRig(t)
-	r.records.issues["ABC-12"] = &dispatch.Issue{Key: "ABC-12", Status: "backlog"}
-	r.records.events["ABC-12"] = []dispatch.Event{
-		{Type: "comment.created", CreatedAt: testNow.Add(-time.Minute), Actor: actor("user", "lead@example.com", "")},
-		{Type: "comment.created", CreatedAt: testNow.Add(-2 * time.Minute), Actor: actor("session", "unit-session", "This unit")},
-		{Type: "artifact.version", CreatedAt: testNow.Add(-5 * time.Minute), Actor: actor("session", "agent-9", "Planner")},
-		{Type: "comment.created", CreatedAt: testNow.Add(-9 * time.Minute), Actor: actor("session", "agent-3", "Older")},
-	}
-	r.agents.states["agent-9"] = envoy.SessionInfo{SessionID: "agent-9", State: envoy.StateLive, Title: "Planner"}
-	result := r.run(t, "issue_holder", map[string]string{"key": "ABC-12"})
-	if result["holder"] != "session" || result["session"] != "agent-9" || result["live"] != true {
-		t.Fatalf("holder = %v, want agent-9, the newest session that is not this unit", result)
+	if result := r.run(t, "issue_agents", map[string]string{"key": "ABC-14"}); result["note"] != noAgentWorksIt || result["assigned_to"] != "lead@example.com" {
+		t.Fatalf("no agent = %v", result)
 	}
 }
 
 func TestWithoutDispatchTheToolsSaySo(t *testing.T) {
 	r := newRig(t)
 	r.concierge.records = nil
-	for _, name := range []string{"search_issues", "read_issue", "issue_holder"} {
+	for _, name := range []string{"search_issues", "read_issue", "issue_agents"} {
 		result := r.run(t, name, map[string]string{"query": "x", "key": "ABC-1"})
 		if result["error"] != cannotReachDispatch {
 			t.Errorf("%s without Dispatch = %v", name, result)
@@ -297,12 +279,12 @@ func TestToolRunSignalsOutOfReach(t *testing.T) {
 
 	r = newRig(t)
 	heldIssue(r, "session", false)
-	if raw, err := run(r, "issue_holder", `{"key":"ABC-12"}`); err != nil || !strings.Contains(raw, `"live":true`) {
-		t.Fatalf("control: issue_holder with Envoy answering = %s, %v", raw, err)
+	if raw, err := run(r, "issue_agents", `{"key":"ABC-12"}`); err != nil || !strings.Contains(raw, `"holder_state":"live"`) {
+		t.Fatalf("control: issue_agents with Envoy answering = %s, %v", raw, err)
 	}
 	r.agents.lookupErr = errors.New("envoy: dial tcp: no route to host")
-	if raw, err := run(r, "issue_holder", `{"key":"ABC-12"}`); !errors.Is(err, voice.ErrUnreachable) || !strings.Contains(raw, cannotReachEnvoy) {
-		t.Errorf("issue_holder when Envoy does not answer = %s, %v", raw, err)
+	if raw, err := run(r, "issue_agents", `{"key":"ABC-12"}`); !errors.Is(err, voice.ErrUnreachable) || !strings.Contains(raw, cannotReachEnvoy) {
+		t.Errorf("issue_agents when Envoy does not answer = %s, %v", raw, err)
 	}
 	if raw, err := r.concierge.IssueHolder(context.Background(), "ABC-12"); err != nil || !strings.Contains(string(raw), cannotReachEnvoy) {
 		t.Errorf("IssueHolder when Envoy does not answer = %s, %v; want its answer and no error", raw, err)
@@ -328,9 +310,9 @@ func TestAskAgentSendsAReadOnlyPointerQuestionAndRecordsATask(t *testing.T) {
 	}
 	for _, want := range []string{
 		"office meeting recorder",
-		"someone in the room it cannot identify",
-		"read-only question",
-		"Make no change because of it unless a person confirms the change in Dispatch",
+		"for a person in the meeting room",
+		"Your reply is read aloud in the room.",
+		informationLine,
 		"is the tap merged yet",
 		"ABC-12",
 		"meeting-1",
@@ -355,7 +337,7 @@ func TestAskAgentSendsAReadOnlyPointerQuestionAndRecordsATask(t *testing.T) {
 func TestAskAgentRefusesAGoneSessionAndRecordsNothing(t *testing.T) {
 	r := newRig(t)
 	r.records.issues["ABC-40"] = claimed("ABC-40", "session", "agent-gone", "Gone worker")
-	r.run(t, "issue_holder", map[string]string{"key": "ABC-40"})
+	r.run(t, "issue_agents", map[string]string{"key": "ABC-40"})
 	result := r.run(t, "ask_agent", map[string]string{"session": "agent-gone", "question": "anything"})
 	if result["error"] == nil || len(r.agents.sent) != 0 {
 		t.Fatalf("ask_agent to a gone session = %v, %d sent", result, len(r.agents.sent))

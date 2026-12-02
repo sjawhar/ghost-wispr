@@ -13,14 +13,17 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
-// voiceTaskView is one question the voice sent an agent as the session's
-// page shows it: the issue, the agent that holds it, where the question
+// voiceTaskView is one message the voice sent an agent as the session's
+// page shows it: the issue, the agent that got it, whether it is a question
+// or a notice and what it was sent to (a session or a role), where it
 // stands, when it was asked, its answer came, and its answer was spoken or
 // dropped unheard, and the agent's answer as written.
 type voiceTaskView struct {
 	ID            string     `json:"id"`
 	IssueKey      string     `json:"issue_key"`
 	Holder        string     `json:"holder"`
+	Kind          string     `json:"kind"`
+	Target        string     `json:"target"`
 	State         string     `json:"state"`
 	AskedAt       time.Time  `json:"asked_at"`
 	AnsweredAt    *time.Time `json:"answered_at,omitempty"`
@@ -72,6 +75,8 @@ func registerVoiceTasksRoute(mux routeMux, store SessionStore) {
 				ID:            tasks[i].ID,
 				IssueKey:      tasks[i].IssueKey,
 				Holder:        tasks[i].Holder,
+				Kind:          string(tasks[i].Kind),
+				Target:        tasks[i].Target,
 				State:         string(tasks[i].State),
 				AskedAt:       tasks[i].AskedAt,
 				AnsweredAt:    tasks[i].AnsweredAt,

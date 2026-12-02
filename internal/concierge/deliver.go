@@ -34,7 +34,8 @@ var errAskStillSending = errors.New("concierge: the reply names a question still
 // the acceptance driver compares with its own reads of that clock. A message
 // that is no answer to a task of a meeting the unit still holds changes nothing.
 // An error answers the frame nak, so Envoy delivers it again: a store that
-// could not be written, or a reply to a question still being sent.
+// could not be written, a reply to a question still being sent, or one to a
+// task whose row still takes writes after its send (errStillWriting).
 func (c *Concierge) Deliver(_ context.Context, message *envoy.Message) error {
 	task, ok, err := c.taskOf(message)
 	if err != nil || !ok {
@@ -62,52 +63,63 @@ func (c *Concierge) Deliver(_ context.Context, message *envoy.Message) error {
 	return nil
 }
 
-// taskOf finds the task message answers. A reply that names an event the
-// ledger does not hold while a question to its sender is still being sent is
-// errAskStillSending: that event is the question's, which its task takes once
-// the send returns. A reply that names an event the unit never learned, such
-// as a question Envoy stored from a send it did not confirm, is met like a
-// message that names nothing.
+// taskOf finds the task message answers. A reply to a task whose row still
+// takes writes after its send (persistence), or one read while such writes
+// landed, is errStillWriting: it comes again once the row is the only truth,
+// and is never judged by a row or a lead the writes change. A reply that
+// names an event the ledger does not hold while a message to its sender, or
+// to a role, is still being sent is errAskStillSending: that event is the
+// message's, which its task takes once the send returns. A reply that names
+// an event the unit never learned, such as a question Envoy stored from a
+// send it did not confirm, is met like a message that names nothing. A reply
+// from another session than the one the message reached answers nothing.
 func (c *Concierge) taskOf(message *envoy.Message) (storage.VoiceTask, bool, error) {
-	holder := "session:" + message.SourceSession
-	if message.InReplyTo != "" {
-		task, err := c.task(message.InReplyTo)
-		if errors.Is(err, sql.ErrNoRows) {
-			c.mu.Lock()
-			sending := c.inflight[message.SourceSession] > 0
-			c.mu.Unlock()
-			if sending {
-				return storage.VoiceTask{}, false, errAskStillSending
-			}
-			c.logger.Info("concierge took a reply to no question it holds", "in_reply_to", message.InReplyTo, "from", message.SourceSession)
-			c.askAgain(message)
-			return storage.VoiceTask{}, false, nil
-		}
-		if err != nil {
-			return storage.VoiceTask{}, false, err
-		}
-		if task.Holder != holder {
-			c.logger.Warn("concierge dropped a reply from a session the question did not go to", "task", task.ID, "from", message.SourceSession)
-			return storage.VoiceTask{}, false, nil
-		}
-		return task, true, nil
+	if message.InReplyTo == "" {
+		return storage.VoiceTask{}, false, c.askAgain(message)
 	}
-	c.askAgain(message)
-	return storage.VoiceTask{}, false, nil
+	settled := c.settledCount()
+	task, err := c.task(message.InReplyTo)
+	if c.unsettled(settled, message.InReplyTo, task.ID) {
+		return storage.VoiceTask{}, false, errStillWriting
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		c.mu.Lock()
+		sending := c.inflight[message.SourceSession] > 0 || c.inflight[roleSend] > 0
+		c.mu.Unlock()
+		if sending {
+			return storage.VoiceTask{}, false, errAskStillSending
+		}
+		c.logger.Info("concierge took a reply to no question it holds", "in_reply_to", message.InReplyTo, "from", message.SourceSession)
+		return storage.VoiceTask{}, false, c.askAgain(message)
+	}
+	if err != nil {
+		return storage.VoiceTask{}, false, err
+	}
+	if task.Holder != "session:"+message.SourceSession {
+		c.logger.Warn("concierge dropped a reply from a session the question did not go to", "task", task.ID, "from", message.SourceSession)
+		return storage.VoiceTask{}, false, nil
+	}
+	return task, true, nil
 }
 
 // askAgain meets a message that names no question it answers. It is never
 // taken as an answer by guess: the sender gets, once per question still
 // waiting on it, a request to reply with in_reply_to. A reply to that request
-// names it, and so lands on its question's task.
-func (c *Concierge) askAgain(message *envoy.Message) {
+// names it, and so lands on its question's task. While one of those tasks'
+// rows still takes writes after its send, the message is errStillWriting: it
+// comes again, and its request names the task by the id its row keeps.
+func (c *Concierge) askAgain(message *envoy.Message) error {
 	agents := c.currentAgents()
 	c.mu.Lock()
 	pending := slices.Clone(c.working[message.SourceSession])
+	writing := slices.ContainsFunc(pending, func(id string) bool { return c.persisting[id] != nil })
 	c.mu.Unlock()
+	if writing {
+		return errStillWriting
+	}
 	if agents == nil || message.SourceSession == "" || len(pending) == 0 {
 		c.logger.Info("concierge took an Envoy message that answers no question", "from", message.SourceSession)
-		return
+		return nil
 	}
 	for _, id := range pending {
 		task, err := c.task(id)
@@ -129,14 +141,17 @@ func (c *Concierge) askAgain(message *envoy.Message) {
 		}
 		c.sendAgainRequest(agents, message.SourceSession, &task, message.EventID, c.askAgainMessage(&task))
 	}
+	return nil
 }
 
 // sendAgainRequest sends agent the request to send task's answer as a reply
 // to it, in reply to inReplyTo when set, and leads the request's event to the
-// task. A request Envoy did not confirm keeps its key, so its retry is one
-// message to the agent. A retry that Envoy answers it held already, under an
-// event the unit never learned, is sent once more under a key of its own: the
-// agent may have answered the one the unit cannot name.
+// task. It keeps the task's kind: a question's request asks for a reply, a
+// notice's takes one when the agent sends one. A request Envoy did not
+// confirm keeps its key, so its retry is one message to the agent. A retry
+// that Envoy answers it held already, under an event the unit never learned,
+// is sent once more under a key of its own: the agent may have answered the
+// one the unit cannot name.
 func (c *Concierge) sendAgainRequest(agents Agents, agent string, task *storage.VoiceTask, inReplyTo, message string) {
 	c.mu.Lock()
 	key := c.againKey[task.ID]
@@ -145,9 +160,13 @@ func (c *Concierge) sendAgainRequest(agents Agents, agent string, task *storage.
 	if !reused {
 		key = uuid.NewString()
 	}
+	reply := envoy.ReplyRequired
+	if task.Kind == storage.VoiceTaskNotice {
+		reply = envoy.ReplyOptional
+	}
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
-		sent, err := agents.Send(ctx, &envoy.SendRequest{Target: agent, Message: message, IdempotencyKey: key, InReplyTo: inReplyTo})
+		sent, err := agents.Send(ctx, &envoy.SendRequest{Target: agent, Message: message, Reply: reply, IdempotencyKey: key, InReplyTo: inReplyTo})
 		cancel()
 		c.mu.Lock()
 		closed, deleted := c.closedLocked(task.SessionID)
@@ -183,28 +202,39 @@ func (c *Concierge) sendAgainRequest(agents Agents, agent string, task *storage.
 	}
 }
 
-// askAgainMessage asks the agent to send its answer to task's question again
-// as a reply. It names the question by its issue and time, not its words.
+// askAgainMessage asks the agent to send its reply to task's message again
+// as a reply to this one. It names the message by its kind, issue and time,
+// not its words, and ends with the information line (R22).
 func (c *Concierge) askAgainMessage(task *storage.VoiceTask) string {
-	return "Ghost Wispr here. I cannot tell which of my questions your message answers, so nobody in the room heard it. " +
-		"If it answers " + questionAbout(task) + ", reply to this message (envoy_send with in_reply_to) with that answer, in three sentences or fewer. Your reply is read aloud in the room."
+	return "Ghost Wispr here. I cannot tell which of my messages your message answers, so nobody in the room heard it. " +
+		"If it answers " + messageAbout(task) + ", reply to this message (envoy_send with in_reply_to) with that answer, in three sentences or fewer. Your reply is read aloud in the room.\n\n" + informationLine
 }
 
-// answerAgainMessage asks the agent for its answer to task's question as a
-// reply to this message, whether it answered already or not yet: the unit
-// cannot name the message that carried the question.
+// answerAgainMessage asks the agent for its reply to task's message as a
+// reply to this one, whether it replied already or not yet: the unit cannot
+// name the message that carried it. A notice's asks no reply. It ends with
+// the information line (R22).
 func (c *Concierge) answerAgainMessage(task *storage.VoiceTask) string {
-	return "Ghost Wispr here. If you already answered " + questionAbout(task) + ", send that answer again as a reply to this message (envoy_send with in_reply_to); if not, reply to this message when you do. " +
-		"Three sentences or fewer: your reply is read aloud in the room."
+	about := messageAbout(task)
+	if task.Kind == storage.VoiceTaskNotice {
+		return "Ghost Wispr here. You need not reply to " + about + ". If you already replied, send that reply again as a reply to this message (envoy_send with in_reply_to); if you reply later, reply to this message. " +
+			"Three sentences or fewer: your reply is read aloud in the room.\n\n" + informationLine
+	}
+	return "Ghost Wispr here. If you already answered " + about + ", send that answer again as a reply to this message (envoy_send with in_reply_to); if not, reply to this message when you do. " +
+		"Three sentences or fewer: your reply is read aloud in the room.\n\n" + informationLine
 }
 
-// questionAbout names task's question by its issue and time, not its words.
-func questionAbout(task *storage.VoiceTask) string {
-	about := "my question"
-	if task.IssueKey != "" {
-		about = "my question about " + task.IssueKey
+// messageAbout names task's message by its kind, issue and time, not its
+// words.
+func messageAbout(task *storage.VoiceTask) string {
+	about, when := "my question", "asked"
+	if task.Kind == storage.VoiceTaskNotice {
+		about, when = "my notice", "sent"
 	}
-	return about + " (asked " + task.AskedAt.UTC().Format("15:04:05") + " UTC)"
+	if task.IssueKey != "" {
+		about += " about " + task.IssueKey
+	}
+	return about + " (" + when + " " + task.AskedAt.UTC().Format("15:04:05") + " UTC)"
 }
 
 // forget drops answered task ids, local or event, from the agent's

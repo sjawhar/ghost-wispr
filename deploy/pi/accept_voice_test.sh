@@ -1971,23 +1971,23 @@ def binary(args):
             print("off")
         return 0
     if command == "issue-holder":
-        # The Concierge's issue_holder tool answer, as the subcommand prints it.
+        # The Concierge's issue_agents tool answer, as the subcommand prints it.
         if os.environ.get("GHOST_WISPR_DISPATCH_TOKEN") != "good-token":
             # As the subcommand refuses: nothing on stdout, the Concierge's log line, then its own.
-            sys.stderr.write(json.dumps({"level": "WARN", "message": "concierge tool failed", "tool": "issue_holder", "error": "dispatch: issue answered 401 unauthorized"}) + "\n")
+            sys.stderr.write(json.dumps({"level": "WARN", "message": "concierge tool failed", "tool": "issue_agents", "error": "dispatch: issue answered 401 unauthorized"}) + "\n")
             sys.stderr.write("issue-holder %s: I cannot reach Dispatch yet.\n" % args[1])
             return 1
         answers = {
-            "live-1": {"holder": "session", "live": True, "session": "agent-live", "title": "the agent"},
-            "stopped-2": {"holder": "unresponsive", "state": "gone", "session": "agent-stopped"},
-            "person-3": {"holder": "person", "person": "a-person"},
-            "none-4": {"holder": "none", "assigned_to": ""},
+            "live-1": {"key": "live-1", "claim": {"session": "agent-live", "title": "the agent", "holder_state": "live"}},
+            "stopped-2": {"key": "stopped-2", "claim": {"session": "agent-stopped", "holder_state": "gone"}},
+            "person-3": {"key": "person-3", "claim": {"person": "a-person"}},
+            "none-4": {"key": "none-4", "note": "No agent works on this issue now."},
         }
         if "holder-stopped" in SCENARIO:
-            answers["live-1"] = {"holder": "unresponsive", "state": "gone", "session": "agent-live"}
+            answers["live-1"] = {"key": "live-1", "claim": {"session": "agent-live", "holder_state": "gone"}}
         if "holder-live-none" in SCENARIO:
-            answers["live-1"] = {"holder": "none", "assigned_to": ""}
-        print(json.dumps(answers.get(args[1], {"holder": "none", "assigned_to": ""})))
+            answers["live-1"] = {"key": "live-1", "note": "No agent works on this issue now."}
+        print(json.dumps(answers.get(args[1], {"key": args[1], "note": "No agent works on this issue now."})))
         return 0
     if command == "tts-first-audio":
         # ghost-wispr tts-first-audio [--model provider/model] [--voice VOICE] [--clip]: the driver

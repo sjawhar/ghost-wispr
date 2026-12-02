@@ -7,6 +7,7 @@ import (
 	"math"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
@@ -21,8 +22,10 @@ const requestSpanMax = 60 * time.Second
 // judgeContext is how much of the transcript before a request the judge reads.
 const judgeContext = 2 * time.Minute
 
-// replayUnmeasured says, for the header, which outcomes cannot match yet.
-const replayUnmeasured = "tell_agent and role targets cannot match: today's Concierge has no tell_agent and publishes to no role, and a send that asks no reply is a notice that ends, replaces or cancels a question, never an act"
+// replayUnmeasured says, for the header, which outcomes cannot match: an act
+// of a kind the replay does not record (replayActs), as the Concierge takes
+// no other.
+var replayUnmeasured = "an act other than " + strings.Join(replayActs, " and ") + " cannot match: the Concierge takes no other, and a send that asks no reply is a notice that ends, replaces or cancels a question, never an act"
 
 // replayDocument is a replay's report: --json prints it as it is.
 type replayDocument struct {
@@ -134,12 +137,13 @@ type dispatchReport struct {
 }
 
 // envoyReport is a registry lookup or a dry send: a question (act
-// ask_agent) or a notice.
+// ask_agent) or a notice, to Session, or to Role, whose holder Session was.
 type envoyReport struct {
 	AfterTo float64 `json:"after_to"`
 	Call    string  `json:"call"` // lookup or send
 	Act     string  `json:"act,omitempty"`
 	Session string  `json:"session"`
+	Role    string  `json:"role,omitempty"`
 	Text    string  `json:"text,omitempty"`
 	Dry     bool    `json:"dry,omitempty"`
 	EventID string  `json:"event_id,omitempty"`
@@ -509,7 +513,7 @@ func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, 
 	for i := range run.sends {
 		s := &run.sends[i]
 		if run.holds(s.At) {
-			r.Envoy = append(r.Envoy, envoyReport{AfterTo: after(s.At), Call: "send", Act: s.act(), Session: s.Target, Text: s.Text, Dry: true, EventID: s.EventID, State: string(s.State)})
+			r.Envoy = append(r.Envoy, envoyReport{AfterTo: after(s.At), Call: "send", Act: s.act(), Session: s.Target, Role: s.Role, Text: s.Text, Dry: true, EventID: s.EventID, State: string(s.State)})
 		}
 	}
 	sort.SliceStable(r.Envoy, func(a, b int) bool { return r.Envoy[a].AfterTo < r.Envoy[b].AfterTo })

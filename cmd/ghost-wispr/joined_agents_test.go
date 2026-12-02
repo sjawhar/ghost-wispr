@@ -36,6 +36,20 @@ func (a *recordingAgents) Send(_ context.Context, r *envoy.SendRequest) (envoy.S
 	return envoy.SendResult{EventID: fmt.Sprintf("evt-%d", len(a.sent)), RecipientState: envoy.StateLive}, nil
 }
 
+// Sessions lists none, and Role finds no holder: these tests name agents
+// by joining.
+func (a *recordingAgents) Sessions(context.Context, string, string) ([]envoy.ListedSession, error) {
+	return nil, nil
+}
+
+func (a *recordingAgents) Role(_ context.Context, role string) (envoy.RoleHolder, error) {
+	return envoy.RoleHolder{Role: role, Reason: "unclaimed"}, nil
+}
+
+func (a *recordingAgents) Publish(_ context.Context, request *envoy.PublishRequest) (envoy.PublishResult, error) {
+	return envoy.PublishResult{}, errors.New("no session holds role " + request.Role)
+}
+
 // raisingVoice is a voice that records the hands raised and lowered on it.
 type raisingVoice struct {
 	closingsHeard
@@ -122,7 +136,7 @@ func TestTheEnvoySessionCarriesJoinsToTheRoster(t *testing.T) {
 		t.Fatal("a reply that is no join changed the roster")
 	}
 	// The Concierge's joined agents are the roster's: list_joined_agents and
-	// issue_holder read them (joinedAgentsOf, which startConcierge wires).
+	// issue_agents read them (joinedAgentsOf, which startConcierge wires).
 	if agents := joinedAgentsOf(roster)(); len(agents) != 1 || agents[0].SessionID != "agent-1" {
 		t.Fatalf("the Concierge's joined agents = %+v, want agent-1", agents)
 	}

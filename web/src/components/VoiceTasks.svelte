@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { SessionVoiceTasks } from '../lib/state.svelte'
-  import { VoiceTaskState } from '../lib/types'
+  import { VoiceTaskKind, VoiceTaskState } from '../lib/types'
 
   // The session's questions to agents, undefined until they are read.
   let { voiceTasks }: { voiceTasks: SessionVoiceTasks | undefined } = $props()
@@ -32,13 +32,14 @@
         <li class="voice-task" data-testid="voice-task">
           <div class="voice-task-head">
             <span class="voice-task-issue">{task.issue_key}</span>
-            <span class="voice-task-holder">{task.holder}</span>
+            <span class="voice-task-holder">{task.target || task.holder}</span>
             <span class={`voice-task-state ${task.state}`}>
               {stateWords[task.state] ?? task.state}
             </span>
           </div>
           <p class="voice-task-times">
-            Asked <time datetime={task.asked_at}>{clock(task.asked_at)}</time>,
+            {task.kind === VoiceTaskKind.Notice ? 'Told' : 'Asked'}
+            <time datetime={task.asked_at}>{clock(task.asked_at)}</time>,
             {#if task.spoken_at}
               spoken <time datetime={task.spoken_at}>{clock(task.spoken_at)}</time>
             {:else}
@@ -49,7 +50,13 @@
             <p class="voice-task-answer" data-testid="voice-task-answer">{task.answer_written}</p>
           {:else}
             <p class="voice-task-no-answer">
-              {task.state === VoiceTaskState.Working ? 'No answer yet' : 'No answer'}
+              {task.kind === VoiceTaskKind.Notice
+                ? task.state === VoiceTaskState.Working
+                  ? 'No reply yet'
+                  : 'No reply'
+                : task.state === VoiceTaskState.Working
+                  ? 'No answer yet'
+                  : 'No answer'}
             </p>
           {/if}
         </li>
