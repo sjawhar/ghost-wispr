@@ -180,6 +180,7 @@ type session struct {
 	heldSpeech   uint64
 	heldAudioAt  time.Time
 	pendingSaid  []string
+	pendingAt    time.Time
 	heardText    strings.Builder
 	heardAt      time.Time
 	heldText     strings.Builder
@@ -620,6 +621,19 @@ func (s *session) flushHeldLocked() {
 	s.heldAt = time.Time{}
 }
 
+func (s *session) flushPendingLocked() {
+	if len(s.pendingSaid) == 0 {
+		return
+	}
+	id := speechOwners.Add(1)
+	s.saved = append(s.saved, voice.SeedTurn{Role: "assistant", Text: strings.Join(s.pendingSaid, ""), At: s.pendingAt})
+	for _, text := range s.pendingSaid {
+		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: s.pendingAt})
+	}
+	s.pendingSaid = nil
+	s.pendingAt = time.Time{}
+}
+
 func (s *session) saveSpeechLocked(active *speech) {
 	active.mu.Lock()
 	defer active.mu.Unlock()
@@ -680,6 +694,10 @@ func (s *session) said(text string) {
 			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: now})
 			return
 		}
+		if len(s.pendingSaid) == 0 {
+			s.flushHeardLocked()
+			s.pendingAt = now
+		}
 		s.pendingSaid = append(s.pendingSaid, text)
 		s.mu.Unlock()
 		return
@@ -705,7 +723,9 @@ func (s *session) heldSpeechLocked(now time.Time) uint64 {
 		return s.heldSpeech
 	}
 	s.flushHeldLocked()
-	s.flushHeardLocked()
+	if len(s.pendingSaid) == 0 {
+		s.flushHeardLocked()
+	}
 	s.heldSpeech = speechOwners.Add(1)
 	s.heldAudioAt = time.Time{}
 	return s.heldSpeech
@@ -731,15 +751,18 @@ func (s *session) outputAudio(delta string) {
 	}
 	active := s.current
 	if active == nil {
-		s.flushHeardLocked()
+		if len(s.pendingSaid) == 0 {
+			s.flushHeardLocked()
+		}
 		s.flushHeldLocked()
 		id := speechOwners.Add(1)
 		active = &speech{id: id, savedIndex: -1, playback: s.start.Out.Begin(audio.InputVoice, id), wake: make(chan struct{}, 1), done: make(chan struct{})}
 		for _, text := range s.pendingSaid {
 			active.texts = append(active.texts, text)
-			appendFragment(&active.savedText, &active.savedAt, text, time.Now())
+			appendFragment(&active.savedText, &active.savedAt, text, s.pendingAt)
 		}
 		s.pendingSaid = nil
+		s.pendingAt = time.Time{}
 		s.heldSpeech = 0
 		s.heldAudioAt = time.Time{}
 		s.current = active
@@ -987,10 +1010,11 @@ func (s *session) HoldAudio(hold bool) {
 			s.current = nil
 			s.endSpeechLocked(id, true)
 		} else if len(s.pendingSaid) != 0 {
-			now := time.Now()
+			now := s.pendingAt
 			id = s.heldSpeechLocked(now)
 			texts = s.pendingSaid
 			s.pendingSaid = nil
+			s.pendingAt = time.Time{}
 			for _, text := range texts {
 				s.appendHeldLocked(text, now)
 			}
@@ -1021,6 +1045,9 @@ func (s *session) Saved() []voice.SeedTurn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := append([]voice.SeedTurn(nil), s.saved...)
+	if len(s.pendingSaid) != 0 {
+		out = append(out, voice.SeedTurn{Role: "assistant", Text: strings.Join(s.pendingSaid, ""), At: s.pendingAt})
+	}
 	if s.heldText.Len() != 0 {
 		out = append(out, voice.SeedTurn{Role: "assistant", Text: s.heldText.String(), At: s.heldAt})
 	}
@@ -1178,6 +1205,7 @@ func (s *session) finishLocked(err error) {
 		active.stop()
 	}
 	s.flushHeldLocked()
+	s.flushPendingLocked()
 	s.flushHeardLocked()
 	s.mu.Unlock()
 	s.cancel()

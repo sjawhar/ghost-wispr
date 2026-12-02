@@ -168,56 +168,95 @@ func TestReopenedSessionRejectsAnEarlierSpeechCallback(t *testing.T) {
 
 func TestClosedStateIgnoresAlreadyDispatchedServerEvents(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		run  func(*session)
+		name    string
+		run     func(*session)
+		changed func(*session) bool
+		event   voice.TalkEventKind
 	}{
 		{"delegation", func(s *session) {
 			event := &serverEvent{}
-			event.Delegation.ID, event.Delegation.Target, event.Delegation.ResponseID = "late", "responses", "response"
+			event.Delegation.ID, event.Delegation.Target, event.Delegation.ResponseID = "late", "responses", "late-response"
 			s.delegationCreated(event)
-		}},
-		{"response created", func(s *session) { s.responseCreated("late", "response") }},
-		{"function call", func(s *session) { s.functionCall("late", &responseItem{CallID: "call", Name: "read"}) }},
-		{"response completed", func(s *session) { s.responseTerminal("late", false, "") }},
-		{"response failed", func(s *session) { s.responseTerminal("late", true, "failure") }},
-		{"invalid envelope", func(s *session) { s.responseEvent(&serverEvent{Event: []byte("{")}) }},
-		{"heard", func(s *session) { s.heard("late room text") }},
-		{"said", func(s *session) { s.said("late answer") }},
+		}, func(s *session) bool { return s.delegations["late"] != nil }, 0},
+		{"response created", func(s *session) { s.responseCreated("existing", "next-response") },
+			func(s *session) bool { return s.responses["next-response"] != nil }, 0},
+		{"function call", func(s *session) { s.functionCall("existing", &responseItem{CallID: "late-call", Name: "read"}) },
+			func(s *session) bool { return s.calls["late-call"] != nil }, voice.Call},
+		{"response completed", func(s *session) { s.responseTerminal("existing", false, "") },
+			func(s *session) bool { return s.responses["response"] != nil && s.responses["response"].terminal }, 0},
+		{"response failed", func(s *session) { s.responseTerminal("existing", true, "failure") },
+			func(s *session) bool { return s.responses["response"] != nil && s.responses["response"].failed }, voice.Err},
+		{"invalid envelope", func(s *session) { s.responseEvent(&serverEvent{Event: []byte("{")}) }, nil, voice.Err},
+		{"heard", func(s *session) { s.heard("late room text") },
+			func(s *session) bool { return s.heardText.Len() != 0 }, voice.Heard},
+		{"said", func(s *session) { s.said("late answer") },
+			func(s *session) bool { return len(s.pendingSaid) != 0 || len(s.saved) != 0 }, 0},
+		{"output audio", func(s *session) { s.outputAudio(encodePCM([]int16{1000, 1000})) },
+			func(s *session) bool { return s.heldSpeech != 0 }, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-				return nil, 0, errors.New("no audio expected after closure")
-			}})
-			t.Cleanup(func() { _ = output.Close() })
-			s, _ := openLifecycleSession(t, output, nil)
-			// Reproduce the teardown state after it cleared the maps but before
-			// cancellation reaches a handler that already passed handle's check.
-			s.mu.Lock()
-			s.closed = true
-			clear(s.delegations)
-			clear(s.responses)
-			clear(s.calls)
-			s.mu.Unlock()
-			t.Cleanup(func() {
-				s.mu.Lock()
-				s.closed = false
-				s.mu.Unlock()
-			})
-			tc.run(s)
-			s.mu.Lock()
-			changed := len(s.delegations) != 0 || len(s.responses) != 0 || len(s.calls) != 0 || s.heardText.Len() != 0 || s.heldText.Len() != 0 || len(s.pendingSaid) != 0
-			s.mu.Unlock()
-			if changed {
-				t.Error("post-close event changed conversation state")
-			}
-			s.emit(&voice.TalkEvent{Kind: voice.Heard, Text: "event barrier"})
-			select {
-			case event := <-s.Events():
-				if event.Kind != voice.Heard || event.Text != "event barrier" {
-					t.Fatalf("post-close event was not ignored: %+v", event)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("event barrier was not delivered")
+			for _, state := range []string{"active control", "closed full maps", "closed cleared maps", "cancelled full maps"} {
+				t.Run(state, func(t *testing.T) {
+					output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+						return nil, 0, errors.New("test has no hardware output")
+					}})
+					t.Cleanup(func() { _ = output.Close() })
+					s, _ := openLifecycleSession(t, output, nil)
+					// Valid populated state makes each handler's own state change
+					// observable, independent of backendError's separate guard.
+					s.mu.Lock()
+					s.delegations["existing"] = &delegationState{responseID: "response"}
+					s.responses["response"] = &responseState{delegationID: "existing", calls: make(map[string]bool)}
+					s.holdAudio = tc.name == "output audio"
+					switch state {
+					case "closed full maps", "closed cleared maps":
+						s.closed = true
+					case "cancelled full maps":
+						s.cancel()
+					}
+					if state == "closed cleared maps" {
+						clear(s.delegations)
+						clear(s.responses)
+						clear(s.calls)
+					}
+					s.mu.Unlock()
+					t.Cleanup(func() {
+						s.mu.Lock()
+						s.closed = false
+						s.mu.Unlock()
+					})
+					tc.run(s)
+					s.mu.Lock()
+					changed := tc.changed != nil && tc.changed(s)
+					s.mu.Unlock()
+					wantChange := state == "active control" && tc.changed != nil
+					if changed != wantChange {
+						t.Errorf("handler changed state = %t, want %t", changed, wantChange)
+					}
+					s.emit(&voice.TalkEvent{Kind: voice.Heard, Text: "event barrier"})
+					var events []voice.TalkEvent
+					deadline := time.After(time.Second)
+				barrier:
+					for {
+						select {
+						case event := <-s.Events():
+							if event.Kind == voice.Heard && event.Text == "event barrier" {
+								break barrier
+							}
+							events = append(events, event)
+						case <-deadline:
+							t.Fatal("event barrier was not delivered")
+						}
+					}
+					wantEvent := state == "active control" && tc.event != 0
+					if wantEvent {
+						if len(events) != 1 || events[0].Kind != tc.event {
+							t.Fatalf("active handler events = %+v, want one kind %d", events, tc.event)
+						}
+					} else if len(events) != 0 {
+						t.Fatalf("ignored handler emitted events: %+v", events)
+					}
+				})
 			}
 		})
 	}

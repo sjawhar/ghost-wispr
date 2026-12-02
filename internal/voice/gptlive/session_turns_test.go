@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
 
 func TestAHeldAnswerDoesNotReuseItsEndedAcknowledgement(t *testing.T) {
@@ -105,6 +106,126 @@ func TestRoomSpeechAfterAHeldAnswerStartsStaysAfterTheAnswer(t *testing.T) {
 			conversation.HoldAudio(false)
 			assertSavedTexts(t, conversation, want)
 			closeConversation(t, conversation)
+			assertSavedTexts(t, conversation, want)
+		})
+	}
+}
+
+func pendingAnswer(t *testing.T) (voice.Conversation, *gptlivetest.Conn, uint64) {
+	t.Helper()
+	conversation, conn, _, _ := open(t, function("dispatch_read"))
+	t.Cleanup(func() { closeConversation(t, conversation) })
+	conn.InputTranscript("question?")
+	waitEvent(t, conversation, voice.Heard)
+	conn.DelegationCreated("work", "response")
+	conn.OutputTranscript("Let me look.")
+	conn.OutputAudio([]int16{1000, 1000})
+	ack := waitEvent(t, conversation, voice.SpeechStarted)
+	waitEvent(t, conversation, voice.Said)
+	waitEvent(t, conversation, voice.SpeechEnded)
+	conn.ResponseCompleted("work")
+	return conversation, conn, ack.Speech
+}
+
+func pendingBarrier(t *testing.T, conversation voice.Conversation, conn *gptlivetest.Conn) {
+	t.Helper()
+	conn.DelegationCreated("barrier", "barrier-response")
+	conn.FunctionCall("barrier", "barrier-call", "dispatch_read", []byte(`{"ref":"dispatch://ABC-1"}`))
+	waitEvent(t, conversation, voice.Call)
+}
+
+func closeAndCollectSaid(t *testing.T, conversation voice.Conversation) []voice.TalkEvent {
+	t.Helper()
+	closeConversation(t, conversation)
+	var said []voice.TalkEvent
+	closed := false
+	deadline := time.After(testWait)
+	for {
+		select {
+		case event, ok := <-conversation.Events():
+			if !ok {
+				if !closed {
+					t.Error("event stream ended without Closed")
+				}
+				return said
+			}
+			switch event.Kind {
+			case voice.Said:
+				if closed {
+					t.Error("Said arrived after Closed")
+				}
+				said = append(said, event)
+			case voice.Closed:
+				closed = true
+			case voice.Err:
+				t.Errorf("close emitted an error: %v", event.Err)
+			}
+		case <-deadline:
+			t.Fatal("event stream did not end after Close")
+			return nil
+		}
+	}
+}
+
+func requirePendingSaid(t *testing.T, said []voice.TalkEvent, ack uint64) {
+	t.Helper()
+	if len(said) != 2 || said[0].Text != "The pending " || said[1].Text != "answer." ||
+		said[0].Speech == 0 || said[0].Speech == ack || said[1].Speech != said[0].Speech {
+		t.Fatalf("pending Said events = %+v, want both fragments once on a new nonzero owner after %d", said, ack)
+	}
+}
+
+func TestPendingTranscriptIsSavedAndReportedBeforeClose(t *testing.T) {
+	for _, phase := range []string{"snapshot", "teardown"} {
+		t.Run(phase, func(t *testing.T) {
+			conversation, conn, ack := pendingAnswer(t)
+			conn.OutputTranscript("The pending ")
+			conn.OutputTranscript("answer.")
+			pendingBarrier(t, conversation, conn)
+			want := []string{"user:question?", "assistant:Let me look.", "assistant:The pending answer."}
+			if phase == "snapshot" {
+				assertSavedTexts(t, conversation, want)
+				return
+			}
+			said := closeAndCollectSaid(t, conversation)
+			requirePendingSaid(t, said, ack)
+			assertSavedTexts(t, conversation, want)
+		})
+	}
+}
+
+func TestPendingTranscriptStaysBeforeNewerRoomText(t *testing.T) {
+	for _, mode := range []string{"close", "audio", "hold"} {
+		t.Run(mode, func(t *testing.T) {
+			conversation, conn, ack := pendingAnswer(t)
+			conn.OutputTranscript("The pending ")
+			conn.InputTranscript("newer room text")
+			newer := waitEvent(t, conversation, voice.Heard)
+			conn.OutputTranscript("answer.")
+			pendingBarrier(t, conversation, conn)
+			want := []string{"user:question?", "assistant:Let me look.", "assistant:The pending answer.", "user:newer room text"}
+			assertSavedTexts(t, conversation, want)
+			pendingAt := conversation.Saved()[2].At
+			if pendingAt.IsZero() || !pendingAt.Before(newer.At) {
+				t.Fatalf("pending transcript at %v, want before newer room text at %v", pendingAt, newer.At)
+			}
+			var said []voice.TalkEvent
+			switch mode {
+			case "audio":
+				conn.OutputAudio([]int16{2000, 2000})
+				waitEvent(t, conversation, voice.SpeechStarted)
+				said = append(said, waitEvent(t, conversation, voice.Said), waitEvent(t, conversation, voice.Said))
+				waitEvent(t, conversation, voice.SpeechEnded)
+			case "hold":
+				conversation.HoldAudio(true)
+				said = append(said, waitEvent(t, conversation, voice.Said), waitEvent(t, conversation, voice.Said))
+			}
+			assertSavedTexts(t, conversation, want)
+			if got := conversation.Saved()[2].At; !got.Equal(pendingAt) {
+				t.Fatalf("pending transcript time changed from %v to %v", pendingAt, got)
+			}
+			said = append(said, closeAndCollectSaid(t, conversation)...)
+			requirePendingSaid(t, said, ack)
 			assertSavedTexts(t, conversation, want)
 		})
 	}
