@@ -1988,6 +1988,44 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      at most 25 % in both. `--threads 4` runs the spotter on four threads: the check's control,
      whose reading must be at least twice the one-thread reading.
 
+## Measure wake and labels
+
+Run measurements only as `ghost-wispr`, outside a meeting. Each command reads
+`GET /api/status` before it reads audio and every 30 seconds while it runs. It
+stops with `UNKNOWN` if the recorder starts or the status endpoint cannot be
+read.
+
+The paused-listener measurement uses the released binary and the Pi's linked
+keyword spotter:
+
+```bash
+ghost-wispr measure wake -mode listener -audio "$AUDIO" -phrases "$PHRASES"
+```
+
+The transcript measurement streams its 16 kHz mono WAV input to Deepgram
+Nova-3 in real time. Its calls JSON is either an array, or an object with a
+`calls` array, of `{ "from": seconds, "to": seconds }` spans. It prints the
+four keyterm and position-rule runs together. The position-off row must count
+a false wake or the command reports `UNKNOWN`.
+
+```bash
+ghost-wispr measure wake -mode transcript -audio "$SYNTHETIC" -calls "$CALLS" \
+  -keyterms on,off -position on,off
+```
+
+The label measurement defaults `-labels` to `<audio>.labels.json`. That file
+is either an array, or an object with a `segments` array, of
+`{ "speaker": name, "from": seconds, "to": seconds, "control": true }`
+entries. Mark one known single-speaker stretch as `control`; it must receive
+one Deepgram label. The command closes and reconnects the Deepgram stream
+halfway through the audio. It reports missed speech, false alarm and speaker
+confusion. It passes only when confusion is at most 15 percent, every speaker
+keeps a label across the pause and reconnect, and the control passes.
+
+```bash
+ghost-wispr measure labels -audio "$STAGED_MEETING" -vendors deepgram
+```
+
 ## Accept slice 1
 
 Run the acceptance driver from a tailnet member device, in a Ghost Wispr checkout, after the

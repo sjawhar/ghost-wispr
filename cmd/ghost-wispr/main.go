@@ -1041,6 +1041,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "speaker-trace" {
 		os.Exit(runSpeakerTraceCommand(os.Args[2:], os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "measure" {
+		os.Exit(runMeasureCommand(os.Args[1:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "tts-first-audio" {
 		os.Exit(runTTSFirstAudioCommand(context.Background(), os.Args[1:], configPath, nil, os.Stdin, os.Stdout, os.Stderr))
 	}

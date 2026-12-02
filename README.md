@@ -608,7 +608,7 @@ only text that holds "STAR", so "Wispr, stop recording" does not resume. A phras
 failure, belongs to the stretch of listening its audio was read in, and moves nothing once that
 stretch has ended: a close, a detach, a setting turned off or a new stretch wins over it. On the
 office Pi, `voice.paused_listener` stays off until a measurement on 10 h of speech counts fewer
-than 0.5 false starts an hour (`go run -tags kws ./cmd/measure-wake -mode listener`), with both its
+than 0.5 false starts an hour (`ghost-wispr measure wake -mode listener`), with both its
 controls fired: the listener heard the start phrases spliced into that speech, and the same
 pipeline, listening for a keyword the speech says often ("and then") in place of the phrase,
 counted at least 10 hits in it. Without them the run prints

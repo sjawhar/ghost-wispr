@@ -1,10 +1,10 @@
-// Command measure-wake measures the paused listener's spotter on stored
+// ghost-wispr measure wake measures the paused listener's spotter on stored
 // audio, never on a room: its false starts per hour of speech that holds no
 // start phrase, its hits on recordings of the phrase, and its CPU per second
-// of audio (INFRA-4592, checks c-listener-accuracy and c-listener-cpu). It
-// needs a build with the spotter: go run -tags kws ./cmd/measure-wake.
+// of audio (INFRA-4592, checks c-listener-accuracy and c-listener-cpu). The
+// release binary includes the spotter when it is built with the kws tag.
 //
-//	measure-wake -mode listener -audio DIR [-phrases DIR] [-splice DIR]
+//	ghost-wispr measure wake -mode listener -audio DIR [-phrases DIR] [-splice DIR]
 //
 // -audio is a tree of 16 kHz mono 16-bit WAV files of speech with no start
 // phrase, such as LibriSpeech or synthetic speech. The files of each
@@ -39,10 +39,13 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -55,9 +58,9 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/wake/local"
 )
 
-func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, newDetector))
-}
+// runMeasureWake is ghost-wispr measure wake.
+
+const defaultStatusURL = "http://localhost:8080/api/status"
 
 type options struct {
 	mode           string
@@ -71,6 +74,8 @@ type options struct {
 	stage2         bool
 	controlKeyword string
 	controlMin     int
+	statusURL      string
+	status         *measurementStatus
 	// keyword, when set, is what the detector listens for in place of the
 	// start phrase, with stage 2 checking it: the control's (keywordLine).
 	keyword    string
@@ -85,7 +90,7 @@ type options struct {
 	detector func(*options) (*local.Detector, error)
 }
 
-func run(args []string, stdout, stderr io.Writer, detector func(*options) (*local.Detector, error)) int {
+func runMeasureWake(args []string, stdout, stderr io.Writer, detector func(*options) (*local.Detector, error)) int {
 	o := options{detector: detector}
 	flags := flag.NewFlagSet("measure-wake", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -106,6 +111,7 @@ func run(args []string, stdout, stderr io.Writer, detector func(*options) (*loca
 	flags.Float64Var(&o.minHitRate, "min-hit-rate", 0.9, "the share of -phrases the verdict needs")
 	flags.IntVar(&o.minCell, "min-cell", 10, "the fewest clips a cell of -phrases may hold")
 	flags.BoolVar(&o.each, "each", false, "with -phrases, print each clip: whether stage 1 fired and whether the listener heard it")
+	flags.StringVar(&o.statusURL, "status-url", defaultStatusURL, "the local /api/status endpoint; it must say paused with no active recorder session")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -121,6 +127,11 @@ func run(args []string, stdout, stderr io.Writer, detector func(*options) (*loca
 		_, _ = fmt.Fprintf(stderr, "measure-wake: -parallel %d: at least 1\n", o.parallel)
 		return 2
 	}
+	if err := checkSafeUnit(context.Background(), o.statusURL); err != nil {
+		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
+		return 1
+	}
+	o.status = newMeasurementStatus(o.statusURL)
 	verdict, err := measure(&o, stdout)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "measure-wake: %v\n", err)
@@ -131,6 +142,88 @@ func run(args []string, stdout, stderr io.Writer, detector func(*options) (*loca
 		return 1
 	}
 	return 0
+}
+
+// checkSafeUnit refuses a measurement while the recorder can hold a meeting.
+// It runs before the command reads audio or opens a detector, so no measurement
+// can compete with the room or send its audio to a vendor.
+func checkSafeUnit(ctx context.Context, url string) error {
+	if url == "" {
+		url = defaultStatusURL
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return fmt.Errorf("status request: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("read status: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("read status: HTTP %d", resp.StatusCode)
+	}
+	var status struct {
+		Paused          bool   `json:"paused"`
+		Capturing       bool   `json:"capturing"`
+		ActiveSessionID string `json:"active_session_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&status); err != nil {
+		return fmt.Errorf("decode status: %w", err)
+	}
+	if !status.Paused || status.Capturing || status.ActiveSessionID != "" {
+		return fmt.Errorf("refusing to run while recording (paused=%t, capturing=%t, active_session_id_empty=%t)", status.Paused, status.Capturing, status.ActiveSessionID == "")
+	}
+	return nil
+}
+
+// measurementStatus reads the recorder's state before a measurement and at
+// most every 30 seconds while it runs. Once a read fails or recording starts,
+// every worker stops on the same error.
+type measurementStatus struct {
+	url     string
+	mu      sync.Mutex
+	next    time.Time
+	failure error
+}
+
+func newMeasurementStatus(url string) *measurementStatus {
+	return &measurementStatus{url: url, next: time.Now().Add(measurementStatusEvery)}
+}
+
+func (s *measurementStatus) Check(force bool) error {
+	if s == nil {
+		return nil
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if s.failure != nil {
+		err := s.failure
+		s.mu.Unlock()
+		return err
+	}
+	if !force && now.Before(s.next) {
+		s.mu.Unlock()
+		return nil
+	}
+	s.next = now.Add(measurementStatusEvery)
+	s.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err := checkSafeUnit(ctx, s.url)
+	cancel()
+	if err == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.failure == nil {
+		s.failure = err
+	}
+	err = s.failure
+	s.mu.Unlock()
+	return err
 }
 
 func newDetector(o *options) (*local.Detector, error) {
@@ -189,6 +282,9 @@ func measure(o *options, out io.Writer) (string, error) {
 		}
 		verdicts = append(verdicts, v)
 	}
+	if err := o.status.Check(true); err != nil {
+		return "UNKNOWN", err
+	}
 	switch {
 	case slices.Contains(verdicts, "FAIL"):
 		return "FAIL", nil
@@ -232,13 +328,23 @@ func streams(root string) ([][]string, error) {
 // feed gives pcm to d in 100 ms buffers, and calls heard with the sample
 // offset, within pcm, of each buffer that ended an accepted phrase.
 func feed(d *local.Detector, pcm []int16, heard func(at int)) {
+	_ = feedChecked(d, pcm, heard, nil)
+}
+
+func feedChecked(d *local.Detector, pcm []int16, heard func(at int), check func() error) error {
 	const buffer = local.SampleRate / 10
 	for at := 0; at < len(pcm); at += buffer {
+		if check != nil {
+			if err := check(); err != nil {
+				return err
+			}
+		}
 		end := min(at+buffer, len(pcm))
 		if d.Write(pcm[at:end]) {
 			heard(end)
 		}
 	}
+	return nil
 }
 
 // cpuTime is the process's user and system CPU time.
@@ -271,14 +377,17 @@ func (c *speechCounts) add(o speechCounts) {
 // speech, straight after the speech, as a person says it after others talk.
 // Each stream ends with 2 s of silence, not counted in the hours, in which a
 // phrase at its very end is heard, as it would be in a stream that goes on.
-func countStreams(d *local.Detector, all [][]string, worker, workers int, spliced [][]int16, spliceEvery int) (speechCounts, error) {
+func countStreams(d *local.Detector, all [][]string, worker, workers int, spliced [][]int16, spliceEvery int, status *measurementStatus) (speechCounts, error) {
 	var c speechCounts
 	sinceSplice := 0
 	silence := make([]int16, 2*local.SampleRate)
-	speech := func(pcm []int16) {
+	speech := func(pcm []int16) error {
 		before := d.StageOneHits()
-		feed(d, pcm, func(int) { c.falseStarts++ })
+		if err := feedChecked(d, pcm, func(int) { c.falseStarts++ }, func() error { return status.Check(false) }); err != nil {
+			return err
+		}
 		c.stageOneInSpeech += d.StageOneHits() - before
+		return nil
 	}
 	for i := worker; i < len(all); i += workers {
 		d.Reset()
@@ -289,7 +398,9 @@ func countStreams(d *local.Detector, all [][]string, worker, workers int, splice
 			}
 			c.files++
 			c.samples += len(pcm)
-			speech(pcm)
+			if err := speech(pcm); err != nil {
+				return c, err
+			}
 			sinceSplice += len(pcm)
 			if len(spliced) > 0 && sinceSplice >= spliceEvery {
 				sinceSplice = 0
@@ -298,13 +409,17 @@ func countStreams(d *local.Detector, all [][]string, worker, workers int, splice
 				// The clip, then 2 s of silence, inside which its wake must
 				// come: neither is counted in the hours.
 				heard := false
-				feed(d, slices.Concat(clip, silence), func(int) { heard = true })
+				if err := feedChecked(d, slices.Concat(clip, silence), func(int) { heard = true }, func() error { return status.Check(false) }); err != nil {
+					return c, err
+				}
 				if heard {
 					c.splicedHeard++
 				}
 			}
 		}
-		speech(silence)
+		if err := speech(silence); err != nil {
+			return c, err
+		}
 	}
 	return c, nil
 }
@@ -335,7 +450,7 @@ func countAll(o *options, all [][]string, spliced [][]int16, spliceEvery int) (s
 	)
 	for worker, d := range detectors {
 		wg.Go(func() {
-			c, err := countStreams(d, all, worker, o.parallel, spliced, spliceEvery)
+			c, err := countStreams(d, all, worker, o.parallel, spliced, spliceEvery, o.status)
 			mu.Lock()
 			defer mu.Unlock()
 			total.add(c)
@@ -471,6 +586,9 @@ func measurePhrases(o *options, out io.Writer) (string, error) {
 		cells++
 		cellHits := 0
 		for _, clip := range clips {
+			if err := o.status.Check(false); err != nil {
+				return "", err
+			}
 			pcm, err := local.ReadWAV(clip)
 			if err != nil {
 				return "", err

@@ -30,8 +30,8 @@ type Thresholds struct{ Boost, Threshold float64 }
 // step 4).
 var DefaultThresholds = Thresholds{Boost: 1.0, Threshold: 0.25}
 
-// Options vary the detector for a measurement (cmd/measure-wake); the
-// listener runs with DefaultThresholds and nothing else.
+// Options vary the detector for a measurement (`ghost-wispr measure wake -mode
+// listener`); the listener runs with DefaultThresholds and nothing else.
 type Options struct {
 	Thresholds Thresholds
 	// Decoys are keyword lines after the two phrases; a hit on a line whose
@@ -46,8 +46,8 @@ type Options struct {
 	// Keywords, when set, are keyword lines that replace the two start
 	// phrases, and Mark is what stage 2's text must then hold: the
 	// false-wake measurement's control, a keyword common in the speech,
-	// counted through the same pipeline (cmd/measure-wake -control-keyword).
-	// Each line's tokens must be the model's.
+	// counted through the same pipeline (`ghost-wispr measure wake -mode
+	// listener -control-keyword`). Each line's tokens must be the model's.
 	Keywords string
 	Mark     string
 }
