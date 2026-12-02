@@ -19,6 +19,97 @@ func serverBarrier(t *testing.T, conversation voice.Conversation, conn *gptlivet
 	waitEvent(t, conversation, voice.Heard)
 }
 
+func TestHeldTailDeltasCannotReleaseTheNextDelegation(t *testing.T) {
+	for _, playing := range []bool{false, true} {
+		name := "held from the first frame"
+		if playing {
+			name = "hold cuts playing speech"
+		}
+		t.Run(name, func(t *testing.T) {
+			conversation, conn, _, _ := open(t)
+			defer closeConversation(t, conversation)
+			if !playing {
+				conversation.HoldAudio(true)
+			}
+			conn.DelegationCreated("delegation-1", "response-1")
+			conn.ResponseCreated("delegation-1", "response-1")
+			conn.ResponseCompleted("delegation-1")
+			firstAudio := make([]int16, 4800)
+			firstAudio[0] = 1000
+			conn.OutputAudio(firstAudio)
+			if playing {
+				waitEvent(t, conversation, voice.SpeechStarted)
+			} else {
+				serverBarrier(t, conversation, conn)
+				if got := conversation.Pending(); got != 0 {
+					t.Fatalf("Pending after delegation-1's first held frame = %d, want 0", got)
+				}
+			}
+			conn.DelegationCreated("delegation-2", "response-2")
+			conn.ResponseCreated("delegation-2", "response-2")
+			conn.ResponseCompleted("delegation-2")
+			serverBarrier(t, conversation, conn)
+			if playing {
+				conversation.HoldAudio(true)
+				waitEvent(t, conversation, voice.SpeechEnded)
+			}
+			if got := conversation.Pending(); got != 1 {
+				t.Fatalf("Pending after delegation-1 released = %d, want delegation-2", got)
+			}
+			for frame := range 3 {
+				conversation.HoldAudio(true)
+				conn.OutputAudio([]int16{1000, 1000})
+				serverBarrier(t, conversation, conn)
+				if got := conversation.Pending(); got != 1 {
+					t.Fatalf("Pending after contiguous held tail frame %d = %d, want delegation-2 until its own answer", frame+1, got)
+				}
+			}
+			// A later hold starts a new speech; a contiguous delta does not.
+			conversation.HoldAudio(false)
+			conversation.HoldAudio(true)
+			conn.OutputAudio([]int16{2000, 2000})
+			serverBarrier(t, conversation, conn)
+			if got := conversation.Pending(); got != 0 {
+				t.Fatalf("Pending after delegation-2's new held speech = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestHeldTailDeltasCannotBecomeAContinuationAnswer(t *testing.T) {
+	conversation, conn, _, _ := open(t, function("dispatch_search"))
+	defer closeConversation(t, conversation)
+	conversation.HoldAudio(true)
+	conn.DelegationCreated("delegation-1", "response-1")
+	conn.ResponseCreated("delegation-1", "response-1")
+	conn.OutputAudio([]int16{1000, 1000})
+	conn.FunctionCall("delegation-1", "call-1", "dispatch_search", json.RawMessage(`{"query":"work"}`))
+	call := waitEvent(t, conversation, voice.Call)
+	if err := conversation.Answer(context.Background(), call.Call.ID, tools.Result{Output: "result"}); err != nil {
+		t.Fatal(err)
+	}
+	conn.Expect(t, gptlivetest.ResponseItemCreate)
+	conn.ResponseCompleted("delegation-1")
+	conn.Expect(t, gptlivetest.ResponseCreate)
+	conn.ResponseCreated("delegation-1", "response-2")
+	conn.ResponseCompleted("delegation-1")
+	serverBarrier(t, conversation, conn)
+	for frame := range 3 {
+		conn.OutputAudio([]int16{1000, 1000})
+		serverBarrier(t, conversation, conn)
+		if got := conversation.Pending(); got != 1 {
+			t.Fatalf("Pending after old response's held tail frame %d = %d, want the continuation until its own answer", frame+1, got)
+		}
+	}
+	conversation.HoldAudio(false)
+	conversation.HoldAudio(true)
+	conn.OutputAudio([]int16{2000, 2000})
+	serverBarrier(t, conversation, conn)
+	if got := conversation.Pending(); got != 0 {
+		t.Fatalf("Pending after the continuation's new held speech = %d, want 0", got)
+	}
+}
+
 func TestAnAcknowledgementBeforeCompletionCannotFinishTheAnswer(t *testing.T) {
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
@@ -80,6 +171,9 @@ func TestACompletedDelegationCannotAdoptAnotherDelegationsCurrentSpeech(t *testi
 	if got := conversation.Pending(); got != 1 {
 		t.Fatalf("Pending after only delegation-1's current speech was dropped = %d, want delegation-2 until its own answer", got)
 	}
+	// The next answer starts a separate held speech, not the cut speech's tail.
+	conversation.HoldAudio(false)
+	conversation.HoldAudio(true)
 	conn.OutputAudio([]int16{1000, 1000})
 	serverBarrier(t, conversation, conn)
 	if got := conversation.Pending(); got != 0 {
@@ -218,6 +312,8 @@ func TestOneDelegationsSpeechDoesNotReleaseAnother(t *testing.T) {
 			if got := conversation.Pending(); got != 1 {
 				t.Fatalf("Pending before delegation-2's answer = %d, want 1", got)
 			}
+			conversation.HoldAudio(false)
+			conversation.HoldAudio(true)
 			conn.OutputAudio([]int16{1000, 1000})
 			serverBarrier(t, conversation, conn)
 			if got := conversation.Pending(); got != 0 {

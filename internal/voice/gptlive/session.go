@@ -441,7 +441,7 @@ func (s *session) responseTerminal(delegationID string, failed bool, code string
 		}
 	}
 	if !failed && len(response.calls) == 0 && response.speechID == 0 && s.current != nil {
-		if owner := s.speechOwnerLocked(s.current.id); owner == "" || owner == delegationID {
+		if owner := s.speechOwnerLocked(s.current.id); owner == nil || owner == response {
 			response.speechID = s.current.id
 		}
 	}
@@ -506,7 +506,7 @@ func (s *session) observeSpeechLocked(id uint64, dropped bool) {
 	owner := s.speechOwnerLocked(id)
 	for delegationID, delegation := range s.delegations {
 		response := s.responses[delegation.responseID]
-		if owner != "" && owner != delegationID {
+		if owner != nil && owner != response {
 			continue
 		}
 		if delegation.waiting || response == nil || len(response.calls) != 0 || response.speechID != 0 && response.speechID != id {
@@ -516,19 +516,21 @@ func (s *session) observeSpeechLocked(id uint64, dropped bool) {
 			continue
 		}
 		response.speechID = id
-		owner = delegationID
+		owner = response
 		response.speechDone = response.speechDone || dropped
 		s.releaseDelegationLocked(delegationID)
 	}
 }
 
-func (s *session) speechOwnerLocked(id uint64) string {
-	for delegationID, delegation := range s.delegations {
-		if response := s.responses[delegation.responseID]; response != nil && response.speechID == id {
-			return delegationID
+func (s *session) speechOwnerLocked(id uint64) *responseState {
+	// Response history outlives Pending. Tail frames keep their original
+	// response owner even after its delegation or response phase ends.
+	for _, response := range s.responses {
+		if response.speechID == id {
+			return response
 		}
 	}
-	return ""
+	return nil
 }
 
 func (s *session) endSpeechLocked(id uint64, dropped bool) {
