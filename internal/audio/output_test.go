@@ -207,11 +207,50 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// testContext is the context a test plays its audio in: the test's own, which
+// ends when the test does, so the test binary's timeout is the only limit. A
+// limit of its own, as the 10 s this had, could end first: a speaker trace
+// test held 11 s just after making it failed "context deadline exceeded"
+// though the binary allowed two minutes.
 func testContext(t *testing.T) context.Context {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	t.Cleanup(cancel)
-	return ctx
+	return t.Context()
+}
+
+// TestTestContextLastsAsLongAsItsTest fails if the context testContext gives
+// a test can end before the test does, or outlives it: a playback in it must
+// stop when its test ends, and only then.
+func TestTestContextLastsAsLongAsItsTest(t *testing.T) {
+	stream := newFakeStream(48000)
+	stream.block = make(chan struct{})
+	out := newTestOutput(t, OutputConfig{}, &fakeOpener{streams: []*fakeStream{stream}})
+	t.Cleanup(func() { close(stream.block) }) // before the Output closes: its stream's write waits on this
+	written := make(chan error, 1)
+	var ctx context.Context
+	t.Run("the test", func(t *testing.T) {
+		ctx = testContext(t)
+		end, limited := ctx.Deadline()
+		testEnd, testLimited := t.Deadline()
+		if limited && (!testLimited || end.Before(testEnd)) {
+			t.Errorf("testContext's context ends at %v, before its test does (the test's deadline %v, set %v)", end.Format(time.RFC3339Nano), testEnd.Format(time.RFC3339Nano), testLimited)
+		}
+		// A minute of audio, on a stream that takes none, waits in WriteAll
+		// for room until its context ends.
+		pb := out.Begin(InputVoice, nil)
+		go func() { written <- pb.WriteAll(ctx, constant(48000, time.Minute, 1000), mono48k) }()
+		// The stream's first write has begun, so the playback is under way.
+		// This waits as long as the test may run: waitWriting's own 5 s ended
+		// first when the process was held 11 s before that write.
+		<-stream.writing
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("testContext's context ended while its test runs: %v", err)
+		}
+	})
+	if err := ctx.Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("testContext's context is %v after its test ended, want context.Canceled", err)
+	}
+	if err := <-written; !errors.Is(err, context.Canceled) {
+		t.Errorf("a playback in testContext's context returned %v when its test ended, want context.Canceled", err)
+	}
 }
 
 // TestOutputCancelSilencesTheNextFrameWithin20ms fails if the mixer hands the
