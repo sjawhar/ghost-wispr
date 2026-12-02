@@ -89,7 +89,7 @@ func r24OpenActualHold(t *testing.T, wait time.Duration) *r24PublicHold {
 		capture: &r24HoldCapture{Concierge: base.concierge, asked: make(chan string, 8)},
 	}
 	r.s = voice.NewSupervisor(&voice.SupervisorConfig{
-		Voice:       func() (voice.Voice, error) { return r.voice, nil },
+		Voice:       func() (voice.SupervisedVoice, error) { return r.voice, nil },
 		Concierge:   r.capture,
 		Speaker:     &r7Speaker{},
 		WakePhrases: []string{"Wispr", "Ghost Wispr"},

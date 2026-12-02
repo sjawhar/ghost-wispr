@@ -580,7 +580,7 @@ func TestTimingEventsCarryTheMonotonicClockReadWithTheirTime(t *testing.T) {
 func TestFactAudioOfASayThatPlayedBeforeItReturned(t *testing.T) {
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
-		cfg.Voice = func() (Voice, error) { return playedVoice{r: r}, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return playedVoice{r: r}, nil }
 	})
 	r.ask("what is happening?")
 	waitTimings(t, r, "first_audio", "speech_end", "fact_audio")
@@ -593,7 +593,7 @@ func TestFactAudioOfASayThatPlayedBeforeItReturned(t *testing.T) {
 func TestFactAudioIsTheSpeechStart(t *testing.T) {
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
-		cfg.Voice = func() (Voice, error) { return slowSayVoice{r: r}, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return slowSayVoice{r: r}, nil }
 	})
 	r.ask("what is happening?")
 	waitTimings(t, r, "first_audio", "fact_audio")
@@ -650,21 +650,21 @@ func TestTheAnswersTimingLinesNameItsSpeech(t *testing.T) {
 // 300 ms after its speech started, while it still plays.
 type slowSayVoice struct{ r *rig }
 
-func (v slowSayVoice) Open(ctx context.Context, x *Exchange) (Session, error) {
+func (v slowSayVoice) Open(ctx context.Context, x *Exchange) (SupervisedSession, error) {
 	s, err := v.r.voice.Open(ctx, x)
 	if err != nil {
 		return nil, err
 	}
-	return slowSaySession{Session: s, r: v.r}, nil
+	return slowSaySession{SupervisedSession: s, r: v.r}, nil
 }
 
 type slowSaySession struct {
-	Session
+	SupervisedSession
 	r *rig
 }
 
 func (p slowSaySession) Say(ctx context.Context, text string, mode SayMode) error {
-	if err := p.Session.Say(ctx, text, mode); err != nil {
+	if err := p.SupervisedSession.Say(ctx, text, mode); err != nil {
 		return err
 	}
 	eventually(p.r.t, "the speech started", func() bool {
@@ -680,21 +680,21 @@ func (p slowSaySession) Say(ctx context.Context, text string, mode SayMode) erro
 // once its speech has played.
 type playedVoice struct{ r *rig }
 
-func (v playedVoice) Open(ctx context.Context, x *Exchange) (Session, error) {
+func (v playedVoice) Open(ctx context.Context, x *Exchange) (SupervisedSession, error) {
 	s, err := v.r.voice.Open(ctx, x)
 	if err != nil {
 		return nil, err
 	}
-	return playedSession{Session: s, r: v.r}, nil
+	return playedSession{SupervisedSession: s, r: v.r}, nil
 }
 
 type playedSession struct {
-	Session
+	SupervisedSession
 	r *rig
 }
 
 func (p playedSession) Say(ctx context.Context, text string, mode SayMode) error {
-	if err := p.Session.Say(ctx, text, mode); err != nil {
+	if err := p.SupervisedSession.Say(ctx, text, mode); err != nil {
 		return err
 	}
 	speaking := func() bool {
@@ -822,7 +822,7 @@ func TestEngineChangesAtNextExchange(t *testing.T) {
 	var mu sync.Mutex
 	useSecond := false
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
-		cfg.Voice = func() (Voice, error) {
+		cfg.Voice = func() (SupervisedVoice, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			if useSecond {
@@ -885,7 +885,7 @@ func TestFactAudioFollowsTheVoicesTextAudio(t *testing.T) {
 	var v *pipelinedVoice
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
 		v = &pipelinedVoice{r: r, lead: 300 * time.Millisecond}
-		cfg.Voice = func() (Voice, error) { return v, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
 		// The fake plays its second text 300 ms after the first with nothing
 		// queued between, which voice A does not do; the window keeps the
 		// exchange open meanwhile.
@@ -915,12 +915,12 @@ func (v *pipelinedVoice) playedAt(text string) time.Time {
 	return v.at[text]
 }
 
-func (v *pipelinedVoice) Open(ctx context.Context, x *Exchange) (Session, error) {
+func (v *pipelinedVoice) Open(ctx context.Context, x *Exchange) (SupervisedSession, error) {
 	s, err := v.r.voice.Open(ctx, x)
 	if err != nil {
 		return nil, err
 	}
-	p := &pipelinedSession{Session: s, v: v, texts: make(chan sayText, 8), events: make(chan Event, 64), played: make(chan struct{})}
+	p := &pipelinedSession{SupervisedSession: s, v: v, texts: make(chan sayText, 8), events: make(chan Event, 64), played: make(chan struct{})}
 	go p.forward()
 	go p.play(ctx)
 	return p, nil
@@ -932,7 +932,7 @@ type sayText struct {
 }
 
 type pipelinedSession struct {
-	Session
+	SupervisedSession
 	v      *pipelinedVoice
 	texts  chan sayText
 	events chan Event
@@ -950,7 +950,7 @@ func (p *pipelinedSession) Say(_ context.Context, text string, mode SayMode) err
 // forward passes the rig session's events on; once they end (Close), it
 // waits for play to stop, then closes Events.
 func (p *pipelinedSession) forward() {
-	for e := range p.Session.Events() {
+	for e := range p.SupervisedSession.Events() {
 		p.events <- e
 	}
 	<-p.played
@@ -978,7 +978,7 @@ func (p *pipelinedSession) play(ctx context.Context) {
 			p.v.at[s.text] = time.Now()
 			p.v.mu.Unlock()
 			p.events <- Event{Kind: EventTextAudio, Text: s.text}
-			_ = p.Session.Say(ctx, s.text, s.mode)
+			_ = p.SupervisedSession.Say(ctx, s.text, s.mode)
 		case <-ctx.Done():
 			return
 		}

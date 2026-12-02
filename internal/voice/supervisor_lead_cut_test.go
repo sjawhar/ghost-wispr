@@ -39,7 +39,7 @@ func TestALeadCutBeforeTheFactIsReadyLeadsTheAnswer(t *testing.T) {
 			c.acks, c.ackMode = []string{"I took ABC-12."}, Lead
 			c.afterAcks = make(chan struct{})
 			r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 			})
 			r.s.OnTranscript(timedResult("Wispr, what's the status of ABC-12?", 10, true, from(time.Now().Add(-3*time.Second))))
@@ -90,16 +90,16 @@ type drainingLeadVoice struct {
 
 func (drainingLeadVoice) DrivesTurn() bool { return true }
 
-func (v drainingLeadVoice) Open(ctx context.Context, x *Exchange) (Session, error) {
+func (v drainingLeadVoice) Open(ctx context.Context, x *Exchange) (SupervisedSession, error) {
 	base, err := v.r.voice.Open(ctx, x)
 	if err != nil {
 		return nil, err
 	}
-	return drainingLeadSession{Session: base, out: x.Out, drained: v.drained}, nil
+	return drainingLeadSession{SupervisedSession: base, out: x.Out, drained: v.drained}, nil
 }
 
 type drainingLeadSession struct {
-	Session
+	SupervisedSession
 	out     Output
 	drained chan error
 }
@@ -180,7 +180,7 @@ func TestAnEarlierCutIsNotANewLeadsCut(t *testing.T) {
 			drained := make(chan error, 1)
 			r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 				cfg.Speaker = SpeakerOf(out)
-				cfg.Voice = func() (Voice, error) { return drainingLeadVoice{r: r, drained: drained}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drainingLeadVoice{r: r, drained: drained}, nil }
 				cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 			})
 			ex, tools := openTestExchange(t, r, "sess-earlier-cut")

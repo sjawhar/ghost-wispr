@@ -69,7 +69,7 @@ func TestReviewBothSpeechReportsAfterStop(t *testing.T) {
 			r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 				q = &reviewSpeechQueue{fakeSpeaker: r.speaker, holding: true, seen: make(chan audio.SpeechEvent, 16)}
 				cfg.Speaker = q
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 			})
 			t.Cleanup(q.release)
@@ -104,7 +104,7 @@ func TestReviewSpeechInGapIsNotNextExchange(t *testing.T) {
 			r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 				q = &reviewSpeechQueue{fakeSpeaker: r.speaker, holding: heldStart, seen: make(chan audio.SpeechEvent, 16)}
 				cfg.Speaker = q
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 			})
 			t.Cleanup(q.release)
@@ -157,7 +157,7 @@ func TestReviewHeldEndAcrossTwoExchanges(t *testing.T) {
 	var reports *heldReports
 	r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 		reports = holdReports(t, cfg, r)
-		cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 		cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 	})
 	r.heard("Wispr, what is happening?", true, true)

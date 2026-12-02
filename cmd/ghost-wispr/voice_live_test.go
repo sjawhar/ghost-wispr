@@ -61,7 +61,7 @@ func TestTheVoiceStartsWithASpeakerAndAConcierge(t *testing.T) {
 	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 	t.Cleanup(func() { _ = output.Close() })
 	concierge := stubConcierge{answers: make(chan voice.PendingAnswer)}
-	noVoice := func() (voice.Voice, error) { return nil, errors.New("no voice in this test") }
+	noVoice := func() (voice.SupervisedVoice, error) { return nil, errors.New("no voice in this test") }
 	cases := map[string]struct {
 		noSpeaker, noConcierge bool
 		starts                 bool

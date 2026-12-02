@@ -387,7 +387,7 @@ func TestALaterTakeBackRemovesAnUnaskedTurnFromTheHistory(t *testing.T) {
 // claimGate pauses the first claim it is armed for, after it succeeds and
 // before its tool call, as scheduling can.
 type claimGate struct {
-	inner   voice.Voice
+	inner   voice.SupervisedVoice
 	mu      sync.Mutex
 	armed   bool
 	claimed chan struct{}
@@ -396,7 +396,7 @@ type claimGate struct {
 
 func (*claimGate) DrivesTurn() bool { return true }
 
-func (g *claimGate) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
+func (g *claimGate) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
 	y := *x
 	y.Claim = func(turn, revision uint64) bool {
 		won := x.Claim(turn, revision)

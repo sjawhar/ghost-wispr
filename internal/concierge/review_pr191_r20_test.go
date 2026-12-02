@@ -61,7 +61,7 @@ func TestAClosingQuoteRestoresWordsNoRequestSent(t *testing.T) {
 // arrivalGate pauses one read of the room, the one at blockAt, as goroutine
 // scheduling can; 0 pauses none.
 type arrivalGate struct {
-	inner   voice.Voice
+	inner   voice.SupervisedVoice
 	mu      sync.Mutex
 	reads   int
 	blockAt int
@@ -85,7 +85,7 @@ func (g *arrivalGate) armWorker() {
 	g.blockAt = g.reads + perDelegation
 }
 
-func (g *arrivalGate) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
+func (g *arrivalGate) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
 	y := *x
 	base := x.Room
 	y.Room = func() voice.RoomView {

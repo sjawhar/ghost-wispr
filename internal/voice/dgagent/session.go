@@ -29,7 +29,7 @@ const holdLimit = 2 * InputRate * 2
 // waits for it.
 const eventBuffer = 64
 
-// session is one Voice Agent conversation. It implements voice.Session.
+// session is one Voice Agent conversation. It implements voice.SupervisedSession.
 //
 // Deepgram has no setting that turns its own barge-in off: a user who starts
 // speaking stops the agent's reply. So while the voice's speech plays, the
@@ -41,7 +41,7 @@ type session struct {
 	log   *slog.Logger
 	conn  *websocket.Conn
 	out   voice.Output
-	tools voice.ToolRunner
+	tools voice.SupervisedTools
 	tap   <-chan audio.Frame
 
 	ctx       context.Context // ends at Close
@@ -137,8 +137,8 @@ type pendingCall struct {
 }
 
 var (
-	_ voice.Session      = (*session)(nil)
-	_ voice.EventCounter = (*session)(nil)
+	_ voice.SupervisedSession = (*session)(nil)
+	_ voice.EventCounter      = (*session)(nil)
 )
 
 func start(cfg *Config, conn *websocket.Conn, x *voice.Exchange) *session {

@@ -168,7 +168,7 @@ func TestADelegationForAnotherTargetLogsNoTarget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	opened := make(chan voice.Session, 1)
+	opened := make(chan voice.SupervisedSession, 1)
 	go func() {
 		s, _ := v.Open(context.Background(), testExchange(newFakeOutput(), newFakeTools(voice.AnswerResult{Say: "x"})))
 		opened <- s
@@ -301,7 +301,7 @@ func TestTheAudioHeldWhileStartingKeepsItsFirstTenSeconds(t *testing.T) {
 	}
 	srv := newLiveServer(t)
 	v := newTestVoice(t, srv)
-	opened := make(chan voice.Session, 1)
+	opened := make(chan voice.SupervisedSession, 1)
 	go func() {
 		s, _ := v.Open(context.Background(), x)
 		opened <- s
@@ -614,7 +614,7 @@ func TestOpenSendsTheConfiguredVoice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	opened := make(chan voice.Session, 1)
+	opened := make(chan voice.SupervisedSession, 1)
 	go func() {
 		s, _ := v.Open(context.Background(), testExchange(newFakeOutput(), newFakeTools(voice.AnswerResult{})))
 		opened <- s
@@ -725,7 +725,7 @@ func TestNoTokenAndNoRoomWordsReachTheLog(t *testing.T) {
 	tools.err = errors.New(`dispatch search "the secret plan": HTTP 500`)
 	x := testExchange(newFakeOutput(), tools)
 	x.Recent = append(x.Recent, voice.TurnText{Speaker: 2, Text: "the secret plan"})
-	opened := make(chan voice.Session, 1)
+	opened := make(chan voice.SupervisedSession, 1)
 	go func() {
 		s, _ := v.Open(context.Background(), x)
 		opened <- s

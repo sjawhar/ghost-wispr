@@ -1,0 +1,226 @@
+// Package tools declares the functions Ghost Wispr gives to a voice.
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
+)
+
+// Function is one function a voice can call.
+type Function struct {
+	Name, Description string
+	Parameters        json.RawMessage
+	Writes            bool
+}
+
+// Call is one request from a voice to run a Function.
+type Call struct {
+	ID, Name  string
+	Args      json.RawMessage
+	SessionID string
+	Exchange  int
+	At        time.Time
+	Heard     string
+	HeardFrom time.Time
+	HeardTo   time.Time
+}
+
+// Status is a function call's outcome.
+type Status string
+
+const (
+	StatusOK          Status = "ok"
+	StatusError       Status = "error"
+	StatusRefused     Status = "refused"
+	StatusHeld        Status = "held"
+	StatusUnreachable Status = "unreachable"
+	StatusCancelled   Status = "cancelled"
+)
+
+// Result is what a function returns to its voice.
+type Result struct {
+	Output string
+	Status Status
+}
+
+// Config supplies the dependencies individual functions need.
+type Config struct {
+	Records   Records
+	Writer    Writer
+	Agents    Agents
+	Store     Store
+	State     StateReader
+	Summarize func(ctx context.Context, sessionID, transcript string) (string, error)
+	Speak     Speaker
+	GitHub    GitHub
+	Clock     func() time.Time
+}
+
+// Records reads the Dispatch record.
+type Records interface {
+	Search(context.Context, string, int) ([]dispatch.SearchHit, error)
+	Read(context.Context, string) (dispatch.Item, error)
+	Issue(context.Context, string) (*dispatch.Issue, error)
+	RoleHolders(context.Context, string) ([]dispatch.RoleHolder, error)
+}
+
+// Writer changes the Dispatch record.
+type Writer interface {
+	CreateIssue(context.Context, dispatch.NewIssue) (dispatch.Created, error)
+	Comment(context.Context, string, string) (dispatch.Created, error)
+	OpenAsk(context.Context, string, dispatch.NewAsk) (dispatch.Created, error)
+	DeleteComment(context.Context, string) error
+	RetractAsk(context.Context, string) error
+	CloseIssue(context.Context, string, string) error
+}
+
+// Agents reaches the Pi's Envoy session and listener.
+type Agents interface {
+	ID() string
+	Lookup(context.Context, string) (envoy.SessionInfo, error)
+	Sessions(context.Context, string, string) ([]envoy.ListedSession, error)
+	Role(context.Context, string) (envoy.RoleHolder, error)
+	Send(context.Context, *envoy.SendRequest) (envoy.SendResult, error)
+	Publish(context.Context, *envoy.PublishRequest) (envoy.PublishResult, error)
+}
+
+// Store reads and writes the local meeting record.
+type Store interface {
+	SegmentsBetween(string, time.Time, time.Time) ([]transcribe.Segment, error)
+	PastMeetings(string, int) ([]storage.PastMeeting, error)
+	AddVoiceItem(storage.VoiceItem) (int64, bool, error)
+	SetVoiceItem(int64, string, string) error
+	VoiceItems(string) ([]storage.VoiceItem, error)
+}
+
+// WisprState is the state exposed by wispr_state.
+type WisprState struct {
+	Capture string
+	Light   string
+	Engine  string
+}
+
+// StateReader reads the capture, light, and voice-engine state.
+type StateReader interface {
+	State() WisprState
+}
+
+// Speaker reads one sentence to the room.
+type Speaker interface {
+	Say(context.Context, string) (time.Time, error)
+}
+
+// GitHub reads one GitHub path through the airlock.
+type GitHub interface {
+	Get(context.Context, string, string) ([]byte, error)
+}
+
+// ActHooks lets the loop control a read-back act.
+type ActHooks struct {
+	HoldVoiceAudio func(bool)
+	OwnSpeech      func(text string)
+	Tell           func(context.Context, string) error
+}
+
+type handler struct {
+	function Function
+	run      func(context.Context, Call) Result
+}
+
+type runningCall struct {
+	cancel context.CancelFunc
+}
+
+// Set owns the voice functions and their active calls.
+type Set struct {
+	handlers map[string]handler
+
+	mu    sync.Mutex
+	hooks ActHooks
+	calls map[string]*runningCall
+}
+
+// New returns an empty function set. Later tasks add functions for configured
+// dependencies.
+func New(*Config) *Set {
+	return &Set{handlers: make(map[string]handler), calls: make(map[string]*runningCall)}
+}
+
+// Functions returns each declared function once, ordered by name.
+func (s *Set) Functions() []Function {
+	functions := make(map[string]Function, len(s.handlers))
+	for _, handler := range s.handlers {
+		function := handler.function
+		if function.Name != "" {
+			functions[function.Name] = function
+		}
+	}
+	out := make([]Function, 0, len(functions))
+	for _, function := range functions {
+		out = append(out, function)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Run invokes the named function, or reports an unknown function to the voice.
+func (s *Set) Run(ctx context.Context, call Call) Result {
+	if err := ctx.Err(); err != nil {
+		return Result{Status: StatusCancelled}
+	}
+
+	s.mu.Lock()
+	handler, ok := s.handlers[call.Name]
+	if !ok || handler.run == nil {
+		s.mu.Unlock()
+		return Result{Status: StatusError}
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	running := &runningCall{cancel: cancel}
+	s.calls[call.ID] = running
+	s.mu.Unlock()
+
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		if s.calls[call.ID] == running {
+			delete(s.calls, call.ID)
+		}
+		s.mu.Unlock()
+	}()
+	return handler.run(callCtx, call)
+}
+
+// Heard gives the act runner one room word. Acts are added in S4-3.
+func (*Set) Heard(string, time.Time) {}
+
+// Busy reports whether an act is active. Acts are added in S4-3.
+func (*Set) Busy() bool { return false }
+
+// Sending reports whether an Envoy send is active. Sends are added in S3-2.
+func (*Set) Sending() bool { return false }
+
+// SetActHooks installs the loop hooks for the current exchange.
+func (s *Set) SetActHooks(hooks ActHooks) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hooks = hooks
+}
+
+// Cancel stops a running function call. Queued acts are added in S4-3.
+func (s *Set) Cancel(callID string) {
+	s.mu.Lock()
+	running := s.calls[callID]
+	s.mu.Unlock()
+	if running != nil {
+		running.cancel()
+	}
+}

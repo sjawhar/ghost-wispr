@@ -133,7 +133,7 @@ func newReplayRig(ctx context.Context, cfg *config.Config, scratch string, deps 
 		tap:         voice.NewTap(),
 		concierge:   r.lazy,
 		link:        &r.link,
-		voices:      func() (voice.Voice, error) { return textVoice, nil },
+		voices:      func() (voice.SupervisedVoice, error) { return textVoice, nil },
 		enabled:     func() bool { return true },
 		wakePhrases: cfg.Voice.WakePhrases,
 		session:     r.sessions.settled,

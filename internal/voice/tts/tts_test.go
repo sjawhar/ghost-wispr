@@ -185,7 +185,7 @@ func ramp(start, n int) []byte {
 	return b
 }
 
-func openSession(t *testing.T, e Engine, out voice.Output) voice.Session {
+func openSession(t *testing.T, e Engine, out voice.Output) voice.SupervisedSession {
 	t.Helper()
 	s, err := New(e).Open(context.Background(), &voice.Exchange{Out: out})
 	if err != nil {

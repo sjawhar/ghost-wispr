@@ -89,14 +89,14 @@ func (g *sol22LogGate) WithAttrs([]slog.Attr) slog.Handler { return g }
 func (g *sol22LogGate) WithGroup(string) slog.Handler      { return g }
 
 type sol22CapturedVoice struct {
-	inner   voice.Voice
+	inner   voice.SupervisedVoice
 	mu      sync.Mutex
-	session voice.Session
+	session voice.SupervisedSession
 	room    func() voice.RoomView
 }
 
 func (*sol22CapturedVoice) DrivesTurn() bool { return true }
-func (v *sol22CapturedVoice) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
+func (v *sol22CapturedVoice) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
 	s, err := v.inner.Open(ctx, x)
 	v.mu.Lock()
 	v.session = s
@@ -104,7 +104,7 @@ func (v *sol22CapturedVoice) Open(ctx context.Context, x *voice.Exchange) (voice
 	v.mu.Unlock()
 	return s, err
 }
-func (v *sol22CapturedVoice) get() (voice.Session, func() voice.RoomView) {
+func (v *sol22CapturedVoice) get() (voice.SupervisedSession, func() voice.RoomView) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.session, v.room

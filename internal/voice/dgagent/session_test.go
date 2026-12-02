@@ -242,7 +242,7 @@ func TestOpenWaitsForSettingsApplied(t *testing.T) {
 	tap := make(chan audio.Frame, 1)
 	tap <- audio.Frame{PCM: []int16{1, 2, 3}, Rate: 16000, Channels: 1}
 	done := make(chan error, 1)
-	var sess voice.Session
+	var sess voice.SupervisedSession
 	go func() {
 		var err error
 		sess, err = agent.Open(context.Background(), &voice.Exchange{Tap: tap, Out: newFakeOutput(), Tools: tools(nil)})
@@ -1147,7 +1147,7 @@ func TestARefusalEndsOnlyItsOwnSay(t *testing.T) {
 	notReturned(t, done, "on the second message of the first Say's refusal")
 }
 
-func sayAsync(sess voice.Session, text string) chan error {
+func sayAsync(sess voice.SupervisedSession, text string) chan error {
 	done := make(chan error, 1)
 	go func() { done <- sess.Say(context.Background(), text, voice.Fact) }()
 	return done

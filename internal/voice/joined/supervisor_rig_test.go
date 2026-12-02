@@ -31,7 +31,7 @@ func newSupervisorRig(t *testing.T) *supervisorRig {
 	t.Helper()
 	r := &supervisorRig{t: t, speaker: &soundSpeaker{}, says: make(chan string, 8)}
 	r.s = voice.NewSupervisor(&voice.SupervisorConfig{
-		Voice:       func() (voice.Voice, error) { return sayingVoice{says: r.says}, nil },
+		Voice:       func() (voice.SupervisedVoice, error) { return sayingVoice{says: r.says}, nil },
 		Concierge:   quietConcierge{},
 		Speaker:     r.speaker,
 		WakePhrases: []string{"Wispr", "Ghost Wispr"},
@@ -129,7 +129,7 @@ func (p *soundPlayback) Drain(context.Context) error { return nil }
 // sayingVoice opens sessions that record each text they are asked to say.
 type sayingVoice struct{ says chan string }
 
-func (v sayingVoice) Open(context.Context, *voice.Exchange) (voice.Session, error) {
+func (v sayingVoice) Open(context.Context, *voice.Exchange) (voice.SupervisedSession, error) {
 	return &sayingSession{says: v.says, events: make(chan voice.Event)}, nil
 }
 
@@ -154,7 +154,7 @@ func (s *sayingSession) Close() error {
 // quietConcierge answers nothing: the tests here ask it nothing.
 type quietConcierge struct{}
 
-func (quietConcierge) Tools(*voice.Exchange) voice.ToolRunner                  { return nil }
+func (quietConcierge) Tools(*voice.Exchange) voice.SupervisedTools             { return nil }
 func (quietConcierge) Heard(context.Context, *voice.Exchange, string)          {}
 func (quietConcierge) Answers() <-chan voice.PendingAnswer                     { return nil }
 func (quietConcierge) Spoken(context.Context, string) error                    { return nil }

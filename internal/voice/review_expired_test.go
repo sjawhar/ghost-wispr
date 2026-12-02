@@ -20,7 +20,7 @@ func TestReviewExpiredOwnerCallbacks(t *testing.T) {
 			r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
 				q = &reviewSpeechQueue{fakeSpeaker: r.speaker, holding: true, seen: make(chan audio.SpeechEvent, 16)}
 				cfg.Speaker = q
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 				cfg.SilenceWait, cfg.SoundGap = time.Millisecond, time.Millisecond
 			})

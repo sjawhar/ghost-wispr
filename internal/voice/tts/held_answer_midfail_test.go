@@ -77,7 +77,7 @@ func TestAHeldAnswerCutByAnEngineFailureStaysForAnInvitation(t *testing.T) {
 				engine := &failingEngine{first: tc.first}
 				v := tts.New(engine)
 				s := voice.NewSupervisor(&voice.SupervisorConfig{
-					Voice:       func() (voice.Voice, error) { return v, nil },
+					Voice:       func() (voice.SupervisedVoice, error) { return v, nil },
 					Concierge:   c,
 					Speaker:     speaker,
 					WakePhrases: []string{"Wispr"},
@@ -121,7 +121,7 @@ func TestAHeldAnswerEngineFailurePlaysTheWholeErrorSound(t *testing.T) {
 	engine := &failingEngine{first: 100 * time.Millisecond}
 	v := tts.New(engine)
 	s := voice.NewSupervisor(&voice.SupervisorConfig{
-		Voice:       func() (voice.Voice, error) { return v, nil },
+		Voice:       func() (voice.SupervisedVoice, error) { return v, nil },
 		Concierge:   c,
 		Speaker:     speaker,
 		WakePhrases: []string{"Wispr"},

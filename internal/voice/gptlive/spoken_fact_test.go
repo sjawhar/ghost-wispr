@@ -9,7 +9,7 @@ import (
 )
 
 // waitFactCheck waits for a word-free fact discrepancy count.
-func waitFactCheck(t *testing.T, s voice.Session) int {
+func waitFactCheck(t *testing.T, s voice.SupervisedSession) int {
 	t.Helper()
 	deadline := time.After(testWait)
 	for {

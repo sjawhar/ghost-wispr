@@ -65,7 +65,7 @@ func newLongFollowUpDrivingRig(t *testing.T) *rig {
 	t.Helper()
 	return newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 		v := drivingVoice{r.voice}
-		cfg.Voice = func() (Voice, error) { return v, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
 		cfg.IdleWait = time.Minute
 		cfg.FollowUpWait = time.Minute
 	})
@@ -728,7 +728,7 @@ func TestAFollowUpAnsweredBeforeItsTranscriptIsNoNewTurn(t *testing.T) {
 			// than eventually's wait.
 			r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 				v := drivingVoice{r.voice}
-				cfg.Voice = func() (Voice, error) { return v, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
 				cfg.IdleWait = time.Minute
 				cfg.FollowUpWait = time.Second
 			})

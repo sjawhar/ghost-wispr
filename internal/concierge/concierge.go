@@ -173,7 +173,7 @@ type Config struct {
 // does, also against a Concierge started after it.
 var questionsAsked atomic.Uint64
 
-// Concierge implements voice.Concierge.
+// Concierge implements voice.SupervisedConcierge.
 type Concierge struct {
 	model     string
 	generator Generator
@@ -275,7 +275,7 @@ type closure struct {
 	deleted bool
 }
 
-var _ voice.Concierge = (*Concierge)(nil)
+var _ voice.SupervisedConcierge = (*Concierge)(nil)
 
 // New returns a Concierge. It needs a Generator and a Store.
 func New(cfg *Config) (*Concierge, error) {

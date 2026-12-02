@@ -59,7 +59,7 @@ func newQuestionRig(t *testing.T, c *fakeConcierge, driving bool) (*rig, *questi
 		cfg.Question = log.add
 		if driving {
 			v := drivingVoice{r.voice}
-			cfg.Voice = func() (Voice, error) { return v, nil }
+			cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
 			cfg.IdleWait = time.Minute
 		}
 	})

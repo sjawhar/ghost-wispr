@@ -186,7 +186,7 @@ func TestTheLastLineOfAnAnswerPlaysToItsEndOnVoiceA(t *testing.T) {
 			var endedMu sync.Mutex
 			var ended []string
 			s := voice.NewSupervisor(&voice.SupervisorConfig{
-				Voice:        func() (voice.Voice, error) { return tts.New(engine), nil },
+				Voice:        func() (voice.SupervisedVoice, error) { return tts.New(engine), nil },
 				Concierge:    c,
 				Speaker:      voice.SpeakerOf(out),
 				WakePhrases:  []string{"Wispr", "Ghost Wispr"},

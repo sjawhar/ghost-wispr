@@ -293,7 +293,7 @@ func (silentOutput) Write(context.Context, []byte, audio.AudioFormat) error {
 func (silentOutput) Drain(context.Context) error { return nil }
 
 // openExchange opens v for one exchange; the fake provider ends it.
-func openExchange(t *testing.T, v voice.Voice) {
+func openExchange(t *testing.T, v voice.SupervisedVoice) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

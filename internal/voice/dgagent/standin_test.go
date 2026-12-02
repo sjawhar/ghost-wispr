@@ -353,7 +353,7 @@ func tone(rate int, d time.Duration, sample int16) []byte {
 
 // waitEvent returns the next event of kind, failing on any Err event unless
 // kind is EventErr.
-func waitEvent(t *testing.T, s voice.Session, kind voice.EventKind) voice.Event {
+func waitEvent(t *testing.T, s voice.SupervisedSession, kind voice.EventKind) voice.Event {
 	t.Helper()
 	deadline := time.After(3 * time.Second)
 	for {
@@ -376,7 +376,7 @@ func waitEvent(t *testing.T, s voice.Session, kind voice.EventKind) voice.Event 
 
 // waitEventsClosed fails unless the events close within a second, and
 // returns those it read on the way.
-func waitEventsClosed(t *testing.T, s voice.Session) []voice.Event {
+func waitEventsClosed(t *testing.T, s voice.SupervisedSession) []voice.Event {
 	t.Helper()
 	var got []voice.Event
 	deadline := time.After(time.Second)
@@ -397,7 +397,7 @@ func waitEventsClosed(t *testing.T, s voice.Session) []voice.Event {
 // returns the session, its connection and the Settings it sent.
 //
 //nolint:gocritic // Each test passes its own Config literal.
-func open(t *testing.T, s *standIn, cfg Config, x voice.Exchange) (voice.Session, *agentConn, map[string]any) {
+func open(t *testing.T, s *standIn, cfg Config, x voice.Exchange) (voice.SupervisedSession, *agentConn, map[string]any) {
 	t.Helper()
 	cfg.URL = s.url
 	if cfg.APIKey == "" {
@@ -411,7 +411,7 @@ func open(t *testing.T, s *standIn, cfg Config, x voice.Exchange) (voice.Session
 		t.Fatalf("New: %v", err)
 	}
 	type opened struct {
-		s   voice.Session
+		s   voice.SupervisedSession
 		err error
 	}
 	done := make(chan opened, 1)
@@ -438,7 +438,7 @@ func open(t *testing.T, s *standIn, cfg Config, x voice.Exchange) (voice.Session
 // injectSpeech starts a session-owned injection and gives the stand-in its
 // text and audio. Tests that exercise playback use it: unmatched vendor
 // audio is never authorized to reach Output.
-func injectSpeech(t *testing.T, sess voice.Session, c *agentConn, text string, pcm []byte, ended bool) chan error {
+func injectSpeech(t *testing.T, sess voice.SupervisedSession, c *agentConn, text string, pcm []byte, ended bool) chan error {
 	t.Helper()
 	done := sayAsync(sess, text)
 	c.expect(t, "InjectAgentMessage")
@@ -528,7 +528,7 @@ func (c *stallConn) Close() error {
 // stand-in that reads all it is sent, and returns the session with the
 // client's TCP connection under the TLS. The stand-in plays no handshake:
 // the session starts as Open starts it once Deepgram applied the Settings.
-func startTLS(t *testing.T) (voice.Session, *stallConn) {
+func startTLS(t *testing.T) (voice.SupervisedSession, *stallConn) {
 	t.Helper()
 	upgrader := websocket.Upgrader{}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

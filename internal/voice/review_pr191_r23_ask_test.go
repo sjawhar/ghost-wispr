@@ -22,7 +22,7 @@ func voiceAskRig(t *testing.T) (*rig, *fakeSession) {
 	t.Helper()
 	r := newRigWith(t, newFakeConcierge("fact"), func(cfg *SupervisorConfig, r *rig) {
 		v := drivingVoice{r.voice}
-		cfg.Voice = func() (Voice, error) { return v, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
 		cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 	})
 	r.heard("Wispr, why is the recorder blocked?", true, true)

@@ -49,7 +49,7 @@ func TestAHeldAnswerWithNoAudioIsNotRecordedSpoken(t *testing.T) {
 				c := &heldOnly{answers: make(chan voice.PendingAnswer, 1), spoken: make(chan string, 1)}
 				v := tts.New(tc.engine)
 				s := voice.NewSupervisor(&voice.SupervisorConfig{
-					Voice:       func() (voice.Voice, error) { return v, nil },
+					Voice:       func() (voice.SupervisedVoice, error) { return v, nil },
 					Concierge:   c,
 					Speaker:     speaker,
 					WakePhrases: []string{"Wispr"},

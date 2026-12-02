@@ -585,10 +585,10 @@ func testSolReviewCrossUtteranceState(t *testing.T) {
 
 	for _, ending := range []struct {
 		name string
-		end  func(voice.Session) error
+		end  func(voice.SupervisedSession) error
 	}{
-		{"interrupt", func(sess voice.Session) error { sess.Interrupt(); return nil }},
-		{"close", func(sess voice.Session) error { return sess.Close() }},
+		{"interrupt", func(sess voice.SupervisedSession) error { sess.Interrupt(); return nil }},
+		{"close", func(sess voice.SupervisedSession) error { return sess.Close() }},
 	} {
 		ending := ending
 		t.Run("terminal-"+ending.name+"-makes-unwritten-say-fail", func(t *testing.T) {

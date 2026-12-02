@@ -154,11 +154,11 @@ func TestAQueuedSentencePlaysWithNoSynthesisGap(t *testing.T) {
 func TestInterruptDropsTheNextSentencesAudio(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		stop func(s voice.Session, out *pacedOutput)
+		stop func(s voice.SupervisedSession, out *pacedOutput)
 	}{
-		{"Interrupt", func(s voice.Session, _ *pacedOutput) { s.Interrupt() }},
-		{"Close", func(s voice.Session, _ *pacedOutput) { _ = s.Close() }},
-		{"barge-in", func(s voice.Session, out *pacedOutput) { s.Interrupt(); out.cancelAll() }},
+		{"Interrupt", func(s voice.SupervisedSession, _ *pacedOutput) { s.Interrupt() }},
+		{"Close", func(s voice.SupervisedSession, _ *pacedOutput) { _ = s.Close() }},
+		{"barge-in", func(s voice.SupervisedSession, out *pacedOutput) { s.Interrupt(); out.cancelAll() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := newPacedOutput()

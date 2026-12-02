@@ -18,7 +18,7 @@ func realServerMs(c *liveConn) int64 {
 }
 
 // agentTextWithin waits up to d for the session's next agent text.
-func agentTextWithin(t *testing.T, s voice.Session, d time.Duration) (string, bool) {
+func agentTextWithin(t *testing.T, s voice.SupervisedSession, d time.Duration) (string, bool) {
 	t.Helper()
 	deadline := time.After(d)
 	for {

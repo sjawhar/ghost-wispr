@@ -388,7 +388,7 @@ func probeOnce(t *testing.T, key, dir string, r probeRun, question, interject []
 	// as the Supervisor forwards the Concierge's Ack line.
 	var (
 		liveMu    sync.Mutex
-		live      voice.Session
+		live      voice.SupervisedSession
 		routedOK  atomic.Int32
 		routedErr atomic.Int32
 	)

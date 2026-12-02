@@ -192,7 +192,7 @@ func TestSol195OverlappingUnplayedAnswer(t *testing.T) {
 	log := &questionLog{ch: make(chan Question, 16)}
 	r := newRigWith(t, base, func(cfg *SupervisorConfig, r *rig) {
 		cfg.Concierge, cfg.Question = c, log.add
-		cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 		cfg.IdleWait = time.Minute
 	})
 	r.heard("Wispr.", true, true)

@@ -19,7 +19,7 @@ func TestReviewMergedCompletedSpeechBeforeStop(t *testing.T) {
 			var reports *heldReports
 			r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 				reports = holdReports(t, cfg, r)
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 			})
 			r.heard("Wispr, what is happening?", true, true)

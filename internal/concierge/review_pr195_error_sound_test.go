@@ -92,7 +92,7 @@ func TestAnAnswerInItsAcknowledgementsSpeechGetsNoErrorSound(t *testing.T) {
 			capture := &sol23Capture{Concierge: r.concierge, calls: make(chan sol23Snapshot, 20), holdFirst: hold}
 			record := &errorSoundRecord{}
 			r.sup = voice.NewSupervisor(&voice.SupervisorConfig{
-				Voice: func() (voice.Voice, error) { return v, nil }, Concierge: capture,
+				Voice: func() (voice.SupervisedVoice, error) { return v, nil }, Concierge: capture,
 				Speaker: r.speaker, WakePhrases: []string{"Wispr"}, TakeBack: TakeBack,
 				Red: func() bool { return true }, Session: func() string { return "meeting-1" },
 				IdleWait: time.Second, FollowUpWait: 600 * time.Millisecond,

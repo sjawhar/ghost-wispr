@@ -119,14 +119,14 @@ func TestVoiceBsNewLocalQuestionIsNotHiddenByOldVendorWords(t *testing.T) {
 // heldOpen starts the real vendor client, then holds just Open's return: the
 // same race as a worker started before it published its Session to Supervisor.
 type heldOpen struct {
-	inner   voice.Voice
+	inner   voice.SupervisedVoice
 	started chan voice.Exchange
 	release chan struct{}
 }
 
 func (*heldOpen) DrivesTurn() bool { return true }
 
-func (v *heldOpen) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
+func (v *heldOpen) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
 	s, err := v.inner.Open(ctx, x)
 	if err == nil {
 		v.started <- *x

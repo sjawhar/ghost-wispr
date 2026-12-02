@@ -488,7 +488,7 @@ func (f *fakeTools) call(t *testing.T) voice.ToolCall {
 }
 
 // testExchange is an exchange with a fake output and tools and no tap.
-func testExchange(out *fakeOutput, tools voice.ToolRunner) *voice.Exchange {
+func testExchange(out *fakeOutput, tools voice.SupervisedTools) *voice.Exchange {
 	return &voice.Exchange{
 		SessionID: "session-1",
 		WakeAt:    time.Unix(1_800_000_000, 0),
@@ -504,7 +504,7 @@ func testExchange(out *fakeOutput, tools voice.ToolRunner) *voice.Exchange {
 
 // openSession opens a session on srv for x, playing the server's side of
 // the start, and returns it with the server's side of its socket.
-func openSession(t *testing.T, srv *liveServer, x *voice.Exchange) (voice.Session, *liveConn, clientEvent) {
+func openSession(t *testing.T, srv *liveServer, x *voice.Exchange) (voice.SupervisedSession, *liveConn, clientEvent) {
 	t.Helper()
 	return openSessionCtx(t, srv, context.Background(), x)
 }
@@ -520,11 +520,11 @@ func newTestVoice(t *testing.T, srv *liveServer) *Voice {
 }
 
 // openSessionCtx is openSession with Open's context.
-func openSessionCtx(t *testing.T, srv *liveServer, ctx context.Context, x *voice.Exchange) (voice.Session, *liveConn, clientEvent) {
+func openSessionCtx(t *testing.T, srv *liveServer, ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, *liveConn, clientEvent) {
 	t.Helper()
 	v := newTestVoice(t, srv)
 	type opened struct {
-		s   voice.Session
+		s   voice.SupervisedSession
 		err error
 	}
 	done := make(chan opened, 1)
@@ -548,7 +548,7 @@ func openSessionCtx(t *testing.T, srv *liveServer, ctx context.Context, x *voice
 }
 
 // waitEvent waits for the session's next event of kind, passing over others.
-func waitEvent(t *testing.T, s voice.Session, kind voice.EventKind) voice.Event {
+func waitEvent(t *testing.T, s voice.SupervisedSession, kind voice.EventKind) voice.Event {
 	t.Helper()
 	deadline := time.After(testWait)
 	for {

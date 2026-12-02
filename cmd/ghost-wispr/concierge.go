@@ -492,7 +492,7 @@ func (l *lazyConcierge) forward(in <-chan voice.PendingAnswer, done <-chan struc
 // start or turn-off under way (halt).
 func (l *lazyConcierge) Stop(ctx context.Context) { l.halt(ctx, true) }
 
-func (l *lazyConcierge) Tools(x *voice.Exchange) voice.ToolRunner {
+func (l *lazyConcierge) Tools(x *voice.Exchange) voice.SupervisedTools {
 	c, err := l.start()
 	if err != nil {
 		return unreachableTools{err}
@@ -542,7 +542,7 @@ func (l *lazyConcierge) NeverMind(ctx context.Context, sessionID string, asked u
 
 // unreachableTools answers every tool of a Concierge that did not start, as
 // the Concierge answers a tool that cannot reach Dispatch: a result the voice
-// says, with an error that wraps voice.ErrUnreachable (voice.ToolRunner).
+// says, with an error that wraps voice.ErrUnreachable (voice.SupervisedTools).
 type unreachableTools struct{ err error }
 
 func (u unreachableTools) Run(context.Context, voice.ToolCall) (json.RawMessage, error) {

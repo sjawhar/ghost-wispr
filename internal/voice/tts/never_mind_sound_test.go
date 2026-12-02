@@ -120,7 +120,7 @@ func TestNeverMindCutsTheAnswerSoundOnTheRealSpeaker(t *testing.T) {
 			light := &onOffLight{}
 			c := &heldOnly{answers: make(chan voice.PendingAnswer, 1), spoken: make(chan string, 1)}
 			s := voice.NewSupervisor(&voice.SupervisorConfig{
-				Voice:        func() (voice.Voice, error) { return tts.New(solTailEngine{}), nil },
+				Voice:        func() (voice.SupervisedVoice, error) { return tts.New(solTailEngine{}), nil },
 				Concierge:    c,
 				Speaker:      voice.SpeakerOf(out),
 				Session:      func() string { return "sess-1" },

@@ -17,7 +17,7 @@ import (
 // blocks deadlocks it.
 func reviewGate(t *testing.T, cfg *SupervisorConfig, r *rig) (*heldReports, func()) {
 	g := holdReports(t, cfg, r)
-	cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+	cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 	cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 	return g, g.release
 }

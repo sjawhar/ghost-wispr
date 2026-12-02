@@ -352,7 +352,7 @@ func TestEveryEndAfterADrivingVoiceSpokeReportsItSpokenOnce(t *testing.T) {
 				r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
 					reports = holdReports(t, cfg, r)
 					reports.fromStart = fromStart
-					cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+					cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 					cfg.Meeting = func(string) context.Context { return meeting }
 					cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 					if path.idle > 0 {
@@ -464,7 +464,7 @@ func TestADrivingVoiceThatDidNotFinishIsNotReportedSpoken(t *testing.T) {
 			var reports *heldReports
 			r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 				reports = holdReports(t, cfg, r)
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.IdleWait, cfg.FollowUpWait = 300*time.Millisecond, 300*time.Millisecond
 			})
 			r.heard("Wispr, what is happening?", true, true)
@@ -491,7 +491,7 @@ func TestASpeechFromBeforeAnExchangeIsNotItsSpoken(t *testing.T) {
 	var reports *heldReports
 	r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 		reports = holdReports(t, cfg, r)
-		cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 		cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 	})
 	pb := r.speaker.Begin(audio.InputVoice, nil)
@@ -524,7 +524,7 @@ func TestASpeechAfterAnExchangeEndedIsNotItsSpoken(t *testing.T) {
 	r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 		reports = holdReports(t, cfg, r)
 		reports.fromStart = true
-		cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 		cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 	})
 	r.heard("Wispr, what is happening?", true, true)
@@ -570,7 +570,7 @@ func TestASpeechIsItsExchangesThoughLaterExchangesEnded(t *testing.T) {
 			r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 				reports = holdReports(t, cfg, r)
 				reports.fromStart = true
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 			})
 			r.heard("Wispr, what is happening?", true, true)

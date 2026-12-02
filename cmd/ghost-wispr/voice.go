@@ -202,10 +202,10 @@ type voiceDeps struct {
 	// learn what of each text the device played.
 	speaker     voice.Speaker
 	tap         *voice.Tap
-	concierge   voice.Concierge
+	concierge   voice.SupervisedConcierge
 	link        *voiceLink
-	voices      func() (voice.Voice, error) // the voice for the next call
-	enabled     func() bool                 // voice.enabled, live
+	voices      func() (voice.SupervisedVoice, error) // the voice for the next call
+	enabled     func() bool                           // voice.enabled, live
 	wakePhrases []string
 	timing      func(event, sessionID string, at monoclock.Stamp, kv ...any)
 	session     func() string                // the recording session now, once its start is done ("" before)
@@ -301,24 +301,24 @@ func startVoice(deps *voiceDeps) error {
 type voiceSource struct {
 	mu    sync.Mutex
 	key   string
-	built voice.Voice
+	built voice.SupervisedVoice
 	err   error
 }
 
 // apply builds the voice cfg names, unless the voice settings did not change.
 func (v *voiceSource) apply(ctx context.Context, cfg *config.Config) {
 	var key string
-	var build func() (voice.Voice, error)
+	var build func() (voice.SupervisedVoice, error)
 	switch cfg.Voice.Engine {
 	case config.VoiceEngineTTS:
 		key = strings.Join([]string{cfg.Voice.Engine, cfg.TTS.Model, cfg.TTS.Voice, providersKey(cfg)}, "\x00")
-		build = func() (voice.Voice, error) { return newVoiceA(cfg) }
+		build = func() (voice.SupervisedVoice, error) { return newVoiceA(cfg) }
 	case config.VoiceEngineGPTLive:
 		key = strings.Join([]string{cfg.Voice.Engine, cfg.Voice.GPTLive.Model, providersKey(cfg)}, "\x00")
-		build = func() (voice.Voice, error) { return newVoiceB(cfg) }
+		build = func() (voice.SupervisedVoice, error) { return newVoiceB(cfg) }
 	case config.VoiceEngineDGAgent:
 		key = strings.Join(append([]string{cfg.Voice.Engine, cfg.Voice.DGAgent.Provider, cfg.Voice.DGAgent.ThinkModel, providersKey(cfg)}, cfg.Voice.WakePhrases...), "\x00")
-		build = func() (voice.Voice, error) { return newVoiceC(cfg) }
+		build = func() (voice.SupervisedVoice, error) { return newVoiceC(cfg) }
 	default:
 		v.set("", nil, fmt.Errorf("voice.engine %q is not in this build; use %q, %q or %q", cfg.Voice.Engine, config.VoiceEngineTTS, config.VoiceEngineGPTLive, config.VoiceEngineDGAgent))
 		return
@@ -333,14 +333,14 @@ func (v *voiceSource) apply(ctx context.Context, cfg *config.Config) {
 	v.set(key, built, err)
 }
 
-func (v *voiceSource) set(key string, built voice.Voice, err error) {
+func (v *voiceSource) set(key string, built voice.SupervisedVoice, err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.key, v.built, v.err = key, built, err
 }
 
 // Voice returns the voice for the next call, or why there is none.
-func (v *voiceSource) Voice() (voice.Voice, error) {
+func (v *voiceSource) Voice() (voice.SupervisedVoice, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.built, v.err
@@ -375,7 +375,7 @@ func voiceTiming(logger *slog.Logger) func(event, sessionID string, at monoclock
 // newVoiceB builds voice B: GPT-Live on the OpenAI provider
 // voice.gptlive.model names, signed in as that provider signs in (by OpenAI
 // workload identity on the office Pi).
-func newVoiceB(cfg *config.Config) (voice.Voice, error) {
+func newVoiceB(cfg *config.Config) (voice.SupervisedVoice, error) {
 	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
 	if err != nil {
 		return nil, fmt.Errorf("voice B: %w", err)
@@ -397,7 +397,7 @@ func socketURL(p *providers.Provider, path string) string {
 }
 
 // newVoiceA builds voice A on the text-to-speech model tts.model names.
-func newVoiceA(cfg *config.Config) (voice.Voice, error) {
+func newVoiceA(cfg *config.Config) (voice.SupervisedVoice, error) {
 	engine, err := voiceAEngine(cfg, nil)
 	if err != nil {
 		return nil, err
@@ -434,7 +434,7 @@ func voiceAEngine(cfg *config.Config, opts *voiceAOptions) (voicetts.Engine, err
 }
 
 // newVoiceC builds voice C on Deepgram's Voice Agent.
-func newVoiceC(cfg *config.Config) (voice.Voice, error) {
+func newVoiceC(cfg *config.Config) (voice.SupervisedVoice, error) {
 	c, err := voiceCConfig(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("voice C: %w", err)

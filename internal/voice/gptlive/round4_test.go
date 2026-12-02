@@ -12,7 +12,7 @@ import (
 
 // agentTexts collects the session's agent text until one equal to until
 // arrives.
-func agentTexts(t *testing.T, s voice.Session, until string) []string {
+func agentTexts(t *testing.T, s voice.SupervisedSession, until string) []string {
 	t.Helper()
 	var got []string
 	deadline := time.After(testWait)

@@ -35,7 +35,7 @@ type heldConcierge struct {
 	tools   *fakeTools
 }
 
-func (c *heldConcierge) Tools(*voice.Exchange) voice.ToolRunner         { return c.tools }
+func (c *heldConcierge) Tools(*voice.Exchange) voice.SupervisedTools    { return c.tools }
 func (c *heldConcierge) Heard(context.Context, *voice.Exchange, string) {}
 func (c *heldConcierge) Answers() <-chan voice.PendingAnswer            { return c.answers }
 func (c *heldConcierge) Spoken(_ context.Context, taskID string) error {
@@ -83,7 +83,7 @@ func TestGoAheadSpeaksTheHeldAnswerOverGPTLive(t *testing.T) {
 	c := &heldConcierge{answers: make(chan voice.PendingAnswer, 1), spoken: make(chan string, 1), tools: newFakeTools(voice.AnswerResult{})}
 	ready := make(chan struct{}, 1)
 	sup := voice.NewSupervisor(&voice.SupervisorConfig{
-		Voice:        func() (voice.Voice, error) { return v, nil },
+		Voice:        func() (voice.SupervisedVoice, error) { return v, nil },
 		Concierge:    c,
 		Speaker:      voice.SpeakerOf(out),
 		WakePhrases:  []string{"Wispr", "Ghost Wispr"},

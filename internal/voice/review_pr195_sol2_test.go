@@ -87,7 +87,7 @@ func TestAnAnswerWithNoSpeechOfItsOwnEndsUnconfirmed(t *testing.T) {
 			r := newRigWith(t, newFakeConcierge("ABC-12 is in review."), func(cfg *SupervisorConfig, r *rig) {
 				cfg.Question = log.add
 				v := drivingVoice{r.voice}
-				cfg.Voice = func() (Voice, error) { return v, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
 				cfg.IdleWait = 300 * time.Millisecond
 			})
 			r.heard("Wispr.", true, true)
@@ -140,7 +140,7 @@ func TestSolFollowup195EachResultNeedsOwnAudio(t *testing.T) {
 			log := &questionLog{ch: make(chan Question, 16)}
 			r := newRigWith(t, base, func(cfg *SupervisorConfig, r *rig) {
 				cfg.Concierge, cfg.Question = c, log.add
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.IdleWait = time.Minute
 			})
 			r.heard("Wispr.", true, true)

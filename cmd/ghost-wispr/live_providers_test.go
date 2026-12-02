@@ -286,7 +286,7 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 
 // openLiveVoice opens a session of v on its real provider, which must take
 // it, and closes it.
-func openLiveVoice(ctx context.Context, t *testing.T, name string, v voice.Voice) {
+func openLiveVoice(ctx context.Context, t *testing.T, name string, v voice.SupervisedVoice) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()

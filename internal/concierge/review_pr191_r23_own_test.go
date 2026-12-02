@@ -102,7 +102,7 @@ func sol23Open(t *testing.T, opening string, hold <-chan struct{}) (*cutRig, *wa
 	t.Cleanup(r.concierge.Stop)
 	capture := &sol23Capture{Concierge: r.concierge, calls: make(chan sol23Snapshot, 20), holdFirst: hold}
 	r.sup = voice.NewSupervisor(&voice.SupervisorConfig{
-		Voice: func() (voice.Voice, error) { return v, nil }, Concierge: capture,
+		Voice: func() (voice.SupervisedVoice, error) { return v, nil }, Concierge: capture,
 		Speaker: r.speaker, WakePhrases: []string{"Wispr"}, TakeBack: TakeBack,
 		Red: func() bool { return true }, Session: func() string { return "meeting-1" },
 		IdleWait: voice.DefaultIdleWait, FollowUpWait: voice.DefaultFollowUpWait, Logf: t.Logf,

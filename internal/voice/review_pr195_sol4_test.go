@@ -92,7 +92,7 @@ func TestSolRecheck195BlockedJudgmentToolEnds(t *testing.T) {
 			log := &questionLog{ch: make(chan Question, 16)}
 			r := newRigWith(t, newFakeConcierge("ABC-12 is in review."), func(cfg *SupervisorConfig, r *rig) {
 				cfg.Question = log.add
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.Meeting = func(string) context.Context { return meeting }
 				cfg.IdleWait = time.Minute
 			})
@@ -105,7 +105,7 @@ func TestSolRecheck195BlockedJudgmentToolEnds(t *testing.T) {
 			review195Tool(t, sess, "what about ABC-12?")
 			r.s.mu.Lock()
 			ex := r.s.ex
-			ex.session = solFinal195CounterSession{Session: ex.session, queued: ex.eventsRead + 1}
+			ex.session = solFinal195CounterSession{SupervisedSession: ex.session, queued: ex.eventsRead + 1}
 			r.s.mu.Unlock()
 			r.speaker.endSpeech(audio.InputVoice)
 			r.speaker.FlushSpeech()

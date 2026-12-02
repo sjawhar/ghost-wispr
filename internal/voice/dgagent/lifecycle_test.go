@@ -753,7 +753,7 @@ func TestTheAgentDrivesItsOwnTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var v voice.Voice = agent
+	var v voice.SupervisedVoice = agent
 	d, ok := v.(voice.TurnDriver)
 	if !ok || !d.DrivesTurn() {
 		t.Fatal("voice C is no TurnDriver that drives its turn")

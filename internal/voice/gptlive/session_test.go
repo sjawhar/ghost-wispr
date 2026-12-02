@@ -672,7 +672,7 @@ func TestTapAudioHeldWhileStartingIsDroppedWhenTheExchangeEnds(t *testing.T) {
 	close(tap)
 	srv := newLiveServer(t)
 	v := newTestVoice(t, srv)
-	opened := make(chan voice.Session, 1)
+	opened := make(chan voice.SupervisedSession, 1)
 	go func() {
 		s, err := v.Open(context.Background(), x)
 		if err != nil {

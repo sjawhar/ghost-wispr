@@ -24,12 +24,12 @@ import (
 
 // openingRig is a real Supervisor and Concierge over v, the voice under
 // test, with the Concierge's take-back rule.
-func openingRig(t *testing.T, v voice.Voice) *cutRig {
+func openingRig(t *testing.T, v voice.SupervisedVoice) *cutRig {
 	t.Helper()
 	r := &cutRig{rig: newRig(t), speaker: &cutSpeaker{}}
 	t.Cleanup(r.concierge.Stop)
 	r.sup = voice.NewSupervisor(&voice.SupervisorConfig{
-		Voice:        func() (voice.Voice, error) { return v, nil },
+		Voice:        func() (voice.SupervisedVoice, error) { return v, nil },
 		Concierge:    r.concierge,
 		Speaker:      r.speaker,
 		WakePhrases:  []string{"Wispr"},

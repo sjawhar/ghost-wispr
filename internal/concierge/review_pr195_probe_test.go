@@ -27,7 +27,7 @@ func TestReview195LogUsesConciergesCommittedWords(t *testing.T) {
 			r.s.Close()
 			logged := make(chan *voice.Question, 4)
 			r.s = voice.NewSupervisor(&voice.SupervisorConfig{
-				Voice: func() (voice.Voice, error) { return r.voice, nil }, Concierge: r.c, Speaker: r.speaker,
+				Voice: func() (voice.SupervisedVoice, error) { return r.voice, nil }, Concierge: r.c, Speaker: r.speaker,
 				WakePhrases: []string{"Wispr"}, Session: r.sessionID, Red: r.isRed, Enabled: func() bool { return true },
 				Tap: voice.NewTap(), TurnWait: r7TurnWait, SilenceWait: r7SilenceWait, SoundGap: r7SoundGap,
 				TakeBack: TakeBack, Asks: Asks, Question: func(q *voice.Question) { logged <- q },

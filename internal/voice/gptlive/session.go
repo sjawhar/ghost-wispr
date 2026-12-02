@@ -154,10 +154,10 @@ type Voice struct {
 }
 
 var (
-	_ voice.Voice        = (*Voice)(nil)
-	_ voice.TurnDriver   = (*Voice)(nil)
-	_ voice.NamedEngine  = (*Voice)(nil)
-	_ voice.EventCounter = (*session)(nil)
+	_ voice.SupervisedVoice = (*Voice)(nil)
+	_ voice.TurnDriver      = (*Voice)(nil)
+	_ voice.NamedEngine     = (*Voice)(nil)
+	_ voice.EventCounter    = (*session)(nil)
 )
 
 // New makes voice B.
@@ -187,7 +187,7 @@ func (v *Voice) Engine() string { return config.VoiceEngineGPTLive }
 // reaches the model. ctx is the exchange's: when it ends, after Open has
 // returned too, the session closes, and with it the room audio to OpenAI.
 // A caller must not pass a context that ends with the call alone.
-func (v *Voice) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
+func (v *Voice) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
 	if x.Out == nil {
 		return nil, errors.New("gptlive: the exchange has no output")
 	}
@@ -322,7 +322,7 @@ type session struct {
 	causedSpeech atomic.Bool
 }
 
-var _ voice.Session = (*session)(nil)
+var _ voice.SupervisedSession = (*session)(nil)
 
 // newSession starts a session's goroutines on conn. It keeps a copy of x.
 func newSession(ctx context.Context, cfg Config, x *voice.Exchange, conn *websocket.Conn) *session {

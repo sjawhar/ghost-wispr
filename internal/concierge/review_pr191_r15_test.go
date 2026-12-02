@@ -112,7 +112,7 @@ func loopbackVendor(t *testing.T, deepgram bool) (string, <-chan *vendorWire) {
 // (Exchange.Answered) reaches the Supervisor that much later, and the client
 // delivers an answer's result that much after the answer tool returned it.
 type watchedVoice struct {
-	inner        voice.Voice
+	inner        voice.SupervisedVoice
 	opened       chan struct{}
 	calls        chan voice.ToolCall
 	results      chan json.RawMessage
@@ -122,13 +122,13 @@ type watchedVoice struct {
 	slowDelivery atomic.Int64 // a time.Duration
 }
 
-func watch(v voice.Voice) *watchedVoice {
+func watch(v voice.SupervisedVoice) *watchedVoice {
 	return &watchedVoice{inner: v, opened: make(chan struct{}, 1), calls: make(chan voice.ToolCall, 8), results: make(chan json.RawMessage, 8)}
 }
 
 func (*watchedVoice) DrivesTurn() bool { return true }
 
-func (v *watchedVoice) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
+func (v *watchedVoice) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
 	opened := *x
 	opened.Tools = watchedTools{inner: x.Tools, v: v}
 	if answered := x.Answered; answered != nil {
@@ -152,12 +152,12 @@ func (v *watchedVoice) Open(ctx context.Context, x *voice.Exchange) (voice.Sessi
 // every event before it. Once ctx, the session's, ends, events no longer
 // read are dropped, until the session's own channel closes.
 type watchedSession struct {
-	voice.Session
+	voice.SupervisedSession
 	events chan voice.Event
 }
 
-func watchSession(ctx context.Context, s voice.Session, v *watchedVoice) *watchedSession {
-	w := &watchedSession{Session: s, events: make(chan voice.Event)}
+func watchSession(ctx context.Context, s voice.SupervisedSession, v *watchedVoice) *watchedSession {
+	w := &watchedSession{SupervisedSession: s, events: make(chan voice.Event)}
 	go func() {
 		defer close(w.events)
 		for e := range s.Events() {
@@ -181,14 +181,14 @@ func (w *watchedSession) Events() <-chan voice.Event { return w.events }
 // EventsQueued is the watched session's own count (voice.EventCounter): it
 // hands on every event its session queued, in order.
 func (w *watchedSession) EventsQueued() uint64 {
-	if c, ok := w.Session.(voice.EventCounter); ok {
+	if c, ok := w.SupervisedSession.(voice.EventCounter); ok {
 		return c.EventsQueued()
 	}
 	return 0
 }
 
 type watchedTools struct {
-	inner voice.ToolRunner
+	inner voice.SupervisedTools
 	v     *watchedVoice
 }
 
