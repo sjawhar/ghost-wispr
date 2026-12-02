@@ -759,6 +759,39 @@ func (s *SQLiteStore) GetSegments(sessionID string) ([]transcribe.Segment, error
 	return transcriptSegments(stored), nil
 }
 
+// SegmentsBetween reads a session's final segments whose wall-clock
+// timestamps fall within the inclusive bounds, oldest first. Segment stream
+// times restart whenever a transcription socket rotates, so this uses the
+// timestamp column rather than StartTime and EndTime.
+func (s *SQLiteStore) SegmentsBetween(sessionID string, from, to time.Time) ([]transcribe.Segment, error) {
+	session, err := s.GetSession(sessionID)
+	if errors.Is(err, sql.ErrNoRows) || session.Status == SessionMerged {
+		return []transcribe.Segment{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	where, args := []string{"session_id = ?"}, []any{sessionID}
+	if !from.IsZero() {
+		where = append(where, "julianday(timestamp) >= julianday(?)")
+		args = append(args, from.UTC().Format(time.RFC3339Nano))
+	}
+	if !to.IsZero() {
+		where = append(where, "julianday(timestamp) <= julianday(?)")
+		args = append(args, to.UTC().Format(time.RFC3339Nano))
+	}
+	rows, err := s.db.Query(`SELECT `+segmentColumns+` FROM segments WHERE `+strings.Join(where, " AND ")+` ORDER BY julianday(timestamp), id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query segments between times for session %s: %w", sessionID, err)
+	}
+	stored, err := scanSegments(rows, "between times for session "+sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return transcriptSegments(stored), nil
+}
+
 // StoredSegments returns the session's segments with their storage
 // bookkeeping; a merged-away session has none.
 func (s *SQLiteStore) StoredSegments(sessionID string) ([]StoredSegment, error) {

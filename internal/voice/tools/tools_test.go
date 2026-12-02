@@ -26,3 +26,31 @@ func TestFunctionsAreSortedByNameAndUnique(t *testing.T) {
 		t.Fatalf("Functions() = %#v, want %#v", got, want)
 	}
 }
+
+func TestReadFunctionsNeedTheirDependencies(t *testing.T) {
+	store := &fakeStore{}
+	records := fakeRecords{}
+	state := fakeState{}
+	for _, tc := range []struct {
+		name string
+		cfg  *Config
+		want []string
+	}{
+		{"no dependencies", &Config{}, []string{}},
+		{"Dispatch records", &Config{Records: records}, []string{"dispatch_read", "dispatch_search"}},
+		{"meeting store", &Config{Store: store}, []string{"past_meetings", "transcript"}},
+		{"meeting store and state", &Config{Store: store, State: state}, []string{"past_meetings", "transcript", "wispr_state"}},
+		{"all read dependencies", &Config{Records: records, Store: store, State: state}, []string{"dispatch_read", "dispatch_search", "past_meetings", "transcript", "wispr_state"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			functions := New(tc.cfg).Functions()
+			got := make([]string, 0, len(functions))
+			for _, function := range functions {
+				got = append(got, function.Name)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("New(%s).Functions() = %q, want %q", tc.name, got, tc.want)
+			}
+		})
+	}
+}

@@ -96,7 +96,7 @@ func TestSearchSendsTheQueryAndTheBearerToken(t *testing.T) {
 	if len(hits) != 3 {
 		t.Fatalf("hits = %+v, want 3", hits)
 	}
-	if hits[0].Kind != "issue" || hits[0].IssueKey != "ABC-12" || hits[0].Title != "Realtime voice" || hits[0].Status != "backlog" || hits[0].Snippet != "realtime voice" || hits[0].Score != 0.00655 {
+	if hits[0].Kind != "issue" || hits[0].IssueKey != "ABC-12" || hits[0].Title != "Realtime voice" || hits[0].Status != "backlog" || hits[0].Snippet != "realtime voice" || hits[0].Href != "/issues/ABC-12" || hits[0].Score != 0.00655 {
 		t.Errorf("first hit = %+v", hits[0])
 	}
 	if hits[1].Document != "spec" || hits[1].Snippet != "the spec" {

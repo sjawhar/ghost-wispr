@@ -3189,6 +3189,14 @@ func (s *SQLiteStore) Search(query string, opts SearchOptions) ([]SearchResult, 
 }
 
 func buildFTS5MatchQuery(query string) string {
+	return buildFTS5MatchQueryWithOperators(query, false)
+}
+
+func buildLiteralFTS5MatchQuery(query string) string {
+	return buildFTS5MatchQueryWithOperators(query, true)
+}
+
+func buildFTS5MatchQueryWithOperators(query string, literalOperators bool) string {
 	tokens := ftsQueryTokenPattern.FindAllString(query, -1)
 	if len(tokens) == 0 {
 		return ""
@@ -3198,12 +3206,17 @@ func buildFTS5MatchQuery(query string) string {
 	for _, token := range tokens {
 		clean := strings.TrimSpace(token)
 		if strings.HasPrefix(clean, "-") {
-			continue
+			if !literalOperators {
+				continue
+			}
+			clean = strings.TrimPrefix(clean, "-")
 		}
 		clean = strings.TrimPrefix(clean, "+")
-		upper := strings.ToUpper(clean)
-		if upper == "AND" || upper == "OR" || upper == "NOT" || upper == "NEAR" {
-			continue
+		if !literalOperators {
+			upper := strings.ToUpper(clean)
+			if upper == "AND" || upper == "OR" || upper == "NOT" || upper == "NEAR" {
+				continue
+			}
 		}
 		if clean == "" {
 			continue

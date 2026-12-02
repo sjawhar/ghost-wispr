@@ -132,7 +132,7 @@ type ActHooks struct {
 
 type handler struct {
 	function Function
-	run      func(context.Context, Call) Result
+	run      func(context.Context, *Call) Result
 }
 
 type runningCall struct {
@@ -148,10 +148,16 @@ type Set struct {
 	calls map[string]*runningCall
 }
 
-// New returns an empty function set. Later tasks add functions for configured
-// dependencies.
-func New(*Config) *Set {
-	return &Set{handlers: make(map[string]handler), calls: make(map[string]*runningCall)}
+// New returns the S1 read functions configured with their dependencies.
+func New(cfg *Config) *Set {
+	if cfg == nil {
+		cfg = &Config{}
+	}
+	set := &Set{handlers: make(map[string]handler), calls: make(map[string]*runningCall)}
+	registerReadHandlers(set, cfg)
+	registerTranscriptHandlers(set, cfg)
+	registerStateHandler(set, cfg)
+	return set
 }
 
 // Functions returns each declared function once, ordered by name.
@@ -172,6 +178,8 @@ func (s *Set) Functions() []Function {
 }
 
 // Run invokes the named function, or reports an unknown function to the voice.
+//
+//nolint:gocritic // hugeParam: K2 passes Call by value
 func (s *Set) Run(ctx context.Context, call Call) Result {
 	if err := ctx.Err(); err != nil {
 		return Result{Status: StatusCancelled}
@@ -196,7 +204,7 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		}
 		s.mu.Unlock()
 	}()
-	return handler.run(callCtx, call)
+	return handler.run(callCtx, &call)
 }
 
 // Heard gives the act runner one room word. Acts are added in S4-3.
