@@ -383,7 +383,7 @@ func newVoiceB(cfg *config.Config) (voice.SupervisedVoice, error) {
 	if err := p.Ready(); err != nil {
 		return nil, fmt.Errorf("voice B: %w", err)
 	}
-	return gptlive.New(gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, Token: p.Credential})
+	return gptlive.NewSupervised(gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, Token: p.Credential})
 }
 
 // socketURL is the WebSocket URL of path on a provider that names a url

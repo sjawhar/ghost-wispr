@@ -303,11 +303,9 @@ func openExchange(t *testing.T, v voice.SupervisedVoice) {
 	}
 }
 
-// TestVoiceBDialsTheProviderItsModelNames fails if voice B, as newVoiceB
-// builds it, does not open GPT-Live's session at the url of the provider
-// voice.gptlive.model names (here not one named openai), with that
-// provider's credential and the model as the provider names it.
-func TestVoiceBDialsTheProviderItsModelNames(t *testing.T) {
+// TestVoiceBDefersProviderDialUntilS16 keeps the temporary legacy bridge
+// honest: it must not recreate the removed client-delegation loop.
+func TestVoiceBDefersProviderDialUntilS16(t *testing.T) {
 	const keyEnv = "EXAMPLE_LIVE_KEY"
 	calls, url := startProviderSocket(t, "")
 	cfg := &config.Config{
@@ -321,17 +319,15 @@ func TestVoiceBDialsTheProviderItsModelNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	openExchange(t, v)
-	call := takeSocketCall(t, calls)
-	var start struct {
-		Type    string `json:"type"`
-		Session struct {
-			Model string `json:"model"`
-		} `json:"session"`
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if session, err := v.Open(ctx, &voice.Exchange{SessionID: "s1", Out: silentOutput{}, Tools: unreachableTools{errors.New("no tools in this test")}}); session != nil || err == nil || !strings.Contains(err.Error(), "S1-6") {
+		t.Fatalf("temporary voice B Open = %v, %v; want the S1-6 bridge refusal", session, err)
 	}
-	_ = json.Unmarshal(call.first, &start)
-	if call.path != "/v1/live/sessions" || call.auth != "Bearer sk-1" || start.Session.Model != "gpt-live-example" {
-		t.Fatalf("voice B dialled %q with Authorization %q and started %s; want /v1/live/sessions, the provider's key and model gpt-live-example", call.path, call.auth, call.first)
+	select {
+	case call := <-calls:
+		t.Fatalf("temporary voice B dialled %q before S1-6: %+v", call.path, call)
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 

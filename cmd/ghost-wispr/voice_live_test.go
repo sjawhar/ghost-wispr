@@ -116,7 +116,7 @@ func TestThePiConfigCanPickVoiceB(t *testing.T) {
 	source.apply(t.Context(), &cfg)
 	if v, err := source.Voice(); err != nil {
 		t.Fatalf("picking gptlive with the Pi's config: %v, %v", v, err)
-	} else if _, ok := v.(*gptlive.Voice); !ok {
+	} else if _, ok := v.(*gptlive.Supervised); !ok {
 		t.Fatalf("picking gptlive with the Pi's config built %T, want voice B", v)
 	}
 }
@@ -155,7 +155,7 @@ func TestEachSettingBuildsItsVoice(t *testing.T) {
 	cfg.Providers["openai"] = config.Provider{API: config.APIOpenAI, Auth: config.ProviderAuth{Kind: config.AuthOpenAIWIF, IdentityProviderID: "idp_example", ServiceAccountID: "user-example"}}
 	source.apply(t.Context(), &cfg)
 	voiceB, err := source.Voice()
-	if _, ok := voiceB.(*gptlive.Voice); !ok || err != nil {
+	if _, ok := voiceB.(*gptlive.Supervised); !ok || err != nil {
 		t.Fatalf("voice B with its OpenAI ids: %v, %v", voiceB, err)
 	}
 	cfg.Voice.Engine = config.VoiceEngineDGAgent

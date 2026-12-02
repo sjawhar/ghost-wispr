@@ -5,8 +5,6 @@
 #   download-latest  on the Pi: download the latest release's deploy set, check it, and enter the
 #                    release directory
 #   download-commit  on the Pi: the same for the release whose commit /api/version names
-#   probe-download   on the Pi, in a private directory: download the latest release's GPT-Live probe,
-#                    check it against its .sha256, and only then make it executable
 #   provision-key, provision-certificate, provision, models
 #                    on the Pi, in the release directory: provision.sh's steps (names and flags
 #                    only; provision_run_test.sh runs provision.sh)
@@ -63,11 +61,11 @@ block() {
   ' "$doc"
 }
 
-readonly blocks=(download-latest download-commit probe-download provision-key provision-certificate provision
-  models accept-routes claim-name deepgram-key dispatch-token token-check running-settings accept)
+readonly blocks=(download-latest download-commit provision-key provision-certificate provision models accept-routes
+  claim-name deepgram-key dispatch-token token-check running-settings accept)
 # Where a person runs each block: after a download of the release's published files, in the release
 # directory, or in a checkout.
-declare -A runs_in=([download-latest]=assets [download-commit]=assets [probe-download]=assets [provision-key]=release
+declare -A runs_in=([download-latest]=assets [download-commit]=assets [provision-key]=release
   [provision-certificate]=release [provision]=release [models]=release [accept-routes]=release
   [claim-name]=checkout [deepgram-key]=checkout [dispatch-token]=checkout [token-check]=checkout
   [running-settings]=checkout [accept]=checkout)
@@ -96,9 +94,8 @@ tracked=$(git -C "$repo_root" ls-files) || fail "cannot list the files the check
 [[ -n $tracked ]] || fail "UNKNOWN: git ls-files listed no file in $repo_root, so the test cannot tell what the checkout holds"
 
 # Two published releases, as GitHub serves their assets: commit A, the older, and commit B, the
-# latest. $work_dir/assets/<tag> holds the files build-deploy-tarball.sh writes for each, the binary
-# its manifest.json names with its .sha256, as release.yml's build writes them, and a fake GPT-Live
-# probe with its .sha256, as release.yml's probe build writes them.
+# latest. $work_dir/assets/<tag> holds the files build-deploy-tarball.sh writes for each and the
+# binary its manifest.json names with its .sha256, as release.yml's build writes them.
 readonly commit_a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa commit_b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 readonly tag_a=v2026.11.25-aaaaaaa tag_b=v2026.11.26-bbbbbbb
 for release in "$commit_a $tag_a" "$commit_b $tag_b"; do
@@ -109,8 +106,6 @@ for release in "$commit_a $tag_a" "$commit_b $tag_b"; do
   cp -- "$work_dir/ghost-wispr-linux-arm64" "$work_dir/assets/$tag/ghost-wispr-linux-arm64"
   chmod 0644 "$work_dir/assets/$tag/ghost-wispr-linux-arm64"
   (cd -- "$work_dir/assets/$tag" && sha256sum ghost-wispr-linux-arm64 >ghost-wispr-linux-arm64.sha256)
-  printf '#!/bin/sh\necho fake probe of %s\n' "$commit" >"$work_dir/assets/$tag/gptlive-probe-linux-arm64"
-  (cd -- "$work_dir/assets/$tag" && sha256sum gptlive-probe-linux-arm64 >gptlive-probe-linux-arm64.sha256)
 done
 cp -R -- "$work_dir/assets/$tag_b" "$work_dir/assets/latest"
 asset_files=$(find "$work_dir/assets/latest" -mindepth 1 -maxdepth 1 -type f -printf '%f\n') \
@@ -731,38 +726,6 @@ for name in download-latest download-commit; do
     || fail "the $name block unpacked a tarball that does not match its .sha256"
 done
 
-# --- probe-download: on the Pi, in the private directory the runbook made for the probe.
-
-# run_probe CASE runs the block probe-download as a person pastes it on the Pi, with plain bash, in
-# the new directory CASE/dir, against the fake GitHub of the download blocks. It keeps the exit
-# status in probe_exit and the output in CASE/out.
-run_probe() {
-  local case_dir=$1
-  mkdir -p "$case_dir/dir" "$case_dir/tmp"
-  : >"$case_dir/argv.log"
-  block probe-download >"$case_dir/run.sh"
-  probe_exit=0
-  (
-    cd "$case_dir/dir"
-    HOME="$case_dir/dir" TMPDIR="$case_dir/tmp" TEST_ARGV_LOG="$case_dir/argv.log" \
-      TEST_ASSETS="${TEST_ASSETS_DIR:-$work_dir/assets}" TEST_RELEASES="$work_dir/releases" \
-      TEST_RUNNING_COMMIT="$commit_a" PATH="$work_dir/download-bin:$PATH" timeout 60 bash "$case_dir/run.sh"
-  ) >"$case_dir/out" 2>&1 || probe_exit=$?
-}
-readonly probe=gptlive-probe-linux-arm64
-run_probe "$work_dir/probe"
-[[ $probe_exit == 0 ]] || fail "the probe-download block failed: $(<"$work_dir/probe/out")"
-grep -Fxq "$probe: OK" "$work_dir/probe/out" || fail "the probe-download block did not check the probe: $(<"$work_dir/probe/out")"
-cmp -s -- "$work_dir/probe/dir/$probe" "$work_dir/assets/latest/$probe" \
-  || fail "the probe-download block did not download the latest release's probe into its directory"
-[[ $(stat -c %a -- "$work_dir/probe/dir/$probe") == 700 ]] \
-  || fail "the probe-download block left the probe at mode $(stat -c %a -- "$work_dir/probe/dir/$probe"), not 700"
-# A probe that does not match its .sha256: the block stops before it makes the probe executable.
-printf 'x' >>"$work_dir/tampered-assets/latest/$probe"
-TEST_ASSETS_DIR="$work_dir/tampered-assets" run_probe "$work_dir/probe-tampered"
-[[ $probe_exit != 0 ]] || fail "the probe-download block succeeded with a probe that does not match its .sha256: $(<"$work_dir/probe-tampered/out")"
-[[ -f $work_dir/probe-tampered/dir/$probe && ! -x $work_dir/probe-tampered/dir/$probe ]] \
-  || fail "the probe-download block did not stop with the tampered probe downloaded and not executable"
 
 # --- claim-name: on a person's own device, in a checkout.
 
@@ -957,5 +920,5 @@ TEST_MAIN_PID_VALUE=0 run_settings "$work_dir/settings-stopped" ''
 grep -Fq 'ghost-wispr.service runs no process' "$work_dir/settings-stopped/out" \
   || fail "the running-settings block did not say the recorder runs no process: $(<"$work_dir/settings-stopped/out")"
 
-printf 'runbook blocks test passed: %d blocks, %d release files, %d provision.sh commands, 7 download cases, 2 probe cases, 6 route cases, 2 claim cases, 3 cases of each secret block, 5 token-check cases, 5 settings cases, the slice 1 driver\n' \
+printf 'runbook blocks test passed: %d blocks, %d release files, %d provision.sh commands, 7 download cases, 2 release-discovery cases, 6 route cases, 2 claim cases, 3 cases of each secret block, 5 token-check cases, 5 settings cases, the slice 1 driver\n' \
   "${#blocks[@]}" "$(wc -l <<<"$release_files")" "$provision_commands"
