@@ -173,6 +173,59 @@ func TestHeldOutputDoesNotDropMicrophoneFramesOrTranscript(t *testing.T) {
 	t.Fatal("Saved omitted transcript text received while output was held")
 }
 
+func TestHoldingBeforeAudioKeepsAndReportsThePendingTranscript(t *testing.T) {
+	for _, withAudio := range []bool{false, true} {
+		name := "closed before audio"
+		if withAudio {
+			name = "held audio"
+		}
+		t.Run(name, func(t *testing.T) {
+			conversation, conn, _, _ := open(t)
+			defer closeConversation(t, conversation)
+			conn.OutputTranscript("The pending ")
+			conn.InputTranscript("before hold")
+			waitEvent(t, conversation, voice.Heard)
+			conversation.HoldAudio(true)
+			conn.OutputTranscript("answer.")
+			if withAudio {
+				conn.OutputAudio([]int16{1000, 1000})
+			}
+			conn.InputTranscript("after held output")
+			var said []voice.TalkEvent
+			deadline := time.After(testWait)
+		handled:
+			for {
+				select {
+				case event := <-conversation.Events():
+					switch event.Kind {
+					case voice.Said:
+						said = append(said, event)
+					case voice.Heard:
+						if event.Text == "after held output" {
+							break handled
+						}
+					}
+				case <-deadline:
+					t.Fatal("the held transcript events were not handled")
+				}
+			}
+			closeConversation(t, conversation)
+			if len(said) != 2 || said[0].Text != "The pending " || said[1].Text != "answer." || said[0].Speech == 0 || said[1].Speech != said[0].Speech {
+				t.Errorf("Said events = %+v, want both fragments in order on the same nonzero held speech", said)
+			}
+			var answers []string
+			for _, turn := range conversation.Saved() {
+				if turn.Role == "assistant" {
+					answers = append(answers, turn.Text)
+				}
+			}
+			if len(answers) != 1 || answers[0] != "The pending answer." {
+				t.Errorf("Saved after Close = %q, want the whole held answer once", answers)
+			}
+		})
+	}
+}
+
 func TestHeldSpeechEndsWithoutErrorAndKeepsItsText(t *testing.T) {
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)

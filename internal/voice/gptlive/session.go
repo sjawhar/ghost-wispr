@@ -907,6 +907,14 @@ func (s *session) HoldAudio(hold bool) {
 			active.stop()
 			s.current = nil
 			s.endSpeechLocked(id, true)
+		} else if len(s.pendingSaid) != 0 {
+			now := time.Now()
+			id = s.heldSpeechLocked(now)
+			texts = s.pendingSaid
+			s.pendingSaid = nil
+			for _, text := range texts {
+				s.appendHeldLocked(text, now)
+			}
 		}
 	} else {
 		s.flushHeldLocked()
