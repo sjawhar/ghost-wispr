@@ -12,6 +12,13 @@ import (
 // audio stream. Both interim and final results are measured because either can
 // open the exchange in the recorder.
 type timedText struct {
+	From  float64
+	To    float64
+	Text  string
+	Words []timedWord
+}
+
+type timedWord struct {
 	From float64
 	To   float64
 	Text string
@@ -34,22 +41,23 @@ func scoreTranscriptWake(results []timedText, calls []expectedCall, position boo
 	falseWakeUntil := -1.0
 	var score wakeScore
 	for _, result := range results {
-		if strings.TrimSpace(result.Text) == "" || !detectWake(detector, result.Text, position) {
+		wakeFrom, wakeTo, found := wakeInterval(detector, result, position)
+		if !found {
 			continue
 		}
 		matched := -1
 		for i, call := range calls {
-			if result.To > call.From && result.From < call.To {
+			if wakeTo > call.From && wakeFrom < call.To {
 				matched = i
 				break
 			}
 		}
 		if matched < 0 {
-			if result.From < falseWakeUntil {
+			if wakeFrom < falseWakeUntil {
 				continue
 			}
 			score.FalseWakes++
-			falseWakeUntil = result.To
+			falseWakeUntil = wakeTo
 			continue
 		}
 		heard[matched] = true
@@ -60,6 +68,24 @@ func scoreTranscriptWake(results []timedText, calls []expectedCall, position boo
 		}
 	}
 	return score
+}
+
+func wakeInterval(detector *transcript.Detector, result timedText, position bool) (float64, float64, bool) {
+	if strings.TrimSpace(result.Text) == "" {
+		return 0, 0, false
+	}
+	if len(result.Words) == 0 {
+		return 0, 0, false
+	}
+	words := make([]string, 0, len(result.Words))
+	for _, word := range result.Words {
+		words = append(words, word.Text)
+		text := strings.Join(words, " ")
+		if detectWake(detector, text, position) {
+			return word.From, word.To, true
+		}
+	}
+	return 0, 0, false
 }
 
 func detectWake(detector *transcript.Detector, text string, position bool) bool {
@@ -107,8 +133,8 @@ type labelScore struct {
 // confusion parts as fractions of hand-labelled speech time. It maps each
 // Deepgram label to one hand speaker to minimise confusion, then requires a
 // hand speaker to keep that label across each gap in their turns.
-func scoreLabels(reference []labelSpan, found []speakerSpan) labelScore {
-	boundaries := make([]float64, 0, 2*(len(reference)+len(found)))
+func scoreLabels(reference []labelSpan, found []speakerSpan, reconnectAt float64) labelScore {
+	boundaries := make([]float64, 0, 2*(len(reference)+len(found))+1)
 	for _, span := range reference {
 		if span.To > span.From {
 			boundaries = append(boundaries, span.From, span.To)
@@ -118,6 +144,9 @@ func scoreLabels(reference []labelSpan, found []speakerSpan) labelScore {
 		if span.To > span.From {
 			boundaries = append(boundaries, span.From, span.To)
 		}
+	}
+	if reconnectAt > 0 {
+		boundaries = append(boundaries, reconnectAt)
 	}
 	sort.Float64s(boundaries)
 	boundaries = slices.Compact(boundaries)
@@ -129,36 +158,36 @@ func scoreLabels(reference []labelSpan, found []speakerSpan) labelScore {
 	}
 	for i := 1; i < len(boundaries); i++ {
 		from, to := boundaries[i-1], boundaries[i]
-		if to <= from {
-			continue
-		}
-		ref, hasRef := referenceAt(reference, from, to)
-		prediction, hasPrediction := speakerAt(found, from, to)
-		if hasRef && hasPrediction {
-			overlaps[prediction.Label][ref.Speaker] += to - from
+		for _, ref := range activeReference(reference, from, to) {
+			for _, label := range activeLabels(found, from, to) {
+				overlaps[label][ref.Speaker] += to - from
+			}
 		}
 	}
 	mapping := bestLabelMapping(labels, speakers, overlaps)
 
 	var total float64
-	score := labelScore{Stable: stableLabels(reference, found), Control: trustedControl(reference, found)}
+	score := labelScore{Stable: stableLabels(reference, found, reconnectAt), Control: trustedControl(reference, found)}
 	for i := 1; i < len(boundaries); i++ {
 		from, to := boundaries[i-1], boundaries[i]
-		if to <= from {
+		duration := to - from
+		if duration <= 0 {
 			continue
 		}
-		duration := to - from
-		ref, hasRef := referenceAt(reference, from, to)
-		prediction, hasPrediction := speakerAt(found, from, to)
-		switch {
-		case hasRef && !hasPrediction:
-			score.Missed += duration
-			total += duration
-		case !hasRef && hasPrediction:
-			score.FalseAlarm += duration
-		case hasRef && hasPrediction:
-			total += duration
-			if mapping[prediction.Label] != ref.Speaker {
+		refs := activeReference(reference, from, to)
+		predictions := activeLabels(found, from, to)
+		if len(refs) == 0 {
+			score.FalseAlarm += float64(len(predictions)) * duration
+			continue
+		}
+		total += float64(len(refs)) * duration
+		for _, ref := range refs {
+			correct := slices.ContainsFunc(predictions, func(label string) bool { return mapping[label] == ref.Speaker })
+			switch {
+			case correct:
+			case len(predictions) == 0:
+				score.Missed += duration
+			default:
 				score.Confusion += duration
 			}
 		}
@@ -175,22 +204,26 @@ func scoreLabels(reference []labelSpan, found []speakerSpan) labelScore {
 	return score
 }
 
-func referenceAt(spans []labelSpan, from, to float64) (labelSpan, bool) {
+func activeReference(spans []labelSpan, from, to float64) []labelSpan {
+	out := make([]labelSpan, 0, len(spans))
 	for _, span := range spans {
 		if span.From <= from && span.To >= to {
-			return span, true
+			out = append(out, span)
 		}
 	}
-	return labelSpan{}, false
+	return out
 }
 
-func speakerAt(spans []speakerSpan, from, to float64) (speakerSpan, bool) {
+func activeLabels(spans []speakerSpan, from, to float64) []string {
+	seen := make(map[string]bool, len(spans))
+	var out []string
 	for _, span := range spans {
-		if span.From <= from && span.To >= to {
-			return span, true
+		if span.From <= from && span.To >= to && !seen[span.Label] {
+			seen[span.Label] = true
+			out = append(out, span.Label)
 		}
 	}
-	return speakerSpan{}, false
+	return out
 }
 
 func uniqueLabels(spans []speakerSpan) []string {
@@ -255,14 +288,28 @@ func mapsClone(in map[string]string) map[string]string {
 	return out
 }
 
-func stableLabels(reference []labelSpan, found []speakerSpan) bool {
+func stableLabels(reference []labelSpan, found []speakerSpan, reconnectAt float64) bool {
 	bySpeaker := make(map[string][]labelSpan)
 	for _, span := range reference {
-		bySpeaker[span.Speaker] = append(bySpeaker[span.Speaker], span)
+		parts := []labelSpan{span}
+		if reconnectAt > span.From && reconnectAt < span.To {
+			parts = []labelSpan{
+				{Speaker: span.Speaker, From: span.From, To: reconnectAt, Control: span.Control},
+				{Speaker: span.Speaker, From: reconnectAt, To: span.To, Control: span.Control},
+			}
+		}
+		bySpeaker[span.Speaker] = append(bySpeaker[span.Speaker], parts...)
 	}
 	for _, spans := range bySpeaker {
-		if len(spans) < 2 {
-			continue
+		if reconnectAt > 0 {
+			before, after := false, false
+			for _, span := range spans {
+				before = before || span.From < reconnectAt
+				after = after || span.To > reconnectAt
+			}
+			if !before || !after {
+				return false
+			}
 		}
 		label := ""
 		for _, span := range spans {

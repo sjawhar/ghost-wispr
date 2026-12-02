@@ -127,6 +127,24 @@ func TestMeasureWakeRefusesWhileRecording(t *testing.T) {
 	requireOutput(t, code, text, 1, "refusing to run while recording")
 }
 
+func TestMeasureWakePrintsUnknownWhenRecordingStartsDuringTheRun(t *testing.T) {
+	requests := 0
+	status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		if requests == 1 {
+			_, _ = w.Write([]byte(`{"paused":true,"capturing":false,"active_session_id":""}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"paused":false,"capturing":true,"active_session_id":"meeting-1"}`))
+	}))
+	t.Cleanup(status.Close)
+	root := t.TempDir()
+	writeWAV(t, filepath.Join(root, "phrases", "person"), "start.wav", phraseSeconds, measureWakePhraseSample)
+	var out bytes.Buffer
+	code := runMeasureWake([]string{"-status-url", status.URL, "-phrases", filepath.Join(root, "phrases"), "-min-cell", "1", "-min-hit-rate", "0"}, &out, &out, fakeDetector(false))
+	requireOutput(t, code, out.String(), 1, "UNKNOWN: refusing to run while recording")
+}
+
 func requireOutput(t *testing.T, code int, text string, wantCode int, want ...string) {
 	t.Helper()
 	if code != wantCode {

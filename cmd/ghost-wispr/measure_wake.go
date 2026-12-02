@@ -134,7 +134,11 @@ func runMeasureWake(args []string, stdout, stderr io.Writer, detector func(*opti
 	o.status = newMeasurementStatus(o.statusURL)
 	verdict, err := measure(&o, stdout)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "measure-wake: %v\n", err)
+		if o.status.Failed(err) {
+			_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "measure-wake: %v\n", err)
+		}
 		return 1
 	}
 	_, _ = fmt.Fprintln(stdout, verdict)
@@ -224,6 +228,15 @@ func (s *measurementStatus) Check(force bool) error {
 	err = s.failure
 	s.mu.Unlock()
 	return err
+}
+
+func (s *measurementStatus) Failed(err error) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failure == err
 }
 
 func newDetector(o *options) (*local.Detector, error) {

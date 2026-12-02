@@ -248,6 +248,8 @@ type measurementResults struct {
 	transcriptCallback
 	mu       sync.Mutex
 	offset   float64
+	err      error
+	closed   bool
 	Text     []timedText
 	Speakers []speakerSpan
 }
@@ -261,16 +263,52 @@ func (r *measurementResults) Message(message *api.MessageResponse) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if text != "" {
-		r.Text = append(r.Text, timedText{From: r.offset + message.Start, To: r.offset + message.Start + message.Duration, Text: text})
-	}
-	for _, word := range alternative.Words {
-		label := "unlabelled"
-		if word.Speaker != nil {
-			label = fmt.Sprintf("speaker-%d", *word.Speaker)
+		words := make([]timedWord, 0, len(alternative.Words))
+		for _, word := range alternative.Words {
+			wordText := word.PunctuatedWord
+			if wordText == "" {
+				wordText = word.Word
+			}
+			words = append(words, timedWord{From: r.offset + word.Start, To: r.offset + word.End, Text: wordText})
 		}
-		r.Speakers = append(r.Speakers, speakerSpan{Label: label, From: r.offset + word.Start, To: r.offset + word.End})
+		r.Text = append(r.Text, timedText{From: r.offset + message.Start, To: r.offset + message.Start + message.Duration, Text: text, Words: words})
+	}
+	if message.IsFinal {
+		for _, word := range alternative.Words {
+			label := "unlabelled"
+			if word.Speaker != nil {
+				label = fmt.Sprintf("speaker-%d", *word.Speaker)
+			}
+			r.Speakers = append(r.Speakers, speakerSpan{Label: label, From: r.offset + word.Start, To: r.offset + word.End})
+		}
 	}
 	return nil
+}
+
+func (r *measurementResults) Error(*api.ErrorResponse) error {
+	r.mu.Lock()
+	r.err = fmt.Errorf("Deepgram reported a stream error")
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *measurementResults) Close(*api.CloseResponse) error {
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *measurementResults) prepare(offset float64) {
+	r.mu.Lock()
+	r.offset, r.err, r.closed = offset, nil, false
+	r.mu.Unlock()
+}
+
+func (r *measurementResults) streamState() (error, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err, r.closed
 }
 
 func streamMeasurement(ctx context.Context, audio []byte, keyterms []string, statusURL string, reconnect bool) (*measurementResults, error) {
@@ -307,9 +345,7 @@ func streamMeasurement(ctx context.Context, audio []byte, keyterms []string, sta
 		}
 	}
 	for _, part := range parts {
-		results.mu.Lock()
-		results.offset = part.offset
-		results.mu.Unlock()
+		results.prepare(part.offset)
 		if err := streamMeasurementPart(ctx, part.audio, key, &cfg, opts, results, statusURL); err != nil {
 			return nil, err
 		}
@@ -326,7 +362,6 @@ func streamMeasurementPart(ctx context.Context, audio []byte, key string, cfg *c
 	if err != nil {
 		return fmt.Errorf("open Deepgram stream: %w", err)
 	}
-	defer func() { _ = socket.Close() }()
 
 	const frame = local.SampleRate * 2 / 10
 	tick := time.NewTicker(100 * time.Millisecond)
@@ -336,25 +371,32 @@ func streamMeasurementPart(ctx context.Context, audio []byte, key string, cfg *c
 	for from := 0; from < len(audio); from += frame {
 		to := min(from+frame, len(audio))
 		if _, err := socket.Write(audio[from:to]); err != nil {
+			_ = socket.Close()
 			return fmt.Errorf("write Deepgram audio: %w", err)
 		}
 		select {
 		case <-statusTick.C:
 			if err := checkSafeUnit(ctx, statusURL); err != nil {
+				_ = socket.Close()
 				return err
 			}
 		case <-tick.C:
 		case <-ctx.Done():
+			_ = socket.Close()
 			return ctx.Err()
 		}
 	}
 	if err := socket.Finalize(); err != nil {
+		_ = socket.Close()
 		return fmt.Errorf("finalize Deepgram stream: %w", err)
 	}
-	select {
-	case <-time.After(2 * time.Second):
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := socket.CloseGracefully(10 * time.Second); err != nil {
+		return fmt.Errorf("complete Deepgram stream: %w", err)
+	}
+	if err, closed := results.streamState(); err != nil {
+		return err
+	} else if !closed {
+		return fmt.Errorf("Deepgram stream closed without completion")
 	}
 	if err := checkSafeUnit(ctx, statusURL); err != nil {
 		return err
@@ -400,7 +442,7 @@ func runMeasureLabels(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
 		return 1
 	}
-	score := scoreLabels(reference, results.Speakers)
+	score := scoreLabels(reference, results.Speakers, float64(len(audio))/(4*local.SampleRate))
 	_, _ = fmt.Fprintf(stdout, "vendor=deepgram der=%.3f missed_speech=%.3f false_alarm=%.3f speaker_confusion=%.3f stable_labels=%t control=%t\n", score.Missed+score.FalseAlarm+score.Confusion, score.Missed, score.FalseAlarm, score.Confusion, score.Stable, score.Control)
 	_, _ = fmt.Fprintln(stdout, score.Verdict)
 	if score.Verdict != "PASS" {
