@@ -38,7 +38,7 @@ import (
 // and batchUpdate).
 const (
 	meetAPIBase      = "https://meet.googleapis.com"
-	instanceRedis    = "127.0.0.1:6379" // the pool's redis container (agent-infra ghost-wispr/pools.go, redisPort)
+	instanceRedis    = "127.0.0.1:6379" // the pool's redis container
 	testSpaceKey     = "ghost-wispr:test-space:"
 	meetTimeout      = 15 * time.Second
 	redisTimeout     = 5 * time.Second

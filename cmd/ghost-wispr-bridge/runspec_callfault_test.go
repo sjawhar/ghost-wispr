@@ -174,14 +174,14 @@ func TestABadRunSpecIsRefused(t *testing.T) {
 		}, ""},
 		{"members with no own space", func(t *testing.T) string {
 			spec := faultSpec(end)
-			spec["members"] = []string{"sami@theorem.dev"}
+			spec["members"] = []string{"member@example.com"}
 			return faultWriteSpec(t, spec)
 		}, "members"},
 		{"a member that is not one address", func(t *testing.T) string {
 			spec := faultSpec(end)
 			delete(spec, "meet_url")
 			spec["own_space"], spec["run_id"] = true, "46571262035"
-			spec["members"] = []string{"Sami <sami@theorem.dev>"}
+			spec["members"] = []string{"Member <member@example.com>"}
 			return faultWriteSpec(t, spec)
 		}, "members"},
 		{"use_login that is not true or false", func(t *testing.T) string {

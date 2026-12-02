@@ -506,7 +506,7 @@ func (r *ownSpaceStart) driveEnd(t *testing.T, limit time.Time) faultLine {
 // 60 s, or does not bound a read fails this test, naming what it did.
 func TestTheTestBridgeMakesKeepsAndEndsItsOwnSpace(t *testing.T) {
 	t.Setenv("GCE_METADATA_HOST", "")
-	members := []string{"sami@theorem.dev", "listener@theorem.dev"}
+	members := []string{"member@example.com", "listener@example.com"}
 	end := faultStart.Add(90 * time.Minute)
 
 	t.Run("a bridge with no delegated scope does not start", func(t *testing.T) {
