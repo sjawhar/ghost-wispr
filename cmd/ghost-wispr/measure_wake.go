@@ -21,7 +21,10 @@ import (
 
 const defaultStatusURL = "http://localhost:8080/api/status"
 
-var measurementStatusEvery = 30 * time.Second
+var (
+	measurementStatusEvery     = 30 * time.Second
+	measurementStatusPollEvery = 30 * time.Second
+)
 
 type options struct {
 	mode           string
@@ -127,6 +130,8 @@ func runMeasureWake(args []string, stdout, stderr io.Writer, detector func(*opti
 		return 1
 	}
 	o.status = newMeasurementStatus(o.statusURL)
+	stopPolling := o.status.startPolling()
+	defer stopPolling()
 	verdict, err := measure(&o, stdout)
 	if err != nil {
 		if o.status.Failed(err) {
@@ -193,6 +198,29 @@ type measurementStatus struct {
 
 func newMeasurementStatus(url string) *measurementStatus {
 	return &measurementStatus{url: url, next: time.Now().Add(measurementStatusEvery)}
+}
+
+// startPolling keeps status checks active while a detector blocks in stage 2.
+func (s *measurementStatus) startPolling() func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(measurementStatusPollEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = s.Check(false)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 func (s *measurementStatus) Check(force bool) error {
@@ -408,11 +436,12 @@ func countStreams(d *local.Detector, all [][]string, worker, workers int, splice
 				// The clip, then 2 s of silence, inside which its wake must
 				// come: neither is counted in the hours.
 				heard := false
-				if _, err := feedChecked(d, slices.Concat(clip, silence), func(int) { heard = true }, func() error { return status.Check(false) }); err != nil {
-					return c, err
-				}
+				_, err := feedChecked(d, slices.Concat(clip, silence), func(int) { heard = true }, func() error { return status.Check(false) })
 				if heard {
 					c.splicedHeard++
+				}
+				if err != nil {
+					return c, err
 				}
 			}
 		}
@@ -599,7 +628,7 @@ func measurePhrases(o *options, out io.Writer) (string, error) {
 			}
 			d.Reset()
 			heard, before := false, d.StageOneHits()
-			_, feedErr := feedChecked(d, slices.Concat(silence, pcm, silence), func(int) { heard = true }, func() error { return o.status.Check(false) })
+			processed, feedErr := feedChecked(d, slices.Concat(silence, pcm, silence), func(int) { heard = true }, func() error { return o.status.Check(false) })
 			if heard {
 				cellHits++
 			}
@@ -607,7 +636,11 @@ func measurePhrases(o *options, out io.Writer) (string, error) {
 				_, _ = fmt.Fprintf(out, "clip=%s/%s stage1=%d heard=%t\n", entry.Name(), filepath.Base(clip), d.StageOneHits()-before, heard)
 			}
 			if feedErr != nil {
-				_, _ = fmt.Fprintf(out, "cell=%s clips=%d heard=%d\n", entry.Name(), i+1, cellHits)
+				clipsProcessed := i
+				if processed > 0 {
+					clipsProcessed++
+				}
+				_, _ = fmt.Fprintf(out, "cell=%s clips=%d heard=%d\n", entry.Name(), clipsProcessed, cellHits)
 				return "", feedErr
 			}
 		}

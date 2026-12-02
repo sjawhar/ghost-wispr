@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,6 +54,19 @@ type textVerifier string
 
 func (v textVerifier) Text([]float32) string { return string(v) }
 func (textVerifier) Close()                  {}
+
+type blockingVerifier struct {
+	started chan<- struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (v *blockingVerifier) Text([]float32) string {
+	v.once.Do(func() { close(v.started) })
+	<-v.release
+	return "WHISPER START RECORDING"
+}
+func (*blockingVerifier) Close() {}
 
 // fakeDetector is the tool's detector on the fake stages; stage 2 refuses
 // every hit when -stage2 is on and refuse is set. A detector built for a
@@ -136,6 +150,18 @@ func shortMeasurementStatusPoll(t *testing.T) {
 	old := measurementStatusEvery
 	measurementStatusEvery = time.Nanosecond
 	t.Cleanup(func() { measurementStatusEvery = old })
+}
+
+func shortMeasurementStatusBackgroundPoll(t *testing.T) {
+	t.Helper()
+	oldEvery := measurementStatusEvery
+	oldPoll := measurementStatusPollEvery
+	measurementStatusEvery = time.Nanosecond
+	measurementStatusPollEvery = time.Nanosecond
+	t.Cleanup(func() {
+		measurementStatusEvery = oldEvery
+		measurementStatusPollEvery = oldPoll
+	})
 }
 
 // TestMeasureWakeRefusesWhileRecording fails if a measurement can inspect
@@ -246,6 +272,80 @@ func TestMeasureWakePollsStatusDuringPhraseCell(t *testing.T) {
 	code, text := runTool(t, false, "-status-url", safeStatusThen(t, 13, http.StatusServiceUnavailable), "-phrases", phrases, "-min-cell", "1", "-min-hit-rate", "0")
 	requireOutput(t, code, text, 1,
 		"cell=person clips=1 heard=1",
+		"UNKNOWN: status: HTTP 503",
+	)
+}
+
+func TestMeasureWakePollsStatusWhileStageTwoBlocks(t *testing.T) {
+	shortMeasurementStatusBackgroundPoll(t)
+	root := t.TempDir()
+	phrases := filepath.Join(root, "phrases")
+	writeWAV(t, filepath.Join(phrases, "person"), "start.wav", phraseSeconds, measureWakePhraseSample)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	polled := make(chan struct{})
+	var polledOnce sync.Once
+	status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case <-started:
+			polledOnce.Do(func() { close(polled) })
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			_, _ = w.Write([]byte(`{"paused":true,"capturing":false,"active_session_id":""}`))
+		}
+	}))
+	t.Cleanup(status.Close)
+
+	var out bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runMeasureWake([]string{"-status-url", status.URL, "-phrases", phrases, "-min-cell", "1", "-min-hit-rate", "0"}, &out, &out, func(*options) (*local.Detector, error) {
+			return local.NewDetectorOf(markSpotter{}, &blockingVerifier{started: started, release: release}), nil
+		})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stage-two inference did not start")
+	}
+	select {
+	case <-polled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("status was not polled while stage-two inference blocked")
+	}
+	close(release)
+	requireOutput(t, <-done, out.String(), 1, "UNKNOWN: status: HTTP 503")
+}
+
+func TestMeasureWakeDoesNotCountAnUnprocessedPhraseClip(t *testing.T) {
+	shortMeasurementStatusPoll(t)
+	root := t.TempDir()
+	phrases := filepath.Join(root, "phrases")
+	writeWAV(t, filepath.Join(phrases, "person"), "start.wav", phraseSeconds, measureWakePhraseSample)
+
+	code, text := runTool(t, false, "-status-url", safeStatusThen(t, 2, http.StatusServiceUnavailable), "-phrases", phrases, "-min-cell", "1", "-min-hit-rate", "0")
+	requireOutput(t, code, text, 1,
+		"cell=person clips=0 heard=0",
+		"UNKNOWN: status: HTTP 503",
+	)
+}
+
+func TestMeasureWakeKeepsSpliceHitBeforeInterruptedSilence(t *testing.T) {
+	shortMeasurementStatusPoll(t)
+	root := t.TempDir()
+	writeWAV(t, filepath.Join(root, "audio", "stream"), "speech.wav", 1, 100)
+	writeWAV(t, filepath.Join(root, "splice"), "start.wav", phraseSeconds, measureWakePhraseSample)
+
+	code, text := runTool(t, false, "-status-url", safeStatusThen(t, 12, http.StatusServiceUnavailable),
+		"-audio", filepath.Join(root, "audio"),
+		"-splice", filepath.Join(root, "splice"),
+		"-splice-every", "1s",
+		"-min-hours", "0",
+	)
+	requireOutput(t, code, text, 1,
+		"spliced_clips=1 spliced_heard=1",
 		"UNKNOWN: status: HTTP 503",
 	)
 }
