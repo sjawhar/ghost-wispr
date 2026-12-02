@@ -235,8 +235,9 @@ func (m *measureBot) read(ctx context.Context, id string) (bot, bool) {
 }
 
 // awaitJoin reads the bot every 5 s from its creation until it joins, and
-// gives its join's time in its record and the read that saw it; false at
-// the end time or the bot's end.
+// gives its join's time in its record and the time the read that saw it
+// returned, from which its audio runs; false at the end time or the bot's
+// end.
 func (m *measureBot) awaitJoin(ctx context.Context, id string, created time.Time) (joined, seen time.Time, ok bool) {
 	for at := created.Add(measurePoll); ; at = at.Add(measurePoll) {
 		if !m.waitUntil(ctx, at) {
@@ -248,7 +249,7 @@ func (m *measureBot) awaitJoin(ctx context.Context, id string, created time.Time
 		case joinedState(bt.State):
 			joined = admission(bt.Events, at)
 			m.log.Info(fmt.Sprintf("MEASURE-BOT-JOINED bot=%s seconds=%d", logID(id), int(joined.Sub(created)/time.Second)))
-			return joined, at, true
+			return joined, m.clock.Now(), true
 		case m.done:
 			return time.Time{}, time.Time{}, false
 		}
@@ -262,9 +263,11 @@ func (m *measureBot) awaitJoin(ctx context.Context, id string, created time.Time
 // burst. Beside it, play types the sentinel's line 60 s after the join and
 // every 10 minutes after, each followed by the spoken sentinel in place of
 // the mix, and reads the bot every 30 s for its end. The end time comes
-// first on a tie, then a line.
+// first on a tie, then a line. Each call play makes ends at the end time
+// (untilEnd), so a call that waits past it does not hold back the bot's
+// leave.
 func (m *measureBot) play(ctx context.Context, id string, joined, seen time.Time) {
-	pctx, stop := context.WithCancel(ctx)
+	pctx, stopPace := context.WithCancel(ctx)
 	spoken := make(chan time.Time, 1)
 	paced := make(chan struct{})
 	go func() {
@@ -272,9 +275,11 @@ func (m *measureBot) play(ctx context.Context, id string, joined, seen time.Time
 		m.pace(pctx, seen, spoken)
 	}()
 	defer func() {
-		stop()
+		stopPace()
 		<-paced
 	}()
+	ctx, stopCalls := m.untilEnd(ctx)
+	defer stopCalls()
 	line, poll := joined.Add(measureFirstLine), seen.Add(pollEvery)
 	for n := 1; ; {
 		at := poll
@@ -302,14 +307,30 @@ func (m *measureBot) play(ctx context.Context, id string, joined, seen time.Time
 	}
 }
 
-// pace sends the bot's output from from on, until ctx ends: at each 100 ms
-// of the clock, the next chunk. A time on spoken is when a line's chat call
+// untilEnd gives ctx that also ends at the end time on the clock.
+func (m *measureBot) untilEnd(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	end := m.clock.After(m.leaveAt.Sub(m.clock.Now()))
+	go func() {
+		select {
+		case <-end:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+// pace sends the bot's output from from on, until the end time or until ctx
+// ends: at each 100 ms of the clock before the end time, the next chunk. It
+// stops at the end time by itself, so a call of play's that waits past it
+// lets no audio out after it. A time on spoken is when a line's chat call
 // returned: the spoken sentinel takes the place of the mix from the first
 // chunk after it.
 func (m *measureBot) pace(ctx context.Context, from time.Time, spoken <-chan time.Time) {
 	var after time.Time
 	owed := false
-	for next := from; m.sleepUntil(ctx, next); next = next.Add(measureChunk) {
+	for next := from; next.Before(m.leaveAt) && m.sleepUntil(ctx, next); next = next.Add(measureChunk) {
 		select {
 		case t := <-spoken:
 			after, owed = t, true
