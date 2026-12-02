@@ -165,20 +165,19 @@ func checkSafeUnit(ctx context.Context, url string) error {
 	if err != nil {
 		return fmt.Errorf("read status: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("read status: HTTP %d", resp.StatusCode)
-	}
 	var status struct {
-		Paused          bool   `json:"paused"`
-		Capturing       bool   `json:"capturing"`
-		ActiveSessionID string `json:"active_session_id"`
+		Paused          *bool   `json:"paused"`
+		Capturing       *bool   `json:"capturing"`
+		ActiveSessionID *string `json:"active_session_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&status); err != nil {
 		return fmt.Errorf("decode status: %w", err)
 	}
-	if !status.Paused || status.Capturing || status.ActiveSessionID != "" {
-		return fmt.Errorf("refusing to run while recording (paused=%t, capturing=%t, active_session_id_empty=%t)", status.Paused, status.Capturing, status.ActiveSessionID == "")
+	if status.Paused == nil || status.Capturing == nil || status.ActiveSessionID == nil {
+		return fmt.Errorf("decode status: required recorder state is absent")
+	}
+	if !*status.Paused || *status.Capturing || *status.ActiveSessionID != "" {
+		return fmt.Errorf("refusing to run while recording (paused=%t, capturing=%t, active_session_id_empty=%t)", *status.Paused, *status.Capturing, *status.ActiveSessionID == "")
 	}
 	return nil
 }

@@ -71,17 +71,11 @@ func scoreTranscriptWake(results []timedText, calls []expectedCall, position boo
 }
 
 func wakeInterval(detector *transcript.Detector, result timedText, position bool) (float64, float64, bool) {
-	if strings.TrimSpace(result.Text) == "" {
+	if strings.TrimSpace(result.Text) == "" || len(result.Words) == 0 || !detectWake(detector, result.Text, position) {
 		return 0, 0, false
 	}
-	if len(result.Words) == 0 {
-		return 0, 0, false
-	}
-	words := make([]string, 0, len(result.Words))
 	for _, word := range result.Words {
-		words = append(words, word.Text)
-		text := strings.Join(words, " ")
-		if detectWake(detector, text, position) {
+		if isWakeSpelling(word.Text) {
 			return word.From, word.To, true
 		}
 	}
@@ -93,11 +87,18 @@ func detectWake(detector *transcript.Detector, text string, position bool) bool 
 		_, found := detector.Find(text)
 		return found
 	}
-	for _, word := range strings.Fields(strings.ToLower(text)) {
-		word = strings.Trim(word, ".,!?;:\\\"'()[]{}")
-		if word == "wispr" || word == "whisper" {
+	for _, word := range strings.Fields(text) {
+		if isWakeSpelling(word) {
 			return true
 		}
+	}
+	return false
+}
+
+func isWakeSpelling(word string) bool {
+	switch strings.ToLower(strings.Trim(word, ".,!?;:\\\"'()[]{}")) {
+	case "wispr", "whisper", "wisper", "whispr", "wispa", "whispa", "lispr":
+		return true
 	}
 	return false
 }
@@ -181,16 +182,17 @@ func scoreLabels(reference []labelSpan, found []speakerSpan, reconnectAt float64
 			continue
 		}
 		total += float64(len(refs)) * duration
-		for _, ref := range refs {
-			correct := slices.ContainsFunc(predictions, func(label string) bool { return mapping[label] == ref.Speaker })
-			switch {
-			case correct:
-			case len(predictions) == 0:
-				score.Missed += duration
-			default:
-				score.Confusion += duration
+		correct := 0
+		for _, label := range predictions {
+			if slices.ContainsFunc(refs, func(ref labelSpan) bool { return mapping[label] == ref.Speaker }) {
+				correct++
 			}
 		}
+		missing := max(0, len(refs)-len(predictions))
+		extra := max(0, len(predictions)-len(refs))
+		score.Missed += float64(missing) * duration
+		score.FalseAlarm += float64(extra) * duration
+		score.Confusion += float64(min(len(refs), len(predictions))-correct) * duration
 	}
 	if total > 0 {
 		score.Missed /= total

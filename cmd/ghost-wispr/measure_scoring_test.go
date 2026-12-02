@@ -89,6 +89,22 @@ func TestMeasureLabelsDetectsReconnectLabelChangeAndOverlap(t *testing.T) {
 	}
 }
 
+func TestMeasureWakePositionOffUsesTheProductionSpellings(t *testing.T) {
+	result := timedText{Text: "Whispr, status?", Words: []timedWord{{From: 0, To: .3, Text: "Whispr,"}}}
+	if got := scoreTranscriptWake([]timedText{result}, nil, false); got.FalseWakes != 1 {
+		t.Fatalf("position-off false_wakes=%d; want 1 for an accepted production spelling", got.FalseWakes)
+	}
+}
+
+func TestMeasureLabelsCountsUnequalSpeakers(t *testing.T) {
+	reference := []labelSpan{{Speaker: "A", From: 0, To: 1, Control: true}, {Speaker: "B", From: 0, To: 1}}
+	found := []speakerSpan{{Label: "a", From: 0, To: 1}}
+	got := scoreLabels(reference, found, 0)
+	if math.Abs(got.Missed-.5) > .0001 || got.Confusion != 0 {
+		t.Fatalf("missed=%g confusion=%g; want .5 and 0", got.Missed, got.Confusion)
+	}
+}
+
 // TestMeasureTranscriptRequiresCalls fails if an empty call file can produce a
 // wake-accuracy verdict with no staged calls to measure.
 func TestMeasureTranscriptRequiresCalls(t *testing.T) {

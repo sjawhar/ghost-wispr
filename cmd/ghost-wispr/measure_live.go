@@ -63,6 +63,10 @@ func runMeasureTranscript(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "measure wake -mode transcript: -keyterms and -position must each be on,off")
 		return 2
 	}
+	if err := checkSafeUnit(context.Background(), statusURL); err != nil {
+		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
+		return 1
+	}
 	audio, err := readMeasurementAudio(audioPath)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "measure wake: %v\n", err)
@@ -75,10 +79,6 @@ func runMeasureTranscript(args []string, stdout, stderr io.Writer) int {
 	calls, err := readExpectedCalls(callsPath)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "measure wake: %v\n", err)
-		return 1
-	}
-	if err := checkSafeUnit(context.Background(), statusURL); err != nil {
-		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
 		return 1
 	}
 
@@ -275,10 +275,10 @@ func (r *measurementResults) Message(message *api.MessageResponse) error {
 	}
 	if message.IsFinal {
 		for _, word := range alternative.Words {
-			label := "unlabelled"
-			if word.Speaker != nil {
-				label = fmt.Sprintf("speaker-%d", *word.Speaker)
+			if word.Speaker == nil {
+				continue
 			}
+			label := fmt.Sprintf("speaker-%d", *word.Speaker)
 			r.Speakers = append(r.Speakers, speakerSpan{Label: label, From: r.offset + word.Start, To: r.offset + word.End})
 		}
 	}
@@ -333,7 +333,7 @@ func streamMeasurement(ctx context.Context, audio []byte, keyterms []string, sta
 	}{{audio: audio}}
 	const frame = local.SampleRate * 2 / 10
 	if reconnect && len(audio) > frame {
-		cut := len(audio) / 2 / frame * frame
+		cut := reconnectCut(len(audio), frame)
 		if cut > 0 && cut < len(audio) {
 			parts = []struct {
 				audio  []byte
@@ -344,6 +344,7 @@ func streamMeasurement(ctx context.Context, audio []byte, keyterms []string, sta
 			}
 		}
 	}
+
 	for _, part := range parts {
 		results.prepare(part.offset)
 		if err := streamMeasurementPart(ctx, part.audio, key, &cfg, opts, results, statusURL); err != nil {
@@ -355,6 +356,9 @@ func streamMeasurement(ctx context.Context, audio []byte, keyterms []string, sta
 	results.Text = slices.Clone(results.Text)
 	results.Speakers = slices.Clone(results.Speakers)
 	return results, nil
+}
+func reconnectCut(length, frame int) int {
+	return length / 2 / frame * frame
 }
 
 func streamMeasurementPart(ctx context.Context, audio []byte, key string, cfg *config.Config, options *interfaces.LiveTranscriptionOptions, results *measurementResults, statusURL string) error {
@@ -423,6 +427,10 @@ func runMeasureLabels(args []string, stdout, stderr io.Writer) int {
 	if labelsPath == "" {
 		labelsPath = audioPath + ".labels.json"
 	}
+	if err := checkSafeUnit(context.Background(), statusURL); err != nil {
+		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
+		return 1
+	}
 	reference, err := readHandLabels(labelsPath)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "measure labels: %v\n", err)
@@ -433,16 +441,13 @@ func runMeasureLabels(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "measure labels: %v\n", err)
 		return 1
 	}
-	if err := checkSafeUnit(context.Background(), statusURL); err != nil {
-		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
-		return 1
-	}
+
 	results, err := streamMeasurement(context.Background(), audio, nil, statusURL, true)
 	if err != nil {
 		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
 		return 1
 	}
-	score := scoreLabels(reference, results.Speakers, float64(len(audio))/(4*local.SampleRate))
+	score := scoreLabels(reference, results.Speakers, float64(reconnectCut(len(audio), local.SampleRate*2/10))/(2*local.SampleRate))
 	_, _ = fmt.Fprintf(stdout, "vendor=deepgram der=%.3f missed_speech=%.3f false_alarm=%.3f speaker_confusion=%.3f stable_labels=%t control=%t\n", score.Missed+score.FalseAlarm+score.Confusion, score.Missed, score.FalseAlarm, score.Confusion, score.Stable, score.Control)
 	_, _ = fmt.Fprintln(stdout, score.Verdict)
 	if score.Verdict != "PASS" {
