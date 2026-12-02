@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -492,14 +491,6 @@ func (l *lazyConcierge) forward(in <-chan voice.PendingAnswer, done <-chan struc
 // start or turn-off under way (halt).
 func (l *lazyConcierge) Stop(ctx context.Context) { l.halt(ctx, true) }
 
-func (l *lazyConcierge) Tools(x *voice.Exchange) voice.ToolRunner {
-	c, err := l.start()
-	if err != nil {
-		return unreachableTools{err}
-	}
-	return c.Tools(x)
-}
-
 func (l *lazyConcierge) Heard(ctx context.Context, x *voice.Exchange, words string) {
 	if c, err := l.start(); err == nil {
 		c.Heard(ctx, x, words)
@@ -516,13 +507,29 @@ func (l *lazyConcierge) Answer(ctx context.Context, x *voice.Exchange, turn stri
 
 func (l *lazyConcierge) Answers() <-chan voice.PendingAnswer { return l.answers }
 
-// Spoken and NeverMind do nothing before the Concierge started: it then has
-// no question to record or cancel.
+// Spoken, Dropped and NeverMind do nothing before the Concierge started: it
+// then has no question to record or cancel.
 func (l *lazyConcierge) Spoken(ctx context.Context, taskID string) error {
 	if c := l.started(); c != nil {
 		return c.Spoken(ctx, taskID)
 	}
 	return nil
+}
+
+func (l *lazyConcierge) Dropped(ctx context.Context, taskID string) error {
+	if c := l.started(); c != nil {
+		return c.Dropped(ctx, taskID)
+	}
+	return nil
+}
+
+// Holds is the started Concierge's; before it started, no answer was
+// dropped.
+func (l *lazyConcierge) Holds(ctx context.Context, taskID string) bool {
+	if c := l.started(); c != nil {
+		return c.Holds(ctx, taskID)
+	}
+	return true
 }
 
 // QuestionsAsked is the started Concierge's count, 0 before it started.
@@ -538,13 +545,4 @@ func (l *lazyConcierge) NeverMind(ctx context.Context, sessionID string, asked u
 		return c.NeverMind(ctx, sessionID, asked)
 	}
 	return false, nil
-}
-
-// unreachableTools answers every tool of a Concierge that did not start, as
-// the Concierge answers a tool that cannot reach Dispatch: a result the voice
-// says, with an error that wraps voice.ErrUnreachable (voice.ToolRunner).
-type unreachableTools struct{ err error }
-
-func (u unreachableTools) Run(context.Context, voice.ToolCall) (json.RawMessage, error) {
-	return json.RawMessage(`{"error":"I cannot reach Dispatch yet."}`), fmt.Errorf("concierge: %w: %w", voice.ErrUnreachable, u.err)
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -323,9 +324,13 @@ type Supervisor struct {
 	// cut: a cut of the chime input ends each of them, begun or not
 	// (cancelChimeLocked), and one still here when its meeting ends cuts
 	// what is queued of it itself.
-	errorSounds   map[*soundContext]struct{}
-	pending       []*pendingAnswer
-	arrivals      uint64    // answers taken so far; each held answer's arrived
+	errorSounds map[*soundContext]struct{}
+	pending     []*pendingAnswer
+	arrivals    uint64 // answers taken so far; each held answer's arrived
+	// taken holds, by task, the session of each held answer the Concierge
+	// took off the floor (takeHeld): an announcement of it that comes again
+	// is not held. A session's end or delete forgets its tasks.
+	taken         map[string]string
 	lit           bool      // the waiting light was last told On (showWaitingLocked)
 	voiceSpeaking bool      // the voice input plays
 	voiceStarted  time.Time // when it last started
@@ -389,6 +394,8 @@ type pendingAnswer struct {
 	// arrived orders held answers by arrival: an answer cut early goes back
 	// to the front of pending, and keeps its place in time.
 	arrived uint64
+	// arrivedAt is when it began to wait, the first time.
+	arrivedAt time.Time
 	// takenAt is commands when a "Wispr, go ahead" last picked it, 0 before:
 	// a never mind said before that no longer drops it.
 	takenAt uint64
@@ -438,13 +445,29 @@ type exchange struct {
 	cancel context.CancelFunc
 	// authority is ctx as an exchangeContext, which bindMeetingLocked binds
 	// to the recorder's meeting; nil for an exchange made otherwise.
-	authority    *exchangeContext
-	x            Exchange
-	session      Session
-	opened       chan struct{} // closed once Open returned, or failed
-	drives       bool          // the voice drives its own turn
-	answering    bool          // the turn went to the Concierge (or a held answer is spoken)
-	answer       *pendingAnswer
+	authority *exchangeContext
+	x         Exchange
+	session   Session
+	opened    chan struct{} // closed once Open returned, or failed
+	drives    bool          // the voice drives its own turn
+	answering bool          // the turn went to the Concierge (or a held answer is spoken)
+	// answerGen numbers the answers handed to the Concierge; answerCancel
+	// ends the newest one's context, a child of ctx. answerRunning: its
+	// Answer has not returned. reopened: the asker went on with the turn
+	// while the answer had played only its acknowledgement, so the answer was
+	// cancelled and the joined turn is handed again (continuesLocked);
+	// interrupted closes once the voice's own interrupt for it returned, which
+	// the joined turn's answer waits for.
+	answerGen     uint64
+	answerCancel  context.CancelFunc
+	answerRunning bool
+	reopened      bool
+	interrupted   chan struct{}
+	answer        *pendingAnswer
+	// held are the held answers the Concierge speaks in this exchange's
+	// answers (Exchange.TakeHeld), oldest first, until each is heard or goes
+	// back on the floor (heldPlayedLocked, settleHeldLocked).
+	held         []*heldSpeech
 	wakeStart    float64 // the wake word's start on the socket; later results of its utterance repeat it
 	wakeAt       time.Time
 	turn         []string  // final words of the asker's turn
@@ -526,7 +549,12 @@ type exchange struct {
 	factPending  bool       // a fact was queued while nothing played: its audio is the next start
 	factDone     bool       // the turn's first fact audio was reported
 	factText     string     // that fact, for a voice that reports when a text plays
-	followUp     bool       // the exchange waits for a follow-up after Wispr's answer
+	// factPB and factOffset are where that voice queued the fact's first
+	// frame (EventTextAudio): it has played once factPB's stream took more
+	// than factOffset of it (factPlayedLocked).
+	factPB     Playback
+	factOffset time.Duration
+	followUp   bool // the exchange waits for a follow-up after Wispr's answer
 	// followUpTurn: the turn now heard began in the follow-up window with no
 	// wake phrase, so it continues the exchange only as a question (R10).
 	// turnInWindow: it began in the follow-up window, as a reply to Wispr's
@@ -640,17 +668,40 @@ type exchange struct {
 	// engine names its voice (NamedEngine), for the question log.
 	engine string
 	// wordsFrom and wordsTo are when the turn now heard (wordsTurn, its
-	// Exchange.Turn) was said (questionHeardLocked); questions are the turns
-	// the Concierge handles now, oldest first, until the question log has
-	// each (openQuestionLocked); claimedSpans are, by a claimed request's
-	// words, when the words each claim committed were said, oldest first;
-	// endedAs is how the question log tells the end endLocked makes of it,
-	// when a stop's is not right: a never mind or a failure.
-	wordsTurn          uint64
-	wordsFrom, wordsTo time.Time
-	questions          []*openQuestion
-	claimedSpans       map[string][][2]time.Time
-	endedAs            QuestionOutcome
+	// Exchange.Turn) was said (questionHeardLocked); finalsTo and interimTo
+	// are where its finals' words end and where its interim's after them do
+	// (heardToLocked); questions are the turns the Concierge handles now,
+	// oldest first, until the question log has each (openQuestionLocked);
+	// claimedSpans are, by a claimed request's words, when the words each
+	// claim committed were said, oldest first; endedAs is how the question
+	// log tells the end endLocked makes of it, when a stop's is not right: a
+	// never mind or a failure.
+	wordsTurn                               uint64
+	wordsFrom, wordsTo, finalsTo, interimTo time.Time
+	questions                               []*openQuestion
+	claimedSpans                            map[string][][2]time.Time
+	endedAs                                 QuestionOutcome
+}
+
+// heldSpeech is a held answer the Concierge speaks in an exchange's answer
+// (Exchange.TakeHeld), as an invitation's own exchange speaks its answer
+// (exchange.answer): p is off the floor while it plays, nil when it no
+// longer waited there when it was taken; sessionID is its meeting's. text is
+// what the voice was given for it, "" before; given is when the voice took
+// that text. For a voice that reports its texts' audio (voice A), pb is the
+// playback its audio went to, start where in pb its first frame is, and
+// end, once written, where its last frame ends; for another, from is when
+// its audio began. dropped: the Concierge dropped it since (dropHeld), so it
+// is neither heard nor put back.
+type heldSpeech struct {
+	taskID, sessionID string
+	p                 *pendingAnswer
+	text              string
+	given, from       time.Time
+	pb                Playback
+	start, end        time.Duration
+	written           bool
+	dropped           bool
 }
 
 // NewSupervisor starts a Supervisor; Close stops it.
@@ -702,6 +753,7 @@ func NewSupervisor(c *SupervisorConfig) *Supervisor {
 		logf:   logf,
 		floor:  floor,
 		idle:   make(chan struct{}),
+		taken:  map[string]string{},
 	}
 	s.unlisten = cfg.Speaker.OnSpeech(func(e audio.SpeechEvent) { s.onSpeech(&e) })
 	s.unhear = func() {}
@@ -1024,7 +1076,9 @@ func (s *Supervisor) SegmentsDeleted(string) {
 }
 
 // dropPendingLocked drops the held answers and raised hands of the meetings
-// that of names; a hand's agent is told it was withdrawn.
+// that of names; a hand's agent is told it was withdrawn. The held answers of
+// those meetings that the Concierge took are forgotten too, and one it speaks
+// now never goes back on the floor.
 func (s *Supervisor) dropPendingLocked(of func(sessionID string) bool) {
 	s.pending = slices.DeleteFunc(s.pending, func(p *pendingAnswer) bool {
 		if !of(p.SessionID) {
@@ -1033,6 +1087,10 @@ func (s *Supervisor) dropPendingLocked(of func(sessionID string) bool) {
 		s.handDoneLocked(p, HandWithdrawn)
 		return true
 	})
+	maps.DeleteFunc(s.taken, func(_, sessionID string) bool { return of(sessionID) })
+	if ex := s.ex; ex != nil {
+		ex.held = slices.DeleteFunc(ex.held, func(h *heldSpeech) bool { return of(h.sessionID) })
+	}
 	s.showWaitingLocked()
 }
 
@@ -1548,6 +1606,13 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 		}
 		return
 	}
+	if s.continuesLocked(ex, t) {
+		// The asker goes on across a pause while the answer has said only
+		// its acknowledgement: the request is not whole yet.
+		s.reopenTurnLocked(ex)
+		s.turnLocked(ex, t, t.Text)
+		return
+	}
 	s.bargeInLocked(ex, t, now)
 }
 
@@ -1620,6 +1685,13 @@ func (s *Supervisor) bargeInLocked(ex *exchange, t *Transcript, now time.Time) {
 	}
 	s.logf("voice: barge-in")
 	if !ex.drives {
+		if s.continuableLocked(ex) && goesOn(ex, t) {
+			// The asker talks over the acknowledgement alone: the request
+			// goes on, and the acknowledgement stops with its answer.
+			s.reopenTurnLocked(ex)
+			s.turnLocked(ex, t, t.Text)
+			return
+		}
 		s.endLocked(ex, true, "barge-in")
 		return
 	}
@@ -1729,6 +1801,9 @@ func (s *Supervisor) neverMindLocked(sessionID string) {
 			s.pending = slices.DeleteFunc(s.pending, func(p *pendingAnswer) bool { return p == held })
 			s.logf("voice: never mind dropped a held answer (task %s)", held.TaskID)
 			s.showWaitingLocked() // cuts an answer sound left with no answer
+			// The ledger keeps when the room dropped it (Concierge.Dropped).
+			id := held.TaskID
+			s.spawn(func() { s.dropped(id) })
 		}
 	})
 }
@@ -1746,6 +1821,15 @@ func (s *Supervisor) cutDriverLocked(ex *exchange) {
 	ex.cutSpeech = true
 	ex.cutLocked(time.Now())
 	s.settleQuestionsLocked(ex, OutcomeStopped, answered) // the answers it cuts; an Answer still running goes on
+	// The held answers the voice was given take R11's rule as a stop's do;
+	// one an Answer still running says goes to the voice after the cut.
+	ex.held = slices.DeleteFunc(ex.held, func(h *heldSpeech) bool {
+		if h.given.IsZero() {
+			return false
+		}
+		s.settleHeldLocked(h, true)
+		return true
+	})
 	s.cfg.Speaker.Cancel(audio.InputVoice)
 	if sess := ex.session; sess != nil {
 		s.spawn(sess.Interrupt)
@@ -1857,7 +1941,7 @@ func (s *Supervisor) startLocked(t *Transcript, m transcript.Match) {
 		Tap:       s.tapFor(voice, wakeLag(t, m)),
 		Out:       exchangeOutput{s: s, ex: ex},
 	}
-	ex.x.Tools, ex.x.Room, ex.x.Claim, ex.x.Answered = exchangeTools{s: s, ex: ex}, s.roomOf(ex), s.claimOf(ex), s.answeredOf(ex)
+	s.hookLocked(ex, ex.drives)
 	s.exTimingLocked(ex, "wake_heard", monoclock.Stamp{Wall: t.At, Mono: t.Mono})
 	s.noteLocked(ex, EventWakeHeard, sessionID)
 	s.turnLocked(ex, t, m.Rest)
@@ -2021,6 +2105,27 @@ func (s *Supervisor) readEvents(ex *exchange, sess Session) {
 			if e.Text != "" && e.Text == ex.factText && !ex.factDone {
 				ex.factDone = true
 				s.exTimingLocked(ex, "fact_audio", monoclock.Now())
+				// The fact's first frame is queued: the continuation lasts
+				// until it plays (factPlayedLocked).
+				ex.factPB, ex.factOffset = e.Playback, e.Offset
+			}
+			// A held reply's first frame: what of it played is read from
+			// here on its playback (heldSpeech.playedOf).
+			for _, h := range ex.held {
+				if e.Playback != nil && h.pb == nil && h.text == e.Text {
+					h.pb, h.start = e.Playback, e.Offset
+					break
+				}
+			}
+		case EventTextWritten:
+			// A held reply's last frame is queued: it is heard once that
+			// frame played, whatever speech follows it (heldCompleted).
+			for _, h := range ex.held {
+				if h.pb != nil && h.pb == e.Playback && h.text == e.Text && !h.written {
+					h.end, h.written = e.Offset, true
+					s.spawn(func() { s.heldCompleted(ex, h) })
+					break
+				}
 			}
 		case EventSpeechEnded:
 			// voice_spoken comes from the speaker (driverSpeechLocked).
@@ -2114,6 +2219,7 @@ func (s *Supervisor) driverSpeechLocked(ex *exchange, started, cancelled bool, a
 		return
 	}
 	s.answerSpeechLocked(ex, started, cancelled, at)
+	s.heldSpeechLocked(ex, started, cancelled, at)
 	s.disarmFollowUpLocked(ex)
 	// Each speech the voice starts answers what was said before it; a turn
 	// begun while it spoke ends with the speech when it ends by itself. A cut
@@ -2152,6 +2258,32 @@ func (s *Supervisor) driverSpeechLocked(ex *exchange, started, cancelled bool, a
 	}
 	gen := ex.followUpGen
 	ex.followUpTimer = s.cfg.followUpAfter(s.cfg.FollowUpWait, func() { s.driverFollowUpWaited(ex, gen) })
+}
+
+// heldSpeechLocked follows the speech of ex's voice, which drives its own
+// turn, for the held answers the answer tool gave it (exchange.held): a
+// speech it began once given them plays them, from at, and once that speech
+// ends by itself they were heard. A speech a cut ended settles nothing here
+// (cutDriverLocked, endLocked do).
+func (s *Supervisor) heldSpeechLocked(ex *exchange, started, cancelled bool, at time.Time) {
+	if started {
+		for _, h := range ex.held {
+			if !h.given.IsZero() && h.from.IsZero() && !at.Before(h.given) {
+				h.from = at
+			}
+		}
+		return
+	}
+	if cancelled {
+		return
+	}
+	ex.held = slices.DeleteFunc(ex.held, func(h *heldSpeech) bool {
+		if h.from.IsZero() {
+			return false
+		}
+		s.heardHeldLocked(h)
+		return true
+	})
 }
 
 // disarmFollowUpLocked closes ex's follow-up window without ending ex.
@@ -2366,18 +2498,22 @@ func isQuestion(turn string) bool {
 }
 
 // followUpTurnWait bounds how long the answer tool waits for the final
-// result of a follow-up turn, which tells a question from side talk: the
+// result of a follow-up turn, whose words the Concierge's model reads: the
 // vendor may call it before Deepgram's final comes.
 const followUpTurnWait = 1500 * time.Millisecond
 
-// followUpTurn reports whether the exchange's turn now is side talk in the
-// follow-up window, a turn with no wake phrase that Deepgram did not punctuate
-// as a question, and the turn as heard. It waits up to followUpTurnWait for the
-// turn's final result. Its error is ctx's when ctx ends before the final: the
-// vendor cancelled the call (Deepgram does when the person speaks on), and the
-// words so far decide nothing of a turn that is not over; or a stop or the
-// exchange's end cancelled it, which ends the exchange already.
-func (t exchangeTools) followUpTurn(ctx context.Context) (side bool, turn string, err error) {
+// errNoSuchTool is a voice's call of a tool other than the answer tool: the
+// Concierge's model chooses every other tool (R5).
+var errNoSuchTool = errors.New("voice: a voice may call only the answer tool")
+
+// followUpTurn is the exchange's turn as heard. For a follow-up turn, said
+// with no wake phrase, it waits up to followUpTurnWait for the turn's final
+// result, so the Concierge's model reads the words the room said. Its error
+// is ctx's when ctx ends before the final: the vendor cancelled the call
+// (Deepgram does when the person speaks on), and the words so far are not
+// the turn; or a stop or the exchange's end cancelled it, which ends the
+// exchange already.
+func (t exchangeTools) followUpTurn(ctx context.Context) (turn string, err error) {
 	s := t.s
 	deadline := time.Now().Add(followUpTurnWait)
 	for {
@@ -2388,14 +2524,12 @@ func (t exchangeTools) followUpTurn(ctx context.Context) (side bool, turn string
 		}
 		s.mu.Unlock()
 		switch {
-		case !follow:
-			return false, turn, nil
-		case final:
-			return !isQuestion(turn), turn, nil
+		case !follow, final:
+			return turn, nil
 		case ctx.Err() != nil:
-			return false, turn, ctx.Err()
+			return turn, ctx.Err()
 		case time.Now().After(deadline):
-			return !isQuestion(turn), turn, nil
+			return turn, nil
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -2599,10 +2733,6 @@ func (s *Supervisor) handTurnLocked(ex *exchange, signal turnSignal) {
 	if ex.timer != nil {
 		ex.timer.Stop()
 	}
-	if ex.followUpTurn && !isQuestion(s.turnOf(ex)) {
-		s.endLocked(ex, false, "side talk in the follow-up window")
-		return
-	}
 	ex.x.FollowUpTurn = ex.followUpTurn
 	ex.followUpTurn = false
 	ex.answering = true
@@ -2610,7 +2740,7 @@ func (s *Supervisor) handTurnLocked(ex *exchange, signal turnSignal) {
 	turnEnd := monoclock.Now()
 	ex.turnAt = turnEnd.Wall
 	ex.times.lastTurnEnd = ex.turnAt
-	ex.firstOutDone, ex.factPending, ex.factDone, ex.factText = false, false, false, ""
+	ex.firstOutDone, ex.factPending, ex.factDone, ex.factText, ex.factPB = false, false, false, "", nil
 	turn := s.turnOf(ex)
 	ex.x.AskerTurn, ex.x.Finals = turn, finalsOf(ex)
 	s.sessionLocked(ex)
@@ -2622,15 +2752,153 @@ func (s *Supervisor) handTurnLocked(ex *exchange, signal turnSignal) {
 	s.exTimingLocked(ex, "turn_end", turnEnd)
 	s.noteLocked(ex, EventExchangeStarted, ex.x.SessionID)
 	x := s.modelViewLocked(ex, &ex.x)
+	// A turn the asker went on with is acknowledged already (reopened).
+	x.Continued, ex.reopened = ex.reopened, false
 	// A handed turn's words are no later answer's (Sol's tenth review of
 	// #191): a take-back in them cuts that turn alone.
 	ex.x.AskerTurn, ex.x.Finals, ex.handedTurn = "", "", ex.x.Turn+1
-	s.spawn(func() { s.answer(ex, &x, turn) })
+	// Each answer runs under a context of its own, a child of the
+	// exchange's, which a request going on cancels (reopenTurnLocked).
+	ctx, cancel := context.WithCancel(ex.ctx)
+	ex.answerGen++
+	ex.answerCancel, ex.answerRunning = cancel, true
+	gen, interrupted := ex.answerGen, ex.interrupted
+	ex.interrupted = nil
+	s.spawn(func() { s.answer(ctx, ex, &x, turn, gen, interrupted) })
 }
 
-// answer runs the Concierge on the turn and speaks what it says, then ends
-// the exchange once the speech has played.
-func (s *Supervisor) answer(ex *exchange, x *Exchange, turn string) {
+// continuableLocked reports whether ex's answer may yet take more of the
+// asker's words: voice A's answer (ex does not drive its turn, and speaks no
+// held answer) still runs, and no audio of its but its acknowledgement (R6
+// (1)) has begun: the first fact's playback ends that (factPlayedLocked),
+// not the fact's text given to the voice, which may still make it (Sol's
+// first review of #225), nor its first frame queued (its second).
+func (s *Supervisor) continuableLocked(ex *exchange) bool {
+	return !ex.drives && ex.answering && ex.answer == nil && ex.answerRunning && !ex.factPlayedLocked() && !ex.ended
+}
+
+// factPlayedLocked reports whether ex's first fact has begun to play: for a
+// voice that reported where it queued the fact's first frame
+// (EventTextAudio), once the speaker's stream took that frame
+// (audio.Playback.Played); for any other, by its speech (factDone). Only
+// voice A reports it, and every speaker it plays through outside tests
+// reports what played (TestEverySpeakerVoiceAPlaysThroughReportsWhatPlayed);
+// voices B and C drive their own turns, so continuableLocked never asks.
+// A test's speaker that cannot tell, whose frames play as they are written,
+// counts the frame played once queued. s.mu is held; the playback's lock is
+// taken under it.
+func (ex *exchange) factPlayedLocked() bool {
+	if ex.factPB == nil {
+		return ex.factDone
+	}
+	played, ok := playedOf(ex.factPB)
+	return !ok || played > ex.factOffset
+}
+
+// playedOf is how much of pb's audio the speaker's stream took
+// (audio.Playback.Played), through the exchange's own wrapper; ok is false
+// for a playback that cannot tell, as a test's.
+func playedOf(pb Playback) (played time.Duration, ok bool) {
+	if sp, isSay := pb.(sayPlayback); isSay {
+		pb = sp.Playback // the speaker's own, which tells what played
+	}
+	p, ok := pb.(interface{ Played() time.Duration })
+	if !ok {
+		return 0, false
+	}
+	return p.Played(), true
+}
+
+// continuesLocked reports whether t, a result heard while ex's answer runs,
+// goes on with the asker's request across a pause (row 8 of the review of
+// 2026-11-30): ex's answer may take more words (continuableLocked), t's
+// words begin after the words of the turn handed over ended (goesOn), they
+// are no echo of Wispr's own, and they hold a word that is no backchannel
+// ("yeah", "okay") in a final, or two in an interim. An interim counts
+// because a long request has no final until it ends, which may be past the
+// answer's bound: the request there went on for 13 s. A floor command with
+// the wake phrase never gets here: it is done in code before
+// (onTranscriptLocked).
+func (s *Supervisor) continuesLocked(ex *exchange, t *Transcript) bool {
+	if !s.continuableLocked(ex) || !goesOn(ex, t) || s.ownLocked(t.Words, t.saidBy()) {
+		return false
+	}
+	need := 1
+	if !t.IsFinal {
+		need = 2
+	}
+	for _, w := range strings.Fields(t.Text) {
+		if n := normWord(w); n != "" && !backchannels[n] {
+			if need--; need == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// goesOn reports whether t's words begin at or after the end of the words of
+// ex's turn, by when they were said (spanOf), not when the result came: a
+// final that replaces the turn's interim, or one Deepgram sends late for
+// words already handed over, begins inside them and goes on with nothing
+// (Sol's twenty-seventh review of #191). The turn's words end where its
+// finals do, or the interim after them (heardToLocked), not where an interim
+// a final replaced guessed more (Sol's first review of #225).
+func goesOn(ex *exchange, t *Transcript) bool {
+	end := ex.heardToLocked()
+	from, _ := spanOf(t)
+	return !end.IsZero() && !from.Before(end)
+}
+
+// reopenTurnLocked cancels ex's answer, which has played only its
+// acknowledgement, so the asker's turn goes on: the room's next words join
+// it, and its next endpoint hands the whole request to the Concierge again,
+// marked Continued. The voice is cut as a barge-in cuts it: the speaker's
+// queued audio at once, and the voice's own speech (Interrupt), which the
+// joined turn's answer waits for; words said before the cut talk over none of
+// that answer's speech. The cancelled answer writes no row of the question
+// log: the joined turn's row has its words.
+func (s *Supervisor) reopenTurnLocked(ex *exchange) {
+	s.logf("voice: the asker went on with the turn; the answer begins again")
+	ex.answerGen++
+	if ex.answerCancel != nil {
+		ex.answerCancel()
+		ex.answerCancel = nil
+	}
+	ex.answering, ex.answerRunning, ex.answerPending, ex.reopened = false, false, false, true
+	ex.handedTurn = 0
+	ex.cutLocked(time.Now())
+	s.cfg.Speaker.Cancel(audio.InputVoice)
+	// A held answer the cancelled answer took did not play: R11's rule, as
+	// a stop's (settleHeldLocked).
+	for _, h := range ex.held {
+		s.settleHeldLocked(h, true)
+	}
+	ex.held = nil
+	if sess := ex.session; sess != nil {
+		interrupted := make(chan struct{})
+		ex.interrupted = interrupted
+		s.spawn(func() {
+			defer close(interrupted)
+			sess.Interrupt()
+		})
+	}
+}
+
+// answer runs the Concierge on the turn under ctx, the answer's own
+// context, and speaks what it says, then ends the exchange once the speech
+// has played. It begins once the voice's interrupt for a reopened turn
+// returned (interrupted, nil for none). An answer that a request going on
+// cancelled (gen is no longer ex's newest, reopenTurnLocked) ends there: the
+// joined turn is answered next.
+func (s *Supervisor) answer(ctx context.Context, ex *exchange, x *Exchange, turn string, gen uint64, interrupted <-chan struct{}) {
+	if interrupted != nil {
+		select {
+		case <-interrupted:
+		case <-ex.ctx.Done():
+			return
+		}
+	}
 	select {
 	case <-ex.opened:
 	case <-ex.ctx.Done():
@@ -2659,17 +2927,44 @@ func (s *Supervisor) answer(ex *exchange, x *Exchange, turn string) {
 	say := func(ctx context.Context, text string, mode SayMode) error {
 		s.mu.Lock()
 		s.addOwnLocked(text, time.Now())
-		if reportsText && mode == Fact && !ex.factDone && ex.factText == "" {
+		// A holder's answer the Concierge speaks is a fact of the answer,
+		// as a fact from the record is.
+		fact := mode == Fact || mode == Answer
+		// Only the newest answer's texts are its turn's facts: one a request
+		// going on cancelled times nothing (reopenTurnLocked).
+		current := ex.answerGen == gen
+		if reportsText && fact && current && !ex.factDone && ex.factText == "" {
 			// The voice reports when this text begins to play.
 			ex.factText = text
+		}
+		var held *heldSpeech
+		if mode == Answer && current {
+			held = ex.heldTextLocked(text) // the held answer the Concierge took for it (TakeHeld)
 		}
 		s.mu.Unlock()
 		called := monoclock.Now()
 		if err := sess.Say(ctx, text, mode); err != nil {
+			if held != nil {
+				s.mu.Lock()
+				s.unsaidHeldLocked(ex, held) // not heard: it waits again
+				s.mu.Unlock()
+			}
 			return err
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if held != nil {
+			// Say returns once the text's audio is queued. A voice that
+			// reports its texts' audio (voice A) times the reply by its own
+			// playback (EventTextAudio, EventTextWritten); another plays it
+			// from now, and it is heard once its playback drained.
+			held.given = time.Now()
+			if !reportsText {
+				held.from = held.given
+				pb := ex.last
+				s.spawn(func() { s.heldDrained(ex, held, pb) })
+			}
+		}
 		ex.said = true
 		ex.askedBack, ex.voiceAsked = isQuestion(text), false
 		if q != nil {
@@ -2681,7 +2976,7 @@ func (s *Supervisor) answer(ex *exchange, x *Exchange, turn string) {
 				q.firstAudio = called.Wall
 			}
 		}
-		if !reportsText && mode == Fact && !ex.factDone && !ex.factPending {
+		if !reportsText && fact && current && !ex.factDone && !ex.factPending {
 			// The first fact's audio, for a voice whose Say returns once
 			// the last of its audio is queued: at its speech's start when
 			// it began during Say; when Say was called if earlier speech
@@ -2700,18 +2995,26 @@ func (s *Supervisor) answer(ex *exchange, x *Exchange, turn string) {
 		}
 		return nil
 	}
-	err := s.cfg.Concierge.Answer(ex.ctx, x, turn, say)
-	if q != nil {
-		s.mu.Lock()
-		s.answeredLocked(ex, q, x, err, false)
+	err := s.cfg.Concierge.Answer(ctx, x, turn, say)
+	s.mu.Lock()
+	if ex.answerGen != gen {
+		// The asker went on with the turn (reopenTurnLocked): the joined
+		// turn is answered next, and this one writes no row.
+		ex.questions = slices.DeleteFunc(ex.questions, func(open *openQuestion) bool { return open == q })
 		s.mu.Unlock()
+		return
 	}
+	ex.answerRunning = false
+	if q != nil {
+		s.answeredLocked(ex, q, x, err, false)
+	}
+	s.mu.Unlock()
 	if errors.Is(err, ErrSideTalk) {
-		// A reply to Wispr's own question that the Concierge took for side
-		// talk: it said nothing, and the exchange closes with no sorry and no
-		// error sound, as side talk in the follow-up window does (R10).
+		// The Concierge's model took the turn for words not meant for Wispr:
+		// it said nothing, and the exchange closes with no sorry and no error
+		// sound (R5, R10).
 		s.mu.Lock()
-		s.endLocked(ex, false, "side talk after Wispr's question")
+		s.endLocked(ex, false, "side talk")
 		s.mu.Unlock()
 		return
 	}
@@ -2768,6 +3071,10 @@ func (s *Supervisor) finish(ex *exchange, sessionID string) bool {
 	spoken := said && played && ex.ctx.Err() == nil
 	if spoken {
 		s.noteLocked(ex, EventSpoken, sessionID)
+		if !ex.drives {
+			// Each held answer the Concierge spoke in it played to its end.
+			s.heldPlayedLocked(ex)
+		}
 	}
 	if spoken && ex.answer == nil && !ex.drives {
 		s.followUpLocked(ex)
@@ -2892,7 +3199,8 @@ func (s *Supervisor) speakLocked(p *pendingAnswer, turnAt time.Time) {
 	}
 	ex.openSeq = starts
 	ex.x = Exchange{SessionID: sessionID, WakeAt: time.Now(), IssueKey: p.IssueKey, Recent: s.recentLocked(), Tap: s.tapFor(voice, 0), Out: exchangeOutput{s: s, ex: ex}}
-	ex.x.Tools, ex.x.Room, ex.x.Claim, ex.x.Answered = exchangeTools{s: s, ex: ex}, s.roomOf(ex), s.claimOf(ex), s.answeredOf(ex)
+	d, ok := voice.(TurnDriver)
+	s.hookLocked(ex, ok && d.DrivesTurn())
 	s.bindMeetingLocked(ex, sessionID)
 	x := s.modelViewLocked(ex, &ex.x)
 	sayCtx, release := context.Context(ex.ctx), func() {}
@@ -2913,6 +3221,15 @@ func (s *Supervisor) speakLocked(p *pendingAnswer, turnAt time.Time) {
 	}
 	s.spawn(func() {
 		defer release()
+		// The ledger may have dropped it since it came ("Wispr, never mind",
+		// drop_held): such an answer is never spoken, and stays in writing.
+		if p.TaskID != "" && p.hand == nil && !p.line && !s.cfg.Concierge.Holds(ex.ctx, p.TaskID) {
+			s.logf("voice: a held answer the ledger dropped is not spoken (task %s)", p.TaskID)
+			s.mu.Lock()
+			s.endLocked(ex, false, "its answer was dropped")
+			s.mu.Unlock()
+			return
+		}
 		s.open(ex, voice, &x, false)
 		select {
 		case <-ex.opened:
@@ -2996,6 +3313,14 @@ func (s *Supervisor) spoken(taskID string) {
 	}
 }
 
+func (s *Supervisor) dropped(taskID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.cfg.Concierge.Dropped(ctx, taskID); err != nil {
+		s.logf("voice: record a held answer as dropped: %v", err)
+	}
+}
+
 // offerAnswers takes holders' answers as they land, and speaks each once the
 // light is red and the room silent, unless a stop came after its question.
 func (s *Supervisor) offerAnswers() {
@@ -3014,8 +3339,10 @@ func (s *Supervisor) offerAnswers() {
 			s.mu.Lock()
 			// An answer that lands with the voice off is dropped, as offLocked
 			// drops those held when it turns off: it stays in writing on its
-			// session's page.
-			if !s.closed && !s.offLocked() {
+			// session's page. So is one the Concierge took off the floor
+			// already (takeHeld): it spoke or dropped it in an answer, or a
+			// stop put the entry takeHeld made for it back on the floor.
+			if _, taken := s.taken[a.TaskID]; !s.closed && !s.offLocked() && (!taken || a.TaskID == "") {
 				// It waits for "Wispr, go ahead" unless the floor stayed free
 				// since its question (R7): no stop and no room word since t0.
 				// t0 is the end of the last turn of the exchange that asked,
@@ -3029,7 +3356,7 @@ func (s *Supervisor) offerAnswers() {
 				stoppedSince := !s.lastStopAt.IsZero() && !s.lastStopAt.Before(a.AskedAt)
 				talkedSince := !s.lastRoomWord.IsZero() && s.lastRoomWord.After(t0)
 				s.arrivals++
-				s.pending = append(s.pending, &pendingAnswer{PendingAnswer: a, arrived: s.arrivals, expires: time.Now().Add(s.cfg.AnswerWait), needsInvite: a.AskedAt.IsZero() || stoppedSince || talkedSince})
+				s.pending = append(s.pending, &pendingAnswer{PendingAnswer: a, arrived: s.arrivals, arrivedAt: time.Now(), expires: time.Now().Add(s.cfg.AnswerWait), needsInvite: a.AskedAt.IsZero() || stoppedSince || talkedSince})
 				s.showWaitingLocked()
 				s.timing("answer_ready", a.SessionID, monoclock.Now())
 				select {
@@ -3198,13 +3525,20 @@ func (s *Supervisor) stopLocked(reason string) {
 // chime are cut at once, and a held answer cut within ReplayWindow stays
 // pending. An exchange whose context already ended, as a meeting's end ends
 // it before its callback runs, has its voice and chime cut too, with no
-// replay: a refused write stops none of the samples the speaker holds.
+// replay: a refused write stops none of the samples the speaker holds. A
+// held answer its Concierge spoke and did not hear to its end takes R11's
+// rule too (settleHeldLocked), and goes back on the floor at any end but
+// such a one.
 func (s *Supervisor) endLocked(ex *exchange, cut bool, reason string) {
 	if ex.ended {
 		return
 	}
 	s.takeBackLocked(ex) // the exchange's last parse is final: no later segment of it can restore what it cut
 	silence := cut || ex.ctx.Err() != nil
+	for _, h := range ex.held {
+		s.settleHeldLocked(h, cut || ex.ctx.Err() == nil)
+	}
+	ex.held = nil
 	// Its session settles as it ends: the start it waited for, if that start
 	// has settled by now, is its, whatever session is current. One that never
 	// settled leaves its session unknown: the timing events held for it
@@ -3651,6 +3985,296 @@ func (s *Supervisor) takeBackLocked(ex *exchange) {
 // back to the other (Sol's twenty-second review).
 func (s *Supervisor) cutTextsLocked(ex *exchange) map[uint64]string {
 	return s.historyTextsLocked(ex)
+}
+
+// hookLocked gives ex's Exchange the Supervisor's hooks: the answer tool,
+// the room's words, the claim and the voice's own answers, whether its voice
+// drives its turn, and the floor the Concierge reads, speaks held answers
+// from and drops them off (Floor, TakeHeld, DropHeld).
+func (s *Supervisor) hookLocked(ex *exchange, drives bool) {
+	ex.x.Tools, ex.x.Room, ex.x.Claim, ex.x.Answered = exchangeTools{s: s, ex: ex}, s.roomOf(ex), s.claimOf(ex), s.answeredOf(ex)
+	ex.x.DrivesTurn, ex.x.Floor = drives, s.floorNow
+	ex.x.TakeHeld = func(answer PendingAnswer) bool { return s.takeHeld(ex, &answer) }
+	ex.x.DropHeld = func(taskID string) bool { return s.dropHeld(ex, taskID) }
+}
+
+// floorNow is what waits on the floor now (Exchange.Floor): the held answers
+// and raised hands not yet spoken, expired or withdrawn, oldest first, each
+// with whether its sound played, with whether the light reads red, which
+// sounds offer holds back now, and the voice in use.
+func (s *Supervisor) floorNow() Floor {
+	var engine string
+	if v, err := s.cfg.Voice(); err == nil && v != nil {
+		if named, ok := v.(NamedEngine); ok {
+			engine = named.Engine()
+		}
+	}
+	recording := s.cfg.Red()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropEndedLocked()
+	s.dropExpiredLocked(time.Now())
+	s.dropWithdrawnLocked()
+	f := Floor{Recording: recording, Engine: engine}
+	// offer's gates: no sound starts while an exchange holds the floor,
+	// another sound plays, the voice speaks, or within SoundGap of the last
+	// word heard; and a never mind that waits holds the answer sound too.
+	busy := (s.ex != nil && !s.idleLocked(s.ex)) || s.chimeCancel != nil || s.voiceSpeaking || time.Since(s.lastHeard) < s.cfg.SoundGap
+	f.AnswerSoundHeld, f.HandSoundHeld = busy || s.neverMinds > 0, busy
+	for _, p := range s.pending {
+		if p.line {
+			continue
+		}
+		w := Waiting{TaskID: p.TaskID, IssueKey: p.IssueKey, Arrived: p.arrivedAt, Expires: p.expires, NeedsInvite: p.needsInvite, Sounded: p.chimed}
+		if p.hand != nil {
+			w = Waiting{IssueKey: p.hand.IssueKey, Hand: true, Agent: p.hand.Name, Arrived: p.arrivedAt, Expires: p.hand.Expires, NeedsInvite: true, Sounded: p.chimed}
+		}
+		f.Waiting = append(f.Waiting, w)
+	}
+	return f
+}
+
+// takeHeld takes the held answer of task answer.TaskID for ex's answer to
+// speak (Exchange.TakeHeld of ex), as an invitation's exchange takes its
+// own: off the floor while it plays (heldSpeech), heard once it played to
+// its end (heldPlayedLocked), and back on the floor when the voice did not
+// say it or a stop came within ReplayWindow (settleHeldLocked). It reports
+// whether the answer waited. One whose announcement has not come yet gets
+// its floor entry from answer, so it goes back on the floor as one that
+// waited does; one with no text, which the room heard already, never goes
+// back. One that ex took and has not said yet is not taken twice. Its task
+// is remembered, with the session of the answer or else of ex, so its
+// announcement, when it comes, adds no second entry (offerAnswers).
+func (s *Supervisor) takeHeld(ex *exchange, answer *PendingAnswer) bool {
+	taskID := answer.TaskID
+	if taskID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ex.ended || slices.ContainsFunc(ex.held, func(h *heldSpeech) bool { return h.taskID == taskID && h.text == "" }) {
+		return false
+	}
+	h := &heldSpeech{taskID: taskID, sessionID: ex.x.SessionID}
+	s.pending = slices.DeleteFunc(s.pending, func(p *pendingAnswer) bool {
+		if p.hand != nil || p.line || p.TaskID != taskID {
+			return false
+		}
+		h.p, h.sessionID = p, p.SessionID
+		return true
+	})
+	waited := h.p != nil
+	if !waited && answer.Text != "" {
+		s.arrivals++
+		h.p = &pendingAnswer{PendingAnswer: *answer, arrived: s.arrivals, arrivedAt: time.Now(), needsInvite: true}
+		if answer.SessionID != "" {
+			h.sessionID = answer.SessionID
+		}
+	}
+	ex.held = append(ex.held, h)
+	s.taken[taskID] = h.sessionID
+	if waited {
+		s.showWaitingLocked()
+	}
+	return waited
+}
+
+// dropHeld takes the held answer of task taskID off the floor for good
+// (Exchange.DropHeld of ex): the Concierge dropped it unheard. It reports
+// whether the answer waited. Its task is remembered, as takeHeld's is.
+func (s *Supervisor) dropHeld(ex *exchange, taskID string) bool {
+	if taskID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sessionID := ex.x.SessionID
+	waited := false
+	s.pending = slices.DeleteFunc(s.pending, func(p *pendingAnswer) bool {
+		if p.hand != nil || p.line || p.TaskID != taskID {
+			return false
+		}
+		waited, sessionID = true, p.SessionID
+		return true
+	})
+	s.taken[taskID] = sessionID
+	// One ex's answer took to speak is retired too: neither heard nor put
+	// back, whatever its speech does.
+	for _, h := range ex.held {
+		if h.taskID == taskID {
+			h.dropped = true
+		}
+	}
+	if waited {
+		s.showWaitingLocked()
+	}
+	return waited
+}
+
+// heardHeldLocked records h, a held answer ex's answer spoke, heard
+// (Concierge.Spoken), unless the Concierge dropped it (dropHeld).
+func (s *Supervisor) heardHeldLocked(h *heldSpeech) {
+	if h.dropped {
+		return
+	}
+	id := h.taskID
+	s.spawn(func() { s.spoken(id) })
+}
+
+// restoreHeldLocked puts h, a held answer the room did not hear, back on
+// the floor, unless it has no entry there or the Concierge dropped it.
+func (s *Supervisor) restoreHeldLocked(h *heldSpeech) {
+	if h.p != nil && !h.dropped {
+		s.waitAgainLocked(h.p)
+	}
+}
+
+// heldTextLocked gives text, which ex's answer says as a holder's answer
+// (Answer), to the oldest held answer ex took that has no text yet, and
+// returns it; nil when there is none.
+func (ex *exchange) heldTextLocked(text string) *heldSpeech {
+	for _, h := range ex.held {
+		if h.text == "" {
+			h.text = text
+			return h
+		}
+	}
+	return nil
+}
+
+// unsaidHeldLocked puts h, a held answer the voice did not say, back on
+// the floor, unspoken, unless ex let it go already.
+func (s *Supervisor) unsaidHeldLocked(ex *exchange, h *heldSpeech) {
+	i := slices.Index(ex.held, h)
+	if i < 0 {
+		return
+	}
+	ex.held = slices.Delete(ex.held, i, i+1)
+	s.restoreHeldLocked(h)
+}
+
+// heldPlayedLocked records each held answer ex's voice took as spoken: its
+// speech played to its end. One it never got goes back on the floor.
+func (s *Supervisor) heldPlayedLocked(ex *exchange) {
+	for _, h := range ex.held {
+		if h.given.IsZero() {
+			s.settleHeldLocked(h, true)
+			continue
+		}
+		s.heardHeldLocked(h)
+	}
+	ex.held = nil
+}
+
+// settleHeldLocked settles h, a held answer whose speech did not play to its
+// end, by R11's rule for an invitation's: heard once its last frame played
+// (playedToEnd), whether or not heldCompleted's wait has run out yet, or
+// once ReplayWindow of its own audio played (heldSpeech.playedOf); else back
+// on the floor, unspoken, when putBack. One none of whose audio played is
+// never heard.
+func (s *Supervisor) settleHeldLocked(h *heldSpeech, putBack bool) {
+	switch played, ok := h.playedOf(); {
+	case h.playedToEnd(), ok && played > 0 && played >= s.cfg.ReplayWindow:
+		s.heardHeldLocked(h)
+	case putBack:
+		s.restoreHeldLocked(h)
+	}
+}
+
+// playedToEnd reports whether h's last frame has played: voice A reported
+// where its audio ends (EventTextWritten), and its playback took that much
+// (Played). The output may take audio ahead of the wall clock, so this can
+// hold before heldCompleted's wait runs out.
+func (h *heldSpeech) playedToEnd() bool {
+	if h.pb == nil || !h.written {
+		return false
+	}
+	played, ok := playedOf(h.pb)
+	return ok && played >= h.end
+}
+
+// playedOf is how much of h's own audio the room heard: for a voice that
+// reports its texts' audio, what its playback took from h's first frame on,
+// up to its last; for another, the time since its audio began. ok is false
+// when none of it can be said to have begun.
+func (h *heldSpeech) playedOf() (time.Duration, bool) {
+	if h.pb != nil {
+		played, ok := playedOf(h.pb)
+		if !ok {
+			return 0, false
+		}
+		played -= h.start
+		if h.written {
+			played = min(played, h.end-h.start)
+		}
+		return max(played, 0), true
+	}
+	if !h.from.IsZero() {
+		return time.Since(h.from), true
+	}
+	return 0, false
+}
+
+// heldCompleted waits until h, a held answer voice A was given to say in
+// ex's answer, whose last frame is queued (EventTextWritten), has played to
+// its own end on its own playback: heard then, however long the model works
+// on after it, and whatever speech follows it in voice A's speech group, so
+// a later stop does not put it back. It reads the playback, then waits the
+// audio time left to the reply's end before it reads again: no work while
+// the audio plays. A reply that did not play to its end settles at the
+// exchange's end (settleHeldLocked).
+func (s *Supervisor) heldCompleted(ex *exchange, h *heldSpeech) {
+	for {
+		s.mu.Lock()
+		i := slices.Index(ex.held, h)
+		if i < 0 || ex.ended {
+			s.mu.Unlock()
+			return
+		}
+		played, ok := playedOf(h.pb)
+		if !ok || played >= h.end {
+			ex.held = slices.Delete(ex.held, i, i+1)
+			s.heardHeldLocked(h)
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
+		left, stop := heldWait(h.end - played)
+		select {
+		case <-left:
+		case <-ex.ctx.Done():
+			stop()
+			return
+		}
+	}
+}
+
+// heldWait is how heldCompleted waits d, the audio time left to a reply's
+// end: a channel that receives once d passed, and what stops it. A test holds
+// the wait (HoldHeldWaits), so a stop lands while it waits.
+var heldWait = func(d time.Duration) (<-chan time.Time, func() bool) {
+	t := time.NewTimer(d)
+	return t.C, t.Stop
+}
+
+// heldDrained is heldCompleted for a voice that does not report its texts'
+// audio: h, the held answer it was given, is heard once pb, the playback its
+// text went to, drained.
+func (s *Supervisor) heldDrained(ex *exchange, h *heldSpeech, pb Playback) {
+	if pb == nil {
+		return
+	}
+	if err := pb.Drain(ex.ctx); err != nil || ex.ctx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := slices.Index(ex.held, h)
+	if i < 0 || ex.ended {
+		return
+	}
+	ex.held = slices.Delete(ex.held, i, i+1)
+	s.heardHeldLocked(h)
 }
 
 // roomOf is ex's Exchange.Room: the asker's words and the room's recent
@@ -4358,13 +4982,18 @@ type exchangeTools struct {
 	ex *exchange
 }
 
-// Run runs c for the exchange's voice, and keeps the exchange open while it
-// runs. For the answer tool, the Concierge's Ack lines said before any other
-// line (its routing line) are spoken at once through the session; the rest
-// is the result, in order, for the voice to speak word for word. When the
-// answer fails, the Supervisor speaks the Concierge's own lines for it, or one
-// sorry, and plays the error sound: the voice says nothing of its own.
+// Run runs the answer tool for the exchange's voice, and keeps the exchange
+// open while it runs: the Concierge's Ack lines said before any other line
+// (its acknowledgement) are spoken at once through the session; the rest is
+// the result, in order, for the voice to speak word for word. When the answer
+// fails, the Supervisor speaks the Concierge's own lines for it, or one
+// sorry, and plays the error sound: the voice says nothing of its own. Any
+// other tool is refused (errNoSuchTool): the Concierge's model chooses the
+// tools (R5).
 func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, error) {
+	if c.Name != AnswerTool {
+		return nil, fmt.Errorf("%w: %q", errNoSuchTool, c.Name)
+	}
 	s := t.s
 	// The Concierge's calls end with the exchange, whatever context the
 	// vendor's call came with: a stop ends them at once (R10).
@@ -4373,7 +5002,6 @@ func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, er
 	defer context.AfterFunc(t.ex.ctx, cancel)()
 	s.mu.Lock()
 	s.sessionLocked(t.ex)
-	x := t.ex.x
 	t.ex.toolCalls++
 	s.disarmFollowUpLocked(t.ex)
 	s.mu.Unlock()
@@ -4388,21 +5016,6 @@ func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, er
 		s.disarmFollowUpLocked(t.ex)
 		s.touchLocked(t.ex)
 	}()
-	if c.Name != AnswerTool {
-		out, err := s.cfg.Concierge.Tools(&x).Run(ctx, c)
-		if errors.Is(err, ErrUnreachable) {
-			// The result says so, for the vendor to speak; the room hears
-			// the error sound (R10).
-			s.logf("voice: a tool could not reach Dispatch or Envoy: %v", err)
-			s.mu.Lock()
-			if t.ex.ctx.Err() == nil {
-				s.errorLocked(x.SessionID)
-			}
-			s.mu.Unlock()
-			return out, nil
-		}
-		return out, err
-	}
 	var args AnswerArgs
 	if err := json.Unmarshal(c.Args, &args); err != nil {
 		return nil, errors.New("answer tool: arguments are not an AnswerArgs object")
@@ -4414,36 +5027,29 @@ func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, er
 	if err := t.awaitSpokenJudged(ctx); err != nil {
 		return nil, err
 	}
-	side, turn, err := t.followUpTurn(ctx)
+	// A follow-up said with no wake phrase goes to the Concierge as said,
+	// question or not: its model ends it in silence when it was not for
+	// Wispr (R5).
+	turn, err := t.followUpTurn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if side {
-		// Side talk in the follow-up window: no voice answers it, and the
-		// window closes (R10). The vendor gets no words to say.
-		s.mu.Lock()
-		s.endLocked(t.ex, false, "side talk in the follow-up window")
-		s.mu.Unlock()
-		return json.Marshal(AnswerResult{})
-	}
-	// A reply to Wispr's own question ("Did you mean …?", "What is its
-	// key?") goes to the Concierge in the room's words, as Deepgram's final
-	// heard them, never the vendor's: a vendor that rewrote side talk as a
-	// question would get it past the rule that side talk after Wispr's
-	// question is not answered (Main, on R5's rewrite), and one that wrapped
-	// a question or dropped its "?" would silence it (Sol's fifth review of
-	// #191). A reply with no final by followUpTurnWait is side talk, as in
-	// the follow-up window. The room's whole reply goes with it
-	// (Exchange.Reply): an endpoint inside a statement leaves the turn only
-	// its end, "can wait" of "okay, ABC-12 can wait", and the Concierge
-	// decides on the whole reply whether it is side talk.
+	// A reply to Wispr's own question goes to the Concierge in the room's
+	// words, as Deepgram's final heard them, never the vendor's: a vendor
+	// that wrapped a question or dropped its "?" would change what the
+	// Concierge's model reads (Sol's fifth review of #191). A reply with no
+	// final by followUpTurnWait has no words to read: the room said nothing
+	// to Wispr. The room's whole reply goes with it (Exchange.Reply): an
+	// endpoint inside a statement leaves the turn only its end, "can wait" of
+	// "okay, ABC-12 can wait", and the Concierge's model reads the whole
+	// reply.
 	vendor := args.Question // the vendor's wording, for the question log
 	reply, askedBack, err := t.replyTurn(ctx)
 	switch {
 	case err != nil:
 		return nil, err
 	case askedBack && reply == "":
-		// Side talk after Wispr's question, which the question log keeps.
+		// No words after Wispr's question, which the question log keeps.
 		s.mu.Lock()
 		if t.ex.ended {
 			s.mu.Unlock()
@@ -4453,9 +5059,10 @@ func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, er
 		if taken {
 			vendor = ""
 		}
+		x := t.ex.x
 		x.Asked = heard
 		s.answeredLocked(t.ex, s.openQuestionLocked(t.ex, heard, vendor, time.Now(), time.Time{}, time.Time{}), &x, ErrSideTalk, true)
-		s.endLocked(t.ex, false, "side talk after Wispr's question")
+		s.endLocked(t.ex, false, "no words after Wispr's question")
 		s.mu.Unlock()
 		return json.Marshal(AnswerResult{})
 	case askedBack:
@@ -4475,7 +5082,7 @@ func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, er
 		s.mu.Unlock()
 		return nil, errExchangeEnded
 	}
-	x = t.ex.x
+	x := t.ex.x
 	// The room's recent words as they are now, aged, and cut by the one
 	// parse over the retained segments (modelViewLocked): the exchange's
 	// copy is as old as the exchange (Sol's eleventh review of #191).
@@ -4544,12 +5151,23 @@ func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, er
 	}
 	s.mu.Unlock()
 	var (
-		said   []string  // the result's lines, in order
-		spoken bool      // a line was spoken at once
-		lead   *leadLine // that line, while its Say may not have played
-		factAt time.Time // when the result's first fact was said
+		said   []string      // the result's lines, in order
+		spoken bool          // a line was spoken at once
+		lead   *leadLine     // that line, while its Say may not have played
+		factAt time.Time     // when the result's first fact was said
+		held   []*heldSpeech // the held answers the Concierge took and said in it (TakeHeld)
 	)
 	err = s.cfg.Concierge.Answer(ctx, &x, args.Question, func(sayCtx context.Context, text string, mode SayMode) error {
+		if mode == Answer {
+			s.mu.Lock()
+			h := t.ex.heldTextLocked(text)
+			s.mu.Unlock()
+			if h != nil {
+				t.ex.saidMu.Lock()
+				held = append(held, h)
+				t.ex.saidMu.Unlock()
+			}
+		}
 		t.ex.saidMu.Lock()
 		first := (mode == Ack || mode == Lead) && len(said) == 0 && lead == nil
 		t.ex.saidMu.Unlock()
@@ -4567,14 +5185,28 @@ func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, er
 		t.ex.saidMu.Lock()
 		defer t.ex.saidMu.Unlock()
 		said = append(said, text)
-		if mode == Fact && factAt.IsZero() {
+		if (mode == Fact || mode == Answer) && factAt.IsZero() {
 			factAt = time.Now()
 		}
 		return nil
 	})
 	t.ex.saidMu.Lock()
-	lines, anySaid, l, firstFact := append([]string(nil), said...), spoken || len(said) > 0, lead, factAt
+	lines, anySaid, l, firstFact, took := append([]string(nil), said...), spoken || len(said) > 0, lead, factAt, held
 	t.ex.saidMu.Unlock()
+	// heldGiven tells the held answers said in the result whether the voice
+	// was given them to speak now: its audio after this is theirs
+	// (driverSpeechLocked). Those it was not given wait again.
+	heldGiven := func(given bool) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, h := range took {
+			if given && slices.Contains(lines, h.text) {
+				h.given = time.Now()
+			} else {
+				s.unsaidHeldLocked(t.ex, h)
+			}
+		}
+	}
 	leadPlayed := l != nil && t.played(l)
 	// answered gives the question log the Concierge's answer, and the lines
 	// the voice was given for it: the line spoken at once first, then
@@ -4609,12 +5241,13 @@ func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, er
 		}
 	}
 	if errors.Is(err, ErrSideTalk) {
+		heldGiven(false)
 		answered(err, nil, true)
-		// Side talk after Wispr's own question: as side talk in the
-		// follow-up window, no voice answers it, and the window closes (R10).
-		// The vendor gets no words to say.
+		// The Concierge's model took the turn for words not meant for
+		// Wispr: no voice answers it, and the window closes (R5, R10). The
+		// vendor gets no words to say.
 		s.mu.Lock()
-		s.endLocked(t.ex, false, "side talk after Wispr's question")
+		s.endLocked(t.ex, false, "side talk")
 		s.mu.Unlock()
 		return json.Marshal(AnswerResult{})
 	}
@@ -4628,6 +5261,7 @@ func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, er
 				lines = []string{sorryLine}
 			}
 			answered(err, lines, false)
+			heldGiven(true)
 			for _, line := range lines {
 				if sayErr := t.speak(ctx, line, Ack); sayErr != nil {
 					s.logf("voice: speak the Concierge's line for a failed answer: %v", sayErr)
@@ -4635,11 +5269,13 @@ func (t exchangeTools) Run(ctx context.Context, c ToolCall) (json.RawMessage, er
 				}
 			}
 		} else {
+			heldGiven(false)
 			answered(err, nil, true)
 		}
 		return nil, err
 	}
 	answered(nil, lines, len(lines) == 0)
+	heldGiven(true)
 	if len(lines) > 0 {
 		s.mu.Lock()
 		t.ex.askedBack, t.ex.voiceAsked = isQuestion(lines[len(lines)-1]), false

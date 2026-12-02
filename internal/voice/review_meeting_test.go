@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"cmp"
 	"context"
 	"sync"
 	"testing"
@@ -67,7 +68,8 @@ func TestReviewMeetingCallbacksReleased(t *testing.T) {
 			if n := meeting.count(); n != 2 {
 				t.Fatalf("control: %d live meeting callbacks, want 2", n)
 			}
-			speakAs(t, sess, "The issue is in review since this morning.")
+			// An end that follows Wispr's own question speaks that question.
+			speakAs(t, sess, cmp.Or(path.line, "The issue is in review since this morning."))
 			r.waitSpeaking()
 			r.speaker.finish(audio.InputVoice)
 			r.waitEvent("voice_spoken:sess-1")

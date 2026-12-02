@@ -122,15 +122,20 @@ func TestALegionDaemonIsNeverTheHolder(t *testing.T) {
 	if got, want := r.run(t, "issue_holder", map[string]string{"key": "INFRA-1508"}), map[string]any{"holder": "none", "assigned_to": "lead@example.com"}; !maps.Equal(got, want) {
 		t.Errorf("issue_holder = %v, want %v", got, want)
 	}
-	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("INFRA-1508 is in testing."))}}
+	r.model.turns = [][]*genai.GenerateContentResponse{
+		{chunk(call("c1", "issue_holder", map[string]any{"key": "INFRA-1508"}, ""))},
+		{chunk(text("No agent is on INFRA-1508 right now."))},
+	}
 	var spoken []said
 	err := r.concierge.Answer(context.Background(), &r.exchange, "what is happening with INFRA-1508", recorder(&spoken))
 	if err != nil {
 		t.Fatalf("Answer = %v, want no error and no error sound", err)
 	}
-	if slices.ContainsFunc(spoken, func(s said) bool { return strings.Contains(s.text, "not answering") }) ||
-		!slices.Contains(spoken, said{"No agent is on INFRA-1508 right now.", voice.Fact}) {
-		t.Errorf("spoken = %+v, want that no agent is on INFRA-1508 right now, and no agent that is not answering", spoken)
+	if told := contentsOf(r.model.requests[len(r.model.requests)-1]); !strings.Contains(told, "holder=none") || strings.Contains(told, "unresponsive") {
+		t.Errorf("the model was told %q, want that no agent is on INFRA-1508, and no agent that is not answering", told)
+	}
+	if !slices.Contains(spoken, said{"No agent is on INFRA-1508 right now.", voice.Fact}) {
+		t.Errorf("spoken = %+v, want the model's line", spoken)
 	}
 }
 
@@ -357,10 +362,14 @@ func TestHistoryNotReadIsNoHolder(t *testing.T) {
 	if n := len(r.records.eventLimits()); n != holderPages {
 		t.Errorf("%d pages read, want %d", n, holderPages)
 	}
-	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("ABC-12 is in progress."))}}
+	r.model.turns = [][]*genai.GenerateContentResponse{
+		{chunk(call("c1", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+		{chunk(call("c2", "ask_agent", map[string]any{"session": "passer-1", "question": "is the tap merged", "issue_key": "ABC-12"}, ""))},
+		{chunk(text("I could not read who holds ABC-12."))},
+	}
 	spoken := answerTurn(t, r, "ask the agent on ABC-12 whether the tap is merged")
-	if len(r.agents.sent) != 0 || !slices.Contains(spoken, said{"I could not read who holds ABC-12.", voice.Fact}) {
-		t.Errorf("spoken = %+v, sent %d; want that the holder could not be read, and nothing sent", spoken, len(r.agents.sent))
+	if len(r.agents.sent) != 0 || !strings.Contains(contentsOf(r.model.requests[len(r.model.requests)-1]), holderUnread) || !slices.Contains(spoken, said{"I could not read who holds ABC-12.", voice.Fact}) {
+		t.Errorf("spoken = %+v, sent %d; want the model told that the holder could not be read, and nothing sent", spoken, len(r.agents.sent))
 	}
 }
 
@@ -392,21 +401,15 @@ func TestAClaimByNoAgentSessionIsUnknownWhateverDispatchSays(t *testing.T) {
 // ABC-12." Envoy stores the question for an unresponsive session. A session
 // Envoy alone judged gone is still not asked.
 func TestASessionDispatchReadsRunningIsAsked(t *testing.T) {
-	for _, c := range []struct{ state, said string }{
-		{"live", "I asked the agent on ABC-12."},
-		{"unresponsive", "ABC-12's agent isn't answering now; I left the question for it."},
-	} {
+	for _, state := range []string{"live", "unresponsive"} {
 		r := newRig(t)
 		heldIssue(r, "session", false)
-		r.records.issues["ABC-12"].HolderState = c.state
+		r.records.issues["ABC-12"].HolderState = state
 		delete(r.agents.states, "agent-7")
-		r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("ABC-12: PR 80 is in review."))}}
-		spoken := answerTurn(t, r, "ask the agent on ABC-12 whether the tap is merged")
+		r.model.turns = askHolder("ABC-12: PR 80 is in review.")
+		answerTurn(t, r, "ask the agent on ABC-12 whether the tap is merged")
 		if len(r.agents.sent) != 1 || r.agents.sent[0].Target != "agent-7" {
-			t.Errorf("Dispatch read it %s: sent %+v, want the question to agent-7", c.state, r.agents.sent)
-		}
-		if !slices.ContainsFunc(spoken, func(s said) bool { return strings.HasPrefix(s.text, c.said) }) {
-			t.Errorf("Dispatch read it %s: spoken = %+v, want %q", c.state, spoken, c.said)
+			t.Errorf("Dispatch read it %s: sent %+v, want the question to agent-7", state, r.agents.sent)
 		}
 	}
 
@@ -440,7 +443,7 @@ func TestTheAssigneeIsNotTheHolder(t *testing.T) {
 			t.Errorf("%s(%s) = %v, want the person it is assigned to as assigned_to, and no assignee", c.tool, c.key, got)
 		}
 	}
-	if !strings.Contains(systemPrompt, "Who holds an issue comes only from issue_holder") {
+	if !strings.Contains(systemPrompt, "Find who works on an issue with issue_holder") {
 		t.Error("the system prompt does not say that the holder comes only from issue_holder")
 	}
 }

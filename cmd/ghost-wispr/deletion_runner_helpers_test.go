@@ -104,7 +104,7 @@ func retryRunner(store *storage.SQLiteStore, audioDir func() string, ensure func
 // restore then checks no recording against a cut hash.
 type noCutsGuard struct{}
 
-func (noCutsGuard) LatestRecordingSHA256(string, string) (string, bool, error) { return "", false, nil }
+func (noCutsGuard) LatestRecordingSHA256(string) (string, bool, error) { return "", false, nil }
 
 func (noCutsGuard) RefinementRecordingSources(string) ([]storage.RefinementRecordingSource, error) {
 	return nil, nil

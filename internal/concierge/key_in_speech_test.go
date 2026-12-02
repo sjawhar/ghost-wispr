@@ -35,46 +35,38 @@ func speechView() projectsView {
 // ("INFRA-7"), or said as a bare issue reference: the turn is the key alone,
 // or the key is the question's whole object ("what about infra 7"). Inside
 // other speech ("I bet 5", "the infra 3 times", "ops 1 and 2") it is speech:
-// no key, and its words are searched. Each turn is read as said, and as the
-// Supervisor hands it over (transcript.WriteKeys). The key rows and the
-// controls pass at 0081b237; each speech row fails there.
+// no key. Each turn is read as said, and as the Supervisor hands it over
+// (transcript.WriteKeys). The key rows and the controls pass at 0081b237;
+// each speech row fails there.
 func TestAOneDigitKeyInSpeechIsSpeech(t *testing.T) {
-	r := newRig(t)
 	view := speechView()
 	for _, tc := range []struct {
 		turn string
-		// keys are the keys read, "" for none; word, for a turn of speech,
-		// is a word its search must keep.
-		keys, word string
+		keys []string
 	}{
-		{turn: "Who is working on INFRA-7?", keys: "INFRA-7"},
-		{turn: "what about infra 7", keys: "INFRA-7"},
-		{turn: "status of infra 7", keys: "INFRA-7"},
-		{turn: "who's on infra 7", keys: "INFRA-7"},
-		{turn: "infra 7", keys: "INFRA-7"},
-		{turn: "What is happening with INFRA 7", keys: "INFRA-7"},
-		{turn: "what about INFRA seven?", keys: "INFRA-7"},
-		{turn: "Who is working on INFRA? 7.", keys: "INFRA-7"},
-		{turn: "what about bet 5", keys: "BET-5"},
-		{turn: "ask the agent on infra 7 is it merged", keys: "INFRA-7"},
-		{turn: "I bet 5", word: "bet"},
-		{turn: "I'd bet 2 of them", word: "bet"},
-		{turn: "the infra 3 times", word: "infra"},
-		{turn: "ops 1 and 2", word: "ops"},
-		{turn: "I bet five dollars", word: "bet"},
+		{"Who is working on INFRA-7?", []string{"INFRA-7"}},
+		{"what about infra 7", []string{"INFRA-7"}},
+		{"status of infra 7", []string{"INFRA-7"}},
+		{"who's on infra 7", []string{"INFRA-7"}},
+		{"infra 7", []string{"INFRA-7"}},
+		{"What is happening with INFRA 7", []string{"INFRA-7"}},
+		{"what about INFRA seven?", []string{"INFRA-7"}},
+		{"Who is working on INFRA? 7.", []string{"INFRA-7"}},
+		{"what about bet 5", []string{"BET-5"}},
+		{"ask the agent on infra 7 is it merged", []string{"INFRA-7"}},
+		{"I bet 5", nil},
+		{"I'd bet 2 of them", nil},
+		{"the infra 3 times", nil},
+		{"ops 1 and 2", nil},
+		{"I bet five dollars", nil},
 		// Controls: no project, or a number that is no key's.
-		{turn: "what changed in the last 7 days"},
-		{turn: "room 2", word: "room"},
-		{turn: "does it build on infra 6.8", word: "infra"},
+		{"what changed in the last 7 days", nil},
+		{"room 2", nil},
+		{"does it build on infra 6.8", nil},
 	} {
 		for _, said := range []string{tc.turn, transcript.WriteKeys(tc.turn, speechProjects)} {
-			target := r.concierge.readTarget(view, said)
-			if got := keysOf(target); got != tc.keys {
-				t.Errorf("readTarget(%q) names %q, want %q", said, got, tc.keys)
-			}
-			question, terms := searchOf(target)
-			if tc.word != "" && (!slices.Contains(strings.Fields(question), tc.word) || !slices.Contains(strings.Fields(terms), tc.word)) {
-				t.Errorf("readTarget(%q) = %q, want a search whose question and keywords keep %q", said, target, tc.word)
+			if got := view.namedKeys(said, true); !slices.Equal(got, tc.keys) {
+				t.Errorf("namedKeys(%q) = %q, want %q", said, got, tc.keys)
 			}
 		}
 	}
@@ -87,26 +79,21 @@ func TestAOneDigitKeyInSpeechIsSpeech(t *testing.T) {
 // "ops 1" inside other words (OPS-1). Each turn comes as the Supervisor
 // hands it over: word by word to the read-ahead (Heard), then whole to
 // Answer, each time through transcript.WriteKeys. It fails unless the answer
-// to each turn reads none of them, names none, says none and sends nothing,
-// and its words are searched. The read-ahead reads no key of one digit
+// to each turn reads none of them, names none, says none, gives the model no
+// record of one, and sends nothing. The read-ahead reads no key of one digit
 // (Main's rule after Sol's round 5), so none of these turns reads anything
 // ahead: not "ops 1" while it is the whole turn either. A control turn that
-// names BET-5 as the question's object reads it and asks its holder, so the
-// probe can see a read and a send.
+// names BET-5 as the question's object reads it, so the probe can see a
+// read.
 func TestSpeechReadsNoIssueAndAsksNoOne(t *testing.T) {
-	speech := map[string]struct{ word, ahead string }{
-		"I bet 5":           {word: "bet"},
-		"I'd bet 2 of them": {word: "bet"},
-		"the infra 3 times": {word: "infra"},
-		"ops 1 and 2":       {word: "ops"},
-	}
 	keys := []string{"BET-5", "BET-2", "INFRA-3", "OPS-1"}
-	for turn, tc := range speech {
+	for _, turn := range []string{"I bet 5", "I'd bet 2 of them", "the infra 3 times", "ops 1 and 2"} {
 		r := speechRig(t)
+		r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("Nothing is known."))}}
 		heardTurn(r, turn)
 		ahead := r.records.calls()
-		if tc.ahead == "" && len(ahead) != 0 || tc.ahead != "" && !slices.Contains(ahead, tc.ahead) {
-			t.Errorf("%q read %q ahead, want %q", turn, ahead, tc.ahead)
+		if len(ahead) != 0 {
+			t.Errorf("%q read %q ahead, want nothing", turn, ahead)
 		}
 		var spoken []said
 		err := r.concierge.Answer(context.Background(), &r.exchange, transcript.WriteKeys(turn, speechProjects), recorder(&spoken))
@@ -119,15 +106,12 @@ func TestSpeechReadsNoIssueAndAsksNoOne(t *testing.T) {
 			}
 		}
 		for _, request := range r.model.requests {
-			if record := promptOf(request); slices.ContainsFunc(keys, func(key string) bool { return strings.Contains(record, key) }) {
+			if record := contentsText(request); slices.ContainsFunc(keys, func(key string) bool { return strings.Contains(record, key) }) {
 				t.Errorf("%q: the model's record names a key:\n%s", turn, record)
 			}
 		}
 		if sent := r.agents.asked(); sent != 0 {
 			t.Errorf("%q sent %d questions, want none", turn, sent)
-		}
-		if searches := r.records.searches(); !slices.ContainsFunc(searches, func(q string) bool { return slices.Contains(strings.Fields(q), tc.word) }) {
-			t.Errorf("%q searched %q, want a search that keeps %q", turn, searches, tc.word)
 		}
 	}
 	r := speechRig(t)
@@ -136,8 +120,8 @@ func TestSpeechReadsNoIssueAndAsksNoOne(t *testing.T) {
 	if err := sayTurn(r, "what about bet 5", recorder(&spoken)); err != nil {
 		t.Fatalf("control: Answer = %v, spoken %+v", err, spoken)
 	}
-	if calls := r.records.calls(); !slices.Contains(calls, "BET-5") || r.agents.asked() != 1 {
-		t.Fatalf("control: %q read %q and sent %d questions; want BET-5 read and its holder asked", "what about bet 5", calls, r.agents.asked())
+	if calls := r.records.calls(); !slices.Contains(calls, "BET-5") || r.exchange.IssueKey != "BET-5" {
+		t.Fatalf("control: %q read %q and named %q; want BET-5 read and named", "what about bet 5", calls, r.exchange.IssueKey)
 	}
 }
 
@@ -160,21 +144,18 @@ func sayTurn(r *rig, turn string, say voice.SayFunc) error {
 	return r.concierge.Answer(context.Background(), &r.exchange, transcript.WriteKeys(turn, speechProjects), say)
 }
 
-// TestAOneDigitKeyAfterOlderWordsIsReadByTheAnswer: "what about infra"
-// settles into a search of "infra"; "7" makes it "what about infra 7", whose
-// key of one digit the read-ahead does not read. The answer reads INFRA-7
-// from the turn's final words and names it; the read-ahead's search of the
-// older words, which may reach Dispatch as main's search of the turn does,
-// is not the answer. It fails if INFRA-7 is read before the answer, or if the
-// answer names any other issue than INFRA-7.
+// TestAOneDigitKeyAfterOlderWordsIsReadByTheAnswer: "what about infra 7",
+// whose key of one digit the read-ahead does not read, comes after "what
+// about infra". The answer reads INFRA-7 from the turn's final words and
+// names it. It fails if INFRA-7 is read before the answer, or if the answer
+// names any other issue than INFRA-7.
 func TestAOneDigitKeyAfterOlderWordsIsReadByTheAnswer(t *testing.T) {
 	r := speechRig(t)
-	r.concierge.searchSettle = 50 * time.Millisecond
 	r.records.issues["INFRA-7"] = &dispatch.Issue{Key: "INFRA-7", Title: "Realtime voice", Status: "todo", UpdatedAt: testNow.Add(-time.Hour)}
 	r.concierge.Heard(context.Background(), &r.exchange, "what about infra")
 	time.Sleep(20 * time.Millisecond)
 	r.concierge.Heard(context.Background(), &r.exchange, "what about infra 7")
-	time.Sleep(4 * r.concierge.searchSettle)
+	time.Sleep(200 * time.Millisecond)
 	if calls := r.records.calls(); slices.Contains(calls, "INFRA-7") {
 		t.Fatalf("the read-ahead read %q, want no read of INFRA-7 before the answer", calls)
 	}

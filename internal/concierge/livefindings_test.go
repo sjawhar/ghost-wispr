@@ -5,11 +5,9 @@ import (
 	"errors"
 	"slices"
 	"testing"
-	"time"
 
 	"google.golang.org/genai"
 
-	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
@@ -23,8 +21,8 @@ func TestAKeyWithADecimalPointIsOneKey(t *testing.T) {
 		"is INFRA 4.592 done":                {"INFRA-4592"},
 		"version 2.5 of infra 12 shipped":    {"INFRA-12"},
 	} {
-		if got := issueKeysIn(words); !slices.Equal(got, want) {
-			t.Errorf("issueKeysIn(%q) = %q, want %q", words, got, want)
+		if got := (projectsView{}).issueKeys(words); !slices.Equal(got, want) {
+			t.Errorf("issueKeys(%q) = %q, want %q", words, got, want)
 		}
 	}
 }
@@ -51,33 +49,17 @@ func TestAHolderThatIsNoEnvoySessionIsNoOutage(t *testing.T) {
 		if holder["holder"] != "unknown" || holder["note"] != nil {
 			t.Errorf("%s: issue_holder = %v, want an unknown holder with no out-of-reach note", c.name, holder)
 		}
-		r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("ABC-12 is in progress."))}}
+		r.model.turns = [][]*genai.GenerateContentResponse{
+			{chunk(call("c1", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+			{chunk(text("ABC-12 is in progress."))},
+		}
 		var spoken []said
 		err := r.concierge.Answer(context.Background(), &r.exchange, "what is happening with ABC-12", recorder(&spoken))
 		if errors.Is(err, voice.ErrUnreachable) {
 			t.Errorf("%s: Answer = %v, want no error sound", c.name, err)
 		}
 		if !slices.Equal(spoken, []said{{"ABC-12 is in progress.", voice.Fact}}) {
-			t.Errorf("%s: spoken = %+v, want the facts and no holder line", c.name, spoken)
-		}
-	}
-}
-
-// TestTheKnownStatusSaysItsAge (PR #89's review, round 5; R6): the status
-// said when no fact came says the age of the record's newest event, as each
-// fact does.
-func TestTheKnownStatusSaysItsAge(t *testing.T) {
-	for _, c := range []struct {
-		newest time.Time
-		want   string
-	}{
-		{testNow.Add(-5 * time.Minute), "ABC-12 is in review, updated 5 minutes ago."},
-		{testNow.Add(-3 * time.Hour), "ABC-12 was in review as of 3 hours ago."},
-		{time.Time{}, "ABC-12 is in review."},
-	} {
-		r := reading{key: "ABC-12", status: "in_review", newest: c.newest}
-		if got := r.known(testNow); got != c.want {
-			t.Errorf("known = %q, want %q", got, c.want)
+			t.Errorf("%s: spoken = %+v, want the model's fact alone", c.name, spoken)
 		}
 	}
 }
@@ -93,28 +75,5 @@ func TestARefusalOfTheUnitIsAnOutage(t *testing.T) {
 		if holder := r.run(t, "issue_holder", map[string]string{"key": "ABC-12"}); holder["note"] != cannotReachEnvoy {
 			t.Errorf("%d: issue_holder = %v, want the out-of-reach note", status, holder)
 		}
-	}
-}
-
-// TestNoWordsFromTheModelSaysWhatIsKnown (R6; live at 30ce413): when the
-// model says nothing and nothing was said, the voice says what the record
-// holds, the issue's status, or that no issue was found, rather than sorry.
-// A turn that read nothing keeps the apology.
-func TestNoWordsFromTheModelSaysWhatIsKnown(t *testing.T) {
-	r := newRig(t)
-	heldIssue(r, "none", false)
-	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(thought("Nothing to say.")), {Candidates: nil}}, {chunk(thought("Still nothing."))}}
-	var spoken []said
-	err := r.concierge.Answer(context.Background(), &r.exchange, "what is happening with ABC-12", recorder(&spoken))
-	if err != nil || len(spoken) == 0 || spoken[0] != (said{"ABC-12 is in progress, updated 5 minutes ago.", voice.Fact}) {
-		t.Fatalf("Answer = %v, spoken %+v; want the status and its age, no error", err, spoken)
-	}
-
-	r = newRig(t)
-	r.records.hits = []dispatch.SearchHit{}
-	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(thought("Nothing to say.")), {Candidates: nil}}}
-	spoken = nil
-	if err := r.concierge.Answer(context.Background(), &r.exchange, "x", recorder(&spoken)); err == nil || len(spoken) != 1 || spoken[0].text != sorry {
-		t.Fatalf("a turn that read nothing: Answer = %v, spoken %+v; want the apology", err, spoken)
 	}
 }

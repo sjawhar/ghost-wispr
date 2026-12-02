@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -122,17 +121,13 @@ func TestTheEnvoySessionCarriesJoinsToTheRoster(t *testing.T) {
 	if len(roster.Joined()) != 1 {
 		t.Fatal("a reply that is no join changed the roster")
 	}
-	raw, err := c.Tools(&voice.Exchange{SessionID: "meeting", WakeAt: time.Now()}).Run(t.Context(), voice.ToolCall{Name: "list_joined_agents"})
-	if err != nil {
-		t.Fatal(err)
+	// The Concierge's joined agents are the roster's: list_joined_agents and
+	// issue_holder read them (joinedAgentsOf, which startConcierge wires).
+	if agents := joinedAgentsOf(roster)(); len(agents) != 1 || agents[0].SessionID != "agent-1" {
+		t.Fatalf("the Concierge's joined agents = %+v, want agent-1", agents)
 	}
-	var listed struct {
-		Agents []struct {
-			Session string `json:"session"`
-		} `json:"agents"`
-	}
-	if err := json.Unmarshal(raw, &listed); err != nil || len(listed.Agents) != 1 || listed.Agents[0].Session != "agent-1" {
-		t.Fatalf("list_joined_agents = %s, want agent-1", raw)
+	if c == nil {
+		t.Fatal("startConcierge built no Concierge")
 	}
 	stop(context.Background())
 	if got := roster.Joined(); len(got) != 0 {

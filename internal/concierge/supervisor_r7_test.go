@@ -35,8 +35,11 @@ const (
 )
 
 const (
-	// r7Question calls Wispr and says "ask", so the Concierge asks the holder.
+	// r7Question calls Wispr and says "ask"; the Concierge's model finds
+	// the holder and asks it (the rig's scripted model).
 	r7Question = "Wispr, ask the agent on ABC-12 whether the tap is merged"
+	// r7Fact is what the model says to the question once it asked.
+	r7Fact = "ABC-12: PR 80 is in review."
 	// r7Answer is the holder's written answer. The model gives it back
 	// unchanged for the ear, and the voice speaks it with the question's key
 	// in front: r7Spoken.
@@ -189,6 +192,28 @@ func TestAnswerWhileGateClosedStaysSilent(t *testing.T) {
 	})
 }
 
+// TestAFloorNeverMindKeepsWhenItDroppedTheAnswer (R7): a real Supervisor
+// over a real Concierge. "Wispr, never mind" with no working question drops
+// the held answer, and the ledger keeps when (dropped_at), as drop_held's
+// does: else the model's next state lists the answer again as one nobody
+// heard, and the session's page shows no drop (Sol's first review of #225,
+// finding 8). The control: the answer is held and unspoken before it.
+func TestAFloorNeverMindKeepsWhenItDroppedTheAnswer(t *testing.T) {
+	r := newR7Rig(t)
+	r.askHolder()
+	r.waitExchangeEnded()
+	r.hear(r7RoomWords) // a room word since the question: the answer waits for an invitation
+	r.reply()
+	if task, err := r.store.VoiceTask("evt-1"); err != nil || task.AnswerWritten == "" || task.SpokenAt != nil || task.DroppedAt != nil {
+		t.Fatalf("control: task = %+v, %v; want evt-1 answered, unspoken and not dropped", task, err)
+	}
+	r.hear("Wispr, never mind")
+	r7Until(t, "the ledger keeps when the never mind dropped evt-1", func() bool {
+		task, err := r.store.VoiceTask("evt-1")
+		return err == nil && task.DroppedAt != nil && task.SpokenAt == nil
+	})
+}
+
 // r7Rig is a real Supervisor over a real Concierge: the Concierge on the fake
 // model, Dispatch and Envoy hub and a real store, with ABC-12 held by the
 // live agent session agent-7; the Supervisor on a fake voice and speaker.
@@ -247,10 +272,9 @@ func newR7RigFollowingUp(t *testing.T, followUpWait time.Duration) *r7Rig {
 		docs:     map[string]string{},
 		projects: []string{"ABC"},
 	}
-	model := &scriptedModel{turns: [][]*genai.GenerateContentResponse{
-		{chunk(text("ABC-12: PR 80 is in review."))},
-		{chunk(text(r7Answer))},
-	}}
+	// The model finds the holder, asks it and says what the record holds;
+	// then it rewrites the holder's answer for the ear, unchanged.
+	model := &scriptedModel{turns: append(askHolder(r7Fact), []*genai.GenerateContentResponse{chunk(text(r7Answer))})}
 	r := &r7Rig{
 		t:       t,
 		agents:  &fakeAgents{id: "unit-session", states: map[string]envoy.SessionInfo{"agent-7": {SessionID: "agent-7", State: envoy.StateLive}}},
@@ -426,16 +450,15 @@ func (r *r7Rig) openGate() time.Time {
 	return at
 }
 
-// askHolder asks r7Question, and waits until the Concierge asked the holder
-// and said so. Its wake sound is seen on the chime input, and not taken for
-// the answer sound: the control that the speaker tells the sounds apart.
+// askHolder asks r7Question, and waits until the Concierge's model asked the
+// holder and the voice said its fact. Its wake sound is seen on the chime
+// input, and not taken for the answer sound: the control that the speaker
+// tells the sounds apart.
 func (r *r7Rig) askHolder() {
 	r.t.Helper()
 	r.hear(r7Question)
-	r7Until(r.t, "the Concierge said that it asked the holder", func() bool {
-		return slices.ContainsFunc(r.voice.said(), func(s r7Said) bool {
-			return s.mode == voice.Ack && strings.HasPrefix(s.text, "I asked the agent on ABC-12.")
-		})
+	r7Until(r.t, "the Concierge asked the holder and said its fact", func() bool {
+		return slices.ContainsFunc(r.voice.said(), func(s r7Said) bool { return s.text == r7Fact })
 	})
 	r.agents.mu.Lock()
 	sent := slices.Clone(r.agents.sent)

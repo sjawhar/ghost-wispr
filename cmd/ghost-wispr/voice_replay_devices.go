@@ -122,7 +122,8 @@ func (s modedSession) Say(ctx context.Context, text string, mode voice.SayMode) 
 
 // taggingSpeaker is the replay's speaker: the real speaker output, whose
 // voice input's playbacks it wraps to learn which text each frame voice A
-// writes carries (its tag), and how much of each the device has taken
+// writes carries (its tag), or which speech of voice B or C (taggedOutput
+// tags those), and how much of each the device has taken
 // (audio.Playback.Played). poll turns that into when each text's first frame
 // played and whether its last did (replayLog.spoken); the device plays each
 // frame as silence. Every other method is the output's own.
@@ -242,6 +243,11 @@ func (p *taggedPlayback) Write(ctx context.Context, frame []byte, format audio.A
 	last.to, last.through = p.samples, false
 	return nil
 }
+
+// Played is how much of the playback the device took, as the output's own
+// playback reports it: the Supervisor reads it for the first fact's first
+// frame, as on the unit.
+func (p *taggedPlayback) Played() time.Duration { return p.played.Played() }
 
 // poll notes, as of now, which texts' first frames the device has taken, and
 // which it has taken through.
@@ -405,7 +411,8 @@ func errText(err error) string {
 }
 
 // timingCapture is the replay's log: it keeps the voice's timing lines
-// (voiceTiming), and passes the warnings on to next.
+// (voiceTiming) and each held answer the Concierge's model spoke
+// (concierge.SpokeHeldMessage), and passes the warnings on to next.
 type timingCapture struct {
 	next slog.Handler
 	log  *replayLog
@@ -431,6 +438,19 @@ func (h timingCapture) Handle(ctx context.Context, record slog.Record) error {
 			return true
 		})
 		h.log.timed(&event)
+	}
+	if record.Message == concierge.SpokeHeldMessage {
+		speak := heldSpeak{At: record.Time}
+		record.Attrs(func(a slog.Attr) bool {
+			switch a.Key {
+			case "task":
+				speak.Task = a.Value.String()
+			case "text":
+				speak.Text = a.Value.String()
+			}
+			return true
+		})
+		h.log.spokeHeld(&speak)
 	}
 	if record.Level >= slog.LevelWarn && h.next.Enabled(ctx, record.Level) {
 		return h.next.Handle(ctx, record)

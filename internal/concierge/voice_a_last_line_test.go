@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/genai"
+
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -89,37 +91,39 @@ func (s *markerStream) played(marker int16) int {
 }
 
 // TestTheLastLineOfAnAnswerPlaysToItsEndOnVoiceA (INFRA-4623, the office Pi
-// on 2026-11-24 at 03:29–03:31Z): asked about a search with no one clear
-// match, the real Concierge offers its top two issues ("Did you mean …?")
-// through the real Supervisor and the real voice A, whose Say returns once a
-// text's first frame is queued and whose text plays on under the context Say
-// was given. It fails if any sample of the routing line or of the question
-// does not reach the speaker, or if the exchange ends before the person can
-// pick an issue with no wake phrase. On the Pi the room heard "Reading the
-// record." and then nothing: Answer's return cancelled the context the
-// question was still playing under, and the exchange ended. Each exchange has
-// a Concierge, a Supervisor and a speaker of its own, so the two run in
-// parallel.
+// on 2026-11-24 at 03:29–03:31Z): the real Concierge's model asks the room
+// a question back through the real Supervisor and the real voice A, whose
+// Say returns once a text's first frame is queued and whose text plays on
+// under the context Say was given. It fails if any sample of voice A's
+// acknowledgement or of the question does not reach the speaker, or if the
+// exchange ends before the person can answer with no wake phrase. On the Pi
+// the room heard "Reading the record." and then nothing: Answer's return
+// cancelled the context the question was still playing under, and the
+// exchange ended. Each exchange has a Concierge, a Supervisor and a speaker
+// of its own, so the two run in parallel.
 func TestTheLastLineOfAnAnswerPlaysToItsEndOnVoiceA(t *testing.T) {
 	const (
-		routingMarker  int16 = 0x1111
+		ackMarker      int16 = 0x1111
 		questionMarker int16 = 0x2222
-		routingLength        = 600 * time.Millisecond
+		ackLength            = 600 * time.Millisecond
 		questionLength       = 1200 * time.Millisecond
+		question             = "Do you mean the parser eval contracts or the first answers?"
 	)
 	for _, tc := range []struct {
 		name string
-		// searchBound bounds the full search, which never answers; past
-		// fullWait the keyword result is taken at the mark.
-		searchBound time.Duration
-		routing     bool
+		// modelWait is how long the model takes to answer; past ackAfter,
+		// voice A acknowledges first.
+		modelWait time.Duration
+		ack       bool
 	}{
-		// Exchange 1: the full search had not answered by its mark, after
-		// the routing line.
-		{name: "after the routing line", searchBound: 5 * time.Second, routing: true},
-		// Exchange 2: the full search failed at its bound before the
-		// routing mark, so the question is all the voice says.
-		{name: "alone", searchBound: 300 * time.Millisecond},
+		// Exchange 1: the model had not answered by voice A's mark, after
+		// the acknowledgement.
+		{name: "after the acknowledgement", modelWait: 1300 * time.Millisecond, ack: true},
+		// Exchange 2: the model answered before the mark, so the question
+		// is all the voice says. It answers after the wake sound (240 ms)
+		// has played: a question mixed with it has none of its samples
+		// as the engine wrote them, which the count cannot tell from a cut.
+		{name: "alone", modelWait: 300 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -139,16 +143,15 @@ func TestTheLastLineOfAnAnswerPlaysToItsEndOnVoiceA(t *testing.T) {
 			}
 			records := &fakeRecords{
 				issues: map[string]*dispatch.Issue{}, events: map[string][]dispatch.Event{}, docs: map[string]string{},
-				projects:    []string{"ABC"},
-				searchDelay: time.Minute,
-				kwHits: []dispatch.SearchHit{
-					{Kind: "issue", IssueKey: "ABC-41", Title: "parser eval contracts", Status: "done", Score: 0.0104},
-					{Kind: "issue", IssueKey: "ABC-42", Title: "parser evals first answers", Status: "in_progress", Score: 0.0102},
-				},
+				projects: []string{"ABC"},
+			}
+			model := &scriptedModel{
+				turns:  [][]*genai.GenerateContentResponse{{chunk(text(question))}},
+				onCall: func(int) { time.Sleep(tc.modelWait) },
 			}
 			c, err := New(&Config{
 				Model:     "test-model",
-				Generator: &scriptedModel{},
+				Generator: model,
 				Records:   records,
 				Store:     store,
 				PublicURL: "https://unit.example",
@@ -159,7 +162,6 @@ func TestTheLastLineOfAnAnswerPlaysToItsEndOnVoiceA(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(c.Stop)
-			c.routingAfter, c.fullWait, c.searchBound, c.searchSettle = time.Second, 1300*time.Millisecond, tc.searchBound, 50*time.Millisecond
 			eventually(t, "the project list was read", func() bool {
 				c.mu.Lock()
 				defer c.mu.Unlock()
@@ -168,14 +170,14 @@ func TestTheLastLineOfAnAnswerPlaysToItsEndOnVoiceA(t *testing.T) {
 			engine := markedEngine{
 				latency: 150 * time.Millisecond,
 				length: func(text string) time.Duration {
-					if text == "Reading the record." {
-						return routingLength
+					if text == ackLine {
+						return ackLength
 					}
 					return questionLength
 				},
 				marker: func(text string) int16 {
-					if text == "Reading the record." {
-						return routingMarker
+					if text == ackLine {
+						return ackMarker
 					}
 					return questionMarker
 				},
@@ -213,9 +215,9 @@ func TestTheLastLineOfAnAnswerPlaysToItsEndOnVoiceA(t *testing.T) {
 			}
 			s.OnTranscript(&tr)
 
-			wantRouting, wantQuestion := 0, int(questionLength/time.Millisecond)*24
-			if tc.routing {
-				wantRouting = int(routingLength/time.Millisecond) * 24
+			wantAck, wantQuestion := 0, int(questionLength/time.Millisecond)*24
+			if tc.ack {
+				wantAck = int(ackLength/time.Millisecond) * 24
 			}
 			firstEnd := func() string {
 				endedMu.Lock()
@@ -230,14 +232,14 @@ func TestTheLastLineOfAnAnswerPlaysToItsEndOnVoiceA(t *testing.T) {
 				time.Sleep(20 * time.Millisecond)
 			}
 			time.Sleep(300 * time.Millisecond) // what the speaker still held when the exchange ended
-			if got := stream.played(routingMarker); got != wantRouting {
-				t.Errorf("the routing line played %d of its samples, want %d", got, wantRouting)
+			if got := stream.played(ackMarker); got != wantAck {
+				t.Errorf("the acknowledgement played %d of its samples, want %d", got, wantAck)
 			}
 			if got := stream.played(questionMarker); got != wantQuestion {
-				t.Errorf("the question which issue played %d of its %d samples: the room heard it cut", got, wantQuestion)
+				t.Errorf("the question back played %d of its %d samples: the room heard it cut", got, wantQuestion)
 			}
 			if got := firstEnd(); got != "(no follow-up)" {
-				t.Errorf("the exchange ended %q, want (no follow-up): the person's pick must be heard with no wake phrase", got)
+				t.Errorf("the exchange ended %q, want (no follow-up): the person's answer must be heard with no wake phrase", got)
 			}
 		})
 	}

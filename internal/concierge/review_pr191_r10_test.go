@@ -145,66 +145,8 @@ func TestAQuotedWordIsNoTakeBack(t *testing.T) {
 			if out.Say == "" {
 				t.Fatal("the question was not answered")
 			}
-			if !strings.Contains(prompt, "said after the wake word: "+tc.want+"\n") {
+			if got := modelQuestion(r); got != tc.want {
 				t.Errorf("the model was given:\n%s\nwant the question %q", prompt, tc.want)
-			}
-			for _, m := range messages {
-				if !strings.Contains(strings.ToLower(m.Message), strings.ToLower(tc.want)) {
-					t.Errorf("the holder was sent %q; want %q", m.Message, tc.want)
-				}
-			}
-		})
-	}
-}
-
-// TestATurnTakenBackWholeDropsItsWaitingSearch (Sol's tenth review of #191,
-// P2 4): the read-ahead of "what is happening with the realtime voice
-// budget?" waits for its words to settle before it searches. "never mind",
-// a final of the same turn, takes it back whole. At a4f63fc the read-ahead
-// then read nothing new and left the waiting read alone: Dispatch got the
-// cancelled question's search. Control: with no take-back the read searches
-// once.
-func TestATurnTakenBackWholeDropsItsWaitingSearch(t *testing.T) {
-	for _, takenBack := range []bool{true, false} {
-		name := "control: no take-back"
-		if takenBack {
-			name = "never mind"
-		}
-		t.Run(name, func(t *testing.T) {
-			r := newCutRigOpening(t, []string{"Wispr."}, false, answers(2)...)
-			r.concierge.mu.Lock()
-			r.concierge.searchSettle = 300 * time.Millisecond
-			r.concierge.mu.Unlock()
-			r.hearNow("what is happening with the realtime voice budget?", false)
-			r.seen.mu.Lock()
-			x := r.seen.heard[len(r.seen.heard)-1]
-			r.seen.mu.Unlock()
-			r.concierge.mu.Lock()
-			var pending *read
-			if p := r.concierge.prefetchLocked(&x); p != nil {
-				pending = p.reads[p.current]
-			}
-			r.concierge.mu.Unlock()
-			if pending == nil {
-				t.Fatal("control: no read ahead waits")
-			}
-			if searches := r.records.searches(); len(searches) != 0 {
-				t.Fatalf("control: searched %q before the take-back", searches)
-			}
-			if takenBack {
-				r.hearNow("never mind", true)
-			}
-			select {
-			case <-pending.done: // a cancelled read closes done too
-			case <-time.After(r7Deadline):
-				t.Fatal("the waiting read neither searched nor was cancelled")
-			}
-			searches := r.records.searches()
-			switch {
-			case takenBack && len(searches) != 0:
-				t.Errorf("the question taken back was searched: %q", searches)
-			case !takenBack && len(searches) != 1:
-				t.Errorf("control: searched %q, want the question once", searches)
 			}
 		})
 	}

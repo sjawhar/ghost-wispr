@@ -203,6 +203,7 @@ var kindNames = map[voice.EventKind]string{
 	voice.EventErr:           "Err",
 	voice.EventAgentText:     "AgentText",
 	voice.EventTextAudio:     "TextAudio",
+	voice.EventTextWritten:   "TextWritten",
 }
 
 func nextEvent(t *testing.T, events <-chan voice.Event) voice.Event {
@@ -288,7 +289,9 @@ func TestSayWritesWholeFramesOfAtMost20msInOrder(t *testing.T) {
 }
 
 // TestSayReportsAgentTextThenSpeechStartedThenSpeechEnded fails if a Say's
-// events come in another order, or the text is not the words spoken.
+// events come in another order, the text is not the words spoken, or the
+// text's last frame (TextWritten) is not reported where its audio ends in
+// the playback its first frame went to.
 func TestSayReportsAgentTextThenSpeechStartedThenSpeechEnded(t *testing.T) {
 	out := newFakeOutput()
 	s := openSession(t, speaks(map[string][]byte{"Hello there.": ramp(0, 2000)}), out)
@@ -296,9 +299,13 @@ func TestSayReportsAgentTextThenSpeechStartedThenSpeechEnded(t *testing.T) {
 	if err := s.Say(context.Background(), "Hello there.", voice.Ack); err != nil {
 		t.Fatalf("Say: %v", err)
 	}
-	got := expectEvents(t, s.Events(), voice.EventAgentText, voice.EventSpeechStarted, voice.EventTextAudio, voice.EventSpeechEnded)
+	got := expectEvents(t, s.Events(), voice.EventAgentText, voice.EventSpeechStarted, voice.EventTextAudio, voice.EventTextWritten, voice.EventSpeechEnded)
 	if got[0].Text != "Hello there." {
 		t.Fatalf("AgentText = %q, want the words spoken", got[0].Text)
+	}
+	// 2,000 bytes at 24 kHz mono are 1,000 samples: 41.67 ms.
+	if w := got[3]; w.Text != "Hello there." || w.Playback != got[2].Playback || w.Offset != 1000*time.Second/24000 {
+		t.Fatalf("TextWritten = %+v, want the text's end, 41.67 ms into the playback of its first frame", w)
 	}
 }
 
@@ -319,7 +326,7 @@ func TestSayReturnsOnceItsFirstFrameIsQueued(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Say still running 2 s after its first frame was queued: it waits for playback")
 	}
-	expectEvents(t, s.Events(), voice.EventAgentText, voice.EventSpeechStarted, voice.EventTextAudio)
+	expectEvents(t, s.Events(), voice.EventAgentText, voice.EventSpeechStarted, voice.EventTextAudio, voice.EventTextWritten)
 	expectNoEvent(t, s.Events(), 50*time.Millisecond)
 	close(out.drainGate)
 	expectEvents(t, s.Events(), voice.EventSpeechEnded)
@@ -420,8 +427,12 @@ func TestSaysQueuedBehindASpeechPlayInOrderInOnePlayback(t *testing.T) {
 		t.Fatalf("played %d bytes, want the three texts' %d in order", len(got), len(want))
 	}
 	// The synthesis stage reports each text as it starts on it, the playback
-	// stage each text's first frame: their order is each stage's.
+	// stage each text's first frame: their order is each stage's. Each first
+	// frame names its playback and how much of it was queued before it, so
+	// the Supervisor can tell when it played (Sol's second review of #225,
+	// finding 1).
 	var texts, plays []string
+	var offsets []time.Duration
 	starts, ends := 0, 0
 	for ends == 0 {
 		e := nextEvent(t, s.Events())
@@ -430,6 +441,10 @@ func TestSaysQueuedBehindASpeechPlayInOrderInOnePlayback(t *testing.T) {
 			texts = append(texts, e.Text)
 		case voice.EventTextAudio:
 			plays = append(plays, e.Text)
+			offsets = append(offsets, e.Offset)
+			if e.Playback != voice.Playback(pbs[0]) {
+				t.Errorf("the first frame of %q names playback %v, want the one it went to", e.Text, e.Playback)
+			}
 		case voice.EventSpeechStarted:
 			starts++
 		case voice.EventSpeechEnded:
@@ -438,6 +453,10 @@ func TestSaysQueuedBehindASpeechPlayInOrderInOnePlayback(t *testing.T) {
 	}
 	if order := []string{"first", "second", "third"}; !slices.Equal(texts, order) || !slices.Equal(plays, order) || starts != 1 {
 		t.Fatalf("AgentText %q, TextAudio %q and %d SpeechStarted, want each text in order in one speech", texts, plays, starts)
+	}
+	// 1,000 bytes at 24 kHz mono are 20.8 ms: a 20 ms frame and a carry.
+	if len(offsets) != 3 || offsets[0] != 0 || offsets[1] < 20*time.Millisecond || offsets[2] < offsets[1]+20*time.Millisecond || offsets[2] > 3*21*time.Millisecond {
+		t.Fatalf("the texts' first frames are at %v of their playback, want 0, then each after the audio queued before it", offsets)
 	}
 }
 
@@ -787,13 +806,13 @@ func TestInterruptEndsTheSpeech(t *testing.T) {
 	if err := s.Say(context.Background(), "one", voice.Fact); err != nil {
 		t.Fatalf("Say: %v", err)
 	}
-	expectEvents(t, s.Events(), voice.EventAgentText, voice.EventSpeechStarted, voice.EventTextAudio)
+	expectEvents(t, s.Events(), voice.EventAgentText, voice.EventSpeechStarted, voice.EventTextAudio, voice.EventTextWritten)
 	s.Interrupt()
 	expectEvents(t, s.Events(), voice.EventSpeechEnded)
 	if err := s.Say(context.Background(), "two", voice.Fact); err != nil {
 		t.Fatalf("Say after Interrupt: %v", err)
 	}
-	expectEvents(t, s.Events(), voice.EventAgentText, voice.EventSpeechStarted, voice.EventTextAudio)
+	expectEvents(t, s.Events(), voice.EventAgentText, voice.EventSpeechStarted, voice.EventTextAudio, voice.EventTextWritten)
 	close(out.drainGate)
 	expectEvents(t, s.Events(), voice.EventSpeechEnded)
 	expectNoEvent(t, s.Events(), 50*time.Millisecond)

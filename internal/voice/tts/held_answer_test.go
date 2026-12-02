@@ -155,6 +155,8 @@ func (c *heldOnly) Answers() <-chan voice.PendingAnswer                         
 func (c *heldOnly) QuestionsAsked() uint64                                               { return 0 }
 func (c *heldOnly) NeverMind(context.Context, string, uint64) (bool, error)              { return false, nil }
 func (c *heldOnly) Spoken(_ context.Context, id string) error                            { c.spoken <- id; return nil }
+func (c *heldOnly) Dropped(context.Context, string) error                                { return nil }
+func (c *heldOnly) Holds(context.Context, string) bool                                   { return true }
 func (c *heldOnly) Answer(context.Context, *voice.Exchange, string, voice.SayFunc) error { return nil }
 
 // TestAHeldAnswerSpokenByVoiceAPlays: the real Supervisor speaks a held

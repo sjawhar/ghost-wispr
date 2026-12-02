@@ -2,10 +2,10 @@ package joined
 
 import (
 	"context"
-	"encoding/json"
 	"iter"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,7 +20,8 @@ import (
 // TestCallGoesOnce fails if a call to Wispr that names a joined agent's issue
 // ("Wispr, ask the ABC-12 agent …") reaches that agent as anything but one
 // ask_agent question: no pointer for the call, and issue_holder names the
-// joined agent before the issue's claim.
+// joined agent before the issue's claim. The Concierge's model finds the
+// holder and asks it.
 func TestCallGoesOnce(t *testing.T) {
 	r := newRig(t, nil)
 	r.join(t, "agent-1", "ABC-12")
@@ -37,8 +38,13 @@ func TestCallGoesOnce(t *testing.T) {
 	// Dispatch says another session holds ABC-12: the joined agent goes
 	// first.
 	records := &claimedRecords{key: "ABC-12", holder: "claim-holder"}
+	model := &callingModel{rounds: [][]*genai.Part{
+		{{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "issue_holder", Args: map[string]any{"key": "ABC-12"}}}},
+		{{FunctionCall: &genai.FunctionCall{ID: "c2", Name: "ask_agent", Args: map[string]any{"session": "agent-1", "question": "What is left before the release?", "issue_key": "ABC-12"}}}},
+		{{Text: "I asked the agent on ABC-12."}},
+	}}
 	c, err := concierge.New(&concierge.Config{
-		Generator: idleModel{},
+		Generator: model,
 		Records:   records,
 		Store:     store,
 		Joined: func() []concierge.JoinedAgent {
@@ -56,17 +62,19 @@ func TestCallGoesOnce(t *testing.T) {
 	t.Cleanup(c.Stop)
 	c.SetAgents(r.agents)
 
+	holder, err := c.IssueHolder(context.Background(), "ABC-12")
+	if err != nil || !strings.Contains(string(holder), `"session":"agent-1"`) || !strings.Contains(string(holder), `"holder":"session"`) {
+		t.Fatalf("issue_holder = %s, %v; want the joined agent-1, live", holder, err)
+	}
 	call := "Wispr, ask the ABC-12 agent what is left before the release?"
 	r.roster.OnSegment(r.segment(call, true))
 	x := &voice.Exchange{SessionID: "sess-1", WakeAt: r.clock.Now(), AskerTurn: "ask the ABC-12 agent what is left before the release?"}
-	tools := c.Tools(x)
-	holder := runTool(t, tools, "issue_holder", map[string]string{"key": "ABC-12"})
-	if holder["session"] != "agent-1" || holder["holder"] != "session" {
-		t.Fatalf("issue_holder = %v, want the joined agent-1, live", holder)
+	say := func(context.Context, string, voice.SayMode) error { return nil }
+	if err := c.Answer(context.Background(), x, x.AskerTurn, say); err != nil {
+		t.Fatalf("Answer: %v", err)
 	}
-	asked := runTool(t, tools, "ask_agent", map[string]string{"session": "agent-1", "question": "What is left before the release?", "issue_key": "ABC-12"})
-	if asked["task_id"] == nil {
-		t.Fatalf("ask_agent = %v, want a task", asked)
+	if x.Outcome != voice.OutcomeAskedAgent {
+		t.Fatalf("the call's outcome = %q, want the agent asked", x.Outcome)
 	}
 
 	never(t, "a pointer for the call", 200*time.Millisecond, func() bool { return len(r.pointers("agent-1")) > 0 })
@@ -79,18 +87,24 @@ func TestCallGoesOnce(t *testing.T) {
 	}
 }
 
-func runTool(t *testing.T, tools voice.ToolRunner, name string, args map[string]string) map[string]any {
-	t.Helper()
-	raw, _ := json.Marshal(args)
-	result, err := tools.Run(context.Background(), voice.ToolCall{ID: "call-1", Name: name, Args: raw})
-	if err != nil {
-		t.Fatalf("%s: %v", name, err)
+// callingModel answers each call with its next round's parts.
+type callingModel struct {
+	mu     sync.Mutex
+	rounds [][]*genai.Part
+	calls  int
+}
+
+func (m *callingModel) GenerateContentStream(context.Context, string, []*genai.Content, *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+	m.mu.Lock()
+	var parts []*genai.Part
+	if m.calls < len(m.rounds) {
+		parts = m.rounds[m.calls]
 	}
-	var decoded map[string]any
-	if err := json.Unmarshal(result, &decoded); err != nil {
-		t.Fatalf("%s answered %s", name, result)
+	m.calls++
+	m.mu.Unlock()
+	return func(yield func(*genai.GenerateContentResponse, error) bool) {
+		yield(&genai.GenerateContentResponse{Candidates: []*genai.Candidate{{Content: &genai.Content{Role: genai.RoleModel, Parts: parts}}}}, nil)
 	}
-	return decoded
 }
 
 // claimedRecords is Dispatch with one issue, key, which session holder
@@ -128,10 +142,3 @@ func (f *claimedRecords) DocumentText(context.Context, string, string) (string, 
 }
 
 func (f *claimedRecords) Projects(context.Context) ([]string, error) { return []string{"ABC"}, nil }
-
-// idleModel is a model the test never calls.
-type idleModel struct{}
-
-func (idleModel) GenerateContentStream(context.Context, string, []*genai.Content, *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
-	return func(func(*genai.GenerateContentResponse, error) bool) {}
-}

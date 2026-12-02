@@ -225,6 +225,10 @@ type voiceDeps struct {
 	// question is the question log: each turn the Concierge handled
 	// (recordQuestion); nil keeps none.
 	question func(*voice.Question)
+	// logf is where the Supervisor writes its diagnostics; nil is the
+	// process's log (log.Printf). ghost-wispr voice replay passes its
+	// redacted stderr.
+	logf func(string, ...any)
 }
 
 // waitingLED is the voice's waiting light on the blink(1)'s LED 2, which
@@ -267,6 +271,10 @@ func startVoice(deps *voiceDeps) error {
 	if deps.concierge == nil {
 		return errors.New("the voice has no Concierge")
 	}
+	logf := deps.logf
+	if logf == nil {
+		logf = log.Printf
+	}
 	sup := voice.NewSupervisor(&voice.SupervisorConfig{
 		Voice:          deps.voices,
 		Concierge:      deps.concierge,
@@ -288,17 +296,22 @@ func startVoice(deps *voiceDeps) error {
 		HandDone:       deps.handDone,
 		Question:       deps.question,
 		Timing:         deps.timing,
-		Logf:           log.Printf,
+		Logf:           logf,
 	})
 	deps.link.set(sup)
-	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each call)", deps.wakePhrases)
+	logf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each call)", deps.wakePhrases)
 	return nil
 }
 
 // voiceSource holds the voice each call uses, built from the settings saved
 // last. It builds off the Supervisor's path: apply runs at start-up and after
-// each settings change, and Voice only reads what apply built.
+// each settings change, and Voice only reads what apply built. logger is
+// where voices B and C write their diagnostics; nil is the process's
+// (slog.Default), as on the unit. ghost-wispr voice replay passes its
+// redacted stderr.
 type voiceSource struct {
+	logger *slog.Logger
+
 	mu    sync.Mutex
 	key   string
 	built voice.Voice
@@ -315,10 +328,10 @@ func (v *voiceSource) apply(ctx context.Context, cfg *config.Config) {
 		build = func() (voice.Voice, error) { return newVoiceA(cfg) }
 	case config.VoiceEngineGPTLive:
 		key = strings.Join([]string{cfg.Voice.Engine, cfg.Voice.GPTLive.Model, providersKey(cfg)}, "\x00")
-		build = func() (voice.Voice, error) { return newVoiceB(cfg) }
+		build = func() (voice.Voice, error) { return newVoiceB(cfg, v.logger) }
 	case config.VoiceEngineDGAgent:
 		key = strings.Join(append([]string{cfg.Voice.Engine, cfg.Voice.DGAgent.Provider, cfg.Voice.DGAgent.ThinkModel, providersKey(cfg)}, cfg.Voice.WakePhrases...), "\x00")
-		build = func() (voice.Voice, error) { return newVoiceC(cfg) }
+		build = func() (voice.Voice, error) { return newVoiceC(cfg, v.logger) }
 	default:
 		v.set("", nil, fmt.Errorf("voice.engine %q is not in this build; use %q, %q or %q", cfg.Voice.Engine, config.VoiceEngineTTS, config.VoiceEngineGPTLive, config.VoiceEngineDGAgent))
 		return
@@ -374,8 +387,9 @@ func voiceTiming(logger *slog.Logger) func(event, sessionID string, at monoclock
 
 // newVoiceB builds voice B: GPT-Live on the OpenAI provider
 // voice.gptlive.model names, signed in as that provider signs in (by OpenAI
-// workload identity on the office Pi).
-func newVoiceB(cfg *config.Config) (voice.Voice, error) {
+// workload identity on the office Pi). It writes its diagnostics to logger;
+// nil is the process's.
+func newVoiceB(cfg *config.Config, logger *slog.Logger) (voice.Voice, error) {
 	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
 	if err != nil {
 		return nil, fmt.Errorf("voice B: %w", err)
@@ -383,7 +397,7 @@ func newVoiceB(cfg *config.Config) (voice.Voice, error) {
 	if err := p.Ready(); err != nil {
 		return nil, fmt.Errorf("voice B: %w", err)
 	}
-	return gptlive.New(gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, Token: p.Credential})
+	return gptlive.New(gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, Token: p.Credential, Logger: logger})
 }
 
 // socketURL is the WebSocket URL of path on a provider that names a url
@@ -433,12 +447,14 @@ func voiceAEngine(cfg *config.Config, opts *voiceAOptions) (voicetts.Engine, err
 	return engine, nil
 }
 
-// newVoiceC builds voice C on Deepgram's Voice Agent.
-func newVoiceC(cfg *config.Config) (voice.Voice, error) {
+// newVoiceC builds voice C on Deepgram's Voice Agent. It writes its
+// diagnostics to logger; nil is the process's.
+func newVoiceC(cfg *config.Config, logger *slog.Logger) (voice.Voice, error) {
 	c, err := voiceCConfig(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("voice C: %w", err)
 	}
+	c.Logger = logger
 	agent, err := dgagent.New(c)
 	if err != nil {
 		return nil, fmt.Errorf("voice C: %w", err)

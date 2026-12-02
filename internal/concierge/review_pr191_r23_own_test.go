@@ -18,19 +18,15 @@ import (
 )
 
 // These assertions read the actual model question, not the history that
-// happens to accompany it. The explicit new question is the negative control
-// for accidentally pinning every reply to the original question.
+// happens to accompany it. A reply to GPT-Live's own question reaches the
+// model as itself, the question before it in the model's context: the model
+// decides what the reply means.
 func TestSol191R23OwnQuestionReplyMeaning(t *testing.T) {
 	const opening = "why is the recorder blocked?"
 	for _, m := range machines {
-		for _, tc := range []struct {
-			name, reply, want string
-			silent, decline   bool
-		}{
-			{"new_question_control", "what is the status of ABC-12?", "what is the status of ABC-12?", false, false},
-			{"key_answers_original", "ABC-12", opening, false, false},
-			{"decline_control", "no, thanks", "", false, true},
-			{"side_talk_control", "okay, let's move on to the realtime voice budget", "", true, false},
+		for _, tc := range []struct{ name, reply string }{
+			{"new_question_control", "what is the status of ABC-12?"},
+			{"key_alone", "ABC-12"},
 		} {
 			t.Run(tc.name+m.name, func(t *testing.T) {
 				r, v, w := openVoiceBOn(t, opening)
@@ -47,19 +43,8 @@ func TestSol191R23OwnQuestionReplyMeaning(t *testing.T) {
 				if err := json.Unmarshal(raw, &got); err != nil {
 					t.Fatal(err)
 				}
-				t.Logf("reply=%q model-question=%q say=%q holders=%q", tc.reply, modelQuestion(r), got.Say, holderMessages(r))
-				if tc.silent || tc.decline {
-					if modelQuestion(r) != "" || len(holderMessages(r)) != 0 {
-						t.Errorf("side talk/decline reached backend: prompt=%q holder=%q", modelQuestion(r), holderMessages(r))
-					}
-					if tc.silent && got.Say != "" {
-						t.Errorf("side talk answered: %q", got.Say)
-					}
-					if tc.decline && got.Say != "Okay." {
-						t.Errorf("decline=%q, want Okay.", got.Say)
-					}
-				} else if actual := modelQuestion(r); actual != tc.want {
-					t.Errorf("actual model question=%q, want %q; history containing original is insufficient", actual, tc.want)
+				if actual := modelQuestion(r); actual != tc.reply || !strings.Contains(lastPrompt(r.rig), opening) {
+					t.Errorf("actual model question=%q, want %q with %q in its context", actual, tc.reply, opening)
 				}
 			})
 		}
@@ -137,51 +122,5 @@ func TestSol191R23QuestionWhileDelegationOpen(t *testing.T) {
 	t.Logf("delegation-open reply: VoiceAsked=%q turn=%q reply=%q", reply.x.VoiceAsked, reply.turn, reply.x.Reply)
 	if reply.x.VoiceAsked != opening {
 		t.Errorf("VoiceAsked=%q, want earlier room question %q while original delegation is open", reply.x.VoiceAsked, opening)
-	}
-}
-
-// This is a characterization, not a semantic guess: R10 explicitly treats a
-// spoken line ending in '?' as asking. We log the propagated ownership for
-// rhetorical/quoted questions and an intermediate question-mark delta whose
-// completed speech no longer ends in a question.
-func TestSol191R23AskingBoundary(t *testing.T) {
-	const opening = "what is happening with the recorder?"
-	for _, tc := range []struct {
-		name   string
-		deltas []string
-	}{
-		{"plain_statement_control", []string{"The recorder is on."}},
-		{"quoted_test_string", []string{"The test expects the text: is it ready?"}},
-		{"rhetorical", []string{"What could possibly go wrong?"}},
-		{"complete_statement_single_delta_control", []string{"Is it ready? It is ready."}},
-		{"question_then_final_statement", []string{"Is it ready?", " It is ready."}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r, v, w, capture := sol23Open(t, opening, nil)
-			for _, delta := range tc.deltas {
-				w.send(map[string]any{"type": "session.output_transcript.delta", "delta": delta})
-			}
-			vendorSpeaks(t, w, r)
-			r.hearNow("ABC-12", true)
-			sendDelegation(w, "reply", 1000)
-			within(t, v.calls, "reply call")
-			raw := within(t, v.results, "reply result")
-			var got voice.AnswerResult
-			if err := json.Unmarshal(raw, &got); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case call := <-capture.calls:
-				t.Logf("spoken=%q VoiceAsked=%q reply=%q backend=%q", strings.Join(tc.deltas, ""), call.x.VoiceAsked, call.x.Reply, modelQuestion(r))
-			default:
-				t.Logf("spoken=%q side-talk before Concierge; say=%q", strings.Join(tc.deltas, ""), got.Say)
-			}
-			if tc.name == "plain_statement_control" && modelQuestion(r) != "" {
-				t.Errorf("control: plain statement let bare key reach model: %q", modelQuestion(r))
-			}
-			if (tc.name == "complete_statement_single_delta_control" || tc.name == "question_then_final_statement") && modelQuestion(r) != "" {
-				t.Errorf("completed non-question speech let bare-key side talk reach backend: question=%q holders=%q", modelQuestion(r), holderMessages(r))
-			}
-		})
 	}
 }

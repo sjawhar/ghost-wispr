@@ -5,10 +5,9 @@ import "github.com/sjawhar/ghost-wispr/internal/earcheck"
 // These local names keep Concierge's non-R8 query helpers on the same tables
 // and matchers as the shared R8 checker.
 var (
-	earKey             = earcheck.Key
-	earFileName        = earcheck.FileName
-	numberUnits        = earcheck.NumberUnits
-	endsInAbbreviation = earcheck.EndsInAbbreviation
+	earKey      = earcheck.Key
+	earFileName = earcheck.FileName
+	numberUnits = earcheck.NumberUnits
 )
 
 func set(items []string) map[string]bool {

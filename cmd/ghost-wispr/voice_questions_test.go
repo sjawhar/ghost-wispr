@@ -204,12 +204,12 @@ func TestVoiceQuestionsPrintsTheLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = unit.Close() })
-	recordQuestion(unit, slog.Default())(askedQuestion("s1", time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC), voice.OutcomePicked))
+	recordQuestion(unit, slog.Default())(askedQuestion("s1", time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC), voice.OutcomeAskedAgent))
 	stdout.Reset()
 	if code := runVoiceCommand([]string{"voice", "questions", "--json", "--since", "2026-11-25T09:30:00Z"}, configPath, &stdout, &stderr); code != 0 {
 		t.Fatalf("beside the running unit: exit %d, stderr %q", code, stderr.String())
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &rows); err != nil || len(rows) != 1 || rows[0]["outcome"] != "picked" {
+	if err := json.Unmarshal(stdout.Bytes(), &rows); err != nil || len(rows) != 1 || rows[0]["outcome"] != "asked_agent" {
 		t.Fatalf("beside the running unit printed %s (%v), want the question it just kept", stdout.String(), err)
 	}
 }

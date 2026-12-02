@@ -127,7 +127,7 @@ func TestATurnsWordsAreTimedByTheirCapture(t *testing.T) {
 
 // TestEachOutcomeIsLogged fails if a turn voice A handled is logged with an
 // outcome other than how it ended: the Concierge's own (answered, asked back,
-// picked, asked an agent, a "no" to its offer), Answer's error (an outage, a
+// asked an agent, a "no" to its question), Answer's error (an outage, a
 // failure), a voice that cannot speak, or a stop, a barge-in and "Wispr,
 // never mind" that cut the answer; or if a turn "Wispr, never mind"
 // cancelled keeps any word, the room's, its answer's or its issue's.
@@ -144,7 +144,6 @@ func TestEachOutcomeIsLogged(t *testing.T) {
 	}{
 		{name: "answered", setup: func(c *fakeConcierge, r *rig) { c.outcome = OutcomeAnswered }, want: OutcomeAnswered, answer: "PR 80 is in review.", spoken: true},
 		{name: "asked back", setup: func(c *fakeConcierge, r *rig) { c.outcome = OutcomeAskedBack }, want: OutcomeAskedBack, answer: "PR 80 is in review.", spoken: true},
-		{name: "picked", setup: func(c *fakeConcierge, r *rig) { c.outcome = OutcomePicked }, want: OutcomePicked, answer: "PR 80 is in review.", spoken: true},
 		{name: "asked an agent", setup: func(c *fakeConcierge, r *rig) { c.outcome = OutcomeAskedAgent }, want: OutcomeAskedAgent, answer: "PR 80 is in review.", spoken: true},
 		{name: "a no to the offer", setup: func(c *fakeConcierge, r *rig) { c.outcome = OutcomeNeverMind }, want: OutcomeNeverMind, answer: "PR 80 is in review.", spoken: true},
 		{name: "outage", setup: func(c *fakeConcierge, r *rig) {
@@ -211,13 +210,16 @@ func TestSideTalkAfterWisprsQuestionIsLogged(t *testing.T) {
 	}
 }
 
-// TestEachTurnOfAnExchangeIsLoggedAndNothingElse fails if the two turns of
-// one exchange, a question and a follow-up question, are not logged one row
-// each, or if what never reached the Concierge is logged: a wake with no
-// question, and side talk in the follow-up window.
+// TestEachTurnOfAnExchangeIsLoggedAndNothingElse fails if the turns of one
+// exchange, a question, a follow-up question and side talk in the follow-up
+// window, are not logged one row each, side talk as the Concierge's model
+// ended it (ErrSideTalk), or if what never reached the Concierge is logged:
+// a wake with no question.
 func TestEachTurnOfAnExchangeIsLoggedAndNothingElse(t *testing.T) {
+	const side = "okay, thanks everyone, let's move on"
 	c := newFakeConcierge("PR 80 is in review.")
 	c.outcome = OutcomeAnswered
+	c.turnErrs = map[string]error{side: ErrSideTalk}
 	r, log := newQuestionRig(t, c, false)
 	sess := r.ask("what is happening with ABC-12?")
 	waitSaid(t, sess)
@@ -232,8 +234,10 @@ func TestEachTurnOfAnExchangeIsLoggedAndNothingElse(t *testing.T) {
 	if q := log.next(t); q.Heard != "And who holds it?" || q.Outcome != OutcomeAnswered {
 		t.Fatalf("the follow-up logged %+v", q)
 	}
-	r.heard("okay, thanks everyone, let's move on", true, true)
-	log.none(t, "side talk in the follow-up window", 400*time.Millisecond)
+	r.heard(side, true, true)
+	if q := log.next(t); q.Heard != side || q.Outcome != OutcomeSideTalk || q.Answer != "" {
+		t.Fatalf("the side talk logged %+v, want side talk, heard as said, with nothing said", q)
+	}
 	r.heard("Wispr.", true, true)
 	r.waitSession()
 	log.none(t, "a wake with no question", 600*time.Millisecond)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -44,6 +45,8 @@ type replayHeader struct {
 	From        string          `json:"from,omitempty"`
 	To          string          `json:"to,omitempty"`
 	Input       string          `json:"input"`
+	Voice       string          `json:"voice"`
+	Audio       string          `json:"audio"`
 	Clock       string          `json:"clock"`
 	Jumps       []jumpReport    `json:"clock_jumps"`
 	MaxGap      string          `json:"max_gap"`
@@ -60,11 +63,14 @@ type replayHeader struct {
 	Stopped string `json:"stopped,omitempty"`
 }
 
+// sessionReport is a replayed session: Audio is its recording, and the
+// stretch of it that played, or why none played.
 type sessionReport struct {
 	ID       string `json:"id"`
 	Source   string `json:"source"`
 	Segments int    `json:"segments"`
 	Played   int    `json:"played"`
+	Audio    string `json:"audio"`
 }
 
 // jumpReport is a clock jump (clockJump): the segment stored at RecordedAt
@@ -142,8 +148,9 @@ type envoyReport struct {
 	Error   string  `json:"error,omitempty"`
 }
 
-// spokenReport is a text voice A synthesised in the span, at when its first
-// frame played, or, never played, when it was synthesised.
+// spokenReport is a text voice A synthesised in the span, or a speech of
+// voice B or C with its own words (mode "own words"), at when its first
+// frame played, or, never played, when it was synthesised or begun.
 type spokenReport struct {
 	AfterTo float64 `json:"after_to"`
 	Mode    string  `json:"mode"`
@@ -235,8 +242,17 @@ func newReplayDocument(opts *replayOptions, cfg *config.Config, sessions []*repl
 	if !opts.to.IsZero() {
 		doc.Header.To = utcText(opts.to)
 	}
+	doc.Header.Voice = replayVoiceName(cfg)
+	doc.Header.Audio = "none: voice A hears only the transcript"
+	if roomVoice(cfg.Voice.Engine) != "" {
+		doc.Header.Audio = replayAudioRule
+	}
 	for _, s := range sessions {
-		doc.Header.Sessions = append(doc.Header.Sessions, sessionReport{ID: s.ID, Source: s.Source, Segments: len(s.Segments)})
+		report := sessionReport{ID: s.ID, Source: s.Source, Segments: len(s.Segments), Audio: "none"}
+		if s.audio != nil {
+			report.Audio = s.audio.describe(0, 0)
+		}
+		doc.Header.Sessions = append(doc.Header.Sessions, report)
 		joined := "none given"
 		if n := len(s.Joined); n > 0 {
 			joined = fmt.Sprintf("%d given, each from its join time", n)
@@ -246,11 +262,31 @@ func newReplayDocument(opts *replayOptions, cfg *config.Config, sessions []*repl
 	return doc
 }
 
-// played notes how many of session's segments played.
-func (d *replayDocument) played(session string, n int) {
+// replayVoiceName is the voice a replay plays through (replayVoiceOf), as
+// the report names it.
+func replayVoiceName(cfg *config.Config) string {
+	const dry = "built as the unit builds it; its speech plays on no device, and what it said is its own transcript"
+	switch cfg.Voice.Engine {
+	case config.VoiceEngineTTS:
+		return "voice A (tts), over the replay's silent text voice: no text-to-speech provider is called"
+	case config.VoiceEngineGPTLive:
+		return fmt.Sprintf("voice B (gptlive): the real GPT-Live, %s, %s", cfg.Voice.GPTLive.Model, dry)
+	case config.VoiceEngineDGAgent:
+		return fmt.Sprintf("voice C (dgagent): Deepgram's real Voice Agent on %s, think model %s, %s; a speech's words that come after its audio go with the next speech", cfg.Voice.DGAgent.Provider, cmp.Or(cfg.Voice.DGAgent.ThinkModel, "Deepgram's default"), dry)
+	}
+	return fmt.Sprintf("voice.engine %q", cfg.Voice.Engine)
+}
+
+// played notes how many of session's segments played, and the stretch of
+// its recording that played.
+func (d *replayDocument) played(session *replaySession, n int, fed [2]time.Duration) {
 	for i := range d.Header.Sessions {
-		if d.Header.Sessions[i].ID == session {
-			d.Header.Sessions[i].Played = n
+		if d.Header.Sessions[i].ID != session.ID {
+			continue
+		}
+		d.Header.Sessions[i].Played = n
+		if session.audio != nil {
+			d.Header.Sessions[i].Audio = session.audio.describe(fed[0], fed[1])
 		}
 	}
 }
@@ -362,11 +398,14 @@ func (d *replayDocument) fill(ctx context.Context, requests []*corpusRequest, ow
 		} else {
 			p := plans[req.Session]
 			// What another recorder session's meeting did is no evidence for
-			// this request, whatever its time.
+			// this request, whatever its time. A held answer spoken again
+			// counts only for a task of this session's ledger (heldSpoken).
 			run := &requestRun{from: span[0], to: span[1], tasks: ledger.tasks[req.Session],
-				sends:   ofRecording(log.sends, req.Session, func(s *envoySend) string { return s.Recording }),
-				lookups: ofRecording(log.lookups, req.Session, func(l *envoyLookup) string { return l.Recording }),
-				spoken:  ofRecording(log.spoken, req.Session, func(s *spokenText) string { return s.Recording }),
+				sends:      ofRecording(log.sends, req.Session, func(s *envoySend) string { return s.Recording }),
+				lookups:    ofRecording(log.lookups, req.Session, func(l *envoyLookup) string { return l.Recording }),
+				spoken:     ofRecording(log.spoken, req.Session, func(s *spokenText) string { return s.Recording }),
+				heldSpeaks: log.held,
+				heard:      log.heardAnswers,
 			}
 			report.ClockUncertain = p.uncertain(span)
 			report.describe(run, p.wall(req.To), log, ledger, req.Session)
@@ -481,7 +520,7 @@ func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, 
 			at = s.At
 		}
 		if run.holds(at) {
-			r.Spoken = append(r.Spoken, spokenReport{AfterTo: after(at), Mode: s.Mode.String(), Text: s.Text, State: s.state()})
+			r.Spoken = append(r.Spoken, spokenReport{AfterTo: after(at), Mode: s.mode(), Text: s.Text, State: s.state()})
 		}
 	}
 	for i := range log.replies {

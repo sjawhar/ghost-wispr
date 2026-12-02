@@ -32,7 +32,7 @@ func TestCancelWorkingVoiceTasksOfEndedSessions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := store.AnswerVoiceTask("e3", "Done."); err != nil {
+	if _, err := store.AnswerVoiceTask("e3", "Done.", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	cancelled, err := store.CancelWorkingVoiceTasksOfEndedSessions()
@@ -68,7 +68,7 @@ func TestCancelAllWorkingVoiceTasks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := store.AnswerVoiceTask("b2", "Done."); err != nil {
+	if _, err := store.AnswerVoiceTask("b2", "Done.", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	cancelled, err := store.CancelAllWorkingVoiceTasks()

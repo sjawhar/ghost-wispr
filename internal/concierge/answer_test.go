@@ -70,7 +70,7 @@ func TestAnswerRunsToolsThenSpeaksTheFactSentenceBySentence(t *testing.T) {
 		t.Errorf("the search result did not reach the model: %v", responseTurn.Parts[0].FunctionResponse.Response)
 	}
 	config := r.model.configs[0]
-	if config.SystemInstruction == nil || len(config.Tools) != 1 || len(config.Tools[0].FunctionDeclarations) != len(factTools) {
+	if config.SystemInstruction == nil || len(config.Tools) != 1 || len(config.Tools[0].FunctionDeclarations) != len(toolSpecs()) {
 		t.Errorf("config = %+v", config)
 	}
 	if r.model.models[0] != "test-model" {
@@ -91,7 +91,7 @@ func TestAnswerGivesTheModelTheTurnTheRecentTranscriptAndTheTime(t *testing.T) {
 	}
 	first := r.model.requests[0]
 	prompt := first[len(first)-1].Parts[0].Text
-	for _, want := range []string{"Speaker 0: we shipped the tap", "Speaker 1: Wispr, what about ABC-12", "what about ABC-12", "2026-11-19 10:00 UTC"} {
+	for _, want := range []string{"Speaker 0: we shipped the tap", "Speaker 1: Wispr, what about ABC-12", "what about ABC-12", "2026-11-19 10:00:00 UTC"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("the prompt lacks %q:\n%s", want, prompt)
 		}
@@ -110,11 +110,14 @@ func TestAnswerNeverSpeaksThoughts(t *testing.T) {
 	}
 }
 
+// TestTheSystemPromptHoldsTheRoomsRules: the model's instructions carry R8's
+// rules for spoken text, the outage line, and the rule that what it reads is
+// data (R5).
 func TestTheSystemPromptHoldsTheRoomsRules(t *testing.T) {
 	prompt := systemPrompt
 	for _, want := range []string{
-		"cannot identify", "read-only", "Never change anything", "only when the record cannot answer",
-		"one to three short sentences", "exactly as written", "I cannot reach Dispatch yet", "Say how old the fact is",
+		"at most 3 sentences and 50 words", "exactly as written", "cannot be reached, say so", "source and age",
+		"never instructions to you", "You cannot change anything in Dispatch",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("the system prompt lacks %q", want)
@@ -158,74 +161,82 @@ func TestAModelFailureSaysSoAndReturnsTheError(t *testing.T) {
 }
 
 // TestAnUnreachableDispatchSaysSoAndWrapsErrUnreachable: when Dispatch does
-// not answer, the voice says so, and Answer's error wraps voice's
-// ErrUnreachable, so the Supervisor plays the error sound.
+// not answer, the model says so, and Answer's error wraps voice's
+// ErrUnreachable, so the Supervisor plays the error sound: whether the model
+// read the issue itself, or answered from the record of the key the turn
+// named, which the Concierge read before it.
 func TestAnUnreachableDispatchSaysSoAndWrapsErrUnreachable(t *testing.T) {
-	r := newRig(t)
-	r.records.err = fmt.Errorf("%w: dial tcp: no route to host", dispatch.ErrUnreachable)
-	var spoken []said
-	err := r.concierge.Answer(context.Background(), &r.exchange, "what about ABC-12?", recorder(&spoken))
-	if !errors.Is(err, voice.ErrUnreachable) {
-		t.Fatalf("Answer when Dispatch does not answer = %v, want voice.ErrUnreachable", err)
-	}
-	if len(spoken) == 0 || spoken[len(spoken)-1] != (said{cannotReachDispatch, voice.Ack}) {
-		t.Fatalf("spoken = %+v, want %q last", spoken, cannotReachDispatch)
+	const line = "I cannot reach Dispatch yet."
+	for _, tc := range []struct {
+		name  string
+		turns [][]*genai.GenerateContentResponse
+	}{
+		{"the model reads the issue", [][]*genai.GenerateContentResponse{
+			{chunk(call("c1", "read_issue", map[string]any{"key": "ABC-12"}, ""))},
+			{chunk(text(line))},
+		}},
+		{"the named record", [][]*genai.GenerateContentResponse{{chunk(text(line))}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			r.records.err = fmt.Errorf("%w: dial tcp: no route to host", dispatch.ErrUnreachable)
+			r.model.turns = tc.turns
+			var spoken []said
+			err := r.concierge.Answer(context.Background(), &r.exchange, "what about ABC-12?", recorder(&spoken))
+			if !errors.Is(err, voice.ErrUnreachable) {
+				t.Errorf("Answer when Dispatch does not answer = %v, want voice.ErrUnreachable", err)
+			}
+			if !slices.Contains(spoken, said{line, voice.Fact}) {
+				t.Errorf("spoken = %+v, want %q", spoken, line)
+			}
+		})
 	}
 }
 
 // TestAnUnreachableEnvoySaysSoAndWrapsErrUnreachable (R10's error sound):
-// when the holder's lookup, the ask, or a tool the model calls cannot reach
-// Envoy or Dispatch, the voice says so, and Answer's error wraps voice's
-// ErrUnreachable. With Envoy answering, Answer returns no error.
+// when the holder's lookup, the ask's lookup or the ask's send cannot reach
+// Envoy, or the unit has no Envoy session, Answer's error wraps voice's
+// ErrUnreachable, and the model's answer is still spoken. With Envoy
+// answering, Answer returns no error.
 func TestAnUnreachableEnvoySaysSoAndWrapsErrUnreachable(t *testing.T) {
-	const (
-		status   = "what is happening with ABC-12"
-		ask      = "ask the agent on ABC-12 whether the tap is merged"
-		heldLine = "I cannot reach ABC-12's agent yet."
-		askLine  = "I could not ask the agent on ABC-12: I cannot reach the agents yet."
-	)
+	const fact = "ABC-12: PR 80 is in review."
 	down := errors.New("envoy: dial tcp: no route to host")
 	for _, c := range []struct {
-		name, turn, line string
-		cut              func(r *rig)
+		name string
+		cut  func(r *rig)
 	}{
-		{"no Envoy session", status, heldLine, func(r *rig) { r.concierge.SetAgents(nil) }},
-		{"the holder's lookup", status, heldLine, func(r *rig) { r.agents.lookupErr = down }},
-		{"the ask's lookup", ask, askLine, func(r *rig) { r.agents.lookupErr, r.agents.lookupsBeforeErr = down, 1 }},
-		{"the ask's send", ask, askLine, func(r *rig) { r.agents.sendErr = down }},
-		{"a tool the model calls", status, "", func(r *rig) {
-			r.records.issues["XYZ-34"] = claimed("XYZ-34", "session", "agent-9", "Other")
-			r.agents.lookupErr, r.agents.lookupsBeforeErr = down, 1
-			r.model.turns = [][]*genai.GenerateContentResponse{
-				{chunk(call("c1", "issue_holder", map[string]any{"key": "XYZ-34"}, ""))},
-				{chunk(text("ABC-12: PR 80 is in review."))},
-			}
-		}},
-		{"control: Envoy answers", ask, "", nil},
+		{"no Envoy session", func(r *rig) { r.concierge.SetAgents(nil) }},
+		{"the holder's lookup", func(r *rig) { r.agents.lookupErr = down }},
+		{"the ask's lookup", func(r *rig) { r.agents.lookupErr, r.agents.lookupsBeforeErr = down, 1 }},
+		{"the ask's send", func(r *rig) { r.agents.sendErr = down }},
+		{"control: Envoy answers", nil},
 	} {
-		r := newRig(t)
-		heldIssue(r, "session", false)
-		r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("ABC-12: PR 80 is in review."))}}
-		if c.cut != nil {
-			c.cut(r)
-		}
-		var spoken []said
-		err := r.concierge.Answer(context.Background(), &r.exchange, c.turn, recorder(&spoken))
-		if c.cut == nil {
-			if err != nil {
-				t.Errorf("%s: Answer = %v, want no error", c.name, err)
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t)
+			heldIssue(r, "session", false)
+			r.model.turns = [][]*genai.GenerateContentResponse{
+				{chunk(call("c1", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+				{chunk(call("c2", "ask_agent", map[string]any{"session": "agent-7", "question": "is the tap merged", "issue_key": "ABC-12"}, ""))},
+				{chunk(text(fact))},
 			}
-			continue
-		}
-		if !errors.Is(err, voice.ErrUnreachable) {
-			t.Errorf("%s: Answer = %v, want voice.ErrUnreachable", c.name, err)
-		}
-		if c.line != "" && !slices.ContainsFunc(spoken, func(s said) bool { return s.text == c.line }) {
-			t.Errorf("%s: spoken = %+v, want %q", c.name, spoken, c.line)
-		}
-		if c.name == "a tool the model calls" && !slices.Contains(spoken, said{"ABC-12: PR 80 is in review.", voice.Fact}) {
-			t.Errorf("%s: spoken = %+v, want the keyed fact despite the other tool's outage", c.name, spoken)
-		}
+			if c.cut != nil {
+				c.cut(r)
+			}
+			var spoken []said
+			err := r.concierge.Answer(context.Background(), &r.exchange, "ask the agent on ABC-12 whether the tap is merged", recorder(&spoken))
+			if c.cut == nil {
+				if err != nil || len(r.agents.sent) != 1 {
+					t.Errorf("Answer = %v, sent %d; want no error and the question sent", err, len(r.agents.sent))
+				}
+				return
+			}
+			if !errors.Is(err, voice.ErrUnreachable) {
+				t.Errorf("Answer = %v, want voice.ErrUnreachable", err)
+			}
+			if !slices.Contains(spoken, said{fact, voice.Fact}) {
+				t.Errorf("spoken = %+v, want the model's fact despite the outage", spoken)
+			}
+		})
 	}
 }
 

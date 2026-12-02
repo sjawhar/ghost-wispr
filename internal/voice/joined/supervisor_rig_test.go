@@ -158,6 +158,8 @@ func (quietConcierge) Tools(*voice.Exchange) voice.ToolRunner                  {
 func (quietConcierge) Heard(context.Context, *voice.Exchange, string)          {}
 func (quietConcierge) Answers() <-chan voice.PendingAnswer                     { return nil }
 func (quietConcierge) Spoken(context.Context, string) error                    { return nil }
+func (quietConcierge) Dropped(context.Context, string) error                   { return nil }
+func (quietConcierge) Holds(context.Context, string) bool                      { return true }
 func (quietConcierge) NeverMind(context.Context, string, uint64) (bool, error) { return false, nil }
 func (quietConcierge) QuestionsAsked() uint64                                  { return 0 }
 func (quietConcierge) Answer(context.Context, *voice.Exchange, string, voice.SayFunc) error {

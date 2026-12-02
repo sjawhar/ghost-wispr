@@ -2,7 +2,6 @@ package concierge
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -203,7 +202,7 @@ func TestAKeyIsNotReadBeforeTheProjectsAreKnown(t *testing.T) {
 	r.concierge.mu.Unlock()
 	const turn = "what changed on the realtime voice in the last 30 days"
 	r.concierge.Heard(context.Background(), &r.exchange, turn)
-	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("ABC-12 is in progress."))}}
+	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("Nothing is known."))}}
 	var spoken []said
 	if err := r.concierge.Answer(context.Background(), &r.exchange, turn, recorder(&spoken)); err != nil {
 		t.Fatal(err)
@@ -276,17 +275,17 @@ func TestFactsBoundsHoldAcrossARewrite(t *testing.T) {
 	r := newRig(t)
 	heldIssue(r, "none", false)
 	r.model.turns = [][]*genai.GenerateContentResponse{
-		{chunk(text("PR 80 is in review. It is in review. It went to Alex."))},
+		{chunk(text("ABC-12: PR 80 is in review. It is in review. It went to Alex."))},
 		{chunk(text("It is open. It is still open. It is open today. It is open now."))},
 	}
 	facts := 0
 	for _, s := range answerTurn(t, r, "what is happening with ABC-12") {
-		if s.mode == voice.Fact && s.text != "No agent is on ABC-12 right now." {
+		if s.mode == voice.Fact {
 			facts++
 		}
 	}
-	if facts > maxFactSentences {
-		t.Fatalf("the model's facts were %d sentences, want at most %d", facts, maxFactSentences)
+	if facts != maxFactSentences {
+		t.Fatalf("the model's facts were %d sentences, want %d", facts, maxFactSentences)
 	}
 }
 
@@ -296,15 +295,15 @@ func TestARetryIsToldTheCheckItFailed(t *testing.T) {
 	r := newRig(t)
 	heldIssue(r, "none", false)
 	r.model.turns = [][]*genai.GenerateContentResponse{
-		{chunk(text("It " + strings.Repeat("is ", 20) + "open."))},
-		{chunk(text("PR 80 is in review."))},
+		{chunk(text("ABC-12 " + strings.Repeat("is ", 20) + "open."))},
+		{chunk(text("ABC-12: PR 80 is in review."))},
 	}
 	answerTurn(t, r, "what is happening with ABC-12")
 	if len(r.model.requests) < 2 {
 		t.Fatalf("model calls = %d, want a second try", len(r.model.requests))
 	}
-	second := r.model.requests[1][0].Parts[0].Text
-	if !strings.Contains(second, "failed R8's check: a sentence of more than 20 words") || strings.Contains(second, "held a fact") {
+	second := contentsText(r.model.requests[1])
+	if !strings.Contains(second, "failed the check of spoken text, because it a sentence of more than 20 words") || strings.Contains(second, "held a fact") {
 		t.Fatalf("the second request ends %q, want the check it failed", second[max(0, len(second)-200):])
 	}
 }
@@ -328,19 +327,6 @@ func TestAKeyCheckNeverWaitsForAProjectsRead(t *testing.T) {
 	}
 	close(release)
 	eventually(t, "the read's list is used", func() bool { return r.concierge.viewProjects().holds("NEW") })
-}
-
-// TestAFastAnswerNamesTheQuestionsKey (c-fast-answer, R8): when the holder
-// cannot be read, the answer still names the issue key the question named.
-func TestAFastAnswerNamesTheQuestionsKey(t *testing.T) {
-	r := newRig(t)
-	heldIssue(r, "none", false)
-	r.records.holderEventsErr = errors.New("dispatch: the events page broke")
-	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("It is in review."))}}
-	spoken := answerTurn(t, r, "what is happening with ABC-12")
-	if !slices.ContainsFunc(spoken, func(s said) bool { return strings.Contains(s.text, "ABC-12") }) {
-		t.Fatalf("spoken = %+v, want the question's key", spoken)
-	}
 }
 
 // TestAFastAnswerWithALiveHolderRequiresTheQuestionsKey: a live holder adds
@@ -374,9 +360,8 @@ func TestAFastAnswerWithALiveHolderRequiresTheQuestionsKey(t *testing.T) {
 
 // TestAnExplicitAskQueuesForAnUnresponsiveHolder: Envoy stores an
 // unresponsive session's question and delivers it when the session comes
-// back. The Concierge sends it, and the room hears that once, in one line:
-// "ABC-12's agent isn't answering now; I left the question for it." It does
-// not hear that the agent is not running and, separately, that it was asked.
+// back, so ask_agent sends it, whether Envoy judged the holder unresponsive,
+// or Dispatch did and Envoy calls it gone: Dispatch's judgment wins.
 func TestAnExplicitAskQueuesForAnUnresponsiveHolder(t *testing.T) {
 	for _, judge := range []string{"Envoy", "Dispatch"} {
 		r := newRig(t)
@@ -387,23 +372,17 @@ func TestAnExplicitAskQueuesForAnUnresponsiveHolder(t *testing.T) {
 			r.records.issues["ABC-12"].HolderState = "unresponsive"
 			delete(r.agents.states, "agent-7") // Envoy calls it gone; Dispatch's judgment wins.
 		}
-		r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("ABC-12 is in review."))}}
-		spoken := answerTurn(t, r, "ask the agent on ABC-12 whether the tap is merged")
+		r.model.turns = [][]*genai.GenerateContentResponse{
+			{chunk(call("c1", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+			{chunk(call("c2", "ask_agent", map[string]any{"session": "agent-7", "question": "is the tap merged", "issue_key": "ABC-12"}, ""))},
+			{chunk(text("ABC-12 is in review."))},
+		}
+		answerTurn(t, r, "ask the agent on ABC-12 whether the tap is merged")
 		r.agents.mu.Lock()
 		sent := slices.Clone(r.agents.sent)
 		r.agents.mu.Unlock()
 		if len(sent) != 1 || sent[0].Target != "agent-7" {
 			t.Fatalf("%s: sent = %+v, want one question to the unresponsive holder", judge, sent)
-		}
-		const left = "ABC-12's agent isn't answering now; I left the question for it."
-		var lines []string
-		for _, s := range spoken {
-			if s.text == left || strings.Contains(s.text, "not running") || strings.Contains(s.text, "I asked the agent") {
-				lines = append(lines, s.text)
-			}
-		}
-		if !slices.Equal(lines, []string{left}) {
-			t.Errorf("%s: spoken = %+v, want %q once and no other line about the agent", judge, spoken, left)
 		}
 	}
 }

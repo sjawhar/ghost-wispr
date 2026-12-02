@@ -1,7 +1,6 @@
 package concierge
 
 import (
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,11 +12,9 @@ import (
 // (https://github.com/sjawhar/ghost-wispr/pull/191#pullrequestreview-6066661854),
 // from Sol's probes, through the real Supervisor and Concierge.
 
-// modelQuestion is what the model was asked in its last prompt.
+// modelQuestion is what the model was asked in its last prompt: the turn.
 func modelQuestion(r *cutRig) string {
-	_, q, _ := strings.Cut(lastPrompt(r.rig), "The question to answer, said after the wake word: ")
-	q, _, _ = strings.Cut(q, "\n")
-	return q
+	return promptTurn(lastPrompt(r.rig))
 }
 
 // holderMessages is every message sent to a holder so far.
@@ -122,9 +119,6 @@ func TestAQuotedPassageHoldsNoTakeBack(t *testing.T) {
 			}
 			if got := modelQuestion(r); got != tc.want {
 				t.Errorf("the model was asked %q, want %q", got, tc.want)
-			}
-			if !slices.ContainsFunc(holderMessages(r), func(m string) bool { return strings.Contains(strings.ToLower(m), strings.ToLower(tc.want)) }) {
-				t.Errorf("the holder was sent %q, want %q", holderMessages(r), tc.want)
 			}
 		})
 	}

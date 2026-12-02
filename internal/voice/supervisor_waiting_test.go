@@ -161,6 +161,37 @@ func TestNeverMindWithAWorkingQuestionKeepsTheHeldAnswer(t *testing.T) {
 	}
 }
 
+// TestNeverMindRecordsTheAnswerItDrops fails if the Supervisor does not tell
+// the Concierge which held answer "Wispr, never mind" dropped (Dropped), so
+// the ledger can keep when the room dropped it: without that, the model's
+// next state lists it again as an answer nobody heard (Sol's first review of
+// #225, finding 8). The control: a never mind that cancels a working
+// question drops no answer and reports none.
+func TestNeverMindRecordsTheAnswerItDrops(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		working int
+		want    []string
+	}{
+		{"control: it cancels a working question", 1, nil},
+		{"it drops the held answer", 0, []string{"t1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newFakeConcierge()
+			c.working = tc.working
+			r, light := newWaitingRig(t, c)
+			holdAnswer(t, r, light, "t1", "It ships tomorrow.")
+			r.heard("Wispr, never mind.", true, true)
+			eventually(t, "the cancel asked of the Concierge", func() bool { return len(c.neverMindCalls()) == 1 })
+			if tc.want == nil {
+				never(t, "a drop reported for a never mind that dropped nothing", 300*time.Millisecond, func() bool { return len(c.droppedIDs()) > 0 })
+				return
+			}
+			eventually(t, "the drop reported to the Concierge", func() bool { return slices.Equal(c.droppedIDs(), tc.want) })
+		})
+	}
+}
+
 // pendingCount is how many answers the Supervisor holds.
 func pendingCount(r *rig) int {
 	r.s.mu.Lock()

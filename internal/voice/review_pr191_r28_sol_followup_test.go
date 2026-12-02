@@ -1,6 +1,8 @@
 // Sol's twenty-eighth review of #191 at 37103b6
 // (https://github.com/sjawhar/ghost-wispr/pull/191#pullrequestreview-6090659290):
-// Sol's probes, kept as regression tests, unchanged: a late call in the follow-up window.
+// Sol's probes, kept as regression tests: a late call in the follow-up window.
+// Since INFRA-7162 the follow-up "and to Lee." alone reaches the Concierge,
+// whose model ends it as side talk (ErrSideTalk).
 
 package voice
 
@@ -16,6 +18,9 @@ func TestSolR28LateCallInFollowUp(t *testing.T) {
 	for _, mode := range []string{"ordered_call", "late_call", "no_call_control"} {
 		t.Run(mode, func(t *testing.T) {
 			c := newFakeConcierge("The issue is ready.")
+			if mode == "no_call_control" {
+				c.turnErrs = map[string]error{"and to Lee.": ErrSideTalk}
+			}
 			r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) {
 				cfg.FollowUpWait, cfg.TurnWait = time.Hour, time.Hour
 			})
@@ -46,12 +51,15 @@ func TestSolR28LateCallInFollowUp(t *testing.T) {
 			t.Logf("mode=%s byName=%v followUpTurn=%v pending=%q", mode, byName, follow, pending)
 			r27Hear(r, capture, "and to Lee.", 22, true, true, 4)
 			if mode == "no_call_control" {
-				eventually(t, "side talk closes its window", func() bool { return closedNow(sess) })
 				select {
 				case got := <-c.asked:
-					t.Fatalf("side talk reached Answer: %q", got)
-				default:
+					if got != "and to Lee." {
+						t.Fatalf("side talk reached Answer as %q, want %q", got, "and to Lee.")
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("the follow-up never reached Answer")
 				}
+				eventually(t, "side talk closes its window", func() bool { return closedNow(sess) })
 				return
 			}
 			select {

@@ -12,7 +12,7 @@ A few other spellings the speech-to-text service writes for the name count as th
 ### Exchange
 One conversation with the voice: it opens at a wake phrase, or when the voice speaks a held answer, and ends when nobody speaks for a while after the voice's last speech, at its longest allowed length, or sooner, as on thanks, a new call, or a pause of the recording.
 
-For a short while after the voice answers, a person may go on without the wake phrase; such a follow-up continues the exchange only as a question, or as a reply when the voice's last line asked one.
+For a short while after the voice answers, a person may go on without the wake phrase; the Concierge's model reads such a follow-up, and ends the exchange in silence when it was not for Wispr.
 
 ### Turn
 The words of one question a person asks in an exchange: the words after the wake phrase, or a follow-up's words, which have none.
@@ -20,4 +20,4 @@ The words of one question a person asks in an exchange: the words after the wake
 The voice hands the turn to the Concierge when the speech-to-text service marks the end of speech, or after a short wait when no end comes; a voice that drives its own turn decides that itself. The speech-to-text service sends interim words, then final words that can change them, the wake phrase included. When the final words drop the name or write it as another word, the turn is those final words whole, so words said just before the wake phrase can be in it.
 
 ### Concierge
-The part of the voice that answers a turn from Dispatch, the team's issue tracker: it reads the issues the turn names or searches for them, can ask the agent that holds an issue a read-only question, and words the answer, which the voice speaks.
+The part of the voice that handles a turn: its model decides what the turn needs, with tools that read Dispatch, the team's issue tracker, the meeting's transcript and Wispr's own state, speak an agent's answer that Wispr holds, and ask the agent that works on an issue a question; the voice speaks what it says.

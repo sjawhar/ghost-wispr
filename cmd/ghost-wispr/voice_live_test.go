@@ -280,7 +280,7 @@ func TestTheConciergeStartsOnFirstUse(t *testing.T) {
 		t.Fatalf("started %d times before any call", starts)
 	}
 	lazy.Heard(t.Context(), &voice.Exchange{SessionID: "s1"}, "what is happening")
-	lazy.Tools(&voice.Exchange{SessionID: "s1"})
+	lazy.Heard(t.Context(), &voice.Exchange{SessionID: "s1"}, "what is happening now")
 	if starts != 1 || started == nil {
 		t.Fatalf("started %d times on first use, want once", starts)
 	}
@@ -300,9 +300,6 @@ func TestALazyConciergeThatCannotStartAnswersUnreachable(t *testing.T) {
 	err := lazy.Answer(t.Context(), &voice.Exchange{}, "what is happening", func(context.Context, string, voice.SayMode) error { return nil })
 	if !errors.Is(err, voice.ErrUnreachable) {
 		t.Fatalf("Answer = %v, want an error that wraps voice.ErrUnreachable", err)
-	}
-	if _, err := lazy.Tools(&voice.Exchange{}).Run(t.Context(), voice.ToolCall{Name: "read_issue"}); err == nil {
-		t.Fatal("a tool ran on a Concierge that did not start")
 	}
 }
 

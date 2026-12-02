@@ -27,6 +27,41 @@ type replayLog struct {
 	timings  []timingEvent
 	segments []playedSegment
 	replies  []replyEntry
+	// held is each held answer the Concierge's model spoke, from its log,
+	// and heardAnswers each the Supervisor reported heard (Concierge.Spoken).
+	held         []heldSpeak
+	heardAnswers []heardHeld
+}
+
+// heldSpeak is a held answer the Concierge's model spoke (speak_held): when
+// its text was queued, its task, and the text. Queued is not heard: it
+// counts once the Supervisor reports it heard (heardHeld).
+type heldSpeak struct {
+	At   time.Time
+	Task string
+	Text string
+}
+
+func (l *replayLog) spokeHeld(s *heldSpeak) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.held = append(l.held, *s)
+}
+
+// heardHeld is the Supervisor's report that a held answer it took played to
+// its end (voice.Concierge.Spoken): when, and its task. It makes it of the
+// speech that played the answer, the one it gave the answer to, whatever
+// words the voice said it in; a speech cut short, or never played, makes
+// none.
+type heardHeld struct {
+	At   time.Time
+	Task string
+}
+
+func (l *replayLog) heardHeldAnswer(h heardHeld) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.heardAnswers = append(l.heardAnswers, h)
 }
 
 type dispatchCall struct {
@@ -85,9 +120,12 @@ type givenText struct {
 	mode voice.SayMode
 }
 
-// spokenText is one text voice A synthesised: when, in which mode, how long
-// its audio is, when the speaker played its first frame (zero: never), and
-// whether it played its last.
+// spokenText is one text voice A synthesised, or one speech of voice B or C
+// (Own), with the words the voice said in it: when it began, in which mode
+// voice A was given it, how long its audio is, when the speaker played its
+// first frame (zero: never), and whether it played its last. A speech of
+// voice B or C grows as it is written: it played whole when the voice ended
+// it (Ended) and the speaker had played all of it (Through).
 type spokenText struct {
 	At        time.Time
 	Recording string
@@ -96,6 +134,17 @@ type spokenText struct {
 	Length    time.Duration
 	Played    time.Time
 	Whole     bool
+	Own       bool
+	Ended     bool
+	Through   time.Duration
+}
+
+// whole reports whether the speaker played the text to its end.
+func (s *spokenText) whole() bool {
+	if s.Own {
+		return s.Ended && s.Through+time.Millisecond >= s.Length
+	}
+	return s.Whole
 }
 
 // state is what became of the text: played whole, cut, or never played.
@@ -103,10 +152,19 @@ func (s *spokenText) state() string {
 	switch {
 	case s.Played.IsZero():
 		return "never played"
-	case s.Whole:
+	case s.whole():
 		return "played"
 	}
 	return "cut"
+}
+
+// mode is how the report names the text: voice A's mode, or a driving
+// voice's own words.
+func (s *spokenText) mode() string {
+	if s.Own {
+		return "own words"
+	}
+	return s.Mode.String()
 }
 
 type timingEvent struct {
@@ -269,13 +327,48 @@ func (l *replayLog) playedFrom(i int, at time.Time) {
 }
 
 // playedWhole notes that the speaker played text i through: written of its
-// audio, all of it, played.
+// audio, all of it, played. A driving voice's speech may grow after it.
 func (l *replayLog) playedWhole(i int, written time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if i < len(l.spoken) && written+time.Millisecond >= l.spoken[i].Length {
+	switch {
+	case i >= len(l.spoken):
+	case l.spoken[i].Own:
+		l.spoken[i].Through = max(l.spoken[i].Through, written)
+	case written+time.Millisecond >= l.spoken[i].Length:
 		l.spoken[i].Whole = true
 	}
+}
+
+// speechBegin keeps a speech a driving voice began at at, and returns its
+// index, which tags its audio (textTag).
+func (l *replayLog) speechBegin(at time.Time) int {
+	recording := l.recordingNow()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.spoken = append(l.spoken, spokenText{At: at, Recording: recording, Own: true})
+	return len(l.spoken) - 1
+}
+
+// speechWords adds words the voice said in speech i.
+func (l *replayLog) speechWords(i int, words string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.spoken[i].Text += words
+}
+
+// speechWritten adds d to the audio of speech i.
+func (l *replayLog) speechWritten(i int, d time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.spoken[i].Length += d
+}
+
+// speechEnded notes that the voice ended speech i: no more of it comes.
+func (l *replayLog) speechEnded(i int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.spoken[i].Ended = true
 }
 
 func (l *replayLog) timed(e *timingEvent) {
@@ -296,12 +389,20 @@ func (l *replayLog) replied(r *replyEntry) {
 	l.replies = append(l.replies, *r)
 }
 
-// snapshot is a copy of what the log holds, for the report.
+// snapshot is a copy of what the log holds, for the report; a driving
+// voice's words, sent in pieces, without the space around them.
 func (l *replayLog) snapshot() *replayLog {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	spoken := slices.Clone(l.spoken)
+	for i := range spoken {
+		if spoken[i].Own {
+			spoken[i].Text = strings.TrimSpace(spoken[i].Text)
+		}
+	}
 	return &replayLog{
 		dispatch: slices.Clone(l.dispatch), lookups: slices.Clone(l.lookups), sends: slices.Clone(l.sends),
-		spoken: slices.Clone(l.spoken), timings: slices.Clone(l.timings), segments: slices.Clone(l.segments), replies: slices.Clone(l.replies),
+		spoken: spoken, timings: slices.Clone(l.timings), segments: slices.Clone(l.segments), replies: slices.Clone(l.replies),
+		held: slices.Clone(l.held), heardAnswers: slices.Clone(l.heardAnswers),
 	}
 }

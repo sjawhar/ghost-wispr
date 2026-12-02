@@ -215,7 +215,7 @@ func TestLiveConciergeRoundTrip(t *testing.T) {
 		t.Logf("registry: %s is %s", session.ID(), info.State)
 	}
 
-	tools := concierge.Tools(&voice.Exchange{SessionID: meeting, WakeAt: time.Now().Add(-5 * time.Second)})
+	tools := concierge.tools(&voice.Exchange{SessionID: meeting, WakeAt: time.Now().Add(-5 * time.Second)})
 	run := func(name string, args map[string]string) map[string]any {
 		raw, _ := json.Marshal(args)
 		result, err := tools.Run(ctx, voice.ToolCall{ID: name, Name: name, Args: raw})

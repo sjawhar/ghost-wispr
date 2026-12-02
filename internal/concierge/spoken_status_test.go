@@ -54,17 +54,8 @@ func TestAStatusIsGivenInWords(t *testing.T) {
 	r = newRig(t)
 	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("INFRA-14 is in needs review."))}}
 	spoken := r.concierge.forEar(context.Background(), "INFRA-14 is in needs_review.", "INFRA-14")
-	if prompt := promptOf(r.model.requests[0]); spoken != "INFRA-14 is in needs review." || strings.Contains(prompt, "needs_review") {
+	if prompt := contentsText(r.model.requests[0]); spoken != "INFRA-14 is in needs review." || strings.Contains(prompt, "needs_review") {
 		t.Errorf("an agent's answer is spoken %q from a rewrite asked of %q; want %q from its words", spoken, prompt, "INFRA-14 is in needs review.")
-	}
-
-	// Controls: the voice's own status lines said the status in words on
-	// main too, and still do.
-	if line := (&reading{key: "INFRA-14", status: "needs_review", newest: testNow.Add(-12 * time.Minute)}).known(testNow); line != "INFRA-14 is needs review, updated 12 minutes ago." {
-		t.Errorf("known = %q", line)
-	}
-	if line := (&reading{key: "INFRA-14", status: "in_progress", newest: testNow.Add(-24 * time.Hour)}).agedStatus(testNow); !strings.Contains(line, " was in progress as of ") {
-		t.Errorf("agedStatus = %q", line)
 	}
 }
 
@@ -87,7 +78,7 @@ func TestTheModelReadsNoStatusToken(t *testing.T) {
 	if len(r.model.requests) == 0 {
 		t.Fatalf("the model was not called")
 	}
-	prompt := promptOf(r.model.requests[0])
+	prompt := contentsText(r.model.requests[0])
 	if !strings.Contains(prompt, "INFRA-14") || strings.Contains(prompt, "needs_review") {
 		t.Errorf("the model's record holds %q, or no INFRA-14: %s", "needs_review", prompt)
 	}
@@ -140,15 +131,4 @@ func TestARecordTitleSaysItsStatusInWords(t *testing.T) {
 	if first, _ := issues[0].(map[string]any); first["title"] != "Move to in progress" {
 		t.Errorf("search_issues first issue = %v, want its title in words", first)
 	}
-}
-
-// promptOf is the text of the model's first turn.
-func promptOf(contents []*genai.Content) string {
-	var b strings.Builder
-	for _, c := range contents {
-		for _, p := range c.Parts {
-			b.WriteString(p.Text)
-		}
-	}
-	return b.String()
 }

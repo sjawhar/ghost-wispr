@@ -9,9 +9,10 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -45,11 +46,14 @@ const questionRefused = "Envoy refused the question to that agent."
 const (
 	// specSummaryChars is how much of an issue's spec read_issue gives.
 	specSummaryChars = 1200
-	// recentEvents is how many of an issue's newest events read_issue gives
-	// (R6).
+	// recentEvents is how many of an issue's newest events read_issue gives.
 	recentEvents = 10
+	// eventsPage is how many events read_events gives at a time.
+	eventsPage = 20
 	// eventTextChars bounds each event's text.
 	eventTextChars = 240
+	// documentPage is how much of a document read_document gives at a time.
+	documentPage = 8000
 	// holderPage is how many events issue_holder reads at a time:
 	// Dispatch's largest page.
 	holderPage = 200
@@ -86,78 +90,150 @@ func stringArg(description string) map[string]any {
 	return map[string]any{"type": "string", "description": description}
 }
 
-// ToolSpecs are the Concierge's tools, which its model calls (all but
-// ask_agent, which the Concierge calls itself), and Run takes exactly these
-// arguments.
-func ToolSpecs() []ToolSpec {
+func intArg(description string) map[string]any {
+	return map[string]any{"type": "integer", "description": description}
+}
+
+// toolSpecs are the tools the Concierge's model calls, every one in every
+// turn: it chooses which (R5). Run takes exactly these arguments.
+func toolSpecs() []ToolSpec {
+	key := stringArg("The issue key, such as ABC-12.")
 	return []ToolSpec{
 		{
 			Name:        "search_issues",
-			Description: "Search Dispatch, the team's issue tracker, for the issues a question or a description of the work names. Use it when people describe the work rather than giving an issue key.",
-			Parameters:  object([]string{"query"}, map[string]any{"query": stringArg("The person's question or description, whole and in their own words, without the wake phrase, such as 'what is happening with the realtime voice agent'. Dispatch searches it by words and meaning, and searches its words that name the work by keyword alone.")}),
+			Description: "Search Dispatch, the team's issue tracker, for the issues some words name. Use it when people describe work rather than give its key. Returns the issues found, best first. When Dispatch's slower search by meaning has not answered yet, it returns the keyword matches and a handle for search_more.",
+			Parameters:  object([]string{"query"}, map[string]any{"query": stringArg("What to search for: the person's own words for the work, or your own, without the wake word.")}),
+		},
+		{
+			Name:        "search_more",
+			Description: "Wait more for the search by meaning that search_issues started, and get its issues.",
+			Parameters:  object([]string{"handle"}, map[string]any{"handle": stringArg("The handle search_issues returned.")}),
 		},
 		{
 			Name:        "read_issue",
-			Description: "Read one issue: its status, who it is assigned to, when it last changed, the start of its spec, and its newest events.",
-			Parameters:  object([]string{"key"}, map[string]any{"key": stringArg("The issue key, such as ABC-12.")}),
+			Description: "Read one issue: its title, status, priority, who it is assigned to, who claims it, when it last changed, its documents, the start of its spec, and its newest events.",
+			Parameters:  object([]string{"key"}, map[string]any{"key": key}),
+		},
+		{
+			Name:        "read_document",
+			Description: "Read one document of an issue, such as its spec, a page of 8000 characters at a time.",
+			Parameters: object([]string{"key", "document"}, map[string]any{
+				"key":      key,
+				"document": stringArg("The document's name, as read_issue lists it."),
+				"page":     intArg("The page, from 1; 1 when not given."),
+			}),
+		},
+		{
+			Name:        "read_events",
+			Description: "Read an issue's events, newest first: comments, status changes, asks and their answers, documents.",
+			Parameters: object([]string{"key"}, map[string]any{
+				"key":    key,
+				"before": intArg("Read the events older than this one, as the last read returned it in older_than; none for the newest."),
+			}),
+		},
+		{
+			Name:        "list_projects",
+			Description: "List the keys of Dispatch's projects, such as INFRA or LINUX.",
+			Parameters:  object(nil, map[string]any{}),
 		},
 		{
 			Name:        "issue_holder",
 			Description: "Find who works on an issue: a live agent session that can be asked, an agent session that is not answering, a person, nobody, or a holder nobody knows.",
-			Parameters:  object([]string{"key"}, map[string]any{"key": stringArg("The issue key, such as ABC-12.")}),
+			Parameters:  object([]string{"key"}, map[string]any{"key": key}),
 		},
 		{
 			Name: "ask_agent",
-			Description: "Ask the agent session that holds an issue one read-only question, when the record cannot answer it. " +
-				"The answer comes later; the room hears a chime when it lands. Returns a task id for task_status.",
+			Description: "Ask an agent session one question that only it can answer, such as what it found, or what it will do next. " +
+				"The answer comes later: a sound plays when it lands, and you hold it for when someone asks. Returns a task id for task_status.",
 			Parameters: object([]string{"session", "question"}, map[string]any{
-				"session":   stringArg("The agent's session id, from issue_holder."),
-				"question":  stringArg("The question in the fewest words, quoting the room only where needed."),
+				"session":   stringArg("The agent's session id, from issue_holder or list_joined_agents."),
+				"question":  stringArg("The question in the fewest words, quoting the room only where needed. The message carries a link to this meeting's transcript, which the agent can read: point it there for what was said, and never claim that you attach notes or a summary."),
 				"issue_key": stringArg("The issue the question is about, such as ABC-12."),
 			}),
 		},
 		{
 			Name:        "task_status",
 			Description: "Read where a question asked with ask_agent in this meeting stands, and its answer once it landed.",
-			Parameters:  object([]string{"id"}, map[string]any{"id": stringArg("The task id ask_agent returned.")}),
+			Parameters:  object([]string{"id"}, map[string]any{"id": stringArg("The task id ask_agent returned, or a held answer's id.")}),
 		},
 		{
 			Name:        "list_joined_agents",
 			Description: "List the agents that joined this meeting.",
 			Parameters:  object(nil, map[string]any{}),
 		},
+		{
+			Name:        "wispr_state",
+			Description: "Read your own state now: whether the meeting is recorded, what your light shows and means, what your sounds mean and which may sound now, the agents' answers you hold, the hands raised, your questions to agents that wait, the agents that joined, and the voice in use.",
+			Parameters:  object(nil, map[string]any{}),
+		},
+		{
+			Name:        "wispr_help",
+			Description: "Read how you work: your commands, your sounds and light, what you hear, and where the room's words go.",
+			Parameters:  object(nil, map[string]any{}),
+		},
+		{
+			Name:        "held_answer",
+			Description: "Read an agent's whole written answer that you hold, or held, in this meeting, to decide what it says. To give it to the room, call speak_held: never say its words yourself.",
+			Parameters:  object([]string{"id"}, map[string]any{"id": stringArg("The answer's id, from your state.")}),
+		},
+		{
+			Name:        "speak_held",
+			Description: "Speak an agent's answer that you hold to the room now, as an answer someone asked for. It stops the light and the sound for it. Its sentences count toward your answer's 3 sentences and 50 words.",
+			Parameters:  object([]string{"id"}, map[string]any{"id": stringArg("The answer's id, from your state.")}),
+		},
+		{
+			Name:        "drop_held",
+			Description: "Drop an answer you hold without speaking it, as \"Wispr, never mind\" does. It stays in writing on the meeting's page.",
+			Parameters:  object([]string{"id"}, map[string]any{"id": stringArg("The answer's id, from your state.")}),
+		},
+		{
+			Name:        "transcript",
+			Description: "Read this meeting's transcript, oldest first: all of it, a time range, or the lines that hold some words.",
+			Parameters: object(nil, map[string]any{
+				"from":  stringArg("Read from this time, UTC, such as 18:40 or 18:40:30."),
+				"to":    stringArg("Read up to this time, UTC."),
+				"query": stringArg("Read only the lines that hold one of these words."),
+			}),
+		},
+		{
+			Name:        "past_meetings",
+			Description: "Search this recorder's earlier meetings, by their titles and summaries, newest first: each one's date, title and the start of its summary. With no query, the newest meetings.",
+			Parameters:  object(nil, map[string]any{"query": stringArg("Words the meeting's title or summary holds.")}),
+		},
+		{
+			Name:        "say",
+			Description: "Say a sentence or two to the room now, while you go on working. They count toward your answer's 3 sentences and 50 words.",
+			Parameters:  object([]string{"text"}, map[string]any{"text": stringArg("The sentences, for the ear.")}),
+		},
+		{
+			Name:        "end_quietly",
+			Description: "End the turn and say nothing: the words were not for you.",
+			Parameters:  object(nil, map[string]any{}),
+		},
 	}
 }
 
 // runner runs the tools for one exchange: ask_agent's pointer names its
-// meeting and the time of its question.
+// meeting and the time of its question. turn is the turn the model answers,
+// for the tools that speak or end it; nil outside a turn. Its fields are
+// guarded by mu: a round's reads run side by side.
 type runner struct {
-	c *Concierge
-	x *voice.Exchange
-	// newest is, per issue read_issue read, its newest event's time.
-	newest map[string]time.Time
+	c    *Concierge
+	x    *voice.Exchange
+	turn *turnRun
+
+	mu sync.Mutex
 	// unreachable: a tool's answer said Dispatch or Envoy did not answer
 	// (outOfReach).
 	unreachable bool
-	// searchesLeft, when set, is how many more searches the answer may
-	// make (R6); nil is no bound.
-	searchesLeft *int
-	// fullCut, when set, closes when a search stops waiting for the full
-	// search of a keyword result with no one clear match (searchBoth).
-	fullCut <-chan struct{}
-	// holderKnown: the answer's record holds the issue's holder (offered).
-	holderKnown bool
-	// view, when set, is the turn's one reading of the project list
-	// (projectsView), which a search reads its question with. Tools leaves
-	// it nil: its runner serves a vendor's tool call made outside an answer,
-	// with no turn here, so a search reads the list as it is then.
-	view *projectsView
-	// searchSlow: a search found nothing in its time (searchBoth's slow).
-	searchSlow bool
+	// searches are the full searches search_issues started, by handle,
+	// which search_more waits for.
+	searches map[string]*fullSearch
 }
 
-// Tools gives x's tools, for x.Tools.
-func (c *Concierge) Tools(x *voice.Exchange) voice.ToolRunner {
+// tools gives a runner of x's tools outside a turn, as the tests and the
+// acceptance driver call them.
+func (c *Concierge) tools(x *voice.Exchange) *runner {
 	return &runner{c: c, x: x}
 }
 
@@ -173,13 +249,12 @@ func (c *Concierge) IssueHolder(ctx context.Context, key string) (json.RawMessag
 	return json.Marshal(result)
 }
 
-// Run runs one tool. A tool that fails answers {"error": "..."}, which a
-// model can say. An answer that says Dispatch or Envoy did not answer
-// (outOfReach) comes with an error that wraps voice.ErrUnreachable, for
-// R10's error sound; Run's other errors are an unknown tool or a stop, with
-// no answer. The Supervisor answers voice.AnswerTool itself, through Answer.
-// A run is work Stop waits for (enter), whichever voice called it; after
-// Stop, Run runs nothing.
+// Run runs one tool outside a turn. A tool that fails answers {"error":
+// "..."}, which a model can say. An answer that says Dispatch or Envoy did
+// not answer (outOfReach) comes with an error that wraps
+// voice.ErrUnreachable, for R10's error sound; Run's other errors are an
+// unknown tool or a stop, with no answer. A run is work Stop waits for
+// (enter); after Stop, Run runs nothing.
 func (r *runner) Run(ctx context.Context, call voice.ToolCall) (json.RawMessage, error) {
 	var args map[string]any
 	if err := json.Unmarshal(orEmpty(call.Args), &args); err != nil {
@@ -208,11 +283,47 @@ func orEmpty(raw json.RawMessage) json.RawMessage {
 	return raw
 }
 
-// call runs one tool and answers its result, or {"error": ...}.
+// result runs one tool of the model's in a turn and answers its result: a
+// failure, an unknown tool and a stop included, as {"error": ...}.
+func (r *runner) result(ctx context.Context, name string, args map[string]any) map[string]any {
+	result, err := r.call(ctx, name, args)
+	switch {
+	case err != nil && ctx.Err() != nil:
+		return map[string]any{"error": "The turn ended."}
+	case err != nil:
+		return map[string]any{"error": "There is no tool " + name + "."}
+	}
+	return result
+}
+
+// outOfReach reports whether a tool's answer said Dispatch or Envoy did not
+// answer in this run.
+func (r *runner) outOfReach() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.unreachable
+}
+
+// call runs one tool and answers its result, or {"error": ...}. Its error is
+// an unknown tool or a stop.
 func (r *runner) call(ctx context.Context, name string, args map[string]any) (map[string]any, error) {
 	arg := func(key string) string {
 		value, _ := args[key].(string)
 		return strings.TrimSpace(value)
+	}
+	number := func(key string) int64 {
+		switch value := args[key].(type) {
+		case float64:
+			return int64(value)
+		case int64:
+			return value
+		case int:
+			return int64(value)
+		case string:
+			n, _ := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+			return n
+		}
+		return 0
 	}
 	var (
 		result map[string]any
@@ -221,8 +332,16 @@ func (r *runner) call(ctx context.Context, name string, args map[string]any) (ma
 	switch name {
 	case "search_issues":
 		result, err = r.searchIssues(ctx, arg("query"))
+	case "search_more":
+		result, err = r.searchMore(ctx, arg("handle"))
 	case "read_issue":
 		result, err = r.readIssue(ctx, arg("key"))
+	case "read_document":
+		result, err = r.readDocument(ctx, arg("key"), arg("document"), number("page"))
+	case "read_events":
+		result, err = r.readEvents(ctx, arg("key"), number("before"))
+	case "list_projects":
+		result, err = r.listProjects(ctx)
 	case "issue_holder":
 		result, err = r.issueHolder(ctx, arg("key"))
 	case "ask_agent":
@@ -231,6 +350,24 @@ func (r *runner) call(ctx context.Context, name string, args map[string]any) (ma
 		result, err = r.taskStatus(arg("id"))
 	case "list_joined_agents":
 		result = r.listJoinedAgents()
+	case "wispr_state":
+		result = r.c.wisprState(r.x)
+	case "wispr_help":
+		result = map[string]any{"help": wisprHelp}
+	case "held_answer":
+		result, err = r.heldAnswer(arg("id"))
+	case "speak_held":
+		result, err = r.speakHeld(ctx, arg("id"))
+	case "drop_held":
+		result, err = r.dropHeld(ctx, arg("id"))
+	case "transcript":
+		result, err = r.transcript(arg("from"), arg("to"), arg("query"))
+	case "past_meetings":
+		result, err = r.pastMeetings(arg("query"))
+	case "say":
+		result, err = r.say(ctx, arg("text"))
+	case "end_quietly":
+		result, err = r.endQuietly()
 	default:
 		return nil, fmt.Errorf("concierge: no tool %q", name)
 	}
@@ -243,13 +380,16 @@ func (r *runner) call(ctx context.Context, name string, args map[string]any) (ma
 		// log. A not-found on any other route is, since a wrong Dispatch URL
 		// answers every route that way.
 		var refused *dispatch.APIError
-		if !errors.As(err, &refused) || refused.Status != http.StatusNotFound || refused.Route != "issue" {
+		var told *toldError
+		if !errors.As(err, &told) && (!errors.As(err, &refused) || refused.Status != http.StatusNotFound || refused.Route != "issue") {
 			r.c.logger.Warn("concierge tool failed", "tool", name, "error", err)
 		}
 		result = map[string]any{"error": toolError(err)}
 	}
 	if outOfReach(result) {
+		r.mu.Lock()
 		r.unreachable = true
+		r.mu.Unlock()
 	}
 	return result, nil
 }
@@ -270,9 +410,14 @@ const somethingWrong = "Something went wrong on the recorder."
 // noSuchIssue is what the model is told of an issue Dispatch does not have.
 const noSuchIssue = "Dispatch has no such issue."
 
+// searchIsSlow is what the model is told of a search that found nothing in
+// its time: no outage (R10).
+const searchIsSlow = "Dispatch's search found nothing in its time."
+
 // toolError is what a model is told of a failure: a bad key as such,
 // Dispatch's not-found as such, a Dispatch that does not answer or refuses
-// the unit as out of reach, and a failure on the recorder itself as that.
+// the unit as out of reach, a search past its bound as slow, and a failure
+// on the recorder itself as that.
 func toolError(err error) string {
 	var told *toldError
 	var refused *dispatch.APIError
@@ -283,6 +428,8 @@ func toolError(err error) string {
 		return "That is not an issue key; an issue key looks like ABC-12."
 	case dispatch.IsNotFound(err):
 		return noSuchIssue
+	case errors.Is(err, errSearchSlow):
+		return searchIsSlow
 	case errors.Is(err, dispatch.ErrUnreachable), errors.As(err, &refused):
 		return cannotReachDispatch
 	default:
@@ -297,213 +444,206 @@ func (e *toldError) Error() string { return e.text }
 
 func tell(format string, args ...any) error { return &toldError{text: fmt.Sprintf(format, args...)} }
 
-// recordsOrTell is Dispatch's record with each read bounded by callBound and
-// each search by searchBound, or a tool answer that Dispatch cannot be
-// reached.
+// recordsOrTell is Dispatch's record with each read bounded by callBound,
+// each keyword search by keywordBound and each full search by searchBound,
+// or a tool answer that Dispatch cannot be reached.
 func (r *runner) recordsOrTell() (Records, error) {
 	if r.c.records == nil {
 		return nil, tell(cannotReachDispatch)
 	}
-	return boundedRecords{inner: r.c.records, bound: r.c.callBound, searchBound: r.c.searchBound}, nil
+	return boundedRecords{inner: r.c.records, bound: r.c.callBound, keywordBound: r.c.keywordBound, searchBound: r.c.searchBound}, nil
 }
 
+// fullSearch is one of Dispatch's full searches, words and meaning, that a
+// search_issues started: done closes once hits or err is set. kwErr is how
+// the keyword search beside it failed, nil when it answered: a refusal
+// there is the outcome when the full search fails too (R10).
+type fullSearch struct {
+	done  chan struct{}
+	hits  []dispatch.SearchHit
+	err   error
+	kwErr error
+}
+
+// failed is a full search's failure joined with its keyword search's: a
+// refusal of either is an outage, whatever the other did in its time (R10),
+// the full search's first; when both ran past their bounds, the search is
+// slow.
+func (f *fullSearch) failed() error {
+	switch {
+	case refusal(f.err):
+		return f.err
+	case refusal(f.kwErr):
+		return f.kwErr
+	case f.kwErr == nil || errors.Is(f.kwErr, errSearchSlow):
+		return f.err
+	}
+	return f.kwErr
+}
+
+// refusal reports whether err says Dispatch did not answer or refused the
+// unit: an outage (R10), as toolError words it.
+func refusal(err error) bool {
+	var refused *dispatch.APIError
+	return errors.Is(err, dispatch.ErrUnreachable) || errors.As(err, &refused)
+}
+
+// searchIssues runs Dispatch's keyword search and its full search, words and
+// meaning, at once, both for query as the model gave it, and takes each as
+// it comes. The full search is the answer as soon as it answers within
+// c.searchWait; else the keyword matches are, once they came, with a handle
+// for search_more, and the full search goes on within its own bound
+// (searchBound): it took 12 to 15 s on 2026-11-30. A search that found
+// nothing in its time is slow, not Dispatch out of reach (R10).
 func (r *runner) searchIssues(ctx context.Context, query string) (map[string]any, error) {
 	records, err := r.recordsOrTell()
 	if err != nil {
 		return nil, err
 	}
-	// The search reads the question with the turn's view of the projects,
-	// or, for Tools's runner, the list as it is now. A key of one digit the
-	// view reads is read, not searched, as a longer key is: neither search
-	// gets its words.
-	view := r.view
-	if view == nil {
-		now := r.c.viewProjects()
-		view = &now
+	query = withinSearchLength(strings.Join(strings.Fields(query), " "))
+	if utf8.RuneCountInString(query) < 2 {
+		return nil, tell("Search for what? Give the words of the search.")
 	}
-	query = view.withoutOneDigitKeys(query)
-	// The keyword search gets the question's words that name work
-	// (searchTerms); none, and nothing is searched.
-	terms := searchTerms(query)
-	if terms == "" {
-		return nil, tell("Search for what? Give the question, or say what the work is.")
-	}
-	if r.searchesLeft != nil && *r.searchesLeft <= 0 {
-		return nil, tell("This answer has made its searches; answer from what you have.")
-	}
-	if r.searchesLeft != nil {
-		*r.searchesLeft--
-	}
-	// The full search gets the question as said (searchQuestion). Both are
-	// cut to what Dispatch searches.
-	result, err := r.c.searchBoth(ctx, records, withinSearchLength(view.searchQuestion(query)), withinSearchLength(terms), r.fullCut)
-	if slow, _ := result["slow"].(bool); slow {
-		r.searchSlow = true
-	}
-	return result, err
-}
-
-// searchBoth runs Dispatch's keyword-only search for terms and its full
-// search, words and meaning, for question, at once; together they are one
-// search. A keyword result with one clear match (R5) whose own title holds a
-// word of terms is taken at once and the full search is stopped: keywords
-// answer in about 0.2 s, the full search in 3 to 6 s. A keyword hit names an
-// issue through any of its texts, so a clear lead whose title holds none is
-// no clear match. Otherwise the full result is taken, until cut closes (2 s
-// after the turn ended); then, or when the full search fails or runs past
-// its bound, the keyword result is, with only the issues whose own title
-// holds a word of terms (fallback), whose top two, or one, the voice offers
-// (Main's rule). When the fallback at cut keeps no issue, the full search is
-// waited for within its own bound and taken as it comes. A search that
-// found nothing in its time is slow, not out of reach: the full search past
-// its bound, with the keyword search past its own or with nothing the words
-// name, is answered "slow" with no issue, and the room hears that
-// Dispatch's search is slow, with no error sound (R6, R10). A search
-// Dispatch refused or did not answer, not by a bound, is Dispatch out of
-// reach.
-func (c *Concierge) searchBoth(ctx context.Context, records Records, question, terms string, cut <-chan struct{}) (map[string]any, error) {
-	type found struct {
+	full := &fullSearch{done: make(chan struct{})}
+	go func() {
+		defer close(full.done)
+		full.hits, full.err = records.Search(ctx, query, 10)
+	}()
+	type keywordResult struct {
 		hits []dispatch.SearchHit
 		err  error
 	}
-	fullCtx, stopFull := context.WithCancel(ctx)
-	defer stopFull()
-	full := make(chan found, 1)
+	keywords := make(chan keywordResult, 1)
 	go func() {
-		hits, err := records.Search(fullCtx, question, 10)
-		full <- found{hits, err}
+		hits, err := records.SearchKeywords(ctx, query, 10)
+		keywords <- keywordResult{hits, err}
 	}()
-	kwHits, kwErr := records.SearchKeywords(ctx, terms, 10)
-	kwIssues, kwClear := issuesOf(kwHits)
-	if kwErr == nil && kwClear {
-		if title, _ := kwIssues[0]["title"].(string); titled(title, terms) {
-			return map[string]any{"issues": kwIssues, "clear_match": true}, nil
-		}
-		c.logger.Info("concierge took no clear keyword match: its title holds no word searched")
-	}
-	if kwErr != nil || len(kwIssues) == 0 {
-		cut = nil // nothing to offer: the full search decides
-	}
-	var got found
-	select {
-	case got = <-full: // a full result already in wins over the mark
-	default:
+	waited := time.NewTimer(r.c.searchWait)
+	defer waited.Stop()
+	var (
+		kw       *keywordResult // the keyword search's, once it came
+		fullDone = full.done    // nil once the full search failed
+		late     bool           // searchWait has passed
+	)
+	for fullDone != nil && (kw == nil || !late) {
 		select {
-		case got = <-full:
-		case <-cut:
-			c.logger.Info("concierge took the keyword result: the full search had not answered by its mark")
-			kept := c.fallback(kwHits, terms)
-			if issues, _ := kept["issues"].([]map[string]any); len(issues) > 0 {
-				return kept, nil
+		case <-fullDone:
+			if full.err == nil {
+				return map[string]any{"issues": issuesOf(full.hits)}, nil
 			}
-			// No keyword issue's title holds a word searched: the full
-			// search, which reads the meaning too, decides, within its own
-			// bound; the routing line plays meanwhile (Main's rule).
-			c.logger.Info("concierge waits for the full search: the keyword result kept no issue")
-			select {
-			case got = <-full:
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			fullDone = nil
+			if kw == nil { // the keyword matches answer: wait for them
+				select {
+				case got := <-keywords:
+					kw = &got
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}
+		case got := <-keywords:
+			kw = &got
+		case <-waited.C:
+			late = true
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
-	if got.err == nil {
-		issues, clear := issuesOf(got.hits)
-		return map[string]any{"issues": issues, "clear_match": clear}, nil
-	}
-	fullSlow := errors.Is(got.err, errSearchSlow)
-	if kwErr == nil && len(kwIssues) > 0 && ctx.Err() == nil {
-		kept := c.fallback(kwHits, terms)
-		if issues, _ := kept["issues"].([]map[string]any); len(issues) > 0 {
-			c.logger.Info("concierge took the keyword result: the full search failed", "error", got.err)
-			return kept, nil
+	kwHits, kwErr := kw.hits, kw.err
+	full.kwErr = kwErr
+	if fullDone == nil {
+		if kwErr == nil {
+			r.c.logger.Info("concierge's full search failed; the keyword matches answer", "error", full.err)
+			return map[string]any{"issues": issuesOf(kwHits), "by": "keywords"}, nil
 		}
+		if errors.Is(full.err, errSearchSlow) && errors.Is(kwErr, errSearchSlow) {
+			return map[string]any{"issues": []map[string]any{}, "note": searchIsSlow}, nil
+		}
+		return nil, full.failed()
 	}
-	switch {
-	case fullSlow && kwErr != nil && !errors.Is(kwErr, errSearchSlow):
-		// The keyword search failed of its own, not by its bound: Dispatch
-		// did not answer it, and the room hears so (R10).
-		return nil, kwErr
-	case fullSlow:
-		// The full search ran past its bound, and the keyword search ran
-		// past its own or kept no issue the words name: the search is
-		// slow, not Dispatch out of reach. The room hears so, with no error
-		// sound (R6, R10). The note tells a model that searched so.
-		c.logger.Info("concierge's search was slow: it found nothing in its time", "bound", c.searchBound)
-		return map[string]any{"issues": []map[string]any{}, "clear_match": false, "slow": true, "note": searchIsSlow + " It found nothing in its time. Ask for the issue's key."}, nil
+	handle := r.keepSearch(full)
+	result := map[string]any{"more": handle}
+	if kwErr == nil {
+		result["issues"], result["by"] = issuesOf(kwHits), "keywords"
+		result["note"] = "These are keyword matches. The search by meaning has not answered yet: call search_more with this handle for its issues."
+	} else {
+		result["issues"] = []map[string]any{}
+		result["note"] = "Dispatch's search has not answered yet: call search_more with this handle for its issues."
 	}
-	// The full search failed of its own, not by its bound, and the keyword
-	// search kept no issue: Dispatch did not answer (R10).
-	return nil, got.err
+	return result, nil
 }
 
-// fallback is the keyword result taken in place of the full one: only the
-// issues of its hits, all of them, whose own title holds a word of terms,
-// the search's words, best first, at most five (R5). A keyword hit names an
-// issue through any of its texts, such as a document about it, so the room
-// could hear an issue whose name holds nothing it said. The log says how
-// many were kept, never which.
-func (c *Concierge) fallback(hits []dispatch.SearchHit, terms string) map[string]any {
-	named, dropped := map[string]bool{}, false
-	kept := make([]dispatch.SearchHit, 0, len(hits))
-	for _, hit := range hits {
-		if hit.IssueKey == "" {
-			continue
-		}
-		named[hit.IssueKey] = true
-		if titled(hit.Title, terms) {
-			kept = append(kept, hit)
-		} else {
-			dropped = true
-		}
+// keepSearch keeps full under a new handle, for search_more.
+func (r *runner) keepSearch(full *fullSearch) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.searches == nil {
+		r.searches = map[string]*fullSearch{}
 	}
-	issues, _ := issuesOf(kept)
-	if dropped {
-		c.logger.Info("concierge offers only the keyword result's issues whose title holds a word searched", "kept", len(issues), "of", len(named))
-	}
-	return map[string]any{"issues": issues, "clear_match": false}
+	handle := fmt.Sprintf("search-%d", len(r.searches)+1)
+	r.searches[handle] = full
+	return handle
 }
 
-// titled reports whether title holds a word of terms: one of its words, with
-// a hyphen apart ("Parser-evals"), and a searched word are one (wordsMatch).
-func titled(title, terms string) bool {
-	searched := strings.Fields(strings.ToLower(terms))
-	for _, word := range strings.FieldsFunc(strings.ToLower(title), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
-		for _, term := range searched {
-			if wordsMatch(word, term) {
-				return true
-			}
+// searchMore gives the full search of handle: its result as soon as it has
+// completed, whatever time is left. Else it waits up to c.searchMoreWait,
+// and never past the turn's deadline less wordsMargin: a full search that
+// took longer than the turn left the model nothing to say (row 8 of the
+// review of 2026-11-30, replayed). When the full search fails, or does not
+// answer in the turn, a refusal of the keyword search beside it is the
+// answer: an outage (R10), not a slow search.
+func (r *runner) searchMore(ctx context.Context, handle string) (map[string]any, error) {
+	r.mu.Lock()
+	full := r.searches[handle]
+	r.mu.Unlock()
+	if full == nil {
+		return nil, tell("This turn started no search with that handle.")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	completed := func() (map[string]any, error) {
+		if full.err != nil {
+			return nil, full.failed()
 		}
+		return map[string]any{"issues": issuesOf(full.hits)}, nil
 	}
-	return false
-}
-
-// wordsMatch reports whether a and b are one word: equal, or one is the
-// other plus "s" or "es", or, for a word that ends in a consonant and "y",
-// with "ies" for the "y"; either way round. A stopword or a word under three
-// letters matches nothing: "us" is no "uses".
-func wordsMatch(a, b string) bool {
-	counts := func(word string) bool { return utf8.RuneCountInString(word) >= 3 && !searchStopwords[word] }
-	return counts(a) && counts(b) && (a == b || pluralOf(a, b) || pluralOf(b, a))
-}
-
-// pluralOf reports whether plural is word's regular plural: word plus "s"
-// or "es" ("bus", "buses"; "cookie", "cookies"), or, after a consonant,
-// word's "y" made "ies" ("policy", "policies").
-func pluralOf(word, plural string) bool {
-	if rest, ok := strings.CutPrefix(plural, word); ok && (rest == "s" || rest == "es") {
-		return true
+	stillWaiting := func() (map[string]any, error) {
+		select {
+		case <-full.done: // it completed as the wait ended
+			return completed()
+		default:
+		}
+		if refusal(full.kwErr) {
+			return nil, full.kwErr // the keywords refused, and the full search gave nothing in the turn
+		}
+		return map[string]any{"issues": []map[string]any{}, "note": "The search by meaning has still not answered in this turn: answer from what you have."}, nil
 	}
-	stem, ok := strings.CutSuffix(word, "y")
-	return ok && stem != "" && !strings.ContainsRune("aeiouy", rune(stem[len(stem)-1])) && plural == stem+"ies"
+	wait := r.c.searchMoreWait
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline)-wordsMargin)
+	}
+	if wait <= 0 {
+		return stillWaiting()
+	}
+	waited := time.NewTimer(wait)
+	defer waited.Stop()
+	select {
+	case <-full.done:
+		return completed()
+	case <-waited.C:
+		return stillWaiting()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // issuesOf is a search's issues, best first and once each, at most five,
-// and whether the best is one clear match (R5).
-func issuesOf(hits []dispatch.SearchHit) ([]map[string]any, bool) {
+// each with its best score.
+func issuesOf(hits []dispatch.SearchHit) []map[string]any {
 	issues := []map[string]any{}
 	best := map[string]float64{}
-	for _, hit := range hits {
+	for i := range hits {
+		hit := &hits[i]
 		if hit.IssueKey == "" {
 			continue
 		}
@@ -516,34 +656,15 @@ func issuesOf(hits []dispatch.SearchHit) ([]map[string]any, bool) {
 			issues = append(issues, map[string]any{"key": hit.IssueKey, "title": statusesInWords(hit.Title), "status": spokenStatus(hit.Status), "match": statusesInWords(hit.Snippet)})
 		}
 	}
-	scores := make([]float64, 0, len(issues))
 	for _, issue := range issues {
 		issue["score"] = best[issue["key"].(string)]
-		scores = append(scores, best[issue["key"].(string)])
 	}
-	return issues, clearMatch(scores)
+	return issues
 }
 
-// clearMatchRatio is how far the best issue's score must lead the second's
-// for a search to have one clear match (R5).
-const clearMatchRatio = 1.5
-
-// clearMatch reports whether the first of scores, the best issue's, is above
-// zero and at least clearMatchRatio times every other's. One issue is a clear
-// match when its score is above zero; none is not. A score of zero is no rank
-// at all: it leads nothing, and nothing leads it by a ratio.
-func clearMatch(scores []float64) bool {
-	if len(scores) == 0 || scores[0] <= 0 {
-		return false
-	}
-	for _, score := range scores[1:] {
-		if scores[0] < clearMatchRatio*score {
-			return false
-		}
-	}
-	return true
-}
-
+// readIssue is read_issue: the issue's fields, who claims it with Dispatch's
+// judgment of that session, its documents, the start of its spec and its
+// newest events, each with its age.
 func (r *runner) readIssue(ctx context.Context, key string) (map[string]any, error) {
 	records, err := r.recordsOrTell()
 	if err != nil {
@@ -568,14 +689,32 @@ func (r *runner) readIssue(ctx context.Context, key string) (map[string]any, err
 	if !issue.UpdatedAt.IsZero() {
 		result["updated_ago"] = ago(now, issue.UpdatedAt)
 	}
+	if claim := issue.Claim; claim != nil {
+		claimed := map[string]any{"by": sessionName(claim.Actor.Title(), issue.Key), "kind": claim.Actor.Kind}
+		if !claim.At.IsZero() {
+			claimed["since"] = ago(now, claim.At)
+		}
+		if issue.HolderState != "" {
+			claimed["state"] = issue.HolderState
+		}
+		if issue.LastSeen != nil {
+			claimed["last_seen"] = ago(now, *issue.LastSeen)
+		}
+		result["claimed"] = claimed
+	}
+	documents := make([]string, 0, len(issue.Artifacts))
+	for _, artifact := range issue.Artifacts {
+		documents = append(documents, artifact.Slug)
+	}
+	result["documents"] = documents
 	if slug := issue.PrimaryDocument(); slug != "" {
 		switch spec, err := records.DocumentText(ctx, issue.Key, slug); {
 		case err == nil:
 			result["spec_summary"] = statusesInWords(cut(spec, specSummaryChars))
 		case ctx.Err() == nil:
-			// A read whose context ended (a newer target, a stop, the
-			// answer's bound) is no failure of Dispatch's; a hung Dispatch
-			// ends at callBound with an error of its own, logged here.
+			// A read whose context ended (a stop, the answer's bound) is no
+			// failure of Dispatch's; a hung Dispatch ends at callBound with
+			// an error of its own, logged here.
 			r.c.logger.Warn("concierge could not read an issue's spec", "issue", issue.Key, "error", err)
 		}
 	}
@@ -583,25 +722,90 @@ func (r *runner) readIssue(ctx context.Context, key string) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	recent := make([]map[string]any, 0, len(events))
-	var newest time.Time
+	result["recent_events"] = eventsOf(events, issue.Key, now)
+	return result, nil
+}
+
+// eventsOf is events as the model reads them: each one's kind, age, author
+// and words, and its place in the issue's sequence.
+func eventsOf(events []dispatch.Event, key string, now time.Time) []map[string]any {
+	read := make([]map[string]any, 0, len(events))
 	for i := range events {
 		event := &events[i]
-		if event.CreatedAt.After(newest) {
-			newest = event.CreatedAt
-		}
-		entry := map[string]any{"type": event.Type, "when": ago(now, event.CreatedAt), "by": sessionName(event.Actor.Title(), issue.Key)}
+		entry := map[string]any{"type": event.Type, "when": ago(now, event.CreatedAt), "by": sessionName(event.Actor.Title(), key), "seq": event.Seq}
 		if text := eventText(event.Payload); text != "" {
 			entry["text"] = statusesInWords(cut(text, eventTextChars))
 		}
-		recent = append(recent, entry)
+		read = append(read, entry)
 	}
-	if r.newest == nil {
-		r.newest = map[string]time.Time{}
+	return read
+}
+
+// readDocument is read_document: page page, from 1, of document slug of the
+// issue, documentPage characters at a time.
+func (r *runner) readDocument(ctx context.Context, key, slug string, page int64) (map[string]any, error) {
+	records, err := r.recordsOrTell()
+	if err != nil {
+		return nil, err
 	}
-	r.newest[issue.Key] = newest
-	result["recent_events"] = recent
+	key, err = dispatch.NormalizeIssueKey(key)
+	if err != nil {
+		return nil, err
+	}
+	if slug == "" {
+		return nil, tell("Read which document? Give its name, as read_issue lists it.")
+	}
+	text, err := records.DocumentText(ctx, key, slug)
+	if err != nil {
+		return nil, err
+	}
+	runes := []rune(statusesInWords(text))
+	pages := max(1, (len(runes)+documentPage-1)/documentPage)
+	page = max(page, 1)
+	if page > int64(pages) {
+		return nil, tell("That document has %d pages.", pages)
+	}
+	from := int(page-1) * documentPage
+	return map[string]any{"key": key, "document": slug, "page": page, "pages": pages, "text": string(runes[from:min(from+documentPage, len(runes))])}, nil
+}
+
+// readEvents is read_events: the issue's newest eventsPage events, or those
+// before event before, newest first, with where the next older page starts.
+func (r *runner) readEvents(ctx context.Context, key string, before int64) (map[string]any, error) {
+	records, err := r.recordsOrTell()
+	if err != nil {
+		return nil, err
+	}
+	key, err = dispatch.NormalizeIssueKey(key)
+	if err != nil {
+		return nil, err
+	}
+	events, err := records.Events(ctx, key, max(before, 0), eventsPage)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]any{"key": key, "events": eventsOf(events, key, r.c.now())}
+	if len(events) == eventsPage {
+		oldest := events[0].Seq
+		for i := range events {
+			oldest = min(oldest, events[i].Seq)
+		}
+		result["older_than"] = oldest
+	}
 	return result, nil
+}
+
+// listProjects is list_projects: Dispatch's project keys.
+func (r *runner) listProjects(ctx context.Context) (map[string]any, error) {
+	records, err := r.recordsOrTell()
+	if err != nil {
+		return nil, err
+	}
+	keys, err := records.Projects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"projects": keys}, nil
 }
 
 // eventText is what an event says in words: a comment's body, an ask's
@@ -1195,10 +1399,15 @@ func (r *runner) askAgent(ctx context.Context, session, question, issueKey strin
 	result := map[string]any{
 		"task_id":         taskID,
 		"recipient_state": string(sent.RecipientState),
-		"note":            "Asked. The answer comes later, with a chime.",
+		"note":            "Asked. The answer comes later, with a sound.",
 	}
 	if sent.RecipientState != envoy.StateLive {
-		result["note"] = "Asked, but the agent is not answering now; its answer may take a while."
+		result["note"] = "Asked, but the agent is not running now; Envoy keeps the question for it, and its answer may take a while."
+	}
+	if t := r.turn; t != nil {
+		t.mu.Lock()
+		t.asked, t.askedKey = true, issueKey
+		t.mu.Unlock()
 	}
 	return result, nil
 }
@@ -1298,27 +1507,6 @@ func (c *Concierge) joinedOn(key string) (JoinedAgent, bool) {
 		}
 	}
 	return JoinedAgent{}, false
-}
-
-// joinedNumber is the key of the one joined agent's issue whose number words
-// say with no project ("ask the 1027 agent"), or "".
-func (c *Concierge) joinedNumber(words string) string {
-	if c.joined == nil {
-		return ""
-	}
-	agents := c.joined()
-	found := ""
-	for _, number := range bareIssueNumber.FindAllString(words, -1) {
-		for _, agent := range agents {
-			if _, n, _ := strings.Cut(agent.IssueKey, "-"); n == number {
-				if found != "" && found != agent.IssueKey {
-					return "" // two agents' issues: the person picks
-				}
-				found = agent.IssueKey
-			}
-		}
-	}
-	return found
 }
 
 // namedFor is how long the sessions issue_holder named stay askable in an

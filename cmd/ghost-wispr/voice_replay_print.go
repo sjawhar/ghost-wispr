@@ -33,12 +33,12 @@ func (d *replayDocument) print(w io.Writer) error {
 	h := &d.Header
 	fmt.Fprintf(&b, "ghost-wispr voice replay, commit %s\n", h.Commit)
 	for _, s := range h.Sessions {
-		fmt.Fprintf(&b, "session %s (%s): %d segments, %d played\n", s.ID, s.Source, s.Segments, s.Played)
+		fmt.Fprintf(&b, "session %s (%s): %d segments, %d played; audio: %s\n", s.ID, s.Source, s.Segments, s.Played, s.Audio)
 	}
 	if h.From != "" || h.To != "" {
 		fmt.Fprintf(&b, "window: %s to %s\n", dash(h.From), dash(h.To))
 	}
-	fmt.Fprintf(&b, "input: %s\nclock: %s\n", h.Input, h.Clock)
+	fmt.Fprintf(&b, "input: %s\nvoice: %s\naudio: %s\nclock: %s\n", h.Input, h.Voice, h.Audio, h.Clock)
 	for _, j := range h.Jumps {
 		fmt.Fprintf(&b, "clock jump: session %s, the segment stored %s, %.3f s into its replay, may play up to %.3f s off\n", j.Session, j.RecordedAt, j.AfterStart, j.Size)
 	}

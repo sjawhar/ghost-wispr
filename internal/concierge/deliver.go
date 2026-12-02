@@ -40,7 +40,7 @@ func (c *Concierge) Deliver(_ context.Context, message *envoy.Message) error {
 	if err != nil || !ok {
 		return err
 	}
-	answered, err := c.store.AnswerVoiceTask(task.ID, message.Text)
+	answered, err := c.store.AnswerVoiceTask(task.ID, message.Text, c.now())
 	at := monoclock.Read()
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -225,10 +225,11 @@ func (c *Concierge) forget(agent string, ids ...string) {
 	}
 }
 
-// announce rewrites an answer for the ear and queues its announcement; the
-// queue hands it to Answers unless its meeting ends or is deleted first. An
-// answer whose meeting no longer records goes to no model: it will not be
-// spoken. It runs under the Concierge's life: Stop ends its rewrite.
+// announce rewrites an answer for the ear, keeps that text for the model's
+// state and speak_held, and queues its announcement; the queue hands it to
+// Answers unless its meeting ends or is deleted first. An answer whose
+// meeting no longer records goes to no model: it will not be spoken. It runs
+// under the Concierge's life: Stop ends its rewrite.
 func (c *Concierge) announce(life context.Context, task *storage.VoiceTask, written string) {
 	c.mu.Lock()
 	closed, _ := c.closedLocked(task.SessionID)
@@ -242,5 +243,6 @@ func (c *Concierge) announce(life context.Context, task *storage.VoiceTask, writ
 	if life.Err() != nil {
 		return // stopped: the answer stays in the ledger, for its page
 	}
+	c.keepEarText(task, spoken)
 	c.enqueue(&voice.PendingAnswer{TaskID: task.ID, SessionID: task.SessionID, IssueKey: task.IssueKey, Text: spoken, AskedAt: task.AskedAt})
 }

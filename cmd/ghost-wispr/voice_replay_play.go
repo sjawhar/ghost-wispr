@@ -35,7 +35,7 @@ const (
 // The rules the report's header states.
 const (
 	replayInputRule = "an input simulation made from the finals' audio times, not the unit's recognition results: an interim of the words so far 0.25 s after each word ends, the words spread evenly over the segment, and the final 0.3 s after its end, with inferred endpoints"
-	replayClockRule = "a segment's audio times go on the recording's wall clock by its base, the lowest stored lag (timestamp less end_time) of it and of every segment stored after it in its session; corpus times and reply arrivals are times on that clock; a rise of the base of more than 2 s is a clock jump, which a pause, a reconnect and a storing delay can each make"
+	replayClockRule = "a live segment's audio times go on the recording's wall clock by its base, the lowest stored lag (timestamp less end_time) of it and of every live segment stored after it in its session; a refined segment's times are offsets into its recording, which begins at its recording session's start, taken back through each completed cut of that recording, as its audio is; corpus times and reply arrivals are times on that clock; a rise of the base of more than 2 s is a clock jump, which a pause, a reconnect, a storing delay and a merge's next recording can each make"
 	speechFinalRule = "a final is the speaker's end (SpeechFinal) when 1.0 s or more of the recording's clock passes from its end to the next segment's start, and at a session's last segment: the export keeps no Deepgram endpoints"
 )
 
@@ -95,8 +95,10 @@ func clockBases(segments []transcribe.Segment) []time.Time {
 
 // replayStage is what a session's playback drives: each result, interim or
 // final, as the Supervisor reads it, with the segment it is of, and each
-// recorded reply, as it arrived.
+// recorded reply, as it arrived. started is told when the playback starts,
+// on its clock, before its first result.
 type replayStage interface {
+	started(start time.Time)
 	hear(seg *transcribe.Segment, t *voice.Transcript)
 	reply(r *corpusReply)
 }
@@ -127,8 +129,11 @@ type replayPlan struct {
 	events  []planEvent
 	// late are the replies that came after the tail ends: never delivered.
 	late []*corpusReply
-	// jumps are the rises of the base of more than clockJumpMin.
-	jumps []clockJump
+	// jumps are the rises of the base of more than clockJumpMin, and shifted
+	// marks the segments that moved with their recording past a merge
+	// overlap (replaySession.followAudio): both make a span's clock uncertain.
+	jumps   []clockJump
+	shifted []bool
 	// start is when play began, on its clock, and played how many
 	// segments' finals it handed over.
 	start  time.Time
@@ -268,11 +273,26 @@ func (p *replayPlan) end() time.Duration {
 	return p.offsetOf(p.finals[len(p.finals)-1].Add(p.tail))
 }
 
+// first is the recording-clock time of the playback's first result, which
+// plays at its start; false when it has none.
+func (p *replayPlan) first() (time.Time, bool) {
+	if len(p.marks) == 0 {
+		return time.Time{}, false
+	}
+	return p.marks[0], true
+}
+
 // uncertain reports whether span, on the playback's clock, holds a clock
-// jump: the gap the jump lies in overlaps it.
+// jump, the gap the jump lies in overlapping it, or a result of a segment
+// that moved past a merge overlap.
 func (p *replayPlan) uncertain(span [2]time.Time) bool {
 	for _, j := range p.jumps {
 		if p.start.Add(j.to).After(span[0]) && p.start.Add(j.from).Before(span[1]) {
+			return true
+		}
+	}
+	for i, moved := range p.shifted {
+		if moved && !p.start.Add(p.firsts[i]).After(span[1]) && !p.start.Add(p.lasts[i]).Before(span[0]) {
 			return true
 		}
 	}
@@ -283,6 +303,7 @@ func (p *replayPlan) uncertain(span [2]time.Time) bool {
 // out the tail. It returns ctx's error when ctx ends first.
 func (p *replayPlan) play(ctx context.Context, clock replayClock, stage replayStage) error {
 	p.start = clock.Now()
+	stage.started(p.start)
 	froms := map[int]time.Time{}
 	for i := range p.events {
 		e := &p.events[i]

@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -23,12 +24,18 @@ import (
 )
 
 const voiceReplayUsage = "usage: ghost-wispr voice replay --session ID|FILE [--session ...] [--from TIME --to TIME] --corpus FILE --dry-run-acts\n" +
-	"                         [--max-gap DURATION] [--judge PROVIDER/MODEL] [--min-useful N] [--json] [--config FILE]\n" +
+	"                         [--audio FILE] [--max-gap DURATION] [--judge PROVIDER/MODEL] [--min-useful N] [--json] [--config FILE]\n" +
 	"  Replays recorded meetings through the meeting voice's real Supervisor and Concierge, dry, and reports whether\n" +
 	"  each request of the corpus was useful. --session is a recorder session id, read from the unit's database\n" +
 	"  without writing to it, or a JSON export of GET /api/sessions/<id>; sessions replay one after the other.\n" +
 	"  --from and --to (RFC 3339) keep only the segments stored between them. A request owns the segments of its\n" +
-	"  session stored from its from to its to. --max-gap shortens every gap between results longer than it to it.\n" +
+	"  session stored from its from to its to. The voice is the one voice.engine names: voice A over a silent\n" +
+	"  text voice, or the real voice B (gptlive) or C (dgagent), which decide from the room's audio: each session\n" +
+	"  then plays its own recording, read from audio_dir without writing to it (or, removed, from its Drive\n" +
+	"  folder into the scratch folder), into the voice's room-audio tap in real time; --audio gives the recording\n" +
+	"  (MP3 or WAV) of one --session, such as an export's, which names no cut: a cut recording plays early after\n" +
+	"  it. No voice plays on a device. --max-gap, with voice A only, shortens every gap between results longer\n" +
+	"  than it to it.\n" +
 	"  --judge adds a model judge of another maker than the Concierge's model's. --min-useful exits 1 when fewer\n" +
 	"  requests are useful. The Concierge reads the live Dispatch, with GHOST_WISPR_DISPATCH_TOKEN, and Envoy's\n" +
 	"  registry; it messages no agent and writes nothing to Dispatch."
@@ -42,6 +49,9 @@ type replayDeps struct {
 	clock     replayClock         // nil: the wall clock
 	generator concierge.Generator // nil: the Concierge's model from the config
 	tail      time.Duration       // 0: replayTail
+	// openDrive opens Drive for a recording the unit no longer keeps; nil:
+	// the unit's own Drive, on its credentials.
+	openDrive func(context.Context) (deletionRecordingSource, error)
 }
 
 // replayOptions are a replay's arguments.
@@ -49,6 +59,7 @@ type replayOptions struct {
 	sessions   []string
 	from, to   time.Time
 	corpus     string
+	audio      string
 	maxGap     time.Duration
 	judge      string
 	minUseful  int // -1: none
@@ -111,6 +122,13 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 	if err != nil {
 		return fail(err)
 	}
+	// The scratch folder holds the replay's ledger and any recording read
+	// from Drive, and goes with them at the end.
+	scratch, err := os.MkdirTemp("", "ghost-wispr-replay-")
+	if err != nil {
+		return fail(err)
+	}
+	defer func() { _ = os.RemoveAll(scratch) }()
 	var sessions []*replaySession
 	for _, arg := range opts.sessions {
 		session, err := loadReplaySession(arg, dbPath)
@@ -119,6 +137,23 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 		}
 		session.window(opts.from, opts.to)
 		sessions = append(sessions, session)
+	}
+	env := &roomEnv{dbPath: dbPath, audioDir: cfg.AudioDir, scratch: filepath.Join(scratch, "recordings"), openDrive: deps.openDrive}
+	if err := os.Mkdir(env.scratch, 0o700); err != nil {
+		return fail(err)
+	}
+	if env.openDrive == nil {
+		env.openDrive = func(ctx context.Context) (deletionRecordingSource, error) {
+			if cfg.GDriveFolderID == "" {
+				return nil, errors.New("google Drive root folder is not configured")
+			}
+			return newDriveSyncer(ctx, &cfg, logging.New(stderr, slog.LevelWarn))
+		}
+	}
+	if problem, err := loadRoomAudios(ctx, &cfg, &opts, sessions, env); err != nil {
+		return fail(err)
+	} else if problem != "" {
+		return usage(problem)
 	}
 	doc := newReplayDocument(&opts, &cfg, sessions, deps.generator != nil, tail)
 	requests := selectRequests(corpus, sessions, opts.from, opts.to)
@@ -140,14 +175,9 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 			return usage("--judge: " + err.Error())
 		}
 	}
-	scratch, err := os.MkdirTemp("", "ghost-wispr-replay-")
-	if err != nil {
-		return fail(err)
-	}
-	defer func() { _ = os.RemoveAll(scratch) }()
 	log := &replayLog{}
 	logger := slog.New(timingCapture{next: logging.New(stderr, slog.LevelWarn).Handler(), log: log})
-	rig, err := newReplayRig(ctx, &cfg, scratch, deps, logger, log)
+	rig, err := newReplayRig(ctx, &cfg, scratch, deps, logger, stderr, log)
 	if err != nil {
 		return fail(err)
 	}
@@ -155,11 +185,12 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 	played := 0
 	for _, session := range sessions {
 		plan := newReplayPlanOn(session.Segments, session.bases, repliesOf(corpus, session.ID), opts.maxGap, tail)
+		plan.shifted = session.shifted
 		plans[session.ID] = plan
 		_, _ = fmt.Fprintf(stderr, "voice replay: session %s, %d segments, %s on the replay's clock\n", session.ID, len(session.Segments), plan.end().Round(time.Second))
-		n, err := rig.play(ctx, clock, session, plan)
+		n, fed, err := rig.play(ctx, clock, session, plan)
 		played += n
-		doc.played(session.ID, n)
+		doc.played(session, n, fed)
 		if err != nil {
 			doc.Header.Stopped = fmt.Sprintf("in session %s: %v; the report holds what played", session.ID, err)
 			_, _ = fmt.Fprintf(stderr, "voice replay: stopped %s\n", doc.Header.Stopped)
@@ -191,6 +222,7 @@ func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
 	to := flags.String("to", "", "")
 	flags.StringVar(&opts.corpus, "corpus", "", "")
 	dry := flags.Bool("dry-run-acts", false, "")
+	flags.StringVar(&opts.audio, "audio", "", "")
 	flags.DurationVar(&opts.maxGap, "max-gap", 0, "")
 	flags.StringVar(&opts.judge, "judge", "", "")
 	flags.IntVar(&opts.minUseful, "min-useful", -1, "")
@@ -210,6 +242,8 @@ func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
 		return opts, "no --corpus"
 	case opts.maxGap < 0:
 		return opts, "--max-gap is negative"
+	case opts.audio != "" && len(opts.sessions) != 1:
+		return opts, "--audio is the recording of one --session: give one"
 	}
 	for _, t := range []struct {
 		name, text string
@@ -238,17 +272,28 @@ func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
 }
 
 // replaySession is a recorded session as a replay plays it: its id, where it
-// was read from, its segments with their clock bases (clockBases, taken on
-// the whole session before any window), and the agents an export says
-// joined it. The unit keeps no record of an ended meeting's joined agents
-// (GET /api/sessions/<id>/joined-agents lists the live roster only), so a
-// session read from its database has none given.
+// was read from, its segments placed on the recording's clock (placed: each
+// one's base, taken on the whole session before any window, and its owner,
+// the recording session whose recording holds its audio), and the agents an
+// export says joined it. The unit keeps no record of an ended meeting's
+// joined agents (GET /api/sessions/<id>/joined-agents lists the live roster
+// only), so a session read from its database has none given. Its start, when
+// its recording's first sample was taken, and, read from the unit's
+// database, its row, place its recordings (sessionRoomAudio), which audio
+// holds once read; shifted marks the segments that moved with their
+// recording past a merge overlap (followAudio), whose clock is uncertain.
 type replaySession struct {
-	ID       string
-	Source   string
-	Segments []transcribe.Segment
-	bases    []time.Time
-	Joined   []server.JoinedAgent
+	ID           string
+	Source       string
+	Segments     []transcribe.Segment
+	bases        []time.Time
+	owners       []string
+	shifted      []bool
+	Joined       []server.JoinedAgent
+	startedAt    time.Time
+	fromDatabase bool
+	row          storage.Session
+	audio        *roomAudio
 }
 
 // loadReplaySession reads arg: a JSON export of GET /api/sessions/<id>, with
@@ -258,6 +303,7 @@ type replaySession struct {
 // segment with no words is left out: no Deepgram final holds none.
 func loadReplaySession(arg, dbPath string) (*replaySession, error) {
 	var session *replaySession
+	var p *placed
 	if info, err := os.Stat(arg); err == nil && info.Mode().IsRegular() {
 		raw, err := os.ReadFile(arg)
 		if err != nil {
@@ -274,7 +320,14 @@ func loadReplaySession(arg, dbPath string) (*replaySession, error) {
 		if export.Session.ID == "" {
 			return nil, fmt.Errorf("the session export %s names no session id", arg)
 		}
-		session = &replaySession{ID: export.Session.ID, Source: arg, Segments: export.Segments, Joined: export.Joined}
+		session = &replaySession{ID: export.Session.ID, Source: arg, Joined: export.Joined, startedAt: export.Session.StartedAt}
+		var kept []transcribe.Segment
+		for _, seg := range export.Segments {
+			if strings.TrimSpace(seg.Text) != "" {
+				kept = append(kept, seg)
+			}
+		}
+		p = placeExport(session.ID, session.startedAt, kept)
 	} else {
 		if strings.ContainsRune(arg, os.PathSeparator) || strings.HasSuffix(arg, ".json") {
 			return nil, fmt.Errorf("no session export at %s", arg)
@@ -284,37 +337,48 @@ func loadReplaySession(arg, dbPath string) (*replaySession, error) {
 			return nil, err
 		}
 		defer func() { _ = db.Close() }()
-		_, segments, err := storage.ReadSessionTranscript(db, arg)
+		unit := storage.NewReadOnly(db)
+		row, err := unit.GetSession(arg)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("the unit's database at %s holds no session %s", dbPath, arg)
 		}
 		if err != nil {
 			return nil, err
 		}
-		session = &replaySession{ID: arg, Source: "the unit's database", Segments: segments}
-	}
-	kept := session.Segments[:0]
-	for _, seg := range session.Segments {
-		if strings.TrimSpace(seg.Text) != "" {
-			kept = append(kept, seg)
+		stored, err := unit.StoredSegments(arg)
+		if err != nil {
+			return nil, err
+		}
+		kept := stored[:0]
+		for i := range stored {
+			if strings.TrimSpace(stored[i].Text) != "" {
+				kept = append(kept, stored[i])
+			}
+		}
+		session = &replaySession{ID: arg, Source: "the unit's database", startedAt: row.StartedAt, fromDatabase: true, row: row}
+		if p, err = placeStored(unit, &row, kept); err != nil {
+			return nil, err
 		}
 	}
-	session.Segments = kept
-	session.bases = clockBases(kept)
+	session.Segments, session.bases, session.owners = p.segments, p.bases, p.owners
+	session.shifted = make([]bool, len(p.segments))
 	return session, nil
 }
 
-// window keeps the segments stored from from to to, with their bases; a zero
-// bound is none.
+// window keeps the segments stored from from to to, with where they lie; a
+// zero bound is none.
 func (s *replaySession) window(from, to time.Time) {
 	var segments []transcribe.Segment
 	var bases []time.Time
+	var owners []string
+	var shifted []bool
 	for i, seg := range s.Segments {
 		if (from.IsZero() || !seg.Timestamp.Before(from)) && (to.IsZero() || !seg.Timestamp.After(to)) {
 			segments, bases = append(segments, seg), append(bases, s.bases[i])
+			owners, shifted = append(owners, s.owners[i]), append(shifted, s.shifted[i])
 		}
 	}
-	s.Segments, s.bases = segments, bases
+	s.Segments, s.bases, s.owners, s.shifted = segments, bases, owners, shifted
 }
 
 // selectRequests are the corpus's requests of the replayed sessions that

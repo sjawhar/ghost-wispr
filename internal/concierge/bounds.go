@@ -10,15 +10,17 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
 
-// boundedRecords bounds each Dispatch read by bound and each search by
-// searchBound: a Dispatch that takes the connection and never answers must
-// not spend the answer's 8 s. A read past its bound is Dispatch out of reach
-// (dispatch.ErrUnreachable); a search past its own is slow, not out of reach
-// (errSearchSlow). An answer Dispatch refused is its refusal, bound or no.
+// boundedRecords bounds each Dispatch read by bound, each keyword search by
+// keywordBound and each full search by searchBound: a Dispatch that takes
+// the connection and never answers must not spend the turn. A read past its
+// bound is Dispatch out of reach (dispatch.ErrUnreachable); a search past
+// its own is slow, not out of reach (errSearchSlow). An answer Dispatch
+// refused is its refusal, bound or no.
 type boundedRecords struct {
-	inner       Records
-	bound       time.Duration
-	searchBound time.Duration
+	inner        Records
+	bound        time.Duration
+	keywordBound time.Duration
+	searchBound  time.Duration
 }
 
 // errSearchSlow is a search that found nothing within its bound.
@@ -52,7 +54,7 @@ func (b boundedRecords) Search(ctx context.Context, query string, limit int) (hi
 }
 
 func (b boundedRecords) SearchKeywords(ctx context.Context, query string, limit int) (hits []dispatch.SearchHit, err error) {
-	err = boundCall(ctx, b.searchBound, errSearchSlow, func(ctx context.Context) error {
+	err = boundCall(ctx, b.keywordBound, errSearchSlow, func(ctx context.Context) error {
 		hits, err = b.inner.SearchKeywords(ctx, query, limit)
 		return err
 	})

@@ -10,13 +10,19 @@ import (
 // (https://github.com/sjawhar/ghost-wispr/pull/191#pullrequestreview-6067724093),
 // from Sol's probes, through the real Supervisor and Concierge.
 
-// recentWords is the room's recent words in the model's last prompt.
+// recentWords is the room's recent words in the model's last prompt: its
+// section of the meeting's last two minutes, "" when it has none.
 func recentWords(t *testing.T, r *cutRig) string {
 	t.Helper()
-	recent, _, found := strings.Cut(lastPrompt(r.rig), "The question to answer, said after the wake word: ")
-	if !found {
-		t.Fatal("control: the prompt holds no question")
+	prompt := lastPrompt(r.rig)
+	if promptTurn(prompt) == "" {
+		t.Fatal("control: the prompt holds no turn")
 	}
+	_, recent, found := strings.Cut(prompt, "The meeting's last two minutes")
+	if !found {
+		return ""
+	}
+	recent, _, _ = strings.Cut(recent, "\n\n")
 	return recent
 }
 

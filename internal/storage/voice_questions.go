@@ -16,26 +16,22 @@ import (
 type VoiceQuestionOutcome string
 
 const (
-	// VoiceQuestionAnswered: Wispr answered from Dispatch's record.
+	// VoiceQuestionAnswered: Wispr answered.
 	VoiceQuestionAnswered VoiceQuestionOutcome = "answered"
-	// VoiceQuestionAskedBack: Wispr asked the person which issue they meant
-	// ("Did you mean …?"), or its key.
+	// VoiceQuestionAskedBack: Wispr's answer ended with a question to the
+	// room.
 	VoiceQuestionAskedBack VoiceQuestionOutcome = "asked_back"
-	// VoiceQuestionPicked: the turn picked one of the issues Wispr offered,
-	// and Wispr answered the question first asked, about it.
-	VoiceQuestionPicked VoiceQuestionOutcome = "picked"
-	// VoiceQuestionSideTalk: a reply to Wispr's own question that asked
-	// nothing; no voice answered it.
+	// VoiceQuestionSideTalk: a turn the Concierge's model ended in silence;
+	// no voice answered it.
 	VoiceQuestionSideTalk VoiceQuestionOutcome = "side_talk"
 	// VoiceQuestionOutage: Dispatch or Envoy did not answer.
 	VoiceQuestionOutage VoiceQuestionOutcome = "outage"
-	// VoiceQuestionAskedAgent: the question went to the agent that holds
-	// the issue.
+	// VoiceQuestionAskedAgent: the Concierge's model sent a question to an
+	// agent.
 	VoiceQuestionAskedAgent VoiceQuestionOutcome = "asked_agent"
 	// VoiceQuestionStopped: a stop or a barge-in cut the answer.
 	VoiceQuestionStopped VoiceQuestionOutcome = "stopped"
-	// VoiceQuestionNeverMind: "Wispr, never mind" cut the answer, or the
-	// person declined the issues Wispr offered ("no, neither").
+	// VoiceQuestionNeverMind: "Wispr, never mind" cut the answer.
 	VoiceQuestionNeverMind VoiceQuestionOutcome = "never_mind"
 	// VoiceQuestionFailed: the Concierge's model or the voice failed, or the
 	// voice played nothing after it got the answer.
@@ -46,9 +42,11 @@ const (
 	VoiceQuestionUnconfirmed VoiceQuestionOutcome = "unconfirmed"
 )
 
-// VoiceQuestionOutcomes are every outcome the question log keeps.
+// VoiceQuestionOutcomes are every outcome the question log keeps of a new
+// question. A row from before the Concierge's model decided each turn may
+// hold "picked", which the log still reads.
 var VoiceQuestionOutcomes = []VoiceQuestionOutcome{
-	VoiceQuestionAnswered, VoiceQuestionAskedBack, VoiceQuestionPicked, VoiceQuestionSideTalk, VoiceQuestionOutage,
+	VoiceQuestionAnswered, VoiceQuestionAskedBack, VoiceQuestionSideTalk, VoiceQuestionOutage,
 	VoiceQuestionAskedAgent, VoiceQuestionStopped, VoiceQuestionNeverMind, VoiceQuestionFailed, VoiceQuestionUnconfirmed,
 }
 

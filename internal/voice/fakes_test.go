@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -499,6 +498,20 @@ type fakeSession struct {
 	// session reports its end (EventSpeechEnded), as a vendor's own report
 	// can trail the speaker's.
 	endLate time.Duration
+	// queued counts the events sent (EventCounter), as a real session counts
+	// them: the Supervisor judges a speech only once it read every event
+	// queued at its end. With no count it judged the speech on what it had
+	// read, and under load the line's EventAgentText could still wait in the
+	// channel (Sol's run of #226 at 69517483).
+	queued uint64
+}
+
+// EventsQueued is how many events the session has queued
+// (voice.EventCounter).
+func (s *fakeSession) EventsQueued() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.queued
 }
 
 func (s *fakeSession) Say(ctx context.Context, text string, mode SayMode) error {
@@ -539,6 +552,7 @@ func (s *fakeSession) send(kind EventKind, text string) {
 	}
 	select {
 	case s.events <- e:
+		s.queued++
 	default:
 	}
 }
@@ -615,6 +629,7 @@ type fakeConcierge struct {
 	exchanges []Exchange
 	cancelled chan time.Time
 	spoken    []string
+	dropped   []string
 	asked     chan string
 	heard     []heardCall
 	// answerErr is what each Answer returns once its lines are said.
@@ -635,8 +650,6 @@ type fakeConcierge struct {
 	// afterLines, when set, holds Answer's return, after its lines are
 	// said, until it is closed.
 	afterLines chan struct{}
-	// toolsUnreachable makes every tool answer as with Dispatch out of reach.
-	toolsUnreachable bool
 	// turnErrs, when set, is what Answer returns for each turn it holds,
 	// saying nothing, as the Concierge does for side talk.
 	turnErrs map[string]error
@@ -644,6 +657,9 @@ type fakeConcierge struct {
 	// said, as the Concierge sets Exchange.Outcome and IssueKey.
 	outcome  QuestionOutcome
 	issueKey string
+	// onAnswer, when set, runs at the start of each Answer with the
+	// exchange the Concierge got, as its model's tools read it.
+	onAnswer func(x *Exchange)
 }
 
 func (c *fakeConcierge) Heard(ctx context.Context, x *Exchange, words string) {
@@ -662,15 +678,15 @@ func newFakeConcierge(lines ...string) *fakeConcierge {
 	return &fakeConcierge{lines: lines, answers: make(chan PendingAnswer, 8), cancelled: make(chan time.Time, 8), asked: make(chan string, 8)}
 }
 
-func (c *fakeConcierge) Tools(x *Exchange) ToolRunner {
-	return fakeTools{unreachable: c.toolsUnreachable}
-}
-
 func (c *fakeConcierge) Answer(ctx context.Context, x *Exchange, turn string, say SayFunc) error {
 	c.mu.Lock()
 	c.turns = append(c.turns, turn)
 	c.exchanges = append(c.exchanges, *x)
+	onAnswer := c.onAnswer
 	c.mu.Unlock()
+	if onAnswer != nil {
+		onAnswer(x)
+	}
 	c.asked <- turn
 	c.mu.Lock()
 	turnErr, saysNothing := c.turnErrs[turn]
@@ -737,6 +753,26 @@ func (c *fakeConcierge) Spoken(ctx context.Context, taskID string) error {
 	return nil
 }
 
+// Holds is false for a task the fake was told was dropped (Dropped).
+func (c *fakeConcierge) Holds(_ context.Context, taskID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !slices.Contains(c.dropped, taskID)
+}
+
+func (c *fakeConcierge) Dropped(ctx context.Context, taskID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dropped = append(c.dropped, taskID)
+	return nil
+}
+
+func (c *fakeConcierge) droppedIDs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.dropped...)
+}
+
 func (c *fakeConcierge) QuestionsAsked() uint64 { return 0 }
 
 func (c *fakeConcierge) NeverMind(ctx context.Context, sessionID string, _ uint64) (bool, error) {
@@ -773,18 +809,6 @@ func (c *fakeConcierge) spokenIDs() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]string(nil), c.spoken...)
-}
-
-// fakeTools answers every tool with {}, or, with unreachable set, as the
-// Concierge answers when Dispatch is out of reach: its result and an error
-// that wraps ErrUnreachable.
-type fakeTools struct{ unreachable bool }
-
-func (t fakeTools) Run(context.Context, ToolCall) (json.RawMessage, error) {
-	if t.unreachable {
-		return json.RawMessage(`{"error":"I cannot reach Dispatch yet."}`), fmt.Errorf("concierge: %w", ErrUnreachable)
-	}
-	return json.RawMessage(`{}`), nil
 }
 
 // events records the /ws notifications.
