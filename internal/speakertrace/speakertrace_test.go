@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
 	"runtime"
 	"runtime/trace"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -63,43 +67,134 @@ func passIt(mu *sync.Mutex) {
 	mu.Unlock()
 }
 
-// crowd readies a crowd that keeps the mixer runnable but not run for about
-// d, once the stall it returns runs: sixteen goroutines for each of Go's
-// processors, computing until d is up, beside the mixer, which computes a
-// millisecond at a time and yields after each. With the crowd the mixer waits
-// behind it for a processor after each yield, runnable, for most of the
-// stall; with no crowd it computes nearly all of it, which the reader names
-// running, so its runnable time comes from the crowd. Two other mixers fail
-// one way or the other: one that yields at once in a loop has a turn mostly
-// runnable with no crowd at all, from its own scheduling; one that computes
-// without yielding holds a processor for Go's whole 10 ms slice each time,
-// and under load Linux took its thread away for long enough to make the turn
-// mostly running. The goroutines start here, before the trace, and wait for
-// the stall: started inside it, they were the mixer computing, 4,608 of them
-// on a machine with 288 processors, and at a load of 400 a turn that failed
-// spent 94 of its 188 ms running. It leaves GOMAXPROCS alone: changing it
-// stops the world under the trace.
-func crowd(d time.Duration) (stall func()) {
+// crowd readies a crowd that keeps the mixer runnable but not run, once the
+// stall it returns runs: sixteen goroutines for each of Go's processors,
+// computing until the stall ends, beside the mixer, which computes a tenth of
+// a millisecond at a time and yields after each. With the crowd the mixer
+// waits behind it for a processor after each yield, runnable; with no crowd
+// it computes nearly the whole stall, which the reader names running, so its
+// runnable time comes from the crowd. Two other mixers fail one way or the
+// other: one that yields at once in a loop has a turn mostly runnable with no
+// crowd at all, from its own scheduling; one that computes without yielding
+// holds a processor for Go's whole 10 ms slice each time, and under load
+// Linux took its thread away for long enough to make the turn mostly
+// running.
+//
+// Linux can take the mixer's thread away while Go counts the mixer running,
+// and the trace records that time as running: Go cannot tell it apart. So the
+// crowd lets the processors go only once the mixer has waited at its yields
+// for at least d in all, and for at least twice as long as all the rest of
+// the stall, which it counts as running, whatever Linux took of it; or else
+// after crowdLimit. Time Linux takes while the mixer computes only makes the
+// stall longer, and so does a wait after Go preempts the mixer, which the
+// mixer does not count. The crowd, not the mixer, ends the stall: the mixer
+// learns its wait is long enough only when a processor takes it again, and
+// one such wait outlasted the speaker trace's 3 s window in internal/audio.
+// What the crowd cannot see is time the mixer's thread loses just after Go
+// hands the mixer a processor, before the mixer can note it: counted here as
+// waiting, it is running in the trace. With Go on crowdProcs processors,
+// below, that time is a wait for a CPU, a few milliseconds.
+//
+// Each of the crowd looks at the mixer's state once a millisecond. Under the
+// race detector, every look goes through the detector along with the mixer's
+// own notes of its state, and a crowd that looked without pause kept
+// internal/audio's mixer from running for 0.2 to 0.8 s at a time, which the
+// trace counts as running, on a machine with no load added.
+//
+// The goroutines start here, before the trace, and wait for the stall:
+// started inside it, they were the mixer computing, 4,608 of them on a
+// machine with 288 processors, and at a load of 400 a turn that failed spent
+// 94 of its 188 ms running. t's cleanup lets them go, if the stall never ran,
+// and waits for them to leave, so none is left behind. internal/audio's
+// speaker trace control crowds its mixer the same way.
+//
+// Go has at most crowdProcs processors where a crowd runs: the subtest that
+// uses it runs in a process of its own (inProcs). With all 288 of a
+// machine's, the crowd was 288 threads computing at once, and with a CPU hog
+// on every core most of internal/audio's test process's threads slept in the
+// kernel for up to 0.8 s at a time, waiting on the lock that guards the
+// process's memory map, its mixer's thread among them while the trace counted
+// the mixer running.
+func crowd(t *testing.T, d time.Duration) (stall func()) {
 	start := make(chan struct{})
-	var deadline time.Time
+	release := sync.OnceFunc(func() { close(start) })
+	var (
+		began time.Time
+		done  atomic.Bool
+		// yielded is, while the mixer waits for a processor, how long it
+		// had run since began when it yielded; 0 while it runs.
+		yielded atomic.Int64
+	)
 	var spinning sync.WaitGroup
 	for range 16 * runtime.GOMAXPROCS(0) {
 		spinning.Go(func() {
 			<-start
-			for time.Now().Before(deadline) {
+			for !done.Load() {
+				for end := time.Now().Add(time.Millisecond); time.Now().Before(end); {
+				}
+				elapsed := time.Since(began)
+				ran := time.Duration(yielded.Load())
+				waited := elapsed - ran
+				if elapsed >= crowdLimit || ran != 0 && waited >= d && waited >= 2*ran && yielded.Load() == int64(ran) {
+					done.Store(true)
+				}
 			}
 		})
 	}
-	return func() {
-		deadline = time.Now().Add(d)
-		close(start)
-		for time.Now().Before(deadline) {
-			for end := time.Now().Add(time.Millisecond); time.Now().Before(end); {
-			}
-			runtime.Gosched()
-		}
+	t.Cleanup(func() {
+		done.Store(true)
+		release()
 		spinning.Wait()
+	})
+	return func() {
+		began = time.Now()
+		release() // readying the crowd is the mixer running
+		var waited time.Duration
+		for !done.Load() && time.Since(began) < crowdLimit {
+			for end := time.Now().Add(100 * time.Microsecond); time.Now().Before(end); {
+			}
+			ran := time.Since(began) - waited
+			yielded.Store(int64(ran))
+			runtime.Gosched()
+			yielded.Store(0)
+			waited = time.Since(began) - ran
+		}
+		done.Store(true)
 	}
+}
+
+// crowdProcs, crowdLimit and inProcs are internal/audio's: the processors Go
+// has where a crowd runs; the end of a stall in which the mixer never waited
+// enough, whose turn must fit the speaker trace's 3 s window there; and how a
+// subtest runs in a process of its own whose Go has that many processors.
+const (
+	crowdProcs = 2
+	crowdLimit = 1500 * time.Millisecond
+)
+
+func inProcs(t *testing.T, procs int) bool {
+	t.Helper()
+	if runtime.GOMAXPROCS(0) <= procs {
+		return false
+	}
+	var run []string
+	for name := range strings.SplitSeq(t.Name(), "/") {
+		run = append(run, "^"+regexp.QuoteMeta(name)+"$")
+	}
+	args := []string{"-test.run=" + strings.Join(run, "/"), "-test.count=1", "-test.v"}
+	if deadline, ok := t.Deadline(); ok {
+		args = append(args, "-test.timeout="+time.Until(deadline).String())
+	}
+	cmd := exec.Command(os.Args[0], args...)
+	cmd.Env = append(os.Environ(), fmt.Sprintf("GOMAXPROCS=%d", procs))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s, in a process with %d processors: %v\n%s", t.Name(), procs, err, out)
+	}
+	if !bytes.Contains(out, []byte("--- PASS: "+t.Name()+" (")) {
+		t.Fatalf("%s did not run in the process with %d processors:\n%s", t.Name(), procs, out)
+	}
+	return true
 }
 
 // liveHeap is a heap that takes long to mark: eight arrays of a million
@@ -148,9 +243,12 @@ func TestReadNamesWhatHeldTheMixer(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		stall func(mu *sync.Mutex)
-		// ready, when set, readies the stall before the trace starts, and
-		// returns it.
-		ready func() (stall func())
+		// ready, when set, readies the stall on the subtest's t before the
+		// trace starts, and returns it.
+		ready func(t *testing.T) (stall func())
+		// procs, when set, is how many processors Go may have in the
+		// process that runs the subtest (inProcs).
+		procs int
 		want  []string
 	}{
 		{name: "the lock held", stall: func(mu *sync.Mutex) {
@@ -166,14 +264,17 @@ func TestReadNamesWhatHeldTheMixer(t *testing.T) {
 			time.Sleep(20 * time.Millisecond) // passIt queues for the lock before the mixer does
 		}, want: []string{"the Output's lock", "passIt", "holdIt"}},
 		{name: "a sleep in the write", stall: func(*sync.Mutex) { time.Sleep(150 * time.Millisecond) }, want: []string{"a sleep inside " + regionFault}},
-		{name: "no processor free", ready: func() func() { return crowd(150 * time.Millisecond) }, want: []string{"runnable but not run", "inside " + regionFault}},
+		{name: "no processor free", ready: func(t *testing.T) func() { return crowd(t, 150*time.Millisecond) }, procs: crowdProcs, want: []string{"runnable but not run", "inside " + regionFault}},
 		{name: "garbage collection", stall: func(*sync.Mutex) { collect(150 * time.Millisecond) }, want: []string{"garbage collection", "inside " + regionFault, "the collector marked for"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.procs != 0 && inProcs(t, tc.procs) {
+				return
+			}
 			liveHeap() // built before the stall, not in it
 			stall := tc.stall
 			if tc.ready != nil {
-				ready := tc.ready()
+				ready := tc.ready(t)
 				stall = func(*sync.Mutex) { ready() }
 			}
 			var mu sync.Mutex

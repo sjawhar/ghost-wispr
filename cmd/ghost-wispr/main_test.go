@@ -867,6 +867,16 @@ func TestKeptRawWarningSizeNeverWraps(t *testing.T) {
 	if strconv.IntSize < 64 {
 		t.Skip("budgets past 2^31 MB need a 64-bit int")
 	}
+	// runPasses runs refreshKeptRawRecordings' first pass at once, through
+	// directBackground, which runs it whatever the context, and returns once
+	// the context has ended: on ended the call is that one pass, run here,
+	// and the test waits for the pass, not for a time. Run in the background
+	// under testWait, the store's migration came inside the wait, and on a
+	// loaded machine it alone outran the bound. The pass only reads the
+	// store, so one store serves every budget.
+	kept := newKeptRecordings(openKeptStore(t), audio.NewRecorder(t.TempDir()), t.TempDir(), nil, nil)
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
 	for _, tc := range []struct {
 		budgetMB int64
 		want     int64
@@ -878,19 +888,13 @@ func TestKeptRawWarningSizeNeverWraps(t *testing.T) {
 		{budgetMB: 0, want: 0},
 	} {
 		var cache atomic.Pointer[server.KeptRawRecordings]
-		ctx, cancel := context.WithCancel(context.Background())
-		refreshed := goDone(func() {
-			refreshKeptRawRecordings(ctx, directBackground{}, newKeptRecordings(openKeptStore(t), audio.NewRecorder(t.TempDir()), t.TempDir(), nil, nil), func() int { return int(tc.budgetMB) }, &cache, time.Hour)
-		})
-		for deadline := time.Now().Add(testWait); cache.Load() == nil; time.Sleep(time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatal("kept raw recordings never cached")
-			}
+		refreshKeptRawRecordings(ended, directBackground{}, kept, func() int { return int(tc.budgetMB) }, &cache, time.Hour)
+		got := cache.Load()
+		if got == nil {
+			t.Fatal("kept raw recordings never cached")
 		}
-		cancel()
-		<-refreshed
-		if got := cache.Load().WarnBytes; got != tc.want {
-			t.Errorf("a %d MB budget warns from %d bytes, want %d", tc.budgetMB, got, tc.want)
+		if got.WarnBytes != tc.want {
+			t.Errorf("a %d MB budget warns from %d bytes, want %d", tc.budgetMB, got.WarnBytes, tc.want)
 		}
 	}
 }
