@@ -126,7 +126,7 @@ func newReplayRig(ctx context.Context, cfg *config.Config, scratch string, deps 
 		defer close(r.watching)
 		r.speaker.watch(watchCtx)
 	}()
-	textVoice := replayVoice{Voice: voicetts.New(&silentEngine{log: log}), log: log}
+	textVoice := replayVoice{SupervisedVoice: voicetts.New(&silentEngine{log: log}), log: log}
 	if err := startVoice(withConciergeHooks(&voiceDeps{
 		output:      r.output,
 		speaker:     r.speaker,

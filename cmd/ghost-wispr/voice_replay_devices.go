@@ -78,7 +78,7 @@ type replayVoice struct {
 
 // Engine names the voice as voice A does (voice.NamedEngine).
 func (v replayVoice) Engine() string {
-	if named, ok := v.Voice.(voice.NamedEngine); ok {
+	if named, ok := v.SupervisedVoice.(voice.NamedEngine); ok {
 		return named.Engine()
 	}
 	return ""
@@ -96,7 +96,7 @@ type textVoiceSession interface {
 // exactly a textVoiceSession is refused: the wrap would hide from the
 // Supervisor what it now reports, and the replay drift from the unit.
 func (v replayVoice) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
-	opened, err := v.Voice.Open(ctx, x)
+	opened, err := v.SupervisedVoice.Open(ctx, x)
 	if err != nil {
 		return nil, err
 	}
