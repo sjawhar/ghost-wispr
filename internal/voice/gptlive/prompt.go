@@ -22,13 +22,8 @@ const (
 
 func backendInstructions(functions []tools.Function) string {
 	declared := make(map[string]bool, len(functions))
-	codeRoutes := make([]string, 0, len(functions))
 	for i := range functions {
-		name := functions[i].Name
-		declared[name] = true
-		if strings.Contains(name, "github") || strings.Contains(name, "code") {
-			codeRoutes = append(codeRoutes, name)
-		}
+		declared[functions[i].Name] = true
 	}
 
 	lines := []string{
@@ -47,9 +42,19 @@ func backendInstructions(functions []tools.Function) string {
 	if !declared["ask_agent"] {
 		lines = append(lines, "Wispr cannot yet message an agent.")
 	}
-	if len(codeRoutes) != 0 && declared["ask_agent"] && declared["file_issue"] {
-		lines = append(lines, "Before GitHub results, route a code or GitHub question through ask_agent and file_issue.")
-		lines = append(lines, "After GitHub results, use "+strings.Join(codeRoutes, ", ")+" only for a code-search question.")
+	routes := make([]string, 0, 2)
+	if declared["ask_agent"] {
+		routes = append(routes, "ask_agent to reach the agent that owns the work")
+	}
+	if declared["file_issue"] {
+		routes = append(routes, "file_issue so it becomes an issue")
+	}
+	if len(routes) != 0 {
+		question := "any question of code or GitHub"
+		if declared["github_file"] || declared["github_pulls"] || declared["github_pull"] || declared["github_commits"] {
+			question = "a question that needs a code search"
+		}
+		lines = append(lines, "For "+question+", use "+strings.Join(routes, ", or ")+".")
 	}
 	return strings.Join(lines, "\n")
 }
@@ -113,16 +118,24 @@ func keepNewest(items []initialItem, used *int, room int) []initialItem {
 	kept := make([]initialItem, 0, min(room, len(items)))
 	for i := len(items) - 1; i >= 0 && len(kept) < room; i-- {
 		item := items[i]
-		tokens := seedTokens(item.Content[0].Text)
-		if tokens > maxSeedTokens-*used {
+		text := item.Content[0].Text
+		roomBytes := maxSeedTokens - *used
+		if roomBytes == 0 {
 			break
 		}
-		*used += tokens
+		if len(text) > roomBytes {
+			start := len(text) - roomBytes
+			for start < len(text) && !utf8.RuneStart(text[start]) {
+				start++
+			}
+			text = text[start:]
+			item.Content[0].Text = text
+		}
+		if text == "" {
+			break
+		}
+		*used += len(text)
 		kept = append(kept, item)
 	}
 	return kept
 }
-
-// seedTokens treats each Unicode code point as one token, a conservative
-// bound that needs no model-specific tokenizer.
-func seedTokens(text string) int { return utf8.RuneCountInString(text) }

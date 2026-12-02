@@ -1,6 +1,7 @@
 package gptlive_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -52,8 +53,8 @@ func TestTheSessionDeclaresResponsesDelegationWithTheTools(t *testing.T) {
 		{
 			name:      "S3 agents",
 			functions: s3,
-			contains:  []string{"For work owned by an agent, use agents, ask_agent, tell_agent.", "Wispr cannot yet write to Dispatch."},
-			absent:    []string{"Wispr cannot yet message an agent.", "file_issue", "github_file", "becomes issue"},
+			contains:  []string{"For work owned by an agent, use agents, ask_agent, tell_agent.", "Wispr cannot yet write to Dispatch.", "For any question of code or GitHub, use ask_agent to reach the agent that owns the work."},
+			absent:    []string{"Wispr cannot yet message an agent.", "file_issue", "github_file", "becomes an issue"},
 		},
 		{
 			name:      "partial agent routes",
@@ -64,14 +65,38 @@ func TestTheSessionDeclaresResponsesDelegationWithTheTools(t *testing.T) {
 		{
 			name:      "S4 issues",
 			functions: s4,
-			contains:  []string{"For work that is too long for the meeting, use file_issue.", "For work owned by an agent, use agents, ask_agent, tell_agent."},
-			absent:    []string{"Wispr cannot yet write to Dispatch.", "Wispr cannot yet message an agent.", "github_file"},
+			contains:  []string{"For work that is too long for the meeting, use file_issue.", "For work owned by an agent, use agents, ask_agent, tell_agent.", "For any question of code or GitHub, use ask_agent to reach the agent that owns the work, or file_issue so it becomes an issue."},
+			absent:    []string{"Wispr cannot yet write to Dispatch.", "Wispr cannot yet message an agent.", "github_file", "a question that needs a code search"},
 		},
 		{
 			name:      "S7 code and GitHub",
 			functions: s7,
-			contains:  []string{"Before GitHub results, route a code or GitHub question through ask_agent and file_issue.", "After GitHub results, use github_file, github_pulls, github_pull, github_commits only for a code-search question."},
-			absent:    []string{"undeclared_route"},
+			contains:  []string{"For a question that needs a code search, use ask_agent to reach the agent that owns the work, or file_issue so it becomes an issue."},
+			absent:    []string{"For any question of code or GitHub", "Before GitHub results", "After GitHub results"},
+		},
+		{
+			name:      "ask agent only",
+			functions: set("ask_agent"),
+			contains:  []string{"For any question of code or GitHub, use ask_agent to reach the agent that owns the work.", "Wispr cannot yet write to Dispatch."},
+			absent:    []string{"For work owned by an agent", "file_issue", "tell_agent", "becomes an issue", "Wispr cannot yet message an agent."},
+		},
+		{
+			name:      "file issue only",
+			functions: set("file_issue"),
+			contains:  []string{"For any question of code or GitHub, use file_issue so it becomes an issue.", "Wispr cannot yet message an agent."},
+			absent:    []string{"ask_agent", "the agent that owns the work", "Wispr cannot yet write to Dispatch."},
+		},
+		{
+			name:      "GitHub without a send route",
+			functions: set("github_file", "github_pulls", "github_pull", "github_commits"),
+			contains:  []string{"Wispr cannot yet write to Dispatch.", "Wispr cannot yet message an agent."},
+			absent:    []string{"For any question of code or GitHub", "a question that needs a code search", "ask_agent", "file_issue"},
+		},
+		{
+			name:      "unrelated function with code in its name",
+			functions: set("ask_agent", "decode_audio"),
+			contains:  []string{"For any question of code or GitHub, use ask_agent to reach the agent that owns the work."},
+			absent:    []string{"a question that needs a code search", "decode_audio"},
 		},
 	}
 
@@ -107,6 +132,9 @@ func TestTheSessionDeclaresResponsesDelegationWithTheTools(t *testing.T) {
 					t.Errorf("delegation does not declare function %q", want.Name)
 				}
 			}
+			if err := checkPromptRoutes(responses.Instructions, tc.functions); err != nil {
+				t.Error(err)
+			}
 			for _, want := range tc.contains {
 				if !strings.Contains(responses.Instructions, want) {
 					t.Errorf("backend instructions do not contain %q:\n%s", want, responses.Instructions)
@@ -127,10 +155,16 @@ func TestAFunctionCallRunsAndItsResultContinuesTheResponse(t *testing.T) {
 
 	conn.DelegationCreated("delegation-1", "response-1")
 	conn.ResponseCreated("delegation-1", "response-1")
-	conn.FunctionCall("delegation-1", "call-1", "dispatch_search", json.RawMessage(`{"query":"INFRA-7459"}`))
+	conn.FunctionCall("delegation-1", "call-1", "dispatch_search", json.RawMessage(`{"query":"a \"quoted\" question\nwith Unicode 界"}`))
 	call := waitEvent(t, conversation, voice.Call)
-	if call.Call.ID != "call-1" || call.Call.Name != "dispatch_search" || string(call.Call.Args) != `{"query":"INFRA-7459"}` {
-		t.Fatalf("call = %+v, want the delegated dispatch search", call.Call)
+	var args struct {
+		Query string `json:"query"`
+	}
+	if err := json.Unmarshal(call.Call.Args, &args); err != nil {
+		t.Fatalf("function argument string was not decoded to JSON: %s: %v", call.Call.Args, err)
+	}
+	if call.Call.ID != "call-1" || call.Call.Name != "dispatch_search" || args.Query != "a \"quoted\" question\nwith Unicode 界" {
+		t.Fatalf("call = %+v, query = %q, want the decoded delegated search", call.Call, args.Query)
 	}
 	if err := conversation.Answer(context.Background(), call.Call.ID, tools.Result{Status: tools.StatusOK, Output: "The issue is in progress."}); err != nil {
 		t.Fatalf("Answer: %v", err)
@@ -435,5 +469,5 @@ func samePrefix(got, want []byte) bool {
 	if len(got) > len(want) {
 		got = got[:len(want)]
 	}
-	return len(got) > 0 && string(got) == string(want[:len(got)])
+	return len(got) > 0 && bytes.Equal(got, want[:len(got)])
 }

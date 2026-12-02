@@ -35,11 +35,11 @@ const liveSentence = "The meeting chose the blue design."
 // and the speak API's clip for tts.model and for each model
 // GHOST_WISPR_LIVE_TTS_MODELS adds (provider/model, comma-separated), a batch
 // transcription and a live transcription of the first clip, which must each
-// hear its words, and a session of voice C and of voice B, which must each
-// open. Live transcription and the voices are skipped only when their
-// provider is not configured (voice B: when voice.gptlive.model's provider
-// does not sign in). It logs each answer and how long it took. It runs only
-// when GHOST_WISPR_LIVE_PROVIDERS=1:
+// hear its words, and a session of voice C, which must open. Voice B must
+// return the temporary S1-6 bridge refusal. Live transcription and voice C
+// are skipped only when their provider is not configured; voice B is skipped
+// when voice.gptlive.model's provider does not sign in.
+// It runs only when GHOST_WISPR_LIVE_PROVIDERS=1:
 //
 //	GHOST_WISPR_LIVE_PROVIDERS=1 GHOST_WISPR_LIVE_CONFIG=ghost-wispr.yaml go test -run TestLiveEveryRole -v ./cmd/ghost-wispr
 //
@@ -280,8 +280,19 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		openLiveVoice(ctx, t, "voice B on "+ref, v)
+		expectVoiceBBridgeRefusal(ctx, t, v)
 	})
+}
+
+func expectVoiceBBridgeRefusal(ctx context.Context, t *testing.T, v voice.SupervisedVoice) {
+	t.Helper()
+	session, err := v.Open(ctx, &voice.Exchange{SessionID: "live-providers", Out: silentOutput{}, Tools: unreachableTools{errors.New("no tools in this test")}})
+	if session != nil || err == nil || !strings.Contains(err.Error(), "S1-6") {
+		if session != nil {
+			_ = session.Close()
+		}
+		t.Fatalf("temporary voice B Open = %v, %v; want the S1-6 bridge refusal", session, err)
+	}
 }
 
 // openLiveVoice opens a session of v on its real provider, which must take

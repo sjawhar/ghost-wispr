@@ -321,9 +321,7 @@ func TestVoiceBDefersProviderDialUntilS16(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if session, err := v.Open(ctx, &voice.Exchange{SessionID: "s1", Out: silentOutput{}, Tools: unreachableTools{errors.New("no tools in this test")}}); session != nil || err == nil || !strings.Contains(err.Error(), "S1-6") {
-		t.Fatalf("temporary voice B Open = %v, %v; want the S1-6 bridge refusal", session, err)
-	}
+	expectVoiceBBridgeRefusal(ctx, t, v)
 	select {
 	case call := <-calls:
 		t.Fatalf("temporary voice B dialled %q before S1-6: %+v", call.path, call)

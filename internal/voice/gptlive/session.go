@@ -192,24 +192,22 @@ type speech struct {
 	id       uint64
 	playback *audio.Playback
 
-	mu            sync.Mutex
-	frames        [][]byte
-	texts         []string
-	savedText     strings.Builder
-	savedAt       time.Time
-	delegationIDs []string
-	started       bool
-	stopped       bool
-	wake          chan struct{}
-	done          chan struct{}
-	once          sync.Once
+	mu        sync.Mutex
+	frames    [][]byte
+	texts     []string
+	savedText strings.Builder
+	savedAt   time.Time
+	started   bool
+	stopped   bool
+	wake      chan struct{}
+	done      chan struct{}
+	once      sync.Once
 }
 
 type delegationState struct {
-	handedAt    time.Time
-	responseID  string
-	waiting     bool
-	awaitSpeech bool
+	handedAt   time.Time
+	responseID string
+	waiting    bool
 }
 
 type responseState struct {
@@ -218,6 +216,8 @@ type responseState struct {
 	failed       bool
 	continued    bool
 	calls        map[string]bool
+	speechID     uint64
+	speechDone   bool
 }
 
 type callState struct {
@@ -277,6 +277,9 @@ func (s *session) read() {
 }
 
 func (s *session) handle(event *serverEvent) {
+	if s.ctx.Err() != nil && event.Type != evSessionClosed {
+		return
+	}
 	switch event.Type {
 	case evSessionStarted:
 		s.startOnce.Do(func() { close(s.started) })
@@ -429,9 +432,6 @@ func (s *session) responseTerminal(delegationID string, failed bool, code string
 	}
 	response.terminal = true
 	response.failed = failed
-	if !failed {
-		delegation.awaitSpeech = true
-	}
 	if failed {
 		for callID := range response.calls {
 			response.calls[callID] = true
@@ -439,6 +439,9 @@ func (s *session) responseTerminal(delegationID string, failed bool, code string
 				call.answering, call.answered = false, true
 			}
 		}
+	}
+	if !failed && len(response.calls) == 0 && response.speechID == 0 && s.current != nil {
+		response.speechID = s.current.id
 	}
 	continueResponse := !failed && s.continueLocked(response)
 	s.releaseDelegationLocked(delegationID)
@@ -471,7 +474,11 @@ func (s *session) continueLocked(response *responseState) bool {
 
 func (s *session) releaseDelegationLocked(id string) {
 	delegation := s.delegations[id]
-	if delegation == nil || delegation.waiting || delegation.awaitSpeech {
+	if delegation == nil || delegation.waiting {
+		return
+	}
+	latest := s.responses[delegation.responseID]
+	if latest == nil || (!latest.failed && (len(latest.calls) != 0 || !latest.speechDone)) {
 		return
 	}
 	for _, response := range s.responses {
@@ -488,6 +495,33 @@ func (s *session) releaseDelegationLocked(id string) {
 		}
 	}
 	delete(s.delegations, id)
+}
+
+// Audio has no delegation identifier. Associate each response with the speech
+// received during its no-call answer phase, never an intermediate tool phase.
+func (s *session) observeSpeechLocked(id uint64, dropped bool) {
+	onlyDelegation := len(s.delegations) == 1
+	for delegationID, delegation := range s.delegations {
+		response := s.responses[delegation.responseID]
+		if delegation.waiting || response == nil || len(response.calls) != 0 || response.speechID != 0 && response.speechID != id {
+			continue
+		}
+		if !response.terminal && !onlyDelegation {
+			continue
+		}
+		response.speechID = id
+		response.speechDone = response.speechDone || dropped
+		s.releaseDelegationLocked(delegationID)
+	}
+}
+
+func (s *session) endSpeechLocked(id uint64) {
+	for delegationID, delegation := range s.delegations {
+		if response := s.responses[delegation.responseID]; response != nil && response.speechID == id {
+			response.speechDone = true
+			s.releaseDelegationLocked(delegationID)
+		}
+	}
 }
 
 func appendFragment(text *strings.Builder, at *time.Time, fragment string, now time.Time) {
@@ -593,12 +627,7 @@ func (s *session) outputAudio(delta string) {
 			s.nextSpeech++
 			s.heldSpeech = s.nextSpeech
 		}
-		for delegationID, delegation := range s.delegations {
-			if delegation.awaitSpeech {
-				delegation.awaitSpeech = false
-				s.releaseDelegationLocked(delegationID)
-			}
-		}
+		s.observeSpeechLocked(s.heldSpeech, true)
 		s.mu.Unlock()
 		return
 	}
@@ -608,11 +637,6 @@ func (s *session) outputAudio(delta string) {
 		s.flushHeldLocked()
 		s.nextSpeech++
 		active = &speech{id: s.nextSpeech, playback: s.start.Out.Begin(audio.InputVoice, s.nextSpeech), wake: make(chan struct{}, 1), done: make(chan struct{})}
-		for delegationID, delegation := range s.delegations {
-			if delegation.awaitSpeech {
-				active.delegationIDs = append(active.delegationIDs, delegationID)
-			}
-		}
 		for _, text := range s.pendingSaid {
 			active.texts = append(active.texts, text)
 			appendFragment(&active.savedText, &active.savedAt, text, time.Now())
@@ -622,6 +646,7 @@ func (s *session) outputAudio(delta string) {
 		s.current = active
 		go s.play(active)
 	}
+	s.observeSpeechLocked(active.id, false)
 	active.enqueue(pcm)
 	s.mu.Unlock()
 }
@@ -715,12 +740,7 @@ func (s *session) onSpeech(event audio.SpeechEvent) {
 		s.saveSpeechLocked(active)
 		active.stop()
 		s.current = nil
-		for _, delegationID := range active.delegationIDs {
-			if delegation := s.delegations[delegationID]; delegation != nil {
-				delegation.awaitSpeech = false
-				s.releaseDelegationLocked(delegationID)
-			}
-		}
+		s.endSpeechLocked(id)
 	}
 	s.mu.Unlock()
 	s.emit(&voice.TalkEvent{Kind: voice.SpeechEnded, Speech: id, At: event.At})
@@ -759,17 +779,17 @@ func conservativeChunks(text string, limit int) []string {
 	if text == "" {
 		return nil
 	}
-	chunks := make([]string, 0, utf8.RuneCountInString(text)/limit+1)
-	start, tokens := 0, 0
-	for index := range text {
-		if tokens == limit {
-			chunks = append(chunks, text[start:index])
-			start, tokens = index, 0
+	chunks := make([]string, 0, len(text)/limit+1)
+	for len(text) > limit {
+		end := limit
+		for !utf8.RuneStart(text[end]) {
+			end--
 		}
-		tokens++
+		chunks = append(chunks, text[:end])
+		text = text[end:]
 	}
-	if start < len(text) {
-		chunks = append(chunks, text[start:])
+	if text != "" {
+		chunks = append(chunks, text)
 	}
 	return chunks
 }
@@ -849,18 +869,11 @@ func (s *session) HoldAudio(hold bool) {
 			active.mu.Unlock()
 			active.stop()
 			s.current = nil
-			for _, delegationID := range active.delegationIDs {
-				if delegation := s.delegations[delegationID]; delegation != nil {
-					delegation.awaitSpeech = false
-				}
-			}
+			s.endSpeechLocked(id)
 		}
 	} else {
 		s.flushHeldLocked()
 		s.heldSpeech = 0
-	}
-	for delegationID := range s.delegations {
-		s.releaseDelegationLocked(delegationID)
 	}
 	s.mu.Unlock()
 	for _, text := range texts {
@@ -900,18 +913,36 @@ func (s *session) Saved() []voice.SeedTurn {
 }
 
 func (s *session) Close() error {
-	var result error
-	s.closeOnce.Do(func() {
-		result = s.trySendFor(simpleEvent{Type: evSessionClose}, 100*time.Millisecond)
-		if result == nil {
-			select {
-			case <-s.closedAck:
-			case <-time.After(closeWait):
+	// The write, acknowledgement and teardown share this deadline. The
+	// remaining 100 ms of K1's 500 ms bound is for scheduling and return.
+	deadline := time.Now().Add(closeWait)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	s.cancel()
+	done := make(chan error, 1)
+	go func() {
+		var result error
+		s.closeOnce.Do(func() {
+			result = s.trySendFor(simpleEvent{Type: evSessionClose}, min(100*time.Millisecond, time.Until(deadline)))
+			if result == nil {
+				select {
+				case <-s.closedAck:
+				case <-ctx.Done():
+				}
 			}
-		}
-		s.finishLocked(nil)
-	})
-	return result
+			s.finishLocked(nil)
+		})
+		done <- result
+	}()
+	select {
+	case result := <-done:
+		return result
+	case <-ctx.Done():
+		// Local teardown can wait on Output locks, but the consent close
+		// must not wait on the speaker or an event consumer.
+		_ = s.conn.Close()
+		return nil
+	}
 }
 
 func (s *session) pumpAudio() {
@@ -1020,13 +1051,13 @@ func (s *session) finishLocked(err error) {
 	s.flushHeldLocked()
 	s.mu.Unlock()
 	s.cancel()
+	_ = s.conn.Close()
 	if active != nil {
 		s.start.Out.Cancel(audio.InputVoice)
 	}
 	if s.removeSpeech != nil {
 		s.removeSpeech()
 	}
-	_ = s.conn.Close()
 	var terminalErr *voice.TalkEvent
 	if err != nil && !errors.Is(err, context.Canceled) {
 		select {
