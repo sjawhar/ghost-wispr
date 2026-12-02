@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -10,14 +11,16 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
-// mainFreeAddr gives an address of 127.0.0.1 that nothing listens on now.
-func mainFreeAddr(t *testing.T) string {
+// mainFreeAddr gives an address of host, with a port that nothing listens on
+// now.
+func mainFreeAddr(t *testing.T, host string) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,10 +29,11 @@ func mainFreeAddr(t *testing.T) string {
 	return addr
 }
 
-// mainFreePort gives a port of 127.0.0.1 that nothing listens on now.
+// mainFreePort gives a port that nothing listens on now on any address, as
+// serveBridge binds its health, webhook and audio ports.
 func mainFreePort(t *testing.T) int {
 	t.Helper()
-	_, port, err := net.SplitHostPort(mainFreeAddr(t))
+	_, port, err := net.SplitHostPort(mainFreeAddr(t, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,6 +42,59 @@ func mainFreePort(t *testing.T) int {
 		t.Fatal(err)
 	}
 	return n
+}
+
+// mainServeBridge runs serveBridge on s with free ports, and waits for its
+// health server. A port that another process took between the test's choice
+// and serveBridge's bind is chosen again, up to 5 times; any other early
+// return fails the test. Each probe of the health server gives up after
+// 500 ms, since the process that took its port may accept and never answer.
+// stop ends serveBridge and checks that it returned with no error.
+func mainServeBridge(t *testing.T, s *settings) (stop func()) {
+	t.Helper()
+	probe := &http.Client{Timeout: 500 * time.Millisecond}
+	for try := 1; ; try++ {
+		s.AudioPort, s.WebhookPort, s.HealthPort = mainFreePort(t), mainFreePort(t), mainFreePort(t)
+		s.SigninFrontAddr = mainFreeAddr(t, "127.0.0.1")
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- serveBridge(ctx, s, newLogger(io.Discard, "bridge", slog.LevelDebug)) }()
+		health := "http://127.0.0.1:" + strconv.Itoa(s.HealthPort) + "/healthz"
+		var early error
+		returned := false
+		clockWaitFor(t, func() bool {
+			select {
+			case early = <-done:
+				returned = true
+				return true
+			default:
+			}
+			resp, err := probe.Get(health)
+			if err != nil {
+				return false
+			}
+			_ = resp.Body.Close()
+			return resp.StatusCode == http.StatusOK
+		}, "the bridge's health server")
+		if !returned {
+			return func() {
+				cancel()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Errorf("serveBridge: %v", err)
+					}
+				case <-time.After(30 * time.Second):
+					t.Error("serveBridge did not return after its context ended")
+				}
+			}
+		}
+		cancel()
+		if !errors.Is(early, syscall.EADDRINUSE) || try == 5 {
+			t.Fatalf("serveBridge returned %v before its servers were up (try %d)", early, try)
+		}
+		t.Logf("try %d: %v; choosing the ports again", try, early)
+	}
 }
 
 // TestServeBridgeServesTheSignInFrontOnlyWithItsSetting holds serveBridge's
@@ -93,43 +150,15 @@ func TestServeBridgeServesTheSignInFrontOnlyWithItsSetting(t *testing.T) {
 	for _, on := range []bool{true, false} {
 		t.Run("GHOST_WISPR_SIGNIN_FRONT on "+strconv.FormatBool(on), func(t *testing.T) {
 			s := settings{
-				PiAddress: mainFreeAddr(t), PiName: "pi.example.com", PiAudience: "https://pi.example.com",
+				PiAddress: mainFreeAddr(t, "127.0.0.1"), PiName: "pi.example.com", PiAudience: "https://pi.example.com",
 				OrgDomains: []string{"example.com"}, CalendarUser: dwdBotUser,
 				AttendeeURL: web.URL, AttendeeAPIKey: "api-key", WebhookSecret: webhookTestSecret, BridgeKey: []byte("bridge-key"),
 				TLSCert: certPEM, TLSKeyFile: keyFile,
-				AudioPort: mainFreePort(t), WebhookPort: mainFreePort(t), HealthPort: mainFreePort(t),
 				DelegationScope: "https://www.googleapis.com/auth/meetings.space.created",
-				SigninFront:     on, SigninFrontAddr: mainFreeAddr(t),
-				MetadataURL: md.URL,
+				SigninFront:     on,
+				MetadataURL:     md.URL,
 			}
-			ctx, cancel := context.WithCancel(t.Context())
-			done := make(chan error, 1)
-			go func() { done <- serveBridge(ctx, &s, newLogger(io.Discard, "bridge", slog.LevelDebug)) }()
-			defer func() {
-				cancel()
-				select {
-				case err := <-done:
-					if err != nil {
-						t.Errorf("serveBridge: %v", err)
-					}
-				case <-time.After(30 * time.Second):
-					t.Error("serveBridge did not return after its context ended")
-				}
-			}()
-			health := "http://127.0.0.1:" + strconv.Itoa(s.HealthPort) + "/healthz"
-			clockWaitFor(t, func() bool {
-				select {
-				case err := <-done:
-					t.Fatalf("serveBridge returned %v before its servers were up", err)
-				default:
-				}
-				resp, err := http.Get(health)
-				if err != nil {
-					return false
-				}
-				_ = resp.Body.Close()
-				return resp.StatusCode == http.StatusOK
-			}, "the bridge's health server")
+			defer mainServeBridge(t, &s)()
 
 			get := func(target string) (int, string, error) {
 				resp, err := client.Get(target)
