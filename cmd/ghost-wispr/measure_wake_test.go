@@ -164,6 +164,33 @@ func shortMeasurementStatusBackgroundPoll(t *testing.T) {
 	})
 }
 
+func TestMeasurementStatusReportsFailedPollWhenStopped(t *testing.T) {
+	shortMeasurementStatusBackgroundPoll(t)
+	pollStarted := make(chan struct{})
+	release := make(chan struct{})
+	status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(pollStarted)
+		<-release
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(status.Close)
+
+	s := newMeasurementStatus(status.URL)
+	stop := s.startPolling()
+	<-pollStarted
+	done := make(chan error, 1)
+	go func() { done <- stop() }()
+	select {
+	case err := <-done:
+		t.Fatalf("stop returned before the poll completed: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "status: HTTP 503") {
+		t.Fatalf("stop error = %v, want status HTTP 503", err)
+	}
+}
+
 // TestMeasureWakeRefusesWhileRecording fails if a measurement can inspect
 // audio after /api/status says the recorder is recording. It must stop before
 // it reads the requested audio or opens a detector.

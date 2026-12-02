@@ -131,14 +131,18 @@ func runMeasureWake(args []string, stdout, stderr io.Writer, detector func(*opti
 	}
 	o.status = newMeasurementStatus(o.statusURL)
 	stopPolling := o.status.startPolling()
-	defer stopPolling()
 	verdict, err := measure(&o, stdout)
+	pollErr := stopPolling()
 	if err != nil {
 		if o.status.Failed(err) {
 			_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
 		} else {
 			_, _ = fmt.Fprintf(stderr, "measure wake: %v\n", err)
 		}
+		return 1
+	}
+	if pollErr != nil {
+		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", pollErr)
 		return 1
 	}
 	_, _ = fmt.Fprintln(stdout, verdict)
@@ -201,7 +205,7 @@ func newMeasurementStatus(url string) *measurementStatus {
 }
 
 // startPolling keeps status checks active while a detector blocks in stage 2.
-func (s *measurementStatus) startPolling() func() {
+func (s *measurementStatus) startPolling() func() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -217,9 +221,10 @@ func (s *measurementStatus) startPolling() func() {
 			}
 		}
 	}()
-	return func() {
+	return func() error {
 		cancel()
 		<-done
+		return s.Err()
 	}
 }
 
@@ -252,6 +257,15 @@ func (s *measurementStatus) Check(force bool) error {
 	err = s.failure
 	s.mu.Unlock()
 	return err
+}
+
+func (s *measurementStatus) Err() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failure
 }
 
 func (s *measurementStatus) Failed(err error) bool {
