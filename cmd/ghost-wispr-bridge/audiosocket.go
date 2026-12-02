@@ -30,9 +30,6 @@ const audioSocketPath = "/attendee/audio/"
 // about 1 KB (bots/websocket_payloads.py:35-67).
 const audioSocketReadLimit = 64 << 10
 
-// audioSocketWriteWait bounds one write to Attendee's bot.
-const audioSocketWriteWait = 2 * time.Second
-
 // audioIn is one audio message from Attendee's bot.
 type audioIn struct {
 	Mixed         bool   // realtime_audio.mixed (24 kHz); false: per_participant (16 kHz)
@@ -51,7 +48,7 @@ var errAudioSocketDown = errors.New("no bot is connected to the audio socket")
 type botOutput interface {
 	Register(nonce string)
 	Retire(nonce string)
-	SendBotOutput(pcm []int16) error
+	SendBotOutput(pcm []int16, by time.Time) error
 }
 
 // audioSocket is the socket Attendee's bot dials, once for its mixed and its
@@ -263,9 +260,11 @@ func (s *audioSocket) read(ctx context.Context, conn *websocket.Conn, nonce stri
 
 // SendBotOutput sends pcm, 24 kHz PCM16 mono, to the bot's microphone as one
 // realtime_audio.bot_output message (Attendee's realtime audio docs;
-// bots/bot_controller/bot_controller.py:1949-1952). It is an error while no
-// bot is connected; a failed write closes the connection.
-func (s *audioSocket) SendBotOutput(pcm []int16) error {
+// bots/bot_controller/bot_controller.py:1949-1952). The write must end by
+// by, a time on the bridge's clock, or it fails. It is an error while no bot
+// is connected; a failed write closes the connection, which a cut-off frame
+// leaves unusable.
+func (s *audioSocket) SendBotOutput(pcm []int16, by time.Time) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
@@ -283,7 +282,7 @@ func (s *audioSocket) SendBotOutput(pcm []int16) error {
 	s.out = append(s.out, `","sample_rate":`...)
 	s.out = strconv.AppendInt(s.out, botMixedRate, 10)
 	s.out = append(s.out, "}}"...)
-	_ = conn.SetWriteDeadline(time.Now().Add(audioSocketWriteWait))
+	_ = conn.SetWriteDeadline(time.Now().Add(by.Sub(s.now())))
 	if err := conn.WriteMessage(websocket.TextMessage, s.out); err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("write bot output: %w", err)

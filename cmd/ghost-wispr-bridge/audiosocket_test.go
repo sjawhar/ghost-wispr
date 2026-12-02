@@ -189,7 +189,7 @@ func TestTheBridgeSendsOnlyAudioOnTheSocket(t *testing.T) {
 
 	frames := [][]int16{audiosocketRamp(480, 1), audiosocketRamp(480, -9000), make([]int16, 480)}
 	for i, f := range frames {
-		if err := sock.SendBotOutput(f); err != nil {
+		if err := sock.SendBotOutput(f, audiosocketNow.Add(2*time.Second)); err != nil {
 			t.Fatalf("SendBotOutput %d: %v", i, err)
 		}
 	}
@@ -266,7 +266,7 @@ func TestTheAudioSocketTakesOnlyARegisteredBotsSecret(t *testing.T) {
 	if sock.Connected() {
 		t.Fatal("Connected before any connection")
 	}
-	if err := sock.SendBotOutput(make([]int16, 480)); err == nil {
+	if err := sock.SendBotOutput(make([]int16, 480), audiosocketNow.Add(2*time.Second)); err == nil {
 		t.Error("SendBotOutput with no connection returned no error")
 	}
 	for _, path := range []string{
@@ -297,7 +297,7 @@ func TestTheAudioSocketTakesOnlyARegisteredBotsSecret(t *testing.T) {
 		t.Fatalf("dial a nonce registered after the start: %v", err)
 	}
 	clockWaitFor(t, sock.Connected, "Connected after the connection")
-	if err := sock.SendBotOutput(make([]int16, 480)); err != nil {
+	if err := sock.SendBotOutput(make([]int16, 480), audiosocketNow.Add(2*time.Second)); err != nil {
 		t.Errorf("SendBotOutput on the connection: %v", err)
 	}
 	_ = conn.Close()

@@ -10,8 +10,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"io"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"slices"
@@ -20,20 +23,37 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
+// measureSend is one send of the measuring bot's output: the clock's time
+// when it began, the time by which it had to end, and its samples.
+type measureSend struct {
+	at, by time.Time
+	pcm    []int16
+}
+
 // measureOutput is the measuring bot's audio socket as the measuring bot
-// uses it: the nonces registered and retired, and every sample sent as its
-// bot_output, the first measureOutputKept of them kept.
+// uses it: the nonces registered and retired, and every send. From
+// blockFrom on (zero: never), each send waits until the clock reaches its
+// deadline and then fails, as a write to a bot that reads nothing does;
+// entered closes at the first such send.
 type measureOutput struct {
+	clk       *fakeClock
+	blockFrom time.Time
+	entered   chan struct{}
+
 	mu         sync.Mutex
 	registered []string
 	retired    []string
-	pcm        []int16
-	samples    int
+	sends      []measureSend
+	enterOnce  sync.Once
 }
 
-const measureOutputKept = 16_000_000
+func newMeasureOutput(clk *fakeClock) *measureOutput {
+	return &measureOutput{clk: clk, entered: make(chan struct{})}
+}
 
 func (o *measureOutput) Register(nonce string) {
 	o.mu.Lock()
@@ -47,20 +67,79 @@ func (o *measureOutput) Retire(nonce string) {
 	o.retired = append(o.retired, nonce)
 }
 
-func (o *measureOutput) SendBotOutput(pcm []int16) error {
+var errMeasureWriteDeadline = errors.New("write bot output: deadline passed")
+
+func (o *measureOutput) SendBotOutput(pcm []int16, by time.Time) error {
+	at := o.clk.Now()
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.samples += len(pcm)
-	if room := measureOutputKept - len(o.pcm); room > 0 {
-		o.pcm = append(o.pcm, pcm[:min(room, len(pcm))]...)
+	o.sends = append(o.sends, measureSend{at: at, by: by, pcm: slices.Clone(pcm)})
+	o.mu.Unlock()
+	if o.blockFrom.IsZero() || at.Before(o.blockFrom) {
+		return nil
 	}
-	return nil
+	o.enterOnce.Do(func() { close(o.entered) })
+	<-o.clk.After(by.Sub(at))
+	return errMeasureWriteDeadline
 }
 
-func (o *measureOutput) sent() (samples int, kept []int16) {
+// got gives every send so far.
+func (o *measureOutput) got() []measureSend {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.samples, o.pcm
+	return slices.Clone(o.sends)
+}
+
+// measureSlot gives slot k of the measuring bot's output in the test's own
+// model: 2,400 samples a slot of 100 ms from the play's start, the mix in a
+// loop, with spoken put in at the start of each slot of lines, which shifts
+// the mix after it. Every slot takes its samples whether it is sent or not.
+func measureSlot(mix, spoken []int16, lines []int, k int) []int16 {
+	out := make([]int16, 0, 2400)
+	before := 0
+	for _, s := range lines {
+		if s < k {
+			before++
+		}
+	}
+	if slices.Contains(lines, k) {
+		out = append(out, spoken...)
+	}
+	for m := k*2400 - before*len(spoken); len(out) < 2400; m++ {
+		out = append(out, mix[m%len(mix)])
+	}
+	return out
+}
+
+// measureCheckSends fails the test unless every send of out kept the clock,
+// from the play's start from to the end time end: each in its own 100 ms
+// slot, begun before the slot's end and bounded by it or by the end time,
+// whichever is sooner; none at or after the end time; at most one in a slot.
+// With mix, each send's samples are its slot's in measureSlot's model. It
+// gives the sends by slot.
+func measureCheckSends(t *testing.T, sends []measureSend, from, end time.Time, mix, spoken []int16, lines []int) map[int]measureSend {
+	t.Helper()
+	bySlot := map[int]measureSend{}
+	for _, s := range sends {
+		k := int(s.at.Sub(from) / measureChunk)
+		slotEnd := from.Add(time.Duration(k+1) * measureChunk)
+		if slotEnd.After(end) {
+			slotEnd = end
+		}
+		if s.at.Before(from) || !s.at.Before(end) {
+			t.Fatalf("a send at %v, outside the play from %v to the end time %v", s.at, from, end)
+		}
+		if !s.by.Equal(slotEnd) {
+			t.Fatalf("the send at %v (slot %d) must end by %v, want %v: its slot's end or the end time, whichever is sooner", s.at, k, s.by, slotEnd)
+		}
+		if _, ok := bySlot[k]; ok {
+			t.Fatalf("two sends in slot %d (%v): a burst", k, from.Add(time.Duration(k)*measureChunk))
+		}
+		bySlot[k] = s
+		if mix != nil && !slices.Equal(s.pcm, measureSlot(mix, spoken, lines, k)) {
+			t.Fatalf("the send at %v holds other samples than slot %d's", s.at, k)
+		}
+	}
+	return bySlot
 }
 
 // measureMix reads the committed mix.wav as its header says, with no code of
@@ -85,36 +164,27 @@ func measureMix(t *testing.T) []int16 {
 	return pcm
 }
 
-// measureEqual fails the test unless got[from:from+len(want)] is want.
-func measureEqual(t *testing.T, what string, got []int16, from int, want []int16) {
-	t.Helper()
-	if from+len(want) > len(got) {
-		t.Fatalf("%s: %d samples were sent, want at least %d", what, len(got), from+len(want))
-	}
-	for i, w := range want {
-		if got[from+i] != w {
-			t.Fatalf("%s: sample %d is %d, want %d", what, from+i, got[from+i], w)
-		}
-	}
-}
-
 // measureHeld is Attendee whose answer to one call waits until the test
-// frees it, as a slow answer does: the first chat call of line, or the
-// first read of the bot readOf. entered closes when that call begins. With
-// withCtx, the held call also ends when its context ends, as an HTTP call
-// does, and closes ended.
+// frees it, as a slow answer does: the first chat call of line, or the read
+// of the bot readOf after readSkip earlier reads of it. entered closes when
+// that call begins. With withCtx, the held call also ends when its context
+// ends, as an HTTP call does, and closes ended.
 type measureHeld struct {
 	*fakeAttendee
 	line, readOf            string
+	readSkip                int
 	withCtx                 bool
 	entered, release, ended chan struct{}
 	holdOnce, freeOnce      sync.Once
+
+	mu    sync.Mutex
+	reads int
 }
 
-// newMeasureHeld holds the first chat call of line, or with line "", the
-// first read of readOf.
-func newMeasureHeld(t *testing.T, a *fakeAttendee, line, readOf string, withCtx bool) *measureHeld {
-	h := &measureHeld{fakeAttendee: a, line: line, readOf: readOf, withCtx: withCtx,
+// newMeasureHeld holds the first chat call of line; with line "", the read
+// of readOf after readSkip earlier reads.
+func newMeasureHeld(t *testing.T, a *fakeAttendee, line, readOf string, readSkip int, withCtx bool) *measureHeld {
+	h := &measureHeld{fakeAttendee: a, line: line, readOf: readOf, readSkip: readSkip, withCtx: withCtx,
 		entered: make(chan struct{}), release: make(chan struct{}), ended: make(chan struct{})}
 	t.Cleanup(h.free)
 	return h
@@ -150,8 +220,14 @@ func (a *measureHeld) Chat(ctx context.Context, botID, text string) error {
 }
 
 func (a *measureHeld) Bot(ctx context.Context, botID string) (bot, error) {
-	if a.readOf != "" && botID == a.readOf && !a.hold(ctx) {
-		return bot{}, ctx.Err()
+	if a.readOf != "" && botID == a.readOf {
+		a.mu.Lock()
+		a.reads++
+		this := a.reads
+		a.mu.Unlock()
+		if this == a.readSkip+1 && !a.hold(ctx) {
+			return bot{}, ctx.Err()
+		}
 	}
 	return a.fakeAttendee.Bot(ctx, botID)
 }
@@ -184,18 +260,21 @@ func measureWaitLine(t *testing.T, h *botHarness, botID string, n int) {
 // s after the bot's chat check passes, the bridge makes a second bot of the
 // same Meet link with the same google_meet_settings, its own socket secret on
 // its own socket, that takes only the call's mix; once it joins, the bridge
-// sends mix.wav as its bot output in a loop at real time, and 60 s after its
-// join and every 10 minutes after, it types the run spec's sentinel words as
-// one chat line and then, from the first chunk after the chat call's
-// answer, plays sentinel_audio, decoded from μ-law and resampled to 24 kHz,
-// in place of the mix for its length. A chat call that waits 1 s for its
-// answer holds no chunk back: the output keeps one chunk each 100 ms. It runs
-// no chat check, no link and no command for that bot, and makes it leave at
-// the end time, then deletes its data. A measuring bot that an earlier
-// process of the run left in the call leaves at the start. The release build
-// embeds no mix.wav. Controls: a measuring bot that sends no chat line, one
-// whose chat call holds its audio, and one that plays the spoken sentinel
-// before its chat call's answer each fail this test.
+// sends mix.wav as its bot output in a loop at real time, a slot of 100 ms
+// each, never two in a slot and none late, and 60 s after its join and every
+// 10 minutes after, it types the run spec's sentinel words as one chat line
+// and then, from the first slot after the chat call's answer, plays
+// sentinel_audio, decoded from μ-law and resampled to 24 kHz, in place of the
+// mix for its length. A chat call that waits 1 s for its answer holds no
+// chunk back: the output keeps one chunk each 100 ms. It runs no chat check,
+// no link and no command for that bot, and makes it leave at the end time,
+// then deletes its data. A measuring bot that an earlier process of the run
+// left in the call leaves at the start. The release build embeds no mix.wav.
+// The clock moves a second at a time except where the test steps it by 100
+// ms, so the bot drops the slots it was late for. Controls: a measuring bot
+// that sends no chat line, one whose chat call holds its audio, and one that
+// plays the spoken sentinel before its chat call's answer each fail this
+// test.
 func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 	mix := measureMix(t)
 	const line = "quokka-7731 marmot-2204"
@@ -212,11 +291,11 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 	spec["meet_url"] = botMeetURL
 
 	h := newBotHarness(t)
-	held := newMeasureHeld(t, h.api, line, "", false)
+	held := newMeasureHeld(t, h.api, line, "", 0, false)
 	h.attendee = held
 	h.api.bots = append(h.api.bots, &bot{ID: "bot_old", State: "joined_recording", Nonce: "old-nonce", Measuring: true,
 		Events: []botEvent{{Type: "join_requested", At: start.Add(-time.Hour)}}})
-	out := &measureOutput{}
+	out := newMeasureOutput(h.clk)
 	s := botSettingsForTest()
 	s.RunSpecFile = faultWriteSpec(t, spec)
 	d := h.deps()
@@ -284,19 +363,22 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 	})
 
 	// The measuring bot joins 3 s after its creation; the bridge sees it at
-	// its read 5 s after the creation, and plays from then.
+	// its read 5 s after the creation, and its audio runs from that read's
+	// return.
 	h.advance(3 * time.Second)
 	joined := h.clk.Now()
 	h.api.setBot(measuring, "joined_not_recording", botEvent{Type: "joined_meeting", At: joined})
 	h.advance(2 * time.Second)
-	// The bridge sees the join at its read 5 s after the creation; the audio
-	// runs from that read's return.
 	clockWaitFor(t, func() bool {
 		return slices.ContainsFunc(h.logs.messages(t), func(m string) bool { return strings.HasPrefix(m, "MEASURE-BOT-JOINED bot="+measuring+" ") })
 	}, "the measuring bot's join")
 	playFrom := h.clk.Now()
+	slotOf := func(at time.Time) int { return int(at.Sub(playFrom) / measureChunk) }
+	sentIn := func(k int) bool {
+		return slices.ContainsFunc(out.got(), func(s measureSend) bool { return slotOf(s.at) == k })
+	}
+	clockWaitFor(t, func() bool { return sentIn(0) }, "the first chunk at the join read's return")
 	firstLine := joined.Add(60 * time.Second)
-	chunk := func(at time.Time) int { return int(at.Sub(playFrom)/(100*time.Millisecond)) * 2400 }
 
 	chatsTo := func() []botCall {
 		var out []botCall
@@ -312,62 +394,66 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 		t.Fatalf("%d chat lines of the measuring bot before 60 s after its join", n)
 	}
 	// The first line's chat call gets its answer 1 s later on the clock. The
-	// mix plays on through it, one chunk each 100 ms, with no burst after.
+	// mix plays on through it, one chunk in each 100 ms.
 	h.advanceTo(firstLine)
 	held.waitEntered(t, "the measuring bot's chat line 60 s after its join")
 	for range 10 {
 		h.clk.Advance(100 * time.Millisecond)
-		want := chunk(h.clk.Now()) + 2400
-		clockWaitFor(t, func() bool { n, _ := out.sent(); return n >= want },
-			"the bot output %v after the line's chat call began, before its answer: one chunk each 100 ms", h.clk.Now().Sub(firstLine))
-		if n, _ := out.sent(); n != want {
-			t.Fatalf("%d samples sent %v after the line's chat call began, want %d", n, h.clk.Now().Sub(firstLine), want)
-		}
+		k := slotOf(h.clk.Now())
+		clockWaitFor(t, func() bool { return sentIn(k) },
+			"the chunk of slot %d, %v after the line's chat call began, before its answer", k, h.clk.Now().Sub(firstLine))
 	}
 	answered := h.clk.Now()
 	held.free()
 	measureWaitLine(t, h, measuring, 1)
-	h.advance(2 * time.Second)
-	clockWaitFor(t, func() bool { n, _ := out.sent(); return n >= chunk(answered)+20*2400 }, "the bot output past the first line")
+	h.clk.Advance(100 * time.Millisecond)
+	first := slotOf(answered.Add(100 * time.Millisecond)) // the first slot after the answer
+	clockWaitFor(t, func() bool { return sentIn(first) }, "the first chunk after the chat call's answer")
+	h.clk.Advance(900 * time.Millisecond) // back on whole seconds, where the second line and the end time fall
 
-	t.Run("60 s after its join it types the sentinel, then plays it from the chunk after the chat call's answer, then the mix again", func(t *testing.T) {
+	t.Run("60 s after its join it types the sentinel, then plays it from the first slot after the chat call's answer", func(t *testing.T) {
 		lines := chatsTo()
 		if len(lines) != 1 || lines[0].Text != line {
 			t.Fatalf("the measuring bot's chat lines = %+v, want the one line %q", lines, line)
 		}
-		_, got := out.sent()
-		at := chunk(answered) + 2400
-		measureEqual(t, "the mix up to the chat call's answer", got, 0, mix[:at])
-		measureEqual(t, "the spoken sentinel after the answer", got, at, spoken)
-		measureEqual(t, "the mix after the spoken sentinel", got, at+len(spoken), mix[at:at+2400])
+		bySlot := measureCheckSends(t, out.got(), playFrom, end, mix, spoken, []int{first})
+		if got := bySlot[first].pcm[:len(spoken)]; !slices.Equal(got, spoken) {
+			t.Fatalf("slot %d begins %v, want the spoken sentinel %v", first, got, spoken)
+		}
+		if got := bySlot[first-1].pcm; !slices.Equal(got, mix[(first-1)*2400:first*2400]) {
+			t.Fatal("the slot of the answer holds other samples than the mix's")
+		}
 	})
 
 	// The mix plays its 2 minutes and starts again.
-	wrap := len(mix) + len(spoken) // where its first loop ends in what was sent
 	h.advanceTo(playFrom.Add(126 * time.Second))
-	due := chunk(h.clk.Now()) + 2400 // the chunks due from the play's start to now, both ends included
-	clockWaitFor(t, func() bool { n, _ := out.sent(); return n >= due }, "the bot output past the mix's first loop")
-	t.Run("the mix plays in a loop at real time", func(t *testing.T) {
-		n, got := out.sent()
-		if n != due || due < wrap+2400 {
-			t.Fatalf("%d samples sent by %v after the play's start, want %d: one 100 ms chunk of 2,400 each 100 ms", n, h.clk.Now().Sub(playFrom), due)
+	looped := slotOf(h.clk.Now())
+	clockWaitFor(t, func() bool { return sentIn(looped) }, "the chunk of slot %d, in the mix's second loop", looped)
+	t.Run("the mix plays in a loop, a slot of 100 ms each, never two in one", func(t *testing.T) {
+		bySlot := measureCheckSends(t, out.got(), playFrom, end, mix, spoken, []int{first})
+		if looped*2400 < len(mix)+len(spoken) {
+			t.Fatalf("slot %d is not past the mix's first loop", looped)
 		}
-		measureEqual(t, "the end of the mix's first loop", got, wrap-2400, mix[len(mix)-2400:])
-		measureEqual(t, "the mix's second loop", got, wrap, mix[:2400])
+		if got := bySlot[looped].pcm[0]; got != mix[(looped*2400-len(spoken))%len(mix)] {
+			t.Fatalf("slot %d begins %d, want the looped mix's sample", looped, got)
+		}
 	})
 
 	secondLine := firstLine.Add(10 * time.Minute)
 	h.advanceTo(secondLine)
 	measureWaitLine(t, h, measuring, 2)
-	h.advanceTo(secondLine.Add(2 * time.Second))
-	clockWaitFor(t, func() bool { n, _ := out.sent(); return n >= chunk(secondLine)+2*2400 }, "the bot output past the second line")
+	h.clk.Advance(100 * time.Millisecond)
+	second := slotOf(secondLine.Add(100 * time.Millisecond))
+	clockWaitFor(t, func() bool { return sentIn(second) }, "the first chunk after the second line's answer")
 	t.Run("every 10 minutes after, it types and plays the sentinel again", func(t *testing.T) {
 		lines := chatsTo()
 		if len(lines) != 2 || lines[1].Text != line || !lines[1].At.Equal(secondLine) {
 			t.Fatalf("the measuring bot's chat lines = %+v, want a second %q at %v", lines, line, secondLine)
 		}
-		_, got := out.sent()
-		measureEqual(t, "the spoken sentinel from the chunk after the second line's answer", got, chunk(secondLine)+2400, spoken)
+		bySlot := measureCheckSends(t, out.got(), playFrom, end, mix, spoken, []int{first, second})
+		if got := bySlot[second].pcm[:len(spoken)]; !slices.Equal(got, spoken) {
+			t.Fatalf("slot %d begins %v, want the spoken sentinel %v", second, got, spoken)
+		}
 	})
 
 	h.advanceTo(end.Add(time.Second))
@@ -415,6 +501,22 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 		if !slices.Equal(retired, []string{h.api.createdSettings()[1].Nonce}) {
 			t.Fatalf("the measuring socket retired %q, want the measuring bot's nonce at its end", retired)
 		}
+		sends := out.got()
+		measureCheckSends(t, sends, playFrom, end, mix, spoken, []int{first, second})
+		var sent, unsent, dropped int
+		output := "MEASURE-BOT-OUTPUT bot=" + measuring + " "
+		for _, m := range h.logs.messages(t) {
+			if strings.HasPrefix(m, output) {
+				if _, err := fmt.Sscanf(m[len(output):], "chunks_sent=%d chunks_unsent=%d chunks_dropped=%d", &sent, &unsent, &dropped); err != nil {
+					t.Fatalf("%q: %v", m, err)
+				}
+			}
+		}
+		// The clock moved a second at a time for most of the call: the bot
+		// was late for nine slots in ten, and dropped them.
+		if slots := int(end.Sub(playFrom) / measureChunk); sent != len(sends) || unsent != 0 || dropped == 0 || sent+dropped > slots {
+			t.Fatalf("the output line counts %d sent, %d unsent and %d dropped; want the %d sends, none unsent, and drops, all within the %d slots", sent, unsent, dropped, len(sends), slots)
+		}
 		for _, raw := range strings.Split(strings.TrimSpace(h.logs.String()), "\n") {
 			var m map[string]any
 			if err := json.Unmarshal([]byte(raw), &m); err != nil {
@@ -446,23 +548,22 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 }
 
 // measureUnit is a measuring bot whose call ends at end, on clk, with
-// Attendee as api, and the output it sends. Its mix is a second of a ramp.
-func measureUnit(api attendeeAPI, clk *fakeClock, end time.Time) (*measureBot, *measureOutput) {
-	out := &measureOutput{}
+// Attendee as api and its audio on out, logging to logs. Its mix is a second
+// of a ramp.
+func measureUnit(api attendeeAPI, out botOutput, clk *fakeClock, end time.Time, logs *botLogs) *measureBot {
 	mix := make([]int16, botMixedRate)
 	for i := range mix {
 		mix[i] = int16(i)
 	}
 	return &measureBot{
-		api: api, clock: clk, log: newLogger(io.Discard, "bridge", slog.LevelDebug), out: out,
+		api: api, clock: clk, log: newLogger(logs, "bridge", slog.LevelDebug), out: out,
 		line: "quokka-7731", spoken: []int16{1, 2, 3}, mix: mix, leaveAt: end, chunk: make([]int16, measureChunkSamples),
-	}, out
+	}
 }
 
-// measureRun runs do on a goroutine of its own until the test ends: then it
-// ends ctx, frees the held call, and waits for do. It gives a channel that
-// closes when do returns.
-func measureRun(t *testing.T, held *measureHeld, do func(ctx context.Context)) <-chan struct{} {
+// measureRun runs do on a goroutine of its own until the test ends, when it
+// ends do's context and waits for it.
+func measureRun(t *testing.T, do func(ctx context.Context)) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -472,131 +573,205 @@ func measureRun(t *testing.T, held *measureHeld, do func(ctx context.Context)) <
 	}()
 	t.Cleanup(func() {
 		cancel()
-		held.free()
 		<-done
 	})
-	return done
 }
 
-// TestTheMeasuringBotsAudioKeepsTimeAroundSlowCalls holds measure_bot's audio
-// against Attendee calls that take time on the clock (GPT-6.1 Sol's second
-// reading of #229). The audio starts when the join read returns: one chunk
-// then and one each 100 ms after, none for the time the read took. No chunk
-// goes out at or after the end time while a chat call waits past it. A read
-// that waits past the end time ends at it, and play, after which the bot
-// leaves, returns then. Controls: audio timed from the join read's start, a
-// pacer with no end time, and calls with no end-time bound each fail this
-// test.
-func TestTheMeasuringBotsAudioKeepsTimeAroundSlowCalls(t *testing.T) {
-	t0 := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
-	const id = "bot_9"
-	chunks := func(out *measureOutput) int { n, _ := out.sent(); return n / measureChunkSamples }
+// measureSpy is an output that closes entered when its first send begins.
+type measureSpy struct {
+	botOutput
+	once    sync.Once
+	entered chan struct{}
+}
 
-	t.Run("a join read that takes 1 s starts the audio when it returns, with no burst", func(t *testing.T) {
-		clk := newFakeClock(t0)
+func (s *measureSpy) SendBotOutput(pcm []int16, by time.Time) error {
+	s.once.Do(func() { close(s.entered) })
+	return s.botOutput.SendBotOutput(pcm, by)
+}
+
+// measurePipeListener gives an http.Server one connection, then nothing
+// until it is closed.
+type measurePipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *measurePipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *measurePipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *measurePipeListener) Addr() net.Addr { return &net.UnixAddr{Name: "pipe", Net: "pipe"} }
+
+// measurePipeBot connects to sock, at path, a bot that reads nothing, over
+// a net.Pipe, which holds each write until its other end reads.
+func measurePipeBot(t *testing.T, sock *audioSocket, path string) {
+	t.Helper()
+	srvEnd, botEnd := net.Pipe()
+	ln := &measurePipeListener{conns: make(chan net.Conn, 1), closed: make(chan struct{})}
+	ln.conns <- srvEnd
+	srv := &http.Server{Handler: sock, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	d := websocket.Dialer{
+		NetDialContext:   func(context.Context, string, string) (net.Conn, error) { return botEnd, nil },
+		HandshakeTimeout: 5 * time.Second,
+	}
+	conn, resp, err := d.Dial("ws://measure.test"+path, nil)
+	if err != nil {
+		t.Fatalf("connect the bot that reads nothing: %v", err)
+	}
+	_ = resp.Body.Close()
+	t.Cleanup(func() {
+		_ = conn.Close()
+		_ = srv.Close()
+	})
+}
+
+// measureOutputLine gives the counts of the bot's MEASURE-BOT-OUTPUT line.
+func measureOutputLine(t *testing.T, logs *botLogs, id string) (sent, unsent, dropped int) {
+	t.Helper()
+	prefix := "MEASURE-BOT-OUTPUT bot=" + id + " "
+	for _, m := range logs.messages(t) {
+		if rest, ok := strings.CutPrefix(m, prefix); ok {
+			if _, err := fmt.Sscanf(rest, "chunks_sent=%d chunks_unsent=%d chunks_dropped=%d", &sent, &unsent, &dropped); err != nil {
+				t.Fatalf("%q: %v", m, err)
+			}
+			return sent, unsent, dropped
+		}
+	}
+	t.Fatalf("no %s line in %q", prefix, logs.messages(t))
+	return 0, 0, 0
+}
+
+// TestTheMeasuringBotKeepsTimeWhileEachStepBlocks holds measure_bot's timing
+// while one step of its call blocks (GPT-6.1 Sol's three readings of #229):
+// the join read, a bot read, a chat call, a send of its output, and a write
+// on its socket to a bot that reads nothing. Each row blocks its step from a
+// whole second of the call, across the next slots' starts, with the clock
+// jumping 250 ms as on a late machine, and on across the end time 350 ms
+// later, mid-slot. In every row no chunk is sent at or after the end time
+// and none is bounded past it, no slot holds two chunks or a late one (no
+// burst), and the bot is asked to leave at the end time with the clock held
+// there. A late slot is dropped and counted in the bot's output line.
+// Controls, each failing its row: the join read, a bot read or a chat call
+// not bounded by the end time; a pacer that sends a late chunk; a send
+// bounded past the end time; a socket write that keeps its own 2 s deadline.
+func TestTheMeasuringBotKeepsTimeWhileEachStepBlocks(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC) // the bot's creation
+	const id, nonce, line = "bot_9", "nonce-2", "quokka-7731"
+	// The bot joined 4 s after its creation: the join read 5 s after the
+	// creation sees it, and the audio runs from then; its first read of the
+	// call comes 30 s after that, and its first chat line 60 s after its join.
+	seen := t0.Add(5 * time.Second)
+	newAPI := func(clk *fakeClock) *fakeAttendee {
 		api := newFakeAttendee(clk)
-		api.bots = append(api.bots, &bot{ID: id, State: "joined_not_recording", Events: []botEvent{{Type: "joined_meeting", At: t0.Add(3 * time.Second)}}})
-		held := newMeasureHeld(t, api, "", id, false)
-		m, out := measureUnit(held, clk, t0.Add(10*time.Minute))
-		measureRun(t, held, func(ctx context.Context) {
-			if joined, seen, ok := m.awaitJoin(ctx, id, t0); ok {
-				m.play(ctx, id, joined, seen)
+		api.bots = append(api.bots, &bot{ID: id, State: "joined_not_recording", Events: []botEvent{{Type: "joined_meeting", At: t0.Add(4 * time.Second)}}})
+		return api
+	}
+	leaveAt := func(t *testing.T, api *fakeAttendee, end time.Time) {
+		t.Helper()
+		clockWaitFor(t, func() bool { return len(api.callsOf("Leave")) > 0 }, "the leave at the end time, with the clock held there")
+		if left := api.callsOf("Leave"); len(left) != 1 || left[0].ID != id || !left[0].At.Equal(end) {
+			t.Fatalf("leaves %+v, want one of %s at the end time %v", left, id, end)
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		block time.Duration // after the creation
+		hold  func(t *testing.T, api *fakeAttendee, out *measureOutput, from time.Time) (attendeeAPI, <-chan struct{})
+		drops bool // the row's late slot must be counted dropped
+	}{
+		{"the join read", 5 * time.Second, func(t *testing.T, api *fakeAttendee, _ *measureOutput, _ time.Time) (attendeeAPI, <-chan struct{}) {
+			held := newMeasureHeld(t, api, "", id, 0, true)
+			return held, held.entered
+		}, false},
+		{"a bot read", 35 * time.Second, func(t *testing.T, api *fakeAttendee, _ *measureOutput, _ time.Time) (attendeeAPI, <-chan struct{}) {
+			held := newMeasureHeld(t, api, "", id, 1, true)
+			return held, held.entered
+		}, false},
+		{"a chat call", 64 * time.Second, func(t *testing.T, api *fakeAttendee, _ *measureOutput, _ time.Time) (attendeeAPI, <-chan struct{}) {
+			held := newMeasureHeld(t, api, line, "", 0, true)
+			return held, held.entered
+		}, false},
+		{"a send", 6 * time.Second, func(_ *testing.T, api *fakeAttendee, out *measureOutput, from time.Time) (attendeeAPI, <-chan struct{}) {
+			out.blockFrom = from
+			return api, out.entered
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newFakeClock(t0)
+			api := newAPI(clk)
+			out := newMeasureOutput(clk)
+			from := t0.Add(tc.block)
+			end := from.Add(350 * time.Millisecond)
+			a, entered := tc.hold(t, api, out, from)
+			logs := &botLogs{}
+			m := measureUnit(a, out, clk, end, logs)
+			measureRun(t, func(ctx context.Context) { m.call(ctx, id, nonce, t0) })
+
+			for clk.Now().Before(from) {
+				clk.Advance(time.Second)
+				if clk.Now().Equal(seen) && from.After(seen) {
+					// The audio runs from the join read's return: hold the
+					// clock until then, so the slots start at seen.
+					clockWaitFor(t, func() bool {
+						return slices.ContainsFunc(logs.messages(t), func(m string) bool { return strings.HasPrefix(m, "MEASURE-BOT-JOINED bot="+id+" ") })
+					}, "the join read's return")
+				}
+			}
+			select {
+			case <-entered:
+			case <-time.After(clockWaitLimit):
+				t.Fatalf("the step did not begin at %v", from)
+			}
+			clk.Advance(250 * time.Millisecond)
+			for clk.Now().Before(end) {
+				clk.Advance(50 * time.Millisecond)
+			}
+			leaveAt(t, api, end)
+			measureCheckSends(t, out.got(), seen, end, nil, nil, nil)
+			if _, _, dropped := measureOutputLine(t, logs, id); tc.drops && dropped == 0 {
+				t.Fatal("the output line counts no dropped chunk: the slot the blocked send overran was not dropped")
 			}
 		})
-		clk.BlockUntil(t, 1)
-		clk.Advance(5 * time.Second) // the first read, 5 s after the creation
-		held.waitEntered(t, "the join read 5 s after the creation")
-		for range 10 {
-			clk.Advance(100 * time.Millisecond)
-		}
-		if n := chunks(out); n != 0 {
-			t.Fatalf("%d chunks sent before the join read returned", n)
-		}
-		returned := clk.Now()
-		held.free()
-		for i := range 4 {
-			if i > 0 {
-				clk.Advance(100 * time.Millisecond)
-			}
-			next := clk.Now().Add(100 * time.Millisecond)
-			clockWaitFor(t, func() bool { at, ok := clk.Next(); return ok && at.Equal(next) }, "the pacer's wait for its chunk %v after the join read returned", next.Sub(returned))
-			if n := chunks(out); n != i+1 {
-				t.Fatalf("%d chunks sent %v after the join read returned, want %d: one at its return and one each 100 ms after, none for the 1 s the read took", n, clk.Now().Sub(returned), i+1)
-			}
-		}
-	})
+	}
 
-	t.Run("a chat call that waits past the end time lets no chunk out at or after it", func(t *testing.T) {
+	t.Run("a write on its socket", func(t *testing.T) {
 		clk := newFakeClock(t0)
-		api := newFakeAttendee(clk)
-		held := newMeasureHeld(t, api, "quokka-7731", "", false)
-		end := t0.Add(61 * time.Second) // the first line comes 60 s after the join
-		m, out := measureUnit(held, clk, end)
-		done := measureRun(t, held, func(ctx context.Context) { m.play(ctx, id, t0, t0) })
-		clk.BlockUntil(t, 1)
-		clk.Advance(60 * time.Second)
-		held.waitEntered(t, "the chat line 60 s after the join")
-		for range 16 {
-			clk.Advance(100 * time.Millisecond)
+		api := newAPI(clk)
+		sock := newMeasureSocket([]byte(audiosocketKey), clk.Now)
+		sock.Register(nonce)
+		measurePipeBot(t, sock, measureSocketPath+audiosocketSecret2)
+		clockWaitFor(t, sock.Connected, "the connection of the bot that reads nothing")
+		spy := &measureSpy{botOutput: sock, entered: make(chan struct{})}
+		end := seen.Add(50 * time.Millisecond)
+		m := measureUnit(api, spy, clk, end, &botLogs{})
+		measureRun(t, func(ctx context.Context) { m.call(ctx, id, nonce, t0) })
+
+		for clk.Now().Before(seen) {
+			clk.Advance(time.Second)
 		}
-		want := int(end.Sub(t0) / measureChunk)
-		clockWaitFor(t, func() bool { return chunks(out) >= want }, "the %d chunks before the end time", want)
-		time.Sleep(200 * time.Millisecond) // room for a chunk the pacer should not send
-		if n := chunks(out); n != want {
-			t.Fatalf("%d chunks sent by %v after the end time while the chat call waited, want %d: none at or after the end time", n, clk.Now().Sub(end), want)
-		}
-		held.free()
 		select {
-		case <-done:
+		case <-spy.entered:
 		case <-time.After(clockWaitLimit):
-			t.Fatal("play did not return after the chat call's answer")
+			t.Fatal("no write began at the join read's return")
 		}
-		if n := chunks(out); n != want {
-			t.Fatalf("%d chunks sent in all, want %d", n, want)
-		}
-	})
-
-	t.Run("a read that waits past the end time ends at it, and so does play", func(t *testing.T) {
-		clk := newFakeClock(t0)
-		api := newFakeAttendee(clk)
-		api.bots = append(api.bots, &bot{ID: id, State: "joined_not_recording"})
-		held := newMeasureHeld(t, api, "", id, true)
-		end := t0.Add(31 * time.Second) // the first read comes 30 s after the audio's start
-		m, out := measureUnit(held, clk, end)
-		done := measureRun(t, held, func(ctx context.Context) { m.play(ctx, id, t0, t0) })
-		// Each step waits for the chunks due by its time, as a pacer on a
-		// real clock sends them, before the next.
-		for clk.Now().Before(t0.Add(30*time.Second + 900*time.Millisecond)) {
-			step := time.Second
-			if !clk.Now().Before(t0.Add(30 * time.Second)) {
-				step = measureChunk
-			}
-			clk.BlockUntil(t, 1)
-			clk.Advance(step)
-			due := int(clk.Now().Sub(t0)/measureChunk) + 1
-			clockWaitFor(t, func() bool { return chunks(out) >= due }, "the %d chunks due by %v", due, clk.Now().Sub(t0))
-		}
-		held.waitEntered(t, "the read 30 s after the audio's start")
-		select {
-		case <-held.ended:
-			t.Fatal("the read ended before the end time")
-		case <-done:
-			t.Fatal("play returned before the end time")
-		default:
-		}
-		clk.Advance(100 * time.Millisecond) // the end time
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Fatal("play did not return within 3 s of the end time while its read waited: the read is not bounded by the end time")
-		}
-		select {
-		case <-held.ended:
-		default:
-			t.Fatal("play returned, but the read's context did not end")
-		}
-		if n, want := chunks(out), int(end.Sub(t0)/measureChunk); n != want {
-			t.Fatalf("%d chunks sent, want %d: one each 100 ms up to the end time", n, want)
+		clk.Advance(end.Sub(clk.Now()))
+		began := time.Now()
+		leaveAt(t, api, end)
+		if took := time.Since(began); took > time.Second {
+			t.Fatalf("the leave came %v after the clock reached the end time: the write to the bot that reads nothing held it", took)
 		}
 	})
 }

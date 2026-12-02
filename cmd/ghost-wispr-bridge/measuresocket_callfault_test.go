@@ -75,7 +75,7 @@ func TestTheMeasuringSocketTakesOnlyItsBotAndDropsTheMix(t *testing.T) {
 		t.Fatal(err)
 	}
 	frame := audiosocketRamp(2400, 3)
-	if err := measure.SendBotOutput(frame); err != nil {
+	if err := measure.SendBotOutput(frame, audiosocketNow.Add(2*time.Second)); err != nil {
 		t.Fatalf("SendBotOutput: %v", err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
