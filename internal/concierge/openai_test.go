@@ -439,8 +439,8 @@ func TestTheConciergeAnswersOnAnOpenAIAPIProvider(t *testing.T) {
 	if len(messages) == 0 || !reflect.DeepEqual(messages[0], map[string]any{"role": "system", "content": systemPrompt}) {
 		t.Errorf("the first call does not open with the system prompt: %v", messages)
 	}
-	if tools, _ := first["tools"].([]any); len(tools) != len(factTools) || first["model"] != "claude-example" {
-		t.Errorf("the first call offered %d tools of model %v, want %d of claude-example", len(tools), first["model"], len(factTools))
+	if tools, _ := first["tools"].([]any); len(tools) != len(toolSpecs()) || first["model"] != "claude-example" {
+		t.Errorf("the first call offered %d tools of model %v, want %d of claude-example", len(tools), first["model"], len(toolSpecs()))
 	}
 	messages, _ = requests[1]["messages"].([]any)
 	if len(messages) < 2 {

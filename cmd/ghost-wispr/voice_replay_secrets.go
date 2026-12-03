@@ -20,9 +20,11 @@ import (
 type replayURL struct{ field, raw string }
 
 // replayURLs are the configured URLs the replay hands to a client: the
-// Concierge's Envoy and Dispatch, and the providers of the Concierge's model
-// and of the judge (judge is its provider/model, "" for none). Each client
-// gets the URL as configured, its user information with it, to dial.
+// Concierge's Envoy and Dispatch, the providers of the Concierge's model and
+// of the judge (judge is its provider/model, "" for none), and the provider
+// of the voice voice.engine names when the replay builds it for real (voice
+// B or C). Each client gets the URL as configured, its user information
+// with it, to dial.
 func replayURLs(cfg *config.Config, judge string) []replayURL {
 	urls := []replayURL{{"concierge.envoy_url", cfg.Concierge.EnvoyURL}, {"concierge.dispatch_url", cfg.Concierge.DispatchURL}}
 	for _, ref := range []string{cfg.Concierge.Model, judge} {
@@ -32,6 +34,19 @@ func replayURLs(cfg *config.Config, judge string) []replayURL {
 		if m, err := cfg.ResolveModel(config.RoleConcierge, ref); err == nil {
 			urls = append(urls, replayURL{"providers." + m.Provider + ".url", m.Config.URL})
 		}
+	}
+	var voice config.ResolvedModel
+	var err error
+	switch cfg.Voice.Engine {
+	case config.VoiceEngineGPTLive:
+		voice, err = cfg.ResolveModel(config.RoleGPTLive, cfg.Voice.GPTLive.Model)
+	case config.VoiceEngineDGAgent:
+		voice, err = cfg.ResolveProvider(config.RoleVoiceAgent, cfg.Voice.DGAgent.Provider)
+	default:
+		return urls
+	}
+	if err == nil {
+		urls = append(urls, replayURL{"providers." + voice.Provider + ".url", voice.Config.URL})
 	}
 	return urls
 }

@@ -619,15 +619,30 @@ model the listener links, whole.
 
 ## Meeting voice
 
-With `voice.enabled`, people in the room can ask Wispr about the work tracked in Dispatch. They
-say the wake phrase at the start of a sentence: "Wispr, what is happening with the issue about
-the meeting voice?" ("Ghost Wispr" and "Hey Wispr" work too; "I will whisper it to you" does not).
-Wispr plays a short two-note sound, the Concierge reads Dispatch's record, and the voice speaks the
-answer. For 6 s after Wispr's answer, a follow-up that the transcript ends with a question mark needs no wake phrase, and so does a reply when Wispr asked ("Did you mean Infra forty-five ninety-two, or
-Infra ten twenty-seven?", each key as people say one, or "What is its key?"). Anything else said in those 6 s is side talk: no voice answers it, and nothing of it goes to Dispatch.
-A reply to any question Wispr asked, these or one of its model's own, that picks none of the issues it offered and is no key said alone, is side talk too unless it is a question: a question mark, or a clause that starts with a question word or a verb that starts a question ("okay, what about the budget", not "we can move on"). Wispr says nothing, nothing of it goes to Dispatch or to an agent, and nothing is read ahead for it while it is said. The reply is everything the room said since Wispr asked, in Deepgram's words, even when a pause splits it ("okay, ABC-12" … "can wait" is one statement; "ABC forty" … "two" is ABC-42), and never GPT-Live's or the Deepgram agent's own wording of it. A question in it is answered even when more follows ("what about the budget?" then "okay, sure" is answered as the question). A take-back cancels everything said before it, in a reply to Wispr's question or in any other turn, in Deepgram's words even when a pause splits them: a clause that is "stop", "never mind", "cancel", "forget it", "enough" or "that's all" and nothing else, after a word such as "okay" or "actually", with no question mark. "What about the budget? Okay, never mind" answers nothing, as "Wispr, never mind" answers nothing; a question said after a take-back is answered, and only it: "what about ABC-42? Never mind. What about ABC-12?", and "Wispr, what about ABC-42? Never mind" … "what about ABC-12?", ask about ABC-12 alone. Nothing said before the take-back is read ahead once the take-back is heard, searched, sent to an agent or given to the model, not even as the room's recent words. "Stop the rollout?" and "never mind the budget, what about ABC-12?" are questions, not take-backs. A key said alone ("ABC-12", "it's 4592") answers the question first asked, about that key; a key among other words ("ABC-14 rollout") is side talk.
+With `voice.enabled`, people in the room can ask Wispr about the work tracked in Dispatch, about
+what an agent answered, about the meeting, and about Wispr itself. They say the wake phrase at the
+start of a sentence: "Wispr, what is happening with the issue about the meeting voice?" ("Ghost
+Wispr" and "Hey Wispr" work too; "I will whisper it to you" does not). Wispr plays a short
+two-note sound, and the Concierge's model decides what the turn needs and does it: no rule of the
+code picks a search, an issue or an agent from the words first. The model gets, as data, the turn
+and who said it, the last two minutes of the transcript, the exchange's earlier turns and what
+Wispr said in them, Wispr's own state (whether it records, what the light means now, what each of
+its sounds means and which may sound now, the agents' answers it holds, the questions it waits on,
+raised hands, joined agents and the voice in use), and the records of the issue keys the person
+named, which are read while the person speaks. Its tools search Dispatch and read an issue, its
+documents and its events; read the meeting's transcript; search the titles and summaries of the
+unit's earlier meetings; read and speak an agent's answer that Wispr holds, or drop it; read the
+voice's own help (this section); find who works on an issue and ask that agent a question; or end
+the turn in silence when the words were not for Wispr. It speaks each sentence once it is written,
+after the check below. With voice A, when nothing is ready to say 1 s after the turn, Wispr says
+"Checking."
+A turn takes at most 12 s and 24 tool calls. For 6 s after Wispr's answer, anything said with no
+wake phrase goes to the model as a follow-up, question or not: it answers it, or, when it was
+people talking to each other, says nothing and ends the exchange. A follow-up may be side talk, so
+nothing is read ahead for it while it is said.
+A take-back cancels everything said before it, in Deepgram's words even when a pause splits them: a clause that is "stop", "never mind", "cancel", "forget it", "enough" or "that's all" and nothing else, after a word such as "okay" or "actually", with no question mark. "What about the budget? Okay, never mind" answers nothing, as "Wispr, never mind" answers nothing; a question said after a take-back is answered, and only it: "what about ABC-42? Never mind. What about ABC-12?", and "Wispr, what about ABC-42? Never mind" … "what about ABC-12?", ask about ABC-12 alone. Nothing said before the take-back is read ahead once the take-back is heard, searched, sent to an agent or given to the model, not even as the room's recent words. "Stop the rollout?" and "never mind the budget, what about ABC-12?" are questions, not take-backs. A reply to a question Wispr asked is everything the room said since Wispr asked, in Deepgram's words, even when a pause splits it, never GPT-Live's or the Deepgram agent's own wording of it.
 A quoted word or passage is no take-back, in any quotation marks (`"…"`, `“…”`, `«…»`, `‹…›`, `「…」` and the rest), even when commas or a pause split it, or the opening mark ends a pause: `did ABC-12, "Cancel", ship?` and `does ABC-12 show "Please, cancel, then retry"?` ask about ABC-12, quoted words and all. A mark closes only a quotation of its own kind, so quotations nest (`"Press 'Retry' now, cancel, then retry"`), and a single mark after a word is an apostrophe (`"the users' option, cancel, then retry"`). A straight mark opens after a space or a pause and closes after a word. A quotation never closed quotes nothing: after `does ABC-42 show "Retry?`, "never mind" still takes it back. A take-back cuts its own turn, or the whole reply to Wispr's question, across pauses: once the turn is handed to an answer or ends, words it cancelled, and a question "Wispr, never mind" cancelled, leave every later answer's recent words, and a question the voice asks next is not cut by it. Before that, every model and vendor already reads the room's recent words and the asker's words with the take-back applied, GPT-Live's and the Deepgram agent's opening included, and so does every later send of theirs: the Deepgram agent's asker's words sent as text when it heard no turn, and GPT-Live's next question. Neither keeps the room's words from its opening for later. GPT-Live's next question is what it heard since its last request when no take-back came between the two, else the room's current question or, when a whole turn was taken back and nothing is left to ask, nothing: it ends the request with no spoken line, as it does once the exchange ends. Of two requests that read the room at once, only the later question reaches the record; the earlier one, overtaken, ends the same silent way. Once the exchange ends or its context is cancelled, both vendors read no words and send no empty message: a vendor worker that started before an unpublished Open returned cannot carry private words past the capture gate.
-"Thanks, Wispr" ends the exchange. When the record cannot answer, the Concierge asks the agent that holds the issue. When
+"Thanks, Wispr" ends the exchange. When only an agent can answer, the Concierge's model asks the agent that works on the issue. When
 its answer lands, Wispr plays a rising three-note sound twice after a second in which nobody speaks, the
 blink(1)'s LED 2 flashes green while the unit records (see "Recording light"), and Wispr speaks
 the answer on "Wispr, go ahead" ("Wispr, go ahead, ABC-12" picks one of several), also when the
@@ -652,8 +667,13 @@ when the live transcript sends that question's words late, up to about 8 minutes
 its queue while the voice speaks. Two more sounds: a single high note when capture starts
 recording, and a falling two-note sound when Wispr cannot do what was asked (Dispatch or Envoy out
 of reach, a voice that fails, or a failed red check). A Dispatch search that finds nothing in its
-time is no outage: Wispr says "Dispatch's search is slow right now." with no error sound; a search
-Dispatch refuses is an outage, even when the refusal's body never comes. A key with a one-digit
+time is no outage, and plays no error sound; a search Dispatch refuses is an outage, even when the
+refusal's body never comes. The model can ask what an agent answered in other words ("What did the
+architect say?") and Wispr speaks the held answer, also after its 60 s, until the meeting ends.
+It counts as heard as one spoken on "Wispr, go ahead" does: once it played to its end, or 2 s of it
+played before a stop; stopped sooner, or never said by the voice, it waits again for "Wispr, go
+ahead".
+A key with a one-digit
 number is read as a key only when its project is one of Dispatch's and it is written as a key
 ("INFRA-7") or said as the question's whole object ("what about Infra seven", "Infra 7"); inside
 other speech it is speech ("I bet 5", "the Infra 3 times", "Ops 1 and 2"), as are "the last 7 days"
@@ -706,43 +726,27 @@ What the voice hears, and where the room's words go:
   Each question goes to the Concierge on the unit, whose own model (`concierge.model`) words the
   answer, and Deepgram speaks it word for word. An exchange opens at the wake phrase; a held answer also opens voice C without one, but only on "Wispr, go ahead", or when nobody has
   spoken since its question and the light reads red. Between exchanges nothing goes to the Voice Agent.
-- Voice C plays only the Concierge's words and routing lines. The words of Deepgram's own model
+- Voice C plays only the Concierge's words. The words of Deepgram's own model
   never play, within one bound. No message from Deepgram says which sentence an audio frame belongs
   to, so each frame of an answer waits 250 ms before it plays. When the model's own text comes, or
   Deepgram hears someone start to speak over the voice, the frames still waiting are dropped. Model
   audio that comes more than 250 ms before its own text would play. The probe measured that lead at
   24 ms at most, over 146 sentences in 28 real sessions. The wait makes each answer start 250 ms later.
-- Dispatch's search gets the question as spoken, without the wake phrase. When Deepgram's final
-  result drops the name or writes it otherwise ("Mister"), the turn is that result whole, so words
-  said just before the wake can go with the question. Each search runs two of Dispatch's searches
-  at once:
-  - Its search by words and meaning gets the question whole: in lower case, without the
-    punctuation around each word, a name spelled letter by letter written as the word it spells,
-    and an issue key left out (a key of one of Dispatch's projects, or, while the unit cannot tell
-    Dispatch's projects because it has not read them or its last read failed, any word that reads
-    as a key). This search sends the question to Dispatch's embedding model, Cohere Embed v4 on
-    Microsoft Azure, even when the keyword search answers first.
-  - Its keyword search, which reaches no embedding model, gets only the question's words that name
-    work, without words such as "what", "the" or "happening" and without anything that reads as a
-    key. For "the issue about X", it gets X's words alone.
-
-  The voice starts its search while the person is still speaking, once the words said so far
-  have stayed the same for 0.4 s, so the start of a question can reach Dispatch and the embedding
-  model before the person finishes it. A question makes at most two searches, those made while it
-  is still being asked included. With voice B or C, an answer whose read-ahead did not
-  search the unit's own transcript of the question searches the vendor's text of it: GPT-Live's
-  transcript joined to the unit's, or the wording of Deepgram's think model, which holds the last
-  two minutes of the transcript. When the Concierge's model searches again, it
-  sends the question or the description of the work in its own words, which can draw on the last
-  two minutes of the transcript it holds, and that text goes the same way. Dispatch searches at
-  most 1000 characters, so a longer text is cut there, between words. A search's words travel in
-  the query of its address, which Dispatch's access log does not keep. An issue key the asker
-  says ("infra 4592") goes to Dispatch in the address of that issue's read, which Dispatch's
-  access log records. A number said after a word that is no project of Dispatch ("the last 30
-  days") is not read as a key, and stays in the question. "In for" reads as INFRA only before a
-  number of three or more digits, as Deepgram sometimes writes "infra 4592"; "in for thirty
-  minutes" is no key.
-- When the record cannot answer, the Concierge asks the agent that holds the issue, over Envoy.
+- Dispatch is searched only when the Concierge's model searches it, with the words it chooses:
+  the person's, or its own, which can draw on the last two minutes of the transcript it holds.
+  Nothing is searched while the person speaks. Each search runs two of Dispatch's searches at
+  once, both sent the same words: its search by words and meaning, which sends them to
+  Dispatch's embedding model, Cohere Embed v4 on Microsoft Azure, and its keyword search, which
+  reaches no embedding model. When the search by meaning has not answered within 3 s, the model
+  gets the keyword matches first and may wait for the rest. Dispatch searches at most 1000
+  characters, so a longer text is cut there, between words. A search's words travel in the query
+  of its address, which Dispatch's access log does not keep. An issue key the person says ("infra
+  4592") is read while they speak, in the address of that issue's read, which Dispatch's access
+  log records. A number said after a word that is no project of Dispatch ("the last 30 days") is
+  not read as a key. "In for" reads as INFRA only before a number of three or more digits, as
+  Deepgram sometimes writes "infra 4592"; "in for thirty minutes" is no key.
+- When only an agent can answer, the Concierge's model asks the agent that works on the issue,
+  over Envoy: one it found with its holder tool, or a joined agent.
   The message carries the asker's question, framed as a read-only question from someone the unit
   cannot identify, with the recording session's id and time, not the transcript. A question sent to
   an agent leaves the unit, and deleting the segment or the session cannot recall it: Envoy keeps
@@ -752,10 +756,11 @@ What the voice hears, and where the room's words go:
   This question log (`voice_questions`) is the test bed of the Concierge's answers. Each row holds
   the turn as heard after the wake phrase, the wording of voice B's or voice C's vendor when it
   asked in other words, the voice, the issue taken, the answer Wispr was given to say, the outcome
-  (`answered`, `asked_back`, `picked`, `side_talk`, `outage`, `asked_agent`, `stopped`,
-  `never_mind`, `failed` or `unconfirmed`), when its words were said, and the time to its first
-  audio and to its end. A reply to Wispr's own question that asks nothing is kept as `side_talk`; other side talk,
-  and a wake with no question, are not kept. Words the room takes back are never kept: a turn
+  (`answered`, `asked_back`, `side_talk`, `outage`, `asked_agent`, `stopped`,
+  `never_mind`, `failed` or `unconfirmed`; rows from before the model decided each turn may say
+  `picked`), when its words were said, and the time to its first
+  audio and to its end. A turn the model ended in silence is kept as `side_talk`, and a wake with
+  no question is not kept. Words the room takes back are never kept: a turn
   keeps only what follows its last take-back, with no vendor wording, and a question "Wispr,
   never mind" cancels is kept as `never_mind` with its times and no words.
   A segment delete erases each question whose words were said within a second of the segment's
@@ -778,16 +783,51 @@ What the voice hears, and where the room's words go:
   the database.
 - `ghost-wispr voice replay --session ID|FILE --corpus FILE --dry-run-acts` measures the
   Concierge on real requests: it plays a recorded session through the real Supervisor and
-  Concierge, with a silent text voice, and plays the agents' recorded replies at the times they
-  came. Its input is a simulation made from the finals' audio times, not the unit's recognition
-  results: an interim of the words so far after each word, then the final, with inferred
-  endpoints. Each segment's audio times go on the recording's clock by the lowest stored lag of
-  it and of every segment stored after it; where that base rises by more than 2 s (a pause, a
-  reconnect or a storing delay), the report lists a clock jump and marks the requests across it
-  clock uncertain. `--max-gap` shortens every long gap, the tail and the deadlines with it. The
-  Concierge reads the live Dispatch and Envoy's registry (with no `concierge.envoy_url` it gets
-  no agents, as on the unit); it sends no Envoy message and writes nothing to Dispatch, and the
-  command refuses to run without `--dry-run-acts`. Its scratch ledger is deleted at the end.
+  Concierge, and plays the agents' recorded replies at the times they came. Its input is a
+  simulation made from the finals' audio times, not the unit's recognition results: an interim
+  of the words so far after each word, then the final, with inferred endpoints. A live
+  segment's audio times go on the recording's clock by the lowest stored lag of it and of every
+  live segment stored after it; where that base rises by more than 2 s (a pause, a reconnect, a
+  storing delay or a merge's next recording), the report lists a clock jump and marks the
+  requests across it clock uncertain. A refined segment's times are offsets into its recording,
+  which begins at its recording session's start; after a segment deletion's splice they go back
+  through each cut, as the recording's audio does. The voice is the one `voice.engine` names.
+  Voice A speaks through a silent text voice, which calls no text-to-speech provider. Voices B
+  and C are the real ones, built and signed in as the unit builds them, and they decide from
+  the room's audio: each session then plays its own recording,
+  read from `audio_dir` without writing to it, into the voice's room-audio tap, as the
+  microphone writes it, in real time and in step with the segments. A recording starts at its
+  own session's start: a merged session plays each source's recording from that source's
+  start, with silence between them. A span a segment deletion cut out of a recording is silence
+  where it was; a cut still waiting for its splice is refused. An MP3 plays without its
+  encoder's delay and padding, as its LAME tag names them (measured exact on the MP3s ffmpeg
+  writes; the `lame` fallback's are not measured). A recording never saved plays from its raw
+  `.pcm` at the rate the unit kept for it. A merged session whose recordings were taken at two
+  rates is refused (the tap takes one), and so is one whose recordings overlap by more than 1 s.
+  A smaller overlap plays the later recording after the earlier one ends: the report's header
+  names it and how far it moves, that source's segments move with it, and the requests they
+  play in are marked clock uncertain.
+  A recording the unit's GC removed is read from the session's Drive folder, or its sources',
+  as a Retry refinement reads it: listed and downloaded only, into the replay's scratch folder
+  in `$TMPDIR`, which goes at the end (a replay killed outright leaves it). One kept neither on
+  the unit nor in a Drive folder is refused, and so is one Drive does not give, with Drive's
+  reason, a passing outage included. What reaches the voice is the unit's own gating: for voice
+  B, from the wake phrase to the end of the exchange. `--audio FILE` gives the recording (MP3 or
+  WAV) of one `--session`, such as an export's, whose `started_at` places it; an export carries
+  no cut list, so a recording a segment deletion cut plays early after the cut. With voice B or
+  C the replay refuses `--max-gap`; with voice A, `--max-gap` shortens every long gap, the tail
+  and the deadlines with it, and `--audio` is refused. No voice plays on a device, and the
+  replay opens no microphone: the report keeps what each voice said, voice B's and C's own words
+  from their transcripts, and whether the speaker played it whole, cut it, or never played it.
+  A speech of voice B or C goes with the words that came before its audio, as GPT-Live sends
+  them; Deepgram's voice C may send a speech's words after it, which then go with its next
+  speech. A speech with no words played still counts as an answer to the code check; the judge
+  reads the words. The Supervisor's and the voice's own diagnostics, GPT-Live's audio counts
+  and a provider's refusal among them, go to the command's stderr through the same redactor as
+  its report, never to the process's log. The Concierge reads the live Dispatch and Envoy's
+  registry (with no `concierge.envoy_url` it gets no agents, as on the unit); it sends no Envoy
+  message and writes nothing to Dispatch, and the command refuses to run without
+  `--dry-run-acts`. Its scratch ledger is deleted at the end.
   A request of the corpus (a JSON file of the requests, the outcomes each accepts and the
   recorded replies, kept outside this repository) owns the segments of its session stored from
   its `from` to its `to`; its span runs from its first segment's first result for 60 s past its
@@ -805,7 +845,8 @@ What the voice hears, and where the room's words go:
   config loads, any URL's user information. The `--json` document is redacted value by value, so
   it stays valid JSON with its keys.
 - The `voice_tasks` ledger of questions sent to agents holds none of the room's words: it holds
-  the issue, the holder, the state and the agent's written answer, which the session's page shows
+  the issue, the holder, the state, the agent's written answer and when it came, was spoken or was
+  dropped unheard, which the session's page shows
   under "Questions to agents". Deleting a session erases its questions and the answers the agents
   wrote. An agent's written answer may quote the asker, and only a session delete erases it: a segment delete does not.
 - An agent a person invites through Dispatch can join the meeting (below). It reads the words from

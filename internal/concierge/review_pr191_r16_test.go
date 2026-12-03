@@ -75,8 +75,8 @@ func TestVoiceBsCurrentQuestionWinsOverOldVendorWords(t *testing.T) {
 // review #191, P2 1): after a delegation that heard a new question, the room
 // takes it back and asks a different one while GPT-Live hears no new words.
 // At 1432f2f lastHeard restored "when will ABC-12 ship?" and dedupe hid the
-// new "is ABC-12 merged?" question. Control: when GPT-Live hears the new
-// question it is sent too.
+// new "is ABC-12 merged?" question. It must reach the Concierge's model.
+// Control: when GPT-Live hears the new question it is sent too.
 func TestVoiceBsNewLocalQuestionIsNotHiddenByOldVendorWords(t *testing.T) {
 	for _, hearsReplacement := range []bool{false, true} {
 		name := "the vendor hears no replacement"
@@ -100,17 +100,22 @@ func TestVoiceBsNewLocalQuestionIsNotHiddenByOldVendorWords(t *testing.T) {
 			r.hearNow("never mind. when will ABC-12 ship?", false)
 			w.send(map[string]any{"type": "session.input_transcript.delta", "event_id": "shipping", "delta": "when will ABC-12 ship?", "start_ms": 0, "end_ms": 100})
 			delegate(t, w, v, r, "shipping", 1000)
-			before := len(holderMessages(r))
+			r.model.mu.Lock()
+			before := len(r.model.requests)
+			r.model.mu.Unlock()
 			r.hearNow("never mind. is ABC-12 merged?", false)
 			if hearsReplacement {
 				w.send(map[string]any{"type": "session.input_transcript.delta", "event_id": "merged", "delta": "is ABC-12 merged?", "start_ms": 200, "end_ms": 300})
 			}
-			question, after := delegate(t, w, v, r, "merged", 2000)
+			question, _ := delegate(t, w, v, r, "merged", 2000)
 			if question != "is ABC-12 merged?" {
 				t.Errorf("the new local question was hidden: got %q, want is ABC-12 merged?", question)
 			}
-			if after <= before {
-				t.Errorf("the new local question was deduplicated: before=%d after=%d", before, after)
+			r.model.mu.Lock()
+			after := len(r.model.requests)
+			r.model.mu.Unlock()
+			if asked := modelQuestion(r); after <= before || asked != "is ABC-12 merged?" {
+				t.Errorf("the new local question was deduplicated: model calls before=%d after=%d, the model asked %q", before, after, asked)
 			}
 		})
 	}

@@ -13,13 +13,14 @@ import (
 // TestAWaitingDelegationOutlastsTheFollowUpTurnRule (Main, after Sol's
 // nineteenth review of #191; the design note, section 4.3): in the follow-up
 // window after an answer, the answer tool waits followUpTurnWait (1.5 s) for
-// the turn's final and, with none, takes the turn for side talk and ends the
-// exchange. Voice B's delegation waits for the room's own request, which
-// holds finals only, and claims it before it calls the tool, so its final has
-// always come by then: a final later than the 1.5 s rule is still asked, and
-// the exchange stays open. The rule itself is unchanged: the control, a vendor
-// that calls the tool on the interim before the final, as voice C may, still
-// meets it, and voice A never calls the tool.
+// the turn's final and, with none, hands the Concierge the words so far.
+// Voice B's delegation waits for the room's own request, which holds finals
+// only, and claims it before it calls the tool, so its final has always come
+// by then: a final later than the 1.5 s rule is still asked, and the
+// exchange stays open. The control, a vendor that calls the tool on the
+// interim before the final, as voice C may, still meets the rule: the
+// Concierge gets the interim, which its model ends as side talk
+// (ErrSideTalk), and the exchange ends.
 func TestAWaitingDelegationOutlastsTheFollowUpTurnRule(t *testing.T) {
 	const follow = "when will ABC-12 ship"
 	for _, owned := range []bool{true, false} {
@@ -29,6 +30,9 @@ func TestAWaitingDelegationOutlastsTheFollowUpTurnRule(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			c := newFakeConcierge("It ships in May.")
+			if !owned {
+				c.turnErrs = map[string]error{follow: ErrSideTalk}
+			}
 			r := newDrivingRigWith(t, time.Minute, c)
 			woke := time.Now().Add(-4 * time.Second)
 			r.s.OnTranscript(timedResult("Wispr, what about ABC-42?", 192.93, true, from(woke)))
@@ -87,7 +91,13 @@ func TestAWaitingDelegationOutlastsTheFollowUpTurnRule(t *testing.T) {
 			}
 			closed := func() bool { _, _, closed := sess.state(); return closed }
 			if !owned {
-				eventually(t, "the 1.5 s rule to end the exchange as side talk", closed)
+				eventually(t, "the 1.5 s rule to hand over the interim, ended as side talk", closed)
+				c.mu.Lock()
+				turns := slices.Clone(c.turns)
+				c.mu.Unlock()
+				if !slices.Contains(turns, follow) {
+					t.Errorf("the Concierge was asked %q, want the interim %q", turns, follow)
+				}
 				return
 			}
 			if closed() {

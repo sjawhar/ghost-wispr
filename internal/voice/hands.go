@@ -119,6 +119,7 @@ func (s *Supervisor) RaiseHand(h *Hand) error {
 		PendingAnswer: PendingAnswer{SessionID: h.SessionID, IssueKey: h.IssueKey, Text: h.Text},
 		hand:          &hand,
 		needsInvite:   true,
+		arrivedAt:     time.Now(),
 	})
 	s.showWaitingLocked() // a raised hand waits for a person, as a held answer does
 	return nil

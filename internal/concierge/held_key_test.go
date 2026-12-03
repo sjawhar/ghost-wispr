@@ -10,7 +10,6 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
-	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
@@ -30,17 +29,12 @@ func heldKeyRig(t *testing.T, unit string) *rig {
 // R2, and Main's rule after round 5): voices B and C answer in their
 // vendor's words, which can leave the room's keys out: "what about ABC-12
 // and INFRA-7" said, "what about the realtime voice" answered. The
-// read-ahead reads no key of one digit, so the answer takes the read ahead
-// of the room's keys of two digits or more (AskerTurn, #192), as main does:
-// ABC-12. It reads no one-digit key the vendor's words leave out, as main,
-// which reads none. Keys of one digit take no place in the read-ahead's three
+// read-ahead reads the room's keys of two digits or more, as main does, and
+// no key of one digit, which takes no place in the read-ahead's three
 // (maxKeys): "what about ABC-12 and INFRA-1 and INFRA-2 and INFRA-3" reads
-// ABC-12, and "... ABC-12 and ABC-13 and ABC-14 and INFRA-7" tries ABC-14 and
-// ABC-13, then ABC-12, as main (Sol's review of #194 at 07cc6a5, round 6). It
-// fails if a key of one digit is read, or if ABC-12 is not named where the
-// room said it. At 8998810 the mixed turn heard "I found no issue for that";
-// at e5cf4d6 it named INFRA-7; at 07cc6a5 the two rows of four keys asked for
-// the key. Each row has a rig of its own, so the rows run in parallel.
+// ABC-12. It fails if a key of one digit is read, ahead or by the answer, or
+// if ABC-12 is not read ahead where the room said it. Each row has a rig of
+// its own, so the rows run in parallel.
 func TestAVendorsWordingReadsWhatMainReads(t *testing.T) {
 	t.Parallel()
 	for unit, want := range map[string]string{
@@ -60,8 +54,8 @@ func TestAVendorsWordingReadsWhatMainReads(t *testing.T) {
 			var spoken []said
 			err := r.concierge.Answer(context.Background(), &r.exchange, "what about the realtime voice", recorder(&spoken))
 			calls := r.records.calls()
-			if slices.ContainsFunc(calls, oneDigit) || r.exchange.IssueKey != want {
-				t.Fatalf("reads %q, IssueKey %q, spoken %+v, err %v; want IssueKey %q and no read of a key of one digit", calls, r.exchange.IssueKey, spoken, err, want)
+			if slices.ContainsFunc(calls, oneDigit) || want != "" && !slices.Contains(calls, want) {
+				t.Fatalf("reads %q, spoken %+v, err %v; want %q read and no read of a key of one digit", calls, spoken, err, want)
 			}
 		})
 	}
@@ -81,15 +75,15 @@ func oneDigit(key string) bool {
 func TestTheReadAheadKeepsMainsKeysUnderItsLimit(t *testing.T) {
 	r := newRig(t)
 	view := r.concierge.viewProjects()
-	for words, want := range map[string]string{
-		"what about ABC-12 and INFRA-1 and INFRA-2 and INFRA-3": "keys:ABC-12",
-		"what about ABC-12 and ABC-13 and ABC-14 and INFRA-7":   "keys:ABC-14,ABC-13,ABC-12",
-		"what about INFRA-1 and ABC-12 and INFRA-2 and ABC-13":  "keys:ABC-13,ABC-12",
-		"what about ABC-11 and ABC-12 and ABC-13 and ABC-14":    "keys:ABC-14,ABC-13,ABC-12",
-		"what about INFRA-1 and INFRA-2":                        "",
+	for words, want := range map[string][]string{
+		"what about ABC-12 and INFRA-1 and INFRA-2 and INFRA-3": {"ABC-12"},
+		"what about ABC-12 and ABC-13 and ABC-14 and INFRA-7":   {"ABC-14", "ABC-13", "ABC-12"},
+		"what about INFRA-1 and ABC-12 and INFRA-2 and ABC-13":  {"ABC-13", "ABC-12"},
+		"what about ABC-11 and ABC-12 and ABC-13 and ABC-14":    {"ABC-14", "ABC-13", "ABC-12"},
+		"what about INFRA-1 and INFRA-2":                        nil,
 	} {
-		if got := r.concierge.aheadTarget(view, words); keysOf(got) != keysOf(want) {
-			t.Errorf("aheadTarget(%q) = %q, want the keys of %q", words, got, want)
+		if got := view.namedKeys(words, false); !slices.Equal(got, want) {
+			t.Errorf("namedKeys(%q) = %q, want %q", words, got, want)
 		}
 	}
 }
@@ -100,8 +94,7 @@ func TestTheReadAheadKeepsMainsKeysUnderItsLimit(t *testing.T) {
 // issue the room did not mean (Sol's R2 to R5). The read-ahead reads none:
 // the turn's keys of two digits or more are read ahead alone, as main reads
 // them, and the answer reads a key of one digit from the turn's final words.
-// It fails if a key of one digit is read before the answer, if the read-ahead
-// searches a turn whose key of one digit the answer reads, or if the answer
+// It fails if a key of one digit is read before the answer, or if the answer
 // to "what about INFRA-7" does not read it. "What about ABC-12" is the
 // control: its key is read ahead, so the probe can see a read ahead. Each row
 // has a rig of its own, so the rows run in parallel.
@@ -120,7 +113,6 @@ func TestTheReadAheadReadsNoOneDigitKey(t *testing.T) {
 		t.Run(unit, func(t *testing.T) {
 			t.Parallel()
 			r := speechRig(t)
-			r.concierge.searchSettle = 50 * time.Millisecond
 			r.records.issues["ABC-12"] = &dispatch.Issue{Key: "ABC-12", Title: "Realtime voice", Status: "todo", UpdatedAt: testNow}
 			r.records.issues["INFRA-7"] = &dispatch.Issue{Key: "INFRA-7", Title: "Realtime voice", Status: "todo", UpdatedAt: testNow}
 			words := transcript.WriteKeys(unit, speechProjects)
@@ -129,13 +121,9 @@ func TestTheReadAheadReadsNoOneDigitKey(t *testing.T) {
 			for _, key := range want {
 				eventually(t, "the read ahead of "+key, func() bool { return slices.Contains(r.records.calls(), key) })
 			}
-			time.Sleep(4 * r.concierge.searchSettle)
-			calls := r.records.calls()
-			if slices.ContainsFunc(calls, func(key string) bool { _, number, _ := strings.Cut(key, "-"); return len(number) == 1 }) {
+			time.Sleep(200 * time.Millisecond)
+			if calls := r.records.calls(); slices.ContainsFunc(calls, oneDigit) {
 				t.Errorf("the read-ahead read %q, want no key of one digit", calls)
-			}
-			if searches := r.records.searches(); len(want) == 0 && len(searches) != 0 {
-				t.Errorf("the read-ahead searched %q, want nothing: the answer reads the turn's key", searches)
 			}
 		})
 	}
@@ -180,8 +168,8 @@ func TestAnAnswersOwnKeyIsNotReadForTheNextTurn(t *testing.T) {
 
 // TestAnEarlierAskerTurnsKeyIsNotReadAgain (Sol's review of #194 at 96c42c9,
 // R3): voices B and C can leave the turn before as AskerTurn. After an answer
-// in which the vendor named its own key, or the room picked an offered issue,
-// a next keyless question read the earlier AskerTurn's key, and could ask its
+// in which the vendor named its own key, a next keyless question read the
+// earlier AskerTurn's key, and could ask its
 // holder: 96c42c9 read the room's keys whenever no read of them existed. It
 // fails unless the next question reads none of them and asks no one, as main
 // does.
@@ -205,22 +193,6 @@ func TestAnEarlierAskerTurnsKeyIsNotReadAgain(t *testing.T) {
 			}
 		})
 	}
-	t.Run("a pick", func(t *testing.T) {
-		r := heldKeyRig(t, "ABC-12")
-		r.concierge.offerPick(&r.exchange, "what is the status of the realtime voice", []candidate{{key: "ABC-12", title: "Realtime voice"}, {key: "INFRA-7", title: "Budget"}})
-		r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("ABC-12 is todo."))}, {chunk(text("Nothing else."))}}
-		var first, second []said
-		_ = r.concierge.Answer(context.Background(), &r.exchange, "ABC-12", recorder(&first))
-		before := r.records.calls()
-		if r.exchange.IssueKey != "ABC-12" {
-			t.Fatalf("control: the offered ABC-12 was not read: %q", before)
-		}
-		r.exchange.FollowUpTurn = true
-		_ = r.concierge.Answer(context.Background(), &r.exchange, "and what about the schedule", recorder(&second))
-		if again := r.records.calls()[len(before):]; slices.Contains(again, "ABC-12") {
-			t.Fatalf("the next keyless question read %q again", again)
-		}
-	})
 	t.Run("no ask for the turn before's holder", func(t *testing.T) {
 		r := heldKeyRig(t, "what about INFRA-7")
 		issue := claimed("INFRA-7", "session", "agent-7", "Budget worker")
@@ -268,7 +240,7 @@ func TestAOneDigitKeyThatBecameSpeechIsNeverRead(t *testing.T) {
 					}
 				}
 				for _, request := range r.model.requests {
-					if strings.Contains(promptOf(request), "OPS-1") {
+					if strings.Contains(contentsText(request), "OPS-1") {
 						t.Fatalf("%s: the model's record names OPS-1", stage)
 					}
 				}
@@ -293,72 +265,5 @@ func TestAOneDigitKeyThatBecameSpeechIsNeverRead(t *testing.T) {
 				noOPS1("the next turn, AskerTurn "+stale, spoken, err)
 			}
 		})
-	}
-}
-
-// TestADeclinedOfferLeavesNoRead (Sol's review of #194 at e5cf4d6, R6): "no,
-// not OPS-1" declines an offered issue, and the answer that declined it
-// returned before it took the read-ahead's reads. At e5cf4d6 the read-ahead
-// had read OPS-1 while the room said it, and the next keyless question ("ask
-// the agent whether the schedule is ready"), whose AskerTurn was still "no,
-// not OPS-1", took that read and asked OPS-1's holder. With no key of one
-// digit read ahead, that read is gone; with a key of two digits, main reads
-// "no, not ABC-12" ahead and asks ABC-12's holder the same way. A declined
-// offer's reads are dropped. It fails if the next question names the
-// declined issue or sends to its holder.
-func TestADeclinedOfferLeavesNoRead(t *testing.T) {
-	for _, tc := range []struct {
-		declined string
-		offered  []candidate
-	}{
-		{"no, not ops 1", []candidate{{"OPS-1", "Recorder"}, {"ABC-12", "Recorder light"}}},
-		{"no, not ABC-12", []candidate{{"ABC-12", "Recorder light"}, {"ABC-13", "Recorder button"}}},
-	} {
-		t.Run(tc.declined, func(t *testing.T) {
-			r := speechRig(t)
-			// No search finds an issue: only a read of the declined key could.
-			r.records.hits, r.records.kwHits = nil, nil
-			for _, key := range []string{"ABC-12", "ABC-13"} {
-				session := "agent-" + strings.ToLower(key)
-				r.records.issues[key] = &dispatch.Issue{Key: key, Title: "Recorder", Status: "in_progress", UpdatedAt: testNow, Claim: &dispatch.Claim{Actor: actor("session", session, "Worker")}}
-				r.agents.states[session] = envoy.SessionInfo{SessionID: session, State: envoy.StateLive}
-			}
-			r.concierge.offerPick(&r.exchange, "what about the recorder", tc.offered)
-			words := transcript.WriteKeys(tc.declined, speechProjects)
-			r.exchange.AskerTurn = words
-			r.concierge.Heard(context.Background(), &r.exchange, words)
-			time.Sleep(150 * time.Millisecond)
-			var spoken []said
-			if err := r.concierge.Answer(context.Background(), &r.exchange, words, recorder(&spoken)); err != nil || len(spoken) == 0 || spoken[len(spoken)-1].text != "Okay." {
-				t.Fatalf("control: the decline = %v, spoken %+v; want \"Okay.\"", err, spoken)
-			}
-			spoken = nil
-			err := r.concierge.Answer(context.Background(), &r.exchange, "ask the agent whether the schedule is ready", recorder(&spoken))
-			if r.exchange.IssueKey == tc.offered[0].key || r.agents.asked() != 0 {
-				t.Fatalf("the next question named %q and sent %d questions (Answer = %v, spoken %+v); want neither the declined %s nor a send", r.exchange.IssueKey, r.agents.asked(), err, spoken, tc.offered[0].key)
-			}
-		})
-	}
-}
-
-// TestAOneDigitKeysPossessiveIsNoSearchWord (Sol's review of #194, I1): "what
-// is blocking INFRA-7's realtime voice" sent the full search "what is
-// blocking s realtime voice": the key went, its "'s" stayed. It fails unless
-// the possessive goes with the key of one digit, as with one of two digits.
-func TestAOneDigitKeysPossessiveIsNoSearchWord(t *testing.T) {
-	r := newRig(t)
-	view := r.concierge.viewProjects()
-	for turn, want := range map[string]string{
-		"what is blocking INFRA-7's realtime voice":  "what is blocking realtime voice",
-		"what is blocking INFRA-7’s realtime voice":  "what is blocking realtime voice",
-		"what is blocking ABC-12's realtime voice":   "what is blocking realtime voice",
-		"what is blocking INFRA-7 on realtime voice": "what is blocking on realtime voice",
-	} {
-		if question, _ := searchOf(r.concierge.readTarget(view, turn)); question != want {
-			t.Errorf("readTarget(%q) searches %q, want %q", turn, question, want)
-		}
-	}
-	if !strings.Contains(r.concierge.readTarget(view, "what is blocking INFRA-7's realtime voice"), "INFRA-7") {
-		t.Errorf("control: INFRA-7's is no key")
 	}
 }

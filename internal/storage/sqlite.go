@@ -963,7 +963,9 @@ func (s *SQLiteStore) init(dbPath string) error {
 	// it, in the delete's own transaction, so the write-ahead log erase that
 	// follows the delete covers them. asked_number is the question's place
 	// among the questions asked, a number and no words; a row from before the
-	// column existed keeps 0, asked first.
+	// column existed keeps 0, asked first. answered_at is when the agent's
+	// answer came, and dropped_at when the room dropped it unheard; a row
+	// from before those columns has neither.
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS voice_tasks (
 			id TEXT PRIMARY KEY,
@@ -975,14 +977,18 @@ func (s *SQLiteStore) init(dbPath string) error {
 			answer_written TEXT NOT NULL DEFAULT '',
 			spoken_at TEXT,
 			asked_number INTEGER NOT NULL DEFAULT 0,
+			answered_at TEXT,
+			dropped_at TEXT,
 			FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
 		);
 		CREATE INDEX IF NOT EXISTS idx_voice_tasks_session_id ON voice_tasks(session_id);
 	`); err != nil {
 		return fmt.Errorf("create voice_tasks table: %w", err)
 	}
-	if _, err := s.db.Exec(`ALTER TABLE voice_tasks ADD COLUMN asked_number INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		return fmt.Errorf("migrate voice_tasks asked number: %w", err)
+	for _, column := range []string{"asked_number INTEGER NOT NULL DEFAULT 0", "answered_at TEXT", "dropped_at TEXT"} {
+		if _, err := s.db.Exec(`ALTER TABLE voice_tasks ADD COLUMN ` + column); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return fmt.Errorf("migrate voice_tasks %s: %w", strings.Fields(column)[0], err)
+		}
 	}
 
 	// voice_questions: the question log, one row for each turn the
@@ -1182,8 +1188,12 @@ func (s *SQLiteStore) SetSessionSampleRate(id string, rate int) error {
 // captured at (SetSessionSampleRate), or 0 for a session a build before that
 // recorded none for. An unknown session is refused with sql.ErrNoRows.
 func (s *SQLiteStore) SessionSampleRate(id string) (int, error) {
+	return sessionSampleRate(s.db, id)
+}
+
+func sessionSampleRate(q querier, id string) (int, error) {
 	var rate int
-	if err := s.db.QueryRow(`SELECT sample_rate FROM sessions WHERE id = ?`, id).Scan(&rate); err != nil {
+	if err := q.QueryRow(`SELECT sample_rate FROM sessions WHERE id = ?`, id).Scan(&rate); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, sql.ErrNoRows
 		}
@@ -3188,6 +3198,10 @@ func (s *SQLiteStore) Search(query string, opts SearchOptions) ([]SearchResult, 
 	return results, nil
 }
 
+// buildFTS5MatchQuery is query as an FTS5 match of every word of it, each
+// quoted, so it matches literally: "near", "not", "and" and "or" are words
+// to find like any other, for the page's search and past_meetings alike. A
+// word written with a leading minus is left out.
 func buildFTS5MatchQuery(query string) string {
 	tokens := ftsQueryTokenPattern.FindAllString(query, -1)
 	if len(tokens) == 0 {
@@ -3201,10 +3215,6 @@ func buildFTS5MatchQuery(query string) string {
 			continue
 		}
 		clean = strings.TrimPrefix(clean, "+")
-		upper := strings.ToUpper(clean)
-		if upper == "AND" || upper == "OR" || upper == "NOT" || upper == "NEAR" {
-			continue
-		}
 		if clean == "" {
 			continue
 		}

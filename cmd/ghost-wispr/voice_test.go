@@ -38,6 +38,8 @@ func (stubConcierge) Answer(context.Context, *voice.Exchange, string, voice.SayF
 }
 func (c stubConcierge) Answers() <-chan voice.PendingAnswer                   { return c.answers }
 func (stubConcierge) Spoken(context.Context, string) error                    { return nil }
+func (stubConcierge) Dropped(context.Context, string) error                   { return nil }
+func (stubConcierge) Holds(context.Context, string) bool                      { return true }
 func (stubConcierge) QuestionsAsked() uint64                                  { return 0 }
 func (stubConcierge) NeverMind(context.Context, string, uint64) (bool, error) { return false, nil }
 

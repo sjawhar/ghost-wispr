@@ -1,12 +1,13 @@
-// Package concierge is Wispr's meeting helper: the agent loop that answers a
-// spoken question from Dispatch's record, finds the agent that holds an issue,
-// and asks it a read-only question over Envoy. It has its own streaming,
-// tool-calling model client (NewGenerator: genai's on Vertex AI or the Gemini
-// API, or chat completions on an OpenAI API provider, such as a model
-// gateway), separate from internal/llm, which makes summaries.
+// Package concierge is Wispr's meeting helper: the agent loop that handles
+// each turn addressed to the meeting voice. Its model decides what to do
+// (R5), with tools that read Dispatch's record, the meeting's transcript and
+// Wispr's own state, speak an agent's held answer, and ask an agent a
+// question over Envoy. It has its own streaming, tool-calling model client
+// (NewGenerator: genai's on Vertex AI or the Gemini API, or chat completions
+// on an OpenAI API provider, such as a model gateway), separate from
+// internal/llm, which makes summaries.
 //
-// Voice A leaves the turn to it (Answer). Voices B and C drive their own turn
-// and call its tools (Tools, ToolSpecs). Every question an agent is asked is
+// Every voice hands it the turn (Answer). Every question an agent is asked is
 // a row of the voice_tasks ledger, which holds no words of the room; the
 // agent's written answer lands there and is announced on Answers, rewritten
 // for the ear.
@@ -33,6 +34,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/providererr"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
@@ -119,17 +121,21 @@ type Agents interface {
 	Send(ctx context.Context, request *envoy.SendRequest) (envoy.SendResult, error)
 }
 
-// Store is the ledger and the sessions; *storage.SQLiteStore is one.
+// Store is the ledger, the sessions and their transcripts;
+// *storage.SQLiteStore is one.
 type Store interface {
 	GetSession(id string) (storage.Session, error)
+	GetSegments(sessionID string) ([]transcribe.Segment, error)
+	PastMeetings(query string, limit int) ([]storage.PastMeeting, error)
 	CreateVoiceTask(task *storage.VoiceTask) error
 	RekeyVoiceTask(id, newID string) error
 	DeleteVoiceTask(id string) error
 	VoiceTask(id string) (storage.VoiceTask, error)
 	VoiceTasks(sessionID string) ([]storage.VoiceTask, error)
-	AnswerVoiceTask(id, written string) (bool, error)
+	AnswerVoiceTask(id, written string, at time.Time) (bool, error)
 	EndVoiceTask(id string, state storage.VoiceTaskState) (bool, error)
 	MarkVoiceTaskSpoken(id string, at time.Time) error
+	DropVoiceTask(id string, at time.Time) error
 	CancelWorkingVoiceTasks(sessionID string) ([]storage.VoiceTask, error)
 	CancelWorkingVoiceTasksOfEndedSessions() ([]storage.VoiceTask, error)
 	CancelAllWorkingVoiceTasks() ([]storage.VoiceTask, error)
@@ -235,11 +241,14 @@ type Concierge struct {
 	offerDrop chan struct{}
 	offerDone chan struct{}
 	queued    chan struct{}
-	// prefetches is, per exchange, the record read while its asker speaks.
+	// prefetches is, per exchange, the records of the keys read while its
+	// asker speaks.
 	prefetches map[string]*prefetch
-	// picks is, per exchange's wake, the two issues an answer offered and
-	// the question asked, for the turn that picks one (R5).
-	picks map[string]offeredPick
+	// histories is, per exchange's wake, its earlier turns, for its next
+	// turn's model.
+	histories map[string]*history
+	// earTexts is, per task, its answer's text for the ear, as announced.
+	earTexts map[string]earText
 	// sessionOf names the meeting of each task id the maps above hold, local
 	// or event, so a meeting's state goes without a read of the store.
 	sessionOf map[string]string
@@ -254,19 +263,19 @@ type Concierge struct {
 	projectsBusy bool
 	// projectsDown: the last read of the projects failed.
 	projectsDown bool
-	// fastBound, knownBound, lookupBound, callBound, holderBound,
-	// searchBound, searchSettle and routingAfter are the constants of those
-	// names (fastAnswerBound for fastBound, knownAfter for knownBound); a
-	// test shortens them.
-	fastBound    time.Duration
-	knownBound   time.Duration
-	lookupBound  time.Duration
-	callBound    time.Duration
-	holderBound  time.Duration
-	searchBound  time.Duration
-	searchSettle time.Duration
-	fullWait     time.Duration
-	routingAfter time.Duration
+	// answerBound, ackAfter, namedWait, lookupBound, callBound, holderBound,
+	// keywordBound, searchBound, searchWait and searchMoreWait are the
+	// constants of those names; a test shortens them.
+	answerBound    time.Duration
+	ackAfter       time.Duration
+	namedWait      time.Duration
+	lookupBound    time.Duration
+	callBound      time.Duration
+	holderBound    time.Duration
+	keywordBound   time.Duration
+	searchBound    time.Duration
+	searchWait     time.Duration
+	searchMoreWait time.Duration
 }
 
 // closure is a meeting's end or delete.
@@ -286,41 +295,43 @@ func New(cfg *Config) (*Concierge, error) {
 		return nil, errors.New("concierge: no store")
 	}
 	c := &Concierge{
-		model:        cfg.Model,
-		generator:    cfg.Generator,
-		records:      cfg.Records,
-		store:        cfg.Store,
-		publicURL:    cfg.PublicURL,
-		joined:       cfg.Joined,
-		changed:      cfg.Changed,
-		now:          cfg.Now,
-		logger:       cfg.Logger,
-		answers:      make(chan voice.PendingAnswer),
-		done:         make(chan struct{}),
-		stopped:      make(chan struct{}),
-		lastAsk:      map[[2]string]sentAsk{},
-		unsent:       map[[2]string]unsentAsk{},
-		working:      map[string][]string{},
-		askedAgain:   map[string]string{},
-		againFor:     map[string]string{},
-		againKey:     map[string]string{},
-		sentAs:       map[string]string{},
-		inflight:     map[string]int{},
-		named:        map[string]*named{},
-		queued:       make(chan struct{}, 1),
-		prefetches:   map[string]*prefetch{},
-		picks:        map[string]offeredPick{},
-		sessionOf:    map[string]string{},
-		closed:       map[string]closure{},
-		fastBound:    fastAnswerBound,
-		knownBound:   knownAfter,
-		lookupBound:  lookupBound,
-		callBound:    callBound,
-		holderBound:  holderBound,
-		searchBound:  searchBound,
-		searchSettle: searchSettle,
-		fullWait:     fullWaitAfterTurn,
-		routingAfter: routingAfter,
+		model:          cfg.Model,
+		generator:      cfg.Generator,
+		records:        cfg.Records,
+		store:          cfg.Store,
+		publicURL:      cfg.PublicURL,
+		joined:         cfg.Joined,
+		changed:        cfg.Changed,
+		now:            cfg.Now,
+		logger:         cfg.Logger,
+		answers:        make(chan voice.PendingAnswer),
+		done:           make(chan struct{}),
+		stopped:        make(chan struct{}),
+		lastAsk:        map[[2]string]sentAsk{},
+		unsent:         map[[2]string]unsentAsk{},
+		working:        map[string][]string{},
+		askedAgain:     map[string]string{},
+		againFor:       map[string]string{},
+		againKey:       map[string]string{},
+		sentAs:         map[string]string{},
+		inflight:       map[string]int{},
+		named:          map[string]*named{},
+		queued:         make(chan struct{}, 1),
+		prefetches:     map[string]*prefetch{},
+		histories:      map[string]*history{},
+		earTexts:       map[string]earText{},
+		sessionOf:      map[string]string{},
+		closed:         map[string]closure{},
+		answerBound:    answerBound,
+		ackAfter:       ackAfter,
+		namedWait:      namedWait,
+		lookupBound:    lookupBound,
+		callBound:      callBound,
+		holderBound:    holderBound,
+		keywordBound:   keywordBound,
+		searchBound:    searchBound,
+		searchWait:     searchWait,
+		searchMoreWait: searchMoreWait,
 	}
 	if c.model == "" {
 		c.model = DefaultModel
@@ -570,9 +581,11 @@ func (c *Concierge) offerAnswers() {
 // still there.
 const offerRecheck = 100 * time.Millisecond
 
-// stillOwed reports whether an announcement's meeting still records: its
-// task is there and its session is active. A read that fails for another
-// reason, such as a busy database, keeps it.
+// stillOwed reports whether an announcement's meeting still records and its
+// answer still waits: its task is there, its session is active, and the
+// Concierge's model neither spoke nor dropped the answer already
+// (speak_held, drop_held). A read that fails for another reason, such as a
+// busy database, keeps it.
 func (c *Concierge) stillOwed(answer *voice.PendingAnswer) bool {
 	task, err := c.store.VoiceTask(answer.TaskID)
 	var session storage.Session
@@ -580,6 +593,9 @@ func (c *Concierge) stillOwed(answer *voice.PendingAnswer) bool {
 		session, err = c.store.GetSession(task.SessionID)
 	}
 	switch {
+	case err == nil && (task.SpokenAt != nil || task.DroppedAt != nil):
+		c.logger.Info("concierge dropped the announcement of an answer already spoken or dropped", "task", answer.TaskID)
+		return false
 	case err == nil && session.Status == storage.SessionActive:
 		return true
 	case err == nil:
@@ -655,9 +671,14 @@ func (c *Concierge) forgetLocked(sessionID string, deleted bool) {
 			delete(c.prefetches, key)
 		}
 	}
-	for key, p := range c.picks {
-		if p.sessionID == sessionID {
-			delete(c.picks, key)
+	for key, h := range c.histories {
+		if h.sessionID == sessionID {
+			delete(c.histories, key)
+		}
+	}
+	for id, ear := range c.earTexts {
+		if ear.sessionID == sessionID {
+			delete(c.earTexts, id)
 		}
 	}
 	// What exchanges heard before any session existed read and were offered
@@ -766,20 +787,6 @@ func (v projectsView) holds(project string) bool {
 	return v.known[strings.ToUpper(project)]
 }
 
-// keyUntold reports whether words name an issue key whose project the view
-// neither holds nor can tell it does not: the check failed because Dispatch
-// did not answer, so the turn is an outage of Dispatch's, not a key Dispatch
-// has no project for.
-func (v projectsView) keyUntold(words string) bool {
-	for _, key := range issueKeysIn(words) {
-		project, _, _ := strings.Cut(key, "-")
-		if !v.holds(project) && !v.sure {
-			return true
-		}
-	}
-	return false
-}
-
 // readProjects reads Dispatch's project keys, within a read's bound, and
 // keeps them. A failed read keeps what was known, marks the list unable to
 // tell (projectsDown), and is tried again after a minute.
@@ -852,7 +859,7 @@ func (c *Concierge) GateClosed() {
 	}
 }
 
-// forgetEarlyWordsLocked drops the reads and offers held under no session
+// forgetEarlyWordsLocked drops the reads and turns held under no session
 // id, which hold room words. c.mu is held.
 func (c *Concierge) forgetEarlyWordsLocked() {
 	for key, p := range c.prefetches {
@@ -861,9 +868,9 @@ func (c *Concierge) forgetEarlyWordsLocked() {
 			delete(c.prefetches, key)
 		}
 	}
-	for key, p := range c.picks {
-		if p.sessionID == "" {
-			delete(c.picks, key)
+	for key, h := range c.histories {
+		if h.sessionID == "" {
+			delete(c.histories, key)
 		}
 	}
 }
@@ -885,7 +892,9 @@ func (c *Concierge) SessionDeleted(sessionID string) {
 }
 
 // Spoken records that a pending answer was spoken, as work Stop waits for;
-// after Stop it records nothing.
+// after Stop it records nothing. The ledger keeps when the room first heard
+// it (MarkVoiceTaskSpoken keeps the first time): speaking it again, as the
+// room asked again, moves nothing.
 func (c *Concierge) Spoken(ctx context.Context, taskID string) error {
 	_, leave, ok := c.enter(ctx)
 	if !ok {
@@ -899,6 +908,34 @@ func (c *Concierge) Spoken(ctx context.Context, taskID string) error {
 		c.tellChanged(task.SessionID)
 	}
 	return nil
+}
+
+// Dropped records that "Wispr, never mind" dropped a held answer unheard
+// (voice.Concierge): the ledger keeps when, as drop_held's does, so the
+// model's state does not list it again as an answer nobody heard, and its
+// written answer stays on the session's page. It is work Stop waits for;
+// after Stop it records nothing.
+func (c *Concierge) Dropped(ctx context.Context, taskID string) error {
+	_, leave, ok := c.enter(ctx)
+	if !ok {
+		return errStopped
+	}
+	defer leave()
+	if err := c.store.DropVoiceTask(taskID, c.now()); err != nil {
+		return err
+	}
+	if task, err := c.task(taskID); err == nil {
+		c.tellChanged(task.SessionID)
+	}
+	return nil
+}
+
+// Holds reports whether the ledger still holds taskID's answer for the room
+// (voice.Concierge): not dropped. A task it cannot read is held, so no
+// answer is lost to a failed read.
+func (c *Concierge) Holds(_ context.Context, taskID string) bool {
+	task, err := c.task(taskID)
+	return err != nil || task.DroppedAt == nil
 }
 
 // tellChanged tells Changed that meeting sessionID's questions changed.

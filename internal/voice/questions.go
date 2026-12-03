@@ -216,13 +216,14 @@ func spanOf(t *Transcript) (from, to time.Time) {
 
 // questionHeardLocked widens the span in which ex's turn now heard was said
 // (exchange.wordsFrom, wordsTo) by t's words, the wake phrase's and any
-// before it in t included; a new turn (Exchange.Turn) starts it afresh.
-// s.mu is held.
+// before it in t included; and keeps where the turn's words end now: its
+// finals' end (finalsTo), and its interim's (interimTo), which the next
+// final replaces. A new turn (Exchange.Turn) starts them afresh. s.mu is
+// held.
 func (ex *exchange) questionHeardLocked(t *Transcript) {
 	from, to := spanOf(t)
 	if ex.wordsFrom.IsZero() || ex.wordsTurn != ex.x.Turn {
-		ex.wordsTurn, ex.wordsFrom, ex.wordsTo = ex.x.Turn, from, to
-		return
+		ex.wordsTurn, ex.wordsFrom, ex.wordsTo, ex.finalsTo, ex.interimTo = ex.x.Turn, from, to, time.Time{}, time.Time{}
 	}
 	if from.Before(ex.wordsFrom) {
 		ex.wordsFrom = from
@@ -230,4 +231,22 @@ func (ex *exchange) questionHeardLocked(t *Transcript) {
 	if to.After(ex.wordsTo) {
 		ex.wordsTo = to
 	}
+	if !t.IsFinal {
+		ex.interimTo = to
+		return
+	}
+	ex.interimTo = time.Time{}
+	if to.After(ex.finalsTo) {
+		ex.finalsTo = to
+	}
+}
+
+// heardToLocked is where the words of ex's turn end now: its finals', or the
+// interim after them, when it ends later; never an interim a final replaced,
+// which may have guessed more words than the final kept. s.mu is held.
+func (ex *exchange) heardToLocked() time.Time {
+	if ex.interimTo.After(ex.finalsTo) {
+		return ex.interimTo
+	}
+	return ex.finalsTo
 }

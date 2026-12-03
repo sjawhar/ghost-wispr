@@ -53,17 +53,11 @@ func TestSol191R22ClarificationKeyReply(t *testing.T) {
 				if prompt == "" {
 					t.Fatalf("model not called: result=%s", result)
 				}
-				// The explicit question the model is asked, not only words
-				// somewhere in its prompt, which the history satisfies anyway
-				// (Sol's twenty-third review of #191): a key said alone answers
-				// the question GPT-Live's own question followed; a question is
-				// asked as itself.
-				want := question
-				if reply != "ABC-12" {
-					want = reply
-				}
-				if got := modelQuestion(r); got != want {
-					t.Errorf("the model was asked %q, want %q", got, want)
+				// The model is asked the reply as itself, and the question
+				// GPT-Live's own question followed is in its context (the
+				// exchange's earlier turns): it decides what the reply means.
+				if got := modelQuestion(r); got != reply || !strings.Contains(prompt, question) {
+					t.Errorf("the model was asked %q, want %q with %q in its context:\n%s", got, reply, question, prompt)
 				}
 			})
 		}

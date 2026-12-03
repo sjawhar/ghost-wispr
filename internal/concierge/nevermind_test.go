@@ -68,7 +68,7 @@ type answeredMeanwhile struct {
 func (s *answeredMeanwhile) EndVoiceTask(id string, state storage.VoiceTaskState) (bool, error) {
 	if !s.answered {
 		s.answered = true
-		if _, err := s.AnswerVoiceTask(id, "It ships tomorrow."); err != nil {
+		if _, err := s.AnswerVoiceTask(id, "It ships tomorrow.", time.Now()); err != nil {
 			return false, err
 		}
 	}

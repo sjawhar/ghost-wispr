@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -91,6 +92,9 @@ type afterSpeech struct {
 	// meeting ends the exchange's meeting (SupervisorConfig.Meeting) as the
 	// end, before end runs.
 	meeting bool
+	// line is what the voice says before the exchange ends; "" is a
+	// statement, "The issue is in review since this morning."
+	line string
 }
 
 // spokenEnds is how a driving voice's exchange ends after its voice spoke,
@@ -124,7 +128,12 @@ var spokenEnds = map[string]afterSpeech{
 		r.heard("Wispr, who has a hand up?", true, true)
 	}},
 	"its meeting ended": {end: func(*testing.T, *rig, *fakeConcierge, *fakeSession) {}, meeting: true},
-	"side talk in the follow-up window": {end: func(t *testing.T, r *rig, _ *fakeConcierge, sess *fakeSession) {
+	"side talk": {end: func(t *testing.T, r *rig, c *fakeConcierge, sess *fakeSession) {
+		// The Concierge's model takes the follow-up for side talk
+		// (ErrSideTalk): the answer tool ends the exchange (R5).
+		c.mu.Lock()
+		c.turnErrs = map[string]error{sideTalk: ErrSideTalk}
+		c.mu.Unlock()
 		r.heard(sideTalk, true, true)
 		out, err := sess.x.Tools.Run(t.Context(), ToolCall{ID: "side", Name: AnswerTool, Args: json.RawMessage(`{}`)})
 		if err != nil {
@@ -134,23 +143,24 @@ var spokenEnds = map[string]afterSpeech{
 		if err := json.Unmarshal(out, &result); err != nil || result.Say != "" {
 			t.Fatalf("control: the side talk's answer is %s (%v), want nothing to say", out, err)
 		}
-	}, afterReport: "side talk ends an exchange only in the follow-up window, which opens on the speaker's report"},
-	"side talk after Wispr's question": {end: func(t *testing.T, _ *rig, c *fakeConcierge, sess *fakeSession) {
-		// The Concierge takes the reply for side talk (ErrSideTalk): the
-		// answer tool ends the exchange, the window open or not.
-		const reply = "okay, let's move on"
-		c.mu.Lock()
-		c.turnErrs = map[string]error{reply: ErrSideTalk}
-		c.mu.Unlock()
-		out, err := sess.x.Tools.Run(t.Context(), ToolCall{ID: "side", Name: AnswerTool, Args: json.RawMessage(`{"question":"` + reply + `"}`)})
+	}},
+	"no words after Wispr's question": {end: func(t *testing.T, r *rig, c *fakeConcierge, sess *fakeSession) {
+		// Wispr's last line asked a question (line), and the room's reply has
+		// no final within followUpTurnWait: the answer tool ends the
+		// exchange, asking the Concierge nothing.
+		out, err := sess.x.Tools.Run(t.Context(), ToolCall{ID: "side", Name: AnswerTool, Args: json.RawMessage(`{"question":"okay, let's move on"}`)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		var result AnswerResult
 		if err := json.Unmarshal(out, &result); err != nil || result.Say != "" {
-			t.Fatalf("control: the side talk's answer is %s (%v), want nothing to say", out, err)
+			t.Fatalf("control: the empty reply's answer is %s (%v), want nothing to say", out, err)
 		}
-	}},
+		if answerCount(c) != 0 {
+			t.Fatal("control: an empty reply reached the Concierge")
+		}
+	}, line: "Do you mean its status or its holder?",
+		afterReport: "the voice's question is judged a question on the speaker's report of its end (judgeSpokenLocked)"},
 	"a holder's answer takes the floor": {end: func(t *testing.T, r *rig, c *fakeConcierge, _ *fakeSession) {
 		c.answers <- PendingAnswer{TaskID: "holder", SessionID: "sess-1", IssueKey: "ABC-12", Text: "It ships tomorrow.", AskedAt: time.Now()}
 		if got := waitSaid(t, r.waitSession()); got != "It ships tomorrow." {
@@ -169,6 +179,7 @@ var spokenEnds = map[string]afterSpeech{
 	}},
 
 	"its membership ended":     {cannot: "it ends only an exchange speaking a hand's held answer (handEndedLocked)"},
+	"its answer was dropped":   {cannot: "it ends an invitation's exchange before its voice opens, so its voice never spoke (speakLocked)"},
 	"a new call":               {cannot: "a call in a driving voice's own exchange continues that exchange; it ends one that answers or speaks a held answer"},
 	"the wake was misheard":    {cannot: "it ends only an exchange whose voice does not drive its turn"},
 	"barge-in":                 {cannot: "a barge-in cuts a driving voice and keeps its exchange (cutDriverLocked)"},
@@ -374,7 +385,7 @@ func TestEveryEndAfterADrivingVoiceSpokeReportsItSpokenOnce(t *testing.T) {
 				sess.mu.Lock()
 				sess.endLate = time.Second
 				sess.mu.Unlock()
-				speakAs(t, sess, "The issue is in review since this morning.")
+				speakAs(t, sess, cmp.Or(path.line, "The issue is in review since this morning."))
 				if fromStart {
 					// The Supervisor sees the speech only once its held start
 					// report is delivered.

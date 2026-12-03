@@ -253,11 +253,13 @@ func requestSpans(requests []*corpusRequest, owned map[*corpusRequest][]int, pla
 // session and the texts the voice was given. Each list may hold more than
 // the span.
 type requestRun struct {
-	from, to time.Time
-	sends    []envoySend
-	lookups  []envoyLookup
-	tasks    []storage.VoiceTask
-	spoken   []spokenText
+	from, to   time.Time
+	sends      []envoySend
+	lookups    []envoyLookup
+	tasks      []storage.VoiceTask
+	spoken     []spokenText
+	heldSpeaks []heldSpeak
+	heard      []heardHeld
 }
 
 func (r *requestRun) holds(t time.Time) bool { return !t.Before(r.from) && t.Before(r.to) }
@@ -318,16 +320,41 @@ func (r *requestRun) outcomeHolds(o *corpusOutcome) (bool, string) {
 }
 
 // heldSpoken reports whether a task of target's issue, or to its session,
-// was spoken in the span.
+// was spoken in the span: first, as the ledger's spoken_at says, which the
+// Supervisor records once its speech played; or again, as the Supervisor
+// reports each held answer it took heard once the speech it gave it to
+// played to its end (heard), the same report spoken_at comes of, which a
+// repeat does not move. The speech is the one the Supervisor selected, so
+// the voice's own words in it, an introduction or two texts joined, do not
+// matter. The Concierge's log line of a repeat (heldSpeaks) comes as the
+// text is queued, and only says why none was heard.
 func (r *requestRun) heldSpoken(target *corpusTarget) (bool, string) {
 	key := strings.ToUpper(target.Issue)
+	matches := func(task *storage.VoiceTask) bool {
+		return (key != "" && task.IssueKey == key) || (target.Session != "" && task.Holder == "session:"+target.Session)
+	}
+	taskOf := func(id string) *storage.VoiceTask {
+		for i := range r.tasks {
+			if task := &r.tasks[i]; task.ID == id && matches(task) {
+				return task
+			}
+		}
+		return nil
+	}
 	for i := range r.tasks {
 		task := &r.tasks[i]
-		if task.SpokenAt == nil || !r.holds(*task.SpokenAt) {
-			continue
-		}
-		if (key != "" && task.IssueKey == key) || (target.Session != "" && task.Holder == "session:"+target.Session) {
+		if task.SpokenAt != nil && r.holds(*task.SpokenAt) && matches(task) {
 			return true, fmt.Sprintf("the answer of task %s (%s) was spoken", task.ID, task.IssueKey)
+		}
+	}
+	for _, heard := range r.heard {
+		if task := taskOf(heard.Task); task != nil && r.holds(heard.At) {
+			return true, fmt.Sprintf("the answer of task %s (%s) was spoken again: the speech the Supervisor gave it to played to its end", task.ID, task.IssueKey)
+		}
+	}
+	for _, speak := range r.heldSpeaks {
+		if taskOf(speak.Task) != nil && r.holds(speak.At) {
+			return false, "a held answer of " + target.String() + " was queued to be spoken again, and the speech the Supervisor gave it to did not play to its end in its span"
 		}
 	}
 	return false, "no held answer of " + target.String() + " was spoken in its span"

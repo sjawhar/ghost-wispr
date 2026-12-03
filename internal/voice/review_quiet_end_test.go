@@ -31,6 +31,11 @@ func TestReviewQuietEndAfterCompletedDriverSpeech(t *testing.T) {
 				return r.s.ex != nil && r.s.ex.followUpTimer != nil
 			})
 			if ending == "side talk" {
+				// The Concierge's model takes the follow-up for side talk
+				// (ErrSideTalk), which ends the exchange in silence.
+				c.mu.Lock()
+				c.turnErrs = map[string]error{sideTalk: ErrSideTalk}
+				c.mu.Unlock()
 				r.heard(sideTalk, true, true)
 				out, err := sess.x.Tools.Run(t.Context(), ToolCall{ID: "review-side", Name: AnswerTool, Args: json.RawMessage(`{}`)})
 				if err != nil {

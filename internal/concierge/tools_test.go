@@ -16,18 +16,40 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
-func TestToolSpecsDeclareTheSixTools(t *testing.T) {
+// TestToolSpecsDeclareEveryTool (R5): the model gets every tool in every
+// turn, each with a description and an object schema whose required
+// arguments are its properties, and the runner runs each one.
+func TestToolSpecsDeclareEveryTool(t *testing.T) {
 	want := map[string][]string{
 		"search_issues":      {"query"},
+		"search_more":        {"handle"},
 		"read_issue":         {"key"},
+		"read_document":      {"key", "document"},
+		"read_events":        {"key"},
+		"list_projects":      nil,
 		"issue_holder":       {"key"},
 		"ask_agent":          {"session", "question"},
 		"task_status":        {"id"},
 		"list_joined_agents": nil,
+		"wispr_state":        nil,
+		"wispr_help":         nil,
+		"held_answer":        {"id"},
+		"speak_held":         {"id"},
+		"drop_held":          {"id"},
+		"transcript":         nil,
+		"past_meetings":      nil,
+		"say":                {"text"},
+		"end_quietly":        nil,
 	}
-	specs := ToolSpecs()
+	specs := toolSpecs()
 	if len(specs) != len(want) {
-		t.Fatalf("ToolSpecs has %d tools, want %d", len(specs), len(want))
+		t.Fatalf("toolSpecs has %d tools, want %d", len(specs), len(want))
+	}
+	r := newRig(t)
+	for _, spec := range specs {
+		if _, err := r.concierge.tools(&r.exchange).call(context.Background(), spec.Name, map[string]any{}); err != nil {
+			t.Errorf("the runner does not run %s: %v", spec.Name, err)
+		}
 	}
 	for _, spec := range specs {
 		required, ok := want[spec.Name]
@@ -56,7 +78,7 @@ func TestToolSpecsDeclareTheSixTools(t *testing.T) {
 
 func TestAnUnknownToolIsAnError(t *testing.T) {
 	r := newRig(t)
-	if _, err := r.concierge.Tools(&r.exchange).Run(context.Background(), voice.ToolCall{Name: "delete_issue", Args: json.RawMessage(`{}`)}); err == nil {
+	if _, err := r.concierge.tools(&r.exchange).Run(context.Background(), voice.ToolCall{Name: "delete_issue", Args: json.RawMessage(`{}`)}); err == nil {
 		t.Fatal("an unknown tool ran")
 	}
 }
@@ -102,10 +124,15 @@ func TestReadIssueGivesStatusSpecSummaryAndRecentEvents(t *testing.T) {
 	}
 
 	result := r.run(t, "read_issue", map[string]string{"key": "abc-12"})
-	// Status comes out in spoken form (spokenStatus), so the model's
-	// fast-path input and the voice's fixed lines all agree.
-	if result["key"] != "ABC-12" || result["status"] != "in progress" || result["updated_ago"] != "2 hours ago" || result["open_asks"] != float64(1) {
+	// Status comes out in spoken form (spokenStatus), as the voice says it.
+	if result["key"] != "ABC-12" || result["status"] != "in progress" || result["updated_ago"] != "2 hours ago" || result["open_asks"] != float64(1) || result["assigned_to"] != "lead@example.com" {
 		t.Errorf("issue = %v", result)
+	}
+	if documents, _ := result["documents"].([]any); len(documents) != 1 || documents[0] != "spec" {
+		t.Errorf("documents = %v, want the spec", result["documents"])
+	}
+	if _, ok := result["claimed"]; ok {
+		t.Errorf("an issue nobody claims reads claimed = %v", result["claimed"])
 	}
 	spec, _ := result["spec_summary"].(string)
 	if !strings.HasPrefix(spec, "## Summary\n\nBuild a voice for meetings.") || len(spec) > specSummaryChars+3 {
@@ -124,6 +151,22 @@ func TestReadIssueGivesStatusSpecSummaryAndRecentEvents(t *testing.T) {
 	second, _ := events[1].(map[string]any)
 	if second["by"] != "lead@example.com" || !strings.Contains(second["text"].(string), "Two levels") {
 		t.Errorf("second event = %v", second)
+	}
+}
+
+// TestReadIssueSaysWhoClaimsIt: read_issue gives the issue's claim, by its
+// session's name as said of the issue, with Dispatch's judgment of that
+// session and its ages; issue_holder alone says who holds it.
+func TestReadIssueSaysWhoClaimsIt(t *testing.T) {
+	r := newRig(t)
+	issue := claimed("ABC-12", "session", "agent-7", "Legion architect · ABC-12")
+	seen := testNow.Add(-3 * time.Minute)
+	issue.HolderState, issue.LastSeen = "live", &seen
+	r.records.issues["ABC-12"] = issue
+	result := r.run(t, "read_issue", map[string]string{"key": "ABC-12"})
+	claim, _ := result["claimed"].(map[string]any)
+	if claim["by"] != "its architect" || claim["kind"] != "session" || claim["since"] != "1 hour ago" || claim["state"] != "live" || claim["last_seen"] != "3 minutes ago" {
+		t.Errorf("claimed = %v", result["claimed"])
 	}
 }
 
@@ -243,7 +286,7 @@ func TestWithoutDispatchTheToolsSaySo(t *testing.T) {
 // Another answer has no error, and IssueHolder's never has one.
 func TestToolRunSignalsOutOfReach(t *testing.T) {
 	run := func(r *rig, name string, args string) (string, error) {
-		raw, err := r.concierge.Tools(&r.exchange).Run(context.Background(), voice.ToolCall{ID: "c1", Name: name, Args: json.RawMessage(args)})
+		raw, err := r.concierge.tools(&r.exchange).Run(context.Background(), voice.ToolCall{ID: "c1", Name: name, Args: json.RawMessage(args)})
 		return string(raw), err
 	}
 	r := newRig(t)
@@ -360,7 +403,7 @@ func TestTaskStatusReadsOnlyThisMeetingsTasks(t *testing.T) {
 	if result["state"] != "working" || result["issue_key"] != "ABC-12" || result["asked"] != "just now" {
 		t.Fatalf("task_status = %v", result)
 	}
-	if _, err := r.store.AnswerVoiceTask("evt-1", "It merged."); err != nil {
+	if _, err := r.store.AnswerVoiceTask("evt-1", "It merged.", testNow); err != nil {
 		t.Fatal(err)
 	}
 	if result := r.run(t, "task_status", map[string]string{"id": "evt-1"}); result["state"] != "done" || result["answer"] != "It merged." {

@@ -6,8 +6,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"google.golang.org/genai"
 )
 
 // heldLog is a log handler that holds the record whose message is match
@@ -65,10 +63,9 @@ func lockFreeWhileHeld(c *Concierge, h *heldLog, free chan<- bool) {
 // TestNoConciergeLogWriteHoldsItsLock fails if the Concierge writes a log
 // record while it holds its lock (c.mu): a log write can wait, on a journal
 // that does not read, and every call of the Concierge's, its stop's
-// included, would wait behind it. The cases are the two records the audit of
-// #132 (review 6006047326) found written under the lock: a failed read of
-// Dispatch's projects, and an answer that searches again because its
-// question is not the read-ahead's.
+// included, would wait behind it. The case is a record the audit of #132
+// (review 6006047326) found written under the lock: a failed read of
+// Dispatch's projects.
 func TestNoConciergeLogWriteHoldsItsLock(t *testing.T) {
 	t.Run("a failed read of the projects", func(t *testing.T) {
 		held := newHeldLog("concierge could not read Dispatch's projects")
@@ -84,22 +81,6 @@ func TestNoConciergeLogWriteHoldsItsLock(t *testing.T) {
 		r.concierge.viewProjects() // reads the stale list in the background
 		if !<-free {
 			t.Fatal("the Concierge's lock was held while it logged the failed read of the projects")
-		}
-	})
-	t.Run("an answer that searches again", func(t *testing.T) {
-		held := newHeldLog("concierge searches again: the turn's question is not the read-ahead's")
-		r := newLoggedRig(t, slog.New(held))
-		r.concierge.searchSettle = 50 * time.Millisecond
-		unclearSearch(r)
-		r.records.hits[0].Score = 0.012
-		r.concierge.Heard(context.Background(), &r.exchange, "what is happening with the realtime voice rollout")
-		eventually(t, "the read-ahead searched", func() bool { return len(r.records.searches()) == 1 })
-		r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("PR 80 is in review."))}}
-		free := make(chan bool, 1)
-		go lockFreeWhileHeld(r.concierge, held, free)
-		answerTurn(t, r, "what is happening with the realtime voice")
-		if !<-free {
-			t.Fatal("the Concierge's lock was held while it logged that the answer searches again, or it did not log it")
 		}
 	})
 }

@@ -451,6 +451,40 @@ func call(id, name string, args map[string]any, signature string) *genai.Part {
 	return part
 }
 
+// contentsText is the text of every part of a model request's turns.
+func contentsText(contents []*genai.Content) string {
+	var b strings.Builder
+	for _, c := range contents {
+		for _, p := range c.Parts {
+			b.WriteString(p.Text)
+		}
+	}
+	return b.String()
+}
+
+// lastPrompt is the first part of the model's last request, its prompt; ""
+// when the model was not called.
+func lastPrompt(r *rig) string {
+	r.model.mu.Lock()
+	defer r.model.mu.Unlock()
+	if len(r.model.requests) == 0 {
+		return ""
+	}
+	return r.model.requests[len(r.model.requests)-1][0].Parts[0].Text
+}
+
+// promptTurn is the turn a model prompt gives the model to answer: the line
+// after "The words to you now, from …:"; "" when it holds none.
+func promptTurn(prompt string) string {
+	_, rest, ok := strings.Cut(prompt, "The words to you now, from ")
+	if !ok {
+		return ""
+	}
+	_, rest, _ = strings.Cut(rest, ":\n")
+	line, _, _ := strings.Cut(rest, "\n")
+	return line
+}
+
 // rig is a Concierge on fakes and a real store holding one meeting.
 type rig struct {
 	concierge *Concierge
@@ -635,7 +669,7 @@ func (r *rig) run(t *testing.T, name string, args any) map[string]any {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := r.concierge.Tools(&r.exchange).Run(context.Background(), voice.ToolCall{ID: "call-1", Name: name, Args: raw})
+	result, err := r.concierge.tools(&r.exchange).Run(context.Background(), voice.ToolCall{ID: "call-1", Name: name, Args: raw})
 	if err != nil && !errors.Is(err, voice.ErrUnreachable) {
 		t.Fatalf("Run(%s): %v", name, err)
 	}

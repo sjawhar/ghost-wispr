@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -260,7 +259,7 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 		if err != nil || cfg.APIKey(m.Provider) == "" {
 			t.Skipf("voice.dgagent.provider %q is not configured with a key (%v)", cfg.Voice.DGAgent.Provider, err)
 		}
-		v, err := newVoiceC(&cfg)
+		v, err := newVoiceC(&cfg, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +275,7 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 		if err != nil {
 			t.Skipf("voice.gptlive.model %q names no provider that signs in: %v", ref, err)
 		}
-		v, err := newVoiceB(&cfg)
+		v, err := newVoiceB(&cfg, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -291,7 +290,7 @@ func openLiveVoice(ctx context.Context, t *testing.T, name string, v voice.Voice
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	start := time.Now()
-	s, err := v.Open(ctx, &voice.Exchange{SessionID: "live-providers", Out: silentOutput{}, Tools: unreachableTools{errors.New("no tools in this test")}})
+	s, err := v.Open(ctx, &voice.Exchange{SessionID: "live-providers", Out: silentOutput{}, Tools: noTools{}})
 	t.Logf("%s: the session opened in %v (err %v)", name, time.Since(start).Round(time.Millisecond), err)
 	if err != nil {
 		t.Fatalf("%s: the provider did not take the session: %v", name, err)

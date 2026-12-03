@@ -15,15 +15,17 @@ import (
 
 // voiceTaskView is one question the voice sent an agent as the session's
 // page shows it: the issue, the agent that holds it, where the question
-// stands, when it was asked and its answer spoken, and the agent's answer as
-// written.
+// stands, when it was asked, its answer came, and its answer was spoken or
+// dropped unheard, and the agent's answer as written.
 type voiceTaskView struct {
 	ID            string     `json:"id"`
 	IssueKey      string     `json:"issue_key"`
 	Holder        string     `json:"holder"`
 	State         string     `json:"state"`
 	AskedAt       time.Time  `json:"asked_at"`
+	AnsweredAt    *time.Time `json:"answered_at,omitempty"`
 	SpokenAt      *time.Time `json:"spoken_at,omitempty"`
+	DroppedAt     *time.Time `json:"dropped_at,omitempty"`
 	AnswerWritten string     `json:"answer_written"`
 }
 
@@ -72,7 +74,9 @@ func registerVoiceTasksRoute(mux routeMux, store SessionStore) {
 				Holder:        tasks[i].Holder,
 				State:         string(tasks[i].State),
 				AskedAt:       tasks[i].AskedAt,
+				AnsweredAt:    tasks[i].AnsweredAt,
 				SpokenAt:      tasks[i].SpokenAt,
+				DroppedAt:     tasks[i].DroppedAt,
 				AnswerWritten: tasks[i].AnswerWritten,
 			})
 		}

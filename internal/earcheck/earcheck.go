@@ -301,12 +301,8 @@ func Form(text string) string {
 func sentenceTexts(text string) []string {
 	var out []string
 	start := 0
-	for _, end := range earSentenceEnd.FindAllStringIndex(text, -1) {
-		part := text[start:end[0]]
-		if text[end[0]] == '.' && endsInAbbreviation(part) {
-			continue
-		}
-		if strings.TrimSpace(part) != "" {
+	for _, end := range sentenceEnds(text) {
+		if part := text[start:end[0]]; strings.TrimSpace(part) != "" {
 			out = append(out, part)
 		}
 		start = end[1]
@@ -316,14 +312,59 @@ func sentenceTexts(text string) []string {
 	}
 	return out
 }
+
+// sentenceEnds is where each sentence of text ends, in order: its end marks'
+// start and the end of the whitespace after them, or of the text. A full stop
+// of an abbreviation ends none. This is R8's one sentence boundary: every
+// count of sentences, the check's and the spoken answer's, reads it.
+func sentenceEnds(text string) [][]int {
+	var out [][]int
+	start := 0
+	for _, end := range earSentenceEnd.FindAllStringIndex(text, -1) {
+		if text[end[0]] == '.' && endsInAbbreviation(text[start:end[0]]) {
+			continue
+		}
+		out = append(out, end)
+		start = end[1]
+	}
+	return out
+}
+
+// SplitSentences splits text, as a speaker writes it, into the sentences
+// whitespace after their end marks has ended, each with its end marks and
+// trimmed, and the rest, which more text may yet go on: R8's own sentence
+// boundary (Form), so the sentences a voice speaks are the sentences the
+// check counts. Any whitespace ends a sentence: a space, a tab, a line feed,
+// a carriage return.
+func SplitSentences(text string) (whole []string, rest string) {
+	start := 0
+	for _, end := range sentenceEnds(text) {
+		if end[1] == len(text) && !unicode.IsSpace(rune(text[len(text)-1])) {
+			break // end marks at the text's end: more may follow them
+		}
+		if sentence := strings.TrimSpace(text[start:end[1]]); sentence != "" {
+			whole = append(whole, sentence)
+		}
+		start = end[1]
+	}
+	return whole, text[start:]
+}
+
+// Sentences is the sentences of text, a whole text said at once, as R8
+// counts them, each with its end marks and trimmed; the last may have none.
+func Sentences(text string) []string {
+	whole, rest := SplitSentences(text)
+	if rest = strings.TrimSpace(rest); rest != "" {
+		whole = append(whole, rest)
+	}
+	return whole
+}
+
 func endsInAbbreviation(text string) bool {
 	word := strings.TrimLeft(text[strings.LastIndexFunc(text, unicode.IsSpace)+1:], `("'`)
 	return earAbbreviations[strings.ToLower(word)]
 }
 
-// EndsInAbbreviation reports whether the final full stop belongs to an R8
-// abbreviation, not a sentence end.
-func EndsInAbbreviation(text string) bool { return endsInAbbreviation(text) }
 func clauses(text string) []string {
 	var out []string
 	for _, sentence := range sentenceTexts(text) {

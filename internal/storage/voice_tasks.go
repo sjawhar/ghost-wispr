@@ -26,10 +26,13 @@ const (
 // is the Envoy event id of that message once it is sent (RekeyVoiceTask), so
 // an answer that arrives after a restart still finds it by in_reply_to.
 // AnswerWritten is the agent's answer as written, which the session's page
-// shows; it is erased with its session. AskedNumber is the question's place
-// among the questions asked, which orders a never mind among them whatever
-// the wall clock does; 0 for a task from before the column existed, which
-// counts as asked first.
+// shows; it is erased with its session. AnsweredAt is when that answer came,
+// and DroppedAt when the room dropped it unheard ("Wispr, never mind", or
+// the Concierge's model on a person's word); nil before either, and for a row
+// from before those columns. AskedNumber is the question's place among the
+// questions asked, which orders a never mind among them whatever the wall
+// clock does; 0 for a task from before the column existed, which counts as
+// asked first.
 type VoiceTask struct {
 	ID            string
 	SessionID     string
@@ -40,9 +43,11 @@ type VoiceTask struct {
 	AnswerWritten string
 	SpokenAt      *time.Time
 	AskedNumber   uint64
+	AnsweredAt    *time.Time
+	DroppedAt     *time.Time
 }
 
-const voiceTaskColumns = `id, session_id, asked_at, issue_key, holder, state, answer_written, spoken_at, asked_number`
+const voiceTaskColumns = `id, session_id, asked_at, issue_key, holder, state, answer_written, spoken_at, asked_number, answered_at, dropped_at`
 
 // CancelWorkingVoiceTasks cancels the tasks of session sessionID still
 // waiting for an answer, as its meeting ends, and returns them, so their
@@ -175,15 +180,16 @@ func (s *SQLiteStore) VoiceTasks(sessionID string) ([]VoiceTask, error) {
 	return tasks, nil
 }
 
-// AnswerVoiceTask keeps the agent's written answer. It reports true when the
-// task was working and is now done. A task that already has an answer keeps
-// it. A replaced or cancelled task keeps the answer for the session's page
-// and stays as it is, so nobody is told of it again.
-func (s *SQLiteStore) AnswerVoiceTask(id, written string) (bool, error) {
+// AnswerVoiceTask keeps the agent's written answer, which came at at. It
+// reports true when the task was working and is now done. A task that already
+// has an answer keeps it, and when it came. A replaced or cancelled task
+// keeps the answer for the session's page and stays as it is, so nobody is
+// told of it again.
+func (s *SQLiteStore) AnswerVoiceTask(id, written string, at time.Time) (bool, error) {
 	result, err := s.db.Exec(`UPDATE voice_tasks
-		SET answer_written = ?, state = CASE WHEN state = ? THEN ? ELSE state END
+		SET answer_written = ?, answered_at = ?, state = CASE WHEN state = ? THEN ? ELSE state END
 		WHERE id = ? AND answer_written = ''`,
-		written, VoiceTaskWorking, VoiceTaskDone, id)
+		written, at.UTC().Format(voiceTaskTime), VoiceTaskWorking, VoiceTaskDone, id)
 	if err != nil {
 		return false, fmt.Errorf("answer voice task %s: %w", id, err)
 	}
@@ -196,6 +202,16 @@ func (s *SQLiteStore) AnswerVoiceTask(id, written string) (bool, error) {
 		return false, err
 	}
 	return changed == 1 && task.State == VoiceTaskDone, nil
+}
+
+// DropVoiceTask records that the room dropped the task's answer unheard, at
+// at. The answer stays, for the session's page.
+func (s *SQLiteStore) DropVoiceTask(id string, at time.Time) error {
+	result, err := s.db.Exec(`UPDATE voice_tasks SET dropped_at = ? WHERE id = ?`, at.UTC().Format(voiceTaskTime), id)
+	if err != nil {
+		return fmt.Errorf("drop voice task %s: %w", id, err)
+	}
+	return oneRow(result, "drop voice task "+id)
 }
 
 // EndVoiceTask moves a working task to replaced or cancelled, and reports
@@ -215,13 +231,25 @@ func (s *SQLiteStore) EndVoiceTask(id string, state VoiceTaskState) (bool, error
 	return changed == 1, nil
 }
 
-// MarkVoiceTaskSpoken records when the task's answer was spoken.
+// MarkVoiceTaskSpoken records when the task's answer was first spoken: a
+// task spoken already keeps that time, in the same statement, so two records
+// of it at once keep the first. A task that does not exist is sql.ErrNoRows.
 func (s *SQLiteStore) MarkVoiceTaskSpoken(id string, at time.Time) error {
-	result, err := s.db.Exec(`UPDATE voice_tasks SET spoken_at = ? WHERE id = ?`, at.UTC().Format(voiceTaskTime), id)
+	result, err := s.db.Exec(`UPDATE voice_tasks SET spoken_at = ? WHERE id = ? AND spoken_at IS NULL`, at.UTC().Format(voiceTaskTime), id)
 	if err != nil {
 		return fmt.Errorf("mark voice task %s spoken: %w", id, err)
 	}
-	return oneRow(result, "mark voice task "+id+" spoken")
+	if changed, err := result.RowsAffected(); err != nil || changed > 0 {
+		return oneRow(result, "mark voice task "+id+" spoken")
+	}
+	var exists bool
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM voice_tasks WHERE id = ?)`, id).Scan(&exists); err != nil {
+		return fmt.Errorf("mark voice task %s spoken: %w", id, err)
+	}
+	if !exists {
+		return fmt.Errorf("mark voice task %s spoken: %w", id, sql.ErrNoRows)
+	}
+	return nil
 }
 
 func oneRow(result sql.Result, what string) error {
@@ -238,9 +266,9 @@ func oneRow(result sql.Result, what string) error {
 func scanVoiceTask(row interface{ Scan(...any) error }) (VoiceTask, error) {
 	var task VoiceTask
 	var askedAt, state string
-	var spokenAt sql.NullString
+	var spokenAt, answeredAt, droppedAt sql.NullString
 	var askedNumber int64
-	if err := row.Scan(&task.ID, &task.SessionID, &askedAt, &task.IssueKey, &task.Holder, &state, &task.AnswerWritten, &spokenAt, &askedNumber); err != nil {
+	if err := row.Scan(&task.ID, &task.SessionID, &askedAt, &task.IssueKey, &task.Holder, &state, &task.AnswerWritten, &spokenAt, &askedNumber, &answeredAt, &droppedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return VoiceTask{}, err
 		}
@@ -252,12 +280,19 @@ func scanVoiceTask(row interface{ Scan(...any) error }) (VoiceTask, error) {
 	if task.AskedAt, err = time.Parse(time.RFC3339Nano, askedAt); err != nil {
 		return VoiceTask{}, fmt.Errorf("read voice task %s asked_at: %w", task.ID, err)
 	}
-	if spokenAt.Valid {
-		at, err := time.Parse(time.RFC3339Nano, spokenAt.String)
-		if err != nil {
-			return VoiceTask{}, fmt.Errorf("read voice task %s spoken_at: %w", task.ID, err)
+	for _, column := range []struct {
+		name string
+		text sql.NullString
+		into **time.Time
+	}{{"spoken_at", spokenAt, &task.SpokenAt}, {"answered_at", answeredAt, &task.AnsweredAt}, {"dropped_at", droppedAt, &task.DroppedAt}} {
+		if !column.text.Valid {
+			continue
 		}
-		task.SpokenAt = &at
+		at, err := time.Parse(time.RFC3339Nano, column.text.String)
+		if err != nil {
+			return VoiceTask{}, fmt.Errorf("read voice task %s %s: %w", task.ID, column.name, err)
+		}
+		*column.into = &at
 	}
 	return task, nil
 }

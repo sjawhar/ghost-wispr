@@ -15,8 +15,7 @@ import (
 // TestAReadBeforeTheSessionExistsIsUsed fails if the record read while the
 // asker speaks, before the recording session exists (the wake's exchange has
 // no session id yet), is not the one Answer uses once the turn has the
-// session's id: Answer then reads it all again, inside its 8 s (end-to-end
-// run 8's step D).
+// session's id: Answer then reads it all again (end-to-end run 8's step D).
 func TestAReadBeforeTheSessionExistsIsUsed(t *testing.T) {
 	r := newRig(t)
 	voiceIssue(r)
@@ -29,32 +28,24 @@ func TestAReadBeforeTheSessionExistsIsUsed(t *testing.T) {
 	if err := r.concierge.Answer(context.Background(), &r.exchange, "what about ABC-12 today", recorder(&spoken)); err != nil {
 		t.Fatal(err)
 	}
-	if reads := len(slices.DeleteFunc(r.records.calls(), func(key string) bool { return key != "ABC-12" })); reads > 2 {
+	if reads := len(slices.DeleteFunc(r.records.calls(), func(key string) bool { return key != "ABC-12" })); reads != 1 {
 		t.Errorf("ABC-12 was read %d times; the Answer read again what the asker's words had read", reads)
 	}
 }
 
-// TestAnAskTurnAsksOnceTheHolderIsKnown: an explicit ask goes out after the
-// holder read, even if the rest of the record is slow. An unresponsive holder
-// hears that its question was left for it. The record's spec read never
-// answers, and its bound is longer than the answer's, so the answer ends at
-// its bound, the production 8 s: the ask's result must be in by then, and on
-// a loaded 288-CPU machine it was not by a 2 s one. Each row has a rig of its
-// own, so the rows run in parallel.
-func TestAnAskTurnAsksOnceTheHolderIsKnown(t *testing.T) {
+// TestASlowNamedRecordHoldsNoAskBack: the record of the key a turn names is
+// waited for at most namedWait, so a slow read of it (its spec read never
+// answers, and its bound is longer than the answer's) holds the model back no
+// longer: the model starts without it, finds the holder and asks it, live or
+// unresponsive. Each row has a rig of its own, so the rows run in parallel.
+func TestASlowNamedRecordHoldsNoAskBack(t *testing.T) {
 	t.Parallel()
-	for _, c := range []struct {
-		state envoy.SessionState
-		want  string
-	}{
-		{envoy.StateLive, "I asked the agent on ABC-12."},
-		{envoy.StateUnresponsive, "ABC-12's agent isn't answering now; I left the question for it."},
-	} {
-		t.Run(string(c.state), func(t *testing.T) {
+	for _, state := range []envoy.SessionState{envoy.StateLive, envoy.StateUnresponsive} {
+		t.Run(string(state), func(t *testing.T) {
 			t.Parallel()
 			r := newRig(t)
 			heldIssue(r, "session", false)
-			r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: c.state}
+			r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: state}
 			issue := r.records.issues["ABC-12"]
 			issue.PrimaryArtifactID = "spec-1"
 			issue.Artifacts = append(issue.Artifacts, struct {
@@ -64,64 +55,26 @@ func TestAnAskTurnAsksOnceTheHolderIsKnown(t *testing.T) {
 			r.records.docs["ABC-12/spec"] = "## Summary\n\nBuild a voice for meetings."
 			r.records.docBlock = make(chan struct{})
 			t.Cleanup(func() { close(r.records.docBlock) })
-			if r.concierge.fastBound != 8*time.Second {
-				t.Fatal("the test did not use the production answer bound")
-			}
 			r.concierge.callBound = 20 * time.Second
-			r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("PR 80 is in review."))}}
+			r.concierge.namedWait = 300 * time.Millisecond
+			r.model.turns = [][]*genai.GenerateContentResponse{
+				{chunk(call("c1", "issue_holder", map[string]any{"key": "ABC-12"}, ""))},
+				{chunk(call("c2", "ask_agent", map[string]any{"session": "agent-7", "question": "is the tap merged", "issue_key": "ABC-12"}, ""))},
+				{chunk(text("I asked the agent on ABC-12."))},
+			}
 			var spoken []said
 			start := time.Now()
 			_ = r.concierge.Answer(context.Background(), &r.exchange, "ask the agent on ABC-12 whether the tap is merged", recorder(&spoken))
+			took := time.Since(start)
 			r.agents.mu.Lock()
 			sent := len(r.agents.sent)
 			r.agents.mu.Unlock()
-			if sent != 1 {
-				t.Fatalf("%d questions went to the holder in %v, want 1 though the record read was slow", sent, time.Since(start).Round(time.Millisecond))
+			if sent != 1 || took > 3*time.Second {
+				t.Fatalf("%d questions went to the holder in %v, want 1 though the record read was slow; spoken %+v", sent, took.Round(time.Millisecond), spoken)
 			}
-			if !slices.ContainsFunc(spoken, func(s said) bool { return strings.HasPrefix(s.text, c.want) }) {
-				t.Fatalf("the voice did not say %q: %+v", c.want, spoken)
+			if strings.Contains(promptOf(t, r.model), "Build a voice") {
+				t.Errorf("the model waited for the slow record")
 			}
 		})
-	}
-}
-
-// TestTheHolderGetsACleanQuestion fails if the question sent to the holder,
-// once "please ask the agent on KEY" is taken off the turn, starts with the
-// punctuation Deepgram put after the key (end-to-end run 8f sent ". When
-// slice one will be ready to try.").
-func TestTheHolderGetsACleanQuestion(t *testing.T) {
-	for _, turn := range []string{
-		"please ask the agent on INFRA 4592. When slice one will be ready to try.",
-		"please ask the agent on INFRA-4592. When slice one will be ready to try.",
-	} {
-		if got, want := fewestWords(projectsView{}, turn), "When will slice one be ready to try?"; got != want {
-			t.Errorf("fewestWords(%q) = %q, want %q", turn, got, want)
-		}
-	}
-}
-
-// TestAHistoryQuestionIsAboutTheRecord fails if a question about an issue's
-// history and recent events, which the record holds, counts as one that is
-// not about status, so R7 asks the holder (end-to-end run 8f asked).
-func TestAHistoryQuestionIsAboutTheRecord(t *testing.T) {
-	if turn := "what is the full history of the issue about real time spoken conversation with its recent events?"; !aboutStatus(turn) {
-		t.Fatalf("aboutStatus(%q) = false, want the record to answer it", turn)
-	}
-}
-
-// TestAnUnresponsiveHolderIsAskedOnlyExplicitly: Envoy stores an explicit
-// question for an unresponsive session, but an automatic ask waits until the
-// holder runs.
-func TestAnUnresponsiveHolderIsAskedOnlyExplicitly(t *testing.T) {
-	r := newRig(t)
-	heldIssue(r, "session", false)
-	r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: envoy.StateUnresponsive}
-	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("PR 80 is in review."))}}
-	answerTurn(t, r, "is the tap on ABC-12 merged")
-	r.agents.mu.Lock()
-	sent := len(r.agents.sent)
-	r.agents.mu.Unlock()
-	if sent != 0 {
-		t.Fatalf("automatic ask sent %d questions to an unresponsive holder, want none", sent)
 	}
 }

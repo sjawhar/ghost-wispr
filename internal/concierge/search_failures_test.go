@@ -1,15 +1,12 @@
 package concierge
 
 import (
-	"context"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
-	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
 // searchLeg is how a fake Dispatch answers one search route.
@@ -51,37 +48,40 @@ var (
 )
 
 // TestASearchFailsOnlyWhenDispatchRefuses (R6, R10; Sol's review of #194):
-// Sol's matrix, through Answer, with the real Dispatch client against a
-// local server. A search that ran out of time with no other result is slow,
-// with no error sound; a search Dispatch refused, with no result from the
-// other, is an outage, with the error sound (voice.ErrUnreachable), and so is
-// a 503 whose body stalls past the bound. A full search that answered decides
-// even when the keyword search was refused. At 0081b237 the stalled 503s
-// were "slow" with no error: those rows fail there. Each row has a rig and a
-// server of its own, so the rows run in parallel.
+// Sol's matrix, through search_issues, with the real Dispatch client against
+// a local server. A search that ran out of time with no other result is
+// slow, with no error sound; a search Dispatch refused, with no answer from
+// the other, is an outage, for the error sound (voice.ErrUnreachable), and
+// so is a 503 whose body stalls past the bound. A search that answered
+// decides even when the other was refused: the keyword matches answer when
+// the full search failed. At 0081b237 the stalled 503s were "slow" with no
+// error: those rows fail there. Each row has a rig and a server of its own,
+// so the rows run in parallel.
 func TestASearchFailsOnlyWhenDispatchRefuses(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		full, keyword searchLeg
-		line          string
-		outage        bool
+		// note is the answer's note, "" for none; outage, whether it says
+		// Dispatch is out of reach.
+		note   string
+		outage bool
 	}{
-		{"full past its bound, keyword empty", noAnswer, noResults, searchIsSlow, false},
+		{"full past its bound, keyword empty", noAnswer, noResults, "", false},
 		{"both past their bound", noAnswer, noAnswer, searchIsSlow, false},
-		{"full refused within its bound, keyword empty", refusedLate, noResults, cannotReachDispatch, true},
-		{"full past its bound, keyword refused", noAnswer, refusedNow, cannotReachDispatch, true},
-		{"both refused", refusedNow, refusedNow, cannotReachDispatch, true},
-		{"full refused, keyword past its bound", refusedNow, noAnswer, cannotReachDispatch, true},
-		{"full empty, keyword refused", noResults, refusedNow, noIssueFound, false},
-		{"both refused, bodies stalled", refusedStalled, refusedStalled, cannotReachDispatch, true},
-		{"full refused with its body stalled, keyword empty", refusedStalled, noResults, cannotReachDispatch, true},
-		{"full past its bound, keyword refused with its body stalled", noAnswer, refusedStalled, cannotReachDispatch, true},
+		{"full refused within its bound, keyword empty", refusedLate, noResults, "", false},
+		{"full past its bound, keyword refused", noAnswer, refusedNow, "", true},
+		{"both refused", refusedNow, refusedNow, "", true},
+		{"full refused, keyword past its bound", refusedNow, noAnswer, "", true},
+		{"full empty, keyword refused", noResults, refusedNow, "", false},
+		{"both refused, bodies stalled", refusedStalled, refusedStalled, "", true},
+		{"full refused with its body stalled, keyword empty", refusedStalled, noResults, "", false},
+		{"full past its bound, keyword refused with its body stalled", noAnswer, refusedStalled, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			r := newRig(t)
-			r.concierge.searchBound = 300 * time.Millisecond
+			r.concierge.keywordBound, r.concierge.searchBound = 300*time.Millisecond, 300*time.Millisecond
 			mux := http.NewServeMux()
 			mux.HandleFunc("/api/v1/search", tc.full)
 			mux.HandleFunc("/api/v1/search/results", tc.keyword)
@@ -98,10 +98,9 @@ func TestASearchFailsOnlyWhenDispatchRefuses(t *testing.T) {
 			r.concierge.mu.Lock()
 			r.concierge.records = client
 			r.concierge.mu.Unlock()
-			var spoken []said
-			err = r.concierge.Answer(context.Background(), &r.exchange, "what is happening with the realtime voice", recorder(&spoken))
-			if len(spoken) == 0 || spoken[len(spoken)-1].text != tc.line || errors.Is(err, voice.ErrUnreachable) != tc.outage {
-				t.Fatalf("Answer = %v, spoken %+v; want %q, and an outage %v", err, spoken, tc.line, tc.outage)
+			result := r.run(t, "search_issues", map[string]string{"query": "realtime voice"})
+			if outOfReach(result) != tc.outage || !tc.outage && (result["error"] != nil || (result["note"] == searchIsSlow) != (tc.note == searchIsSlow)) {
+				t.Fatalf("search_issues = %v; want the note %q, and an outage %v", result, tc.note, tc.outage)
 			}
 		})
 	}

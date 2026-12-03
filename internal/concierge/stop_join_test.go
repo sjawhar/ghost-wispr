@@ -7,8 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/genai"
-
 	"github.com/sjawhar/ghost-wispr/internal/storeguard"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
@@ -55,11 +53,10 @@ func stopWhileSendHeld(t *testing.T, r *rig, started func(), sending <-chan stru
 
 // TestStopWaitsForEveryAskThatWritesTheStore fails if Stop returns while an
 // ask still runs that writes the ledger once its send returns (it keys the
-// task by the send's event): the tool call of a vendor voice (B and C call
-// Tools(x).Run on goroutines of their own), and the ask an answer of voice A
-// leaves running when its record took the answer's whole time.
+// task by the send's event): a tool run outside a turn (Run, as the
+// acceptance driver calls it), and an answer whose model asked an agent.
 func TestStopWaitsForEveryAskThatWritesTheStore(t *testing.T) {
-	t.Run("a vendor voice's tool call", func(t *testing.T) {
+	t.Run("a tool run outside a turn", func(t *testing.T) {
 		r := newRig(t)
 		r.name(t, "agent-7")
 		sending, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -72,35 +69,26 @@ func TestStopWaitsForEveryAskThatWritesTheStore(t *testing.T) {
 			go func() {
 				defer close(finished)
 				raw, _ := json.Marshal(map[string]string{"session": "agent-7", "question": "is it merged"})
-				_, _ = r.concierge.Tools(&r.exchange).Run(context.Background(), voice.ToolCall{ID: "call-1", Name: "ask_agent", Args: raw})
+				_, _ = r.concierge.tools(&r.exchange).Run(context.Background(), voice.ToolCall{ID: "call-1", Name: "ask_agent", Args: raw})
 			}()
 		}, sending, release, finished)
 	})
-	t.Run("an ask the answer leaves running", func(t *testing.T) {
+	t.Run("an answer whose model asked an agent", func(t *testing.T) {
 		r := newRig(t)
 		heldIssue(r, "session", false)
-		r.concierge.fastBound = 300 * time.Millisecond
-		r.concierge.knownBound = time.Second
 		sending, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		r.agents.onSend = func(context.Context, string) error {
 			close(sending)
 			<-release
 			return nil
 		}
-		r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("ABC-12 is in progress, updated 2 hours ago."))}}
-		answered := make(chan struct{})
+		r.model.turns = askHolder("ABC-12 is in progress, updated 2 hours ago.")
 		stopWhileSendHeld(t, r, func() {
 			go func() {
-				defer close(answered)
+				defer close(finished)
 				var got []said
 				_ = r.concierge.Answer(context.Background(), &r.exchange, "ask the agent on ABC-12 when it will be ready?", recorder(&got))
 			}()
-			select {
-			case <-answered:
-			case <-time.After(5 * time.Second):
-				t.Fatal("control: the answer did not end while its send was held")
-			}
-			close(finished)
 		}, sending, release, finished)
 	})
 }
@@ -118,7 +106,7 @@ func TestAStoppedConciergeTakesNoCall(t *testing.T) {
 		t.Errorf("Answer after Stop = %v, want the stop, wrapping voice.ErrUnreachable", err)
 	}
 	raw, _ := json.Marshal(map[string]string{"session": "agent-7", "question": "q"})
-	if result, err := r.concierge.Tools(&r.exchange).Run(context.Background(), voice.ToolCall{Name: "ask_agent", Args: raw}); !errors.Is(err, errStopped) || result != nil {
+	if result, err := r.concierge.tools(&r.exchange).Run(context.Background(), voice.ToolCall{Name: "ask_agent", Args: raw}); !errors.Is(err, errStopped) || result != nil {
 		t.Errorf("Run after Stop = %s, %v; want no answer and the stop", result, err)
 	}
 	if err := r.concierge.Spoken(context.Background(), "evt-1"); !errors.Is(err, errStopped) {

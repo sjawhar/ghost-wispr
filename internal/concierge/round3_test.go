@@ -110,11 +110,11 @@ func TestAFullAnswersQueueKeepsEveryAnnouncement(t *testing.T) {
 }
 
 // TestTheAnswerToolIsNotTheRunners: the Supervisor answers voice.AnswerTool
-// itself through Answer, so the runner runs only the six tools.
+// itself through Answer, so the runner runs only the model's tools.
 func TestTheAnswerToolIsNotTheRunners(t *testing.T) {
 	r := newRig(t)
 	args, _ := json.Marshal(voice.AnswerArgs{Question: "q"})
-	if _, err := r.concierge.Tools(&r.exchange).Run(context.Background(), voice.ToolCall{Name: voice.AnswerTool, Args: args}); err == nil {
+	if _, err := r.concierge.tools(&r.exchange).Run(context.Background(), voice.ToolCall{Name: voice.AnswerTool, Args: args}); err == nil {
 		t.Fatal("the runner ran the answer tool")
 	}
 }
@@ -306,15 +306,15 @@ func TestIssueKeysAreFoundAsTheyAreSpoken(t *testing.T) {
 		"what is happening with the voice":   nil,
 		"room 2 is free":                     nil,
 	} {
-		if got := issueKeysIn(words); !slices.Equal(got, want) {
-			t.Errorf("issueKeysIn(%q) = %q, want %q", words, got, want)
+		if got := (projectsView{}).issueKeys(words); !slices.Equal(got, want) {
+			t.Errorf("issueKeys(%q) = %q, want %q", words, got, want)
 		}
 	}
 }
 
 // TestTheLastKeyThatNamesAnIssueIsRead: "abc 12 in the last 30 days" also
-// reads as LAST-30; the read tries the keys from the last and keeps the first
-// that names an issue.
+// reads as LAST-30; only the keys of Dispatch's projects are read, so the
+// model gets ABC-12's record and none of LAST-30.
 func TestTheLastKeyThatNamesAnIssueIsRead(t *testing.T) {
 	r := newRig(t)
 	voiceIssue(r)
@@ -350,34 +350,11 @@ func TestHeardReadsTheRecordBeforeTheTurnEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	prompt := r.model.requests[0][0].Parts[0].Text
-	if !strings.Contains(prompt, "read_issue") || !strings.Contains(prompt, "Realtime voice") {
+	if !strings.Contains(prompt, "The records of the issues the person named") || !strings.Contains(prompt, "Realtime voice") {
 		t.Fatalf("the prompt lacks what was read:\n%s", prompt)
 	}
-	if reads := len(slices.DeleteFunc(r.records.calls(), func(key string) bool { return key != "ABC-12" })); reads > 2 {
-		t.Errorf("ABC-12 was read %d times; the Answer read it again", reads)
-	}
-}
-
-// TestHeardSearchesWhenNoKeyIsSaid: a turn that describes the work is
-// searched, and the best hit is read, before the turn ends; Answer uses that
-// read and searches no more.
-func TestHeardSearchesWhenNoKeyIsSaid(t *testing.T) {
-	r := newRig(t)
-	voiceIssue(r)
-	const turn = "what is happening with the realtime voice"
-	r.concierge.Heard(context.Background(), &r.exchange, turn)
-	eventually(t, "the read of the best hit", func() bool { return slices.Contains(r.records.calls(), "ABC-12") })
-	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("ABC-12 is in progress."))}}
-	var spoken []said
-	if err := r.concierge.Answer(context.Background(), &r.exchange, turn, recorder(&spoken)); err != nil {
-		t.Fatal(err)
-	}
-	prompt := r.model.requests[0][0].Parts[0].Text
-	if !strings.Contains(prompt, "search_issues") || !strings.Contains(prompt, "Realtime voice") {
-		t.Fatalf("the prompt lacks the search and the read:\n%s", prompt)
-	}
-	if searches := r.records.searches(); len(searches) != 1 {
-		t.Fatalf("searched %d times, want once, before the turn ended: %q", len(searches), searches)
+	if reads := len(slices.DeleteFunc(r.records.calls(), func(key string) bool { return key != "ABC-12" })); reads != 1 {
+		t.Errorf("ABC-12 was read %d times; want the read-ahead's one", reads)
 	}
 }
 
@@ -419,7 +396,7 @@ func TestAStopBeforeTheSendSendsNothing(t *testing.T) {
 	defer stop()
 	r.agents.onLookup = func(string) { stop() }
 	raw, _ := json.Marshal(map[string]string{"session": "agent-7", "question": "q"})
-	if _, err := r.concierge.Tools(&r.exchange).Run(ctx, voice.ToolCall{Name: "ask_agent", Args: raw}); !errors.Is(err, context.Canceled) {
+	if _, err := r.concierge.tools(&r.exchange).Run(ctx, voice.ToolCall{Name: "ask_agent", Args: raw}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run after the stop = %v, want context.Canceled", err)
 	}
 	if len(r.agents.sent) != 0 {
@@ -467,48 +444,6 @@ func TestAnAnswerOfAnEndedSessionIsNotAnnounced(t *testing.T) {
 	}
 }
 
-// TestADescribedTurnAsksNoHolderUnasked: a turn with no key is searched. With
-// one clear match, the model gets the record of the issue the search chose,
-// to answer from, not hits to doubt; with none, the Concierge asks no holder,
-// even on "ask", and calls no model: the voice asks which issue the person
-// meant (R5).
-func TestADescribedTurnAsksNoHolderUnasked(t *testing.T) {
-	for _, clear := range []bool{true, false} {
-		r := newRig(t)
-		voiceIssue(r)
-		r.records.issues["ABC-12"].Claim = &dispatch.Claim{Actor: actor("session", "agent-9", "Worker")}
-		r.agents.states["agent-9"] = envoy.SessionInfo{SessionID: "agent-9", State: envoy.StateLive}
-		r.records.hits = append(r.records.hits, dispatch.SearchHit{Kind: "issue", IssueKey: "ABC-13", Title: "Wake word"})
-		r.records.hits[0].Score, r.records.hits[1].Score = 0.007, 0.006
-		if clear {
-			r.records.hits[0].Score = 0.012
-		}
-		r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("ABC-12 is in progress."))}}
-		var spoken []said
-		if err := r.concierge.Answer(context.Background(), &r.exchange, "what is happening with the realtime voice", recorder(&spoken)); err != nil {
-			t.Fatal(err)
-		}
-		if !clear {
-			if len(r.model.requests) != 0 || len(r.agents.sent) != 0 || len(spoken) != 1 || !strings.HasPrefix(spoken[0].text, "Did you mean ") {
-				t.Fatalf("no clear match: model calls %d, sent %d, spoken %+v; want only the question which issue", len(r.model.requests), len(r.agents.sent), spoken)
-			}
-			continue
-		}
-		prompt := ""
-		if len(r.model.requests) > 0 {
-			prompt = r.model.requests[0][0].Parts[0].Text
-		}
-		if !strings.Contains(prompt, "The record of ABC-12, the issue a search of the question's words chose") || strings.Contains(prompt, "may not be what the question is about") {
-			t.Fatalf("one clear match: the prompt does not give the chosen issue's record to answer from")
-		}
-		// R5: a first fact that begins with the key names the issue, so
-		// the room hears no separate line before it.
-		if !strings.Contains(prompt, "Begin your first sentence with ABC-12") {
-			t.Fatalf("one clear match: the prompt does not ask for the key first")
-		}
-	}
-}
-
 // TestAReadThatFoundNothingIsNotReadAgain: the read Heard made of the final
 // turn finished and found nothing (LAST-24, of a project LAST that has no such
 // issue); Answer does not read it again.
@@ -526,10 +461,10 @@ func TestAReadThatFoundNothingIsNotReadAgain(t *testing.T) {
 	if err := r.concierge.Answer(context.Background(), &r.exchange, turn, recorder(&spoken)); err != nil {
 		t.Fatal(err)
 	}
-	// Heard's one read asks for the issue and its holder side by side; the
+	// Heard's one read is the record the Answer gives the model; the
 	// Answer adds no read.
-	if reads := len(slices.DeleteFunc(r.records.calls(), func(key string) bool { return key != "LAST-24" })); reads > 2 {
-		t.Fatalf("LAST-24 was read %d times, want the one read's two calls", reads)
+	if reads := len(slices.DeleteFunc(r.records.calls(), func(key string) bool { return key != "LAST-24" })); reads != 1 {
+		t.Fatalf("LAST-24 was read %d times, want the read-ahead's one", reads)
 	}
 }
 

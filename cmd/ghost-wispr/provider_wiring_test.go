@@ -297,10 +297,17 @@ func openExchange(t *testing.T, v voice.Voice) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	s, err := v.Open(ctx, &voice.Exchange{SessionID: "s1", Out: silentOutput{}, Tools: unreachableTools{errors.New("no tools in this test")}})
+	s, err := v.Open(ctx, &voice.Exchange{SessionID: "s1", Out: silentOutput{}, Tools: noTools{}})
 	if err == nil {
 		_ = s.Close()
 	}
+}
+
+// noTools is the tools of an exchange that runs none: every call fails.
+type noTools struct{}
+
+func (noTools) Run(context.Context, voice.ToolCall) (json.RawMessage, error) {
+	return nil, errors.New("no tools in this test")
 }
 
 // TestVoiceBDialsTheProviderItsModelNames fails if voice B, as newVoiceB
@@ -317,7 +324,7 @@ func TestVoiceBDialsTheProviderItsModelNames(t *testing.T) {
 		ProviderKeys: map[string]string{keyEnv: "sk-1"},
 		Voice:        config.Voice{Engine: config.VoiceEngineGPTLive, GPTLive: config.GPTLive{Model: "office-live/gpt-live-example"}},
 	}
-	v, err := newVoiceB(cfg)
+	v, err := newVoiceB(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +357,7 @@ func TestVoiceCDialsTheProviderItsSettingsName(t *testing.T) {
 		Voice: config.Voice{Engine: config.VoiceEngineDGAgent, WakePhrases: []string{"Wispr"},
 			DGAgent: config.DGAgent{Provider: "office-agent", ThinkModel: "google/gemini-example"}},
 	}
-	v, err := newVoiceC(cfg)
+	v, err := newVoiceC(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

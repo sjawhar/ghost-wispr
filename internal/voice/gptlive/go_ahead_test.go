@@ -42,6 +42,8 @@ func (c *heldConcierge) Spoken(_ context.Context, taskID string) error {
 	c.spoken <- taskID
 	return nil
 }
+func (c *heldConcierge) Dropped(context.Context, string) error                   { return nil }
+func (c *heldConcierge) Holds(context.Context, string) bool                      { return true }
 func (c *heldConcierge) QuestionsAsked() uint64                                  { return 0 }
 func (c *heldConcierge) NeverMind(context.Context, string, uint64) (bool, error) { return false, nil }
 func (c *heldConcierge) Answer(ctx context.Context, _ *voice.Exchange, _ string, _ voice.SayFunc) error {

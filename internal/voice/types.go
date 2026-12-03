@@ -28,9 +28,14 @@ type Exchange struct {
 	// it directly; voices never reconstruct it from speech.
 	IssueKey string
 	// FollowUpTurn: AskerTurn was said in the follow-up window with no wake
-	// phrase (a question; R10). The Concierge asks an agent about it only
-	// when it says "ask".
+	// phrase, question or not (R5): it may be side talk, which the
+	// Concierge's model ends in silence.
 	FollowUpTurn bool
+	// Continued: the asker went on with the turn across a pause after the
+	// voice had said only its acknowledgement, and the answer begun on the
+	// first part was cancelled; AskerTurn is the whole request. The voice
+	// acknowledged it already, so the Concierge says no acknowledgement again.
+	Continued bool
 	// Recent is up to the last 2 minutes of labelled final segments, with
 	// the words a take-back cancelled left out (Config.TakeBack).
 	Recent []TurnText
@@ -62,7 +67,33 @@ type Exchange struct {
 	Answered func(at time.Time)
 	Tap      <-chan audio.Frame // room audio from the wake on, 16 kHz mono, only while the capture gate is open
 	Out      Output             // the speaker output's "voice" input
-	Tools    ToolRunner         // the Concierge
+	Tools    ToolRunner         // the answer tool (AnswerTool), for a voice that drives its own turn
+	// DrivesTurn: the exchange's voice drives its own turn (voices B and C)
+	// and acknowledges the asker itself.
+	DrivesTurn bool
+	// Floor reads what waits on the floor now, and what the light shows
+	// (Floor). It locks the Supervisor: call it with no lock of the
+	// caller's own held. nil, outside a Supervisor, reads nothing waiting.
+	Floor func() Floor
+	// TakeHeld takes the held answer of task answer.TaskID, of meeting
+	// answer.SessionID, about answer.IssueKey, for the Concierge to speak in
+	// its own answer, which then says its text with mode Answer; each
+	// TakeHeld is followed by one such text, in order. The answer is off the
+	// floor while it plays: it no longer waits, sounds or lights LED 2, its
+	// announcement is not held again, and "Wispr, go ahead" speaks it no
+	// more. As an invitation's, it is recorded spoken (Concierge.Spoken) once
+	// its speech played to its end, or a stop came past ReplayWindow; a stop
+	// within ReplayWindow, or a voice that did not say it, puts it back on
+	// the floor, unspoken, as answer when its announcement had not come yet.
+	// An answer with no Text is one the room heard already: it never goes
+	// back on the floor. It reports whether the answer waited. It locks the
+	// Supervisor, as Floor does. nil, outside a Supervisor, takes nothing.
+	TakeHeld func(answer PendingAnswer) bool
+	// DropHeld takes the held answer of task taskID off the floor for good,
+	// unheard, as the Concierge drops it; it reports whether it waited. It
+	// locks the Supervisor, as Floor does. nil, outside a Supervisor, drops
+	// nothing.
+	DropHeld func(taskID string) bool
 	// Turn numbers the asker's turns in the exchange: the Heard calls of a
 	// turn and its Answer carry one number, and a later turn a greater one.
 	// Once the Concierge begins to answer a turn, a Heard of that turn or an
@@ -72,19 +103,17 @@ type Exchange struct {
 	// Reply is, after Wispr asked the room a question, the room's own words
 	// since that question ended: every final since then, in order, one a
 	// line, as Deepgram wrote it, keys unwritten, through the turn answered
-	// (AskerTurn, Answer's turn). The Concierge decides on it whether the
-	// reply is side talk, never on a vendor's text, and answers from what
-	// it says after its last take-back when the turn holds no question of
-	// its own. An endpoint inside the reply ("okay, ABC-12" … "can wait")
-	// leaves the turn only its end. Empty when Wispr asked nothing.
+	// (AskerTurn, Answer's turn). The Concierge's model reads it, never a
+	// vendor's text, and the Concierge cuts it at its last take-back. An
+	// endpoint inside the reply ("okay, ABC-12" … "can wait") leaves the
+	// turn only its end. Empty when Wispr asked nothing.
 	Reply string
 	// VoiceAsked is the room's question that the voice's own last question
 	// followed, when the voice asked one by itself (GPT-Live's own "What is
 	// its key?"), not a line of the Concierge's; empty otherwise. The reply is
-	// addressed to the voice, as a reply to Wispr's own question is, so the
-	// Concierge reads it as a reply to an offer of that question (Main, after
-	// Sol's twenty-second review of #191): a key said alone answers it about
-	// that key, a question is read as one, and side talk is not answered.
+	// addressed to the voice, as a reply to Wispr's own question is (Main,
+	// after Sol's twenty-second review of #191); the Concierge's model reads
+	// it as such.
 	VoiceAsked string
 	// Finals is the turn's own words (AskerTurn) as Deepgram wrote them,
 	// each final, and the interim after them, one a line, keys unwritten.
@@ -96,9 +125,8 @@ type Exchange struct {
 	Finals string
 	// Outcome is how the Concierge's answer to the turn ended, as it saw it,
 	// which Answer sets before it returns, as it sets IssueKey:
-	// OutcomeAnswered, OutcomeAskedBack, OutcomePicked, OutcomeNeverMind (a
-	// "no" to the issues it offered) or OutcomeAskedAgent. Side talk and an
-	// outage are told by Answer's error. The Supervisor keeps it in the
+	// OutcomeAnswered, OutcomeAskedBack or OutcomeAskedAgent. Side talk and
+	// an outage are told by Answer's error. The Supervisor keeps it in the
 	// question log (Question).
 	Outcome QuestionOutcome
 	// Asked is the room's words of the turn as the question log keeps them,
@@ -154,28 +182,21 @@ type RoomView struct {
 type QuestionOutcome string
 
 const (
-	// OutcomeAnswered: Wispr answered from Dispatch's record.
+	// OutcomeAnswered: Wispr answered.
 	OutcomeAnswered QuestionOutcome = "answered"
-	// OutcomeAskedBack: Wispr's answer ended with a question to the person,
-	// such as which issue they meant ("Did you mean …?") or its key.
+	// OutcomeAskedBack: Wispr's answer ended with a question to the room.
 	OutcomeAskedBack QuestionOutcome = "asked_back"
-	// OutcomePicked: the turn picked one of the issues Wispr offered, or
-	// said the key it asked for, and Wispr answered the question first
-	// asked, about that issue.
-	OutcomePicked QuestionOutcome = "picked"
-	// OutcomeSideTalk: a reply to Wispr's own question that asked nothing
-	// (ErrSideTalk); no voice answered it.
+	// OutcomeSideTalk: a turn the Concierge's model ended in silence, as
+	// not for Wispr (ErrSideTalk); no voice answered it.
 	OutcomeSideTalk QuestionOutcome = "side_talk"
 	// OutcomeOutage: Dispatch or Envoy did not answer (ErrUnreachable).
 	OutcomeOutage QuestionOutcome = "outage"
-	// OutcomeAskedAgent: the question went to the agent that holds the
-	// issue.
+	// OutcomeAskedAgent: the Concierge's model sent a question to an agent.
 	OutcomeAskedAgent QuestionOutcome = "asked_agent"
 	// OutcomeStopped: a stop, a barge-in or the end of the meeting cut the
 	// answer before it played to its end.
 	OutcomeStopped QuestionOutcome = "stopped"
-	// OutcomeNeverMind: "Wispr, never mind" cut the answer, or the person
-	// said no to the issues Wispr offered.
+	// OutcomeNeverMind: "Wispr, never mind" cut the answer.
 	OutcomeNeverMind QuestionOutcome = "never_mind"
 	// OutcomeFailed: the Concierge's model or the voice failed, or the voice
 	// played nothing after it got the answer.
@@ -189,7 +210,7 @@ const (
 
 // QuestionOutcomes are every QuestionOutcome.
 var QuestionOutcomes = []QuestionOutcome{
-	OutcomeAnswered, OutcomeAskedBack, OutcomePicked, OutcomeSideTalk, OutcomeOutage,
+	OutcomeAnswered, OutcomeAskedBack, OutcomeSideTalk, OutcomeOutage,
 	OutcomeAskedAgent, OutcomeStopped, OutcomeNeverMind, OutcomeFailed, OutcomeUnconfirmed,
 }
 
@@ -232,20 +253,58 @@ type TurnText struct {
 	seq     uint64    // the Supervisor's id of it, so a take-back can cut it
 }
 
-// ToolCall is a voice's request to run one of the Concierge's tools.
+// ToolCall is a voice's request to run a tool: the answer tool
+// (AnswerTool), the one tool a voice calls.
 type ToolCall struct {
 	ID, Name string
 	Args     json.RawMessage
 }
 
-// ToolRunner runs the Concierge's tools for a voice that drives its own turn
-// (voices B and C). The Concierge's Run returns an error for an unknown tool
-// or a stop; when a tool finds Dispatch or Envoy out of reach, it returns the
-// tool's result, which says so, with an error that wraps ErrUnreachable. The
-// Supervisor's runner, the one a voice gets as Exchange.Tools, plays the error
-// sound then, and gives the voice the result with a nil error.
+// ToolRunner runs the answer tool for a voice that drives its own turn
+// (voices B and C): Exchange.Tools hands the turn to Concierge.Answer, whose
+// model chooses every other tool (R5). It returns an error for any other
+// tool, or a stop.
 type ToolRunner interface {
 	Run(ctx context.Context, c ToolCall) (json.RawMessage, error)
+}
+
+// Floor is what waits on the Supervisor's floor for a person, and what the
+// light shows, as Exchange.Floor reads it.
+type Floor struct {
+	// Recording: LED 1 reads red, and the room's words reach the voice.
+	Recording bool
+	// Engine is the voice in use, as voice.engine names it (NamedEngine);
+	// "" for a voice that names none, or none built.
+	Engine string
+	// Waiting lists the held answers and raised hands, oldest first. While
+	// one waits and the light reads red, LED 2 flashes green.
+	Waiting []Waiting
+	// AnswerSoundHeld and HandSoundHeld: the Supervisor holds back the answer
+	// sound, or the hand sound, now: an exchange holds the floor, another
+	// sound plays, the voice speaks, a word was heard within SoundGap, or
+	// (for the answer sound) a "Wispr, never mind" waits for the Concierge.
+	// The sound of an item not yet sounded plays once none holds.
+	AnswerSoundHeld, HandSoundHeld bool
+}
+
+// Waiting is one held answer or raised hand on the floor.
+type Waiting struct {
+	// TaskID is a held answer's task; "" for a hand.
+	TaskID string
+	// IssueKey is the answer's issue, or the hand's agent's.
+	IssueKey string
+	// Hand: a joined agent's raised hand, which Agent names.
+	Hand  bool
+	Agent string
+	// Arrived is when it began to wait, and Expires when it drops unspoken.
+	Arrived, Expires time.Time
+	// NeedsInvite: only "Wispr, go ahead" speaks it, as a room word or a
+	// stop came after its question, or it is a hand. Else it speaks by
+	// itself once the floor is free.
+	NeedsInvite bool
+	// Sounded: its sound has played for it, or plays now; it does not sound
+	// again.
+	Sounded bool
 }
 
 // AnswerTool is the tool a voice calls when its vendor hands the whole turn
@@ -339,8 +398,16 @@ const (
 	// EventTextAudio: Text, one Say's text, begins to play (its first frame
 	// is queued to the Output). A voice that synthesises a Say while the one
 	// before plays (voice A) reports it, so the first fact's audio is timed
-	// right; a voice that does not report it is timed by its speech.
+	// right; a voice that does not report it is timed by its speech. Playback
+	// is the playback the frame went to, and Offset how much audio that
+	// playback held before it: the frame has played once the playback's
+	// stream took more than Offset of it (audio.Playback.Played).
 	EventTextAudio
+	// EventTextWritten: Text's last frame is queued to the Output, as voice
+	// A reports it: Playback holds its audio up to Offset, so its last frame
+	// has played once the playback's stream took Offset of it
+	// (audio.Playback.Played).
+	EventTextWritten
 )
 
 // TextAudioReporter is a Session that reports EventTextAudio for each Say's
@@ -375,6 +442,12 @@ type Event struct {
 	Call  ToolCall
 	Err   error
 	Count int
+	// Playback and Offset, on EventTextAudio: where the text's first frame
+	// went, and how much of that playback's audio was queued before it; on
+	// EventTextWritten: where its last frame went, and how much of that
+	// playback's audio was queued with it.
+	Playback Playback
+	Offset   time.Duration
 }
 
 // Output is the speaker output's "voice" input as a voice plays through it.
@@ -395,18 +468,21 @@ type Playback interface {
 	Drain(ctx context.Context) error
 }
 
-// Concierge answers for a voice that leaves the turn to us (voice A): the
-// Supervisor hands it the asker's turn once Deepgram marks the turn final,
-// and speaks what it says. Voices B and C call its tools instead.
+// Concierge answers every turn a voice hands it (R5): voice A's at
+// Deepgram's end of turn, and a driving voice's through the answer tool. Its
+// model decides what to do, and the Supervisor speaks what it says.
 type Concierge interface {
-	// Tools gives x's tools, for x.Tools: ask_agent's pointer names x's
-	// session and span. x.SessionID names a session the store already has.
-	Tools(x *Exchange) ToolRunner
 	// Heard tells it the asker's turn so far, on each result after the wake,
-	// so it can read the record while the asker speaks. It returns at once;
-	// the read ends with ctx, the exchange's, which every stop cancels. x
-	// carries the SessionID and WakeAt the later Tools and Answer calls carry.
+	// so it can read the records of the issue keys said while the asker
+	// speaks. It returns at once; the read ends with ctx, the exchange's,
+	// which every stop cancels. x carries the SessionID and WakeAt the later
+	// Answer call carries.
 	Heard(ctx context.Context, x *Exchange, words string)
+	// Holds reports whether the ledger still holds taskID's answer for the
+	// room: not dropped ("Wispr, never mind", drop_held). The invitation
+	// reads it before it speaks a held answer. A ledger it cannot read holds
+	// it, so no answer is lost to a failed read.
+	Holds(ctx context.Context, taskID string) bool
 	// Answer answers one turn of x. It speaks through say as it goes (an
 	// acknowledgement, then the facts) and returns once the turn is done. The
 	// Supervisor cancels ctx to stop its model and tool calls. When Dispatch or
@@ -420,6 +496,9 @@ type Concierge interface {
 	Answers() <-chan PendingAnswer
 	// Spoken records that a pending answer was spoken.
 	Spoken(ctx context.Context, taskID string) error
+	// Dropped records that "Wispr, never mind" dropped a pending answer
+	// unheard, as the Concierge's own drop_held records it.
+	Dropped(ctx context.Context, taskID string) error
 	// QuestionsAsked is the number of the last question the Concierge asked:
 	// a mark, read when "Wispr, never mind" is said, that orders the never
 	// mind among the questions whatever the wall clock does. It returns at
@@ -445,12 +524,11 @@ type WaitingLight interface {
 // Envoy.
 var ErrUnreachable = errors.New("the Concierge cannot reach Dispatch or Envoy")
 
-// ErrSideTalk marks a turn the Concierge took for side talk: a reply to
-// Wispr's own question ("Did you mean …?") that picks nothing it offered and
-// asks no question. Nothing was said, searched or sent, and the exchange
-// closes as side talk in the follow-up window does: no word, no sorry, no
-// error sound (R10).
-var ErrSideTalk = errors.New("the turn is side talk, not a question")
+// ErrSideTalk marks a turn the Concierge's model took for words not meant
+// for Wispr: people talking to each other in the follow-up window, or after
+// Wispr's own question. Nothing was said, and the exchange closes with no
+// word, no sorry and no error sound (R5, R10).
+var ErrSideTalk = errors.New("the turn was not for Wispr")
 
 // SayFunc speaks text in the open exchange. Its ctx reaches the voice's Say
 // (Session.Say), so it must be the exchange's own context, the one Answer

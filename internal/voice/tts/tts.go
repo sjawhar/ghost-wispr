@@ -142,6 +142,7 @@ type session struct {
 	draining     int            // drains of this generation's playbacks in progress
 	pb           voice.Playback // the worker's playback; written by the worker under mu
 	pbGen        int            // the generation pb belongs to
+	pbQueued     time.Duration  // the audio queued to pb so far
 
 	carry []byte // worker only: the start of a frame not yet written
 }
@@ -622,6 +623,14 @@ func (s *session) speak(r *sayRequest) error {
 				if err == nil && first {
 					err = errNoAudio
 				}
+				if err == nil {
+					// Its last frame is queued: it has played once the
+					// playback took this much of it.
+					s.mu.Lock()
+					pb, end := s.pb, s.pbQueued
+					s.mu.Unlock()
+					s.emit(&voice.Event{Kind: voice.EventTextWritten, Text: r.text, Playback: pb, Offset: end})
+				}
 			}
 			s.carry = s.carry[:0]
 			if err != nil && !s.stopped(r) && r.failWrite(err) {
@@ -727,7 +736,7 @@ func (s *session) writeFrame(r *sayRequest, frame []byte, first *bool) error {
 		return err
 	}
 	if s.pb == nil {
-		s.pb, s.pbGen = s.out.Begin(), r.gen
+		s.pb, s.pbGen, s.pbQueued = s.out.Begin(), r.gen, 0
 	}
 	if !s.speaking {
 		s.speaking = true
@@ -735,17 +744,25 @@ func (s *session) writeFrame(r *sayRequest, frame []byte, first *bool) error {
 	}
 	firstFrame := *first
 	*first = false
-	pb := s.pb
+	pb, queued := s.pb, s.pbQueued
+	s.pbQueued += s.durationOf(frame)
 	s.mu.Unlock()
 	if err := pb.Write(r.wctx, frame, s.format); err != nil {
 		*first = firstFrame
 		return err
 	}
 	if firstFrame {
-		// The text's first frame is queued: it begins to play, and its Say
+		// The text's first frame is queued: it begins to play once the
+		// playback has played the audio queued before it, and its Say
 		// returns (sayRequest.queued).
-		s.emit(&voice.Event{Kind: voice.EventTextAudio, Text: r.text})
+		s.emit(&voice.Event{Kind: voice.EventTextAudio, Text: r.text, Playback: pb, Offset: queued})
 		r.markQueued()
 	}
 	return nil
+}
+
+// durationOf is how long frame, PCM16 in the engine's format, lasts.
+func (s *session) durationOf(frame []byte) time.Duration {
+	samples := len(frame) / 2 / max(s.format.Channels, 1)
+	return time.Duration(samples) * time.Second / time.Duration(max(s.format.SampleRate, 1))
 }

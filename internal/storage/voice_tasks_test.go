@@ -23,7 +23,7 @@ func askVoiceTask(t *testing.T, store *SQLiteStore, id, sessionID, answer string
 	if answer == "" {
 		return
 	}
-	if _, err := store.AnswerVoiceTask(id, answer); err != nil {
+	if _, err := store.AnswerVoiceTask(id, answer, time.Now()); err != nil {
 		t.Fatalf("answer voice task %s: %v", id, err)
 	}
 }
@@ -145,11 +145,11 @@ func TestAVoiceTaskKeepsItsWrittenAnswer(t *testing.T) {
 		t.Fatalf("new task = %+v", task)
 	}
 
-	answered, err := store.AnswerVoiceTask("event-1", "PR #12 merged; INFRA-7 is next.")
+	answered, err := store.AnswerVoiceTask("event-1", "PR #12 merged; INFRA-7 is next.", time.Now())
 	if err != nil || !answered {
 		t.Fatalf("answer = %v, %v; want answered", answered, err)
 	}
-	if again, err := store.AnswerVoiceTask("event-1", "a second answer"); err != nil || again {
+	if again, err := store.AnswerVoiceTask("event-1", "a second answer", time.Now()); err != nil || again {
 		t.Fatalf("a second answer = %v, %v; want ignored", again, err)
 	}
 	spoken := time.Date(2026, 11, 19, 9, 31, 0, 0, time.UTC)
@@ -163,8 +163,48 @@ func TestAVoiceTaskKeepsItsWrittenAnswer(t *testing.T) {
 	if task.State != VoiceTaskDone || task.AnswerWritten != "PR #12 merged; INFRA-7 is next." || task.SpokenAt == nil || !task.SpokenAt.Equal(spoken) {
 		t.Fatalf("answered task = %+v", task)
 	}
-	if _, err := store.AnswerVoiceTask("missing", "x"); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := store.AnswerVoiceTask("missing", "x", time.Now()); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("answer of a missing task: %v, want sql.ErrNoRows", err)
+	}
+}
+
+// TestAVoiceTaskKeepsWhenItsAnswerCameAndWhenItWasDropped: the answer's
+// arrival is kept with it, so the voice can say how old a held answer is,
+// and a held answer the room dropped is marked so, apart from one it heard,
+// and stays in writing. A second answer moves neither time.
+func TestAVoiceTaskKeepsWhenItsAnswerCameAndWhenItWasDropped(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	if err := store.CreateSession("s1", time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	askVoiceTask(t, store, "event-1", "s1", "")
+	came := time.Date(2026, 11, 19, 9, 30, 12, 250_000_000, time.UTC)
+	if answered, err := store.AnswerVoiceTask("event-1", "INFRA-7 is next.", came); err != nil || !answered {
+		t.Fatalf("answer = %v, %v; want answered", answered, err)
+	}
+	if _, err := store.AnswerVoiceTask("event-1", "a second answer", came.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.VoiceTask("event-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.AnsweredAt == nil || !task.AnsweredAt.Equal(came) || task.DroppedAt != nil {
+		t.Fatalf("answered task = %+v; want answered at %v and not dropped", task, came)
+	}
+	dropped := came.Add(2 * time.Minute)
+	if err := store.DropVoiceTask("event-1", dropped); err != nil {
+		t.Fatal(err)
+	}
+	task, err = store.VoiceTask("event-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.DroppedAt == nil || !task.DroppedAt.Equal(dropped) || task.SpokenAt != nil || task.AnswerWritten != "INFRA-7 is next." {
+		t.Fatalf("dropped task = %+v; want dropped at %v, unspoken, its answer kept", task, dropped)
+	}
+	if err := store.DropVoiceTask("missing", dropped); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("drop of a missing task: %v, want sql.ErrNoRows", err)
 	}
 }
 
@@ -190,7 +230,7 @@ func TestAWorkingVoiceTaskCanBeReplacedOrCancelled(t *testing.T) {
 	if _, err := store.EndVoiceTask("old", VoiceTaskDone); err == nil {
 		t.Fatal("EndVoiceTask accepted done, which only an answer sets")
 	}
-	if answered, err := store.AnswerVoiceTask("old", "late answer"); err != nil || answered {
+	if answered, err := store.AnswerVoiceTask("old", "late answer", time.Now()); err != nil || answered {
 		t.Fatalf("late answer = %v, %v; want kept but not done", answered, err)
 	}
 	task, err := store.VoiceTask("old")

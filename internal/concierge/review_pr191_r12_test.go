@@ -1,7 +1,6 @@
 package concierge
 
 import (
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,14 +23,13 @@ func (r *cutRig) hearReply(finals []string, endpoints bool) {
 	}
 }
 
-// wantAsked fails t unless the model was asked want and a holder was sent it.
+// wantAsked fails t unless the model was asked want: the words that leave
+// the unit for a holder are the model's own (ask_agent), from what it was
+// asked.
 func wantAsked(t *testing.T, r *cutRig, want string) {
 	t.Helper()
 	if got := modelQuestion(r); got != want {
 		t.Errorf("the model was asked %q, want %q", got, want)
-	}
-	if !slices.ContainsFunc(holderMessages(r), func(m string) bool { return strings.Contains(strings.ToLower(m), strings.ToLower(want)) }) {
-		t.Errorf("the holder was sent %q, want %q", holderMessages(r), want)
 	}
 }
 

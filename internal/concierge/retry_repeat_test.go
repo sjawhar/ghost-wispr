@@ -9,9 +9,13 @@ import (
 	"google.golang.org/genai"
 )
 
+// retryTurn names no key, so no sentence of the model's must name one; the
+// model reads ABC-12 itself.
+const retryTurn = "what is happening with the realtime voice"
+
 // retryRig is a rig whose ABC-12 record holds every sentence of facts, so
-// R8's check passes each, and whose model says first, then a sentence R8
-// refuses (a name no record holds), then, asked again, retry.
+// R8's check passes each, and whose model reads ABC-12, says first, then a
+// sentence R8 refuses (a name no record holds), then, asked again, retry.
 func retryRig(t *testing.T, facts []string, first, retry string) *rig {
 	t.Helper()
 	r := newRig(t)
@@ -23,6 +27,7 @@ func retryRig(t *testing.T, facts []string, first, retry string) *rig {
 	events := r.records.events["ABC-12"]
 	events[0].Payload = body
 	r.model.turns = [][]*genai.GenerateContentResponse{
+		{chunk(call("c1", "read_issue", map[string]any{"key": "ABC-12"}, ""))},
 		{chunk(text(first + " It went to Morgan."))},
 		{chunk(text(retry))},
 	}
@@ -46,7 +51,7 @@ func TestARetryDropsASentenceSaidWordForWord(t *testing.T) {
 	const heard = "ABC-12 is in progress, and PR 80 is in review."
 	for _, again := range []string{heard, "abc-12 is in progress,  and PR 80 is in review."} {
 		r := retryRig(t, []string{heard, "Its title is Realtime voice."}, heard, again+" Its title is Realtime voice.")
-		spoken := texts(answerTurn(t, r, "what is happening with ABC-12"))
+		spoken := texts(answerTurn(t, r, retryTurn))
 		if n := len(slices.DeleteFunc(slices.Clone(spoken), func(s string) bool { return !strings.EqualFold(s, heard) })); n != 1 || !slices.Contains(spoken, "Its title is Realtime voice.") {
 			t.Errorf("after %q, a retry of %q spoke %q; want it once and the new sentence said", heard, again, spoken)
 		}
@@ -94,7 +99,7 @@ func TestARetryKeepsWhatChangesMeaning(t *testing.T) {
 		{[]string{"ABC-12 is in progress, and PR 80 is in review."}, "ABC-12 is in progress and PR 80 is in review."},
 	} {
 		r := retryRig(t, append(slices.Clone(tc.heard), tc.next), strings.Join(tc.heard, " "), tc.next)
-		if spoken := texts(answerTurn(t, r, "what is happening with ABC-12")); !slices.Contains(spoken, tc.next) {
+		if spoken := texts(answerTurn(t, r, retryTurn)); !slices.Contains(spoken, tc.next) {
 			t.Errorf("after %q, a retry of %q spoke %q; want it said", tc.heard, tc.next, spoken)
 		}
 	}
@@ -125,20 +130,21 @@ func TestAFirstAttemptIsNotFiltered(t *testing.T) {
 	}
 }
 
-// TestARetryIsToldWhatTheRoomHeard: a retry's prompt names each sentence
-// the room already heard and asks for none of them again, so the model
-// says no repeat in other words, which only a sentence said word for word is
-// dropped as. It fails at 0b9cb31, whose prompt ran the sentences together
-// and asked nothing of them.
+// TestARetryIsToldWhatTheRoomHeard: a retry's request holds the model's own
+// turn, with each sentence the room already heard, and tells it that the
+// sentence after them was not spoken, so the model says no repeat in other
+// words, which only a sentence said word for word is dropped as. It fails
+// at 0b9cb31, whose prompt ran the sentences together and asked nothing of
+// them.
 func TestARetryIsToldWhatTheRoomHeard(t *testing.T) {
 	const heard = "ABC-12 is in progress, and PR 80 is in review."
 	r := retryRig(t, []string{heard}, heard, "Its title is Realtime voice.")
-	answerTurn(t, r, "what is happening with ABC-12")
-	if len(r.model.requests) < 2 {
+	answerTurn(t, r, retryTurn)
+	if len(r.model.requests) < 3 {
 		t.Fatalf("the model was asked %d times, want a retry", len(r.model.requests))
 	}
-	if prompt := promptOf(r.model.requests[1]); !strings.Contains(prompt, "\n- "+heard+"\n") || !strings.Contains(prompt, "Say none of them again") {
-		t.Errorf("the retry's prompt does not name %q and ask for it not to be said again:\n%s", heard, prompt)
+	if prompt := contentsText(r.model.requests[2]); !strings.Contains(prompt, heard) || !strings.Contains(prompt, "Your last sentence was not spoken") {
+		t.Errorf("the retry's request does not hold %q and say the sentence after it was not spoken:\n%s", heard, prompt)
 	}
 }
 

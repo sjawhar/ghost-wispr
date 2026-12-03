@@ -2,18 +2,21 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"iter"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -79,6 +82,8 @@ func (s *heardStage) hear(seg *transcribe.Segment, t *voice.Transcript) {
 }
 
 func (s *heardStage) reply(*corpusReply) { s.replies = append(s.replies, s.clock.Now()) }
+
+func (*heardStage) started(time.Time) {}
 
 // finals are the finals the stage was handed, in order.
 func (s *heardStage) finals() []heardResult {
@@ -574,6 +579,46 @@ func (g replayGenerator) GenerateContentStream(context.Context, string, []*genai
 	}
 }
 
+// askingModel is the Concierge's model in a replay test that asks an agent,
+// as the Concierge's model decides each turn: for a turn that says "ask the
+// agent on KEY", it reads who works on KEY (issue_holder), asks that session
+// (ask_agent), then says text; for any other turn, it says text.
+type askingModel struct{ text string }
+
+// askedKey is the issue key a turn asks an agent about.
+var askedKey = regexp.MustCompile(`(?i)ask (?:the agent on )?(?:that agent|([A-Z]+-[0-9]+))`)
+
+func (m askingModel) GenerateContentStream(_ context.Context, _ string, contents []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+	answer := func(part *genai.Part) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			yield(&genai.GenerateContentResponse{Candidates: []*genai.Candidate{{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{part}}}}}, nil)
+		}
+	}
+	turn := contents[0].Parts[0].Text
+	if i := strings.LastIndex(turn, "The words to you now"); i >= 0 {
+		turn = turn[i:]
+	}
+	key := ""
+	if found := askedKey.FindStringSubmatch(turn); found != nil {
+		key = cmp.Or(found[1], issueKeyIn.FindString(turn))
+	}
+	last := contents[len(contents)-1]
+	for _, part := range last.Parts {
+		if r := part.FunctionResponse; r != nil && r.Name == "issue_holder" {
+			if session, _ := r.Response["session"].(string); session != "" {
+				return answer(&genai.Part{FunctionCall: &genai.FunctionCall{ID: "ask", Name: "ask_agent", Args: map[string]any{"session": session, "question": "Is the tap merged?", "issue_key": key}}})
+			}
+		}
+	}
+	if len(contents) == 1 && key != "" {
+		return answer(&genai.Part{FunctionCall: &genai.FunctionCall{ID: "holder", Name: "issue_holder", Args: map[string]any{"key": key}}})
+	}
+	return answer(&genai.Part{Text: m.text})
+}
+
+// issueKeyIn is an issue key in a turn.
+var issueKeyIn = regexp.MustCompile(`\b[A-Z]+-[0-9]+\b`)
+
 // replayToken is the fake Dispatch's token.
 const replayToken = "replay-test-token"
 
@@ -771,7 +816,7 @@ func runReplayJSON(t *testing.T, configPath string, args ...string) (replayRepor
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	var stdout, stderr cliOutput
-	deps := &replayDeps{generator: replayGenerator{text: "PR 80 is in review."}, tail: replayTestTail}
+	deps := &replayDeps{generator: askingModel{text: "PR 80 is in review."}, tail: replayTestTail}
 	code := runVoiceReplay(ctx, append(args, "--dry-run-acts", "--json"), configPath, deps, &stdout, &stderr)
 	run := cliRun{stdout: stdout.String(), stderr: stderr.String(), code: code}
 	var report replayReport
@@ -1478,7 +1523,7 @@ func TestACredentialInAURLIsPrintedNowhere(t *testing.T) {
 	corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
 		map[string]any{"id": "1", "session": "S1", "from": now.Add(-time.Second), "to": now, "said": "Check the tap."},
 		map[string]any{"answer": true})}})
-	for _, field := range []string{"concierge.envoy_url", "concierge.dispatch_url", "providers.judge-local.url"} {
+	for _, field := range []string{"concierge.envoy_url", "concierge.dispatch_url", "providers.judge-local.url", "providers.openai.url"} {
 		for _, password := range replayPasswords {
 			for _, encoded := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s, %d chars, encoded %v", field, len(password), encoded), func(t *testing.T) {
@@ -1491,6 +1536,18 @@ func TestACredentialInAURLIsPrintedNowhere(t *testing.T) {
 						t.Setenv("GHOST_WISPR_CONCIERGE_ENVOY_URL", endpoint)
 					case "concierge.dispatch_url":
 						t.Setenv("GHOST_WISPR_CONCIERGE_DISPATCH_URL", endpoint)
+					case "providers.openai.url":
+						// Voice B's provider, which the replay dials with voice.engine gptlive.
+						configPath = firstAudioUnit(t, "voice:\n  engine: gptlive\n  gptlive: {model: openai/gpt-live-1}\n")
+						raw, err := os.ReadFile(configPath)
+						if err != nil {
+							t.Fatal(err)
+						}
+						provider := fmt.Sprintf("providers:\n  openai: {api: openai, url: %s, auth: {kind: api_key, env: REPLAY_TEST_OPENAI_KEY}}\n", strconv.Quote(endpoint))
+						if err := os.WriteFile(configPath, bytes.Replace(raw, []byte("providers:\n"), []byte(provider), 1), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						t.Setenv("REPLAY_TEST_OPENAI_KEY", "synthetic-openai-key")
 					default:
 						addJudgeProvider(t, configPath, endpoint)
 						args = append(args, "--judge", "judge-local/gpt-test")
@@ -1931,7 +1988,7 @@ func TestAnOperationKeepsTheMeetingItBeganIn(t *testing.T) {
 			done := make(chan struct{})
 			go func() { begin(); close(done) }()
 			<-entered
-			sessions.end("S1", func() error { return nil })
+			sessions.end("S1", func() {})
 			sessions.begin("S2")
 			close(release)
 			<-done
@@ -2099,7 +2156,7 @@ func TestATitleReadInAnEarlierMeetingNamesTheNextSend(t *testing.T) {
 		}
 	}
 	send()
-	sessions.end("S1", func() error { return nil })
+	sessions.end("S1", func() {})
 	sessions.begin("S2")
 	send()
 	if got := log.snapshot().lookups; len(got) != 1 {
@@ -2300,5 +2357,18 @@ func TestTheNewestQuestionIsTheLastSent(t *testing.T) {
 				t.Errorf("the reply goes to %+v, want dry-new, the question sent last", route)
 			}
 		})
+	}
+}
+
+// TestTheReportKeepsEachHeldAnswerSpoken fails if the replay's log, which
+// the report scores, loses the Concierge's record of a held answer spoken,
+// its task or its text (the replay of 2026-12-01: row 3 spoke the held
+// answer again, and the report scored it unspoken).
+func TestTheReportKeepsEachHeldAnswerSpoken(t *testing.T) {
+	log := &replayLog{}
+	logger := slog.New(timingCapture{next: slog.DiscardHandler, log: log})
+	logger.Info(concierge.SpokeHeldMessage, "task", "dry-1", "issue", "ABC-12", "text", "ABC-12 is ready.")
+	if got := log.snapshot().held; len(got) != 1 || got[0].Task != "dry-1" || got[0].Text != "ABC-12 is ready." || got[0].At.IsZero() {
+		t.Fatalf("the snapshot's held speaks = %+v, want the one spoken, with its task and text", got)
 	}
 }

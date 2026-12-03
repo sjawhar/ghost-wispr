@@ -132,7 +132,7 @@ func TestAStopDuringTheSendKeepsTheQuestion(t *testing.T) {
 		return sendCtx.Err()
 	}
 	raw, _ := json.Marshal(map[string]string{"session": "agent-7", "question": "q"})
-	if _, err := r.concierge.Tools(&r.exchange).Run(ctx, voice.ToolCall{Name: "ask_agent", Args: raw}); !errors.Is(err, context.Canceled) {
+	if _, err := r.concierge.tools(&r.exchange).Run(ctx, voice.ToolCall{Name: "ask_agent", Args: raw}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run after the stop = %v, want context.Canceled", err)
 	}
 	if deadline <= 0 || deadline > sendTimeout {
@@ -158,15 +158,14 @@ func TestATurnThatSaysNothingSpeaksTheFallback(t *testing.T) {
 	}
 }
 
-// TestTheModelAsksNoAgent: the model of a fast answer cannot ask an agent:
-// ask_agent is not among its tools, a call of it is refused, and the round
-// after its last allowed tool call may call none. The Concierge asks the
-// holder itself (R7).
-func TestTheModelAsksNoAgent(t *testing.T) {
+// TestTheRoundAfterTheLastToolCallMayCallNone (R5): the model gets every
+// tool, ask_agent included, and makes at most maxToolCalls calls; the round
+// after its last allowed call may call none. A turn that ran out of calls
+// with no words says sorry and reports a failure.
+func TestTheRoundAfterTheLastToolCallMayCallNone(t *testing.T) {
 	r := newRig(t)
 	r.records.issues["ABC-12"] = claimed("ABC-12", "session", "agent-7", "Worker")
 	r.agents.states["agent-7"] = envoy.SessionInfo{SessionID: "agent-7", State: envoy.StateLive}
-	r.model.turns = append(r.model.turns, []*genai.GenerateContentResponse{chunk(call("c", "ask_agent", map[string]any{"session": "agent-7", "question": "q"}, ""))})
 	for range maxToolCalls + 1 {
 		r.model.turns = append(r.model.turns, []*genai.GenerateContentResponse{chunk(call("c", "issue_holder", map[string]any{"key": "ABC-12"}, ""))})
 	}
@@ -174,17 +173,16 @@ func TestTheModelAsksNoAgent(t *testing.T) {
 	if err := r.concierge.Answer(context.Background(), &r.exchange, "x", recorder(&spoken)); err == nil {
 		t.Error("a turn that ran out of tool calls with no words reported success")
 	}
-	if len(r.agents.sent) != 0 {
-		t.Fatalf("the model sent %d questions", len(r.agents.sent))
-	}
+	asks := false
 	for _, declaration := range r.model.configs[0].Tools[0].FunctionDeclarations {
-		if declaration.Name == "ask_agent" {
-			t.Fatal("the fast answer's model is given ask_agent")
-		}
+		asks = asks || declaration.Name == "ask_agent"
+	}
+	if !asks {
+		t.Error("the model is not given ask_agent")
 	}
 	last := r.model.configs[len(r.model.configs)-1]
-	if last.ToolConfig == nil || last.ToolConfig.FunctionCallingConfig == nil || last.ToolConfig.FunctionCallingConfig.Mode != genai.FunctionCallingConfigModeNone {
-		t.Errorf("the round after the last tool call lets the model call tools: %+v", last.ToolConfig)
+	if len(r.model.configs) != maxToolCalls+1 || last.ToolConfig == nil || last.ToolConfig.FunctionCallingConfig == nil || last.ToolConfig.FunctionCallingConfig.Mode != genai.FunctionCallingConfigModeNone {
+		t.Errorf("%d rounds; the round after the last tool call lets the model call tools: %+v", len(r.model.configs), last.ToolConfig)
 	}
 	if len(spoken) != 1 || spoken[0].text != sorry {
 		t.Fatalf("spoken = %+v", spoken)
@@ -245,7 +243,7 @@ func TestAskAgentAsksOnlyASessionThisExchangeWasTold(t *testing.T) {
 	other := r.exchange
 	other.WakeAt = other.WakeAt.Add(time.Minute)
 	raw, _ := json.Marshal(ask)
-	result, err := r.concierge.Tools(&other).Run(context.Background(), voice.ToolCall{Name: "ask_agent", Args: raw})
+	result, err := r.concierge.tools(&other).Run(context.Background(), voice.ToolCall{Name: "ask_agent", Args: raw})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -195,19 +195,6 @@ func TestParseLaneRetiredHistorySurvivesTakeback(t *testing.T) {
 	}
 }
 
-type parseLaneDelayedSearch struct {
-	Records
-	release chan struct{}
-	done    chan error
-}
-
-func (d *parseLaneDelayedSearch) Search(ctx context.Context, query string, limit int) ([]dispatch.SearchHit, error) {
-	<-d.release
-	hits, err := d.Records.Search(ctx, query, limit)
-	d.done <- err
-	return hits, err
-}
-
 func TestParseLaneSearchEntryVersusOutbound(t *testing.T) {
 	t.Run("live_control_then_cancelled_at_entry", func(t *testing.T) {
 		var calls atomic.Int64
@@ -238,41 +225,6 @@ func TestParseLaneSearchEntryVersusOutbound(t *testing.T) {
 			t.Errorf("outbound=%d sentSearches=%d entries=%d, want 1/1/2", calls.Load(), fake.sentSearches(), len(fake.searches()))
 		}
 		t.Logf("live then precancelled: outbound=%d fake_sent=%d fake_entries=%d", calls.Load(), fake.sentSearches(), len(fake.searches()))
-	})
-	t.Run("keyword_win_before_full_entry", func(t *testing.T) {
-		var full, keywords atomic.Int64
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/api/v1/search/results" {
-				keywords.Add(1)
-			} else {
-				full.Add(1)
-			}
-			_, _ = fmt.Fprint(w, `{"results":[{"kind":"issue","issue":{"key":"ABC-12","title":"Realtime voice","status":"in_progress"},"rank":0.9}]}`)
-		}))
-		defer server.Close()
-		client, err := dispatch.NewClient(server.URL, "loopback-not-a-secret", server.Client())
-		if err != nil {
-			t.Fatal(err)
-		}
-		fake := &fakeRecords{kwHits: []dispatch.SearchHit{{Kind: "issue", IssueKey: "ABC-12", Title: "Realtime voice", Score: 0.9}}}
-		r := newRig(t)
-		for _, records := range []Records{fake, client} {
-			delayed := &parseLaneDelayedSearch{Records: records, release: make(chan struct{}), done: make(chan error, 1)}
-			if _, err := r.concierge.searchBoth(t.Context(), delayed, "realtime voice", "realtime voice", nil); err != nil {
-				t.Fatal(err)
-			}
-			close(delayed.release)
-			select {
-			case err := <-delayed.done:
-				t.Logf("the delayed full Search returned %v", err)
-			case <-time.After(time.Second):
-				t.Fatal("delayed full Search did not return")
-			}
-		}
-		if len(fake.searches()) != 1 || fake.sentSearches() != 0 || full.Load() != 0 || keywords.Load() != 1 {
-			t.Errorf("keyword winner: fake_entries=%d fake_sent=%d real_full=%d real_keywords=%d, want 1/0/0/1", len(fake.searches()), fake.sentSearches(), full.Load(), keywords.Load())
-		}
-		t.Logf("delayed full after keyword win: fake_entries=%d fake_sent=%d real_full=%d real_keywords=%d", len(fake.searches()), fake.sentSearches(), full.Load(), keywords.Load())
 	})
 	t.Run("cancelled_after_real_outbound_is_counted", func(t *testing.T) {
 		started := make(chan struct{})

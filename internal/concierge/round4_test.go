@@ -2,7 +2,6 @@ package concierge
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -96,7 +95,7 @@ func TestAnEndThatCancelledNoRowStillCancelsTheSentQuestion(t *testing.T) {
 // it cannot answer.
 func TestAFreshReadEndsWithTheAnswersBound(t *testing.T) {
 	r := newRig(t)
-	r.concierge.fastBound = 300 * time.Millisecond
+	r.concierge.answerBound = 300 * time.Millisecond
 	heldIssue(r, "none", false)
 	r.records.block, r.records.blockKey = make(chan struct{}), "ABC-12"
 	defer close(r.records.block)
@@ -178,44 +177,6 @@ func TestANotFoundOutsideAnIssueReadIsLogged(t *testing.T) {
 	r.run(t, "search_issues", map[string]string{"query": "voice"})
 	if !strings.Contains(logs.String(), "concierge tool failed") {
 		t.Fatalf("a search Dispatch answered 404 was not logged:\n%s", logs)
-	}
-}
-
-// TestAnUnreachableDispatchEndsTheKeyReads: when Dispatch does not answer,
-// the read tries no more keys.
-func TestAnUnreachableDispatchEndsTheKeyReads(t *testing.T) {
-	r := newRig(t)
-	r.records.err = fmt.Errorf("%w: dial tcp: no route to host", dispatch.ErrUnreachable)
-	view := r.concierge.viewProjects()
-	const words = "what about abc 12 and xyz 34 and def 56"
-	r.concierge.readRecord(context.Background(), &r.exchange, view, words, r.concierge.readTarget(view, words), nil, nil, nil)
-	// The first key's issue and holder are read side by side: one key, read
-	// once by each.
-	if calls := slices.Compact(r.records.calls()); len(calls) != 1 {
-		t.Fatalf("read %q, want one key", calls)
-	}
-}
-
-// TestANumberThatNamesNoIssueGivesWayToASearch: "at 10 am" reads as AT-10,
-// a key of a project Dispatch has (AT here) that names no issue; the turn's
-// words are searched instead.
-func TestANumberThatNamesNoIssueGivesWayToASearch(t *testing.T) {
-	r := newRig(t)
-	voiceIssue(r)
-	r.concierge.mu.Lock()
-	r.concierge.projects["AT"] = true
-	r.concierge.mu.Unlock()
-	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("ABC-12 is in progress."))}}
-	var spoken []said
-	if err := r.concierge.Answer(context.Background(), &r.exchange, "what did we decide at 10 am about the realtime voice", recorder(&spoken)); err != nil {
-		t.Fatal(err)
-	}
-	prompt := r.model.requests[0][0].Parts[0].Text
-	if !strings.Contains(prompt, "the issue a search of the question's words chose") || !strings.Contains(prompt, "Realtime voice") {
-		t.Fatalf("the prompt for a turn whose only key names no issue:\n%s", prompt)
-	}
-	if !slices.Contains(r.records.calls(), "AT-10") || len(r.records.searches()) != 1 {
-		t.Fatalf("issue reads %q, searches %q", r.records.calls(), r.records.searches())
 	}
 }
 

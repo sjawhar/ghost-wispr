@@ -2267,6 +2267,11 @@ func TestFTS5SearchEmptyQueryReturnsEmptyResults(t *testing.T) {
 	}
 }
 
+// TestFTS5SearchEscapesSpecialCharacters fails if a stray quotation mark in a
+// query breaks the search, or if a word FTS5 reads as an operator ("or") is
+// read as one rather than matched as a word: "alpha OR" finds only a session
+// that holds both words (Sol's second review of #225, finding 9; it once
+// dropped the "or").
 func TestFTS5SearchEscapesSpecialCharacters(t *testing.T) {
 	store := newTestSQLiteStore(t)
 
@@ -2278,12 +2283,19 @@ func TestFTS5SearchEscapesSpecialCharacters(t *testing.T) {
 		t.Fatalf("update summary: %v", err)
 	}
 
-	results, err := store.Search(`alpha OR "`, SearchOptions{})
+	results, err := store.Search(`alpha "`, SearchOptions{})
 	if err != nil {
 		t.Fatalf("search with special characters failed: %v", err)
 	}
 	if len(results) != 1 || results[0].SessionID != "fts-escape" {
 		t.Fatalf("expected escaped query to return fts-escape, got %+v", results)
+	}
+	results, err = store.Search(`alpha OR "`, SearchOptions{})
+	if err != nil {
+		t.Fatalf("search with special characters failed: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("a search for the words alpha and or found %+v, which holds no word or", results)
 	}
 }
 
