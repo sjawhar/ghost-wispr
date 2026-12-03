@@ -53,6 +53,10 @@ type apiStoreStub struct {
 	sourceSessionIDs map[string][]string
 	// voiceTasks is, by session, the questions the voice sent agents.
 	voiceTasks map[string][]storage.VoiceTask
+	// voiceItems is, by session, the voice record; voiceItemsErr, when set,
+	// is every read's error.
+	voiceItems    map[string][]storage.VoiceItem
+	voiceItemsErr error
 }
 
 type embeddingClientStub struct {
@@ -253,6 +257,13 @@ func (s *apiStoreStub) GetSessionsForBackfill() ([]string, error) {
 
 func (s *apiStoreStub) VoiceTasks(sessionID string) ([]storage.VoiceTask, error) {
 	return append([]storage.VoiceTask{}, s.voiceTasks[sessionID]...), nil
+}
+
+func (s *apiStoreStub) VoiceItems(sessionID string) ([]storage.VoiceItem, error) {
+	if s.voiceItemsErr != nil {
+		return nil, s.voiceItemsErr
+	}
+	return append([]storage.VoiceItem{}, s.voiceItems[sessionID]...), nil
 }
 
 type healthCheckerStub struct{}

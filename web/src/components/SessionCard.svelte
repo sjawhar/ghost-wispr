@@ -1,6 +1,7 @@
 <script lang="ts">
   import SummaryMarkdown from './SummaryMarkdown.svelte'
   import AudioPlayer from './AudioPlayer.svelte'
+  import VoiceRecord from './VoiceRecord.svelte'
   import VoiceTasks from './VoiceTasks.svelte'
   import JoinedAgents from './JoinedAgents.svelte'
   import type { SessionVoiceTasks } from '../lib/state.svelte'
@@ -494,6 +495,7 @@
             </div>
           </div>
         {/if}
+        <VoiceRecord sessionId={session.id} />
         <VoiceTasks {voiceTasks} />
         <JoinedAgents sessionId={session.id} />
         <div class="session-actions">

@@ -1,0 +1,485 @@
+package storage
+
+import (
+	"bytes"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+)
+
+// recordStarted is when the voice record tests' sessions start.
+var recordStarted = time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+
+// spokenItem is a heard or said row of session sessionID whose words were
+// heard from from to to.
+func spokenItem(sessionID, kind, text string, from, to time.Time) VoiceItem {
+	return VoiceItem{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: kind, Text: text}
+}
+
+// addVoiceItem stores item and returns its id; it fails unless the row went in.
+func addVoiceItem(t *testing.T, store *SQLiteStore, item VoiceItem) int64 {
+	t.Helper()
+	id, inserted, err := store.AddVoiceItem(item)
+	if err != nil || !inserted {
+		t.Fatalf("add the %s row %q: id %d, inserted %v, %v", item.Kind, item.Text, id, inserted, err)
+	}
+	return id
+}
+
+// voiceRecordRows lists every row the record holds, oldest first, as
+// "<session> <kind> <text>", read with SQL rather than VoiceItems.
+func voiceRecordRows(t *testing.T, store *SQLiteStore) []string {
+	t.Helper()
+	rows, err := store.DB().Query(`SELECT session_id, kind, COALESCE(text, '') FROM voice_record ORDER BY id`)
+	if err != nil {
+		t.Fatalf("read the voice record: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	found := []string{}
+	for rows.Next() {
+		var session, kind, text string
+		if err := rows.Scan(&session, &kind, &text); err != nil {
+			t.Fatal(err)
+		}
+		found = append(found, session+" "+kind+" "+text)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+// recordSessions creates the ended sessions ids, each starting at
+// recordStarted.
+func recordSessions(t *testing.T, store *SQLiteStore, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		if err := store.CreateSession(id, recordStarted); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestTheVoiceRecordKeepsEachKindOfRow fails if a row of any kind does not
+// read back as it was stored (its absent span, its held mark and the message
+// a reply answers included), if another session's rows are listed, or if the
+// record takes a row of an unknown kind, a heard or said row with no heard
+// span, which no segment deletion could find, or a row of a session the
+// database does not hold.
+func TestTheVoiceRecordKeepsEachKindOfRow(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	recordSessions(t, store, "s1", "s2")
+	from, to := recordStarted.Add(2*time.Second), recordStarted.Add(4*time.Second)
+	second := func(s int) time.Time { return recordStarted.Add(time.Duration(s) * time.Second) }
+
+	want := []VoiceItem{
+		{SessionID: "s1", Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "heard", Text: "Wispr, what is happening with INFRA-1027?"},
+		{SessionID: "s1", Exchange: 1, At: second(5), HeardFrom: &from, HeardTo: &to, Kind: "call", Name: "dispatch_read", Status: "ok"},
+		{SessionID: "s1", Exchange: 1, At: second(7), HeardFrom: &from, HeardTo: &to, Kind: "said", Text: "INFRA-1027 is in review.", Held: true},
+		{SessionID: "s1", Exchange: 2, At: second(30), Kind: "write", Name: "file_issue", Act: "a1", Status: "done", Target: "INFRA", Link: "dispatch://INFRA-9", Text: "File the release notes"},
+		{SessionID: "s1", Exchange: 2, At: second(31), Kind: "message", Name: "ask_agent", Act: "a2", Status: "sent", Target: "session:agent-7", EventID: "evt-1", Text: "Ben asks: is the release out?"},
+	}
+	for i := range want {
+		want[i].ID = addVoiceItem(t, store, want[i])
+	}
+	message := want[4].ID
+	reply := VoiceItem{SessionID: "s1", Exchange: 3, At: second(90), Kind: "reply", EventID: "evt-2", ReplyTo: &message, Text: "It went out at noon.", Held: true}
+	reply.ID = addVoiceItem(t, store, reply)
+	want = append(want, reply)
+
+	got, err := store.VoiceItems("s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("VoiceItems(s1) =\n%+v\nwant\n%+v", got, want)
+	}
+	if other, err := store.VoiceItems("s2"); err != nil || len(other) != 0 {
+		t.Errorf("VoiceItems(s2) = %+v (%v), want none", other, err)
+	}
+
+	for name, refused := range map[string]VoiceItem{
+		"an unknown kind":          {SessionID: "s1", Exchange: 1, At: to, Kind: "shrugged", Text: "refused words"},
+		"a heard row with no span": {SessionID: "s1", Exchange: 1, At: to, Kind: "heard", Text: "refused words"},
+		"a said row with no span":  {SessionID: "s1", Exchange: 1, At: to, Kind: "said", Text: "refused words"},
+		"a session not held":       spokenItem("no-such-session", "heard", "refused words", from, to),
+	} {
+		if id, inserted, err := store.AddVoiceItem(refused); err == nil || inserted {
+			t.Errorf("%s: AddVoiceItem = %d, %v, %v; want an error", name, id, inserted, err)
+		}
+	}
+	if rows := voiceRecordRows(t, store); len(rows) != len(want) {
+		t.Errorf("the record holds %q after the refusals, want only the %d rows stored", rows, len(want))
+	}
+}
+
+// TestAReplyDeliveredAgainIsStoredOnce fails if a reply Envoy delivers again
+// (the same event id in the same session) is stored a second time, if the
+// second delivery does not name the stored row, or if a reply with another
+// event id is refused.
+func TestAReplyDeliveredAgainIsStoredOnce(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	recordSessions(t, store, "s1")
+	reply := VoiceItem{SessionID: "s1", Exchange: 1, At: recordStarted.Add(time.Minute), Kind: "reply", EventID: "evt-9", Text: "Done.", Held: true}
+
+	first, inserted, err := store.AddVoiceItem(reply)
+	if err != nil || !inserted {
+		t.Fatalf("first delivery: %d, %v, %v; want it stored", first, inserted, err)
+	}
+	again, inserted, err := store.AddVoiceItem(reply)
+	if err != nil || inserted || again != first {
+		t.Errorf("second delivery: %d, %v, %v; want %d, not inserted, no error", again, inserted, err, first)
+	}
+	other := reply
+	other.EventID = "evt-10"
+	if id, inserted, err := store.AddVoiceItem(other); err != nil || !inserted || id == first {
+		t.Errorf("control: another reply: %d, %v, %v; want a new row", id, inserted, err)
+	}
+	if rows := voiceRecordRows(t, store); !reflect.DeepEqual(rows, []string{"s1 reply Done.", "s1 reply Done."}) {
+		t.Errorf("the record holds %q, want the two replies once each", rows)
+	}
+}
+
+// TestSetVoiceItemRecordsStatusAndLink fails if a row's status or link is
+// not set, if a status set with no link loses the link the row has, or if an
+// id the record does not hold is taken.
+func TestSetVoiceItemRecordsStatusAndLink(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	recordSessions(t, store, "s1")
+	call := addVoiceItem(t, store, VoiceItem{SessionID: "s1", Exchange: 1, At: recordStarted, Kind: "call", Name: "dispatch_search", Status: "running"})
+	write := addVoiceItem(t, store, VoiceItem{SessionID: "s1", Exchange: 1, At: recordStarted, Kind: "write", Name: "comment", Act: "a1", Status: "queued", Target: "INFRA-9"})
+
+	for _, set := range []struct {
+		id           int64
+		status, link string
+	}{{call, "ok", ""}, {write, "done", "dispatch://INFRA-9/comment/c1"}, {write, "undone", ""}} {
+		if err := store.SetVoiceItem(set.id, set.status, set.link); err != nil {
+			t.Fatalf("SetVoiceItem(%d, %q, %q): %v", set.id, set.status, set.link, err)
+		}
+	}
+	got, err := store.VoiceItems("s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Status != "ok" || got[0].Link != "" || got[1].Status != "undone" || got[1].Link != "dispatch://INFRA-9/comment/c1" {
+		t.Errorf("rows = %+v, want the call ok with no link and the write undone keeping its link", got)
+	}
+	if err := store.SetVoiceItem(write+100, "ok", ""); err == nil {
+		t.Error("SetVoiceItem of an id the record does not hold answered no error")
+	}
+}
+
+// TestClearHeldEndsTheSessionsHeldResults fails if a held row of the ended
+// recorder session stays held, or if another session's held row is cleared.
+func TestClearHeldEndsTheSessionsHeldResults(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	recordSessions(t, store, "s1", "s2")
+	for _, item := range []VoiceItem{
+		{SessionID: "s1", Exchange: 1, At: recordStarted, Kind: "reply", EventID: "evt-1", Text: "held reply", Held: true},
+		spokenItem("s1", "said", "held answer", recordStarted, recordStarted.Add(time.Second)),
+		{SessionID: "s2", Exchange: 1, At: recordStarted, Kind: "reply", EventID: "evt-2", Text: "other held reply", Held: true},
+	} {
+		if item.Kind == "said" {
+			item.Held = true
+		}
+		addVoiceItem(t, store, item)
+	}
+
+	if err := store.ClearHeld("s1"); err != nil {
+		t.Fatal(err)
+	}
+	for session, wantHeld := range map[string]bool{"s1": false, "s2": true} {
+		items, err := store.VoiceItems(session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range items {
+			if item.Held != wantHeld {
+				t.Errorf("%s row %q held = %v, want %v", session, item.Text, item.Held, wantHeld)
+			}
+		}
+	}
+}
+
+// TestAMessageIsFoundByItsEventID fails if a message row of any session is
+// not found by its Envoy event id, if a row of another kind is, or if an
+// unknown or empty id finds anything: a message not yet sent has no event id.
+func TestAMessageIsFoundByItsEventID(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	recordSessions(t, store, "s1", "s2")
+	addVoiceItem(t, store, VoiceItem{SessionID: "s1", Exchange: 1, At: recordStarted, Kind: "message", Act: "a1", Target: "session:agent-1", Status: "sending", Text: "not sent yet"})
+	addVoiceItem(t, store, VoiceItem{SessionID: "s1", Exchange: 1, At: recordStarted, Kind: "reply", EventID: "evt-reply", Text: "a reply"})
+	want := VoiceItem{SessionID: "s2", Exchange: 4, At: recordStarted.Add(time.Minute), Kind: "message", Name: "tell_agent", Act: "a3", Target: "role:release", Status: "sent", EventID: "evt-7", Text: "The release is out."}
+	want.ID = addVoiceItem(t, store, want)
+
+	got, found, err := store.VoiceItemByEvent("evt-7")
+	if err != nil || !found || !reflect.DeepEqual(got, want) {
+		t.Errorf("VoiceItemByEvent(evt-7) = %+v, %v, %v; want %+v", got, found, err, want)
+	}
+	for _, id := range []string{"", "evt-unknown", "evt-reply"} {
+		if got, found, err := store.VoiceItemByEvent(id); err != nil || found {
+			t.Errorf("VoiceItemByEvent(%q) = %+v, %v, %v; want nothing found", id, got, found, err)
+		}
+	}
+}
+
+// recordOfEachKind stores, for session sessionID, a row of each kind whose
+// text holds words (a call holds none), heard from from to to.
+func recordOfEachKind(t *testing.T, store *SQLiteStore, sessionID, words string, from, to time.Time) {
+	t.Helper()
+	message := addVoiceItem(t, store, VoiceItem{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "message", Act: "a2", Target: "session:agent-7", Status: "sent", EventID: "evt-" + sessionID, Text: "message " + words})
+	for _, item := range []VoiceItem{
+		spokenItem(sessionID, "heard", "heard "+words, from, to),
+		spokenItem(sessionID, "said", "said "+words, from, to),
+		{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "call", Name: "dispatch_read", Status: "ok"},
+		{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "write", Act: "a1", Name: "file_issue", Status: "done", Link: "dispatch://INFRA-9", Text: "write " + words},
+		{SessionID: sessionID, Exchange: 1, At: to, Kind: "reply", EventID: "evt-reply-" + sessionID, ReplyTo: &message, Text: "reply " + words},
+	} {
+		addVoiceItem(t, store, item)
+	}
+}
+
+// TestSessionDeleteRemovesTheVoiceRecord fails if a person's delete of a
+// merged session, GC's age delete, or a delete made outside the app (with
+// foreign keys off, as the sqlite3 shell's connection is, followed by the
+// next start) leaves a row of the deleted sessions' record, or takes one of
+// a kept session.
+func TestSessionDeleteRemovesTheVoiceRecord(t *testing.T) {
+	kept := []string{"kept message message of kept", "kept heard heard of kept", "kept said said of kept", "kept call ", "kept write write of kept", "kept reply reply of kept"}
+	span := func(at time.Time) (time.Time, time.Time) { return at.Add(10 * time.Second), at.Add(12 * time.Second) }
+
+	t.Run("a person's delete of a merged session", func(t *testing.T) {
+		store := newTestSQLiteStore(t)
+		for i, id := range []string{"a", "b", "kept"} {
+			at := recordStarted.Add(time.Duration(i) * 5 * time.Minute)
+			if err := store.CreateSession(id, at); err != nil {
+				t.Fatal(err)
+			}
+			from, to := span(at)
+			recordOfEachKind(t, store, id, "of "+id, from, to)
+			if err := store.EndSession(id, at.Add(time.Minute), "", ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.MergeSessions("merged", []string{"a", "b"}, recordStarted, recordStarted.Add(15*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		addVoiceItem(t, store, VoiceItem{SessionID: "merged", Exchange: 1, At: recordStarted, Kind: "call", Name: "transcript", Status: "ok"})
+		if _, err := store.DeleteSession("merged", t.TempDir()); err != nil {
+			t.Fatalf("DeleteSession: %v", err)
+		}
+		if got := voiceRecordRows(t, store); !slices.Equal(got, kept) {
+			t.Fatalf("the record after the delete = %q, want only the kept session's", got)
+		}
+	})
+
+	t.Run("an age delete", func(t *testing.T) {
+		store := newTestSQLiteStore(t)
+		audioDir := t.TempDir()
+		endedAndSynced(t, store, "old", filepath.Join(audioDir, "old.mp3"), RefinementCompleted)
+		endedWith(t, store, "kept", filepath.Join(audioDir, "kept.mp3"), RefinementCompleted)
+		from, to := span(recordStarted)
+		recordOfEachKind(t, store, "old", "of old", from, to)
+		recordOfEachKind(t, store, "kept", "of kept", from, to)
+		if _, removed, err := store.DeleteEndedSessionAndSources("old", filepath.Join(audioDir, "old.mp3"), audioDir); err != nil || !removed {
+			t.Fatalf("age delete = %v, %v; want deleted", removed, err)
+		}
+		if got := voiceRecordRows(t, store); !slices.Equal(got, kept) {
+			t.Fatalf("the record after the age delete = %q, want only the kept session's", got)
+		}
+	})
+
+	t.Run("a delete made outside the app", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "voice.db")
+		store, err := NewSQLiteStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recordSessions(t, store, "deleted", "kept")
+		from, to := span(recordStarted)
+		recordOfEachKind(t, store, "deleted", "of deleted", from, to)
+		recordOfEachKind(t, store, "kept", "of kept", from, to)
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		outside, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := outside.Exec(`DELETE FROM sessions WHERE id = 'deleted'`); err != nil {
+			t.Fatal(err)
+		}
+		var orphans int
+		if err := outside.QueryRow(`SELECT count(*) FROM voice_record WHERE session_id = 'deleted'`).Scan(&orphans); err != nil || orphans != 6 {
+			t.Fatalf("control: the outside delete left %d rows of the record (%v), want 6", orphans, err)
+		}
+		if err := outside.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		store, err = NewSQLiteStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		if got := voiceRecordRows(t, store); !slices.Equal(got, kept) {
+			t.Fatalf("the record after the start = %q, want only the kept session's", got)
+		}
+	})
+}
+
+// TestWALEraseCoversTheVoiceRecord fails if the text of any row of a deleted
+// session's record is in a file of the database once the delete returns, the
+// write-ahead log included, while a kept session's is (so the read can see
+// text at all).
+func TestWALEraseCoversTheVoiceRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "voice.db")
+	store, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	for _, id := range []string{"deleted", "kept"} {
+		if err := store.CreateSession(id, recordStarted); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EndSession(id, recordStarted.Add(time.Minute), "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	from, to := recordStarted.Add(time.Second), recordStarted.Add(2*time.Second)
+	recordOfEachKind(t, store, "deleted", "deleted record words", from, to)
+	recordOfEachKind(t, store, "kept", "kept record words", from, to)
+	kinds := []string{"heard", "said", "write", "message", "reply"}
+	log, err := os.ReadFile(path + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range kinds {
+		if !bytes.Contains(log, []byte(kind+" deleted record words")) {
+			t.Fatalf("control: the write-ahead log does not hold the %s text before the delete", kind)
+		}
+	}
+
+	if _, err := store.DeleteSession("deleted", t.TempDir()); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	for _, kind := range kinds {
+		assertDatabaseFilesLack(t, path, kind+" deleted record words", kind+" kept record words")
+	}
+}
+
+// TestSegmentDeleteErasesItsVoiceText fails if "Delete text" or "Delete text
+// and audio" of a segment leaves, in the record or in any file of the
+// database, the room's words or the voice's of a heard or said row whose
+// heard span overlaps the segment's span on the wall clock; or if it takes a
+// heard row heard in another segment, or a row of another kind: a write and
+// a message left the unit, and the page says so.
+func TestSegmentDeleteErasesItsVoiceText(t *testing.T) {
+	for _, deletion := range []string{"text", "text and audio"} {
+		t.Run(deletion, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "voice.db")
+			store, err := NewSQLiteStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			// "deleted segment words" is heard 10:00:02 to 10:00:04, "after
+			// bridge" 10:00:04 to 10:00:06.
+			segmentTestSessionWith(t, store, "s", func(started time.Time) {
+				recordOfEachKind(t, store, "s", "in the deleted words", started.Add(2500*time.Millisecond), started.Add(3500*time.Millisecond))
+				addVoiceItem(t, store, spokenItem("s", "heard", "heard after it", started.Add(5500*time.Millisecond), started.Add(5900*time.Millisecond)))
+			})
+			deleted := segmentID(t, store, "s", "deleted segment words")
+			if deletion == "text" {
+				err = deleteRefinedTextTestSegment(t, store, "s", deleted, TextDeletionSpan{AudioPath: "recording.mp3", Start: 2, End: 4, SHA256: "b"})
+			} else {
+				err = deleteRefinedAudioTestSegment(t, store, "s", deleted, DeletedSpan{AudioPath: "recording.mp3", Start: 2, End: 4, SHA256Before: "b", SHA256After: "a"})
+			}
+			if err != nil {
+				t.Fatalf("delete the segment: %v", err)
+			}
+			want := []string{"s message message in the deleted words", "s call ", "s write write in the deleted words", "s reply reply in the deleted words", "s heard heard after it"}
+			if got := voiceRecordRows(t, store); !slices.Equal(got, want) {
+				t.Fatalf("the record after the delete = %q, want %q", got, want)
+			}
+			for _, kind := range []string{"heard", "said"} {
+				assertDatabaseFilesLack(t, path, kind+" in the deleted words", "heard after it")
+			}
+		})
+	}
+}
+
+// TestAHeardRowAfterItsSegmentWasDeletedIsRefused fails if a heard or said
+// row whose write lands after a segment deletion took its words (the loop
+// writes apart from the delete, and can come late) is stored, or is refused
+// with any error but ErrVoiceItemErased; or if a heard row heard outside the
+// segment, or a call row inside it, is refused.
+func TestAHeardRowAfterItsSegmentWasDeletedIsRefused(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	var started time.Time
+	segmentTestSessionWith(t, store, "s", func(at time.Time) { started = at })
+	deleted := segmentID(t, store, "s", "deleted segment words")
+	if err := deleteRefinedTextTestSegment(t, store, "s", deleted, TextDeletionSpan{AudioPath: "recording.mp3", Start: 2, End: 4, SHA256: "b"}); err != nil {
+		t.Fatalf("delete the segment: %v", err)
+	}
+	inside, insideTo := started.Add(2500*time.Millisecond), started.Add(3500*time.Millisecond)
+
+	for _, kind := range []string{"heard", "said"} {
+		id, inserted, err := store.AddVoiceItem(spokenItem("s", kind, kind+" deleted-words-marker", inside, insideTo))
+		if !errors.Is(err, ErrVoiceItemErased) || inserted || id != 0 {
+			t.Errorf("a late %s row heard in the deleted segment: %d, %v, %v; want ErrVoiceItemErased", kind, id, inserted, err)
+		}
+	}
+	addVoiceItem(t, store, spokenItem("s", "heard", "control: heard after it", started.Add(10*time.Second), started.Add(11*time.Second)))
+	addVoiceItem(t, store, VoiceItem{SessionID: "s", Exchange: 1, At: insideTo, HeardFrom: &inside, HeardTo: &insideTo, Kind: "call", Name: "transcript", Status: "ok"})
+	if got, want := voiceRecordRows(t, store), []string{"s heard control: heard after it", "s call "}; !slices.Equal(got, want) {
+		t.Fatalf("the record = %q, want %q", got, want)
+	}
+}
+
+// TestSegmentDeleteErasesTheVoiceTextFromAnOlderBackup fails if a segment
+// deletion leaves the room's words of a heard row heard in the segment in
+// the pre-migration backup, when a migration ran at this start and the
+// backup, in the older schema, is scrubbed in place.
+func TestSegmentDeleteErasesTheVoiceTextFromAnOlderBackup(t *testing.T) {
+	const words = "backed-up-record-words-5e1a"
+	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
+	store, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segmentTestSessionWith(t, store, "backed-up", func(started time.Time) {
+		addVoiceItem(t, store, spokenItem("backed-up", "heard", words, started.Add(2500*time.Millisecond), started.Add(3500*time.Millisecond)))
+	})
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The previous build's schema lacks a column this version adds.
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`ALTER TABLE sessions DROP COLUMN drive_replace_error`); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err = NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	assertBackupHolds(t, path, words, true)
+	if err := deleteRefinedAudioTestSegment(t, store, "backed-up", segmentID(t, store, "backed-up", "deleted segment words"), DeletedSpan{AudioPath: "recording.mp3", Start: 2, End: 4, SHA256Before: "b", SHA256After: "a"}); err != nil {
+		t.Fatalf("delete the segment: %v", err)
+	}
+	assertBackupHolds(t, path, words, false)
+}
