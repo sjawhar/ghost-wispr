@@ -87,6 +87,10 @@ const (
 	// loopSaveWait bounds how long a new conversation waits for the
 	// conversations closing as it opens to save their turns for its seed.
 	loopSaveWait = time.Second
+	// loopSaidSettle is how long an ended exchange's late transcript waits
+	// for its next fragment before it is written: a held answer's burst of
+	// fragments is one write, and one voice_record_updated.
+	loopSaidSettle = 250 * time.Millisecond
 )
 
 // What the loop tells a voice, and why it refuses a call.
@@ -220,6 +224,10 @@ type loopExchange struct {
 	interim            string
 	heardFrom, heardTo time.Time
 	said               []*loopSaid // transcript fragments, grouped by speech owner
+	// Once it ended: when its late transcript will have had no fragment for
+	// loopSaidSettle, and the timer that writes it then.
+	saidQuiet time.Time
+	saidTimer loopTimer
 
 	// The quiet that ends it.
 	wordAfterWake bool
@@ -1000,8 +1008,9 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 			said.dirty = true
 			if saidEx.ended {
 				// Held speech has no audio-end callback. Late words must not
-				// wait for another wake or for the kept conversation to close.
-				l.flushSaidLocked(saidEx)
+				// wait for another wake or for the kept conversation to close,
+				// nor make an open page read the record once per fragment.
+				l.settleSaidLocked(saidEx, now)
 			}
 		}
 	case SpeechStarted:
@@ -1064,7 +1073,8 @@ func (tk *talk) saidFor(speech uint64) (*loopExchange, *loopSaid) {
 	return tk.current(), nil
 }
 
-// flushSaidLocked records joined words at an exchange or conversation boundary.
+// flushSaidLocked records joined words at an exchange or conversation boundary,
+// and an ended exchange's late words once they settle (settleSaidLocked).
 // SpeechEnded is only an audio boundary: held/cut speech can still send Said.
 // After the first write, late fragments update that row without changing its
 // original exchange, timestamp or request span. Deletes drop the aggregates.
@@ -1102,6 +1112,31 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 			})
 		}
 	}
+}
+
+// settleSaidLocked writes ex's late transcript once loopSaidSettle passed with
+// no fragment, so the record holds the burst's last fragment.
+func (l *Loop) settleSaidLocked(ex *loopExchange, now time.Time) {
+	ex.saidQuiet = now.Add(loopSaidSettle)
+	if ex.saidTimer == nil {
+		ex.saidTimer = l.after(loopSaidSettle, func() { l.saidSettled(ex) })
+	}
+}
+
+// saidSettled writes ex's late transcript, or waits again for a fragment that
+// came after its timer started.
+func (l *Loop) saidSettled(ex *loopExchange) {
+	l.mu.Lock()
+	defer l.unlock()
+	ex.saidTimer = nil
+	if l.closed {
+		return // Close wrote it as each conversation closed
+	}
+	if d := ex.saidQuiet.Sub(l.now()); d > 0 {
+		ex.saidTimer = l.after(d, func() { l.saidSettled(ex) })
+		return
+	}
+	l.flushSaidLocked(ex)
 }
 
 // current is tk's latest exchange.

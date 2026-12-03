@@ -1,6 +1,9 @@
 package voice
 
 import (
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,8 +46,9 @@ func waitRecordUpdate(t *testing.T, updates <-chan []storage.VoiceItem, want str
 	}
 }
 
-// Fails if exchange-end rows, or a late transcript update, are written with
-// no event after them. The earlier voice_spoken event has no speech rows yet.
+// Fails if exchange-end rows, or a late transcript update once it settles, are
+// written with no event after them. The earlier voice_spoken event has no
+// speech rows yet.
 func TestRecordUpdatesExposeExchangeEndAndLateWords(t *testing.T) {
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
@@ -64,6 +68,7 @@ func TestRecordUpdatesExposeExchangeEndAndLateWords(t *testing.T) {
 				return heard && said
 			})
 			c.send(TalkEvent{Kind: Said, Speech: 11, Text: "."})
+			r.clock.Advance(loopSaidSettle)
 			waitRecordUpdate(t, updates, "the late Wispr transcript fragment", func(rows []storage.VoiceItem) bool {
 				for i := range rows {
 					row := &rows[i]
@@ -74,6 +79,61 @@ func TestRecordUpdatesExposeExchangeEndAndLateWords(t *testing.T) {
 				return false
 			})
 		})
+	}
+}
+
+// A held answer reaches the loop after its exchange ended as one transcript
+// fragment every few tens of milliseconds, and an open page reads the whole
+// record again on each record notice. Fails if a burst sends more than one
+// notice, if that notice shows less than the burst's last fragment, or if it
+// comes more than a second after it. The second burst is the control: a later
+// burst gets a notice of its own.
+func TestRecordUpdatesCoalesceAHeldAnswersFragments(t *testing.T) {
+	for _, speech := range []struct {
+		name string
+		id   uint64
+		text string // the said row before the bursts
+	}{
+		{"the exchange's own speech", 11, "It ships Friday"},
+		{"a speech held from its first fragment", 12, ""},
+	} {
+		for _, lc := range lifecycles {
+			t.Run(speech.name+", "+lc.name, func(t *testing.T) {
+				r, updates := recordEventRig(t, lc.keeps)
+				c := r.wake("when does it ship?")
+				c.setPending(1)
+				c.send(TalkEvent{Kind: Said, Speech: 11, Text: "It ships Friday"})
+				c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
+				r.quiet()
+				drainRecord(t, r)
+				for len(updates) > 0 {
+					<-updates
+				}
+				want := speech.text
+				for burst := range 2 {
+					for i := range 30 {
+						fragment := fmt.Sprintf(" %d.%d", burst, i)
+						c.send(TalkEvent{Kind: Said, Speech: speech.id, Text: fragment})
+						want += fragment
+						r.clock.Advance(40 * time.Millisecond)
+					}
+					r.clock.Advance(time.Second)
+					drainRecord(t, r)
+					if n := len(updates); n != 1 {
+						t.Fatalf("burst %d of 30 fragments sent %d record notices, want 1", burst, n)
+					}
+					var said []string
+					for _, row := range <-updates {
+						if row.Kind == "said" && row.Exchange == 1 {
+							said = append(said, row.Text)
+						}
+					}
+					if !slices.Contains(said, strings.TrimSpace(want)) {
+						t.Fatalf("burst %d's notice shows said rows %q, want one to read %q", burst, said, strings.TrimSpace(want))
+					}
+				}
+			})
+		}
 	}
 }
 

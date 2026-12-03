@@ -274,7 +274,11 @@ describe('App', () => {
       '/api/sessions/s1/joined-agents': [],
       [url]: [exchange],
     }
-    stubUnit(rules, {}, unit)
+    const fetchMock = stubUnit(rules, {}, unit)
+    // A reload calls fetch before its first await, so a wrong one shows here
+    // at once, before any render could.
+    const recordReads = () =>
+      fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/voice-record')).length
     render(App)
     await fireEvent.click(await screen.findByText('Standup'))
     const record = await screen.findByRole('region', { name: 'Voice record' })
@@ -295,10 +299,13 @@ describe('App', () => {
         timestamp: '2026-12-03T09:01:10Z',
         session_id: sessionID,
       })
+    const readsBefore = recordReads()
     update('other')
+    expect(recordReads()).toBe(readsBefore)
     await tick()
     expect(within(record).queryByText('Room')).toBeNull()
     update('s1')
+    expect(recordReads()).toBe(readsBefore + 1)
     expect(await within(record).findByText('Wispr, when does it ship?')).toBeTruthy()
     expect(within(record).getByText('It ships Friday.')).toBeTruthy()
     expect(within(record).getByText('running')).toBeTruthy()

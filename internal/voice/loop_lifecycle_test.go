@@ -578,6 +578,8 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 			// A held-from-first-frame owner has no SpeechEnded callback.
 			c.send(TalkEvent{Kind: Said, Speech: 12, Text: "Late "})
 			c.send(TalkEvent{Kind: Said, Speech: 12, Text: "answer."})
+			// Late words are written once they settle, with no other wake or close.
+			r.clock.Advance(loopSaidSettle)
 			drainRecord(t, r)
 			rows = r.rec.rows("said")
 			if len(rows) != 2 || rows[0].ID != id || rows[0].Text != "It ships Friday." || rows[1].Text != "Late answer." {
@@ -605,6 +607,47 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 				t.Fatalf("closing wrote an owner twice: %+v", rows)
 			}
 		})
+	}
+}
+
+// Late words wait loopSaidSettle for their next fragment. Fails if a stop or a
+// shutdown inside that wait loses them, or if a session deleted inside it
+// still has them written.
+func TestLateSaidStillSettlingIsWrittenOrDropped(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(*testing.T, *loopRig)
+		want []string
+	}{
+		{"stopped", func(t *testing.T, r *loopRig) { r.l.Stop("button"); drainRecord(t, r) }, []string{"It ships Friday.", "Late answer."}},
+		{"shut down", func(_ *testing.T, r *loopRig) { r.l.Close() }, []string{"It ships Friday.", "Late answer."}},
+		{"session deleted", func(t *testing.T, r *loopRig) {
+			r.l.SessionsDeleted([]string{"sess-1"})
+			r.clock.Advance(loopSaidSettle)
+			drainRecord(t, r)
+		}, []string{"It ships Friday"}},
+	} {
+		for _, lc := range lifecycles {
+			t.Run(tc.name+", "+lc.name, func(t *testing.T) {
+				r := newLoopRig(t, lc.keeps, nil)
+				c := r.wake("when does it ship?")
+				c.setPending(1)
+				c.send(TalkEvent{Kind: Said, Speech: 11, Text: "It ships Friday"})
+				c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
+				r.quiet()
+				drainRecord(t, r)
+				c.send(TalkEvent{Kind: Said, Speech: 11, Text: "."})
+				c.send(TalkEvent{Kind: Said, Speech: 12, Text: "Late answer."})
+				tc.end(t, r)
+				var got []string
+				for _, row := range r.rec.rows("said") {
+					got = append(got, row.Text)
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Fatalf("said rows %q, want %q", got, tc.want)
+				}
+			})
+		}
 	}
 }
 
