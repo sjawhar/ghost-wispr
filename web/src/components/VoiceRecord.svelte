@@ -76,7 +76,7 @@
                 </p>
               {/if}
               {#if write.text}<p class="voice-act-text">{write.text}</p>{/if}
-              <p class="voice-left">{write.left_the_unit}</p>
+              {#if write.left_the_unit}<p class="voice-left">{write.left_the_unit}</p>{/if}
             </div>
           {/each}
           {#each exchange.messages as message (message.id)}
@@ -88,7 +88,7 @@
                 <span class={`voice-status ${message.status}`}>{message.status}</span>
               </p>
               {#if message.text}<p class="voice-act-text">{message.text}</p>{/if}
-              <p class="voice-left">{message.left_the_unit}</p>
+              {#if message.left_the_unit}<p class="voice-left">{message.left_the_unit}</p>{/if}
               {#each message.replies as answer (answer.id)}
                 {@render reply(answer)}
               {/each}

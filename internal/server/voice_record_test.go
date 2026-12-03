@@ -261,6 +261,61 @@ func voiceRecordStubStore(items map[string][]storage.VoiceItem) *apiStoreStub {
 	return store
 }
 
+// TestOnlyAWriteOrMessageThatLeftTheUnitSaysSo fails if the page says that
+// no delete on the Pi reaches a write or a message that never left the unit
+// (held in its window, cancelled, refused, unreachable, or an error, or one
+// with no link or Envoy event id to show it reached Dispatch or Envoy), or
+// does not say it of one that left. Each row is named by its act.
+func TestOnlyAWriteOrMessageThatLeftTheUnitSaysSo(t *testing.T) {
+	var rowID int64
+	act := func(kind, id, status, link, eventID string) storage.VoiceItem {
+		rowID++
+		return storage.VoiceItem{ID: rowID, SessionID: "s1", Exchange: 1, At: recordStart.Add(time.Duration(rowID) * time.Second), Kind: kind, Act: id, Name: "file_issue", Status: status, Link: link, EventID: eventID, Text: "words of " + id}
+	}
+	left := map[string]bool{
+		"a1": true, "a2": false, "a3": false, "a4": false, "a5": false, "a6": false,
+		"a7": true, "a8": false, "a9": false, "b1": false, "b2": false,
+	}
+	store := voiceRecordStubStore(map[string][]storage.VoiceItem{"s1": {
+		act("write", "a1", "ok", "dispatch://INFRA-9", ""),
+		act("write", "a2", "held", "", ""),
+		act("write", "a3", "cancelled", "", ""),
+		act("write", "a4", "error", "", ""),
+		act("write", "a5", "refused", "", ""),
+		act("write", "a6", "ok", "", ""),
+		act("message", "a7", "ok", "", "evt-7"),
+		act("message", "a8", "refused", "", ""),
+		act("message", "a9", "unreachable", "", ""),
+		act("message", "b1", "error", "", ""),
+		act("message", "b2", "cancelled", "", "evt-b2"),
+	}})
+
+	page := voiceRecordPage(t, getVoiceRecord(t, store, "s1"))
+	if len(page) != 1 {
+		t.Fatalf("page = %v, want one exchange", page)
+	}
+	exchange, _ := page[0].(map[string]any)
+	seen := map[string]bool{}
+	for _, kind := range []string{"writes", "messages"} {
+		rows, _ := exchange[kind].([]any)
+		for _, row := range rows {
+			fields, _ := row.(map[string]any)
+			id, _ := fields["act"].(string)
+			seen[id] = true
+			note, says := fields["left_the_unit"].(string)
+			switch {
+			case left[id] && !strings.Contains(note, "no delete on the Pi reaches it"):
+				t.Errorf("%s act %s (status %v) left the unit, but left_the_unit = %q", kind, id, fields["status"], note)
+			case !left[id] && says:
+				t.Errorf("%s act %s (status %v) never left the unit, but says %q", kind, id, fields["status"], note)
+			}
+		}
+	}
+	if len(seen) != len(left) {
+		t.Fatalf("control: the check read acts %v, want all %d of the record", seen, len(left))
+	}
+}
+
 // TestTheVoiceRecordOfAMergedSessionIncludesItsSources fails if a merged
 // session's page leaves out the exchanges of the sessions merged into it,
 // whose page it now is, or lists them out of the order they happened.
@@ -339,6 +394,13 @@ func TestOpenAPISpecDocumentsTheVoiceRecord(t *testing.T) {
 			if _, found := properties[field]; !found {
 				t.Errorf("%s properties = %v, want %s", list, properties, field)
 			}
+		}
+	}
+	// left_the_unit is there only for a write or a message that left.
+	for _, list := range []string{"writes", "messages"} {
+		required, _ := dig(t, exchange, list, "items", "required").([]string)
+		if len(required) == 0 || slices.Contains(required, "left_the_unit") {
+			t.Errorf("%s required = %v, want the fields every row has, without left_the_unit", list, required)
 		}
 	}
 }

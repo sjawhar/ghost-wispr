@@ -105,6 +105,34 @@ describe('VoiceRecord', () => {
     ).toBeNull()
   })
 
+  // A write or a message the unit gives no left_the_unit (held, cancelled,
+  // refused, an error) shows no sentence that it left; the one that left
+  // still does.
+  it('says only of an act that left the unit that no delete reaches it', () => {
+    const exchange = exchangeOfEachKind()
+    exchange.writes.push({
+      ...exchange.writes[0],
+      id: 7,
+      act: 'a3',
+      status: 'cancelled',
+      link: '',
+      left_the_unit: undefined,
+    })
+    exchange.messages[0] = { ...exchange.messages[0], status: 'refused', left_the_unit: undefined }
+    show('s1', [exchange])
+    render(VoiceRecord, { sessionId: 's1' })
+
+    const [left, cancelled] = screen.getAllByTestId('voice-write')
+    expect(left.textContent).toContain(writeLeft)
+    expect(cancelled.textContent).toContain('cancelled')
+    expect(cancelled.textContent).not.toContain('no delete on the Pi')
+    const refused = screen.getByTestId('voice-message')
+    expect(refused.textContent).toContain('refused')
+    expect(refused.textContent).not.toContain('no delete on the Pi')
+    expect(refused.querySelector('.voice-left')).toBeNull()
+    expect(cancelled.querySelector('.voice-left')).toBeNull()
+  })
+
   // A link that is not http or https, such as a dispatch:// address, is
   // shown as text and never made a link.
   it('shows a dispatch:// link as text', () => {

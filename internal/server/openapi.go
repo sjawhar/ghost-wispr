@@ -178,8 +178,8 @@ var apiSecurity = []map[string][]string{{"bearerAuth": {}}, {"basicAuth": {}}}
 
 // voiceRowFields is the schema of one row of an exchange on GET
 // /api/sessions/{id}/voice-record: its id in the record, when it came, and
-// the fields more names, all of them always present.
-func voiceRowFields(more map[string]any) map[string]any {
+// the fields more names, each always present but those optional names.
+func voiceRowFields(more map[string]any, optional ...string) map[string]any {
 	fields := map[string]any{
 		"id": map[string]any{"type": "integer", "description": "The row's id in the record"},
 		"at": map[string]any{"type": "string", "format": "date-time"},
@@ -189,7 +189,9 @@ func voiceRowFields(more map[string]any) map[string]any {
 	}
 	required := make([]string, 0, len(fields))
 	for name := range fields {
-		required = append(required, name)
+		if !slices.Contains(optional, name) {
+			required = append(required, name)
+		}
 	}
 	slices.Sort(required)
 	return map[string]any{"type": "object", "required": required, "properties": fields}
@@ -223,24 +225,24 @@ var voiceExchangeSchema = map[string]any{
 			"name":   map[string]any{"type": "string", "description": "The function, such as dispatch_read"},
 			"status": map[string]any{"type": "string", "description": "Where the call stands, such as ok, error, refused or cancelled"},
 		})},
-		"writes": map[string]any{"type": "array", "description": "Each write the voice made outside the unit", "items": voiceRowFields(map[string]any{
+		"writes": map[string]any{"type": "array", "description": "Each write the voice made, or tried to make, outside the unit", "items": voiceRowFields(map[string]any{
 			"act":           map[string]any{"type": "string", "description": "The write's act id in its session (a1, a2, ...)"},
 			"name":          map[string]any{"type": "string", "description": "The function that wrote, such as file_issue"},
 			"status":        map[string]any{"type": "string"},
 			"target":        map[string]any{"type": "string", "description": "Where it was written, such as an issue key"},
 			"link":          map[string]any{"type": "string", "description": "What was written, as a dispatch:// or https address; empty until it is known"},
 			"text":          map[string]any{"type": "string"},
-			"left_the_unit": map[string]any{"type": "string", "description": "The sentence the page shows beside it: no delete on the Pi reaches it"},
-		})},
-		"messages": map[string]any{"type": "array", "description": "Each message the voice sent an agent", "items": voiceRowFields(map[string]any{
+			"left_the_unit": map[string]any{"type": "string", "description": "The sentence the page shows beside a write that left the unit: no delete on the Pi reaches it. Absent when it did not leave: no link, or status held, cancelled, refused, unreachable or error"},
+		}, "left_the_unit")},
+		"messages": map[string]any{"type": "array", "description": "Each message the voice sent, or tried to send, an agent", "items": voiceRowFields(map[string]any{
 			"act":           map[string]any{"type": "string", "description": "The message's act id in its session (a1, a2, ...)"},
 			"name":          map[string]any{"type": "string", "description": "The function that sent it, such as ask_agent"},
 			"status":        map[string]any{"type": "string"},
 			"target":        map[string]any{"type": "string", "description": "The agent it went to, as its Envoy address"},
 			"text":          map[string]any{"type": "string"},
-			"left_the_unit": map[string]any{"type": "string", "description": "The sentence the page shows beside it: no delete on the Pi reaches it"},
+			"left_the_unit": map[string]any{"type": "string", "description": "The sentence the page shows beside a message that left the unit: no delete on the Pi reaches it. Absent when it did not leave: no Envoy event id, or status held, cancelled, refused, unreachable or error"},
 			"replies":       map[string]any{"type": "array", "description": "The agents' replies to it, as they came", "items": voiceReplySchema},
-		})},
+		}, "left_the_unit")},
 		"replies": map[string]any{"type": "array", "description": "Replies that came in this exchange and answer no message of the page", "items": voiceReplySchema},
 	},
 }
@@ -959,7 +961,7 @@ func OpenAPISpec() map[string]any {
 			"/api/sessions/{id}/voice-record": map[string]any{
 				"get": map[string]any{
 					"summary":     "List the meeting voice's record",
-					"description": "The meeting voice's record of this session and of the sessions merged into it, one entry for each exchange, as they happened: what the room said and what the voice said, each function call with its status, each write with its link and each message to an agent with the agents' replies to it. A reply that answers no message of the page stands in the exchange it came in. No row holds a function's arguments. Deleting the session erases its record from the unit, and deleting a segment erases what the room and the voice said in it; a write or a message left the unit, and no delete on the Pi reaches it, as left_the_unit says beside each.",
+					"description": "The meeting voice's record of this session and of the sessions merged into it, one entry for each exchange, as they happened: what the room said and what the voice said, each function call with its status, each write with its link and each message to an agent with the agents' replies to it. A reply that answers no message of the page stands in the exchange it came in. No row holds a function's arguments. Deleting the session erases its record from the unit, and deleting a segment erases what the room and the voice said in it; a write or a message that left the unit stays where it went, and no delete on the Pi reaches it, as left_the_unit says beside each one that left.",
 					"tags":        []string{"sessions"},
 					"security":    apiSecurity,
 					"parameters": []map[string]any{

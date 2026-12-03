@@ -304,8 +304,9 @@ export interface VoiceReply {
   held: boolean
 }
 
-// A write the voice made outside the unit. left_the_unit is the unit's
-// sentence saying that no delete on the Pi reaches it.
+// A write the voice made, or tried to make, outside the unit. left_the_unit
+// is the unit's sentence saying that no delete on the Pi reaches it, present
+// only when the write left the unit (not held, cancelled, refused or failed).
 export interface VoiceWrite {
   id: number
   at: string
@@ -315,10 +316,11 @@ export interface VoiceWrite {
   target: string
   link: string
   text: string
-  left_the_unit: string
+  left_the_unit?: string
 }
 
-// A message the voice sent an agent, with the replies to it.
+// A message the voice sent, or tried to send, an agent, with the replies to
+// it; left_the_unit as a write's.
 export interface VoiceMessage {
   id: number
   at: string
@@ -327,7 +329,7 @@ export interface VoiceMessage {
   status: string
   target: string
   text: string
-  left_the_unit: string
+  left_the_unit?: string
   replies: VoiceReply[]
 }
 

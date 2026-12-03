@@ -21,6 +21,22 @@ const (
 	messageLeftTheUnit = "This message left the unit: no delete on the Pi reaches it."
 )
 
+// notLeftStatuses are the statuses of a write or a message that never
+// reached Dispatch or Envoy: held in its window, cancelled, refused,
+// unreachable, or failed.
+var notLeftStatuses = []string{"held", "cancelled", "refused", "unreachable", "error"}
+
+// leftTheUnit is sentence when item, a write or a message, left the unit,
+// and "" when it did not. It left only when the record holds what shows it
+// was made outside the unit (proof: a write's link, a message's Envoy event
+// id) and its status is none of notLeftStatuses.
+func leftTheUnit(item storage.VoiceItem, proof, sentence string) string {
+	if proof == "" || slices.Contains(notLeftStatuses, item.Status) {
+		return ""
+	}
+	return sentence
+}
+
 // voiceExchangeView is one exchange of the meeting voice as the session's
 // page shows it: what the room said and what the voice said, each call with
 // its status, each write with its link, each message with the replies to it,
@@ -60,7 +76,7 @@ type voiceWriteView struct {
 	Target      string    `json:"target"`
 	Link        string    `json:"link"`
 	Text        string    `json:"text"`
-	LeftTheUnit string    `json:"left_the_unit"`
+	LeftTheUnit string    `json:"left_the_unit,omitempty"`
 }
 
 type voiceMessageView struct {
@@ -71,7 +87,7 @@ type voiceMessageView struct {
 	Status      string           `json:"status"`
 	Target      string           `json:"target"`
 	Text        string           `json:"text"`
-	LeftTheUnit string           `json:"left_the_unit"`
+	LeftTheUnit string           `json:"left_the_unit,omitempty"`
 	Replies     []voiceReplyView `json:"replies"`
 }
 
@@ -174,14 +190,14 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 			exchange := of(item)
 			exchange.Writes = append(exchange.Writes, voiceWriteView{
 				ID: item.ID, At: item.At, Act: item.Act, Name: item.Name, Status: item.Status,
-				Target: item.Target, Link: item.Link, Text: item.Text, LeftTheUnit: writeLeftTheUnit,
+				Target: item.Target, Link: item.Link, Text: item.Text, LeftTheUnit: leftTheUnit(item, item.Link, writeLeftTheUnit),
 			})
 		case "message":
 			exchange := of(item)
 			messages[item.ID] = place{exchange, len(exchange.Messages)}
 			exchange.Messages = append(exchange.Messages, voiceMessageView{
 				ID: item.ID, At: item.At, Act: item.Act, Name: item.Name, Status: item.Status,
-				Target: item.Target, Text: item.Text, LeftTheUnit: messageLeftTheUnit, Replies: []voiceReplyView{},
+				Target: item.Target, Text: item.Text, LeftTheUnit: leftTheUnit(item, item.EventID, messageLeftTheUnit), Replies: []voiceReplyView{},
 			})
 		}
 	}
