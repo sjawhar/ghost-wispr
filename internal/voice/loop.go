@@ -260,6 +260,7 @@ type loopCall struct {
 	row       *loopRow
 	cancel    context.CancelFunc
 	settled   bool // delivered, withdrawn, refused or dropped: nothing more
+	queued    bool // accepted by the operation queue, still withdrawable
 	cancelled bool
 	result    tools.Result
 }
@@ -932,7 +933,7 @@ wait:
 		return
 	}
 	tk.conv = conv
-	conv.HoldAudio(tk.held)
+	conv.HoldAudio(tk.held || tk.closing)
 	if tk.closing {
 		// Closed while it opened, and opened all the same: it said nothing to
 		// keep. Its events are still read, so a call it sends late is refused
@@ -985,7 +986,7 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 		case Call:
 			l.lateCallLocked(tk, e)
 		case Cancelled:
-			l.toolsCancelLocked(e.CallID)
+			l.cancelledLocked(tk, e.CallID)
 		}
 		return
 	}
@@ -1371,15 +1372,15 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 		tk.muted = true
 		tk.ops.push(func() { _ = tk.conv.Mute(true) })
 	}
-	kept := tk.keptBack
-	tk.keptBack = nil
-	for _, c := range kept {
-		l.answerLocked(c)
-	}
 	if why := tk.closeAtEnd; why != "" {
 		tk.refusal = why
 		l.closeTalkLocked(tk, closeHow{reason: "its meeting's words were deleted", refusal: why})
 		return
+	}
+	kept := tk.keptBack
+	tk.keptBack = nil
+	for _, c := range kept {
+		l.answerLocked(c)
 	}
 	l.armTalkLocked(tk)
 	l.checkSoonLocked(tk)
@@ -1445,14 +1446,14 @@ type closeHow struct {
 	// keep lets its turns join the saved conversation, while its recorder
 	// session goes on and it holds no deleted words.
 	keep bool
-	// pending is what the row of a call still pending reads.
+	// pending is the row status of calls stopped without a deletion refusal;
+	// a normal drain preserves accepted answers and their result statuses.
 	pending string
-	// refusal, for a delete, is what each pending call is answered with
-	// before it closes; its row reads refused (none is written for an
-	// exchange of a deleted session).
+	// refusal replaces every undelivered function result, including queued
+	// answers, with this deletion refusal before closing.
 	refusal string
-	// now closes it at once, dropping what waits to be sent to it; else it
-	// closes after that.
+	// now drops the operation queue and cancels answers in flight. Otherwise
+	// accepted answers drain before Close, unless refusal replaces them.
 	now bool
 }
 
@@ -1473,6 +1474,10 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	}
 	var refusals []string
 	for id, c := range tk.calls {
+		if c.queued && !how.now && how.refusal == "" {
+			continue
+		}
+		delete(tk.calls, id)
 		c.settled = true
 		if c.cancel != nil {
 			c.cancel()
@@ -1488,7 +1493,6 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 			l.setRowLocked(c, status)
 		}
 	}
-	clear(tk.calls)
 	tk.keptBack = nil
 	for _, ex := range tk.exchanges {
 		l.flushSaidLocked(ex)
@@ -1557,6 +1561,14 @@ func (l *Loop) closeNowLocked(tk *talk, discard bool) {
 	}
 	if tk.refuseCancel != nil {
 		tk.refuseCancel()
+	}
+	for id, c := range tk.calls {
+		c.settled = true
+		if c.cancel != nil {
+			c.cancel()
+		}
+		l.setRowLocked(c, string(tools.StatusRefused))
+		delete(tk.calls, id)
 	}
 	tk.ops.drop()
 	if tk.finish != nil {
@@ -1690,6 +1702,7 @@ func (l *Loop) resultLocked(c *loopCall, r tools.Result) {
 // answerLocked queues c's result, keeping it cancellable through delivery.
 func (l *Loop) answerLocked(c *loopCall) {
 	tk := c.talk
+	c.queued = true
 	tk.ops.push(func() {
 		l.mu.Lock()
 		if c.settled {

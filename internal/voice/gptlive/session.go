@@ -207,6 +207,7 @@ type speech struct {
 	id                uint64
 	playback          *audio.Playback
 	transcriptBounded bool // guarded by session.mu
+	failed            bool // guarded by session.mu; WriteAll and Drain share the fault
 
 	mu         sync.Mutex
 	frames     [][]byte
@@ -860,34 +861,44 @@ func (s *session) play(active *speech) {
 }
 
 func (s *session) playbackFailed(active *speech, err error) {
-	if s.ctx.Err() != nil || errors.Is(err, audio.ErrCancelled) {
+	if s.ctx.Err() != nil {
 		return
 	}
+	cancelled := errors.Is(err, audio.ErrCancelled)
+	var texts []string
+	var at time.Time
 	s.mu.Lock()
-	if s.current != active {
+	if active.failed || cancelled && s.current != active {
 		s.mu.Unlock()
 		return
 	}
-	s.saveSpeechLocked(active)
-	active.stop()
-	s.current = nil
-	s.lastSpeech = nil
-	s.endSpeechLocked(active.id, true)
-	active.mu.Lock()
-	if active.started {
-		if s.endingSpeeches == nil {
-			s.endingSpeeches = make(map[uint64]bool)
-		}
-		s.endingSpeeches[active.id] = true
+	if !cancelled {
+		active.failed = true
 	}
-	texts, at := active.texts, active.savedAt
-	active.texts = nil
-	active.mu.Unlock()
+	if s.current == active {
+		s.saveSpeechLocked(active)
+		active.stop()
+		s.current = nil
+		s.lastSpeech = nil
+		s.endSpeechLocked(active.id, true)
+		active.mu.Lock()
+		if active.started {
+			if s.endingSpeeches == nil {
+				s.endingSpeeches = make(map[uint64]bool)
+			}
+			s.endingSpeeches[active.id] = true
+		}
+		texts, at = active.texts, active.savedAt
+		active.texts = nil
+		active.mu.Unlock()
+	}
 	s.mu.Unlock()
 	for _, text := range texts {
 		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, At: at})
 	}
-	s.backendError("audio_output_failed")
+	if !cancelled {
+		s.backendError("audio_output_failed")
+	}
 }
 
 func (speech *speech) enqueue(frame []byte) {
