@@ -222,10 +222,16 @@ type loopExchange struct {
 
 	// The quiet that ends it.
 	wordAfterWake bool
-	lastRoom      time.Time
-	voiceLast     time.Time
-	voiceSpoke    bool
-	timer         loopTimer
+	// The wake word that opened it: its capture time (zero untimed) and its
+	// start on the socket, which an interim and its final share; wakeWords
+	// says its result had words at all.
+	wakeSaid   time.Time
+	wakeStart  float64
+	wakeWords  bool
+	lastRoom   time.Time
+	voiceLast  time.Time
+	voiceSpoke bool
+	timer      loopTimer
 
 	firstAudio bool
 	erred      bool
@@ -407,7 +413,9 @@ func (l *Loop) deleteTalksLocked(sessionID, refusal string) {
 			l.closeNowLocked(tk, true)
 			continue
 		}
-		if tk.keeps && tk.inExchange {
+		// Only a kept session already open finishes its exchange: one still
+		// opening has said nothing, and its Open is cancelled now.
+		if tk.keeps && tk.inExchange && tk.conv != nil {
 			tk.closeAtEnd = refusal
 			continue
 		}
@@ -622,15 +630,17 @@ func (l *Loop) OnTranscript(t *Transcript) {
 		switch ex := l.ex; {
 		case ex != nil:
 			l.bindLocked(ex)
+			// The exchange's own wake result (the final of the interim that
+			// opened it) is heard from its wake word on, and with nothing after
+			// the wake it is no word after the wake: the 4 s rule still holds.
+			// Any other result is the room's, words before a wake in it too.
+			ownWake := wake && ex.isOwnWake(t, m)
 			text := t.Text
-			if wake && len(ex.finals) == 0 {
-				text = fromWake(t, m) // the wake's own result, final now
+			if ownWake && len(ex.finals) == 0 {
+				text = fromWake(t, m)
 			}
 			ex.hear(t, text)
-			// A result that holds the wake phrase and nothing after it, as the
-			// final of the interim that opened the exchange does, is no word
-			// after the wake: the 4 s rule still holds.
-			if !wake || strings.TrimSpace(m.Rest) != "" {
+			if !ownWake || strings.TrimSpace(m.Rest) != "" {
 				ex.wordAfterWake = true
 			}
 			ex.lastRoom = now
@@ -670,6 +680,20 @@ func (l *Loop) wakeOf(t *Transcript) (transcript.Match, bool) {
 		return transcript.Match{}, false
 	}
 	return l.cfg.Detector.Find(t.Text)
+}
+
+// isOwnWake reports whether the wake m in t is the one that opened ex, as the
+// final of its interim is: its wake word was captured when ex's was, within
+// finalMoves, or, untimed, starts where ex's did on the socket. A result with
+// no words cannot be placed, and is not.
+func (ex *loopExchange) isOwnWake(t *Transcript, m transcript.Match) bool {
+	if len(t.Words) == 0 || !ex.wakeWords {
+		return false
+	}
+	if said := wakeSaidAt(t, m); !said.IsZero() && !ex.wakeSaid.IsZero() {
+		return said.Sub(ex.wakeSaid).Abs() <= finalMovesDuration
+	}
+	return sameStart(ex.wakeStart, wakeStart(t, m))
 }
 
 // fromWake is t's text from the wake phrase m on.
@@ -725,7 +749,8 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 		defer l.unlock()
 		l.exTimingLocked(ex, "wake_chime_queued", at)
 	})
-	ex.heardFrom = wakeSaidAt(t, m)
+	ex.wakeSaid, ex.wakeStart, ex.wakeWords = wakeSaidAt(t, m), wakeStart(t, m), len(t.Words) > 0
+	ex.heardFrom = ex.wakeSaid
 	if ex.heardFrom.IsZero() {
 		ex.heardFrom = t.From
 	}

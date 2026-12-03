@@ -2,6 +2,7 @@ package voice
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -180,21 +181,47 @@ func TestExchangeEndsWithNoWordAfterWake(t *testing.T) {
 		})
 		t.Run(lc.name+", the wake's interim, then its bare final", func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
-			r.hear("Wispr,", false)
+			interim := r.result("Wispr,", false)
+			r.l.OnTranscript(interim)
 			c := r.waitOpen()
 			r.clock.Advance(time.Second)
-			r.hear("Wispr.", true) // the same call, final: still no word after the wake
+			// The same call, final: its words keep the interim's capture times,
+			// as Deepgram's do. Still no word after the wake.
+			final := r.result("Wispr.", true)
+			for i := range final.Words {
+				final.Words[i].At = interim.Words[i].At
+			}
+			final.From = interim.From
+			r.l.OnTranscript(final)
 			r.clock.Advance(loopNoWordWait - time.Second + 100*time.Millisecond)
 			eventually(t, "the exchange to end 4 s after the wake with no word", func() bool { return !r.exchangeOpen() })
 			eventually(t, "Mute(true)", c.muted)
+		})
+		t.Run(lc.name+", words before a later bare wake", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.hear("Wispr,", false)
+			c := r.waitOpen()
+			r.clock.Advance(time.Second)
+			r.hear("So we should check the budget. Wispr.", true) // said after the wake: words
+			r.clock.Advance(loopNoWordWait - time.Second + 100*time.Millisecond)
+			c.barrier(t)
+			if c.muted() || !r.exchangeOpen() {
+				t.Fatal("the exchange ended 4 s after the wake though the room spoke after it")
+			}
+			r.clock.Advance(7 * time.Second) // 10.1 s after those words
+			eventually(t, "the exchange to end 10 s after the room's last words", func() bool { return !r.exchangeOpen() })
+			eventually(t, "the exchange's heard text to hold the words", func() bool {
+				rows := r.rec.rows("heard")
+				return len(rows) == 1 && strings.Contains(rows[0].Text, "check the budget")
+			})
 		})
 	}
 }
 
 // TestAnEventDuringOpenOpensNoSession fails if a consent event, or a delete
-// of the meeting a session an exchange opens for, that comes while the
-// voice's session is opening leaves the open running for more than 500 ms,
-// or a session opens after it.
+// of the meeting a session opens for (kept or not: one still opening has no
+// exchange to finish), that comes while the voice's session is opening leaves
+// the open running for more than 500 ms, or a session opens after it.
 func TestAnEventDuringOpenOpensNoSession(t *testing.T) {
 	type row struct {
 		name  string
@@ -207,7 +234,9 @@ func TestAnEventDuringOpenOpensNoSession(t *testing.T) {
 			rows = append(rows, row{ev.name + ", " + lc.name, lc.keeps, ev.do})
 		}
 	}
-	rows = append(rows, row{"segment delete, a session an exchange", false, func(r *loopRig) { r.l.SegmentsDeleted("sess-1") }})
+	for _, lc := range lifecycles {
+		rows = append(rows, row{"segment delete, " + lc.name, lc.keeps, func(r *loopRig) { r.l.SegmentsDeleted("sess-1") }})
+	}
 	for _, tc := range rows {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newLoopRig(t, tc.keeps, nil)

@@ -380,6 +380,7 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 	t.Run("a segment delete before the call", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		c := r.wake("what is happening?")
+		c.barrier(t) // the loop reads its events: the kept session is open, not still opening
 		r.l.SegmentsDeleted("sess-1")
 		c.call(t, "c1", r.clock.Now())
 		if call := r.tools.waitRun(t); call.Heard != "" {
