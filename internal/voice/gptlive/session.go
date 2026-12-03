@@ -164,7 +164,7 @@ type session struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	writeMu   sync.Mutex
+	writer    chan struct{}
 	closeOnce sync.Once
 	started   chan struct{}
 	startErr  chan error
@@ -209,17 +209,18 @@ type speech struct {
 	transcriptBounded bool // guarded by session.mu
 	failed            bool // guarded by session.mu; WriteAll and Drain share the fault
 
-	mu         sync.Mutex
-	frames     [][]byte
-	texts      []string
-	savedText  strings.Builder
-	savedAt    time.Time
-	started    bool
-	savedIndex int
-	stopped    bool
-	wake       chan struct{}
-	done       chan struct{}
-	once       sync.Once
+	mu          sync.Mutex
+	frames      [][]byte
+	queuedBytes int
+	texts       []string
+	savedText   strings.Builder
+	savedAt     time.Time
+	started     bool
+	savedIndex  int
+	stopped     bool
+	wake        chan struct{}
+	done        chan struct{}
+	once        sync.Once
 }
 
 type delegationState struct {
@@ -259,6 +260,7 @@ func newSession(parent context.Context, start *voice.Start, conn *websocket.Conn
 		conn:        conn,
 		ctx:         ctx,
 		cancel:      cancel,
+		writer:      make(chan struct{}, 1),
 		started:     make(chan struct{}),
 		startErr:    make(chan error, 1),
 		closedAck:   make(chan struct{}),
@@ -832,7 +834,15 @@ func (s *session) outputAudio(delta string) {
 		}
 	}
 	s.observeSpeechLocked(active.id, false)
-	active.enqueue(pcm)
+	if !active.enqueue(pcm) {
+		// Drop subsequent deltas immediately while teardown cancels Output.
+		// The socket reader must never wait on a blocked speaker.
+		s.holdAudio = true
+		active.stop()
+		s.mu.Unlock()
+		go s.finish(errors.New("gptlive: model audio backlog exceeded 120 seconds"))
+		return
+	}
 	s.mu.Unlock()
 }
 
@@ -901,14 +911,18 @@ func (s *session) playbackFailed(active *speech, err error) {
 	}
 }
 
-func (speech *speech) enqueue(frame []byte) {
+const maxAudioBacklog = 120 * SampleRate * 2
+
+func (speech *speech) enqueue(frame []byte) bool {
 	speech.mu.Lock()
 	defer speech.mu.Unlock()
-	if speech.stopped {
-		return
+	if speech.stopped || len(frame) > maxAudioBacklog-speech.queuedBytes {
+		return false
 	}
 	speech.frames = append(speech.frames, frame)
+	speech.queuedBytes += len(frame)
 	signal(speech.wake)
+	return true
 }
 
 func (speech *speech) next(ctx context.Context) ([]byte, bool) {
@@ -917,6 +931,7 @@ func (speech *speech) next(ctx context.Context) ([]byte, bool) {
 		if len(speech.frames) != 0 {
 			frame := speech.frames[0]
 			speech.frames = speech.frames[1:]
+			speech.queuedBytes -= len(frame)
 			speech.mu.Unlock()
 			return frame, true
 		}
@@ -940,6 +955,7 @@ func (speech *speech) stop() {
 		speech.mu.Lock()
 		speech.stopped = true
 		speech.frames = nil
+		speech.queuedBytes = 0
 		speech.mu.Unlock()
 		close(speech.done)
 	})
@@ -1042,15 +1058,57 @@ func conservativeChunks(text string, limit int) []string {
 	return chunks
 }
 
-func (s *session) sendContext(ctx context.Context, event any) error {
+func (s *session) sendContext(parent context.Context, event any) error {
+	if s.ctx.Err() != nil {
+		return ErrClosed
+	}
+	ctx, cancel := context.WithTimeout(parent, writeTimeout)
+	defer cancel()
 	select {
+	case s.writer <- struct{}{}:
 	case <-ctx.Done():
+		if s.ctx.Err() != nil {
+			return ErrClosed
+		}
 		return ctx.Err()
 	case <-s.ctx.Done():
 		return ErrClosed
-	default:
-		return s.send(event)
 	}
+	s.mu.Lock()
+	closed := s.closed || s.ctx.Err() != nil
+	s.mu.Unlock()
+	if closed {
+		<-s.writer
+		return ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		<-s.writer
+		return err
+	}
+	deadline, _ := ctx.Deadline()
+	_ = s.conn.SetWriteDeadline(deadline)
+	// Once writing begins, cancellation interrupts the transport. Gorilla
+	// cannot reuse a connection after an interrupted or failed write.
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = s.conn.Close()
+		close(interrupted)
+	})
+	err := s.conn.WriteJSON(event)
+	if !stop() {
+		<-interrupted
+	}
+	<-s.writer
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		s.finish(err)
+		if ctx.Err() != nil {
+			return errors.Join(ctx.Err(), err)
+		}
+	}
+	return err
 }
 
 //nolint:gocritic // voice.Conversation fixes Result as a value argument.
@@ -1279,31 +1337,23 @@ func encodePCM(samples []int16) string {
 	return base64.StdEncoding.EncodeToString(bytes)
 }
 
-func (s *session) send(event any) error { return s.sendFor(event, writeTimeout) }
-
-func (s *session) sendFor(event any, timeout time.Duration) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.sendLocked(event, timeout, false)
-}
+func (s *session) send(event any) error { return s.sendContext(s.ctx, event) }
 
 func (s *session) trySendCloseFor(timeout time.Duration) error {
-	if !s.writeMu.TryLock() {
+	select {
+	case s.writer <- struct{}{}:
+		defer func() { <-s.writer }()
+	default:
 		return errors.New("gptlive: socket writer is busy")
 	}
-	defer s.writeMu.Unlock()
-	return s.sendLocked(simpleEvent{Type: evSessionClose}, timeout, true)
-}
-
-func (s *session) sendLocked(event any, timeout time.Duration, closing bool) error {
 	s.mu.Lock()
 	closed := s.closed
 	s.mu.Unlock()
-	if closed || !closing && s.ctx.Err() != nil {
+	if closed {
 		return ErrClosed
 	}
 	_ = s.conn.SetWriteDeadline(time.Now().Add(timeout))
-	return s.conn.WriteJSON(event)
+	return s.conn.WriteJSON(simpleEvent{Type: evSessionClose})
 }
 
 func (s *session) emit(event *voice.TalkEvent) {

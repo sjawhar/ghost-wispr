@@ -680,15 +680,19 @@ and GPT-Live is told that the room has not heard it. The session closes after
 ends it; the next wake opens a new one from what the unit saved. Other speech
 (`POST /api/tts/speak`) waits while an exchange is open. The session's page lists what the room
 said to Wispr and what Wispr said, and each function call with its status.
+After a reconnect, the page clears its cached voice record before reading it again.
 An error during an exchange plays one error sound. Errors and session closes between exchanges
 do not sound in the room.
 If the speaker cannot open, the failed playback is dropped; later audio can open the speaker again.
-Function results waiting for delivery remain cancellable. A pause interrupts pending deletion
-refusals as well as normal answers.
+Function results waiting for delivery remain cancellable. An older exchange's result waits
+until any newer exchange ends. Socket writes respect each caller's deadline. A failed write or
+more than 120 seconds of buffered model audio closes the conversation and drops pending work.
+A pause interrupts pending deletion refusals as well as normal answers.
 
 The settings page turns the voice on or off and picks the voice and the text-to-speech provider, with no restart; the change
-applies from the next exchange. With the voice off, the unit reads no wake phrase and runs no
-Concierge, and plays only the start sound and the error sound of a failed red check.
+applies from the next exchange, which keeps the preceding two minutes of room context across an
+engine change. With the voice off, the unit reads no wake phrase and runs no Concierge, and plays
+only the start sound and the error sound of a failed red check.
 
 What the voice hears, and where the room's words go:
 

@@ -142,6 +142,8 @@ export function setConnected(connected: boolean): void {
       void loadVoiceTasks(sessionID)
     }
     for (const sessionID of voiceRecordReads.keys()) {
+      // Erasure events may have been missed while disconnected.
+      invalidateVoiceRecord(sessionID)
       void loadVoiceRecord(sessionID)
     }
   }

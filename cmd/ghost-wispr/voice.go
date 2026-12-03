@@ -379,7 +379,13 @@ func floorFree(v voiceControl) bool {
 func (s *engineSwitch) OnTranscript(t *voice.Transcript) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.roomLocked().OnTranscript(t)
+	side := s.roomLocked()
+	if side != s.loop {
+		if history, ok := s.loop.(interface{ RememberTranscript(*voice.Transcript) }); ok {
+			history.RememberTranscript(t)
+		}
+	}
+	side.OnTranscript(t)
 }
 
 func (s *engineSwitch) OnUtteranceEnd(closings int, gateOpen bool, lastWordEnd time.Time, at monoclock.Stamp) {

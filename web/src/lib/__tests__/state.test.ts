@@ -710,6 +710,29 @@ describe('voice record', () => {
     },
   )
 
+  it.each(connections)(
+    'forgets disconnected text before %s reloads a missing record',
+    async (_, connect) => {
+      // The app targets ES2022, which has no Promise.withResolvers.
+      let release: (response: Response) => void = () => {}
+      const reconnectRead = new Promise<Response>((resolve) => {
+        release = resolve
+      })
+      stubFetch([before], reconnectRead)
+      await loadVoiceRecord('s1')
+      setConnected(false)
+      connect()
+      expect(appState.voiceRecord.has('s1')).toBe(false)
+      release(Response.json({ error: 'session not found' }, { status: 404 }))
+      await vi.waitFor(() =>
+        expect(appState.voiceRecord.get('s1')).toEqual({
+          exchanges: [],
+          error: 'session not found',
+        }),
+      )
+    },
+  )
+
   // A segment deletion erases the words heard in it from the unit's record:
   // the tab drops the record it shows at once, a read started before the
   // deletion that answers after it shows nothing of it, and a re-read that

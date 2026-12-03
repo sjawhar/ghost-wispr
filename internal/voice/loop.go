@@ -626,6 +626,19 @@ func (l *Loop) playLocked(pcm []byte, first func(at monoclock.Stamp)) {
 
 // --- the transcript ---
 
+// RememberTranscript retains room context while another engine handles wakes.
+// It applies the same consent and own-speech filters without processing a turn.
+func (l *Loop) RememberTranscript(t *Transcript) {
+	if t.FromFinalize || !t.GateOpen || !t.IsFinal || strings.TrimSpace(t.Text) == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.unlock()
+	if !l.closed && t.Closings >= l.closings && !l.offLocked() && !l.ownLocked(t.Words, t.saidBy()) {
+		l.keepRecentLocked(t, l.now())
+	}
+}
+
 // OnTranscript reads one Deepgram result. A wake opens an exchange; any room
 // result while one is open is its heard text and keeps its input open. Every
 // final word reaches the function set, Wispr's own words included.
@@ -1430,7 +1443,7 @@ func (l *Loop) checkTalk(tk *talk) {
 	idle := pending == 0 && !tk.speaking && len(tk.calls) == 0
 	switch {
 	case !tk.keeps && since >= loopExchangeCap:
-		l.closeTalkLocked(tk, closeHow{reason: "it reached its cap", keep: true, pending: rowDropped})
+		l.closeTalkLocked(tk, closeHow{reason: "it reached its cap", keep: true, pending: rowDropped, now: true})
 	case !tk.keeps && idle:
 		l.closeTalkLocked(tk, closeHow{reason: "its work is done", keep: true, pending: rowDropped})
 	case tk.keeps && idle && since >= loopIdleClose:
@@ -1537,6 +1550,19 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 		l.talkGoneLocked(tk)
 	})
 	tk.finish = finish
+	if !tk.keeps && !how.now {
+		endedAt := l.now()
+		if ex := tk.current(); ex != nil && !ex.endedAt.IsZero() {
+			endedAt = ex.endedAt
+		}
+		tk.timer = l.after(max(endedAt.Add(loopExchangeCap).Sub(l.now()), 0), func() {
+			l.mu.Lock()
+			defer l.unlock()
+			if !tk.isGone {
+				l.closeNowLocked(tk, false, rowDropped)
+			}
+		})
+	}
 	drain := func() {
 		defer refuseCancel()
 		for _, id := range refusals {
@@ -1585,6 +1611,9 @@ func (l *Loop) closeNowLocked(tk *talk, discard bool, status string) {
 
 // talkGoneLocked forgets tk, closed.
 func (l *Loop) talkGoneLocked(tk *talk) {
+	if tk.timer != nil {
+		tk.timer.Stop()
+	}
 	l.talks = slices.DeleteFunc(l.talks, func(t *talk) bool { return t == tk })
 	if !tk.isGone {
 		tk.isGone = true
@@ -1713,6 +1742,12 @@ func (l *Loop) answerLocked(c *loopCall) {
 	tk.ops.push(func() {
 		l.mu.Lock()
 		if c.settled {
+			l.unlock()
+			return
+		}
+		if tk.keeps && c.ex.ended && l.ex != nil && l.ex != c.ex && l.ex.talk == tk {
+			c.queued = false
+			tk.keptBack = append(tk.keptBack, c)
 			l.unlock()
 			return
 		}

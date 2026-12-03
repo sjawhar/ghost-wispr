@@ -20,10 +20,6 @@ func TestCloseTriggersDrainAcceptedFunctionAnswers(t *testing.T) {
 			r.voice = newFakeTalkVoice(true)
 			r.hear("Wispr, and what is the budget?", true)
 		}},
-		{"cap reached", false, func(r *loopRig) {
-			r.quiet()
-			r.clock.Advance(loopExchangeCap + time.Second)
-		}},
 	} {
 		for _, started := range []bool{false, true} {
 			t.Run(tc.name+"/"+answerPhase(started), func(t *testing.T) {
