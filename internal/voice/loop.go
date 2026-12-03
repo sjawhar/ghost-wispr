@@ -167,7 +167,6 @@ type Loop struct {
 type talk struct {
 	conv      Conversation // nil while it opens
 	source    Voice        // the exact configuration that opened conv
-	engine    string
 	keeps     bool
 	openSeq   uint64 // SessionMark's count at its open
 	sessionID string // its recorder session, "" until one binds
@@ -842,7 +841,7 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 	}
 	openCtx, openCancel := context.WithCancel(l.ctx)
 	tk = &talk{
-		source: v, engine: v.Engine(), keeps: v.KeepsSession(), openSeq: ex.openSeq, sessionID: ex.sessionID,
+		source: v, keeps: v.KeepsSession(), openSeq: ex.openSeq, sessionID: ex.sessionID,
 		ops: newLoopQueue(), calls: map[string]*loopCall{}, toldHeld: map[uint64]bool{}, audible: map[uint64]bool{},
 		audio: make(chan audio.Frame, loopAudioQueue), gone: make(chan struct{}), stopped: make(chan struct{}),
 		openCtx: openCtx, openCancel: openCancel,
