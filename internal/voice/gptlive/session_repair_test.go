@@ -113,6 +113,9 @@ func TestHeldTailDeltasCannotReleaseTheNextDelegation(t *testing.T) {
 			if second.Speech == 0 || second.Speech == previous {
 				t.Fatalf("held answer after the audio gap kept owner %d; want an owner other than %d", second.Speech, previous)
 			}
+			if playing && second.Speech != first.Speech {
+				t.Fatalf("fresh text-only held owner changed from %d to %d at its first audio", first.Speech, second.Speech)
+			}
 			serverBarrier(t, conversation, conn)
 			if got := conversation.Pending(); got != 0 {
 				t.Fatalf("Pending after delegation-2's new held speech = %d, want 0", got)
