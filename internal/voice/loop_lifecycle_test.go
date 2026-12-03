@@ -292,6 +292,26 @@ func deleteRows(t *testing.T, del func(r *loopRig)) {
 // text or a session that holds them.
 func TestASegmentDeleteDropsTheSavedConversation(t *testing.T) {
 	deleteRows(t, func(r *loopRig) { r.l.SegmentsDeleted("sess-1") })
+	// A call still pending when a delete closes its session is refused,
+	// and its row says so.
+	for _, lc := range lifecycles {
+		t.Run(lc.name+", a pending call's row reads refused", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.tools.hold = true
+			c := r.wake("what is happening?")
+			c.call(t, "c1", r.clock.Now())
+			r.tools.waitRun(t)
+			c.setPending(1)
+			c.say(t, "Let me check.")
+			r.l.SegmentsDeleted("sess-1")
+			r.quiet() // a kept session closes at its exchange's end
+			eventually(t, "the session to close", c.isClosed)
+			eventually(t, "the pending call's row to read refused", func() bool {
+				rows := r.rec.rows("call")
+				return len(rows) == 1 && rows[0].Status == string(tools.StatusRefused)
+			})
+		})
+	}
 }
 
 // TestASessionDeleteDropsWhatTheLoopHoldsOfIt fails if a session delete leaves

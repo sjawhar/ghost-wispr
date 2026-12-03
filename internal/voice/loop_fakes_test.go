@@ -101,8 +101,19 @@ type fakeTalkVoice struct {
 	openErr  error
 	lingers  bool          // conversations' events outlive Close until endEvents
 	readGate chan struct{} // conversations read Start.Audio only once it closes; nil reads at once
-	talks    []*fakeTalk
-	opened   chan *fakeTalk
+	// openGate, while set, makes each Open wait for it to close or for its
+	// context to end, which it returns.
+	openGate  chan struct{}
+	openCalls int
+	openEnded chan openEnd // each gated Open's end
+	talks     []*fakeTalk
+	opened    chan *fakeTalk
+}
+
+// openEnd is how a gated Open ended.
+type openEnd struct {
+	err error
+	at  time.Time // real time
 }
 
 func newFakeTalkVoice(keeps bool) *fakeTalkVoice {
@@ -110,23 +121,43 @@ func newFakeTalkVoice(keeps bool) *fakeTalkVoice {
 	if keeps {
 		engine = config.VoiceEngineGPTLive
 	}
-	return &fakeTalkVoice{engine: engine, keeps: keeps, opened: make(chan *fakeTalk, 16)}
+	return &fakeTalkVoice{engine: engine, keeps: keeps, opened: make(chan *fakeTalk, 16), openEnded: make(chan openEnd, 8)}
 }
 
 func (v *fakeTalkVoice) Engine() string     { return v.engine }
 func (v *fakeTalkVoice) KeepsSession() bool { return v.keeps }
 
-func (v *fakeTalkVoice) Open(_ context.Context, s *Start) (Conversation, error) {
+func (v *fakeTalkVoice) Open(ctx context.Context, s *Start) (Conversation, error) {
 	v.mu.Lock()
+	v.openCalls++
+	gate := v.openGate
 	if err := v.openErr; err != nil {
 		v.mu.Unlock()
 		return nil, err
 	}
+	v.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			v.openEnded <- openEnd{err: ctx.Err(), at: time.Now()}
+			return nil, ctx.Err()
+		}
+		v.openEnded <- openEnd{at: time.Now()}
+	}
+	v.mu.Lock()
 	c := newFakeTalk(s, v.lingers, v.readGate)
 	v.talks = append(v.talks, c)
 	v.mu.Unlock()
 	v.opened <- c
 	return c, nil
+}
+
+// calls is how many times Open was called.
+func (v *fakeTalkVoice) calls() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.openCalls
 }
 
 type fakeAnswer struct {
@@ -164,6 +195,8 @@ type fakeTalk struct {
 	speaking   chan struct{} // closed to end play's tone
 	answerGate chan struct{} // while set, each Answer waits for it to close
 	answering  chan struct{} // gets a value as each gated Answer begins to wait
+	unmuteGate chan struct{} // while set, each Mute(false) waits for it to close
+	closeGate  chan struct{} // while set, Close waits for it to close
 }
 
 func newFakeTalk(s *Start, lingers bool, gate chan struct{}) *fakeTalk {
@@ -186,9 +219,27 @@ func newFakeTalk(s *Start, lingers bool, gate chan struct{}) *fakeTalk {
 
 func (c *fakeTalk) Mute(muted bool) error {
 	c.mu.Lock()
+	gate := c.unmuteGate
+	c.mu.Unlock()
+	if gate != nil && !muted {
+		select {
+		case <-gate:
+		case <-time.After(testWait):
+		}
+	}
+	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.mutes = append(c.mutes, muted)
 	return nil
+}
+
+// gate returns a gate for a fake's wait, set by set, and its release.
+func (c *fakeTalk) gate(set func(chan struct{})) (release func()) {
+	g := make(chan struct{})
+	c.mu.Lock()
+	set(g)
+	c.mu.Unlock()
+	return sync.OnceFunc(func() { close(g) })
 }
 
 func (c *fakeTalk) Context(_ context.Context, text string) error {
@@ -256,6 +307,15 @@ func (c *fakeTalk) Saved() []SeedTurn {
 }
 
 func (c *fakeTalk) Close() error {
+	c.mu.Lock()
+	gate := c.closeGate
+	c.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-time.After(testWait):
+		}
+	}
 	c.mu.Lock()
 	if !c.closed {
 		c.closed, c.closedAt = true, time.Now()

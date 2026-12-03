@@ -2,6 +2,7 @@ package voice
 
 import (
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,6 +178,122 @@ func TestExchangeEndsWithNoWordAfterWake(t *testing.T) {
 				t.Fatal("the exchange ended 4 s after the wake though the asker spoke")
 			}
 		})
+		t.Run(lc.name+", the wake's interim, then its bare final", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.hear("Wispr,", false)
+			c := r.waitOpen()
+			r.clock.Advance(time.Second)
+			r.hear("Wispr.", true) // the same call, final: still no word after the wake
+			r.clock.Advance(loopNoWordWait - time.Second + 100*time.Millisecond)
+			eventually(t, "the exchange to end 4 s after the wake with no word", func() bool { return !r.exchangeOpen() })
+			eventually(t, "Mute(true)", c.muted)
+		})
+	}
+}
+
+// TestAnEventDuringOpenOpensNoSession fails if a consent event, or a delete
+// of the meeting a session an exchange opens for, that comes while the
+// voice's session is opening leaves the open running for more than 500 ms,
+// or a session opens after it.
+func TestAnEventDuringOpenOpensNoSession(t *testing.T) {
+	type row struct {
+		name  string
+		keeps bool
+		do    func(r *loopRig)
+	}
+	var rows []row
+	for _, ev := range consentEvents {
+		for _, lc := range lifecycles {
+			rows = append(rows, row{ev.name + ", " + lc.name, lc.keeps, ev.do})
+		}
+	}
+	rows = append(rows, row{"segment delete, a session an exchange", false, func(r *loopRig) { r.l.SegmentsDeleted("sess-1") }})
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newLoopRig(t, tc.keeps, nil)
+			gate := make(chan struct{})
+			r.voice.openGate = gate
+			t.Cleanup(sync.OnceFunc(func() { close(gate) }))
+			r.hear("Wispr, what is happening?", true)
+			eventually(t, "the voice's Open", func() bool { return r.voice.calls() == 1 })
+			at := time.Now()
+			tc.do(r)
+			select {
+			case e := <-r.voice.openEnded:
+				if e.err == nil {
+					t.Fatal("the open ran to its end after the event")
+				}
+				if d := e.at.Sub(at); d > 500*time.Millisecond {
+					t.Errorf("the open ended %v after the event, more than 500 ms", d)
+				}
+			case <-time.After(testWait):
+				t.Fatal("the open still runs after the event")
+			}
+			r.noOpen("a session opened after the event", 100*time.Millisecond)
+		})
+	}
+}
+
+// TestAConsentEventWhileTheSeedWaitsOpensNoSession fails if a consent event
+// that comes while a new session waits for a closing one to save its turns
+// lets the new session open, with its seed, after it.
+func TestAConsentEventWhileTheSeedWaitsOpensNoSession(t *testing.T) {
+	r := newLoopRig(t, false, nil)
+	first := r.wake("what is happening?")
+	release := first.gate(func(g chan struct{}) { first.closeGate = g })
+	t.Cleanup(release)
+	first.say(t, "It is in review.")
+	r.quiet() // its exchange ended with nothing pending: it closes, its Close held
+	r.hear("Wispr, and when does it ship?", true)
+	at := time.Now()
+	r.closeGate()
+	if d := time.Since(at); d > 500*time.Millisecond {
+		t.Errorf("the closing took %v, more than 500 ms", d)
+	}
+	release() // the first session's close and save complete after the pause
+	never(t, "a session opened after the pause", loopSaveWait+500*time.Millisecond, func() bool { return r.voice.calls() > 1 })
+}
+
+// TestTheRoomReachesAKeptSessionOnlyOnceUnmuted fails if the room audio of a
+// wake, its replay included, reaches a kept session before its unmute
+// completed: a muted session drops what it is sent.
+func TestTheRoomReachesAKeptSessionOnlyOnceUnmuted(t *testing.T) {
+	r := newLoopRig(t, true, nil)
+	c := r.wake("what is happening?")
+	c.say(t, "It is in review.")
+	r.quiet()
+	eventually(t, "the input muted", c.muted)
+	release := c.gate(func(g chan struct{}) { c.unmuteGate = g })
+	t.Cleanup(release)
+	r.writeTap(TapRate, 20000) // the second wake's words, said before their transcript
+	r.hear("Wispr, and when does it ship?", true)
+	r.writeTap(TapRate/4, -20000) // said after it came
+	heard := func(base int16) func() bool { return func() bool { return hasMarker(c.samples(), base) } }
+	never(t, "room audio reached the kept session before its unmute completed", 200*time.Millisecond, func() bool {
+		return heard(20000)() || heard(-20000)()
+	})
+	release()
+	eventually(t, "the replay at the session once unmuted", heard(20000))
+	eventually(t, "the audio after the wake at the session once unmuted", heard(-20000))
+}
+
+// TestAHeldSpeechLeavesNoEchoWindow fails if the end of a speech the room never
+// heard, held outside an exchange, makes the room's next words count as
+// Wispr's own echo: here they are a wake, and must open an exchange.
+func TestAHeldSpeechLeavesNoEchoWindow(t *testing.T) {
+	r := newLoopRig(t, true, nil)
+	c := r.wake("what is happening?")
+	c.say(t, "It is in review.")
+	r.quiet()
+	eventually(t, "the voice's audio held", c.isHeld)
+	c.say(t, "Wispr, what is the budget?") // held: the room never hears it
+	if _, dropped := c.spoken(); !slices.Equal(dropped, []string{"Wispr, what is the budget?"}) {
+		t.Fatalf("control: dropped %q, want the held speech", dropped)
+	}
+	r.hear("Wispr, what is the budget?", true)
+	eventually(t, "the room's wake to open an exchange", r.exchangeOpen)
+	if n := r.count("wake_heard"); n != 2 {
+		t.Errorf("%d wake_heard lines, want the room's second wake among them", n)
 	}
 }
 
