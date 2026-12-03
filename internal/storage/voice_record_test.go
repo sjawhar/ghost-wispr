@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -173,6 +174,67 @@ func TestSetVoiceItemRecordsStatusAndLink(t *testing.T) {
 	}
 	if err := store.SetVoiceItem(write+100, "ok", ""); err == nil {
 		t.Error("SetVoiceItem of an id the record does not hold answered no error")
+	}
+}
+
+func TestSetVoiceItemTextKeepsOneSaidRow(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	recordSessions(t, store, "s1")
+	item := spokenItem("s1", "said", "It ships Fri", recordStarted, recordStarted.Add(time.Second))
+	id := addVoiceItem(t, store, item)
+	for _, text := range []string{"It ships Friday", "It ships Friday."} {
+		if err := store.SetVoiceItemText(id, text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := store.VoiceItems("s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("revising a transcript made %d rows, want 1", len(rows))
+	}
+	item.ID, item.Text = id, "It ships Friday."
+	if !reflect.DeepEqual(rows[0], item) {
+		t.Fatalf("revised transcript = %+v, want %+v", rows[0], item)
+	}
+}
+
+func TestSetVoiceItemTextAfterErasureIsANoop(t *testing.T) {
+	for _, deletion := range []string{"session", "segment text", "segment text and audio"} {
+		t.Run(deletion, func(t *testing.T) {
+			store := newTestSQLiteStore(t)
+			var id, kept int64
+			segmentTestSessionWith(t, store, "s", func(started time.Time) {
+				id = addVoiceItem(t, store, spokenItem("s", "said", "deleted words", started.Add(2500*time.Millisecond), started.Add(3500*time.Millisecond)))
+				kept = addVoiceItem(t, store, spokenItem("s", "said", "kept words", started.Add(10*time.Second), started.Add(11*time.Second)))
+			})
+			var err error
+			switch deletion {
+			case "session":
+				_, err = store.DeleteSession("s", t.TempDir())
+			case "segment text":
+				err = deleteRefinedTextTestSegment(t, store, "s", segmentID(t, store, "s", "deleted segment words"), TextDeletionSpan{AudioPath: "recording.mp3", Start: 2, End: 4, SHA256: "b"})
+			default:
+				err = deleteRefinedAudioTestSegment(t, store, "s", segmentID(t, store, "s", "deleted segment words"), DeletedSpan{AudioPath: "recording.mp3", Start: 2, End: 4, SHA256Before: "b", SHA256After: "a"})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SetVoiceItemText(id, "ERASED-LATE-TEXT"); err != nil {
+				t.Fatalf("revising an erased row must do nothing: %v", err)
+			}
+			want := []string{}
+			if deletion != "session" {
+				if err := store.SetVoiceItemText(kept, "kept words revised"); err != nil {
+					t.Fatal(err)
+				}
+				want = []string{"s said kept words revised"}
+			}
+			if got := voiceRecordRows(t, store); !slices.Equal(got, want) {
+				t.Fatalf("late transcript after erasure = %q, want %q", got, want)
+			}
+		})
 	}
 }
 
@@ -486,4 +548,101 @@ func TestSegmentDeleteErasesTheVoiceTextFromAnOlderBackup(t *testing.T) {
 		t.Fatalf("delete the segment: %v", err)
 	}
 	assertBackupHolds(t, path, words, false)
+}
+
+func TestSetVoiceItemTextCannotReviseAReplacementForAnErasedRow(t *testing.T) {
+	for _, deletion := range []string{"session", "segment"} {
+		t.Run(deletion, func(t *testing.T) {
+			store := newTestSQLiteStore(t)
+			var old int64
+			var started time.Time
+			segmentTestSessionWith(t, store, "s", func(at time.Time) {
+				started = at
+				old = addVoiceItem(t, store, spokenItem("s", "said", "deleted speech", at.Add(2500*time.Millisecond), at.Add(3500*time.Millisecond)))
+			})
+			if deletion == "session" {
+				if _, err := store.DeleteSession("s", t.TempDir()); err != nil {
+					t.Fatal(err)
+				}
+				recordSessions(t, store, "next")
+			} else if err := deleteRefinedTextTestSegment(t, store, "s", segmentID(t, store, "s", "deleted segment words"), TextDeletionSpan{AudioPath: "recording.mp3", Start: 2, End: 4, SHA256: "b"}); err != nil {
+				t.Fatal(err)
+			}
+			session := "s"
+			if deletion == "session" {
+				session = "next"
+			}
+			replacement := addVoiceItem(t, store, spokenItem(session, "said", "new speech", started.Add(10*time.Second), started.Add(11*time.Second)))
+			if err := store.SetVoiceItemText(old, "ERASED-LATE-TEXT"); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := store.VoiceItems(session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0].ID != replacement || rows[0].Text != "new speech" {
+				t.Fatalf("late update for erased row %d changed replacement %d: %+v", old, replacement, rows)
+			}
+		})
+	}
+}
+
+func TestVoiceRecordIDMigrationKeepsRowsAndNeverReusesTheirIDs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "voice.db")
+	store, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	var schema string
+	if err := store.DB().QueryRow(`SELECT sql FROM sqlite_master WHERE name = 'voice_record'`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	// Build the old, reusable-rowid table even when new stores use AUTOINCREMENT.
+	if _, err := store.DB().Exec(`DROP TABLE voice_record`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(strings.Replace(schema, "PRIMARY KEY AUTOINCREMENT", "PRIMARY KEY", 1)); err != nil {
+		t.Fatal(err)
+	}
+	recordSessions(t, store, "s")
+	recordOfEachKind(t, store, "s", "kept across migration", recordStarted, recordStarted.Add(time.Second))
+	if err := store.EndSession("s", recordStarted.Add(time.Second), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.VoiceItems("s")
+	if err != nil || len(before) != 6 {
+		t.Fatalf("control: the old voice record = %+v, %v", before, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := store.VoiceItems("s")
+	if err != nil || !reflect.DeepEqual(after, before) {
+		t.Fatalf("migration changed the existing record: %+v, %v", after, err)
+	}
+	reply := before[len(before)-1]
+	id, inserted, err := store.AddVoiceItem(reply)
+	if err != nil || inserted || id != reply.ID {
+		t.Fatalf("migration lost the reply uniqueness index: %d, %v, %v", id, inserted, err)
+	}
+	if _, err := store.DeleteSession("s", t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordSessions(t, store, "next")
+	next := addVoiceItem(t, store, spokenItem("next", "said", "new speech", recordStarted, recordStarted.Add(time.Second)))
+	if next <= reply.ID {
+		t.Fatalf("migration reused erased ids after restart: new %d, previous maximum %d", next, reply.ID)
+	}
 }

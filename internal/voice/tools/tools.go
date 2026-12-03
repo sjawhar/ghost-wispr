@@ -98,6 +98,7 @@ type Store interface {
 	PastMeetings(string, int) ([]storage.PastMeeting, error)
 	AddVoiceItem(storage.VoiceItem) (int64, bool, error)
 	SetVoiceItem(int64, string, string) error
+	SetVoiceItemText(int64, string) error
 	VoiceItems(string) ([]storage.VoiceItem, error)
 }
 

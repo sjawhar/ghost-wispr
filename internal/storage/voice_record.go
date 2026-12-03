@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -39,6 +40,56 @@ var voiceItemKinds = []string{"heard", "said", "call", "write", "message", "repl
 func spokenKind(kind string) bool { return kind == "heard" || kind == "said" }
 
 const voiceItemColumns = `id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held`
+
+const voiceRecordSchema = `(
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	exchange INTEGER NOT NULL,
+	at TEXT NOT NULL,
+	heard_from TEXT,
+	heard_to TEXT,
+	kind TEXT NOT NULL,
+	name TEXT,
+	act TEXT,
+	status TEXT,
+	target TEXT,
+	link TEXT,
+	text TEXT,
+	event_id TEXT,
+	reply_to INTEGER,
+	held INTEGER NOT NULL DEFAULT 0
+)`
+
+// migrateVoiceRecordIDs keeps ids stable while rebuilding a reusable-rowid
+// table. An erased id must never refer to a different speech on a late update.
+func migrateVoiceRecordIDs(db *sql.DB) error {
+	var schema string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE name = 'voice_record'`).Scan(&schema); err != nil {
+		return fmt.Errorf("read the voice record schema: %w", err)
+	}
+	if strings.Contains(strings.ToUpper(schema), "AUTOINCREMENT") {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin preserving erased voice record ids: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, stmt := range []string{
+		`CREATE TABLE voice_record_next ` + voiceRecordSchema,
+		`INSERT INTO voice_record_next (` + voiceItemColumns + `) SELECT ` + voiceItemColumns + ` FROM voice_record`,
+		`DROP TABLE voice_record`,
+		`ALTER TABLE voice_record_next RENAME TO voice_record`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("preserve erased voice record ids: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit preserving erased voice record ids: %w", err)
+	}
+	return nil
+}
 
 // ErrVoiceItemErased is AddVoiceItem's error for a heard or said row whose
 // words were heard in a segment a person deleted before the write came.
@@ -101,6 +152,16 @@ func (s *SQLiteStore) SetVoiceItem(id int64, status, link string) error {
 		return fmt.Errorf("set voice record row %d: %w", id, err)
 	}
 	return oneRow(result, fmt.Sprintf("set voice record row %d", id))
+}
+
+// SetVoiceItemText replaces a said row's joined transcript. An erased row is
+// left absent: late transcript fragments never recreate deleted words.
+func (s *SQLiteStore) SetVoiceItemText(id int64, text string) error {
+	_, err := s.db.Exec(`UPDATE voice_record SET text = ? WHERE id = ? AND kind = 'said'`, optionalText(text), id)
+	if err != nil {
+		return fmt.Errorf("set voice record row %d's text: %w", id, err)
+	}
+	return nil
 }
 
 // VoiceItems lists session sessionID's rows by exchange, then as they came.

@@ -266,11 +266,14 @@ type loopRowItem struct {
 	row  *loopRow
 }
 
-// loopSaid holds one speech's words until its end or an exchange close.
+// loopSaid keeps a speech's raw transcript and its one record row. Audio can
+// end before its transcript, so later fragments revise the same row.
 type loopSaid struct {
 	speech uint64
 	at     time.Time
 	text   strings.Builder
+	row    *loopRow
+	dirty  bool
 }
 
 // loopSound is a sound the loop plays.
@@ -987,26 +990,19 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 	case Said:
 		l.addOwnLocked(e.Text, now)
 		l.heldSpeechLocked(tk, e.Speech)
-		if ex != nil && !tk.noRows && !ex.heardFrom.IsZero() && !ex.heardTo.IsZero() {
-			text := strings.TrimSpace(e.Text)
-			if text == "" {
-				break
-			}
-			var said *loopSaid
-			for _, pending := range ex.said {
-				if pending.speech == e.Speech {
-					said = pending
-					break
-				}
-			}
+		saidEx, said := tk.saidFor(e.Speech)
+		if saidEx != nil && !tk.noRows && !saidEx.heardFrom.IsZero() && !saidEx.heardTo.IsZero() && e.Text != "" {
 			if said == nil {
 				said = &loopSaid{speech: e.Speech, at: now}
-				ex.said = append(ex.said, said)
+				saidEx.said = append(saidEx.said, said)
 			}
-			if said.text.Len() != 0 {
-				said.text.WriteByte(' ')
+			said.text.WriteString(e.Text)
+			said.dirty = true
+			if saidEx.ended {
+				// Held speech has no audio-end callback. Late words must not
+				// wait for another wake or for the kept conversation to close.
+				l.flushSaidLocked(saidEx)
 			}
-			said.text.WriteString(text)
 		}
 	case SpeechStarted:
 		tk.speaking, tk.speechID = true, e.Speech
@@ -1018,9 +1014,6 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 			l.armQuietLocked(ex)
 		}
 	case SpeechEnded:
-		if ex != nil {
-			l.flushSaidLocked(ex, &e.Speech)
-		}
 		tk.speaking = false
 		// Only a speech the room heard can echo back: a held one's end
 		// opens no echo window.
@@ -1039,7 +1032,7 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 		l.cancelledLocked(tk, e.CallID)
 	case Err:
 		l.logf("voice: the voice failed: %v", e.Err)
-		if inExchange {
+		if ex != nil {
 			l.exErrorLocked(ex)
 		}
 	case Closed:
@@ -1054,26 +1047,55 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 	}
 }
 
-// flushSaidLocked writes the speech's joined words, or all pending speeches
-// at a close boundary when speech is nil. Its request span lets a segment
-// delete erase the answer too. Deleted or discarded words never get a row.
-func (l *Loop) flushSaidLocked(ex *loopExchange, speech *uint64) {
-	pending := ex.said
-	ex.said = pending[:0]
-	for _, said := range pending {
-		if speech != nil && said.speech != *speech {
-			ex.said = append(ex.said, said)
-			continue
+// saidFor finds the speech's original exchange, even after a new wake. Zero
+// has no owner identity and is scoped to the current exchange.
+func (tk *talk) saidFor(speech uint64) (*loopExchange, *loopSaid) {
+	for i := len(tk.exchanges) - 1; i >= 0; i-- {
+		ex := tk.exchanges[i]
+		for _, said := range ex.said {
+			if said.speech == speech {
+				return ex, said
+			}
 		}
-		if ex.deleted || ex.talk.noRows || ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
-			continue
+		if speech == 0 {
+			break
 		}
-		from, to := ex.heardFrom, ex.heardTo
-		l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: said.text.String(), HeardFrom: &from, HeardTo: &to}, nil)
 	}
-	clear(pending[len(ex.said):])
-	if len(ex.said) == 0 {
+	return tk.current(), nil
+}
+
+// flushSaidLocked records joined words at an exchange or conversation boundary.
+// SpeechEnded is only an audio boundary: held/cut speech can still send Said.
+// After the first write, late fragments update that row without changing its
+// original exchange, timestamp or request span. Deletes drop the aggregates.
+func (l *Loop) flushSaidLocked(ex *loopExchange) {
+	if ex.deleted || ex.talk.noRows || ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
 		ex.said = nil
+		return
+	}
+	for _, said := range ex.said {
+		if !said.dirty {
+			continue
+		}
+		said.dirty = false
+		text := strings.TrimSpace(said.text.String())
+		if text == "" {
+			continue
+		}
+		if said.row == nil {
+			said.row = &loopRow{}
+			from, to := ex.heardFrom, ex.heardTo
+			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to}, said.row)
+		} else if rec := l.cfg.Recorder; rec != nil {
+			row := said.row
+			l.effects.push(func() {
+				if row.id != 0 {
+					if err := rec.SetVoiceItemText(row.id, text); err != nil {
+						l.logf("voice: record a said row's transcript: %v", err)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -1289,7 +1311,7 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 	l.cfg.Tap.CloseOut()
 	l.logf("voice: exchange ended (%s)", reason)
 	tk := ex.talk
-	l.flushSaidLocked(ex, nil)
+	l.flushSaidLocked(ex)
 	if text, from, to := ex.heardText(); text != "" && !from.IsZero() && !to.IsZero() && (tk == nil || !tk.noRows) {
 		l.rowLocked(ex, &storage.VoiceItem{Kind: "heard", At: ex.openedAt, Text: text, HeardFrom: &from, HeardTo: &to}, nil)
 	}
@@ -1423,7 +1445,7 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	clear(tk.calls)
 	tk.keptBack = nil
 	for _, ex := range tk.exchanges {
-		l.flushSaidLocked(ex, nil)
+		l.flushSaidLocked(ex)
 		ex.waiting = nil
 		ex.dropHeard() // no call of its exchanges can come now
 	}
@@ -1477,9 +1499,6 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 func (l *Loop) closeNowLocked(tk *talk, discard bool) {
 	if discard {
 		tk.discard = true
-		for _, ex := range tk.exchanges {
-			ex.said = nil
-		}
 	}
 	if !tk.draining {
 		return

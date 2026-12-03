@@ -848,6 +848,12 @@ func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 }
 
 func TestGPTLiveBackendErrorPlaysExactlyOneChime(t *testing.T) {
+	t.Run("inside the exchange", func(t *testing.T) { backendErrorChimes(t, false) })
+	t.Run("after the exchange", func(t *testing.T) { backendErrorChimes(t, true) })
+}
+
+func backendErrorChimes(t *testing.T, afterExchange bool) {
+	t.Helper()
 	sessionChime := make(chan struct{}, 1)
 	r := newLiveRig(t, func(r *liveRig) {
 		// Let any session-owned sound end before the loop handles Err.
@@ -876,6 +882,10 @@ func TestGPTLiveBackendErrorPlaysExactlyOneChime(t *testing.T) {
 		t.Fatal("control: the wake chime never ended")
 	}
 	remove()
+	if afterExchange {
+		r.quiet()
+		waitUntil(t, "the exchange to mute", c.obs.held)
+	}
 
 	var mu sync.Mutex
 	starts := 0
@@ -898,6 +908,9 @@ func TestGPTLiveBackendErrorPlaysExactlyOneChime(t *testing.T) {
 	// Both owners start asynchronously. Observe past the whole error sound,
 	// not just its first frame, so a second playback cannot evade the check.
 	time.Sleep(time.Second)
+	c.Error("another_backend_failure")
+	waitUntil(t, "the loop to handle the second error", func() bool { return c.obs.count(voice.Err) == 2 })
+	time.Sleep(200 * time.Millisecond)
 	mu.Lock()
 	got := starts
 	mu.Unlock()

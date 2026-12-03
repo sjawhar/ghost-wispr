@@ -67,6 +67,7 @@ func (f *fakeStore) PastMeetings(query string, limit int) ([]storage.PastMeeting
 
 func (*fakeStore) AddVoiceItem(storage.VoiceItem) (int64, bool, error) { return 0, false, nil }
 func (*fakeStore) SetVoiceItem(int64, string, string) error            { return nil }
+func (*fakeStore) SetVoiceItemText(int64, string) error                { return nil }
 func (f *fakeStore) VoiceItems(sessionID string) ([]storage.VoiceItem, error) {
 	f.voiceItemsSessionID = sessionID
 	return f.voiceItems, f.voiceItemsErr

@@ -714,6 +714,18 @@ func (r *fakeLoopRecorder) SetVoiceItem(id int64, status, link string) error {
 	return fmt.Errorf("no voice item %d", id)
 }
 
+func (r *fakeLoopRecorder) SetVoiceItemText(id int64, text string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.items {
+		if r.items[i].ID == id && r.items[i].Kind == "said" {
+			r.items[i].Text = text
+			return nil
+		}
+	}
+	return nil
+}
+
 func (r *fakeLoopRecorder) VoiceItems(sessionID string) ([]storage.VoiceItem, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

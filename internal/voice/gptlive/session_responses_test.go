@@ -1,6 +1,7 @@
 package gptlive_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
+	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
 const testWait = 3 * time.Second
@@ -213,6 +215,82 @@ func TestABackendErrorReportsItsCodeToTheLoop(t *testing.T) {
 	event := waitEvent(t, conversation, voice.Err)
 	if event.Err == nil || !strings.Contains(event.Err.Error(), "backend_failed") {
 		t.Fatalf("backend error = %v, want backend_failed for the loop", event.Err)
+	}
+}
+
+// Keep c-delegation's approved test name tied to real playback: the session
+// reports the failure, and the exchange loop owns the sound.
+func TestABackendErrorPlaysTheErrorSound(t *testing.T) {
+	f := newFixture(t)
+	v, err := gptlive.New(gptlive.Config{
+		URL: f.server.URL(), BackendModel: "gpt-backend-example",
+		Token: func(context.Context) (string, error) { return "access-token", nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	starts, ends := make(chan struct{}, 8), make(chan struct{}, 8)
+	t.Cleanup(f.output.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input != audio.InputChime {
+			return
+		}
+		if e.Started {
+			starts <- struct{}{}
+		} else {
+			ends <- struct{}{}
+		}
+	}))
+	loop := voice.NewLoop(&voice.LoopConfig{
+		Voice: func() (voice.Voice, error) { return v, nil }, Output: f.output,
+		Detector: transcript.New([]string{"Wispr"}), Session: func() string { return "s1" },
+	})
+	t.Cleanup(loop.Close)
+	loop.OnTranscript(&voice.Transcript{Text: "Wispr, what changed?", IsFinal: true, GateOpen: true, At: time.Now()})
+	conn := f.server.Connection(t)
+	conn.Start(t)
+	select {
+	case <-ends: // separate the wake sound from the error sound
+	case <-time.After(testWait):
+		t.Fatal("control: no wake sound reached Output")
+	}
+	select {
+	case <-starts:
+	default:
+		t.Fatal("control: the wake sound ended without starting")
+	}
+drainWake:
+	for {
+		select {
+		case <-f.stream.frames:
+		default:
+			break drainWake
+		}
+	}
+	conn.DelegationCreated("delegation-1", "response-1")
+	conn.ResponseCreated("delegation-1", "response-1")
+	conn.ResponseFailed("delegation-1", "backend_failed")
+	select {
+	case <-starts:
+	case <-time.After(testWait):
+		t.Fatal("the backend failure played no error sound")
+	}
+	select {
+	case <-ends:
+	case <-time.After(testWait):
+		t.Fatal("the backend error sound did not end")
+	}
+	select {
+	case frame := <-f.stream.frames:
+		pcm := make([]byte, 2*len(frame))
+		for i, sample := range frame {
+			pcm[2*i], pcm[2*i+1] = byte(sample), byte(sample>>8)
+		}
+		want := voice.ErrorChime()
+		if len(pcm) == 0 || len(pcm) > len(want) || !bytes.Equal(pcm, want[:len(pcm)]) {
+			t.Fatal("the backend failure did not play the error chime's PCM")
+		}
+	case <-time.After(testWait):
+		t.Fatal("the backend error sound produced no PCM")
 	}
 }
 
