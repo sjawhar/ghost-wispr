@@ -4243,8 +4243,10 @@ if chime_case cancel-duplicate-leak; then
 fi
 expect_restored cancel-duplicate-leak
 expect_rc cancel-conflicting-audible 0 2
-if chime_case cancel-conflicting-audible; then
+if capture_unbroken cancel-conflicting-audible; then
   expect_line cancel-conflicting-audible 'the timing log gives more than one audible time'
+else
+  expect_start_only_verdict cancel-conflicting-audible
 fi
 expect_no_line cancel-conflicting-audible 'the next answer is timed against its chime'
 expect_restored cancel-conflicting-audible
