@@ -1088,10 +1088,15 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to}, said.row)
 		} else if rec := l.cfg.Recorder; rec != nil {
 			row := said.row
+			sessionID := ex.sessionID
 			l.effects.push(func() {
 				if row.id != 0 {
 					if err := rec.SetVoiceItemText(row.id, text); err != nil {
 						l.logf("voice: record a said row's transcript: %v", err)
+						return
+					}
+					if notify := l.cfg.Notify; notify != nil {
+						notify(EventRecordUpdated, sessionID)
 					}
 				}
 			})
@@ -1814,6 +1819,9 @@ func (l *Loop) rowLocked(ex *loopExchange, item *storage.VoiceItem, row *loopRow
 		if row != nil {
 			row.id = id
 		}
+		if notify := l.cfg.Notify; notify != nil {
+			notify(EventRecordUpdated, add.SessionID)
+		}
 	})
 }
 
@@ -1823,12 +1831,17 @@ func (l *Loop) setRowLocked(c *loopCall, status string) {
 	if rec == nil || row == nil || c.ex.deleted {
 		return
 	}
+	sessionID := c.ex.sessionID
 	l.effects.push(func() {
 		if row.id == 0 {
 			return
 		}
 		if err := rec.SetVoiceItem(row.id, status, ""); err != nil {
 			l.logf("voice: record a call's status: %v", err)
+			return
+		}
+		if notify := l.cfg.Notify; notify != nil {
+			notify(EventRecordUpdated, sessionID)
 		}
 	})
 }

@@ -35,10 +35,10 @@ const liveSentence = "The meeting chose the blue design."
 // and the speak API's clip for tts.model and for each model
 // GHOST_WISPR_LIVE_TTS_MODELS adds (provider/model, comma-separated), a batch
 // transcription and a live transcription of the first clip, which must each
-// hear its words, and a session of voice C, which must open. Voice B must
-// return the temporary S1-6 bridge refusal. Live transcription and voice C
-// are skipped only when their provider is not configured; voice B is skipped
-// when voice.gptlive.model's provider does not sign in.
+// hear its words, and sessions of voices B and C, which must open. Live
+// transcription and voice C are skipped only when their provider is not
+// configured; voice B is skipped when voice.gptlive.model's provider does
+// not sign in.
 // It runs only when GHOST_WISPR_LIVE_PROVIDERS=1:
 //
 //	GHOST_WISPR_LIVE_PROVIDERS=1 GHOST_WISPR_LIVE_CONFIG=ghost-wispr.yaml go test -run TestLiveEveryRole -v ./cmd/ghost-wispr

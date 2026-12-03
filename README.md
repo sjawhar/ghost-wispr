@@ -831,8 +831,10 @@ What the voice hears, and where the room's words go:
   the unit cannot recall it. A joined agent's floor request holds the agent's own words, which the
   voice speaks after its issue key, and the unit keeps them only until they are spoken or dropped.
 - The voice's `/ws` events (`voice_wake`, `voice_exchange_started`, `voice_answer_ready`,
-  `voice_spoken`, `voice_tasks_changed`, `agent_joined` and `agent_left`) carry the recording
-  session's id and no words, and none is stored.
+  `voice_spoken`, `voice_tasks_changed`, `voice_record_updated`, `agent_joined` and `agent_left`)
+  carry the recording session's id and no words, and none is stored. The exchange loop sends
+  `voice_record_updated` after each record write, including exchange-end room and Wispr words,
+  late transcript fragments and call status changes, so an open session page reads the record again.
 - A speech vendor's error message that quotes the text to speak is left out of the journal; the
   unit logs the vendor's status, and a note that the message was left out.
 

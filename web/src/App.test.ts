@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App.svelte'
 import { resetConfigState } from './lib/config.svelte'
 import { applyEvent, resetState } from './lib/state.svelte'
+import type { VoiceExchange } from './lib/types'
 
 vi.mock('./lib/ws.svelte', () => ({
   connect: vi.fn(),
@@ -237,5 +238,85 @@ describe('App', () => {
       expect(screen.queryByRole('region', { name: 'Questions to agents' })).toBeNull(),
     )
     expect(screen.queryByText('It merged.')).toBeNull()
+  })
+
+  // The card stays open while the loop writes its exchange-end rows and a
+  // call settles. No second wake, reconnect, poll or manual refresh follows.
+  it('refreshes room words, Wispr words and call status on record updates', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const session = {
+      id: 's1',
+      title: 'Standup',
+      started_at: '2026-12-03T09:00:00Z',
+      status: 'active',
+      summary: '',
+      summary_status: 'pending',
+      summary_preset: 'default',
+      audio_path: '',
+    }
+    const exchange: VoiceExchange = {
+      session_id: 's1',
+      exchange: 1,
+      at: '2026-12-03T09:01:00Z',
+      heard: [],
+      said: [],
+      calls: [{ id: 1, at: '2026-12-03T09:01:00Z', name: 'dispatch_read', status: 'running' }],
+      writes: [],
+      messages: [],
+      replies: [],
+    }
+    const url = '/api/sessions/s1/voice-record'
+    const unit: Record<string, unknown> = {
+      '/api/dates': ['2026-12-03'],
+      '/api/sessions?date=2026-12-03': [session],
+      '/api/sessions/s1': { session, segments: [] },
+      '/api/sessions/s1/voice-tasks': [],
+      '/api/sessions/s1/joined-agents': [],
+      [url]: [exchange],
+    }
+    stubUnit(rules, {}, unit)
+    render(App)
+    await fireEvent.click(await screen.findByText('Standup'))
+    const record = await screen.findByRole('region', { name: 'Voice record' })
+    expect(within(record).getByText('running')).toBeTruthy()
+    expect(within(record).queryByText('Room')).toBeNull()
+    expect(within(record).queryByText('Wispr')).toBeNull()
+
+    const withWords: VoiceExchange = {
+      ...exchange,
+      heard: [{ id: 2, at: exchange.at, text: 'Wispr, when does it ship?', held: false }],
+      said: [{ id: 3, at: exchange.at, text: 'It ships Friday.', held: false }],
+    }
+    unit[url] = [withWords]
+    const update = (sessionID: string) =>
+      applyEvent({
+        type: 'voice_record_updated',
+        version: 1,
+        timestamp: '2026-12-03T09:01:10Z',
+        session_id: sessionID,
+      })
+    update('other')
+    await tick()
+    expect(within(record).queryByText('Room')).toBeNull()
+    update('s1')
+    expect(await within(record).findByText('Wispr, when does it ship?')).toBeTruthy()
+    expect(within(record).getByText('It ships Friday.')).toBeTruthy()
+    expect(within(record).getByText('running')).toBeTruthy()
+
+    for (const status of [
+      'ok',
+      'error',
+      'refused',
+      'held',
+      'unreachable',
+      'cancelled',
+      'dropped',
+    ]) {
+      unit[url] = [{ ...withWords, calls: [{ ...exchange.calls[0], status }] }]
+      update('s1')
+      expect(await within(record).findByText(status)).toBeTruthy()
+      expect(within(record).getByText('It ships Friday.')).toBeTruthy()
+    }
+    expect(within(record).queryByText('running')).toBeNull()
   })
 })

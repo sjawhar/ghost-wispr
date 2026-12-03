@@ -631,20 +631,23 @@ describe('voice record', () => {
   // a changed question adds to the record: a read session's page reads it
   // again for its own session, and a wake alone, which writes nothing, does
   // not.
-  it.each(['voice_exchange_started', 'voice_spoken', 'voice_answer_ready', 'voice_tasks_changed'])(
-    "reads a read session's record again on %s for it, and on nothing else",
-    async (type) => {
-      const fetchMock = stubFetch([before], [after])
-      await loadVoiceRecord('s1')
+  it.each([
+    'voice_exchange_started',
+    'voice_spoken',
+    'voice_answer_ready',
+    'voice_tasks_changed',
+    'voice_record_updated',
+  ])("reads a read session's record again on %s for it, and on nothing else", async (type) => {
+    const fetchMock = stubFetch([before], [after])
+    await loadVoiceRecord('s1')
 
-      voiceEvent(type, 'other')
-      voiceEvent('voice_wake', 's1')
-      voiceEvent(type, 's1')
+    voiceEvent(type, 'other')
+    voiceEvent('voice_wake', 's1')
+    voiceEvent(type, 's1')
 
-      await vi.waitFor(() => expect(appState.voiceRecord.get('s1')?.exchanges).toEqual([after]))
-      expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([url, url])
-    },
-  )
+    await vi.waitFor(() => expect(appState.voiceRecord.get('s1')?.exchanges).toEqual([after]))
+    expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([url, url])
+  })
 
   // A deleted session's record leaves the tab, also one a read in flight at
   // the delete brings back afterwards.

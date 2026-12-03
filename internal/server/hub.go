@@ -315,6 +315,7 @@ var voiceEventTypes = map[string]bool{
 	"voice_answer_ready":     true,
 	"voice_spoken":           true,
 	"voice_tasks_changed":    true, // the session's questions to agents changed
+	"voice_record_updated":   true, // the session's voice record changed
 	"agent_joined":           true,
 	"agent_left":             true,
 }

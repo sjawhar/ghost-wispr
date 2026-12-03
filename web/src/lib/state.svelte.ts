@@ -501,6 +501,7 @@ export function applyEvent(event: WebSocketEvent): void {
       }
       return
     case 'voice_exchange_started':
+    case 'voice_record_updated':
       if (voiceRecordReads.has(event.session_id)) {
         void loadVoiceRecord(event.session_id)
       }

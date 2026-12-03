@@ -18,13 +18,14 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
-// The /ws events the Supervisor sends. Each carries a session id and never
-// words, and none is stored.
+// The /ws events the voice sends. Each carries a session id and never words,
+// and none is stored.
 const (
 	EventWakeHeard       = "voice_wake"
 	EventExchangeStarted = "voice_exchange_started"
 	EventAnswerReady     = "voice_answer_ready"
 	EventSpoken          = "voice_spoken"
+	EventRecordUpdated   = "voice_record_updated"
 )
 
 // Defaults for SupervisorConfig's waits.
