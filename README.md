@@ -691,7 +691,8 @@ A pause interrupts pending deletion refusals as well as normal answers.
 
 The settings page turns the voice on or off and picks the voice and the text-to-speech provider, with no restart; the change
 applies from the next exchange. A change to GPT-Live preserves the preceding two minutes of room
-context, excluding Wispr's own speech heard back. With the voice off, the unit reads no wake phrase and runs no Concierge, and plays
+context, excluding detected echoes of Wispr's speech even after its exchange closes.
+With the voice off, the unit reads no wake phrase and runs no Concierge, and plays
 only the start sound and the error sound of a failed red check.
 
 What the voice hears, and where the room's words go:

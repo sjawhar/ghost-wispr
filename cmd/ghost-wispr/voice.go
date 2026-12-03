@@ -275,6 +275,7 @@ func startVoice(deps *voiceDeps) error {
 	if deps.concierge == nil {
 		return errors.New("the voice has no Concierge")
 	}
+	var sup *voice.Supervisor
 	loop := voice.NewLoop(&voice.LoopConfig{
 		Voice:          deps.live,
 		Enabled:        deps.enabled,
@@ -290,8 +291,9 @@ func startVoice(deps *voiceDeps) error {
 		Waiting:        deps.waiting,
 		Timing:         deps.timing,
 		Notify:         deps.notify,
+		OwnTranscript:  func(t *voice.Transcript) bool { return sup.OwnTranscript(t) },
 	})
-	sup := voice.NewSupervisor(&voice.SupervisorConfig{
+	sup = voice.NewSupervisor(&voice.SupervisorConfig{
 		Voice:              deps.voices,
 		Concierge:          deps.concierge,
 		Speaker:            speakerOf(deps),

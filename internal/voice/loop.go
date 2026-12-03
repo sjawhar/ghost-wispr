@@ -30,6 +30,9 @@ type LoopConfig struct {
 	Tap      *Tap
 	Output   *audio.Output
 	Detector *transcript.Detector
+	// OwnTranscript checks another engine's echo before taking the loop's
+	// lock. nil checks only the loop's own speech.
+	OwnTranscript func(*Transcript) bool
 	// Session is the recorder session now ("" while a start is under way).
 	Session func() string
 	// SessionMark and SessionOfStart bind an exchange that opened with no
@@ -627,15 +630,15 @@ func (l *Loop) playLocked(pcm []byte, first func(at monoclock.Stamp)) {
 // --- the transcript ---
 
 // RememberTranscript retains room context while the Supervisor handles wakes.
-// own is the Supervisor's verdict after flushing its speaker's speech events;
-// the inactive loop cannot recognise that engine's echo itself.
+// own is the Supervisor's verdict after flushing its speaker's speech events.
+// The loop also checks its own speech, including conversations still closing.
 func (l *Loop) RememberTranscript(t *Transcript, own bool) {
 	if own || t.FromFinalize || !t.GateOpen || !t.IsFinal || strings.TrimSpace(t.Text) == "" {
 		return
 	}
 	l.mu.Lock()
 	defer l.unlock()
-	if !l.closed && t.Closings >= l.closings && !l.offLocked() {
+	if !l.closed && t.Closings >= l.closings && !l.offLocked() && !l.ownLocked(t.Words, t.saidBy()) {
 		l.keepRecentLocked(t, l.now())
 	}
 }
@@ -649,13 +652,17 @@ func (l *Loop) OnTranscript(t *Transcript) {
 	if t.FromFinalize || !t.GateOpen || strings.TrimSpace(t.Text) == "" {
 		return
 	}
+	own := false
+	if l.cfg.OwnTranscript != nil {
+		own = l.cfg.OwnTranscript(t)
+	}
 	l.mu.Lock()
 	if l.closed || t.Closings < l.closings || l.offLocked() {
 		l.unlock()
 		return
 	}
 	now := l.now()
-	own := l.ownLocked(t.Words, t.saidBy())
+	own = own || l.ownLocked(t.Words, t.saidBy())
 	if t.IsFinal && !own {
 		l.keepRecentLocked(t, now)
 	}

@@ -1259,6 +1259,15 @@ func (ex *exchange) calledBefore(t *Transcript, m transcript.Match) bool {
 	return !said.IsZero() && !ex.wakeSaid.IsZero() && said.Before(ex.wakeSaid)
 }
 
+// OwnTranscript recognises this engine's echo without processing the result
+// as room speech or a wake. Another engine calls it before taking its own lock.
+func (s *Supervisor) OwnTranscript(t *Transcript) bool {
+	s.cfg.Speaker.FlushSpeech()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ownLocked(t.Words, t.saidBy())
+}
+
 // OnTranscript reads one Deepgram result: the wake phrase, the asker's turn,
 // commands, and barge-in. It first takes in the speaker's queued speech
 // events: the result is read against every speech the speaker has had.

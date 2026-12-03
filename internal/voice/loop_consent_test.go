@@ -399,6 +399,56 @@ func TestOwnSpeechWakesNothing(t *testing.T) {
 	}
 }
 
+// Remembering a Supervisor transcript must still reject the loop's own echo,
+// including a conversation that is closing and a speech that just ended.
+func TestRememberTranscriptKeepsTheLoopsOwnEchoOutOfRoomHistory(t *testing.T) {
+	const answer = "The release budget is fifty dollars."
+	for _, phase := range []string{"closing-speech", "just-ended", "after-echo-window"} {
+		t.Run(phase, func(t *testing.T) {
+			r := newLoopRig(t, true, nil)
+			c := r.wake("what is the release budget?")
+			id := c.startSpeaking(t)
+			if !c.send(TalkEvent{Kind: Said, Speech: id, Text: answer}) {
+				t.Fatal("the loop did not take the answer")
+			}
+			release := c.gate(func(g chan struct{}) { c.closeGate = g })
+			defer release()
+			if phase != "closing-speech" {
+				c.endSpeaking(t, id)
+			}
+			if phase == "after-echo-window" {
+				r.clock.Advance(echoHold + time.Second)
+			}
+			r.l.Stop("Jabra button after engine change")
+			if r.exchangeOpen() {
+				t.Fatal("control: the loop still owns the floor")
+			}
+			r.l.RememberTranscript(r.result(answer, true), false)
+			const room = "The deadline is Friday."
+			r.l.RememberTranscript(r.result(room, true), false)
+			release()
+			eventually(t, "old conversation to close", c.isClosed)
+			next := r.wake("what was the deadline?")
+			counts := map[string]int{}
+			for _, turn := range next.start.Seed.Recent {
+				counts[turn.Text]++
+			}
+			wantAnswer := 0
+			if phase == "after-echo-window" {
+				wantAnswer = 1
+			}
+			if counts[answer] != wantAnswer {
+				t.Errorf("loop answer in room seed = %d, want %d; seed = %+v", counts[answer], wantAnswer, next.start.Seed.Recent)
+			}
+			for _, text := range []string{"Wispr, what is the release budget?", room, "Wispr, what was the deadline?"} {
+				if counts[text] != 1 {
+					t.Errorf("room seed %q count = %d, want 1", text, counts[text])
+				}
+			}
+		})
+	}
+}
+
 // TestTapPassesNothingWhileGateClosed fails if room audio from before a
 // closing reaches an exchange after it.
 func TestTapPassesNothingWhileGateClosed(t *testing.T) {
