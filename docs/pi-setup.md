@@ -1757,20 +1757,21 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 2. Make a WAV of the question, such as "Wispr, what is happening with the issue about the meeting
    voice?", and optionally one of "Wispr, go ahead.", with any text-to-speech engine.
 3. `bash accept-voice.sh --question question.wav [--go-ahead go-ahead.wav]`. It switches `.env` to the
-   loopback (microphone `Loopback`, speaker `plughw:CARD=Loopback,DEV=0,SUBDEV=1`, voice on),
-   restarts the service, resumes, plays the question in, and records the speaker's side. It prints
-   one `PASS` or `FAIL` line for each of `voice_wake`, `voice_exchange_started` and `voice_spoken` on
-   `/ws` (session id only, no words), the chime after the wake (at most 400 ms) and the speech after
-   the question (at most 3000 ms), and with `--go-ahead`, `voice_answer_ready` and the held answer.
-   `UNKNOWN` means it read nothing.
+   loopback (microphone `Loopback`, speaker `plughw:CARD=Loopback,DEV=0,SUBDEV=1`, voice on) and to
+   GPT-Live on the exchange loop (`GHOST_WISPR_VOICE_ENGINE=gptlive`), restarts the service, resumes,
+   plays the question in, and records the speaker's side. It prints one `PASS` or `FAIL` line for
+   each of `voice_wake`, `voice_exchange_started` (GPT-Live's session opened or unmuted, timed from
+   `voice_wake`) and `voice_spoken` on `/ws` (session id only, no words), the chime after the wake
+   (at most 400 ms) and the speech after the question (at most 3000 ms), and with `--go-ahead`,
+   `voice_answer_ready` and the held answer. `UNKNOWN` means it read nothing, or that the build
+   refuses `gptlive`.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    Then unload the loopback: `sudo modprobe -r snd-aloop`.
 5. The after-merge checks of slice 1 each run one step: `bash accept-voice.sh --step NAME ...`;
    `--help` lists the steps and what each needs. They need more inputs than the question:
-   - spoken clips made with any speech synthesizer: `--second-question`, `--never-mind` and
-     `--stop-clip` WAVs, and the `--question-dir`, `--talkover-dir` and `--backchannel-dir`
-     directories of WAVs;
+   - spoken clips made with any speech synthesizer: `--second-question` and `--never-mind` WAVs,
+     and the `--question-dir`, `--talkover-dir` and `--backchannel-dir` directories of WAVs;
    - for `wake-sound`, `scripted`, `barge-in`, `playback-cancel` and `joined`, a USB microphone
      about 30 cm from the Jabra, named by `--rig-mic` (such as `plughw:CARD=Mic,DEV=0`). These
      steps play through the Jabra, so run them with the room empty. The step asks you to confirm
@@ -1792,12 +1793,16 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      --model vertex/gemini-3.8-flash-tts --model deepgram/aura-2-harmonia-en --clip
    ```
 
-   `playback-cancel` starts with `ghost-wispr play-sound wake`, which plays the
-   wake sound once on the speaker as the voice plays it and returns once the speaker's stream has
-   closed: how long the rig hears that sound alone is the step's calibration, and a chime after a
-   stop may be heard at most 20 ms longer. The steps that read the service's log lines (the voice
-   timing lines, the speaker's stream and underrun lines, the Concierge's cancel line) read the
-   system journal with
+   `playback-cancel` starts with `ghost-wispr play-sound wake` and `ghost-wispr play-sound start`,
+   which each play that sound once on the speaker as the unit plays it and return once the
+   speaker's stream has closed: how long the rig hears each sound alone is the step's calibration,
+   and a chime, or the start sound, after a stop may be heard at most 20 ms longer. Each stop is a
+   `POST /api/pause` during the answer, which cancels the speaker's output; 1.5 s later the step
+   resumes capture, and the resume plays the start sound, which the step tells apart by its
+   calibration and does not count as audio of the cancelled answer. A start sound that cannot be
+   identified makes the result `UNKNOWN` unless other audio proves a leak. The steps that read the
+   service's log lines (the voice timing lines, the speaker's stream and underrun lines, the
+   Concierge's cancel line) read the system journal with
    `sudo -n journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service _PID=<MainPID> --boot=0`, the
    running process's lines in the current boot: the Pi keeps no user journal, and a process ID can
    recur after a reboot. The underrun check reports UNKNOWN if its journal read fails. The windows
@@ -1887,10 +1892,11 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    make the chime play later than its line says, so the check then falls back to the answer's
    `first_audio`, with a NOTE, as it does for a build without the lines: a leak within the speaker's
    queue before `first_audio`, about 40 ms, is then not seen. After an overrun the recording's
-   times may not tell which of two sounds near the chime is the chime. Between a stop and the next
-   answer the rig may hear only that chime, so two sounds that each end more than 20 ms after the
-   stop and start before the answer's `first_audio` fail the stop: one of them is audio of the
-   cancelled answer, whichever is the chime.
+   times may not tell which of two sounds near the chime is the chime. The check leaves out the
+   resume's start sound, including a sound that may start in its window when it cannot be identified.
+   Of the remaining sounds, only the chime may precede the next answer, so two that each end more
+   than 20 ms after the stop and start before the answer's `first_audio` fail the stop: one is audio
+   of the cancelled answer, whichever is the chime.
 6. Slice 4's two steps check the three capture states and the paused listener, with the
    listener turned on for the run only (`GHOST_WISPR_VOICE_PAUSED_LISTENER=true`, beside the
    voice). Both keep the microphone on the loopback, so the listener hears only what the step plays
