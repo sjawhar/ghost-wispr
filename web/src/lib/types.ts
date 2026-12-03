@@ -306,7 +306,8 @@ export interface VoiceReply {
 
 // A write the voice made, or tried to make, outside the unit. left_the_unit
 // is the unit's sentence saying that no delete on the Pi reaches it, present
-// only when the write left the unit (not held, cancelled, refused or failed).
+// only when the write left the unit: it has a link and its status is not
+// held, cancelled, refused, unreachable or error.
 export interface VoiceWrite {
   id: number
   at: string
@@ -320,7 +321,7 @@ export interface VoiceWrite {
 }
 
 // A message the voice sent, or tried to send, an agent, with the replies to
-// it; left_the_unit as a write's.
+// it. left_the_unit as a write's, with the Envoy event id in the link's place.
 export interface VoiceMessage {
   id: number
   at: string

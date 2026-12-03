@@ -105,9 +105,10 @@ describe('VoiceRecord', () => {
     ).toBeNull()
   })
 
-  // A write or a message the unit gives no left_the_unit (held, cancelled,
-  // refused, an error) shows no sentence that it left; the one that left
-  // still does.
+  // The unit gives left_the_unit only to a write with a link or a message
+  // with an Envoy event id whose status is not held, cancelled, refused,
+  // unreachable or error. One without it shows no sentence that it left; the
+  // one that left still does.
   it('says only of an act that left the unit that no delete reaches it', () => {
     const exchange = exchangeOfEachKind()
     exchange.writes.push({

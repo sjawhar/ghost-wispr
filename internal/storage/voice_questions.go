@@ -195,8 +195,9 @@ const questionHeardSlack = time.Second
 // (voice_question_erasures; "" for no lower bound), so a question or a heard
 // or said row whose write lands after the deletion is refused
 // (RecordVoiceQuestion, AddVoiceItem): both write apart from the answer, and
-// can come late. The record's other rows stay: a write and a message left the
-// unit, a call holds no words, and a reply is an agent's text.
+// can come late. The record's other rows stay: a write's or a message's text
+// is what was sent, or was to be sent, outside the unit, a call holds no
+// words, and a reply is an agent's text.
 func eraseQuestionsHeardIn(tx *sql.Tx, sessions []string, from, to time.Time) error {
 	lower, upper := "", questionTime(to.Add(questionHeardSlack))
 	if !from.IsZero() {

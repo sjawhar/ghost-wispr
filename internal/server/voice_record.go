@@ -13,9 +13,9 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
-// What the session's page says beside each write and each message: the text
-// left the unit, so deleting the session, or a segment of it, takes it off
-// the unit's record only.
+// What the session's page says beside a write or a message that left the
+// unit (leftTheUnit): deleting the session, or a segment of it, takes its
+// text off the unit's record only, not off Dispatch or the agent it reached.
 const (
 	writeLeftTheUnit   = "This write left the unit: no delete on the Pi reaches it."
 	messageLeftTheUnit = "This message left the unit: no delete on the Pi reaches it."

@@ -988,11 +988,12 @@ func (s *SQLiteStore) init(dbPath string) error {
 	// voice_record: the meeting voice's record (voice_record.go), one row for
 	// each thing an exchange heard, said, called, wrote or sent, and each
 	// reply an agent sent back. It holds the room's words (heard), Wispr's
-	// (said), and text that left the unit (a write, a message) or came into it
-	// (a reply); never a function's arguments. The foreign key deletes a
-	// session's rows with it, in the delete's own transaction, so the
-	// write-ahead log erase that follows the delete covers them; a segment
-	// deletion erases the heard and said rows heard in its segment
+	// (said), text the voice sent or tried to send outside the unit (a write,
+	// a message) and text that came into it (a reply); never a function's
+	// arguments. The foreign key deletes a session's rows with it, in the
+	// delete's own transaction, so the write-ahead log erase that follows
+	// the delete covers them; a segment deletion erases the heard and said
+	// rows heard in its segment
 	// (eraseQuestionsHeardIn). heard_from and heard_to are when the
 	// exchange's words were said, on the wall clock. A session stores a reply
 	// once per Envoy event id: Envoy delivers one again after a failure.

@@ -378,8 +378,9 @@ func TestWALEraseCoversTheVoiceRecord(t *testing.T) {
 // and audio" of a segment leaves, in the record or in any file of the
 // database, the room's words or the voice's of a heard or said row whose
 // heard span overlaps the segment's span on the wall clock; or if it takes a
-// heard row heard in another segment, or a row of another kind: a write and
-// a message left the unit, and the page says so.
+// heard row heard in another segment, or a row of another kind: a write's or
+// a message's text is what was sent outside the unit, a call holds no words,
+// and a reply is an agent's text.
 func TestSegmentDeleteErasesItsVoiceText(t *testing.T) {
 	for _, deletion := range []string{"text", "text and audio"} {
 		t.Run(deletion, func(t *testing.T) {

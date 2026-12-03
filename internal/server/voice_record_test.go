@@ -363,7 +363,8 @@ func TestTheVoiceRecordRouteAnswersAsTheOtherSessionRoutesDo(t *testing.T) {
 
 // TestOpenAPISpecDocumentsTheVoiceRecord fails if the route is not in the
 // API's description, its answers or an exchange's lists are not documented,
-// or the description does not say that a write or a message left the unit.
+// the description does not say that no delete on the Pi reaches a write or a
+// message that left the unit, or left_the_unit is documented as always there.
 func TestOpenAPISpecDocumentsTheVoiceRecord(t *testing.T) {
 	get, _ := dig(t, OpenAPISpec(), "paths", "/api/sessions/{id}/voice-record", "get").(map[string]any)
 	if get == nil {

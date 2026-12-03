@@ -319,16 +319,14 @@ function withoutDeletedText(session: SessionSummary): SessionSummary {
   }
 }
 
-export function applySegmentDeletion(sessionID: string, segmentID: number): void {
-  invalidateSessionDetailRequest(sessionID)
-  summaryDeletionTimes.set(sessionID, Date.now())
-
-  clearLiveSegmentsOf(sessionID)
-
-  // The deletion erased the room's and the voice's words heard in the segment
-  // from the unit's record. The record this tab shows goes now, not at the
-  // next read, which can fail and would then keep it; and a read started
-  // before the deletion is no longer the latest, so its answer is not shown.
+// invalidateVoiceRecord forgets the voice record this tab shows of session
+// sessionID, now: a segment of it was deleted, here or elsewhere, which
+// erased the room's and the voice's words heard in the segment from the
+// unit's record. The record goes now, not at the next read, which can fail
+// and would then keep it; and a read started before is no longer the latest,
+// so its answer is not shown. A session whose record this tab never read
+// starts no read.
+export function invalidateVoiceRecord(sessionID: string): void {
   if (voiceRecordReads.has(sessionID)) {
     voiceRecordReads.set(sessionID, (voiceRecordReads.get(sessionID) ?? 0) + 1)
   }
@@ -337,6 +335,14 @@ export function applySegmentDeletion(sessionID: string, segmentID: number): void
     nextVoiceRecord.delete(sessionID)
     appState.voiceRecord = nextVoiceRecord
   }
+}
+
+export function applySegmentDeletion(sessionID: string, segmentID: number): void {
+  invalidateSessionDetailRequest(sessionID)
+  summaryDeletionTimes.set(sessionID, Date.now())
+
+  clearLiveSegmentsOf(sessionID)
+  invalidateVoiceRecord(sessionID)
 
   const nextByDate = new Map(appState.sessionsByDate)
   for (const [date, sessions] of nextByDate) {

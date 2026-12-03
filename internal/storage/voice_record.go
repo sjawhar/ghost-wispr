@@ -30,7 +30,8 @@ type VoiceItem struct {
 
 // voiceItemKinds are the kinds of row the record keeps: what the room said
 // (heard), what the voice said (said), a function call (call), a write and a
-// message, which left the unit, and an agent's reply.
+// message the voice made or tried to make outside the unit, and an agent's
+// reply.
 var voiceItemKinds = []string{"heard", "said", "call", "write", "message", "reply"}
 
 // spokenKind reports whether a row of kind holds words said in the room or
