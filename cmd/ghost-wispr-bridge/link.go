@@ -235,9 +235,10 @@ type linkAttempt struct {
 
 // run dials the Pi and keeps one link open until ctx ends: at once, then
 // one dial every linkRetry while the link is down, and after a Pi that
-// shares no link version, linkVersionRetry. A dial that lasted longer than
-// linkRetry is followed at once. It logs the first failed dial of a time
-// down, and then every 60th, with the step and the status.
+// shares no link version, linkVersionRetry. The next dial is linkRetry after
+// the last one began, a time it waits for (Until), so a dial that lasted
+// longer than linkRetry is followed at once. It logs the first failed dial
+// of a time down, and then every 60th, with the step and the status.
 func (l *linkClient) run(ctx context.Context) {
 	failed := 0
 	for {
@@ -256,16 +257,16 @@ func (l *linkClient) run(ctx context.Context) {
 			}
 			l.log.Warn(fmt.Sprintf("LINK-DIAL-FAILED step=%s attempts=%d status=%s", a.step, failed, status), "reason", errorReason(a.err))
 		}
-		wait := linkRetry - l.clock.Now().Sub(started)
+		var next <-chan time.Time
 		if a.mismatch {
-			wait = linkVersionRetry
+			next = l.clock.After(linkVersionRetry)
+		} else {
+			next = l.clock.Until(started.Add(linkRetry))
 		}
-		if wait > 0 {
-			select {
-			case <-ctx.Done():
-				return
-			case <-l.clock.After(wait):
-			}
+		select {
+		case <-ctx.Done():
+			return
+		case <-next:
 		}
 	}
 }

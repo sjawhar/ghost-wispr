@@ -450,6 +450,38 @@ func TestThePassesKeepTo30sWhenAPassTakes20s(t *testing.T) {
 	}
 }
 
+// The watcher waits for its next 30 s mark, not for a span from a reading of
+// the clock: with a clock that moves 1 s right after each reading
+// (steppingClock), as a loaded machine can between the reading and the
+// wait, the pass after the first one still waits until +30 s, not +31 s
+// (GPT-6.1 Sol's reading of #229 at d287614f). Control: the wait made as a
+// span from the reading again fails it.
+func TestTheWatchersMarksHoldWhenTheClockMoves(t *testing.T) {
+	clk := newFakeClock(watchStart)
+	cal := &watchCalendar{t: t}
+	_, api := newFakePoolServer(t, 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	deps := watchDeps{Calendar: cal, Pool: api, Clock: &steppingClock{fakeClock: clk, step: time.Second},
+		Log: newLogger(&watchLogBuffer{}, "watcher", slog.LevelDebug)}
+	go func() { done <- runWatch(ctx, watchTestSettings, deps) }()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("runWatch: %v", err)
+			}
+		case <-time.After(clockWaitLimit):
+			t.Errorf("runWatch did not return %v after its context ended", clockWaitLimit)
+		}
+	}()
+	clk.BlockUntil(t, 1)
+	if next, _ := clk.Next(); !next.Equal(watchStart.Add(watchEvery)) {
+		t.Fatalf("after the first pass the next waits until +%v, want +%v: its mark", next.Sub(watchStart), watchEvery)
+	}
+}
+
 // watchRoundTrip answers every request a client sends with the function.
 type watchRoundTrip func(*http.Request) (*http.Response, error)
 

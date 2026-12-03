@@ -120,7 +120,7 @@ func applyRunSpec(ctx context.Context, s *settings, deps *bridgeDeps, env faultE
 	}
 	if spec.has(faultExitBridge) {
 		after := spec.FaultAfterS
-		fire := deps.Clock.After(time.Duration(after) * time.Second)
+		fire := deps.Clock.Until(now.Add(time.Duration(after) * time.Second)) // the start, as readRunSpec judged it
 		go func() {
 			select {
 			case <-fire:

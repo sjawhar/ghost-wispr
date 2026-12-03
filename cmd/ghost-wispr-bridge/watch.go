@@ -142,7 +142,9 @@ type watchDeps struct {
 
 // runWatch makes a pass at once and then one at each watchEvery mark of the
 // clock from its start, until ctx ends. A pass's own time does not move the
-// marks; a pass that runs past a mark is followed at the next one.
+// marks; a pass that runs past a mark is followed at the next one. It waits
+// for the mark itself (Until), so a move of the clock after its reading does
+// not move the mark either.
 //
 //nolint:gocritic // hugeParam: the contract passes watchSettings by value
 func runWatch(ctx context.Context, s watchSettings, deps watchDeps) error {
@@ -159,7 +161,7 @@ func runWatch(ctx context.Context, s watchSettings, deps watchDeps) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-deps.Clock.After(next.Sub(now)):
+		case <-deps.Clock.Until(next):
 		}
 	}
 }

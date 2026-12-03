@@ -672,37 +672,22 @@ func measureOutputLine(t *testing.T, logs *botLogs, id string) (sent, unsent, dr
 	return 0, 0, 0
 }
 
-// measureSteppingClock is a fake clock that moves step forward just after
-// its first reading, as a test's loop that moves the clock can between a
-// caller's reading of it and the caller's wait.
-type measureSteppingClock struct {
-	*fakeClock
-	step time.Duration
-	once sync.Once
-}
-
-func (c *measureSteppingClock) Now() time.Time {
-	now := c.fakeClock.Now()
-	c.once.Do(func() { c.Advance(c.step) })
-	return now
-}
-
 // TestTheMeasuringBotsWaitsHoldTheirTimeWhenTheClockMoves holds that the
 // measuring bot's waits end at the times they wait for, even when the clock
-// moves between their reading of it and their wait: the end-time context
-// (untilEnd), which bounds every step of the call, and the sleep of each
-// step (sleepUntil). A wait made as a span from an earlier reading ends late
-// by the move: on CI's loaded runner, the join read's row of
-// TestTheMeasuringBotKeepsTimeWhileEachStepBlocks saw its end-time context
-// end a whole test step late, and the leave never came. Control: either wait
-// made as a span from a reading fails its case.
+// moves between their reading of it and their wait (steppingClock): the
+// end-time context (untilEnd), which bounds every step of the call, and the
+// sleep of each step (sleepUntil). A wait made as a span from an earlier
+// reading ends late by the move: on CI's loaded runner, the join read's row
+// of TestTheMeasuringBotKeepsTimeWhileEachStepBlocks saw its end-time
+// context end a whole test step late, and the leave never came. Control:
+// either wait made as a span from a reading fails its case.
 func TestTheMeasuringBotsWaitsHoldTheirTimeWhenTheClockMoves(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
 	end := t0.Add(5 * time.Second)
 
 	t.Run("the end-time context ends at the end time", func(t *testing.T) {
 		clk := newFakeClock(t0)
-		m := &measureBot{clock: &measureSteppingClock{fakeClock: clk, step: time.Second}, leaveAt: end}
+		m := &measureBot{clock: &steppingClock{fakeClock: clk, step: time.Second}, leaveAt: end}
 		ctx, stop := m.untilEnd(t.Context())
 		defer stop()
 		clk.Advance(end.Sub(clk.Now()))
@@ -716,7 +701,7 @@ func TestTheMeasuringBotsWaitsHoldTheirTimeWhenTheClockMoves(t *testing.T) {
 	t.Run("a sleep ends at its time", func(t *testing.T) {
 		clk := newFakeClock(t0)
 		woke := make(chan bool, 1)
-		go func() { woke <- sleepUntil(t.Context(), &measureSteppingClock{fakeClock: clk, step: time.Second}, end) }()
+		go func() { woke <- sleepUntil(t.Context(), &steppingClock{fakeClock: clk, step: time.Second}, end) }()
 		clockWaitFor(t, func() bool { _, ok := clk.Next(); return ok }, "the sleep's wait")
 		clk.Advance(end.Sub(clk.Now()))
 		select {

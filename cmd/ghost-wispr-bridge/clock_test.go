@@ -129,6 +129,24 @@ func clockWaitFor(t testing.TB, cond func() bool, format string, args ...any) {
 	}
 }
 
+// steppingClock is a fake clock that moves step forward right after each
+// reading of it, as a loaded machine can between a caller's reading of the
+// clock and the caller's wait. A wait for a time (Until) still ends at that
+// time; a wait made as a span from a reading ends step late. It steps after
+// every reading, not one chosen reading, so the step falls between the wait
+// and whichever reading precedes it, however many readings the code makes
+// before.
+type steppingClock struct {
+	*fakeClock
+	step time.Duration
+}
+
+func (c *steppingClock) Now() time.Time {
+	now := c.fakeClock.Now()
+	c.Advance(c.step)
+	return now
+}
+
 // The watcher's and the bridge's tests read each time bound off this clock,
 // so a waiter must fire at its time and not before.
 func TestFakeClockFiresEachWaiterAtItsTimeAndNotBefore(t *testing.T) {

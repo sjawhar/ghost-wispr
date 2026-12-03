@@ -146,6 +146,26 @@ func TestExitBridgeEndsTheProcessAfterFaultAfterS(t *testing.T) {
 	}
 }
 
+// The exit of exit_bridge is fault_after_s after the bridge's start, the
+// reading against which readRunSpec judged the run spec: a time, not a span
+// from a later point. With a clock that moves 1 s right after each reading
+// (steppingClock), the exit still waits until the start + 600 s, not 601 s.
+// Control: the exit made as a span from its own call again fails it.
+func TestExitBridgeKeepsItsTimeWhenTheClockMoves(t *testing.T) {
+	spec := faultSpec(faultStart.Add(time.Hour), "exit_bridge")
+	spec["fault_after_s"] = 600
+	clk := newFakeClock(faultStart)
+	log := &faultLog{}
+	deps := bridgeDeps{Clock: &steppingClock{fakeClock: clk, step: time.Second}, Log: log.logger()}
+	stop, err := applyRunSpec(t.Context(), &settings{RunSpecFile: faultWriteSpec(t, spec)}, &deps, faultEnv{exit: func(int) {}})
+	if stop || err != nil {
+		t.Fatalf("applyRunSpec = stop %v, err %v; want false, nil", stop, err)
+	}
+	if next, ok := clk.Next(); !ok || !next.Equal(faultStart.Add(600*time.Second)) {
+		t.Fatalf("the exit waits until the start + %v (%v), want + 600 s", next.Sub(faultStart), ok)
+	}
+}
+
 // Each of the faults that change the bot's life sets its own flag of
 // faultSet and no other; every run spec sets LeaveAt to its end time, and
 // UseLogin to its use_login, on by default (the sign-in contract, section

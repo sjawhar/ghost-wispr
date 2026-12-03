@@ -660,6 +660,29 @@ func TestTheLinkDialsAtOnceThenEvery1sWhileDown(t *testing.T) {
 	}
 }
 
+// C2: the dial after a refused one comes 1 s after the refused dial began,
+// a time, not a span from a reading of the clock: with a clock that moves
+// 250 ms right after each reading (steppingClock), as a loaded machine can
+// between the reading and the wait, the next dial still waits until +1 s,
+// not +1.25 s (GPT-6.1 Sol's reading of #229 at d287614f). Control: the
+// retry made as a span from the reading again fails it.
+func TestTheLinkRetryHoldsItsTimeWhenTheClockMoves(t *testing.T) {
+	ca := newLinkCA(t)
+	pi := startLinkPi(t, ca, linkPiName, nil)
+	md := startLinkMetadata(t)
+	pi.setRefuse(http.StatusServiceUnavailable)
+	clk := newFakeClock(botT0)
+	s := linkSettings(pi, md)
+	l := newLinkClient(&s, pi.ca.roots, &steppingClock{fakeClock: clk, step: 250 * time.Millisecond}, newLogger(&botLogs{}, "bridge", slog.LevelDebug))
+	runLink(t, l)
+
+	linkUpgradesAfter(t, pi, 1) // the first dial, at once, refused
+	clk.BlockUntil(t, 1)
+	if next, _ := clk.Next(); !next.Equal(botT0.Add(time.Second)) {
+		t.Fatalf("after the refused dial the next waits until +%v, want +1s: 1 s after the refused dial began", next.Sub(botT0))
+	}
+}
+
 // C2: with no link version in common, the Pi sends its hello, reads the
 // bridge's, and closes with 4001 and the reason link_version; the bridge
 // then dials again after 60 s, not 1 s.
