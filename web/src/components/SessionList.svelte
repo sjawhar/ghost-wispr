@@ -106,9 +106,9 @@
 
   async function handleSegmentNotFound(sessionID: string, segmentID: number): Promise<boolean> {
     clearSearch()
-    // The segment is gone (404) or may be gone (a delete whose commit is
-    // uncertain): its deletion may have erased words from the voice record,
-    // whatever the refresh below brings back.
+    // The segment is gone or may be gone (a 404, or a failed delete that may
+    // have committed). If it is gone, its deletion erased words from the
+    // voice record, whatever the refresh below brings back.
     invalidateVoiceRecord(sessionID)
     try {
       await onRefreshSession(sessionID)
