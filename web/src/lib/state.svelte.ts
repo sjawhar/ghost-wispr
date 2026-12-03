@@ -320,9 +320,10 @@ function withoutDeletedText(session: SessionSummary): SessionSummary {
 }
 
 // invalidateVoiceRecord forgets the voice record this tab shows of session
-// sessionID, now: a segment of it was deleted, here or elsewhere, which
-// erased the room's and the voice's words heard in the segment from the
-// unit's record. The record goes now, not at the next read, which can fail
+// sessionID, now: a segment of it was deleted, or may have been (a 404, or a
+// delete whose commit is uncertain), here or elsewhere, which erases the
+// room's and the voice's words heard in the segment from the unit's record.
+// The record goes now, not at the next read, which can fail
 // and would then keep it; and a read started before is no longer the latest,
 // so its answer is not shown. A session whose record this tab never read
 // starts no read.
