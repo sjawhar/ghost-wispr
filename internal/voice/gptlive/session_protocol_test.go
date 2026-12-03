@@ -83,10 +83,10 @@ func TestHoldDropsAwaitingDelegationBeforeSpeechStarts(t *testing.T) {
 	conversation.HoldAudio(false)
 }
 
-func TestResponseFailureAndIncompletePlayTheErrorSound(t *testing.T) {
+func TestResponseFailureAndIncompleteReportErrorsToTheLoop(t *testing.T) {
 	for _, terminal := range []string{"failed", "incomplete"} {
 		t.Run(terminal, func(t *testing.T) {
-			conversation, conn, _, fixture := open(t)
+			conversation, conn, _, _ := open(t)
 			defer closeConversation(t, conversation)
 
 			conn.DelegationCreated("delegation-1", "response-1")
@@ -96,9 +96,9 @@ func TestResponseFailureAndIncompletePlayTheErrorSound(t *testing.T) {
 			} else {
 				conn.ResponseIncomplete("delegation-1", "backend_incomplete")
 			}
-			waitEvent(t, conversation, voice.Err)
-			if !samePrefix(fixture.stream.waitFrame(t), voice.ErrorChime()) {
-				t.Fatalf("response %s did not play the error chime", terminal)
+			event := waitEvent(t, conversation, voice.Err)
+			if event.Err == nil || !strings.Contains(event.Err.Error(), "backend_"+terminal) {
+				t.Fatalf("response %s error = %v", terminal, event.Err)
 			}
 		})
 	}

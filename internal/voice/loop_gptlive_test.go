@@ -50,19 +50,23 @@ type observed struct {
 	out          chan voice.TalkEvent
 	ignoreHold   bool
 	muteOnSpeech bool
+	beforeError  func()
 
 	mu      sync.Mutex
 	handled []voice.TalkEventKind
 	holds   []bool
 }
 
-func observe(c voice.Conversation, ignoreHold, muteOnSpeech bool) *observed {
-	o := &observed{Conversation: c, out: make(chan voice.TalkEvent), ignoreHold: ignoreHold, muteOnSpeech: muteOnSpeech}
+func observe(c voice.Conversation, ignoreHold, muteOnSpeech bool, beforeError func()) *observed {
+	o := &observed{Conversation: c, out: make(chan voice.TalkEvent), ignoreHold: ignoreHold, muteOnSpeech: muteOnSpeech, beforeError: beforeError}
 	go func() {
 		defer close(o.out)
 		for e := range c.Events() {
 			if o.muteOnSpeech && e.Kind == voice.SpeechStarted {
 				_ = c.Mute(true)
+			}
+			if e.Kind == voice.Err && o.beforeError != nil {
+				o.beforeError()
 			}
 			o.out <- e
 			o.out <- voice.TalkEvent{}
@@ -116,7 +120,7 @@ func (v liveVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation
 	if err != nil {
 		return nil, err
 	}
-	o := observe(c, v.r.ignoreHold, v.r.muteOnSpeech)
+	o := observe(c, v.r.ignoreHold, v.r.muteOnSpeech, v.r.beforeError)
 	v.r.opened <- o
 	return o, nil
 }
@@ -323,6 +327,7 @@ type liveRig struct {
 	opened       chan *observed
 	ignoreHold   bool
 	muteOnSpeech bool
+	beforeError  func()
 
 	mu       sync.Mutex
 	session  string
@@ -839,5 +844,64 @@ func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 				t.Errorf("timing lines %v, want a stop line", r.timing())
 			}
 		})
+	}
+}
+
+func TestGPTLiveBackendErrorPlaysExactlyOneChime(t *testing.T) {
+	sessionChime := make(chan struct{}, 1)
+	r := newLiveRig(t, func(r *liveRig) {
+		// Let any session-owned sound end before the loop handles Err.
+		// Contiguous playbacks share one Output speech, which would otherwise
+		// hide the second sound.
+		r.beforeError = func() {
+			select {
+			case <-sessionChime:
+			case <-time.After(time.Second):
+			}
+		}
+	})
+	wakeEnded := make(chan struct{}, 1)
+	remove := r.out.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input == audio.InputChime && !e.Started {
+			select {
+			case wakeEnded <- struct{}{}:
+			default:
+			}
+		}
+	})
+	c := r.wake("what is happening?")
+	select {
+	case <-wakeEnded:
+	case <-time.After(liveWait):
+		t.Fatal("control: the wake chime never ended")
+	}
+	remove()
+
+	var mu sync.Mutex
+	starts := 0
+	t.Cleanup(r.out.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input == audio.InputChime && e.Started {
+			mu.Lock()
+			starts++
+			mu.Unlock()
+		}
+		if e.Input == audio.InputChime && !e.Started {
+			select {
+			case sessionChime <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	c.Error("backend_failed")
+	waitUntil(t, "the loop to handle the backend error", func() bool { return c.obs.count(voice.Err) == 1 })
+	waitUntil(t, "the loop's error timing", func() bool { return slices.Contains(r.timing(), "error_sound") })
+	// Both owners start asynchronously. Observe past the whole error sound,
+	// not just its first frame, so a second playback cannot evade the check.
+	time.Sleep(time.Second)
+	mu.Lock()
+	got := starts
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("backend error began %d InputChime speeches, want exactly 1", got)
 	}
 }

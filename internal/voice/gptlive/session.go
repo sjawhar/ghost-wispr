@@ -942,11 +942,6 @@ func (s *session) backendError(code string) {
 	}
 	now := time.Now()
 	s.emit(&voice.TalkEvent{Kind: voice.Err, Err: fmt.Errorf("gptlive: backend %s", code), At: now})
-	go func() {
-		playback := s.start.Out.Begin(audio.InputChime, nil)
-		_ = playback.WriteAll(s.ctx, voice.ErrorChime(), voice.ChimeFormat)
-		_ = playback.Drain(s.ctx)
-	}()
 }
 
 func (s *session) Mute(muted bool) error {

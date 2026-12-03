@@ -409,3 +409,128 @@ func TestTurningTheVoiceOffClosesTheSessionAndHearsNoWake(t *testing.T) {
 		}
 	}
 }
+
+func TestSaidFragmentsMakeOneRowPerSpeech(t *testing.T) {
+	for _, lc := range lifecycles {
+		t.Run(lc.name, func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			c := r.wake("what is happening?")
+			c.send(TalkEvent{Kind: SpeechStarted, Speech: 11})
+			for _, text := range []string{"It is", "in review.", "It ships Friday."} {
+				c.send(TalkEvent{Kind: Said, Speech: 11, Text: text})
+			}
+			c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
+			drainRecord(t, r)
+			rows := r.rec.rows("said")
+			if len(rows) != 1 {
+				t.Fatalf("three transcript fragments made %d said rows, want 1 joined row", len(rows))
+			}
+			if rows[0].Text != "It is in review. It ships Friday." || rows[0].Exchange != 1 || rows[0].SessionID != "sess-1" {
+				t.Fatalf("joined row = %+v", rows[0])
+			}
+			c.say(t, "Anything else?")
+			drainRecord(t, r)
+			if rows = r.rec.rows("said"); len(rows) != 2 || rows[1].Text != "Anything else?" {
+				t.Fatalf("a separate speech did not get its own row: %+v", rows)
+			}
+		})
+	}
+}
+
+func TestPendingSaidFlushesAtCloseBoundaries(t *testing.T) {
+	for _, boundary := range []struct {
+		name string
+		end  func(*loopRig, *fakeTalk)
+	}{
+		{"speech ended", func(_ *loopRig, c *fakeTalk) { c.send(TalkEvent{Kind: SpeechEnded, Speech: 11}) }},
+		{"exchange ended", func(r *loopRig, _ *fakeTalk) { r.quiet() }},
+		{"session closed", func(_ *loopRig, c *fakeTalk) { c.send(TalkEvent{Kind: Closed}) }},
+		{"events closed", func(_ *loopRig, c *fakeTalk) { c.endEvents() }},
+		{"consent stop", func(r *loopRig, _ *fakeTalk) { r.l.Stop("button") }},
+	} {
+		t.Run(boundary.name, func(t *testing.T) {
+			r := newLoopRig(t, true, nil)
+			c := r.wake("what is happening?")
+			c.send(TalkEvent{Kind: Said, Speech: 11, Text: "It is"})
+			c.send(TalkEvent{Kind: Said, Speech: 11, Text: "in review."})
+			drainRecord(t, r)
+			if rows := r.rec.rows("said"); len(rows) != 0 {
+				t.Fatalf("unfinished speech wrote %d rows before its boundary", len(rows))
+			}
+			boundary.end(r, c)
+			eventually(t, "the joined said row at the boundary", func() bool { return len(r.rec.rows("said")) > 0 })
+			drainRecord(t, r)
+			if rows := r.rec.rows("said"); len(rows) != 1 || rows[0].Text != "It is in review." {
+				t.Fatalf("boundary rows = %+v, want one joined row", rows)
+			}
+		})
+	}
+}
+
+func TestDeletesClearPendingSaid(t *testing.T) {
+	for _, lc := range lifecycles {
+		for _, del := range []struct {
+			name string
+			run  func(*Loop)
+		}{
+			{"segments", func(l *Loop) { l.SegmentsDeleted("sess-1") }},
+			{"session", func(l *Loop) { l.SessionsDeleted([]string{"sess-1"}) }},
+		} {
+			t.Run(lc.name+"/"+del.name, func(t *testing.T) {
+				r := newLoopRig(t, lc.keeps, nil)
+				c := r.wake("what is happening?")
+				c.send(TalkEvent{Kind: Said, Speech: 11, Text: "ERASE-MARK"})
+				del.run(r.l)
+				if lc.keeps {
+					c.send(TalkEvent{Kind: SpeechEnded, Speech: 11})
+					r.quiet()
+				}
+				eventually(t, "the deleted conversation to close", c.isClosed)
+				drainRecord(t, r)
+				if rows := r.rec.rows("said"); len(rows) != 0 {
+					t.Fatalf("pending deleted words reached the record: %+v", rows)
+				}
+			})
+		}
+	}
+}
+
+func drainRecord(t *testing.T, r *loopRig) {
+	t.Helper()
+	done := make(chan struct{})
+	r.l.effects.push(func() { close(done) })
+	select {
+	case <-done:
+	case <-time.After(testWait):
+		t.Fatal("the record effects queue did not drain")
+	}
+}
+
+func TestPendingSaidKeepsSpeechOwnersAndExchangesSeparate(t *testing.T) {
+	r := newLoopRig(t, true, nil)
+	c := r.wake("what is happening?")
+	c.send(TalkEvent{Kind: Said, Speech: 0, Text: "First"})
+	c.send(TalkEvent{Kind: Said, Speech: 12, Text: "Second"})
+	c.send(TalkEvent{Kind: Said, Speech: 0, Text: "owner."})
+	c.send(TalkEvent{Kind: Said, Speech: 12, Text: "owner."})
+	c.send(TalkEvent{Kind: SpeechEnded, Speech: 0})
+	drainRecord(t, r)
+	if rows := r.rec.rows("said"); len(rows) != 1 || rows[0].Text != "First owner." {
+		t.Fatalf("ending one owner wrote other owners' words: %+v", rows)
+	}
+	c.send(TalkEvent{Kind: SpeechEnded, Speech: 12})
+	drainRecord(t, r)
+	if rows := r.rec.rows("said"); len(rows) != 2 || rows[1].Text != "Second owner." {
+		t.Fatalf("the other owner lost its pending words: %+v", rows)
+	}
+	r.quiet()
+	eventually(t, "the kept session muted", c.muted)
+	r.hear("Wispr, when does it ship?", true)
+	eventually(t, "the kept session unmuted", func() bool { return !c.muted() })
+	c.send(TalkEvent{Kind: Said, Speech: 0, Text: "Next exchange."})
+	c.send(TalkEvent{Kind: SpeechEnded, Speech: 0})
+	drainRecord(t, r)
+	if rows := r.rec.rows("said"); len(rows) != 3 || rows[2].Exchange != 2 || rows[2].Text != "Next exchange." {
+		t.Fatalf("the next exchange reused an earlier aggregate: %+v", rows)
+	}
+}

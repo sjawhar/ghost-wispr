@@ -1,7 +1,6 @@
 package gptlive_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -204,17 +203,16 @@ func TestEveryPendingCallGetsAResultBeforeContinuing(t *testing.T) {
 	conn.Expect(t, gptlivetest.ResponseCreate)
 }
 
-func TestABackendErrorPlaysTheErrorSound(t *testing.T) {
-	conversation, conn, _, fixture := open(t, function("dispatch_search"))
+func TestABackendErrorReportsItsCodeToTheLoop(t *testing.T) {
+	conversation, conn, _, _ := open(t, function("dispatch_search"))
 	defer closeConversation(t, conversation)
 
 	conn.DelegationCreated("delegation-1", "response-1")
 	conn.ResponseCreated("delegation-1", "response-1")
 	conn.ResponseFailed("delegation-1", "backend_failed")
-	waitEvent(t, conversation, voice.Err)
-	frame := fixture.stream.waitFrame(t)
-	if !samePrefix(frame, voice.ErrorChime()) {
-		t.Fatal("backend error did not play the error chime")
+	event := waitEvent(t, conversation, voice.Err)
+	if event.Err == nil || !strings.Contains(event.Err.Error(), "backend_failed") {
+		t.Fatalf("backend error = %v, want backend_failed for the loop", event.Err)
 	}
 }
 
@@ -485,25 +483,3 @@ func (s *testStream) Write(frame []int16) error {
 
 func (*testStream) Close() error       { return nil }
 func (*testStream) Drop() (int, error) { return 0, nil }
-
-func (s *testStream) waitFrame(t *testing.T) []byte {
-	t.Helper()
-	select {
-	case frame := <-s.frames:
-		bytes := make([]byte, len(frame)*2)
-		for i, sample := range frame {
-			bytes[2*i], bytes[2*i+1] = byte(sample), byte(sample>>8)
-		}
-		return bytes
-	case <-time.After(testWait):
-		t.Fatal("the output played no frame")
-		return nil
-	}
-}
-
-func samePrefix(got, want []byte) bool {
-	if len(got) > len(want) {
-		got = got[:len(want)]
-	}
-	return len(got) > 0 && bytes.Equal(got, want[:len(got)])
-}

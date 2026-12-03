@@ -219,6 +219,7 @@ type loopExchange struct {
 	finals             []string
 	interim            string
 	heardFrom, heardTo time.Time
+	said               []*loopSaid // transcript fragments, grouped by speech owner
 
 	// The quiet that ends it.
 	wordAfterWake bool
@@ -263,6 +264,13 @@ type loopRow struct{ id int64 }
 type loopRowItem struct {
 	item storage.VoiceItem
 	row  *loopRow
+}
+
+// loopSaid holds one speech's words until its end or an exchange close.
+type loopSaid struct {
+	speech uint64
+	at     time.Time
+	text   strings.Builder
 }
 
 // loopSound is a sound the loop plays.
@@ -979,12 +987,26 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 	case Said:
 		l.addOwnLocked(e.Text, now)
 		l.heldSpeechLocked(tk, e.Speech)
-		// Its span is its exchange's heard span, by which a segment delete of
-		// the request erases the answer too (K5); with none, no row: the
-		// record refuses one no delete could find.
 		if ex != nil && !tk.noRows && !ex.heardFrom.IsZero() && !ex.heardTo.IsZero() {
-			from, to := ex.heardFrom, ex.heardTo
-			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: now, Text: e.Text, HeardFrom: &from, HeardTo: &to}, nil)
+			text := strings.TrimSpace(e.Text)
+			if text == "" {
+				break
+			}
+			var said *loopSaid
+			for _, pending := range ex.said {
+				if pending.speech == e.Speech {
+					said = pending
+					break
+				}
+			}
+			if said == nil {
+				said = &loopSaid{speech: e.Speech, at: now}
+				ex.said = append(ex.said, said)
+			}
+			if said.text.Len() != 0 {
+				said.text.WriteByte(' ')
+			}
+			said.text.WriteString(text)
 		}
 	case SpeechStarted:
 		tk.speaking, tk.speechID = true, e.Speech
@@ -996,6 +1018,9 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 			l.armQuietLocked(ex)
 		}
 	case SpeechEnded:
+		if ex != nil {
+			l.flushSaidLocked(ex, &e.Speech)
+		}
 		tk.speaking = false
 		// Only a speech the room heard can echo back: a held one's end
 		// opens no echo window.
@@ -1026,6 +1051,29 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 	}
 	if !tk.inExchange {
 		l.checkSoonLocked(tk)
+	}
+}
+
+// flushSaidLocked writes the speech's joined words, or all pending speeches
+// at a close boundary when speech is nil. Its request span lets a segment
+// delete erase the answer too. Deleted or discarded words never get a row.
+func (l *Loop) flushSaidLocked(ex *loopExchange, speech *uint64) {
+	pending := ex.said
+	ex.said = pending[:0]
+	for _, said := range pending {
+		if speech != nil && said.speech != *speech {
+			ex.said = append(ex.said, said)
+			continue
+		}
+		if ex.deleted || ex.talk.noRows || ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
+			continue
+		}
+		from, to := ex.heardFrom, ex.heardTo
+		l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: said.text.String(), HeardFrom: &from, HeardTo: &to}, nil)
+	}
+	clear(pending[len(ex.said):])
+	if len(ex.said) == 0 {
+		ex.said = nil
 	}
 }
 
@@ -1241,6 +1289,7 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 	l.cfg.Tap.CloseOut()
 	l.logf("voice: exchange ended (%s)", reason)
 	tk := ex.talk
+	l.flushSaidLocked(ex, nil)
 	if text, from, to := ex.heardText(); text != "" && !from.IsZero() && !to.IsZero() && (tk == nil || !tk.noRows) {
 		l.rowLocked(ex, &storage.VoiceItem{Kind: "heard", At: ex.openedAt, Text: text, HeardFrom: &from, HeardTo: &to}, nil)
 	}
@@ -1374,6 +1423,7 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	clear(tk.calls)
 	tk.keptBack = nil
 	for _, ex := range tk.exchanges {
+		l.flushSaidLocked(ex, nil)
 		ex.waiting = nil
 		ex.dropHeard() // no call of its exchanges can come now
 	}
@@ -1427,6 +1477,9 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 func (l *Loop) closeNowLocked(tk *talk, discard bool) {
 	if discard {
 		tk.discard = true
+		for _, ex := range tk.exchanges {
+			ex.said = nil
+		}
 	}
 	if !tk.draining {
 		return
@@ -1870,6 +1923,7 @@ func (ex *loopExchange) heardText() (string, time.Time, time.Time) {
 // dropHeard forgets what the room said in ex.
 func (ex *loopExchange) dropHeard() {
 	ex.finals, ex.interim, ex.heardFrom, ex.heardTo = nil, "", time.Time{}, time.Time{}
+	ex.said = nil
 }
 
 func (l *Loop) keepRecentLocked(t *Transcript, now time.Time) {
