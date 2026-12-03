@@ -260,6 +260,7 @@ type jumpClock struct{ off atomic.Int64 }
 
 func (c *jumpClock) Now() time.Time                         { return time.Now().Add(time.Duration(c.off.Load())) }
 func (c *jumpClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+func (c *jumpClock) Until(t time.Time) <-chan time.Time     { return time.After(t.Sub(c.Now())) }
 
 // ticker ticks in real time, as realClock's does (realTimeClock).
 func (c *jumpClock) ticker(d time.Duration) (<-chan time.Time, func()) {

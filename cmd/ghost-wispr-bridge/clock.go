@@ -4,16 +4,20 @@ import "time"
 
 // clock is the bridge's and the watcher's time: realClock in production, and
 // fakeClock (clock_test.go) in tests, so each time bound is tested without
-// waiting for it.
+// waiting for it. Until waits for a time, not a span: a wait computed from
+// an earlier Now runs late by whatever passed between the two calls, which
+// on a test's clock can be a whole step of it.
 type clock interface {
 	Now() time.Time
 	After(d time.Duration) <-chan time.Time
+	Until(t time.Time) <-chan time.Time
 }
 
 type realClock struct{}
 
 func (realClock) Now() time.Time                         { return time.Now() }
 func (realClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
+func (realClock) Until(t time.Time) <-chan time.Time     { return time.After(time.Until(t)) }
 
 // ticker ticks every d in real time (realTimeClock).
 func (realClock) ticker(d time.Duration) (<-chan time.Time, func()) {

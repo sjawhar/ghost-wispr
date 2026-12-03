@@ -17,7 +17,9 @@ import (
 	"time"
 )
 
-// mainTestEnv is a full set of C6's bridge settings, with neutral values.
+// mainTestEnv is a full set of C6's bridge settings, with neutral values,
+// and the test pool's: its delegated scope and its sign-in front (the
+// sign-in contract, section 1).
 func mainTestEnv() map[string]string {
 	return map[string]string{
 		"BRIDGE_PI_ADDRESS":        "100.64.0.7",
@@ -37,6 +39,8 @@ func mainTestEnv() map[string]string {
 		"BRIDGE_HEALTH_PORT":       "9082",
 		"BRIDGE_RUN_SPEC_FILE":     "/run-spec/spec.json",
 		"BRIDGE_PROBE_DNS_ADDRESS": "10.126.0.2:53",
+		"BRIDGE_DELEGATION_SCOPE":  "https://www.googleapis.com/auth/meetings.space.created",
+		"GHOST_WISPR_SIGNIN_FRONT": "1",
 	}
 }
 
@@ -67,6 +71,9 @@ func TestSettingsFromEnvReadsEachBridgeSetting(t *testing.T) {
 		HealthPort:      9082,
 		RunSpecFile:     "/run-spec/spec.json",
 		ProbeDNSAddress: "10.126.0.2:53",
+		DelegationScope: mainDelegationScope, // the callfault build's alone
+		SigninFront:     true,
+		SigninFrontAddr: "127.0.0.1:8443",
 		MetadataURL:     "http://metadata.google.internal",
 	}
 	if !reflect.DeepEqual(got, want) {

@@ -30,9 +30,6 @@ const audioSocketPath = "/attendee/audio/"
 // about 1 KB (bots/websocket_payloads.py:35-67).
 const audioSocketReadLimit = 64 << 10
 
-// audioSocketWriteWait bounds one write to Attendee's bot.
-const audioSocketWriteWait = 2 * time.Second
-
 // audioIn is one audio message from Attendee's bot.
 type audioIn struct {
 	Mixed         bool   // realtime_audio.mixed (24 kHz); false: per_participant (16 kHz)
@@ -45,17 +42,28 @@ type audioIn struct {
 // errAudioSocketDown is SendBotOutput's error while no bot is connected.
 var errAudioSocketDown = errors.New("no bot is connected to the audio socket")
 
+// botOutput is an audio socket as a bot's player uses it: it takes the
+// socket of the bot of a nonce, and sends 24 kHz PCM16 to that bot's
+// microphone. The audioSocket is one; measure_bot's bot has its own.
+type botOutput interface {
+	Register(nonce string)
+	Retire(nonce string)
+	SendBotOutput(pcm []int16, by time.Time) error
+}
+
 // audioSocket is the socket Attendee's bot dials, once for its mixed and its
 // per-participant audio (bots/bot_controller/bot_websocket_client_manager.py:
 // 9-44, one client for equal URLs). It takes a connection only on the socket
-// secret of the one nonce registered with Register, the call's bot's (one
-// call at a time), sends each audio message it reads on its channel with
-// that nonce, and writes nothing but realtime_audio.bot_output messages:
-// Attendee logs any other message at ERROR, the message included
+// secret of the one nonce registered with Register: the call's bot's (one
+// call at a time), or on measure_bot's socket the measuring bot's. It sends
+// each audio message it reads on its channel with that nonce, or drops it
+// with no channel, and writes nothing but realtime_audio.bot_output
+// messages: Attendee logs any other message at ERROR, the message included
 // (bots/bot_controller/bot_controller.py:1946-1967).
 type audioSocket struct {
-	key      []byte
-	in       chan<- audioIn
+	path     string         // the socket's path, which the socket secret follows
+	key      []byte         // BRIDGE_KEY
+	in       chan<- audioIn // nil: the socket drops what the bot sends
 	now      func() time.Time
 	upgrader websocket.Upgrader
 
@@ -70,10 +78,11 @@ type audioSocket struct {
 	out     []byte
 }
 
-// newAudioSocket makes the socket. bridgeKey is BRIDGE_KEY; in gets each
-// audio message, and the socket blocks on it; now is the bridge's clock.
+// newAudioSocket makes the call's bot's socket, on audioSocketPath.
+// bridgeKey is BRIDGE_KEY; in gets each audio message, and the socket blocks
+// on it; now is the bridge's clock.
 func newAudioSocket(bridgeKey []byte, in chan<- audioIn, now func() time.Time) *audioSocket {
-	return &audioSocket{key: bridgeKey, in: in, now: now}
+	return &audioSocket{path: audioSocketPath, key: bridgeKey, in: in, now: now}
 }
 
 // Register takes the socket of the bot of nonce alone: the bridge calls it
@@ -129,7 +138,7 @@ func (s *audioSocket) taken(secret string) (string, bool) {
 // secret. A newer connection of that bot replaces an older one: Attendee
 // dials again after a failure.
 func (s *audioSocket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	secret, ok := strings.CutPrefix(r.URL.Path, audioSocketPath)
+	secret, ok := strings.CutPrefix(r.URL.Path, s.path)
 	if !ok || secret == "" {
 		http.NotFound(w, r)
 		return
@@ -209,6 +218,9 @@ func (s *audioSocket) read(ctx context.Context, conn *websocket.Conn, nonce stri
 		if _, err := buf.ReadFrom(r); err != nil {
 			return
 		}
+		if s.in == nil {
+			continue
+		}
 		msg.Trigger, msg.Data.Chunk, msg.Data.ParticipantUUID = msg.Trigger[:0], msg.Data.Chunk[:0], ""
 		if err := json.Unmarshal(buf.Bytes(), &msg); err != nil {
 			continue
@@ -248,9 +260,11 @@ func (s *audioSocket) read(ctx context.Context, conn *websocket.Conn, nonce stri
 
 // SendBotOutput sends pcm, 24 kHz PCM16 mono, to the bot's microphone as one
 // realtime_audio.bot_output message (Attendee's realtime audio docs;
-// bots/bot_controller/bot_controller.py:1949-1952). It is an error while no
-// bot is connected; a failed write closes the connection.
-func (s *audioSocket) SendBotOutput(pcm []int16) error {
+// bots/bot_controller/bot_controller.py:1949-1952). The write must end by
+// by, a time on the bridge's clock, or it fails. It is an error while no bot
+// is connected; a failed write closes the connection, which a cut-off frame
+// leaves unusable.
+func (s *audioSocket) SendBotOutput(pcm []int16, by time.Time) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
@@ -268,7 +282,7 @@ func (s *audioSocket) SendBotOutput(pcm []int16) error {
 	s.out = append(s.out, `","sample_rate":`...)
 	s.out = strconv.AppendInt(s.out, botMixedRate, 10)
 	s.out = append(s.out, "}}"...)
-	_ = conn.SetWriteDeadline(time.Now().Add(audioSocketWriteWait))
+	_ = conn.SetWriteDeadline(time.Now().Add(by.Sub(s.now())))
 	if err := conn.WriteMessage(websocket.TextMessage, s.out); err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("write bot output: %w", err)
@@ -301,11 +315,11 @@ func loadAudioCert(certPEM, keyFile string) (*tls.Certificate, error) {
 	return &cert, nil
 }
 
-// serveAudioSocket serves s over TLS with cert on ln until ctx ends, then
-// closes the bot's connection and the server.
-func serveAudioSocket(ctx context.Context, ln net.Listener, cert *tls.Certificate, s *audioSocket, log *slog.Logger) error {
+// serveAudioSocket serves s, and each socket of more on its own path, over
+// TLS with cert on ln until ctx ends, then closes each bot's connection and
+// the server.
+func serveAudioSocket(ctx context.Context, ln net.Listener, cert *tls.Certificate, s *audioSocket, log *slog.Logger, more ...*audioSocket) error {
 	mux := http.NewServeMux()
-	mux.Handle("GET "+audioSocketPath, s)
 	srv := newServer(ctx, "audio_socket", mux, log)
 	srv.TLSConfig = &tls.Config{
 		MinVersion:   tls.VersionTLS12,
@@ -313,7 +327,10 @@ func serveAudioSocket(ctx context.Context, ln net.Listener, cert *tls.Certificat
 		NextProtos:   []string{"http/1.1"}, // a WebSocket needs HTTP/1.1
 	}
 	srv.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){}
-	// A WebSocket is a hijacked connection, which Shutdown leaves open.
-	srv.RegisterOnShutdown(s.closeConn)
+	for _, sock := range append([]*audioSocket{s}, more...) {
+		mux.Handle("GET "+sock.path, sock)
+		// A WebSocket is a hijacked connection, which Shutdown leaves open.
+		srv.RegisterOnShutdown(sock.closeConn)
+	}
 	return serveUntil(ctx, srv, func() error { return srv.ServeTLS(ln, "", "") }, log, "audio_socket")
 }

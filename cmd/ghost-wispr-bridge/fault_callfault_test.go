@@ -5,13 +5,26 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// mainDelegationScope is the delegated scope that settingsFromEnv reads from
+// mainTestEnv: BRIDGE_DELEGATION_SCOPE, which the callfault build requires
+// (the sign-in contract, section 1).
+const mainDelegationScope = "https://www.googleapis.com/auth/meetings.space.created"
+
+// mainMeasureSocketAnswer is serveBridge's answer to a POST at measure_bot's
+// socket path: 405, as the callfault build mounts that socket there for GET
+// alone.
+const mainMeasureSocketAnswer = http.StatusMethodNotAllowed
 
 // faultLog is a botLogs read by severity too.
 type faultLog struct{ botLogs }
@@ -133,26 +146,54 @@ func TestExitBridgeEndsTheProcessAfterFaultAfterS(t *testing.T) {
 	}
 }
 
+// The exit of exit_bridge is fault_after_s after the bridge's start, the
+// reading against which readRunSpec judged the run spec: a time, not a span
+// from a later point. With a clock that moves 1 s right after each reading
+// (steppingClock), the exit still waits until the start + 600 s, not 601 s.
+// Control: the exit made as a span from its own call again fails it.
+func TestExitBridgeKeepsItsTimeWhenTheClockMoves(t *testing.T) {
+	spec := faultSpec(faultStart.Add(time.Hour), "exit_bridge")
+	spec["fault_after_s"] = 600
+	clk := newFakeClock(faultStart)
+	log := &faultLog{}
+	deps := bridgeDeps{Clock: &steppingClock{fakeClock: clk, step: time.Second}, Log: log.logger()}
+	stop, err := applyRunSpec(t.Context(), &settings{RunSpecFile: faultWriteSpec(t, spec)}, &deps, faultEnv{exit: func(int) {}})
+	if stop || err != nil {
+		t.Fatalf("applyRunSpec = stop %v, err %v; want false, nil", stop, err)
+	}
+	if next, ok := clk.Next(); !ok || !next.Equal(faultStart.Add(600*time.Second)) {
+		t.Fatalf("the exit waits until the start + %v (%v), want + 600 s", next.Sub(faultStart), ok)
+	}
+}
+
 // Each of the faults that change the bot's life sets its own flag of
-// faultSet and no other; every run spec sets LeaveAt to its end time; and
-// none of them starts a probe or an exit.
+// faultSet and no other; every run spec sets LeaveAt to its end time, and
+// UseLogin to its use_login, on by default (the sign-in contract, section
+// 3); and none of them starts a probe or an exit.
 func TestEachBotFaultSetsOnlyItsFlag(t *testing.T) {
 	end := faultStart.Add(90 * time.Minute)
 	for _, tc := range []struct {
-		fault string
-		want  faultSet
+		fault    string
+		useLogin any // the run spec's use_login; nil: none
+		want     faultSet
 	}{
-		{"", faultSet{LeaveAt: end}},
-		{"chat_check_always_passes", faultSet{ChatCheckAlwaysPasses: true, LeaveAt: end}},
-		{"notice_join_only", faultSet{NoticeJoinOnly: true, LeaveAt: end}},
-		{"long_lines", faultSet{LongLines: true, LeaveAt: end}},
+		{"", nil, faultSet{LeaveAt: end, UseLogin: true}},
+		{"", false, faultSet{LeaveAt: end}},
+		{"", true, faultSet{LeaveAt: end, UseLogin: true}},
+		{"chat_check_always_passes", nil, faultSet{ChatCheckAlwaysPasses: true, LeaveAt: end, UseLogin: true}},
+		{"notice_join_only", nil, faultSet{NoticeJoinOnly: true, LeaveAt: end, UseLogin: true}},
+		{"long_lines", false, faultSet{LongLines: true, LeaveAt: end}},
 	} {
-		t.Run("fault="+tc.fault, func(t *testing.T) {
+		t.Run(fmt.Sprintf("fault=%s use_login=%v", tc.fault, tc.useLogin), func(t *testing.T) {
 			var faults []string
 			if tc.fault != "" {
 				faults = []string{tc.fault}
 			}
-			r := faultApply(t, &settings{RunSpecFile: faultWriteSpec(t, faultSpec(end, faults...))}, faultEnv{})
+			spec := faultSpec(end, faults...)
+			if tc.useLogin != nil {
+				spec["use_login"] = tc.useLogin
+			}
+			r := faultApply(t, &settings{RunSpecFile: faultWriteSpec(t, spec)}, faultEnv{})
 			if r.stop || r.err != nil {
 				t.Fatalf("applyRunSpec = stop %v, err %v; want false, nil", r.stop, r.err)
 			}
@@ -173,13 +214,45 @@ func TestEachBotFaultSetsOnlyItsFlag(t *testing.T) {
 	}
 }
 
+// faultAccountMetadata is Cloud Run's metadata server for the instance id;
+// it answers 404 to a read of the instance's account, which the delegation's
+// probe makes first, and counts those reads. It gives its URL.
+func faultAccountMetadata(t *testing.T, instance string) (string, func() int) {
+	t.Helper()
+	var mu sync.Mutex
+	accountReads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Header.Get("Metadata-Flavor") != "Google":
+			http.Error(w, "missing Metadata-Flavor", http.StatusForbidden)
+		case r.URL.Path == "/computeMetadata/v1/instance/id":
+			_, _ = fmt.Fprint(w, instance)
+		case r.URL.Path == "/computeMetadata/v1/instance/service-accounts/default/email":
+			mu.Lock()
+			accountReads++
+			mu.Unlock()
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return accountReads
+	}
+}
+
 // A test bridge that starts with a run spec whose end time has passed makes
 // no bot and no link, so a count set to 1 by hand replays nothing (spec, "The
-// test pool"); it stays up, idle, until its context ends. It still logs
-// BRIDGE-START with its instance first, which c-cloudrun-first reads. The
-// control, the same start with an end time ahead, makes the run spec's bot
-// through the fake Pi, and logs BRIDGE-START once: so the test sees a bot and
-// a link when there is one.
+// test pool"); it stays up, idle, until its context ends, and calls nothing
+// outside the instance: no delegation probe. It still logs BRIDGE-START with
+// its instance first, which c-cloudrun-first reads. The control, the same
+// start with an end time ahead, makes the run spec's bot through the fake
+// Pi, logs BRIDGE-START once, and probes its delegation once, reading the
+// instance's account from the bridge's metadata URL: so the test sees a bot,
+// a link and a probe when there is one.
 func TestAnExpiredRunSpecMakesNoBotAndNoLink(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -193,13 +266,24 @@ func TestAnExpiredRunSpecMakesNoBotAndNoLink(t *testing.T) {
 			clk := newFakeClock(faultStart)
 			api := newFakeAttendee(clk)
 			log := &faultLog{}
+			md, accountReads := faultAccountMetadata(t, "faultinstance7")
 			s := settings{RunSpecFile: faultWriteSpec(t, faultSpec(tc.end, "fake_pi")), BridgeKey: []byte("bridge-key"),
-				MetadataURL: botLifeMetadata(t, "faultinstance7")}
+				MetadataURL: md, DelegationScope: mainDelegationScope, CalendarUser: dwdBotUser}
 			deps := bridgeDeps{API: api, Clock: clk, Log: log.logger(), Sockets: &botSockets{}}
+			probes := func() []string {
+				var out []string
+				for _, l := range log.lines(t) {
+					if strings.HasPrefix(l.Message, "DELEGATION-SCOPE ") {
+						out = append(out, l.Message)
+					}
+				}
+				return out
+			}
 
 			b := faultStartBridge(t, &s, &deps)
 			if tc.bot {
 				clockWaitFor(t, func() bool { return len(api.createdSettings()) == 1 }, "the run spec's bot")
+				clockWaitFor(t, func() bool { return len(probes()) > 0 }, "the delegation's probe")
 			}
 			b.stillRunning(t)
 			if err := b.stop(t); err != nil {
@@ -211,11 +295,17 @@ func TestAnExpiredRunSpecMakesNoBotAndNoLink(t *testing.T) {
 				if len(created) != 0 || len(api.allCalls()) != 0 || deps.Link != nil {
 					t.Fatalf("an expired run spec: bots %+v, Attendee calls %v, link %v; want none", created, api.allCalls(), deps.Link)
 				}
+				if n := accountReads(); n != 0 {
+					t.Fatalf("an expired run spec read the instance's account %d times: it probed the delegation", n)
+				}
 				lines := log.lines(t)
 				if len(lines) != 2 || lines[0].Message != "BRIDGE-START instance=faultinstance7" || lines[1].Message != "RUN-SPEC-REFUSED reason=expired" {
 					t.Fatalf("log = %v, want BRIDGE-START with the instance, then RUN-SPEC-REFUSED reason=expired", lines)
 				}
 				return
+			}
+			if p := probes(); len(p) != 1 || !strings.HasPrefix(p[0], "DELEGATION-SCOPE meetings.space.created=refused:") || accountReads() == 0 {
+				t.Fatalf("probes %q after %d reads of the account at the bridge's metadata URL; want one, refused, after a read there", p, accountReads())
 			}
 			if _, ok := deps.Link.(*fakePi); !ok {
 				t.Fatalf("link = %#v, want the fake Pi", deps.Link)

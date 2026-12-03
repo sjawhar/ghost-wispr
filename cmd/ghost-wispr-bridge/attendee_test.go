@@ -458,3 +458,74 @@ func TestTheAttendeeClientReadsTheJoinsAndLeaves(t *testing.T) {
 		}
 	}
 }
+
+// TestTheBotsSignInAndTheMeasuringBotsBody holds two bodies of POST
+// /api/v1/bots beside the call's bot's (TestTheBotHasNoTranscriptionAndItsLeaveSettings):
+// a bot whose settings sign it in has google_meet_settings.use_login true
+// (Attendee bots/serializers.py:834-838, GOOGLE_MEET_SETTINGS_SCHEMA), as the
+// callfault build's run spec asks by default (the sign-in contract, section
+// 3); and measure_bot's bot names itself in its metadata beside its nonce,
+// has no event id, takes only the call's mix on its own socket and no
+// webhook. Attendee's answer of a measuring bot reads back as one, with no
+// event.
+func TestTheBotsSignInAndTheMeasuringBotsBody(t *testing.T) {
+	const socket = "wss://localhost:9443/attendee/measure/abc123"
+	f := newFakeAttendeeServer(t)
+	f.on(http.MethodPost, "/bots", attendeeTestReply(http.StatusCreated,
+		`{"id":"bot_9","metadata":{"measure_bot":"true","nonce":"n-7"},"meeting_url":"https://meet.google.com/abc-defg-hij","state":"joining","events":[],"join_at":null}`))
+	measuring := botSettings{
+		BotName: "Ghost Wispr test measurer", MeetingURL: "https://meet.google.com/abc-defg-hij", Nonce: "n-7",
+		SocketURL: socket, HostWaitSeconds: 900, UseLogin: true, Measuring: true,
+	}
+	got, err := f.client().CreateBot(context.Background(), measuring)
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	if !got.Measuring || got.EventID != "" || got.Nonce != "n-7" {
+		t.Fatalf("the answer reads %+v, want a measuring bot of nonce n-7 with no event", got)
+	}
+	posts := f.calls(http.MethodPost, "/bots")
+	if len(posts) != 1 {
+		t.Fatalf("Attendee got %d POST /api/v1/bots, want 1", len(posts))
+	}
+	attendeeTestJSONEqual(t, posts[0].Body, `{
+		"bot_name": "Ghost Wispr test measurer",
+		"meeting_url": "https://meet.google.com/abc-defg-hij",
+		"metadata": {"measure_bot": "true", "nonce": "n-7"},
+		"recording_settings": {"format": "none"},
+		"transcription_settings": {"enabled": false},
+		"websocket_settings": {"audio": {"url": "`+socket+`", "sample_rate": 24000}},
+		"automatic_leave_settings": {
+			"silence_timeout_seconds": 14400,
+			"only_participant_in_meeting_timeout_seconds": 14400,
+			"wait_for_host_to_start_meeting_timeout_seconds": 900,
+			"waiting_room_timeout_seconds": 900
+		},
+		"google_meet_settings": {"use_login": true}
+	}`)
+
+	ev := calendar.Event{ID: "evt0001", MeetURL: "https://meet.google.com/abc-defg-hij", Start: time.Date(2026, 12, 1, 16, 0, 0, 0, time.UTC), End: time.Date(2026, 12, 1, 17, 0, 0, 0, time.UTC)}
+	signedIn := botSettingsFor(ev, call.Texts{BotName: "Ghost Wispr test (recording)"}, "n-8", "wss://localhost:9443/attendee/audio/def", "http://localhost:9081/attendee/webhook", ev.Start)
+	if signedIn.UseLogin {
+		t.Fatal("botSettingsFor signs the bot in: only the callfault build's run spec does")
+	}
+	signedIn.UseLogin = true
+	body, err := json.Marshal(signedIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b struct {
+		Metadata           map[string]string `json:"metadata"`
+		GoogleMeetSettings map[string]any    `json:"google_meet_settings"`
+		WebsocketSettings  map[string]any    `json:"websocket_settings"`
+		Webhooks           []any             `json:"webhooks"`
+	}
+	if err := json.Unmarshal(body, &b); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(b.GoogleMeetSettings, map[string]any{"use_login": true}) ||
+		!reflect.DeepEqual(b.Metadata, map[string]string{"event_id": "evt0001", "nonce": "n-8"}) ||
+		len(b.WebsocketSettings) != 2 || len(b.Webhooks) != 1 {
+		t.Fatalf("a signed-in call's bot = %s, want use_login true and the call's bot's metadata, two sockets and its webhook", body)
+	}
+}

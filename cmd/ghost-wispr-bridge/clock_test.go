@@ -37,13 +37,27 @@ func (c *fakeClock) Now() time.Time {
 func (c *fakeClock) After(d time.Duration) <-chan time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.until(c.now.Add(d))
+}
+
+// Until waits for t itself, however far the clock moves between the
+// caller's reading of it and this call.
+func (c *fakeClock) Until(t time.Time) <-chan time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.until(t)
+}
+
+// until registers a waiter for t, or fires at once when t has come; the
+// caller holds mu.
+func (c *fakeClock) until(t time.Time) <-chan time.Time {
 	c.calls++
 	ch := make(chan time.Time, 1)
-	if d <= 0 {
+	if !t.After(c.now) {
 		ch <- c.now
 		return ch
 	}
-	c.waiters = append(c.waiters, clockWaiter{at: c.now.Add(d), ch: ch})
+	c.waiters = append(c.waiters, clockWaiter{at: t, ch: ch})
 	return ch
 }
 
@@ -113,6 +127,24 @@ func clockWaitFor(t testing.TB, cond func() bool, format string, args ...any) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// steppingClock is a fake clock that moves step forward right after each
+// reading of it, as a loaded machine can between a caller's reading of the
+// clock and the caller's wait. A wait for a time (Until) still ends at that
+// time; a wait made as a span from a reading ends step late. It steps after
+// every reading, not one chosen reading, so the step falls between the wait
+// and whichever reading precedes it, however many readings the code makes
+// before.
+type steppingClock struct {
+	*fakeClock
+	step time.Duration
+}
+
+func (c *steppingClock) Now() time.Time {
+	now := c.fakeClock.Now()
+	c.Advance(c.step)
+	return now
 }
 
 // The watcher's and the bridge's tests read each time bound off this clock,

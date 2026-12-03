@@ -5,22 +5,26 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/mail"
 	"net/url"
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/calendar"
 )
 
-// The bridge's faults (plan C8): slice 3's, and slice 4's alert_lines_once.
+// The bridge's faults (plan C8): slice 3's, slice 4's alert_lines_once, and
+// the measuring bot of the test bot's sign-in (plan T3.34).
 const (
 	faultFakePi                = "fake_pi"
 	faultProbeNetwork          = "probe_network"
@@ -29,12 +33,13 @@ const (
 	faultNoticeJoinOnly        = "notice_join_only"
 	faultLongLines             = "long_lines"
 	faultAlertLinesOnce        = "alert_lines_once"
+	faultMeasureBot            = "measure_bot"
 )
 
 var knownFaults = []string{
 	faultFakePi, faultProbeNetwork, faultExitBridge,
 	faultChatCheckAlwaysPasses, faultNoticeJoinOnly, faultLongLines,
-	faultAlertLinesOnce,
+	faultAlertLinesOnce, faultMeasureBot,
 }
 
 // runSpecLongest is the longest run: the end time is at most this long
@@ -45,10 +50,15 @@ const runSpecLongest = 2 * time.Hour
 // without fake_pi: a run that carries no Pi's audio may log more.
 const runSpecLogLevel = "ERROR"
 
-// runSpec is the test pool's run spec (plan C8), which the bridge reads once
-// at its start from BRIDGE_RUN_SPEC_FILE. The bridge refuses a field it does
-// not know at the top level; worker and upkeep belong to the other
-// containers, and the bridge reads only the worker's log level.
+// sentinelAudioLongest is the longest sentinel_audio: 4 s of 8 kHz μ-law, a
+// byte a sample (the sign-in contract, section 3).
+const sentinelAudioLongest = 32000
+
+// runSpec is the test pool's run spec (plan C8; the sign-in contract,
+// section 3), which the bridge reads once at its start from
+// BRIDGE_RUN_SPEC_FILE. The bridge refuses a field it does not know at the
+// top level; worker and upkeep belong to the other containers, and the
+// bridge reads only the worker's log level and upkeep's sentinel words.
 type runSpec struct {
 	MeetURL     string          `json:"meet_url"`
 	EndTime     time.Time       `json:"end_time"`
@@ -56,6 +66,26 @@ type runSpec struct {
 	FaultAfterS int             `json:"fault_after_s"`
 	Worker      json.RawMessage `json:"worker"`
 	Upkeep      json.RawMessage `json:"upkeep"`
+
+	// OwnSpace: the run joins a Meet space of its own, which the test bridge
+	// makes (ownspace_callfault.go), in place of MeetURL; exactly one of the
+	// two.
+	OwnSpace bool `json:"own_space"`
+	// RunID is the live-check workflow's run id, digits, which names the
+	// run's own space in the instance's Redis; own_space requires it.
+	RunID string `json:"run_id"`
+	// Members are the accounts that the test bridge adds to the run's own
+	// space, each one email address; only with own_space.
+	Members []string `json:"members"`
+	// UseLogin goes into each bot's google_meet_settings.use_login; true when
+	// unset.
+	UseLogin *bool `json:"use_login"`
+	// SentinelAudio is the sentinel's words spoken, standard base64 of raw
+	// 8 kHz mono μ-law, at most sentinelAudioLongest bytes, which
+	// measure_bot's bot plays after each of its chat lines.
+	SentinelAudio string `json:"sentinel_audio"`
+
+	spoken []byte // SentinelAudio decoded
 }
 
 // faultNames is the run spec's fault: one name, or a list of names, so one
@@ -88,9 +118,12 @@ type runSpecRefusal struct{ reason string }
 func refuse(reason string) *runSpecRefusal { return &runSpecRefusal{reason: reason} }
 
 // readRunSpec reads the run spec at path for a bridge that starts at now,
-// and refuses one that is missing, unreadable or malformed, one whose end
-// time has passed or is more than 2 hours away, and one that asks for a
-// fault this build lacks or a log level that only fake_pi may have.
+// and refuses one that is missing, unreadable or malformed, one with not
+// exactly one of a Meet link and its own space or with a bad run id or
+// member, one whose end time has passed or is more than 2 hours away, one
+// that asks for a fault this build lacks, a measuring bot with no sentinel
+// words or a sentinel_audio that is not 4 s of base64 at most, or a log
+// level that only fake_pi may have.
 func readRunSpec(path string, now time.Time) (runSpec, *runSpecRefusal) {
 	var spec runSpec
 	if path == "" {
@@ -111,8 +144,8 @@ func readRunSpec(path string, now time.Time) (runSpec, *runSpecRefusal) {
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return spec, refuse("malformed") // more than one JSON value
 	}
-	if !isMeetLink(spec.MeetURL) {
-		return spec, refuse("meet_url") // not an https://meet.google.com/ link
+	if reason := spec.checkPlace(); reason != "" {
+		return spec, refuse(reason)
 	}
 	switch {
 	case spec.EndTime.IsZero():
@@ -130,6 +163,9 @@ func readRunSpec(path string, now time.Time) (runSpec, *runSpecRefusal) {
 	if spec.has(faultExitBridge) && (spec.FaultAfterS <= 0 || spec.FaultAfterS > int(spec.EndTime.Sub(now)/time.Second)) {
 		return spec, refuse("fault_after_s") // exit_bridge needs fault_after_s above 0 and within the run
 	}
+	if reason := spec.checkSentinel(); reason != "" {
+		return spec, refuse(reason)
+	}
 	level, err := spec.workerLogLevel()
 	if err != nil {
 		return spec, refuse("malformed")
@@ -139,6 +175,76 @@ func readRunSpec(path string, now time.Time) (runSpec, *runSpecRefusal) {
 	}
 	return spec, nil
 }
+
+// checkPlace gives why the run spec's call is refused, "" when it is not:
+// own_space beside a Meet link, no Meet link with no own space (the
+// program's empty version, {}, too), a run_id that is not digits or none
+// beside own_space, members with no own space or a member that is not one
+// bare address.
+func (r *runSpec) checkPlace() string {
+	switch {
+	case r.OwnSpace && r.MeetURL != "":
+		return "own_space"
+	case !r.OwnSpace && !isMeetLink(r.MeetURL):
+		return "meet_url" // not an https://meet.google.com/ link
+	case r.RunID != "" && !isRunID(r.RunID), r.OwnSpace && r.RunID == "":
+		return "run_id"
+	case len(r.Members) > 0 && !r.OwnSpace:
+		return "members"
+	}
+	for _, m := range r.Members {
+		if a, err := mail.ParseAddress(m); err != nil || a.Name != "" || a.Address != m {
+			return "members"
+		}
+	}
+	return ""
+}
+
+// isRunID reports whether s is a GitHub run id: 1 to 20 digits.
+func isRunID(s string) bool {
+	return len(s) <= 20 && s != "" && strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) < 0
+}
+
+// checkSentinel decodes sentinel_audio, and gives why the run spec's
+// sentinel is refused, "" when it is not: a sentinel_audio that is not
+// standard base64 or longer than 4 s, or measure_bot with no sentinel
+// words, or one that is empty or holds a space, for its chat line.
+func (r *runSpec) checkSentinel() string {
+	if r.SentinelAudio != "" {
+		b, err := base64.StdEncoding.DecodeString(r.SentinelAudio)
+		if err != nil || len(b) > sentinelAudioLongest {
+			return "sentinel_audio"
+		}
+		r.spoken = b
+	}
+	if !r.has(faultMeasureBot) {
+		return ""
+	}
+	words, err := r.sentinelWords()
+	if err != nil {
+		return "malformed"
+	}
+	if len(words) == 0 || slices.ContainsFunc(words, func(w string) bool { return w == "" || strings.ContainsAny(w, " \t\r\n") }) {
+		return "sentinel"
+	}
+	return ""
+}
+
+// sentinelWords are upkeep's sentinel words, which measure_bot's bot types.
+func (r *runSpec) sentinelWords() ([]string, error) {
+	var u struct {
+		Sentinel []string `json:"sentinel"`
+	}
+	if len(r.Upkeep) > 0 {
+		if err := json.Unmarshal(r.Upkeep, &u); err != nil {
+			return nil, fmt.Errorf("upkeep: %w", err)
+		}
+	}
+	return u.Sentinel, nil
+}
+
+// useLogin is use_login, true when unset.
+func (r *runSpec) useLogin() bool { return r.UseLogin == nil || *r.UseLogin }
 
 // workerLogLevel is the worker's log_level, ERROR when unset.
 func (r *runSpec) workerLogLevel() (string, error) {
