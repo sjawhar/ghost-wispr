@@ -314,3 +314,135 @@ answerQueued:
 	waitEvent(t, conversation, voice.SpeechEnded)
 	assertSavedTexts(t, conversation, []string{"assistant:Let me look.", "assistant:The answer is ready."})
 }
+
+func playingBoundedAcknowledgement(t *testing.T) (voice.Conversation, *gptlivetest.Conn, uint64) {
+	t.Helper()
+	conversation, conn, _, _ := open(t, function("dispatch_read"))
+	t.Cleanup(func() { closeConversation(t, conversation) })
+	conn.DelegationCreated("work", "response")
+	conn.OutputTranscript("Let me look.")
+	audio := make([]int16, 48000)
+	audio[0] = 1000
+	conn.OutputAudio(audio)
+	ack := waitEvent(t, conversation, voice.SpeechStarted)
+	waitEvent(t, conversation, voice.Said)
+	conn.ResponseCompleted("work")
+	conn.DelegationCreated("barrier", "barrier-response")
+	conn.FunctionCall("barrier", "terminal-barrier", "dispatch_read", []byte(`{"ref":"dispatch://ABC-1"}`))
+	deadline := time.After(testWait)
+	for {
+		select {
+		case event := <-conversation.Events():
+			if event.Kind == voice.SpeechEnded && event.Speech == ack.Speech {
+				t.Fatal("control: acknowledgement ended before its terminal event was handled")
+			}
+			if event.Kind == voice.Call && event.Call.ID == "terminal-barrier" {
+				return conversation, conn, ack.Speech
+			}
+		case <-deadline:
+			t.Fatal("terminal barrier was not delivered")
+			return nil, nil, 0
+		}
+	}
+}
+
+func requireAnswerPrefixQueued(t *testing.T, conversation voice.Conversation, conn *gptlivetest.Conn) {
+	t.Helper()
+	conn.FunctionCall("barrier", "prefix-barrier", "dispatch_read", []byte(`{"ref":"dispatch://ABC-1"}`))
+	deadline := time.After(testWait)
+	for {
+		select {
+		case event := <-conversation.Events():
+			if event.Kind == voice.Said {
+				t.Fatalf("bounded acknowledgement reported answer text before answer audio: %+v", event)
+			}
+			if event.Kind == voice.SpeechEnded {
+				t.Fatal("control: acknowledgement ended before the answer handoff")
+			}
+			if event.Kind == voice.Call && event.Call.ID == "prefix-barrier" {
+				return
+			}
+		case <-deadline:
+			t.Fatal("answer prefix barrier was not delivered")
+		}
+	}
+}
+
+func TestBoundedPlayingAcknowledgementQueuesTextUntilAnswerAudio(t *testing.T) {
+	conversation, conn, ack := playingBoundedAcknowledgement(t)
+	conn.OutputTranscript("The answer ")
+	requireAnswerPrefixQueued(t, conversation, conn)
+	assertSavedTexts(t, conversation, []string{"assistant:Let me look.", "assistant:The answer "})
+	conn.OutputAudio([]int16{2000, 2000})
+	prefix := waitEvent(t, conversation, voice.Said)
+	if prefix.Speech != ack || prefix.Text != "The answer " {
+		t.Fatalf("answer prefix = %+v, want the actual carrying speech %d", prefix, ack)
+	}
+	conn.OutputTranscript("is ready.")
+	suffix := waitEvent(t, conversation, voice.Said)
+	if suffix.Speech != ack || suffix.Text != "is ready." {
+		t.Fatalf("answer suffix = %+v, want carrying speech %d", suffix, ack)
+	}
+	waitEvent(t, conversation, voice.SpeechEnded)
+	assertSavedTexts(t, conversation, []string{"assistant:Let me look.", "assistant:The answer is ready."})
+	if extra := closeAndCollectSaid(t, conversation); len(extra) != 0 {
+		t.Fatalf("answer was reported again at Close: %+v", extra)
+	}
+}
+
+func TestHoldAfterBoundedPlayingAcknowledgementUsesFreshAnswerOwner(t *testing.T) {
+	for _, prefixBeforeHold := range []bool{false, true} {
+		name := "prefix after hold"
+		if prefixBeforeHold {
+			name = "prefix before hold"
+		}
+		t.Run(name, func(t *testing.T) {
+			conversation, conn, ack := playingBoundedAcknowledgement(t)
+			if prefixBeforeHold {
+				conn.OutputTranscript("The answer ")
+				requireAnswerPrefixQueued(t, conversation, conn)
+			}
+			conversation.HoldAudio(true)
+			if !prefixBeforeHold {
+				conn.OutputTranscript("The answer ")
+			}
+			var answer uint64
+			ended := false
+			deadline := time.After(testWait)
+			for answer == 0 || !ended {
+				select {
+				case event := <-conversation.Events():
+					switch event.Kind {
+					case voice.Said:
+						if event.Text != "The answer " || event.Speech == 0 || event.Speech == ack {
+							t.Fatalf("held answer = %+v, want a fresh owner after %d", event, ack)
+						}
+						if answer != 0 {
+							t.Fatal("held prefix was reported twice")
+						}
+						answer = event.Speech
+					case voice.SpeechEnded:
+						ended = event.Speech == ack
+					case voice.SpeechStarted:
+						t.Fatal("held answer started playback")
+					case voice.Err:
+						t.Fatalf("hold emitted error: %v", event.Err)
+					}
+				case <-deadline:
+					t.Fatalf("held answer owner=%d, acknowledgement ended=%t", answer, ended)
+				}
+			}
+			conn.OutputAudio([]int16{2000, 2000})
+			conn.OutputTranscript("is ready.")
+			suffix := waitEvent(t, conversation, voice.Said)
+			if suffix.Speech != answer || suffix.Text != "is ready." {
+				t.Fatalf("held suffix = %+v, want owner %d", suffix, answer)
+			}
+			conversation.HoldAudio(false)
+			assertSavedTexts(t, conversation, []string{"assistant:Let me look.", "assistant:The answer is ready."})
+			if extra := closeAndCollectSaid(t, conversation); len(extra) != 0 {
+				t.Fatalf("held answer reported again at Close: %+v", extra)
+			}
+		})
+	}
+}

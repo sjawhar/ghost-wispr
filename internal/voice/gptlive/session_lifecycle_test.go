@@ -270,18 +270,7 @@ func (lifecycleDiscardStream) Close() error        { return nil }
 func (lifecycleDiscardStream) Drop() (int, error)  { return 0, nil }
 
 func TestCloseReportsActiveTextWhosePlaybackNeverStarted(t *testing.T) {
-	gate, entered := make(chan struct{}), make(chan struct{})
-	release := sync.OnceFunc(func() { close(gate) })
-	enter := sync.OnceFunc(func() { close(entered) })
-	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-		enter()
-		<-gate
-		return lifecycleDiscardStream{}, 24000, nil
-	}})
-	t.Cleanup(func() {
-		release()
-		_ = output.Close()
-	})
+	output, entered, release := gatedLifecycleOutput(t)
 	s, conn := openLifecycleSession(t, output, nil)
 	conn.OutputTranscript("The queued ")
 	conn.OutputAudio([]int16{1000, 1000})
@@ -307,6 +296,32 @@ func TestCloseReportsActiveTextWhosePlaybackNeverStarted(t *testing.T) {
 	if started || queued != 2 {
 		t.Fatalf("control: speech started=%t, queued text fragments=%d", started, queued)
 	}
+	said := closeLifecycleAndCollectSaid(t, s, release)
+	if len(said) != 2 || said[0].Text != "The queued " || said[1].Text != "answer." || said[0].Speech != id || said[1].Speech != id {
+		t.Fatalf("queued speech %d Said=%+v; want both fragments under the active owner before Closed", id, said)
+	}
+	saved := s.Saved()
+	if len(saved) != 1 || saved[0].Role != "assistant" || saved[0].Text != "The queued answer." {
+		t.Fatalf("Saved = %+v, want the complete queued answer once", saved)
+	}
+}
+
+func gatedLifecycleOutput(t *testing.T) (*audio.Output, <-chan struct{}, func()) {
+	t.Helper()
+	gate, entered := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	enter := sync.OnceFunc(func() { close(entered) })
+	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		enter()
+		<-gate
+		return lifecycleDiscardStream{}, 24000, nil
+	}})
+	t.Cleanup(func() { release(); _ = output.Close() })
+	return output, entered, release
+}
+
+func closeLifecycleAndCollectSaid(t *testing.T, s *session, release func()) []voice.TalkEvent {
+	t.Helper()
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -314,12 +329,14 @@ func TestCloseReportsActiveTextWhosePlaybackNeverStarted(t *testing.T) {
 	var said []voice.TalkEvent
 	closed := false
 	deadline := time.After(3 * time.Second)
-drained:
 	for {
 		select {
 		case event, ok := <-s.Events():
 			if !ok {
-				break drained
+				if !closed {
+					t.Error("events ended without Closed")
+				}
+				return said
 			}
 			switch event.Kind {
 			case voice.Said:
@@ -330,19 +347,109 @@ drained:
 			case voice.Closed:
 				closed = true
 			case voice.SpeechStarted:
-				t.Error("unstarted queued speech emitted SpeechStarted during Close")
+				t.Error("speech started during Close")
 			case voice.Err:
 				t.Errorf("Close emitted an error: %v", event.Err)
 			}
 		case <-deadline:
 			t.Fatal("events did not close after output gate release")
+			return nil
 		}
 	}
-	if !closed || len(said) != 2 || said[0].Text != "The queued " || said[1].Text != "answer." || said[0].Speech != id || said[1].Speech != id {
-		t.Fatalf("Closed=%t, queued speech %d Said=%+v; want both fragments under the active owner before Closed", closed, id, said)
+}
+
+func lifecycleCallWithoutSaid(t *testing.T, s *session, conn *gptlivetest.Conn, callID string) {
+	t.Helper()
+	conn.FunctionCall("barrier", callID, "read", []byte(`{}`))
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case event := <-s.Events():
+			if event.Kind == voice.Said || event.Kind == voice.SpeechStarted {
+				t.Fatalf("unstarted carrier reported speech before its audio: %+v", event)
+			}
+			if event.Kind == voice.Call && event.Call.ID == callID {
+				return
+			}
+		case <-deadline:
+			t.Fatal("carrier barrier was not delivered")
+		}
 	}
+}
+
+func requireTwoLifecycleTurns(t *testing.T, s *session, second string) {
+	t.Helper()
 	saved := s.Saved()
-	if len(saved) != 1 || saved[0].Role != "assistant" || saved[0].Text != "The queued answer." {
-		t.Fatalf("Saved = %+v, want the complete queued answer once", saved)
+	if len(saved) != 2 || saved[0].Role != "assistant" || saved[0].Text != "Let me look." || saved[1].Role != "assistant" || saved[1].Text != second {
+		t.Fatalf("Saved = %+v, want acknowledgement then answer %q", saved, second)
+	}
+}
+
+func TestBoundedUnstartedSpeechQueuesUntilCarrierAudioOrHold(t *testing.T) {
+	for _, mode := range []string{"audio", "hold"} {
+		t.Run(mode, func(t *testing.T) {
+			output, entered, release := gatedLifecycleOutput(t)
+			s, conn := openLifecycleSession(t, output, nil)
+			conn.DelegationCreated("work", "response")
+			conn.OutputTranscript("Let me look.")
+			conn.OutputAudio([]int16{1000, 1000})
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("output did not reach its gate")
+			}
+			conn.ResponseCompleted("work")
+			conn.OutputTranscript("The answer ")
+			conn.DelegationCreated("barrier", "barrier-response")
+			lifecycleCallWithoutSaid(t, s, conn, "prefix-barrier")
+			s.mu.Lock()
+			active := s.current
+			active.mu.Lock()
+			id, started, queued, pending := active.id, active.started, len(active.texts), len(s.pendingSaid)
+			active.mu.Unlock()
+			s.mu.Unlock()
+			if started || queued != 1 || pending != 1 {
+				t.Fatalf("bounded carrier started=%t queued=%d pending=%d, want false/1/1", started, queued, pending)
+			}
+			requireTwoLifecycleTurns(t, s, "The answer ")
+			var answer uint64
+			if mode == "audio" {
+				conn.OutputAudio([]int16{2000, 2000})
+				lifecycleCallWithoutSaid(t, s, conn, "audio-barrier")
+				s.mu.Lock()
+				active.mu.Lock()
+				started, queued, pending = active.started, len(active.texts), len(s.pendingSaid)
+				active.mu.Unlock()
+				s.mu.Unlock()
+				if started || queued != 2 || pending != 0 {
+					t.Fatalf("carrying audio started=%t queued=%d pending=%d, want false/2/0", started, queued, pending)
+				}
+				release()
+				if event := lifecycleEvent(t, s, voice.SpeechStarted); event.Speech != id {
+					t.Fatalf("carrying speech = %d, want %d", event.Speech, id)
+				}
+				ack, prefix := lifecycleEvent(t, s, voice.Said), lifecycleEvent(t, s, voice.Said)
+				if ack.Text != "Let me look." || prefix.Text != "The answer " || ack.Speech != id || prefix.Speech != id {
+					t.Fatalf("carrier Said = %+v / %+v, want owner %d", ack, prefix, id)
+				}
+				answer = id
+			} else {
+				s.HoldAudio(true)
+				ack, prefix := lifecycleEvent(t, s, voice.Said), lifecycleEvent(t, s, voice.Said)
+				if ack.Text != "Let me look." || ack.Speech != id || ack.At.IsZero() || prefix.Text != "The answer " || prefix.Speech == 0 || prefix.Speech == id || prefix.At.IsZero() {
+					t.Fatalf("held Said = %+v / %+v, want old owner %d then a fresh owner", ack, prefix, id)
+				}
+				answer = prefix.Speech
+			}
+			conn.OutputTranscript("is ready.")
+			if suffix := lifecycleEvent(t, s, voice.Said); suffix.Speech != answer || suffix.Text != "is ready." {
+				t.Fatalf("suffix = %+v, want owner %d", suffix, answer)
+			}
+			requireTwoLifecycleTurns(t, s, "The answer is ready.")
+			if extra := closeLifecycleAndCollectSaid(t, s, release); len(extra) != 0 {
+				t.Fatalf("speech reported again at Close: %+v", extra)
+			}
+			requireTwoLifecycleTurns(t, s, "The answer is ready.")
+		})
 	}
 }
