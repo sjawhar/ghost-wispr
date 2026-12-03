@@ -59,6 +59,34 @@ type googleReach struct {
 	redis    string
 }
 
+// errNoMetadataURL is every read of metadataAt's client when the bridge has
+// no metadata URL.
+var errNoMetadataURL = errors.New("metadata: no metadata URL")
+
+// metadataAt gives a metadata client that reads the server at base, the
+// bridge's MetadataURL, in place of the host the library picks
+// (GCE_METADATA_HOST, else 169.254.169.254), as instanceID and the link's ID
+// tokens do. With no base, each read fails.
+func metadataAt(base string) *metadata.Client {
+	u, err := url.Parse(base)
+	if base == "" || err != nil || u.Host == "" {
+		return metadata.NewClient(&http.Client{Transport: metadataHost{}})
+	}
+	return metadata.NewClient(&http.Client{Timeout: callLimit, Transport: metadataHost{scheme: u.Scheme, host: u.Host}})
+}
+
+// metadataHost sends each request to its host; with none, it fails it.
+type metadataHost struct{ scheme, host string }
+
+func (m metadataHost) RoundTrip(r *http.Request) (*http.Response, error) {
+	if m.host == "" {
+		return nil, errNoMetadataURL
+	}
+	r = r.Clone(r.Context())
+	r.URL.Scheme, r.URL.Host, r.Host = m.scheme, m.host, m.host
+	return http.DefaultTransport.RoundTrip(r)
+}
+
 // probeDelegation asks once, as the bot user, for a token of the bridge's
 // scope and of each calendar scope, and logs each answer: issued, or
 // refused with the token endpoint's OAuth error code, else its HTTP status,
@@ -221,7 +249,7 @@ func sleepUntil(ctx context.Context, clk clock, t time.Time) bool {
 	select {
 	case <-ctx.Done():
 		return false
-	case <-clk.After(t.Sub(clk.Now())):
+	case <-clk.Until(t):
 		return true
 	}
 }

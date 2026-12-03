@@ -37,13 +37,27 @@ func (c *fakeClock) Now() time.Time {
 func (c *fakeClock) After(d time.Duration) <-chan time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.until(c.now.Add(d))
+}
+
+// Until waits for t itself, however far the clock moves between the
+// caller's reading of it and this call.
+func (c *fakeClock) Until(t time.Time) <-chan time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.until(t)
+}
+
+// until registers a waiter for t, or fires at once when t has come; the
+// caller holds mu.
+func (c *fakeClock) until(t time.Time) <-chan time.Time {
 	c.calls++
 	ch := make(chan time.Time, 1)
-	if d <= 0 {
+	if !t.After(c.now) {
 		ch <- c.now
 		return ch
 	}
-	c.waiters = append(c.waiters, clockWaiter{at: c.now.Add(d), ch: ch})
+	c.waiters = append(c.waiters, clockWaiter{at: t, ch: ch})
 	return ch
 }
 

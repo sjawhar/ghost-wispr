@@ -10,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"cloud.google.com/go/compute/metadata"
-
 	"github.com/sjawhar/ghost-wispr/internal/call"
 )
 
@@ -26,28 +24,31 @@ const publicDNS = "8.8.8.8:53"
 // faultEnv is where the faults reach outside the bridge's process: the
 // public DNS address of probe_network, the roots that check the Pi's
 // certificate (nil: the system's), the process's exit, and Google and the
-// instance's Redis for the run's own Meet space.
+// instance's Redis for the run's own Meet space. With probe, a run spec that
+// is taken starts the delegation's probe (applyFaults sets it).
 type faultEnv struct {
 	publicDNS string
 	rootCAs   *x509.CertPool
 	exit      func(code int)
 	google    *googleReach
+	probe     bool
 }
 
-// applyFaults runs before runBridge. It probes the bridge's delegation
-// (DELEGATION-SCOPE, beside the start) and reads the run spec once and
-// refuses a bad or expired one (stop true: no bot and no link); else it
-// makes or finds the run's own Meet space for own_space, sets the bridge's
-// calendar to the run spec's one event, its link to a fake Pi for fake_pi,
-// its faults and sign-in, arms the webhook receiver and writes the pool
-// line of alert_lines_once, and starts probe_network, exit_bridge and
-// measure_bot.
+// applyFaults runs before runBridge. It reads the run spec once and
+// refuses a bad or expired one (stop true: no bot, no link, and no call
+// outside the instance); else it probes the bridge's delegation
+// (DELEGATION-SCOPE, beside the run), makes or finds the run's own Meet
+// space for own_space, sets the bridge's calendar to the run spec's one
+// event, its link to a fake Pi for fake_pi, its faults and sign-in, arms the
+// webhook receiver and writes the pool line of alert_lines_once, and starts
+// probe_network, exit_bridge and measure_bot. Its sign-in reads the
+// instance's account from s.MetadataURL, as the bridge's other metadata
+// reads do.
 //
 //nolint:gocritic // hugeParam: the contract passes settings by value
 func applyFaults(ctx context.Context, s settings, deps *bridgeDeps) (stop bool, err error) {
-	g := &googleReach{md: metadata.NewClient(nil), meetBase: meetAPIBase, redis: instanceRedis}
-	go probeDelegation(ctx, *g, s.DelegationScope, s.CalendarUser, deps.Log)
-	return applyRunSpec(ctx, &s, deps, faultEnv{publicDNS: publicDNS, exit: os.Exit, google: g})
+	g := &googleReach{md: metadataAt(s.MetadataURL), meetBase: meetAPIBase, redis: instanceRedis}
+	return applyRunSpec(ctx, &s, deps, faultEnv{publicDNS: publicDNS, exit: os.Exit, google: g, probe: true})
 }
 
 // delegationScope reads BRIDGE_DELEGATION_SCOPE, the scope of the test
@@ -59,13 +60,16 @@ func delegationScope(str func(key string) string) string { return str("BRIDGE_DE
 // spec logs RUN-SPEC-REFUSED and changes nothing; it is no error, so main
 // keeps the bridge up, idle, and Cloud Run does not restart it in a loop. A
 // run's own space that cannot be made or read stops the run the same way,
-// with OWN-SPACE-FAILED.
+// with OWN-SPACE-FAILED, after the probe has started: its line tells why.
 func applyRunSpec(ctx context.Context, s *settings, deps *bridgeDeps, env faultEnv) (bool, error) {
 	now := deps.Clock.Now()
 	spec, refusal := readRunSpec(s.RunSpecFile, now)
 	if refusal != nil {
 		deps.Log.Error("RUN-SPEC-REFUSED reason=" + refusal.reason)
 		return true, nil
+	}
+	if env.probe {
+		go probeDelegation(ctx, *env.google, s.DelegationScope, s.CalendarUser, deps.Log)
 	}
 	if spec.OwnSpace {
 		space, ok := openOwnSpace(ctx, s, &spec, *env.google, deps.Log)

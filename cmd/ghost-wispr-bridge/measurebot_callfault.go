@@ -123,7 +123,7 @@ func (m *measureBot) run(ctx context.Context) {
 	select {
 	case <-ctx.Done():
 		return
-	case <-m.clock.After(m.leaveAt.Sub(m.clock.Now())):
+	case <-m.clock.Until(m.leaveAt):
 		return
 	case passed = <-m.passed:
 	}
@@ -316,7 +316,7 @@ func (m *measureBot) play(ctx context.Context, id string, joined, seen time.Time
 // untilEnd gives ctx that also ends at the end time on the clock.
 func (m *measureBot) untilEnd(ctx context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
-	end := m.clock.After(m.leaveAt.Sub(m.clock.Now()))
+	end := m.clock.Until(m.leaveAt)
 	go func() {
 		select {
 		case <-end:

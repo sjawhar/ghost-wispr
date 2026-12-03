@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -192,13 +194,45 @@ func TestEachBotFaultSetsOnlyItsFlag(t *testing.T) {
 	}
 }
 
+// faultAccountMetadata is Cloud Run's metadata server for the instance id;
+// it answers 404 to a read of the instance's account, which the delegation's
+// probe makes first, and counts those reads. It gives its URL.
+func faultAccountMetadata(t *testing.T, instance string) (string, func() int) {
+	t.Helper()
+	var mu sync.Mutex
+	accountReads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Header.Get("Metadata-Flavor") != "Google":
+			http.Error(w, "missing Metadata-Flavor", http.StatusForbidden)
+		case r.URL.Path == "/computeMetadata/v1/instance/id":
+			_, _ = fmt.Fprint(w, instance)
+		case r.URL.Path == "/computeMetadata/v1/instance/service-accounts/default/email":
+			mu.Lock()
+			accountReads++
+			mu.Unlock()
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return accountReads
+	}
+}
+
 // A test bridge that starts with a run spec whose end time has passed makes
 // no bot and no link, so a count set to 1 by hand replays nothing (spec, "The
-// test pool"); it stays up, idle, until its context ends. It still logs
-// BRIDGE-START with its instance first, which c-cloudrun-first reads. The
-// control, the same start with an end time ahead, makes the run spec's bot
-// through the fake Pi, and logs BRIDGE-START once: so the test sees a bot and
-// a link when there is one.
+// test pool"); it stays up, idle, until its context ends, and calls nothing
+// outside the instance: no delegation probe. It still logs BRIDGE-START with
+// its instance first, which c-cloudrun-first reads. The control, the same
+// start with an end time ahead, makes the run spec's bot through the fake
+// Pi, logs BRIDGE-START once, and probes its delegation once, reading the
+// instance's account from the bridge's metadata URL: so the test sees a bot,
+// a link and a probe when there is one.
 func TestAnExpiredRunSpecMakesNoBotAndNoLink(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -212,13 +246,24 @@ func TestAnExpiredRunSpecMakesNoBotAndNoLink(t *testing.T) {
 			clk := newFakeClock(faultStart)
 			api := newFakeAttendee(clk)
 			log := &faultLog{}
+			md, accountReads := faultAccountMetadata(t, "faultinstance7")
 			s := settings{RunSpecFile: faultWriteSpec(t, faultSpec(tc.end, "fake_pi")), BridgeKey: []byte("bridge-key"),
-				MetadataURL: botLifeMetadata(t, "faultinstance7")}
+				MetadataURL: md, DelegationScope: mainDelegationScope, CalendarUser: dwdBotUser}
 			deps := bridgeDeps{API: api, Clock: clk, Log: log.logger(), Sockets: &botSockets{}}
+			probes := func() []string {
+				var out []string
+				for _, l := range log.lines(t) {
+					if strings.HasPrefix(l.Message, "DELEGATION-SCOPE ") {
+						out = append(out, l.Message)
+					}
+				}
+				return out
+			}
 
 			b := faultStartBridge(t, &s, &deps)
 			if tc.bot {
 				clockWaitFor(t, func() bool { return len(api.createdSettings()) == 1 }, "the run spec's bot")
+				clockWaitFor(t, func() bool { return len(probes()) > 0 }, "the delegation's probe")
 			}
 			b.stillRunning(t)
 			if err := b.stop(t); err != nil {
@@ -230,11 +275,17 @@ func TestAnExpiredRunSpecMakesNoBotAndNoLink(t *testing.T) {
 				if len(created) != 0 || len(api.allCalls()) != 0 || deps.Link != nil {
 					t.Fatalf("an expired run spec: bots %+v, Attendee calls %v, link %v; want none", created, api.allCalls(), deps.Link)
 				}
+				if n := accountReads(); n != 0 {
+					t.Fatalf("an expired run spec read the instance's account %d times: it probed the delegation", n)
+				}
 				lines := log.lines(t)
 				if len(lines) != 2 || lines[0].Message != "BRIDGE-START instance=faultinstance7" || lines[1].Message != "RUN-SPEC-REFUSED reason=expired" {
 					t.Fatalf("log = %v, want BRIDGE-START with the instance, then RUN-SPEC-REFUSED reason=expired", lines)
 				}
 				return
+			}
+			if p := probes(); len(p) != 1 || !strings.HasPrefix(p[0], "DELEGATION-SCOPE meetings.space.created=refused:") || accountReads() == 0 {
+				t.Fatalf("probes %q after %d reads of the account at the bridge's metadata URL; want one, refused, after a read there", p, accountReads())
 			}
 			if _, ok := deps.Link.(*fakePi); !ok {
 				t.Fatalf("link = %#v, want the fake Pi", deps.Link)
