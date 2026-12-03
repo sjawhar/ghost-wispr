@@ -173,6 +173,78 @@ func TestDeferredDeletionBeforeSessionEndedRefusesFunctionAnswers(t *testing.T) 
 	}
 }
 
+// A deferred deletion must not turn a later immediate close into a refusal
+// drain: no Answer starts after the event, even while delivery is blocked.
+func TestDeferredDeletionBeforeImmediateCloseSendsNoAnswers(t *testing.T) {
+	for _, deletion := range []struct {
+		name string
+		run  func(*Loop)
+	}{
+		{"segments", func(l *Loop) { l.SegmentsDeleted("sess-1") }},
+		{"session", func(l *Loop) { l.SessionsDeleted([]string{"sess-1"}) }},
+	} {
+		for _, event := range []struct {
+			name   string
+			status string
+			run    func(*loopRig)
+		}{
+			{"pause", "refused", func(r *loopRig) { r.closeGate() }},
+			{"light hold", "refused", func(r *loopRig) { r.closeGate() }},
+			{"Jabra press", "refused", func(r *loopRig) { r.l.Stop("Jabra button") }},
+			{"voice off", "dropped", func(r *loopRig) { r.setEnabled(false) }},
+		} {
+			for _, started := range []bool{false, true} {
+				t.Run(deletion.name+"/"+event.name+"/"+answerPhase(started), func(t *testing.T) {
+					r := newLoopRig(t, true, nil)
+					c, tk, release := queueCloseAnswers(t, r, started)
+					if !started {
+						releaseAnswers := c.blockAnswers()
+						t.Cleanup(releaseAnswers)
+					}
+					deletion.run(r.l)
+					if c.isClosed() || !r.exchangeOpen() {
+						t.Fatal("control: deletion did not defer until the active exchange ends")
+					}
+					before := len(c.answersNow())
+					at := time.Now()
+					event.run(r)
+					waitTalkClosing(t, tk)
+					deadline := time.NewTimer(time.Until(at.Add(500 * time.Millisecond)))
+					defer deadline.Stop()
+					select {
+					case <-tk.gone:
+					case <-deadline.C:
+						t.Error("conversation did not close within 500ms while answers were blocked")
+					}
+					if got := len(c.answersNow()); got != before {
+						t.Errorf("Answer attempts after %s = %d, want none", event.name, got-before)
+					}
+					if started {
+						c.waitAnswerDone(t)
+					}
+					release()
+					eventually(t, "immediately closed conversation", c.isClosed)
+					drainRecord(t, r)
+					if answers := c.deliveredAnswersNow(); len(answers) != 0 {
+						t.Errorf("answers delivered after %s: %+v", event.name, answers)
+					}
+					if got := len(c.answersNow()); got != before {
+						t.Errorf("Answer attempts after releasing delivery = %d, want %d", got, before)
+					}
+					if r.tools.ctxOf("pending").Err() == nil {
+						t.Error("pending function was not cancelled")
+					}
+					if deletion.name == "segments" {
+						if rows := r.rec.rows("call"); len(rows) != 2 || rows[0].Status != event.status || rows[1].Status != event.status {
+							t.Errorf("call rows = %+v, want both %s", rows, event.status)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 func answerPhase(started bool) string {
 	if started {
 		return "answering"

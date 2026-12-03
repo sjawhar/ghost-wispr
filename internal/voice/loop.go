@@ -1465,8 +1465,11 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 		return
 	}
 	if how.refusal == "" && tk.closeAtEnd != "" {
-		how.refusal = tk.closeAtEnd
-		tk.refusal = how.refusal
+		tk.refusal = tk.closeAtEnd
+		// Immediate closes retain deletion state but send no answers.
+		if !how.now {
+			how.refusal = tk.closeAtEnd
+		}
 	}
 	tk.closing = true
 	close(tk.stopped)
