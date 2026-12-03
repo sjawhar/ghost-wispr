@@ -3355,6 +3355,7 @@ func (s *Supervisor) onSpeech(e *audio.SpeechEvent) {
 	s.voiceSpeaking = e.Started
 	at := monoclock.Stamp{Wall: e.At, Mono: e.AtMono}
 	ex, _ := e.Owner.(*exchange)
+	_, loopSpeech := e.Owner.(uint64)
 	if ex != nil {
 		s.sessionLocked(ex)
 	}
@@ -3370,6 +3371,7 @@ func (s *Supervisor) onSpeech(e *audio.SpeechEvent) {
 		s.speechEx = nil
 		s.voiceEnded = time.Now()
 		switch {
+		case loopSpeech: // the loop records its own speech's end
 		case ex != nil:
 			s.exTimingLocked(ex, "speech_end", at, "speech", e.Speech)
 		case s.speechSession != nil:

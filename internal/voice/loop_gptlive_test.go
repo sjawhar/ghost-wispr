@@ -848,8 +848,59 @@ func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 }
 
 func TestGPTLiveBackendErrorPlaysExactlyOneChime(t *testing.T) {
-	t.Run("inside the exchange", func(t *testing.T) { backendErrorChimes(t, false) })
-	t.Run("after the exchange", func(t *testing.T) { backendErrorChimes(t, true) })
+	backendErrorChimes(t, false)
+}
+
+func TestGPTLiveTerminalErrorBetweenExchangesStaysSilent(t *testing.T) {
+	backendErrorChimes(t, true)
+}
+
+func TestGPTLiveCloseBetweenExchangesStaysSilent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(*liveConn)
+	}{
+		{"session closed", func(c *liveConn) { c.SessionClosed() }},
+		{"socket lost", func(c *liveConn) { c.Drop() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newLiveRig(t, nil)
+			wakeEnded := make(chan struct{}, 1)
+			remove := r.out.OnSpeech(func(e audio.SpeechEvent) {
+				if e.Input == audio.InputChime && !e.Started {
+					select {
+					case wakeEnded <- struct{}{}:
+					default:
+					}
+				}
+			})
+			c := r.wake("what is happening?")
+			select {
+			case <-wakeEnded:
+			case <-time.After(liveWait):
+				t.Fatal("control: the wake chime never ended")
+			}
+			remove()
+			r.quiet()
+			waitUntil(t, "the exchange to mute", c.obs.held)
+			chimes := make(chan struct{}, 8)
+			t.Cleanup(r.out.OnSpeech(func(e audio.SpeechEvent) {
+				if e.Input == audio.InputChime && e.Started {
+					chimes <- struct{}{}
+				}
+			}))
+			tc.end(c)
+			waitUntil(t, "the loop to handle the close", func() bool { return c.obs.count(voice.Closed) > 0 })
+			select {
+			case <-chimes:
+				t.Fatal("closing GPT-Live between exchanges played an error sound")
+			case <-time.After(700 * time.Millisecond):
+			}
+			if slices.Contains(r.timing(), "error_sound") {
+				t.Fatal("closing GPT-Live between exchanges logged an error sound")
+			}
+		})
+	}
 }
 
 func backendErrorChimes(t *testing.T, afterExchange bool) {
@@ -904,7 +955,9 @@ func backendErrorChimes(t *testing.T, afterExchange bool) {
 	}))
 	c.Error("backend_failed")
 	waitUntil(t, "the loop to handle the backend error", func() bool { return c.obs.count(voice.Err) == 1 })
-	waitUntil(t, "the loop's error timing", func() bool { return slices.Contains(r.timing(), "error_sound") })
+	if !afterExchange {
+		waitUntil(t, "the loop's error timing", func() bool { return slices.Contains(r.timing(), "error_sound") })
+	}
 	// Both owners start asynchronously. Observe past the whole error sound,
 	// not just its first frame, so a second playback cannot evade the check.
 	time.Sleep(time.Second)
@@ -914,7 +967,14 @@ func backendErrorChimes(t *testing.T, afterExchange bool) {
 	mu.Lock()
 	got := starts
 	mu.Unlock()
-	if got != 1 {
-		t.Fatalf("backend error began %d InputChime speeches, want exactly 1", got)
+	want := 1
+	if afterExchange {
+		want = 0
+	}
+	if got != want {
+		t.Fatalf("backend error began %d InputChime speeches, want %d", got, want)
+	}
+	if afterExchange && slices.Contains(r.timing(), "error_sound") {
+		t.Fatal("a terminal error between exchanges logged an error sound")
 	}
 }

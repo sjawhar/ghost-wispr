@@ -141,8 +141,8 @@ no session active, and the ALSA loopback loaded (sudo modprobe snd-aloop; docs/p
 Steps:
   exchange (default)  one question to GPT-Live (voice.engine gptlive, on the exchange loop):
                       voice_wake, voice_exchange_started and voice_spoken on /ws, a chime and speech
-                      from the speaker (on the loopback). Needs --question; --go-ahead WAV also
-                      waits for voice_answer_ready and a second voice_spoken.
+                      from the speaker (on the loopback). Needs --question. --go-ahead is
+                      unsupported until slice 3 held results; it reports UNKNOWN without changes.
   wake-sound          --calls N calls; wake_heard to the wake sound at the Jabra. Needs --question,
                       --rig-mic.
   reach               the Pi reaches Dispatch, the Envoy hub and its NATS port, and its own Envoy
@@ -330,6 +330,9 @@ case $step in
   reach | holder-cases | tts-first-audio) changes_unit=false ;;
   *) usage_error "unknown step: $step" ;;
 esac
+if [[ $step == exchange && -n $go_ahead ]]; then
+  unknown 'exchange: --go-ahead needs slice 3 held results; not supported on GPT-Live in this build'
+fi
 
 # need FLAG VALUE WHAT: collect what a step needs and was not given.
 missing=()
@@ -1105,19 +1108,18 @@ audible_of() {
      | min_by(.audible_us) // empty | "\(.audible_us) \(.lead_us) \(.err_us) \(.disruptions)"' <<<"$audible_lines"
 }
 
-# audible_of_speech FIRST_MS: the voice's "audible" line for the speech whose first_audio is at
-# FIRST_MS, as audible_of gives it: the first_audio line at FIRST_MS names its speech, and exactly one
-# voice audible line must name the same. It prints "none" when the first_audio line names no speech
-# or no audible line names it, and "ambiguous" when more than one first_audio line is at FIRST_MS
-# with different speeches, or more than one audible line names the speech: another speech's line,
-# such as a cancelled word's, never times the answer (Sol's review of #156 at 053df77c).
+# audible_of_speech FIRST_MS: the voice's "audible" measurement for the speech whose first_audio is
+# FIRST_MS. Repeated identical measurements count once; different times, leads, errors or disruption
+# counts for one speech are ambiguous. "none" means no speech or matching audible line. A different
+# speech's line, such as a cancelled word's, never times the answer.
 audible_of_speech() {
   jq -r -n --argjson first "$1" \
     '[inputs] as $all
      | [$all[] | select(.event == "first_audio" and .at == $first) | .speech] | unique as $speeches
      | if ($speeches | length) > 1 then "ambiguous"
        elif ($speeches | length) == 0 or $speeches[0] < 0 then "none"
-       else [$all[] | select(.event == "audible" and .input == "voice" and .speech == $speeches[0])] as $lines
+       else [$all[] | select(.event == "audible" and .input == "voice" and .speech == $speeches[0])]
+         | unique_by(.audible_us, .lead_us, .err_us, .disruptions) as $lines
          | if ($lines | length) == 0 then "none" elif ($lines | length) > 1 then "ambiguous"
            else $lines[0] | "\(.audible_us) \(.lead_us) \(.err_us) \(.disruptions)" end
        end' <<<"$audible_lines"
@@ -1950,7 +1952,7 @@ undecided() {
 # session unmuted (which can come before the question ends), voice_spoken once its first speech in
 # the exchange ended.
 step_exchange() {
-  local wake exchange spoken ready spoken_again wake_ms exchange_ms spoken_ms session question_started question_ended question_end_early
+  local wake exchange spoken wake_ms exchange_ms spoken_ms session question_started question_ended question_end_early
   local rc chime_low chime_high chime_len from_low from_high speech_low speech_high
   start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$voice_gptlive"
   start_recording "$speaker_capture" "$work_dir/speaker.wav"
@@ -1982,20 +1984,6 @@ step_exchange() {
   check_voice_event voice_spoken "$spoken" "$session"
   spoken_ms=$event_at
   pass "voice_spoken $((spoken_ms - exchange_ms)) ms after voice_exchange_started; same session_id"
-
-  if [[ -n $go_ahead ]]; then
-    wait_for_event voice_answer_ready 1 $((spoken_ms + answer_timeout * 1000)) \
-      || fail "voice_answer_ready: none within $answer_timeout s of voice_spoken$(ws_ended)"
-    ready=$event_json
-    check_voice_event voice_answer_ready "$ready" "$session"
-    pass "voice_answer_ready $((event_at - spoken_ms)) ms after voice_spoken; same session_id"
-    play_clip go-ahead "$go_ahead"
-    wait_for_event voice_spoken 2 $((clip_ended + event_timeout * 1000)) \
-      || fail "voice_spoken after go-ahead: none within $event_timeout s of the end of the go-ahead$(ws_ended)"
-    spoken_again=$event_json
-    check_voice_event 'voice_spoken after go-ahead' "$spoken_again" "$session"
-    pass "voice_spoken after go-ahead $((event_at - clip_ended)) ms after the go-ahead ended; same session_id"
-  fi
 
   # A short tail, then the recording ends and is read: a chime soon after voice_wake, and speech
   # after voice_exchange_started soon after the end of the question. Each is the first sound from its

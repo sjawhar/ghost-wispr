@@ -524,19 +524,29 @@ func summarizeWith(s *summarizers) func(ctx context.Context, sessionID, transcri
 	}
 }
 
-// unitState is the unit as wispr_state reads it: the capture state
-// /api/status reports, the light, red exactly while the capture gate is open
-// (the gate opens only once the light reads back red), and voice.engine.
+// unitState reads capture and voice settings, and the physical recording
+// light independently of the gate: a closed gate can still have a red light
+// while the microphone closes, and no-audio can turn it off with the gate open.
 type unitState struct {
-	capture func() string
-	red     func() bool
-	engine  func() string
+	capture  func() string
+	engine   func() string
+	hardware *hardwareControl
 }
 
 func (s unitState) State() tools.WisprState {
-	light := "off"
-	if s.red() {
-		light = "red"
+	light := "unavailable"
+	if s.hardware != nil && s.hardware.light != nil {
+		r, g, b, err := s.hardware.light.ReadRGB()
+		switch {
+		case err != nil:
+			light = "unknown"
+		case r == 255 && g == 0 && b == 0:
+			light = "red"
+		case r == 0 && g == 0 && b == 0:
+			light = "off"
+		default:
+			light = "other"
+		}
 	}
 	return tools.WisprState{Capture: s.capture(), Light: light, Engine: s.engine()}
 }

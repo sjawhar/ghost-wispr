@@ -308,9 +308,9 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 	l.gs.idle = make(chan struct{})
 	l.gs.spawn(l.effects.run)
 	if out := cfg.Output; out != nil {
-		l.unlisten = append(l.unlisten,
-			out.OnSpeech(func(e audio.SpeechEvent) { l.onSpeech(&e) }),
-			out.OnAudible(func(e audio.AudibleEvent) { l.onAudible(&e) }))
+		// The Supervisor records the shared Output's audible events. The loop
+		// records only its own voice's speech timings.
+		l.unlisten = append(l.unlisten, out.OnSpeech(func(e audio.SpeechEvent) { l.onSpeech(&e) }))
 	}
 	return l
 }
@@ -1032,7 +1032,7 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 		l.cancelledLocked(tk, e.CallID)
 	case Err:
 		l.logf("voice: the voice failed: %v", e.Err)
-		if ex != nil {
+		if inExchange {
 			l.exErrorLocked(ex)
 		}
 	case Closed:
@@ -1876,6 +1876,9 @@ func (l *Loop) onSpeech(e *audio.SpeechEvent) {
 		return
 	}
 	_, voice := e.Owner.(uint64) // a voice's speech names its id (K1)
+	if !voice {
+		return
+	}
 	l.mu.Lock()
 	defer l.unlock()
 	at := monoclock.Stamp{Wall: e.At, Mono: e.AtMono}
@@ -1895,19 +1898,6 @@ func (l *Loop) onSpeech(e *audio.SpeechEvent) {
 		return
 	}
 	l.timingLocked("speech_end", l.sessionNow(), at, "speech", e.Speech)
-}
-
-// onAudible writes when a sound left the speaker's buffer, naming the open
-// exchange's session, else the session now.
-func (l *Loop) onAudible(e *audio.AudibleEvent) {
-	l.mu.Lock()
-	defer l.unlock()
-	kv := []any{"input", e.Input, "speech", e.Speech, "audible_mono_ns", e.At.Mono, "audible_lead_ns", e.Lead, "audible_err_ns", e.Err, "disruptions", e.Disruptions}
-	if ex := l.ex; ex != nil {
-		l.exTimingLocked(ex, "audible", e.At, kv...)
-		return
-	}
-	l.timingLocked("audible", l.sessionNow(), e.At, kv...)
 }
 
 // --- what the room said ---

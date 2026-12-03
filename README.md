@@ -665,8 +665,9 @@ OpenAI's `voice.gptlive.model`, through its backend model (`voice.backend_model`
 OpenAI's web search and the functions the unit runs for it: `dispatch_search` and `dispatch_read`
 read Dispatch with the unit's own token, `transcript` reads this recording session's transcript
 with speaker labels, `past_meetings` searches the summaries and titles of ended meetings, and
-`wispr_state` says whether the unit records, what the light shows, which voice runs, the held
-results, and this section as GPT-Live's help. A wake opens GPT-Live's session, seeded with the
+`wispr_state` says whether the unit records, what the physical recording light shows (`red`, `off`,
+`other`, `unknown` when its read fails, or `unavailable` without a configured light), which voice runs,
+the held results, and this section as GPT-Live's help. A wake opens GPT-Live's session, seeded with the
 conversation the unit saved of this recording session and the last 2 minutes of the transcript, or
 unmutes the session already open. Its input flows from the wake until 10 s pass with no room speech after GPT-Live's
 last word, or 4 s with no word after the wake; then the unit mutes it, and the exchange ends. A
@@ -678,6 +679,8 @@ ended is not played, and GPT-Live is told that the room has not heard it. The se
 ends it; the next wake opens a new one from what the unit saved. Other speech
 (`POST /api/tts/speak`) waits while an exchange is open. The session's page lists what the room
 said to Wispr and what Wispr said, and each function call with its status.
+An error during an exchange plays one error sound. Errors and session closes between exchanges
+do not sound in the room.
 
 The settings page turns the voice on or off and picks the voice and the text-to-speech provider, with no restart; the change
 applies from the next exchange. With the voice off, the unit reads no wake phrase and runs no

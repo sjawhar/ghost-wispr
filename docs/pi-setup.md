@@ -1755,16 +1755,16 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 
 1. `sudo modprobe snd-aloop`, as in "Inject speech for acceptance".
 2. Make a WAV of the question, such as "Wispr, what is happening with the issue about the meeting
-   voice?", and optionally one of "Wispr, go ahead.", with any text-to-speech engine.
-3. `bash accept-voice.sh --question question.wav [--go-ahead go-ahead.wav]`. It switches `.env` to the
+   voice?", with any text-to-speech engine.
+3. `bash accept-voice.sh --question question.wav`. It switches `.env` to the
    loopback (microphone `Loopback`, speaker `plughw:CARD=Loopback,DEV=0,SUBDEV=1`, voice on) and to
    GPT-Live on the exchange loop (`GHOST_WISPR_VOICE_ENGINE=gptlive`), restarts the service, resumes,
    plays the question in, and records the speaker's side. It prints one `PASS` or `FAIL` line for
    each of `voice_wake`, `voice_exchange_started` (GPT-Live's session opened or unmuted, timed from
    `voice_wake`) and `voice_spoken` on `/ws` (session id only, no words), the chime after the wake
-   (at most 400 ms) and the speech after the question (at most 3000 ms), and with `--go-ahead`,
-   `voice_answer_ready` and the held answer. `UNKNOWN` means it read nothing, or that the build
-   refuses `gptlive`.
+   (at most 400 ms) and the speech after the question (at most 3000 ms). `UNKNOWN` means it read
+   nothing, or that the build refuses `gptlive`. The exchange step refuses `--go-ahead` with
+   `UNKNOWN`, before changing the unit: GPT-Live's held results need slice 3.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    Then unload the loopback: `sudo modprobe -r snd-aloop`.

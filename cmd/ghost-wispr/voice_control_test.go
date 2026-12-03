@@ -323,7 +323,6 @@ func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 			store := conciergeStore(t)
 			state := unitState{
 				capture: func() string { return captureCapturing },
-				red:     func() bool { return true },
 				engine:  func() string { return tc.voice },
 			}
 			set := voiceFunctions(unitDispatch(&cfg, slog.New(slog.DiscardHandler)), store, nil, state)
@@ -339,8 +338,8 @@ func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 }
 
 // TestWisprStateReadsTheCaptureTheLightAndTheEngine fails if wispr_state's
-// view of the unit is not the capture state /api/status reports, the light
-// (red exactly while the gate is open) and voice.engine.
+// view of the unit is not the capture state /api/status reports, the physical
+// recording light and voice.engine.
 func TestWisprStateReadsTheCaptureTheLightAndTheEngine(t *testing.T) {
 	for _, tc := range []struct {
 		capture string
@@ -351,9 +350,14 @@ func TestWisprStateReadsTheCaptureTheLightAndTheEngine(t *testing.T) {
 		{capturePaused, false, tools.WisprState{Capture: capturePaused, Light: "off", Engine: config.VoiceEngineGPTLive}},
 	} {
 		state := unitState{
-			capture: func() string { return tc.capture },
-			red:     func() bool { return tc.red },
-			engine:  func() string { return config.VoiceEngineGPTLive },
+			capture:  func() string { return tc.capture },
+			hardware: &hardwareControl{light: &reconnectingLight{light: &reconnectLightFake{colour: [3]uint8{0, 0, 0}}}},
+			engine:   func() string { return config.VoiceEngineGPTLive },
+		}
+		if tc.red {
+			if err := state.hardware.light.SetRGB(255, 0, 0); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if got := state.State(); got != tc.want {
 			t.Errorf("wispr_state read %+v, want %+v", got, tc.want)

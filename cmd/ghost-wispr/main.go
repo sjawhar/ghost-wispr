@@ -1977,9 +1977,9 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		// The exchange loop's functions: Dispatch's reads, the meeting record's
 		// and wispr_state.
 		functions := voiceFunctions(issues, store, summarizeWith(summaries), unitState{
-			capture: func() string { return capture.captureState(micStatus) },
-			red:     func() bool { return !capture.isClosed() },
-			engine:  voices.Engine,
+			capture:  func() string { return capture.captureState(micStatus) },
+			hardware: hardware,
+			engine:   voices.Engine,
 		})
 		if err := startVoice(withConciergeHooks(&voiceDeps{
 			output:      output,

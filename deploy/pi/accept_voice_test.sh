@@ -798,11 +798,16 @@ def audible(input_name, heard, session, tag=None):
     """The service's audible line for a sound on INPUT_NAME the rig hears at HEARD."""
     if "no-audible" in SCENARIO:
         return
-    emit(kind="timing", due=heard - DEVICE_LATENCY_MS, event="audible", input=input_name, session_id=session,
-         speech=speech_number(tag), audible_mono_ns=(heard - DEVICE_LATENCY_MS) * 1_000_000,
-         audible_lead_ns=1_354_167 if input_name == "voice" else 0,
-         audible_err_ns=1001, disruptions=1 if input_name == "voice" and "audible-disrupted" in SCENARIO else 0,
-         **({"tag": tag} if tag else {}))
+    line = dict(kind="timing", due=heard - DEVICE_LATENCY_MS, event="audible", input=input_name, session_id=session,
+                speech=speech_number(tag), audible_mono_ns=(heard - DEVICE_LATENCY_MS) * 1_000_000,
+                audible_lead_ns=1_354_167 if input_name == "voice" else 0,
+                audible_err_ns=1001, disruptions=1 if input_name == "voice" and "audible-disrupted" in SCENARIO else 0,
+                **({"tag": tag} if tag else {}))
+    emit(**line)
+    if "duplicate-audible" in SCENARIO:
+        emit(**line)
+    if "conflicting-audible" in SCENARIO:
+        emit(**dict(line, audible_mono_ns=line["audible_mono_ns"] + 1_000_000))
 
 
 def answer_line(task, at, tag):
@@ -2673,10 +2678,61 @@ expect_between() {
 [[ -f $driver ]] || check_failed "the driver $driver does not exist"
 readonly rig=plughw:CARD=Rigmic,DEV=0
 
+# --keep retains recordings, never a copy of the .env's secrets.
+expect_kept() {
+  local name=$1 kept key_line
+  expect_rc "$name" 0
+  expect_restored "$name"
+  kept=$(sed -n 's/^NOTE: kept the recordings and captures in \(.*\)$/\1/p' "$root/$name/out")
+  [[ -n $kept && -s $kept/speaker.wav ]] || check_failed "$name: --keep did not keep the speaker recording: ${kept:-no NOTE line}"
+  key_line=$(grep -m1 DEEPGRAM <<<"$original_env")
+  if grep -rqF "${key_line#*=}" "$root/$name/tmp" 2>/dev/null; then
+    check_failed "$name: --keep left a copy of the .env's secrets behind"
+  fi
+}
+
 # ---- the runs ----
 
-# The exchange step (the default), on GPT-Live and the exchange loop: a full pass, --go-ahead with
-# --keep, and its failures. On a build from before the loop, which refuses gptlive, it is UNKNOWN.
+# A bounded review run uses the full run's fake, driver and assertion helpers.
+if [[ ${GW_TEST_FOCUS:-} == s16-review ]]; then
+  launch go-ahead go-ahead '' -- --question @question.wav --go-ahead @go-ahead.wav --keep --event-timeout 10
+  launch pass pass '' -- --question @question.wav --event-timeout 10
+  launch keep pass '' -- --question @question.wav --keep --event-timeout 10
+  review_cancel_args="--step playback-cancel --stops 2 --playback-seconds 3 --question @question.wav --rig-mic $rig --event-timeout 60"
+  # shellcheck disable=SC2086
+  launch cancel-duplicate-audible long,asound,stop-rounds-2,duplicate-audible yes -- $review_cancel_args
+  # shellcheck disable=SC2086
+  launch cancel-duplicate-leak long,asound,stop-rounds-2,duplicate-audible,leak-in-queue yes -- $review_cancel_args
+  # shellcheck disable=SC2086
+  launch cancel-conflicting-audible long,asound,stop-rounds-2,conflicting-audible yes -- $review_cancel_args
+  wait
+  expect_rc go-ahead 2
+  expect_line go-ahead 'UNKNOWN: exchange: --go-ahead needs slice 3 held results; not supported on GPT-Live in this build'
+  expect_untouched go-ahead
+  expect_no_leftovers go-ahead
+  expect_rc pass 0
+  expect_line pass 'PASS: speech '
+  expect_restored pass
+  expect_kept keep
+  expect_load_case cancel-duplicate-audible
+  expect_no_line cancel-duplicate-audible 'more than one audible time'
+  expect_restored cancel-duplicate-audible
+  expect_rc cancel-duplicate-leak 1
+  expect_line cancel-duplicate-leak 'audio of the cancelled answer'
+  expect_no_line cancel-duplicate-leak "so a sound after its chime is timed against the answer's first_audio"
+  expect_restored cancel-duplicate-leak
+  expect_rc cancel-conflicting-audible 0 2
+  expect_line cancel-conflicting-audible 'the timing log gives more than one audible time'
+  expect_no_line cancel-conflicting-audible 'the next answer is timed against its chime'
+  expect_restored cancel-conflicting-audible
+  ((chime_cases > 0)) || check_failed 'the duplicate-line control never used the chime path'
+  ((failures == 0)) || exit 1
+  printf 'voice acceptance review test passed: exchange, held-result refusal, duplicate audible lines and queued leak control\n'
+  exit 0
+fi
+
+# The exchange step (the default), on GPT-Live and the exchange loop: a full pass and its failures.
+# Held results need slice 3; --go-ahead must refuse before any change, even with --keep.
 launch pass pass '' -- --question @question.wav --event-timeout 10
 launch exchange-no-gptlive pass,no-gptlive '' -- --question @question.wav --event-timeout 10
 # The pass with the question's aplay starting the clip 700 ms after the driver started it
@@ -2691,6 +2747,7 @@ launch pass-slow-exit pass,slow-exit '' -- --question @question.wav --event-time
 # SIGTERM lets it end at once, with no SIGKILL.
 launch pass-stopped-at-stop pass,stopped-at-stop '' -- --question @question.wav --event-timeout 10
 launch go-ahead go-ahead '' -- --question @question.wav --go-ahead @go-ahead.wav --keep --event-timeout 10
+launch keep pass '' -- --question @question.wav --keep --event-timeout 10
 launch no-spoken no-spoken '' -- --question @question.wav --event-timeout 2
 launch spoken-words spoken-words '' -- --question @question.wav --event-timeout 10
 launch other-session other-session '' -- --question @question.wav --event-timeout 10
@@ -2946,6 +3003,9 @@ launch barge-backchannel-terminal-stall answer-until-clip,backchannel-stops,arec
 readonly cancel_args="--step playback-cancel --stops 2 --playback-seconds 3 --question @question.wav --rig-mic $rig --event-timeout 60"
 # shellcheck disable=SC2086
 launch cancel long,asound,stop-rounds-2 yes -- $cancel_args
+# Exact duplicate output timing lines must still use the stronger chime-relative measurement.
+# shellcheck disable=SC2086
+launch cancel-duplicate-audible long,asound,stop-rounds-2,duplicate-audible yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-late-stop long,asound,stop-rounds-2,late-clip yes -- $cancel_args
 # A good cancel recorded by an arecord that holds its first 200 ms before writing it (arecord-hold-200),
@@ -3381,19 +3441,13 @@ expect_rc exchange-no-gptlive 2
 expect_line exchange-no-gptlive 'UNKNOWN: exchange: this build refuses the voice: voice.engine "gptlive" is not in this build'
 expect_restored exchange-no-gptlive
 
-# --go-ahead waits for voice_answer_ready, plays the second clip, and checks a second voice_spoken.
-# --keep keeps the recordings, and only them: the saved .env holds secrets.
-expect_rc go-ahead 0
-expect_line go-ahead 'PASS: voice_answer_ready '
-expect_line go-ahead 'PASS: voice_spoken after go-ahead '
-[[ $(cut -d' ' -f2 "$root/go-ahead/state/aplay.log" 2>/dev/null | tr '\n' ' ') == "$root/go-ahead/question.wav $root/go-ahead/go-ahead.wav " ]] \
-  || check_failed "go-ahead: aplay did not play the question, then the go-ahead: $(cat "$root/go-ahead/state/aplay.log" 2>/dev/null)"
-expect_restored go-ahead
-kept=$(sed -n 's/^NOTE: kept the recordings and captures in \(.*\)$/\1/p' "$root/go-ahead/out")
-[[ -n $kept && -s $kept/speaker.wav ]] || check_failed "go-ahead: --keep did not keep the speaker recording: ${kept:-no NOTE line}"
-if grep -rqF "${key_line#*=}" "$root/go-ahead/tmp" 2>/dev/null; then
-  check_failed "go-ahead: --keep left a copy of the .env's secrets behind"
-fi
+# Held results are not supported on GPT-Live until slice 3. Do not change the unit or play clips.
+expect_rc go-ahead 2
+expect_line go-ahead 'UNKNOWN: exchange: --go-ahead needs slice 3 held results; not supported on GPT-Live in this build'
+expect_no_line go-ahead 'PASS: voice_answer_ready'
+expect_untouched go-ahead
+expect_no_leftovers go-ahead
+expect_kept keep
 
 # A voice_spoken that never comes fails, and the restore still runs.
 expect_rc no-spoken 1
@@ -4209,6 +4263,9 @@ if chime_case cancel-leak-in-queue; then
   chime_counted cancel-leak-in-queue
 fi
 expect_restored cancel-leak-in-queue
+expect_load_case cancel-duplicate-audible
+expect_no_line cancel-duplicate-audible 'more than one audible time'
+expect_restored cancel-duplicate-audible
 if chime_case cancel-leak-in-queue-latency; then
   expect_rc cancel-leak-in-queue-latency 1
   expect_line cancel-leak-in-queue-latency "before the next question's answer can be heard there (timed against its chime in the same recording)"
