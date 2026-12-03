@@ -145,9 +145,9 @@ func TestEngineChangeDoesNotSeedSupervisorsEchoAsRoomSpeech(t *testing.T) {
 					if speaking {
 						// Leave the start queued until OnTranscript flushes it, just
 						// as a delayed speaker callback can be when the echo arrives.
-						speaker.queue(audio.SpeechEvent{Input: audio.InputVoice, Started: true, At: time.Now()})
+						speaker.queue(&audio.SpeechEvent{Input: audio.InputVoice, Started: true, At: time.Now()})
 						if phase == "after-switch-close" {
-							speaker.queue(audio.SpeechEvent{Input: audio.InputVoice, At: time.Now()})
+							speaker.queue(&audio.SpeechEvent{Input: audio.InputVoice, At: time.Now()})
 						}
 					}
 					link.OnTranscript(roomResult(answer))
@@ -226,10 +226,10 @@ func TestEngineChangeDoesNotSeedClosingLoopsEchoAsRoomSpeech(t *testing.T) {
 				link.OnTranscript(roomResult(question))
 				session := live.waitOpen(t)
 				if speaking {
-					session.send(t, voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1})
+					session.send(t, &voice.TalkEvent{Kind: voice.SpeechStarted, Speech: 1})
 				}
-				session.send(t, voice.TalkEvent{Kind: voice.Said, Speech: 1, Text: answer})
-				session.send(t, voice.TalkEvent{}) // wait until the answer's text was read
+				session.send(t, &voice.TalkEvent{Kind: voice.Said, Speech: 1, Text: answer})
+				session.send(t, &voice.TalkEvent{}) // wait until the answer's text was read
 				engine.set(engineName)
 				link.Stop("Jabra button")
 				link.OnTranscript(roomResult(answer))
@@ -311,10 +311,10 @@ func (s *historyLoopSession) Close() error {
 	return nil
 }
 
-func (s *historyLoopSession) send(t *testing.T, event voice.TalkEvent) {
+func (s *historyLoopSession) send(t *testing.T, event *voice.TalkEvent) {
 	t.Helper()
 	select {
-	case s.events <- event:
+	case s.events <- *event:
 	case <-time.After(2 * time.Second):
 		t.Fatal("loop did not read the conversation event")
 	}
@@ -332,10 +332,10 @@ func (s *historySpeaker) OnSpeech(fn func(audio.SpeechEvent)) func() {
 	return func() {}
 }
 
-func (s *historySpeaker) queue(event audio.SpeechEvent) {
+func (s *historySpeaker) queue(event *audio.SpeechEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.queued = append(s.queued, event)
+	s.queued = append(s.queued, *event)
 }
 
 func (s *historySpeaker) FlushSpeech() {

@@ -16,7 +16,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-var secondReviewWriteError = errors.New("controlled socket write failure")
+var errSecondReviewWrite = errors.New("controlled socket write failure")
 
 // Only writes are faulted: the real WebSocket read side stays live.
 type secondReviewConn struct {
@@ -59,7 +59,7 @@ func (c *secondReviewConn) Write(p []byte) (int, error) {
 		}
 	}
 	if fail {
-		return 0, secondReviewWriteError
+		return 0, errSecondReviewWrite
 	}
 	return c.Conn.Write(p)
 }
@@ -118,7 +118,7 @@ func TestFunctionResultWriteFailureRetiresOnlyBrokenSocket(t *testing.T) {
 			socket.mu.Unlock()
 			err := s.Answer(context.Background(), "call", tools.Result{Output: `{"ok":true}`})
 			if fail {
-				if !errors.Is(err, secondReviewWriteError) {
+				if !errors.Is(err, errSecondReviewWrite) {
 					t.Fatalf("Answer error = %v", err)
 				}
 				s.mu.Lock()
