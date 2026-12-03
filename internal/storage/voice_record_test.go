@@ -22,6 +22,8 @@ func spokenItem(sessionID, kind, text string, from, to time.Time) VoiceItem {
 }
 
 // addVoiceItem stores item and returns its id; it fails unless the row went in.
+//
+//nolint:gocritic // hugeParam: as AddVoiceItem, the helper takes the item by value
 func addVoiceItem(t *testing.T, store *SQLiteStore, item VoiceItem) int64 {
 	t.Helper()
 	id, inserted, err := store.AddVoiceItem(item)
@@ -233,14 +235,15 @@ func TestAMessageIsFoundByItsEventID(t *testing.T) {
 func recordOfEachKind(t *testing.T, store *SQLiteStore, sessionID, words string, from, to time.Time) {
 	t.Helper()
 	message := addVoiceItem(t, store, VoiceItem{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "message", Act: "a2", Target: "session:agent-7", Status: "sent", EventID: "evt-" + sessionID, Text: "message " + words})
-	for _, item := range []VoiceItem{
+	items := []VoiceItem{
 		spokenItem(sessionID, "heard", "heard "+words, from, to),
 		spokenItem(sessionID, "said", "said "+words, from, to),
 		{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "call", Name: "dispatch_read", Status: "ok"},
 		{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "write", Act: "a1", Name: "file_issue", Status: "done", Link: "dispatch://INFRA-9", Text: "write " + words},
 		{SessionID: sessionID, Exchange: 1, At: to, Kind: "reply", EventID: "evt-reply-" + sessionID, ReplyTo: &message, Text: "reply " + words},
-	} {
-		addVoiceItem(t, store, item)
+	}
+	for i := range items {
+		addVoiceItem(t, store, items[i])
 	}
 }
 

@@ -18,7 +18,7 @@ func TestAVoiceThatCannotBeBuiltWarnsOnTheStatusPage(t *testing.T) {
 	warnings := newWarningsRegistry()
 	cfg := deepgramKeyConfig("dg-1")
 	cfg.Providers["openai"] = config.Provider{API: config.APIOpenAI, Auth: config.ProviderAuth{Kind: config.AuthOpenAIWIF}}
-	cfg.Voice.Engine, cfg.Voice.GPTLive.Model = config.VoiceEngineGPTLive, "openai/gpt-live-1"
+	cfg.Voice.Engine, cfg.Voice.GPTLive.Model, cfg.Voice.BackendModel = config.VoiceEngineGPTLive, "openai/gpt-live-1", "gpt-example"
 	var voices voiceSource
 	voices.apply(t.Context(), &cfg)
 	voices.warnBuild(true, warnings)

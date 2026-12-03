@@ -303,9 +303,25 @@ func openExchange(t *testing.T, v voice.SupervisedVoice) {
 	}
 }
 
-// TestVoiceBDefersProviderDialUntilS16 keeps the temporary legacy bridge
-// honest: it must not recreate the removed client-delegation loop.
-func TestVoiceBDefersProviderDialUntilS16(t *testing.T) {
+// openSession opens v's session once, on a speaker output that plays
+// nothing; the fake provider ends it.
+func openSession(t *testing.T, v voice.Voice) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
+	defer func() { _ = out.Close() }()
+	if c, err := v.Open(ctx, &voice.Start{SessionID: "s1", Out: out}); err == nil {
+		_ = c.Close()
+	}
+}
+
+// TestVoiceBDialsTheProviderItsModelNames fails if voice B, as newVoiceB
+// builds it, does not open GPT-Live's session at the url of the provider
+// voice.gptlive.model names (here not one named openai), with that
+// provider's credential, the model as the provider names it, and
+// voice.backend_model as the model of its Responses delegation.
+func TestVoiceBDialsTheProviderItsModelNames(t *testing.T) {
 	const keyEnv = "EXAMPLE_LIVE_KEY"
 	calls, url := startProviderSocket(t, "")
 	cfg := &config.Config{
@@ -313,19 +329,31 @@ func TestVoiceBDefersProviderDialUntilS16(t *testing.T) {
 			"office-live": {API: config.APIOpenAI, URL: url + "/v1", Auth: config.ProviderAuth{Kind: config.AuthAPIKey, Env: keyEnv}},
 		},
 		ProviderKeys: map[string]string{keyEnv: "sk-1"},
-		Voice:        config.Voice{Engine: config.VoiceEngineGPTLive, GPTLive: config.GPTLive{Model: "office-live/gpt-live-example"}},
+		Voice: config.Voice{Engine: config.VoiceEngineGPTLive, BackendModel: "gpt-backend-example",
+			GPTLive: config.GPTLive{Model: "office-live/gpt-live-example"}},
 	}
 	v, err := newVoiceB(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	expectVoiceBBridgeRefusal(ctx, t, v)
-	select {
-	case call := <-calls:
-		t.Fatalf("temporary voice B dialled %q before S1-6: %+v", call.path, call)
-	case <-time.After(50 * time.Millisecond):
+	openSession(t, v)
+	call := takeSocketCall(t, calls)
+	var start struct {
+		Type    string `json:"type"`
+		Session struct {
+			Model      string `json:"model"`
+			Delegation struct {
+				Type      string `json:"type"`
+				Responses struct {
+					Model string `json:"model"`
+				} `json:"responses"`
+			} `json:"delegation"`
+		} `json:"session"`
+	}
+	_ = json.Unmarshal(call.first, &start)
+	if call.path != "/v1/live/sessions" || call.auth != "Bearer sk-1" || start.Type != "session.start" || start.Session.Model != "gpt-live-example" ||
+		start.Session.Delegation.Type != "responses" || start.Session.Delegation.Responses.Model != "gpt-backend-example" {
+		t.Fatalf("voice B dialled %q with Authorization %q and started %s; want /v1/live/sessions, the provider's key, model gpt-live-example and Responses delegation to gpt-backend-example", call.path, call.auth, call.first)
 	}
 }
 

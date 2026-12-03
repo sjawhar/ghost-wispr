@@ -62,6 +62,7 @@ func TestTheVoiceStartsWithASpeakerAndAConcierge(t *testing.T) {
 	t.Cleanup(func() { _ = output.Close() })
 	concierge := stubConcierge{answers: make(chan voice.PendingAnswer)}
 	noVoice := func() (voice.SupervisedVoice, error) { return nil, errors.New("no voice in this test") }
+	noLiveVoice := func() (voice.Voice, error) { return nil, errors.New("no voice in this test") }
 	cases := map[string]struct {
 		noSpeaker, noConcierge bool
 		starts                 bool
@@ -75,7 +76,8 @@ func TestTheVoiceStartsWithASpeakerAndAConcierge(t *testing.T) {
 			var link voiceLink
 			deps := &voiceDeps{
 				output: output, tap: voice.NewTap(), concierge: concierge, link: &link,
-				voices: noVoice, enabled: func() bool { return false }, wakePhrases: []string{"Wispr"},
+				voices: noVoice, live: noLiveVoice, engine: func() string { return config.VoiceEngineTTS },
+				enabled: func() bool { return false }, wakePhrases: []string{"Wispr"},
 				session: func() string { return "" }, red: func() bool { return true }, notify: func(string, string) {},
 			}
 			if c.noSpeaker {
@@ -97,8 +99,9 @@ func TestTheVoiceStartsWithASpeakerAndAConcierge(t *testing.T) {
 }
 
 // The office Pi's config carries voice B's OpenAI workload identity, so that
-// picking gptlive on the settings page builds voice B with no other change.
-// It keeps voice A as the engine it starts with.
+// picking gptlive on the settings page builds GPT-Live's session on the
+// exchange loop with no other change. It keeps voice A as the engine it
+// starts with.
 func TestThePiConfigCanPickVoiceB(t *testing.T) {
 	cfg, _, err := config.Load(filepath.Join("..", "..", "deploy", "pi", "files", "ghost-wispr.yaml"))
 	if err != nil {
@@ -114,28 +117,36 @@ func TestThePiConfigCanPickVoiceB(t *testing.T) {
 	cfg.Voice.Engine = config.VoiceEngineGPTLive
 	var source voiceSource
 	source.apply(t.Context(), &cfg)
-	if v, err := source.Voice(); err != nil {
+	if v, err := source.Live(); err != nil {
 		t.Fatalf("picking gptlive with the Pi's config: %v, %v", v, err)
-	} else if _, ok := v.(*gptlive.Supervised); !ok {
-		t.Fatalf("picking gptlive with the Pi's config built %T, want voice B", v)
+	} else if _, ok := v.(*gptlive.Voice); !ok {
+		t.Fatalf("picking gptlive with the Pi's config built %T, want GPT-Live's session", v)
+	}
+	if got := source.Engine(); got != config.VoiceEngineGPTLive {
+		t.Fatalf("the voice takes the next wake on %q, want gptlive", got)
 	}
 }
 
 // TestEachSettingBuildsItsVoice fails if the voice for a call does not follow
 // the settings saved last, rebuilds for settings that did not change, builds
-// a voice this build does not have, or does not build voice C on
-// voice.engine dgagent, and again for a new think model.
+// a voice this build does not have, gives the Supervisor a voice for gptlive
+// or the loop one for another engine, or does not build GPT-Live's session
+// again for a new voice.backend_model, or voice C again for a new think
+// model.
 func TestEachSettingBuildsItsVoice(t *testing.T) {
 	key := strings.Repeat("k", 8) // any non-empty key; no request leaves the test
 	cfg := deepgramKeyConfig(key)
 	cfg.Providers["openai"] = config.Provider{API: config.APIOpenAI, Auth: config.ProviderAuth{Kind: config.AuthOpenAIWIF}}
 	cfg.TTS = config.TTS{Model: "deepgram/aura-2-thalia-en"}
-	cfg.Voice.Engine, cfg.Voice.GPTLive.Model = config.VoiceEngineTTS, "openai/gpt-live-1"
+	cfg.Voice.Engine, cfg.Voice.GPTLive.Model, cfg.Voice.BackendModel = config.VoiceEngineTTS, "openai/gpt-live-1.1", "gpt-example"
 	var source voiceSource
 	source.apply(t.Context(), &cfg)
 	first, err := source.Voice()
 	if err != nil || first == nil {
 		t.Fatalf("voice A on Aura: %v, %v", first, err)
+	}
+	if v, err := source.Live(); v != nil || err == nil {
+		t.Fatalf("with voice.engine tts the loop got a voice: %v, %v", v, err)
 	}
 	source.apply(t.Context(), &cfg)
 	if again, _ := source.Voice(); again != first {
@@ -148,15 +159,32 @@ func TestEachSettingBuildsItsVoice(t *testing.T) {
 	}
 	cfg.Voice.Engine = config.VoiceEngineGPTLive
 	source.apply(t.Context(), &cfg)
-	if v, err := source.Voice(); v != nil || err == nil || !strings.Contains(err.Error(), "identity_provider_id") {
+	if v, err := source.Live(); v != nil || err == nil || !strings.Contains(err.Error(), "identity_provider_id") {
 		t.Fatalf("voice B without its OpenAI ids: %v, %v", v, err)
 	}
 	cfg.Providers = maps.Clone(cfg.Providers)
 	cfg.Providers["openai"] = config.Provider{API: config.APIOpenAI, Auth: config.ProviderAuth{Kind: config.AuthOpenAIWIF, IdentityProviderID: "idp_example", ServiceAccountID: "user-example"}}
 	source.apply(t.Context(), &cfg)
-	voiceB, err := source.Voice()
-	if _, ok := voiceB.(*gptlive.Supervised); !ok || err != nil {
+	voiceB, err := source.Live()
+	if _, ok := voiceB.(*gptlive.Voice); !ok || err != nil {
 		t.Fatalf("voice B with its OpenAI ids: %v, %v", voiceB, err)
+	}
+	if v, err := source.Voice(); v != nil || err == nil {
+		t.Fatalf("with voice.engine gptlive the Supervisor got a voice: %v, %v", v, err)
+	}
+	source.apply(t.Context(), &cfg)
+	if again, _ := source.Live(); again != voiceB {
+		t.Fatal("the same settings built a second GPT-Live voice")
+	}
+	cfg.Voice.BackendModel = "gpt-other"
+	source.apply(t.Context(), &cfg)
+	if changed, _ := source.Live(); changed == voiceB || changed == nil {
+		t.Fatal("a new voice.backend_model kept the old GPT-Live voice")
+	}
+	cfg.Voice.BackendModel = ""
+	source.apply(t.Context(), &cfg)
+	if v, err := source.Live(); v != nil || err == nil || !strings.Contains(err.Error(), "voice.backend_model") {
+		t.Fatalf("voice B with no backend model: %v, %v; want an error naming voice.backend_model", v, err)
 	}
 	cfg.Voice.Engine = config.VoiceEngineDGAgent
 	source.apply(t.Context(), &cfg)

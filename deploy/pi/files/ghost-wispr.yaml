@@ -159,9 +159,10 @@ voice:
   # The paused listener ("Wispr, start recording" while paused) stays off until its false starts
   # are measured below 0.5 an hour on 10 h of speech, with both of the measurement's controls fired.
   paused_listener: false
-  # Voice B, picked on the settings page: OpenAI's GPT-Live, signed in by OpenAI workload identity.
+  # Voice B, picked on the settings page: OpenAI's GPT-Live, signed in by OpenAI workload identity,
+  # which hands each turn to voice.backend_model (gpt-6-luna by default) through Responses delegation.
   gptlive:
-    model: openai/gpt-live-1
+    model: openai/gpt-live-1.1
   # Voice C, a voice agent, picked on the settings page: Deepgram's Voice Agent, with the Deepgram key.
   dgagent:
     provider: deepgram

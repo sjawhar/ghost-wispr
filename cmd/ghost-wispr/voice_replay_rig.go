@@ -135,6 +135,8 @@ func newReplayRig(ctx context.Context, cfg *config.Config, scratch string, deps 
 		link:        &r.link,
 		voices:      func() (voice.SupervisedVoice, error) { return textVoice, nil },
 		enabled:     func() bool { return true },
+		live:        func() (voice.Voice, error) { return nil, errors.New("voice replay plays the Supervisor's text voice") },
+		engine:      func() string { return config.VoiceEngineTTS },
 		wakePhrases: cfg.Voice.WakePhrases,
 		session:     r.sessions.settled,
 		mark:        r.sessions.mark,

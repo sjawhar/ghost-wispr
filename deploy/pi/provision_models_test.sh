@@ -158,7 +158,7 @@ assert_models() {
     'tts.voice: Kore' \
     'voice.enabled: true' \
     'voice.engine: tts' \
-    'voice.gptlive.model: openai/gpt-live-1' \
+    'voice.gptlive.model: openai/gpt-live-1.1' \
     'voice.dgagent.provider: deepgram'; do
     grep -Fqx -- "$line" <<<"$paths" || fail "$file does not set $line"
   done

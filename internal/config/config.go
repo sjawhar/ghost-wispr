@@ -102,6 +102,9 @@ type Voice struct {
 	// of the acceptance run's CPU check (GHOST_WISPR_VOICE_PAUSED_LISTENER_THREADS,
 	// 1 to 8); never in the file.
 	PausedListenerThreads int `yaml:"-"`
+	// BackendModel is the model GPT-Live hands each turn to through Responses
+	// delegation, by OpenAI's model name, such as gpt-6-luna.
+	BackendModel string `yaml:"backend_model"`
 	// GPTLive is voice B's provider/model.
 	GPTLive GPTLive `yaml:"gptlive"`
 	// DGAgent is voice C's provider and the model that keeps its turns.
@@ -111,7 +114,7 @@ type Voice struct {
 // GPTLive configures voice B (voice.engine gptlive).
 type GPTLive struct {
 	// Model is the provider/model of the Live session, on an OpenAI API
-	// provider, such as openai/gpt-live-1.
+	// provider, such as openai/gpt-live-1.1.
 	Model string `yaml:"model"`
 }
 
@@ -402,7 +405,8 @@ func defaults() Config {
 		Voice: Voice{
 			Engine:                VoiceEngineTTS,
 			WakePhrases:           []string{"Wispr", "Ghost Wispr"},
-			GPTLive:               GPTLive{Model: "openai/gpt-live-1"},
+			GPTLive:               GPTLive{Model: "openai/gpt-live-1.1"},
+			BackendModel:          "gpt-6-luna",
 			DGAgent:               DGAgent{Provider: "deepgram"},
 			PausedListenerThreads: 1,
 		},
@@ -795,6 +799,7 @@ func applyEnvOverrides(cfg *Config) []string {
 	}
 	for key, field := range map[string]*string{
 		"VOICE_ENGINE":           &cfg.Voice.Engine,
+		"VOICE_BACKEND_MODEL":    &cfg.Voice.BackendModel,
 		"CONCIERGE_MODEL":        &cfg.Concierge.Model,
 		"CONCIERGE_DISPATCH_URL": &cfg.Concierge.DispatchURL,
 		"CONCIERGE_ENVOY_URL":    &cfg.Concierge.EnvoyURL,

@@ -30,7 +30,7 @@ readonly embedding_model=vertex/gemini-embedding-2
 readonly concierge_model=vertex/gemini-3.5-flash-lite
 readonly tts_model=vertex-us/gemini-3.8-flash-tts
 readonly tts_voice=Kore
-readonly gptlive_model=openai/gpt-live-1
+readonly gptlive_model=openai/gpt-live-1.1
 readonly dgagent_provider=deepgram
 # The model each provider reports for its role: the model part of the role's provider/model.
 readonly summary_provider_model=${summarization_model#*/}
@@ -1135,7 +1135,7 @@ tts:
 voice:
   enabled: true
   gptlive:
-    model: openai/gpt-live-1
+    model: openai/gpt-live-1.1
 concierge:
   model: vertex/gemini-3.5-flash-lite
   dispatch_url: https://dispatch.example.test
@@ -1193,7 +1193,7 @@ EOF
     "models": {"live_transcription": "deepgram/nova-3", "batch_transcription": "deepgram/nova-3",
       "summarization": "vertex/gemini-4-carbon", "embedding": "vertex/gemini-embedding-2",
       "concierge": "vertex/gemini-3.5-flash-lite", "tts": "vertex-us/gemini-3.8-flash-tts", "tts_voice": "Kore",
-      "gptlive": "openai/gpt-live-1", "dgagent_provider": "deepgram"},
+      "gptlive": "openai/gpt-live-1.1", "dgagent_provider": "deepgram"},
     "providers": {
       "vertex": {"api": "vertex", "project": $project, "location": "global", "auth": {"kind": "google"},
         "labels": {"owner": $plan["providers.vertex.labels.owner"], "project": $plan["providers.vertex.labels.project"],
@@ -1209,7 +1209,7 @@ EOF
   for drift in '.models.summarization = "vertex/gemini-2.5-flash"' '.models.embedding = "gateway/gemini-embedding-2"' \
     '.models.live_transcription = "deepgram/nova-2"' '.models.batch_transcription = "deepgram/whisper"' \
     '.models.tts_voice = "Charon"' '.models.tts = "vertex/gemini-3.8-flash-tts"' \
-    '.models.concierge = "gateway/gemini-3.5-flash-lite"' '.models.gptlive = "gateway/gpt-live-1"' \
+    '.models.concierge = "gateway/gemini-3.5-flash-lite"' '.models.gptlive = "gateway/gpt-live-1.1"' \
     '.models.dgagent_provider = "gateway"' '.models.genai_backend = "vertex"' 'del(.models.tts)' 'del(.models)'; do
     if assert_running_models "$(jq -c "$drift" <<<"$good_running_config")" 2>/dev/null; then
       fail "A8 self-test accepted a running process with $drift"

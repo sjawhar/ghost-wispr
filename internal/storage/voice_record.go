@@ -50,6 +50,8 @@ var ErrVoiceItemErased = errors.New("its words were heard in a segment deleted s
 // whose event id the session's record already holds (a delivery Envoy made
 // again) is not stored again: AddVoiceItem returns the stored row's id and
 // false.
+//
+//nolint:gocritic // hugeParam: voice.Recorder passes the item by value
 func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 	what := fmt.Sprintf("record a %s row of session %s", item.Kind, item.SessionID)
 	if !slices.Contains(voiceItemKinds, item.Kind) {

@@ -146,6 +146,17 @@ func (s *Server) Connection(t testing.TB) *Conn {
 	}
 }
 
+// RequireNoConnection fails if a client connects within wait.
+func (s *Server) RequireNoConnection(t testing.TB, wait time.Duration) {
+	t.Helper()
+	select {
+	case conn := <-s.conns:
+		_ = conn.ws.Close()
+		t.Fatal("a client connected to the GPT-Live test server")
+	case <-time.After(wait):
+	}
+}
+
 // Conn is the server side of one GPT-Live WebSocket session.
 type Conn struct {
 	t       testing.TB
@@ -326,6 +337,17 @@ func (c *Conn) Error(code string) {
 
 // Done closes when the client tears down the connection.
 func (c *Conn) Done() <-chan struct{} { return c.done }
+
+// Events delivers each client event in turn, once Start has taken
+// session.start: a test that reads it reads no other event with Expect.
+func (c *Conn) Events() <-chan ClientEvent { return c.events }
+
+// Drop ends the connection with no session.closed, as a lost connection does.
+func (c *Conn) Drop() {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.ws.Close()
+}
 
 // RequireQuiet rejects any client message during wait.
 func (c *Conn) RequireQuiet(t testing.TB, wait time.Duration) {

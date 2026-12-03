@@ -27,12 +27,12 @@ const (
 // unreachable, or failed.
 var notLeftStatuses = []string{"held", "cancelled", "refused", "unreachable", "error"}
 
-// leftTheUnit is sentence when item, a write or a message, left the unit,
+// leftTheUnit is sentence when a write or a message of status left the unit,
 // and "" when it did not. It left only when the record holds what shows it
 // was made outside the unit (proof: a write's link, a message's Envoy event
 // id) and its status is none of notLeftStatuses.
-func leftTheUnit(item storage.VoiceItem, proof, sentence string) string {
-	if proof == "" || slices.Contains(notLeftStatuses, item.Status) {
+func leftTheUnit(status, proof, sentence string) string {
+	if proof == "" || slices.Contains(notLeftStatuses, status) {
 		return ""
 	}
 	return sentence
@@ -157,7 +157,7 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 		exchange int
 	}
 	exchanges := map[key]*voiceExchangeView{}
-	of := func(item storage.VoiceItem) *voiceExchangeView {
+	of := func(item *storage.VoiceItem) *voiceExchangeView {
 		k := key{item.SessionID, item.Exchange}
 		if exchange, ok := exchanges[k]; ok {
 			exchange.At = minTime(exchange.At, item.At)
@@ -176,7 +176,8 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 		index    int
 	}
 	messages := map[int64]place{}
-	for _, item := range items {
+	for i := range items {
+		item := &items[i]
 		switch item.Kind {
 		case "heard":
 			exchange := of(item)
@@ -191,18 +192,19 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 			exchange := of(item)
 			exchange.Writes = append(exchange.Writes, voiceWriteView{
 				ID: item.ID, At: item.At, Act: item.Act, Name: item.Name, Status: item.Status,
-				Target: item.Target, Link: item.Link, Text: item.Text, LeftTheUnit: leftTheUnit(item, item.Link, writeLeftTheUnit),
+				Target: item.Target, Link: item.Link, Text: item.Text, LeftTheUnit: leftTheUnit(item.Status, item.Link, writeLeftTheUnit),
 			})
 		case "message":
 			exchange := of(item)
 			messages[item.ID] = place{exchange, len(exchange.Messages)}
 			exchange.Messages = append(exchange.Messages, voiceMessageView{
 				ID: item.ID, At: item.At, Act: item.Act, Name: item.Name, Status: item.Status,
-				Target: item.Target, Text: item.Text, LeftTheUnit: leftTheUnit(item, item.EventID, messageLeftTheUnit), Replies: []voiceReplyView{},
+				Target: item.Target, Text: item.Text, LeftTheUnit: leftTheUnit(item.Status, item.EventID, messageLeftTheUnit), Replies: []voiceReplyView{},
 			})
 		}
 	}
-	for _, item := range items {
+	for i := range items {
+		item := &items[i]
 		if item.Kind != "reply" {
 			continue
 		}

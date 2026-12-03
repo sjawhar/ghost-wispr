@@ -1,0 +1,843 @@
+package voice_test
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
+	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
+)
+
+// The rows here carry the names of c-exchange's and c-tap's checks in
+// verification.md, run on the exchange loop over GPT-Live's real session and
+// gptlivetest's fake Live server, with the loop's test clock. Package voice
+// holds the same names over fake voices of both lifecycles.
+
+const liveWait = 3 * time.Second
+
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(liveWait)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// --- the conversation as the loop sees it ---
+
+// observed is the real session as the loop gets it: each event it sends is
+// followed by a zero event, which the loop takes only once it handled the
+// one before, so a test knows what the loop has handled. ignoreHold and
+// muteOnSpeech break it on purpose, for the checks' controls.
+type observed struct {
+	voice.Conversation
+	out          chan voice.TalkEvent
+	ignoreHold   bool
+	muteOnSpeech bool
+
+	mu      sync.Mutex
+	handled []voice.TalkEventKind
+	holds   []bool
+}
+
+func observe(c voice.Conversation, ignoreHold, muteOnSpeech bool) *observed {
+	o := &observed{Conversation: c, out: make(chan voice.TalkEvent), ignoreHold: ignoreHold, muteOnSpeech: muteOnSpeech}
+	go func() {
+		defer close(o.out)
+		for e := range c.Events() {
+			if o.muteOnSpeech && e.Kind == voice.SpeechStarted {
+				_ = c.Mute(true)
+			}
+			o.out <- e
+			o.out <- voice.TalkEvent{}
+			o.mu.Lock()
+			o.handled = append(o.handled, e.Kind)
+			o.mu.Unlock()
+		}
+	}()
+	return o
+}
+
+func (o *observed) Events() <-chan voice.TalkEvent { return o.out }
+
+func (o *observed) HoldAudio(hold bool) {
+	o.mu.Lock()
+	o.holds = append(o.holds, hold)
+	o.mu.Unlock()
+	if hold && o.ignoreHold {
+		return
+	}
+	o.Conversation.HoldAudio(hold)
+}
+
+// count is how many events of kind the loop has handled.
+func (o *observed) count(kind voice.TalkEventKind) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	n := 0
+	for _, k := range o.handled {
+		if k == kind {
+			n++
+		}
+	}
+	return n
+}
+
+func (o *observed) held() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.holds) > 0 && o.holds[len(o.holds)-1]
+}
+
+// liveVoice is GPT-Live's real voice, each conversation observed.
+type liveVoice struct {
+	*gptlive.Voice
+	r *liveRig
+}
+
+func (v liveVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation, error) {
+	c, err := v.Voice.Open(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	o := observe(c, v.r.ignoreHold, v.r.muteOnSpeech)
+	v.r.opened <- o
+	return o, nil
+}
+
+// --- the fake Live server's side ---
+
+// liveConn is one GPT-Live connection as the fake server keeps it: its
+// session.start, and every client event after it with when it came.
+type liveConn struct {
+	*gptlivetest.Conn
+	start gptlivetest.ClientEvent
+	obs   *observed
+
+	mu     sync.Mutex
+	events []gptlivetest.ClientEvent
+	at     []time.Time
+}
+
+func (c *liveConn) collect() {
+	for {
+		select {
+		case e := <-c.Events():
+			c.mu.Lock()
+			c.events = append(c.events, e)
+			c.at = append(c.at, time.Now())
+			c.mu.Unlock()
+			if e.Type == gptlivetest.SessionClose {
+				c.SessionClosed()
+			}
+		case <-c.Done():
+			return
+		}
+	}
+}
+
+// got is every client event of type kind so far.
+func (c *liveConn) got(kind string) []gptlivetest.ClientEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []gptlivetest.ClientEvent
+	for i := range c.events {
+		if c.events[i].Type == kind {
+			out = append(out, c.events[i])
+		}
+	}
+	return out
+}
+
+// firstAt is when the first client event of type kind came; zero if none.
+func (c *liveConn) firstAt(kind string) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.events {
+		if c.events[i].Type == kind {
+			return c.at[i]
+		}
+	}
+	return time.Time{}
+}
+
+func (c *liveConn) waitFor(t *testing.T, what, kind string, n int) {
+	t.Helper()
+	waitUntil(t, what, func() bool { return len(c.got(kind)) >= n })
+}
+
+// contexts is the text of every session.thinking.append so far.
+func (c *liveConn) contexts() []string {
+	var out []string
+	events := c.got(gptlivetest.SessionThinking)
+	for i := range events {
+		out = append(out, events[i].Content)
+	}
+	return out
+}
+
+// samples is every sample of room audio the server received.
+func (c *liveConn) samples(t *testing.T) []int16 {
+	t.Helper()
+	var out []int16
+	events := c.got(gptlivetest.SessionAudioAppend)
+	for i := range events {
+		pcm, err := base64.StdEncoding.DecodeString(events[i].Audio)
+		if err != nil {
+			t.Fatalf("room audio %q: %v", events[i].Audio, err)
+		}
+		for j := 0; j+1 < len(pcm); j += 2 {
+			out = append(out, int16(binary.LittleEndian.Uint16(pcm[j:])))
+		}
+	}
+	return out
+}
+
+// inputHas reports whether session.start's input holds text.
+func (c *liveConn) inputHas(text string) bool {
+	return slices.ContainsFunc(c.start.Session.Input, func(in gptlivetest.Input) bool { return strings.Contains(in.Text, text) })
+}
+
+// tone is d of GPT-Live's audio, 24 kHz PCM16.
+func tone(d time.Duration) []int16 {
+	s := make([]int16, int(d/time.Millisecond)*gptlive.SampleRate/1000)
+	for i := range s {
+		s[i] = int16(3000 + i%500)
+	}
+	return s
+}
+
+// answer has GPT-Live say text in 100 ms of audio, and returns once the loop
+// handled the speech's end.
+func (c *liveConn) answer(t *testing.T, text string) {
+	t.Helper()
+	n := c.obs.count(voice.SpeechEnded)
+	c.OutputTranscript(text)
+	c.OutputAudio(tone(100 * time.Millisecond))
+	waitUntil(t, "the loop to handle the end of GPT-Live's "+text, func() bool { return c.obs.count(voice.SpeechEnded) > n })
+}
+
+// speak has GPT-Live start to say text in d of audio, and returns once the
+// loop handled the speech's start.
+func (c *liveConn) speak(t *testing.T, text string, d time.Duration) {
+	t.Helper()
+	n := c.obs.count(voice.SpeechStarted)
+	c.OutputTranscript(text)
+	c.OutputAudio(tone(d))
+	waitUntil(t, "the loop to handle the start of GPT-Live's "+text, func() bool { return c.obs.count(voice.SpeechStarted) > n })
+}
+
+// noneOf fails if a client event of type kind comes within d.
+func (c *liveConn) noneOf(t *testing.T, what, kind string, d time.Duration) {
+	t.Helper()
+	before := len(c.got(kind))
+	time.Sleep(d)
+	if got := c.got(kind); len(got) > before {
+		t.Fatalf("%s: the server received %s: %s", what, kind, got[before].Raw)
+	}
+}
+
+// --- the loop's side ---
+
+// liveTools is the function set: dispatch_read, answered ok at once unless
+// hold is set, when it waits for its context.
+type liveTools struct {
+	mu   sync.Mutex
+	hold bool
+	runs []tools.Call
+	ctxs map[string]context.Context
+	ran  chan tools.Call
+}
+
+func (*liveTools) Functions() []tools.Function {
+	return []tools.Function{{
+		Name: "dispatch_read", Description: "Read a Dispatch item.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"],"additionalProperties":false}`),
+	}}
+}
+
+//nolint:gocritic // hugeParam: Tools.Run's contract passes the call by value.
+func (f *liveTools) Run(ctx context.Context, c tools.Call) tools.Result {
+	f.mu.Lock()
+	f.runs = append(f.runs, c)
+	f.ctxs[c.ID] = ctx
+	hold := f.hold
+	f.mu.Unlock()
+	f.ran <- c
+	if hold {
+		<-ctx.Done()
+		return tools.Result{Output: `{"error":"cancelled"}`, Status: tools.StatusCancelled}
+	}
+	return tools.Result{Output: `{"status":"in review"}`, Status: tools.StatusOK}
+}
+
+func (*liveTools) Heard(string, time.Time)    {}
+func (*liveTools) Busy() bool                 { return false }
+func (*liveTools) Sending() bool              { return false }
+func (*liveTools) SetActHooks(tools.ActHooks) {}
+func (*liveTools) Cancel(string)              {}
+
+func (f *liveTools) waitRun(t *testing.T) tools.Call {
+	t.Helper()
+	select {
+	case c := <-f.ran:
+		return c
+	case <-time.After(liveWait):
+		t.Fatal("no function ran")
+		return tools.Call{}
+	}
+}
+
+func (f *liveTools) ctxOf(id string) context.Context {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ctxs[id]
+}
+
+// liveRig is the exchange loop over GPT-Live's real session and the fake
+// Live server, in recorder session sess-1, on the loop's test clock.
+type liveRig struct {
+	t            *testing.T
+	clock        *voice.LoopClock
+	server       *gptlivetest.Server
+	out          *audio.Output
+	tap          *voice.Tap
+	tools        *liveTools
+	l            *voice.Loop
+	opened       chan *observed
+	ignoreHold   bool
+	muteOnSpeech bool
+
+	mu       sync.Mutex
+	session  string
+	seq      uint64
+	starts   map[uint64]string
+	start    float64
+	closings int
+	lines    []string
+	speeches []audio.SpeechEvent
+}
+
+// newLiveRig is the rig; change, if set, changes it before the loop starts.
+func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
+	t.Helper()
+	r := &liveRig{
+		t: t, clock: voice.NewLoopClock(time.Now()), server: gptlivetest.NewServer(t), tap: voice.NewTap(),
+		tools:  &liveTools{ctxs: map[string]context.Context{}, ran: make(chan tools.Call, 8)},
+		opened: make(chan *observed, 4), session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
+	}
+	if change != nil {
+		change(r)
+	}
+	v, err := gptlive.New(gptlive.Config{URL: r.server.URL(), BackendModel: "gpt-backend-example", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &voice.PacedDevice{}, 48000, nil }})
+	t.Cleanup(func() { _ = r.out.Close() })
+	t.Cleanup(r.out.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input != audio.InputVoice {
+			return
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.speeches = append(r.speeches, e)
+	}))
+	r.l = voice.NewLoopOn(&voice.LoopConfig{
+		Voice:    func() (voice.Voice, error) { return liveVoice{Voice: v, r: r}, nil },
+		Tools:    r.tools,
+		Tap:      r.tap,
+		Output:   r.out,
+		Detector: transcript.New([]string{"Wispr", "Ghost Wispr"}),
+		Session:  func() string { r.mu.Lock(); defer r.mu.Unlock(); return r.session },
+		SessionMark: func() (string, uint64) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return r.session, r.seq
+		},
+		SessionOfStart: func(seq uint64) string { r.mu.Lock(); defer r.mu.Unlock(); return r.starts[seq] },
+		Timing: func(event, _ string, _ monoclock.Stamp, _ ...any) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.lines = append(r.lines, event)
+		},
+	}, r.clock)
+	t.Cleanup(r.l.Close)
+	return r
+}
+
+// result is a transcript of text that arrives now, its words captured 0.2 s
+// apart, the last ending captured just before it arrived.
+func (r *liveRig) result(text string, final bool) *voice.Transcript {
+	r.mu.Lock()
+	closings, start := r.closings, r.start
+	if final {
+		r.start += 5
+	}
+	r.mu.Unlock()
+	now := r.clock.Now()
+	fields := strings.Fields(text)
+	tr := &voice.Transcript{Text: text, IsFinal: final, SpeechFinal: final, Closings: closings, GateOpen: true, At: now, Mono: monoclock.Now().Mono}
+	for i, w := range fields {
+		at := now.Add(-time.Duration(len(fields)-i) * 200 * time.Millisecond)
+		ws := start + 0.2*float64(i)
+		tr.Words = append(tr.Words, voice.Word{Text: w, Start: ws, End: ws + 0.15, At: at})
+	}
+	if len(tr.Words) > 0 {
+		tr.From, tr.FromExact = tr.Words[0].At, true
+	}
+	return tr
+}
+
+func (r *liveRig) hear(text string) { r.l.OnTranscript(r.result(text, true)) }
+
+// wake says "Wispr, question" and returns the session it opens.
+func (r *liveRig) wake(question string) *liveConn {
+	r.t.Helper()
+	r.hear("Wispr, " + question)
+	return r.connect()
+}
+
+// connect takes the next GPT-Live connection and starts its session.
+func (r *liveRig) connect() *liveConn {
+	r.t.Helper()
+	conn := r.server.Connection(r.t)
+	c := &liveConn{Conn: conn, start: conn.Start(r.t)}
+	select {
+	case c.obs = <-r.opened:
+	case <-time.After(liveWait):
+		r.t.Fatal("the loop did not get the opened session")
+	}
+	go c.collect()
+	return c
+}
+
+// quiet runs the clock past the quiet that ends an exchange.
+func (r *liveRig) quiet() { r.clock.Advance(voice.LoopQuietWait + 100*time.Millisecond) }
+
+func (r *liveRig) closeGate() {
+	r.mu.Lock()
+	r.closings++
+	n := r.closings
+	r.mu.Unlock()
+	r.l.GateClosed(n)
+}
+
+func (r *liveRig) endSession() {
+	r.mu.Lock()
+	id := r.session
+	r.session = ""
+	r.mu.Unlock()
+	r.l.SessionEnded(id)
+}
+
+func (r *liveRig) startSession(id string) {
+	r.mu.Lock()
+	r.session = id
+	r.seq++
+	r.starts[r.seq] = id
+	seq := r.seq
+	r.mu.Unlock()
+	r.l.SessionStarted(id, seq)
+}
+
+// voiceStarts is how many speeches of the voice input the speaker began.
+func (r *liveRig) voiceStarts() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, e := range r.speeches {
+		if e.Started {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *liveRig) cancelledSpeech() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.ContainsFunc(r.speeches, func(e audio.SpeechEvent) bool { return !e.Started && e.Cancelled })
+}
+
+func (r *liveRig) timing() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.lines)
+}
+
+// writeTap writes n samples of marker base to the tap, in 250 ms buffers.
+func (r *liveRig) writeTap(n int, base int16) {
+	r.t.Helper()
+	for off := 0; off < n; off += voice.TapRate / 4 {
+		size := min(voice.TapRate/4, n-off)
+		b := make([]byte, 2*size)
+		for i := range size {
+			binary.LittleEndian.PutUint16(b[2*i:], uint16(base+int16(i%1000)))
+		}
+		if _, err := r.tap.Write(b); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+}
+
+// hasMarker reports whether samples hold a sample of marker base (base to
+// base+999, as writeTap writes them).
+func hasMarker(samples []int16, base int16) bool {
+	return slices.ContainsFunc(samples, func(s int16) bool { return s >= base && int(s) < int(base)+1000 })
+}
+
+// --- c-exchange ---
+
+// TestAWakeOpensOrUnmutesTheSession fails if a wake does not open GPT-Live's
+// session with the saved conversation and the room's last two minutes in
+// session.input, or if a later wake opens another session instead of
+// unmuting the one it has.
+func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
+	r := newLiveRig(t, nil)
+	r.hear("RECENT-MARK the budget is due.")
+	r.clock.Advance(30 * time.Second)
+	first := r.wake("what is happening?")
+	first.InputTranscript("SAVED-MARK what is happening?")
+	first.answer(t, "It is in review.")
+	r.quiet()
+	first.waitFor(t, "the first session's input muted", gptlivetest.SessionMute, 1)
+	first.SessionClosed() // OpenAI ends it
+	waitUntil(t, "the loop to handle the first session's end", func() bool { return first.obs.count(voice.Closed) > 0 })
+	c := r.wake("and when does it ship?")
+	if !c.inputHas("SAVED-MARK") || !c.inputHas("RECENT-MARK") {
+		t.Errorf("session.input %+v lacks the saved turn or the room's recent text", c.start.Session.Input)
+	}
+	if c.start.Session.Model != gptlive.DefaultModel || c.start.Session.Delegation.Type != "responses" ||
+		!slices.ContainsFunc(c.start.Session.Delegation.Responses.Tools, func(tool gptlivetest.Tool) bool { return tool.Name == "dispatch_read" }) {
+		t.Errorf("session.start %s, want %s with Responses delegation and the function set's functions", c.start.Raw, gptlive.DefaultModel)
+	}
+	waitUntil(t, "the held-results context at the open", func() bool { return slices.Contains(c.contexts(), voice.HeldResultsContext) })
+	c.answer(t, "On Friday.")
+	r.quiet()
+	c.waitFor(t, "the input muted after the exchange", gptlivetest.SessionMute, 1)
+	r.hear("Wispr, and who reviews it?")
+	r.server.RequireNoConnection(t, 200*time.Millisecond)
+	c.waitFor(t, "the input unmuted at the second wake", gptlivetest.SessionUnmute, 1)
+	waitUntil(t, "the held-results context at the unmute", func() bool {
+		n := 0
+		for _, text := range c.contexts() {
+			if text == voice.HeldResultsContext {
+				n++
+			}
+		}
+		return n == 2
+	})
+}
+
+// TestQuietMutesInput fails if GPT-Live's input is not muted
+// (session.input_audio.mute) 10 s after its last word with no room speech,
+// or is muted sooner.
+func TestQuietMutesInput(t *testing.T) {
+	r := newLiveRig(t, nil)
+	c := r.wake("what is happening?")
+	c.answer(t, "It is in review.")
+	r.clock.Advance(voice.LoopQuietWait - 100*time.Millisecond)
+	c.noneOf(t, "9.9 s after GPT-Live's last word", gptlivetest.SessionMute, 100*time.Millisecond)
+	r.clock.Advance(200 * time.Millisecond)
+	c.waitFor(t, "session.input_audio.mute 10 s after GPT-Live's last word", gptlivetest.SessionMute, 1)
+}
+
+// TestTheFirstWordsAfterTheWakeReachTheSession fails if the room audio of the
+// wake and the words after it, said before their transcript came, does not
+// reach GPT-Live's server, or if audio from before the wake word does.
+func TestTheFirstWordsAfterTheWakeReachTheSession(t *testing.T) {
+	r := newLiveRig(t, nil)
+	r.writeTap(voice.TapRate, 10000) // before the wake word
+	r.writeTap(voice.TapRate, 20000) // the wake and the question, before their transcript
+	c := r.wake("what is happening?")
+	r.writeTap(voice.TapRate/4, -20000) // said after the transcript came
+	waitUntil(t, "the question's audio and what follows it at the server", func() bool {
+		s := c.samples(t)
+		return hasMarker(s, 20000) && hasMarker(s, -20000)
+	})
+	if hasMarker(c.samples(t), 10000) {
+		t.Error("GPT-Live's server got room audio from before the wake word")
+	}
+}
+
+// TestAFollowUp7sAfterWisprIsHeard fails if a follow-up with no wake phrase,
+// 7.4 s after GPT-Live's last word, does not reach its server, or a call's
+// heard text, or if the input mutes 9 s after it.
+func TestAFollowUp7sAfterWisprIsHeard(t *testing.T) {
+	r := newLiveRig(t, nil)
+	c := r.wake("what is happening?")
+	c.answer(t, "It is in review.")
+	r.clock.Advance(7400 * time.Millisecond)
+	r.hear("And when does it ship?")
+	r.writeTap(voice.TapRate/4, 30000)
+	waitUntil(t, "the follow-up's audio at the server", func() bool { return hasMarker(c.samples(t), 30000) })
+	c.DelegationCreated("d1", "r1")
+	c.FunctionCall("d1", "c1", "dispatch_read", json.RawMessage(`{"ref":"dispatch://INFRA-1027"}`))
+	if call := r.tools.waitRun(t); !strings.Contains(call.Heard, "when does it ship") {
+		t.Errorf("the call heard %q, want the follow-up in it", call.Heard)
+	}
+	r.clock.Advance(9 * time.Second)
+	c.noneOf(t, "9 s after the follow-up", gptlivetest.SessionMute, 100*time.Millisecond)
+}
+
+// inputStaysOpen speaks 2 s of GPT-Live's audio and runs the clock 30 s
+// while it plays: it says which mute reached the server while GPT-Live spoke,
+// or "" when none did and the input muted once GPT-Live was quiet.
+func inputStaysOpen(t *testing.T, r *liveRig) string {
+	t.Helper()
+	c := r.wake("what is happening?")
+	c.speak(t, "Here is a long answer.", 2*time.Second)
+	r.clock.Advance(30 * time.Second)
+	time.Sleep(100 * time.Millisecond)
+	if muted := c.got(gptlivetest.SessionMute); len(muted) > 0 {
+		return fmt.Sprintf("%s while GPT-Live spoke", muted[0].Raw)
+	}
+	waitUntil(t, "the end of GPT-Live's speech", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
+	r.quiet()
+	c.waitFor(t, "the input muted once GPT-Live was quiet", gptlivetest.SessionMute, 1)
+	return ""
+}
+
+// TestInputStaysOpenWhileWisprSpeaks fails if GPT-Live's input is muted while
+// it speaks, however long. Its control mutes the input as each speech starts:
+// the check must name that mute.
+func TestInputStaysOpenWhileWisprSpeaks(t *testing.T) {
+	if got := inputStaysOpen(t, newLiveRig(t, nil)); got != "" {
+		t.Fatal(got)
+	}
+	t.Run("control: a mute while GPT-Live speaks", func(t *testing.T) {
+		got := inputStaysOpen(t, newLiveRig(t, func(r *liveRig) { r.muteOnSpeech = true }))
+		if !strings.Contains(got, gptlivetest.SessionMute) {
+			t.Fatalf("the check passed a session that muted its input while GPT-Live spoke: %q", got)
+		}
+	})
+}
+
+// droppedOutsideTheExchange has GPT-Live speak an answer after its exchange
+// ended: it says what of that answer reached the speaker, or "" when none did
+// and GPT-Live was told the room has not heard it.
+func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
+	t.Helper()
+	c := r.wake("what is happening?")
+	c.DelegationCreated("d1", "r1")
+	c.answer(t, "Let me check.")
+	r.quiet()
+	c.waitFor(t, "the input muted once the exchange ended", gptlivetest.SessionMute, 1)
+	waitUntil(t, "the audio held once the exchange ended", c.obs.held)
+	started := r.voiceStarts()
+	n := c.obs.count(voice.Said)
+	c.OutputTranscript("It ships on Friday.")
+	c.OutputAudio(tone(100 * time.Millisecond))
+	waitUntil(t, "the loop to handle GPT-Live's late words", func() bool { return c.obs.count(voice.Said) > n })
+	time.Sleep(300 * time.Millisecond)
+	if r.voiceStarts() > started {
+		return `the speaker played GPT-Live's "It ships on Friday." after the exchange ended`
+	}
+	waitUntil(t, "GPT-Live told the room has not heard its answer", func() bool {
+		return slices.Contains(c.contexts(), voice.HeldAnswerContext)
+	})
+	return ""
+}
+
+// TestSpeechOutsideAnExchangeIsDroppedAndHeld fails if GPT-Live's audio
+// after its exchange ended reaches the speaker, or GPT-Live is not told with
+// session.thinking.append that the room has not heard it (the drop part; S3
+// adds the held result). Its control is a session that ignores
+// HoldAudio(true): the check must name the audio that reached the speaker.
+func TestSpeechOutsideAnExchangeIsDroppedAndHeld(t *testing.T) {
+	if got := droppedOutsideTheExchange(t, newLiveRig(t, nil)); got != "" {
+		t.Fatal(got)
+	}
+	t.Run("control: a session that ignores HoldAudio", func(t *testing.T) {
+		got := droppedOutsideTheExchange(t, newLiveRig(t, func(r *liveRig) { r.ignoreHold = true }))
+		if !strings.Contains(got, "It ships on Friday.") {
+			t.Fatalf("the check passed a session whose audio played after its exchange: %q", got)
+		}
+	})
+}
+
+// TestAnIdleSessionClosesAndItsConversationIsSaved fails if GPT-Live's
+// session, muted for 2 minutes with nothing pending or playing, stays open,
+// closes sooner, or loses its conversation.
+func TestAnIdleSessionClosesAndItsConversationIsSaved(t *testing.T) {
+	r := newLiveRig(t, nil)
+	c := r.wake("what is happening?")
+	c.InputTranscript("SAVED-1 what is happening?")
+	c.answer(t, "It is in review.")
+	r.quiet()
+	c.waitFor(t, "the input muted", gptlivetest.SessionMute, 1)
+	r.clock.Advance(voice.LoopIdleClose - 2*time.Second)
+	c.noneOf(t, "the muted session before 2 minutes", gptlivetest.SessionClose, 100*time.Millisecond)
+	r.clock.Advance(3 * time.Second)
+	c.waitFor(t, "the idle session to close", gptlivetest.SessionClose, 1)
+	next := r.wake("and when does it ship?")
+	if !next.inputHas("SAVED-1") || !next.inputHas("It is in review.") {
+		t.Errorf("the next session's input %+v holds none of the saved conversation", next.start.Session.Input)
+	}
+}
+
+// TestTheNextSessionStartsFromTheSavedConversation fails if a closed
+// session's turns are not in the next session.input of the same recorder
+// session, or if a turn or recent word of an ended recorder session reaches a
+// later one.
+func TestTheNextSessionStartsFromTheSavedConversation(t *testing.T) {
+	t.Run("the same recorder session", func(t *testing.T) {
+		r := newLiveRig(t, nil)
+		r.hear("RECENT-MARK the budget is due.")
+		c := r.wake("what is happening?")
+		c.InputTranscript("SAVED-MARK what is happening?")
+		c.answer(t, "It is in review.")
+		r.quiet()
+		c.waitFor(t, "the input muted", gptlivetest.SessionMute, 1)
+		c.SessionClosed()
+		waitUntil(t, "the loop to handle the session's end", func() bool { return c.obs.count(voice.Closed) > 0 })
+		next := r.wake("and when does it ship?")
+		if !next.inputHas("SAVED-MARK") || !next.inputHas("RECENT-MARK") {
+			t.Errorf("the next session.input %+v lacks the saved turn or the recent text", next.start.Session.Input)
+		}
+	})
+	t.Run("across a recorder session's end", func(t *testing.T) {
+		r := newLiveRig(t, nil)
+		r.hear("RECENT-MARK the budget is due.")
+		c := r.wake("what is happening?")
+		c.InputTranscript("SAVED-MARK what is happening?")
+		c.answer(t, "It is in review.")
+		r.quiet()
+		r.endSession()
+		c.waitFor(t, "the ended recorder session's GPT-Live session to close", gptlivetest.SessionClose, 1)
+		r.startSession("sess-2")
+		next := r.wake("what is on the agenda?")
+		if next.inputHas("SAVED-MARK") || next.inputHas("RECENT-MARK") {
+			t.Errorf("the next recorder session's first session.input %+v holds words of the one that ended", next.start.Session.Input)
+		}
+	})
+}
+
+// TestAnExpiredSessionIsReopenedFromTheSave fails if a GPT-Live session that
+// OpenAI ended (session.closed, or a lost connection) is not opened again at
+// the next wake, seeded from its saved conversation.
+func TestAnExpiredSessionIsReopenedFromTheSave(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		for _, end := range []struct {
+			name string
+			do   func(*liveConn)
+		}{
+			{"session.closed", func(c *liveConn) { c.SessionClosed() }},
+			{"a lost connection", func(c *liveConn) { c.Drop() }},
+		} {
+			name := end.name + " between exchanges"
+			if during {
+				name = end.name + " during an exchange"
+			}
+			t.Run(name, func(t *testing.T) {
+				r := newLiveRig(t, nil)
+				c := r.wake("what is happening?")
+				c.answer(t, "SAVED-EXPIRED It is in review.")
+				if !during {
+					r.quiet()
+					c.waitFor(t, "the input muted", gptlivetest.SessionMute, 1)
+				}
+				end.do(c)
+				waitUntil(t, "the loop to handle the session's end", func() bool { return c.obs.count(voice.Closed) > 0 })
+				next := r.wake("and when does it ship?")
+				if !next.inputHas("SAVED-EXPIRED") {
+					t.Errorf("the reopened session.input %+v holds none of the ended one's conversation", next.start.Session.Input)
+				}
+			})
+		}
+	}
+}
+
+// TestNoSessionClosesWhileWorkIsPending fails if GPT-Live's muted session
+// closes past 2 minutes while a delegation is pending: its function's output
+// was answered while GPT-Live's acknowledgement still played, and its answer
+// has not come.
+func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
+	r := newLiveRig(t, nil)
+	c := r.wake("what is happening with INFRA-1027?")
+	c.DelegationCreated("d1", "r1")
+	c.speak(t, "Let me check.", time.Second)
+	c.FunctionCall("d1", "c1", "dispatch_read", json.RawMessage(`{"ref":"dispatch://INFRA-1027"}`))
+	r.tools.waitRun(t)
+	c.waitFor(t, "the function's output while the acknowledgement plays", gptlivetest.ResponseItemCreate, 1)
+	if r.voiceStarts() == 0 || c.obs.count(voice.SpeechEnded) > 0 {
+		t.Fatal("control: the output was not answered while the acknowledgement played")
+	}
+	c.ResponseCompleted("d1")
+	c.waitFor(t, "the response continued once the call had its output", gptlivetest.ResponseCreate, 1)
+	waitUntil(t, "the end of the acknowledgement", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
+	r.quiet()
+	c.waitFor(t, "the input muted", gptlivetest.SessionMute, 1)
+	r.clock.Advance(voice.LoopIdleClose + 30*time.Second)
+	c.noneOf(t, "the muted session with a delegation pending", gptlivetest.SessionClose, 100*time.Millisecond)
+	c.ResponseCreated("d1", "r2")
+	c.OutputTranscript("It ships on Friday.")
+	c.OutputAudio(tone(100 * time.Millisecond))
+	c.ResponseCompleted("d1")
+	waitUntil(t, "the delegation to end", func() bool { return c.obs.Pending() == 0 })
+	r.clock.Advance(voice.LoopCheckEvery)
+	c.waitFor(t, "the session to close once nothing is pending", gptlivetest.SessionClose, 1)
+}
+
+// --- c-tap ---
+
+// TestExchangeClosesOnEveryConsentEvent fails if a gate closing, a Jabra
+// press or shutdown leaves GPT-Live's session open for more than 500 ms, its
+// speech playing, its running call's context alive, or a call answered after
+// it, or writes no stop line.
+func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
+	for _, ev := range []struct {
+		name string
+		do   func(*liveRig)
+	}{
+		{"gate closing", func(r *liveRig) { r.closeGate() }},
+		{"Jabra press", func(r *liveRig) { r.l.Stop("Jabra button") }},
+		{"shutdown", func(r *liveRig) { r.l.Close() }},
+	} {
+		t.Run(ev.name, func(t *testing.T) {
+			r := newLiveRig(t, func(r *liveRig) { r.tools.hold = true })
+			c := r.wake("what is happening?")
+			c.DelegationCreated("d1", "r1")
+			c.FunctionCall("d1", "c1", "dispatch_read", json.RawMessage(`{"ref":"dispatch://INFRA-1027"}`))
+			r.tools.waitRun(t)
+			c.speak(t, "Here is a long answer.", 3*time.Second)
+			waitUntil(t, "GPT-Live speaking on the speaker", func() bool { return r.voiceStarts() > 0 })
+			at := time.Now()
+			ev.do(r)
+			c.waitFor(t, "the session to close", gptlivetest.SessionClose, 1)
+			if d := c.firstAt(gptlivetest.SessionClose).Sub(at); d > 500*time.Millisecond {
+				t.Errorf("session.close came %v after the consent event, more than 500 ms", d)
+			}
+			waitUntil(t, "the speaker to cut GPT-Live's speech", r.cancelledSpeech)
+			waitUntil(t, "the running call's context to end", func() bool { return r.tools.ctxOf("c1").Err() != nil })
+			select {
+			case <-c.Done():
+			case <-time.After(liveWait):
+				t.Fatal("the session's socket stayed open after its close")
+			}
+			if got := c.got(gptlivetest.ResponseItemCreate); len(got) > 0 {
+				t.Errorf("a call was answered after the consent event: %s", got[0].Raw)
+			}
+			if !slices.Contains(r.timing(), "stop") {
+				t.Errorf("timing lines %v, want a stop line", r.timing())
+			}
+		})
+	}
+}

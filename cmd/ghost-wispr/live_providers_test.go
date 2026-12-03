@@ -280,18 +280,26 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		expectVoiceBBridgeRefusal(ctx, t, v)
+		openLiveSession(ctx, t, "voice B on "+ref, v)
 	})
 }
 
-func expectVoiceBBridgeRefusal(ctx context.Context, t *testing.T, v voice.SupervisedVoice) {
+// openLiveSession opens v's session on its real provider, which must take
+// it, with a speaker output that plays nothing, and closes it.
+func openLiveSession(ctx context.Context, t *testing.T, name string, v voice.Voice) {
 	t.Helper()
-	session, err := v.Open(ctx, &voice.Exchange{SessionID: "live-providers", Out: silentOutput{}, Tools: unreachableTools{errors.New("no tools in this test")}})
-	if session != nil || err == nil || !strings.Contains(err.Error(), "S1-6") {
-		if session != nil {
-			_ = session.Close()
-		}
-		t.Fatalf("temporary voice B Open = %v, %v; want the S1-6 bridge refusal", session, err)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
+	defer func() { _ = out.Close() }()
+	start := time.Now()
+	c, err := v.Open(ctx, &voice.Start{SessionID: "live-providers", Out: out})
+	t.Logf("%s: the session opened in %v (err %v)", name, time.Since(start).Round(time.Millisecond), err)
+	if err != nil {
+		t.Fatalf("%s: the provider did not take the session: %v", name, err)
+	}
+	if err := c.Close(); err != nil {
+		t.Errorf("%s: close: %v", name, err)
 	}
 }
 
