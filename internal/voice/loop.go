@@ -626,15 +626,16 @@ func (l *Loop) playLocked(pcm []byte, first func(at monoclock.Stamp)) {
 
 // --- the transcript ---
 
-// RememberTranscript retains room context while another engine handles wakes.
-// It applies the same consent and own-speech filters without processing a turn.
-func (l *Loop) RememberTranscript(t *Transcript) {
-	if t.FromFinalize || !t.GateOpen || !t.IsFinal || strings.TrimSpace(t.Text) == "" {
+// RememberTranscript retains room context while the Supervisor handles wakes.
+// own is the Supervisor's verdict after flushing its speaker's speech events;
+// the inactive loop cannot recognise that engine's echo itself.
+func (l *Loop) RememberTranscript(t *Transcript, own bool) {
+	if own || t.FromFinalize || !t.GateOpen || !t.IsFinal || strings.TrimSpace(t.Text) == "" {
 		return
 	}
 	l.mu.Lock()
 	defer l.unlock()
-	if !l.closed && t.Closings >= l.closings && !l.offLocked() && !l.ownLocked(t.Words, t.saidBy()) {
+	if !l.closed && t.Closings >= l.closings && !l.offLocked() {
 		l.keepRecentLocked(t, l.now())
 	}
 }

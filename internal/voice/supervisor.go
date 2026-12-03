@@ -270,6 +270,11 @@ type SupervisorConfig struct {
 	// agents' pointers; nil drops them. It runs on the transcript reader,
 	// never under the Supervisor's lock, and must return at once.
 	Segment func(s *Segment)
+	// RememberTranscript receives each accepted transcript and this
+	// Supervisor's own-speech verdict, for another engine's room history.
+	// It runs under the Supervisor's lock and must not call the Supervisor.
+	// nil keeps no history outside this Supervisor.
+	RememberTranscript func(t *Transcript, own bool)
 	// Meeting is the context of a recording session's meeting, which the
 	// recorder cancels in the same step that ends the session; an exchange
 	// ends with it. nil leaves an exchange to the session-ended hook. It runs
@@ -1289,6 +1294,9 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 	now := time.Now()
 	s.lastHeard = now
 	own := s.ownLocked(t.Words, t.saidBy())
+	if s.cfg.RememberTranscript != nil {
+		s.cfg.RememberTranscript(t, own)
+	}
 	if !own {
 		s.lastRoomWord = now
 	}

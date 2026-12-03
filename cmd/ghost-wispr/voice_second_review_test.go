@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,7 +26,16 @@ func TestEngineChangeKeepsRecentRoomWithoutProcessingWakeTwice(t *testing.T) {
 			})
 			t.Cleanup(loop.Close)
 			engine := &settableEngine{engine: engineName}
-			sup := &sideCalls{}
+			sup := voice.NewSupervisor(&voice.SupervisorConfig{
+				Voice: func() (voice.SupervisedVoice, error) {
+					return openingVoice{opened: make(chan context.Context, 4)}, nil
+				},
+				Concierge: stubConcierge{answers: make(chan voice.PendingAnswer)},
+				Speaker:   voice.SpeakerOf(out), Tap: voice.NewTap(), WakePhrases: []string{"Wispr"},
+				Session: func() string { return "meeting" }, Red: func() bool { return true },
+				RememberTranscript: loop.RememberTranscript,
+			})
+			t.Cleanup(sup.Close)
 			switcher := newEngineSwitch(loop, sup, engine.get)
 			switcher.OnTranscript(roomResult("This expired room context must not be seeded."))
 			now = now.Add(3 * time.Minute)
@@ -47,6 +57,7 @@ func TestEngineChangeKeepsRecentRoomWithoutProcessingWakeTwice(t *testing.T) {
 					t.Fatal("legacy wake also opened the loop")
 				default:
 				}
+				switcher.Stop("Jabra button")
 			}
 			engine.set(config.VoiceEngineGPTLive)
 			switcher.OnTranscript(roomResult("Wispr, what was the budget?"))
@@ -74,4 +85,148 @@ func TestEngineChangeKeepsRecentRoomWithoutProcessingWakeTwice(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The Supervisor's text and playback events identify its echo; the inactive
+// loop has neither. A change to GPT-Live must keep the room's words, not that echo.
+func TestEngineChangeDoesNotSeedSupervisorsEchoAsRoomSpeech(t *testing.T) {
+	for _, engineName := range []string{config.VoiceEngineTTS, config.VoiceEngineDGAgent} {
+		for _, speaking := range []bool{false, true} {
+			name := engineName + "/room-repeats-answer"
+			if speaking {
+				name = engineName + "/answer-heard-back"
+			}
+			t.Run(name, func(t *testing.T) {
+				out := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
+				t.Cleanup(func() { _ = out.Close() })
+				speaker := &historySpeaker{Speaker: voice.SpeakerOf(out)}
+				old := &historyVoice{opened: make(chan *historySession, 1)}
+				opened := make(chan *voice.Start, 4)
+				engine := &settableEngine{engine: engineName}
+				var link voiceLink
+				if err := startVoice(&voiceDeps{
+					output: out, speaker: speaker, tap: voice.NewTap(), link: &link,
+					concierge: stubConcierge{answers: make(chan voice.PendingAnswer)},
+					voices:    func() (voice.SupervisedVoice, error) { return old, nil },
+					live:      func() (voice.Voice, error) { return loopVoice{opened: opened}, nil },
+					engine:    engine.get, wakePhrases: []string{"Wispr"},
+					session: func() string { return "meeting" },
+					red:     func() bool { return true },
+				}); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(link.Close)
+				const question = "Wispr, what is the release budget?"
+				const answer = "The release budget is fifty dollars."
+				const room = "The deadline is Friday."
+				link.OnTranscript(roomResult(question))
+				var session *historySession
+				select {
+				case session = <-old.opened:
+				case <-time.After(2 * time.Second):
+					t.Fatal("old engine did not open")
+				}
+				// The second event's receipt proves the first was processed.
+				for _, event := range []voice.Event{{Kind: voice.EventAgentText, Text: answer}, {Kind: voice.EventSpeechStarted}} {
+					select {
+					case session.events <- event:
+					case <-time.After(2 * time.Second):
+						t.Fatal("Supervisor did not read the old engine's text")
+					}
+				}
+				if speaking {
+					// Leave the start queued until OnTranscript flushes it, just
+					// as a delayed speaker callback can be when the echo arrives.
+					speaker.queue(audio.SpeechEvent{Input: audio.InputVoice, Started: true, At: time.Now()})
+				}
+				link.OnTranscript(roomResult(answer))
+				link.OnTranscript(roomResult(room))
+				select {
+				case <-opened:
+					t.Fatal("old engine's wake also opened GPT-Live")
+				default:
+				}
+				link.Stop("Jabra button")
+				engine.set(config.VoiceEngineGPTLive)
+				link.OnTranscript(roomResult("Wispr, what was the deadline?"))
+				select {
+				case start := <-opened:
+					counts := map[string]int{}
+					for _, turn := range start.Seed.Recent {
+						counts[turn.Text]++
+					}
+					wantAnswer := 1
+					if speaking {
+						wantAnswer = 0
+					}
+					if counts[answer] != wantAnswer {
+						t.Errorf("old answer in GPT-Live room seed = %d, want %d; seed = %+v", counts[answer], wantAnswer, start.Seed.Recent)
+					}
+					for _, text := range []string{question, room, "Wispr, what was the deadline?"} {
+						if counts[text] != 1 {
+							t.Errorf("room seed %q count = %d, want 1", text, counts[text])
+						}
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("GPT-Live did not open after the engine change")
+				}
+				select {
+				case <-opened:
+					t.Fatal("GPT-Live wake processed twice")
+				default:
+				}
+			})
+		}
+	}
+}
+
+type historySpeaker struct {
+	voice.Speaker
+	mu     sync.Mutex
+	notify func(audio.SpeechEvent)
+	queued []audio.SpeechEvent
+}
+
+func (s *historySpeaker) OnSpeech(fn func(audio.SpeechEvent)) func() {
+	s.notify = fn
+	return func() {}
+}
+
+func (s *historySpeaker) queue(event audio.SpeechEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.queued = append(s.queued, event)
+}
+
+func (s *historySpeaker) FlushSpeech() {
+	s.mu.Lock()
+	events := s.queued
+	s.queued = nil
+	s.mu.Unlock()
+	for _, event := range events {
+		s.notify(event)
+	}
+}
+
+type historyVoice struct{ opened chan *historySession }
+
+func (*historyVoice) DrivesTurn() bool { return true }
+
+func (v *historyVoice) Open(context.Context, *voice.Exchange) (voice.SupervisedSession, error) {
+	s := &historySession{events: make(chan voice.Event)}
+	v.opened <- s
+	return s, nil
+}
+
+type historySession struct {
+	voice.SupervisedSession
+	events chan voice.Event
+	once   sync.Once
+}
+
+func (s *historySession) Events() <-chan voice.Event { return s.events }
+func (s *historySession) Interrupt()                 {}
+func (s *historySession) Close() error {
+	s.once.Do(func() { close(s.events) })
+	return nil
 }

@@ -275,29 +275,6 @@ func startVoice(deps *voiceDeps) error {
 	if deps.concierge == nil {
 		return errors.New("the voice has no Concierge")
 	}
-	sup := voice.NewSupervisor(&voice.SupervisorConfig{
-		Voice:          deps.voices,
-		Concierge:      deps.concierge,
-		Speaker:        speakerOf(deps),
-		WakePhrases:    deps.wakePhrases,
-		Session:        deps.session,
-		SessionMark:    deps.mark,
-		SessionOfStart: deps.ofStart,
-		Meeting:        deps.meeting,
-		Red:            deps.red,
-		Enabled:        deps.enabled,
-		Notify:         deps.notify,
-		ProjectKeys:    deps.projects,
-		TakeBack:       deps.takeBack,
-		Asks:           deps.asks,
-		WaitingLight:   deps.waiting,
-		Tap:            deps.tap,
-		Segment:        deps.segment,
-		HandDone:       deps.handDone,
-		Question:       deps.question,
-		Timing:         deps.timing,
-		Logf:           log.Printf,
-	})
 	loop := voice.NewLoop(&voice.LoopConfig{
 		Voice:          deps.live,
 		Enabled:        deps.enabled,
@@ -313,6 +290,30 @@ func startVoice(deps *voiceDeps) error {
 		Waiting:        deps.waiting,
 		Timing:         deps.timing,
 		Notify:         deps.notify,
+	})
+	sup := voice.NewSupervisor(&voice.SupervisorConfig{
+		Voice:              deps.voices,
+		Concierge:          deps.concierge,
+		Speaker:            speakerOf(deps),
+		WakePhrases:        deps.wakePhrases,
+		Session:            deps.session,
+		SessionMark:        deps.mark,
+		SessionOfStart:     deps.ofStart,
+		Meeting:            deps.meeting,
+		Red:                deps.red,
+		Enabled:            deps.enabled,
+		Notify:             deps.notify,
+		ProjectKeys:        deps.projects,
+		TakeBack:           deps.takeBack,
+		Asks:               deps.asks,
+		WaitingLight:       deps.waiting,
+		Tap:                deps.tap,
+		Segment:            deps.segment,
+		HandDone:           deps.handDone,
+		Question:           deps.question,
+		Timing:             deps.timing,
+		Logf:               log.Printf,
+		RememberTranscript: loop.RememberTranscript,
 	})
 	deps.link.set(newEngineSwitch(loop, sup, deps.engine))
 	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
@@ -379,13 +380,7 @@ func floorFree(v voiceControl) bool {
 func (s *engineSwitch) OnTranscript(t *voice.Transcript) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	side := s.roomLocked()
-	if side != s.loop {
-		if history, ok := s.loop.(interface{ RememberTranscript(*voice.Transcript) }); ok {
-			history.RememberTranscript(t)
-		}
-	}
-	side.OnTranscript(t)
+	s.roomLocked().OnTranscript(t)
 }
 
 func (s *engineSwitch) OnUtteranceEnd(closings int, gateOpen bool, lastWordEnd time.Time, at monoclock.Stamp) {
