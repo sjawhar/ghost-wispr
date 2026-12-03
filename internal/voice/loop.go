@@ -166,6 +166,7 @@ type Loop struct {
 // talk is one conversation of the voice.
 type talk struct {
 	conv      Conversation // nil while it opens
+	source    Voice        // the exact configuration that opened conv
 	engine    string
 	keeps     bool
 	openSeq   uint64 // SessionMark's count at its open
@@ -818,7 +819,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 // else a new one. unmuted, for the kept one, closes once its unmute is done.
 func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-chan struct{}) {
 	if tk := l.keptLocked(); tk != nil {
-		if v.KeepsSession() && tk.engine == v.Engine() && sameSession(tk, ex) {
+		if v.KeepsSession() && tk.source == v && sameSession(tk, ex) {
 			tk.muted = false
 			done := make(chan struct{})
 			tk.ops.push(func() {
@@ -841,7 +842,7 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 	}
 	openCtx, openCancel := context.WithCancel(l.ctx)
 	tk = &talk{
-		engine: v.Engine(), keeps: v.KeepsSession(), openSeq: ex.openSeq, sessionID: ex.sessionID,
+		source: v, engine: v.Engine(), keeps: v.KeepsSession(), openSeq: ex.openSeq, sessionID: ex.sessionID,
 		ops: newLoopQueue(), calls: map[string]*loopCall{}, toldHeld: map[uint64]bool{}, audible: map[uint64]bool{},
 		audio: make(chan audio.Frame, loopAudioQueue), gone: make(chan struct{}), stopped: make(chan struct{}),
 		openCtx: openCtx, openCancel: openCancel,
@@ -932,6 +933,7 @@ wait:
 		return
 	}
 	tk.conv = conv
+	conv.HoldAudio(tk.held)
 	if tk.closing {
 		// Closed while it opened, and opened all the same: it said nothing to
 		// keep. Its events are still read, so a call it sends late is refused
@@ -1014,6 +1016,9 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 			}
 		}
 	case SpeechStarted:
+		if owner, said := tk.saidFor(e.Speech); owner != nil && said == nil {
+			owner.said = append(owner.said, &loopSaid{speech: e.Speech, at: now})
+		}
 		tk.speaking, tk.speechID = true, e.Speech
 		if !tk.held {
 			tk.audible[e.Speech] = true
@@ -1205,7 +1210,9 @@ func (l *Loop) holdLocked(tk *talk) {
 	if !held && tk.speaking {
 		tk.audible[tk.speechID] = true // the rest of the speech plays
 	}
-	tk.ops.push(func() { tk.conv.HoldAudio(held) })
+	if tk.conv != nil {
+		tk.conv.HoldAudio(held)
+	}
 }
 
 // hooksOf is the act runner's hooks for an exchange on tk.

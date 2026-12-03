@@ -1166,6 +1166,9 @@ func main() {
 
 	hub := server.NewHub(appLogger)
 	hub.SetEventStore(store)
+	store.SetVoiceRecordErased(func(sessionID string) {
+		hub.BroadcastVoiceEvent("voice_record_erased", sessionID)
+	})
 	detector := session.NewDetector(cfg.ParsedSilenceTimeout())
 	audioRecorder := newSessionRecorder(cfg.AudioDir, store)
 

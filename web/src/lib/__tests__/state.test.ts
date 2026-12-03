@@ -753,6 +753,29 @@ describe('voice record', () => {
     },
   )
 
+  it('forgets erased words from another page, including an older read and a failed refresh', async () => {
+    // ES2022 has no Promise.withResolvers; retain the resolver for this older read.
+    let release: (exchanges: VoiceExchange[]) => void = () => {}
+    const inFlight = new Promise<Response>((resolve) => {
+      release = (exchanges) => resolve(Response.json(exchanges))
+    })
+    stubFetch([before], inFlight, Response.json({ error: 'offline' }, { status: 500 }))
+    await loadVoiceRecord('s1')
+    const older = loadVoiceRecord('s1')
+    voiceEvent('voice_record_erased', 'other')
+    expect(appState.voiceRecord.get('s1')?.exchanges).toEqual([before])
+    voiceEvent('voice_record_erased', 's1')
+    expect(appState.voiceRecord.has('s1')).toBe(false)
+    release([before])
+    await older
+    await vi.waitFor(() =>
+      expect(appState.voiceRecord.get('s1')).toEqual({
+        exchanges: [],
+        error: 'offline',
+      }),
+    )
+  })
+
   // A deletion in a session whose record the tab never read starts no read.
   it('reads nothing for a deletion in a session whose record was never read', () => {
     const fetchMock = stubFetch()

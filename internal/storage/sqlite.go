@@ -177,7 +177,9 @@ type SQLiteStore struct {
 	// eraseMu keeps a deletion's erase from the write-ahead log and the
 	// backup, and a retry of an owed one (RetryOwedErasure), from running at
 	// once: both overwrite the log and take the backup again.
-	eraseMu sync.Mutex
+	eraseMu       sync.Mutex
+	voiceErasedMu sync.RWMutex
+	voiceErased   func(string)
 }
 
 func syncStatusFromState(syncState string) string {

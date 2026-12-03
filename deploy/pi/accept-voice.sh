@@ -3013,7 +3013,7 @@ play_alone() {
 }
 # calibration NAME FROM TO UNTIL NEXT LATER: how long the rig hears the NAME sound that play_alone
 # played from FROM to TO: the first sound that starts then, which must end, with no other sound
-# starting, before UNTIL, when the step plays NEXT. It sets calib_sound and calib_sound_len (in us),
+# starting, before UNTIL, a quiet boundary before NEXT plays. It sets calib_sound and calib_sound_len (in us),
 # or calib_why when the recording cannot tell which sound it is or how long the rig hears it alone,
 # and notes how long LATER, the same sound after a stop, may be heard. A calibration decides only
 # whether a later sound is that sound alone, so the step reads calib_why as UNKNOWN only after any
@@ -3051,15 +3051,18 @@ calibration() {
 step_playback_cancel() {
   local i q wake first spoken_count speech_at wait_ms pause_sent stop_ats=() resume_ats=() resume_reads=() question_starts=() question_wakes=()
   local question_firsts=() heard=() heard_early=() deadline max xruns streams ways next chime boundary_unknown
-  local underruns played worst rc calib_from calib_to calib calib_len calib_ms calib_unknown audible_noted=
+  local underruns played worst rc calib_from calib_to calib_until calib calib_len calib_ms calib_unknown audible_noted=
   local start_calib_from start_calib_to start_calib start_calib_len start_calib_unknown start_sounds=' ' start_unknown=' '
   local beside_fail=
   speaker_status
   start_rig_run
-  # The calibrations: the wake sound alone, then the start sound alone, while the rig records, then
-  # quiet until the first question.
+  # Leave quiet between calibration windows as well as before the first question.
+  # The wake window ends halfway through that quiet, before the start sound's
+  # conservative capture onset can reach back across its command boundary.
   play_alone wake
   calib_from=$alone_from calib_to=$alone_to
+  sleep "$idle_seconds"
+  calib_until=$((calib_to + idle_seconds * 500))
   play_alone start
   start_calib_from=$alone_from start_calib_to=$alone_to
   sleep "$idle_seconds"
@@ -3126,7 +3129,7 @@ step_playback_cancel() {
   audible_lines=$(timing_events | jq -c 'select(.event == "audible" or .event == "first_audio")') \
     || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
   analyse_rig
-  calibration wake "$calib_from" "$calib_to" "$start_calib_from" "the start sound's calibration" 'a chime'
+  calibration wake "$calib_from" "$calib_to" "$calib_until" "the quiet before the start sound's calibration" 'a chime'
   calib=$calib_sound calib_len=$calib_sound_len calib_unknown=$calib_why
   calib_ms=$(((${calib_len:-0} + 500) / 1000))
   calibration start "$start_calib_from" "$start_calib_to" "${question_starts[0]}" "the step's first question" 'the start sound'

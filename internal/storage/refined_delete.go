@@ -127,6 +127,7 @@ func (s *SQLiteStore) deleteUntimedSegmentText(sessionID string, segmentID int64
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit untimed segment deletion: %w", err)
 	}
+	s.notifyVoiceRecordErased(owners)
 	return s.eraseAfterDeletion(owed, earlierOwed, segmentID, owners)
 }
 
@@ -261,6 +262,7 @@ func (s *SQLiteStore) deleteRefinedSegment(sessionID string, segmentID int64, re
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit refined text deletion: %w", err)
 	}
+	s.notifyVoiceRecordErased(owners)
 	return s.eraseAfterDeletion(owed, earlierOwed, segmentID, owners)
 }
 

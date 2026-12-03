@@ -551,7 +551,10 @@ func (s *session) releaseDelegationLocked(id string) {
 // received during its no-call answer phase, never an intermediate tool phase.
 func (s *session) observeSpeechLocked(id uint64, dropped bool) {
 	onlyDelegation := len(s.delegations) == 1
-	owner := s.speechOwnerLocked(id)
+	var owner *responseState
+	if dropped {
+		owner = s.speechOwnerLocked(id)
+	}
 	for delegationID, delegation := range s.delegations {
 		response := s.responses[delegation.responseID]
 		if owner != nil && owner != response {
@@ -564,7 +567,6 @@ func (s *session) observeSpeechLocked(id uint64, dropped bool) {
 			continue
 		}
 		response.speechID = id
-		owner = response
 		response.speechDone = response.speechDone || dropped
 		s.releaseDelegationLocked(delegationID)
 	}
@@ -914,8 +916,8 @@ func (s *session) onSpeech(event audio.SpeechEvent) {
 			s.mu.Unlock()
 			return
 		}
-		delete(s.endingSpeeches, id)
 	}
+	delete(s.endingSpeeches, id)
 	if s.current != nil && s.current.id == id {
 		active := s.current
 		s.saveSpeechLocked(active)
@@ -1049,14 +1051,14 @@ func (s *session) HoldAudio(hold bool) {
 			bounded := active.transcriptBounded
 			active.transcriptBounded = true
 			active.mu.Lock()
+			if active.started {
+				if s.endingSpeeches == nil {
+					s.endingSpeeches = make(map[uint64]bool)
+				}
+				s.endingSpeeches[active.id] = true
+			}
 			if bounded {
 				oldID, oldTexts, oldAt = active.id, active.texts, active.savedAt
-				if active.started {
-					if s.endingSpeeches == nil {
-						s.endingSpeeches = make(map[uint64]bool)
-					}
-					s.endingSpeeches[oldID] = true
-				}
 			} else {
 				id = active.id
 				s.heldSpeech = id

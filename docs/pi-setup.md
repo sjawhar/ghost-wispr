@@ -1795,8 +1795,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 
    `playback-cancel` starts with `ghost-wispr play-sound wake` and `ghost-wispr play-sound start`,
    which each play that sound once on the speaker as the unit plays it and return once the
-   speaker's stream has closed: how long the rig hears each sound alone is the step's calibration,
-   and a chime, or the start sound, after a stop may be heard at most 20 ms longer. Each stop is a
+   speaker's stream has closed. A second of quiet separates the two calibration windows;
+   the wake window ends halfway through that quiet, before the start sound's capture uncertainty.
+   How long the rig hears each sound alone is the step's calibration, and a chime, or the start
+   sound, after a stop may be heard at most 20 ms longer. Each stop is a
    `POST /api/pause` during the answer, which cancels the speaker's output; 1.5 s later the step
    resumes capture, and the resume plays the start sound, which the step tells apart by its
    calibration and does not count as audio of the cancelled answer. Before the next question, the
