@@ -71,8 +71,9 @@ func TestHeldTailDeltasCannotReleaseTheNextDelegation(t *testing.T) {
 			firstAudio := make([]int16, 4800)
 			firstAudio[0] = 1000
 			conn.OutputAudio(firstAudio)
+			var carrier uint64
 			if playing {
-				waitEvent(t, conversation, voice.SpeechStarted)
+				carrier = waitEvent(t, conversation, voice.SpeechStarted).Speech
 			} else {
 				serverBarrier(t, conversation, conn)
 				if got := conversation.Pending(); got != 0 {
@@ -105,8 +106,12 @@ func TestHeldTailDeltasCannotReleaseTheNextDelegation(t *testing.T) {
 			conn.OutputAudio([]int16{2000, 2000})
 			conn.OutputTranscript("second answer")
 			second := waitEvent(t, conversation, voice.Said)
-			if second.Speech == 0 || second.Speech == first.Speech {
-				t.Fatalf("held answer after the audio gap kept speech %d; want a new id after speech %d", second.Speech, first.Speech)
+			previous := first.Speech
+			if playing {
+				previous = carrier
+			}
+			if second.Speech == 0 || second.Speech == previous {
+				t.Fatalf("held answer after the audio gap kept owner %d; want an owner other than %d", second.Speech, previous)
 			}
 			serverBarrier(t, conversation, conn)
 			if got := conversation.Pending(); got != 0 {

@@ -391,12 +391,17 @@ func TestBoundedPlayingAcknowledgementQueuesTextUntilAnswerAudio(t *testing.T) {
 }
 
 func TestHoldAfterBoundedPlayingAcknowledgementUsesFreshAnswerOwner(t *testing.T) {
-	for _, prefixBeforeHold := range []bool{false, true} {
-		name := "prefix after hold"
-		if prefixBeforeHold {
-			name = "prefix before hold"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		prefixBeforeHold, delayedAudio bool
+	}{
+		{"prefix after hold", false, false},
+		{"prefix before hold", true, false},
+		{"delayed audio after held prefix", false, true},
+		{"delayed audio after queued prefix", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefixBeforeHold := tc.prefixBeforeHold
 			conversation, conn, ack := playingBoundedAcknowledgement(t)
 			if prefixBeforeHold {
 				conn.OutputTranscript("The answer ")
@@ -431,6 +436,9 @@ func TestHoldAfterBoundedPlayingAcknowledgementUsesFreshAnswerOwner(t *testing.T
 				case <-deadline:
 					t.Fatalf("held answer owner=%d, acknowledgement ended=%t", answer, ended)
 				}
+			}
+			if tc.delayedAudio {
+				time.Sleep(150 * time.Millisecond)
 			}
 			conn.OutputAudio([]int16{2000, 2000})
 			conn.OutputTranscript("is ready.")

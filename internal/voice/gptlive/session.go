@@ -180,6 +180,7 @@ type session struct {
 	heldSpeech     uint64
 	heldAudioAt    time.Time
 	heldTailSpeech uint64 // prior owner of contiguous audio after a bounded hold
+	heldTailAt     time.Time
 	endingSpeeches map[uint64]bool
 	pendingSaid    []string
 	pendingAt      time.Time
@@ -730,8 +731,7 @@ func (s *session) said(text string) {
 // A held input has no Output callback. Use the same 100ms audio gap to
 // separate its speeches, without treating backend completion as a boundary.
 func (s *session) heldSpeechLocked(now time.Time) uint64 {
-	withinGap := !s.heldAudioAt.IsZero() && now.Sub(s.heldAudioAt) < heldSpeechGap
-	if s.heldSpeech != 0 && (s.heldAudioAt.IsZero() || withinGap) {
+	if s.heldSpeech != 0 && (s.heldAudioAt.IsZero() || now.Sub(s.heldAudioAt) < heldSpeechGap) {
 		return s.heldSpeech
 	}
 	s.flushHeldLocked()
@@ -739,11 +739,21 @@ func (s *session) heldSpeechLocked(now time.Time) uint64 {
 		s.flushHeardLocked()
 	}
 	s.heldSpeech = speechOwners.Add(1)
-	if s.heldTailSpeech == 0 || !withinGap {
-		s.heldTailSpeech = 0
-		s.heldAudioAt = time.Time{}
-	}
+	s.heldAudioAt = time.Time{}
 	return s.heldSpeech
+}
+
+// An interrupted carrier's tail does not start a fresh answer's audio clock.
+func (s *session) heldAudioOwnerLocked(now time.Time) uint64 {
+	if s.heldTailSpeech != 0 && now.Sub(s.heldTailAt) < heldSpeechGap {
+		s.heldTailAt = now
+		return s.heldTailSpeech
+	}
+	s.heldTailSpeech = 0
+	s.heldTailAt = time.Time{}
+	id := s.heldSpeechLocked(now)
+	s.heldAudioAt = now
+	return id
 }
 
 func (s *session) outputAudio(delta string) {
@@ -757,12 +767,7 @@ func (s *session) outputAudio(delta string) {
 		return
 	}
 	if s.holdAudio {
-		now := time.Now()
-		id := s.heldSpeechLocked(now)
-		s.heldAudioAt = now
-		if s.heldTailSpeech != 0 {
-			id = s.heldTailSpeech
-		}
+		id := s.heldAudioOwnerLocked(time.Now())
 		s.observeSpeechLocked(id, true)
 		s.mu.Unlock()
 		return
@@ -778,6 +783,7 @@ func (s *session) outputAudio(delta string) {
 		s.heldSpeech = 0
 		s.heldAudioAt = time.Time{}
 		s.heldTailSpeech = 0
+		s.heldTailAt = time.Time{}
 		s.current = active
 		s.lastSpeech = nil
 		go s.play(active)
@@ -1061,6 +1067,7 @@ func (s *session) HoldAudio(hold bool) {
 				s.heldSpeech = id
 				s.heldAudioAt = time.Now()
 				s.heldTailSpeech = 0
+				s.heldTailAt = time.Time{}
 				texts = active.texts
 				if active.savedText.Len() != 0 {
 					s.appendHeldLocked(active.savedText.String(), active.savedAt)
@@ -1074,7 +1081,8 @@ func (s *session) HoldAudio(hold bool) {
 				s.saveSpeechLocked(active)
 				s.heldSpeech = 0
 				s.heldTailSpeech = active.id
-				s.heldAudioAt = time.Now()
+				s.heldAudioAt = time.Time{}
+				s.heldTailAt = time.Now()
 			}
 			active.stop()
 			s.current = nil
@@ -1099,6 +1107,7 @@ func (s *session) HoldAudio(hold bool) {
 		s.heldSpeech = 0
 		s.heldAudioAt = time.Time{}
 		s.heldTailSpeech = 0
+		s.heldTailAt = time.Time{}
 	}
 	s.mu.Unlock()
 	for _, text := range oldTexts {
