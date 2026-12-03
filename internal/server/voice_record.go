@@ -14,9 +14,9 @@ import (
 )
 
 // What the session's page says beside a write or a message that left the
-// unit (leftTheUnit). Only deleting the whole session removes a write's or a
-// message's text from the unit's record, and only from it, not from Dispatch
-// or the agent it reached; a segment deletion leaves those rows as they are.
+// unit (leftTheUnit). Deleting the whole session removes a write's or a
+// message's text from the unit's record (not from Dispatch or the agent it
+// reached); a segment delete leaves those rows in the record.
 const (
 	writeLeftTheUnit   = "This write left the unit: no delete on the Pi reaches it."
 	messageLeftTheUnit = "This message left the unit: no delete on the Pi reaches it."
