@@ -12,12 +12,12 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 )
 
-// TestEveryTimingEventOfTheFirstExchangeNamesItsSession fails if a timing
-// event of a recording session's first exchange names no session, as its wake
-// and its wake sound did: the session starts when Deepgram's first
+// TestSupervisorEveryTimingEventOfTheFirstExchangeNamesItsSession fails if a
+// timing event of a recording session's first exchange names no session, as
+// its wake and its wake sound did: the session starts when Deepgram's first
 // speech_final or UtteranceEnd flushes its finals, after the wake was heard
 // on an interim result.
-func TestEveryTimingEventOfTheFirstExchangeNamesItsSession(t *testing.T) {
+func TestSupervisorEveryTimingEventOfTheFirstExchangeNamesItsSession(t *testing.T) {
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.TurnWait = 5 * time.Second })
 	r.setSession("")
@@ -252,12 +252,12 @@ func TestTheTurnWaitIsStampedWhenItRanOut(t *testing.T) {
 	}
 }
 
-// TestHeldTimingLinesAreWrittenAsTheSessionStarts fails if the timing lines
-// an exchange held for its session wait past the session's start for the
-// next transcript, speech event or the exchange's end: the acceptance driver
-// acts on first_audio as it comes. Here the turn ends on the turn wait before
-// any session, and the session starts while the voice speaks.
-func TestHeldTimingLinesAreWrittenAsTheSessionStarts(t *testing.T) {
+// TestSupervisorHeldTimingLinesAreWrittenAsTheSessionStarts fails if the
+// timing lines an exchange held for its session wait past the session's start
+// for the next transcript, speech event or the exchange's end: the acceptance
+// driver acts on first_audio as it comes. Here the turn ends on the turn wait
+// before any session, and the session starts while the voice speaks.
+func TestSupervisorHeldTimingLinesAreWrittenAsTheSessionStarts(t *testing.T) {
 	r := newRig(t, newFakeConcierge("The voice issue is in review."))
 	r.setSession("")
 	r.heard("Wispr, what is happening?", true, false) // answered on the turn wait
@@ -287,15 +287,15 @@ func TestHeldTimingLinesAreWrittenAsTheSessionStarts(t *testing.T) {
 	r.speaker.finish(audio.InputVoice)
 }
 
-// TestTheExchangeTakesTheSessionThatStartedAfterItOpened fails if an exchange
-// that opened with no session is bound to any session but the start after it
-// opened, on any binding path: the session-started hook, a timing or speech
-// event, a transcript, or its end. Here that start, A, settles and ends, and a
-// later one, B, becomes current, before anything binds the exchange: the
-// binding must look A up by its sequence, not take B because it is current.
-// An exchange that ends before any start settles names no session, and the
-// log says its session is unknown; never a later one.
-func TestTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
+// TestSupervisorTheExchangeTakesTheSessionThatStartedAfterItOpened fails if an
+// exchange that opened with no session is bound to any session but the start
+// after it opened, on any binding path: the session-started hook, a timing or
+// speech event, a transcript, or its end. Here that start, A, settles and
+// ends, and a later one, B, becomes current, before anything binds the
+// exchange: the binding must look A up by its sequence, not take B because it
+// is current. An exchange that ends before any start settles names no
+// session, and the log says its session is unknown; never a later one.
+func TestSupervisorTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
 	// open opens an exchange with no session, after the rig's first session
 	// (sequence 1) ended, and waits for its held lines: it waits for start 2.
 	open := func(t *testing.T) (*rig, func() []string) {

@@ -22,9 +22,10 @@ import (
 
 // --- c-tap ---
 
-// TestTapPassesNothingWhileGateClosed fails if room audio written while the
-// capture gate is closed, or before the closing, reaches an exchange after it.
-func TestTapPassesNothingWhileGateClosed(t *testing.T) {
+// TestSupervisorTapPassesNothingWhileGateClosed fails if room audio written
+// while the capture gate is closed, or before the closing, reaches an exchange
+// after it.
+func TestSupervisorTapPassesNothingWhileGateClosed(t *testing.T) {
 	r := newDrivingRig(t, time.Minute)
 	r.tap.SetRate(16000)
 	if _, err := r.tap.Write(pcmBytes(16000, 0)); err != nil { // 1 s before the closing
@@ -60,9 +61,9 @@ func TestSupervisorDropsQueuedTapFrames(t *testing.T) {
 
 // --- c-wake ---
 
-// TestOwnSpeechWakesNothing fails if Wispr's own words, heard back while it
-// speaks, open an exchange, even when they hold its name.
-func TestOwnSpeechWakesNothing(t *testing.T) {
+// TestSupervisorOwnSpeechWakesNothing fails if Wispr's own words, heard back
+// while it speaks, open an exchange, even when they hold its name.
+func TestSupervisorOwnSpeechWakesNothing(t *testing.T) {
 	c := newFakeConcierge("Wispr here: the voice issue is in review.")
 	c.hold = true
 	r := newRig(t, c)

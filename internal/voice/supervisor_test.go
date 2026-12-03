@@ -79,16 +79,16 @@ func TestAStopEndsTheTapStream(t *testing.T) {
 	})
 }
 
-// TestWakeDroppedFromFinalize fails if a transcript that is a Finalize reply,
-// the words a pause flushed, opens an exchange.
-func TestWakeDroppedFromFinalize(t *testing.T) {
+// TestSupervisorWakeDroppedFromFinalize fails if a transcript that is a
+// Finalize reply, the words a pause flushed, opens an exchange.
+func TestSupervisorWakeDroppedFromFinalize(t *testing.T) {
 	assertWakeDropped(t, func(tr *Transcript) { tr.FromFinalize = true })
 }
 
-// TestWakeDroppedAfterAClosing fails if a transcript that arrived while the
-// gate was closed, or carries the gate's closings count from before the
-// latest closing, opens an exchange.
-func TestWakeDroppedAfterAClosing(t *testing.T) {
+// TestSupervisorWakeDroppedAfterAClosing fails if a transcript that arrived
+// while the gate was closed, or carries the gate's closings count from before
+// the latest closing, opens an exchange.
+func TestSupervisorWakeDroppedAfterAClosing(t *testing.T) {
 	cases := map[string]func(tr *Transcript){
 		"gate closed":    func(tr *Transcript) { tr.GateOpen = false },
 		"older closings": func(tr *Transcript) { tr.Closings = 0 },
@@ -148,9 +148,9 @@ func TestAnswersStartAtEndOfTurn(t *testing.T) {
 	eventually(t, "the session closed after the answer", func() bool { _, _, closed := sess.state(); return closed })
 }
 
-// TestExchangeEndsWithNoWordAfterWake fails if an exchange opened on "Wispr."
-// alone stays open with nobody asking anything.
-func TestExchangeEndsWithNoWordAfterWake(t *testing.T) {
+// TestSupervisorExchangeEndsWithNoWordAfterWake fails if an exchange opened on
+// "Wispr." alone stays open with nobody asking anything.
+func TestSupervisorExchangeEndsWithNoWordAfterWake(t *testing.T) {
 	r := newRig(t, newFakeConcierge("fact"))
 	r.heard("Wispr.", true, true)
 	sess := r.waitSession()
