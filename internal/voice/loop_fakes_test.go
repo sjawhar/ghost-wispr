@@ -181,6 +181,7 @@ type fakeTalk struct {
 	mutes      []bool
 	contexts   []string
 	answers    []fakeAnswer
+	delivered  []fakeAnswer // answers completed without cancellation
 	held       bool
 	holds      []bool
 	pending    int
@@ -195,6 +196,7 @@ type fakeTalk struct {
 	speaking   chan struct{} // closed to end play's tone
 	answerGate chan struct{} // while set, each Answer waits for it to close
 	answering  chan struct{} // gets a value as each gated Answer begins to wait
+	answerDone chan struct{} // when set, gets a value after each Answer returns
 	unmuteGate chan struct{} // while set, each Mute(false) waits for it to close
 	closeGate  chan struct{} // while set, Close waits for it to close
 }
@@ -252,16 +254,44 @@ func (c *fakeTalk) Context(_ context.Context, text string) error {
 func (c *fakeTalk) Answer(ctx context.Context, callID string, r tools.Result) error {
 	c.mu.Lock()
 	c.answers = append(c.answers, fakeAnswer{callID: callID, result: r})
-	gate, answering := c.answerGate, c.answering
+	gate, answering, done := c.answerGate, c.answering, c.answerDone
 	c.mu.Unlock()
+	if done != nil {
+		defer func() { done <- struct{}{} }()
+	}
 	if gate != nil {
 		answering <- struct{}{}
 		select {
 		case <-gate:
 		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.delivered = append(c.delivered, fakeAnswer{callID: callID, result: r})
+	c.mu.Unlock()
 	return nil
+}
+
+func (c *fakeTalk) deliveredAnswersNow() []fakeAnswer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.delivered)
+}
+
+func (c *fakeTalk) waitAnswerDone(t *testing.T) {
+	t.Helper()
+	c.mu.Lock()
+	done := c.answerDone
+	c.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(testWait):
+		t.Fatal("the in-flight Answer did not return")
+	}
 }
 
 // blockAnswers makes each Answer wait until the returned release.

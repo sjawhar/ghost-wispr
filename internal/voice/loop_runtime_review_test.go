@@ -8,72 +8,46 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-func TestCloseHowDrainsAcceptedFunctionAnswers(t *testing.T) {
+func TestCloseTriggersDrainAcceptedFunctionAnswers(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		how  closeHow
+		name  string
+		keeps bool
+		close func(*loopRig)
 	}{
-		{"recording ended", closeHow{reason: "its recording session ended", pending: rowDropped}},
-		{"another voice", closeHow{reason: "another voice or meeting", keep: true, pending: rowDropped}},
-		{"cap reached", closeHow{reason: "it reached its cap", keep: true, pending: rowDropped}},
+		{"recording ended", true, func(r *loopRig) { r.endSession() }},
+		{"another voice", true, func(r *loopRig) {
+			r.quiet()
+			r.voice = newFakeTalkVoice(true)
+			r.hear("Wispr, and what is the budget?", true)
+		}},
+		{"cap reached", false, func(r *loopRig) {
+			r.quiet()
+			r.clock.Advance(loopExchangeCap + time.Second)
+		}},
 	} {
 		for _, started := range []bool{false, true} {
-			phase := "queued"
-			if started {
-				phase = "answering"
-			}
-			t.Run(tc.name+"/"+phase, func(t *testing.T) {
-				r := newLoopRig(t, true, nil)
-				r.tools.hold = true
-				c := r.wake("what is happening?")
-				c.barrier(t)
-				r.l.mu.Lock()
-				tk := r.l.ex.talk
-				r.l.mu.Unlock()
-				entered, gate := make(chan struct{}), make(chan struct{})
-				release := sync.OnceFunc(func() { close(gate) })
-				defer release()
-				if started {
-					c.mu.Lock()
-					c.answerGate, c.answering = gate, make(chan struct{}, 8)
-					c.mu.Unlock()
-				} else {
-					tk.ops.push(func() { close(entered); <-gate })
-					<-entered
-				}
-				c.call(t, "accepted", time.Time{})
-				r.tools.waitRun(t)
-				r.tools.release("accepted", okResult)
-				eventually(t, "accepted answer queued", func() bool {
-					rows := r.rec.rows("call")
-					return len(rows) == 1 && rows[0].Status == "ok"
-				})
-				if started {
-					c.waitAnswering(t)
-				}
-				c.call(t, "pending", time.Time{})
-				r.tools.waitRun(t)
-				r.l.mu.Lock()
-				r.l.closeTalkLocked(tk, tc.how)
-				accepted := tk.calls["accepted"]
-				retained := accepted != nil && !accepted.settled
-				r.l.unlock()
-				if !retained {
-					t.Error("graceful close settled an answer already accepted for delivery")
-				}
+			t.Run(tc.name+"/"+answerPhase(started), func(t *testing.T) {
+				r := newLoopRig(t, tc.keeps, nil)
+				c, tk, release := queueCloseAnswers(t, r, started)
+				tc.close(r)
+				waitTalkClosing(t, tk)
 				if c.isClosed() {
 					t.Error("graceful close overtook its operation queue")
 				}
 				release()
 				eventually(t, "conversation closed after delivery", c.isClosed)
 				drainRecord(t, r)
-				answers := c.answersNow()
+				answers := c.deliveredAnswersNow()
 				if len(answers) != 1 || answers[0].callID != "accepted" || answers[0].result.Status != tools.StatusOK {
-					t.Errorf("delivered answers = %+v, want accepted success only", answers)
+					t.Errorf("completed deliveries = %+v, want accepted success only", answers)
 				}
 				rows := r.rec.rows("call")
 				if len(rows) != 2 || rows[0].Status != "ok" || rows[1].Status != rowDropped {
 					t.Errorf("close statuses = %+v, want accepted=ok pending=dropped", rows)
+				}
+				if tc.name == "another voice" {
+					next := r.waitOpen()
+					next.barrier(t)
 				}
 			})
 		}
@@ -81,53 +55,43 @@ func TestCloseHowDrainsAcceptedFunctionAnswers(t *testing.T) {
 }
 
 func TestClosingQueueStillSuppressesWithdrawnFunctionAnswers(t *testing.T) {
-	for _, action := range []string{"cancelled", "deleted", "consent"} {
-		t.Run(action, func(t *testing.T) {
-			r := newLoopRig(t, true, nil)
-			c := r.wake("what is happening?")
-			c.barrier(t)
-			entered, gate := make(chan struct{}), make(chan struct{})
-			release := sync.OnceFunc(func() { close(gate) })
-			defer release()
-			r.l.mu.Lock()
-			tk := r.l.ex.talk
-			tk.ops.push(func() { close(entered); <-gate })
-			r.l.mu.Unlock()
-			<-entered
-			c.call(t, "withdrawn", time.Time{})
-			r.tools.waitRun(t)
-			eventually(t, "successful result queued", func() bool {
-				rows := r.rec.rows("call")
-				return len(rows) == 1 && rows[0].Status == "ok"
-			})
-			r.l.mu.Lock()
-			r.l.closeTalkLocked(tk, closeHow{reason: "another voice or meeting", pending: rowDropped})
-			r.l.unlock()
-			switch action {
-			case "cancelled":
-				c.send(TalkEvent{Kind: Cancelled, CallID: "withdrawn"})
-				c.barrier(t)
-			case "deleted":
-				r.l.SegmentsDeleted("sess-1")
-			case "consent":
-				r.closeGate()
-			}
-			release()
-			select {
-			case <-tk.gone:
-			case <-time.After(testWait):
-				t.Fatal("conversation did not close")
-			}
-			drainRecord(t, r)
-			if answers := c.answersNow(); len(answers) != 0 {
-				t.Errorf("%s queued answer delivered: %+v", action, answers)
-			}
-			if action == "cancelled" {
-				if rows := r.rec.rows("call"); rows[0].Status != "cancelled" {
-					t.Errorf("withdrawn row status = %q, want cancelled", rows[0].Status)
+	for _, action := range []struct {
+		name   string
+		status string
+		run    func(*loopRig, *fakeTalk)
+	}{
+		{"cancelled", "cancelled", func(_ *loopRig, c *fakeTalk) {
+			c.send(TalkEvent{Kind: Cancelled, CallID: "accepted"})
+		}},
+		{"deleted", "refused", func(r *loopRig, _ *fakeTalk) { r.l.SegmentsDeleted("sess-1") }},
+		{"consent", "refused", func(r *loopRig, _ *fakeTalk) { r.closeGate() }},
+		{"off", "dropped", func(r *loopRig, _ *fakeTalk) { r.setEnabled(false) }},
+	} {
+		for _, started := range []bool{false, true} {
+			t.Run(action.name+"/"+answerPhase(started), func(t *testing.T) {
+				r := newLoopRig(t, true, nil)
+				c, tk, release := queueCloseAnswers(t, r, started)
+				r.endSession()
+				waitTalkClosing(t, tk)
+				action.run(r, c)
+				eventually(t, "withdrawal recorded before releasing delivery", func() bool {
+					rows := r.rec.rows("call")
+					return len(rows) == 2 && rows[0].Status == action.status
+				})
+				if started {
+					c.waitAnswerDone(t)
 				}
-			}
-		})
+				release()
+				eventually(t, "withdrawn conversation closed", c.isClosed)
+				drainRecord(t, r)
+				if answers := c.deliveredAnswersNow(); len(answers) != 0 {
+					t.Errorf("%s answer delivered: %+v", action.name, answers)
+				}
+				if rows := r.rec.rows("call"); len(rows) != 2 || rows[0].Status != action.status || rows[1].Status != rowDropped {
+					t.Errorf("withdrawn statuses = %+v, want accepted=%s pending=dropped", rows, action.status)
+				}
+			})
+		}
 	}
 }
 
@@ -166,5 +130,116 @@ func TestDeletionCloseRefusesQueuedFunctionAnswers(t *testing.T) {
 				t.Errorf("deletion delivered answers = %+v, want erased refusal only", answers)
 			}
 		})
+	}
+}
+
+func TestDeferredDeletionBeforeSessionEndedRefusesFunctionAnswers(t *testing.T) {
+	for _, deletion := range []struct {
+		name   string
+		output string
+		run    func(*Loop)
+	}{
+		{"segments", `{"error":"words of its meeting were deleted"}`, func(l *Loop) { l.SegmentsDeleted("sess-1") }},
+		{"session", `{"error":"its meeting was deleted"}`, func(l *Loop) { l.SessionsDeleted([]string{"sess-1"}) }},
+	} {
+		for _, started := range []bool{false, true} {
+			t.Run(deletion.name+"/"+answerPhase(started), func(t *testing.T) {
+				r := newLoopRig(t, true, nil)
+				c, tk, release := queueCloseAnswers(t, r, started)
+				deletion.run(r.l)
+				if c.isClosed() || !r.exchangeOpen() {
+					t.Fatal("control: deletion did not defer until the active exchange ends")
+				}
+				r.endSession()
+				waitTalkClosing(t, tk)
+				release()
+				eventually(t, "deleted conversation closed", c.isClosed)
+				answers := c.deliveredAnswersNow()
+				if len(answers) != 2 {
+					t.Fatalf("deletion delivered %+v, want accepted and pending refusals", answers)
+				}
+				seen := map[string]bool{}
+				for _, answer := range answers {
+					if answer.result.Status != tools.StatusRefused || answer.result.Output != deletion.output {
+						t.Errorf("deleted-meeting delivery = %+v, want %s refusal", answer, deletion.name)
+					}
+					seen[answer.callID] = true
+				}
+				if !seen["accepted"] || !seen["pending"] {
+					t.Errorf("refused calls = %v, want accepted and pending", seen)
+				}
+			})
+		}
+	}
+}
+
+func answerPhase(started bool) string {
+	if started {
+		return "answering"
+	}
+	return "queued"
+}
+
+// queueCloseAnswers leaves one accepted answer queued or in flight, and one
+// function still running. The release makes delivery possible, not successful:
+// fakeTalk records a delivery only if the Answer context is still live.
+func queueCloseAnswers(t *testing.T, r *loopRig, started bool) (*fakeTalk, *talk, func()) {
+	t.Helper()
+	r.tools.hold = true
+	c := r.wake("what is happening?")
+	c.barrier(t)
+	r.l.mu.Lock()
+	tk := r.l.ex.talk
+	r.l.mu.Unlock()
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	if started {
+		c.mu.Lock()
+		c.answerGate, c.answering, c.answerDone = gate, make(chan struct{}, 8), make(chan struct{}, 8)
+		c.mu.Unlock()
+	} else {
+		entered, returned := make(chan struct{}), make(chan struct{})
+		tk.ops.push(func() { close(entered); <-gate; close(returned) })
+		select {
+		case <-entered:
+		case <-time.After(testWait):
+			t.Fatal("operation queue did not reach its gate")
+		}
+		openGate := release
+		release = func() {
+			openGate()
+			select {
+			case <-returned:
+			case <-time.After(testWait):
+				t.Fatal("operation queue did not leave its gate")
+			}
+		}
+	}
+	c.call(t, "accepted", time.Time{})
+	r.tools.waitRun(t)
+	r.tools.release("accepted", okResult)
+	eventually(t, "accepted answer queued", func() bool {
+		rows := r.rec.rows("call")
+		return len(rows) == 1 && rows[0].Status == "ok"
+	})
+	if started {
+		c.waitAnswering(t)
+	}
+	c.call(t, "pending", time.Time{})
+	r.tools.waitRun(t)
+	drainRecord(t, r)
+	if answers := c.deliveredAnswersNow(); len(answers) != 0 {
+		t.Fatalf("control: answer delivered before its gate opened: %+v", answers)
+	}
+	return c, tk, release
+}
+
+func waitTalkClosing(t *testing.T, tk *talk) {
+	t.Helper()
+	select {
+	case <-tk.stopped:
+	case <-time.After(testWait):
+		t.Fatal("the lifecycle event did not close its conversation")
 	}
 }

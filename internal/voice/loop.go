@@ -430,7 +430,7 @@ func (l *Loop) deleteTalksLocked(sessionID, refusal string) {
 		}
 		tk.noRows = true
 		if tk.closing {
-			l.closeNowLocked(tk, true)
+			l.closeNowLocked(tk, true, string(tools.StatusRefused))
 			continue
 		}
 		// Only a kept session already open finishes its exchange: one still
@@ -500,7 +500,7 @@ func (l *Loop) consentLocked(reason string, keep bool) {
 	for _, tk := range slices.Clone(l.talks) {
 		tk.paused = true
 		if tk.closing {
-			l.closeNowLocked(tk, !keep)
+			l.closeNowLocked(tk, !keep, string(tools.StatusRefused))
 			continue
 		}
 		l.closeTalkLocked(tk, closeHow{reason: reason, keep: keep, pending: string(tools.StatusRefused), now: true})
@@ -544,7 +544,7 @@ func (l *Loop) offLocked() bool {
 		l.off = true
 		for _, tk := range slices.Clone(l.talks) {
 			if tk.closing {
-				l.closeNowLocked(tk, true)
+				l.closeNowLocked(tk, true, rowDropped)
 				continue
 			}
 			l.closeTalkLocked(tk, closeHow{reason: "voice turned off", pending: rowDropped, now: true})
@@ -1464,6 +1464,10 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 	if tk.closing {
 		return
 	}
+	if how.refusal == "" && tk.closeAtEnd != "" {
+		how.refusal = tk.closeAtEnd
+		tk.refusal = how.refusal
+	}
 	tk.closing = true
 	close(tk.stopped)
 	if tk.timer != nil {
@@ -1554,8 +1558,8 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 // closeNowLocked makes tk's close, under way, happen at once: what is queued
 // for its voice is dropped (R3: a consent event closes the voice within 500
 // ms and nothing answers its calls after it). discard keeps its turns out of
-// the saved conversation.
-func (l *Loop) closeNowLocked(tk *talk, discard bool) {
+// the saved conversation. status records why undelivered answers stopped.
+func (l *Loop) closeNowLocked(tk *talk, discard bool, status string) {
 	if discard {
 		tk.discard = true
 	}
@@ -1567,7 +1571,7 @@ func (l *Loop) closeNowLocked(tk *talk, discard bool) {
 		if c.cancel != nil {
 			c.cancel()
 		}
-		l.setRowLocked(c, string(tools.StatusRefused))
+		l.setRowLocked(c, status)
 		delete(tk.calls, id)
 	}
 	tk.ops.drop()
