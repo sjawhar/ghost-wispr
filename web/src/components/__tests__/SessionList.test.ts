@@ -3,12 +3,14 @@ import type { ComponentProps } from 'svelte'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import SessionList from '../SessionList.svelte'
 import { RequestError } from '../../lib/api'
+import { appState, loadVoiceRecord, resetState } from '../../lib/state.svelte'
 import {
   RefinementStatus,
   SessionStatus,
   SummaryStatus,
   type SessionDetailResponse,
   type SessionSummary,
+  type VoiceExchange,
 } from '../../lib/types'
 type SessionListProps = ComponentProps<typeof SessionList>
 
@@ -26,6 +28,7 @@ function render(
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  resetState()
 })
 describe('SessionList', () => {
   it('renders empty state', () => {
@@ -213,6 +216,110 @@ describe('SessionList', () => {
       expect(onSegmentDeleted).toHaveBeenCalledWith('s1', 42)
       expect(screen.queryByText('Possibly deleted phrase')).toBeNull()
     })
+  })
+
+  // A segment already gone (404) was deleted elsewhere, which erased the
+  // room's words heard in it from the voice record. The refresh that follows
+  // can bring the transcript back while the record's re-read fails: the page
+  // must not keep showing the erased words from the record read before.
+  it('drops the voice record when a segment turns out already deleted, though its re-read fails', async () => {
+    const session: SessionSummary = {
+      id: 's1',
+      title: 'Fixture session',
+      started_at: '2026-11-11T10:00:00Z',
+      ended_at: '2026-11-11T10:10:00Z',
+      status: SessionStatus.Ended,
+      summary: '',
+      summary_status: SummaryStatus.Pending,
+      summary_preset: 'default',
+      audio_path: 'fixture.mp3',
+      refinement_status: RefinementStatus.Completed,
+      refined_revision: 1,
+    }
+    const erased: VoiceExchange = {
+      session_id: 's1',
+      exchange: 1,
+      at: '2026-11-11T10:00:01Z',
+      heard: [{ id: 1, at: '2026-11-11T10:00:01Z', text: 'Erased record words', held: false }],
+      said: [],
+      calls: [],
+      writes: [],
+      messages: [],
+      replies: [],
+    }
+    let recordReads = 0
+    vi.stubGlobal('confirm', vi.fn().mockReturnValue(true))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        if (String(input) === '/api/sessions/s1/voice-record') {
+          recordReads++
+          return Promise.resolve(
+            recordReads === 1
+              ? Response.json([erased])
+              : Response.json(
+                  { error: 'list the voice record: database is locked' },
+                  { status: 500 },
+                ),
+          )
+        }
+        return Promise.resolve(new Response(null, { status: 404 }))
+      }),
+    )
+    await loadVoiceRecord('s1')
+    const onSegmentDeleted = vi.fn()
+    // The transcript refresh succeeds; the record's re-read in it fails.
+    const onRefreshSession = vi.fn(async (id: string) => {
+      await loadVoiceRecord(id)
+    })
+    render({
+      dates: ['2026-11-11'],
+      sessionsByDate: new Map([['2026-11-11', [session]]]),
+      sessionDetails: new Map([
+        [
+          's1',
+          {
+            session,
+            segments: [
+              {
+                id: 42,
+                speaker: 0,
+                text: 'Already deleted phrase',
+                start_time: 0,
+                end_time: 2,
+                timestamp: '2026-11-11T10:00:00Z',
+                transcript_revision: 1,
+              },
+            ],
+          },
+        ],
+      ]),
+      presets: {},
+      expandedSessionId: 's1',
+      onToggleSession: vi.fn(),
+      onLoadDate: vi.fn().mockResolvedValue(undefined),
+      onLoadDetail: vi.fn().mockResolvedValue(undefined),
+      onResummarize: vi.fn().mockResolvedValue(undefined),
+      onDelete: vi.fn().mockResolvedValue(undefined),
+      onMerge: vi.fn().mockResolvedValue(undefined),
+      onSegmentDeleted,
+      onRefreshSession,
+    })
+    expect(screen.getByText('Erased record words')).toBeTruthy()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete segment' }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete text and audio' }))
+
+    await waitFor(() => expect(onRefreshSession).toHaveBeenCalledWith('s1'))
+    await waitFor(() =>
+      expect(appState.voiceRecord.get('s1')).toEqual({
+        exchanges: [],
+        error: 'list the voice record: database is locked',
+      }),
+    )
+    expect(onSegmentDeleted).not.toHaveBeenCalled()
+    expect(recordReads).toBe(2)
+    expect(screen.queryByText('Erased record words')).toBeNull()
   })
 
   const refusal =

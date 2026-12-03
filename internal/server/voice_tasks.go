@@ -2,11 +2,8 @@ package server
 
 import (
 	"cmp"
-	"database/sql"
-	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"slices"
 	"time"
 
@@ -32,27 +29,13 @@ type voiceTaskView struct {
 // into it, whose page it now is, oldest first.
 func registerVoiceTasksRoute(mux routeMux, store SessionStore) {
 	mux.HandleFunc("GET /api/sessions/{id}/voice-tasks", func(w http.ResponseWriter, r *http.Request) {
-		sessionID := r.PathValue("id")
-		if !storage.ValidSessionID(sessionID) {
-			writeJSONError(w, http.StatusForbidden, "invalid session id")
-			return
-		}
-		if _, err := store.GetSession(sessionID); err != nil {
-			status := http.StatusInternalServerError
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, sql.ErrNoRows) {
-				status = http.StatusNotFound
-			}
-			writeJSONError(w, status, fmt.Sprintf("get session: %v", err))
-			return
-		}
-		sources, err := store.SourceSessionIDs(sessionID)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("list merged sessions: %v", err))
+		sessions, ok := pageSessionIDs(w, r, store)
+		if !ok {
 			return
 		}
 
 		var tasks []storage.VoiceTask
-		for _, id := range append([]string{sessionID}, sources...) {
+		for _, id := range sessions {
 			of, err := store.VoiceTasks(id)
 			if err != nil {
 				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("list voice tasks: %v", err))

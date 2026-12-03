@@ -303,6 +303,15 @@ func scrubBackupSegment(tx *sql.Tx, columns func(table string) (map[string]bool,
 			return fmt.Errorf("clear backup questions: %w", err)
 		}
 	}
+	// So do the room's and the voice's words in the backup's voice record
+	// (eraseQuestionsHeardIn's heard and said rows) of the affected sessions.
+	if record, err := columns("voice_record"); err != nil {
+		return err
+	} else if record["session_id"] && record["kind"] {
+		if _, err := tx.Exec(`DELETE FROM voice_record WHERE kind IN ('heard', 'said') AND session_id IN (`+placeholders+`)`, args...); err != nil {
+			return fmt.Errorf("clear backup voice record words: %w", err)
+		}
+	}
 	if events, err := columns("mcp_events"); err != nil {
 		return err
 	} else if events["payload"] {

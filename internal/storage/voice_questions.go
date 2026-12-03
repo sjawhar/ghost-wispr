@@ -186,14 +186,18 @@ func ReadVoiceQuestions(db *sql.DB, since time.Time) ([]VoiceQuestion, error) {
 // segment's edge goes with it.
 const questionHeardSlack = time.Second
 
-// eraseQuestionsHeardIn deletes, in tx, the question log's rows of sessions
-// whose heard span overlaps from to to, widened by questionHeardSlack: the
-// questions whose words a segment deletion took off the unit. A zero from has
-// no lower bound: every question heard up to to goes. It records the span,
-// with no words, for each session (voice_question_erasures; "" for no lower
-// bound), so a question whose write lands after the deletion is refused
-// (RecordVoiceQuestion): the log writes apart from the answer, and can come
-// late.
+// eraseQuestionsHeardIn deletes, in tx, the question log's rows, and the
+// voice record's heard and said rows (voice_record), of sessions whose heard
+// span overlaps from to to, widened by questionHeardSlack: the questions and
+// the room's and the voice's words that a segment deletion took off the
+// unit. A zero from has no lower bound: every row heard up to to goes. It
+// records the span, with no words, for each session
+// (voice_question_erasures; "" for no lower bound), so a question or a heard
+// or said row whose write lands after the deletion is refused
+// (RecordVoiceQuestion, AddVoiceItem): both write apart from the answer, and
+// can come late. The record's other rows stay: a write's or a message's text
+// is what was sent, or was to be sent, outside the unit, a call holds no
+// words, and a reply is an agent's text.
 func eraseQuestionsHeardIn(tx *sql.Tx, sessions []string, from, to time.Time) error {
 	lower, upper := "", questionTime(to.Add(questionHeardSlack))
 	if !from.IsZero() {
@@ -208,6 +212,9 @@ func eraseQuestionsHeardIn(tx *sql.Tx, sessions []string, from, to time.Time) er
 	args = append(args, upper, lower)
 	if _, err := tx.Exec(`DELETE FROM voice_questions WHERE session_id IN (`+placeholders+`) AND heard_from <= ? AND heard_to >= ?`, args...); err != nil {
 		return fmt.Errorf("erase the questions heard in the deleted segment: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM voice_record WHERE session_id IN (`+placeholders+`) AND kind IN ('heard', 'said') AND heard_from <= ? AND heard_to >= ?`, args...); err != nil {
+		return fmt.Errorf("erase the voice record's words heard in the deleted segment: %w", err)
 	}
 	return nil
 }

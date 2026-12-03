@@ -6,6 +6,7 @@ import {
   applySummaryUpdate,
   beginSessionDetailRequest,
   loadJoinedAgents,
+  loadVoiceRecord,
   loadVoiceTasks,
   removeSession,
   resetState,
@@ -23,6 +24,7 @@ import {
   type SessionDetailResponse,
   type SessionSummary,
   type JoinedAgent,
+  type VoiceExchange,
   type VoiceTask,
 } from '../types'
 
@@ -573,6 +575,190 @@ describe('voice tasks', () => {
 
     expect(fetchMock).not.toHaveBeenCalled()
     expect(appState.voiceTasks.has('s1')).toBe(false)
+  })
+})
+
+describe('voice record', () => {
+  const exchange = (text: string): VoiceExchange => ({
+    session_id: 's1',
+    exchange: 1,
+    at: '2026-12-02T09:00:05Z',
+    heard: [{ id: 1, at: '2026-12-02T09:00:05Z', text, held: false }],
+    said: [],
+    calls: [],
+    writes: [],
+    messages: [],
+    replies: [],
+  })
+  const before = exchange('Wispr, what is happening?')
+  const after = exchange('Wispr, what is happening with INFRA-1027?')
+  const url = '/api/sessions/s1/voice-record'
+
+  // The unit's answer to each request in turn: a list of exchanges, or a
+  // Response; a request whose answer is a promise waits for it.
+  function stubFetch(...answers: (VoiceExchange[] | Response | Promise<Response>)[]) {
+    const fetchMock = vi.fn<(input: RequestInfo | URL) => Promise<Response>>(() => {
+      const answer = answers.shift()
+      if (answer === undefined) {
+        return Promise.reject(new Error('unexpected request'))
+      }
+      return Array.isArray(answer)
+        ? Promise.resolve(Response.json(answer))
+        : Promise.resolve(answer)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  const voiceEvent = (type: string, sessionId: string) =>
+    applyEvent({
+      type,
+      version: 1,
+      timestamp: '2026-12-02T09:01:00Z',
+      session_id: sessionId,
+    } as never)
+
+  it("reads a session's voice record", async () => {
+    const fetchMock = stubFetch([before])
+
+    await loadVoiceRecord('s1')
+
+    expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([url])
+    expect(appState.voiceRecord.get('s1')).toEqual({ exchanges: [before], error: '' })
+  })
+
+  // An exchange that started, a speech that ended, an answer that landed or
+  // a changed question adds to the record: a read session's page reads it
+  // again for its own session, and a wake alone, which writes nothing, does
+  // not.
+  it.each(['voice_exchange_started', 'voice_spoken', 'voice_answer_ready', 'voice_tasks_changed'])(
+    "reads a read session's record again on %s for it, and on nothing else",
+    async (type) => {
+      const fetchMock = stubFetch([before], [after])
+      await loadVoiceRecord('s1')
+
+      voiceEvent(type, 'other')
+      voiceEvent('voice_wake', 's1')
+      voiceEvent(type, 's1')
+
+      await vi.waitFor(() => expect(appState.voiceRecord.get('s1')?.exchanges).toEqual([after]))
+      expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([url, url])
+    },
+  )
+
+  // A deleted session's record leaves the tab, also one a read in flight at
+  // the delete brings back afterwards.
+  it("drops a deleted session's record, and a read in flight at the delete", async () => {
+    // The app's TypeScript library, ES2022, has no Promise.withResolvers.
+    let release: (exchanges: VoiceExchange[]) => void = () => {}
+    const inFlight = new Promise<Response>((resolve) => {
+      release = (exchanges) => resolve(Response.json(exchanges))
+    })
+    const fetchMock = stubFetch([before], inFlight)
+    await loadVoiceRecord('s1')
+    const read = loadVoiceRecord('s1')
+
+    applyEvent({
+      type: 'session_deleted',
+      version: 1,
+      timestamp: '2026-12-02T09:02:00Z',
+      session_id: 's1',
+      source_session_ids: [],
+    } as never)
+    expect(appState.voiceRecord.has('s1')).toBe(false)
+
+    release([after])
+    await read
+    voiceEvent('voice_spoken', 's1')
+    await loadVoiceRecord('s1')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(appState.voiceRecord.has('s1')).toBe(false)
+  })
+
+  // A failed read says why and keeps what an earlier read showed, so a
+  // failure never reads as a session with no exchange.
+  it('records why a read failed, and keeps the exchanges read before', async () => {
+    stubFetch(
+      [before],
+      Response.json({ error: 'list the voice record: database is locked' }, { status: 500 }),
+    )
+    await loadVoiceRecord('s1')
+
+    await loadVoiceRecord('s1')
+
+    expect(appState.voiceRecord.get('s1')).toEqual({
+      exchanges: [before],
+      error: 'list the voice record: database is locked',
+    })
+  })
+
+  // An exchange while the page was not connected never reached it.
+  it.each(connections)(
+    "reads a read session's record again when %s after a disconnect",
+    async (_, connect) => {
+      const fetchMock = stubFetch([before], [after])
+      await loadVoiceRecord('s1')
+      setConnected(false)
+
+      connect()
+
+      await vi.waitFor(() => expect(appState.voiceRecord.get('s1')?.exchanges).toEqual([after]))
+      expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([url, url])
+    },
+  )
+
+  // A segment deletion erases the words heard in it from the unit's record:
+  // the tab drops the record it shows at once, a read started before the
+  // deletion that answers after it shows nothing of it, and a re-read that
+  // fails afterwards says why without bringing back the words read before.
+  // The control is the same failing re-read with no deletion, which keeps
+  // them.
+  it.each([
+    ['a segment of the session is deleted', true, [] as VoiceExchange[]],
+    ['control: no segment is deleted', false, [before]],
+  ])(
+    'a failed re-read after %s shows only what the unit still holds',
+    async (_, deleted, shown) => {
+      // The app's TypeScript library, ES2022, has no Promise.withResolvers.
+      let release: (exchanges: VoiceExchange[]) => void = () => {}
+      const inFlight = new Promise<Response>((resolve) => {
+        release = (exchanges) => resolve(Response.json(exchanges))
+      })
+      const failed = Response.json(
+        { error: 'list the voice record: database is locked' },
+        { status: 500 },
+      )
+      stubFetch([before], inFlight, failed)
+      await loadVoiceRecord('s1')
+      const older = loadVoiceRecord('s1')
+
+      if (deleted) {
+        applySegmentDeletion('s1', 42)
+        expect(appState.voiceRecord.has('s1')).toBe(false)
+      }
+      release([before])
+      await older
+      if (deleted) {
+        expect(appState.voiceRecord.has('s1')).toBe(false)
+      }
+      await loadVoiceRecord('s1')
+
+      expect(appState.voiceRecord.get('s1')).toEqual({
+        exchanges: shown,
+        error: 'list the voice record: database is locked',
+      })
+    },
+  )
+
+  // A deletion in a session whose record the tab never read starts no read.
+  it('reads nothing for a deletion in a session whose record was never read', () => {
+    const fetchMock = stubFetch()
+
+    applySegmentDeletion('s1', 42)
+    voiceEvent('voice_spoken', 's1')
+
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(appState.voiceRecord.has('s1')).toBe(false)
   })
 })
 

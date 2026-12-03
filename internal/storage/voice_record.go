@@ -1,6 +1,12 @@
 package storage
 
-import "time"
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+)
 
 // VoiceItem is one row of the meeting voice record.
 type VoiceItem struct {
@@ -20,4 +26,176 @@ type VoiceItem struct {
 	EventID   string
 	ReplyTo   *int64
 	Held      bool
+}
+
+// voiceItemKinds are the kinds of row the record keeps: what the room said
+// (heard), what the voice said (said), a function call (call), a write and a
+// message the voice made or tried to make outside the unit, and an agent's
+// reply.
+var voiceItemKinds = []string{"heard", "said", "call", "write", "message", "reply"}
+
+// spokenKind reports whether a row of kind holds words said in the room or
+// by the voice, which a segment deletion erases (eraseQuestionsHeardIn).
+func spokenKind(kind string) bool { return kind == "heard" || kind == "said" }
+
+const voiceItemColumns = `id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held`
+
+// ErrVoiceItemErased is AddVoiceItem's error for a heard or said row whose
+// words were heard in a segment a person deleted before the write came.
+var ErrVoiceItemErased = errors.New("its words were heard in a segment deleted since")
+
+// AddVoiceItem stores item and returns its id. A heard or said row needs its
+// heard span, and is not stored when a segment deletion erased its words
+// before the write came (eraseQuestionsHeardIn): ErrVoiceItemErased. A reply
+// whose event id the session's record already holds (a delivery Envoy made
+// again) is not stored again: AddVoiceItem returns the stored row's id and
+// false.
+func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
+	what := fmt.Sprintf("record a %s row of session %s", item.Kind, item.SessionID)
+	if !slices.Contains(voiceItemKinds, item.Kind) {
+		return 0, false, fmt.Errorf("%s: kind %q is none the record keeps", what, item.Kind)
+	}
+	spoken := spokenKind(item.Kind)
+	if spoken && (item.HeardFrom == nil || item.HeardTo == nil) {
+		return 0, false, fmt.Errorf("%s: it has no heard span, so no segment deletion could find it", what)
+	}
+	from, to := optionalTime(item.HeardFrom), optionalTime(item.HeardTo)
+	// One statement: a deletion commits wholly before it or after it.
+	result, err := s.db.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?)
+		ON CONFLICT DO NOTHING`,
+		item.SessionID, item.Exchange, questionTime(item.At), from, to, item.Kind,
+		optionalText(item.Name), optionalText(item.Act), optionalText(item.Status), optionalText(item.Target), optionalText(item.Link),
+		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held,
+		spoken, item.SessionID, to, from)
+	if err != nil {
+		return 0, false, fmt.Errorf("%s: %w", what, err)
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return 0, false, fmt.Errorf("%s: %w", what, err)
+	} else if n == 1 {
+		id, err := result.LastInsertId()
+		if err != nil {
+			return 0, false, fmt.Errorf("%s: %w", what, err)
+		}
+		return id, true, nil
+	}
+	if spoken {
+		return 0, false, fmt.Errorf("%s: %w", what, ErrVoiceItemErased)
+	}
+	var id int64
+	if err := s.db.QueryRow(`SELECT id FROM voice_record WHERE session_id = ? AND event_id = ? AND kind = 'reply'`, item.SessionID, item.EventID).Scan(&id); err != nil {
+		return 0, false, fmt.Errorf("%s: it was not stored, and no reply of event %q is: %w", what, item.EventID, err)
+	}
+	return id, false, nil
+}
+
+// SetVoiceItem sets row id's status, and its link when link is not empty: a
+// status set with no link keeps the link the row has.
+func (s *SQLiteStore) SetVoiceItem(id int64, status, link string) error {
+	result, err := s.db.Exec(`UPDATE voice_record SET status = ?, link = COALESCE(?, link) WHERE id = ?`, optionalText(status), optionalText(link), id)
+	if err != nil {
+		return fmt.Errorf("set voice record row %d: %w", id, err)
+	}
+	return oneRow(result, fmt.Sprintf("set voice record row %d", id))
+}
+
+// VoiceItems lists session sessionID's rows by exchange, then as they came.
+func (s *SQLiteStore) VoiceItems(sessionID string) ([]VoiceItem, error) {
+	rows, err := s.db.Query(`SELECT `+voiceItemColumns+` FROM voice_record WHERE session_id = ? ORDER BY exchange, at, id`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("list the voice record of session %s: %w", sessionID, err)
+	}
+	defer func() { _ = rows.Close() }()
+	items := []VoiceItem{}
+	for rows.Next() {
+		item, err := scanVoiceItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list the voice record of session %s: %w", sessionID, err)
+	}
+	return items, nil
+}
+
+// ClearHeld ends every held result of session sessionID: its recorder
+// session ended, and no result of it is held any more.
+func (s *SQLiteStore) ClearHeld(sessionID string) error {
+	if _, err := s.db.Exec(`UPDATE voice_record SET held = 0 WHERE session_id = ? AND held != 0`, sessionID); err != nil {
+		return fmt.Errorf("clear the held results of session %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+// VoiceItemByEvent finds the message row, of any session, that Envoy event
+// eventID carried; false when none does.
+func (s *SQLiteStore) VoiceItemByEvent(eventID string) (VoiceItem, bool, error) {
+	if eventID == "" {
+		return VoiceItem{}, false, nil
+	}
+	item, err := scanVoiceItem(s.db.QueryRow(`SELECT `+voiceItemColumns+` FROM voice_record WHERE kind = 'message' AND event_id = ? ORDER BY id LIMIT 1`, eventID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return VoiceItem{}, false, nil
+	}
+	if err != nil {
+		return VoiceItem{}, false, err
+	}
+	return item, true, nil
+}
+
+func scanVoiceItem(row interface{ Scan(...any) error }) (VoiceItem, error) {
+	var item VoiceItem
+	var at string
+	var heardFrom, heardTo, name, act, status, target, link, text, eventID sql.NullString
+	var replyTo sql.NullInt64
+	if err := row.Scan(&item.ID, &item.SessionID, &item.Exchange, &at, &heardFrom, &heardTo, &item.Kind, &name, &act, &status, &target, &link, &text, &eventID, &replyTo, &item.Held); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return VoiceItem{}, err
+		}
+		return VoiceItem{}, fmt.Errorf("read a voice record row: %w", err)
+	}
+	var err error
+	if item.At, err = time.Parse(time.RFC3339Nano, at); err != nil {
+		return VoiceItem{}, fmt.Errorf("read voice record row %d at: %w", item.ID, err)
+	}
+	for _, span := range []struct {
+		text sql.NullString
+		to   **time.Time
+	}{{heardFrom, &item.HeardFrom}, {heardTo, &item.HeardTo}} {
+		if !span.text.Valid {
+			continue
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, span.text.String)
+		if err != nil {
+			return VoiceItem{}, fmt.Errorf("read voice record row %d heard span: %w", item.ID, err)
+		}
+		*span.to = &parsed
+	}
+	item.Name, item.Act, item.Status, item.Target = name.String, act.String, status.String, target.String
+	item.Link, item.Text, item.EventID = link.String, text.String, eventID.String
+	if replyTo.Valid {
+		item.ReplyTo = &replyTo.Int64
+	}
+	return item, nil
+}
+
+// optionalTime is t's text form (questionTime), or NULL for none.
+func optionalTime(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return questionTime(*t)
+}
+
+// optionalText is text, or NULL when it is empty: a reply with no event id
+// then never matches another's.
+func optionalText(text string) any {
+	if text == "" {
+		return nil
+	}
+	return text
 }
