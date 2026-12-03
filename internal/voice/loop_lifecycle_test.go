@@ -373,7 +373,11 @@ func TestASaidRowCarriesItsExchangesHeardSpan(t *testing.T) {
 		if played, _ := c.spoken(); !slices.Equal(played, []string{"It is in review."}) {
 			t.Errorf("played %q, want the voice's speech to play", played)
 		}
-		never(t, "a said row was written with no heard span", 100*time.Millisecond, func() bool { return len(r.rec.rows("said")) > 0 })
+		r.quiet()
+		drainRecord(t, r)
+		if rows := r.rec.rows("said"); len(rows) != 0 {
+			t.Fatalf("a said row was written with no heard span: %+v", rows)
+		}
 	})
 }
 
