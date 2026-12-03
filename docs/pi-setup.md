@@ -1799,10 +1799,12 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    and a chime, or the start sound, after a stop may be heard at most 20 ms longer. Each stop is a
    `POST /api/pause` during the answer, which cancels the speaker's output; 1.5 s later the step
    resumes capture, and the resume plays the start sound, which the step tells apart by its
-   calibration and does not count as audio of the cancelled answer. A start sound that cannot be
-   identified makes the result `UNKNOWN` unless other audio proves a leak. The steps that read the
-   service's log lines (the voice timing lines, the speaker's stream and underrun lines, the
-   Concierge's cancel line) read the system journal with
+   calibration and does not count as audio of the cancelled answer. Before the next question, the
+   step waits through the start sound's 500 ms start window, its calibration command's duration,
+   and another second of quiet. This keeps the next question's chime separate from the start sound.
+   A start sound that cannot be identified makes the result `UNKNOWN` unless other audio proves a leak.
+   The steps that read the service's log lines (the voice timing lines, the speaker's stream and
+   underrun lines, the Concierge's cancel line) read the system journal with
    `sudo -n journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service _PID=<MainPID> --boot=0`, the
    running process's lines in the current boot: the Pi keeps no user journal, and a process ID can
    recur after a reboot. The underrun check reports UNKNOWN if its journal read fails. The windows

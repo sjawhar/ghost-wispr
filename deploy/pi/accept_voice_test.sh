@@ -2693,44 +2693,6 @@ expect_kept() {
 
 # ---- the runs ----
 
-# A bounded review run uses the full run's fake, driver and assertion helpers.
-if [[ ${GW_TEST_FOCUS:-} == s16-review ]]; then
-  launch go-ahead go-ahead '' -- --question @question.wav --go-ahead @go-ahead.wav --keep --event-timeout 10
-  launch pass pass '' -- --question @question.wav --event-timeout 10
-  launch keep pass '' -- --question @question.wav --keep --event-timeout 10
-  review_cancel_args="--step playback-cancel --stops 2 --playback-seconds 3 --question @question.wav --rig-mic $rig --event-timeout 60"
-  # shellcheck disable=SC2086
-  launch cancel-duplicate-audible long,asound,stop-rounds-2,duplicate-audible yes -- $review_cancel_args
-  # shellcheck disable=SC2086
-  launch cancel-duplicate-leak long,asound,stop-rounds-2,duplicate-audible,leak-in-queue yes -- $review_cancel_args
-  # shellcheck disable=SC2086
-  launch cancel-conflicting-audible long,asound,stop-rounds-2,conflicting-audible yes -- $review_cancel_args
-  wait
-  expect_rc go-ahead 2
-  expect_line go-ahead 'UNKNOWN: exchange: --go-ahead needs slice 3 held results; not supported on GPT-Live in this build'
-  expect_untouched go-ahead
-  expect_no_leftovers go-ahead
-  expect_rc pass 0
-  expect_line pass 'PASS: speech '
-  expect_restored pass
-  expect_kept keep
-  expect_load_case cancel-duplicate-audible
-  expect_no_line cancel-duplicate-audible 'more than one audible time'
-  expect_restored cancel-duplicate-audible
-  expect_rc cancel-duplicate-leak 1
-  expect_line cancel-duplicate-leak 'audio of the cancelled answer'
-  expect_no_line cancel-duplicate-leak "so a sound after its chime is timed against the answer's first_audio"
-  expect_restored cancel-duplicate-leak
-  expect_rc cancel-conflicting-audible 0 2
-  expect_line cancel-conflicting-audible 'the timing log gives more than one audible time'
-  expect_no_line cancel-conflicting-audible 'the next answer is timed against its chime'
-  expect_restored cancel-conflicting-audible
-  ((chime_cases > 0)) || check_failed 'the duplicate-line control never used the chime path'
-  ((failures == 0)) || exit 1
-  printf 'voice acceptance review test passed: exchange, held-result refusal, duplicate audible lines and queued leak control\n'
-  exit 0
-fi
-
 # The exchange step (the default), on GPT-Live and the exchange loop: a full pass and its failures.
 # Held results need slice 3; --go-ahead must refuse before any change, even with --keep.
 launch pass pass '' -- --question @question.wav --event-timeout 10
@@ -3006,6 +2968,12 @@ launch cancel long,asound,stop-rounds-2 yes -- $cancel_args
 # Exact duplicate output timing lines must still use the stronger chime-relative measurement.
 # shellcheck disable=SC2086
 launch cancel-duplicate-audible long,asound,stop-rounds-2,duplicate-audible yes -- $cancel_args
+# A queued leak must still be detected with identical timing lines, but conflicting times must
+# fall back to first_audio rather than selecting one of them for a chime-relative measurement.
+# shellcheck disable=SC2086
+launch cancel-duplicate-leak long,asound,stop-rounds-2,duplicate-audible,leak-in-queue yes -- $cancel_args
+# shellcheck disable=SC2086
+launch cancel-conflicting-audible long,asound,stop-rounds-2,conflicting-audible yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-late-stop long,asound,stop-rounds-2,late-clip yes -- $cancel_args
 # A good cancel recorded by an arecord that holds its first 200 ms before writing it (arecord-hold-200),
@@ -4266,6 +4234,20 @@ expect_restored cancel-leak-in-queue
 expect_load_case cancel-duplicate-audible
 expect_no_line cancel-duplicate-audible 'more than one audible time'
 expect_restored cancel-duplicate-audible
+if chime_case cancel-duplicate-leak; then
+  expect_rc cancel-duplicate-leak 1
+  expect_line cancel-duplicate-leak "before the next question's answer can be heard there (timed against its chime in the same recording)"
+  expect_no_line cancel-duplicate-leak "so a sound after its chime is timed against the answer's first_audio"
+  expect_no_line cancel-duplicate-leak "PASS: playback-cancel: no stop's speech was heard"
+  chime_counted cancel-duplicate-leak
+fi
+expect_restored cancel-duplicate-leak
+expect_rc cancel-conflicting-audible 0 2
+if chime_case cancel-conflicting-audible; then
+  expect_line cancel-conflicting-audible 'the timing log gives more than one audible time'
+fi
+expect_no_line cancel-conflicting-audible 'the next answer is timed against its chime'
+expect_restored cancel-conflicting-audible
 if chime_case cancel-leak-in-queue-latency; then
   expect_rc cancel-leak-in-queue-latency 1
   expect_line cancel-leak-in-queue-latency "before the next question's answer can be heard there (timed against its chime in the same recording)"

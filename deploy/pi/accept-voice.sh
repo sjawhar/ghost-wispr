@@ -3099,6 +3099,9 @@ step_playback_cancel() {
     resume_ats+=("$resume_sent")
     resume_reads+=($((resume_sent + capturing_ms)))
     note "playback-cancel stop $i: POST /api/pause stopped the answer; capture resumed $((resume_sent - timing_at)) ms after the stop, and Deepgram connected $connected_ms ms after the resume"
+    # Keep the next question's chime out of the resume's start sound. Allow its latest start,
+    # the calibration command's full playback, and the same quiet interval used after calibration.
+    sleep "$(awk -v ms=$((start_sound_max_ms + start_calib_to - start_calib_from + idle_seconds * 1000)) 'BEGIN { printf "%.3f", ms / 1000 }')"
   done
   # The underrun check needs its playback: answers to their end until there is enough.
   deadline=$(($(now_ms) + 3 * playback_seconds * 1000 + event_timeout * 1000))
