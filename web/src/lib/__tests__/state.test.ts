@@ -706,6 +706,60 @@ describe('voice record', () => {
       expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([url, url])
     },
   )
+
+  // A segment deletion erases the words heard in it from the unit's record:
+  // the tab drops the record it shows at once, a read started before the
+  // deletion that answers after it shows nothing of it, and a re-read that
+  // fails afterwards says why without bringing back the words read before.
+  // The control is the same failing re-read with no deletion, which keeps
+  // them.
+  it.each([
+    ['a segment of the session is deleted', true, [] as VoiceExchange[]],
+    ['control: no segment is deleted', false, [before]],
+  ])(
+    'a failed re-read after %s shows only what the unit still holds',
+    async (_, deleted, shown) => {
+      // The app's TypeScript library, ES2022, has no Promise.withResolvers.
+      let release: (exchanges: VoiceExchange[]) => void = () => {}
+      const inFlight = new Promise<Response>((resolve) => {
+        release = (exchanges) => resolve(Response.json(exchanges))
+      })
+      const failed = Response.json(
+        { error: 'list the voice record: database is locked' },
+        { status: 500 },
+      )
+      stubFetch([before], inFlight, failed)
+      await loadVoiceRecord('s1')
+      const older = loadVoiceRecord('s1')
+
+      if (deleted) {
+        applySegmentDeletion('s1', 42)
+        expect(appState.voiceRecord.has('s1')).toBe(false)
+      }
+      release([before])
+      await older
+      if (deleted) {
+        expect(appState.voiceRecord.has('s1')).toBe(false)
+      }
+      await loadVoiceRecord('s1')
+
+      expect(appState.voiceRecord.get('s1')).toEqual({
+        exchanges: shown,
+        error: 'list the voice record: database is locked',
+      })
+    },
+  )
+
+  // A deletion in a session whose record the tab never read starts no read.
+  it('reads nothing for a deletion in a session whose record was never read', () => {
+    const fetchMock = stubFetch()
+
+    applySegmentDeletion('s1', 42)
+    voiceEvent('voice_spoken', 's1')
+
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(appState.voiceRecord.has('s1')).toBe(false)
+  })
 })
 
 describe('joined agents', () => {

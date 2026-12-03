@@ -325,6 +325,19 @@ export function applySegmentDeletion(sessionID: string, segmentID: number): void
 
   clearLiveSegmentsOf(sessionID)
 
+  // The deletion erased the room's and the voice's words heard in the segment
+  // from the unit's record. The record this tab shows goes now, not at the
+  // next read, which can fail and would then keep it; and a read started
+  // before the deletion is no longer the latest, so its answer is not shown.
+  if (voiceRecordReads.has(sessionID)) {
+    voiceRecordReads.set(sessionID, (voiceRecordReads.get(sessionID) ?? 0) + 1)
+  }
+  if (appState.voiceRecord.has(sessionID)) {
+    const nextVoiceRecord = new Map(appState.voiceRecord)
+    nextVoiceRecord.delete(sessionID)
+    appState.voiceRecord = nextVoiceRecord
+  }
+
   const nextByDate = new Map(appState.sessionsByDate)
   for (const [date, sessions] of nextByDate) {
     if (sessions.some((session) => session.id === sessionID)) {
