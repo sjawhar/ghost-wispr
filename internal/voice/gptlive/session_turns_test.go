@@ -230,3 +230,87 @@ func TestPendingTranscriptStaysBeforeNewerRoomText(t *testing.T) {
 		})
 	}
 }
+
+func TestCreationEventsDoNotBoundAnEndedSpeech(t *testing.T) {
+	for _, creation := range []string{"delegation", "response"} {
+		t.Run(creation, func(t *testing.T) {
+			conversation, conn, _, _ := open(t)
+			defer closeConversation(t, conversation)
+			if creation == "response" {
+				conn.DelegationCreated("work", "response")
+			}
+			conn.OutputTranscript("The answer ")
+			conn.OutputAudio([]int16{1000, 1000})
+			started := waitEvent(t, conversation, voice.SpeechStarted)
+			waitEvent(t, conversation, voice.Said)
+			waitEvent(t, conversation, voice.SpeechEnded)
+			if creation == "delegation" {
+				conn.DelegationCreated("work", "response")
+			} else {
+				conn.ResponseCreated("work", "response")
+			}
+			conn.OutputTranscript("finishes late.")
+			said := waitEvent(t, conversation, voice.Said)
+			if said.Speech != started.Speech || said.Text != "finishes late." {
+				t.Fatalf("creation event changed the late suffix owner: %+v, want %d", said, started.Speech)
+			}
+			assertSavedTexts(t, conversation, []string{"assistant:The answer finishes late."})
+		})
+	}
+}
+
+func TestTerminalDuringAcknowledgementCannotReopenItsTranscriptAtSpeechEnd(t *testing.T) {
+	conversation, conn, _, _ := open(t, function("dispatch_read"))
+	defer closeConversation(t, conversation)
+	conn.DelegationCreated("work", "response")
+	conn.OutputTranscript("Let me look.")
+	ackAudio := make([]int16, 48000)
+	ackAudio[0] = 1000
+	conn.OutputAudio(ackAudio)
+	ack := waitEvent(t, conversation, voice.SpeechStarted)
+	waitEvent(t, conversation, voice.Said)
+	conn.ResponseCompleted("work")
+	conn.DelegationCreated("barrier", "barrier-response")
+	conn.FunctionCall("barrier", "terminal-barrier", "dispatch_read", []byte(`{"ref":"dispatch://ABC-1"}`))
+	deadline := time.After(testWait)
+terminalHandled:
+	for {
+		select {
+		case event := <-conversation.Events():
+			if event.Kind == voice.SpeechEnded && event.Speech == ack.Speech {
+				t.Fatal("control: acknowledgement ended before the terminal event was handled")
+			}
+			if event.Kind == voice.Call && event.Call.ID == "terminal-barrier" {
+				break terminalHandled
+			}
+		case <-deadline:
+			t.Fatal("terminal barrier was not delivered")
+		}
+	}
+	waitEvent(t, conversation, voice.SpeechEnded)
+	conn.OutputTranscript("The answer is ready.")
+	conn.FunctionCall("barrier", "answer-barrier", "dispatch_read", []byte(`{"ref":"dispatch://ABC-1"}`))
+	deadline = time.After(testWait)
+answerQueued:
+	for {
+		select {
+		case event := <-conversation.Events():
+			if event.Kind == voice.Said {
+				t.Fatalf("ended acknowledgement adopted the new answer prefix: %+v", event)
+			}
+			if event.Kind == voice.Call && event.Call.ID == "answer-barrier" {
+				break answerQueued
+			}
+		case <-deadline:
+			t.Fatal("answer barrier was not delivered")
+		}
+	}
+	conn.OutputAudio([]int16{2000, 2000})
+	answer := waitEvent(t, conversation, voice.SpeechStarted)
+	said := waitEvent(t, conversation, voice.Said)
+	if answer.Speech == ack.Speech || said.Speech != answer.Speech || said.Text != "The answer is ready." {
+		t.Fatalf("answer start/Said = %+v / %+v, acknowledgement owner = %d", answer, said, ack.Speech)
+	}
+	waitEvent(t, conversation, voice.SpeechEnded)
+	assertSavedTexts(t, conversation, []string{"assistant:Let me look.", "assistant:The answer is ready."})
+}

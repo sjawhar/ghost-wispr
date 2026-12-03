@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -259,5 +260,89 @@ func TestClosedStateIgnoresAlreadyDispatchedServerEvents(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+type lifecycleDiscardStream struct{}
+
+func (lifecycleDiscardStream) Write([]int16) error { return nil }
+func (lifecycleDiscardStream) Close() error        { return nil }
+func (lifecycleDiscardStream) Drop() (int, error)  { return 0, nil }
+
+func TestCloseReportsActiveTextWhosePlaybackNeverStarted(t *testing.T) {
+	gate, entered := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	enter := sync.OnceFunc(func() { close(entered) })
+	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		enter()
+		<-gate
+		return lifecycleDiscardStream{}, 24000, nil
+	}})
+	t.Cleanup(func() {
+		release()
+		_ = output.Close()
+	})
+	s, conn := openLifecycleSession(t, output, nil)
+	conn.OutputTranscript("The queued ")
+	conn.OutputAudio([]int16{1000, 1000})
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("output open did not reach its gate")
+	}
+	conn.OutputTranscript("answer.")
+	conn.DelegationCreated("barrier", "response")
+	conn.FunctionCall("barrier", "barrier-call", "read", []byte(`{}`))
+	lifecycleEvent(t, s, voice.Call)
+	s.mu.Lock()
+	active := s.current
+	if active == nil {
+		s.mu.Unlock()
+		t.Fatal("audio was not queued into a speech")
+	}
+	active.mu.Lock()
+	id, started, queued := active.id, active.started, len(active.texts)
+	active.mu.Unlock()
+	s.mu.Unlock()
+	if started || queued != 2 {
+		t.Fatalf("control: speech started=%t, queued text fragments=%d", started, queued)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	var said []voice.TalkEvent
+	closed := false
+	deadline := time.After(3 * time.Second)
+drained:
+	for {
+		select {
+		case event, ok := <-s.Events():
+			if !ok {
+				break drained
+			}
+			switch event.Kind {
+			case voice.Said:
+				if closed {
+					t.Error("Said arrived after Closed")
+				}
+				said = append(said, event)
+			case voice.Closed:
+				closed = true
+			case voice.SpeechStarted:
+				t.Error("unstarted queued speech emitted SpeechStarted during Close")
+			case voice.Err:
+				t.Errorf("Close emitted an error: %v", event.Err)
+			}
+		case <-deadline:
+			t.Fatal("events did not close after output gate release")
+		}
+	}
+	if !closed || len(said) != 2 || said[0].Text != "The queued " || said[1].Text != "answer." || said[0].Speech != id || said[1].Speech != id {
+		t.Fatalf("Closed=%t, queued speech %d Said=%+v; want both fragments under the active owner before Closed", closed, id, said)
+	}
+	saved := s.Saved()
+	if len(saved) != 1 || saved[0].Role != "assistant" || saved[0].Text != "The queued answer." {
+		t.Fatalf("Saved = %+v, want the complete queued answer once", saved)
 	}
 }

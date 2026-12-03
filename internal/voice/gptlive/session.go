@@ -200,8 +200,9 @@ type session struct {
 }
 
 type speech struct {
-	id       uint64
-	playback *audio.Playback
+	id                uint64
+	playback          *audio.Playback
+	transcriptBounded bool // guarded by session.mu
 
 	mu         sync.Mutex
 	frames     [][]byte
@@ -337,7 +338,6 @@ func (s *session) delegationCreated(event *serverEvent) {
 		s.mu.Unlock()
 		return
 	}
-	s.lastSpeech = nil
 	if _, found := s.delegations[event.Delegation.ID]; !found {
 		s.delegations[event.Delegation.ID] = &delegationState{handedAt: time.Now()}
 	}
@@ -389,7 +389,6 @@ func (s *session) responseCreated(delegationID, responseID string) {
 		s.mu.Unlock()
 		return
 	}
-	s.lastSpeech = nil
 	delegation := s.delegations[delegationID]
 	if delegation == nil {
 		s.mu.Unlock()
@@ -460,7 +459,6 @@ func (s *session) responseTerminal(delegationID string, failed bool, code string
 		s.mu.Unlock()
 		return
 	}
-	s.lastSpeech = nil
 	delegation := s.delegations[delegationID]
 	if delegation == nil || delegation.responseID == "" {
 		s.mu.Unlock()
@@ -472,6 +470,10 @@ func (s *session) responseTerminal(delegationID string, failed bool, code string
 		s.mu.Unlock()
 		s.backendError("unknown_response")
 		return
+	}
+	s.lastSpeech = nil
+	if s.current != nil {
+		s.current.transcriptBounded = true
 	}
 	response.terminal = true
 	response.failed = failed
@@ -867,7 +869,9 @@ func (s *session) onSpeech(event audio.SpeechEvent) {
 		s.saveSpeechLocked(active)
 		active.stop()
 		s.current = nil
-		s.lastSpeech = active
+		if !active.transcriptBounded {
+			s.lastSpeech = active
+		}
 		s.endSpeechLocked(id, event.Cancelled)
 	}
 	s.mu.Unlock()
@@ -994,6 +998,7 @@ func (s *session) HoldAudio(hold bool) {
 	if hold {
 		s.lastSpeech = nil
 		if active != nil {
+			active.transcriptBounded = true
 			id = active.id
 			s.heldSpeech = id
 			s.heldAudioAt = time.Now()
@@ -1201,8 +1206,15 @@ func (s *session) finishLocked(err error) {
 	active := s.current
 	s.current = nil
 	if active != nil {
+		active.mu.Lock()
+		texts, at := active.texts, active.savedAt
+		active.texts = nil
+		active.mu.Unlock()
 		s.saveSpeechLocked(active)
 		active.stop()
+		for _, text := range texts {
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, At: at})
+		}
 	}
 	s.flushHeldLocked()
 	s.flushPendingLocked()
