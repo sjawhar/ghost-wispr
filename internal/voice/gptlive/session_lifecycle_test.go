@@ -41,6 +41,7 @@ func openLifecycleSession(t *testing.T, output *audio.Output, dial func(context.
 			t.Fatal("Open returned nil")
 		}
 		s := conversation.(*session)
+		s.HoldAudio(false)
 		t.Cleanup(func() { _ = s.Close() })
 		return s, conn
 	case <-time.After(time.Second):

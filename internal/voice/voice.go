@@ -10,6 +10,8 @@ import (
 )
 
 // Voice opens a realtime conversation for the meeting.
+// A new conversation holds playback until its owner installs it and calls
+// HoldAudio with the current exchange's state.
 type Voice interface {
 	Engine() string
 	KeepsSession() bool

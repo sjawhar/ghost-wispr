@@ -174,6 +174,7 @@ type session struct {
 	mu             sync.Mutex
 	closed         bool
 	holdAudio      bool
+	playbackReady  bool // first HoldAudio installs the loop's playback state
 	resampler      resampler
 	current        *speech
 	lastSpeech     *speech
@@ -233,6 +234,7 @@ type responseState struct {
 	continued    bool
 	calls        map[string]bool
 	speechID     uint64
+	carrierID    uint64 // audio observed while streaming; reconciled on completion
 	speechDone   bool
 }
 
@@ -489,7 +491,7 @@ func (s *session) responseTerminal(delegationID string, failed bool, code string
 		}
 	}
 	if !failed && len(response.calls) == 0 && response.speechID == 0 && s.current != nil {
-		if owner := s.speechOwnerLocked(s.current.id); owner == nil || owner == response || owner.delegationID == delegationID {
+		if owner := s.speechOwnerLocked(s.current.id); owner == nil || owner == response || owner.delegationID == delegationID || response.carrierID == s.current.id {
 			response.speechID = s.current.id
 		}
 	}
@@ -563,6 +565,7 @@ func (s *session) observeSpeechLocked(id uint64, dropped bool) {
 		if delegation.waiting || response == nil || len(response.calls) != 0 || response.speechID != 0 && response.speechID != id {
 			continue
 		}
+		response.carrierID = id
 		if !response.terminal && !onlyDelegation {
 			continue
 		}
@@ -585,6 +588,9 @@ func (s *session) speechOwnerLocked(id uint64) *responseState {
 
 func (s *session) endSpeechLocked(id uint64, dropped bool) {
 	for delegationID, delegation := range s.delegations {
+		if response := s.responses[delegation.responseID]; response != nil && response.carrierID == id {
+			response.carrierID = 0
+		}
 		if response := s.responses[delegation.responseID]; response != nil && response.speechID == id {
 			if !response.terminal && !dropped {
 				// Acknowledgement speech is not the answer to work that
@@ -788,7 +794,9 @@ func (s *session) outputAudio(delta string) {
 		s.heldTailAt = time.Time{}
 		s.current = active
 		s.lastSpeech = nil
-		go s.play(active)
+		if s.playbackReady {
+			go s.play(active)
+		}
 	}
 	if active.transcriptBounded || len(s.pendingSaid) != 0 {
 		bounded := active.transcriptBounded
@@ -828,16 +836,58 @@ func (s *session) outputAudio(delta string) {
 }
 
 func (s *session) play(active *speech) {
+	watching := false
 	for {
 		frame, ok := active.next(s.ctx)
 		if !ok {
 			return
 		}
-		if err := active.playback.WriteAll(s.ctx, frame, audio.AudioFormat{SampleRate: SampleRate, Channels: 1, Encoding: audio.EncodingPCM16}); err != nil && s.ctx.Err() == nil && !errors.Is(err, audio.ErrCancelled) {
-			s.backendError("audio_output_failed")
+		if err := active.playback.WriteAll(s.ctx, frame, audio.AudioFormat{SampleRate: SampleRate, Channels: 1, Encoding: audio.EncodingPCM16}); err != nil {
+			s.playbackFailed(active, err)
 			return
 		}
+		if !watching {
+			watching = true
+			go func() {
+				// A short write may finish queuing before the device fails to
+				// open. Drain observes that failure even with no later audio.
+				if err := active.playback.Drain(s.ctx); err != nil {
+					s.playbackFailed(active, err)
+				}
+			}()
+		}
 	}
+}
+
+func (s *session) playbackFailed(active *speech, err error) {
+	if s.ctx.Err() != nil || errors.Is(err, audio.ErrCancelled) {
+		return
+	}
+	s.mu.Lock()
+	if s.current != active {
+		s.mu.Unlock()
+		return
+	}
+	s.saveSpeechLocked(active)
+	active.stop()
+	s.current = nil
+	s.lastSpeech = nil
+	s.endSpeechLocked(active.id, true)
+	active.mu.Lock()
+	if active.started {
+		if s.endingSpeeches == nil {
+			s.endingSpeeches = make(map[uint64]bool)
+		}
+		s.endingSpeeches[active.id] = true
+	}
+	texts, at := active.texts, active.savedAt
+	active.texts = nil
+	active.mu.Unlock()
+	s.mu.Unlock()
+	for _, text := range texts {
+		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, At: at})
+	}
+	s.backendError("audio_output_failed")
 }
 
 func (speech *speech) enqueue(frame []byte) {
@@ -1043,6 +1093,8 @@ func (s *session) HoldAudio(hold bool) {
 	var texts, oldTexts []string
 	var oldAt time.Time
 	s.mu.Lock()
+	wasReady := s.playbackReady
+	s.playbackReady = true
 	s.holdAudio = hold
 	active := s.current
 	if hold {
@@ -1100,6 +1152,9 @@ func (s *session) HoldAudio(hold bool) {
 			s.pendingAt = time.Time{}
 		}
 	} else {
+		if !wasReady && active != nil {
+			go s.play(active)
+		}
 		s.flushHeldLocked()
 		s.heldSpeech = 0
 		s.heldAudioAt = time.Time{}

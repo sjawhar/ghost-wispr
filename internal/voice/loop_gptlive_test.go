@@ -120,6 +120,10 @@ func (v liveVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation
 	if err != nil {
 		return nil, err
 	}
+	if v.r.installing != nil {
+		v.r.installing <- c
+		<-v.r.installGate
+	}
 	o := observe(c, v.r.ignoreHold, v.r.muteOnSpeech, v.r.beforeError)
 	v.r.opened <- o
 	return o, nil
@@ -328,6 +332,8 @@ type liveRig struct {
 	ignoreHold   bool
 	muteOnSpeech bool
 	beforeError  func()
+	installing   chan voice.Conversation
+	installGate  chan struct{}
 
 	mu       sync.Mutex
 	session  string

@@ -182,24 +182,24 @@ type talk struct {
 	audioMu   sync.Mutex
 	audioShut bool
 
-	inExchange bool
-	actHolds   int
-	held       bool
-	muted      bool
-	speaking   bool
-	speechID   uint64          // the speech it speaks now
-	audible    map[uint64]bool // its speeches some audio of which played: only their ends open the echo window
-	closing    bool
-	closeAtEnd string        // a delete's refusal: close it once its exchange ends, as it holds deleted words
-	noRows     bool          // it holds deleted words: nothing it says is recorded or saved
-	ended      bool          // its recorder session ended: it joins no saved conversation
-	paused     bool          // a consent event closed it: a later call reads refused (paused)
-	refusal    string        // a later call is refused with this, with no row
-	gone       chan struct{} // closed once it closed and its turns are saved
-	isGone     bool
-	finish     func() // closes its conversation, once (closeTalkLocked)
-	draining   bool   // its close waits for what is queued for its voice
-	discard    bool   // its turns are not saved
+	inExchange   bool
+	actHolds     int
+	held         bool
+	muted        bool
+	speaking     bool
+	speechID     uint64          // the speech it speaks now
+	audible      map[uint64]bool // its speeches some audio of which played: only their ends open the echo window
+	closing      bool
+	closeAtEnd   string        // a delete's refusal: close it once its exchange ends, as it holds deleted words
+	noRows       bool          // it holds deleted words: nothing it says is recorded or saved
+	ended        bool          // its recorder session ended: it joins no saved conversation
+	paused       bool          // a consent event closed it: a later call reads refused (paused)
+	refusal      string        // a later call is refused with this, with no row
+	gone         chan struct{} // closed once it closed and its turns are saved
+	isGone       bool
+	finish       func()             // closes its conversation, once (closeTalkLocked)
+	refuseCancel context.CancelFunc // interrupts deletion refusals independently of finish
+	discard      bool               // its turns are not saved
 	// openCtx is the context its Open runs under, cancelled when it closes:
 	// a close during the open stops it, and no session opens after.
 	openCtx    context.Context
@@ -259,7 +259,7 @@ type loopCall struct {
 	ex        *loopExchange
 	row       *loopRow
 	cancel    context.CancelFunc
-	settled   bool // answered, kept back, withdrawn, refused or dropped: nothing more
+	settled   bool // delivered, withdrawn, refused or dropped: nothing more
 	cancelled bool
 	result    tools.Result
 }
@@ -1503,12 +1503,10 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 		return          // it closes as its Open returns
 	}
 	keep := how.keep
+	refuseCtx, refuseCancel := context.WithCancel(l.ctx)
+	tk.refuseCancel = refuseCancel
 	finish := sync.OnceFunc(func() {
-		for _, id := range refusals {
-			ctx, cancel := context.WithTimeout(context.Background(), loopRefuseWait)
-			_ = conv.Answer(ctx, id, refusal(how.refusal))
-			cancel()
-		}
+		refuseCancel()
 		l.mu.Lock()
 		keep = keep && !tk.noRows && !tk.ended && !tk.discard
 		l.mu.Unlock()
@@ -1528,13 +1526,24 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 		l.talkGoneLocked(tk)
 	})
 	tk.finish = finish
+	drain := func() {
+		defer refuseCancel()
+		for _, id := range refusals {
+			if refuseCtx.Err() != nil {
+				break
+			}
+			ctx, cancel := context.WithTimeout(refuseCtx, loopRefuseWait)
+			_ = conv.Answer(ctx, id, refusal(how.refusal))
+			cancel()
+		}
+		finish()
+	}
 	if how.now {
 		tk.ops.drop()
-		l.gs.spawn(finish)
+		l.gs.spawn(drain)
 		return
 	}
-	tk.draining = true
-	tk.ops.push(finish)
+	tk.ops.push(drain)
 	tk.ops.close()
 }
 
@@ -1546,12 +1555,13 @@ func (l *Loop) closeNowLocked(tk *talk, discard bool) {
 	if discard {
 		tk.discard = true
 	}
-	if !tk.draining {
-		return
+	if tk.refuseCancel != nil {
+		tk.refuseCancel()
 	}
-	tk.draining = false
 	tk.ops.drop()
-	l.gs.spawn(tk.finish)
+	if tk.finish != nil {
+		l.gs.spawn(tk.finish)
+	}
 }
 
 // talkGoneLocked forgets tk, closed.
@@ -1677,19 +1687,32 @@ func (l *Loop) resultLocked(c *loopCall, r tools.Result) {
 	l.answerLocked(c)
 }
 
-// answerLocked answers c's voice with its result.
+// answerLocked queues c's result, keeping it cancellable through delivery.
 func (l *Loop) answerLocked(c *loopCall) {
 	tk := c.talk
-	c.settled = true
-	delete(tk.calls, c.call.ID)
-	status := string(c.result.Status)
-	l.exTimingLocked(c.ex, "function_result", monoclock.Now(), "name", c.call.Name, "status", status)
-	id, r := c.call.ID, c.result
 	tk.ops.push(func() {
+		l.mu.Lock()
+		if c.settled {
+			l.unlock()
+			return
+		}
 		ctx, cancel := context.WithTimeout(l.ctx, loopVoiceWait)
-		defer cancel()
-		if err := tk.conv.Answer(ctx, id, r); err != nil {
+		c.cancel = cancel
+		l.exTimingLocked(c.ex, "function_result", monoclock.Now(), "name", c.call.Name, "status", string(c.result.Status))
+		l.unlock()
+		err := tk.conv.Answer(ctx, c.call.ID, c.result)
+		cancel()
+		l.mu.Lock()
+		defer l.unlock()
+		if !c.settled {
+			c.settled = true
+			delete(tk.calls, c.call.ID)
+		}
+		if err != nil {
 			l.logf("voice: answer a function call: %v", err)
+		}
+		if !tk.inExchange && !tk.closing {
+			l.checkSoonLocked(tk)
 		}
 	})
 	if !tk.inExchange {
@@ -1707,6 +1730,9 @@ func (l *Loop) cancelledLocked(tk *talk, callID string) {
 	}
 	c.settled, c.cancelled = true, true
 	delete(tk.calls, callID)
+	if c.cancel != nil {
+		c.cancel()
+	}
 	tk.keptBack = slices.DeleteFunc(tk.keptBack, func(k *loopCall) bool { return k == c })
 	if c.row != nil {
 		l.setRowLocked(c, string(tools.StatusCancelled))

@@ -503,6 +503,7 @@ func openWithStartContext(t *testing.T, fixture *fixture, ctx context.Context, s
 		if opened.err != nil {
 			t.Fatalf("Open: %v", opened.err)
 		}
+		opened.conversation.HoldAudio(false)
 		return opened.conversation, conn, sent
 	case <-time.After(testWait):
 		t.Fatal("Open did not return after session.started")

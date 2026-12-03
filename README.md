@@ -673,14 +673,18 @@ unmutes the session already open. Its input flows from the wake until 10 s pass 
 last word, or 4 s with no word after the wake; then the unit mutes it, and the exchange ends. A
 follow-up in those 10 s needs no wake phrase. Input stays open while GPT-Live speaks, so the room
 can cut in: GPT-Live takes the turns, yields when someone speaks over it and stops on "Wispr, stop"
-by itself. GPT-Live's audio plays only during an exchange: an answer that comes after its exchange
-ended is not played, and GPT-Live is told that the room has not heard it. The session closes after
+by itself. GPT-Live's audio waits until the exchange loop installs the session's playback state.
+It plays only during an exchange: an answer that comes after its exchange ended is not played,
+and GPT-Live is told that the room has not heard it. The session closes after
 2 minutes muted with nothing playing or pending, when the recording session ends, and when OpenAI
 ends it; the next wake opens a new one from what the unit saved. Other speech
 (`POST /api/tts/speak`) waits while an exchange is open. The session's page lists what the room
 said to Wispr and what Wispr said, and each function call with its status.
 An error during an exchange plays one error sound. Errors and session closes between exchanges
 do not sound in the room.
+If the speaker cannot open, the failed playback is dropped; later audio can open the speaker again.
+Function results waiting for delivery remain cancellable. A pause interrupts pending deletion
+refusals as well as normal answers.
 
 The settings page turns the voice on or off and picks the voice and the text-to-speech provider, with no restart; the change
 applies from the next exchange. With the voice off, the unit reads no wake phrase and runs no
