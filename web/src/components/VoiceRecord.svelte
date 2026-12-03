@@ -197,6 +197,11 @@
     overflow-wrap: anywhere;
   }
 
+  /* A write's https link, coloured as the summary's links are. */
+  .voice-act-link :global(a) {
+    color: var(--accent);
+  }
+
   .voice-left {
     font-size: 0.75rem;
     color: var(--muted);
