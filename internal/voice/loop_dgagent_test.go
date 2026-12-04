@@ -297,6 +297,7 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 		Tap:            r.tap,
 		Output:         r.out,
 		Detector:       transcript.New([]string{"Wispr", "Ghost Wispr"}),
+		Red:            func() bool { return true },
 		Session:        func() string { return "sess-1" },
 		SessionMark:    func() (string, uint64) { return "sess-1", 1 },
 		SessionOfStart: func(uint64) string { return "sess-1" },
