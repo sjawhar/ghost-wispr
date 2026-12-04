@@ -13,7 +13,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -58,6 +60,32 @@ func (c *testClock) Sleep(ctx context.Context, d time.Duration) error {
 		c.now = c.now.Add(d)
 	}
 	return nil
+}
+
+// runReplayInProcess runs the replay in its own process, so its unit config
+// can use environment overrides without changing the parallel tests' process.
+// The parent holds a parallel slot; the child runs the original test body.
+func runReplayInProcess(t *testing.T) bool {
+	t.Helper()
+	const childEnv = "GHOST_WISPR_REPLAY_TEST_CHILD"
+	if os.Getenv(childEnv) == t.Name() {
+		return false
+	}
+	runParallel(t)
+	args := []string{"-test.run=^" + regexp.QuoteMeta(t.Name()) + "$", "-test.count=1", "-test.v"}
+	if deadline, ok := t.Deadline(); ok {
+		args = append(args, "-test.timeout="+time.Until(deadline).String())
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+	cmd.Env = append(os.Environ(), childEnv+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s in a separate process: %v\n%s", t.Name(), err, out)
+	}
+	if !bytes.Contains(out, []byte("--- PASS: "+t.Name()+" (")) {
+		t.Fatalf("%s did not run in the separate process:\n%s", t.Name(), out)
+	}
+	return true
 }
 
 // heardStage keeps each result the playback hands over, interim or final,
@@ -804,6 +832,9 @@ func dryRunSession(t *testing.T) (session, corpus string) {
 // also fails if the project list the Concierge reads before the meeting is
 // missing from the Dispatch calls the report keeps.
 func TestDryRunActsSendNothing(t *testing.T) {
+	if runReplayInProcess(t) {
+		return
+	}
 	hub, hubURL := startReplayHub(t)
 	configPath := replayUnit(t, startReplayDispatch(t), hubURL)
 	session, corpus := dryRunSession(t)
@@ -836,6 +867,9 @@ func TestDryRunActsSendNothing(t *testing.T) {
 // exchange with no word for longer than it waits ("no question after the
 // wake phrase"); the interims of the question, while it is said, keep it.
 func TestAWakeAloneThenItsQuestionReachesTheConcierge(t *testing.T) {
+	if runReplayInProcess(t) {
+		return
+	}
 	hub, hubURL := startReplayHub(t)
 	configPath := replayUnit(t, startReplayDispatch(t), hubURL)
 	at := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
@@ -863,6 +897,9 @@ func TestAWakeAloneThenItsQuestionReachesTheConcierge(t *testing.T) {
 // or if a reply with no replayed question is delivered at all, or not
 // reported unused.
 func TestARecordedReplyLandsOnlyOnTheQuestionItAnswers(t *testing.T) {
+	if runReplayInProcess(t) {
+		return
+	}
 	hub, hubURL := startReplayHub(t)
 	configPath := replayUnit(t, startReplayDispatch(t), hubURL)
 	at := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
@@ -1401,6 +1438,9 @@ func TestAnUnreadRequestIsUnknown(t *testing.T) {
 // gives the Concierge agents to ask, as the unit with none gives it none, or
 // if the report does not say Envoy is not configured.
 func TestNoEnvoyURLSetsNoAgents(t *testing.T) {
+	if runReplayInProcess(t) {
+		return
+	}
 	configPath := replayUnit(t, startReplayDispatch(t), "")
 	session, corpus := dryRunSession(t)
 	report, run := runReplayJSON(t, configPath, "--session", session, "--corpus", corpus)
@@ -1860,7 +1900,7 @@ func TestAJudgeAnswerWithTextAfterItsVerdictFails(t *testing.T) {
 				map[string]any{"say_nothing": true})}})
 			var stdout, stderr cliOutput
 			code := runVoiceReplay(t.Context(), []string{"--session", session, "--corpus", corpus, "--dry-run-acts", "--judge", "judge-local/gpt-test", "--json"},
-				configPath, &replayDeps{generator: replayGenerator{text: "Unused."}, tail: time.Millisecond}, &stdout, &stderr)
+				configPath, &replayDeps{clock: &testClock{now: now}, generator: replayGenerator{text: "Unused."}, tail: time.Millisecond}, &stdout, &stderr)
 			var report replayReport
 			if err := json.Unmarshal([]byte(stdout.String()), &report); err != nil {
 				t.Fatalf("exit %d, the report is no JSON document (%v)\nstdout %s\nstderr %s", code, err, stdout.String(), stderr.String())
@@ -2208,7 +2248,7 @@ func TestTheJSONReportKeepsItsSyntaxWhateverThePassword(t *testing.T) {
 			}
 			var stdout, stderr cliOutput
 			code := runVoiceReplay(t.Context(), []string{"--session", session, "--corpus", corpus, "--dry-run-acts", "--json"}, configPath,
-				&replayDeps{generator: replayGenerator{text: "Unused."}, tail: time.Millisecond}, &stdout, &stderr)
+				&replayDeps{clock: &testClock{now: now}, generator: replayGenerator{text: "Unused."}, tail: time.Millisecond}, &stdout, &stderr)
 			var document map[string]any
 			if err := json.Unmarshal([]byte(stdout.String()), &document); err != nil {
 				t.Fatalf("exit %d: the --json document does not parse (%v):\n%s\nstderr %s", code, err, stdout.String(), stderr.String())

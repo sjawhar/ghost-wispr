@@ -54,11 +54,36 @@ func TestVoiceOffClosesEnvoyWhenConciergeStoreIsBlocked(t *testing.T) {
 	t.Cleanup(releaseStore)
 	waits := store.DB().Stats().WaitCount
 	var link voiceLink
-	hook := followVoiceEnabled(&link, lazy, life)
+	timerRequested := make(chan time.Duration, 1)
+	deadline := make(chan time.Time, 1)
+	hook := followVoiceEnabledWithTimer(&link, lazy, life, func(d time.Duration) <-chan time.Time {
+		timerRequested <- d
+		return deadline
+	})
 	cfg.Voice.Enabled = false
 	done := make(chan struct{})
 	go func() { hook(&cfg); close(done) }()
 	waitUntil(t, "Concierge cancellation waits for the store", func() bool { return store.DB().Stats().WaitCount > waits })
+	select {
+	case d := <-timerRequested:
+		if d != 20*time.Second {
+			t.Fatalf("cancellation notice deadline = %v, want 20s", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("control: cancellation notice deadline was not armed")
+	}
+	select {
+	case <-done:
+		t.Fatal("voice-off returned before the cancellation deadline")
+	default:
+	}
+	first.mu.Lock()
+	closedBeforeDeadline := first.closed
+	first.mu.Unlock()
+	if closedBeforeDeadline {
+		t.Fatal("Envoy closed before the cancellation deadline")
+	}
+	deadline <- time.Now()
 	select {
 	case <-done:
 	case <-time.After(shutdownWait):

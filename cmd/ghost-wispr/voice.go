@@ -111,6 +111,10 @@ const voiceOffNoticeWait = min(2*10*time.Second, shutdownWait-5*time.Second)
 // Concierge a bounded opportunity to send cancellation notices before Envoy
 // closes. A blocked store cannot keep Envoy registered indefinitely.
 func followVoiceEnabled(link *voiceLink, conc *lazyConcierge, session *envoyLifetime) func(*config.Config) {
+	return followVoiceEnabledWithTimer(link, conc, session, time.After)
+}
+
+func followVoiceEnabledWithTimer(link *voiceLink, conc *lazyConcierge, session *envoyLifetime, after func(time.Duration) <-chan time.Time) func(*config.Config) {
 	return func(cfg *config.Config) {
 		link.EnabledChanged()
 		if cfg.Voice.Enabled {
@@ -126,7 +130,7 @@ func followVoiceEnabled(link *voiceLink, conc *lazyConcierge, session *envoyLife
 			done := conc.turnOffAsync()
 			select {
 			case <-done:
-			case <-time.After(voiceOffNoticeWait):
+			case <-after(voiceOffNoticeWait):
 			}
 			session.followEnabled(false)
 		}

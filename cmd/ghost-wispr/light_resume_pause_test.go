@@ -65,21 +65,35 @@ func TestAPersonsPauseDuringAResumesPatternCheckWins(t *testing.T) {
 				if err := pause(); err != nil {
 					t.Fatalf("control: the first pause: %v", err)
 				}
+				work := trackLightOpenings(t, capture)
+				entered, release := holdPatternCheck(t, second)
 				resumed := make(chan error, 1)
-				go func() { resumed <- resume() }()
-				time.Sleep(50 * time.Millisecond) // the person taps resume, then pause
+				resumeDone := make(chan struct{})
+				go func() { defer close(resumeDone); resumed <- resume() }()
+				t.Cleanup(func() { release(); <-resumeDone })
+				waitResumeWindow(t, tc.known, capture, entered, resumeDone)
 
 				tapped := time.Now()
-				if err := pause(); err != nil {
-					t.Fatalf("control: the pause: %v", err)
+				paused := make(chan error, 1)
+				pauseDone := make(chan struct{})
+				go func() { defer close(pauseDone); paused <- pause() }()
+				t.Cleanup(func() { release(); <-pauseDone })
+				select {
+				case err := <-paused:
+					if err != nil {
+						t.Fatalf("control: the pause: %v", err)
+					}
+				case <-time.After(500 * time.Millisecond):
+					t.Fatal("a pause during the resume did not return within 500ms")
 				}
 				if took := time.Since(tapped); took > 500*time.Millisecond {
-					t.Fatalf("a pause tapped 50ms into a resume returned after %v, want within 500ms", took.Round(time.Millisecond))
+					t.Fatalf("a pause during a resume returned after %v, want within 500ms", took.Round(time.Millisecond))
 				}
+				release()
 				if err := <-resumed; err != nil {
 					t.Fatalf("the resume: %v, want nil: a later pause overtook it", err)
 				}
-				time.Sleep(300 * time.Millisecond) // a gate opening the resume started, if any
+				waitLightOpenings(t, capture, work)
 				if !capture.IsPaused() {
 					t.Fatal("capture is not paused after the pause")
 				}

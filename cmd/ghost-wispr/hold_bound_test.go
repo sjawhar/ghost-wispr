@@ -124,10 +124,8 @@ type blockedWrite struct {
 	once    sync.Once
 }
 
-func newBlockedWrite(t *testing.T) *blockedWrite {
-	w := &blockedWrite{writing: make(chan struct{}), release: make(chan struct{})}
-	t.Cleanup(sync.OnceFunc(func() { close(w.release) }))
-	return w
+func newBlockedWrite() *blockedWrite {
+	return &blockedWrite{writing: make(chan struct{}), release: make(chan struct{})}
 }
 
 func (w *blockedWrite) Write(p []byte) (int, error) {
@@ -157,10 +155,15 @@ func TestAPauseDuringAWriteAfterAStallLetsTheLightGoOff(t *testing.T) {
 	})
 	// No audio has reached the recording for longer than the stall limit.
 	r.capture.audioAt.Store(time.Now().Add(-2 * audioStallAfter).UnixNano())
-	recording := newBlockedWrite(t)
+	recording := newBlockedWrite()
 	writer := r.capture.Writer(recording)
 	written := goDone(func() { _, _ = writer.Write(make([]byte, 8)) })
-	t.Cleanup(func() { returnedWithin(written, testWait) })
+	t.Cleanup(func() {
+		close(recording.release)
+		if !returnedWithin(written, testWait) {
+			t.Error("the recording write did not return after release")
+		}
+	})
 	select {
 	case <-recording.writing:
 	case <-time.After(testWait):

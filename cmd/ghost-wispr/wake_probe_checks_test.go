@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,14 +14,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	interfaces "github.com/deepgram/deepgram-go-sdk/v3/pkg/client/interfaces"
 	"github.com/dvonthenen/websocket"
 )
 
-// probeEndpoint is a Deepgram live endpoint for the probes' own checks: it
-// takes every frame and, on Finalize, sends results, as many as the test
-// gives, interim ones first.
+// probeEndpoint sends the supplied results after Finalize, then closes. The
+// client's reader finishing proves every sent result reached its callback.
 func probeEndpoint(t *testing.T, results ...string) string {
 	t.Helper()
 	upgrader := websocket.Upgrader{}
@@ -43,10 +44,30 @@ func probeEndpoint(t *testing.T, results ...string) string {
 					return
 				}
 			}
+			return
 		}
 	}))
 	t.Cleanup(srv.Close)
 	return "ws://" + srv.Listener.Addr().String()
+}
+
+func useFastProbePeer(t *testing.T) {
+	t.Helper()
+	oldBuffer, oldResults := probeWaitBuffer, probeWaitResults
+	probeWaitBuffer = func(ctx context.Context, _ <-chan time.Time) error {
+		return ctx.Err()
+	}
+	probeWaitResults = func(ctx context.Context, socket *deepgramSocket) error {
+		select {
+		case <-socket.done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Second):
+			return fmt.Errorf("local probe peer did not close after Finalize")
+		}
+	}
+	t.Cleanup(func() { probeWaitBuffer, probeWaitResults = oldBuffer, oldResults })
 }
 
 func probeResultFrame(text string, final bool) string {
@@ -62,6 +83,7 @@ func probeResultFrame(text string, final bool) string {
 // final, which comes back too, since it closes its interims' segment (Sol's
 // review of #155 at 1ce434e).
 func TestProbeTranscribeNeedsAFinal(t *testing.T) {
+	useFastProbePeer(t)
 	for _, tc := range []struct {
 		name    string
 		results []string
@@ -84,6 +106,9 @@ func TestProbeTranscribeNeedsAFinal(t *testing.T) {
 			if !tc.ok {
 				if err == nil {
 					t.Fatalf("a socket that sent %s was measured: %+v", tc.name, heard)
+				}
+				if !strings.Contains(err.Error(), "no final result") {
+					t.Fatalf("a socket that sent %s failed for the wrong reason: %v", tc.name, err)
 				}
 				return
 			}
@@ -118,6 +143,7 @@ func TestProbeClipsKeepWhetherEachResultWasFinal(t *testing.T) {
 // meeting is cached silence, and a local endpoint gives the results, so no
 // request goes out.
 func TestEmptyFinalsSeparateFalseWakeStretches(t *testing.T) {
+	useFastProbePeer(t)
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "corpus"), 0o700); err != nil {
 		t.Fatal(err)

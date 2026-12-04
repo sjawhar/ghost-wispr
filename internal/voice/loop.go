@@ -49,8 +49,21 @@ type LoopConfig struct {
 	// Notify sends the /ws voice events (K4).
 	Notify func(kind, sessionID string)
 	Notice func(context.Context, string, string, string) error
-	// Clock is the time now; nil is time.Now.
-	Clock func() time.Time
+	// Clock supplies the time and timers; nil uses the real clock.
+	Clock LoopTime
+}
+
+// LoopTime supplies the time and cancellable timers used by an exchange loop.
+type LoopTime interface {
+	Now() time.Time
+	AfterFunc(time.Duration, func()) interface{ Stop() bool }
+}
+
+type realLoopClock struct{}
+
+func (realLoopClock) Now() time.Time { return time.Now() }
+func (realLoopClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
+	return time.AfterFunc(d, f)
 }
 
 // Tools is the function-set surface the loop uses.
@@ -116,7 +129,7 @@ const (
 )
 
 // loopTimer is a timer the loop started (time.AfterFunc's in production).
-type loopTimer interface{ Stop() bool }
+type loopTimer = interface{ Stop() bool }
 
 // loopOptions are what a test changes of the loop: its timers and its log.
 type loopOptions struct {
@@ -314,13 +327,13 @@ func NewLoop(c *LoopConfig) *Loop {
 func newLoop(c *LoopConfig, o loopOptions) *Loop {
 	cfg := *c
 	if cfg.Clock == nil {
-		cfg.Clock = time.Now
+		cfg.Clock = realLoopClock{}
 	}
 	if cfg.Tap == nil {
 		cfg.Tap = NewTap()
 	}
 	if o.after == nil {
-		o.after = func(d time.Duration, f func()) loopTimer { return time.AfterFunc(d, f) }
+		o.after = cfg.Clock.AfterFunc
 	}
 	if o.logf == nil {
 		o.logf = log.Printf
@@ -353,7 +366,7 @@ func (l *Loop) unlock() {
 	}
 }
 
-func (l *Loop) now() time.Time { return l.cfg.Clock() }
+func (l *Loop) now() time.Time { return l.cfg.Clock.Now() }
 
 // --- the session hooks ---
 

@@ -22,7 +22,7 @@ type lateIntegrationVoice struct {
 func (*lateIntegrationVoice) Engine() string       { return "test" }
 func (v *lateIntegrationVoice) KeepsSession() bool { return v.keeps }
 func (v *lateIntegrationVoice) Open(context.Context, *voice.Start) (voice.Conversation, error) {
-	c := &lateIntegrationConversation{events: make(chan voice.TalkEvent, 8)}
+	c := &lateIntegrationConversation{events: make(chan voice.TalkEvent, 8), muted: make(chan struct{}, 1)}
 	v.opened <- c
 	return c, nil
 }
@@ -30,9 +30,19 @@ func (v *lateIntegrationVoice) Open(context.Context, *voice.Start) (voice.Conver
 type lateIntegrationConversation struct {
 	events chan voice.TalkEvent
 	once   sync.Once
+	muted  chan struct{}
 }
 
-func (*lateIntegrationConversation) Mute(bool) error                                    { return nil }
+func (c *lateIntegrationConversation) Mute(muted bool) error {
+	if muted {
+		select {
+		case c.muted <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
 func (*lateIntegrationConversation) Context(context.Context, string) error              { return nil }
 func (*lateIntegrationConversation) Answer(context.Context, string, tools.Result) error { return nil }
 func (*lateIntegrationConversation) HoldAudio(bool)                                     {}
@@ -42,6 +52,81 @@ func (*lateIntegrationConversation) Saved() []voice.SeedTurn                    
 func (c *lateIntegrationConversation) Close() error {
 	c.once.Do(func() { close(c.events) })
 	return nil
+}
+
+// lateLoopClock drives the loop's real quiet and pending-work callbacks.
+type lateLoopClock struct {
+	mu       sync.Mutex
+	now      time.Time
+	timers   []*lateLoopTimer
+	requests []time.Duration
+}
+
+type lateLoopTimer struct {
+	clock *lateLoopClock
+	at    time.Time
+	fire  func()
+	done  bool
+}
+
+func (c *lateLoopClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *lateLoopClock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	timer := &lateLoopTimer{clock: c, at: c.now.Add(d), fire: f}
+	c.timers = append(c.timers, timer)
+	c.requests = append(c.requests, d)
+	return timer
+}
+
+func (t *lateLoopTimer) Stop() bool {
+	t.clock.mu.Lock()
+	defer t.clock.mu.Unlock()
+	active := !t.done
+	t.done = true
+	return active
+}
+
+func (c *lateLoopClock) requestsFor(d time.Duration) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	count := 0
+	for _, got := range c.requests {
+		if got == d {
+			count++
+		}
+	}
+	return count
+}
+
+func (c *lateLoopClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	target := c.now.Add(d)
+	for {
+		var next *lateLoopTimer
+		for _, timer := range c.timers {
+			if !timer.done && !timer.at.After(target) && (next == nil || timer.at.Before(next.at)) {
+				next = timer
+			}
+		}
+		if next == nil {
+			break
+		}
+		next.done = true
+		if next.at.After(c.now) {
+			c.now = next.at
+		}
+		c.mu.Unlock()
+		next.fire()
+		c.mu.Lock()
+	}
+	c.now = target
+	c.mu.Unlock()
 }
 
 func lateQuoteHasOwnExchange(body string, from, to time.Time) bool {
@@ -82,9 +167,24 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 			out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 			defer func() { _ = out.Close() }()
 			v := &lateIntegrationVoice{keeps: keeps, opened: make(chan *lateIntegrationConversation, 2)}
-			loop := voice.NewLoop(&voice.LoopConfig{Voice: func() (voice.Voice, error) { return v, nil }, Tools: set, Recorder: store, Session: func() string { return "meeting" }, Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"})})
+			clock := &lateLoopClock{now: time.Now()}
+			started := make(chan struct{}, 2)
+			spoken := make(chan struct{}, 1)
+			loop := voice.NewLoop(&voice.LoopConfig{
+				Voice: func() (voice.Voice, error) { return v, nil }, Tools: set, Recorder: store,
+				Session: func() string { return "meeting" }, Output: out, Tap: voice.NewTap(),
+				Detector: transcript.New([]string{"Wispr"}), Clock: clock,
+				Notify: func(kind, _ string) {
+					switch kind {
+					case voice.EventSpoken:
+						spoken <- struct{}{}
+					case voice.EventExchangeStarted:
+						started <- struct{}{}
+					}
+				},
+			})
 			defer loop.Close()
-			from := time.Now().UTC().Add(-time.Second).Truncate(time.Millisecond)
+			from := clock.Now().UTC().Add(-time.Second).Truncate(time.Millisecond)
 			first := roomResult("Wispr check the fictional bridge")
 			first.At = from.Add(time.Second)
 			for i := range first.Words {
@@ -97,13 +197,37 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("first conversation did not open")
 			}
-			handed := time.Now()
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("control: first exchange did not start")
+			}
+			handed := clock.Now()
 			c.events <- voice.TalkEvent{Kind: voice.Said, Text: "Checking."}
-			// The real loop ends an exchange after its quiet interval. Pending work
-			// keeps the per-exchange conversation alive for its late call.
-			time.Sleep(11 * time.Second)
+			c.events <- voice.TalkEvent{Kind: voice.SpeechEnded}
+			select {
+			case <-spoken:
+			case <-time.After(3 * time.Second):
+				t.Fatal("control: first exchange did not process the voice's speech")
+			}
+			waitUntil(t, "10s quiet timer rearmed after speech", func() bool {
+				return clock.requestsFor(10*time.Second) >= 2
+			})
+			// Let the real quiet callback end the exchange. Pending work keeps
+			// the per-exchange conversation alive for its late call.
+			clock.Advance(11 * time.Second)
+			select {
+			case <-c.muted:
+			case <-time.After(3 * time.Second):
+				t.Fatal("control: first exchange did not end")
+			}
 			second := roomResult("Wispr the unrelated budget is purple")
 			loop.OnTranscript(second)
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("control: second exchange did not start")
+			}
 			if !keeps {
 				select {
 				case <-v.opened:

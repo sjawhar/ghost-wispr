@@ -16,7 +16,7 @@ func NewLoopClock(start time.Time) *LoopClock { return &fakeLoopClock{now: start
 // NewLoopOn is NewLoop on clock: its time and its timers.
 func NewLoopOn(c *LoopConfig, clock *LoopClock) *Loop {
 	cfg := *c
-	cfg.Clock = clock.Now
+	cfg.Clock = clock
 	return newLoop(&cfg, loopOptions{after: clock.AfterFunc})
 }
 

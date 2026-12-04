@@ -879,7 +879,7 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 			defer r.mu.Unlock()
 			r.notes = append(r.notes, kind+":"+sessionID)
 		},
-		Clock: r.clock.Now,
+		Clock: r.clock,
 	}
 	if change != nil {
 		change(cfg, r)

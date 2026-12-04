@@ -91,6 +91,7 @@ type micRig struct {
 	device   *pluggableLight
 	warnings *warningsRegistry
 	dials    *atomic.Int64
+	peerRead *atomic.Int64
 	recorded *recordedBytes
 	port     int // the local Deepgram peer's port
 }
@@ -121,8 +122,13 @@ func stopWithin(t *testing.T, what string, stop func()) {
 // peer that reads, or that stops reading every connection as a stalled
 // network path does, with writeLimit as the Deepgram socket's write limit.
 func startMicRig(t *testing.T, peerReads bool, writeLimit time.Duration) *micRig {
+	return startMicRigAtInterval(t, peerReads, writeLimit, 2*time.Millisecond)
+}
+
+func startMicRigAtInterval(t *testing.T, peerReads bool, writeLimit, interval time.Duration) *micRig {
 	t.Helper()
 	var dials atomic.Int64
+	var peerRead atomic.Int64
 	// A stalled peer keeps each connection open and unread, with no
 	// goroutine of its own, so the test's goroutine count is the client's.
 	var stalledMu sync.Mutex
@@ -137,8 +143,12 @@ func startMicRig(t *testing.T, peerReads bool, writeLimit time.Duration) *micRig
 		if peerReads {
 			defer func() { _ = c.Close() }()
 			for {
-				if _, _, err := c.ReadMessage(); err != nil {
+				kind, message, err := c.ReadMessage()
+				if err != nil {
 					return
+				}
+				if kind == websocket.BinaryMessage {
+					peerRead.Add(int64(len(message)))
 				}
 			}
 		}
@@ -151,7 +161,7 @@ func startMicRig(t *testing.T, peerReads bool, writeLimit time.Duration) *micRig
 	}))
 	ctx, cancel := context.WithCancel(context.Background())
 	var loops sync.WaitGroup
-	mic := &deliveringMic{chunk: 64 << 10, interval: 2 * time.Millisecond}
+	mic := &deliveringMic{chunk: 64 << 10, interval: interval}
 	t.Cleanup(func() {
 		cancel()
 		// A held microphone writes nothing, so only closing it ends its
@@ -189,6 +199,7 @@ func startMicRig(t *testing.T, peerReads bool, writeLimit time.Duration) *micRig
 		device:   &pluggableLight{present: true},
 		warnings: newWarningsRegistry(),
 		dials:    &dials,
+		peerRead: &peerRead,
 		port:     srv.Listener.Addr().(*net.TCPAddr).Port,
 	}
 	rig.recorded = &recordedBytes{dark: func() bool { return !rig.device.isRed() }}
@@ -270,17 +281,37 @@ func TestStalledDeepgramSocketsDoNotPileUp(t *testing.T) {
 			name = "the peer stops reading every connection"
 		}
 		t.Run(name, func(t *testing.T) {
-			rig := startMicRig(t, peerReads, 300*time.Millisecond)
-			time.Sleep(time.Second)
+			interval := 2 * time.Millisecond
+			if peerReads {
+				interval = 100 * time.Microsecond
+			}
+			rig := startMicRigAtInterval(t, peerReads, 300*time.Millisecond, interval)
+			waitForHardwareWithin(t, 10*time.Second, "audio reaching the recording", func() bool {
+				return rig.recorded.bytes.Load() > 0
+			})
 			goroutinesBefore := runtime.NumGoroutine()
 			dialsBefore := rig.dials.Load()
-			time.Sleep(4 * time.Second)
+			if peerReads {
+				// Exercise the reading control with at least as much audio as
+				// 4 s of 64 KiB buffers delivered every 2 ms.
+				before := rig.peerRead.Load()
+				waitForHardwareWithin(t, 30*time.Second, "the reading peer to receive 125 MiB of audio", func() bool {
+					return rig.peerRead.Load()-before >= 2000*(64<<10)
+				})
+			} else {
+				waitForHardwareWithin(t, 30*time.Second, "four stalled-socket replacements", func() bool {
+					return rig.dials.Load()-dialsBefore >= 4
+				})
+			}
 			sockets := establishedTo(t, rig.port)
 			grown := runtime.NumGoroutine() - goroutinesBefore
 			reconnects := rig.dials.Load() - dialsBefore
-			t.Logf("over 4 s: %d reconnects, %d established sockets to the peer, goroutines %+d", reconnects, sockets, grown)
+			t.Logf("%d reconnects, %d established sockets to the peer, goroutines %+d", reconnects, sockets, grown)
+			if peerReads && sockets != 1 {
+				t.Fatalf("the reading peer has %d established sockets, want 1", sockets)
+			}
 			if !peerReads && reconnects < 4 {
-				t.Fatalf("only %d reconnects in 4 s; the stall did not replace the socket", reconnects)
+				t.Fatalf("only %d reconnects; the stall did not replace the socket", reconnects)
 			}
 			if sockets > 2 || grown > 4 {
 				t.Fatalf("after %d reconnects: %d established sockets to the peer and goroutines %+d, want at most 2 and a flat count", reconnects, sockets, grown)
