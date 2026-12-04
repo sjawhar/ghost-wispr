@@ -136,7 +136,11 @@ func (s *Session) Publish(ctx context.Context, request *PublishRequest) (Publish
 		body["supersedes"] = request.Supersedes
 	}
 	var answer struct {
-		EventID string `json:"event_id"`; Holder string `json:"holder"`; HolderState string `json:"holder_state"`; Recipient string `json:"recipient"`; Duplicate bool `json:"duplicate"`
+		EventID     string `json:"event_id"`
+		Holder      string `json:"holder"`
+		HolderState string `json:"holder_state"`
+		Recipient   string `json:"recipient"`
+		Duplicate   bool   `json:"duplicate"`
 	}
 	if err := s.do(ctx, http.MethodPost, "/v1/messages/publish", nil, body, &answer); err != nil {
 		return PublishResult{}, err

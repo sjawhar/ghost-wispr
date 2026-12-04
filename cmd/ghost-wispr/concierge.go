@@ -37,103 +37,36 @@ func startConcierge(ctx context.Context, cfg *config.Config, store *storage.SQLi
 		}
 	}
 	if cfg.Concierge.EnvoyURL == "" {
-		logger.Warn("concierge: no concierge.envoy_url; the voice cannot ask an issue's agent")
+		logger.Warn("envoy: no concierge.envoy_url; the voice cannot ask an issue's agent")
 		return c, stopConcierge, nil
-	}
-	listener, err := envoy.NewListener(cfg.Concierge.EnvoyURL, newEnvoyHTTP(logger))
-	if err != nil {
-		c.Stop()
-		return nil, nil, fmt.Errorf("concierge: %w", err)
 	}
 	state, err := envoy.LoadEnvoyState(store)
 	if err != nil {
 		c.Stop()
-		return nil, nil, fmt.Errorf("concierge: the Envoy session's state: %w", err)
+		return nil, nil, fmt.Errorf("envoy: the session state: %w", err)
 	}
-	sessions := make(chan envoySession, 1)
-	sessionCtx, cancel := context.WithCancel(ctx)
-	// This start's opening of the roster: an earlier start's opening that
-	// completes, or closes, late touches no session or membership of it
-	// (joined.Opening).
 	var opening *joined.Opening
 	if roster != nil {
 		opening = roster.Open()
 	}
-	go func() {
-		defer close(sessions)
-		wait := envoyRetryFirst
-		for {
-			session, err := openEnvoySession(sessionCtx, listener, &envoy.SessionConfig{
-				SessionID:     state.SessionID,
-				Resume:        state.Resume,
-				SaveResume:    state.SaveResume,
-				Title:         "Ghost Wispr",
-				Dir:           "ghost-wispr",
-				Host:          "ghost-wispr",
-				Plugin:        "ghost-wispr",
-				PluginVersion: Version,
-				Deliver:       deliverTo(roster, c),
-				Logger:        logger,
-			})
-			if err == nil {
-				c.SetAgents(session)
-				if opening != nil {
-					opening.SetAgents(session)
-				}
-				logger.Info("concierge: the Envoy session is open")
-				sessions <- session
-				return
-			}
-			logger.Warn("concierge: the Envoy session did not open; trying again", "error", err, "retry_in", wait)
-			select {
-			case <-sessionCtx.Done():
-				return
-			case <-time.After(wait):
-			}
-			wait = nextEnvoyRetry(wait)
-		}
-	}()
-	closeSession := func(ctx context.Context, session envoySession) {
+	stopEnvoy, err := startEnvoySession(ctx, cfg.Concierge.EnvoyURL, state, logger, deliverTo(roster, c), func(session envoySession) {
+		c.SetAgents(session)
 		if opening != nil {
-			// The joined agents hear nothing more, and are told so within ctx.
+			opening.SetAgents(session)
+		}
+	}, func(ctx context.Context) {
+		if opening != nil {
 			opening.Close(ctx)
 		}
-		closeCtx, done := context.WithTimeout(ctx, 5*time.Second)
-		defer done()
-		if err := session.Close(closeCtx); err != nil {
-			logger.Warn("concierge: close the Envoy session", "error", err)
-		}
+	})
+	if err != nil {
+		c.Stop()
+		return nil, nil, err
 	}
-	stop := func(ctx context.Context) {
-		cancel()
-		defer stopConcierge(ctx)
-		// A session already open is closed now, even past the deadline:
-		// its Close gives up at ctx's end (envoy.Session.Close).
-		select {
-		case session := <-sessions:
-			if session != nil {
-				closeSession(ctx, session)
-			}
-			return
-		default:
-		}
-		select {
-		case session := <-sessions:
-			if session != nil {
-				closeSession(ctx, session)
-			}
-		case <-ctx.Done():
-			logger.Warn("concierge: the Envoy session's opening did not end by the shutdown's deadline; a session it still opens is closed when it does", "error", context.Cause(ctx))
-			// Nothing else would close a session that opening completes
-			// later, nor remove its registration from Envoy.
-			go func() {
-				if session := <-sessions; session != nil {
-					closeSession(context.Background(), session)
-				}
-			}()
-		}
-	}
-	return c, stop, nil
+	return c, func(ctx context.Context) {
+		stopEnvoy(ctx)
+		stopConcierge(ctx)
+	}, nil
 }
 
 // newConcierge builds the Concierge without its Envoy session, on
