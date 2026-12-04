@@ -508,6 +508,7 @@ func TestAudibleEventWaitsForItsTimeToPassUndisrupted(t *testing.T) {
 		})
 	}
 }
+
 // delayOnlyStream supplies a delay account without a playPosition account.
 type delayOnlyStream struct {
 	*fakeStream
