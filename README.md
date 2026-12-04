@@ -983,7 +983,9 @@ the images: when their push fails, the Pi still gets its release. Each release a
 `ghost-wispr-callfault-linux-arm64`, with its `.sha256`: the unit's `callfault` build of the same
 commit, whose `/call` admits the test instance's bridge alone. A member runs it on the Pi in place of
 the release for one live check, at most 2 hours, with `deploy/pi/callfault-run.sh` (the runbook's
-"Run the callfault build"); no update installs it.
+"Run the callfault build"); no update installs it. A pull request's build, from the arm64 artifact
+its Release run uploads, runs the same way outside meetings with `deploy/pi/branch-run.sh RUN_ID`
+(the runbook's "Run a pull request's build").
 
 Follow the [office recorder Pi runbook](docs/pi-setup.md) for the infrastructure the Pi needs, the
 provisioning steps, the update's lines and the acceptance checks.

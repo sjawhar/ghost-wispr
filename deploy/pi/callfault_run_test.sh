@@ -61,7 +61,8 @@ EOF
 # The fake curl serves the file of TEST_WEB that its URL names (each character outside
 # [A-Za-z0-9._-] made _), and fails as curl -f does on a 404 when there is none. A file with the
 # suffix .<n> answers the n-th request of its URL in place of it, as a status that changes between
-# two reads.
+# two reads. TEST_START_DURING_DOWNLOAD names a unit that takes the release's place while a file
+# downloads, as another member's run would: the release stops, and the unit runs.
 cat >"$bin/curl" <<'EOF'
 #!/usr/bin/env bash
 out='' url=''
@@ -81,39 +82,51 @@ if [[ ! -f $file ]]; then
   exit 22
 fi
 if [[ -n $out ]]; then cp -- "$file" "$out"; else cat -- "$file"; fi
+if [[ -n $out && -n ${TEST_START_DURING_DOWNLOAD:-} ]]; then
+  echo inactive >"$TEST_UNITS/ghost-wispr.state"
+  echo active >"$TEST_UNITS/$TEST_START_DURING_DOWNLOAD.state"
+fi
 EOF
 
 # The fake systemctl keeps each user unit's state in TEST_UNITS/<unit>.state and logs each start and
-# stop to TEST_LOG/events. TEST_FAIL_STOP makes a stop fail and change nothing, as a stop that
-# times out does.
+# stop to TEST_LOG/events. is-active prints the state of each unit it names, one a line, and exits
+# 0 when one of them is active, as systemctl does. TEST_FAIL_STOP makes a stop fail and change
+# nothing, as a stop that times out does.
 cat >"$bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 [[ ${1:-} == --user ]] || { echo "fake systemctl: not a user manager's command: $*" >&2; exit 1; }
-verb=$2 quiet='' unit=''
+verb=$2 quiet='' units=()
 for arg in "${@:3}"; do
   case $arg in
     --quiet) quiet=1 ;;
     --no-block) ;;
     -*) echo "fake systemctl: unknown option $arg" >&2; exit 1 ;;
-    *) unit=$arg ;;
+    *.service) units+=("$arg") ;;
+    *) echo "fake systemctl: not a unit: $arg" >&2; exit 1 ;;
   esac
 done
-[[ $unit == *.service ]] || { echo "fake systemctl: no unit in: $*" >&2; exit 1; }
-state=$TEST_UNITS/${unit%.service}.state
+((${#units[@]} > 0)) || { echo "fake systemctl: no unit in: $*" >&2; exit 1; }
 case $verb in
   is-active)
-    have=$(cat -- "$state" 2>/dev/null || echo inactive)
-    [[ -n $quiet ]] || echo "$have"
-    [[ $have == active ]]
+    status=3
+    for unit in "${units[@]}"; do
+      have=$(cat -- "$TEST_UNITS/${unit%.service}.state" 2>/dev/null || echo inactive)
+      [[ -n $quiet ]] || echo "$have"
+      [[ $have != active ]] || status=0
+    done
+    exit "$status"
     ;;
   start | stop)
+    ((${#units[@]} == 1)) || { echo "fake systemctl: one unit at a time: $*" >&2; exit 1; }
+    unit=${units[0]}
     if [[ $verb == stop && -n ${TEST_FAIL_STOP:-} ]]; then
       printf 'failed stop %s\n' "$unit" >>"$TEST_LOG/events"
       echo "Job for $unit failed." >&2
       exit 1
     fi
     printf '%s %s\n' "$verb" "$unit" >>"$TEST_LOG/events"
-    if [[ $verb == start ]]; then echo active >"$state"; else echo inactive >"$state"; fi
+    if [[ $verb == start ]]; then state=active; else state=inactive; fi
+    echo "$state" >"$TEST_UNITS/${unit%.service}.state"
     ;;
   *) echo "fake systemctl: unknown verb $verb" >&2; exit 1 ;;
 esac
@@ -336,6 +349,32 @@ echo active >"$TEST_UNITS/ghost-wispr-callfault.state"
 refused 'ghost-wispr-callfault.service already runs'
 [[ $(state ghost-wispr-callfault) == active ]] || fail 'the first run was stopped'
 no_download
+
+start_case "a run is refused while a pull request's build runs"
+echo inactive >"$TEST_UNITS/ghost-wispr.state"
+echo active >"$TEST_UNITS/ghost-wispr-branch.state"
+rc=0
+run_script --fault skew_no_drift || rc=$?
+((rc == 1)) || fail "exit $rc, want 1: $(<"$work/out")"
+grep -Fq "ghost-wispr-branch.service runs a pull request's build" "$work/out" \
+  || fail "the output does not say a pull request's build holds the Pi: $(<"$work/out")"
+[[ -z $(events) ]] || fail "the Pi saw [$(events)]"
+[[ $(state ghost-wispr-branch) == active && $(state ghost-wispr) == inactive && $(state ghost-wispr-callfault) == inactive ]] \
+  || fail "ghost-wispr-branch is $(state ghost-wispr-branch), ghost-wispr.service $(state ghost-wispr), ghost-wispr-callfault $(state ghost-wispr-callfault)"
+no_download
+
+start_case "a pull request's build that starts during the download is refused just before the stop"
+rc=0
+export TEST_START_DURING_DOWNLOAD=ghost-wispr-branch
+run_script --fault skew_no_drift || rc=$?
+unset TEST_START_DURING_DOWNLOAD
+((rc == 1)) || fail "exit $rc, want 1: $(<"$work/out")"
+grep -Fq 'ghost-wispr-branch.service runs; ghost-wispr.service was not touched' "$work/out" \
+  || fail "the output does not say the pull request's build holds the Pi: $(<"$work/out")"
+[[ -z $(events) ]] || fail "the Pi saw [$(events)]"
+[[ $(state ghost-wispr-branch) == active && $(state ghost-wispr) == inactive && $(state ghost-wispr-callfault) == inactive ]] \
+  || fail "ghost-wispr-branch is $(state ghost-wispr-branch), ghost-wispr.service $(state ghost-wispr), ghost-wispr-callfault $(state ghost-wispr-callfault)"
+[[ ! -e $runtime_bin ]] || fail "the Pi holds $runtime_bin"
 
 start_case 'a recorder that records a session is refused before any download'
 serve_text http://127.0.0.1:8080/api/status '{"active_session_id":"20261128150000","call":null}'

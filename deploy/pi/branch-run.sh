@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Run a pull request's build on the Pi in place of its release, outside meetings, so a change's
+# acceptance steps run against it before it merges (docs/pi-setup.md, "Run a pull request's
+# build"). A member runs it from a tailnet device, in a checkout, with gh signed in to GitHub; no
+# agent runs it against the office Pi.
+#
+#   deploy/pi/branch-run.sh RUN_ID
+#
+# RUN_ID is a run of the Release workflow (.github/workflows/release.yml) for a pull request: the
+# number after /actions/runs/ in the run's URL. With gh it reads the run, and refuses one that is
+# not a successful pull_request run of that workflow; it downloads the run's artifact
+# ghost-wispr-linux-arm64 and checks the binary ghost-wispr-linux-arm64 in it against the
+# artifact's ghost-wispr-linux-arm64.sha256. Over SSH as ghost-wispr it copies the binary to the Pi,
+# into $XDG_RUNTIME_DIR/ghost-wispr-branch/ (memory, gone at a reboot), checks the copy, and checks
+# that the binary runs (help). Only then does it stop ghost-wispr.service and start the binary as
+# the transient user unit ghost-wispr-branch: the one Ghost Wispr process, with the release's
+# config, data directory, environment and listener. The unit stops after 2 hours (RuntimeMaxSec),
+# and at its stop, whatever ended it, it turns the light off and starts ghost-wispr.service again
+# (ExecStopPost). It conflicts with ghost-wispr.service, so a start of the release, as by the
+# nightly update, ends it. It refuses while the callfault build runs (callfault-run.sh), which
+# takes the release's place too. It touches nothing else on the Pi.
+#
+# Exit status: 0 when the build started, 1 when the run was refused or failed (the line says what,
+# if anything, changed), 2 for a usage error.
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+usage_error() {
+  printf 'branch-run: %s\nusage: deploy/pi/branch-run.sh RUN_ID\n' "$1" >&2
+  exit 2
+}
+
+(($# == 1)) || usage_error "takes one argument, the ID of a Release workflow run of a pull request; it got $#"
+# The ID reaches gh's API path as a word: digits alone.
+[[ $1 =~ ^[0-9]+$ ]] || usage_error "$1 is not the ID of a workflow run (the number after /actions/runs/ in its URL)"
+readonly run_id=$1
+
+for command in gh jq sha256sum ssh; do
+  command -v "$command" >/dev/null || usage_error "missing required command: $command"
+done
+
+# The office Pi's deployment settings (PI_HOST); GHOST_WISPR_PI_ENV names another file, as the tests
+# do.
+pi_env=${GHOST_WISPR_PI_ENV:-$script_dir/files/pi.env}
+# shellcheck source=files/pi.env
+source "$pi_env" || usage_error "cannot read the Pi deployment settings in $pi_env"
+# The rule of a busy recorder, update.sh's: PI_LIB_BUSY_REASON_FILTER.
+[[ -r $script_dir/pi-lib.sh ]] || usage_error "cannot read $script_dir/pi-lib.sh, the rules this script shares with update.sh"
+# shellcheck source=pi-lib.sh
+source "$script_dir/pi-lib.sh"
+readonly PI="ghost-wispr@$PI_HOST"
+readonly REPO=sjawhar/ghost-wispr
+readonly WORKFLOW=.github/workflows/release.yml
+# The artifact release.yml uploads, and the binary in it, have one name.
+readonly ASSET=ghost-wispr-linux-arm64
+# Each SSH call gives up on a Pi it cannot reach in 10 s, or that stops answering for a minute, and
+# never waits on a password prompt.
+readonly SSH_OPTIONS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+
+fail() {
+  printf 'branch-run: %s\n' "$1" >&2
+  exit 1
+}
+
+tmp=$(mktemp -d)
+readonly tmp
+trap 'rm -rf -- "$tmp"' EXIT
+
+# The run, read before the Pi: a successful run of the Release workflow for a pull request. Its
+# name is the pull request's title (release.yml's run-name), so the workflow is the run's path.
+run=$(gh api "repos/$REPO/actions/runs/$run_id" 2>"$tmp/err") \
+  || fail "cannot read run $run_id of $REPO with gh: $(tail -n 1 "$tmp/err"); nothing was changed"
+jq -e 'type == "object"' <<<"$run" >/dev/null 2>&1 || fail "gh answered no workflow run for run $run_id of $REPO; nothing was changed"
+run_field() { jq -r "$1 // \"\" | tostring" <<<"$run"; }
+workflow=$(run_field .path)
+[[ $workflow == "$WORKFLOW" ]] \
+  || fail "run $run_id is a run of ${workflow:-no workflow}, not of the Release workflow ($WORKFLOW); nothing was changed"
+event=$(run_field .event)
+[[ $event == pull_request ]] || fail "run $run_id is a run for a ${event:-unknown} event, not for a pull request; nothing was changed"
+run_status=$(run_field .status) conclusion=$(run_field .conclusion)
+[[ $run_status == completed && $conclusion == success ]] \
+  || fail "run $run_id has not succeeded (status ${run_status:-unknown}, conclusion ${conclusion:-none}); nothing was changed"
+pr=$(run_field 'first(.pull_requests[]?.number)') branch=$(run_field .head_branch) head_sha=$(run_field .head_sha)
+built="${pr:+pull request #$pr, }branch $branch, head commit $head_sha"
+
+# A run that already takes the release's place, this script's or callfault-run.sh's, and a recorder
+# that records a session or holds a call, are refused before anything is downloaded: the stop would
+# end the session's recording, or drop the call's link, and the bot would leave the meeting. The
+# busy rule is update.sh's; the Pi's side reads both again just before the stop, as the download
+# takes a while.
+# shellcheck disable=SC2016 # The Pi's shell expands it.
+units=$(ssh -n "${SSH_OPTIONS[@]}" "$PI" \
+  'XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} systemctl --user is-active ghost-wispr-branch.service ghost-wispr-callfault.service' 2>"$tmp/err") || true
+mapfile -t unit_states <<<"$units"
+branch_state=${unit_states[0]:-} fault_state=${unit_states[1]:-}
+[[ -n $branch_state && -n $fault_state ]] \
+  || fail "cannot read whether a run takes the release's place on $PI_HOST: $(tail -n 1 "$tmp/err"); nothing was changed"
+[[ $branch_state != active ]] \
+  || fail "ghost-wispr-branch.service already runs on $PI_HOST; nothing was changed. Stop it first (docs/pi-setup.md, \"Run a pull request's build\")"
+[[ $fault_state != active ]] \
+  || fail "ghost-wispr-callfault.service runs the callfault build on $PI_HOST; nothing was changed. Wait for its end, or stop it (docs/pi-setup.md, \"Run the callfault build\")"
+recorder=$(ssh -n "${SSH_OPTIONS[@]}" "$PI" curl -fsS --max-time 10 http://127.0.0.1:8080/api/status 2>"$tmp/err") \
+  || fail "cannot read the recorder's status from GET /api/status on $PI_HOST: $(tail -n 1 "$tmp/err"); nothing was changed"
+busy=$(jq -r "$PI_LIB_BUSY_REASON_FILTER" <<<"$recorder" 2>/dev/null) || busy='status unreadable'
+[[ -z $busy ]] || fail "the recorder is busy ($busy); nothing was changed. Run it when no session records and no call holds the Pi"
+
+# The binary, from the run's artifact, checked against the artifact's .sha256: the line sha256sum
+# printed for it.
+gh run download "$run_id" -R "$REPO" -n "$ASSET" -D "$tmp/artifact" >/dev/null 2>"$tmp/err" \
+  || fail "cannot download the artifact $ASSET of run $run_id: $(tail -n 1 "$tmp/err"); nothing was changed"
+[[ -f $tmp/artifact/$ASSET && -f $tmp/artifact/$ASSET.sha256 ]] \
+  || fail "the artifact $ASSET of run $run_id has no $ASSET and $ASSET.sha256; nothing was changed"
+read -r want name <"$tmp/artifact/$ASSET.sha256" || want='' name=''
+sum=$(sha256sum <"$tmp/artifact/$ASSET" | cut -d' ' -f1)
+[[ $name == "$ASSET" && $want =~ ^[0-9a-f]{64}$ && $sum == "$want" ]] \
+  || fail "$ASSET of run $run_id has sha256 $sum, and does not match its .sha256 (${want:-none} ${name:-}); nothing was changed"
+
+# The copy, into the Pi's runtime directory for the user, beside nothing of the release.
+# shellcheck disable=SC2016 # The Pi's shell expands these.
+ssh "${SSH_OPTIONS[@]}" "$PI" \
+  'umask 077 && d=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ghost-wispr-branch && mkdir -p "$d" && cat >"$d/ghost-wispr.new"' \
+  <"$tmp/artifact/$ASSET" 2>"$tmp/err" \
+  || fail "cannot copy $ASSET to $PI_HOST: $(tail -n 1 "$tmp/err"); ghost-wispr.service was not stopped"
+
+# The Pi's side. It refuses while a run takes the release's place, when the copy differs from the
+# run's binary or the binary does not run, and when the recorder became busy during the download,
+# read just before the stop with the same rule (its text sent as the script's first line); only then
+# does it stop the release and start the unit. A stop that fails, or a unit that does not start,
+# leaves the release started again, and says so.
+status=0
+{
+  printf 'busy_filter=%q\n' "$PI_LIB_BUSY_REASON_FILTER"
+  cat <<'REMOTE'
+set -euo pipefail
+# The rest of this script is this shell's input: each command below that could read its input reads
+# /dev/null instead.
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+dir=$XDG_RUNTIME_DIR/ghost-wispr-branch
+binary=$dir/ghost-wispr
+sum=$1
+if systemctl --user is-active --quiet ghost-wispr-branch.service </dev/null; then
+  rm -f -- "$dir/ghost-wispr.new"
+  echo "ghost-wispr-branch.service already runs; ghost-wispr.service was not touched" >&2
+  exit 1
+fi
+if systemctl --user is-active --quiet ghost-wispr-callfault.service </dev/null; then
+  rm -f -- "$dir/ghost-wispr.new"
+  echo "ghost-wispr-callfault.service runs; ghost-wispr.service was not touched" >&2
+  exit 1
+fi
+if [[ $(sha256sum <"$dir/ghost-wispr.new" | cut -d' ' -f1) != "$sum" ]]; then
+  rm -f -- "$dir/ghost-wispr.new"
+  echo "the copy on the Pi is not the run's binary (sha256 $sum); ghost-wispr.service was not stopped" >&2
+  exit 1
+fi
+chmod 0700 "$dir/ghost-wispr.new"
+mv -f -- "$dir/ghost-wispr.new" "$binary"
+# The binary runs on the Pi before anything stops: `help` runs no recorder.
+if ! "$binary" help </dev/null >/dev/null 2>"$dir/check.err"; then
+  echo "the pull request's build does not run on the Pi: $(tail -n 1 "$dir/check.err"); ghost-wispr.service was not stopped" >&2
+  exit 1
+fi
+recorder=$(curl -fsS --max-time 10 http://127.0.0.1:8080/api/status </dev/null 2>/dev/null) || recorder=
+busy=$(jq -r "$busy_filter" <<<"$recorder" 2>/dev/null) || busy='status unreadable'
+[[ -n $recorder ]] || busy='status unreadable'
+if [[ -n $busy ]]; then
+  echo "the recorder is busy ($busy); ghost-wispr.service was not stopped" >&2
+  exit 1
+fi
+if ! systemctl --user stop ghost-wispr.service </dev/null; then
+  systemctl --user start ghost-wispr.service </dev/null || true
+  echo "ghost-wispr.service did not stop; it was started again, and is $(systemctl --user is-active ghost-wispr.service </dev/null); the pull request's build was not started" >&2
+  exit 1
+fi
+# The release's own process settings (deploy/pi/files/ghost-wispr.service): the build is the one
+# Ghost Wispr process, with its config, data directory and environment.
+if ! systemd-run --user --unit=ghost-wispr-branch --collect --quiet \
+  --property=RuntimeMaxSec=2h \
+  --property=Conflicts=ghost-wispr.service --property=After=ghost-wispr.service \
+  --property=WorkingDirectory=/opt/ghost-wispr --property=EnvironmentFile=/opt/ghost-wispr/.env \
+  --property=LimitCORE=0 --property=MemorySwapMax=0 \
+  '--property=ExecStopPost=-/opt/ghost-wispr/ghost-wispr light-off' \
+  '--property=ExecStopPost=/usr/bin/systemctl --user start --no-block ghost-wispr.service' \
+  "$binary" </dev/null; then
+  systemctl --user start ghost-wispr.service </dev/null
+  echo "the unit ghost-wispr-branch did not start; ghost-wispr.service was started again" >&2
+  exit 1
+fi
+REMOTE
+} | ssh "${SSH_OPTIONS[@]}" "$PI" bash -s -- "$want" || status=$?
+((status == 0)) || fail "the pull request's build did not start on $PI_HOST (exit $status); the line above says what changed"
+
+printf 'branch-run: ghost-wispr-branch.service runs the build of run %s: %s\n' "$run_id" "$built"
+printf 'branch-run: ghost-wispr.service starts again when it ends, at the latest at %s. End it sooner with:\n' \
+  "$(date -u -d '+2 hours' '+%Y-%m-%dT%H:%MZ')"
+# shellcheck disable=SC2016 # The command is printed for a person to run.
+printf '  ssh %s '\''XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop ghost-wispr-branch.service'\''\n' "$PI"

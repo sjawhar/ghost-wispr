@@ -14,7 +14,8 @@
 # Wispr process, with the release's config, data directory, environment and listener. The unit
 # stops after 2 hours (RuntimeMaxSec), and at its stop, whatever ended it, it turns the light off
 # and starts ghost-wispr.service again (ExecStopPost). It conflicts with ghost-wispr.service, so a
-# start of the release, as by the nightly update, ends it. It touches nothing else on the Pi.
+# start of the release, as by the nightly update, ends it. It refuses while a pull request's build
+# runs (branch-run.sh), which takes the release's place too. It touches nothing else on the Pi.
 #
 # Exit status: 0 when the fault build started, 1 when the run was refused or failed (the line says
 # what, if anything, changed), 2 for a usage error.
@@ -78,16 +79,22 @@ commit=$(jq -r 'if type == "object" then (.commit // "") else "" end' <<<"$versi
 [[ $commit =~ ^[0-9a-f]{40}$ ]] \
   || fail "GET /api/version on $PI_HOST answered no commit (${commit:-none}); nothing was changed"
 
-# A fault run that already runs, and a recorder that records a session or holds a call, are refused
-# before anything is downloaded: the stop would end the session's recording, or drop the call's
-# link, and the bot would leave the meeting. The busy rule is update.sh's; the Pi's side reads the
-# status again just before the stop, as the download takes a while.
+# A fault run that already runs, a pull request's build that runs (branch-run.sh), and a recorder
+# that records a session or holds a call, are refused before anything is downloaded: the stop would
+# end the session's recording, or drop the call's link, and the bot would leave the meeting. The
+# busy rule is update.sh's; the Pi's side reads both again just before the stop, as the download
+# takes a while.
 # shellcheck disable=SC2016 # The Pi's shell expands it.
-fault_state=$(ssh -n "${SSH_OPTIONS[@]}" "$PI" \
-  'XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} systemctl --user is-active ghost-wispr-callfault.service' 2>"$tmp/err") || true
-[[ -n $fault_state ]] || fail "cannot read whether a fault run runs on $PI_HOST: $(tail -n 1 "$tmp/err"); nothing was changed"
+units=$(ssh -n "${SSH_OPTIONS[@]}" "$PI" \
+  'XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} systemctl --user is-active ghost-wispr-callfault.service ghost-wispr-branch.service' 2>"$tmp/err") || true
+mapfile -t unit_states <<<"$units"
+fault_state=${unit_states[0]:-} branch_state=${unit_states[1]:-}
+[[ -n $fault_state && -n $branch_state ]] \
+  || fail "cannot read whether a fault run or a pull request's build runs on $PI_HOST: $(tail -n 1 "$tmp/err"); nothing was changed"
 [[ $fault_state != active ]] \
   || fail "ghost-wispr-callfault.service already runs on $PI_HOST; nothing was changed. Stop it first (docs/pi-setup.md, \"Run the callfault build\")"
+[[ $branch_state != active ]] \
+  || fail "ghost-wispr-branch.service runs a pull request's build on $PI_HOST; nothing was changed. Wait for its end, or stop it (docs/pi-setup.md, \"Run a pull request's build\")"
 recorder=$(ssh -n "${SSH_OPTIONS[@]}" "$PI" curl -fsS --max-time 10 http://127.0.0.1:8080/api/status 2>"$tmp/err") \
   || fail "cannot read the recorder's status from GET /api/status on $PI_HOST: $(tail -n 1 "$tmp/err"); nothing was changed"
 busy=$(jq -r "$PI_LIB_BUSY_REASON_FILTER" <<<"$recorder" 2>/dev/null) || busy='status unreadable'
@@ -131,11 +138,11 @@ ssh "${SSH_OPTIONS[@]}" "$PI" \
   <"$tmp/$ASSET" 2>"$tmp/err" \
   || fail "cannot copy $ASSET to $PI_HOST: $(tail -n 1 "$tmp/err"); ghost-wispr.service was not stopped"
 
-# The Pi's side. It refuses while a fault run is active, when the copy differs from the release's
-# binary or the binary refuses a fault, and when the recorder became busy during the download, read
-# just before the stop with the same rule (its text sent as the script's first line); only then
-# does it stop the release and start the unit. A stop that fails, or a unit that does not start,
-# leaves the release started again, and says so.
+# The Pi's side. It refuses while a fault run or a pull request's build is active, when the copy
+# differs from the release's binary or the binary refuses a fault, and when the recorder became busy
+# during the download, read just before the stop with the same rule (its text sent as the script's
+# first line); only then does it stop the release and start the unit. A stop that fails, or a unit
+# that does not start, leaves the release started again, and says so.
 status=0
 {
   printf 'busy_filter=%q\n' "$PI_LIB_BUSY_REASON_FILTER"
@@ -155,6 +162,11 @@ done
 if systemctl --user is-active --quiet ghost-wispr-callfault.service </dev/null; then
   rm -f -- "$dir/ghost-wispr.new"
   echo "ghost-wispr-callfault.service already runs; ghost-wispr.service was not touched" >&2
+  exit 1
+fi
+if systemctl --user is-active --quiet ghost-wispr-branch.service </dev/null; then
+  rm -f -- "$dir/ghost-wispr.new"
+  echo "ghost-wispr-branch.service runs; ghost-wispr.service was not touched" >&2
   exit 1
 fi
 if [[ $(sha256sum <"$dir/ghost-wispr.new" | cut -d' ' -f1) != "$sum" ]]; then
