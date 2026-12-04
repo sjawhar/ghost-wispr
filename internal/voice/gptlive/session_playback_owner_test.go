@@ -275,6 +275,175 @@ func TestNaturalEndDoesNotRetireQueuedContinuation(t *testing.T) {
 	}
 }
 
+// Once a delayed end has retained a renewed writer, cancellation or failure
+// before its first physical frame must still settle every queued response.
+func TestRenewedPlaybackEndsAfterDelayedCallback(t *testing.T) {
+	for _, how := range []string{"control: live continuation", "cancel", "stream failure"} {
+		t.Run(how, func(t *testing.T) {
+			stream := &ownerGatedStream{
+				startupStream: startupStream{frames: make(chan struct{}, 32)},
+				entered:       make(chan struct{}),
+				release:       make(chan struct{}),
+			}
+			if how == "stream failure" {
+				stream.err = errors.New("test speaker disconnected after stale callback")
+			}
+			unblock := sync.OnceFunc(func() { close(stream.release) })
+			out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+				return stream, SampleRate, nil
+			}})
+			t.Cleanup(func() { unblock(); _ = out.Close() })
+			s, conn := openLifecycleSession(t, out, nil)
+			s.removeSpeech()
+			physical := make(chan audio.SpeechEvent, 16)
+			remove := out.OnSpeech(func(event audio.SpeechEvent) { physical <- event })
+			t.Cleanup(remove)
+			next := func(started bool) audio.SpeechEvent {
+				t.Helper()
+				select {
+				case event := <-physical:
+					if event.Started != started || event.Cancelled {
+						t.Fatalf("Output callback = %+v, want Started=%t, not cancelled", event, started)
+					}
+					return event
+				case <-time.After(5 * time.Second):
+					t.Fatal("Output did not deliver its callback")
+					return audio.SpeechEvent{}
+				}
+			}
+			outputErrors := 0
+			nextEvent := func(kind voice.TalkEventKind) voice.TalkEvent {
+				t.Helper()
+				deadline := time.After(time.Second)
+				for {
+					select {
+					case event, ok := <-s.Events():
+						if !ok {
+							t.Fatal("session events closed")
+						}
+						if event.Kind == voice.Err {
+							outputErrors++
+						}
+						if event.Kind == kind {
+							return event
+						}
+					case <-deadline:
+						t.Fatalf("session did not deliver event %d", kind)
+					}
+				}
+			}
+			conn.DelegationCreated("first", "first-response")
+			conn.ResponseCreated("first", "first-response")
+			conn.ResponseCompleted("first")
+			conn.OutputAudio([]int16{1000, 1000})
+			s.onSpeech(next(true))
+			nextEvent(voice.SpeechStarted)
+			firstEnd := next(false)
+			s.mu.Lock()
+			active := s.current
+			s.mu.Unlock()
+			if active == nil {
+				t.Fatal("control: first audio has no writer")
+			}
+			if err := active.playback.Drain(s.ctx); err != nil {
+				t.Fatal(err)
+			}
+			waitOwnerPlayback(t, active, func() bool { return active.writes == 1 && !active.watching })
+			stream.hold.Store(true)
+			select {
+			case <-stream.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Output did not enter the gated stream write")
+			}
+			conn.DelegationCreated("second", "second-response")
+			conn.ResponseCreated("second", "second-response")
+			conn.ResponseCompleted("second")
+			conn.InputTranscript("continuation response barrier")
+			nextEvent(voice.Heard)
+			s.outputAudio(encodePCM([]int16{2000, 2000}))
+			waitOwnerPlayback(t, active, func() bool { return active.writes == 2 && active.watching })
+			// The stale callback must run while the queued continuation is
+			// still valid, not after the Cancel or device failure.
+			s.onSpeech(firstEnd)
+			nextEvent(voice.SpeechEnded)
+			s.mu.Lock()
+			current := s.current
+			s.mu.Unlock()
+			if current != active || s.Pending() != 2 {
+				t.Fatalf("control: callback retained writer=%t Pending=%d, want true/2", current == active, s.Pending())
+			}
+			if how == "control: live continuation" {
+				unblock()
+			} else {
+				if how == "cancel" {
+					out.Cancel(audio.InputVoice)
+				}
+				unblock()
+				select {
+				case <-active.done:
+				case <-time.After(time.Second):
+					t.Fatal("ended queued continuation was not retired after stale callback")
+				}
+				s.mu.Lock()
+				current = s.current
+				s.mu.Unlock()
+				if current != nil || s.Pending() != 0 {
+					t.Fatalf("ended continuation left writer=%t Pending=%d", current != nil, s.Pending())
+				}
+				if how == "stream failure" {
+					event := nextEvent(voice.Err)
+					if event.Err == nil || event.Err.Error() != "gptlive: backend audio_output_failed" {
+						t.Fatalf("device failure event = %+v", event)
+					}
+				}
+				// A fresh answer must keep its first frame and must not
+				// attach its response to the old, ended writer.
+				conn.DelegationCreated("later", "later-response")
+				conn.ResponseCreated("later", "later-response")
+				conn.ResponseCompleted("later")
+				conn.OutputAudio([]int16{3000, 3000})
+			}
+			start := next(true)
+			if how != "control: live continuation" && start.Owner == active.id {
+				t.Fatal("later answer reused the ended writer")
+			}
+			s.onSpeech(start)
+			nextEvent(voice.SpeechStarted)
+			s.onSpeech(next(false))
+			nextEvent(voice.SpeechEnded)
+			if got := s.Pending(); got != 0 {
+				t.Fatalf("Pending after later natural end = %d, want 0", got)
+			}
+			s.emit(&voice.TalkEvent{Kind: voice.Heard, Text: "error delivery barrier"})
+			nextEvent(voice.Heard)
+			wantErrors := 0
+			if how == "stream failure" {
+				wantErrors = 1
+			}
+			if outputErrors != wantErrors {
+				t.Fatalf("output errors = %d, want %d", outputErrors, wantErrors)
+			}
+		})
+	}
+}
+
+func waitOwnerPlayback(t *testing.T, active *speech, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for {
+		active.mu.Lock()
+		ok := ready()
+		active.mu.Unlock()
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("playback player did not reach the required state")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 type ownerGatedStream struct {
 	startupStream
 	hold    atomic.Bool

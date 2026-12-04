@@ -683,7 +683,9 @@ said to Wispr and what Wispr said, and each function call with its status.
 After a reconnect, the page clears its cached voice record before reading it again.
 An error during an exchange plays one error sound. Errors and session closes between exchanges
 do not sound in the room.
-If the speaker cannot open, the failed playback is dropped; later audio can open the speaker again.
+If the speaker cannot open or fails before queued speech starts, that playback is dropped;
+pending answers settle and later audio uses a fresh playback. Cancellation also drops queued
+continuations, even when the preceding speech's end callback has already arrived.
 Function results waiting for delivery remain cancellable. An older exchange's result waits
 until any newer exchange ends. Socket writes respect each caller's deadline. A failed write or
 more than 120 seconds of buffered model audio closes the conversation and drops pending work.

@@ -213,7 +213,9 @@ type speech struct {
 	mu          sync.Mutex
 	frames      [][]byte
 	queuedBytes int
-	samples     int64 // total accepted PCM samples, including frames handed to play
+	samples     int64  // total accepted PCM samples, including frames handed to play
+	writes      uint64 // completed WriteAll calls; Drain rechecks under mu before retiring its watcher
+	watching    bool
 	texts       []string
 	savedText   strings.Builder
 	savedAt     time.Time
@@ -849,7 +851,6 @@ func (s *session) outputAudio(delta string) {
 }
 
 func (s *session) play(active *speech) {
-	watching := false
 	for {
 		frame, ok := active.next(s.ctx)
 		if !ok {
@@ -859,16 +860,37 @@ func (s *session) play(active *speech) {
 			s.playbackFailed(active, err)
 			return
 		}
+		active.mu.Lock()
+		active.writes++
+		watching := active.watching
+		active.watching = true
+		active.mu.Unlock()
 		if !watching {
-			watching = true
-			go func() {
-				// A short write may finish queuing before the device fails to
-				// open. Drain observes that failure even with no later audio.
-				if err := active.playback.Drain(s.ctx); err != nil {
-					s.playbackFailed(active, err)
-				}
-			}()
+			go s.watchPlayback(active)
 		}
+	}
+}
+
+func (s *session) watchPlayback(active *speech) {
+	for {
+		active.mu.Lock()
+		writes := active.writes
+		active.mu.Unlock()
+		// A short write may finish queuing before the device fails to open.
+		// Renewed audio needs the same watch after a previous Drain succeeded.
+		if err := active.playback.Drain(s.ctx); err != nil {
+			s.playbackFailed(active, err)
+			return
+		}
+		active.mu.Lock()
+		if active.writes == writes {
+			// A concurrent WriteAll either advanced writes, so we Drain again,
+			// or sees watching=false after it queues and starts a new watcher.
+			active.watching = false
+			active.mu.Unlock()
+			return
+		}
+		active.mu.Unlock()
 	}
 }
 
