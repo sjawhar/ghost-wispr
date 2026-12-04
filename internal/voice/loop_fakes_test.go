@@ -783,6 +783,19 @@ func (*fakeLoopRecorder) VoiceReplyByEvent(string) (storage.VoiceItem, bool, err
 	return storage.VoiceItem{}, false, nil
 }
 
+func (r *fakeLoopRecorder) MarkVoiceReplyAnnounced(id int64, at time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.items {
+		item := &r.items[i]
+		if item.ID == id && item.Kind == "reply" && item.Held && item.AnnouncedAt == nil {
+			item.AnnouncedAt = &at
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // all is every row, in the order they were added.
 func (r *fakeLoopRecorder) all() []storage.VoiceItem {
 	r.mu.Lock()

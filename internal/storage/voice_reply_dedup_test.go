@@ -180,6 +180,9 @@ func TestReplyMigrationPreservesCrossSessionDuplicates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if _, err := store.DB().Exec(`ALTER TABLE voice_record DROP COLUMN announced_at`); err != nil {
+				t.Fatal(err)
+			}
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
 			}

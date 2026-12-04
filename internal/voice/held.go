@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -32,6 +33,9 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		}
 	}()
 	unlock := func() { locked = false; l.heldMu.Unlock() }
+	l.mu.Lock()
+	epoch := l.heldEpoch
+	l.mu.Unlock()
 
 	rec := l.cfg.Recorder
 	if rec != nil && message.EventID != "" {
@@ -43,6 +47,9 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 			return fmt.Errorf("voice: find delivered reply: %w", err)
 		}
 		if found {
+			if err := l.announceReply(&existing, epoch); err != nil {
+				return err
+			}
 			unlock()
 			return l.retryHeldContext(ctx, &existing)
 		}
@@ -131,8 +138,8 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 				return errors.New("voice: stored reply disappeared")
 			}
 			item = persisted
-			if item.Held {
-				l.announceHeld(item.SessionID)
+			if err := l.announceReply(&item, epoch); err != nil {
+				return err
 			}
 		}
 	}
@@ -149,6 +156,9 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		}
 		if !found {
 			return errors.New("voice: stored reply disappeared")
+		}
+		if err := l.announceReply(&existing, epoch); err != nil {
+			return err
 		}
 		unlock()
 		return l.retryHeldContext(ctx, &existing)
@@ -221,12 +231,87 @@ func (l *Loop) deliverContext(ctx context.Context, sessionID, text string) error
 	}
 }
 
+type pendingReplyAnnouncement struct {
+	sessionID string
+	at        time.Time
+}
+
+// announceReply schedules the notification before persisting its marker, so
+// consent never waits on storage. A failed marker write is retried without a
+// second notification in this process; a crash before that write can repeat it.
+// The caller holds heldMu, which serializes delivery of replies in this loop.
+func (l *Loop) announceReply(item *storage.VoiceItem, epoch uint64) error {
+	l.mu.Lock()
+	pending, alreadyScheduled := l.pendingAnnouncements[item.ID]
+	if !alreadyScheduled {
+		if !item.Held || item.AnnouncedAt != nil || l.closed || l.sessionNow() != item.SessionID || l.offLocked() || l.cfg.Red == nil || !l.cfg.Red() {
+			l.unlock()
+			return nil
+		}
+		if l.heldEpoch != epoch {
+			l.unlock()
+			return errors.New("voice: meeting changed while reading the held reply")
+		}
+		pending = pendingReplyAnnouncement{sessionID: item.SessionID, at: l.now()}
+		if l.pendingAnnouncements == nil {
+			l.pendingAnnouncements = make(map[int64]pendingReplyAnnouncement)
+		}
+		l.pendingAnnouncements[item.ID] = pending
+		l.signalHeldLocked(item.SessionID, true)
+	}
+	l.unlock()
+
+	_, err := l.cfg.Recorder.MarkVoiceReplyAnnounced(item.ID, pending.at)
+	if err != nil {
+		return fmt.Errorf("voice: mark reply announced: %w", err)
+	}
+	l.mu.Lock()
+	delete(l.pendingAnnouncements, item.ID)
+	l.unlock()
+	return nil
+}
+
+func (l *Loop) clearPendingAnnouncementsLocked(sessionID string) {
+	for id, pending := range l.pendingAnnouncements {
+		if pending.sessionID == sessionID {
+			delete(l.pendingAnnouncements, id)
+		}
+	}
+}
+
+// cancelHeldSessionLocked cuts queued answer sounds and the waiting light
+// belonging to this session, without waiting for the recorder.
+func (l *Loop) cancelHeldSessionLocked(sessionID string) {
+	if l.heldFor == sessionID {
+		l.clearHeldLightLocked()
+	}
+	cancelled := false
+	for sound := range l.sounds {
+		if sound.sessionID == sessionID && sessionID != "" {
+			sound.cancel()
+			delete(l.sounds, sound)
+			cancelled = true
+		}
+	}
+	if cancelled && l.cfg.Output != nil {
+		l.cfg.Output.Cancel(audio.InputChime)
+	}
+}
+
 func (l *Loop) announceHeld(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
+	l.announceHeldLocked(sessionID)
+}
+
+func (l *Loop) announceHeldLocked(sessionID string) {
 	if l.closed || l.sessionNow() != sessionID || l.offLocked() {
 		return
 	}
+	l.signalHeldLocked(sessionID, l.cfg.Red != nil && l.cfg.Red())
+}
+
+func (l *Loop) signalHeldLocked(sessionID string, sound bool) {
 	l.heldGeneration++
 	l.heldFor = sessionID
 	generation := l.heldGeneration
@@ -244,12 +329,12 @@ func (l *Loop) announceHeld(sessionID string) {
 			l.clearHeldLightLocked()
 		}
 	})
-	if l.cfg.Red != nil && l.cfg.Red() {
+	if sound {
 		l.playWhenLocked(AnswerChime(), func(at monoclock.Stamp) {
 			l.mu.Lock()
 			defer l.unlock()
 			l.timingLocked("answer_chime", sessionID, at)
-		}, l.cfg.Red)
+		}, l.cfg.Red, sessionID)
 	}
 	l.timingLocked("answer_ready", sessionID, monoclock.Now())
 	l.notifyLocked(EventAnswerReady, sessionID)

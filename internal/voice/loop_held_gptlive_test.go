@@ -85,6 +85,18 @@ func (r *liveHeldRecord) VoiceReplyByEvent(id string) (storage.VoiceItem, bool, 
 	}
 	return storage.VoiceItem{}, false, nil
 }
+func (r *liveHeldRecord) MarkVoiceReplyAnnounced(id int64, at time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.rows {
+		item := &r.rows[i]
+		if item.ID == id && item.Kind == "reply" && item.Held && item.AnnouncedAt == nil {
+			item.AnnouncedAt = &at
+			return true, nil
+		}
+	}
+	return false, nil
+}
 func (r *liveHeldRecord) has(text string) bool {
 	rows, _ := r.VoiceItems("sess-1")
 	return slices.ContainsFunc(rows, func(row storage.VoiceItem) bool { return row.Held && row.Text == text })

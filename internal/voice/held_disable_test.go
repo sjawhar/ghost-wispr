@@ -150,6 +150,233 @@ func TestDeliveryDoesNotAnnounceWhenStoredHeldStateCannotBeRead(t *testing.T) {
 	}
 }
 
+type blockedAnnouncementRecorder struct {
+	*heldRecorder
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *blockedAnnouncementRecorder) MarkVoiceReplyAnnounced(id int64, at time.Time) (bool, error) {
+	close(r.entered)
+	<-r.release
+	return r.heldRecorder.MarkVoiceReplyAnnounced(id, at)
+}
+
+func TestBlockedAnnouncementMarkerDoesNotBlockVoiceOff(t *testing.T) {
+	r, rec, light := heldRig(t)
+	var enabled atomic.Bool
+	enabled.Store(true)
+	r.l.cfg.Enabled = enabled.Load
+	blocked := &blockedAnnouncementRecorder{heldRecorder: rec, entered: make(chan struct{}), release: make(chan struct{})}
+	r.l.cfg.Recorder = blocked
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(blocked.release) }) })
+	done := make(chan error, 1)
+	m := message()
+	go func() { done <- r.l.Deliver(context.Background(), m) }()
+	select {
+	case <-blocked.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("control: marker did not block")
+	}
+	if !light.lit() || r.count("answer_ready") != 1 {
+		t.Fatal("control: reply was not announced before marker write")
+	}
+	enabled.Store(false)
+	stopped := make(chan struct{})
+	go func() { r.l.EnabledChanged(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("voice-off was blocked by the recorder")
+	}
+	if light.lit() {
+		t.Fatal("voice-off did not extinguish the light")
+	}
+	release.Do(func() { close(blocked.release) })
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("delivery did not finish")
+	}
+	rows := heldRows(rec)
+	if len(rows) != 1 || rows[0].AnnouncedAt == nil {
+		t.Fatalf("announced reply was not marked: %+v", rows)
+	}
+	enabled.Store(true)
+	r.l.cfg.Recorder = rec
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if r.count("answer_ready") != 1 || light.lit() {
+		t.Fatal("redelivery repeated the prior announcement")
+	}
+}
+
+func TestRedGateClosesDuringReplyInsert(t *testing.T) {
+	r, rec, light := heldRig(t)
+	var red atomic.Bool
+	red.Store(true)
+	r.l.cfg.Red = red.Load
+	blocked := &blockedReplyRecorder{heldRecorder: rec, entered: make(chan struct{}), release: make(chan struct{})}
+	r.l.cfg.Recorder = blocked
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(blocked.release) }) })
+	done := make(chan error, 1)
+	m := message()
+	go func() { done <- r.l.Deliver(context.Background(), m) }()
+	select {
+	case <-blocked.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("control: reply insert did not block")
+	}
+	red.Store(false)
+	release.Do(func() { close(blocked.release) })
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	rows := heldRows(rec)
+	if len(rows) != 1 || rows[0].AnnouncedAt != nil || light.lit() || r.count("answer_ready") != 0 {
+		t.Fatalf("reply was announced with the red gate closed: %+v", rows)
+	}
+	red.Store(true)
+	r.l.cfg.Recorder = rec
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "answer after red gate reopens", func() bool { return r.count("answer_chime") == 1 })
+	if !light.lit() {
+		t.Fatal("redelivery did not announce")
+	}
+}
+
+type blockedStoredReplyRead struct {
+	*heldRecorder
+	reads   int
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *blockedStoredReplyRead) VoiceReplyByEvent(id string) (storage.VoiceItem, bool, error) {
+	item, found, err := r.heldRecorder.VoiceReplyByEvent(id)
+	r.reads++
+	if r.reads == 2 {
+		close(r.entered)
+		<-r.release
+	}
+	return item, found, err
+}
+
+func TestSessionEndOrDeleteDuringStoredReplyReadDoesNotAnnounce(t *testing.T) {
+	for _, mode := range []string{"end", "delete"} {
+		t.Run(mode, func(t *testing.T) {
+			r, rec, light := heldRig(t)
+			blocked := &blockedStoredReplyRead{heldRecorder: rec, entered: make(chan struct{}), release: make(chan struct{})}
+			r.l.cfg.Recorder = blocked
+			var release sync.Once
+			t.Cleanup(func() { release.Do(func() { close(blocked.release) }) })
+			done := make(chan error, 1)
+			go func() { done <- r.l.Deliver(context.Background(), message()) }()
+			select {
+			case <-blocked.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("control: stored reply read did not block")
+			}
+			if mode == "end" {
+				r.l.SessionEnded("sess-1")
+			} else {
+				rec.eraseReplies()
+				r.l.SessionsDeleted([]string{"sess-1"})
+			}
+			release.Do(func() { close(blocked.release) })
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("delivery acknowledged a reply while its meeting changed")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("delivery did not finish")
+			}
+			if light.lit() || r.count("answer_ready") != 0 || r.count("answer_chime") != 0 {
+				t.Fatal("stale reply was announced after its session ended or was deleted")
+			}
+		})
+	}
+}
+
+func TestUnannouncedReplyRedeliveryRequiresConsent(t *testing.T) {
+	for _, gate := range []string{"voice-off", "red-off"} {
+		t.Run(gate, func(t *testing.T) {
+			r, rec, light := heldRig(t)
+			var open atomic.Bool
+			if gate == "voice-off" {
+				r.l.cfg.Enabled = open.Load
+			} else {
+				r.l.cfg.Red = open.Load
+			}
+			m := message()
+			if err := r.l.Deliver(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			rows := heldRows(rec)
+			if len(rows) != 1 || rows[0].AnnouncedAt != nil || light.lit() || r.count("answer_ready") != 0 {
+				t.Fatalf("closed gate must leave the reply unannounced: %+v", rows)
+			}
+			open.Store(true)
+			if err := r.l.Deliver(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, "answer sound after consent", func() bool { return r.count("answer_chime") == 1 })
+			rows = heldRows(rec)
+			if len(rows) != 1 || rows[0].AnnouncedAt == nil || !light.lit() {
+				t.Fatalf("open gate did not announce the reply: %+v", rows)
+			}
+		})
+	}
+}
+
+func TestUnannouncedReplyFromEndedOrDeletedSessionIsNotAnnounced(t *testing.T) {
+	for _, deleted := range []bool{false, true} {
+		name := "ended"
+		if deleted {
+			name = "deleted"
+		}
+		t.Run(name, func(t *testing.T) {
+			store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "voice.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			if err := store.CreateSession("sess-1", loopBase); err != nil {
+				t.Fatal(err)
+			}
+			m := message()
+			if _, inserted, err := store.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "reply", EventID: m.EventID, Text: m.Text, At: loopBase, Held: true}); err != nil || !inserted {
+				t.Fatalf("control: insert = %v, %v", inserted, err)
+			}
+			if deleted {
+				_, err = store.DB().Exec(`DELETE FROM sessions WHERE id = ?`, "sess-1")
+			} else {
+				err = store.EndSession("sess-1", loopBase.Add(time.Minute), "", "")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, _, light := heldRig(t)
+			r.l.cfg.Recorder = store
+			if err := r.l.Deliver(context.Background(), m); err != nil {
+				t.Fatal(err)
+			}
+			if light.lit() || r.count("answer_ready") != 0 {
+				t.Fatalf("reply from %s session was announced", name)
+			}
+		})
+	}
+}
+
 func TestDeliveryCannotAnnounceAfterVoiceIsDisabled(t *testing.T) {
 	r, rec, light := heldRig(t)
 	var enabled atomic.Bool

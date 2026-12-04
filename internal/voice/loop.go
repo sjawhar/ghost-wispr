@@ -155,6 +155,7 @@ type Loop struct {
 	heldMu         sync.Mutex // serializes delivery with clearing a finished meeting
 	heldTimer      loopTimer
 	heldGeneration uint64
+	heldEpoch      uint64
 	heldLit        bool
 	heldFor        string
 	later          []func() // run once mu is released (unlock)
@@ -172,6 +173,8 @@ type Loop struct {
 	ended          time.Time                // when the voice last stopped speaking
 	speeches       map[uint64]*loopExchange // the Output's voice speeches, by number
 	sounds         map[*loopSound]struct{}  // sounds playing on the chime input
+
+	pendingAnnouncements map[int64]pendingReplyAnnouncement // protected by mu
 }
 
 // talk is one conversation of the voice.
@@ -298,7 +301,10 @@ type loopSaid struct {
 }
 
 // loopSound is a sound the loop plays.
-type loopSound struct{ cancel context.CancelFunc }
+type loopSound struct {
+	cancel    context.CancelFunc
+	sessionID string
+}
 
 // NewLoop starts a loop; Close stops it.
 func NewLoop(c *LoopConfig) *Loop {
@@ -375,6 +381,9 @@ func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 func (l *Loop) SessionEnded(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
+	l.heldEpoch++
+	l.cancelHeldSessionLocked(sessionID)
+	l.clearPendingAnnouncementsLocked(sessionID)
 	if rec := l.cfg.Recorder; rec != nil && sessionID != "" {
 		l.effects.push(func() {
 			l.heldMu.Lock()
@@ -387,9 +396,6 @@ func (l *Loop) SessionEnded(sessionID string) {
 				l.cfg.Notify(EventRecordUpdated, sessionID)
 			}
 		})
-	}
-	if l.heldFor == sessionID {
-		l.clearHeldLightLocked()
 	}
 	l.recent, l.saved, l.savedFor = nil, nil, ""
 	for _, tk := range slices.Clone(l.talks) {
@@ -430,6 +436,7 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 // no row.
 func (l *Loop) SessionsDeleted(sessionIDs []string) {
 	l.mu.Lock()
+	l.heldEpoch++
 	defer l.unlock()
 	l.recent = nil
 	if slices.Contains(sessionIDs, l.savedFor) {
@@ -444,6 +451,8 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 		}
 	}
 	for _, id := range sessionIDs {
+		l.cancelHeldSessionLocked(id)
+		l.clearPendingAnnouncementsLocked(id)
 		l.deleteTalksLocked(id, refusedDeleted)
 	}
 }
@@ -629,16 +638,16 @@ func (l *Loop) exErrorLocked(ex *loopExchange) {
 // playLocked plays pcm on the chime input, in 20 ms frames, calling first
 // with the time of its first frame; a consent event cuts it.
 func (l *Loop) playLocked(pcm []byte, first func(at monoclock.Stamp)) {
-	l.playWhenLocked(pcm, first, nil)
+	l.playWhenLocked(pcm, first, nil, "")
 }
 
-func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowed func() bool) {
+func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowed func() bool, sessionID string) {
 	out := l.cfg.Output
 	if out == nil || l.closed {
 		return
 	}
 	ctx, cancel := context.WithCancel(l.ctx)
-	s := &loopSound{cancel: cancel}
+	s := &loopSound{cancel: cancel, sessionID: sessionID}
 	l.sounds[s] = struct{}{}
 	l.gs.spawn(func() {
 		defer cancel()
@@ -655,6 +664,7 @@ func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowe
 				first(monoclock.Now())
 			}
 		}
+		_ = pb.Drain(ctx)
 		l.mu.Lock()
 		delete(l.sounds, s)
 		l.mu.Unlock()

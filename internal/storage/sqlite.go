@@ -1002,6 +1002,15 @@ func (s *SQLiteStore) init(dbPath string) error {
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS voice_record ` + voiceRecordSchema); err != nil {
 		return fmt.Errorf("create voice_record table: %w", err)
 	}
+	var announcedColumn int
+	if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('voice_record') WHERE name = 'announced_at'`).Scan(&announcedColumn); err != nil {
+		return fmt.Errorf("read voice record announcement schema: %w", err)
+	}
+	if announcedColumn == 0 {
+		if _, err := s.db.Exec(`ALTER TABLE voice_record ADD COLUMN announced_at TEXT`); err != nil {
+			return fmt.Errorf("add voice reply announcement state: %w", err)
+		}
+	}
 	if err := migrateVoiceRecordIDs(s.db); err != nil {
 		return err
 	}
