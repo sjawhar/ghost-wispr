@@ -1200,7 +1200,7 @@ database_of() {
 # sqlite3 command, so Python's sqlite3 module reads it, read-only; a read beside the running
 # service is safe. capture_paused is the saved pause switch (storage.AppStateCapturePaused), which
 # restorePause reads at start; voice_envoy_session_id is the unit's Envoy session
-# (concierge.LoadEnvoyState).
+# (envoy.LoadEnvoyState).
 app_state() {
   python3 - "$1" "$2" <<'EOF'
 import pathlib

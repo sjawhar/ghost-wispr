@@ -45,7 +45,7 @@ func startConcierge(ctx context.Context, cfg *config.Config, store *storage.SQLi
 		c.Stop()
 		return nil, nil, fmt.Errorf("concierge: %w", err)
 	}
-	state, err := concierge.LoadEnvoyState(store)
+	state, err := envoy.LoadEnvoyState(store)
 	if err != nil {
 		c.Stop()
 		return nil, nil, fmt.Errorf("concierge: the Envoy session's state: %w", err)

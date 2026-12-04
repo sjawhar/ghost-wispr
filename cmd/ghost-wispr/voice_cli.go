@@ -421,7 +421,7 @@ func unitEnvoySession(dbPath string) (string, error) {
 		return "", err
 	}
 	defer func() { _ = db.Close() }()
-	state, err := concierge.LoadEnvoyState(readOnlyAppState{db: db})
+	state, err := envoy.LoadEnvoyState(readOnlyAppState{db: db})
 	if errors.Is(err, errReadOnlyAppState) {
 		return "", nil // LoadEnvoyState would make the unit an id
 	}

@@ -637,7 +637,7 @@ func TestIssueHolderReadsTheUnitsSessionAndLeavesItsDatabaseAlone(t *testing.T) 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = unit.Close() })
-	state, err := concierge.LoadEnvoyState(unit)
+	state, err := envoy.LoadEnvoyState(unit)
 	if err != nil {
 		t.Fatal(err)
 	}

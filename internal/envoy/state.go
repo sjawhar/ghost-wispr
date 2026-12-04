@@ -1,43 +1,38 @@
-package concierge
+package envoy
 
 import (
 	"encoding/json"
 	"fmt"
 
 	"github.com/google/uuid"
-
-	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
 
-// The app_state keys of the unit's Envoy session: its id, made at the first
-// start and kept, so an answer sent while the unit restarted still reaches
-// it, and its resume point.
 const (
 	envoySessionIDKey = "voice_envoy_session_id"
 	envoyResumeKey    = "voice_envoy_resume"
 )
 
-// AppState is where the unit keeps small values; *storage.SQLiteStore is one.
+// AppState stores the unit's Envoy session identity and resume point.
 type AppState interface {
 	GetAppState(key string) (string, bool, error)
 	SetAppState(key, value string) error
 }
 
-// EnvoyState is what envoy.SessionConfig takes from the unit's state.
+// EnvoyState configures the unit's Envoy session from persistent state.
 type EnvoyState struct {
 	SessionID  string
-	Resume     *envoy.ResumePoint
-	SaveResume func(envoy.ResumePoint) error
+	Resume     *ResumePoint
+	SaveResume func(ResumePoint) error
 }
 
-// LoadEnvoyState reads the unit's Envoy session id, making one at the first
-// start, and its resume point.
+// LoadEnvoyState loads the session identity and resume point, creating an
+// identity when the stored value is absent or invalid.
 func LoadEnvoyState(state AppState) (EnvoyState, error) {
 	id, ok, err := state.GetAppState(envoySessionIDKey)
 	if err != nil {
 		return EnvoyState{}, err
 	}
-	if !ok || envoy.ValidSessionID(id) != nil {
+	if !ok || ValidSessionID(id) != nil {
 		id = uuid.NewString()
 		if err := state.SetAppState(envoySessionIDKey, id); err != nil {
 			return EnvoyState{}, err
@@ -45,7 +40,7 @@ func LoadEnvoyState(state AppState) (EnvoyState, error) {
 	}
 	loaded := EnvoyState{
 		SessionID: id,
-		SaveResume: func(point envoy.ResumePoint) error {
+		SaveResume: func(point ResumePoint) error {
 			encoded, err := json.Marshal(point)
 			if err != nil {
 				return err
@@ -58,7 +53,7 @@ func LoadEnvoyState(state AppState) (EnvoyState, error) {
 		return EnvoyState{}, err
 	}
 	if ok {
-		var point envoy.ResumePoint
+		var point ResumePoint
 		if err := json.Unmarshal([]byte(raw), &point); err != nil {
 			return EnvoyState{}, fmt.Errorf("read the Envoy resume point: %w", err)
 		}
