@@ -41,6 +41,11 @@ var errDeepgramSocketClosed = errors.New("deepgram socket closed")
 // within its wait: the socket forced the close, so final results may be lost.
 var errDeepgramCloseDeadline = errors.New("deepgram did not close the stream before the deadline")
 
+// errDeepgramCloseStreamFailed is a graceful close whose CloseStream request
+// could not be sent: Deepgram never got the request to return its final
+// results, so they may be missing even though the close ended in time.
+var errDeepgramCloseStreamFailed = errors.New("deepgram's CloseStream request could not be sent")
+
 // deepgramOptOut keeps a socket's audio and transcripts out of Deepgram's
 // Model Improvement Program, which may otherwise keep them after processing,
 // for training. The SDK's LiveTranscriptionOptions has no field for
@@ -296,9 +301,10 @@ func (s *deepgramSocket) Close() error {
 // sent first (the write lock). All of it takes at most wait: then the
 // connection is closed whatever is under way, so a stalled peer, or a write
 // stuck on one, never holds it longer, and the close returns
-// errDeepgramCloseDeadline: final results may be missing. It replaces a
-// healthy socket after an options change (transcribe.GracefulCloser); Close
-// ends a failed one.
+// errDeepgramCloseDeadline: final results may be missing. A CloseStream that
+// could not be sent returns errDeepgramCloseStreamFailed, for the same reason,
+// even when the close ends in time. It replaces a healthy socket after an
+// options change (transcribe.GracefulCloser); Close ends a failed one.
 func (s *deepgramSocket) CloseGracefully(wait time.Duration) error {
 	var expired atomic.Bool
 	bound := time.AfterFunc(wait, func() {
@@ -306,13 +312,17 @@ func (s *deepgramSocket) CloseGracefully(wait time.Duration) error {
 		s.abort()
 	})
 	defer bound.Stop()
-	if s.endStream() {
+	sent, sendErr := s.endStream()
+	if sent {
 		<-s.done
 	}
 	s.abort()
 	<-s.done
 	if expired.Load() {
 		return errDeepgramCloseDeadline
+	}
+	if sendErr != nil {
+		return fmt.Errorf("%w: %w", errDeepgramCloseStreamFailed, sendErr)
 	}
 	return nil
 }
@@ -330,22 +340,23 @@ func (s *deepgramSocket) UseStream(stream *transcribe.Stream) {
 // write lock: a write in progress goes out first, and audio a writer sends
 // after it would reach a stream Deepgram has finished, so it fails instead and
 // the client sends it on the next socket. It reports whether CloseStream went
-// out.
-func (s *deepgramSocket) endStream() bool {
+// out, and the error that kept it from going out; a socket already closed or
+// ended sends nothing and returns no error.
+func (s *deepgramSocket) endStream() (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if s.closed.Load() || s.ended.Swap(true) {
-		return false
+		return false, nil
 	}
 	if err := s.conn.SetWriteDeadline(time.Now().Add(s.timeout)); err != nil {
 		s.abort()
-		return false
+		return false, err
 	}
 	if err := s.conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"CloseStream"}`)); err != nil {
 		s.abort()
-		return false
+		return false, err
 	}
-	return true
+	return true, nil
 }
 
 func (s *deepgramSocket) write(messageType int, data []byte) error {

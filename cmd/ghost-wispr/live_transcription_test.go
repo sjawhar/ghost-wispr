@@ -863,6 +863,37 @@ func TestAGracefulCloseThatDeepgramEndsReturnsNil(t *testing.T) {
 	}
 }
 
+// TestAGracefulCloseWhoseCloseStreamFailsReportsIt fails if CloseGracefully
+// returns nil when its CloseStream write fails: Deepgram then never got the
+// request to return its final results, so the stream is not complete, even
+// though the socket closed it before its wait. Only the CloseStream write's
+// deadline is cut, after the dial, so nothing else fails.
+// TestAGracefulCloseThatDeepgramEndsReturnsNil is its control.
+func TestAGracefulCloseWhoseCloseStreamFailsReportsIt(t *testing.T) {
+	runParallel(t)
+	peer := startCloseStreamPeer(t, "Finally.", 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, err := dialDeepgramLive(ctx, "test-key", &interfaces.ClientOptions{Host: peer.host},
+		&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1},
+		transcriptCallback{}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.writeMu.Lock()
+	s.timeout = time.Nanosecond
+	s.writeMu.Unlock()
+
+	if err := s.CloseGracefully(2 * time.Second); !errors.Is(err, errDeepgramCloseStreamFailed) {
+		t.Fatalf("CloseGracefully whose CloseStream write failed = %v, want errDeepgramCloseStreamFailed", err)
+	}
+	select {
+	case <-peer.gotCloseStream:
+		t.Fatal("the peer got CloseStream, so the write did not fail and the test proves nothing")
+	default:
+	}
+}
+
 // TestAnOptionsChangeKeepsTheOldSocketsFinalResult fails if replacing a
 // healthy socket after an options change cuts it off before Deepgram returns
 // the final result for the audio it accepted: the rotation ends the old

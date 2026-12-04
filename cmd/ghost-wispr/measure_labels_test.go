@@ -353,6 +353,66 @@ func TestMeasureLabelsAMissingSpeakerInsideAKnownTurnFailsStability(t *testing.T
 	}
 }
 
+// TestMeasureLabelsAMissingSpeakerInOverlappingSpeechFailsStability fails if
+// a word with no speaker counts only where one person speaks alone: here B
+// speaks over the first quarter second of A's first turn after the
+// reconnect, and the word Deepgram gave that quarter second has no speaker.
+// A's turn and B's turn after the reconnect then have no label, and the run
+// does not pass. Its control is the same overlap with Deepgram's speaker 0
+// on that word, which passes: overlapping speech alone breaks nothing.
+func TestMeasureLabelsAMissingSpeakerInOverlappingSpeechFailsStability(t *testing.T) {
+	known := 0
+	for _, tc := range []struct {
+		name    string
+		speaker *int
+		pass    bool
+	}{
+		{name: "no speaker on the overlap", speaker: nil, pass: false},
+		{name: "speaker 0 on the overlap", speaker: &known, pass: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var words []api.Word
+			for _, word := range stableMeetingWords {
+				speaker := word.Speaker
+				if word.From == 20 && word.To == 25 {
+					words = append(words,
+						api.Word{Word: "word", Start: 20, End: 20.25, Speaker: tc.speaker},
+						api.Word{Word: "word", Start: 20.25, End: 25, Speaker: &speaker})
+					continue
+				}
+				words = append(words, api.Word{Word: "word", Start: word.From, End: word.To, Speaker: &speaker})
+			}
+			results := &labelsResults{}
+			if err := results.Message(&api.MessageResponse{IsFinal: true, Channel: api.Channel{Alternatives: []api.Alternative{{Transcript: "words", Words: words}}}}); err != nil {
+				t.Fatal(err)
+			}
+			labels := append(slices.Clone(meetingLabels), handLabel{Speaker: "B", From: 20, To: 20.25})
+			data, err := json.Marshal(labels)
+			if err != nil {
+				t.Fatal(err)
+			}
+			audio := filepath.Join(t.TempDir(), "meeting.wav")
+			if err := os.WriteFile(audio+".labels.json", data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var out bytes.Buffer
+			code := runMeasureLabelsFor([]string{"-status-url", safeMeasureStatus(t), "-audio", audio, "-vendors", "deepgram"}, &out, &out,
+				labelsStreamFunc(func(context.Context, string, *measurementStatus) (labelsRun, error) {
+					return meetingRun(results.appendWords(nil)), nil
+				}))
+
+			passed := code == 0 && strings.Contains(out.String(), "\nPASS\n")
+			if passed != tc.pass {
+				t.Fatalf("passed = %t, want %t (exit %d):\n%s", passed, tc.pass, code, out.String())
+			}
+			if !tc.pass && !strings.Contains(out.String(), "speaker=A before=0,0 after=none,0 pause=unlabelled reconnect=unlabelled") {
+				t.Fatalf("A's turn under the overlap is not unlabelled:\n%s", out.String())
+			}
+		})
+	}
+}
+
 // fakeLabelsSocket is a Deepgram socket that counts the samples it takes. On
 // Finalize it returns its words as Deepgram's final reply to it; a graceful
 // close then closes the stream, or returns closeErr.

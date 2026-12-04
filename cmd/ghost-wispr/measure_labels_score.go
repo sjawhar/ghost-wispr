@@ -56,9 +56,10 @@ func (c labelComparison) failed() bool {
 // speakerLabels is the label Deepgram gave each turn of one hand-labelled
 // speaker, in time order, before and after the reconnect: the label over most
 // of the time in that turn that the speaker spoke alone, or no speaker
-// (noDeepgramSpeaker) when any of that time holds a word with no speaker, so
-// a majority never hides a missing one. A turn that crosses the reconnect has
-// a label on each side of it; a side of a turn with no final word while the
+// (noDeepgramSpeaker) when a word with no speaker covers any part of that
+// side of the turn, overlapping speech included, so neither a majority nor an
+// overlap hides a missing one. A turn that crosses the reconnect has a label
+// on each side of it; any other side of a turn with no final word while the
 // speaker spoke alone has none.
 type speakerLabels struct {
 	speaker       string
@@ -243,6 +244,9 @@ func scoreLabels(reference []handLabel, words []labelWord, reconnectAt float64) 
 
 	type turnSide struct{ speaker, turn, side int }
 	alone := make(map[turnSide][]float64)
+	// unlabelled holds each turn side that a word with no speaker covers, in
+	// any part of it, overlapping speech included: that side has no label.
+	unlabelled := make(map[turnSide]bool)
 	score := labelsScore{controls: scoreControls(reference, words)}
 	labelsSweep(events, len(speakers), len(labels), func(from, length float64, active, covered []int) {
 		refs, predicted, correct, sole := 0, 0, 0, -1
@@ -265,12 +269,21 @@ func scoreLabels(reference []handLabel, words []labelWord, reconnectAt float64) 
 		score.missed += float64(max(refs-predicted, 0)) * length
 		score.falseAlarm += float64(max(predicted-refs, 0)) * length
 		score.confusion += float64(min(refs, predicted)-correct) * length
-		if refs != 1 || predicted == 0 {
-			return
-		}
 		side := 0
 		if from >= reconnectAt {
 			side = 1
+		}
+		for l, count := range covered {
+			if count > 0 && labels[l] == noDeepgramSpeaker {
+				for s, turn := range active {
+					if turn >= 0 {
+						unlabelled[turnSide{s, turn, side}] = true
+					}
+				}
+			}
+		}
+		if refs != 1 || predicted == 0 {
+			return
 		}
 		key := turnSide{sole, active[sole], side}
 		weights := alone[key]
@@ -295,11 +308,13 @@ func scoreLabels(reference []handLabel, words []labelWord, reconnectAt float64) 
 		labelled := &score.speakers[s]
 		labelled.speaker = name
 		for turn := range turns[s] {
-			if weights := alone[turnSide{s, turn, 0}]; weights != nil {
-				labelled.before = append(labelled.before, turnLabel(weights, labels))
-			}
-			if weights := alone[turnSide{s, turn, 1}]; weights != nil {
-				labelled.after = append(labelled.after, turnLabel(weights, labels))
+			for side, out := range [2]*[]int{&labelled.before, &labelled.after} {
+				key := turnSide{s, turn, side}
+				if unlabelled[key] {
+					*out = append(*out, noDeepgramSpeaker)
+				} else if weights := alone[key]; weights != nil {
+					*out = append(*out, turnLabel(weights, labels))
+				}
 			}
 		}
 	}
