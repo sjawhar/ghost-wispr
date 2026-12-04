@@ -55,7 +55,7 @@ func TestAskAgentSendsOnTheNewSessionAfterATurnOffAndOn(t *testing.T) {
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	set := voiceFunctions(nil, store, nil, nil, &unitAgents{lifetime: lifetime})
+	set := voiceFunctions(nil, store, nil, nil, &unitAgents{lifetime: lifetime}, nil)
 	lifetime.followEnabled(true)
 	waitSession := func(want *adapterSession) {
 		t.Helper()
@@ -86,7 +86,7 @@ func TestAskAgentSendsOnTheNewSessionAfterATurnOffAndOn(t *testing.T) {
 }
 
 func TestAskAgentIsUnreachableWhileNoSessionIsOpen(t *testing.T) {
-	set := voiceFunctions(nil, conciergeStore(t), nil, nil, &unitAgents{lifetime: &envoyLifetime{}})
+	set := voiceFunctions(nil, conciergeStore(t), nil, nil, &unitAgents{lifetime: &envoyLifetime{}}, nil)
 	result := set.Run(context.Background(), tools.Call{ID: "one", Name: "ask_agent", Args: json.RawMessage(`{"target":"worker","text":"Is it ready?"}`), SessionID: "meeting", Exchange: 1})
 	if result.Status != tools.StatusUnreachable {
 		t.Fatalf("status = %q, want unreachable", result.Status)

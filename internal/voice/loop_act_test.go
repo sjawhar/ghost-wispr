@@ -1,9 +1,15 @@
 package voice
 
 import (
+	"context"
+	"fmt"
+	"log/slog"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
@@ -123,4 +129,45 @@ func TestActErrorSoundStopsAtConsent(t *testing.T) {
 	r.closeGate()
 	h.ErrorSound()
 	never(t, "error sound after consent", 100*time.Millisecond, func() bool { return r.count("error_sound") > 1 })
+}
+
+type actTimingHandler struct{ records chan slog.Record }
+
+func (*actTimingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *actTimingHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "voice act timing" {
+		h.records <- r.Clone()
+	}
+	return nil
+}
+func (h *actTimingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *actTimingHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestActTimingLogCarriesOnlyIdentifiersAndMonotonicTime(t *testing.T) {
+	handler := &actTimingHandler{records: make(chan slog.Record, 3)}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(handler))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	r := newLoopRig(t, true, nil)
+	r.wake("write PRIVATE_MEETING_TEXT")
+	h := loopActHooks(t, r)
+	h.Timing("readback_end", "sess-1", "a1", monoclock.Stamp{Wall: time.Now(), Mono: 123456789})
+	h.Timing("write_start", "sess-1", "a1", monoclock.Stamp{Wall: time.Now(), Mono: 123456999})
+	h.Timing("readback_end", "sess-1", "a2", monoclock.Stamp{Wall: time.Now()})
+	for _, want := range []map[string]any{
+		{"event": "readback_end", "session_id": "sess-1", "act": "a1", "at_mono_ns": int64(123456789)},
+		{"event": "write_start", "session_id": "sess-1", "act": "a1", "at_mono_ns": int64(123456999)},
+		{"event": "readback_end", "session_id": "sess-1", "act": "a2"},
+	} {
+		select {
+		case record := <-handler.records:
+			got := map[string]any{}
+			record.Attrs(func(a slog.Attr) bool { got[a.Key] = a.Value.Any(); return true })
+			if !reflect.DeepEqual(got, want) || strings.Contains(fmt.Sprint(got), "PRIVATE_MEETING_TEXT") {
+				t.Fatalf("timing attributes %+v, want %+v", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing act timing log")
+		}
+	}
 }

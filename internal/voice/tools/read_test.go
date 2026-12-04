@@ -40,6 +40,8 @@ func (fakeRecords) RoleHolders(context.Context, string) ([]dispatch.RoleHolder, 
 	return nil, nil
 }
 
+func (fakeRecords) People(context.Context, string) ([]dispatch.Person, error) { return nil, nil }
+
 type fakeStore struct {
 	segments            []transcribe.Segment
 	segmentsErr         error

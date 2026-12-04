@@ -1901,8 +1901,9 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// speaker, so a settings change can turn it on with no restart; a role it
 	// cannot build fails each request, and the status page says why.
 	var ttsOrchestrator *tts.Orchestrator
+	var speech *speechSource
 	if output != nil {
-		speech := &speechSource{store: cfgStore, warnings: warningRegistry}
+		speech = &speechSource{store: cfgStore, warnings: warningRegistry}
 		if _, _, err := speech.provider(); err != nil && strings.TrimSpace(cfg.TTS.Model) != "" {
 			slog.Warn("text-to-speech unavailable", "error", err)
 			warningRegistry.Set(ttsWarningKey, fmt.Sprintf("Text-to-speech cannot start: %v", err))
@@ -2020,7 +2021,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			capture:  func() string { return capture.captureState(micStatus) },
 			hardware: hardware,
 			engine:   voices.Engine,
-		}, agents)
+		}, agents, &readbackSpeaker{provider: speech, output: output})
 		if err := startVoice(withConciergeHooks(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,

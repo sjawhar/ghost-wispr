@@ -163,7 +163,7 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 			}
 			session := &adapterSession{id: "pi"}
 			agents := &unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}}
-			set := voiceFunctions(nil, store, nil, nil, agents)
+			set := voiceFunctions(nil, store, nil, nil, agents, nil)
 			out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 			defer func() { _ = out.Close() }()
 			v := &lateIntegrationVoice{keeps: keeps, opened: make(chan *lateIntegrationConversation, 2)}

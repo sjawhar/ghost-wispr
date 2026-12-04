@@ -508,3 +508,42 @@ func TestAudibleEventWaitsForItsTimeToPassUndisrupted(t *testing.T) {
 		})
 	}
 }
+
+// The end's monotonic value must come from the same device account as its
+// wall value, not from a later event-delivery clock.
+func TestAudibleEndMonotonicUsesTheDeviceAccount(t *testing.T) {
+	base := monoclock.Now()
+	r := &audibleRig{t: t, stream: newClockedStream(4800), speech: make(chan SpeechEvent, 16)}
+	r.stream.set(true, 0)
+	device := &liveStream{r.stream}
+	r.out = NewOutput(OutputConfig{IdleClose: 10 * time.Second, Open: func(string) (PlaybackStream, int, error) { return device, 48000, nil }})
+	t.Cleanup(func() { _ = r.out.Close() })
+	r.out.OnSpeech(func(e SpeechEvent) { r.speech <- e })
+	r.play(InputVoice, 48000, 200*time.Millisecond, 1000)
+	end := r.waitSpeech(InputVoice, false)
+	if end.AudibleEnd.IsZero() || end.AudibleEndMono == 0 {
+		t.Fatalf("untimed end: %+v", end)
+	}
+	samples := r.stream.samples()
+	last := int64(-1)
+	for i, sample := range samples {
+		if sample != 0 {
+			last = int64(i + 1)
+		}
+	}
+	if last < 0 {
+		t.Fatal("control: the stream played no voice")
+	}
+	for _, a := range r.stream.accounts() {
+		want := a.after + (last-(a.written-int64(r.stream.delay)))*int64(time.Second)/48000
+		if a.running && end.AudibleEndMono == want {
+			wallDelta := end.AudibleEnd.Sub(base.Wall)
+			monoDelta := time.Duration(end.AudibleEndMono - base.Mono)
+			if delta := wallDelta - monoDelta; delta > 2*time.Millisecond || delta < -2*time.Millisecond {
+				t.Fatalf("wall %v and mono %v differ", wallDelta, monoDelta)
+			}
+			return
+		}
+	}
+	t.Fatalf("mono %d was not measured from the stream's final sample", end.AudibleEndMono)
+}

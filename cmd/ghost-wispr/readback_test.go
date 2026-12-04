@@ -13,6 +13,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/tts"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -171,6 +172,7 @@ func TestReadbackWaitsForA150msDeviceWithQueuedVoice(t *testing.T) {
 	t.Cleanup(func() { releaseGate(); _ = out.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	base := monoclock.Now()
 	old := out.Begin(audio.InputVoice, "old voice")
 	if err := old.WriteAll(ctx, make([]byte, 9600), audio.AudioFormat{SampleRate: 24000, Channels: 1, Encoding: audio.EncodingPCM16}); err != nil {
 		t.Fatal(err)
@@ -183,7 +185,7 @@ func TestReadbackWaitsForA150msDeviceWithQueuedVoice(t *testing.T) {
 	synthStarted := make(chan struct{})
 	speaker := &readbackSpeaker{provider: readbackSynth{started: synthStarted}, output: out}
 	type result struct {
-		ended time.Time
+		ended monoclock.Stamp
 		err   error
 	}
 	done := make(chan result, 1)
@@ -223,8 +225,16 @@ func TestReadbackWaitsForA150msDeviceWithQueuedVoice(t *testing.T) {
 		if r.err != nil {
 			t.Fatal(r.err)
 		}
-		if delta := r.ended.Sub(due); delta < 0 || delta > 50*time.Millisecond {
+		if delta := r.ended.Wall.Sub(due); delta < 0 || delta > 50*time.Millisecond {
 			t.Fatalf("window starts at %v, last frame at %v (difference %v)", r.ended, due, delta)
+		}
+		if r.ended.Mono == 0 || base.Mono == 0 {
+			t.Fatal("audible end has no monotonic clock")
+		}
+		wallDelta := r.ended.Wall.Sub(base.Wall)
+		monoDelta := time.Duration(r.ended.Mono - base.Mono)
+		if difference := wallDelta - monoDelta; difference > 2*time.Millisecond || difference < -2*time.Millisecond {
+			t.Fatalf("wall elapsed %v, monotonic elapsed %v", wallDelta, monoDelta)
 		}
 	case <-ctx.Done():
 		t.Fatal("Say did not finish")
@@ -345,7 +355,6 @@ func TestCancelAfterAudibleEndBeforeOutputEventCancelsAct(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client.SetActorSource(func() string { return "pi" })
 	stream := &bufferedReadbackStream{capacity: 1200 * time.Millisecond, accepted: make(chan struct{}), first: make(chan struct{}), gate: make(chan struct{})}
 	close(stream.gate)
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return stream, 24000, nil }})
@@ -359,7 +368,8 @@ func TestCancelAfterAudibleEndBeforeOutputEventCancelsAct(t *testing.T) {
 	synth := &actReadbackSynth{said: make(chan string, 4)}
 	speaker := &readbackSpeaker{provider: synth, output: out}
 	told := make(chan string, 4)
-	set := tools.New(&tools.Config{Writer: client, Store: store, Speak: speaker})
+	agents := &unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: &adapterSession{id: "pi"}}}}
+	set := voiceFunctions(client, store, nil, nil, agents, speaker)
 	set.SetActHooks(tools.ActHooks{Context: ctx, Tell: func(_ context.Context, text string) error { told <- text; return nil }})
 	result := set.Run(ctx, tools.Call{ID: "call", Name: "comment", Args: json.RawMessage(`{"issue":"LINUX-1622","body":"message"}`), SessionID: "meeting", Exchange: 1})
 	if result.Status != tools.StatusHeld {
@@ -448,14 +458,14 @@ func TestAnUnmeasurableRealReadbackDoesNotWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client.SetActorSource(func() string { return "pi" })
 	base := &readbackStream{started: make(chan struct{}), gate: make(chan struct{})}
 	close(base.gate)
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &unpositionedReadbackStream{base}, 24000, nil }})
 	t.Cleanup(func() { _ = out.Close() })
 	speaker := &readbackSpeaker{provider: readbackSynth{started: make(chan struct{})}, output: out}
 	sounds := make(chan struct{}, 1)
-	set := tools.New(&tools.Config{Writer: client, Store: store, Speak: speaker})
+	agents := &unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: &adapterSession{id: "pi"}}}}
+	set := voiceFunctions(client, store, nil, nil, agents, speaker)
 	set.SetActHooks(tools.ActHooks{Context: ctx, ErrorSound: func() { sounds <- struct{}{} }})
 	result := set.Run(ctx, tools.Call{ID: "call", Name: "comment", Args: json.RawMessage(`{"issue":"LINUX-1622","body":"message"}`), SessionID: "meeting", Exchange: 1})
 	if result.Status != tools.StatusHeld {

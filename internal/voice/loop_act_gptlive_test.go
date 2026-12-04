@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
@@ -87,16 +88,16 @@ type liveActSpeaker struct {
 	gate <-chan struct{}
 }
 
-func (s *liveActSpeaker) Say(ctx context.Context, text string) (time.Time, error) {
+func (s *liveActSpeaker) Say(ctx context.Context, text string) (monoclock.Stamp, error) {
 	s.said <- text
 	if s.gate != nil {
 		select {
 		case <-s.gate:
 		case <-ctx.Done():
-			return time.Time{}, ctx.Err()
+			return monoclock.Stamp{}, ctx.Err()
 		}
 	}
-	return time.Now(), nil
+	return monoclock.Now(), nil
 }
 
 type observedActTools struct {

@@ -3,12 +3,14 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -61,15 +63,16 @@ func (w *runnerWriter) Comment(_ context.Context, key, body string) (dispatch.Cr
 type runnerSpeaker struct {
 	sentences chan string
 	release   chan time.Time
+	mono      int64
 }
 
-func (s *runnerSpeaker) Say(ctx context.Context, text string) (time.Time, error) {
+func (s *runnerSpeaker) Say(ctx context.Context, text string) (monoclock.Stamp, error) {
 	s.sentences <- text
 	select {
 	case at := <-s.release:
-		return at, nil
+		return monoclock.Stamp{Wall: at, Mono: s.mono}, nil
 	case <-ctx.Done():
-		return time.Time{}, ctx.Err()
+		return monoclock.Stamp{}, ctx.Err()
 	}
 }
 
@@ -404,8 +407,8 @@ func TestACancelAtAudibleEndBeforeDeliveryCancels(t *testing.T) {
 
 type untimedSpeaker struct{}
 
-func (untimedSpeaker) Say(context.Context, string) (time.Time, error) {
-	return time.Time{}, ErrNoAudibleEnd
+func (untimedSpeaker) Say(context.Context, string) (monoclock.Stamp, error) {
+	return monoclock.Stamp{}, ErrNoAudibleEnd
 }
 
 func TestAnUntimedReadbackFailsClosed(t *testing.T) {
@@ -431,6 +434,77 @@ func TestAnUntimedReadbackFailsClosed(t *testing.T) {
 	select {
 	case <-r.writer.writes:
 		t.Fatal("untimed readback wrote to Dispatch")
+	default:
+	}
+}
+
+func TestActTimingUsesExactReadbackStampAndWriteBoundary(t *testing.T) {
+	r := newRunnerRig(t)
+	r.speaker.mono = 123456789
+	type timing struct {
+		event, session, act string
+		stamp               monoclock.Stamp
+	}
+	lines := make(chan timing, 2)
+	r.set.mu.Lock()
+	h := r.set.hooks
+	r.set.mu.Unlock()
+	h.Timing = func(event, session, act string, stamp monoclock.Stamp) { lines <- timing{event, session, act, stamp} }
+	r.set.SetActHooks(h)
+	r.enqueue(t, "one")
+	end, window := r.readback(t)
+	first := receive(t, lines)
+	if first.event != "readback_end" || first.session != "meeting" || first.act != "a1" || first.stamp.Mono != 123456789 || !first.stamp.Wall.Equal(end) {
+		t.Fatalf("readback timing %+v", first)
+	}
+	before := monoclock.Read()
+	window <- end.Add(10 * time.Second)
+	receive(t, r.writer.writes)
+	after := monoclock.Read()
+	second := receive(t, lines)
+	if second.event != "write_start" || second.session != "meeting" || second.act != "a1" || second.stamp.Mono < before || second.stamp.Mono > after {
+		t.Fatalf("write timing %+v, bounds %d..%d", second, before, after)
+	}
+	r.finishSentence(t, "Done: LINUX-1622.")
+}
+
+type actTimingCapture struct{ records chan slog.Record }
+
+func (*actTimingCapture) Enabled(context.Context, slog.Level) bool { return true }
+func (h *actTimingCapture) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "voice act timing" {
+		h.records <- r.Clone()
+	}
+	return nil
+}
+func (h *actTimingCapture) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *actTimingCapture) WithGroup(string) slog.Handler      { return h }
+
+func TestNilActTimingLogsNothingAndStillWrites(t *testing.T) {
+	h := &actTimingCapture{records: make(chan slog.Record, 4)}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(h))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	slog.Info("voice act timing", "event", "control")
+	receive(t, h.records) // control: the capture sees an act timing record
+	r := newRunnerRig(t)
+	r.enqueue(t, "one")
+	end, window := r.readback(t)
+	window <- end.Add(10 * time.Second)
+	receive(t, r.writer.writes)
+	r.finishSentence(t, "Done: LINUX-1622.")
+	deadline := time.After(3 * time.Second)
+	for r.set.Busy() {
+		select {
+		case <-deadline:
+			t.Fatal("runner did not finish")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	select {
+	case record := <-h.records:
+		t.Fatalf("nil timing hook logged %+v", record)
 	default:
 	}
 }

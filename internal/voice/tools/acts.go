@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/mail"
 	"strings"
 	"time"
 
@@ -39,9 +40,9 @@ type actArgs struct {
 func registerActHandlers(s *Set, cfg *Config) {
 	if cfg.Writer != nil {
 		definitions := []struct{ name, description, properties, required string }{
-			{"file_issue", "File an issue in a project. Supply requester only when the room identified the person who asked.", `"project":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"parent":{"type":"string"},"requester":{"type":"string"}`, `"project","title","body"`},
+			{"file_issue", "File an unassigned issue in a project. Supply requester only when the room identified the person who asked.", `"project":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"parent":{"type":"string"},"requester":{"type":"string"}`, `"project","title","body"`},
 			{"comment", "Write a comment on an issue. Supply requester only when the room identified the person who asked.", `"issue":{"type":"string"},"body":{"type":"string"},"requester":{"type":"string"}`, `"issue","body"`},
-			{"ask_person", "Open an ask addressed in text to the named person; it waits on the issue's assignee, or the project default. Supply requester only when known.", `"issue":{"type":"string"},"person":{"type":"string"},"question":{"type":"string"},"requester":{"type":"string"}`, `"issue","person","question"`},
+			{"ask_person", "Open an ask for a person using their email, not their name. First use people to find them. If there are zero or several matches, ask the room who they mean before calling ask_person. Supply requester only when known.", `"issue":{"type":"string"},"person":{"type":"string","description":"The chosen person's email from people"},"question":{"type":"string"},"requester":{"type":"string"}`, `"issue","person","question"`},
 			{"put_notes", "Put a summary of this meeting on an issue. Supply requester only when known.", `"issue":{"type":"string"},"requester":{"type":"string"}`, `"issue"`},
 		}
 		for _, d := range definitions {
@@ -77,8 +78,9 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 	case "ask_person":
 		a.Target = strings.TrimSpace(args.Issue)
 		a.Body = strings.TrimSpace(args.Question)
-		if a.Target == "" || a.For == "" || a.Body == "" {
-			return refusedResult("An issue, person and question are required.")
+		address, err := mail.ParseAddress(a.For)
+		if a.Target == "" || a.Body == "" || err != nil || address.Address != a.For || !strings.Contains(a.For, "@") {
+			return refusedResult("An issue, person's email and question are required. Use people to find the email.")
 		}
 	case "put_notes":
 		a.Target = strings.TrimSpace(args.Issue)
@@ -115,7 +117,7 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 	s.acts = append(s.acts, a)
 	waitsOn := ""
 	if a.Kind == "ask_person" {
-		waitsOn = "The issue's assignee, or the project's default if the issue has no assignee."
+		waitsOn = a.For
 	}
 	result := jsonResult(struct {
 		Status  string `json:"status"`
@@ -219,7 +221,7 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 	case "comment", "put_notes":
 		return cfg.Writer.Comment(ctx, a.Target, body)
 	case "ask_person":
-		return cfg.Writer.OpenAsk(ctx, a.Target, dispatch.NewAsk{Text: body})
+		return cfg.Writer.OpenAsk(ctx, a.Target, dispatch.NewAsk{Text: body, AskedOf: a.For})
 	default:
 		return dispatch.Created{}, errors.New("unknown act kind")
 	}

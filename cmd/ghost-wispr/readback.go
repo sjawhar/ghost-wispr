@@ -3,9 +3,9 @@ package main
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/tts"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -18,19 +18,19 @@ type readbackSpeaker struct {
 	output *audio.Output
 }
 
-func (s *readbackSpeaker) Say(ctx context.Context, text string) (time.Time, error) {
+func (s *readbackSpeaker) Say(ctx context.Context, text string) (monoclock.Stamp, error) {
 	if s.provider == nil || s.output == nil {
-		return time.Time{}, errors.New("readback: speaker is unavailable")
+		return monoclock.Stamp{}, errors.New("readback: speaker is unavailable")
 	}
 	speech, err := s.provider.Synthesize(ctx, tts.SpeechRequest{Text: text})
 	if err != nil {
-		return time.Time{}, err
+		return monoclock.Stamp{}, err
 	}
 	if speech == nil || len(speech.Audio) == 0 {
-		return time.Time{}, errors.New("readback: synthesis returned no audio")
+		return monoclock.Stamp{}, errors.New("readback: synthesis returned no audio")
 	}
 	if err := ctx.Err(); err != nil {
-		return time.Time{}, err
+		return monoclock.Stamp{}, err
 	}
 	// A sentence must own its speech end: queued voice audio otherwise
 	// makes Output report the first playback's owner for both playbacks.
@@ -48,21 +48,21 @@ func (s *readbackSpeaker) Say(ctx context.Context, text string) (time.Time, erro
 	s.output.Cancel(audio.InputVoice)
 	p := s.output.Begin(audio.InputVoice, owner)
 	if err := p.WriteAll(ctx, speech.Audio, speech.Format); err != nil {
-		return time.Time{}, err
+		return monoclock.Stamp{}, err
 	}
 	if err := p.Drain(ctx); err != nil {
-		return time.Time{}, err
+		return monoclock.Stamp{}, err
 	}
 	select {
 	case <-ctx.Done():
-		return time.Time{}, ctx.Err()
+		return monoclock.Stamp{}, ctx.Err()
 	case event := <-ended:
 		if event.Cancelled {
-			return time.Time{}, audio.ErrCancelled
+			return monoclock.Stamp{}, audio.ErrCancelled
 		}
 		if event.AudibleEnd.IsZero() {
-			return time.Time{}, tools.ErrNoAudibleEnd
+			return monoclock.Stamp{}, tools.ErrNoAudibleEnd
 		}
-		return event.AudibleEnd, nil
+		return monoclock.Stamp{Wall: event.AudibleEnd, Mono: event.AudibleEndMono}, nil
 	}
 }

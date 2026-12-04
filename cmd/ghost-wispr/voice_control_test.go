@@ -304,8 +304,9 @@ func TestTheEngineSwitchCrossesLoopAndSupervisorAtTheNextWake(t *testing.T) {
 
 // The declaration follows the two independent Dispatch and Envoy settings.
 func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
-	all := []string{"agents", "ask_agent", "dispatch_read", "dispatch_search", "past_meetings", "tell_agent", "transcript", "wispr_state"}
-	agentReads := []string{"agents", "ask_agent", "past_meetings", "tell_agent", "transcript", "wispr_state"}
+	all := []string{"agents", "ask_agent", "ask_person", "comment", "dispatch_read", "dispatch_search", "file_issue", "past_meetings", "people", "put_notes", "tell_agent", "transcript", "undo", "wispr_state"}
+	agentReads := []string{"agents", "ask_agent", "past_meetings", "tell_agent", "transcript", "undo", "wispr_state"}
+	dispatchOnly := []string{"ask_person", "comment", "dispatch_read", "dispatch_search", "file_issue", "past_meetings", "people", "put_notes", "transcript", "undo", "wispr_state"}
 	local := []string{"past_meetings", "transcript", "wispr_state"}
 	for _, tc := range []struct {
 		name, voice, token, url, envoyURL string
@@ -315,6 +316,7 @@ func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 		{"GPT-Live, no Dispatch token with Envoy", config.VoiceEngineGPTLive, "", "https://dispatch.example.test", "https://envoy.example.test", agentReads},
 		{"GPT-Live, malformed Envoy URL", config.VoiceEngineGPTLive, "", "", "not-a-url", agentReads},
 		{"GPT-Live, no Dispatch or Envoy", config.VoiceEngineGPTLive, "", "", "", local},
+		{"GPT-Live, Dispatch without Envoy", config.VoiceEngineGPTLive, "dispatch-token", "https://dispatch.example.test", "", dispatchOnly},
 		{"Deepgram, Dispatch and Envoy", config.VoiceEngineDGAgent, "dispatch-token", "https://dispatch.example.test", "https://envoy.example.test", all},
 		{"Deepgram, no Dispatch token with Envoy", config.VoiceEngineDGAgent, "", "https://dispatch.example.test", "https://envoy.example.test", agentReads},
 		{"Deepgram, no Dispatch or Envoy", config.VoiceEngineDGAgent, "", "", "", local},
@@ -327,7 +329,7 @@ func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 				capture: func() string { return captureCapturing },
 				engine:  func() string { return tc.voice },
 			}
-			set := voiceFunctions(unitDispatch(&cfg, slog.New(slog.DiscardHandler)), store, nil, state, newUnitAgents(&cfg, &envoyLifetime{}, slog.New(slog.DiscardHandler)))
+			set := voiceFunctions(unitDispatch(&cfg, slog.New(slog.DiscardHandler)), store, nil, state, newUnitAgents(&cfg, &envoyLifetime{}, slog.New(slog.DiscardHandler)), nil)
 			var got []string
 			for _, f := range set.Functions() {
 				got = append(got, f.Name)
