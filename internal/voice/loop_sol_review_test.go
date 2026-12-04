@@ -51,6 +51,49 @@ func TestReplacementVoiceTakesTheNextWake(t *testing.T) {
 	}
 }
 
+func TestTheEngineChangesAtTheNextExchange(t *testing.T) {
+	for _, keeps := range []bool{true, false} {
+		name := "Deepgram to GPT-Live"
+		if keeps {
+			name = "GPT-Live to Deepgram"
+		}
+		t.Run(name, func(t *testing.T) {
+			firstVoice := newFakeTalkVoice(keeps)
+			secondVoice := newFakeTalkVoice(!keeps)
+			selected := firstVoice
+			r := newLoopRig(t, keeps, func(cfg *LoopConfig, _ *loopRig) {
+				cfg.Voice = func() (Voice, error) { return selected, nil }
+			})
+			r.hear("Wispr, first question?", true)
+			var first *fakeTalk
+			select {
+			case first = <-firstVoice.opened:
+			case <-time.After(testWait):
+				t.Fatal("first voice did not open")
+			}
+			first.say(t, "First answer.")
+			selected = secondVoice
+			if first.isClosed() || !r.exchangeOpen() {
+				t.Fatal("changing engines interrupted the open exchange")
+			}
+			r.quiet()
+			r.hear("Wispr, second question?", true)
+			select {
+			case second := <-secondVoice.opened:
+				if second == first {
+					t.Fatal("the next exchange reused the previous voice")
+				}
+				second.say(t, "Second answer.")
+			case <-time.After(testWait):
+				t.Fatal("the selected engine did not open at the next wake")
+			}
+			if firstVoice.calls() != 1 || secondVoice.calls() != 1 {
+				t.Fatalf("opens: first %d, second %d; want one each", firstVoice.calls(), secondVoice.calls())
+			}
+		})
+	}
+}
+
 func TestFirstLateSpeechWordsKeepTheStartingExchange(t *testing.T) {
 	for _, nextWake := range []bool{false, true} {
 		name := "no next wake control"

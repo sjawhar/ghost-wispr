@@ -1,0 +1,570 @@
+package voice_test
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
+	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
+	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
+)
+
+// The rows here carry the names of c-dgagent's and c-tap's checks in
+// verification.md that run on the exchange loop over the Deepgram voice's
+// real session and dgagenttest's fake Voice Agent server, with the loop's
+// test clock.
+
+// --- the function set ---
+
+// heldTools is the function set: dispatch_read and transcript, each call
+// held until the test releases it or its context ends.
+type heldTools struct {
+	mu       sync.Mutex
+	calls    []tools.Call
+	ctxs     map[string]context.Context
+	releases map[string]chan tools.Result
+	ran      chan tools.Call
+}
+
+func newHeldTools() *heldTools {
+	return &heldTools{ctxs: map[string]context.Context{}, releases: map[string]chan tools.Result{}, ran: make(chan tools.Call, 8)}
+}
+
+func (*heldTools) Functions() []tools.Function {
+	params := json.RawMessage(`{"type":"object","properties":{"ref":{"type":"string"}},"additionalProperties":false}`)
+	return []tools.Function{
+		{Name: "dispatch_read", Description: "Read a Dispatch item.", Parameters: params},
+		{Name: "transcript", Description: "Read the meeting's transcript.", Parameters: params},
+	}
+}
+
+func (f *heldTools) release(id string) chan tools.Result {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ch := f.releases[id]
+	if ch == nil {
+		ch = make(chan tools.Result, 1)
+		f.releases[id] = ch
+	}
+	return ch
+}
+
+//nolint:gocritic // hugeParam: Tools.Run's contract passes the call by value.
+func (f *heldTools) Run(ctx context.Context, c tools.Call) tools.Result {
+	release := f.release(c.ID)
+	f.mu.Lock()
+	f.calls = append(f.calls, c)
+	f.ctxs[c.ID] = ctx
+	f.mu.Unlock()
+	f.ran <- c
+	select {
+	case r := <-release:
+		return r
+	case <-ctx.Done():
+		return tools.Result{Output: `{"error":"cancelled"}`, Status: tools.StatusCancelled}
+	}
+}
+
+func (*heldTools) Heard(string, time.Time)    {}
+func (*heldTools) Busy() bool                 { return false }
+func (*heldTools) Sending() bool              { return false }
+func (*heldTools) SetActHooks(tools.ActHooks) {}
+func (*heldTools) Cancel(string)              {}
+
+// answer releases call id with an ok result.
+func (f *heldTools) answer(id string) {
+	f.release(id) <- tools.Result{Output: `{"status":"in review"}`, Status: tools.StatusOK}
+}
+
+func (f *heldTools) waitRun(t *testing.T) tools.Call {
+	t.Helper()
+	select {
+	case c := <-f.ran:
+		return c
+	case <-time.After(liveWait):
+		t.Fatal("no function ran")
+		return tools.Call{}
+	}
+}
+
+func (f *heldTools) ctxOf(id string) context.Context {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ctxs[id]
+}
+
+// --- the fake Voice Agent server's side ---
+
+// dgConn is one Voice Agent connection as the fake server keeps it: its
+// Settings, and every message after them with when it came.
+type dgConn struct {
+	*dgagenttest.Conn
+	settings dgagenttest.SettingsMessage
+	obs      *observed
+
+	mu     sync.Mutex
+	frames []dgagenttest.Frame
+}
+
+func (c *dgConn) collect() {
+	for {
+		select {
+		case f := <-c.Frames():
+			c.keep(f)
+		case <-c.Done():
+			for {
+				select {
+				case f := <-c.Frames():
+					c.keep(f)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+func (c *dgConn) keep(f dgagenttest.Frame) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.frames = append(c.frames, f)
+}
+
+// got is every text message of type kind so far.
+func (c *dgConn) got(kind string) []dgagenttest.Frame {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []dgagenttest.Frame
+	for _, f := range c.frames {
+		if !f.Binary && f.Type == kind {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// responses is the id of every FunctionCallResponse so far.
+func (c *dgConn) responses() []string {
+	var ids []string
+	for _, f := range c.got(dgagenttest.FunctionCallResponse) {
+		var r dgagenttest.Response
+		_ = json.Unmarshal(f.Raw, &r)
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
+// samples is every sample of room audio the server received.
+func (c *dgConn) samples() []int16 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []int16
+	for _, f := range c.frames {
+		if f.Binary {
+			for j := 0; j+1 < len(f.Raw); j += 2 {
+				out = append(out, int16(binary.LittleEndian.Uint16(f.Raw[j:])))
+			}
+		}
+	}
+	return out
+}
+
+// closed reports whether the session's side of the connection has gone.
+func (c *dgConn) closed() bool {
+	select {
+	case <-c.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+// answer has the agent say text in 100 ms of audio, and returns once the
+// loop handled the speech's end.
+func (c *dgConn) answer(t *testing.T, text string) {
+	t.Helper()
+	n := c.obs.count(voice.SpeechEnded)
+	c.ConversationText("assistant", text)
+	c.Samples(tone(100 * time.Millisecond))
+	c.AgentAudioDone()
+	waitUntil(t, "the loop to handle the end of the agent's "+text, func() bool { return c.obs.count(voice.SpeechEnded) > n })
+}
+
+// call has the agent call dispatch_read as id.
+func (c *dgConn) call(id string) {
+	c.FunctionCallRequest(dgagenttest.Call{ID: id, Name: "dispatch_read", Arguments: `{"ref":"dispatch://INFRA-1027"}`, ClientSide: true})
+}
+
+// --- the loop's side ---
+
+// dgVoice is the Deepgram voice, each conversation observed, or wrapped by
+// wrap for a check's control.
+type dgVoice struct {
+	*dgagent.Agent
+	r *dgRig
+}
+
+func (v dgVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation, error) {
+	c, err := v.Agent.Open(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	o := observe(c, v.r.ignoreHold, false, nil)
+	v.r.opened <- o
+	if v.r.wrap != nil {
+		return v.r.wrap(o), nil
+	}
+	return o, nil
+}
+
+// closesAtTheEnd is a conversation that closes itself as its exchange ends
+// (its input muted): the control of a voice that does not stay open for a
+// pending call.
+type closesAtTheEnd struct{ *observed }
+
+func (c closesAtTheEnd) Mute(muted bool) error {
+	if muted {
+		return c.Close()
+	}
+	return c.observed.Mute(false)
+}
+
+// dgRig is the exchange loop over the Deepgram voice's real session and the
+// fake Voice Agent server, in recorder session sess-1, on the loop's clock.
+type dgRig struct {
+	t      *testing.T
+	clock  *voice.LoopClock
+	server *dgagenttest.Server
+	out    *audio.Output
+	tap    *voice.Tap
+	tools  *heldTools
+	l      *voice.Loop
+	opened chan *observed
+	wrap   func(*observed) voice.Conversation
+	// ignoreHold breaks the session on purpose, for a check's control: it
+	// ignores HoldAudio(true).
+	ignoreHold bool
+
+	mu       sync.Mutex
+	closings int
+	start    float64
+	lines    []string
+	speeches []audio.SpeechEvent
+}
+
+func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
+	t.Helper()
+	r := &dgRig{
+		t: t, clock: voice.NewLoopClock(time.Now()), server: dgagenttest.NewServer(t), tap: voice.NewTap(),
+		tools: newHeldTools(), opened: make(chan *observed, 4),
+	}
+	if change != nil {
+		change(r)
+	}
+	a, err := dgagent.New(&dgagent.Config{APIKey: "fake", URL: r.server.URL()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &voice.PacedDevice{}, 48000, nil }})
+	t.Cleanup(func() { _ = r.out.Close() })
+	t.Cleanup(r.out.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input != audio.InputVoice {
+			return
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.speeches = append(r.speeches, e)
+	}))
+	r.l = voice.NewLoopOn(&voice.LoopConfig{
+		Voice:          func() (voice.Voice, error) { return dgVoice{Agent: a, r: r}, nil },
+		Tools:          r.tools,
+		Tap:            r.tap,
+		Output:         r.out,
+		Detector:       transcript.New([]string{"Wispr", "Ghost Wispr"}),
+		Session:        func() string { return "sess-1" },
+		SessionMark:    func() (string, uint64) { return "sess-1", 1 },
+		SessionOfStart: func(uint64) string { return "sess-1" },
+		Timing: func(event, _ string, _ monoclock.Stamp, _ ...any) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.lines = append(r.lines, event)
+		},
+	}, r.clock)
+	t.Cleanup(r.l.Close)
+	return r
+}
+
+// hear gives the loop a final transcript of text that arrives now, its words
+// captured 0.2 s apart.
+func (r *dgRig) hear(text string) {
+	r.mu.Lock()
+	closings, start := r.closings, r.start
+	r.start += 5
+	r.mu.Unlock()
+	now := r.clock.Now()
+	fields := strings.Fields(text)
+	tr := &voice.Transcript{Text: text, IsFinal: true, SpeechFinal: true, Closings: closings, GateOpen: true, At: now, Mono: monoclock.Now().Mono}
+	for i, w := range fields {
+		at := now.Add(-time.Duration(len(fields)-i) * 200 * time.Millisecond)
+		ws := start + 0.2*float64(i)
+		tr.Words = append(tr.Words, voice.Word{Text: w, Start: ws, End: ws + 0.15, At: at})
+	}
+	if len(tr.Words) > 0 {
+		tr.From, tr.FromExact = tr.Words[0].At, true
+	}
+	r.l.OnTranscript(tr)
+}
+
+// wake says "Wispr, question" and returns the session it opens.
+func (r *dgRig) wake(question string) *dgConn {
+	r.t.Helper()
+	r.hear("Wispr, " + question)
+	conn := r.server.Connection(r.t)
+	c := &dgConn{Conn: conn, settings: conn.Start(r.t)}
+	select {
+	case c.obs = <-r.opened:
+	case <-time.After(liveWait):
+		r.t.Fatal("the loop did not get the opened session")
+	}
+	go c.collect()
+	return c
+}
+
+// quiet runs the clock past the quiet that ends an exchange.
+func (r *dgRig) quiet() { r.clock.Advance(voice.LoopQuietWait + 100*time.Millisecond) }
+
+func (r *dgRig) closeGate() {
+	r.mu.Lock()
+	r.closings++
+	n := r.closings
+	r.mu.Unlock()
+	r.l.GateClosed(n)
+}
+
+// writeTap writes n samples of marker base to the tap, in 250 ms buffers.
+func (r *dgRig) writeTap(n int, base int16) {
+	r.t.Helper()
+	for off := 0; off < n; off += voice.TapRate / 4 {
+		size := min(voice.TapRate/4, n-off)
+		b := make([]byte, 2*size)
+		for i := range size {
+			binary.LittleEndian.PutUint16(b[2*i:], uint16(base+int16(i%1000)))
+		}
+		if _, err := r.tap.Write(b); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+}
+
+func (r *dgRig) voiceStarts() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, e := range r.speeches {
+		if e.Started {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *dgRig) cancelledSpeech() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.ContainsFunc(r.speeches, func(e audio.SpeechEvent) bool { return !e.Started && e.Cancelled })
+}
+
+func (r *dgRig) timing() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.lines)
+}
+
+// --- c-dgagent ---
+
+// lateResultReachesTheAgent has the agent call a function, say a word and
+// fall quiet until its exchange ends, and the result come 15 s after that
+// word: it says what kept the result from Deepgram, or played the agent's
+// answer to it on the speaker, or "" when the result reached it on the open
+// session, the answer was held, and the session closed once it was said.
+func lateResultReachesTheAgent(t *testing.T, r *dgRig) string {
+	t.Helper()
+	c := r.wake("what is happening with INFRA-1027?")
+	c.call("fc_1")
+	r.tools.waitRun(t)
+	c.answer(t, "Let me check.")
+	r.quiet()
+	waitUntil(t, "the exchange to end", c.obs.held)
+	r.clock.Advance(15*time.Second - voice.LoopQuietWait - 100*time.Millisecond)
+	if c.closed() {
+		return "the session closed before the result came, 15 s after the agent's last word"
+	}
+	r.tools.answer("fc_1")
+	deadline := time.Now().Add(liveWait)
+	for !slices.Contains(c.responses(), "fc_1") {
+		if c.closed() || time.Now().After(deadline) {
+			return "fc_1's result, 15 s after the agent's last word, never reached Deepgram"
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The answer comes past the exchange's end: held, its words reported,
+	// and nothing of it on the speaker.
+	n, started := c.obs.count(voice.Said), r.voiceStarts()
+	c.ConversationText("assistant", "It is in review.")
+	c.Samples(tone(100 * time.Millisecond))
+	c.AgentAudioDone()
+	waitUntil(t, "the loop to handle the held answer's words", func() bool { return c.obs.count(voice.Said) > n })
+	time.Sleep(300 * time.Millisecond) // the speaker would have begun 100 ms of audio by now
+	if r.voiceStarts() > started {
+		return `the late answer "It is in review." played after its exchange ended`
+	}
+	r.clock.Advance(time.Second) // past the answer's words settling (real time)
+	waitUntil(t, "the answer to end the call", func() bool { return c.obs.Pending() == 0 })
+	r.clock.Advance(voice.LoopCheckEvery)
+	select {
+	case <-c.Done():
+	case <-time.After(liveWait):
+		return "the session stayed open once nothing was pending"
+	}
+	return ""
+}
+
+// TestASessionStaysOpenWhileACallIsPending fails if the Deepgram session
+// closes at its exchange's end while a call is pending, so a result that
+// comes 15 s after the agent's last word never reaches the model, or if the
+// answer to it plays, or the session stays open once it answered. Its
+// controls are a session that closes as its exchange ends, whose lost result
+// the check must name, and one that ignores HoldAudio, whose played answer it
+// must name.
+func TestASessionStaysOpenWhileACallIsPending(t *testing.T) {
+	if got := lateResultReachesTheAgent(t, newDGRig(t, nil)); got != "" {
+		t.Fatal(got)
+	}
+	t.Run("control: a session closed at its exchange's end", func(t *testing.T) {
+		got := lateResultReachesTheAgent(t, newDGRig(t, func(r *dgRig) {
+			r.wrap = func(o *observed) voice.Conversation { return closesAtTheEnd{o} }
+		}))
+		if !strings.Contains(got, "fc_1") && !strings.Contains(got, "closed") {
+			t.Fatalf("the check passed a session closed at its exchange's end: %q", got)
+		}
+	})
+	t.Run("control: a session that ignores HoldAudio", func(t *testing.T) {
+		got := lateResultReachesTheAgent(t, newDGRig(t, func(r *dgRig) { r.ignoreHold = true }))
+		if !strings.Contains(got, "played") {
+			t.Fatalf("the check passed a session whose late answer played: %q", got)
+		}
+	})
+}
+
+// TestAFollowUp7sAfterTheAgentIsHeard fails if a follow-up with no wake
+// phrase, 7.4 s after the agent's last word, does not reach Deepgram, or a
+// call's heard text, or if the room's audio stops 9 s after it.
+func TestAFollowUp7sAfterTheAgentIsHeard(t *testing.T) {
+	r := newDGRig(t, nil)
+	c := r.wake("what is happening?")
+	c.answer(t, "It is in review.")
+	r.clock.Advance(7400 * time.Millisecond)
+	r.hear("And when does it ship?")
+	r.writeTap(voice.TapRate/4, 30000)
+	waitUntil(t, "the follow-up's audio at Deepgram", func() bool { return hasMarker(c.samples(), 30000) })
+	c.call("fc_1")
+	if call := r.tools.waitRun(t); !strings.Contains(call.Heard, "when does it ship") {
+		t.Errorf("the call heard %q, want the follow-up in it", call.Heard)
+	}
+	r.clock.Advance(9 * time.Second)
+	r.writeTap(voice.TapRate/4, -30000)
+	waitUntil(t, "the room's audio 9 s after the follow-up", func() bool { return hasMarker(c.samples(), -30000) })
+}
+
+// TestAChainedLateCallKeepsItsExchange fails if a call the agent chains
+// after its first call's result, once that exchange ended and a second one
+// runs on a second session, takes the newer exchange or its heard text.
+func TestAChainedLateCallKeepsItsExchange(t *testing.T) {
+	r := newDGRig(t, nil)
+	first := r.wake("what is happening with INFRA-1027?")
+	first.call("fc_1")
+	call1 := r.tools.waitRun(t)
+	r.quiet()
+	waitUntil(t, "the first exchange to end", first.obs.held)
+	second := r.wake("and what is the budget?")
+	if first.closed() {
+		t.Fatal("control: the first session closed; both must be open")
+	}
+	r.tools.answer("fc_1")
+	waitUntil(t, "fc_1's result at Deepgram", func() bool { return slices.Contains(first.responses(), "fc_1") })
+	first.call("fc_2") // chained on fc_1's result
+	call2 := r.tools.waitRun(t)
+	if call2.ID != "fc_2" {
+		t.Fatalf("ran %s, want fc_2", call2.ID)
+	}
+	if call2.Exchange != call1.Exchange || call2.Heard != call1.Heard || !call2.HeardFrom.Equal(call1.HeardFrom) {
+		t.Errorf("fc_2 took exchange %d heard %q from %v, want fc_1's exchange %d heard %q from %v",
+			call2.Exchange, call2.Heard, call2.HeardFrom, call1.Exchange, call1.Heard, call1.HeardFrom)
+	}
+	if strings.Contains(call2.Heard, "budget") {
+		t.Errorf("fc_2 heard the second exchange's %q", call2.Heard)
+	}
+	second.call("fc_3")
+	if call3 := r.tools.waitRun(t); call3.Exchange == call1.Exchange || !strings.Contains(call3.Heard, "budget") {
+		t.Errorf("control: the second session's call took exchange %d heard %q, want the second exchange, apart from fc_1's %d",
+			call3.Exchange, call3.Heard, call1.Exchange)
+	}
+	if second.closed() {
+		t.Error("the second session closed")
+	}
+}
+
+// --- c-tap ---
+
+// deepgramClosesOnConsent is c-tap's Deepgram row of
+// TestExchangeClosesOnEveryConsentEvent: the consent event do must close
+// the session's socket within 500 ms, cut its speech, end its running call
+// and answer no call after it, with a stop line.
+func deepgramClosesOnConsent(t *testing.T, do func(*dgRig)) {
+	t.Helper()
+	r := newDGRig(t, nil)
+	c := r.wake("what is happening?")
+	c.call("fc_1")
+	r.tools.waitRun(t)
+	c.ConversationText("assistant", "Here is a long answer.")
+	c.Samples(tone(3 * time.Second))
+	waitUntil(t, "the agent speaking on the speaker", func() bool { return r.voiceStarts() > 0 })
+	at := time.Now()
+	do(r)
+	select {
+	case <-c.Done():
+		if d := time.Since(at); d > 500*time.Millisecond {
+			t.Errorf("the socket closed %v after the consent event, more than 500 ms", d)
+		}
+	case <-time.After(liveWait):
+		t.Fatal("the session's socket stayed open after the consent event")
+	}
+	waitUntil(t, "the speaker to cut the agent's speech", r.cancelledSpeech)
+	waitUntil(t, "the running call's context to end", func() bool { return r.tools.ctxOf("fc_1").Err() != nil })
+	if got := c.responses(); len(got) > 0 {
+		t.Errorf("a call was answered after the consent event: %v", got)
+	}
+	if !slices.Contains(r.timing(), "stop") {
+		t.Errorf("timing lines %v, want a stop line", r.timing())
+	}
+}
+
+// deepgramConsentEvents are the consent events of c-tap.
+var deepgramConsentEvents = []struct {
+	name string
+	do   func(*dgRig)
+}{
+	{"gate closing", func(r *dgRig) { r.closeGate() }},
+	{"Jabra press", func(r *dgRig) { r.l.Stop("Jabra button") }},
+	{"shutdown", func(r *dgRig) { r.l.Close() }},
+}
