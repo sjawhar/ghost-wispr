@@ -313,6 +313,46 @@ func TestScoreLabelsMissingSpeakerIDsFailControlAndStability(t *testing.T) {
 	}
 }
 
+// TestMeasureLabelsAMissingSpeakerInsideAKnownTurnFailsStability fails if a
+// turn's label is only its majority label: here a quarter second with no
+// speaker opens A's first turn after the reconnect, under A's label for the
+// rest of the turn, with the control trusted and confusion at 10.6 %. A turn
+// side that holds a word with no speaker has no label, so A's labels cannot
+// be shown kept across the reconnect, and the run does not pass.
+func TestMeasureLabelsAMissingSpeakerInsideAKnownTurnFailsStability(t *testing.T) {
+	var words []api.Word
+	for _, word := range stableMeetingWords {
+		speaker := word.Speaker
+		if word.From == 20 && word.To == 25 {
+			words = append(words,
+				api.Word{Word: "word", Start: 20, End: 20.25},
+				api.Word{Word: "word", Start: 20.25, End: 25, Speaker: &speaker})
+			continue
+		}
+		words = append(words, api.Word{Word: "word", Start: word.From, End: word.To, Speaker: &speaker})
+	}
+	results := &labelsResults{}
+	if err := results.Message(&api.MessageResponse{IsFinal: true, Channel: api.Channel{Alternatives: []api.Alternative{{Transcript: "words", Words: words}}}}); err != nil {
+		t.Fatal(err)
+	}
+	audio := labelsMeasurementAudio(t)
+
+	var out bytes.Buffer
+	code := runMeasureLabelsFor([]string{"-status-url", safeMeasureStatus(t), "-audio", audio, "-vendors", "deepgram"}, &out, &out,
+		labelsStreamFunc(func(context.Context, string, *measurementStatus) (labelsRun, error) {
+			return meetingRun(results.appendWords(nil)), nil
+		}))
+
+	if code == 0 || strings.Contains(out.String(), "\nPASS\n") {
+		t.Fatalf("a missing speaker inside A's turn after the reconnect passed:\n%s", out.String())
+	}
+	for _, want := range []string{"speaker_confusion=0.106 control=trusted", "reconnect=unlabelled"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+}
+
 // fakeLabelsSocket is a Deepgram socket that counts the samples it takes. On
 // Finalize it returns its words as Deepgram's final reply to it; a graceful
 // close then closes the stream, or returns closeErr.

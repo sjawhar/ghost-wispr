@@ -55,9 +55,11 @@ func (c labelComparison) failed() bool {
 
 // speakerLabels is the label Deepgram gave each turn of one hand-labelled
 // speaker, in time order, before and after the reconnect: the label over most
-// of the time in that turn that the speaker spoke alone. A turn that crosses
-// the reconnect has a label on each side of it; a side of a turn with no
-// final word while the speaker spoke alone has none.
+// of the time in that turn that the speaker spoke alone, or no speaker
+// (noDeepgramSpeaker) when any of that time holds a word with no speaker, so
+// a majority never hides a missing one. A turn that crosses the reconnect has
+// a label on each side of it; a side of a turn with no final word while the
+// speaker spoke alone has none.
 type speakerLabels struct {
 	speaker       string
 	before, after []int
@@ -294,14 +296,25 @@ func scoreLabels(reference []handLabel, words []labelWord, reconnectAt float64) 
 		labelled.speaker = name
 		for turn := range turns[s] {
 			if weights := alone[turnSide{s, turn, 0}]; weights != nil {
-				labelled.before = append(labelled.before, labels[dominantLabel(weights)])
+				labelled.before = append(labelled.before, turnLabel(weights, labels))
 			}
 			if weights := alone[turnSide{s, turn, 1}]; weights != nil {
-				labelled.after = append(labelled.after, labels[dominantLabel(weights)])
+				labelled.after = append(labelled.after, turnLabel(weights, labels))
 			}
 		}
 	}
 	return score
+}
+
+// turnLabel is a turn side's label from the time each label covers in it:
+// no speaker when any word in it has none, else the label over most of it.
+func turnLabel(weights []float64, labels []int) int {
+	for l, label := range labels {
+		if label == noDeepgramSpeaker && weights[l] > 0 {
+			return noDeepgramSpeaker
+		}
+	}
+	return labels[dominantLabel(weights)]
 }
 
 // labelsSpan is a stretch of time, in seconds from the meeting's start.
