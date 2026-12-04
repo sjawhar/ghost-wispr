@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -137,5 +138,96 @@ func TestDeletedReplyEventStaysErasedAfterRestart(t *testing.T) {
 	item.SessionID = "new"
 	if id, inserted, err := store.AddVoiceItem(item); inserted || !errors.Is(err, ErrVoiceItemErased) {
 		t.Fatalf("after restart redelivery = %d, %v, %v; want erased", id, inserted, err)
+	}
+}
+
+// Old session-scoped uniqueness allowed the same event in two meetings.
+// Migration must retain both rows and their event IDs, but route a redelivery
+// to the first row. Deleting either row must tombstone the event.
+func TestReplyMigrationPreservesCrossSessionDuplicates(t *testing.T) {
+	for _, tc := range []struct {
+		deleted string
+		session bool
+	}{{"old", false}, {"new", false}, {"old", true}, {"new", true}} {
+		name := tc.deleted + "-row"
+		if tc.session {
+			name = tc.deleted + "-session"
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "voice.db")
+			store, err := NewSQLiteStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recordSessions(t, store, "old", "new", "later")
+			if _, err := store.DB().Exec(`
+				DROP INDEX idx_voice_record_reply_event;
+				CREATE UNIQUE INDEX idx_voice_record_reply_event ON voice_record(session_id, event_id) WHERE kind = 'reply';
+				DELETE FROM migrations WHERE name = 'voice-reply-events-global';
+			`); err != nil {
+				t.Fatal(err)
+			}
+			first := VoiceItem{SessionID: "old", At: recordStarted, Kind: "reply", EventID: "same-event", Text: "original words"}
+			firstID := addVoiceItem(t, store, first)
+			second := first
+			second.SessionID, second.Text = "new", "different preserved words"
+			secondID := addVoiceItem(t, store, second)
+			beforeOld, err := store.VoiceItems("old")
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeNew, err := store.VoiceItems("new")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			store, err = NewSQLiteStore(path)
+			if err != nil {
+				t.Fatalf("open old database with legal duplicates: %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			for id, before := range map[string][]VoiceItem{"old": beforeOld, "new": beforeNew} {
+				after, err := store.VoiceItems(id)
+				if err != nil || !reflect.DeepEqual(after, before) {
+					t.Fatalf("%s rows after migration = %+v, %v; want %+v", id, after, err, before)
+				}
+			}
+			first.SessionID = "later"
+			if got, inserted, err := store.AddVoiceItem(first); err != nil || inserted || got != firstID {
+				t.Fatalf("redelivery = %d, %v, %v; want original %d", got, inserted, err, firstID)
+			}
+			deleteID := firstID
+			if tc.deleted == "new" {
+				deleteID = secondID
+			}
+			if tc.session {
+				_, err = store.DB().Exec(`DELETE FROM sessions WHERE id = ?`, tc.deleted)
+			} else {
+				_, err = store.DB().Exec(`DELETE FROM voice_record WHERE id = ?`, deleteID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			store, err = NewSQLiteStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, inserted, err := store.AddVoiceItem(first); inserted || !errors.Is(err, ErrVoiceItemErased) {
+				t.Fatalf("redelivery after deletion = inserted %v, %v; want erased", inserted, err)
+			}
+			kept := "old"
+			if tc.deleted == "old" {
+				kept = "new"
+			}
+			rows, err := store.VoiceItems(kept)
+			if err != nil || len(rows) != 1 || rows[0].EventID != "same-event" {
+				t.Fatalf("other row after deletion = %+v, %v; want it intact", rows, err)
+			}
+		})
 	}
 }

@@ -755,15 +755,13 @@ func (s *Session) Send(ctx context.Context, request *SendRequest) (SendResult, e
 	return SendResult{EventID: answer.EventID, RecipientState: SessionState(answer.RecipientState), State: answer.State, Duplicate: answer.Duplicate}, nil
 }
 
-// Close stops the heartbeat, cancels and waits within ctx for each
-// registration and relay frame under way, which may save the resume point
-// (an interrupted frame is answered nak and comes again), removes this
-// process's registration and closes the NATS connection, all within ctx. At
-// ctx's end it returns ctx's cause: the work still under way ends behind it,
-// and a store write it makes after the unit closed its store is refused
-// there (storage); the registration is not removed; and the connection's
-// close, which flushes to a peer that may have stopped reading, goes on
-// behind it too, each of its writes bounded by natsWriteTimeout (closeConn).
+// Close stops the heartbeat and cancels the session's work. It waits within
+// ctx for registrations and relay frames to finish before deregistering. If
+// the deadline expires, it attempts deregistration behind the caller, then
+// repeats it after the work ends in case a registration was in flight.
+// Both deletes name this client instance so they cannot remove a newer one.
+// A store write still under way after shutdown is refused by the closed store.
+// The NATS close is also bounded by ctx (closeConn).
 func (s *Session) Close(ctx context.Context) error {
 	s.mu.Lock()
 	if s.closed {
@@ -783,10 +781,27 @@ func (s *Session) Close(ctx context.Context) error {
 	}()
 	select {
 	case <-ended:
+		if ctx.Err() == nil {
+			err := s.do(ctx, http.MethodDelete, "/v1/sessions/"+s.cfg.SessionID, url.Values{"client_instance_id": {s.clientInstanceID}}, nil, nil)
+			if ctx.Err() == nil {
+				return err
+			}
+		}
 	case <-ctx.Done():
-		return fmt.Errorf("envoy: the session's work still runs at its close's deadline: %w", context.Cause(ctx))
 	}
-	return s.do(ctx, http.MethodDelete, "/v1/sessions/"+s.cfg.SessionID, url.Values{"client_instance_id": {s.clientInstanceID}}, nil, nil)
+	go func() {
+		remove := func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := s.do(cleanupCtx, http.MethodDelete, "/v1/sessions/"+s.cfg.SessionID, url.Values{"client_instance_id": {s.clientInstanceID}}, nil, nil); err != nil {
+				s.logger.Warn("envoy session could not remove its registration after close", "error", err)
+			}
+		}
+		remove()
+		<-ended
+		remove()
+	}()
+	return fmt.Errorf("envoy: the session's close exceeded its deadline: %w", context.Cause(ctx))
 }
 
 // closeConn closes conn, which may be nil, and waits for the close within

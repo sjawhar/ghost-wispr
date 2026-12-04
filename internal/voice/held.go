@@ -95,7 +95,7 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 		l.mu.Unlock()
 	}
 	item.Held = item.SessionID == sessionID && sessionID != ""
-	_, inserted, err := rec.AddVoiceItem(item)
+	id, inserted, err := rec.AddVoiceItem(item)
 	if errors.Is(err, storage.ErrVoiceItemErased) {
 		return nil
 	}
@@ -104,7 +104,36 @@ func (l *Loop) Deliver(ctx context.Context, message *envoy.Message) error {
 			l.cfg.Notify(EventRecordUpdated, item.SessionID)
 		}
 		if item.Held {
-			l.announceHeld(item.SessionID)
+			// The recorder may have ended the session after sessionNow was
+			// read and stored this reply with Held cleared.
+			var persisted storage.VoiceItem
+			var found bool
+			var readErr error
+			if item.EventID != "" {
+				persisted, found, readErr = rec.VoiceReplyByEvent(item.EventID)
+			} else {
+				var items []storage.VoiceItem
+				items, readErr = rec.VoiceItems(item.SessionID)
+				for i := range items {
+					if items[i].ID == id && items[i].Kind == "reply" {
+						persisted, found = items[i], true
+						break
+					}
+				}
+			}
+			if errors.Is(readErr, storage.ErrVoiceItemErased) {
+				return nil
+			}
+			if readErr != nil {
+				return fmt.Errorf("voice: read delivered reply: %w", readErr)
+			}
+			if !found {
+				return errors.New("voice: stored reply disappeared")
+			}
+			item = persisted
+			if item.Held {
+				l.announceHeld(item.SessionID)
+			}
 		}
 	}
 	if err != nil {

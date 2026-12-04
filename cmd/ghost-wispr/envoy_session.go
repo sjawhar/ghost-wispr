@@ -68,7 +68,15 @@ func startEnvoySession(ctx context.Context, url string, state envoy.EnvoyState, 
 		}
 	}()
 	closeSession := func(ctx context.Context, session envoySession) {
-		beforeClose(ctx)
+		beforeClosed := make(chan struct{})
+		go func() {
+			defer close(beforeClosed)
+			beforeClose(ctx)
+		}()
+		select {
+		case <-beforeClosed:
+		case <-ctx.Done():
+		}
 		closeCtx, done := context.WithTimeout(ctx, 5*time.Second)
 		defer done()
 		if err := session.Close(closeCtx); err != nil {

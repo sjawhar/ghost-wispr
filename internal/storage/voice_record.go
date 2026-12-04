@@ -111,13 +111,14 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 	from, to := optionalTime(item.HeardFrom), optionalTime(item.HeardTo)
 	// One statement: a deletion commits wholly before it or after it.
 	result, err := s.db.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held)
-		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END
 		WHERE (NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?))
 		  AND (? != 'reply' OR ? = '' OR NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = ?))
 		ON CONFLICT DO NOTHING`,
 		item.SessionID, item.Exchange, questionTime(item.At), from, to, item.Kind,
 		optionalText(item.Name), optionalText(item.Act), optionalText(item.Status), optionalText(item.Target), optionalText(item.Link),
-		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held,
+		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held, item.SessionID,
 		spoken, item.SessionID, to, from, item.Kind, item.EventID, item.EventID)
 	if err != nil {
 		return 0, false, fmt.Errorf("%s: %w", what, err)
@@ -166,7 +167,9 @@ func (s *SQLiteStore) SetVoiceItemText(id int64, text string) error {
 
 // VoiceItems lists session sessionID's rows by exchange, then as they came.
 func (s *SQLiteStore) VoiceItems(sessionID string) ([]VoiceItem, error) {
-	rows, err := s.db.Query(`SELECT `+voiceItemColumns+` FROM voice_record WHERE session_id = ? ORDER BY exchange, at, id`, sessionID)
+	rows, err := s.db.Query(`SELECT id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text,
+		COALESCE(event_id, (SELECT event_id FROM voice_reply_duplicate_events WHERE voice_record_id = voice_record.id)),
+		reply_to, held FROM voice_record WHERE session_id = ? ORDER BY exchange, at, id`, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("list the voice record of session %s: %w", sessionID, err)
 	}

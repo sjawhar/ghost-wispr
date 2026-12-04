@@ -180,3 +180,63 @@ func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) 
 		})
 	}
 }
+
+func TestEnvoyStopClosesSessionWhenBeforeCloseIsBlocked(t *testing.T) {
+	natsURL, _ := localNATS(t)
+	deleted := make(chan string, 1)
+	listener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deleted <- r.URL.Query().Get("client_instance_id")
+		}
+		_, _ = fmt.Fprint(w, `{}`)
+	}))
+	defer listener.Close()
+	original := openEnvoySession
+	t.Cleanup(func() { openEnvoySession = original })
+	openEnvoySession = func(ctx context.Context, l *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
+		local := *cfg
+		local.NATSURL = natsURL
+		return envoy.OpenSession(ctx, l, &local)
+	}
+	opened := make(chan struct{})
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	stop, err := startEnvoySession(context.Background(), listener.URL, envoy.EnvoyState{SessionID: "close-test"}, discardLogger, nil,
+		func(envoySession) { close(opened) },
+		func(context.Context) { close(entered); <-release })
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("control: session did not open")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); stop(ctx) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("control: beforeClose did not start")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("beforeClose held the stop past its deadline")
+	}
+	select {
+	case instance := <-deleted:
+		if instance == "" {
+			t.Error("DELETE did not identify the closing instance")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("session was not deregistered while beforeClose was blocked")
+	}
+	select {
+	case <-deleted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session cleanup did not finish")
+	}
+}

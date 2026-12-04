@@ -2,8 +2,11 @@ package envoy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -280,6 +283,136 @@ func TestCloseStopsWaitingAtItsDeadlineWhileAResumeWriteWaits(t *testing.T) {
 				case <-time.After(5 * time.Second):
 					t.Fatal("the resume write did not end")
 				}
+			}
+		})
+	}
+}
+
+// The listener retains a different client instance when a delayed close
+// arrives, just as its conditional DELETE does.
+func TestCloseDeregistersWhileWorkIsBlocked(t *testing.T) {
+	for _, work := range []string{"frame", "resume", "registration"} {
+		t.Run(work, func(t *testing.T) {
+			var mu sync.Mutex
+			var current string
+			var registrations int
+			deleted := make(chan string, 4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch r.Method {
+				case http.MethodPost:
+					if r.URL.Path != "/v1/interests/subscribe" {
+						t.Errorf("registration path = %q", r.URL.Path)
+					}
+					var body struct {
+						Instance string `json:"client_instance_id"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Errorf("decode registration: %v", err)
+					}
+					current = body.Instance
+					registrations++
+					_, _ = fmt.Fprintf(w, `{"delivery":{"stream_id":"stream-A","consumer_start":%d}}`, registrations)
+				case http.MethodDelete:
+					if r.URL.Path != "/v1/sessions/close-test" {
+						t.Errorf("DELETE path = %q", r.URL.Path)
+					}
+					instance := r.URL.Query().Get("client_instance_id")
+					if current == instance {
+						current = ""
+					}
+					deleted <- instance
+					_, _ = w.Write([]byte(`{}`))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+			}))
+			defer server.Close()
+			listener, err := NewListener(server.URL, server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			natsServer := newFakeNATS(t)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			defer releaseOnce.Do(func() { close(release) })
+			cfg := &SessionConfig{SessionID: "close-test", NATSURL: natsServer.url()}
+			if work == "frame" {
+				cfg.Deliver = func(context.Context, *Message) error {
+					close(entered)
+					<-release
+					return nil
+				}
+			}
+			session, err := OpenSession(context.Background(), listener, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if work == "frame" {
+				frame := nats.Header{}
+				frame.Set("Envoy-Stream-Id", "stream-A")
+				frame.Set("Envoy-Stream-Seq", "1")
+				frame.Set("Envoy-Subject", DeliverSubjectPrefix+"close-test")
+				go session.relay(frame, []byte(`{"event_id":"event-1"}`), func(string) {})
+			} else {
+				session.cfg.SaveResume = func(ResumePoint) error {
+					close(entered)
+					<-release
+					return nil
+				}
+				if work == "registration" {
+					session.reconnected()
+				} else {
+					go session.relay(nats.Header{
+						"Envoy-Stream-Id": {"stream-A"}, "Envoy-Stream-Seq": {"1"},
+						"Envoy-Subject": {DeliverSubjectPrefix + "close-test"},
+					}, []byte(`{"event_id":"event-1"}`), func(string) {})
+				}
+			}
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("control: work did not block")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			if err := session.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Close with blocked %s = %v, want deadline", work, err)
+			}
+			select {
+			case instance := <-deleted:
+				if instance != session.clientInstanceID {
+					t.Fatalf("DELETE instance = %q, want old instance", instance)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("blocked work prevented deregistration")
+			}
+			mu.Lock()
+			got := current
+			mu.Unlock()
+			if got != "" {
+				t.Fatalf("old registration remains after DELETE: %q", got)
+			}
+			replacement, err := OpenSession(context.Background(), listener, &SessionConfig{SessionID: "close-test", NATSURL: natsServer.url()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = replacement.Close(context.Background()) }()
+			releaseOnce.Do(func() { close(release) })
+			select {
+			case instance := <-deleted:
+				if instance != session.clientInstanceID {
+					t.Fatalf("final DELETE instance = %q, want old instance", instance)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("cleanup did not finish after blocked work ended")
+			}
+			mu.Lock()
+			got = current
+			mu.Unlock()
+			if got != replacement.clientInstanceID {
+				t.Fatalf("replacement registration = %q, want %q", got, replacement.clientInstanceID)
 			}
 		})
 	}
