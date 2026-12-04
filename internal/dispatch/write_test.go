@@ -37,7 +37,8 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 			case "/api/v1/issues":
 				_, _ = w.Write([]byte(`{"key":"ABC-2"}`))
 			case "/api/v1/issues/ABC-1/comments":
-				_, _ = w.Write([]byte(`{"comment":{"id":"comment-id"}}`))
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":"comment-id","body":"comment","advice":{}}`))
 			case "/api/v1/issues/ABC-1/asks":
 				_, _ = w.Write([]byte(`{"id":"ask-id"}`))
 			default:
@@ -145,7 +146,8 @@ func TestABodysPartyAddressIsWrittenInACodeSpan(t *testing.T) {
 			case "spec":
 				_, _ = w.Write([]byte(`{"key":"ABC-2"}`))
 			case "body":
-				_, _ = w.Write([]byte(`{"comment":{"id":"c"}}`))
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":"c","body":"comment"}`))
 			default:
 				_, _ = w.Write([]byte(`{"id":"a"}`))
 			}
