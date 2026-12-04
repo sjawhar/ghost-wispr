@@ -354,6 +354,7 @@ def append(item):
     item["id"] = os.urandom(6).hex()
     item.setdefault("pid", service_pid())
     item.setdefault("unit", running_unit())
+    item.setdefault("generation", int(read("starts", "0").strip() or 0))
     item.setdefault("boot", "current")
     with open(spath("timeline.jsonl"), "a") as f:
         f.write(json.dumps(item) + "\n")
@@ -385,18 +386,20 @@ def timeline():
             item = json.loads(line)
         except ValueError:
             continue
+        key = (item.get("boot", "current"), item.get("generation", 0), item.get("tag"))
         if item["kind"] == "cut":
-            cuts[item["tag"]] = item
+            cuts[key] = item
         elif item["kind"] == "hold":
-            holds[item["tag"]] = item
+            holds[key] = item
         else:
             items.append(item)
     out = []
     for item in items:
-        if item.get("tag") in holds:
-            item = hold_item(item, holds[item["tag"]])
-        if item and item.get("tag") in cuts:
-            item = cut_item(item, cuts[item["tag"]])
+        key = (item.get("boot", "current"), item.get("generation", 0), item.get("tag"))
+        if key in holds:
+            item = hold_item(item, holds[key])
+        if item and key in cuts:
+            item = cut_item(item, cuts[key])
         if item and (item["kind"] != "sound" or item["end"] > item["start"]):
             out.append(item)
     return out
