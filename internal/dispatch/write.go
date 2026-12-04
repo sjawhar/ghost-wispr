@@ -19,6 +19,9 @@ var ErrNoActor = errors.New("dispatch: no current Envoy session")
 // ErrParentRefused means Dispatch would not create the issue under its parent.
 var ErrParentRefused = errors.New("dispatch: parent refused")
 
+// ErrAssigned means Dispatch did not confirm the new issue is unassigned and unrouted.
+var ErrAssigned = errors.New("dispatch_assigned")
+
 func (r *Refusal) Error() string {
 	return fmt.Sprintf("dispatch: refused %d %s", r.Status, r.Code)
 }
@@ -110,8 +113,10 @@ func (c *Client) CreateIssue(ctx context.Context, n NewIssue) (Created, error) {
 		Actor      writeActor `json:"actor"`
 	}{n.Project, n.Title, quotePartyAddresses(n.Body), n.Parent, true, actor}
 	var answer struct {
-		ID  string `json:"id"`
-		Key string `json:"key"`
+		ID       string          `json:"id"`
+		Key      string          `json:"key"`
+		Assignee json.RawMessage `json:"assignee"`
+		Route    json.RawMessage `json:"route"`
 	}
 	err = c.write(ctx, http.MethodPost, "/api/v1/issues", body, &answer, n.Parent != "")
 	if err != nil {
@@ -120,7 +125,11 @@ func (c *Client) CreateIssue(ctx context.Context, n NewIssue) (Created, error) {
 	if answer.Key == "" {
 		return Created{}, errors.New("dispatch: issue answer has no key")
 	}
-	return Created{ID: answer.ID, Key: answer.Key, Link: "dispatch://" + answer.Key}, nil
+	created := Created{ID: answer.ID, Key: answer.Key, Link: "dispatch://" + answer.Key}
+	if !bytes.Equal(bytes.TrimSpace(answer.Assignee), []byte("null")) || !bytes.Equal(bytes.TrimSpace(answer.Route), []byte("null")) {
+		return created, ErrAssigned
+	}
+	return created, nil
 }
 
 // Comment posts a comment without delivering any party address in its body.
@@ -179,10 +188,11 @@ func (c *Client) OpenAsk(ctx context.Context, key string, ask NewAsk) (Created, 
 	if answer.ID == "" {
 		return Created{}, errors.New("dispatch: ask answer has no id")
 	}
+	created := Created{ID: answer.ID, Key: key, Link: "dispatch://" + key + "/ask/" + answer.ID}
 	if !strings.EqualFold(answer.WaitingOnPerson, recipient) {
-		return Created{}, errors.New("dispatch: ask created but its recipient was not confirmed")
+		return created, errors.New("dispatch: ask created but its recipient was not confirmed")
 	}
-	return Created{ID: answer.ID, Key: key, Link: "dispatch://" + key + "/ask/" + answer.ID}, nil
+	return created, nil
 }
 
 // DeleteComment deletes a comment authored by the current session.

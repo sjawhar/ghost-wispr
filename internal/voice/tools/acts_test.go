@@ -202,7 +202,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 		}
 		switch r.Method + " " + r.URL.Path {
 		case "POST /api/v1/issues":
-			_, _ = w.Write([]byte(`{"key":"TEST-9"}`))
+			_, _ = w.Write([]byte(`{"key":"TEST-9","assignee":null,"route":null}`))
 		case "POST /api/v1/issues/TEST-1/comments":
 			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
 		case "POST /api/v1/issues/TEST-1/asks":
@@ -336,7 +336,7 @@ func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *tes
 		paths = append(paths, r.Method+" "+r.URL.Path)
 		switch r.Method + " " + r.URL.Path {
 		case "POST /api/v1/issues":
-			_, _ = w.Write([]byte(`{"key":"TEST-9"}`))
+			_, _ = w.Write([]byte(`{"key":"TEST-9","assignee":null,"route":null}`))
 		case "POST /api/v1/issues/TEST-1/comments":
 			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
 		case "POST /api/v1/issues/TEST-1/asks":

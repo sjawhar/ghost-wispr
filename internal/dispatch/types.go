@@ -31,7 +31,8 @@ type NewAsk struct {
 	Actor   string `json:"actor"`
 }
 
-// Created is Dispatch's identity for a newly created item.
+// Created is Dispatch's identity for a newly created item. A write may return
+// this identity with an error when creation succeeded but its result is unconfirmed.
 type Created struct {
 	ID   string `json:"id"`
 	Key  string `json:"key"`

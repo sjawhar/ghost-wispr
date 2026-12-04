@@ -183,7 +183,7 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 	}
 	created, err := s.executeAct(ctx, a)
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && created.Link == "" {
 			s.setActRow(a, string(StatusCancelled), "", "paused")
 			return
 		}
@@ -192,12 +192,17 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 		if errors.As(err, &refusal) && refusal.Code != "" {
 			code = refusal.Code
 		}
-		s.setActRow(a, string(StatusError), "", code)
+		s.setActRow(a, string(StatusError), created.Link, code)
 		if h.ErrorSound != nil && ctx.Err() == nil {
 			h.ErrorSound()
 		}
-		_, _ = s.sentence(ctx, h, "I could not write that")
-		tellAct(ctx, h, "Dispatch refused the write: "+code)
+		if created.Link != "" {
+			_, _ = s.sentence(ctx, h, "I could not confirm that write")
+			tellAct(ctx, h, "Dispatch created "+created.Link+" but the write was not confirmed: "+code)
+		} else {
+			_, _ = s.sentence(ctx, h, "I could not write that")
+			tellAct(ctx, h, "Dispatch refused the write: "+code)
+		}
 		return
 	}
 	s.setActRow(a, string(StatusOK), created.Link, "")

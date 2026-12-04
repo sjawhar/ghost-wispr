@@ -471,6 +471,8 @@ func TestActTimingUsesExactReadbackStampAndWriteBoundary(t *testing.T) {
 type actTimingCapture struct{ records chan slog.Record }
 
 func (*actTimingCapture) Enabled(context.Context, slog.Level) bool { return true }
+
+//nolint:gocritic // slog.Handler requires a value.
 func (h *actTimingCapture) Handle(_ context.Context, r slog.Record) error {
 	if r.Message == "voice act timing" {
 		h.records <- r.Clone()

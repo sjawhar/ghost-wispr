@@ -133,14 +133,14 @@ func TestVoiceDoesNotReportSuccessForAnUnconfirmedRecipient(t *testing.T) {
 			}
 			select {
 			case sentence := <-speaker.sentences:
-				if sentence != "I could not write that" {
+				if sentence != "I could not confirm that write" {
 					t.Fatalf("wrong outcome: %q", sentence)
 				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("no error outcome")
 			}
 			rows, err := store.VoiceItems("meeting")
-			if err != nil || len(rows) != 1 || rows[0].Status != "error" || rows[0].Link != "" {
+			if err != nil || len(rows) != 1 || rows[0].Status != "error" || rows[0].Link != "dispatch://ABC-1/ask/a1" {
 				t.Fatalf("rows = %+v, %v", rows, err)
 			}
 		})
