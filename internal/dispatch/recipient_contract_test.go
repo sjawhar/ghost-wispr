@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"reflect"
 	"testing"
@@ -32,6 +33,36 @@ func TestPeopleFiltersNamesAndEmailsWithoutChangingTheRequest(t *testing.T) {
 	}
 }
 
+func TestCreateIssueRequiresExplicitNullAssigneeAndRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name, response string
+		success        bool
+	}{
+		{"unassigned", `{"key":"ABC-2","assignee":null,"route":null}`, true},
+		{"assigned", `{"key":"ABC-2","assignee":"owner@example.test","route":null}`, false},
+		{"routed", `{"key":"ABC-2","assignee":null,"route":"session:worker"}`, false},
+		{"missing assignee", `{"key":"ABC-2","route":null}`, false},
+		{"missing route", `{"key":"ABC-2","assignee":null}`, false},
+		{"missing both", `{"key":"ABC-2"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, client := newFakeDispatch(t)
+			client.SetActorSource(func() string { return "pi" })
+			fake.routes["/api/v1/issues"] = func(w http.ResponseWriter, r *http.Request) {
+				var request map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request["unassigned"] != true {
+					t.Errorf("request = %#v, %v", request, err)
+				}
+				_, _ = w.Write([]byte(tc.response))
+			}
+			created, err := client.CreateIssue(context.Background(), NewIssue{Project: "ABC", Title: "work"})
+			if (err == nil) != tc.success || (!tc.success && !errors.Is(err, ErrAssigned)) || created.Key != "ABC-2" || created.Link != "dispatch://ABC-2" {
+				t.Fatalf("created = %+v, error = %v", created, err)
+			}
+		})
+	}
+}
+
 func TestAskRequiresTheServerToConfirmTheRequestedRecipient(t *testing.T) {
 	for _, tc := range []struct {
 		name, response string
@@ -53,7 +84,7 @@ func TestAskRequiresTheServerToConfirmTheRequestedRecipient(t *testing.T) {
 				_, _ = w.Write([]byte(tc.response))
 			}
 			created, err := client.OpenAsk(context.Background(), "ABC-1", NewAsk{Text: "Question?", AskedOf: "ada@example.test"})
-			if (err == nil) != tc.success || (!tc.success && created.Link != "") {
+			if (err == nil) != tc.success || created.Link != "dispatch://ABC-1/ask/a1" {
 				t.Fatalf("created = %+v, error = %v", created, err)
 			}
 		})

@@ -35,7 +35,7 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 			}{r.Method, r.URL.Path, body})
 			switch r.URL.Path {
 			case "/api/v1/issues":
-				_, _ = w.Write([]byte(`{"key":"ABC-2"}`))
+				_, _ = w.Write([]byte(`{"key":"ABC-2","assignee":null,"route":null}`))
 			case "/api/v1/issues/ABC-1/comments":
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"id":"comment-id","body":"comment","advice":{}}`))
@@ -144,7 +144,7 @@ func TestABodysPartyAddressIsWrittenInACodeSpan(t *testing.T) {
 			}
 			switch field {
 			case "spec":
-				_, _ = w.Write([]byte(`{"key":"ABC-2"}`))
+				_, _ = w.Write([]byte(`{"key":"ABC-2","assignee":null,"route":null}`))
 			case "body":
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"id":"c","body":"comment"}`))
@@ -338,7 +338,7 @@ func TestCreateWithoutParentDoesNotSendRouteOrParent(t *testing.T) {
 				t.Errorf("unexpected %s in request", field)
 			}
 		}
-		_, _ = w.Write([]byte(`{"key":"ABC-2"}`))
+		_, _ = w.Write([]byte(`{"key":"ABC-2","assignee":null,"route":null}`))
 	}
 	if _, err := client.CreateIssue(context.Background(), NewIssue{Project: "ABC", Title: "title"}); err != nil {
 		t.Fatal(err)
