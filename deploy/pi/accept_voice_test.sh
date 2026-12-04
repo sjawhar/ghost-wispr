@@ -3862,6 +3862,74 @@ for name in write-pass write-refusal write-bad-key write-close-refusal write-wro
 done
 }
 
+# The voice socket is opened only by a question, and closes on pause. The other fake sockets remain
+# open: they prove the reader can still see this unit after the voice socket disappears. A unit that
+# keeps the voice socket open must fail, and unreadable or ownerless socket output must be UNKNOWN.
+run_vendor_cases() {
+local vendor_args="--step pause-closes-vendors --question @question.wav --rig-mic $rig --event-timeout 60"
+# shellcheck disable=SC2086
+launch vendor-pass vendor-close,stop-rounds-20 yes -- $vendor_args --engine gptlive --engine dgagent
+# shellcheck disable=SC2086
+launch vendor-stuck vendor-close,vendor-stuck,stop-rounds-20 yes -- $vendor_args --engine gptlive
+# shellcheck disable=SC2086
+launch vendor-stuck-no-bytes vendor-close,vendor-stuck,vendor-no-bytes,stop-rounds-20 yes -- $vendor_args --engine dgagent
+# shellcheck disable=SC2086
+launch vendor-blind vendor-close,vendor-ss-blind,stop-rounds-20 yes -- $vendor_args --engine dgagent
+# shellcheck disable=SC2086
+launch vendor-ss-error vendor-close,vendor-ss-error,stop-rounds-20 yes -- $vendor_args --engine gptlive
+# shellcheck disable=SC2086
+launch vendor-missing vendor-close,vendor-missing,stop-rounds-20 yes -- $vendor_args --engine dgagent
+# shellcheck disable=SC2086
+launch vendor-audio-drain vendor-close,stop-rounds-20,drain yes -- $vendor_args --engine gptlive
+# shellcheck disable=SC2086
+launch vendor-silent vendor-close,stop-rounds-20,silent yes -- $vendor_args --engine dgagent
+launch vendor-needs pass '' -- --step pause-closes-vendors
+}
+
+check_vendor_cases() {
+local name
+expect_rc vendor-pass 0
+expect_line vendor-pass 'PASS: pause-closes-vendors gptlive: 20 rounds'
+expect_line vendor-pass 'PASS: pause-closes-vendors dgagent: 20 rounds'
+[[ $(grep -c '^NOTE: pause-closes-vendors gptlive round [0-9]*: socket closed' "$root/vendor-pass/out") == 20 ]] \
+  || check_failed 'vendor-pass: GPT-Live did not time all 20 rounds'
+[[ $(grep -c '^NOTE: pause-closes-vendors dgagent round [0-9]*: socket closed' "$root/vendor-pass/out") == 20 ]] \
+  || check_failed 'vendor-pass: Deepgram did not time all 20 rounds'
+expect_restored vendor-pass
+expect_rc vendor-stuck 1
+expect_line vendor-stuck 'FAIL: pause-closes-vendors gptlive round 1:'
+expect_line vendor-stuck 'socket'
+expect_restored vendor-stuck
+expect_rc vendor-stuck-no-bytes 1
+expect_line vendor-stuck-no-bytes 'FAIL: pause-closes-vendors dgagent round 1:'
+expect_line vendor-stuck-no-bytes 'socket'
+expect_restored vendor-stuck-no-bytes
+for name in vendor-blind vendor-ss-error vendor-missing vendor-silent; do
+  expect_rc "$name" 2
+  expect_line "$name" 'UNKNOWN:'
+  expect_no_line "$name" 'PASS: pause-closes-vendors'
+  expect_restored "$name"
+done
+expect_rc vendor-audio-drain 1
+expect_line vendor-audio-drain 'FAIL: pause-closes-vendors gptlive round 1: sound continued'
+expect_restored vendor-audio-drain
+expect_rc vendor-needs 2
+expect_line vendor-needs 'UNKNOWN: pause-closes-vendors needs:'
+expect_untouched vendor-needs
+}
+
+if [[ ${GW_TEST_ONLY:-} == vendor-close ]]; then
+  run_vendor_cases
+  wait
+  check_vendor_cases
+  if ((failures > 0)); then
+    printf 'vendor-close acceptance test: %d assertions failed\n' "$failures"
+    exit 1
+  fi
+  printf 'vendor-close acceptance test: 9 cases checked\n'
+  exit 0
+fi
+
 if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
   run_write_cases
   wait
@@ -3938,28 +4006,7 @@ done
 launch wake-needs pass '' -- --step wake-sound --calls 2
 launch joined-needs pass '' -- --step joined
 launch ask-agent-needs pass '' -- --step ask-agent
-
-# The voice socket is opened only by a question, and closes on pause. The other fake sockets remain
-# open: they prove the reader can still see this unit after the voice socket disappears. A unit that
-# keeps the voice socket open must fail, and unreadable or ownerless socket output must be UNKNOWN.
-readonly vendor_args="--step pause-closes-vendors --question @question.wav --rig-mic $rig --event-timeout 60"
-# shellcheck disable=SC2086
-launch vendor-pass vendor-close,stop-rounds-20 yes -- $vendor_args --engine gptlive --engine dgagent
-# shellcheck disable=SC2086
-launch vendor-stuck vendor-close,vendor-stuck,stop-rounds-20 yes -- $vendor_args --engine gptlive
-# shellcheck disable=SC2086
-launch vendor-stuck-no-bytes vendor-close,vendor-stuck,vendor-no-bytes,stop-rounds-20 yes -- $vendor_args --engine dgagent
-# shellcheck disable=SC2086
-launch vendor-blind vendor-close,vendor-ss-blind,stop-rounds-20 yes -- $vendor_args --engine dgagent
-# shellcheck disable=SC2086
-launch vendor-ss-error vendor-close,vendor-ss-error,stop-rounds-20 yes -- $vendor_args --engine gptlive
-# shellcheck disable=SC2086
-launch vendor-missing vendor-close,vendor-missing,stop-rounds-20 yes -- $vendor_args --engine dgagent
-# shellcheck disable=SC2086
-launch vendor-audio-drain vendor-close,stop-rounds-20,drain yes -- $vendor_args --engine gptlive
-# shellcheck disable=SC2086
-launch vendor-silent vendor-close,stop-rounds-20,silent yes -- $vendor_args --engine dgagent
-launch vendor-needs pass '' -- --step pause-closes-vendors
+run_vendor_cases
 
 # states (c-states-pi): a pass; the light at (200, 0, 0) by hand while recording, the check's negative
 # control; a ring that stays unmuted in closed; a socket to Deepgram while listening; the Envoy hub's
@@ -4972,34 +5019,7 @@ for other in vendor-probe room-test; do
   expect_untouched "other-$other"
   expect_no_leftovers "other-$other"
 done
-expect_rc vendor-pass 0
-expect_line vendor-pass 'PASS: pause-closes-vendors gptlive: 20 rounds'
-expect_line vendor-pass 'PASS: pause-closes-vendors dgagent: 20 rounds'
-[[ $(grep -c '^NOTE: pause-closes-vendors gptlive round [0-9]*: socket closed' "$root/vendor-pass/out") == 20 ]] \
-  || check_failed 'vendor-pass: GPT-Live did not time all 20 rounds'
-[[ $(grep -c '^NOTE: pause-closes-vendors dgagent round [0-9]*: socket closed' "$root/vendor-pass/out") == 20 ]] \
-  || check_failed 'vendor-pass: Deepgram did not time all 20 rounds'
-expect_restored vendor-pass
-expect_rc vendor-stuck 1
-expect_line vendor-stuck 'FAIL: pause-closes-vendors gptlive round 1:'
-expect_line vendor-stuck 'socket'
-expect_restored vendor-stuck
-expect_rc vendor-stuck-no-bytes 1
-expect_line vendor-stuck-no-bytes 'FAIL: pause-closes-vendors dgagent round 1:'
-expect_line vendor-stuck-no-bytes 'socket'
-expect_restored vendor-stuck-no-bytes
-for name in vendor-blind vendor-ss-error vendor-missing vendor-silent; do
-  expect_rc "$name" 2
-  expect_line "$name" 'UNKNOWN:'
-  expect_no_line "$name" 'PASS: pause-closes-vendors'
-  expect_restored "$name"
-done
-expect_rc vendor-audio-drain 1
-expect_line vendor-audio-drain 'FAIL: pause-closes-vendors gptlive round 1: sound continued'
-expect_restored vendor-audio-drain
-expect_rc vendor-needs 2
-expect_line vendor-needs 'UNKNOWN: pause-closes-vendors needs:'
-expect_untouched vendor-needs
+check_vendor_cases
 expect_rc wake-needs 2
 expect_line wake-needs 'UNKNOWN: wake-sound needs: --question ('
 expect_line wake-needs '--rig-mic (the USB microphone about 30 cm from the Jabra)'
