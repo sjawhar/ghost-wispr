@@ -694,12 +694,11 @@ func (s *Session) wrote(streamID string, seq uint64) {
 	s.flushResume()
 }
 
-// SendRequest is a message to one session that asks for a reply.
+// SendRequest is a message to one session.
 type SendRequest struct {
 	Target  string
 	Message string
-	// NoReply sends a notice that asks no reply (expects_reply false).
-	NoReply bool
+	Reply   Reply
 	// IdempotencyKey names this message: a resend under it is dropped as a
 	// repeat.
 	IdempotencyKey string
@@ -707,7 +706,6 @@ type SendRequest struct {
 	// Supersedes is the event id of an earlier message this one replaces.
 	Supersedes string
 }
-
 // SendResult is the listener's answer to a send.
 type SendResult struct {
 	EventID        string
@@ -719,25 +717,20 @@ type SendResult struct {
 	// idempotency key, so it stored nothing, and EventID names no message.
 	Duplicate bool
 }
-
-// Send sends a message from this session that requires a reply, or, with
-// NoReply, a notice that asks none.
+// Send sends a message from this session with the reply policy in request.
 func (s *Session) Send(ctx context.Context, request *SendRequest) (SendResult, error) {
 	if err := ValidSessionID(request.Target); err != nil {
 		return SendResult{}, err
 	}
+	expectsReply, urgency := request.Reply.fields()
 	body := map[string]any{
 		"source":          "agent",
 		"source_session":  s.cfg.SessionID,
 		"target_session":  request.Target,
 		"message":         request.Message,
 		"idempotency_key": request.IdempotencyKey,
-		"expects_reply":   "required",
-		"urgency":         "high",
-	}
-	if request.NoReply {
-		// The listener reads the JSON literal false, never the string.
-		body["expects_reply"], body["urgency"] = false, "med"
+		"expects_reply":   expectsReply,
+		"urgency":         urgency,
 	}
 	if request.InReplyTo != "" {
 		body["in_reply_to"] = request.InReplyTo

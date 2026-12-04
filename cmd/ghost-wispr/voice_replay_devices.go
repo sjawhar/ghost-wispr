@@ -332,7 +332,7 @@ func (a *dryAgents) Send(ctx context.Context, request *envoy.SendRequest) (envoy
 		}
 	}
 	event := "dry-" + uuid.NewString()
-	a.log.sent(&envoySend{At: op.at, Recording: op.recording, Target: request.Target, Title: title, TitleRead: read, Text: request.Message, NoReply: request.NoReply, InReplyTo: request.InReplyTo, EventID: event, State: state})
+	a.log.sent(&envoySend{At: op.at, Recording: op.recording, Target: request.Target, Title: title, TitleRead: read, Text: request.Message, NoReply: request.Reply == envoy.ReplyNone, InReplyTo: request.InReplyTo, EventID: event, State: state})
 	return envoy.SendResult{EventID: event, RecipientState: state}, nil
 }
 

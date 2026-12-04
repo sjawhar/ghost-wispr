@@ -1469,7 +1469,7 @@ func (r *Roster) sendVia(ctx context.Context, agents Agents, agent, inReplyTo, k
 	timed, cancel := context.WithTimeout(parent, sendTimeout)
 	defer cancel()
 	sendCtx := &liveContext{Context: timed, cancel: cancel, alive: func() bool { return parent.Err() == nil }}
-	if _, err := agents.Send(sendCtx, &envoy.SendRequest{Target: agent, Message: text, NoReply: true, IdempotencyKey: key, InReplyTo: inReplyTo}); err != nil {
+	if _, err := agents.Send(sendCtx, &envoy.SendRequest{Target: agent, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: key, InReplyTo: inReplyTo}); err != nil {
 		r.logf("joined: send a joined agent its %s: %v", kind, err)
 		return false
 	}
