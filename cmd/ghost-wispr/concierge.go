@@ -11,60 +11,22 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
-	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/joined"
 )
 
-// startConcierge builds the voice's Concierge (newConcierge) and, in the
-// background, the unit's Envoy session for asking an issue's agent. With no
-// Envoy the Concierge answers from the record alone until the session opens.
-// The joined agents' roster, when set, takes the session's joins, floor
-// requests and leaves, and the Concierge the rest. stop closes the Envoy
-// session and stops the Concierge, waiting for each within its context: at
-// the context's end it returns, and what still runs ends behind it, its
-// store writes refused once the unit closed the store (storage).
+// startConcierge builds the legacy Concierge. The Envoy session has its own
+// lifetime and can open even when the Concierge cannot start.
 func startConcierge(ctx context.Context, cfg *config.Config, store *storage.SQLiteStore, logger *slog.Logger, changed func(sessionID string), roster *joined.Roster) (*concierge.Concierge, func(context.Context), error) {
 	c, err := newConcierge(ctx, cfg, store, logger, changed, joinedAgentsOf(roster))
 	if err != nil {
 		return nil, nil, err
 	}
-	stopConcierge := func(ctx context.Context) {
+	return c, func(ctx context.Context) {
 		if err := c.StopWithin(ctx); err != nil {
 			logger.Warn("concierge: stopped waiting for its work at the shutdown's deadline; the store refuses what it writes once it closes", "error", err)
 		}
-	}
-	if cfg.Concierge.EnvoyURL == "" {
-		logger.Warn("envoy: no concierge.envoy_url; the voice cannot ask an issue's agent")
-		return c, stopConcierge, nil
-	}
-	state, err := envoy.LoadEnvoyState(store)
-	if err != nil {
-		c.Stop()
-		return nil, nil, fmt.Errorf("envoy: the session state: %w", err)
-	}
-	var opening *joined.Opening
-	if roster != nil {
-		opening = roster.Open()
-	}
-	stopEnvoy, err := startEnvoySession(ctx, cfg.Concierge.EnvoyURL, state, logger, deliverTo(roster, c), func(session envoySession) {
-		c.SetAgents(session)
-		if opening != nil {
-			opening.SetAgents(session)
-		}
-	}, func(ctx context.Context) {
-		if opening != nil {
-			opening.Close(ctx)
-		}
-	})
-	if err != nil {
-		c.Stop()
-		return nil, nil, err
-	}
-	return c, func(ctx context.Context) {
-		stopEnvoy(ctx)
-		stopConcierge(ctx)
 	}, nil
 }
 
@@ -314,8 +276,8 @@ func (l *lazyConcierge) followEnabled(on bool) {
 // halt stops the running Concierge, for a turn-off or, with shutdown, for
 // good. A turn-off first cancels the questions still working and tells their
 // holders (VoiceOff), while the Envoy session is open; a shutdown keeps them
-// for the next start. A shutdown waits for the running Concierge's work and
-// Envoy session within ctx (startConcierge's stop), and also, within ctx,
+// for the next start. A shutdown waits for the running Concierge's work
+// within ctx (startConcierge's stop), and also, within ctx,
 // for a start under way, which writes the store as it starts (concierge.New)
 // and then sees the shutdown and stops what it started (start), and for a
 // turn-off under way, which has detached its Concierge and writes the store

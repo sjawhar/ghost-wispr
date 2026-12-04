@@ -29,6 +29,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/gc"
 	"github.com/sjawhar/ghost-wispr/internal/gdrive"
 	"github.com/sjawhar/ghost-wispr/internal/googleauth"
@@ -1068,6 +1069,10 @@ func main() {
 		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
 		os.Exit(runJoinedProbeCommand(context.Background(), os.Args[1:], configPath, os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "agent-probe" {
+		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
+		os.Exit(runAgentProbeCommand(context.Background(), os.Args[1:], configPath, os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "voice" {
 		os.Exit(runVoiceCommand(os.Args[1:], configPath, os.Stdout, os.Stderr))
 	}
@@ -1932,6 +1937,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// each wake is built from the settings saved last; the Concierge runs only
 	// while the voice is on.
 	var conc *lazyConcierge
+	var voiceEnvoy *envoyLifetime
 	if output != nil {
 		var voices voiceSource
 		voices.apply(ctx, &cfg)
@@ -1956,15 +1962,39 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		})
 		joinedLink.set(roster)
 		wireJoinedRoutes(controlHooks, roster)
+		voiceEnvoy = &envoyLifetime{
+			ctx: ctx, url: cfg.Concierge.EnvoyURL, store: store, logger: appLogger, roster: roster,
+		}
+		voiceEnvoy.deliver = func(ctx context.Context, message *envoy.Message) error {
+			if handled, err := roster.Deliver(ctx, message); handled {
+				return err
+			}
+			if onLoop(voices.Engine()) {
+				return voiceHooks.Deliver(ctx, message)
+			}
+			if c := conc.started(); c != nil {
+				return c.Deliver(ctx, message)
+			}
+			return errors.New("voice: no recipient is ready for the Envoy message")
+		}
+		voiceEnvoy.onOpen = func(session envoySession) {
+			if c := conc.started(); c != nil {
+				c.SetAgents(session)
+			}
+		}
 		conc = newLazyConcierge(func() (*concierge.Concierge, func(context.Context), error) {
 			current := cfgStore.Get()
-			// The session page reads a session's questions again on each change.
 			return startConcierge(ctx, &current, store, appLogger, func(sessionID string) {
 				hub.BroadcastVoiceEvent("voice_tasks_changed", sessionID)
 			}, roster)
-		}, conciergeSessionHooks.follow, appLogger) // stopped, the session hooks reach nothing
-		conc.followEnabled(cfg.Voice.Enabled) // a failed start is logged; each call then answers unreachable
-		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, conc))
+		}, func(c *concierge.Concierge) {
+			conciergeSessionHooks.follow(c)
+			if c != nil {
+				voiceEnvoy.withSession(func(session envoySession) { c.SetAgents(session) })
+			}
+		}, appLogger)
+		followVoiceEnabled(&voiceHooks, conc, voiceEnvoy)(&cfg)
+		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, conc, voiceEnvoy))
 		// The live transcription asks for no_delay only while the meeting voice
 		// is enabled (liveTranscriptionOptions). A change of that setting marks
 		// the stream's options changed; its one reconnect owner redials once
@@ -1982,11 +2012,12 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		})
 		// The exchange loop's functions: Dispatch's reads, the meeting record's
 		// and wispr_state.
+		agents := newUnitAgents(&cfg, voiceEnvoy, appLogger)
 		functions := voiceFunctions(issues, store, summarizeWith(summaries), unitState{
 			capture:  func() string { return capture.captureState(micStatus) },
 			hardware: hardware,
 			engine:   voices.Engine,
-		})
+		}, agents)
 		if err := startVoice(withConciergeHooks(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,
@@ -2005,6 +2036,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			meeting:     manager.MeetingContext,
 			red:         func() bool { return capture.capturing(micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
+			notice:      agents.notice,
 			segment:     joinedLink.OnSegment,
 			handDone:    joinedLink.HandDone,
 			waiting:     waitingLED{hardware},
@@ -2159,6 +2191,9 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			}
 			if conc != nil {
 				conc.Stop(ctx)
+			}
+			if voiceEnvoy != nil {
+				voiceEnvoy.Stop(ctx)
 			}
 			if ttsOrchestrator != nil {
 				ttsOrchestrator.Stop()

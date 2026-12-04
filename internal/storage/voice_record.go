@@ -91,16 +91,12 @@ func migrateVoiceRecordIDs(db *sql.DB) error {
 	return nil
 }
 
-// ErrVoiceItemErased is AddVoiceItem's error for a heard or said row whose
-// words were heard in a segment a person deleted before the write came.
-var ErrVoiceItemErased = errors.New("its words were heard in a segment deleted since")
+// ErrVoiceItemErased marks a row or reply event removed by a deletion.
+var ErrVoiceItemErased = errors.New("the voice item was erased")
 
-// AddVoiceItem stores item and returns its id. A heard or said row needs its
-// heard span, and is not stored when a segment deletion erased its words
-// before the write came (eraseQuestionsHeardIn): ErrVoiceItemErased. A reply
-// whose event id the session's record already holds (a delivery Envoy made
-// again) is not stored again: AddVoiceItem returns the stored row's id and
-// false.
+// AddVoiceItem stores an item and returns its id. Spoken rows erased by a
+// segment deletion and reply events erased by a deletion are refused. A
+// redelivered reply returns its original id without storing another row.
 //
 //nolint:gocritic // hugeParam: voice.Recorder passes the item by value
 func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
@@ -116,12 +112,13 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 	// One statement: a deletion commits wholly before it or after it.
 	result, err := s.db.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-		WHERE NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?)
+		WHERE (NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?))
+		  AND (? != 'reply' OR ? = '' OR NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = ?))
 		ON CONFLICT DO NOTHING`,
 		item.SessionID, item.Exchange, questionTime(item.At), from, to, item.Kind,
 		optionalText(item.Name), optionalText(item.Act), optionalText(item.Status), optionalText(item.Target), optionalText(item.Link),
 		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held,
-		spoken, item.SessionID, to, from)
+		spoken, item.SessionID, to, from, item.Kind, item.EventID, item.EventID)
 	if err != nil {
 		return 0, false, fmt.Errorf("%s: %w", what, err)
 	}
@@ -137,11 +134,14 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 	if spoken {
 		return 0, false, fmt.Errorf("%s: %w", what, ErrVoiceItemErased)
 	}
-	var id int64
-	if err := s.db.QueryRow(`SELECT id FROM voice_record WHERE session_id = ? AND event_id = ? AND kind = 'reply'`, item.SessionID, item.EventID).Scan(&id); err != nil {
-		return 0, false, fmt.Errorf("%s: it was not stored, and no reply of event %q is: %w", what, item.EventID, err)
+	reply, found, err := s.VoiceReplyByEvent(item.EventID)
+	if err != nil {
+		return 0, false, fmt.Errorf("%s: %w", what, err)
 	}
-	return id, false, nil
+	if !found {
+		return 0, false, fmt.Errorf("%s: it was not stored and no reply exists for the event", what)
+	}
+	return reply.ID, false, nil
 }
 
 // SetVoiceItem sets row id's status, and its link when link is not empty: a
@@ -202,6 +202,35 @@ func (s *SQLiteStore) VoiceItemByEvent(eventID string) (VoiceItem, bool, error) 
 	}
 	item, err := scanVoiceItem(s.db.QueryRow(`SELECT `+voiceItemColumns+` FROM voice_record WHERE kind = 'message' AND event_id = ? ORDER BY id LIMIT 1`, eventID))
 	if errors.Is(err, sql.ErrNoRows) {
+		return VoiceItem{}, false, nil
+	}
+	if err != nil {
+		return VoiceItem{}, false, err
+	}
+	return item, true, nil
+}
+
+// VoiceReplyByEvent finds a reply across sessions, or reports an erased event.
+func (s *SQLiteStore) VoiceReplyByEvent(eventID string) (VoiceItem, bool, error) {
+	if eventID == "" {
+		return VoiceItem{}, false, nil
+	}
+	var erased bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM voice_reply_erasures WHERE event_id = ?)`, eventID).Scan(&erased); err != nil {
+		return VoiceItem{}, false, err
+	}
+	if erased {
+		return VoiceItem{}, false, ErrVoiceItemErased
+	}
+	item, err := scanVoiceItem(s.db.QueryRow(`SELECT `+voiceItemColumns+` FROM voice_record WHERE kind = 'reply' AND event_id = ?`, eventID))
+	if errors.Is(err, sql.ErrNoRows) {
+		// A delete may have committed between the two reads.
+		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM voice_reply_erasures WHERE event_id = ?)`, eventID).Scan(&erased); err != nil {
+			return VoiceItem{}, false, err
+		}
+		if erased {
+			return VoiceItem{}, false, ErrVoiceItemErased
+		}
 		return VoiceItem{}, false, nil
 	}
 	if err != nil {

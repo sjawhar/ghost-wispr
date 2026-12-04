@@ -41,6 +41,9 @@ type LoopConfig struct {
 	SessionOfStart func(uint64) string
 	Projects       func() []string
 	Waiting        WaitingLight
+	// Red reads the recording light and capture gate for answer sounds.
+	// A nil check fails closed.
+	Red            func() bool
 	// Timing writes the voice timing log's lines (K4).
 	Timing func(event, sessionID string, at monoclock.Stamp, kv ...any)
 	// Notify sends the /ws voice events (K4).
@@ -149,6 +152,11 @@ type Loop struct {
 	unlisten []func()
 
 	mu       sync.Mutex
+	heldMu   sync.Mutex // serializes delivery with clearing a finished meeting
+	heldTimer loopTimer
+	heldGeneration uint64
+	heldLit bool
+	heldFor string
 	later    []func() // run once mu is released (unlock)
 	closed   bool
 	off      bool
@@ -285,6 +293,7 @@ type loopSaid struct {
 	at     time.Time
 	text   strings.Builder
 	row    *loopRow
+	held   bool
 	dirty  bool
 }
 
@@ -366,6 +375,22 @@ func (l *Loop) SessionStarted(sessionID string, seq uint64) {
 func (l *Loop) SessionEnded(sessionID string) {
 	l.mu.Lock()
 	defer l.unlock()
+	if rec := l.cfg.Recorder; rec != nil && sessionID != "" {
+		l.effects.push(func() {
+			l.heldMu.Lock()
+			defer l.heldMu.Unlock()
+			if err := rec.ClearHeld(sessionID); err != nil {
+				l.logf("voice: clear held results for session %s: %v", sessionID, err)
+				return
+			}
+			if l.cfg.Notify != nil {
+				l.cfg.Notify(EventRecordUpdated, sessionID)
+			}
+		})
+	}
+	if l.heldFor == sessionID {
+		l.clearHeldLightLocked()
+	}
 	l.recent, l.saved, l.savedFor = nil, nil, ""
 	for _, tk := range slices.Clone(l.talks) {
 		if l.sessionOfTalkLocked(tk) != sessionID {
@@ -479,6 +504,7 @@ func (l *Loop) Close() {
 		return
 	}
 	l.consentLocked("shutdown", false)
+	l.clearHeldLightLocked()
 	l.closed = true
 	l.unlock()
 	for _, remove := range l.unlisten {
@@ -490,6 +516,7 @@ func (l *Loop) Close() {
 		l.logf("voice: a goroutine of the loop did not return within %v of shutdown", loopCloseWait)
 	}
 }
+
 
 // consentLocked closes every conversation at once (R3), cancels the speaker
 // and the room audio, and leaves every later call refused. keep says a
@@ -602,6 +629,10 @@ func (l *Loop) exErrorLocked(ex *loopExchange) {
 // playLocked plays pcm on the chime input, in 20 ms frames, calling first
 // with the time of its first frame; a consent event cuts it.
 func (l *Loop) playLocked(pcm []byte, first func(at monoclock.Stamp)) {
+	l.playWhenLocked(pcm, first, nil)
+}
+
+func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowed func() bool) {
 	out := l.cfg.Output
 	if out == nil || l.closed {
 		return
@@ -614,6 +645,9 @@ func (l *Loop) playLocked(pcm []byte, first func(at monoclock.Stamp)) {
 		pb := out.Begin(audio.InputChime, nil)
 		const frame = 960 // 20 ms at 24 kHz mono PCM16
 		for off := 0; off < len(pcm); off += frame {
+			if allowed != nil && !allowed() {
+				break
+			}
 			if pb.Write(ctx, pcm[off:min(off+frame, len(pcm))], ChimeFormat) != nil {
 				break
 			}
@@ -932,10 +966,32 @@ wait:
 	}
 	start.Seed = l.seedLocked(start.SessionID)
 	l.mu.Unlock()
+	var seedErr error
+	if l.cfg.Recorder != nil && start.SessionID != "" {
+		// Earlier late-answer writes must reach the record before this seed.
+		ready := make(chan struct{})
+		l.effects.push(func() { close(ready) })
+		select {
+		case <-ready:
+			var items []storage.VoiceItem
+			items, seedErr = l.cfg.Recorder.VoiceItems(start.SessionID)
+			if seedErr == nil {
+				for _, item := range items {
+					if item.Held { start.Seed.Held = append(start.Seed.Held, item) }
+				}
+			}
+		case <-tk.openCtx.Done():
+			seedErr = tk.openCtx.Err()
+		}
+	}
 	if l.cfg.Tools != nil {
 		start.Functions = l.cfg.Tools.Functions()
 	}
-	conv, err := v.Open(tk.openCtx, start)
+	var conv Conversation
+	err := seedErr
+	if err == nil {
+		conv, err = v.Open(tk.openCtx, start)
+	}
 	if err == nil && conv == nil {
 		err = errors.New("no conversation")
 	}
@@ -1024,7 +1080,7 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 		saidEx, said := tk.saidFor(e.Speech)
 		if saidEx != nil && !tk.noRows && !saidEx.heardFrom.IsZero() && !saidEx.heardTo.IsZero() && e.Text != "" {
 			if said == nil {
-				said = &loopSaid{speech: e.Speech, at: now}
+				said = &loopSaid{speech: e.Speech, at: now, held: !inExchange}
 				saidEx.said = append(saidEx.said, said)
 			}
 			said.text.WriteString(e.Text)
@@ -1038,7 +1094,7 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 		}
 	case SpeechStarted:
 		if owner, said := tk.saidFor(e.Speech); owner != nil && said == nil {
-			owner.said = append(owner.said, &loopSaid{speech: e.Speech, at: now})
+			owner.said = append(owner.said, &loopSaid{speech: e.Speech, at: now, held: !inExchange})
 		}
 		tk.speaking, tk.speechID = true, e.Speech
 		if !tk.held {
@@ -1121,7 +1177,7 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 		if said.row == nil {
 			said.row = &loopRow{}
 			from, to := ex.heardFrom, ex.heardTo
-			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to}, said.row)
+			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to, Held: said.held}, said.row)
 		} else if rec := l.cfg.Recorder; rec != nil {
 			row := said.row
 			sessionID := ex.sessionID
@@ -1941,13 +1997,21 @@ func (l *Loop) rowLocked(ex *loopExchange, item *storage.VoiceItem, row *loopRow
 	add := *item
 	add.SessionID, add.Exchange = ex.sessionID, ex.n
 	l.effects.push(func() {
-		id, _, err := rec.AddVoiceItem(add)
+		if add.Held {
+			l.heldMu.Lock()
+			defer l.heldMu.Unlock()
+			add.Held = l.sessionNow() == add.SessionID
+		}
+		id, inserted, err := rec.AddVoiceItem(add)
 		if err != nil {
 			l.logf("voice: record a %s row: %v", add.Kind, err)
 			return
 		}
 		if row != nil {
 			row.id = id
+		}
+		if inserted && add.Held {
+			l.announceHeld(add.SessionID)
 		}
 		if notify := l.cfg.Notify; notify != nil {
 			notify(EventRecordUpdated, add.SessionID)

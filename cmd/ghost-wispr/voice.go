@@ -15,6 +15,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
 	"github.com/sjawhar/ghost-wispr/internal/server"
@@ -90,12 +91,33 @@ func (l *voiceLink) EnabledChanged() {
 	}
 }
 
+// Deliver passes an Envoy message to the exchange loop. A voice that has not
+// started cannot acknowledge the message; Envoy will deliver it again.
+func (l *voiceLink) Deliver(ctx context.Context, message *envoy.Message) error {
+	if v, ok := l.get().(interface {
+		Deliver(context.Context, *envoy.Message) error
+	}); ok {
+		return v.Deliver(ctx, message)
+	}
+	return errors.New("voice: the exchange loop is not ready")
+}
+
 // followVoiceEnabled is the settings hook of voice.enabled: turned off, the
 // voice stops at once, then its Concierge (R13).
-func followVoiceEnabled(link *voiceLink, conc *lazyConcierge) func(*config.Config) {
+func followVoiceEnabled(link *voiceLink, conc *lazyConcierge, session *envoyLifetime) func(*config.Config) {
 	return func(cfg *config.Config) {
 		link.EnabledChanged()
-		conc.followEnabled(cfg.Voice.Enabled)
+		if cfg.Voice.Enabled {
+			if session != nil {
+				session.followEnabled(true)
+			}
+			conc.followEnabled(true)
+		} else {
+			conc.followEnabled(false)
+			if session != nil {
+				session.followEnabled(false)
+			}
+		}
 	}
 }
 
@@ -221,6 +243,7 @@ type voiceDeps struct {
 	meeting     func(string) context.Context // a session's meeting context, which the recorder ends with it
 	red         func() bool                  // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
+	notice      func(context.Context, string, string, string) error
 	projects    func() []string                               // Dispatch's project keys, for spoken keys
 	takeBack    func(finals string) (rest string, taken bool) // the Concierge's take-back rule (concierge.TakeBack)
 	asks        func(turn string) bool                        // the Concierge's question gate (concierge.Asks)
@@ -289,8 +312,10 @@ func startVoice(deps *voiceDeps) error {
 		SessionOfStart: deps.ofStart,
 		Projects:       deps.projects,
 		Waiting:        deps.waiting,
+		Red:            deps.red,
 		Timing:         deps.timing,
 		Notify:         deps.notify,
+		Notice:         deps.notice,
 		OwnTranscript:  func(t *voice.Transcript) bool { return sup.OwnTranscript(t) },
 	})
 	sup = voice.NewSupervisor(&voice.SupervisorConfig{
@@ -345,6 +370,17 @@ type engineSwitch struct {
 
 func newEngineSwitch(loop, supervisor voiceControl, engine func() string) *engineSwitch {
 	return &engineSwitch{loop: loop, supervisor: supervisor, engine: engine}
+}
+
+// Deliver routes ordinary Envoy messages to the exchange loop, not the
+// Supervisor. Joined-agent messages are taken by the roster before this.
+func (s *engineSwitch) Deliver(ctx context.Context, message *envoy.Message) error {
+	if loop, ok := s.loop.(interface {
+		Deliver(context.Context, *envoy.Message) error
+	}); ok {
+		return loop.Deliver(ctx, message)
+	}
+	return errors.New("voice: the exchange loop cannot yet receive Envoy messages")
 }
 
 // named is the side voice.engine names now.
@@ -506,8 +542,11 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 // tools.Config's interface would declare the reads) it declares no Dispatch
 // function. summarize is the unit's summarizer (summarizeWith), which the
 // set holds for a meeting's notes.
-func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader) *tools.Set {
+func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader, agents *unitAgents) *tools.Set {
 	c := &tools.Config{Store: store, State: state, Summarize: summarize}
+	if agents != nil {
+		c.Agents = agents
+	}
 	if records != nil {
 		c.Records = records
 	}

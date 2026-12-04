@@ -6,7 +6,7 @@
 # speech the speaker plays, which it records from the loopback's other side.
 #
 # The microphone is the loopback in every step that plays sound, never the room. The steps that time
-# sound at the Jabra (wake-sound, scripted, barge-in, playback-cancel, joined) leave the speaker on
+# sound at the Jabra (wake-sound, scripted, barge-in, playback-cancel, joined, ask-agent) leave the speaker on
 # the Jabra and record it with the rig microphone beside it, after a person confirms the rig on the
 # terminal. Every step that changes the unit refuses to start unless it is paused with no session
 # active, and afterwards puts back the .env byte for byte and the saved capture state it read first.
@@ -94,6 +94,7 @@ readonly clip_ratio_min=3
 
 step=exchange
 question=
+request_words=
 go_ahead=
 second_question=
 never_mind=
@@ -153,6 +154,8 @@ Steps:
                       asks for the floor, is spoken on --go-ahead and leaves; agent_joined,
                       voice_spoken and agent_left on /ws, the hand sound and, after the go-ahead,
                       the agent's words at the Jabra. Needs --rig-mic.
+  ask-agent           ask "Ghost Wispr test agent" in --question, then play --go-ahead for its reply
+                      and an unsolicited message. Needs --request-words and --rig-mic.
   holder-cases        ghost-wispr issue-holder on four scratch issues. Needs --issue-live,
                       --issue-stopped, --issue-person, --issue-none. Changes nothing.
   scripted            --questions N questions from --question-dir for each --engine (voice.engine:
@@ -186,6 +189,7 @@ Options:
   --question WAV --go-ahead WAV --second-question WAV --never-mind WAV --mention WAV
                       spoken clips, made with any speech synthesizer; each goes into the
                       microphone's side of the loopback
+  --request-words TEXT  words in the ask-agent question the probe must receive
   --question-dir DIR --talkover-dir DIR --backchannel-dir DIR
                       directories of *.wav clips, played in name order
   --sentences-file FILE
@@ -254,7 +258,7 @@ whole_number() { [[ $1 =~ ^[0-9]+$ ]]; }
 
 while (($#)); do
   case $1 in
-    --step | --question | --go-ahead | --second-question | --never-mind | --question-dir | \
+    --step | --question | --request-words | --go-ahead | --second-question | --never-mind | --question-dir | \
       --talkover-dir | --backchannel-dir | --sentences-file | --calls | --questions | --talkovers | \
       --backchannels | --stops | --sentences | --engine | --model | --rig-mic | --issue-live | --issue-stopped | \
       --issue-person | --issue-none | --event-timeout | --answer-timeout | --chime-ms | --speech-ms | \
@@ -264,6 +268,7 @@ while (($#)); do
       case $1 in
         --step) step=$2 ;;
         --question) question=$2 ;;
+        --request-words) request_words=$2 ;;
         --go-ahead) go_ahead=$2 ;;
         --second-question) second_question=$2 ;;
         --never-mind) never_mind=$2 ;;
@@ -323,7 +328,7 @@ done
 case $step in
   pause-closes-vendors) unknown 'pause-closes-vendors: not in this build: voices B and C (gptlive, dgagent) are slices 2 and 3' ;;
   vendor-probe) unknown 'vendor-probe: not in this build: voices B and C (gptlive, dgagent) are slices 2 and 3' ;;
-  joined) changes_unit=true ;;
+  joined | ask-agent) changes_unit=true ;;
   room-test) unknown 'room-test: not in this build: measurement 3 runs last, with the people in the room' ;;
   measure-echo) unknown 'measure-echo: not in this build: measurement 1 runs on the main branch before the voice, with a person present' ;;
   exchange | wake-sound | scripted | ask-holder | barge-in | playback-cancel | states | listener-cpu) changes_unit=true ;;
@@ -359,6 +364,12 @@ need_clips() {
 readonly rig_need='the USB microphone about 30 cm from the Jabra'
 case $step in
   exchange) need --question "$question" 'the spoken question' ;;
+  ask-agent)
+    need --question "$question" 'a question to Ghost Wispr test agent'
+    need --request-words "$request_words" 'words of the request in the question'
+    need --go-ahead "$go_ahead" '"Wispr, go ahead"'
+    need --rig-mic "$rig_mic" "$rig_need"
+    ;;
   joined)
     need --join-issue "$join_issue" 'an issue a test agent joins on, such as a scratch issue'
     need --mention "$mention" "words that name --join-issue's key and are no call to Wispr"
@@ -1920,7 +1931,7 @@ calibrate_rig() {
 # start_rig_run: the service with the voice on and the speaker on the Jabra, its timing log
 # readable, the room measured, and the rig recording.
 start_rig_run() {
-  start_voice_run "$loopback_mic" "$voice_on"
+  start_voice_run "$loopback_mic" "$voice_on" "$@"
   check_timing_log
   calibrate_rig
   start_recording "$rig_mic" "$work_dir/rig.$unit_runs.wav"
@@ -2532,6 +2543,118 @@ words_heard() {
     return
   done
   return 1
+}
+
+# Wait for both phases of LED 2's flash. An unreadable device is not evidence
+# that the light flashed.
+agent_flash() {
+  local until_ms colour green=false dark=false read_any=false read_failed=false
+  until_ms=$(($(now_ms) + 5000))
+  while (($(now_ms) < until_ms)); do
+    if colour=$(unit_command light-state --led 2 2>"$work_dir/light2.err"); then
+      read_any=true
+      case "$colour" in
+        green | 0,255,0) green=true ;;
+        off | 0,0,0) dark=true ;;
+      esac
+      [[ $green == true && $dark == true ]] && { pass 'ask-agent: LED 2 flashed green and off'; return; }
+    else
+      read_failed=true
+    fi
+    sleep 0.1
+  done
+  [[ $read_any == true ]] || unknown 'ask-agent: cannot read LED 2'
+  [[ $read_failed == false ]] || unknown 'ask-agent: some LED 2 reads failed before its flash was observed'
+  fail "ask-agent: LED 2 did not flash green and off (last reading $colour)"
+}
+agent_reply_row() {
+  local session=$1 text=$2 deadline record
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  while :; do
+    record=$(api_get "/api/sessions/$session/voice-record") || unknown 'ask-agent: cannot read the voice record'
+    jq -e --arg text "$text" '[.. | objects | select(.text? == $text and .held? == true)] | length == 1' >/dev/null <<<"$record" && return
+    (($(now_ms) < deadline)) || fail 'ask-agent: expected reply is not held in the voice record'
+    sleep 0.2
+  done
+}
+
+
+step_ask_agent() {
+  local envoy_url session probe_session pi_session body deadline record ready1 ready2 go1 go2 early1 early2 start1 start2 spoken1 spoken2 i
+  local reply='The fictional bridge is ready.' tell='The fictional bridge has new information.'
+  envoy_url=$(setting GHOST_WISPR_CONCIERGE_ENVOY_URL concierge envoy_url) \
+    || unknown 'ask-agent: the unit names no Envoy URL'
+  start_rig_run "$voice_gptlive"
+  probe_out="$work_dir/probe.out"
+  timeout "$((answer_timeout + event_timeout * 4))" "$binary" agent-probe --envoy "$envoy_url" \
+    --reply "$reply" --print --wait "$answer_timeout" >"$probe_out" 2>"$work_dir/probe.err" &
+  probe_pid=$!
+  probe_step registered $(($(now_ms) + event_timeout * 1000)) || fail "ask-agent: probe did not register: $(probe_says)"
+  probe_session=$(jq -r '.session' <<<"$probe_json")
+  [[ -n $probe_session && $probe_session != null ]] || fail 'ask-agent: probe returned no session id'
+  play_clip question "$question"
+  wait_for_event voice_exchange_started 1 $(($(now_ms) + event_timeout * 1000)) || fail 'ask-agent: no exchange started'
+  session=$(jq -r '.session_id // empty' <<<"$event_json")
+  [[ -n $session ]] || fail 'ask-agent: exchange has no recording session'
+  probe_step received $(($(now_ms) + answer_timeout * 1000)) || fail "ask-agent: probe received no request: $(probe_says)"
+  pi_session=$(jq -r '.from // empty' <<<"$probe_json")
+  body=$(jq -r '.text // empty' <<<"$probe_json")
+  [[ -n $pi_session && $body == *"$request_words"* && $body == *"Recorder session $session"* && $body == *"capture clock"* && $body == *"UTC"* && $body == *"GET /api/sessions/$session/segments"* && $body == *"timestamp"* ]] \
+    || fail 'ask-agent: request lacks its expected words or recording pointer'
+  pass 'ask-agent: probe received the request words and recording pointer'
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  while :; do
+    record=$(api_get "/api/sessions/$session/voice-record") || unknown 'ask-agent: cannot read the voice record'
+    jq -e --arg target "$probe_session" '[.[].messages[]? | select(.name == "ask_agent" and (.target == $target or .target == ("session:" + $target)))] | length == 1' >/dev/null <<<"$record" && break
+    (($(now_ms) < deadline)) || fail 'ask-agent: no message row for the probe'
+    sleep 0.2
+  done
+  pass 'ask-agent: the message row names the probe'
+  wait_for_event voice_answer_ready 1 $(($(now_ms) + answer_timeout * 1000)) || fail 'ask-agent: no answer-ready event for the reply'
+  check_voice_event voice_answer_ready "$event_json" "$session"
+  ready1=$event_at
+  agent_reply_row "$session" "$reply"
+  agent_flash
+  play_clip go-ahead "$go_ahead"
+  go1=$clip_ended; early1=$clip_end_early; start1=$clip_started
+  spoken_after "$session" "$go1" $((go1 + event_timeout * 1000)) || fail 'ask-agent: no voice_spoken after the first go-ahead'
+  spoken1=$(mono_ms "$event_json")
+  wait "$probe_pid" || fail "ask-agent: probe failed: $(probe_says)"
+  probe_pid=
+  "$binary" agent-probe --envoy "$envoy_url" --reply "$reply" --tell "$tell" --tell-to "$pi_session" \
+    --wait "$event_timeout" >"$work_dir/tell.out" 2>"$work_dir/tell.err" \
+    || fail 'ask-agent: unsolicited send failed'
+  wait_for_event voice_answer_ready 2 $(($(now_ms) + answer_timeout * 1000)) || fail 'ask-agent: no answer-ready event for the unsolicited message'
+  check_voice_event voice_answer_ready "$event_json" "$session"
+  ready2=$event_at
+  agent_reply_row "$session" "$tell"
+  agent_flash
+  play_clip go-ahead "$go_ahead"
+  go2=$clip_ended; early2=$clip_end_early; start2=$clip_started
+  spoken_after "$session" "$go2" $((go2 + event_timeout * 1000)) || fail 'ask-agent: no voice_spoken after the second go-ahead'
+  spoken2=$(mono_ms "$event_json")
+  analyse_rig
+  local ready_times=("$ready1" "$ready2") clip_starts=("$start1" "$start2") limit
+  for i in 0 1; do
+    deadline=${ready_times[i]}
+    limit=$((deadline + sound_max_ms))
+    ((clip_starts[i] < limit)) && limit=${clip_starts[i]}
+    onset_between $((deadline - lead_ms)) $((deadline - lead_ms)) "$limit"
+    case $? in
+      0) pass 'ask-agent: answer sound reached the Jabra' ;;
+      1) fail 'ask-agent: no answer sound at the Jabra' ;;
+      *) unknown 'ask-agent: cannot bound the answer sound at the Jabra' ;;
+    esac
+  done
+  if ! words_heard "$early1" "$go1" "$spoken1"; then
+    [[ -z $found_sound ]] || unknown 'ask-agent: cannot bound the first answer after go-ahead'
+    fail 'ask-agent: no first answer heard after go-ahead'
+  fi
+  if ! words_heard "$early2" "$go2" "$spoken2"; then
+    [[ -z $found_sound ]] || unknown 'ask-agent: cannot bound the unsolicited answer after go-ahead'
+    fail 'ask-agent: no unsolicited answer heard after go-ahead'
+  fi
+  pass 'ask-agent: both answers were spoken after go-ahead'
 }
 
 # step_joined: verification c-joined-live. The test agent is ghost-wispr joined-probe, an Envoy
@@ -3666,7 +3789,7 @@ saved_state=$(app_state "$database" capture_paused) || refuse "cannot read the s
   || refuse "the saved capture state is $saved_state, not 1 or 2: a restart would resume recording, so the run could not end paused"
 pass 'precondition: the unit is paused with no active session'
 case $step in
-  wake-sound | scripted | barge-in | playback-cancel | joined) confirm_rig ;;
+  wake-sound | scripted | barge-in | playback-cancel | joined | ask-agent) confirm_rig ;;
 esac
 
 # Private copies: the saved .env holds the unit's secrets.
@@ -3680,6 +3803,7 @@ changed=true
 case $step in
   exchange) step_exchange ;;
   joined) step_joined ;;
+  ask-agent) step_ask_agent ;;
   wake-sound) step_wake_sound ;;
   scripted) step_scripted ;;
   ask-holder) step_ask_holder ;;

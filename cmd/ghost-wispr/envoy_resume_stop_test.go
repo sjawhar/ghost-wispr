@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
 
@@ -76,8 +75,7 @@ func (s *closeTracked) Close(ctx context.Context) error {
 }
 
 // TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown fails if the
-// shutdown of a running Concierge with an open Envoy session
-// (lazyConcierge.Stop) waits past its deadline while a NATS reconnect's
+// shutdown of the Envoy lifetime waits past its deadline while a NATS reconnect's
 // registration writes the resume point to the real store, whose only
 // connection another holds: the write waits for the connection and sees no
 // cancel, and main could not reach closeStore. It also fails if the
@@ -128,14 +126,8 @@ func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) 
 				close(opened)
 				return tracked, nil
 			}
-			cfg := geminiKeyConfig("test")
-			cfg.Concierge.EnvoyURL = listener.URL
-			lazy := newLazyConcierge(func() (*concierge.Concierge, func(context.Context), error) {
-				return startConcierge(t.Context(), &cfg, store, discardLogger, nil, nil)
-			}, nil, discardLogger)
-			if _, err := lazy.start(); err != nil {
-				t.Fatal(err)
-			}
+			lifetime := &envoyLifetime{ctx: t.Context(), url: listener.URL, store: store, logger: discardLogger}
+			lifetime.followEnabled(true)
 			select {
 			case <-opened:
 			case <-time.After(5 * time.Second):
@@ -173,12 +165,12 @@ func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) 
 			stopped := make(chan struct{})
 			go func() {
 				defer close(stopped)
-				lazy.Stop(ctx)
+				lifetime.Stop(ctx)
 			}()
 			select {
 			case <-stopped:
 			case <-time.After(time.Second):
-				t.Fatal("the Concierge's shutdown waited past its deadline behind the Envoy session's resume write")
+				t.Fatal("the Envoy shutdown waited past its deadline behind the resume write")
 			}
 			select {
 			case <-tracked.closed:

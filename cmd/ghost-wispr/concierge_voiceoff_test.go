@@ -98,23 +98,52 @@ func TestTurningTheVoiceOnOpensTheEnvoySession(t *testing.T) {
 		close(opened)
 		return session, nil
 	}
-	lazy := newLazyConcierge(func() (*concierge.Concierge, func(context.Context), error) {
-		return startConcierge(t.Context(), &cfg, store, discardLogger, nil, nil)
-	}, nil, discardLogger)
-	t.Cleanup(func() { lazy.Stop(context.Background()) })
-	lazy.followEnabled(false)
-	lazy.followEnabled(true)
+	sessionLife := &envoyLifetime{ctx: t.Context(), url: cfg.Concierge.EnvoyURL, store: store, logger: discardLogger}
+	t.Cleanup(func() { sessionLife.Stop(context.Background()) })
+	sessionLife.followEnabled(true)
 	select {
 	case <-opened:
 	case <-time.After(2 * time.Second):
 		t.Fatal("turning the voice on did not open the Envoy session")
 	}
-	lazy.followEnabled(false)
+	sessionLife.followEnabled(false)
 	waitUntil(t, "turning the voice off closed the Envoy session", func() bool {
 		session.mu.Lock()
 		defer session.mu.Unlock()
 		return session.closed
 	})
+}
+
+// TestEnvoyStartsWithoutConciergeCredentials exercises the settings hook with
+// a voice that has no Concierge model credential. Envoy must not depend on it.
+func TestEnvoyStartsWithoutConciergeCredentials(t *testing.T) {
+	cfg := geminiKeyConfig("")
+	cfg.Voice.Enabled = true
+	cfg.Concierge.EnvoyURL = "http://127.0.0.1:1"
+	store := conciergeStore(t)
+	opened := make(chan struct{}, 1)
+	original := openEnvoySession
+	t.Cleanup(func() { openEnvoySession = original })
+	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+		opened <- struct{}{}
+		return &fakeEnvoySession{}, nil
+	}
+	lazy := newLazyConcierge(func() (*concierge.Concierge, func(context.Context), error) {
+		c, err := newConcierge(t.Context(), &cfg, store, discardLogger, nil, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		return c, func(context.Context) { c.Stop() }, nil
+	}, nil, discardLogger)
+	session := &envoyLifetime{ctx: t.Context(), url: cfg.Concierge.EnvoyURL, store: store, logger: discardLogger}
+	t.Cleanup(func() { lazy.Stop(context.Background()); session.Stop(context.Background()) })
+	var link voiceLink
+	followVoiceEnabled(&link, lazy, session)(&cfg)
+	select {
+	case <-opened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Envoy did not open without Concierge credentials")
+	}
 }
 
 // TestTurningTheVoiceOffCancelsTheQuestionsAShutdownKeeps fails if a
@@ -163,7 +192,7 @@ func TestTurningTheVoiceOffReachesTheVoiceAndTheConcierge(t *testing.T) {
 	if _, err := lazy.start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	followVoiceEnabled(&link, lazy)(&config.Config{})
+	followVoiceEnabled(&link, lazy, nil)(&config.Config{})
 	heard.mu.Lock()
 	changes := heard.enabledChanges
 	heard.mu.Unlock()

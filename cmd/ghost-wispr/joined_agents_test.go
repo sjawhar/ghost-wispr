@@ -72,7 +72,7 @@ func testRoster(t *testing.T, link *voiceLink) *joined.Roster {
 }
 
 // TestTheEnvoySessionCarriesJoinsToTheRoster fails if the unit's Envoy
-// session, as startConcierge opens it, does not hand a join to the joined
+// session does not hand a join to the joined
 // agents' roster and every other message to the Concierge, if the Concierge
 // does not list the joined agent, or if the agents stay joined once the
 // session closes.
@@ -90,10 +90,17 @@ func TestTheEnvoySessionCarriesJoinsToTheRoster(t *testing.T) {
 	roster := testRoster(t, &link)
 	cfg := geminiKeyConfig("test")
 	cfg.Concierge.EnvoyURL = "http://127.0.0.1:1"
-	c, stop, err := startConcierge(t.Context(), &cfg, conciergeStore(t), discardLogger, nil, roster)
+	store := conciergeStore(t)
+	c, stopConcierge, err := startConcierge(t.Context(), &cfg, store, discardLogger, nil, roster)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer stopConcierge(context.Background())
+	lifetime := &envoyLifetime{
+		ctx: t.Context(), url: cfg.Concierge.EnvoyURL, store: store, logger: discardLogger, roster: roster,
+		deliver: deliverTo(roster, c), onOpen: func(session envoySession) { c.SetAgents(session) },
+	}
+	lifetime.followEnabled(true)
 	var deliver func(context.Context, *envoy.Message) error
 	select {
 	case deliver = <-delivers:
@@ -134,7 +141,7 @@ func TestTheEnvoySessionCarriesJoinsToTheRoster(t *testing.T) {
 	if err := json.Unmarshal(raw, &listed); err != nil || len(listed.Agents) != 1 || listed.Agents[0].Session != "agent-1" {
 		t.Fatalf("list_joined_agents = %s, want agent-1", raw)
 	}
-	stop(context.Background())
+	lifetime.Stop(context.Background())
 	if got := roster.Joined(); len(got) != 0 {
 		t.Fatalf("roster %+v after the Envoy session closed, want none", got)
 	}

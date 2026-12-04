@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
 
@@ -46,33 +45,35 @@ func TestARestartedVoiceKeepsItsRoster(t *testing.T) {
 			}
 			var link voiceLink
 			roster := testRoster(t, &link)
-			cfg := geminiKeyConfig("test")
-			cfg.Concierge.EnvoyURL = "http://127.0.0.1:1"
-			lazy := newLazyConcierge(func() (*concierge.Concierge, func(context.Context), error) {
-				return startConcierge(t.Context(), &cfg, conciergeStore(t), discardLogger, nil, roster)
-			}, nil, discardLogger)
-			defer lazy.Stop(context.Background())
-			if _, err := lazy.start(); err != nil {
-				t.Fatal(err)
+			lifetime := &envoyLifetime{
+				ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t),
+				logger: discardLogger, roster: roster,
+				deliver: func(ctx context.Context, message *envoy.Message) error {
+					_, err := roster.Deliver(ctx, message)
+					return err
+				},
 			}
+			defer lifetime.Stop(context.Background())
+			lifetime.followEnabled(true)
 			<-firstOpening
 			off := make(chan struct{})
 			go func() {
 				defer close(off)
-				lazy.followEnabled(false)
+				lifetime.followEnabled(false)
 			}()
 			<-oldCancelled
 			if !overlap {
 				close(releaseOld)
 				<-off
 			}
-			lazy.followEnabled(true)
+			lifetime.followEnabled(true)
 			var deliver func(context.Context, *envoy.Message) error
 			select {
 			case deliver = <-secondDeliver:
 			case <-time.After(5 * time.Second):
 				t.Fatal("control: the new start's Envoy session did not open")
 			}
+			waitUntil(t, "the new Envoy session is installed", func() bool { return lifetime.current() == second })
 			if err := deliver(t.Context(), &envoy.Message{EventID: "new-join", SourceSession: "agent-new", Text: "ghost-wispr join"}); err != nil {
 				t.Fatal(err)
 			}

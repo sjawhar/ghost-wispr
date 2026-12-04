@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"slices"
 	"strings"
@@ -301,34 +302,42 @@ func TestTheEngineSwitchCrossesLoopAndSupervisorAtTheNextWake(t *testing.T) {
 	noOpen("with voice.engine tts again, the wake opened the loop's voice", loopOpened)
 }
 
-// TestTheUnitDeclaresEveryFunctionForEachVoice fails if the function set
-// start-up gives the voice does not declare S1's five read functions, or if
-// a unit with no Dispatch token or no Dispatch URL declares a Dispatch
-// function (its client is a nil *dispatch.Client, which in an interface
-// would declare them).
+// The declaration follows the two independent Dispatch and Envoy settings.
 func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
-	reads := []string{"dispatch_read", "dispatch_search", "past_meetings", "transcript", "wispr_state"}
+	all := []string{"agents", "ask_agent", "dispatch_read", "dispatch_search", "past_meetings", "tell_agent", "transcript", "wispr_state"}
+	agentReads := []string{"agents", "ask_agent", "past_meetings", "tell_agent", "transcript", "wispr_state"}
 	local := []string{"past_meetings", "transcript", "wispr_state"}
 	for _, tc := range []struct {
-		name, voice, token, url string
-		want                    []string
+		name, voice, token, url, envoyURL string
+		want []string
 	}{
-		{"GPT-Live, a Dispatch token and URL", config.VoiceEngineGPTLive, "dispatch-token", "https://dispatch.example.test", reads},
-		{"GPT-Live, no Dispatch token", config.VoiceEngineGPTLive, "", "https://dispatch.example.test", local},
-		{"GPT-Live, no Dispatch URL", config.VoiceEngineGPTLive, "dispatch-token", "", local},
+		{"GPT-Live, Dispatch and Envoy", config.VoiceEngineGPTLive, "dispatch-token", "https://dispatch.example.test", "https://envoy.example.test", all},
+		{"GPT-Live, no Dispatch token with Envoy", config.VoiceEngineGPTLive, "", "https://dispatch.example.test", "https://envoy.example.test", agentReads},
+		{"GPT-Live, malformed Envoy URL", config.VoiceEngineGPTLive, "", "", "not-a-url", agentReads},
+		{"GPT-Live, no Dispatch or Envoy", config.VoiceEngineGPTLive, "", "", "", local},
+		{"Deepgram, Dispatch and Envoy", config.VoiceEngineDGAgent, "dispatch-token", "https://dispatch.example.test", "https://envoy.example.test", all},
+		{"Deepgram, no Dispatch token with Envoy", config.VoiceEngineDGAgent, "", "https://dispatch.example.test", "https://envoy.example.test", agentReads},
+		{"Deepgram, no Dispatch or Envoy", config.VoiceEngineDGAgent, "", "", "", local},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := geminiKeyConfig("test")
-			cfg.Voice.Engine, cfg.DispatchToken, cfg.Concierge.DispatchURL = tc.voice, tc.token, tc.url
+			cfg.Voice.Engine, cfg.DispatchToken, cfg.Concierge.DispatchURL, cfg.Concierge.EnvoyURL = tc.voice, tc.token, tc.url, tc.envoyURL
 			store := conciergeStore(t)
 			state := unitState{
 				capture: func() string { return captureCapturing },
 				engine:  func() string { return tc.voice },
 			}
-			set := voiceFunctions(unitDispatch(&cfg, slog.New(slog.DiscardHandler)), store, nil, state)
+			set := voiceFunctions(unitDispatch(&cfg, slog.New(slog.DiscardHandler)), store, nil, state, newUnitAgents(&cfg, &envoyLifetime{}, slog.New(slog.DiscardHandler)))
 			var got []string
 			for _, f := range set.Functions() {
 				got = append(got, f.Name)
+				if f.Name == "agents" && tc.token == "" {
+					var schema struct { Properties map[string]json.RawMessage `json:"properties"` }
+					if err := json.Unmarshal(f.Parameters, &schema); err != nil { t.Fatal(err) }
+					if schema.Properties["title"] == nil || schema.Properties["role"] == nil || schema.Properties["issue"] != nil {
+						t.Errorf("agents without Dispatch has properties %v, want title and role, not issue", schema.Properties)
+					}
+				}
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("the unit declares %v, want %v", got, tc.want)

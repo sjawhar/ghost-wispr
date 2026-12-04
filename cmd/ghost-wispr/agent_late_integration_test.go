@@ -1,0 +1,83 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
+	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
+)
+
+type lateIntegrationVoice struct { keeps bool; opened chan *lateIntegrationConversation }
+func (*lateIntegrationVoice) Engine() string { return "test" }
+func (v *lateIntegrationVoice) KeepsSession() bool { return v.keeps }
+func (v *lateIntegrationVoice) Open(context.Context, *voice.Start) (voice.Conversation, error) {
+	c := &lateIntegrationConversation{events: make(chan voice.TalkEvent, 8)}
+	v.opened <- c
+	return c, nil
+}
+type lateIntegrationConversation struct { events chan voice.TalkEvent; once sync.Once }
+func (*lateIntegrationConversation) Mute(bool) error { return nil }
+func (*lateIntegrationConversation) Context(context.Context, string) error { return nil }
+func (*lateIntegrationConversation) Answer(context.Context, string, tools.Result) error { return nil }
+func (*lateIntegrationConversation) HoldAudio(bool) {}
+func (c *lateIntegrationConversation) Events() <-chan voice.TalkEvent { return c.events }
+func (*lateIntegrationConversation) Pending() int { return 1 }
+func (*lateIntegrationConversation) Saved() []voice.SeedTurn { return nil }
+func (c *lateIntegrationConversation) Close() error { c.once.Do(func(){ close(c.events) }); return nil }
+
+func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
+	for _, keeps := range []bool{true, false} {
+		name := "per-exchange"; if keeps { name = "kept" }
+		t.Run(name, func(t *testing.T) {
+			store := conciergeStore(t)
+			if err := store.CreateSession("meeting", time.Now()); err != nil { t.Fatal(err) }
+			session := &adapterSession{id: "pi"}
+			agents := &unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}}
+			set := voiceFunctions(nil, store, nil, nil, agents)
+			out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
+			defer out.Close()
+			v := &lateIntegrationVoice{keeps: keeps, opened: make(chan *lateIntegrationConversation, 2)}
+			loop := voice.NewLoop(&voice.LoopConfig{Voice: func() (voice.Voice, error) { return v, nil }, Tools: set, Recorder: store, Session: func() string { return "meeting" }, Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"})})
+			defer loop.Close()
+			from := time.Now().UTC().Add(-time.Second).Truncate(time.Millisecond)
+			first := roomResult("Wispr check the fictional bridge")
+			first.At = from.Add(time.Second)
+			for i := range first.Words { first.Words[i].At = from.Add(time.Duration(i)*100*time.Millisecond) }
+			loop.OnTranscript(first)
+			var c *lateIntegrationConversation
+			select { case c = <-v.opened: case <-time.After(3*time.Second): t.Fatal("first conversation did not open") }
+			handed := time.Now()
+			c.events <- voice.TalkEvent{Kind: voice.Said, Text: "Checking."}
+			// The real loop ends an exchange after its quiet interval. Pending work
+			// keeps the per-exchange conversation alive for its late call.
+			time.Sleep(11*time.Second)
+			second := roomResult("Wispr the unrelated budget is purple")
+			loop.OnTranscript(second)
+			if !keeps { select { case <-v.opened: case <-time.After(3*time.Second): t.Fatal("second conversation did not open") } }
+			args := json.RawMessage(`{"target":"worker","text":"Check the bridge"}`)
+			if !keeps { handed = time.Time{} }
+			c.events <- voice.TalkEvent{Kind: voice.Call, HandedAt: handed, Call: tools.Call{ID: "late", Name: "ask_agent", Args: args}}
+			deadline := time.Now().Add(3*time.Second)
+			for time.Now().Before(deadline) {
+				rows, err := store.VoiceItems("meeting"); if err != nil { t.Fatal(err) }
+				for _, row := range rows { if row.Kind == "message" {
+					sent := session.sends()
+					if len(sent) != 1 { t.Fatalf("sends = %d", len(sent)) }
+					body := sent[0].Message
+					to := from.Add(550*time.Millisecond)
+					if !strings.Contains(body, "Wispr check the fictional bridge") || strings.Contains(body, "purple") || !strings.Contains(body, from.Format(time.RFC3339Nano)) || !strings.Contains(body, to.Format(time.RFC3339Nano)) { t.Fatalf("late call used the wrong exchange: %q", body) }
+					return
+				} }
+				time.Sleep(10*time.Millisecond)
+			}
+			t.Fatal("late call did not store its message")
+		})
+	}
+}

@@ -14,6 +14,7 @@ type envoySession interface {
 	ID() string
 	Lookup(context.Context, string) (envoy.SessionInfo, error)
 	Send(context.Context, *envoy.SendRequest) (envoy.SendResult, error)
+	Publish(context.Context, *envoy.PublishRequest) (envoy.PublishResult, error)
 	Close(context.Context) error
 }
 

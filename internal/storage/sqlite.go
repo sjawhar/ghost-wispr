@@ -997,8 +997,8 @@ func (s *SQLiteStore) init(dbPath string) error {
 	// the delete covers them; a segment deletion erases the heard and said
 	// rows heard in its segment
 	// (eraseQuestionsHeardIn). heard_from and heard_to are when the
-	// exchange's words were said, on the wall clock. A session stores a reply
-	// once per Envoy event id: Envoy delivers one again after a failure.
+	// exchange's words were said, on the wall clock. Each reply event is
+	// stored once across all recording sessions.
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS voice_record ` + voiceRecordSchema); err != nil {
 		return fmt.Errorf("create voice_record table: %w", err)
 	}
@@ -1007,10 +1007,21 @@ func (s *SQLiteStore) init(dbPath string) error {
 	}
 	if _, err := s.db.Exec(`
 		CREATE INDEX IF NOT EXISTS idx_voice_record_session_id ON voice_record(session_id, heard_from);
-		CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_record_reply_event ON voice_record(session_id, event_id) WHERE kind = 'reply';
+		CREATE TABLE IF NOT EXISTS voice_reply_erasures (event_id TEXT PRIMARY KEY);
+		CREATE TRIGGER IF NOT EXISTS erase_voice_reply_event AFTER DELETE ON voice_record
+		WHEN OLD.kind = 'reply' AND OLD.event_id IS NOT NULL
+		BEGIN
+			INSERT OR IGNORE INTO voice_reply_erasures(event_id) VALUES(OLD.event_id);
+		END;
 		CREATE INDEX IF NOT EXISTS idx_voice_record_message_event ON voice_record(event_id) WHERE kind = 'message';
 	`); err != nil {
 		return fmt.Errorf("create voice_record table: %w", err)
+	}
+	if err := s.runOnce("voice-reply-events-global", `
+		DROP INDEX IF EXISTS idx_voice_record_reply_event;
+		CREATE UNIQUE INDEX idx_voice_record_reply_event ON voice_record(event_id) WHERE kind = 'reply';
+	`); err != nil {
+		return fmt.Errorf("migrate reply event uniqueness: %w", err)
 	}
 
 	// voice_questions: the question log, one row for each turn the

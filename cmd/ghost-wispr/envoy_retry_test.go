@@ -25,6 +25,10 @@ func (s *fakeEnvoySession) Close(context.Context) error {
 	return nil
 }
 
+func (*fakeEnvoySession) Publish(context.Context, *envoy.PublishRequest) (envoy.PublishResult, error) {
+	return envoy.PublishResult{}, errors.New("unexpected publish")
+}
+
 // TestTheEnvoySessionIsRetriedUntilItOpens fails if the unit gives up on, or
 // waits a minute between, attempts to open its Envoy session when Envoy refuses
 // the first connects (the Pi cannot reach Envoy until its tailnet grant
@@ -49,9 +53,11 @@ func TestTheEnvoySessionIsRetriedUntilItOpens(t *testing.T) {
 		return session, nil
 	}
 
-	cfg := geminiKeyConfig("test")
-	cfg.Concierge.EnvoyURL = "http://127.0.0.1:1"
-	_, stop, err := startConcierge(t.Context(), &cfg, conciergeStore(t), discardLogger, nil, nil)
+	state, err := envoy.LoadEnvoyState(conciergeStore(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := startEnvoySession(t.Context(), "http://127.0.0.1:1", state, discardLogger, nil, func(envoySession) {}, func(context.Context) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +77,7 @@ func TestTheEnvoySessionIsRetriedUntilItOpens(t *testing.T) {
 }
 
 // TestAStopWaitsForTheEnvoySessionsOpeningOnlyWithinItsDeadline fails if the
-// Concierge's stop waits past its context's end for an Envoy session's
+// Envoy's stop waits past its context's end for an Envoy session's
 // opening that does not see the cancel, as a resume point's store write
 // waiting for the store's one connection does not: the unit's shutdown would
 // hang there and never close its store. It also fails if a session that
@@ -89,9 +95,11 @@ func TestAStopWaitsForTheEnvoySessionsOpeningOnlyWithinItsDeadline(t *testing.T)
 		<-release // it does not see the cancel, and then opens the session
 		return late, nil
 	}
-	cfg := geminiKeyConfig("test")
-	cfg.Concierge.EnvoyURL = "http://127.0.0.1:1"
-	_, stop, err := startConcierge(t.Context(), &cfg, conciergeStore(t), discardLogger, nil, nil)
+	state, err := envoy.LoadEnvoyState(conciergeStore(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := startEnvoySession(t.Context(), "http://127.0.0.1:1", state, discardLogger, nil, func(envoySession) {}, func(context.Context) {})
 	if err != nil {
 		t.Fatal(err)
 	}

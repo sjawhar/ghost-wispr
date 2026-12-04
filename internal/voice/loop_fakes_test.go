@@ -180,6 +180,7 @@ type fakeTalk struct {
 	mu         sync.Mutex
 	mutes      []bool
 	contexts   []string
+	contextError string
 	answers    []fakeAnswer
 	delivered  []fakeAnswer // answers completed without cancellation
 	held       bool
@@ -248,6 +249,10 @@ func (c *fakeTalk) Context(_ context.Context, text string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.contexts = append(c.contexts, text)
+	if c.contextError != "" && strings.Contains(text, c.contextError) {
+		c.contextError = ""
+		return fmt.Errorf("injected context failure")
+	}
 	return nil
 }
 
@@ -771,6 +776,10 @@ func (r *fakeLoopRecorder) VoiceItems(sessionID string) ([]storage.VoiceItem, er
 func (*fakeLoopRecorder) ClearHeld(string) error { return nil }
 
 func (*fakeLoopRecorder) VoiceItemByEvent(string) (storage.VoiceItem, bool, error) {
+	return storage.VoiceItem{}, false, nil
+}
+
+func (*fakeLoopRecorder) VoiceReplyByEvent(string) (storage.VoiceItem, bool, error) {
 	return storage.VoiceItem{}, false, nil
 }
 

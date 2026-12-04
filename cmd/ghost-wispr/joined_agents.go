@@ -20,7 +20,7 @@ import (
 
 // Joined agents (R17): agents a person tells, through Dispatch, to join the
 // meeting. The roster lives as long as the unit has a speaker for the voice;
-// it hears agents only while the Concierge's Envoy session is open.
+// it hears agents only while the unit's Envoy session is open.
 
 // newLiveKeyterms is the live stream's keyterms when the voice can run (the
 // rule of voiceKeyterms: a speaker and a Nova-3 model), else nil: the wake

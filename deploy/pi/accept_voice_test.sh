@@ -954,11 +954,23 @@ def react(kind, key, start, end):
         else:
             emit(kind="ws", due=end + 200, event={"type": "voice_exchange_started", "session_id": "session-1"})
             emit(kind="timing", due=end + 200, event="turn_end", session_id="session-1")
+        if "ask-agent" in SCENARIO:
+            write("active-session", "session-1\n")
+            body = "Check the bridge. Recorder session session-1; capture clock 12:00 to 12:01 UTC. GET /api/sessions/session-1/segments; timestamp can be later."
+            if "agent-no-pointer" in SCENARIO:
+                body = "Check the bridge."
+            emit(kind="probe", due=end + 300, step="received", fields={"from": "pi-session-1", "event": "request-1", "text": body})
+            ready = end + 1200
+            emit(kind="ws", due=ready, event={"type": "voice_answer_ready", "session_id": "session-1"})
+            if "agent-no-sound" not in SCENARIO:
+                emit(kind="sound", start=ready + 30, end=ready + 330, tag="answer-sound")
         tag = "speech-%d" % n
         # The clip's true times, by the fake's own clock, beside the answer's tag: the self-test
         # checks the driver's intervals against them (true_fact_median).
         log_to("questions.log", "%s %d %d" % (tag, start, end))
-        if "filler" in SCENARIO:
+        if "ask-agent" in SCENARIO:
+            pass
+        elif "filler" in SCENARIO:
             # A filler early, then the fact at 5 s: the verification's negative control (a filler at
             # 0.3 s). Here the filler starts at 0.5 s, so that 150 ms of silence part it from the
             # chime and the recording holds it as a sound of its own.
@@ -1013,6 +1025,11 @@ def react(kind, key, start, end):
             voice_state(lambda s: s.setdefault("tasks", []).append(task))
     elif kind == "mention":
         joined_mention(end)
+    elif kind == "go-ahead" and "ask-agent" in SCENARIO:
+        emit(kind="sound", start=end + 150, end=end + 350, tag="go-ahead-wake")
+        if "agent-no-words" not in SCENARIO:
+            emit(kind="sound", start=end + 1300, end=end + 3300, tag="agent-words")
+        emit(kind="ws", due=end + 3400, event={"type": "voice_spoken", "session_id": "session-1"})
     elif kind == "go-ahead" and "joined" in SCENARIO:
         joined_go_ahead(start, end)
     elif kind == "go-ahead":
@@ -1256,6 +1273,26 @@ def joined_probe(args):
             printed.add(item["id"])
             say(item["step"], item["due"], **item["fields"])
             if item["step"] == "leave_sent":
+                return 0
+        time.sleep(0.02)
+    return 1
+
+
+def agent_probe(args):
+    if "--tell-to" in args:
+        t = now_ms() + 300
+        if "agent-no-second-ready" not in SCENARIO:
+            emit(kind="ws", due=t, event={"type": "voice_answer_ready", "session_id": "session-1"})
+        if "agent-no-sound" not in SCENARIO:
+            emit(kind="sound", start=t + 30, end=t + 330, tag="tell-sound")
+        print(json.dumps({"step": "told", "to": "pi-session-1"}), flush=True)
+        return 0
+    print(json.dumps({"step": "registered", "session": "probe-session"}), flush=True)
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        for item in timeline():
+            if item["kind"] == "probe" and item["step"] == "received" and item["due"] <= now_ms():
+                print(json.dumps(dict(step="received", **item["fields"])), flush=True)
                 return 0
         time.sleep(0.02)
     return 1
@@ -1953,6 +1990,10 @@ def curl(args):
         for item in sorted((i for i in timeline() if i["kind"] == "task" and i["due"] <= t), key=lambda i: i["due"]):
             tasks.setdefault(item["task"], {}).update(item["set"])
         return answer(200, sorted(tasks.values(), key=lambda task: task["asked_at"]))
+    if method == "GET" and path.endswith("/voice-record"):
+        messages = [] if "agent-no-row" in SCENARIO else [{"name": "ask_agent", "target": "probe-session"}]
+        replies = [{"text": "The fictional bridge is ready.", "held": True}, {"text": "The fictional bridge has new information.", "held": True}]
+        return answer(200, [{"messages": messages, "replies": replies}])
     if method == "GET" and path.startswith("/api/voice/join-message?issue="):
         key = path.split("=", 1)[1]
         return answer(200, {"message": "Ghost Wispr is the recorder in the meeting room. Its Envoy session is pi-session-1 and its API is http://127.0.0.1:8080. Send it each message below with envoy_send to that session.\n\n1. Join. Send Ghost Wispr this message:\nghost-wispr join %s\nIt answers with the meeting's recording session and where to read it.\n" % key})
@@ -2000,7 +2041,18 @@ def binary(args):
         return 2
     if command == "joined-probe":
         return joined_probe(args[1:])
+    if command == "agent-probe":
+        return agent_probe(args[1:])
     if command == "light-state":
+        if args[1:] == ["--led", "2"]:
+            if "agent-light-unknown" in SCENARIO:
+                print("unknown")
+                return 1
+            if "agent-light-still" in SCENARIO:
+                print("red")
+            else:
+                print("green" if now_ms() % 1000 < 500 else "off")
+            return 0
         # The blink(1) read back: red only while recording; light-dim is the c-states-pi negative
         # control, a light someone set to (200, 0, 0) by hand.
         if level() == "recording":
@@ -2742,6 +2794,7 @@ for other in pause-closes-vendors vendor-probe room-test measure-echo; do
 done
 launch wake-needs pass '' -- --step wake-sound --calls 2
 launch joined-needs pass '' -- --step joined
+launch ask-agent-needs pass '' -- --step ask-agent
 
 # states (c-states-pi): a pass; the light at (200, 0, 0) by hand while recording, the check's negative
 # control; a ring that stays unmuted in closed; a socket to Deepgram while listening; the Envoy hub's
@@ -3251,6 +3304,13 @@ launch joined-slow-exit joined,slow-exit-mention yes -- $joined_args
 launch joined-spoken-slow-start joined,joined-spoken-during-clip,slow-aplay-go-ahead yes -- $joined_args
 # shellcheck disable=SC2086
 launch joined-told-slow-start joined,joined-told-during-clip,slow-aplay-go-ahead yes -- $joined_args
+readonly agent_args="--step ask-agent --question @question.wav --request-words bridge --go-ahead @go-ahead.wav --rig-mic $rig --event-timeout 10 --answer-timeout 10"
+# shellcheck disable=SC2086
+launch agent-pass ask-agent yes -- $agent_args
+for scenario in no-pointer no-row light-still light-unknown no-sound no-words no-second-ready; do
+  # shellcheck disable=SC2086
+  launch "agent-$scenario" "ask-agent,agent-$scenario" yes -- $agent_args
+done
 wait
 
 # Every case's fake service lives until the test ends. One whose case has ended must neither
@@ -3510,6 +3570,12 @@ expect_line joined-needs '--mention (words that name --join-issue'"'"'s key and 
 expect_line joined-needs '--go-ahead ("Wispr, go ahead")'
 expect_line joined-needs '--rig-mic (the USB microphone about 30 cm from the Jabra)'
 expect_untouched joined-needs
+expect_rc ask-agent-needs 2
+expect_line ask-agent-needs 'UNKNOWN: ask-agent needs: --question ('
+expect_line ask-agent-needs '--request-words ('
+expect_line ask-agent-needs '--go-ahead ('
+expect_line ask-agent-needs '--rig-mic ('
+expect_untouched ask-agent-needs
 
 # states.
 expect_rc states-pass 0
@@ -4529,6 +4595,25 @@ else
   expect_no_line joined-words-slow-read "PASS: joined: the agent's words reached the Jabra"
 fi
 expect_restored joined-words-slow-read
+expect_rc agent-pass 0
+expect_line agent-pass 'PASS: ask-agent: probe received the request words and recording pointer'
+expect_line agent-pass 'PASS: ask-agent: the message row names the probe'
+expect_line agent-pass 'PASS: ask-agent: LED 2 flashed green and off'
+expect_line agent-pass 'PASS: ask-agent: both answers were spoken after go-ahead'
+expect_restored agent-pass
+for scenario in no-pointer no-row light-still no-sound no-words no-second-ready; do
+  expect_rc "agent-$scenario" 1
+  expect_restored "agent-$scenario"
+done
+expect_line agent-no-pointer 'FAIL: ask-agent: request lacks its expected words or recording pointer'
+expect_line agent-no-row 'FAIL: ask-agent: no message row for the probe'
+expect_line agent-light-still 'FAIL: ask-agent: LED 2 did not flash green and off'
+expect_line agent-no-sound 'FAIL: ask-agent: no answer sound at the Jabra'
+expect_line agent-no-words 'FAIL: ask-agent: no first answer heard after go-ahead'
+expect_line agent-no-second-ready 'FAIL: ask-agent: no answer-ready event for the unsolicited message'
+expect_rc agent-light-unknown 2
+expect_line agent-light-unknown 'UNKNOWN: ask-agent: cannot read LED 2'
+expect_restored agent-light-unknown
 ((floor_cases > 0)) \
   || check_failed "no case was timed by the anchors' bound: in every floor case the fake arecord reported an overrun, so the run tested none of it"
 # Only the chime cases count, each in its own assertions after its chime-relative checks

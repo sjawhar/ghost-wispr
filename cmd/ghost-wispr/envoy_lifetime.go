@@ -1,0 +1,228 @@
+package main
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/voice/joined"
+)
+
+// envoyLifetime owns the unit's session independently of the Concierge.
+type envoyLifetime struct {
+	ctx     context.Context
+	url     string
+	store   envoy.AppState
+	logger  *slog.Logger
+	roster  *joined.Roster
+	deliver func(context.Context, *envoy.Message) error
+	onOpen  func(envoySession)
+
+	// State operations serialize across runs, without holding mu while a store
+	// operation is blocked. A canceled run cannot write after a newer run.
+	stateMu sync.Mutex
+
+	mu       sync.Mutex
+	run      *envoyRun
+	enabled  bool
+	closed   bool
+	stopping sync.WaitGroup
+}
+
+type envoyRun struct {
+	cancel  context.CancelFunc
+	ready   chan func(context.Context)
+	opening *joined.Opening
+	session envoySession // guarded by envoyLifetime.mu
+}
+
+type lifetimeState struct {
+	lifetime *envoyLifetime
+	run      *envoyRun
+	ctx      context.Context
+}
+
+func (s *lifetimeState) current() error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	s.lifetime.mu.Lock()
+	defer s.lifetime.mu.Unlock()
+	if s.lifetime.run != s.run || !s.lifetime.enabled || s.lifetime.closed {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (s *lifetimeState) GetAppState(key string) (string, bool, error) {
+	s.lifetime.stateMu.Lock()
+	defer s.lifetime.stateMu.Unlock()
+	if err := s.current(); err != nil {
+		return "", false, err
+	}
+	return s.lifetime.store.GetAppState(key)
+}
+
+func (s *lifetimeState) SetAppState(key, value string) error {
+	s.lifetime.stateMu.Lock()
+	defer s.lifetime.stateMu.Unlock()
+	if err := s.current(); err != nil {
+		return err
+	}
+	return s.lifetime.store.SetAppState(key, value)
+}
+
+func (l *envoyLifetime) followEnabled(on bool) {
+	l.mu.Lock()
+	if l.closed || l.enabled == on {
+		l.mu.Unlock()
+		return
+	}
+	l.enabled = on
+	if on {
+		ctx, cancel := context.WithCancel(l.ctx)
+		run := &envoyRun{cancel: cancel, ready: make(chan func(context.Context), 1)}
+		if l.roster != nil {
+			run.opening = l.roster.Open()
+		}
+		l.run = run
+		go l.start(ctx, run)
+		l.mu.Unlock()
+		return
+	}
+	run := l.run
+	l.run = nil
+	if run != nil {
+		l.stopping.Add(1)
+	}
+	l.mu.Unlock()
+	if run != nil {
+		defer l.stopping.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		l.stopRun(ctx, run)
+	}
+}
+
+func (l *envoyLifetime) start(ctx context.Context, run *envoyRun) {
+	if l.url == "" {
+		l.logger.Warn("envoy: no concierge.envoy_url; the voice cannot ask an issue's agent")
+		run.ready <- nil
+		return
+	}
+	stateStore := &lifetimeState{lifetime: l, run: run, ctx: ctx}
+	var state envoy.EnvoyState
+	wait := envoyRetryFirst
+	for {
+		var err error
+		state, err = envoy.LoadEnvoyState(stateStore)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			run.ready <- nil
+			return
+		}
+		l.logger.Warn("envoy: cannot load session state; trying again", "error", err, "retry_in", wait)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			run.ready <- nil
+			return
+		case <-timer.C:
+		}
+		wait = nextEnvoyRetry(wait)
+	}
+	stop, err := startEnvoySession(ctx, l.url, state, l.logger, l.deliver, func(session envoySession) {
+		l.mu.Lock()
+		if l.run != run || !l.enabled || l.closed {
+			l.mu.Unlock()
+			return
+		}
+		run.session = session
+		if run.opening != nil {
+			run.opening.SetAgents(session)
+		}
+		if l.onOpen != nil {
+			l.onOpen(session)
+		}
+		l.mu.Unlock()
+	}, func(ctx context.Context) {
+		if run.opening != nil {
+			run.opening.Close(ctx)
+		}
+	})
+	if err != nil {
+		l.logger.Warn("envoy: cannot start session", "error", err)
+	}
+	run.ready <- stop
+}
+
+func (l *envoyLifetime) stopRun(ctx context.Context, run *envoyRun) {
+	run.cancel()
+	select {
+	case stop := <-run.ready:
+		if stop != nil {
+			stop(ctx)
+		}
+		return
+	default:
+	}
+	select {
+	case stop := <-run.ready:
+		if stop != nil {
+			stop(ctx)
+		}
+	case <-ctx.Done():
+		go func() {
+			if stop := <-run.ready; stop != nil {
+				stop(context.Background())
+			}
+		}()
+	}
+}
+
+func (l *envoyLifetime) current() envoySession {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.run == nil {
+		return nil
+	}
+	return l.run.session
+}
+
+func (l *envoyLifetime) withSession(use func(envoySession)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.run != nil && l.run.session != nil {
+		use(l.run.session)
+	}
+}
+
+func (l *envoyLifetime) Stop(ctx context.Context) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	l.closed = true
+	l.enabled = false
+	run := l.run
+	l.run = nil
+	l.mu.Unlock()
+	if run != nil {
+		l.stopRun(ctx, run)
+	}
+	finished := make(chan struct{})
+	go func() {
+		l.stopping.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-ctx.Done():
+	}
+}
