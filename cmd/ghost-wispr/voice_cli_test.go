@@ -22,7 +22,6 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/googleauthtest"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
