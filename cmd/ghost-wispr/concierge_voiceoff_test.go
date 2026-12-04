@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/concierge"
+
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -82,6 +84,37 @@ func TestTheConciergeStopsWhenTheVoiceIsTurnedOff(t *testing.T) {
 	if _, stops := counts(); stops != 2 {
 		t.Fatalf("stopped %d times after two turns off, want twice", stops)
 	}
+}
+
+func TestTurningTheVoiceOnOpensTheEnvoySession(t *testing.T) {
+	cfg := geminiKeyConfig(strings.Repeat("k", 8))
+	cfg.Concierge.EnvoyURL = "http://127.0.0.1:1"
+	store := conciergeStore(t)
+	session := &fakeEnvoySession{}
+	opened := make(chan struct{})
+	original := openEnvoySession
+	t.Cleanup(func() { openEnvoySession = original })
+	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+		close(opened)
+		return session, nil
+	}
+	lazy := newLazyConcierge(func() (*concierge.Concierge, func(context.Context), error) {
+		return startConcierge(t.Context(), &cfg, store, discardLogger, nil, nil)
+	}, nil, discardLogger)
+	t.Cleanup(func() { lazy.Stop(context.Background()) })
+	lazy.followEnabled(false)
+	lazy.followEnabled(true)
+	select {
+	case <-opened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("turning the voice on did not open the Envoy session")
+	}
+	lazy.followEnabled(false)
+	waitUntil(t, "turning the voice off closed the Envoy session", func() bool {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		return session.closed
+	})
 }
 
 // TestTurningTheVoiceOffCancelsTheQuestionsAShutdownKeeps fails if a
