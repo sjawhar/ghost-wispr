@@ -1353,7 +1353,7 @@ func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 				l.mu.Lock()
 				defer l.unlock()
 				l.timingLocked("error_sound", tk.sessionID, at)
-			}, func() bool { return tk.actCtx.Err() == nil && l.cfg.Red() })
+			}, func() bool { return tk.actCtx.Err() == nil && l.cfg.Red() }, tk.sessionID)
 		},
 		HoldVoiceAudio: func(hold bool) {
 			l.mu.Lock()

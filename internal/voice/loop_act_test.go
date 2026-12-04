@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,11 @@ import (
 func loopActHooks(t *testing.T, r *loopRig) tools.ActHooks {
 	t.Helper()
 	eventually(t, "act hooks", func() bool { r.tools.mu.Lock(); defer r.tools.mu.Unlock(); return len(r.tools.hooks) > 0 })
+	eventually(t, "conversation attached", func() bool {
+		r.l.mu.Lock()
+		defer r.l.mu.Unlock()
+		return r.l.ex != nil && r.l.ex.talk != nil && r.l.ex.talk.conv != nil
+	})
 	r.tools.mu.Lock()
 	defer r.tools.mu.Unlock()
 	return r.tools.hooks[len(r.tools.hooks)-1]
@@ -63,6 +69,33 @@ func TestActHooksHoldAudioAndCancelOnConsent(t *testing.T) {
 	case <-h.Context.Done():
 	case <-time.After(time.Second):
 		t.Fatal("consent did not cancel act")
+	}
+}
+
+func TestActHoldBeforeVoiceOpenIsApplied(t *testing.T) {
+	r := newLoopRig(t, true, nil)
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	r.voice.mu.Lock()
+	r.voice.openGate = gate
+	r.voice.mu.Unlock()
+	r.hear("Wispr, write a comment", true)
+	eventually(t, "act hooks before open", func() bool {
+		r.tools.mu.Lock()
+		defer r.tools.mu.Unlock()
+		return len(r.tools.hooks) > 0
+	})
+	r.tools.mu.Lock()
+	h := r.tools.hooks[len(r.tools.hooks)-1]
+	r.tools.mu.Unlock()
+	h.HoldVoiceAudio(true)
+	release()
+	c := r.waitOpen()
+	eventually(t, "hold applied when voice opens", c.isHeld)
+	h.HoldVoiceAudio(false)
+	if c.isHeld() {
+		t.Fatal("voice not released after open")
 	}
 }
 
@@ -134,6 +167,8 @@ func TestActErrorSoundStopsAtConsent(t *testing.T) {
 type actTimingHandler struct{ records chan slog.Record }
 
 func (*actTimingHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+//nolint:gocritic // slog.Handler requires a value.
 func (h *actTimingHandler) Handle(_ context.Context, r slog.Record) error {
 	if r.Message == "voice act timing" {
 		h.records <- r.Clone()
