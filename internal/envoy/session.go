@@ -98,13 +98,14 @@ func NATSURLFor(listenerURL string) (string, error) {
 }
 
 // ListenerError is a listener answer that is no success, with the listener's
-// error text and, on a 404 for a session, the state it names.
+// error text and raw body for endpoints with structured refusal details.
 type ListenerError struct {
 	Path    string
 	Status  int
 	Message string
 	Reason  string
 	State   string
+	Body    []byte
 }
 
 func (e *ListenerError) Error() string {
@@ -204,7 +205,7 @@ func (l *Listener) do(ctx context.Context, method, path string, query url.Values
 			State  string `json:"state"`
 		}
 		_ = json.Unmarshal(raw, &refusal)
-		return &ListenerError{Path: path, Status: response.StatusCode, Message: refusal.Error, Reason: refusal.Reason, State: refusal.State}
+		return &ListenerError{Path: path, Status: response.StatusCode, Message: refusal.Error, Reason: refusal.Reason, State: refusal.State, Body: raw}
 	}
 	if into == nil || len(bytes.TrimSpace(raw)) == 0 {
 		return nil
