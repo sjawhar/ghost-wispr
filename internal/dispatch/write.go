@@ -132,9 +132,7 @@ func (c *Client) Comment(ctx context.Context, key, body string) (Created, error)
 		return Created{}, err
 	}
 	var answer struct {
-		Comment struct {
-			ID string `json:"id"`
-		} `json:"comment"`
+		ID string `json:"id"`
 	}
 	err = c.write(ctx, http.MethodPost, "/api/v1/issues/"+key+"/comments", struct {
 		Body  string     `json:"body"`
@@ -143,10 +141,10 @@ func (c *Client) Comment(ctx context.Context, key, body string) (Created, error)
 	if err != nil {
 		return Created{}, err
 	}
-	if answer.Comment.ID == "" {
+	if answer.ID == "" {
 		return Created{}, errors.New("dispatch: comment answer has no id")
 	}
-	return Created{ID: answer.Comment.ID, Key: key, Link: "dispatch://" + key + "/comment/" + answer.Comment.ID}, nil
+	return Created{ID: answer.ID, Key: key, Link: "dispatch://" + key + "/comment/" + answer.ID}, nil
 }
 
 // OpenAsk opens a question on an issue.
