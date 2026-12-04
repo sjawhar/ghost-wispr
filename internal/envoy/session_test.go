@@ -251,7 +251,7 @@ func TestSendAsksForAReplyAsThisSession(t *testing.T) {
 	}
 	// The listener reads expects_reply as the JSON literal false, or
 	// "optional" or "required"; the string "false" is refused.
-	if _, err := session.Send(context.Background(), &SendRequest{Target: "agent-7", Message: "Do not answer.", IdempotencyKey: "key-2", NoReply: true}); err != nil {
+	if _, err := session.Send(context.Background(), &SendRequest{Target: "agent-7", Message: "Do not answer.", IdempotencyKey: "key-2", Reply: ReplyNone}); err != nil {
 		t.Fatal(err)
 	}
 	if notice := fake.lastBody(t, "/v1/messages/send"); notice["expects_reply"] != false {
