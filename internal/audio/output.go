@@ -1959,7 +1959,8 @@ func (o *Output) timeSpeechEnds(position playPositionStream, delayStream Playbac
 	var atMono int64
 	var delay int64
 	var trigger int64
-	if position != nil {
+	switch {
+	case position != nil:
 		pos, valid := position.playPosition()
 		if !valid || !pos.running {
 			o.loseSpeechEndAccounts()
@@ -1969,7 +1970,7 @@ func (o *Output) timeSpeechEnds(position playPositionStream, delayStream Playbac
 		atMono = pos.after
 		delay = int64(pos.delay)
 		trigger = pos.trigger
-	} else if delayStream != nil {
+	case delayStream != nil:
 		before := monoclock.Read()
 		d, err := delayStream.Delay()
 		stamp := monoclock.Now()
@@ -1982,7 +1983,7 @@ func (o *Output) timeSpeechEnds(position playPositionStream, delayStream Playbac
 			return
 		}
 		delay = (int64(d)*int64(rate) + int64(time.Second) - 1) / int64(time.Second)
-	} else {
+	default:
 		return
 	}
 
