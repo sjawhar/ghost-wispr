@@ -387,6 +387,9 @@ func (s *deepgramSocket) read() {
 		if err != nil {
 			if !s.closed.Load() && !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
 				logSocketEnd(err)
+				if reporter, ok := s.callback.(interface{ SocketClosed(error) }); ok {
+					reporter.SocketClosed(err)
+				}
 			}
 			s.abort()
 			_ = s.router.Load().Close(&msginterfaces.CloseResponse{Type: string(msginterfaces.TypeCloseResponse)})

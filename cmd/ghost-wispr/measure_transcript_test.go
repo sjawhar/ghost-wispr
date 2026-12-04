@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -57,6 +58,28 @@ func TestMeasureTranscriptPositionOffUsesProductionSpellings(t *testing.T) {
 
 	if got := scoreTranscriptWake(results, nil, false); got.FalseWakes != 1 {
 		t.Fatalf("false wakes = %d, want 1", got.FalseWakes)
+	}
+}
+
+func TestMeasureTranscriptPositionOffRequiresCompletePhrase(t *testing.T) {
+	bareGhost := []timedText{{
+		From:  0,
+		To:    1,
+		Text:  "We discussed ghost stories.",
+		Words: []timedWord{{From: .2, To: .4, Text: "ghost"}},
+	}}
+	if got := scoreTranscriptWake(bareGhost, nil, false); got.FalseWakes != 0 {
+		t.Fatalf("bare ghost false wakes = %d, want 0", got.FalseWakes)
+	}
+
+	complete := []timedText{{
+		From:  0,
+		To:    1,
+		Text:  "ghost whispr, status?",
+		Words: []timedWord{{From: .2, To: .4, Text: "ghost"}, {From: .4, To: .7, Text: "whispr,"}},
+	}}
+	if got := scoreTranscriptWake(complete, nil, false); got.FalseWakes != 1 {
+		t.Fatalf("complete phrase false wakes = %d, want 1", got.FalseWakes)
 	}
 }
 
@@ -265,6 +288,21 @@ func TestMeasurementResultsRequireFinalizeReplyBeforeCompletion(t *testing.T) {
 	}
 	if _, final, _ := results.state(); !final {
 		t.Fatal("finalize reply did not complete the stream")
+	}
+}
+
+func TestMeasurementResultsRejectsAbnormalCloseAfterFinalize(t *testing.T) {
+	results := &measurementResults{}
+	if err := results.Message(&api.MessageResponse{FromFinalize: true}); err != nil {
+		t.Fatal(err)
+	}
+	results.SocketClosed(io.ErrUnexpectedEOF)
+	if err := results.Close(&api.CloseResponse{}); err != nil {
+		t.Fatal(err)
+	}
+	closed, final, err := results.state()
+	if !closed || !final || err == nil {
+		t.Fatalf("state = closed %t final %t err %v, want abnormal close error", closed, final, err)
 	}
 }
 

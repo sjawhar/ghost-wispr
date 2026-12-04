@@ -29,13 +29,18 @@ func runMeasureCommandFor(args []string, stdout, stderr io.Writer, listener, tra
 }
 
 func measureWakeMode(args []string) string {
+	mode := "listener"
 	for i, arg := range args {
-		if arg == "-mode" && i+1 < len(args) {
-			return args[i+1]
-		}
-		if mode, found := strings.CutPrefix(arg, "-mode="); found {
-			return mode
+		switch {
+		case arg == "-mode" || arg == "--mode":
+			if i+1 < len(args) {
+				mode = args[i+1]
+			}
+		case strings.HasPrefix(arg, "-mode="):
+			mode = strings.TrimPrefix(arg, "-mode=")
+		case strings.HasPrefix(arg, "--mode="):
+			mode = strings.TrimPrefix(arg, "--mode=")
 		}
 	}
-	return "listener"
+	return mode
 }

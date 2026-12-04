@@ -478,6 +478,14 @@ func (r *measurementResults) Error(*api.ErrorResponse) error {
 	return nil
 }
 
+func (r *measurementResults) SocketClosed(err error) {
+	r.mu.Lock()
+	if r.err == nil {
+		r.err = fmt.Errorf("deepgram stream closed: %w", err)
+	}
+	r.mu.Unlock()
+}
+
 func (r *measurementResults) Close(*api.CloseResponse) error {
 	r.mu.Lock()
 	r.closed = true

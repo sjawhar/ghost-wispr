@@ -70,9 +70,12 @@ func wakeInterval(detector *transcript.Detector, result timedText, position bool
 		return 0, 0, false
 	}
 	if !position {
-		for _, word := range result.Words {
-			if detector.IsName(word.Text) {
+		for i, word := range result.Words {
+			if isWakeName(word.Text) {
 				return word.From, word.To, true
+			}
+			if normaliseWakeWord(word.Text) == "ghost" && i+1 < len(result.Words) && isWakeName(result.Words[i+1].Text) {
+				return word.From, result.Words[i+1].To, true
 			}
 		}
 		return 0, 0, false
@@ -89,4 +92,17 @@ func wakeInterval(detector *transcript.Detector, result timedText, position bool
 	}
 	end := min(start+len(strings.Fields(match.Phrase)), len(result.Words))
 	return result.Words[start].From, result.Words[end-1].To, true
+}
+
+func isWakeName(word string) bool {
+	switch normaliseWakeWord(word) {
+	case "wispr", "whisper", "wisper", "whispr", "wispa", "whispa", "lispr":
+		return true
+	default:
+		return false
+	}
+}
+
+func normaliseWakeWord(word string) string {
+	return strings.ToLower(strings.Trim(word, ".,!?;:\\\"'()[]{}"))
 }

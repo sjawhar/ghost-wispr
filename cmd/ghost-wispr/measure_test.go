@@ -14,7 +14,9 @@ func TestMeasureWakeRoutesMode(t *testing.T) {
 		{name: "listener default", args: []string{"measure", "wake"}, want: "listener"},
 		{name: "listener explicit", args: []string{"measure", "wake", "-mode", "listener"}, want: "listener"},
 		{name: "transcript separate flag", args: []string{"measure", "wake", "-mode", "transcript"}, want: "transcript"},
-		{name: "transcript equals flag", args: []string{"measure", "wake", "-mode=transcript"}, want: "transcript"},
+		{name: "transcript single dash equals flag", args: []string{"measure", "wake", "-mode=transcript"}, want: "transcript"},
+		{name: "transcript double dash equals flag", args: []string{"measure", "wake", "--mode=transcript"}, want: "transcript"},
+		{name: "last mode flag wins", args: []string{"measure", "wake", "-mode=listener", "-mode=transcript"}, want: "transcript"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := ""
