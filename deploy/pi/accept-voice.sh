@@ -186,7 +186,9 @@ Steps:
   listener-cpu        the whole process's CPU in listening against closed, --cpu-seconds each,
                       quiet and with --speech played; the difference at most 25 % of one core.
                       --threads N runs the spotter on N threads: the check's control.
-  pause-closes-vendors, vendor-probe, room-test, measure-echo:
+  pause-closes-vendors  20 pauses during an answer per --engine; time the voice socket's close and
+                      silence at the Jabra. Needs --question and --rig-mic.
+  vendor-probe, room-test, measure-echo:
                       not in this build; each prints UNKNOWN.
 
 Options:
@@ -200,7 +202,7 @@ Options:
                       tts-first-audio's sentences, one a line (default: built-in sentences)
   --calls N --questions N --talkovers N --backchannels N --stops N --sentences N
                       counts (defaults $calls, $questions, $talkovers, $backchannels, $stops, $sentences)
-  --engine NAME       scripted: repeatable; write-acts: one voice (default gptlive)
+  --engine NAME       scripted or pause-closes-vendors: repeatable; write-acts: one voice (default gptlive)
   --model PROVIDER/MODEL
                       tts-first-audio: a text-to-speech model, repeatable (default: the unit's
                       tts.model); to compare Vertex AI locations, name one provider in each
@@ -340,12 +342,11 @@ done
 
 # The checks of the voice's other slices: each step names why this build cannot run it.
 case $step in
-  pause-closes-vendors) unknown 'pause-closes-vendors: not in this build: voices B and C (gptlive, dgagent) are slices 2 and 3' ;;
   vendor-probe) unknown 'vendor-probe: not in this build: voices B and C (gptlive, dgagent) are slices 2 and 3' ;;
   joined | ask-agent | write-acts) changes_unit=true ;;
   room-test) unknown 'room-test: not in this build: measurement 3 runs last, with the people in the room' ;;
   measure-echo) unknown 'measure-echo: not in this build: measurement 1 runs on the main branch before the voice, with a person present' ;;
-  exchange | wake-sound | scripted | ask-holder | barge-in | playback-cancel | states | listener-cpu) changes_unit=true ;;
+  exchange | wake-sound | scripted | ask-holder | barge-in | playback-cancel | pause-closes-vendors | states | listener-cpu) changes_unit=true ;;
   reach | holder-cases | tts-first-audio) changes_unit=false ;;
   *) usage_error "unknown step: $step" ;;
 esac
@@ -429,6 +430,14 @@ case $step in
   playback-cancel)
     need --question "$question" 'a question whose answer lasts more than 3 s'
     need --rig-mic "$rig_mic" "$rig_need"
+    ;;
+  pause-closes-vendors)
+    need --question "$question" 'a question whose answer lasts more than 3 s'
+    need --rig-mic "$rig_mic" "$rig_need"
+    ((${#engines[@]} > 0)) || engines=(gptlive dgagent)
+    for engine in "${engines[@]}"; do
+      [[ $engine == gptlive || $engine == dgagent ]] || usage_error "pause-closes-vendors: unknown voice $engine"
+    done
     ;;
   tts-first-audio)
     ((${#engines[@]} == 0)) || usage_error '--engine names a voice for scripted; tts-first-audio takes --model PROVIDER/MODEL'
@@ -4051,10 +4060,13 @@ press() {
   ask_person "Press the $1 once, then type done."
 }
 
-# unit_sockets: the service's TCP sockets as `ss -tinpH` shows them, "LOCAL PEER BYTES_SENT" each.
+# unit_sockets [all]: service-owned TCP sockets as "LOCAL PEER BYTES_SENT". The all mode includes
+# every TCP state and sockets with no byte counter, so a closing socket cannot disappear from view.
 unit_sockets() {
-  ss -tinpH | awk -v pid="$unit_pid" '
-    function flush() { if (mine && bytes != "") print local_address, peer, bytes }
+  local flags=-tinpH
+  [[ ${1:-} != all ]] || flags=-tainpH
+  ss "$flags" | awk -v pid="$unit_pid" -v all="${1:-}" '
+    function flush() { if (mine && (bytes != "" || all == "all")) print local_address, peer, (bytes == "" ? "-" : bytes) }
     /^[[:upper:]][[:upper:][:digit:]-]*[[:space:]]/ {
       flush()
       mine = index($0, "pid=" pid ",") > 0
@@ -4063,6 +4075,107 @@ unit_sockets() {
     mine && match($0, /bytes_sent:[0-9]+/) { bytes = substr($0, RSTART + 11, RLENGTH - 11) }
     END { flush() }
   '
+}
+
+# The same service-owned baseline socket must remain visible after the voice socket disappears.
+# An empty or ownerless ss result is not evidence of a close.
+vendor_read_sockets() {
+  vendor_sockets=$(unit_sockets all) || unknown "$step: cannot read the service's sockets with ss"
+  [[ -n $vendor_sockets ]] || unknown "$step: ss shows no readable service-owned sockets"
+}
+
+vendor_baseline_visible() {
+  local local_addr peer sent
+  while read -r local_addr peer sent; do
+    [[ -n $local_addr && -n $peer ]] || continue
+    if awk -v l="$local_addr" -v p="$peer" '$1 == l && $2 == p { found = 1 } END { exit !found }' <<<"$vendor_sockets"; then
+      return 0
+    fi
+  done <<<"$vendor_baseline"
+  unknown "$step: no baseline service socket remains visible in ss; the socket measurement is blind"
+}
+
+# Each round records independently, leaving the whole interval after the pause free of resume sounds.
+step_pause_closes_vendors() {
+  local engine host round local_addr peer sent candidates target_local target_peer
+  local pause_sent pause_done read_start read_end first i heard_up_to_pause
+  for engine in "${engines[@]}"; do
+    case $engine in
+      gptlive) host=api.openai.com ;;
+      dgagent) host=agent.deepgram.com ;;
+    esac
+    start_voice_run "$loopback_mic" "$voice_on" "GHOST_WISPR_VOICE_ENGINE=$engine"
+    check_timing_log
+    calibrate_rig
+    for ((round = 1; round <= 20; round++)); do
+      start_recording "$rig_mic" "$work_dir/vendor.$unit_runs.$round.wav"
+      sleep "$idle_seconds"
+      vendor_read_sockets
+      vendor_baseline=$vendor_sockets
+      play_clip "$step $engine round $round question" "$question"
+      wait_for_timing first_audio "$clip_started" $((clip_ended + event_timeout * 1000)) \
+        || timing_fail "$step $engine round $round: no first_audio within $event_timeout s"
+      first=$timing_at
+      vendor_read_sockets
+      vendor_baseline_visible
+      candidates=0
+      target_local= target_peer=
+      while read -r local_addr peer sent; do
+        [[ -n $local_addr && $peer == *:443 ]] || continue
+        if awk -v l="$local_addr" -v p="$peer" '$1 == l && $2 == p { found = 1 } END { exit !found }' <<<"$vendor_baseline"; then
+          continue
+        fi
+        if serves "$peer" "$host"; then
+          candidates=$((candidates + 1))
+          target_local=$local_addr target_peer=$peer
+        fi
+      done <<<"$vendor_sockets"
+      ((candidates == 1)) || unknown "$step $engine round $round: ss found $candidates new sockets to $host, not one identifiable voice socket"
+      pause_sent=$(now_ms)
+      api_post /api/pause >/dev/null || fail "$step $engine round $round: POST /api/pause failed"
+      pause_done=$(now_ms)
+      while :; do
+        read_start=$(now_ms)
+        vendor_read_sockets
+        read_end=$(now_ms)
+        vendor_baseline_visible
+        if ! awk -v l="$target_local" -v p="$target_peer" '$1 == l && $2 == p { found = 1 } END { exit !found }' <<<"$vendor_sockets"; then
+          break
+        fi
+        ((read_start < pause_done + 500)) \
+          || fail "$step $engine round $round: voice socket $target_local to $target_peer remained open more than 500 ms after pause"
+        sleep 0.02
+      done
+      # An ss read straddles the instant it samples; do not date its result before the read ended.
+      ((read_end <= pause_sent + 500)) \
+        || unknown "$step $engine round $round: the voice socket closed by $((read_end - pause_sent)) ms after the pause request, but its deadline cannot be decided"
+      sleep 2
+      stop_recording
+      analyse_recording "$rig_threshold_db"
+      ((recording_end_early >= pause_done + 1500)) \
+        || unknown "$step $engine round $round: the rig recording does not cover the silence after the pause"
+      heard_up_to_pause=false
+      for i in "${!sound_on[@]}"; do
+        if ((sound_on[i] <= pause_sent && sound_off_early[i] >= pause_done - silence_ms && sound_off_early[i] > first)); then
+          heard_up_to_pause=true
+        fi
+      done
+      [[ $heard_up_to_pause == true ]] \
+        || unknown "$step $engine round $round: the rig microphone did not hear the answer up to the pause"
+      cancel_heard "$pause_sent" "$recording_end_early" "${#sound_on[@]}" \
+        || unknown "$step $engine round $round: the rig microphone cannot time the answer's end"
+      if ((heard_early_ms > pause_done - pause_sent + 500)); then
+        fail "$step $engine round $round: sound continued for at least $((heard_early_ms - (pause_done - pause_sent))) ms after pause"
+      fi
+      ((heard_ms <= 500)) \
+        || unknown "$step $engine round $round: sound ended between $((heard_early_ms - (pause_done - pause_sent))) and $heard_ms ms after pause, so the 500 ms limit cannot be decided"
+      note "$step $engine round $round: socket closed within $((read_end - pause_sent)) ms; rig sound ended within $heard_ms ms"
+      if ((round < 20)); then
+        resume_capture "$step $engine round $round: "
+      fi
+    done
+    pass "$step $engine: 20 rounds closed the voice socket and silenced the rig microphone within 500 ms"
+  done
 }
 
 # serves PEER HOST: whether PEER, an address:443, serves a valid certificate for HOST. The request
@@ -4280,7 +4393,7 @@ saved_state=$(app_state "$database" capture_paused) || refuse "cannot read the s
   || refuse "the saved capture state is $saved_state, not 1 or 2: a restart would resume recording, so the run could not end paused"
 pass 'precondition: the unit is paused with no active session'
 case $step in
-  wake-sound | scripted | barge-in | playback-cancel | joined | ask-agent) confirm_rig ;;
+  wake-sound | scripted | barge-in | playback-cancel | pause-closes-vendors | joined | ask-agent) confirm_rig ;;
 esac
 
 # Private copies: the saved .env holds the unit's secrets.
@@ -4301,6 +4414,7 @@ case $step in
   ask-holder) step_ask_holder ;;
   barge-in) step_barge_in ;;
   playback-cancel) step_playback_cancel ;;
+  pause-closes-vendors) step_pause_closes_vendors ;;
   states) step_states ;;
   listener-cpu) step_listener_cpu ;;
 esac

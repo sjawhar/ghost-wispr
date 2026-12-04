@@ -163,11 +163,11 @@ summarization:
 # envoy_hub_url: http://hub.example.ts.net:9020
 
 # The meeting voice (README "Meeting voice"), off unless enabled. "Wispr, ..." at the start of a
-# sentence asks the Concierge about the work in Dispatch, and the voice speaks the answer through
-# the speaker (speaker_enabled). The voice hears the room only while the light reads red.
+# sentence calls the selected voice through the speaker (speaker_enabled). GPT-Live and Deepgram
+# answer using the unit's functions. The voice hears the room only while the light reads red.
 # voice:
 #   enabled: false
-#   engine: tts                       # tts (voice A, text-to-speech with tts above), gptlive (voice B, speech-to-speech: OpenAI GPT-Live) or dgagent (voice C, voice agent: Deepgram)
+#   engine: gptlive                   # gptlive (voice B, OpenAI GPT-Live), dgagent (voice C, Deepgram), or tts (voice A, text-to-speech with tts above)
 #   wake_phrases: [Wispr, Ghost Wispr]
 #   paused_listener: false            # a pause listens for "Wispr, start recording" (a -tags kws build, the Jabra button)
 #   backend_model: gpt-6-luna         # voice B: the model GPT-Live hands each turn to (Responses delegation)
@@ -175,7 +175,7 @@ summarization:
 #     model: openai/gpt-live-1.1      # voice B: GPT-Live on an openai provider
 #   dgagent:
 #     provider: deepgram              # voice C: a deepgram provider, whose key opens the Voice Agent
-#     think_model: ""                 # the model that keeps the turn, by Deepgram's own provider/model names; "" is Deepgram's own
+#     think_model: ""                 # the model that keeps the turn and calls the functions, by Deepgram's own provider/model names; "" is open_ai/gpt-5.6-luna, with google/gemini-3.5-flash behind it
 # The Concierge: its model on a vertex, gemini or openai provider (a model gateway's OpenAI API
 # serves it, such as gateway/claude-haiku-4-5 or gateway/openai/gpt-5-mini), Dispatch with the
 # unit's own token (GHOST_WISPR_DISPATCH_TOKEN), and the Envoy listener that relays its questions

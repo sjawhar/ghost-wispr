@@ -821,10 +821,14 @@ func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
 // --- c-tap ---
 
 // TestExchangeClosesOnEveryConsentEvent fails if a gate closing, a Jabra
-// press or shutdown leaves GPT-Live's session open for more than 500 ms, its
+// press or shutdown leaves the voice's session open for more than 500 ms, its
 // speech playing, its running call's context alive, or a call answered after
-// it, or writes no stop line.
+// it, or writes no stop line: on GPT-Live here, and on the Deepgram voice in
+// deepgramClosesOnConsent.
 func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
+	for _, ev := range deepgramConsentEvents {
+		t.Run("Deepgram/"+ev.name, func(t *testing.T) { deepgramClosesOnConsent(t, ev.do) })
+	}
 	for _, ev := range []struct {
 		name string
 		do   func(*liveRig)
@@ -833,7 +837,7 @@ func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 		{"Jabra press", func(r *liveRig) { r.l.Stop("Jabra button") }},
 		{"shutdown", func(r *liveRig) { r.l.Close() }},
 	} {
-		t.Run(ev.name, func(t *testing.T) {
+		t.Run("GPT-Live/"+ev.name, func(t *testing.T) {
 			r := newLiveRig(t, func(r *liveRig) { r.tools.hold = true })
 			c := r.wake("what is happening?")
 			c.DelegationCreated("d1", "r1")

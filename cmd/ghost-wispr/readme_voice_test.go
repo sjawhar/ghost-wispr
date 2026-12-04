@@ -39,11 +39,12 @@ func TestReadmeStatesVoiceConsent(t *testing.T) {
 		// The question log (dispatch://INFRA-5782).
 		"The unit keeps each question to Wispr, its answer and how it ended, and deletes them with its session or with a segment its words were heard in.",
 		"A segment delete erases each question whose words",
-		"With voices A and C, every pause, light hold, press of the Jabra's Mute button, \"Wispr, stop\" and shutdown stop the voice at once",
+		"With voice A, every pause, light hold, press of the Jabra's Mute button",
 		"With `voice.engine: dgagent` (voice C, a voice agent), during an exchange only",
-		"hands the turn, with the same transcript, to OpenAI's gpt-4.1-mini",
-		"a held answer also opens voice C without one",
-		"Between exchanges nothing goes to the Voice Agent",
+		"open_ai/gpt-5.6-luna",
+		"google/gemini-3.5-flash",
+		"Between exchanges no room audio goes to the Voice Agent",
+		"Deepgram's model answers itself using the unit's functions",
 		// R14, GPT-Live (voice B): what leaves the unit, and when.
 		"Voice B, speech-to-speech (`voice.engine: gptlive`), sends room audio to OpenAI's GPT-Live during an exchange only",
 		"from the wake phrase on: nothing said before the wake phrase goes",
@@ -63,6 +64,7 @@ func TestReadmeStatesVoiceConsent(t *testing.T) {
 		"A pause, a light hold, a press of the Jabra's Mute button and shutdown close GPT-Live's session within 500 ms",
 		"a backend response already running when someone pauses can finish at OpenAI",
 		"| `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` |",
+		"| `voice.engine` (`GHOST_WISPR_VOICE_ENGINE`) | `gptlive` |",
 		"| `voice.gptlive.model` | `openai/gpt-live-1.1` with no `providers` |",
 		// R7 and R10: when an answer may speak, and the sounds.
 		"It speaks by itself only when nobody has spoken since the question and the light still reads red",

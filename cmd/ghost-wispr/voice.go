@@ -363,9 +363,10 @@ func startVoice(deps *voiceDeps) error {
 	return nil
 }
 
-// onLoop reports whether the exchange loop runs voice.engine engine: it runs
-// GPT-Live, and the Supervisor runs every other engine.
-func onLoop(engine string) bool { return engine == config.VoiceEngineGPTLive }
+// onLoop reports whether the exchange loop runs voice.engine engine.
+func onLoop(engine string) bool {
+	return engine == config.VoiceEngineGPTLive || engine == config.VoiceEngineDGAgent
+}
 
 // engineSwitch is the voice control the unit runs: the exchange loop for the
 // engines it runs (onLoop), the Supervisor for the others. voice.engine is
@@ -644,8 +645,8 @@ func (v *voiceSource) apply(_ context.Context, cfg *config.Config) {
 	case config.VoiceEngineDGAgent:
 		key = strings.Join(append([]string{engine, cfg.Voice.DGAgent.Provider, cfg.Voice.DGAgent.ThinkModel, providersKey(cfg)}, cfg.Voice.WakePhrases...), "\x00")
 		build = func() (voice.SupervisedVoice, voice.Voice, error) {
-			built, err := newVoiceC(cfg)
-			return built, nil, err
+			live, err := newVoiceC(cfg)
+			return nil, live, err
 		}
 	default:
 		v.set("", engine, nil, nil, fmt.Errorf("voice.engine %q is not in this build; use %q, %q or %q", engine, config.VoiceEngineTTS, config.VoiceEngineGPTLive, config.VoiceEngineDGAgent))
@@ -795,8 +796,8 @@ func voiceAEngine(cfg *config.Config, opts *voiceAOptions) (voicetts.Engine, err
 	return engine, nil
 }
 
-// newVoiceC builds voice C on Deepgram's Voice Agent.
-func newVoiceC(cfg *config.Config) (voice.SupervisedVoice, error) {
+// newVoiceC builds the Deepgram Voice Agent for the exchange loop.
+func newVoiceC(cfg *config.Config) (voice.Voice, error) {
 	c, err := voiceCConfig(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("voice C: %w", err)
