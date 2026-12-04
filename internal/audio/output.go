@@ -105,6 +105,10 @@ type PlaybackDelayStream interface {
 	Delay() (time.Duration, error)
 }
 
+type playPositionStream interface {
+	playPosition() (playPosition, bool)
+}
+
 // OutputConfig configures an Output.
 type OutputConfig struct {
 	// Device is the speaker_device setting: on Linux an ALSA PCM or a sound
@@ -1171,6 +1175,13 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 		again = a.takeAgain
 	}
 	redo := make([]int16, hist)
+	// Resolve the optional accounts once per stream. Repeated interface
+	// assertions can allocate when Go builds its type-assertion cache.
+	position, _ := stream.(playPositionStream)
+	var delay PlaybackDelayStream
+	if position == nil {
+		delay, _ = stream.(PlaybackDelayStream)
+	}
 	o.startStream()
 	var idleSince time.Time
 	p := pacer{anchor: time.Now()}
@@ -1194,7 +1205,7 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 			return nil
 		case stepIdle:
 			if q, ok := stream.(interface{ queuedFrames() int }); !ok || quiet >= q.queuedFrames() {
-				o.settleAudibles(stream, true)
+				o.settleAudibles(position, true)
 				o.closeIdle()
 				return nil
 			}
@@ -1247,10 +1258,10 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 			}
 		}
 		if o.wrote(seq, took, tookMono) {
-			o.timeAudible(stream, rate)
+			o.timeAudible(position, rate)
 		}
-		o.timeSpeechEnds(stream, rate)
-		o.settleAudibles(stream, false)
+		o.timeSpeechEnds(position, delay, rate)
+		o.settleAudibles(position, false)
 		p.wrote(took.Sub(began), took)
 		if active {
 			quiet = 0
@@ -1850,7 +1861,7 @@ func (o *Output) disrupted() {
 // a later account. One that cannot be read reports nothing. closing, as the
 // stream closes, drops what is still held: no account of a closed stream says
 // when it plays.
-func (o *Output) settleAudibles(stream PlaybackStream, closing bool) {
+func (o *Output) settleAudibles(position playPositionStream, closing bool) {
 	nowMono := monoclock.Read()
 	o.mu.Lock()
 	due := false
@@ -1860,10 +1871,8 @@ func (o *Output) settleAudibles(stream PlaybackStream, closing bool) {
 	o.mu.Unlock()
 	var pos playPosition
 	read := false
-	if due {
-		if s, ok := stream.(interface{ playPosition() (playPosition, bool) }); ok {
-			pos, read = s.playPosition()
-		}
+	if due && position != nil {
+		pos, read = position.playPosition()
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -1930,7 +1939,7 @@ func (o *Output) loseSpeechEndAccounts() {
 
 // timeSpeechEnds reads the stream on its mixer goroutine, where Delay is safe
 // to call. The stored time is the upper end of the account's read interval.
-func (o *Output) timeSpeechEnds(stream PlaybackStream, rate int) {
+func (o *Output) timeSpeechEnds(position playPositionStream, delayStream PlaybackDelayStream, rate int) {
 	o.mu.Lock()
 	needed := false
 	for _, in := range o.order {
@@ -1950,8 +1959,8 @@ func (o *Output) timeSpeechEnds(stream PlaybackStream, rate int) {
 	var atMono int64
 	var delay int64
 	var trigger int64
-	if s, ok := stream.(interface{ playPosition() (playPosition, bool) }); ok {
-		pos, valid := s.playPosition()
+	if position != nil {
+		pos, valid := position.playPosition()
 		if !valid || !pos.running {
 			o.loseSpeechEndAccounts()
 			return
@@ -1960,9 +1969,9 @@ func (o *Output) timeSpeechEnds(stream PlaybackStream, rate int) {
 		atMono = pos.after
 		delay = int64(pos.delay)
 		trigger = pos.trigger
-	} else if s, ok := stream.(PlaybackDelayStream); ok {
+	} else if delayStream != nil {
 		before := monoclock.Read()
-		d, err := s.Delay()
+		d, err := delayStream.Delay()
 		stamp := monoclock.Now()
 		at = stamp.Wall
 		if before != 0 {
@@ -2031,12 +2040,11 @@ type playPosition struct {
 // it will start later than its delay says. A timed speech is reported only
 // once its time has passed with no disruption since its first write
 // (settleAudibles).
-func (o *Output) timeAudible(stream PlaybackStream, rate int) {
-	s, ok := stream.(interface{ playPosition() (playPosition, bool) })
-	if !ok {
+func (o *Output) timeAudible(position playPositionStream, rate int) {
+	if position == nil {
 		return
 	}
-	pos, ok := s.playPosition()
+	pos, ok := position.playPosition()
 	if !ok || !pos.running {
 		return
 	}
