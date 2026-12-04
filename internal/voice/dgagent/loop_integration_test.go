@@ -176,6 +176,7 @@ type integrationRig struct {
 	voice *integrationVoice
 	mu sync.Mutex
 	starts int
+	spoken int
 	wordOffset float64
 }
 func newIntegrationRig(t *testing.T, functions voice.Tools) *integrationRig {
@@ -196,12 +197,16 @@ func newIntegrationRig(t *testing.T, functions voice.Tools) *integrationRig {
 	r.loop = voice.NewLoop(&voice.LoopConfig{
 		Voice: func() (voice.Voice, error) { return r.voice, nil }, Tools: functions, Recorder: r.store,
 		Tap: voice.NewTap(), Output: r.out, Detector: transcript.New([]string{"Wispr"}), Clock: r.clock,
+		Notify: func(kind, _ string) {
+			if kind == voice.EventSpoken { r.mu.Lock(); r.spoken++; r.mu.Unlock() }
+		},
 		Session: func() string { return "sess-1" }, SessionMark: func() (string, uint64) { return "sess-1", 1 },
 		SessionOfStart: func(uint64) string { return "sess-1" }, Red: func() bool { return true },
 	})
 	t.Cleanup(r.loop.Close)
 	return r
 }
+func (r *integrationRig) spokenCount() int { r.mu.Lock(); defer r.mu.Unlock(); return r.spoken }
 func (r *integrationRig) startsCount() int { r.mu.Lock(); defer r.mu.Unlock(); return r.starts }
 func (r *integrationRig) hear(text string) {
 	now := r.clock.Now()
@@ -250,6 +255,7 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	c.call("first")
 	r.call()
 	c.answer(t, "Let me check.")
+	integrationEventually(t, "the loop to record the first answer", func() bool { return r.spokenCount() > 0 })
 	r.clock.advance(11*time.Second)
 	integrationEventually(t, "exchange hold", c.observed.isHeld)
 	r.tools.result("first") <- tools.Result{Output: `{"status":"ready"}`, Status: tools.StatusOK}
@@ -260,6 +266,9 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	c.Audio(integrationTone())
 	c.AgentAudioDone()
 	integrationEventually(t, "late words", func() bool { return c.observed.count(voice.Said) > n })
+	integrationEventually(t, "the loop to hold the late words", func() bool {
+		return c.has(dgagenttest.UpdatePrompt, "The room has not heard this answer")
+	})
 	r.clock.advance(time.Second)
 	integrationEventually(t, "late result held", func() bool { return r.held("The bridge is ready.") })
 	time.Sleep(300*time.Millisecond)

@@ -47,6 +47,11 @@ func TestALateAnswerIsHeldAndPlaysOnGoAheadDeepgram(t *testing.T) {
 	c.Samples(tone(100 * time.Millisecond))
 	c.AgentAudioDone()
 	waitUntil(t, "late transcript", func() bool { return c.obs.count(voice.Said) > n })
+	waitUntil(t, "the loop to hold the late words", func() bool {
+		return slices.ContainsFunc(c.got(dgagenttest.UpdatePrompt), func(f dgagenttest.Frame) bool {
+			return strings.Contains(string(f.Raw), "The room has not heard this answer")
+		})
+	})
 	r.clock.Advance(time.Second)
 	waitUntil(t, "held late answer", func() bool { return rec.has("The bridge is ready.") })
 	time.Sleep(300 * time.Millisecond)
