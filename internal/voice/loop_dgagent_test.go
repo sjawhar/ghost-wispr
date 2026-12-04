@@ -242,15 +242,18 @@ func (c closesAtTheEnd) Mute(muted bool) error {
 // dgRig is the exchange loop over the Deepgram voice's real session and the
 // fake Voice Agent server, in recorder session sess-1, on the loop's clock.
 type dgRig struct {
-	t      *testing.T
-	clock  *voice.LoopClock
-	server *dgagenttest.Server
-	out    *audio.Output
-	tap    *voice.Tap
-	tools  *heldTools
-	l      *voice.Loop
-	opened chan *observed
-	wrap   func(*observed) voice.Conversation
+	t         *testing.T
+	clock     *voice.LoopClock
+	server    *dgagenttest.Server
+	out       *audio.Output
+	tap       *voice.Tap
+	tools     *heldTools
+	rec       voice.Recorder
+	waiting   voice.WaitingLight
+	functions voice.Tools
+	l         *voice.Loop
+	opened    chan *observed
+	wrap      func(*observed) voice.Conversation
 	// ignoreHold breaks the session on purpose, for a check's control: it
 	// ignores HoldAudio(true).
 	ignoreHold bool
@@ -268,6 +271,7 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 		t: t, clock: voice.NewLoopClock(time.Now()), server: dgagenttest.NewServer(t), tap: voice.NewTap(),
 		tools: newHeldTools(), opened: make(chan *observed, 4),
 	}
+	r.functions = r.tools
 	if change != nil {
 		change(r)
 	}
@@ -287,7 +291,9 @@ func newDGRig(t *testing.T, change func(*dgRig)) *dgRig {
 	}))
 	r.l = voice.NewLoopOn(&voice.LoopConfig{
 		Voice:          func() (voice.Voice, error) { return dgVoice{Agent: a, r: r}, nil },
-		Tools:          r.tools,
+		Recorder:       r.rec,
+		Waiting:        r.waiting,
+		Tools:          r.functions,
 		Tap:            r.tap,
 		Output:         r.out,
 		Detector:       transcript.New([]string{"Wispr", "Ghost Wispr"}),
