@@ -35,11 +35,11 @@ const liveSentence = "The meeting chose the blue design."
 // and the speak API's clip for tts.model and for each model
 // GHOST_WISPR_LIVE_TTS_MODELS adds (provider/model, comma-separated), a batch
 // transcription and a live transcription of the first clip, which must each
-// hear its words, and a session of voice C and of voice B, which must each
-// open. Live transcription and the voices are skipped only when their
-// provider is not configured (voice B: when voice.gptlive.model's provider
-// does not sign in). It logs each answer and how long it took. It runs only
-// when GHOST_WISPR_LIVE_PROVIDERS=1:
+// hear its words, and sessions of voices B and C, which must open. Live
+// transcription and voice C are skipped only when their provider is not
+// configured; voice B is skipped when voice.gptlive.model's provider does
+// not sign in.
+// It runs only when GHOST_WISPR_LIVE_PROVIDERS=1:
 //
 //	GHOST_WISPR_LIVE_PROVIDERS=1 GHOST_WISPR_LIVE_CONFIG=ghost-wispr.yaml go test -run TestLiveEveryRole -v ./cmd/ghost-wispr
 //
@@ -280,13 +280,32 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		openLiveVoice(ctx, t, "voice B on "+ref, v)
+		openLiveSession(ctx, t, "voice B on "+ref, v)
 	})
+}
+
+// openLiveSession opens v's session on its real provider, which must take
+// it, with a speaker output that plays nothing, and closes it.
+func openLiveSession(ctx context.Context, t *testing.T, name string, v voice.Voice) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
+	defer func() { _ = out.Close() }()
+	start := time.Now()
+	c, err := v.Open(ctx, &voice.Start{SessionID: "live-providers", Out: out})
+	t.Logf("%s: the session opened in %v (err %v)", name, time.Since(start).Round(time.Millisecond), err)
+	if err != nil {
+		t.Fatalf("%s: the provider did not take the session: %v", name, err)
+	}
+	if err := c.Close(); err != nil {
+		t.Errorf("%s: close: %v", name, err)
+	}
 }
 
 // openLiveVoice opens a session of v on its real provider, which must take
 // it, and closes it.
-func openLiveVoice(ctx context.Context, t *testing.T, name string, v voice.Voice) {
+func openLiveVoice(ctx context.Context, t *testing.T, name string, v voice.SupervisedVoice) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()

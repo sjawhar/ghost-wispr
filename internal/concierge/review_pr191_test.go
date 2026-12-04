@@ -111,7 +111,7 @@ type cutSession struct {
 
 func (*cutDriver) DrivesTurn() bool { return true }
 
-func (d *cutDriver) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
+func (d *cutDriver) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
 	base, err := d.r7Voice.Open(ctx, x)
 	if err != nil {
 		return nil, err
@@ -202,7 +202,7 @@ func newCutRigOpening(t *testing.T, finals []string, endpoints bool, turns ...[]
 	driver := &cutDriver{opened: make(chan *cutSession, 1)}
 	r.driver = driver
 	r.sup = voice.NewSupervisor(&voice.SupervisorConfig{
-		Voice:        func() (voice.Voice, error) { return driver, nil },
+		Voice:        func() (voice.SupervisedVoice, error) { return driver, nil },
 		Concierge:    r.seen,
 		Speaker:      r.speaker,
 		WakePhrases:  []string{"Wispr"},

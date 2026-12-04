@@ -163,7 +163,7 @@ func TestAHeldAnswerRecordedSpokenPlayedToItsEnd(t *testing.T) {
 				c := &heldOnly{answers: make(chan voice.PendingAnswer, 1), spoken: make(chan string, 1)}
 				v := tts.New(tc.engine)
 				s := voice.NewSupervisor(&voice.SupervisorConfig{
-					Voice:       func() (voice.Voice, error) { return v, nil },
+					Voice:       func() (voice.SupervisedVoice, error) { return v, nil },
 					Concierge:   c,
 					Speaker:     speaker,
 					WakePhrases: []string{"Wispr"},
@@ -200,7 +200,7 @@ func TestAHeldAnswerWithAFailedDrainIsNotRecordedSpoken(t *testing.T) {
 	c := &heldOnly{answers: make(chan voice.PendingAnswer, 1), spoken: make(chan string, 1)}
 	v := tts.New(tailEngine{first: 100 * time.Millisecond, rest: 100 * time.Millisecond})
 	s := voice.NewSupervisor(&voice.SupervisorConfig{
-		Voice:       func() (voice.Voice, error) { return v, nil },
+		Voice:       func() (voice.SupervisedVoice, error) { return v, nil },
 		Concierge:   c,
 		Speaker:     speaker,
 		WakePhrases: []string{"Wispr"},
@@ -279,7 +279,7 @@ func TestSolHeldTailWithRealOutput(t *testing.T) {
 			c := &heldOnly{answers: make(chan voice.PendingAnswer, 1), spoken: make(chan string, 1)}
 			v := tts.New(tc.e)
 			s := voice.NewSupervisor(&voice.SupervisorConfig{
-				Voice:       func() (voice.Voice, error) { return v, nil },
+				Voice:       func() (voice.SupervisedVoice, error) { return v, nil },
 				Concierge:   c,
 				Speaker:     voice.SpeakerOf(out),
 				Session:     func() string { return "sess-1" },

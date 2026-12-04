@@ -26,6 +26,7 @@ voice:
   enabled: true
   engine: dgagent
   wake_phrases: [Wispr, Hey Wispr]
+  backend_model: gpt-backend-example
   gptlive:
     model: openai/gpt-live-example
   dgagent:
@@ -133,6 +134,7 @@ func TestPatchConfigChangesTheVoiceAndKeepsItsOtherFields(t *testing.T) {
 		WakePhrases: []string{"Wispr", "Hey Wispr"},
 		// The listener's threads are never in the file: the default, 1.
 		PausedListenerThreads: 1,
+		BackendModel:          "gpt-backend-example",
 		GPTLive:               config.GPTLive{Model: "openai/gpt-live-example"},
 		DGAgent:               config.DGAgent{Provider: "deepgram", ThinkModel: "google/gemini-example"},
 	}

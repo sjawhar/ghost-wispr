@@ -19,23 +19,23 @@ type textGateVoice struct {
 
 func (*textGateVoice) DrivesTurn() bool { return true }
 
-func (v *textGateVoice) Open(ctx context.Context, x *Exchange) (Session, error) {
+func (v *textGateVoice) Open(ctx context.Context, x *Exchange) (SupervisedSession, error) {
 	s, err := v.voice.Open(ctx, x)
 	if err != nil {
 		return nil, err
 	}
-	return &textGateSession{Session: s, entered: v.entered, release: v.release}, nil
+	return &textGateSession{SupervisedSession: s, entered: v.entered, release: v.release}, nil
 }
 
 type textGateSession struct {
-	Session
+	SupervisedSession
 	entered, release chan struct{}
 }
 
 func (s *textGateSession) Events() <-chan Event {
 	close(s.entered)
 	<-s.release
-	return s.Session.Events()
+	return s.SupervisedSession.Events()
 }
 
 // TestALineReadAfterItsSpeechStillMatchesItsEcho fails if the voice's own
@@ -59,7 +59,9 @@ func TestALineReadAfterItsSpeechStillMatchesItsEcho(t *testing.T) {
 				}
 				t.Cleanup(letRead)
 				r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
-					cfg.Voice = func() (Voice, error) { return &textGateVoice{voice: r.voice, entered: entered, release: gate}, nil }
+					cfg.Voice = func() (SupervisedVoice, error) {
+						return &textGateVoice{voice: r.voice, entered: entered, release: gate}, nil
+					}
 					cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 				})
 				r.heard("Wispr, what is the status?", true, true)

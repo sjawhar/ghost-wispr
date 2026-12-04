@@ -192,7 +192,7 @@ type firstAudioTimer interface {
 // voiceATimer speaks through voice A in one Session, as an exchange does,
 // into a sink that drops the audio.
 type voiceATimer struct {
-	session voice.Session
+	session voice.SupervisedSession
 	sink    *firstFrameSink
 }
 

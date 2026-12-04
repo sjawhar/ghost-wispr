@@ -458,7 +458,7 @@ func (v *fakeVoice) failOpens(err error) {
 	v.openErr = err
 }
 
-func (v *fakeVoice) Open(ctx context.Context, x *Exchange) (Session, error) {
+func (v *fakeVoice) Open(ctx context.Context, x *Exchange) (SupervisedSession, error) {
 	v.mu.Lock()
 	err, onOpen := v.openErr, v.onOpen
 	v.mu.Unlock()
@@ -662,7 +662,7 @@ func newFakeConcierge(lines ...string) *fakeConcierge {
 	return &fakeConcierge{lines: lines, answers: make(chan PendingAnswer, 8), cancelled: make(chan time.Time, 8), asked: make(chan string, 8)}
 }
 
-func (c *fakeConcierge) Tools(x *Exchange) ToolRunner {
+func (c *fakeConcierge) Tools(x *Exchange) SupervisedTools {
 	return fakeTools{unreachable: c.toolsUnreachable}
 }
 
@@ -852,7 +852,7 @@ func newRigWith(t *testing.T, c *fakeConcierge, change func(*SupervisorConfig, *
 	t.Helper()
 	r := &rig{t: t, speaker: newFakeSpeaker(), voice: newFakeVoice(), concierge: c, events: newEvents(), tap: NewTap(), red: true, enabled: true, session: "sess-1", sessionSeq: 1, starts: map[uint64]string{1: "sess-1"}}
 	cfg := &SupervisorConfig{
-		Voice: func() (Voice, error) {
+		Voice: func() (SupervisedVoice, error) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			if r.voiceErr != nil {

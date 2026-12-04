@@ -433,13 +433,17 @@ def start():
         name, sep, value = line.partition("=")
         if sep and name.replace("_", "a").isalnum() and not name[0].isdigit():
             variables[name] = value
+    # This build runs tts on the Supervisor and gptlive on the exchange loop; no-gptlive is a build
+    # from before the loop, which refuses it.
     engine = variables.get("GHOST_WISPR_VOICE_ENGINE", "tts")
-    voice_off = "" if engine == "tts" else 'voice.engine "%s" is not in this build; use "tts"' % engine
+    engines = ("tts",) if "no-gptlive" in SCENARIO else ("tts", "gptlive")
+    voice_off = "" if engine in engines else 'voice.engine "%s" is not in this build; use "tts"' % engine
     voice = variables.get("GHOST_WISPR_VOICE_ENABLED") == "true"
     wants_listener = voice and variables.get("GHOST_WISPR_VOICE_PAUSED_LISTENER") == "true"
     write("service.json", json.dumps({
         "voice": voice,
         "voice_off": voice_off,
+        "engine": engine,
         "listener": wants_listener and "no-listener-build" not in SCENARIO,
         "no_listener_build": wants_listener and "no-listener-build" in SCENARIO,
     }))
@@ -794,11 +798,16 @@ def audible(input_name, heard, session, tag=None):
     """The service's audible line for a sound on INPUT_NAME the rig hears at HEARD."""
     if "no-audible" in SCENARIO:
         return
-    emit(kind="timing", due=heard - DEVICE_LATENCY_MS, event="audible", input=input_name, session_id=session,
-         speech=speech_number(tag), audible_mono_ns=(heard - DEVICE_LATENCY_MS) * 1_000_000,
-         audible_lead_ns=1_354_167 if input_name == "voice" else 0,
-         audible_err_ns=1001, disruptions=1 if input_name == "voice" and "audible-disrupted" in SCENARIO else 0,
-         **({"tag": tag} if tag else {}))
+    line = dict(kind="timing", due=heard - DEVICE_LATENCY_MS, event="audible", input=input_name, session_id=session,
+                speech=speech_number(tag), audible_mono_ns=(heard - DEVICE_LATENCY_MS) * 1_000_000,
+                audible_lead_ns=1_354_167 if input_name == "voice" else 0,
+                audible_err_ns=1001, disruptions=1 if input_name == "voice" and "audible-disrupted" in SCENARIO else 0,
+                **({"tag": tag} if tag else {}))
+    emit(**line)
+    if "duplicate-audible" in SCENARIO:
+        emit(**line)
+    if "conflicting-audible" in SCENARIO:
+        emit(**dict(line, audible_mono_ns=line["audible_mono_ns"] + 1_000_000))
 
 
 def answer_line(task, at, tag):
@@ -872,13 +881,19 @@ def wake_heard_ms():
     return 320 if "long-wake" in SCENARIO else 130 if "quiet-chime" in SCENARIO else 200
 
 
+def start_heard_ms():
+    """How long the rig hears the start sound, as the unit plays it at a resume and as play-sound
+    plays it alone: 200 ms."""
+    return 200
+
+
 def react(kind, key, start, end):
     if "realtime-step" in SCENARIO and not read("realtime-step-at"):
         # The wall clock steps as the case's first clip begins (wall_ms).
         write("realtime-step-at", str(start))
     service = json.loads(read("service.json") or "{}")
     if not service.get("voice") or service.get("voice_off") or "sigint" in SCENARIO:
-        if kind in ("stop", "talkover", "backchannel"):
+        if kind in ("talkover", "backchannel"):
             # stops.log says why a stop-like clip got no reaction, so that an expected stop line
             # missing from the timing log shows its cause.
             log_to("stops.log", "%d: a %s clip began at %d, and the service reads %s, so nothing reacts" % (now_ms(), kind, start, json.dumps(service)))
@@ -932,8 +947,13 @@ def react(kind, key, start, end):
         if not ("no-chime-after-stop" in SCENARIO and read("stop-count")):
             emit(kind="sound", start=wake + chime, end=wake + chime + chime_heard, tag="chime-%d" % n)
             audible("chime", wake + chime, "")
-        emit(kind="ws", due=end + 200, event={"type": "voice_exchange_started", "session_id": "session-1"})
-        emit(kind="timing", due=end + 200, event="turn_end", session_id="session-1")
+        if service.get("engine") == "gptlive":
+            # The exchange loop: GPT-Live's session opens, or its kept one unmutes, soon after the
+            # wake, while the question still plays; the loop logs no turn_end.
+            emit(kind="ws", due=wake + 100, event={"type": "voice_exchange_started", "session_id": "session-1"})
+        else:
+            emit(kind="ws", due=end + 200, event={"type": "voice_exchange_started", "session_id": "session-1"})
+            emit(kind="timing", due=end + 200, event="turn_end", session_id="session-1")
         tag = "speech-%d" % n
         # The clip's true times, by the fake's own clock, beside the answer's tag: the self-test
         # checks the driver's intervals against them (true_fact_median).
@@ -961,8 +981,8 @@ def react(kind, key, start, end):
             length = ANSWER_CEILING_MS if "answer-until-clip" in SCENARIO else 7000 if "long" in SCENARIO else 1500 if "short" in SCENARIO else 600
             # stop-rounds-N: the step asks N questions to stop each answer (playback-cancel's
             # --stops N), and only then the questions whose answers it plays to their end. Each of
-            # the first N answers plays until its stop clip ends it, ANSWER_CEILING_MS at most, so
-            # that a driver its machine holds up still plays the stop into speech; the rest end by
+            # the first N answers plays until its stop (POST /api/pause) ends it, ANSWER_CEILING_MS at
+            # most, so that a driver its machine holds up still pauses during speech; the rest end by
             # themselves.
             rounds = next((int(t[len("stop-rounds-"):]) for t in SCENARIO if t.startswith("stop-rounds-")), 0)
             asked = voice_state(lambda s: s.__setitem__("questions", s.get("questions", 0) + 1) or s["questions"])
@@ -1023,7 +1043,7 @@ def react(kind, key, start, end):
             emit(kind="task", due=end + 300, task=task, set={"state": "cancelled"})
             if "no-cancel-trace" not in SCENARIO:
                 emit(kind="log", due=end + 350, level="INFO", msg="concierge told an agent its question was cancelled", fields={"task": task, "request": "event-cancel"})
-    elif kind in ("stop", "talkover", "backchannel"):
+    elif kind in ("talkover", "backchannel"):
         if (kind == "talkover" and "stop-off" in SCENARIO) or (kind == "backchannel" and "backchannel-stops" not in SCENARIO):
             # A clip the voice does not stop for: with answer-until-clip, the answer ends from it.
             if "answer-until-clip" in SCENARIO:
@@ -1033,34 +1053,37 @@ def react(kind, key, start, end):
             if kind == "backchannel" and "backchannel-pause-500" in SCENARIO:
                 emit(kind="quiet", start=start + 1000, end=start + 1500)
             return
-        stop_at = start + 700
-        items = timeline()
-        if not any(i["kind"] == "sound" and i["tag"].startswith("speech-") and i["start"] <= stop_at < i["end"] for i in items):
-            log_to("stops.log", "%d: a %s clip began at %d, and no speech plays at its stop, %d" % (now_ms(), kind, start, stop_at))
-        for item in items:
-            if item["kind"] == "sound" and item["tag"].startswith("speech-") and item["start"] <= stop_at < item["end"]:
-                drain = "drain" in SCENARIO
-                reason = "talk-over" if kind != "stop" else "stop phrase"
-                if ASOUND:
-                    # The service applies the stop, as it writes the speaker's status (drop): the
-                    # audio's tail after it, in ms.
-                    tail = 800 if drain else 50 if "tail-50" in SCENARIO else 21 if "tail-21" in SCENARIO else 0
-                    emit(kind="stop-request", due=stop_at, speech=item["tag"], drain=tail, reason=reason)
-                    # The answer the request is for plays on until the service applies it, however
-                    # late: a stop on its way ends the answer, not the clock (hold_item).
-                    emit(kind="hold", tag=item["tag"], at=stop_at, until=item["start"] + ANSWER_CEILING_MS)
-                    log_to("stops.log", "%d: a %s clip began at %d; requested the stop of %s, due at %d; %s" % (now_ms(), kind, start, item["tag"], stop_at, speech_span(items, item["tag"], stop_at)))
-                else:
-                    # The Output drops its queue within 5 ms; today's path drains 800 ms more.
-                    emit(kind="cut", tag=item["tag"], at=stop_at, sound_end=stop_at + (800 if drain else 5), drain=drain)
-                    emit(kind="timing", due=stop_at, event="stop", session_id="session-1", reason=reason)
-                break
+        stop_speech(start + 700, "talk-over", "a %s clip began at %d" % (kind, start))
     if kind in ("question", "ask", "second") and n == 1:
         first = end + 700
         if "underrun" in SCENARIO:
             emit(kind="log", due=first + 500, level="WARN", msg="speaker underrun", fields={"device": "plughw:CARD=J75,DEV=0", "underruns": 1, "buffer": 40_000_000})
         if "xrun" in SCENARIO:
             emit(kind="xrun", due=first + 500)
+
+
+def stop_speech(stop_at, reason, cause):
+    """The voice's stop, at STOP_AT, of the answer playing then, for REASON (the stop line's);
+    stops.log names CAUSE."""
+    items = timeline()
+    for item in items:
+        if item["kind"] == "sound" and item["tag"].startswith("speech-") and item["start"] <= stop_at < item["end"]:
+            drain = "drain" in SCENARIO
+            if ASOUND:
+                # The service applies the stop, as it writes the speaker's status (drop): the
+                # audio's tail after it, in ms.
+                tail = 800 if drain else 50 if "tail-50" in SCENARIO else 21 if "tail-21" in SCENARIO else 0
+                emit(kind="stop-request", due=stop_at, speech=item["tag"], drain=tail, reason=reason)
+                # The answer the request is for plays on until the service applies it, however
+                # late: a stop on its way ends the answer, not the clock (hold_item).
+                emit(kind="hold", tag=item["tag"], at=stop_at, until=item["start"] + ANSWER_CEILING_MS)
+                log_to("stops.log", "%d: %s; requested the stop of %s, due at %d; %s" % (now_ms(), cause, item["tag"], stop_at, speech_span(items, item["tag"], stop_at)))
+            else:
+                # The Output drops its queue within 5 ms; today's path drains 800 ms more.
+                emit(kind="cut", tag=item["tag"], at=stop_at, sound_end=stop_at + (800 if drain else 5), drain=drain)
+                emit(kind="timing", due=stop_at, event="stop", session_id="session-1", reason=reason)
+            return
+    log_to("stops.log", "%d: %s, and no speech plays at its stop, %d" % (now_ms(), cause, stop_at))
 
 
 def clip(path):
@@ -1607,7 +1630,7 @@ def arecord(args):
                 if state != shown:
                     set_state(state, restarted=state == "RUNNING")
                     shown = state
-            # timeline() folds a cut into its sound, so the stall reads the raw cut, which a stop clip
+            # timeline() folds a cut into its sound, so the stall reads the raw cut, which a stop
             # schedules when it plays: its sound_end is still ahead then.
             cut = next((item for item in map(json.loads, filter(None, read("timeline.jsonl").splitlines())) if item["kind"] == "cut" and item["tag"].startswith("speech-")), None) if "arecord-terminal-stall" in SCENARIO and stalled["sampler"] is None else None
             if cut is not None and t >= cut["sound_end"] - 300:
@@ -1895,13 +1918,28 @@ def curl(args):
         return answer(200, {"paused": paused, "capturing": not paused, "capture_state": capture, "warnings": warnings, "active_session_id": "session-0" if "session-active" in SCENARIO else read("active-session").strip(), "active_session_started_at": ""})
     if method == "POST" and path == "/api/resume":
         set_level("recording")
-        emit(kind="ws", due=now_ms() + 50, event={"type": "component_status", "component": "deepgram", "status": "connected", "message": "Deepgram connected"})
+        t = now_ms()
+        emit(kind="ws", due=t + 50, event={"type": "component_status", "component": "deepgram", "status": "connected", "message": "Deepgram connected"})
+        # After a pause that stopped an answer, the start sound plays at the resume's first audio,
+        # as the unit plays it at every opening into recording: a sound at the rig after the stop
+        # that is no audio of the cancelled answer. leak-into-start: a word of the cancelled answer
+        # still plays then and runs into it, at the first such resume.
+        if read("pause-stops"):
+            emit(kind="sound", start=t + 60, end=t + 60 + start_heard_ms(), tag="start-sound")
+            if "leak-into-start" in SCENARIO and not read("leaked-into-start"):
+                write("leaked-into-start", "1\n")
+                emit(kind="sound", start=t + 60 + start_heard_ms() - 30, end=t + 60 + start_heard_ms() + 220, tag="leaked-word")
         return answer(204, "")
     if method == "POST" and path == "/api/pause":
         if "pause-fails" in SCENARIO:
             return answer(500, {"error": "pause not saved"})
-        # A paused unit stays as it is; a pause ends the recording session.
+        # A paused unit stays as it is; a pause ends the recording session, and its gate closing
+        # stops the voice's answer that plays (the Output's cancel).
         if level() == "recording":
+            t = now_ms()
+            if any(i["kind"] == "sound" and i["tag"].startswith("speech-") and i["start"] <= t + 5 < i["end"] for i in timeline()):
+                stop_speech(t + 5, "capture gate closed", "POST /api/pause at %d" % t)
+                write("pause-stops", "%d\n" % (int(read("pause-stops", "0").strip() or 0) + 1))
             set_level(pause_to())
             if read("active-session"):
                 os.remove(spath("active-session"))
@@ -2012,16 +2050,17 @@ def binary(args):
                 print(json.dumps({"ms_to_first_frame": ms + n % 3 + 0.4, "mip_opt_out": opt_out}))
         return 0
     if command == "play-sound":
-        # The wake sound, played once on the speaker as the voice plays it: the rig hears it from just
-        # after the command starts, and the command returns once the Output has closed its stream by
-        # itself, 300 ms after the sound's 240 ms.
-        if args[1:] != ["wake"]:
-            sys.stderr.write("fake binary: play-sound here plays only the wake sound, not %s\n" % " ".join(args[1:]))
+        # The wake or start sound, played once on the speaker as the voice plays it: the rig hears it
+        # from just after the command starts, and the command returns once the Output has closed its
+        # stream by itself, 300 ms after the sound's 240 ms.
+        heard = {"wake": wake_heard_ms, "start": start_heard_ms}
+        if len(args) != 2 or args[1] not in heard:
+            sys.stderr.write("fake binary: play-sound here plays only the wake or start sound, not %s\n" % " ".join(args[1:]))
             return 1
         start = now_ms() + 20
-        emit(kind="sound", start=start, end=start + wake_heard_ms(), tag="play-sound")
+        emit(kind="sound", start=start, end=start + heard[args[1]](), tag="play-sound")
         time.sleep(max(0, start + 240 + 300 - now_ms()) / 1000)
-        print(json.dumps({"sound": "wake", "ms": 240, "device": "J75"}))
+        print(json.dumps({"sound": args[1], "ms": 240, "device": "J75"}))
         return 0
     sys.stderr.write("usage: ghost-wispr <light-off|light-state>\n")
     return 2
@@ -2158,7 +2197,7 @@ import struct
 import sys
 
 for name, words in (("question", "question"), ("go-ahead", "go-ahead"), ("mention", "mention join-5"),
-                    ("ask", "ask live-1"), ("second", "second live-1"), ("never-mind", "never-mind"), ("stop", "stop"),
+                    ("ask", "ask live-1"), ("second", "second live-1"), ("never-mind", "never-mind"),
                     ("phrase", "phrase"), ("speech", "speech"), ("talkover", "talkover"), ("backchannel", "backchannel")):
     tag = words.encode()
     data = bytes(2 * 16000 * 300 // 1000)
@@ -2187,7 +2226,7 @@ new_case() {
   printf 'access: RW_INTERLEAVED\nformat: S16_LE\nchannels: 2\nrate: 48000 (48000/1)\nperiod_size: 480\nbuffer_size: 1920\n' \
     >"$dir/asound/card3/pcm0p/sub0/hw_params"
   printf 'closed\n' >"$dir/asound/card3/pcm0p/sub0/status"
-  for name in question go-ahead mention ask second never-mind stop phrase speech; do
+  for name in question go-ahead mention ask second never-mind phrase speech; do
     cp -- "$root/clips/$name.wav" "$dir/$name.wav"
   done
   for name in q1 q2 q3; do cp -- "$root/clips/question.wav" "$dir/questions/$name.wav"; done
@@ -2639,10 +2678,25 @@ expect_between() {
 [[ -f $driver ]] || check_failed "the driver $driver does not exist"
 readonly rig=plughw:CARD=Rigmic,DEV=0
 
+# --keep retains recordings, never a copy of the .env's secrets.
+expect_kept() {
+  local name=$1 kept key_line
+  expect_rc "$name" 0
+  expect_restored "$name"
+  kept=$(sed -n 's/^NOTE: kept the recordings and captures in \(.*\)$/\1/p' "$root/$name/out")
+  [[ -n $kept && -s $kept/speaker.wav ]] || check_failed "$name: --keep did not keep the speaker recording: ${kept:-no NOTE line}"
+  key_line=$(grep -m1 DEEPGRAM <<<"$original_env")
+  if grep -rqF "${key_line#*=}" "$root/$name/tmp" 2>/dev/null; then
+    check_failed "$name: --keep left a copy of the .env's secrets behind"
+  fi
+}
+
 # ---- the runs ----
 
-# The exchange step (the default): a full pass, --go-ahead with --keep, and its failures.
+# The exchange step (the default), on GPT-Live and the exchange loop: a full pass and its failures.
+# Held results need slice 3; --go-ahead must refuse before any change, even with --keep.
 launch pass pass '' -- --question @question.wav --event-timeout 10
+launch exchange-no-gptlive pass,no-gptlive '' -- --question @question.wav --event-timeout 10
 # The pass with the question's aplay starting the clip 700 ms after the driver started it
 # (aplay-late-question): the delay's interval is at least that much wider, and still holds the
 # fake's true delay, under the 3 s bound: PASS.
@@ -2655,6 +2709,7 @@ launch pass-slow-exit pass,slow-exit '' -- --question @question.wav --event-time
 # SIGTERM lets it end at once, with no SIGKILL.
 launch pass-stopped-at-stop pass,stopped-at-stop '' -- --question @question.wav --event-timeout 10
 launch go-ahead go-ahead '' -- --question @question.wav --go-ahead @go-ahead.wav --keep --event-timeout 10
+launch keep pass '' -- --question @question.wav --keep --event-timeout 10
 launch no-spoken no-spoken '' -- --question @question.wav --event-timeout 2
 launch spoken-words spoken-words '' -- --question @question.wav --event-timeout 10
 launch other-session other-session '' -- --question @question.wav --event-timeout 10
@@ -2746,9 +2801,9 @@ launch wake-earlier-boot no-timing,earlier-boot yes -- --step wake-sound --calls
 launch wake-earlier-run no-timing,earlier-run yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 3
 launch wake-verbose verbose-journal yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10
 
-# scripted: tts passes and gptlive is refused; a filler early and the fact at 5 s (the negative
-# control); a fact sentence with no gap before it.
-launch scripted pass yes -- --step scripted --engine tts --engine gptlive --questions 2 --question-dir @questions --rig-mic "$rig" --event-timeout 10
+# scripted: tts passes and gptlive is refused, on a build from before the exchange loop; a filler
+# early and the fact at 5 s (the negative control); a fact sentence with no gap before it.
+launch scripted pass,no-gptlive yes -- --step scripted --engine tts --engine gptlive --questions 2 --question-dir @questions --rig-mic "$rig" --event-timeout 10
 # The pass with an arecord that reads 1.5 s after its header: no fact's sound certainly starts in its
 # window: UNKNOWN, never PASS.
 launch scripted-unsure pass,arecord-slow-start,no-capture-params yes -- --step scripted --engine tts --questions 2 --question-dir @questions --rig-mic "$rig" --event-timeout 10
@@ -2907,9 +2962,18 @@ launch barge-backchannel-terminal-stall answer-until-clip,backchannel-stops,arec
 # the stops and writes the speaker's status, and on a loaded machine a 15 s wait on it ran out twice
 # (c7 and c9 in the chime PR's runs). The driver returns at each event, so a case is no slower for it,
 # and a service that died is named from its stderr (service.err), not taken for a slow one.
-readonly cancel_args="--step playback-cancel --stops 2 --playback-seconds 3 --question @question.wav --stop-clip @stop.wav --rig-mic $rig --event-timeout 60"
+readonly cancel_args="--step playback-cancel --stops 2 --playback-seconds 3 --question @question.wav --rig-mic $rig --event-timeout 60"
 # shellcheck disable=SC2086
 launch cancel long,asound,stop-rounds-2 yes -- $cancel_args
+# Exact duplicate output timing lines must still use the stronger chime-relative measurement.
+# shellcheck disable=SC2086
+launch cancel-duplicate-audible long,asound,stop-rounds-2,duplicate-audible yes -- $cancel_args
+# A queued leak must still be detected with identical timing lines, but conflicting times must
+# fall back to first_audio rather than selecting one of them for a chime-relative measurement.
+# shellcheck disable=SC2086
+launch cancel-duplicate-leak long,asound,stop-rounds-2,duplicate-audible,leak-in-queue yes -- $cancel_args
+# shellcheck disable=SC2086
+launch cancel-conflicting-audible long,asound,stop-rounds-2,conflicting-audible yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-late-stop long,asound,stop-rounds-2,late-clip yes -- $cancel_args
 # A good cancel recorded by an arecord that holds its first 200 ms before writing it (arecord-hold-200),
@@ -3015,6 +3079,10 @@ launch cancel-leak-chime-slow long,asound,stop-rounds-2,leak-before-chime,slow-e
 launch cancel-leak-apart-chime long,asound,stop-rounds-2,leak-apart-chime yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-leak-into-chime long,asound,stop-rounds-2,leak-into-chime yes -- $cancel_args
+# A word of the cancelled answer that runs into the start sound the resume after the stop plays
+# (leak-into-start): one sound longer than the start sound alone, which must fail.
+# shellcheck disable=SC2086
+launch cancel-leak-into-start long,asound,stop-rounds-2,leak-into-start yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-leak-after-chime long,asound,stop-rounds-2,leak-after-chime yes -- $cancel_args
 # The word #146's second review planted, 80 to 60 ms before the next answer's first_audio: it starts
@@ -3287,12 +3355,14 @@ done
 
 # ---- the checks ----
 
-# exchange: every voice event, the chime and the speech, then the restore.
+# exchange: every voice event, the chime and the speech, then the restore; on GPT-Live, whose
+# voice_exchange_started (the session opened) comes after voice_wake, timed from it.
 expect_rc pass 0
 for line in 'PASS: precondition: the unit is paused with no active session' \
-  'PASS: loopback: ghost-wispr.service runs with GHOST_WISPR_MIC_DEVICE=Loopback GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1 GHOST_WISPR_VOICE_ENABLED=true' \
+  'PASS: loopback: ghost-wispr.service runs with GHOST_WISPR_MIC_DEVICE=Loopback GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1 GHOST_WISPR_VOICE_ENABLED=true GHOST_WISPR_VOICE_ENGINE=gptlive' \
   'PASS: /ws: subscribed' 'PASS: capture: resumed on the loopback' 'PASS: deepgram: connected' \
-  'PASS: voice_wake ' 'PASS: voice_exchange_started ' 'PASS: voice_spoken ' 'PASS: chime ' 'PASS: speech ' \
+  'PASS: voice_wake ' 'PASS: voice_exchange_started ' ' ms after voice_wake, as GPT-Live'\''s session opened or unmuted;' \
+  'PASS: voice_spoken ' 'PASS: chime ' 'PASS: speech ' \
   'PASS: restore: capture paused' 'PASS: restore: ghost-wispr.service stopped' \
   'PASS: restore: .env is byte for byte as before (cmp)' 'PASS: restore: the saved capture state is 1 again' \
   'PASS: restore: /api/status reads paused'; do
@@ -3326,7 +3396,7 @@ expect_no_leftovers pass
 # The run's start read the original .env with the voice on and both sides of the loopback.
 key_line=$(grep -m1 DEEPGRAM <<<"$original_env")
 for setting in GHOST_WISPR_MIC_DEVICE=Loopback GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1 \
-  GHOST_WISPR_VOICE_ENABLED=true "$key_line" LAST_LINE=no-newline; do
+  GHOST_WISPR_VOICE_ENABLED=true GHOST_WISPR_VOICE_ENGINE=gptlive "$key_line" LAST_LINE=no-newline; do
   grep -Fqx -- "$setting" "$root/pass/state/started-env.2" 2>/dev/null || check_failed "pass: the run's .env lacks $setting"
 done
 grep -Fqx 'GHOST_WISPR_VOICE_ENABLED=false' "$root/pass/state/started-env.2" 2>/dev/null \
@@ -3335,20 +3405,17 @@ grep -Fq -- '-D plughw:CARD=Loopback,DEV=1,SUBDEV=1 ' "$root/pass/state/arecord.
   || check_failed "pass: arecord did not record the speaker's side of the loopback: $(cat "$root/pass/state/arecord.log" 2>/dev/null)"
 [[ $(cat "$root/pass/state/aplay.log" 2>/dev/null) == "plughw:CARD=Loopback,DEV=1 $root/pass/question.wav" ]] \
   || check_failed "pass: aplay did not play the question into the microphone's side: $(cat "$root/pass/state/aplay.log" 2>/dev/null)"
+expect_rc exchange-no-gptlive 2
+expect_line exchange-no-gptlive 'UNKNOWN: exchange: this build refuses the voice: voice.engine "gptlive" is not in this build'
+expect_restored exchange-no-gptlive
 
-# --go-ahead waits for voice_answer_ready, plays the second clip, and checks a second voice_spoken.
-# --keep keeps the recordings, and only them: the saved .env holds secrets.
-expect_rc go-ahead 0
-expect_line go-ahead 'PASS: voice_answer_ready '
-expect_line go-ahead 'PASS: voice_spoken after go-ahead '
-[[ $(cut -d' ' -f2 "$root/go-ahead/state/aplay.log" 2>/dev/null | tr '\n' ' ') == "$root/go-ahead/question.wav $root/go-ahead/go-ahead.wav " ]] \
-  || check_failed "go-ahead: aplay did not play the question, then the go-ahead: $(cat "$root/go-ahead/state/aplay.log" 2>/dev/null)"
-expect_restored go-ahead
-kept=$(sed -n 's/^NOTE: kept the recordings and captures in \(.*\)$/\1/p' "$root/go-ahead/out")
-[[ -n $kept && -s $kept/speaker.wav ]] || check_failed "go-ahead: --keep did not keep the speaker recording: ${kept:-no NOTE line}"
-if grep -rqF "${key_line#*=}" "$root/go-ahead/tmp" 2>/dev/null; then
-  check_failed "go-ahead: --keep left a copy of the .env's secrets behind"
-fi
+# Held results are not supported on GPT-Live until slice 3. Do not change the unit or play clips.
+expect_rc go-ahead 2
+expect_line go-ahead 'UNKNOWN: exchange: --go-ahead needs slice 3 held results; not supported on GPT-Live in this build'
+expect_no_line go-ahead 'PASS: voice_answer_ready'
+expect_untouched go-ahead
+expect_no_leftovers go-ahead
+expect_kept keep
 
 # A voice_spoken that never comes fails, and the restore still runs.
 expect_rc no-spoken 1
@@ -3877,12 +3944,25 @@ expect_restored barge-backchannel-terminal-stall
 # such case read so with arecord-hold-200 and sampler-late-100 added, 2026-11-29).
 expect_load_case cancel
 expect_line cancel 'PASS: playback-cancel: the poller sees the speaker'\''s stream run at '
+# Each stop is a POST /api/pause during the answer, and capture resumes after it; no clip stops it.
+# The fake plays the start sound at each resume, a sound at the rig after the stop that the step
+# must not take for audio of the cancelled answer.
+expect_line cancel 'NOTE: playback-cancel stop 1: POST /api/pause stopped the answer; capture resumed '
+expect_line cancel 'NOTE: playback-cancel stop 2: POST /api/pause stopped the answer; capture resumed '
+[[ $(cat "$root/cancel/state/pause-stops" 2>/dev/null) == 2 ]] \
+  || check_failed "cancel: the fake saw $(cat "$root/cancel/state/pause-stops" 2>/dev/null || printf 0) pauses during an answer, want 2"
+grep -q 'stop\.wav' "$root/cancel/state/aplay.log" 2>/dev/null \
+  && check_failed "cancel: the step played a stop clip: $(cat "$root/cancel/state/aplay.log")"
 if passed cancel; then
   expect_line cancel 'NOTE: playback-cancel: calibration: the wake sound played alone (ghost-wispr play-sound) is heard at the rig microphone for 200 ms above -50 dB; a chime after a stop may be heard for up to 220 ms (the calibration and 20 ms)'
+  expect_line cancel 'NOTE: playback-cancel: calibration: the start sound played alone (ghost-wispr play-sound) is heard at the rig microphone for 200 ms above -50 dB; the start sound after a stop may be heard for up to 220 ms (the calibration and 20 ms)'
   expect_line cancel 'NOTE: playback-cancel: the speaker logged 2 cancels: 0 by rewind, 2 by drop'
   expect_line cancel 'PASS: playback-cancel: 0 underruns over '
   expect_line cancel 'can miss a short underrun'
 fi
+expect_rc cancel-leak-into-start 1
+expect_line cancel-leak-into-start "FAIL: playback-cancel stop 1: the sound at the resume's start sound is not the start sound alone: it lasts "
+expect_restored cancel-leak-into-start
 expect_restored cancel
 # A stop played after a 7 s answer's natural end (late-clip holds the read that first shows each
 # answer's first_audio for 7 s): still played into speech, stopped and timed, as in cancel. The fake
@@ -4151,6 +4231,25 @@ if chime_case cancel-leak-in-queue; then
   chime_counted cancel-leak-in-queue
 fi
 expect_restored cancel-leak-in-queue
+expect_load_case cancel-duplicate-audible
+expect_no_line cancel-duplicate-audible 'more than one audible time'
+expect_restored cancel-duplicate-audible
+if chime_case cancel-duplicate-leak; then
+  expect_rc cancel-duplicate-leak 1
+  expect_line cancel-duplicate-leak "before the next question's answer can be heard there (timed against its chime in the same recording)"
+  expect_no_line cancel-duplicate-leak "so a sound after its chime is timed against the answer's first_audio"
+  expect_no_line cancel-duplicate-leak "PASS: playback-cancel: no stop's speech was heard"
+  chime_counted cancel-duplicate-leak
+fi
+expect_restored cancel-duplicate-leak
+expect_rc cancel-conflicting-audible 0 2
+if capture_unbroken cancel-conflicting-audible; then
+  expect_line cancel-conflicting-audible 'the timing log gives more than one audible time'
+else
+  expect_start_only_verdict cancel-conflicting-audible
+fi
+expect_no_line cancel-conflicting-audible 'the next answer is timed against its chime'
+expect_restored cancel-conflicting-audible
 if chime_case cancel-leak-in-queue-latency; then
   expect_rc cancel-leak-in-queue-latency 1
   expect_line cancel-leak-in-queue-latency "before the next question's answer can be heard there (timed against its chime in the same recording)"

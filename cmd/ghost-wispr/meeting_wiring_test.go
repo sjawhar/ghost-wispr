@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
@@ -63,7 +65,7 @@ func TestTheRosterReadsTheRecordersMeeting(t *testing.T) {
 // and holds until that context ends.
 type openingVoice struct{ opened chan context.Context }
 
-func (v openingVoice) Open(ctx context.Context, _ *voice.Exchange) (voice.Session, error) {
+func (v openingVoice) Open(ctx context.Context, _ *voice.Exchange) (voice.SupervisedSession, error) {
 	v.opened <- ctx
 	<-ctx.Done()
 	return nil, ctx.Err()
@@ -80,7 +82,9 @@ func TestTheVoiceReadsTheRecordersMeeting(t *testing.T) {
 	var link voiceLink
 	if err := startVoice(&voiceDeps{
 		output: output, tap: voice.NewTap(), concierge: stubConcierge{answers: make(chan voice.PendingAnswer)}, link: &link,
-		voices:  func() (voice.Voice, error) { return openingVoice{opened: opened}, nil },
+		voices:  func() (voice.SupervisedVoice, error) { return openingVoice{opened: opened}, nil },
+		live:    func() (voice.Voice, error) { return nil, errors.New("no loop voice in this test") },
+		engine:  func() string { return config.VoiceEngineTTS },
 		enabled: func() bool { return true }, wakePhrases: []string{"Wispr"},
 		session: func() string { return "meeting" }, meeting: meeting,
 		red: func() bool { return true }, notify: func(string, string) {},

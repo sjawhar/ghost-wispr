@@ -237,16 +237,16 @@ type slowVoice struct {
 	release chan struct{}
 }
 
-func (v slowVoice) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
+func (v slowVoice) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
 	base, err := (sayingVoice{says: make(chan string, 8)}).Open(ctx, x)
 	if err != nil {
 		return nil, err
 	}
-	return &slowSay{Session: base, out: x.Out, entered: v.entered, release: v.release}, nil
+	return &slowSay{SupervisedSession: base, out: x.Out, entered: v.entered, release: v.release}, nil
 }
 
 type slowSay struct {
-	voice.Session
+	voice.SupervisedSession
 	out     voice.Output
 	entered chan context.Context
 	release chan struct{}
@@ -277,7 +277,7 @@ func TestAHandsSpeechEndsWithItsMembership(t *testing.T) {
 			entered, release := make(chan context.Context, 1), make(chan struct{})
 			var roster atomic.Pointer[Roster]
 			s := voice.NewSupervisor(&voice.SupervisorConfig{
-				Voice:     func() (voice.Voice, error) { return slowVoice{entered: entered, release: release}, nil },
+				Voice:     func() (voice.SupervisedVoice, error) { return slowVoice{entered: entered, release: release}, nil },
 				Concierge: quietConcierge{}, Speaker: sp, WakePhrases: []string{"Wispr"},
 				Session: func() string { return "sess-1" }, Red: func() bool { return true },
 				SoundGap: 50 * time.Millisecond, SilenceWait: 100 * time.Millisecond,

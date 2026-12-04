@@ -157,7 +157,7 @@ type runner struct {
 }
 
 // Tools gives x's tools, for x.Tools.
-func (c *Concierge) Tools(x *voice.Exchange) voice.ToolRunner {
+func (c *Concierge) Tools(x *voice.Exchange) voice.SupervisedTools {
 	return &runner{c: c, x: x}
 }
 

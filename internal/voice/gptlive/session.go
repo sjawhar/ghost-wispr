@@ -1,166 +1,66 @@
-// Package gptlive is voice B: OpenAI's GPT-Live-1 speaks for Wispr, and the
-// Concierge does the work through GPT-Live's client delegation.
-//
-// A session lives for one exchange. It opens the primary Live WebSocket with
-// an access token from the unit's own OpenAI provider (Config.Token), starts
-// a session seeded with the meeting's transcript, streams the capture tap
-// in, and plays the model's speech on the speaker output's voice input. When
-// GPT-Live delegates, the session runs the Concierge's answer tool and
-// returns its result as silent context and as commentary for GPT-Live to say.
-// Audio plays only while the session is open and not interrupted: GPT-Live
-// has no command that cancels its own speech, so this playback gate is the
-// hard stop.
+// Package gptlive connects GPT-Live to the Responses backend delegation.
 package gptlive
 
 import (
-	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
-	"github.com/sjawhar/ghost-wispr/internal/config"
-	"github.com/sjawhar/ghost-wispr/internal/logging"
-	"github.com/sjawhar/ghost-wispr/internal/openaiwif"
-	"github.com/sjawhar/ghost-wispr/internal/providererr"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 const (
-	// DefaultURL is GPT-Live's primary WebSocket. It takes no query
-	// parameters: the model goes in session.start.
-	DefaultURL = "wss://api.openai.com/v1/live/sessions"
-	// DefaultModel is the Live model.
-	DefaultModel = "gpt-live-1"
+	DefaultURL   = "wss://api.openai.com/v1/live/sessions"
+	DefaultModel = "gpt-live-1.1"
+	SampleRate   = 24000
 
-	// SampleRate is the session's audio rate both ways: audio/pcm, mono
-	// PCM16 little-endian. The tap's 16 kHz is read at this rate, and the
-	// model's speech plays at it.
-	SampleRate = 24000
-)
-
-const (
-	// writeFrame is the most audio one Playback.Write carries: 20 ms.
-	writeFrame = SampleRate / 50
-	// speechGap is how long the model's audio pauses before its speech
-	// ends. GPT-Live sends no event at the end of its speech.
-	speechGap = 400 * time.Millisecond
-	// earlyAudio is the most tap audio the session keeps while it starts, to
-	// send once the session has started: the first of it, which holds the
-	// asker's first words.
-	earlyAudio = 10 * SampleRate
-	// maxQueuedAudio is the most model speech the session holds to play;
-	// past it the oldest goes.
-	maxQueuedAudio = 120 * SampleRate
-	// startTimeout bounds the wait for session.started.
-	startTimeout = 10 * time.Second
-	// handshakeTimeout bounds the WebSocket handshake.
+	startTimeout     = 10 * time.Second
 	handshakeTimeout = 15 * time.Second
-	// writeTimeout bounds one write to the socket; a write that takes longer
-	// ends the connection.
-	writeTimeout = 5 * time.Second
-	// closeGrace is how long Close gives the server to finalize the session
-	// after session.close, inside Close's 100 ms.
-	closeGrace = 60 * time.Millisecond
-	// roomPoll is how often a delegation waiting for the room re-reads it
-	// when the room gives no Changed to wait on (a Room outside the
-	// Supervisor's).
-	roomPoll = 40 * time.Millisecond
-	// nothingFound answers a delegation the Concierge had nothing to say on.
-	nothingFound = "There is nothing to report on this. Say so in one short sentence."
-	// lookupFailed closes a delegation whose answer tool failed, as silent
-	// context: the Supervisor has already spoken the failure, so the voice
-	// says nothing of its own.
-	lookupFailed = "The lookup failed, and the room has already been told. Do not mention it again unless someone asks."
+	writeTimeout     = 5 * time.Second
+	closeWait        = 400 * time.Millisecond
+	heldSpeechGap    = 100 * time.Millisecond
 )
-
-// stopInstruction is what Interrupt tells GPT-Live when someone talks over it.
-const stopInstruction = "Stop speaking now: someone in the room talked over you. Do not finish what you were saying. Listen, and answer only if someone asks you something."
 
 var (
-	// ErrUnknownCall is a Deliver for a delegation this session never had.
-	ErrUnknownCall = errors.New("gptlive: no such delegation in this session")
-	// ErrDisconnected is the Live connection ending before the session did.
-	ErrDisconnected = errors.New("gptlive: the Live connection ended")
-	// ErrClosed is a call on a session that has been closed.
-	ErrClosed = errors.New("gptlive: session closed")
-	// ErrNoSpeech is a Say that GPT-Live did not speak.
-	ErrNoSpeech = errors.New("gptlive: GPT-Live did not speak the text")
+	ErrUnknownCall  = errors.New("gptlive: no such function call")
+	ErrClosed       = errors.New("gptlive: conversation closed")
+	ErrDisconnected = errors.New("gptlive: Live connection ended")
 )
 
-// sayStartTimeout is how long Say waits for GPT-Live to start speaking the
-// text it was given.
-var sayStartTimeout = 15 * time.Second
+// Output delivers queued callbacks to the listeners installed at delivery time.
+// Owners must remain unique when a conversation is replaced on the same Output.
+var speechOwners atomic.Uint64
 
-// sayQuiet is how long Say waits, after GPT-Live's speech has played, for
-// more of it before it takes the text as spoken. GPT-Live marks no end of
-// an answer, and an exchange that ends when Say returns would cut a second
-// sentence. How long GPT-Live pauses between sentences is unmeasured.
-const sayQuiet = 1200 * time.Millisecond
-
-// APIError is an error event from the Live API. Its text is the structured
-// code or type only, when it is a plain token (providererr.Token): message
-// and param are free-form server text, and a provider can echo what the
-// session sent into any of them. Errors reach the journal, which no delete
-// path reaches.
-type APIError struct {
-	Type, Code, Message, Param string
-}
-
-func (e *APIError) Error() string {
-	return "gpt-live error " + e.code()
-}
-
-// code is the error's code, else its type, when either is a plain token, and
-// "server_error" otherwise.
-func (e *APIError) code() string {
-	return cmp.Or(providererr.Token(e.Code), providererr.Token(e.Type), "server_error")
-}
-
-// Config configures voice B.
+// Config configures one GPT-Live voice.
 type Config struct {
-	// URL is the Live WebSocket; empty means DefaultURL.
-	URL string
-	// Model is the Live model; empty means DefaultModel.
-	Model string
-	// Voice is GPT-Live's voice, such as "marin"; empty means the API's
-	// default.
-	Voice string
-	// Token gives the bearer for each session: the OpenAI provider's
-	// credential, such as openaiwif.TokenSource.Token.
-	Token func(ctx context.Context) (string, error)
-	// Logger logs without words of the room; nil means slog.Default().
-	Logger *slog.Logger
+	URL          string
+	Model        string
+	BackendModel string
+	Token        func(context.Context) (string, error)
 }
 
-// Voice opens GPT-Live sessions.
+// Voice opens one K1 GPT-Live conversation for a meeting.
 type Voice struct {
 	cfg    Config
 	dialer websocket.Dialer
 }
 
-var (
-	_ voice.Voice        = (*Voice)(nil)
-	_ voice.TurnDriver   = (*Voice)(nil)
-	_ voice.NamedEngine  = (*Voice)(nil)
-	_ voice.EventCounter = (*session)(nil)
-)
+var _ voice.Voice = (*Voice)(nil)
 
-// New makes voice B.
+// New makes the K1 GPT-Live voice.
 func New(cfg Config) (*Voice, error) {
 	if cfg.Token == nil {
 		return nil, errors.New("gptlive: no access token source")
@@ -171,1464 +71,1425 @@ func New(cfg Config) (*Voice, error) {
 	if cfg.Model == "" {
 		cfg.Model = DefaultModel
 	}
-	cfg.Logger = logging.WithModule(cfg.Logger, "gptlive")
+	if cfg.BackendModel == "" {
+		return nil, errors.New("gptlive: no Responses backend model")
+	}
 	return &Voice{cfg: cfg, dialer: websocket.Dialer{HandshakeTimeout: handshakeTimeout, Proxy: http.ProxyFromEnvironment}}, nil
 }
 
-// DrivesTurn reports that GPT-Live drives the turn: it decides when to
-// answer and delegates to the Concierge's answer tool.
-func (v *Voice) DrivesTurn() bool { return true }
+func (*Voice) Engine() string     { return "gptlive" }
+func (*Voice) KeepsSession() bool { return true }
 
-// Engine names voice B as voice.engine does (voice.NamedEngine).
-func (v *Voice) Engine() string { return config.VoiceEngineGPTLive }
-
-// Open connects to GPT-Live and starts a session for x. It returns once the
-// session has started, so x's tap audio, which it keeps from the start,
-// reaches the model. ctx is the exchange's: when it ends, after Open has
-// returned too, the session closes, and with it the room audio to OpenAI.
-// A caller must not pass a context that ends with the call alone.
-func (v *Voice) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
-	if x.Out == nil {
-		return nil, errors.New("gptlive: the exchange has no output")
+// Open starts the Live session and its Responses delegation.
+func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversation, error) {
+	if start == nil {
+		return nil, errors.New("gptlive: no start")
 	}
-	if x.Tools == nil {
-		return nil, errors.New("gptlive: the exchange has no tools")
+	if start.Out == nil {
+		return nil, errors.New("gptlive: no audio output")
 	}
 	token, err := v.cfg.Token(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("gptlive: access token: %w", err)
 	}
-	conn, resp, err := v.dialer.DialContext(ctx, v.cfg.URL, http.Header{"Authorization": {"Bearer " + token}})
+	conn, response, err := v.dialer.DialContext(ctx, v.cfg.URL, http.Header{"Authorization": {"Bearer " + token}})
 	if err != nil {
-		if resp != nil {
-			return nil, fmt.Errorf("gptlive: connect: HTTP %d%s: %w", resp.StatusCode, refusal(resp), err)
+		if response != nil {
+			return nil, fmt.Errorf("gptlive: connect: HTTP %d: %w", response.StatusCode, err)
 		}
-		return nil, fmt.Errorf("gptlive: connect: %w", providererr.From("openai", err))
+		return nil, fmt.Errorf("gptlive: connect: %w", err)
 	}
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
+	if response != nil && response.Body != nil {
+		_ = response.Body.Close()
 	}
 
-	s := newSession(ctx, v.cfg, x, conn)
-	start := sessionStart{
-		Type:    evSessionStart,
-		EventID: "gw_start",
+	s := newSession(ctx, start, conn)
+	go s.read()
+	if err := s.send(sessionStart{
+		Type: evSessionStart,
 		Session: sessionConfig{
 			Model:        v.cfg.Model,
-			Instructions: instructions,
+			Instructions: liveInstructions,
 			Store:        false,
-			Delegation:   delegation{Type: delegationTargetClient},
-			Audio:        sessionAudio{Format: audioFormat{Type: "audio/pcm", Rate: SampleRate}},
-			Input:        history(x),
+			Delegation: delegation{Type: "responses", Responses: responses{
+				Model:             v.cfg.BackendModel,
+				Instructions:      backendInstructions(start.Functions),
+				Tools:             delegationTools(start.Functions),
+				ToolChoice:        "auto",
+				ParallelToolCalls: true,
+			}},
+			Audio: sessionAudio{Format: audioFormat{Type: "audio/pcm", Rate: SampleRate}},
+			Input: seedInput(start.Seed),
 		},
-	}
-	if v.cfg.Voice != "" {
-		start.Session.Audio.Output = &audioOutput{Voice: v.cfg.Voice}
-	}
-	if err := s.send(start); err != nil {
-		s.teardown()
+	}); err != nil {
+		s.finish(err)
 		return nil, fmt.Errorf("gptlive: start: %w", err)
 	}
+
 	timer := time.NewTimer(startTimeout)
 	defer timer.Stop()
 	select {
 	case <-s.started:
-		// The exchange's context bounds the session: its time limit and
-		// every ending close it, and with it the room audio to OpenAI.
-		release := context.AfterFunc(ctx, func() { _ = s.Close() })
-		s.mu.Lock()
-		s.release = release
-		s.mu.Unlock()
+		if s.ctx.Err() != nil {
+			return nil, ErrClosed
+		}
+		go s.pumpAudio()
 		return s, nil
 	case err := <-s.startErr:
-		s.teardown()
+		s.finish(err)
 		return nil, fmt.Errorf("gptlive: start: %w", err)
 	case <-ctx.Done():
-		s.teardown()
+		s.finish(ctx.Err())
 		return nil, ctx.Err()
 	case <-timer.C:
-		s.teardown()
-		return nil, fmt.Errorf("gptlive: no session.started within %v", startTimeout)
+		err := errors.New("gptlive: no session.started")
+		s.finish(err)
+		return nil, err
 	}
 }
 
-// session is one GPT-Live session for one exchange.
-type session struct {
-	cfg  Config
-	x    voice.Exchange
-	conn *websocket.Conn
-	log  *slog.Logger
+func delegationTools(functions []tools.Function) []tool {
+	out := make([]tool, 0, len(functions)+1)
+	out = append(out, tool{Type: "web_search"})
+	for i := range functions {
+		function := &functions[i]
+		out = append(out, tool{Type: "function", Name: function.Name, Description: function.Description, Parameters: function.Parameters})
+	}
+	return out
+}
 
+type session struct {
+	start  voice.Start
+	conn   *websocket.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
-	events chan voice.Event
-	// wg counts the goroutines that emit events or write the socket for the
-	// session: its reader, tap pump, player, event forwarder, delegations
-	// waiting for their question and Interrupt's sends. Tool runs are not
-	// counted: Close cancels them and does not wait.
-	wg sync.WaitGroup
 
-	// evQueue holds events for forward to hand to Events, so a slow reader
-	// of Events never stops the socket's reader, and with it the speech;
-	// evQueued counts every event queued (EventsQueued).
-	evMu     sync.Mutex
-	evQueue  []voice.Event
-	evQueued uint64
-	evWake   chan struct{}
+	writer    chan struct{}
+	closeOnce sync.Once
+	started   chan struct{}
+	startErr  chan error
+	startOnce sync.Once
+	closedAck chan struct{}
 
-	writeMu sync.Mutex
-	dead    atomic.Bool // the connection is closed
+	mu             sync.Mutex
+	closed         bool
+	holdAudio      bool
+	playbackReady  bool // first HoldAudio installs the loop's playback state
+	resampler      resampler
+	current        *speech
+	lastSpeech     *speech
+	heldSpeech     uint64
+	heldAudioAt    time.Time
+	heldTailSpeech uint64 // prior owner of contiguous audio after a bounded hold
+	heldTailAt     time.Time
+	endingSpeeches map[uint64]bool
+	pendingSaid    []string
+	pendingAt      time.Time
+	heardText      strings.Builder
+	heardAt        time.Time
+	heldText       strings.Builder
+	heldAt         time.Time
+	saved          []voice.SeedTurn
+	functions      map[string]bool
+	delegations    map[string]*delegationState
+	responses      map[string]*responseState
+	calls          map[string]*callState
+	removeSpeech   func()
 
-	started      chan struct{} // session.started arrived
-	startErr     chan error    // the session failed before it started
-	ended        chan struct{} // the reader returned
-	serverClosed chan struct{} // session.closed arrived
-	finished     chan struct{} // Close returned
-
-	player *player
-
-	factMu     sync.Mutex
-	facts      []*factAudit
-	factErrors atomic.Int64
-
-	mu                  sync.Mutex
-	closing             bool
-	release             func() bool // stops the close on the exchange's end
-	over                bool        // the session ended and said so on Events
-	nextID              int
-	pending             map[string]chan error // acknowledgements awaited, by client event id
-	pendingDone         bool
-	delegations         map[string]bool
-	lastAppliedRevision uint64 // newest RoomView revision a delegation applied
-	// openDelegations holds the delegations from arrival until they resolve,
-	// silently or with their result (speechStarted). A result resolves its
-	// delegation where the reader reads the server's acknowledgement of its
-	// last frame (resolve, completes), in the order of the server's events: a
-	// speech after that acknowledgement never finds it open, however long
-	// the goroutine that delivered it waits for a CPU (Sol's review of #219).
-	openDelegations map[string]bool
-	// completes holds, by client event id, the delegation whose result that
-	// frame ends (appendAll).
-	completes map[string]string
-	turn      strings.Builder // heard since the last EventUserTurn, for the record only
-	// causedSpeech says the client did something since the last speech began
-	// that can explain the next one: a delegation reached it, or a context
-	// append (a result, a line of the Supervisor's, a delegation's close, the
-	// stop instruction) was written to the socket. send sets it under
-	// writeMu, immediately before the frame is written, so a frame still
-	// waiting for the writer has caused nothing yet, and one never written
-	// causes nothing (Sol's twenty-second review of #191). It is atomic
-	// because it is set under writeMu and read under mu.
-	causedSpeech atomic.Bool
+	eventMu      sync.Mutex
+	eventQueue   []voice.TalkEvent
+	eventWake    chan struct{}
+	eventClosing bool
+	events       chan voice.TalkEvent
 }
 
-var _ voice.Session = (*session)(nil)
+type speech struct {
+	id                uint64
+	playback          *audio.Playback
+	transcriptBounded bool   // guarded by session.mu
+	failed            bool   // guarded by session.mu; WriteAll and Drain share the fault
+	outputEnded       uint64 // latest consumed Output end; guarded by session.mu
 
-// newSession starts a session's goroutines on conn. It keeps a copy of x.
-func newSession(ctx context.Context, cfg Config, x *voice.Exchange, conn *websocket.Conn) *session {
-	sctx, cancel := context.WithCancel(ctx)
+	mu          sync.Mutex
+	frames      [][]byte
+	queuedBytes int
+	samples     int64  // total accepted PCM samples, including frames handed to play
+	writes      uint64 // completed WriteAll calls; Drain rechecks under mu before retiring its watcher
+	watching    bool
+	texts       []string
+	savedText   strings.Builder
+	savedAt     time.Time
+	started     bool
+	savedIndex  int
+	stopped     bool
+	wake        chan struct{}
+	done        chan struct{}
+	once        sync.Once
+}
+
+type delegationState struct {
+	handedAt   time.Time
+	responseID string
+	waiting    bool
+}
+
+type responseState struct {
+	delegationID string
+	terminal     bool
+	failed       bool
+	continued    bool
+	calls        map[string]bool
+	speechID     uint64
+	carrierID    uint64 // audio observed while streaming; reconciled on completion
+	speechDone   bool
+}
+
+type callState struct {
+	responseID string
+	answering  bool
+	answered   bool
+}
+
+var _ voice.Conversation = (*session)(nil)
+
+func newSession(parent context.Context, start *voice.Start, conn *websocket.Conn) *session {
+	ctx, cancel := context.WithCancel(parent)
+	functions := make(map[string]bool, len(start.Functions))
+	for i := range start.Functions {
+		functions[start.Functions[i].Name] = true
+	}
+	saved := append([]voice.SeedTurn(nil), start.Seed.Turns...)
 	s := &session{
-		cfg:             cfg,
-		x:               *x,
-		conn:            conn,
-		log:             cfg.Logger.With("session_id", x.SessionID),
-		ctx:             sctx,
-		cancel:          cancel,
-		events:          make(chan voice.Event, 64),
-		started:         make(chan struct{}),
-		startErr:        make(chan error, 1),
-		ended:           make(chan struct{}),
-		serverClosed:    make(chan struct{}),
-		finished:        make(chan struct{}),
-		pending:         map[string]chan error{},
-		delegations:     map[string]bool{},
-		openDelegations: map[string]bool{},
-		completes:       map[string]string{},
-		evWake:          make(chan struct{}, 1),
+		start:       *start,
+		conn:        conn,
+		ctx:         ctx,
+		cancel:      cancel,
+		writer:      make(chan struct{}, 1),
+		started:     make(chan struct{}),
+		startErr:    make(chan error, 1),
+		closedAck:   make(chan struct{}),
+		saved:       saved,
+		resampler:   resampler{to: SampleRate},
+		functions:   functions,
+		delegations: make(map[string]*delegationState),
+		responses:   make(map[string]*responseState),
+		calls:       make(map[string]*callState),
+		eventWake:   make(chan struct{}, 1),
+		events:      make(chan voice.TalkEvent, 64),
 	}
-	if x.Room != nil {
-		s.lastAppliedRevision = x.Room().Revision
-	}
-	s.player = newPlayer(s)
-	s.wg.Add(4)
-	go s.read()
-	go s.pumpTap()
-	go s.player.run()
-	go s.forward()
+	s.removeSpeech = start.Out.OnSpeech(s.onSpeech)
+	go s.forwardEvents()
+	context.AfterFunc(parent, func() { _ = s.Close() })
 	return s
 }
 
-// Say has GPT-Live say text, in its own words: session-wide commentary. It
-// returns once GPT-Live has spoken it: a speech began after the text went
-// in, and every speech since has played and been followed by sayQuiet of
-// quiet. The server's acknowledgement says only that the text reached the
-// model, so an exchange that ended on it would cut the speech.
-func (s *session) Say(ctx context.Context, text string, mode voice.SayMode) error {
-	items := make([]appendItem, 0, 1)
-	for _, c := range chunks(text) {
-		items = append(items, appendItem{typ: evCommentaryAppend, content: c})
-	}
-	s.log.Debug("gptlive say", "mode", mode.String(), "appends", len(items))
-	var audit *factAudit
-	if mode == voice.Fact || mode == voice.Answer {
-		audit = s.beginFactAudit(text, s.x.IssueKey)
-	}
-	mark, _, _ := s.player.state()
-	if err := s.appendAll(ctx, nil, items); err != nil {
-		if audit != nil {
-			s.discardFactAudit(audit)
+func (s *session) read() {
+	for {
+		_, raw, err := s.conn.ReadMessage()
+		if err != nil {
+			if s.ctx.Err() == nil {
+				s.finish(ErrDisconnected)
+			}
+			return
 		}
-		return err
+		var event serverEvent
+		if err := json.Unmarshal(raw, &event); err != nil {
+			s.backendError("invalid_event")
+			continue
+		}
+		s.handle(&event)
 	}
-	return s.spoken(ctx, mark)
 }
 
-// spoken waits until GPT-Live has spoken since mark speeches had begun.
-func (s *session) spoken(ctx context.Context, mark int) error {
-	start := time.NewTimer(sayStartTimeout)
-	defer start.Stop()
-	quiet := time.NewTimer(sayQuiet)
-	defer quiet.Stop()
-	for {
-		begun, ended, changed := s.player.state()
-		startC := start.C
-		if begun > mark {
-			startC = nil
+func (s *session) handle(event *serverEvent) {
+	if s.ctx.Err() != nil && event.Type != evSessionClosed {
+		return
+	}
+	switch event.Type {
+	case evSessionStarted:
+		s.startOnce.Do(func() { close(s.started) })
+	case evSessionClosed:
+		select {
+		case <-s.closedAck:
+		default:
+			close(s.closedAck)
 		}
-		if begun > mark && begun == ended {
-			quiet.Reset(sayQuiet)
-		} else {
-			quiet.Stop()
+		if s.ctx.Err() == nil {
+			s.finish(nil)
+		}
+	case evDelegationCreated:
+		s.delegationCreated(event)
+	case evResponseEvent:
+		s.responseEvent(event)
+	case evInputTranscriptDelta:
+		s.heard(event.Delta)
+	case evOutputTranscriptDelta:
+		s.said(event.Delta)
+	case evOutputAudioDelta:
+		s.outputAudio(event.Delta)
+	case evError:
+		code := event.Error.Code
+		if code == "" {
+			code = "backend_error"
 		}
 		select {
-		case <-changed:
-		case <-quiet.C:
-			return nil
-		case <-startC:
-			return ErrNoSpeech
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-s.ended:
-			return s.lostErr()
+		case <-s.started:
+			s.backendError(code)
+		default:
+			s.finish(fmt.Errorf("gptlive: backend %s", code))
 		}
 	}
 }
 
-// Deliver returns result, an AnswerResult, on delegation callID: its
-// Context as silent thinking, then its Say as commentary for GPT-Live to
-// say. A holder's late answer reaches the delegation that asked for it this
-// way.
-func (s *session) Deliver(ctx context.Context, callID string, result json.RawMessage) error {
+func (s *session) delegationCreated(event *serverEvent) {
+	if event.Delegation.Target != "responses" || event.Delegation.ID == "" {
+		return
+	}
 	s.mu.Lock()
-	known := s.delegations[callID]
-	s.mu.Unlock()
-	if !known {
-		return fmt.Errorf("%w: %q", ErrUnknownCall, callID)
-	}
-	return s.deliver(ctx, callID, result)
-}
-
-func (s *session) deliver(ctx context.Context, callID string, result json.RawMessage) error {
-	var r voice.AnswerResult
-	if err := json.Unmarshal(result, &r); err != nil {
-		return fmt.Errorf("gptlive: result for %q is not an answer result: %w", callID, err)
-	}
-	var audit *factAudit
-	if r.Say != "" {
-		audit = s.beginFactAudit(r.Say, r.IssueKey)
-	}
-	var items []appendItem
-	for _, c := range chunks(r.Context) {
-		items = append(items, appendItem{typ: evThinkingAppend, content: c})
-	}
-	for _, c := range chunks(r.Say) {
-		items = append(items, appendItem{typ: evCommentaryAppend, content: c})
-	}
-	if len(items) == 0 {
-		// GPT-Live is told not to guess while it waits: a delegation with
-		// no result would leave it waiting.
-		items = append(items, appendItem{typ: evCommentaryAppend, content: nothingFound})
-	}
-	if err := s.appendAll(ctx, &callID, items); err != nil {
-		if audit != nil {
-			s.discardFactAudit(audit)
-		}
-		return err
-	}
-	return nil
-}
-
-// Interrupt stops the model's speech now: nothing more of it plays, and
-// GPT-Live is told to stop. Its next speech, after a pause, plays.
-func (s *session) Interrupt() {
-	s.mu.Lock()
-	if s.closing {
+	if s.closed || s.ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
-	id := s.newIDLocked()
-	s.wg.Add(1)
+	if _, found := s.delegations[event.Delegation.ID]; !found {
+		s.delegations[event.Delegation.ID] = &delegationState{handedAt: time.Now()}
+	}
+	if event.Delegation.ResponseID != "" {
+		delegation := s.delegations[event.Delegation.ID]
+		delegation.responseID = event.Delegation.ResponseID
+		s.responseLocked(event.Delegation.ResponseID, event.Delegation.ID)
+	}
 	s.mu.Unlock()
-	s.player.interrupt()
-	go func() {
-		defer s.wg.Done()
-		if err := s.send(contextAppend{Type: evInstructionsAppend, EventID: id, Content: stopInstruction}); err != nil {
-			s.log.Warn("gptlive: tell the model to stop", "error", err)
-		}
-	}()
 }
 
-// Events reports the session's speech, what GPT-Live heard and said, its
-// delegations and its failures. It closes once Close returns.
-func (s *session) Events() <-chan voice.Event { return s.events }
+func (s *session) responseEvent(envelope *serverEvent) {
+	var event responseEvent
+	if err := json.Unmarshal(envelope.Event, &event); err != nil {
+		s.backendError("invalid_response_event")
+		return
+	}
+	switch event.Type {
+	case evResponseCreated:
+		s.responseCreated(envelope.DelegationID, event.Response.ID)
+	case evResponseOutputItem:
+		if event.Item.Type == "function_call" {
+			s.functionCall(envelope.DelegationID, &event.Item)
+		}
+	case evResponseCompleted:
+		s.responseTerminal(envelope.DelegationID, false, "")
+	case evResponseFailed:
+		code := event.Response.Error.Code
+		if code == "" {
+			code = event.Error.Code
+		}
+		s.responseTerminal(envelope.DelegationID, true, code)
+	case evResponseIncomplete:
+		reason := event.Response.IncompleteDetails.Reason
+		if reason == "" {
+			reason = event.Error.Code
+		}
+		s.responseTerminal(envelope.DelegationID, true, reason)
+	}
+}
 
-// Close ends the session within 100 ms: nothing more plays, the server is
-// asked to finalize for at most closeGrace, and the connection closes. A
-// tool run under way is cancelled, not awaited.
-func (s *session) Close() error {
+func (s *session) responseCreated(delegationID, responseID string) {
+	if delegationID == "" || responseID == "" {
+		s.backendError("missing_response_id")
+		return
+	}
 	s.mu.Lock()
-	if s.closing {
+	if s.closed || s.ctx.Err() != nil {
 		s.mu.Unlock()
-		<-s.finished
-		return nil
+		return
 	}
-	s.closing = true
-	release := s.release
+	delegation := s.delegations[delegationID]
+	if delegation == nil {
+		s.mu.Unlock()
+		s.backendError("unknown_delegation")
+		return
+	}
+	delegation.responseID = responseID
+	delegation.waiting = false
+	s.responseLocked(responseID, delegationID)
 	s.mu.Unlock()
-	if release != nil {
-		release()
-	}
-
-	deadline := time.Now().Add(closeGrace)
-	s.player.stop()
-	if s.lockWrite(deadline) {
-		sent := false
-		if !s.dead.Load() {
-			data, _ := json.Marshal(sessionClose{Type: evSessionClose, EventID: "gw_close"})
-			_ = s.conn.SetWriteDeadline(deadline)
-			sent = s.conn.WriteMessage(websocket.TextMessage, data) == nil
-		}
-		s.writeMu.Unlock()
-		if sent {
-			wait := time.NewTimer(time.Until(deadline))
-			select {
-			case <-s.serverClosed:
-			case <-s.ended:
-			case <-wait.C:
-			}
-			wait.Stop()
-		}
-	}
-	s.cancel()
-	s.abort()
-	s.wg.Wait()
-	s.failPending(ErrClosed)
-	if s.player.speaking() {
-		select {
-		case s.events <- voice.Event{Kind: voice.EventSpeechEnded}:
-		default:
-		}
-	}
-	close(s.events)
-	close(s.finished)
-	return nil
 }
 
-// lockWrite takes writeMu by deadline, and reports whether it did. A write
-// under way holds it for a moment; one stuck on a stalled peer holds it for
-// writeTimeout, and Close does not wait for that.
-func (s *session) lockWrite(deadline time.Time) bool {
-	for {
-		if s.writeMu.TryLock() {
-			return true
+func (s *session) responseLocked(responseID, delegationID string) *responseState {
+	response := s.responses[responseID]
+	if response == nil {
+		response = &responseState{delegationID: delegationID, calls: make(map[string]bool)}
+		s.responses[responseID] = response
+	}
+	if response.delegationID == "" {
+		response.delegationID = delegationID
+	}
+	return response
+}
+
+func (s *session) functionCall(delegationID string, item *responseItem) {
+	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	delegation := s.delegations[delegationID]
+	if delegation == nil || delegation.responseID == "" {
+		s.mu.Unlock()
+		s.backendError("unknown_response")
+		return
+	}
+	response := s.responses[delegation.responseID]
+	if response == nil {
+		s.mu.Unlock()
+		s.backendError("unknown_response")
+		return
+	}
+	if !s.functions[item.Name] {
+		s.mu.Unlock()
+		s.backendError("undeclared_function")
+		return
+	}
+	response.calls[item.CallID] = false
+	s.calls[item.CallID] = &callState{responseID: delegation.responseID}
+	handedAt := delegation.handedAt
+	s.mu.Unlock()
+
+	now := time.Now()
+	s.emit(&voice.TalkEvent{Kind: voice.Call, Call: tools.Call{ID: item.CallID, Name: item.Name, Args: decodedArguments(item.Arguments), SessionID: s.start.SessionID, At: now}, HandedAt: handedAt, CallID: item.CallID, At: now})
+}
+
+func decodedArguments(raw json.RawMessage) json.RawMessage {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return json.RawMessage(text)
+	}
+	return append(json.RawMessage(nil), raw...)
+}
+
+func (s *session) responseTerminal(delegationID string, failed bool, code string) {
+	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	delegation := s.delegations[delegationID]
+	if delegation == nil || delegation.responseID == "" {
+		s.mu.Unlock()
+		s.backendError("unknown_response")
+		return
+	}
+	response := s.responses[delegation.responseID]
+	if response == nil {
+		s.mu.Unlock()
+		s.backendError("unknown_response")
+		return
+	}
+	s.lastSpeech = nil
+	if s.current != nil {
+		s.current.transcriptBounded = true
+	}
+	response.terminal = true
+	response.failed = failed
+	if failed {
+		for callID := range response.calls {
+			response.calls[callID] = true
+			if call := s.calls[callID]; call != nil {
+				call.answering, call.answered = false, true
+			}
 		}
-		if time.Now().After(deadline) {
+	}
+	if !failed && len(response.calls) == 0 && response.speechID == 0 && s.current != nil {
+		if owner := s.speechOwnerLocked(s.current.id); owner == nil || owner == response || owner.delegationID == delegationID || response.carrierID == s.current.id {
+			response.speechID = s.current.id
+		}
+	}
+	continueResponse := !failed && s.continueLocked(response)
+	s.releaseDelegationLocked(delegationID)
+	s.mu.Unlock()
+
+	if failed {
+		s.backendError(code)
+		return
+	}
+	if continueResponse {
+		if err := s.send(responseCreate{Type: evResponseCreate}); err != nil {
+			s.finish(err)
+		}
+	}
+}
+
+func (s *session) continueLocked(response *responseState) bool {
+	if response.continued || len(response.calls) == 0 {
+		return false
+	}
+	for _, answered := range response.calls {
+		if !answered {
 			return false
 		}
-		time.Sleep(time.Millisecond)
 	}
-}
-
-// teardown ends a session Open is abandoning.
-func (s *session) teardown() {
-	s.mu.Lock()
-	s.closing = true
-	s.mu.Unlock()
-	s.cancel()
-	s.abort()
-	s.wg.Wait()
-	s.failPending(ErrClosed)
-	close(s.finished)
-}
-
-// abort closes the connection at once. A read or write blocked on it
-// returns.
-func (s *session) abort() {
-	if s.dead.CompareAndSwap(false, true) {
-		_ = s.conn.Close()
-	}
-}
-
-// send writes one control event. Input audio uses sendAudio: it must stop
-// under the exchange's context before Close waits for finalization. A context
-// append (a result, a line, a delegation's close, the stop instruction) can be
-// what GPT-Live speaks next, so it records a cause (causedSpeech) while the
-// writer is held, immediately before the frame is written: not when it is
-// built, nor while it waits for the writer behind another frame (Sol's
-// twenty-second review of #191). A write that fails ends the session.
-func (s *session) send(event any) error {
-	data, err := json.Marshal(event)
-	if err != nil {
-		return fmt.Errorf("gptlive: encode event: %w", err)
-	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if s.dead.Load() {
-		return s.lostErr()
-	}
-	if err := s.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
-		s.abort()
-		return ErrDisconnected
-	}
-	if _, isAppend := event.(contextAppend); isAppend {
-		s.causedSpeech.Store(true)
-	}
-	if err := s.conn.WriteMessage(websocket.TextMessage, data); err != nil {
-		s.abort()
-		return ErrDisconnected
-	}
-	return nil
-}
-
-// appendItem is one context append.
-type appendItem struct{ typ, content string }
-
-// appendAll sends items on delegationID (nil for the whole session), in
-// order, then waits until the server has acknowledged each, or returns the
-// first refusal as soon as it is read, whichever frame it answers: one
-// channel takes every frame's answer, so a refusal of a later frame does not
-// wait for an earlier frame's acknowledgement (Sol's third review of #219).
-// Every item's client event id is known before the first is sent, so the
-// acknowledgement of a delegation's result can end the delegation only once
-// the server has acknowledged all of it (resolve).
-func (s *session) appendAll(ctx context.Context, delegationID *string, items []appendItem) error {
-	acks := make(chan error, len(items)) // room for every answer: one never read is dropped with acks
-	ids := make([]string, len(items))
-	for i := range items {
-		ids[i] = s.track(acks)
-	}
-	if delegationID != nil {
-		s.mu.Lock()
-		for _, id := range ids {
-			s.completes[id] = *delegationID
-		}
-		s.mu.Unlock()
-	}
-	for i, item := range items {
-		if err := s.send(contextAppend{Type: item.typ, EventID: ids[i], DelegationID: delegationID, Content: item.content}); err != nil {
-			for _, id := range ids[i:] {
-				s.resolve(id, nil)
-			}
-			return err
-		}
-	}
-	for range items {
-		select {
-		case err := <-acks:
-			if err != nil {
-				return err
-			}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
-}
-
-// track makes a client event id whose acknowledgement or error arrives on
-// ack, once; ack has room for it.
-func (s *session) track(ack chan error) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	id := s.newIDLocked()
-	if s.pendingDone {
-		if s.closing {
-			ack <- ErrClosed
-		} else {
-			ack <- ErrDisconnected
-		}
-		return id
-	}
-	s.pending[id] = ack
-	return id
-}
-
-func (s *session) newIDLocked() string {
-	s.nextID++
-	return "gw_" + strconv.Itoa(s.nextID)
-}
-
-// resolve answers the command with client event id, and reports whether
-// one was awaited. A delegation's result ends that delegation
-// (openDelegations) here, as the reader reads the server's events: once the
-// server has acknowledged every frame of it, or has rejected one, which ends
-// its delivery (appendAll); the acknowledgements still due for the rest
-// then end nothing (Sol's second review of #219).
-func (s *session) resolve(id string, err error) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ack, ok := s.pending[id]
-	if ok {
-		delete(s.pending, id)
-		ack <- err
-	}
-	if d, ends := s.completes[id]; ends {
-		delete(s.completes, id)
-		if err != nil {
-			s.forgetLocked(d)
-		}
-		if !s.awaitsLocked(d) {
-			delete(s.openDelegations, d)
-		}
-	}
-	return ok
-}
-
-// awaitsLocked reports whether a frame of delegation d's result still waits
-// for its acknowledgement.
-func (s *session) awaitsLocked(d string) bool {
-	for _, other := range s.completes {
-		if other == d {
-			return true
-		}
-	}
-	return false
-}
-
-// forgetLocked drops every frame of delegation d's result from completes.
-func (s *session) forgetLocked(d string) {
-	for id, other := range s.completes {
-		if other == d {
-			delete(s.completes, id)
-		}
-	}
-}
-
-// failPending answers every awaited command with err, and every later one.
-// A delegation whose result it fails ends as its delivery returns
-// (resolved).
-func (s *session) failPending(err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for id, ack := range s.pending {
-		ack <- err
-		delete(s.pending, id)
-	}
-	clear(s.completes)
-	s.pendingDone = true
-}
-
-// lostErr is why a call on a session whose connection has ended fails:
-// ErrClosed after Close, else ErrDisconnected.
-func (s *session) lostErr() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closing {
-		return ErrClosed
-	}
-	return ErrDisconnected
-}
-
-// emit queues e for Events. It never waits: forward hands the queue on.
-func (s *session) emit(e *voice.Event) {
-	s.evMu.Lock()
-	s.evQueue = append(s.evQueue, *e)
-	s.evQueued++
-	s.evMu.Unlock()
-	signal(s.evWake)
-}
-
-// EventsQueued counts the events emit has queued for Events, which forward
-// hands on in order (voice.EventCounter).
-func (s *session) EventsQueued() uint64 {
-	s.evMu.Lock()
-	defer s.evMu.Unlock()
-	return s.evQueued
-}
-
-// forward hands queued events to Events, in order, until the session closes.
-// A session lives for one exchange, so the queue stays small even when
-// nobody reads Events.
-func (s *session) forward() {
-	defer s.wg.Done()
-	for {
-		s.evMu.Lock()
-		if len(s.evQueue) == 0 {
-			s.evMu.Unlock()
-			select {
-			case <-s.evWake:
-				continue
-			case <-s.ctx.Done():
-				return
-			}
-		}
-		e := s.evQueue[0]
-		s.evQueue = s.evQueue[1:]
-		s.evMu.Unlock()
-		select {
-		case s.events <- e:
-		case <-s.ctx.Done():
-			return
-		}
-	}
-}
-
-// read handles the server's events until the connection ends.
-func (s *session) read() {
-	defer s.wg.Done()
-	defer close(s.ended)
-	started := false
-	for {
-		kind, data, err := s.conn.ReadMessage()
-		if err != nil {
-			s.lost(err, started)
-			return
-		}
-		if kind != websocket.TextMessage {
-			continue
-		}
-		var ev serverEvent
-		if err := json.Unmarshal(data, &ev); err != nil {
-			s.log.Warn("gptlive: unreadable server event", "error", err)
-			continue
-		}
-		switch ev.Type {
-		case evSessionStarted:
-			if !started {
-				started = true
-				close(s.started)
-			}
-		case evError:
-			s.onError(&ev, started)
-		case evInstructionsAppended, evThinkingAppended, evCommentaryAppended:
-			s.resolve(ev.ClientEventID, nil)
-		case evOutputAudioDelta:
-			s.onAudio(ev.Delta)
-		case evInputTranscriptDelta:
-			s.onHeard(ev.Delta)
-		case evOutputTranscript:
-			s.onSaid(ev.Delta)
-		case evDelegationCreated:
-			s.onDelegation(&ev)
-		case evSessionClosed:
-			s.onClosed(ev.Reason, started)
-		}
-	}
-}
-
-// lost handles the end of the connection. A WebSocket close's text is
-// server-controlled and can quote room words, so it never reaches an error
-// or a log.
-func (s *session) lost(_ error, started bool) {
-	s.abort()
-	s.failPending(s.lostErr())
-	if !started {
-		s.startFailed(ErrDisconnected)
-		return
-	}
-	s.mu.Lock()
-	report := !s.closing && !s.over
-	s.over = true
-	s.mu.Unlock()
-	if report {
-		s.log.Warn("gptlive: the Live connection ended")
-		s.emit(&voice.Event{Kind: voice.EventErr, Err: ErrDisconnected})
-	}
-}
-
-func (s *session) startFailed(err error) {
-	select {
-	case s.startErr <- err:
-	default:
-	}
-}
-
-func (s *session) onError(ev *serverEvent, started bool) {
-	e := &APIError{Type: ev.Error.Type, Code: ev.Error.Code, Message: ev.Error.Message, Param: ev.Error.Param}
-	id := ev.Error.ClientEventID
-	if id == "" {
-		id = ev.ClientEventID
-	}
-	if id != "" && s.resolve(id, e) {
-		return
-	}
-	if !started {
-		s.startFailed(e)
-		return
-	}
-	s.log.Warn("gptlive: error event", "code", e.code())
-	s.emit(&voice.Event{Kind: voice.EventErr, Err: e})
-}
-
-// onClosed handles the server's final event. Its reason is free-form server
-// text, so it never reaches an error or a log.
-func (s *session) onClosed(_ string, started bool) {
-	select {
-	case <-s.serverClosed:
-		return
-	default:
-		close(s.serverClosed)
-	}
-	if !started {
-		s.startFailed(ErrDisconnected)
-		return
-	}
-	s.mu.Lock()
-	report := !s.closing && !s.over
-	s.over = true
-	s.mu.Unlock()
-	if report {
-		s.log.Warn("gptlive: the server ended the session")
-		s.emit(&voice.Event{Kind: voice.EventErr, Err: ErrDisconnected})
-	}
-}
-
-// onAudio queues the model's speech to play, unless the session is closing:
-// the playback gate. A speech it begins plays only once the client has
-// judged its cause, and reported a speech that answered the room by itself
-// (Exchange.Answered): the Supervisor judges the speech, at the end the
-// speaker reports, against the question it answered, which that report
-// records. A speech that played first could end before the report, and be
-// judged without it; on a loaded machine the reply to GPT-Live's own "What is
-// its key?" was then no reply (dispatch://INFRA-6969).
-func (s *session) onAudio(delta string) {
-	s.mu.Lock()
-	closing := s.closing
-	s.mu.Unlock()
-	if closing {
-		return
-	}
-	data, err := base64.StdEncoding.DecodeString(delta)
-	if err != nil {
-		s.log.Warn("gptlive: undecodable output audio", "error", err)
-		return
-	}
-	pcm := make([]int16, len(data)/2)
-	for i := range pcm {
-		pcm[i] = int16(binary.LittleEndian.Uint16(data[2*i:]))
-	}
-	now := time.Now()
-	if s.player.push(pcm, now) {
-		s.flushTurn()
-		if s.speechStarted() && s.x.Answered != nil {
-			s.x.Answered(now) // outside the session's lock: it locks the Supervisor
-		}
-		s.player.release()
-	}
-}
-
-// resolved records that delegation id ended, silently or with its result,
-// unless the acknowledgement of its result's last frame already did
-// (resolve). It marks no cause: the frame that ended it did, as it was
-// written (send). Marking one here, after the send, would land after the
-// speech that frame caused had begun and been counted, and the next speech,
-// GPT-Live's own, would inherit it.
-func (s *session) resolved(id string) {
-	s.mu.Lock()
-	delete(s.openDelegations, id)
-	s.mu.Unlock()
-}
-
-// speechStarted reports whether the speech beginning now is GPT-Live acting
-// on its own: no delegation is open, and the client caused nothing since the
-// last speech began (causedSpeech). Only then did it answer by itself what the
-// room said before (Exchange.Answered). GPT-Live's audio names no response, so
-// a speech's cause is read only from what the client knows it did: the answer
-// to a delegation, a late holder answer, a Supervisor line and a withdrawn
-// delegation's late acknowledgement each have one, and retire nothing (Main,
-// after Sol's twenty-first review of #191). The cause is read and cleared in
-// one step.
-func (s *session) speechStarted() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	caused := s.causedSpeech.Swap(false)
-	return len(s.openDelegations) == 0 && !caused
-}
-
-// onHeard keeps what GPT-Live heard the room say, for the user-turn record
-// only. It is never a delegation's question and never the backend's context
-// (Main, after Sol's eighteenth and nineteenth reviews of #191): those come
-// from the room's own finals, which a take-back can withdraw.
-func (s *session) onHeard(delta string) {
-	s.mu.Lock()
-	s.turn.WriteString(delta)
-	s.mu.Unlock()
-}
-
-// onSaid reports and keeps what GPT-Live says, as each fragment arrives.
-// GPT-Live sends a fragment of its words just before their audio, in order,
-// so the own-speech filter has the words before the room can hear them.
-// The fragments carry start_ms on a session timeline that, measured from
-// the office unit, runs about 1.5 times real time, so the session matches
-// none of them to its audio. The words that arrive after Interrupt or the
-// Supervisor cut the speech, until the model's audio pauses, are not
-// Wispr's speech: the room did not hear them, and the Supervisor's own-speech
-// filter would take a person's same words for Wispr's echo. Words that
-// arrived before the cut whose audio never played, up to about 1.4 s of
-// them, still count.
-func (s *session) onSaid(delta string) {
-	if s.player.dropping(time.Now()) {
-		return
-	}
-	s.recordFactText(delta)
-	if strings.TrimSpace(delta) != "" {
-		s.emit(&voice.Event{Kind: voice.EventAgentText, Text: delta})
-	}
-}
-
-// flushTurn reports what GPT-Live heard since the last report, as the
-// user's turn: at each delegation and as the model starts to speak.
-func (s *session) flushTurn() {
-	s.mu.Lock()
-	text := strings.TrimSpace(s.turn.String())
-	s.turn.Reset()
-	s.mu.Unlock()
-	if text != "" {
-		s.emit(&voice.Event{Kind: voice.EventUserTurn, Text: text})
-	}
-}
-
-// onDelegation turns a client delegation, which carries no task text, into
-// the Concierge's answer tool: the question is what the asker said, and the
-// transcript is the meeting before the call and the exchange since. GPT-Live
-// can delegate before its transcript of the question arrives, so ask waits
-// for the transcript to settle first.
-func (s *session) onDelegation(ev *serverEvent) {
-	id := ev.Delegation.ID
-	if ev.Delegation.Target != delegationTargetClient || id == "" {
-		// The target GPT-Live named is its text, so the record names none.
-		s.log.Warn("gptlive: delegation not for the client", "has_id", id != "")
-		return
-	}
-	// Logged so a probe can time the vendor's own acknowledgement against the
-	// moment the delegation reached us. It carries no words of the room.
-	s.log.Info("gptlive: delegation reached the client", "delegation", id)
-	// The room as the delegation arrived, read here, before the worker runs
-	// and outside the session's lock: a take-back between the arrival and
-	// the worker's first read must end this delegation, not become the
-	// state it waits from (Sol's twentieth review of #191, finding 2).
-	arrival := s.room()
-	s.mu.Lock()
-	if s.closing {
-		s.mu.Unlock()
-		return
-	}
-	s.delegations[id] = true
-	s.openDelegations[id] = true
-	s.causedSpeech.Store(true) // a delegation reached the client
-	s.wg.Add(1)
-	s.mu.Unlock()
-	go s.ask(id, &arrival)
-}
-
-// ask builds delegation id's question from the room, then reports the tool
-// call and runs it. It first cancels GPT-Live's automatic acknowledgement,
-// the documented way and only a best effort: GPT-Live speaks one of its own
-// after delegating whatever it is told, and its audio carries no response or
-// item id, so nothing here can tell that acknowledgement from an answer, and
-// it plays as on main (Main, after Sol's nineteenth review of #191).
-// resolveQuestion is the only wait; the user-turn record is flushed once a
-// question is in hand.
-func (s *session) ask(id string, arrival *voice.RoomView) {
-	defer s.wg.Done()
-	handed := false
-	defer func() {
-		if !handed {
-			s.resolved(id)
-		}
-	}()
-	s.suppressAck(id)
-	question, room, ok := s.resolveQuestion(id, arrival)
-	if !ok {
-		return
-	}
-	s.flushTurn()
-	args, err := json.Marshal(voice.AnswerArgs{Question: question, Transcript: transcriptOf(&room)})
-	if err != nil {
-		s.log.Warn("gptlive: encode the answer tool's arguments", "error", err)
-		return
-	}
-	call := voice.ToolCall{ID: id, Name: voice.AnswerTool, Args: args}
-	s.emit(&voice.Event{Kind: voice.EventToolCall, Call: call})
-	handed = true
-	go s.answer(call)
-}
-
-// room is the room's words as a model may read them now (voice.Exchange.Room),
-// or, with no Room, as the session opened with them. Every send after Open
-// reads them here, never a copy the session kept (Main, after Sol's fifteenth
-// review of #191).
-func (s *session) room() voice.RoomView {
-	if s.x.Room != nil {
-		return s.x.Room()
-	}
-	return voice.RoomView{Live: true, Asker: s.x.AskerTurn, Request: s.x.AskerTurn, Recent: s.x.Recent}
-}
-
-// resolveQuestion is delegation id's question: the room's own request
-// (RoomView.Request), owned by final identity and committed with
-// Exchange.Claim. A vendor delegation only asks to look at the room; it is
-// never the question's identity, and GPT-Live's own transcript is never its
-// text (Main, after Sol's eighteenth and nineteenth reviews of #191).
-//
-// With no request in the room the delegation waits, with no deadline, for
-// the room's next change: the final it waits for may come seconds after the
-// delegation, and that final's arrival is what schedules the work (Sol's
-// nineteenth review, findings 1 and 2). A claim that fails means the room
-// moved on between the read and the commit, a later final, a take-back or
-// another delegation's claim of the same words, so the room is read again
-// rather than sent. The wait ends, completing the delegation silently, when
-// the exchange ends (RoomView.Live false), when a newer delegation already
-// applied a later revision, or when the room asks nothing though it changed
-// since arrival, the room as onDelegation read it: a later final or
-// take-back that leaves no request took it back.
-func (s *session) resolveQuestion(id string, arrival *voice.RoomView) (question string, room voice.RoomView, ok bool) {
-	for {
-		room = s.room()
-		if s.x.Room != nil && !room.Live {
-			s.completeSilently(id)
-			return "", room, false
-		}
-		s.mu.Lock()
-		stale := room.Revision != 0 && room.Revision < s.lastAppliedRevision
-		if !stale {
-			s.lastAppliedRevision = max(s.lastAppliedRevision, room.Revision)
-		}
-		s.mu.Unlock()
-		if stale {
-			s.completeSilently(id)
-			return "", room, false
-		}
-		if s.x.Room != nil && room.TakeBacks > arrival.TakeBacks {
-			// A take-back came after this delegation arrived: it withdrew
-			// what the delegation was raised for, whatever the room asks
-			// now. A question said after the take-back is the room's new
-			// request, and GPT-Live raises a delegation of its own for it
-			// (Sol's twenty-first review of #191, finding 2).
-			s.completeSilently(id)
-			return "", room, false
-		}
-		if request := strings.TrimSpace(room.Request); request != "" {
-			if s.x.Claim == nil || s.x.Claim(room.Turn, room.Revision) {
-				return request, room, true
-			}
-			// The room moved on between the read and the claim: wait for
-			// that change, then read it again.
-		} else if s.x.Room == nil || room.Revision > arrival.Revision {
-			s.completeSilently(id)
-			return "", room, false
-		}
-		wait := room.Changed
-		if wait == nil {
-			poll := make(chan struct{})
-			time.AfterFunc(roomPoll, func() { close(poll) })
-			wait = poll
-		}
-		select {
-		case <-wait:
-		case <-s.ctx.Done():
-			return "", room, false
-		}
-	}
-}
-
-func words(s string) string {
-	return strings.Join(strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	}), " ")
-}
-
-// suppressAck cancels delegation id's pending automatic acknowledgement with
-// an empty thinking append, the way OpenAI's live-delegation guide documents
-// ("Suppress automatic acknowledgments while tools run"). It is sent as the
-// delegation arrives, before the question is resolved. It is a best effort
-// and no more: the guide says it "does not stop audio already generated or
-// prevent independent model speech", and the office Pi heard GPT-Live's own
-// acknowledgement after it on every run of 2026-11-26. The guide allows more
-// updates for the same delegation afterwards, so this never closes it. The
-// frame goes out in order, before any result, but its acknowledgement is
-// awaited in the background: a server slow to acknowledge must not hold up
-// the answer.
-func (s *session) suppressAck(id string) {
-	ack := make(chan error, 1)
-	eventID := s.track(ack)
-	if err := s.send(contextAppend{Type: evThinkingAppend, EventID: eventID, DelegationID: &id, Content: ""}); err != nil {
-		s.resolve(eventID, nil)
-		if s.ctx.Err() == nil {
-			s.log.Warn("gptlive: cancel a delegation's automatic acknowledgement", "delegation", id, "error", err)
-		}
-		return
-	}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		select {
-		case err := <-ack:
-			if err != nil && s.ctx.Err() == nil {
-				s.log.Warn("gptlive: cancel a delegation's automatic acknowledgement", "delegation", id, "error", err)
-			}
-		case <-s.ctx.Done():
-		}
-	}()
-}
-
-// completeSilently ends delegation id with no answer: its request was taken
-// back, a newer delegation owns the room, or the exchange ended. It closes
-// the delegation thinking-only, with an empty thinking append on its id and
-// no commentary, so GPT-Live has no result to speak. It sends no
-// session-wide instruction to stay quiet: one would reach every delegation,
-// and could silence another one's valid answer (Main, after Sol's nineteenth
-// review of #191). What GPT-Live may still say of its own is its own
-// acknowledgement, which carries no words of the room.
-func (s *session) completeSilently(id string) {
-	if err := s.appendAll(s.ctx, &id, []appendItem{{typ: evThinkingAppend, content: ""}}); err != nil && s.ctx.Err() == nil {
-		s.log.Warn("gptlive: close a withdrawn delegation", "delegation", id, "error", err)
-	}
-}
-
-func (s *session) answer(call voice.ToolCall) {
-	defer s.resolved(call.ID) // its result recorded its cause as it was written (send)
-	result, err := s.x.Tools.Run(s.ctx, call)
-	if s.ctx.Err() != nil {
-		return
-	}
-	if err != nil {
-		// The tool's error can quote the asker's words (a search query), and
-		// the journal is outside every delete path, so its text stays out.
-		s.log.Warn("gptlive: the answer tool failed", "delegation", call.ID, "timeout", errors.Is(err, context.DeadlineExceeded))
-		result, _ = json.Marshal(voice.AnswerResult{Context: lookupFailed})
-	}
-	if err := s.deliver(s.ctx, call.ID, result); err != nil && s.ctx.Err() == nil {
-		s.log.Warn("gptlive: return the answer", "delegation", call.ID, "error", err)
-	}
-}
-
-// transcriptOf is the backend's context for a delegation: the meeting before
-// the call, labelled by speaker, and the asker's words at the call, both as a
-// model may read them now (room). It holds nothing GPT-Live heard or said: a
-// copy the client kept of what the vendor heard has no final's ownership and
-// would carry words a take-back withdrew into the backend (Main, after Sol's
-// nineteenth review of #191).
-func transcriptOf(room *voice.RoomView) string {
-	recent, asker := room.Recent, room.Asker
-	var b strings.Builder
-	for _, t := range recent {
-		if line := turnLine(t); line != "" {
-			b.WriteString(line)
-			b.WriteByte('\n')
-		}
-	}
-	if asker = strings.TrimSpace(asker); asker != "" && !askerInRecent(asker, recent) {
-		b.WriteString("Asker, calling Wispr: ")
-		b.WriteString(asker)
-		b.WriteByte('\n')
-	}
-	return strings.TrimSuffix(b.String(), "\n")
-}
-
-// pumpTap streams the tap's audio to the session at SampleRate. Audio that
-// arrives before the session has started waits, up to earlyAudio, and goes
-// first once it has.
-func (s *session) pumpTap() {
-	defer s.wg.Done()
-	tap := s.x.Tap
-	started := s.started
-	conv := resampler{to: SampleRate}
-	var early [][]int16
-	held := 0
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-started:
-			started = nil
-			for _, pcm := range early {
-				if err := s.sendAudio(pcm); err != nil {
-					return
-				}
-			}
-			early, held = nil, 0
-		case frame, ok := <-tap:
-			if !ok {
-				// The exchange ended: what it heard while the session
-				// started must not reach OpenAI now.
-				tap, early, held = nil, nil, 0
-				continue
-			}
-			pcm := conv.convert(frame)
-			if len(pcm) == 0 {
-				continue
-			}
-			if started != nil {
-				if held+len(pcm) <= earlyAudio {
-					early = append(early, pcm)
-					held += len(pcm)
-				}
-				continue
-			}
-			if err := s.sendAudio(pcm); err != nil {
-				return
-			}
-		}
-	}
-}
-
-// sendAudio writes room audio only while the exchange remains open. It
-// rechecks closing and the exchange context after it owns the socket writer:
-// a frame waiting for writeMu cannot cross cancellation or session.close.
-func (s *session) sendAudio(pcm []int16) error {
-	data := pcm16Bytes(pcm)
-	event, err := json.Marshal(inputAudioAppend{Type: evInputAudioAppend, Audio: base64.StdEncoding.EncodeToString(data)})
-	if err != nil {
-		return fmt.Errorf("gptlive: encode input audio: %w", err)
-	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	s.mu.Lock()
-	closing := s.closing
-	s.mu.Unlock()
-	if closing || s.ctx.Err() != nil {
-		return ErrClosed
-	}
-	if s.dead.Load() {
-		return s.lostErr()
-	}
-	if err := s.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
-		s.abort()
-		return ErrDisconnected
-	}
-	if err := s.conn.WriteMessage(websocket.TextMessage, event); err != nil {
-		s.abort()
-		return ErrDisconnected
-	}
-	return nil
-}
-
-func pcm16Bytes(pcm []int16) []byte {
-	b := make([]byte, 2*len(pcm))
-	for i, v := range pcm {
-		binary.LittleEndian.PutUint16(b[2*i:], uint16(v))
-	}
-	return b
-}
-
-// format is the model's speech as it plays.
-var format = audio.AudioFormat{SampleRate: SampleRate, Channels: 1, Encoding: audio.EncodingPCM16}
-
-// silenceLevel is the loudest sample the player takes for silence, about
-// -48 dBFS. GPT-Live sends no event at the end of its speech, and audio of
-// silence between its speeches must not open the speaker's stream, which
-// holds back every Jabra light write while it is open.
-const silenceLevel = 128
-
-// player plays the model's speech on the voice input, one Playback a
-// speech. A speech starts with audible audio and ends once the model's
-// audio has been silent or absent for speechGap and what it queued has
-// played. Silence inside a speech plays; silence outside one does not.
-type player struct {
-	s    *session
-	wake chan struct{}
-
-	mu      sync.Mutex
-	queue   []int16
-	last    time.Time // when the model's last audible audio arrived
-	muted   bool      // drop the model's audio until it pauses: an interrupted speech
-	cut     bool      // end the speech under way now
-	stopped bool      // the session closed: nothing more plays
-	// heldAt is where, in queue, the audio of a speech push began starts,
-	// while that speech waits for release; -1 when none waits. The audio
-	// before it, of the speech before, plays on (Sol's review of #219).
-	heldAt int
-	// Every sample the model sends is counted once on arrival and once again
-	// on the path it takes, each where it happens, never derived from the
-	// others: recvFrames must equal the sum of the rest, and a path that
-	// dropped audio without a counter of its own would show as the gap.
-	recvFrames    int // every sample the model sent
-	playedFrames  int // queued for the speaker
-	mutedFrames   int // dropped as the rest of a cut speech
-	quietFrames   int // silence outside a speech, which never plays
-	stoppedFrames int // arrived after the session closed
-	begun         int // speeches begun
-	ended         int // speeches ended
-	changed       chan struct{}
-}
-
-func newPlayer(s *session) *player {
-	return &player{s: s, wake: make(chan struct{}, 1), changed: make(chan struct{}), heldAt: -1}
-}
-
-// reportAudio logs every sample the model has sent this session and where
-// each went, from one snapshot under the lock. sent_ms must equal the sum of
-// the rest; a path that dropped audio with no counter of its own shows as the
-// difference.
-func (p *player) reportAudio() {
-	p.mu.Lock()
-	recv, played := p.recvFrames, p.playedFrames
-	muted, quiet, stopped := p.mutedFrames, p.quietFrames, p.stoppedFrames
-	p.mu.Unlock()
-	ms := func(n int) int { return n * 1000 / SampleRate }
-	p.s.log.Info("gptlive: the model's audio this session",
-		"sent_ms", ms(recv), "to_speaker_ms", ms(played),
-		"muted_ms", ms(muted), "quiet_ms", ms(quiet), "stopped_ms", ms(stopped))
-}
-
-// push queues the model's audio and reports whether it starts a speech. A
-// speech it starts waits only until onAudio has judged its cause (release):
-// it starts that much later, and none of its audio is dropped. GPT-Live's
-// audio otherwise plays as it comes: its output carries no response or item
-// id and has no completion event, so no client rule can tell a delegation's
-// acknowledgement from an answer, and every hold tried either clipped a real
-// answer or let an acknowledgement through (Sol's nineteenth review of #191,
-// findings 4 to 6).
-func (p *player) push(pcm []int16, now time.Time) bool {
-	p.mu.Lock()
-	defer signal(p.wake)
-	defer p.mu.Unlock()
-	p.recvFrames += len(pcm)
-	if p.stopped {
-		p.stoppedFrames += len(pcm)
-		return false
-	}
-	inSpeech := !p.last.IsZero() && now.Sub(p.last) < speechGap
-	if !audible(pcm) {
-		switch {
-		case inSpeech && !p.muted:
-			p.enqueueLocked(pcm)
-		case inSpeech:
-			p.mutedFrames += len(pcm)
-		default:
-			// Silence outside a speech never plays.
-			p.quietFrames += len(pcm)
-		}
-		return false
-	}
-	p.last = now
-	if inSpeech {
-		if !p.muted {
-			p.enqueueLocked(pcm)
-		} else {
-			p.mutedFrames += len(pcm)
-		}
-		return false
-	}
-	p.muted, p.heldAt = false, len(p.queue)
-	p.enqueueLocked(pcm)
+	response.continued = true
+	s.delegations[response.delegationID].waiting = true
 	return true
 }
 
-// release lets the speech push began play.
-func (p *player) release() {
-	p.mu.Lock()
-	p.heldAt = -1
-	p.mu.Unlock()
-	signal(p.wake)
-}
-
-func (p *player) enqueueLocked(pcm []int16) {
-	p.playedFrames += len(pcm)
-	p.queue = append(p.queue, pcm...)
-	if over := len(p.queue) - maxQueuedAudio; over > 0 {
-		p.queue = p.queue[over:]
-		if p.heldAt > 0 {
-			p.heldAt = max(p.heldAt-over, 0)
-		}
+func (s *session) releaseDelegationLocked(id string) {
+	delegation := s.delegations[id]
+	if delegation == nil || delegation.waiting {
+		return
 	}
-}
-
-// dropQueueLocked drops every sample queued, a held speech's with the rest.
-func (p *player) dropQueueLocked() {
-	p.queue = nil
-	if p.heldAt > 0 {
-		p.heldAt = 0
+	latest := s.responses[delegation.responseID]
+	if latest == nil || (!latest.failed && (len(latest.calls) != 0 || !latest.speechDone)) {
+		return
 	}
-}
-
-func audible(pcm []int16) bool {
-	for _, v := range pcm {
-		if v > silenceLevel || v < -silenceLevel {
-			return true
-		}
-	}
-	return false
-}
-
-// stop drops what is queued and everything after it, and ends the speech
-// under way: the session is closing.
-func (p *player) stop() {
-	p.mu.Lock()
-	p.dropQueueLocked()
-	p.muted, p.cut, p.stopped = true, true, true
-	p.mu.Unlock()
-	signal(p.wake)
-}
-
-// dropping reports whether the model's words arriving at now are dropped:
-// the session has closed, or they belong to a speech Interrupt or the
-// Supervisor cut, which goes on until the model's audio pauses for
-// speechGap.
-func (p *player) dropping(now time.Time) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.stopped || (p.muted && !p.last.IsZero() && now.Sub(p.last) < speechGap)
-}
-
-// interrupt drops what is queued, ends the speech under way, and drops the
-// rest of it as it arrives.
-func (p *player) interrupt() {
-	p.mu.Lock()
-	p.dropQueueLocked()
-	p.muted, p.cut = true, true
-	p.mu.Unlock()
-	signal(p.wake)
-}
-
-// state reports how many speeches have begun and ended, and a channel that
-// closes when either changes.
-func (p *player) state() (begun, ended int, changed <-chan struct{}) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.begun, p.ended, p.changed
-}
-
-// speaking reports whether a speech is under way.
-func (p *player) speaking() bool {
-	begun, ended, _ := p.state()
-	return begun != ended
-}
-
-// count records a speech beginning or ending. At each end it reports where
-// every sample the model has sent this session went (reportAudio), so a probe
-// can tell the model repeating itself from the client dropping or duplicating
-// a stretch.
-func (p *player) count(began bool) {
-	p.mu.Lock()
-	if began {
-		p.begun++
-	} else {
-		p.ended++
-	}
-	close(p.changed)
-	p.changed = make(chan struct{})
-	p.mu.Unlock()
-	if !began {
-		p.reportAudio()
-	}
-}
-
-func (p *player) run() {
-	defer p.s.wg.Done()
-	ctx := p.s.ctx
-	var speech voice.Playback
-	end := func() {
-		speech = nil
-		p.s.finishFactAudits()
-		p.count(false)
-		p.s.emit(&voice.Event{Kind: voice.EventSpeechEnded})
-	}
-	timer := time.NewTimer(time.Hour)
-	defer timer.Stop()
-	for {
-		p.mu.Lock()
-		cut := p.cut
-		p.cut = false
-		avail := len(p.queue)
-		if p.heldAt >= 0 {
-			avail = p.heldAt // the audio before the held speech's plays on
-		}
-		n := min(avail, writeFrame)
-		var frame []byte
-		if n > 0 {
-			frame = pcm16Bytes(p.queue[:n])
-			p.queue = p.queue[n:]
-			if p.heldAt >= 0 {
-				p.heldAt -= n
-			}
-		}
-		idle := time.Since(p.last)
-		p.mu.Unlock()
-
-		switch {
-		case cut && speech != nil:
-			end()
+	for _, response := range s.responses {
+		if response.delegationID != id {
 			continue
-		case n > 0:
-			// An Interrupt or Close since the frame was taken dropped it
-			// with the rest of the speech.
-			if p.dropped() {
-				continue
-			}
-			if speech == nil {
-				speech = p.s.x.Out.Begin()
-				p.count(true)
-				p.s.emit(&voice.Event{Kind: voice.EventSpeechStarted})
-			}
-			if err := speech.Write(ctx, frame, format); err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				// The Supervisor cancelled the voice input: the rest of this
-				// speech does not play.
-				p.mu.Lock()
-				p.dropQueueLocked()
-				p.muted = true
-				p.mu.Unlock()
-				end()
-			}
-			continue
-		case speech != nil && idle >= speechGap:
-			if err := speech.Drain(ctx); err != nil && ctx.Err() != nil {
+		}
+		if !response.terminal {
+			return
+		}
+		for _, answered := range response.calls {
+			if !answered {
 				return
 			}
-			end()
+		}
+	}
+	delete(s.delegations, id)
+}
+
+// Audio has no delegation identifier. Associate each response with the speech
+// received during its no-call answer phase, never an intermediate tool phase.
+func (s *session) observeSpeechLocked(id uint64, dropped bool) {
+	onlyDelegation := len(s.delegations) == 1
+	var owner *responseState
+	if dropped {
+		owner = s.speechOwnerLocked(id)
+	}
+	for delegationID, delegation := range s.delegations {
+		response := s.responses[delegation.responseID]
+		if owner != nil && owner != response {
 			continue
 		}
-		wait := time.Hour
-		if speech != nil {
-			wait = speechGap - idle
+		if delegation.waiting || response == nil || len(response.calls) != 0 || response.speechID != 0 && response.speechID != id {
+			continue
 		}
-		timer.Reset(wait)
-		select {
-		case <-ctx.Done():
+		response.carrierID = id
+		if !response.terminal && !onlyDelegation {
+			continue
+		}
+		response.speechID = id
+		response.speechDone = response.speechDone || dropped
+		s.releaseDelegationLocked(delegationID)
+	}
+}
+
+func (s *session) speechOwnerLocked(id uint64) *responseState {
+	// Response history outlives Pending. Tail frames keep their original
+	// response owner even after its delegation or response phase ends.
+	for _, response := range s.responses {
+		if response.speechID == id {
+			return response
+		}
+	}
+	return nil
+}
+
+func (s *session) endSpeechLocked(id uint64, dropped bool) {
+	for delegationID, delegation := range s.delegations {
+		if response := s.responses[delegation.responseID]; response != nil && response.carrierID == id {
+			response.carrierID = 0
+		}
+		if response := s.responses[delegation.responseID]; response != nil && response.speechID == id {
+			if !response.terminal && !dropped {
+				// Acknowledgement speech is not the answer to work that
+				// has not completed. Its later answer needs a new owner.
+				response.speechID = 0
+				response.speechDone = false
+				continue
+			}
+			response.speechDone = true
+			s.releaseDelegationLocked(delegationID)
+		}
+	}
+}
+
+func appendFragment(text *strings.Builder, at *time.Time, fragment string, now time.Time) {
+	if text.Len() == 0 {
+		*at = now
+	}
+	text.WriteString(fragment)
+}
+
+func (s *session) flushHeardLocked() {
+	if s.heardText.Len() == 0 {
+		return
+	}
+	s.saved = append(s.saved, voice.SeedTurn{Role: "user", Text: s.heardText.String(), At: s.heardAt})
+	s.heardText.Reset()
+	s.heardAt = time.Time{}
+}
+
+func (s *session) appendHeldLocked(text string, at time.Time) {
+	appendFragment(&s.heldText, &s.heldAt, text, at)
+}
+
+func (s *session) flushHeldLocked() {
+	if s.heldText.Len() == 0 {
+		return
+	}
+	s.saved = append(s.saved, voice.SeedTurn{Role: "assistant", Text: s.heldText.String(), At: s.heldAt})
+	s.heldText.Reset()
+	s.heldAt = time.Time{}
+}
+
+func (s *session) flushPendingLocked() {
+	if len(s.pendingSaid) == 0 {
+		return
+	}
+	id := speechOwners.Add(1)
+	s.saved = append(s.saved, voice.SeedTurn{Role: "assistant", Text: strings.Join(s.pendingSaid, ""), At: s.pendingAt})
+	for _, text := range s.pendingSaid {
+		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: s.pendingAt})
+	}
+	s.pendingSaid = nil
+	s.pendingAt = time.Time{}
+}
+
+func (s *session) saveSpeechLocked(active *speech) {
+	active.mu.Lock()
+	defer active.mu.Unlock()
+	if active.savedText.Len() == 0 {
+		return
+	}
+	if active.savedIndex < 0 {
+		active.savedIndex = len(s.saved)
+		s.saved = append(s.saved, voice.SeedTurn{Role: "assistant", Text: active.savedText.String(), At: active.savedAt})
+	} else {
+		s.saved[active.savedIndex].Text += active.savedText.String()
+	}
+	active.savedText.Reset()
+	if len(active.texts) == 0 {
+		active.savedAt = time.Time{}
+	}
+}
+
+func (s *session) heard(text string) {
+	if text == "" {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.lastSpeech = nil
+	appendFragment(&s.heardText, &s.heardAt, text, now)
+	s.mu.Unlock()
+	s.emit(&voice.TalkEvent{Kind: voice.Heard, Text: text, At: now})
+}
+
+func (s *session) said(text string) {
+	if text == "" {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	active := s.current
+	if active == nil {
+		if last := s.lastSpeech; last != nil {
+			last.mu.Lock()
+			appendFragment(&last.savedText, &last.savedAt, text, now)
+			last.mu.Unlock()
+			s.saveSpeechLocked(last)
+			s.mu.Unlock()
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: last.id, At: now})
 			return
-		case <-p.wake:
-		case <-timer.C:
+		}
+		if s.holdAudio || s.heldSpeech != 0 {
+			id := s.heldSpeechLocked(now)
+			s.appendHeldLocked(text, now)
+			s.mu.Unlock()
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: now})
+			return
+		}
+	}
+	if active == nil || active.transcriptBounded {
+		if len(s.pendingSaid) == 0 {
+			if active != nil {
+				s.saveSpeechLocked(active)
+			}
+			s.flushHeardLocked()
+			s.pendingAt = now
+		}
+		s.pendingSaid = append(s.pendingSaid, text)
+		s.mu.Unlock()
+		return
+	}
+	active.mu.Lock()
+	appendFragment(&active.savedText, &active.savedAt, text, now)
+	if !active.started {
+		active.texts = append(active.texts, text)
+		active.mu.Unlock()
+		s.mu.Unlock()
+		return
+	}
+	id := active.id
+	active.mu.Unlock()
+	s.mu.Unlock()
+	s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: now})
+}
+
+// A held input has no Output callback. Use the same 100ms audio gap to
+// separate its speeches, without treating backend completion as a boundary.
+func (s *session) heldSpeechLocked(now time.Time) uint64 {
+	if s.heldSpeech != 0 && (s.heldAudioAt.IsZero() || now.Sub(s.heldAudioAt) < heldSpeechGap) {
+		return s.heldSpeech
+	}
+	s.flushHeldLocked()
+	if len(s.pendingSaid) == 0 {
+		s.flushHeardLocked()
+	}
+	s.heldSpeech = speechOwners.Add(1)
+	s.heldAudioAt = time.Time{}
+	return s.heldSpeech
+}
+
+// An interrupted carrier's tail does not start a fresh answer's audio clock.
+func (s *session) heldAudioOwnerLocked(now time.Time) uint64 {
+	if s.heldTailSpeech != 0 && now.Sub(s.heldTailAt) < heldSpeechGap {
+		s.heldTailAt = now
+		return s.heldTailSpeech
+	}
+	s.heldTailSpeech = 0
+	s.heldTailAt = time.Time{}
+	id := s.heldSpeechLocked(now)
+	s.heldAudioAt = now
+	return id
+}
+
+func (s *session) outputAudio(delta string) {
+	pcm, err := base64.StdEncoding.DecodeString(delta)
+	if err != nil || len(pcm) == 0 || len(pcm)%2 != 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	if s.holdAudio {
+		id := s.heldAudioOwnerLocked(time.Now())
+		s.observeSpeechLocked(id, true)
+		s.mu.Unlock()
+		return
+	}
+	active := s.current
+	if active == nil {
+		if len(s.pendingSaid) == 0 {
+			s.flushHeardLocked()
+		}
+		s.flushHeldLocked()
+		id := speechOwners.Add(1)
+		active = &speech{id: id, savedIndex: -1, playback: s.start.Out.Begin(audio.InputVoice, id), wake: make(chan struct{}, 1), done: make(chan struct{})}
+		s.heldSpeech = 0
+		s.heldAudioAt = time.Time{}
+		s.heldTailSpeech = 0
+		s.heldTailAt = time.Time{}
+		s.current = active
+		s.lastSpeech = nil
+		if s.playbackReady {
+			go s.play(active)
+		}
+	}
+	if active.transcriptBounded || len(s.pendingSaid) != 0 {
+		bounded := active.transcriptBounded
+		if bounded {
+			s.saveSpeechLocked(active)
+			if len(s.pendingSaid) == 0 {
+				s.flushHeardLocked()
+			}
+		}
+		active.mu.Lock()
+		if bounded {
+			active.savedIndex = -1
+			active.transcriptBounded = false
+		}
+		texts, at := s.pendingSaid, s.pendingAt
+		for _, text := range texts {
+			appendFragment(&active.savedText, &active.savedAt, text, at)
+		}
+		if !active.started && len(texts) != 0 {
+			if len(active.texts) == 0 {
+				active.texts = texts
+			} else {
+				active.texts = append(active.texts, texts...)
+			}
+			texts = nil
+		}
+		s.pendingSaid = nil
+		s.pendingAt = time.Time{}
+		active.mu.Unlock()
+		for _, text := range texts {
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, At: at})
+		}
+	}
+	s.observeSpeechLocked(active.id, false)
+	if !active.enqueue(pcm) {
+		// Drop subsequent deltas immediately while teardown cancels Output.
+		// The socket reader must never wait on a blocked speaker.
+		s.holdAudio = true
+		active.stop()
+		s.mu.Unlock()
+		go s.finish(errors.New("gptlive: model audio backlog exceeded 120 seconds"))
+		return
+	}
+	s.mu.Unlock()
+}
+
+func (s *session) play(active *speech) {
+	for {
+		frame, ok := active.next(s.ctx)
+		if !ok {
+			return
+		}
+		if err := active.playback.WriteAll(s.ctx, frame, audio.AudioFormat{SampleRate: SampleRate, Channels: 1, Encoding: audio.EncodingPCM16}); err != nil {
+			s.playbackFailed(active, err)
+			return
+		}
+		active.mu.Lock()
+		active.writes++
+		watching := active.watching
+		active.watching = true
+		active.mu.Unlock()
+		if !watching {
+			go s.watchPlayback(active)
 		}
 	}
 }
 
-// refusal is a structured code for a refused upgrade. The body can echo a
-// credential or room words and Open's caller logs its error, so it is never
-// returned.
-func refusal(resp *http.Response) string {
-	if resp.Body == nil {
-		return ""
+func (s *session) watchPlayback(active *speech) {
+	for {
+		active.mu.Lock()
+		writes := active.writes
+		active.mu.Unlock()
+		// A short write may finish queuing before the device fails to open.
+		// Renewed audio needs the same watch after a previous Drain succeeded.
+		if err := active.playback.Drain(s.ctx); err != nil {
+			s.playbackFailed(active, err)
+			return
+		}
+		active.mu.Lock()
+		if active.writes == writes {
+			// A concurrent WriteAll either advanced writes, so we Drain again,
+			// or sees watching=false after it queues and starts a new watcher.
+			active.watching = false
+			active.mu.Unlock()
+			return
+		}
+		active.mu.Unlock()
 	}
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	_ = resp.Body.Close()
-	return " (" + openaiwif.ErrorCode(data, "") + ")"
 }
 
-func signal(c chan struct{}) {
+func (s *session) playbackFailed(active *speech, err error) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	cancelled := errors.Is(err, audio.ErrCancelled)
+	var texts []string
+	var at time.Time
+	s.mu.Lock()
+	if active.failed || cancelled && s.current != active {
+		s.mu.Unlock()
+		return
+	}
+	if !cancelled {
+		active.failed = true
+	}
+	if s.current == active {
+		s.saveSpeechLocked(active)
+		active.stop()
+		s.current = nil
+		s.lastSpeech = nil
+		s.endSpeechLocked(active.id, true)
+		active.mu.Lock()
+		if active.started {
+			if s.endingSpeeches == nil {
+				s.endingSpeeches = make(map[uint64]bool)
+			}
+			s.endingSpeeches[active.id] = true
+		}
+		texts, at = active.texts, active.savedAt
+		active.texts = nil
+		active.mu.Unlock()
+	}
+	s.mu.Unlock()
+	for _, text := range texts {
+		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, At: at})
+	}
+	if !cancelled {
+		s.backendError("audio_output_failed")
+	}
+}
+
+const maxAudioBacklog = 120 * SampleRate * 2
+
+func (speech *speech) enqueue(frame []byte) bool {
+	speech.mu.Lock()
+	defer speech.mu.Unlock()
+	if speech.stopped || len(frame) > maxAudioBacklog-speech.queuedBytes {
+		return false
+	}
+	speech.frames = append(speech.frames, frame)
+	speech.queuedBytes += len(frame)
+	speech.samples += int64(len(frame) / 2)
+	signal(speech.wake)
+	return true
+}
+
+func (speech *speech) next(ctx context.Context) ([]byte, bool) {
+	for {
+		speech.mu.Lock()
+		if len(speech.frames) != 0 {
+			frame := speech.frames[0]
+			speech.frames = speech.frames[1:]
+			speech.queuedBytes -= len(frame)
+			speech.mu.Unlock()
+			return frame, true
+		}
+		stopped := speech.stopped
+		speech.mu.Unlock()
+		if stopped {
+			return nil, false
+		}
+		select {
+		case <-speech.wake:
+		case <-speech.done:
+			return nil, false
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
+}
+
+func (speech *speech) stop() {
+	speech.once.Do(func() {
+		speech.mu.Lock()
+		speech.stopped = true
+		speech.frames = nil
+		speech.queuedBytes = 0
+		speech.mu.Unlock()
+		close(speech.done)
+	})
+}
+
+//nolint:gocritic // audio.Output's callback contract passes SpeechEvent by value.
+func (s *session) onSpeech(event audio.SpeechEvent) {
+	id, ok := event.Owner.(uint64)
+	if !ok {
+		return
+	}
+	if event.Started {
+		s.mu.Lock()
+		active := s.current
+		if active == nil || active.id != id {
+			s.mu.Unlock()
+			return
+		}
+		active.mu.Lock()
+		active.started = true
+		texts := append([]string(nil), active.texts...)
+		active.texts = nil
+		active.mu.Unlock()
+		s.mu.Unlock()
+		s.emit(&voice.TalkEvent{Kind: voice.SpeechStarted, Speech: id, At: event.At})
+		for _, text := range texts {
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: event.At})
+		}
+		return
+	}
+
+	s.mu.Lock()
+	if (s.current == nil || s.current.id != id) && s.heldSpeech != id {
+		if !s.endingSpeeches[id] {
+			s.mu.Unlock()
+			return
+		}
+	}
+	delete(s.endingSpeeches, id)
+	if s.current != nil && s.current.id == id {
+		active := s.current
+		if event.Speech != 0 && event.Speech <= active.outputEnded {
+			s.mu.Unlock()
+			return
+		}
+		active.outputEnded = event.Speech
+		generation, played, ended := active.playback.SpeechProgress()
+		active.mu.Lock()
+		renewed := !event.Cancelled && !ended && (generation > event.Speech || time.Duration(active.samples)*time.Second/SampleRate > played)
+		active.mu.Unlock()
+		// Natural completion does not invalidate Playback. More audio can
+		// reuse it before this callback arrives, even before the mixer has
+		// taken that audio. Retain only a still-valid playback: a Cancel or
+		// failure before its next frame has no later end to retire it.
+		if !renewed {
+			s.saveSpeechLocked(active)
+			active.stop()
+			s.current = nil
+			if !active.transcriptBounded {
+				s.lastSpeech = active
+			}
+			s.endSpeechLocked(id, event.Cancelled)
+		}
+	}
+	s.mu.Unlock()
+	s.emit(&voice.TalkEvent{Kind: voice.SpeechEnded, Speech: id, At: event.At})
+}
+
+func (s *session) backendError(code string) {
+	s.mu.Lock()
+	closed := s.closed || s.ctx.Err() != nil
+	s.mu.Unlock()
+	if closed {
+		return
+	}
+	if code == "" {
+		code = "backend_error"
+	}
+	now := time.Now()
+	s.emit(&voice.TalkEvent{Kind: voice.Err, Err: fmt.Errorf("gptlive: backend %s", code), At: now})
+}
+
+func (s *session) Mute(muted bool) error {
+	if muted {
+		return s.send(simpleEvent{Type: evInputAudioMute})
+	}
+	return s.send(simpleEvent{Type: evInputAudioUnmute})
+}
+
+func (s *session) Context(ctx context.Context, text string) error {
+	for _, chunk := range conservativeChunks(text, 500) {
+		if err := s.sendContext(ctx, thinkingAppend{Type: evThinkingAppend, Content: chunk}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func conservativeChunks(text string, limit int) []string {
+	if text == "" {
+		return nil
+	}
+	chunks := make([]string, 0, len(text)/limit+1)
+	for len(text) > limit {
+		end := limit
+		for !utf8.RuneStart(text[end]) {
+			end--
+		}
+		chunks = append(chunks, text[:end])
+		text = text[end:]
+	}
+	if text != "" {
+		chunks = append(chunks, text)
+	}
+	return chunks
+}
+
+func (s *session) sendContext(parent context.Context, event any) error {
+	if s.ctx.Err() != nil {
+		return ErrClosed
+	}
+	ctx, cancel := context.WithTimeout(parent, writeTimeout)
+	defer cancel()
 	select {
-	case c <- struct{}{}:
+	case s.writer <- struct{}{}:
+	case <-ctx.Done():
+		if s.ctx.Err() != nil {
+			return ErrClosed
+		}
+		return ctx.Err()
+	case <-s.ctx.Done():
+		return ErrClosed
+	}
+	s.mu.Lock()
+	closed := s.closed || s.ctx.Err() != nil
+	s.mu.Unlock()
+	if closed {
+		<-s.writer
+		return ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		<-s.writer
+		return err
+	}
+	deadline, _ := ctx.Deadline()
+	_ = s.conn.SetWriteDeadline(deadline)
+	// Once writing begins, cancellation interrupts the transport. Gorilla
+	// cannot reuse a connection after an interrupted or failed write.
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = s.conn.Close()
+		close(interrupted)
+	})
+	err := s.conn.WriteJSON(event)
+	if !stop() {
+		<-interrupted
+	}
+	<-s.writer
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		s.finish(err)
+		if ctx.Err() != nil {
+			return errors.Join(ctx.Err(), err)
+		}
+	}
+	return err
+}
+
+//nolint:gocritic // voice.Conversation fixes Result as a value argument.
+func (s *session) Answer(ctx context.Context, callID string, result tools.Result) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrClosed
+	}
+	call := s.calls[callID]
+	if call == nil {
+		s.mu.Unlock()
+		return ErrUnknownCall
+	}
+	if call.answered || call.answering {
+		s.mu.Unlock()
+		return errors.New("gptlive: function call already answered")
+	}
+	call.answering = true
+	s.mu.Unlock()
+
+	if err := s.sendContext(ctx, responseItemCreate{Type: evResponseItemCreate, Item: responseItem{Type: "function_call_output", CallID: callID, Output: result.Output}}); err != nil {
+		s.mu.Lock()
+		call.answering = false
+		s.mu.Unlock()
+		return err
+	}
+
+	s.mu.Lock()
+	response := s.responses[call.responseID]
+	if response == nil || response.failed {
+		call.answering = false
+		s.mu.Unlock()
+		return nil
+	}
+	call.answering, call.answered = false, true
+	response.calls[callID] = true
+	continueResponse := response.terminal && s.continueLocked(response)
+	s.mu.Unlock()
+	if continueResponse {
+		if err := s.sendContext(ctx, responseCreate{Type: evResponseCreate}); err != nil {
+			s.finish(err)
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *session) HoldAudio(hold bool) {
+	var id, oldID uint64
+	var texts, oldTexts []string
+	var oldAt time.Time
+	s.mu.Lock()
+	wasReady := s.playbackReady
+	s.playbackReady = true
+	s.holdAudio = hold
+	active := s.current
+	if hold {
+		s.lastSpeech = nil
+		if active != nil {
+			bounded := active.transcriptBounded
+			active.transcriptBounded = true
+			active.mu.Lock()
+			if active.started {
+				if s.endingSpeeches == nil {
+					s.endingSpeeches = make(map[uint64]bool)
+				}
+				s.endingSpeeches[active.id] = true
+			}
+			if bounded {
+				oldID, oldTexts, oldAt = active.id, active.texts, active.savedAt
+			} else {
+				id = active.id
+				s.heldSpeech = id
+				s.heldAudioAt = time.Now()
+				s.heldTailSpeech = 0
+				s.heldTailAt = time.Time{}
+				texts = active.texts
+				if active.savedText.Len() != 0 {
+					s.appendHeldLocked(active.savedText.String(), active.savedAt)
+					active.savedText.Reset()
+					active.savedAt = time.Time{}
+				}
+			}
+			active.texts = nil
+			active.mu.Unlock()
+			if bounded {
+				s.saveSpeechLocked(active)
+				s.heldSpeech = 0
+				s.heldTailSpeech = active.id
+				s.heldAudioAt = time.Time{}
+				s.heldTailAt = time.Now()
+			}
+			active.stop()
+			s.current = nil
+			s.endSpeechLocked(active.id, true)
+		}
+		if len(s.pendingSaid) != 0 {
+			now := s.pendingAt
+			id = s.heldSpeechLocked(now)
+			if len(texts) == 0 {
+				texts = s.pendingSaid
+			} else {
+				texts = append(texts, s.pendingSaid...)
+			}
+			for _, text := range s.pendingSaid {
+				s.appendHeldLocked(text, now)
+			}
+			s.pendingSaid = nil
+			s.pendingAt = time.Time{}
+		}
+	} else {
+		if !wasReady && active != nil {
+			go s.play(active)
+		}
+		s.flushHeldLocked()
+		s.heldSpeech = 0
+		s.heldAudioAt = time.Time{}
+		s.heldTailSpeech = 0
+		s.heldTailAt = time.Time{}
+	}
+	s.mu.Unlock()
+	for _, text := range oldTexts {
+		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: oldID, At: oldAt})
+	}
+	for _, text := range texts {
+		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: time.Now()})
+	}
+	if hold && active != nil {
+		s.start.Out.Cancel(audio.InputVoice)
+	}
+}
+
+func (s *session) Events() <-chan voice.TalkEvent { return s.events }
+
+func (s *session) Pending() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.delegations)
+}
+
+func (s *session) Saved() []voice.SeedTurn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := append([]voice.SeedTurn(nil), s.saved...)
+	if s.heldText.Len() != 0 {
+		out = append(out, voice.SeedTurn{Role: "assistant", Text: s.heldText.String(), At: s.heldAt})
+	}
+	if s.current != nil {
+		s.current.mu.Lock()
+		if s.current.savedText.Len() != 0 {
+			out = append(out, voice.SeedTurn{Role: "assistant", Text: s.current.savedText.String(), At: s.current.savedAt})
+		}
+		s.current.mu.Unlock()
+	}
+	if len(s.pendingSaid) != 0 {
+		out = append(out, voice.SeedTurn{Role: "assistant", Text: strings.Join(s.pendingSaid, ""), At: s.pendingAt})
+	}
+	if s.heardText.Len() != 0 {
+		out = append(out, voice.SeedTurn{Role: "user", Text: s.heardText.String(), At: s.heardAt})
+	}
+	return out
+}
+
+func (s *session) Close() error {
+	// The write, acknowledgement and teardown share this deadline. The
+	// remaining 100 ms of K1's 500 ms bound is for scheduling and return.
+	deadline := time.Now().Add(closeWait)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	s.cancel()
+	done := make(chan error, 1)
+	go func() {
+		var result error
+		s.closeOnce.Do(func() {
+			result = s.trySendCloseFor(min(100*time.Millisecond, time.Until(deadline)))
+			if result == nil {
+				select {
+				case <-s.closedAck:
+				case <-ctx.Done():
+				}
+			}
+			s.finishLocked(nil)
+		})
+		done <- result
+	}()
+	select {
+	case result := <-done:
+		return result
+	case <-ctx.Done():
+		// Local teardown can wait on Output locks, but the consent close
+		// must not wait on the speaker or an event consumer.
+		_ = s.conn.Close()
+		return nil
+	}
+}
+
+func (s *session) pumpAudio() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case frame, ok := <-s.start.Audio:
+			if !ok || s.ctx.Err() != nil {
+				return
+			}
+			pcm := s.resampler.convert(frame)
+			if len(pcm) == 0 {
+				continue
+			}
+			if err := s.send(inputAudioAppend{Type: evInputAudioAppend, Audio: encodePCM(pcm)}); err != nil {
+				if s.ctx.Err() == nil {
+					s.finish(err)
+				}
+				return
+			}
+		}
+	}
+}
+
+func encodePCM(samples []int16) string {
+	bytes := make([]byte, len(samples)*2)
+	for i, sample := range samples {
+		binary.LittleEndian.PutUint16(bytes[2*i:], uint16(sample))
+	}
+	return base64.StdEncoding.EncodeToString(bytes)
+}
+
+func (s *session) send(event any) error { return s.sendContext(s.ctx, event) }
+
+func (s *session) trySendCloseFor(timeout time.Duration) error {
+	select {
+	case s.writer <- struct{}{}:
+		defer func() { <-s.writer }()
+	default:
+		return errors.New("gptlive: socket writer is busy")
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return ErrClosed
+	}
+	_ = s.conn.SetWriteDeadline(time.Now().Add(timeout))
+	return s.conn.WriteJSON(simpleEvent{Type: evSessionClose})
+}
+
+func (s *session) emit(event *voice.TalkEvent) {
+	s.eventMu.Lock()
+	if !s.eventClosing {
+		s.eventQueue = append(s.eventQueue, *event)
+		signal(s.eventWake)
+	}
+	s.eventMu.Unlock()
+}
+
+func (s *session) forwardEvents() {
+	defer close(s.events)
+	for {
+		s.eventMu.Lock()
+		if len(s.eventQueue) == 0 {
+			closing := s.eventClosing
+			s.eventMu.Unlock()
+			if closing {
+				return
+			}
+			<-s.eventWake
+			continue
+		}
+		event := s.eventQueue[0]
+		s.eventQueue = s.eventQueue[1:]
+		s.eventMu.Unlock()
+		s.events <- event
+	}
+}
+
+func (s *session) finish(err error) {
+	s.closeOnce.Do(func() { s.finishLocked(err) })
+}
+
+func (s *session) finishLocked(err error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	clear(s.delegations)
+	clear(s.responses)
+	clear(s.calls)
+	clear(s.endingSpeeches)
+	active := s.current
+	s.current = nil
+	if active != nil {
+		active.mu.Lock()
+		texts, at := active.texts, active.savedAt
+		active.texts = nil
+		active.mu.Unlock()
+		s.saveSpeechLocked(active)
+		active.stop()
+		for _, text := range texts {
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, At: at})
+		}
+	}
+	s.flushHeldLocked()
+	s.flushPendingLocked()
+	s.flushHeardLocked()
+	s.mu.Unlock()
+	s.cancel()
+	_ = s.conn.Close()
+	if active != nil {
+		s.start.Out.Cancel(audio.InputVoice)
+	}
+	if s.removeSpeech != nil {
+		s.removeSpeech()
+	}
+	startErr := err
+	if startErr == nil {
+		startErr = ErrClosed
+	}
+	select {
+	case s.startErr <- startErr:
 	default:
 	}
+	var terminalErr *voice.TalkEvent
+	if err != nil && !errors.Is(err, context.Canceled) {
+		terminalErr = &voice.TalkEvent{Kind: voice.Err, Err: err, At: time.Now()}
+	}
+	s.eventMu.Lock()
+	if terminalErr != nil {
+		s.eventQueue = append(s.eventQueue, *terminalErr)
+	}
+	s.eventQueue = append(s.eventQueue, voice.TalkEvent{Kind: voice.Closed, At: time.Now()})
+	s.eventClosing = true
+	signal(s.eventWake)
+	s.eventMu.Unlock()
 }
 
-// dropped reports whether an Interrupt or Close has dropped the speech
-// since the run loop last looked.
-func (p *player) dropped() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.cut || p.muted || p.stopped
+func signal(channel chan struct{}) {
+	select {
+	case channel <- struct{}{}:
+	default:
+	}
 }

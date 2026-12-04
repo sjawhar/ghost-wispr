@@ -11,7 +11,7 @@ func clearVoiceEnv(t *testing.T) {
 	t.Helper()
 	clearEnv(t)
 	for _, key := range []string{
-		"VOICE_ENABLED", "VOICE_ENGINE", "VOICE_TTS_ENGINE", "VOICE_TTS_MODEL", "VOICE_TTS_VOICE", "VOICE_TTS_LOCATION",
+		"VOICE_ENABLED", "VOICE_ENGINE", "VOICE_BACKEND_MODEL", "VOICE_TTS_ENGINE", "VOICE_TTS_MODEL", "VOICE_TTS_VOICE", "VOICE_TTS_LOCATION",
 		"VOICE_PAUSED_LISTENER", "VOICE_PAUSED_LISTENER_THREADS",
 		"CONCIERGE_MODEL", "CONCIERGE_DISPATCH_URL", "CONCIERGE_ENVOY_URL", "DISPATCH_TOKEN",
 	} {
@@ -20,7 +20,8 @@ func clearVoiceEnv(t *testing.T) {
 }
 
 // TestVoiceIsOffByDefault fails if a config without a voice section turns the
-// voice on, or has no wake phrases, no engine or a listener for when paused.
+// voice on, or has no wake phrases, no engine, no GPT-Live and backend
+// models, or a listener for when paused.
 func TestVoiceIsOffByDefault(t *testing.T) {
 	clearVoiceEnv(t)
 	cfg, _, err := Load("")
@@ -31,8 +32,8 @@ func TestVoiceIsOffByDefault(t *testing.T) {
 	if v.Enabled || v.PausedListener {
 		t.Errorf("voice enabled %v, paused listener %v by default; want both off", v.Enabled, v.PausedListener)
 	}
-	if v.Engine != VoiceEngineTTS || v.GPTLive.Model != "openai/gpt-live-1" || v.DGAgent.Provider != "deepgram" {
-		t.Errorf("engine %q, gptlive %q, dgagent provider %q; want tts, openai/gpt-live-1, deepgram", v.Engine, v.GPTLive.Model, v.DGAgent.Provider)
+	if v.Engine != VoiceEngineTTS || v.GPTLive.Model != "openai/gpt-live-1.1" || v.BackendModel != "gpt-6-luna" || v.DGAgent.Provider != "deepgram" {
+		t.Errorf("engine %q, gptlive %q, backend model %q, dgagent provider %q; want tts, openai/gpt-live-1.1, gpt-6-luna, deepgram", v.Engine, v.GPTLive.Model, v.BackendModel, v.DGAgent.Provider)
 	}
 	if !slices.Equal(v.WakePhrases, []string{"Wispr", "Ghost Wispr"}) {
 		t.Errorf("wake phrases %q, want Wispr and Ghost Wispr", v.WakePhrases)
@@ -57,6 +58,7 @@ voice:
   enabled: true
   engine: tts
   wake_phrases: [Wispr]
+  backend_model: gpt-example
 concierge:
   model: vertex/gemini-example
   dispatch_url: https://dispatch.example.test
@@ -68,7 +70,7 @@ dispatch_token: from-the-file
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.Voice.Enabled || cfg.TTS.Model != "deepgram/aura-2-thalia-en" || !slices.Equal(cfg.Voice.WakePhrases, []string{"Wispr"}) {
+	if !cfg.Voice.Enabled || cfg.TTS.Model != "deepgram/aura-2-thalia-en" || !slices.Equal(cfg.Voice.WakePhrases, []string{"Wispr"}) || cfg.Voice.BackendModel != "gpt-example" {
 		t.Errorf("voice %+v, tts %+v, want the file's", cfg.Voice, cfg.TTS)
 	}
 	if cfg.Concierge.Model != "vertex/gemini-example" || cfg.Concierge.DispatchURL != "https://dispatch.example.test" || cfg.Concierge.EnvoyURL != "http://envoy.example.test:9020" {
@@ -80,12 +82,13 @@ dispatch_token: from-the-file
 
 	t.Setenv(EnvPrefix+"VOICE_ENABLED", "false")
 	t.Setenv(EnvPrefix+"VOICE_ENGINE", "gptlive")
+	t.Setenv(EnvPrefix+"VOICE_BACKEND_MODEL", "gpt-other")
 	t.Setenv(EnvPrefix+"CONCIERGE_DISPATCH_URL", "https://other.example.test")
 	cfg, _, err = Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Voice.Enabled || cfg.Voice.Engine != VoiceEngineGPTLive || cfg.Concierge.DispatchURL != "https://other.example.test" {
+	if cfg.Voice.Enabled || cfg.Voice.Engine != VoiceEngineGPTLive || cfg.Voice.BackendModel != "gpt-other" || cfg.Concierge.DispatchURL != "https://other.example.test" {
 		t.Errorf("voice %+v, concierge %+v; want the environment's overrides", cfg.Voice, cfg.Concierge)
 	}
 
@@ -102,8 +105,8 @@ dispatch_token: from-the-file
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := restarted.Get(); got.TTS.Model != "deepgram/aura-2-thalia-en" || got.Concierge.DispatchURL != "https://dispatch.example.test" {
-		t.Errorf("after a settings save tts.model %q, concierge.dispatch_url %q; want the file's", got.TTS.Model, got.Concierge.DispatchURL)
+	if got := restarted.Get(); got.TTS.Model != "deepgram/aura-2-thalia-en" || got.Concierge.DispatchURL != "https://dispatch.example.test" || got.Voice.BackendModel != "gpt-example" {
+		t.Errorf("after a settings save tts.model %q, concierge.dispatch_url %q, voice.backend_model %q; want the file's", got.TTS.Model, got.Concierge.DispatchURL, got.Voice.BackendModel)
 	}
 	saved, err := os.ReadFile(LocalSettingsPath(path))
 	if err != nil {

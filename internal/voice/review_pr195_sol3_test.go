@@ -16,7 +16,7 @@ import (
 // solFinal195CounterSession is a session that reports queued events
 // (EventCounter), so a test can leave a speech's judgment waiting.
 type solFinal195CounterSession struct {
-	Session
+	SupervisedSession
 	queued uint64
 }
 
@@ -46,7 +46,7 @@ func TestSolFinal195DeferredEndDoesNotWait(t *testing.T) {
 				if deferred {
 					queued++
 				}
-				ex.session = solFinal195CounterSession{Session: ex.session, queued: queued}
+				ex.session = solFinal195CounterSession{SupervisedSession: ex.session, queued: queued}
 				r.s.mu.Unlock()
 				r.speaker.endSpeech(audio.InputVoice)
 				r.speaker.FlushSpeech()
@@ -141,7 +141,7 @@ func TestSolFinal195OldestReturnedAnswerFirst(t *testing.T) {
 			log := &questionLog{ch: make(chan Question, 16)}
 			r := newRigWith(t, base, func(cfg *SupervisorConfig, r *rig) {
 				cfg.Concierge, cfg.Question = c, log.add
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.IdleWait = time.Minute
 			})
 			r.heard("Wispr.", true, true)

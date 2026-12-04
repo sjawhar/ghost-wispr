@@ -183,24 +183,6 @@ jobs:
           bash deploy/pi/build-deploy-tarball.sh "$BUILD_SHA" ./ghost-wispr-linux-arm64 .
           # deploy-tarball-command:end
 
-      # The GPT-Live probe built for the Pi, published beside the binary so the runbook runs it from
-      # the release on the Pi (docs/pi-setup.md, "Probe voice B (GPT-Live)"; dispatch://INFRA-5935/spec
-      # R24). It links PortAudio as the binary does, so it builds here, after the audio packages. With
-      # no flags it prints its build commit and exits 2 before it reads anything: the run after the
-      # build shows that it starts on arm64 and is this commit's build.
-      - name: Build the GPT-Live probe
-        env:
-          BUILD_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
-        run: |
-          # probe-build-command:start
-          go build -ldflags "-X main.buildCommit=${BUILD_SHA}" -o gptlive-probe-linux-arm64 ./cmd/gptlive-probe
-          sha256sum gptlive-probe-linux-arm64 > gptlive-probe-linux-arm64.sha256
-          # probe-build-command:end
-          rc=0
-          out=$(./gptlive-probe-linux-arm64 2>&1) || rc=$?
-          printf '%s\n' "$out"
-          [ "$rc" = 2 ] && grep -qxF "build commit: ${BUILD_SHA}" <<<"$out"
-
       - name: Upload arm64 artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -212,8 +194,6 @@ jobs:
             ghost-wispr-callfault-linux-arm64.sha256
             ghost-wispr-pi-deploy.tar.gz
             ghost-wispr-pi-deploy.tar.gz.sha256
-            gptlive-probe-linux-arm64
-            gptlive-probe-linux-arm64.sha256
             THIRD_PARTY_NOTICES.md
           if-no-files-found: error
 
@@ -297,8 +277,6 @@ jobs:
             ghost-wispr-callfault-linux-arm64.sha256 \
             ghost-wispr-pi-deploy.tar.gz \
             ghost-wispr-pi-deploy.tar.gz.sha256 \
-            gptlive-probe-linux-arm64 \
-            gptlive-probe-linux-arm64.sha256 \
             THIRD_PARTY_NOTICES.md \
             --target "$BUILD_SHA" \
             --latest=false \

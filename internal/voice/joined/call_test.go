@@ -79,7 +79,7 @@ func TestCallGoesOnce(t *testing.T) {
 	}
 }
 
-func runTool(t *testing.T, tools voice.ToolRunner, name string, args map[string]string) map[string]any {
+func runTool(t *testing.T, tools voice.SupervisedTools, name string, args map[string]string) map[string]any {
 	t.Helper()
 	raw, _ := json.Marshal(args)
 	result, err := tools.Run(context.Background(), voice.ToolCall{ID: "call-1", Name: name, Args: raw})

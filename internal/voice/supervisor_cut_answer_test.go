@@ -25,7 +25,7 @@ type cutSpeechVoice struct {
 	reported  bool
 }
 
-func (v cutSpeechVoice) Open(ctx context.Context, x *Exchange) (Session, error) {
+func (v cutSpeechVoice) Open(ctx context.Context, x *Exchange) (SupervisedSession, error) {
 	s, err := v.r.voice.Open(ctx, x)
 	if err != nil {
 		return nil, err
@@ -69,7 +69,7 @@ func TestAnAnswerCutWithNoStopIsMetWithTheErrorSound(t *testing.T) {
 			var mu sync.Mutex
 			var logged []string
 			r := newRigWith(t, newFakeConcierge("The voice issue is in review."), func(cfg *SupervisorConfig, r *rig) {
-				cfg.Voice = func() (Voice, error) {
+				cfg.Voice = func() (SupervisedVoice, error) {
 					return cutSpeechVoice{r: r, spokenErr: tc.spokenErr, reported: tc.reported}, nil
 				}
 				cfg.Logf = func(format string, args ...any) {

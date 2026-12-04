@@ -136,7 +136,8 @@ export interface SessionDeletedEvent extends BaseEvent {
 
 // What the meeting voice did, in the recording session session_id: no words.
 // voice_answer_ready, voice_spoken and voice_tasks_changed change the session's
-// questions to agents.
+// questions to agents and its voice record; voice_exchange_started and
+// voice_record_updated reload the record; voice_record_erased first drops cached words.
 export interface VoiceEvent extends BaseEvent {
   type:
     | 'voice_wake'
@@ -144,6 +145,8 @@ export interface VoiceEvent extends BaseEvent {
     | 'voice_answer_ready'
     | 'voice_spoken'
     | 'voice_tasks_changed'
+    | 'voice_record_updated'
+    | 'voice_record_erased'
     | 'agent_joined'
     | 'agent_left'
   session_id: string
@@ -276,6 +279,76 @@ export interface VoiceTask {
   // When the voice spoke the answer; absent until it does.
   spoken_at?: string
   answer_written: string
+}
+
+// What the room or the voice said in an exchange of the voice record. held:
+// the answer waits for the room to ask for it.
+export interface VoiceWords {
+  id: number
+  at: string
+  text: string
+  held: boolean
+}
+
+// A function the voice called in an exchange, with no arguments.
+export interface VoiceCall {
+  id: number
+  at: string
+  name: string
+  status: string
+}
+
+// An agent's reply, as it wrote it.
+export interface VoiceReply {
+  id: number
+  at: string
+  text: string
+  held: boolean
+}
+
+// A write the voice made, or tried to make, outside the unit. left_the_unit
+// is the unit's sentence saying that no delete on the Pi reaches it, present
+// only when the write left the unit: it has a link and its status is not
+// held, cancelled, refused, unreachable or error.
+export interface VoiceWrite {
+  id: number
+  at: string
+  act: string
+  name: string
+  status: string
+  target: string
+  link: string
+  text: string
+  left_the_unit?: string
+}
+
+// A message the voice sent, or tried to send, an agent, with the replies to
+// it. left_the_unit as a write's, with the Envoy event id in the link's place.
+export interface VoiceMessage {
+  id: number
+  at: string
+  act: string
+  name: string
+  status: string
+  target: string
+  text: string
+  left_the_unit?: string
+  replies: VoiceReply[]
+}
+
+// One exchange of the meeting voice, from GET
+// /api/sessions/{id}/voice-record. replies holds those that answer no
+// message of the page.
+export interface VoiceExchange {
+  session_id: string
+  exchange: number
+  at: string
+  heard: VoiceWords[]
+  said: VoiceWords[]
+  calls: VoiceCall[]
+  writes: VoiceWrite[]
+  messages: VoiceMessage[]
+  replies: VoiceReply[]
 }
 
 // An agent that joined the meeting of a recording session, from GET

@@ -114,7 +114,7 @@ func TestGoAheadInADrivingVoicesFollowUpSpeaksTheAnswer(t *testing.T) {
 	c := newFakeConcierge()
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
 		v := drivingVoice{r.voice}
-		cfg.Voice = func() (Voice, error) { return v, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
 		cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute // neither ends the exchange first
 	})
 	r.heardBy("Whisper, what is happening with the budget?", true, 0)

@@ -280,7 +280,7 @@ func newR7RigFollowingUp(t *testing.T, followUpWait time.Duration) *r7Rig {
 		return r.c.projects != nil
 	})
 	r.s = voice.NewSupervisor(&voice.SupervisorConfig{
-		Voice:       func() (voice.Voice, error) { return r.voice, nil },
+		Voice:       func() (voice.SupervisedVoice, error) { return r.voice, nil },
 		Concierge:   r.c,
 		Speaker:     r.speaker,
 		WakePhrases: []string{"Wispr", "Ghost Wispr"},
@@ -527,7 +527,7 @@ type r7Said struct {
 	at   time.Time
 }
 
-func (v *r7Voice) Open(context.Context, *voice.Exchange) (voice.Session, error) {
+func (v *r7Voice) Open(context.Context, *voice.Exchange) (voice.SupervisedSession, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	s := &r7Session{v: v, events: make(chan voice.Event)}

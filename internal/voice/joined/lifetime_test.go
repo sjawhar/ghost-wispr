@@ -125,7 +125,7 @@ func TestAHandsWordsEndWithTheRecordersMeeting(t *testing.T) {
 			entered, release := make(chan context.Context, 1), make(chan struct{})
 			var roster atomic.Pointer[Roster]
 			s := voice.NewSupervisor(&voice.SupervisorConfig{
-				Voice:     func() (voice.Voice, error) { return slowVoice{entered: entered, release: release}, nil },
+				Voice:     func() (voice.SupervisedVoice, error) { return slowVoice{entered: entered, release: release}, nil },
 				Concierge: quietConcierge{}, Speaker: sp, WakePhrases: []string{"Wispr"},
 				Session: rec.session, Meeting: rec.meeting, Red: func() bool { return true },
 				SoundGap: 50 * time.Millisecond, SilenceWait: 100 * time.Millisecond,

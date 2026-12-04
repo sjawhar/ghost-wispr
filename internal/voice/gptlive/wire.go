@@ -2,48 +2,38 @@ package gptlive
 
 import "encoding/json"
 
-// The Live WebSocket's events this voice sends and reads, as the API
-// reference names them (https://developers.openai.com/api/reference/resources/live/primary-websocket)
-// and openai-go v3.103.0's live package types them. openai-go's Live
-// WebSocket needs Go 1.26 and this module builds with Go 1.25, so this
-// package owns the socket and these few shapes.
-
-// Client events.
 const (
-	evSessionStart         = "session.start"
-	evSessionClose         = "session.close"
-	evInputAudioAppend     = "session.input_audio.append"
-	evInstructionsAppend   = "session.instructions.append"
-	evThinkingAppend       = "session.thinking.append"
-	evCommentaryAppend     = "session.commentary.append"
-	delegationTargetClient = "client"
+	evSessionStart          = "session.start"
+	evSessionStarted        = "session.started"
+	evSessionClosed         = "session.closed"
+	evSessionClose          = "session.close"
+	evInputAudioAppend      = "session.input_audio.append"
+	evInputAudioMute        = "session.input_audio.mute"
+	evInputAudioUnmute      = "session.input_audio.unmute"
+	evThinkingAppend        = "session.thinking.append"
+	evDelegationCreated     = "session.delegation.created"
+	evResponseEvent         = "response.event"
+	evResponseCreated       = "response.created"
+	evResponseOutputItem    = "response.output_item.done"
+	evResponseCompleted     = "response.completed"
+	evResponseFailed        = "response.failed"
+	evResponseIncomplete    = "response.incomplete"
+	evResponseItemCreate    = "response.item.create"
+	evResponseCreate        = "response.create"
+	evOutputAudioDelta      = "session.output_audio.delta"
+	evInputTranscriptDelta  = "session.input_transcript.delta"
+	evOutputTranscriptDelta = "session.output_transcript.delta"
+	evError                 = "error"
 )
 
-// Server events.
-const (
-	evSessionStarted       = "session.started"
-	evSessionClosed        = "session.closed"
-	evError                = "error"
-	evOutputAudioDelta     = "session.output_audio.delta"
-	evInputTranscriptDelta = "session.input_transcript.delta"
-	evOutputTranscript     = "session.output_transcript.delta"
-	evDelegationCreated    = "session.delegation.created"
-	evInstructionsAppended = "session.instructions.appended"
-	evThinkingAppended     = "session.thinking.appended"
-	evCommentaryAppended   = "session.commentary.appended"
-)
-
-// sessionStart is session.start: the session's whole configuration, which
-// is immutable after startup.
 type sessionStart struct {
 	Type    string        `json:"type"`
-	EventID string        `json:"event_id,omitempty"`
 	Session sessionConfig `json:"session"`
 }
 
 type sessionConfig struct {
 	Model        string        `json:"model"`
-	Instructions string        `json:"instructions,omitempty"`
+	Instructions string        `json:"instructions"`
 	Store        bool          `json:"store"`
 	Delegation   delegation    `json:"delegation"`
 	Audio        sessionAudio  `json:"audio"`
@@ -51,25 +41,34 @@ type sessionConfig struct {
 }
 
 type delegation struct {
-	Type string `json:"type"`
+	Type      string    `json:"type"`
+	Responses responses `json:"responses"`
+}
+
+type responses struct {
+	Model             string `json:"model"`
+	Instructions      string `json:"instructions"`
+	Tools             []tool `json:"tools"`
+	ToolChoice        string `json:"tool_choice"`
+	ParallelToolCalls bool   `json:"parallel_tool_calls"`
+}
+
+type tool struct {
+	Type        string          `json:"type"`
+	Name        string          `json:"name,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
 }
 
 type sessionAudio struct {
-	Format audioFormat  `json:"format"`
-	Output *audioOutput `json:"output,omitempty"`
+	Format audioFormat `json:"format"`
 }
 
-// audioFormat is audio/pcm: mono PCM16 little-endian, for both directions.
 type audioFormat struct {
 	Type string `json:"type"`
 	Rate int    `json:"rate"`
 }
 
-type audioOutput struct {
-	Voice string `json:"voice"`
-}
-
-// initialItem is one message of the text history a session starts with.
 type initialItem struct {
 	Type    string        `json:"type"`
 	Role    string        `json:"role"`
@@ -81,48 +80,68 @@ type itemContent struct {
 	Text string `json:"text"`
 }
 
-// inputAudioAppend is session.input_audio.append. It has no acknowledgement.
 type inputAudioAppend struct {
 	Type  string `json:"type"`
 	Audio string `json:"audio"`
 }
 
-// contextAppend is session.instructions.append, session.thinking.append or
-// session.commentary.append. DelegationID is required and nullable: nil is
-// session-wide context.
-type contextAppend struct {
+type simpleEvent struct {
+	Type string `json:"type"`
+}
+
+type thinkingAppend struct {
 	Type         string  `json:"type"`
-	EventID      string  `json:"event_id"`
 	DelegationID *string `json:"delegation_id"`
 	Content      string  `json:"content"`
 }
 
-type sessionClose struct {
-	Type    string `json:"type"`
-	EventID string `json:"event_id,omitempty"`
+type responseItemCreate struct {
+	Type string       `json:"type"`
+	Item responseItem `json:"item"`
 }
 
-// serverEvent is every server event this voice reads, flattened: each event
-// sets the fields its type has.
+type responseCreate struct {
+	Type string `json:"type"`
+}
+
+type responseItem struct {
+	Type      string          `json:"type"`
+	CallID    string          `json:"call_id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Output    string          `json:"output"`
+}
+
 type serverEvent struct {
-	Type          string          `json:"type"`
-	EventID       string          `json:"event_id"`
-	ClientEventID string          `json:"client_event_id"`
-	Session       json.RawMessage `json:"session"`
-	Delta         string          `json:"delta"`
-	Delegation    struct {
-		ID     string `json:"id"`
-		Target string `json:"target"`
+	Type       string `json:"type"`
+	Delta      string `json:"delta"`
+	Delegation struct {
+		ID         string `json:"id"`
+		Target     string `json:"target"`
+		ResponseID string `json:"response_id"`
 	} `json:"delegation"`
-	Reason string   `json:"reason"`
-	Error  apiError `json:"error"`
+	DelegationID string          `json:"delegation_id"`
+	Event        json.RawMessage `json:"event"`
+	Error        apiError        `json:"error"`
 }
 
-// apiError is a Live error event's error.
+type responseEvent struct {
+	Type     string       `json:"type"`
+	Response responseRef  `json:"response"`
+	Item     responseItem `json:"item"`
+	Error    apiError     `json:"error"`
+}
+
+type responseRef struct {
+	ID                string            `json:"id"`
+	Error             apiError          `json:"error"`
+	IncompleteDetails incompleteDetails `json:"incomplete_details"`
+}
+
+type incompleteDetails struct {
+	Reason string `json:"reason"`
+}
+
 type apiError struct {
-	Type          string `json:"type"`
-	Code          string `json:"code"`
-	Message       string `json:"message"`
-	Param         string `json:"param"`
-	ClientEventID string `json:"client_event_id"`
+	Code string `json:"code"`
 }

@@ -126,15 +126,17 @@ func newReplayRig(ctx context.Context, cfg *config.Config, scratch string, deps 
 		defer close(r.watching)
 		r.speaker.watch(watchCtx)
 	}()
-	textVoice := replayVoice{Voice: voicetts.New(&silentEngine{log: log}), log: log}
+	textVoice := replayVoice{SupervisedVoice: voicetts.New(&silentEngine{log: log}), log: log}
 	if err := startVoice(withConciergeHooks(&voiceDeps{
 		output:      r.output,
 		speaker:     r.speaker,
 		tap:         voice.NewTap(),
 		concierge:   r.lazy,
 		link:        &r.link,
-		voices:      func() (voice.Voice, error) { return textVoice, nil },
+		voices:      func() (voice.SupervisedVoice, error) { return textVoice, nil },
 		enabled:     func() bool { return true },
+		live:        func() (voice.Voice, error) { return nil, errors.New("voice replay plays the Supervisor's text voice") },
+		engine:      func() string { return config.VoiceEngineTTS },
 		wakePhrases: cfg.Voice.WakePhrases,
 		session:     r.sessions.settled,
 		mark:        r.sessions.mark,

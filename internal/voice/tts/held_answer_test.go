@@ -149,7 +149,7 @@ type heldOnly struct {
 	spoken  chan string
 }
 
-func (c *heldOnly) Tools(*voice.Exchange) voice.ToolRunner                               { return nil }
+func (c *heldOnly) Tools(*voice.Exchange) voice.SupervisedTools                          { return nil }
 func (c *heldOnly) Heard(context.Context, *voice.Exchange, string)                       {}
 func (c *heldOnly) Answers() <-chan voice.PendingAnswer                                  { return c.answers }
 func (c *heldOnly) QuestionsAsked() uint64                                               { return 0 }
@@ -180,7 +180,7 @@ func TestAHeldAnswerSpokenByVoiceAPlays(t *testing.T) {
 				c := &heldOnly{answers: make(chan voice.PendingAnswer, 1), spoken: make(chan string, 1)}
 				v := tts.New(tc.engine)
 				s := voice.NewSupervisor(&voice.SupervisorConfig{
-					Voice:       func() (voice.Voice, error) { return v, nil },
+					Voice:       func() (voice.SupervisedVoice, error) { return v, nil },
 					Concierge:   c,
 					Speaker:     speaker,
 					WakePhrases: []string{"Wispr"},

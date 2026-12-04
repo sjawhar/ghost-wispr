@@ -169,7 +169,7 @@ func liveProvider(t *testing.T, p *config.Provider, credentials *auth.Credential
 
 // sayFirstFrame says text and returns the time from the call to its first
 // frame written to out.
-func sayFirstFrame(t *testing.T, s voice.Session, out *firstFrameOutput, text string) time.Duration {
+func sayFirstFrame(t *testing.T, s voice.SupervisedSession, out *firstFrameOutput, text string) time.Duration {
 	t.Helper()
 	out.armed.Store(true)
 	said := time.Now()

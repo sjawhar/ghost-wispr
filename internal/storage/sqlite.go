@@ -177,7 +177,9 @@ type SQLiteStore struct {
 	// eraseMu keeps a deletion's erase from the write-ahead log and the
 	// backup, and a retry of an owed one (RetryOwedErasure), from running at
 	// once: both overwrite the log and take the backup again.
-	eraseMu sync.Mutex
+	eraseMu       sync.Mutex
+	voiceErasedMu sync.RWMutex
+	voiceErased   func(string)
 }
 
 func syncStatusFromState(syncState string) string {
@@ -983,6 +985,32 @@ func (s *SQLiteStore) init(dbPath string) error {
 	}
 	if _, err := s.db.Exec(`ALTER TABLE voice_tasks ADD COLUMN asked_number INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		return fmt.Errorf("migrate voice_tasks asked number: %w", err)
+	}
+
+	// voice_record: the meeting voice's record (voice_record.go), one row for
+	// each thing an exchange heard, said, called, wrote or sent, and each
+	// reply an agent sent back. It holds the room's words (heard), Wispr's
+	// (said), text the voice sent or tried to send outside the unit (a write,
+	// a message) and text that came into it (a reply); never a function's
+	// arguments. The foreign key deletes a session's rows with it, in the
+	// delete's own transaction, so the write-ahead log erase that follows
+	// the delete covers them; a segment deletion erases the heard and said
+	// rows heard in its segment
+	// (eraseQuestionsHeardIn). heard_from and heard_to are when the
+	// exchange's words were said, on the wall clock. A session stores a reply
+	// once per Envoy event id: Envoy delivers one again after a failure.
+	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS voice_record ` + voiceRecordSchema); err != nil {
+		return fmt.Errorf("create voice_record table: %w", err)
+	}
+	if err := migrateVoiceRecordIDs(s.db); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`
+		CREATE INDEX IF NOT EXISTS idx_voice_record_session_id ON voice_record(session_id, heard_from);
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_record_reply_event ON voice_record(session_id, event_id) WHERE kind = 'reply';
+		CREATE INDEX IF NOT EXISTS idx_voice_record_message_event ON voice_record(event_id) WHERE kind = 'message';
+	`); err != nil {
+		return fmt.Errorf("create voice_record table: %w", err)
 	}
 
 	// voice_questions: the question log, one row for each turn the
@@ -3189,6 +3217,14 @@ func (s *SQLiteStore) Search(query string, opts SearchOptions) ([]SearchResult, 
 }
 
 func buildFTS5MatchQuery(query string) string {
+	return buildFTS5MatchQueryWithOperators(query, false)
+}
+
+func buildLiteralFTS5MatchQuery(query string) string {
+	return buildFTS5MatchQueryWithOperators(query, true)
+}
+
+func buildFTS5MatchQueryWithOperators(query string, literalOperators bool) string {
 	tokens := ftsQueryTokenPattern.FindAllString(query, -1)
 	if len(tokens) == 0 {
 		return ""
@@ -3198,12 +3234,17 @@ func buildFTS5MatchQuery(query string) string {
 	for _, token := range tokens {
 		clean := strings.TrimSpace(token)
 		if strings.HasPrefix(clean, "-") {
-			continue
+			if !literalOperators {
+				continue
+			}
+			clean = strings.TrimPrefix(clean, "-")
 		}
 		clean = strings.TrimPrefix(clean, "+")
-		upper := strings.ToUpper(clean)
-		if upper == "AND" || upper == "OR" || upper == "NOT" || upper == "NEAR" {
-			continue
+		if !literalOperators {
+			upper := strings.ToUpper(clean)
+			if upper == "AND" || upper == "OR" || upper == "NOT" || upper == "NEAR" {
+				continue
+			}
 		}
 		if clean == "" {
 			continue

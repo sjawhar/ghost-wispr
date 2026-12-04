@@ -14,18 +14,21 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 	voicetts "github.com/sjawhar/ghost-wispr/internal/voice/tts"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
-// voiceControl is the voice as the rest of the unit drives it; the
-// voice.Supervisor is one.
+// voiceControl is the voice as the rest of the unit drives it. The exchange
+// loop (voice.Loop) and the voice.Supervisor are each one, and the
+// engineSwitch over both is the one the unit runs.
 type voiceControl interface {
 	SessionStarted(sessionID string, seq uint64)
 	SessionEnded(sessionID string)
@@ -202,10 +205,14 @@ type voiceDeps struct {
 	// learn what of each text the device played.
 	speaker     voice.Speaker
 	tap         *voice.Tap
-	concierge   voice.Concierge
+	concierge   voice.SupervisedConcierge
 	link        *voiceLink
-	voices      func() (voice.Voice, error) // the voice for the next call
-	enabled     func() bool                 // voice.enabled, live
+	voices      func() (voice.SupervisedVoice, error) // the Supervisor's voice for the next call
+	live        func() (voice.Voice, error)           // the exchange loop's voice for the next wake
+	engine      func() string                         // voice.engine, read at each wake: the loop runs it (onLoop), else the Supervisor does
+	functions   voice.Tools                           // the functions the loop's voice can call (voiceFunctions); nil gives it none
+	recorder    voice.Recorder                        // the session's voice record; nil keeps none
+	enabled     func() bool                           // voice.enabled, live
 	wakePhrases []string
 	timing      func(event, sessionID string, at monoclock.Stamp, kv ...any)
 	session     func() string                // the recording session now, once its start is done ("" before)
@@ -257,9 +264,10 @@ func speakerOf(deps *voiceDeps) voice.Speaker {
 	return voice.SpeakerOf(deps.output)
 }
 
-// startVoice starts the Supervisor over the speaker output, and sets it on
-// deps.link. voice.enabled and the voice are read at each call, so it starts
-// whatever they say; it returns why it cannot start.
+// startVoice starts the exchange loop and the Supervisor over the speaker
+// output, and sets the engineSwitch over both on deps.link. voice.enabled and
+// voice.engine are read at each wake, so it starts whatever they say; it
+// returns why it cannot start.
 func startVoice(deps *voiceDeps) error {
 	if deps.output == nil {
 		return errors.New("the voice needs the speaker: set speaker_enabled")
@@ -267,90 +275,383 @@ func startVoice(deps *voiceDeps) error {
 	if deps.concierge == nil {
 		return errors.New("the voice has no Concierge")
 	}
-	sup := voice.NewSupervisor(&voice.SupervisorConfig{
-		Voice:          deps.voices,
-		Concierge:      deps.concierge,
-		Speaker:        speakerOf(deps),
-		WakePhrases:    deps.wakePhrases,
+	var sup *voice.Supervisor
+	loop := voice.NewLoop(&voice.LoopConfig{
+		Voice:          deps.live,
+		Enabled:        deps.enabled,
+		Tools:          deps.functions,
+		Recorder:       deps.recorder,
+		Tap:            deps.tap,
+		Output:         deps.output,
+		Detector:       transcript.New(deps.wakePhrases),
 		Session:        deps.session,
 		SessionMark:    deps.mark,
 		SessionOfStart: deps.ofStart,
-		Meeting:        deps.meeting,
-		Red:            deps.red,
-		Enabled:        deps.enabled,
-		Notify:         deps.notify,
-		ProjectKeys:    deps.projects,
-		TakeBack:       deps.takeBack,
-		Asks:           deps.asks,
-		WaitingLight:   deps.waiting,
-		Tap:            deps.tap,
-		Segment:        deps.segment,
-		HandDone:       deps.handDone,
-		Question:       deps.question,
+		Projects:       deps.projects,
+		Waiting:        deps.waiting,
 		Timing:         deps.timing,
-		Logf:           log.Printf,
+		Notify:         deps.notify,
+		OwnTranscript:  func(t *voice.Transcript) bool { return sup.OwnTranscript(t) },
 	})
-	deps.link.set(sup)
-	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each call)", deps.wakePhrases)
+	sup = voice.NewSupervisor(&voice.SupervisorConfig{
+		Voice:              deps.voices,
+		Concierge:          deps.concierge,
+		Speaker:            speakerOf(deps),
+		WakePhrases:        deps.wakePhrases,
+		Session:            deps.session,
+		SessionMark:        deps.mark,
+		SessionOfStart:     deps.ofStart,
+		Meeting:            deps.meeting,
+		Red:                deps.red,
+		Enabled:            deps.enabled,
+		Notify:             deps.notify,
+		ProjectKeys:        deps.projects,
+		TakeBack:           deps.takeBack,
+		Asks:               deps.asks,
+		WaitingLight:       deps.waiting,
+		Tap:                deps.tap,
+		Segment:            deps.segment,
+		HandDone:           deps.handDone,
+		Question:           deps.question,
+		Timing:             deps.timing,
+		Logf:               log.Printf,
+		RememberTranscript: loop.RememberTranscript,
+	})
+	deps.link.set(newEngineSwitch(loop, sup, deps.engine))
+	log.Printf("voice: ready (wake phrases %q; voice.enabled and voice.engine are read at each wake)", deps.wakePhrases)
 	return nil
 }
 
-// voiceSource holds the voice each call uses, built from the settings saved
-// last. It builds off the Supervisor's path: apply runs at start-up and after
-// each settings change, and Voice only reads what apply built.
+// onLoop reports whether the exchange loop runs voice.engine engine: it runs
+// GPT-Live, and the Supervisor runs every other engine.
+func onLoop(engine string) bool { return engine == config.VoiceEngineGPTLive }
+
+// engineSwitch is the voice control the unit runs: the exchange loop for the
+// engines it runs (onLoop), the Supervisor for the others. voice.engine is
+// read at each wake: the room's words go to the side whose exchange is open,
+// else to the side voice.engine names now, so a settings change moves the
+// next exchange and never one already open. Every consent event, session
+// event and shutdown reaches both, and other speech waits for both floors.
+type engineSwitch struct {
+	loop, supervisor voiceControl
+	engine           func() string // voice.engine, live
+
+	// mu is held while the room's words or other speech reach a side, so no
+	// wake opens an exchange between the check of a floor and the speech it
+	// lets begin (WithFloor).
+	mu   sync.Mutex
+	room voiceControl // the side the room's words went to last
+}
+
+func newEngineSwitch(loop, supervisor voiceControl, engine func() string) *engineSwitch {
+	return &engineSwitch{loop: loop, supervisor: supervisor, engine: engine}
+}
+
+// named is the side voice.engine names now.
+func (s *engineSwitch) named() voiceControl {
+	if onLoop(s.engine()) {
+		return s.loop
+	}
+	return s.supervisor
+}
+
+// roomLocked is the side the room's words go to: the one whose exchange is
+// open, else the one voice.engine names.
+func (s *engineSwitch) roomLocked() voiceControl {
+	if s.room == nil || floorFree(s.room) {
+		s.room = s.named()
+	}
+	return s.room
+}
+
+// ended is a context that has ended: WithFloor under it runs its start only
+// when no exchange holds the floor at that moment, and never waits.
+var ended = func() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}()
+
+// floorFree reports whether no exchange of v holds the floor now.
+func floorFree(v voiceControl) bool {
+	free := false
+	_ = v.WithFloor(ended, func() { free = true })
+	return free
+}
+
+func (s *engineSwitch) OnTranscript(t *voice.Transcript) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.roomLocked().OnTranscript(t)
+}
+
+func (s *engineSwitch) OnUtteranceEnd(closings int, gateOpen bool, lastWordEnd time.Time, at monoclock.Stamp) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.roomLocked().OnUtteranceEnd(closings, gateOpen, lastWordEnd, at)
+}
+
+// WithFloor begins other speech once neither side's exchange holds the
+// floor: start runs under both sides' locks, and under mu, so neither can
+// open an exchange before the speech begins; one that opens afterwards cuts
+// it.
+func (s *engineSwitch) WithFloor(ctx context.Context, start func()) error {
+	for {
+		began := false
+		s.mu.Lock()
+		_ = s.supervisor.WithFloor(ended, func() {
+			_ = s.loop.WithFloor(ended, func() {
+				start()
+				began = true
+			})
+		})
+		s.mu.Unlock()
+		if began {
+			return nil
+		}
+		for _, side := range []voiceControl{s.supervisor, s.loop} {
+			if err := side.WithFloor(ctx, func() {}); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// Started plays the start sound on the side voice.engine names.
+func (s *engineSwitch) Started() { s.named().Started() }
+
+// RedCheckFailed plays the error sound on the side voice.engine names.
+func (s *engineSwitch) RedCheckFailed() { s.named().RedCheckFailed() }
+
+func (s *engineSwitch) GateClosed(closings int) {
+	s.loop.GateClosed(closings)
+	s.supervisor.GateClosed(closings)
+}
+
+func (s *engineSwitch) Stop(reason string) {
+	s.loop.Stop(reason)
+	s.supervisor.Stop(reason)
+}
+
+func (s *engineSwitch) EnabledChanged() {
+	s.loop.EnabledChanged()
+	s.supervisor.EnabledChanged()
+}
+
+func (s *engineSwitch) SessionStarted(sessionID string, seq uint64) {
+	s.loop.SessionStarted(sessionID, seq)
+	s.supervisor.SessionStarted(sessionID, seq)
+}
+
+func (s *engineSwitch) SessionEnded(sessionID string) {
+	s.loop.SessionEnded(sessionID)
+	s.supervisor.SessionEnded(sessionID)
+}
+
+func (s *engineSwitch) SessionsDeleted(sessionIDs []string) {
+	s.loop.SessionsDeleted(sessionIDs)
+	s.supervisor.SessionsDeleted(sessionIDs)
+}
+
+func (s *engineSwitch) SegmentsDeleted(sessionID string) {
+	s.loop.SegmentsDeleted(sessionID)
+	s.supervisor.SegmentsDeleted(sessionID)
+}
+
+// Close closes both sides at once, each within its own wait.
+func (s *engineSwitch) Close() {
+	var wg sync.WaitGroup
+	wg.Go(s.loop.Close)
+	wg.Go(s.supervisor.Close)
+	wg.Wait()
+}
+
+// RaiseHand raises a joined agent's hand on the Supervisor, which alone
+// holds hands, while voice.engine names it: on the loop's engine no "go
+// ahead" reaches the Supervisor, so the hand is refused as with the voice off.
+func (s *engineSwitch) RaiseHand(h *voice.Hand) error {
+	raiser, ok := s.supervisor.(handRaiser)
+	if !ok || onLoop(s.engine()) {
+		return voice.ErrHandVoiceOff
+	}
+	return raiser.RaiseHand(h)
+}
+
+// LowerHands lowers the hands of a joined agent's membership on the
+// Supervisor as it ends.
+func (s *engineSwitch) LowerHands(membership string) {
+	if raiser, ok := s.supervisor.(handRaiser); ok {
+		raiser.LowerHands(membership)
+	}
+}
+
+// unitDispatch is the Dispatch client of concierge.dispatch_url with the
+// unit's own token (GHOST_WISPR_DISPATCH_TOKEN): nil without either, or when
+// the URL does not parse, which it logs.
+func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
+	if cfg.DispatchToken == "" || cfg.Concierge.DispatchURL == "" {
+		return nil
+	}
+	client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, newDispatchHTTP(logger))
+	if err != nil {
+		logger.Warn("the unit's Dispatch client", "error", err)
+		return nil
+	}
+	return client
+}
+
+// voiceFunctions is the function set the exchange loop gives its voice: the
+// Dispatch reads over records, the meeting record's reads over store, and
+// wispr_state over state. Without a Dispatch client (a nil records, which in
+// tools.Config's interface would declare the reads) it declares no Dispatch
+// function. summarize is the unit's summarizer (summarizeWith), which the
+// set holds for a meeting's notes.
+func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader) *tools.Set {
+	c := &tools.Config{Store: store, State: state, Summarize: summarize}
+	if records != nil {
+		c.Records = records
+	}
+	return tools.New(c)
+}
+
+// summarizeWith is the function set's notes writer over the summarizer of
+// the settings saved last; it fails while summaries are off.
+func summarizeWith(s *summarizers) func(ctx context.Context, sessionID, transcript string) (string, error) {
+	return func(ctx context.Context, sessionID, transcript string) (string, error) {
+		current := s.get()
+		if current == nil {
+			return "", errSummariesOff
+		}
+		_, notes, _, _, err := current.Summarize(ctx, sessionID, transcript)
+		return notes, err
+	}
+}
+
+// unitState reads capture and voice settings, and the physical recording
+// light independently of the gate: a closed gate can still have a red light
+// while the microphone closes, and no-audio can turn it off with the gate open.
+type unitState struct {
+	capture  func() string
+	engine   func() string
+	hardware *hardwareControl
+}
+
+func (s unitState) State() tools.WisprState {
+	light := "unavailable"
+	if s.hardware != nil && s.hardware.light != nil {
+		r, g, b, err := s.hardware.light.ReadRGB()
+		switch {
+		case err != nil:
+			light = "unknown"
+		case r == 255 && g == 0 && b == 0:
+			light = "red"
+		case r == 0 && g == 0 && b == 0:
+			light = "off"
+		default:
+			light = "other"
+		}
+	}
+	return tools.WisprState{Capture: s.capture(), Light: light, Engine: s.engine()}
+}
+
+// voiceSource holds the voice each wake uses, built from the settings saved
+// last: the exchange loop's for the engines it runs (Live), the Supervisor's
+// for the others (Voice). It builds off the voice's path: apply runs at
+// start-up and after each settings change, and Live, Voice and Engine only
+// read what apply built.
 type voiceSource struct {
-	mu    sync.Mutex
-	key   string
-	built voice.Voice
-	err   error
+	mu      sync.Mutex
+	key     string
+	engine  string                // voice.engine of the settings applied last
+	built   voice.SupervisedVoice // the Supervisor's voice; nil on the loop's engines
+	live    voice.Voice           // the loop's voice; nil on the Supervisor's engines
+	err     error                 // why the voice voice.engine names cannot be built
+	supErr  error                 // why the Supervisor has no voice
+	liveErr error                 // why the loop has no voice
 }
 
 // apply builds the voice cfg names, unless the voice settings did not change.
-func (v *voiceSource) apply(ctx context.Context, cfg *config.Config) {
+func (v *voiceSource) apply(_ context.Context, cfg *config.Config) {
+	engine := cfg.Voice.Engine
 	var key string
-	var build func() (voice.Voice, error)
-	switch cfg.Voice.Engine {
+	var build func() (voice.SupervisedVoice, voice.Voice, error)
+	switch engine {
 	case config.VoiceEngineTTS:
-		key = strings.Join([]string{cfg.Voice.Engine, cfg.TTS.Model, cfg.TTS.Voice, providersKey(cfg)}, "\x00")
-		build = func() (voice.Voice, error) { return newVoiceA(cfg) }
+		key = strings.Join([]string{engine, cfg.TTS.Model, cfg.TTS.Voice, providersKey(cfg)}, "\x00")
+		build = func() (voice.SupervisedVoice, voice.Voice, error) {
+			built, err := newVoiceA(cfg)
+			return built, nil, err
+		}
 	case config.VoiceEngineGPTLive:
-		key = strings.Join([]string{cfg.Voice.Engine, cfg.Voice.GPTLive.Model, providersKey(cfg)}, "\x00")
-		build = func() (voice.Voice, error) { return newVoiceB(cfg) }
+		key = strings.Join([]string{engine, cfg.Voice.GPTLive.Model, cfg.Voice.BackendModel, providersKey(cfg)}, "\x00")
+		build = func() (voice.SupervisedVoice, voice.Voice, error) {
+			live, err := newVoiceB(cfg)
+			return nil, live, err
+		}
 	case config.VoiceEngineDGAgent:
-		key = strings.Join(append([]string{cfg.Voice.Engine, cfg.Voice.DGAgent.Provider, cfg.Voice.DGAgent.ThinkModel, providersKey(cfg)}, cfg.Voice.WakePhrases...), "\x00")
-		build = func() (voice.Voice, error) { return newVoiceC(cfg) }
+		key = strings.Join(append([]string{engine, cfg.Voice.DGAgent.Provider, cfg.Voice.DGAgent.ThinkModel, providersKey(cfg)}, cfg.Voice.WakePhrases...), "\x00")
+		build = func() (voice.SupervisedVoice, voice.Voice, error) {
+			built, err := newVoiceC(cfg)
+			return built, nil, err
+		}
 	default:
-		v.set("", nil, fmt.Errorf("voice.engine %q is not in this build; use %q, %q or %q", cfg.Voice.Engine, config.VoiceEngineTTS, config.VoiceEngineGPTLive, config.VoiceEngineDGAgent))
+		v.set("", engine, nil, nil, fmt.Errorf("voice.engine %q is not in this build; use %q, %q or %q", engine, config.VoiceEngineTTS, config.VoiceEngineGPTLive, config.VoiceEngineDGAgent))
 		return
 	}
 	v.mu.Lock()
-	same := v.key == key && (v.built != nil || v.err != nil)
+	same := v.key == key
 	v.mu.Unlock()
 	if same {
 		return
 	}
-	built, err := build()
-	v.set(key, built, err)
+	built, live, err := build()
+	v.set(key, engine, built, live, err)
 }
 
-func (v *voiceSource) set(key string, built voice.Voice, err error) {
+func (v *voiceSource) set(key, engine string, built voice.SupervisedVoice, live voice.Voice, err error) {
+	supErr, liveErr := err, err
+	if err == nil && onLoop(engine) {
+		supErr = fmt.Errorf("voice.engine %s runs on the exchange loop, not the Supervisor", engine)
+	} else if err == nil {
+		liveErr = fmt.Errorf("voice.engine %s runs on the Supervisor, not the exchange loop", engine)
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.key, v.built, v.err = key, built, err
+	v.key, v.engine, v.built, v.live, v.err, v.supErr, v.liveErr = key, engine, built, live, err, supErr, liveErr
 }
 
-// Voice returns the voice for the next call, or why there is none.
-func (v *voiceSource) Voice() (voice.Voice, error) {
+// Voice returns the Supervisor's voice for the next call, or why there is
+// none.
+func (v *voiceSource) Voice() (voice.SupervisedVoice, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.built, v.err
+	return v.built, v.supErr
+}
+
+// Live returns the exchange loop's voice for the next wake, or why there is
+// none.
+func (v *voiceSource) Live() (voice.Voice, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.live, v.liveErr
+}
+
+// Engine is voice.engine of the settings applied last, which picks the side
+// that takes the next wake (engineSwitch).
+func (v *voiceSource) Engine() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.engine
 }
 
 // warnBuild puts why the voice the settings name cannot be built on the
 // status page while the voice is on, so the operator need not wait for a
 // call's error sound to learn it; it clears the warning otherwise.
 func (v *voiceSource) warnBuild(enabled bool, warnings *warningsRegistry) {
-	if _, err := v.Voice(); enabled && err != nil {
+	v.mu.Lock()
+	err := v.err
+	v.mu.Unlock()
+	if enabled && err != nil {
 		warnings.Set("voice_engine", "The meeting voice cannot take a call: "+err.Error())
 		return
 	}
@@ -374,8 +675,12 @@ func voiceTiming(logger *slog.Logger) func(event, sessionID string, at monoclock
 
 // newVoiceB builds voice B: GPT-Live on the OpenAI provider
 // voice.gptlive.model names, signed in as that provider signs in (by OpenAI
-// workload identity on the office Pi).
+// workload identity on the office Pi), which hands each turn to
+// voice.backend_model through Responses delegation.
 func newVoiceB(cfg *config.Config) (voice.Voice, error) {
+	if strings.TrimSpace(cfg.Voice.BackendModel) == "" {
+		return nil, errors.New("voice B: set voice.backend_model to the model GPT-Live hands its turns to")
+	}
 	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
 	if err != nil {
 		return nil, fmt.Errorf("voice B: %w", err)
@@ -383,7 +688,11 @@ func newVoiceB(cfg *config.Config) (voice.Voice, error) {
 	if err := p.Ready(); err != nil {
 		return nil, fmt.Errorf("voice B: %w", err)
 	}
-	return gptlive.New(gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, Token: p.Credential})
+	live, err := gptlive.New(gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, BackendModel: strings.TrimSpace(cfg.Voice.BackendModel), Token: p.Credential})
+	if err != nil {
+		return nil, fmt.Errorf("voice B: %w", err)
+	}
+	return live, nil
 }
 
 // socketURL is the WebSocket URL of path on a provider that names a url
@@ -397,7 +706,7 @@ func socketURL(p *providers.Provider, path string) string {
 }
 
 // newVoiceA builds voice A on the text-to-speech model tts.model names.
-func newVoiceA(cfg *config.Config) (voice.Voice, error) {
+func newVoiceA(cfg *config.Config) (voice.SupervisedVoice, error) {
 	engine, err := voiceAEngine(cfg, nil)
 	if err != nil {
 		return nil, err
@@ -434,7 +743,7 @@ func voiceAEngine(cfg *config.Config, opts *voiceAOptions) (voicetts.Engine, err
 }
 
 // newVoiceC builds voice C on Deepgram's Voice Agent.
-func newVoiceC(cfg *config.Config) (voice.Voice, error) {
+func newVoiceC(cfg *config.Config) (voice.SupervisedVoice, error) {
 	c, err := voiceCConfig(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("voice C: %w", err)

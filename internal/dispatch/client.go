@@ -95,6 +95,7 @@ type SearchHit struct {
 	Status   string `json:"status,omitempty"`
 	Document string `json:"document,omitempty"`
 	Snippet  string `json:"snippet,omitempty"`
+	Href     string `json:"href,omitempty"`
 	// Score is Dispatch's rank of the result, higher for a better match.
 	Score float64 `json:"score,omitempty"`
 }
@@ -151,6 +152,7 @@ func (c *Client) search(ctx context.Context, query string, limit int, keywordsOn
 				Slug string `json:"slug"`
 			} `json:"artifact"`
 			Snippet string  `json:"snippet"`
+			Href    string  `json:"href"`
 			Rank    float64 `json:"rank"`
 		} `json:"results"`
 	}
@@ -159,7 +161,7 @@ func (c *Client) search(ctx context.Context, query string, limit int, keywordsOn
 	}
 	hits := make([]SearchHit, 0, len(answer.Results))
 	for _, result := range answer.Results {
-		hit := SearchHit{Kind: result.Kind, Snippet: markTags.Replace(result.Snippet), Score: result.Rank}
+		hit := SearchHit{Kind: result.Kind, Snippet: markTags.Replace(result.Snippet), Href: result.Href, Score: result.Rank}
 		if result.Issue != nil {
 			hit.IssueKey, hit.Title, hit.Status = result.Issue.Key, result.Issue.Title, result.Issue.Status
 		}

@@ -33,6 +33,8 @@ readonly asound_root=${GHOST_WISPR_ASOUND_ROOT:-/proc/asound}
 readonly loopback_mic=GHOST_WISPR_MIC_DEVICE=Loopback
 readonly loopback_speaker='GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1'
 readonly voice_on=GHOST_WISPR_VOICE_ENABLED=true
+# The exchange step's voice: GPT-Live on the exchange loop.
+readonly voice_gptlive=GHOST_WISPR_VOICE_ENGINE=gptlive
 readonly injection_device=plughw:CARD=Loopback,DEV=1
 readonly speaker_capture=plughw:CARD=Loopback,DEV=1,SUBDEV=1
 # Every recording: 24 kHz mono PCM16, 2 bytes a sample, after the 44-byte header arecord writes.
@@ -84,6 +86,9 @@ readonly fact_median_ms=2500 fact_p90_ms=4000
 readonly talkover_median_ms=1500
 # No audio of a cancelled input may be heard this long after its cancel (c-playback-pi).
 readonly cancel_heard_ms=20
+# The start sound plays at the first audio that reaches the recording after a resume: the rig hears
+# it start within this long of the step reading capture resumed (/api/status, read every 200 ms).
+readonly start_sound_max_ms=500
 readonly first_frame_median_ms=700
 readonly clip_ratio_min=3
 
@@ -92,7 +97,6 @@ question=
 go_ahead=
 second_question=
 never_mind=
-stop_clip=
 question_dir=
 talkover_dir=
 backchannel_dir=
@@ -135,9 +139,10 @@ no session active, and the ALSA loopback loaded (sudo modprobe snd-aloop; docs/p
 "Inject speech for acceptance").
 
 Steps:
-  exchange (default)  one question: voice_wake, voice_exchange_started and voice_spoken on /ws, a
-                      chime and speech from the speaker (on the loopback). Needs --question;
-                      --go-ahead WAV also waits for voice_answer_ready and a second voice_spoken.
+  exchange (default)  one question to GPT-Live (voice.engine gptlive, on the exchange loop):
+                      voice_wake, voice_exchange_started and voice_spoken on /ws, a chime and speech
+                      from the speaker (on the loopback). Needs --question. --go-ahead is
+                      unsupported until slice 3 held results; it reports UNKNOWN without changes.
   wake-sound          --calls N calls; wake_heard to the wake sound at the Jabra. Needs --question,
                       --rig-mic.
   reach               the Pi reaches Dispatch, the Envoy hub and its NATS port, and its own Envoy
@@ -157,10 +162,11 @@ Steps:
                       --second-question cancelled by --never-mind.
   barge-in            --talkovers N clips from --talkover-dir and --backchannels N from
                       --backchannel-dir while the voice answers --question. Needs --rig-mic.
-  playback-cancel     --stops N stops by --stop-clip during the answer to --question: when the
+  playback-cancel     --stops N stops by POST /api/pause during the answer to --question, which
+                      cancels the speaker's output; capture resumes after each. It reads when the
                       speech ends at the Jabra after each, and underruns over --playback-seconds of
-                      playback. It first plays the wake sound alone (ghost-wispr play-sound), to
-                      learn how long the rig hears a chime. Needs --rig-mic.
+                      playback. It first plays the wake sound and the start sound alone (ghost-wispr
+                      play-sound), to learn how long the rig hears each. Needs --rig-mic.
   tts-first-audio     --sentences N sentences to each --model through ghost-wispr tts-first-audio,
                       each streamed, and with --clip the unit's tts.model as a whole clip.
                       Changes nothing.
@@ -177,7 +183,7 @@ Steps:
                       not in this build; each prints UNKNOWN.
 
 Options:
-  --question WAV --go-ahead WAV --second-question WAV --never-mind WAV --stop-clip WAV --mention WAV
+  --question WAV --go-ahead WAV --second-question WAV --never-mind WAV --mention WAV
                       spoken clips, made with any speech synthesizer; each goes into the
                       microphone's side of the loopback
   --question-dir DIR --talkover-dir DIR --backchannel-dir DIR
@@ -248,7 +254,7 @@ whole_number() { [[ $1 =~ ^[0-9]+$ ]]; }
 
 while (($#)); do
   case $1 in
-    --step | --question | --go-ahead | --second-question | --never-mind | --stop-clip | --question-dir | \
+    --step | --question | --go-ahead | --second-question | --never-mind | --question-dir | \
       --talkover-dir | --backchannel-dir | --sentences-file | --calls | --questions | --talkovers | \
       --backchannels | --stops | --sentences | --engine | --model | --rig-mic | --issue-live | --issue-stopped | \
       --issue-person | --issue-none | --event-timeout | --answer-timeout | --chime-ms | --speech-ms | \
@@ -261,7 +267,6 @@ while (($#)); do
         --go-ahead) go_ahead=$2 ;;
         --second-question) second_question=$2 ;;
         --never-mind) never_mind=$2 ;;
-        --stop-clip) stop_clip=$2 ;;
         --question-dir) question_dir=$2 ;;
         --talkover-dir) talkover_dir=$2 ;;
         --backchannel-dir) backchannel_dir=$2 ;;
@@ -325,6 +330,9 @@ case $step in
   reach | holder-cases | tts-first-audio) changes_unit=false ;;
   *) usage_error "unknown step: $step" ;;
 esac
+if [[ $step == exchange && -n $go_ahead ]]; then
+  unknown 'exchange: --go-ahead needs slice 3 held results; not supported on GPT-Live in this build'
+fi
 
 # need FLAG VALUE WHAT: collect what a step needs and was not given.
 missing=()
@@ -387,7 +395,6 @@ case $step in
     ;;
   playback-cancel)
     need --question "$question" 'a question whose answer lasts more than 3 s'
-    need --stop-clip "$stop_clip" '"Wispr, stop"'
     need --rig-mic "$rig_mic" "$rig_need"
     ;;
   tts-first-audio)
@@ -1101,19 +1108,18 @@ audible_of() {
      | min_by(.audible_us) // empty | "\(.audible_us) \(.lead_us) \(.err_us) \(.disruptions)"' <<<"$audible_lines"
 }
 
-# audible_of_speech FIRST_MS: the voice's "audible" line for the speech whose first_audio is at
-# FIRST_MS, as audible_of gives it: the first_audio line at FIRST_MS names its speech, and exactly one
-# voice audible line must name the same. It prints "none" when the first_audio line names no speech
-# or no audible line names it, and "ambiguous" when more than one first_audio line is at FIRST_MS
-# with different speeches, or more than one audible line names the speech: another speech's line,
-# such as a cancelled word's, never times the answer (Sol's review of #156 at 053df77c).
+# audible_of_speech FIRST_MS: the voice's "audible" measurement for the speech whose first_audio is
+# FIRST_MS. Repeated identical measurements count once; different times, leads, errors or disruption
+# counts for one speech are ambiguous. "none" means no speech or matching audible line. A different
+# speech's line, such as a cancelled word's, never times the answer.
 audible_of_speech() {
   jq -r -n --argjson first "$1" \
     '[inputs] as $all
      | [$all[] | select(.event == "first_audio" and .at == $first) | .speech] | unique as $speeches
      | if ($speeches | length) > 1 then "ambiguous"
        elif ($speeches | length) == 0 or $speeches[0] < 0 then "none"
-       else [$all[] | select(.event == "audible" and .input == "voice" and .speech == $speeches[0])] as $lines
+       else [$all[] | select(.event == "audible" and .input == "voice" and .speech == $speeches[0])]
+         | unique_by(.audible_us, .lead_us, .err_us, .disruptions) as $lines
          | if ($lines | length) == 0 then "none" elif ($lines | length) > 1 then "ambiguous"
            else $lines[0] | "\(.audible_us) \(.lead_us) \(.err_us) \(.disruptions)" end
        end' <<<"$audible_lines"
@@ -1384,7 +1390,7 @@ voice_off_reason=
 # .env in place of the .env's own KEY, then subscribe to /ws and resume capture, from the loopback.
 # It returns 3, with voice_off_reason set, when the service started with its meeting voice off.
 start_unit_run() {
-  local setting keys=() pattern status_json environment resume_sent deadline
+  local setting keys=() pattern status_json environment deadline
   for setting in "$@"; do
     keys+=("${setting%%=*}")
   done
@@ -1431,19 +1437,32 @@ start_unit_run() {
   fi
   pass "/ws: subscribed; its connection event came in $(($(now_ms) - deadline + event_timeout * 1000)) ms"
 
+  resume_capture ''
+  pass "capture: resumed on the loopback in $capturing_ms ms"
+  pass "deepgram: connected $connected_ms ms after the resume"
+}
+
+# resume_capture PREFIX: POST /api/resume, then wait, within the event timeout, for capture and for
+# Deepgram to connect. resume_sent is when the driver sent it, and capturing_ms and connected_ms how
+# long after it each came. PREFIX starts each FAIL.
+resume_sent=
+capturing_ms=
+connected_ms=
+resume_capture() {
+  local status_json deadline
   resume_sent=$(now_ms)
-  api_post /api/resume >/dev/null || fail 'capture: POST /api/resume failed'
+  api_post /api/resume >/dev/null || fail "${1}capture: POST /api/resume failed"
   deadline=$((resume_sent + event_timeout * 1000))
   until status_json=$(api_status 2>/dev/null) && jq -e '.capture_state == "capturing"' >/dev/null <<<"$status_json"; do
-    (($(now_ms) < deadline)) || fail "capture: not capturing within $event_timeout s of the resume: $(jq -c . <<<"${status_json:-null}" 2>/dev/null)"
+    (($(now_ms) < deadline)) || fail "${1}capture: not capturing within $event_timeout s of the resume: $(jq -c . <<<"${status_json:-null}" 2>/dev/null)"
     sleep 0.2
   done
-  pass "capture: resumed on the loopback in $(($(now_ms) - resume_sent)) ms"
+  capturing_ms=$(($(now_ms) - resume_sent))
   until deepgram_connected; do
-    (($(now_ms) < deadline)) || fail "deepgram: not connected within $event_timeout s of the resume$(ws_ended)"
+    (($(now_ms) < deadline)) || fail "${1}deepgram: not connected within $event_timeout s of the resume$(ws_ended)"
     sleep 0.1
   done
-  pass "deepgram: connected $(($(now_ms) - resume_sent)) ms after the resume"
+  connected_ms=$(($(now_ms) - resume_sent))
 }
 
 # start_voice_run SETTING...: start_unit_run for a step whose voice must be on: a voice this build
@@ -1842,7 +1861,8 @@ silence_from() {
 # heard_early_ms only those that certainly do, at its end's early bound, so the true time is no
 # shorter. It fails when the recording does not show that the rig heard sound up to STOP (within a
 # pause of silence_ms): a sound that certainly began by STOP and certainly lasted to STOP less
-# silence_ms. Without one the cancel is untimed.
+# silence_ms. Without one the cancel is untimed. It leaves out the start sounds of the resumes after
+# the stops (start_sounds), which are no audio of the cancelled answer.
 heard_ms=
 heard_early_ms=
 cancel_heard() {
@@ -1850,6 +1870,7 @@ cancel_heard() {
   heard_ms=0
   heard_early_ms=0
   for ((i = 0; i < $3; i++)); do
+    [[ ${start_sounds-} == *" $i "* ]] && continue
     ((sound_on_early[i] < $2)) || continue
     ((sound_off[i] > $1 + heard_ms)) && heard_ms=$((sound_off[i] - $1))
     ((sound_on[i] < $2)) || continue
@@ -1926,10 +1947,14 @@ undecided() {
 
 # ---- steps ----
 
+# step_exchange: one question on GPT-Live (voice.engine gptlive), the exchange loop's voice. Its
+# events: voice_wake at the wake, voice_exchange_started once GPT-Live's session opened or its kept
+# session unmuted (which can come before the question ends), voice_spoken once its first speech in
+# the exchange ended.
 step_exchange() {
-  local wake exchange spoken ready spoken_again wake_ms exchange_ms spoken_ms session question_started question_ended question_end_early
+  local wake exchange spoken wake_ms exchange_ms spoken_ms session question_started question_ended question_end_early
   local rc chime_low chime_high chime_len from_low from_high speech_low speech_high
-  start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on"
+  start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$voice_gptlive"
   start_recording "$speaker_capture" "$work_dir/speaker.wav"
   play_clip question "$question"
   question_started=$clip_started
@@ -1943,14 +1968,15 @@ step_exchange() {
   wake_ms=$event_at
   pass "voice_wake $((wake_ms - question_started)) ms after the question began; session_id $(jq '.session_id' <<<"$wake")"
 
-  wait_for_event voice_exchange_started 1 $((question_ended + event_timeout * 1000)) \
-    || fail "voice_exchange_started: none within $event_timeout s of the end of the question$(ws_ended)"
+  wait_for_event voice_exchange_started 1 $((wake_ms + event_timeout * 1000)) \
+    || fail "voice_exchange_started: none within $event_timeout s of voice_wake$(ws_ended)"
   exchange=$event_json
   check_voice_event voice_exchange_started "$exchange"
   exchange_ms=$event_at
   session=$(jq -r '.session_id' <<<"$exchange")
   [[ -n $session ]] || fail 'voice_exchange_started: its session_id is empty'
-  pass "voice_exchange_started $((exchange_ms - question_ended)) ms after the question ended; session_id \"$session\""
+  ((exchange_ms >= wake_ms)) || fail "voice_exchange_started: $((wake_ms - exchange_ms)) ms before voice_wake"
+  pass "voice_exchange_started $((exchange_ms - wake_ms)) ms after voice_wake, as GPT-Live's session opened or unmuted; session_id \"$session\""
 
   wait_for_event voice_spoken 1 $((exchange_ms + event_timeout * 1000)) \
     || fail "voice_spoken: none within $event_timeout s of voice_exchange_started$(ws_ended)"
@@ -1958,20 +1984,6 @@ step_exchange() {
   check_voice_event voice_spoken "$spoken" "$session"
   spoken_ms=$event_at
   pass "voice_spoken $((spoken_ms - exchange_ms)) ms after voice_exchange_started; same session_id"
-
-  if [[ -n $go_ahead ]]; then
-    wait_for_event voice_answer_ready 1 $((spoken_ms + answer_timeout * 1000)) \
-      || fail "voice_answer_ready: none within $answer_timeout s of voice_spoken$(ws_ended)"
-    ready=$event_json
-    check_voice_event voice_answer_ready "$ready" "$session"
-    pass "voice_answer_ready $((event_at - spoken_ms)) ms after voice_spoken; same session_id"
-    play_clip go-ahead "$go_ahead"
-    wait_for_event voice_spoken 2 $((clip_ended + event_timeout * 1000)) \
-      || fail "voice_spoken after go-ahead: none within $event_timeout s of the end of the go-ahead$(ws_ended)"
-    spoken_again=$event_json
-    check_voice_event 'voice_spoken after go-ahead' "$spoken_again" "$session"
-    pass "voice_spoken after go-ahead $((event_at - clip_ended)) ms after the go-ahead ended; same session_id"
-  fi
 
   # A short tail, then the recording ends and is read: a chime soon after voice_wake, and speech
   # after voice_exchange_started soon after the end of the question. Each is the first sound from its
@@ -2945,8 +2957,9 @@ answer_earliest() {
 }
 # leak_beside_chime I Q: set beside_fail, once, when two sounds each certainly end more than
 # cancel_heard_ms after stop I and certainly start before the first_audio of question Q's answer.
-# Between a stop and the next answer the rig may hear only the next question's chime, and the answer
-# is heard at its first_audio or later, so one of two such sounds is audio of the cancelled answer,
+# It leaves out the resume's start sound, including a sound that may start in its window when the
+# recording cannot tell it apart. Of the remaining sounds, only the next question's chime may precede
+# its answer's first_audio, so one of two such sounds is audio of the cancelled answer,
 # whichever is the chime. That holds where the recording's times cannot tell which sound is the
 # chime: after an overrun its early bounds come from its start alone, early by the audio the overrun
 # dropped, and a word just before the chime may then start where the chime belongs (Sol's run of #149
@@ -2956,6 +2969,9 @@ leak_beside_chime() {
   local s count=0 stop=${stop_ats[$1]} first=${question_firsts[$2]}
   [[ -n $first && -z $beside_fail ]] || return 0
   for s in "${!sound_on[@]}"; do
+    [[ ${start_sounds-} == *" $s "* ]] && continue
+    # With the resume's start sound not told apart, a sound that may start where it belongs may be it.
+    [[ ${start_unknown-} == *" $1 "* ]] && ((sound_on[s] >= resume_ats[$1] - lead_ms && sound_on_early[s] < resume_reads[$1] + start_sound_max_ms)) && continue
     ((sound_off_early[s] > stop + cancel_heard_ms && sound_on[s] < first)) && count=$((count + 1))
   done
   ((count < 2)) \
@@ -2980,22 +2996,75 @@ cancel_unknown() {
   cancel_fail_proven
   unknown "$1"
 }
+# play_alone NAME: ghost-wispr play-sound NAME, Wispr's NAME sound played once alone on the speaker;
+# alone_from and alone_to are when the step started it and when it returned.
+alone_from=
+alone_to=
+play_alone() {
+  local rc
+  alone_from=$(now_ms)
+  unit_command play-sound "$1" >"$work_dir/play-sound.out" 2>"$work_dir/play-sound.err"
+  rc=$?
+  alone_to=$(now_ms)
+  subcommand_missing "$rc" "$work_dir/play-sound.err" \
+    && unknown "playback-cancel: this build has no ghost-wispr play-sound, which plays the $1 sound alone to calibrate the rig"
+  ((rc == 0)) \
+    || unknown "playback-cancel: ghost-wispr play-sound $1 exited $rc, so the rig is not calibrated: $(head -c 300 "$work_dir/play-sound.err" | tr '\n' ' ')"
+}
+# calibration NAME FROM TO UNTIL NEXT LATER: how long the rig hears the NAME sound that play_alone
+# played from FROM to TO: the first sound that starts then, which must end, with no other sound
+# starting, before UNTIL, a quiet boundary before NEXT plays. It sets calib_sound and calib_sound_len (in us),
+# or calib_why when the recording cannot tell which sound it is or how long the rig hears it alone,
+# and notes how long LATER, the same sound after a stop, may be heard. A calibration decides only
+# whether a later sound is that sound alone, so the step reads calib_why as UNKNOWN only after any
+# FAIL.
+calib_sound=
+calib_sound_len=
+calib_why=
+calibration() {
+  local ms
+  calib_sound=
+  calib_sound_len=
+  calib_why=
+  onset_between $(($2 - lead_ms)) $(($2 - lead_ms)) "$3"
+  case $? in
+    1) calib_why="playback-cancel: no sound at the rig microphone while ghost-wispr play-sound played the $1 sound alone" ;;
+    2) calib_why="playback-cancel: a sound at the rig microphone starts between $((sound_on_early[maybe_sound] - $2)) and $((sound_on[maybe_sound] - $2)) ms from when ghost-wispr play-sound played the $1 sound alone, so whether it is the $1 sound is not known" ;;
+    0)
+      if ((maybe_sound != found_sound)); then
+        calib_why="playback-cancel: a sound at the rig microphone may start before the one that starts while ghost-wispr play-sound played the $1 sound alone, so which one is the $1 sound is not known"
+      else
+        calib_sound=$found_sound
+      fi
+      ;;
+  esac
+  [[ -n $calib_sound ]] || return 0
+  calib_sound_len=${sound_len[calib_sound]}
+  ms=$(((calib_sound_len + 500) / 1000))
+  ((sound_off[calib_sound] <= $4)) \
+    || calib_why="playback-cancel: the sound at the rig microphone while ghost-wispr play-sound played the $1 sound alone is heard for $ms ms, into $5, so how long the rig hears the $1 sound alone is not known"
+  ((calib_sound + 1 >= ${#sound_on[@]} || sound_on_early[calib_sound + 1] >= $4)) \
+    || calib_why=${calib_why:-"playback-cancel: another sound at the rig microphone may start $((sound_on_early[calib_sound + 1] - sound_off[calib_sound])) ms after the $1 sound that ghost-wispr play-sound played alone, before $5, so how long the rig hears the $1 sound alone is not known"}
+  [[ -n $calib_why ]] \
+    || note "playback-cancel: calibration: the $1 sound played alone (ghost-wispr play-sound) is heard at the rig microphone for $ms ms above $rig_threshold_db dB; $6 after a stop may be heard for up to $((ms + chime_tolerance_ms)) ms (the calibration and $chime_tolerance_ms ms)"
+}
 step_playback_cancel() {
-  local i q wake first spoken_count speech_at wait_ms stop_ats=() question_starts=() question_wakes=()
+  local i q wake first spoken_count speech_at wait_ms pause_sent stop_ats=() resume_ats=() resume_reads=() question_starts=() question_wakes=()
   local question_firsts=() heard=() heard_early=() deadline max xruns streams ways next chime boundary_unknown
-  local underruns played worst rc calib_from calib_to calib calib_len calib_ms calib_unknown alone_until audible_noted=
+  local underruns played worst rc calib_from calib_to calib_until calib calib_len calib_ms calib_unknown audible_noted=
+  local start_calib_from start_calib_to start_calib start_calib_len start_calib_unknown start_sounds=' ' start_unknown=' '
   local beside_fail=
   speaker_status
   start_rig_run
-  # The calibration: the wake sound alone, while the rig records, then quiet until the first question.
-  calib_from=$(now_ms)
-  unit_command play-sound wake >"$work_dir/play-sound.out" 2>"$work_dir/play-sound.err"
-  rc=$?
-  calib_to=$(now_ms)
-  subcommand_missing "$rc" "$work_dir/play-sound.err" \
-    && unknown 'playback-cancel: this build has no ghost-wispr play-sound, which plays the wake sound alone to calibrate the rig'
-  ((rc == 0)) \
-    || unknown "playback-cancel: ghost-wispr play-sound wake exited $rc, so the rig is not calibrated: $(head -c 300 "$work_dir/play-sound.err" | tr '\n' ' ')"
+  # Leave quiet between calibration windows as well as before the first question.
+  # The wake window ends halfway through that quiet, before the start sound's
+  # conservative capture onset can reach back across its command boundary.
+  play_alone wake
+  calib_from=$alone_from calib_to=$alone_to
+  sleep "$idle_seconds"
+  calib_until=$((calib_to + idle_seconds * 500))
+  play_alone start
+  start_calib_from=$alone_from start_calib_to=$alone_to
   sleep "$idle_seconds"
   start_poller
   for ((i = 1; i <= stops; i++)); do
@@ -3019,11 +3088,23 @@ step_playback_cancel() {
     fi
     wait_ms=$((200 + RANDOM % 2300))
     sleep "$(awk -v ms=$((speech_at + wait_ms - $(now_ms))) 'BEGIN { printf "%.3f", (ms > 0 ? ms : 0) / 1000 }')"
-    play_clip "playback-cancel stop $i" "$stop_clip"
-    wait_for_timing stop "$clip_started" $((clip_ended + event_timeout * 1000)) \
-      || timing_fail "playback-cancel stop $i: no stop line in the timing log within $event_timeout s of \"stop\""
+    # The stop is a pause (POST /api/pause): its gate closing cancels the speaker's output (R3), so
+    # the step times the output's cancel, not the voice's own stop. Capture resumes once the stop's
+    # quiet has been recorded, and the resume plays the start sound, which the step tells apart by
+    # its calibration.
+    pause_sent=$(now_ms)
+    api_post /api/pause >/dev/null || fail "playback-cancel stop $i: POST /api/pause failed"
+    wait_for_timing stop "$pause_sent" $((pause_sent + event_timeout * 1000)) \
+      || timing_fail "playback-cancel stop $i: no stop line in the timing log within $event_timeout s of POST /api/pause"
     stop_ats+=("$timing_at")
     sleep 1.5
+    resume_capture "playback-cancel stop $i: "
+    resume_ats+=("$resume_sent")
+    resume_reads+=($((resume_sent + capturing_ms)))
+    note "playback-cancel stop $i: POST /api/pause stopped the answer; capture resumed $((resume_sent - timing_at)) ms after the stop, and Deepgram connected $connected_ms ms after the resume"
+    # Keep the next question's chime out of the resume's start sound. Allow its latest start,
+    # the calibration command's full playback, and the same quiet interval used after calibration.
+    sleep "$(awk -v ms=$((start_sound_max_ms + start_calib_to - start_calib_from + idle_seconds * 1000)) 'BEGIN { printf "%.3f", ms / 1000 }')"
   done
   # The underrun check needs its playback: answers to their end until there is enough.
   deadline=$(($(now_ms) + 3 * playback_seconds * 1000 + event_timeout * 1000))
@@ -3048,36 +3129,34 @@ step_playback_cancel() {
   audible_lines=$(timing_events | jq -c 'select(.event == "audible" or .event == "first_audio")') \
     || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
   analyse_rig
-  # The calibration is the first sound that starts while play-sound played. It must be alone: it ends,
-  # and no other sound starts, before the step's first question. The calibration decides only whether
-  # a chime is the chime alone, so when the recording's times cannot tell, the step goes on and reads
-  # UNKNOWN only after any FAIL.
-  calib_unknown=
-  calib=
-  onset_between $((calib_from - lead_ms)) $((calib_from - lead_ms)) "$calib_to"
-  case $? in
-    1) calib_unknown='playback-cancel: no sound at the rig microphone while ghost-wispr play-sound played the wake sound alone' ;;
-    2) calib_unknown="playback-cancel: a sound at the rig microphone starts between $((sound_on_early[maybe_sound] - calib_from)) and $((sound_on[maybe_sound] - calib_from)) ms from when ghost-wispr play-sound played the wake sound alone, so whether it is the wake sound is not known" ;;
-    0)
-      if ((maybe_sound != found_sound)); then
-        calib_unknown="playback-cancel: a sound at the rig microphone may start before the one that starts while ghost-wispr play-sound played the wake sound alone, so which one is the wake sound is not known"
-      else
-        calib=$found_sound
-      fi
-      ;;
-  esac
-  if [[ -n $calib ]]; then
-    calib_len=${sound_len[calib]}
-    calib_ms=$(((calib_len + 500) / 1000))
-    alone_until=${question_starts[0]}
-    ((sound_off[calib] <= alone_until)) \
-      || calib_unknown="playback-cancel: the sound at the rig microphone while ghost-wispr play-sound played the wake sound alone is heard for $calib_ms ms, into the step's first question, so how long the rig hears the wake sound alone is not known"
-    ((calib + 1 >= ${#sound_on[@]} || sound_on_early[calib + 1] >= alone_until)) \
-      || calib_unknown=${calib_unknown:-"playback-cancel: another sound at the rig microphone may start $((sound_on_early[calib + 1] - sound_off[calib])) ms after the wake sound that ghost-wispr play-sound played alone, before the step's first question, so how long the rig hears the wake sound alone is not known"}
-    [[ -n $calib_unknown ]] \
-      || note "playback-cancel: calibration: the wake sound played alone (ghost-wispr play-sound) is heard at the rig microphone for $calib_ms ms above $rig_threshold_db dB; a chime after a stop may be heard for up to $((calib_ms + chime_tolerance_ms)) ms (the calibration and $chime_tolerance_ms ms)"
-  fi
+  calibration wake "$calib_from" "$calib_to" "$calib_until" "the quiet before the start sound's calibration" 'a chime'
+  calib=$calib_sound calib_len=$calib_sound_len calib_unknown=$calib_why
+  calib_ms=$(((${calib_len:-0} + 500) / 1000))
+  calibration start "$start_calib_from" "$start_calib_to" "${question_starts[0]}" "the step's first question" 'the start sound'
+  start_calib=$calib_sound start_calib_len=$calib_sound_len start_calib_unknown=$calib_why
   boundary_unknown=
+  # The start sound of each resume after a stop: the first sound that certainly starts from the
+  # resume (less lead_ms) until start_sound_max_ms after the step read capture resumed. It must be
+  # the start sound alone, and the stop's tail leaves it out (start_sounds). With no such sound told
+  # apart, the stop's window ends at the resume (start_unknown), and the step is UNKNOWN.
+  for i in "${!stop_ats[@]}"; do
+    onset_between $((resume_ats[i] - lead_ms)) $((resume_ats[i] - lead_ms)) $((resume_reads[i] + start_sound_max_ms))
+    rc=$?
+    if ((rc == 0 && maybe_sound == found_sound)); then
+      start_sounds+="$found_sound "
+      if [[ -n $start_calib && -z $start_calib_unknown ]]; then
+        ((sound_len[found_sound] <= start_calib_len + chime_tolerance_ms * 1000)) \
+          || fail "playback-cancel stop $((i + 1)): the sound at the resume's start sound is not the start sound alone: it lasts $((sound_len[found_sound] / 1000)) ms, more than the calibration, the start sound played alone ($(((start_calib_len + 500) / 1000)) ms), by over $chime_tolerance_ms ms: audio of the cancelled answer runs into it"
+      fi
+      continue
+    fi
+    start_unknown+="$i "
+    if ((rc == 1)); then
+      boundary_unknown=${boundary_unknown:-"playback-cancel stop $((i + 1)): no sound at the rig microphone where the start sound of the resume after it belongs (up to $start_sound_max_ms ms after the step read capture resumed), so the stop's window ends at the resume"}
+    else
+      boundary_unknown=${boundary_unknown:-"playback-cancel stop $((i + 1)): a sound at the rig microphone may start where the start sound of the resume after it belongs, before the one that certainly does, so which one is the start sound is not known, and the stop's window ends at the resume"}
+    fi
+  done
   for i in "${!stop_ats[@]}"; do
     # Every sound that starts from the stop until the earliest the next question's chime can start
     # (its wake_heard, less lead_ms) is audio after the cancel. The first sound that starts where the
@@ -3147,6 +3226,8 @@ step_playback_cancel() {
       fi
       break
     done
+    # Without the resume's start sound told apart, the stop's window ends at the resume.
+    [[ $start_unknown == *" $i "* ]] && ((resume_ats[i] - lead_ms < next)) && next=$((resume_ats[i] - lead_ms))
     ((next <= recording_end_early)) \
       || boundary_unknown=${boundary_unknown:-"playback-cancel stop $((i + 1)): the rig recording shows every sound only up to $((recording_end_early - stop_ats[i])) ms after the stop, before the step's next sound after it"}
     ((next - stop_ats[i] >= stop_silence_ms)) \
@@ -3155,7 +3236,7 @@ step_playback_cancel() {
       || cancel_unknown "playback-cancel stop $((i + 1)): the rig microphone did not hear the speech up to the stop, so it cannot time the cancel"
     heard+=("$heard_ms")
     heard_early+=("$heard_early_ms")
-    note "playback-cancel stop $((i + 1)): the rig microphone heard sound until ${heard_ms} ms after the stop (no earlier than ${heard_early_ms} ms: the recording's times for it may be up to $((heard_ms - heard_early_ms)) ms late), then nothing until the step's next sound could start, $((next - stop_ats[i])) ms after it"
+    note "playback-cancel stop $((i + 1)): the rig microphone heard sound until ${heard_ms} ms after the stop (no earlier than ${heard_early_ms} ms: the recording's times for it may be up to $((heard_ms - heard_early_ms)) ms late), then nothing but the resume's start sound until the step's next sound could start, $((next - stop_ats[i])) ms after it"
   done
   # The underruns first: a timing that cannot be decided must not hide them.
   streams=$(journal_records 'speaker stream' | jq -s 'length') \
@@ -3181,7 +3262,8 @@ step_playback_cancel() {
     unknown "playback-cancel: stop $((worst + 1))'s speech was heard at the rig microphone up to ${heard[worst]} ms after it, more than $cancel_heard_ms ms, but no earlier than ${heard_early[worst]} ms after it: the recording's times may be up to $((heard[worst] - heard_early[worst])) ms late, so whether it ended within $cancel_heard_ms ms is not known"
   fi
   [[ -z $calib_unknown ]] || unknown "$calib_unknown"
-  pass "playback-cancel: no stop's speech was heard at the rig microphone $cancel_heard_ms ms after it, and the rig stayed quiet until the step's next sound (the longest $max ms, over $stops stops)"
+  [[ -z $start_calib_unknown ]] || unknown "$start_calib_unknown"
+  pass "playback-cancel: no stop's speech was heard at the rig microphone $cancel_heard_ms ms after it, and the rig stayed quiet but for the resume's start sound until the step's next sound (the longest $max ms, over $stops stops)"
   ways=$(journal_records 'speaker cancel' | jq -r '.way // ""') \
     || unknown "playback-cancel: cannot read the speaker cancel lines from the journal$(journal_error)"
   note "playback-cancel: the speaker logged $(grep -c . <<<"$ways") cancels: $(grep -cx rewind <<<"$ways") by rewind, $(grep -cx drop <<<"$ways") by drop"
@@ -3562,7 +3644,7 @@ for command in aplay arecord cmp; do
   command -v "$command" >/dev/null || refuse "missing required command: $command"
 done
 grep -Eq '^Protocols:.* ws( |$)' <<<"$(curl --version)" || refuse 'this curl cannot subscribe to /ws: its Protocols line has no ws'
-for clip in "$question" "$go_ahead" "$second_question" "$never_mind" "$stop_clip" "$phrase" "$speech"; do
+for clip in "$question" "$go_ahead" "$second_question" "$never_mind" "$phrase" "$speech"; do
   [[ -z $clip || -r $clip ]] || refuse "cannot read $clip"
 done
 grep -q '^card [0-9]*: Loopback ' <<<"$(arecord -l 2>/dev/null)" \

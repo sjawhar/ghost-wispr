@@ -1,7 +1,7 @@
 <script lang="ts">
   import SessionCard from './SessionCard.svelte'
   import { fetchSearch, requestErrorMessage } from '../lib/api'
-  import type { SessionVoiceTasks } from '../lib/state.svelte'
+  import { invalidateVoiceRecord, type SessionVoiceTasks } from '../lib/state.svelte'
   import {
     SessionStatus,
     SummaryStatus,
@@ -106,6 +106,10 @@
 
   async function handleSegmentNotFound(sessionID: string, segmentID: number): Promise<boolean> {
     clearSearch()
+    // The segment is gone or may be gone (a 404, or a failed delete that may
+    // have committed). If it is gone, its deletion erased words from the
+    // voice record, whatever the refresh below brings back.
+    invalidateVoiceRecord(sessionID)
     try {
       await onRefreshSession(sessionID)
       return false

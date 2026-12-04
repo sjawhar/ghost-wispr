@@ -633,7 +633,7 @@ func TestARoutingLineDoesNotHoldTheAnswerTool(t *testing.T) {
 			release := make(chan struct{})
 			t.Cleanup(func() { close(release) })
 			r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
-				cfg.Voice = func() (Voice, error) { return heldAckVoice{r: r, release: release}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return heldAckVoice{r: r, release: release}, nil }
 				cfg.IdleWait = time.Minute
 			})
 			const question = "Wispr, what is happening with ABC-12?"
@@ -699,16 +699,16 @@ type heldAckVoice struct {
 
 func (heldAckVoice) DrivesTurn() bool { return true }
 
-func (v heldAckVoice) Open(ctx context.Context, x *Exchange) (Session, error) {
+func (v heldAckVoice) Open(ctx context.Context, x *Exchange) (SupervisedSession, error) {
 	s, err := v.r.voice.Open(ctx, x)
 	if err != nil {
 		return nil, err
 	}
-	return heldAckSession{Session: s, release: v.release}, nil
+	return heldAckSession{SupervisedSession: s, release: v.release}, nil
 }
 
 type heldAckSession struct {
-	Session
+	SupervisedSession
 	release chan struct{}
 }
 
@@ -720,7 +720,7 @@ func (p heldAckSession) Say(ctx context.Context, text string, mode SayMode) erro
 			return ctx.Err()
 		}
 	}
-	return p.Session.Say(ctx, text, mode)
+	return p.SupervisedSession.Say(ctx, text, mode)
 }
 
 // TestARoutingLineThatBeganDoesNotLeadTheAnswer fails if a routing line
@@ -768,7 +768,9 @@ func TestARoutingLineThatBeganDoesNotLeadTheAnswer(t *testing.T) {
 			c.acks, c.ackMode = []string{tc.line}, tc.mode
 			c.afterAcks = make(chan struct{})
 			r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
-				cfg.Voice = func() (Voice, error) { return cutLineVoice{r: r, okAfterCut: tc.okAfterCut, early: tc.early}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) {
+					return cutLineVoice{r: r, okAfterCut: tc.okAfterCut, early: tc.early}, nil
+				}
 				cfg.IdleWait = time.Minute
 				cfg.FollowUpWait = time.Minute
 			})
@@ -815,7 +817,7 @@ func TestALeadThatPlaysWholeIsNotSaidAgain(t *testing.T) {
 	c := newFakeConcierge("The issue is in review.")
 	c.acks, c.ackMode = []string{"I took ABC-12."}, Lead
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
-		cfg.Voice = func() (Voice, error) { return cutLineVoice{r: r, early: true}, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return cutLineVoice{r: r, early: true}, nil }
 		cfg.IdleWait = time.Minute
 		cfg.FollowUpWait = time.Minute
 	})
@@ -858,7 +860,7 @@ func TestALeadThatContinuesAnEarlierSpeechIsNotSaidAgain(t *testing.T) {
 			c.acks, c.ackMode = []string{"I took ABC-12."}, Lead
 			c.afterAcks = make(chan struct{})
 			r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.IdleWait = time.Minute
 				cfg.FollowUpWait = time.Minute
 			})
@@ -913,7 +915,7 @@ func TestALeadStoppedBeforeItsEventsAreDeliveredLeadsTheAnswer(t *testing.T) {
 			c.acks, c.ackMode = []string{"I took ABC-12."}, Lead
 			c.afterAcks = make(chan struct{})
 			r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.IdleWait = time.Minute
 				cfg.FollowUpWait = time.Minute
 			})
@@ -965,23 +967,23 @@ type cutLineVoice struct {
 
 func (cutLineVoice) DrivesTurn() bool { return true }
 
-func (v cutLineVoice) Open(ctx context.Context, x *Exchange) (Session, error) {
+func (v cutLineVoice) Open(ctx context.Context, x *Exchange) (SupervisedSession, error) {
 	s, err := v.r.voice.Open(ctx, x)
 	if err != nil {
 		return nil, err
 	}
-	return cutLineSession{Session: s, r: v.r, okAfterCut: v.okAfterCut, early: v.early}, nil
+	return cutLineSession{SupervisedSession: s, r: v.r, okAfterCut: v.okAfterCut, early: v.early}, nil
 }
 
 type cutLineSession struct {
-	Session
+	SupervisedSession
 	r                 *rig
 	okAfterCut, early bool
 }
 
 func (p cutLineSession) Say(ctx context.Context, text string, mode SayMode) error {
 	began := time.Now()
-	if err := p.Session.Say(ctx, text, mode); err != nil || (mode != Ack && mode != Lead) || p.early {
+	if err := p.SupervisedSession.Say(ctx, text, mode); err != nil || (mode != Ack && mode != Lead) || p.early {
 		return err
 	}
 	for !voiceCutAfter(p.r, began) {

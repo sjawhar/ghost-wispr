@@ -14,7 +14,7 @@ func TestReviewQuietEndAfterCompletedDriverSpeech(t *testing.T) {
 		t.Run(ending, func(t *testing.T) {
 			c := newFakeConcierge("It ships tomorrow.")
 			r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 			})
 			r.heard("Wispr, what is happening?", true, true)

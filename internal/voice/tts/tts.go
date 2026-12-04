@@ -64,7 +64,7 @@ var (
 const eventBuffer = 64
 
 // New returns voice A speaking through e.
-func New(e Engine) voice.Voice { return voiceA{engine: e} }
+func New(e Engine) voice.SupervisedVoice { return voiceA{engine: e} }
 
 type voiceA struct{ engine Engine }
 
@@ -73,7 +73,7 @@ func (voiceA) Engine() string { return config.VoiceEngineTTS }
 
 // Open opens a Session that speaks into x.Out. When the engine is a
 // Connector, it connects first.
-func (v voiceA) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
+func (v voiceA) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
 	if x == nil || x.Out == nil {
 		return nil, errors.New("tts: the exchange has no output")
 	}

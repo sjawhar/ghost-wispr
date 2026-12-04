@@ -72,13 +72,13 @@ func samplesDuration(n, rate int) time.Duration {
 // they are given. Voice A's engine never sees the mode (its Say drops it), so
 // the session is where text and mode meet.
 type replayVoice struct {
-	voice.Voice
+	voice.SupervisedVoice
 	log *replayLog
 }
 
 // Engine names the voice as voice A does (voice.NamedEngine).
 func (v replayVoice) Engine() string {
-	if named, ok := v.Voice.(voice.NamedEngine); ok {
+	if named, ok := v.SupervisedVoice.(voice.NamedEngine); ok {
 		return named.Engine()
 	}
 	return ""
@@ -87,7 +87,7 @@ func (v replayVoice) Engine() string {
 // textVoiceSession is voice A's session as the Supervisor uses it: it says
 // when each text begins to play, and waits for its speech to play.
 type textVoiceSession interface {
-	voice.Session
+	voice.SupervisedSession
 	voice.TextAudioReporter
 	voice.SpeechWaiter
 }
@@ -95,8 +95,8 @@ type textVoiceSession interface {
 // Open opens voice A's session and wraps it. A session that no longer is
 // exactly a textVoiceSession is refused: the wrap would hide from the
 // Supervisor what it now reports, and the replay drift from the unit.
-func (v replayVoice) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
-	opened, err := v.Voice.Open(ctx, x)
+func (v replayVoice) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
+	opened, err := v.SupervisedVoice.Open(ctx, x)
 	if err != nil {
 		return nil, err
 	}

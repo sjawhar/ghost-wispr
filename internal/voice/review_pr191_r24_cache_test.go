@@ -66,7 +66,7 @@ func solR24OpenCache(t *testing.T, opening string, endpoint bool, change func(*S
 	t.Helper()
 	p := new(solR24CacheProbe)
 	r := newRigWith(t, newFakeConcierge("fact"), func(cfg *SupervisorConfig, r *rig) {
-		cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 		cfg.TakeBack = p.take
 		cfg.TurnWait, cfg.IdleWait, cfg.FollowUpWait = time.Hour, time.Hour, time.Hour
 		if change != nil {

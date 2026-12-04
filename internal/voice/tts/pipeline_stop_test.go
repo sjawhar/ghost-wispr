@@ -110,21 +110,21 @@ func (p *genPlayback) Drain(ctx context.Context) error { return nil }
 func TestAStopCutsTheSentenceSynthesisedAhead(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
-		stop      func(s voice.Session, out *genOutput, cancelExchange context.CancelFunc)
+		stop      func(s voice.SupervisedSession, out *genOutput, cancelExchange context.CancelFunc)
 		wantAfter bool // the control that shows the count sees the second sentence
 	}{
 		{"control: no stop, the second sentence plays", nil, true},
-		{"control: Interrupt before the Output's cancel", func(s voice.Session, out *genOutput, cancelExchange context.CancelFunc) {
+		{"control: Interrupt before the Output's cancel", func(s voice.SupervisedSession, out *genOutput, cancelExchange context.CancelFunc) {
 			cancelExchange()
 			s.Interrupt()
 			out.cancel()
 		}, false},
-		{"treatment: endLocked's order, Interrupt on its own goroutine", func(s voice.Session, out *genOutput, cancelExchange context.CancelFunc) {
+		{"treatment: endLocked's order, Interrupt on its own goroutine", func(s voice.SupervisedSession, out *genOutput, cancelExchange context.CancelFunc) {
 			cancelExchange()
 			out.cancel()
 			go s.Interrupt()
 		}, false},
-		{"treatment: endLocked's order, Interrupt 20 ms later", func(s voice.Session, out *genOutput, cancelExchange context.CancelFunc) {
+		{"treatment: endLocked's order, Interrupt 20 ms later", func(s voice.SupervisedSession, out *genOutput, cancelExchange context.CancelFunc) {
 			cancelExchange()
 			out.cancel()
 			go func() { time.Sleep(20 * time.Millisecond); s.Interrupt() }()

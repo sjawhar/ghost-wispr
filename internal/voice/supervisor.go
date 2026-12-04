@@ -18,13 +18,14 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
-// The /ws events the Supervisor sends. Each carries a session id and never
-// words, and none is stored.
+// The /ws events the voice sends. Each carries a session id and never words,
+// and none is stored.
 const (
 	EventWakeHeard       = "voice_wake"
 	EventExchangeStarted = "voice_exchange_started"
 	EventAnswerReady     = "voice_answer_ready"
 	EventSpoken          = "voice_spoken"
+	EventRecordUpdated   = "voice_record_updated"
 )
 
 // Defaults for SupervisorConfig's waits.
@@ -196,8 +197,8 @@ type Word struct {
 type SupervisorConfig struct {
 	// Voice builds the voice for the next exchange: it is read at each
 	// exchange, so a change of voice applies from the next one.
-	Voice       func() (Voice, error)
-	Concierge   Concierge
+	Voice       func() (SupervisedVoice, error)
+	Concierge   SupervisedConcierge
 	Speaker     Speaker
 	WakePhrases []string
 	Session     func() string // the recording session now, "" before its start is done: for events of no exchange
@@ -269,6 +270,11 @@ type SupervisorConfig struct {
 	// agents' pointers; nil drops them. It runs on the transcript reader,
 	// never under the Supervisor's lock, and must return at once.
 	Segment func(s *Segment)
+	// RememberTranscript receives each accepted transcript and this
+	// Supervisor's own-speech verdict, for another engine's room history.
+	// It runs under the Supervisor's lock and must not call the Supervisor.
+	// nil keeps no history outside this Supervisor.
+	RememberTranscript func(t *Transcript, own bool)
 	// Meeting is the context of a recording session's meeting, which the
 	// recorder cancels in the same step that ends the session; an exchange
 	// ends with it. nil leaves an exchange to the session-ended hook. It runs
@@ -440,7 +446,7 @@ type exchange struct {
 	// to the recorder's meeting; nil for an exchange made otherwise.
 	authority    *exchangeContext
 	x            Exchange
-	session      Session
+	session      SupervisedSession
 	opened       chan struct{} // closed once Open returned, or failed
 	drives       bool          // the voice drives its own turn
 	answering    bool          // the turn went to the Concierge (or a held answer is spoken)
@@ -1253,6 +1259,15 @@ func (ex *exchange) calledBefore(t *Transcript, m transcript.Match) bool {
 	return !said.IsZero() && !ex.wakeSaid.IsZero() && said.Before(ex.wakeSaid)
 }
 
+// OwnTranscript recognises this engine's echo without processing the result
+// as room speech or a wake. Another engine calls it before taking its own lock.
+func (s *Supervisor) OwnTranscript(t *Transcript) bool {
+	s.cfg.Speaker.FlushSpeech()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ownLocked(t.Words, t.saidBy())
+}
+
 // OnTranscript reads one Deepgram result: the wake phrase, the asker's turn,
 // commands, and barge-in. It first takes in the speaker's queued speech
 // events: the result is read against every speech the speaker has had.
@@ -1288,6 +1303,9 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 	now := time.Now()
 	s.lastHeard = now
 	own := s.ownLocked(t.Words, t.saidBy())
+	if s.cfg.RememberTranscript != nil {
+		s.cfg.RememberTranscript(t, own)
+	}
 	if !own {
 		s.lastRoomWord = now
 	}
@@ -1931,7 +1949,7 @@ func (c *exchangeContext) Err() error {
 }
 
 // open opens ex's voice and, for a wake, plays the wake chime alongside.
-func (s *Supervisor) open(ex *exchange, voice Voice, x *Exchange, chime bool) {
+func (s *Supervisor) open(ex *exchange, voice SupervisedVoice, x *Exchange, chime bool) {
 	if chime {
 		s.spawn(func() {
 			_, _ = s.playChime(ex.ctx, WakeChime(), func(at monoclock.Stamp) {
@@ -1991,7 +2009,7 @@ func (s *Supervisor) playChime(ctx context.Context, pcm []byte, queued func(at m
 // readEvents follows a session's events until they end. A voice that drives
 // its own turn and fails ends its exchange, as does any voice whose events
 // end before the Supervisor closed it.
-func (s *Supervisor) readEvents(ex *exchange, sess Session) {
+func (s *Supervisor) readEvents(ex *exchange, sess SupervisedSession) {
 	for e := range sess.Events() {
 		s.mu.Lock()
 		switch e.Kind {
@@ -2981,7 +2999,7 @@ func (s *Supervisor) handEndedLocked(ex *exchange, p *pendingAnswer) {
 // tapFor opens the tap for voice when it drives its own turn and so hears the
 // room (voices B and C), replaying replay of the ring. Voice A never reads room
 // audio, so it gets none: nothing is copied or dropped for it.
-func (s *Supervisor) tapFor(voice Voice, replay time.Duration) <-chan audio.Frame {
+func (s *Supervisor) tapFor(voice SupervisedVoice, replay time.Duration) <-chan audio.Frame {
 	if d, ok := voice.(TurnDriver); !ok || !d.DrivesTurn() {
 		return nil
 	}
@@ -3355,6 +3373,7 @@ func (s *Supervisor) onSpeech(e *audio.SpeechEvent) {
 	s.voiceSpeaking = e.Started
 	at := monoclock.Stamp{Wall: e.At, Mono: e.AtMono}
 	ex, _ := e.Owner.(*exchange)
+	_, loopSpeech := e.Owner.(uint64)
 	if ex != nil {
 		s.sessionLocked(ex)
 	}
@@ -3370,6 +3389,7 @@ func (s *Supervisor) onSpeech(e *audio.SpeechEvent) {
 		s.speechEx = nil
 		s.voiceEnded = time.Now()
 		switch {
+		case loopSpeech: // the loop records its own speech's end
 		case ex != nil:
 			s.exTimingLocked(ex, "speech_end", at, "speech", e.Speech)
 		case s.speechSession != nil:

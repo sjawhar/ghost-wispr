@@ -260,12 +260,12 @@ workflow_block() {
 
 # --- Running the workflow's commands.
 
-# The nine assets that the publish command names, in the directory it runs in.
+# The seven assets that the publish command names, in the directory it runs in.
 readonly assets=$work/assets
 mkdir -- "$assets"
 for asset in ghost-wispr-linux-arm64 ghost-wispr-linux-arm64.sha256 ghost-wispr-callfault-linux-arm64 \
   ghost-wispr-callfault-linux-arm64.sha256 ghost-wispr-pi-deploy.tar.gz ghost-wispr-pi-deploy.tar.gz.sha256 \
-  gptlive-probe-linux-arm64 gptlive-probe-linux-arm64.sha256 THIRD_PARTY_NOTICES.md; do
+  THIRD_PARTY_NOTICES.md; do
   : >"$assets/$asset"
 done
 

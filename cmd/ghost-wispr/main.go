@@ -1169,6 +1169,9 @@ func main() {
 
 	hub := server.NewHub(appLogger)
 	hub.SetEventStore(store)
+	store.SetVoiceRecordErased(func(sessionID string) {
+		hub.BroadcastVoiceEvent("voice_record_erased", sessionID)
+	})
 	detector := session.NewDetector(cfg.ParsedSilenceTimeout())
 	audioRecorder := newSessionRecorder(cfg.AudioDir, store)
 
@@ -1923,10 +1926,11 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		controlHooks.TTSHasSpeaker = ttsOrchestrator.HasSpeaker
 	}
 
-	// The meeting voice: the Supervisor over the speaker output, whenever the
-	// unit has a speaker, since a person turns the voice on and picks it on the
-	// settings page with no restart (R13). The voice for each call is built from
-	// the settings saved last; the Concierge runs only while the voice is on.
+	// The meeting voice: the exchange loop and the Supervisor over the speaker
+	// output, whenever the unit has a speaker, since a person turns the voice
+	// on and picks it on the settings page with no restart (R13). The voice for
+	// each wake is built from the settings saved last; the Concierge runs only
+	// while the voice is on.
 	var conc *lazyConcierge
 	if output != nil {
 		var voices voiceSource
@@ -1936,15 +1940,10 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			voices.apply(ctx, newCfg)
 			voices.warnBuild(newCfg.Voice.Enabled, warningRegistry)
 		})
+		// Dispatch with the unit's own token, for the joined agents' issue
+		// titles and the voice's Dispatch reads.
+		issues := unitDispatch(&cfg, appLogger)
 		// Agents a person tells, through Dispatch, to join the meeting (R17).
-		var issues *dispatch.Client
-		if cfg.DispatchToken != "" && cfg.Concierge.DispatchURL != "" {
-			if client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, newDispatchHTTP(appLogger)); err != nil {
-				slog.Warn("joined agents: the Dispatch client for issue titles", "error", err)
-			} else {
-				issues = client
-			}
-		}
 		roster := startJoinedAgents(ctx, &joinedDeps{
 			session:   func() string { id, _ := manager.ActiveSession(); return id },
 			meeting:   manager.MeetingContext,
@@ -1981,12 +1980,23 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 				rc.OptionsChanged()
 			}
 		})
+		// The exchange loop's functions: Dispatch's reads, the meeting record's
+		// and wispr_state.
+		functions := voiceFunctions(issues, store, summarizeWith(summaries), unitState{
+			capture:  func() string { return capture.captureState(micStatus) },
+			hardware: hardware,
+			engine:   voices.Engine,
+		})
 		if err := startVoice(withConciergeHooks(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,
 			concierge:   conc,
 			link:        &voiceHooks,
 			voices:      voices.Voice,
+			live:        voices.Live,
+			engine:      voices.Engine,
+			functions:   functions,
+			recorder:    store,
 			enabled:     func() bool { return cfgStore.Get().Voice.Enabled },
 			wakePhrases: cfg.Voice.WakePhrases,
 			session:     manager.SettledSession,

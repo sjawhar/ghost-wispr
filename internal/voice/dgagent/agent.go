@@ -190,16 +190,16 @@ const (
 	askerWait = 3 * time.Second
 )
 
-// Agent is voice C. It implements voice.Voice.
+// Agent is voice C. It implements voice.SupervisedVoice.
 type Agent struct {
 	cfg   Config
 	think []thinkModel // in order: Deepgram falls back to the next
 }
 
 var (
-	_ voice.Voice       = (*Agent)(nil)
-	_ voice.TurnDriver  = (*Agent)(nil)
-	_ voice.NamedEngine = (*Agent)(nil)
+	_ voice.SupervisedVoice = (*Agent)(nil)
+	_ voice.TurnDriver      = (*Agent)(nil)
+	_ voice.NamedEngine     = (*Agent)(nil)
 )
 
 // DrivesTurn says Deepgram drives voice C's turns: it hears the room, decides
@@ -261,7 +261,7 @@ func New(cfg *Config) (*Agent, error) {
 // Open connects a Voice Agent session for x, applies its Settings, and
 // returns once Deepgram has applied them. ctx bounds the opening only; the
 // session lasts until Close, and keeps what it needs of x.
-func (a *Agent) Open(ctx context.Context, x *voice.Exchange) (voice.Session, error) {
+func (a *Agent) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
 	if x.Out == nil {
 		return nil, errors.New("dgagent: the exchange has no Output to speak through")
 	}

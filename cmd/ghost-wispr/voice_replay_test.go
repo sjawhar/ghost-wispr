@@ -1083,7 +1083,7 @@ func (o speakerOutput) Begin() voice.Playback { return o.s.Begin(audio.InputVoic
 func TestOnlyAPlayedTextCounts(t *testing.T) {
 	// speak opens voice A over the silent engine and a tagging speaker on out,
 	// and says text.
-	speak := func(t *testing.T, out *audio.Output, text string) (*replayLog, *taggingSpeaker, voice.Session, context.CancelFunc, chan error) {
+	speak := func(t *testing.T, out *audio.Output, text string) (*replayLog, *taggingSpeaker, voice.SupervisedSession, context.CancelFunc, chan error) {
 		t.Helper()
 		log := &replayLog{}
 		speaker := newTaggingSpeaker(out, log)

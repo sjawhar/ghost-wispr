@@ -51,7 +51,7 @@ func TestReviewMeetingCallbacksReleased(t *testing.T) {
 			meeting := &reviewMeetingContext{Context: ctx}
 			c := newFakeConcierge("It ships tomorrow.")
 			r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
-				cfg.Voice = func() (Voice, error) { return drivingVoice{r.voice}, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
 				cfg.Meeting = func(string) context.Context { return meeting }
 				cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
 				if path.idle > 0 {

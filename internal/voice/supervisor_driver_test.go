@@ -28,7 +28,7 @@ func newDrivingRigWith(t *testing.T, idle time.Duration, c *fakeConcierge) *rig 
 	t.Helper()
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
 		v := drivingVoice{r.voice}
-		cfg.Voice = func() (Voice, error) { return v, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
 		cfg.IdleWait = idle
 	})
 	return r
@@ -100,7 +100,7 @@ func TestAnAnswerReturningAsTheFollowUpWindowCloses(t *testing.T) {
 			windows := make(chan func(), 8)
 			r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
 				v := drivingVoice{r.voice}
-				cfg.Voice = func() (Voice, error) { return v, nil }
+				cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
 				cfg.IdleWait = time.Minute
 				cfg.followUpAfter = func(_ time.Duration, expire func()) *time.Timer {
 					windows <- expire
@@ -146,7 +146,7 @@ func TestAnExchangeAtItsCapSaysSo(t *testing.T) {
 	var logs []string
 	r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 		v := drivingVoice{r.voice}
-		cfg.Voice = func() (Voice, error) { return v, nil }
+		cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
 		cfg.IdleWait = time.Minute
 		cfg.Logf = func(format string, args ...any) {
 			mu.Lock()

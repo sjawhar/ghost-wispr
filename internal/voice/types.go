@@ -62,7 +62,7 @@ type Exchange struct {
 	Answered func(at time.Time)
 	Tap      <-chan audio.Frame // room audio from the wake on, 16 kHz mono, only while the capture gate is open
 	Out      Output             // the speaker output's "voice" input
-	Tools    ToolRunner         // the Concierge
+	Tools    SupervisedTools    // the Concierge
 	// Turn numbers the asker's turns in the exchange: the Heard calls of a
 	// turn and its Answer carry one number, and a later turn a greater one.
 	// Once the Concierge begins to answer a turn, a Heard of that turn or an
@@ -238,13 +238,13 @@ type ToolCall struct {
 	Args     json.RawMessage
 }
 
-// ToolRunner runs the Concierge's tools for a voice that drives its own turn
+// SupervisedTools runs the Concierge's tools for a voice that drives its own turn
 // (voices B and C). The Concierge's Run returns an error for an unknown tool
 // or a stop; when a tool finds Dispatch or Envoy out of reach, it returns the
 // tool's result, which says so, with an error that wraps ErrUnreachable. The
 // Supervisor's runner, the one a voice gets as Exchange.Tools, plays the error
 // sound then, and gives the voice the result with a nil error.
-type ToolRunner interface {
+type SupervisedTools interface {
 	Run(ctx context.Context, c ToolCall) (json.RawMessage, error)
 }
 
@@ -268,12 +268,12 @@ type AnswerResult struct {
 	IssueKey string `json:"issue_key,omitempty"` // canonical resolved key; no speech parsing
 }
 
-// Voice opens a Session for an Exchange. Each call gets an Exchange of its own,
+// SupervisedVoice opens a SupervisedSession for an Exchange. Each call gets an Exchange of its own,
 // which the Supervisor does not change afterwards. ctx is the exchange's: a
-// Session may end when ctx ends, after Open has returned too, so a caller must
+// SupervisedSession may end when ctx ends, after Open has returned too, so a caller must
 // not pass a context that ends with the call alone.
-type Voice interface {
-	Open(ctx context.Context, x *Exchange) (Session, error)
+type SupervisedVoice interface {
+	Open(ctx context.Context, x *Exchange) (SupervisedSession, error)
 }
 
 // SayMode says what a spoken text is, for the voice's style and the log.
@@ -303,8 +303,8 @@ func (m SayMode) String() string {
 	}
 }
 
-// Session is one open voice.
-type Session interface {
+// SupervisedSession is one open voice.
+type SupervisedSession interface {
 	// Say speaks text. It returns no sooner than its speech is queued to the
 	// Output (voice A returns then; a vendor voice may return once it has
 	// played), and an error means the text was not heard: the Supervisor
@@ -343,13 +343,13 @@ const (
 	EventTextAudio
 )
 
-// TextAudioReporter is a Session that reports EventTextAudio for each Say's
+// TextAudioReporter is a SupervisedSession that reports EventTextAudio for each Say's
 // text, as voice A does: its Say returns before the text plays.
 type TextAudioReporter interface {
 	ReportsTextAudio() bool
 }
 
-// SpeechWaiter is a Session whose Say returns before its text has played, as
+// SpeechWaiter is a SupervisedSession whose Say returns before its text has played, as
 // voice A's does. WaitSpoken returns nil once every Say called before it has
 // played its last frame, else why one did not: an Interrupt, a failed
 // synthesis or write, or a playback the Output ended.
@@ -357,7 +357,7 @@ type SpeechWaiter interface {
 	WaitSpoken(ctx context.Context) error
 }
 
-// EventCounter is a Session that counts the events it has queued for Events,
+// EventCounter is a SupervisedSession that counts the events it has queued for Events,
 // each handed on in order. The Supervisor reads Events on a goroutine of its
 // own, so when the speaker reports the end of the voice's speech, the
 // transcript of that speech (EventAgentText) may still wait in the queue: the
@@ -395,13 +395,13 @@ type Playback interface {
 	Drain(ctx context.Context) error
 }
 
-// Concierge answers for a voice that leaves the turn to us (voice A): the
+// SupervisedConcierge answers for a voice that leaves the turn to us (voice A): the
 // Supervisor hands it the asker's turn once Deepgram marks the turn final,
 // and speaks what it says. Voices B and C call its tools instead.
-type Concierge interface {
+type SupervisedConcierge interface {
 	// Tools gives x's tools, for x.Tools: ask_agent's pointer names x's
 	// session and span. x.SessionID names a session the store already has.
-	Tools(x *Exchange) ToolRunner
+	Tools(x *Exchange) SupervisedTools
 	// Heard tells it the asker's turn so far, on each result after the wake,
 	// so it can read the record while the asker speaks. It returns at once;
 	// the read ends with ctx, the exchange's, which every stop cancels. x
