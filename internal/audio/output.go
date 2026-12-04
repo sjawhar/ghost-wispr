@@ -626,13 +626,15 @@ func (p *Playback) Played() time.Duration {
 }
 
 // SpeechProgress snapshots the latest Output speech that has taken this
-// playback's audio and its total played duration, under the same lock. Unlike
-// callback delivery, this follows the mixer immediately, including reuse after
-// a natural end. A playback with no mixed audio reports zero for both.
-func (p *Playback) SpeechProgress() (generation uint64, played time.Duration) {
+// playback's audio, its total played duration, and whether Cancel, a stream
+// failure or Close ended the playback, under the same lock. Unlike callback
+// delivery, this follows the mixer immediately, including reuse after a
+// natural speech end, which leaves the playback valid. A playback with no
+// mixed audio reports zero generation and duration.
+func (p *Playback) SpeechProgress() (generation uint64, played time.Duration, ended bool) {
 	p.out.mu.Lock()
 	defer p.out.mu.Unlock()
-	return p.speech, p.played.total()
+	return p.speech, p.played.total(), p.gen.err != nil
 }
 
 // waitRoom waits, with mu released, until the stream takes audio or a

@@ -1,6 +1,7 @@
 package gptlive
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -123,67 +124,154 @@ func TestNaturalEndDoesNotRetireRenewedPlayback(t *testing.T) {
 	}
 }
 
+// A stale natural end may retain a renewed writer only while its Playback is
+// valid. Cancel and device failure can end it before its next physical speech.
 func TestNaturalEndDoesNotRetireQueuedContinuation(t *testing.T) {
-	stream := &ownerGatedStream{
-		startupStream: startupStream{frames: make(chan struct{}, 32)},
-		entered:       make(chan struct{}),
-		release:       make(chan struct{}),
-	}
-	unblock := sync.OnceFunc(func() { close(stream.release) })
-	t.Cleanup(unblock)
-	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-		return stream, SampleRate, nil
-	}})
-	t.Cleanup(func() { unblock(); _ = out.Close() })
-	s, _ := openLifecycleSession(t, out, nil)
-	s.removeSpeech()
-	physical := make(chan audio.SpeechEvent, 16)
-	remove := out.OnSpeech(func(event audio.SpeechEvent) { physical <- event })
-	t.Cleanup(remove)
-	next := func(started bool) audio.SpeechEvent {
-		t.Helper()
-		select {
-		case event := <-physical:
-			if event.Started != started {
-				t.Fatalf("Output callback = %+v, want Started=%t", event, started)
+	for _, how := range []string{"control: live continuation", "cancel", "stream failure"} {
+		t.Run(how, func(t *testing.T) {
+			deviceErr := errors.New("test speaker disconnected before continuation")
+			stream := &ownerGatedStream{
+				startupStream: startupStream{frames: make(chan struct{}, 32)},
+				entered:       make(chan struct{}),
+				release:       make(chan struct{}),
 			}
-			return event
-		case <-time.After(5 * time.Second):
-			t.Fatal("Output did not deliver its callback")
-			return audio.SpeechEvent{}
-		}
-	}
-	s.outputAudio(encodePCM([]int16{1000, 1000}))
-	s.onSpeech(next(true))
-	lifecycleEvent(t, s, voice.SpeechStarted)
-	firstEnd := next(false)
-	stream.hold.Store(true)
-	select {
-	case <-stream.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Output did not enter the gated stream write")
-	}
-	// The mixer is held after its first speech ended. This delta is accepted
-	// synchronously, but no sample can enter a second Output generation yet.
-	s.outputAudio(encodePCM([]int16{2000, 2000}))
-	s.onSpeech(firstEnd)
-	lifecycleEvent(t, s, voice.SpeechEnded)
-	s.mu.Lock()
-	active := s.current
-	s.mu.Unlock()
-	if active == nil {
-		t.Fatal("natural end retired the writer with a continuation still queued")
-	}
-	unblock()
-	s.onSpeech(next(true))
-	lifecycleEvent(t, s, voice.SpeechStarted)
-	s.onSpeech(next(false))
-	lifecycleEvent(t, s, voice.SpeechEnded)
-	s.mu.Lock()
-	current := s.current
-	s.mu.Unlock()
-	if current != nil {
-		t.Fatal("last natural end did not retire the renewed writer")
+			if how == "stream failure" {
+				stream.err = deviceErr
+			}
+			unblock := sync.OnceFunc(func() { close(stream.release) })
+			t.Cleanup(unblock)
+			closed := make(chan struct{})
+			markClosed := sync.OnceFunc(func() { close(closed) })
+			out := audio.NewOutput(audio.OutputConfig{
+				Open: func(string) (audio.PlaybackStream, int, error) {
+					return stream, SampleRate, nil
+				},
+				Closing: func(closeStream func() error) {
+					_ = closeStream()
+					markClosed()
+				},
+			})
+			t.Cleanup(func() { unblock(); _ = out.Close() })
+			s, conn := openGatedReviewSession(t, out)
+			s.removeSpeech()
+			physical := make(chan audio.SpeechEvent, 16)
+			remove := out.OnSpeech(func(event audio.SpeechEvent) { physical <- event })
+			t.Cleanup(remove)
+			next := func(started bool) audio.SpeechEvent {
+				t.Helper()
+				select {
+				case event := <-physical:
+					if event.Started != started || event.Cancelled {
+						t.Fatalf("Output callback = %+v, want Started=%t, not cancelled", event, started)
+					}
+					return event
+				case <-time.After(5 * time.Second):
+					t.Fatal("Output did not deliver its callback")
+					return audio.SpeechEvent{}
+				}
+			}
+			conn.DelegationCreated("first", "first-response")
+			conn.ResponseCreated("first", "first-response")
+			conn.ResponseCompleted("first")
+			conn.OutputAudio([]int16{1000, 1000})
+			conn.InputTranscript("first audio barrier")
+			lifecycleEvent(t, s, voice.Heard)
+			s.mu.Lock()
+			active := s.current
+			s.mu.Unlock()
+			if active == nil {
+				t.Fatal("control: first audio has no writer")
+			}
+			// Keep the normal player behind its startup gate so no concurrent
+			// WriteAll/Drain can retire the writer before the stale callback.
+			frame, ok := active.next(s.ctx)
+			if !ok {
+				t.Fatal("control: first audio was not queued")
+			}
+			if err := active.playback.WriteAll(s.ctx, frame, audio.AudioFormat{SampleRate: SampleRate, Channels: 1, Encoding: audio.EncodingPCM16}); err != nil {
+				t.Fatal(err)
+			}
+			s.onSpeech(next(true))
+			lifecycleEvent(t, s, voice.SpeechStarted)
+			firstEnd := next(false)
+			if err := active.playback.Drain(s.ctx); err != nil {
+				t.Fatal(err)
+			}
+			stream.hold.Store(true)
+			select {
+			case <-stream.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Output did not enter the gated stream write")
+			}
+			conn.DelegationCreated("second", "second-response")
+			conn.ResponseCreated("second", "second-response")
+			conn.ResponseCompleted("second")
+			conn.InputTranscript("continuation response barrier")
+			lifecycleEvent(t, s, voice.Heard)
+			// This delta is accepted synchronously, but the stream gate keeps
+			// every sample out of a second Output speech.
+			s.outputAudio(encodePCM([]int16{2000, 2000}))
+			if active == nil || s.Pending() != 2 {
+				t.Fatalf("control: queued writer=%t Pending=%d, want a writer and two responses", active != nil, s.Pending())
+			}
+			switch how {
+			case "cancel":
+				out.Cancel(audio.InputVoice)
+			case "stream failure":
+				unblock()
+				select {
+				case <-closed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("failed stream did not close")
+				}
+				if err := active.playback.Drain(s.ctx); !errors.Is(err, deviceErr) {
+					t.Fatalf("failed playback Drain = %v, want device failure", err)
+				}
+			}
+			s.onSpeech(firstEnd)
+			lifecycleEvent(t, s, voice.SpeechEnded)
+			s.mu.Lock()
+			current := s.current
+			s.mu.Unlock()
+			if how == "control: live continuation" {
+				if current != active || s.Pending() != 2 {
+					t.Fatalf("natural end retired live continuation: current=%t Pending=%d", current == active, s.Pending())
+				}
+				unblock()
+				s.HoldAudio(false)
+			} else {
+				if current != nil || s.Pending() != 0 {
+					t.Fatalf("natural end retained ended continuation: current=%t Pending=%d", current != nil, s.Pending())
+				}
+				select {
+				case <-active.done:
+				default:
+					t.Fatal("ended writer was not stopped")
+				}
+				unblock()
+				s.HoldAudio(false)
+				// A later answer must use a fresh playback, not discover the
+				// old failure only after losing this answer's first frame.
+				conn.DelegationCreated("later", "later-response")
+				conn.ResponseCreated("later", "later-response")
+				conn.ResponseCompleted("later")
+				conn.OutputAudio([]int16{3000, 3000})
+			}
+			start := next(true)
+			if how != "control: live continuation" && start.Owner == active.id {
+				t.Fatal("later answer reused the ended writer")
+			}
+			s.onSpeech(start)
+			lifecycleEvent(t, s, voice.SpeechStarted)
+			s.onSpeech(next(false))
+			lifecycleEvent(t, s, voice.SpeechEnded)
+			s.mu.Lock()
+			current = s.current
+			s.mu.Unlock()
+			if current != nil || s.Pending() != 0 {
+				t.Fatalf("last natural end left current=%t Pending=%d", current != nil, s.Pending())
+			}
+		})
 	}
 }
 
@@ -192,12 +280,16 @@ type ownerGatedStream struct {
 	hold    atomic.Bool
 	entered chan struct{}
 	release chan struct{}
+	err     error
 }
 
 func (s *ownerGatedStream) Write(pcm []int16) error {
 	if s.hold.Swap(false) {
 		close(s.entered)
 		<-s.release
+		if s.err != nil {
+			return s.err
+		}
 	}
 	return s.startupStream.Write(pcm)
 }

@@ -1005,14 +1005,14 @@ func (s *session) onSpeech(event audio.SpeechEvent) {
 			return
 		}
 		active.outputEnded = event.Speech
-		generation, played := active.playback.SpeechProgress()
+		generation, played, ended := active.playback.SpeechProgress()
 		active.mu.Lock()
-		renewed := !event.Cancelled && (generation > event.Speech || time.Duration(active.samples)*time.Second/SampleRate > played)
+		renewed := !event.Cancelled && !ended && (generation > event.Speech || time.Duration(active.samples)*time.Second/SampleRate > played)
 		active.mu.Unlock()
 		// Natural completion does not invalidate Playback. More audio can
 		// reuse it before this callback arrives, even before the mixer has
-		// taken that audio. Only the last generation may retire the writer
-		// and settle its shared response owners.
+		// taken that audio. Retain only a still-valid playback: a Cancel or
+		// failure before its next frame has no later end to retire it.
 		if !renewed {
 			s.saveSpeechLocked(active)
 			active.stop()
