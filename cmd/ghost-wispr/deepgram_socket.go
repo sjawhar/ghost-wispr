@@ -37,6 +37,10 @@ const deepgramKeepAliveEvery = 5 * time.Second
 // errDeepgramSocketClosed is a write to a socket that has been closed.
 var errDeepgramSocketClosed = errors.New("deepgram socket closed")
 
+// errDeepgramCloseDeadline is a graceful close that Deepgram did not finish
+// within its wait: the socket forced the close, so final results may be lost.
+var errDeepgramCloseDeadline = errors.New("deepgram did not close the stream before the deadline")
+
 // deepgramOptOut keeps a socket's audio and transcripts out of Deepgram's
 // Model Improvement Program, which may otherwise keep them after processing,
 // for training. The SDK's LiveTranscriptionOptions has no field for
@@ -291,16 +295,25 @@ func (s *deepgramSocket) Close() error {
 // so the audio this socket accepted is transcribed. A write in progress is
 // sent first (the write lock). All of it takes at most wait: then the
 // connection is closed whatever is under way, so a stalled peer, or a write
-// stuck on one, never holds it longer. It replaces a healthy socket after an
-// options change (transcribe.GracefulCloser); Close ends a failed one.
+// stuck on one, never holds it longer, and the close returns
+// errDeepgramCloseDeadline: final results may be missing. It replaces a
+// healthy socket after an options change (transcribe.GracefulCloser); Close
+// ends a failed one.
 func (s *deepgramSocket) CloseGracefully(wait time.Duration) error {
-	bound := time.AfterFunc(wait, s.abort)
+	var expired atomic.Bool
+	bound := time.AfterFunc(wait, func() {
+		expired.Store(true)
+		s.abort()
+	})
 	defer bound.Stop()
 	if s.endStream() {
 		<-s.done
 	}
 	s.abort()
 	<-s.done
+	if expired.Load() {
+		return errDeepgramCloseDeadline
+	}
 	return nil
 }
 
@@ -387,6 +400,9 @@ func (s *deepgramSocket) read() {
 		if err != nil {
 			if !s.closed.Load() && !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
 				logSocketEnd(err)
+				if reporter, ok := s.callback.(interface{ SocketClosed(error) }); ok {
+					reporter.SocketClosed(err)
+				}
 			}
 			s.abort()
 			_ = s.router.Load().Close(&msginterfaces.CloseResponse{Type: string(msginterfaces.TypeCloseResponse)})
