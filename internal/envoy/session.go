@@ -144,8 +144,8 @@ type SessionInfo struct {
 	LastSeen  time.Time
 }
 
-// Lookup reads whether session id is live. A session the listener does not
-// know, or knows as gone, is StateGone with no error.
+// Lookup reads a session's state, including unresponsive sessions. A session
+// the listener does not know, or knows as gone, is StateGone with no error.
 func (l *Listener) Lookup(ctx context.Context, id string) (SessionInfo, error) {
 	if err := ValidSessionID(id); err != nil {
 		return SessionInfo{}, err
@@ -156,7 +156,7 @@ func (l *Listener) Lookup(ctx context.Context, id string) (SessionInfo, error) {
 		Title     string `json:"title"`
 		LastSeen  int64  `json:"last_seen"`
 	}
-	err := l.do(ctx, http.MethodGet, "/v1/registry/"+id, nil, nil, &answer)
+	err := l.do(ctx, http.MethodGet, "/v1/registry/"+id, url.Values{"include": {"unresponsive"}}, nil, &answer)
 	var listenerErr *ListenerError
 	if errors.As(err, &listenerErr) && listenerErr.Status == http.StatusNotFound {
 		return SessionInfo{SessionID: id, State: StateGone}, nil
@@ -706,6 +706,7 @@ type SendRequest struct {
 	// Supersedes is the event id of an earlier message this one replaces.
 	Supersedes string
 }
+
 // SendResult is the listener's answer to a send.
 type SendResult struct {
 	EventID        string
@@ -717,6 +718,7 @@ type SendResult struct {
 	// idempotency key, so it stored nothing, and EventID names no message.
 	Duplicate bool
 }
+
 // Send sends a message from this session with the reply policy in request.
 func (s *Session) Send(ctx context.Context, request *SendRequest) (SendResult, error) {
 	if err := ValidSessionID(request.Target); err != nil {

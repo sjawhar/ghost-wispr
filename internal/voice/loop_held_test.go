@@ -16,55 +16,96 @@ import (
 // heldRecorder keeps the real record contract, including reply deduplication.
 type heldRecorder struct {
 	*fakeLoopRecorder
-	mu2 sync.Mutex
-	fail bool
-	eraseOnAdd bool
-	erased map[string]bool
+	mu2          sync.Mutex
+	fail         bool
+	eraseOnAdd   bool
+	erased       map[string]bool
 	beforeLookup func()
 }
 
+//nolint:gocritic // The Recorder interface takes VoiceItem by value.
 func (r *heldRecorder) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
 	r.mu2.Lock()
 	defer r.mu2.Unlock()
-	if r.fail { return 0, false, errors.New("store unavailable") }
-	if r.eraseOnAdd { return 0, false, storage.ErrVoiceItemErased }
-	if r.erased[item.EventID] { return 0, false, storage.ErrVoiceItemErased }
+	if r.fail {
+		return 0, false, errors.New("store unavailable")
+	}
+	if r.eraseOnAdd {
+		return 0, false, storage.ErrVoiceItemErased
+	}
+	if r.erased[item.EventID] {
+		return 0, false, storage.ErrVoiceItemErased
+	}
 	if item.Kind == "reply" && item.EventID != "" {
-		for _, old := range r.all() {
-			if old.Kind == "reply" && old.EventID == item.EventID { return old.ID, false, nil }
+		items := r.all()
+		for i := range items {
+			old := &items[i]
+			if old.Kind == "reply" && old.EventID == item.EventID {
+				return old.ID, false, nil
+			}
 		}
 	}
 	return r.fakeLoopRecorder.AddVoiceItem(item)
 }
 func (r *heldRecorder) VoiceItemByEvent(id string) (storage.VoiceItem, bool, error) {
-	if r.beforeLookup != nil { r.beforeLookup() }
-	for _, item := range r.all() { if item.Kind == "message" && item.EventID == id { return item, true, nil } }
+	if r.beforeLookup != nil {
+		r.beforeLookup()
+	}
+	items := r.all()
+	for i := range items {
+		item := &items[i]
+		if item.Kind == "message" && item.EventID == id {
+			return *item, true, nil
+		}
+	}
 	return storage.VoiceItem{}, false, nil
 }
 func (r *heldRecorder) VoiceReplyByEvent(id string) (storage.VoiceItem, bool, error) {
 	r.mu2.Lock()
 	defer r.mu2.Unlock()
-	if r.erased[id] { return storage.VoiceItem{}, false, storage.ErrVoiceItemErased }
-	for _, item := range r.all() { if item.Kind == "reply" && item.EventID == id { return item, true, nil } }
+	if r.erased[id] {
+		return storage.VoiceItem{}, false, storage.ErrVoiceItemErased
+	}
+	items := r.all()
+	for i := range items {
+		item := &items[i]
+		if item.Kind == "reply" && item.EventID == id {
+			return *item, true, nil
+		}
+	}
 	return storage.VoiceItem{}, false, nil
 }
 func (r *heldRecorder) eraseReplies() {
 	r.mu2.Lock()
 	defer r.mu2.Unlock()
-	r.fakeLoopRecorder.mu.Lock()
-	defer r.fakeLoopRecorder.mu.Unlock()
-	if r.erased == nil { r.erased = make(map[string]bool) }
-	for _, item := range r.items { if item.Kind == "reply" { r.erased[item.EventID] = true } }
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.erased == nil {
+		r.erased = make(map[string]bool)
+	}
+	for i := range r.items {
+		if r.items[i].Kind == "reply" {
+			r.erased[r.items[i].EventID] = true
+		}
+	}
 	r.items = slices.DeleteFunc(r.items, func(item storage.VoiceItem) bool { return item.Kind == "reply" })
 }
 func (r *heldRecorder) ClearHeld(session string) error {
-	r.fakeLoopRecorder.mu.Lock()
-	defer r.fakeLoopRecorder.mu.Unlock()
-	for i := range r.items { if r.items[i].SessionID == session { r.items[i].Held = false } }
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.items {
+		if r.items[i].SessionID == session {
+			r.items[i].Held = false
+		}
+	}
 	return nil
 }
 
-type sendingTools struct { *fakeLoopTools; sending bool }
+type sendingTools struct {
+	*fakeLoopTools
+	sending bool
+}
+
 func (s *sendingTools) Sending() bool { return s.sending }
 
 func heldRig(t *testing.T) (*loopRig, *heldRecorder, *fakeWaitingLight) {
@@ -72,135 +113,252 @@ func heldRig(t *testing.T) (*loopRig, *heldRecorder, *fakeWaitingLight) {
 	light := &fakeWaitingLight{}
 	var rec *heldRecorder
 	r := newLoopRig(t, true, func(c *LoopConfig, r *loopRig) {
-		rec = &heldRecorder{fakeLoopRecorder:r.rec}; c.Recorder = rec; c.Waiting = light; c.Red = func() bool { return true }
+		rec = &heldRecorder{fakeLoopRecorder: r.rec}
+		c.Recorder = rec
+		c.Waiting = light
+		c.Red = func() bool { return true }
 	})
 	return r, rec, light
 }
-func message() *envoy.Message { return &envoy.Message{EventID:"reply-1", SourceSession:"agent-1", Text:"The bridge is ready.", IssuedAt:loopBase} }
+func message() *envoy.Message {
+	return &envoy.Message{EventID: "reply-1", SourceSession: "agent-1", Text: "The bridge is ready.", IssuedAt: loopBase}
+}
 func heldRows(rec *heldRecorder) []storage.VoiceItem {
 	var out []storage.VoiceItem
-	for _, item := range rec.all() { if item.Held { out = append(out, item) } }
+	items := rec.all()
+	for i := range items {
+		if items[i].Held {
+			out = append(out, items[i])
+		}
+	}
 	return out
 }
 func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
-	id, _, _ := rec.AddVoiceItem(storage.VoiceItem{SessionID:"sess-1", Kind:"message", EventID:"ask-1", Exchange:1, At:loopBase})
-	m := message(); m.InReplyTo = "ask-1"
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
+	id, _, _ := rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", EventID: "ask-1", Exchange: 1, At: loopBase})
+	m := message()
+	m.InReplyTo = "ask-1"
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
 	rows := heldRows(rec)
-	if len(rows) != 1 || rows[0].ReplyTo == nil || *rows[0].ReplyTo != id || rows[0].Text != m.Text { t.Fatalf("held replies: %+v", rows) }
-	if !light.lit() { t.Fatal("answer did not light LED 2") }
-	eventually(t, "answer context", func() bool { return slices.ContainsFunc(c.contextsNow(), func(s string) bool { return strings.Contains(s, m.Text) }) })
+	if len(rows) != 1 || rows[0].ReplyTo == nil || *rows[0].ReplyTo != id || rows[0].Text != m.Text {
+		t.Fatalf("held replies: %+v", rows)
+	}
+	if !light.lit() {
+		t.Fatal("answer did not light LED 2")
+	}
+	eventually(t, "answer context", func() bool {
+		return slices.ContainsFunc(c.contextsNow(), func(s string) bool { return strings.Contains(s, m.Text) })
+	})
 	eventually(t, "answer sound", func() bool { return r.count("answer_chime") == 1 })
-	r.clock.Advance(60*time.Second)
-	if light.lit() { t.Fatal("LED 2 still on after 60 seconds") }
+	r.clock.Advance(60 * time.Second)
+	if light.lit() {
+		t.Fatal("LED 2 still on after 60 seconds")
+	}
 }
 func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
 	m := message()
-	c.mu.Lock(); c.contextError = m.Text; c.mu.Unlock()
-	if err := r.l.Deliver(context.Background(), m); err == nil { t.Fatal("failed context acknowledged") }
-	if rows := heldRows(rec); len(rows) != 1 { t.Fatalf("first insert: %+v", rows) }
+	c.mu.Lock()
+	c.contextError = m.Text
+	c.mu.Unlock()
+	if err := r.l.Deliver(context.Background(), m); err == nil {
+		t.Fatal("failed context acknowledged")
+	}
+	if rows := heldRows(rec); len(rows) != 1 {
+		t.Fatalf("first insert: %+v", rows)
+	}
 	eventually(t, "first answer sound", func() bool { return r.count("answer_chime") == 1 })
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
-	if rows := heldRows(rec); len(rows) != 1 { t.Fatalf("duplicate replies: %+v", rows) }
-	if got := light.callsCopy(); len(got) != 1 { t.Fatalf("duplicate flashed LED: %v", got) }
-	if got := r.count("answer_chime"); got != 1 { t.Fatalf("answer sound played %d times", got) }
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if rows := heldRows(rec); len(rows) != 1 {
+		t.Fatalf("duplicate replies: %+v", rows)
+	}
+	if got := light.callsCopy(); len(got) != 1 {
+		t.Fatalf("duplicate flashed LED: %v", got)
+	}
+	if got := r.count("answer_chime"); got != 1 {
+		t.Fatalf("answer sound played %d times", got)
+	}
 	var count int
-	for _, text := range c.contextsNow() { if strings.Contains(text, m.Text) { count++ } }
-	if count != 2 { t.Fatalf("context called %d times, want failed attempt and retry", count) }
+	for _, text := range c.contextsNow() {
+		if strings.Contains(text, m.Text) {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Fatalf("context called %d times, want failed attempt and retry", count)
+	}
 }
 func TestHeldResultsEndWithTheRecorderSession(t *testing.T) {
 	r, rec, _ := heldRig(t)
-	if err := r.l.Deliver(context.Background(), message()); err != nil { t.Fatal(err) }
+	if err := r.l.Deliver(context.Background(), message()); err != nil {
+		t.Fatal(err)
+	}
 	c := r.wake("what is held")
-	if len(c.start.Seed.Held) != 1 { t.Fatalf("seed: %+v", c.start.Seed.Held) }
-	r.endSession(); drainRecord(t, r)
-	if rows := heldRows(rec); len(rows) != 0 { t.Fatalf("held after end: %+v", rows) }
+	if len(c.start.Seed.Held) != 1 {
+		t.Fatalf("seed: %+v", c.start.Seed.Held)
+	}
+	r.endSession()
+	drainRecord(t, r)
+	if rows := heldRows(rec); len(rows) != 0 {
+		t.Fatalf("held after end: %+v", rows)
+	}
 }
 func TestOldSessionEndDoesNotExtinguishNewSessionResult(t *testing.T) {
 	r, _, light := heldRig(t)
 	r.startSession("sess-2")
-	if err := r.l.Deliver(context.Background(), message()); err != nil { t.Fatal(err) }
+	if err := r.l.Deliver(context.Background(), message()); err != nil {
+		t.Fatal(err)
+	}
 	r.l.SessionEnded("sess-1")
-	if !light.lit() { t.Fatal("old session end extinguished the new session's result") }
+	if !light.lit() {
+		t.Fatal("old session end extinguished the new session's result")
+	}
 }
 func TestAReplyAfterTheSessionEndedIsNotHeld(t *testing.T) {
 	r, rec, _ := heldRig(t)
-	id, _, _ := rec.AddVoiceItem(storage.VoiceItem{SessionID:"sess-1", Kind:"message", EventID:"ask-1", Exchange:2, At:loopBase})
-	r.endSession(); m := message(); m.InReplyTo = "ask-1"
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
+	id, _, _ := rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", EventID: "ask-1", Exchange: 2, At: loopBase})
+	r.endSession()
+	m := message()
+	m.InReplyTo = "ask-1"
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
 	rows := rec.rows("reply")
-	if len(rows) != 1 || rows[0].Held || rows[0].ReplyTo == nil || *rows[0].ReplyTo != id { t.Fatalf("late reply: %+v", rows) }
+	if len(rows) != 1 || rows[0].Held || rows[0].ReplyTo == nil || *rows[0].ReplyTo != id {
+		t.Fatalf("late reply: %+v", rows)
+	}
 }
 func TestAMessageWithNoMeetingIsAnsweredAndNotStored(t *testing.T) {
 	var notice string
 	r, rec, _ := heldRig(t)
-	r.l.cfg.Notice = func(_ context.Context, to, reply, text string) error { notice = to+" "+reply+" "+text; return nil }
-	r.endSession(); m := message()
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
-	if len(rec.rows("reply")) != 0 || !strings.Contains(notice, "nobody heard") || !strings.Contains(notice, m.EventID) { t.Fatalf("notice %q, rows %+v", notice, rec.rows("reply")) }
+	r.l.cfg.Notice = func(_ context.Context, to, reply, text string) error {
+		notice = to + " " + reply + " " + text
+		return nil
+	}
+	r.endSession()
+	m := message()
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.rows("reply")) != 0 || !strings.Contains(notice, "nobody heard") || !strings.Contains(notice, m.EventID) {
+		t.Fatalf("notice %q, rows %+v", notice, rec.rows("reply"))
+	}
 }
 func TestFailedNoticeIsNotAcked(t *testing.T) {
 	r, _, _ := heldRig(t)
 	r.l.cfg.Notice = func(context.Context, string, string, string) error { return errors.New("notice unavailable") }
 	r.endSession()
-	if err := r.l.Deliver(context.Background(), message()); err == nil { t.Fatal("failed notice acknowledged") }
+	if err := r.l.Deliver(context.Background(), message()); err == nil {
+		t.Fatal("failed notice acknowledged")
+	}
 }
 func TestAMessageTheStoreCannotWriteIsNotAcked(t *testing.T) {
-	r, rec, _ := heldRig(t); rec.fail = true
-	if err := r.l.Deliver(context.Background(), message()); err == nil { t.Fatal("write failure acknowledged") }
+	r, rec, _ := heldRig(t)
+	rec.fail = true
+	if err := r.l.Deliver(context.Background(), message()); err == nil {
+		t.Fatal("write failure acknowledged")
+	}
 }
 func TestAReplyToAnUnknownMessageIsNotHeldAndTheSenderIsTold(t *testing.T) {
-	r, rec, _ := heldRig(t); var notice string
+	r, rec, _ := heldRig(t)
+	var notice string
 	r.l.cfg.Notice = func(_ context.Context, _, _, text string) error { notice = text; return nil }
-	m := message(); m.InReplyTo = "deleted-ask"
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
-	if len(rec.rows("reply")) != 0 || !strings.Contains(notice, "deleted") { t.Fatalf("notice %q rows %+v", notice, rec.rows("reply")) }
+	m := message()
+	m.InReplyTo = "deleted-ask"
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.rows("reply")) != 0 || !strings.Contains(notice, "deleted") {
+		t.Fatalf("notice %q rows %+v", notice, rec.rows("reply"))
+	}
 }
 func TestAReplyBeforeItsSendEndedIsNakked(t *testing.T) {
-	r, rec, _ := heldRig(t); r.l.cfg.Tools = &sendingTools{fakeLoopTools:r.tools, sending:true}
-	m := message(); m.InReplyTo = "ask-1"
-	if err := r.l.Deliver(context.Background(), m); err == nil { t.Fatal("unresolved reply acknowledged during send") }
-	if len(rec.rows("reply")) != 0 { t.Fatal("unresolved reply stored") }
+	r, rec, _ := heldRig(t)
+	r.l.cfg.Tools = &sendingTools{fakeLoopTools: r.tools, sending: true}
+	m := message()
+	m.InReplyTo = "ask-1"
+	if err := r.l.Deliver(context.Background(), m); err == nil {
+		t.Fatal("unresolved reply acknowledged during send")
+	}
+	if len(rec.rows("reply")) != 0 {
+		t.Fatal("unresolved reply stored")
+	}
 }
 func TestARowCommittedBetweenTheTwoReadsIsNotLost(t *testing.T) {
-	r, rec, _ := heldRig(t); r.l.cfg.Tools = &sendingTools{fakeLoopTools:r.tools, sending:true}
-	rec.beforeLookup = func() { rec.beforeLookup = nil; _, _, _ = rec.AddVoiceItem(storage.VoiceItem{SessionID:"sess-1", Kind:"message", EventID:"ask-1", At:loopBase}) }
-	m := message(); m.InReplyTo = "ask-1"
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
-	if len(heldRows(rec)) != 1 { t.Fatal("committed message was not found") }
+	r, rec, _ := heldRig(t)
+	r.l.cfg.Tools = &sendingTools{fakeLoopTools: r.tools, sending: true}
+	rec.beforeLookup = func() {
+		rec.beforeLookup = nil
+		_, _, _ = rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", EventID: "ask-1", At: loopBase})
+	}
+	m := message()
+	m.InReplyTo = "ask-1"
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if len(heldRows(rec)) != 1 {
+		t.Fatal("committed message was not found")
+	}
 }
 func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
-	r, rec, light := heldRig(t); c := r.wake("what happened")
-	c.setPending(1); r.quiet(); c.say(t, "The bridge is ready."); c.barrier(t)
-	r.clock.Advance(loopSaidSettle); drainRecord(t, r)
-	if !slices.ContainsFunc(heldRows(rec), func(i storage.VoiceItem) bool { return i.Text == "The bridge is ready." }) { t.Fatalf("late answer not held: %+v", rec.all()) }
-	if !light.lit() { t.Fatal("late answer did not light LED 2") }
+	r, rec, light := heldRig(t)
+	c := r.wake("what happened")
+	c.setPending(1)
+	r.quiet()
+	c.say(t, "The bridge is ready.")
+	c.barrier(t)
+	r.clock.Advance(loopSaidSettle)
+	drainRecord(t, r)
+	if !slices.ContainsFunc(heldRows(rec), func(i storage.VoiceItem) bool { return i.Text == "The bridge is ready." }) {
+		t.Fatalf("late answer not held: %+v", rec.all())
+	}
+	if !light.lit() {
+		t.Fatal("late answer did not light LED 2")
+	}
 	eventually(t, "late answer sound", func() bool { return r.count("answer_chime") == 1 })
-	_, dropped := c.spoken(); if !slices.Contains(dropped, "The bridge is ready.") { t.Fatalf("late audio was not dropped: %v", dropped) }
+	_, dropped := c.spoken()
+	if !slices.Contains(dropped, "The bridge is ready.") {
+		t.Fatalf("late audio was not dropped: %v", dropped)
+	}
 	r.hear("Wispr, go ahead", true)
 	eventually(t, "audio released for the next exchange", func() bool { return !c.isHeld() })
 	c.say(t, "The bridge is ready.")
 	played, _ := c.spoken()
-	if !slices.Contains(played, "The bridge is ready.") { t.Fatalf("answer did not play on go ahead: %v", played) }
-	if !slices.ContainsFunc(heldRows(rec), func(i storage.VoiceItem) bool { return i.Text == "The bridge is ready." }) { t.Fatal("spoken words incorrectly cleared the held result") }
+	if !slices.Contains(played, "The bridge is ready.") {
+		t.Fatalf("answer did not play on go ahead: %v", played)
+	}
+	if !slices.ContainsFunc(heldRows(rec), func(i storage.VoiceItem) bool { return i.Text == "The bridge is ready." }) {
+		t.Fatal("spoken words incorrectly cleared the held result")
+	}
 }
 
 func TestHeldAnswerSoundRequiresRedLight(t *testing.T) {
-	for _, tc := range []struct { name string; red func() bool }{
+	for _, tc := range []struct {
+		name string
+		red  func() bool
+	}{
 		{"false", func() bool { return false }},
 		{"unavailable", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, rec, _ := heldRig(t)
 			r.l.cfg.Red = tc.red
-			if err := r.l.Deliver(context.Background(), message()); err != nil { t.Fatal(err) }
-			if len(heldRows(rec)) != 1 { t.Fatal("result was not held") }
-			time.Sleep(100*time.Millisecond)
-			if n := r.count("answer_chime"); n != 0 { t.Fatalf("answer sound played %d times without red", n) }
+			if err := r.l.Deliver(context.Background(), message()); err != nil {
+				t.Fatal(err)
+			}
+			if len(heldRows(rec)) != 1 {
+				t.Fatal("result was not held")
+			}
+			time.Sleep(100 * time.Millisecond)
+			if n := r.count("answer_chime"); n != 0 {
+				t.Fatalf("answer sound played %d times without red", n)
+			}
 		})
 	}
 }
@@ -208,48 +366,87 @@ func TestHeldAnswerSoundRequiresRedLight(t *testing.T) {
 func TestRedeliveryAfterMeetingChangeDoesNotReachTheNewMeeting(t *testing.T) {
 	r, rec, _ := heldRig(t)
 	m := message()
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
-	r.endSession(); drainRecord(t, r)
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	r.endSession()
+	drainRecord(t, r)
 	r.startSession("sess-2")
 	c := r.wake("what happened")
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
-	if rows := rec.rows("reply"); len(rows) != 1 || rows[0].SessionID != "sess-1" { t.Fatalf("redelivered rows: %+v", rows) }
-	if slices.ContainsFunc(c.contextsNow(), func(s string) bool { return strings.Contains(s, m.Text) }) { t.Fatal("old meeting's answer reached new conversation") }
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if rows := rec.rows("reply"); len(rows) != 1 || rows[0].SessionID != "sess-1" {
+		t.Fatalf("redelivered rows: %+v", rows)
+	}
+	if slices.ContainsFunc(c.contextsNow(), func(s string) bool { return strings.Contains(s, m.Text) }) {
+		t.Fatal("old meeting's answer reached new conversation")
+	}
 }
 
 func TestDeletedReplyRedeliveryIsDropped(t *testing.T) {
-	r, rec, _ := heldRig(t); m := message()
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
-	rec.eraseReplies(); r.l.SessionsDeleted([]string{"sess-1"})
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatalf("erased event should be acknowledged: %v", err) }
-	if len(rec.rows("reply")) != 0 { t.Fatal("deleted reply was recreated") }
+	r, rec, _ := heldRig(t)
+	m := message()
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	rec.eraseReplies()
+	r.l.SessionsDeleted([]string{"sess-1"})
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatalf("erased event should be acknowledged: %v", err)
+	}
+	if len(rec.rows("reply")) != 0 {
+		t.Fatal("deleted reply was recreated")
+	}
 }
 
 func TestDeletedReplyWithNoMeetingIsNotNoticed(t *testing.T) {
-	r, rec, _ := heldRig(t); m := message(); notices := 0
+	r, rec, _ := heldRig(t)
+	m := message()
+	notices := 0
 	r.l.cfg.Notice = func(context.Context, string, string, string) error { notices++; return nil }
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
-	rec.eraseReplies(); r.endSession(); drainRecord(t, r)
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
-	if notices != 0 { t.Fatalf("erased reply produced %d notices", notices) }
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	rec.eraseReplies()
+	r.endSession()
+	drainRecord(t, r)
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if notices != 0 {
+		t.Fatalf("erased reply produced %d notices", notices)
+	}
 }
 
 func TestReplyErasedBetweenLookupAndInsertIsDropped(t *testing.T) {
-	r, rec, light := heldRig(t); c := r.wake("what happened")
+	r, rec, light := heldRig(t)
+	c := r.wake("what happened")
 	rec.eraseOnAdd = true
-	if err := r.l.Deliver(context.Background(), message()); err != nil { t.Fatal(err) }
+	if err := r.l.Deliver(context.Background(), message()); err != nil {
+		t.Fatal(err)
+	}
 	if len(rec.rows("reply")) != 0 || light.lit() || slices.ContainsFunc(c.contextsNow(), func(s string) bool { return strings.Contains(s, message().Text) }) {
 		t.Fatal("erased reply was recorded or announced")
 	}
 }
 
 func TestSegmentDeletionDoesNotDuplicateRetainedReply(t *testing.T) {
-	r, rec, _ := heldRig(t); m := message()
+	r, rec, _ := heldRig(t)
+	m := message()
 	c := r.wake("check the bridge")
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
 	before := len(c.contextsNow())
 	r.l.SegmentsDeleted("sess-1")
-	if err := r.l.Deliver(context.Background(), m); err != nil { t.Fatal(err) }
-	if rows := rec.rows("reply"); len(rows) != 1 { t.Fatalf("segment deletion duplicated retained reply: %+v", rows) }
-	if len(c.contextsNow()) != before { t.Fatal("reply re-entered a conversation invalidated by segment deletion") }
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if rows := rec.rows("reply"); len(rows) != 1 {
+		t.Fatalf("segment deletion duplicated retained reply: %+v", rows)
+	}
+	if len(c.contextsNow()) != before {
+		t.Fatal("reply re-entered a conversation invalidated by segment deletion")
+	}
 }

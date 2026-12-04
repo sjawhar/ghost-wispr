@@ -183,9 +183,10 @@ type lazyConcierge struct {
 	mu         sync.Mutex
 	c          *concierge.Concierge
 	stop       func(context.Context)
-	fwd        chan struct{} // closed to end c's forward
-	err        error         // why the last start failed
-	gen        int           // each turn-off and the shutdown change it
+	offDone    <-chan struct{} // last detached Concierge's cancellation
+	fwd        chan struct{}   // closed to end c's forward
+	err        error           // why the last start failed
+	gen        int             // each turn-off and the shutdown change it
 	closed     bool
 	off        bool // the voice is turned off: no call starts a Concierge
 }
@@ -204,6 +205,12 @@ func (l *lazyConcierge) start() (*concierge.Concierge, error) {
 	}
 	l.starting.Lock()
 	defer l.starting.Unlock()
+	l.mu.Lock()
+	offDone := l.offDone
+	l.mu.Unlock()
+	if offDone != nil {
+		<-offDone
+	}
 	if c, known, err := l.current(); known {
 		return c, err
 	}
@@ -273,6 +280,19 @@ func (l *lazyConcierge) followEnabled(on bool) {
 	go func() { _, _ = l.start() }()
 }
 
+// turnOffAsync detaches before returning, so a later turn-on cannot overtake
+// the off. The cancellation may wait for the store and is tracked by Stop.
+func (l *lazyConcierge) turnOffAsync() <-chan struct{} {
+	detached := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.haltWithSignal(context.Background(), false, detached)
+	}()
+	<-detached
+	return done
+}
+
 // halt stops the running Concierge, for a turn-off or, with shutdown, for
 // good. A turn-off first cancels the questions still working and tells their
 // holders (VoiceOff), while the Envoy session is open; a shutdown keeps them
@@ -285,8 +305,19 @@ func (l *lazyConcierge) followEnabled(on bool) {
 // they write once it closes, and is never closed under a statement they run
 // (storage).
 func (l *lazyConcierge) halt(ctx context.Context, shutdown bool) {
+	l.haltWithSignal(ctx, shutdown, nil)
+}
+
+func (l *lazyConcierge) haltWithSignal(ctx context.Context, shutdown bool, detached chan<- struct{}) {
+	signal := func() {
+		if detached != nil {
+			close(detached)
+			detached = nil
+		}
+	}
 	l.mu.Lock()
 	if l.closed {
+		signal()
 		l.mu.Unlock()
 		return
 	}
@@ -299,6 +330,9 @@ func (l *lazyConcierge) halt(ctx context.Context, shutdown bool) {
 		// Counted under mu: a shutdown that comes after it sees it.
 		l.turningOff.Add(1)
 		defer l.turningOff.Done()
+		done := make(chan struct{})
+		l.offDone = done
+		defer close(done)
 	}
 	l.mu.Unlock()
 	if c != nil {
@@ -306,11 +340,13 @@ func (l *lazyConcierge) halt(ctx context.Context, shutdown bool) {
 			l.onStart(nil)
 		}
 		close(fwd)
+		signal()
 		if !shutdown {
 			c.VoiceOff()
 		}
 		stop(ctx)
 	}
+	signal()
 	if shutdown {
 		l.waitForStartsAndTurnOffs(ctx)
 	}

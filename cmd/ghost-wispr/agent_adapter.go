@@ -19,7 +19,9 @@ type unitAgents struct {
 }
 
 func newUnitAgents(cfg *config.Config, lifetime *envoyLifetime, logger *slog.Logger) *unitAgents {
-	if cfg.Concierge.EnvoyURL == "" { return nil }
+	if cfg.Concierge.EnvoyURL == "" {
+		return nil
+	}
 	listener, err := envoy.NewListener(cfg.Concierge.EnvoyURL, newEnvoyHTTP(logger))
 	if err != nil {
 		logger.Warn("envoy: cannot configure agent functions", "error", err)
@@ -29,44 +31,62 @@ func newUnitAgents(cfg *config.Config, lifetime *envoyLifetime, logger *slog.Log
 
 func (a *unitAgents) session() (envoySession, error) {
 	if a != nil && a.lifetime != nil {
-		if s := a.lifetime.current(); s != nil { return s, nil }
+		if s := a.lifetime.current(); s != nil {
+			return s, nil
+		}
 	}
 	return nil, fmt.Errorf("envoy session is not open: %w", dispatch.ErrUnreachable)
 }
 
 func (a *unitAgents) ID() string {
 	s, err := a.session()
-	if err != nil { return "" }
+	if err != nil {
+		return ""
+	}
 	return s.ID()
 }
 
 func (a *unitAgents) Lookup(ctx context.Context, id string) (envoy.SessionInfo, error) {
 	s, err := a.session()
-	if err != nil { return envoy.SessionInfo{}, err }
+	if err != nil {
+		return envoy.SessionInfo{}, err
+	}
 	return s.Lookup(ctx, id)
 }
 
 func (a *unitAgents) Sessions(ctx context.Context, title, dir string) ([]envoy.ListedSession, error) {
-	if _, err := a.session(); err != nil { return nil, err }
-	if a.listener == nil { return nil, fmt.Errorf("envoy listener is not configured: %w", dispatch.ErrUnreachable) }
+	if _, err := a.session(); err != nil {
+		return nil, err
+	}
+	if a.listener == nil {
+		return nil, fmt.Errorf("envoy listener is not configured: %w", dispatch.ErrUnreachable)
+	}
 	return a.listener.Sessions(ctx, title, dir)
 }
 
 func (a *unitAgents) Role(ctx context.Context, role string) (envoy.RoleHolder, error) {
-	if _, err := a.session(); err != nil { return envoy.RoleHolder{}, err }
-	if a.listener == nil { return envoy.RoleHolder{}, fmt.Errorf("envoy listener is not configured: %w", dispatch.ErrUnreachable) }
+	if _, err := a.session(); err != nil {
+		return envoy.RoleHolder{}, err
+	}
+	if a.listener == nil {
+		return envoy.RoleHolder{}, fmt.Errorf("envoy listener is not configured: %w", dispatch.ErrUnreachable)
+	}
 	return a.listener.Role(ctx, role)
 }
 
 func (a *unitAgents) Send(ctx context.Context, r *envoy.SendRequest) (envoy.SendResult, error) {
 	s, err := a.session()
-	if err != nil { return envoy.SendResult{}, err }
+	if err != nil {
+		return envoy.SendResult{}, err
+	}
 	return s.Send(ctx, r)
 }
 
 func (a *unitAgents) Publish(ctx context.Context, r *envoy.PublishRequest) (envoy.PublishResult, error) {
 	s, err := a.session()
-	if err != nil { return envoy.PublishResult{}, err }
+	if err != nil {
+		return envoy.PublishResult{}, err
+	}
 	return s.Publish(ctx, r)
 }
 

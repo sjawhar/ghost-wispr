@@ -29,7 +29,11 @@ func TestReplyEventIsUniqueAcrossRecordingSessions(t *testing.T) {
 func TestConcurrentReplyEventsAreStoredOnce(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	recordSessions(t, store, "old", "new")
-	type result struct { id int64; inserted bool; err error }
+	type result struct {
+		id       int64
+		inserted bool
+		err      error
+	}
 	results := make(chan result, 2)
 	start := make(chan struct{})
 	for _, session := range []string{"old", "new"} {

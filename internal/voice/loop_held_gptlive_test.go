@@ -14,58 +14,140 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
 
-type liveHeldRecord struct { mu sync.Mutex; rows []storage.VoiceItem }
+type liveHeldRecord struct {
+	mu   sync.Mutex
+	rows []storage.VoiceItem
+}
+
+//nolint:gocritic // The Recorder interface takes VoiceItem by value.
 func (r *liveHeldRecord) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
-	r.mu.Lock(); defer r.mu.Unlock()
-	for _, row := range r.rows { if item.Kind == "reply" && item.EventID != "" && row.Kind == "reply" && row.SessionID == item.SessionID && row.EventID == item.EventID { return row.ID, false, nil } }
-	item.ID = int64(len(r.rows)+1); r.rows = append(r.rows, item); return item.ID, true, nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.rows {
+		row := &r.rows[i]
+		if item.Kind == "reply" && item.EventID != "" && row.Kind == "reply" && row.EventID == item.EventID {
+			return row.ID, false, nil
+		}
+	}
+	item.ID = int64(len(r.rows) + 1)
+	r.rows = append(r.rows, item)
+	return item.ID, true, nil
 }
 func (*liveHeldRecord) SetVoiceItem(int64, string, string) error { return nil }
-func (r *liveHeldRecord) SetVoiceItemText(id int64, text string) error { r.mu.Lock(); defer r.mu.Unlock(); for i := range r.rows { if r.rows[i].ID == id { r.rows[i].Text = text } }; return nil }
-func (r *liveHeldRecord) VoiceItems(session string) ([]storage.VoiceItem, error) { r.mu.Lock(); defer r.mu.Unlock(); var rows []storage.VoiceItem; for _, row := range r.rows { if row.SessionID == session { rows = append(rows,row) } }; return rows,nil }
-func (r *liveHeldRecord) ClearHeld(session string) error { r.mu.Lock(); defer r.mu.Unlock(); for i := range r.rows { if r.rows[i].SessionID == session { r.rows[i].Held = false } }; return nil }
-func (r *liveHeldRecord) VoiceItemByEvent(id string) (storage.VoiceItem,bool,error) { r.mu.Lock(); defer r.mu.Unlock(); for _, row := range r.rows { if row.Kind == "message" && row.EventID == id { return row,true,nil } }; return storage.VoiceItem{},false,nil }
-func (r *liveHeldRecord) VoiceReplyByEvent(id string) (storage.VoiceItem,bool,error) { r.mu.Lock(); defer r.mu.Unlock(); for _, row := range r.rows { if row.Kind == "reply" && row.EventID == id { return row,true,nil } }; return storage.VoiceItem{},false,nil }
-func (r *liveHeldRecord) has(text string) bool { rows,_ := r.VoiceItems("sess-1"); return slices.ContainsFunc(rows,func(row storage.VoiceItem) bool { return row.Held && row.Text == text }) }
+func (r *liveHeldRecord) SetVoiceItemText(id int64, text string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.rows {
+		if r.rows[i].ID == id {
+			r.rows[i].Text = text
+		}
+	}
+	return nil
+}
+func (r *liveHeldRecord) VoiceItems(session string) ([]storage.VoiceItem, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var rows []storage.VoiceItem
+	for i := range r.rows {
+		if r.rows[i].SessionID == session {
+			rows = append(rows, r.rows[i])
+		}
+	}
+	return rows, nil
+}
+func (r *liveHeldRecord) ClearHeld(session string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.rows {
+		if r.rows[i].SessionID == session {
+			r.rows[i].Held = false
+		}
+	}
+	return nil
+}
+func (r *liveHeldRecord) VoiceItemByEvent(id string) (storage.VoiceItem, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.rows {
+		if r.rows[i].Kind == "message" && r.rows[i].EventID == id {
+			return r.rows[i], true, nil
+		}
+	}
+	return storage.VoiceItem{}, false, nil
+}
+func (r *liveHeldRecord) VoiceReplyByEvent(id string) (storage.VoiceItem, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.rows {
+		if r.rows[i].Kind == "reply" && r.rows[i].EventID == id {
+			return r.rows[i], true, nil
+		}
+	}
+	return storage.VoiceItem{}, false, nil
+}
+func (r *liveHeldRecord) has(text string) bool {
+	rows, _ := r.VoiceItems("sess-1")
+	return slices.ContainsFunc(rows, func(row storage.VoiceItem) bool { return row.Held && row.Text == text })
+}
 
-type liveHeldLight struct { mu sync.Mutex; on bool }
-func (l *liveHeldLight) On() { l.mu.Lock(); defer l.mu.Unlock(); l.on = true }
-func (l *liveHeldLight) Off() { l.mu.Lock(); defer l.mu.Unlock(); l.on = false }
+type liveHeldLight struct {
+	mu sync.Mutex
+	on bool
+}
+
+func (l *liveHeldLight) On()       { l.mu.Lock(); defer l.mu.Unlock(); l.on = true }
+func (l *liveHeldLight) Off()      { l.mu.Lock(); defer l.mu.Unlock(); l.on = false }
 func (l *liveHeldLight) lit() bool { l.mu.Lock(); defer l.mu.Unlock(); return l.on }
 
 func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 	rec, light := &liveHeldRecord{}, &liveHeldLight{}
 	r := newLiveRig(t, func(r *liveRig) { r.rec = rec; r.waiting = light })
 	c := r.wake("check the bridge")
-	_,_,_ = rec.AddVoiceItem(storage.VoiceItem{SessionID:"sess-1", Kind:"message", EventID:"ask-1", At:time.Now()})
-	m := &envoy.Message{EventID:"reply-1", SourceSession:"agent-1", InReplyTo:"ask-1", Text:"The bridge is ready."}
-	if err := r.l.Deliver(context.Background(),m); err != nil { t.Fatal(err) }
-	c.waitFor(t,"the reply in session.thinking.append",gptlivetest.SessionThinking,1)
-	waitUntil(t,"the reply's thinking text",func() bool { return slices.ContainsFunc(c.contexts(),func(s string) bool { return strings.Contains(s,m.Text) }) })
-	if !rec.has(m.Text) || !light.lit() { t.Fatalf("held=%v light=%v",rec.has(m.Text),light.lit()) }
+	_, _, _ = rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", EventID: "ask-1", At: time.Now()})
+	m := &envoy.Message{EventID: "reply-1", SourceSession: "agent-1", InReplyTo: "ask-1", Text: "The bridge is ready."}
+	if err := r.l.Deliver(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	c.waitFor(t, "the reply in session.thinking.append", gptlivetest.SessionThinking, 1)
+	waitUntil(t, "the reply's thinking text", func() bool {
+		return slices.ContainsFunc(c.contexts(), func(s string) bool { return strings.Contains(s, m.Text) })
+	})
+	if !rec.has(m.Text) || !light.lit() {
+		t.Fatalf("held=%v light=%v", rec.has(m.Text), light.lit())
+	}
 	waitUntil(t, "the answer sound", func() bool { return slices.Contains(r.timing(), "answer_chime") })
-	r.clock.Advance(60*time.Second)
-	if light.lit() { t.Fatal("LED 2 remained on past 60 seconds") }
+	r.clock.Advance(60 * time.Second)
+	if light.lit() {
+		t.Fatal("LED 2 remained on past 60 seconds")
+	}
 }
 
 func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	rec := &liveHeldRecord{}
-	r := newLiveRig(t,func(r *liveRig) { r.rec = rec })
+	r := newLiveRig(t, func(r *liveRig) { r.rec = rec })
 	c := r.wake("check the bridge")
-	c.DelegationCreated("d1","r1"); c.answer(t,"Let me check."); r.quiet()
-	waitUntil(t,"audio held after exchange",c.obs.held)
-	started := r.voiceStarts(); n := c.obs.count(voice.Said)
-	c.OutputTranscript("The bridge is ready."); c.OutputAudio(tone(100*time.Millisecond))
-	waitUntil(t,"late transcript",func() bool { return c.obs.count(voice.Said)>n })
+	c.DelegationCreated("d1", "r1")
+	c.answer(t, "Let me check.")
+	r.quiet()
+	waitUntil(t, "audio held after exchange", c.obs.held)
+	started := r.voiceStarts()
+	n := c.obs.count(voice.Said)
+	c.OutputTranscript("The bridge is ready.")
+	c.OutputAudio(tone(100 * time.Millisecond))
+	waitUntil(t, "late transcript", func() bool { return c.obs.count(voice.Said) > n })
 	r.clock.Advance(time.Second)
-	waitUntil(t,"held late answer",func() bool { return rec.has("The bridge is ready.") })
-	if r.voiceStarts() != started { t.Fatal("late answer audio played outside the exchange") }
+	waitUntil(t, "held late answer", func() bool { return rec.has("The bridge is ready.") })
+	if r.voiceStarts() != started {
+		t.Fatal("late answer audio played outside the exchange")
+	}
 	r.hear("Wispr, go ahead")
-	waitUntil(t,"audio released on wake",func() bool { return !c.obs.held() })
-	c.answer(t,"The bridge is ready.")
-	waitUntil(t,"answer plays on go ahead",func() bool { return r.voiceStarts()>started })
+	waitUntil(t, "audio released on wake", func() bool { return !c.obs.held() })
+	c.answer(t, "The bridge is ready.")
+	waitUntil(t, "answer plays on go ahead", func() bool { return r.voiceStarts() > started })
 	t.Run("control: audio plays after exchange", func(t *testing.T) {
 		got := droppedOutsideTheExchange(t, newLiveRig(t, func(r *liveRig) { r.ignoreHold = true }))
-		if !strings.Contains(got, "It ships on Friday.") { t.Fatalf("the control failed to name the leaked audio: %q", got) }
+		if !strings.Contains(got, "It ships on Friday.") {
+			t.Fatalf("the control failed to name the leaked audio: %q", got)
+		}
 	})
 }

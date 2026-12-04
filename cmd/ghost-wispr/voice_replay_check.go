@@ -333,11 +333,7 @@ func (r *requestRun) heldSpoken(target *corpusTarget) (bool, string) {
 	return false, "no held answer of " + target.String() + " was spoken in its span"
 }
 
-// noTell says why a tell_agent outcome cannot hold yet.
-const noTell = "the Concierge has no tell_agent yet: a send that asks no reply is a notice that ends, replaces or cancels a question, never an act"
-
 // actHolds reports whether an act of o's kind reached o's target in the span.
-// Only a question is an act today: ask_agent.
 func (r *requestRun) actHolds(o *corpusOutcome) (bool, string) {
 	var acts []string
 	for i := range r.sends {
@@ -355,11 +351,11 @@ func (r *requestRun) actHolds(o *corpusOutcome) (bool, string) {
 		why = "its span's sends were " + strings.Join(acts, ", ")
 	}
 	switch {
-	case o.Act == "tell_agent":
-		why += "; and " + noTell
+	case o.Act == "tell_agent" && o.Target.Role == "":
+		why += "; no tell_agent reached the target"
 	case o.Target.Role != "":
 		why += "; and no role publish can be recorded: the Concierge publishes to no role yet"
-	case o.Act != "ask_agent":
+	case o.Act != "ask_agent" && o.Act != "tell_agent":
 		why += "; and the replay records no act of kind " + o.Act + " yet"
 	}
 	return false, why

@@ -454,6 +454,16 @@ func (h *hardwareControl) lightRedMark() uint64 {
 	return h.light.redMark.Load()
 }
 
+// voiceRed uses the capture path's last successful confirmation and readback
+// generation. It never performs device I/O under the voice loop's lock.
+func (h *hardwareControl) voiceRed(capture *captureGate, mic interface{ IsOpen() bool }) bool {
+	if h == nil || h.stopped.Load() || h.light == nil || !h.light.confirmed.Load() {
+		return false
+	}
+	mark := capture.redMark.Load()
+	return capture.capturing(mic) && h.light.redMark.Load() == mark && h.light.offs.Load() == mark
+}
+
 // checkLight reads the light back, which counts it in lightOffs unless it is
 // red, so the gate's writer stops audio as soon as the light is off, whoever
 // turned it off.
@@ -711,7 +721,8 @@ type reconnectingLight struct {
 	offs atomic.Uint64
 	// redMark is offs as the last red confirmation left it, set under
 	// deviceMu, so no failure counted after the confirmation is in it.
-	redMark atomic.Uint64
+	redMark   atomic.Uint64
+	confirmed atomic.Bool
 }
 
 func (l *reconnectingLight) retryDelay() time.Duration {
@@ -996,6 +1007,7 @@ func (l *reconnectingLight) ConfirmRedWhile(before func() error) error {
 		return fmt.Errorf("%w: it reads %d,%d,%d", indicator.ErrNotRed, r, g, b)
 	}
 	l.redMark.Store(l.offs.Load())
+	l.confirmed.Store(true)
 	return nil
 }
 
@@ -1007,6 +1019,7 @@ func (l *reconnectingLight) Close() error {
 	if l.light == nil {
 		return nil
 	}
+	l.offs.Add(1)
 	err := l.light.Close()
 	l.light = nil
 	l.patternUnchecked = false

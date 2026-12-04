@@ -96,7 +96,9 @@ func TestLightStateRejectsInvalidLEDWithoutOpening(t *testing.T) {
 
 func TestLightStateLED2WithoutReaderIsUnknown(t *testing.T) {
 	original := openBlink1Command
-	openBlink1Command = func(string, string) (indicator.Light, error) { return &commandLightFake{colour: [3]uint8{255, 0, 0}}, nil }
+	openBlink1Command = func(string, string) (indicator.Light, error) {
+		return &commandLightFake{colour: [3]uint8{255, 0, 0}}, nil
+	}
 	t.Cleanup(func() { openBlink1Command = original })
 	var stdout, stderr bytes.Buffer
 	if code := runLightCommand([]string{"light-state", "--led", "2"}, &stdout, &stderr); code != 1 || stdout.String() != "unknown\n" {

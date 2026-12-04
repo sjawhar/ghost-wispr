@@ -145,14 +145,14 @@ type runningCall struct {
 type Set struct {
 	handlers map[string]handler
 
-	mu    sync.Mutex
-	hooks ActHooks
-	calls map[string]*runningCall
-	clock func() time.Time
-	actNumbers map[string]int
+	mu           sync.Mutex
+	hooks        ActHooks
+	calls        map[string]*runningCall
+	clock        func() time.Time
+	actNumbers   map[string]int
 	exchangeActs map[exchangeKey]int
-	hourActs []time.Time
-	sending int
+	hourActs     []time.Time
+	sending      int
 }
 
 // New returns the S1 read functions configured with their dependencies.
@@ -211,7 +211,7 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 			s.mu.Unlock()
 			return refusedResult("The act limit is five per exchange and thirty per hour.")
 		}
-		call.act = s.nextActLocked(call.SessionID)
+		call.act = s.nextAct(call.SessionID)
 	}
 	callCtx, cancel := context.WithCancel(ctx)
 	running := &runningCall{cancel: cancel}

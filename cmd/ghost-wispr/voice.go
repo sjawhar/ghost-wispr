@@ -102,8 +102,14 @@ func (l *voiceLink) Deliver(ctx context.Context, message *envoy.Message) error {
 	return errors.New("voice: the exchange loop is not ready")
 }
 
-// followVoiceEnabled is the settings hook of voice.enabled: turned off, the
-// voice stops at once, then its Concierge (R13).
+// The Concierge may first wait for an in-flight send, then send cancellation
+// notices, each with its 10 s send deadline. Reserve 5 s of the unit's 30 s
+// shutdown budget for Envoy's close.
+const voiceOffNoticeWait = min(2*10*time.Second, shutdownWait-5*time.Second)
+
+// followVoiceEnabled stops the voice immediately and gives the legacy
+// Concierge a bounded opportunity to send cancellation notices before Envoy
+// closes. A blocked store cannot keep Envoy registered indefinitely.
 func followVoiceEnabled(link *voiceLink, conc *lazyConcierge, session *envoyLifetime) func(*config.Config) {
 	return func(cfg *config.Config) {
 		link.EnabledChanged()
@@ -113,10 +119,16 @@ func followVoiceEnabled(link *voiceLink, conc *lazyConcierge, session *envoyLife
 			}
 			conc.followEnabled(true)
 		} else {
-			conc.followEnabled(false)
-			if session != nil {
-				session.followEnabled(false)
+			if session == nil {
+				conc.followEnabled(false)
+				return
 			}
+			done := conc.turnOffAsync()
+			select {
+			case <-done:
+			case <-time.After(voiceOffNoticeWait):
+			}
+			session.followEnabled(false)
 		}
 	}
 }

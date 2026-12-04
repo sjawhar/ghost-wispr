@@ -309,7 +309,7 @@ func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 	local := []string{"past_meetings", "transcript", "wispr_state"}
 	for _, tc := range []struct {
 		name, voice, token, url, envoyURL string
-		want []string
+		want                              []string
 	}{
 		{"GPT-Live, Dispatch and Envoy", config.VoiceEngineGPTLive, "dispatch-token", "https://dispatch.example.test", "https://envoy.example.test", all},
 		{"GPT-Live, no Dispatch token with Envoy", config.VoiceEngineGPTLive, "", "https://dispatch.example.test", "https://envoy.example.test", agentReads},
@@ -332,8 +332,12 @@ func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 			for _, f := range set.Functions() {
 				got = append(got, f.Name)
 				if f.Name == "agents" && tc.token == "" {
-					var schema struct { Properties map[string]json.RawMessage `json:"properties"` }
-					if err := json.Unmarshal(f.Parameters, &schema); err != nil { t.Fatal(err) }
+					var schema struct {
+						Properties map[string]json.RawMessage `json:"properties"`
+					}
+					if err := json.Unmarshal(f.Parameters, &schema); err != nil {
+						t.Fatal(err)
+					}
 					if schema.Properties["title"] == nil || schema.Properties["role"] == nil || schema.Properties["issue"] != nil {
 						t.Errorf("agents without Dispatch has properties %v, want title and role, not issue", schema.Properties)
 					}

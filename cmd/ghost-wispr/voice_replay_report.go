@@ -21,7 +21,7 @@ const requestSpanMax = 60 * time.Second
 const judgeContext = 2 * time.Minute
 
 // replayUnmeasured says, for the header, which outcomes cannot match yet.
-const replayUnmeasured = "tell_agent and role targets cannot match: today's Concierge has no tell_agent and publishes to no role, and a send that asks no reply is a notice that ends, replaces or cancels a question, never an act"
+const replayUnmeasured = "role targets cannot match: the replay's Concierge publishes to no role; a send that asks no reply is a cancellation notice, not an act"
 
 // replayDocument is a replay's report: --json prints it as it is.
 type replayDocument struct {

@@ -142,8 +142,8 @@ no session active, and the ALSA loopback loaded (sudo modprobe snd-aloop; docs/p
 Steps:
   exchange (default)  one question to GPT-Live (voice.engine gptlive, on the exchange loop):
                       voice_wake, voice_exchange_started and voice_spoken on /ws, a chime and speech
-                      from the speaker (on the loopback). Needs --question. --go-ahead is
-                      unsupported until slice 3 held results; it reports UNKNOWN without changes.
+                      from the speaker (on the loopback). Needs --question. To check held results,
+                      use ask-agent with --go-ahead.
   wake-sound          --calls N calls; wake_heard to the wake sound at the Jabra. Needs --question,
                       --rig-mic.
   reach               the Pi reaches Dispatch, the Envoy hub and its NATS port, and its own Envoy
@@ -336,7 +336,7 @@ case $step in
   *) usage_error "unknown step: $step" ;;
 esac
 if [[ $step == exchange && -n $go_ahead ]]; then
-  unknown 'exchange: --go-ahead needs slice 3 held results; not supported on GPT-Live in this build'
+  unknown 'exchange: --go-ahead is not supported by this step; use --step ask-agent'
 fi
 
 # need FLAG VALUE WHAT: collect what a step needs and was not given.
@@ -2545,6 +2545,114 @@ words_heard() {
   return 1
 }
 
+# answer_sound_matches SOUND: identify the answer chime's two G5-C6-E6 sequences in the
+# actual recording, not merely an onset near answer-ready. A mismatch is inconclusive: room
+# acoustics, noise, or speech overlapping the sound can hide the tones.
+answer_sound_matches() {
+  python3 - "$recording" "${sound_at[$1]}" "$sample_rate" <<'PY'
+import array
+import math
+import sys
+import wave
+
+path, start, rate = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+with wave.open(path, "rb") as wav:
+    if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or wav.getframerate() != rate:
+        sys.exit(1)
+    wav.setpos(start)
+    pcm = array.array("h", wav.readframes(round(rate * .56)))
+if sys.byteorder == "big":
+    pcm.byteswap()
+frequencies = (783.99, 1046.50, 1318.51)
+for offset, expected in ((.03, 0), (.11, 1), (.19, 2), (.36, 0), (.44, 1), (.52, 2)):
+    begin = round(offset * rate)
+    window = pcm[begin:begin + round(.02 * rate)]
+    if len(window) != round(.02 * rate):
+        sys.exit(1)
+    powers = []
+    for frequency in frequencies:
+        coefficient = 2 * math.cos(2 * math.pi * frequency / rate)
+        a = b = 0.0
+        for sample in window:
+            a, b = sample + coefficient * a - b, a
+        powers.append(a * a + b * b - coefficient * a * b)
+    if powers[expected] <= 0 or any(powers[expected] < 1.5 * power for i, power in enumerate(powers) if i != expected):
+        sys.exit(1)
+PY
+}
+# Compare each candidate with two independently played references from this recording.
+# Alignment and gain absorb device latency and level, while the reference pair bounds
+# repeatability. The result detects residuals above its reported fraction of chime RMS;
+# speech below that resolution is not ruled out.
+answer_sound_residual() {
+  python3 - "$recording" "$sample_rate" "${sound_at[$1]}" "${sound_at[$2]}" "${sound_at[$3]}" <<'PY'
+import array
+import math
+import sys
+import wave
+
+path, rate, *positions = sys.argv[1:]
+rate = int(rate)
+positions = list(map(int, positions))
+length = round(rate * .56)
+margin = round(rate * .006)
+with wave.open(path, "rb") as wav:
+    if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or wav.getframerate() != rate:
+        sys.exit(1)
+    clips = []
+    for position in positions:
+        if position < margin:
+            sys.exit(1)
+        wav.setpos(position - margin)
+        samples = array.array("h", wav.readframes(length + 2 * margin))
+        if sys.byteorder == "big":
+            samples.byteswap()
+        if len(samples) != length + 2 * margin:
+            sys.exit(1)
+        clips.append(samples)
+
+reference = clips[0][margin:margin + length]
+reference_power = sum(x * x for x in reference)
+if reference_power < length * 100 * 100:
+    sys.exit(1)
+def score(clip, shift, stride):
+    target = clip[margin + shift:margin + shift + length]
+    pairs = zip(reference[::stride], target[::stride])
+    dot = xx = yy = 0
+    for x, y in pairs:
+        dot += x * y
+        xx += x * x
+        yy += y * y
+    return dot / math.sqrt(xx * yy) if xx and yy else -1
+
+def residual(clip):
+    # Search coarse lags first, then refine at the recording's sample rate.
+    step = 4
+    coarse = max(range(-margin, margin + 1, step), key=lambda lag: score(clip, lag, step))
+    shifts = range(max(-margin, coarse - step), min(margin, coarse + step) + 1)
+    shift = max(shifts, key=lambda lag: score(clip, lag, 1))
+    target = clip[margin + shift:margin + shift + length]
+    gain = sum(x * y for x, y in zip(reference, target)) / reference_power
+    if gain < .5 or gain > 2:
+        return float("inf")
+    scale = math.sqrt(reference_power / length) * gain
+    block = max(1, round(rate * .04))
+    return max(math.sqrt(sum((target[j] - gain * reference[j]) ** 2
+                             for j in range(i, min(i + block, length))) / min(block, length - i)) / scale
+               for i in range(0, length, block))
+
+variation = residual(clips[1])
+observed = residual(clips[2])
+limit = max(.04, 3 * variation + .01)
+if not math.isfinite(variation) or limit > .12:
+    sys.exit(1)
+print(f"{observed:.4f} {limit:.4f}")
+if not math.isfinite(observed) or observed > limit:
+    sys.exit(1)
+PY
+}
+
+
 # Wait for both phases of LED 2's flash. An unreadable device is not evidence
 # that the light flashed.
 agent_flash() {
@@ -2582,9 +2690,17 @@ agent_reply_row() {
 step_ask_agent() {
   local envoy_url session probe_session pi_session body deadline record ready1 ready2 go1 go2 early1 early2 start1 start2 spoken1 spoken2 i
   local reply='The fictional bridge is ready.' tell='The fictional bridge has new information.'
+  local cal_from=() cal_to=() cal_until=() cal_sound=() residual residual_value residual_limit
   envoy_url=$(setting GHOST_WISPR_CONCIERGE_ENVOY_URL concierge envoy_url) \
     || unknown 'ask-agent: the unit names no Envoy URL'
   start_rig_run "$voice_gptlive"
+  for i in 0 1; do
+    play_alone answer
+    cal_from+=("$alone_from")
+    cal_to+=("$alone_to")
+    sleep 1
+    cal_until+=("$(now_ms)")
+  done
   probe_out="$work_dir/probe.out"
   timeout "$((answer_timeout + event_timeout * 4))" "$binary" agent-probe --envoy "$envoy_url" \
     --reply "$reply" --print --wait "$answer_timeout" >"$probe_out" 2>"$work_dir/probe.err" &
@@ -2615,6 +2731,8 @@ step_ask_agent() {
   ready1=$event_at
   agent_reply_row "$session" "$reply"
   agent_flash
+  # Let the 660 ms answer sound finish before the go-ahead opens the next exchange.
+  sleep 1
   play_clip go-ahead "$go_ahead"
   go1=$clip_ended; early1=$clip_end_early; start1=$clip_started
   spoken_after "$session" "$go1" $((go1 + event_timeout * 1000)) || fail 'ask-agent: no voice_spoken after the first go-ahead'
@@ -2629,22 +2747,63 @@ step_ask_agent() {
   ready2=$event_at
   agent_reply_row "$session" "$tell"
   agent_flash
+  sleep 1
   play_clip go-ahead "$go_ahead"
   go2=$clip_ended; early2=$clip_end_early; start2=$clip_started
   spoken_after "$session" "$go2" $((go2 + event_timeout * 1000)) || fail 'ask-agent: no voice_spoken after the second go-ahead'
   spoken2=$(mono_ms "$event_json")
   analyse_rig
-  local ready_times=("$ready1" "$ready2") clip_starts=("$start1" "$start2") limit
+  local ready_times=("$ready1" "$ready2") clip_starts=("$start1" "$start2") limit sound j
+  for i in 0 1; do
+    onset_between $((cal_from[i] - lead_ms)) $((cal_from[i] - lead_ms)) "${cal_to[i]}"
+    [[ $? == 0 && $maybe_sound == "$found_sound" ]] \
+      || unknown 'ask-agent: cannot identify the answer sound played alone for calibration'
+    sound=$found_sound
+    ((sound_off[sound] <= cal_until[i])) \
+      || unknown 'ask-agent: the calibration sound did not end before the next activity'
+    for j in "${!sound_on[@]}"; do
+      ((j == sound)) && continue
+      if ((sound_off[j] > cal_from[i] - lead_ms && sound_on_early[j] < cal_until[i])); then
+        unknown 'ask-agent: another sound may overlap the answer calibration'
+      fi
+    done
+    answer_sound_matches "$sound" \
+      || unknown 'ask-agent: the calibration does not contain the answer sound notes'
+    cal_sound+=("$sound")
+  done
   for i in 0 1; do
     deadline=${ready_times[i]}
     limit=$((deadline + sound_max_ms))
     ((clip_starts[i] < limit)) && limit=${clip_starts[i]}
     onset_between $((deadline - lead_ms)) $((deadline - lead_ms)) "$limit"
     case $? in
-      0) pass 'ask-agent: answer sound reached the Jabra' ;;
-      1) fail 'ask-agent: no answer sound at the Jabra' ;;
-      *) unknown 'ask-agent: cannot bound the answer sound at the Jabra' ;;
+      1)
+        ((recording_end_early >= limit)) || unknown 'ask-agent: recording ended before the answer sound window'
+        fail 'ask-agent: no answer sound at the Jabra'
+        ;;
+      2) unknown 'ask-agent: cannot bound the answer sound at the Jabra' ;;
     esac
+    [[ $maybe_sound == "$found_sound" ]] || unknown 'ask-agent: more than one sound may start in the answer sound window'
+    sound=$found_sound
+    # A longer sound can contain speech joined to the chime; a short one cannot establish
+    # all six notes. Do not turn either into evidence that the held answer stayed silent.
+    ((sound_len[sound] >= 530000 && sound_len[sound] <= 800000)) \
+      || unknown 'ask-agent: cannot distinguish the answer sound from speech at the Jabra'
+    answer_sound_matches "$sound" \
+      || unknown 'ask-agent: cannot distinguish the answer sound from speech at the Jabra'
+    for j in "${!sound_on[@]}"; do
+      ((j == sound)) && continue
+      if ((sound_off[j] > deadline - lead_ms && sound_on_early[j] < clip_starts[i])); then
+        unknown 'ask-agent: another sound may be speech before go-ahead'
+      fi
+    done
+    ((sound_off[sound] <= clip_starts[i])) \
+      || unknown 'ask-agent: the answer sound may overlap go-ahead'
+    residual=$(answer_sound_residual "${cal_sound[0]}" "${cal_sound[1]}" "$sound") \
+      || unknown 'ask-agent: calibration is unstable or the answer sound differs from the sound played alone'
+    read -r residual_value residual_limit <<<"$residual"
+    note "ask-agent: answer sound residual $residual_value of chime RMS, limit $residual_limit; speech below this resolution is not ruled out"
+    pass 'ask-agent: answer sound reached the Jabra'
   done
   if ! words_heard "$early1" "$go1" "$spoken1"; then
     [[ -z $found_sound ]] || unknown 'ask-agent: cannot bound the first answer after go-ahead'
@@ -3130,9 +3289,9 @@ play_alone() {
   rc=$?
   alone_to=$(now_ms)
   subcommand_missing "$rc" "$work_dir/play-sound.err" \
-    && unknown "playback-cancel: this build has no ghost-wispr play-sound, which plays the $1 sound alone to calibrate the rig"
+    && unknown "$step: this build has no ghost-wispr play-sound, which plays the $1 sound alone to calibrate the rig"
   ((rc == 0)) \
-    || unknown "playback-cancel: ghost-wispr play-sound $1 exited $rc, so the rig is not calibrated: $(head -c 300 "$work_dir/play-sound.err" | tr '\n' ' ')"
+    || unknown "$step: ghost-wispr play-sound $1 exited $rc, so the rig is not calibrated: $(head -c 300 "$work_dir/play-sound.err" | tr '\n' ' ')"
 }
 # calibration NAME FROM TO UNTIL NEXT LATER: how long the rig hears the NAME sound that play_alone
 # played from FROM to TO: the first sound that starts then, which must end, with no other sound

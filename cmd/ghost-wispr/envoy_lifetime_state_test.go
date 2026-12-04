@@ -14,7 +14,7 @@ import (
 
 type gatedEnvoyState struct {
 	envoy.AppState
-	key string
+	key     string
 	entered chan struct{}
 	release chan struct{}
 	blocked atomic.Bool
@@ -30,7 +30,7 @@ func (s *gatedEnvoyState) SetAppState(key, value string) error {
 
 type onceFailingEnvoyState struct {
 	envoy.AppState
-	reads atomic.Int32
+	reads  atomic.Int32
 	failed chan struct{}
 }
 

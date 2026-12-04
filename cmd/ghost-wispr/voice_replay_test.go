@@ -326,9 +326,8 @@ func TestReplayClockKeepsSpacingAfterAStoringDelay(t *testing.T) {
 // TestTheActCheckMarksAWrongTarget (c-replay-tool) fails if the code check
 // takes an act to another session than the one the corpus accepts, or a send
 // of another kind, for a useful one; the control, the accepted act to the
-// accepted session, must be useful. The act is ask_agent: today's Concierge
-// has no tell_agent, and a send that asks no reply is a notice
-// (TestANoticeIsNoTell).
+// accepted session, must be useful. An optional-reply tell and a no-reply
+// cancellation notice must not pass for an ask (TestReplayKeepsReplyPolicies).
 func TestTheActCheckMarksAWrongTarget(t *testing.T) {
 	to := time.Date(2026, 12, 1, 10, 0, 5, 0, time.UTC)
 	req := &corpusRequest{
@@ -336,18 +335,18 @@ func TestTheActCheckMarksAWrongTarget(t *testing.T) {
 		Said:     "Wispr, ask the agent on the tap whether it is merged.",
 		Outcomes: []corpusOutcome{{Act: "ask_agent", Target: &corpusTarget{Session: "agent-7"}}},
 	}
-	run := func(target string, noReply bool) *requestRun {
+	run := func(target string, reply envoy.Reply) *requestRun {
 		return &requestRun{from: req.From, to: to.Add(time.Minute), sends: []envoySend{{
-			At: to.Add(2 * time.Second), Target: target, Text: "Question: is the tap merged?", NoReply: noReply, EventID: "dry-1",
+			At: to.Add(2 * time.Second), Target: target, Text: "Question: is the tap merged?", Reply: reply, EventID: "dry-1",
 		}}}
 	}
-	if v := codeCheck(req, run("agent-9", false)); v.Useful || !strings.Contains(v.Why, "agent-9") {
+	if v := codeCheck(req, run("agent-9", envoy.ReplyRequired)); v.Useful || !strings.Contains(v.Why, "agent-9") {
 		t.Errorf("an ask_agent to agent-9 for a request that accepts one to agent-7: %+v, want not useful, naming agent-9", v)
 	}
-	if v := codeCheck(req, run("agent-7", true)); v.Useful {
+	if v := codeCheck(req, run("agent-7", envoy.ReplyNone)); v.Useful {
 		t.Errorf("a notice to agent-7 for a request that accepts an ask_agent: %+v, want not useful", v)
 	}
-	if v := codeCheck(req, run("agent-7", false)); !v.Useful {
+	if v := codeCheck(req, run("agent-7", envoy.ReplyRequired)); !v.Useful {
 		t.Errorf("the control, an ask_agent to agent-7: %+v, want useful", v)
 	}
 }
@@ -1231,7 +1230,9 @@ func TestAReplyFindsItsQuestionByIssueAndSender(t *testing.T) {
 		{"its issue asked of two other sessions", []storage.VoiceTask{task("dry-1", "ABC-12", "agent-8"), task("dry-2", "ABC-12", "agent-9")},
 			[]envoySend{send("dry-1", "agent-8", 0), send("dry-2", "agent-9", 1)}, "agent-old", ""},
 		{"a notice to its sender is no question", []storage.VoiceTask{task("dry-1", "ABC-12", "agent-8")},
-			[]envoySend{send("dry-1", "agent-8", 0), {At: at.Add(time.Second), Target: "agent-7", EventID: "dry-notice", NoReply: true}}, "agent-7", "dry-1"},
+			[]envoySend{send("dry-1", "agent-8", 0), {At: at.Add(time.Second), Target: "agent-7", EventID: "dry-notice", Reply: envoy.ReplyNone}}, "agent-7", "dry-1"},
+		{"an optional reply finds its tell", []storage.VoiceTask{task("dry-tell", "ABC-12", "agent-7")},
+			[]envoySend{{At: at, Target: "agent-7", EventID: "dry-tell", Reply: envoy.ReplyOptional}}, "agent-7", "dry-tell"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rig := routeRig(t, at, c.tasks, c.sends)
@@ -1298,7 +1299,7 @@ func TestAReplyBeforeTheRekeyFindsItsQuestion(t *testing.T) {
 // ask_agent.
 func TestANoticeIsNoTell(t *testing.T) {
 	now := time.Now()
-	notice := envoySend{At: now, Target: "agent-7", NoReply: true, InReplyTo: "old-question", Text: "Please do not answer my question about ABC-12: a newer question replaces it."}
+	notice := envoySend{At: now, Target: "agent-7", Reply: envoy.ReplyNone, InReplyTo: "old-question", Text: "Please do not answer my question about ABC-12: a newer question replaces it."}
 	run := &requestRun{from: now.Add(-time.Second), to: now.Add(time.Second), sends: []envoySend{notice}}
 	tell := &corpusRequest{Outcomes: []corpusOutcome{{Act: "tell_agent", Target: &corpusTarget{Issue: "ABC-12"}}}}
 	if got := codeCheck(tell, run); got.Useful || !strings.Contains(got.Why, "no tell_agent") {
@@ -1311,6 +1312,44 @@ func TestANoticeIsNoTell(t *testing.T) {
 	run.sends = []envoySend{{At: now, Target: "agent-7", EventID: "dry-1", Text: "Question about ABC-12: is it merged?"}}
 	if got := codeCheck(ask, run); !got.Useful {
 		t.Errorf("the control, a question to agent-7, is no ask_agent: %s", got.Why)
+	}
+}
+
+// TestReplayKeepsReplyPolicies distinguishes a question, a tell which accepts
+// a reply, and a cancellation notice across the dry send and scoring path.
+func TestReplayKeepsReplyPolicies(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply envoy.Reply
+		act   string
+	}{
+		{"question", envoy.ReplyRequired, "ask_agent"},
+		{"tell", envoy.ReplyOptional, "tell_agent"},
+		{"cancellation notice", envoy.ReplyNone, "notice"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := &replayLog{}
+			agents, err := newDryAgents(titleHub(t, "Tap worker").URL, log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := time.Now()
+			result, err := agents.Send(t.Context(), &envoy.SendRequest{Target: "agent-7", Message: "ABC-12 update", Reply: tc.reply})
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot := log.snapshot()
+			if len(snapshot.sends) != 1 || snapshot.sends[0].EventID != result.EventID || snapshot.sends[0].Reply != tc.reply {
+				t.Fatalf("dry sends = %+v, result = %+v; want one send with reply %v", snapshot.sends, result, tc.reply)
+			}
+			run := &requestRun{from: before, to: time.Now().Add(time.Second), sends: snapshot.sends}
+			for _, act := range []string{"ask_agent", "tell_agent"} {
+				req := &corpusRequest{Outcomes: []corpusOutcome{{Act: act, Target: &corpusTarget{Session: "agent-7"}}}}
+				if got := codeCheck(req, run); got.Useful != (act == tc.act) {
+					t.Errorf("%s scored %s = %+v", tc.name, act, got)
+				}
+			}
+		})
 	}
 }
 

@@ -71,6 +71,7 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$root/bin"
+cp -- "$repo_root/internal/wake/local/testdata/stop-vctk47.wav" "$root/bin/agent-speech.wav"
 readonly fakepi="$root/bin/fakepi.py"
 # The fake journalctl runs journal-records on every read, and the driver reads the journal every
 # 0.2 s while it waits: -race=false keeps a caller's GOFLAGS='-race' off this helper, whose race
@@ -98,6 +99,7 @@ import array
 import errno
 import fcntl
 import json
+import math
 import os
 import signal
 import re
@@ -106,6 +108,7 @@ import struct
 import subprocess
 import sys
 import time
+import wave
 from datetime import datetime, timezone
 
 STATE = os.environ.get("GW_FAKE_STATE", "")
@@ -962,8 +965,14 @@ def react(kind, key, start, end):
             emit(kind="probe", due=end + 300, step="received", fields={"from": "pi-session-1", "event": "request-1", "text": body})
             ready = end + 1200
             emit(kind="ws", due=ready, event={"type": "voice_answer_ready", "session_id": "session-1"})
-            if "agent-no-sound" not in SCENARIO:
-                emit(kind="sound", start=ready + 30, end=ready + 330, tag="answer-sound")
+            if "agent-speech-instead" in SCENARIO:
+                emit(kind="sound", start=ready + 30, end=ready + 690, tag="premature-speech")
+            elif "agent-no-sound" not in SCENARIO:
+                emit(kind="sound", start=ready + 30, end=ready + 690, tag="answer-sound")
+                if "agent-speech-after-sound" in SCENARIO:
+                    emit(kind="sound", start=ready + 900, end=ready + 1560, tag="premature-speech")
+                if "agent-speech-overlap" in SCENARIO:
+                    emit(kind="sound", start=ready + 30, end=ready + 690, tag="premature-speech")
         tag = "speech-%d" % n
         # The clip's true times, by the fake's own clock, beside the answer's tag: the self-test
         # checks the driver's intervals against them (true_fact_median).
@@ -1284,7 +1293,7 @@ def agent_probe(args):
         if "agent-no-second-ready" not in SCENARIO:
             emit(kind="ws", due=t, event={"type": "voice_answer_ready", "session_id": "session-1"})
         if "agent-no-sound" not in SCENARIO:
-            emit(kind="sound", start=t + 30, end=t + 330, tag="tell-sound")
+            emit(kind="sound", start=t + 30, end=t + 690, tag="tell-sound")
         print(json.dumps({"step": "told", "to": "pi-session-1"}), flush=True)
         return 0
     print(json.dumps({"step": "registered", "session": "probe-session"}), flush=True)
@@ -1342,12 +1351,34 @@ def render(path):
             if item["kind"] in ("sound", "quiet"):
                 a, b = max(captured(item["start"]) * CLOCK, 0), min(captured(item["end"]) * CLOCK, duration)
                 if b > a:
-                    (sounds if item["kind"] == "sound" else quiets).append([a, b])
-        for qa, qb in quiets:
-            sounds = [piece for a, b in sounds for piece in ([[a, b]] if qb <= a or qa >= b else [p for p in ([a, qa], [qb, b]) if p[1] > p[0]])]
-        for a, b in sounds:
+                    (sounds if item["kind"] == "sound" else quiets).append([a, b, item.get("tag", ""), captured(item["start"]) * CLOCK])
+        for qa, qb, _, _ in quiets:
+            sounds = [piece for a, b, tag, origin in sounds for piece in ([[a, b, tag, origin]] if qb <= a or qa >= b else [p for p in ([a, qa, tag, origin], [qb, b, tag, origin]) if p[1] > p[0]])]
+        for a, b, tag, origin in sounds:
             first, last = round(a * 24), min(round(b * 24), count)
-            if last > first:
+            if last > first and tag in ("answer-sound", "tell-sound", "answer-calibration"):
+                notes = ((0, 783.99, .48), (.08, 1046.50, .48), (.16, 1318.51, .406),
+                         (.33, 783.99, .48), (.41, 1046.50, .48), (.49, 1318.51, .406))
+                for i in range(first, last):
+                    t = (i - round(origin * 24)) / 24000
+                    value = 0.0
+                    for at, hz, amp in notes:
+                        dt = t - at
+                        if dt >= 0:
+                            phase = 2 * math.pi * hz * dt
+                            value += amp * min(1, dt / .005) * math.exp(-dt / .09) * (.85 * math.sin(phase) + .15 * math.sin(2 * phase))
+                    samples[i] = int(max(-1, min(1, value)) * 20000)
+            elif last > first and tag == "premature-speech":
+                with wave.open(os.path.join(os.path.dirname(__file__), "agent-speech.wav"), "rb") as speech:
+                    pcm = array.array("h", speech.readframes(speech.getnframes()))
+                if sys.byteorder == "big":
+                    pcm.byteswap()
+                start = next((i for i, value in enumerate(pcm) if abs(value) > 2000), 0)
+                for i in range(first, last):
+                    index = start + (i - round(origin * 24)) * 2 // 3
+                    if 0 <= index < len(pcm):
+                        samples[i] = max(-32768, min(32767, samples[i] + pcm[index] * 3))
+            elif last > first:
                 tone = array.array("h", [SOUND_AMPLITUDE, -SOUND_AMPLITUDE]) * ((last - first + 1) // 2)
                 samples[first:last] = tone[:last - first]
     if sys.byteorder == "big":
@@ -2102,17 +2133,24 @@ def binary(args):
                 print(json.dumps({"ms_to_first_frame": ms + n % 3 + 0.4, "mip_opt_out": opt_out}))
         return 0
     if command == "play-sound":
-        # The wake or start sound, played once on the speaker as the voice plays it: the rig hears it
-        # from just after the command starts, and the command returns once the Output has closed its
-        # stream by itself, 300 ms after the sound's 240 ms.
-        heard = {"wake": wake_heard_ms, "start": start_heard_ms}
+        # The answer is also played alone for ask-agent's rig calibration.
+        heard = {"wake": wake_heard_ms, "start": start_heard_ms, "answer": lambda: 660}
         if len(args) != 2 or args[1] not in heard:
-            sys.stderr.write("fake binary: play-sound here plays only the wake or start sound, not %s\n" % " ".join(args[1:]))
+            sys.stderr.write("fake binary: unknown play-sound %s\n" % " ".join(args[1:]))
             return 1
         start = now_ms() + 20
-        emit(kind="sound", start=start, end=start + heard[args[1]](), tag="play-sound")
-        time.sleep(max(0, start + 240 + 300 - now_ms()) / 1000)
-        print(json.dumps({"sound": args[1], "ms": 240, "device": "J75"}))
+        duration = heard[args[1]]()
+        if not (args[1] == "answer" and "agent-no-calibration" in SCENARIO):
+            tag = "answer-calibration" if args[1] == "answer" else "play-sound"
+            if args[1] == "answer":
+                count = int(read("answer-calibrations") or "0") + 1
+                write("answer-calibrations", str(count))
+                if count == 2 and "agent-unstable-calibration" in SCENARIO:
+                    tag = "unstable-calibration"
+            emit(kind="sound", start=start, end=start + duration, tag=tag)
+        played_ms = 660 if args[1] == "answer" else 240
+        time.sleep(max(0, start + played_ms + 300 - now_ms()) / 1000)
+        print(json.dumps({"sound": args[1], "ms": played_ms, "device": "J75"}))
         return 0
     sys.stderr.write("usage: ghost-wispr <light-off|light-state>\n")
     return 2
@@ -2743,6 +2781,66 @@ expect_kept() {
   fi
 }
 
+# Run and check the ask-agent fixtures independently as well as in the full driver test.
+run_agent_cases() {
+  local agent_args="--step ask-agent --question @question.wav --request-words bridge --go-ahead @go-ahead.wav --rig-mic $rig --event-timeout 10 --answer-timeout 10"
+  local scenario
+  for scenario in speech-instead speech-after-sound speech-overlap no-calibration unstable-calibration no-pointer no-row light-still light-unknown no-sound no-words no-second-ready; do
+    # shellcheck disable=SC2086
+    launch "agent-$scenario" "ask-agent,agent-$scenario" yes -- $agent_args
+  done
+  # shellcheck disable=SC2086
+  launch agent-pass ask-agent yes -- $agent_args
+}
+
+check_agent_cases() {
+  local scenario
+  for scenario in speech-instead speech-after-sound speech-overlap; do
+    expect_rc "agent-$scenario" 1 2
+    expect_no_line "agent-$scenario" 'PASS: ask-agent: both answers were spoken after go-ahead'
+    expect_restored "agent-$scenario"
+  done
+  expect_no_line agent-speech-instead 'PASS: ask-agent: answer sound reached the Jabra'
+  expect_no_line agent-speech-overlap 'PASS: ask-agent: answer sound reached the Jabra'
+  for scenario in no-calibration unstable-calibration; do
+    expect_rc "agent-$scenario" 2
+    expect_line "agent-$scenario" 'UNKNOWN: ask-agent:'
+    expect_no_line "agent-$scenario" 'PASS: ask-agent: answer sound reached the Jabra'
+    expect_restored "agent-$scenario"
+  done
+  for scenario in no-pointer no-row light-still no-sound no-words no-second-ready; do
+    expect_rc "agent-$scenario" 1
+    expect_restored "agent-$scenario"
+  done
+  expect_line agent-no-pointer 'FAIL: ask-agent: request lacks its expected words or recording pointer'
+  expect_line agent-no-row 'FAIL: ask-agent: no message row for the probe'
+  expect_line agent-light-still 'FAIL: ask-agent: LED 2 did not flash green and off'
+  expect_line agent-no-sound 'FAIL: ask-agent: no answer sound at the Jabra'
+  expect_line agent-no-words 'FAIL: ask-agent: no first answer heard after go-ahead'
+  expect_line agent-no-second-ready 'FAIL: ask-agent: no answer-ready event for the unsolicited message'
+  expect_rc agent-light-unknown 2
+  expect_line agent-light-unknown 'UNKNOWN: ask-agent: cannot read LED 2'
+  expect_restored agent-light-unknown
+  expect_rc agent-pass 0
+  expect_line agent-pass 'PASS: ask-agent: probe received the request words and recording pointer'
+  expect_line agent-pass 'PASS: ask-agent: the message row names the probe'
+  expect_line agent-pass 'PASS: ask-agent: LED 2 flashed green and off'
+  expect_line agent-pass 'PASS: ask-agent: both answers were spoken after go-ahead'
+  expect_restored agent-pass
+}
+
+if [[ ${GW_TEST_ONLY:-} == ask-agent ]]; then
+  run_agent_cases
+  wait
+  check_agent_cases
+  if ((failures > 0)); then
+    printf 'ask-agent acceptance test: %d assertions failed\n' "$failures"
+    exit 1
+  fi
+  printf 'ask-agent acceptance test: 13 cases checked\n'
+  exit 0
+fi
+
 # ---- the runs ----
 
 # The exchange step (the default), on GPT-Live and the exchange loop: a full pass and its failures.
@@ -3304,13 +3402,7 @@ launch joined-slow-exit joined,slow-exit-mention yes -- $joined_args
 launch joined-spoken-slow-start joined,joined-spoken-during-clip,slow-aplay-go-ahead yes -- $joined_args
 # shellcheck disable=SC2086
 launch joined-told-slow-start joined,joined-told-during-clip,slow-aplay-go-ahead yes -- $joined_args
-readonly agent_args="--step ask-agent --question @question.wav --request-words bridge --go-ahead @go-ahead.wav --rig-mic $rig --event-timeout 10 --answer-timeout 10"
-# shellcheck disable=SC2086
-launch agent-pass ask-agent yes -- $agent_args
-for scenario in no-pointer no-row light-still light-unknown no-sound no-words no-second-ready; do
-  # shellcheck disable=SC2086
-  launch "agent-$scenario" "ask-agent,agent-$scenario" yes -- $agent_args
-done
+run_agent_cases
 wait
 
 # Every case's fake service lives until the test ends. One whose case has ended must neither
@@ -3469,9 +3561,9 @@ expect_rc exchange-no-gptlive 2
 expect_line exchange-no-gptlive 'UNKNOWN: exchange: this build refuses the voice: voice.engine "gptlive" is not in this build'
 expect_restored exchange-no-gptlive
 
-# Held results are not supported on GPT-Live until slice 3. Do not change the unit or play clips.
+# The exchange step does not check held results; ask-agent does.
 expect_rc go-ahead 2
-expect_line go-ahead 'UNKNOWN: exchange: --go-ahead needs slice 3 held results; not supported on GPT-Live in this build'
+expect_line go-ahead 'UNKNOWN: exchange: --go-ahead is not supported by this step; use --step ask-agent'
 expect_no_line go-ahead 'PASS: voice_answer_ready'
 expect_untouched go-ahead
 expect_no_leftovers go-ahead
@@ -4595,25 +4687,7 @@ else
   expect_no_line joined-words-slow-read "PASS: joined: the agent's words reached the Jabra"
 fi
 expect_restored joined-words-slow-read
-expect_rc agent-pass 0
-expect_line agent-pass 'PASS: ask-agent: probe received the request words and recording pointer'
-expect_line agent-pass 'PASS: ask-agent: the message row names the probe'
-expect_line agent-pass 'PASS: ask-agent: LED 2 flashed green and off'
-expect_line agent-pass 'PASS: ask-agent: both answers were spoken after go-ahead'
-expect_restored agent-pass
-for scenario in no-pointer no-row light-still no-sound no-words no-second-ready; do
-  expect_rc "agent-$scenario" 1
-  expect_restored "agent-$scenario"
-done
-expect_line agent-no-pointer 'FAIL: ask-agent: request lacks its expected words or recording pointer'
-expect_line agent-no-row 'FAIL: ask-agent: no message row for the probe'
-expect_line agent-light-still 'FAIL: ask-agent: LED 2 did not flash green and off'
-expect_line agent-no-sound 'FAIL: ask-agent: no answer sound at the Jabra'
-expect_line agent-no-words 'FAIL: ask-agent: no first answer heard after go-ahead'
-expect_line agent-no-second-ready 'FAIL: ask-agent: no answer-ready event for the unsolicited message'
-expect_rc agent-light-unknown 2
-expect_line agent-light-unknown 'UNKNOWN: ask-agent: cannot read LED 2'
-expect_restored agent-light-unknown
+check_agent_cases
 ((floor_cases > 0)) \
   || check_failed "no case was timed by the anchors' bound: in every floor case the fake arecord reported an overrun, so the run tested none of it"
 # Only the chime cases count, each in its own assertions after its chime-relative checks

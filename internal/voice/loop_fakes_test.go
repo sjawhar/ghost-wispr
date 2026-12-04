@@ -177,29 +177,29 @@ type fakeTalk struct {
 	endOnce sync.Once
 	lingers bool
 
-	mu         sync.Mutex
-	mutes      []bool
-	contexts   []string
+	mu           sync.Mutex
+	mutes        []bool
+	contexts     []string
 	contextError string
-	answers    []fakeAnswer
-	delivered  []fakeAnswer // answers completed without cancellation
-	held       bool
-	holds      []bool
-	pending    int
-	saved      []SeedTurn
-	closed     bool
-	closedAt   time.Time // real time
-	frames     []audio.Frame
-	audioEnded bool
-	played     []string
-	dropped    []string
-	speech     uint64
-	speaking   chan struct{} // closed to end play's tone
-	answerGate chan struct{} // while set, each Answer waits for it to close
-	answering  chan struct{} // gets a value as each gated Answer begins to wait
-	answerDone chan struct{} // when set, gets a value after each Answer returns
-	unmuteGate chan struct{} // while set, each Mute(false) waits for it to close
-	closeGate  chan struct{} // while set, Close waits for it to close
+	answers      []fakeAnswer
+	delivered    []fakeAnswer // answers completed without cancellation
+	held         bool
+	holds        []bool
+	pending      int
+	saved        []SeedTurn
+	closed       bool
+	closedAt     time.Time // real time
+	frames       []audio.Frame
+	audioEnded   bool
+	played       []string
+	dropped      []string
+	speech       uint64
+	speaking     chan struct{} // closed to end play's tone
+	answerGate   chan struct{} // while set, each Answer waits for it to close
+	answering    chan struct{} // gets a value as each gated Answer begins to wait
+	answerDone   chan struct{} // when set, gets a value after each Answer returns
+	unmuteGate   chan struct{} // while set, each Mute(false) waits for it to close
+	closeGate    chan struct{} // while set, Close waits for it to close
 }
 
 func newFakeTalk(s *Start, lingers bool, gate chan struct{}) *fakeTalk {

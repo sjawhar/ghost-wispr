@@ -666,6 +666,9 @@ OpenAI's `voice.gptlive.model`, through its backend model (`voice.backend_model`
 OpenAI's web search and the functions the unit runs for it: `dispatch_search` and `dispatch_read`
 read Dispatch with the unit's own token, `transcript` reads this recording session's transcript
 with speaker labels, `past_meetings` searches the summaries and titles of ended meetings, and
+`agents`, `ask_agent` and `tell_agent` find and message an agent over Envoy. A message carries the
+request, at most 300 characters from the room and a pointer to the recording's time range. A role
+receives it only while it has a live holder; an unresponsive session can still receive it.
 `wispr_state` says whether the unit records, what the physical recording light shows (`red`, `off`,
 `other`, `unknown` when its read fails, or `unavailable` without a configured light), which voice runs,
 the held results, and this section as GPT-Live's help. A wake opens GPT-Live's session, seeded with the
@@ -676,11 +679,14 @@ follow-up in those 10 s needs no wake phrase. Input stays open while GPT-Live sp
 can cut in: GPT-Live takes the turns, yields when someone speaks over it and stops on "Wispr, stop"
 by itself. GPT-Live's audio waits until the exchange loop installs the session's playback state.
 It plays only during an exchange: an answer that comes after its exchange ended is not played,
-and GPT-Live is told that the room has not heard it. The session closes after
+and GPT-Live is told that the room has not heard it. Agent replies and other messages to the unit
+also become held results. While recording, the answer sound plays and LED 2 flashes for up to
+60 seconds; ask "Wispr, go ahead" to hear a result. Held results stay available until the recording
+session ends. The session closes after
 2 minutes muted with nothing playing or pending, when the recording session ends, and when OpenAI
 ends it; the next wake opens a new one from what the unit saved. Other speech
 (`POST /api/tts/speak`) waits while an exchange is open. The session's page lists what the room
-said to Wispr and what Wispr said, and each function call with its status.
+said to Wispr and what Wispr said, each function call with its status, and messages with their replies.
 After a reconnect, the page clears its cached voice record before reading it again.
 An error during an exchange plays one error sound. Errors and session closes between exchanges
 do not sound in the room.
@@ -695,8 +701,8 @@ A pause interrupts pending deletion refusals as well as normal answers.
 The settings page turns the voice on or off and picks the voice and the text-to-speech provider, with no restart; the change
 applies from the next exchange. A change to GPT-Live preserves the preceding two minutes of room
 context, excluding detected echoes of Wispr's speech even after its exchange closes.
-With the voice off, the unit reads no wake phrase and runs no Concierge, and plays
-only the start sound and the error sound of a failed red check.
+With the voice off, the unit reads no wake phrase, closes its voice Envoy session and runs no
+Concierge. It plays only the start sound and the error sound of a failed red check.
 
 What the voice hears, and where the room's words go:
 
@@ -867,7 +873,7 @@ What the voice hears, and where the room's words go:
 | `voice.dgagent.provider` | `deepgram` with no `providers` | Voice C's provider, a `deepgram` one, whose key opens the Voice Agent |
 | `concierge.model` (`GHOST_WISPR_CONCIERGE_MODEL`) | — | The Concierge's provider/model, on a `vertex`, `gemini` or `openai` provider, such as `vertex/gemini-3.5-flash-lite`, or a model gateway's `gateway/claude-haiku-4-5` or `gateway/openai/gpt-5-mini`; without it voices A and C cannot answer |
 | `concierge.dispatch_url` (`GHOST_WISPR_CONCIERGE_DISPATCH_URL`), `GHOST_WISPR_DISPATCH_TOKEN` | — | Dispatch and the unit's own token, for the Concierge and for voice B's `dispatch_search` and `dispatch_read`; without both, voices A and C say they cannot reach Dispatch yet, and voice B gets no Dispatch function |
-| `concierge.envoy_url` (`GHOST_WISPR_CONCIERGE_ENVOY_URL`) | — | The Envoy listener the unit registers its session with, to ask an issue's agent. `envoy_enabled` does not turn this session off: it is for the events alone; without `concierge.envoy_url` the unit opens no Envoy session |
+| `concierge.envoy_url` (`GHOST_WISPR_CONCIERGE_ENVOY_URL`) | — | The Envoy listener the unit registers its voice session with while the voice is enabled. `envoy_enabled` controls session events, not this voice session. Without the URL, the unit opens no voice Envoy session or agent functions |
 
 ### Agents in a meeting
 

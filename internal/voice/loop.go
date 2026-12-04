@@ -43,7 +43,7 @@ type LoopConfig struct {
 	Waiting        WaitingLight
 	// Red reads the recording light and capture gate for answer sounds.
 	// A nil check fails closed.
-	Red            func() bool
+	Red func() bool
 	// Timing writes the voice timing log's lines (K4).
 	Timing func(event, sessionID string, at monoclock.Stamp, kv ...any)
 	// Notify sends the /ws voice events (K4).
@@ -151,27 +151,27 @@ type Loop struct {
 
 	unlisten []func()
 
-	mu       sync.Mutex
-	heldMu   sync.Mutex // serializes delivery with clearing a finished meeting
-	heldTimer loopTimer
+	mu             sync.Mutex
+	heldMu         sync.Mutex // serializes delivery with clearing a finished meeting
+	heldTimer      loopTimer
 	heldGeneration uint64
-	heldLit bool
-	heldFor string
-	later    []func() // run once mu is released (unlock)
-	closed   bool
-	off      bool
-	closings int
-	ex       *loopExchange // the open exchange; at most one is
-	floor    chan struct{} // closed once no exchange is open
-	talks    []*talk       // the voice's conversations, open or closing
-	numbers  map[string]int
-	recent   []TurnText
-	saved    []SeedTurn // the saved conversation of savedFor
-	savedFor string
-	own      []ownWords
-	ended    time.Time                // when the voice last stopped speaking
-	speeches map[uint64]*loopExchange // the Output's voice speeches, by number
-	sounds   map[*loopSound]struct{}  // sounds playing on the chime input
+	heldLit        bool
+	heldFor        string
+	later          []func() // run once mu is released (unlock)
+	closed         bool
+	off            bool
+	closings       int
+	ex             *loopExchange // the open exchange; at most one is
+	floor          chan struct{} // closed once no exchange is open
+	talks          []*talk       // the voice's conversations, open or closing
+	numbers        map[string]int
+	recent         []TurnText
+	saved          []SeedTurn // the saved conversation of savedFor
+	savedFor       string
+	own            []ownWords
+	ended          time.Time                // when the voice last stopped speaking
+	speeches       map[uint64]*loopExchange // the Output's voice speeches, by number
+	sounds         map[*loopSound]struct{}  // sounds playing on the chime input
 }
 
 // talk is one conversation of the voice.
@@ -517,7 +517,6 @@ func (l *Loop) Close() {
 	}
 }
 
-
 // consentLocked closes every conversation at once (R3), cancels the speaker
 // and the room audio, and leaves every later call refused. keep says a
 // conversation's turns may still be saved: its recorder session goes on.
@@ -572,6 +571,7 @@ func (l *Loop) offLocked() bool {
 	}
 	if !l.off {
 		l.off = true
+		l.clearHeldLightLocked()
 		for _, tk := range slices.Clone(l.talks) {
 			if tk.closing {
 				l.closeNowLocked(tk, true, rowDropped)
@@ -976,8 +976,10 @@ wait:
 			var items []storage.VoiceItem
 			items, seedErr = l.cfg.Recorder.VoiceItems(start.SessionID)
 			if seedErr == nil {
-				for _, item := range items {
-					if item.Held { start.Seed.Held = append(start.Seed.Held, item) }
+				for i := range items {
+					if items[i].Held {
+						start.Seed.Held = append(start.Seed.Held, items[i])
+					}
 				}
 			}
 		case <-tk.openCtx.Done():

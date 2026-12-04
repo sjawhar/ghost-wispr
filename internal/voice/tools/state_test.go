@@ -1,0 +1,72 @@
+package tools
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+)
+
+func TestWisprStateTracksOnlyUnansweredAsks(t *testing.T) {
+	store, err := storage.NewSQLiteStore(t.TempDir() + "/record.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)
+	if err := store.CreateSession("meeting-1", now); err != nil {
+		t.Fatal(err)
+	}
+	set := New(&Config{Agents: &agentFixture{}, Store: store, State: fakeState{}})
+	readState := func() ([]replyPending, []string) {
+		t.Helper()
+		result := runReadTool(t, set, "wispr_state", "meeting-1", map[string]string{})
+		if result.Status != StatusOK {
+			t.Fatalf("wispr_state: %+v", result)
+		}
+		output := decodeToolOutput[struct {
+			Pending []replyPending `json:"reply_pending"`
+			Held    []string       `json:"held_results"`
+		}](t, result)
+		return output.Pending, output.Held
+	}
+
+	// The two calls have the same target, text, timestamps and room quote;
+	// only their function name says whether a reply was requested.
+	for i, name := range []string{"tell_agent", "ask_agent"} {
+		call := agentCall(name, "worker", "Check the report", i+1)
+		if result := set.Run(context.Background(), call); result.Status != StatusOK {
+			t.Fatalf("%s: %+v", name, result)
+		}
+		pending, _ := readState()
+		if name == "tell_agent" && len(pending) != 0 {
+			t.Fatalf("tell without a reply appeared pending: %+v", pending)
+		}
+		if name == "ask_agent" && (len(pending) != 1 || pending[0].Target != "worker" || pending[0].EventID != "event-2") {
+			t.Fatalf("unanswered ask pending = %+v, want event-2", pending)
+		}
+	}
+
+	items, err := store.VoiceItems("meeting-1")
+	if err != nil || len(items) != 2 {
+		t.Fatalf("message rows = %+v, error = %v", items, err)
+	}
+	if items[0].Text != items[1].Text || items[0].Target != items[1].Target {
+		t.Fatalf("control messages differ: %+v", items)
+	}
+	if _, inserted, err := store.AddVoiceItem(storage.VoiceItem{
+		SessionID: "meeting-1", Exchange: 2, At: now, Kind: "reply",
+		ReplyTo: &items[1].ID, EventID: "reply-1", Text: "Report checked.", Held: true,
+	}); err != nil || !inserted {
+		t.Fatalf("store reply: inserted=%t, error=%v", inserted, err)
+	}
+	pending, held := readState()
+	if len(pending) != 0 {
+		t.Errorf("answered ask or tell still pending: %+v", pending)
+	}
+	if !slices.Equal(held, []string{"Report checked."}) {
+		t.Errorf("held results = %q, want the reply", held)
+	}
+}

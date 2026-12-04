@@ -2034,7 +2034,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			mark:        manager.SessionMark,
 			ofStart:     manager.SessionOfStart,
 			meeting:     manager.MeetingContext,
-			red:         func() bool { return capture.capturing(micStatus) },
+			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
 			segment:     joinedLink.OnSegment,
