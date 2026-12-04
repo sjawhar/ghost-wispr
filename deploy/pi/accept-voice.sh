@@ -6,9 +6,10 @@
 # speech the speaker plays, which it records from the loopback's other side.
 #
 # The microphone is the loopback in every step that plays sound, never the room. The steps that time
-# sound at the Jabra (wake-sound, scripted, barge-in, playback-cancel, joined, ask-agent) leave the speaker on
-# the Jabra and record it with the rig microphone beside it, after a person confirms the rig on the
-# terminal. Every step that changes the unit refuses to start unless it is paused with no session
+# sound at the Jabra (wake-sound, scripted, barge-in, playback-cancel, joined, ask-agent,
+# write-acts, pause-closes-vendors) leave the speaker on the Jabra and record it with the rig
+# microphone beside it, after a person confirms the rig on the terminal. Every step that changes
+# the unit refuses to start unless it is paused with no session
 # active, and afterwards puts back the .env byte for byte and the saved capture state it read first.
 # One step records the room: measure-echo, measurement 1, with a person at the Pi who tells the room
 # that a test recording runs, on the unit as it runs, its .env and its microphone untouched; it
