@@ -113,7 +113,8 @@ func (c *Client) Projects(ctx context.Context) ([]string, error) {
 	return keys, nil
 }
 
-// People returns people whose name or email contains query, ignoring case.
+// People matches names and emails case-insensitively. A person without a name
+// matches the email's local part or the complete email, not its domain alone.
 func (c *Client) People(ctx context.Context, query string) ([]Person, error) {
 	var people []Person
 	if err := c.get(ctx, "people", "/api/v1/people", nil, &people); err != nil {
@@ -122,7 +123,13 @@ func (c *Client) People(ctx context.Context, query string) ([]Person, error) {
 	query = strings.ToLower(strings.TrimSpace(query))
 	matches := make([]Person, 0)
 	for _, person := range people {
-		if strings.Contains(strings.ToLower(person.Name), query) || strings.Contains(strings.ToLower(person.Email), query) {
+		email := strings.ToLower(person.Email)
+		if person.Name == "" {
+			local, _, _ := strings.Cut(email, "@")
+			if strings.Contains(local, query) || email == query {
+				matches = append(matches, person)
+			}
+		} else if strings.Contains(strings.ToLower(person.Name), query) || strings.Contains(email, query) {
 			matches = append(matches, person)
 		}
 	}

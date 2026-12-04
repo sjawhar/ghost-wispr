@@ -33,6 +33,26 @@ func TestPeopleFiltersNamesAndEmailsWithoutChangingTheRequest(t *testing.T) {
 	}
 }
 
+func TestPeopleWithoutNamesMatchOnlyEmailLocalParts(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	fake.routes["/api/v1/people"] = func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"name":null,"email":"river@domain.example"}]`))
+	}
+	for _, tc := range []struct {
+		query string
+		want  []Person
+	}{
+		{"domain", []Person{}},
+		{"RIVER", []Person{{Name: "", Email: "river@domain.example"}}},
+		{"river@domain.example", []Person{{Name: "", Email: "river@domain.example"}}},
+	} {
+		got, err := client.People(context.Background(), tc.query)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("People(%q) = %#v, %v; want %#v", tc.query, got, err, tc.want)
+		}
+	}
+}
+
 func TestCreateIssueRequiresExplicitNullAssigneeAndRoute(t *testing.T) {
 	for _, tc := range []struct {
 		name, response string
