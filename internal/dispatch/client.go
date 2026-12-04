@@ -1,8 +1,5 @@
-// Package dispatch reads a Dispatch server's issue record: full-text search,
-// one issue with its claim, an issue's events newest first, and an issue's
-// documents. It writes nothing. Every call carries the unit's bearer token
-// (GHOST_WISPR_DISPATCH_TOKEN), a token with no scope, which these routes
-// accept.
+// Package dispatch reads and writes a Dispatch server's records using the
+// unit's bearer token. Writes also name the unit's current Envoy session.
 package dispatch
 
 import (
@@ -39,9 +36,10 @@ const maxAnswerBytes = 8 << 20
 
 // Client calls one Dispatch server.
 type Client struct {
-	base  *url.URL
-	token string
-	http  *http.Client
+	base        *url.URL
+	token       string
+	http        *http.Client
+	actorSource func() string
 }
 
 // NewClient returns a client for the server at baseURL (scheme and host, such
