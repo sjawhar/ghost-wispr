@@ -74,6 +74,7 @@ type voiceWriteView struct {
 	Act         string    `json:"act"`
 	Name        string    `json:"name"`
 	Status      string    `json:"status"`
+	Reason      string    `json:"reason,omitempty"`
 	Target      string    `json:"target"`
 	Link        string    `json:"link"`
 	Text        string    `json:"text"`
@@ -192,7 +193,7 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 			exchange := of(item)
 			exchange.Writes = append(exchange.Writes, voiceWriteView{
 				ID: item.ID, At: item.At, Act: item.Act, Name: item.Name, Status: item.Status,
-				Target: item.Target, Link: item.Link, Text: item.Text, LeftTheUnit: leftTheUnit(item.Status, item.Link, writeLeftTheUnit),
+				Target: item.Target, Link: item.Link, Text: item.Text, Reason: item.Reason, LeftTheUnit: leftTheUnit(item.Status, item.Link, writeLeftTheUnit),
 			})
 		case "message":
 			exchange := of(item)

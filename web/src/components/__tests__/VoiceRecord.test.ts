@@ -58,6 +58,16 @@ function show(sessionId: string, exchanges: VoiceExchange[], error = '') {
 describe('VoiceRecord', () => {
   afterEach(resetState)
 
+  it('shows the reason a write failed without replacing its text', () => {
+    const exchange = exchangeOfEachKind()
+    exchange.writes[0] = { ...exchange.writes[0], status: 'error', reason: 'DENIED' }
+    show('s1', [exchange])
+    render(VoiceRecord, { sessionId: 's1' })
+    const write = screen.getByTestId('voice-write')
+    expect(write.textContent).toContain('DENIED')
+    expect(write.textContent).toContain('Meeting notes')
+  })
+
   // Each kind of row shows in its exchange: what the room and the voice
   // said, each call with its status, each write with its link and each
   // message with its reply, and a reply that answers no message.

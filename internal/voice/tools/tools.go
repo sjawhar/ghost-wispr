@@ -98,7 +98,7 @@ type Store interface {
 	SegmentsBetween(string, time.Time, time.Time) ([]transcribe.Segment, error)
 	PastMeetings(string, int) ([]storage.PastMeeting, error)
 	AddVoiceItem(storage.VoiceItem) (int64, bool, error)
-	SetVoiceItem(int64, string, string) error
+	SetVoiceItem(int64, storage.VoiceItemUpdate) error
 	SetVoiceItemText(int64, string) error
 	VoiceItems(string) ([]storage.VoiceItem, error)
 }
@@ -127,6 +127,8 @@ type GitHub interface {
 
 // ActHooks lets the loop control a read-back act.
 type ActHooks struct {
+	Context        context.Context
+	ErrorSound     func()
 	HoldVoiceAudio func(bool)
 	OwnSpeech      func(text string)
 	Tell           func(context.Context, string) error
@@ -154,6 +156,11 @@ type Set struct {
 	hourActs     []time.Time
 	sending      int
 	acts         []Act
+	actHooks     map[string]ActHooks
+	actCancelled map[string]bool
+	activeAct    *runningAct
+	actRunning   bool
+	actAfter     func(time.Duration) <-chan time.Time
 	actConfig    *Config
 }
 
@@ -165,6 +172,8 @@ func New(cfg *Config) *Set {
 	set := &Set{
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
 		actNumbers: make(map[string]int), exchangeActs: make(map[exchangeKey]int),
+		actHooks: make(map[string]ActHooks), actCancelled: make(map[string]bool),
+		actAfter:  time.After,
 		clock:     cfg.Clock,
 		actConfig: cfg,
 	}
@@ -221,6 +230,13 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 	// their IDs, so concurrent calls enter the runner in allocation order.
 	if handler.function.Writes && call.Name != "ask_agent" && call.Name != "tell_agent" {
 		result := handler.run(ctx, &call)
+		if result.Status == StatusHeld && s.actConfig.Speak != nil {
+			s.actHooks[call.ID] = s.hooks
+			if !s.actRunning {
+				s.actRunning = true
+				go s.runActs()
+			}
+		}
 		s.mu.Unlock()
 		return result
 	}
@@ -244,11 +260,36 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 	return result
 }
 
-// Heard gives the act runner one room word. Acts are added in S4-3.
-func (*Set) Heard(string, time.Time) {}
+// Heard reports a room word with its capture time to the active act.
+func (s *Set) Heard(text string, spokenAt time.Time) {
+	if !containsCancel(text) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.activeAct
+	if a == nil || a.executing {
+		return
+	}
+	if a.ended.IsZero() {
+		a.pending = append(a.pending, spokenAt)
+		return
+	}
+	if !spokenAt.Before(a.ended) && !spokenAt.After(a.ended.Add(10*time.Second)) {
+		a.cancelled = true
+		select {
+		case a.wake <- struct{}{}:
+		default:
+		}
+	}
+}
 
-// Busy reports whether an act is active. Acts are added in S4-3.
-func (*Set) Busy() bool { return false }
+// Busy reports whether an act is queued or active.
+func (s *Set) Busy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.actRunning
+}
 
 // Sending reports whether an Envoy send is awaiting its message record.
 func (s *Set) Sending() bool {
@@ -264,10 +305,19 @@ func (s *Set) SetActHooks(hooks ActHooks) {
 	s.hooks = hooks
 }
 
-// Cancel stops a running function call. Queued acts are added in S4-3.
+// Cancel withdraws a function call or a write that has not run.
 func (s *Set) Cancel(callID string) {
 	s.mu.Lock()
 	running := s.calls[callID]
+	if a := s.activeAct; a != nil && a.id == callID && !a.executing {
+		a.cancelled = true
+		select {
+		case a.wake <- struct{}{}:
+		default:
+		}
+	} else if _, ok := s.actHooks[callID]; ok {
+		s.actCancelled[callID] = true
+	}
 	s.mu.Unlock()
 	if running != nil {
 		running.cancel()

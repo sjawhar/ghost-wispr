@@ -161,7 +161,7 @@ func TestSetVoiceItemRecordsStatusAndLink(t *testing.T) {
 		id           int64
 		status, link string
 	}{{call, "ok", ""}, {write, "done", "dispatch://INFRA-9/comment/c1"}, {write, "undone", ""}} {
-		if err := store.SetVoiceItem(set.id, set.status, set.link); err != nil {
+		if err := store.SetVoiceItem(set.id, VoiceItemUpdate{Status: set.status, Link: set.link}); err != nil {
 			t.Fatalf("SetVoiceItem(%d, %q, %q): %v", set.id, set.status, set.link, err)
 		}
 	}
@@ -172,7 +172,7 @@ func TestSetVoiceItemRecordsStatusAndLink(t *testing.T) {
 	if len(got) != 2 || got[0].Status != "ok" || got[0].Link != "" || got[1].Status != "undone" || got[1].Link != "dispatch://INFRA-9/comment/c1" {
 		t.Errorf("rows = %+v, want the call ok with no link and the write undone keeping its link", got)
 	}
-	if err := store.SetVoiceItem(write+100, "ok", ""); err == nil {
+	if err := store.SetVoiceItem(write+100, VoiceItemUpdate{Status: "ok"}); err == nil {
 		t.Error("SetVoiceItem of an id the record does not hold answered no error")
 	}
 }
@@ -197,6 +197,42 @@ func TestSetVoiceItemTextKeepsOneSaidRow(t *testing.T) {
 	item.ID, item.Text = id, "It ships Friday."
 	if !reflect.DeepEqual(rows[0], item) {
 		t.Fatalf("revised transcript = %+v, want %+v", rows[0], item)
+	}
+}
+
+// A write retains its text while its cancellation reason or refusal code is
+// updated; a late update cannot recreate a deleted write.
+func TestSetVoiceItemRecordsWriteReasons(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	recordSessions(t, store, "s1", "deleted")
+	paused := addVoiceItem(t, store, VoiceItem{SessionID: "s1", At: recordStarted, Kind: "write", Text: "comment"})
+	refused := addVoiceItem(t, store, VoiceItem{SessionID: "s1", At: recordStarted, Kind: "write", Text: "question"})
+	said := addVoiceItem(t, store, spokenItem("s1", "said", "spoken", recordStarted, recordStarted.Add(time.Second)))
+	gone := addVoiceItem(t, store, VoiceItem{SessionID: "deleted", At: recordStarted, Kind: "write"})
+	if _, err := store.DB().Exec("DELETE FROM sessions WHERE id = ?", "deleted"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetVoiceItem(paused, VoiceItemUpdate{Status: "cancelled", Reason: "paused"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetVoiceItem(refused, VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetVoiceItem(refused, VoiceItemUpdate{Text: "sent text"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetVoiceItem(said, VoiceItemUpdate{Text: "not a write"}); err == nil {
+		t.Fatal("updated said text through write update")
+	}
+	if err := store.SetVoiceItem(gone, VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err == nil {
+		t.Fatal("updated a deleted row")
+	}
+	rows, err := store.VoiceItems("s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 || rows[0].Reason != "paused" || rows[0].Text != "comment" || rows[1].Reason != "DENIED" || rows[1].Text != "sent text" || rows[2].Text != "spoken" {
+		t.Fatalf("rows %+v", rows)
 	}
 }
 
@@ -644,5 +680,34 @@ func TestVoiceRecordIDMigrationKeepsRowsAndNeverReusesTheirIDs(t *testing.T) {
 	next := addVoiceItem(t, store, spokenItem("next", "said", "new speech", recordStarted, recordStarted.Add(time.Second)))
 	if next <= reply.ID {
 		t.Fatalf("migration reused erased ids after restart: new %d, previous maximum %d", next, reply.ID)
+	}
+}
+
+// A database made before reasons existed keeps its write and can record one.
+func TestVoiceRecordReasonMigratesAnExistingDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	store, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordSessions(t, store, "s1")
+	id := addVoiceItem(t, store, VoiceItem{SessionID: "s1", At: recordStarted, Kind: "write", Text: "kept"})
+	if _, err := store.DB().Exec(`ALTER TABLE voice_record DROP COLUMN reason`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.SetVoiceItem(id, VoiceItemUpdate{Status: "cancelled", Reason: "paused"}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.VoiceItems("s1")
+	if err != nil || len(rows) != 1 || rows[0].Text != "kept" || rows[0].Reason != "paused" {
+		t.Fatalf("rows %+v, error %v", rows, err)
 	}
 }

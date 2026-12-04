@@ -100,7 +100,11 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 	if err := ctx.Err(); err != nil {
 		return Result{Status: StatusCancelled}
 	}
-	id, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{SessionID: a.SessionID, Exchange: a.Exchange, At: a.At, Kind: "write", Name: a.Kind, Act: a.ID, Status: string(StatusHeld), Target: a.Target})
+	text := ""
+	if a.Kind != "put_notes" && a.Kind != "undo" {
+		text = actText(&a, a.Body)
+	}
+	id, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{SessionID: a.SessionID, Exchange: a.Exchange, At: a.At, Kind: "write", Name: a.Kind, Act: a.ID, Status: string(StatusHeld), Target: a.Target, Text: text})
 	if err != nil {
 		return errorResult(err)
 	}
@@ -171,6 +175,13 @@ func attribution(a *Act) string {
 	return "written by Ghost Wispr at the request of " + name + ", in the meeting of " + date.Format("2006-01-02")
 }
 
+func actText(a *Act, body string) string {
+	if a.Kind == "ask_person" {
+		body = a.For + ": " + body
+	}
+	return body + "\n\n" + attribution(a)
+}
+
 // executeAct performs a queued operation after the runner's cancellation window.
 func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) {
 	cfg := s.actConfig
@@ -188,10 +199,10 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 			return dispatch.Created{}, err
 		}
 	}
-	if a.Kind == "ask_person" {
-		body = a.For + ": " + body
+	body = actText(a, body)
+	if err := cfg.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Text: body}); err != nil {
+		return dispatch.Created{}, err
 	}
-	body += "\n\n" + attribution(a)
 	switch a.Kind {
 	case "file_issue":
 		n := dispatch.NewIssue{Project: a.Project, Title: a.Title, Parent: a.Parent, Body: body}
@@ -199,6 +210,9 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 		if errors.Is(err, dispatch.ErrParentRefused) && n.Parent != "" {
 			n.Body = a.Body + "\n\nRequested parent: " + n.Parent + "\n\n" + attribution(a)
 			n.Parent = ""
+			if err := cfg.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Text: n.Body}); err != nil {
+				return dispatch.Created{}, err
+			}
 			return cfg.Writer.CreateIssue(ctx, n)
 		}
 		return created, err
@@ -218,6 +232,9 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 	}
 	if row.Kind == "message" {
 		text := "Withdrawn: ignore my message " + row.EventID
+		if err := s.actConfig.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Text: text}); err != nil {
+			return dispatch.Created{}, err
+		}
 		if role, ok := strings.CutPrefix(row.Target, "role:"); ok {
 			_, err = s.actConfig.Agents.Publish(ctx, &envoy.PublishRequest{Role: role, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: uuid.NewString()})
 		} else {
@@ -232,7 +249,11 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 	key := parts[0]
 	switch row.Name {
 	case "file_issue":
-		err = s.actConfig.Writer.CloseIssue(ctx, key, "filed in error by Wispr, undone in the room")
+		reason := "filed in error by Wispr, undone in the room"
+		if err := s.actConfig.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Text: reason}); err != nil {
+			return dispatch.Created{}, err
+		}
+		err = s.actConfig.Writer.CloseIssue(ctx, key, reason)
 	case "comment", "put_notes":
 		if len(parts) != 3 || parts[1] != "comment" || parts[2] == "" {
 			return dispatch.Created{}, errors.New("the comment link has no id")

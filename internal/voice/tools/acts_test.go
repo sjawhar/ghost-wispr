@@ -28,12 +28,20 @@ func (s *actStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
 	s.rows = append(s.rows, item)
 	return item.ID, true, nil
 }
-func (s *actStore) SetVoiceItem(id int64, status, link string) error {
+func (s *actStore) SetVoiceItem(id int64, u storage.VoiceItemUpdate) error {
 	for i := range s.rows {
 		if s.rows[i].ID == id {
-			s.rows[i].Status = status
-			if link != "" {
-				s.rows[i].Link = link
+			if u.Status != "" {
+				s.rows[i].Status = u.Status
+			}
+			if u.Reason != "" {
+				s.rows[i].Reason = u.Reason
+			}
+			if u.Text != "" && s.rows[i].Kind == "write" {
+				s.rows[i].Text = u.Text
+			}
+			if u.Link != "" {
+				s.rows[i].Link = u.Link
 			}
 			return nil
 		}
@@ -107,7 +115,7 @@ func performAct(t *testing.T, s *Set, store *actStore, a Act) dispatch.Created {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetVoiceItem(a.RowID, "ok", created.Link); err != nil {
+	if err := store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Status: "ok", Link: created.Link}); err != nil {
 		t.Fatal(err)
 	}
 	return created
@@ -364,7 +372,7 @@ func TestWriteIsRecordedAndQueuedBeforeItReturns(t *testing.T) {
 	if result.Status != StatusHeld || output.Status != "held for 10 s" || output.Act != "a1" || output.Note != "Wispr reads this write back to the room and says its key itself. Do not read it back or say a key." {
 		t.Fatalf("result %+v output %+v", result, output)
 	}
-	if len(store.rows) != 1 || store.rows[0].Act != "a1" || store.rows[0].Status != "held" || store.rows[0].Text != "" || len(writer.comments) != 0 {
+	if len(store.rows) != 1 || store.rows[0].Act != "a1" || store.rows[0].Status != "held" || !strings.HasPrefix(store.rows[0].Text, "secret\n\nwritten by Ghost Wispr") || len(writer.comments) != 0 {
 		t.Fatalf("rows %+v writes %+v", store.rows, writer.comments)
 	}
 	act, ok := set.dequeueAct()
@@ -397,5 +405,24 @@ func TestAskPersonResultNamesWhoReceivesTheAsk(t *testing.T) {
 	}
 	if got.Status != StatusHeld || !strings.Contains(result.WaitsOn, "assignee") || !strings.Contains(result.WaitsOn, "default") {
 		t.Fatal(got)
+	}
+}
+
+func TestTheRecordKeepsTheTextActuallySent(t *testing.T) {
+	w := &actWriter{refuseParent: true}
+	store := &actStore{}
+	s := New(&Config{Writer: w, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "actual meeting notes", nil }})
+	issue := heldAct(t, s, "file_issue", `{"project":"TEST","title":"release","body":"issue body","parent":"TEST-2"}`, 1)
+	if !strings.Contains(store.rows[0].Text, "issue body") {
+		t.Fatalf("held row %+v", store.rows[0])
+	}
+	performAct(t, s, store, issue)
+	if store.rows[0].Text != w.issues[1].Body || !strings.Contains(store.rows[0].Text, "Requested parent: TEST-2") {
+		t.Fatalf("fallback row %+v, sent %+v", store.rows[0], w.issues[1])
+	}
+	notes := heldAct(t, s, "put_notes", `{"issue":"TEST-1"}`, 2)
+	performAct(t, s, store, notes)
+	if store.rows[1].Text != w.comments[0] || !strings.Contains(store.rows[1].Text, "actual meeting notes") {
+		t.Fatalf("notes row %+v, sent %q", store.rows[1], w.comments[0])
 	}
 }
