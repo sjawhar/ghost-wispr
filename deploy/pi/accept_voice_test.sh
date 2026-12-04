@@ -2081,19 +2081,6 @@ def binary(args):
     if command == "agent-probe":
         return agent_probe(args[1:])
     if command == "light-state":
-        if args[1:] == ["--led", "2"]:
-            if "agent-light-unknown" in SCENARIO:
-                print("unknown")
-                return 1
-            if "agent-light-slow" in SCENARIO:
-                time.sleep(0.75)
-                print("red")
-                return 0
-            if "agent-light-still" in SCENARIO:
-                print("red")
-            else:
-                print("green" if now_ms() % 1000 < 500 else "off")
-            return 0
         # The blink(1) read back: red only while recording; light-dim is the c-states-pi negative
         # control, a light someone set to (200, 0, 0) by hand.
         if level() == "recording":
@@ -2320,12 +2307,25 @@ new_case() {
   chmod 0640 "$dir/deploy/.env"
   cp -- "$dir/deploy/.env" "$dir/env.original"
   printf '%s' "$config_yaml" >"$dir/deploy/ghost-wispr.yaml"
-  # The still-light control must sample a full flash period even when the
-  # larger Python fake takes time to start under load.
+  # Read LED 2 without starting Python: the driver must see both 500 ms
+  # phases even when process starts are slow on a loaded test machine.
   cat >"$dir/deploy/ghost-wispr" <<EOF
 #!/usr/bin/env bash
-if [[ \${1:-} == light-state && \${2:-} == --led && \${3:-} == 2 && \${GW_FAKE_SCENARIO:-} == *agent-light-still* ]]; then
-  printf 'red\n'
+if [[ \${1:-} == light-state && \${2:-} == --led && \${3:-} == 2 ]]; then
+  printf '%s\n' "\$*" >>"\$GW_FAKE_STATE/binary.log"
+  case \${GW_FAKE_SCENARIO:-} in
+    *agent-light-unknown*) printf 'unknown\n'; exit 1 ;;
+    *agent-light-slow*) sleep 0.75; printf 'red\n'; exit 0 ;;
+    *agent-light-still*) printf 'red\n'; exit 0 ;;
+  esac
+  read -r uptime _ </proc/uptime
+  seconds=\${uptime%%.*}
+  centiseconds=\${uptime#*.}
+  if (( (10#\$seconds * 100 + 10#\$centiseconds) % 100 < 50 )); then
+    printf 'green\n'
+  else
+    printf 'off\n'
+  fi
   exit 0
 fi
 exec python3 $(printf '%q' "$fakepi") binary "\$@"
@@ -2803,20 +2803,29 @@ expect_kept() {
 # Run and check the ask-agent fixtures independently as well as in the full driver test.
 run_agent_cases() {
   local agent_args="--step ask-agent --question @question.wav --request-words bridge --go-ahead @go-ahead.wav --rig-mic $rig --event-timeout 10 --answer-timeout 10"
+  # These cases test held-answer detection, not the capture buffer size. The
+  # 5 s fake buffer keeps scheduler stalls from hiding the faults under test.
   local scenario
   for scenario in speech-instead speech-after-sound speech-overlap speech-tail hidden-speech no-calibration unstable-calibration no-pointer no-row light-still light-unknown light-slow no-sound no-words no-second-ready; do
     # shellcheck disable=SC2086
-    launch "agent-$scenario" "ask-agent,agent-$scenario" yes -- $agent_args
+    launch "agent-$scenario" "ask-agent,agent-$scenario,capture-buffer-5000" yes -- $agent_args
   done
   # A real capture gap hides the same speech the no-gap case must reject.
   # shellcheck disable=SC2086
-  launch agent-gap-hidden-speech 'ask-agent,agent-hidden-speech,agent-gap-hidden-speech' yes -- $agent_args
+  launch agent-gap-hidden-speech 'ask-agent,agent-hidden-speech,agent-gap-hidden-speech,capture-buffer-5000' yes -- $agent_args
   # shellcheck disable=SC2086
-  launch agent-pass ask-agent yes -- $agent_args
+  launch agent-pass 'ask-agent,capture-buffer-5000' yes -- $agent_args
 }
 
 check_agent_cases() {
   local scenario
+  for scenario in speech-tail hidden-speech no-sound no-words pass; do
+    [[ -s $root/agent-$scenario/state/recordings ]] || check_failed "agent-$scenario: no rig recording was made"
+    if fake_overran "agent-$scenario"; then
+      check_failed "agent-$scenario: the fake overran despite its 5 s buffer"
+    fi
+  done
+  fake_overran agent-gap-hidden-speech || check_failed 'agent-gap-hidden-speech: the intended capture gap did not overrun'
   for scenario in speech-instead speech-after-sound speech-overlap speech-tail hidden-speech gap-hidden-speech; do
     expect_rc "agent-$scenario" 1 2
     expect_no_line "agent-$scenario" 'PASS: ask-agent: both answers were spoken after go-ahead'
@@ -2826,6 +2835,7 @@ check_agent_cases() {
   expect_no_line agent-speech-overlap 'PASS: ask-agent: answer sound reached the Jabra'
   expect_no_line agent-speech-tail 'PASS: ask-agent: answer sound reached the Jabra'
   expect_line agent-speech-tail 'UNKNOWN: ask-agent: calibration is unstable or the answer sound differs from the sound played alone'
+  expect_line agent-hidden-speech 'UNKNOWN: ask-agent: another sound may be speech before go-ahead'
   expect_rc agent-gap-hidden-speech 2
   expect_line agent-gap-hidden-speech 'UNKNOWN: ask-agent: recording continuity was not established'
   for scenario in no-calibration unstable-calibration; do
