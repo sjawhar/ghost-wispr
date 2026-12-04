@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -822,6 +823,44 @@ func TestAGracefullyEndedSocketRefusesLaterAudio(t *testing.T) {
 		t.Error("the socket took audio after CloseStream, while Deepgram returned its last results: that audio is lost")
 	}
 	<-closed
+}
+
+// TestAGracefulCloseThatHitsItsDeadlineReportsIt fails if CloseGracefully
+// returns nil when Deepgram never closes the stream within the wait: the
+// socket then forced the close, so the final results may be missing, and a
+// caller that needs them (the wake measurement) must see that.
+func TestAGracefulCloseThatHitsItsDeadlineReportsIt(t *testing.T) {
+	runParallel(t)
+	peer := startCloseStreamPeer(t, "Late.", 2*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, err := dialDeepgramLive(ctx, "test-key", &interfaces.ClientOptions{Host: peer.host},
+		&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1},
+		transcriptCallback{}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CloseGracefully(200 * time.Millisecond); !errors.Is(err, errDeepgramCloseDeadline) {
+		t.Fatalf("CloseGracefully past its deadline = %v, want errDeepgramCloseDeadline", err)
+	}
+}
+
+// TestAGracefulCloseThatDeepgramEndsReturnsNil is the deadline test's control:
+// a stream Deepgram closes within the wait is a completed close.
+func TestAGracefulCloseThatDeepgramEndsReturnsNil(t *testing.T) {
+	runParallel(t)
+	peer := startCloseStreamPeer(t, "Finally.", 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, err := dialDeepgramLive(ctx, "test-key", &interfaces.ClientOptions{Host: peer.host},
+		&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1},
+		transcriptCallback{}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CloseGracefully(2 * time.Second); err != nil {
+		t.Fatalf("CloseGracefully of a stream Deepgram ended = %v, want nil", err)
+	}
 }
 
 // TestAnOptionsChangeKeepsTheOldSocketsFinalResult fails if replacing a

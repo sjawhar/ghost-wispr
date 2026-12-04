@@ -1,9 +1,9 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"io"
-	"strings"
 )
 
 const measureUsage = "usage: ghost-wispr measure wake [flags]"
@@ -28,19 +28,24 @@ func runMeasureCommandFor(args []string, stdout, stderr io.Writer, listener, tra
 	return listener(args[2:], stdout, stderr)
 }
 
+// measureWakeMode is the -mode Go's flag parser would read from args, by the
+// listener's and the transcript measurement's own flag definitions, so a
+// flag value, a boolean flag, "--" and the first positional argument end the
+// scan where each parser's own Parse ends it. It reads only the mode: each
+// parser still reports its own errors.
 func measureWakeMode(args []string) string {
-	mode := "listener"
-	for i, arg := range args {
-		switch {
-		case arg == "-mode" || arg == "--mode":
-			if i+1 < len(args) {
-				mode = args[i+1]
+	router := flag.NewFlagSet("measure wake", flag.ContinueOnError)
+	router.SetOutput(io.Discard)
+	for _, defined := range []*flag.FlagSet{
+		measureWakeFlags(&options{}, io.Discard),
+		transcriptFlags(&transcriptOptions{}, io.Discard),
+	} {
+		defined.VisitAll(func(f *flag.Flag) {
+			if router.Lookup(f.Name) == nil {
+				router.Var(f.Value, f.Name, f.Usage)
 			}
-		case strings.HasPrefix(arg, "-mode="):
-			mode = strings.TrimPrefix(arg, "-mode=")
-		case strings.HasPrefix(arg, "--mode="):
-			mode = strings.TrimPrefix(arg, "--mode=")
-		}
+		})
 	}
-	return mode
+	_ = router.Parse(args)
+	return router.Lookup("mode").Value.String()
 }

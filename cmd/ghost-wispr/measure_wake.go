@@ -90,26 +90,7 @@ type options struct {
 // or a control does not fire.
 func runMeasureWake(args []string, stdout, stderr io.Writer, detector func(*options) (*local.Detector, error)) int {
 	o := options{detector: detector}
-	flags := flag.NewFlagSet("measure wake", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	flags.StringVar(&o.mode, "mode", "listener", "what to measure: listener")
-	flags.StringVar(&o.audio, "audio", "", "tree of WAV speech with no start phrase")
-	flags.StringVar(&o.phrases, "phrases", "", "directory of cells, each a directory of start-phrase clips")
-	flags.StringVar(&o.splice, "splice", "", "directory of start-phrase clips to splice into -audio, as a control")
-	flags.DurationVar(&o.spliceEvery, "splice-every", 10*time.Minute, "audio between two spliced clips")
-	flags.Float64Var(&o.boost, "boost", local.DefaultThresholds.Boost, "stage 1's boost")
-	flags.Float64Var(&o.threshold, "threshold", local.DefaultThresholds.Threshold, "stage 1's threshold")
-	flags.StringVar(&o.decoys, "decoys", "", `"stop": add the stop-recording decoy lines to stage 1`)
-	flags.BoolVar(&o.stage2, "stage2", true, "confirm each stage-1 hit with the recognizer")
-	flags.StringVar(&o.controlKeyword, "control-keyword", "AND THEN", "the control's keyword, common in -audio: words that are each one of the model's tokens")
-	flags.IntVar(&o.controlMin, "control-min", 10, "the fewest hits the control must count in -audio")
-	flags.IntVar(&o.parallel, "parallel", 1, "detectors that share -audio's streams, each on its own CPU")
-	flags.Float64Var(&o.minHours, "min-hours", 10, "the least audio a verdict rests on")
-	flags.Float64Var(&o.limit, "limit", 0.5, "false starts per hour the verdict allows, exclusive")
-	flags.Float64Var(&o.minHitRate, "min-hit-rate", 0.9, "the share of -phrases the verdict needs")
-	flags.IntVar(&o.minCell, "min-cell", 10, "the fewest clips a cell of -phrases may hold")
-	flags.BoolVar(&o.each, "each", false, "with -phrases, print each clip: whether stage 1 fired and whether the listener heard it")
-	flags.StringVar(&o.statusURL, "status-url", defaultStatusURL, "the local /api/status endpoint; it must say paused with no active recorder session")
+	flags := measureWakeFlags(&o, stderr)
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -150,6 +131,32 @@ func runMeasureWake(args []string, stdout, stderr io.Writer, detector func(*opti
 		return 1
 	}
 	return 0
+}
+
+// measureWakeFlags defines the listener measurement's flags into o. The
+// measure command's router reads the same definitions to pick a parser.
+func measureWakeFlags(o *options, stderr io.Writer) *flag.FlagSet {
+	flags := flag.NewFlagSet("measure wake", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.StringVar(&o.mode, "mode", "listener", "what to measure: listener")
+	flags.StringVar(&o.audio, "audio", "", "tree of WAV speech with no start phrase")
+	flags.StringVar(&o.phrases, "phrases", "", "directory of cells, each a directory of start-phrase clips")
+	flags.StringVar(&o.splice, "splice", "", "directory of start-phrase clips to splice into -audio, as a control")
+	flags.DurationVar(&o.spliceEvery, "splice-every", 10*time.Minute, "audio between two spliced clips")
+	flags.Float64Var(&o.boost, "boost", local.DefaultThresholds.Boost, "stage 1's boost")
+	flags.Float64Var(&o.threshold, "threshold", local.DefaultThresholds.Threshold, "stage 1's threshold")
+	flags.StringVar(&o.decoys, "decoys", "", `"stop": add the stop-recording decoy lines to stage 1`)
+	flags.BoolVar(&o.stage2, "stage2", true, "confirm each stage-1 hit with the recognizer")
+	flags.StringVar(&o.controlKeyword, "control-keyword", "AND THEN", "the control's keyword, common in -audio: words that are each one of the model's tokens")
+	flags.IntVar(&o.controlMin, "control-min", 10, "the fewest hits the control must count in -audio")
+	flags.IntVar(&o.parallel, "parallel", 1, "detectors that share -audio's streams, each on its own CPU")
+	flags.Float64Var(&o.minHours, "min-hours", 10, "the least audio a verdict rests on")
+	flags.Float64Var(&o.limit, "limit", 0.5, "false starts per hour the verdict allows, exclusive")
+	flags.Float64Var(&o.minHitRate, "min-hit-rate", 0.9, "the share of -phrases the verdict needs")
+	flags.IntVar(&o.minCell, "min-cell", 10, "the fewest clips a cell of -phrases may hold")
+	flags.BoolVar(&o.each, "each", false, "with -phrases, print each clip: whether stage 1 fired and whether the listener heard it")
+	flags.StringVar(&o.statusURL, "status-url", defaultStatusURL, "the local /api/status endpoint; it must say paused with no active recorder session")
+	return flags
 }
 
 // checkSafeUnit refuses a measurement while the recorder can hold a meeting.

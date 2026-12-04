@@ -17,6 +17,10 @@ func TestMeasureWakeRoutesMode(t *testing.T) {
 		{name: "transcript single dash equals flag", args: []string{"measure", "wake", "-mode=transcript"}, want: "transcript"},
 		{name: "transcript double dash equals flag", args: []string{"measure", "wake", "--mode=transcript"}, want: "transcript"},
 		{name: "last mode flag wins", args: []string{"measure", "wake", "-mode=listener", "-mode=transcript"}, want: "transcript"},
+		{name: "mode after terminator is positional", args: []string{"measure", "wake", "-mode=transcript", "-audio", "corpus", "-calls", "calls.json", "--", "-mode=listener"}, want: "transcript"},
+		{name: "mode after positional is not parsed", args: []string{"measure", "wake", "-mode=transcript", "positional", "-mode=listener"}, want: "transcript"},
+		{name: "flag value is not a mode", args: []string{"measure", "wake", "-mode=transcript", "-audio", "--mode=listener"}, want: "transcript"},
+		{name: "boolean flag does not take next value", args: []string{"measure", "wake", "-each", "-mode=transcript"}, want: "transcript"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := ""

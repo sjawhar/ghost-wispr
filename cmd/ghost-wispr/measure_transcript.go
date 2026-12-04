@@ -59,19 +59,31 @@ func runMeasureTranscript(args []string, stdout, stderr io.Writer) int {
 	return runMeasureTranscriptFor(args, stdout, stderr, liveTranscriptStreamer{})
 }
 
-func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer transcriptStreamer) int {
+// transcriptOptions are the transcript measurement's flags.
+type transcriptOptions struct {
+	mode, audio, calls, keyterms, position, statusURL string
+}
+
+// transcriptFlags defines the transcript measurement's flags into o. The
+// measure command's router reads the same definitions to pick a parser.
+func transcriptFlags(o *transcriptOptions, stderr io.Writer) *flag.FlagSet {
 	flags := flag.NewFlagSet("measure wake", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	var mode, audioPath, callsPath, keytermModes, positionModes, statusURL string
-	flags.StringVar(&mode, "mode", "transcript", "what to measure: transcript")
-	flags.StringVar(&audioPath, "audio", "", "directory of 16 kHz mono PCM16 WAV audio")
-	flags.StringVar(&callsPath, "calls", "", "JSON array of expected calls with from and to seconds")
-	flags.StringVar(&keytermModes, "keyterms", "on,off", "comma-separated keyterm modes: on,off")
-	flags.StringVar(&positionModes, "position", "on,off", "comma-separated wake-position modes: on,off")
-	flags.StringVar(&statusURL, "status-url", defaultStatusURL, "the local /api/status endpoint; it must say paused with no active recorder session")
-	if err := flags.Parse(args); err != nil {
+	flags.StringVar(&o.mode, "mode", "transcript", "what to measure: transcript")
+	flags.StringVar(&o.audio, "audio", "", "directory of 16 kHz mono PCM16 WAV audio")
+	flags.StringVar(&o.calls, "calls", "", "JSON array of expected calls with from and to seconds")
+	flags.StringVar(&o.keyterms, "keyterms", "on,off", "comma-separated keyterm modes: on,off")
+	flags.StringVar(&o.position, "position", "on,off", "comma-separated wake-position modes: on,off")
+	flags.StringVar(&o.statusURL, "status-url", defaultStatusURL, "the local /api/status endpoint; it must say paused with no active recorder session")
+	return flags
+}
+
+func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer transcriptStreamer) int {
+	var o transcriptOptions
+	if err := transcriptFlags(&o, stderr).Parse(args); err != nil {
 		return 2
 	}
+	mode, audioPath, callsPath, keytermModes, positionModes, statusURL := o.mode, o.audio, o.calls, o.keyterms, o.position, o.statusURL
 	if mode != "transcript" {
 		_, _ = fmt.Fprintf(stderr, "measure wake: -mode %q: only transcript is measured here\n", mode)
 		return 2
