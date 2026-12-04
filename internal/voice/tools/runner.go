@@ -1,0 +1,202 @@
+package tools
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+)
+
+// ErrNoAudibleEnd means the speaker could not time the sentence's last frame.
+var ErrNoAudibleEnd = errors.New("no audible end")
+
+type runningAct struct {
+	id        string
+	ended     time.Time
+	pending   []time.Time
+	cancelled bool
+	executing bool
+	wake      chan struct{}
+}
+
+func containsCancel(text string) bool {
+	for _, word := range strings.FieldsFunc(text, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+		if strings.EqualFold(word, "cancel") {
+			return true
+		}
+	}
+	return false
+}
+
+// runActs is the only consumer of the held-write queue. It keeps ownership
+// until the outcome sentence has finished, before taking the next write.
+func (s *Set) runActs() {
+	for {
+		a, ok := s.dequeueAct()
+		if !ok {
+			s.mu.Lock()
+			// An admission can race the empty dequeue; keep the consumer alive.
+			if len(s.acts) != 0 {
+				s.mu.Unlock()
+				continue
+			}
+			s.actRunning = false
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Lock()
+		hooks := s.actHooks[a.CallID]
+		run := &runningAct{id: a.CallID, wake: make(chan struct{}, 1), cancelled: s.actCancelled[a.CallID]}
+		delete(s.actCancelled, a.CallID)
+		s.activeAct = run
+		s.mu.Unlock()
+		s.runAct(&a, run, hooks)
+		s.mu.Lock()
+		delete(s.actHooks, a.CallID)
+		delete(s.actCancelled, a.CallID)
+		s.activeAct = nil
+		s.mu.Unlock()
+	}
+}
+
+func (s *Set) setActRow(a *Act, status, link, note string) {
+	if err := s.actConfig.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Status: status, Link: link, Reason: note}); err != nil {
+		slog.Error("voice: recording act status", "error", err)
+	}
+}
+
+func (s *Set) sayAct(ctx context.Context, h ActHooks, text string) (time.Time, error) {
+	if err := ctx.Err(); err != nil {
+		return time.Time{}, err
+	}
+	if h.HoldVoiceAudio != nil {
+		h.HoldVoiceAudio(true)
+		defer h.HoldVoiceAudio(false)
+	}
+	if h.OwnSpeech != nil {
+		h.OwnSpeech(text)
+	}
+	ended, err := s.actConfig.Speak.Say(ctx, text)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return ended, nil
+}
+
+func tellAct(ctx context.Context, h ActHooks, text string) {
+	if h.Tell != nil {
+		if err := h.Tell(ctx, text); err != nil && ctx.Err() == nil {
+			slog.Error("voice: telling act outcome", "error", err)
+		}
+	}
+}
+
+func (s *Set) sentence(ctx context.Context, h ActHooks, text string) (time.Time, error) {
+	ended, err := s.sayAct(ctx, h, text)
+	if err == nil {
+		tellAct(ctx, h, "Wispr said to the room: "+text)
+	}
+	return ended, err
+}
+
+func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
+	ctx := h.Context
+	if ctx == nil || ctx.Err() != nil {
+		s.setActRow(a, string(StatusCancelled), "", "paused")
+		return
+	}
+	s.mu.Lock()
+	cancelled := run.cancelled
+	s.mu.Unlock()
+	if cancelled {
+		s.setActRow(a, string(StatusCancelled), "", "")
+		_, _ = s.sentence(ctx, h, "Cancelled")
+		return
+	}
+	ended, err := s.sayAct(ctx, h, ReadBack(a))
+	if err != nil {
+		switch {
+		case ctx.Err() != nil:
+			s.setActRow(a, string(StatusCancelled), "", "paused")
+		case errors.Is(err, ErrNoAudibleEnd):
+			s.setActRow(a, string(StatusError), "", "no_audible_end")
+			if h.ErrorSound != nil {
+				h.ErrorSound()
+			}
+			tellAct(ctx, h, "Could not write: no_audible_end")
+		default:
+			s.setActRow(a, string(StatusError), "", err.Error())
+		}
+		return
+	}
+	s.mu.Lock()
+	run.ended = ended
+	for _, at := range run.pending {
+		if !at.Before(ended) && !at.After(ended.Add(10*time.Second)) {
+			run.cancelled = true
+			select {
+			case run.wake <- struct{}{}:
+			default:
+			}
+			break
+		}
+	}
+	run.pending = nil
+	s.mu.Unlock()
+	// Arm the timer before telling the voice: the window starts at the last
+	// frame, not when a potentially slow Context call returns.
+	wait := max(time.Until(ended.Add(10*time.Second)), 0)
+	timer := s.actAfter(wait)
+	go tellAct(ctx, h, "Wispr said to the room: "+ReadBack(a))
+	select {
+	case <-ctx.Done():
+	case <-run.wake:
+	case <-timer:
+	}
+	s.mu.Lock()
+	paused := ctx.Err() != nil
+	cancelled = run.cancelled
+	if !paused && !cancelled {
+		run.executing = true
+	}
+	s.mu.Unlock()
+	if paused {
+		s.setActRow(a, string(StatusCancelled), "", "paused")
+		return
+	}
+	if cancelled {
+		s.setActRow(a, string(StatusCancelled), "", "")
+		_, _ = s.sentence(ctx, h, "Cancelled")
+		return
+	}
+	created, err := s.executeAct(ctx, a)
+	if err != nil {
+		if ctx.Err() != nil {
+			s.setActRow(a, string(StatusCancelled), "", "paused")
+			return
+		}
+		code := err.Error()
+		var refusal *dispatch.Refusal
+		if errors.As(err, &refusal) && refusal.Code != "" {
+			code = refusal.Code
+		}
+		s.setActRow(a, string(StatusError), "", code)
+		if h.ErrorSound != nil && ctx.Err() == nil {
+			h.ErrorSound()
+		}
+		_, _ = s.sentence(ctx, h, "I could not write that")
+		tellAct(ctx, h, "Dispatch refused the write: "+code)
+		return
+	}
+	s.setActRow(a, string(StatusOK), created.Link, "")
+	key := created.Key
+	if key == "" {
+		key = a.Target
+	}
+	_, _ = s.sentence(ctx, h, "Done: "+key+".")
+}

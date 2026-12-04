@@ -45,9 +45,8 @@ const OutputIdleClose = 300 * time.Millisecond
 // a time, one ALSA period. A Cancel takes effect before the next frame.
 const outputFrame = 10 * time.Millisecond
 
-// outputHistory is how much of each input's part in the stream the Output
-// keeps, to mix again without a cancelled input what the stream dropped:
-// more than the device holds (alsaBuffer).
+// outputHistory is the minimum history of each input's part in the stream.
+// A stream reporting a larger buffer expands it for cancellation and replay.
 const outputHistory = 100 * time.Millisecond
 
 // outputAhead is how far the Output may run ahead of real time on a stream
@@ -94,6 +93,18 @@ type PlaybackStream interface {
 	Close() error
 }
 
+// BufferedPlaybackStream optionally reports the device's granted buffer in
+// frames, so Output retains enough history until that audio has played.
+type BufferedPlaybackStream interface {
+	BufferFrames() int
+}
+
+// PlaybackDelayStream reports audio accepted by the stream but not yet played.
+// Delay must fail when its playback position cannot be measured reliably.
+type PlaybackDelayStream interface {
+	Delay() (time.Duration, error)
+}
+
 // OutputConfig configures an Output.
 type OutputConfig struct {
 	// Device is the speaker_device setting: on Linux an ALSA PCM or a sound
@@ -137,10 +148,13 @@ type SpeechEvent struct {
 	// a start, or, on an end, the frame with its last audio, replayed after
 	// a Drop included: in each case once the stream's write returned, on the
 	// system clock. A cancelled end's At is when the mixer took the Cancel
-	// in. The room hears the audio later, by as much as the device holds (up
-	// to alsaBuffer on Linux). A speech the stream took no audio of, as one
-	// cut before its first frame was written, has no events.
+	// in. The room hears the audio later, by as much as the device holds.
+	// A speech the stream took no audio of, as one cut before its first
+	// frame was written, has no events.
 	At time.Time
+	// AudibleEnd is the measured time the last sample left the device buffer.
+	// It is zero on starts, cancellations, and when no reliable account exists.
+	AudibleEnd time.Time
 	// AtMono is CLOCK_MONOTONIC in nanoseconds, read with At (monoclock), for
 	// the voice's timing log; 0 when it could not be read.
 	AtMono int64
@@ -151,8 +165,7 @@ type SpeechEvent struct {
 	// (Begin), on its start and on its end, whatever ended it: a cut, its
 	// end, or the stream's close. A listener tells whose speech an event is
 	// from it, not from when the event comes. Nil for a playback begun with
-	// none. The event is 88 bytes with AtMono and Speech: the Output and the
-	// Supervisor pass it on by pointer, and each listener gets its own copy.
+	// none. Each listener gets its own copy.
 	Owner any
 }
 
@@ -347,6 +360,7 @@ type outputInput struct {
 	// history a Drop can give back, and a replay that brings it back stamps
 	// the speech's end (replayed).
 	audioTo   int64
+	endClock  speechEndClock
 	landedTo  int       // past the last position of the frame being mixed that holds queued audio (land)
 	lastFrame uint64    // the frame that holds its speech's last audio
 	quietAt   time.Time // when it ran out of audio; zero while it has some
@@ -1140,11 +1154,11 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 	frame := make([]int16, n)
 	sum := make([]float32, n)
 	hist := rate * int(outputHistory/time.Millisecond) / 1000
-	if b, ok := stream.(interface{ bufferFrames() int }); ok {
+	if b, ok := stream.(BufferedPlaybackStream); ok {
 		// What a granted buffer holds, what may be in flight to a USB
 		// speaker past it, which a drop also cuts (bounded here by the
 		// buffer again), and a frame.
-		hist = max(hist, 2*b.bufferFrames()+n)
+		hist = max(hist, 2*b.BufferFrames()+n)
 	}
 	// again, when the stream has it, reports how many of the last frames it
 	// was given it discarded by itself, as in a suspend it could not resume
@@ -1232,6 +1246,7 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 		if o.wrote(seq, took, tookMono) {
 			o.timeAudible(stream, rate)
 		}
+		o.timeSpeechEnds(stream, rate)
 		o.settleAudibles(stream, false)
 		p.wrote(took.Sub(began), took)
 		if active {
@@ -1699,6 +1714,9 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 	// end either.
 	if !in.startPending {
 		in.endEvent = SpeechEvent{Input: in.name, Speech: in.speech, Played: in.spoken.total(), Cancelled: cancelled, Owner: in.owner}
+		if !cancelled && in.endClock.position == in.audioTo && in.endClock.confirmed {
+			in.endEvent.AudibleEnd = in.endClock.at
+		}
 		in.endPending = true
 		switch {
 		case cancelled:
@@ -1710,6 +1728,7 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 		}
 	}
 	in.speaking, in.startPending, in.cancelled, in.cancelAt, in.cut, in.spoken, in.quietAt, in.owner = false, false, false, time.Time{}, false, playedTime{}, time.Time{}, nil
+	in.endClock = speechEndClock{}
 	in.audiblePending = false
 	if in.unsettled != nil {
 		// The Cancel is taken in, or the stream is gone: its Drains return,
@@ -1879,6 +1898,99 @@ func (o *Output) dropTimed() {
 	defer o.mu.Unlock()
 	clear(o.timed)
 	o.timed = o.timed[:0]
+}
+
+// speechEndClock holds an estimated last-frame time until a later account
+// confirms that position played without an intervening disruption.
+type speechEndClock struct {
+	position  int64
+	at        time.Time
+	trigger   int64
+	since     uint64
+	confirmed bool
+	invalid   bool
+}
+
+// A lost account cannot validate a previously estimated end.
+func (o *Output) loseSpeechEndAccounts() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, in := range o.order {
+		c := &in.endClock
+		if in.speaking && c.position == in.audioTo && !c.at.IsZero() && !c.confirmed {
+			c.invalid = true
+		}
+	}
+}
+
+// timeSpeechEnds reads the stream on its mixer goroutine, where Delay is safe
+// to call. The stored time is the upper end of the account's read interval.
+func (o *Output) timeSpeechEnds(stream PlaybackStream, rate int) {
+	o.mu.Lock()
+	needed := false
+	for _, in := range o.order {
+		c := &in.endClock
+		if in.speaking && !in.startPending && !in.cancelled &&
+			(c.position != in.audioTo || (!c.confirmed && !c.invalid)) {
+			needed = true
+			break
+		}
+	}
+	o.mu.Unlock()
+	if !needed {
+		return
+	}
+
+	var at time.Time
+	var delay int64
+	var trigger int64
+	if s, ok := stream.(interface{ playPosition() (playPosition, bool) }); ok {
+		pos, valid := s.playPosition()
+		if !valid || !pos.running {
+			o.loseSpeechEndAccounts()
+			return
+		}
+		at = pos.wall.Add(time.Duration(pos.after - pos.before))
+		delay = int64(pos.delay)
+		trigger = pos.trigger
+	} else if s, ok := stream.(PlaybackDelayStream); ok {
+		d, err := s.Delay()
+		at = time.Now()
+		if err != nil || d < 0 {
+			o.loseSpeechEndAccounts()
+			return
+		}
+		delay = (int64(d)*int64(rate) + int64(time.Second) - 1) / int64(time.Second)
+	} else {
+		return
+	}
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	played := o.pos - delay
+	for _, in := range o.order {
+		if !in.speaking || in.startPending || in.cancelled || in.audioTo <= 0 {
+			continue
+		}
+		c := &in.endClock
+		if c.position != in.audioTo {
+			*c = speechEndClock{position: in.audioTo}
+		}
+		if c.confirmed || c.invalid {
+			continue
+		}
+		if !c.at.IsZero() && (c.since != o.disruptions || c.trigger != trigger) {
+			c.invalid = true
+			continue
+		}
+		if c.at.IsZero() {
+			c.at = at.Add(time.Duration(in.audioTo-played) * time.Second / time.Duration(rate))
+			c.trigger, c.since = trigger, o.disruptions
+		}
+		if played >= in.audioTo && !at.Before(c.at) {
+			c.confirmed = true
+		}
+	}
 }
 
 // playPosition is a stream's account of its playback, read at one moment:

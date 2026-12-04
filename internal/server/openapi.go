@@ -229,11 +229,12 @@ var voiceExchangeSchema = map[string]any{
 			"act":           map[string]any{"type": "string", "description": "The write's act id in its session (a1, a2, ...)"},
 			"name":          map[string]any{"type": "string", "description": "The function that wrote, such as file_issue"},
 			"status":        map[string]any{"type": "string"},
+			"reason":        map[string]any{"type": "string", "description": "Why a write was cancelled or refused"},
 			"target":        map[string]any{"type": "string", "description": "Where it was written, such as an issue key"},
 			"link":          map[string]any{"type": "string", "description": "What was written, as a dispatch:// or https address; empty until it is known"},
 			"text":          map[string]any{"type": "string"},
 			"left_the_unit": map[string]any{"type": "string", "description": "The sentence the page shows beside a write that left the unit: no delete on the Pi reaches it. Absent when it did not leave: no link, or status held, cancelled, refused, unreachable or error"},
-		}, "left_the_unit")},
+		}, "left_the_unit", "reason")},
 		"messages": map[string]any{"type": "array", "description": "Each message the voice sent, or tried to send, an agent", "items": voiceRowFields(map[string]any{
 			"act":           map[string]any{"type": "string", "description": "The message's act id in its session (a1, a2, ...)"},
 			"name":          map[string]any{"type": "string", "description": "The function that sent it, such as ask_agent"},

@@ -33,7 +33,7 @@ func (r *liveHeldRecord) AddVoiceItem(item storage.VoiceItem) (int64, bool, erro
 	r.rows = append(r.rows, item)
 	return item.ID, true, nil
 }
-func (*liveHeldRecord) SetVoiceItem(int64, string, string) error { return nil }
+func (*liveHeldRecord) SetVoiceItem(int64, storage.VoiceItemUpdate) error { return nil }
 func (r *liveHeldRecord) SetVoiceItemText(id int64, text string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

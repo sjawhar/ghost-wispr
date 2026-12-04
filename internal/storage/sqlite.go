@@ -1011,6 +1011,9 @@ func (s *SQLiteStore) init(dbPath string) error {
 			return fmt.Errorf("add voice reply announcement state: %w", err)
 		}
 	}
+	if _, err := s.db.Exec(`ALTER TABLE voice_record ADD COLUMN reason TEXT`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return fmt.Errorf("migrate voice record reason: %w", err)
+	}
 	if err := migrateVoiceRecordIDs(s.db); err != nil {
 		return err
 	}

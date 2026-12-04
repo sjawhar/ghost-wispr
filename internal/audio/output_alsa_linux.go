@@ -103,7 +103,7 @@ func newALSAStream(pcm alsaPCM, device string, params alsaParams) *alsaStream {
 	return &alsaStream{pcm: pcm, device: device, params: params}
 }
 
-func (s *alsaStream) bufferFrames() int { return s.params.buffer }
+func (s *alsaStream) BufferFrames() int { return s.params.buffer }
 
 // queuedFrames is how many frames the room has yet to hear: what the PCM
 // holds and what is in flight to the speaker. When the delay cannot be read
