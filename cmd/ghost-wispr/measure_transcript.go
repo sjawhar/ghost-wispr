@@ -28,8 +28,11 @@ import (
 const (
 	transcriptMinimumHours = 10
 	transcriptMinimumCalls = 200
-	transcriptFrameSamples = local.SampleRate / 10
 )
+
+// measurementFrameSamples is one 100 ms frame of the audio a measurement
+// streams to Deepgram.
+const measurementFrameSamples = local.SampleRate / 10
 
 // transcriptRun is one completed or interrupted Deepgram run. samples counts
 // only audio accepted by Deepgram before the run stopped.
@@ -319,18 +322,9 @@ func (liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []stri
 	if err := status.Check(true); err != nil {
 		return transcriptRun{}, err
 	}
-	cfgStore, _, err := loadRuntimeConfig(config.PathFromEnvironment())
+	deepgram, err := loadMeasurementDeepgram(ctx)
 	if err != nil {
-		return transcriptRun{}, fmt.Errorf("load config: %w", err)
-	}
-	cfg := cfgStore.Get()
-	provider, _, err := unitProviders.of(&cfg).Model(&cfg, config.RoleTranscription, cfg.Transcription.Model)
-	if err != nil {
-		return transcriptRun{}, fmt.Errorf("find Deepgram provider: %w", err)
-	}
-	key, err := provider.Credential(ctx)
-	if err != nil {
-		return transcriptRun{}, fmt.Errorf("read Deepgram credential: %w", err)
+		return transcriptRun{}, err
 	}
 	results := &measurementResults{}
 	options := &interfaces.LiveTranscriptionOptions{
@@ -344,9 +338,9 @@ func (liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []stri
 		InterimResults: true,
 		Keyterm:        keyterms,
 	}
-	socket, err := dialDeepgramLive(ctx, key, &interfaces.ClientOptions{Host: liveTranscriptionHost(&cfg), EnableKeepAlive: true}, options, results, deepgramWriteTimeout)
+	socket, err := deepgram.dial(ctx, options, results)
 	if err != nil {
-		return transcriptRun{}, fmt.Errorf("open Deepgram stream: %w", err)
+		return transcriptRun{}, err
 	}
 
 	run := transcriptRun{}
@@ -355,13 +349,8 @@ func (liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []stri
 		run.text = results.texts()
 		return run, err
 	}
-	frame := make([]byte, 2*transcriptFrameSamples)
-	nextFrame := time.Now()
-	timer := time.NewTimer(time.Hour)
-	if !timer.Stop() {
-		<-timer.C
-	}
-	defer timer.Stop()
+	sender := newMeasurementSender(time.Now())
+	defer sender.stop()
 	for _, file := range files {
 		if err := status.Check(true); err != nil {
 			return closeWith(err)
@@ -371,85 +360,188 @@ func (liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []stri
 			return closeWith(fmt.Errorf("read audio %s: %w", file, err))
 		}
 		run.files++
-		for from := 0; from < len(pcm); from += transcriptFrameSamples {
-			if err := status.Check(false); err != nil {
-				return closeWith(err)
-			}
-			if closed, _, err := results.state(); err != nil {
-				return closeWith(err)
-			} else if closed {
-				return closeWith(errors.New("deepgram stream ended before final completion"))
-			}
-			to := min(from+transcriptFrameSamples, len(pcm))
-			for i, sample := range pcm[from:to] {
-				binary.LittleEndian.PutUint16(frame[2*i:], uint16(sample))
-			}
-			if _, err := socket.Write(frame[:2*(to-from)]); err != nil {
-				return closeWith(fmt.Errorf("write Deepgram audio: %w", err))
-			}
-			run.samples += to - from
-			nextFrame = nextFrame.Add(time.Duration(to-from) * time.Second / local.SampleRate)
-			if wait := time.Until(nextFrame); wait > 0 {
-				timer.Reset(wait)
-				select {
-				case <-ctx.Done():
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					return closeWith(ctx.Err())
-				case <-timer.C:
-				}
-			} else {
-				select {
-				case <-ctx.Done():
-					return closeWith(ctx.Err())
-				default:
-				}
-			}
+		sent, err := sender.send(ctx, socket, &results.measurementStream, pcm, status)
+		run.samples += sent
+		if err != nil {
+			return closeWith(err)
 		}
 	}
-	if err := status.Check(true); err != nil {
-		return closeWith(err)
-	}
-	if _, _, err := results.state(); err != nil {
-		return closeWith(err)
-	}
-	if err := socket.Finalize(); err != nil {
-		return closeWith(fmt.Errorf("finalize Deepgram stream: %w", err))
-	}
-	if err := socket.CloseGracefully(10 * time.Second); err != nil {
-		run.text = results.texts()
-		return run, fmt.Errorf("complete Deepgram stream: %w", err)
-	}
-	if err := status.Check(true); err != nil {
-		run.text = results.texts()
-		return run, err
-	}
-	closed, final, err := results.state()
+	err = completeMeasurementStream(socket, &results.measurementStream, status)
 	run.text = results.texts()
 	if err != nil {
 		return run, err
 	}
-	if !closed || !final {
-		return run, errors.New("deepgram stream ended before final completion")
-	}
 	run.final = true
 	return run, nil
+}
+
+// measurementSocket is the part of a Deepgram socket a measurement drives:
+// deepgramSocket's audio writes, Finalize and closes.
+type measurementSocket interface {
+	io.Writer
+	Finalize() error
+	CloseGracefully(time.Duration) error
+	Close() error
+}
+
+// measurementDeepgram is the Deepgram the recorder reaches: its config, for
+// the host and the live options, and the credential of its transcription
+// provider.
+type measurementDeepgram struct {
+	cfg config.Config
+	key string
+}
+
+// loadMeasurementDeepgram reads the recorder's config, as the recorder does,
+// and its transcription provider's credential.
+func loadMeasurementDeepgram(ctx context.Context) (measurementDeepgram, error) {
+	cfgStore, _, err := loadRuntimeConfig(config.PathFromEnvironment())
+	if err != nil {
+		return measurementDeepgram{}, fmt.Errorf("load config: %w", err)
+	}
+	cfg := cfgStore.Get()
+	provider, _, err := unitProviders.of(&cfg).Model(&cfg, config.RoleTranscription, cfg.Transcription.Model)
+	if err != nil {
+		return measurementDeepgram{}, fmt.Errorf("find Deepgram provider: %w", err)
+	}
+	key, err := provider.Credential(ctx)
+	if err != nil {
+		return measurementDeepgram{}, fmt.Errorf("read Deepgram credential: %w", err)
+	}
+	return measurementDeepgram{cfg: cfg, key: key}, nil
+}
+
+// dial opens one live socket with options; its messages go to callback.
+func (d *measurementDeepgram) dial(ctx context.Context, options *interfaces.LiveTranscriptionOptions, callback api.LiveMessageCallback) (*deepgramSocket, error) {
+	socket, err := dialDeepgramLive(ctx, d.key, &interfaces.ClientOptions{Host: liveTranscriptionHost(&d.cfg), EnableKeepAlive: true}, options, callback, deepgramWriteTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("open Deepgram stream: %w", err)
+	}
+	return socket, nil
+}
+
+// measurementSender sends stored PCM to Deepgram in 100 ms frames, each once
+// the audio before it would have taken to play, so Deepgram hears it in real
+// time. One sender paces a whole run, with one frame buffer and one timer.
+type measurementSender struct {
+	frame []byte
+	next  time.Time
+	timer *time.Timer
+}
+
+// newMeasurementSender paces audio from start: a run's own start, time.Now().
+func newMeasurementSender(start time.Time) *measurementSender {
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		<-timer.C
+	}
+	return &measurementSender{frame: make([]byte, 2*measurementFrameSamples), next: start, timer: timer}
+}
+
+func (s *measurementSender) stop() {
+	s.timer.Stop()
+}
+
+// send writes pcm to socket and returns how many samples the socket took.
+// Before each frame it reads the recorder's status, at most every 30 s, and
+// the stream's: a stream with an error, or one Deepgram closed, ends it.
+func (s *measurementSender) send(ctx context.Context, socket io.Writer, stream *measurementStream, pcm []int16, status *measurementStatus) (int, error) {
+	sent := 0
+	for from := 0; from < len(pcm); from += measurementFrameSamples {
+		if err := status.Check(false); err != nil {
+			return sent, err
+		}
+		if closed, _, err := stream.state(); err != nil {
+			return sent, err
+		} else if closed {
+			return sent, errors.New("deepgram stream ended before final completion")
+		}
+		to := min(from+measurementFrameSamples, len(pcm))
+		for i, sample := range pcm[from:to] {
+			binary.LittleEndian.PutUint16(s.frame[2*i:], uint16(sample))
+		}
+		if _, err := socket.Write(s.frame[:2*(to-from)]); err != nil {
+			return sent, fmt.Errorf("write Deepgram audio: %w", err)
+		}
+		sent += to - from
+		s.next = s.next.Add(time.Duration(to-from) * time.Second / local.SampleRate)
+		if wait := time.Until(s.next); wait > 0 {
+			s.timer.Reset(wait)
+			select {
+			case <-ctx.Done():
+				if !s.timer.Stop() {
+					select {
+					case <-s.timer.C:
+					default:
+					}
+				}
+				return sent, ctx.Err()
+			case <-s.timer.C:
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				return sent, ctx.Err()
+			default:
+			}
+		}
+	}
+	return sent, nil
+}
+
+// completeMeasurementStream ends a socket's stream as Deepgram documents it:
+// Finalize, then a graceful close, which waits for Deepgram's final results.
+// It reads the recorder's status before and after, and refuses a stream that
+// already has an error. The stream is complete only when Deepgram replied to
+// Finalize and closed the stream with no error: a close that its wait forced
+// (errDeepgramCloseDeadline) may have lost final results, so it is not.
+func completeMeasurementStream(socket measurementSocket, stream *measurementStream, status *measurementStatus) error {
+	if err := status.Check(true); err != nil {
+		_ = socket.Close()
+		return err
+	}
+	if _, _, err := stream.state(); err != nil {
+		_ = socket.Close()
+		return err
+	}
+	if err := socket.Finalize(); err != nil {
+		_ = socket.Close()
+		return fmt.Errorf("finalize Deepgram stream: %w", err)
+	}
+	if err := socket.CloseGracefully(10 * time.Second); err != nil {
+		return fmt.Errorf("complete Deepgram stream: %w", err)
+	}
+	if err := status.Check(true); err != nil {
+		return err
+	}
+	closed, final, err := stream.state()
+	if err != nil {
+		return err
+	}
+	if !closed || !final {
+		return errors.New("deepgram stream ended before final completion")
+	}
+	return nil
+}
+
+// measurementStream is one measurement socket's completion: whether Deepgram
+// replied to Finalize (final) and closed the stream (closed), and the error
+// it reported or the abnormal close that ended it (err). Each measurement's
+// results embed it.
+type measurementStream struct {
+	transcriptCallback
+	mu     sync.Mutex
+	err    error
+	closed bool
+	final  bool
 }
 
 // measurementResults keeps the result stream independent of recorder state.
 // An exchange can start from either an interim or a final result, so both are
 // scored; a completed stream needs Deepgram's reply to Finalize and Close.
 type measurementResults struct {
-	transcriptCallback
-	mu     sync.Mutex
-	err    error
-	closed bool
-	final  bool
-	text   []timedText
+	measurementStream
+	text []timedText
 }
 
 func (r *measurementResults) Message(message *api.MessageResponse) error {
@@ -483,14 +575,14 @@ func (r *measurementResults) Message(message *api.MessageResponse) error {
 	return nil
 }
 
-func (r *measurementResults) Error(*api.ErrorResponse) error {
+func (r *measurementStream) Error(*api.ErrorResponse) error {
 	r.mu.Lock()
 	r.err = errors.New("deepgram reported a stream error")
 	r.mu.Unlock()
 	return nil
 }
 
-func (r *measurementResults) SocketClosed(err error) {
+func (r *measurementStream) SocketClosed(err error) {
 	r.mu.Lock()
 	if r.err == nil {
 		r.err = fmt.Errorf("deepgram stream closed: %w", err)
@@ -498,14 +590,14 @@ func (r *measurementResults) SocketClosed(err error) {
 	r.mu.Unlock()
 }
 
-func (r *measurementResults) Close(*api.CloseResponse) error {
+func (r *measurementStream) Close(*api.CloseResponse) error {
 	r.mu.Lock()
 	r.closed = true
 	r.mu.Unlock()
 	return nil
 }
 
-func (r *measurementResults) state() (bool, bool, error) {
+func (r *measurementStream) state() (bool, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.closed, r.final, r.err

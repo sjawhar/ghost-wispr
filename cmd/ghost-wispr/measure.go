@@ -6,9 +6,13 @@ import (
 	"io"
 )
 
-const measureUsage = "usage: ghost-wispr measure wake [flags]"
+const measureUsage = `usage: ghost-wispr measure wake [flags]
+       ghost-wispr measure labels -audio FILE -vendors deepgram [-labels FILE]`
 
 func runMeasureCommand(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 1 && args[1] == "labels" {
+		return runMeasureLabels(args[2:], stdout, stderr)
+	}
 	return runMeasureCommandFor(args, stdout, stderr,
 		func(args []string, stdout, stderr io.Writer) int {
 			return runMeasureWake(args, stdout, stderr, newDetector)
