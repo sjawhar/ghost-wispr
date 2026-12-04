@@ -206,12 +206,14 @@ type session struct {
 type speech struct {
 	id                uint64
 	playback          *audio.Playback
-	transcriptBounded bool // guarded by session.mu
-	failed            bool // guarded by session.mu; WriteAll and Drain share the fault
+	transcriptBounded bool   // guarded by session.mu
+	failed            bool   // guarded by session.mu; WriteAll and Drain share the fault
+	outputEnded       uint64 // latest consumed Output end; guarded by session.mu
 
 	mu          sync.Mutex
 	frames      [][]byte
 	queuedBytes int
+	samples     int64 // total accepted PCM samples, including frames handed to play
 	texts       []string
 	savedText   strings.Builder
 	savedAt     time.Time
@@ -921,6 +923,7 @@ func (speech *speech) enqueue(frame []byte) bool {
 	}
 	speech.frames = append(speech.frames, frame)
 	speech.queuedBytes += len(frame)
+	speech.samples += int64(len(frame) / 2)
 	signal(speech.wake)
 	return true
 }
@@ -997,13 +1000,28 @@ func (s *session) onSpeech(event audio.SpeechEvent) {
 	delete(s.endingSpeeches, id)
 	if s.current != nil && s.current.id == id {
 		active := s.current
-		s.saveSpeechLocked(active)
-		active.stop()
-		s.current = nil
-		if !active.transcriptBounded {
-			s.lastSpeech = active
+		if event.Speech != 0 && event.Speech <= active.outputEnded {
+			s.mu.Unlock()
+			return
 		}
-		s.endSpeechLocked(id, event.Cancelled)
+		active.outputEnded = event.Speech
+		generation, played := active.playback.SpeechProgress()
+		active.mu.Lock()
+		renewed := !event.Cancelled && (generation > event.Speech || time.Duration(active.samples)*time.Second/SampleRate > played)
+		active.mu.Unlock()
+		// Natural completion does not invalidate Playback. More audio can
+		// reuse it before this callback arrives, even before the mixer has
+		// taken that audio. Only the last generation may retire the writer
+		// and settle its shared response owners.
+		if !renewed {
+			s.saveSpeechLocked(active)
+			active.stop()
+			s.current = nil
+			if !active.transcriptBounded {
+				s.lastSpeech = active
+			}
+			s.endSpeechLocked(id, event.Cancelled)
+		}
 	}
 	s.mu.Unlock()
 	s.emit(&voice.TalkEvent{Kind: voice.SpeechEnded, Speech: id, At: event.At})

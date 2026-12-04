@@ -418,6 +418,7 @@ type Playback struct {
 	gen     *playGen
 	pending int    // samples queued and not yet taken by the stream
 	seq     uint64 // the frame that took its last sample
+	speech  uint64 // latest Output speech that has taken samples from this playback
 	played  playedTime
 }
 
@@ -622,6 +623,16 @@ func (p *Playback) Played() time.Duration {
 	p.out.mu.Lock()
 	defer p.out.mu.Unlock()
 	return p.played.total()
+}
+
+// SpeechProgress snapshots the latest Output speech that has taken this
+// playback's audio and its total played duration, under the same lock. Unlike
+// callback delivery, this follows the mixer immediately, including reuse after
+// a natural end. A playback with no mixed audio reports zero for both.
+func (p *Playback) SpeechProgress() (generation uint64, played time.Duration) {
+	p.out.mu.Lock()
+	defer p.out.mu.Unlock()
+	return p.speech, p.played.total()
 }
 
 // waitRoom waits, with mu released, until the stream takes audio or a
@@ -862,6 +873,7 @@ func (in *outputInput) pull() (float32, *Playback) {
 	in.flush = in.rs.reach()
 	pb := in.segments[0].pb
 	pb.pending--
+	pb.speech = in.speech
 	pb.played.add(in.rate, 1)
 	in.spoken.add(in.rate, 1)
 	in.last = pb
@@ -1495,6 +1507,8 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 			var started any
 			if queued && !in.speaking {
 				started = in.segments[0].pb.owner
+				o.speeches++
+				in.speech = o.speeches
 			}
 			in.seq = o.mixed
 			in.render(rate)
@@ -1507,8 +1521,6 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 			if queued && !in.speaking {
 				in.speaking, in.unlanded, in.owner = true, playedTime{}, started
 				in.startFrame, in.startPending = o.mixed, true
-				o.speeches++
-				in.speech = o.speeches
 				// The disruptions before the speech's first write: one that comes to
 				// that write, or after it before its first sample has played, leaves
 				// the speech untimed (settleAudibles).
