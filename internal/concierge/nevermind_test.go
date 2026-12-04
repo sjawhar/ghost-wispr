@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -33,7 +34,7 @@ func TestNeverMindCancelsTheNewestWorkingTask(t *testing.T) {
 		t.Fatalf("sent %d messages, want the two questions and one cancel", len(r.agents.sent))
 	}
 	cancel := r.agents.sent[2]
-	if cancel.Target != "agent-8" || cancel.InReplyTo != "evt-2" || !cancel.NoReply || cancel.IdempotencyKey == "" {
+	if cancel.Target != "agent-8" || cancel.InReplyTo != "evt-2" || cancel.Reply != envoy.ReplyNone || cancel.IdempotencyKey == "" {
 		t.Fatalf("cancel message = %+v", cancel)
 	}
 	if !strings.Contains(cancel.Message, "do not answer") || strings.Contains(cancel.Message, "second question") {

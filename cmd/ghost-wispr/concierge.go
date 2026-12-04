@@ -7,133 +7,27 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
-	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
-	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/joined"
 )
 
-// startConcierge builds the voice's Concierge (newConcierge) and, in the
-// background, the unit's Envoy session for asking an issue's agent. With no
-// Envoy the Concierge answers from the record alone until the session opens.
-// The joined agents' roster, when set, takes the session's joins, floor
-// requests and leaves, and the Concierge the rest. stop closes the Envoy
-// session and stops the Concierge, waiting for each within its context: at
-// the context's end it returns, and what still runs ends behind it, its
-// store writes refused once the unit closed the store (storage).
+// startConcierge builds the legacy Concierge. The Envoy session has its own
+// lifetime and can open even when the Concierge cannot start.
 func startConcierge(ctx context.Context, cfg *config.Config, store *storage.SQLiteStore, logger *slog.Logger, changed func(sessionID string), roster *joined.Roster) (*concierge.Concierge, func(context.Context), error) {
 	c, err := newConcierge(ctx, cfg, store, logger, changed, joinedAgentsOf(roster))
 	if err != nil {
 		return nil, nil, err
 	}
-	stopConcierge := func(ctx context.Context) {
+	return c, func(ctx context.Context) {
 		if err := c.StopWithin(ctx); err != nil {
 			logger.Warn("concierge: stopped waiting for its work at the shutdown's deadline; the store refuses what it writes once it closes", "error", err)
 		}
-	}
-	if cfg.Concierge.EnvoyURL == "" {
-		logger.Warn("concierge: no concierge.envoy_url; the voice cannot ask an issue's agent")
-		return c, stopConcierge, nil
-	}
-	listener, err := envoy.NewListener(cfg.Concierge.EnvoyURL, newEnvoyHTTP(logger))
-	if err != nil {
-		c.Stop()
-		return nil, nil, fmt.Errorf("concierge: %w", err)
-	}
-	state, err := concierge.LoadEnvoyState(store)
-	if err != nil {
-		c.Stop()
-		return nil, nil, fmt.Errorf("concierge: the Envoy session's state: %w", err)
-	}
-	sessions := make(chan envoySession, 1)
-	sessionCtx, cancel := context.WithCancel(ctx)
-	// This start's opening of the roster: an earlier start's opening that
-	// completes, or closes, late touches no session or membership of it
-	// (joined.Opening).
-	var opening *joined.Opening
-	if roster != nil {
-		opening = roster.Open()
-	}
-	go func() {
-		defer close(sessions)
-		wait := envoyRetryFirst
-		for {
-			session, err := openEnvoySession(sessionCtx, listener, &envoy.SessionConfig{
-				SessionID:     state.SessionID,
-				Resume:        state.Resume,
-				SaveResume:    state.SaveResume,
-				Title:         "Ghost Wispr",
-				Dir:           "ghost-wispr",
-				Host:          "ghost-wispr",
-				Plugin:        "ghost-wispr",
-				PluginVersion: Version,
-				Deliver:       deliverTo(roster, c),
-				Logger:        logger,
-			})
-			if err == nil {
-				c.SetAgents(session)
-				if opening != nil {
-					opening.SetAgents(session)
-				}
-				logger.Info("concierge: the Envoy session is open")
-				sessions <- session
-				return
-			}
-			logger.Warn("concierge: the Envoy session did not open; trying again", "error", err, "retry_in", wait)
-			select {
-			case <-sessionCtx.Done():
-				return
-			case <-time.After(wait):
-			}
-			wait = nextEnvoyRetry(wait)
-		}
-	}()
-	closeSession := func(ctx context.Context, session envoySession) {
-		if opening != nil {
-			// The joined agents hear nothing more, and are told so within ctx.
-			opening.Close(ctx)
-		}
-		closeCtx, done := context.WithTimeout(ctx, 5*time.Second)
-		defer done()
-		if err := session.Close(closeCtx); err != nil {
-			logger.Warn("concierge: close the Envoy session", "error", err)
-		}
-	}
-	stop := func(ctx context.Context) {
-		cancel()
-		defer stopConcierge(ctx)
-		// A session already open is closed now, even past the deadline:
-		// its Close gives up at ctx's end (envoy.Session.Close).
-		select {
-		case session := <-sessions:
-			if session != nil {
-				closeSession(ctx, session)
-			}
-			return
-		default:
-		}
-		select {
-		case session := <-sessions:
-			if session != nil {
-				closeSession(ctx, session)
-			}
-		case <-ctx.Done():
-			logger.Warn("concierge: the Envoy session's opening did not end by the shutdown's deadline; a session it still opens is closed when it does", "error", context.Cause(ctx))
-			// Nothing else would close a session that opening completes
-			// later, nor remove its registration from Envoy.
-			go func() {
-				if session := <-sessions; session != nil {
-					closeSession(context.Background(), session)
-				}
-			}()
-		}
-	}
-	return c, stop, nil
+	}, nil
 }
 
 // newConcierge builds the Concierge without its Envoy session, on
@@ -188,35 +82,6 @@ func conciergeConfig(ctx context.Context, cfg *config.Config, store *storage.SQL
 		Logger:    logger,
 		Changed:   changed,
 	}, nil
-}
-
-// envoySession is the unit's Envoy session as the Concierge uses it.
-type envoySession interface {
-	concierge.Agents
-	Close(ctx context.Context) error
-}
-
-// openEnvoySession opens the unit's Envoy session; a test replaces it.
-var openEnvoySession = func(ctx context.Context, listener *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
-	session, err := envoy.OpenSession(ctx, listener, cfg)
-	if err != nil {
-		return nil, err // never a nil *Session in the interface
-	}
-	return session, nil
-}
-
-// envoyRetryFirst is the first wait before the Envoy session is opened again;
-// each wait doubles, up to envoyRetryMax, for as long as the unit runs: reach
-// can come back without a restart. Until the session opens, the Concierge says
-// it cannot reach the agents yet.
-var envoyRetryFirst = time.Second
-
-// envoyRetryMax caps the wait between attempts.
-const envoyRetryMax = time.Minute
-
-// nextEnvoyRetry is the wait after wait.
-func nextEnvoyRetry(wait time.Duration) time.Duration {
-	return min(2*wait, envoyRetryMax)
 }
 
 // conciergeSessions is what the Concierge does when a session ends or is
@@ -318,9 +183,10 @@ type lazyConcierge struct {
 	mu         sync.Mutex
 	c          *concierge.Concierge
 	stop       func(context.Context)
-	fwd        chan struct{} // closed to end c's forward
-	err        error         // why the last start failed
-	gen        int           // each turn-off and the shutdown change it
+	offDone    <-chan struct{} // last detached Concierge's cancellation
+	fwd        chan struct{}   // closed to end c's forward
+	err        error           // why the last start failed
+	gen        int             // each turn-off and the shutdown change it
 	closed     bool
 	off        bool // the voice is turned off: no call starts a Concierge
 }
@@ -339,6 +205,12 @@ func (l *lazyConcierge) start() (*concierge.Concierge, error) {
 	}
 	l.starting.Lock()
 	defer l.starting.Unlock()
+	l.mu.Lock()
+	offDone := l.offDone
+	l.mu.Unlock()
+	if offDone != nil {
+		<-offDone
+	}
 	if c, known, err := l.current(); known {
 		return c, err
 	}
@@ -408,11 +280,24 @@ func (l *lazyConcierge) followEnabled(on bool) {
 	go func() { _, _ = l.start() }()
 }
 
+// turnOffAsync detaches before returning, so a later turn-on cannot overtake
+// the off. The cancellation may wait for the store and is tracked by Stop.
+func (l *lazyConcierge) turnOffAsync() <-chan struct{} {
+	detached := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.haltWithSignal(context.Background(), false, detached)
+	}()
+	<-detached
+	return done
+}
+
 // halt stops the running Concierge, for a turn-off or, with shutdown, for
 // good. A turn-off first cancels the questions still working and tells their
 // holders (VoiceOff), while the Envoy session is open; a shutdown keeps them
-// for the next start. A shutdown waits for the running Concierge's work and
-// Envoy session within ctx (startConcierge's stop), and also, within ctx,
+// for the next start. A shutdown waits for the running Concierge's work
+// within ctx (startConcierge's stop), and also, within ctx,
 // for a start under way, which writes the store as it starts (concierge.New)
 // and then sees the shutdown and stops what it started (start), and for a
 // turn-off under way, which has detached its Concierge and writes the store
@@ -420,8 +305,19 @@ func (l *lazyConcierge) followEnabled(on bool) {
 // they write once it closes, and is never closed under a statement they run
 // (storage).
 func (l *lazyConcierge) halt(ctx context.Context, shutdown bool) {
+	l.haltWithSignal(ctx, shutdown, nil)
+}
+
+func (l *lazyConcierge) haltWithSignal(ctx context.Context, shutdown bool, detached chan<- struct{}) {
+	signal := func() {
+		if detached != nil {
+			close(detached)
+			detached = nil
+		}
+	}
 	l.mu.Lock()
 	if l.closed {
+		signal()
 		l.mu.Unlock()
 		return
 	}
@@ -434,6 +330,9 @@ func (l *lazyConcierge) halt(ctx context.Context, shutdown bool) {
 		// Counted under mu: a shutdown that comes after it sees it.
 		l.turningOff.Add(1)
 		defer l.turningOff.Done()
+		done := make(chan struct{})
+		l.offDone = done
+		defer close(done)
 	}
 	l.mu.Unlock()
 	if c != nil {
@@ -441,11 +340,13 @@ func (l *lazyConcierge) halt(ctx context.Context, shutdown bool) {
 			l.onStart(nil)
 		}
 		close(fwd)
+		signal()
 		if !shutdown {
 			c.VoiceOff()
 		}
 		stop(ctx)
 	}
+	signal()
 	if shutdown {
 		l.waitForStartsAndTurnOffs(ctx)
 	}

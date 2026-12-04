@@ -48,10 +48,8 @@ type envoyLookup struct {
 	Err       string
 }
 
-// envoySend is one dry send. One that asks a reply is a question, the act
-// ask_agent; one with NoReply is a notice, which today's Concierge sends only
-// to end, replace or cancel a question (internal/concierge/nevermind.go),
-// and never an act.
+// envoySend is one dry send. Required replies are questions, optional
+// replies are tells, and sends requesting no reply are cancellation notices.
 type envoySend struct {
 	At        time.Time
 	Recording string
@@ -66,18 +64,22 @@ type envoySend struct {
 	Title     string
 	TitleRead bool
 	Text      string
-	NoReply   bool
+	Reply     envoy.Reply
 	InReplyTo string
 	EventID   string
 	State     envoy.SessionState
 }
 
-// act is the send's kind: ask_agent, or notice.
+// act is the send's kind: ask_agent, tell_agent, or notice.
 func (s *envoySend) act() string {
-	if s.NoReply {
+	switch s.Reply {
+	case envoy.ReplyNone:
 		return "notice"
+	case envoy.ReplyOptional:
+		return "tell_agent"
+	default:
+		return "ask_agent"
 	}
-	return "ask_agent"
 }
 
 type givenText struct {

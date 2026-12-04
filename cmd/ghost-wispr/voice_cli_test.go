@@ -22,7 +22,6 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/googleauthtest"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
@@ -637,7 +636,7 @@ func TestIssueHolderReadsTheUnitsSessionAndLeavesItsDatabaseAlone(t *testing.T) 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = unit.Close() })
-	state, err := concierge.LoadEnvoyState(unit)
+	state, err := envoy.LoadEnvoyState(unit)
 	if err != nil {
 		t.Fatal(err)
 	}

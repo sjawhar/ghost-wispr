@@ -177,28 +177,29 @@ type fakeTalk struct {
 	endOnce sync.Once
 	lingers bool
 
-	mu         sync.Mutex
-	mutes      []bool
-	contexts   []string
-	answers    []fakeAnswer
-	delivered  []fakeAnswer // answers completed without cancellation
-	held       bool
-	holds      []bool
-	pending    int
-	saved      []SeedTurn
-	closed     bool
-	closedAt   time.Time // real time
-	frames     []audio.Frame
-	audioEnded bool
-	played     []string
-	dropped    []string
-	speech     uint64
-	speaking   chan struct{} // closed to end play's tone
-	answerGate chan struct{} // while set, each Answer waits for it to close
-	answering  chan struct{} // gets a value as each gated Answer begins to wait
-	answerDone chan struct{} // when set, gets a value after each Answer returns
-	unmuteGate chan struct{} // while set, each Mute(false) waits for it to close
-	closeGate  chan struct{} // while set, Close waits for it to close
+	mu           sync.Mutex
+	mutes        []bool
+	contexts     []string
+	contextError string
+	answers      []fakeAnswer
+	delivered    []fakeAnswer // answers completed without cancellation
+	held         bool
+	holds        []bool
+	pending      int
+	saved        []SeedTurn
+	closed       bool
+	closedAt     time.Time // real time
+	frames       []audio.Frame
+	audioEnded   bool
+	played       []string
+	dropped      []string
+	speech       uint64
+	speaking     chan struct{} // closed to end play's tone
+	answerGate   chan struct{} // while set, each Answer waits for it to close
+	answering    chan struct{} // gets a value as each gated Answer begins to wait
+	answerDone   chan struct{} // when set, gets a value after each Answer returns
+	unmuteGate   chan struct{} // while set, each Mute(false) waits for it to close
+	closeGate    chan struct{} // while set, Close waits for it to close
 }
 
 func newFakeTalk(s *Start, lingers bool, gate chan struct{}) *fakeTalk {
@@ -248,6 +249,10 @@ func (c *fakeTalk) Context(_ context.Context, text string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.contexts = append(c.contexts, text)
+	if c.contextError != "" && strings.Contains(text, c.contextError) {
+		c.contextError = ""
+		return fmt.Errorf("injected context failure")
+	}
 	return nil
 }
 
@@ -774,6 +779,23 @@ func (*fakeLoopRecorder) VoiceItemByEvent(string) (storage.VoiceItem, bool, erro
 	return storage.VoiceItem{}, false, nil
 }
 
+func (*fakeLoopRecorder) VoiceReplyByEvent(string) (storage.VoiceItem, bool, error) {
+	return storage.VoiceItem{}, false, nil
+}
+
+func (r *fakeLoopRecorder) MarkVoiceReplyAnnounced(id int64, at time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.items {
+		item := &r.items[i]
+		if item.ID == id && item.Kind == "reply" && item.Held && item.AnnouncedAt == nil {
+			item.AnnouncedAt = &at
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // all is every row, in the order they were added.
 func (r *fakeLoopRecorder) all() []storage.VoiceItem {
 	r.mu.Lock()
@@ -857,7 +879,7 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 			defer r.mu.Unlock()
 			r.notes = append(r.notes, kind+":"+sessionID)
 		},
-		Clock: r.clock.Now,
+		Clock: r.clock,
 	}
 	if change != nil {
 		change(cfg, r)

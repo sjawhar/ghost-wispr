@@ -31,6 +31,7 @@ type Call struct {
 	Heard     string
 	HeardFrom time.Time
 	HeardTo   time.Time
+	act       string
 }
 
 // Status is a function call's outcome.
@@ -144,9 +145,14 @@ type runningCall struct {
 type Set struct {
 	handlers map[string]handler
 
-	mu    sync.Mutex
-	hooks ActHooks
-	calls map[string]*runningCall
+	mu           sync.Mutex
+	hooks        ActHooks
+	calls        map[string]*runningCall
+	clock        func() time.Time
+	actNumbers   map[string]int
+	exchangeActs map[exchangeKey]int
+	hourActs     []time.Time
+	sending      int
 }
 
 // New returns the S1 read functions configured with their dependencies.
@@ -154,10 +160,18 @@ func New(cfg *Config) *Set {
 	if cfg == nil {
 		cfg = &Config{}
 	}
-	set := &Set{handlers: make(map[string]handler), calls: make(map[string]*runningCall)}
+	set := &Set{
+		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
+		actNumbers: make(map[string]int), exchangeActs: make(map[exchangeKey]int),
+		clock: cfg.Clock,
+	}
+	if set.clock == nil {
+		set.clock = time.Now
+	}
 	registerReadHandlers(set, cfg)
 	registerTranscriptHandlers(set, cfg)
 	registerStateHandler(set, cfg)
+	registerAgentHandlers(set, cfg)
 	return set
 }
 
@@ -192,6 +206,13 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		s.mu.Unlock()
 		return Result{Status: StatusError}
 	}
+	if call.Name == "ask_agent" || call.Name == "tell_agent" {
+		if !s.reserveActLocked(call.SessionID, call.Exchange) {
+			s.mu.Unlock()
+			return refusedResult("The act limit is five per exchange and thirty per hour.")
+		}
+		call.act = s.nextAct(call.SessionID)
+	}
 	callCtx, cancel := context.WithCancel(ctx)
 	running := &runningCall{cancel: cancel}
 	s.calls[call.ID] = running
@@ -218,8 +239,12 @@ func (*Set) Heard(string, time.Time) {}
 // Busy reports whether an act is active. Acts are added in S4-3.
 func (*Set) Busy() bool { return false }
 
-// Sending reports whether an Envoy send is active. Sends are added in S3-2.
-func (*Set) Sending() bool { return false }
+// Sending reports whether an Envoy send is awaiting its message record.
+func (s *Set) Sending() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sending > 0
+}
 
 // SetActHooks installs the loop hooks for the current exchange.
 func (s *Set) SetActHooks(hooks ActHooks) {

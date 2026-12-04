@@ -240,6 +240,22 @@ func (p *probeResults) Message(mr *api.MessageResponse) error {
 // probeHost is the Deepgram host the probes dial; empty is Deepgram's own.
 var probeHost string
 
+// The probe checks replace these waits with the local peer's completion
+// events; real probes retain capture-rate pacing and the result grace period.
+var probeWaitBuffer = func(ctx context.Context, tick <-chan time.Time) error {
+	select {
+	case <-tick:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+var probeWaitResults = func(_ context.Context, _ *deepgramSocket) error {
+	time.Sleep(2 * time.Second)
+	return nil
+}
+
 // probeTranscribe streams pcm to Deepgram's live endpoint with opts, as the
 // microphone does, in 100 ms buffers at the rate they are captured, then 1.5 s
 // of silence, and returns every result with text, and every final, empty
@@ -261,16 +277,16 @@ func probeTranscribe(ctx context.Context, key string, opts *interfaces.LiveTrans
 		if _, err := socket.Write(stream[off:min(off+buffer, len(stream))]); err != nil {
 			return nil, fmt.Errorf("write: %w", err)
 		}
-		select {
-		case <-tick.C:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		if err := probeWaitBuffer(ctx, tick.C); err != nil {
+			return nil, err
 		}
 	}
 	if err := socket.Finalize(); err != nil {
 		return nil, fmt.Errorf("finalize: %w", err)
 	}
-	time.Sleep(2 * time.Second) // the last results
+	if err := probeWaitResults(ctx, socket); err != nil {
+		return nil, err
+	}
 	results.mu.Lock()
 	defer results.mu.Unlock()
 	if !slices.ContainsFunc(results.heard, func(r probeResult) bool { return r.Final }) {

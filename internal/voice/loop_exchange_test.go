@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
@@ -226,10 +227,8 @@ func TestTheNextSessionStartsFromTheSavedConversation(t *testing.T) {
 	})
 }
 
-// TestSpeechOutsideAnExchangeIsDroppedAndHeld fails if the voice's audio
-// after its exchange ended reaches the speaker, or the voice is not told the
-// room has not heard it (the drop part of the check; S3-3 adds the held
-// result).
+// TestSpeechOutsideAnExchangeIsDroppedAndHeld checks the audio gate,
+// context and held record on both voice lifecycles.
 func TestSpeechOutsideAnExchangeIsDroppedAndHeld(t *testing.T) {
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
@@ -250,6 +249,14 @@ func TestSpeechOutsideAnExchangeIsDroppedAndHeld(t *testing.T) {
 			}
 			started := starts()
 			c.say(t, "It ships on Friday.")
+			c.barrier(t)
+			r.clock.Advance(loopSaidSettle)
+			drainRecord(t, r)
+			if !slices.ContainsFunc(r.rec.all(), func(row storage.VoiceItem) bool {
+				return row.Held && row.Text == "It ships on Friday."
+			}) {
+				t.Fatal("late answer is absent from the held record")
+			}
 			played, dropped := c.spoken()
 			if !slices.Equal(played, []string{"Let me check."}) || !slices.Equal(dropped, []string{"It ships on Friday."}) {
 				t.Errorf("played %q and dropped %q, want the answer after the exchange dropped", played, dropped)

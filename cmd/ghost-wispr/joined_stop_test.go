@@ -33,13 +33,9 @@ func (a *noticeHoldingAgents) Send(ctx context.Context, r *envoy.SendRequest) (e
 	return envoy.SendResult{}, ctx.Err()
 }
 
-// TestAStopTellsTheJoinedAgentsOnlyWithinItsDeadline fails if the
-// Concierge's stop, as main runs it at shutdown (startConcierge's stop), its
-// deadline 100 ms off, waits past that deadline to tell three agents still
-// joined that the voice stopped: the notices run under the stop's context,
-// all at once. Before, they went one at a time under the roster's own
-// context, ten seconds each. The control has no agent joined. From review
-// 6006723807 of #138.
+// TestAStopTellsTheJoinedAgentsOnlyWithinItsDeadline checks that the Envoy
+// lifetime bounds its stop while sending notices to joined agents. The control
+// has no joined agents.
 func TestAStopTellsTheJoinedAgentsOnlyWithinItsDeadline(t *testing.T) {
 	members := []string{"agent-1", "agent-2", "agent-3"}
 	for _, joinedCount := range []int{0, len(members)} {
@@ -59,12 +55,14 @@ func TestAStopTellsTheJoinedAgentsOnlyWithinItsDeadline(t *testing.T) {
 			}
 			var link voiceLink
 			roster := testRoster(t, &link)
-			cfg := geminiKeyConfig("test")
-			cfg.Concierge.EnvoyURL = "http://127.0.0.1:1"
-			_, stop, err := startConcierge(t.Context(), &cfg, conciergeStore(t), discardLogger, nil, roster)
-			if err != nil {
-				t.Fatal(err)
+			lifetime := &envoyLifetime{
+				ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger, roster: roster,
+				deliver: func(ctx context.Context, message *envoy.Message) error {
+					_, err := roster.Deliver(ctx, message)
+					return err
+				},
 			}
+			lifetime.followEnabled(true)
 			var deliver func(context.Context, *envoy.Message) error
 			select {
 			case deliver = <-delivers:
@@ -95,7 +93,7 @@ func TestAStopTellsTheJoinedAgentsOnlyWithinItsDeadline(t *testing.T) {
 			stopped := make(chan struct{})
 			go func() {
 				defer close(stopped)
-				stop(ctx)
+				lifetime.Stop(ctx)
 			}()
 			select {
 			case <-stopped:

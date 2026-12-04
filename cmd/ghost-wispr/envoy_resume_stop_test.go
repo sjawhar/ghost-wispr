@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
 
@@ -76,8 +75,7 @@ func (s *closeTracked) Close(ctx context.Context) error {
 }
 
 // TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown fails if the
-// shutdown of a running Concierge with an open Envoy session
-// (lazyConcierge.Stop) waits past its deadline while a NATS reconnect's
+// shutdown of the Envoy lifetime waits past its deadline while a NATS reconnect's
 // registration writes the resume point to the real store, whose only
 // connection another holds: the write waits for the connection and sees no
 // cancel, and main could not reach closeStore. It also fails if the
@@ -128,14 +126,8 @@ func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) 
 				close(opened)
 				return tracked, nil
 			}
-			cfg := geminiKeyConfig("test")
-			cfg.Concierge.EnvoyURL = listener.URL
-			lazy := newLazyConcierge(func() (*concierge.Concierge, func(context.Context), error) {
-				return startConcierge(t.Context(), &cfg, store, discardLogger, nil, nil)
-			}, nil, discardLogger)
-			if _, err := lazy.start(); err != nil {
-				t.Fatal(err)
-			}
+			lifetime := &envoyLifetime{ctx: t.Context(), url: listener.URL, store: store, logger: discardLogger}
+			lifetime.followEnabled(true)
 			select {
 			case <-opened:
 			case <-time.After(5 * time.Second):
@@ -173,12 +165,12 @@ func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) 
 			stopped := make(chan struct{})
 			go func() {
 				defer close(stopped)
-				lazy.Stop(ctx)
+				lifetime.Stop(ctx)
 			}()
 			select {
 			case <-stopped:
 			case <-time.After(time.Second):
-				t.Fatal("the Concierge's shutdown waited past its deadline behind the Envoy session's resume write")
+				t.Fatal("the Envoy shutdown waited past its deadline behind the resume write")
 			}
 			select {
 			case <-tracked.closed:
@@ -186,5 +178,65 @@ func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) 
 				t.Error("the shutdown, past its deadline, returned without closing the open Envoy session")
 			}
 		})
+	}
+}
+
+func TestEnvoyStopClosesSessionWhenBeforeCloseIsBlocked(t *testing.T) {
+	natsURL, _ := localNATS(t)
+	deleted := make(chan string, 1)
+	listener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deleted <- r.URL.Query().Get("client_instance_id")
+		}
+		_, _ = fmt.Fprint(w, `{}`)
+	}))
+	defer listener.Close()
+	original := openEnvoySession
+	t.Cleanup(func() { openEnvoySession = original })
+	openEnvoySession = func(ctx context.Context, l *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
+		local := *cfg
+		local.NATSURL = natsURL
+		return envoy.OpenSession(ctx, l, &local)
+	}
+	opened := make(chan struct{})
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	stop, err := startEnvoySession(context.Background(), listener.URL, envoy.EnvoyState{SessionID: "close-test"}, discardLogger, nil,
+		func(envoySession) { close(opened) },
+		func(context.Context) { close(entered); <-release })
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("control: session did not open")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); stop(ctx) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("control: beforeClose did not start")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("beforeClose held the stop past its deadline")
+	}
+	select {
+	case instance := <-deleted:
+		if instance == "" {
+			t.Error("DELETE did not identify the closing instance")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("session was not deregistered while beforeClose was blocked")
+	}
+	select {
+	case <-deleted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session cleanup did not finish")
 	}
 }

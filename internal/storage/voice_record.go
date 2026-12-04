@@ -11,22 +11,23 @@ import (
 
 // VoiceItem is one row of the meeting voice record.
 type VoiceItem struct {
-	ID        int64
-	SessionID string
-	Exchange  int
-	At        time.Time
-	HeardFrom *time.Time
-	HeardTo   *time.Time
-	Kind      string
-	Name      string
-	Act       string
-	Status    string
-	Target    string
-	Link      string
-	Text      string
-	EventID   string
-	ReplyTo   *int64
-	Held      bool
+	ID          int64
+	SessionID   string
+	Exchange    int
+	At          time.Time
+	HeardFrom   *time.Time
+	HeardTo     *time.Time
+	Kind        string
+	Name        string
+	Act         string
+	Status      string
+	Target      string
+	Link        string
+	Text        string
+	EventID     string
+	ReplyTo     *int64
+	Held        bool
+	AnnouncedAt *time.Time
 }
 
 // voiceItemKinds are the kinds of row the record keeps: what the room said
@@ -39,7 +40,7 @@ var voiceItemKinds = []string{"heard", "said", "call", "write", "message", "repl
 // by the voice, which a segment deletion erases (eraseQuestionsHeardIn).
 func spokenKind(kind string) bool { return kind == "heard" || kind == "said" }
 
-const voiceItemColumns = `id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held`
+const voiceItemColumns = `id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, announced_at`
 
 const voiceRecordSchema = `(
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -57,7 +58,8 @@ const voiceRecordSchema = `(
 	text TEXT,
 	event_id TEXT,
 	reply_to INTEGER,
-	held INTEGER NOT NULL DEFAULT 0
+	held INTEGER NOT NULL DEFAULT 0,
+	announced_at TEXT
 )`
 
 // migrateVoiceRecordIDs keeps ids stable while rebuilding a reusable-rowid
@@ -91,16 +93,12 @@ func migrateVoiceRecordIDs(db *sql.DB) error {
 	return nil
 }
 
-// ErrVoiceItemErased is AddVoiceItem's error for a heard or said row whose
-// words were heard in a segment a person deleted before the write came.
-var ErrVoiceItemErased = errors.New("its words were heard in a segment deleted since")
+// ErrVoiceItemErased marks a row or reply event removed by a deletion.
+var ErrVoiceItemErased = errors.New("the voice item was erased")
 
-// AddVoiceItem stores item and returns its id. A heard or said row needs its
-// heard span, and is not stored when a segment deletion erased its words
-// before the write came (eraseQuestionsHeardIn): ErrVoiceItemErased. A reply
-// whose event id the session's record already holds (a delivery Envoy made
-// again) is not stored again: AddVoiceItem returns the stored row's id and
-// false.
+// AddVoiceItem stores an item and returns its id. Spoken rows erased by a
+// segment deletion and reply events erased by a deletion are refused. A
+// redelivered reply returns its original id without storing another row.
 //
 //nolint:gocritic // hugeParam: voice.Recorder passes the item by value
 func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
@@ -115,13 +113,15 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 	from, to := optionalTime(item.HeardFrom), optionalTime(item.HeardTo)
 	// One statement: a deletion commits wholly before it or after it.
 	result, err := s.db.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held)
-		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-		WHERE NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END
+		WHERE (NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?))
+		  AND (? != 'reply' OR ? = '' OR NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = ?))
 		ON CONFLICT DO NOTHING`,
 		item.SessionID, item.Exchange, questionTime(item.At), from, to, item.Kind,
 		optionalText(item.Name), optionalText(item.Act), optionalText(item.Status), optionalText(item.Target), optionalText(item.Link),
-		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held,
-		spoken, item.SessionID, to, from)
+		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held, item.SessionID,
+		spoken, item.SessionID, to, from, item.Kind, item.EventID, item.EventID)
 	if err != nil {
 		return 0, false, fmt.Errorf("%s: %w", what, err)
 	}
@@ -137,11 +137,14 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 	if spoken {
 		return 0, false, fmt.Errorf("%s: %w", what, ErrVoiceItemErased)
 	}
-	var id int64
-	if err := s.db.QueryRow(`SELECT id FROM voice_record WHERE session_id = ? AND event_id = ? AND kind = 'reply'`, item.SessionID, item.EventID).Scan(&id); err != nil {
-		return 0, false, fmt.Errorf("%s: it was not stored, and no reply of event %q is: %w", what, item.EventID, err)
+	reply, found, err := s.VoiceReplyByEvent(item.EventID)
+	if err != nil {
+		return 0, false, fmt.Errorf("%s: %w", what, err)
 	}
-	return id, false, nil
+	if !found {
+		return 0, false, fmt.Errorf("%s: it was not stored and no reply exists for the event", what)
+	}
+	return reply.ID, false, nil
 }
 
 // SetVoiceItem sets row id's status, and its link when link is not empty: a
@@ -166,7 +169,9 @@ func (s *SQLiteStore) SetVoiceItemText(id int64, text string) error {
 
 // VoiceItems lists session sessionID's rows by exchange, then as they came.
 func (s *SQLiteStore) VoiceItems(sessionID string) ([]VoiceItem, error) {
-	rows, err := s.db.Query(`SELECT `+voiceItemColumns+` FROM voice_record WHERE session_id = ? ORDER BY exchange, at, id`, sessionID)
+	rows, err := s.db.Query(`SELECT id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text,
+		COALESCE(event_id, (SELECT event_id FROM voice_reply_duplicate_events WHERE voice_record_id = voice_record.id)),
+		reply_to, held, announced_at FROM voice_record WHERE session_id = ? ORDER BY exchange, at, id`, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("list the voice record of session %s: %w", sessionID, err)
 	}
@@ -194,6 +199,24 @@ func (s *SQLiteStore) ClearHeld(sessionID string) error {
 	return nil
 }
 
+// MarkVoiceReplyAnnounced claims an unannounced held reply only while its
+// session is active and its event has not been erased.
+func (s *SQLiteStore) MarkVoiceReplyAnnounced(id int64, at time.Time) (bool, error) {
+	result, err := s.db.Exec(`UPDATE voice_record SET announced_at = ?
+		WHERE id = ? AND kind = 'reply' AND held != 0 AND announced_at IS NULL
+		  AND EXISTS (SELECT 1 FROM sessions WHERE id = voice_record.session_id AND status = 'active')
+		  AND NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = voice_record.event_id)`,
+		questionTime(at), id)
+	if err != nil {
+		return false, fmt.Errorf("mark voice reply %d announced: %w", id, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("mark voice reply %d announced: %w", id, err)
+	}
+	return n == 1, nil
+}
+
 // VoiceItemByEvent finds the message row, of any session, that Envoy event
 // eventID carried; false when none does.
 func (s *SQLiteStore) VoiceItemByEvent(eventID string) (VoiceItem, bool, error) {
@@ -210,12 +233,41 @@ func (s *SQLiteStore) VoiceItemByEvent(eventID string) (VoiceItem, bool, error) 
 	return item, true, nil
 }
 
+// VoiceReplyByEvent finds a reply across sessions, or reports an erased event.
+func (s *SQLiteStore) VoiceReplyByEvent(eventID string) (VoiceItem, bool, error) {
+	if eventID == "" {
+		return VoiceItem{}, false, nil
+	}
+	var erased bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM voice_reply_erasures WHERE event_id = ?)`, eventID).Scan(&erased); err != nil {
+		return VoiceItem{}, false, err
+	}
+	if erased {
+		return VoiceItem{}, false, ErrVoiceItemErased
+	}
+	item, err := scanVoiceItem(s.db.QueryRow(`SELECT `+voiceItemColumns+` FROM voice_record WHERE kind = 'reply' AND event_id = ?`, eventID))
+	if errors.Is(err, sql.ErrNoRows) {
+		// A delete may have committed between the two reads.
+		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM voice_reply_erasures WHERE event_id = ?)`, eventID).Scan(&erased); err != nil {
+			return VoiceItem{}, false, err
+		}
+		if erased {
+			return VoiceItem{}, false, ErrVoiceItemErased
+		}
+		return VoiceItem{}, false, nil
+	}
+	if err != nil {
+		return VoiceItem{}, false, err
+	}
+	return item, true, nil
+}
+
 func scanVoiceItem(row interface{ Scan(...any) error }) (VoiceItem, error) {
 	var item VoiceItem
 	var at string
-	var heardFrom, heardTo, name, act, status, target, link, text, eventID sql.NullString
+	var heardFrom, heardTo, announcedAt, name, act, status, target, link, text, eventID sql.NullString
 	var replyTo sql.NullInt64
-	if err := row.Scan(&item.ID, &item.SessionID, &item.Exchange, &at, &heardFrom, &heardTo, &item.Kind, &name, &act, &status, &target, &link, &text, &eventID, &replyTo, &item.Held); err != nil {
+	if err := row.Scan(&item.ID, &item.SessionID, &item.Exchange, &at, &heardFrom, &heardTo, &item.Kind, &name, &act, &status, &target, &link, &text, &eventID, &replyTo, &item.Held, &announcedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return VoiceItem{}, err
 		}
@@ -228,13 +280,13 @@ func scanVoiceItem(row interface{ Scan(...any) error }) (VoiceItem, error) {
 	for _, span := range []struct {
 		text sql.NullString
 		to   **time.Time
-	}{{heardFrom, &item.HeardFrom}, {heardTo, &item.HeardTo}} {
+	}{{heardFrom, &item.HeardFrom}, {heardTo, &item.HeardTo}, {announcedAt, &item.AnnouncedAt}} {
 		if !span.text.Valid {
 			continue
 		}
 		parsed, err := time.Parse(time.RFC3339Nano, span.text.String)
 		if err != nil {
-			return VoiceItem{}, fmt.Errorf("read voice record row %d heard span: %w", item.ID, err)
+			return VoiceItem{}, fmt.Errorf("read voice record row %d time: %w", item.ID, err)
 		}
 		*span.to = &parsed
 	}

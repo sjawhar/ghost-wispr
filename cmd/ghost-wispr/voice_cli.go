@@ -17,10 +17,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
@@ -421,7 +421,7 @@ func unitEnvoySession(dbPath string) (string, error) {
 		return "", err
 	}
 	defer func() { _ = db.Close() }()
-	state, err := concierge.LoadEnvoyState(readOnlyAppState{db: db})
+	state, err := envoy.LoadEnvoyState(readOnlyAppState{db: db})
 	if errors.Is(err, errReadOnlyAppState) {
 		return "", nil // LoadEnvoyState would make the unit an id
 	}

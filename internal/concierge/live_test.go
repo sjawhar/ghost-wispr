@@ -184,7 +184,7 @@ func TestLiveConciergeRoundTrip(t *testing.T) {
 		return
 	}
 
-	state, err := LoadEnvoyState(store)
+	state, err := envoy.LoadEnvoyState(store)
 	if err != nil {
 		t.Fatal(err)
 	}

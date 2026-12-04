@@ -26,6 +26,7 @@ type heldLight struct {
 	known         bool
 	checkBusy     atomic.Bool
 	checkTakes    time.Duration
+	checkStep     func() // optional test barrier inside the first pattern command
 	patternChecks atomic.Int32
 	black         atomic.Bool
 	armedUnknown  atomic.Int32 // tickles that armed the watchdog before the pattern was known black
@@ -57,6 +58,9 @@ type heldCheck struct {
 func (c *heldCheck) Step() (bool, error) {
 	if c.light.held.Load() || c.light.checkBusy.Load() {
 		return false, errHeld
+	}
+	if c.sent == 0 && c.light.checkStep != nil {
+		c.light.checkStep()
 	}
 	time.Sleep(c.light.checkTakes / 33)
 	if c.sent++; c.sent < 33 {

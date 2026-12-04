@@ -123,6 +123,42 @@ func runLightState(stdout io.Writer) error {
 	return errLightOther
 }
 
+// runAnswerLightState reads LED 2 from the device, never from a commanded
+// colour. Devices without a physical second-LED reader are unknown.
+func runAnswerLightState(stdout io.Writer) error {
+	light, err := openBlink1Command(blinkSysfsRoot, blinkDevRoot)
+	if err != nil {
+		_, _ = fmt.Fprintln(stdout, "unknown")
+		return fmt.Errorf("open indicator: %w", err)
+	}
+	defer func() { _ = light.Close() }()
+	reader, ok := light.(interface {
+		ReadLED2() (uint8, uint8, uint8, error)
+	})
+	if !ok {
+		_, _ = fmt.Fprintln(stdout, "unknown")
+		return errors.New("indicator does not support reading LED 2")
+	}
+	r, g, b, err := reader.ReadLED2()
+	if err != nil {
+		_, _ = fmt.Fprintln(stdout, "unknown")
+		return fmt.Errorf("read indicator LED 2: %w", err)
+	}
+	switch {
+	case r == 0 && g == 255 && b == 0:
+		_, err = fmt.Fprintln(stdout, "green")
+	case r == 255 && g == 0 && b == 0:
+		_, err = fmt.Fprintln(stdout, "red")
+	case r == 0 && g == 0 && b == 0:
+		_, err = fmt.Fprintln(stdout, "off")
+	default:
+		if _, err = fmt.Fprintf(stdout, "other %d,%d,%d\n", r, g, b); err == nil {
+			err = errors.New("answer light is neither green, red nor off")
+		}
+	}
+	return err
+}
+
 // commandsUsage is ghost-wispr's help: a line for each subcommand main runs,
 // saying what it does. With none, ghost-wispr runs the recorder.
 const commandsUsage = `usage: ghost-wispr [SUBCOMMAND]
@@ -136,6 +172,7 @@ With no subcommand, ghost-wispr runs the recorder. Subcommands:
   measure wake       measure paused-listener wake recognition from stored audio (-audio DIR or -phrases DIR; recorder paused; -status-url URL; -tags kws builds)
   issue-holder KEY   print the Concierge's issue_holder answer for Dispatch issue KEY
   joined-probe       act as an agent session that joins a meeting, for the joined agents' acceptance (--invitation FILE or --wait-invitation)
+  agent-probe        exercise Envoy agent messaging
   voice questions    print the meeting voice's question log: each turn the Concierge handled and how it ended (--since DATE, --json)
   voice replay       replay recorded meetings through the meeting voice's Supervisor and Concierge, dry, and report each request of a corpus useful or not (--session, --corpus, --dry-run-acts)
   play-sound NAME    play one of Wispr's sounds (wake, answer, start or error) once on the speaker
@@ -143,13 +180,27 @@ With no subcommand, ghost-wispr runs the recorder. Subcommands:
   kws-selftest CLIP  check the paused listener's spotter hears the start phrase in each WAV clip (-tags kws builds)
   speaker-trace      print the slow mixer cycles in each FILE the speaker trace saved, and what held each (-slow D)
   light-off          turn the recording light off
-  light-state        print the recording light's colour: red, off, or other R,G,B
+  light-state [--led 1|2]  print the physical LED colour (default: recording LED 1)
   help               print this list (also -h and --help)`
 
 // runLightCommand runs a subcommand main does not run itself: light-off,
 // light-state and help. Any other prints commandsUsage and exits 2.
 func runLightCommand(args []string, stdout, stderr io.Writer) int {
-	if len(args) != 1 {
+	if len(args) == 0 {
+		_, _ = fmt.Fprintln(stderr, commandsUsage)
+		return 2
+	}
+	led := 1
+	if args[0] == "light-state" && len(args) == 3 && args[1] == "--led" {
+		switch args[2] {
+		case "1":
+		case "2":
+			led = 2
+		default:
+			_, _ = fmt.Fprintln(stderr, "light-state: --led must be 1 or 2")
+			return 2
+		}
+	} else if len(args) != 1 {
 		_, _ = fmt.Fprintln(stderr, commandsUsage)
 		return 2
 	}
@@ -162,7 +213,11 @@ func runLightCommand(args []string, stdout, stderr io.Writer) int {
 	case "light-off":
 		err = runLightOff(stderr)
 	case "light-state":
-		err = runLightState(stdout)
+		if led == 2 {
+			err = runAnswerLightState(stdout)
+		} else {
+			err = runLightState(stdout)
+		}
 	default:
 		_, _ = fmt.Fprintf(stderr, "unknown subcommand %q\n", args[0])
 		_, _ = fmt.Fprintln(stderr, commandsUsage)
@@ -397,6 +452,16 @@ func (h *hardwareControl) lightRedMark() uint64 {
 		return 0
 	}
 	return h.light.redMark.Load()
+}
+
+// voiceRed uses the capture path's last successful confirmation and readback
+// generation. It never performs device I/O under the voice loop's lock.
+func (h *hardwareControl) voiceRed(capture *captureGate, mic interface{ IsOpen() bool }) bool {
+	if h == nil || h.stopped.Load() || h.light == nil || !h.light.confirmed.Load() {
+		return false
+	}
+	mark := capture.redMark.Load()
+	return capture.capturing(mic) && h.light.redMark.Load() == mark && h.light.offs.Load() == mark
 }
 
 // checkLight reads the light back, which counts it in lightOffs unless it is
@@ -656,7 +721,8 @@ type reconnectingLight struct {
 	offs atomic.Uint64
 	// redMark is offs as the last red confirmation left it, set under
 	// deviceMu, so no failure counted after the confirmation is in it.
-	redMark atomic.Uint64
+	redMark   atomic.Uint64
+	confirmed atomic.Bool
 }
 
 func (l *reconnectingLight) retryDelay() time.Duration {
@@ -941,6 +1007,7 @@ func (l *reconnectingLight) ConfirmRedWhile(before func() error) error {
 		return fmt.Errorf("%w: it reads %d,%d,%d", indicator.ErrNotRed, r, g, b)
 	}
 	l.redMark.Store(l.offs.Load())
+	l.confirmed.Store(true)
 	return nil
 }
 
@@ -952,6 +1019,7 @@ func (l *reconnectingLight) Close() error {
 	if l.light == nil {
 		return nil
 	}
+	l.offs.Add(1)
 	err := l.light.Close()
 	l.light = nil
 	l.patternUnchecked = false

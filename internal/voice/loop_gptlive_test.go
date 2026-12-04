@@ -327,6 +327,8 @@ type liveRig struct {
 	out          *audio.Output
 	tap          *voice.Tap
 	tools        *liveTools
+	rec          voice.Recorder
+	waiting      voice.WaitingLight
 	l            *voice.Loop
 	opened       chan *observed
 	ignoreHold   bool
@@ -373,6 +375,9 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 	r.l = voice.NewLoopOn(&voice.LoopConfig{
 		Voice:    func() (voice.Voice, error) { return liveVoice{Voice: v, r: r}, nil },
 		Tools:    r.tools,
+		Recorder: r.rec,
+		Waiting:  r.waiting,
+		Red:      func() bool { return true },
 		Tap:      r.tap,
 		Output:   r.out,
 		Detector: transcript.New([]string{"Wispr", "Ghost Wispr"}),
@@ -667,15 +672,16 @@ func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 	return ""
 }
 
-// TestSpeechOutsideAnExchangeIsDroppedAndHeld fails if GPT-Live's audio
-// after its exchange ended reaches the speaker, or GPT-Live is not told with
-// session.thinking.append that the room has not heard it (the drop part; S3
-// adds the held result). Its control is a session that ignores
-// HoldAudio(true): the check must name the audio that reached the speaker.
+// TestSpeechOutsideAnExchangeIsDroppedAndHeld checks the held record as well
+// as the audio gate. The control ignores HoldAudio and must name the leak.
 func TestSpeechOutsideAnExchangeIsDroppedAndHeld(t *testing.T) {
-	if got := droppedOutsideTheExchange(t, newLiveRig(t, nil)); got != "" {
+	rec := &liveHeldRecord{}
+	r := newLiveRig(t, func(r *liveRig) { r.rec = rec })
+	if got := droppedOutsideTheExchange(t, r); got != "" {
 		t.Fatal(got)
 	}
+	r.clock.Advance(time.Second)
+	waitUntil(t, "the late answer held in the record", func() bool { return rec.has("It ships on Friday.") })
 	t.Run("control: a session that ignores HoldAudio", func(t *testing.T) {
 		got := droppedOutsideTheExchange(t, newLiveRig(t, func(r *liveRig) { r.ignoreHold = true }))
 		if !strings.Contains(got, "It ships on Friday.") {

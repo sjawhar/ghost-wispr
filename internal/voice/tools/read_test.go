@@ -347,8 +347,8 @@ func TestWisprStateGivesStateLightHeldAndHelp(t *testing.T) {
 	replyTo := int64(2)
 	store := &fakeStore{voiceItems: []storage.VoiceItem{
 		{Kind: "said", Text: "The recording is ready.", Held: true},
-		{ID: 1, Kind: "message", Text: "Ask the release agent.", Target: "INFRA-1", EventID: "message-1", Status: "sent"},
-		{ID: 2, Kind: "message", Text: "Already answered.", Status: "sent"},
+		{ID: 1, Kind: "message", Name: "ask_agent", Text: "Ask the release agent.", Target: "INFRA-1", EventID: "message-1", Status: "ok"},
+		{ID: 2, Kind: "message", Name: "ask_agent", Text: "Already answered.", Status: "ok"},
 		{Kind: "reply", ReplyTo: &replyTo},
 	}}
 	set := New(&Config{Store: store, State: fakeState{value: WisprState{Capture: "recording", Light: "red", Engine: "gptlive"}}})

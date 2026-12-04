@@ -70,7 +70,7 @@ func TestReadmeStatesVoiceConsent(t *testing.T) {
 		"a falling two-note sound when Wispr cannot do what was asked",
 		// R13: the settings page.
 		"The settings page turns the voice on or off and picks the voice and the text-to-speech provider, with no restart",
-		"With the voice off, the unit reads no wake phrase and runs no Concierge",
+		"With the voice off, the unit reads no wake phrase, closes its voice Envoy session and runs no Concierge",
 		// R20: every text recipient, and vendor errors.
 		"so the question also reaches that model's vendor",
 		"A speech vendor's error message that quotes the text to speak is left out of the journal",

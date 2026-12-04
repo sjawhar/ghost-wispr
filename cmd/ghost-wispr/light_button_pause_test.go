@@ -111,22 +111,27 @@ type pressRig struct {
 	toggle   *buttonToggle
 	taps     chan struct{}
 
-	mu       sync.Mutex
-	armed    bool
-	pausedAt time.Time
+	mu        sync.Mutex
+	armed     bool
+	pausedAt  time.Time
+	pauseDone chan struct{}
 }
 
 func newPressRig(t *testing.T, known bool, check time.Duration) *pressRig {
 	t.Helper()
-	r := &pressRig{store: &lockedPauseStore{}, taps: make(chan struct{})}
+	r := &pressRig{store: &lockedPauseStore{}, taps: make(chan struct{}), pauseDone: make(chan struct{})}
 	r.capture, r.second = gateOnReopenedLight(t, known, check)
 	persistent := newPersistentControls(r.store, func() {
 		r.mu.Lock()
-		if r.armed && r.pausedAt.IsZero() {
+		armed := r.armed && r.pausedAt.IsZero()
+		if armed {
 			r.pausedAt = time.Now()
 		}
 		r.mu.Unlock()
 		r.capture.Pause()
+		if armed {
+			close(r.pauseDone)
+		}
 	}, r.capture, nil)
 	if err := persistent.Pause(); err != nil {
 		t.Fatalf("control: the first pause: %v", err)
@@ -190,6 +195,66 @@ func (r *pressRig) pauseApplied() time.Time {
 	return r.pausedAt
 }
 
+// holdPatternCheck stops the first device command until release. The fake still
+// executes all 33 commands, but the tests decide when the check can finish.
+func holdPatternCheck(t *testing.T, light *heldLight) (<-chan struct{}, func()) {
+	t.Helper()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var enteredOnce, releaseOnce sync.Once
+	light.checkTakes = 0
+	light.checkStep = func() {
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+	}
+	let := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(let)
+	return entered, let
+}
+
+func waitLightTestEvent(t *testing.T, what string, event <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-event:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not happen within 5s", what)
+	}
+}
+
+// In the known-black control there is no check to hold. Wait until its resume
+// and opening have completed before the second press instead.
+func waitResumeWindow(t *testing.T, known bool, capture *captureGate, entered, resumed <-chan struct{}) {
+	t.Helper()
+	if known {
+		waitLightTestEvent(t, "the control resume", resumed)
+		waitForHardware(t, "the control gate to open", func() bool { return !capture.isClosed() })
+		return
+	}
+	waitLightTestEvent(t, "the pattern check to begin", entered)
+}
+
+// trackLightOpenings joins any gate opening before the final red-light check.
+// The initial pause must have settled before installing background work.
+func trackLightOpenings(t *testing.T, capture *captureGate) *joinedWork {
+	t.Helper()
+	capture.mu.Lock()
+	settled := capture.settled
+	capture.mu.Unlock()
+	waitLightTestEvent(t, "the initial pause to settle", settled)
+	work := &joinedWork{ctx: t.Context(), t: t}
+	capture.background = work
+	t.Cleanup(work.stop)
+	return work
+}
+
+func waitLightOpenings(t *testing.T, capture *captureGate, work *joinedWork) {
+	t.Helper()
+	capture.mu.Lock()
+	settled := capture.settled
+	capture.mu.Unlock()
+	waitLightTestEvent(t, "the pause to settle", settled)
+	waitLightTestEvent(t, "gate openings to end", goDone(work.running.Wait))
+}
+
 // TestAButtonPressDuringItsOwnResumesCheckPausesAtOnce fails if a press of a
 // hardware button that pauses, made while the press before it resumes and
 // checks a unit's stored pattern, reaches the gate more than 500 ms after it,
@@ -202,12 +267,19 @@ func TestAButtonPressDuringItsOwnResumesCheckPausesAtOnce(t *testing.T) {
 	for _, tc := range gateChecks {
 		t.Run("power button/"+tc.name, func(t *testing.T) {
 			r := newPressRig(t, tc.known, tc.check)
+			work := trackLightOpenings(t, r.capture)
+			resumed := make(chan struct{})
+			var resumeOnce sync.Once
+			resume := r.controls.Resume
+			r.controls.Resume = func() error { defer resumeOnce.Do(func() { close(resumed) }); return resume() }
+			entered, release := holdPatternCheck(t, r.second)
 			r.tap() // resume
-			time.Sleep(50 * time.Millisecond)
+			waitResumeWindow(t, tc.known, r.capture, entered, resumed)
 			pressed := time.Now()
 			r.arm()
-			r.tap() // pause
-			checkPressPaused(t, r.capture, r.second, pressed, r.pauseApplied)
+			tapped := goDone(r.tap) // pause; a serial button must not hold this tap up
+			t.Cleanup(func() { release(); <-tapped })
+			checkPressPaused(t, r.capture, r.second, pressed, r.pauseApplied, r.pauseDone, release, resumed, work)
 			if stored := r.stored(); !r.capture.IsPaused() || stored != "1" {
 				t.Fatalf("after the taps: capture paused %t, stored %q; want paused and \"1\"", r.capture.IsPaused(), stored)
 			}
@@ -217,17 +289,23 @@ func TestAButtonPressDuringItsOwnResumesCheckPausesAtOnce(t *testing.T) {
 			var mu sync.Mutex
 			var armed bool
 			var pausedAt time.Time
+			pauseDone := make(chan struct{})
 			persistent := newPersistentControls(&lockedPauseStore{}, func() {
 				mu.Lock()
-				if armed && pausedAt.IsZero() {
+				record := armed && pausedAt.IsZero()
+				if record {
 					pausedAt = time.Now()
 				}
 				mu.Unlock()
 				capture.Pause()
+				if record {
+					close(pauseDone)
+				}
 			}, capture, nil)
 			if err := persistent.Pause(); err != nil {
 				t.Fatalf("control: the first pause: %v", err)
 			}
+			work := trackLightOpenings(t, capture)
 			rig := &jabraRig{
 				capture:    capture,
 				device:     newCaptureDevice(capture.IsPaused),
@@ -236,39 +314,53 @@ func TestAButtonPressDuringItsOwnResumesCheckPausesAtOnce(t *testing.T) {
 				devices:    make(chan *jabraFake, 4),
 				checkEvery: time.Hour,
 			}
+			resumed := make(chan struct{})
+			var resumeOnce sync.Once
+			resume := rig.controls.Resume
+			rig.controls.Resume = func() error { defer resumeOnce.Do(func() { close(resumed) }); return resume() }
 			rig.start(t)
 			device := rig.plugIn()
 			waitForHardware(t, "the Jabra to connect", rig.attached)
+			entered, release := holdPatternCheck(t, second)
 			device.press(t) // resume
-			time.Sleep(50 * time.Millisecond)
+			waitResumeWindow(t, tc.known, capture, entered, resumed)
 			pressed := time.Now()
 			mu.Lock()
 			armed = true
 			mu.Unlock()
-			device.press(t) // pause
+			tapped := goDone(func() { device.press(t) }) // pause
+			t.Cleanup(func() { release(); <-tapped })
 			checkPressPaused(t, capture, second, pressed, func() time.Time {
 				mu.Lock()
 				defer mu.Unlock()
 				return pausedAt
-			})
+			}, pauseDone, release, resumed, work)
 		})
 	}
 }
 
 // checkPressPaused fails unless a pause reached the gate within 500 ms of
 // pressed, capture is paused, and no red was written after pressed.
-func checkPressPaused(t *testing.T, capture *captureGate, second *heldLight, pressed time.Time, pausedAt func() time.Time) {
+func checkPressPaused(t *testing.T, capture *captureGate, second *heldLight, pressed time.Time, pausedAt func() time.Time, pauseDone <-chan struct{}, release func(), resumed <-chan struct{}, work *joinedWork) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); pausedAt().IsZero(); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the second press paused nothing within 5s")
+	for pausedAt().IsZero() {
+		if time.Since(pressed) > 500*time.Millisecond {
+			t.Fatal("the second press did not reach the gate within 500ms")
 		}
+		time.Sleep(time.Millisecond)
 	}
 	took := pausedAt().Sub(pressed)
-	time.Sleep(2 * time.Second) // the first press's check and its resume end
 	if took > 500*time.Millisecond {
-		t.Fatalf("a press to pause, 50ms into the same button's resume, reached the gate after %v, want within 500ms", took.Round(time.Millisecond))
+		t.Fatalf("a press to pause during the same button's resume reached the gate after %v, want within 500ms", took.Round(time.Millisecond))
 	}
+	select {
+	case <-pauseDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("the pause did not finish while the pattern check was held")
+	}
+	release()
+	waitLightTestEvent(t, "the first resume to end", resumed)
+	waitLightOpenings(t, capture, work)
 	if !capture.IsPaused() {
 		t.Fatal("capture is not paused after the press to pause")
 	}
@@ -596,7 +688,7 @@ func TestAButtonPauseLeavesNoRequestedPause(t *testing.T) {
 func TestAJabraPressActsOnTheRingItIsPressedOn(t *testing.T) {
 	for _, tc := range gateChecks {
 		t.Run(tc.name, func(t *testing.T) {
-			capture, _ := gateOnReopenedLight(t, tc.known, tc.check)
+			capture, second := gateOnReopenedLight(t, tc.known, tc.check)
 			persistent := newPersistentControls(&lockedPauseStore{}, capture.Pause, capture, nil)
 			if err := persistent.Pause(); err != nil {
 				t.Fatalf("control: the first pause: %v", err)
@@ -609,23 +701,82 @@ func TestAJabraPressActsOnTheRingItIsPressedOn(t *testing.T) {
 				devices:    make(chan *jabraFake, 4),
 				checkEvery: time.Hour,
 			}
+			started := make(chan struct{}, 2)
+			completed := make(chan error, 2)
+			closed := make(chan error, 1)
+			rig.controls.Resume = func() error {
+				started <- struct{}{}
+				err := persistent.Resume()
+				completed <- err
+				return err
+			}
+			rig.controls.Close = func() error {
+				err := persistent.Close()
+				closed <- err
+				return err
+			}
 			rig.start(t)
 			device := rig.plugIn()
 			waitForHardware(t, "the Jabra ring to show the pause", func() bool { return rig.attached() && device.shows() })
+			entered, release := holdPatternCheck(t, second)
+			rig.device.mu.Lock()
+			before := rig.device.lightAt
+			rig.device.mu.Unlock()
 
 			// The person presses mute on a ring that shows Muted: the Jabra
 			// flips its own ring, and the press reaches the button.
 			device.lightsItself(false)
 			device.press(t)
-			time.Sleep(150 * time.Millisecond)
+			waitLightTestEvent(t, "the first resume to start", started)
+			remaining := 1
+			if tc.known {
+				select {
+				case err := <-completed:
+					if err != nil {
+						t.Fatalf("control: the first resume: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("the control resume did not end")
+				}
+				remaining = 0
+				waitForHardware(t, "the control gate to open", func() bool { return !capture.isClosed() })
+			} else {
+				waitLightTestEvent(t, "the pattern check to begin", entered)
+			}
+			waitForHardware(t, "the ring write after the first press", func() bool {
+				rig.device.mu.Lock()
+				defer rig.device.mu.Unlock()
+				return rig.device.lightAt > before
+			})
 			ringMuted := device.shows()
 
 			// The person presses again, on what the ring shows now.
 			device.lightsItself(!ringMuted)
-			device.press(t)
-			time.Sleep(tc.check + time.Second) // the first press's check and resume end
+			tapped := goDone(func() { device.press(t) })
+			t.Cleanup(func() { release(); <-tapped })
+			select {
+			case <-started:
+				remaining++
+			case err := <-closed:
+				if err != nil {
+					t.Fatalf("the second press: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the second press did not act")
+			}
+			release()
+			for range remaining {
+				select {
+				case err := <-completed:
+					if err != nil {
+						t.Fatalf("a Jabra resume: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("a Jabra resume did not end")
+				}
+			}
 			if paused := capture.IsPaused(); paused == ringMuted {
-				t.Fatalf("the second Jabra press, made on a ring that showed Muted %t (as Ghost Wispr wrote it 150ms after the first press), left capture paused %t: a press on a Muted ring must unmute, on an unmuted ring must mute", ringMuted, paused)
+				t.Fatalf("the second Jabra press, made on a ring that showed Muted %t after the first press, left capture paused %t: a press on a Muted ring must unmute, on an unmuted ring must mute", ringMuted, paused)
 			}
 		})
 	}

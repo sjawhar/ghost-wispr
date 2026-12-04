@@ -22,7 +22,7 @@ const recordSession = "20261202090000"
 
 var recordStart = time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
 
-// voiceRecordStore is a unit's SQLite store holding ended session
+// voiceRecordStore is a unit's SQLite store holding active session
 // recordSession, whose record holds three exchanges: a question answered
 // from Dispatch; a write (its link writeLink) and a message to an agent,
 // with the agent's reply, which came during the third exchange; and that
@@ -60,9 +60,6 @@ func voiceRecordStore(t *testing.T, writeLink string) *storage.SQLiteStore {
 	add(storage.VoiceItem{Exchange: 2, At: second(70), HeardFrom: &from, HeardTo: &to, Kind: "said", Text: "I filed INFRA-9 and asked the release agent."})
 	add(storage.VoiceItem{Exchange: 3, At: second(120), Kind: "reply", EventID: "evt-2", ReplyTo: &message, Text: "<b>Shipped</b> at noon.", Held: true})
 	add(storage.VoiceItem{Exchange: 3, At: second(125), Kind: "reply", EventID: "evt-3", Text: "Unrelated news.", Held: true})
-	if err := store.EndSession(recordSession, second(600), "", ""); err != nil {
-		t.Fatal(err)
-	}
 	return store
 }
 
@@ -208,6 +205,41 @@ func TestThePageShowsEachExchangesCallsWritesAndReplies(t *testing.T) {
 		return strings.Contains(problem, "writes[act a1].link")
 	}) {
 		t.Errorf("control: a page whose write a1 has no link passed, or failed without naming it: %q", problems)
+	}
+}
+
+// TestThePageClearsHeldRepliesWhenSessionEnds checks both a reply attached to
+// a message and an unrelated reply on the page before and after the session
+// ends. Its control compares the ended page to the live page's held values.
+func TestThePageClearsHeldRepliesWhenSessionEnds(t *testing.T) {
+	if n := strings.Count(wantRecordPage, `"held": true`); n != 2 {
+		t.Fatalf("control: live page fixture has %d held replies, want 2", n)
+	}
+	var live, ended []any
+	if err := json.Unmarshal([]byte(wantRecordPage), &live); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(strings.ReplaceAll(wantRecordPage, `"held": true`, `"held": false`)), &ended); err != nil {
+		t.Fatal(err)
+	}
+
+	store := voiceRecordStore(t, "dispatch://INFRA-9")
+	before := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+	if problems := recordDiff("page", before, live); len(problems) != 0 {
+		t.Fatalf("live voice record page differs from the record:\n%s", strings.Join(problems, "\n"))
+	}
+	if err := store.EndSession(recordSession, recordStart.Add(600*time.Second), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	after := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+	if problems := recordDiff("page", after, ended); len(problems) != 0 {
+		t.Errorf("ended voice record page differs from the record:\n%s", strings.Join(problems, "\n"))
+	}
+	problems := recordDiff("page", after, live)
+	for _, path := range []string{"messages[act a2].replies[row 10].held", "replies[row 11].held"} {
+		if !slices.ContainsFunc(problems, func(problem string) bool { return strings.Contains(problem, path) }) {
+			t.Errorf("control: comparing the ended page to the live page did not detect %s: %q", path, problems)
+		}
 	}
 }
 

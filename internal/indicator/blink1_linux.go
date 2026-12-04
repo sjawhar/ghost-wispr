@@ -512,6 +512,18 @@ func (b *blink1) ReadRGB() (r, g, blue uint8, err error) {
 	return report[2], report[3], report[4], nil
 }
 
+// ReadLED2 reads the physical second LED. Both firmware variants need the
+// select and query under one lock: mk3 reads the globally selected LED,
+// whereas mk2 reads the LED named in the query.
+func (b *blink1) ReadLED2() (r, g, blue uint8, err error) {
+	selectLED2 := Blink1Report('l', [6]byte{1})
+	report := Blink1Report('r', [6]byte{5: 2})
+	if err := b.queryAfter(&selectLED2, &report); err != nil {
+		return 0, 0, 0, err
+	}
+	return report[2], report[3], report[4], nil
+}
+
 // ServerDown tickles the blink(1)'s watchdog, or with timeout 0 turns it off.
 // It reaches the light whoever holds it (sendLone), so the watchdog does not
 // fire while the recorder runs.

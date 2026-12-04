@@ -98,13 +98,14 @@ func NATSURLFor(listenerURL string) (string, error) {
 }
 
 // ListenerError is a listener answer that is no success, with the listener's
-// error text and, on a 404 for a session, the state it names.
+// error text and raw body for endpoints with structured refusal details.
 type ListenerError struct {
 	Path    string
 	Status  int
 	Message string
 	Reason  string
 	State   string
+	Body    []byte
 }
 
 func (e *ListenerError) Error() string {
@@ -143,8 +144,8 @@ type SessionInfo struct {
 	LastSeen  time.Time
 }
 
-// Lookup reads whether session id is live. A session the listener does not
-// know, or knows as gone, is StateGone with no error.
+// Lookup reads a session's state, including unresponsive sessions. A session
+// the listener does not know, or knows as gone, is StateGone with no error.
 func (l *Listener) Lookup(ctx context.Context, id string) (SessionInfo, error) {
 	if err := ValidSessionID(id); err != nil {
 		return SessionInfo{}, err
@@ -155,7 +156,7 @@ func (l *Listener) Lookup(ctx context.Context, id string) (SessionInfo, error) {
 		Title     string `json:"title"`
 		LastSeen  int64  `json:"last_seen"`
 	}
-	err := l.do(ctx, http.MethodGet, "/v1/registry/"+id, nil, nil, &answer)
+	err := l.do(ctx, http.MethodGet, "/v1/registry/"+id, url.Values{"include": {"unresponsive"}}, nil, &answer)
 	var listenerErr *ListenerError
 	if errors.As(err, &listenerErr) && listenerErr.Status == http.StatusNotFound {
 		return SessionInfo{SessionID: id, State: StateGone}, nil
@@ -204,7 +205,7 @@ func (l *Listener) do(ctx context.Context, method, path string, query url.Values
 			State  string `json:"state"`
 		}
 		_ = json.Unmarshal(raw, &refusal)
-		return &ListenerError{Path: path, Status: response.StatusCode, Message: refusal.Error, Reason: refusal.Reason, State: refusal.State}
+		return &ListenerError{Path: path, Status: response.StatusCode, Message: refusal.Error, Reason: refusal.Reason, State: refusal.State, Body: raw}
 	}
 	if into == nil || len(bytes.TrimSpace(raw)) == 0 {
 		return nil
@@ -693,12 +694,11 @@ func (s *Session) wrote(streamID string, seq uint64) {
 	s.flushResume()
 }
 
-// SendRequest is a message to one session that asks for a reply.
+// SendRequest is a message to one session.
 type SendRequest struct {
 	Target  string
 	Message string
-	// NoReply sends a notice that asks no reply (expects_reply false).
-	NoReply bool
+	Reply   Reply
 	// IdempotencyKey names this message: a resend under it is dropped as a
 	// repeat.
 	IdempotencyKey string
@@ -719,24 +719,20 @@ type SendResult struct {
 	Duplicate bool
 }
 
-// Send sends a message from this session that requires a reply, or, with
-// NoReply, a notice that asks none.
+// Send sends a message from this session with the reply policy in request.
 func (s *Session) Send(ctx context.Context, request *SendRequest) (SendResult, error) {
 	if err := ValidSessionID(request.Target); err != nil {
 		return SendResult{}, err
 	}
+	expectsReply, urgency := request.Reply.fields()
 	body := map[string]any{
 		"source":          "agent",
 		"source_session":  s.cfg.SessionID,
 		"target_session":  request.Target,
 		"message":         request.Message,
 		"idempotency_key": request.IdempotencyKey,
-		"expects_reply":   "required",
-		"urgency":         "high",
-	}
-	if request.NoReply {
-		// The listener reads the JSON literal false, never the string.
-		body["expects_reply"], body["urgency"] = false, "med"
+		"expects_reply":   expectsReply,
+		"urgency":         urgency,
 	}
 	if request.InReplyTo != "" {
 		body["in_reply_to"] = request.InReplyTo
@@ -759,15 +755,13 @@ func (s *Session) Send(ctx context.Context, request *SendRequest) (SendResult, e
 	return SendResult{EventID: answer.EventID, RecipientState: SessionState(answer.RecipientState), State: answer.State, Duplicate: answer.Duplicate}, nil
 }
 
-// Close stops the heartbeat, cancels and waits within ctx for each
-// registration and relay frame under way, which may save the resume point
-// (an interrupted frame is answered nak and comes again), removes this
-// process's registration and closes the NATS connection, all within ctx. At
-// ctx's end it returns ctx's cause: the work still under way ends behind it,
-// and a store write it makes after the unit closed its store is refused
-// there (storage); the registration is not removed; and the connection's
-// close, which flushes to a peer that may have stopped reading, goes on
-// behind it too, each of its writes bounded by natsWriteTimeout (closeConn).
+// Close stops the heartbeat and cancels the session's work. It waits within
+// ctx for registrations and relay frames to finish before deregistering. If
+// the deadline expires, it attempts deregistration behind the caller, then
+// repeats it after the work ends in case a registration was in flight.
+// Both deletes name this client instance so they cannot remove a newer one.
+// A store write still under way after shutdown is refused by the closed store.
+// The NATS close is also bounded by ctx (closeConn).
 func (s *Session) Close(ctx context.Context) error {
 	s.mu.Lock()
 	if s.closed {
@@ -787,10 +781,27 @@ func (s *Session) Close(ctx context.Context) error {
 	}()
 	select {
 	case <-ended:
+		if ctx.Err() == nil {
+			err := s.do(ctx, http.MethodDelete, "/v1/sessions/"+s.cfg.SessionID, url.Values{"client_instance_id": {s.clientInstanceID}}, nil, nil)
+			if ctx.Err() == nil {
+				return err
+			}
+		}
 	case <-ctx.Done():
-		return fmt.Errorf("envoy: the session's work still runs at its close's deadline: %w", context.Cause(ctx))
 	}
-	return s.do(ctx, http.MethodDelete, "/v1/sessions/"+s.cfg.SessionID, url.Values{"client_instance_id": {s.clientInstanceID}}, nil, nil)
+	go func() {
+		remove := func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := s.do(cleanupCtx, http.MethodDelete, "/v1/sessions/"+s.cfg.SessionID, url.Values{"client_instance_id": {s.clientInstanceID}}, nil, nil); err != nil {
+				s.logger.Warn("envoy session could not remove its registration after close", "error", err)
+			}
+		}
+		remove()
+		<-ended
+		remove()
+	}()
+	return fmt.Errorf("envoy: the session's close exceeded its deadline: %w", context.Cause(ctx))
 }
 
 // closeConn closes conn, which may be nil, and waits for the close within

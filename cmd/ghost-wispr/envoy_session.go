@@ -1,0 +1,110 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
+)
+
+// envoySession is the unit's Envoy session. *envoy.Session implements it.
+type envoySession interface {
+	ID() string
+	Lookup(context.Context, string) (envoy.SessionInfo, error)
+	Send(context.Context, *envoy.SendRequest) (envoy.SendResult, error)
+	Publish(context.Context, *envoy.PublishRequest) (envoy.PublishResult, error)
+	Close(context.Context) error
+}
+
+// openEnvoySession opens the unit's Envoy session. Tests replace it.
+var openEnvoySession = func(ctx context.Context, listener *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
+	return envoy.OpenSession(ctx, listener, cfg)
+}
+
+var envoyRetryFirst = time.Second
+
+const envoyRetryMax = time.Minute
+
+func nextEnvoyRetry(wait time.Duration) time.Duration { return min(2*wait, envoyRetryMax) }
+
+// startEnvoySession opens and retries the Pi's Envoy session independently of
+// the Concierge. The callbacks keep compatibility with the Concierge and the
+// joined roster until S6 removes them.
+func startEnvoySession(ctx context.Context, url string, state envoy.EnvoyState, logger *slog.Logger, deliver func(context.Context, *envoy.Message) error, opened func(envoySession), beforeClose func(context.Context)) (func(context.Context), error) {
+	if url == "" {
+		logger.Warn("envoy: no concierge.envoy_url; the voice cannot ask an issue's agent")
+		return func(context.Context) {}, nil
+	}
+	listener, err := envoy.NewListener(url, newEnvoyHTTP(logger))
+	if err != nil {
+		return nil, fmt.Errorf("envoy: %w", err)
+	}
+	sessions := make(chan envoySession, 1)
+	sessionCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		defer close(sessions)
+		wait := envoyRetryFirst
+		for {
+			session, err := openEnvoySession(sessionCtx, listener, &envoy.SessionConfig{
+				SessionID: state.SessionID, Resume: state.Resume, SaveResume: state.SaveResume,
+				Title: "Ghost Wispr", Dir: "ghost-wispr", Host: "ghost-wispr", Plugin: "ghost-wispr", PluginVersion: Version,
+				Deliver: deliver, Logger: logger,
+			})
+			if err == nil {
+				opened(session)
+				logger.Info("envoy: session is open")
+				sessions <- session
+				return
+			}
+			logger.Warn("envoy: session did not open; trying again", "error", err, "retry_in", wait)
+			select {
+			case <-sessionCtx.Done():
+				return
+			case <-time.After(wait):
+			}
+			wait = nextEnvoyRetry(wait)
+		}
+	}()
+	closeSession := func(ctx context.Context, session envoySession) {
+		beforeClosed := make(chan struct{})
+		go func() {
+			defer close(beforeClosed)
+			beforeClose(ctx)
+		}()
+		select {
+		case <-beforeClosed:
+		case <-ctx.Done():
+		}
+		closeCtx, done := context.WithTimeout(ctx, 5*time.Second)
+		defer done()
+		if err := session.Close(closeCtx); err != nil {
+			logger.Warn("envoy: close session", "error", err)
+		}
+	}
+	return func(ctx context.Context) {
+		cancel()
+		select {
+		case session := <-sessions:
+			if session != nil {
+				closeSession(ctx, session)
+			}
+			return
+		default:
+		}
+		select {
+		case session := <-sessions:
+			if session != nil {
+				closeSession(ctx, session)
+			}
+		case <-ctx.Done():
+			logger.Warn("envoy: opening did not finish before shutdown deadline", "error", context.Cause(ctx))
+			go func() {
+				if session := <-sessions; session != nil {
+					closeSession(context.Background(), session)
+				}
+			}()
+		}
+	}, nil
+}

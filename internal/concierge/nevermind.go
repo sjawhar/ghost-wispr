@@ -84,7 +84,7 @@ func (c *Concierge) tellHolderEnded(ctx context.Context, task *storage.VoiceTask
 	sent, err := agents.Send(sendCtx, &envoy.SendRequest{
 		Target:         agent,
 		Message:        "Ghost Wispr here. Please do not answer my question" + about + " of " + task.AskedAt.UTC().Format("15:04:05") + " UTC: " + why + ".",
-		NoReply:        true,
+		Reply:          envoy.ReplyNone,
 		IdempotencyKey: uuid.NewSHA1(uuid.NameSpaceOID, []byte("ghost-wispr ended "+task.ID)).String(),
 		InReplyTo:      c.eventOf(task.ID),
 	})

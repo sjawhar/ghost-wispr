@@ -19,11 +19,11 @@ func TestEngineChangeKeepsRecentRoomWithoutProcessingWakeTwice(t *testing.T) {
 			out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 			t.Cleanup(func() { _ = out.Close() })
 			opened := make(chan *voice.Start, 4)
-			now := time.Now()
+			clock := &lateLoopClock{now: time.Now()}
 			loop := voice.NewLoop(&voice.LoopConfig{
 				Voice:  func() (voice.Voice, error) { return loopVoice{opened: opened}, nil },
 				Output: out, Tap: voice.NewTap(), Detector: transcript.New([]string{"Wispr"}),
-				Session: func() string { return "meeting" }, Clock: func() time.Time { return now },
+				Session: func() string { return "meeting" }, Clock: clock,
 			})
 			t.Cleanup(loop.Close)
 			engine := &settableEngine{engine: engineName}
@@ -39,7 +39,7 @@ func TestEngineChangeKeepsRecentRoomWithoutProcessingWakeTwice(t *testing.T) {
 			t.Cleanup(sup.Close)
 			switcher := newEngineSwitch(loop, sup, engine.get)
 			switcher.OnTranscript(roomResult("This expired room context must not be seeded."))
-			now = now.Add(3 * time.Minute)
+			clock.Advance(3 * time.Minute)
 			switcher.OnTranscript(roomResult("The release budget is fifty dollars."))
 			switcher.OnTranscript(roomResult("Wispr, remember the deadline is Friday."))
 			if engineName == config.VoiceEngineGPTLive {

@@ -267,7 +267,7 @@ func (p *joinedProbe) next(ctx context.Context, what string, want func(*envoy.Me
 func (p *joinedProbe) send(ctx context.Context, text, step string) (string, error) {
 	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	sent, err := p.session.Send(sendCtx, &envoy.SendRequest{Target: p.unit, Message: text, NoReply: true, IdempotencyKey: uuid.NewString()})
+	sent, err := p.session.Send(sendCtx, &envoy.SendRequest{Target: p.unit, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: uuid.NewString()})
 	if err != nil {
 		return "", fmt.Errorf("send the %s: %w", step, err)
 	}

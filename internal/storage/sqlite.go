@@ -997,20 +997,70 @@ func (s *SQLiteStore) init(dbPath string) error {
 	// the delete covers them; a segment deletion erases the heard and said
 	// rows heard in its segment
 	// (eraseQuestionsHeardIn). heard_from and heard_to are when the
-	// exchange's words were said, on the wall clock. A session stores a reply
-	// once per Envoy event id: Envoy delivers one again after a failure.
+	// exchange's words were said, on the wall clock. Each reply event is
+	// stored once across all recording sessions.
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS voice_record ` + voiceRecordSchema); err != nil {
 		return fmt.Errorf("create voice_record table: %w", err)
+	}
+	var announcedColumn int
+	if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('voice_record') WHERE name = 'announced_at'`).Scan(&announcedColumn); err != nil {
+		return fmt.Errorf("read voice record announcement schema: %w", err)
+	}
+	if announcedColumn == 0 {
+		if _, err := s.db.Exec(`ALTER TABLE voice_record ADD COLUMN announced_at TEXT`); err != nil {
+			return fmt.Errorf("add voice reply announcement state: %w", err)
+		}
 	}
 	if err := migrateVoiceRecordIDs(s.db); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(`
 		CREATE INDEX IF NOT EXISTS idx_voice_record_session_id ON voice_record(session_id, heard_from);
-		CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_record_reply_event ON voice_record(session_id, event_id) WHERE kind = 'reply';
+		CREATE TABLE IF NOT EXISTS voice_reply_erasures (event_id TEXT PRIMARY KEY);
+		CREATE TABLE IF NOT EXISTS voice_reply_duplicate_events (
+			voice_record_id INTEGER PRIMARY KEY REFERENCES voice_record(id) ON DELETE CASCADE,
+			event_id TEXT NOT NULL
+		);
+		CREATE TRIGGER IF NOT EXISTS erase_duplicate_voice_reply_event BEFORE DELETE ON voice_record
+		BEGIN
+			INSERT OR IGNORE INTO voice_reply_erasures(event_id)
+				SELECT event_id FROM voice_reply_duplicate_events WHERE voice_record_id = OLD.id;
+		END;
+		CREATE TRIGGER IF NOT EXISTS erase_voice_reply_event AFTER DELETE ON voice_record
+		WHEN OLD.kind = 'reply' AND OLD.event_id IS NOT NULL
+		BEGIN
+			INSERT OR IGNORE INTO voice_reply_erasures(event_id) VALUES(OLD.event_id);
+		END;
 		CREATE INDEX IF NOT EXISTS idx_voice_record_message_event ON voice_record(event_id) WHERE kind = 'message';
 	`); err != nil {
 		return fmt.Errorf("create voice_record table: %w", err)
+	}
+	// Keep each old duplicate's event id separately, without deleting its row
+	// or words. The oldest row remains the global original. Deleting either
+	// copy still tombstones the event.
+	if err := s.runOnce("voice-reply-events-global", `
+		DROP INDEX IF EXISTS idx_voice_record_reply_event;
+		INSERT INTO voice_reply_duplicate_events(voice_record_id, event_id)
+			SELECT id, event_id FROM voice_record AS r
+			WHERE kind = 'reply' AND event_id IS NOT NULL
+			  AND id != (SELECT MIN(id) FROM voice_record
+			             WHERE kind = 'reply' AND event_id = r.event_id);
+		UPDATE voice_record SET event_id = NULL
+			WHERE id IN (SELECT voice_record_id FROM voice_reply_duplicate_events);
+		CREATE UNIQUE INDEX idx_voice_record_reply_event ON voice_record(event_id) WHERE kind = 'reply';
+	`); err != nil {
+		return fmt.Errorf("migrate reply event uniqueness: %w", err)
+	}
+	// Rebuilding an older rowid table drops its indexes, including an index
+	// whose migration was already recorded.
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_record_reply_event ON voice_record(event_id) WHERE kind = 'reply'`); err != nil {
+		return fmt.Errorf("create reply event uniqueness index: %w", err)
+	}
+	if err := s.runOnce("clear-ended-session-held-results", `
+		UPDATE voice_record SET held = 0 WHERE held != 0
+		  AND session_id IN (SELECT id FROM sessions WHERE status != 'active');
+	`); err != nil {
+		return fmt.Errorf("clear held results of ended sessions: %w", err)
 	}
 
 	// voice_questions: the question log, one row for each turn the
@@ -1311,6 +1361,9 @@ func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueE
 			return &sessionRefusal{action: "end", sessionID: id, reason: "it was already merged into " + mergedInto, sentinel: ErrSessionMerged}
 		}
 		return sql.ErrNoRows
+	}
+	if _, err := tx.Exec(`UPDATE voice_record SET held = 0 WHERE session_id = ? AND held != 0`, id); err != nil {
+		return fmt.Errorf("clear held results while ending session %s: %w", id, err)
 	}
 	if queueEvent != "" {
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO envoy_lifecycle_events(event_type, session_id) VALUES(?, ?)`, queueEvent, id); err != nil {
@@ -2573,9 +2626,14 @@ func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent s
 	}
 	if ended, err := res.RowsAffected(); err != nil {
 		return fmt.Errorf("end stale session %s: %w", id, err)
-	} else if ended > 0 && queueEvent != "" {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO envoy_lifecycle_events(event_type, session_id) VALUES(?, ?)`, queueEvent, id); err != nil {
-			return fmt.Errorf("queue %s event for stale session %s: %w", queueEvent, id, err)
+	} else if ended > 0 {
+		if _, err := tx.Exec(`UPDATE voice_record SET held = 0 WHERE session_id = ? AND held != 0`, id); err != nil {
+			return fmt.Errorf("clear held results while ending stale session %s: %w", id, err)
+		}
+		if queueEvent != "" {
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO envoy_lifecycle_events(event_type, session_id) VALUES(?, ?)`, queueEvent, id); err != nil {
+				return fmt.Errorf("queue %s event for stale session %s: %w", queueEvent, id, err)
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {

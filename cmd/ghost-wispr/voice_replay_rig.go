@@ -320,10 +320,10 @@ func (r *replayRig) routeReply(ctx context.Context, session string, reply *corpu
 	}
 }
 
-// questionFor is the replayed question a recorded reply answers, of the dry
-// questions (sends that ask a reply; a notice is none) asked before at whose
-// event keys a task of the session in the ledger: the newest that went to
-// the reply's sender and whose task names the reply's issue; else, when
+// questionFor finds the replayed send a recorded reply answers, among dry
+// sends that accept a reply (questions and tells, not cancellation notices)
+// before at whose event keys a task of the session in the ledger: the newest
+// that went to the reply's sender and whose task names the reply's issue; else, when
 // exactly one went to its sender, that one; else the newest whose task names
 // the reply's issue, when all such went to one session. Two or more of the
 // second rank, or of the third to two sessions, are ambiguous: the reply
@@ -343,7 +343,7 @@ func (r *replayRig) questionFor(session string, reply *corpusReply, at time.Time
 	sends := r.log.sendsBefore(at)
 	for i := range sends {
 		send := &sends[i]
-		if send.NoReply {
+		if send.Reply == envoy.ReplyNone {
 			continue
 		}
 		task, err := r.store.VoiceTask(send.EventID)

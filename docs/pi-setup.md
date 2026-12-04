@@ -1678,10 +1678,11 @@ Kore`: Gemini TTS's Kore voice, streamed from Vertex AI's `us` multi-region with
 Google identity. The fifth recording rule tells the room that a question sent to an agent leaves
 the unit.
 
-1. Reach. The Concierge reads `concierge.dispatch_url` and registers with the Envoy listener at
-   `concierge.envoy_url`. The Pi reaches neither until the tailnet grant of dispatch://INFRA-4617
-   is applied; until then the voice answers "I cannot reach Dispatch yet", and the log warns every
-   minute that the Envoy session did not open, with no restart needed once it can. The template
+1. Reach. The voice reads `concierge.dispatch_url` and registers its own session with the Envoy
+   listener at `concierge.envoy_url` while `voice.enabled` is on. The session opens independently
+   of the Concierge and closes when the voice turns off. The Pi reaches neither service until the
+   tailnet grant of dispatch://INFRA-4617 is applied; without reach the voice reports it cannot
+   connect, and the Envoy session retries without a restart. The template
    sets `envoy_enabled: true`, and `envoy_hub_url` and `concierge.envoy_url` to the hub's listener.
    A `.env` line overrides the YAML, so the nightly update refuses to install a release, new secrets
    or a renewed certificate, and the models step (`provision.sh --models`) refuses and changes
@@ -1715,7 +1716,7 @@ the unit.
    it the voice answers "I cannot reach Dispatch yet".
 3. After the deploy, `/api/status` must hold no `voice` warning, and the running process must
    have logged `voice: ready (wake phrases ["Wispr" "Ghost Wispr"]; ...)` and
-   `concierge: the Envoy session is open`. The service writes JSON records, so the journal holds
+   `envoy: session is open`. The service writes JSON records, so the journal holds
    the first with its quotes escaped, `voice: ready (wake phrases [\"Wispr\" \"Ghost Wispr\"]; ...)`,
    and it keeps the lines of the processes before the deploy. This prints the `message` of each
    record the running process wrote, its quotes decoded:
@@ -1763,8 +1764,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    each of `voice_wake`, `voice_exchange_started` (GPT-Live's session opened or unmuted, timed from
    `voice_wake`) and `voice_spoken` on `/ws` (session id only, no words), the chime after the wake
    (at most 400 ms) and the speech after the question (at most 3000 ms). `UNKNOWN` means it read
-   nothing, or that the build refuses `gptlive`. The exchange step refuses `--go-ahead` with
-   `UNKNOWN`, before changing the unit: GPT-Live's held results need slice 3.
+   nothing, or that the build refuses `gptlive`. The exchange step does not take `--go-ahead`;
+   use the `ask-agent` step to check held results.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    Then unload the loopback: `sudo modprobe -r snd-aloop`.
@@ -1772,14 +1773,18 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    `--help` lists the steps and what each needs. They need more inputs than the question:
    - spoken clips made with any speech synthesizer: `--second-question` and `--never-mind` WAVs,
      and the `--question-dir`, `--talkover-dir` and `--backchannel-dir` directories of WAVs;
-   - for `wake-sound`, `scripted`, `barge-in`, `playback-cancel` and `joined`, a USB microphone
-     about 30 cm from the Jabra, named by `--rig-mic` (such as `plughw:CARD=Mic,DEV=0`). These
-     steps play through the Jabra, so run them with the room empty. The step asks you to confirm
-     that, measures the room and sets its sound threshold 10 dB above the room's peak;
+   - for `wake-sound`, `scripted`, `barge-in`, `playback-cancel`, `joined` and `ask-agent`, a USB
+     microphone about 30 cm from the Jabra, named by `--rig-mic` (such as
+     `plughw:CARD=Mic,DEV=0`). These steps play through the Jabra, so run them with the room empty.
+     The step asks you to confirm that, measures the room and sets its sound threshold 10 dB above
+     the room's peak;
    - for `holder-cases` and `ask-holder`, scratch issues in Dispatch: one claimed by a live agent
      session (`--issue-live`), one by a stopped session (`--issue-stopped`), one by a person
      (`--issue-person`) and one with no session (`--issue-none`). The steps only read them, and ask
      the live agent one question.
+   - for `ask-agent`, a question WAV that asks "Ghost Wispr test agent", a `--go-ahead` WAV, and
+     `--request-words` containing words from that question. The step opens its own test agent,
+     checks the message and reply, LED 2 and answer sound, then checks an unsolicited message.
 
    `reach`, `holder-cases` and `tts-first-audio` change nothing on the unit; the others restore it as
    in point 4. `holder-cases` runs `ghost-wispr issue-holder KEY`, which prints the Concierge's

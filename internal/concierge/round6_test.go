@@ -480,7 +480,7 @@ func TestAskAgentMessage(t *testing.T) {
 		t.Fatalf("idempotency keys %q then %q, want one key reused", first, retry)
 	}
 	sent := r.agents.sent[0]
-	if sent.Target != "agent-7" || sent.NoReply {
+	if sent.Target != "agent-7" || sent.Reply == envoy.ReplyNone {
 		t.Fatalf("send = %+v, want a reply asked of agent-7", sent)
 	}
 	want := "From the office meeting recorder (Ghost Wispr), on behalf of someone in the room it cannot identify.\n" +
@@ -521,7 +521,7 @@ func TestARepeatedQuestionKeepsItsAnswer(t *testing.T) {
 	r.run(t, "ask_agent", ask)
 	asked := 0
 	for _, m := range r.agents.sent {
-		if !m.NoReply && strings.Contains(m.Message, ": is the tap merged\n") {
+		if m.Reply != envoy.ReplyNone && strings.Contains(m.Message, ": is the tap merged\n") {
 			asked++
 		}
 	}
@@ -549,7 +549,7 @@ func TestARepeatedQuestionKeepsItsAnswer(t *testing.T) {
 	if task, err := r.store.VoiceTask(taskID); err != nil || task.State != storage.VoiceTaskWorking {
 		t.Fatalf("the retry's task %q = %+v, %v; want working", taskID, task, err)
 	}
-	if len(r.agents.sent) != 2 || r.agents.sent[1].NoReply || !strings.Contains(r.agents.sent[1].Message, "send that answer again") {
+	if len(r.agents.sent) != 2 || r.agents.sent[1].Reply == envoy.ReplyNone || !strings.Contains(r.agents.sent[1].Message, "send that answer again") {
 		t.Fatalf("sent %+v; want, at once, the request to send the answer again", r.agents.sent)
 	}
 	r.model.turns = [][]*genai.GenerateContentResponse{{chunk(text("Yes."))}}
@@ -602,7 +602,7 @@ func TestLedgerStates(t *testing.T) {
 	}
 	notices := 0
 	for _, sent := range r.agents.sent {
-		if sent.NoReply {
+		if sent.Reply == envoy.ReplyNone {
 			notices++
 			if sent.InReplyTo != "evt-2" || !strings.Contains(sent.Message, "replaces it") {
 				t.Errorf("replace notice = %+v", sent)
