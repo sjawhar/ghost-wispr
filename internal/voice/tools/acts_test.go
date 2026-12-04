@@ -1,0 +1,401 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
+)
+
+type actStore struct {
+	fakeStore
+	rows []storage.VoiceItem
+}
+
+//nolint:gocritic // Store takes VoiceItem by value.
+func (s *actStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
+	item.ID = int64(len(s.rows) + 1)
+	s.rows = append(s.rows, item)
+	return item.ID, true, nil
+}
+func (s *actStore) SetVoiceItem(id int64, status, link string) error {
+	for i := range s.rows {
+		if s.rows[i].ID == id {
+			s.rows[i].Status = status
+			if link != "" {
+				s.rows[i].Link = link
+			}
+			return nil
+		}
+	}
+	return errors.New("missing row")
+}
+func (s *actStore) VoiceItems(session string) ([]storage.VoiceItem, error) {
+	var out []storage.VoiceItem
+	for i := range s.rows {
+		if s.rows[i].SessionID == session {
+			out = append(out, s.rows[i])
+		}
+	}
+	return out, nil
+}
+
+type actWriter struct {
+	issues                     []dispatch.NewIssue
+	comments                   []string
+	asks                       []dispatch.NewAsk
+	deleted, retracted, closed []string
+	refuseParent               bool
+}
+
+//nolint:gocritic // Writer takes NewIssue by value.
+func (w *actWriter) CreateIssue(_ context.Context, n dispatch.NewIssue) (dispatch.Created, error) {
+	w.issues = append(w.issues, n)
+	if n.Parent != "" && w.refuseParent {
+		return dispatch.Created{}, dispatch.ErrParentRefused
+	}
+	return dispatch.Created{ID: "issue-id", Key: "TEST-9", Link: "dispatch://TEST-9"}, nil
+}
+func (w *actWriter) Comment(_ context.Context, key, body string) (dispatch.Created, error) {
+	w.comments = append(w.comments, body)
+	return dispatch.Created{ID: "comment-1", Key: key, Link: "dispatch://" + key + "/comment/comment-1"}, nil
+}
+func (w *actWriter) OpenAsk(_ context.Context, key string, ask dispatch.NewAsk) (dispatch.Created, error) {
+	w.asks = append(w.asks, ask)
+	return dispatch.Created{ID: "ask-1", Key: key, Link: "dispatch://" + key + "/ask/ask-1"}, nil
+}
+func (w *actWriter) DeleteComment(_ context.Context, id string) error {
+	w.deleted = append(w.deleted, id)
+	return nil
+}
+func (w *actWriter) RetractAsk(_ context.Context, id string) error {
+	w.retracted = append(w.retracted, id)
+	return nil
+}
+func (w *actWriter) CloseIssue(_ context.Context, key, reason string) error {
+	w.closed = append(w.closed, key+"|"+reason)
+	return nil
+}
+
+func heldAct(t *testing.T, s *Set, kind, args string, exchange int) Act {
+	t.Helper()
+	result := s.Run(context.Background(), Call{ID: fmt.Sprintf("call-%d", exchange), Name: kind, Args: json.RawMessage(args), SessionID: "meeting-1", Exchange: exchange, At: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), Heard: "Ben asks Wispr"})
+	if result.Status != StatusHeld {
+		t.Fatalf("%s: %+v", kind, result)
+	}
+	a, ok := s.dequeueAct()
+	if !ok {
+		t.Fatal("missing queued act")
+	}
+	return a
+}
+
+//nolint:gocritic // The test helper accepts acts returned by value.
+func performAct(t *testing.T, s *Set, store *actStore, a Act) dispatch.Created {
+	t.Helper()
+	created, err := s.executeAct(context.Background(), &a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetVoiceItem(a.RowID, "ok", created.Link); err != nil {
+		t.Fatal(err)
+	}
+	return created
+}
+
+func TestTheReadBackNeverHoldsTheContent(t *testing.T) {
+	containsBody := func(sentence string) bool { return strings.Contains(sentence, "secret-marker") }
+	if !containsBody("I will write secret-marker. Say cancel to stop.") || containsBody("I will write on TEST-1. Say cancel to stop.") {
+		t.Fatal("body-leak control is blind")
+	}
+	for _, a := range []Act{{Kind: "file_issue", Target: "TEST", Body: "secret-marker"}, {Kind: "comment", Target: "TEST-1", Body: "secret-marker"}, {Kind: "ask_person", Target: "TEST-1", For: "Ben", Body: "secret-marker"}, {Kind: "put_notes", Target: "TEST-1", Body: "secret-marker"}, {Kind: "undo", Target: "a1", Body: "secret-marker"}} {
+		sentence := ReadBack(&a)
+		if containsBody(sentence) || !strings.HasSuffix(sentence, "Say cancel to stop.") {
+			t.Fatalf("read-back: %q", sentence)
+		}
+		if !strings.Contains(sentence, a.Target) {
+			t.Fatalf("missing target: %q", sentence)
+		}
+	}
+	if got := ReadBack(&Act{Kind: "put_notes", Target: "LINUX-1622"}); got != "I will put the notes of this meeting on LINUX-1622. Say cancel to stop." {
+		t.Fatal(got)
+	}
+	if got := ReadBack(&Act{Kind: "ask_person", Target: "LINUX-1622", For: "Ben"}); got != "I will open an ask for Ben on LINUX-1622; it waits on LINUX-1622's assignee. Say cancel to stop." {
+		t.Fatal(got)
+	}
+}
+
+func TestAWriteUnderARefusingParentHasNoParentAndNamesIt(t *testing.T) {
+	w := &actWriter{refuseParent: true}
+	store := &actStore{}
+	s := New(&Config{Writer: w, Store: store})
+	a := heldAct(t, s, "file_issue", `{"project":"TEST","title":"work","body":"details","parent":"TEST-2","requester":"Ben"}`, 1)
+	if len(w.issues) != 0 {
+		t.Fatal("wrote before hold")
+	}
+	performAct(t, s, store, a)
+	if len(w.issues) != 2 || w.issues[0].Parent != "TEST-2" || w.issues[1].Parent != "" || !strings.Contains(w.issues[1].Body, "TEST-2") {
+		t.Fatalf("issues: %+v", w.issues)
+	}
+}
+
+func TestEachWrittenTextEndsWithTheRequestLine(t *testing.T) {
+	w := &actWriter{}
+	store := &actStore{fakeStore: fakeStore{segments: []transcribe.Segment{{Text: "a transcript"}}}}
+	s := New(&Config{Writer: w, Store: store, Summarize: func(_ context.Context, session, transcript string) (string, error) {
+		if session != "meeting-1" || !strings.Contains(transcript, "a transcript") {
+			t.Fatalf("summary input %q %q", session, transcript)
+		}
+		return "notes summary", nil
+	}})
+	for i, tc := range []struct{ name, args string }{{"file_issue", `{"project":"TEST","title":"title","body":"issue","requester":"Ben"}`}, {"comment", `{"issue":"TEST-1","body":"comment","requester":"Ben"}`}, {"ask_person", `{"issue":"TEST-1","person":"Ada","question":"question","requester":"Ben"}`}, {"put_notes", `{"issue":"TEST-1","requester":"Ben"}`}} {
+		performAct(t, s, store, heldAct(t, s, tc.name, tc.args, i+1))
+	}
+	for _, text := range []string{w.issues[0].Body, w.comments[0], w.asks[0].Text, w.comments[1]} {
+		if !strings.HasSuffix(text, "written by Ghost Wispr at the request of Ben, in the meeting of 2026-01-02") {
+			t.Errorf("attribution: %q", text)
+		}
+	}
+	if !strings.HasPrefix(w.asks[0].Text, "Ada") || !strings.Contains(w.comments[1], "notes summary") {
+		t.Fatalf("ask %+v comments %+v", w.asks, w.comments)
+	}
+}
+
+func TestUndoTakesBackEachKind(t *testing.T) {
+	var requests []string
+	var reason, actor string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		var body struct {
+			Body  string `json:"body"`
+			Actor struct {
+				ID string `json:"id"`
+			} `json:"actor"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if r.URL.Path == "/api/v1/issues/TEST-9/messages" {
+			reason = body.Body
+			actor = body.Actor.ID
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "POST /api/v1/issues":
+			_, _ = w.Write([]byte(`{"key":"TEST-9"}`))
+		case "POST /api/v1/issues/TEST-1/comments":
+			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
+		case "POST /api/v1/issues/TEST-1/asks":
+			_, _ = w.Write([]byte(`{"id":"ask-1"}`))
+		case "DELETE /api/v1/comments/comment-1", "POST /api/v1/asks/ask-1/resolve", "POST /api/v1/issues/TEST-9/messages", "POST /api/v1/issues/TEST-9/status-change":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer server.Close()
+	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentActor := "first-pi-session"
+	client.SetActorSource(func() string { return currentActor })
+	agents := &agentFixture{sendState: envoy.StateLive}
+	store := &actStore{}
+	set := New(&Config{Writer: client, Agents: agents, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "summary", nil }})
+	for i, tc := range []struct{ name, args string }{
+		{"file_issue", `{"project":"TEST","title":"title","body":"body"}`},
+		{"comment", `{"issue":"TEST-1","body":"body"}`},
+		{"put_notes", `{"issue":"TEST-1"}`},
+		{"ask_person", `{"issue":"TEST-1","person":"Ben","question":"question"}`},
+	} {
+		performAct(t, set, store, heldAct(t, set, tc.name, tc.args, i))
+	}
+	if sent := set.Run(context.Background(), agentCall("tell_agent", "worker", "hello", 10)); sent.Status != StatusOK {
+		t.Fatal(sent)
+	}
+	currentActor = "second-pi-session"
+	for i := 1; i <= 5; i++ {
+		performAct(t, set, store, heldAct(t, set, "undo", fmt.Sprintf(`{"act":"a%d"}`, i), 20+i))
+	}
+	want := "[POST /api/v1/issues POST /api/v1/issues/TEST-1/comments POST /api/v1/issues/TEST-1/comments POST /api/v1/issues/TEST-1/asks POST /api/v1/issues/TEST-9/messages POST /api/v1/issues/TEST-9/status-change DELETE /api/v1/comments/comment-1 DELETE /api/v1/comments/comment-1 POST /api/v1/asks/ask-1/resolve]"
+	if fmt.Sprint(requests) != want || reason != "filed in error by Wispr, undone in the room" || actor != "second-pi-session" {
+		t.Fatalf("requests %v reason %q actor %q", requests, reason, actor)
+	}
+	if len(agents.sends) != 2 || agents.sends[1].Target != "worker" || agents.sends[1].Message != "Withdrawn: ignore my message event-1" || agents.sends[1].Reply != envoy.ReplyNone {
+		t.Fatalf("notice: %+v", agents.sends)
+	}
+}
+
+func TestUndoRefusesAnotherSessionsAct(t *testing.T) {
+	w := &actWriter{}
+	store := &actStore{rows: []storage.VoiceItem{{SessionID: "another", Act: "a1", Kind: "write", Name: "comment", Status: "ok", Link: "dispatch://TEST-1/comment/c1"}}}
+	s := New(&Config{Writer: w, Store: store})
+	result := s.Run(context.Background(), Call{ID: "undo", Name: "undo", Args: json.RawMessage(`{"act":"a1"}`), SessionID: "meeting-1"})
+	if result.Status != StatusRefused {
+		t.Fatal(result)
+	}
+	if len(w.deleted) != 0 {
+		t.Fatal(w.deleted)
+	}
+}
+
+func TestAskPersonOpensItsAskWhenTheUserListAndHandOnAreRefused(t *testing.T) {
+	var paths []string
+	var question string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		switch r.URL.Path {
+		case "/api/v1/users", "/api/v1/asks/ask-1/asked-of":
+			w.WriteHeader(http.StatusForbidden)
+		case "/api/v1/issues/TEST-1/asks":
+			var body struct {
+				Question string `json:"question"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			question = body.Question
+			_, _ = w.Write([]byte(`{"id":"ask-1"}`))
+		default:
+			t.Errorf("unexpected Dispatch request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer server.Close()
+	for _, control := range []struct{ method, path string }{{"GET", "/api/v1/users"}, {"PUT", "/api/v1/asks/ask-1/asked-of"}} {
+		req, err := http.NewRequest(control.method, server.URL+control.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("control %s %s: %d", control.method, control.path, resp.StatusCode)
+		}
+	}
+	paths = nil
+	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetActorSource(func() string { return "pi-session" })
+	store := &actStore{}
+	set := New(&Config{Writer: client, Store: store})
+	a := heldAct(t, set, "ask_person", `{"issue":"TEST-1","person":"Ben","question":"Can you check?"}`, 1)
+	performAct(t, set, store, a)
+	if fmt.Sprint(paths) != "[POST /api/v1/issues/TEST-1/asks]" || !strings.HasPrefix(question, "Ben: Can you check?") {
+		t.Fatalf("paths %v question %q", paths, question)
+	}
+}
+
+func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		switch r.Method + " " + r.URL.Path {
+		case "POST /api/v1/issues":
+			_, _ = w.Write([]byte(`{"key":"TEST-9"}`))
+		case "POST /api/v1/issues/TEST-1/comments":
+			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
+		case "POST /api/v1/issues/TEST-1/asks":
+			_, _ = w.Write([]byte(`{"id":"ask-1"}`))
+		default:
+			t.Errorf("forbidden request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer server.Close()
+	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetActorSource(func() string { return "pi" })
+	store := &actStore{}
+	set := New(&Config{Writer: client, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "notes", nil }})
+	for i, tc := range []struct{ name, args string }{
+		{"file_issue", `{"project":"TEST","title":"work","body":"text"}`},
+		{"comment", `{"issue":"TEST-1","body":"text"}`},
+		{"ask_person", `{"issue":"TEST-1","person":"Ben","question":"question"}`},
+		{"put_notes", `{"issue":"TEST-1"}`},
+	} {
+		performAct(t, set, store, heldAct(t, set, tc.name, tc.args, i+1))
+	}
+	if len(paths) != 4 {
+		t.Fatalf("requests %v", paths)
+	}
+}
+
+func TestUndoWithoutWriterWithdrawsMessage(t *testing.T) {
+	agents := &agentFixture{sendState: envoy.StateLive}
+	store := &actStore{}
+	set := New(&Config{Agents: agents, Store: store})
+	if result := set.Run(context.Background(), agentCall("tell_agent", "worker", "hello", 1)); result.Status != StatusOK {
+		t.Fatal(result)
+	}
+	performAct(t, set, store, heldAct(t, set, "undo", `{"act":"a1"}`, 2))
+	if len(agents.sends) != 2 || agents.sends[1].Message != "Withdrawn: ignore my message event-1" {
+		t.Fatalf("sends %+v", agents.sends)
+	}
+}
+
+func TestWriteIsRecordedAndQueuedBeforeItReturns(t *testing.T) {
+	store := &actStore{}
+	writer := &actWriter{}
+	set := New(&Config{Writer: writer, Store: store})
+	result := set.Run(context.Background(), Call{ID: "call-1", Name: "comment", Args: json.RawMessage(`{"issue":"TEST-1","body":"secret"}`), SessionID: "meeting-1", Exchange: 4})
+	var output struct{ Status, Act, Note string }
+	if err := json.Unmarshal([]byte(result.Output), &output); err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != StatusHeld || output.Status != "held for 10 s" || output.Act != "a1" || output.Note != "Wispr reads this write back to the room and says its key itself. Do not read it back or say a key." {
+		t.Fatalf("result %+v output %+v", result, output)
+	}
+	if len(store.rows) != 1 || store.rows[0].Act != "a1" || store.rows[0].Status != "held" || store.rows[0].Text != "" || len(writer.comments) != 0 {
+		t.Fatalf("rows %+v writes %+v", store.rows, writer.comments)
+	}
+	act, ok := set.dequeueAct()
+	if !ok || act.ID != "a1" || act.CallID != "call-1" || act.SessionID != "meeting-1" || act.Exchange != 4 || act.Body != "secret" {
+		t.Fatalf("act %+v present %t", act, ok)
+	}
+}
+
+func TestUndoRoleMessagePublishesNoticeToSameRole(t *testing.T) {
+	agents := &agentFixture{role: envoy.RoleHolder{Holder: "worker", HolderState: envoy.StateLive}}
+	store := &actStore{}
+	set := New(&Config{Agents: agents, Store: store})
+	if got := set.Run(context.Background(), agentCall("tell_agent", "role:builder", "hello", 1)); got.Status != StatusOK {
+		t.Fatal(got)
+	}
+	performAct(t, set, store, heldAct(t, set, "undo", `{"act":"a1"}`, 2))
+	if len(agents.publishes) != 2 || agents.publishes[1].Role != "builder" || agents.publishes[1].Message != "Withdrawn: ignore my message role-event-1" || agents.publishes[1].Reply != envoy.ReplyNone {
+		t.Fatalf("publishes %+v", agents.publishes)
+	}
+}
+
+func TestAskPersonResultNamesWhoReceivesTheAsk(t *testing.T) {
+	set := New(&Config{Writer: &actWriter{}, Store: &actStore{}})
+	got := set.Run(context.Background(), Call{ID: "ask", Name: "ask_person", Args: json.RawMessage(`{"issue":"TEST-1","person":"Ben","question":"Question?"}`), SessionID: "meeting-1"})
+	var result struct {
+		WaitsOn string `json:"waits_on"`
+	}
+	if err := json.Unmarshal([]byte(got.Output), &result); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != StatusHeld || !strings.Contains(result.WaitsOn, "assignee") || !strings.Contains(result.WaitsOn, "default") {
+		t.Fatal(got)
+	}
+}

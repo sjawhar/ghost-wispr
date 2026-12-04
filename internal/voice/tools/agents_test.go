@@ -189,6 +189,40 @@ func TestTheSixthActAndThe31stAreRefused(t *testing.T) {
 	if got := set.Run(context.Background(), agentCall("ask_agent", "worker", "hello", 9)); got.Status != StatusOK {
 		t.Fatalf("expired window: %v", got)
 	}
+	t.Run("mixed writes sends and undo", func(t *testing.T) {
+		store := &actStore{}
+		set := New(&Config{Agents: &agentFixture{}, Writer: &actWriter{}, Store: store, Clock: func() time.Time { return now }})
+		for i := range 30 {
+			var call Call
+			switch i % 3 {
+			case 0:
+				call = agentCall("tell_agent", "worker", "hello", i/5)
+			case 1:
+				call = Call{Name: "comment", Args: json.RawMessage(`{"issue":"TEST-1","body":"note"}`), SessionID: "meeting-1", Exchange: i / 5}
+			default:
+				call = Call{Name: "undo", Args: json.RawMessage(`{"act":"a1"}`), SessionID: "meeting-1", Exchange: i / 5}
+			}
+			call.ID = fmt.Sprintf("mixed-%d", i)
+			result := set.Run(context.Background(), call)
+			want := StatusHeld
+			if i%3 == 0 {
+				want = StatusOK
+			}
+			if result.Status != want {
+				t.Fatalf("act %d: %+v", i+1, result)
+			}
+			if i == 4 {
+				sixth := Call{ID: "mixed-sixth", Name: "comment", Args: json.RawMessage(`{"issue":"TEST-1","body":"sixth"}`), SessionID: "meeting-1", Exchange: 0}
+				if got := set.Run(context.Background(), sixth); got.Status != StatusRefused {
+					t.Fatalf("sixth: %+v", got)
+				}
+			}
+		}
+		last := Call{ID: "mixed-31", Name: "undo", Args: json.RawMessage(`{"act":"a1"}`), SessionID: "meeting-1", Exchange: 7}
+		if got := set.Run(context.Background(), last); got.Status != StatusRefused {
+			t.Fatalf("31st: %+v", got)
+		}
+	})
 }
 
 func TestARoleWithNoLiveHolderGetsNothingAndTheRoomIsTold(t *testing.T) {

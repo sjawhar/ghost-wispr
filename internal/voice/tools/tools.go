@@ -153,6 +153,8 @@ type Set struct {
 	exchangeActs map[exchangeKey]int
 	hourActs     []time.Time
 	sending      int
+	acts         []Act
+	actConfig    *Config
 }
 
 // New returns the S1 read functions configured with their dependencies.
@@ -163,7 +165,8 @@ func New(cfg *Config) *Set {
 	set := &Set{
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
 		actNumbers: make(map[string]int), exchangeActs: make(map[exchangeKey]int),
-		clock: cfg.Clock,
+		clock:     cfg.Clock,
+		actConfig: cfg,
 	}
 	if set.clock == nil {
 		set.clock = time.Now
@@ -172,6 +175,7 @@ func New(cfg *Config) *Set {
 	registerTranscriptHandlers(set, cfg)
 	registerStateHandler(set, cfg)
 	registerAgentHandlers(set, cfg)
+	registerActHandlers(set, cfg)
 	return set
 }
 
@@ -206,12 +210,19 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		s.mu.Unlock()
 		return Result{Status: StatusError}
 	}
-	if call.Name == "ask_agent" || call.Name == "tell_agent" {
+	if handler.function.Writes {
 		if !s.reserveActLocked(call.SessionID, call.Exchange) {
 			s.mu.Unlock()
 			return refusedResult("The act limit is five per exchange and thirty per hour.")
 		}
 		call.act = s.nextAct(call.SessionID)
+	}
+	// Admit held writes and record them under the same lock that allocates
+	// their IDs, so concurrent calls enter the runner in allocation order.
+	if handler.function.Writes && call.Name != "ask_agent" && call.Name != "tell_agent" {
+		result := handler.run(ctx, &call)
+		s.mu.Unlock()
+		return result
 	}
 	callCtx, cancel := context.WithCancel(ctx)
 	running := &runningCall{cancel: cancel}
