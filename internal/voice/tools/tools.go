@@ -10,6 +10,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -71,6 +72,7 @@ type Records interface {
 	Read(context.Context, string) (dispatch.Item, error)
 	Issue(context.Context, string) (*dispatch.Issue, error)
 	RoleHolders(context.Context, string) ([]dispatch.RoleHolder, error)
+	People(context.Context, string) ([]dispatch.Person, error)
 }
 
 // Writer changes the Dispatch record.
@@ -117,7 +119,7 @@ type StateReader interface {
 
 // Speaker reads one sentence to the room.
 type Speaker interface {
-	Say(context.Context, string) (time.Time, error)
+	Say(context.Context, string) (monoclock.Stamp, error)
 }
 
 // GitHub reads one GitHub path through the airlock.
@@ -132,6 +134,7 @@ type ActHooks struct {
 	HoldVoiceAudio func(bool)
 	OwnSpeech      func(text string)
 	Tell           func(context.Context, string) error
+	Timing         func(event, sessionID, actID string, at monoclock.Stamp)
 }
 
 type handler struct {

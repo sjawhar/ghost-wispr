@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -1334,6 +1335,13 @@ func (l *Loop) holdLocked(tk *talk) {
 // hooksOf is the act runner's hooks for an exchange on tk.
 func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 	return tools.ActHooks{
+		Timing: func(event, sessionID, actID string, at monoclock.Stamp) {
+			if at.Mono == 0 {
+				slog.Info("voice act timing", "event", event, "session_id", sessionID, "act", actID)
+				return
+			}
+			slog.Info("voice act timing", "event", event, "session_id", sessionID, "act", actID, "at_mono_ns", at.Mono)
+		},
 		Context: tk.actCtx,
 		ErrorSound: func() {
 			l.mu.Lock()

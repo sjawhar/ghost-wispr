@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -70,9 +71,9 @@ func (s *Set) setActRow(a *Act, status, link, note string) {
 	}
 }
 
-func (s *Set) sayAct(ctx context.Context, h ActHooks, text string) (time.Time, error) {
+func (s *Set) sayAct(ctx context.Context, h ActHooks, text string) (monoclock.Stamp, error) {
 	if err := ctx.Err(); err != nil {
-		return time.Time{}, err
+		return monoclock.Stamp{}, err
 	}
 	if h.HoldVoiceAudio != nil {
 		h.HoldVoiceAudio(true)
@@ -83,7 +84,7 @@ func (s *Set) sayAct(ctx context.Context, h ActHooks, text string) (time.Time, e
 	}
 	ended, err := s.actConfig.Speak.Say(ctx, text)
 	if err != nil {
-		return time.Time{}, err
+		return monoclock.Stamp{}, err
 	}
 	return ended, nil
 }
@@ -96,7 +97,7 @@ func tellAct(ctx context.Context, h ActHooks, text string) {
 	}
 }
 
-func (s *Set) sentence(ctx context.Context, h ActHooks, text string) (time.Time, error) {
+func (s *Set) sentence(ctx context.Context, h ActHooks, text string) (monoclock.Stamp, error) {
 	ended, err := s.sayAct(ctx, h, text)
 	if err == nil {
 		tellAct(ctx, h, "Wispr said to the room: "+text)
@@ -134,10 +135,13 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 		}
 		return
 	}
+	if h.Timing != nil {
+		h.Timing("readback_end", a.SessionID, a.ID, ended)
+	}
 	s.mu.Lock()
-	run.ended = ended
+	run.ended = ended.Wall
 	for _, at := range run.pending {
-		if !at.Before(ended) && !at.After(ended.Add(10*time.Second)) {
+		if !at.Before(ended.Wall) && !at.After(ended.Wall.Add(10*time.Second)) {
 			run.cancelled = true
 			select {
 			case run.wake <- struct{}{}:
@@ -150,7 +154,7 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 	s.mu.Unlock()
 	// Arm the timer before telling the voice: the window starts at the last
 	// frame, not when a potentially slow Context call returns.
-	wait := max(time.Until(ended.Add(10*time.Second)), 0)
+	wait := max(time.Until(ended.Wall.Add(10*time.Second)), 0)
 	timer := s.actAfter(wait)
 	go tellAct(ctx, h, "Wispr said to the room: "+ReadBack(a))
 	select {
@@ -173,6 +177,9 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 		s.setActRow(a, string(StatusCancelled), "", "")
 		_, _ = s.sentence(ctx, h, "Cancelled")
 		return
+	}
+	if h.Timing != nil {
+		h.Timing("write_start", a.SessionID, a.ID, monoclock.Now())
 	}
 	created, err := s.executeAct(ctx, a)
 	if err != nil {

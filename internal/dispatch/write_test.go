@@ -40,7 +40,7 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"id":"comment-id","body":"comment","advice":{}}`))
 			case "/api/v1/issues/ABC-1/asks":
-				_, _ = w.Write([]byte(`{"id":"ask-id"}`))
+				_, _ = w.Write([]byte(`{"id":"ask-id","waiting_on_person":"ada@example.test"}`))
 			default:
 				w.WriteHeader(http.StatusNoContent)
 			}
@@ -55,7 +55,7 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ask, err := client.OpenAsk(ctx, "ABC-1", NewAsk{Text: "question", Actor: "wrong"})
+	ask, err := client.OpenAsk(ctx, "ABC-1", NewAsk{Text: "question", AskedOf: "ada@example.test", Actor: "wrong"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,9 +75,9 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 		method, path string
 		body         map[string]any
 	}{
-		{"POST", "/api/v1/issues", map[string]any{"project": "ABC", "title": "title", "spec": "body", "parent": "ABC-1", "actor": actor}},
+		{"POST", "/api/v1/issues", map[string]any{"project": "ABC", "title": "title", "spec": "body", "parent": "ABC-1", "unassigned": true, "actor": actor}},
 		{"POST", "/api/v1/issues/ABC-1/comments", map[string]any{"body": "comment", "actor": actor}},
-		{"POST", "/api/v1/issues/ABC-1/asks", map[string]any{"question": "question", "actor": actor}},
+		{"POST", "/api/v1/issues/ABC-1/asks", map[string]any{"question": "question", "asked_of": "ada@example.test", "actor": actor}},
 		{"DELETE", "/api/v1/comments/comment-id", map[string]any{"actor": actor}},
 		{"POST", "/api/v1/asks/ask-id/resolve", map[string]any{"kind": "retracted", "reason": "undone in the room", "actor": actor}},
 		{"POST", "/api/v1/issues/ABC-1/messages", map[string]any{"body": "reason", "actor": actor}},
@@ -149,7 +149,7 @@ func TestABodysPartyAddressIsWrittenInACodeSpan(t *testing.T) {
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"id":"c","body":"comment"}`))
 			default:
-				_, _ = w.Write([]byte(`{"id":"a"}`))
+				_, _ = w.Write([]byte(`{"id":"a","waiting_on_person":"ada@example.test"}`))
 			}
 		}
 	}
@@ -160,7 +160,7 @@ func TestABodysPartyAddressIsWrittenInACodeSpan(t *testing.T) {
 	if _, err := client.Comment(context.Background(), "ABC-1", body); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.OpenAsk(context.Background(), "ABC-1", NewAsk{Text: body}); err != nil {
+	if _, err := client.OpenAsk(context.Background(), "ABC-1", NewAsk{Text: body, AskedOf: "ada@example.test"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -250,7 +250,10 @@ func TestWriteRefusalsOnEveryRoute(t *testing.T) {
 	ctx := context.Background()
 	calls := []func() error{
 		func() error { _, err := client.Comment(ctx, "ABC-1", "body"); return err },
-		func() error { _, err := client.OpenAsk(ctx, "ABC-1", NewAsk{Text: "question"}); return err },
+		func() error {
+			_, err := client.OpenAsk(ctx, "ABC-1", NewAsk{Text: "question", AskedOf: "ada@example.test"})
+			return err
+		},
 		func() error { return client.DeleteComment(ctx, "c") },
 		func() error { return client.RetractAsk(ctx, "a") },
 		func() error { return client.CloseIssue(ctx, "ABC-1", "reason") },
@@ -285,7 +288,10 @@ func TestInvalidWritePathsDoNotSendRequests(t *testing.T) {
 	ctx := context.Background()
 	calls := []func() error{
 		func() error { _, err := client.Comment(ctx, "../ABC-1", "body"); return err },
-		func() error { _, err := client.OpenAsk(ctx, "ABC-1/x", NewAsk{Text: "question"}); return err },
+		func() error {
+			_, err := client.OpenAsk(ctx, "ABC-1/x", NewAsk{Text: "question", AskedOf: "ada@example.test"})
+			return err
+		},
 		func() error { return client.DeleteComment(ctx, "../secret") },
 		func() error { return client.RetractAsk(ctx, "a/b") },
 		func() error { return client.CloseIssue(ctx, "ABC-1/other", "reason") },
@@ -355,7 +361,7 @@ func TestCreatedWritesRequireTheirReturnedIdentity(t *testing.T) {
 	if _, err := client.Comment(ctx, "ABC-1", "body"); err == nil {
 		t.Error("comment with no id succeeded")
 	}
-	if _, err := client.OpenAsk(ctx, "ABC-1", NewAsk{Text: "question"}); err == nil {
+	if _, err := client.OpenAsk(ctx, "ABC-1", NewAsk{Text: "question", AskedOf: "ada@example.test"}); err == nil {
 		t.Error("ask with no id succeeded")
 	}
 }

@@ -11,7 +11,7 @@ func ReadBack(a *Act) string {
 	case "comment":
 		return "I will comment on " + a.Target + ". Say cancel to stop."
 	case "ask_person":
-		return "I will open an ask for " + a.For + " on " + a.Target + "; it waits on " + a.Target + "'s assignee. Say cancel to stop."
+		return "I will open an ask for " + a.For + " on " + a.Target + ". Say cancel to stop."
 	case "put_notes":
 		return "I will put the notes of this meeting on " + a.Target + ". Say cancel to stop."
 	case "undo":

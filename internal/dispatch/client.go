@@ -113,6 +113,22 @@ func (c *Client) Projects(ctx context.Context) ([]string, error) {
 	return keys, nil
 }
 
+// People returns people whose name or email contains query, ignoring case.
+func (c *Client) People(ctx context.Context, query string) ([]Person, error) {
+	var people []Person
+	if err := c.get(ctx, "people", "/api/v1/people", nil, &people); err != nil {
+		return nil, err
+	}
+	query = strings.ToLower(strings.TrimSpace(query))
+	matches := make([]Person, 0)
+	for _, person := range people {
+		if strings.Contains(strings.ToLower(person.Name), query) || strings.Contains(strings.ToLower(person.Email), query) {
+			matches = append(matches, person)
+		}
+	}
+	return matches, nil
+}
+
 // Search runs Dispatch's normal search, words and meaning, and returns up to
 // limit hits, best first. Its meaning leg sends the query to Dispatch's
 // embedding model, outside Dispatch.

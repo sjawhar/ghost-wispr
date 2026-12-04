@@ -155,6 +155,9 @@ type SpeechEvent struct {
 	// AudibleEnd is the measured time the last sample left the device buffer.
 	// It is zero on starts, cancellations, and when no reliable account exists.
 	AudibleEnd time.Time
+	// AudibleEndMono is CLOCK_MONOTONIC at AudibleEnd, measured with the
+	// device's position. It is zero when that clock could not be read.
+	AudibleEndMono int64
 	// AtMono is CLOCK_MONOTONIC in nanoseconds, read with At (monoclock), for
 	// the voice's timing log; 0 when it could not be read.
 	AtMono int64
@@ -1716,6 +1719,7 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 		in.endEvent = SpeechEvent{Input: in.name, Speech: in.speech, Played: in.spoken.total(), Cancelled: cancelled, Owner: in.owner}
 		if !cancelled && in.endClock.position == in.audioTo && in.endClock.confirmed {
 			in.endEvent.AudibleEnd = in.endClock.at
+			in.endEvent.AudibleEndMono = in.endClock.mono
 		}
 		in.endPending = true
 		switch {
@@ -1905,6 +1909,7 @@ func (o *Output) dropTimed() {
 type speechEndClock struct {
 	position  int64
 	at        time.Time
+	mono      int64
 	trigger   int64
 	since     uint64
 	confirmed bool
@@ -1942,6 +1947,7 @@ func (o *Output) timeSpeechEnds(stream PlaybackStream, rate int) {
 	}
 
 	var at time.Time
+	var atMono int64
 	var delay int64
 	var trigger int64
 	if s, ok := stream.(interface{ playPosition() (playPosition, bool) }); ok {
@@ -1951,11 +1957,17 @@ func (o *Output) timeSpeechEnds(stream PlaybackStream, rate int) {
 			return
 		}
 		at = pos.wall.Add(time.Duration(pos.after - pos.before))
+		atMono = pos.after
 		delay = int64(pos.delay)
 		trigger = pos.trigger
 	} else if s, ok := stream.(PlaybackDelayStream); ok {
+		before := monoclock.Read()
 		d, err := s.Delay()
-		at = time.Now()
+		stamp := monoclock.Now()
+		at = stamp.Wall
+		if before != 0 {
+			atMono = stamp.Mono
+		}
 		if err != nil || d < 0 {
 			o.loseSpeechEndAccounts()
 			return
@@ -1984,7 +1996,11 @@ func (o *Output) timeSpeechEnds(stream PlaybackStream, rate int) {
 			continue
 		}
 		if c.at.IsZero() {
-			c.at = at.Add(time.Duration(in.audioTo-played) * time.Second / time.Duration(rate))
+			offset := time.Duration(in.audioTo-played) * time.Second / time.Duration(rate)
+			c.at = at.Add(offset)
+			if atMono != 0 {
+				c.mono = atMono + int64(offset)
+			}
 			c.trigger, c.since = trigger, o.disruptions
 		}
 		if played >= in.audioTo && !at.Before(c.at) {

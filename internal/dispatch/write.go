@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
 	"regexp"
 	"strings"
 )
@@ -92,7 +93,7 @@ func quotePartyAddresses(body string) string {
 	return out.String()
 }
 
-// CreateIssue creates an unrouted issue; Dispatch chooses its assignee.
+// CreateIssue creates an unrouted, unassigned issue.
 //
 //nolint:gocritic // Writer takes NewIssue by value.
 func (c *Client) CreateIssue(ctx context.Context, n NewIssue) (Created, error) {
@@ -101,12 +102,13 @@ func (c *Client) CreateIssue(ctx context.Context, n NewIssue) (Created, error) {
 		return Created{}, err
 	}
 	body := struct {
-		Project string     `json:"project"`
-		Title   string     `json:"title"`
-		Spec    string     `json:"spec"`
-		Parent  string     `json:"parent,omitempty"`
-		Actor   writeActor `json:"actor"`
-	}{n.Project, n.Title, quotePartyAddresses(n.Body), n.Parent, actor}
+		Project    string     `json:"project"`
+		Title      string     `json:"title"`
+		Spec       string     `json:"spec"`
+		Parent     string     `json:"parent,omitempty"`
+		Unassigned bool       `json:"unassigned"`
+		Actor      writeActor `json:"actor"`
+	}{n.Project, n.Title, quotePartyAddresses(n.Body), n.Parent, true, actor}
 	var answer struct {
 		ID  string `json:"id"`
 		Key string `json:"key"`
@@ -157,18 +159,28 @@ func (c *Client) OpenAsk(ctx context.Context, key string, ask NewAsk) (Created, 
 	if err != nil {
 		return Created{}, err
 	}
+	recipient := strings.TrimSpace(ask.AskedOf)
+	address, err := mail.ParseAddress(recipient)
+	if err != nil || address.Address != recipient || !strings.Contains(recipient, "@") {
+		return Created{}, errors.New("dispatch: ask recipient must be an email address")
+	}
 	var answer struct {
-		ID string `json:"id"`
+		ID              string `json:"id"`
+		WaitingOnPerson string `json:"waiting_on_person"`
 	}
 	err = c.write(ctx, http.MethodPost, "/api/v1/issues/"+key+"/asks", struct {
 		Question string     `json:"question"`
+		AskedOf  string     `json:"asked_of"`
 		Actor    writeActor `json:"actor"`
-	}{quotePartyAddresses(ask.Text), actor}, &answer, false)
+	}{quotePartyAddresses(ask.Text), recipient, actor}, &answer, false)
 	if err != nil {
 		return Created{}, err
 	}
 	if answer.ID == "" {
 		return Created{}, errors.New("dispatch: ask answer has no id")
+	}
+	if !strings.EqualFold(answer.WaitingOnPerson, recipient) {
+		return Created{}, errors.New("dispatch: ask created but its recipient was not confirmed")
 	}
 	return Created{ID: answer.ID, Key: key, Link: "dispatch://" + key + "/ask/" + answer.ID}, nil
 }

@@ -138,7 +138,7 @@ func TestTheReadBackNeverHoldsTheContent(t *testing.T) {
 	if got := ReadBack(&Act{Kind: "put_notes", Target: "LINUX-1622"}); got != "I will put the notes of this meeting on LINUX-1622. Say cancel to stop." {
 		t.Fatal(got)
 	}
-	if got := ReadBack(&Act{Kind: "ask_person", Target: "LINUX-1622", For: "Ben"}); got != "I will open an ask for Ben on LINUX-1622; it waits on LINUX-1622's assignee. Say cancel to stop." {
+	if got := ReadBack(&Act{Kind: "ask_person", Target: "LINUX-1622", For: "ben@example.test"}); got != "I will open an ask for ben@example.test on LINUX-1622. Say cancel to stop." {
 		t.Fatal(got)
 	}
 }
@@ -166,15 +166,18 @@ func TestEachWrittenTextEndsWithTheRequestLine(t *testing.T) {
 		}
 		return "notes summary", nil
 	}})
-	for i, tc := range []struct{ name, args string }{{"file_issue", `{"project":"TEST","title":"title","body":"issue","requester":"Ben"}`}, {"comment", `{"issue":"TEST-1","body":"comment","requester":"Ben"}`}, {"ask_person", `{"issue":"TEST-1","person":"Ada","question":"question","requester":"Ben"}`}, {"put_notes", `{"issue":"TEST-1","requester":"Ben"}`}} {
+	for i, tc := range []struct{ name, args string }{{"file_issue", `{"project":"TEST","title":"title","body":"issue","requester":"Ben"}`}, {"comment", `{"issue":"TEST-1","body":"comment","requester":"Ben"}`}, {"ask_person", `{"issue":"TEST-1","person":"ada@example.test","question":"question","requester":"Ben"}`}, {"put_notes", `{"issue":"TEST-1","requester":"Ben"}`}} {
 		performAct(t, s, store, heldAct(t, s, tc.name, tc.args, i+1))
+	}
+	if len(w.issues) != 1 || len(w.comments) != 2 || len(w.asks) != 1 {
+		t.Fatalf("writes: %d issues, %d comments, %d asks; want 1, 2, 1", len(w.issues), len(w.comments), len(w.asks))
 	}
 	for _, text := range []string{w.issues[0].Body, w.comments[0], w.asks[0].Text, w.comments[1]} {
 		if !strings.HasSuffix(text, "written by Ghost Wispr at the request of Ben, in the meeting of 2026-01-02") {
 			t.Errorf("attribution: %q", text)
 		}
 	}
-	if !strings.HasPrefix(w.asks[0].Text, "Ada") || !strings.Contains(w.comments[1], "notes summary") {
+	if !strings.HasPrefix(w.asks[0].Text, "ada@example.test") || w.asks[0].AskedOf != "ada@example.test" || !strings.Contains(w.comments[1], "notes summary") {
 		t.Fatalf("ask %+v comments %+v", w.asks, w.comments)
 	}
 }
@@ -203,7 +206,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 		case "POST /api/v1/issues/TEST-1/comments":
 			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
 		case "POST /api/v1/issues/TEST-1/asks":
-			_, _ = w.Write([]byte(`{"id":"ask-1"}`))
+			_, _ = w.Write([]byte(`{"id":"ask-1","waiting_on_person":"ben@example.test"}`))
 		case "DELETE /api/v1/comments/comment-1", "POST /api/v1/asks/ask-1/resolve", "POST /api/v1/issues/TEST-9/messages", "POST /api/v1/issues/TEST-9/status-change":
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -225,7 +228,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 		{"file_issue", `{"project":"TEST","title":"title","body":"body"}`},
 		{"comment", `{"issue":"TEST-1","body":"body"}`},
 		{"put_notes", `{"issue":"TEST-1"}`},
-		{"ask_person", `{"issue":"TEST-1","person":"Ben","question":"question"}`},
+		{"ask_person", `{"issue":"TEST-1","person":"ben@example.test","question":"question"}`},
 	} {
 		performAct(t, set, store, heldAct(t, set, tc.name, tc.args, i))
 	}
@@ -246,19 +249,32 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 }
 
 func TestUndoRefusesAnotherSessionsAct(t *testing.T) {
-	w := &actWriter{}
-	store := &actStore{rows: []storage.VoiceItem{{SessionID: "another", Act: "a1", Kind: "write", Name: "comment", Status: "ok", Link: "dispatch://TEST-1/comment/c1"}}}
-	s := New(&Config{Writer: w, Store: store})
-	result := s.Run(context.Background(), Call{ID: "undo", Name: "undo", Args: json.RawMessage(`{"act":"a1"}`), SessionID: "meeting-1"})
-	if result.Status != StatusRefused {
-		t.Fatal(result)
-	}
-	if len(w.deleted) != 0 {
-		t.Fatal(w.deleted)
+	for _, tc := range []struct {
+		name, kind, target, link, eventID string
+	}{
+		{"file_issue", "write", "", "dispatch://TEST-9", ""},
+		{"comment", "write", "", "dispatch://TEST-1/comment/c1", ""},
+		{"put_notes", "write", "", "dispatch://TEST-1/comment/c1", ""},
+		{"ask_person", "write", "", "dispatch://TEST-1/ask/a1", ""},
+		{"tell_agent", "message", "worker", "", "event-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &actWriter{}
+			agents := &agentFixture{sendState: envoy.StateLive}
+			store := &actStore{rows: []storage.VoiceItem{{SessionID: "another", Act: "a1", Kind: tc.kind, Name: tc.name, Status: "ok", Target: tc.target, Link: tc.link, EventID: tc.eventID}}}
+			s := New(&Config{Writer: w, Agents: agents, Store: store})
+			result := s.Run(context.Background(), Call{ID: "undo", Name: "undo", Args: json.RawMessage(`{"act":"a1"}`), SessionID: "meeting-1"})
+			if result.Status != StatusRefused {
+				t.Fatalf("undo from another meeting: %+v", result)
+			}
+			if len(w.deleted) != 0 || len(w.retracted) != 0 || len(w.closed) != 0 || len(agents.sends) != 0 || len(agents.publishes) != 0 || len(store.rows) != 1 {
+				t.Fatalf("undo changed another meeting: writer=%+v agents=%+v rows=%+v", w, agents, store.rows)
+			}
+		})
 	}
 }
 
-func TestAskPersonOpensItsAskWhenTheUserListAndHandOnAreRefused(t *testing.T) {
+func TestAskPersonUsesTheRequestedEmailWithoutHandOn(t *testing.T) {
 	var paths []string
 	var question string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -269,12 +285,16 @@ func TestAskPersonOpensItsAskWhenTheUserListAndHandOnAreRefused(t *testing.T) {
 		case "/api/v1/issues/TEST-1/asks":
 			var body struct {
 				Question string `json:"question"`
+				AskedOf  string `json:"asked_of"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Error(err)
 			}
 			question = body.Question
-			_, _ = w.Write([]byte(`{"id":"ask-1"}`))
+			if body.AskedOf != "ben@example.test" {
+				t.Errorf("recipient %q", body.AskedOf)
+			}
+			_, _ = w.Write([]byte(`{"id":"ask-1","waiting_on_person":"ben@example.test"}`))
 		default:
 			t.Errorf("unexpected Dispatch request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusForbidden)
@@ -303,9 +323,9 @@ func TestAskPersonOpensItsAskWhenTheUserListAndHandOnAreRefused(t *testing.T) {
 	client.SetActorSource(func() string { return "pi-session" })
 	store := &actStore{}
 	set := New(&Config{Writer: client, Store: store})
-	a := heldAct(t, set, "ask_person", `{"issue":"TEST-1","person":"Ben","question":"Can you check?"}`, 1)
+	a := heldAct(t, set, "ask_person", `{"issue":"TEST-1","person":"ben@example.test","question":"Can you check?"}`, 1)
 	performAct(t, set, store, a)
-	if fmt.Sprint(paths) != "[POST /api/v1/issues/TEST-1/asks]" || !strings.HasPrefix(question, "Ben: Can you check?") {
+	if fmt.Sprint(paths) != "[POST /api/v1/issues/TEST-1/asks]" || !strings.HasPrefix(question, "ben@example.test: Can you check?") {
 		t.Fatalf("paths %v question %q", paths, question)
 	}
 }
@@ -320,7 +340,7 @@ func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *tes
 		case "POST /api/v1/issues/TEST-1/comments":
 			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
 		case "POST /api/v1/issues/TEST-1/asks":
-			_, _ = w.Write([]byte(`{"id":"ask-1"}`))
+			_, _ = w.Write([]byte(`{"id":"ask-1","waiting_on_person":"ben@example.test"}`))
 		default:
 			t.Errorf("forbidden request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusForbidden)
@@ -337,7 +357,7 @@ func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *tes
 	for i, tc := range []struct{ name, args string }{
 		{"file_issue", `{"project":"TEST","title":"work","body":"text"}`},
 		{"comment", `{"issue":"TEST-1","body":"text"}`},
-		{"ask_person", `{"issue":"TEST-1","person":"Ben","question":"question"}`},
+		{"ask_person", `{"issue":"TEST-1","person":"ben@example.test","question":"question"}`},
 		{"put_notes", `{"issue":"TEST-1"}`},
 	} {
 		performAct(t, set, store, heldAct(t, set, tc.name, tc.args, i+1))
@@ -396,15 +416,34 @@ func TestUndoRoleMessagePublishesNoticeToSameRole(t *testing.T) {
 
 func TestAskPersonResultNamesWhoReceivesTheAsk(t *testing.T) {
 	set := New(&Config{Writer: &actWriter{}, Store: &actStore{}})
-	got := set.Run(context.Background(), Call{ID: "ask", Name: "ask_person", Args: json.RawMessage(`{"issue":"TEST-1","person":"Ben","question":"Question?"}`), SessionID: "meeting-1"})
+	got := set.Run(context.Background(), Call{ID: "ask", Name: "ask_person", Args: json.RawMessage(`{"issue":"TEST-1","person":"ben@example.test","question":"Question?"}`), SessionID: "meeting-1"})
 	var result struct {
 		WaitsOn string `json:"waits_on"`
 	}
 	if err := json.Unmarshal([]byte(got.Output), &result); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != StatusHeld || !strings.Contains(result.WaitsOn, "assignee") || !strings.Contains(result.WaitsOn, "default") {
+	if got.Status != StatusHeld || result.WaitsOn != "ben@example.test" {
 		t.Fatal(got)
+	}
+}
+
+func TestAskPersonRefusesANameBeforeQueuingAWrite(t *testing.T) {
+	store := &actStore{}
+	writer := &actWriter{}
+	set := New(&Config{Writer: writer, Store: store})
+	for _, person := range []string{"Aditya", "", "Aditya <a@example.test>"} {
+		args, err := json.Marshal(map[string]string{"issue": "TEST-1", "person": person, "question": "Question?"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := set.Run(context.Background(), Call{ID: person, Name: "ask_person", Args: args, SessionID: "meeting-1"})
+		if got.Status != StatusRefused {
+			t.Fatalf("person %q: %+v", person, got)
+		}
+	}
+	if len(store.rows) != 0 || len(writer.asks) != 0 {
+		t.Fatalf("name queued or written: %+v %+v", store.rows, writer.asks)
 	}
 }
 
