@@ -601,15 +601,23 @@ func TestEachProviderNamesTheRolesThatCallIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cfg.Voice.Enabled || cfg.Voice.Engine != VoiceEngineGPTLive {
+		t.Fatalf("voice enabled %v, engine %q; want off with gptlive selected", cfg.Voice.Enabled, cfg.Voice.Engine)
+	}
 	want := map[string][]string{
 		"deepgram":  {"transcription.model", "batch_transcription.model"},
 		"vertex":    {"summarization.model", "concierge.model"},
-		"openai":    {"summarization.model"},
+		"openai":    {"summarization.model", "voice.gptlive.model"},
 		"gateway":   {"embedding.model"},
 		"vertex-us": {"tts.model"},
 	}
 	if got := cfg.ProviderRoles(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ProviderRoles = %v, want %v", got, want)
+	}
+	cfg.Voice.Engine = VoiceEngineTTS
+	want["openai"] = []string{"summarization.model"}
+	if got := cfg.ProviderRoles(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ProviderRoles with tts = %v, want %v", got, want)
 	}
 }
 
@@ -628,15 +636,23 @@ func TestEachProviderNamesTheModelsItServes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cfg.Voice.Enabled || cfg.Voice.Engine != VoiceEngineGPTLive {
+		t.Fatalf("voice enabled %v, engine %q; want off with gptlive selected", cfg.Voice.Enabled, cfg.Voice.Engine)
+	}
 	want := map[string][]string{
 		"deepgram":  {"nova-3"},
 		"vertex":    {"gemini-example", "gemini-example-lite"},
-		"openai":    {"gpt-example"},
+		"openai":    {"gpt-example", "gpt-live-example"},
 		"gateway":   {"gemini-embedding-example"},
 		"vertex-us": {"gemini-example-tts"},
 	}
 	if got := cfg.ProviderModels(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ProviderModels = %v, want %v", got, want)
+	}
+	cfg.Voice.Engine = VoiceEngineTTS
+	want["openai"] = []string{"gpt-example"}
+	if got := cfg.ProviderModels(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ProviderModels with tts = %v, want %v", got, want)
 	}
 }
 
@@ -652,19 +668,31 @@ func TestEachModelInUseNamesTheRoleThatCallsIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := map[string][]string{}
-	for name, uses := range cfg.ProviderModelUses() {
-		for _, u := range uses {
-			got[name] = append(got[name], u.Role.Key+" "+u.Model)
+	if cfg.Voice.Enabled || cfg.Voice.Engine != VoiceEngineGPTLive {
+		t.Fatalf("voice enabled %v, engine %q; want off with gptlive selected", cfg.Voice.Enabled, cfg.Voice.Engine)
+	}
+	modelUses := func() map[string][]string {
+		got := map[string][]string{}
+		for name, uses := range cfg.ProviderModelUses() {
+			for _, u := range uses {
+				got[name] = append(got[name], u.Role.Key+" "+u.Model)
+			}
 		}
+		return got
 	}
 	want := map[string][]string{
 		"deepgram":  {"transcription.model nova-3", "batch_transcription.model nova-3"},
 		"vertex":    {"summarization.model gemini-example"},
 		"gateway":   {"embedding.model gemini-embedding-example", "concierge.model claude-example"},
+		"openai":    {"voice.gptlive.model gpt-live-example"},
 		"vertex-us": {"tts.model gemini-example-tts"},
 	}
-	if !reflect.DeepEqual(got, want) {
+	if got := modelUses(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ProviderModelUses = %v, want %v", got, want)
+	}
+	cfg.Voice.Engine = VoiceEngineTTS
+	delete(want, "openai")
+	if got := modelUses(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ProviderModelUses with tts = %v, want %v", got, want)
 	}
 }

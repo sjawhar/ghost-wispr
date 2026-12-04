@@ -106,6 +106,8 @@ func (s *integrationTools) result(id string) chan tools.Result {
 	}
 	return s.releases[id]
 }
+
+//nolint:gocritic // tools.Interface requires Call by value.
 func (s *integrationTools) Run(ctx context.Context, c tools.Call) tools.Result {
 	ch := s.result(c.ID)
 	s.run <- c

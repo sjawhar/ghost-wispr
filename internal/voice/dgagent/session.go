@@ -469,10 +469,8 @@ func (s *session) said(text string) {
 		s.mu.Unlock()
 		return
 	}
-	if s.cut {
-		// The words of the next reply: the stopped one is done.
-		s.cut, s.current = false, nil
-	}
+	// A late sentence can still belong to the interrupted reply. Only its
+	// audio-done message or a heard user turn establishes the next boundary.
 	sp := s.current
 	switch {
 	case sp != nil:

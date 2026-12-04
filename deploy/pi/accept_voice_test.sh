@@ -96,13 +96,16 @@ readonly config_yaml=$'db_path: data/ghost-wispr.db\nspeaker_device: J75\nmic_de
 cat >"$fakepi" <<'EOF'
 """The fake Pi of accept_voice_test.sh: every fake command, chosen by its first argument."""
 import array
+import contextlib
 import errno
 import fcntl
+import io
 import json
 import math
 import os
 import signal
 import re
+import socketserver
 import sqlite3
 import struct
 import subprocess
@@ -2105,6 +2108,8 @@ def curl(args):
         set_level("recording")
         t = now_ms()
         write("vendor-resumed", "%d\n" % t)
+        if "vendor-close" in SCENARIO:
+            write("vendor-paused", "")
         emit(kind="ws", due=t + 50, event={"type": "component_status", "component": "deepgram", "status": "connected", "message": "Deepgram connected"})
         # After a pause that stopped an answer, the start sound plays at the resume's first audio,
         # as the unit plays it at every opening into recording: a sound at the rig after the stop
@@ -2127,6 +2132,8 @@ def curl(args):
                 stop_speech(t + 5, "capture gate closed", "POST /api/pause at %d" % t)
                 write("pause-stops", "%d\n" % (int(read("pause-stops", "0").strip() or 0) + 1))
             set_level(pause_to())
+            if "vendor-close" in SCENARIO:
+                write("vendor-paused", "1\n")
             if read("active-session"):
                 os.remove(spath("active-session"))
         return answer(204, "")
@@ -2274,6 +2281,8 @@ def ss(args):
     """ss -tinpH: the service's sockets to the Envoy hub and to Google, another process's socket,
     and with vendor-socket one to Deepgram. With hub-chatty the hub's bytes_sent grows by 5000 at each
     read while the unit listens."""
+    if "vendor-ss-slow" in SCENARIO and read("vendor-paused").strip() == "1":
+        time.sleep(1)
     pid = service_pid()
     if "vendor-ss-error" in SCENARIO:
         sys.stderr.write("ss: cannot inspect sockets\n")
@@ -2326,6 +2335,33 @@ def person(args):
     return 0
 
 
+class VendorFastHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        command = self.rfile.readline().decode().strip()
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            if command == "pause":
+                status = curl(["--fail", "--silent", "--show-error", "--max-time", "30",
+                               "--request", "POST", "http://127.0.0.1:8080/api/pause"])
+            elif command == "ss":
+                status = ss([])
+            else:
+                status = 1
+        self.wfile.write(("%d\n%s" % (status or 0, output.getvalue())).encode())
+
+
+def vendor_fast_server():
+    # Keep Python and its imports resident across the 500 ms observation.
+    # Both calls use the same fake pause and ss implementations as other cases.
+    with socketserver.TCPServer(("127.0.0.1", 0), VendorFastHandler) as server:
+        server.timeout = 0.5
+        write("vendor-fast-port", str(server.server_address[1]) + "\n")
+        with open(spath("vendor-fast-ready"), "w") as ready:
+            ready.write("ready\n")
+        while test_running():
+            server.handle_request()
+
+
 if __name__ == "__main__":
     tool = sys.argv[1]
     handlers = {"systemctl": systemctl, "curl": curl, "aplay": aplay, "arecord": arecord, "journalctl": journalctl, "binary": binary,
@@ -2333,7 +2369,23 @@ if __name__ == "__main__":
     if tool == "service":
         service()
         sys.exit(0)
+    if tool == "vendor-fast-server":
+        vendor_fast_server()
+        sys.exit(0)
     sys.exit(handlers[tool](sys.argv[2:]) or 0)
+EOF
+
+cat >"$root/bin/vendor-fast" <<'EOF'
+#!/usr/bin/env bash
+IFS= read -r port <"$GW_FAKE_STATE/vendor-fast-port" || exit 1
+exec 3<>"/dev/tcp/127.0.0.1/$port" || exit 1
+printf '%s\n' "$1" >&3
+IFS= read -r status <&3 || exit 1
+while IFS= read -r line <&3; do
+  printf '%s\n' "$line"
+done
+[[ $status =~ ^[0-9]+$ ]] || exit 1
+exit "$status"
 EOF
 
 for tool in systemctl curl aplay arecord journalctl ss getent; do
@@ -2349,6 +2401,22 @@ if [[ \${GW_FAKE_SCENARIO:-} == *sigint* && \${1:-} == --user && \${2:-} == stop
   exec env GW_FAKE_SYSTEMCTL_SIGINT_IGNORED=1 python3 $(printf '%q' "$fakepi") systemctl "\$@"
 fi
 exec python3 $(printf '%q' "$fakepi") systemctl "\$@"
+EOF
+  elif [[ $tool == curl ]]; then
+    cat >"$root/bin/$tool" <<EOF
+#!/usr/bin/env bash
+if [[ \${GW_FAKE_SCENARIO:-} == *vendor-close* && " \$* " == *" --request POST http://127.0.0.1:8080/api/pause "* ]]; then
+  exec vendor-fast pause
+fi
+exec python3 $(printf '%q' "$fakepi") curl "\$@"
+EOF
+  elif [[ $tool == ss ]]; then
+    cat >"$root/bin/$tool" <<EOF
+#!/usr/bin/env bash
+if [[ \${GW_FAKE_SCENARIO:-} == *vendor-close* ]]; then
+  exec vendor-fast ss
+fi
+exec python3 $(printf '%q' "$fakepi") ss "\$@"
 EOF
   else
     printf '#!/usr/bin/env bash\nexec python3 %q %s "$@"\n' "$fakepi" "$tool" >"$root/bin/$tool"
@@ -2523,12 +2591,34 @@ launch() {
       if [[ $arg == @* ]]; then args+=("$dir/${arg#@}"); else args+=("$arg"); fi
     done
     mapfile -t vars < <(driver_env "$dir" "$scenario")
+    fast_pid=
+    if [[ $scenario == *vendor-close* ]]; then
+      mkfifo "$dir/state/vendor-fast-ready"
+      exec 9<>"$dir/state/vendor-fast-ready"
+      env "${vars[@]}" python3 "$fakepi" vendor-fast-server >"$dir/vendor-fast.log" 2>&1 &
+      fast_pid=$!
+      if IFS= read -r -t 30 ready <&9; then
+        :
+      else
+        kill "$fast_pid" 2>/dev/null
+        wait "$fast_pid" 2>/dev/null
+        printf 'vendor fake did not start; see %s\n' "$dir/vendor-fast.log" >"$dir/out"
+        printf '1\n' >"$dir/rc"
+        exit 0
+      fi
+      exec 9>&-
+    fi
     if [[ -n $input ]]; then
       printf '%s\n' "$input" | env "${vars[@]}" bash "$driver" "${args[@]}" >"$dir/out" 2>&1
     else
       env "${vars[@]}" bash "$driver" "${args[@]}" </dev/null >"$dir/out" 2>&1
     fi
-    printf '%s\n' "$?" >"$dir/rc"
+    result=$?
+    if [[ -n $fast_pid ]]; then
+      kill "$fast_pid" 2>/dev/null
+      wait "$fast_pid" 2>/dev/null
+    fi
+    printf '%s\n' "$result" >"$dir/rc"
   ) &
 }
 
@@ -3093,22 +3183,35 @@ done
 # keeps the voice socket open must fail, and unreadable or ownerless socket output must be UNKNOWN.
 run_vendor_cases() {
 local vendor_args="--step pause-closes-vendors --question @question.wav --rig-mic $rig --event-timeout 60"
+# The 500 ms measurement must not compete with the other fake Pi cases.
+wait
 # shellcheck disable=SC2086
 launch vendor-pass vendor-close,stop-rounds-20 yes -- $vendor_args --engine gptlive --engine dgagent
+wait
 # shellcheck disable=SC2086
 launch vendor-stuck vendor-close,vendor-stuck,stop-rounds-20 yes -- $vendor_args --engine gptlive
+wait
 # shellcheck disable=SC2086
 launch vendor-stuck-no-bytes vendor-close,vendor-stuck,vendor-no-bytes,stop-rounds-20 yes -- $vendor_args --engine dgagent
+wait
 # shellcheck disable=SC2086
 launch vendor-blind vendor-close,vendor-ss-blind,stop-rounds-20 yes -- $vendor_args --engine dgagent
+wait
 # shellcheck disable=SC2086
 launch vendor-ss-error vendor-close,vendor-ss-error,stop-rounds-20 yes -- $vendor_args --engine gptlive
+wait
 # shellcheck disable=SC2086
 launch vendor-missing vendor-close,vendor-missing,stop-rounds-20 yes -- $vendor_args --engine dgagent
+wait
 # shellcheck disable=SC2086
 launch vendor-audio-drain vendor-close,stop-rounds-20,drain yes -- $vendor_args --engine gptlive
+wait
 # shellcheck disable=SC2086
 launch vendor-silent vendor-close,stop-rounds-20,silent yes -- $vendor_args --engine dgagent
+wait
+# shellcheck disable=SC2086
+launch vendor-slow vendor-close,vendor-ss-slow,stop-rounds-20 yes -- $vendor_args --engine gptlive
+wait
 launch vendor-needs pass '' -- --step pause-closes-vendors
 }
 
@@ -3136,6 +3239,10 @@ for name in vendor-blind vendor-ss-error vendor-missing vendor-silent; do
   expect_no_line "$name" 'PASS: pause-closes-vendors'
   expect_restored "$name"
 done
+expect_rc vendor-slow 2
+expect_line vendor-slow 'UNKNOWN: pause-closes-vendors gptlive round 1: the voice socket closed by'
+expect_no_line vendor-slow 'PASS: pause-closes-vendors'
+expect_restored vendor-slow
 expect_rc vendor-audio-drain 1
 expect_line vendor-audio-drain 'FAIL: pause-closes-vendors gptlive round 1: sound continued'
 expect_restored vendor-audio-drain
@@ -3152,7 +3259,7 @@ if [[ ${GW_TEST_ONLY:-} == vendor-close ]]; then
     printf 'vendor-close acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'vendor-close acceptance test: 9 cases checked\n'
+  printf 'vendor-close acceptance test: 10 cases checked\n'
   exit 0
 fi
 
