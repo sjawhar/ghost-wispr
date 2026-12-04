@@ -12,8 +12,8 @@ import (
 )
 
 type dgReadbackSpeaker struct {
-	output **audio.Output
-	played chan string
+	output  **audio.Output
+	played  chan string
 	release chan struct{}
 }
 
