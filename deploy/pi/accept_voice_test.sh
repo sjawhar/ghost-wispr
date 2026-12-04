@@ -132,7 +132,7 @@ FAKE_RESIDENCY_MS = (CAPTURE_BUFFER_FRAMES + 2 * 480) // 48 + 1
 # arecord-behind-100, as a loaded machine holds an arecord back.
 BEHIND_MS = 100 if "arecord-behind-100" in SCENARIO else 50 if "arecord-behind" in SCENARIO else 0
 # The scenarios whose rig capture loses audio (capture-gap items in the timeline), as an overrun does.
-CAPTURE_GAPS = {"capture-gap", "capture-gap-after-stop-100", "capture-gap-after-stop-300"}
+CAPTURE_GAPS = {"agent-gap-hidden-speech", "capture-gap", "capture-gap-after-stop-100", "capture-gap-after-stop-300"}
 
 
 def now_ms():
@@ -973,6 +973,8 @@ def react(kind, key, start, end):
                     emit(kind="sound", start=ready + 900, end=ready + 1560, tag="premature-speech")
                 if "agent-speech-overlap" in SCENARIO:
                     emit(kind="sound", start=ready + 30, end=ready + 690, tag="premature-speech")
+                if "agent-speech-tail" in SCENARIO:
+                    emit(kind="sound", start=ready + 600, end=ready + 800, tag="premature-speech")
         tag = "speech-%d" % n
         # The clip's true times, by the fake's own clock, beside the answer's tag: the self-test
         # checks the driver's intervals against them (true_fact_median).
@@ -1294,6 +1296,10 @@ def agent_probe(args):
             emit(kind="ws", due=t, event={"type": "voice_answer_ready", "session_id": "session-1"})
         if "agent-no-sound" not in SCENARIO:
             emit(kind="sound", start=t + 30, end=t + 690, tag="tell-sound")
+        if "agent-hidden-speech" in SCENARIO:
+            emit(kind="sound", start=t + 900, end=t + 1560, tag="premature-speech")
+        if "agent-gap-hidden-speech" in SCENARIO:
+            emit(kind="capture-gap", start=t + 800, end=t + 1600)
         print(json.dumps({"step": "told", "to": "pi-session-1"}), flush=True)
         return 0
     print(json.dumps({"step": "registered", "session": "probe-session"}), flush=True)
@@ -2079,6 +2085,10 @@ def binary(args):
             if "agent-light-unknown" in SCENARIO:
                 print("unknown")
                 return 1
+            if "agent-light-slow" in SCENARIO:
+                time.sleep(0.75)
+                print("red")
+                return 0
             if "agent-light-still" in SCENARIO:
                 print("red")
             else:
@@ -2310,7 +2320,16 @@ new_case() {
   chmod 0640 "$dir/deploy/.env"
   cp -- "$dir/deploy/.env" "$dir/env.original"
   printf '%s' "$config_yaml" >"$dir/deploy/ghost-wispr.yaml"
-  printf '#!/usr/bin/env bash\nexec python3 %q binary "$@"\n' "$fakepi" >"$dir/deploy/ghost-wispr"
+  # The still-light control must sample a full flash period even when the
+  # larger Python fake takes time to start under load.
+  cat >"$dir/deploy/ghost-wispr" <<EOF
+#!/usr/bin/env bash
+if [[ \${1:-} == light-state && \${2:-} == --led && \${3:-} == 2 && \${GW_FAKE_SCENARIO:-} == *agent-light-still* ]]; then
+  printf 'red\n'
+  exit 0
+fi
+exec python3 $(printf '%q' "$fakepi") binary "\$@"
+EOF
   chmod +x "$dir/deploy/ghost-wispr"
   printf ' 2 [Loopback       ]: Loopback - Loopback\n                      Loopback 1\n 3 [J75            ]: USB-Audio - Jabra Speak2 75\n                      Jabra Speak2 75 at usb-1\n' >"$dir/asound/cards"
   printf 'access: RW_INTERLEAVED\nformat: S16_LE\nchannels: 2\nrate: 48000 (48000/1)\nperiod_size: 480\nbuffer_size: 1920\n' \
@@ -2785,23 +2804,30 @@ expect_kept() {
 run_agent_cases() {
   local agent_args="--step ask-agent --question @question.wav --request-words bridge --go-ahead @go-ahead.wav --rig-mic $rig --event-timeout 10 --answer-timeout 10"
   local scenario
-  for scenario in speech-instead speech-after-sound speech-overlap no-calibration unstable-calibration no-pointer no-row light-still light-unknown no-sound no-words no-second-ready; do
+  for scenario in speech-instead speech-after-sound speech-overlap speech-tail hidden-speech no-calibration unstable-calibration no-pointer no-row light-still light-unknown light-slow no-sound no-words no-second-ready; do
     # shellcheck disable=SC2086
     launch "agent-$scenario" "ask-agent,agent-$scenario" yes -- $agent_args
   done
+  # A real capture gap hides the same speech the no-gap case must reject.
+  # shellcheck disable=SC2086
+  launch agent-gap-hidden-speech 'ask-agent,agent-hidden-speech,agent-gap-hidden-speech' yes -- $agent_args
   # shellcheck disable=SC2086
   launch agent-pass ask-agent yes -- $agent_args
 }
 
 check_agent_cases() {
   local scenario
-  for scenario in speech-instead speech-after-sound speech-overlap; do
+  for scenario in speech-instead speech-after-sound speech-overlap speech-tail hidden-speech gap-hidden-speech; do
     expect_rc "agent-$scenario" 1 2
     expect_no_line "agent-$scenario" 'PASS: ask-agent: both answers were spoken after go-ahead'
     expect_restored "agent-$scenario"
   done
   expect_no_line agent-speech-instead 'PASS: ask-agent: answer sound reached the Jabra'
   expect_no_line agent-speech-overlap 'PASS: ask-agent: answer sound reached the Jabra'
+  expect_no_line agent-speech-tail 'PASS: ask-agent: answer sound reached the Jabra'
+  expect_line agent-speech-tail 'UNKNOWN: ask-agent: calibration is unstable or the answer sound differs from the sound played alone'
+  expect_rc agent-gap-hidden-speech 2
+  expect_line agent-gap-hidden-speech 'UNKNOWN: ask-agent: recording continuity was not established'
   for scenario in no-calibration unstable-calibration; do
     expect_rc "agent-$scenario" 2
     expect_line "agent-$scenario" 'UNKNOWN: ask-agent:'
@@ -2821,6 +2847,9 @@ check_agent_cases() {
   expect_rc agent-light-unknown 2
   expect_line agent-light-unknown 'UNKNOWN: ask-agent: cannot read LED 2'
   expect_restored agent-light-unknown
+  expect_rc agent-light-slow 2
+  expect_line agent-light-slow 'UNKNOWN: ask-agent: LED 2 reads were too slow'
+  expect_restored agent-light-slow
   expect_rc agent-pass 0
   expect_line agent-pass 'PASS: ask-agent: probe received the request words and recording pointer'
   expect_line agent-pass 'PASS: ask-agent: the message row names the probe'
@@ -2837,7 +2866,7 @@ if [[ ${GW_TEST_ONLY:-} == ask-agent ]]; then
     printf 'ask-agent acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'ask-agent acceptance test: 13 cases checked\n'
+  printf 'ask-agent acceptance test: 17 cases checked\n'
   exit 0
 fi
 

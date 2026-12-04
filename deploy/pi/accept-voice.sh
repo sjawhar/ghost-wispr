@@ -2585,16 +2585,20 @@ PY
 # repeatability. The result detects residuals above its reported fraction of chime RMS;
 # speech below that resolution is not ruled out.
 answer_sound_residual() {
-  python3 - "$recording" "$sample_rate" "${sound_at[$1]}" "${sound_at[$2]}" "${sound_at[$3]}" <<'PY'
+  python3 - "$recording" "$sample_rate" "${sound_at[$1]}" "${sound_at[$2]}" "${sound_at[$3]}" "${sound_len[$1]}" "${sound_len[$2]}" "${sound_len[$3]}" <<'PY'
 import array
 import math
 import sys
 import wave
 
-path, rate, *positions = sys.argv[1:]
+path, rate, first, second, candidate, *durations = sys.argv[1:]
 rate = int(rate)
-positions = list(map(int, positions))
-length = round(rate * .56)
+positions = list(map(int, (first, second, candidate)))
+# Compare the entire detected candidate, including any sound joined to the
+# reference's tail. The rest of the reference window is recorded silence.
+length = (rate * max(map(int, durations)) + 999999) // 1000000
+if length <= 0 or length > rate:
+    sys.exit(1)
 margin = round(rate * .006)
 with wave.open(path, "rb") as wav:
     if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or wav.getframerate() != rate:
@@ -2657,22 +2661,36 @@ PY
 # that the light flashed.
 agent_flash() {
   local until_ms colour green=false dark=false read_any=false read_failed=false
+  local began ended previous_start=0 coverage_start=0 covered=false
   until_ms=$(($(now_ms) + 5000))
   while (($(now_ms) < until_ms)); do
+    began=$(now_ms)
     if colour=$(unit_command light-state --led 2 2>"$work_dir/light2.err"); then
+      ended=$(now_ms)
       read_any=true
       case "$colour" in
         green | 0,255,0) green=true ;;
         off | 0,0,0) dark=true ;;
       esac
       [[ $green == true && $dark == true ]] && { pass 'ask-agent: LED 2 flashed green and off'; return; }
+      # A read can occur anywhere between its start and end. To rule out
+      # missing a 500 ms phase, cover a full second with every possible
+      # interval between successive reads shorter than that phase.
+      if ((previous_start == 0 || ended - previous_start >= 500)); then
+        coverage_start=$ended
+      elif ((began - coverage_start >= 1000)); then
+        covered=true
+      fi
+      previous_start=$began
     else
       read_failed=true
+      previous_start=0
     fi
     sleep 0.1
   done
   [[ $read_any == true ]] || unknown 'ask-agent: cannot read LED 2'
   [[ $read_failed == false ]] || unknown 'ask-agent: some LED 2 reads failed before its flash was observed'
+  [[ $covered == true ]] || unknown 'ask-agent: LED 2 reads were too slow to establish whether it flashed'
   fail "ask-agent: LED 2 did not flash green and off (last reading $colour)"
 }
 agent_reply_row() {
@@ -2753,6 +2771,8 @@ step_ask_agent() {
   spoken_after "$session" "$go2" $((go2 + event_timeout * 1000)) || fail 'ask-agent: no voice_spoken after the second go-ahead'
   spoken2=$(mono_ms "$event_json")
   analyse_rig
+  [[ $recording_continuous == true ]] \
+    || unknown 'ask-agent: recording continuity was not established; speech may be missing'
   local ready_times=("$ready1" "$ready2") clip_starts=("$start1" "$start2") limit sound j
   for i in 0 1; do
     onset_between $((cal_from[i] - lead_ms)) $((cal_from[i] - lead_ms)) "${cal_to[i]}"
