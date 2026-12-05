@@ -1829,7 +1829,8 @@ the unit.
 ## Accept the meeting voice
 
 `deploy/pi/accept-voice.sh` runs slice 1 of the meeting voice on the loopback, so nothing plays in
-the room and nothing of the room is recorded. The Pi's release does not hold the driver, so copy it
+the room and nothing of the room is recorded; measurement 1 (point 8) is the one step that records
+the room, with its consent. The Pi's release does not hold the driver, so copy it
 to the Pi from a tailnet member device, in a checkout of the commit the Pi runs (its
 `/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads beside itself
 (each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s `durable_rename`, in the
@@ -2049,6 +2050,55 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    most 15 % and every speaker keeping one label across both; a word with no speaker keeps none.
    `UNKNOWN` means a control stretch got no label or more than one, so Deepgram's score is not
    trusted, or a speaker's labels could not be compared.
+8. Measurement 1, `--step measure-echo --played-text speech.txt --read-text reading.txt`, is the one
+   step that records the room. It needs a person at the Pi, a second reader, a laptop with a
+   loudspeaker, and the agreement of everyone in the room to a test recording; it does not need
+   the loopback. It runs on the unit as it is: it neither writes `.env` nor restarts the unit, so
+   the microphone and the speaker stay the Jabra. `--played-text` is the known speech, one
+   paragraph a line, each short enough for the unit to synthesize within its 30 s limit, and none
+   saying "Wispr"; make a recording of it for the laptop with any speech synthesizer.
+   `--read-text` is the text the two readers read. It must hold at least 20 words that the known
+   speech does not hold, in lower case and without punctuation: the readers are scored on those
+   words alone, so that the Jabra's own words, which the transcript holds too, never count as
+   theirs. Before it changes anything, the step refuses a reading text with fewer, and so one that
+   is the known speech, which has none. Keep the texts and the recording on the Pi and the laptop,
+   out of the repository. The unit must run a release that has test sessions: before it changes
+   anything, the step refuses unless `GET /api/openapi.json` lists `test_session` on
+   `POST /api/resume`. The step has four parts. Each resumes capture as a test span
+   (`POST /api/resume?test_session=true`, which only a process on the Pi may send), so that the
+   unit opens a test session at the first words Deepgram hears. A test session's words never leave
+   the unit: it gets no summary, refinement, Drive upload, embedding or Envoy event, and no merge
+   takes it. Each part pauses at its end (`POST /api/pause`), which ends that session; the step then
+   reads the session's transcript (`GET /api/sessions/ID`) and deletes it
+   (`DELETE /api/sessions/ID`). The step's own sessions are those that started during its run and
+   that the session reads mark `test_session: true`. The test span lasts until a resume that does
+   not ask for one, such as a press of a button or the page's resume; a session that starts after
+   such a resume is an ordinary one, perhaps a meeting. The step names it on a `NOTE` line, never
+   reads or deletes it, and prints UNKNOWN for the part it started in. The step counts a text's
+   words in a transcript in the text's order (their longest common subsequence), in lower case and
+   without punctuation, and prints each share with the count of words it is a share of.
+   - muted: while the unit records from the Jabra, the Jabra's USB capture stream must read
+     `Running` (the `Status:` line of the `Capture:` section of `/proc/asound/cardN/stream0`, for
+     the card that `mic_device` names), the control of this read. Then you press the Jabra's mute
+     button and say whether its ring shows Muted, and the step reports whether the Jabra still
+     sends audio over USB.
+   - control: you play the recording of the known speech once from the laptop's loudspeaker beside
+     the Jabra. The transcript must hold at least one of its words; if it holds none, the transcript
+     is blind to echo, the step prints UNKNOWN, and the Jabra plays nothing.
+   - echo: the Jabra speaks the known speech through `POST /api/tts/speak`, a line at a time and
+     again from the first, for `--played-seconds` (300 by default), with the room quiet. The step
+     reports the share of its words in the transcript.
+   - readers: the Jabra speaks it again while the two readers read `--read-text` aloud in turns.
+     The step reports the share of the reading text's words that the known speech does not hold
+     that the transcript loses, with their count. Above 20 % lost, the Jabra cuts people off while
+     it plays, and the stop phrase and the buttons are the only sure stops: a finding that the step
+     prints, not a FAIL.
+
+   The step prints its readings as `MEASURED` lines. A part in which `/ws` gave Deepgram a status
+   other than connected reads UNKNOWN. On every exit, Ctrl-C included, the step pauses capture,
+   deletes each test session that is left, lists the sessions again to show that none of its own
+   remains, puts capture back as it found it (closed or listening; a return to listening resumes
+   as a test span too), and checks that `.env` and the unit's process are as it found them.
 
 ## Accept slice 1
 

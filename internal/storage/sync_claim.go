@@ -16,6 +16,8 @@ import (
 // starts nothing. The session stays the sync's until MarkSynced or EndSync,
 // under the same claim, ends it, or the app restarts
 // (RecoverInterruptedSyncs), which reads from (sync_claimed_from).
+// A test session is never claimed: it is refused with ErrTestSession, so no
+// sync uploads it to Drive (CreateTestSession).
 func (s *SQLiteStore) ClaimSync(id, from, claim string, at time.Time) (Session, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -25,7 +27,7 @@ func (s *SQLiteStore) ClaimSync(id, from, claim string, at time.Time) (Session, 
 
 	res, err := tx.Exec(
 		`UPDATE sessions SET sync_state = ?, sync_status = ?, sync_claim = ?, sync_claimed_from = ?, last_sync_attempt = ?, error_message = ''
-		 WHERE id = ? AND sync_state = ? AND sync_state != ?`,
+		 WHERE id = ? AND sync_state = ? AND sync_state != ? AND test_session = 0`,
 		SyncStateSyncing, syncStatusFromState(SyncStateSyncing), claim, from, at.UTC().Format(time.RFC3339Nano),
 		id, from, SyncStateSyncing,
 	)
@@ -37,6 +39,10 @@ func (s *SQLiteStore) ClaimSync(id, from, claim string, at time.Time) (Session, 
 		return Session{}, false, fmt.Errorf("claim sync rows affected: %w", err)
 	}
 	if rows == 0 {
+		var test bool
+		if err := tx.QueryRow(`SELECT test_session FROM sessions WHERE id = ?`, id).Scan(&test); err == nil && test {
+			return Session{}, false, fmt.Errorf("claim the sync of session %s: %w", id, ErrTestSession)
+		}
 		return Session{}, false, nil
 	}
 	sess, err := getSession(tx, id)
@@ -238,7 +244,7 @@ func (s *SQLiteStore) RecoverInterruptedSyncs(maxRetries int, at time.Time) ([]s
 		     last_sync_attempt = ?,
 		     error_message = CASE WHEN drive_replace_pending = 1 THEN ? WHEN sync_claimed_from = ? THEN ? ELSE ? END,
 		     sync_claim = '', sync_claimed_from = ''
-		 WHERE sync_state = ?
+		 WHERE sync_state = ? AND test_session = 0
 		 RETURNING id`,
 		SyncStateSynced, SyncStatePending,
 		SyncStateRemoteDeleted, SyncStateRemoteDeleted, maxRetries, SyncStateFailed, SyncStateRetryScheduled,

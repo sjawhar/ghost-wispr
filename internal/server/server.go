@@ -172,7 +172,14 @@ type ControlHooks struct {
 	// was not persisted.
 	Close func() error
 	// Resume restarts capture. A non-nil error means capture stayed paused.
-	Resume            func() error
+	Resume func() error
+	// ResumeTestSession is Resume for a test span (POST /api/resume with
+	// test_session=true, from a process on the unit only): every session of
+	// the capture it opens is a test session, whose words never leave the
+	// unit, until a resume that is not a test resume. It returns as Resume
+	// does; session's ErrCaptureNotPaused means it changed nothing because
+	// capture is not paused.
+	ResumeTestSession func() error
 	IsPaused          func() bool
 	IsCapturing       func() bool
 	CaptureState      func() string

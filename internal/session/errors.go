@@ -11,3 +11,8 @@ var ErrSessionAlreadyActive = errors.New("session already active")
 // ErrCapturePaused is returned when a session would start while microphone
 // capture is paused.
 var ErrCapturePaused = errors.New("capture is paused")
+
+// ErrCaptureNotPaused refuses to arm test sessions (ArmTestSessions) while
+// capture is not paused: the sessions of a capture span already under way,
+// a meeting's, stay what they are.
+var ErrCaptureNotPaused = errors.New("capture is not paused")

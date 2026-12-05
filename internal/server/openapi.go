@@ -616,7 +616,7 @@ func OpenAPISpec() map[string]any {
 					},
 					"responses": map[string]any{
 						"200": map[string]any{
-							"description": "List of sessions",
+							"description": "List of sessions. Each has test_session, a boolean: true for a test session, which an acceptance step opened with POST /api/resume?test_session=true and deletes, and whose words never leave the unit (no summary, refinement, Drive upload, embedding, Envoy event or merge); false for every other session",
 						},
 					},
 				},
@@ -681,7 +681,7 @@ func OpenAPISpec() map[string]any {
 					},
 					"responses": map[string]any{
 						"200": map[string]any{
-							"description": "Session details with segments",
+							"description": "Session details with segments. session.test_session is true for a test session (see GET /api/sessions), false otherwise",
 						},
 					},
 				},
@@ -770,7 +770,7 @@ func OpenAPISpec() map[string]any {
 							"description": "Merged session",
 						},
 						"409": map[string]any{
-							"description": "A session to merge is still recording, was already merged or discarded, or still has a deleted segment on Google Drive, the merged session's id is already taken, or a deleted session with that id still has audio being erased (try again in a few minutes); the message names the session and the reason",
+							"description": "A session to merge is still recording, was already merged or discarded, is a test session (which never merges), or still has a deleted segment on Google Drive, the merged session's id is already taken, or a deleted session with that id still has audio being erased (try again in a few minutes); the message names the session and the reason",
 						},
 					},
 				},
@@ -1216,12 +1216,33 @@ func OpenAPISpec() map[string]any {
 					"description": "Resume a persisted pause. A configured, present recording light confirms red before the request returns, then confirms it again before the gate opens. A later failure keeps capture paused and sends status_changed to clients. Audio flows once the paused session has ended and the microphone restarts.",
 					"tags":        []string{"control"},
 					"security":    apiSecurity,
+					"parameters": []map[string]any{
+						{
+							"name":        "test_session",
+							"in":          "query",
+							"description": "true makes the capture this resume opens a test span, until a resume without it: its sessions are test sessions, which an acceptance step records, reads and deletes. Their words never leave the unit: no summary, refinement, Drive upload, embedding or Envoy event, and no merge. Only a process on the unit may ask for it (a loopback connection with no X-Forwarded-For), and only while capture is paused.",
+							"required":    false,
+							"schema":      map[string]any{"type": "string", "enum": []string{"true"}},
+						},
+					},
 					"responses": map[string]any{
 						"204": map[string]any{
 							"description": "Resume request accepted; clients receive status_changed if a later gate-open check refuses capture",
 						},
+						"400": map[string]any{
+							"description": "test_session has a value other than true",
+						},
+						"403": map[string]any{
+							"description": "test_session asked by a caller that is not a process on the unit",
+						},
+						"409": map[string]any{
+							"description": "test_session asked while capture is not paused",
+						},
 						"500": map[string]any{
-							"description": "The recording light could not be confirmed at request time or persistent state could not be saved; capture stays paused",
+							"description": "The recording light could not be confirmed at request time or persistent state could not be saved; capture stays paused. With test_session, also a unit with no session manager to keep test sessions; capture stays paused",
+						},
+						"503": map[string]any{
+							"description": "test_session asked of a unit that cannot start test sessions",
 						},
 					},
 				},

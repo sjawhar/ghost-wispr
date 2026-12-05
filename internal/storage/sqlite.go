@@ -103,6 +103,7 @@ type Session struct {
 	CanonicalTranscript string     `json:"canonical_transcript"`
 	TranscriptSource    string     `json:"transcript_source"`
 	DriveReplacePending bool       `json:"drive_replace_pending"`
+	TestSession         bool       `json:"test_session"` // a test session (CreateTestSession), whose words never leave the unit
 }
 
 type SearchResult struct {
@@ -563,6 +564,11 @@ func (s *SQLiteStore) init(dbPath string) error {
 		// result only while it is the session's attempt (StartSummary,
 		// UpdateSummaryAtClaim). 0 for a session from before it was kept.
 		`ALTER TABLE sessions ADD COLUMN summary_attempt INTEGER NOT NULL DEFAULT 0`,
+		// 1 for a test session (CreateTestSession), which an acceptance
+		// step opens and deletes: nothing summarizes, refines, uploads or
+		// announces it, and every pass that takes sessions for that work
+		// leaves it out (ErrTestSession). 0 for every other session.
+		`ALTER TABLE sessions ADD COLUMN test_session INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("migration failed: %w", err)
@@ -1275,19 +1281,53 @@ func (s *SQLiteStore) SessionSampleRate(id string) (int, error) {
 // it is. So is the id of a deleted session whose audio the kept recordings
 // pass has not cleared yet: that pass erases the audio files of the id.
 func (s *SQLiteStore) CreateSession(id string, startedAt time.Time) error {
+	return s.createSession(id, startedAt, false)
+}
+
+// CreateTestSession is CreateSession for a test session: one an acceptance
+// step records the room in, reads and deletes (POST /api/resume with
+// test_session). Its words never leave the unit: no summary reads them
+// (CanonicalizeForSummary), no refinement or Drive sync claims it
+// (ClaimRefinement, ClaimSync), no Envoy event is queued for it
+// (EnqueueEnvoyLifecycleEvent), no merge takes it, and every pass that lists
+// sessions for that work leaves it out.
+func (s *SQLiteStore) CreateTestSession(id string, startedAt time.Time) error {
+	return s.createSession(id, startedAt, true)
+}
+
+// ErrTestSession refuses work that would take a test session's words off the
+// unit: a summary, a refinement, a Drive sync, an Envoy event or a merge
+// (CreateTestSession).
+var ErrTestSession = errors.New("it is a test session, whose words never leave the unit")
+
+// TestSession reports whether session id is a test session
+// (CreateTestSession); sql.ErrNoRows for an unknown session.
+func (s *SQLiteStore) TestSession(id string) (bool, error) {
+	var test bool
+	if err := s.db.QueryRow(`SELECT test_session FROM sessions WHERE id = ?`, id).Scan(&test); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, sql.ErrNoRows
+		}
+		return false, fmt.Errorf("read whether session %s is a test session: %w", id, err)
+	}
+	return test, nil
+}
+
+func (s *SQLiteStore) createSession(id string, startedAt time.Time, test bool) error {
 	if strings.TrimSpace(id) == "" {
 		return errors.New("session id is required")
 	}
 
 	res, err := s.db.Exec(
-		`INSERT INTO sessions(id, started_at, status, summary_status, envoy_publish_status)
-		 SELECT ?, ?, 'active', ?, ?
+		`INSERT INTO sessions(id, started_at, status, summary_status, envoy_publish_status, test_session)
+		 SELECT ?, ?, 'active', ?, ?, ?
 		 WHERE NOT EXISTS (SELECT 1 FROM deleted_session_files WHERE session_id = ?)
 		 ON CONFLICT(id) DO NOTHING`,
 		id,
 		startedAt.UTC().Format(time.RFC3339Nano),
 		SummaryPending,
 		EnvoyPublishPending,
+		test,
 		id,
 	)
 	if err != nil {
@@ -1366,7 +1406,7 @@ func (s *SQLiteStore) EndSession(id string, endedAt time.Time, audioPath, queueE
 		return fmt.Errorf("clear held results while ending session %s: %w", id, err)
 	}
 	if queueEvent != "" {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO envoy_lifecycle_events(event_type, session_id) VALUES(?, ?)`, queueEvent, id); err != nil {
+		if _, err := tx.Exec(queueLifecycleEvent, queueEvent, id); err != nil {
 			return fmt.Errorf("queue %s event for session %s: %w", queueEvent, id, err)
 		}
 	}
@@ -1494,6 +1534,19 @@ func (s *SQLiteStore) MergeSessions(newID string, sourceIDs []string, startedAt,
 		return &sessionRefusal{action: "merge", sessionID: active, reason: ErrMergeSessionActive.Error(), sentinel: ErrMergeSessionActive}
 	case !errors.Is(err, sql.ErrNoRows):
 		return fmt.Errorf("check sources for active session: %w", err)
+	}
+	// A test session never leaves the unit (CreateTestSession): a merge
+	// would make it part of a session that is summarized and synced.
+	var test string
+	err = tx.QueryRow(
+		fmt.Sprintf(`SELECT id FROM sessions WHERE id IN (%s) AND test_session = 1 LIMIT 1`, placeholders),
+		args[1:]...,
+	).Scan(&test)
+	switch {
+	case err == nil:
+		return &sessionRefusal{action: "merge", sessionID: test, reason: ErrTestSession.Error(), sentinel: ErrMergeSourceUnavailable}
+	case !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("check sources for test session: %w", err)
 	}
 	var unavailable, unavailableStatus, mergedInto string
 	err = tx.QueryRow(
@@ -1666,7 +1719,7 @@ func (s *SQLiteStore) MergeSessions(newID string, sourceIDs []string, startedAt,
 }
 
 func (s *SQLiteStore) GetSessionsByDate(date string, includeDiscarded bool) ([]Session, error) {
-	query := `SELECT id, title, started_at, ended_at, status, summary, summary_model, summary_version, summary_status, summary_preset, speaker_names, refined_transcript, refinement_status, refinement_model, refined_revision, audio_path, sync_status, envoy_publish_status, sync_state, retry_count, last_sync_attempt, error_message, gdrive_folder_id, merged_into, canonical_transcript, transcript_source, audio_removed_at, restored_at, summary_error, drive_replace_pending
+	query := `SELECT id, title, started_at, ended_at, status, summary, summary_model, summary_version, summary_status, summary_preset, speaker_names, refined_transcript, refinement_status, refinement_model, refined_revision, audio_path, sync_status, envoy_publish_status, sync_state, retry_count, last_sync_attempt, error_message, gdrive_folder_id, merged_into, canonical_transcript, transcript_source, audio_removed_at, restored_at, summary_error, drive_replace_pending, test_session
 		 FROM sessions
 		 WHERE substr(started_at, 1, 10) = ?`
 	if !includeDiscarded {
@@ -1710,7 +1763,7 @@ func (s *SQLiteStore) GetDates() ([]string, error) {
 // GetSessionsWithEmptyTitles returns sessions where the title is empty or NULL.
 func (s *SQLiteStore) GetSessionsWithEmptyTitles() ([]Session, error) {
 	rows, err := s.db.Query(
-		`SELECT id, title, started_at, ended_at, status, summary, summary_model, summary_version, summary_status, summary_preset, speaker_names, refined_transcript, refinement_status, refinement_model, refined_revision, audio_path, sync_status, envoy_publish_status, sync_state, retry_count, last_sync_attempt, error_message, gdrive_folder_id, merged_into, canonical_transcript, transcript_source, audio_removed_at, restored_at, summary_error, drive_replace_pending
+		`SELECT id, title, started_at, ended_at, status, summary, summary_model, summary_version, summary_status, summary_preset, speaker_names, refined_transcript, refinement_status, refinement_model, refined_revision, audio_path, sync_status, envoy_publish_status, sync_state, retry_count, last_sync_attempt, error_message, gdrive_folder_id, merged_into, canonical_transcript, transcript_source, audio_removed_at, restored_at, summary_error, drive_replace_pending, test_session
 		 FROM sessions WHERE (title = '' OR title IS NULL) AND status NOT IN ('discarded', 'merged') ORDER BY started_at DESC`,
 	)
 	if err != nil {
@@ -1806,7 +1859,7 @@ func (s *SQLiteStore) HasSession(id string) (bool, error) {
 
 func getSession(q querier, id string) (Session, error) {
 	row := q.QueryRow(
-		`SELECT id, title, started_at, ended_at, status, summary, summary_model, summary_version, summary_status, summary_preset, speaker_names, refined_transcript, refinement_status, refinement_model, refined_revision, audio_path, sync_status, envoy_publish_status, sync_state, retry_count, last_sync_attempt, error_message, gdrive_folder_id, merged_into, canonical_transcript, transcript_source, audio_removed_at, restored_at, summary_error, drive_replace_pending FROM sessions WHERE id = ?`,
+		`SELECT id, title, started_at, ended_at, status, summary, summary_model, summary_version, summary_status, summary_preset, speaker_names, refined_transcript, refinement_status, refinement_model, refined_revision, audio_path, sync_status, envoy_publish_status, sync_state, retry_count, last_sync_attempt, error_message, gdrive_folder_id, merged_into, canonical_transcript, transcript_source, audio_removed_at, restored_at, summary_error, drive_replace_pending, test_session FROM sessions WHERE id = ?`,
 		id,
 	)
 
@@ -1814,7 +1867,7 @@ func getSession(q querier, id string) (Session, error) {
 	var startedAt string
 	var endedAt sql.NullString
 	var lastSyncAttempt sql.NullString
-	if err := row.Scan(&sess.ID, &sess.Title, &startedAt, &endedAt, &sess.Status, &sess.Summary, &sess.SummaryModel, &sess.SummaryVersion, &sess.SummaryStatus, &sess.SummaryPreset, &sess.SpeakerNames, &sess.RefinedTranscript, &sess.RefinementStatus, &sess.RefinementModel, &sess.RefinedRevision, &sess.AudioPath, &sess.SyncStatus, &sess.EnvoyPublishStatus, &sess.SyncState, &sess.RetryCount, &lastSyncAttempt, &sess.ErrorMessage, &sess.GDriveFolderID, &sess.MergedInto, &sess.CanonicalTranscript, &sess.TranscriptSource, &sess.AudioRemovedAt, &sess.RestoredAt, &sess.SummaryError, &sess.DriveReplacePending); err != nil {
+	if err := row.Scan(&sess.ID, &sess.Title, &startedAt, &endedAt, &sess.Status, &sess.Summary, &sess.SummaryModel, &sess.SummaryVersion, &sess.SummaryStatus, &sess.SummaryPreset, &sess.SpeakerNames, &sess.RefinedTranscript, &sess.RefinementStatus, &sess.RefinementModel, &sess.RefinedRevision, &sess.AudioPath, &sess.SyncStatus, &sess.EnvoyPublishStatus, &sess.SyncState, &sess.RetryCount, &lastSyncAttempt, &sess.ErrorMessage, &sess.GDriveFolderID, &sess.MergedInto, &sess.CanonicalTranscript, &sess.TranscriptSource, &sess.AudioRemovedAt, &sess.RestoredAt, &sess.SummaryError, &sess.DriveReplacePending, &sess.TestSession); err != nil {
 		return Session{}, fmt.Errorf("query session %s: %w", id, err)
 	}
 
@@ -2167,11 +2220,13 @@ func (s *SQLiteStore) UpdateRefinementAtGeneration(sessionID, transcript, status
 // start's automatic retry ends an owed or exhausted automatic retry: the
 // refinement runs now. The automatic retry's own claim keeps it attempted, so
 // a stop that cuts it off is seen at the next start (RecoverStaleRefinements).
+// A test session's refinement is never claimed (CreateTestSession): its
+// recording never goes to the batch transcriber.
 func (s *SQLiteStore) ClaimRefinement(id, audioPath string) (generation int, claimed bool, err error) {
 	err = s.db.QueryRow(
 		`UPDATE sessions SET refined_transcript = '', refinement_status = ?, refinement_model = '', refinement_generation = deletion_generation,
 			refinement_resume = CASE WHEN refinement_resume = ? THEN refinement_resume ELSE '' END
-		WHERE id = ? AND audio_path = ? AND audio_path != '' AND status != ? RETURNING refinement_generation`,
+		WHERE id = ? AND audio_path = ? AND audio_path != '' AND status != ? AND test_session = 0 RETURNING refinement_generation`,
 		RefinementRunning, refinementResumeAttempted, id, audioPath, SessionMerged,
 	).Scan(&generation)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -2208,7 +2263,10 @@ func (s *SQLiteStore) Canonicalize(sessionID string) (string, int, error) {
 // canonical transcript, the one stored and the one search indexes, has no
 // labels. A refinement published before refinements kept their words
 // (refined_revision 0) left the live segments, which are not its text: such
-// a session is summarized from its refined text, unlabelled.
+// a session is summarized from its refined text, unlabelled. A test
+// session's transcript is refused with ErrTestSession (CreateTestSession):
+// every summary, and the settings page's test of a preset, reads its text
+// here, so no summarizer receives it.
 func (s *SQLiteStore) CanonicalizeForSummary(sessionID string) (canonical, labeled string, generation int, err error) {
 	return s.canonicalize(sessionID, true, nil)
 }
@@ -2224,9 +2282,14 @@ func (s *SQLiteStore) canonicalize(sessionID string, labels bool, beforeWrite fu
 
 	var refinedTranscript, refinementStatus string
 	var refinedRevision int
-	if err := tx.QueryRow(`SELECT refined_transcript, refinement_status, deletion_generation, refined_revision FROM sessions WHERE id = ?`, sessionID).Scan(&refinedTranscript, &refinementStatus, &generation, &refinedRevision); err != nil {
+	var test bool
+	if err := tx.QueryRow(`SELECT refined_transcript, refinement_status, deletion_generation, refined_revision, test_session FROM sessions WHERE id = ?`, sessionID).Scan(&refinedTranscript, &refinementStatus, &generation, &refinedRevision, &test); err != nil {
 		_ = tx.Rollback()
 		return "", "", 0, fmt.Errorf("query refinement for canonicalize %s: %w", sessionID, err)
+	}
+	if labels && test {
+		_ = tx.Rollback()
+		return "", "", 0, fmt.Errorf("read the transcript of session %s for a summary: %w", sessionID, ErrTestSession)
 	}
 
 	refined := refinementStatus == RefinementCompleted && strings.TrimSpace(refinedTranscript) != ""
@@ -2325,12 +2388,21 @@ type EnvoyLifecycleEvent struct {
 	SessionID string
 }
 
+// queueLifecycleEvent queues the lifecycle event (event type, session id) for
+// the Envoy sweep, and nothing for a test session (CreateTestSession), which
+// Envoy never hears of.
+const queueLifecycleEvent = `INSERT OR IGNORE INTO envoy_lifecycle_events(event_type, session_id)
+	SELECT ?, id FROM sessions WHERE id = ? AND test_session = 0`
+
+// EnqueueEnvoyLifecycleEvent queues the lifecycle event eventType of session
+// sessionID, and refuses a test session's with ErrTestSession. The test and
+// the insert are one statement apart, and a session is a test session from
+// its creation on, so a test session never gets a row.
 func (s *SQLiteStore) EnqueueEnvoyLifecycleEvent(eventType, sessionID string) error {
-	if _, err := s.db.Exec(
-		`INSERT OR IGNORE INTO envoy_lifecycle_events(event_type, session_id) VALUES(?, ?)`,
-		eventType,
-		sessionID,
-	); err != nil {
+	if test, err := s.TestSession(sessionID); err == nil && test {
+		return fmt.Errorf("enqueue envoy lifecycle event %s for session %s: %w", eventType, sessionID, ErrTestSession)
+	}
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO envoy_lifecycle_events(event_type, session_id) VALUES(?, ?)`, eventType, sessionID); err != nil {
 		return fmt.Errorf("enqueue envoy lifecycle event %s for session %s: %w", eventType, sessionID, err)
 	}
 	return nil
@@ -2393,7 +2465,7 @@ func scanSessions(rows *sql.Rows) ([]Session, error) {
 		var startedAt string
 		var endedAt sql.NullString
 		var lastSyncAttempt sql.NullString
-		if err := rows.Scan(&sess.ID, &sess.Title, &startedAt, &endedAt, &sess.Status, &sess.Summary, &sess.SummaryModel, &sess.SummaryVersion, &sess.SummaryStatus, &sess.SummaryPreset, &sess.SpeakerNames, &sess.RefinedTranscript, &sess.RefinementStatus, &sess.RefinementModel, &sess.RefinedRevision, &sess.AudioPath, &sess.SyncStatus, &sess.EnvoyPublishStatus, &sess.SyncState, &sess.RetryCount, &lastSyncAttempt, &sess.ErrorMessage, &sess.GDriveFolderID, &sess.MergedInto, &sess.CanonicalTranscript, &sess.TranscriptSource, &sess.AudioRemovedAt, &sess.RestoredAt, &sess.SummaryError, &sess.DriveReplacePending); err != nil {
+		if err := rows.Scan(&sess.ID, &sess.Title, &startedAt, &endedAt, &sess.Status, &sess.Summary, &sess.SummaryModel, &sess.SummaryVersion, &sess.SummaryStatus, &sess.SummaryPreset, &sess.SpeakerNames, &sess.RefinedTranscript, &sess.RefinementStatus, &sess.RefinementModel, &sess.RefinedRevision, &sess.AudioPath, &sess.SyncStatus, &sess.EnvoyPublishStatus, &sess.SyncState, &sess.RetryCount, &lastSyncAttempt, &sess.ErrorMessage, &sess.GDriveFolderID, &sess.MergedInto, &sess.CanonicalTranscript, &sess.TranscriptSource, &sess.AudioRemovedAt, &sess.RestoredAt, &sess.SummaryError, &sess.DriveReplacePending, &sess.TestSession); err != nil {
 			return nil, fmt.Errorf("scan session: %w", err)
 		}
 
@@ -2631,7 +2703,7 @@ func (s *SQLiteStore) endStaleSession(id string, endedAt time.Time, queueEvent s
 			return fmt.Errorf("clear held results while ending stale session %s: %w", id, err)
 		}
 		if queueEvent != "" {
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO envoy_lifecycle_events(event_type, session_id) VALUES(?, ?)`, queueEvent, id); err != nil {
+			if _, err := tx.Exec(queueLifecycleEvent, queueEvent, id); err != nil {
 				return fmt.Errorf("queue %s event for stale session %s: %w", queueEvent, id, err)
 			}
 		}
@@ -2659,8 +2731,9 @@ func lastRawWrite(audioDir, sessionID string) (time.Time, bool) {
 // makes: an ended session whose summary is pending, failed, or completed
 // with no text. A running summary is being made now, by this run of the
 // app (one the last run left running is pending again from the start,
-// RecoverInterruptedSummaries), so a backfill leaves it to that run.
-const backfillable = `status = 'ended'
+// RecoverInterruptedSummaries), so a backfill leaves it to that run. A test
+// session is never summarized (CreateTestSession).
+const backfillable = `status = 'ended' AND test_session = 0
 	AND (summary_status IN ('failed', 'pending')
 	     OR (summary_status = 'completed' AND (summary IS NULL OR summary = '')))`
 
@@ -2694,7 +2767,7 @@ func (s *SQLiteStore) GetSessionsForBackfill() ([]string, error) {
 // summary, and its backlog then takes them (GetSessionsForBackfill); after
 // it, a running summary is one this run makes now.
 func (s *SQLiteStore) RecoverInterruptedSummaries() ([]string, error) {
-	rows, err := s.db.Query(`UPDATE sessions SET summary_status = ? WHERE summary_status = ? RETURNING id`, SummaryPending, SummaryRunning)
+	rows, err := s.db.Query(`UPDATE sessions SET summary_status = ? WHERE summary_status = ? AND test_session = 0 RETURNING id`, SummaryPending, SummaryRunning)
 	if err != nil {
 		return nil, fmt.Errorf("recover interrupted summaries: %w", err)
 	}
@@ -2750,9 +2823,9 @@ func (s *SQLiteStore) StartBatchSummary(id string) (int, error) {
 // when due.)
 func (s *SQLiteStore) GetSessionsNeedingSync() ([]string, error) {
 	rows, err := s.db.Query(
-		`SELECT id FROM sessions WHERE (status = 'ended' AND sync_state = ?)
+		`SELECT id FROM sessions WHERE test_session = 0 AND ((status = 'ended' AND sync_state = ?)
 		 OR (drive_replace_pending = 1 AND status != ? AND sync_state != ?)
-		 OR (status = ? AND drive_documents_pending = 1 AND gdrive_folder_id != '')`,
+		 OR (status = ? AND drive_documents_pending = 1 AND gdrive_folder_id != ''))`,
 		SyncStatePending, SessionActive, SyncStateSyncing, SessionMerged,
 	)
 	if err != nil {
@@ -2779,7 +2852,7 @@ func (s *SQLiteStore) GetSessionsNeedingSync() ([]string, error) {
 // with no text, which is not announced).
 func (s *SQLiteStore) GetSessionsNeedingEnvoyPublish() ([]string, error) {
 	rows, err := s.db.Query(
-		`SELECT id FROM sessions WHERE status = 'ended' AND summary_status = ? AND envoy_publish_status NOT IN (?, ?) ORDER BY started_at ASC`,
+		`SELECT id FROM sessions WHERE status = 'ended' AND test_session = 0 AND summary_status = ? AND envoy_publish_status NOT IN (?, ?) ORDER BY started_at ASC`,
 		SummaryCompleted,
 		EnvoyPublishPublished,
 		EnvoyPublishSkipped,
@@ -2805,9 +2878,9 @@ func (s *SQLiteStore) GetSessionsNeedingEnvoyPublish() ([]string, error) {
 
 func (s *SQLiteStore) GetSessionsBySyncState(syncState string) ([]Session, error) {
 	rows, err := s.db.Query(
-		`SELECT id, title, started_at, ended_at, status, summary, summary_model, summary_version, summary_status, summary_preset, speaker_names, refined_transcript, refinement_status, refinement_model, refined_revision, audio_path, sync_status, envoy_publish_status, sync_state, retry_count, last_sync_attempt, error_message, gdrive_folder_id, merged_into, canonical_transcript, transcript_source, audio_removed_at, restored_at, summary_error, drive_replace_pending
+		`SELECT id, title, started_at, ended_at, status, summary, summary_model, summary_version, summary_status, summary_preset, speaker_names, refined_transcript, refinement_status, refinement_model, refined_revision, audio_path, sync_status, envoy_publish_status, sync_state, retry_count, last_sync_attempt, error_message, gdrive_folder_id, merged_into, canonical_transcript, transcript_source, audio_removed_at, restored_at, summary_error, drive_replace_pending, test_session
 		 FROM sessions
-		 WHERE status = 'ended' AND sync_state = ?
+		 WHERE status = 'ended' AND test_session = 0 AND sync_state = ?
 		 ORDER BY started_at ASC`,
 		syncState,
 	)
@@ -3579,6 +3652,7 @@ func (s *SQLiteStore) GetSessionsWithoutEmbeddings() ([]string, error) {
 		 WHERE s.status = 'ended'
 		   AND s.canonical_transcript IS NOT NULL
 		   AND TRIM(s.canonical_transcript) != ''
+		   AND s.test_session = 0
 		 GROUP BY s.id
 		 HAVING COUNT(e.session_id) = 0
 		 ORDER BY s.started_at ASC`,
