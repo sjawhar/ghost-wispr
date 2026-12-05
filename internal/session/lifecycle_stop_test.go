@@ -92,7 +92,7 @@ func TestTheStopWaitsForASessionEndedSendItsLifecycleWaitMissed(t *testing.T) {
 	guard.Check(t)
 
 	before := publisher.sends.Load()
-	manager.publishSessionEnded("after-the-stop")
+	manager.publishSessionEnded("after-the-stop", false)
 	time.Sleep(50 * time.Millisecond)
 	if n := publisher.sends.Load(); n != before {
 		t.Errorf("%d session_ended sends started after StopBackground, want none", n-before)

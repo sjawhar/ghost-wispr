@@ -487,6 +487,11 @@ func (p *Publisher) publishSession(ctx context.Context, eventType EventType, ses
 		return nil
 	}
 	if err := p.store.EnqueueEnvoyLifecycleEvent(string(eventType), sessionID); err != nil {
+		if errors.Is(err, storage.ErrTestSession) {
+			// A test session's events never reach Envoy (storage's
+			// CreateTestSession): there is nothing to send.
+			return nil
+		}
 		return err
 	}
 	sess, err := p.store.GetSession(sessionID)

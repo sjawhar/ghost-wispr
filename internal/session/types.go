@@ -12,6 +12,12 @@ import (
 
 type Store interface {
 	CreateSession(id string, startedAt time.Time) error
+	// CreateTestSession is CreateSession for a test session, whose words never
+	// leave the unit (storage.SQLiteStore.CreateTestSession).
+	CreateTestSession(id string, startedAt time.Time) error
+	// TestSession reports whether session id is a test session; sql.ErrNoRows
+	// for an unknown one.
+	TestSession(id string) (bool, error)
 	// EndSession ends the session, and queues the lifecycle event queueEvent,
 	// unless "", in the same write (storage.SQLiteStore.EndSession).
 	EndSession(id string, endedAt time.Time, audioPath, queueEvent string) error

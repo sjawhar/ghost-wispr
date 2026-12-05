@@ -69,6 +69,14 @@ type Manager struct {
 	lifecyclePublishes             sync.WaitGroup
 	lifecycleStartPublishesStopped bool
 
+	// Test sessions (ArmTestSessions): testArmed while an arm waits for the
+	// ResumeCapture that takes it; testCapture from that resume to
+	// EndTestSessions, the span whose sessions are test sessions; and
+	// currentTest, whether the current session is one. All under mu.
+	testArmed   bool
+	testCapture bool
+	currentTest bool
+
 	// background is the context of the work StopBackground cancels, with
 	// stopping.ErrStopped, and waits for, so the store closes under none of
 	// it: every goroutine that writes the store and that no caller waits for
@@ -540,12 +548,14 @@ func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 	sessionID := m.newSessionIDLocked(now)
 	startedAt := m.recordingStart(now.UTC())
 	m.moveSessionLocked(sessionID)
+	test := m.testCapture
+	m.currentTest = test
 	m.currentStartedAt = startedAt
 	m.sessionStarts++
 	m.mu.Unlock()
 	defer m.finishSessionStart()
 
-	sessionID, err := m.startSession(sessionID, startedAt)
+	sessionID, err := m.startSession(sessionID, startedAt, test)
 	if err != nil {
 		m.mu.Lock()
 		m.moveSessionLocked("")
@@ -557,21 +567,28 @@ func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 	if m.hub != nil {
 		m.hub.BroadcastSessionStarted(sessionID)
 	}
-	m.publishSessionStarted(sessionID)
+	if !test {
+		m.publishSessionStarted(sessionID)
+	}
 
 	return sessionID, nil
 }
 
 // startSession creates session sessionID, started at startedAt, in the store,
-// starts its recording, and returns the id it started. It never reuses an id
-// a session has in the store (storage.ErrSessionExists) or a recording has on
-// disk (os.ErrExist from the recorder): a clock set back, as a Pi's is before
-// its clock is synchronized, can name a new session as an earlier one. It
-// takes the next id instead (nextSessionID), up to maxSessionIDAttempts in
-// a row. Any other failure starts no session.
-func (m *Manager) startSession(sessionID string, startedAt time.Time) (string, error) {
+// a test session if test (ArmTestSessions), starts its recording, and returns
+// the id it started. It never reuses an id a session has in the store
+// (storage.ErrSessionExists) or a recording has on disk (os.ErrExist from the
+// recorder): a clock set back, as a Pi's is before its clock is synchronized,
+// can name a new session as an earlier one. It takes the next id instead
+// (nextSessionID), up to maxSessionIDAttempts in a row. Any other failure
+// starts no session.
+func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool) (string, error) {
+	create := m.store.CreateSession
+	if test {
+		create = m.store.CreateTestSession
+	}
 	for attempt := 1; ; attempt++ {
-		err := m.store.CreateSession(sessionID, startedAt)
+		err := create(sessionID, startedAt)
 		if err != nil && !errors.Is(err, storage.ErrSessionExists) {
 			return "", fmt.Errorf("create session: %w", err)
 		}
@@ -643,6 +660,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	}
 	sessionID := m.currentSessionID
 	startedAt := m.currentStartedAt
+	test := m.currentTest
 	if sessionID == "" || (want != "" && sessionID != want) {
 		m.mu.Unlock()
 		return ErrNoActiveSession
@@ -734,7 +752,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 		}
 	}
 	queue := ""
-	if m.publisher != nil {
+	if m.publisher != nil && !test {
 		queue = sessionEndedEvent
 	}
 	m.mu.Unlock()
@@ -766,7 +784,7 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 			if m.hub != nil {
 				m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
 			}
-			m.publishSessionEnded(sessionID)
+			m.publishSessionEnded(sessionID, test)
 			if discardErr := m.store.DiscardSession(sessionID); discardErr != nil {
 				m.logger.Warn("failed to discard short session", "operation", "discard_short_session", "session_id", sessionID, "error", discardErr)
 			} else {
@@ -779,7 +797,13 @@ func (m *Manager) endSession(ctx context.Context, want string) error {
 	if m.hub != nil {
 		m.hub.BroadcastSessionEnded(sessionID, endedAt.Sub(startedAt))
 	}
-	m.publishSessionEnded(sessionID)
+	m.publishSessionEnded(sessionID, test)
+	if test {
+		// A test session's words never leave the unit (ArmTestSessions): no
+		// refinement, and no summary, which would also sync it to Drive and
+		// announce it.
+		return nil
+	}
 
 	m.mu.Lock()
 	batchTranscriber := m.batchTranscriber
@@ -937,10 +961,14 @@ func (m *Manager) runBatchRefinement(ctx context.Context, sessionID, audioPath s
 // recovers sessions that ended without a usable live transcript (e.g. when live
 // transcription was unavailable at capture time). Intended to run off the
 // request path. It runs as work StopBackground waits for (Run), whoever calls
-// it, and returns stopping.ErrStopped once the stop has run.
+// it, and returns stopping.ErrStopped once the stop has run. A test session
+// is refused with storage.ErrTestSession: its recording never leaves the unit.
 func (m *Manager) RefineSession(ctx context.Context, sessionID, audioPath string, startedAt time.Time) error {
 	if strings.TrimSpace(audioPath) == "" {
 		return fmt.Errorf("session %s has no audio to refine", sessionID)
+	}
+	if test, err := m.store.TestSession(sessionID); err == nil && test {
+		return fmt.Errorf("refine session %s: %w", sessionID, storage.ErrTestSession)
 	}
 
 	m.mu.Lock()
@@ -970,6 +998,18 @@ func (m *Manager) SummarizeSession(ctx context.Context, sessionID string, starte
 }
 
 func (m *Manager) generateSummary(ctx context.Context, sessionID string, startedAt time.Time) {
+	// A test session is never summarized, and so never indexed, synced to
+	// Drive or announced (ArmTestSessions). When the store cannot say whether
+	// it is one, nothing of it is sent anywhere either.
+	switch test, err := m.store.TestSession(sessionID); {
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		m.logger.Error("failed to read whether the session is a test session; it is not summarized", "operation", "generate_summary", "session_id", sessionID, "error", err)
+		return
+	case test:
+		m.logger.Info("a test session is not summarized", "operation", "generate_summary", "session_id", sessionID)
+		return
+	}
+
 	m.mu.Lock()
 	summarizer := m.summarizer
 	syncer := m.syncer
@@ -1210,19 +1250,21 @@ func (m *Manager) MeetingContext(id string) context.Context {
 
 // moveSessionLocked makes id ("" for none) the current session: the last
 // session's meeting context ends here, and id's begins, done at once while
-// capture is paused (a start already under way when the pause came). m.mu is
-// held.
+// capture is paused (a start already under way when the pause came). With
+// none current, none is a test session (currentTest). m.mu is held.
 func (m *Manager) moveSessionLocked(id string) {
 	if m.meetingCancel != nil {
 		m.meetingCancel()
 	}
 	m.currentSessionID = id
 	m.meeting, m.meetingCancel = nil, nil
-	if id != "" {
-		m.meeting, m.meetingCancel = context.WithCancel(context.Background())
-		if m.capturePaused {
-			m.meetingCancel()
-		}
+	if id == "" {
+		m.currentTest = false
+		return
+	}
+	m.meeting, m.meetingCancel = context.WithCancel(context.Background())
+	if m.capturePaused {
+		m.meetingCancel()
 	}
 }
 
@@ -1439,6 +1481,8 @@ func (m *Manager) ManualStartSession(ctx context.Context, titleHint string) (str
 
 	sessionID := m.newSessionIDLocked(now)
 	m.moveSessionLocked(sessionID)
+	test := m.testCapture
+	m.currentTest = test
 	startedAt := m.recordingStart(now)
 	m.currentStartedAt = startedAt
 	m.manualSession = true
@@ -1453,7 +1497,7 @@ func (m *Manager) ManualStartSession(ctx context.Context, titleHint string) (str
 	m.mu.Unlock()
 	defer m.finishSessionStart()
 
-	sessionID, err := m.startSession(sessionID, startedAt)
+	sessionID, err := m.startSession(sessionID, startedAt, test)
 	if err != nil {
 		m.mu.Lock()
 		m.moveSessionLocked("")
@@ -1473,7 +1517,9 @@ func (m *Manager) ManualStartSession(ctx context.Context, titleHint string) (str
 	if m.hub != nil {
 		m.hub.BroadcastSessionStarted(sessionID)
 	}
-	m.publishSessionStarted(sessionID)
+	if !test {
+		m.publishSessionStarted(sessionID)
+	}
 
 	// The title hint is the session's title, which names its topic: the log
 	// keeps the session's id, never its words.
@@ -1548,7 +1594,10 @@ func (m *Manager) endManualLocked() {
 // sets a flag and cancels a context, and waits for nothing, so the capture
 // gate can close at once; a session start already under way still finishes,
 // and WaitForSessionStarts waits for it. It does not end the active session;
-// the capture pause does that once Deepgram's last words are in.
+// the capture pause does that once Deepgram's last words are in. It leaves a
+// test span as it is (ArmTestSessions): a hold for the light or the call's
+// link closes the gate with the switch on, and the capture its release opens
+// again is the same span.
 func (m *Manager) PauseCapture() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1556,6 +1605,37 @@ func (m *Manager) PauseCapture() {
 	if m.meetingCancel != nil {
 		m.meetingCancel()
 	}
+}
+
+// ArmTestSessions makes the capture the next ResumeCapture opens a test span,
+// until EndTestSessions: every session that starts in it is a test session
+// (Store.CreateTestSession), whose words never leave the unit. No
+// session_started or session_ended goes to Envoy, and its end starts no
+// refinement and no summary, so no Drive sync and no summary_ready either.
+// Only a paused capture can be armed (ErrCaptureNotPaused): the sessions of a
+// capture under way stay as they are. The span lasts through every closing
+// and opening of the gate after it, holds included, until EndTestSessions,
+// which every resume that does not ask for a test span runs first: a span
+// never reaches a capture a person opened.
+func (m *Manager) ArmTestSessions() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.capturePaused {
+		return ErrCaptureNotPaused
+	}
+	m.testArmed = true
+	m.testCapture = false
+	return nil
+}
+
+// EndTestSessions ends a test span (ArmTestSessions), and drops an arm no
+// ResumeCapture took: the sessions that start from then on are ordinary
+// ones. The current session stays what it is.
+func (m *Manager) EndTestSessions() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.testArmed = false
+	m.testCapture = false
 }
 
 // WaitForSessionStarts waits until no session start is under way, so a session
@@ -1623,7 +1703,9 @@ func (m *Manager) finalizeReplied() {
 // It raises the floor to where the pause falls in the live stream's audio, so
 // the words Deepgram finalizes after the resume for audio from before the
 // pause are dropped too (afterFloorLocked). It must run before audio flows
-// again.
+// again. It takes an arm (ArmTestSessions): the capture it opens is then a
+// test span. Without one, the capture is what it was before the closing: a
+// hold's release opens the same span again.
 func (m *Manager) ResumeCapture() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1633,6 +1715,10 @@ func (m *Manager) ResumeCapture() {
 	}
 	m.resumes++
 	m.capturePaused = false
+	if m.testArmed {
+		m.testCapture = true
+		m.testArmed = false
+	}
 }
 
 // raiseFloorToCloseLocked raises the floor to where the recording that

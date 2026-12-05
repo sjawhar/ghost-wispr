@@ -1528,6 +1528,9 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		capture,
 		hub.BroadcastStatusChanged,
 	)
+	// A test resume (POST /api/resume?test_session=true) makes the capture
+	// it opens a test span, and every other resume ends one.
+	pauseControls.useTestSessions(manager)
 	wirePauseControls(controlHooks, pauseControls, capture, hardware, warningRegistry)
 	if restoredPause {
 		hub.BroadcastStatusChanged(true)

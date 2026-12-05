@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -63,10 +64,10 @@ func restorePause(store pauseStore, gate interface{ Pause() }) (micState, error)
 	}
 }
 
-// wirePauseControls serves the API's Pause, Close and Resume with controls,
-// and the light's consent check with them: each keeps the warning that the
-// saved pause switch is not what a restart would restore
-// (captureStateWarningKey) while that is so.
+// wirePauseControls serves the API's Pause, Close, Resume and test resume
+// (ResumeTestSession) with controls, and the light's consent check with them:
+// each keeps the warning that the saved pause switch is not what a restart
+// would restore (captureStateWarningKey) while that is so.
 func wirePauseControls(hooks *server.ControlHooks, controls *persistentControls, capture *captureGate, hardware *hardwareControl, warnings *warningsRegistry) {
 	// pauseNotSaved warns that the durable pause switch could not be saved.
 	pauseNotSaved := func() {
@@ -83,6 +84,7 @@ func wirePauseControls(hooks *server.ControlHooks, controls *persistentControls,
 	hooks.Pause = func() error { return saved(controls.Pause()) }
 	hooks.Close = func() error { return saved(controls.Close()) }
 	hooks.Resume = func() error { return noteResume(warnings, controls.Resume()) }
+	hooks.ResumeTestSession = func() error { return noteResume(warnings, controls.ResumeTestSession()) }
 	wireLightConsent(capture, hardware, warnings, func(error) {
 		if err := controls.RefuseResume(); err != nil {
 			pauseNotSaved()
@@ -151,6 +153,17 @@ type persistentControls struct {
 	// restoreListening is set while a saved listening state waits, closed,
 	// for the listener to be ready; any control clears it. Guarded by mu.
 	restoreListening bool
+	// spans makes a resume's capture a test span or ends one
+	// (useTestSessions); nil in a build with no session manager.
+	spans testSpans
+}
+
+// testSpans is session.Manager's side of test sessions: ArmTestSessions
+// makes the capture the next opening of the gate opens a test span, whose
+// sessions' words never leave the unit, and EndTestSessions ends one.
+type testSpans interface {
+	ArmTestSessions() error
+	EndTestSessions()
 }
 
 // listenerParts are the three-state machine's parts of the controls.
@@ -204,6 +217,13 @@ func newPersistentControls(store pauseStore, pause func(), gate resumeGate, onSt
 // whether the listener can run, and stopListener closes its stream.
 func (c *persistentControls) useListener(levels micLevels, wake func(), ready func() bool, stopListener func()) {
 	c.parts.Store(&listenerParts{levels: levels, wake: wake, ready: ready, stop: stopListener})
+}
+
+// useTestSessions gives the controls the session manager's test spans: a
+// test resume (ResumeTestSession) arms one, and every other resume ends one
+// first, so a span never reaches a capture a person opened.
+func (c *persistentControls) useTestSessions(spans testSpans) {
+	c.spans = spans
 }
 
 // state reports the microphone's state.
@@ -280,7 +300,22 @@ func (c *persistentControls) savePause(what string) error {
 // nil (review 5961636823 of #79). The resume saves the switch on just before
 // it confirms the light red, and, if the light refuses it, saves the state it
 // came from again: the unit goes back to it.
-func (c *persistentControls) Resume() error { return c.resume(c.gate.prepareResume) }
+func (c *persistentControls) Resume() error { return c.resume(c.gate.prepareResume, false) }
+
+// ResumeTestSession is Resume for an acceptance step on the unit (POST
+// /api/resume?test_session=true): the capture it opens is a test span
+// (session.Manager.ArmTestSessions). It refuses, having changed nothing,
+// with session.ErrCaptureNotPaused while the unit records, so a capture a
+// person opened never becomes one.
+func (c *persistentControls) ResumeTestSession() error {
+	if c.spans == nil {
+		return errNoTestSessions
+	}
+	return c.resume(c.gate.prepareResume, true)
+}
+
+// errNoTestSessions refuses a test resume in a build with no session manager.
+var errNoTestSessions = errors.New("this build has no session manager to keep test sessions on the unit")
 
 // resumeFromListening is the paused listener's resume, for the phrase heard
 // in stretch: Resume, except that it returns errStaleListening, having
@@ -290,10 +325,14 @@ func (c *persistentControls) Resume() error { return c.resume(c.gate.prepareResu
 // turned off or a new stretch of listening after the phrase's audio was read
 // wins over it (review 5998292452 of #123).
 func (c *persistentControls) resumeFromListening(stretch uint64) error {
-	return c.resume(func() (resumeTicket, error) { return c.gate.prepareResumeIn(stretch) })
+	return c.resume(func() (resumeTicket, error) { return c.gate.prepareResumeIn(stretch) }, false)
 }
 
-func (c *persistentControls) resume(prepare func() (resumeTicket, error)) error {
+// resume is a resume of the gate; with test, a test resume
+// (ResumeTestSession). Under mu, just before the gate's resume, a test resume
+// refuses unless the unit is paused and arms the test span, and any other
+// resume ends a test span.
+func (c *persistentControls) resume(prepare func() (resumeTicket, error), test bool) error {
 	c.resumes.Add(1)
 	defer c.resumes.Add(-1)
 	if p := c.parts.Load(); p != nil {
@@ -305,6 +344,9 @@ func (c *persistentControls) resume(prepare func() (resumeTicket, error)) error 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if test && c.state() == micRecording {
+		return session.ErrCaptureNotPaused
+	}
 	c.restoreListening = false
 	if err != nil {
 		// Nothing changed. The clients hear the gate's switch as it is: a
@@ -318,6 +360,13 @@ func (c *persistentControls) resume(prepare func() (resumeTicket, error)) error 
 			return nil
 		}
 		return err
+	}
+	if c.spans != nil {
+		if !test {
+			c.spans.EndTestSessions()
+		} else if err := c.spans.ArmTestSessions(); err != nil {
+			return err
+		}
 	}
 	var persistErr error
 	err = c.gate.resumeWith(ticket, func() error {

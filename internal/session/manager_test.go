@@ -35,6 +35,8 @@ type storeMock struct {
 	summaryAttempts map[string]int
 	preset          map[string]string
 	audio           map[string]string
+	// test holds the test sessions (CreateTestSession).
+	test map[string]bool
 
 	summaryModel            map[string]string
 	refinementModel         map[string]string
@@ -64,6 +66,7 @@ func newStoreMock() *storeMock {
 		summaryStatus:          map[string]string{},
 		preset:                 map[string]string{},
 		audio:                  map[string]string{},
+		test:                   map[string]bool{},
 		summaryModel:           map[string]string{},
 		refinementModel:        map[string]string{},
 		refinementStatus:       map[string]string{},
@@ -82,6 +85,24 @@ func (s *storeMock) CreateSession(id string, startedAt time.Time) error {
 	s.status[id] = "active"
 	s.refinementStatus[id] = "pending"
 	return nil
+}
+
+// CreateTestSession is CreateSession for a test session, as the store makes
+// one.
+func (s *storeMock) CreateTestSession(id string, startedAt time.Time) error {
+	if err := s.CreateSession(id, startedAt); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.test[id] = true
+	return nil
+}
+
+func (s *storeMock) TestSession(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.test[id], nil
 }
 
 // RecordSessionClose keeps nothing: these tests read no recovery.
@@ -264,7 +285,7 @@ func (s *storeMock) PublishRefinementAtGeneration(sessionID, transcript, model s
 func (s *storeMock) ClaimRefinement(sessionID, audioPath string) (int, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if audioPath == "" || s.audio[sessionID] != audioPath {
+	if audioPath == "" || s.audio[sessionID] != audioPath || s.test[sessionID] {
 		return 0, false, nil
 	}
 	s.refinementStatus[sessionID] = "running"

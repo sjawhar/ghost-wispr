@@ -1280,6 +1280,15 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 	})
 
 	mux.HandleFunc("POST /api/resume", func(w http.ResponseWriter, r *http.Request) {
+		test, err := testSessionAsked(r)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if test {
+			resumeTestSession(w, r, controls)
+			return
+		}
 		if controls.Resume != nil {
 			if err := controls.Resume(); err != nil {
 				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("resume capture: %v", err))
@@ -2292,4 +2301,49 @@ func registerRestoreRoutes(mux routeMux, controls *ControlHooks) {
 
 		writeJSON(w, http.StatusOK, result)
 	})
+}
+
+// testSessionAsked reports whether POST /api/resume asks for a test span
+// (test_session=true), and refuses any other value of test_session.
+func testSessionAsked(r *http.Request) (bool, error) {
+	values, named := r.URL.Query()["test_session"]
+	switch {
+	case !named:
+		return false, nil
+	case len(values) == 1 && values[0] == "true":
+		return true, nil
+	default:
+		return false, errors.New("test_session takes one value, true")
+	}
+}
+
+// resumeTestSession is POST /api/resume?test_session=true: a resume whose
+// capture span is a test span (ControlHooks.ResumeTestSession), whose
+// sessions' words never leave the unit. Only a process on the unit may ask
+// for one: a request on the loopback with no X-Forwarded-For, the Pi's own
+// source (sourceOf), which the connection's address decides and a header can
+// only take away. Any other caller is refused 403, whatever the
+// authorization table admits, so no one off the unit can make a meeting's
+// sessions skip their summary and upload.
+func resumeTestSession(w http.ResponseWriter, r *http.Request, controls *ControlHooks) {
+	if !sourceOf(r).pi {
+		writeJSONError(w, http.StatusForbidden, "a test session starts only from a process on the unit")
+		return
+	}
+	if controls.ResumeTestSession == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "test sessions are not available")
+		return
+	}
+	if err := controls.ResumeTestSession(); err != nil {
+		if errors.Is(err, session.ErrCaptureNotPaused) {
+			writeJSONError(w, http.StatusConflict, "capture is not paused: a test span starts only from a paused unit")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("resume capture as a test span: %v", err))
+		return
+	}
+	if controls.OnStatusChanged != nil {
+		controls.OnStatusChanged(false)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
