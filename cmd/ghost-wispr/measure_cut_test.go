@@ -231,7 +231,10 @@ func TestCutPhrasesRefusesADirectoryThatHoldsClips(t *testing.T) {
 
 // TestCutPhrasesRefusesBadFlags fails if measure cut-phrases runs without
 // -audio, -out or a positive -expect, or with a -margin of half of -min-gap
-// or more, which would put a neighbouring phrase's audio in a clip.
+// or more, which would put a neighbouring phrase's audio in a clip. The two
+// largest margins fail if the check doubles -margin: 2*1281024h and
+// 2*2562047h overflow a time.Duration, so the check would pass them and the
+// cutter would write clips of the whole recording.
 func TestCutPhrasesRefusesBadFlags(t *testing.T) {
 	samples, _ := phraseTake(local.SampleRate)
 	dir := t.TempDir()
@@ -245,11 +248,38 @@ func TestCutPhrasesRefusesBadFlags(t *testing.T) {
 		{"-audio", in, "-out", out, "-expect", "0"},
 		{"-audio", in, "-out", out, "-expect", "5", "-margin", "500ms"},
 		{"-audio", in, "-out", out, "-expect", "5", "-min-gap", "10ms"},
+		{"-audio", in, "-out", out, "-expect", "5", "-margin", "1281024h"},
+		{"-audio", in, "-out", out, "-expect", "5", "-margin", "2562047h"},
 	} {
 		if code, _, _ := runCutPhrases(args...); code != 2 {
 			t.Errorf("measure cut-phrases %v = %d, want 2", args, code)
 		}
 		expectNothingWritten(t, out, strings.Join(args, " "))
+	}
+}
+
+// TestCutPhrasesTakesTheLargestMinGap fails if a -min-gap near the largest
+// time.Duration overflows when the cutter turns it into frames: no quiet in
+// the take is that long, so the whole take is one phrase and -expect 1 writes
+// one clip. Rounding up with minGap+cutFrame-1 overflows to a negative gap,
+// which splits the take into its five phrases and refuses -expect 1.
+func TestCutPhrasesTakesTheLargestMinGap(t *testing.T) {
+	samples, _ := phraseTake(local.SampleRate)
+	dir := t.TempDir()
+	in := filepath.Join(dir, "take.wav")
+	writePCMWAV(t, in, local.SampleRate, 1, samples)
+	out := filepath.Join(dir, "out")
+
+	code, stdout, stderr := runCutPhrases("-audio", in, "-out", out, "-expect", "1", "-min-gap", "9223372036854775807ns")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	entries, err := os.ReadDir(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "01.wav" {
+		t.Fatalf("clips = %v, want one, 01.wav", entries)
 	}
 }
 

@@ -79,7 +79,7 @@ func runMeasureCutPhrases(args []string, stdout, stderr io.Writer) int {
 	case minGap < cutFrame:
 		_, _ = fmt.Fprintf(stderr, "measure cut-phrases: -min-gap %s: at least %s\n", minGap, cutFrame)
 		return 2
-	case margin < 0 || 2*margin >= minGap:
+	case margin < 0 || margin >= minGap-margin: // 2*margin >= minGap, without overflowing
 		_, _ = fmt.Fprintf(stderr, "measure cut-phrases: -margin %s: at least 0 and less than half of -min-gap %s, so that no clip holds its neighbour's audio\n", margin, minGap)
 		return 2
 	}
@@ -107,7 +107,7 @@ func runMeasureCutPhrases(args []string, stdout, stderr io.Writer) int {
 	if len(regions) != expect {
 		return refuse("found %d phrases in %s, want -expect %d", len(regions), in, expect)
 	}
-	if err := writeClips(out, pcm, regions, int(margin*local.SampleRate/time.Second), width); err != nil {
+	if err := writeClips(out, pcm, regions, cutSamples(margin), width); err != nil {
 		_, _ = fmt.Fprintf(stderr, "measure cut-phrases: %v; nothing is left in %s\n", err, out)
 		return 1
 	}
@@ -118,6 +118,13 @@ func runMeasureCutPhrases(args []string, stdout, stderr io.Writer) int {
 // cutSeconds is n samples of the listener's audio in seconds.
 func cutSeconds(n int) float64 {
 	return float64(n) / local.SampleRate
+}
+
+// cutSamples is d in samples of the listener's audio, rounded down. It divides
+// by one sample's length (62.5 µs) rather than multiplying d by the rate first,
+// which overflows for a long d.
+func cutSamples(d time.Duration) int {
+	return int(d / (time.Second / local.SampleRate))
 }
 
 // emptyOrAbsent refuses dir unless it is not there yet or is an empty
@@ -145,7 +152,7 @@ func phraseRegions(pcm []int16, minGap time.Duration) ([]phraseRegion, error) {
 	if len(pcm) == 0 {
 		return nil, errors.New("it holds no audio")
 	}
-	frame := int(cutFrame * local.SampleRate / time.Second)
+	frame := cutSamples(cutFrame)
 	levels := make([]float64, 0, (len(pcm)+frame-1)/frame)
 	for start := 0; start < len(pcm); start += frame {
 		levels = append(levels, frameLevel(pcm[start:min(start+frame, len(pcm))]))
@@ -157,7 +164,10 @@ func phraseRegions(pcm []int16, minGap time.Duration) ([]phraseRegion, error) {
 		return nil, fmt.Errorf("no speech stands out: its loud level is %.1f dB above its quiet level, less than %.0f dB", loud-quiet, cutMinContrastDB)
 	}
 	threshold := quiet + (loud-quiet)/3
-	gapFrames := int((minGap + cutFrame - 1) / cutFrame)
+	gapFrames := int(minGap / cutFrame) // rounded up below; minGap+cutFrame-1 would overflow
+	if minGap%cutFrame != 0 {
+		gapFrames++
+	}
 
 	var regions []phraseRegion
 	first, last := -1, -1 // the open phrase's first loud frame, and the frame after its last
