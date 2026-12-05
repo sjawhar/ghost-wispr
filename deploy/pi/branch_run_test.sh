@@ -347,32 +347,51 @@ run_script() {
 # systemd_reads FILE: each line of FILE as systemd reads a line KEY="VALUE" of an EnvironmentFile=
 # (systemd.exec(5); systemd's env-file.c): inside the double quotes a backslash before \ " ` or $
 # stands for that character, and before any other character stays. It prints KEY=VALUE a line, and
-# fails on a line of another form, or with a quote that ends its value early.
+# fails on a line of another form, or with a quote that ends its value early. It reads as systemd's
+# env-file parser does (src/basic/env-file.c, DOUBLE_QUOTE_VALUE_ESCAPE): an escaped quote does not
+# end the value, and an unclosed value reads on into the next line, so a missing escape shows.
 systemd_reads() {
-  local line key quoted value i c
-  while IFS= read -r line; do
-    [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=\"(.*)\"$ ]] || { echo "not KEY=\"VALUE\": $line" >&2; return 1; }
-    key=${BASH_REMATCH[1]} quoted=${BASH_REMATCH[2]} value=''
-    for ((i = 0; i < ${#quoted}; i++)); do
-      c=${quoted:i:1}
+  local LC_ALL=C text i=0 n c key value
+  text=$(
+    cat -- "$1"
+    printf x
+  )
+  text=${text%x}
+  n=${#text}
+  while ((i < n)); do
+    key=''
+    while ((i < n)) && [[ ${text:i:1} != '=' && ${text:i:1} != $'\n' ]]; do
+      key+=${text:i:1}
+      i=$((i + 1))
+    done
+    [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ && ${text:i:2} == '="' ]] \
+      || { echo "not KEY=\"VALUE\" at byte $i: ${text:i:40}" >&2; return 1; }
+    i=$((i + 2)) value=''
+    while :; do
+      ((i < n)) || { echo "$key: its value has no closing quote" >&2; return 1; }
+      c=${text:i:1}
+      i=$((i + 1))
       # shellcheck disable=SC1003 # '\' is a lone backslash, compared as it is.
-      if [[ $c == '\' ]] && ((i + 1 < ${#quoted})); then
+      if [[ $c == '"' ]]; then
+        break
+      elif [[ $c == '\' ]]; then
+        ((i < n)) || { echo "$key: a backslash ends the file" >&2; return 1; }
+        c=${text:i:1}
         i=$((i + 1))
-        c=${quoted:i:1}
         # shellcheck disable=SC1003 # '\' is a lone backslash, one of the escaped characters.
         case $c in
           '\' | '"' | '`' | '$') value+=$c ;;
+          $'\n') ;;
           *) value+="\\$c" ;;
         esac
-      elif [[ $c == '"' ]]; then
-        echo "a quote ends the value early: $line" >&2
-        return 1
       else
         value+=$c
       fi
     done
+    [[ ${text:i:1} == $'\n' ]] || { echo "$key: text after its closing quote: ${text:i:40}" >&2; return 1; }
+    i=$((i + 1))
     printf '%s=%s\n' "$key" "$value"
-  done <"$1"
+  done
 }
 
 # unit_ends UNIT WHY: the unit's program has ended, for WHY, so systemd runs each of the unit's
@@ -720,8 +739,9 @@ grep -Fq 'the unit ghost-wispr-branch did not start; ghost-wispr.service was sta
 # The values never reach the release's unit, its .env, a command line, the unit's options or the
 # script's output; the script names the keys.
 start_case "each --env setting reaches the pull request's build alone, in a file its unit reads after the .env"
-# shellcheck disable=SC2016 # $HOME and `id` must stay unexpanded: the escaping is what is tested.
-readonly odd_value='a "quoted" $HOME `id` \n back\slash, and  two spaces  '
+# shellcheck disable=SC2016,SC1003 # $HOME and `id` must stay unexpanded, and the value ends in a
+# backslash: the escaping is what is tested.
+readonly odd_value='a "quoted" $HOME `id` \n back\slash, a \"q\", two \\ in a row, and  two spaces  \'
 run_script "$run_id" --env GHOST_WISPR_MIC_DEVICE=Loopback --env "GHOST_WISPR_NOTE=$odd_value" --env GHOST_WISPR_EMPTY= \
   || fail "exit $?: $(<"$work/out")"
 [[ $(events) == 'branch binary help|stop ghost-wispr.service|run ghost-wispr-branch.service' ]] \
@@ -740,6 +760,31 @@ read_back=$(systemd_reads "$settings_file") || fail "systemd cannot read $settin
 ! grep -Fq 'two spaces' "$work/out" || fail "the script printed a value: $(<"$work/out")"
 grep -Fq "branch-run: the build's own settings (--env), over the release's .env: GHOST_WISPR_MIC_DEVICE GHOST_WISPR_NOTE GHOST_WISPR_EMPTY" "$work/out" \
   || fail "the output does not name the build's own settings: $(<"$work/out")"
+
+start_case 'a key with a letter outside ASCII is refused in any locale'
+# A key with a letter outside ASCII, under a locale whose [A-Za-z] takes it in (Sol's review of #245 at
+# 5acc6625): systemd drops such an assignment, logging it whole. The locale's control: under it, the
+# pattern the key is checked with takes the letter in, so the case can fail.
+key_locale=''
+for candidate in en_US.UTF-8 en_US.utf8; do
+  # shellcheck disable=SC2034 # LC_ALL is read by the [[ =~ ]] below.
+  if (LC_ALL=$candidate && [[ $'CAF\xc3\x89' =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]) 2>/dev/null; then
+    key_locale=$candidate
+    break
+  fi
+done
+[[ -n $key_locale ]] || fail "no locale here takes a non-ASCII letter into [A-Za-z], so the key check's locale cannot be tested: install en_US.UTF-8"
+for key in $'CAF\xc3\x89' $'GHOST_WISPR_MIC_DEV\xc4\xb0CE'; do
+  rc=0
+  LC_ALL=$key_locale run_script "$run_id" --env "$key=fixture" || rc=$?
+  ((rc == 2)) || fail "[a key with a letter outside ASCII, under $key_locale]: exit $rc, want 2: $(<"$work/out")"
+  [[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "a key with a letter outside ASCII reached the Pi or GitHub"
+done
+# Its controls under the same locale: an ASCII key goes on, punctuation is refused.
+rc=0
+LC_ALL=$key_locale run_script "$run_id" --env 'BAD-KEY=fixture' || rc=$?
+((rc == 2)) || fail "[BAD-KEY under $key_locale]: exit $rc, want 2: $(<"$work/out")"
+LC_ALL=$key_locale run_script "$run_id" --env GHOST_WISPR_NOTE=fixture || fail "[an ASCII key under $key_locale]: exit $?: $(<"$work/out")"
 
 # A run with no --env writes the file too, empty, so an earlier run's settings never reach its build.
 start_case "a run with no --env gives its build none of an earlier run's settings"

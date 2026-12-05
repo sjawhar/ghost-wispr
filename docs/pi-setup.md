@@ -869,8 +869,9 @@ binary, `$XDG_RUNTIME_DIR/ghost-wispr-branch/env` (mode 0600), and the unit read
 `.env`. Neither `.env` nor `ghost-wispr.service` gets them. Each run writes the file again, empty
 without `--env`, so no earlier run's setting reaches the build; a reboot clears it with the binary.
 Before it reads the run, the script refuses, with exit status 2, a key that is not a plain name
-(letters, digits and `_`, not first a digit), a value with a line break, and a value that is not
-UTF-8 text, which systemd's environment file cannot hold. It prints the keys, never a value.
+(ASCII letters, digits and `_`, not first a digit, whatever the locale), a value with a line break,
+and a value that is not UTF-8 text systemd's environment file holds (an invalid byte sequence or a
+Unicode noncharacter). It prints the keys, never a value.
 
 With `gh`, the script reads the run. It downloads the run's artifact and checks
 `ghost-wispr-linux-arm64` against the artifact's `ghost-wispr-linux-arm64.sha256`. Over SSH as

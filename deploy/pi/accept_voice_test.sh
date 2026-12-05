@@ -2695,8 +2695,28 @@ EOF
 done
 # python3 as the Pi runs it, but with clock-replace-*, the driver's clock is the fake's
 # (clock_replace): accept-voice.sh starts it as python3 -c CODE clock. Every other python3 is the
-# real one.
-real_python3=$(type -P python3)
+# real one: the interpreter itself, which python_executable finds through the python3 on PATH, so
+# that a shim there (a version manager's script that runs the next python3 on PATH, such as mise's)
+# never runs this fake again (Sol's review of #245 at 5acc6625).
+python_executable() {
+  PATH=$1 python3 -c 'import os, sys; print(os.path.realpath(sys.executable))'
+}
+real_python3=$(python_executable "$PATH")
+# Its control: a forwarding shim first on PATH, which runs the next python3 on PATH, as mise's does
+# with no version selected. python_executable must find the interpreter, never the shim.
+mkdir -p "$root/shim-check"
+cat >"$root/shim-check/python3" <<'EOF'
+#!/usr/bin/env bash
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+PATH=${PATH//"$here:"/}
+exec python3 "$@"
+EOF
+chmod +x "$root/shim-check/python3"
+shim_found=$(python_executable "$root/shim-check:$PATH")
+[[ -x $shim_found && $shim_found != "$root/shim-check/python3" && $(head -c 2 -- "$shim_found") != '#!' ]] \
+  || check_failed "python_executable found [$shim_found] behind a forwarding shim, not the interpreter"
+[[ -x $real_python3 && $(head -c 2 -- "$real_python3") != '#!' ]] \
+  || check_failed "the real python3 is [$real_python3], not an interpreter"
 cat >"$root/bin/python3" <<EOF
 #!/usr/bin/env bash
 if [[ \${GW_FAKE_SCENARIO:-} == *clock-replace* && \${1:-} == -c && \${3:-} == clock ]]; then
@@ -3809,6 +3829,12 @@ branch_env[reach-unit]=$override_settings
 launch first-audio-env pass '' "$override_env" -- --step tts-first-audio --sentences 3
 # shellcheck disable=SC2086
 launch first-audio-unit pass '' "$override_env" -- --step tts-first-audio --sentences 3 $unit_flag
+# The model with Unicode white space at its ends, which the recorder trims (Go's strings.TrimSpace:
+# U+00A0 and U+0085 among it) whatever the driver's locale (Sol's review of #245 at 5acc6625); the
+# plain model above is its control.
+branch_env[first-audio-unit-unicode-space]=$'GHOST_WISPR_TTS_MODEL=\xc2\xa0deepgram/aura-2-thalia-en\xc2\x85\nGHOST_WISPR_CONCIERGE_DISPATCH_URL=https://build.dispatch.example'
+# shellcheck disable=SC2086
+launch first-audio-unit-unicode-space pass '' "$override_env" -- --step tts-first-audio --sentences 3 $unit_flag
 # The unit's own config file (Sol's review of #245 at a7196d9e): GHOST_WISPR_CONFIG names alt.yaml,
 # relative to the unit's directory, whose tts.model is not ghost-wispr.yaml's, and the unit's
 # environment names no model: the step reads alt.yaml's.
@@ -4834,6 +4860,9 @@ expect_no_line first-audio-unit 'vertex-us/'
 expect_builds first-audio-unit branch unit-settings
 expect_untouched first-audio-unit
 expect_only_unit first-audio-unit
+expect_rc first-audio-unit-unicode-space 0
+expect_line first-audio-unit-unicode-space "PASS: tts-first-audio deepgram/aura-2-thalia-en (the unit's tts.model): median 251 ms to the first frame, at most 700 ms"
+expect_builds first-audio-unit-unicode-space branch unit-settings
 # reach's Dispatch URL and token: the .env's without --unit (the control), the build's with it.
 # curl.log holds each request the driver made.
 for name in reach-env reach-unit; do

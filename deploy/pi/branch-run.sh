@@ -58,6 +58,13 @@ systemd_text() {
     && $1 != *[$'\xf0'-$'\xf4'][$'\x8f\x9f\xaf\xbf']$'\xbf'[$'\xbe\xbf']* ]]
 }
 
+# key_is_name KEY: KEY is a name systemd's environment file takes (env_name_is_valid): ASCII letters,
+# digits and _, not first a digit, compared in the C locale.
+key_is_name() {
+  local LC_ALL=C
+  [[ $1 =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]
+}
+
 # The arguments: RUN_ID once and each --env KEY=VALUE, in any order. The run's own settings go to
 # the Pi as the lines of a systemd environment file (systemd.exec(5), EnvironmentFile=): each value
 # in double quotes, where a backslash before \ " ` or $ stands for that character, so that systemd
@@ -69,8 +76,10 @@ while (($# > 0)); do
       (($# >= 2)) || usage_error '--env takes KEY=VALUE'
       [[ $2 == *=* ]] || usage_error 'an --env setting is not KEY=VALUE'
       key=${2%%=*} value=${2#*=}
-      [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] \
-        || usage_error "--env $(printf '%q' "$key"): not a plain name (letters, digits and _, not first a digit)"
+      # In the C locale, as systemd checks a name (env_name_is_valid: ASCII letters, digits and _):
+      # another locale's [A-Za-z] can take in a letter outside ASCII, which systemd drops.
+      key_is_name "$key" \
+        || usage_error "--env $(printf '%q' "$key"): not a plain name (ASCII letters, digits and _, not first a digit)"
       [[ $value != *$'\n'* && $value != *$'\r'* ]] \
         || usage_error "--env $key: its value holds a line break (a line feed or a carriage return), which a line of an environment file cannot hold"
       systemd_text "$value" \

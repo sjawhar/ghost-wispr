@@ -1123,11 +1123,31 @@ setting() {
   yaml_value "$2" "$3"
 }
 
-# trimmed VALUE: VALUE without the white space at its ends, as Go's strings.TrimSpace leaves it.
+# go_space: the characters Go's unicode.IsSpace takes, which strings.TrimSpace removes from a
+# setting's ends, as the bytes that encode them: \t \n \v \f \r and space, U+0085, U+00A0, U+1680,
+# U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000.
+readonly go_space=(' ' $'\t' $'\n' $'\v' $'\f' $'\r' $'\xc2\x85' $'\xc2\xa0' $'\xe1\x9a\x80'
+  $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83' $'\xe2\x80\x84' $'\xe2\x80\x85'
+  $'\xe2\x80\x86' $'\xe2\x80\x87' $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a' $'\xe2\x80\xa8'
+  $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80')
+
+# trimmed VALUE: VALUE without the white space at its ends, as Go's strings.TrimSpace leaves it,
+# whatever the driver's locale: each go_space character, compared byte by byte (the C locale).
 trimmed() {
-  local value=$1
-  value=${value#"${value%%[![:space:]]*}"}
-  value=${value%"${value##*[![:space:]]}"}
+  local LC_ALL=C value=$1 space again=true
+  while [[ $again == true ]]; do
+    again=false
+    for space in "${go_space[@]}"; do
+      if [[ $value == "$space"* ]]; then
+        value=${value#"$space"}
+        again=true
+      fi
+      if [[ $value == *"$space" ]]; then
+        value=${value%"$space"}
+        again=true
+      fi
+    done
+  done
   printf '%s\n' "$value"
 }
 
