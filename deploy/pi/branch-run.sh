@@ -92,6 +92,7 @@ while (($# > 0)); do
       ;;
     --env=*) usage_error 'give --env and its KEY=VALUE as two arguments' ;;
     -*) usage_error "unknown option $1" ;;
+    *=*) usage_error "${1%%=*}=...: a setting goes after --env, as --env KEY=VALUE; its value is not printed" ;;
     *)
       [[ -z $run_id ]] || usage_error "takes one RUN_ID, the ID of a Release workflow run of a pull request; it got $run_id and $1"
       # The ID reaches gh's API path as a word: digits alone.

@@ -277,9 +277,10 @@ Options:
                       else that of the config NAME loads (GHOST_WISPR_CONFIG), never .env's. UNKNOWN
                       when NAME has no main process, its ExecStart is not one command run as that
                       process, its binary cannot run, or NAME restarted or ended before the first
-                      change, while the driver waited for /ws. If NAME restarted or ended during the
-                      run, the exit fails and leaves what answers alone, but for a pause if it
-                      captures.
+                      change, while the driver waited for /ws. reach uses no proxy with --unit, and
+                      is UNKNOWN when NAME's environment names an HTTP proxy. If NAME restarted or
+                      ended during the run, the exit fails and leaves what answers alone, but for a
+                      pause if it captures.
   --rounds N --sessions N --script FILE
                       accepted for the other slices' steps
 
@@ -2873,33 +2874,26 @@ reach_control() {
   reach_check /v1/registry "for session $id, which the hub does not hold" reach_live "$2" "$id"
 }
 
-# unit_env_any NAME...: with --unit, the first of the unit's environment variables NAME... that holds
-# a value (env_value), as Go's httpproxy reads its settings; nothing when none does.
-unit_env_any() {
-  local name value
-  for name; do
+# reach_proxy: with --unit, reach's requests and its NATS probe connect directly, as a build whose
+# environment names no proxy does: every *_proxy variable of the driver's own shell, whatever its
+# case, is cleared, so curl takes none (HTTP, HTTPS, telnet or ALL_PROXY). A unit whose environment
+# names an HTTP proxy (HTTP_PROXY or HTTPS_PROXY, in either case, as Go's http.ProxyFromEnvironment
+# reads them) makes reach UNKNOWN before any read, naming the variables and never their values: the
+# driver's curl does not follow Go's proxy rules (NO_PROXY's forms, a proxy's default port). NO_PROXY
+# alone names no proxy. Without --unit, the driver's own, as before.
+reach_proxy() {
+  local name value named=()
+  [[ $attached == true ]] || return 0
+  for name in HTTP_PROXY http_proxy HTTPS_PROXY https_proxy; do
     if value=$(env_value "$name" 2>/dev/null) && [[ -n $value ]]; then
-      printf '%s\n' "$value"
-      return 0
+      named+=("$name")
     fi
   done
-}
-
-# reach_proxy: with --unit, reach's requests take the unit's proxy, as the recorder's Go clients read
-# it (net/http's ProxyFromEnvironment: HTTP_PROXY or http_proxy, HTTPS_PROXY or https_proxy, NO_PROXY
-# or no_proxy; ALL_PROXY never), in the names curl reads, never the driver's own shell's; loopback,
-# which Go never sends through a proxy, is in no_proxy. The values stay in the environment, off every
-# command line. Without --unit, the driver's own, as before.
-reach_proxy() {
-  local http https no
-  [[ $attached == true ]] || return 0
-  http=$(unit_env_any HTTP_PROXY http_proxy)
-  https=$(unit_env_any HTTPS_PROXY https_proxy)
-  no=$(unit_env_any NO_PROXY no_proxy)
-  unset HTTP_PROXY http_proxy HTTPS_PROXY https_proxy NO_PROXY no_proxy ALL_PROXY all_proxy
-  [[ -z $http ]] || export http_proxy=$http
-  [[ -z $https ]] || export https_proxy=$https
-  export no_proxy=${no:+$no,}localhost,127.0.0.1,::1
+  ((${#named[@]} == 0)) \
+    || unknown "reach: $unit sends HTTP through a proxy (${named[*]}), whose rules the driver's curl does not follow; start the build without it, or run reach against the release after the merge"
+  while IFS= read -r name; do
+    [[ ${name,,} != *_proxy ]] || unset "$name"
+  done < <(compgen -e)
 }
 
 # step_reach: verification c-identity-live. Its control runs first (reach_control); a blind probe

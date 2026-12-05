@@ -2027,15 +2027,15 @@ def stand_in(address):
 
 def curl_proxy(url):
     """The proxy curl takes for URL from its environment: http_proxy (lower case alone) for http,
-    https_proxy or HTTPS_PROXY for https, else all_proxy or ALL_PROXY; none for another scheme or for
-    a host no_proxy or NO_PROXY names (the host, a domain it ends in, or *)."""
+    SCHEME_proxy or its upper case for another scheme (https, telnet), else all_proxy or ALL_PROXY;
+    none for a host no_proxy or NO_PROXY names (the host, a domain it ends in, or *)."""
     scheme, _, rest = url.partition("://")
     host = rest.split("/", 1)[0].rsplit("@", 1)[-1].rsplit(":", 1)[0]
     env = os.environ
     if scheme == "http":
         proxy = env.get("http_proxy") or env.get("all_proxy") or env.get("ALL_PROXY")
-    elif scheme == "https":
-        proxy = env.get("https_proxy") or env.get("HTTPS_PROXY") or env.get("all_proxy") or env.get("ALL_PROXY")
+    elif scheme in ("https", "telnet"):
+        proxy = env.get(scheme + "_proxy") or env.get(scheme.upper() + "_PROXY") or env.get("all_proxy") or env.get("ALL_PROXY")
     else:
         return None
     if not proxy:
@@ -2942,9 +2942,10 @@ driver_env() {
   # caller-token: the driver itself holds the Pi's token, which the unit's environment may not: a
   # binary the driver runs as the unit must not see it (Sol's review of #245 at cc5b4777).
   [[ $2 != *caller-token* ]] || printf '%s\n' 'GHOST_WISPR_DISPATCH_TOKEN=good-token'
-  # caller-proxy: the driver's own shell sends HTTPS through a proxy that refuses, which the unit's
-  # environment does not (Sol's review of #245 at cb9c9ef7).
-  [[ $2 != *caller-proxy* ]] || printf '%s\n' 'HTTPS_PROXY=http://127.0.0.1:1' 'https_proxy=http://127.0.0.1:1'
+  # caller-proxy: the driver's own shell sends HTTP, HTTPS and telnet through a proxy that refuses,
+  # which the unit's environment does not (Sol's reviews of #245 at cb9c9ef7 and 05ea9cb3).
+  [[ $2 != *caller-proxy* ]] || printf '%s\n' 'HTTPS_PROXY=http://127.0.0.1:1' 'https_proxy=http://127.0.0.1:1' \
+    'http_proxy=http://127.0.0.1:1' 'ALL_PROXY=http://127.0.0.1:1' 'telnet_proxy=http://127.0.0.1:1' 'TELNET_PROXY=http://127.0.0.1:1'
 }
 
 # launch NAME SCENARIO STDIN [ENV] -- ARGS...: make the case and run the driver in the background;
@@ -3882,13 +3883,17 @@ launch first-audio-unit-config pass '' -- --step tts-first-audio --sentences 3 $
 launch reach-env pass '' "$override_env" -- --step reach
 # shellcheck disable=SC2086
 launch reach-unit pass '' "$override_env" -- --step reach $unit_flag
-# The unit's proxy, which the recorder's Dispatch client takes (Go's http.ProxyFromEnvironment):
-# HTTPS through a proxy that refuses, so the build cannot reach Dispatch, and reach must fail as the
-# build would; and the other way round, a proxy the driver's shell holds and the unit does not, which
-# reach must not use (Sol's review of #245 at cb9c9ef7). reach-unit, with no proxy on either side, is
-# their control.
-branch_env[reach-unit-proxy]=$override_settings$'\nHTTPS_PROXY=http://127.0.0.1:1\nNO_PROXY=localhost,127.0.0.1'
+# A proxy in the unit's environment, which the recorder's Go clients take (http.ProxyFromEnvironment)
+# by rules curl does not follow (NO_PROXY's forms, a proxy's default port): with --unit, reach is
+# UNKNOWN, naming the variable and never its value, and reads nothing. NO_PROXY alone names no proxy,
+# so reach runs. And the other way round, proxies the driver's own shell holds (HTTP, HTTPS, telnet
+# and ALL_PROXY), which the unit does not: reach must use none (Sol's reviews of #245 at cb9c9ef7 and
+# 05ea9cb3). reach-unit, with no proxy on either side, is their control.
+branch_env[reach-unit-proxy]=$override_settings$'\nHTTPS_PROXY=http://proxy-sentinel.example:3128\nNO_PROXY=*'
+branch_env[reach-unit-no-proxy-only]=$override_settings$'\nNO_PROXY=*'
 branch_env[reach-unit-caller-proxy]=$override_settings
+# shellcheck disable=SC2086
+launch reach-unit-no-proxy-only pass '' "$override_env" -- --step reach $unit_flag
 # shellcheck disable=SC2086
 launch reach-unit-proxy pass '' "$override_env" -- --step reach $unit_flag
 # shellcheck disable=SC2086
@@ -4930,12 +4935,15 @@ for pair in 'reach-env build.dispatch.example' 'reach-env //dispatch.example/' '
   fi
 done
 expect_only_unit reach-unit
-# The unit's proxy is the one reach's requests take; the driver's shell's is not.
-expect_rc reach-unit-proxy 1
-expect_line reach-unit-proxy "FAIL: reach: Dispatch whoami with the Pi's token: 000, no connection"
-grep -Fqx -- '-- through the proxy http://127.0.0.1:1' "$root/reach-unit-proxy/state/curl.log" \
-  || check_failed "reach-unit-proxy: no request went through the unit's proxy: $(tr '\n' '|' <"$root/reach-unit-proxy/state/curl.log")"
-expect_no_line reach-unit-proxy 'good-token'
+# A proxy in the unit's environment: UNKNOWN, before any read, naming the variable alone.
+expect_rc reach-unit-proxy 2
+expect_line reach-unit-proxy "UNKNOWN: reach: ghost-wispr-branch.service sends HTTP through a proxy (HTTPS_PROXY), whose rules the driver's curl does not follow"
+expect_no_line reach-unit-proxy 'proxy-sentinel'
+! grep -Fq -e dispatch -e envoy "$root/reach-unit-proxy/state/curl.log" 2>/dev/null \
+  || check_failed "reach-unit-proxy: the step read on before its UNKNOWN: $(tr '\n' '|' <"$root/reach-unit-proxy/state/curl.log")"
+expect_rc reach-unit-no-proxy-only 0
+expect_line reach-unit-no-proxy-only "PASS: reach: Dispatch whoami with the Pi's token: 200, scopes []"
+# The driver's own proxies: none taken, for HTTP, HTTPS or the NATS probe's telnet.
 expect_rc reach-unit-caller-proxy 0
 expect_line reach-unit-caller-proxy "PASS: reach: Dispatch whoami with the Pi's token: 200, scopes []"
 ! grep -Fq -- '-- through the proxy' "$root/reach-unit-caller-proxy/state/curl.log" \

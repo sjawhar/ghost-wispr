@@ -796,6 +796,20 @@ grep -Fqx -- "--property=EnvironmentFile=$settings_file" "$TEST_UNITS/ghost-wisp
   || fail "the unit does not read $settings_file: $(paste -sd ' ' "$TEST_UNITS/ghost-wispr-branch.options")"
 ! grep -Fq 'own settings' "$work/out" || fail "the output names settings the run was not given: $(<"$work/out")"
 
+# A setting given without --env, as a second argument (Sol's review of #245 at 05ea9cb3): refused, and
+# its value, which may be a secret, never printed.
+start_case 'a setting given without --env is refused, and its value not printed'
+rc=0
+run_script "$run_id" 'GHOST_WISPR_NOTE=review-sentinel' || rc=$?
+((rc == 2)) || fail "[a setting without --env]: exit $rc, want 2: $(<"$work/out")"
+[[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "a setting without --env reached the Pi or GitHub"
+! grep -Fq 'review-sentinel' "$work/out" || fail "the refusal printed the value: $(<"$work/out")"
+grep -Fq 'GHOST_WISPR_NOTE' "$work/out" || fail "the refusal does not name the key: $(<"$work/out")"
+rc=0
+run_script 'GHOST_WISPR_NOTE=review-sentinel' "$run_id" || rc=$?
+((rc == 2)) || fail "[a setting without --env, first]: exit $rc, want 2: $(<"$work/out")"
+! grep -Fq 'review-sentinel' "$work/out" || fail "the refusal printed the value: $(<"$work/out")"
+
 # An --env whose key is no plain name, or whose value holds a line break, is a usage error before
 # GitHub and the Pi, and the refusal prints no value.
 start_case 'an --env that is not a plain name and a one-line value is refused before GitHub and the Pi'
