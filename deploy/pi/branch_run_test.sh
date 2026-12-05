@@ -8,7 +8,10 @@
 # starts and stops no unit on the Pi. Each copy to the Pi is a file of its own, and on the Pi the
 # run holds the lock of the temporary units (pi-lib.sh) from its last check of ghost-wispr-branch
 # and ghost-wispr-callfault through its unit's start: another run, of either script, can neither
-# replace the binary this run checked nor start its own unit beside this one.
+# replace the binary this run checked nor start its own unit beside this one. Each --env setting
+# reaches the build's unit alone, in a file of its own that the unit reads after the release's .env,
+# written as systemd reads it back byte for byte; an --env whose key is no plain name, or whose value
+# holds a line break, is refused before GitHub and the Pi.
 #
 # The fakes: ssh runs the remote command here; gh serves fixture workflow runs and their artifact;
 # curl serves the Pi's /api/status; systemctl and systemd-run keep each user unit's state in a
@@ -311,6 +314,8 @@ readonly idle_status='{"active_session_id":"","call":{"state":"none","link":"dow
 
 readonly runtime_bin=$XDG_RUNTIME_DIR/ghost-wispr-branch/ghost-wispr
 readonly stop_post='--property=ExecStopPost=/usr/bin/systemctl --user start --no-block ghost-wispr.service'
+# The file of the run's own settings (--env), beside the binary.
+readonly settings_file=$XDG_RUNTIME_DIR/ghost-wispr-branch/env
 
 # start_case NAME: a Pi whose release runs, with no other run and no copy of a build; gh serves the
 # successful run and its artifact, and the recorder is idle.
@@ -337,6 +342,37 @@ run_script() {
   local rc=0
   bash "$script" "$@" >"$work/out" 2>&1 || rc=$?
   return "$rc"
+}
+
+# systemd_reads FILE: each line of FILE as systemd reads a line KEY="VALUE" of an EnvironmentFile=
+# (systemd.exec(5); systemd's env-file.c): inside the double quotes a backslash before \ " ` or $
+# stands for that character, and before any other character stays. It prints KEY=VALUE a line, and
+# fails on a line of another form, or with a quote that ends its value early.
+systemd_reads() {
+  local line key quoted value i c
+  while IFS= read -r line; do
+    [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=\"(.*)\"$ ]] || { echo "not KEY=\"VALUE\": $line" >&2; return 1; }
+    key=${BASH_REMATCH[1]} quoted=${BASH_REMATCH[2]} value=''
+    for ((i = 0; i < ${#quoted}; i++)); do
+      c=${quoted:i:1}
+      # shellcheck disable=SC1003 # '\' is a lone backslash, compared as it is.
+      if [[ $c == '\' ]] && ((i + 1 < ${#quoted})); then
+        i=$((i + 1))
+        c=${quoted:i:1}
+        # shellcheck disable=SC1003 # '\' is a lone backslash, one of the escaped characters.
+        case $c in
+          '\' | '"' | '`' | '$') value+=$c ;;
+          *) value+="\\$c" ;;
+        esac
+      elif [[ $c == '"' ]]; then
+        echo "a quote ends the value early: $line" >&2
+        return 1
+      else
+        value+=$c
+      fi
+    done
+    printf '%s=%s\n' "$key" "$value"
+  done <"$1"
 }
 
 # unit_ends UNIT WHY: the unit's program has ended, for WHY, so systemd runs each of the unit's
@@ -679,8 +715,102 @@ grep -Fq 'the unit ghost-wispr-branch did not start; ghost-wispr.service was sta
 [[ $(events) == 'branch binary help|stop ghost-wispr.service|start ghost-wispr.service' && $(state ghost-wispr) == active ]] \
   || fail "the Pi saw [$(events)]; ghost-wispr.service is $(state ghost-wispr)"
 
+# --env: each setting reaches the pull request's build alone, in a file of its own beside the
+# binary, which its unit reads after the release's .env, so that the setting wins over the .env's.
+# The values never reach the release's unit, its .env, a command line, the unit's options or the
+# script's output; the script names the keys.
+start_case "each --env setting reaches the pull request's build alone, in a file its unit reads after the .env"
+# shellcheck disable=SC2016 # $HOME and `id` must stay unexpanded: the escaping is what is tested.
+readonly odd_value='a "quoted" $HOME `id` \n back\slash, and  two spaces  '
+run_script "$run_id" --env GHOST_WISPR_MIC_DEVICE=Loopback --env "GHOST_WISPR_NOTE=$odd_value" --env GHOST_WISPR_EMPTY= \
+  || fail "exit $?: $(<"$work/out")"
+[[ $(events) == 'branch binary help|stop ghost-wispr.service|run ghost-wispr-branch.service' ]] \
+  || fail "the Pi saw [$(events)], not the build's help, the release's stop, and then the branch unit's start"
+options=$TEST_UNITS/ghost-wispr-branch.options
+[[ $(sed -n 's/^--property=EnvironmentFile=//p' "$options" | paste -sd ' ') == "/opt/ghost-wispr/.env $settings_file" ]] \
+  || fail "the unit reads the environment files [$(sed -n 's/^--property=EnvironmentFile=//p' "$options" | paste -sd ' ')], not the .env and then $settings_file"
+! grep -Eq -- '^(--setenv|-E|--property=Environment=)' "$options" \
+  || fail "the unit gets a setting outside its file, where the .env's same setting wins: $(paste -sd ' ' "$options")"
+read_back=$(systemd_reads "$settings_file") || fail "systemd cannot read $settings_file: $(cat -- "$settings_file")"
+[[ $read_back == "GHOST_WISPR_MIC_DEVICE=Loopback"$'\n'"GHOST_WISPR_NOTE=$odd_value"$'\n'"GHOST_WISPR_EMPTY=" ]] \
+  || fail "systemd reads [$read_back] from $settings_file, not the --env settings byte for byte"
+[[ $(stat -c %a -- "$settings_file") == 600 ]] || fail "$settings_file has mode $(stat -c %a -- "$settings_file"), not 600"
+[[ $(grep -rlF -- 'two spaces' "$XDG_RUNTIME_DIR" "$TEST_UNITS" "$TEST_LOG") == "$settings_file" ]] \
+  || fail "a value is in [$(grep -rlF -- 'two spaces' "$XDG_RUNTIME_DIR" "$TEST_UNITS" "$TEST_LOG" | paste -sd ' ')] on the Pi, not in $settings_file alone"
+! grep -Fq 'two spaces' "$work/out" || fail "the script printed a value: $(<"$work/out")"
+grep -Fq "branch-run: the build's own settings (--env), over the release's .env: GHOST_WISPR_MIC_DEVICE GHOST_WISPR_NOTE GHOST_WISPR_EMPTY" "$work/out" \
+  || fail "the output does not name the build's own settings: $(<"$work/out")"
+
+# A run with no --env writes the file too, empty, so an earlier run's settings never reach its build.
+start_case "a run with no --env gives its build none of an earlier run's settings"
+mkdir -p -- "$XDG_RUNTIME_DIR/ghost-wispr-branch"
+printf 'GHOST_WISPR_MIC_DEVICE="Loopback"\n' >"$settings_file"
+run_script "$run_id" || fail "exit $?: $(<"$work/out")"
+[[ -f $settings_file && ! -s $settings_file ]] || fail "$settings_file holds [$(cat -- "$settings_file" 2>/dev/null)], not nothing"
+grep -Fqx -- "--property=EnvironmentFile=$settings_file" "$TEST_UNITS/ghost-wispr-branch.options" \
+  || fail "the unit does not read $settings_file: $(paste -sd ' ' "$TEST_UNITS/ghost-wispr-branch.options")"
+! grep -Fq 'own settings' "$work/out" || fail "the output names settings the run was not given: $(<"$work/out")"
+
+# An --env whose key is no plain name, or whose value holds a line break, is a usage error before
+# GitHub and the Pi, and the refusal prints no value.
+start_case 'an --env that is not a plain name and a one-line value is refused before GitHub and the Pi'
+for setting in NOEQUALS '=value' '1KEY=value' 'BAD-KEY=value' 'A B=value' 'KEY.X=value' $'KEY\nX=value' \
+  $'GHOST_WISPR_NOTE=first line sentinel-7q\nsecond line'; do
+  rc=0
+  run_script "$run_id" --env "$setting" || rc=$?
+  ((rc == 2)) || fail "[$setting]: exit $rc, want 2: $(<"$work/out")"
+  [[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "[$setting] reached the Pi or GitHub"
+done
+! grep -Fq 'sentinel-7q' "$work/out" || fail "the refusal of a value with a line break printed the value: $(<"$work/out")"
+grep -Fq 'its value holds a line break' "$work/out" || fail "the refusal does not say the value holds a line break: $(<"$work/out")"
+# A carriage return is a line break too (Sol's review of #245 at cc5b4777: it reached gh).
+rc=0
+run_script "$run_id" --env $'GHOST_WISPR_NOTE=first part sentinel-8r\rsecond part' || rc=$?
+((rc == 2)) || fail "[a value with a carriage return]: exit $rc, want 2: $(<"$work/out")"
+[[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "a value with a carriage return reached the Pi or GitHub"
+! grep -Fq 'sentinel-8r' "$work/out" || fail "the refusal of a value with a carriage return printed the value: $(<"$work/out")"
+grep -Fq 'its value holds a line break' "$work/out" || fail "the refusal of a carriage return does not say the value holds a line break: $(<"$work/out")"
+# A value that is not UTF-8 text, which systemd's environment file refuses after the release stopped
+# (Sol's review of #245 at 071a736e).
+rc=0
+run_script "$run_id" --env $'GHOST_WISPR_NOTE=caf\xe9 sentinel-u8' || rc=$?
+((rc == 2)) || fail "[a value that is not UTF-8]: exit $rc, want 2: $(<"$work/out")"
+[[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "a value that is not UTF-8 reached the Pi or GitHub"
+! grep -Fq 'sentinel-u8' "$work/out" || fail "the refusal of a value that is not UTF-8 printed the value: $(<"$work/out")"
+grep -Fq 'its value is not UTF-8 text' "$work/out" || fail "the refusal does not say the value is not UTF-8 text: $(<"$work/out")"
+# Unicode noncharacters, which systemd's UTF-8 check refuses too (Sol's review of #245 at a24165a3):
+# U+FDD0, U+FFFF and U+10FFFF, as UTF-8.
+for noncharacter in $'\xef\xb7\x90' $'\xef\xbf\xbf' $'\xf4\x8f\xbf\xbf'; do
+  rc=0
+  run_script "$run_id" --env "GHOST_WISPR_NOTE=a${noncharacter}z sentinel-nc" || rc=$?
+  ((rc == 2)) || fail "[a value with a noncharacter]: exit $rc, want 2: $(<"$work/out")"
+  [[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "a value with a noncharacter reached the Pi or GitHub"
+  ! grep -Fq 'sentinel-nc' "$work/out" || fail "the refusal of a value with a noncharacter printed the value: $(<"$work/out")"
+  grep -Fq 'its value is not UTF-8 text' "$work/out" || fail "the refusal of a noncharacter does not say why: $(<"$work/out")"
+done
+
+# Byte sequences that are not UTF-8 though glibc's iconv passes some of them (Sol's review of #245 at
+# f1d11177): U+110000 (F4 90 80 80), five- and six-byte forms, a UTF-16 surrogate (U+D800, ED A0 80),
+# and an overlong form of / (C0 AF).
+for invalid in $'\xf4\x90\x80\x80' $'\xf8\x88\x80\x80\x80' $'\xfc\x84\x80\x80\x80\x80' $'\xed\xa0\x80' $'\xc0\xaf'; do
+  rc=0
+  run_script "$run_id" --env "GHOST_WISPR_NOTE=a${invalid}z sentinel-iv" || rc=$?
+  ((rc == 2)) || fail "[a value with the bytes $(printf '%s' "$invalid" | od -An -tx1)]: exit $rc, want 2: $(<"$work/out")"
+  [[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "a value that is not UTF-8 reached the Pi or GitHub"
+  ! grep -Fq 'sentinel-iv' "$work/out" || fail "the refusal of a value that is not UTF-8 printed the value: $(<"$work/out")"
+  grep -Fq 'its value is not UTF-8 text' "$work/out" || fail "the refusal of a value that is not UTF-8 does not say why: $(<"$work/out")"
+done
+
+start_case 'UTF-8 text that is not ASCII reaches the build byte for byte'
+# The control of the refusals above: accented letters, a symbol, U+FEFF, an emoji and U+10FFFD, the
+# highest code point that is no noncharacter, are text systemd's environment file holds.
+readonly unicode_value=$'café ✓ \xef\xbb\xbf \xf0\x9f\x98\x80 \xf4\x8f\xbf\xbd'
+run_script "$run_id" --env "GHOST_WISPR_NOTE=$unicode_value" || fail "exit $?: $(<"$work/out")"
+read_back=$(systemd_reads "$settings_file") || fail "systemd cannot read $settings_file: $(cat -- "$settings_file")"
+[[ $read_back == "GHOST_WISPR_NOTE=$unicode_value" ]] || fail "systemd reads [$read_back] from $settings_file, not the value byte for byte"
+
 start_case 'a usage error changes nothing'
-for args in '' '--run' '--bogus' 'abc' '12 34' '12;id' '-1'; do
+for args in '' '--run' '--bogus' 'abc' '12 34' '12;id' '-1' '1234567890 --env' '--env=GHOST_WISPR_X=1 1234567890'; do
   rc=0
   # shellcheck disable=SC2086 # each case is its words
   run_script $args || rc=$?

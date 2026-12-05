@@ -4,7 +4,7 @@
 # build"). A member runs it from a tailnet device, in a checkout, with gh signed in to GitHub; no
 # agent runs it against the office Pi.
 #
-#   deploy/pi/branch-run.sh RUN_ID
+#   deploy/pi/branch-run.sh RUN_ID [--env KEY=VALUE]...
 #
 # RUN_ID is a run of the Release workflow (.github/workflows/release.yml) for a pull request: the
 # number after /actions/runs/ in the run's URL. With gh it reads the run, and refuses one that is
@@ -20,7 +20,16 @@
 # ghost-wispr.service again (ExecStopPost). It conflicts with ghost-wispr.service, so a start of the
 # release, as by the nightly update, ends it. It refuses while the callfault build runs
 # (callfault-run.sh), which takes the release's place too, or while another run, of either script,
-# holds the lock. It touches nothing else on the Pi.
+# holds the lock. It touches nothing else on the Pi but the file of the run's own settings (below).
+#
+# Each --env KEY=VALUE is a setting of the build alone, such as one an acceptance step needs
+# (docs/pi-setup.md, "Accept the meeting voice"). The Pi's side writes them, under the lock, to a
+# file of their own beside the binary, $XDG_RUNTIME_DIR/ghost-wispr-branch/env, which each run
+# writes again, empty without --env, so no earlier run's setting reaches the build. The unit reads
+# that file after /opt/ghost-wispr/.env (EnvironmentFile=, in order), so each of its settings wins
+# over the .env's; ghost-wispr.service and the .env never get them. Before GitHub and the Pi, the
+# script refuses a KEY that is not a plain name, a VALUE with a line break, and a VALUE that is not
+# UTF-8 text systemd's environment file holds, and it prints the keys, never a value.
 #
 # Exit status: 0 when the build started, 1 when the run was refused or failed (the line says what,
 # if anything, changed), 2 for a usage error.
@@ -30,14 +39,62 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
 
 usage_error() {
-  printf 'branch-run: %s\nusage: deploy/pi/branch-run.sh RUN_ID\n' "$1" >&2
+  printf 'branch-run: %s\nusage: deploy/pi/branch-run.sh RUN_ID [--env KEY=VALUE]...\n' "$1" >&2
   exit 2
 }
 
-(($# == 1)) || usage_error "takes one argument, the ID of a Release workflow run of a pull request; it got $#"
-# The ID reaches gh's API path as a word: digits alone.
-[[ $1 =~ ^[0-9]+$ ]] || usage_error "$1 is not the ID of a workflow run (the number after /actions/runs/ in its URL)"
-readonly run_id=$1
+# utf8_pattern: a string of UTF-8 characters, as RFC 3629 gives them: no overlong form, no UTF-16
+# surrogate (U+D800 to U+DFFF), nothing above U+10FFFF and no five- or six-byte form, which glibc's
+# iconv passes. Matched byte by byte, in the C locale.
+readonly utf8_pattern=$'^([\x01-\x7f]|[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee\xef][\x80-\xbf][\x80-\xbf]|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf][\x80-\xbf]|[\xf1-\xf3][\x80-\xbf][\x80-\xbf][\x80-\xbf]|\xf4[\x80-\x8f][\x80-\xbf][\x80-\xbf])*$'
+
+# systemd_text VALUE: VALUE is text systemd's environment file holds: UTF-8 (utf8_pattern), with no
+# Unicode noncharacter, which systemd's UTF-8 check refuses too (src/basic/utf8.c,
+# unichar_is_valid): U+FDD0 to U+FDEF, and U+FFFE and U+FFFF in every plane, as their UTF-8 bytes.
+systemd_text() {
+  local LC_ALL=C
+  [[ $1 =~ $utf8_pattern ]] || return 1
+  [[ $1 != *$'\xef\xb7'[$'\x90'-$'\xaf']* && $1 != *$'\xef\xbf'[$'\xbe\xbf']* \
+    && $1 != *[$'\xf0'-$'\xf4'][$'\x8f\x9f\xaf\xbf']$'\xbf'[$'\xbe\xbf']* ]]
+}
+
+# The arguments: RUN_ID once and each --env KEY=VALUE, in any order. The run's own settings go to
+# the Pi as the lines of a systemd environment file (systemd.exec(5), EnvironmentFile=): each value
+# in double quotes, where a backslash before \ " ` or $ stands for that character, so that systemd
+# reads the value back byte for byte. A key is a plain name, and a line holds one value.
+run_id='' settings='' keys=()
+while (($# > 0)); do
+  case $1 in
+    --env)
+      (($# >= 2)) || usage_error '--env takes KEY=VALUE'
+      [[ $2 == *=* ]] || usage_error 'an --env setting is not KEY=VALUE'
+      key=${2%%=*} value=${2#*=}
+      [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] \
+        || usage_error "--env $(printf '%q' "$key"): not a plain name (letters, digits and _, not first a digit)"
+      [[ $value != *$'\n'* && $value != *$'\r'* ]] \
+        || usage_error "--env $key: its value holds a line break (a line feed or a carriage return), which a line of an environment file cannot hold"
+      systemd_text "$value" \
+        || usage_error "--env $key: its value is not UTF-8 text systemd's environment file holds: an invalid byte sequence, or a Unicode noncharacter such as U+FDD0 or U+FFFF"
+      # shellcheck disable=SC2016 # sed's expression, not the shell's.
+      escaped=$(printf '%s' "$value" | LC_ALL=C sed 's/[\\"`$]/\\&/g')
+      settings+="$key=\"$escaped\""$'\n'
+      keys+=("$key")
+      shift 2
+      ;;
+    --env=*) usage_error 'give --env and its KEY=VALUE as two arguments' ;;
+    -*) usage_error "unknown option $1" ;;
+    *)
+      [[ -z $run_id ]] || usage_error "takes one RUN_ID, the ID of a Release workflow run of a pull request; it got $run_id and $1"
+      # The ID reaches gh's API path as a word: digits alone.
+      [[ $1 =~ ^[0-9]+$ ]] || usage_error "$1 is not the ID of a workflow run (the number after /actions/runs/ in its URL)"
+      run_id=$1
+      shift
+      ;;
+  esac
+done
+[[ -n $run_id ]] || usage_error 'takes the ID of a Release workflow run of a pull request'
+unset key value escaped
+readonly run_id settings keys
 
 for command in gh jq sha256sum ssh; do
   command -v "$command" >/dev/null || usage_error "missing required command: $command"
@@ -142,7 +199,7 @@ upload=$(ssh "${SSH_OPTIONS[@]}" "$PI" "$copy" <"$tmp/artifact/$ASSET" 2>"$tmp/e
 # start, leaves the release started again, and says so.
 status=0
 {
-  printf 'busy_filter=%q\nlock=%q\n' "$PI_LIB_BUSY_REASON_FILTER" "$PI_LIB_TEMPORARY_UNIT_LOCK"
+  printf 'busy_filter=%q\nlock=%q\nsettings=%q\n' "$PI_LIB_BUSY_REASON_FILTER" "$PI_LIB_TEMPORARY_UNIT_LOCK" "$settings"
   cat <<'REMOTE'
 set -euo pipefail
 # The rest of this script is this shell's input: each command below that could read its input reads
@@ -151,6 +208,8 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 dir=$XDG_RUNTIME_DIR/ghost-wispr-branch
 binary=$dir/ghost-wispr
 sum=$1
+# The run's own settings (--env), beside the binary.
+settings_file=$dir/env
 upload=$dir/$2
 # The lock, on descriptor 9 until this script ends: from the check of both temporary units, through
 # the copy's check and its move into place, to the unit's start. Another run, of either script, that
@@ -197,17 +256,25 @@ if [[ -n $busy ]]; then
   echo "the recorder is busy ($busy); ghost-wispr.service was not stopped" >&2
   exit 1
 fi
+# The run's own settings, written again by each run, under the lock, empty without --env: so no
+# earlier run's setting reaches this build. The unit reads the file after the release's .env, so
+# each of its settings wins over the .env's; neither the .env nor ghost-wispr.service gets them.
+if ! (umask 077 && rm -f -- "$settings_file" && printf '%s' "$settings" >"$settings_file"); then
+  echo "cannot write the run's settings to $settings_file; ghost-wispr.service was not stopped" >&2
+  exit 1
+fi
 if ! systemctl --user stop ghost-wispr.service </dev/null; then
   systemctl --user start ghost-wispr.service </dev/null || true
   echo "ghost-wispr.service did not stop; it was started again, and is $(systemctl --user is-active ghost-wispr.service </dev/null); the pull request's build was not started" >&2
   exit 1
 fi
 # The release's own process settings (deploy/pi/files/ghost-wispr.service): the build is the one
-# Ghost Wispr process, with its config, data directory and environment.
+# Ghost Wispr process, with its config, data directory and environment, and then its own settings.
 if ! systemd-run --user --unit=ghost-wispr-branch --collect --quiet \
   --property=RuntimeMaxSec=2h \
   --property=Conflicts=ghost-wispr.service --property=After=ghost-wispr.service \
   --property=WorkingDirectory=/opt/ghost-wispr --property=EnvironmentFile=/opt/ghost-wispr/.env \
+  "--property=EnvironmentFile=$settings_file" \
   --property=LimitCORE=0 --property=MemorySwapMax=0 \
   '--property=ExecStopPost=-/opt/ghost-wispr/ghost-wispr light-off' \
   '--property=ExecStopPost=/usr/bin/systemctl --user start --no-block ghost-wispr.service' \
@@ -221,6 +288,9 @@ REMOTE
 ((status == 0)) || fail "the pull request's build did not start on $PI_HOST (exit $status); the line above says what changed"
 
 printf 'branch-run: ghost-wispr-branch.service runs the build of run %s: %s\n' "$run_id" "$built"
+if ((${#keys[@]} > 0)); then
+  printf "branch-run: the build's own settings (--env), over the release's .env: %s\n" "${keys[*]}"
+fi
 printf 'branch-run: ghost-wispr.service starts again when it ends, at the latest at %s. End it sooner with:\n' \
   "$(date -u -d '+2 hours' '+%Y-%m-%dT%H:%MZ')"
 # shellcheck disable=SC2016 # The command is printed for a person to run.
