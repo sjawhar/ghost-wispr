@@ -117,6 +117,9 @@ type OutputConfig struct {
 	// which the stream found the device run dry, as the speaker trace saves
 	// its capture then (SpeakerTrace.Underrun). It must not block.
 	Underrun func()
+	// Stamp reads the Output's stamps of the two clocks; nil is
+	// monoclock.Now. Tests set it to hold a stamp's read up.
+	Stamp func() monoclock.Stamp
 }
 
 // SpeechEvent reports that an input's audio started or ended on the stream,
@@ -491,6 +494,15 @@ func NewOutput(cfg OutputConfig) *Output {
 	return o
 }
 
+// stamp reads the Output's stamp of the two clocks: cfg.Stamp, or
+// monoclock.Now when it is nil.
+func (o *Output) stamp() monoclock.Stamp {
+	if o.cfg.Stamp != nil {
+		return o.cfg.Stamp()
+	}
+	return monoclock.Now()
+}
+
 // Begin starts a playback on input, such as InputVoice. owner, which may be
 // nil, says whose speech it is: a speech its audio starts carries owner on
 // its start and on its end (SpeechEvent.Owner), however late they are
@@ -756,8 +768,9 @@ func (o *Output) stopForTeardown() {
 // endAll ends every playback with err and every speech, cancelled. The caller
 // holds mu.
 func (o *Output) endAll(err error) {
-	now := time.Now()
-	o.nowMono = monoclock.Read()
+	stamp := o.stamp()
+	now := stamp.Wall
+	o.nowMono = stamp.Mono
 	for _, in := range o.order {
 		in.end(err)
 		o.endSpeech(in, now, true)
@@ -1198,8 +1211,8 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 		}
 		// When the stream took the frame, before anything that can wait: the
 		// underrun callback, or the Output's lock.
-		took := time.Now()
-		tookMono := monoclock.Read()
+		stamp := o.stamp()
+		took, tookMono := stamp.Wall, stamp.Mono
 		if lost := again(); lost > 0 {
 			// The frame and some before it the device discarded: they play
 			// again before the frame counts as taken, and the stream took
@@ -1269,7 +1282,7 @@ func (o *Output) replay(stream PlaybackStream, redo []int16, sum []float32, n, b
 			if err := stream.Write(redo[off:end]); err != nil {
 				return last, fmt.Errorf("write speaker stream: %w", err)
 			}
-			last = monoclock.Now()
+			last = o.stamp()
 			o.replayed(back, off, end, last.Wall, last.Mono)
 			off, lost = end, again()
 			drop = lost == 0 && end < back && o.takeDrop()
@@ -1359,8 +1372,9 @@ func (o *Output) startStream() {
 func (o *Output) next(frame []int16, sum []float32, rate, hist int, idleSince *time.Time) (step mixStep, seq uint64, active bool) {
 	o.lockForMix()
 	defer o.mu.Unlock()
-	now := time.Now()
-	o.nowMono = monoclock.Read()
+	stamp := o.stamp()
+	now := stamp.Wall
+	o.nowMono = stamp.Mono
 	if o.closeNow {
 		o.endSpeeches(now, false)
 		return stepClose, 0, false
@@ -1392,8 +1406,9 @@ func (o *Output) next(frame []int16, sum []float32, rate, hist int, idleSince *t
 func (o *Output) closeIdle() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	now := time.Now()
-	o.nowMono = monoclock.Read()
+	stamp := o.stamp()
+	now := stamp.Wall
+	o.nowMono = stamp.Mono
 	o.endSpeeches(now, false)
 	for _, in := range o.order {
 		if in.idle() {
@@ -1620,8 +1635,9 @@ func (o *Output) retake(redo []int16, sum []float32) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	back := len(redo)
-	now := time.Now()
-	o.nowMono = monoclock.Read()
+	stamp := o.stamp()
+	now := stamp.Wall
+	o.nowMono = stamp.Mono
 	for _, in := range o.order {
 		if !in.cancelled {
 			continue
@@ -1885,7 +1901,7 @@ func (o *Output) dropTimed() {
 // whether it runs, how many frames it was given that it has not yet played
 // (its delay), and the trigger timestamp of its last start, stop, suspend or
 // resume, read between before and after, on CLOCK_MONOTONIC in nanoseconds;
-// wall is the wall clock, read right after before.
+// wall is the wall clock at before: the two are one stamp (monoclock.Now).
 type playPosition struct {
 	running       bool
 	delay         int

@@ -304,6 +304,65 @@ func TestTheAudioSocketTakesOnlyARegisteredBotsSecret(t *testing.T) {
 	clockWaitFor(t, func() bool { return !sock.Connected() }, "not Connected after the close")
 }
 
+// TestASendWhoseDeadlineHasPassedLeavesTheSocketOpen holds that a send whose
+// deadline has passed before it begins fails, writes nothing and leaves the
+// bot's connection open, so the next send in time reaches the bot: the
+// measuring bot's pacer checks the clock before it sends, and can be held up
+// past the slot's end between that check and the send.
+func TestASendWhoseDeadlineHasPassedLeavesTheSocketOpen(t *testing.T) {
+	sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
+	sock.Register("nonce-1")
+	srv := audiosocketServe(t, sock)
+	conn, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1)
+	if err != nil {
+		t.Fatalf("dial the registered bot's socket: %v", err)
+	}
+	clockWaitFor(t, sock.Connected, "Connected after the connection")
+
+	for _, by := range []time.Time{audiosocketNow, audiosocketNow.Add(-time.Second)} {
+		if err := sock.SendBotOutput(audiosocketRamp(480, 1), by); err == nil {
+			t.Fatalf("a send due by %v, begun at %v, returned no error", by, audiosocketNow)
+		}
+	}
+	inTime := audiosocketRamp(480, -9000)
+	if err := sock.SendBotOutput(inTime, audiosocketNow.Add(2*time.Second)); err != nil {
+		t.Fatalf("the send in time after the late ones: %v; want the connection still open", err)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, got, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read from the bridge: %v", err)
+	}
+	if want := `{"trigger":"realtime_audio.bot_output","data":{"chunk":"` + audiosocketBase64(inTime) + `","sample_rate":24000}}`; string(got) != want {
+		t.Fatalf("the bot's first message is not the send in time: a late send wrote %d bytes", len(got))
+	}
+}
+
+// TestAWriteThatFailsClosesTheSocket holds that a write that fails once it
+// has begun closes the bot's connection, which a cut-off frame leaves
+// unusable: here the bot reads nothing, so the writes fill the connection
+// until one cannot end by its deadline.
+func TestAWriteThatFailsClosesTheSocket(t *testing.T) {
+	sock := newAudioSocket([]byte(audiosocketKey), nil, func() time.Time { return audiosocketNow })
+	sock.Register("nonce-1")
+	srv := audiosocketServe(t, sock)
+	if _, _, err := audiosocketDial(t, srv, audioSocketPath+audiosocketSecret1); err != nil {
+		t.Fatalf("dial the registered bot's socket: %v", err)
+	}
+	clockWaitFor(t, sock.Connected, "Connected after the connection")
+
+	second := make([]int16, botMixedRate) // about 64 KB a message
+	var failed error
+	for i := 0; i < 10000 && failed == nil; i++ {
+		failed = sock.SendBotOutput(second, audiosocketNow.Add(100*time.Millisecond))
+	}
+	if failed == nil {
+		t.Fatal("10000 sends of 1 s each to a bot that reads nothing all ended in time")
+	}
+	clockWaitFor(t, func() bool { return !sock.Connected() }, "not Connected after a write that failed (%v)", failed)
+}
+
 // One call at a time, one bot's socket (PC14): the registration of a newer
 // bot retires the older bot's secret and closes its connection, so the older
 // bot's reconnect is refused and cannot stand in for the newer bot's socket.

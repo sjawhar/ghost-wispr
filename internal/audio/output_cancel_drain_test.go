@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1142,6 +1143,68 @@ func TestAStartTheStreamTookBeforeACancelIsReported(t *testing.T) {
 				t.Fatalf("the end is %+v, want cancelled %v", end, early)
 			}
 		})
+	}
+}
+
+// tellFirstWrite is a stream that says when its first write has returned.
+type tellFirstWrite struct{ wrote atomic.Bool }
+
+func (s *tellFirstWrite) Write([]int16) error { s.wrote.Store(true); return nil }
+func (*tellFirstWrite) Drop() (int, error)    { return 0, nil }
+func (*tellFirstWrite) Close() error          { return nil }
+
+// TestACancelDuringTheStampOfATakenWriteKeepsItsStart fails if a speech whose
+// first audio the stream took reports no start when a Cancel came while the
+// stamp of that write was read, held up after its first monotonic reading
+// long enough to be read again: a stamp of the read made again lies after the
+// Cancel (Sol's review of #243 at 2f945464). The stamp is the instant its read
+// began, and the cut end follows the start.
+func TestACancelDuringTheStampOfATakenWriteKeepsItsStart(t *testing.T) {
+	stream := &tellFirstWrite{}
+	inStamp, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
+	var held atomic.Bool
+	stamp := func() monoclock.Stamp {
+		if !stream.wrote.Load() || held.Swap(true) {
+			return monoclock.Now()
+		}
+		// The stamp of the first write the stream took: its second wall
+		// reading, after its first monotonic one, waits for the Cancel and
+		// then a millisecond, so the read is made again.
+		walls := 0
+		return monoclock.From(func() time.Time {
+			if walls++; walls == 2 {
+				close(inStamp)
+				<-release
+				time.Sleep(time.Millisecond)
+			}
+			return time.Now()
+		}, monoclock.Read)
+	}
+	out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) { return stream, 48000, nil }, Stamp: stamp})
+	t.Cleanup(func() { _ = out.Close() })
+	events := make(chan SpeechEvent, 16)
+	defer out.OnSpeech(func(e SpeechEvent) { events <- e })()
+	if err := out.Begin(InputVoice, nil).WriteAll(testContext(t), constant(48000, 100*time.Millisecond, 1000), mono48k); err != nil {
+		t.Fatal(err)
+	}
+	probeWait(t, inStamp, "the stamp of the first write the stream took")
+	cancelled := time.Now()
+	out.Cancel(InputVoice)
+	releaseOnce()
+
+	var first SpeechEvent
+	select {
+	case first = <-events:
+	case <-time.After(time.Second):
+		t.Fatal("the speech reported no start, though the stream took its first audio before the Cancel")
+	}
+	if !first.Started || !first.At.Before(cancelled) {
+		t.Fatalf("the first event is %+v, want a start before the Cancel at %v", first, cancelled)
+	}
+	if end := probeVoiceEvent(t, events, false); !end.Cancelled {
+		t.Fatalf("the end is %+v, want it cancelled", end)
 	}
 }
 
