@@ -970,6 +970,17 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 				prevEnded = nil
 				continue
 			}
+			if sess.TestSession {
+				// A test session never merges (storage's CreateTestSession), and
+				// a group that holds one would be refused whole: it ends the
+				// group, so its ordinary neighbours still merge.
+				if len(currentGroup) >= 2 {
+					groups = append(groups, currentGroup)
+				}
+				currentGroup = nil
+				prevEnded = nil
+				continue
+			}
 			if len(currentGroup) == 0 {
 				currentGroup = []string{sess.ID}
 				prevEnded = sess.EndedAt

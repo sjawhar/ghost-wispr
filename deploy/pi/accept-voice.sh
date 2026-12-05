@@ -202,9 +202,10 @@ Steps:
                       the share of --played-text's words a laptop loudspeaker beside the Jabra puts
                       in Deepgram's transcript (the control), then the share the Jabra itself puts
                       there, speaking it through POST /api/tts/speak for --played-seconds; and the
-                      share of --read-text's words, read by two people over the Jabra's speech,
-                      that the transcript loses. It records the room in test sessions, which it
-                      deletes. Needs a person.
+                      share of --read-text's words that --played-text does not hold, read by two
+                      people over the Jabra's speech, that the transcript loses. It records the room
+                      in test sessions, which it deletes, and leaves any ordinary session that
+                      starts meanwhile, whose part it reports UNKNOWN. Needs a person.
   pause-closes-vendors, vendor-probe, room-test:
                       not in this build; each prints UNKNOWN.
 
@@ -243,7 +244,8 @@ Options:
   --played-text FILE  measure-echo: the known speech, one paragraph a line, each short enough for the
                       unit to synthesize within its 30 s limit, none saying "Wispr": the Jabra speaks
                       it a line at a time, and a person plays it once from a laptop's loudspeaker
-  --read-text FILE    measure-echo: the known text two people read aloud over the Jabra's speech
+  --read-text FILE    measure-echo: the known text two people read aloud over the Jabra's speech;
+                      at least 20 of its words must be words --played-text does not hold
   --played-seconds S  measure-echo: the Jabra's speech with nobody reading (default $played_seconds)
   --rounds N --sessions N --script FILE
                       accepted for the other slices' steps
@@ -869,12 +871,17 @@ def words(path):
     return re.findall(r"[^\W_]+(?:'[^\W_]+)*", text)
 
 
-def matched(reference, transcript):
+def matched(reference, transcript, exclude=None):
     """How many of the words of the text at REFERENCE the transcript at TRANSCRIPT holds, in the
     order the text has them: the length of the longest common subsequence of the two lists of words,
     so that each word of the text counts at most once, and the transcript's other words count for
-    nothing unless one is the same word in its place. It prints "HELD WORDS", WORDS the text's count."""
+    nothing unless one is the same word in its place. With EXCLUDE, the text's words are only those
+    the text at EXCLUDE does not hold, so that no word of it can count: the readers' words without
+    the Jabra's. It prints "HELD WORDS", WORDS the count of the text's words it scored."""
     text, heard = words(reference), words(transcript)
+    if exclude is not None:
+        excluded = set(words(exclude))
+        text = [word for word in text if word not in excluded]
     previous = [0] * (len(heard) + 1)
     for word in text:
         current = [0]
@@ -898,7 +905,7 @@ elif mode == "sounds":
 elif mode == "peak":
     peak(sys.argv[2], int(sys.argv[3]))
 elif mode == "matched":
-    matched(sys.argv[2], sys.argv[3])
+    matched(*sys.argv[2:5])
 EOF
 readonly mono_py
 
@@ -4030,12 +4037,19 @@ step_listener_cpu() {
 # that the unit opens a test session at the first words Deepgram hears: one whose words never leave
 # the unit, with no summary, refinement, Drive upload, embedding or Envoy event. It pauses at the
 # part's end (POST /api/pause), which ends that session; the part then reads the session's
-# transcript and deletes it. Every session the unit lists that it did not list before the step began
-# is the step's. The step's exit (echo_cleanup) deletes any the step has not, and puts capture back
-# as it found it.
+# transcript and deletes it. The step's own sessions are those that started during its run, which
+# the unit did not list before it began, and that the unit marks test sessions (test_session). A
+# session that started during the run outside a test span, because someone resumed capture another
+# way, is an ordinary one, perhaps a meeting: the step says so, never reads or deletes it, and makes
+# the part it started in UNKNOWN. The step's exit (echo_cleanup) deletes any test session the step
+# has not, and puts capture back as it found it.
 
 # The resume of every part and of the exit's return to listening: a test span.
 readonly echo_resume='/api/resume?test_session=true'
+
+# The readers are scored on the words of the reading text that the known speech does not hold, so
+# that the Jabra's own words never count as theirs; the reading text needs at least this many.
+readonly reader_words_min=20
 
 played_lines=()
 mic_card=
@@ -4056,38 +4070,55 @@ share() {
 
 # sessions_listed: set listed_ids to every session the unit holds that started on the step's first
 # day or today, in UTC as the unit dates them (GET /api/sessions?date=), discarded ones too, in the
-# order they started. It returns 1 when a listing cannot be read.
+# order they started, and listed_test to whether each is a test session (test_session true; a
+# session that does not say so is not one). It returns 1 when a listing cannot be read.
 listed_ids=()
+declare -A listed_test=()
 sessions_listed() {
-  local day listing ids
+  local day listing rows id test
   listed_ids=()
+  listed_test=()
   while IFS= read -r day; do
     listing=$(api_get "/api/sessions?date=$day&include_discarded=true") || return 1
-    ids=$(jq -r '(. // []) | sort_by(.started_at) | .[].id | strings' <<<"$listing") || return 1
-    [[ -z $ids ]] || mapfile -t -O "${#listed_ids[@]}" listed_ids <<<"$ids"
+    rows=$(jq -r '(. // []) | sort_by(.started_at) | .[] | select(.id | type == "string") | "\(.id)\t\(.test_session == true)"' <<<"$listing") || return 1
+    while IFS=$'\t' read -r id test; do
+      [[ -n $id ]] || continue
+      listed_ids+=("$id")
+      listed_test[$id]=$test
+    done <<<"$rows"
   done < <(printf '%s\n' "$echo_day" "$(date -u +%F)" | sort -u)
 }
 
-# new_sessions: set new_ids to the sessions the unit lists that it did not list before the step: the
-# step's test sessions. It returns 1 when a listing cannot be read.
+# new_sessions: set new_ids to the step's test sessions, those the unit lists that it did not list
+# before the step and marks test sessions, and new_ordinary to the others it did not list before
+# the step: ordinary sessions that started during the run, which the step must leave. It returns 1
+# when a listing cannot be read.
 new_ids=()
+new_ordinary=()
 new_sessions() {
   local id
   new_ids=()
+  new_ordinary=()
   sessions_listed || return 1
   for id in "${listed_ids[@]}"; do
-    [[ -n ${known_session[$id]+x} ]] || new_ids+=("$id")
+    [[ -z ${known_session[$id]+x} ]] || continue
+    if [[ ${listed_test[$id]} == true ]]; then
+      new_ids+=("$id")
+    else
+      new_ordinary+=("$id")
+    fi
   done
 }
 
 # echo_precondition: before any change, what measure-echo reads and what its exit puts back: that the
 # unit's API offers test sessions (test_session on POST /api/resume in GET /api/openapi.json), for a
 # build without them answers the flag as a plain resume, whose sessions leave the unit; the two
-# texts; the card of the unit's microphone (mic_device), the Jabra, whose USB stream the muted read
-# reads; the capture state and the process the step found; the .env's checksum; and every session
-# the unit holds already, which the step must leave.
+# texts, the reading text with at least reader_words_min words the known speech does not hold; the
+# card of the unit's microphone (mic_device), the Jabra, whose USB stream the muted read reads; the
+# capture state and the process the step found; the .env's checksum; and every session the unit
+# holds already, which the step must leave.
 echo_precondition() {
-  local text device id spec
+  local text device id spec counts
   spec=$(api_get /api/openapi.json) || refuse "cannot read the unit's API description (GET /api/openapi.json)"
   jq -e '.paths["/api/resume"].post.parameters // [] | any(.name == "test_session")' >/dev/null <<<"$spec" \
     || refuse "this unit's build has no test sessions (GET /api/openapi.json lists no test_session on POST /api/resume): its recordings would leave the unit; install a release that has them"
@@ -4095,6 +4126,12 @@ echo_precondition() {
     [[ -r $text ]] || refuse "cannot read $text"
     grep -q '[[:alnum:]]' "$text" || refuse "$text holds no words"
   done
+  counts=$(python3 -c "$mono_py" matched "$read_text" /dev/null "$played_text" 2>"$work_dir/matched.err") \
+    || refuse "cannot count the words of $read_text: $(tail -n 3 "$work_dir/matched.err" | tr '\n' ' ')"
+  counts=${counts#* }
+  whole_number "$counts" || refuse "cannot count the words of $read_text (read \"$counts\")"
+  ((counts >= reader_words_min)) \
+    || refuse "the reading text holds $counts words that the known speech does not hold, and needs at least $reader_words_min: the readers are scored on those words alone, so that the Jabra's own words never count as theirs, and a reading text that is the known speech has none ($read_text, $played_text)"
   mapfile -t played_lines < <(awk 'NF' "$played_text")
   device=$(setting GHOST_WISPR_MIC_DEVICE '' mic_device) || device=
   mic_card=$(device_card "$device") \
@@ -4177,11 +4214,17 @@ delete_session() {
 # Deepgram's last results for the part's sound reach its session, and sets part_dropped when /ws gave
 # Deepgram a status other than connected since the part began. It pauses capture, which ends the
 # part's test session, then reads each test session (new_sessions), once it has ended, into
-# TRANSCRIPT, and deletes it.
+# TRANSCRIPT, and deletes it. An ordinary session that started during the part, which the step has
+# not seen before, it names on a NOTE line and leaves, unread, and it sets part_ordinary to the ids
+# of those sessions: the room's words of the part are then partly in a session the step does not
+# read, and the part is UNKNOWN.
 part_dropped=false
+part_ordinary=
+declare -A noted_ordinary=()
 end_part() {
   local part=$1 transcript=${2:-/dev/null} id count=0
   part_dropped=false
+  part_ordinary=
   if [[ -n ${2:-} ]]; then
     : >"$transcript"
     sleep "$settle_seconds"
@@ -4190,6 +4233,12 @@ end_part() {
   fi
   api_post /api/pause >/dev/null || fail "$step: $part: POST /api/pause failed"
   new_sessions || fail "$step: $part: cannot list the unit's sessions (GET /api/sessions)"
+  for id in "${new_ordinary[@]}"; do
+    [[ -z ${noted_ordinary[$id]+x} ]] || continue
+    noted_ordinary[$id]=1
+    part_ordinary+="${part_ordinary:+ }$id"
+    note "$step: $part: session $id started during this part outside a test span, as an ordinary session (capture was resumed another way, such as by a button): the step leaves it on the unit and reads none of its words"
+  done
   for id in "${new_ids[@]}"; do
     read_session "$id" "$transcript"
     delete_session "$id" || fail "$step: $part: $delete_says"
@@ -4197,16 +4246,28 @@ end_part() {
     count=$((count + 1))
     pass "$step: $part: read and deleted test session $id ($session_segments segments)"
   done
-  ((count > 0)) || note "$step: $part: no test session opened: Deepgram's transcript took no words"
+  if ((count == 0)) && [[ -z $part_ordinary ]]; then
+    note "$step: $part: no test session opened: Deepgram's transcript took no words"
+  fi
 }
 
-# words_held TEXT TRANSCRIPT: set held to how many of the words of TEXT the TRANSCRIPT holds in the
-# text's order, and text_words to how many words TEXT holds (mono_py matched).
+# ordinary_unknown PART: when an ordinary session started during PART (part_ordinary), print that
+# PART is UNKNOWN, set step_unknown, and return 0; otherwise return 1.
+ordinary_unknown() {
+  [[ -n $part_ordinary ]] || return 1
+  printf 'UNKNOWN: %s: %s: an ordinary session started during this part (%s), outside a test span: the room'"'"'s words of this part are partly in it, and the step reads none of them, so it does not measure the part\n' \
+    "$step" "$1" "$part_ordinary"
+  step_unknown=true
+}
+
+# words_held TEXT TRANSCRIPT [EXCLUDE]: set held to how many of the words of TEXT the TRANSCRIPT holds
+# in the text's order, and text_words to how many words TEXT holds (mono_py matched); with EXCLUDE,
+# only the words of TEXT that the text EXCLUDE does not hold count, held or not.
 held=
 text_words=
 words_held() {
   local counts
-  counts=$(python3 -c "$mono_py" matched "$1" "$2" 2>"$work_dir/matched.err") \
+  counts=$(python3 -c "$mono_py" matched "$@" 2>"$work_dir/matched.err") \
     || unknown "$step: cannot count the words of $1 in the transcript: $(tail -n 3 "$work_dir/matched.err" | tr '\n' ' ')"
   read -r held text_words <<<"$counts"
   if ! { whole_number "$held" && whole_number "$text_words" && ((text_words > 0)); }; then
@@ -4354,8 +4415,10 @@ stop_speaking() {
 # loudspeaker beside the Jabra, which the transcript must hold some of, else UNKNOWN, and the Jabra
 # plays nothing; echo, the same speech from the Jabra for --played-seconds with the room quiet: the
 # share of its words the transcript holds; and readers, two people reading --read-text over the
-# Jabra's speech: the share of their words the transcript loses, a finding above 20 % (the Jabra cuts
-# people off while it plays), never a FAIL. A part during which Deepgram's stream dropped is UNKNOWN.
+# Jabra's speech: the share of their words the transcript loses, counted on the words of the reading
+# text that the known speech does not hold, a finding above 20 % (the Jabra cuts people off while it
+# plays), never a FAIL. A part during which Deepgram's stream dropped, or an ordinary session started,
+# is UNKNOWN.
 step_measure_echo() {
   local played_ms lines lost rc deadline begun="$work_dir/readers.begun" stop="$work_dir/readers.stop"
   ask_person "This step records the room through the Jabra into test recording sessions that it deletes at the end. It needs you, a second reader and a laptop with a loudspeaker at the Pi, and everyone in the room must agree to the test recording. Type yes to go on."
@@ -4366,10 +4429,14 @@ step_measure_echo() {
   begin_part muted
   muted_read
   end_part muted
+  ordinary_unknown muted || :
 
   begin_part control
   ask_person "Play the known speech, $played_text once through, from a laptop's loudspeaker beside the Jabra now, with the room quiet. Type done when it has ended."
   end_part control "$work_dir/control.transcript"
+  if [[ -n $part_ordinary ]]; then
+    unknown "$step: control: an ordinary session started during this part ($part_ordinary), outside a test span: the room's words of this part are partly in it, and the step reads none of them, so the step plays nothing through the Jabra"
+  fi
   words_held "$played_text" "$work_dir/control.transcript"
   ((held > 0)) \
     || unknown "$step: control: the transcript holds none of the $text_words words the laptop loudspeaker played: it is blind to echo, so the step plays nothing through the Jabra"
@@ -4382,7 +4449,7 @@ step_measure_echo() {
   if [[ $part_dropped == true ]]; then
     printf "UNKNOWN: %s: echo: Deepgram's stream was not connected throughout the Jabra's speech (/ws gave Deepgram another status), so words the transcript lacks may be lost to that, not to the Jabra\n" "$step"
     step_unknown=true
-  else
+  elif ! ordinary_unknown echo; then
     read -r played_ms lines <"$work_dir/echo.spoken"
     words_held "$work_dir/echo.played" "$work_dir/echo.transcript"
     measured "$step: echo: the transcript holds $held of the $text_words words the Jabra played ($(share "$held" "$text_words") %), over $lines lines and $((played_ms / 1000)) s of speech"
@@ -4415,9 +4482,10 @@ step_measure_echo() {
     step_unknown=true
     return
   fi
-  words_held "$read_text" "$work_dir/readers.transcript"
+  ordinary_unknown readers && return
+  words_held "$read_text" "$work_dir/readers.transcript" "$played_text"
   lost=$((text_words - held))
-  measured "$step: readers: the transcript lost $lost of the $text_words words the two readers read over the Jabra's speech ($(share "$lost" "$text_words") %)"
+  measured "$step: readers: the transcript lost $lost of the $text_words words of the reading text that the known speech does not hold, read by the two readers over the Jabra's speech ($(share "$lost" "$text_words") %)"
   if ((lost * 5 > text_words)); then
     measured "$step: above 20 % lost: the Jabra cuts people off while it plays, so the stop phrase and the buttons are the only sure stops"
   else
@@ -4426,10 +4494,11 @@ step_measure_echo() {
 }
 
 # echo_cleanup: on every exit once measure-echo has begun: pause capture, which ends any test
-# session, and put it back as the step found it; delete every test session the step has not; and
-# read that capture, the saved capture state, the .env and the unit's process are as the step found
-# them. Each prints its line and the next runs whatever happened; it returns 1 if any failed. It uses
-# no fail or unknown, which would end the exit.
+# session, and put it back as the step found it; delete every test session the step has not, and
+# name each ordinary session that started during the run, which it leaves; and read that capture,
+# the saved capture state, the .env and the unit's process are as the step found them. Each prints
+# its line and the next runs whatever happened; it returns 1 if any failed. It uses no fail or
+# unknown, which would end the exit.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 echo_cleanup() {
   local result=0 id status_json current deadline value pid
@@ -4474,6 +4543,9 @@ echo_cleanup() {
         printf 'FAIL: %s: cleanup: %s\n' "$step" "$delete_says"
         result=1
       fi
+    done
+    for id in "${new_ordinary[@]}"; do
+      note "$step: cleanup: left session $id on the unit: it started during the step outside a test span, an ordinary session, not the step's"
     done
   fi
   if new_sessions && ((${#new_ids[@]} == 0)); then

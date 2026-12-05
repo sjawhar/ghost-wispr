@@ -616,7 +616,7 @@ func OpenAPISpec() map[string]any {
 					},
 					"responses": map[string]any{
 						"200": map[string]any{
-							"description": "List of sessions",
+							"description": "List of sessions. Each has test_session, a boolean: true for a test session, which an acceptance step opened with POST /api/resume?test_session=true and deletes, and whose words never leave the unit (no summary, refinement, Drive upload, embedding, Envoy event or merge); false for every other session",
 						},
 					},
 				},
@@ -681,7 +681,7 @@ func OpenAPISpec() map[string]any {
 					},
 					"responses": map[string]any{
 						"200": map[string]any{
-							"description": "Session details with segments",
+							"description": "Session details with segments. session.test_session is true for a test session (see GET /api/sessions), false otherwise",
 						},
 					},
 				},
@@ -770,7 +770,7 @@ func OpenAPISpec() map[string]any {
 							"description": "Merged session",
 						},
 						"409": map[string]any{
-							"description": "A session to merge is still recording, was already merged or discarded, or still has a deleted segment on Google Drive, the merged session's id is already taken, or a deleted session with that id still has audio being erased (try again in a few minutes); the message names the session and the reason",
+							"description": "A session to merge is still recording, was already merged or discarded, is a test session (which never merges), or still has a deleted segment on Google Drive, the merged session's id is already taken, or a deleted session with that id still has audio being erased (try again in a few minutes); the message names the session and the reason",
 						},
 					},
 				},
