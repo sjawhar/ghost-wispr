@@ -95,6 +95,18 @@ func (c *fakeClock) Next() (time.Time, bool) {
 	return next, true
 }
 
+// WaitsBetween says whether a waiter waits for a time from lo to hi.
+func (c *fakeClock) WaitsBetween(lo, hi time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, w := range c.waiters {
+		if !w.at.Before(lo) && !w.at.After(hi) {
+			return true
+		}
+	}
+	return false
+}
+
 // Calls counts every call of After so far.
 func (c *fakeClock) Calls() int {
 	c.mu.Lock()

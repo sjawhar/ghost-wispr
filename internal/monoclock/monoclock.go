@@ -8,6 +8,7 @@
 package monoclock
 
 import (
+	"math"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -21,10 +22,37 @@ type Stamp struct {
 	Mono int64
 }
 
-// Now reads both clocks.
-func Now() Stamp {
-	wall := time.Now()
-	return Stamp{Wall: wall, Mono: Read()}
+// Now reads both clocks as one instant (stamp).
+func Now() Stamp { return stamp(time.Now, Read) }
+
+// stampTries bounds the reads of one stamp.
+const stampTries = 10
+
+// stampSpread bounds how far apart a stamp's two readings may lie. Read
+// beside each other they lie about a microsecond apart, but a goroutine can be
+// held up between them, on its way back from the monotonic clock's system
+// call or by the kernel, for milliseconds on a busy machine.
+const stampSpread = 100 * time.Microsecond
+
+// stamp reads the wall clock, then the monotonic clock, then the wall clock
+// again, which bounds how far apart the first two lie. A read whose two wall
+// readings lie more than stampSpread apart is made again, up to stampTries
+// reads, and the read whose readings lie closest is given.
+func stamp(wallNow func() time.Time, monoNow func() int64) Stamp {
+	var best Stamp
+	bestSpread := time.Duration(math.MaxInt64)
+	for range stampTries {
+		wall := wallNow()
+		mono := monoNow()
+		spread := wallNow().Sub(wall)
+		if spread < bestSpread {
+			best, bestSpread = Stamp{Wall: wall, Mono: mono}, spread
+		}
+		if spread <= stampSpread {
+			break
+		}
+	}
+	return best
 }
 
 // Read returns CLOCK_MONOTONIC in nanoseconds, or 0 when it cannot be read.

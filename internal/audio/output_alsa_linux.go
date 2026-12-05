@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 )
 
 // playbackUsesPortAudio says whether the speaker's stream is PortAudio's: not
@@ -148,11 +150,11 @@ func (s *alsaStream) queuedFrames() int {
 // suspended PCM either finds is a break (breaks), as it is when a write finds
 // it.
 func (s *alsaStream) playPosition() (playPosition, bool) {
-	before, ok := monotonicNanos()
-	if !ok {
+	start := monoclock.Now()
+	if start.Mono == 0 {
 		return playPosition{}, false
 	}
-	wall := time.Now()
+	before, wall := start.Mono, start.Wall
 	first := s.pcm.status()
 	second := s.pcm.status()
 	after, ok := monotonicNanos()

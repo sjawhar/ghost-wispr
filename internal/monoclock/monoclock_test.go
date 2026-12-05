@@ -43,3 +43,62 @@ func TestNowReadsTheWallClockBesideIt(t *testing.T) {
 		t.Fatalf("Now().Wall = %v, outside [%v, %v]", got.Wall, before, after)
 	}
 }
+
+// TestNowReadsAgainWhenItsReadingsLieApart fails if Now gives a Stamp whose
+// Wall and Mono may lie further apart than stampSpread when a closer pair
+// could be read, or reads more than stampTries times. A goroutine held up
+// between the two readings, on its way back from the monotonic clock's
+// system call or by the kernel, gave a stamp whose clocks lay 1.6 ms apart
+// (TestOrdinaryStartsAreTimed in CI run 47477826200). The wall clock read
+// again after the monotonic one bounds how far apart they lie; when every
+// read was held up, Now gives the closest.
+func TestNowReadsAgainWhenItsReadingsLieApart(t *testing.T) {
+	held := 2 * time.Millisecond
+	everyRead := make([]time.Duration, stampTries)
+	for k := range everyRead {
+		everyRead[k] = held
+	}
+	everyRead[4] = time.Millisecond // the closest of the held-up reads
+	for _, tc := range []struct {
+		name string
+		gaps []time.Duration // each read's time from its wall reading to the next
+		want int             // the read whose wall and monotonic readings Now gives
+	}{
+		{"the first read is close", []time.Duration{time.Microsecond}, 0},
+		{"the first read was held up", []time.Duration{held, time.Microsecond}, 1},
+		{"a read exactly stampSpread apart", []time.Duration{held, stampSpread}, 1},
+		{"every read was held up", everyRead, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var walls []time.Time
+			at := time.Unix(1_000_000, 0)
+			for _, gap := range tc.gaps {
+				walls = append(walls, at, at.Add(gap))
+				at = at.Add(gap + time.Millisecond)
+			}
+			read := walls
+			wallNow := func() time.Time {
+				if len(read) == 0 {
+					t.Fatalf("Now read the wall clock more than the %d times of %d reads", len(walls), len(tc.gaps))
+				}
+				w := read[0]
+				read = read[1:]
+				return w
+			}
+			monoReads := 0
+			monoNow := func() int64 {
+				monoReads++
+				return int64(monoReads)
+			}
+
+			got := stamp(wallNow, monoNow)
+
+			if want := walls[2*tc.want]; !got.Wall.Equal(want) || got.Mono != int64(tc.want+1) {
+				t.Fatalf("stamp = %v, %d; want read %d's: %v, %d", got.Wall, got.Mono, tc.want, want, tc.want+1)
+			}
+			if len(read) != 0 || monoReads != len(tc.gaps) {
+				t.Fatalf("Now made %d reads and left %d wall readings; want the %d reads, each with its two wall readings", monoReads, len(read), len(tc.gaps))
+			}
+		})
+	}
+}

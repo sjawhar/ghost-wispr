@@ -756,8 +756,9 @@ func (o *Output) stopForTeardown() {
 // endAll ends every playback with err and every speech, cancelled. The caller
 // holds mu.
 func (o *Output) endAll(err error) {
-	now := time.Now()
-	o.nowMono = monoclock.Read()
+	stamp := monoclock.Now()
+	now := stamp.Wall
+	o.nowMono = stamp.Mono
 	for _, in := range o.order {
 		in.end(err)
 		o.endSpeech(in, now, true)
@@ -1198,8 +1199,8 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 		}
 		// When the stream took the frame, before anything that can wait: the
 		// underrun callback, or the Output's lock.
-		took := time.Now()
-		tookMono := monoclock.Read()
+		stamp := monoclock.Now()
+		took, tookMono := stamp.Wall, stamp.Mono
 		if lost := again(); lost > 0 {
 			// The frame and some before it the device discarded: they play
 			// again before the frame counts as taken, and the stream took
@@ -1359,8 +1360,9 @@ func (o *Output) startStream() {
 func (o *Output) next(frame []int16, sum []float32, rate, hist int, idleSince *time.Time) (step mixStep, seq uint64, active bool) {
 	o.lockForMix()
 	defer o.mu.Unlock()
-	now := time.Now()
-	o.nowMono = monoclock.Read()
+	stamp := monoclock.Now()
+	now := stamp.Wall
+	o.nowMono = stamp.Mono
 	if o.closeNow {
 		o.endSpeeches(now, false)
 		return stepClose, 0, false
@@ -1392,8 +1394,9 @@ func (o *Output) next(frame []int16, sum []float32, rate, hist int, idleSince *t
 func (o *Output) closeIdle() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	now := time.Now()
-	o.nowMono = monoclock.Read()
+	stamp := monoclock.Now()
+	now := stamp.Wall
+	o.nowMono = stamp.Mono
 	o.endSpeeches(now, false)
 	for _, in := range o.order {
 		if in.idle() {
@@ -1620,8 +1623,9 @@ func (o *Output) retake(redo []int16, sum []float32) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	back := len(redo)
-	now := time.Now()
-	o.nowMono = monoclock.Read()
+	stamp := monoclock.Now()
+	now := stamp.Wall
+	o.nowMono = stamp.Mono
 	for _, in := range o.order {
 		if !in.cancelled {
 			continue
@@ -1885,7 +1889,7 @@ func (o *Output) dropTimed() {
 // whether it runs, how many frames it was given that it has not yet played
 // (its delay), and the trigger timestamp of its last start, stop, suspend or
 // resume, read between before and after, on CLOCK_MONOTONIC in nanoseconds;
-// wall is the wall clock, read right after before.
+// wall is the wall clock at before: the two are one stamp (monoclock.Now).
 type playPosition struct {
 	running       bool
 	delay         int

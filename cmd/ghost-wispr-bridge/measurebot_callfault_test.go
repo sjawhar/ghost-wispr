@@ -35,12 +35,16 @@ type measureSend struct {
 }
 
 // measureOutput is the measuring bot's audio socket as the measuring bot
-// uses it: the nonces registered and retired, and every send. From
-// blockFrom on (zero: never), each send waits until the clock reaches its
-// deadline and then fails, as a write to a bot that reads nothing does;
-// entered closes at the first such send. A send whose deadline the test's
-// clock never reaches gives up after clockWaitLimit of real time, so a row
-// that fails ends instead of holding the package until its timeout.
+// uses it: the nonces registered and retired, and every send. A send that
+// begins at or after its deadline fails at once, sends nothing and is
+// counted late, as the socket's write fails (audioSocket.SendBotOutput): the
+// bot checks the clock before it sends, but the test's clock can move between
+// that check and the send. From blockFrom on (zero: never), each send waits
+// until the clock reaches its deadline and then fails, as a write to a bot
+// that reads nothing does; entered closes at the first such send. A send
+// whose deadline the test's clock never reaches gives up after
+// clockWaitLimit of real time, so a row that fails ends instead of holding
+// the package until its timeout.
 type measureOutput struct {
 	clk       *fakeClock
 	blockFrom time.Time
@@ -50,6 +54,7 @@ type measureOutput struct {
 	registered []string
 	retired    []string
 	sends      []measureSend
+	late       int
 	enterOnce  sync.Once
 }
 
@@ -73,6 +78,12 @@ var errMeasureWriteDeadline = errors.New("write bot output: deadline passed")
 
 func (o *measureOutput) SendBotOutput(pcm []int16, by time.Time) error {
 	at := o.clk.Now()
+	if !at.Before(by) {
+		o.mu.Lock()
+		o.late++
+		o.mu.Unlock()
+		return errMeasureWriteDeadline
+	}
 	o.mu.Lock()
 	o.sends = append(o.sends, measureSend{at: at, by: by, pcm: slices.Clone(pcm)})
 	o.mu.Unlock()
@@ -92,6 +103,13 @@ func (o *measureOutput) got() []measureSend {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return slices.Clone(o.sends)
+}
+
+// lateSends counts the sends so far that began at or after their deadline.
+func (o *measureOutput) lateSends() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.late
 }
 
 // measureSlot gives slot k of the measuring bot's output in the test's own
@@ -462,14 +480,22 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 	})
 
 	h.advanceTo(end.Add(time.Second))
+	var left time.Time
 	clockWaitFor(t, func() bool {
 		for _, c := range h.api.callsOf("Leave") {
 			if c.ID == measuring {
+				left = c.At
 				return true
 			}
 		}
 		return false
 	}, "the measuring bot's leave at the end time")
+	// Once its leave returns, the bot reads the clock, at a time from the
+	// leave's to now, and reads its record measurePoll later
+	// (deleteWhenEnded). The clock must not move until that wait is on it: a
+	// wait set after the clock moved is for a time the test never reaches.
+	clockWaitFor(t, func() bool { return h.clk.WaitsBetween(left.Add(measurePoll), h.clk.Now().Add(measurePoll)) },
+		"the measuring bot's read %v after its leave", measurePoll)
 	h.api.setBot(measuring, "ended", botEvent{Type: "bot_left_meeting", At: h.clk.Now()})
 	h.advance(5 * time.Second)
 	clockWaitFor(t, func() bool {
@@ -518,9 +544,12 @@ func TestTheMeasuringBotPlaysTheMixAndTypesTheSentinel(t *testing.T) {
 			}
 		}
 		// The clock moved a second at a time for most of the call: the bot
-		// was late for nine slots in ten, and dropped them.
-		if slots := int(end.Sub(playFrom) / measureChunk); sent != len(sends) || unsent != 0 || dropped == 0 || sent+dropped > slots {
-			t.Fatalf("the output line counts %d sent, %d unsent and %d dropped; want the %d sends, none unsent, and drops, all within the %d slots", sent, unsent, dropped, len(sends), slots)
+		// was late for nine slots in ten, and dropped them. A send the clock
+		// overtook between the bot's check and the send failed, as a write
+		// past its deadline does, and counts as unsent.
+		late := out.lateSends()
+		if slots := int(end.Sub(playFrom) / measureChunk); sent != len(sends) || unsent != late || dropped == 0 || sent+unsent+dropped > slots {
+			t.Fatalf("the output line counts %d sent, %d unsent and %d dropped; want the %d sends, the %d begun past their deadline unsent, and drops, all within the %d slots", sent, unsent, dropped, len(sends), late, slots)
 		}
 		for _, raw := range strings.Split(strings.TrimSpace(h.logs.String()), "\n") {
 			var m map[string]any
