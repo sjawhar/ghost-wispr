@@ -15,14 +15,16 @@ func ReadWAV(path string) ([]int16, error) {
 	if err != nil {
 		return nil, err
 	}
-	pcm, err := decodeWAV(data)
+	pcm, err := DecodeWAV(data)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return pcm, nil
 }
 
-func decodeWAV(data []byte) ([]int16, error) {
+// DecodeWAV decodes data, the bytes of a WAV file, as ReadWAV does: it refuses anything but 16 kHz
+// mono 16-bit PCM.
+func DecodeWAV(data []byte) ([]int16, error) {
 	if len(data) < 12 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
 		return nil, errors.New("not a RIFF WAVE file")
 	}

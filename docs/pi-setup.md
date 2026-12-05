@@ -2173,6 +2173,63 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    line, and press Enter once the meeting ends. A session started this way ends 5 minutes after the
    last words Deepgram heard, and the take ends there. Keep the takes, the clips and the meeting on
    the Pi, out of the repository.
+10. The two wake measurements, `ghost-wispr measure wake -mode listener` and `-mode transcript`,
+    each read a corpus of at least 10 h of speech, which `ghost-wispr measure corpus` builds from
+    recordings that a person supplies: it never chooses or synthesizes speech. The listener's
+    speech, the background speech and the call clips are all inputs, and each is a recording of
+    people, so everyone who speaks in it must consent to its use in the measurement. Settle whose
+    recordings may be used, and get that consent, before the build. Keep the inputs and the
+    corpora out of the repository. Every input is a 16 kHz mono 16-bit WAV: the builder refuses any
+    other file, names it and prints the command that converts it,
+    `ffmpeg -i IN -ar 16000 -ac 1 -sample_fmt s16 OUT.wav`. Build on the device that holds the
+    inputs, in a checkout set up as README's "Requirements" and "Setup" say (`make build` writes
+    `./ghost-wispr`). The builder reads nothing of the Pi or the room and sends nothing anywhere.
+    It checks every input before it writes, creates `-out`, which must not exist or lie in an
+    input, only once the corpus is whole, and never changes an input, so a refusal writes nothing.
+    It refuses an input whose bytes changed between its check and its write, a call clip no call
+    holds included, and leaves as it was a directory that appeared at `-out` during the build;
+    build again after either.
+    Each corpus holds a `manifest.json` that names the source of each of its parts.
+    - The listener corpus is speech that holds no start phrase ("Wispr, start recording"), in
+      which people say "and then" often: the measurement's control must hear it at least 10 times.
+      Each directory of WAV files under the inputs is one recording, its files in their sorted
+      order. The corpus keeps each as one stream directory, which the measurement hears as one
+      continuous stream. The builder refuses less than `-min-hours` (10) of speech:
+
+      ```bash
+      ./ghost-wispr measure corpus -mode listener -out listener-corpus speech/meetings speech/podcasts
+      ```
+
+    - The transcript corpus is background speech with staged calls inserted in it. `-background`
+      is a directory of at least `-min-hours` (10) of speech, whose WAV files are one timeline in
+      their sorted path order. It must hold sentences that start with "Whisper", such as "Whisper
+      it quietly.": the measurement's position-off control counts them as false wakes, and the
+      measurement prints `UNKNOWN` when that control counts none. The builder cannot hear words,
+      so it cannot check this; choose the background for it. `-clips` is a directory of call
+      clips, each WAV one staged call: the wake phrase, a spoken key and a description. The
+      builder inserts `-calls` (200) calls, each a clip of its own, spread evenly through the
+      background, each with 1 s of silence before and after it. It refuses fewer than 200 calls,
+      the fewest the measurement reads, and fewer clips than calls. The same inputs give the same
+      corpus:
+
+      ```bash
+      ./ghost-wispr measure corpus -mode transcript -background speech/background -clips speech/calls -out transcript-corpus
+      ```
+
+      The corpus's WAV files, in sorted path order, are one timeline, and its `calls.json` gives
+      the span of each call's clip in seconds from that timeline's start. Its `manifest.json` names
+      the clip of each call, and the background file and the second of it where the call went in.
+
+    Copy the corpora to the Pi as `ghost-wispr`. A 10 h corpus is about 1.2 GB:
+
+    ```bash
+    scp -r listener-corpus transcript-corpus ghost-wispr@ghost-wispr:
+    ```
+
+    On the Pi, the listener corpus is `-audio "$HOME/listener-corpus"` of
+    `ghost-wispr measure wake -mode listener`, and the transcript corpus is
+    `-audio "$HOME/transcript-corpus" -calls "$HOME/transcript-corpus/calls.json"` of
+    `ghost-wispr measure wake -mode transcript`.
 
 ## Accept slice 1
 

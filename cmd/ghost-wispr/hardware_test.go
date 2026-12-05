@@ -77,6 +77,14 @@ func TestCommandsUsageNamesMeasureCutPhrases(t *testing.T) {
 	}
 }
 
+// TestCommandsUsageNamesMeasureCorpus fails if ghost-wispr's help does not
+// name the corpus builder of the two wake measurements.
+func TestCommandsUsageNamesMeasureCorpus(t *testing.T) {
+	if !strings.Contains(commandsUsage, "\n  measure corpus ") {
+		t.Fatalf("commandsUsage does not name measure corpus:\n%s", commandsUsage)
+	}
+}
+
 func TestLightOffSubcommandWithoutDeviceSucceeds(t *testing.T) {
 	original := openBlink1Command
 	openBlink1Command = func(string, string) (indicator.Light, error) { return nil, indicator.ErrNoBlink1 }
