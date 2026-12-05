@@ -885,7 +885,7 @@ func (l *reconnectingLight) failed(err error) error {
 func (l *reconnectingLight) SetRGB(r, g, b uint8) error {
 	l.deviceMu.Lock()
 	defer l.deviceMu.Unlock()
-	red := r == 255 && g == 0 && b == 0
+	red := r == indicator.RecordingRed && g == 0 && b == 0
 	if !red && l.holdRed != nil && l.holdRed() {
 		return nil
 	}
@@ -940,7 +940,7 @@ func (l *reconnectingLight) ReadRGB() (uint8, uint8, uint8, error) {
 	if err != nil {
 		return 0, 0, 0, l.failed(err)
 	}
-	if r != 255 || g != 0 || b != 0 {
+	if r != indicator.RecordingRed || g != 0 || b != 0 {
 		l.offs.Add(1)
 	}
 	return r, g, b, nil
@@ -996,14 +996,14 @@ func (l *reconnectingLight) ConfirmRedWhile(before func() error) error {
 	if l.patternUnchecked {
 		return errLightUnchecked // CheckPattern comes first (EnsureRed)
 	}
-	if err := light.SetRGB(255, 0, 0); err != nil {
+	if err := light.SetRGB(indicator.RecordingRed, 0, 0); err != nil {
 		return l.failed(err)
 	}
 	r, g, b, err := light.ReadRGB()
 	if err != nil {
 		return l.failed(err)
 	}
-	if r != 255 || g != 0 || b != 0 {
+	if r != indicator.RecordingRed || g != 0 || b != 0 {
 		l.offs.Add(1)
 		return fmt.Errorf("%w: it reads %d,%d,%d", indicator.ErrNotRed, r, g, b)
 	}

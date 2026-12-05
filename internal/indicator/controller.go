@@ -28,6 +28,13 @@ var ErrNoBlink1 = errors.New("blink(1) indicator not found")
 // ErrNotRed reports a light that does not read back red after a red write.
 var ErrNotRed = errors.New("recording light does not read back red")
 
+// RecordingRed is LED 1's red channel while the unit records. This control
+// build, never merged, lights 200 in place of 255 and accepts 200 back, so the
+// recorder records with a light that is not exactly red. The acceptance
+// driver's states step must then fail at its first recording state, where
+// `ghost-wispr light-state` reads `other 200,0,0` (c-states-pi's control).
+const RecordingRed uint8 = 200
+
 // ErrBusy reports a blink(1) command that could not get the light: another
 // open of its node, in this process or another, held the node's lock past the
 // wait. A command never gets it for its own handle's other commands, which it
@@ -231,10 +238,10 @@ func (c *Controller) update() {
 
 	var wantRed uint8
 	if c.recording() {
-		wantRed = 255
+		wantRed = RecordingRed
 	}
 	steady, err := c.apply(wantRed)
-	red := wantRed == 255 && err == nil
+	red := wantRed == RecordingRed && err == nil
 	// A check that finds LED 1 not red where the last check left it red is a
 	// consent fault, not a resume.
 	c.showWaiting(red, steady || !c.leftRed)
@@ -334,7 +341,7 @@ func (c *Controller) apply(wantRed uint8) (steady bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	if red != 255 || green != 0 || blue != 0 {
+	if red != RecordingRed || green != 0 || blue != 0 {
 		return false, fmt.Errorf("%w: it reads %d,%d,%d", ErrNotRed, red, green, blue)
 	}
 	return false, nil
