@@ -2110,12 +2110,16 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
       ```
 
    2. The control's own control: start the build with every setting the step needs but one, the
-      loopback microphone, which the Pi's `.env` never gives (the driver refuses a `.env` that routes
-      sound to the loopback):
+      loopback microphone. Its microphone is set to the Jabra (`J75`, the card `mic_device` names),
+      which the build's own settings give over the Pi's `.env`, so a loopback setting the unit would
+      inherit from `.env` cannot satisfy the step:
+
+      <!-- accept_voice_test.sh: states-own-control -->
 
       ```bash
-      deploy/pi/branch-run.sh RUN_ID --env GHOST_WISPR_VOICE_PAUSED_LISTENER=true \
-        --env GHOST_WISPR_VOICE_ENABLED=true --env GHOST_WISPR_VOICE_PAUSED_LISTENER_THREADS=1
+      deploy/pi/branch-run.sh RUN_ID --env GHOST_WISPR_MIC_DEVICE=J75 \
+        --env GHOST_WISPR_VOICE_PAUSED_LISTENER=true --env GHOST_WISPR_VOICE_ENABLED=true \
+        --env GHOST_WISPR_VOICE_PAUSED_LISTENER_THREADS=1
       ```
 
       On the Pi, in the driver's directory, with a person there to answer its first question:
@@ -2128,8 +2132,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
       nothing changed. Any other result means the driver does not check the build's settings, and
       the run in step 4 would show nothing: stop there. End the unit, as "Run a pull request's
       build" says (`systemctl --user stop ghost-wispr-branch.service`).
-   3. Start the build with every setting the step needs, exactly these four (with `--threads N`, the
-      last is `GHOST_WISPR_VOICE_PAUSED_LISTENER_THREADS=N`):
+   3. Start the build with every setting the step needs, exactly these four, the microphone now the
+      loopback (with `--threads N`, the last is `GHOST_WISPR_VOICE_PAUSED_LISTENER_THREADS=N`):
 
       ```bash
       deploy/pi/branch-run.sh RUN_ID --env GHOST_WISPR_MIC_DEVICE=Loopback \

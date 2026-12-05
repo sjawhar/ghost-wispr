@@ -3754,6 +3754,36 @@ done
 launch_person states-unit-light-dim light-dim -- $states_args $unit_flag
 # shellcheck disable=SC2086
 launch states-unit-inactive pass '' -- $states_args $unit_flag
+# The runbook's own control of the states control, as docs/pi-setup.md gives it (the --env settings of
+# the block after its accept_voice_test.sh marker), with a .env that routes the microphone to the
+# loopback, as a run left unrestored would; the unit inherits the .env (Sol's review of #245 at
+# f1d11177). The documented settings must still leave the build without the loopback microphone.
+documented_control_settings() {
+  local text word next=false
+  local -a words
+  text=$(awk -v marker='<!-- accept_voice_test.sh: states-own-control -->' '
+    { line = $0; sub(/^ +/, "", line) }
+    line == marker { found = 1; next }
+    found && !capture && line == "```bash" { capture = 1; next }
+    capture && line == "```" { exit }
+    capture { print line }
+  ' "$repo_root/docs/pi-setup.md")
+  read -ra words <<<"${text//$'\\\n'/ }"
+  for word in "${words[@]}"; do
+    if [[ $next == true ]]; then
+      printf '%s\n' "$word"
+      next=false
+    elif [[ $word == --env ]]; then
+      next=true
+    fi
+  done
+}
+documented_control=$(documented_control_settings)
+[[ -n $documented_control ]] \
+  || check_failed "docs/pi-setup.md has no --env setting in a bash block after <!-- accept_voice_test.sh: states-own-control -->"
+branch_env[states-unit-documented-control]=$documented_control
+# shellcheck disable=SC2086
+launch_person states-unit-documented-control pass "$original_env"$'\nGHOST_WISPR_MIC_DEVICE=Loopback' -- $states_args $unit_flag
 # Under --unit, only states and the read-only steps run (reach, holder-cases, tts-first-audio):
 # every other step runs against the release after the merge, and prints UNKNOWN naming itself
 # before any change (after six rounds of review of #245).
@@ -4756,6 +4786,14 @@ expect_line states-unit-different 'UNKNOWN: states: ghost-wispr-branch.service r
 expect_no_line states-unit-different 'Sentinel7f3a'
 expect_no_line states-unit-different 'restore:'
 expect_untouched states-unit-different
+# The runbook's own control, with Loopback inherited from the .env: one UNKNOWN for the microphone,
+# exit 2, nothing changed.
+expect_rc states-unit-documented-control 2
+expect_line states-unit-documented-control 'UNKNOWN: states: ghost-wispr-branch.service runs with GHOST_WISPR_MIC_DEVICE set to another value; the step needs GHOST_WISPR_MIC_DEVICE=Loopback'
+[[ $(grep -c '^UNKNOWN: ' "$root/states-unit-documented-control/out") == 1 ]] \
+  || check_failed "states-unit-documented-control: want one UNKNOWN line, for the microphone; output: $(tr '\n' '|' <"$root/states-unit-documented-control/out")"
+expect_no_line states-unit-documented-control 'restore:'
+expect_untouched states-unit-documented-control
 expect_rc states-unit-inactive 2
 expect_line states-unit-inactive 'UNKNOWN: ghost-wispr-branch.service is not active (systemctl --user is-active reads inactive)'
 expect_no_line states-unit-inactive 'restore:'

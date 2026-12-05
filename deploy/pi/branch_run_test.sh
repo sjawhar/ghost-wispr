@@ -789,10 +789,22 @@ for noncharacter in $'\xef\xb7\x90' $'\xef\xbf\xbf' $'\xf4\x8f\xbf\xbf'; do
   grep -Fq 'its value is not UTF-8 text' "$work/out" || fail "the refusal of a noncharacter does not say why: $(<"$work/out")"
 done
 
+# Byte sequences that are not UTF-8 though glibc's iconv passes some of them (Sol's review of #245 at
+# f1d11177): U+110000 (F4 90 80 80), five- and six-byte forms, a UTF-16 surrogate (U+D800, ED A0 80),
+# and an overlong form of / (C0 AF).
+for invalid in $'\xf4\x90\x80\x80' $'\xf8\x88\x80\x80\x80' $'\xfc\x84\x80\x80\x80\x80' $'\xed\xa0\x80' $'\xc0\xaf'; do
+  rc=0
+  run_script "$run_id" --env "GHOST_WISPR_NOTE=a${invalid}z sentinel-iv" || rc=$?
+  ((rc == 2)) || fail "[a value with the bytes $(printf '%s' "$invalid" | od -An -tx1)]: exit $rc, want 2: $(<"$work/out")"
+  [[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "a value that is not UTF-8 reached the Pi or GitHub"
+  ! grep -Fq 'sentinel-iv' "$work/out" || fail "the refusal of a value that is not UTF-8 printed the value: $(<"$work/out")"
+  grep -Fq 'its value is not UTF-8 text' "$work/out" || fail "the refusal of a value that is not UTF-8 does not say why: $(<"$work/out")"
+done
+
 start_case 'UTF-8 text that is not ASCII reaches the build byte for byte'
-# The control of the refusals above: accented letters, a symbol, U+FEFF and an emoji are text
-# systemd's environment file holds.
-readonly unicode_value=$'café ✓ \xef\xbb\xbf \xf0\x9f\x98\x80'
+# The control of the refusals above: accented letters, a symbol, U+FEFF, an emoji and U+10FFFD, the
+# highest code point that is no noncharacter, are text systemd's environment file holds.
+readonly unicode_value=$'café ✓ \xef\xbb\xbf \xf0\x9f\x98\x80 \xf4\x8f\xbf\xbd'
 run_script "$run_id" --env "GHOST_WISPR_NOTE=$unicode_value" || fail "exit $?: $(<"$work/out")"
 read_back=$(systemd_reads "$settings_file") || fail "systemd cannot read $settings_file: $(cat -- "$settings_file")"
 [[ $read_back == "GHOST_WISPR_NOTE=$unicode_value" ]] || fail "systemd reads [$read_back] from $settings_file, not the value byte for byte"

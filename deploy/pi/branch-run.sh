@@ -43,12 +43,17 @@ usage_error() {
   exit 2
 }
 
-# systemd_text VALUE: VALUE is text systemd's environment file holds: UTF-8 (iconv), with no Unicode
-# noncharacter, which systemd's UTF-8 check refuses too (src/basic/utf8.c, unichar_is_valid):
-# U+FDD0 to U+FDEF, and U+FFFE and U+FFFF in every plane, as their UTF-8 bytes.
+# utf8_pattern: a string of UTF-8 characters, as RFC 3629 gives them: no overlong form, no UTF-16
+# surrogate (U+D800 to U+DFFF), nothing above U+10FFFF and no five- or six-byte form, which glibc's
+# iconv passes. Matched byte by byte, in the C locale.
+readonly utf8_pattern=$'^([\x01-\x7f]|[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee\xef][\x80-\xbf][\x80-\xbf]|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf][\x80-\xbf]|[\xf1-\xf3][\x80-\xbf][\x80-\xbf][\x80-\xbf]|\xf4[\x80-\x8f][\x80-\xbf][\x80-\xbf])*$'
+
+# systemd_text VALUE: VALUE is text systemd's environment file holds: UTF-8 (utf8_pattern), with no
+# Unicode noncharacter, which systemd's UTF-8 check refuses too (src/basic/utf8.c,
+# unichar_is_valid): U+FDD0 to U+FDEF, and U+FFFE and U+FFFF in every plane, as their UTF-8 bytes.
 systemd_text() {
   local LC_ALL=C
-  printf '%s' "$1" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || return 1
+  [[ $1 =~ $utf8_pattern ]] || return 1
   [[ $1 != *$'\xef\xb7'[$'\x90'-$'\xaf']* && $1 != *$'\xef\xbf'[$'\xbe\xbf']* \
     && $1 != *[$'\xf0'-$'\xf4'][$'\x8f\x9f\xaf\xbf']$'\xbf'[$'\xbe\xbf']* ]]
 }
@@ -68,8 +73,6 @@ while (($# > 0)); do
         || usage_error "--env $(printf '%q' "$key"): not a plain name (letters, digits and _, not first a digit)"
       [[ $value != *$'\n'* && $value != *$'\r'* ]] \
         || usage_error "--env $key: its value holds a line break (a line feed or a carriage return), which a line of an environment file cannot hold"
-      command -v iconv >/dev/null \
-        || usage_error "--env $key: iconv, which checks that the value is UTF-8 text, is not installed"
       systemd_text "$value" \
         || usage_error "--env $key: its value is not UTF-8 text systemd's environment file holds: an invalid byte sequence, or a Unicode noncharacter such as U+FDD0 or U+FFFF"
       # shellcheck disable=SC2016 # sed's expression, not the shell's.
