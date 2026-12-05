@@ -617,6 +617,26 @@ counted at least 10 hits in it. Without them the run prints UNKNOWN.
 release ships `THIRD_PARTY_NOTICES.md`, which carries the licence and notice texts of the code and
 model the listener links, whole.
 
+`ghost-wispr measure labels -audio meeting.wav -vendors deepgram` scores Deepgram's speaker labels
+on a recorded meeting against hand labels, with the same recorder status checks: it reads
+`-status-url` before it reads the labels or the audio and every 30 s while it streams, and prints
+what it collected and UNKNOWN when recording starts or a read fails. It streams the meeting (16 kHz
+mono 16-bit WAV) to Deepgram in real time with the recorder's live options over two sockets: the
+second takes the audio from the start of the 100 ms frame that holds the meeting's middle, as a
+reconnect would. It prints DER (diarization error rate) as missed speech, false alarm and speaker
+confusion, each a share of the hand-labelled speaker-time, in which two people speaking at once
+count twice; only Deepgram's final words enter it. For each speaker it prints the label of each of
+their turns before and after the reconnect. It passes when confusion is at most 15 % and every
+speaker keeps one label across a pause and across the reconnect; a word with no speaker keeps none.
+The hand labels are `-labels FILE`, by default `meeting.wav.labels.json` beside the audio: a JSON
+array, or `{"segments": [...]}`, of stretches such as
+`{"speaker": "A", "from": 0.0, "to": 3.0, "control": true}`, in seconds from the meeting's start,
+for 4 to 8 speakers. Give each turn its own stretch, so a gap between two of a speaker's stretches
+is a pause. At least one stretch is a control, `"control": true`: one speaker alone, which no other
+speaker's stretch overlaps. It must get exactly one label, or Deepgram's score is not trusted and
+the run prints UNKNOWN. So does a run in which a speaker has no two labelled turns on one side of
+the reconnect, or no labelled turn on each side of it.
+
 ## Meeting voice
 
 With `voice.enabled`, people in the room can ask Wispr about the work tracked in Dispatch. They

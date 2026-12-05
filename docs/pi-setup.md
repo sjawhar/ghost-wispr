@@ -1924,6 +1924,39 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      each quiet and with `--speech` played in, and passes when the listener's share of one core is
      at most 25 % in both. `--threads 4` runs the spotter on four threads: the check's control,
      whose reading must be at least twice the one-thread reading.
+7. The speaker labels' measurement scores Deepgram's speaker labels on a recorded meeting against
+   hand labels. Run it on the Pi as `ghost-wispr`, with the unit paused and no session active. The
+   command below runs it in the directory and with the environment that
+   `deploy/pi/files/ghost-wispr.service` gives the recorder, so it reads the unit's config, its
+   `.env` and its Deepgram key as the recorder does:
+
+   ```bash
+   XDG_RUNTIME_DIR=/run/user/$(id -u) systemd-run --user --wait --pipe --quiet \
+     --property=WorkingDirectory=/opt/ghost-wispr --property=EnvironmentFile=/opt/ghost-wispr/.env \
+     /opt/ghost-wispr/ghost-wispr measure labels -audio "$HOME/meeting.wav" -vendors deepgram
+   ```
+
+   The meeting is a 16 kHz mono 16-bit WAV of 4 to 8 people. Its hand labels are
+   `meeting.wav.labels.json` beside it, or the file `-labels` names: a JSON array, or
+   `{"segments": [...]}`, of stretches such as
+   `{"speaker": "A", "from": 0.0, "to": 3.0, "control": true}`, in seconds from the meeting's start.
+   Give each turn of a speaker its own stretch, so a gap between two of their stretches is a pause.
+   At least one stretch carries `"control": true`: one speaker alone, which no other speaker's
+   stretch overlaps. Each speaker needs two turns on one side of the meeting's middle, and a turn on
+   each side of it; a turn that crosses the middle counts on both sides.
+
+   It reads `/api/status` (`-status-url` changes the address) before it reads the labels or the
+   audio, and every 30 s while it streams; when recording starts or a read fails, it prints the
+   audio sent and the final words collected, then `UNKNOWN`. It streams the meeting to Deepgram in
+   real time, so it takes as long as the meeting, with the recorder's live options, over two
+   sockets: the second takes the audio from the start of the 100 ms frame that holds the middle, as
+   a reconnect would. It prints DER (diarization error rate) as missed speech, false alarm and
+   speaker confusion, each a share of the hand-labelled speaker-time, from Deepgram's final words
+   only, then for each speaker the label of each turn before and after the reconnect, and whether
+   the speaker kept one label across a pause and across the reconnect. `PASS` needs confusion of at
+   most 15 % and every speaker keeping one label across both; a word with no speaker keeps none.
+   `UNKNOWN` means a control stretch got no label or more than one, so Deepgram's score is not
+   trusted, or a speaker's labels could not be compared.
 
 ## Accept slice 1
 

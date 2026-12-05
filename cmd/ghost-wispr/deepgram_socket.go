@@ -41,6 +41,17 @@ var errDeepgramSocketClosed = errors.New("deepgram socket closed")
 // within its wait: the socket forced the close, so final results may be lost.
 var errDeepgramCloseDeadline = errors.New("deepgram did not close the stream before the deadline")
 
+// errDeepgramCloseStreamFailed is a graceful close whose CloseStream request
+// could not be sent: Deepgram never got the request to return its final
+// results, so they may be missing even though the close ended in time.
+var errDeepgramCloseStreamFailed = errors.New("deepgram's CloseStream request could not be sent")
+
+// errDeepgramStreamIncomplete is a graceful close that ended without
+// Deepgram closing the stream normally: the socket was aborted first, as by a
+// failed write, or Deepgram closed it with an error. Its final results may be
+// missing.
+var errDeepgramStreamIncomplete = errors.New("deepgram did not close the stream normally")
+
 // deepgramOptOut keeps a socket's audio and transcripts out of Deepgram's
 // Model Improvement Program, which may otherwise keep them after processing,
 // for training. The SDK's LiveTranscriptionOptions has no field for
@@ -69,7 +80,14 @@ type deepgramSocket struct {
 	// ended says CloseStream went out on a graceful close: every write after
 	// it fails, so audio sent after it goes to the next socket (CloseGracefully).
 	ended atomic.Bool
-	done  chan struct{}
+	// closedNormally says Deepgram closed the stream with a normal close
+	// before the socket aborted it: the one end of a stream CloseGracefully
+	// counts as complete.
+	closedNormally atomic.Bool
+	// writeErr is the first write that failed and so aborted the socket,
+	// under writeMu, for CloseGracefully to say why a stream is incomplete.
+	writeErr error
+	done     chan struct{}
 
 	// A Configure waits for Deepgram's answer before the next is sent
 	// (Deepgram refuses a second, CONFIGURE_ALREADY_PENDING): configWant is
@@ -296,9 +314,13 @@ func (s *deepgramSocket) Close() error {
 // sent first (the write lock). All of it takes at most wait: then the
 // connection is closed whatever is under way, so a stalled peer, or a write
 // stuck on one, never holds it longer, and the close returns
-// errDeepgramCloseDeadline: final results may be missing. It replaces a
-// healthy socket after an options change (transcribe.GracefulCloser); Close
-// ends a failed one.
+// errDeepgramCloseDeadline: final results may be missing. The close is
+// complete, and returns nil, only when Deepgram closed the stream normally
+// before the socket aborted it; otherwise final results may be missing too,
+// and it returns errDeepgramCloseStreamFailed when CloseStream could not be
+// sent, else errDeepgramStreamIncomplete, with the failed write that aborted
+// the socket when one did. It replaces a healthy socket after an options
+// change (transcribe.GracefulCloser); Close ends a failed one.
 func (s *deepgramSocket) CloseGracefully(wait time.Duration) error {
 	var expired atomic.Bool
 	bound := time.AfterFunc(wait, func() {
@@ -306,15 +328,27 @@ func (s *deepgramSocket) CloseGracefully(wait time.Duration) error {
 		s.abort()
 	})
 	defer bound.Stop()
-	if s.endStream() {
+	sent, sendErr := s.endStream()
+	if sent {
 		<-s.done
 	}
 	s.abort()
 	<-s.done
-	if expired.Load() {
+	switch {
+	case expired.Load():
 		return errDeepgramCloseDeadline
+	case sendErr != nil:
+		return fmt.Errorf("%w: %w", errDeepgramCloseStreamFailed, sendErr)
+	case s.closedNormally.Load():
+		return nil
 	}
-	return nil
+	s.writeMu.Lock()
+	writeErr := s.writeErr
+	s.writeMu.Unlock()
+	if writeErr != nil {
+		return fmt.Errorf("%w: %w", errDeepgramStreamIncomplete, writeErr)
+	}
+	return errDeepgramStreamIncomplete
 }
 
 // UseStream hands the socket's messages on with stream, the stream its
@@ -330,22 +364,23 @@ func (s *deepgramSocket) UseStream(stream *transcribe.Stream) {
 // write lock: a write in progress goes out first, and audio a writer sends
 // after it would reach a stream Deepgram has finished, so it fails instead and
 // the client sends it on the next socket. It reports whether CloseStream went
-// out.
-func (s *deepgramSocket) endStream() bool {
+// out, and the error that kept it from going out; a socket already closed or
+// ended sends nothing and returns no error.
+func (s *deepgramSocket) endStream() (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if s.closed.Load() || s.ended.Swap(true) {
-		return false
+		return false, nil
 	}
 	if err := s.conn.SetWriteDeadline(time.Now().Add(s.timeout)); err != nil {
-		s.abort()
-		return false
+		s.writeFailed(err)
+		return false, err
 	}
 	if err := s.conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"CloseStream"}`)); err != nil {
-		s.abort()
-		return false
+		s.writeFailed(err)
+		return false, err
 	}
-	return true
+	return true, nil
 }
 
 func (s *deepgramSocket) write(messageType int, data []byte) error {
@@ -355,14 +390,24 @@ func (s *deepgramSocket) write(messageType int, data []byte) error {
 		return errDeepgramSocketClosed
 	}
 	if err := s.conn.SetWriteDeadline(time.Now().Add(s.timeout)); err != nil {
-		s.abort()
+		s.writeFailed(err)
 		return err
 	}
 	if err := s.conn.WriteMessage(messageType, data); err != nil {
-		s.abort()
-		return fmt.Errorf("deepgram write: %w", err)
+		err = fmt.Errorf("deepgram write: %w", err)
+		s.writeFailed(err)
+		return err
 	}
 	return nil
+}
+
+// writeFailed keeps the first failed write, under writeMu, and aborts the
+// socket: a failed write leaves the stream incomplete.
+func (s *deepgramSocket) writeFailed(err error) {
+	if s.writeErr == nil {
+		s.writeErr = err
+	}
+	s.abort()
 }
 
 // abort closes the connection at once: a reset, so no unsent audio keeps the
@@ -398,10 +443,15 @@ func (s *deepgramSocket) read() {
 	for {
 		messageType, message, err := s.conn.ReadMessage()
 		if err != nil {
-			if !s.closed.Load() && !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
-				logSocketEnd(err)
-				if reporter, ok := s.callback.(interface{ SocketClosed(error) }); ok {
-					reporter.SocketClosed(err)
+			normal := websocket.IsCloseError(err, websocket.CloseNormalClosure)
+			if !s.closed.Load() {
+				if normal {
+					s.closedNormally.Store(true)
+				} else {
+					logSocketEnd(err)
+					if reporter, ok := s.callback.(interface{ SocketClosed(error) }); ok {
+						reporter.SocketClosed(err)
+					}
 				}
 			}
 			s.abort()
