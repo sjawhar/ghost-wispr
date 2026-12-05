@@ -11,14 +11,16 @@
 # not a successful pull_request run of that workflow; it downloads the run's artifact
 # ghost-wispr-linux-arm64 and checks the binary ghost-wispr-linux-arm64 in it against the
 # artifact's ghost-wispr-linux-arm64.sha256. Over SSH as ghost-wispr it copies the binary to the Pi,
-# into $XDG_RUNTIME_DIR/ghost-wispr-branch/ (memory, gone at a reboot), checks the copy, and checks
-# that the binary runs (help). Only then does it stop ghost-wispr.service and start the binary as
-# the transient user unit ghost-wispr-branch: the one Ghost Wispr process, with the release's
-# config, data directory, environment and listener. The unit stops after 2 hours (RuntimeMaxSec),
-# and at its stop, whatever ended it, it turns the light off and starts ghost-wispr.service again
-# (ExecStopPost). It conflicts with ghost-wispr.service, so a start of the release, as by the
-# nightly update, ends it. It refuses while the callfault build runs (callfault-run.sh), which
-# takes the release's place too. It touches nothing else on the Pi.
+# into a file of its own in $XDG_RUNTIME_DIR/ghost-wispr-branch/ (memory, gone at a reboot). On the
+# Pi it takes the lock of the temporary units (pi-lib.sh), checks the copy, moves it into place and
+# checks that the binary runs (help). Only then does it stop ghost-wispr.service and start the
+# binary as the transient user unit ghost-wispr-branch: the one Ghost Wispr process, with the
+# release's config, data directory, environment and listener. The unit stops after 2 hours
+# (RuntimeMaxSec), and at its stop, whatever ended it, it turns the light off and starts
+# ghost-wispr.service again (ExecStopPost). It conflicts with ghost-wispr.service, so a start of the
+# release, as by the nightly update, ends it. It refuses while the callfault build runs
+# (callfault-run.sh), which takes the release's place too, or while another run, of either script,
+# holds the lock. It touches nothing else on the Pi.
 #
 # Exit status: 0 when the build started, 1 when the run was refused or failed (the line says what,
 # if anything, changed), 2 for a usage error.
@@ -87,9 +89,10 @@ built="${pr:+pull request #$pr, }branch $branch, head commit $head_sha"
 
 # A run that already takes the release's place, this script's or callfault-run.sh's, and a recorder
 # that records a session or holds a call, are refused before anything is downloaded: the stop would
-# end the session's recording, or drop the call's link, and the bot would leave the meeting. The
-# busy rule is update.sh's; the Pi's side reads both again just before the stop, as the download
-# takes a while.
+# end the session's recording, or drop the call's link, and the bot would leave the meeting. A
+# temporary unit in any state but inactive or failed takes the release's place, or is starting or
+# stopping. The busy rule is update.sh's; the Pi's side reads both again just before the stop, as
+# the download takes a while.
 # shellcheck disable=SC2016 # The Pi's shell expands it.
 units=$(ssh -n "${SSH_OPTIONS[@]}" "$PI" \
   'XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} systemctl --user is-active ghost-wispr-branch.service ghost-wispr-callfault.service' 2>"$tmp/err") || true
@@ -97,10 +100,10 @@ mapfile -t unit_states <<<"$units"
 branch_state=${unit_states[0]:-} fault_state=${unit_states[1]:-}
 [[ -n $branch_state && -n $fault_state ]] \
   || fail "cannot read whether a run takes the release's place on $PI_HOST: $(tail -n 1 "$tmp/err"); nothing was changed"
-[[ $branch_state != active ]] \
-  || fail "ghost-wispr-branch.service already runs on $PI_HOST; nothing was changed. Stop it first (docs/pi-setup.md, \"Run a pull request's build\")"
-[[ $fault_state != active ]] \
-  || fail "ghost-wispr-callfault.service runs the callfault build on $PI_HOST; nothing was changed. Wait for its end, or stop it (docs/pi-setup.md, \"Run the callfault build\")"
+[[ $branch_state == inactive || $branch_state == failed ]] \
+  || fail "ghost-wispr-branch.service already runs on $PI_HOST (it is $branch_state); nothing was changed. Stop it first (docs/pi-setup.md, \"Run a pull request's build\")"
+[[ $fault_state == inactive || $fault_state == failed ]] \
+  || fail "ghost-wispr-callfault.service already runs on $PI_HOST (it is $fault_state); nothing was changed. Wait for its end, or stop it (docs/pi-setup.md, \"Run the callfault build\")"
 recorder=$(ssh -n "${SSH_OPTIONS[@]}" "$PI" curl -fsS --max-time 10 http://127.0.0.1:8080/api/status 2>"$tmp/err") \
   || fail "cannot read the recorder's status from GET /api/status on $PI_HOST: $(tail -n 1 "$tmp/err"); nothing was changed"
 busy=$(jq -r "$PI_LIB_BUSY_REASON_FILTER" <<<"$recorder" 2>/dev/null) || busy='status unreadable'
@@ -117,21 +120,29 @@ sum=$(sha256sum <"$tmp/artifact/$ASSET" | cut -d' ' -f1)
 [[ $name == "$ASSET" && $want =~ ^[0-9a-f]{64}$ && $sum == "$want" ]] \
   || fail "$ASSET of run $run_id has sha256 $sum, and does not match its .sha256 (${want:-none} ${name:-}); nothing was changed"
 
-# The copy, into the Pi's runtime directory for the user, beside nothing of the release.
+# The copy, into the Pi's runtime directory for the user, beside nothing of the release: a file of
+# its own, which the Pi's mktemp names and the copy prints, so no other run's copy lands in it and
+# the Pi's side checks and starts these bytes alone. A copy that a run left there over an hour ago,
+# as when its link to the Pi broke, goes first.
 # shellcheck disable=SC2016 # The Pi's shell expands these.
-ssh "${SSH_OPTIONS[@]}" "$PI" \
-  'umask 077 && d=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ghost-wispr-branch && mkdir -p "$d" && cat >"$d/ghost-wispr.new"' \
-  <"$tmp/artifact/$ASSET" 2>"$tmp/err" \
+copy='umask 077 && d=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ghost-wispr-branch && mkdir -p "$d"'\
+' && { find "$d" -maxdepth 1 -name "upload.*" -mmin +60 -delete || true; }'\
+' && f=$(mktemp "$d/upload.XXXXXXXXXX") && { cat >"$f" || { rm -f -- "$f"; false; }; } && echo "${f##*/}"'
+# shellcheck disable=SC2029 # $copy is the Pi's command, built above on purpose.
+upload=$(ssh "${SSH_OPTIONS[@]}" "$PI" "$copy" <"$tmp/artifact/$ASSET" 2>"$tmp/err") \
   || fail "cannot copy $ASSET to $PI_HOST: $(tail -n 1 "$tmp/err"); ghost-wispr.service was not stopped"
+[[ $upload =~ ^upload\.[A-Za-z0-9]{10}$ ]] \
+  || fail "the copy to $PI_HOST answered no name of its file (${upload:-none}); ghost-wispr.service was not stopped"
 
-# The Pi's side. It refuses while a run takes the release's place, when the copy differs from the
-# run's binary or the binary does not run, and when the recorder became busy during the download,
-# read just before the stop with the same rule (its text sent as the script's first line); only then
-# does it stop the release and start the unit. A stop that fails, or a unit that does not start,
-# leaves the release started again, and says so.
+# The Pi's side. It takes the lock of the temporary units, and holds it to its end, or refuses while
+# another run holds it. It refuses while a run takes the release's place, when the copy differs from
+# the run's binary or the binary does not run, and when the recorder became busy during the
+# download, read just before the stop with the same rule (its text sent as the script's first line);
+# only then does it stop the release and start the unit. A stop that fails, or a unit that does not
+# start, leaves the release started again, and says so.
 status=0
 {
-  printf 'busy_filter=%q\n' "$PI_LIB_BUSY_REASON_FILTER"
+  printf 'busy_filter=%q\nlock=%q\n' "$PI_LIB_BUSY_REASON_FILTER" "$PI_LIB_TEMPORARY_UNIT_LOCK"
   cat <<'REMOTE'
 set -euo pipefail
 # The rest of this script is this shell's input: each command below that could read its input reads
@@ -140,25 +151,42 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 dir=$XDG_RUNTIME_DIR/ghost-wispr-branch
 binary=$dir/ghost-wispr
 sum=$1
-if systemctl --user is-active --quiet ghost-wispr-branch.service </dev/null; then
-  rm -f -- "$dir/ghost-wispr.new"
-  echo "ghost-wispr-branch.service already runs; ghost-wispr.service was not touched" >&2
+upload=$dir/$2
+# The lock, on descriptor 9 until this script ends: from the check of both temporary units, through
+# the copy's check and its move into place, to the unit's start. Another run, of either script, that
+# holds it is starting its own unit.
+exec 9>"$XDG_RUNTIME_DIR/$lock"
+if ! flock -n 9; then
+  rm -f -- "$upload"
+  echo "another run holds the lock $XDG_RUNTIME_DIR/$lock while it starts its build in the release's place; ghost-wispr.service was not touched" >&2
   exit 1
 fi
-if systemctl --user is-active --quiet ghost-wispr-callfault.service </dev/null; then
-  rm -f -- "$dir/ghost-wispr.new"
-  echo "ghost-wispr-callfault.service runs; ghost-wispr.service was not touched" >&2
-  exit 1
-fi
-if [[ $(sha256sum <"$dir/ghost-wispr.new" | cut -d' ' -f1) != "$sum" ]]; then
-  rm -f -- "$dir/ghost-wispr.new"
+# A temporary unit in any state but inactive or failed takes the release's place, or is starting
+# or stopping.
+for unit in ghost-wispr-branch ghost-wispr-callfault; do
+  state=$(systemctl --user is-active "$unit.service" </dev/null) || true
+  if [[ -z $state ]]; then
+    rm -f -- "$upload"
+    echo "cannot read the state of $unit.service; ghost-wispr.service was not touched" >&2
+    exit 1
+  fi
+  if [[ $state != inactive && $state != failed ]]; then
+    rm -f -- "$upload"
+    echo "$unit.service already runs (it is $state); ghost-wispr.service was not touched" >&2
+    exit 1
+  fi
+done
+# The copy, checked and moved into place under the lock: the unit runs these bytes.
+if [[ $(sha256sum <"$upload" | cut -d' ' -f1) != "$sum" ]]; then
+  rm -f -- "$upload"
   echo "the copy on the Pi is not the run's binary (sha256 $sum); ghost-wispr.service was not stopped" >&2
   exit 1
 fi
-chmod 0700 "$dir/ghost-wispr.new"
-mv -f -- "$dir/ghost-wispr.new" "$binary"
-# The binary runs on the Pi before anything stops: `help` runs no recorder.
-if ! "$binary" help </dev/null >/dev/null 2>"$dir/check.err"; then
+chmod 0700 "$upload"
+mv -f -- "$upload" "$binary"
+# The binary runs on the Pi before anything stops: `help` runs no recorder. It does not get the
+# lock's descriptor, so nothing it leaves running holds the lock.
+if ! "$binary" help </dev/null >/dev/null 2>"$dir/check.err" 9>&-; then
   echo "the pull request's build does not run on the Pi: $(tail -n 1 "$dir/check.err"); ghost-wispr.service was not stopped" >&2
   exit 1
 fi
@@ -189,7 +217,7 @@ if ! systemd-run --user --unit=ghost-wispr-branch --collect --quiet \
   exit 1
 fi
 REMOTE
-} | ssh "${SSH_OPTIONS[@]}" "$PI" bash -s -- "$want" || status=$?
+} | ssh "${SSH_OPTIONS[@]}" "$PI" bash -s -- "$want" "$upload" || status=$?
 ((status == 0)) || fail "the pull request's build did not start on $PI_HOST (exit $status); the line above says what changed"
 
 printf 'branch-run: ghost-wispr-branch.service runs the build of run %s: %s\n' "$run_id" "$built"

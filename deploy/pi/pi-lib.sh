@@ -2,13 +2,14 @@
 # pi-lib.sh: the functions that deploy/pi/update.sh and deploy/pi/provision.sh share: the durable
 # write of a file, the config renderer, the .env filter, the override and drop-in checks, and the
 # drift checks of the bootstrap files and Tailscale Serve. deploy/pi/accept-voice.sh uses the
-# durable write too. Each script sources the pi-lib.sh beside it, and update.sh.prev sources
-# pi-lib.sh.prev, so an old script never runs on a new library. Sourcing it runs nothing. It defines
-# no fail and makes no variable readonly, since each script that sources it defines its own fail and
-# readonly settings. Each local variable of its functions starts with pl_: bash refuses a local
-# whose name is readonly in the caller ("local: NAME: readonly variable"), and provision.sh makes
-# lower-case names readonly. The checks that read ghost-wispr's user manager run systemctl --user,
-# so they need the user's XDG_RUNTIME_DIR.
+# durable write too, and deploy/pi/callfault-run.sh and deploy/pi/branch-run.sh use the busy rule
+# and the lock of the temporary units. Each script sources the pi-lib.sh beside it, and
+# update.sh.prev sources pi-lib.sh.prev, so an old script never runs on a new library. Sourcing it
+# runs nothing. It defines no fail and makes no variable readonly, since each script that sources it
+# defines its own fail and readonly settings. Each local variable of its functions starts with pl_:
+# bash refuses a local whose name is readonly in the caller ("local: NAME: readonly variable"), and
+# provision.sh makes lower-case names readonly. The checks that read ghost-wispr's user manager run
+# systemctl --user, so they need the user's XDG_RUNTIME_DIR.
 
 # The .env variables Ghost Wispr no longer reads, each of which a start warns about: the Envoy
 # webhook signing key an earlier provisioner wrote, and the variables of the settings that providers
@@ -35,6 +36,14 @@ PI_LIB_RECORDER_STATUS_FILTER='type == "object" and (.active_session_id | type =
 # Serve, which carries the page and /call, may not be reset under it (provision.sh's Serve apply).
 # shellcheck disable=SC2034 # update.sh and provision.sh, which source this file, read it.
 PI_LIB_BUSY_REASON_FILTER='if .active_session_id != "" then "active session" elif .call == null then empty elif (.call | type) != "object" then "call unknown" elif .call.state != "none" then "call \(.call.state // "unknown")" else empty end'
+# The lock that each run of a temporary unit takes on the Pi, a file of this name in ghost-wispr's
+# XDG_RUNTIME_DIR. The temporary units are callfault-run.sh's ghost-wispr-callfault and
+# branch-run.sh's ghost-wispr-branch: each runs a build in ghost-wispr.service's place, for at most
+# 2 hours. A run takes the lock, or refuses when another run holds it, before its last check of
+# both units on the Pi, and holds it through its copy's check and move into place, the release's
+# stop and its own unit's start; so no two runs replace the release at once.
+# shellcheck disable=SC2034 # callfault-run.sh and branch-run.sh, which source this file, read it.
+PI_LIB_TEMPORARY_UNIT_LOCK=ghost-wispr-temporary-unit.lock
 # The transient system units that a provisioning run is (provision.sh): the run itself, and the
 # detached tailnet join it starts. systemd starts a unit of each name once at a time, so a second
 # run cannot start while the first runs, and the end of a run, however it comes, ends every process

@@ -4,13 +4,18 @@
 # that release's published .sha256; it stops ghost-wispr.service, then starts the binary as the
 # transient user unit ghost-wispr-callfault, with RuntimeMaxSec=2h and an ExecStopPost that starts
 # ghost-wispr.service again; so the release's service runs again when the fault build exits, and
-# when the unit reaches its 2 hours. Each refusal changes nothing on the Pi.
+# when the unit reaches its 2 hours. Each refusal changes nothing on the Pi. Each copy to the Pi is
+# a file of its own, and on the Pi the run holds the lock of the temporary units (pi-lib.sh) from
+# its last check of ghost-wispr-callfault and ghost-wispr-branch through its unit's start: another
+# run, of either script, can neither replace the binary this run checked nor start its own unit
+# beside this one.
 #
 # The fakes: ssh runs the remote command here; curl serves fixture files for the Pi's /api/version,
 # GitHub's release list and the release's assets; systemctl and systemd-run keep each user unit's
-# state in a directory. The test ends a unit as systemd does: when the unit's program exits, or once
-# it has run for its RuntimeMaxSec, it runs the unit's ExecStopPost commands in order. So a pass
-# shows the commands the script gives systemd, not that systemd runs them on the Pi.
+# state in a directory; rival is another run at the moment it would start its own unit. The test
+# ends a unit as systemd does: when the unit's program exits, or once it has run for its
+# RuntimeMaxSec, it runs the unit's ExecStopPost commands in order. So a pass shows the commands the
+# script gives systemd, not that systemd runs them on the Pi.
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,9 +41,16 @@ export XDG_RUNTIME_DIR=$work/run
 readonly bin=$work/bin
 mkdir -p -- "$bin" "$TEST_WEB" "$TEST_UNITS" "$TEST_LOG"
 
+# The lock of the temporary units, a file of the name pi-lib.sh gives it in the Pi's runtime
+# directory: the rival takes it, and one case holds it.
+lock_name=$(bash -c 'source "$1" && printf %s "${PI_LIB_TEMPORARY_UNIT_LOCK:-}"' _ "$script_dir/pi-lib.sh")
+[[ $lock_name =~ ^[A-Za-z0-9._-]+$ ]] || fail "pi-lib.sh names no lock of the temporary units: [$lock_name]"
+export TEST_LOCK=$XDG_RUNTIME_DIR/$lock_name
+
 # The fake ssh records its arguments, then runs the remote command it was given here, as a Pi's
 # shell would, with its standard input. TEST_CORRUPT_COPY adds a byte to the input of the command
-# that copies a file, as a copy that went wrong would.
+# that copies a file, as a copy that went wrong would. TEST_SECOND_UPLOAD names a file that a second
+# run copies, with the same command, as soon as this copy ends; this copy's answer comes back first.
 cat >"$bin/ssh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$TEST_LOG/ssh"
@@ -51,9 +63,17 @@ while [[ ${args[0]} == -* ]]; do
 done
 [[ ${args[0]} == "$TEST_PI" ]] || { echo "fake ssh: unexpected host ${args[0]}" >&2; exit 255; }
 command=${args[*]:1}
-if [[ -n ${TEST_CORRUPT_COPY:-} && $command == *'cat >'* ]]; then
-  { cat; printf 'x'; } | bash -c "$command"
-  exit
+if [[ $command == *'cat >'* ]]; then
+  if [[ -n ${TEST_CORRUPT_COPY:-} ]]; then
+    { cat; printf 'x'; } | bash -c "$command"
+    exit
+  fi
+  if [[ -n ${TEST_SECOND_UPLOAD:-} ]]; then
+    first=$(bash -c "$command") || exit
+    bash -c "$command" <"$TEST_SECOND_UPLOAD" >/dev/null || exit
+    printf '%s\n' "$first"
+    exit
+  fi
 fi
 exec bash -c "$command"
 EOF
@@ -61,8 +81,8 @@ EOF
 # The fake curl serves the file of TEST_WEB that its URL names (each character outside
 # [A-Za-z0-9._-] made _), and fails as curl -f does on a 404 when there is none. A file with the
 # suffix .<n> answers the n-th request of its URL in place of it, as a status that changes between
-# two reads. TEST_START_DURING_DOWNLOAD names a unit that takes the release's place while a file
-# downloads, as another member's run would: the release stops, and the unit runs.
+# two reads. TEST_DURING_DOWNLOAD, "UNIT STATE", puts the unit UNIT in STATE in the release's place
+# while a file downloads, as another member's run would: the release stops.
 cat >"$bin/curl" <<'EOF'
 #!/usr/bin/env bash
 out='' url=''
@@ -82,16 +102,18 @@ if [[ ! -f $file ]]; then
   exit 22
 fi
 if [[ -n $out ]]; then cp -- "$file" "$out"; else cat -- "$file"; fi
-if [[ -n $out && -n ${TEST_START_DURING_DOWNLOAD:-} ]]; then
+if [[ -n $out && -n ${TEST_DURING_DOWNLOAD:-} ]]; then
+  read -r unit unit_state <<<"$TEST_DURING_DOWNLOAD"
   echo inactive >"$TEST_UNITS/ghost-wispr.state"
-  echo active >"$TEST_UNITS/$TEST_START_DURING_DOWNLOAD.state"
+  echo "$unit_state" >"$TEST_UNITS/$unit.state"
 fi
 EOF
 
 # The fake systemctl keeps each user unit's state in TEST_UNITS/<unit>.state and logs each start and
 # stop to TEST_LOG/events. is-active prints the state of each unit it names, one a line, and exits
 # 0 when one of them is active, as systemctl does. TEST_FAIL_STOP makes a stop fail and change
-# nothing, as a stop that times out does.
+# nothing, as a stop that times out does. With TEST_RIVAL, the rival tries its start while
+# ghost-wispr.service stops.
 cat >"$bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 [[ ${1:-} == --user ]] || { echo "fake systemctl: not a user manager's command: $*" >&2; exit 1; }
@@ -119,6 +141,9 @@ case $verb in
   start | stop)
     ((${#units[@]} == 1)) || { echo "fake systemctl: one unit at a time: $*" >&2; exit 1; }
     unit=${units[0]}
+    if [[ $verb == stop && $unit == ghost-wispr.service && -n ${TEST_RIVAL:-} ]]; then
+      rival stop
+    fi
     if [[ $verb == stop && -n ${TEST_FAIL_STOP:-} ]]; then
       printf 'failed stop %s\n' "$unit" >>"$TEST_LOG/events"
       echo "Job for $unit failed." >&2
@@ -156,6 +181,20 @@ printf 'run %s.service\n' "$unit" >>"$TEST_LOG/events"
 echo active >"$TEST_UNITS/$unit.state"
 EOF
 
+# The fake rival is another run, of either script, at the moment it would start its own unit,
+# TEST_RIVAL, in the release's place: it gets the lock of the temporary units at once, or refuses.
+# With the lock it stops the release and starts its unit. It logs what it did, and the moment it
+# tried (its argument), to TEST_LOG/rival.
+cat >"$bin/rival" <<'EOF'
+#!/usr/bin/env bash
+if flock -n "$TEST_LOCK" bash -c 'echo inactive >"$TEST_UNITS/ghost-wispr.state" &&
+  echo active >"$TEST_UNITS/$TEST_RIVAL.state" && printf "run %s.service\n" "$TEST_RIVAL" >>"$TEST_LOG/events"'; then
+  printf 'rival started %s at %s\n' "$TEST_RIVAL" "$1" >>"$TEST_LOG/rival"
+else
+  printf 'rival refused at %s\n' "$1" >>"$TEST_LOG/rival"
+fi
+EOF
+
 # The release's own binary, which the unit's ExecStopPost runs to turn the light off.
 cat >"$bin/ghost-wispr" <<'EOF'
 #!/usr/bin/env bash
@@ -181,11 +220,23 @@ while [[ ${1:-} == --fault ]]; do
   [[ ${2:-} == skew_no_drift ]] || { printf 'ghost-wispr: unknown fault "%s" (--fault); this build knows: skew_no_drift\n' "${2:-}" >&2; exit 2; }
   shift 2
 done
+if [[ ${1:-} == help && -n ${TEST_RIVAL:-} ]]; then
+  rival help
+fi
 EOF
 chmod 0755 "$work/ghost-wispr-callfault-linux-arm64"
 (cd -- "$work" && sha256sum ghost-wispr-callfault-linux-arm64 >ghost-wispr-callfault-linux-arm64.sha256)
 binary_sum=$(cut -d' ' -f1 <"$work/ghost-wispr-callfault-linux-arm64.sha256")
 readonly binary_sum
+
+# Another run's build, of other bytes: the one a second copy brings, or one another run moved into
+# place.
+cat >"$work/other-build" <<'EOF'
+#!/usr/bin/env bash
+printf 'other binary %s\n' "$*" >>"$TEST_LOG/binary"
+EOF
+other_sum=$(sha256sum <"$work/other-build" | cut -d' ' -f1)
+readonly other_sum
 
 assets_json() {
   jq -n --arg d "$download" '[$ARGS.positional[] | {name: ., browser_download_url: "\($d)/\(.)"}]' --args "$@"
@@ -341,6 +392,30 @@ no_download() {
   ! grep -Fq 'cat >' "$TEST_LOG/ssh" || fail 'the run copied a file to the Pi'
 }
 
+# uploads: the names of the copies on the Pi that no run has moved into place, on one line.
+uploads() {
+  local dir=$XDG_RUNTIME_DIR/ghost-wispr-callfault
+  [[ -d $dir ]] || return 0
+  find "$dir" -maxdepth 1 -name 'upload.*' -printf '%f\n' | sort | paste -sd ' '
+}
+
+# held_off_during_download UNIT STATE: UNIT goes to STATE in the release's place while the fault
+# build downloads, and the run refuses on the Pi before anything there changes: it runs no build,
+# stops and starts no unit, and keeps no copy.
+held_off_during_download() {
+  local rc=0
+  export TEST_DURING_DOWNLOAD="$1 $2"
+  run_script --fault skew_no_drift || rc=$?
+  unset TEST_DURING_DOWNLOAD
+  ((rc == 1)) || fail "exit $rc, want 1: $(<"$work/out")"
+  grep -Fq "$1.service already runs (it is $2); ghost-wispr.service was not touched" "$work/out" \
+    || fail "the output does not say $1 holds the release's place: $(<"$work/out")"
+  [[ -z $(events) && ! -e $TEST_LOG/binary ]] || fail "the Pi saw [$(events)], and ran the fault build: $(cat -- "$TEST_LOG/binary" 2>/dev/null)"
+  [[ $(state "$1") == "$2" && $(state ghost-wispr) == inactive ]] \
+    || fail "$1 is $(state "$1") and ghost-wispr.service $(state ghost-wispr)"
+  [[ ! -e $runtime_bin && -z $(uploads) ]] || fail "the Pi holds $runtime_bin or the copies [$(uploads)]"
+}
+
 start_case 'an unknown fault is refused before the release stops'
 refused 'unknown fault "no_such_fault"' --fault no_such_fault
 
@@ -350,31 +425,91 @@ refused 'ghost-wispr-callfault.service already runs'
 [[ $(state ghost-wispr-callfault) == active ]] || fail 'the first run was stopped'
 no_download
 
-start_case "a run is refused while a pull request's build runs"
-echo inactive >"$TEST_UNITS/ghost-wispr.state"
-echo active >"$TEST_UNITS/ghost-wispr-branch.state"
-rc=0
-run_script --fault skew_no_drift || rc=$?
-((rc == 1)) || fail "exit $rc, want 1: $(<"$work/out")"
-grep -Fq "ghost-wispr-branch.service runs a pull request's build" "$work/out" \
-  || fail "the output does not say a pull request's build holds the Pi: $(<"$work/out")"
-[[ -z $(events) ]] || fail "the Pi saw [$(events)]"
-[[ $(state ghost-wispr-branch) == active && $(state ghost-wispr) == inactive && $(state ghost-wispr-callfault) == inactive ]] \
-  || fail "ghost-wispr-branch is $(state ghost-wispr-branch), ghost-wispr.service $(state ghost-wispr), ghost-wispr-callfault $(state ghost-wispr-callfault)"
-no_download
+# The temporary units: a unit of either script in any state but inactive or failed holds the
+# release's place, or is starting or stopping, and the run refuses before it downloads anything.
+for unit in ghost-wispr-callfault ghost-wispr-branch; do
+  for unit_state in active activating deactivating reloading; do
+    start_case "a run is refused before any download while $unit is $unit_state"
+    echo "$unit_state" >"$TEST_UNITS/$unit.state"
+    refused "$unit.service already runs on ghost-wispr.example-tailnet.ts.net (it is $unit_state); nothing was changed" \
+      --fault skew_no_drift
+    [[ $(state "$unit") == "$unit_state" ]] || fail "$unit went from $unit_state to $(state "$unit")"
+    no_download
+  done
+done
 
-start_case "a pull request's build that starts during the download is refused just before the stop"
+start_case 'a temporary unit that failed holds no place'
+echo failed >"$TEST_UNITS/ghost-wispr-callfault.state"
+echo failed >"$TEST_UNITS/ghost-wispr-branch.state"
+run_script --fault skew_no_drift || fail "exit $?: $(<"$work/out")"
+[[ $(events) == 'stop ghost-wispr.service|run ghost-wispr-callfault.service' && $(state ghost-wispr-callfault) == active ]] \
+  || fail "the Pi saw [$(events)]; ghost-wispr-callfault is $(state ghost-wispr-callfault)"
+
+# On the Pi, under the lock, the same rule: a unit of either script that took the release's place
+# during the download, or is stopping, holds off the run.
+start_case 'a second fault run that starts during the download is refused on the Pi'
+held_off_during_download ghost-wispr-callfault active
+
+start_case "a pull request's build that starts during the download is refused on the Pi"
+held_off_during_download ghost-wispr-branch active
+
+start_case "a pull request's build that is stopping when the download ends is refused on the Pi"
+held_off_during_download ghost-wispr-branch deactivating
+
+# The lock: while another run holds it, this run changes nothing on the Pi but its own copy, which
+# it removes; it neither checks nor moves its copy into the other run's place.
+start_case 'a run is refused on the Pi while another run holds the lock, and leaves that run as it was'
+mkdir -p -- "$XDG_RUNTIME_DIR/ghost-wispr-callfault"
+cp -- "$work/other-build" "$runtime_bin"
+cp -- "$work/other-build" "$XDG_RUNTIME_DIR/ghost-wispr-callfault/upload.anotherrun"
+exec 8>"$TEST_LOCK"
+flock -n 8 || fail "the test cannot take $TEST_LOCK"
+refused "another run holds the lock $TEST_LOCK" --fault skew_no_drift 8>&-
+exec 8>&-
+grep -Fqx "$download/ghost-wispr-callfault-linux-arm64" "$TEST_LOG/curl" || fail "the run was refused before it reached the Pi's lock"
+[[ ! -e $TEST_LOG/binary ]] || fail "the run ran a fault build: $(<"$TEST_LOG/binary")"
+[[ $(sha256sum <"$runtime_bin" | cut -d' ' -f1) == "$other_sum" ]] \
+  || fail "the run replaced the binary that the run holding the lock had moved into place"
+[[ $(uploads) == upload.anotherrun ]] || fail "the Pi holds the copies [$(uploads)], not the other run's alone"
+
+start_case "a pull request's build cannot start while the run checks its build and stops the release"
+export TEST_RIVAL=ghost-wispr-branch
 rc=0
-export TEST_START_DURING_DOWNLOAD=ghost-wispr-branch
 run_script --fault skew_no_drift || rc=$?
-unset TEST_START_DURING_DOWNLOAD
-((rc == 1)) || fail "exit $rc, want 1: $(<"$work/out")"
-grep -Fq 'ghost-wispr-branch.service runs; ghost-wispr.service was not touched' "$work/out" \
-  || fail "the output does not say the pull request's build holds the Pi: $(<"$work/out")"
-[[ -z $(events) ]] || fail "the Pi saw [$(events)]"
-[[ $(state ghost-wispr-branch) == active && $(state ghost-wispr) == inactive && $(state ghost-wispr-callfault) == inactive ]] \
-  || fail "ghost-wispr-branch is $(state ghost-wispr-branch), ghost-wispr.service $(state ghost-wispr), ghost-wispr-callfault $(state ghost-wispr-callfault)"
-[[ ! -e $runtime_bin ]] || fail "the Pi holds $runtime_bin"
+unset TEST_RIVAL
+((rc == 0)) || fail "exit $rc: $(<"$work/out")"
+[[ $(paste -sd '|' "$TEST_LOG/rival") == 'rival refused at help|rival refused at stop' ]] \
+  || fail "the pull request's run, at the build's help and at the release's stop, did [$(paste -sd '|' "$TEST_LOG/rival")], not refuse"
+[[ $(events) == 'stop ghost-wispr.service|run ghost-wispr-callfault.service' ]] \
+  || fail "the Pi saw [$(events)], not this run's stop and start alone"
+[[ $(state ghost-wispr-callfault) == active && $(state ghost-wispr-branch) == inactive ]] \
+  || fail "ghost-wispr-callfault is $(state ghost-wispr-callfault) and ghost-wispr-branch $(state ghost-wispr-branch)"
+
+# The copies: each run's is a file of its own, so a second copy changes neither the binary the first
+# run checked and starts nor the second run's copy.
+start_case "a second copy that lands after the run's own leaves the run its checked binary"
+export TEST_SECOND_UPLOAD=$work/other-build
+rc=0
+run_script --fault skew_no_drift || rc=$?
+unset TEST_SECOND_UPLOAD
+((rc == 0)) || fail "exit $rc: $(<"$work/out")"
+(($(grep -cF 'cat >' "$TEST_LOG/ssh") == 1)) || fail "the run copied to the Pi $(grep -cF 'cat >' "$TEST_LOG/ssh") times, not once"
+[[ $(paste -sd ' ' "$TEST_UNITS/ghost-wispr-callfault.program") == "$runtime_bin --fault skew_no_drift" \
+  && $(sha256sum <"$runtime_bin" | cut -d' ' -f1) == "$binary_sum" ]] \
+  || fail "the unit runs [$(paste -sd ' ' "$TEST_UNITS/ghost-wispr-callfault.program")], not the release's callfault binary"
+second=$(uploads)
+[[ $second == upload.* && $second != *' '* \
+  && $(sha256sum <"$XDG_RUNTIME_DIR/ghost-wispr-callfault/$second" | cut -d' ' -f1) == "$other_sum" ]] \
+  || fail "the Pi holds the copies [$second], not the second run's alone"
+
+start_case 'a copy left on the Pi over an hour ago is removed, and a newer one kept'
+mkdir -p -- "$XDG_RUNTIME_DIR/ghost-wispr-callfault"
+cp -- "$work/other-build" "$XDG_RUNTIME_DIR/ghost-wispr-callfault/upload.leftbehind"
+touch -d '2 hours ago' -- "$XDG_RUNTIME_DIR/ghost-wispr-callfault/upload.leftbehind"
+cp -- "$work/other-build" "$XDG_RUNTIME_DIR/ghost-wispr-callfault/upload.inprogress"
+touch -d '30 minutes ago' -- "$XDG_RUNTIME_DIR/ghost-wispr-callfault/upload.inprogress"
+run_script --fault skew_no_drift || fail "exit $?: $(<"$work/out")"
+[[ $(uploads) == upload.inprogress ]] || fail "the Pi holds the copies [$(uploads)], not the newer one alone"
 
 start_case 'a recorder that records a session is refused before any download'
 serve_text http://127.0.0.1:8080/api/status '{"active_session_id":"20261128150000","call":null}'
@@ -388,6 +523,16 @@ refused 'the recorder is busy (call checking); ghost-wispr.service was not stopp
 grep -Fqx "$download/ghost-wispr-callfault-linux-arm64" "$TEST_LOG/curl" || fail 'the run did not download the binary before its second read'
 (($(grep -cxF http://127.0.0.1:8080/api/status "$TEST_LOG/curl") == 2)) \
   || fail "the run read /api/status $(grep -cxF http://127.0.0.1:8080/api/status "$TEST_LOG/curl") times, not twice"
+unserve http://127.0.0.1:8080/api/status.2
+
+start_case 'a session that starts during the download, with an idle call, is refused just before the stop'
+serve_text http://127.0.0.1:8080/api/status.2 '{"active_session_id":"20261204100000","call":{"state":"none","link":"down","build":"release"}}'
+refused 'the recorder is busy (active session); ghost-wispr.service was not stopped'
+grep -Fqx "$download/ghost-wispr-callfault-linux-arm64" "$TEST_LOG/curl" || fail 'the run did not download the binary before its second read'
+(($(grep -cxF http://127.0.0.1:8080/api/status "$TEST_LOG/curl") == 2)) \
+  || fail "the run read /api/status $(grep -cxF http://127.0.0.1:8080/api/status "$TEST_LOG/curl") times, not twice"
+[[ $(state ghost-wispr) == active && $(state ghost-wispr-callfault) == inactive ]] \
+  || fail "ghost-wispr.service is $(state ghost-wispr) and ghost-wispr-callfault $(state ghost-wispr-callfault)"
 unserve http://127.0.0.1:8080/api/status.2
 
 start_case 'a stop that fails starts the release again and starts no fault build'
@@ -412,7 +557,7 @@ start_case 'a copy that differs on the Pi is refused'
 export TEST_CORRUPT_COPY=1
 refused 'the copy on the Pi'
 unset TEST_CORRUPT_COPY
-[[ ! -e $runtime_bin ]] || fail "the Pi holds $runtime_bin"
+[[ ! -e $runtime_bin && -z $(uploads) ]] || fail "the Pi holds $runtime_bin or the copies [$(uploads)]"
 
 start_case "a release with no callfault binary is refused"
 serve_release ghost-wispr-linux-arm64 ghost-wispr-linux-arm64.sha256
