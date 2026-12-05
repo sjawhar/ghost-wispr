@@ -504,6 +504,43 @@ func TestStreamLabelsCountsAForcedCloseAsIncomplete(t *testing.T) {
 	}
 }
 
+// TestStreamLabelsCountsAnIncompleteStreamOnEitherSocket fails if a socket
+// whose graceful close reports that Deepgram did not complete the stream (a
+// local write failure aborted it first) is taken as complete, on the first
+// socket or the second. Its control is the same run with both sockets
+// completed, which is final.
+func TestStreamLabelsCountsAnIncompleteStreamOnEitherSocket(t *testing.T) {
+	speaker0 := 0
+	for _, tc := range []struct {
+		name                string
+		firstErr, secondErr error
+		wantFinal           bool
+		wantSamples         int
+	}{
+		{name: "first socket incomplete", firstErr: errDeepgramStreamIncomplete, wantSamples: local.SampleRate},
+		{name: "second socket incomplete", secondErr: errDeepgramStreamIncomplete, wantSamples: 2 * local.SampleRate},
+		{name: "both complete", wantFinal: true, wantSamples: 2 * local.SampleRate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := &fakeLabelsSocket{words: []api.Word{{Word: "before", Start: 0, End: .5, Speaker: &speaker0}}, closeErr: tc.firstErr}
+			second := &fakeLabelsSocket{words: []api.Word{{Word: "after", Start: 0, End: .5, Speaker: &speaker0}}, closeErr: tc.secondErr}
+
+			run, err := streamLabels(context.Background(), make([]int16, 2*local.SampleRate), openFakeSockets(first, second), newMeasurementSender(time.Time{}), nil)
+
+			if tc.wantFinal {
+				if err != nil || !run.final {
+					t.Fatalf("a run both sockets completed: err %v, final %t; want nil and final", err, run.final)
+				}
+			} else if !errors.Is(err, errDeepgramStreamIncomplete) || run.final {
+				t.Fatalf("err = %v, final %t; want errDeepgramStreamIncomplete and not final", err, run.final)
+			}
+			if run.samples != tc.wantSamples {
+				t.Fatalf("samples = %d, want %d", run.samples, tc.wantSamples)
+			}
+		})
+	}
+}
+
 func TestScoreLabelsComparesEverySpeakerAcrossReconnectAndPauses(t *testing.T) {
 	// A meeting that reconnects at 10 s. D's second turn, 8 to 12 s, crosses
 	// the reconnect.

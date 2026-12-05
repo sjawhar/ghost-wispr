@@ -894,6 +894,41 @@ func TestAGracefulCloseWhoseCloseStreamFailsReportsIt(t *testing.T) {
 	}
 }
 
+// TestAGracefulCloseAfterALocalWriteFailureReportsIt fails if CloseGracefully
+// returns nil for a socket a failed write aborted before the close: a
+// KeepAlive whose write fails (the call keepAlive's tick makes, here with its
+// write deadline cut) closes the connection, so Deepgram never got CloseStream
+// nor closed the stream, and its final results may be missing. A graceful
+// close is complete only when Deepgram closes the stream normally.
+// TestAGracefulCloseThatDeepgramEndsReturnsNil is its control.
+func TestAGracefulCloseAfterALocalWriteFailureReportsIt(t *testing.T) {
+	runParallel(t)
+	peer := startCloseStreamPeer(t, "Finally.", 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, err := dialDeepgramLive(ctx, "test-key", &interfaces.ClientOptions{Host: peer.host},
+		&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1},
+		transcriptCallback{}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.writeMu.Lock()
+	s.timeout = time.Nanosecond
+	s.writeMu.Unlock()
+	if err := s.write(websocket.TextMessage, []byte(`{"type":"KeepAlive"}`)); err == nil {
+		t.Fatal("the KeepAlive write did not fail, so the test proves nothing")
+	}
+
+	if err := s.CloseGracefully(2 * time.Second); !errors.Is(err, errDeepgramStreamIncomplete) {
+		t.Fatalf("CloseGracefully after a failed write aborted the socket = %v, want errDeepgramStreamIncomplete", err)
+	}
+	select {
+	case <-peer.gotCloseStream:
+		t.Fatal("the peer got CloseStream after the socket was aborted")
+	default:
+	}
+}
+
 // TestAnOptionsChangeKeepsTheOldSocketsFinalResult fails if replacing a
 // healthy socket after an options change cuts it off before Deepgram returns
 // the final result for the audio it accepted: the rotation ends the old
