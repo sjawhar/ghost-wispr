@@ -242,15 +242,18 @@ def listener_on():
 
 
 def write_mic(state):
-    """The loopback's capture substream status, which the microphone holds open but in closed."""
+    """The loopback's capture substream status, which the microphone holds open but in closed; and
+    while the unit's microphone is the Jabra, the Jabra's USB streams (write_jabra)."""
     mic = os.path.join(os.path.dirname(STATE), "asound", "card2", "pcm0c", "sub0")
     os.makedirs(mic, exist_ok=True)
     with open(os.path.join(mic, "status"), "w") as f:
         f.write("closed\n" if state == "closed" else "state: RUNNING\nowner_pid   : 1\n")
+    write_jabra(state)
 
 
 def set_level(state):
-    """Move the unit to STATE, and save it as the unit does (0, 1 closed, 2 listening)."""
+    """Move the unit to STATE, and save it as the unit does (0, 1 closed, 2 listening). Out of
+    recording, the active test session of measure-echo ends (end_echo_session)."""
     if state == "recording":
         set_row("capture_paused", "0")
         write("paused", "0")
@@ -258,6 +261,7 @@ def set_level(state):
         set_row("capture_paused", "2" if state == "listening" else "1")
         write("level", state + "\n")
         write("paused", "1")
+        end_echo_session()
     write_mic(state)
 
 
@@ -454,6 +458,9 @@ def start():
     row = db_row("capture_paused")
     write("paused", "1" if row in ("1", "2") else "0")
     write("level", "listening\n" if row == "2" and listener_on() else "closed\n")
+    # The microphone: the loopback in an acceptance run that switches the .env to it, else the
+    # Jabra, as ghost-wispr.yaml's mic_device names it.
+    write("mic", "loopback\n" if "Loopback" in variables.get("GHOST_WISPR_MIC_DEVICE", "") else "jabra\n")
     write_mic(level())
     write("voice.json", "{}")
     environment = {k: v for k, v in os.environ.items() if k == "PATH" or k.startswith("GW_FAKE_") or k == "GHOST_WISPR_DEPLOY_DIR"}
@@ -1882,7 +1889,7 @@ def journal_record(due, level, msg, fields):
 
 
 def curl(args):
-    method, url, output, write_out, config, headers, fail, connect_to = "GET", "", None, None, None, [], False, None
+    method, url, output, write_out, config, headers, fail, connect_to, body = "GET", "", None, None, None, [], False, None, None
     i = 0
     while i < len(args):
         a = args[i]
@@ -1909,6 +1916,14 @@ def curl(args):
             i += 2
         elif a == "--connect-to":
             connect_to = args[i + 1]
+            i += 2
+        elif a == "--data-binary":
+            # The request body, from a file as @FILE names it.
+            data = args[i + 1]
+            if data.startswith("@"):
+                with open(data[1:]) as f:
+                    data = f.read()
+            body = data
             i += 2
         elif a in ("--fail", "-f"):
             fail = True
@@ -1990,9 +2005,26 @@ def curl(args):
             warnings.append("voice.paused_listener is on, but this build has no paused listener: every pause closes the microphone")
         capture = {"recording": "capturing", "listening": "listening", "closed": "paused"}[state]
         return answer(200, {"paused": paused, "capturing": not paused, "capture_state": capture, "warnings": warnings, "active_session_id": "session-0" if "session-active" in SCENARIO else read("active-session").strip(), "active_session_started_at": ""})
-    if method == "POST" and path == "/api/resume":
+    if method == "GET" and path == "/api/openapi.json":
+        # POST /api/resume's parameters, as the unit's OpenAPI document lists them; none in a build
+        # without test sessions (no-test-sessions).
+        parameters = [] if "no-test-sessions" in SCENARIO else [{"name": "test_session", "in": "query", "required": False, "schema": {"type": "string", "enum": ["true"]}}]
+        return answer(200, {"openapi": "3.1.0", "paths": {"/api/resume": {"post": {"parameters": parameters}}}})
+    if method == "POST" and path.split("?", 1)[0] == "/api/resume":
+        # test_session=true, the only value the unit takes, makes the capture a test span, and any
+        # other resume ends one (span); every resume is logged, test or plain, in resumes.log. A
+        # build without test sessions (no-test-sessions) takes the query as a plain resume.
+        query = path.split("?", 1)[1] if "?" in path else ""
+        if query and query != "test_session=true" and "no-test-sessions" not in SCENARIO:
+            return answer(400, {"error": "test_session takes one value, true"})
+        test = query == "test_session=true" and "no-test-sessions" not in SCENARIO
+        if test and level() == "recording":
+            return answer(409, {"error": "capture is not paused: a test span starts only from a paused unit"})
+        log_to("resumes.log", "test" if test else "plain")
+        write("span", "test\n" if test else "plain\n")
         set_level("recording")
         t = now_ms()
+        write("resumed-at", "%d\n" % t)
         emit(kind="ws", due=t + 50, event={"type": "component_status", "component": "deepgram", "status": "connected", "message": "Deepgram connected"})
         # After a pause that stopped an answer, the start sound plays at the resume's first audio,
         # as the unit plays it at every opening into recording: a sound at the rig after the stop
@@ -2034,6 +2066,9 @@ def curl(args):
     if method == "GET" and path.startswith("/api/voice/join-message?issue="):
         key = path.split("=", 1)[1]
         return answer(200, {"message": "Ghost Wispr is the recorder in the meeting room. Its Envoy session is pi-session-1 and its API is http://127.0.0.1:8080. Send it each message below with envoy_send to that session.\n\n1. Join. Send Ghost Wispr this message:\nghost-wispr join %s\nIt answers with the meeting's recording session and where to read it.\n" % key})
+    # A session id has storage.ValidSessionID's form.
+    if path.startswith(("/api/tts/", "/api/sessions?")) or re.fullmatch(r"/api/sessions/[A-Za-z0-9_-]+", path):
+        return echo_api(method, path, body, answer)
     if method == "GET" and path == "/ws":
         return stream()
     return answer(404, {"error": "not found"})
@@ -2153,6 +2188,180 @@ def binary(args):
     return 2
 
 
+# ---- measure-echo: the unit's test sessions, its text-to-speech, and the Jabra's USB stream ----
+
+# How long the fake speaker plays each line POST /api/tts/speak takes.
+SPEECH_MS = 1000
+# A session that ends with fewer segments than this is discarded, as the unit discards a short one
+# (session.Manager's minSessionSegments): GET /api/sessions lists it only with include_discarded=true.
+MIN_SEGMENTS = 2
+
+
+def sessions_state(fn):
+    """Run FN on the unit's recording sessions (sessions.json) under a lock, and keep what it leaves:
+    the driver's speech and the person's laptop and readers add words to them at once."""
+    with open(spath("sessions.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sessions = json.loads(read("sessions.json") or "[]")
+        result = fn(sessions)
+        write("sessions.json", json.dumps(sessions))
+        return result
+
+
+def session_status(session, t):
+    """A session's status at T: active until its end (ends_at) has come, then ended, or discarded
+    with fewer than MIN_SEGMENTS segments."""
+    if session["ends_at"] is None or t < session["ends_at"]:
+        return "active"
+    return "ended" if len(session["segments"]) >= MIN_SEGMENTS else "discarded"
+
+
+def hear(words):
+    """The unit's live transcript takes WORDS while it records: one segment of them in the active
+    session, which the first words heard open, as the unit opens a session at the first words
+    Deepgram hears. Nothing while capture is paused. Each session opened is logged in
+    sessions-opened.log, and in plain-sessions.log too when the capture is not a test span (span,
+    which the resumes set): an ordinary session, whose words would leave the unit."""
+    if level() != "recording" or not words:
+        return
+    t = now_ms()
+
+    def add(sessions):
+        active = next((s for s in sessions if s["ends_at"] is None), None)
+        if active is None:
+            active = {"id": "echo-%d" % (len(read("sessions-opened.log").splitlines()) + 1), "started_at": iso(t), "ends_at": None, "segments": []}
+            sessions.append(active)
+            log_to("sessions-opened.log", active["id"])
+            if read("span").strip() != "test":
+                log_to("plain-sessions.log", active["id"])
+            write("active-session", active["id"] + "\n")
+        active["segments"].append({"speaker": 0, "text": " ".join(words), "start_time": 0, "end_time": 0, "timestamp": iso(t)})
+
+    sessions_state(add)
+
+
+def end_echo_session():
+    """A pause, a close or the Jabra's button ends the active session: at once, or 1.5 s later with
+    slow-session-end, as the unit saves a paused session's recording before it ends it."""
+    if not os.path.exists(spath("sessions.json")):
+        return
+    t = now_ms()
+
+    def end(sessions):
+        for s in sessions:
+            if s["ends_at"] is None:
+                s["ends_at"] = t + (1500 if "slow-session-end" in SCENARIO else 0)
+                if read("active-session").strip() == s["id"]:
+                    os.remove(spath("active-session"))
+
+    sessions_state(end)
+
+
+def seeded():
+    """The unit's sessions, the first time with a meeting someone recorded earlier the same day, before
+    the step: the step must leave it."""
+    def seed(sessions):
+        if not read("sessions-seeded"):
+            write("sessions-seeded", "1\n")
+            t = now_ms() - 1000
+            sessions.insert(0, {"id": "earlier-1", "started_at": iso(t), "ends_at": 0, "segments": [
+                {"speaker": 0, "text": "the meeting before the step", "start_time": 0, "end_time": 0, "timestamp": iso(t)},
+                {"speaker": 1, "text": "which it must keep", "start_time": 0, "end_time": 0, "timestamp": iso(t)}]})
+        return [dict(s) for s in sessions]
+
+    return sessions_state(seed)
+
+
+def speeches():
+    return [json.loads(line) for line in read("speech.log").splitlines()]
+
+
+def echo_api(method, path, body, answer):
+    """POST /api/tts/speak and GET /api/tts/status/ID, which play a line on the Jabra for SPEECH_MS,
+    and GET /api/sessions?date=, GET /api/sessions/ID and DELETE /api/sessions/ID, as the unit
+    answers them. The transcript hears two words of each line the Jabra plays (every fifth from
+    the first). deepgram-drop: Deepgram's stream reconnects during the first line; tts-fails: the
+    speech fails from the second line on, once the first has opened a session."""
+    t = now_ms()
+    if method == "POST" and path == "/api/tts/speak":
+        played = speeches()
+        if "tts-fails" in SCENARIO and played:
+            return answer(502, {"error": "TTS synthesis failed: the engine gave no audio"})
+        text = json.loads(body or "{}").get("text", "")
+        if not text:
+            return answer(400, {"error": "text is required"})
+        speech = {"id": "speech-%d" % (len(played) + 1), "text": text, "start": t, "end": t + SPEECH_MS}
+        log_to("speech.log", json.dumps(speech))
+        if "deepgram-drop" in SCENARIO and not played:
+            emit(kind="ws", due=t + 10, event={"type": "component_status", "component": "deepgram", "status": "reconnecting", "message": "Deepgram reconnecting"})
+            emit(kind="ws", due=t + 30, event={"type": "component_status", "component": "deepgram", "status": "connected", "message": "Deepgram connected"})
+        hear(text.split()[::5])
+        return answer(202, {"id": speech["id"], "status": "synthesized"})
+    if method == "GET" and path.startswith("/api/tts/status/"):
+        for speech in speeches():
+            if speech["id"] == path.rsplit("/", 1)[1]:
+                done = t >= speech["end"]
+                return answer(200, {"id": speech["id"], "status": "completed" if done else "playing", "bytes_written": 0, "duration_ms": SPEECH_MS if done else 0})
+        return answer(404, {"error": "unknown request id"})
+    if method == "GET" and path.startswith("/api/sessions?"):
+        query = dict(part.split("=", 1) for part in path.split("?", 1)[1].split("&") if "=" in part)
+        listed = [{"id": s["id"], "started_at": s["started_at"], "status": session_status(s, t)} for s in seeded() if s["started_at"][:10] == query.get("date")]
+        if query.get("include_discarded") != "true":
+            listed = [s for s in listed if s["status"] != "discarded"]
+        return answer(200, listed)
+    session_id = path.rsplit("/", 1)[1]
+    if method == "GET":
+        for s in json.loads(read("sessions.json") or "[]"):
+            if s["id"] == session_id:
+                status = session_status(s, t)
+                log_to("session-reads.log", "%s %s" % (session_id, status))
+                return answer(200, {"session": {"id": s["id"], "started_at": s["started_at"], "status": status}, "segments": s["segments"]})
+        return answer(404, {"error": "get session: not found"})
+    if method == "DELETE":
+        def delete(sessions):
+            for s in sessions:
+                if s["id"] == session_id:
+                    if session_status(s, t) == "active":
+                        return 409
+                    sessions.remove(s)
+                    log_to("deleted.log", session_id)
+                    return 204
+            return 404
+
+        code = sessions_state(delete) if os.path.exists(spath("sessions.json")) else 404
+        return answer(code, {409: {"error": "cannot delete active session"}, 404: {"error": "get session: not found"}}.get(code, ""))
+    return answer(405, {"error": "method not allowed"})
+
+
+JABRA_PLAYBACK = ("Jabra Speak2 75 at usb-xhci-hcd.0-1.2, full speed : USB Audio\n\nPlayback:\n  Status: Stop\n  Interface 1\n"
+                  "    Altset 1\n    Format: S16_LE\n    Channels: 2\n    Endpoint: 0x03 (3 OUT) (ADAPTIVE)\n    Rates: 48000\n")
+JABRA_CAPTURE = {
+    "Running": ("\nCapture:\n  Status: Running\n    Interface = 2\n    Altset = 1\n    Packet Size = 32\n"
+                "    Momentary freq = 16000 Hz (0x10.0000)\n  Interface 2\n    Altset 1\n    Format: S16_LE\n    Channels: 1\n"
+                "    Endpoint: 0x83 (3 IN) (ASYNC)\n    Rates: 16000\n"),
+    "Stop": ("\nCapture:\n  Status: Stop\n  Interface 2\n    Altset 1\n    Format: S16_LE\n    Channels: 1\n"
+             "    Endpoint: 0x83 (3 IN) (ASYNC)\n    Rates: 16000\n"),
+}
+
+
+def write_jabra(state):
+    """While the unit's microphone is the Jabra (mic, which start sets from the .env), the Jabra's USB
+    streams as snd-usb-audio shows them in card3/stream0: its capture runs while the microphone is
+    open, in recording and listening, and stops in closed. jabra-streams-muted: it runs in closed too,
+    a Jabra that sends audio over USB while its ring shows Muted; jabra-no-stream: the file shows no
+    capture stream."""
+    if read("mic").strip() != "jabra":
+        return
+    card = os.path.join(os.path.dirname(STATE), "asound", "card3")
+    os.makedirs(card, exist_ok=True)
+    text = JABRA_PLAYBACK
+    if "jabra-no-stream" not in SCENARIO:
+        text += JABRA_CAPTURE["Running" if state != "closed" or "jabra-streams-muted" in SCENARIO else "Stop"]
+    with open(os.path.join(card, "stream0.tmp"), "w") as f:
+        f.write(text)
+    os.replace(os.path.join(card, "stream0.tmp"), os.path.join(card, "stream0"))
+
+
 # ---- the three states: sockets, names, and the person at the Pi ----
 
 
@@ -2188,13 +2397,35 @@ def getent(args):
 
 
 def person(args):
-    """The person at the Pi: presses a button, or says whether the Jabra ring shows Muted."""
+    """The person at the Pi: presses a button, says whether the Jabra ring shows Muted, plays the known
+    speech from a laptop (laptop FILE), or has two readers read the reading text (read FILE). A press
+    that resumes is a person's resume: it ends a test span, as the unit's buttons do."""
     if args[0] == "ring":
         print("yes" if level() == "closed" and "ring-stuck" not in SCENARIO else "no")
     elif args[0] == "press-jabra":
+        if level() == "closed":
+            write("span", "plain\n")
         set_level("recording" if level() == "closed" else "closed")
     elif args[0] == "press-power":
+        if level() != "recording":
+            write("span", "plain\n")
         set_level(pause_to() if level() == "recording" else "recording")
+    elif args[0] == "laptop":
+        # The laptop's loudspeaker beside the Jabra: the transcript hears every third of the speech's
+        # words from the first; with control-blind none of them, only words the room said.
+        with open(args[1]) as f:
+            words = f.read().split()
+        hear("okay can everyone hear this".split() if "control-blind" in SCENARIO else words[::3])
+    elif args[0] == "read":
+        # The readers read over the Jabra's speech, which must have begun since capture resumed; the
+        # transcript loses every fourth of their words, or every tenth with readers-heard.
+        t = now_ms()
+        resumed = int(read("resumed-at", "0").strip() or 0)
+        if not any(resumed <= s["start"] <= t for s in speeches()):
+            write("fake-error", "the readers were asked to read before the Jabra's speech began\n")
+        every = 10 if "readers-heard" in SCENARIO else 4
+        with open(args[1]) as f:
+            hear([w for i, w in enumerate(f.read().split()) if i % every != every - 1])
     return 0
 
 
@@ -2295,6 +2526,15 @@ for name, words in (("question", "question"), ("go-ahead", "go-ahead"), ("mentio
         f.write(b"RIFF" + struct.pack("<I", len(body)) + body)
 EOF
 
+# measure-echo's known texts: the speech the Jabra and the laptop play, and the text the two readers
+# read; two lines of ten words each, every word in one of them alone and none in what the fake room
+# says (person laptop with control-blind), so that a count of the words the fake transcript holds is
+# exact. Its capitals and punctuation are the driver's to set aside.
+printf '%s\n' 'Amber lanterns drift slowly, across quiet harbor water before dawn.' \
+  'Copper kettles whistle softly inside narrow kitchens every winter morning.' >"$root/clips/echo.txt"
+printf '%s\n' 'Seven purple gardeners planted tulips beside the crooked stone fence.' \
+  'Bright yellow bicycles raced downhill past fourteen sleepy village cats.' >"$root/clips/read.txt"
+
 # new_case NAME [ENV]: a fake Pi for one case, paused with no session, its .env ENV (the original
 # by default), mode 0640, its saved capture state 1 and its Envoy session id, with the service
 # running. Prints its directory. The .env's mode is not the 0600 of the Pi's, nor that of a new file:
@@ -2338,6 +2578,7 @@ EOF
   for name in question go-ahead mention ask second never-mind phrase speech; do
     cp -- "$root/clips/$name.wav" "$dir/$name.wav"
   done
+  cp -- "$root/clips/echo.txt" "$root/clips/read.txt" "$dir/"
   for name in q1 q2 q3; do cp -- "$root/clips/question.wav" "$dir/questions/$name.wav"; done
   for name in t1 t2; do cp -- "$root/clips/talkover.wav" "$dir/talkovers/$name.wav"; done
   for name in b1 b2; do cp -- "$root/clips/backchannel.wav" "$dir/backchannels/$name.wav"; done
@@ -2390,15 +2631,21 @@ launch() {
   ) &
 }
 
-# launch_person NAME SCENARIO -- ARGS...: launch, with a person at the Pi: a loop reads the driver's
-# PERSON: lines as it prints them and answers each on its stdin, pressing the fake Pi's buttons as
-# asked and saying what its Jabra ring shows.
+# launch_person NAME SCENARIO [ENV] -- ARGS...: launch, with a person at the Pi: a loop reads the
+# driver's PERSON: lines as it prints them and answers each on its stdin, pressing the fake Pi's
+# buttons as asked, saying what its Jabra ring shows, playing the known speech from a laptop, and
+# reading the reading text with a second reader.
 launch_person() {
-  local name=$1 scenario=$2 arg args=() vars=()
-  shift 3
+  local name=$1 scenario=$2 env=$original_env arg args=() vars=()
+  shift 2
+  if [[ $1 != -- ]]; then
+    env=$1
+    shift
+  fi
+  shift
   while (($(jobs -rp | wc -l) >= max_jobs)); do wait -n; done
   (
-    dir=$(new_case "$name")
+    dir=$(new_case "$name" "$env")
     for arg in "$@"; do
       if [[ $arg == @* ]]; then args+=("$dir/${arg#@}"); else args+=("$arg"); fi
     done
@@ -2416,6 +2663,18 @@ launch_person() {
         'PERSON: Press the Jabra mute button'*) "${fake[@]}" press-jabra && printf 'done\n' >&9 ;;
         'PERSON: Press the power button'*) "${fake[@]}" press-power && printf 'done\n' >&9 ;;
         'PERSON: Does the Jabra'*) "${fake[@]}" ring >&9 ;;
+        'PERSON: Play the known speech'*) "${fake[@]}" laptop "$dir/echo.txt" && printf 'done\n' >&9 ;;
+        'PERSON: Read the reading text'*)
+          # term-readers: instead of reading, the person stops the driver with SIGTERM, as a
+          # terminal closing or a kill does: the driver and its subshells, whose command lines name
+          # this case's reading text. (SIGINT cannot reach a driver this test starts in the
+          # background, which bash starts with SIGINT ignored.)
+          if [[ $scenario == *term-readers* ]]; then
+            pkill -TERM -f -- "--read-text $dir/read.txt"
+          else
+            "${fake[@]}" read "$dir/read.txt" && printf 'done\n' >&9
+          fi
+          ;;
         'PERSON: '*) printf 'yes\n' >&9 ;;
       esac
     done
@@ -2926,7 +3185,7 @@ launch leftover pass '' "$original_env"$'\nGHOST_WISPR_MIC_DEVICE=Loopback' -- -
 launch no-loopback no-loopback '' -- --question @question.wav
 
 # The other slices' steps, and a step that lacks what it needs.
-for other in pause-closes-vendors vendor-probe room-test measure-echo; do
+for other in pause-closes-vendors vendor-probe room-test; do
   launch "other-$other" pass '' -- --step "$other" --engine gptlive --rounds 20 --sessions 40 --script x
 done
 launch wake-needs pass '' -- --step wake-sound --calls 2
@@ -2946,6 +3205,36 @@ launch states-needs pass '' -- --step states
 # that takes 60 % of a core.
 launch listener-cpu pass '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 --threads 4 --event-timeout 10
 launch listener-cpu-hot listener-hot '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 --event-timeout 10
+
+# measure-echo (c-m1-echo), with a person at the Pi, on the unit's own Jabra and .env: a pass, whose
+# fake transcript holds known counts of each text's words; a transcript that holds none of the
+# laptop's words (the check's negative control); the unit's speech failing once a test session is
+# open, with no USB capture stream to read; Deepgram's stream dropping during the Jabra's speech; a
+# Jabra that sends audio while its ring shows Muted, readers it does not cut off, sessions that end
+# 1.5 s after the pause, and the paused listener on, so that a pause leaves capture listening where
+# the step found it closed; SIGTERM while the readers' part is under way; no person; a unit whose
+# build has no test sessions; and the step's needs, where it said "not in this build".
+# Each line plays 1 s in the fake, so the Jabra's 3 s are its two lines and the first again: the echo
+# share counts against the lines it played, not the text once.
+readonly echo_args='--step measure-echo --played-text @echo.txt --read-text @read.txt --played-seconds 3 --event-timeout 20'
+readonly echo_listener_env=${original_env/GHOST_WISPR_VOICE_ENABLED=false/GHOST_WISPR_VOICE_ENABLED=true}$'\nGHOST_WISPR_VOICE_PAUSED_LISTENER=true'
+# shellcheck disable=SC2086 # The arguments are words.
+launch_person echo-pass pass -- $echo_args
+# shellcheck disable=SC2086
+launch_person echo-blind control-blind -- $echo_args
+# shellcheck disable=SC2086
+launch_person echo-tts-fails tts-fails,jabra-no-stream -- $echo_args
+# shellcheck disable=SC2086
+launch_person echo-drop deepgram-drop -- $echo_args
+# shellcheck disable=SC2086
+launch_person echo-listening readers-heard,jabra-streams-muted,slow-session-end "$echo_listener_env" -- $echo_args
+# shellcheck disable=SC2086
+launch_person echo-term term-readers -- $echo_args
+# shellcheck disable=SC2086
+launch echo-no-person pass '' -- $echo_args
+# shellcheck disable=SC2086
+launch_person echo-no-test-sessions no-test-sessions -- $echo_args
+launch echo-needs pass '' -- --step measure-echo --engine gptlive --rounds 20 --sessions 40 --script x
 
 # wake-sound: a pass; a pass while the rig recording runs 1 s behind for a while, which the driver's
 # clock must not take for a late chime; an overrun that loses 250 ms just before the chime, which
@@ -3685,7 +3974,7 @@ expect_line no-loopback 'REFUSED: the ALSA loopback is not loaded'
 expect_untouched no-loopback
 
 # The other slices' steps are UNKNOWN and touch nothing; a step that lacks what it needs names it.
-for other in pause-closes-vendors vendor-probe room-test measure-echo; do
+for other in pause-closes-vendors vendor-probe room-test; do
   expect_rc "other-$other" 2
   expect_line "other-$other" "UNKNOWN: $other: not in this build: "
   expect_untouched "other-$other"
@@ -3707,6 +3996,124 @@ expect_line ask-agent-needs '--request-words ('
 expect_line ask-agent-needs '--go-ahead ('
 expect_line ask-agent-needs '--rig-mic ('
 expect_untouched ask-agent-needs
+expect_rc echo-needs 2
+expect_line echo-needs 'UNKNOWN: measure-echo needs: --played-text (the known speech'
+expect_line echo-needs '--read-text (the known text two readers read'
+expect_untouched echo-needs
+expect_no_leftovers echo-needs
+
+# measure-echo.
+# expect_echo_kept NAME OPENED: measure-echo left the unit as it found it and deleted what it
+# opened: .env byte for byte; the service never stopped or restarted, so it records from the
+# microphone it started with; nothing played into the loopback; capture closed again, with the saved
+# state 1 and no session active; each of the OPENED test sessions the fake opened deleted (that it
+# opened that many is this check's control: a step that opened none deleted none); the meeting
+# recorded before the step kept; and every resume the step made a test span (POST
+# /api/resume?test_session=true), so that no session it opened was an ordinary one, whose words would
+# leave the unit. The pass case below counts its resumes, and the exchange step's plain ones are
+# this last check's control.
+expect_echo_kept() {
+  local dir="$root/$1" opened id left resumes
+  cmp -s -- "$dir/env.original" "$dir/deploy/.env" || check_failed "$1: the step changed .env"
+  [[ $(grep -vx show "$dir/state/systemctl.log") == start ]] \
+    || check_failed "$1: the step stopped, started or restarted the service: $(tr '\n' ' ' <"$dir/state/systemctl.log")"
+  [[ ! -e $dir/state/aplays ]] || check_failed "$1: the step played into the loopback"
+  [[ $(saved_row "$dir") == 1 ]] || check_failed "$1: the saved capture state is $(saved_row "$dir"), want 1"
+  [[ $(cat "$dir/state/paused" 2>/dev/null) == 1 && $(cat "$dir/state/level" 2>/dev/null) == closed ]] \
+    || check_failed "$1: capture is $(cat "$dir/state/level" 2>/dev/null), not closed as the step found it"
+  [[ -z $(cat "$dir/state/active-session" 2>/dev/null) ]] || check_failed "$1: a session is still active"
+  opened=$(grep -c . "$dir/state/sessions-opened.log" 2>/dev/null)
+  [[ $opened == "$2" ]] || check_failed "$1: the fake opened ${opened:-no} test sessions, want $2"
+  while IFS= read -r id; do
+    grep -Fqx -- "$id" "$dir/state/deleted.log" 2>/dev/null || check_failed "$1: the step did not delete test session $id"
+  done < <(cat "$dir/state/sessions-opened.log" 2>/dev/null)
+  left=$(python3 -c 'import json, sys; print(" ".join(s["id"] for s in json.load(open(sys.argv[1]))))' "$dir/state/sessions.json" 2>&1)
+  [[ $left == earlier-1 ]] || check_failed "$1: the unit's sessions are \"$left\", want only earlier-1, the meeting before the step"
+  resumes=$(sort -u "$dir/state/resumes.log" 2>/dev/null)
+  [[ $resumes == test ]] || check_failed "$1: the step's resumes were \"${resumes//$'\n'/ }\", want only test spans"
+  [[ ! -s $dir/state/plain-sessions.log ]] \
+    || check_failed "$1: the step opened ordinary sessions, outside a test span: $(tr '\n' ' ' <"$dir/state/plain-sessions.log")"
+  expect_no_leftovers "$1"
+}
+# Every resume of measure-echo asks for a test span: one for each of its four parts. The control:
+# the exchange step's resumes, on the same fake, are plain ones.
+[[ $(grep -c -x test "$root/echo-pass/state/resumes.log" 2>/dev/null) == 4 ]] \
+  || check_failed "echo-pass: the step made $(grep -c -x test "$root/echo-pass/state/resumes.log" 2>/dev/null) test resumes, want 4, one for each part"
+[[ $(sort -u "$root/pass/state/resumes.log" 2>/dev/null) == plain ]] \
+  || check_failed "pass: the exchange step's resumes were \"$(sort -u "$root/pass/state/resumes.log" 2>/dev/null | tr '\n' ' ')\", want plain ones: the control of the test-span check"
+# The pass: each share against the fake transcript's known counts, with its denominator.
+expect_rc echo-pass 0
+for line in 'PASS: measure-echo: muted: the Jabra (card 3, J75) sends audio over USB while the unit records from it' \
+  'MEASURED: measure-echo: muted: the Jabra still sends audio over USB while its ring shows Muted: no (its capture stream reads Stop' \
+  'PASS: measure-echo: control: the transcript holds 7 of the 20 words the laptop loudspeaker played (35.0 %)' \
+  'MEASURED: measure-echo: echo: the transcript holds 6 of the 30 words the Jabra played (20.0 %), over 3 lines and 3 s of speech' \
+  "MEASURED: measure-echo: readers: the transcript lost 5 of the 20 words the two readers read over the Jabra's speech (25.0 %)" \
+  'MEASURED: measure-echo: above 20 % lost: the Jabra cuts people off while it plays' \
+  'PASS: measure-echo: no test session remains: the unit lists none of the 3 the step opened' \
+  'PASS: measure-echo: capture is paused again, as the step found it' \
+  'PASS: measure-echo: .env is byte for byte as the step found it' \
+  'PASS: measure-echo: ghost-wispr.service ran as process '; do
+  expect_line echo-pass "$line"
+done
+expect_no_line echo-pass 'FAIL'
+expect_no_line echo-pass 'UNKNOWN'
+expect_echo_kept echo-pass 3
+# The negative control: a transcript with words, none of them the laptop's, is blind to echo; the
+# Jabra then plays nothing, and the session the room's words opened is deleted.
+expect_rc echo-blind 2
+expect_line echo-blind 'UNKNOWN: measure-echo: control: the transcript holds none of the 20 words the laptop loudspeaker played: it is blind to echo'
+expect_no_line echo-blind 'MEASURED: measure-echo: echo:'
+[[ ! -e $root/echo-blind/state/speech.log ]] || check_failed 'echo-blind: the Jabra spoke after a blind control'
+expect_line echo-blind 'PASS: measure-echo: no test session remains: the unit lists none of the 1 the step opened'
+expect_echo_kept echo-blind 1
+# A failure with a test session open: the exit pauses capture and deletes it. With no USB capture
+# stream to read, the muted read is UNKNOWN and asks for no press, and the step goes on.
+expect_rc echo-tts-fails 1
+expect_line echo-tts-fails "UNKNOWN: measure-echo: muted: no stream file of card 3 shows the Jabra's USB capture"
+expect_no_line echo-tts-fails 'PERSON: Press the Jabra mute button'
+expect_line echo-tts-fails 'FAIL: measure-echo: POST /api/tts/speak answered 502'
+expect_line echo-tts-fails 'PASS: measure-echo: cleanup: deleted test session echo-2'
+expect_line echo-tts-fails 'PASS: measure-echo: no test session remains: the unit lists none of the 2 the step opened'
+expect_echo_kept echo-tts-fails 2
+# Deepgram's stream dropping during the Jabra's speech leaves the echo share unknown; the readers'
+# part, whose stream held, is still measured.
+expect_rc echo-drop 2
+expect_line echo-drop "UNKNOWN: measure-echo: echo: Deepgram's stream was not connected throughout the Jabra's speech"
+expect_no_line echo-drop 'MEASURED: measure-echo: echo:'
+expect_line echo-drop "MEASURED: measure-echo: readers: the transcript lost 5 of the 20 words the two readers read over the Jabra's speech (25.0 %)"
+expect_echo_kept echo-drop 3
+# A Jabra that streams while its ring shows Muted, readers it does not cut off, sessions read while
+# still active and so waited for, and capture closed again where a pause leaves it listening.
+expect_rc echo-listening 0
+expect_line echo-listening 'MEASURED: measure-echo: muted: the Jabra still sends audio over USB while its ring shows Muted: yes (its capture stream reads Running'
+expect_line echo-listening "MEASURED: measure-echo: readers: the transcript lost 2 of the 20 words the two readers read over the Jabra's speech (10.0 %)"
+expect_line echo-listening 'MEASURED: measure-echo: at most 20 % lost: the Jabra does not cut people off while it plays'
+expect_line echo-listening 'PASS: measure-echo: cleanup: capture closed (POST /api/close), as the step found it'
+grep -q ' active$' "$root/echo-listening/state/session-reads.log" 2>/dev/null \
+  || check_failed 'echo-listening: the step never read a test session while it was still ending, so its wait went untested'
+expect_echo_kept echo-listening 3
+# No person: UNKNOWN before any change.
+expect_rc echo-no-person 2
+expect_line echo-no-person 'UNKNOWN: measure-echo: no person answered on the terminal'
+expect_untouched echo-no-person
+expect_no_leftovers echo-no-person
+# A unit whose build has no test sessions answers the flag as a plain resume, whose sessions would
+# leave the unit: the step refuses before it asks the person anything or changes the unit.
+expect_rc echo-no-test-sessions 1
+expect_line echo-no-test-sessions "REFUSED: this unit's build has no test sessions (GET /api/openapi.json lists no test_session on POST /api/resume)"
+expect_no_line echo-no-test-sessions 'PERSON:'
+expect_untouched echo-no-test-sessions
+expect_no_leftovers echo-no-test-sessions
+[[ ! -e $root/echo-no-test-sessions/state/resumes.log ]] || check_failed 'echo-no-test-sessions: the step resumed a unit with no test sessions'
+# Stopped by SIGTERM while the readers' part's session is open: the exit pauses capture, deletes it,
+# and leaves the unit as the step found it.
+expect_rc echo-term 143
+expect_line echo-term 'NOTE: interrupted by TERM'
+expect_line echo-term 'PASS: measure-echo: cleanup: capture paused (POST /api/pause), which ends the test session'
+expect_line echo-term 'PASS: measure-echo: cleanup: deleted test session echo-3'
+expect_line echo-term 'PASS: measure-echo: no test session remains: the unit lists none of the 3 the step opened'
+expect_no_line echo-term 'MEASURED: measure-echo: readers:'
+expect_echo_kept echo-term 3
 
 # states.
 expect_rc states-pass 0

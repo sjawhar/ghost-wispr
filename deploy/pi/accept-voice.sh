@@ -10,6 +10,9 @@
 # the Jabra and record it with the rig microphone beside it, after a person confirms the rig on the
 # terminal. Every step that changes the unit refuses to start unless it is paused with no session
 # active, and afterwards puts back the .env byte for byte and the saved capture state it read first.
+# One step records the room: measure-echo, measurement 1, with a person at the Pi and the room's
+# consent, on the unit as it runs, its .env and its microphone untouched; it deletes each test
+# recording session it opens and puts capture back as it found it.
 set -uo pipefail
 
 readonly unit=ghost-wispr.service
@@ -91,6 +94,14 @@ readonly cancel_heard_ms=20
 readonly start_sound_max_ms=500
 readonly first_frame_median_ms=700
 readonly clip_ratio_min=3
+# measure-echo: Deepgram's last results for a sound reach the session within this long of its end,
+# so each part waits this long before the pause that ends its test session.
+readonly settle_seconds=5
+# measure-echo: the longest wait for one line of the unit's speech to be synthesized and played.
+readonly speak_wait_s=300
+# measure-echo: the longest a test session takes to end after the pause, while the unit saves its
+# recording, and so the longest a delete waits for it.
+readonly save_seconds=300
 
 step=exchange
 question=
@@ -129,6 +140,9 @@ speech=
 cpu_seconds=600
 hub_seconds=20
 threads=1
+played_text=
+read_text=
+played_seconds=300
 
 usage() {
   cat <<EOF
@@ -182,7 +196,16 @@ Steps:
   listener-cpu        the whole process's CPU in listening against closed, --cpu-seconds each,
                       quiet and with --speech played; the difference at most 25 % of one core.
                       --threads N runs the spotter on N threads: the check's control.
-  pause-closes-vendors, vendor-probe, room-test, measure-echo:
+  measure-echo        measurement 1 (c-m1-echo), with a person at the Pi, on the unit as it runs:
+                      its own microphone and speaker, the Jabra, its .env untouched and no
+                      restart. Whether the Jabra sends audio over USB while its ring shows Muted;
+                      the share of --played-text's words a laptop loudspeaker beside the Jabra puts
+                      in Deepgram's transcript (the control), then the share the Jabra itself puts
+                      there, speaking it through POST /api/tts/speak for --played-seconds; and the
+                      share of --read-text's words, read by two people over the Jabra's speech,
+                      that the transcript loses. It records the room in test sessions, which it
+                      deletes. Needs a person.
+  pause-closes-vendors, vendor-probe, room-test:
                       not in this build; each prints UNKNOWN.
 
 Options:
@@ -217,13 +240,19 @@ Options:
   --cpu-seconds S     listener-cpu: each of its four windows (default $cpu_seconds)
   --hub-seconds S     states: the window of speech in listening for the Envoy hub check (default $hub_seconds)
   --threads N         states, listener-cpu: the spotter's threads, 1 to 8 (default $threads)
+  --played-text FILE  measure-echo: the known speech, one paragraph a line, each short enough for the
+                      unit to synthesize within its 30 s limit, none saying "Wispr": the Jabra speaks
+                      it a line at a time, and a person plays it once from a laptop's loudspeaker
+  --read-text FILE    measure-echo: the known text two people read aloud over the Jabra's speech
+  --played-seconds S  measure-echo: the Jabra's speech with nobody reading (default $played_seconds)
   --rounds N --sessions N --script FILE
                       accepted for the other slices' steps
 
 Each check prints one PASS or FAIL line; the first FAIL ends a step that changes the unit, and a step
 that only reads makes all its reads first. UNKNOWN means a check read nothing it could judge, or
-read times whose bounds cannot decide it. Exit status: 0 all passed, 1 a check failed or the driver
-refused to start, 2 UNKNOWN, 130 interrupted.
+read times whose bounds cannot decide it. measure-echo prints each of its readings as a MEASURED line,
+which no bound passes or fails. Exit status: 0 all passed, 1 a check failed or the driver refused to
+start, 2 UNKNOWN, 130 interrupted.
 Every exit after the first change restores the unit.
 EOF
 }
@@ -263,7 +292,7 @@ while (($#)); do
       --backchannels | --stops | --sentences | --engine | --model | --rig-mic | --issue-live | --issue-stopped | \
       --issue-person | --issue-none | --event-timeout | --answer-timeout | --chime-ms | --speech-ms | \
       --playback-seconds | --phrase | --speech | --cpu-seconds | --hub-seconds | --threads | --rounds | \
-      --sessions | --script | --mention | --join-issue)
+      --sessions | --script | --mention | --join-issue | --played-text | --read-text | --played-seconds)
       (($# >= 2)) || usage_error "$1 needs a value"
       case $1 in
         --step) step=$2 ;;
@@ -301,6 +330,9 @@ while (($#)); do
         --cpu-seconds) cpu_seconds=$2 ;;
         --hub-seconds) hub_seconds=$2 ;;
         --threads) threads=$2 ;;
+        --played-text) played_text=$2 ;;
+        --read-text) read_text=$2 ;;
+        --played-seconds) played_seconds=$2 ;;
       esac
       shift 2
       ;;
@@ -320,17 +352,20 @@ while (($#)); do
   esac
 done
 for value in "$calls" "$questions" "$talkovers" "$backchannels" "$stops" "$sentences" "$event_timeout" \
-  "$answer_timeout" "$chime_ms" "$speech_ms" "$playback_seconds" "$cpu_seconds" "$hub_seconds" "$threads"; do
+  "$answer_timeout" "$chime_ms" "$speech_ms" "$playback_seconds" "$cpu_seconds" "$hub_seconds" "$threads" "$played_seconds"; do
   whole_number "$value" || usage_error "not a whole number: $value"
 done
 
-# The checks of the voice's other slices: each step names why this build cannot run it.
+# The checks of the voice's other slices: each step names why this build cannot run it. Every step
+# that changes the unit restarts it on the loopback (restarts_unit), but measure-echo, which runs on
+# the unit as it is.
+restarts_unit=true
 case $step in
   pause-closes-vendors) unknown 'pause-closes-vendors: not in this build: voices B and C (gptlive, dgagent) are slices 2 and 3' ;;
   vendor-probe) unknown 'vendor-probe: not in this build: voices B and C (gptlive, dgagent) are slices 2 and 3' ;;
   joined | ask-agent) changes_unit=true ;;
   room-test) unknown 'room-test: not in this build: measurement 3 runs last, with the people in the room' ;;
-  measure-echo) unknown 'measure-echo: not in this build: measurement 1 runs on the main branch before the voice, with a person present' ;;
+  measure-echo) changes_unit=true restarts_unit=false ;;
   exchange | wake-sound | scripted | ask-holder | barge-in | playback-cancel | states | listener-cpu) changes_unit=true ;;
   reach | holder-cases | tts-first-audio) changes_unit=false ;;
   *) usage_error "unknown step: $step" ;;
@@ -423,6 +458,11 @@ case $step in
     need --speech "$speech" 'recorded speech that is not the phrase, several seconds long'
     ((threads >= 1 && threads <= 8)) || usage_error "--threads takes 1 to 8"
     ((cpu_seconds >= 1)) || usage_error '--cpu-seconds takes at least 1'
+    ;;
+  measure-echo)
+    need --played-text "$played_text" 'the known speech the Jabra and a laptop play, one paragraph a line'
+    need --read-text "$read_text" 'the known text two readers read over the Jabra'"'"'s speech'
+    ((played_seconds >= 1)) || usage_error '--played-seconds takes at least 1'
     ;;
 esac
 ((${#missing[@]} == 0)) || unknown "$step needs: $(printf '%s; ' "${missing[@]}" | sed 's/; $//')"
@@ -819,6 +859,31 @@ def peak(path, rate):
     print("%.1f" % (20 * math.log10(loudest / 32768) if loudest else -91.0))
 
 
+def words(path):
+    """The words of the text at PATH as measure-echo counts them: in lower case, each run of letters
+    and digits one word, held together across an apostrophe inside it (don't), so that capitals,
+    punctuation and hyphens neither make nor break a match. A curly apostrophe reads as a straight
+    one."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read().lower().replace("\u2019", "'").replace("\u02bc", "'")
+    return re.findall(r"[^\W_]+(?:'[^\W_]+)*", text)
+
+
+def matched(reference, transcript):
+    """How many of the words of the text at REFERENCE the transcript at TRANSCRIPT holds, in the
+    order the text has them: the length of the longest common subsequence of the two lists of words,
+    so that each word of the text counts at most once, and the transcript's other words count for
+    nothing unless one is the same word in its place. It prints "HELD WORDS", WORDS the text's count."""
+    text, heard = words(reference), words(transcript)
+    previous = [0] * (len(heard) + 1)
+    for word in text:
+        current = [0]
+        for j, other in enumerate(heard):
+            current.append(previous[j] + 1 if word == other else max(previous[j + 1], current[j]))
+        previous = current
+    print("%d %d" % (previous[-1], len(text)))
+
+
 mode = sys.argv[1]
 if mode == "clock":
     clock()
@@ -832,6 +897,8 @@ elif mode == "sounds":
     sounds(sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]))
 elif mode == "peak":
     peak(sys.argv[2], int(sys.argv[3]))
+elif mode == "matched":
+    matched(sys.argv[2], sys.argv[3])
 EOF
 readonly mono_py
 
@@ -1325,13 +1392,17 @@ ws_pid=
 arecord_pid=
 anchor_pid=
 poller_pid=
+speak_pid=
 step_unknown=false
 step_failed=false
+# measure-echo has begun to change the unit: its exits clean up (echo_cleanup), never restore.
+echo_started=false
 
 # on_exit: every exit after the first change restores the unit, and a restore that fails makes
-# the run fail. A second Ctrl-C must not cut the restore short, so it ignores INT, TERM and HUP,
-# and so does each command it runs. The saved .env is removed once it is back in place, and kept,
-# with its path printed, when it is not.
+# the run fail; for measure-echo, which changes neither .env nor the service, the exit deletes its
+# test sessions and puts capture back instead (echo_cleanup). A second Ctrl-C must not cut the
+# restore short, so it ignores INT, TERM and HUP, and so does each command it runs. The saved .env
+# is removed once it is back in place, and kept, with its path printed, when it is not.
 # shellcheck disable=SC2329 # The EXIT trap.
 on_exit() {
   local status=$?
@@ -1339,6 +1410,9 @@ on_exit() {
   trap '' INT TERM HUP
   stop_background
   if [[ $changed == true ]] && ! restore; then
+    status=1
+  fi
+  if [[ $echo_started == true ]] && ! echo_cleanup; then
     status=1
   fi
   if [[ $changed != true || $env_restored == true ]]; then
@@ -1357,12 +1431,14 @@ on_exit() {
   exit "$status"
 }
 
-# stop_background: end the speaker recording, the playback poller and the /ws subscription.
+# stop_background: end the speaker recording, the playback poller, the /ws subscription, and
+# measure-echo's speech while the readers read.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 stop_background() {
   stop_recording
   stop_poller
   stop_ws
+  stop_speaking
 }
 
 stop_ws() {
@@ -1401,7 +1477,7 @@ voice_off_reason=
 # .env in place of the .env's own KEY, then subscribe to /ws and resume capture, from the loopback.
 # It returns 3, with voice_off_reason set, when the service started with its meeting voice off.
 start_unit_run() {
-  local setting keys=() pattern status_json environment deadline
+  local setting keys=() pattern status_json environment
   for setting in "$@"; do
     keys+=("${setting%%=*}")
   done
@@ -1433,7 +1509,16 @@ start_unit_run() {
   [[ -z $voice_off_reason ]] || return 3
   jq -e '.paused == true' >/dev/null <<<"$status_json" || fail "loopback: $unit did not start paused"
 
-  # The subscription starts before the resume, so that it sees Deepgram connect.
+  subscribe_ws
+  resume_capture ''
+  pass "capture: resumed on the loopback in $capturing_ms ms"
+  pass "deepgram: connected $connected_ms ms after the resume"
+}
+
+# subscribe_ws: subscribe to /ws for this run of the unit, before its resume, so that the
+# subscription sees Deepgram connect, and wait for its connection event.
+subscribe_ws() {
+  local deadline
   unit_runs=$((unit_runs + 1))
   ws_capture="$work_dir/ws.$unit_runs.json"
   ws_err="$work_dir/ws.$unit_runs.err"
@@ -1447,22 +1532,18 @@ start_unit_run() {
     unknown "/ws: read nothing in $event_timeout s, not even its connection event$(ws_ended)"
   fi
   pass "/ws: subscribed; its connection event came in $(($(now_ms) - deadline + event_timeout * 1000)) ms"
-
-  resume_capture ''
-  pass "capture: resumed on the loopback in $capturing_ms ms"
-  pass "deepgram: connected $connected_ms ms after the resume"
 }
 
-# resume_capture PREFIX: POST /api/resume, then wait, within the event timeout, for capture and for
-# Deepgram to connect. resume_sent is when the driver sent it, and capturing_ms and connected_ms how
-# long after it each came. PREFIX starts each FAIL.
+# resume_capture PREFIX [PATH]: POST PATH (default /api/resume), then wait, within the event timeout,
+# for capture and for Deepgram to connect. resume_sent is when the driver sent it, and capturing_ms
+# and connected_ms how long after it each came. PREFIX starts each FAIL.
 resume_sent=
 capturing_ms=
 connected_ms=
 resume_capture() {
-  local status_json deadline
+  local status_json deadline path=${2:-/api/resume}
   resume_sent=$(now_ms)
-  api_post /api/resume >/dev/null || fail "${1}capture: POST /api/resume failed"
+  api_post "$path" >/dev/null || fail "${1}capture: POST $path failed"
   deadline=$((resume_sent + event_timeout * 1000))
   until status_json=$(api_status 2>/dev/null) && jq -e '.capture_state == "capturing"' >/dev/null <<<"$status_json"; do
     (($(now_ms) < deadline)) || fail "${1}capture: not capturing within $event_timeout s of the resume: $(jq -c . <<<"${status_json:-null}" 2>/dev/null)"
@@ -3110,30 +3191,43 @@ step_barge_in() {
   pass "barge-in: median $median_high ms from a talk-over clip's start to silence at the Jabra (no less than $median_low ms), at most $talkover_median_ms ms"
 }
 
-# speaker_status: set status_path to the /proc status file of the speaker's playback
-# substream: the card speaker_device names (as findCard finds it) and its first playback device.
-speaker_status() {
-  local device card dev index id name line pcm
-  device=$(setting GHOST_WISPR_SPEAKER_DEVICE '' speaker_device) || device=
-  if [[ $device =~ CARD=([^,]+) ]]; then
-    card=${BASH_REMATCH[1]}
-    [[ $device =~ DEV=([0-9]+) ]] && dev=${BASH_REMATCH[1]}
-  elif [[ -n $device && $device != *:* ]]; then
-    card=$device
+# device_card DEVICE: the sound card a speaker_device or mic_device setting names: its CARD=, or the
+# whole setting when it is a card's name; it fails for a PCM with no card, such as default.
+device_card() {
+  if [[ $1 =~ CARD=([^,]+) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  elif [[ -n $1 && $1 != *:* ]]; then
+    printf '%s\n' "$1"
   else
-    unknown "playback-cancel: the speaker plays to \"${device:-default}\", which names no sound card whose status the step can read"
+    return 1
   fi
-  index=
+}
+
+# card_index CARD: the index of CARD in /proc/asound/cards, as the unit's findCard finds it: the
+# card whose id is CARD, or holds it, or whose name holds it, in any case. It fails when none does.
+card_index() {
+  local line id name
   while IFS= read -r line; do
     [[ $line =~ ^[[:space:]]*([0-9]+)\ \[([^[:space:]]+)[[:space:]]*\]:\ (.*)$ ]] || continue
     id=${BASH_REMATCH[2]}
     name=${BASH_REMATCH[3]}
-    if [[ ${id,,} == "${card,,}" || ${id,,} == *"${card,,}"* || ${name,,} == *"${card,,}"* ]]; then
-      index=${BASH_REMATCH[1]}
-      break
+    if [[ ${id,,} == "${1,,}" || ${id,,} == *"${1,,}"* || ${name,,} == *"${1,,}"* ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      return 0
     fi
   done <"$asound_root/cards"
-  [[ -n $index ]] || unknown "playback-cancel: $asound_root/cards lists no card $card"
+  return 1
+}
+
+# speaker_status: set status_path to the /proc status file of the speaker's playback
+# substream: the card speaker_device names (as findCard finds it) and its first playback device.
+speaker_status() {
+  local device card dev index pcm
+  device=$(setting GHOST_WISPR_SPEAKER_DEVICE '' speaker_device) || device=
+  card=$(device_card "$device") \
+    || unknown "playback-cancel: the speaker plays to \"${device:-default}\", which names no sound card whose status the step can read"
+  [[ $device =~ DEV=([0-9]+) ]] && dev=${BASH_REMATCH[1]}
+  index=$(card_index "$card") || unknown "playback-cancel: $asound_root/cards lists no card $card"
   if [[ -z ${dev:-} ]]; then
     pcm=$(find "$asound_root/card$index" -maxdepth 1 -name 'pcm*p' 2>/dev/null | LC_ALL=C sort | head -n 1)
     dev=${pcm##*/pcm}
@@ -3928,6 +4022,496 @@ step_listener_cpu() {
   [[ $step_failed == false ]] || exit 1
 }
 
+# ---- measurement 1: the Jabra's echo (c-m1-echo) ----
+
+# measure-echo runs on the unit as a person left it: its own microphone and speaker, the Jabra, its
+# .env and its process. It never writes the .env, restarts the unit or plays into the loopback. Each
+# of its parts resumes capture as a test span (POST /api/resume?test_session=true, echo_resume), so
+# that the unit opens a test session at the first words Deepgram hears: one whose words never leave
+# the unit, with no summary, refinement, Drive upload, embedding or Envoy event. It pauses at the
+# part's end (POST /api/pause), which ends that session; the part then reads the session's
+# transcript and deletes it. Every session the unit lists that it did not list before the step began
+# is the step's. The step's exit (echo_cleanup) deletes any the step has not, and puts capture back
+# as it found it.
+
+# The resume of every part and of the exit's return to listening: a test span.
+readonly echo_resume='/api/resume?test_session=true'
+
+played_lines=()
+mic_card=
+jabra_index=
+found_capture=
+found_pid=
+env_sum=
+echo_day=
+declare -A known_session=()
+deleted_sessions=0
+
+measured() { printf 'MEASURED: %s\n' "$*"; }
+
+# share PART WHOLE: PART of WHOLE in percent, to 0.1.
+share() {
+  awk -v part="$1" -v whole="$2" 'BEGIN { printf "%.1f", 100 * part / whole }'
+}
+
+# sessions_listed: set listed_ids to every session the unit holds that started on the step's first
+# day or today, in UTC as the unit dates them (GET /api/sessions?date=), discarded ones too, in the
+# order they started. It returns 1 when a listing cannot be read.
+listed_ids=()
+sessions_listed() {
+  local day listing ids
+  listed_ids=()
+  while IFS= read -r day; do
+    listing=$(api_get "/api/sessions?date=$day&include_discarded=true") || return 1
+    ids=$(jq -r '(. // []) | sort_by(.started_at) | .[].id | strings' <<<"$listing") || return 1
+    [[ -z $ids ]] || mapfile -t -O "${#listed_ids[@]}" listed_ids <<<"$ids"
+  done < <(printf '%s\n' "$echo_day" "$(date -u +%F)" | sort -u)
+}
+
+# new_sessions: set new_ids to the sessions the unit lists that it did not list before the step: the
+# step's test sessions. It returns 1 when a listing cannot be read.
+new_ids=()
+new_sessions() {
+  local id
+  new_ids=()
+  sessions_listed || return 1
+  for id in "${listed_ids[@]}"; do
+    [[ -n ${known_session[$id]+x} ]] || new_ids+=("$id")
+  done
+}
+
+# echo_precondition: before any change, what measure-echo reads and what its exit puts back: that the
+# unit's API offers test sessions (test_session on POST /api/resume in GET /api/openapi.json), for a
+# build without them answers the flag as a plain resume, whose sessions leave the unit; the two
+# texts; the card of the unit's microphone (mic_device), the Jabra, whose USB stream the muted read
+# reads; the capture state and the process the step found; the .env's checksum; and every session
+# the unit holds already, which the step must leave.
+echo_precondition() {
+  local text device id spec
+  spec=$(api_get /api/openapi.json) || refuse "cannot read the unit's API description (GET /api/openapi.json)"
+  jq -e '.paths["/api/resume"].post.parameters // [] | any(.name == "test_session")' >/dev/null <<<"$spec" \
+    || refuse "this unit's build has no test sessions (GET /api/openapi.json lists no test_session on POST /api/resume): its recordings would leave the unit; install a release that has them"
+  for text in "$played_text" "$read_text"; do
+    [[ -r $text ]] || refuse "cannot read $text"
+    grep -q '[[:alnum:]]' "$text" || refuse "$text holds no words"
+  done
+  mapfile -t played_lines < <(awk 'NF' "$played_text")
+  device=$(setting GHOST_WISPR_MIC_DEVICE '' mic_device) || device=
+  mic_card=$(device_card "$device") \
+    || refuse "the unit's microphone, \"${device:-default}\", names no sound card: the step reads the Jabra's USB stream on its card"
+  [[ ${mic_card,,} != *loopback* ]] || refuse "the unit's microphone is $mic_card: this step needs the Jabra"
+  jabra_index=$(card_index "$mic_card") || refuse "$asound_root/cards lists no card $mic_card, the unit's microphone"
+  found_capture=$(jq -r '.capture_state // empty' <<<"$status_json")
+  [[ $found_capture == paused || $found_capture == listening ]] \
+    || refuse "/api/status reads capture_state ${found_capture:-nothing}, not paused or listening"
+  found_pid=$(service show --property=MainPID --value 2>/dev/null)
+  env_sum=$(sha256sum <"$env_file") || refuse "cannot read $env_file"
+  echo_day=$(date -u +%F)
+  sessions_listed || refuse "cannot list the unit's sessions (GET /api/sessions?date=$echo_day)"
+  for id in "${listed_ids[@]}"; do
+    known_session[$id]=1
+  done
+}
+
+# deepgram_drops: set drops to how many statuses other than connected /ws has given for Deepgram so
+# far. A read can end in a message curl has not written whole yet, which jq refuses, so it reads
+# again, up to 10 times 0.1 s apart.
+drops=
+deepgram_drops() {
+  local try
+  for ((try = 0; try < 10; try++)); do
+    drops=$(jq -n '[inputs | select(type == "object" and .type == "component_status" and .component == "deepgram" and .status != "connected")] | length' \
+      "$ws_capture" 2>/dev/null) && return
+    sleep 0.1
+  done
+  unknown "$step: cannot read Deepgram's statuses on /ws in $ws_capture"
+}
+
+# begin_part PART: resume capture on the unit's own microphone as a test span (echo_resume), and
+# wait for capture and for Deepgram to connect (resume_capture); part_drops is deepgram_drops then.
+part_drops=0
+begin_part() {
+  resume_capture "$step: $1: " "$echo_resume"
+  deepgram_drops
+  part_drops=$drops
+  pass "$step: $1: capture resumed on the unit's own microphone in $capturing_ms ms, and Deepgram connected $connected_ms ms after the resume"
+}
+
+# read_session ID TRANSCRIPT: wait, for at most save_seconds, until test session ID has ended (or the
+# unit discarded it as short), then append the text of its segments to TRANSCRIPT and set
+# session_segments to how many it has.
+session_segments=
+read_session() {
+  local deadline=$(($(now_ms) + save_seconds * 1000)) json
+  while :; do
+    json=$(api_get "/api/sessions/$1") || fail "$step: cannot read test session $1 (GET /api/sessions/$1)"
+    jq -e '.session.status | strings | . != "active"' >/dev/null <<<"$json" && break
+    (($(now_ms) < deadline)) || fail "$step: test session $1 is still active $save_seconds s after the pause"
+    sleep 0.5
+  done
+  session_segments=$(jq '[.segments[]?] | length' <<<"$json")
+  jq -r '.segments[]?.text | strings' <<<"$json" >>"$2"
+}
+
+# delete_session ID: DELETE /api/sessions/ID, again each second while it answers 409 (the session is
+# still ending, or a delete of it is still being recovered), for at most save_seconds. It returns 0
+# once it answers 204, or 404, no such session: gone already. Otherwise it sets delete_says.
+delete_says=
+delete_session() {
+  local deadline=$(($(now_ms) + save_seconds * 1000)) code
+  while :; do
+    code=$(curl --silent --show-error --max-time 30 --output "$work_dir/delete.out" --write-out '%{http_code}' \
+      --request DELETE "$api/api/sessions/$1" 2>"$work_dir/delete.err")
+    case $code in
+      204 | 404) return 0 ;;
+      409) (($(now_ms) < deadline)) || break ;;
+      *) break ;;
+    esac
+    sleep 1
+  done
+  delete_says="DELETE /api/sessions/$1 answered ${code:-nothing}: $(cat "$work_dir/delete.out" "$work_dir/delete.err" 2>/dev/null | head -c 300 | tr '\n' ' ')"
+  return 1
+}
+
+# end_part PART [TRANSCRIPT]: end PART. With TRANSCRIPT, it first waits settle_seconds, so that
+# Deepgram's last results for the part's sound reach its session, and sets part_dropped when /ws gave
+# Deepgram a status other than connected since the part began. It pauses capture, which ends the
+# part's test session, then reads each test session (new_sessions), once it has ended, into
+# TRANSCRIPT, and deletes it.
+part_dropped=false
+end_part() {
+  local part=$1 transcript=${2:-/dev/null} id count=0
+  part_dropped=false
+  if [[ -n ${2:-} ]]; then
+    : >"$transcript"
+    sleep "$settle_seconds"
+    deepgram_drops
+    ((drops == part_drops)) || part_dropped=true
+  fi
+  api_post /api/pause >/dev/null || fail "$step: $part: POST /api/pause failed"
+  new_sessions || fail "$step: $part: cannot list the unit's sessions (GET /api/sessions)"
+  for id in "${new_ids[@]}"; do
+    read_session "$id" "$transcript"
+    delete_session "$id" || fail "$step: $part: $delete_says"
+    deleted_sessions=$((deleted_sessions + 1))
+    count=$((count + 1))
+    pass "$step: $part: read and deleted test session $id ($session_segments segments)"
+  done
+  ((count > 0)) || note "$step: $part: no test session opened: Deepgram's transcript took no words"
+}
+
+# words_held TEXT TRANSCRIPT: set held to how many of the words of TEXT the TRANSCRIPT holds in the
+# text's order, and text_words to how many words TEXT holds (mono_py matched).
+held=
+text_words=
+words_held() {
+  local counts
+  counts=$(python3 -c "$mono_py" matched "$1" "$2" 2>"$work_dir/matched.err") \
+    || unknown "$step: cannot count the words of $1 in the transcript: $(tail -n 3 "$work_dir/matched.err" | tr '\n' ' ')"
+  read -r held text_words <<<"$counts"
+  if ! { whole_number "$held" && whole_number "$text_words" && ((text_words > 0)); }; then
+    unknown "$step: $1 holds no words to count (read \"$counts\")"
+  fi
+}
+
+# usb_capture: the Jabra's USB capture stream as snd-usb-audio shows it in its card's stream files
+# (/proc/asound/cardN/stream*, the "Status:" of the Capture section): Running while the Jabra sends
+# capture packets over USB, Stop while it sends none; nothing when no file shows a Capture section.
+usb_capture() {
+  local file state found=
+  for file in "$asound_root/card$jabra_index"/stream*; do
+    [[ -r $file ]] || continue
+    state=$(awk '/^Capture:/ { on = 1; next } /^[^[:space:]]/ { on = 0 } on && $1 == "Status:" { print $2; exit }' "$file")
+    if [[ $state == Running ]]; then
+      printf 'Running'
+      return
+    fi
+    [[ -z $state ]] || found=$state
+  done
+  printf '%s' "$found"
+}
+
+# usb_says STATE: what a read of the Jabra's USB capture (usb_capture) showed.
+usb_says() {
+  if [[ -z $1 ]]; then
+    printf "no stream file of card %s shows the Jabra's USB capture" "$jabra_index"
+  else
+    printf "the Jabra's USB capture reads %s" "$1"
+  fi
+}
+
+# muted_read: whether the Jabra still sends audio over USB while Ghost Wispr shows its ring as Muted.
+# Its control comes first: while the unit records from the Jabra, its USB capture must read Running,
+# or a read of Stop later shows nothing. Then the person presses the Jabra's mute button and says
+# whether the ring shows Muted, and the step reads the USB capture again. A read it cannot judge is
+# UNKNOWN, and the step goes on to its other parts.
+muted_read() {
+  local before after capture
+  before=$(usb_capture)
+  if [[ $before != Running ]]; then
+    printf 'UNKNOWN: %s: muted: %s while the unit records from it, so the step cannot read whether it sends audio while its ring shows Muted\n' \
+      "$step" "$(usb_says "$before")"
+    step_unknown=true
+    return
+  fi
+  pass "$step: muted: the Jabra (card $jabra_index, $mic_card) sends audio over USB while the unit records from it: its capture stream reads Running"
+  press 'Jabra mute button'
+  ask_person "Does the Jabra's ring show Muted now? Type yes or no."
+  case ${person_answer,,} in
+    yes) ;;
+    no)
+      printf "UNKNOWN: %s: muted: the person sees the Jabra's ring not Muted after the press, so the step cannot read the Jabra while its ring shows Muted\n" "$step"
+      step_unknown=true
+      return
+      ;;
+    *)
+      printf 'UNKNOWN: %s: muted: the person answered "%s", not yes or no\n' "$step" "$person_answer"
+      step_unknown=true
+      return
+      ;;
+  esac
+  after=$(usb_capture)
+  capture=$(api_status 2>/dev/null | jq -r '.capture_state // "nothing"' 2>/dev/null)
+  case $after in
+    Running) measured "$step: muted: the Jabra still sends audio over USB while its ring shows Muted: yes (its capture stream reads Running; /api/status reads capture_state ${capture:-nothing})" ;;
+    Stop) measured "$step: muted: the Jabra still sends audio over USB while its ring shows Muted: no (its capture stream reads Stop; /api/status reads capture_state ${capture:-nothing})" ;;
+    *)
+      printf 'UNKNOWN: %s: muted: while its ring shows Muted, %s\n' "$step" "$(usb_says "$after")"
+      step_unknown=true
+      ;;
+  esac
+}
+
+# speak_line TEXT BEGUN: speak TEXT through the unit's speaker: POST /api/tts/speak with {"text":
+# TEXT}, in the unit's own voice, which answers once the unit has synthesized it and plays it after
+# (again 6 s later while it answers 429: its queue is full, or ten requests came within a minute);
+# the file BEGUN is made then. Then wait until GET /api/tts/status/ID reads it completed, and set
+# spoken_ms to how long it played. These waits count sleeps, not the driver's clock: the readers'
+# part speaks from a background subshell, which must not share the clock coprocess with the driver.
+spoken_ms=
+speak_line() {
+  local code id answer tries
+  jq -cn --arg text "$1" '{text: $text}' >"$work_dir/speak.json" || unknown "$step: jq cannot write the speech request"
+  for ((tries = speak_wait_s / 6; ; tries--)); do
+    code=$(curl --silent --show-error --max-time 60 --output "$work_dir/speak.out" --write-out '%{http_code}' --request POST \
+      --header 'Content-Type: application/json' --data-binary "@$work_dir/speak.json" "$api/api/tts/speak" 2>"$work_dir/speak.err")
+    if [[ $code != 429 ]] || ((tries == 0)); then
+      break
+    fi
+    sleep 6
+  done
+  [[ $code == 202 ]] \
+    || fail "$step: POST /api/tts/speak answered ${code:-nothing}: $(cat "$work_dir/speak.out" "$work_dir/speak.err" 2>/dev/null | head -c 300 | tr '\n' ' ')"
+  id=$(jq -r '.id // empty' "$work_dir/speak.out" 2>/dev/null)
+  [[ -n $id ]] || fail "$step: POST /api/tts/speak answered no request id: $(head -c 300 "$work_dir/speak.out")"
+  : >"$2"
+  for ((tries = speak_wait_s * 5; ; tries--)); do
+    answer=$(api_get "/api/tts/status/$id") || fail "$step: cannot read GET /api/tts/status/$id"
+    case $(jq -r '.status // empty' <<<"$answer") in
+      completed) break ;;
+      failed) fail "$step: the unit's speech $id failed: $(jq -r '.error // empty' <<<"$answer")" ;;
+    esac
+    ((tries > 0)) || fail "$step: the unit's speech $id did not end within $speak_wait_s s: $answer"
+    sleep 0.2
+  done
+  spoken_ms=$(jq -r '.duration_ms | numbers | floor' <<<"$answer")
+  if ! { whole_number "$spoken_ms" && ((spoken_ms > 0)); }; then
+    fail "$step: the unit's speech $id completed having played ${spoken_ms:-no} ms (duration_ms of GET /api/tts/status/$id)"
+  fi
+}
+
+# speak_lines PART MIN_MS [STOP]: speak --played-text's lines through the unit's speaker, in order and
+# again from the first, until they have played MIN_MS in all and, given the file STOP, until it
+# exists; the line under way then plays to its end. Each line that played goes into PART.played, the
+# text the part's transcript is counted against, and PART.spoken gets "MS LINES" at the end; PART.begun
+# is made once the first line plays.
+speak_lines() {
+  local part=$1 min_ms=$2 stop=${3:-} total=0 count=0 i=0
+  : >"$work_dir/$part.played"
+  while ((total < min_ms)) || [[ -n $stop && ! -e $stop ]]; do
+    speak_line "${played_lines[i]}" "$work_dir/$part.begun"
+    printf '%s\n' "${played_lines[i]}" >>"$work_dir/$part.played"
+    total=$((total + spoken_ms))
+    count=$((count + 1))
+    i=$(((i + 1) % ${#played_lines[@]}))
+  done
+  printf '%s %s\n' "$total" "$count" >"$work_dir/$part.spoken"
+}
+
+# stop_speaking: end the readers' part's speech, the background subshell of speak_lines; the line
+# the unit plays then ends by itself.
+# shellcheck disable=SC2329 # The EXIT trap calls it, through stop_background.
+stop_speaking() {
+  if [[ -n $speak_pid ]]; then
+    kill "$speak_pid" 2>/dev/null
+    wait "$speak_pid" 2>/dev/null
+    speak_pid=
+  fi
+}
+
+# step_measure_echo: measurement 1, check c-m1-echo, in four parts, each its own test sessions:
+# muted, the Jabra's USB capture while its ring shows Muted; control, the known speech from a laptop's
+# loudspeaker beside the Jabra, which the transcript must hold some of, else UNKNOWN, and the Jabra
+# plays nothing; echo, the same speech from the Jabra for --played-seconds with the room quiet: the
+# share of its words the transcript holds; and readers, two people reading --read-text over the
+# Jabra's speech: the share of their words the transcript loses, a finding above 20 % (the Jabra cuts
+# people off while it plays), never a FAIL. A part during which Deepgram's stream dropped is UNKNOWN.
+step_measure_echo() {
+  local played_ms lines lost rc deadline begun="$work_dir/readers.begun" stop="$work_dir/readers.stop"
+  ask_person "This step records the room through the Jabra into test recording sessions that it deletes at the end. It needs you, a second reader and a laptop with a loudspeaker at the Pi, and everyone in the room must agree to the test recording. Type yes to go on."
+  [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
+  echo_started=true
+  subscribe_ws
+
+  begin_part muted
+  muted_read
+  end_part muted
+
+  begin_part control
+  ask_person "Play the known speech, $played_text once through, from a laptop's loudspeaker beside the Jabra now, with the room quiet. Type done when it has ended."
+  end_part control "$work_dir/control.transcript"
+  words_held "$played_text" "$work_dir/control.transcript"
+  ((held > 0)) \
+    || unknown "$step: control: the transcript holds none of the $text_words words the laptop loudspeaker played: it is blind to echo, so the step plays nothing through the Jabra"
+  pass "$step: control: the transcript holds $held of the $text_words words the laptop loudspeaker played ($(share "$held" "$text_words") %), so it hears speech played beside the Jabra"
+
+  ask_person "Keep the room quiet while the Jabra speaks the known speech for $played_seconds s. Type go when it is quiet."
+  begin_part echo
+  speak_lines echo $((played_seconds * 1000))
+  end_part echo "$work_dir/echo.transcript"
+  if [[ $part_dropped == true ]]; then
+    printf "UNKNOWN: %s: echo: Deepgram's stream was not connected throughout the Jabra's speech (/ws gave Deepgram another status), so words the transcript lacks may be lost to that, not to the Jabra\n" "$step"
+    step_unknown=true
+  else
+    read -r played_ms lines <"$work_dir/echo.spoken"
+    words_held "$work_dir/echo.played" "$work_dir/echo.transcript"
+    measured "$step: echo: the transcript holds $held of the $text_words words the Jabra played ($(share "$held" "$text_words") %), over $lines lines and $((played_ms / 1000)) s of speech"
+  fi
+
+  begin_part readers
+  speak_lines readers 0 "$stop" </dev/null &
+  speak_pid=$!
+  deadline=$(($(now_ms) + speak_wait_s * 1000))
+  until [[ -e $begun ]]; do
+    kill -0 "$speak_pid" 2>/dev/null || break
+    (($(now_ms) < deadline)) || fail "$step: readers: the Jabra's speech did not begin within $speak_wait_s s"
+    sleep 0.1
+  done
+  if [[ ! -e $begun ]]; then
+    wait "$speak_pid"
+    rc=$?
+    speak_pid=
+    exit "$((rc == 0 ? 1 : rc))"
+  fi
+  ask_person "Read the reading text, $read_text, aloud now, over the Jabra's speech: two readers at their seats take turns, a paragraph each, in order and in a normal voice. Type done when both have read all of it."
+  : >"$stop"
+  wait "$speak_pid"
+  rc=$?
+  speak_pid=
+  ((rc == 0)) || exit "$rc"
+  end_part readers "$work_dir/readers.transcript"
+  if [[ $part_dropped == true ]]; then
+    printf "UNKNOWN: %s: readers: Deepgram's stream was not connected throughout the readers' part (/ws gave Deepgram another status), so words the transcript lacks may be lost to that, not to the Jabra\n" "$step"
+    step_unknown=true
+    return
+  fi
+  words_held "$read_text" "$work_dir/readers.transcript"
+  lost=$((text_words - held))
+  measured "$step: readers: the transcript lost $lost of the $text_words words the two readers read over the Jabra's speech ($(share "$lost" "$text_words") %)"
+  if ((lost * 5 > text_words)); then
+    measured "$step: above 20 % lost: the Jabra cuts people off while it plays, so the stop phrase and the buttons are the only sure stops"
+  else
+    measured "$step: at most 20 % lost: the Jabra does not cut people off while it plays"
+  fi
+}
+
+# echo_cleanup: on every exit once measure-echo has begun: pause capture, which ends any test
+# session, and put it back as the step found it; delete every test session the step has not; and
+# read that capture, the saved capture state, the .env and the unit's process are as the step found
+# them. Each prints its line and the next runs whatever happened; it returns 1 if any failed. It uses
+# no fail or unknown, which would end the exit.
+# shellcheck disable=SC2329 # The EXIT trap calls it.
+echo_cleanup() {
+  local result=0 id status_json current deadline value pid
+  if status_json=$(api_status 2>/dev/null); then
+    if jq -e '.paused == false' >/dev/null <<<"$status_json"; then
+      if api_post /api/pause >/dev/null; then
+        pass "$step: cleanup: capture paused (POST /api/pause), which ends the test session"
+      else
+        printf 'FAIL: %s: cleanup: POST /api/pause failed\n' "$step"
+        result=1
+      fi
+      status_json=$(api_status 2>/dev/null)
+    fi
+    current=$(jq -r '.capture_state // empty' <<<"$status_json" 2>/dev/null)
+    if [[ $found_capture == paused && $current == listening ]]; then
+      if api_post /api/close >/dev/null; then
+        pass "$step: cleanup: capture closed (POST /api/close), as the step found it"
+      else
+        printf 'FAIL: %s: cleanup: POST /api/close failed\n' "$step"
+        result=1
+      fi
+    elif [[ $found_capture == listening && $current == paused ]]; then
+      # Closed by the Jabra's button: a resume and a pause bring it back to listening. The resume
+      # is a test span too, so any session it opens keeps its words on the unit; it is deleted below.
+      if api_post "$echo_resume" >/dev/null && api_post /api/pause >/dev/null; then
+        pass "$step: cleanup: capture resumed as a test span and paused again (POST $echo_resume, POST /api/pause), to listening as the step found it"
+      else
+        printf 'FAIL: %s: cleanup: POST %s then POST /api/pause failed\n' "$step" "$echo_resume"
+        result=1
+      fi
+    fi
+  else
+    printf 'FAIL: %s: cleanup: %s does not answer on %s/api/status\n' "$step" "$unit" "$api"
+    result=1
+  fi
+  if new_sessions; then
+    for id in "${new_ids[@]}"; do
+      if delete_session "$id"; then
+        deleted_sessions=$((deleted_sessions + 1))
+        pass "$step: cleanup: deleted test session $id"
+      else
+        printf 'FAIL: %s: cleanup: %s\n' "$step" "$delete_says"
+        result=1
+      fi
+    done
+  fi
+  if new_sessions && ((${#new_ids[@]} == 0)); then
+    pass "$step: no test session remains: the unit lists none of the $deleted_sessions the step opened, all deleted"
+  else
+    printf 'FAIL: %s: the test sessions %s remain, or the unit'"'"'s sessions cannot be listed; delete each by hand: curl --request DELETE %s/api/sessions/ID\n' \
+      "$step" "${new_ids[*]:-}" "$api"
+    result=1
+  fi
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  until current=$(api_status 2>/dev/null | jq -r '.capture_state // empty' 2>/dev/null) && [[ $current == "$found_capture" ]]; do
+    (($(now_ms) < deadline)) || break
+    sleep 0.2
+  done
+  value=$(app_state "$database" capture_paused 2>/dev/null) || value=
+  if [[ $current == "$found_capture" && $value == "$saved_state" ]]; then
+    pass "$step: capture is $found_capture again, as the step found it (/api/status capture_state), with the saved state $saved_state (capture_paused in $database)"
+  else
+    printf 'FAIL: %s: capture is %s with the saved state %s; the step found it %s with %s\n' \
+      "$step" "${current:-unreadable}" "${value:-unreadable}" "$found_capture" "$saved_state"
+    result=1
+  fi
+  if [[ $(sha256sum <"$env_file" 2>/dev/null) == "$env_sum" ]]; then
+    pass "$step: .env is byte for byte as the step found it (sha256sum): $env_file"
+  else
+    printf 'FAIL: %s: %s is not as the step found it\n' "$step" "$env_file"
+    result=1
+  fi
+  pid=$(service show --property=MainPID --value 2>/dev/null)
+  if [[ -n $found_pid && $pid == "$found_pid" ]]; then
+    pass "$step: $unit ran as process $pid throughout: the step did not restart it, so it records from the microphone it started with"
+  else
+    printf 'FAIL: %s: %s runs as process %s, not %s, the process the step found\n' "$step" "$unit" "${pid:-none}" "${found_pid:-unread}"
+    result=1
+  fi
+  return "$result"
+}
+
 # ---- the run ----
 
 if [[ $changes_unit == false ]]; then
@@ -3940,17 +4524,22 @@ if [[ $changes_unit == false ]]; then
   exit 0
 fi
 
-# Before any change: refuse unless the Pi can run this without recording the room, and unless
-# what the restore puts back is the unit as a person left it.
-for command in aplay arecord cmp; do
-  command -v "$command" >/dev/null || refuse "missing required command: $command"
-done
+# Before any change: refuse unless what the step's exit puts back is the unit as a person left it,
+# and, for every step that restarts the unit on the loopback, unless the Pi can run it without
+# recording the room. measure-echo records the room, with a person's consent, on the unit as it is.
+if [[ $restarts_unit == true ]]; then
+  for command in aplay arecord cmp; do
+    command -v "$command" >/dev/null || refuse "missing required command: $command"
+  done
+fi
 grep -Eq '^Protocols:.* ws( |$)' <<<"$(curl --version)" || refuse 'this curl cannot subscribe to /ws: its Protocols line has no ws'
 for clip in "$question" "$go_ahead" "$second_question" "$never_mind" "$phrase" "$speech"; do
   [[ -z $clip || -r $clip ]] || refuse "cannot read $clip"
 done
-grep -q '^card [0-9]*: Loopback ' <<<"$(arecord -l 2>/dev/null)" \
-  || refuse 'the ALSA loopback is not loaded: run sudo modprobe snd-aloop (docs/pi-setup.md, "Inject speech for acceptance")'
+if [[ $restarts_unit == true ]]; then
+  grep -q '^card [0-9]*: Loopback ' <<<"$(arecord -l 2>/dev/null)" \
+    || refuse 'the ALSA loopback is not loaded: run sudo modprobe snd-aloop (docs/pi-setup.md, "Inject speech for acceptance")'
+fi
 status_json=$(api_status) || refuse "cannot read $api/api/status"
 jq -e '.paused == true' >/dev/null <<<"$status_json" || refuse 'the unit is not paused: pause it first, outside a meeting'
 jq -e 'has("active_session_id") and (.active_session_id | type == "string")' >/dev/null <<<"$status_json" \
@@ -3967,6 +4556,12 @@ saved_state=$(app_state "$database" capture_paused) || refuse "cannot read the s
 [[ $saved_state == 1 || $saved_state == 2 ]] \
   || refuse "the saved capture state is $saved_state, not 1 or 2: a restart would resume recording, so the run could not end paused"
 pass 'precondition: the unit is paused with no active session'
+if [[ $restarts_unit == false ]]; then
+  echo_precondition
+  step_measure_echo
+  [[ $step_unknown == false ]] || exit 2
+  exit 0
+fi
 case $step in
   wake-sound | scripted | barge-in | playback-cancel | joined | ask-agent) confirm_rig ;;
 esac
