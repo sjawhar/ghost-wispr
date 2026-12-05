@@ -42,6 +42,10 @@ type audioIn struct {
 // errAudioSocketDown is SendBotOutput's error while no bot is connected.
 var errAudioSocketDown = errors.New("no bot is connected to the audio socket")
 
+// errBotOutputLate is SendBotOutput's error for a send whose deadline has
+// passed before it begins: it writes nothing.
+var errBotOutputLate = errors.New("write bot output: its deadline passed before it began")
+
 // botOutput is an audio socket as a bot's player uses it: it takes the
 // socket of the bot of a nonce, and sends 24 kHz PCM16 to that bot's
 // microphone. The audioSocket is one; measure_bot's bot has its own.
@@ -262,8 +266,9 @@ func (s *audioSocket) read(ctx context.Context, conn *websocket.Conn, nonce stri
 // realtime_audio.bot_output message (Attendee's realtime audio docs;
 // bots/bot_controller/bot_controller.py:1949-1952). The write must end by
 // by, a time on the bridge's clock, or it fails. It is an error while no bot
-// is connected; a failed write closes the connection, which a cut-off frame
-// leaves unusable.
+// is connected. A send whose deadline has passed before it begins writes
+// nothing and leaves the connection open; a write that fails once begun
+// closes the connection, which a cut-off frame leaves unusable.
 func (s *audioSocket) SendBotOutput(pcm []int16, by time.Time) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -282,7 +287,11 @@ func (s *audioSocket) SendBotOutput(pcm []int16, by time.Time) error {
 	s.out = append(s.out, `","sample_rate":`...)
 	s.out = strconv.AppendInt(s.out, botMixedRate, 10)
 	s.out = append(s.out, "}}"...)
-	_ = conn.SetWriteDeadline(time.Now().Add(by.Sub(s.now())))
+	now := s.now()
+	if !by.After(now) {
+		return errBotOutputLate
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(by.Sub(now)))
 	if err := conn.WriteMessage(websocket.TextMessage, s.out); err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("write bot output: %w", err)
