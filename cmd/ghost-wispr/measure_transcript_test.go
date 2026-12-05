@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -191,7 +192,15 @@ func TestMeasureTranscriptReportsProviderErrorWithPartialCounts(t *testing.T) {
 	}
 }
 
-func TestMeasureTranscriptRunsAllCombinationsAndExercisesPositionControl(t *testing.T) {
+// TestMeasureTranscriptStreamsOncePerKeytermsSetting fails if the run streams
+// the corpus again for each position setting: -position changes only how a
+// stream's results are scored, so one stream with keyterms and one without
+// serve all four lines. It is also the control that the two position settings
+// still differ where they should: from one stream, the position-off line counts
+// "whisper it quietly" as a false wake and the position-on line does not. And
+// each keyterms setting is scored on its own stream: the stream without
+// keyterms misses its first call, so only its lines count a missed call.
+func TestMeasureTranscriptStreamsOncePerKeytermsSetting(t *testing.T) {
 	audio, callsPath := transcriptMeasurementInputs(t)
 	calls, err := readExpectedCalls(callsPath)
 	if err != nil {
@@ -212,15 +221,21 @@ func TestMeasureTranscriptRunsAllCombinationsAndExercisesPositionControl(t *test
 		})
 	}
 
-	runs := 0
+	var withKeyterms, withoutKeyterms int
 	var out bytes.Buffer
 	code := runMeasureTranscriptFor([]string{"-status-url", safeMeasureStatus(t), "-audio", audio, "-calls", callsPath}, &out, &out,
-		transcriptStreamFunc(func(context.Context, []string, []string, *measurementStatus) (transcriptRun, error) {
-			runs++
+		transcriptStreamFunc(func(_ context.Context, _ []string, keyterms []string, _ *measurementStatus) (transcriptRun, error) {
+			text := results
+			if len(keyterms) > 0 {
+				withKeyterms++
+			} else {
+				withoutKeyterms++
+				text = slices.Delete(slices.Clone(results), 1, 2)
+			}
 			return transcriptRun{
 				files:   1,
 				samples: 10 * 60 * 60 * local.SampleRate,
-				text:    results,
+				text:    text,
 				final:   true,
 			}, nil
 		}))
@@ -228,11 +243,18 @@ func TestMeasureTranscriptRunsAllCombinationsAndExercisesPositionControl(t *test
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0:\n%s", code, out.String())
 	}
-	if runs != 4 {
-		t.Fatalf("streams = %d, want all four keyterm/position combinations", runs)
+	if withKeyterms != 1 || withoutKeyterms != 1 {
+		t.Fatalf("streams with keyterms = %d, without = %d; want one of each", withKeyterms, withoutKeyterms)
 	}
-	if strings.Contains(out.String(), "position-off control counted no false wakes") {
-		t.Fatalf("position-off control did not see its false wake:\n%s", out.String())
+	for _, want := range []string{
+		"keyterms=on position=on audio_files=1 audio_hours=10.000 calls=200 false_wakes=0 false_wakes_per_hour=0.000 missed_calls=0 ",
+		"keyterms=on position=off audio_files=1 audio_hours=10.000 calls=200 false_wakes=1 false_wakes_per_hour=0.100 missed_calls=0 ",
+		"keyterms=off position=on audio_files=1 audio_hours=10.000 calls=200 false_wakes=0 false_wakes_per_hour=0.000 missed_calls=1 ",
+		"keyterms=off position=off audio_files=1 audio_hours=10.000 calls=200 false_wakes=1 false_wakes_per_hour=0.100 missed_calls=1 ",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("output lacks %q:\n%s", want, out.String())
+		}
 	}
 }
 
