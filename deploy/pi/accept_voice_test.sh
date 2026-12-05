@@ -1888,6 +1888,28 @@ def journal_record(due, level, msg, fields):
 # ---- curl: the unit's API, /ws, Dispatch, the Envoy hub and its NATS port ----
 
 
+def listening_ports():
+    """The TCP ports the fake Pi listens on, as ss -ltn lists them: the unit's API and the local
+    resolver; with loopback-busy, every port but 40999, so that only a driver that reads ss finds a
+    port where nothing listens."""
+    if "loopback-busy" in SCENARIO:
+        return set(range(1, 65536)) - {40999}
+    return {53, 8080}
+
+
+def stand_in(address):
+    """Whether a server other than the unit answers at ADDRESS (HOST:PORT) as Dispatch, the Envoy hub
+    and its NATS port answer the Pi: with proxy-all, a proxy in front of every address; with
+    loopback-busy, the server on each loopback port that listening_ports lists. Never at the unit's
+    own API."""
+    if address == "127.0.0.1:8080":
+        return False
+    if "proxy-all" in SCENARIO:
+        return True
+    host, _, port = address.rpartition(":")
+    return "loopback-busy" in SCENARIO and host == "127.0.0.1" and port.isdigit() and int(port) in listening_ports()
+
+
 def curl(args):
     method, url, output, write_out, config, headers, fail, connect_to, body = "GET", "", None, None, None, [], False, None, None
     i = 0
@@ -1964,33 +1986,43 @@ def curl(args):
         host = url.split("/")[2]
         peer = (connect_to or "").split(":", 2)[2] if (connect_to or "").count(":") >= 2 else ""
         return 0 if host == "api.deepgram.com" and peer == "203.0.113.5:443" and "vendor-socket" in SCENARIO else 60
+    address = url.split("://", 1)[-1].split("/", 1)[0]
     if url.startswith("telnet://"):
-        if "no-reach" in SCENARIO:
+        # The hub's NATS port greets a connection with INFO, and so does a server that stands in for
+        # it (stand_in); every other address refuses the connection.
+        if "no-reach" in SCENARIO or not (address == "envoy.example:4222" or stand_in(address)):
             return refuse_connection()
         sys.stdout.write('INFO {"server_id":"fake"}\r\n')
         return 28
-    if "dispatch.example" in url or "envoy.example" in url:
+    if "dispatch.example" in url or "envoy.example" in url or stand_in(address):
         if "no-reach" in SCENARIO:
             return refuse_connection()
         path = url.split("://", 1)[1].split("/", 1)[1]
-        if "dispatch.example" in url:
+
+        def served(code, payload):
+            # proxy-all: the proxy answers every request 200, with the body Dispatch or the hub gave.
+            return answer(200 if "proxy-all" in SCENARIO else code, payload)
+
+        # A stand-in answers a path under api/ as Dispatch, any other as the hub.
+        if "dispatch.example" in url or ("envoy.example" not in url and path.startswith("api/")):
             if authorization != "Bearer good-token":
-                return answer(401, {"code": "unauthorized", "error": "invalid token"})
+                return served(401, {"code": "unauthorized", "error": "invalid token"})
             if path == "api/v1/whoami":
-                return answer(200, {"actor": "pi", "scopes": ["admin"] if "scoped-token" in SCENARIO else []})
+                return served(200, {"actor": "pi", "scopes": ["admin"] if "scoped-token" in SCENARIO else []})
             if path == "api/v1/projects":
-                return answer(200, [{"key": "abc"}])
-            return answer(404, {"error": "not found"})
+                return served(200, [{"key": "abc"}])
+            return served(404, {"error": "not found"})
         if authorization:
-            return answer(401, {"error": "this hub takes no credential"})
+            return served(401, {"error": "this hub takes no credential"})
         if path == "v1/sessions":
-            return answer(200, [])
+            return served(200, [])
         if path.startswith("v1/registry/"):
             session = path.rsplit("/", 1)[1]
-            if session == db_row("voice_envoy_session_id") and "envoy-gone" not in SCENARIO:
-                return answer(200, {"session_id": session, "state": "live", "title": "Ghost Wispr"})
-            return answer(404, {"error": "not found"})
-        return answer(404, {"error": "not found"})
+            # hub-all-live: a hub that reports every session id live, whether it holds it or not.
+            if (session == db_row("voice_envoy_session_id") and "envoy-gone" not in SCENARIO) or "hub-all-live" in SCENARIO:
+                return served(200, {"session_id": session, "state": "live", "title": "Ghost Wispr"})
+            return served(404, {"error": "not found"})
+        return served(404, {"error": "not found"})
     if not url.startswith(("http://127.0.0.1:8080", "ws://127.0.0.1:8080")):
         return refuse_connection()
     if not running():
@@ -2377,7 +2409,9 @@ def write_jabra(state):
 def ss(args):
     """ss -tinpH: the service's sockets to the Envoy hub and to Google, another process's socket,
     and with vendor-socket one to Deepgram. With hub-chatty the hub's bytes_sent grows by 5000 at each
-    read while the unit listens."""
+    read while the unit listens. With -l, the listening sockets instead (ss_listening)."""
+    if any(a.startswith("-") and "l" in a for a in args):
+        return ss_listening()
     pid = service_pid()
     lines = []
 
@@ -2394,6 +2428,24 @@ def ss(args):
     if "vendor-socket" in SCENARIO:
         socket("192.168.1.5:40004", "203.0.113.5:443", 100)
     socket("192.168.1.5:40010", "203.0.113.5:443", 99999, owner='"other",pid=1,fd=3')
+    print("\n".join(lines))
+    return 0
+
+
+def ss_listening():
+    """ss -ltnH: a LISTEN line for each of listening_ports, at each kind of address ss prints: an
+    IPv4 address, every IPv4 address, every IPv6 address, every address, and the resolver's address
+    with its interface. With ss-fails, ss cannot read the kernel's sockets. ports-full's listing is
+    the bin/ss wrapper's, made with seq."""
+    if "ss-fails" in SCENARIO:
+        sys.stderr.write("Cannot open netlink socket: Protocol not supported\n")
+        return 1
+    forms = ("127.0.0.1:%d", "0.0.0.0:%d", "[::]:%d", "*:%d")
+    lines = []
+    for port in sorted(listening_ports()):
+        local = "127.0.0.1:8080" if port == 8080 else "127.0.0.53%%lo:%d" % port if port == 53 else forms[port % 4] % port
+        peer = "[::]:*" if local.startswith("[") else "*:*" if local.startswith("*") else "0.0.0.0:*"
+        lines.append("LISTEN 0      4096   %-22s %s" % (local, peer))
     print("\n".join(lines))
     return 0
 
@@ -2464,6 +2516,18 @@ if [[ \${GW_FAKE_SCENARIO:-} == *sigint* && \${1:-} == --user && \${2:-} == stop
   exec env GW_FAKE_SYSTEMCTL_SIGINT_IGNORED=1 python3 $(printf '%q' "$fakepi") systemctl "\$@"
 fi
 exec python3 $(printf '%q' "$fakepi") systemctl "\$@"
+EOF
+  elif [[ $tool == ss ]]; then
+    # ss -l… with ports-full: a listener on every TCP port, 1 to 65535. seq writes the 65,535 lines
+    # once per case, into the case's state; every other ss is the Python fake's.
+    cat >"$root/bin/$tool" <<EOF
+#!/usr/bin/env bash
+if [[ \${GW_FAKE_SCENARIO:-} == *ports-full* && \${1:-} == -*l* ]]; then
+  listing=\$GW_FAKE_STATE/ss-listening
+  [[ -s \$listing ]] || seq -f 'LISTEN 0      4096   0.0.0.0:%.0f   0.0.0.0:*' 1 65535 >"\$listing" || exit 1
+  exec cat -- "\$listing"
+fi
+exec python3 $(printf '%q' "$fakepi") ss "\$@"
 EOF
   else
     printf '#!/usr/bin/env bash\nexec python3 %q %s "$@"\n' "$fakepi" "$tool" >"$root/bin/$tool"
@@ -2611,6 +2675,11 @@ connection.commit()' "$dir/ghost-wispr.db"
   printf '%s\n' "$dir"
 }
 
+# uuid-empty-line's source of random UUIDs: one line with nothing on it. read takes the line and
+# returns 0 with no id, where a file of no bytes makes read itself fail; so only the driver's check
+# of what it read finds that there is no id.
+printf '\n' >"$root/empty-line-uuid"
+
 # driver_env DIR SCENARIO: the environment the driver runs in for that case.
 driver_env() {
   local path="$root/bin:$PATH"
@@ -2619,6 +2688,10 @@ driver_env() {
   [[ $2 != *asound* ]] || printf '%s\n' "GW_FAKE_ASOUND=$1/asound"
   # locale-de: the driver runs in a German locale, whose arecord prints its overrun in German.
   [[ $2 != *locale-de* ]] || printf '%s\n' "LC_ALL=" "LC_MESSAGES=" "LANG=de_DE.utf8" "LANGUAGE=de"
+  # uuid-unreadable: the driver's source of random UUIDs is a path that does not exist.
+  [[ $2 != *uuid-unreadable* ]] || printf '%s\n' "GHOST_WISPR_UUID_SOURCE=$1/state/no-uuid"
+  # uuid-empty-line: it is a file of one empty line.
+  [[ $2 != *uuid-empty-line* ]] || printf '%s\n' "GHOST_WISPR_UUID_SOURCE=$root/empty-line-uuid"
 }
 
 # launch NAME SCENARIO STDIN [ENV] -- ARGS...: make the case and run the driver in the background;
@@ -3334,11 +3407,23 @@ launch holders-bad-token pass '' "${original_env/good-token/expired-token}" -- -
 launch holders-wrong holder-live-none '' -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4
 launch holders-missing holder-missing '' -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4
 
-# reach: a pass; no reach (the negative control); a token with scopes; the unit's session gone.
+# reach: a pass; no reach (the negative control); a token with scopes; the unit's session gone. The
+# step's own control, run first, must catch a blind probe: a proxy that answers every address 200
+# and greets every TCP connection with a NATS INFO (proxy-all), a hub that reports every session id
+# live (hub-all-live), and an ss that cannot list the listening ports. With every port but one
+# listening, the control finds that one; with every port listening (ports-full), or no random
+# session id to read (uuid-unreadable), it has no target its probes cannot pass.
 launch reach pass '' -- --step reach
 launch reach-none no-reach '' -- --step reach
 launch reach-scoped scoped-token '' -- --step reach
 launch reach-gone envoy-gone '' -- --step reach
+launch reach-proxy proxy-all '' -- --step reach
+launch reach-hub-blind hub-all-live '' -- --step reach
+launch reach-busy loopback-busy '' -- --step reach
+launch reach-no-ss ss-fails '' -- --step reach
+launch reach-ports-full ports-full '' -- --step reach
+launch reach-no-uuid uuid-unreadable '' -- --step reach
+launch reach-empty-uuid uuid-empty-line '' -- --step reach
 
 # ask-holder: a pass; the holder's session stopped (the negative control); no trace of the cancel.
 readonly ask_args='--step ask-holder --issue-live live-1 --question @ask.wav --go-ahead @go-ahead.wav --second-question @second.wav --never-mind @never-mind.wav --event-timeout 10 --answer-timeout 3'
@@ -4407,13 +4492,49 @@ expect_rc holders-missing 2
 expect_line holders-missing 'UNKNOWN: holder-cases: this build has no ghost-wispr issue-holder'
 
 # reach.
+# reach_real_reads NAME: the PASS and FAIL lines of reach's real reads in NAME's output, not its control's.
+reach_real_reads() {
+  grep -E '^(PASS|FAIL): reach: ' "$root/$1/out" | grep -v '^PASS: reach: control: '
+}
+# reach_real_sent NAME: the requests of reach's real reads in NAME's fake curl log: Dispatch, the
+# hub's /v1/sessions, its NATS port, and the unit's own session in /v1/registry. The control's reads
+# go to 127.0.0.1, or ask the hub for a random id, so none of them is listed.
+reach_real_sent() {
+  grep -E 'dispatch\.example|envoy\.example:9020/v1/sessions$|telnet://envoy\.example:4222$|/v1/registry/pi-session-1$' "$root/$1/state/curl.log" 2>/dev/null
+}
+# expect_no_real_read NAME: NAME's step printed no line of a real read, and sent none.
+expect_no_real_read() {
+  [[ -z $(reach_real_reads "$1") ]] || check_failed "$1: a real read printed: $(reach_real_reads "$1" | tr '\n' '|')"
+  [[ -z $(reach_real_sent "$1") ]] || check_failed "$1: the step sent a real read: $(reach_real_sent "$1" | tr '\n' ' ')"
+}
 expect_rc reach 0
+for line in "PASS: reach: control: the Dispatch whoami probe reported the failure (000, no connection) at http://127.0.0.1:" \
+  "PASS: reach: control: the Dispatch API (projects) probe reported the failure (000, no connection) at http://127.0.0.1:" \
+  "PASS: reach: control: the Envoy hub /v1/sessions probe reported the failure (000, no connection) at http://127.0.0.1:" \
+  'PASS: reach: control: the NATS INFO probe reported the failure (no answer) at 127.0.0.1:' \
+  'PASS: reach: control: the /v1/registry probe reported the failure (404 not found) for session '; do
+  expect_line reach "$line"
+done
 for line in "PASS: reach: Dispatch whoami with the Pi's token: 200, scopes []" "PASS: reach: Dispatch API (projects) with the Pi's token: 200" \
   'PASS: reach: Envoy hub /v1/sessions with no Authorization header: 200' "PASS: reach: TCP to the hub's NATS port (envoy.example:4222) answers with a NATS INFO" \
   "PASS: reach: the unit's own Envoy session pi-session-1 is live in /v1/registry"; do
   expect_line reach "$line"
 done
+# The five control lines all come before the first line of a real read.
+reach_order=$(awk '/^(PASS|UNKNOWN): reach: control: / { controls++; if (real) late++; next } /^(PASS|FAIL): reach: / { real = 1 } END { print controls + 0, late + 0 }' "$root/reach/out")
+[[ $reach_order == '5 0' ]] \
+  || check_failed "reach: $reach_order (control lines, control lines after a real read), want 5 0; output: $(tr '\n' '|' <"$root/reach/out")"
+# The registry control asks the hub for a session id in the form of the unit's own (uuid.NewString),
+# so that the hub looks it up, and a fresh one each run: reach's and reach-busy's differ.
+reach_ids=$(cat "$root/reach/state/curl.log" "$root/reach-busy/state/curl.log" 2>/dev/null \
+  | sed -n 's|^GET http://envoy\.example:9020/v1/registry/\([0-9a-f]\{8\}-[0-9a-f]\{4\}-4[0-9a-f]\{3\}-[89ab][0-9a-f]\{3\}-[0-9a-f]\{12\}\)$|\1|p' | sort -u | grep -c .)
+[[ $reach_ids == 2 ]] \
+  || check_failed "reach, reach-busy: the controls asked the hub for $reach_ids distinct fresh UUIDs, want 2: $(cat "$root/reach/state/curl.log" "$root/reach-busy/state/curl.log" 2>/dev/null | grep -F /v1/registry/ | tr '\n' ' ')"
 expect_untouched reach
+# expect_no_real_read's control: in reach, which makes them, it finds all five real reads' requests.
+reach_sent=$(reach_real_sent reach | grep -c .)
+[[ $reach_sent == 5 ]] \
+  || check_failed "reach: the fake curl logged $reach_sent requests of real reads, want 5: $(tr '\n' ' ' <"$root/reach/state/curl.log")"
 expect_rc reach-none 1
 expect_line reach-none "FAIL: reach: Dispatch whoami with the Pi's token: 000, no connection"
 expect_line reach-none 'FAIL: reach: Envoy hub /v1/sessions with no Authorization header: 000, no connection'
@@ -4422,6 +4543,58 @@ expect_rc reach-scoped 1
 expect_line reach-scoped "FAIL: reach: Dispatch whoami with the Pi's token: 200 with scopes [\"admin\"], want []"
 expect_rc reach-gone 1
 expect_line reach-gone 'FAIL: reach: /v1/registry/pi-session-1: 404 not found'
+# A proxy that answers every address 200, the loopback port where nothing listens too, and greets
+# every TCP connection with a NATS INFO: each of those four probes reports success at the control,
+# so the step makes no real read. The registry probe judges the session's state, not the code alone.
+expect_rc reach-proxy 2
+for probe in 'Dispatch whoami' 'Dispatch API (projects)' 'Envoy hub /v1/sessions'; do
+  expect_line reach-proxy "UNKNOWN: reach: control: the $probe probe is blind: it reported success at http://127.0.0.1:"
+done
+expect_line reach-proxy 'UNKNOWN: reach: control: the NATS INFO probe is blind: it reported success at 127.0.0.1:'
+expect_line reach-proxy 'PASS: reach: control: the /v1/registry probe reported the failure (200 with no state, not live) for session '
+expect_no_real_read reach-proxy
+expect_untouched reach-proxy
+# A hub that reports every session id live: the registry control reads the fresh id live.
+expect_rc reach-hub-blind 2
+expect_line reach-hub-blind 'UNKNOWN: reach: control: the /v1/registry probe is blind: it reported success for session '
+expect_line reach-hub-blind "PASS: reach: control: the Dispatch whoami probe reported the failure (000, no connection) at http://127.0.0.1:"
+expect_no_real_read reach-hub-blind
+expect_untouched reach-hub-blind
+# Every port but 40999 listens, at every kind of address ss prints, and each answers as Dispatch,
+# the hub and NATS do: the control finds 40999, the one port where nothing listens, and passes.
+expect_rc reach-busy 0
+for probe in 'Dispatch whoami' 'Dispatch API (projects)' 'Envoy hub /v1/sessions'; do
+  expect_line reach-busy "PASS: reach: control: the $probe probe reported the failure (000, no connection) at http://127.0.0.1:40999,"
+done
+expect_line reach-busy 'PASS: reach: control: the NATS INFO probe reported the failure (no answer) at 127.0.0.1:40999,'
+expect_line reach-busy "PASS: reach: the unit's own Envoy session pi-session-1 is live in /v1/registry"
+expect_untouched reach-busy
+# ss cannot list the listening ports: no port is known to be one where nothing listens.
+expect_rc reach-no-ss 2
+expect_line reach-no-ss 'UNKNOWN: reach: control: cannot list the TCP ports this machine listens on (ss -ltnH: Cannot open netlink socket'
+expect_no_real_read reach-no-ss
+expect_untouched reach-no-ss
+# A listener on every TCP port, 1 to 65535: no port refuses a connection, so the loopback probes have
+# no target they cannot pass, and the step reads nothing. The fake's listing is the control that it
+# listed every port.
+[[ $(grep -c . "$root/reach-ports-full/state/ss-listening" 2>/dev/null) == 65535 ]] \
+  || check_failed "reach-ports-full: the fake ss listed $(grep -c . "$root/reach-ports-full/state/ss-listening" 2>/dev/null) ports, want 65535"
+expect_rc reach-ports-full 2
+expect_line reach-ports-full 'UNKNOWN: reach: control: found no free TCP port: ss -ltnH lists a listener on every port from 1 to 65535, so none refuses a connection'
+expect_no_real_read reach-ports-full
+expect_untouched reach-ports-full
+# No random session id can be read: the registry probe has no id the hub cannot hold, and the step
+# reads nothing.
+expect_rc reach-no-uuid 2
+expect_line reach-no-uuid "UNKNOWN: reach: control: cannot read a random session id from $root/reach-no-uuid/state/no-uuid"
+expect_no_real_read reach-no-uuid
+expect_untouched reach-no-uuid
+# The random session id reads as an empty line: read succeeds with no id, and the registry probe still
+# has no id the hub cannot hold, so the step reads nothing.
+expect_rc reach-empty-uuid 2
+expect_line reach-empty-uuid "UNKNOWN: reach: control: cannot read a random session id from $root/empty-line-uuid"
+expect_no_real_read reach-empty-uuid
+expect_untouched reach-empty-uuid
 
 # ask-holder.
 expect_rc ask 0

@@ -18,8 +18,8 @@ set -uo pipefail
 readonly unit=ghost-wispr.service
 readonly api=http://127.0.0.1:8080
 readonly ws_url=ws://127.0.0.1:8080/ws
-# The unit's directory (.env, ghost-wispr.yaml, ghost-wispr.local.yaml, the binary) and ALSA's card
-# listing; the tests name their own.
+# The unit's directory (.env, ghost-wispr.yaml, ghost-wispr.local.yaml, the binary), ALSA's card
+# listing, and the kernel's random UUIDs (reach's control); the tests name their own.
 readonly deploy_dir=${GHOST_WISPR_DEPLOY_DIR:-/opt/ghost-wispr}
 readonly env_file=$deploy_dir/.env
 readonly config_file=$deploy_dir/ghost-wispr.yaml
@@ -28,6 +28,7 @@ readonly config_file=$deploy_dir/ghost-wispr.yaml
 readonly local_config_file=$deploy_dir/ghost-wispr.local.yaml
 readonly binary=$deploy_dir/ghost-wispr
 readonly asound_root=${GHOST_WISPR_ASOUND_ROOT:-/proc/asound}
+readonly uuid_source=${GHOST_WISPR_UUID_SOURCE:-/proc/sys/kernel/random/uuid}
 # The run's sound: the microphone captures the loopback's device 0 (docs/pi-setup.md, "Inject
 # speech for acceptance"), which plays what goes into device 1. In the steps that read the speaker
 # from the loopback, it plays into device 0, subdevice 1, whose sound the driver records from
@@ -161,7 +162,11 @@ Steps:
   wake-sound          --calls N calls; wake_heard to the wake sound at the Jabra. Needs --question,
                       --rig-mic.
   reach               the Pi reaches Dispatch, the Envoy hub and its NATS port, and its own Envoy
-                      session is live. Changes nothing.
+                      session is live. Changes nothing. Its control runs first: each probe must
+                      report the failure where it cannot pass, at a loopback port nothing listens on
+                      (ss -ltn), and the registry probe for a fresh random session id the hub does
+                      not hold. A probe that reports success there is blind: the step prints
+                      UNKNOWN naming it and makes none of its real reads.
   joined              a test agent session (ghost-wispr joined-probe, an Envoy session of its own)
                       takes the join message for --join-issue, joins, gets a pointer to that
                       meeting when --mention names the issue, reads that part of the transcript,
@@ -251,10 +256,10 @@ Options:
                       accepted for the other slices' steps
 
 Each check prints one PASS or FAIL line; the first FAIL ends a step that changes the unit, and a step
-that only reads makes all its reads first. UNKNOWN means a check read nothing it could judge, or
-read times whose bounds cannot decide it. measure-echo prints each of its readings as a MEASURED line,
-which no bound passes or fails. Exit status: 0 all passed, 1 a check failed or the driver refused to
-start, 2 UNKNOWN, 130 interrupted.
+that only reads makes all its reads first. UNKNOWN means a check read nothing it could judge, read
+times whose bounds cannot decide it, or would run a probe its control shows is blind. measure-echo
+prints each of its readings as a MEASURED line, which no bound passes or fails. Exit status: 0 all
+passed, 1 a check failed or the driver refused to start, 2 UNKNOWN, 130 interrupted.
 Every exit after the first change restores the unit.
 EOF
 }
@@ -2357,10 +2362,123 @@ step_holder_cases() {
   done
 }
 
-# step_reach: verification c-identity-live. Each read is independent, so it makes them all: before
-# the Pi has reach, Dispatch and the Envoy hub both answer 000.
+# The probes of verification c-identity-live (step_reach). Each makes one read and judges it: it
+# returns 0 when the read passes, else 1 with what it read in reach_says. The real reads and their
+# control (reach_control) run the same functions, so the control tests the code that judges the
+# real reads.
+reach_says=
+
+# reach_whoami URL TOKEN: Dispatch at URL answers whoami with TOKEN 200, with scopes [].
+reach_whoami() {
+  http_get "$1/api/v1/whoami" "$2"
+  if [[ $http_code == 200 ]] && jq -e '.scopes == []' >/dev/null 2>&1 <"$http_body"; then
+    return 0
+  elif [[ $http_code == 200 ]]; then
+    reach_says="200 with scopes $(jq -c '.scopes' "$http_body" 2>/dev/null), want []"
+  else
+    reach_says=$(http_says)
+  fi
+  return 1
+}
+
+# reach_projects URL TOKEN: Dispatch's API at URL answers its projects with TOKEN 200.
+reach_projects() {
+  http_get "$1/api/v1/projects" "$2"
+  [[ $http_code == 200 ]] && return 0
+  reach_says=$(http_says)
+  return 1
+}
+
+# reach_sessions URL: the Envoy hub at URL answers /v1/sessions 200 with no Authorization header.
+reach_sessions() {
+  http_get "$1/v1/sessions"
+  [[ $http_code == 200 ]] && return 0
+  reach_says=$(http_says)
+  return 1
+}
+
+# reach_nats HOST PORT: a TCP connection to HOST:PORT is greeted with a NATS INFO, as a NATS server
+# greets every connection. The greeting is the function's own local, so no earlier read leaves one.
+reach_nats() {
+  local greeting
+  greeting=$(curl --silent --max-time 3 "telnet://$1:$2" </dev/null 2>/dev/null)
+  [[ $greeting == INFO\ * ]] && return 0
+  reach_says="${greeting:+no NATS INFO: ${greeting:0:80}}${greeting:-no answer}"
+  return 1
+}
+
+# reach_live URL ID: the Envoy hub at URL holds session ID live in GET /v1/registry/ID. It sets
+# reach_state to the state the hub's answer names, empty when it names none.
+reach_state=
+reach_live() {
+  http_get "$1/v1/registry/$2"
+  reach_state=$(jq -r '.state // empty' "$http_body" 2>/dev/null)
+  [[ $http_code == 200 && $reach_state == live ]] && return 0
+  if [[ $http_code == 200 ]]; then
+    reach_says="200 with ${reach_state:+state $reach_state}${reach_state:-no state}, not live"
+  else
+    reach_says=$(http_says)
+  fi
+  return 1
+}
+
+# unserved_port: the lowest TCP port that no socket on this machine listens on, at any address, as
+# ss -ltnH lists the sockets now, so that a connection to it at 127.0.0.1 is refused at once;
+# nothing when every port has a listener. It fails when ss cannot list them, with ss's error in
+# $work_dir/ss.err.
+unserved_port() {
+  local listening
+  listening=$(ss -ltnH 2>"$work_dir/ss.err") || return 1
+  awk '{ n = split($4, part, ":"); busy[part[n]] }
+    END { for (port = 1; port <= 65535; port++) if (!(port in busy)) { print port; exit } }' <<<"$listening"
+}
+
+# reach_check NAME WHERE PROBE ARGS...: one probe of reach's control, run at a target WHERE it
+# cannot pass, must report the failure; one that reports success there is blind, and sets
+# reach_blind. First it leaves a passing reading in what the probes share, http_code and the body
+# file, so that a probe that judges a reading its own request did not make reports success.
+reach_blind=false
+reach_check() {
+  local name=$1 where=$2
+  shift 2
+  http_code=200
+  http_body="$work_dir/http.body"
+  printf '{"scopes": [], "state": "live"}\n' >"$http_body"
+  reach_says=
+  if "$@"; then
+    printf 'UNKNOWN: reach: control: the %s probe is blind: it reported success %s, so the step makes none of its real reads\n' "$name" "$where"
+    reach_blind=true
+  else
+    pass "reach: control: the $name probe reported the failure ($reach_says) $where"
+  fi
+}
+
+# reach_control TOKEN ENVOY_URL: c-identity-live's control, made before any real read. Each probe
+# runs where it cannot pass: the Dispatch and hub probes, with the Pi's TOKEN as the real reads
+# send it, at 127.0.0.1 on the lowest port nothing listens on (unserved_port); the NATS probe at that
+# address and port, where nothing greets with INFO; and the registry probe on the real hub at
+# ENVOY_URL, for a fresh random session id in the form of the unit's own (a UUID, as
+# envoy.LoadEnvoyState makes it), which the hub does not hold. A probe that reports success there
+# reports it whatever it reads: blind.
+reach_control() {
+  local port id
+  port=$(unserved_port) \
+    || unknown "reach: control: cannot list the TCP ports this machine listens on (ss -ltnH: $(head -c 300 "$work_dir/ss.err" | paste -sd ' ' -))"
+  [[ -n $port ]] || unknown 'reach: control: found no free TCP port: ss -ltnH lists a listener on every port from 1 to 65535, so none refuses a connection'
+  { read -r id <"$uuid_source"; } 2>/dev/null && [[ -n $id ]] \
+    || unknown "reach: control: cannot read a random session id from $uuid_source"
+  reach_check 'Dispatch whoami' "at http://127.0.0.1:$port, where nothing listens" reach_whoami "http://127.0.0.1:$port" "$1"
+  reach_check 'Dispatch API (projects)' "at http://127.0.0.1:$port, where nothing listens" reach_projects "http://127.0.0.1:$port" "$1"
+  reach_check 'Envoy hub /v1/sessions' "at http://127.0.0.1:$port, where nothing listens" reach_sessions "http://127.0.0.1:$port"
+  reach_check 'NATS INFO' "at 127.0.0.1:$port, where nothing listens" reach_nats 127.0.0.1 "$port"
+  reach_check /v1/registry "for session $id, which the hub does not hold" reach_live "$2" "$id"
+}
+
+# step_reach: verification c-identity-live. Its control runs first (reach_control); a blind probe
+# makes the step UNKNOWN, and it makes none of its real reads. Each real read is independent, so it
+# makes them all.
 step_reach() {
-  local dispatch_url envoy_url token host db session_id state nats
+  local dispatch_url envoy_url token host db session_id
   dispatch_url=$(setting GHOST_WISPR_CONCIERGE_DISPATCH_URL concierge dispatch_url) \
     || unknown 'reach: the unit names no Dispatch URL (concierge.dispatch_url or GHOST_WISPR_CONCIERGE_DISPATCH_URL)'
   envoy_url=$(setting GHOST_WISPR_CONCIERGE_ENVOY_URL concierge envoy_url) \
@@ -2370,40 +2488,38 @@ step_reach() {
   dispatch_url=${dispatch_url%/}
   envoy_url=${envoy_url%/}
 
-  http_get "$dispatch_url/api/v1/whoami" "$token"
-  if [[ $http_code == 200 ]] && jq -e '.scopes == []' >/dev/null 2>&1 <"$http_body"; then
+  reach_control "$token" "$envoy_url"
+  if [[ $reach_blind == true ]]; then
+    step_unknown=true
+    return
+  fi
+
+  if reach_whoami "$dispatch_url" "$token"; then
     pass 'reach: Dispatch whoami with the Pi'\''s token: 200, scopes []'
-  elif [[ $http_code == 200 ]]; then
-    printf 'FAIL: reach: Dispatch whoami with the Pi'\''s token: 200 with scopes %s, want []\n' "$(jq -c '.scopes' "$http_body" 2>/dev/null)"
-    step_failed=true
   else
-    printf 'FAIL: reach: Dispatch whoami with the Pi'\''s token: %s\n' "$(http_says)"
+    printf 'FAIL: reach: Dispatch whoami with the Pi'\''s token: %s\n' "$reach_says"
     step_failed=true
   fi
-  http_get "$dispatch_url/api/v1/projects" "$token"
-  if [[ $http_code == 200 ]]; then
+  if reach_projects "$dispatch_url" "$token"; then
     pass 'reach: Dispatch API (projects) with the Pi'\''s token: 200'
   else
-    printf 'FAIL: reach: Dispatch API (projects) with the Pi'\''s token: %s\n' "$(http_says)"
+    printf 'FAIL: reach: Dispatch API (projects) with the Pi'\''s token: %s\n' "$reach_says"
     step_failed=true
   fi
-  http_get "$envoy_url/v1/sessions"
-  if [[ $http_code == 200 ]]; then
+  if reach_sessions "$envoy_url"; then
     pass 'reach: Envoy hub /v1/sessions with no Authorization header: 200'
   else
-    printf 'FAIL: reach: Envoy hub /v1/sessions with no Authorization header: %s\n' "$(http_says)"
+    printf 'FAIL: reach: Envoy hub /v1/sessions with no Authorization header: %s\n' "$reach_says"
     step_failed=true
   fi
-  # The unit's NATS is the Envoy hub's host, port 4222 (internal/envoy NATSURLFor); a NATS server
-  # greets a connection with INFO.
+  # The unit's NATS is the Envoy hub's host, port 4222 (internal/envoy NATSURLFor).
   host=${envoy_url#*://}
   host=${host%%/*}
   host=${host%:*}
-  nats=$(curl --silent --max-time 3 "telnet://$host:4222" </dev/null 2>/dev/null)
-  if [[ $nats == INFO\ * ]]; then
+  if reach_nats "$host" 4222; then
     pass "reach: TCP to the hub's NATS port ($host:4222) answers with a NATS INFO"
   else
-    printf 'FAIL: reach: TCP to the hub'\''s NATS port (%s:4222): %s\n' "$host" "${nats:+no NATS INFO: ${nats:0:80}}${nats:-no answer}"
+    printf 'FAIL: reach: TCP to the hub'\''s NATS port (%s:4222): %s\n' "$host" "$reach_says"
     step_failed=true
   fi
   db=$(service_database) || unknown "reach: $unit is not running for this user, so its Envoy session id cannot be read"
@@ -2413,15 +2529,13 @@ step_reach() {
     step_failed=true
     return
   fi
-  http_get "$envoy_url/v1/registry/$session_id"
-  state=$(jq -r '.state // empty' "$http_body" 2>/dev/null)
-  if [[ $http_code == 200 && $state == live ]]; then
+  if reach_live "$envoy_url" "$session_id"; then
     pass "reach: the unit's own Envoy session $session_id is live in /v1/registry"
   elif [[ $http_code == 200 ]]; then
-    printf 'FAIL: reach: the unit'\''s own Envoy session %s is %s in /v1/registry, not live\n' "$session_id" "${state:-unnamed}"
+    printf 'FAIL: reach: the unit'\''s own Envoy session %s is %s in /v1/registry, not live\n' "$session_id" "${reach_state:-unnamed}"
     step_failed=true
   else
-    printf 'FAIL: reach: /v1/registry/%s: %s\n' "$session_id" "$(http_says)"
+    printf 'FAIL: reach: /v1/registry/%s: %s\n' "$session_id" "$reach_says"
     step_failed=true
   fi
 }
@@ -4593,6 +4707,7 @@ if [[ $changes_unit == false ]]; then
     tts-first-audio) step_tts_first_audio ;;
   esac
   [[ $step_failed == false ]] || exit 1
+  [[ $step_unknown == false ]] || exit 2
   exit 0
 fi
 
