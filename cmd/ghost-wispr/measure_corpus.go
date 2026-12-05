@@ -1,0 +1,725 @@
+package main
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/sjawhar/ghost-wispr/internal/wake/local"
+)
+
+// corpusUsageLines are the corpus builder's command lines, which the measure command's usage
+// lists too.
+const corpusUsageLines = `ghost-wispr measure corpus -mode listener -out DIR [-min-hours 10] SPEECH_DIR...
+       ghost-wispr measure corpus -mode transcript -background DIR -clips DIR -out DIR [-calls 200] [-min-hours 10]`
+
+const corpusUsage = "usage: " + corpusUsageLines
+
+// corpusCallSilence is the silence before and after each call of a transcript corpus, in samples:
+// 1 s, a pause that sets the call apart from the background's speech around it.
+const corpusCallSilence = local.SampleRate
+
+// corpusFileSamples is the most audio one WAV of a transcript corpus holds: 10 minutes, so that
+// the measurement, which reads each WAV whole, never holds more than that of it at once.
+var corpusFileSamples = 10 * 60 * local.SampleRate
+
+// runMeasureCorpus builds the corpus of one of the two wake measurements from speech that a
+// person supplies. It never chooses or synthesizes speech, and reads nothing of the room or the
+// recorder:
+//
+//	ghost-wispr measure corpus -mode listener -out DIR [-min-hours 10] SPEECH_DIR...
+//	ghost-wispr measure corpus -mode transcript -background DIR -clips DIR -out DIR [-calls 200] [-min-hours 10]
+//
+// listener lays out speech with no start phrase for measure wake -mode listener -audio DIR: each
+// directory of WAV files under the SPEECH_DIRs becomes one stream directory of DIR, its files in
+// their sorted order, which the measurement streams as one continuous stream (streams). It
+// refuses fewer than -min-hours of speech.
+//
+// transcript makes measure wake -mode transcript's -audio DIR and -calls DIR/calls.json. The WAVs
+// under -background, at least -min-hours, are one timeline in sorted path order; -calls clips of
+// -clips, each WAV one staged call (a wake phrase, a spoken key and a description), go into it at
+// evenly spread points, each between corpusCallSilence of silence before and after it. The
+// result is DIR's WAVs, a timeline in their sorted path order (transcriptAudioFiles), and
+// calls.json gives the span of each call's clip in seconds from that timeline's start. The
+// measurement's position-off control needs sentences in the background that start with
+// "Whisper"; the builder cannot hear words, so whoever chooses the background must see to it.
+//
+// Every input is a WAV of 16 kHz mono 16-bit PCM, as local.ReadWAV reads it; the builder refuses
+// any other, naming it and the ffmpeg command that converts it. It checks every input before it
+// writes anything, then writes the corpus with its manifest.json into a new directory beside DIR,
+// which it renames to DIR once the corpus is whole, so a refusal or a failure leaves no DIR. DIR
+// must not exist or lie in an input, and the builder only reads its inputs. It refuses an input
+// whose bytes changed between its check and its write (rereadCorpusSource), and a directory that
+// appeared at DIR during the build, which it leaves as it was (writeCorpusDir).
+func runMeasureCorpus(args []string, stdout, stderr io.Writer) int {
+	var o corpusOptions
+	flags := corpusFlags(&o, stderr)
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	o.speech = flags.Args()
+	if err := o.check(flags); err != nil {
+		_, _ = fmt.Fprintf(stderr, "measure corpus: %v\n%s\n", err, corpusUsage)
+		return 2
+	}
+	build := buildListenerCorpus
+	if o.mode == "transcript" {
+		build = buildTranscriptCorpus
+	}
+	summary, err := build(&o)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "measure corpus: %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintln(stdout, summary)
+	return 0
+}
+
+// corpusOptions are the corpus builder's flags, and the listener corpus's SPEECH_DIRs.
+type corpusOptions struct {
+	mode, out, background, clips string
+	minHours                     float64
+	calls                        int
+	speech                       []string
+}
+
+func corpusFlags(o *corpusOptions, stderr io.Writer) *flag.FlagSet {
+	flags := flag.NewFlagSet("measure corpus", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.StringVar(&o.mode, "mode", "", "the corpus to build: listener or transcript")
+	flags.StringVar(&o.out, "out", "", "the directory to create for the corpus; it must not exist")
+	flags.Float64Var(&o.minHours, "min-hours", 10, "the least speech to build from: the SPEECH_DIRs' (listener) or -background's (transcript)")
+	flags.StringVar(&o.background, "background", "", `transcript: directory of background speech WAVs, one timeline in sorted path order, with sentences that start with "Whisper"`)
+	flags.StringVar(&o.clips, "clips", "", "transcript: directory of call clips, each WAV one staged call: a wake phrase, a spoken key and a description")
+	flags.IntVar(&o.calls, "calls", transcriptMinimumCalls, "transcript: the calls to insert, each a clip of -clips of its own")
+	return flags
+}
+
+// check refuses a command line the builder cannot build from, before anything is read.
+func (o *corpusOptions) check(flags *flag.FlagSet) error {
+	switch {
+	case o.mode != "listener" && o.mode != "transcript":
+		return fmt.Errorf("-mode %q: give listener or transcript", o.mode)
+	case o.out == "":
+		return errors.New("give -out DIR, the directory to create for the corpus")
+	case o.minHours < 0 || math.IsNaN(o.minHours):
+		return fmt.Errorf("-min-hours %g: give 0 or more", o.minHours)
+	}
+	if o.mode == "listener" {
+		set := map[string]bool{}
+		flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
+		for _, name := range []string{"background", "clips", "calls"} {
+			if set[name] {
+				return fmt.Errorf("-mode listener takes no -%s", name)
+			}
+		}
+		if len(o.speech) == 0 {
+			return errors.New("-mode listener: give at least one SPEECH_DIR")
+		}
+		return nil
+	}
+	switch {
+	case len(o.speech) > 0:
+		return fmt.Errorf("-mode transcript takes no SPEECH_DIR (%s): give -background and -clips", o.speech[0])
+	case o.background == "" || o.clips == "":
+		return errors.New("-mode transcript: give -background DIR and -clips DIR")
+	case o.calls < 1:
+		return fmt.Errorf("-calls %d: give 1 or more", o.calls)
+	}
+	return nil
+}
+
+// corpusSource is one input WAV as the build checked it: its samples and the SHA-256 of its bytes.
+type corpusSource struct {
+	path    string
+	samples int
+	sum     [sha256.Size]byte
+}
+
+// corpusStream is one stream of a listener corpus: a directory of the inputs, and its WAVs in
+// sorted order.
+type corpusStream struct {
+	source string
+	files  []corpusSource
+}
+
+// listenerManifest is a listener corpus's manifest.json.
+type listenerManifest struct {
+	Mode    string                   `json:"mode"`
+	Hours   float64                  `json:"hours"`
+	Streams []listenerManifestStream `json:"streams"`
+}
+
+// listenerManifestStream is one stream directory of a listener corpus: Dir, under the corpus,
+// holds the WAVs of Source, a directory of the inputs, in their sorted order.
+type listenerManifestStream struct {
+	Dir    string                 `json:"dir"`
+	Source string                 `json:"source"`
+	Hours  float64                `json:"hours"`
+	Files  []listenerManifestFile `json:"files"`
+}
+
+// listenerManifestFile is one WAV of a listener corpus, File under the corpus, which holds the
+// samples of the input Source.
+type listenerManifestFile struct {
+	File    string `json:"file"`
+	Source  string `json:"source"`
+	Samples int    `json:"samples"`
+}
+
+// buildListenerCorpus builds the listener corpus o asks for and returns what it built.
+func buildListenerCorpus(o *corpusOptions) (string, error) {
+	out, inputs, err := corpusPaths(o.out, o.speech)
+	if err != nil {
+		return "", err
+	}
+	var all []corpusStream
+	total, files := 0, 0
+	for i, input := range inputs {
+		groups, err := streams(input)
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", o.speech[i], err)
+		}
+		if len(groups) == 0 {
+			return "", fmt.Errorf("%s holds no WAV file", o.speech[i])
+		}
+		for _, group := range groups {
+			stream := corpusStream{source: filepath.Dir(group[0])}
+			for _, file := range group {
+				pcm, source, err := readCorpusSource(file)
+				if err != nil {
+					return "", err
+				}
+				stream.files = append(stream.files, source)
+				total += len(pcm)
+			}
+			files += len(group)
+			all = append(all, stream)
+		}
+	}
+	hours := float64(total) / local.SampleRate / 3600
+	if hours < o.minHours {
+		return "", fmt.Errorf("the SPEECH_DIRs hold %.3f h of speech, fewer than -min-hours %g", hours, o.minHours)
+	}
+
+	err = writeCorpusDir(out, func(dir string) error {
+		manifest := listenerManifest{Mode: "listener", Hours: hours}
+		for i, stream := range all {
+			name := numbered(i, len(all))
+			if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+				return err
+			}
+			entry := listenerManifestStream{Dir: name, Source: stream.source}
+			samples := 0
+			for j, source := range stream.files {
+				pcm, err := rereadCorpusSource(source)
+				if err != nil {
+					return err
+				}
+				file := filepath.Join(name, numbered(j, len(stream.files))+".wav")
+				if err := writeCorpusWAV(filepath.Join(dir, file), pcm); err != nil {
+					return err
+				}
+				entry.Files = append(entry.Files, listenerManifestFile{File: file, Source: source.path, Samples: source.samples})
+				samples += source.samples
+			}
+			entry.Hours = float64(samples) / local.SampleRate / 3600
+			manifest.Streams = append(manifest.Streams, entry)
+		}
+		return writeCorpusJSON(filepath.Join(dir, "manifest.json"), manifest)
+	})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("listener corpus %s: %d streams, %d files, %.3f h of speech; manifest %s",
+		o.out, len(all), files, hours, filepath.Join(o.out, "manifest.json")), nil
+}
+
+// transcriptCall is one call of a transcript corpus: its clip, the background sample before which
+// it goes (at) and the corpus sample where its clip starts (from).
+type transcriptCall struct {
+	clip     corpusSource
+	pcm      []int16
+	at, from int
+}
+
+// transcriptManifest is a transcript corpus's manifest.json.
+type transcriptManifest struct {
+	Mode            string                   `json:"mode"`
+	Hours           float64                  `json:"hours"`
+	BackgroundHours float64                  `json:"background_hours"`
+	SilenceSeconds  float64                  `json:"silence_seconds"`
+	Background      []transcriptManifestFile `json:"background"`
+	Files           []transcriptManifestFile `json:"files"`
+	Calls           []transcriptManifestCall `json:"calls"`
+}
+
+// transcriptManifestFile is one WAV of a transcript corpus (File, under the corpus) or of its
+// background (Source), the second of the timeline at which it starts and its samples.
+type transcriptManifestFile struct {
+	File    string  `json:"file,omitempty"`
+	Source  string  `json:"source,omitempty"`
+	From    float64 `json:"from"`
+	Samples int     `json:"samples"`
+}
+
+// transcriptManifestCall is one call of a transcript corpus: the clip it holds, its span in the
+// corpus's timeline as calls.json gives it, and the background file and second of that file before
+// which it went.
+type transcriptManifestCall struct {
+	Clip       string  `json:"clip"`
+	From       float64 `json:"from"`
+	To         float64 `json:"to"`
+	InsertedIn string  `json:"inserted_in"`
+	InsertedAt float64 `json:"inserted_at"`
+}
+
+// buildTranscriptCorpus builds the transcript corpus o asks for and returns what it built.
+func buildTranscriptCorpus(o *corpusOptions) (string, error) {
+	out, inputs, err := corpusPaths(o.out, []string{o.background, o.clips})
+	if err != nil {
+		return "", err
+	}
+	backgroundFiles, err := transcriptAudioFiles(inputs[0])
+	if err != nil {
+		return "", fmt.Errorf("-background: %w", err)
+	}
+	clipFiles, err := transcriptAudioFiles(inputs[1])
+	if err != nil {
+		return "", fmt.Errorf("-clips: %w", err)
+	}
+	if len(clipFiles) < o.calls {
+		return "", fmt.Errorf("-clips %s holds %d clips, fewer than -calls %d: each call is a clip of its own", o.clips, len(clipFiles), o.calls)
+	}
+
+	// The k'th call holds the clip k*C/N of the C clips, so N calls draw on the whole directory.
+	calls := make([]transcriptCall, o.calls)
+	next := 0
+	for i, file := range clipFiles {
+		pcm, source, err := readCorpusSource(file)
+		if err != nil {
+			return "", err
+		}
+		if len(pcm) == 0 {
+			return "", fmt.Errorf("the clip %s holds no audio", file)
+		}
+		if next < len(calls) && i == next*len(clipFiles)/len(calls) {
+			calls[next].clip, calls[next].pcm = source, pcm
+			next++
+		}
+	}
+	background := make([]corpusSource, len(backgroundFiles))
+	total := 0
+	for i, file := range backgroundFiles {
+		pcm, source, err := readCorpusSource(file)
+		if err != nil {
+			return "", err
+		}
+		background[i] = source
+		total += len(pcm)
+	}
+	backgroundHours := float64(total) / local.SampleRate / 3600
+	switch {
+	case total == 0:
+		return "", fmt.Errorf("-background %s holds no speech", o.background)
+	case backgroundHours < o.minHours:
+		return "", fmt.Errorf("-background %s holds %.3f h of speech, fewer than -min-hours %g", o.background, backgroundHours, o.minHours)
+	}
+
+	// The k'th of N calls goes before background sample (k+1)*B/(N+1), so the N+1 stretches of
+	// background around the calls differ by at most a sample; each is before the end, B.
+	expected := make([]expectedCall, len(calls))
+	inserted := 0
+	for k := range calls {
+		call := &calls[k]
+		call.at = (k + 1) * total / (len(calls) + 1)
+		call.from = call.at + inserted + corpusCallSilence
+		inserted += 2*corpusCallSilence + len(call.pcm)
+		expected[k] = expectedCall{From: corpusSeconds(call.from), To: corpusSeconds(call.from + len(call.pcm))}
+	}
+	length := total + inserted
+
+	var files int
+	err = writeCorpusDir(out, func(dir string) error {
+		manifest := transcriptManifest{
+			Mode:            "transcript",
+			Hours:           float64(length) / local.SampleRate / 3600,
+			BackgroundHours: backgroundHours,
+			SilenceSeconds:  corpusSeconds(corpusCallSilence),
+		}
+		w := &timelineWriter{dir: dir, length: length, per: corpusFileSamples}
+		err := writeTranscriptTimeline(w, background, calls, &manifest)
+		if closeErr := w.close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+		manifest.Files, files = w.files, len(w.files)
+		if err := writeCorpusJSON(filepath.Join(dir, "calls.json"), expected); err != nil {
+			return err
+		}
+		return writeCorpusJSON(filepath.Join(dir, "manifest.json"), manifest)
+	})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("transcript corpus %s: %d calls in %.3f h of background, %.3f h in %d WAV files; calls %s, manifest %s",
+		o.out, len(calls), backgroundHours, float64(length)/local.SampleRate/3600, files,
+		filepath.Join(o.out, "calls.json"), filepath.Join(o.out, "manifest.json")), nil
+}
+
+// writeTranscriptTimeline writes the background to w with each call inserted before its
+// background sample, between silences, and records the background and the calls in manifest.
+func writeTranscriptTimeline(w *timelineWriter, background []corpusSource, calls []transcriptCall, manifest *transcriptManifest) error {
+	silence := make([]int16, corpusCallSilence)
+	k, start := 0, 0 // the next call to insert, and the background sample that starts the file
+	for _, source := range background {
+		pcm, err := rereadCorpusSource(source)
+		if err != nil {
+			return err
+		}
+		manifest.Background = append(manifest.Background, transcriptManifestFile{
+			Source: source.path, From: corpusSeconds(w.written), Samples: source.samples,
+		})
+		done := 0
+		for ; k < len(calls) && calls[k].at < start+len(pcm); k++ {
+			call := &calls[k]
+			cut := call.at - start
+			if err := w.write(pcm[done:cut], silence, call.pcm, silence); err != nil {
+				return err
+			}
+			done = cut
+			manifest.Calls = append(manifest.Calls, transcriptManifestCall{
+				Clip:       call.clip.path,
+				From:       corpusSeconds(call.from),
+				To:         corpusSeconds(call.from + len(call.pcm)),
+				InsertedIn: source.path,
+				InsertedAt: corpusSeconds(cut),
+			})
+		}
+		if err := w.write(pcm[done:]); err != nil {
+			return err
+		}
+		start += len(pcm)
+	}
+	if k != len(calls) {
+		return fmt.Errorf("inserted %d of %d calls", k, len(calls))
+	}
+	return nil
+}
+
+// timelineWriter writes one timeline of length samples as WAVs in dir, named so that their sorted
+// path order is the timeline's: each holds per samples, and the last what is left.
+type timelineWriter struct {
+	dir                  string
+	length, per, written int
+	end                  int // the timeline's sample at which the open file ends
+	file                 *os.File
+	buf                  *bufio.Writer
+	files                []transcriptManifestFile
+}
+
+// write adds each of parts, in turn, to the timeline.
+func (w *timelineWriter) write(parts ...[]int16) error {
+	for _, pcm := range parts {
+		for len(pcm) > 0 {
+			if w.file == nil {
+				if err := w.open(); err != nil {
+					return err
+				}
+			}
+			n := min(len(pcm), w.end-w.written)
+			if err := writeSamples(w.buf, pcm[:n]); err != nil {
+				return err
+			}
+			w.written += n
+			pcm = pcm[n:]
+			if w.written == w.end {
+				err := finishCorpusFile(w.file, w.buf)
+				w.file, w.buf = nil, nil
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// open starts the timeline's next file.
+func (w *timelineWriter) open() error {
+	if w.written >= w.length {
+		return fmt.Errorf("the timeline is longer than its %d samples", w.length)
+	}
+	samples := min(w.per, w.length-w.written)
+	name := numbered(len(w.files), (w.length+w.per-1)/w.per) + ".wav"
+	f, buf, err := createCorpusFile(filepath.Join(w.dir, name))
+	if err != nil {
+		return err
+	}
+	w.file, w.buf, w.end = f, buf, w.written+samples
+	w.files = append(w.files, transcriptManifestFile{File: name, From: corpusSeconds(w.written), Samples: samples})
+	_, err = buf.Write(corpusWAVHeader(samples))
+	return err
+}
+
+// close ends the timeline: it closes a file left open, and fails unless the timeline holds the
+// samples it was made for.
+func (w *timelineWriter) close() error {
+	if w.file != nil {
+		_ = w.file.Close()
+		w.file, w.buf = nil, nil
+	}
+	if w.written != w.length {
+		return fmt.Errorf("wrote %d samples of a timeline of %d", w.written, w.length)
+	}
+	return nil
+}
+
+// corpusPaths resolves out and the inputs before anything is read. It refuses an out that exists
+// or whose directory does not, an out that lies in an input, an input that is not a directory, and
+// two inputs of which one lies in the other, after symbolic links. It returns out and each input
+// absolute, as the corpus and its manifest name them.
+func corpusPaths(out string, inputs []string) (string, []string, error) {
+	absOut, err := filepath.Abs(out)
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := os.Lstat(absOut); err == nil {
+		return "", nil, fmt.Errorf("-out %s exists: give a directory that does not", out)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", nil, err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(absOut))
+	if err != nil {
+		return "", nil, fmt.Errorf("-out %s: %w", out, err)
+	}
+	realOut := filepath.Join(parent, filepath.Base(absOut))
+	absInputs, realInputs := make([]string, len(inputs)), make([]string, len(inputs))
+	for i, input := range inputs {
+		if absInputs[i], err = filepath.Abs(input); err != nil {
+			return "", nil, err
+		}
+		info, err := os.Stat(absInputs[i])
+		if err != nil {
+			return "", nil, err
+		}
+		if !info.IsDir() {
+			return "", nil, fmt.Errorf("%s is not a directory", input)
+		}
+		if realInputs[i], err = filepath.EvalSymlinks(absInputs[i]); err != nil {
+			return "", nil, err
+		}
+		if pathWithin(realInputs[i], realOut) {
+			return "", nil, fmt.Errorf("-out %s lies in the input %s: put the corpus outside its inputs", out, input)
+		}
+		for j := range i {
+			if pathWithin(realInputs[j], realInputs[i]) || pathWithin(realInputs[i], realInputs[j]) {
+				return "", nil, fmt.Errorf("the inputs %s and %s overlap: neither may lie in the other", inputs[j], input)
+			}
+		}
+	}
+	return absOut, absInputs, nil
+}
+
+// pathWithin says whether path is dir or lies under it; both are clean and absolute.
+func pathWithin(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// readCorpusSource reads the input path whole and decodes it as the measurements decode audio
+// (local.DecodeWAV, which local.ReadWAV runs): it returns its samples, and the input with their
+// count and the SHA-256 of its bytes. It refuses a file that is not 16 kHz mono 16-bit PCM WAV
+// with the ffmpeg command that converts it; a file it cannot read keeps the read's own error.
+func readCorpusSource(path string) ([]int16, corpusSource, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, corpusSource{}, err
+	}
+	pcm, err := local.DecodeWAV(data)
+	if err != nil {
+		return nil, corpusSource{}, fmt.Errorf("%s: %w; the measurements read 16 kHz mono 16-bit PCM WAV, so convert it: ffmpeg -i %s -ar 16000 -ac 1 -sample_fmt s16 OUT.wav",
+			path, err, shellWord(path))
+	}
+	return pcm, corpusSource{path: path, samples: len(pcm), sum: sha256.Sum256(data)}, nil
+}
+
+// rereadCorpusSource reads source again to write it, and refuses it unless its bytes are still
+// the ones the build checked, by their SHA-256: another process may change an input between the
+// build's check and its write.
+func rereadCorpusSource(source corpusSource) ([]int16, error) {
+	pcm, now, err := readCorpusSource(source.path)
+	if err == nil && now.sum != source.sum {
+		err = fmt.Errorf("%s changed while the corpus was built, after its check: build the corpus again", source.path)
+	}
+	return pcm, err
+}
+
+// shellUnsafe matches a character that a POSIX shell reads as more than itself.
+var shellUnsafe = regexp.MustCompile(`[^\w@%+=:,./-]`)
+
+// shellWord is s as one shell word: s itself when a shell reads it as it is, else s single-quoted.
+func shellWord(s string) string {
+	if s != "" && !shellUnsafe.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// corpusChecked, when set, runs once a build has checked every input and before it writes
+// anything. No command sets it; a test sets it to change an input or -out there, as another
+// process could between the build's check and its write.
+var corpusChecked func()
+
+// writeCorpusDir makes out with what write puts in the directory it is given. write fills a new
+// directory beside out, out.partial-*, which is renamed to out once write succeeds, so a run that
+// fails leaves no out; a run that is killed can leave the partial directory. The rename never
+// replaces anything (renameNoReplace): a directory that appeared at out after the build found out
+// absent stays as it is, and the build fails.
+func writeCorpusDir(out string, write func(dir string) error) error {
+	if corpusChecked != nil {
+		corpusChecked()
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(out), filepath.Base(out)+".partial-")
+	if err != nil {
+		return err
+	}
+	err = write(dir)
+	if err == nil {
+		err = os.Chmod(dir, 0o755)
+	}
+	if err == nil {
+		err = syncDir(dir, (*os.File).Sync)
+	}
+	if err == nil {
+		err = renameNoReplace(dir, out)
+		if errors.Is(err, fs.ErrExist) {
+			err = fmt.Errorf("-out %s appeared while the corpus was built, and was left as it was: build the corpus again into a directory that does not exist", out)
+		} else if err != nil {
+			err = &os.LinkError{Op: "rename", Old: dir, New: out, Err: err}
+		}
+	}
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return err
+	}
+	return syncDir(filepath.Dir(out), (*os.File).Sync)
+}
+
+// createCorpusFile creates path, which must not exist, for a buffered write.
+func createCorpusFile(path string) (*os.File, *bufio.Writer, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return nil, nil, err
+	}
+	return f, bufio.NewWriterSize(f, 1<<16), nil
+}
+
+// finishCorpusFile flushes buf to f, syncs f to the disk and closes it, so the rename that puts
+// the corpus in place never reaches the disk before the corpus's data.
+func finishCorpusFile(f *os.File, buf *bufio.Writer) error {
+	err := buf.Flush()
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+// writeCorpusFile writes path, which must not exist, whole with write.
+func writeCorpusFile(path string, write func(*bufio.Writer) error) error {
+	f, buf, err := createCorpusFile(path)
+	if err != nil {
+		return err
+	}
+	err = write(buf)
+	if finishErr := finishCorpusFile(f, buf); err == nil {
+		err = finishErr
+	}
+	return err
+}
+
+// writeCorpusJSON writes v to path as indented JSON.
+func writeCorpusJSON(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeCorpusFile(path, func(buf *bufio.Writer) error {
+		_, err := buf.Write(append(data, '\n'))
+		return err
+	})
+}
+
+// writeCorpusWAV writes pcm to path as a WAV of the measurements' format.
+func writeCorpusWAV(path string, pcm []int16) error {
+	return writeCorpusFile(path, func(buf *bufio.Writer) error {
+		if _, err := buf.Write(corpusWAVHeader(len(pcm))); err != nil {
+			return err
+		}
+		return writeSamples(buf, pcm)
+	})
+}
+
+// corpusWAVHeader is the header of a WAV of samples samples of 16 kHz mono 16-bit PCM, the format
+// local.ReadWAV reads: the RIFF chunk, then the fmt chunk (16 bytes: PCM, one channel, the sample
+// rate, the bytes a second, 2 bytes a sample, 16 bits a sample), then the data chunk's header.
+func corpusWAVHeader(samples int) []byte {
+	le := binary.LittleEndian
+	header := make([]byte, 0, 44)
+	header = append(header, "RIFF"...)
+	header = le.AppendUint32(header, uint32(36+2*samples))
+	header = append(header, "WAVEfmt "...)
+	header = le.AppendUint32(header, 16)
+	header = le.AppendUint16(header, 1)
+	header = le.AppendUint16(header, 1)
+	header = le.AppendUint32(header, local.SampleRate)
+	header = le.AppendUint32(header, 2*local.SampleRate)
+	header = le.AppendUint16(header, 2)
+	header = le.AppendUint16(header, 16)
+	header = append(header, "data"...)
+	return le.AppendUint32(header, uint32(2*samples))
+}
+
+// writeSamples writes pcm to w as little-endian 16-bit samples.
+func writeSamples(w io.Writer, pcm []int16) error {
+	var chunk [4096]byte
+	for len(pcm) > 0 {
+		n := min(len(pcm), len(chunk)/2)
+		for i, v := range pcm[:n] {
+			binary.LittleEndian.PutUint16(chunk[2*i:], uint16(v))
+		}
+		if _, err := w.Write(chunk[:2*n]); err != nil {
+			return err
+		}
+		pcm = pcm[n:]
+	}
+	return nil
+}
+
+// numbered names the i'th of n in a width that all n share, so that the names sort in the order of
+// their numbers.
+func numbered(i, n int) string {
+	return fmt.Sprintf("%0*d", len(strconv.Itoa(max(n-1, 0))), i)
+}
+
+// corpusSeconds is the second of a timeline at which its sample starts.
+func corpusSeconds(sample int) float64 {
+	return float64(sample) / local.SampleRate
+}

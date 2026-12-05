@@ -613,6 +613,10 @@ paused with no active session. `-status-url URL` selects the recorder status end
 controls must fire: the listener heard the start phrases spliced into that speech, and the same
 pipeline, listening for a keyword the speech says often ("and then") in place of the phrase,
 counted at least 10 hits in it. Without them the run prints UNKNOWN.
+`ghost-wispr measure corpus -mode listener` builds the corpus of that 10 h of speech, and
+`-mode transcript` the corpus and the calls of `ghost-wispr measure wake -mode transcript`, from
+recordings that a person supplies with the consent of everyone who speaks in them
+(docs/pi-setup.md, "Accept the meeting voice", point 10).
 `ghost-wispr kws-selftest CLIP.wav...` checks a build's spotter on stored clips and times it. The
 release ships `THIRD_PARTY_NOTICES.md`, which carries the licence and notice texts of the code and
 model the listener links, whole.

@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"net/http"
@@ -85,29 +84,21 @@ func fakeDetector(refuse bool) func(*options) (*local.Detector, error) {
 // value, so that value measureWakePhraseSample is a start phrase and any other is speech.
 func writeWAV(t *testing.T, dir, name string, seconds float64, value int16) {
 	t.Helper()
-	samples := int(seconds * local.SampleRate)
-	wav := make([]byte, 44+2*samples)
-	copy(wav, "RIFF")
-	binary.LittleEndian.PutUint32(wav[4:], uint32(36+2*samples))
-	copy(wav[8:], "WAVEfmt ")
-	binary.LittleEndian.PutUint32(wav[16:], 16)
-	binary.LittleEndian.PutUint16(wav[20:], 1)
-	binary.LittleEndian.PutUint16(wav[22:], 1)
-	binary.LittleEndian.PutUint32(wav[24:], local.SampleRate)
-	binary.LittleEndian.PutUint32(wav[28:], 2*local.SampleRate)
-	binary.LittleEndian.PutUint16(wav[32:], 2)
-	binary.LittleEndian.PutUint16(wav[34:], 16)
-	copy(wav[36:], "data")
-	binary.LittleEndian.PutUint32(wav[40:], uint32(2*samples))
-	for i := range samples {
-		binary.LittleEndian.PutUint16(wav[44+2*i:], uint16(value))
+	pcm := make([]int16, int(seconds*local.SampleRate))
+	for i := range pcm {
+		pcm[i] = value
 	}
+	writeListenerWAV(t, dir, name, pcm)
+}
+
+// writeListenerWAV writes pcm to dir/name as a 16 kHz mono PCM16 WAV, the
+// listener's format, making dir.
+func writeListenerWAV(t *testing.T, dir, name string, pcm []int16) {
+	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, name), wav, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writePCMWAV(t, filepath.Join(dir, name), local.SampleRate, 1, pcm)
 }
 
 func runTool(t *testing.T, refuse bool, args ...string) (int, string) {
