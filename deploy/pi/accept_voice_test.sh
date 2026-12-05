@@ -465,6 +465,8 @@ def systemctl(args):
             else:
                 print(time.strftime("%a %Y-%m-%d %H:%M:%S UTC", time.gmtime(started)))
         elif prop == "ExecStart":
+            if "restart-at-prompt" in SCENARIO:
+                write("exec-start-read", "1\n")
             # As systemd 255 shows a running unit's commands, one a line: each one's path and argv,
             # and the pid it runs as, the unit's main process. exec-start-two: a second command
             # before it, the release's binary, as a unit with two ExecStart lines shows them;
@@ -1498,6 +1500,12 @@ def render(path):
 
 def arecord(args):
     if args[:1] == ["-l"]:
+        # restart-at-prompt: the unit restarts, once, as the person reads the rig prompt, after the
+        # driver read the binary it runs (its ExecStart): a new main process, as systemd gives it.
+        if "restart-at-prompt" in SCENARIO and read("exec-start-read", "").strip() and not read("restarted-at-prompt", "").strip():
+            write("restarted-at-prompt", "1\n")
+            stop()
+            start(BRANCH_UNIT)
         print("card 2: Loopback [Loopback], device 0: Loopback PCM [Loopback PCM]" if "no-loopback" not in SCENARIO else "")
         print("card 3: J75 [Jabra Speak2 75], device 0: USB Audio [USB Audio]")
         if "no-rig" not in SCENARIO:
@@ -2754,17 +2762,18 @@ EOF
   chmod +x "$1"
 }
 
-# new_case NAME [ENV]: a fake Pi for one case, paused with no session, its .env ENV (the original
-# by default), mode 0640, its saved capture state 1 and its Envoy session id, with the service
-# running: ghost-wispr.service, or for a case of branch_env ghost-wispr-branch.service. Prints its
-# directory. The .env's mode is not the 0600 of the Pi's, nor that of a new file: a write that did
-# not keep it shows (expect_restored).
+# new_case NAME [ENV [SCENARIO]]: a fake Pi for one case, paused with no session, its .env ENV (the
+# original by default), mode 0640, its saved capture state 1 and its Envoy session id, with the
+# service running: ghost-wispr.service, or for a case of branch_env ghost-wispr-branch.service, which
+# runs in the case's SCENARIO, its world as the build sees it: the driver gives the build's binary
+# that unit's environment alone, never its own. Prints its directory. The .env's mode is not the
+# 0600 of the Pi's, nor that of a new file: a write that did not keep it shows (expect_restored).
 # branch_env[NAME]: for a case on the pull request's build that branch-run.sh runs in the release's
 # place, the file of the run's own settings (branch-run.sh --env), which its unit reads after the
 # .env.
 declare -A branch_env=()
 new_case() {
-  local dir="$root/$1" env=${2:-$original_env} name unit=ghost-wispr.service
+  local dir="$root/$1" env=${2:-$original_env} name unit=ghost-wispr.service scenario=
   mkdir -p "$dir/state" "$dir/tmp" "$dir/deploy" "$dir/questions" "$dir/talkovers" "$dir/backchannels" \
     "$dir/asound/card3/pcm0p/sub0" "$dir/run/ghost-wispr-branch"
   printf '%s' "$env" >"$dir/deploy/.env"
@@ -2793,9 +2802,9 @@ connection.execute("INSERT INTO app_state(key, value) VALUES(?, ?)", ("voice_env
 connection.commit()' "$dir/ghost-wispr.db"
   if [[ -n ${branch_env[$1]+set} ]]; then
     printf '%s\n' "${branch_env[$1]}" >"$dir/state/branch.env"
-    unit=ghost-wispr-branch.service
+    unit=ghost-wispr-branch.service scenario=${3:-}
   fi
-  GW_FAKE_STATE="$dir/state" GW_FAKE_DB="$dir/ghost-wispr.db" GW_FAKE_TEST_PID=$$ GHOST_WISPR_DEPLOY_DIR="$dir/deploy" PATH="$root/bin:$PATH" \
+  GW_FAKE_STATE="$dir/state" GW_FAKE_DB="$dir/ghost-wispr.db" GW_FAKE_TEST_PID=$$ GW_FAKE_SCENARIO="$scenario" GHOST_WISPR_DEPLOY_DIR="$dir/deploy" PATH="$root/bin:$PATH" \
     "$root/bin/systemctl" --user start "$unit" || printf 'the fake service did not start\n' >"$dir/setup-error"
   printf '%s\n' "$dir"
 }
@@ -2817,6 +2826,9 @@ driver_env() {
   [[ $2 != *uuid-unreadable* ]] || printf '%s\n' "GHOST_WISPR_UUID_SOURCE=$1/state/no-uuid"
   # uuid-empty-line: it is a file of one empty line.
   [[ $2 != *uuid-empty-line* ]] || printf '%s\n' "GHOST_WISPR_UUID_SOURCE=$root/empty-line-uuid"
+  # caller-token: the driver itself holds the Pi's token, which the unit's environment may not: a
+  # binary the driver runs as the unit must not see it (Sol's review of #245 at cc5b4777).
+  [[ $2 != *caller-token* ]] || printf '%s\n' 'GHOST_WISPR_DISPATCH_TOKEN=good-token'
 }
 
 # launch NAME SCENARIO STDIN [ENV] -- ARGS...: make the case and run the driver in the background;
@@ -2832,7 +2844,7 @@ launch() {
   shift
   while (($(jobs -rp | wc -l) >= max_jobs)); do wait -n; done
   (
-    dir=$(new_case "$name" "$env")
+    dir=$(new_case "$name" "$env" "$scenario")
     for arg in "$@"; do
       if [[ $arg == @* ]]; then args+=("$dir/${arg#@}"); else args+=("$arg"); fi
     done
@@ -2860,7 +2872,7 @@ launch_person() {
   shift
   while (($(jobs -rp | wc -l) >= max_jobs)); do wait -n; done
   (
-    dir=$(new_case "$name" "$env")
+    dir=$(new_case "$name" "$env" "$scenario")
     for arg in "$@"; do
       if [[ $arg == @* ]]; then args+=("$dir/${arg#@}"); else args+=("$arg"); fi
     done
@@ -3699,6 +3711,19 @@ for scenario in no-main-pid exec-start-two exec-start-other-pid exec-start-gone;
   # shellcheck disable=SC2086
   launch "unit-$scenario" "$scenario" '' -- $states_args $unit_flag
 done
+
+# Sol's review of #245 at cc5b4777. holder-cases with the Pi's token held by the driver alone and not
+# by the unit (its .env without it): the build's binary runs with the unit's environment alone, so it
+# cannot reach Dispatch, as the unit could not. And the unit restarted as the person reads the rig
+# prompt (restart-at-prompt), after the driver read the binary it runs: that binary and the old
+# process's environment are not the running unit's, so UNKNOWN before any change.
+readonly no_token_env=${original_env/$'\nGHOST_WISPR_DISPATCH_TOKEN="good-token"'/}
+branch_env[holders-unit-caller-token]=GHOST_WISPR_VOICE_ENABLED=true
+# shellcheck disable=SC2086
+launch holders-unit-caller-token caller-token '' "$no_token_env" -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4 $unit_flag
+branch_env[unit-restart-at-prompt]=$states_settings
+# shellcheck disable=SC2086
+launch unit-restart-at-prompt restart-at-prompt yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10 $unit_flag
 
 # barge-in: a pass; the stop rule off (the negative control); answers too short to count; a
 # backchannel that stops speech. Each answer but barge-short's ends from the step's clips
@@ -4692,6 +4717,25 @@ for name in unit-no-main-pid unit-exec-start-two unit-exec-start-other-pid unit-
   expect_untouched "$name"
   expect_only_unit "$name"
 done
+# A token the driver holds alone never reaches the unit's binary: holder-cases fails, as the unit
+# itself would.
+[[ $no_token_env != *good-token* ]] || check_failed "holders-unit-caller-token: its .env still holds the token, so the case shows nothing"
+expect_rc holders-unit-caller-token 1
+expect_line holders-unit-caller-token 'FAIL: holder-cases none-4 (--issue-none): ghost-wispr issue-holder none-4 exited 1: issue-holder none-4: I cannot reach Dispatch yet. (dispatch: issue answered 401 unauthorized)'
+expect_no_line holders-unit-caller-token 'good-token'
+expect_untouched holders-unit-caller-token
+expect_only_unit holders-unit-caller-token
+expect_builds holders-unit-caller-token branch unit-settings
+# The unit restarted at the rig prompt: UNKNOWN before any change.
+[[ -s $root/unit-restart-at-prompt/state/restarted-at-prompt ]] \
+  || check_failed "unit-restart-at-prompt: the fake unit never restarted at the prompt, so the case shows nothing"
+expect_rc unit-restart-at-prompt 2
+expect_line unit-restart-at-prompt 'UNKNOWN: ghost-wispr-branch.service restarted while the driver waited (process '
+expect_no_line unit-restart-at-prompt 'restore:'
+[[ ! -e $root/unit-restart-at-prompt/state/builds.log ]] \
+  || check_failed "unit-restart-at-prompt: the driver ran a binary of the unit: $(tr '\n' '|' <"$root/unit-restart-at-prompt/state/builds.log")"
+expect_untouched unit-restart-at-prompt
+expect_only_unit unit-restart-at-prompt
 
 # wake-sound.
 expect_rc wake 0

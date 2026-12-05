@@ -925,14 +925,15 @@ the journal reads the unit's own (`_SYSTEMD_USER_UNIT=ghost-wispr-branch.service
 process started (`ExecMainStartTimestamp`). The commands the driver runs itself (`ghost-wispr
 light-state`, `play-sound`, `issue-holder`, `tts-first-audio`) run the build's own binary: the path
 of the unit's `ExecStart`, whose `pid` must be its main process, with that process's environment
-(`/proc/<MainPID>/environ`), in `/opt/ghost-wispr`. Each setting the driver reads itself, such as
+alone (`/proc/<MainPID>/environ`), in `/opt/ghost-wispr`: a variable the driver's own shell holds,
+such as a token, never reaches it. Each setting the driver reads itself, such as
 `tts-first-audio`'s default model, `reach`'s Dispatch URL and token, the Envoy hub's URL and the
 sound devices, comes from that environment too, else from the config, never from `.env`: a setting
 given with `--env` is the one it reads. The driver prints `UNKNOWN` before any change when the
 unit has no main process, its `ExecStart` is not one command, that command's `pid` is not the main
-process, or its path holds no binary the driver can run. `listener-cpu`, and `scripted` with more
-than one `--engine`, need the unit restarted between their runs, so each prints `UNKNOWN` with
-`--unit`.
+process, its path holds no binary the driver can run, or the unit restarted while the driver waited
+for a person at the rig prompt. `listener-cpu`, and `scripted` with more than one `--engine`, need
+the unit restarted between their runs, so each prints `UNKNOWN` with `--unit`.
 
 Read the run's unit, or end it before its 2 hours:
 

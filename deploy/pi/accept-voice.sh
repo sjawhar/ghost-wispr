@@ -269,12 +269,12 @@ Options:
                       exit puts capture back through the API. UNKNOWN when NAME is not active.
                       What the step runs itself (light-state, play-sound, issue-holder,
                       tts-first-audio) is NAME's own binary, its ExecStart, with the environment of
-                      its main process; each setting the step reads (tts.model, the Dispatch and
-                      Envoy URLs, the tokens, the devices) is that environment's, else the config's,
-                      never .env's. UNKNOWN when NAME has no main process, its ExecStart is not one
-                      command run as that process, or its binary cannot run. listener-cpu, and
-                      scripted with more than one --engine, need the unit restarted, so each is
-                      UNKNOWN with --unit.
+                      its main process alone; each setting the step reads (tts.model, the Dispatch
+                      and Envoy URLs, the tokens, the devices) is that environment's, else the
+                      config's, never .env's. UNKNOWN when NAME has no main process, its ExecStart is
+                      not one command run as that process, its binary cannot run, or NAME restarted
+                      while the driver waited for a person. listener-cpu, and scripted with more than
+                      one --engine, need the unit restarted, so each is UNKNOWN with --unit.
   --rounds N --sessions N --script FILE
                       accepted for the other slices' steps
 
@@ -1116,14 +1116,18 @@ attach_binary() {
 }
 
 # unit_command ARGS...: run the unit's binary as the unit runs it: in its directory, with its
-# environment's variables exported over the driver's own, so no secret is on a command line. For
-# ghost-wispr.service, the release's binary with the .env's variables. With --unit, the binary the
-# unit runs (attach_binary) with the variables of its main process (/proc/PID/environ), so that what a
-# step runs itself (light-state, play-sound, issue-holder, tts-first-audio) is the build's own; a
+# environment's variables, so no secret is on a command line. For ghost-wispr.service, the release's
+# binary with the .env's variables exported over the driver's own. With --unit, the binary the unit
+# runs (attach_binary) with the environment of its main process (/proc/PID/environ) alone, so that
+# what a step runs itself (light-state, play-sound, issue-holder, tts-first-audio) is the build's
+# own, and a variable the driver holds and the unit does not, such as a token, never reaches it; a
 # process whose environment reads nothing runs nothing.
 unit_command() (
   cd -- "$deploy_dir" || exit 1
   if [[ $attached == true ]]; then
+    while IFS= read -r name; do
+      unset "$name" 2>/dev/null
+    done < <(compgen -e)
     count=0
     while IFS= read -r -d '' entry; do
       if [[ $entry =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
@@ -4985,6 +4989,11 @@ if [[ $attached == true ]]; then
   [[ $found_capture == paused || $found_capture == listening ]] \
     || refuse "/api/status reads capture_state ${found_capture:-nothing}, not paused or listening"
   found_pid=$(service show --property=MainPID --value 2>/dev/null)
+  # The binary and the environment the driver read (attach_binary) are those of the process that
+  # ran then; a unit that restarted while the driver waited, for a person at the rig prompt, runs
+  # another.
+  [[ $found_pid == "$unit_process" ]] \
+    || unknown "$unit restarted while the driver waited (process $unit_process, now ${found_pid:-none}): the binary and environment the driver read are another process's; the driver changed nothing. Run the step again"
   env_sum=$(sha256sum <"$env_file") || refuse "cannot read $env_file"
 else
   # Private copies: the saved .env holds the unit's secrets.

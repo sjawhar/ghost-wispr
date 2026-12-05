@@ -56,7 +56,8 @@ while (($# > 0)); do
       key=${2%%=*} value=${2#*=}
       [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] \
         || usage_error "--env $(printf '%q' "$key"): not a plain name (letters, digits and _, not first a digit)"
-      [[ $value != *$'\n'* ]] || usage_error "--env $key: its value holds a line break, which a line of an environment file cannot hold"
+      [[ $value != *$'\n'* && $value != *$'\r'* ]] \
+        || usage_error "--env $key: its value holds a line break (a line feed or a carriage return), which a line of an environment file cannot hold"
       # shellcheck disable=SC2016 # sed's expression, not the shell's.
       escaped=$(printf '%s' "$value" | LC_ALL=C sed 's/[\\"`$]/\\&/g')
       settings+="$key=\"$escaped\""$'\n'
