@@ -2944,8 +2944,12 @@ driver_env() {
   [[ $2 != *caller-token* ]] || printf '%s\n' 'GHOST_WISPR_DISPATCH_TOKEN=good-token'
   # caller-proxy: the driver's own shell sends HTTP, HTTPS and telnet through a proxy that refuses,
   # which the unit's environment does not (Sol's reviews of #245 at cb9c9ef7 and 05ea9cb3).
+  # It clears NO_PROXY and no_proxy itself, so that the runner's own (such as NO_PROXY=*) cannot exempt
+  # the requests from these proxies and make the case pass whatever the driver does (Sol's review of
+  # #245 at e9ae38f9).
   [[ $2 != *caller-proxy* ]] || printf '%s\n' 'HTTPS_PROXY=http://127.0.0.1:1' 'https_proxy=http://127.0.0.1:1' \
-    'http_proxy=http://127.0.0.1:1' 'ALL_PROXY=http://127.0.0.1:1' 'telnet_proxy=http://127.0.0.1:1' 'TELNET_PROXY=http://127.0.0.1:1'
+    'http_proxy=http://127.0.0.1:1' 'ALL_PROXY=http://127.0.0.1:1' 'telnet_proxy=http://127.0.0.1:1' 'TELNET_PROXY=http://127.0.0.1:1' \
+    'NO_PROXY=' 'no_proxy='
 }
 
 # launch NAME SCENARIO STDIN [ENV] -- ARGS...: make the case and run the driver in the background;
@@ -3812,6 +3816,13 @@ done
 launch_person states-unit-light-dim light-dim -- $states_args $unit_flag
 # shellcheck disable=SC2086
 launch states-unit-inactive pass '' -- $states_args $unit_flag
+# The unit found listening (saved state 2), with no replacement: the exit puts capture back to
+# listening through the API, a resume and a pause, with the saved state 2 (Sol's review of #245 at
+# e9ae38f9).
+branch_env[states-unit-listening]=$states_settings
+initial_saved[states-unit-listening]=2
+# shellcheck disable=SC2086
+launch_person states-unit-listening pass -- $states_args $unit_flag
 # The runbook's own control of the states control, as docs/pi-setup.md gives it (the --env settings of
 # the block after its accept_voice_test.sh marker), with a .env that routes the microphone to the
 # loopback, as a run left unrestored would; the unit inherits the .env (Sol's review of #245 at
@@ -4846,6 +4857,18 @@ done
 expect_no_line states-unit 'FAIL'
 expect_attached_restore states-unit
 expect_builds states-unit branch unit-settings
+# Found listening: put back to listening, through the API alone, the unit and .env as found.
+expect_rc states-unit-listening 0
+expect_no_line states-unit-listening 'FAIL'
+expect_line states-unit-listening 'PASS: restore: capture resumed and paused again (POST /api/resume, POST /api/pause), to listening as the step found it'
+expect_line states-unit-listening 'PASS: restore: capture is listening again, as the step found it (/api/status capture_state), with the saved state 2 (capture_paused in '
+expect_line states-unit-listening 'PASS: restore: .env is byte for byte as the step found it (sha256sum): '
+expect_line states-unit-listening 'PASS: restore: ghost-wispr-branch.service ran as process '
+expect_units_kept states-unit-listening
+expect_only_unit states-unit-listening
+[[ $(saved_row "$root/states-unit-listening") == 2 && $(cat "$root/states-unit-listening/state/level" 2>/dev/null) == listening ]] \
+  || check_failed "states-unit-listening: after the exit capture is $(cat "$root/states-unit-listening/state/level" 2>/dev/null) with the saved state $(saved_row "$root/states-unit-listening"), not listening with 2"
+expect_builds states-unit-listening branch unit-settings
 expect_rc states-unit-light-dim 1
 expect_exact_line states-unit-light-dim 'FAIL: states: the start: ghost-wispr light-state failed: recording light is neither red nor off'
 expect_line states-unit-light-dim 'PASS: restore: capture paused (POST /api/pause)'
