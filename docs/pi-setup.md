@@ -836,10 +836,10 @@ not the pull request's head commit. A member runs it on the Pi in place of the r
 meetings, to run a change's acceptance steps against it before it merges; no agent runs it against
 the office Pi.
 
-It uses the release's config, data directory and environment. A pull request that changes
-`deploy/pi/files/ghost-wispr.yaml` runs with the release's `ghost-wispr.yaml`, and what the build
-writes to the data directory, such as a change to its database, stays there when the release starts
-again.
+It uses the release's config, data directory and environment, and the settings given with `--env`
+(below). A pull request that changes `deploy/pi/files/ghost-wispr.yaml` runs with the release's
+`ghost-wispr.yaml`, and what the build writes to the data directory, such as a change to its
+database, stays there when the release starts again.
 
 Run it from a tailnet member device, in a Ghost Wispr checkout, with `gh` signed in to GitHub:
 GitHub gives a run's artifacts only to a signed-in account. Find the Release run of the pull
@@ -856,6 +856,22 @@ Then run the build of that run, where `RUN_ID` is its `databaseId`:
 deploy/pi/branch-run.sh RUN_ID
 ```
 
+A setting of the build alone, such as one an acceptance step needs, goes on the command line as
+`--env KEY=VALUE`, once for each setting:
+
+```bash
+deploy/pi/branch-run.sh RUN_ID --env GHOST_WISPR_MIC_DEVICE=Loopback --env GHOST_WISPR_VOICE_ENABLED=true
+```
+
+On the Pi, under the lock, the script writes the `--env` settings to a file of their own beside the
+binary, `$XDG_RUNTIME_DIR/ghost-wispr-branch/env` (mode 0600), and the unit reads that file after
+`/opt/ghost-wispr/.env` (a second `EnvironmentFile=`), so a setting there wins over the same key in
+`.env`. Neither `.env` nor `ghost-wispr.service` gets them. Each run writes the file again, empty
+without `--env`, so no earlier run's setting reaches the build; a reboot clears it with the binary.
+Before it reads the run, the script refuses, with exit status 2, a key that is not a plain name
+(letters, digits and `_`, not first a digit) and a value with a line break. It prints the keys,
+never a value.
+
 With `gh`, the script reads the run. It downloads the run's artifact and checks
 `ghost-wispr-linux-arm64` against the artifact's `ghost-wispr-linux-arm64.sha256`. Over SSH as
 `ghost-wispr`, it copies the binary to a file of its own in `$XDG_RUNTIME_DIR/ghost-wispr-branch/`
@@ -865,11 +881,12 @@ On the Pi it then takes the lock of the temporary units,
 and holds it until its unit starts. Under the lock it checks the copy, moves it into place, and
 checks that the binary runs on the Pi (`help`). Only then does it stop `ghost-wispr.service` and
 start the binary as the transient user unit `ghost-wispr-branch`. That unit is the one Ghost Wispr
-process, with the release's config, data directory, environment and listener; nothing else on the
-Pi changes. It stops after 2 hours (`RuntimeMaxSec=2h`). Whatever ends it, its `ExecStopPost` turns
-the light off and starts `ghost-wispr.service` again. A start of `ghost-wispr.service`, such as the
-nightly update's, ends the unit first (`Conflicts=`). The script prints the run, its pull request,
-branch and head commit, and the command that ends the unit.
+process, with the release's config, data directory, environment and listener, and the `--env`
+settings; nothing else on the Pi changes but their file. It stops after 2 hours
+(`RuntimeMaxSec=2h`). Whatever ends it, its `ExecStopPost` turns the light off and starts
+`ghost-wispr.service` again. A start of `ghost-wispr.service`, such as the nightly update's, ends
+the unit first (`Conflicts=`). The script prints the run, its pull request, branch and head commit,
+the keys of its `--env` settings, and the command that ends the unit.
 
 The script refuses, and changes nothing, when the run is not a run of `release.yml` for a pull
 request that ended in success, read before the Pi; when a pull request's build or the callfault
@@ -884,6 +901,38 @@ stop of `ghost-wispr.service` fails, it starts `ghost-wispr.service` again, says
 starts no build; when the unit does not start, it starts `ghost-wispr.service` again.
 `deploy/pi/callfault-run.sh` refuses in the same way while a pull request's build runs: each takes
 the release's place.
+
+To run a step of `deploy/pi/accept-voice.sh` against the build, copy the driver to the Pi as
+"Accept the meeting voice" says, start the build with every setting the step needs, and give the
+step `--unit ghost-wispr-branch.service`:
+
+```bash
+bash accept-voice.sh --step states --phrase start.wav --speech stop.wav --unit ghost-wispr-branch.service
+```
+
+With `--unit`, the driver runs the step on that unit as it runs: it never starts, stops or restarts
+a unit and never writes `.env`. Where the step would write a setting into `.env` and restart the
+release, the driver reads the environment of the unit's main process (`/proc/<MainPID>/environ`)
+and checks that each setting the step needs has the value it needs. For each one that does not, it
+prints `UNKNOWN` with the setting's name and the value the step needs, never a value the environment
+holds, as that holds the Pi's secrets; then it prints the `branch-run.sh` command with every setting
+the step needs, and exits 2 before any change. It prints `UNKNOWN` before any change, too, when the
+unit is not active, so it never runs the step on the release in the build's place. At the step's
+end, whatever the result, it puts capture back through the API alone (`POST /api/pause`, then
+`POST /api/close`, or `POST /api/resume` and `POST /api/pause`) to the state it found, and checks
+that the saved capture state, `.env` and the unit's process are as it found them. A step that reads
+the journal reads the unit's own (`_SYSTEMD_USER_UNIT=ghost-wispr-branch.service`), from when its
+process started (`ExecMainStartTimestamp`). The commands the driver runs itself (`ghost-wispr
+light-state`, `play-sound`, `issue-holder`, `tts-first-audio`) run the build's own binary: the path
+of the unit's `ExecStart`, whose `pid` must be its main process, with that process's environment
+(`/proc/<MainPID>/environ`), in `/opt/ghost-wispr`. Each setting the driver reads itself, such as
+`tts-first-audio`'s default model, `reach`'s Dispatch URL and token, the Envoy hub's URL and the
+sound devices, comes from that environment too, else from the config, never from `.env`: a setting
+given with `--env` is the one it reads. The driver prints `UNKNOWN` before any change when the
+unit has no main process, its `ExecStart` is not one command, that command's `pid` is not the main
+process, or its path holds no binary the driver can run. `listener-cpu`, and `scripted` with more
+than one `--engine`, need the unit restarted between their runs, so each prints `UNKNOWN` with
+`--unit`.
 
 Read the run's unit, or end it before its 2 hours:
 
@@ -1862,6 +1911,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    use the `ask-agent` step to check held results.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
+   With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through
+   the API alone, and checks that `.env` and the unit's process are as it found them.
    Then unload the loopback: `sudo modprobe -r snd-aloop`.
 5. The after-merge checks of slice 1 each run one step: `bash accept-voice.sh --step NAME ...`;
    `--help` lists the steps and what each needs. They need more inputs than the question:
@@ -2023,6 +2074,67 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      each quiet and with `--speech` played in, and passes when the listener's share of one core is
      at most 25 % in both. `--threads 4` runs the spotter on four threads: the check's control,
      whose reading must be at least twice the one-thread reading.
+
+   The control of `states` (check c-states-pi) runs the step on a build that records with a light
+   that is not red: the branch `INFRA-7461-m-states-control`, never merged, whose recorder lights
+   LED 1 at (200, 0, 0) while it records and accepts that colour back. Run steps 1 to 3 and 5 from a
+   tailnet member device, in a checkout, with `gh` signed in, as "Run a pull request's build" says,
+   and the driver on the Pi, with a person there:
+
+   1. Open a draft pull request of the branch, only so that the Release workflow builds it:
+
+      ```bash
+      gh pr create -R sjawhar/ghost-wispr --draft --head INFRA-7461-m-states-control \
+        --title 'control build, never merge: the recorder lights 200,0,0 while it records' \
+        --body 'The control of check c-states-pi, opened for its Release run alone. Never merge.'
+      ```
+
+      Wait for its Release run to succeed; its `databaseId` is `RUN_ID`:
+
+      ```bash
+      gh run list -R sjawhar/ghost-wispr --workflow release.yml --branch INFRA-7461-m-states-control \
+        --limit 1 --json databaseId,conclusion,headSha
+      ```
+
+   2. The control's own control: start the build with every setting the step needs but one, the
+      loopback microphone, which the Pi's `.env` never gives (the driver refuses a `.env` that routes
+      sound to the loopback):
+
+      ```bash
+      deploy/pi/branch-run.sh RUN_ID --env GHOST_WISPR_VOICE_PAUSED_LISTENER=true \
+        --env GHOST_WISPR_VOICE_ENABLED=true --env GHOST_WISPR_VOICE_PAUSED_LISTENER_THREADS=1
+      ```
+
+      On the Pi, in the driver's directory, with a person there to answer its first question:
+
+      ```bash
+      bash accept-voice.sh --step states --phrase start.wav --speech stop.wav --unit ghost-wispr-branch.service
+      ```
+
+      It must print one `UNKNOWN` line, naming `GHOST_WISPR_MIC_DEVICE=Loopback`, and exit 2 with
+      nothing changed. Any other result means the driver does not check the build's settings, and
+      the run in step 4 would show nothing: stop there. End the unit, as "Run a pull request's
+      build" says (`systemctl --user stop ghost-wispr-branch.service`).
+   3. Start the build with every setting the step needs, exactly these four (with `--threads N`, the
+      last is `GHOST_WISPR_VOICE_PAUSED_LISTENER_THREADS=N`):
+
+      ```bash
+      deploy/pi/branch-run.sh RUN_ID --env GHOST_WISPR_MIC_DEVICE=Loopback \
+        --env GHOST_WISPR_VOICE_PAUSED_LISTENER=true --env GHOST_WISPR_VOICE_ENABLED=true \
+        --env GHOST_WISPR_VOICE_PAUSED_LISTENER_THREADS=1
+      ```
+
+   4. On the Pi, run the same `accept-voice.sh` command again. It must pass the loopback line and
+      stop at the first recording state with
+      `FAIL: states: the start: ghost-wispr light-state failed: recording light is neither red nor off`,
+      then put capture back. That is the control build's own `light-state`, which still reads only
+      (255, 0, 0) as red. A `PASS` of the start, or a stop anywhere else, means the step does not
+      see a recording light that is not red.
+   5. End the unit, and close the pull request unmerged, keeping the branch:
+
+      ```bash
+      gh pr close -R sjawhar/ghost-wispr NUMBER --comment 'The control of check c-states-pi has run. Never merged.'
+      ```
 7. The speaker labels' measurement scores Deepgram's speaker labels on a recorded meeting against
    hand labels. Run it on the Pi as `ghost-wispr`, with the unit paused and no session active. The
    command below runs it in the directory and with the environment that

@@ -3,7 +3,9 @@
 # network. One Python module, fakepi.py, is every fake command on PATH (systemctl, curl, aplay,
 # arecord, journalctl) and the unit's binary; a fake sudo runs a command as root; a real
 # SQLite database holds the saved capture state; and a fake service process holds that database open
-# with the .env's variables in its environment, as ghost-wispr.service does.
+# with the .env's variables in its environment, as ghost-wispr.service does. For a case of --unit, the
+# fake service is ghost-wispr-branch.service, the unit branch-run.sh starts in the release's place,
+# whose environment is the .env and then the run's own settings (branch-run.sh --env).
 #
 # The fake voice reacts to each injected clip by writing a timeline: /ws events, voice timing lines,
 # log lines, the sounds the speaker plays, and the questions to agents. A stop cuts a sound and the
@@ -230,6 +232,30 @@ def running():
     return pid > 0 and alive(pid)
 
 
+# The units that run the service: the release's, and the pull request's build that branch-run.sh
+# starts in its place as the transient user unit ghost-wispr-branch, which conflicts with it. The one
+# fake service process is the unit that started it last (state "unit").
+RELEASE_UNIT = "ghost-wispr.service"
+BRANCH_UNIT = "ghost-wispr-branch.service"
+
+
+def running_unit():
+    return read("unit").strip() or RELEASE_UNIT
+
+
+def unit_active(unit):
+    return running() and running_unit() == unit
+
+
+def unit_binary(unit):
+    """The binary UNIT runs, its ExecStart: the release's in the deploy directory, and the pull
+    request's build where branch-run.sh puts it, $XDG_RUNTIME_DIR/ghost-wispr-branch/ghost-wispr,
+    here run/ghost-wispr-branch/ghost-wispr in the case's directory."""
+    if unit == BRANCH_UNIT:
+        return os.path.join(os.path.dirname(STATE), "run", "ghost-wispr-branch", "ghost-wispr")
+    return os.path.join(os.environ["GHOST_WISPR_DEPLOY_DIR"], "ghost-wispr")
+
+
 def level():
     """The unit's microphone state: recording, listening or closed (the three capture states)."""
     if read("paused").strip() != "1":
@@ -301,9 +327,11 @@ def emit(**item):
 
 
 def append(item):
-    """Add an item to the timeline; a journal line is the running service process's own."""
+    """Add an item to the timeline; a journal line is the running service process's own, of its
+    unit."""
     item["id"] = os.urandom(6).hex()
     item.setdefault("pid", service_pid())
+    item.setdefault("unit", running_unit())
     item.setdefault("boot", "current")
     with open(spath("timeline.jsonl"), "a") as f:
         f.write(json.dumps(item) + "\n")
@@ -356,10 +384,13 @@ def timeline():
 
 
 def systemctl(args):
-    if len(args) < 3 or args[0] != "--user" or args[-1] != "ghost-wispr.service":
+    if len(args) < 3 or args[0] != "--user" or args[-1] not in (RELEASE_UNIT, BRANCH_UNIT):
         sys.stderr.write("fake systemctl: unexpected call: %s\n" % " ".join(args))
         return 2
-    verb = args[1]
+    verb, unit = args[1], args[-1]
+    # systemctl.log holds each call's verb, and after it the unit's name when that is not the
+    # release's.
+    entry = verb if unit == RELEASE_UNIT else "%s %s" % (verb, unit)
     if verb == "stop" and "sigint" in SCENARIO:
         # The systemctl wrapper first checks it inherited the driver's INT
         # ignore. CPython itself keeps an inherited ignored SIGINT, but the
@@ -372,7 +403,7 @@ def systemctl(args):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         # Hold until the controller sends the second Ctrl-C while restore stops
         # the service; then stop normally.
-        log_to("systemctl.log", verb)
+        log_to("systemctl.log", entry)
         deadline = time.time() + 120
         while not os.path.exists(spath("stop-go")):
             if time.time() > deadline:
@@ -381,10 +412,13 @@ def systemctl(args):
             time.sleep(0.02)
         stop()
         return 0
-    log_to("systemctl.log", verb)
+    log_to("systemctl.log", entry)
     if verb == "start":
-        return start()
+        return start(unit)
     if verb == "stop":
+        if running() and running_unit() != unit:
+            # The other unit runs: this one is stopped already.
+            return 0
         if "slow-exit" in SCENARIO:
             # The service's shutdown hangs from this stop on: it takes SIGTERM and goes on running.
             write("hold-exit", "1\n")
@@ -406,15 +440,48 @@ def systemctl(args):
             # The process before the restart, a build that writes the timing log, logs a line as
             # it stops: not a line of the process the run reads.
             append(dict(kind="timing", due=now_ms(), event="wake_heard", session_id=""))
+        # The unit stops, or the other unit, which it conflicts with; then it starts.
         stop()
-        return start()
+        return start(unit)
     if verb == "is-active":
-        return 0 if running() else 3
+        # As systemctl prints it: the unit's state, and status 0 only when it is active.
+        print("active" if unit_active(unit) else "inactive")
+        return 0 if unit_active(unit) else 3
     if verb == "show":
         # systemctl show --property=NAME --value: the unit's property as the real unit file sets it.
         prop = next((a.split("=", 1)[1] for a in args if a.startswith("--property=")), "MainPID")
         if prop == "MainPID":
-            print(service_pid() if running() else 0)
+            # no-main-pid: the unit is active with no main process, as systemd shows a oneshot unit
+            # that remains after its command exited.
+            print(service_pid() if unit_active(unit) and "no-main-pid" not in SCENARIO else 0)
+        elif prop == "ExecMainStartTimestamp":
+            # When the unit's process started: with --timestamp=unix, @ and its Unix seconds; else
+            # systemd's own form, which is no number of seconds.
+            started = int(read("started-s").strip() or 0) if unit_active(unit) else 0
+            if not started:
+                print("")
+            elif "--timestamp=unix" in args:
+                print("@%d" % started)
+            else:
+                print(time.strftime("%a %Y-%m-%d %H:%M:%S UTC", time.gmtime(started)))
+        elif prop == "ExecStart":
+            # As systemd 255 shows a running unit's commands, one a line: each one's path and argv,
+            # and the pid it runs as, the unit's main process. exec-start-two: a second command
+            # before it, the release's binary, as a unit with two ExecStart lines shows them;
+            # exec-start-other-pid: a pid that is not the main process; exec-start-gone: a path where
+            # no binary is.
+            if unit_active(unit):
+                started = int(read("started-s").strip() or 0)
+                when = time.strftime("%a %Y-%m-%d %H:%M:%S UTC", time.gmtime(started))
+                path = unit_binary(unit) + (".gone" if "exec-start-gone" in SCENARIO else "")
+                pid = 1 if "exec-start-other-pid" in SCENARIO else service_pid()
+                command = "{ path=%s ; argv[]=%s ; ignore_errors=no ; start_time=[%s] ; stop_time=[n/a] ; pid=%d ; code=(null) ; status=0/0 }"
+                lines = [command % (path, path, when, pid)]
+                if "exec-start-two" in SCENARIO:
+                    lines.insert(0, command % (unit_binary(RELEASE_UNIT), unit_binary(RELEASE_UNIT), when, pid))
+                print("\n".join(lines))
+            else:
+                print("")
         elif prop == "LimitCORE":
             print("infinity" if "core-on" in SCENARIO else 0)
         elif prop == "MemorySwapMax":
@@ -427,19 +494,47 @@ def systemctl(args):
     return 2
 
 
-def start():
+def env_variables(text):
+    """The variables of an environment file's TEXT, one KEY=VALUE a line, as systemd gives them to
+    the unit's process: a value in double or single quotes without them."""
+    variables = {}
+    for line in text.splitlines():
+        name, sep, value = line.partition("=")
+        if sep and name.replace("_", "a").isalnum() and not name[0].isdigit():
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            variables[name] = value
+    return variables
+
+
+def unit_settings_mark():
+    """Whether this process's environment holds every setting of the branch unit's own (branch.env,
+    which branch-run.sh --env gives it over the .env): unit-settings or other-settings; - in a case
+    with no branch unit."""
+    settings = env_variables(read("branch.env"))
+    if not settings:
+        return "-"
+    return "unit-settings" if all(os.environ.get(k) == v for k, v in settings.items()) else "other-settings"
+
+
+def start(unit=RELEASE_UNIT):
     if running():
-        return 0
+        if running_unit() == unit:
+            return 0
+        # The other unit runs, and the two conflict: the start stops it first.
+        stop()
     starts = int(read("starts", "0").strip() or 0) + 1
     write("starts", "%d\n" % starts)
     with open(env_file()) as f:
         text = f.read()
     write("started-env.%d" % starts, text)
-    variables = {}
-    for line in text.splitlines():
-        name, sep, value = line.partition("=")
-        if sep and name.replace("_", "a").isalnum() and not name[0].isdigit():
-            variables[name] = value
+    variables = env_variables(text)
+    if unit == BRANCH_UNIT:
+        # branch-run.sh's unit reads the .env, then the file of the run's own settings (--env),
+        # whose settings win.
+        variables.update(env_variables(read("branch.env")))
+    write("unit", unit + "\n")
+    write("started-s", "%d\n" % int(time.time()))
     # This build runs tts on the Supervisor and gptlive on the exchange loop; no-gptlive is a build
     # from before the loop, which refuses it.
     engine = variables.get("GHOST_WISPR_VOICE_ENGINE", "tts")
@@ -1818,17 +1913,19 @@ def journalctl(args):
     if os.environ.get("GW_FAKE_ROOT") != "1":
         sys.stderr.write("No journal files were opened due to insufficient permissions.\n")
         return 1
-    if "_SYSTEMD_USER_UNIT=ghost-wispr.service" not in args:
-        sys.stderr.write("fake journalctl: unexpected call, not for ghost-wispr.service: %s\n" % " ".join(args))
+    units = [a.partition("=")[2] for a in args if a.startswith("_SYSTEMD_USER_UNIT=")]
+    if len(units) != 1 or units[0] not in (RELEASE_UNIT, BRANCH_UNIT):
+        sys.stderr.write("fake journalctl: unexpected call, not for one unit of the service: %s\n" % " ".join(args))
         return 2
     if not any(args[i:i + 2] == ["-o", "cat"] for i in range(len(args))) and "--output=cat" not in args:
         sys.stderr.write("fake journalctl: only -o cat is supported\n")
         return 2
     pids = {a.partition("=")[2] for a in args if a.startswith("_PID=")}
     current_boot = "-b" in args or "--boot" in args or "--boot=0" in args or "-b0" in args
-    since = 0
-    if "--since" in args and args[args.index("--since") + 1].startswith("@"):
-        since = int(args[args.index("--since") + 1][1:]) * 1000
+    # Each read's --since, which the test reads: a run on a unit as it runs reads it from its start.
+    since_arg = args[args.index("--since") + 1] if "--since" in args[:-1] else ""
+    log_to("journal-since.log", since_arg or "none")
+    since = int(since_arg[1:]) * 1000 if since_arg.startswith("@") else 0
     if "journal-blind" in SCENARIO:
         return 0
     t = now_ms()
@@ -1849,6 +1946,8 @@ def journalctl(args):
         if not since <= wall_ms(due) <= wall_ms(t):
             continue
         if pids and str(item.get("pid")) not in pids:
+            continue
+        if item.get("unit", RELEASE_UNIT) != units[0]:
             continue
         if current_boot and item.get("boot") != "current":
             continue
@@ -2138,6 +2237,9 @@ def stream():
 
 def binary(args):
     log_to("binary.log", " ".join(args))
+    # Which binary ran, the release's or the pull request's build (GW_FAKE_BUILD, which each one's
+    # wrapper sets), and with whose environment (unit_settings_mark).
+    log_to("builds.log", "%s %s %s" % (os.environ.get("GW_FAKE_BUILD", "unset"), unit_settings_mark(), " ".join(args)))
     command = args[0] if args else ""
     missing = {"issue-holder": "holder-missing", "tts-first-audio": "tts-missing", "play-sound": "sound-missing"}
     if command in missing and missing[command] in SCENARIO:
@@ -2148,12 +2250,18 @@ def binary(args):
     if command == "agent-probe":
         return agent_probe(args[1:])
     if command == "light-state":
-        # The blink(1) read back: red only while recording; light-dim is the c-states-pi negative
-        # control, a light someone set to (200, 0, 0) by hand.
-        if level() == "recording":
-            print("other 200,0,0" if "light-dim" in SCENARIO else "red")
-        else:
+        # The blink(1) read back, as cmd/ghost-wispr's light-state prints it: red only while
+        # recording, off otherwise. light-dim is the c-states-pi negative control, a light lit
+        # (200, 0, 0) while recording: light-state prints it as other with its values, and fails with
+        # errLightOther on stderr.
+        if level() != "recording":
             print("off")
+            return 0
+        if "light-dim" in SCENARIO:
+            print("other 200,0,0")
+            sys.stderr.write("recording light is neither red nor off\n")
+            return 1
+        print("red")
         return 0
     if command == "issue-holder":
         # The Concierge's issue_holder tool answer, as the subcommand prints it.
@@ -2616,22 +2724,14 @@ printf '%s\n' 'Seven purple gardeners planted tulips beside the crooked stone fe
   'Amber lanterns drift slowly, across quiet harbor water before dawn.' \
   'Bright yellow bicycles raced downhill past fourteen sleepy village cats.' >"$root/clips/read-overlap.txt"
 
-# new_case NAME [ENV]: a fake Pi for one case, paused with no session, its .env ENV (the original
-# by default), mode 0640, its saved capture state 1 and its Envoy session id, with the service
-# running. Prints its directory. The .env's mode is not the 0600 of the Pi's, nor that of a new file:
-# a write that did not keep it shows (expect_restored).
-new_case() {
-  local dir="$root/$1" env=${2:-$original_env} name
-  mkdir -p "$dir/state" "$dir/tmp" "$dir/deploy" "$dir/questions" "$dir/talkovers" "$dir/backchannels" \
-    "$dir/asound/card3/pcm0p/sub0"
-  printf '%s' "$env" >"$dir/deploy/.env"
-  chmod 0640 "$dir/deploy/.env"
-  cp -- "$dir/deploy/.env" "$dir/env.original"
-  printf '%s' "$config_yaml" >"$dir/deploy/ghost-wispr.yaml"
-  # Read LED 2 without starting Python: the driver must see both 500 ms
-  # phases even when process starts are slow on a loaded test machine.
-  cat >"$dir/deploy/ghost-wispr" <<EOF
+# write_fake_binary FILE BUILD: the unit's binary at FILE, the release's (BUILD release) or the pull
+# request's build (BUILD branch), the one fake that knows which it is (GW_FAKE_BUILD). It reads LED 2
+# without starting Python: the driver must see both 500 ms phases even when process starts are slow
+# on a loaded test machine.
+write_fake_binary() {
+  cat >"$1" <<EOF
 #!/usr/bin/env bash
+export GW_FAKE_BUILD=$2
 if [[ \${1:-} == light-state && \${2:-} == --led && \${3:-} == 2 ]]; then
   printf '%s\n' "\$*" >>"\$GW_FAKE_STATE/binary.log"
   case \${GW_FAKE_SCENARIO:-} in
@@ -2651,7 +2751,28 @@ if [[ \${1:-} == light-state && \${2:-} == --led && \${3:-} == 2 ]]; then
 fi
 exec python3 $(printf '%q' "$fakepi") binary "\$@"
 EOF
-  chmod +x "$dir/deploy/ghost-wispr"
+  chmod +x "$1"
+}
+
+# new_case NAME [ENV]: a fake Pi for one case, paused with no session, its .env ENV (the original
+# by default), mode 0640, its saved capture state 1 and its Envoy session id, with the service
+# running: ghost-wispr.service, or for a case of branch_env ghost-wispr-branch.service. Prints its
+# directory. The .env's mode is not the 0600 of the Pi's, nor that of a new file: a write that did
+# not keep it shows (expect_restored).
+# branch_env[NAME]: for a case on the pull request's build that branch-run.sh runs in the release's
+# place, the file of the run's own settings (branch-run.sh --env), which its unit reads after the
+# .env.
+declare -A branch_env=()
+new_case() {
+  local dir="$root/$1" env=${2:-$original_env} name unit=ghost-wispr.service
+  mkdir -p "$dir/state" "$dir/tmp" "$dir/deploy" "$dir/questions" "$dir/talkovers" "$dir/backchannels" \
+    "$dir/asound/card3/pcm0p/sub0" "$dir/run/ghost-wispr-branch"
+  printf '%s' "$env" >"$dir/deploy/.env"
+  chmod 0640 "$dir/deploy/.env"
+  cp -- "$dir/deploy/.env" "$dir/env.original"
+  printf '%s' "$config_yaml" >"$dir/deploy/ghost-wispr.yaml"
+  write_fake_binary "$dir/deploy/ghost-wispr" release
+  write_fake_binary "$dir/run/ghost-wispr-branch/ghost-wispr" branch
   printf ' 2 [Loopback       ]: Loopback - Loopback\n                      Loopback 1\n 3 [J75            ]: USB-Audio - Jabra Speak2 75\n                      Jabra Speak2 75 at usb-1\n' >"$dir/asound/cards"
   printf 'access: RW_INTERLEAVED\nformat: S16_LE\nchannels: 2\nrate: 48000 (48000/1)\nperiod_size: 480\nbuffer_size: 1920\n' \
     >"$dir/asound/card3/pcm0p/sub0/hw_params"
@@ -2670,8 +2791,12 @@ connection.execute("CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT
 connection.execute("INSERT INTO app_state(key, value) VALUES(?, ?)", ("capture_paused", "1"))
 connection.execute("INSERT INTO app_state(key, value) VALUES(?, ?)", ("voice_envoy_session_id", "pi-session-1"))
 connection.commit()' "$dir/ghost-wispr.db"
+  if [[ -n ${branch_env[$1]+set} ]]; then
+    printf '%s\n' "${branch_env[$1]}" >"$dir/state/branch.env"
+    unit=ghost-wispr-branch.service
+  fi
   GW_FAKE_STATE="$dir/state" GW_FAKE_DB="$dir/ghost-wispr.db" GW_FAKE_TEST_PID=$$ GHOST_WISPR_DEPLOY_DIR="$dir/deploy" PATH="$root/bin:$PATH" \
-    "$root/bin/systemctl" --user start ghost-wispr.service || printf 'the fake service did not start\n' >"$dir/setup-error"
+    "$root/bin/systemctl" --user start "$unit" || printf 'the fake service did not start\n' >"$dir/setup-error"
   printf '%s\n' "$dir"
 }
 
@@ -2809,6 +2934,26 @@ expect_no_line() {
   fi
 }
 
+# expect_exact_line NAME LINE: a line of NAME's output is LINE, whole.
+expect_exact_line() {
+  grep -Fqx -- "$2" "$root/$1/out" || check_failed "$1: no line is \"$2\"; output: $(tr '\n' '|' <"$root/$1/out")"
+}
+
+# expect_builds NAME BUILD MARK: the driver ran the unit's binary at least once in NAME, and every run
+# was BUILD's binary (release or branch) with its environment marked MARK in the fake's builds.log:
+# unit-settings when it held every setting of the branch unit's own (branch-run.sh --env), - in a
+# case with no branch unit. The fast LED 2 read of ask-agent logs no build. A log with no line shows
+# no binary at all, so it fails.
+expect_builds() {
+  local log="$root/$1/state/builds.log" others
+  if [[ ! -s $log ]]; then
+    check_failed "$1: the driver ran no binary of the unit, so which binary it runs is not shown"
+    return
+  fi
+  others=$(grep -v -- "^$2 $3 " "$log")
+  [[ -z $others ]] || check_failed "$1: the driver ran a binary other than the $2 build with $3: $(tr '\n' '|' <<<"$others")"
+}
+
 # expect_restored NAME: the .env is byte for byte the original, in its mode, the saved capture state
 # is 1, and the service runs again, paused, with the original .env. Each .env the driver wrote went
 # in place by pi-lib.sh's durable_rename (testdata/durable-writes reads the fake sync's and mv's log),
@@ -2830,19 +2975,62 @@ expect_restored() {
     || check_failed "$1: the service's last start did not read the original .env"
 }
 
-# expect_untouched NAME: the step changed nothing: the .env, the saved state and the service are as
-# they were, and the driver sent no POST and played nothing.
-expect_untouched() {
-  local dir="$root/$1"
+# expect_units_kept NAME: the driver started, stopped and restarted no unit and wrote no .env: after
+# the case's own start of its unit, the fake systemctl logged reads alone (show, is-active), of any
+# unit; .env is byte for byte the original; and nothing was renamed into the deploy directory.
+expect_units_kept() {
+  local dir="$root/$1" changes
   cmp -s -- "$dir/env.original" "$dir/deploy/.env" || check_failed "$1: the step changed .env"
-  # The case's own start, then reads only (show); never a stop, start or restart.
-  [[ $(grep -vx show "$dir/state/systemctl.log") == start ]] \
-    || check_failed "$1: the step changed the service: $(tr '\n' ' ' <"$dir/state/systemctl.log")"
+  changes=$(tail -n +2 "$dir/state/systemctl.log" | grep -Ev '^(show|is-active)( |$)')
+  [[ $(head -n 1 "$dir/state/systemctl.log") == start* && -z $changes ]] \
+    || check_failed "$1: the step stopped, started or restarted a unit: $(tr '\n' ' ' <"$dir/state/systemctl.log")"
+  if grep -Fq -- "$dir/deploy" "$dir/state/fs.log" 2>/dev/null; then
+    check_failed "$1: the step wrote into the deploy directory: $(grep -F -- "$dir/deploy" "$dir/state/fs.log" | tr '\n' ' ')"
+  fi
+}
+
+# expect_nothing_sent NAME: the driver sent no POST and played nothing into the loopback.
+expect_nothing_sent() {
+  local dir="$root/$1"
   if grep -q '^POST ' "$dir/state/curl.log" 2>/dev/null; then
     check_failed "$1: the step sent $(grep '^POST ' "$dir/state/curl.log" | tr '\n' ' ')"
   fi
   [[ ! -e $dir/state/aplays ]] || check_failed "$1: the step injected audio"
+}
+
+# expect_untouched NAME: the step changed nothing: the .env, the saved state and the units are as
+# they were, and the driver sent no POST and played nothing.
+expect_untouched() {
+  expect_units_kept "$1"
+  expect_nothing_sent "$1"
+  [[ $(saved_row "$root/$1") == 1 ]] || check_failed "$1: the saved capture state is $(saved_row "$root/$1"), want 1"
+}
+
+# expect_only_unit NAME: after the case's own start, every systemctl call of the driver named
+# ghost-wispr-branch.service: none fell back to ghost-wispr.service, whose calls the log holds as
+# their verb alone.
+expect_only_unit() {
+  local others
+  others=$(tail -n +2 "$root/$1/state/systemctl.log" | grep -v ' ghost-wispr-branch\.service$')
+  [[ -z $others ]] || check_failed "$1: the driver called systemctl for ghost-wispr.service: $(tr '\n' ' ' <<<"$others")"
+}
+
+# expect_attached_restore NAME: a --unit case's exit put capture back through the API alone. The
+# driver says capture, its saved state, the .env and the unit's process are as it found them, and
+# the fake agrees: capture closed and saved 1, the .env the original, and no unit started, stopped
+# or restarted after the case's own start, each call naming ghost-wispr-branch.service.
+expect_attached_restore() {
+  local dir="$root/$1"
+  expect_line "$1" 'PASS: restore: capture is paused again, as the step found it (/api/status capture_state), with the saved state 1 (capture_paused in '
+  expect_line "$1" 'PASS: restore: .env is byte for byte as the step found it (sha256sum): '
+  expect_line "$1" 'PASS: restore: ghost-wispr-branch.service ran as process '
+  expect_units_kept "$1"
+  expect_only_unit "$1"
+  # No copy of the .env was made, so none is kept.
+  expect_no_line "$1" 'the saved copy of'
   [[ $(saved_row "$dir") == 1 ]] || check_failed "$1: the saved capture state is $(saved_row "$dir"), want 1"
+  [[ $(cat "$dir/state/paused" 2>/dev/null) == 1 && $(cat "$dir/state/level" 2>/dev/null) == closed ]] \
+    || check_failed "$1: capture is not closed after the exit, as the step found it"
 }
 
 expect_no_leftovers() {
@@ -3454,6 +3642,63 @@ launch ask-answered-before-due second-answered-before-due '' -- $ask_args
 launch ask-answer-untimed answer-untimed '' -- $ask_args
 # shellcheck disable=SC2086
 launch ask-never-mind-ignored never-mind-ignored '' -- $ask_args
+
+# --unit: the step on the pull request's build that branch-run.sh runs in the release's place,
+# ghost-wispr-branch.service, whose environment is the .env and then the file of the run's own
+# settings (branch-run.sh --env). The driver reads that environment, never writes the .env, and
+# starts, stops and restarts no unit. states, as c-states-pi's control runs it: a pass; the light at
+# (200, 0, 0), whose FAIL the exit undoes through the API alone; the check's control, the run's
+# settings without the paused listener; a setting the build runs with at another value, which is
+# never printed; and the unit not active, which never falls back to the release. ask-holder, which
+# reads the unit's journal from its start. listener-cpu, and scripted with two voices, each of which
+# needs a second run of the unit. holder-cases, a step that changes nothing: like states, it runs the
+# build's own binary, with the unit's environment, whose voice is on where the .env has it off.
+readonly unit_flag='--unit ghost-wispr-branch.service'
+readonly states_settings=$'GHOST_WISPR_MIC_DEVICE=Loopback\nGHOST_WISPR_VOICE_ENABLED=true\nGHOST_WISPR_VOICE_PAUSED_LISTENER=true\nGHOST_WISPR_VOICE_PAUSED_LISTENER_THREADS=1'
+branch_env[states-unit]=$states_settings
+branch_env[states-unit-light-dim]=$states_settings
+branch_env[states-unit-missing]=${states_settings/$'\nGHOST_WISPR_VOICE_PAUSED_LISTENER=true'/}
+branch_env[states-unit-different]=${states_settings/MIC_DEVICE=Loopback/MIC_DEVICE=plughw:CARD=Sentinel7f3a}
+branch_env[ask-unit]=$'GHOST_WISPR_MIC_DEVICE=Loopback\nGHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1\nGHOST_WISPR_VOICE_ENABLED=true'
+branch_env[holders-unit]=GHOST_WISPR_VOICE_ENABLED=true
+for name in states-unit states-unit-missing states-unit-different; do
+  # shellcheck disable=SC2086 # The arguments are words.
+  launch_person "$name" pass -- $states_args $unit_flag
+done
+# shellcheck disable=SC2086
+launch_person states-unit-light-dim light-dim -- $states_args $unit_flag
+# shellcheck disable=SC2086
+launch states-unit-inactive pass '' -- $states_args $unit_flag
+# shellcheck disable=SC2086
+launch ask-unit pass '' -- $ask_args $unit_flag
+# shellcheck disable=SC2086
+launch listener-cpu-unit pass '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 $unit_flag
+# shellcheck disable=SC2086
+launch scripted-unit-voices pass '' -- --step scripted --engine tts --engine gptlive --questions 2 --question-dir @questions --rig-mic "$rig" $unit_flag
+# shellcheck disable=SC2086
+launch holders-unit pass '' -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4 $unit_flag
+
+# --unit's settings and binary. tts-first-audio and reach read the unit's tts.model, its Dispatch
+# URL and its token from the unit's environment, where the build's own settings win over the .env's:
+# here the .env names one model and URL, the build's settings another, and the config a third. The
+# control: without --unit, the same .env's. Then the four refusals of the unit's binary, each before
+# any change, on the states step: a unit active with no main process; an ExecStart of two commands;
+# one whose pid is not the main process; and one whose path holds no binary.
+readonly override_env=$original_env$'\nGHOST_WISPR_TTS_MODEL=vertex/gemini-3.8-flash-tts\nGHOST_WISPR_CONCIERGE_DISPATCH_URL=https://env.dispatch.example'
+readonly override_settings=$'GHOST_WISPR_TTS_MODEL=deepgram/aura-2-thalia-en\nGHOST_WISPR_CONCIERGE_DISPATCH_URL=https://build.dispatch.example'
+branch_env[first-audio-unit]=$override_settings
+branch_env[reach-unit]=$override_settings
+launch first-audio-env pass '' "$override_env" -- --step tts-first-audio --sentences 3
+# shellcheck disable=SC2086
+launch first-audio-unit pass '' "$override_env" -- --step tts-first-audio --sentences 3 $unit_flag
+launch reach-env pass '' "$override_env" -- --step reach
+# shellcheck disable=SC2086
+launch reach-unit pass '' "$override_env" -- --step reach $unit_flag
+for scenario in no-main-pid exec-start-two exec-start-other-pid exec-start-gone; do
+  branch_env[unit-$scenario]=$states_settings
+  # shellcheck disable=SC2086
+  launch "unit-$scenario" "$scenario" '' -- $states_args $unit_flag
+done
 
 # barge-in: a pass; the stop rule off (the negative control); answers too short to count; a
 # backchannel that stops speech. Each answer but barge-short's ends from the step's clips
@@ -4261,36 +4506,43 @@ expect_no_line echo-term 'MEASURED: measure-echo: readers:'
 expect_echo_kept echo-term 3
 
 # states.
+states_lines=('PASS: states: the start: recording: capture_state capturing, light red, saved 0, microphone open, Jabra ring Muted no'
+  'PASS: states: the page pause from recording: listening: capture_state listening, light off, saved 2, microphone open, Jabra ring Muted no'
+  'PASS: states: listening: no socket to Deepgram or OpenAI'
+  'PASS: states: listening: 0 bytes to the Envoy hub (envoy.example)'
+  'NOTE: states: listening: a socket to 198.51.100.7:443, not counted'
+  'NOTE: states: listening: a socket to the Envoy hub at 192.0.2.10:4222, read by its bytes below'
+  'PASS: states: "Wispr, start recording" in listening: recording'
+  'PASS: states: the power button from recording: listening'
+  'PASS: states: the power button from listening: recording'
+  'PASS: states: the Jabra button from recording: closed: capture_state paused, light off, saved 1, microphone closed, Jabra ring Muted yes'
+  'PASS: states: "Wispr, start recording" in closed, not heard: closed'
+  'PASS: states: the power button from closed: recording'
+  'PASS: states: POST /api/close from recording: closed'
+  'PASS: states: the Jabra button from closed: recording'
+  'PASS: states: the Jabra button from listening: closed'
+  'PASS: states: POST /api/close from closed: closed'
+  'PASS: states: the page resume from closed: recording'
+  'PASS: states: the page resume from listening: recording'
+  'PASS: states: POST /api/close from listening: closed')
 expect_rc states-pass 0
-for line in 'PASS: states: ghost-wispr.service runs with LimitCORE=0 and MemorySwapMax=0' \
-  'PASS: states: the start: recording: capture_state capturing, light red, saved 0, microphone open, Jabra ring Muted no' \
-  'PASS: states: the page pause from recording: listening: capture_state listening, light off, saved 2, microphone open, Jabra ring Muted no' \
-  'PASS: states: listening: no socket to Deepgram or OpenAI' \
-  'PASS: states: listening: 0 bytes to the Envoy hub (envoy.example)' \
-  'NOTE: states: listening: a socket to 198.51.100.7:443, not counted' \
-  'NOTE: states: listening: a socket to the Envoy hub at 192.0.2.10:4222, read by its bytes below' \
-  'PASS: states: "Wispr, start recording" in listening: recording' \
-  'PASS: states: the power button from recording: listening' \
-  'PASS: states: the power button from listening: recording' \
-  'PASS: states: the Jabra button from recording: closed: capture_state paused, light off, saved 1, microphone closed, Jabra ring Muted yes' \
-  'PASS: states: "Wispr, start recording" in closed, not heard: closed' \
-  'PASS: states: the power button from closed: recording' \
-  'PASS: states: POST /api/close from recording: closed' \
-  'PASS: states: the Jabra button from closed: recording' \
-  'PASS: states: the Jabra button from listening: closed' \
-  'PASS: states: POST /api/close from closed: closed' \
-  'PASS: states: the page resume from closed: recording' \
-  'PASS: states: the page resume from listening: recording' \
-  'PASS: states: POST /api/close from listening: closed'; do
+expect_line states-pass 'PASS: states: ghost-wispr.service runs with LimitCORE=0 and MemorySwapMax=0'
+for line in "${states_lines[@]}"; do
   expect_line states-pass "$line"
 done
 expect_no_line states-pass 'FAIL'
 expect_no_line states-pass '40010'
 expect_restored states-pass
+# The control of the build's binary: without --unit, the release's runs, with the .env's settings.
+expect_builds states-pass release -
 grep -Fqx GHOST_WISPR_VOICE_PAUSED_LISTENER=true "$root/states-pass/state/started-env.2" \
   || check_failed 'states-pass: the run did not start the service with the paused listener on'
+# The control of --unit: without it, the run restarts ghost-wispr.service on its settings, as ever.
+grep -qx restart "$root/states-pass/state/systemctl.log" \
+  || check_failed "states-pass: without --unit the run did not restart ghost-wispr.service: $(tr '\n' ' ' <"$root/states-pass/state/systemctl.log")"
 expect_rc states-light-dim 1
-expect_line states-light-dim 'FAIL: states: the start: the light reads other 200,0,0 in recording, want red'
+# As the real light-state fails on (200, 0, 0), the line the runbook names for c-states-pi's control.
+expect_exact_line states-light-dim 'FAIL: states: the start: ghost-wispr light-state failed: recording light is neither red nor off'
 expect_restored states-light-dim
 expect_rc states-ring-stuck 1
 expect_line states-ring-stuck 'FAIL: states: the Jabra button from recording: the person sees the Jabra ring Muted: no, in closed; want yes'
@@ -4322,6 +4574,124 @@ expect_restored listener-cpu
 expect_rc listener-cpu-hot 1
 expect_line listener-cpu-hot 'FAIL: listener-cpu: quiet: the listener takes '
 expect_restored listener-cpu-hot
+
+# --unit.
+for name in states-unit states-unit-light-dim states-unit-missing states-unit-different states-unit-inactive ask-unit; do
+  # The unit's environment holds the .env's secrets: no line names one.
+  expect_no_line "$name" 'example-not-a-key'
+  expect_no_line "$name" 'good-token'
+done
+expect_rc states-unit 0
+expect_line states-unit 'PASS: loopback: ghost-wispr-branch.service runs with GHOST_WISPR_MIC_DEVICE=Loopback GHOST_WISPR_VOICE_ENABLED=true GHOST_WISPR_VOICE_PAUSED_LISTENER=true GHOST_WISPR_VOICE_PAUSED_LISTENER_THREADS=1'
+expect_line states-unit 'PASS: states: ghost-wispr-branch.service runs with LimitCORE=0 and MemorySwapMax=0'
+for line in "${states_lines[@]}"; do
+  expect_line states-unit "$line"
+done
+expect_no_line states-unit 'FAIL'
+expect_attached_restore states-unit
+expect_builds states-unit branch unit-settings
+expect_rc states-unit-light-dim 1
+expect_exact_line states-unit-light-dim 'FAIL: states: the start: ghost-wispr light-state failed: recording light is neither red nor off'
+expect_line states-unit-light-dim 'PASS: restore: capture paused (POST /api/pause)'
+expect_line states-unit-light-dim 'PASS: restore: capture closed (POST /api/close), as the step found it'
+expect_attached_restore states-unit-light-dim
+expect_builds states-unit-light-dim branch unit-settings
+# The control: the run's settings without the paused listener. Nothing changed, so nothing is restored.
+expect_rc states-unit-missing 2
+expect_line states-unit-missing 'UNKNOWN: states: ghost-wispr-branch.service runs without GHOST_WISPR_VOICE_PAUSED_LISTENER; the step needs GHOST_WISPR_VOICE_PAUSED_LISTENER=true'
+[[ $(grep -c '^UNKNOWN: ' "$root/states-unit-missing/out") == 1 ]] \
+  || check_failed "states-unit-missing: want one UNKNOWN line, for the setting left out; output: $(tr '\n' '|' <"$root/states-unit-missing/out")"
+expect_no_line states-unit-missing 'restore:'
+expect_untouched states-unit-missing
+expect_only_unit states-unit-missing
+expect_rc states-unit-different 2
+expect_line states-unit-different 'UNKNOWN: states: ghost-wispr-branch.service runs with GHOST_WISPR_MIC_DEVICE set to another value; the step needs GHOST_WISPR_MIC_DEVICE=Loopback'
+expect_no_line states-unit-different 'Sentinel7f3a'
+expect_no_line states-unit-different 'restore:'
+expect_untouched states-unit-different
+expect_rc states-unit-inactive 2
+expect_line states-unit-inactive 'UNKNOWN: ghost-wispr-branch.service is not active (systemctl --user is-active reads inactive)'
+expect_no_line states-unit-inactive 'restore:'
+expect_untouched states-unit-inactive
+expect_only_unit states-unit-inactive
+expect_rc ask-unit 0
+expect_line ask-unit 'PASS: voice timing log: the journal of ghost-wispr-branch.service reads from its restart'
+expect_line ask-unit 'PASS: ask-holder: the answer was spoken after "go ahead"'
+expect_line ask-unit 'PASS: ask-holder: no answer spoken for the cancelled question in 3 s'
+expect_attached_restore ask-unit
+# Its holder read, ghost-wispr issue-holder, is the build's own, with the unit's environment.
+expect_builds ask-unit branch unit-settings
+started=$(cat "$root/ask-unit/state/started-s" 2>/dev/null)
+[[ $started =~ ^[0-9]+$ ]] || check_failed "ask-unit: the fake unit gave no start time: [$started]"
+[[ $(sort -u "$root/ask-unit/state/journal-since.log" 2>/dev/null) == "@$((started - 1))" ]] \
+  || check_failed "ask-unit: the driver read the unit's journal --since $(sort -u "$root/ask-unit/state/journal-since.log" 2>/dev/null | paste -sd ' '), not from its start, @$((started - 1))"
+expect_rc listener-cpu-unit 2
+expect_line listener-cpu-unit 'UNKNOWN: listener-cpu: with --unit the step cannot run: its closed half needs the unit restarted with GHOST_WISPR_VOICE_PAUSED_LISTENER=false, and --unit never restarts ghost-wispr-branch.service'
+expect_untouched listener-cpu-unit
+expect_rc scripted-unit-voices 2
+expect_line scripted-unit-voices 'UNKNOWN: scripted: with --unit the step takes one --engine: each is a run of the unit with its own GHOST_WISPR_VOICE_ENGINE, and --unit never restarts ghost-wispr-branch.service'
+expect_untouched scripted-unit-voices
+expect_rc holders-unit 0
+for line in 'PASS: holder-cases live-1 (--issue-live): {session, live}' 'PASS: holder-cases stopped-2 (--issue-stopped): {unresponsive}' \
+  'PASS: holder-cases person-3 (--issue-person): {person}' 'PASS: holder-cases none-4 (--issue-none): {none}'; do
+  expect_line holders-unit "$line"
+done
+expect_no_line holders-unit 'good-token'
+expect_untouched holders-unit
+expect_only_unit holders-unit
+expect_builds holders-unit branch unit-settings
+
+# tts-first-audio's tts.model: the .env's without --unit (the control), the build's with it; never
+# the config's.
+expect_rc first-audio-env 0
+expect_line first-audio-env "PASS: tts-first-audio vertex/gemini-3.8-flash-tts (the unit's tts.model): median 451 ms to the first frame, at most 700 ms"
+expect_no_line first-audio-env 'vertex-us/'
+expect_no_line first-audio-env 'deepgram/'
+expect_builds first-audio-env release -
+expect_untouched first-audio-env
+expect_rc first-audio-unit 0
+expect_line first-audio-unit "PASS: tts-first-audio deepgram/aura-2-thalia-en (the unit's tts.model): median 251 ms to the first frame, at most 700 ms"
+expect_line first-audio-unit 'PASS: tts-first-audio deepgram/aura-2-thalia-en: mip_opt_out=true on all 3 requests'
+expect_no_line first-audio-unit 'vertex/'
+expect_no_line first-audio-unit 'vertex-us/'
+expect_builds first-audio-unit branch unit-settings
+expect_untouched first-audio-unit
+expect_only_unit first-audio-unit
+# reach's Dispatch URL and token: the .env's without --unit (the control), the build's with it.
+# curl.log holds each request the driver made.
+for name in reach-env reach-unit; do
+  expect_rc "$name" 0
+  expect_line "$name" "PASS: reach: Dispatch whoami with the Pi's token: 200, scopes []"
+  expect_no_line "$name" 'good-token'
+  expect_untouched "$name"
+done
+grep -Fqx 'GET https://env.dispatch.example/api/v1/whoami' "$root/reach-env/state/curl.log" \
+  || check_failed "reach-env: without --unit the step did not read Dispatch at the .env's URL: $(grep -F dispatch "$root/reach-env/state/curl.log" | tr '\n' '|')"
+grep -Fqx 'GET https://build.dispatch.example/api/v1/whoami' "$root/reach-unit/state/curl.log" \
+  || check_failed "reach-unit: with --unit the step did not read Dispatch at the build's URL: $(grep -F dispatch "$root/reach-unit/state/curl.log" | tr '\n' '|')"
+for pair in 'reach-env build.dispatch.example' 'reach-env //dispatch.example/' 'reach-unit env.dispatch.example' 'reach-unit //dispatch.example/'; do
+  read -r name url <<<"$pair"
+  if grep -Fq -- "$url" "$root/$name/state/curl.log"; then
+    check_failed "$name: the step read Dispatch at $url: $(grep -F dispatch "$root/$name/state/curl.log" | tr '\n' '|')"
+  fi
+done
+expect_only_unit reach-unit
+# The refusals of the unit's binary: UNKNOWN before the step begins (it asks the person first), no
+# binary of the unit run, and nothing changed.
+expect_line unit-no-main-pid 'UNKNOWN: ghost-wispr-branch.service has no main process (MainPID 0), so the binary it runs cannot be read; the driver changed nothing'
+expect_line unit-exec-start-two 'UNKNOWN: cannot read the binary ghost-wispr-branch.service runs: its ExecStart is not one command with its path and pid ('
+expect_line unit-exec-start-other-pid "UNKNOWN: ghost-wispr-branch.service's ExecStart runs as process 1, not its main process "
+expect_line unit-exec-start-gone "UNKNOWN: cannot run $root/unit-exec-start-gone/run/ghost-wispr-branch/ghost-wispr.gone, the binary ghost-wispr-branch.service runs; the driver changed nothing"
+for name in unit-no-main-pid unit-exec-start-two unit-exec-start-other-pid unit-exec-start-gone; do
+  expect_rc "$name" 2
+  [[ $(grep -c '^UNKNOWN: ' "$root/$name/out") == 1 ]] \
+    || check_failed "$name: want one UNKNOWN line; output: $(tr '\n' '|' <"$root/$name/out")"
+  expect_no_line "$name" 'PERSON:'
+  expect_no_line "$name" 'restore:'
+  [[ ! -e $root/$name/state/builds.log ]] || check_failed "$name: the driver ran a binary of the unit: $(tr '\n' '|' <"$root/$name/state/builds.log")"
+  expect_untouched "$name"
+  expect_only_unit "$name"
+done
 
 # wake-sound.
 expect_rc wake 0
@@ -4481,6 +4851,8 @@ expect_line holders 'PASS: holder-cases stopped-2 (--issue-stopped): {unresponsi
 expect_line holders 'PASS: holder-cases person-3 (--issue-person): {person}'
 expect_line holders 'PASS: holder-cases none-4 (--issue-none): {none}'
 expect_untouched holders
+# The control of holders-unit: without --unit, the release's binary.
+expect_builds holders release -
 expect_no_leftovers holders
 expect_rc holders-bad-token 1
 expect_line holders-bad-token 'FAIL: holder-cases none-4 (--issue-none): ghost-wispr issue-holder none-4 exited 1: issue-holder none-4: I cannot reach Dispatch yet. (dispatch: issue answered 401 unauthorized)'
