@@ -243,6 +243,15 @@ def running_unit():
     return read("unit").strip() or RELEASE_UNIT
 
 
+def replace_unit(unit):
+    """The build's unit ends and branch-run.sh's cleanup starts the release in its place, at the same
+    address (RELEASE_UNIT), or the build restarts (BRANCH_UNIT). curl.log marks the moment, so that a
+    case reads which requests reached the new process."""
+    log_to("curl.log", "-- replaced by %s" % unit)
+    stop()
+    start(unit)
+
+
 def unit_active(unit):
     return running() and running_unit() == unit
 
@@ -454,6 +463,11 @@ def systemctl(args):
             # no-main-pid: the unit is active with no main process, as systemd shows a oneshot unit
             # that remains after its command exited.
             print(service_pid() if unit_active(unit) and "no-main-pid" not in SCENARIO else 0)
+            # clock-replace-*: the first MainPID read after /ws opened arms the fake clock
+            # (clock_replace), once only; a POST disarms it (curl).
+            if any(s.startswith("clock-replace") for s in SCENARIO) and read("ws-opened", "").strip() and not read("clock-hook", "").strip():
+                write("clock-hook", "armed\n")
+                write("clock-armed", "1\n")
         elif prop == "ExecMainStartTimestamp":
             # When the unit's process started: with --timestamp=unix, @ and its Unix seconds; else
             # systemd's own form, which is no number of seconds.
@@ -2063,6 +2077,9 @@ def curl(args):
             url = a
             i += 1
     log_to("curl.log", "%s %s" % (method, url))
+    # clock-replace-*: a POST disarms the fake clock: the driver made its change before any clock read.
+    if method == "POST" and read("clock-armed", "").strip():
+        os.remove(spath("clock-armed"))
     authorization = None
     for text in headers + [line.split('"')[1] for line in (config or "").splitlines() if line.startswith("header")]:
         if text.lower().startswith("authorization:"):
@@ -2209,14 +2226,14 @@ def curl(args):
     if path.startswith(("/api/tts/", "/api/sessions?")) or re.fullmatch(r"/api/sessions/[A-Za-z0-9_-]+", path):
         return echo_api(method, path, body, answer)
     if method == "GET" and path == "/ws":
+        write("ws-opened", "1\n")
         # ws-release-at-subscribe and ws-restart-at-subscribe: once, as the driver subscribes to /ws,
         # the build's unit ends and the release starts again at the same address, or the build
         # restarts; the stream then comes from the new process, whose connection event satisfies
         # the subscription (Sol's review of #245 at e8ab95e8).
         if ("ws-release-at-subscribe" in SCENARIO or "ws-restart-at-subscribe" in SCENARIO) and not read("ws-replaced", "").strip():
             write("ws-replaced", "1\n")
-            stop()
-            start(RELEASE_UNIT if "ws-release-at-subscribe" in SCENARIO else BRANCH_UNIT)
+            replace_unit(RELEASE_UNIT if "ws-release-at-subscribe" in SCENARIO else BRANCH_UNIT)
         return stream()
     return answer(404, {"error": "not found"})
 
@@ -2616,20 +2633,35 @@ def person(args):
             hear([w for i, w in enumerate(f.read().split()) if i % every != every - 1])
     elif args[0] == "restart-branch":
         # The pull request's build restarts: its unit runs a new main process.
-        stop()
-        start(BRANCH_UNIT)
+        replace_unit(BRANCH_UNIT)
     elif args[0] == "release-again":
         # The build's unit ends, and branch-run.sh's cleanup starts the release again, at the same
         # address.
-        stop()
-        start(RELEASE_UNIT)
+        replace_unit(RELEASE_UNIT)
     return 0
+
+
+def clock_replace(args):
+    """The driver's clock as accept-voice.sh's clock() is: one line out, the time in microseconds on
+    CLOCK_MONOTONIC, for each line in, with Ctrl-C ignored. With clock-replace-release or
+    clock-replace-restart, once armed (systemctl's first MainPID answer after /ws opened), a read with
+    no POST since replaces the unit before it answers: a wait on the clock between the driver's last
+    read of the unit and its first change (Sol's review of #245 at a7196d9e)."""
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    write("clock-fake", "1\n")
+    for _ in sys.stdin:
+        if read("clock-armed", "").strip() and not read("clock-replaced", "").strip():
+            write("clock-replaced", "1\n")
+            replace_unit(RELEASE_UNIT if "clock-replace-release" in SCENARIO else BRANCH_UNIT)
+        sys.stdout.write("%d\n" % (time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000))
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":
     tool = sys.argv[1]
     handlers = {"systemctl": systemctl, "curl": curl, "aplay": aplay, "arecord": arecord, "journalctl": journalctl, "binary": binary,
-                "ss": ss, "getent": getent, "person": person}
+                "ss": ss, "getent": getent, "person": person, "clock": clock_replace}
     if tool == "service":
         service()
         sys.exit(0)
@@ -2666,6 +2698,17 @@ EOF
     printf '#!/usr/bin/env bash\nexec python3 %q %s "$@"\n' "$fakepi" "$tool" >"$root/bin/$tool"
   fi
 done
+# python3 as the Pi runs it, but with clock-replace-*, the driver's clock is the fake's
+# (clock_replace): accept-voice.sh starts it as python3 -c CODE clock. Every other python3 is the
+# real one.
+real_python3=$(type -P python3)
+cat >"$root/bin/python3" <<EOF
+#!/usr/bin/env bash
+if [[ \${GW_FAKE_SCENARIO:-} == *clock-replace* && \${1:-} == -c && \${3:-} == clock ]]; then
+  exec $(printf '%q' "$real_python3") $(printf '%q' "$fakepi") clock
+fi
+exec $(printf '%q' "$real_python3") "\$@"
+EOF
 # wc as a loaded machine runs it: with slow-wc, the size it prints is 200 ms old by the time it
 # exits, as a fork that waits for a CPU leaves it. The recording's anchors must not read their size
 # with it, or each would be 200 ms late.
@@ -2789,6 +2832,9 @@ EOF
 # place, the file of the run's own settings (branch-run.sh --env), which its unit reads after the
 # .env.
 declare -A branch_env=()
+# initial_saved[NAME]: the saved capture state a case starts with, 1 (closed) by default, or 2
+# (listening). alt_config[NAME]: the content of deploy/alt.yaml, a second config beside ghost-wispr.yaml.
+declare -A initial_saved=() alt_config=()
 new_case() {
   local dir="$root/$1" env=${2:-$original_env} name unit=ghost-wispr.service scenario=
   mkdir -p "$dir/state" "$dir/tmp" "$dir/deploy" "$dir/questions" "$dir/talkovers" "$dir/backchannels" \
@@ -2797,6 +2843,7 @@ new_case() {
   chmod 0640 "$dir/deploy/.env"
   cp -- "$dir/deploy/.env" "$dir/env.original"
   printf '%s' "$config_yaml" >"$dir/deploy/ghost-wispr.yaml"
+  [[ -z ${alt_config[$1]+set} ]] || printf '%s' "${alt_config[$1]}" >"$dir/deploy/alt.yaml"
   write_fake_binary "$dir/deploy/ghost-wispr" release
   write_fake_binary "$dir/run/ghost-wispr-branch/ghost-wispr" branch
   printf ' 2 [Loopback       ]: Loopback - Loopback\n                      Loopback 1\n 3 [J75            ]: USB-Audio - Jabra Speak2 75\n                      Jabra Speak2 75 at usb-1\n' >"$dir/asound/cards"
@@ -2814,9 +2861,9 @@ new_case() {
 connection = sqlite3.connect(sys.argv[1])
 connection.execute("PRAGMA journal_mode=WAL")
 connection.execute("CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-connection.execute("INSERT INTO app_state(key, value) VALUES(?, ?)", ("capture_paused", "1"))
+connection.execute("INSERT INTO app_state(key, value) VALUES(?, ?)", ("capture_paused", sys.argv[2]))
 connection.execute("INSERT INTO app_state(key, value) VALUES(?, ?)", ("voice_envoy_session_id", "pi-session-1"))
-connection.commit()' "$dir/ghost-wispr.db"
+connection.commit()' "$dir/ghost-wispr.db" "${initial_saved[$1]:-1}"
   if [[ -n ${branch_env[$1]+set} ]]; then
     printf '%s\n' "${branch_env[$1]}" >"$dir/state/branch.env"
     unit=ghost-wispr-branch.service scenario=${3:-}
@@ -2906,8 +2953,28 @@ launch_person() {
       case $line in
         'PERSON: Press the Jabra mute button'*) "${fake[@]}" press-jabra && printf 'done\n' >&9 ;;
         'PERSON: Press the power button'*) "${fake[@]}" press-power && printf 'done\n' >&9 ;;
-        'PERSON: Does the Jabra'*) "${fake[@]}" ring >&9 ;;
-        'PERSON: Play the known speech'*) "${fake[@]}" laptop "$dir/echo.txt" && printf 'done\n' >&9 ;;
+        'PERSON: Does the Jabra'*)
+          # ring-release: at the first ring question, the build's unit ends and the release starts in
+          # its place; the person's answer, maybe, ends the step, whose exit then finds the release.
+          if [[ $scenario == *ring-release* && ! -e $dir/state/ring-released ]]; then
+            : >"$dir/state/ring-released"
+            "${fake[@]}" release-again
+            printf 'maybe\n' >&9
+          else
+            "${fake[@]}" ring >&9
+          fi
+          ;;
+        'PERSON: Play the known speech'*)
+          # echo-release-at-control: while the laptop would play, the build's unit ends and the
+          # release starts in its place; then the person stops the driver with SIGTERM, as
+          # term-readers does.
+          if [[ $scenario == *echo-release-at-control* ]]; then
+            "${fake[@]}" release-again
+            pkill -TERM -f -- "--read-text $dir/read.txt"
+          else
+            "${fake[@]}" laptop "$dir/echo.txt" && printf 'done\n' >&9
+          fi
+          ;;
         'PERSON: Read the reading text'*)
           # term-readers: instead of reading, the person stops the driver with SIGTERM, as a
           # terminal closing or a kill does: the driver and its subshells, whose command lines name
@@ -3391,10 +3458,17 @@ run_agent_cases() {
   launch agent-gap-hidden-speech 'ask-agent,agent-hidden-speech,agent-gap-hidden-speech,capture-buffer-5000' yes -- $agent_args
   # shellcheck disable=SC2086
   launch agent-pass 'ask-agent,capture-buffer-5000' yes -- $agent_args
+  # ask-agent with --unit (Sol's review of #245 at a7196d9e): its test agents (agent-probe), binaries
+  # the step runs itself, are the build's, with the unit's environment.
+  branch_env[agent-unit]=$'GHOST_WISPR_MIC_DEVICE=Loopback\nGHOST_WISPR_VOICE_ENABLED=true\nGHOST_WISPR_VOICE_ENGINE=gptlive'
+  # shellcheck disable=SC2086
+  launch agent-unit 'ask-agent,capture-buffer-5000' yes -- $agent_args --unit ghost-wispr-branch.service
 }
 
 check_agent_cases() {
   local scenario
+  expect_rc agent-unit 0
+  expect_builds agent-unit branch unit-settings
   for scenario in speech-tail hidden-speech no-sound no-words pass; do
     [[ -s $root/agent-$scenario/state/recordings ]] || check_failed "agent-$scenario: no rig recording was made"
     if fake_overran "agent-$scenario"; then
@@ -3730,6 +3804,13 @@ branch_env[reach-unit]=$override_settings
 launch first-audio-env pass '' "$override_env" -- --step tts-first-audio --sentences 3
 # shellcheck disable=SC2086
 launch first-audio-unit pass '' "$override_env" -- --step tts-first-audio --sentences 3 $unit_flag
+# The unit's own config file (Sol's review of #245 at a7196d9e): GHOST_WISPR_CONFIG names alt.yaml,
+# relative to the unit's directory, whose tts.model is not ghost-wispr.yaml's, and the unit's
+# environment names no model: the step reads alt.yaml's.
+branch_env[first-audio-unit-config]=GHOST_WISPR_CONFIG=alt.yaml
+alt_config[first-audio-unit-config]=${config_yaml/"vertex-us/gemini-3.8-flash-tts"/"deepgram/aura-2-thalia-en"}
+# shellcheck disable=SC2086
+launch first-audio-unit-config pass '' -- --step tts-first-audio --sentences 3 $unit_flag
 launch reach-env pass '' "$override_env" -- --step reach
 # shellcheck disable=SC2086
 launch reach-unit pass '' "$override_env" -- --step reach $unit_flag
@@ -3778,6 +3859,31 @@ launch_person states-unit-ws-restart pass,ws-restart-at-subscribe -- $states_arg
 launch_person echo-unit-ws-release pass,ws-release-at-subscribe -- $echo_args $unit_flag
 # shellcheck disable=SC2086
 launch_person echo-unit-ws-restart pass,ws-restart-at-subscribe -- $echo_args $unit_flag
+# Sol's review of #245 at a7196d9e. The build replaced by the release in mid-step, after the run's
+# first change: states at its first ring question, measure-echo at its control part, then stopped;
+# each found listening (saved state 2), whose put-back resumes. The exit never resumes, closes or
+# deletes on the replacement.
+branch_env[states-unit-ring-release]=$states_settings
+initial_saved[states-unit-ring-release]=2
+branch_env[echo-unit-control-release]=$'GHOST_WISPR_VOICE_ENABLED=true\nGHOST_WISPR_VOICE_PAUSED_LISTENER=true'
+initial_saved[echo-unit-control-release]=2
+# shellcheck disable=SC2086
+launch_person states-unit-ring-release pass,ring-release -- $states_args $unit_flag
+# shellcheck disable=SC2086
+launch_person echo-unit-control-release pass,echo-release-at-control -- $echo_args $unit_flag
+# The build replaced if the driver reads its clock between its last read of the unit and its first
+# change (clock_replace): no wait may lie there, so the run goes on, on the build.
+branch_env[states-unit-clock]=$states_settings
+branch_env[echo-unit-clock]=GHOST_WISPR_VOICE_ENABLED=true
+# shellcheck disable=SC2086
+launch_person states-unit-clock pass,clock-replace-release -- $states_args $unit_flag
+# shellcheck disable=SC2086
+launch_person echo-unit-clock pass,clock-replace-release -- $echo_args $unit_flag
+# A key of the unit's environment that is one of the driver's own names, unit_binary, naming the
+# release's binary: the step still runs the build's, and the key reaches it as the unit holds it.
+branch_env[holders-unit-collide]=$'GHOST_WISPR_VOICE_ENABLED=true\nunit_binary='"$root/holders-unit-collide/deploy/ghost-wispr"
+# shellcheck disable=SC2086
+launch holders-unit-collide pass '' -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4 $unit_flag
 
 # barge-in: a pass; the stop rule off (the negative control); answers too short to count; a
 # backchannel that stops speech. Each answer but barge-short's ends from the step's clips
@@ -4141,6 +4247,11 @@ launch first-audio-local pass '' -- --step tts-first-audio --sentences 3
 readonly joined_args="--step joined --join-issue join-5 --mention @mention.wav --go-ahead @go-ahead.wav --rig-mic $rig --event-timeout 10"
 # shellcheck disable=SC2086 # The arguments are words.
 launch joined-pass joined yes -- $joined_args
+# joined with --unit (Sol's review of #245 at a7196d9e): its test agent (joined-probe), a binary the
+# step runs itself, is the build's, with the unit's environment.
+branch_env[joined-unit]=$'GHOST_WISPR_MIC_DEVICE=Loopback\nGHOST_WISPR_VOICE_ENABLED=true'
+# shellcheck disable=SC2086
+launch joined-unit joined yes -- $joined_args $unit_flag
 for scenario in other-meeting early-spoken other-spoken spoken-during-clip words-silent; do
   # shellcheck disable=SC2086
   launch "joined-$scenario" "joined,joined-$scenario" yes -- $joined_args
@@ -4823,6 +4934,43 @@ for name in states-unit-ws-restart echo-unit-ws-restart; do
   [[ $(cat "$root/$name/state/starts" 2>/dev/null) == 2 ]] \
     || check_failed "$name: the build did not restart as /ws opened (starts: $(cat "$root/$name/state/starts" 2>/dev/null)), so the case shows nothing"
 done
+
+# Sol's review of #245 at a7196d9e.
+# The build replaced by the release in mid-step: the exit never resumes, closes or deletes on the
+# replacement, and pauses it, since the run's saved resume makes it capture.
+for name in states-unit-ring-release echo-unit-control-release; do
+  [[ $(cat "$root/$name/state/unit" 2>/dev/null) == ghost-wispr.service ]] \
+    || check_failed "$name: the release did not take the build's place mid-step, so the case shows nothing"
+  after=$(sed -n '/^-- replaced by /,$p' "$root/$name/state/curl.log" 2>/dev/null | grep -E '^(POST|PUT|PATCH|DELETE) ')
+  [[ $after == 'POST http://127.0.0.1:8080/api/pause' ]] \
+    || check_failed "$name: after the release took the build's place, the driver sent [$(tr '\n' '|' <<<"$after")], want POST /api/pause alone"
+  expect_rc "$name" 1
+  expect_line "$name" 'NOTE: what answers now was capturing, as the saved resume of the run makes a new process start: the driver paused it (POST /api/pause), which opens no microphone'
+done
+expect_line states-unit-ring-release 'FAIL: restore: ghost-wispr-branch.service restarted or ended during the run (process '
+expect_line echo-unit-control-release 'FAIL: measure-echo: cleanup: ghost-wispr-branch.service restarted or ended during the run (process '
+expect_line echo-unit-control-release 'FAIL: measure-echo: the test sessions '
+# No clock read between the last read of the unit and the first change: the fake clock never replaced
+# the unit, and the run passed on the build.
+for name in states-unit-clock echo-unit-clock; do
+  [[ -s $root/$name/state/clock-fake ]] || check_failed "$name: the driver's clock was not the fake's, so the case shows nothing"
+  [[ $(cat "$root/$name/state/clock-hook" 2>/dev/null) == armed ]] \
+    || check_failed "$name: no read of the unit after /ws opened armed the fake clock, so the case shows nothing"
+  [[ ! -e $root/$name/state/clock-replaced ]] \
+    || check_failed "$name: the driver read its clock between its last read of the unit and its first change, where the fake replaced the unit"
+  expect_rc "$name" 0
+done
+expect_builds states-unit-clock branch unit-settings
+# The probes of joined and ask-agent (check_agent_cases), the colliding key, and the unit's own config.
+expect_rc joined-unit 0
+expect_builds joined-unit branch unit-settings
+expect_rc holders-unit-collide 0
+expect_builds holders-unit-collide branch unit-settings
+expect_only_unit holders-unit-collide
+expect_rc first-audio-unit-config 0
+expect_line first-audio-unit-config "PASS: tts-first-audio deepgram/aura-2-thalia-en (the unit's tts.model): median 251 ms to the first frame, at most 700 ms"
+expect_no_line first-audio-unit-config 'vertex-us/'
+expect_builds first-audio-unit-config branch unit-settings
 
 # wake-sound.
 expect_rc wake 0
