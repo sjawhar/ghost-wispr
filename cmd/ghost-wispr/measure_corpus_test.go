@@ -90,12 +90,16 @@ func decodeCorpusJSON(t *testing.T, path string, v any) {
 }
 
 // corpusDirs are a test's directories: in, for its inputs, and outDir, which holds nothing but
-// what a run makes there, the corpus out.
+// what a run makes there, the corpus out. Their paths have no symbolic link in them, as the paths
+// the builder reads its inputs at have none.
 type corpusDirs struct{ in, outDir, out string }
 
 func newCorpusDirs(t *testing.T) corpusDirs {
 	t.Helper()
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	d := corpusDirs{in: filepath.Join(root, "in"), outDir: filepath.Join(root, "out")}
 	d.out = filepath.Join(d.outDir, "corpus")
 	for _, dir := range []string{d.in, d.outDir} {
@@ -105,6 +109,9 @@ func newCorpusDirs(t *testing.T) corpusDirs {
 	}
 	return d
 }
+
+// callSilence is the silence the runbook promises before and after each call: 1 s at 16 kHz.
+const callSilence = 16000
 
 // requireRefused fails unless a run exited 1 with want on stderr, left outDir empty, so that it
 // wrote no corpus, whole or partial, and left d.in as inputs, an earlier snapshot of it, holds it.
@@ -572,15 +579,15 @@ func TestCorpusTranscriptInsertsCallsEvenlyBetweenSilences(t *testing.T) {
 	next := 0
 	for k, span := range spans {
 		from, to := span[0], span[1]
-		if from-corpusCallSilence < next || to+corpusCallSilence > len(timeline) {
+		if from-callSilence < next || to+callSilence > len(timeline) {
 			t.Fatalf("call %d, samples %d to %d, with its silence overlaps the call before it or ends after the timeline's %d samples", k, from, to, len(timeline))
 		}
-		if slices.ContainsFunc(timeline[from-corpusCallSilence:from], nonzero) || slices.ContainsFunc(timeline[to:to+corpusCallSilence], nonzero) {
-			t.Errorf("call %d, samples %d to %d, has no %d samples of silence before and after it", k, from, to, corpusCallSilence)
+		if slices.ContainsFunc(timeline[from-callSilence:from], nonzero) || slices.ContainsFunc(timeline[to:to+callSilence], nonzero) {
+			t.Errorf("call %d, samples %d to %d, has no %d samples of silence before and after it", k, from, to, callSilence)
 		}
-		rest = append(rest, timeline[next:from-corpusCallSilence]...)
+		rest = append(rest, timeline[next:from-callSilence]...)
 		at = append(at, len(rest))
-		next = to + corpusCallSilence
+		next = to + callSilence
 	}
 	rest = append(rest, timeline[next:]...)
 	if want := backgroundPCM(background); !slices.Equal(rest, want) {
@@ -663,8 +670,8 @@ func TestCorpusTranscriptManifestSaysWhichClipWentWhere(t *testing.T) {
 		if to > len(timeline) || !slices.Equal(timeline[from:to], clip) {
 			t.Errorf("call %d, samples %d to %d, is not the clip %s the manifest names", k, from, to, call.Clip)
 		}
-		at := from - corpusCallSilence - inserted // where in the background it went
-		inserted += 2*corpusCallSilence + len(clip)
+		at := from - callSilence - inserted // where in the background it went
+		inserted += 2*callSilence + len(clip)
 		file, start := 0, 0
 		for file < len(background)-1 && at >= start+background[file] {
 			start += background[file]
@@ -805,6 +812,105 @@ func TestMeasureCorpusRefusesUsageErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCorpusLeavesNoOutputWhenItCannotSyncOutsDirectory fails if a build puts its corpus in place
+// and then fails to make that durable, leaving -out behind a failed run: here -out's directory
+// may be written and searched but not read, so it cannot be opened to sync the rename.
+func TestCorpusLeavesNoOutputWhenItCannotSyncOutsDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a directory it may not read")
+	}
+	d := newCorpusDirs(t)
+	a := filepath.Join(d.in, "a")
+	writeListenerWAV(t, a, "1.wav", noisePCM(1, 1600))
+	if err := os.Chmod(d.outDir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(d.outDir, 0o755) })
+
+	code, _, stderr := runCorpus("-mode", "listener", "-min-hours", "0", "-out", d.out, a)
+
+	if err := os.Chmod(d.outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code != 1 || !strings.Contains(stderr, d.outDir) {
+		t.Fatalf("exit = %d, stderr = %q; want 1 and the directory it cannot open, %s", code, stderr, d.outDir)
+	}
+	if entries, err := os.ReadDir(d.outDir); err != nil || len(entries) != 0 {
+		t.Fatalf("%s holds %d entries (%v) after the failure; want neither -out nor a partial corpus", d.outDir, len(entries), err)
+	}
+}
+
+// TestCorpusRemovesItsOutputWhenTheRenamesSyncFails fails if a build whose corpus is in place
+// exits 1 with it left there when the sync that makes the rename durable fails.
+func TestCorpusRemovesItsOutputWhenTheRenamesSyncFails(t *testing.T) {
+	d := newCorpusDirs(t)
+	a := filepath.Join(d.in, "a")
+	writeListenerWAV(t, a, "1.wav", noisePCM(1, 1600))
+	synced := false
+	before := corpusSync
+	corpusSync = func(f *os.File) error {
+		if f.Name() == d.outDir {
+			if _, err := os.Stat(d.out); err != nil {
+				t.Errorf("-out's directory synced before -out was in place: %v", err)
+			}
+			synced = true
+			return fmt.Errorf("injected sync failure")
+		}
+		return before(f)
+	}
+	t.Cleanup(func() { corpusSync = before })
+
+	code, _, stderr := runCorpus("-mode", "listener", "-min-hours", "0", "-out", d.out, a)
+
+	if !synced {
+		t.Fatal("the build never synced -out's directory")
+	}
+	if code != 1 || !strings.Contains(stderr, "injected sync failure") {
+		t.Fatalf("exit = %d, stderr = %q; want 1 and the sync's failure", code, stderr)
+	}
+	if entries, err := os.ReadDir(d.outDir); err != nil || len(entries) != 0 {
+		t.Fatalf("%s holds %d entries (%v) after the failure; want neither -out nor a partial corpus", d.outDir, len(entries), err)
+	}
+}
+
+// TestCorpusReadsInputsGivenThroughASymbolicLink fails if either corpus finds no WAV in an input
+// directory given as a symbolic link to it, which a directory walk does not follow.
+func TestCorpusReadsInputsGivenThroughASymbolicLink(t *testing.T) {
+	link := func(t *testing.T, target, name string) string {
+		t.Helper()
+		path := filepath.Join(filepath.Dir(target), name)
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	t.Run("listener", func(t *testing.T) {
+		d := newCorpusDirs(t)
+		a := filepath.Join(d.in, "a")
+		writeListenerWAV(t, a, "1.wav", noisePCM(1, 1600))
+		writeListenerWAV(t, a, "2.wav", noisePCM(2, 800))
+
+		code, _, stderr := runCorpus("-mode", "listener", "-min-hours", "0", "-out", d.out, link(t, a, "a-link"))
+
+		if code != 0 {
+			t.Fatalf("exit = %d, stderr = %q; want 0", code, stderr)
+		}
+		if got, err := streams(d.out); err != nil || len(got) != 1 || len(got[0]) != 2 {
+			t.Fatalf("the corpus holds %v (%v); want one stream of a's two files", got, err)
+		}
+	})
+	t.Run("transcript", func(t *testing.T) {
+		d := newCorpusDirs(t)
+		bg, clips := writeTranscriptInputs(t, d.in, []int{16000, 16000}, callClipLengths(transcriptMinimumCalls, 300))
+
+		makeTranscriptCorpus(t, d.out, link(t, bg, "background-link"), link(t, clips, "clips-link"))
+
+		if n := len(corpusCalls(t, d.out)); n != transcriptMinimumCalls {
+			t.Fatalf("calls.json holds %d calls; want %d", n, transcriptMinimumCalls)
+		}
+	})
 }
 
 // TestMeasureCorpusHelpGivesTheFewestCalls fails if the builder's help does not say that -calls

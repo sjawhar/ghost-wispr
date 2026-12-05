@@ -511,8 +511,9 @@ func (w *timelineWriter) close() error {
 
 // corpusPaths resolves out and the inputs before anything is read. It refuses an out that exists
 // or whose directory does not, an out that lies in an input, an input that is not a directory, and
-// two inputs of which one lies in the other, after symbolic links. It returns out and each input
-// absolute, as the corpus and its manifest name them.
+// two inputs of which one lies in the other, after symbolic links. It returns out absolute, and
+// each input with its symbolic links followed, as the build reads it and the manifest names it: a
+// directory walk does not follow a symbolic link given as its root.
 func corpusPaths(out string, inputs []string) (string, []string, error) {
 	absOut, err := filepath.Abs(out)
 	if err != nil {
@@ -552,7 +553,7 @@ func corpusPaths(out string, inputs []string) (string, []string, error) {
 			}
 		}
 	}
-	return absOut, absInputs, nil
+	return absOut, realInputs, nil
 }
 
 // pathWithin says whether path is dir or lies under it; both are clean and absolute.
@@ -605,12 +606,22 @@ func shellWord(s string) string {
 // process could between the build's check and its write.
 var corpusChecked func()
 
+// corpusSync syncs a file or directory of a corpus to the disk; a test replaces it to fail.
+var corpusSync = (*os.File).Sync
+
 // writeCorpusDir makes out with what write puts in the directory it is given. write fills a new
 // directory beside out, out.partial-*, which is renamed to out once write succeeds, so a run that
 // fails leaves no out; a run that is killed can leave the partial directory. The rename never
 // replaces anything (renameNoReplace): a directory that appeared at out after the build found out
-// absent stays as it is, and the build fails.
+// absent stays as it is, and the build fails. out's directory is opened before anything is
+// written, to sync the rename to the disk at the end: a directory the build cannot open fails it
+// before the corpus is in place, and a sync that fails removes the corpus it put there.
 func writeCorpusDir(out string, write func(dir string) error) error {
+	parent, err := os.Open(filepath.Dir(out))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parent.Close() }()
 	if corpusChecked != nil {
 		corpusChecked()
 	}
@@ -623,7 +634,7 @@ func writeCorpusDir(out string, write func(dir string) error) error {
 		err = os.Chmod(dir, 0o755)
 	}
 	if err == nil {
-		err = syncDir(dir, (*os.File).Sync)
+		err = syncDir(dir, corpusSync)
 	}
 	if err == nil {
 		err = renameNoReplace(dir, out)
@@ -637,7 +648,11 @@ func writeCorpusDir(out string, write func(dir string) error) error {
 		_ = os.RemoveAll(dir)
 		return err
 	}
-	return syncDir(filepath.Dir(out), (*os.File).Sync)
+	if err := corpusSync(parent); err != nil {
+		_ = os.RemoveAll(out)
+		return fmt.Errorf("sync %s: %w; the corpus is removed: build it again", filepath.Dir(out), err)
+	}
+	return nil
 }
 
 // createCorpusFile creates path, which must not exist, for a buffered write.
