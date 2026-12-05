@@ -2152,6 +2152,14 @@ def curl(args):
     if not running():
         return refuse_connection()
     path = url.split("8080", 1)[1]
+    # cleanup-status-release and cleanup-list-release: once the person armed it (state
+    # replace-at-status or replace-at-list), the next GET /api/status, or GET /api/sessions?..., replaces
+    # the build by the release before it answers: a replacement inside the exit's cleanup, after its
+    # first read of the unit (Sol's review of #245 at 071a736e).
+    for arm, wanted in (("replace-at-status", path == "/api/status"), ("replace-at-list", path.startswith("/api/sessions?"))):
+        if method == "GET" and wanted and read(arm, "").strip() == "armed":
+            write(arm, "done\n")
+            replace_unit(RELEASE_UNIT)
     if method == "GET" and path == "/api/status":
         state = level()
         paused = state != "recording"
@@ -2817,6 +2825,9 @@ if [[ \${1:-} == light-state && \${2:-} == --led && \${3:-} == 2 ]]; then
   fi
   exit 0
 fi
+# The command line of the process that launched this binary, as it reads while this runs
+# (expect_no_secret_in_launcher).
+[[ -z \${GW_FAKE_STATE:-} ]] || { tr '\0' ' ' <"/proc/\$PPID/cmdline"; printf '\n'; } >>"\$GW_FAKE_STATE/launcher.log" 2>/dev/null
 exec python3 $(printf '%q' "$fakepi") binary "\$@"
 EOF
   chmod +x "$1"
@@ -2956,7 +2967,12 @@ launch_person() {
         'PERSON: Does the Jabra'*)
           # ring-release: at the first ring question, the build's unit ends and the release starts in
           # its place; the person's answer, maybe, ends the step, whose exit then finds the release.
-          if [[ $scenario == *ring-release* && ! -e $dir/state/ring-released ]]; then
+          if [[ $scenario == *cleanup-status-release* && ! -e $dir/state/replace-at-status ]]; then
+            # cleanup-status-release: the answer, maybe, ends the step; its exit's first read of
+            # /api/status then finds the release in the build's place.
+            printf 'armed\n' >"$dir/state/replace-at-status"
+            printf 'maybe\n' >&9
+          elif [[ $scenario == *ring-release* && ! -e $dir/state/ring-released ]]; then
             : >"$dir/state/ring-released"
             "${fake[@]}" release-again
             printf 'maybe\n' >&9
@@ -2980,7 +2996,12 @@ launch_person() {
           # terminal closing or a kill does: the driver and its subshells, whose command lines name
           # this case's reading text. (SIGINT cannot reach a driver this test starts in the
           # background, which bash starts with SIGINT ignored.)
-          if [[ $scenario == *term-readers* ]]; then
+          # cleanup-list-release: the same, and the exit's first list of the sessions finds the release in
+          # the build's place.
+          if [[ $scenario == *cleanup-list-release* ]]; then
+            printf 'armed\n' >"$dir/state/replace-at-list"
+            pkill -TERM -f -- "--read-text $dir/read.txt"
+          elif [[ $scenario == *term-readers* ]]; then
             pkill -TERM -f -- "--read-text $dir/read.txt"
           else
             "${fake[@]}" read "$dir/read.txt" && printf 'done\n' >&9
@@ -3058,6 +3079,21 @@ expect_builds() {
   fi
   others=$(grep -v -- "^$2 $3 " "$log")
   [[ -z $others ]] || check_failed "$1: the driver ran a binary other than the $2 build with $3: $(tr '\n' '|' <<<"$others")"
+}
+
+# expect_no_secret_in_launcher NAME: no secret of the .env (the Dispatch token, the Deepgram key) is
+# in the command line of the process that launched the unit's binary in NAME, as the fake binary
+# read it while it ran (launcher.log; for a test agent, timeout, which waits on it). A log with no
+# line shows no launcher at all, so it fails.
+expect_no_secret_in_launcher() {
+  local log="$root/$1/state/launcher.log"
+  if [[ ! -s $log ]]; then
+    check_failed "$1: the fake binary logged no launcher, so whether a secret was in its command line is not shown"
+    return
+  fi
+  if grep -Fq -e good-token -e example-not-a-key -- "$log"; then
+    check_failed "$1: a secret of the unit's environment was in its binary's launcher's command line: $(grep -F -e good-token -e example-not-a-key -- "$log" | head -c 600)"
+  fi
 }
 
 # expect_restored NAME: the .env is byte for byte the original, in its mode, the saved capture state
@@ -3469,6 +3505,7 @@ check_agent_cases() {
   local scenario
   expect_rc agent-unit 0
   expect_builds agent-unit branch unit-settings
+  expect_no_secret_in_launcher agent-unit
   for scenario in speech-tail hidden-speech no-sound no-words pass; do
     [[ -s $root/agent-$scenario/state/recordings ]] || check_failed "agent-$scenario: no rig recording was made"
     if fake_overran "agent-$scenario"; then
@@ -3884,6 +3921,17 @@ launch_person echo-unit-clock pass,clock-replace-release -- $echo_args $unit_fla
 branch_env[holders-unit-collide]=$'GHOST_WISPR_VOICE_ENABLED=true\nunit_binary='"$root/holders-unit-collide/deploy/ghost-wispr"
 # shellcheck disable=SC2086
 launch holders-unit-collide pass '' -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4 $unit_flag
+# A replacement inside the exit's cleanup, after its first read of the unit (Sol's review of #245 at
+# 071a736e): states, found listening, stopped at its first ring question, replaced at the cleanup's
+# first read of /api/status; measure-echo stopped while the readers read, replaced at the cleanup's
+# first list of the sessions.
+branch_env[states-unit-cleanup-status]=$states_settings
+initial_saved[states-unit-cleanup-status]=2
+branch_env[echo-unit-cleanup-list]=GHOST_WISPR_VOICE_ENABLED=true
+# shellcheck disable=SC2086
+launch_person states-unit-cleanup-status pass,cleanup-status-release -- $states_args $unit_flag
+# shellcheck disable=SC2086
+launch_person echo-unit-cleanup-list pass,cleanup-list-release -- $echo_args $unit_flag
 
 # barge-in: a pass; the stop rule off (the negative control); answers too short to count; a
 # backchannel that stops speech. Each answer but barge-short's ends from the step's clips
@@ -4971,6 +5019,26 @@ expect_rc first-audio-unit-config 0
 expect_line first-audio-unit-config "PASS: tts-first-audio deepgram/aura-2-thalia-en (the unit's tts.model): median 251 ms to the first frame, at most 700 ms"
 expect_no_line first-audio-unit-config 'vertex-us/'
 expect_builds first-audio-unit-config branch unit-settings
+# A replacement inside the exit's cleanup: it is read right before each resume, close or deletion;
+# what answers is never resumed, closed or deleted from.
+[[ $(cat "$root/states-unit-cleanup-status/state/replace-at-status" 2>/dev/null) == 'done' ]] \
+  || check_failed "states-unit-cleanup-status: the fake never replaced the unit at the cleanup's read of /api/status, so the case shows nothing"
+[[ $(cat "$root/echo-unit-cleanup-list/state/replace-at-list" 2>/dev/null) == 'done' ]] \
+  || check_failed "echo-unit-cleanup-list: the fake never replaced the unit at the cleanup's list of the sessions, so the case shows nothing"
+for pair in 'states-unit-cleanup-status POST http://127.0.0.1:8080/api/pause' 'echo-unit-cleanup-list '; do
+  read -r name want <<<"$pair"
+  after=$(sed -n '/^-- replaced by /,$p' "$root/$name/state/curl.log" 2>/dev/null | grep -E '^(POST|PUT|PATCH|DELETE) ')
+  [[ $after == "$want" ]] \
+    || check_failed "$name: after the release took the build's place, the driver sent [$(tr '\n' '|' <<<"$after")], want [$want]"
+  expect_rc "$name" 1
+done
+expect_line states-unit-cleanup-status 'FAIL: restore: ghost-wispr-branch.service restarted or ended during the run (process '
+expect_line echo-unit-cleanup-list 'FAIL: measure-echo: cleanup: ghost-wispr-branch.service restarted or ended during the run (process '
+expect_line echo-unit-cleanup-list 'FAIL: measure-echo: the test sessions echo-'
+# No secret of the unit's environment in a command line: the launcher of the build's binary (its
+# parent, which for a test agent is timeout, waiting while it runs) holds none.
+expect_no_secret_in_launcher joined-unit
+expect_no_secret_in_launcher holders-unit
 
 # wake-sound.
 expect_rc wake 0

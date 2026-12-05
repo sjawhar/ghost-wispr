@@ -869,8 +869,8 @@ binary, `$XDG_RUNTIME_DIR/ghost-wispr-branch/env` (mode 0600), and the unit read
 `.env`. Neither `.env` nor `ghost-wispr.service` gets them. Each run writes the file again, empty
 without `--env`, so no earlier run's setting reaches the build; a reboot clears it with the binary.
 Before it reads the run, the script refuses, with exit status 2, a key that is not a plain name
-(letters, digits and `_`, not first a digit) and a value with a line break. It prints the keys,
-never a value.
+(letters, digits and `_`, not first a digit), a value with a line break, and a value that is not
+UTF-8 text, which systemd's environment file cannot hold. It prints the keys, never a value.
 
 With `gh`, the script reads the run. It downloads the run's artifact and checks
 `ghost-wispr-linux-arm64` against the artifact's `ghost-wispr-linux-arm64.sha256`. Over SSH as
@@ -923,7 +923,8 @@ end, whatever the result, it puts capture back through the API alone (`POST /api
 that the saved capture state, `.env` and the unit's process are as it found them. If the unit
 restarted or ended during the run, what answers on the API is another process (when the build's
 unit ends, `branch-run.sh` starts the release again at the same address), and the exit leaves it
-alone: it never resumes or closes it, nor deletes its sessions, and fails. It only pauses it when it
+alone: it never resumes or closes it, nor deletes its sessions, and fails. It reads the unit at its
+start and again right before each resume, close and deletion. It only pauses what answers when it
 captures, since the run's resume is saved and a new process starts capturing from it; a pause opens
 no microphone. A step that reads the journal reads the unit's own
 (`_SYSTEMD_USER_UNIT=ghost-wispr-branch.service`), from when its process started
@@ -931,18 +932,19 @@ no microphone. A step that reads the journal reads the unit's own
 `play-sound`, `issue-holder`, `tts-first-audio`, and the test agents `agent-probe` and
 `joined-probe`) run the build's own binary: the path of the unit's `ExecStart`, whose `pid` must be
 its main process, with that process's environment alone (`/proc/<MainPID>/environ`), every key
-kept, in `/opt/ghost-wispr`: a variable the driver's own shell holds, such as a token, never reaches
-it. Each setting the driver reads itself, such as `tts-first-audio`'s default model, `reach`'s
-Dispatch URL and token, the Envoy hub's URL and the sound devices, comes from that environment too,
-else from the config the unit loads (`GHOST_WISPR_CONFIG` in that environment, else
-`ghost-wispr.yaml`, a relative path in `/opt/ghost-wispr`) and its local settings file beside it,
-never from `.env`: a setting given with `--env` is the one it reads. The driver prints `UNKNOWN`
-before any change when the unit has no main process, its `ExecStart` is not one command, that
-command's `pid` is not the main process, its path holds no binary the driver can run, or the unit
-restarted or ended before the driver's first change, while it waited for a person (the rig prompt,
-`measure-echo`'s consent) or for its `/ws` subscription: the driver reads the unit last right before
-that change, after its clock. `listener-cpu`, and `scripted` with more than one `--engine`, need the
-unit restarted between their runs, so each prints `UNKNOWN` with `--unit`.
+kept, in `/opt/ghost-wispr`. That environment never passes through a command line: the driver's
+Python helper reads it and starts the binary with it. A variable the driver's own shell holds, such
+as a token, never reaches it. Each setting the driver reads itself, such as `tts-first-audio`'s
+default model, `reach`'s Dispatch URL and token, the Envoy hub's URL and the sound devices, comes
+from that environment too, else from the config the unit loads (`GHOST_WISPR_CONFIG` in that
+environment, else `ghost-wispr.yaml`, a relative path in `/opt/ghost-wispr`) and its local settings
+file beside it, never from `.env`: a setting given with `--env` is the one it reads. The driver
+prints `UNKNOWN` before any change when the unit has no main process, its `ExecStart` is not one
+command, that command's `pid` is not the main process, its path holds no binary the driver can run,
+or the unit restarted or ended before the driver's first change, while it waited for a person (the
+rig prompt, `measure-echo`'s consent) or for its `/ws` subscription: the driver reads the unit last
+right before that change, after its clock. `listener-cpu`, and `scripted` with more than one
+`--engine`, need the unit restarted between their runs, so each prints `UNKNOWN` with `--unit`.
 
 Read the run's unit, or end it before its 2 hours:
 

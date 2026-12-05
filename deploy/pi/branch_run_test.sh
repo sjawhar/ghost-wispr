@@ -770,6 +770,18 @@ run_script "$run_id" --env $'GHOST_WISPR_NOTE=first part sentinel-8r\rsecond par
 [[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "a value with a carriage return reached the Pi or GitHub"
 ! grep -Fq 'sentinel-8r' "$work/out" || fail "the refusal of a value with a carriage return printed the value: $(<"$work/out")"
 grep -Fq 'its value holds a line break' "$work/out" || fail "the refusal of a carriage return does not say the value holds a line break: $(<"$work/out")"
+# A value that is not UTF-8 text, which systemd's environment file refuses after the release stopped
+# (Sol's review of #245 at 071a736e).
+rc=0
+run_script "$run_id" --env $'GHOST_WISPR_NOTE=caf\xe9 sentinel-u8' || rc=$?
+((rc == 2)) || fail "[a value that is not UTF-8]: exit $rc, want 2: $(<"$work/out")"
+[[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "a value that is not UTF-8 reached the Pi or GitHub"
+! grep -Fq 'sentinel-u8' "$work/out" || fail "the refusal of a value that is not UTF-8 printed the value: $(<"$work/out")"
+grep -Fq 'its value is not UTF-8 text' "$work/out" || fail "the refusal does not say the value is not UTF-8 text: $(<"$work/out")"
+# Its control: UTF-8 text that is not ASCII is accepted.
+rc=0
+run_script "$run_id" --env 'GHOST_WISPR_NOTE=café ✓' || rc=$?
+! grep -Fq 'not UTF-8' "$work/out" || fail "UTF-8 text that is not ASCII was refused as not UTF-8: $(<"$work/out")"
 
 start_case 'a usage error changes nothing'
 for args in '' '--run' '--bogus' 'abc' '12 34' '12;id' '-1' '1234567890 --env' '--env=GHOST_WISPR_X=1 1234567890'; do

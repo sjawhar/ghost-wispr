@@ -28,8 +28,8 @@
 # writes again, empty without --env, so no earlier run's setting reaches the build. The unit reads
 # that file after /opt/ghost-wispr/.env (EnvironmentFile=, in order), so each of its settings wins
 # over the .env's; ghost-wispr.service and the .env never get them. Before GitHub and the Pi, the
-# script refuses a KEY that is not a plain name and a VALUE with a line break, and it prints the
-# keys, never a value.
+# script refuses a KEY that is not a plain name, a VALUE with a line break, and a VALUE that is not
+# UTF-8 text, which systemd's environment file refuses, and it prints the keys, never a value.
 #
 # Exit status: 0 when the build started, 1 when the run was refused or failed (the line says what,
 # if anything, changed), 2 for a usage error.
@@ -58,6 +58,10 @@ while (($# > 0)); do
         || usage_error "--env $(printf '%q' "$key"): not a plain name (letters, digits and _, not first a digit)"
       [[ $value != *$'\n'* && $value != *$'\r'* ]] \
         || usage_error "--env $key: its value holds a line break (a line feed or a carriage return), which a line of an environment file cannot hold"
+      command -v iconv >/dev/null \
+        || usage_error "--env $key: iconv, which checks that the value is UTF-8 text, is not installed"
+      printf '%s' "$value" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 \
+        || usage_error "--env $key: its value is not UTF-8 text, which systemd's environment file cannot hold"
       # shellcheck disable=SC2016 # sed's expression, not the shell's.
       escaped=$(printf '%s' "$value" | LC_ALL=C sed 's/[\\"`$]/\\&/g')
       settings+="$key=\"$escaped\""$'\n'

@@ -953,6 +953,60 @@ elif mode == "matched":
 EOF
 readonly mono_py
 
+# exec_py SOURCE DIR BINARY ARGS...: exec BINARY ARGS in DIR with an environment that never passes
+# through a command line nor through the driver's shell (unit_command): proc:PID, the environment
+# of process PID (/proc/PID/environ) alone, every entry as it holds it; or dotenv:PATH, its own with
+# PATH's assignments over it, read as systemd reads the .env for the release (each KEY=VALUE line,
+# export allowed, the last of each, surrounding quotes removed). PYTHONCOERCECLOCALE=0, which the
+# driver sets so that Python adds no LC_CTYPE of its own, is left out.
+read -r -d '' exec_py <<'EOF'
+import os
+import re
+import signal
+import sys
+
+source, directory, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+kind, _, where = source.partition(":")
+if kind == "proc":
+    env = {}
+    try:
+        with open("/proc/%s/environ" % where, "rb") as f:
+            data = f.read()
+    except OSError:
+        data = b""
+    for entry in data.split(b"\0"):
+        name, sep, value = entry.partition(b"=")
+        if sep and name:
+            env[name] = value
+    if not env:
+        sys.stderr.write("cannot read the environment of process %s, which runs %s\n" % (where, argv[0]))
+        sys.exit(1)
+else:
+    env = dict(os.environb)
+    env.pop(b"PYTHONCOERCECLOCALE", None)
+    with open(where, "rb") as f:
+        lines = f.read().split(b"\n")
+    for line in lines:
+        m = re.fullmatch(rb"[ \t\n\v\f\r]*(?:export[ \t\n\v\f\r]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)", line, re.S)
+        if not m:
+            continue
+        value = m.group(2)
+        q = re.fullmatch(rb'"(.*)"|\'(.*)\'', value, re.S)
+        if q:
+            value = q.group(1) if q.group(1) is not None else q.group(2)
+        env[m.group(1)] = value
+# Python ignores these; the binary gets them as the driver has them.
+for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+    signal.signal(sig, signal.SIG_DFL)
+try:
+    os.chdir(directory)
+    os.execve(argv[0], argv, env)
+except OSError as error:
+    sys.stderr.write("cannot run %s: %s\n" % (argv[0], error.strerror))
+    sys.exit(127)
+EOF
+readonly exec_py
+
 # start_mono_clock: the driver's clock coprocess, mono_clock.
 start_mono_clock() {
   coproc mono_clock { exec python3 -c "$mono_py" clock 2>/dev/null; }
@@ -1116,8 +1170,6 @@ attach_binary() {
   [[ $pid == "$main_pid" ]] \
     || unknown "$unit's ExecStart runs as process $pid, not its main process $main_pid; the driver changed nothing"
   [[ -x $path ]] || unknown "cannot run $path, the binary $unit runs; the driver changed nothing"
-  # env (set_unit_argv) would take a path with = for a setting.
-  [[ $path != *=* ]] || unknown "cannot run $path, the binary $unit runs: its path holds =; the driver changed nothing"
   unit_binary=$path
   unit_process=$main_pid
 }
@@ -1181,62 +1233,32 @@ select_config() {
   fi
 }
 
-# set_unit_argv: unit_argv, the command that runs the unit's binary as the unit runs it: in its
-# directory, with its environment's variables as env's arguments, so that no secret is on a command
-# line and none of them is a variable of the driver's own shell. For ghost-wispr.service, the
-# release's binary with the .env's variables over the driver's own environment. With --unit, the
-# binary the unit runs (attach_binary) with the environment of its main process (/proc/PID/environ)
-# alone, every key as the unit holds it (env -i), so that what a step runs itself (light-state,
-# play-sound, issue-holder, tts-first-audio, and the test agents agent-probe and joined-probe) is the
-# build's own, and a variable the driver holds and the unit does not, such as a token, never reaches
-# it. A process whose environment reads nothing runs nothing: it fails, with unit_argv_error.
-unit_argv=()
-unit_argv_error=
-set_unit_argv() {
-  local entry line name value
-  local -a environment=()
-  if [[ $attached == true ]]; then
-    while IFS= read -r -d '' entry; do
-      [[ $entry == ?*=* ]] && environment+=("$entry")
-    done 2>/dev/null <"/proc/$unit_process/environ"
-    if ((${#environment[@]} == 0)); then
-      unit_argv_error="cannot read the environment of $unit (process $unit_process), which runs $unit_binary"
-      return 1
-    fi
-    unit_argv=(env -i -C "$deploy_dir" -- "${environment[@]}" "$unit_binary")
-    return 0
-  fi
-  while IFS= read -r line || [[ -n $line ]]; do
-    [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
-    name=${BASH_REMATCH[2]}
-    value=${BASH_REMATCH[3]}
-    if [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]]; then
-      value=${BASH_REMATCH[1]}
-    fi
-    environment+=("$name=$value")
-  done <"$env_file"
-  unit_argv=(env -C "$deploy_dir" -- "${environment[@]}" "$binary")
-}
-
-# unit_command ARGS...: run the unit's binary as the unit runs it (set_unit_argv).
+# unit_command ARGS...: run the unit's binary as the unit runs it, in its directory, with its
+# environment, which passes through neither a command line nor the driver's shell: exec_py reads it
+# and execs the binary with it. For ghost-wispr.service, the release's binary with the .env's
+# variables over the driver's own environment. With --unit, the binary the unit runs (attach_binary)
+# with the environment of its main process (/proc/PID/environ) alone, every key as the unit holds
+# it, so that what a step runs itself (light-state, play-sound, issue-holder, tts-first-audio, and
+# the test agents agent-probe and joined-probe) is the build's own, and a variable the driver holds
+# and the unit does not, such as a token, never reaches it; a process whose environment reads
+# nothing runs nothing.
 unit_command() {
-  set_unit_argv || {
-    printf '%s\n' "$unit_argv_error" >&2
-    return 1
-  }
-  "${unit_argv[@]}" "$@"
+  "${unit_launcher[@]}" "$@"
 }
 
-# set_probe_argv: probe_argv, the command that runs a test agent (agent-probe, joined-probe): with
-# --unit the unit's own binary as the unit runs it (set_unit_argv), so that the agent is the build's;
-# else the release's binary with the driver's environment. It fails with unit_argv_error.
-probe_argv=()
-set_probe_argv() {
+# set_launchers: unit_launcher, unit_command's command before its arguments, and probe_launcher, a
+# test agent's (agent-probe, joined-probe): with --unit, unit_launcher, so that the agent is the
+# build's, with the unit's environment; else the release's binary with the driver's environment.
+# Neither holds a secret, so that a caller can run either under timeout, in the background.
+unit_launcher=()
+probe_launcher=()
+set_launchers() {
   if [[ $attached == true ]]; then
-    set_unit_argv || return 1
-    probe_argv=("${unit_argv[@]}")
+    unit_launcher=(env PYTHONCOERCECLOCALE=0 python3 -c "$exec_py" "proc:$unit_process" "$deploy_dir" "$unit_binary")
+    probe_launcher=("${unit_launcher[@]}")
   else
-    probe_argv=("$binary")
+    unit_launcher=(env PYTHONCOERCECLOCALE=0 python3 -c "$exec_py" "dotenv:$env_file" "$deploy_dir" "$binary")
+    probe_launcher=("$binary")
   fi
 }
 
@@ -1625,6 +1647,8 @@ restore_attached() {
     fi
     current=$(jq -r '.capture_state // empty' <<<"$status_json" 2>/dev/null)
     if [[ $found_capture == paused && $current != paused ]]; then
+      # The unit is read again right before each change: a request above may have outlived it.
+      unit_was_replaced 'restore:' && return 1
       if api_post /api/close >/dev/null; then
         pass 'restore: capture closed (POST /api/close), as the step found it'
       else
@@ -1633,6 +1657,7 @@ restore_attached() {
       fi
     elif [[ $found_capture == listening && $current != listening ]]; then
       # Closed, as by the Jabra's button: a resume and a pause bring it back to listening.
+      unit_was_replaced 'restore:' && return 1
       if api_post /api/resume >/dev/null && api_post /api/pause >/dev/null; then
         pass 'restore: capture resumed and paused again (POST /api/resume, POST /api/pause), to listening as the step found it'
       else
@@ -3264,8 +3289,7 @@ step_ask_agent() {
     cal_until+=("$(now_ms)")
   done
   probe_out="$work_dir/probe.out"
-  set_probe_argv || fail "ask-agent: $unit_argv_error"
-  timeout "$((answer_timeout + event_timeout * 4))" "${probe_argv[@]}" agent-probe --envoy "$envoy_url" \
+  timeout "$((answer_timeout + event_timeout * 4))" "${probe_launcher[@]}" agent-probe --envoy "$envoy_url" \
     --reply "$reply" --print --wait "$answer_timeout" >"$probe_out" 2>"$work_dir/probe.err" &
   probe_pid=$!
   probe_step registered $(($(now_ms) + event_timeout * 1000)) || fail "ask-agent: probe did not register: $(probe_says)"
@@ -3302,7 +3326,7 @@ step_ask_agent() {
   spoken1=$(mono_ms "$event_json")
   wait "$probe_pid" || fail "ask-agent: probe failed: $(probe_says)"
   probe_pid=
-  "${probe_argv[@]}" agent-probe --envoy "$envoy_url" --reply "$reply" --tell "$tell" --tell-to "$pi_session" \
+  "${probe_launcher[@]}" agent-probe --envoy "$envoy_url" --reply "$reply" --tell "$tell" --tell-to "$pi_session" \
     --wait "$event_timeout" >"$work_dir/tell.out" 2>"$work_dir/tell.err" \
     || fail 'ask-agent: unsolicited send failed'
   wait_for_event voice_answer_ready 2 $(($(now_ms) + answer_timeout * 1000)) || fail 'ask-agent: no answer-ready event for the unsolicited message'
@@ -3416,10 +3440,9 @@ step_joined() {
   pass "joined: the join message names the unit's Envoy session and teaches the floor protocol"
 
   probe_out="$work_dir/probe.out"
-  set_probe_argv || fail "joined: $unit_argv_error"
   # With --unit, the agent runs with the unit's environment alone, which holds that token as it does.
   auth=$(env_value GHOST_WISPR_AUTH_TOKEN 2>/dev/null) || auth=
-  GHOST_WISPR_AUTH_TOKEN=$auth timeout $((answer_timeout + 4 * event_timeout)) "${probe_argv[@]}" joined-probe \
+  GHOST_WISPR_AUTH_TOKEN=$auth timeout $((answer_timeout + 4 * event_timeout)) "${probe_launcher[@]}" joined-probe \
     --envoy "$envoy_url" --invitation "$work_dir/join.txt" --timeout "$answer_timeout" \
     >"$probe_out" 2>"$work_dir/probe.err" &
   probe_pid=$!
@@ -4953,6 +4976,15 @@ step_measure_echo() {
   fi
 }
 
+# echo_sessions_left: measure-echo's cleanup on a replaced unit (unit_was_replaced): list the
+# sessions, a read, never delete one, and name the step's test sessions left for deletion by hand.
+# shellcheck disable=SC2329 # The EXIT trap calls it, through echo_cleanup.
+echo_sessions_left() {
+  new_sessions || :
+  printf 'FAIL: %s: the test sessions %s remain, or the unit'"'"'s sessions cannot be listed; delete each by hand: curl --request DELETE %s/api/sessions/ID\n' \
+    "$step" "${new_ids[*]:-}" "$api"
+}
+
 # echo_cleanup: on every exit once measure-echo has begun: pause capture, which ends any test
 # session, and put it back as the step found it; delete every test session the step has not, and
 # name each ordinary session that started during the run, which it leaves; and read that capture,
@@ -4961,12 +4993,9 @@ step_measure_echo() {
 # unknown, which would end the exit.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 echo_cleanup() {
-  local result=0 id status_json current
+  local result=0 i id status_json current
   if unit_was_replaced "$step: cleanup:"; then
-    # Its sessions are only listed: the test sessions the step opened stay, for deletion by hand.
-    new_sessions || :
-    printf 'FAIL: %s: the test sessions %s remain, or the unit'"'"'s sessions cannot be listed; delete each by hand: curl --request DELETE %s/api/sessions/ID\n' \
-      "$step" "${new_ids[*]:-}" "$api"
+    echo_sessions_left
     return 1
   fi
   if status_json=$(api_status 2>/dev/null); then
@@ -4981,6 +5010,11 @@ echo_cleanup() {
     fi
     current=$(jq -r '.capture_state // empty' <<<"$status_json" 2>/dev/null)
     if [[ $found_capture == paused && $current == listening ]]; then
+      # The unit is read again right before each change: a request above may have outlived it.
+      if unit_was_replaced "$step: cleanup:"; then
+        echo_sessions_left
+        return 1
+      fi
       if api_post /api/close >/dev/null; then
         pass "$step: cleanup: capture closed (POST /api/close), as the step found it"
       else
@@ -4990,6 +5024,10 @@ echo_cleanup() {
     elif [[ $found_capture == listening && $current == paused ]]; then
       # Closed by the Jabra's button: a resume and a pause bring it back to listening. The resume
       # is a test span too, so any session it opens keeps its words on the unit; it is deleted below.
+      if unit_was_replaced "$step: cleanup:"; then
+        echo_sessions_left
+        return 1
+      fi
       if api_post "$echo_resume" >/dev/null && api_post /api/pause >/dev/null; then
         pass "$step: cleanup: capture resumed as a test span and paused again (POST $echo_resume, POST /api/pause), to listening as the step found it"
       else
@@ -5002,7 +5040,12 @@ echo_cleanup() {
     result=1
   fi
   if new_sessions; then
-    for id in "${new_ids[@]}"; do
+    for ((i = 0; i < ${#new_ids[@]}; i++)); do
+      id=${new_ids[i]}
+      if unit_was_replaced "$step: cleanup:"; then
+        echo_sessions_left
+        return 1
+      fi
       if delete_session "$id"; then
         deleted_sessions=$((deleted_sessions + 1))
         pass "$step: cleanup: deleted test session $id"
@@ -5037,6 +5080,7 @@ if [[ $attached == true ]]; then
   attach_binary
 fi
 select_config
+set_launchers
 
 if [[ $changes_unit == false ]]; then
   case $step in
