@@ -338,23 +338,37 @@ func setCorpusChecked(t *testing.T, f func()) {
 }
 
 // TestCorpusRefusesAnInputChangedAfterItsCheck fails if a build writes an input that changed
-// after the build checked it, even one that keeps its length, or leaves anything at -out when it
-// refuses it. Either corpus re-reads its speech to write it.
+// after the build checked it, even one that keeps its length; or puts a transcript corpus in place
+// after a clip changed, even a clip that no call holds, since the build chose the calls' clips
+// from all of them; or leaves anything at -out when it refuses.
 func TestCorpusRefusesAnInputChangedAfterItsCheck(t *testing.T) {
-	for _, mode := range []string{"listener", "transcript"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, input, file string
+	}{
+		{"listener speech", "listener", "background", "01.wav"},
+		{"transcript background", "transcript", "background", "01.wav"},
+		{"transcript clip a call holds", "transcript", "clips", "000.wav"},
+		// Of the 201 clips, the 200 calls hold the first 200: the k'th call holds clip k*201/200.
+		{"transcript clip no call holds", "transcript", "clips", "200.wav"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			d := newCorpusDirs(t)
-			bg, clips := writeTranscriptInputs(t, d.in, []int{16000, 16000}, []int{300})
-			changed := filepath.Join(bg, "01.wav")
+			bg, clips := writeTranscriptInputs(t, d.in, []int{16000, 16000}, callClipLengths(transcriptMinimumCalls+1, 300))
+			dir := filepath.Join(d.in, tc.input)
+			changed := filepath.Join(dir, tc.file)
+			checked, err := local.ReadWAV(changed)
+			if err != nil {
+				t.Fatal(err)
+			}
 			ran := false
 			setCorpusChecked(t, func() {
 				// The same number of samples, others than the build checked.
-				writeListenerWAV(t, bg, "01.wav", noisePCM(99, 16000))
+				writeListenerWAV(t, dir, tc.file, noisePCM(99, len(checked)))
 				ran = true
 			})
 			args := []string{"-mode", "listener", "-min-hours", "0", "-out", d.out, bg}
-			if mode == "transcript" {
-				args = []string{"-mode", "transcript", "-background", bg, "-clips", clips, "-calls", "1", "-min-hours", "0", "-out", d.out}
+			if tc.mode == "transcript" {
+				args = []string{"-mode", "transcript", "-background", bg, "-clips", clips, "-min-hours", "0", "-out", d.out}
 			}
 
 			code, _, stderr := runCorpus(args...)
@@ -434,6 +448,16 @@ func writeTranscriptInputs(t *testing.T, in string, background, clips []int) (ba
 	return backgroundDir, clipsDir
 }
 
+// callClipLengths is the lengths of n call clips, from base samples up and varied, so that a clip
+// out of place shows.
+func callClipLengths(n, base int) []int {
+	lengths := make([]int, n)
+	for k := range lengths {
+		lengths[k] = base + k%13*10
+	}
+	return lengths
+}
+
 // backgroundPCM is the background writeTranscriptInputs writes for lengths, as one timeline.
 func backgroundPCM(lengths []int) []int16 {
 	var pcm []int16
@@ -494,14 +518,14 @@ func makeTranscriptCorpus(t *testing.T, out, background, clips string, args ...s
 // call's clip exactly, sample for sample, when the timeline spans several files and each call
 // crosses from one file into the next.
 func TestCorpusTranscriptCallsHoldTheirClipsAcrossFiles(t *testing.T) {
-	const fileSamples = 3001
+	const fileSamples = 30001
 	setCorpusFileSamples(t, fileSamples)
 	d := newCorpusDirs(t)
 	// Each clip is longer than a file, so each call crosses at least one boundary between files.
-	clipLengths := []int{3100, 3350, 3600, 3233, 4000}
+	clipLengths := callClipLengths(transcriptMinimumCalls, fileSamples+1)
 	bg, clips := writeTranscriptInputs(t, d.in, []int{16000, 24000, 8000}, clipLengths)
 
-	makeTranscriptCorpus(t, d.out, bg, clips, "-calls", "5")
+	makeTranscriptCorpus(t, d.out, bg, clips)
 
 	timeline, lengths := corpusTimeline(t, d.out)
 	if len(lengths) < 2 {
@@ -532,10 +556,10 @@ func TestCorpusTranscriptCallsHoldTheirClipsAcrossFiles(t *testing.T) {
 // puts a call inside another, or does not spread the calls evenly through the background.
 func TestCorpusTranscriptInsertsCallsEvenlyBetweenSilences(t *testing.T) {
 	d := newCorpusDirs(t)
-	background, clipLengths := []int{16000, 24000, 8000}, []int{300, 450, 700, 520, 610}
+	background, clipLengths := []int{16000, 24000, 8000}, callClipLengths(transcriptMinimumCalls, 300)
 	bg, clips := writeTranscriptInputs(t, d.in, background, clipLengths)
 
-	makeTranscriptCorpus(t, d.out, bg, clips, "-calls", "5")
+	makeTranscriptCorpus(t, d.out, bg, clips)
 
 	timeline, _ := corpusTimeline(t, d.out)
 	spans := corpusCalls(t, d.out)
@@ -573,14 +597,11 @@ func TestCorpusTranscriptInsertsCallsEvenlyBetweenSilences(t *testing.T) {
 }
 
 // TestCorpusTranscriptWritesCallsTheMeasurementReads fails if measure wake -mode transcript's own
-// reader (readExpectedCalls) refuses the calls.json of a corpus built with the default -calls, or
-// if a call it reads does not hold its clip.
+// reader (readExpectedCalls) refuses the calls.json of a corpus built with the default -calls, the
+// fewest calls the builder takes, or if a call it reads does not hold its clip.
 func TestCorpusTranscriptWritesCallsTheMeasurementReads(t *testing.T) {
 	d := newCorpusDirs(t)
-	clipLengths := make([]int, transcriptMinimumCalls)
-	for k := range clipLengths {
-		clipLengths[k] = 80 + k%13*10
-	}
+	clipLengths := callClipLengths(transcriptMinimumCalls, 80)
 	bg, clips := writeTranscriptInputs(t, d.in, []int{16000, 16000, 16000}, clipLengths)
 
 	makeTranscriptCorpus(t, d.out, bg, clips)
@@ -604,9 +625,9 @@ func TestCorpusTranscriptWritesCallsTheMeasurementReads(t *testing.T) {
 func TestCorpusTranscriptManifestSaysWhichClipWentWhere(t *testing.T) {
 	d := newCorpusDirs(t)
 	background := []int{16000, 24000, 8000}
-	bg, clips := writeTranscriptInputs(t, d.in, background, []int{300, 310, 320, 330, 340, 350, 360})
+	bg, clips := writeTranscriptInputs(t, d.in, background, callClipLengths(350, 300))
 
-	makeTranscriptCorpus(t, d.out, bg, clips, "-calls", "3")
+	makeTranscriptCorpus(t, d.out, bg, clips)
 
 	var manifest struct {
 		Mode  string `json:"mode"`
@@ -621,8 +642,8 @@ func TestCorpusTranscriptManifestSaysWhichClipWentWhere(t *testing.T) {
 	decodeCorpusJSON(t, filepath.Join(d.out, "manifest.json"), &manifest)
 	spans := corpusCalls(t, d.out)
 	timeline, _ := corpusTimeline(t, d.out)
-	if manifest.Mode != "transcript" || len(manifest.Calls) != 3 || len(spans) != 3 {
-		t.Fatalf("manifest has mode %q and %d calls, calls.json %d; want transcript and 3 each", manifest.Mode, len(manifest.Calls), len(spans))
+	if n := transcriptMinimumCalls; manifest.Mode != "transcript" || len(manifest.Calls) != n || len(spans) != n {
+		t.Fatalf("manifest has mode %q and %d calls, calls.json %d; want transcript and %d each", manifest.Mode, len(manifest.Calls), len(spans), n)
 	}
 	used := map[string]bool{}
 	inserted := 0 // the samples of the calls before, with their silences
@@ -659,11 +680,11 @@ func TestCorpusTranscriptManifestSaysWhichClipWentWhere(t *testing.T) {
 // the same inputs differ in any byte.
 func TestCorpusTranscriptIsTheSameForTheSameInputs(t *testing.T) {
 	d := newCorpusDirs(t)
-	bg, clips := writeTranscriptInputs(t, d.in, []int{16000, 8000}, []int{300, 400, 500, 600})
+	bg, clips := writeTranscriptInputs(t, d.in, []int{16000, 8000}, callClipLengths(transcriptMinimumCalls+1, 300))
 	again := filepath.Join(d.outDir, "again")
 
-	makeTranscriptCorpus(t, d.out, bg, clips, "-calls", "3")
-	makeTranscriptCorpus(t, again, bg, clips, "-calls", "3")
+	makeTranscriptCorpus(t, d.out, bg, clips)
+	makeTranscriptCorpus(t, again, bg, clips)
 
 	if !maps.Equal(snapshot(t, d.out), snapshot(t, again)) {
 		t.Fatal("two builds from the same inputs differ")
@@ -680,37 +701,39 @@ func TestCorpusTranscriptRefusesWithoutWriting(t *testing.T) {
 		build func(t *testing.T, in string) (args []string, want string)
 	}{
 		{"fewer clips than calls", func(t *testing.T, in string) ([]string, string) {
-			bg, clips := writeTranscriptInputs(t, in, []int{16000}, []int{300, 300, 300, 300})
-			return []string{"-background", bg, "-clips", clips, "-calls", "5"}, "fewer than -calls 5"
+			bg, clips := writeTranscriptInputs(t, in, []int{16000}, callClipLengths(transcriptMinimumCalls-1, 300))
+			return []string{"-background", bg, "-clips", clips}, fmt.Sprintf("fewer than -calls %d", transcriptMinimumCalls)
 		}},
 		{"too little background", func(t *testing.T, in string) ([]string, string) {
 			// 1 s of background, and 0.001 h is 3.6 s.
-			bg, clips := writeTranscriptInputs(t, in, []int{16000}, []int{300, 300, 300})
-			return []string{"-background", bg, "-clips", clips, "-calls", "3", "-min-hours", "0.001"}, "fewer than -min-hours 0.001"
+			bg, clips := writeTranscriptInputs(t, in, []int{16000}, callClipLengths(transcriptMinimumCalls, 300))
+			return []string{"-background", bg, "-clips", clips, "-min-hours", "0.001"}, "fewer than -min-hours 0.001"
 		}},
 		{"background of another format", func(t *testing.T, in string) ([]string, string) {
-			bg, clips := writeTranscriptInputs(t, in, []int{16000}, []int{300, 300, 300})
-			return []string{"-background", bg, "-clips", clips, "-calls", "3"}, convertHint(writeWrongFormat(t, bg, "01.wav"))
+			bg, clips := writeTranscriptInputs(t, in, []int{16000}, callClipLengths(transcriptMinimumCalls, 300))
+			return []string{"-background", bg, "-clips", clips}, convertHint(writeWrongFormat(t, bg, "01.wav"))
 		}},
 		{"clip of another format", func(t *testing.T, in string) ([]string, string) {
-			bg, clips := writeTranscriptInputs(t, in, []int{16000}, []int{300, 300, 300})
-			return []string{"-background", bg, "-clips", clips, "-calls", "3"}, convertHint(writeWrongFormat(t, clips, "003.wav"))
+			bg, clips := writeTranscriptInputs(t, in, []int{16000}, callClipLengths(transcriptMinimumCalls, 300))
+			return []string{"-background", bg, "-clips", clips}, convertHint(writeWrongFormat(t, clips, "003.wav"))
 		}},
 		{"empty clip", func(t *testing.T, in string) ([]string, string) {
-			bg, clips := writeTranscriptInputs(t, in, []int{16000}, []int{300, 0, 300})
-			return []string{"-background", bg, "-clips", clips, "-calls", "3"}, filepath.Join(clips, "001.wav") + " holds no audio"
+			clipLengths := callClipLengths(transcriptMinimumCalls, 300)
+			clipLengths[1] = 0
+			bg, clips := writeTranscriptInputs(t, in, []int{16000}, clipLengths)
+			return []string{"-background", bg, "-clips", clips}, filepath.Join(clips, "001.wav") + " holds no audio"
 		}},
 		{"background with no speech", func(t *testing.T, in string) ([]string, string) {
-			bg, clips := writeTranscriptInputs(t, in, []int{0, 0}, []int{300})
-			return []string{"-background", bg, "-clips", clips, "-calls", "1", "-min-hours", "0"}, "holds no speech"
+			bg, clips := writeTranscriptInputs(t, in, []int{0, 0}, callClipLengths(transcriptMinimumCalls, 300))
+			return []string{"-background", bg, "-clips", clips, "-min-hours", "0"}, "holds no speech"
 		}},
 		{"clips inside the background", func(t *testing.T, in string) ([]string, string) {
 			bg, _ := writeTranscriptInputs(t, in, []int{16000}, nil)
 			clips := filepath.Join(bg, "calls")
-			for k := range 3 {
+			for k := range transcriptMinimumCalls {
 				writeListenerWAV(t, clips, fmt.Sprintf("%03d.wav", k), clipPCM(clipSeed(k), 300))
 			}
-			return []string{"-background", bg, "-clips", clips, "-calls", "3"}, "overlap"
+			return []string{"-background", bg, "-clips", clips}, "overlap"
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -732,13 +755,13 @@ func TestCorpusLeavesItsInputsAsTheyWere(t *testing.T) {
 	speech := filepath.Join(d.in, "speech")
 	writeListenerWAV(t, speech, "1.wav", noisePCM(1, 1600))
 	writeListenerWAV(t, filepath.Join(speech, "sub"), "1.wav", noisePCM(2, 1600))
-	bg, clips := writeTranscriptInputs(t, d.in, []int{16000}, []int{300, 300})
+	bg, clips := writeTranscriptInputs(t, d.in, []int{16000}, callClipLengths(transcriptMinimumCalls, 300))
 	inputs := snapshot(t, d.in)
 
 	if code, _, stderr := runCorpus("-mode", "listener", "-min-hours", "0", "-out", filepath.Join(d.outDir, "listener"), speech); code != 0 {
 		t.Fatalf("listener: exit = %d, stderr = %q; want 0", code, stderr)
 	}
-	makeTranscriptCorpus(t, filepath.Join(d.outDir, "transcript"), bg, clips, "-calls", "2")
+	makeTranscriptCorpus(t, filepath.Join(d.outDir, "transcript"), bg, clips)
 
 	if !maps.Equal(snapshot(t, d.in), inputs) {
 		t.Fatal("building the corpora changed their inputs")
@@ -764,8 +787,11 @@ func TestMeasureCorpusRefusesUsageErrors(t *testing.T) {
 		{"listener with clips", []string{"-mode", "listener", "-clips", clips, "-out", d.out, a}, "-mode listener takes no -clips"},
 		{"listener with calls", []string{"-mode", "listener", "-calls", "200", "-out", d.out, a}, "-mode listener takes no -calls"},
 		{"transcript without clips", []string{"-mode", "transcript", "-background", bg, "-out", d.out}, "-clips"},
-		{"transcript with speech", []string{"-mode", "transcript", "-background", bg, "-clips", clips, "-calls", "1", "-out", d.out, a}, "SPEECH_DIR"},
+		{"transcript with speech", []string{"-mode", "transcript", "-background", bg, "-clips", clips, "-out", d.out, a}, "SPEECH_DIR"},
 		{"no calls", []string{"-mode", "transcript", "-background", bg, "-clips", clips, "-calls", "0", "-out", d.out}, "-calls 0"},
+		// measure wake -mode transcript refuses a calls.json of fewer calls (readExpectedCalls).
+		{"fewer calls than the measurement reads", []string{"-mode", "transcript", "-background", bg, "-clips", clips, "-calls", fmt.Sprint(transcriptMinimumCalls - 1), "-out", d.out},
+			fmt.Sprintf("-calls %d: give %d or more", transcriptMinimumCalls-1, transcriptMinimumCalls)},
 		{"negative hours", []string{"-mode", "listener", "-min-hours", "-1", "-out", d.out, a}, "-min-hours -1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -778,6 +804,16 @@ func TestMeasureCorpusRefusesUsageErrors(t *testing.T) {
 				t.Fatalf("%s holds %d entries (%v) after a usage error; want none", d.outDir, len(entries), err)
 			}
 		})
+	}
+}
+
+// TestMeasureCorpusHelpGivesTheFewestCalls fails if the builder's help does not say that -calls
+// takes no fewer calls than measure wake -mode transcript reads.
+func TestMeasureCorpusHelpGivesTheFewestCalls(t *testing.T) {
+	code, _, stderr := runCorpus("-h")
+
+	if want := fmt.Sprintf("at least %d, the fewest", transcriptMinimumCalls); code != 2 || !strings.Contains(stderr, want) {
+		t.Fatalf("exit = %d, stderr = %q; want 2 and %q", code, stderr, want)
 	}
 }
 

@@ -50,7 +50,8 @@ var corpusFileSamples = 10 * 60 * local.SampleRate
 // transcript makes measure wake -mode transcript's -audio DIR and -calls DIR/calls.json. The WAVs
 // under -background, at least -min-hours, are one timeline in sorted path order; -calls clips of
 // -clips, each WAV one staged call (a wake phrase, a spoken key and a description), go into it at
-// evenly spread points, each between corpusCallSilence of silence before and after it. The
+// evenly spread points, each between corpusCallSilence of silence before and after it. -calls is
+// at least transcriptMinimumCalls, the fewest the measurement reads (readExpectedCalls). The
 // result is DIR's WAVs, a timeline in their sorted path order (transcriptAudioFiles), and
 // calls.json gives the span of each call's clip in seconds from that timeline's start. The
 // measurement's position-off control needs sentences in the background that start with
@@ -61,8 +62,10 @@ var corpusFileSamples = 10 * 60 * local.SampleRate
 // writes anything, then writes the corpus with its manifest.json into a new directory beside DIR,
 // which it renames to DIR once the corpus is whole, so a refusal or a failure leaves no DIR. DIR
 // must not exist or lie in an input, and the builder only reads its inputs. It refuses an input
-// whose bytes changed between its check and its write (rereadCorpusSource), and a directory that
-// appeared at DIR during the build, which it leaves as it was (writeCorpusDir).
+// whose bytes changed between its check and its write (rereadCorpusSource); a clip that no call
+// holds which changed before the corpus is in place, since it chose the calls' clips from all of
+// them; and a directory that appeared at DIR during the build, which it leaves as it was
+// (writeCorpusDir).
 func runMeasureCorpus(args []string, stdout, stderr io.Writer) int {
 	var o corpusOptions
 	flags := corpusFlags(&o, stderr)
@@ -103,7 +106,7 @@ func corpusFlags(o *corpusOptions, stderr io.Writer) *flag.FlagSet {
 	flags.Float64Var(&o.minHours, "min-hours", 10, "the least speech to build from: the SPEECH_DIRs' (listener) or -background's (transcript)")
 	flags.StringVar(&o.background, "background", "", `transcript: directory of background speech WAVs, one timeline in sorted path order, with sentences that start with "Whisper"`)
 	flags.StringVar(&o.clips, "clips", "", "transcript: directory of call clips, each WAV one staged call: a wake phrase, a spoken key and a description")
-	flags.IntVar(&o.calls, "calls", transcriptMinimumCalls, "transcript: the calls to insert, each a clip of -clips of its own")
+	flags.IntVar(&o.calls, "calls", transcriptMinimumCalls, fmt.Sprintf("transcript: the calls to insert, each a clip of -clips of its own; at least %d, the fewest measure wake -mode transcript reads", transcriptMinimumCalls))
 	return flags
 }
 
@@ -135,8 +138,8 @@ func (o *corpusOptions) check(flags *flag.FlagSet) error {
 		return fmt.Errorf("-mode transcript takes no SPEECH_DIR (%s): give -background and -clips", o.speech[0])
 	case o.background == "" || o.clips == "":
 		return errors.New("-mode transcript: give -background DIR and -clips DIR")
-	case o.calls < 1:
-		return fmt.Errorf("-calls %d: give 1 or more", o.calls)
+	case o.calls < transcriptMinimumCalls:
+		return fmt.Errorf("-calls %d: give %d or more, the fewest staged calls measure wake -mode transcript reads", o.calls, transcriptMinimumCalls)
 	}
 	return nil
 }
@@ -251,7 +254,6 @@ func buildListenerCorpus(o *corpusOptions) (string, error) {
 // it goes (at) and the corpus sample where its clip starts (from).
 type transcriptCall struct {
 	clip     corpusSource
-	pcm      []int16
 	at, from int
 }
 
@@ -305,19 +307,24 @@ func buildTranscriptCorpus(o *corpusOptions) (string, error) {
 	}
 
 	// The k'th call holds the clip k*C/N of the C clips, so N calls draw on the whole directory.
+	// The build reads each call's clip again to insert it, and checks the others again before the
+	// corpus is in place (unused): it chose the calls' clips from all of them.
 	calls := make([]transcriptCall, o.calls)
+	var unused []corpusSource
 	next := 0
 	for i, file := range clipFiles {
-		pcm, source, err := readCorpusSource(file)
+		_, source, err := readCorpusSource(file)
 		if err != nil {
 			return "", err
 		}
-		if len(pcm) == 0 {
+		if source.samples == 0 {
 			return "", fmt.Errorf("the clip %s holds no audio", file)
 		}
 		if next < len(calls) && i == next*len(clipFiles)/len(calls) {
-			calls[next].clip, calls[next].pcm = source, pcm
+			calls[next].clip = source
 			next++
+		} else {
+			unused = append(unused, source)
 		}
 	}
 	background := make([]corpusSource, len(backgroundFiles))
@@ -346,8 +353,8 @@ func buildTranscriptCorpus(o *corpusOptions) (string, error) {
 		call := &calls[k]
 		call.at = (k + 1) * total / (len(calls) + 1)
 		call.from = call.at + inserted + corpusCallSilence
-		inserted += 2*corpusCallSilence + len(call.pcm)
-		expected[k] = expectedCall{From: corpusSeconds(call.from), To: corpusSeconds(call.from + len(call.pcm))}
+		inserted += 2*corpusCallSilence + call.clip.samples
+		expected[k] = expectedCall{From: corpusSeconds(call.from), To: corpusSeconds(call.from + call.clip.samples)}
 	}
 	length := total + inserted
 
@@ -371,7 +378,15 @@ func buildTranscriptCorpus(o *corpusOptions) (string, error) {
 		if err := writeCorpusJSON(filepath.Join(dir, "calls.json"), expected); err != nil {
 			return err
 		}
-		return writeCorpusJSON(filepath.Join(dir, "manifest.json"), manifest)
+		if err := writeCorpusJSON(filepath.Join(dir, "manifest.json"), manifest); err != nil {
+			return err
+		}
+		for _, clip := range unused {
+			if _, err := rereadCorpusSource(clip); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return "", err
@@ -381,8 +396,9 @@ func buildTranscriptCorpus(o *corpusOptions) (string, error) {
 		filepath.Join(o.out, "calls.json"), filepath.Join(o.out, "manifest.json")), nil
 }
 
-// writeTranscriptTimeline writes the background to w with each call inserted before its
-// background sample, between silences, and records the background and the calls in manifest.
+// writeTranscriptTimeline writes the background to w with each call's clip, read again
+// (rereadCorpusSource), inserted before its background sample, between silences, and records the
+// background and the calls in manifest.
 func writeTranscriptTimeline(w *timelineWriter, background []corpusSource, calls []transcriptCall, manifest *transcriptManifest) error {
 	silence := make([]int16, corpusCallSilence)
 	k, start := 0, 0 // the next call to insert, and the background sample that starts the file
@@ -397,15 +413,19 @@ func writeTranscriptTimeline(w *timelineWriter, background []corpusSource, calls
 		done := 0
 		for ; k < len(calls) && calls[k].at < start+len(pcm); k++ {
 			call := &calls[k]
+			clip, err := rereadCorpusSource(call.clip)
+			if err != nil {
+				return err
+			}
 			cut := call.at - start
-			if err := w.write(pcm[done:cut], silence, call.pcm, silence); err != nil {
+			if err := w.write(pcm[done:cut], silence, clip, silence); err != nil {
 				return err
 			}
 			done = cut
 			manifest.Calls = append(manifest.Calls, transcriptManifestCall{
 				Clip:       call.clip.path,
 				From:       corpusSeconds(call.from),
-				To:         corpusSeconds(call.from + len(call.pcm)),
+				To:         corpusSeconds(call.from + call.clip.samples),
 				InsertedIn: source.path,
 				InsertedAt: corpusSeconds(cut),
 			})

@@ -2186,8 +2186,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     `./ghost-wispr`). The builder reads nothing of the Pi or the room and sends nothing anywhere.
     It checks every input before it writes, creates `-out`, which must not exist or lie in an
     input, only once the corpus is whole, and never changes an input, so a refusal writes nothing.
-    It refuses an input whose bytes changed between its check and its write, and leaves as it was
-    a directory that appeared at `-out` during the build; build again after either.
+    It refuses an input whose bytes changed between its check and its write, a call clip no call
+    holds included, and leaves as it was a directory that appeared at `-out` during the build;
+    build again after either.
     Each corpus holds a `manifest.json` that names the source of each of its parts.
     - The listener corpus is speech that holds no start phrase ("Wispr, start recording"), in
       which people say "and then" often: the measurement's control must hear it at least 10 times.
@@ -2207,8 +2208,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
       so it cannot check this; choose the background for it. `-clips` is a directory of call
       clips, each WAV one staged call: the wake phrase, a spoken key and a description. The
       builder inserts `-calls` (200) calls, each a clip of its own, spread evenly through the
-      background, each with 1 s of silence before and after it, and refuses fewer clips than
-      calls. The same inputs give the same corpus:
+      background, each with 1 s of silence before and after it. It refuses fewer than 200 calls,
+      the fewest the measurement reads, and fewer clips than calls. The same inputs give the same
+      corpus:
 
       ```bash
       ./ghost-wispr measure corpus -mode transcript -background speech/background -clips speech/calls -out transcript-corpus
