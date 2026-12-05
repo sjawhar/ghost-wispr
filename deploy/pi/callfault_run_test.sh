@@ -593,4 +593,27 @@ for args in '--fault' '--bogus' 'skew_no_drift' '--fault skew_no_drift;id' '--fa
   [[ ! -s $TEST_LOG/ssh && -z $(events) ]] || fail "[$args] reached the Pi"
 done
 
+# A fault name with a letter outside ASCII, under a locale whose [a-z] takes it in (as Sol's review of
+# #245 at 5acc6625 found of branch-run.sh's keys): the name must not reach the Pi's shell. The
+# locale's control: under it, the class the name is checked with takes the letter in, so the case can
+# fail.
+start_case 'a fault name with a letter outside ASCII is refused in any locale'
+name_locale=''
+for candidate in en_US.UTF-8 en_US.utf8; do
+  # shellcheck disable=SC2034 # LC_ALL is read by the [[ =~ ]] below.
+  if (LC_ALL=$candidate && [[ $'skew_no_dr\xc3\xa9ft' =~ ^[a-z0-9_]+$ ]]) 2>/dev/null; then
+    name_locale=$candidate
+    break
+  fi
+done
+[[ -n $name_locale ]] || fail "no locale here takes a non-ASCII letter into [a-z], so the name check's locale cannot be tested: install en_US.UTF-8"
+for fault in $'skew_no_dr\xc3\xa9ft' $'skew_\xc4\xb1'; do
+  rc=0
+  LC_ALL=$name_locale run_script --fault "$fault" || rc=$?
+  ((rc == 2)) || fail "[a fault name with a letter outside ASCII, under $name_locale]: exit $rc, want 2: $(<"$work/out")"
+  [[ ! -s $TEST_LOG/ssh && -z $(events) ]] || fail "a fault name with a letter outside ASCII reached the Pi"
+done
+# Its control under the same locale: the ASCII fault name goes on.
+LC_ALL=$name_locale run_script --fault skew_no_drift || fail "[an ASCII fault name under $name_locale]: exit $?: $(<"$work/out")"
+
 printf 'callfault run test passed\n'

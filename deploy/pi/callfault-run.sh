@@ -31,13 +31,20 @@ usage_error() {
   exit 2
 }
 
+# fault_name NAME: NAME is a fault's name, which reaches the Pi's shell as a word: ASCII lowercase
+# letters, digits and _ alone, compared in the C locale, as another locale's [a-z] can take in a
+# letter outside ASCII.
+fault_name() {
+  local LC_ALL=C
+  [[ $1 =~ ^[a-z0-9_]+$ ]]
+}
+
 faults=()
 while (($# > 0)); do
   case $1 in
     --fault)
       (($# > 1)) || usage_error '--fault needs a fault name'
-      # A fault's name reaches the Pi's shell as a word: lowercase letters, digits and _ alone.
-      [[ $2 =~ ^[a-z0-9_]+$ ]] || usage_error "--fault $2 is not a fault's name"
+      fault_name "$2" || usage_error "--fault $2 is not a fault's name"
       faults+=("$2")
       shift 2
       ;;
