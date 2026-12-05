@@ -1881,8 +1881,13 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      checks the message and reply, LED 2 and answer sound, then checks an unsolicited message.
 
    `reach`, `holder-cases` and `tts-first-audio` change nothing on the unit; the others restore it as
-   in point 4. `holder-cases` runs `ghost-wispr issue-holder KEY`, which prints the Concierge's
-   answer for the issue's holder without opening an Envoy session; `tts-first-audio` runs
+   in point 4. `reach` runs its control first: the Dispatch, Envoy hub and NATS probes each read the
+   lowest loopback port that `ss -ltn` shows nothing listens on, and the registry probe asks the hub
+   for a fresh random session id that it does not hold. Each must report the failure, in a `PASS`
+   line. A probe that reports success there reports success whatever it reads, so it is blind: the
+   step prints `UNKNOWN` naming it, makes none of its real reads, and exits 2. `holder-cases` runs
+   `ghost-wispr issue-holder KEY`, which prints the Concierge's answer for the issue's holder without
+   opening an Envoy session; `tts-first-audio` runs
    `ghost-wispr tts-first-audio --model PROVIDER/MODEL` for each `--model` (by default the unit's
    `tts.model`), which times each sentence to its first audio frame and plays nothing. To compare
    Vertex AI's locations and Aura, and run the whole-clip control:
