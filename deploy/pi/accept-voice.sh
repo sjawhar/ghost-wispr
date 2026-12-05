@@ -273,8 +273,9 @@ Options:
                       and Envoy URLs, the tokens, the devices) is that environment's, else the
                       config's, never .env's. UNKNOWN when NAME has no main process, its ExecStart is
                       not one command run as that process, its binary cannot run, or NAME restarted
-                      while the driver waited for a person. listener-cpu, and scripted with more than
-                      one --engine, need the unit restarted, so each is UNKNOWN with --unit.
+                      or ended while the driver waited for a person (the rig prompt, measure-echo's
+                      consent). listener-cpu, and scripted with more than one --engine, need the
+                      unit restarted, so each is UNKNOWN with --unit.
   --rounds N --sessions N --script FILE
                       accepted for the other slices' steps
 
@@ -1113,6 +1114,20 @@ attach_binary() {
   [[ -x $path ]] || unknown "cannot run $path, the binary $unit runs; the driver changed nothing"
   unit_binary=$path
   unit_process=$main_pid
+}
+
+# attached_unit_unchanged: with --unit, after the driver waited for a person (the rig prompt,
+# measure-echo's consent) and before any change, require the unit still active with the main process
+# whose binary and environment attach_binary read. A unit that restarted runs another process; one
+# that ended, whose branch-run.sh cleanup starts the release again at the same address, would have the
+# driver change the release. UNKNOWN when either happened. Without --unit, nothing to check.
+attached_unit_unchanged() {
+  local state pid
+  [[ $attached == true ]] || return 0
+  state=$(service is-active 2>/dev/null)
+  pid=$(service show --property=MainPID --value 2>/dev/null)
+  [[ $state == active && $pid == "$unit_process" ]] \
+    || unknown "$unit restarted or ended while the driver waited (process $unit_process, now ${pid:-none}, ${state:-unread}): the binary and environment the driver read are another process's; the driver changed nothing. Run the step again"
 }
 
 # unit_command ARGS...: run the unit's binary as the unit runs it: in its directory, with its
@@ -4781,6 +4796,7 @@ step_measure_echo() {
   local played_ms lines lost rc deadline begun="$work_dir/readers.begun" stop="$work_dir/readers.stop"
   ask_person "This step records the room through the Jabra into test recording sessions that it deletes at the end. It needs you, a second reader and a laptop with a loudspeaker at the Pi, and everyone in the room must agree to the test recording. Type yes to go on."
   [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
+  attached_unit_unchanged
   echo_started=true
   subscribe_ws
 
@@ -4988,12 +5004,11 @@ if [[ $attached == true ]]; then
   found_capture=$(api_status 2>/dev/null | jq -r '.capture_state // empty' 2>/dev/null)
   [[ $found_capture == paused || $found_capture == listening ]] \
     || refuse "/api/status reads capture_state ${found_capture:-nothing}, not paused or listening"
-  found_pid=$(service show --property=MainPID --value 2>/dev/null)
   # The binary and the environment the driver read (attach_binary) are those of the process that
-  # ran then; a unit that restarted while the driver waited, for a person at the rig prompt, runs
-  # another.
-  [[ $found_pid == "$unit_process" ]] \
-    || unknown "$unit restarted while the driver waited (process $unit_process, now ${found_pid:-none}): the binary and environment the driver read are another process's; the driver changed nothing. Run the step again"
+  # ran then; a unit that restarted or ended while the driver waited, for a person at the rig prompt,
+  # runs another, or none.
+  attached_unit_unchanged
+  found_pid=$unit_process
   env_sum=$(sha256sum <"$env_file") || refuse "cannot read $env_file"
 else
   # Private copies: the saved .env holds the unit's secrets.

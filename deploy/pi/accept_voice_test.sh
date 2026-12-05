@@ -2606,6 +2606,15 @@ def person(args):
         every = 10 if "readers-heard" in SCENARIO else 4
         with open(args[1]) as f:
             hear([w for i, w in enumerate(f.read().split()) if i % every != every - 1])
+    elif args[0] == "restart-branch":
+        # The pull request's build restarts: its unit runs a new main process.
+        stop()
+        start(BRANCH_UNIT)
+    elif args[0] == "release-again":
+        # The build's unit ends, and branch-run.sh's cleanup starts the release again, at the same
+        # address.
+        stop()
+        start(RELEASE_UNIT)
     return 0
 
 
@@ -2884,7 +2893,7 @@ launch_person() {
     ) &
     driver_pid=$!
     exec 9>"$dir/person"
-    fake=(env GW_FAKE_STATE="$dir/state" GW_FAKE_DB="$dir/ghost-wispr.db" GW_FAKE_SCENARIO="$scenario" python3 "$fakepi" person)
+    fake=(env GW_FAKE_STATE="$dir/state" GW_FAKE_DB="$dir/ghost-wispr.db" GW_FAKE_SCENARIO="$scenario" GW_FAKE_TEST_PID=$$ GHOST_WISPR_DEPLOY_DIR="$dir/deploy" PATH="$root/bin:$PATH" python3 "$fakepi" person)
     tail -n +1 -F --pid="$driver_pid" "$dir/out" 2>/dev/null | while IFS= read -r line; do
       case $line in
         'PERSON: Press the Jabra mute button'*) "${fake[@]}" press-jabra && printf 'done\n' >&9 ;;
@@ -2901,6 +2910,16 @@ launch_person() {
           else
             "${fake[@]}" read "$dir/read.txt" && printf 'done\n' >&9
           fi
+          ;;
+        'PERSON: This step records the room through the Jabra'*)
+          # echo-release-at-prompt and echo-restart-at-prompt: while the person reads measure-echo's
+          # consent prompt, the build's unit ends and the release starts again, or the build restarts.
+          if [[ $scenario == *echo-release-at-prompt* ]]; then
+            "${fake[@]}" release-again
+          elif [[ $scenario == *echo-restart-at-prompt* ]]; then
+            "${fake[@]}" restart-branch
+          fi
+          printf 'yes\n' >&9
           ;;
         'PERSON: '*) printf 'yes\n' >&9 ;;
       esac
@@ -3724,6 +3743,16 @@ launch holders-unit-caller-token caller-token '' "$no_token_env" -- --step holde
 branch_env[unit-restart-at-prompt]=$states_settings
 # shellcheck disable=SC2086
 launch unit-restart-at-prompt restart-at-prompt yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10 $unit_flag
+# Sol's review of #245 at 288622fa: measure-echo asks its own consent, after which it records. With
+# --unit, the build's unit ends while the person reads that prompt, and the release starts again at
+# the same address; or the build restarts. Either way UNKNOWN before any change: no POST, no audio.
+for name in echo-unit-release-at-prompt echo-unit-restart-at-prompt; do
+  branch_env[$name]=GHOST_WISPR_VOICE_ENABLED=true
+done
+# shellcheck disable=SC2086
+launch_person echo-unit-release-at-prompt pass,echo-release-at-prompt -- $echo_args $unit_flag
+# shellcheck disable=SC2086
+launch_person echo-unit-restart-at-prompt pass,echo-restart-at-prompt -- $echo_args $unit_flag
 
 # barge-in: a pass; the stop rule off (the negative control); answers too short to count; a
 # backchannel that stops speech. Each answer but barge-short's ends from the step's clips
@@ -4730,12 +4759,26 @@ expect_builds holders-unit-caller-token branch unit-settings
 [[ -s $root/unit-restart-at-prompt/state/restarted-at-prompt ]] \
   || check_failed "unit-restart-at-prompt: the fake unit never restarted at the prompt, so the case shows nothing"
 expect_rc unit-restart-at-prompt 2
-expect_line unit-restart-at-prompt 'UNKNOWN: ghost-wispr-branch.service restarted while the driver waited (process '
+expect_line unit-restart-at-prompt 'UNKNOWN: ghost-wispr-branch.service restarted or ended while the driver waited (process '
 expect_no_line unit-restart-at-prompt 'restore:'
 [[ ! -e $root/unit-restart-at-prompt/state/builds.log ]] \
   || check_failed "unit-restart-at-prompt: the driver ran a binary of the unit: $(tr '\n' '|' <"$root/unit-restart-at-prompt/state/builds.log")"
 expect_untouched unit-restart-at-prompt
 expect_only_unit unit-restart-at-prompt
+# measure-echo's own prompt: the build's unit replaced by the release, or restarted, while the
+# person read it. The step asked for consent and stopped there.
+for name in echo-unit-release-at-prompt echo-unit-restart-at-prompt; do
+  expect_rc "$name" 2
+  expect_line "$name" 'PERSON: This step records the room through the Jabra'
+  expect_line "$name" 'UNKNOWN: ghost-wispr-branch.service restarted or ended while the driver waited (process '
+  expect_no_line "$name" 'restore:'
+  expect_no_line "$name" 'cleanup:'
+  expect_untouched "$name"
+done
+[[ $(cat "$root/echo-unit-release-at-prompt/state/unit" 2>/dev/null) == ghost-wispr.service ]] \
+  || check_failed "echo-unit-release-at-prompt: the release did not take the build's place at the prompt, so the case shows nothing"
+[[ $(cat "$root/echo-unit-restart-at-prompt/state/starts" 2>/dev/null) == 2 ]] \
+  || check_failed "echo-unit-restart-at-prompt: the build did not restart at the prompt (starts: $(cat "$root/echo-unit-restart-at-prompt/state/starts" 2>/dev/null)), so the case shows nothing"
 
 # wake-sound.
 expect_rc wake 0

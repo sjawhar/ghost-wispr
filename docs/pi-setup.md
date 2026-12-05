@@ -931,9 +931,11 @@ such as a token, never reaches it. Each setting the driver reads itself, such as
 sound devices, comes from that environment too, else from the config, never from `.env`: a setting
 given with `--env` is the one it reads. The driver prints `UNKNOWN` before any change when the
 unit has no main process, its `ExecStart` is not one command, that command's `pid` is not the main
-process, its path holds no binary the driver can run, or the unit restarted while the driver waited
-for a person at the rig prompt. `listener-cpu`, and `scripted` with more than one `--engine`, need
-the unit restarted between their runs, so each prints `UNKNOWN` with `--unit`.
+process, its path holds no binary the driver can run, or the unit restarted or ended while the
+driver waited for a person, at the rig prompt or at `measure-echo`'s consent prompt (when the
+build's unit ends, `branch-run.sh` starts the release again at the same address). `listener-cpu`,
+and `scripted` with more than one `--engine`, need the unit restarted between their runs, so each
+prints `UNKNOWN` with `--unit`.
 
 Read the run's unit, or end it before its 2 hours:
 
