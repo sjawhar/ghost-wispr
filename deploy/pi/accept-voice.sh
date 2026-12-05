@@ -2873,6 +2873,35 @@ reach_control() {
   reach_check /v1/registry "for session $id, which the hub does not hold" reach_live "$2" "$id"
 }
 
+# unit_env_any NAME...: with --unit, the first of the unit's environment variables NAME... that holds
+# a value (env_value), as Go's httpproxy reads its settings; nothing when none does.
+unit_env_any() {
+  local name value
+  for name; do
+    if value=$(env_value "$name" 2>/dev/null) && [[ -n $value ]]; then
+      printf '%s\n' "$value"
+      return 0
+    fi
+  done
+}
+
+# reach_proxy: with --unit, reach's requests take the unit's proxy, as the recorder's Go clients read
+# it (net/http's ProxyFromEnvironment: HTTP_PROXY or http_proxy, HTTPS_PROXY or https_proxy, NO_PROXY
+# or no_proxy; ALL_PROXY never), in the names curl reads, never the driver's own shell's; loopback,
+# which Go never sends through a proxy, is in no_proxy. The values stay in the environment, off every
+# command line. Without --unit, the driver's own, as before.
+reach_proxy() {
+  local http https no
+  [[ $attached == true ]] || return 0
+  http=$(unit_env_any HTTP_PROXY http_proxy)
+  https=$(unit_env_any HTTPS_PROXY https_proxy)
+  no=$(unit_env_any NO_PROXY no_proxy)
+  unset HTTP_PROXY http_proxy HTTPS_PROXY https_proxy NO_PROXY no_proxy ALL_PROXY all_proxy
+  [[ -z $http ]] || export http_proxy=$http
+  [[ -z $https ]] || export https_proxy=$https
+  export no_proxy=${no:+$no,}localhost,127.0.0.1,::1
+}
+
 # step_reach: verification c-identity-live. Its control runs first (reach_control); a blind probe
 # makes the step UNKNOWN, and it makes none of its real reads. Each real read is independent, so it
 # makes them all.
@@ -2886,6 +2915,8 @@ step_reach() {
     || unknown "reach: $(env_source) holds no GHOST_WISPR_DISPATCH_TOKEN"
   dispatch_url=${dispatch_url%/}
   envoy_url=${envoy_url%/}
+  # The control and the real reads take the same proxy, the unit's with --unit.
+  reach_proxy
 
   reach_control "$token" "$envoy_url"
   if [[ $reach_blind == true ]]; then

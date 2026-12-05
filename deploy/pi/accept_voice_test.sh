@@ -510,9 +510,11 @@ def systemctl(args):
 
 def env_variables(text):
     """The variables of an environment file's TEXT, one KEY=VALUE a line, as systemd gives them to
-    the unit's process: a value in double or single quotes without them."""
+    the unit's process: a value in double or single quotes without them. Lines end at a line feed
+    alone, as systemd reads them: str.splitlines would also end one at U+0085 and other characters
+    that a value may hold (Sol's review of #245 at cb9c9ef7)."""
     variables = {}
-    for line in text.splitlines():
+    for line in text.split("\n"):
         name, sep, value = line.partition("=")
         if sep and name.replace("_", "a").isalnum() and not name[0].isdigit():
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
@@ -2023,6 +2025,28 @@ def stand_in(address):
     return "loopback-busy" in SCENARIO and host == "127.0.0.1" and port.isdigit() and int(port) in listening_ports()
 
 
+def curl_proxy(url):
+    """The proxy curl takes for URL from its environment: http_proxy (lower case alone) for http,
+    https_proxy or HTTPS_PROXY for https, else all_proxy or ALL_PROXY; none for another scheme or for
+    a host no_proxy or NO_PROXY names (the host, a domain it ends in, or *)."""
+    scheme, _, rest = url.partition("://")
+    host = rest.split("/", 1)[0].rsplit("@", 1)[-1].rsplit(":", 1)[0]
+    env = os.environ
+    if scheme == "http":
+        proxy = env.get("http_proxy") or env.get("all_proxy") or env.get("ALL_PROXY")
+    elif scheme == "https":
+        proxy = env.get("https_proxy") or env.get("HTTPS_PROXY") or env.get("all_proxy") or env.get("ALL_PROXY")
+    else:
+        return None
+    if not proxy:
+        return None
+    for entry in (env.get("no_proxy") or env.get("NO_PROXY") or "").split(","):
+        entry = entry.strip().lstrip(".")
+        if entry == "*" or (entry and (host == entry or host.endswith("." + entry))):
+            return None
+    return proxy
+
+
 def curl(args):
     method, url, output, write_out, config, headers, fail, connect_to, body = "GET", "", None, None, None, [], False, None, None
     i = 0
@@ -2069,6 +2093,16 @@ def curl(args):
             url = a
             i += 1
     log_to("curl.log", "%s %s" % (method, url))
+    # A proxy curl takes from its environment, as curl reads it: the fake has none to reach, so a
+    # request through one gets no connection, as through a proxy that refuses (Sol's review of #245
+    # at cb9c9ef7).
+    proxy = curl_proxy(url)
+    if proxy:
+        log_to("curl.log", "-- through the proxy %s" % proxy)
+        sys.stderr.write("curl: (7) Failed to connect to the proxy %s\n" % proxy)
+        if write_out:
+            sys.stdout.write("000")
+        return 7
     # clock-replace-*: a POST disarms the fake clock: the driver made its change before any clock read.
     if method == "POST" and read("clock-armed", "").strip():
         os.remove(spath("clock-armed"))
@@ -2908,6 +2942,9 @@ driver_env() {
   # caller-token: the driver itself holds the Pi's token, which the unit's environment may not: a
   # binary the driver runs as the unit must not see it (Sol's review of #245 at cc5b4777).
   [[ $2 != *caller-token* ]] || printf '%s\n' 'GHOST_WISPR_DISPATCH_TOKEN=good-token'
+  # caller-proxy: the driver's own shell sends HTTPS through a proxy that refuses, which the unit's
+  # environment does not (Sol's review of #245 at cb9c9ef7).
+  [[ $2 != *caller-proxy* ]] || printf '%s\n' 'HTTPS_PROXY=http://127.0.0.1:1' 'https_proxy=http://127.0.0.1:1'
 }
 
 # launch NAME SCENARIO STDIN [ENV] -- ARGS...: make the case and run the driver in the background;
@@ -3845,6 +3882,17 @@ launch first-audio-unit-config pass '' -- --step tts-first-audio --sentences 3 $
 launch reach-env pass '' "$override_env" -- --step reach
 # shellcheck disable=SC2086
 launch reach-unit pass '' "$override_env" -- --step reach $unit_flag
+# The unit's proxy, which the recorder's Dispatch client takes (Go's http.ProxyFromEnvironment):
+# HTTPS through a proxy that refuses, so the build cannot reach Dispatch, and reach must fail as the
+# build would; and the other way round, a proxy the driver's shell holds and the unit does not, which
+# reach must not use (Sol's review of #245 at cb9c9ef7). reach-unit, with no proxy on either side, is
+# their control.
+branch_env[reach-unit-proxy]=$override_settings$'\nHTTPS_PROXY=http://127.0.0.1:1\nNO_PROXY=localhost,127.0.0.1'
+branch_env[reach-unit-caller-proxy]=$override_settings
+# shellcheck disable=SC2086
+launch reach-unit-proxy pass '' "$override_env" -- --step reach $unit_flag
+# shellcheck disable=SC2086
+launch reach-unit-caller-proxy caller-proxy '' "$override_env" -- --step reach $unit_flag
 for scenario in no-main-pid exec-start-two exec-start-other-pid exec-start-gone; do
   branch_env[unit-$scenario]=$states_settings
   # shellcheck disable=SC2086
@@ -4882,6 +4930,16 @@ for pair in 'reach-env build.dispatch.example' 'reach-env //dispatch.example/' '
   fi
 done
 expect_only_unit reach-unit
+# The unit's proxy is the one reach's requests take; the driver's shell's is not.
+expect_rc reach-unit-proxy 1
+expect_line reach-unit-proxy "FAIL: reach: Dispatch whoami with the Pi's token: 000, no connection"
+grep -Fqx -- '-- through the proxy http://127.0.0.1:1' "$root/reach-unit-proxy/state/curl.log" \
+  || check_failed "reach-unit-proxy: no request went through the unit's proxy: $(tr '\n' '|' <"$root/reach-unit-proxy/state/curl.log")"
+expect_no_line reach-unit-proxy 'good-token'
+expect_rc reach-unit-caller-proxy 0
+expect_line reach-unit-caller-proxy "PASS: reach: Dispatch whoami with the Pi's token: 200, scopes []"
+! grep -Fq -- '-- through the proxy' "$root/reach-unit-caller-proxy/state/curl.log" \
+  || check_failed "reach-unit-caller-proxy: a request went through the driver's own proxy: $(tr '\n' '|' <"$root/reach-unit-caller-proxy/state/curl.log")"
 # The refusals of the unit's binary: UNKNOWN before the step begins (it asks the person first), no
 # binary of the unit run, and nothing changed.
 expect_line unit-no-main-pid 'UNKNOWN: ghost-wispr-branch.service has no main process (MainPID 0), so the binary it runs cannot be read; the driver changed nothing'

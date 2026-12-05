@@ -942,9 +942,11 @@ default model, `reach`'s Dispatch URL and token and the Envoy hub's URL, comes f
 too, as the recorder reads it (an empty value is no setting), else from the config the unit loads
 (`GHOST_WISPR_CONFIG` in that environment, else `ghost-wispr.yaml`, a relative path in
 `/opt/ghost-wispr`) and its local settings file beside it, never from `.env`: a setting given with
-`--env` is the one it reads. The driver prints `UNKNOWN` before any change when the unit has no main
-process, its `ExecStart` is not one command, that command's `pid` is not the main process, its path
-holds no binary the driver can run, or the unit restarted or ended before the driver's first change,
+`--env` is the one it reads. `reach`'s requests take the unit's proxy settings too, as its Go clients
+read them (`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, or the same in lower case), never the driver's
+own shell's. The driver prints `UNKNOWN` before any change when the unit has no main process, its
+`ExecStart` is not one command, that command's `pid` is not the main process, its path holds no
+binary the driver can run, or the unit restarted or ended before the driver's first change,
 while it waited for its `/ws` subscription: the driver reads the unit last right before that change,
 after its clock.
 
