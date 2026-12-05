@@ -722,13 +722,29 @@ the report names the line: a change of the unit's lines must never read as a cle
 0 when each day is covered and no caller would be refused, 1 when a caller would be refused, and 3
 when a day is `PARTIAL` or `UNKNOWN` or a line is unread.
 
-A day on which the callfault build ran (see "Run the callfault build") is always `PARTIAL`. The
-report reads the journal of `ghost-wispr.service` alone, and the callfault build serves the API as
-`ghost-wispr-callfault.service` for up to 2 hours: the release's stop line, the fault run, and the
-hour to the release's first line after it leave more than 65 minutes with no `AUTH-COUNT` line. The
-report cannot count that day, so the 7 days in which it names no caller start again after each
-callfault run. Plan live checks that run the callfault build before the 7 days start, or after
-`enforce` is true.
+The callfault build and a pull request's build (see "Run the callfault build" and "Run a pull
+request's build") each serve the API as their own unit, `ghost-wispr-callfault.service` or
+`ghost-wispr-branch.service`, for up to 2 hours, and the report reads the journal of
+`ghost-wispr.service` alone. The report does not look for those runs: it looks for a stretch of
+more than 65 minutes between two `AUTH-COUNT` lines. The release writes a line when it stops for a
+run, and its next line an hour after it starts again. So a run that, with the release's restart,
+takes more than about 5 minutes leaves such a stretch, and its day is `PARTIAL`. A shorter run, such
+as a build that exits at once or one a member ends within minutes, leaves none: the report counts
+that day as covered, though it never read the requests the run served, nor the callers the run's
+table would refuse. So take the days of the runs out of the 7 days by hand. On your own device,
+list the UTC days on which either unit ran since the `--since` you gave the report:
+
+```bash
+ssh ghost-wispr@ghost-wispr "sudo -n journalctl --utc --quiet -o short-iso \
+  --since '2026-12-01 00:00:00 UTC' \
+  _SYSTEMD_USER_UNIT=ghost-wispr-callfault.service _SYSTEMD_USER_UNIT=ghost-wispr-branch.service \
+  + USER_UNIT=ghost-wispr-callfault.service USER_UNIT=ghost-wispr-branch.service" |
+  cut -c1-10 | sort -u
+```
+
+It prints one day a line, and nothing when neither unit ran. The 7 days in which the report names
+no caller start again on the day after the last day it prints. Plan live checks and runs of a pull
+request's build before the 7 days start, or after `enforce` is true.
 
 Each caller the report names either switches to an ID token, or gets a row by a pull request to
 `deploy/pi/files/ghost-wispr.yaml`; the 7 days then start again for it. An agent on a `tag:devbox`
@@ -777,22 +793,29 @@ deploy/pi/callfault-run.sh --fault skew_no_drift
 
 Over SSH as `ghost-wispr`, the script reads the commit the Pi runs from `/api/version` on the Pi. It
 downloads that commit's release's `ghost-wispr-callfault-linux-arm64`, checks it against the
-release's `.sha256`, and copies it to `$XDG_RUNTIME_DIR/ghost-wispr-callfault/` on the Pi, which a
-reboot clears. Then it checks the copy, and that the binary takes each fault. Only then does it stop
-`ghost-wispr.service` and start the binary as the transient user unit `ghost-wispr-callfault`. That
-unit is the one Ghost Wispr process, with the release's config, data directory, environment and
-listener; nothing else on the Pi changes. It stops after 2 hours (`RuntimeMaxSec=2h`). Whatever ends
-it, its `ExecStopPost` turns the light off and starts `ghost-wispr.service` again. A start of
-`ghost-wispr.service`, such as the nightly update's, ends the unit first (`Conflicts=`).
+release's `.sha256`, and copies it to a file of its own in
+`$XDG_RUNTIME_DIR/ghost-wispr-callfault/` on the Pi, which a reboot clears; a copy that a run left
+there over an hour ago is removed first. On the Pi it then takes the lock of the temporary units,
+`$XDG_RUNTIME_DIR/ghost-wispr-temporary-unit.lock`, which `deploy/pi/branch-run.sh` takes too, and
+holds it until its unit starts. Under the lock it checks the copy, moves it into place, and checks
+that the binary takes each fault. Only then does it stop `ghost-wispr.service` and start the binary
+as the transient user unit `ghost-wispr-callfault`. That unit is the one Ghost Wispr process, with
+the release's config, data directory, environment and listener; nothing else on the Pi changes. It
+stops after 2 hours (`RuntimeMaxSec=2h`). Whatever ends it, its `ExecStopPost` turns the light off
+and starts `ghost-wispr.service` again. A start of `ghost-wispr.service`, such as the nightly
+update's, ends the unit first (`Conflicts=`).
 
-The script refuses, and changes nothing, when a fault run already runs or the recorder is busy (it
-records a session, or holds a call whose `state` is not `none`, the nightly update's rule), both
-read before anything is downloaded; when no release names the Pi's commit or that release has no
-callfault build; when the binary or its copy does not match the release's `.sha256`; or when the
-binary refuses a fault. On the Pi it reads the recorder's status again just before the stop, as a
-meeting can start during the download, and refuses then too. When the stop of `ghost-wispr.service`
-fails, it starts `ghost-wispr.service` again, says its state, and starts no fault build; when the
-unit does not start, it starts `ghost-wispr.service` again.
+The script refuses, and changes nothing, when a fault run or a pull request's build (see "Run a pull
+request's build") already runs, that is, when its unit is in any state but `inactive` or `failed`,
+or the recorder is busy (it records a session, or holds a call whose `state` is not `none`, the
+nightly update's rule), each read before anything is downloaded; when no release names the Pi's
+commit or that release has no callfault build; when the binary or its copy does not match the
+release's `.sha256`; or when the binary refuses a fault. On the Pi it refuses while another run
+holds the lock, and under the lock it reads both units and the recorder's status again, just before
+the stop, as a meeting or another run can start during the download, and refuses then too. A
+refused run removes its own copy and no other. When the stop of `ghost-wispr.service` fails, it
+starts `ghost-wispr.service` again, says its state, and starts no fault build; when the unit does
+not start, it starts `ghost-wispr.service` again.
 
 Read the run's unit, or end it before its 2 hours:
 
@@ -802,6 +825,75 @@ ssh ghost-wispr@ghost-wispr 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user
 ```
 
 After it ends, `ghost-wispr.service` is active again, and `/api/status` gives `call.build` `release`.
+
+## Run a pull request's build
+
+A pull request's build is the binary `ghost-wispr-linux-arm64` that the Release workflow
+(`.github/workflows/release.yml`) builds for each push to a pull request. The run uploads it, with
+its `.sha256`, in its artifact `ghost-wispr-linux-arm64`; no release publishes it. GitHub builds the
+pull request merged into its base branch, so the build's `/api/version` answers that merge commit,
+not the pull request's head commit. A member runs it on the Pi in place of the release, outside
+meetings, to run a change's acceptance steps against it before it merges; no agent runs it against
+the office Pi.
+
+It uses the release's config, data directory and environment. A pull request that changes
+`deploy/pi/files/ghost-wispr.yaml` runs with the release's `ghost-wispr.yaml`, and what the build
+writes to the data directory, such as a change to its database, stays there when the release starts
+again.
+
+Run it from a tailnet member device, in a Ghost Wispr checkout, with `gh` signed in to GitHub:
+GitHub gives a run's artifacts only to a signed-in account. Find the Release run of the pull
+request's latest push, where `BRANCH` is the pull request's branch; `databaseId` is the run's ID:
+
+```bash
+gh run list -R sjawhar/ghost-wispr --workflow release.yml --branch BRANCH --limit 1 \
+  --json databaseId,conclusion,headSha,displayTitle
+```
+
+Then run the build of that run, where `RUN_ID` is its `databaseId`:
+
+```bash
+deploy/pi/branch-run.sh RUN_ID
+```
+
+With `gh`, the script reads the run. It downloads the run's artifact and checks
+`ghost-wispr-linux-arm64` against the artifact's `ghost-wispr-linux-arm64.sha256`. Over SSH as
+`ghost-wispr`, it copies the binary to a file of its own in `$XDG_RUNTIME_DIR/ghost-wispr-branch/`
+on the Pi, which a reboot clears; a copy that a run left there over an hour ago is removed first.
+On the Pi it then takes the lock of the temporary units,
+`$XDG_RUNTIME_DIR/ghost-wispr-temporary-unit.lock`, which `deploy/pi/callfault-run.sh` takes too,
+and holds it until its unit starts. Under the lock it checks the copy, moves it into place, and
+checks that the binary runs on the Pi (`help`). Only then does it stop `ghost-wispr.service` and
+start the binary as the transient user unit `ghost-wispr-branch`. That unit is the one Ghost Wispr
+process, with the release's config, data directory, environment and listener; nothing else on the
+Pi changes. It stops after 2 hours (`RuntimeMaxSec=2h`). Whatever ends it, its `ExecStopPost` turns
+the light off and starts `ghost-wispr.service` again. A start of `ghost-wispr.service`, such as the
+nightly update's, ends the unit first (`Conflicts=`). The script prints the run, its pull request,
+branch and head commit, and the command that ends the unit.
+
+The script refuses, and changes nothing, when the run is not a run of `release.yml` for a pull
+request that ended in success, read before the Pi; when a pull request's build or the callfault
+build already runs, that is, when its unit is in any state but `inactive` or `failed`, or the
+recorder is busy (it records a session, or holds a call whose `state` is not `none`, the nightly
+update's rule), each read before anything is downloaded; when the artifact has no binary and
+`.sha256`, or the binary or its copy does not match the `.sha256`; or when the binary does not run
+on the Pi. On the Pi it refuses while another run holds the lock, and under the lock it reads both
+units and the recorder's status again, just before the stop, as a meeting or another run can start
+during the download, and refuses then too. A refused run removes its own copy and no other. When the
+stop of `ghost-wispr.service` fails, it starts `ghost-wispr.service` again, says its state, and
+starts no build; when the unit does not start, it starts `ghost-wispr.service` again.
+`deploy/pi/callfault-run.sh` refuses in the same way while a pull request's build runs: each takes
+the release's place.
+
+Read the run's unit, or end it before its 2 hours:
+
+```bash
+ssh ghost-wispr@ghost-wispr 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user status ghost-wispr-branch.service'
+ssh ghost-wispr@ghost-wispr 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop ghost-wispr-branch.service'
+```
+
+After it ends, `ghost-wispr.service` is active again, and `/api/version` answers the release's
+commit.
 
 ## The model gateway
 
