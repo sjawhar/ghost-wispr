@@ -38,10 +38,11 @@ type keptRecordingStore interface {
 }
 
 // keptRecordingSaver lists the raw recordings the recorder is not using and
-// saves one, keeping it (audio.Recorder).
+// saves one, keeping it: a test session's as WAV, as its end would have
+// (audio.Recorder).
 type keptRecordingSaver interface {
 	KeptRawSessions() []string
-	SaveKept(ctx context.Context, sessionID string) (string, error)
+	SaveKept(ctx context.Context, sessionID string, test bool) (string, error)
 }
 
 // keptRecordings saves the raw recordings kept for sessions that ended
@@ -52,12 +53,13 @@ type keptRecordingSaver interface {
 // Pi when it lost power inside a conversation on 2026-11-17.
 //
 // A pass (run) saves each such raw recording as a session end saves it
-// (MP3, else WAV), makes it the session's recording, which sends a synced
-// session back to sync, and starts what a session end starts after saving
-// (finish: the refinement, then the summary and the Drive sync). It erases a
-// raw recording once the recording saved beside it is the session's and
-// either Drive has it (the session is synced) or Drive cannot take it (sync
-// is off, or the session's sync FAILED or its folder is REMOTE_DELETED), as a
+// (MP3, else WAV; a test session's as WAV), makes it the session's
+// recording, which sends a synced session back to sync, and starts what a
+// session end starts after saving (finish: the refinement, then the summary
+// and the Drive sync). It erases a raw recording once the recording saved
+// beside it is the session's and either Drive has it (the session is synced)
+// or Drive cannot take it (sync is off, the session is a test session, or
+// its sync FAILED or its folder is REMOTE_DELETED), as a
 // session end erases its raw recording once the recording is saved: the
 // saved recording is on disk, so the raw one is never the last copy, and a
 // raw recording kept beside it refuses "Delete text and audio". While Drive
@@ -178,10 +180,11 @@ func (k *keptRecordings) claimedElsewhere(id string, named map[string]bool) bool
 }
 
 // driveWillTake reports whether Drive sync will upload sess's recording: sync
-// is on, and the session's sync neither FAILED nor found its folder
-// REMOTE_DELETED.
+// is on, sess is no test session, which no sync takes
+// (storage.SQLiteStore.ClaimSync), and the session's sync neither FAILED nor
+// found its folder REMOTE_DELETED.
 func (k *keptRecordings) driveWillTake(sess *storage.Session) bool {
-	if k.drive == nil || k.drive.Get() == nil {
+	if k.drive == nil || k.drive.Get() == nil || sess.TestSession {
 		return false
 	}
 	return sess.SyncState != storage.SyncStateFailed && sess.SyncState != storage.SyncStateRemoteDeleted
@@ -520,7 +523,8 @@ func (k *keptRecordings) adopt(sess *storage.Session, saved string) {
 	}
 }
 
-// save saves the raw recording kept for sess under a temporary name, flushes
+// save saves the raw recording kept for sess under a temporary name, as WAV
+// for a test session (its stored test_session), flushes
 // it to the disk (the raw recording can be zeroed in the same pass), then, in
 // the transaction that finds the session still takes it, renames it to
 // <id>.mp3 or <id>.wav and makes it the session's recording. Just before, it
@@ -535,7 +539,7 @@ func (k *keptRecordings) save(parent context.Context, sess *storage.Session) boo
 		return false
 	}
 	defer k.endSave(sess.ID)
-	temp, err := k.recorder.SaveKept(ctx, sess.ID)
+	temp, err := k.recorder.SaveKept(ctx, sess.ID, sess.TestSession)
 	if err == nil && ctx.Err() != nil {
 		err = ctx.Err()
 	}

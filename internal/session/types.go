@@ -75,6 +75,10 @@ type Store interface {
 
 type Recorder interface {
 	StartSession(sessionID string) error
+	// StartTestSession is StartSession for a test session
+	// (Manager.ArmTestSessions): its recording is kept as WAV, the samples
+	// captured, with no MP3 encode, for the measurements that read it.
+	StartTestSession(sessionID string) error
 	EndSession(sessionID string) (string, error)
 	DiscardUnsaved() string
 	// HoldPreroll makes the next session's recording start a preroll before

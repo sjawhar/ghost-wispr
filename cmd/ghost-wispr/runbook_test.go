@@ -557,3 +557,48 @@ func TestRunbookReadsTheLogsOfAnEarlierBoot(t *testing.T) {
 		t.Errorf("the runbook's deploy set table has no row %q", row)
 	}
 }
+
+// TestTheDocsSayHowToRecordTakesAsTestSessions fails if "Accept the meeting
+// voice" does not say how to record the paused listener's phrase takes and
+// the staged meeting on the Jabra as test sessions: start the test span from
+// the Pi itself (any other caller gets 403), end each take with POST
+// /api/close so that the phrase said between takes resumes nothing, check
+// that the session is a test session, fetch its WAV with curl from
+// 127.0.0.1:8080, delete the session, with the block runbook_blocks_test.sh
+// runs (test-take), cut each take into
+// phrases/<person>-<distance>/ with measure cut-phrases, and give the clips
+// to measure wake -phrases. It also fails if the README does not say that a
+// test session's recording is a WAV, served as audio/wav, or does not name
+// measure cut-phrases.
+func TestTheDocsSayHowToRecordTakesAsTestSessions(t *testing.T) {
+	const heading = "## Accept the meeting voice"
+	section := runbookSection(t, heading)
+	for _, words := range []string{
+		"<!-- runbook_blocks_test.sh: test-take -->",
+		"api=http://127.0.0.1:8080",
+		`curl -fsS -X POST "$api/api/resume?test_session=true"`,
+		"gets `403`",
+		`curl -fsS -X POST "$api/api/close"`,
+		`jq -e .session.test_session`,
+		`curl -fsS -o "$take" "$api/api/sessions/$id/audio"`,
+		`curl -fsS -X DELETE "$api/api/sessions/$id"`,
+		"`phrases/<person>-<distance>/`",
+		`measure cut-phrases -audio "$HOME/takes/$person-$distance.wav" -out "$HOME/phrases/$person-$distance" -expect`,
+		`measure wake -mode listener -phrases "$HOME/phrases"`,
+		`take="$HOME/meeting.wav"`,
+	} {
+		if !strings.Contains(section, words) {
+			t.Errorf("the runbook's %q does not say %q", heading, words)
+		}
+	}
+	readme := readmeText(t)
+	for _, words := range []string{
+		"A test session's recording is kept as WAV",
+		"`audio/wav` for a WAV, such as a test session's recording",
+		"`ghost-wispr measure cut-phrases -audio take.wav -out phrases/amy-1m -expect 25`",
+	} {
+		if !strings.Contains(readme, words) {
+			t.Errorf("the README does not say %q", words)
+		}
+	}
+}

@@ -1829,8 +1829,9 @@ the unit.
 ## Accept the meeting voice
 
 `deploy/pi/accept-voice.sh` runs slice 1 of the meeting voice on the loopback, so nothing plays in
-the room and nothing of the room is recorded; measurement 1 (point 8) is the one step that records
-the room, with its consent. The Pi's release does not hold the driver, so copy it
+the room and nothing of the room is recorded; measurement 1 (point 8) is the one step of the driver
+that records the room, with its consent, and the takes of point 9 record it through the unit, with
+the same consent. The Pi's release does not hold the driver, so copy it
 to the Pi from a tailnet member device, in a checkout of the commit the Pi runs (its
 `/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads beside itself
 (each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s `durable_rename`, in the
@@ -2029,9 +2030,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
      /opt/ghost-wispr/ghost-wispr measure labels -audio "$HOME/meeting.wav" -vendors deepgram
    ```
 
-   The meeting is a 16 kHz mono 16-bit WAV of 4 to 8 people. Its hand labels are
-   `meeting.wav.labels.json` beside it, or the file `-labels` names: a JSON array, or
-   `{"segments": [...]}`, of stretches such as
+   The meeting is a 16 kHz mono 16-bit WAV of 4 to 8 people; point 9 records one on the Jabra. Its
+   hand labels are `meeting.wav.labels.json` beside it, or the file `-labels` names: a JSON array,
+   or `{"segments": [...]}`, of stretches such as
    `{"speaker": "A", "from": 0.0, "to": 3.0, "control": true}`, in seconds from the meeting's start.
    Give each turn of a speaker its own stretch, so a gap between two of their stretches is a pause.
    At least one stretch carries `"control": true`: one speaker alone, which no other speaker's
@@ -2051,10 +2052,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    `UNKNOWN` means a control stretch got no label or more than one, so Deepgram's score is not
    trusted, or a speaker's labels could not be compared.
 8. Measurement 1, `--step measure-echo --played-text speech.txt --read-text reading.txt`, is the one
-   step that records the room. It needs a person at the Pi, a second reader, a laptop with a
-   loudspeaker, and the agreement of everyone in the room to a test recording; it does not need
-   the loopback. It runs on the unit as it is: it neither writes `.env` nor restarts the unit, so
-   the microphone and the speaker stay the Jabra. `--played-text` is the known speech, one
+   step of the driver that records the room. It needs a person at the Pi, a second reader, a
+   laptop with a loudspeaker, and the agreement of everyone in the room to a test recording; it
+   does not need the loopback. It runs on the unit as it is: it neither writes `.env` nor restarts
+   the unit, so the microphone and the speaker stay the Jabra. `--played-text` is the known speech, one
    paragraph a line, each short enough for the unit to synthesize within its 30 s limit, and none
    saying "Wispr"; make a recording of it for the laptop with any speech synthesizer.
    `--read-text` is the text the two readers read. It must hold at least 20 words that the known
@@ -2099,6 +2100,79 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    deletes each test session that is left, lists the sessions again to show that none of its own
    remains, puts capture back as it found it (closed or listening; a return to listening resumes
    as a test span too), and checks that `.env` and the unit's process are as it found them.
+9. The takes record the room on the Jabra through the unit itself, as test sessions: takes of
+   people saying the start phrase, for the paused listener's measurement
+   (`ghost-wispr measure wake -mode listener -phrases DIR`; README, "The three states of the
+   microphone"), and the staged meeting of point 7. A test session's recording is kept as a WAV:
+   16-bit mono PCM at the rate the microphone opened at (the unit tries 16 kHz first, the rate the
+   cutter and the measurements read), the samples the unit captured, with no MP3 encode. Its words
+   never leave the unit, as in point 8. A release from before test sessions were kept as WAV saves
+   an MP3, which the cutter below refuses. The light reads red while the unit records, and
+   everyone in the room must agree to a test recording. Do not record the Jabra with `arecord` or
+   any other program instead ("Pause and resume at the unit").
+
+   Only a process on the Pi starts a test span: `POST /api/resume?test_session=true` to
+   `127.0.0.1:8080` with no `X-Forwarded-For` header. Any other caller, such as a member's device
+   through Serve, gets `403`, and a unit that records gets `409`. The span lasts until a resume
+   without the flag, such as a press of a button, the page's resume or the paused listener hearing
+   the phrase; a session that starts after such a resume is an ordinary one, whose words leave the
+   unit. So the block below ends each take with `POST /api/close`, which also stops the paused
+   listener: the phrase said between two takes resumes nothing. The unit stays closed after the
+   last take, until a person resumes it as usual.
+
+   Run the block on the Pi as `ghost-wispr`, outside meetings, with the unit paused and no session
+   active. Its first line names the person, the distance and the take's file. Keep the room quiet
+   until the block names the session, then speak: for a phrase take, the person says the phrase at
+   least 10 times (`measure wake`'s `-min-cell`), with at least 2 s between two; then press Enter.
+   The block checks that the session is a test session, fetches its recording and deletes the
+   session:
+
+   <!-- runbook_blocks_test.sh: test-take -->
+   ```bash
+   person=amy distance=1m take="$HOME/takes/$person-$distance.wav" api=http://127.0.0.1:8080 &&
+   mkdir -p "$(dirname "$take")" &&
+   curl -fsS -X POST "$api/api/resume?test_session=true" &&
+   for _ in {1..30}; do curl -fsS "$api/api/status" | jq -e .capturing >/dev/null && break; sleep 1; done &&
+   curl -sS -o /dev/null -X POST "$api/api/sessions/start" &&
+   id=$(curl -fsS "$api/api/status" | jq -er '.active_session_id | select(. != "")') &&
+   printf 'Recording test session %s: speak now, then press Enter.\n' "$id" && read -r &&
+   curl -fsS -X POST "$api/api/close" &&
+   for _ in {1..30}; do curl -fsS "$api/api/sessions/$id" | jq -e '.session.audio_path != ""' >/dev/null && break; sleep 1; done &&
+   curl -fsS "$api/api/sessions/$id" | jq -e .session.test_session >/dev/null &&
+   curl -fsS -o "$take" "$api/api/sessions/$id/audio" &&
+   curl -fsS -X DELETE "$api/api/sessions/$id" &&
+   printf 'Saved %s; test session %s is deleted.\n' "$take" "$id"
+   ```
+
+   A block that stops before its last line leaves the unit as it stopped, perhaps recording. Close
+   it (`curl -fsS -X POST http://127.0.0.1:8080/api/close`), list the day's test sessions
+   (`curl -fsS "http://127.0.0.1:8080/api/sessions?date=$(date -u +%F)&include_discarded=true" | jq -r '.[] | select(.test_session) | .id'`)
+   and delete each with `curl -fsS -X DELETE http://127.0.0.1:8080/api/sessions/ID`. A block that
+   stops at the `test_session` check found an ordinary session: someone resumed the unit during the
+   take. Do not use that take; record it again.
+
+   Cut each phrase take into one clip a phrase, in `phrases/<person>-<distance>/`: run the block
+   below in the shell of the take's block, which set `person` and `distance`, with `-expect` the
+   number of times the person said the phrase. The cutter reads the take alone, with no network:
+
+   ```bash
+   /opt/ghost-wispr/ghost-wispr measure cut-phrases -audio "$HOME/takes/$person-$distance.wav" -out "$HOME/phrases/$person-$distance" -expect 25
+   ```
+
+   It prints each phrase it finds, with its start, end and length in seconds, and writes `01.wav`,
+   `02.wav`, ..., each with 250 ms of the take before and after the phrase, in the take's format. A
+   20 ms frame is speech when its level is a third of the way, in dB, from the take's quiet level
+   to its loud level; a quiet shorter than `-min-gap` (1 s) inside a phrase does not split it. It
+   writes nothing, and exits non-zero, unless it finds exactly `-expect` phrases: a cough, a door or
+   a word of the meeting voice is a phrase to it too, and its lines show where each one is. Record
+   such a take again. It also refuses a take that is not 16 kHz mono 16-bit and an `-out` that
+   holds anything. Then measure the listener on the clips, with the unit paused and no session
+   active: `/opt/ghost-wispr/ghost-wispr measure wake -mode listener -phrases "$HOME/phrases"`.
+
+   For the staged meeting of point 7, run the block with `take="$HOME/meeting.wav"` on its first
+   line, and press Enter once the meeting ends. A session started this way ends 5 minutes after the
+   last words Deepgram heard, and the take ends there. Keep the takes, the clips and the meeting on
+   the Pi, out of the repository.
 
 ## Accept slice 1
 

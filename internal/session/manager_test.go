@@ -359,6 +359,9 @@ type recorderMock struct {
 	started  []string
 	ended    int
 	endedIDs []string // the session each EndSession was asked to end
+	// testStarted are the sessions whose recordings StartTestSession
+	// started; they are in started too.
+	testStarted []string
 
 	startErr error
 	// endErr, when set, fails every EndSession; unsavedPath is the raw file
@@ -383,6 +386,18 @@ func (r *recorderMock) StartSession(id string) error {
 		return r.startErr
 	}
 	r.started = append(r.started, id)
+	return nil
+}
+
+// StartTestSession starts a test session's recording as StartSession starts
+// any, and records it in testStarted too.
+func (r *recorderMock) StartTestSession(id string) error {
+	if err := r.StartSession(id); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.testStarted = append(r.testStarted, id)
 	return nil
 }
 

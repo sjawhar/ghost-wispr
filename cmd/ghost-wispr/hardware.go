@@ -171,6 +171,7 @@ With no subcommand, ghost-wispr runs the recorder. Subcommands:
   tts-first-audio    time each sentence on stdin to its first text-to-speech audio (--model, --voice, --clip)
   measure wake       measure paused-listener wake recognition from stored audio (-audio DIR or -phrases DIR; recorder paused; -status-url URL; -tags kws builds)
   measure labels     score Deepgram's speaker labels on a meeting WAV against hand labels (-audio FILE -vendors deepgram [-labels FILE]; recorder paused; -status-url URL)
+  measure cut-phrases  cut a 16 kHz mono WAV of one person saying the start phrase N times into DIR/01.wav ... one clip a phrase, for measure wake -phrases (-audio FILE -out DIR -expect N [-min-gap 1s] [-margin 250ms]; reads FILE alone)
   issue-holder KEY   print the Concierge's issue_holder answer for Dispatch issue KEY
   joined-probe       act as an agent session that joins a meeting, for the joined agents' acceptance (--invitation FILE or --wait-invitation)
   agent-probe        exercise Envoy agent messaging

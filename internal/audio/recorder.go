@@ -96,23 +96,28 @@ type Recorder struct {
 	// (SinceClose).
 	sinceClose int
 	// sessionRate is the rate the recording under way is captured at, as
-	// StartSession recorded it.
+	// StartSession recorded it, and sessionTest whether it is a test
+	// session's (StartTestSession).
 	sessionRate int
+	sessionTest bool
 	// unsavedID and unsavedPath name a recording EndSession closed but could
-	// not save, captured at unsavedRate; EndSession for that session saves it,
-	// unless DiscardUnsaved gave up on it first.
+	// not save, captured at unsavedRate, a test session's if unsavedTest;
+	// EndSession for that session saves it, unless DiscardUnsaved gave up on
+	// it first.
 	unsavedID   string
 	unsavedPath string
 	unsavedRate int
+	unsavedTest bool
 	// savingPath is the raw recording EndSession is saving now.
 	savingPath string
 	// rates keeps the rate of each session's raw recording, which the raw
 	// file does not (UseSessionRates); nil keeps none.
 	rates SessionRates
 
-	// encode saves the raw recording at rawPath, captured at sampleRate,
-	// under name (without its extension) in the audio directory and returns
-	// the saved file (defaultEncode).
+	// encode saves an ordinary session's raw recording at rawPath, captured
+	// at sampleRate, under name (without its extension) in the audio
+	// directory and returns the saved file (defaultEncode). A test session's
+	// is never encoded (saveRaw).
 	encode func(ctx context.Context, rawPath, name string, sampleRate int) (string, error)
 	// createRaw creates a session's raw recording, refusing one that exists
 	// (createRawFile).
@@ -237,8 +242,23 @@ func createRawFile(path string) (*os.File, error) {
 // leaving the file as it is and starting nothing. With session rates kept
 // (UseSessionRates), it first records the rate the recording is captured at,
 // and starts nothing if it cannot: a raw recording whose rate is not kept
-// would be recovered at the wrong one.
+// would be recovered at the wrong one. Its recording is saved as MP3, else
+// WAV (defaultEncode).
 func (r *Recorder) StartSession(sessionID string) error {
+	return r.startSession(sessionID, false)
+}
+
+// StartTestSession is StartSession for a test session, which an acceptance
+// step records the room in (session.Manager.ArmTestSessions): its recording
+// is saved as WAV, the 16-bit mono PCM the recorder captured at the
+// session's rate with no MP3 encode, so a measurement reads the very samples
+// the microphone gave.
+func (r *Recorder) StartTestSession(sessionID string) error {
+	return r.startSession(sessionID, true)
+}
+
+// startSession is StartSession, for a test session if test.
+func (r *Recorder) startSession(sessionID string, test bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -288,6 +308,7 @@ func (r *Recorder) StartSession(sessionID string) error {
 	r.rawPath = rawPath
 	r.rawFile = rawFile
 	r.sessionRate = rate
+	r.sessionTest = test
 
 	// The audio buffered for the session's start leads its recording.
 	before, held := r.takeLeadLocked()
@@ -322,23 +343,24 @@ func (r *Recorder) takeLeadLocked() (before, held []byte) {
 }
 
 // EndSession closes session sessionID's recording and saves it, returning the
-// saved file. If that session's recording was closed earlier but could not be
-// saved, it tries to save it again, so a session end that is retried keeps its
-// recording. For any other session it returns nothing: it never saves or
-// returns another session's recording.
+// saved file: a test session's as WAV (StartTestSession), any other's as MP3,
+// else WAV. If that session's recording was closed earlier but could not be
+// saved, it tries to save it again, the same way, so a session end that is
+// retried keeps its recording. For any other session it returns nothing: it
+// never saves or returns another session's recording.
 func (r *Recorder) EndSession(sessionID string) (string, error) {
 	r.mu.Lock()
 	if sessionID == "" || sessionID != r.sessionID || r.rawFile == nil {
 		retry := sessionID != "" && sessionID == r.unsavedID
-		rawPath, rate := r.unsavedPath, r.unsavedRate
+		rawPath, rate, test := r.unsavedPath, r.unsavedRate, r.unsavedTest
 		r.mu.Unlock()
 		if !retry {
 			return "", nil
 		}
-		return r.save(sessionID, rawPath, rate)
+		return r.save(sessionID, rawPath, rate, test)
 	}
 
-	rawPath, rawFile, rate := r.rawPath, r.rawFile, r.sessionRate
+	rawPath, rawFile, rate, test := r.rawPath, r.rawFile, r.sessionRate, r.sessionTest
 	r.sessionID = ""
 	r.rawPath = ""
 	r.rawFile = nil
@@ -348,27 +370,27 @@ func (r *Recorder) EndSession(sessionID string) (string, error) {
 
 	if err := rawFile.Close(); err != nil {
 		r.mu.Lock()
-		r.unsavedID, r.unsavedPath, r.unsavedRate = sessionID, rawPath, rate
+		r.unsavedID, r.unsavedPath, r.unsavedRate, r.unsavedTest = sessionID, rawPath, rate, test
 		r.savingPath = ""
 		r.mu.Unlock()
 		return "", fmt.Errorf("close raw pcm file: %w", err)
 	}
-	return r.save(sessionID, rawPath, rate)
+	return r.save(sessionID, rawPath, rate, test)
 }
 
-// save encodes the closed recording of sessionID, captured at sampleRate, and
-// removes its raw file. If it cannot, the recording is kept for that
-// session's next EndSession to save.
-func (r *Recorder) save(sessionID, rawPath string, sampleRate int) (string, error) {
-	audioPath, err := r.encode(context.Background(), rawPath, sessionID, sampleRate)
+// save saves the closed recording of sessionID, captured at sampleRate, a
+// test session's if test (saveRaw), and removes its raw file. If it cannot,
+// the recording is kept for that session's next EndSession to save.
+func (r *Recorder) save(sessionID, rawPath string, sampleRate int, test bool) (string, error) {
+	audioPath, err := r.saveRaw(context.Background(), rawPath, sessionID, sampleRate, test)
 	r.mu.Lock()
 	if r.savingPath == rawPath {
 		r.savingPath = ""
 	}
 	if err != nil {
-		r.unsavedID, r.unsavedPath, r.unsavedRate = sessionID, rawPath, sampleRate
+		r.unsavedID, r.unsavedPath, r.unsavedRate, r.unsavedTest = sessionID, rawPath, sampleRate, test
 	} else if r.unsavedID == sessionID {
-		r.unsavedID, r.unsavedPath, r.unsavedRate = "", "", 0
+		r.unsavedID, r.unsavedPath, r.unsavedRate, r.unsavedTest = "", "", 0, false
 	}
 	r.mu.Unlock()
 	if err != nil {
@@ -442,20 +464,22 @@ func (r *Recorder) KeptRawSessions() []string {
 }
 
 // SaveKept saves the raw recording kept in the audio directory for session
-// sessionID as EndSession saves a session's recording (MP3, else WAV), and
-// returns the saved file. It encodes it at the rate the session rates have
-// for it (UseSessionRates). A session from a build that kept no rate has
-// none, and its raw recording is encoded at the rate the recorder has now,
-// the rate this run's microphone opened at (else defaultSampleRate), as
-// those builds encoded it. It saves it under a temporary
+// sessionID as EndSession saves a session's recording: as WAV for a test
+// session (test, its stored flag), else MP3, else WAV; and returns the saved
+// file. It saves it at the rate the session rates have for it
+// (UseSessionRates). A session from a build that kept no rate has none, and
+// its raw recording is saved at the rate the recorder has now, the rate this
+// run's microphone opened at (else defaultSampleRate), as those builds saved
+// it. It saves it under a temporary
 // name (recording.KeptTempPaths), never the session's own, and keeps the raw
 // file: its caller renames the saved file into place only as the session
 // takes it, and erases the raw file once the saved recording is safe. So a
 // session deleted while this runs, then a stop, leaves no <id>.mp3 or
 // <id>.wav of it. It refuses a raw recording the recorder is using: the
 // recording under way, one being saved, or one waiting for its retry. Once
-// ctx is cancelled it saves nothing: the encoder is killed.
-func (r *Recorder) SaveKept(ctx context.Context, sessionID string) (string, error) {
+// ctx is cancelled it saves nothing: the encoder is killed, and a test
+// session's WAV is not written.
+func (r *Recorder) SaveKept(ctx context.Context, sessionID string, test bool) (string, error) {
 	rawPath := recording.RawPath(r.audioDir, sessionID)
 	r.mu.Lock()
 	inUse := rawPath == r.rawPath || rawPath == r.savingPath || rawPath == r.unsavedPath
@@ -480,7 +504,7 @@ func (r *Recorder) SaveKept(ctx context.Context, sessionID string) (string, erro
 			rate = recorded
 		}
 	}
-	return r.encode(ctx, rawPath, recording.KeptTempName(sessionID), rate)
+	return r.saveRaw(ctx, rawPath, recording.KeptTempName(sessionID), rate, test)
 }
 
 // DiscardUnsaved gives up on a recording EndSession closed but could not save:
@@ -490,7 +514,7 @@ func (r *Recorder) SaveKept(ctx context.Context, sessionID string) (string, erro
 func (r *Recorder) DiscardUnsaved() string {
 	r.mu.Lock()
 	rawPath := r.unsavedPath
-	r.unsavedID, r.unsavedPath, r.unsavedRate = "", "", 0
+	r.unsavedID, r.unsavedPath, r.unsavedRate, r.unsavedTest = "", "", 0, false
 	r.mu.Unlock()
 	if rawPath == "" {
 		return ""
@@ -589,6 +613,37 @@ func (r *Recorder) SinceClose() (time.Duration, bool) {
 	return pcmDuration(r.sinceClose, r.sampleRate), true
 }
 
+// saveRaw saves the raw recording at rawPath, captured at sampleRate, under
+// name in the audio directory, and returns the saved file: a test session's
+// (test) as <name>.wav, the bytes captured behind a WAV header, with no MP3
+// encoder run; any other's through encode (MP3, else WAV). A failed WAV
+// write leaves no partial file, and once ctx is cancelled it saves nothing.
+func (r *Recorder) saveRaw(ctx context.Context, rawPath, name string, sampleRate int, test bool) (string, error) {
+	if !test {
+		return r.encode(ctx, rawPath, name, sampleRate)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("save %s: %w", rawPath, err)
+	}
+	wavPath, err := r.writeWAV(rawPath, name, sampleRate)
+	if err != nil {
+		return "", fmt.Errorf("save the test session's wav: %w", err)
+	}
+	return wavPath, nil
+}
+
+// writeWAV writes the raw recording at rawPath, captured at sampleRate, as
+// <name>.wav in the audio directory (pcmToWav), and returns its path. A
+// failed write leaves no partial file.
+func (r *Recorder) writeWAV(rawPath, name string, sampleRate int) (string, error) {
+	wavPath := filepath.Join(r.audioDir, name+".wav")
+	if err := pcmToWav(rawPath, wavPath, sampleRate); err != nil {
+		_ = erase.Remove(wavPath) // a partial file the failed write left
+		return "", err
+	}
+	return wavPath, nil
+}
+
 // defaultEncode saves the raw recording at rawPath, captured at sampleRate,
 // as <name>.mp3 in the audio directory, else, once the MP3 encoders failed or
 // ran out of time, as <name>.wav, and returns the saved file. A failed encoder
@@ -620,12 +675,10 @@ func (r *Recorder) defaultEncode(ctx context.Context, rawPath, name string, samp
 		return "", fmt.Errorf("save %s: %w", rawPath, err)
 	}
 
-	wavPath := filepath.Join(r.audioDir, name+".wav")
-	if err := pcmToWav(rawPath, wavPath, sampleRate); err != nil {
-		_ = erase.Remove(wavPath) // a partial file the failed write left
+	wavPath, err := r.writeWAV(rawPath, name, sampleRate)
+	if err != nil {
 		return "", fmt.Errorf("encode wav fallback: %w", err)
 	}
-
 	return wavPath, nil
 }
 
@@ -665,30 +718,42 @@ func encodeWithLame(ctx context.Context, rawPath, outputPath string, sampleRate 
 	return nil
 }
 
+// pcmToWav writes the raw recording at rawPath, captured at sampleRate, to
+// wavPath as a WAV (WriteWAV).
 func pcmToWav(rawPath, wavPath string, sampleRate int) error {
 	pcmData, err := os.ReadFile(rawPath)
 	if err != nil {
 		return fmt.Errorf("read raw pcm data: %w", err)
 	}
+	return WriteWAV(wavPath, pcmData, sampleRate)
+}
 
-	out, err := os.OpenFile(wavPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
-	if err != nil {
-		return fmt.Errorf("open wav output: %w", err)
-	}
-	defer func() { _ = out.Close() }()
-
-	header, err := wavHeader(len(pcmData), sampleRate, pcmChannels, pcmBitDepth)
+// WriteWAV writes pcm, the recorder's PCM (16-bit mono, little-endian) at
+// sampleRate, to path as a WAV file: a 44-byte RIFF header, then pcm as it
+// is. It is the WAV the recorder saves, a test session's recording and the
+// MP3 encoders' fallback, so a clip cut from one (measure cut-phrases) has
+// the same format. It creates path, or truncates it; a failed write can
+// leave part of it, which the caller removes.
+func WriteWAV(path string, pcm []byte, sampleRate int) error {
+	header, err := wavHeader(len(pcm), sampleRate, pcmChannels, pcmBitDepth)
 	if err != nil {
 		return fmt.Errorf("build wav header: %w", err)
 	}
-
+	out, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("open wav output: %w", err)
+	}
 	if _, err := out.Write(header); err != nil {
+		_ = out.Close()
 		return fmt.Errorf("write wav header: %w", err)
 	}
-	if _, err := out.Write(pcmData); err != nil {
+	if _, err := out.Write(pcm); err != nil {
+		_ = out.Close()
 		return fmt.Errorf("write wav payload: %w", err)
 	}
-
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("close wav output: %w", err)
+	}
 	return nil
 }
 

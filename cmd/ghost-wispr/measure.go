@@ -7,11 +7,15 @@ import (
 )
 
 const measureUsage = `usage: ghost-wispr measure wake [flags]
-       ghost-wispr measure labels -audio FILE -vendors deepgram [-labels FILE]`
+       ghost-wispr measure labels -audio FILE -vendors deepgram [-labels FILE]
+       ghost-wispr measure cut-phrases -audio FILE -out DIR -expect N [-min-gap 1s] [-margin 250ms]`
 
 func runMeasureCommand(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 1 && args[1] == "labels" {
 		return runMeasureLabels(args[2:], stdout, stderr)
+	}
+	if len(args) > 1 && args[1] == "cut-phrases" {
+		return runMeasureCutPhrases(args[2:], stdout, stderr)
 	}
 	return runMeasureCommandFor(args, stdout, stderr,
 		func(args []string, stdout, stderr io.Writer) int {

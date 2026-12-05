@@ -53,7 +53,7 @@ func TestARawKeptAfterAStopIsSavedAtItsTrueDuration(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = reopened.Close() })
-	saved, err := newSessionRecorder(audioDir, reopened).SaveKept(context.Background(), id)
+	saved, err := newSessionRecorder(audioDir, reopened).SaveKept(context.Background(), id, false)
 	if err != nil {
 		t.Fatalf("SaveKept: %v", err)
 	}

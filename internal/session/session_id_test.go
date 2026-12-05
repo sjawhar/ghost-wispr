@@ -32,6 +32,8 @@ func (r *takenRecorder) StartSession(sessionID string) error {
 	return nil
 }
 
+func (r *takenRecorder) StartTestSession(sessionID string) error { return r.StartSession(sessionID) }
+
 func (*takenRecorder) EndSession(string) (string, error) { return "", nil }
 
 func (*takenRecorder) DiscardUnsaved() string { return "" }

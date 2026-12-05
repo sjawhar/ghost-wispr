@@ -146,7 +146,7 @@ func TestARecoveredRawEncodesAtItsTrueDuration(t *testing.T) {
 	restarted := NewRecorder(dir)
 	restarted.UseSessionRates(rates)
 	for _, id := range []string{captured, older} {
-		saved, err := restarted.SaveKept(context.Background(), id)
+		saved, err := restarted.SaveKept(context.Background(), id, false)
 		if err != nil {
 			t.Fatalf("SaveKept %s: %v", id, err)
 		}
@@ -237,7 +237,7 @@ func TestARawWithNoRateRecordedEncodesAtTheMicsRate(t *testing.T) {
 	if err := recorder.SetSampleRate(48000); err != nil {
 		t.Fatal(err)
 	}
-	saved, err := recorder.SaveKept(context.Background(), id)
+	saved, err := recorder.SaveKept(context.Background(), id, false)
 	if err != nil {
 		t.Fatalf("SaveKept: %v", err)
 	}
