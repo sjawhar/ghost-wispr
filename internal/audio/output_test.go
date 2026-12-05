@@ -1077,7 +1077,8 @@ func (s *replayStream) Write(frame []int16) error {
 // not CLOCK_MONOTONIC read with that end's At: the replay stamps both.
 func TestASpeechWhoseLastAudioIsReplayedEndsAfterTheReplay(t *testing.T) {
 	const rate = 48000
-	wall0, mono0 := time.Now(), monoclock.Read()
+	base := monoclock.Now()
+	wall0, mono0 := base.Wall, base.Mono
 	stream := &replayStream{fakeStream: newFakeStream(rate), back: rate / 20, release: make(chan struct{})}
 	out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) { return stream, rate, nil }})
 	t.Cleanup(func() { _ = out.Close() })

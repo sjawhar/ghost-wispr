@@ -340,8 +340,8 @@ func TestAudibleEventOfAResampledInputLeadsByItsFilter(t *testing.T) {
 type liveStream struct{ *clockedStream }
 
 func (s *liveStream) playPosition() (playPosition, bool) {
-	before := monoclock.Read()
-	wall := time.Now()
+	start := monoclock.Now()
+	before, wall := start.Mono, start.Wall
 	s.mu.Lock()
 	r := positionRead{running: s.running, written: s.written, before: before}
 	s.mu.Unlock()
