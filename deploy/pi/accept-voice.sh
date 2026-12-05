@@ -273,9 +273,9 @@ Options:
                       and Envoy URLs, the tokens, the devices) is that environment's, else the
                       config's, never .env's. UNKNOWN when NAME has no main process, its ExecStart is
                       not one command run as that process, its binary cannot run, or NAME restarted
-                      or ended while the driver waited for a person (the rig prompt, measure-echo's
-                      consent). listener-cpu, and scripted with more than one --engine, need the
-                      unit restarted, so each is UNKNOWN with --unit.
+                      or ended before the first change, while the driver waited for a person (the rig
+                      prompt, measure-echo's consent) or for /ws. listener-cpu, and scripted with more
+                      than one --engine, need the unit restarted, so each is UNKNOWN with --unit.
   --rounds N --sessions N --script FILE
                       accepted for the other slices' steps
 
@@ -1776,11 +1776,12 @@ start_unit_run() {
     | ltrimstr("The meeting voice is off: ")' <<<"$status_json")
   [[ -z $voice_off_reason ]] || return 3
   jq -e '.paused == true' >/dev/null <<<"$status_json" || fail "loopback: $unit did not start paused"
-  # With --unit, the run's first change is the resume below: from here every exit puts capture back
-  # through the API (restore_attached).
-  changed=true
-
   subscribe_ws
+  # The run's first change is the resume below. The subscription waited, so with --unit the unit is
+  # checked again right before it (attached_unit_unchanged), and only then does every exit put
+  # capture back through the API (restore_attached).
+  attached_unit_unchanged
+  changed=true
   resume_capture ''
   pass "capture: resumed on the loopback in $capturing_ms ms"
   pass "deepgram: connected $connected_ms ms after the resume"
@@ -1797,6 +1798,8 @@ subscribe_ws() {
   ws_pid=$!
   deadline=$(($(now_ms) + event_timeout * 1000))
   if ! wait_for_event connection 1 "$deadline"; then
+    # With --unit, a unit that ended while the driver waited is named first.
+    attached_unit_unchanged
     if [[ -s $ws_capture ]]; then
       unknown "/ws: no connection event in $event_timeout s; it read: $(head -c 300 "$ws_capture")"
     fi
@@ -4796,9 +4799,12 @@ step_measure_echo() {
   local played_ms lines lost rc deadline begun="$work_dir/readers.begun" stop="$work_dir/readers.stop"
   ask_person "This step records the room through the Jabra into test recording sessions that it deletes at the end. It needs you, a second reader and a laptop with a loudspeaker at the Pi, and everyone in the room must agree to the test recording. Type yes to go on."
   [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
+  subscribe_ws
+  # The first change is the muted part's resume. With --unit the unit is checked right before it,
+  # after the person's answer and the subscription, and only then does every exit clean up
+  # (echo_cleanup).
   attached_unit_unchanged
   echo_started=true
-  subscribe_ws
 
   begin_part muted
   muted_read

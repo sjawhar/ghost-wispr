@@ -2209,6 +2209,14 @@ def curl(args):
     if path.startswith(("/api/tts/", "/api/sessions?")) or re.fullmatch(r"/api/sessions/[A-Za-z0-9_-]+", path):
         return echo_api(method, path, body, answer)
     if method == "GET" and path == "/ws":
+        # ws-release-at-subscribe and ws-restart-at-subscribe: once, as the driver subscribes to /ws,
+        # the build's unit ends and the release starts again at the same address, or the build
+        # restarts; the stream then comes from the new process, whose connection event satisfies
+        # the subscription (Sol's review of #245 at e8ab95e8).
+        if ("ws-release-at-subscribe" in SCENARIO or "ws-restart-at-subscribe" in SCENARIO) and not read("ws-replaced", "").strip():
+            write("ws-replaced", "1\n")
+            stop()
+            start(RELEASE_UNIT if "ws-release-at-subscribe" in SCENARIO else BRANCH_UNIT)
         return stream()
     return answer(404, {"error": "not found"})
 
@@ -3753,6 +3761,23 @@ done
 launch_person echo-unit-release-at-prompt pass,echo-release-at-prompt -- $echo_args $unit_flag
 # shellcheck disable=SC2086
 launch_person echo-unit-restart-at-prompt pass,echo-restart-at-prompt -- $echo_args $unit_flag
+# Sol's review of #245 at e8ab95e8: the build replaced by the release, or restarted, as the driver
+# subscribes to /ws, after its checks at the prompts and before its first change: states and
+# measure-echo each end UNKNOWN before any change.
+for name in states-unit-ws-release states-unit-ws-restart; do
+  branch_env[$name]=$states_settings
+done
+for name in echo-unit-ws-release echo-unit-ws-restart; do
+  branch_env[$name]=GHOST_WISPR_VOICE_ENABLED=true
+done
+# shellcheck disable=SC2086
+launch_person states-unit-ws-release pass,ws-release-at-subscribe -- $states_args $unit_flag
+# shellcheck disable=SC2086
+launch_person states-unit-ws-restart pass,ws-restart-at-subscribe -- $states_args $unit_flag
+# shellcheck disable=SC2086
+launch_person echo-unit-ws-release pass,ws-release-at-subscribe -- $echo_args $unit_flag
+# shellcheck disable=SC2086
+launch_person echo-unit-ws-restart pass,ws-restart-at-subscribe -- $echo_args $unit_flag
 
 # barge-in: a pass; the stop rule off (the negative control); answers too short to count; a
 # backchannel that stops speech. Each answer but barge-short's ends from the step's clips
@@ -4779,6 +4804,25 @@ done
   || check_failed "echo-unit-release-at-prompt: the release did not take the build's place at the prompt, so the case shows nothing"
 [[ $(cat "$root/echo-unit-restart-at-prompt/state/starts" 2>/dev/null) == 2 ]] \
   || check_failed "echo-unit-restart-at-prompt: the build did not restart at the prompt (starts: $(cat "$root/echo-unit-restart-at-prompt/state/starts" 2>/dev/null)), so the case shows nothing"
+# The build replaced or restarted as the driver subscribed to /ws: UNKNOWN before any change, no POST
+# and no audio; each case first checks that the fake really replaced or restarted it.
+for name in states-unit-ws-release states-unit-ws-restart echo-unit-ws-release echo-unit-ws-restart; do
+  [[ -s $root/$name/state/ws-replaced ]] \
+    || check_failed "$name: the fake never replaced the unit as /ws opened, so the case shows nothing"
+  expect_rc "$name" 2
+  expect_line "$name" 'UNKNOWN: ghost-wispr-branch.service restarted or ended while the driver waited (process '
+  expect_no_line "$name" 'restore:'
+  expect_no_line "$name" 'cleanup:'
+  expect_untouched "$name"
+done
+for name in states-unit-ws-release echo-unit-ws-release; do
+  [[ $(cat "$root/$name/state/unit" 2>/dev/null) == ghost-wispr.service ]] \
+    || check_failed "$name: the release did not take the build's place as /ws opened, so the case shows nothing"
+done
+for name in states-unit-ws-restart echo-unit-ws-restart; do
+  [[ $(cat "$root/$name/state/starts" 2>/dev/null) == 2 ]] \
+    || check_failed "$name: the build did not restart as /ws opened (starts: $(cat "$root/$name/state/starts" 2>/dev/null)), so the case shows nothing"
+done
 
 # wake-sound.
 expect_rc wake 0
