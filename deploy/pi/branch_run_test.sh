@@ -778,10 +778,24 @@ run_script "$run_id" --env $'GHOST_WISPR_NOTE=caf\xe9 sentinel-u8' || rc=$?
 [[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "a value that is not UTF-8 reached the Pi or GitHub"
 ! grep -Fq 'sentinel-u8' "$work/out" || fail "the refusal of a value that is not UTF-8 printed the value: $(<"$work/out")"
 grep -Fq 'its value is not UTF-8 text' "$work/out" || fail "the refusal does not say the value is not UTF-8 text: $(<"$work/out")"
-# Its control: UTF-8 text that is not ASCII is accepted.
-rc=0
-run_script "$run_id" --env 'GHOST_WISPR_NOTE=café ✓' || rc=$?
-! grep -Fq 'not UTF-8' "$work/out" || fail "UTF-8 text that is not ASCII was refused as not UTF-8: $(<"$work/out")"
+# Unicode noncharacters, which systemd's UTF-8 check refuses too (Sol's review of #245 at a24165a3):
+# U+FDD0, U+FFFF and U+10FFFF, as UTF-8.
+for noncharacter in $'\xef\xb7\x90' $'\xef\xbf\xbf' $'\xf4\x8f\xbf\xbf'; do
+  rc=0
+  run_script "$run_id" --env "GHOST_WISPR_NOTE=a${noncharacter}z sentinel-nc" || rc=$?
+  ((rc == 2)) || fail "[a value with a noncharacter]: exit $rc, want 2: $(<"$work/out")"
+  [[ ! -s $TEST_LOG/ssh && ! -s $TEST_LOG/gh && -z $(events) ]] || fail "a value with a noncharacter reached the Pi or GitHub"
+  ! grep -Fq 'sentinel-nc' "$work/out" || fail "the refusal of a value with a noncharacter printed the value: $(<"$work/out")"
+  grep -Fq 'its value is not UTF-8 text' "$work/out" || fail "the refusal of a noncharacter does not say why: $(<"$work/out")"
+done
+
+start_case 'UTF-8 text that is not ASCII reaches the build byte for byte'
+# The control of the refusals above: accented letters, a symbol, U+FEFF and an emoji are text
+# systemd's environment file holds.
+readonly unicode_value=$'café ✓ \xef\xbb\xbf \xf0\x9f\x98\x80'
+run_script "$run_id" --env "GHOST_WISPR_NOTE=$unicode_value" || fail "exit $?: $(<"$work/out")"
+read_back=$(systemd_reads "$settings_file") || fail "systemd cannot read $settings_file: $(cat -- "$settings_file")"
+[[ $read_back == "GHOST_WISPR_NOTE=$unicode_value" ]] || fail "systemd reads [$read_back] from $settings_file, not the value byte for byte"
 
 start_case 'a usage error changes nothing'
 for args in '' '--run' '--bogus' 'abc' '12 34' '12;id' '-1' '1234567890 --env' '--env=GHOST_WISPR_X=1 1234567890'; do

@@ -479,8 +479,6 @@ def systemctl(args):
             else:
                 print(time.strftime("%a %Y-%m-%d %H:%M:%S UTC", time.gmtime(started)))
         elif prop == "ExecStart":
-            if "restart-at-prompt" in SCENARIO:
-                write("exec-start-read", "1\n")
             # As systemd 255 shows a running unit's commands, one a line: each one's path and argv,
             # and the pid it runs as, the unit's main process. exec-start-two: a second command
             # before it, the release's binary, as a unit with two ExecStart lines shows them;
@@ -1514,12 +1512,6 @@ def render(path):
 
 def arecord(args):
     if args[:1] == ["-l"]:
-        # restart-at-prompt: the unit restarts, once, as the person reads the rig prompt, after the
-        # driver read the binary it runs (its ExecStart): a new main process, as systemd gives it.
-        if "restart-at-prompt" in SCENARIO and read("exec-start-read", "").strip() and not read("restarted-at-prompt", "").strip():
-            write("restarted-at-prompt", "1\n")
-            stop()
-            start(BRANCH_UNIT)
         print("card 2: Loopback [Loopback], device 0: Loopback PCM [Loopback PCM]" if "no-loopback" not in SCENARIO else "")
         print("card 3: J75 [Jabra Speak2 75], device 0: USB Audio [USB Audio]")
         if "no-rig" not in SCENARIO:
@@ -2152,14 +2144,12 @@ def curl(args):
     if not running():
         return refuse_connection()
     path = url.split("8080", 1)[1]
-    # cleanup-status-release and cleanup-list-release: once the person armed it (state
-    # replace-at-status or replace-at-list), the next GET /api/status, or GET /api/sessions?..., replaces
-    # the build by the release before it answers: a replacement inside the exit's cleanup, after its
-    # first read of the unit (Sol's review of #245 at 071a736e).
-    for arm, wanted in (("replace-at-status", path == "/api/status"), ("replace-at-list", path.startswith("/api/sessions?"))):
-        if method == "GET" and wanted and read(arm, "").strip() == "armed":
-            write(arm, "done\n")
-            replace_unit(RELEASE_UNIT)
+    # cleanup-status-release: once the person armed it (state replace-at-status), the next GET
+    # /api/status replaces the build by the release before it answers: a replacement inside the
+    # exit's cleanup, after its first read of the unit (Sol's review of #245 at 071a736e).
+    if method == "GET" and path == "/api/status" and read("replace-at-status", "").strip() == "armed":
+        write("replace-at-status", "done\n")
+        replace_unit(RELEASE_UNIT)
     if method == "GET" and path == "/api/status":
         state = level()
         paused = state != "recording"
@@ -2639,9 +2629,6 @@ def person(args):
         every = 10 if "readers-heard" in SCENARIO else 4
         with open(args[1]) as f:
             hear([w for i, w in enumerate(f.read().split()) if i % every != every - 1])
-    elif args[0] == "restart-branch":
-        # The pull request's build restarts: its unit runs a new main process.
-        replace_unit(BRANCH_UNIT)
     elif args[0] == "release-again":
         # The build's unit ends, and branch-run.sh's cleanup starts the release again, at the same
         # address.
@@ -2825,9 +2812,6 @@ if [[ \${1:-} == light-state && \${2:-} == --led && \${3:-} == 2 ]]; then
   fi
   exit 0
 fi
-# The command line of the process that launched this binary, as it reads while this runs
-# (expect_no_secret_in_launcher).
-[[ -z \${GW_FAKE_STATE:-} ]] || { tr '\0' ' ' <"/proc/\$PPID/cmdline"; printf '\n'; } >>"\$GW_FAKE_STATE/launcher.log" 2>/dev/null
 exec python3 $(printf '%q' "$fakepi") binary "\$@"
 EOF
   chmod +x "$1"
@@ -2980,42 +2964,17 @@ launch_person() {
             "${fake[@]}" ring >&9
           fi
           ;;
-        'PERSON: Play the known speech'*)
-          # echo-release-at-control: while the laptop would play, the build's unit ends and the
-          # release starts in its place; then the person stops the driver with SIGTERM, as
-          # term-readers does.
-          if [[ $scenario == *echo-release-at-control* ]]; then
-            "${fake[@]}" release-again
-            pkill -TERM -f -- "--read-text $dir/read.txt"
-          else
-            "${fake[@]}" laptop "$dir/echo.txt" && printf 'done\n' >&9
-          fi
-          ;;
+        'PERSON: Play the known speech'*) "${fake[@]}" laptop "$dir/echo.txt" && printf 'done\n' >&9 ;;
         'PERSON: Read the reading text'*)
           # term-readers: instead of reading, the person stops the driver with SIGTERM, as a
           # terminal closing or a kill does: the driver and its subshells, whose command lines name
           # this case's reading text. (SIGINT cannot reach a driver this test starts in the
           # background, which bash starts with SIGINT ignored.)
-          # cleanup-list-release: the same, and the exit's first list of the sessions finds the release in
-          # the build's place.
-          if [[ $scenario == *cleanup-list-release* ]]; then
-            printf 'armed\n' >"$dir/state/replace-at-list"
-            pkill -TERM -f -- "--read-text $dir/read.txt"
-          elif [[ $scenario == *term-readers* ]]; then
+          if [[ $scenario == *term-readers* ]]; then
             pkill -TERM -f -- "--read-text $dir/read.txt"
           else
             "${fake[@]}" read "$dir/read.txt" && printf 'done\n' >&9
           fi
-          ;;
-        'PERSON: This step records the room through the Jabra'*)
-          # echo-release-at-prompt and echo-restart-at-prompt: while the person reads measure-echo's
-          # consent prompt, the build's unit ends and the release starts again, or the build restarts.
-          if [[ $scenario == *echo-release-at-prompt* ]]; then
-            "${fake[@]}" release-again
-          elif [[ $scenario == *echo-restart-at-prompt* ]]; then
-            "${fake[@]}" restart-branch
-          fi
-          printf 'yes\n' >&9
           ;;
         'PERSON: '*) printf 'yes\n' >&9 ;;
       esac
@@ -3079,21 +3038,6 @@ expect_builds() {
   fi
   others=$(grep -v -- "^$2 $3 " "$log")
   [[ -z $others ]] || check_failed "$1: the driver ran a binary other than the $2 build with $3: $(tr '\n' '|' <<<"$others")"
-}
-
-# expect_no_secret_in_launcher NAME: no secret of the .env (the Dispatch token, the Deepgram key) is
-# in the command line of the process that launched the unit's binary in NAME, as the fake binary
-# read it while it ran (launcher.log; for a test agent, timeout, which waits on it). A log with no
-# line shows no launcher at all, so it fails.
-expect_no_secret_in_launcher() {
-  local log="$root/$1/state/launcher.log"
-  if [[ ! -s $log ]]; then
-    check_failed "$1: the fake binary logged no launcher, so whether a secret was in its command line is not shown"
-    return
-  fi
-  if grep -Fq -e good-token -e example-not-a-key -- "$log"; then
-    check_failed "$1: a secret of the unit's environment was in its binary's launcher's command line: $(grep -F -e good-token -e example-not-a-key -- "$log" | head -c 600)"
-  fi
 }
 
 # expect_restored NAME: the .env is byte for byte the original, in its mode, the saved capture state
@@ -3494,18 +3438,10 @@ run_agent_cases() {
   launch agent-gap-hidden-speech 'ask-agent,agent-hidden-speech,agent-gap-hidden-speech,capture-buffer-5000' yes -- $agent_args
   # shellcheck disable=SC2086
   launch agent-pass 'ask-agent,capture-buffer-5000' yes -- $agent_args
-  # ask-agent with --unit (Sol's review of #245 at a7196d9e): its test agents (agent-probe), binaries
-  # the step runs itself, are the build's, with the unit's environment.
-  branch_env[agent-unit]=$'GHOST_WISPR_MIC_DEVICE=Loopback\nGHOST_WISPR_VOICE_ENABLED=true\nGHOST_WISPR_VOICE_ENGINE=gptlive'
-  # shellcheck disable=SC2086
-  launch agent-unit 'ask-agent,capture-buffer-5000' yes -- $agent_args --unit ghost-wispr-branch.service
 }
 
 check_agent_cases() {
   local scenario
-  expect_rc agent-unit 0
-  expect_builds agent-unit branch unit-settings
-  expect_no_secret_in_launcher agent-unit
   for scenario in speech-tail hidden-speech no-sound no-words pass; do
     [[ -s $root/agent-$scenario/state/recordings ]] || check_failed "agent-$scenario: no rig recording was made"
     if fake_overran "agent-$scenario"; then
@@ -3809,7 +3745,6 @@ branch_env[states-unit]=$states_settings
 branch_env[states-unit-light-dim]=$states_settings
 branch_env[states-unit-missing]=${states_settings/$'\nGHOST_WISPR_VOICE_PAUSED_LISTENER=true'/}
 branch_env[states-unit-different]=${states_settings/MIC_DEVICE=Loopback/MIC_DEVICE=plughw:CARD=Sentinel7f3a}
-branch_env[ask-unit]=$'GHOST_WISPR_MIC_DEVICE=Loopback\nGHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1\nGHOST_WISPR_VOICE_ENABLED=true'
 branch_env[holders-unit]=GHOST_WISPR_VOICE_ENABLED=true
 for name in states-unit states-unit-missing states-unit-different; do
   # shellcheck disable=SC2086 # The arguments are words.
@@ -3819,12 +3754,15 @@ done
 launch_person states-unit-light-dim light-dim -- $states_args $unit_flag
 # shellcheck disable=SC2086
 launch states-unit-inactive pass '' -- $states_args $unit_flag
-# shellcheck disable=SC2086
-launch ask-unit pass '' -- $ask_args $unit_flag
-# shellcheck disable=SC2086
-launch listener-cpu-unit pass '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 $unit_flag
-# shellcheck disable=SC2086
-launch scripted-unit-voices pass '' -- --step scripted --engine tts --engine gptlive --questions 2 --question-dir @questions --rig-mic "$rig" $unit_flag
+# Under --unit, only states and the read-only steps run (reach, holder-cases, tts-first-audio):
+# every other step runs against the release after the merge, and prints UNKNOWN naming itself
+# before any change (after six rounds of review of #245).
+readonly unit_refused_steps='exchange wake-sound scripted ask-holder barge-in playback-cancel listener-cpu measure-echo ask-agent joined'
+for refused in $unit_refused_steps; do
+  branch_env[unit-refused-$refused]=GHOST_WISPR_VOICE_ENABLED=true
+  # shellcheck disable=SC2086
+  launch "unit-refused-$refused" pass '' -- --step "$refused" $unit_flag
+done
 # shellcheck disable=SC2086
 launch holders-unit pass '' -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4 $unit_flag
 
@@ -3859,79 +3797,55 @@ done
 
 # Sol's review of #245 at cc5b4777. holder-cases with the Pi's token held by the driver alone and not
 # by the unit (its .env without it): the build's binary runs with the unit's environment alone, so it
-# cannot reach Dispatch, as the unit could not. And the unit restarted as the person reads the rig
-# prompt (restart-at-prompt), after the driver read the binary it runs: that binary and the old
-# process's environment are not the running unit's, so UNKNOWN before any change.
+# cannot reach Dispatch, as the unit could not.
 readonly no_token_env=${original_env/$'\nGHOST_WISPR_DISPATCH_TOKEN="good-token"'/}
 branch_env[holders-unit-caller-token]=GHOST_WISPR_VOICE_ENABLED=true
 # shellcheck disable=SC2086
 launch holders-unit-caller-token caller-token '' "$no_token_env" -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4 $unit_flag
-branch_env[unit-restart-at-prompt]=$states_settings
-# shellcheck disable=SC2086
-launch unit-restart-at-prompt restart-at-prompt yes -- --step wake-sound --calls 1 --question @question.wav --rig-mic "$rig" --event-timeout 10 $unit_flag
-# Sol's review of #245 at 288622fa: measure-echo asks its own consent, after which it records. With
-# --unit, the build's unit ends while the person reads that prompt, and the release starts again at
-# the same address; or the build restarts. Either way UNKNOWN before any change: no POST, no audio.
-for name in echo-unit-release-at-prompt echo-unit-restart-at-prompt; do
-  branch_env[$name]=GHOST_WISPR_VOICE_ENABLED=true
-done
-# shellcheck disable=SC2086
-launch_person echo-unit-release-at-prompt pass,echo-release-at-prompt -- $echo_args $unit_flag
-# shellcheck disable=SC2086
-launch_person echo-unit-restart-at-prompt pass,echo-restart-at-prompt -- $echo_args $unit_flag
 # Sol's review of #245 at e8ab95e8: the build replaced by the release, or restarted, as the driver
-# subscribes to /ws, after its checks at the prompts and before its first change: states and
-# measure-echo each end UNKNOWN before any change.
+# subscribes to /ws, before its first change: UNKNOWN before any change.
 for name in states-unit-ws-release states-unit-ws-restart; do
   branch_env[$name]=$states_settings
-done
-for name in echo-unit-ws-release echo-unit-ws-restart; do
-  branch_env[$name]=GHOST_WISPR_VOICE_ENABLED=true
 done
 # shellcheck disable=SC2086
 launch_person states-unit-ws-release pass,ws-release-at-subscribe -- $states_args $unit_flag
 # shellcheck disable=SC2086
 launch_person states-unit-ws-restart pass,ws-restart-at-subscribe -- $states_args $unit_flag
-# shellcheck disable=SC2086
-launch_person echo-unit-ws-release pass,ws-release-at-subscribe -- $echo_args $unit_flag
-# shellcheck disable=SC2086
-launch_person echo-unit-ws-restart pass,ws-restart-at-subscribe -- $echo_args $unit_flag
 # Sol's review of #245 at a7196d9e. The build replaced by the release in mid-step, after the run's
-# first change: states at its first ring question, measure-echo at its control part, then stopped;
-# each found listening (saved state 2), whose put-back resumes. The exit never resumes, closes or
-# deletes on the replacement.
+# first change: states, found listening (saved state 2), whose put-back resumes, at its first ring
+# question. The exit never resumes or closes the replacement.
 branch_env[states-unit-ring-release]=$states_settings
 initial_saved[states-unit-ring-release]=2
-branch_env[echo-unit-control-release]=$'GHOST_WISPR_VOICE_ENABLED=true\nGHOST_WISPR_VOICE_PAUSED_LISTENER=true'
-initial_saved[echo-unit-control-release]=2
 # shellcheck disable=SC2086
 launch_person states-unit-ring-release pass,ring-release -- $states_args $unit_flag
-# shellcheck disable=SC2086
-launch_person echo-unit-control-release pass,echo-release-at-control -- $echo_args $unit_flag
 # The build replaced if the driver reads its clock between its last read of the unit and its first
 # change (clock_replace): no wait may lie there, so the run goes on, on the build.
 branch_env[states-unit-clock]=$states_settings
-branch_env[echo-unit-clock]=GHOST_WISPR_VOICE_ENABLED=true
 # shellcheck disable=SC2086
 launch_person states-unit-clock pass,clock-replace-release -- $states_args $unit_flag
-# shellcheck disable=SC2086
-launch_person echo-unit-clock pass,clock-replace-release -- $echo_args $unit_flag
 # A key of the unit's environment that is one of the driver's own names, unit_binary, naming the
 # release's binary: the step still runs the build's, and the key reaches it as the unit holds it.
 branch_env[holders-unit-collide]=$'GHOST_WISPR_VOICE_ENABLED=true\nunit_binary='"$root/holders-unit-collide/deploy/ghost-wispr"
 # shellcheck disable=SC2086
 launch holders-unit-collide pass '' -- --step holder-cases --issue-live live-1 --issue-stopped stopped-2 --issue-person person-3 --issue-none none-4 $unit_flag
-# A replacement inside the exit's cleanup, after its first read of the unit (Sol's review of #245 at
-# 071a736e): states, found listening, stopped at its first ring question, replaced at the cleanup's
-# first read of /api/status; measure-echo stopped while the readers read, replaced at the cleanup's
-# first list of the sessions.
+# A replacement inside the exit's restore, after its first read of the unit (Sol's review of #245 at
+# 071a736e): states, found listening, stopped at its first ring question, replaced at the restore's
+# first read of /api/status.
 branch_env[states-unit-cleanup-status]=$states_settings
 initial_saved[states-unit-cleanup-status]=2
-branch_env[echo-unit-cleanup-list]=GHOST_WISPR_VOICE_ENABLED=true
 # shellcheck disable=SC2086
 launch_person states-unit-cleanup-status pass,cleanup-status-release -- $states_args $unit_flag
+# Sol's review of #245 at a24165a3. A release .env that routes sound to the loopback, as a run left
+# unrestored would: with --unit the step reads the build's own environment, never the .env, so it
+# runs. And an empty GHOST_WISPR_TTS_MODEL in the unit's environment, which the recorder ignores
+# (config.applyEnvOverrides): the step reads the model of the config the unit loads.
+branch_env[states-unit-env-loopback]=$states_settings
 # shellcheck disable=SC2086
-launch_person echo-unit-cleanup-list pass,cleanup-list-release -- $echo_args $unit_flag
+launch_person states-unit-env-loopback pass "$original_env"$'\nGHOST_WISPR_MIC_DEVICE=Loopback' -- $states_args $unit_flag
+branch_env[first-audio-unit-config-empty]=$'GHOST_WISPR_CONFIG=alt.yaml\nGHOST_WISPR_TTS_MODEL='
+alt_config[first-audio-unit-config-empty]=${alt_config[first-audio-unit-config]}
+# shellcheck disable=SC2086
+launch first-audio-unit-config-empty pass '' -- --step tts-first-audio --sentences 3 $unit_flag
 
 # barge-in: a pass; the stop rule off (the negative control); answers too short to count; a
 # backchannel that stops speech. Each answer but barge-short's ends from the step's clips
@@ -4295,11 +4209,6 @@ launch first-audio-local pass '' -- --step tts-first-audio --sentences 3
 readonly joined_args="--step joined --join-issue join-5 --mention @mention.wav --go-ahead @go-ahead.wav --rig-mic $rig --event-timeout 10"
 # shellcheck disable=SC2086 # The arguments are words.
 launch joined-pass joined yes -- $joined_args
-# joined with --unit (Sol's review of #245 at a7196d9e): its test agent (joined-probe), a binary the
-# step runs itself, is the build's, with the unit's environment.
-branch_env[joined-unit]=$'GHOST_WISPR_MIC_DEVICE=Loopback\nGHOST_WISPR_VOICE_ENABLED=true'
-# shellcheck disable=SC2086
-launch joined-unit joined yes -- $joined_args $unit_flag
 for scenario in other-meeting early-spoken other-spoken spoken-during-clip words-silent; do
   # shellcheck disable=SC2086
   launch "joined-$scenario" "joined,joined-$scenario" yes -- $joined_args
@@ -4814,7 +4723,7 @@ expect_line listener-cpu-hot 'FAIL: listener-cpu: quiet: the listener takes '
 expect_restored listener-cpu-hot
 
 # --unit.
-for name in states-unit states-unit-light-dim states-unit-missing states-unit-different states-unit-inactive ask-unit; do
+for name in states-unit states-unit-light-dim states-unit-missing states-unit-different states-unit-inactive; do
   # The unit's environment holds the .env's secrets: no line names one.
   expect_no_line "$name" 'example-not-a-key'
   expect_no_line "$name" 'good-token'
@@ -4852,23 +4761,15 @@ expect_line states-unit-inactive 'UNKNOWN: ghost-wispr-branch.service is not act
 expect_no_line states-unit-inactive 'restore:'
 expect_untouched states-unit-inactive
 expect_only_unit states-unit-inactive
-expect_rc ask-unit 0
-expect_line ask-unit 'PASS: voice timing log: the journal of ghost-wispr-branch.service reads from its restart'
-expect_line ask-unit 'PASS: ask-holder: the answer was spoken after "go ahead"'
-expect_line ask-unit 'PASS: ask-holder: no answer spoken for the cancelled question in 3 s'
-expect_attached_restore ask-unit
-# Its holder read, ghost-wispr issue-holder, is the build's own, with the unit's environment.
-expect_builds ask-unit branch unit-settings
-started=$(cat "$root/ask-unit/state/started-s" 2>/dev/null)
-[[ $started =~ ^[0-9]+$ ]] || check_failed "ask-unit: the fake unit gave no start time: [$started]"
-[[ $(sort -u "$root/ask-unit/state/journal-since.log" 2>/dev/null) == "@$((started - 1))" ]] \
-  || check_failed "ask-unit: the driver read the unit's journal --since $(sort -u "$root/ask-unit/state/journal-since.log" 2>/dev/null | paste -sd ' '), not from its start, @$((started - 1))"
-expect_rc listener-cpu-unit 2
-expect_line listener-cpu-unit 'UNKNOWN: listener-cpu: with --unit the step cannot run: its closed half needs the unit restarted with GHOST_WISPR_VOICE_PAUSED_LISTENER=false, and --unit never restarts ghost-wispr-branch.service'
-expect_untouched listener-cpu-unit
-expect_rc scripted-unit-voices 2
-expect_line scripted-unit-voices 'UNKNOWN: scripted: with --unit the step takes one --engine: each is a run of the unit with its own GHOST_WISPR_VOICE_ENGINE, and --unit never restarts ghost-wispr-branch.service'
-expect_untouched scripted-unit-voices
+# Every step but states and the read-only ones: UNKNOWN naming the step, before any change, with no
+# binary of the unit run.
+for refused in $unit_refused_steps; do
+  expect_rc "unit-refused-$refused" 2
+  expect_exact_line "unit-refused-$refused" "UNKNOWN: $refused with --unit: this step does not run on a pull request's build; it runs against the release after the merge. With --unit the driver runs states, reach, holder-cases and tts-first-audio"
+  expect_untouched "unit-refused-$refused"
+  [[ ! -e $root/unit-refused-$refused/state/builds.log ]] \
+    || check_failed "unit-refused-$refused: the driver ran a binary of the unit: $(tr '\n' '|' <"$root/unit-refused-$refused/state/builds.log")"
+done
 expect_rc holders-unit 0
 for line in 'PASS: holder-cases live-1 (--issue-live): {session, live}' 'PASS: holder-cases stopped-2 (--issue-stopped): {unresponsive}' \
   'PASS: holder-cases person-3 (--issue-person): {person}' 'PASS: holder-cases none-4 (--issue-none): {none}'; do
@@ -4939,79 +4840,42 @@ expect_no_line holders-unit-caller-token 'good-token'
 expect_untouched holders-unit-caller-token
 expect_only_unit holders-unit-caller-token
 expect_builds holders-unit-caller-token branch unit-settings
-# The unit restarted at the rig prompt: UNKNOWN before any change.
-[[ -s $root/unit-restart-at-prompt/state/restarted-at-prompt ]] \
-  || check_failed "unit-restart-at-prompt: the fake unit never restarted at the prompt, so the case shows nothing"
-expect_rc unit-restart-at-prompt 2
-expect_line unit-restart-at-prompt 'UNKNOWN: ghost-wispr-branch.service restarted or ended while the driver waited (process '
-expect_no_line unit-restart-at-prompt 'restore:'
-[[ ! -e $root/unit-restart-at-prompt/state/builds.log ]] \
-  || check_failed "unit-restart-at-prompt: the driver ran a binary of the unit: $(tr '\n' '|' <"$root/unit-restart-at-prompt/state/builds.log")"
-expect_untouched unit-restart-at-prompt
-expect_only_unit unit-restart-at-prompt
-# measure-echo's own prompt: the build's unit replaced by the release, or restarted, while the
-# person read it. The step asked for consent and stopped there.
-for name in echo-unit-release-at-prompt echo-unit-restart-at-prompt; do
-  expect_rc "$name" 2
-  expect_line "$name" 'PERSON: This step records the room through the Jabra'
-  expect_line "$name" 'UNKNOWN: ghost-wispr-branch.service restarted or ended while the driver waited (process '
-  expect_no_line "$name" 'restore:'
-  expect_no_line "$name" 'cleanup:'
-  expect_untouched "$name"
-done
-[[ $(cat "$root/echo-unit-release-at-prompt/state/unit" 2>/dev/null) == ghost-wispr.service ]] \
-  || check_failed "echo-unit-release-at-prompt: the release did not take the build's place at the prompt, so the case shows nothing"
-[[ $(cat "$root/echo-unit-restart-at-prompt/state/starts" 2>/dev/null) == 2 ]] \
-  || check_failed "echo-unit-restart-at-prompt: the build did not restart at the prompt (starts: $(cat "$root/echo-unit-restart-at-prompt/state/starts" 2>/dev/null)), so the case shows nothing"
 # The build replaced or restarted as the driver subscribed to /ws: UNKNOWN before any change, no POST
 # and no audio; each case first checks that the fake really replaced or restarted it.
-for name in states-unit-ws-release states-unit-ws-restart echo-unit-ws-release echo-unit-ws-restart; do
+for name in states-unit-ws-release states-unit-ws-restart; do
   [[ -s $root/$name/state/ws-replaced ]] \
     || check_failed "$name: the fake never replaced the unit as /ws opened, so the case shows nothing"
   expect_rc "$name" 2
   expect_line "$name" 'UNKNOWN: ghost-wispr-branch.service restarted or ended while the driver waited (process '
   expect_no_line "$name" 'restore:'
-  expect_no_line "$name" 'cleanup:'
   expect_untouched "$name"
 done
-for name in states-unit-ws-release echo-unit-ws-release; do
-  [[ $(cat "$root/$name/state/unit" 2>/dev/null) == ghost-wispr.service ]] \
-    || check_failed "$name: the release did not take the build's place as /ws opened, so the case shows nothing"
-done
-for name in states-unit-ws-restart echo-unit-ws-restart; do
-  [[ $(cat "$root/$name/state/starts" 2>/dev/null) == 2 ]] \
-    || check_failed "$name: the build did not restart as /ws opened (starts: $(cat "$root/$name/state/starts" 2>/dev/null)), so the case shows nothing"
-done
+[[ $(cat "$root/states-unit-ws-release/state/unit" 2>/dev/null) == ghost-wispr.service ]] \
+  || check_failed "states-unit-ws-release: the release did not take the build's place as /ws opened, so the case shows nothing"
+[[ $(cat "$root/states-unit-ws-restart/state/starts" 2>/dev/null) == 2 ]] \
+  || check_failed "states-unit-ws-restart: the build did not restart as /ws opened (starts: $(cat "$root/states-unit-ws-restart/state/starts" 2>/dev/null)), so the case shows nothing"
 
 # Sol's review of #245 at a7196d9e.
-# The build replaced by the release in mid-step: the exit never resumes, closes or deletes on the
-# replacement, and pauses it, since the run's saved resume makes it capture.
-for name in states-unit-ring-release echo-unit-control-release; do
-  [[ $(cat "$root/$name/state/unit" 2>/dev/null) == ghost-wispr.service ]] \
-    || check_failed "$name: the release did not take the build's place mid-step, so the case shows nothing"
-  after=$(sed -n '/^-- replaced by /,$p' "$root/$name/state/curl.log" 2>/dev/null | grep -E '^(POST|PUT|PATCH|DELETE) ')
-  [[ $after == 'POST http://127.0.0.1:8080/api/pause' ]] \
-    || check_failed "$name: after the release took the build's place, the driver sent [$(tr '\n' '|' <<<"$after")], want POST /api/pause alone"
-  expect_rc "$name" 1
-  expect_line "$name" 'NOTE: what answers now was capturing, as the saved resume of the run makes a new process start: the driver paused it (POST /api/pause), which opens no microphone'
-done
+# The build replaced by the release in mid-step: the exit never resumes or closes the replacement,
+# and pauses it, since the run's saved resume makes it capture.
+[[ $(cat "$root/states-unit-ring-release/state/unit" 2>/dev/null) == ghost-wispr.service ]] \
+  || check_failed "states-unit-ring-release: the release did not take the build's place mid-step, so the case shows nothing"
+after=$(sed -n '/^-- replaced by /,$p' "$root/states-unit-ring-release/state/curl.log" 2>/dev/null | grep -E '^(POST|PUT|PATCH|DELETE) ')
+[[ $after == 'POST http://127.0.0.1:8080/api/pause' ]] \
+  || check_failed "states-unit-ring-release: after the release took the build's place, the driver sent [$(tr '\n' '|' <<<"$after")], want POST /api/pause alone"
+expect_rc states-unit-ring-release 1
+expect_line states-unit-ring-release 'NOTE: what answers now was capturing, as the saved resume of the run makes a new process start: the driver paused it (POST /api/pause), which opens no microphone'
 expect_line states-unit-ring-release 'FAIL: restore: ghost-wispr-branch.service restarted or ended during the run (process '
-expect_line echo-unit-control-release 'FAIL: measure-echo: cleanup: ghost-wispr-branch.service restarted or ended during the run (process '
-expect_line echo-unit-control-release 'FAIL: measure-echo: the test sessions '
 # No clock read between the last read of the unit and the first change: the fake clock never replaced
 # the unit, and the run passed on the build.
-for name in states-unit-clock echo-unit-clock; do
-  [[ -s $root/$name/state/clock-fake ]] || check_failed "$name: the driver's clock was not the fake's, so the case shows nothing"
-  [[ $(cat "$root/$name/state/clock-hook" 2>/dev/null) == armed ]] \
-    || check_failed "$name: no read of the unit after /ws opened armed the fake clock, so the case shows nothing"
-  [[ ! -e $root/$name/state/clock-replaced ]] \
-    || check_failed "$name: the driver read its clock between its last read of the unit and its first change, where the fake replaced the unit"
-  expect_rc "$name" 0
-done
+[[ -s $root/states-unit-clock/state/clock-fake ]] || check_failed "states-unit-clock: the driver's clock was not the fake's, so the case shows nothing"
+[[ $(cat "$root/states-unit-clock/state/clock-hook" 2>/dev/null) == armed ]] \
+  || check_failed "states-unit-clock: no read of the unit after /ws opened armed the fake clock, so the case shows nothing"
+[[ ! -e $root/states-unit-clock/state/clock-replaced ]] \
+  || check_failed "states-unit-clock: the driver read its clock between its last read of the unit and its first change, where the fake replaced the unit"
+expect_rc states-unit-clock 0
 expect_builds states-unit-clock branch unit-settings
-# The probes of joined and ask-agent (check_agent_cases), the colliding key, and the unit's own config.
-expect_rc joined-unit 0
-expect_builds joined-unit branch unit-settings
+# The colliding key, and the unit's own config.
 expect_rc holders-unit-collide 0
 expect_builds holders-unit-collide branch unit-settings
 expect_only_unit holders-unit-collide
@@ -5019,26 +4883,25 @@ expect_rc first-audio-unit-config 0
 expect_line first-audio-unit-config "PASS: tts-first-audio deepgram/aura-2-thalia-en (the unit's tts.model): median 251 ms to the first frame, at most 700 ms"
 expect_no_line first-audio-unit-config 'vertex-us/'
 expect_builds first-audio-unit-config branch unit-settings
-# A replacement inside the exit's cleanup: it is read right before each resume, close or deletion;
-# what answers is never resumed, closed or deleted from.
+# A replacement inside the exit's restore: the unit is read right before each resume or close, and
+# what answers is never resumed or closed.
 [[ $(cat "$root/states-unit-cleanup-status/state/replace-at-status" 2>/dev/null) == 'done' ]] \
-  || check_failed "states-unit-cleanup-status: the fake never replaced the unit at the cleanup's read of /api/status, so the case shows nothing"
-[[ $(cat "$root/echo-unit-cleanup-list/state/replace-at-list" 2>/dev/null) == 'done' ]] \
-  || check_failed "echo-unit-cleanup-list: the fake never replaced the unit at the cleanup's list of the sessions, so the case shows nothing"
-for pair in 'states-unit-cleanup-status POST http://127.0.0.1:8080/api/pause' 'echo-unit-cleanup-list '; do
-  read -r name want <<<"$pair"
-  after=$(sed -n '/^-- replaced by /,$p' "$root/$name/state/curl.log" 2>/dev/null | grep -E '^(POST|PUT|PATCH|DELETE) ')
-  [[ $after == "$want" ]] \
-    || check_failed "$name: after the release took the build's place, the driver sent [$(tr '\n' '|' <<<"$after")], want [$want]"
-  expect_rc "$name" 1
-done
+  || check_failed "states-unit-cleanup-status: the fake never replaced the unit at the restore's read of /api/status, so the case shows nothing"
+after=$(sed -n '/^-- replaced by /,$p' "$root/states-unit-cleanup-status/state/curl.log" 2>/dev/null | grep -E '^(POST|PUT|PATCH|DELETE) ')
+[[ $after == 'POST http://127.0.0.1:8080/api/pause' ]] \
+  || check_failed "states-unit-cleanup-status: after the release took the build's place, the driver sent [$(tr '\n' '|' <<<"$after")], want POST /api/pause alone"
+expect_rc states-unit-cleanup-status 1
 expect_line states-unit-cleanup-status 'FAIL: restore: ghost-wispr-branch.service restarted or ended during the run (process '
-expect_line echo-unit-cleanup-list 'FAIL: measure-echo: cleanup: ghost-wispr-branch.service restarted or ended during the run (process '
-expect_line echo-unit-cleanup-list 'FAIL: measure-echo: the test sessions echo-'
-# No secret of the unit's environment in a command line: the launcher of the build's binary (its
-# parent, which for a test agent is timeout, waiting while it runs) holds none.
-expect_no_secret_in_launcher joined-unit
-expect_no_secret_in_launcher holders-unit
+# The release .env's loopback setting does not refuse a --unit run; the build's own environment is
+# what the step reads.
+expect_rc states-unit-env-loopback 0
+expect_no_line states-unit-env-loopback 'already routes sound to the loopback'
+expect_builds states-unit-env-loopback branch unit-settings
+# An empty model override is no override, as the recorder reads it.
+expect_rc first-audio-unit-config-empty 0
+expect_line first-audio-unit-config-empty "PASS: tts-first-audio deepgram/aura-2-thalia-en (the unit's tts.model): median 251 ms to the first frame, at most 700 ms"
+expect_no_line first-audio-unit-config-empty 'vertex-us/'
+expect_builds first-audio-unit-config-empty branch unit-settings
 
 # wake-sound.
 expect_rc wake 0

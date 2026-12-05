@@ -910,41 +910,42 @@ step `--unit ghost-wispr-branch.service`:
 bash accept-voice.sh --step states --phrase start.wav --speech stop.wav --unit ghost-wispr-branch.service
 ```
 
-With `--unit`, the driver runs the step on that unit as it runs: it never starts, stops or restarts
-a unit and never writes `.env`. Where the step would write a setting into `.env` and restart the
-release, the driver reads the environment of the unit's main process (`/proc/<MainPID>/environ`)
-and checks that each setting the step needs has the value it needs. For each one that does not, it
-prints `UNKNOWN` with the setting's name and the value the step needs, never a value the environment
-holds, as that holds the Pi's secrets; then it prints the `branch-run.sh` command with every setting
-the step needs, and exits 2 before any change. It prints `UNKNOWN` before any change, too, when the
-unit is not active, so it never runs the step on the release in the build's place. At the step's
-end, whatever the result, it puts capture back through the API alone (`POST /api/pause`, then
+With `--unit`, the driver runs only `states` and the steps that read without changing the unit
+(`reach`, `holder-cases` and `tts-first-audio`). Every other step prints `UNKNOWN`, naming itself,
+before any change: it runs against the release after the merge, as "Accept the meeting voice" says.
+
+The driver runs the step on that unit as it runs: it never starts, stops or restarts a unit and
+never writes `.env`. Where the step would write a setting into `.env` and restart the release, the
+driver reads the environment of the unit's main process (`/proc/<MainPID>/environ`) and checks that
+each setting the step needs has the value it needs. For each one that does not, it prints `UNKNOWN`
+with the setting's name and the value the step needs, never a value the environment holds, as that
+holds the Pi's secrets; then it prints the `branch-run.sh` command with every setting the step
+needs, and exits 2 before any change. It prints `UNKNOWN` before any change, too, when the unit is
+not active, so it never runs the step on the release in the build's place. At the step's end,
+whatever the result, it puts capture back through the API alone (`POST /api/pause`, then
 `POST /api/close`, or `POST /api/resume` and `POST /api/pause`) to the state it found, and checks
 that the saved capture state, `.env` and the unit's process are as it found them. If the unit
 restarted or ended during the run, what answers on the API is another process (when the build's
 unit ends, `branch-run.sh` starts the release again at the same address), and the exit leaves it
-alone: it never resumes or closes it, nor deletes its sessions, and fails. It reads the unit at its
-start and again right before each resume, close and deletion. It only pauses what answers when it
-captures, since the run's resume is saved and a new process starts capturing from it; a pause opens
-no microphone. A step that reads the journal reads the unit's own
-(`_SYSTEMD_USER_UNIT=ghost-wispr-branch.service`), from when its process started
-(`ExecMainStartTimestamp`). The commands the driver runs itself (`ghost-wispr light-state`,
-`play-sound`, `issue-holder`, `tts-first-audio`, and the test agents `agent-probe` and
-`joined-probe`) run the build's own binary: the path of the unit's `ExecStart`, whose `pid` must be
-its main process, with that process's environment alone (`/proc/<MainPID>/environ`), every key
+alone: it never resumes or closes it, and fails. It reads the unit at its start and again right
+before each resume and close. It only pauses what answers when it captures, since the run's resume
+is saved and a new process starts capturing from it; a pause opens no microphone.
+
+The commands the driver runs itself (`ghost-wispr light-state`, `issue-holder` and
+`tts-first-audio`) run the build's own binary: the path of the unit's `ExecStart`, whose `pid` must
+be its main process, with that process's environment alone (`/proc/<MainPID>/environ`), every key
 kept, in `/opt/ghost-wispr`. That environment never passes through a command line: the driver's
 Python helper reads it and starts the binary with it. A variable the driver's own shell holds, such
 as a token, never reaches it. Each setting the driver reads itself, such as `tts-first-audio`'s
-default model, `reach`'s Dispatch URL and token, the Envoy hub's URL and the sound devices, comes
-from that environment too, else from the config the unit loads (`GHOST_WISPR_CONFIG` in that
-environment, else `ghost-wispr.yaml`, a relative path in `/opt/ghost-wispr`) and its local settings
-file beside it, never from `.env`: a setting given with `--env` is the one it reads. The driver
-prints `UNKNOWN` before any change when the unit has no main process, its `ExecStart` is not one
-command, that command's `pid` is not the main process, its path holds no binary the driver can run,
-or the unit restarted or ended before the driver's first change, while it waited for a person (the
-rig prompt, `measure-echo`'s consent) or for its `/ws` subscription: the driver reads the unit last
-right before that change, after its clock. `listener-cpu`, and `scripted` with more than one
-`--engine`, need the unit restarted between their runs, so each prints `UNKNOWN` with `--unit`.
+default model, `reach`'s Dispatch URL and token and the Envoy hub's URL, comes from that environment
+too, as the recorder reads it (an empty value is no setting), else from the config the unit loads
+(`GHOST_WISPR_CONFIG` in that environment, else `ghost-wispr.yaml`, a relative path in
+`/opt/ghost-wispr`) and its local settings file beside it, never from `.env`: a setting given with
+`--env` is the one it reads. The driver prints `UNKNOWN` before any change when the unit has no main
+process, its `ExecStart` is not one command, that command's `pid` is not the main process, its path
+holds no binary the driver can run, or the unit restarted or ended before the driver's first change,
+while it waited for its `/ws` subscription: the driver reads the unit last right before that change,
+after its clock.
 
 Read the run's unit, or end it before its 2 hours:
 

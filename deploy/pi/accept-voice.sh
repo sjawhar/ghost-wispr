@@ -263,23 +263,23 @@ Options:
                       at least 20 of its words must be words --played-text does not hold
   --played-seconds S  measure-echo: the Jabra's speech with nobody reading (default $played_seconds)
   --unit NAME         run the step on the user unit NAME as it runs, such as ghost-wispr-branch.service,
-                      the pull request's build that deploy/pi/branch-run.sh starts. The driver never
-                      starts, stops or restarts a unit and never writes .env: each setting the step
-                      would write there must be in NAME's environment already (branch-run.sh --env),
-                      or the step prints UNKNOWN naming it, by its name and the value it needs. Its
-                      exit puts capture back through the API. UNKNOWN when NAME is not active.
-                      What the step runs itself (light-state, play-sound, issue-holder,
-                      tts-first-audio, the test agents) is NAME's own binary, its ExecStart, with the
-                      environment of its main process alone; each setting the step reads (tts.model,
-                      the Dispatch and Envoy URLs, the tokens, the devices) is that environment's,
+                      the pull request's build that deploy/pi/branch-run.sh starts. Only states and the
+                      steps that only read (reach, holder-cases, tts-first-audio) run with --unit;
+                      every other step prints UNKNOWN: it runs against the release after the merge.
+                      The driver never starts, stops or restarts a unit and never writes .env: each
+                      setting the step would write there must be in NAME's environment already
+                      (branch-run.sh --env), or the step prints UNKNOWN naming it, by its name and the
+                      value it needs. Its exit puts capture back through the API. UNKNOWN when NAME is
+                      not active. What the step runs itself (light-state, issue-holder,
+                      tts-first-audio) is NAME's own binary, its ExecStart, with the environment of
+                      its main process alone; each setting the step reads (tts.model, the Dispatch
+                      and Envoy URLs, the tokens) is that environment's, as the recorder reads it,
                       else that of the config NAME loads (GHOST_WISPR_CONFIG), never .env's. UNKNOWN
                       when NAME has no main process, its ExecStart is not one command run as that
                       process, its binary cannot run, or NAME restarted or ended before the first
-                      change, while the driver waited for a person (the rig prompt, measure-echo's
-                      consent) or for /ws. If NAME restarted or ended during the run, the exit fails
-                      and leaves what answers alone, but for a pause if it captures. listener-cpu,
-                      and scripted with more than one --engine, need the unit restarted, so each is
-                      UNKNOWN with --unit.
+                      change, while the driver waited for /ws. If NAME restarted or ended during the
+                      run, the exit fails and leaves what answers alone, but for a pause if it
+                      captures.
   --rounds N --sessions N --script FILE
                       accepted for the other slices' steps
 
@@ -410,6 +410,15 @@ case $step in
   reach | holder-cases | tts-first-audio) changes_unit=false ;;
   *) usage_error "unknown step: $step" ;;
 esac
+# With --unit, the run is on a pull request's build as it runs (branch-run.sh): it runs states, which
+# the states check's control needs, and the steps that only read. Every other step runs against the
+# release after the merge, and prints UNKNOWN, naming itself, before any change.
+if [[ $attached == true ]]; then
+  case $step in
+    states | reach | holder-cases | tts-first-audio) ;;
+    *) unknown "$step with --unit: this step does not run on a pull request's build; it runs against the release after the merge. With --unit the driver runs states, reach, holder-cases and tts-first-audio" ;;
+  esac
+fi
 if [[ $step == exchange && -n $go_ahead ]]; then
   unknown 'exchange: --go-ahead is not supported by this step; use --step ask-agent'
 fi
@@ -465,9 +474,6 @@ case $step in
     need_clips --question-dir "$question_dir" "$questions" 'recorded questions about scratch issues'
     need --rig-mic "$rig_mic" "$rig_need"
     ((${#engines[@]} > 0)) || engines=(tts)
-    # Each voice is a run of the unit with its own engine.
-    [[ $attached == false ]] || ((${#engines[@]} == 1)) \
-      || unknown "scripted: with --unit the step takes one --engine: each is a run of the unit with its own GHOST_WISPR_VOICE_ENGINE, and --unit never restarts $unit"
     ;;
   ask-holder)
     need --issue-live "$issue_live" 'a scratch issue a live agent session claims'
@@ -501,9 +507,6 @@ case $step in
     need --speech "$speech" 'recorded speech that is not the phrase, several seconds long'
     ((threads >= 1 && threads <= 8)) || usage_error "--threads takes 1 to 8"
     ((cpu_seconds >= 1)) || usage_error '--cpu-seconds takes at least 1'
-    # Its closed half is a second run of the unit, with the listener off.
-    [[ $attached == false ]] \
-      || unknown "listener-cpu: with --unit the step cannot run: its closed half needs the unit restarted with GHOST_WISPR_VOICE_PAUSED_LISTENER=false, and --unit never restarts $unit"
     ;;
   measure-echo)
     need --played-text "$played_text" 'the known speech the Jabra and a laptop play, one paragraph a line'
@@ -953,48 +956,29 @@ elif mode == "matched":
 EOF
 readonly mono_py
 
-# exec_py SOURCE DIR BINARY ARGS...: exec BINARY ARGS in DIR with an environment that never passes
-# through a command line nor through the driver's shell (unit_command): proc:PID, the environment
-# of process PID (/proc/PID/environ) alone, every entry as it holds it; or dotenv:PATH, its own with
-# PATH's assignments over it, read as systemd reads the .env for the release (each KEY=VALUE line,
-# export allowed, the last of each, surrounding quotes removed). PYTHONCOERCECLOCALE=0, which the
-# driver sets so that Python adds no LC_CTYPE of its own, is left out.
+# exec_py PID DIR BINARY ARGS...: exec BINARY ARGS in DIR with the environment of process PID
+# (/proc/PID/environ) alone, every entry as it holds it, so that the environment passes through
+# neither a command line nor the driver's shell (unit_command with --unit). A process whose
+# environment reads nothing runs nothing.
 read -r -d '' exec_py <<'EOF'
 import os
-import re
 import signal
 import sys
 
-source, directory, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
-kind, _, where = source.partition(":")
-if kind == "proc":
-    env = {}
-    try:
-        with open("/proc/%s/environ" % where, "rb") as f:
-            data = f.read()
-    except OSError:
-        data = b""
-    for entry in data.split(b"\0"):
-        name, sep, value = entry.partition(b"=")
-        if sep and name:
-            env[name] = value
-    if not env:
-        sys.stderr.write("cannot read the environment of process %s, which runs %s\n" % (where, argv[0]))
-        sys.exit(1)
-else:
-    env = dict(os.environb)
-    env.pop(b"PYTHONCOERCECLOCALE", None)
-    with open(where, "rb") as f:
-        lines = f.read().split(b"\n")
-    for line in lines:
-        m = re.fullmatch(rb"[ \t\n\v\f\r]*(?:export[ \t\n\v\f\r]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)", line, re.S)
-        if not m:
-            continue
-        value = m.group(2)
-        q = re.fullmatch(rb'"(.*)"|\'(.*)\'', value, re.S)
-        if q:
-            value = q.group(1) if q.group(1) is not None else q.group(2)
-        env[m.group(1)] = value
+pid, directory, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+env = {}
+try:
+    with open("/proc/%s/environ" % pid, "rb") as f:
+        data = f.read()
+except OSError:
+    data = b""
+for entry in data.split(b"\0"):
+    name, sep, value = entry.partition(b"=")
+    if sep and name:
+        env[name] = value
+if not env:
+    sys.stderr.write("cannot read the environment of process %s, which runs %s\n" % (pid, argv[0]))
+    sys.exit(1)
 # Python ignores these; the binary gets them as the driver has them.
 for sig in (signal.SIGPIPE, signal.SIGXFSZ):
     signal.signal(sig, signal.SIG_DFL)
@@ -1111,10 +1095,40 @@ yaml_file_value() {
     }' "$1" 2>/dev/null
 }
 
-# setting ENV_KEY PARENT KEY: a setting as the unit resolves it: its environment's (env_value), else
-# the local settings file, else the release config.
+# setting ENV_KEY PARENT KEY: a setting as the recorder resolves it (config.applyEnvOverrides): its
+# environment's (env_value), else the local settings file's, else the release config's. An empty
+# value in the environment is no setting; the recorder trims the Concierge's URLs before that test,
+# and the TTS model and the microphone after it, and takes any other value as it is.
 setting() {
-  env_value "$1" 2>/dev/null || yaml_value "$2" "$3"
+  local value
+  if value=$(env_value "$1" 2>/dev/null) && [[ -n $value ]]; then
+    case $1 in
+      GHOST_WISPR_CONCIERGE_*)
+        value=$(trimmed "$value")
+        [[ -z $value ]] || {
+          printf '%s\n' "$value"
+          return 0
+        }
+        ;;
+      GHOST_WISPR_TTS_MODEL | GHOST_WISPR_MIC_DEVICE)
+        trimmed "$value"
+        return 0
+        ;;
+      *)
+        printf '%s\n' "$value"
+        return 0
+        ;;
+    esac
+  fi
+  yaml_value "$2" "$3"
+}
+
+# trimmed VALUE: VALUE without the white space at its ends, as Go's strings.TrimSpace leaves it.
+trimmed() {
+  local value=$1
+  value=${value#"${value%%[![:space:]]*}"}
+  value=${value%"${value##*[![:space:]]}"}
+  printf '%s\n' "$value"
 }
 
 # provider_api NAME: the api of provider NAME in the release config (providers.NAME.api), read at
@@ -1174,11 +1188,11 @@ attach_binary() {
   unit_process=$main_pid
 }
 
-# attached_unit_unchanged: with --unit, after the driver waited for a person (the rig prompt,
-# measure-echo's consent) and before any change, require the unit still active with the main process
-# whose binary and environment attach_binary read. A unit that restarted runs another process; one
-# that ended, whose branch-run.sh cleanup starts the release again at the same address, would have the
-# driver change the release. UNKNOWN when either happened. Without --unit, nothing to check.
+# attached_unit_unchanged: with --unit, after a wait (the /ws subscription) and right before the
+# first change, require the unit still active with the main process whose binary and environment
+# attach_binary read. A unit that restarted runs another process; one that ended, whose branch-run.sh
+# cleanup starts the release again at the same address, would have the driver change the release.
+# UNKNOWN when either happened. Without --unit, nothing to check.
 attached_unit_unchanged() {
   local state pid
   [[ $attached == true ]] || return 0
@@ -1196,7 +1210,7 @@ attached_unit_unchanged() {
 # capturing from it: if it captures, it is paused, a change that opens no microphone; it is never
 # resumed or closed, and none of its sessions is deleted. It returns 1, with nothing changed, when the
 # unit is the one the run found, and without --unit.
-# shellcheck disable=SC2329 # The EXIT trap calls it, through restore_attached and echo_cleanup.
+# shellcheck disable=SC2329 # The EXIT trap calls it, through restore_attached.
 unit_was_replaced() {
   local state pid status_json
   [[ $attached == true ]] || return 1
@@ -1234,32 +1248,30 @@ select_config() {
 }
 
 # unit_command ARGS...: run the unit's binary as the unit runs it, in its directory, with its
-# environment, which passes through neither a command line nor the driver's shell: exec_py reads it
-# and execs the binary with it. For ghost-wispr.service, the release's binary with the .env's
-# variables over the driver's own environment. With --unit, the binary the unit runs (attach_binary)
-# with the environment of its main process (/proc/PID/environ) alone, every key as the unit holds
-# it, so that what a step runs itself (light-state, play-sound, issue-holder, tts-first-audio, and
-# the test agents agent-probe and joined-probe) is the build's own, and a variable the driver holds
-# and the unit does not, such as a token, never reaches it; a process whose environment reads
-# nothing runs nothing.
+# environment, never on a command line. For ghost-wispr.service, the release's binary with the .env's
+# variables, exported in a subshell. With --unit, the binary the unit runs (attach_binary) with the
+# environment of its main process (/proc/PID/environ) alone, every key as the unit holds it, through
+# exec_py, so that no value passes through the driver's shell: what a step runs itself (light-state,
+# issue-holder, tts-first-audio) is the build's own, and a variable the driver holds and the unit
+# does not, such as a token, never reaches it.
 unit_command() {
-  "${unit_launcher[@]}" "$@"
-}
-
-# set_launchers: unit_launcher, unit_command's command before its arguments, and probe_launcher, a
-# test agent's (agent-probe, joined-probe): with --unit, unit_launcher, so that the agent is the
-# build's, with the unit's environment; else the release's binary with the driver's environment.
-# Neither holds a secret, so that a caller can run either under timeout, in the background.
-unit_launcher=()
-probe_launcher=()
-set_launchers() {
   if [[ $attached == true ]]; then
-    unit_launcher=(env PYTHONCOERCECLOCALE=0 python3 -c "$exec_py" "proc:$unit_process" "$deploy_dir" "$unit_binary")
-    probe_launcher=("${unit_launcher[@]}")
-  else
-    unit_launcher=(env PYTHONCOERCECLOCALE=0 python3 -c "$exec_py" "dotenv:$env_file" "$deploy_dir" "$binary")
-    probe_launcher=("$binary")
+    python3 -c "$exec_py" "$unit_process" "$deploy_dir" "$unit_binary" "$@"
+    return
   fi
+  (
+    cd -- "$deploy_dir" || exit 1
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+      name=${BASH_REMATCH[2]}
+      value=${BASH_REMATCH[3]}
+      if [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]]; then
+        value=${BASH_REMATCH[1]}
+      fi
+      export "$name=$value"
+    done <"$env_file"
+    exec "$binary" "$@"
+  )
 }
 
 # subcommand_missing RC ERRORS: the binary answered as a build without the subcommand does: the
@@ -3289,7 +3301,7 @@ step_ask_agent() {
     cal_until+=("$(now_ms)")
   done
   probe_out="$work_dir/probe.out"
-  timeout "$((answer_timeout + event_timeout * 4))" "${probe_launcher[@]}" agent-probe --envoy "$envoy_url" \
+  timeout "$((answer_timeout + event_timeout * 4))" "$binary" agent-probe --envoy "$envoy_url" \
     --reply "$reply" --print --wait "$answer_timeout" >"$probe_out" 2>"$work_dir/probe.err" &
   probe_pid=$!
   probe_step registered $(($(now_ms) + event_timeout * 1000)) || fail "ask-agent: probe did not register: $(probe_says)"
@@ -3326,7 +3338,7 @@ step_ask_agent() {
   spoken1=$(mono_ms "$event_json")
   wait "$probe_pid" || fail "ask-agent: probe failed: $(probe_says)"
   probe_pid=
-  "${probe_launcher[@]}" agent-probe --envoy "$envoy_url" --reply "$reply" --tell "$tell" --tell-to "$pi_session" \
+  "$binary" agent-probe --envoy "$envoy_url" --reply "$reply" --tell "$tell" --tell-to "$pi_session" \
     --wait "$event_timeout" >"$work_dir/tell.out" 2>"$work_dir/tell.err" \
     || fail 'ask-agent: unsolicited send failed'
   wait_for_event voice_answer_ready 2 $(($(now_ms) + answer_timeout * 1000)) || fail 'ask-agent: no answer-ready event for the unsolicited message'
@@ -3440,9 +3452,8 @@ step_joined() {
   pass "joined: the join message names the unit's Envoy session and teaches the floor protocol"
 
   probe_out="$work_dir/probe.out"
-  # With --unit, the agent runs with the unit's environment alone, which holds that token as it does.
   auth=$(env_value GHOST_WISPR_AUTH_TOKEN 2>/dev/null) || auth=
-  GHOST_WISPR_AUTH_TOKEN=$auth timeout $((answer_timeout + 4 * event_timeout)) "${probe_launcher[@]}" joined-probe \
+  GHOST_WISPR_AUTH_TOKEN=$auth timeout $((answer_timeout + 4 * event_timeout)) "$binary" joined-probe \
     --envoy "$envoy_url" --invitation "$work_dir/join.txt" --timeout "$answer_timeout" \
     >"$probe_out" 2>"$work_dir/probe.err" &
   probe_pid=$!
@@ -4646,12 +4657,11 @@ deepgram_drops() {
   unknown "$step: cannot read Deepgram's statuses on /ws in $ws_capture"
 }
 
-# begin_part PART [ARM]: resume capture on the unit's own microphone as a test span (echo_resume), and
-# wait for capture and for Deepgram to connect (resume_capture, which takes ARM for the step's first
-# change); part_drops is deepgram_drops then.
+# begin_part PART: resume capture on the unit's own microphone as a test span (echo_resume), and
+# wait for capture and for Deepgram to connect (resume_capture); part_drops is deepgram_drops then.
 part_drops=0
 begin_part() {
-  resume_capture "$step: $1: " "$echo_resume" "${2:-}"
+  resume_capture "$step: $1: " "$echo_resume"
   deepgram_drops
   part_drops=$drops
   pass "$step: $1: capture resumed on the unit's own microphone in $capturing_ms ms, and Deepgram connected $connected_ms ms after the resume"
@@ -4906,10 +4916,10 @@ step_measure_echo() {
   local played_ms lines lost rc deadline begun="$work_dir/readers.begun" stop="$work_dir/readers.stop"
   ask_person "This step records the room through the Jabra into test recording sessions that it deletes at the end. It needs you, a second reader and a laptop with a loudspeaker at the Pi, and everyone in the room must agree to the test recording. Type yes to go on."
   [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
+  echo_started=true
   subscribe_ws
-  # The first change is the muted part's resume, which with --unit reads the unit last, after the
-  # clock and right before the POST, and only then arms the exit's cleanup (begin_part's ARM).
-  begin_part muted echo_started
+
+  begin_part muted
   muted_read
   end_part muted
   ordinary_unknown muted || :
@@ -4976,15 +4986,6 @@ step_measure_echo() {
   fi
 }
 
-# echo_sessions_left: measure-echo's cleanup on a replaced unit (unit_was_replaced): list the
-# sessions, a read, never delete one, and name the step's test sessions left for deletion by hand.
-# shellcheck disable=SC2329 # The EXIT trap calls it, through echo_cleanup.
-echo_sessions_left() {
-  new_sessions || :
-  printf 'FAIL: %s: the test sessions %s remain, or the unit'"'"'s sessions cannot be listed; delete each by hand: curl --request DELETE %s/api/sessions/ID\n' \
-    "$step" "${new_ids[*]:-}" "$api"
-}
-
 # echo_cleanup: on every exit once measure-echo has begun: pause capture, which ends any test
 # session, and put it back as the step found it; delete every test session the step has not, and
 # name each ordinary session that started during the run, which it leaves; and read that capture,
@@ -4993,11 +4994,7 @@ echo_sessions_left() {
 # unknown, which would end the exit.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 echo_cleanup() {
-  local result=0 i id status_json current
-  if unit_was_replaced "$step: cleanup:"; then
-    echo_sessions_left
-    return 1
-  fi
+  local result=0 id status_json current
   if status_json=$(api_status 2>/dev/null); then
     if jq -e '.paused == false' >/dev/null <<<"$status_json"; then
       if api_post /api/pause >/dev/null; then
@@ -5010,11 +5007,6 @@ echo_cleanup() {
     fi
     current=$(jq -r '.capture_state // empty' <<<"$status_json" 2>/dev/null)
     if [[ $found_capture == paused && $current == listening ]]; then
-      # The unit is read again right before each change: a request above may have outlived it.
-      if unit_was_replaced "$step: cleanup:"; then
-        echo_sessions_left
-        return 1
-      fi
       if api_post /api/close >/dev/null; then
         pass "$step: cleanup: capture closed (POST /api/close), as the step found it"
       else
@@ -5024,10 +5016,6 @@ echo_cleanup() {
     elif [[ $found_capture == listening && $current == paused ]]; then
       # Closed by the Jabra's button: a resume and a pause bring it back to listening. The resume
       # is a test span too, so any session it opens keeps its words on the unit; it is deleted below.
-      if unit_was_replaced "$step: cleanup:"; then
-        echo_sessions_left
-        return 1
-      fi
       if api_post "$echo_resume" >/dev/null && api_post /api/pause >/dev/null; then
         pass "$step: cleanup: capture resumed as a test span and paused again (POST $echo_resume, POST /api/pause), to listening as the step found it"
       else
@@ -5040,12 +5028,7 @@ echo_cleanup() {
     result=1
   fi
   if new_sessions; then
-    for ((i = 0; i < ${#new_ids[@]}; i++)); do
-      id=${new_ids[i]}
-      if unit_was_replaced "$step: cleanup:"; then
-        echo_sessions_left
-        return 1
-      fi
+    for id in "${new_ids[@]}"; do
       if delete_session "$id"; then
         deleted_sessions=$((deleted_sessions + 1))
         pass "$step: cleanup: deleted test session $id"
@@ -5080,7 +5063,6 @@ if [[ $attached == true ]]; then
   attach_binary
 fi
 select_config
-set_launchers
 
 if [[ $changes_unit == false ]]; then
   case $step in
@@ -5116,7 +5098,10 @@ jq -e 'has("active_session_id") and (.active_session_id | type == "string")' >/d
 active_session=$(jq -r '.active_session_id' <<<"$status_json")
 [[ -z $active_session ]] || refuse "a session is active: $active_session"
 [[ -r $env_file ]] || refuse "cannot read $env_file"
-if leftover=$(grep -E '^[[:space:]]*(export[[:space:]]+)?GHOST_WISPR_(MIC|SPEAKER)_DEVICE=.*[Ll]oopback' "$env_file"); then
+# With --unit the step reads the unit's own environment, never the .env: a .env that routes sound to
+# the loopback is the release's, and the run never restarts the release on it.
+if [[ $attached == false ]] \
+  && leftover=$(grep -E '^[[:space:]]*(export[[:space:]]+)?GHOST_WISPR_(MIC|SPEAKER)_DEVICE=.*[Ll]oopback' "$env_file"); then
   refuse "$env_file already routes sound to the loopback ($leftover): an earlier run was not restored; put the Jabra back by hand first"
 fi
 database=$(service_database) || refuse "$unit is not running for this user, or holds no single database open: run as the ghost-wispr user"
@@ -5143,8 +5128,7 @@ if [[ $attached == true ]]; then
   [[ $found_capture == paused || $found_capture == listening ]] \
     || refuse "/api/status reads capture_state ${found_capture:-nothing}, not paused or listening"
   # The binary and the environment the driver read (attach_binary) are those of the process that
-  # ran then; a unit that restarted or ended while the driver waited, for a person at the rig prompt,
-  # runs another, or none.
+  # ran then; the unit must still run it.
   attached_unit_unchanged
   found_pid=$unit_process
   env_sum=$(sha256sum <"$env_file") || refuse "cannot read $env_file"
