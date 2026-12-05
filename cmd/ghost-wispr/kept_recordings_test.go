@@ -488,7 +488,7 @@ func TestADeletedSessionLeavesNoSavedRecordingToRestore(t *testing.T) {
 	}
 	recorder := audio.NewRecorder(audioDir)
 	// The save under way: the encoder has written the recording.
-	if _, err := recorder.SaveKept(context.Background(), deleted); err != nil {
+	if _, err := recorder.SaveKept(context.Background(), deleted, false); err != nil {
 		t.Fatalf("save %s: %v", deleted, err)
 	}
 	// The delete, as the store and the raw erase do it; then the app stops

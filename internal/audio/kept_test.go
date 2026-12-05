@@ -74,7 +74,7 @@ func TestRecorderSaveKeptKeepsTheRawRecording(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	path, err := recorder.SaveKept(context.Background(), "20261106100000")
+	path, err := recorder.SaveKept(context.Background(), "20261106100000", false)
 	if err != nil {
 		t.Fatalf("SaveKept failed: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestRecorderSaveKeptSavesUnderATemporaryName(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "20261106100000.pcm"), []byte{1, 2, 3, 4}, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	path, err := recorder.SaveKept(context.Background(), "20261106100000")
+	path, err := recorder.SaveKept(context.Background(), "20261106100000", false)
 	if err != nil {
 		t.Fatalf("SaveKept failed: %v", err)
 	}
@@ -152,17 +152,17 @@ func TestRecorderSaveKeptRefusesARecordingInUse(t *testing.T) {
 	if err := recorder.StartSession("20261106130000"); err != nil {
 		t.Fatalf("StartSession failed: %v", err)
 	}
-	if _, err := recorder.SaveKept(context.Background(), "20261106130000"); err == nil {
+	if _, err := recorder.SaveKept(context.Background(), "20261106130000", false); err == nil {
 		t.Error("SaveKept saved the recording under way")
 	}
 	if _, err := recorder.EndSession("20261106130000"); err == nil {
 		t.Fatal("EndSession saved a recording no encoder could write")
 	}
 	encodes = 0
-	if _, err := recorder.SaveKept(context.Background(), "20261106130000"); err == nil || encodes != 0 {
+	if _, err := recorder.SaveKept(context.Background(), "20261106130000", false); err == nil || encodes != 0 {
 		t.Errorf("SaveKept of the recording waiting for its retry = %v after %d encodes, want a refusal and none", err, encodes)
 	}
-	if _, err := recorder.SaveKept(context.Background(), "20261106140000"); !errors.Is(err, os.ErrNotExist) || encodes != 0 {
+	if _, err := recorder.SaveKept(context.Background(), "20261106140000", false); !errors.Is(err, os.ErrNotExist) || encodes != 0 {
 		t.Errorf("SaveKept with no raw recording = %v after %d encodes, want os.ErrNotExist and none", err, encodes)
 	}
 }

@@ -575,7 +575,8 @@ func (m *Manager) claimSessionLocked(now time.Time) (string, error) {
 }
 
 // startSession creates session sessionID, started at startedAt, in the store,
-// a test session if test (ArmTestSessions), starts its recording, and returns
+// a test session if test (ArmTestSessions), starts its recording, a test
+// recording if test (Recorder.StartTestSession, kept as WAV), and returns
 // the id it started. It never reuses an id a session has in the store
 // (storage.ErrSessionExists) or a recording has on disk (os.ErrExist from the
 // recorder): a clock set back, as a Pi's is before its clock is synchronized,
@@ -593,7 +594,11 @@ func (m *Manager) startSession(sessionID string, startedAt time.Time, test bool)
 			return "", fmt.Errorf("create session: %w", err)
 		}
 		if err == nil && m.recorder != nil {
-			if err = m.recorder.StartSession(sessionID); err != nil && !errors.Is(err, os.ErrExist) {
+			start := m.recorder.StartSession
+			if test {
+				start = m.recorder.StartTestSession
+			}
+			if err = start(sessionID); err != nil && !errors.Is(err, os.ErrExist) {
 				// It never started: no session_started went out, so no
 				// session_ended is queued.
 				_ = m.store.EndSession(sessionID, time.Now().UTC(), "", "")

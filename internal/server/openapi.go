@@ -780,7 +780,7 @@ func OpenAPISpec() map[string]any {
 			"/api/sessions/{id}/audio": map[string]any{
 				"get": map[string]any{
 					"summary":     "Get session audio",
-					"description": "Download audio file for a session",
+					"description": "Download audio file for a session: audio/mpeg for an MP3, audio/wav for a WAV, such as a test session's recording",
 					"tags":        []string{"sessions"},
 					"security":    apiSecurity,
 					"parameters": []map[string]any{
@@ -1220,7 +1220,7 @@ func OpenAPISpec() map[string]any {
 						{
 							"name":        "test_session",
 							"in":          "query",
-							"description": "true makes the capture this resume opens a test span, until a resume without it: its sessions are test sessions, which an acceptance step records, reads and deletes. Their words never leave the unit: no summary, refinement, Drive upload, embedding or Envoy event, and no merge. Only a process on the unit may ask for it (a loopback connection with no X-Forwarded-For), and only while capture is paused.",
+							"description": "true makes the capture this resume opens a test span, until a resume without it: its sessions are test sessions, which an acceptance step records, reads and deletes. Their words never leave the unit: no summary, refinement, Drive upload, embedding or Envoy event, and no merge. Their recordings are kept as WAV, the 16-bit mono PCM captured, with no MP3 encode. Only a process on the unit may ask for it (a loopback connection with no X-Forwarded-For), and only while capture is paused.",
 							"required":    false,
 							"schema":      map[string]any{"type": "string", "enum": []string{"true"}},
 						},

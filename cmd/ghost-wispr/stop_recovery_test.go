@@ -691,7 +691,8 @@ type heldEndRecorder struct {
 	once          sync.Once
 }
 
-func (*heldEndRecorder) StartSession(string) error { return nil }
+func (*heldEndRecorder) StartSession(string) error     { return nil }
+func (*heldEndRecorder) StartTestSession(string) error { return nil }
 func (r *heldEndRecorder) EndSession(string) (string, error) {
 	r.once.Do(func() { close(r.held); <-r.release })
 	return "", nil

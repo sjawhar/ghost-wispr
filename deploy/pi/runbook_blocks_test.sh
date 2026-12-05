@@ -22,6 +22,10 @@
 #                    the recorder runs them, from its environment, the local settings file or the
 #                    installed config
 #   accept           on a person's own device, in a checkout: the slice 1 acceptance driver
+#   test-take        on the Pi, as ghost-wispr: record one take as a test session through the
+#                    recorder's API, fetch its WAV and delete the session ("Accept the meeting
+#                    voice", point 9). It names no file of a release or a checkout, only files under
+#                    $HOME, so it is not in the file check below; it runs against a fake recorder.
 #
 # A block that downloads the release may name only the files the release publishes for the Pi (the
 # assets release.yml's publish command names), a block that runs in the release directory only
@@ -920,5 +924,172 @@ TEST_MAIN_PID_VALUE=0 run_settings "$work_dir/settings-stopped" ''
 grep -Fq 'ghost-wispr.service runs no process' "$work_dir/settings-stopped/out" \
   || fail "the running-settings block did not say the recorder runs no process: $(<"$work_dir/settings-stopped/out")"
 
-printf 'runbook blocks test passed: %d blocks, %d release files, %d provision.sh commands, 7 download cases, 6 route cases, 2 claim cases, 3 cases of each secret block, 5 token-check cases, 5 settings cases, the slice 1 driver\n' \
+# --- test-take: on the Pi, as ghost-wispr.
+
+# curl answers as the recorder's API answers the take block, from the fake unit's state in
+# $TEST_TAKE_STATE, and logs each call's step in its steps file: resume-test (POST
+# /api/resume?test_session=true), resume-plain (POST /api/resume), status, start (POST
+# /api/sessions/start), close (POST /api/close), read (GET /api/sessions/ID), audio (GET
+# /api/sessions/ID/audio, its body to -o's file) and delete (DELETE /api/sessions/ID). Any other call
+# is logged as unexpected and fails. A resume opens the capture; a close ends it and the session,
+# whose recording is then saved. The session is a test session when the resume asked for a test
+# span, unless TEST_TAKE_ORDINARY says that a person resumed the unit during the take. With
+# TEST_TAKE_PICKUP, Deepgram heard words as the capture opened, so the session is open before the
+# block asks to start one, and the start answers 409. With -f an error status fails the call (exit
+# 22), as curl's does; without it the body is written and the call succeeds. sleep returns at once,
+# so a wait loop of the block that never sees what it waits for ends in moments.
+mkdir -p "$work_dir/take-bin"
+cat >"$work_dir/take-bin/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+method=GET url='' out='' fail=false
+while (($#)); do
+  case $1 in
+    -X) method=$2; shift ;;
+    -o) out=$2; shift ;;
+    --fail) fail=true ;;
+    --*) ;;
+    -*) [[ $1 != *f* ]] || fail=true ;;
+    *) url=$1 ;;
+  esac
+  shift
+done
+state=$TEST_TAKE_STATE id=20261204100000 api=http://127.0.0.1:8080
+step() { printf '%s\n' "$1" >>"$state/steps"; }
+# answer CODE BODY answers with an HTTP status and a body, written to -o's file or to stdout.
+answer() {
+  if (($1 >= 400)) && $fail; then
+    printf 'curl: (22) The requested URL returned error: %s\n' "$1" >&2
+    exit 22
+  fi
+  if [[ -n $out ]]; then
+    printf '%s' "$2" >"$out"
+  elif [[ -n $2 ]]; then
+    printf '%s\n' "$2"
+  fi
+  exit 0
+}
+open() { [[ -f $state/resumed && ! -f $state/closed ]]; }
+case "$method $url" in
+  "POST $api/api/resume?test_session=true" | "POST $api/api/resume")
+    if [[ $url == *'?test_session=true' ]]; then
+      step resume-test
+      printf 'test\n' >"$state/resumed"
+    else
+      step resume-plain
+      printf 'plain\n' >"$state/resumed"
+    fi
+    rm -f -- "$state/closed"
+    [[ -z ${TEST_TAKE_PICKUP:-} ]] || printf '%s\n' "$id" >"$state/session"
+    answer 204 '' ;;
+  "GET $api/api/status")
+    step status
+    capturing=false active=''
+    if open; then
+      capturing=true
+      [[ ! -f $state/session ]] || active=$(<"$state/session")
+    fi
+    answer 200 "$(jq -cn --argjson c "$capturing" --arg a "$active" '{paused: ($c | not), capturing: $c, active_session_id: $a}')" ;;
+  "POST $api/api/sessions/start")
+    step start
+    open || answer 409 '{"error":"capture is paused; resume before starting a session"}'
+    [[ ! -f $state/session ]] || answer 409 '{"error":"session already active"}'
+    printf '%s\n' "$id" >"$state/session"
+    answer 200 "{\"session_id\":\"$id\"}" ;;
+  "POST $api/api/close")
+    step close
+    : >"$state/closed"
+    answer 204 '' ;;
+  "GET $api/api/sessions/$id")
+    step read
+    [[ -f $state/session && ! -f $state/deleted ]] || answer 404 '{"error":"session not found"}'
+    is_test=false audio='' status=active
+    if [[ $(<"$state/resumed") == test && -z ${TEST_TAKE_ORDINARY:-} ]]; then is_test=true; fi
+    if [[ -f $state/closed ]]; then audio=data/audio/$id.wav status=ended; fi
+    answer 200 "$(jq -cn --arg i "$id" --arg s "$status" --arg a "$audio" --argjson t "$is_test" \
+      '{session: {id: $i, status: $s, audio_path: $a, test_session: $t}, segments: []}')" ;;
+  "GET $api/api/sessions/$id/audio")
+    step audio
+    [[ -f $state/session && -f $state/closed && ! -f $state/deleted ]] || answer 404 '{"error":"audio not available"}'
+    answer 200 "RIFF the take of session $id" ;;
+  "DELETE $api/api/sessions/$id")
+    step delete
+    [[ -f $state/session && ! -f $state/deleted ]] || answer 404 '{"error":"session not found"}'
+    ! open || answer 409 '{"error":"cannot delete active session"}'
+    : >"$state/deleted"
+    answer 204 '' ;;
+  *)
+    step "unexpected $method $url"
+    printf 'curl: (7) the fake unit does not answer %s %s\n' "$method" "$url" >&2
+    exit 7 ;;
+esac
+EOF
+printf '#!/usr/bin/env bash\n' >"$work_dir/take-bin/sleep"
+chmod +x "$work_dir/take-bin/"*
+# The fake's own controls: in a paused unit a start answers 409, which fails a call with -f and not
+# one without it, as curl does; the pickup case below rests on that difference.
+mkdir -p "$work_dir/take-control/state"
+TEST_TAKE_STATE="$work_dir/take-control/state" "$work_dir/take-bin/curl" -fsS -X POST \
+  http://127.0.0.1:8080/api/sessions/start >/dev/null 2>&1 \
+  && fail "the fake recorder's curl -f succeeded on a start that answers 409"
+TEST_TAKE_STATE="$work_dir/take-control/state" "$work_dir/take-bin/curl" -sS -o /dev/null -X POST \
+  http://127.0.0.1:8080/api/sessions/start \
+  || fail "the fake recorder's curl without -f failed on a start that answers 409, as curl does not"
+[[ $(paste -sd ' ' "$work_dir/take-control/state/steps") == 'start start' ]] \
+  || fail "the fake recorder did not log its two control calls: $(<"$work_dir/take-control/state/steps")"
+
+block test-take >"$work_dir/test-take.sh"
+[[ -s $work_dir/test-take.sh ]] || fail "docs/pi-setup.md has no bash block after <!-- runbook_blocks_test.sh: test-take -->"
+readonly take_id=20261204100000 take_done='resume-test status start status close read audio delete'
+# run_take CASE [VARIABLE=VALUE...] runs the block as a person pastes it on the Pi, with plain bash,
+# with HOME in CASE, Enter pressed once and VARIABLE=VALUE in its environment, against the fake
+# recorder. It keeps the exit status in take_exit, the output in <case>/out and the recorder's state
+# in <case>/state.
+run_take() {
+  local case_dir=$1
+  shift
+  mkdir -p "$case_dir/home" "$case_dir/state"
+  : >"$case_dir/state/steps"
+  take_exit=0
+  (
+    cd "$case_dir/home"
+    env HOME="$case_dir/home" TEST_TAKE_STATE="$case_dir/state" PATH="$work_dir/take-bin:$PATH" "$@" \
+      timeout 60 bash "$work_dir/test-take.sh" <<<''
+  ) >"$case_dir/out" 2>&1 || take_exit=$?
+}
+# take_steps CASE prints the steps of the calls the block made in CASE, in order, a run of one step
+# as one.
+take_steps() { uniq "$1/state/steps" | paste -sd ' '; }
+
+# The block starts the session, or picks up the one Deepgram opened as the capture opened (the start
+# then answers 409): either way it resumes as a test span, closes the unit after the take, reads the
+# session, fetches its recording to the take's file and deletes the session, in that order.
+for case_name in start pickup; do
+  case_dir="$work_dir/take-$case_name"
+  if [[ $case_name == pickup ]]; then run_take "$case_dir" TEST_TAKE_PICKUP=1; else run_take "$case_dir"; fi
+  [[ $take_exit == 0 ]] || fail "the test-take block failed ($case_name, exit $take_exit): $(<"$case_dir/out")"
+  steps=$(take_steps "$case_dir")
+  [[ $steps == "$take_done" ]] \
+    || fail "the test-take block called the recorder as [$steps], not [$take_done] ($case_name)"
+  take_file="$case_dir/home/takes/amy-1m.wav"
+  [[ -f $take_file && $(<"$take_file") == "RIFF the take of session $take_id" ]] \
+    || fail "the test-take block did not fetch the session's recording to \$HOME/takes/amy-1m.wav ($case_name)"
+  [[ -f $case_dir/state/deleted ]] || fail "the test-take block did not delete the test session ($case_name)"
+  grep -Fxq "Saved $take_file; test session $take_id is deleted." "$case_dir/out" \
+    || fail "the test-take block did not say it saved the take and deleted the session ($case_name): $(<"$case_dir/out")"
+done
+
+# Control: someone resumed the unit during the take, so the session is an ordinary one, perhaps a
+# meeting. The block closes the unit, then stops at the session read: it neither fetches the
+# recording nor deletes the session.
+case_dir="$work_dir/take-ordinary"
+run_take "$case_dir" TEST_TAKE_ORDINARY=1
+[[ $take_exit != 0 ]] || fail "the test-take block succeeded on an ordinary session: $(<"$case_dir/out")"
+steps=$(take_steps "$case_dir")
+[[ $steps == 'resume-test status start status close read' ]] \
+  || fail "the test-take block called the recorder as [$steps] for an ordinary session, not [resume-test status start status close read]: it must stop at the session read"
+[[ ! -e $case_dir/state/deleted ]] || fail "the test-take block deleted an ordinary session"
+[[ ! -e $case_dir/home/takes/amy-1m.wav ]] || fail "the test-take block fetched an ordinary session's recording"
+
+printf 'runbook blocks test passed: %d blocks, %d release files, %d provision.sh commands, 7 download cases, 6 route cases, 2 claim cases, 3 cases of each secret block, 5 token-check cases, 5 settings cases, the slice 1 driver, 3 test-take cases\n' \
   "${#blocks[@]}" "$(wc -l <<<"$release_files")" "$provision_commands"

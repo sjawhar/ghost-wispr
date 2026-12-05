@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,9 +15,10 @@ import (
 // testSessionRig is a manager with every way a session's words leave the
 // unit wired to a fake that reports each use: Envoy (publisher), the
 // summarizer, the Drive syncer, and the batch transcriber, which reads the
-// recording the recorder saves.
+// recording the recorder saves. recorder says how each recording started.
 type testSessionRig struct {
 	store       *storeMock
+	recorder    *recorderMock
 	manager     *Manager
 	publisher   publisherMock
 	summarizer  summarizerMock
@@ -33,8 +35,8 @@ func newTestSessionRig(t *testing.T) *testSessionRig {
 		syncer:      syncerMock{called: make(chan string, 4)},
 		transcriber: batchTranscriberMock{transcript: "the refined words", model: "nova-3", calledPath: make(chan string, 4)},
 	}
-	recorder := &recorderMock{recordingPath: filepath.Join(t.TempDir(), "recording.mp3")}
-	rig.manager = NewManager(rig.store, recorder, rig.summarizer, nil, NewDetector(time.Hour), 0)
+	rig.recorder = &recorderMock{recordingPath: filepath.Join(t.TempDir(), "recording.mp3")}
+	rig.manager = NewManager(rig.store, rig.recorder, rig.summarizer, nil, NewDetector(time.Hour), 0)
 	rig.manager.SetEventPublisher(rig.publisher)
 	rig.manager.SetSyncer(rig.syncer)
 	rig.manager.SetBatchTranscriber(rig.transcriber)
@@ -176,6 +178,37 @@ func TestAnOrdinarySessionStillLeavesTheUnit(t *testing.T) {
 				t.Errorf("after a test span %t: %s was never used for ordinary session %s", after, name, id)
 			}
 		}
+	}
+}
+
+// TestATestSessionsRecordingStartsAsATestRecording fails if the manager
+// starts the recording of a session of a test span with the recorder's
+// StartSession, which saves it as MP3, rather than StartTestSession, which
+// keeps it as WAV for the measurements that read it; or, its control, if it
+// starts an ordinary session's recording as a test recording. It breaks if
+// startSession picks the recorder's start by anything but the session's
+// test flag, as it picks CreateTestSession.
+func TestATestSessionsRecordingStartsAsATestRecording(t *testing.T) {
+	rig := newTestSessionRig(t)
+	testResume(t, rig.manager)
+	test, isTest := rig.record(t)
+	if !isTest {
+		t.Fatalf("control: session %s of the test span is an ordinary session", test)
+	}
+	ordinaryResume(rig.manager)
+	ordinary, isTest := rig.record(t)
+	if isTest {
+		t.Fatalf("control: session %s after the ordinary resume is a test session", ordinary)
+	}
+
+	rig.recorder.mu.Lock()
+	started, testStarted := slices.Clone(rig.recorder.started), slices.Clone(rig.recorder.testStarted)
+	rig.recorder.mu.Unlock()
+	if !slices.Equal(started, []string{test, ordinary}) {
+		t.Fatalf("recordings started %v, want %s then %s", started, test, ordinary)
+	}
+	if !slices.Equal(testStarted, []string{test}) {
+		t.Errorf("test recordings started %v, want the test session %s alone", testStarted, test)
 	}
 }
 
