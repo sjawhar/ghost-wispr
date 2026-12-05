@@ -56,8 +56,9 @@ func (f transcriptStreamFunc) Stream(ctx context.Context, files, keyterms []stri
 }
 
 // runMeasureTranscript measures the transcript wake rule on stored audio.
-// Each combination is a real-time Nova-3 stream, as the recorder would send
-// it, so interim and final hypotheses both enter the score.
+// Each keyterms setting is one real-time Nova-3 stream, as the recorder would
+// send it, scored with the position rule on and off, so interim and final
+// hypotheses both enter the score.
 func runMeasureTranscript(args []string, stdout, stderr io.Writer) int {
 	return runMeasureTranscriptFor(args, stdout, stderr, liveTranscriptStreamer{})
 }
@@ -130,10 +131,15 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 	status := newMeasurementStatus(statusURL)
 	stopPolling := status.startPolling()
 	var last struct {
-		keyterms, position bool
-		run                transcriptRun
+		keyterms bool
+		run      transcriptRun
 	}
 	stop := func() error { return stopPolling() }
+	partial := func(keyterms bool, run transcriptRun) {
+		for _, positionOn := range positions {
+			printTranscriptPartial(stdout, keyterms, positionOn, run)
+		}
+	}
 
 	type scoredRun struct {
 		keyterms, position bool
@@ -142,22 +148,24 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		hours, missedRate  float64
 	}
 	var scored []scoredRun
+	// One stream for each keyterms setting serves both position settings:
+	// -position changes only how a stream's results are scored.
 	for _, keytermsOn := range keyterms {
-		for _, positionOn := range positions {
-			run, streamErr := streamer.Stream(context.Background(), files, transcriptKeyterms(keytermsOn), status)
-			last.keyterms, last.position, last.run = keytermsOn, positionOn, run
-			if streamErr == nil && !run.final {
-				streamErr = errors.New("deepgram stream ended before final completion")
-			}
-			if streamErr != nil {
-				_ = stop()
-				printTranscriptPartial(stdout, keytermsOn, positionOn, run)
-				_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", streamErr)
-				return 1
-			}
+		run, streamErr := streamer.Stream(context.Background(), files, transcriptKeyterms(keytermsOn), status)
+		last.keyterms, last.run = keytermsOn, run
+		if streamErr == nil && !run.final {
+			streamErr = errors.New("deepgram stream ended before final completion")
+		}
+		if streamErr != nil {
+			_ = stop()
+			partial(keytermsOn, run)
+			_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", streamErr)
+			return 1
+		}
 
+		hours := float64(run.samples) / local.SampleRate / 3600
+		for _, positionOn := range positions {
 			score := scoreTranscriptWake(run.text, calls, positionOn)
-			hours := float64(run.samples) / local.SampleRate / 3600
 			missedRate := float64(score.MissedCalls) / float64(len(calls))
 			scored = append(scored, scoredRun{
 				keyterms:   keytermsOn,
@@ -172,7 +180,7 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		}
 	}
 	if err := stop(); err != nil {
-		printTranscriptPartial(stdout, last.keyterms, last.position, last.run)
+		partial(last.keyterms, last.run)
 		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
 		return 1
 	}
