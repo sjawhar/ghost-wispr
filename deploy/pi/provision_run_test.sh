@@ -564,7 +564,11 @@ EOF
 #   --signal=SIGNAL UNIT sends SIGNAL to the session.
 # - daemon-reload moves the file TEST_MANAGER_ENV_PENDING names, when it exists, over
 #   TEST_MANAGER_ENV: an environment.d line written since the last reload counts from the next. It
-#   loads ghost-wispr-update.service as its file is then, $TEST_LOG.loaded-update-unit.
+#   loads ghost-wispr-update.service as its file is then, $TEST_LOG.loaded-update-unit. With
+#   TEST_TIMER_AT_RELOAD=1 and TEST_REAL_UPDATE=1, the first reload that loads that unit also starts
+#   its ExecStart in the background, as the timer's run that the reload of a changed timer starts at
+#   once (systemd#16732): it returns once that run's first curl call holds it (curl's
+#   $TEST_LOG.reload-timer-hold), so the run began before the reload returned.
 # - show-environment prints the manager's environment: the file TEST_MANAGER_ENV names when it
 #   exists, else the few variables a manager has; it exits TEST_MANAGER_ENV_EXIT (0 by default).
 #   With TEST_MANAGER_ENV_HANG, it never ends.
@@ -578,7 +582,10 @@ EOF
 #   uses: the binary and ghost-wispr.service. With TEST_REAL_UPDATE=1 it runs the ExecStart of the
 #   update unit it loaded instead, the real launcher and update.sh in the deploy directory, into
 #   the journal $TEST_JOURNAL, and fails as systemd does when that program fails or is no program.
-#   With TEST_BUSY_AFTER_UPDATE, the recorder's status becomes that text once the update ended.
+#   With TEST_BUSY_AFTER_UPDATE, the recorder's status becomes that text once the update ended. While
+#   the run that a reload started (TEST_TIMER_AT_RELOAD) still goes on, the start starts nothing: as
+#   systemd joins a start job to the one under way, it lets that run go on, and exits as that run
+#   ended ($TEST_LOG.reload-timer-joined records the join).
 # - restart ghost-wispr.service starts the recorder, with TEST_REAL_UPDATE=1: it answers the commit
 #   that the installed binary's "# answers commit" line names, and is-active says it runs. show -p
 #   ExecMainStartTimestamp --timestamp=us+utc --value prints the real time of that start, as systemd
@@ -697,6 +704,22 @@ case "$*" in
     if [[ -f ${TEST_MANAGER_ENV_PENDING:-} ]]; then
       /bin/mv -f -- "$TEST_MANAGER_ENV_PENDING" "$TEST_MANAGER_ENV"
     fi
+    if [[ ${TEST_TIMER_AT_RELOAD:-} == 1 && ${TEST_REAL_UPDATE:-} == 1 && -f $TEST_LOG.loaded-update-unit \
+      && ! -e $TEST_LOG.reload-timer-started ]]; then
+      program=$(sed -n 's/^ExecStart=//p' "$TEST_LOG.loaded-update-unit")
+      program=${program/#\/opt\/ghost-wispr\//$TEST_DEPLOY/}
+      : >"$TEST_LOG.reload-timer-started"
+      : >"$TEST_LOG.reload-timer-hold"
+      (
+        timer_status=0
+        INVOCATION_ID=test-timer-at-reload "$program" >>"$TEST_JOURNAL" 2>&1 || timer_status=$?
+        printf '%s\n' "$timer_status" >"$TEST_LOG.reload-timer-status"
+      ) </dev/null >/dev/null 2>&1 &
+      for _ in {1..600}; do
+        [[ ! -e $TEST_LOG.reload-timer-held && ! -e $TEST_LOG.reload-timer-status ]] || break
+        "$TEST_REAL_SLEEP" 0.05
+      done
+    fi
     ;;
   'is-active --quiet ghost-wispr.service') [[ -f $TEST_STATE/active ]] ;;
   'show -p MainPID --value ghost-wispr.service') printf '0\n' ;;
@@ -737,6 +760,20 @@ case "$*" in
         printf 'ghost-wispr-update.service: Failed at step EXEC spawning %s: No such file or directory (status=203/EXEC)\n' "$program" >>"$TEST_JOURNAL"
         printf 'Job for ghost-wispr-update.service failed because the control process exited with error code.\n' >&2
         exit 1
+      fi
+      if [[ -e $TEST_LOG.reload-timer-started && ! -e $TEST_LOG.reload-timer-joined ]]; then
+        : >"$TEST_LOG.reload-timer-joined"
+        /bin/rm -f -- "$TEST_LOG.reload-timer-hold"
+        for _ in {1..1200}; do
+          [[ ! -e $TEST_LOG.reload-timer-status ]] || break
+          "$TEST_REAL_SLEEP" 0.05
+        done
+        if [[ $(cat -- "$TEST_LOG.reload-timer-status" 2>/dev/null) != 0 ]]; then
+          printf 'Job for ghost-wispr-update.service failed because the control process exited with error code.\n' >&2
+          exit 1
+        fi
+        cp -- "$TEST_SERVE_STATE" "$TEST_LOG.explicit-serve"
+        exit 0
       fi
       # These deterministic races happen after provision.sh opened its private start window.
       if [[ ${TEST_KILL_PROVISION_DURING_UPDATE:-} == 1 ]]; then
@@ -997,10 +1034,19 @@ EOF
 # /api/version (the commit it runs) while it runs. The read-only listener on 8090 answers the same
 # commit with its marker and refuses the update's no-op PATCH probe. Through Serve, the fake also
 # checks the 8443 proxy and --resolve. These are supplemental integration answers; update_test.sh
-# checks the boundary failures, certificate arguments and every publish state.
+# checks the boundary failures, certificate arguments and every publish state. The first call of
+# the timer's run that a reload started (TEST_TIMER_AT_RELOAD) waits while $TEST_LOG.reload-timer-hold
+# exists, 30 s at most, so that run is still under way when provision.sh starts the update unit.
 cat >"$bin/curl" <<'EOF'
 #!/usr/bin/env bash
 printf 'curl %s\n' "$*" >>"$TEST_LOG"
+if [[ ${INVOCATION_ID:-} == test-timer-at-reload && -e $TEST_LOG.reload-timer-hold ]]; then
+  : >"$TEST_LOG.reload-timer-held"
+  for _ in {1..600}; do
+    [[ -e $TEST_LOG.reload-timer-hold ]] || break
+    "$TEST_REAL_SLEEP" 0.05
+  done
+fi
 arguments="$*"
 output='' url='' headers_file='' write_out='' method=GET data='' content_type='' resolve=''
 while (($#)); do
@@ -1935,6 +1981,30 @@ for condition in unjoined occupied timer-before-explicit; do
   timer_start "provisioning-window, $condition, the next timer"
   expect_live "provisioning-window, $condition, the next timer"
 done
+# A timer's run that began before the start window opened, and that provision.sh's start of the
+# update unit joins: the reload that loads a timer whose schedule changed starts the update at once
+# (systemd#16732, as provision.sh says above that start), and systemd joins the start to that run,
+# so the start's result is that run's. The start must still use the mode
+# (dispatch://INFRA-8157/comment/fc148507-54af-445f-b942-bc58a7f9444b, rule 3): on an occupied port
+# 8443, provisioning still reaches apply_serve and the join, and the run leaves Serve to it. Break it
+# catches: a start window that opens after the reload, so the start that systemd joins takes the
+# Serve step, fails on the occupied port and stops provisioning before the Serve apply that repairs
+# it.
+new_pi
+jq -n --arg hp "$TEST_SERVE_HOST:8443" \
+  '{TCP: {"8443": {HTTPS: true}}, Web: {($hp): {Handlers: {"/": {Text: "synthetic occupied handler"}}}}}' >"$TEST_SERVE_STATE"
+cp -- "$TEST_SERVE_STATE" "$work_dir/before-provision-serve"
+real_self_status=$unjoined_status TEST_TIMER_AT_RELOAD=1 real_provision provisioning
+[[ -e $TEST_LOG.reload-timer-joined ]] \
+  || fail "provisioning-window, a timer's run from the reload: the start of the update unit joined no run under way: $(<"$work_dir/out")"
+grep -q 'left the read-only endpoint Serve step to the live provisioning run' "$work_dir/journal" \
+  || fail "provisioning-window, a timer's run from the reload: the joined run took the Serve step: $(<"$work_dir/journal")"
+cmp -s -- "$work_dir/before-provision-serve" "$TEST_LOG.explicit-serve" \
+  || fail "provisioning-window, a timer's run from the reload: the joined run changed Serve"
+expect_ran "provisioning-window, a timer's run from the reload, joined by the start of the update unit"
+logged 'tailscale serve --bg --https 8443 http://127.0.0.1:8090' \
+  || fail "provisioning-window, a timer's run from the reload: apply_serve was not reached"
+[[ -s $TEST_LOG.join ]] || fail "provisioning-window, a timer's run from the reload: the join was not reached"
 # SIGKILL bypasses the provisioning EXIT trap, leaving the marker. The PID/start-time guard must
 # reject that actual leftover on the next timer. A still-live PID with another start time is the
 # PID-reuse control, not permission for the mode.
