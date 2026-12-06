@@ -245,8 +245,9 @@ const readOnlyEndpointLimit = 64 << 10
 // unit's tailnet name could not be read (serve-unreadable); the release's
 // read-only listener did not answer as this release's (backend-down); the
 // publication or the read through Serve failed, and the update put port 8443
-// back (failed).
-var readOnlyEndpointStates = []string{"live", "occupied", "serve-unreadable", "backend-down", "failed"}
+// back (failed); the update ran within provision.sh's live start window,
+// which leaves Serve to provisioning, and made no read (provisioning).
+var readOnlyEndpointStates = []string{"live", "occupied", "serve-unreadable", "backend-down", "failed", "provisioning"}
 
 // commitPattern is a full git commit, as update.sh records the release and
 // /api/version gives it.

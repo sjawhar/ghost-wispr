@@ -48,6 +48,14 @@ func TestTheStatusServesTheReadOnlyEndpointRecord(t *testing.T) {
 			file: `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":"` + other + `","checked_at":"2026-12-06T04:15:02+00:00","state":"failed","sessions_counted":0,"write_refused":false}`,
 			want: `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":"` + other + `","checked_at":"2026-12-06T04:15:02+00:00","state":"failed","sessions_counted":0,"write_refused":false}`,
 		},
+		"provisioning, which made no read": {
+			file: `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"provisioning","sessions_counted":null,"write_refused":null}`,
+			want: `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"provisioning","sessions_counted":null,"write_refused":null}`,
+		},
+		"provisioning, with no tailnet name": {
+			file: `{"endpoint":null,"release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"provisioning","sessions_counted":null,"write_refused":null}`,
+			want: `{"endpoint":null,"release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"provisioning","sessions_counted":null,"write_refused":null}`,
+		},
 		"extra keys": {
 			file: strings.TrimSuffix(live, "}") + `,"error":"curl: (60) the read's own text","handler":"http://127.0.0.1:9999"}`,
 			want: live,
