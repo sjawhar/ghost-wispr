@@ -29,25 +29,45 @@
 #   tailscaled's kernel listener (ipn/ipnlocal/serve.go:116-125), as the updater's read does on the
 #   Pi.
 # The runner trusts the test CA in its system store, so the updater checks the certificate by the
-# system roots, as it does on the Pi; S6b takes the CA out again.
+# system roots, as it does on the Pi; S6b takes the CA out again. The node joins as
+# tag:ghost-wispr, as the office Pi is joined (the control program's TagOwners).
+#
+# After S7, deploy/pi/rehearsal/endpoint-scenes.sh runs failed-start rollbacks whose restored
+# endpoint still fails backend or TLS verification (R1), earlier-owned mapping failures (E1 to
+# E6), an unrelated replacement (E7), uncertain cleanup (E8), recovery, the stale endpoint record on
+# the install path and the current path and its write failures (R2 to R5), and the negative
+# controls with update.sh of old70 (O0 to O5) and a deliberately wrong copy of update.sh (V1, V2).
+# deploy/pi/rehearsal/provisioning-scenes.sh then runs the release's own provision.sh as
+# ghost-wispr on a baseline of its own (P1 to P9): a real timer that fires at its first
+# daemon-reload and its explicit start that joins that run, with the fixed scripts and with old70's,
+# the next timer run, and a bad backend in a live window with the fixed update.sh and a
+# deliberately broken copy; then S8 proves the update-only deployment back. The fixture sets, the
+# copied script variants and the real faults are deploy/pi/rehearsal/fixtures.sh's. A negative
+# control drives the same validation function as the scene it controls, and passes only when that
+# validation fails on the assertions it names.
 #
 # Each line it prints about a step reads "rehearsal: <step>: ok" or "rehearsal: <step>: FAILED
 # <why>", so the job's log alone says which step failed. The steps before S1 prove the setup, and
 # any failure there stops the run. Above all, when tailscaled does not serve the placed pair, the
 # run stops and says which request failed and how: D1 starts no other route without the
 # architect's decision. A scenario's assertion that fails is printed and counted, the run goes on
-# while the recorder still answers, and it exits 1 when any assertion failed.
+# while the recorder still answers, and it exits 1 when any assertion failed. A timer event or a
+# join that was not observed is a failed assertion, never a pass.
 #
 # It prints, and writes in the report, commits, exit codes, states, Serve's shape (ports, paths
 # and kinds of handler, as pi-lib.sh's serve_lines_from_status ... shape prints them), hashes,
-# counts and assertions about the update's lines. It never copies those raw lines into the report.
-# The runner has no credential: pi-secrets fails, so each update exits 10 and raises the launcher's
-# failure count. The report therefore judges each scenario by its assertions and state, not by
-# the exit code alone.
+# counts, systemd's invocation IDs and timestamps, and assertions about the update's and
+# provision.sh's lines. It never copies those raw lines into the report, and prints no credential,
+# token, key or secret value: the synthetic ones the provisioning scenes make stay in its scratch
+# directory. The update-only runner has no credential: pi-secrets fails, so each update-only run
+# exits 10 and raises the launcher's failure count. The report therefore judges each scenario by
+# its assertions and state, not by the exit code alone.
 #
 # It changes the machine for good: packages, tailscaled, the system trust store, iptables,
 # journald's and logind's settings, linger. So it refuses to run anywhere but a GitHub Actions
-# arm64 runner that has no /opt/ghost-wispr.
+# arm64 runner that has no /opt/ghost-wispr. What its scenes change for a while (iptables rules, a
+# bind mount, the ghost-wispr account, /etc/hosts, apt's source lists, the update-only deploy
+# directory set aside) it undoes at the end, also of a failed run.
 set -eEuo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -89,6 +109,21 @@ readonly OCCUPYING_TEXT=rehearsal-unrelated-8443
 # override that the Pi's config names (deploy/pi/files/ghost-wispr.yaml, jabra_mute_button).
 readonly OPERATOR_LINE=GHOST_WISPR_JABRA_MUTE_BUTTON=false
 readonly SEED_PREFIX=rehearsal-seed-
+# The tag of the office Pi's node, which provision.sh checks (.Self.Tags), and the rehearsal's
+# iptables rules' comment prefix, by which it reads each rule's count and removes every one.
+readonly PI_TAG=tag:ghost-wispr
+readonly RULE_TAG=ghost-wispr-rehearsal-
+# The commit before the provisioning window's and the endpoint record's fixes (dispatch://INFRA-8157):
+# its update.sh, provision.sh and pi-lib.sh are the negative controls' scripts, fetched at run time
+# (deploy/pi/rehearsal/fixtures.sh, fetch_old70) and checked against these SHA-256s.
+readonly OLD70_COMMIT=70b2d08a5e0ba575fa61e9b50a5b0bc724c8a795
+declare -rA OLD70_SHA256=(
+  [update.sh]=f2b4529c0d371d363a7c25e5a2c953a8bc9c2803181c201e65e66a552a148532
+  [provision.sh]=313ba8b8a2fca340ec70e68765c5ebfa726010d22003528049df91ef355c8166
+  [pi-lib.sh]=d9ca2b2bca1fb7b5ce539bae08fe5e732062ad19b5a62f92af518490e9871e51
+)
+# The neutral pi.env of the real provisioning scenes' fixture sets.
+readonly PROVISIONING_PI_ENV=$pi_dir/rehearsal/provisioning-pi.env
 
 usage() {
   printf 'usage: rehearse.sh --head DIR --report FILE\n' >&2
@@ -119,9 +154,21 @@ if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted \
     "$DEPLOY_DIR" >&2
   exit 2
 fi
+# The real provisioning scenes make the account provision.sh requires and remove it after them:
+# refuse a runner where it, or what they make for it, exists already.
+if getent passwd ghost-wispr >/dev/null || [[ -e /home/ghost-wispr || -e /run/ghost-wispr-join ]]; then
+  printf 'rehearsal: preflight: FAILED the account ghost-wispr, /home/ghost-wispr or /run/ghost-wispr-join exists, which the rehearsal did not make\n' >&2
+  exit 2
+fi
 
 # shellcheck source=deploy/pi/pi-lib.sh
 source "$pi_dir/pi-lib.sh"
+# shellcheck source=deploy/pi/rehearsal/fixtures.sh
+source "$pi_dir/rehearsal/fixtures.sh"
+# shellcheck source=deploy/pi/rehearsal/endpoint-scenes.sh
+source "$pi_dir/rehearsal/endpoint-scenes.sh"
+# shellcheck source=deploy/pi/rehearsal/provisioning-scenes.sh
+source "$pi_dir/rehearsal/provisioning-scenes.sh"
 
 head_dir=$(cd -- "$head_dir" && pwd)
 report_dir=$(cd -- "$(dirname -- "$report_file")" && pwd)
@@ -138,7 +185,13 @@ head_commit='' current_commit='' current_tag='' failed_commit='' ip4='' control_
 head_manifest_sha='' current_manifest_sha='' failed_manifest_sha=''
 update_exit='' update_lines='' update_started=0 leaf_fingerprint='' local_yaml_sha='' baseline_ports_hash=''
 seed_db=$DEPLOY_DIR/data/ghost-wispr.db seed_audio='' seed_sessions_hash='' seed_segments_hash='' seed_audio_sha=''
-provision_marker=''
+provision_marker='' scenario_started=0 update_pid='' tailscaled_stopped=false
+# A command prefix for files of the deploy directory: sudo while ghost-wispr's baseline holds it.
+deploy_sudo=()
+# A negative control's mode: pass and fail record each assertion's outcome instead of counting
+# it, and end_control passes only when the named assertions failed.
+control_mode=false control_name=''
+declare -A control_outcome=()
 
 # --- Printing.
 
@@ -180,6 +233,10 @@ finish() {
   if [[ -n $provision_marker ]]; then
     rm -f -- "$provision_marker"
   fi
+  # A failed scene can end the run with a fault in place: undo each, and put the update-only
+  # deployment back, before the scratch directory goes.
+  undo_faults || true
+  teardown_provisioning || true
   for pid in "${background[@]}"; do
     kill "$pid" 2>/dev/null || true
   done
@@ -203,18 +260,55 @@ trap finish EXIT
 # begin_scenario NAME TITLE starts a scenario; pass, fail, expect and expect_eq record its
 # assertions, and fact a value it observed.
 begin_scenario() {
-  scenario=$1 current_step=$1
+  scenario=$1 current_step=$1 scenario_started=$(date +%s)
   say "$1: started: $2"
   report "" "## $1: $2" ""
 }
 pass() {
+  if $control_mode; then
+    control_outcome[$1]=passed
+    say "$scenario: control observed: $1: ok"
+    report "  - control observed: $1: ok"
+    return 0
+  fi
   say "$scenario: $1: ok"
   report "- $1: ok"
 }
 fail() {
+  if $control_mode; then
+    control_outcome[$1]=failed
+    say "$scenario: control observed: $1: FAILED $2"
+    report "  - control observed: $1: FAILED $2"
+    return 0
+  fi
   say "$scenario: $1: FAILED $2"
   report "- $1: FAILED $2"
   failures=$((failures + 1))
+}
+# begin_control NAME starts a negative control, NAME the deliberately wrong script it runs: the
+# scene's own validation follows, and its assertions are recorded, not counted. With no NAME it
+# does nothing, so a scene and its control share one body.
+begin_control() {
+  [[ -n ${1:-} ]] || return 0
+  control_mode=true control_name=$1 control_outcome=()
+  say "$scenario: negative control ($1): the scene's own validation follows, and must fail"
+  report "" "  Negative control ($1): the scene's own validation, which must fail:" ""
+}
+# end_control ASSERTION... ends it: the control passes for each ASSERTION that failed, and fails
+# for each that passed or did not run.
+end_control() {
+  local want outcome
+  $control_mode || return 0
+  control_mode=false
+  report ''
+  for want in "$@"; do
+    outcome=${control_outcome[$want]:-not checked}
+    if [[ $outcome == failed ]]; then
+      pass "negative control: $control_name fails '$want'"
+    else
+      fail "negative control: $control_name fails '$want'" "that assertion $outcome"
+    fi
+  done
 }
 # expect WHAT WHY COMMAND...: COMMAND succeeds, or the assertion WHAT fails with WHY.
 expect() {
@@ -240,6 +334,11 @@ note_cmd() {
   say "$scenario: run: ${command% }"
   report "    \$ ${command% }"
 }
+# note TEXT writes a step of the scenario that is not one command, in words.
+note() {
+  say "$scenario: $1"
+  report "    # $1"
+}
 
 # --- Reading the state.
 
@@ -248,7 +347,9 @@ hash_text() { sha256sum | cut -c1-64; }
 json_true() { jq -e "$1" <<<"$2" >/dev/null 2>&1; }
 not() { ! "$@"; }
 
-verified_commit() { sed -n '1s/^commit //p' "$DEPLOY_DIR/deploy.verified" 2>/dev/null || true; }
+verified_commit() {
+  "${deploy_sudo[@]}" sed -n '1s/^commit //p' "$DEPLOY_DIR/deploy.verified" 2>/dev/null || true
+}
 version_commit() {
   curl -fsS --max-time 10 "http://127.0.0.1:$1/api/version" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true
 }
@@ -293,7 +394,12 @@ record_json() {
       2>/dev/null || true
 }
 record_file_sha() {
-  if [[ -f $DEPLOY_DIR/read-only-endpoint.json ]]; then sha256 "$DEPLOY_DIR/read-only-endpoint.json"; else printf 'absent'; fi
+  local sum
+  sum=$("${deploy_sudo[@]}" sha256sum -- "$DEPLOY_DIR/read-only-endpoint.json" 2>/dev/null) || {
+    printf 'absent'
+    return 0
+  }
+  printf '%s' "${sum%% *}"
 }
 # header_value FILE NAME prints the value of the header NAME in the headers curl wrote to FILE.
 header_value() {
@@ -330,12 +436,57 @@ seed_hash() {
   esac
   sqlite3 -json -readonly "$seed_db" "$query" 2>/dev/null | hash_text
 }
-# no_provision_run: nothing shows a run of provision.sh: no unit of a run or its join, in systemd or
-# in the journal, no join directory, and none of the credential files only provision.sh writes.
+# no_provision_run: nothing shows a run of provision.sh during this scenario: no unit of a run or
+# its join in systemd, none in the journal since the scenario began, no join directory, and none of
+# the credential files only provision.sh writes. It reads the journal of this scenario's window
+# alone: the real provisioning scenes (deploy/pi/rehearsal/provisioning-scenes.sh) ran provision.sh
+# on purpose, on a baseline of their own, and their lines stay in the journal.
 no_provision_run() {
   [[ -z $(systemctl list-units --all --plain --no-legend 'ghost-wispr-provision*' 2>/dev/null) ]] \
-    && [[ -z $(sudo journalctl -q --no-pager -n 1 -u 'ghost-wispr-provision*' 2>/dev/null) ]] \
+    && [[ -z $(sudo journalctl -q --no-pager -n 1 --since "@$scenario_started" -u 'ghost-wispr-provision*' 2>/dev/null) ]] \
     && [[ ! -e /run/ghost-wispr-join && ! -e $DEPLOY_DIR/google-credentials.json && ! -e $DEPLOY_DIR/certificate_config.json ]]
+}
+
+# add_rule NAME MATCH... inserts an iptables rule at the top of OUTPUT, tagged NAME by a comment;
+# rule_packets NAME prints the packets it counted, 0 when there is no such rule; del_rule NAME
+# removes it. undo_faults removes every tagged rule, also after a failed scene.
+add_rule() {
+  local name=$1
+  shift
+  run_cmd sudo iptables -I OUTPUT -m comment --comment "$RULE_TAG$name" "$@"
+}
+rule_packets() {
+  local packets
+  packets=$(sudo iptables -L OUTPUT -v -n -x 2>/dev/null | awk -v tag="/* $RULE_TAG$1 */" 'index($0, tag) { print $1; exit }') \
+    || packets=''
+  printf '%s' "${packets:-0}"
+}
+del_rule() {
+  local line words
+  line=$(sudo iptables -S OUTPUT 2>/dev/null | grep -F -- "--comment $RULE_TAG$1 " | head -n 1) || line=''
+  [[ -n $line ]] || return 0
+  read -ra words <<<"$line"
+  words[0]=-D
+  run_cmd sudo iptables "${words[@]}"
+}
+
+# undo_faults removes what a scene put in place for a while and a failed scene can leave: every
+# tagged iptables rule, a bind mount of the record file, a stopped tailscaled.
+undo_faults() {
+  local line words
+  while IFS= read -r line; do
+    [[ $line == *"--comment $RULE_TAG"* ]] || continue
+    read -ra words <<<"$line"
+    words[0]=-D
+    sudo iptables "${words[@]}" 2>/dev/null || true
+  done < <(sudo iptables -S OUTPUT 2>/dev/null || true)
+  while mountpoint -q -- "$DEPLOY_DIR/read-only-endpoint.json" 2>/dev/null; do
+    sudo umount -- "$DEPLOY_DIR/read-only-endpoint.json" 2>/dev/null || break
+  done
+  if $tailscaled_stopped; then
+    sudo systemctl start tailscaled 2>/dev/null || true
+    tailscaled_stopped=false
+  fi
 }
 
 # --- The setup.
@@ -481,7 +632,8 @@ setup_release_server() {
 setup_control() {
   step 'control server (tailscale.com/tstest/integration/testcontrol, unchanged)'
   local control_dir=$repo_root/deploy/pi/rehearsal/control version tries
-  (cd -- "$control_dir" && go build -o "$work/control" .) >"$work/control-build.log" 2>&1 \
+  (cd -- "$control_dir" && go build -o "$work/control" . && go build -o "$work/fixture" ./fixture) \
+    >"$work/control-build.log" 2>&1 \
     || die "go build of deploy/pi/rehearsal/control failed: $(tail -n 5 "$work/control-build.log" | tr '\n' ' ')"
   version=$(cd -- "$control_dir" && go list -m -f '{{.Version}}' tailscale.com)
   [[ $version == "v$TS_VERSION" ]] || die "testcontrol uses $version, not v$TS_VERSION"
@@ -496,7 +648,8 @@ setup_control() {
   [[ $control_url =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || die "the control program wrote [$control_url], not a loopback URL"
   [[ $(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$control_url/generate_204") == 204 ]] \
     || die "$control_url/generate_204 did not answer 204"
-  report "" "## Setup" "" "- testcontrol: tailscale.com $version, at $control_url, with a DERP and a STUN server of its own on loopback"
+  report "" "## Setup" "" "- testcontrol: tailscale.com $version, at $control_url, with a DERP and a STUN server of its own on loopback, and TagOwners for $PI_TAG" \
+    "- dependency fixtures: deploy/pi/rehearsal/control/fixture (standard library alone), binary SHA-256 \`$(sha256 "$work/fixture")\`"
   ok "$control_url, tailscale.com $version"
 }
 
@@ -540,8 +693,8 @@ setup_tailscale() {
 setup_join() {
   step 'tailscale up on the control server'
   local self
-  { sudo tailscale up --login-server="$control_url" --hostname=ghost-wispr --accept-dns=false --timeout=120s; } \
-    >"$work/up.log" 2>&1 || die "tailscale up failed: $(tail -n 5 "$work/up.log" | tr '\n' ' ')"
+  { sudo tailscale up --login-server="$control_url" --hostname=ghost-wispr --advertise-tags="$PI_TAG" --accept-dns=false \
+    --timeout=120s; } >"$work/up.log" 2>&1 || die "tailscale up failed: $(tail -n 5 "$work/up.log" | tr '\n' ' ')"
   self=$(tailscale status --self --json)
   json_true '.BackendState == "Running"' "$self" || die "tailscaled is $(jq -r .BackendState <<<"$self"), not Running"
   if ! json_true '.TUN == true' "$self" || ! ip -o link show tailscale0 >/dev/null 2>&1; then
@@ -549,8 +702,9 @@ setup_join() {
   fi
   [[ $(device_tailnet_name "$self") == "$DOMAIN" ]] || die "the device's name is $(device_tailnet_name "$self" || true), not $DOMAIN"
   [[ $(jq -c '.CertDomains' <<<"$self") == "[\"$DOMAIN\"]" ]] || die "the certificate domains are $(jq -c .CertDomains <<<"$self"), not [$DOMAIN]"
+  [[ $(jq -c '.Self.Tags // []' <<<"$self") == "[\"$PI_TAG\"]" ]] || die "the node's tags are $(jq -c '.Self.Tags // []' <<<"$self"), not [$PI_TAG]"
   ip4=$(device_tailnet_ipv4 "$self") || die 'the device has no Tailscale IPv4 address'
-  report "- node: $DOMAIN, IPv4 $ip4, TUN mode (tailscale0), certificate domains \`$(jq -c .CertDomains <<<"$self")\`"
+  report "- node: $DOMAIN, IPv4 $ip4, TUN mode (tailscale0), certificate domains \`$(jq -c .CertDomains <<<"$self")\`, tags \`$(jq -c '.Self.Tags' <<<"$self")\`"
   ok "Running in TUN mode as $DOMAIN, IPv4 $ip4, certificate domain $DOMAIN"
 }
 
@@ -605,6 +759,11 @@ setup_pi() {
     sleep 1
   done
   ((tries < 30)) || die "$user's user manager does not answer"
+  # Only the harness schedule changes. Keep the release timer file intact for installed-file and
+  # manifest checks, without natural 03:30-06:00 events starting extra runs between scenes.
+  run_cmd install -d -m 0755 -- "$UNIT_DIR/ghost-wispr-update.timer.d"
+  timer_schedule '2099-01-01 00:00:00 UTC' \
+    | install -m 0644 /dev/stdin "$UNIT_DIR/ghost-wispr-update.timer.d/90-rehearsal.conf"
   ok "$DEPLOY_DIR and data/ owned by $user, the current pi.env, an .env operator line, a ghost-wispr.local.yaml with Envoy, Drive sync and the voice off, linger and the user manager"
 }
 
@@ -668,14 +827,31 @@ prove_d1() {
 # --- The scenarios.
 
 # run_update RELEASE starts the update unit as the timer does, with GHOST_WISPR_RELEASE_API naming
-# the loopback release RELEASE, and sets update_exit and update_lines.
+# the loopback release RELEASE, and sets update_exit and update_lines. start_update and
+# finish_update are its two halves, for a scene that acts while the run goes on.
 run_update() {
+  start_update "$1"
+  finish_update
+}
+start_update() {
   # The journal's --since below has second precision. Separate runs so it never includes the
   # preceding invocation's final lines.
   run_cmd systemctl --user set-environment "GHOST_WISPR_RELEASE_API=$RELEASES_URL/$1/release.json"
+  # Each update-only run fails (the runner has no Google credential), and the launcher runs
+  # update.sh.prev once more after the 11th failure in a row (ghost-wispr-update-launcher.sh),
+  # which would put a second run inside one scene. So each run starts from no failure in a row,
+  # as after a successful night.
+  if [[ -f $DEPLOY_DIR/update.failed-runs ]]; then printf '0\n' >"$DEPLOY_DIR/update.failed-runs"; fi
   sleep 1
   update_started=$(date +%s)
-  run_cmd systemctl --user start ghost-wispr-update.service || true
+  # The run's staging directory is newer than this file (fixtures.sh, wait_for_new_stage).
+  touch -- "$work/update-started.stamp"
+  note_cmd systemctl --user start ghost-wispr-update.service
+  systemctl --user start ghost-wispr-update.service &
+  update_pid=$!
+}
+finish_update() {
+  wait "$update_pid" || true
   update_exit=$(systemctl --user show -p ExecMainStatus --value ghost-wispr-update.service)
   sudo journalctl --sync
   update_lines=$(sudo journalctl -q --no-pager -o cat --since "@$update_started" \
@@ -777,9 +953,10 @@ check_endpoint_live() {
   expect_eq 'the record'\''s write_refused' true "$(jq -c '.write_refused' <<<"$record")"
   expect 'the record'\''s checked_at is UTC RFC 3339' "checked_at is $(jq -c '.checked_at' <<<"$record")" \
     json_true '.checked_at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$")' "$record"
-  expect_eq 'read-only-endpoint.json has mode 0644' 644 "$(stat -c %a "$DEPLOY_DIR/read-only-endpoint.json" 2>/dev/null || true)"
+  expect_eq 'read-only-endpoint.json has mode 0644' 644 \
+    "$("${deploy_sudo[@]}" stat -c %a "$DEPLOY_DIR/read-only-endpoint.json" 2>/dev/null || true)"
   expect 'the live record was written during this update' 'its modification time precedes this update' \
-    test "$(stat -c %Y "$DEPLOY_DIR/read-only-endpoint.json" 2>/dev/null || printf 0)" -ge "$update_started"
+    test "$("${deploy_sudo[@]}" stat -c %Y "$DEPLOY_DIR/read-only-endpoint.json" 2>/dev/null || printf 0)" -ge "$update_started"
 }
 
 # check_record STATE: /api/status's record names STATE and the head release.
@@ -788,8 +965,7 @@ check_record() {
   record=$(record_json)
   expect_eq 'the record'\''s state' "$1" "$(jq -r '.state // empty' <<<"$record")"
   expect_eq 'the record'\''s release' "$head_commit" "$(jq -r '.release // empty' <<<"$record")"
-  expect 'this run wrote the endpoint record' 'its modification time precedes this update' \
-    test "$(stat -c %Y "$DEPLOY_DIR/read-only-endpoint.json" 2>/dev/null || printf 0)" -ge "$update_started"
+  expect 'this run wrote the endpoint record' 'its modification time precedes this update' record_written_now
 }
 
 check_head_kept() {
@@ -935,11 +1111,10 @@ scenario_s2() {
 scenario_provisioning() {
   begin_scenario P 'a live provisioning marker leaves Serve unchanged and reports no endpoint read'
   local marker=$XDG_RUNTIME_DIR/$PI_LIB_PROVISION_UPDATE_MARKER ticks window_id before json packets record invocation
-  local rule=(OUTPUT -p tcp -d "$ip4" --dport 8443 -m owner --uid-owner "$(id -u)" -j ACCEPT)
   [[ ! -e $marker ]] || die 'a provisioning marker already exists before the rehearsal creates one'
   ticks=$(process_start_ticks "$$") || die "process_start_ticks cannot read this shell's start time"
   before=$(whole_hash "$(serve_json)")
-  run_cmd sudo iptables -I "${rule[@]}"
+  add_rule p-8443 -p tcp -d "$ip4" --dport 8443 -m owner --uid-owner "$(id -u)" -j ACCEPT
   window_id=$(cat /proc/sys/kernel/random/uuid)
   note_cmd printf '%s %s %s\n' "$$" "$ticks" "$window_id"
   (umask 077 && printf '%s %s %s\n' "$$" "$ticks" "$window_id" >"$marker")
@@ -958,8 +1133,8 @@ scenario_provisioning() {
   done
   run_cmd rm -f -- "$marker"
   provision_marker=''
-  packets=$(sudo iptables -L OUTPUT -v -n -x --line-numbers | awk '$1 == "1" { print $2 }')
-  run_cmd sudo iptables -D "${rule[@]}"
+  packets=$(rule_packets p-8443)
+  del_rule p-8443
   expect_eq 'provisioning sends no packet to the endpoint on 8443' 0 "${packets:-unreadable}"
   state_facts "$head_manifest_sha"
   after_checks
@@ -1033,20 +1208,29 @@ scenario_s3() {
   after_checks
 }
 
+# S4: the head set is installed, 8443 holds its line with the ownership record, and a release
+# whose binary never starts comes. The run removes the owned mapping before its rollback, restores
+# the head set, and publishes the mapping again only after the restored recorder's backend and the
+# read through Serve pass afresh: the record is a new live one, not the one before the run.
 scenario_s4() {
-  begin_scenario S4 'a failed-start release rolls back'
-  local before_serve before_record json
+  begin_scenario S4 'a failed-start release rolls back, and the restored endpoint is verified afresh'
+  local before_serve json
   json=$(serve_json) || json='{}'
-  before_serve=$(whole_hash "$json") before_record=$(record_file_sha)
+  before_serve=$(whole_hash "$json")
+  fact 'read-only-endpoint.json before the run (SHA-256)' "$(record_file_sha)"
   run_update failed-start
   require_recorder "$head_commit"
   expect 'the run rolled the release back' 'no line says restored' \
     grep -qE 'restored the previous release|restored the last verified set' <<<"$update_lines"
   check_head_kept
+  expect 'the run removed the unverified owned mapping before the rollback' 'no update line says so' \
+    grep -qF -- "$REMOVED_LINE" <<<"$update_lines"
+  expect "the restored endpoint's backend and read through Serve passed afresh" 'no update line says the endpoint is live' \
+    grep -qF -- "$LIVE_LINE" <<<"$update_lines"
   json=$(serve_json) || json='{}'
-  expect_eq 'Serve is unchanged, the 8443 entry with it (hash)' "$before_serve" "$(whole_hash "$json")"
-  expect_eq 'the read through 8443 answers the head commit again' "$head_commit" "$(client_read_commit)"
-  expect_eq 'read-only-endpoint.json is unchanged (SHA-256)' "$before_record" "$(record_file_sha)"
+  expect_eq 'Serve is as before the run, the restored 8443 entry with it (hash)' "$before_serve" "$(whole_hash "$json")"
+  check_endpoint_live
+  fact 'read-only-endpoint.json after the run (SHA-256)' "$(record_file_sha)"
   state_facts "$failed_manifest_sha"
   after_checks
 }
@@ -1078,18 +1262,17 @@ scenario_s5() {
 
 scenario_s6() {
   begin_scenario S6 'the read through Serve fails after the add'
-  local rule=(OUTPUT -o lo -p tcp -d 127.0.0.1 --dport 8090 -m owner --uid-owner 0 -j REJECT --reject-with tcp-reset)
   local pid_before json refused
   run_cmd sudo tailscale serve --https=8443 off >/dev/null
   # tailscaled runs as root, and the update's backend check as this user: the rule refuses Serve's
   # proxy alone.
-  run_cmd sudo iptables -I "${rule[@]}"
+  add_rule s6-8090 -o lo -p tcp -d 127.0.0.1 --dport 8090 -m owner --uid-owner 0 -j REJECT --reject-with tcp-reset
   pid_before=$(main_pid)
   start_poller
   run_update head
   stop_poller
-  refused=$(sudo iptables -L OUTPUT -v -n -x --line-numbers | awk '$1 == "1" { print $2 }')
-  run_cmd sudo iptables -D "${rule[@]}"
+  refused=$(rule_packets s6-8090)
+  del_rule s6-8090
   check_head_kept
   json=$(serve_json) || json='{}'
   expect 'the run removed the 8443 entry it added' "Serve is [$(serve_shape "$json")]" not has_8443 "$json"
@@ -1174,6 +1357,8 @@ main() {
   setup_head_release
   setup_current_release
   setup_failed_start_release
+  fetch_old70
+  setup_fixture_sets
   setup_release_server
   setup_control
   setup_tailscale
@@ -1192,7 +1377,9 @@ main() {
   scenario_s6
   scenario_s6b
   scenario_s7
+  endpoint_scenes
   capture_tcp_fixture
+  provisioning_scenes
 }
 
 main

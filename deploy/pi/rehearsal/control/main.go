@@ -23,6 +23,11 @@
 // any node that asks, so it must not answer anything but this runner. It writes the control
 // server's URL to the file -url-file names once each server answers, and runs until it is stopped
 // (SIGTERM or SIGINT).
+//
+// TagOwners turns on testcontrol's own model of tags (testcontrol.go:81-93 and :1092-1096 at
+// v1.104.6): a node that registers with `tailscale up --advertise-tags=tag:ghost-wispr` gets that
+// tag, as the office Pi's tagged join gives it, so the real provision.sh finds the node joined as
+// tag:ghost-wispr. The tag owns itself, so a node with the tag may keep it.
 package main
 
 import (
@@ -50,6 +55,9 @@ import (
 // magicDNSDomain is the rehearsal tailnet's domain. It is not the office tailnet's, so no name
 // of the rehearsal can be taken for the Pi's.
 const magicDNSDomain = "example-tailnet.ts.net"
+
+// piTag is the tag of the office Pi's node, which provision.sh checks for (.Self.Tags).
+const piTag = "tag:ghost-wispr"
 
 func main() {
 	urlFile := flag.String("url-file", "", "the file to write the control server's URL to, once every server answers")
@@ -130,6 +138,7 @@ func run(urlFile string) error {
 		DNSConfig:       &tailcfg.DNSConfig{},
 		MagicDNSDomain:  magicDNSDomain,
 		ExplicitBaseURL: baseURL,
+		TagOwners:       map[string][]string{piTag: {piTag}},
 	}
 	controlHTTP := &http.Server{Handler: control, ErrorLog: log.Default()}
 	serveErr := make(chan error, 1)
