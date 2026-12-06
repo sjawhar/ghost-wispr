@@ -2067,6 +2067,7 @@ def curl_proxy(url):
 
 def curl(args):
     method, url, output, write_out, config, headers, fail, connect_to, body = "GET", "", None, None, None, [], False, None, None
+    max_time = None
     i = 0
     while i < len(args):
         a = args[i]
@@ -2077,6 +2078,7 @@ def curl(args):
             method = args[i + 1]
             i += 2
         elif a in ("--max-time", "-m"):
+            max_time = float(args[i + 1])
             i += 2
         elif a in ("--output", "-o"):
             output = args[i + 1]
@@ -2229,6 +2231,18 @@ def curl(args):
             answer(200, status)
             sys.stderr.write("curl: (18) transfer closed with 12 bytes remaining to read\n")
             return 18
+        # status-slow: in the same reads, the answer comes 4 s later and says listener_ready true, as
+        # if the spotter loaded while the unit answered; a curl given less time (--max-time) gives up
+        # first and exits 28, as curl does. Each is counted in slow-reads.
+        if resumed and reads - int(resumed) >= 3 and listener_on() and not listener_ready() and "status-slow" in SCENARIO:
+            write("slow-reads", "%d\n" % (int(read("slow-reads", "0").strip() or 0) + 1))
+            if max_time is not None and max_time < 4:
+                time.sleep(max_time)
+                sys.stderr.write("curl: (28) Operation timed out after %d milliseconds with 0 bytes received\n" % (max_time * 1000))
+                return 28
+            time.sleep(4)
+            status["listener_ready"] = True
+            return answer(200, status)
         return answer(200, status)
     if method == "GET" and path == "/api/openapi.json":
         # POST /api/resume's parameters, as the unit's OpenAPI document lists them; none in a build
@@ -3686,6 +3700,9 @@ launch listener-cpu-truncated listener-late,status-truncated '' -- "${cpu_args[@
 launch listener-cpu-garbage listener-late,status-garbage '' -- "${cpu_args[@]}" --event-timeout 30
 launch listener-cpu-never listener-never '' -- "${cpu_args[@]}" --event-timeout 10
 launch listener-cpu-no-field no-listener-ready '' -- "${cpu_args[@]}" --event-timeout 10
+# A listener not ready by the deadline whose answer, 4 s late, says ready: the read the wait makes
+# with 3 s left gives up at the deadline, and a late answer would count for nothing.
+launch listener-cpu-slow listener-never,status-slow '' -- "${cpu_args[@]}" --event-timeout 3
 # The late listener's own control: the driver with its wait for the listener taken out, beside the
 # files it reads from its directory, pauses before the listener is ready and fails as the Pi did.
 mkdir -p "$root/no-wait"
@@ -4957,6 +4974,15 @@ expect_rc listener-cpu-no-field 2
 expect_line listener-cpu-no-field "UNKNOWN: listener-cpu: this build's /api/status has no listener_ready"
 expect_no_line listener-cpu-no-field 'listener-cpu: quiet'
 expect_restored listener-cpu-no-field
+# A ready answer that would come after the deadline: the wait gives up at the deadline, UNKNOWN,
+# with nothing measured, after the slow answer was asked for.
+expect_rc listener-cpu-slow 2
+expect_line listener-cpu-slow 'UNKNOWN: listener-cpu: the paused listener is not ready within 3 s (/api/status listener_ready unread)'
+expect_no_line listener-cpu-slow 'is ready (/api/status listener_ready true)'
+expect_no_line listener-cpu-slow 'listener-cpu: quiet'
+slow=$(cat "$root/listener-cpu-slow/state/slow-reads" 2>/dev/null)
+((${slow:-0} >= 1)) || check_failed "listener-cpu-slow: no slow answer reached the wait (slow-reads ${slow:-none})"
+expect_restored listener-cpu-slow
 
 # --unit.
 for name in states-unit states-unit-light-dim states-unit-missing states-unit-different states-unit-inactive; do
