@@ -67,7 +67,8 @@ func restorePause(store pauseStore, gate interface{ Pause() }) (micState, error)
 // wirePauseControls serves the API's Pause, Close, Resume and test resume
 // (ResumeTestSession) with controls, and the light's consent check with them:
 // each keeps the warning that the saved pause switch is not what a restart
-// would restore (captureStateWarningKey) while that is so.
+// would restore (captureStateWarningKey) while that is so. The status's
+// listener_ready is what Pause decides by (canListen).
 func wirePauseControls(hooks *server.ControlHooks, controls *persistentControls, capture *captureGate, hardware *hardwareControl, warnings *warningsRegistry) {
 	// pauseNotSaved warns that the durable pause switch could not be saved.
 	pauseNotSaved := func() {
@@ -85,6 +86,7 @@ func wirePauseControls(hooks *server.ControlHooks, controls *persistentControls,
 	hooks.Close = func() error { return saved(controls.Close()) }
 	hooks.Resume = func() error { return noteResume(warnings, controls.Resume()) }
 	hooks.ResumeTestSession = func() error { return noteResume(warnings, controls.ResumeTestSession()) }
+	hooks.ListenerReady = controls.canListen
 	wireLightConsent(capture, hardware, warnings, func(error) {
 		if err := controls.RefuseResume(); err != nil {
 			pauseNotSaved()

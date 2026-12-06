@@ -2076,7 +2076,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 6. Slice 4's two steps check the three capture states and the paused listener, with the
    listener turned on for the run only (`GHOST_WISPR_VOICE_PAUSED_LISTENER=true`, beside the
    voice). Both keep the microphone on the loopback, so the listener hears only what the step plays
-   in, and the room is never captured:
+   in, and the room is never captured. Before its first pause, each waits up to `--event-timeout`
+   for `/api/status` to read `listener_ready` true: a pause before the spotter has loaded and the
+   Jabra's button is attached closes the microphone, which then stays closed. A listener not ready
+   in that time, or a build whose `/api/status` does not say, makes the step `UNKNOWN`. The steps:
    - `--step states --phrase start.wav --speech stop.wav` needs a person at the Pi. It moves the
      unit through every cell of the control table with the page's controls, `POST /api/close`,
      the phrase played in, and the person's presses of the power button and the Jabra's mute

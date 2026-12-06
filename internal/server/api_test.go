@@ -1812,6 +1812,40 @@ func TestAPIStatusReportsAStalledCapture(t *testing.T) {
 	}
 }
 
+// The status says whether a pause would go to listening now (listener_ready):
+// an acceptance step that pauses before the paused listener is ready finds
+// the microphone closed, and stays closed, so it waits for this first. A unit
+// with no hook says false.
+func TestAPIStatusReportsWhetherTheListenerIsReady(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ready func() bool
+		want  bool
+	}{
+		{name: "no hook", want: false},
+		{name: "not ready", ready: func() bool { return false }, want: false},
+		{name: "ready", ready: func() bool { return true }, want: true},
+	} {
+		h, err := piHandler(testStaticFS(t), NewHub(), &apiStoreStub{
+			sessionsByDate: map[string][]storage.Session{},
+			sessions:       map[string]storage.Session{},
+			segments:       map[string][]transcribe.Segment{},
+		}, &ControlHooks{IsPaused: func() bool { return true }, ListenerReady: tc.ready}, "", nil)
+		if err != nil {
+			t.Fatalf("%s: Handler failed: %v", tc.name, err)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+		var resp map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("%s: decode status: %v (body=%s)", tc.name, err, rr.Body.String())
+		}
+		if got, ok := resp["listener_ready"].(bool); !ok || got != tc.want {
+			t.Fatalf("%s: listener_ready = %#v, want %v (body=%s)", tc.name, resp["listener_ready"], tc.want, rr.Body.String())
+		}
+	}
+}
+
 // Review of #76, P3: the raw recordings the app keeps are reported in the
 // status, every one of them, and the warning the UI shows once they take more
 // than the warning size tells each kind true: the ones the app tries again to

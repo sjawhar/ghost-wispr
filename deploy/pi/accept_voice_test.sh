@@ -276,6 +276,13 @@ def listener_on():
     return json.loads(read("service.json") or "{}").get("listener", False)
 
 
+def listener_ready():
+    """Whether a pause goes to listening now, as pause_state.go's canListen: the listener is on and
+    its spotter has loaded (listener_ready_at)."""
+    at = json.loads(read("service.json") or "{}").get("listener_ready_at", 0)
+    return listener_on() and at >= 0 and now_ms() >= at
+
+
 def write_mic(state):
     """The loopback's capture substream status, which the microphone holds open but in closed; and
     while the unit's microphone is the Jabra, the Jabra's USB streams (write_jabra)."""
@@ -301,8 +308,9 @@ def set_level(state):
 
 
 def pause_to():
-    """Where a pause takes a recording unit: listening with the listener, closed without."""
-    return "listening" if listener_on() else "closed"
+    """Where a pause takes a recording unit: listening with a ready listener, closed otherwise; a
+    pause made before the listener is ready stays closed once it is (pause_state.go, Pause)."""
+    return "listening" if listener_ready() else "closed"
 
 
 def env_file():
@@ -564,6 +572,10 @@ def start(unit=RELEASE_UNIT):
         "engine": engine,
         "listener": wants_listener and "no-listener-build" not in SCENARIO,
         "no_listener_build": wants_listener and "no-listener-build" in SCENARIO,
+        # When the listener's spotter has loaded (listener_ready): at the start; listener-late, 4 s
+        # after it, as a spotter on 4 threads on the Pi can, after a driver's first pause; and
+        # listener-never, never (-1).
+        "listener_ready_at": now_ms() + 4000 if "listener-late" in SCENARIO else -1 if "listener-never" in SCENARIO else 0,
     }))
     # A saved pause, 1 (closed) or 2 (listening), restores paused; listening only with the listener.
     row = db_row("capture_paused")
@@ -2192,7 +2204,11 @@ def curl(args):
         if service.get("no_listener_build"):
             warnings.append("voice.paused_listener is on, but this build has no paused listener: every pause closes the microphone")
         capture = {"recording": "capturing", "listening": "listening", "closed": "paused"}[state]
-        return answer(200, {"paused": paused, "capturing": not paused, "capture_state": capture, "warnings": warnings, "active_session_id": "session-0" if "session-active" in SCENARIO else read("active-session").strip(), "active_session_started_at": ""})
+        status = {"paused": paused, "capturing": not paused, "capture_state": capture, "warnings": warnings, "active_session_id": "session-0" if "session-active" in SCENARIO else read("active-session").strip(), "active_session_started_at": ""}
+        # no-listener-ready: a build from before /api/status said whether the listener is ready.
+        if "no-listener-ready" not in SCENARIO:
+            status["listener_ready"] = listener_ready()
+        return answer(200, status)
     if method == "GET" and path == "/api/openapi.json":
         # POST /api/resume's parameters, as the unit's OpenAPI document lists them; none in a build
         # without test sessions (no-test-sessions).
@@ -3620,17 +3636,23 @@ launch ask-agent-needs pass '' -- --step ask-agent
 
 # states (c-states-pi): a pass; the light at (200, 0, 0) by hand while recording, the check's negative
 # control; a ring that stays unmuted in closed; a socket to Deepgram while listening; the Envoy hub's
-# sockets growing while listening; core dumps on; a build with no listener; and the step's needs.
+# sockets growing while listening; core dumps on; a build with no listener; a listener whose spotter
+# loads 4 s after the start, after a pause made at once; and the step's needs.
 readonly states_args='--step states --phrase @phrase.wav --speech @speech.wav --hub-seconds 1 --event-timeout 10'
-for scenario in pass light-dim ring-stuck vendor-socket hub-chatty core-on no-listener-build; do
+for scenario in pass light-dim ring-stuck vendor-socket hub-chatty core-on no-listener-build listener-late; do
   # shellcheck disable=SC2086 # The arguments are words.
   launch_person "states-$scenario" "$scenario" -- $states_args
 done
 launch states-needs pass '' -- --step states
-# listener-cpu (c-listener-cpu): a pass on 4 threads, the check's control setting; and a listener
-# that takes 60 % of a core.
+# listener-cpu (c-listener-cpu): a pass on 4 threads, the check's control setting; a listener that
+# takes 60 % of a core; a listener ready 4 s after the start, as a 4-thread spotter on the Pi was
+# (a pause before then closes the microphone for good); one never ready, the wait's control; and a
+# build whose /api/status does not say.
 launch listener-cpu pass '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 --threads 4 --event-timeout 10
 launch listener-cpu-hot listener-hot '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 --event-timeout 10
+launch listener-cpu-late listener-late '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 --threads 4 --event-timeout 10
+launch listener-cpu-never listener-never '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 --threads 4 --event-timeout 10
+launch listener-cpu-no-field no-listener-ready '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 --threads 4 --event-timeout 10
 
 # measure-echo (c-m1-echo), with a person at the Pi, on the unit's own Jabra and .env: a pass, whose
 # fake transcript holds known counts of each text's words; a transcript that holds none of the
@@ -4826,6 +4848,14 @@ expect_restored states-core-on
 expect_rc states-no-listener-build 2
 expect_line states-no-listener-build 'UNKNOWN: states: this build has no paused listener (built without -tags kws)'
 expect_restored states-no-listener-build
+# A spotter that loads 4 s after the start: the step waits for it before its first pause, which then
+# goes to listening; a driver that paused at once found the microphone closed, for good.
+expect_rc states-listener-late 0
+expect_exact_line states-listener-late 'PASS: states: the paused listener is ready (/api/status listener_ready true)'
+for line in "${states_lines[@]}"; do
+  expect_line states-listener-late "$line"
+done
+expect_restored states-listener-late
 expect_rc states-needs 2
 expect_line states-needs 'UNKNOWN: states needs: --phrase ("Wispr, start recording", spoken); --speech ('
 expect_untouched states-needs
@@ -4841,6 +4871,22 @@ expect_restored listener-cpu
 expect_rc listener-cpu-hot 1
 expect_line listener-cpu-hot 'FAIL: listener-cpu: quiet: the listener takes '
 expect_restored listener-cpu-hot
+expect_rc listener-cpu-late 0
+expect_exact_line listener-cpu-late 'PASS: listener-cpu: the paused listener is ready (/api/status listener_ready true)'
+expect_line listener-cpu-late 'PASS: listener-cpu: quiet: the listener takes '
+expect_line listener-cpu-late 'PASS: listener-cpu: speech: the listener takes '
+expect_restored listener-cpu-late
+# The wait's control: a listener that never becomes ready is UNKNOWN, naming the listener, and the
+# step measures nothing; nor does it with a build whose /api/status does not say.
+expect_rc listener-cpu-never 2
+expect_line listener-cpu-never 'UNKNOWN: listener-cpu: the paused listener is not ready within 10 s (/api/status listener_ready false)'
+expect_no_line listener-cpu-never 'listener-cpu: quiet'
+expect_no_line listener-cpu-never 'is ready (/api/status listener_ready true)'
+expect_restored listener-cpu-never
+expect_rc listener-cpu-no-field 2
+expect_line listener-cpu-no-field "UNKNOWN: listener-cpu: this build's /api/status has no listener_ready"
+expect_no_line listener-cpu-no-field 'listener-cpu: quiet'
+expect_restored listener-cpu-no-field
 
 # --unit.
 for name in states-unit states-unit-light-dim states-unit-missing states-unit-different states-unit-inactive; do

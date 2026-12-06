@@ -4307,7 +4307,8 @@ listener_settings() {
 }
 
 # start_listener_run on|off: the service on the loopback, capturing, with the listener on or off. A
-# build without the listener warns so on /api/status, and the step cannot run: UNKNOWN.
+# build without the listener warns so on /api/status, and the step cannot run: UNKNOWN. With the
+# listener on, it returns once the listener is ready (wait_listener_ready).
 start_listener_run() {
   local settings
   mapfile -t settings < <(listener_settings "$([[ $1 == on ]] && echo true || echo false)")
@@ -4316,6 +4317,29 @@ start_listener_run() {
   if [[ $1 == on ]] && jq -e '[.warnings[]? | strings | select(contains("no paused listener"))] | length > 0' >/dev/null <<<"$status_json"; then
     unknown "$step: this build has no paused listener (built without -tags kws)"
   fi
+  [[ $1 == off ]] || wait_listener_ready
+}
+
+# wait_listener_ready: wait, for up to --event-timeout, until /api/status reads listener_ready true:
+# the listener is on, its spotter has loaded and the Jabra's button is attached. A pause before
+# then closes the microphone, and it stays closed once the listener is ready (pause_state.go,
+# Pause), so a step that paused at once would find closed where it wants listening. A listener not
+# ready by then, or a build whose /api/status does not say, is UNKNOWN.
+wait_listener_ready() {
+  local deadline=$(($(now_ms) + event_timeout * 1000)) ready
+  while :; do
+    ready=$(api_status 2>/dev/null | jq -r 'if has("listener_ready") then .listener_ready | tostring else "absent" end' 2>/dev/null)
+    case $ready in
+      true)
+        pass "$step: the paused listener is ready (/api/status listener_ready true)"
+        return 0
+        ;;
+      absent) unknown "$step: this build's /api/status has no listener_ready, so the step cannot wait for the paused listener before it pauses" ;;
+    esac
+    (($(now_ms) < deadline)) \
+      || unknown "$step: the paused listener is not ready within $event_timeout s (/api/status listener_ready ${ready:-unread}): its spotter has not loaded or the Jabra's button is not attached"
+    sleep 0.2
+  done
 }
 
 person_answer=
