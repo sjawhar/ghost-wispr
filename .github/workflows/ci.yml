@@ -205,12 +205,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # accept_voice_test.sh and auth_report_test.sh build deploy/pi/journalrecords, the logger of
-      # their fake journals.
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version-file: go.mod
-
+      # accept-slice3.sh reads the Pi's JSON answers with jq; neither it nor its test needs Go.
       - name: Install jq
         timeout-minutes: 10
         run: |
@@ -242,7 +237,7 @@ jobs:
               deploy/pi/runbook_blocks_test.sh deploy/pi/accept_slice2_test.sh deploy/pi/workflow_pins_test.sh
               deploy/pi/claim_tailnet_name_test.sh deploy/pi/accept_slice1_test.sh deploy/pi/wait_for_time_sync_test.sh
               deploy/pi/recording_times_test.sh deploy/bridge/release_images_test.sh deploy/pi/auth_report_test.sh
-              deploy/pi/callfault_run_test.sh deploy/pi/branch_run_test.sh
+              deploy/pi/callfault_run_test.sh deploy/pi/branch_run_test.sh deploy/pi/ci_deploy_tests_test.sh
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -261,8 +256,16 @@ jobs:
       - name: Deploy script tests
         timeout-minutes: 40
         env:
+          PART: ${{ matrix.part }}
           TESTS: ${{ matrix.tests }}
+        # deploy/pi/ci_deploy_tests_test.sh runs the command between the two markers.
         run: |
+          # deploy-tests-command:start
+          # A part that names no script would run nothing and pass.
+          if [[ -z ${TESTS//[[:space:]]/} ]]; then
+            echo "::error::Deploy script tests ($PART): the matrix gives this part no test script, so it would run nothing"
+            exit 1
+          fi
           # provision.sh renders the credential files in the service user's runtime directory.
           # provision_unit_test.sh starts transient system units, which the runner's systemd and
           # passwordless sudo allow.
@@ -270,3 +273,4 @@ jobs:
           for test in $TESTS; do
             bash "$test"
           done
+          # deploy-tests-command:end
