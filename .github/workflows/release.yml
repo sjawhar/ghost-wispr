@@ -413,3 +413,68 @@ jobs:
           # release-latest-command:start
           bash deploy/pi/release-latest.sh "$TAG" "$BUILD_SHA"
           # release-latest-command:end
+
+  # The Pi update rehearsal (dispatch://INFRA-8157, check c-update-boundary): deploy/pi/rehearse.sh
+  # makes this runner the office Pi, with the real systemd user manager, the real tailscaled and
+  # tailscale CLI of the Pi's release in TUN mode on tailscale's own test control server
+  # (deploy/pi/rehearsal/control), never the company tailnet, and a certificate of a test CA. The
+  # published Latest's updater installs this pull request's build, and the build's updater runs
+  # the scenarios of the endpoint at 8443. It uses no secret. A pull request that changes none of
+  # the paths the update reads skips the rehearsal: `paths:` filters a whole workflow, not a job,
+  # so the first step compares the test merge commit with its first parent, the base. Its group is
+  # its own, keyed on the head, and cancels nothing (developing-ci, "Cancel replaced runs"); it
+  # runs on pull requests alone, so no run of main waits for it (deploy/pi/release_latest_test.sh).
+  deploy-rehearsal:
+    name: Pi update rehearsal
+    needs: release
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    concurrency:
+      group: ${{ github.workflow }}-deploy-rehearsal-${{ github.event_name }}-${{ github.event.pull_request.head.sha || github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Find whether the pull request changes what the update reads
+        id: paths
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          if grep -qE '^(deploy/pi/|internal/server/|internal/config/|cmd/ghost-wispr/|\.github/workflows/release\.yml$)' <<<"$changed"; then
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "run=false" >>"$GITHUB_OUTPUT"
+            echo "no change under deploy/pi/, internal/server/, internal/config/, cmd/ghost-wispr/ or release.yml: no rehearsal"
+          fi
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        if: steps.paths.outputs.run == 'true'
+        with:
+          go-version-file: deploy/pi/rehearsal/control/go.mod
+          # This PR-only job must not save a cache that only its own pull request can restore.
+          cache: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.paths.outputs.run == 'true'
+        with:
+          name: ghost-wispr-linux-arm64
+          path: ${{ runner.temp }}/head
+
+      - name: Rehearse the Pi's update
+        if: steps.paths.outputs.run == 'true'
+        env:
+          REHEARSAL_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash deploy/pi/rehearse.sh --head "$RUNNER_TEMP/head" --report "$RUNNER_TEMP/rehearsal.md"
+
+      - name: Upload the rehearsal's report and fixtures
+        if: ${{ always() && steps.paths.outputs.run == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pi-update-rehearsal
+          path: |
+            ${{ runner.temp }}/rehearsal.md
+            ${{ runner.temp }}/rehearsal-fixtures/
+          if-no-files-found: warn
