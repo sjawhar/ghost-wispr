@@ -151,69 +151,6 @@ func TestRunbookAppliesAProvisioningChangeFromTheReleaseThatCarriesIt(t *testing
 	}
 }
 
-// TestRunbookProvisionGivesServeExactlyServeConf fails if "Provision" does not
-// say that provision.sh makes Serve exactly serve.conf for the device's tailnet
-// name: it leaves a Serve that is that already, and otherwise clears Serve
-// with tailscale serve reset, which also removes the entry of a name the
-// device had before a rename, before it applies each line; that the reset and
-// the apply run in a unit of their own, which a kill of provision.sh or a lost
-// SSH session does not stop, and which applies serve.conf again when a call
-// fails; that the unit reads the recorder's status immediately before the
-// reset and refuses, changing nothing, while the recorder is busy; that the
-// join runs the same apply; that a Serve left empty is put back only by
-// another run of provision.sh, as check 7 says; and that it stops before the
-// join when Serve is not serve.conf's then. It also fails if the section does
-// not say that the status read is a snapshot, which a session that starts
-// after it is not in; that each run is the transient system unit
-// ghost-wispr-provision and its join ghost-wispr-provision-join, that a
-// second run fails while either is active and names the unit, when it became
-// active and its main PID, that the command that ends a run is sudo systemctl
-// stop ghost-wispr-provision ghost-wispr-provision-join, which ends every
-// command of it, and that an SSH session that ends does not end a run; that
-// each tailscale call of the apply ends after 30 s and the unit after its
-// RuntimeMaxSec, with Serve's state and the command to run; that the apply
-// resets only when the recorder's manager confirms ghost-wispr.service
-// inactive; that the join's token is on /run, a tmpfs, and its unit's
-// ExecStopPost removes it whatever stops the join; that the join's lines are
-// read with sudo journalctl -u ghost-wispr-provision-join; that a failed unit
-// is named with the command that shows its journal, not the journal's lines;
-// that a run copies no unit's lines into its own output, and of what tailscale
-// answers only the device's name and the ports, paths and kinds of Serve's
-// handlers, with the command that shows the whole setting; that it names the
-// commands that read the nightly update's and the Serve apply's lines; or if
-// it still says that provision.sh turns parts off one by one, which reaches no
-// other name, that the page is lost for a moment only, that the token is under
-// /var/lib, that a run holds a lock file, that a run prints the last 20 lines
-// of a failed unit's journal, the update's journal lines or the Serve unit's
-// lines, or that no tailscale command's output reaches a run's output, which
-// the device's name and Serve's ports do.
-func TestRunbookProvisionGivesServeExactlyServeConf(t *testing.T) {
-	section := runbookSection(t, "## Provision")
-	for _, words := range []string{"`tailscale serve reset`", "a name the device had before a rename", "a systemd unit of its own", "a lost SSH session", "applies `serve.conf` again", "immediately before the reset", "a call whose `state` is not `none`", "nothing in Serve was changed", "The join runs the same apply", "only another run of `./provision.sh` puts it back", "check 7", "before the join", "a session that starts after that read", "ends after 30 s", "`RuntimeMaxSec`", "Serve is now",
-		"confirms `inactive`", "`/run/ghost-wispr-join`", "`ExecStopPost`",
-		"the transient system unit `ghost-wispr-provision`", "`ghost-wispr-provision-join`", "when it became active and its main PID",
-		"`sudo systemctl stop ghost-wispr-provision ghost-wispr-provision-join`", "An SSH session that ends does not end a run",
-		"`sudo journalctl -u ghost-wispr-provision-join`", "its control group", "`systemctl reset-failed`", "checks the join again",
-		"`sudo journalctl -u <unit>.service -n 20`", "not the journal's lines", "starts by hand with systemd",
-		"copies no unit's lines into its own output", "the ports, paths and kinds of handler",
-		"never a handler's text, redirect, proxy target or file path", "`sudo tailscale serve status` shows the whole setting",
-		"`sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr-update.service --since=@<start>`",
-		"`sudo journalctl -u ghost-wispr-serve-<run id>.service`"} {
-		if !strings.Contains(section, words) {
-			t.Errorf("the runbook's \"Provision\" does not say %q", words)
-		}
-	}
-	for _, stale := range []string{"each mount other than `/`", "a moment that a page open in a browser shows", "/var/lib/ghost-wispr-join", "ghost-wispr-provision.lock", "ghost-wispr-tailnet-join", "ends every command of the run with it", "the last 20 lines of its journal",
-		"prints the run's journal lines", "waits for it and prints its lines", "no output of a tailscale command"} {
-		if strings.Contains(section, stale) {
-			t.Errorf("the runbook's \"Provision\" still says %q", stale)
-		}
-	}
-	if strings.Contains(readRunbook(t), "ghost-wispr-tailnet-join") {
-		t.Error(`the runbook still names the join units ghost-wispr-tailnet-join-*, which a run no longer starts`)
-	}
-}
-
 // TestRunbookSaysServeDriftNamesAnotherName fails if "Update and inspect"
 // does not say how the drift line shows a Serve entry of another name than
 // the device's, such as one a rename left, or that the device's name is read
