@@ -9,10 +9,10 @@
 #
 # Each release carries its deploy set in ghost-wispr-pi-deploy.tar.gz, beside its binary: ten files
 # and the binary, which this script installs and rolls back together, and the five provisioning
-# files, which only provision.sh installs and this script only compares (the launcher, the update
-# unit and timer, and serve.conf; and provision.sh itself). manifest.json names the SHA-256 of the
-# binary and of every other file. deploy.verified records the set this script installed and saw
-# answer its commit last; the .prev copies are that set.
+# files. provision.sh installs the launcher, update unit and timer, and applies all of serve.conf.
+# This script compares those files and the whole Serve setting, and publishes and restores only
+# serve.conf's 8443 line itself. manifest.json names each file's SHA-256. deploy.verified records the
+# set this script installed and saw answer its commit last; the .prev copies are that set.
 #
 # Exit 0: installed, already current, held, or the recorder busy. Exit 10: a failure this script
 # found and reported through fail, transient ones included. Any other exit means this script broke,
@@ -40,8 +40,8 @@ source "$lib"
 # list names each pi-lib.sh function the script calls.
 readonly LIB_FUNCTIONS=(durable_rename durable_remove render_config env_kept_lines env_secret_lines
   config_override_names manager_override_names unit_drop_ins serve_conf_lines device_tailnet_name
-  serve_lines_from_status bootstrap_drift journald_conf_values journald_value journald_expected
-  journald_running journald_differences)
+  device_tailnet_ipv4 process_start_ticks serve_port_state serve_without_port serve_lines_from_status bootstrap_drift
+  journald_conf_values journald_value journald_expected journald_running journald_differences)
 lib_missing=()
 for lib_function in "${LIB_FUNCTIONS[@]}"; do
   declare -F "$lib_function" >/dev/null || lib_missing+=("$lib_function")
@@ -63,6 +63,10 @@ readonly IDENTITY_KEY="${GHOST_WISPR_IDENTITY_KEY:-/home/ghost-wispr/.config/gho
 readonly RELEASE_API="${GHOST_WISPR_RELEASE_API:-https://api.github.com/repos/sjawhar/ghost-wispr/releases/latest}"
 readonly STATUS_URL="${GHOST_WISPR_STATUS_URL:-http://127.0.0.1:8080/api/status}"
 readonly VERSION_URL="${GHOST_WISPR_VERSION_URL:-http://127.0.0.1:8080/api/version}"
+# A private start window made only around provision.sh's synchronous start of this unit. Nothing
+# is placed in the manager's environment or a drop-in. A timer that finishes before that explicit
+# start may also use the same live window, but no invocation after its close or caller's death can.
+readonly PROVISION_UPDATE_MARKER="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ghost-wispr-provision-update"
 readonly BINARY="$DEPLOY_DIR/ghost-wispr"
 readonly VERIFIED="$DEPLOY_DIR/deploy.verified"
 # The record of the update.sh before the deploy set, which installed the binary alone. The first
@@ -99,6 +103,10 @@ status_json='' release_json='' release_commit='' set_dir='' manifest_json='' bin
 tarball_url='' tarball_checksum_url='' binary_url='' binary_checksum_url=''
 secrets_file='' secrets_failure='' certificate_staged='' certificate_version='' certificate_end=''
 swapped=() changed_system=() restore_problems='' restore_note=''
+# A Serve publication failure must not stop a release, a certificate renewal or a secrets refresh.
+# Print it when found, and finish with exit 10 after the rest of the run, including a held release.
+endpoint_failure=false
+provisioning_update_window=''
 # A release install whose installed set is not the one deploy.verified lists (a run cut short)
 # keeps no .prev copies, and a rollback of it restores every file that has one (restore_previous).
 restore_all=false
@@ -106,6 +114,40 @@ restore_all=false
 fail() {
   printf 'ghost-wispr update: %s\n' "$*" >&2
   exit 10
+}
+
+end_run() {
+  if $endpoint_failure; then exit 10; fi
+  exit 0
+}
+
+# read_provision_update_marker accepts only the caller's private regular file, a live provisioning
+# PID with the same kernel start time, and exactly three fields. The third is this start window's
+# unique ID. A dead or reused PID never grants the mode, even when SIGKILL left the file behind.
+read_provision_update_marker() {
+  local extra='' descriptor=/proc/$BASHPID/fd/$1
+  [[ -f $descriptor && $(stat -Lc '%u %a' -- "$descriptor" 2>/dev/null) == "$UID 600" ]] || return 1
+  read -r provision_pid provision_ticks provision_window extra <&"$1" || return 1
+  [[ -z $extra && $provision_ticks =~ ^[0-9]+$ && $provision_window =~ ^[A-Za-z0-9_-]+$ \
+    && $(process_start_ticks "$provision_pid") == "$provision_ticks" ]]
+}
+
+# capture_provisioning_window snapshots the live window at invocation start under a shared lock.
+# It does not consume it: a timer that starts and finishes in the tiny gap before provision.sh's
+# explicit start must not make that start lose the mode. Both use the window until the synchronous
+# start returns and provision.sh removes it. A later invocation, or one that began before the
+# window opened, gets no authority from a cached systemd invocation ID or from a leftover file.
+capture_provisioning_window() (
+  local marker_fd
+  [[ -n ${INVOCATION_ID:-} && -f $PROVISION_UPDATE_MARKER && ! -L $PROVISION_UPDATE_MARKER ]] || return 1
+  exec {marker_fd}<"$PROVISION_UPDATE_MARKER" || return 1
+  flock -sn "$marker_fd" || return 1
+  read_provision_update_marker "$marker_fd" || return 1
+  printf '%s\n' "$provision_window"
+)
+
+provisioning_update_valid() {
+  [[ -n $provisioning_update_window && $(capture_provisioning_window) == "$provisioning_update_window" ]]
 }
 
 sum() {
@@ -186,7 +228,7 @@ leave_if_busy() {
   reason=$(busy_reason "$status_json")
   if [[ -n $reason ]]; then
     printf 'ghost-wispr update: %s; leaving the current release in place\n' "$reason"
-    exit 0
+    end_run
   fi
   if [[ -z $status_json ]] && recorder_active; then
     fail "ghost-wispr.service is active but /api/status gave no status"
@@ -847,7 +889,7 @@ leave_if_busy_before_restart() {
     fail "$reason$restore_problems; $kept"
   fi
   printf 'ghost-wispr update: %s; leaving the current release in place\n' "$reason"
-  exit 0
+  end_run
 }
 
 # timestamp_us TIMESTAMP prints a time that systemctl --timestamp=us+utc printed ("Wed 2026-11-25
@@ -937,12 +979,11 @@ join_lines() {
   fi
 }
 
-# report_drift prints a line for each bootstrap file that is not the release's, and for a Serve
-# setting that is not the release's serve.conf for the device's tailnet name (D4, R16). Of the
-# Pi's Serve it prints each handler's port, path and kind, never its value (serve_lines_from_status's
-# shape): a Text body, a redirect or a proxy target is what someone set in Serve, and the journal
-# keeps what it is given (GPT-6.1 Sol's review of #208, round 3). It changes nothing, and no exit
-# code.
+# report_drift compares the provisioning files and the whole Serve with the release's serve.conf.
+# provision.sh still applies the whole file. The nightly update publishes its 8443 line itself
+# (publish_read_only), but only reports every other difference. Of the Pi's Serve it prints each
+# handler's port, path and kind, never its value: a Text body, a redirect or a proxy target is what
+# someone set, and the journal keeps what it is given. This comparison changes nothing and no exit.
 report_drift() {
   local names name want have shape serve self device
   if names=$(bootstrap_drift "$manifest_json" "$DEPLOY_DIR" "$UNIT_DIR"); then
@@ -977,6 +1018,209 @@ report_drift() {
     printf 'ghost-wispr update: Serve differs from the release: want %s, have %s; read the whole setting with: sudo tailscale serve status\n' \
       "$(join_lines "$want")" "$(join_lines "$shape")"
   fi
+}
+
+# read_only_request BASE PATH [IPV4] [write] captures one answer without printing it. In particular,
+# a session list never reaches the journal. A Serve request uses the device's name for TLS and its
+# Tailscale IPv4 address for the connection. curl checks the certificate with the system's roots,
+# just as a pod does, with no private CA override or insecure fallback.
+read_only_request() {
+  local base=$1 path=$2 address=${3:-} operation=${4:-} host max_time=10
+  local args=()
+  probe_status='' probe_listener=''
+  if [[ -n ${probe_deadline:-} ]]; then
+    max_time=$((probe_deadline - $(date +%s)))
+    ((max_time > 0)) || return 1
+    if ((max_time > 10)); then max_time=10; fi
+  fi
+  if [[ -n $address ]]; then
+    host=${base#https://} host=${host%:8443}
+    args+=(--resolve "$host:8443:$address")
+  fi
+  if [[ $operation == write ]]; then
+    args+=(--request PATCH --header 'Content-Type: application/json' --data '{}')
+  fi
+  probe_status=$(curl --connect-timeout 5 --max-time "$max_time" --silent --show-error \
+    --dump-header "$stage/read-only.headers" --output "$stage/read-only.body" --write-out '%{http_code}' \
+    "${args[@]}" "$base$path" 2>/dev/null) || return 1
+  probe_listener=$(awk 'tolower($1) == "x-ghost-wispr-listener:" { gsub(/\r/, "", $2); print $2 }' \
+    "$stage/read-only.headers") || return 1
+}
+
+boundary_refused() {
+  [[ $probe_status == 405 && $probe_listener == read-only ]] \
+    && jq -e '. == {"error":"the read-only endpoint serves recording reads only"}' \
+      "$stage/read-only.body" >/dev/null 2>&1
+}
+
+# read_only_backend TARGET waits at most 60 s for this release's read-only listener, not simply a
+# process on its port: the commit and marker on /api/version, then the boundary's exact refusal of
+# a write. The probe's ID is valid but names no session, and {} sets no title, so even the writable
+# listener changes nothing. Its 404, or an input-validation error, cannot pass this check.
+read_only_backend() {
+  local probe_deadline commit
+  probe_deadline=$(($(date +%s) + 60))
+  backend_problem='the commit, the read-only header or the boundary refusal did not match'
+  while (($(date +%s) < probe_deadline)); do
+    if read_only_request "$1" /api/version && [[ $probe_status == 200 && $probe_listener == read-only ]]; then
+      commit=$(jq -r '.commit // empty' "$stage/read-only.body" 2>/dev/null) || commit=''
+      if [[ $commit == "$release_commit" ]] \
+        && read_only_request "$1" /api/sessions/ghost-wispr-update-write-probe '' write && boundary_refused; then
+        return 0
+      fi
+    fi
+    if (($(date +%s) < probe_deadline)); then sleep 2; fi
+  done
+  return 1
+}
+
+# write_endpoint_record stores only the endpoint and what the read through Serve proved. No read
+# through Serve means null for commit, sessions_counted and write_refused, even when the backend
+# passed. If the device's name cannot be read, endpoint alone is null (state serve-unreadable).
+write_endpoint_record() {
+  local state=$1 endpoint=$2 commit=$3 sessions=$4 refused=$5
+  jq -n --arg endpoint "$endpoint" --arg release "$release_commit" --arg commit "$commit" \
+    --arg checked "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg state "$state" \
+    --argjson sessions "$sessions" --argjson refused "$refused" \
+    '{endpoint: (if $endpoint == "" then null else $endpoint end), release: $release,
+      commit: (if $commit == "" then null else $commit end), checked_at: $checked, state: $state,
+      sessions_counted: $sessions, write_refused: $refused}' >"$stage/read-only-endpoint.json" \
+    && chmod 0644 "$stage/read-only-endpoint.json" \
+    && durable_rename "$stage/read-only-endpoint.json" "$DEPLOY_DIR/read-only-endpoint.json"
+}
+
+# publish_read_only [install] owns only serve.conf's 8443 line. It runs after a new recorder answered
+# its commit, before write_verified, and before a current or held release's refresh, which secrets
+# failures can end. Only a new release's failed backend rolls the set back: no Serve write ran yet.
+# Failures of Serve itself restore this run's one-port change and keep the release. Reinstalling an
+# older recorder would not repair Serve, and would make a Serve fault stop every later release.
+publish_read_only() {
+  local installing=${1:-} lines line='' target self='' device='' address='' endpoint=''
+  local before after before_outside after_outside state owned='' changed=false problem=''
+  local commit='' sessions=null refused=null good=true port_restored=true
+  lines=$(serve_conf_lines "$set_dir/serve.conf") || lines=''
+  while IFS= read -r line; do
+    [[ $line == '8443 '* ]] && break
+    line=''
+  done <<<"$lines"
+  # A held release can predate the listener. The backend check below still requires the installed
+  # commit and its boundary before anything from the held release's serve.conf can be published.
+  [[ -n $line ]] || return 0
+  target=${line#8443 }
+  if self=$(timeout 10s tailscale status --self --json 2>/dev/null); then
+    device=$(device_tailnet_name "$self") || device=''
+    address=$(device_tailnet_ipv4 "$self") || address=''
+  fi
+  [[ -z $device ]] || endpoint=https://$device:8443
+  if ! read_only_backend "$target"; then
+    if [[ $installing == install ]]; then
+      rollback "the new release's read-only listener at $target did not answer within 60 s: $backend_problem"
+    fi
+    printf "ghost-wispr update: the release's read-only listener at %s did not answer within 60 s: %s; Serve is left as it is\n" \
+      "$target" "$backend_problem" >&2
+    endpoint_failure=true
+    # An unreadable name cannot supply the endpoint of any other state.
+    state=backend-down
+    [[ -n $device ]] || state='serve-unreadable'
+    write_endpoint_record "$state" "$endpoint" '' null null || endpoint_record_failed
+    return 0
+  fi
+  if provisioning_update_valid; then
+    # The release still had to start and prove its own read-only backend above. Provisioning owns
+    # the full Serve application and the tailnet join below its synchronous update start, so a
+    # Serve read here would prevent it from repairing exactly the state it was asked to repair.
+    write_endpoint_record provisioning "$endpoint" '' null null || endpoint_record_failed
+    printf 'ghost-wispr update: left the read-only endpoint Serve step to the live provisioning run; no endpoint read through Serve ran\n'
+    return 0
+  fi
+  if [[ -z $device || -z $address ]] \
+    || ! before=$(timeout 10s sudo -n tailscale serve status --json 2>/dev/null) \
+    || ! state=$(serve_port_state "$before" "$device" "$line" "$(cat -- "$DEPLOY_DIR/serve-read-only.line" 2>/dev/null || true)") \
+    || ! before_outside=$(serve_without_port "$before" 8443); then
+    printf 'ghost-wispr update: Serve: UNKNOWN for the read-only endpoint (cannot read Serve or the device name and Tailscale IPv4 address); Serve is left as it is\n' >&2
+    endpoint_failure=true
+    write_endpoint_record serve-unreadable "$endpoint" '' null null || endpoint_record_failed
+    return 0
+  fi
+  if [[ $state == other* ]]; then
+    printf "ghost-wispr update: Serve's port 8443 holds another handler (%s), so the read-only endpoint is not published and Serve is left as it is; read the whole setting with: sudo tailscale serve status\n" \
+      "${state#other }" >&2
+    endpoint_failure=true
+    write_endpoint_record occupied "$endpoint" '' null null || endpoint_record_failed
+    return 0
+  fi
+  if [[ -r $DEPLOY_DIR/serve-read-only.line ]]; then owned=$(<"$DEPLOY_DIR/serve-read-only.line"); fi
+  if [[ $state != release ]]; then
+    changed=true
+    if ! timeout 30s sudo -n tailscale serve --bg --https=8443 "$target" >/dev/null 2>&1; then
+      problem='could not publish port 8443'
+    else
+      printf 'ghost-wispr update: published %s in Serve, the read-only endpoint' "$line"
+      if [[ $state == recorded ]]; then printf ', in place of %s, which an earlier run published' "$owned"; fi
+      printf '\n'
+    fi
+  fi
+  if [[ -z $problem ]]; then
+    if ! after=$(timeout 10s sudo -n tailscale serve status --json 2>/dev/null) \
+      || [[ $(serve_port_state "$after" "$device" "$line" '') != release ]] \
+      || ! after_outside=$(serve_without_port "$after" 8443) || [[ $before_outside != "$after_outside" ]]; then
+      problem='Serve did not keep the release line alone on 8443 and everything outside 8443 unchanged'
+    fi
+  fi
+  if [[ -z $problem ]]; then
+    if read_only_request "$endpoint" /api/version "$address"; then
+      commit=$(jq -r '.commit | strings | select(test("^[0-9a-f]{40}$"))' "$stage/read-only.body" 2>/dev/null) || commit=''
+      [[ $probe_status == 200 && $commit == "$release_commit" ]] || good=false
+    else good=false; fi
+    if read_only_request "$endpoint" /api/sessions "$address"; then
+      sessions=$(jq -er 'if type == "array" then length else error("not an array") end' "$stage/read-only.body" 2>/dev/null) || sessions=null
+      [[ $probe_status == 200 && $sessions != null ]] || good=false
+    else good=false; fi
+    if read_only_request "$endpoint" /api/sessions/ghost-wispr-update-write-probe "$address" write; then
+      refused=false
+      if boundary_refused; then refused=true; else good=false; fi
+    else good=false; fi
+    $good || problem='the read through Serve did not prove the commit, session list and boundary refusal'
+  fi
+  if [[ -z $problem && $owned != "$line" ]]; then
+    if ! { printf '%s\n' "$line" >"$stage/serve-read-only.line" && chmod 0644 "$stage/serve-read-only.line" \
+      && durable_rename "$stage/serve-read-only.line" "$DEPLOY_DIR/serve-read-only.line"; }; then
+      problem='could not record ownership of port 8443'
+    fi
+  fi
+  if [[ -n $problem ]]; then
+    endpoint_failure=true
+    if $changed; then
+      if [[ $state == absent ]]; then
+        timeout 30s sudo -n tailscale serve --https=8443 off >/dev/null 2>&1 || port_restored=false
+      else
+        timeout 30s sudo -n tailscale serve --bg --https=8443 "${owned#8443 }" >/dev/null 2>&1 || port_restored=false
+      fi
+      # A failed write may have changed nothing, or may have taken effect before its timeout.
+      # Judge the restore by what Serve holds now, not by the command's exit alone.
+      if after=$(timeout 10s sudo -n tailscale serve status --json 2>/dev/null) \
+        && [[ $(serve_port_state "$after" "$device" "$line" "$owned") == "$state" ]]; then
+        port_restored=true
+      else
+        port_restored=false
+      fi
+    fi
+    if $port_restored; then
+      printf "ghost-wispr update: the read-only endpoint failed its check (%s); Serve's port 8443 is back as it was before this run; the release stays installed\n" "$problem" >&2
+    else
+      printf "ghost-wispr update: the read-only endpoint failed its check (%s); could not restore Serve's port 8443; the release stays installed\n" "$problem" >&2
+    fi
+    write_endpoint_record failed "$endpoint" "$commit" "$sessions" "$refused" || endpoint_record_failed
+    return 0
+  fi
+  write_endpoint_record live "$endpoint" "$commit" "$sessions" "$refused" || endpoint_record_failed
+  printf "ghost-wispr update: read-only endpoint %s is live: through Serve it answers commit %s, a session list of %s sessions, and the boundary's refusal of a write\n" \
+    "$endpoint" "$commit" "$sessions"
+}
+
+endpoint_record_failed() {
+  endpoint_failure=true
+  printf 'ghost-wispr update: could not write read-only-endpoint.json\n' >&2
 }
 
 print_installed_certificate() {
@@ -1109,6 +1353,7 @@ install_release() {
   systemctl --user restart ghost-wispr.service || rollback "the new release did not start"
   wait_for_commit "$release_commit" \
     || rollback "the new release did not answer /api/version with commit $release_commit and /api/status with a status it could read within 120 s"
+  publish_read_only install
   write_verified || fail "the new release runs, but $VERIFIED could not be written; the next run installs it again"
   durable_remove "$OLD_VERIFIED"
   printf 'ghost-wispr update: installed commit %s (invocation %s)\n' "$release_commit" "${INVOCATION_ID:-none}"
@@ -1146,9 +1391,10 @@ hold_if_bridge_rejects() {
     secrets_file='' secrets_failure='' certificate_staged='' certificate_version='' certificate_end=''
     activate_journald || fail "journald does not run its setting: $journald_problem"
     require_no_override
+    publish_read_only
     refresh_current
   fi
-  exit 0
+  end_run
 }
 
 nightly() {
@@ -1178,6 +1424,7 @@ nightly() {
     activate_journald || fail "journald does not run its setting: $journald_problem"
     # A refresh installs files and restarts the recorder too: the refusal holds for it (R7).
     require_no_override
+    publish_read_only
     refresh_current
     return 0
   fi
@@ -1208,13 +1455,17 @@ secrets_mode() {
 
 main() {
   case "$#:${1:-}" in
-    0:) nightly ;;
+    0:)
+      provisioning_update_window=$(capture_provisioning_window 2>/dev/null) || provisioning_update_window=''
+      nightly
+      ;;
     1:secrets) secrets_mode ;;
     *)
       printf 'usage: update.sh [secrets]\n' >&2
       exit 2
       ;;
   esac
+  if $endpoint_failure; then exit 10; fi
 }
 
 main "$@"

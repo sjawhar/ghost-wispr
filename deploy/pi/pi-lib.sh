@@ -420,6 +420,83 @@ serve_lines_from_status() {
   fi
 }
 
+# process_start_ticks PID identifies a live process by PID and the kernel's start time, not PID
+# alone: a PID can be reused after a killed provisioning run. Strip through the last ") " first,
+# as the command name in /proc/PID/stat can itself hold spaces and parentheses. Field 22 of stat is
+# field 20 after that command name. A zombie is not a live caller that can finish provisioning.
+process_start_ticks() {
+  local pl_stat pl_fields
+  [[ $1 =~ ^[1-9][0-9]*$ ]] || return 1
+  IFS= read -r pl_stat <"/proc/$1/stat" 2>/dev/null || return 1
+  read -ra pl_fields <<<"${pl_stat##*) }"
+  [[ ${pl_fields[0]:-} != Z && ${pl_fields[0]:-} != X && ${pl_fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "${pl_fields[19]}"
+}
+
+# device_tailnet_ipv4 STATUS prints one IPv4 address of the device itself, not of a peer. Serve's
+# read uses it with --resolve, so the certificate is checked for the device's name while the
+# connection goes through tailscaled, not through a loopback shortcut or a public DNS answer.
+device_tailnet_ipv4() {
+  jq -er '[.Self.TailscaleIPs[]? | strings
+    | select(test("^([0-9]{1,3}\\.){3}[0-9]{1,3}$"))
+    | select(split(".") | all(.[]; tonumber <= 255))][0] // empty' <<<"$1" 2>/dev/null
+}
+
+# serve_port_state JSON NAME LINE RECORDED reads only LINE's port of a raw ipn.ServeConfig. It prints
+# absent, release (exactly LINE), recorded (exactly RECORDED), or "other KIND", never a handler's
+# value. A release's own line counts even without a record, as provision.sh applies serve.conf too.
+# No unknown handler on another port stops this decision: the nightly update owns this port alone.
+# A Web entry of another name, Funnel, a foreground entry, or anything other than one HTTPS proxy
+# at / holds the port for somebody else. A malformed outer object or map is unreadable, not absent.
+serve_port_state() {
+  local pl_port=${3%% *} pl_target=${3#* } pl_recorded=''
+  if [[ ${4:-} == "$pl_port "* ]]; then pl_recorded=${4#* }; fi
+  jq -ers --arg name "$2" --arg port "$pl_port" --arg target "$pl_target" --arg recorded "$pl_recorded" '
+    def check(c): if c then . else error("unreadable ServeConfig") end;
+    check(length == 1) | .[0] | check(type == "object")
+    | check(all(.TCP, .Web, .AllowFunnel, .Foreground; . == null or type == "object"))
+    | (.TCP // {}) as $tcp | (.Web // {} | with_entries(select(.key | endswith(":" + $port)))) as $web
+    | if any((.AllowFunnel // {}) | keys[]; endswith(":" + $port)) then "other Funnel"
+      elif any((.Foreground // {})[]; (.TCP // {} | has($port))
+        or any((.Web // {}) | keys[]; endswith(":" + $port))) then "other foreground"
+      elif ($tcp | has($port) | not) and $web == {} then "absent"
+      elif ($tcp | has($port) | not) then "other Web"
+      elif $tcp[$port] != {HTTPS: true} then
+        if ($tcp[$port] | type) == "object" and ($tcp[$port] | has("TCPForward"))
+        then "other TCP-forward" else "other TCP" end
+      elif any($web | keys[]; . != ($name + ":" + $port)) then "other another-name"
+      elif ($web | length) != 1 then "other missing-handler"
+      else $web[$name + ":" + $port] as $entry
+        | if $entry == {Handlers: {"/": {Proxy: $target}}} then "release"
+          elif $recorded != "" and $entry == {Handlers: {"/": {Proxy: $recorded}}} then "recorded"
+          elif ($entry | type) != "object" then "other Web"
+          elif ($entry.Handlers | type) != "object" then "other Web"
+          elif ($entry.Handlers | length) != 1 then "other multiple-handlers"
+          elif ($entry.Handlers["/"] | type) != "object" then "other Web"
+          elif ($entry.Handlers["/"] | has("Text")) then "other text"
+          elif ($entry.Handlers["/"] | has("Path")) then "other files"
+          elif ($entry.Handlers["/"] | has("Redirect")) then "other redirect"
+          elif ($entry.Handlers["/"] | has("Proxy")) then "other proxy"
+          else "other Web" end
+      end' <<<"$1" 2>/dev/null
+}
+
+# serve_without_port JSON PORT prints the raw setting except PORT, with keys sorted and empty maps
+# removed. It interprets no handler on another port. Comparing this before and after the one-port
+# write catches a change outside the update's ownership, including one that the whole-Serve reader
+# cannot interpret. Services and foreground settings stay in the comparison, byte values included.
+serve_without_port() {
+  jq -ceSs --arg port "$2" '
+    if length != 1 or (.[0] | type) != "object" then error("unreadable ServeConfig") else .[0] end
+    | if all(.TCP, .Web, .AllowFunnel; . == null or type == "object") then .
+      else error("unreadable ServeConfig maps") end
+    | .TCP = ((.TCP // {}) | del(.[$port]))
+    | .Web = ((.Web // {}) | with_entries(select(.key | endswith(":" + $port) | not)))
+    | .AllowFunnel = ((.AllowFunnel // {}) | with_entries(select(.key | endswith(":" + $port) | not)))
+    | with_entries(select(if .key == "TCP" or .key == "Web" or .key == "AllowFunnel"
+        then .value != {} else true end))' <<<"$1" 2>/dev/null
+}
+
 # bootstrap_drift MANIFEST [DEPLOY_DIR [UNIT_DIR]] prints, one a line, each bootstrap file (the
 # launcher, ghost-wispr-update.service and ghost-wispr-update.timer, which only provision.sh
 # installs) whose installed copy is missing or is not the file that MANIFEST, a release's

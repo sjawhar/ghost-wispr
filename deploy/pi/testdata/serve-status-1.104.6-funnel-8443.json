@@ -1,0 +1,39 @@
+{
+  "TCP": {
+    "443": {
+      "HTTPS": true
+    },
+    "8443": {
+      "HTTPS": true
+    },
+    "10443": {
+      "HTTPS": true
+    }
+  },
+  "Web": {
+    "ghost-wispr.example-tailnet.ts.net:443": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:8080"
+        }
+      }
+    },
+    "ghost-wispr.example-tailnet.ts.net:8443": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:8090"
+        }
+      }
+    },
+    "ghost-wispr.example-tailnet.ts.net:10443": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:9100"
+        }
+      }
+    }
+  },
+  "AllowFunnel": {
+    "ghost-wispr.example-tailnet.ts.net:8443": true
+  }
+}

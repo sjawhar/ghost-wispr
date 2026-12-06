@@ -668,7 +668,25 @@ use_runtime_dir() {
 make_staging_dir() {
   staging_dir=$(mktemp -d -p "$runtime_dir" ghost-wispr-provision.XXXXXX)
   chmod 0700 "$staging_dir"
-  trap 'rm -rf -- "$staging_dir"' EXIT
+  provision_update_marker=''
+  trap 'if [[ -n $provision_update_marker ]]; then rm -f -- "$provision_update_marker"; fi; rm -rf -- "$staging_dir"' EXIT
+}
+
+# mark_provision_update opens the live start window around the synchronous update start only.
+# The private runtime file names this process, its kernel start time and this window's run ID.
+# A timer that finishes before the explicit start can use the window too. Neither invocation
+# consumes it. The marker is removed immediately when the synchronous start returns, even on
+# failure. A kill can leave the file, but a dead, zombie or reused PID cannot activate it, and no
+# manager environment or unit drop-in persists a switch that could turn off later nightly checks.
+mark_provision_update() {
+  local caller=$BASHPID ticks
+  ticks=$(process_start_ticks "$caller") || fail 'cannot read the provisioning process start time'
+  provision_update_marker="$runtime_dir/ghost-wispr-provision-update"
+  if ! { printf '%s %s %s\n' "$caller" "$ticks" "$RUN_ID" >"$staging_dir/provision-update" \
+    && chmod 0600 "$staging_dir/provision-update" \
+    && mv -f -- "$staging_dir/provision-update" "$provision_update_marker"; }; then
+    fail 'cannot mark the provisioning-only update start'
+  fi
 }
 
 # release_binary prints the path of the release's binary, ghost-wispr-linux-arm64 beside this
@@ -1007,6 +1025,7 @@ esac
 require_service_user
 # The run's id, which names its Serve unit and its directory under JOIN_DIR: two runs never share
 # one, as two runs in one second shared a name made of the time (Sol's review of #203, round 2).
+# shellcheck disable=SC2015 # Either failure deliberately ends the run.
 RUN_ID=$(cat /proc/sys/kernel/random/uuid) && [[ $RUN_ID =~ ^[0-9a-f-]{36}$ ]] \
   || fail "could not read a run id from /proc/sys/kernel/random/uuid: nothing was changed"
 readonly RUN_ID
@@ -1083,7 +1102,10 @@ systemctl --user enable --now ghost-wispr-update.timer
 # #208, round 2).
 printf 'ghost-wispr provision: starting the nightly update now (systemctl --user start ghost-wispr-update.service)\n'
 update_status=0
+mark_provision_update
 systemctl --user start ghost-wispr-update.service || update_status=$?
+rm -f -- "$provision_update_marker"
+provision_update_marker=''
 update_journal="sudo journalctl _SYSTEMD_USER_UNIT=ghost-wispr-update.service --since=@$update_started"
 ((update_status == 0)) \
   || fail "the nightly update failed (systemctl --user start ghost-wispr-update.service exited $update_status); read this run's lines with: $update_journal; fix the cause and run provision.sh again"

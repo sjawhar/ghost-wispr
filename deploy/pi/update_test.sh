@@ -8,6 +8,7 @@
 # answers pi-secrets from fixture files, recording how it was run. Each release is built here in the
 # layout of the plan's contract C2: the binary beside ghost-wispr-pi-deploy.tar.gz, whose
 # manifest.json names the SHA-256 of the binary and of every other file.
+# shellcheck disable=SC2015,SC2016 # Assertions use A && B || fail; single-quoted jq and remote-shell programs expand there.
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,13 +21,17 @@ readonly pi="$work_dir/pi"
 readonly opt="$pi/opt" units="$pi/units" root="$pi/root" state="$pi/state" device_key="$pi/key.pem"
 readonly releases="$work_dir/releases" bin="$work_dir/bin" timeout_bin="$work_dir/timeout-bin" fakes="$work_dir/fakes"
 
-# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), and those of GPT-6.1 Sol's
-# reviews of #212, durable-writes, power-cut and half-replaced-updater, each of which begin names.
+# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), those of GPT-6.1 Sol's
+# reviews of #212, durable-writes, power-cut and half-replaced-updater, and the rows of the read-only
+# endpoint's table "The update's states" (dispatch://INFRA-8157, plan.md v12), each of which begin
+# names.
 readonly case_names=(whole-set system-files-unchanged env-lines local-settings-untouched override-refused
   drop-in-refused rollback-whole-set journald-activation partial-install same-commit-different-set transition
   no-binary-yet prev-copy-by-rename busy-session busy-call busy-during-download held-link-versions bad-manifest
   secrets-only-change secrets-read-fails pi-secrets-hangs certificate release-and-certificate secrets-mode
-  drift launcher half-replaced-updater unit-limits durable-writes power-cut)
+  drift serve-first-install serve-current-publish serve-new-target serve-set-rollback serve-backend-down
+  serve-occupied serve-unreadable serve-read-fails serve-secrets-fail serve-hold serve-provisioning launcher half-replaced-updater
+  unit-limits durable-writes power-cut)
 current_case=setup
 ran_cases=' '
 
@@ -77,6 +82,30 @@ commit_d=$(printf 'd%.0s' {1..40})
 readonly commit_a commit_b commit_c commit_d wrong_commit
 readonly drive_id='0AAbCdEf_Gh-Ij'
 readonly template="$repo_root/deploy/pi/files/ghost-wispr.yaml"
+# The answers of tailscale 1.104.6, the office Pi's release, that the read-only endpoint's cases
+# read (INFRA-8157), in deploy/pi/testdata. Each is written by hand for now, in the shape that
+# tailscale v1.104.6 prints: ipn.ServeConfig (ipn/serve.go: TCP, a port to {HTTPS} or {TCPForward};
+# Web, "<name>:<port>" to {Handlers}; AllowFunnel) as `tailscale serve status --json` marshals it,
+# and ipnstate.Status (ipn/ipnstate/ipnstate.go: Self.DNSName with its final dot,
+# Self.TailscaleIPs) as `tailscale status --self --json` marshals it, both with json.MarshalIndent,
+# with the neutral tailnet's names. The rehearsal of the real tailscaled (deploy/pi/rehearse.sh)
+# captures the real answers with `sudo tailscale serve status --json` and `tailscale status --self
+# --json`, which replace each but the Funnel one: testcontrol grants no Funnel on 8443, so that one
+# stays written by hand.
+#   serve-status-1.104.6-self.json              the device's status: its name and its addresses
+#   serve-status-1.104.6-published.json         443, the release's 8443 line, and 10443
+#   serve-status-1.104.6-text-8443.json         a text on 8443 (serve --bg --https=8443 text:...)
+#   serve-status-1.104.6-tcp-forward-8443.json  a TCP forward on 8443 (serve --bg --tcp=8443 ...)
+#   serve-status-1.104.6-funnel-8443.json       Funnel on the release's 8443 line (written by hand)
+readonly self_fixture=$script_dir/testdata/serve-status-1.104.6-self.json
+readonly serve_fixtures=$script_dir/testdata/serve-status-1.104.6
+# The device's name and its Tailscale IPv4 address in self_fixture, the endpoint's URL, and the
+# release's line of the read-only endpoint in serve.conf, which the update publishes.
+tailnet_name=$(jq -r '.Self.DNSName | rtrimstr(".")' "$self_fixture")
+tailnet_ipv4=$(jq -r '[.Self.TailscaleIPs[] | select(test("^[0-9.]+$"))][0]' "$self_fixture")
+read_only_line=$(grep -E '^8443 ' "$repo_root/deploy/pi/files/serve.conf")
+readonly tailnet_name tailnet_ipv4 read_only_line
+readonly endpoint_url=https://$tailnet_name:8443 read_only_target=${read_only_line#8443 }
 
 # The deploy set (C2): the files update.sh installs, with the binary, and rolls back as one unit.
 readonly set_files=(ghost-wispr.yaml pi.env update.sh pi-lib.sh wait-for-network.sh wait-for-time-sync.sh
@@ -144,14 +173,37 @@ cat >"$bin/curl" <<'EOF'
 # each call takes all of its --max-time on the test's clock, as a call at its worst; each call to a
 # URL that the glob TEST_CURL_FAIL matches fails as curl does on a network fault (exit 6, the host
 # could not be resolved).
+#
+# The running image's read-only listener (INFRA-8157) answers at http://ADDRESS/, ADDRESS being
+# $TEST_STATE/read-only-addr or 127.0.0.1:8090, while the recorder's unit is active: /api/version
+# the image's commit, /api/sessions a list of two sessions, the update's write probe (PATCH
+# /api/sessions/ghost-wispr-update-write-probe, Content-Type: application/json, body {}) the
+# boundary's refusal (405, Allow: GET, HEAD, and the fixed body), any other request the refusal with
+# 404; each answer with the header X-Ghost-Wispr-Listener: read-only. $TEST_STATE/read-only-mode
+# changes it: mute (no listener), other-commit (another build's commit), no-header (no such header),
+# invalid (the probe gets an input-validation error, 400, with the header) or writable (a writable
+# process, as the main listener: no header, and the probe gets 404). A probe of another form is an
+# error. An https URL of port 8443 goes through the fake Tailscale Serve: it needs --resolve
+# NAME:8443:IP with an IP of $TEST_STATE/self.json's Self.TailscaleIPs (else exit 6, as a name that
+# does not resolve), its certificate verifies unless $TEST_STATE/serve-certificate-untrusted exists
+# (exit 60, as curl's check with the system's roots fails), and $TEST_STATE/serve.json's handler at
+# / of NAME:8443 proxies to the listener (no entry: exit 7; another target: 502). Each call's
+# arguments go to $TEST_STATE/curl-args.log, a line each.
 set -euo pipefail
 state=${TEST_STATE:?}
-output='' url='' max_time=''
+printf '%s\n' "$*" >>"$state/curl-args.log"
+output='' url='' max_time='' headers_file='' write_out='' resolve='' method=GET data='' request_headers=()
 while (($#)); do
   case $1 in
     --output | -o) output=$2; shift 2 ;;
     --max-time | -m) max_time=$2; shift 2 ;;
     --connect-timeout) shift 2 ;;
+    --dump-header | -D) headers_file=$2; shift 2 ;;
+    --write-out | -w) write_out=$2; shift 2 ;;
+    --resolve) resolve=$2; shift 2 ;;
+    --request | -X) method=$2; shift 2 ;;
+    --header | -H) request_headers+=("$2"); shift 2 ;;
+    --data) data=$2; shift 2 ;;
     --fail | --silent | --show-error | --location) shift ;;
     -*)
       if [[ ! $1 =~ ^-[fsSL]+$ ]]; then
@@ -216,6 +268,130 @@ version_answer() {
   [[ -n $commit ]] || exit 7
   printf '{"commit":"%s"}\n' "$commit"
 }
+
+# respond CODE BODY [HEADER...] gives one HTTP answer as curl gives it: the status line and the
+# HEADERs to --dump-header's file, BODY to --output's file (or the output), and CODE for --write-out
+# '%{http_code}'. It ends the call.
+respond() {
+  local code=$1 body=$2 reason header
+  shift 2
+  case $code in
+    200) reason=OK ;;
+    400) reason='Bad Request' ;;
+    404) reason='Not Found' ;;
+    405) reason='Method Not Allowed' ;;
+    *) reason='Bad Gateway' ;;
+  esac
+  if [[ -n $headers_file ]]; then
+    {
+      printf 'HTTP/1.1 %s %s\r\n' "$code" "$reason"
+      for header in 'Content-Type: application/json' "$@"; do
+        printf '%s\r\n' "$header"
+      done
+      printf '\r\n'
+    } >"$headers_file"
+  fi
+  if [[ -n $output ]]; then
+    printf '%s\n' "$body" >"$output"
+  else
+    printf '%s\n' "$body"
+  fi
+  case $write_out in
+    '') ;;
+    '%{http_code}') printf '%s' "$code" ;;
+    *)
+      printf 'fake curl: unexpected --write-out %s\n' "$write_out" >>"$state/errors"
+      exit 2
+      ;;
+  esac
+  exit 0
+}
+
+listener_address() {
+  cat -- "$state/read-only-addr" 2>/dev/null || echo 127.0.0.1:8090
+}
+
+# listener_answer PATH answers a request of PATH as the running image's read-only listener does.
+listener_answer() {
+  local mode commit marked=('X-Ghost-Wispr-Listener: read-only')
+  local refusal='{"error":"the read-only endpoint serves recording reads only"}'
+  mode=${2:-$(cat -- "$state/read-only-mode" 2>/dev/null || echo ok)}
+  if [[ ! -e $state/active || $mode == mute ]]; then
+    printf 'curl: (7) Failed to connect to %s: Connection refused\n' "$(listener_address)" >&2
+    exit 7
+  fi
+  commit=$(awk '/^# answers commit / { print $4; exit }' "$state/running-image" 2>/dev/null || true)
+  [[ -n $commit ]] || exit 7
+  if [[ $mode == other-commit ]]; then
+    commit=$(printf '9%.0s' {1..40})
+  fi
+  if [[ $mode == no-header || $mode == writable ]]; then
+    marked=()
+  fi
+  if [[ $method != GET ]]; then
+    if [[ "$method $1 $data ${request_headers[*]}" != 'PATCH /api/sessions/ghost-wispr-update-write-probe {} Content-Type: application/json' ]]; then
+      printf 'fake curl: a write that is not the update'\''s probe: %s %s, body %s, headers %s\n' "$method" "$1" "$data" "${request_headers[*]}" >>"$state/errors"
+      exit 2
+    fi
+    case $mode in
+      writable) respond 404 '{"error":"session not found"}' ;;
+      invalid) respond 400 '{"error":"invalid request body"}' "${marked[@]}" ;;
+    esac
+    respond 405 "$refusal" "${marked[@]}" 'Allow: GET, HEAD'
+  fi
+  case $1 in
+    /api/version) respond 200 "{\"commit\":\"$commit\"}" "${marked[@]}" ;;
+    /api/sessions)
+      if [[ $mode == bad-sessions ]]; then respond 200 '{"not":"an array"}' "${marked[@]}"; fi
+      respond 200 '[{"id":"20261206-090000","title":"dummy-session-title-canary"},{"id":"20261206-100000","title":"dummy-session-title-canary"}]' \
+        "${marked[@]}"
+      ;;
+  esac
+  respond 404 "$refusal" "${marked[@]}"
+}
+
+# serve_answer answers an https URL of port 8443 through the fake Tailscale Serve.
+serve_answer() {
+  local hostport host port path target
+  hostport=${url#https://}
+  hostport=${hostport%%/*}
+  host=${hostport%:*} port=${hostport##*:}
+  path=/${url#https://"$hostport"/}
+  if [[ $resolve != "$host:$port:"* ]] \
+    || ! jq -e --arg ip "${resolve##*:}" '.Self.TailscaleIPs | index($ip) != null' "$state/self.json" >/dev/null 2>&1; then
+    printf 'curl: (6) Could not resolve host: %s\n' "$host" >&2
+    exit 6
+  fi
+  if [[ -e $state/serve-certificate-untrusted ]]; then
+    printf 'curl: (60) SSL certificate problem: unable to get local issuer certificate\n' >&2
+    exit 60
+  fi
+  target=$(jq -r --arg hp "$hostport" --arg port "$port" \
+    'if .TCP[$port].HTTPS == true then (.Web[$hp].Handlers["/"].Proxy // "none") else "absent" end' \
+    "$state/serve.json" 2>/dev/null) || target=absent
+  case $target in
+    absent)
+      printf 'curl: (7) Failed to connect to %s port %s: Connection refused\n' "$host" "$port" >&2
+      exit 7
+      ;;
+    "http://$(listener_address)") listener_answer "$path" "$(cat -- "$state/serve-read-only-mode" 2>/dev/null || true)" ;;
+  esac
+  respond 502 'Bad Gateway'
+}
+
+case $url in
+  https://*:8443/*) serve_answer ;;
+  http://127.0.0.1:8080/*) ;;
+  http://127.0.0.1:*/*)
+    hostport=${url#http://}
+    hostport=${hostport%%/*}
+    if [[ $hostport != "$(listener_address)" ]]; then
+      printf 'curl: (7) Failed to connect to %s: Connection refused\n' "$hostport" >&2
+      exit 7
+    fi
+    listener_answer "/${url#http://"$hostport"/}"
+    ;;
+esac
 
 case $url in
   */releases/latest) cat -- "${TEST_RELEASES:?}/${TEST_RELEASE:?}/release.json" ;;
@@ -535,7 +711,15 @@ cat >"$bin/tailscale" <<'EOF'
 # The fake tailscale: `status --self --json`, which any user may run, answers $TEST_STATE/self.json,
 # the device's own status, or fails with exit $TEST_STATE/self-exit. `serve status --json`, through
 # sudo (C3), answers $TEST_STATE/serve.json, or fails with exit $TEST_STATE/serve-exit, or hangs
-# while $TEST_STATE/serve-hang exists.
+# while $TEST_STATE/serve-hang exists. Through sudo too, it changes $TEST_STATE/serve.json as
+# tailscale 1.104.6's CLI changes Serve (cmd/tailscale/cli/serve_v2.go, ipn/serve.go): `serve --bg
+# --https=PORT TARGET` sets the handler at / of NAME:PORT, NAME being self.json's DNSName, to a
+# proxy to TARGET and TCP's PORT to HTTPS, and refuses a PORT that forwards TCP; `serve
+# --https=PORT off` removes every handler of NAME:PORT, with TCP's PORT and NAME:PORT's Funnel, and
+# refuses when there is none. After a write, the jq filter in $TEST_STATE/serve-after-write, once,
+# changes Serve too, as another client's change between two reads. Each write prints a canary on
+# its output and its error output, as tailscale prints its "Available within your tailnet" lines,
+# or a login URL on a node logged out.
 set -euo pipefail
 state=${TEST_STATE:?}
 if [[ $* == 'status --self --json' ]]; then
@@ -549,6 +733,33 @@ fi
 if [[ ${TEST_VIA_SUDO:-} != 1 ]]; then
   printf 'tailscale ran without sudo: tailscale %s\n' "$*" >>"$state/errors"
   exit 1
+fi
+if [[ $* =~ ^serve\ (--bg\ --https=([0-9]+)\ (http://[^ ]+)|--https=([0-9]+)\ off)$ ]]; then
+  name=$(jq -r '.Self.DNSName | rtrimstr(".")' "$state/self.json")
+  if [[ -n ${BASH_REMATCH[2]} ]]; then
+    filter='if (.TCP[$port].TCPForward // "") != "" then error("cannot serve web; already serving TCP") else . end
+      | .TCP[$port] = {HTTPS: true} | .Web[$hp].Handlers["/"] = {Proxy: $target}'
+    port=${BASH_REMATCH[2]} target=${BASH_REMATCH[3]}
+  else
+    filter='if ((.Web // {})[$hp].Handlers // {}) == {} then error("handler does not exist") else . end
+      | del(.Web[$hp]) | del(.TCP[$port]) | del(.AllowFunnel[$hp])
+      | with_entries(select(.value != {}))'
+    port=${BASH_REMATCH[4]} target=''
+  fi
+  printf 'Available within your tailnet: dummy-tailscale-output-canary\n'
+  printf 'To authenticate, visit: https://login.tailscale.com/a/dummy-tailscale-login-canary\n' >&2
+  if ! jq --arg hp "$name:$port" --arg port "$port" --arg target "$target" "$filter" "$state/serve.json" >"$state/serve.json.new" 2>/dev/null; then
+    /bin/rm -f -- "$state/serve.json.new"
+    printf 'error: the change is refused\n' >&2
+    exit 1
+  fi
+  /bin/mv -f -- "$state/serve.json.new" "$state/serve.json"
+  if [[ -f $state/serve-after-write ]]; then
+    jq "$(<"$state/serve-after-write")" "$state/serve.json" >"$state/serve.json.new"
+    /bin/mv -f -- "$state/serve.json.new" "$state/serve.json"
+    /bin/rm -f -- "$state/serve-after-write"
+  fi
+  exit 0
 fi
 if [[ $* != 'serve status --json' ]]; then
   printf 'fake tailscale: unexpected tailscale %s\n' "$*" >>"$state/errors"
@@ -1064,13 +1275,16 @@ record_verified() {
 }
 
 # new_pi makes an empty fake Pi: the recorder's unit active and idle, the device key, the credential
-# file and the installed certificate, Serve as the repository's serve.conf sets it, a user manager
-# that sets no override, the fake pi-secrets answering the secret values of the default .env, a
-# machine id, and a fake journald (PID 100) that has logged no usage line.
+# file and the installed certificate, Serve as the repository's serve.conf sets it (both lines, as
+# provision.sh applies them), the device's own status with its name and Tailscale addresses
+# (self_fixture), a user manager that sets no override, the fake pi-secrets answering the secret
+# values of the default .env, a machine id, and a fake journald (PID 100) that has logged no usage
+# line.
 new_pi() {
   stop_busy_binary
   rm -rf -- "${pi:?}"
   mkdir -p -- "$opt" "$units" "$root/etc/udev/rules.d" "$root/etc/systemd/logind.conf.d" "$state" "$pi/proc/4242"
+  mkdir -m 0700 -- "$state/runtime"
   printf '31e1ef849026403294ddccad747a7e62\n' >"$root/etc/machine-id"
   ln -s -- "$state/running-image" "$pi/proc/4242/exe"
   printf 'DEVICE KEY\n' >"$device_key"
@@ -1079,10 +1293,10 @@ new_pi() {
   mark_recorder_started
   printf 'IDLE\n' >"$state/status"
   touch -- "$state/active" "$state/systemctl.log" "$state/sudo.log" "$state/sleep.log" "$state/curl.log" \
-    "$state/timeout.log" "$state/pi-secrets.log" "$state/start-pi-secrets.log" "$state/journal.log" \
-    "$state/clock-synchronized" "$state/status-reads.log"
+    "$state/curl-args.log" "$state/timeout.log" "$state/pi-secrets.log" "$state/start-pi-secrets.log" \
+    "$state/journal.log" "$state/clock-synchronized" "$state/status-reads.log"
   serve_json_for "$repo_root/deploy/pi/files/serve.conf" >"$state/serve.json"
-  printf '{"Self":{"DNSName":"ghost-wispr.example-tailnet.ts.net."}}\n' >"$state/self.json"
+  cp -- "$self_fixture" "$state/self.json"
   printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 >"$state/secrets"
   echo 1000 >"$state/clock"
 }
@@ -1254,12 +1468,18 @@ snapshot() {
   )
 }
 
-# expect_unchanged WHAT BEFORE: the fake Pi's files are as snapshot printed them in BEFORE.
+# expect_unchanged WHAT BEFORE [published]: the fake Pi's files are as snapshot printed them in
+# BEFORE. On paths that publish the endpoint before a refresh, only the two endpoint records may
+# change. The serve-* cases below check their complete contents and durable writes separately.
 expect_unchanged() {
-  local now
+  local now before=$2
   now=$(snapshot)
-  [[ $now == "$2" ]] || fail "$1 changed the Pi's files:
-$(diff <(printf '%s\n' "$2") <(printf '%s\n' "$now") || true)"
+  if [[ ${3:-} == published ]]; then
+    now=$(grep -Ev ' opt/(read-only-endpoint.json|serve-read-only.line)$' <<<"$now")
+    before=$(grep -Ev ' opt/(read-only-endpoint.json|serve-read-only.line)$' <<<"$before")
+  fi
+  [[ $now == "$before" ]] || fail "$1 changed the Pi's files:
+$(diff <(printf '%s\n' "$before") <(printf '%s\n' "$now") || true)"
 }
 
 # run_update [ARGUMENT] runs the fake Pi's installed update.sh (or $updater), as the launcher does,
@@ -1275,7 +1495,7 @@ run_update() {
     TEST_STATE="$state" TEST_RELEASES="$releases" TEST_RELEASE="${release:-none}" TEST_FAKES="$fakes" \
     TEST_PI_SECRETS="$fakes/pi-secrets" TEST_BUSY_PID="$work_dir/busy.pid" \
     TEST_SLOW="${slow:-}" TEST_RESTART_SECONDS="${restart_seconds:-0}" \
-    INVOCATION_ID=test-invocation-7 \
+    INVOCATION_ID="${invocation_id:-test-invocation-7}" XDG_RUNTIME_DIR="$state/runtime" \
     GHOST_WISPR_DEPLOY_DIR="$opt" GHOST_WISPR_UNIT_DIR="$units" GHOST_WISPR_SYSTEM_ROOT="$root" \
     GHOST_WISPR_PROC_DIR="$pi/proc" GHOST_WISPR_IDENTITY_KEY="$device_key" \
     GHOST_WISPR_RELEASE_API=https://test.invalid/releases/latest \
@@ -1371,6 +1591,7 @@ begin whole-set
 if ! sourced=$(
   exec 2>&1
   DEPLOY_DIR=/opt/example
+  # shellcheck disable=SC2034 # The test deliberately makes a caller's variable readonly before sourcing the library.
   readonly DEPLOY_DIR
   fail() { printf "the caller's fail\n"; }
   before=$(readonly -p)
@@ -1626,6 +1847,7 @@ while read -r max_time url; do
   case $url in
     */api/status) kind=status bound=10 ;;
     */api/version) kind=version bound=10 ;;
+    */api/sessions | */api/sessions/ghost-wispr-update-write-probe) kind=read-only bound=10 ;;
     */releases/latest) kind=release bound=30 ;;
     */ghost-wispr-pi-deploy.tar.gz) kind=tarball bound=60 ;;
     */ghost-wispr-pi-deploy.tar.gz.sha256) kind=tarball-checksum bound=30 ;;
@@ -2331,7 +2553,7 @@ before=$(snapshot)
 release=b run_update
 expect_run 'same-commit-different-set control' 0 "ghost-wispr update: already current at commit $commit_b"
 expect_no_output 'same-commit-different-set control' 'ghost-wispr update: installed'
-expect_unchanged 'same-commit-different-set control' "$before"
+expect_unchanged 'same-commit-different-set control' "$before" published
 [[ $(restarts) == 0 ]] || fail 'same-commit-different-set control: restarted a current recorder'
 
 begin transition
@@ -2610,7 +2832,7 @@ link_versions='[1]' pack_release linked
 before=$(snapshot)
 release=linked run_update
 expect_run held-link-versions 0 'ghost-wispr update: held: the bridge accepts link versions [2], this release [1]'
-expect_unchanged held-link-versions "$before"
+expect_unchanged held-link-versions "$before" published
 [[ $(restarts) == 0 ]] || fail 'held-link-versions: restarted the recorder'
 # Controls: a release that shares a version, one whose manifest has no link_versions, a status with
 # no call, and a call with no link versions yet each hold nothing.
@@ -2782,7 +3004,7 @@ for hook in status status.after-secrets; do
   before=$(snapshot)
   release=b run_update
   expect_run "secrets-only-change, busy ($hook)" 0 'ghost-wispr update: active session; leaving the current release in place'
-  expect_unchanged "secrets-only-change, busy ($hook)" "$before"
+  expect_unchanged "secrets-only-change, busy ($hook)" "$before" published
   [[ $(restarts) == 0 ]] || fail "secrets-only-change, busy ($hook): restarted the recorder"
 done
 # A session or a call that starts during the swap of the new .env and certificate, after the read
@@ -2864,7 +3086,7 @@ printf '%s\n' IDLE SESSION >"$state/status"
 before=$(snapshot)
 release=b run_update
 expect_run "$what, busy" 0 'ghost-wispr update: active session; leaving the current release in place'
-expect_unchanged "$what, busy" "$before"
+expect_unchanged "$what, busy" "$before" published
 [[ $(restarts) == 0 ]] || fail "$what, busy: restarted the recorder"
 # The certificate too; when the recorder does not answer after that restart, the certificate, its
 # version file and .env go back from their .prev copies and the run fails.
@@ -2942,7 +3164,7 @@ echo fail >"$state/pi-secrets-mode"
 before=$(snapshot)
 release=b run_update
 expect_run 'secrets-read-fails, current' 10
-expect_unchanged 'secrets-read-fails, current' "$before"
+expect_unchanged 'secrets-read-fails, current' "$before" published
 [[ $(restarts) == 0 ]] || fail 'secrets-read-fails, current: restarted the recorder'
 # A failed key read still lets the certificate step run (R10): a certificate it staged installs,
 # with the release or alone, while .env keeps its secret lines and the run still fails.
@@ -2974,7 +3196,7 @@ echo hang >"$state/pi-secrets-mode"
 before=$(snapshot)
 release=b run_update
 expect_run pi-secrets-hangs 10
-expect_unchanged pi-secrets-hangs "$before"
+expect_unchanged pi-secrets-hangs "$before" published
 [[ $(restarts) == 0 ]] || fail 'pi-secrets-hangs: restarted the recorder'
 elapsed=$(($(<"$state/clock") - 1000))
 ((elapsed >= 60 && elapsed <= 65)) || fail "pi-secrets-hangs: the run took $elapsed s of the test's clock, want 60 to 65"
@@ -3282,9 +3504,9 @@ expect_unchanged 'secrets-mode, a read failure' "$before"
 [[ ! -s $state/systemctl.log ]] || fail "secrets-mode, a read failure: called systemctl: $(<"$state/systemctl.log")"
 
 begin drift
-# drift (D4): the bootstrap files and Serve are provision.sh's alone. Each run compares them with the
-# release and says which differ, so a person sees that the Pi needs the release's provision.sh; it
-# never changes them, and a difference changes no exit code.
+# drift (D4): each run still compares the whole Serve and the bootstrap files with the release.
+# provision.sh applies the whole file. The update publishes only 8443, and leaves other differences
+# for a person to apply with provision.sh. Reporting a difference itself changes no exit code.
 mapfile -t serve_lines < <(grep -Ev '^[[:space:]]*(#|$)' "$repo_root/deploy/pi/files/serve.conf" | LC_ALL=C sort)
 printf -v want_serve '%s; ' "${serve_lines[@]}"
 want_serve=${want_serve%; }
@@ -3293,7 +3515,7 @@ install_set b
 release=b run_update
 expect_run 'drift (none)' 0 "ghost-wispr update: already current at commit $commit_b"
 expect_no_output 'drift (none)' 'differs from the release'
-expect_no_output 'drift (none)' 'Serve'
+expect_no_output 'drift (none)' 'Serve:'
 for file in "${bootstrap_files[@]}"; do
   new_pi
   install_set b
@@ -3322,15 +3544,15 @@ expect_run 'drift (after an install)' 0 "ghost-wispr update: installed commit $c
 # an HTTPS port, each a line of its own (R16): files at /, files on another port too, a proxy at
 # another path too, and a proxy at / that forwards peer capabilities. Breaks they catch: a Serve
 # reader that reads the proxy at / alone, so a port or a path someone served by hand matches.
-# Serve is never changed: no sudo tailscale call but the read.
-[[ ${#serve_lines[@]} == 1 && ${serve_lines[0]} == '443 '* ]] \
-  || fail "drift: the Serve cases below want serve.conf to name port 443 alone, not ${serve_lines[*]}"
+# The release has both the original API and the read-only endpoint.
+[[ ${#serve_lines[@]} == 2 && ${serve_lines[0]} == '443 '* && ${serve_lines[1]} == '8443 '* ]] \
+  || fail "drift: the Serve cases want serve.conf to name 443 and 8443, not ${serve_lines[*]}"
 good_serve_json=$(serve_json_for "$repo_root/deploy/pi/files/serve.conf")
 # serve_with FILTER prints the repository's Serve with the jq FILTER applied; $host is the node.
 serve_with() {
   jq -c --arg host ghost-wispr.example-tailnet.ts.net "$1" <<<"$good_serve_json"
 }
-printf '443 http://127.0.0.1:9999\n' >"$work_dir/other-serve.conf"
+printf '443 http://127.0.0.1:9999\n%s\n' "$read_only_line" >"$work_dir/other-serve.conf"
 # serve_drift WHAT SERVE HAVE [NAME]: with SERVE as the Serve status, and NAME (the fake Pi's own
 # name by default) as the device's tailnet name, the run prints Serve's drift line, HAVE as its have:
 # each handler's port, path and kind, with no value, which the journal never holds (GPT-6.1 Sol's
@@ -3340,30 +3562,34 @@ serve_drift() {
   install_set b
   printf '%s\n' "$2" >"$state/serve.json"
   if [[ -n ${4:-} ]]; then
-    printf '{"Self":{"DNSName":"%s."}}\n' "$4" >"$state/self.json"
+    jq --arg name "$4." '.Self.DNSName = $name' "$self_fixture" >"$state/self.json"
   fi
   release=b run_update
   expect_run "drift (Serve $1)" 0 \
     "ghost-wispr update: Serve differs from the release: want $want_serve, have $3; read the whole setting with: sudo tailscale serve status"
-  [[ $(grep -c tailscale "$state/sudo.log") == 1 ]] && grep -Fqx 'timeout=10s tailscale serve status --json' "$state/sudo.log" \
-    || fail "drift (Serve $1): ran tailscale other than to read Serve under its 10 s bound: $(<"$state/sudo.log")"
+  if grep ' tailscale ' "$state/sudo.log" \
+    | grep -vFx 'timeout=10s tailscale serve status --json' \
+    | grep -vFx "timeout=30s tailscale serve --bg --https=8443 $read_only_target" | grep -q .; then
+    fail "drift (Serve $1): changed Serve other than its 8443 line: $(<"$state/sudo.log")"
+  fi
   grep -Fqx 'kill-after=none 10s tailscale status --self --json' "$state/timeout.log" \
     || fail "drift (Serve $1): did not read the device's name with tailscale status --self --json under its 10 s bound: $(<"$state/timeout.log")"
 }
 readonly proxy_at_root='443 "/" proxy'
-serve_drift 'with another target' "$(serve_json_for "$work_dir/other-serve.conf")" "$proxy_at_root"
+readonly read_only_proxy='8443 "/" proxy'
+serve_drift 'with another target' "$(serve_json_for "$work_dir/other-serve.conf")" "$proxy_at_root; $read_only_proxy"
 ! grep -q 9999 <<<"$out" || fail "drift (Serve with another target): the line names the Pi's proxy target: $out"
 serve_drift 'serving nothing' '{}' none
-serve_drift 'with files at /' "$(serve_with '.Web[$host + ":443"].Handlers["/"] = {Path: "/var/www"}')" '443 "/" path'
-serve_drift 'with files on 8443 too' \
-  "$(serve_with '.TCP["8443"] = {HTTPS: true} | .Web[$host + ":8443"] = {Handlers: {"/": {Path: "/srv/www"}}}')" \
-  "$proxy_at_root; 8443 \"/\" path"
+serve_drift 'with files at /' "$(serve_with '.Web[$host + ":443"].Handlers["/"] = {Path: "/var/www"}')" "443 \"/\" path; $read_only_proxy"
+serve_drift 'with files on 9443 too' \
+  "$(serve_with '.TCP["9443"] = {HTTPS: true} | .Web[$host + ":9443"] = {Handlers: {"/": {Path: "/srv/www"}}}')" \
+  "$proxy_at_root; $read_only_proxy; 9443 \"/\" path"
 serve_drift 'with a proxy at another path too' \
   "$(serve_with '.Web[$host + ":443"].Handlers["/admin"] = {Proxy: "http://127.0.0.1:9000"}')" \
-  "$proxy_at_root; 443 \"/admin\" proxy"
+  "$proxy_at_root; 443 \"/admin\" proxy; $read_only_proxy"
 serve_drift 'whose proxy forwards peer capabilities' \
   "$(serve_with '.Web[$host + ":443"].Handlers["/"].AcceptAppCaps = ["example.com/cap/admin"]')" \
-  "$proxy_at_root accept-app-caps"
+  "$proxy_at_root accept-app-caps; $read_only_proxy"
 # Handlers that hold text someone set, each with a canary: a Text body, a redirect and a proxy
 # target. The line names their ports, paths and kinds, and holds none of the three. The control:
 # the Serve status the run reads holds them. Break it catches: a drift line that prints Serve's
@@ -3371,9 +3597,9 @@ serve_drift 'whose proxy forwards peer capabilities' \
 # shellcheck disable=SC2016 # $host is jq's variable.
 text_serve=$(serve_with '.Web[$host + ":443"].Handlers["/"] = {Proxy: "http://127.0.0.1:9/dummy-serve-proxy-canary"}
   | .Web[$host + ":443"].Handlers["/note"] = {Text: "dummy-serve-text-canary"}
-  | .TCP["8443"] = {HTTPS: true} | .Web[$host + ":8443"] = {Handlers: {"/": {Redirect: "https://example.test/dummy-serve-redirect-canary"}}}')
+  | .TCP["9443"] = {HTTPS: true} | .Web[$host + ":9443"] = {Handlers: {"/": {Redirect: "https://example.test/dummy-serve-redirect-canary"}}}')
 [[ $(grep -o 'dummy-serve-[a-z]*-canary' <<<"$text_serve" | grep -c .) == 3 ]] || fail "control: the Serve status holds no three canaries: $text_serve"
-serve_drift 'whose handlers hold text' "$text_serve" "$proxy_at_root; 443 \"/note\" text; 8443 \"/\" redirect"
+serve_drift 'whose handlers hold text' "$text_serve" "$proxy_at_root; 443 \"/note\" text; $read_only_proxy; 9443 \"/\" redirect"
 ! grep -q 'dummy-serve-[a-z]*-canary' <<<"$out" || fail "drift (Serve whose handlers hold text): the run printed what a handler holds: $out"
 # A device renamed after its Serve was set: tailscaled keeps the Web entry of the name it had before,
 # beside the entry of its name now (deploy/pi/testdata/serve-status-after-rename.json, the office
@@ -3381,11 +3607,15 @@ serve_drift 'whose handlers hold text' "$text_serve" "$proxy_at_root; 443 \"/not
 # other name. The control: on a device that still has the old name, the line names the new one.
 # Break it catches: a reader that drops the host of a Web entry, so the old name's entry reads as a
 # second line of this device's port, or as nothing.
-renamed_serve=$(jq -c . "$repo_root/deploy/pi/testdata/serve-status-after-rename.json")
-serve_drift 'after a rename' "$renamed_serve" "$proxy_at_root; $proxy_at_root on ghost-wispr-1.example-tailnet.ts.net"
+renamed_serve=$(jq -c --arg host "$tailnet_name" --arg target "$read_only_target" \
+  '.TCP["8443"] = {HTTPS: true} | .Web[$host + ":8443"] = {Handlers: {"/": {Proxy: $target}}}' \
+  "$repo_root/deploy/pi/testdata/serve-status-after-rename.json")
+serve_drift 'after a rename' "$renamed_serve" "$proxy_at_root; $proxy_at_root on ghost-wispr-1.example-tailnet.ts.net; $read_only_proxy"
+renamed_serve=$(jq -c --arg old ghost-wispr-1.example-tailnet.ts.net --arg host "$tailnet_name" \
+  '.Web[$old + ":8443"] = .Web[$host + ":8443"] | del(.Web[$host + ":8443"])' <<<"$renamed_serve")
 serve_drift 'after a rename, read on the old name' "$renamed_serve" \
-  "$proxy_at_root; $proxy_at_root on ghost-wispr.example-tailnet.ts.net" ghost-wispr-1.example-tailnet.ts.net
-# A release whose serve.conf has two lines matches a Serve of both, and differs from a Serve of one.
+  "$proxy_at_root; $proxy_at_root on ghost-wispr.example-tailnet.ts.net; $read_only_proxy" ghost-wispr-1.example-tailnet.ts.net
+# Another release adds a third line: all three match, and a missing third line is still drift.
 make_release two-ports "$commit_b"
 printf '9443 http://127.0.0.1:9081\n' >>"$releases/two-ports/ghost-wispr-pi-deploy/serve.conf"
 pack_release two-ports
@@ -3394,14 +3624,14 @@ install_set two-ports
 serve_json_for "$releases/two-ports/ghost-wispr-pi-deploy/serve.conf" >"$state/serve.json"
 release=two-ports run_update
 expect_run 'drift (two Serve lines)' 0 "ghost-wispr update: already current at commit $commit_b"
-expect_no_output 'drift (two Serve lines)' 'Serve'
+expect_no_output 'drift (three Serve lines)' 'Serve differs'
 new_pi
 install_set two-ports
 release=two-ports run_update
 mapfile -t two_lines < <(grep -Ev '^[[:space:]]*(#|$)' "$releases/two-ports/ghost-wispr-pi-deploy/serve.conf" | LC_ALL=C sort)
 printf -v want_two '%s; ' "${two_lines[@]}"
 expect_run 'drift (one of two Serve lines)' 0 \
-  "ghost-wispr update: Serve differs from the release: want ${want_two%; }, have $proxy_at_root; read the whole setting with: sudo tailscale serve status"
+  "ghost-wispr update: Serve differs from the release: want ${want_two%; }, have $proxy_at_root; $read_only_proxy; read the whole setting with: sudo tailscale serve status"
 # A Serve status it cannot read (tailscale fails, answers what is not one ServeConfig, or hangs past
 # its 10 s bound) is UNKNOWN, never a match. So is a Serve of a shape the reader does not know: a
 # handler that is no object, one of two kinds, a Web entry on a port that serves no HTTPS, an HTTPS
@@ -3409,7 +3639,7 @@ expect_run 'drift (one of two Serve lines)' 0 \
 # a reader that skips a handler it cannot read, so a Serve with one more port matches; one that
 # reads the Web handlers alone, so a port forwarded, or opened to the internet, matches.
 serve_unknown() {
-  expect_run "drift (Serve $1)" 0
+  expect_run "drift (Serve $1)" "${2:-10}"
   expect_line_like "drift (Serve $1)" 'ghost-wispr update: Serve: UNKNOWN \(.+\)'
   expect_no_output "drift (Serve $1)" 'Serve differs'
 }
@@ -3420,22 +3650,24 @@ release=b run_update
 serve_unknown 'failing'
 unknown_answers=('not json' '[]')
 for filter in \
-  '.TCP["8443"] = {HTTPS: true} | .Web[$host + ":8443"] = {Handlers: {"/": "http://127.0.0.1:8081"}}' \
+  '.TCP["9443"] = {HTTPS: true} | .Web[$host + ":9443"] = {Handlers: {"/": "http://127.0.0.1:8081"}}' \
   '.Web[$host + ":443"].Handlers["/"].Path = "/srv/www"' \
   'del(.TCP)' \
-  '.TCP["8443"] = {HTTPS: true}' \
+  '.TCP["9443"] = {HTTPS: true}' \
   '.TCP["2222"] = {TCPForward: "127.0.0.1:22"}' \
   '.AllowFunnel = {($host + ":443"): true}' \
   '.Foreground = {"session-1": .}' \
   '.Services = {"svc:ghost-wispr": {Tun: true}}'; do
   unknown_answers+=("$(serve_with "$filter")")
 done
-for answer in "${unknown_answers[@]}"; do
+for ((i = 0; i < ${#unknown_answers[@]}; i++)); do
+  answer=${unknown_answers[i]} expected=0
+  if [[ $i == 0 || $i == 1 || $i == 4 || $i == 8 ]]; then expected=10; fi
   new_pi
   install_set b
   printf '%s\n' "$answer" >"$state/serve.json"
   release=b run_update
-  serve_unknown "answering $answer"
+  serve_unknown "answering $answer" "$expected"
 done
 # The device's own name, which tells its Web entries from another name's, cannot be read: tailscale
 # fails, or answers no DNSName. That is UNKNOWN too, never a match nor a drift of every entry. Break
@@ -3457,7 +3689,697 @@ install_set b
 touch -- "$state/serve-hang"
 release=b run_update
 serve_unknown 'hanging'
-(($(<"$state/clock") - 1000 == 10)) || fail "drift (Serve hanging): the Serve read took $(($(<"$state/clock") - 1000)) s of the test's clock, want its 10 s bound"
+(($(<"$state/clock") - 1000 == 20)) || fail "drift (Serve hanging): the two Serve reads took $(($(<"$state/clock") - 1000)) s of the test's clock, want two 10 s bounds"
+
+# ---------------------------------------------------------------------------------------------------
+# The read-only endpoint (INFRA-8157). serve.conf's 8443 line is the recorder's read-only listener.
+# The nightly update publishes that line in Tailscale Serve itself, on every run that ends with a
+# verified set, once the listener answered the release's commit with its header and the boundary's
+# refusal of the update's write probe. Then it reads the endpoint through Serve, with the device's
+# own name and curl's check of the certificate by the system's roots, records what it read in
+# read-only-endpoint.json (which GET /api/status serves), and restores the 8443 entry it changed
+# when that read fails. It never overwrites another handler on 8443 and never changes Serve outside
+# 8443. Each case below is rows of the table "The update's states" of the plan (plan.md v12 of
+# dispatch://INFRA-8157). Each checks the record, port 8443 after the run, that Serve outside 8443
+# is as it was, and that nothing ran provision.sh; each case whose read through Serve runs checks
+# that read's arguments.
+
+# serve_8443 FILE prints the parts of port 8443 of the Serve status in FILE, keys sorted: its TCP
+# port, the Web entries of any name on 8443, and Funnel's entries on 8443. serve_outside_8443 FILE
+# prints the rest, each map left empty dropped. They are this test's own readings, not pi-lib.sh's.
+serve_8443() {
+  jq -cS '{TCP: ((.TCP // {}) | with_entries(select(.key == "8443"))),
+    Web: ((.Web // {}) | with_entries(select(.key | endswith(":8443")))),
+    AllowFunnel: ((.AllowFunnel // {}) | with_entries(select(.key | endswith(":8443"))))}' "$1"
+}
+serve_outside_8443() {
+  jq -cS '.TCP = ((.TCP // {}) | del(.["8443"]))
+    | .Web = ((.Web // {}) | with_entries(select(.key | endswith(":8443") | not)))
+    | .AllowFunnel = ((.AllowFunnel // {}) | with_entries(select(.key | endswith(":8443") | not)))
+    | with_entries(select(.value != {}))' "$1"
+}
+absent_8443=$(jq -cn '{AllowFunnel: {}, TCP: {}, Web: {}}')
+release_8443=$(jq -cSn --arg hp "$tailnet_name:8443" --arg target "$read_only_target" \
+  '{AllowFunnel: {}, TCP: {"8443": {HTTPS: true}}, Web: {($hp): {Handlers: {"/": {Proxy: $target}}}}}')
+# The line of an earlier release's read-only listener, at another target, which an earlier run of
+# the update published and recorded.
+readonly old_target=http://127.0.0.1:8091
+readonly old_line="8443 $old_target"
+old_8443=$(jq -cS --arg target "$old_target" '.Web[].Handlers["/"].Proxy = $target' <<<"$release_8443")
+readonly absent_8443 release_8443 old_8443
+# The jq filters of the fixtures that the cases use: no 8443, and 8443 at the old target ($host is
+# the device's name).
+# shellcheck disable=SC2016 # $host is jq's variable.
+readonly no_8443='del(.TCP["8443"]) | del(.Web[$host + ":8443"])'
+# shellcheck disable=SC2016 # $host is jq's variable.
+readonly at_old_target='.Web[$host + ":8443"].Handlers["/"].Proxy = "http://127.0.0.1:8091"'
+
+# serve_fixture NAME [FILTER] prints the Serve fixture serve-status-1.104.6-NAME.json with the jq
+# FILTER applied; $host is the device's name.
+serve_fixture() {
+  jq --arg host "$tailnet_name" "${2:-.}" "$serve_fixtures-$1.json"
+}
+
+# serve_pi NAME SERVE [OWNED]: a fake Pi that runs release NAME's verified set, whose Serve is SERVE
+# (a `tailscale serve status --json` answer), and whose ownership record of the 8443 entry,
+# serve-read-only.line, holds OWNED when it is given.
+serve_pi() {
+  new_pi
+  install_set "$1"
+  printf '%s\n' "$2" >"$state/serve.json"
+  if [[ -n ${3:-} ]]; then
+    printf '%s\n' "$3" >"$opt/serve-read-only.line"
+    chmod 0644 "$opt/serve-read-only.line"
+  fi
+}
+
+# plant_record writes the record of an earlier run, which a case that must leave it compares.
+plant_record() {
+  jq -n --arg endpoint "$endpoint_url" --arg release "$commit_a" '{endpoint: $endpoint, release: $release,
+    commit: $release, checked_at: "2026-12-05T04:00:00Z", state: "live", sessions_counted: 3, write_refused: true}' \
+    >"$opt/read-only-endpoint.json"
+  chmod 0644 "$opt/read-only-endpoint.json"
+}
+
+# serve_run runs run_update with $release, after it saves Serve, the record and the ownership record
+# as they are ($work_dir/serve.before, $work_dir/read-only-endpoint.json.before and
+# $work_dir/serve-read-only.line.before), and empties the logs that a case reads of this run alone.
+serve_run() {
+  local file
+  cp -- "$state/serve.json" "$work_dir/serve.before"
+  for file in read-only-endpoint.json serve-read-only.line; do
+    rm -f -- "$work_dir/$file.before"
+    if [[ -e $opt/$file ]]; then
+      cp -p -- "$opt/$file" "$work_dir/$file.before"
+    fi
+  done
+  : >"$state/curl-args.log"
+  : >"$state/sudo.log"
+  : >"$state/systemctl.log"
+  run_update
+}
+
+# expect_serve WHAT WANT: port 8443 of Serve is WANT (serve_8443's form) after the run, and Serve
+# outside 8443 is as it was before it ($work_dir/serve.before).
+expect_serve() {
+  local have
+  have=$(serve_8443 "$state/serve.json")
+  [[ $have == "$2" ]] || fail "$1: Serve's port 8443 is $have, want $2"
+  [[ $(serve_outside_8443 "$state/serve.json") == "$(serve_outside_8443 "$work_dir/serve.before")" ]] \
+    || fail "$1: the run changed Serve outside port 8443: it was $(serve_outside_8443 "$work_dir/serve.before"), it is $(serve_outside_8443 "$state/serve.json")"
+}
+
+# expect_serve_unchanged WHAT: Serve is byte for byte as it was before the run.
+expect_serve_unchanged() {
+  cmp -s -- "$work_dir/serve.before" "$state/serve.json" \
+    || fail "$1: the run changed Serve: it was $(<"$work_dir/serve.before"), it is $(<"$state/serve.json")"
+}
+
+# expect_serve_writes WHAT CALL...: the run's tailscale calls through sudo, but its reads of Serve
+# under their 10 s bound, are CALLs, in order, each under its 30 s bound.
+expect_serve_writes() {
+  local what=$1 have want=''
+  shift
+  if (($#)); then
+    want=$(printf 'timeout=30s tailscale %s\n' "$@")
+  fi
+  have=$(grep ' tailscale ' "$state/sudo.log" | grep -vFx 'timeout=10s tailscale serve status --json' || true)
+  [[ $have == "$want" ]] || fail "$what: the run's tailscale calls through sudo, but its reads of Serve, are [$have], want [$want]"
+}
+
+# expect_no_serve_read WHAT: the run read nothing through Serve.
+expect_no_serve_read() {
+  if grep -qF "$endpoint_url/" "$state/curl-args.log"; then
+    fail "$1: read the endpoint through Serve: $(<"$state/curl-args.log")"
+  fi
+}
+
+# expect_serve_reads WHAT: the run read the endpoint through Serve as a pod reads it: /api/version,
+# /api/sessions and the write probe, each at https://NAME:8443/ with --resolve NAME:8443:IPV4, the
+# device's own name and Tailscale address, and with curl's check of the certificate by the system's
+# roots: no -k, --insecure, --cacert, --capath, --pinnedpubkey or --proxy-insecure. Break it
+# catches: a read of the backend alone, or one through Serve that skips the certificate check.
+expect_serve_reads() {
+  local line path
+  for path in /api/version /api/sessions /api/sessions/ghost-wispr-update-write-probe; do
+    grep -Eq -- " $endpoint_url$path( |\$)" "$state/curl-args.log" \
+      || fail "$1: did not read $endpoint_url$path through Serve: $(<"$state/curl-args.log")"
+  done
+  while IFS= read -r line; do
+    [[ $line == *"$endpoint_url/"* ]] || continue
+    [[ " $line " == *" --resolve $tailnet_name:8443:$tailnet_ipv4 "* ]] \
+      || fail "$1: read through Serve without --resolve $tailnet_name:8443:$tailnet_ipv4: $line"
+    if [[ " $line " =~ \ (-[A-Za-z]*k|--insecure|--cacert|--capath|--pinnedpubkey|--proxy-insecure)[\ =] ]]; then
+      fail "$1: read through Serve without the system's check of the certificate: $line"
+    fi
+  done <"$state/curl-args.log"
+}
+
+# expect_record WHAT STATE RELEASE COMMIT SESSIONS REFUSED [ENDPOINT]: read-only-endpoint.json, mode
+# 0644, is the record of a publish step that ended in STATE: exactly its seven keys, ENDPOINT (JSON,
+# the endpoint's URL by default), RELEASE, COMMIT (a commit, or null), checked_at a UTC RFC 3339
+# time, STATE, SESSIONS (a number, or null) and REFUSED (true, false or null). It holds no
+# recording text and no handler's value: none of the fakes' canaries.
+expect_record() {
+  local file=$opt/read-only-endpoint.json commit=null
+  [[ -f $file ]] || fail "$1: wrote no $file"
+  [[ $(stat -c %a -- "$file") == 644 ]] || fail "$1: $file is mode $(stat -c %a -- "$file"), want 644"
+  if [[ $4 != null ]]; then
+    commit="\"$4\""
+  fi
+  jq -e --argjson endpoint "${7:-\"$endpoint_url\"}" --arg state "$2" --arg release "$3" --argjson commit "$commit" \
+    --argjson sessions "$5" --argjson refused "$6" '
+    keys == ["checked_at", "commit", "endpoint", "release", "sessions_counted", "state", "write_refused"]
+    and .endpoint == $endpoint and .release == $release and .commit == $commit and .state == $state
+    and .sessions_counted == $sessions and .write_refused == $refused
+    and (.checked_at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))' \
+    "$file" >/dev/null \
+    || fail "$1: $file is $(<"$file"), want state $2, release $3, commit $4, sessions_counted $5, write_refused $6, endpoint ${7:-$endpoint_url}"
+  if grep -q 'dummy-' "$file"; then
+    fail "$1: $file holds what the session list or a handler holds: $(<"$file")"
+  fi
+  "$script_dir/testdata/durable-writes" "$state/fs.log" "$opt" >/dev/null \
+    || fail "$1: the endpoint record was not written by durable_rename"
+  grep -Eq "^mv .* $file\$" "$state/fs.log" || fail "$1: no durable rename installed the endpoint record"
+}
+
+# expect_record_unchanged WHAT: the record is as it was before the run, or still absent.
+expect_record_unchanged() {
+  if [[ -e $work_dir/read-only-endpoint.json.before ]]; then
+    cmp -s -- "$work_dir/read-only-endpoint.json.before" "$opt/read-only-endpoint.json" \
+      || fail "$1: the run changed the record: $(cat -- "$opt/read-only-endpoint.json" 2>/dev/null || echo removed)"
+  elif [[ -e $opt/read-only-endpoint.json ]]; then
+    fail "$1: the run wrote a record: $(<"$opt/read-only-endpoint.json")"
+  fi
+}
+
+# expect_owned WHAT LINE: the ownership record of the 8443 entry, serve-read-only.line, mode 0644,
+# holds LINE; with LINE unchanged, it is as it was before the run, or still absent.
+expect_owned() {
+  local file=$opt/serve-read-only.line
+  if [[ $2 == unchanged ]]; then
+    if [[ -e $work_dir/serve-read-only.line.before ]]; then
+      cmp -s -- "$work_dir/serve-read-only.line.before" "$file" \
+        || fail "$1: the run changed serve-read-only.line: $(cat -- "$file" 2>/dev/null || echo removed)"
+    elif [[ -e $file ]]; then
+      fail "$1: the run wrote serve-read-only.line: $(<"$file")"
+    fi
+    return 0
+  fi
+  [[ -f $file && $(<"$file") == "$2" && $(stat -c %a -- "$file") == 644 ]] \
+    || fail "$1: serve-read-only.line is [$(cat -- "$file" 2>/dev/null || echo missing)], mode $(stat -c %a -- "$file" 2>/dev/null || echo none); want [$2], mode 644"
+}
+
+# expect_served_quietly WHAT: no call of the run ran provision.sh, a unit of its, or the Serve reset
+# its apply makes; and the run printed nothing that a tailscale write prints (a login URL, on a node
+# logged out), nothing of the session list, and no handler's value: none of the fakes' canaries.
+expect_served_quietly() {
+  if grep -Eq 'provision|systemd-run|serve reset' "$state/sudo.log" "$state/systemctl.log" "$state/timeout.log"; then
+    fail "$1: ran provision.sh or its Serve apply: $(cat -- "$state/sudo.log" "$state/systemctl.log")"
+  fi
+  expect_no_output "$1" 'dummy-'
+}
+
+# expect_recording_on WHAT [RESTARTS]: the run restarted the recorder RESTARTS times (none by
+# default), and the recorder runs.
+expect_recording_on() {
+  [[ $(restarts) == "${2:-0}" ]] || fail "$1: restarted the recorder $(restarts) times, want ${2:-0}: $(<"$state/systemctl.log")"
+  [[ -e $state/active ]] || fail "$1: the recorder does not run"
+}
+
+# The lines of a run whose read through Serve passed (live), and of each other end of the step.
+live_line() {
+  printf "ghost-wispr update: read-only endpoint %s is live: through Serve it answers commit %s, a session list of 2 sessions, and the boundary's refusal of a write" \
+    "$endpoint_url" "$1"
+}
+readonly published_line="ghost-wispr update: published $read_only_line in Serve, the read-only endpoint"
+readonly backend_down_like="ghost-wispr update: the release's read-only listener at $read_only_target did not answer within 60 s: .+; Serve is left as it is"
+readonly occupied_like="ghost-wispr update: Serve's port 8443 holds another handler \\(.+\\), so the read-only endpoint is not published and Serve is left as it is; read the whole setting with: sudo tailscale serve status"
+readonly unreadable_like='ghost-wispr update: Serve: UNKNOWN for the read-only endpoint \(.+\); Serve is left as it is'
+readonly failed_like="ghost-wispr update: the read-only endpoint failed its check \\(.+\\); Serve's port 8443 is back as it was before this run; the release stays installed"
+
+begin serve-first-install
+# serve-first-install (rows 1-2): the Pi runs the updater of main at 27395c24
+# (testdata/update-27395c24), which never writes Serve, and that updater installs this branch's set:
+# 8443 stays absent and no record is written. The next run of the timer is this branch's update.sh,
+# on the already-current path, and it publishes the 8443 line, reads it through Serve and records the
+# endpoint live. No person runs provision.sh. Break it catches: a publish step on the install path
+# alone, which the release installed by the old updater never reaches.
+readonly first_pair=$script_dir/testdata/update-27395c24
+# The fixture is main's update.sh and pi-lib.sh at 27395c24, byte for byte (git show
+# 27395c24:deploy/pi/update.sh), the pair the office Pi runs when this branch's release comes.
+[[ $(sha "$first_pair/update.sh") == d68bec0f57a36dda9c25269a8323e6a3198e093ba93121755471c3f8fb18d9b3 \
+  && $(sha "$first_pair/pi-lib.sh") == 39e3a6753a3093cb40b157b63c10448669c302a2c132249c00be3add2e68edbe ]] \
+  || fail "$first_pair is not main's update.sh and pi-lib.sh at 27395c24"
+make_release first "$commit_a"
+for file in update.sh pi-lib.sh; do
+  { cat -- "$first_pair/$file" && printf '# release first\n'; } >"$releases/first/ghost-wispr-pi-deploy/$file"
+done
+pack_release first
+make_release b "$commit_b" && pack_release b
+serve_pi first "$(serve_fixture published "$no_8443")"
+release=b serve_run
+what='serve-first-install, the old updater installs the release (row 1)'
+expect_run "$what" 0 "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)"
+expect_set_of "$what" b
+expect_verified "$what" b
+expect_serve "$what" "$absent_8443"
+expect_serve_writes "$what"
+expect_record_unchanged "$what"
+expect_owned "$what" unchanged
+expect_served_quietly "$what"
+release=b serve_run
+what='serve-first-install, the next run (row 2)'
+expect_run "$what" 0 "ghost-wispr update: already current at commit $commit_b" "$published_line" "$(live_line "$commit_b")"
+expect_serve "$what" "$release_8443"
+expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target"
+expect_serve_reads "$what"
+expect_record "$what" live "$commit_b" "$commit_b" 2 true
+expect_owned "$what" "$read_only_line"
+expect_recording_on "$what"
+expect_served_quietly "$what"
+
+begin serve-current-publish
+# serve-current-publish (rows 3-4): the release's line is on 8443 already, with the ownership record
+# (row 3) or without it, as provision.sh leaves it (row 4): no Serve write, the read through Serve,
+# the record live, and the ownership record written when it was missing. Break it catches: a write
+# on each run, or a run that takes the release's line for another handler's when no record names it.
+make_release b "$commit_b" && pack_release b
+for row in 3 4; do
+  owned='' what="serve-current-publish, the release's line with no ownership record (row 4)"
+  if [[ $row == 3 ]]; then
+    owned=$read_only_line what="serve-current-publish, the release's line and its ownership record (row 3)"
+  fi
+  serve_pi b "$(serve_fixture published)" "$owned"
+  release=b serve_run
+  expect_run "$what" 0 "ghost-wispr update: already current at commit $commit_b" "$(live_line "$commit_b")"
+  expect_no_output "$what" 'published'
+  expect_serve_unchanged "$what"
+  expect_serve "$what" "$release_8443"
+  expect_serve_writes "$what"
+  expect_serve_reads "$what"
+  expect_record "$what" live "$commit_b" "$commit_b" 2 true
+  expect_owned "$what" "$read_only_line"
+  expect_recording_on "$what"
+  expect_served_quietly "$what"
+done
+
+begin serve-new-target
+# serve-new-target (row 5): 8443 holds the line an earlier run published, at the target of an
+# earlier release, and the new release starts: its line goes in place of the old one, and the
+# ownership record names it. Break it catches: an update that takes its own earlier line for
+# another handler's, so a moved listener is never published again.
+make_release a "$commit_a" && pack_release a
+make_release b "$commit_b" && pack_release b
+serve_pi a "$(serve_fixture published "$at_old_target")" "$old_line"
+plant_record
+release=b serve_run
+what='serve-new-target (row 5)'
+expect_run "$what" 0 "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)" \
+  "ghost-wispr update: published $read_only_line in Serve, the read-only endpoint, in place of $old_line, which an earlier run published" \
+  "$(live_line "$commit_b")"
+expect_set_of "$what" b
+expect_verified "$what" b
+expect_serve "$what" "$release_8443"
+expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target"
+expect_serve_reads "$what"
+expect_record "$what" live "$commit_b" "$commit_b" 2 true
+expect_owned "$what" "$read_only_line"
+expect_recording_on "$what" 1
+expect_served_quietly "$what"
+
+begin serve-set-rollback
+# serve-set-rollback (rows 6-7): a release whose recorder does not start, or whose read-only
+# listener does not answer as this release's (no answer, another build's commit, no read-only
+# header, an input-validation error or a writable process's answer to the write probe), is a failed
+# installation: the previous set goes back before Serve is touched, and Serve, the ownership record
+# and the record stay as they were. Break it catches: a backend check that takes any answer of the
+# port, so a writable process on 8090 is published.
+make_release a "$commit_a" && pack_release a
+make_release broken "$commit_c"
+fake_binary "$wrong_commit" broken >"$releases/broken/ghost-wispr-linux-arm64"
+pack_release broken
+make_release b "$commit_b" && pack_release b
+serve_pi a "$(serve_fixture published "$at_old_target")" "$old_line"
+plant_record
+save_installed "$work_dir/before-a"
+release=broken serve_run
+what='serve-set-rollback, the new release does not start (row 6)'
+expect_run "$what" 10
+expect_line_like "$what" 'ghost-wispr update: the new release did not answer /api/version .*; restored the previous release'
+expect_installed_is "$what" "$work_dir/before-a"
+expect_serve_unchanged "$what"
+expect_serve_writes "$what"
+expect_no_serve_read "$what"
+expect_record_unchanged "$what"
+expect_owned "$what" unchanged
+expect_served_quietly "$what"
+for mode in mute other-commit no-header invalid writable; do
+  what="serve-set-rollback, the new release's read-only listener answers as $mode (row 7)"
+  serve_pi a "$(serve_fixture published "$no_8443")"
+  plant_record
+  save_installed "$work_dir/before-a"
+  printf '%s\n' "$mode" >"$state/read-only-mode"
+  release=b serve_run
+  expect_run "$what" 10
+  expect_line_like "$what" "ghost-wispr update: the new release's read-only listener at $read_only_target did not answer within 60 s: .+; restored the previous release"
+  expect_installed_is "$what" "$work_dir/before-a"
+  (($(<"$state/clock") - 1000 >= 60)) || fail "$what: the backend check gave up after $(($(<"$state/clock") - 1000)) s of the test's clock, want 60"
+  expect_serve_unchanged "$what"
+  expect_serve_writes "$what"
+  expect_no_serve_read "$what"
+  expect_record_unchanged "$what"
+  expect_owned "$what" unchanged
+  expect_served_quietly "$what"
+done
+
+begin serve-backend-down
+# serve-backend-down (row 8): on the already-current path, the same listeners: no Serve write, the
+# record backend-down with no read through Serve, so write_refused is never true, and the run exits
+# 10 after everything else. A writable process on 8090 is never published.
+make_release b "$commit_b" && pack_release b
+for mode in mute other-commit no-header invalid writable; do
+  what="serve-backend-down, the read-only listener answers as $mode (row 8)"
+  serve_pi b "$(serve_fixture published "$no_8443")"
+  printf '%s\n' "$mode" >"$state/read-only-mode"
+  release=b serve_run
+  expect_run "$what" 10 "ghost-wispr update: already current at commit $commit_b"
+  expect_line_like "$what" "$backend_down_like"
+  expect_serve_unchanged "$what"
+  expect_serve_writes "$what"
+  expect_no_serve_read "$what"
+  expect_record "$what" backend-down "$commit_b" null null null
+  expect_owned "$what" unchanged
+  expect_recording_on "$what"
+  expect_served_quietly "$what"
+done
+
+begin serve-occupied
+# serve-occupied (rows 9, 15 and 18): another handler holds 8443: a text, a proxy to another target
+# (with no ownership record, or one that names a third line), a TCP forward, Funnel on the release's
+# own line, or an entry of another name. The update leaves Serve byte for byte as it was, names the
+# port and the handler's kind and never its value, records occupied and exits 10 after everything
+# else; the release still installs, and a renewed certificate and changed secret lines still go in.
+# Break it catches: an update that overwrites a handler someone set, or reads the release's line
+# beside Funnel or another name's entry as its own.
+make_release a "$commit_a" && pack_release a
+make_release b "$commit_b" && pack_release b
+# shellcheck disable=SC2016 # $host is jq's variable.
+occupied_serves=("$(serve_fixture text-8443)" "$(serve_fixture published "$at_old_target")"
+  "$(serve_fixture published "$at_old_target")" "$(serve_fixture tcp-forward-8443)" "$(serve_fixture funnel-8443)"
+  "$(serve_fixture published '.Web["ghost-wispr-1.example-tailnet.ts.net:8443"] = .Web[$host + ":8443"]')")
+occupied_owned=('' '' '8443 http://127.0.0.1:8092' '' '' '')
+occupied_names=(text 'another target' 'another target, another line recorded' 'a TCP forward' Funnel
+  'an entry of another name')
+for ((i = 0; i < ${#occupied_serves[@]}; i++)); do
+  for path in current install; do
+    what="serve-occupied, ${occupied_names[i]}, $path (row 9)"
+    if [[ $path == current ]]; then
+      serve_pi b "${occupied_serves[i]}" "${occupied_owned[i]}"
+    else
+      serve_pi a "${occupied_serves[i]}" "${occupied_owned[i]}"
+    fi
+    release=b serve_run
+    expect_run "$what" 10
+    expect_line_like "$what" "$occupied_like"
+    expect_set_of "$what" b
+    expect_verified "$what" b
+    expect_serve_unchanged "$what"
+    expect_serve_writes "$what"
+    expect_no_serve_read "$what"
+    expect_record "$what" occupied "$commit_b" null null null
+    expect_owned "$what" unchanged
+    expect_served_quietly "$what"
+    ! grep -Eq '8091|8092|5432|canary' <<<"$out" || fail "$what: the run printed the value of a handler: $out"
+  done
+done
+# A renewed certificate (row 15) and changed secret lines (row 18) still install, and the recorder
+# restarts on them, while 8443 stays occupied.
+what='serve-occupied, a renewed certificate staged (row 15)'
+serve_pi b "$(serve_fixture text-8443)"
+printf 'NEW CERTIFICATE\n' >"$state/certificate"
+release=b serve_run
+expect_run "$what" 10 'ghost-wispr update: installed certificate version 2, not after 2027-11-26T00:00:00Z'
+expect_line_like "$what" "$occupied_like"
+[[ $(<"$opt/device.crt") == 'NEW CERTIFICATE' ]] || fail "$what: did not install the renewed certificate"
+expect_serve_unchanged "$what"
+expect_serve_writes "$what"
+expect_record "$what" occupied "$commit_b" null null null
+expect_recording_on "$what" 1
+expect_served_quietly "$what"
+what='serve-occupied, the secret lines changed (row 18)'
+serve_pi b "$(serve_fixture text-8443)"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+release=b serve_run
+expect_run "$what" 10 'ghost-wispr update: installed secrets'
+expect_line_like "$what" "$occupied_like"
+expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+expect_serve_unchanged "$what"
+expect_serve_writes "$what"
+expect_record "$what" occupied "$commit_b" null null null
+expect_recording_on "$what" 1
+expect_served_quietly "$what"
+
+begin serve-unreadable
+# serve-unreadable (row 10): Serve's status cannot be read (tailscale fails, or answers what is not
+# one ServeConfig), or the device's own status cannot (tailscale fails, or names no name or no
+# Tailscale IPv4 address): no change, the record serve-unreadable, with no endpoint when the name is
+# unknown, and exit 10. Break it catches: a Serve it cannot read taken as 8443 absent, and written.
+make_release b "$commit_b" && pack_release b
+for unreadable in serve-exit 'not json' '[]' self-exit 'no IPv4' 'no name'; do
+  what="serve-unreadable, $unreadable (row 10)"
+  serve_pi b "$(serve_fixture published "$no_8443")"
+  endpoint=''
+  case $unreadable in
+    serve-exit | self-exit) echo 1 >"$state/$unreadable" ;;
+    'no IPv4') jq '.Self.TailscaleIPs = ["fd7a:115c:a1e0::1"]' "$self_fixture" >"$state/self.json" ;;
+    'no name')
+      jq '.Self.DNSName = ""' "$self_fixture" >"$state/self.json"
+      endpoint=null
+      ;;
+    *) printf '%s\n' "$unreadable" >"$state/serve.json" ;;
+  esac
+  if [[ $unreadable == self-exit ]]; then
+    endpoint=null
+  fi
+  release=b serve_run
+  expect_run "$what" 10 "ghost-wispr update: already current at commit $commit_b"
+  expect_line_like "$what" "$unreadable_like"
+  expect_serve_unchanged "$what"
+  expect_serve_writes "$what"
+  expect_no_serve_read "$what"
+  expect_record "$what" serve-unreadable "$commit_b" null null null ${endpoint:+"$endpoint"}
+  expect_owned "$what" unchanged
+  expect_served_quietly "$what"
+done
+
+begin serve-read-fails
+# serve-read-fails (rows 11-13): the update added or changed 8443, and then the read through Serve
+# fails (curl's check of the certificate by the system's roots fails), or Serve's second reading
+# shows a change outside 8443: the update puts 8443 back as it was (off when it was absent, the
+# earlier line when it held that), records failed, keeps the verified release, and the recorder
+# runs on, not restarted for it. Break it catches: a read that skips the certificate check, so a
+# Serve that a pod cannot reach counts as live; an entry left behind that no read proved.
+make_release a "$commit_a" && pack_release a
+make_release b "$commit_b" && pack_release b
+what='serve-read-fails, the certificate does not verify (row 11)'
+serve_pi b "$(serve_fixture published "$no_8443")"
+touch -- "$state/serve-certificate-untrusted"
+release=b serve_run
+expect_run "$what" 10 "ghost-wispr update: already current at commit $commit_b" "$published_line"
+expect_line_like "$what" "$failed_like"
+expect_serve "$what" "$absent_8443"
+expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target" 'serve --https=8443 off'
+expect_serve_reads "$what"
+expect_record "$what" failed "$commit_b" null null null
+expect_owned "$what" unchanged
+expect_recording_on "$what"
+expect_served_quietly "$what"
+# A responding endpoint still fails when its session list is not an array, or the write answers
+# anything but the boundary refusal. Keep what each read proved, not just a success-shaped record.
+for mode in bad-sessions invalid; do
+  what="serve-read-fails, the read through Serve answers as $mode (row 11)"
+  serve_pi b "$(serve_fixture published "$no_8443")"
+  printf '%s\n' "$mode" >"$state/serve-read-only-mode"
+  release=b serve_run
+  expect_run "$what" 10
+  expect_line_like "$what" "$failed_like"
+  expect_serve "$what" "$absent_8443"
+  expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target" 'serve --https=8443 off'
+  expect_serve_reads "$what"
+  if [[ $mode == bad-sessions ]]; then
+    expect_record "$what" failed "$commit_b" "$commit_b" null true
+  else
+    expect_record "$what" failed "$commit_b" "$commit_b" 2 false
+  fi
+  expect_owned "$what" unchanged
+  expect_recording_on "$what"
+  expect_served_quietly "$what"
+done
+# Removing a port must not erase unknown fields from the comparison, even null and empty values.
+# Otherwise an outside change that neither reader interprets could disappear from both readings.
+[[ $(lib serve_without_port '{"Future":null}' 8443) != "$(lib serve_without_port '{"Future":{}}' 8443)" ]] \
+  || fail 'serve-read-fails: the outside-port comparison erased an unknown field change'
+what='serve-read-fails, the new release installs and its read fails (row 12)'
+serve_pi a "$(serve_fixture published "$at_old_target")" "$old_line"
+touch -- "$state/serve-certificate-untrusted"
+release=b serve_run
+expect_run "$what" 10 "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)"
+expect_line_like "$what" "$failed_like"
+expect_set_of "$what" b
+expect_verified "$what" b
+expect_serve "$what" "$old_8443"
+expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target" "serve --bg --https=8443 $old_target"
+expect_serve_reads "$what"
+expect_record "$what" failed "$commit_b" null null null
+expect_owned "$what" unchanged
+# The one restart is the install's own.
+expect_recording_on "$what" 1
+expect_served_quietly "$what"
+what='serve-read-fails, Serve changed outside 8443 between the readings (row 13)'
+serve_pi b "$(serve_fixture published "$no_8443")"
+changed_10443=".Web[\"$tailnet_name:10443\"].Handlers[\"/\"].Proxy = \"http://127.0.0.1:9200\""
+printf '%s\n' "$changed_10443" >"$state/serve-after-write"
+release=b serve_run
+# What another client changed outside 8443 stays: the update changed nothing there itself.
+jq "$changed_10443" "$work_dir/serve.before" >"$work_dir/serve.changed"
+mv -f -- "$work_dir/serve.changed" "$work_dir/serve.before"
+expect_run "$what" 10 "ghost-wispr update: already current at commit $commit_b" "$published_line"
+expect_line_like "$what" "$failed_like"
+expect_serve "$what" "$absent_8443"
+expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target" 'serve --https=8443 off'
+expect_no_serve_read "$what"
+expect_record "$what" failed "$commit_b" null null null
+expect_owned "$what" unchanged
+expect_recording_on "$what"
+expect_served_quietly "$what"
+
+begin serve-secrets-fail
+# serve-secrets-fail (row 14): pi-secrets fails: the endpoint is still published and read live, and
+# the run exits 10 for the secrets after it. Break it catches: a publish step after the refresh,
+# which a secrets failure stops.
+make_release b "$commit_b" && pack_release b
+what='serve-secrets-fail (row 14)'
+serve_pi b "$(serve_fixture published "$no_8443")"
+echo fail >"$state/pi-secrets-mode"
+release=b serve_run
+expect_run "$what" 10 "$published_line" "$(live_line "$commit_b")"
+expect_line_like "$what" 'ghost-wispr update: pi-secrets failed with exit 1; .env keeps its secret lines'
+expect_serve "$what" "$release_8443"
+expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target"
+expect_serve_reads "$what"
+expect_record "$what" live "$commit_b" "$commit_b" 2 true
+expect_owned "$what" "$read_only_line"
+expect_served_quietly "$what"
+
+begin serve-hold
+# serve-hold (rows 16-17): a release the call bridge rejects is held, and the release the Pi runs,
+# the one deploy.verified names, is published as on the already-current path: live (row 16), or,
+# when the read through Serve fails, 8443 back off, the record failed and exit 10, where a hold
+# alone exits 0 (row 17). Break it catches: a hold that ends the run before the publish step.
+make_release a "$commit_a" && pack_release a
+make_release linked "$commit_c"
+link_versions='[1]' pack_release linked
+for row in 16 17; do
+  untrusted='' what='serve-hold, the read passes (row 16)'
+  if [[ $row == 17 ]]; then
+    untrusted=1 what='serve-hold, the read through Serve fails (row 17)'
+  fi
+  serve_pi a "$(serve_fixture published "$no_8443")"
+  printf '%s\n' '{"paused":false,"capture_state":"capturing","active_session_id":"","call":{"state":"none","link_versions":[2]}}' >"$state/status"
+  if [[ -n $untrusted ]]; then
+    touch -- "$state/serve-certificate-untrusted"
+  fi
+  release=linked serve_run
+  expect_line "$what" 'ghost-wispr update: held: the bridge accepts link versions [2], this release [1]'
+  expect_line "$what" "$published_line"
+  expect_no_output "$what" 'installed commit'
+  expect_set_of "$what" a
+  expect_serve_reads "$what"
+  if [[ -n $untrusted ]]; then
+    expect_run "$what" 10
+    expect_line_like "$what" "$failed_like"
+    expect_serve "$what" "$absent_8443"
+    expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target" 'serve --https=8443 off'
+    expect_record "$what" failed "$commit_a" null null null
+    expect_owned "$what" unchanged
+  else
+    expect_run "$what" 0 "$(live_line "$commit_a")"
+    expect_serve "$what" "$release_8443"
+    expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target"
+    expect_record "$what" live "$commit_a" "$commit_a" 2 true
+    expect_owned "$what" "$read_only_line"
+  fi
+  expect_recording_on "$what"
+  expect_served_quietly "$what"
+done
+
+begin serve-provisioning
+# A private runtime marker is a live start window, not a persistent switch in the user manager.
+# Only a live provisioning PID with the same start time grants it. A timer can finish before the
+# explicit start without consuming the window. Once it closes, even its still-live caller cannot
+# suppress a later timer. Secrets failures still fail, and the record never claims an endpoint read.
+make_release b "$commit_b" && pack_release b
+for condition in unjoined occupied secrets-fail; do
+  what="serve-provisioning, $condition"
+  serve_pi b "$(serve_fixture text-8443)"
+  printf '%s %s test-window\n' "$$" "$(lib process_start_ticks "$$")" >"$state/runtime/ghost-wispr-provision-update"
+  chmod 0600 "$state/runtime/ghost-wispr-provision-update"
+  expected=0 endpoint=''
+  case $condition in
+    unjoined) echo 1 >"$state/self-exit"; endpoint=null ;;
+    secrets-fail) echo fail >"$state/pi-secrets-mode"; expected=10 ;;
+  esac
+  invocation_id=test-provisioning-invocation release=b serve_run
+  expect_run "$what" "$expected" \
+    'ghost-wispr update: left the read-only endpoint Serve step to the live provisioning run; no endpoint read through Serve ran'
+  expect_serve_unchanged "$what"
+  expect_serve_writes "$what"
+  expect_no_serve_read "$what"
+  expect_record "$what" provisioning "$commit_b" null null null ${endpoint:+"$endpoint"}
+  expect_owned "$what" unchanged
+  expect_recording_on "$what"
+  expect_served_quietly "$what"
+  # Deterministically finish a timer before the explicit start. Both must retain the mode.
+  rm -f -- "$state/self-exit" "$state/pi-secrets-mode"
+  invocation_id=test-explicit-invocation release=b serve_run
+  expect_run "$what, explicit start after a completed timer" 0
+  expect_serve_unchanged "$what, explicit start"
+  expect_serve_writes "$what, explicit start"
+  expect_no_serve_read "$what, explicit start"
+  expect_record "$what, explicit start" provisioning "$commit_b" null null null
+  read -r caller ticks window <"$state/runtime/ghost-wispr-provision-update"
+  [[ $caller == "$$" && $window == test-window ]] || fail "$what: the mode consumed or changed the start window"
+  rm -f -- "$state/runtime/ghost-wispr-provision-update"
+  release=b serve_run
+  expect_run "$what, a later timer" 10
+  expect_line_like "$what, a later timer" "$occupied_like"
+  expect_record "$what, a later timer" occupied "$commit_b" null null null
+done
+for stale in killed reused-pid; do
+  what="serve-provisioning, a $stale marker does not suppress the next timer"
+  serve_pi b "$(serve_fixture published "$no_8443")"
+  if [[ $stale == killed ]]; then
+    /bin/sleep 600 &
+    caller=$!
+    ticks=$(lib process_start_ticks "$caller")
+    printf '%s %s test-window\n' "$caller" "$ticks" >"$state/runtime/ghost-wispr-provision-update"
+    kill "$caller"
+    wait "$caller" 2>/dev/null || true
+  else
+    printf '%s %s test-window\n' "$$" "$(($(lib process_start_ticks "$$") + 1))" >"$state/runtime/ghost-wispr-provision-update"
+  fi
+  chmod 0600 "$state/runtime/ghost-wispr-provision-update"
+  release=b serve_run
+  expect_run "$what" 0 "$(live_line "$commit_b")"
+  expect_serve "$what" "$release_8443"
+  expect_serve_reads "$what"
+  expect_record "$what" live "$commit_b" "$commit_b" 2 true
+  expect_owned "$what" "$read_only_line"
+  expect_recording_on "$what"
+  expect_served_quietly "$what"
+done
 
 # ---------------------------------------------------------------------------------------------------
 # launcher: the fixed start of each update (R8). It prints the run's invocation and trigger, runs
@@ -3539,7 +4461,7 @@ grep -Fqx 'ghost-wispr launcher: invocation test-invocation-9 trigger none at no
   || fail "a run by hand did not print trigger none at none: $out"
 # Run as the unit runs it, by its #! line.
 launcher_pi
-launcher_cmd=env run_launcher
+launcher_cmd='env' run_launcher
 [[ $status == 0 && $(<"$state/launcher.log") == update.sh ]] || fail "run by its #! line: exit $status, output $out"
 # An exit 10 is a failure update.sh found and reported: the launcher exits 10, counts it, and runs no
 # update.sh.prev.
