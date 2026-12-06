@@ -4323,12 +4323,18 @@ start_listener_run() {
 # wait_listener_ready: wait, for up to --event-timeout, until /api/status reads listener_ready true:
 # the listener is on, its spotter has loaded and the Jabra's button is attached. A pause before
 # then closes the microphone, and it stays closed once the listener is ready (pause_state.go,
-# Pause), so a step that paused at once would find closed where it wants listening. A listener not
-# ready by then, or a build whose /api/status does not say, is UNKNOWN.
+# Pause), so a step that paused at once would find closed where it wants listening. Only a read
+# that curl completed, holding one JSON object whose listener_ready is the boolean true, ends the
+# wait; a failed or malformed read is read again. A listener not ready by then, or a build whose
+# /api/status does not say, is UNKNOWN.
 wait_listener_ready() {
-  local deadline=$(($(now_ms) + event_timeout * 1000)) ready
+  local deadline=$(($(now_ms) + event_timeout * 1000)) ready status
   while :; do
-    ready=$(api_status 2>/dev/null | jq -r 'if has("listener_ready") then .listener_ready | tostring else "absent" end' 2>/dev/null)
+    ready=unread
+    if status=$(api_status 2>/dev/null); then
+      ready=$(jq -rs 'if length == 1 and (.[0] | type) == "object" then .[0] | if has("listener_ready") | not then "absent" elif .listener_ready == true then "true" elif .listener_ready == false then "false" else "not a boolean" end else "not one JSON object" end' <<<"$status" 2>/dev/null) \
+        || ready='not JSON'
+    fi
     case $ready in
       true)
         pass "$step: the paused listener is ready (/api/status listener_ready true)"
@@ -4337,7 +4343,7 @@ wait_listener_ready() {
       absent) unknown "$step: this build's /api/status has no listener_ready, so the step cannot wait for the paused listener before it pauses" ;;
     esac
     (($(now_ms) < deadline)) \
-      || unknown "$step: the paused listener is not ready within $event_timeout s (/api/status listener_ready ${ready:-unread}): its spotter has not loaded or the Jabra's button is not attached"
+      || unknown "$step: the paused listener is not ready within $event_timeout s (/api/status listener_ready $ready): its spotter has not loaded or the Jabra's button is not attached"
     sleep 0.2
   done
 }

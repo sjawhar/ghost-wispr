@@ -278,9 +278,11 @@ def listener_on():
 
 def listener_ready():
     """Whether a pause goes to listening now, as pause_state.go's canListen: the listener is on and
-    its spotter has loaded (listener_ready_at)."""
-    at = json.loads(read("service.json") or "{}").get("listener_ready_at", 0)
-    return listener_on() and at >= 0 and now_ms() >= at
+    its spotter has loaded. listener-late loads it at the unit's 16th status read since its start, a
+    handshake, not a time: more reads than a driver makes before its first pause (the no-wait
+    control's pauses.log shows it), and as many as a driver that waits for listener_ready reads."""
+    after = json.loads(read("service.json") or "{}").get("listener_ready_after_reads", 0)
+    return listener_on() and after >= 0 and int(read("status-reads", "0").strip() or 0) >= after
 
 
 def write_mic(state):
@@ -572,11 +574,15 @@ def start(unit=RELEASE_UNIT):
         "engine": engine,
         "listener": wants_listener and "no-listener-build" not in SCENARIO,
         "no_listener_build": wants_listener and "no-listener-build" in SCENARIO,
-        # When the listener's spotter has loaded (listener_ready): at the start; listener-late, 4 s
-        # after it, as a spotter on 4 threads on the Pi can, after a driver's first pause; and
-        # listener-never, never (-1).
-        "listener_ready_at": now_ms() + 4000 if "listener-late" in SCENARIO else -1 if "listener-never" in SCENARIO else 0,
+        # When the listener's spotter has loaded (listener_ready): at the start; listener-late, at the
+        # 16th status read since the start, after a driver's first pause made without waiting for it,
+        # as a spotter on 4 threads on the Pi loaded after the step's pause; listener-never, never (-1).
+        "listener_ready_after_reads": 16 if "listener-late" in SCENARIO else -1 if "listener-never" in SCENARIO else 0,
     }))
+    # The status reads since this start (status-reads), and their count at its latest resume
+    # (resume-reads, empty before one).
+    write("status-reads", "0\n")
+    write("resume-reads", "")
     # A saved pause, 1 (closed) or 2 (listening), restores paused; listening only with the listener.
     row = db_row("capture_paused")
     write("paused", "1" if row in ("1", "2") else "0")
@@ -2197,6 +2203,8 @@ def curl(args):
         write("replace-at-status", "done\n")
         replace_unit(RELEASE_UNIT)
     if method == "GET" and path == "/api/status":
+        reads = int(read("status-reads", "0").strip() or 0) + 1
+        write("status-reads", "%d\n" % reads)
         state = level()
         paused = state != "recording"
         service = json.loads(read("service.json") or "{}")
@@ -2208,6 +2216,19 @@ def curl(args):
         # no-listener-ready: a build from before /api/status said whether the listener is ready.
         if "no-listener-ready" not in SCENARIO:
             status["listener_ready"] = listener_ready()
+        # status-truncated and status-garbage: from the third status read after the resume (the first
+        # two are the resume's own wait for capturing and start_listener_run's read) until the listener
+        # is ready, the answer says listener_ready true but is broken: cut short, which curl prints and
+        # exits 18 on, or followed by bytes that are no JSON. Each is counted in broken-reads.
+        resumed = read("resume-reads").strip()
+        if resumed and reads - int(resumed) >= 3 and listener_on() and not listener_ready() and ("status-truncated" in SCENARIO or "status-garbage" in SCENARIO):
+            write("broken-reads", "%d\n" % (int(read("broken-reads", "0").strip() or 0) + 1))
+            status["listener_ready"] = True
+            if "status-garbage" in SCENARIO:
+                return answer(200, json.dumps(status) + " not json")
+            answer(200, status)
+            sys.stderr.write("curl: (18) transfer closed with 12 bytes remaining to read\n")
+            return 18
         return answer(200, status)
     if method == "GET" and path == "/api/openapi.json":
         # POST /api/resume's parameters, as the unit's OpenAPI document lists them; none in a build
@@ -2229,6 +2250,7 @@ def curl(args):
         set_level("recording")
         t = now_ms()
         write("resumed-at", "%d\n" % t)
+        write("resume-reads", read("status-reads", "0"))
         emit(kind="ws", due=t + 50, event={"type": "component_status", "component": "deepgram", "status": "connected", "message": "Deepgram connected"})
         # After a pause that stopped an answer, the start sound plays at the resume's first audio,
         # as the unit plays it at every opening into recording: a sound at the rig after the stop
@@ -2250,6 +2272,9 @@ def curl(args):
             if any(i["kind"] == "sound" and i["tag"].startswith("speech-") and i["start"] <= t + 5 < i["end"] for i in timeline()):
                 stop_speech(t + 5, "capture gate closed", "POST /api/pause at %d" % t)
                 write("pause-stops", "%d\n" % (int(read("pause-stops", "0").strip() or 0) + 1))
+            # pauses.log: each pause from recording, with the status reads since the start and whether
+            # the listener was ready, which decides listening or closed.
+            log_to("pauses.log", "reads=%s ready=%s" % (read("status-reads", "0").strip(), "yes" if listener_ready() else "no"))
             set_level(pause_to())
             if read("active-session"):
                 os.remove(spath("active-session"))
@@ -2968,9 +2993,10 @@ driver_env() {
     'NO_PROXY=' 'no_proxy='
 }
 
-# launch NAME SCENARIO STDIN [ENV] -- ARGS...: make the case and run the driver in the background;
-# an argument @FILE names FILE in the case's directory. Its output goes to DIR/out and its exit status
-# to DIR/rc.
+# launch NAME SCENARIO STDIN [ENV] -- ARGS...: make the case and run the driver in the background, or
+# the case's own copy of it (case_driver); an argument @FILE names FILE in the case's directory. Its
+# output goes to DIR/out and its exit status to DIR/rc.
+declare -A case_driver=()
 launch() {
   local name=$1 scenario=$2 input=$3 env=$original_env arg args=() vars=()
   shift 3
@@ -2987,9 +3013,9 @@ launch() {
     done
     mapfile -t vars < <(driver_env "$dir" "$scenario")
     if [[ -n $input ]]; then
-      printf '%s\n' "$input" | env "${vars[@]}" bash "$driver" "${args[@]}" >"$dir/out" 2>&1
+      printf '%s\n' "$input" | env "${vars[@]}" bash "${case_driver[$name]:-$driver}" "${args[@]}" >"$dir/out" 2>&1
     else
-      env "${vars[@]}" bash "$driver" "${args[@]}" </dev/null >"$dir/out" 2>&1
+      env "${vars[@]}" bash "${case_driver[$name]:-$driver}" "${args[@]}" </dev/null >"$dir/out" 2>&1
     fi
     printf '%s\n' "$?" >"$dir/rc"
   ) &
@@ -3636,23 +3662,40 @@ launch ask-agent-needs pass '' -- --step ask-agent
 
 # states (c-states-pi): a pass; the light at (200, 0, 0) by hand while recording, the check's negative
 # control; a ring that stays unmuted in closed; a socket to Deepgram while listening; the Envoy hub's
-# sockets growing while listening; core dumps on; a build with no listener; a listener whose spotter
-# loads 4 s after the start, after a pause made at once; and the step's needs.
+# sockets growing while listening; core dumps on; a build with no listener; and the step's needs.
 readonly states_args='--step states --phrase @phrase.wav --speech @speech.wav --hub-seconds 1 --event-timeout 10'
-for scenario in pass light-dim ring-stuck vendor-socket hub-chatty core-on no-listener-build listener-late; do
+for scenario in pass light-dim ring-stuck vendor-socket hub-chatty core-on no-listener-build; do
   # shellcheck disable=SC2086 # The arguments are words.
   launch_person "states-$scenario" "$scenario" -- $states_args
 done
+# A listener whose spotter loads only after more status reads than the step makes before its first
+# pause (listener-late), with time enough to read them.
+# shellcheck disable=SC2086
+launch_person states-listener-late listener-late -- ${states_args/--event-timeout 10/--event-timeout 30}
 launch states-needs pass '' -- --step states
 # listener-cpu (c-listener-cpu): a pass on 4 threads, the check's control setting; a listener that
-# takes 60 % of a core; a listener ready 4 s after the start, as a 4-thread spotter on the Pi was
-# (a pause before then closes the microphone for good); one never ready, the wait's control; and a
-# build whose /api/status does not say.
-launch listener-cpu pass '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 --threads 4 --event-timeout 10
+# takes 60 % of a core; a listener whose spotter loads late (listener-late), as a 4-thread spotter on
+# the Pi did (a pause before then closes the microphone for good), alone and with the unit's answers
+# that say ready cut short or followed by bytes that are no JSON; one never ready, the wait's
+# control; and a build whose /api/status does not say.
+readonly cpu_args=(--step listener-cpu --speech @speech.wav --cpu-seconds 2 --threads 4)
+launch listener-cpu pass '' -- "${cpu_args[@]}" --event-timeout 10
 launch listener-cpu-hot listener-hot '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 --event-timeout 10
-launch listener-cpu-late listener-late '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 --threads 4 --event-timeout 10
-launch listener-cpu-never listener-never '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 --threads 4 --event-timeout 10
-launch listener-cpu-no-field no-listener-ready '' -- --step listener-cpu --speech @speech.wav --cpu-seconds 2 --threads 4 --event-timeout 10
+launch listener-cpu-late listener-late '' -- "${cpu_args[@]}" --event-timeout 30
+launch listener-cpu-truncated listener-late,status-truncated '' -- "${cpu_args[@]}" --event-timeout 30
+launch listener-cpu-garbage listener-late,status-garbage '' -- "${cpu_args[@]}" --event-timeout 30
+launch listener-cpu-never listener-never '' -- "${cpu_args[@]}" --event-timeout 10
+launch listener-cpu-no-field no-listener-ready '' -- "${cpu_args[@]}" --event-timeout 10
+# The late listener's own control: the driver with its wait for the listener taken out, beside the
+# files it reads from its directory, pauses before the listener is ready and fails as the Pi did.
+mkdir -p "$root/no-wait"
+cp -- "$repo_root/deploy/pi/pi-lib.sh" "$repo_root/deploy/pi/recording-times.awk" "$root/no-wait/"
+# shellcheck disable=SC2016 # The line is the driver's, matched literally.
+grep -Fvx '  [[ $1 == off ]] || wait_listener_ready' "$driver" >"$root/no-wait/accept-voice.sh"
+(($(wc -l <"$driver") - $(wc -l <"$root/no-wait/accept-voice.sh") == 1)) \
+  || check_failed 'the no-wait control: the driver has no one line that calls wait_listener_ready'
+case_driver[listener-cpu-no-wait]=$root/no-wait/accept-voice.sh
+launch listener-cpu-no-wait listener-late '' -- "${cpu_args[@]}" --event-timeout 10
 
 # measure-echo (c-m1-echo), with a person at the Pi, on the unit's own Jabra and .env: a pass, whose
 # fake transcript holds known counts of each text's words; a transcript that holds none of the
@@ -4848,13 +4891,21 @@ expect_restored states-core-on
 expect_rc states-no-listener-build 2
 expect_line states-no-listener-build 'UNKNOWN: states: this build has no paused listener (built without -tags kws)'
 expect_restored states-no-listener-build
-# A spotter that loads 4 s after the start: the step waits for it before its first pause, which then
-# goes to listening; a driver that paused at once found the microphone closed, for good.
+# expect_first_pause NAME READY: the case's first pause from recording found the fake listener ready
+# (yes) or not (no), as its pauses.log says.
+expect_first_pause() {
+  local first
+  first=$(head -n 1 "$root/$1/state/pauses.log" 2>/dev/null)
+  [[ $first == *" ready=$2" ]] || check_failed "$1: the first pause from recording reads '${first:-no pause}', want ready=$2"
+}
+# A spotter that loads only after more status reads than the step makes before its first pause: the
+# step waits for it, and its first pause then goes to listening.
 expect_rc states-listener-late 0
 expect_exact_line states-listener-late 'PASS: states: the paused listener is ready (/api/status listener_ready true)'
 for line in "${states_lines[@]}"; do
   expect_line states-listener-late "$line"
 done
+expect_first_pause states-listener-late yes
 expect_restored states-listener-late
 expect_rc states-needs 2
 expect_line states-needs 'UNKNOWN: states needs: --phrase ("Wispr, start recording", spoken); --speech ('
@@ -4875,7 +4926,26 @@ expect_rc listener-cpu-late 0
 expect_exact_line listener-cpu-late 'PASS: listener-cpu: the paused listener is ready (/api/status listener_ready true)'
 expect_line listener-cpu-late 'PASS: listener-cpu: quiet: the listener takes '
 expect_line listener-cpu-late 'PASS: listener-cpu: speech: the listener takes '
+expect_first_pause listener-cpu-late yes
 expect_restored listener-cpu-late
+# The control of the late listener: without the wait, the step pauses before the listener is ready,
+# and fails as it did on the Pi.
+expect_rc listener-cpu-no-wait 1
+expect_exact_line listener-cpu-no-wait 'FAIL: listener-cpu: the page pause with the listener on: /api/status reads capture_state paused, want listening within 10 s'
+expect_no_line listener-cpu-no-wait 'is ready (/api/status listener_ready true)'
+expect_first_pause listener-cpu-no-wait no
+expect_restored listener-cpu-no-wait
+# Answers that say ready but are broken, cut short (curl exits 18) or followed by bytes that are no
+# JSON, reach the wait and do not end it: the step pauses only once a whole answer says ready.
+for name in listener-cpu-truncated listener-cpu-garbage; do
+  expect_rc "$name" 0
+  expect_exact_line "$name" 'PASS: listener-cpu: the paused listener is ready (/api/status listener_ready true)'
+  expect_line "$name" 'PASS: listener-cpu: quiet: the listener takes '
+  broken=$(cat "$root/$name/state/broken-reads" 2>/dev/null)
+  ((${broken:-0} >= 1)) || check_failed "$name: no broken answer reached the wait (broken-reads ${broken:-none})"
+  expect_first_pause "$name" yes
+  expect_restored "$name"
+done
 # The wait's control: a listener that never becomes ready is UNKNOWN, naming the listener, and the
 # step measures nothing; nor does it with a build whose /api/status does not say.
 expect_rc listener-cpu-never 2
