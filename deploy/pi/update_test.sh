@@ -181,8 +181,8 @@ cat >"$bin/curl" <<'EOF'
 # boundary's refusal (405, Allow: GET, HEAD, and the fixed body), any other request the refusal with
 # 404; each answer with the header X-Ghost-Wispr-Listener: read-only. $TEST_STATE/read-only-mode
 # changes it: mute (no listener), other-commit (another build's commit), no-header (no such header),
-# invalid (the probe gets an input-validation error, 400, with the header) or writable (a writable
-# process, as the main listener: no header, and the probe gets 404). A probe of another form is an
+# invalid (400 with the header), wrong-refusal (405 and the header, but not the fixed body), or
+# writable (a writable process: no header, and the probe gets 404). A probe of another form is an
 # error. An https URL of port 8443 goes through the fake Tailscale Serve: it needs --resolve
 # NAME:8443:IP with an IP of $TEST_STATE/self.json's Self.TailscaleIPs (else exit 6, as a name that
 # does not resolve), its certificate verifies unless $TEST_STATE/serve-certificate-untrusted exists
@@ -338,6 +338,7 @@ listener_answer() {
     case $mode in
       writable) respond 404 '{"error":"session not found"}' ;;
       invalid) respond 400 '{"error":"invalid request body"}' "${marked[@]}" ;;
+      wrong-refusal) respond 405 '{"error":"another refusal"}' "${marked[@]}" 'Allow: GET, HEAD' ;;
     esac
     respond 405 "$refusal" "${marked[@]}" 'Allow: GET, HEAD'
   fi
@@ -355,6 +356,7 @@ listener_answer() {
 # serve_answer answers an https URL of port 8443 through the fake Tailscale Serve.
 serve_answer() {
   local hostport host port path target
+  "${TEST_FAKES:?}/after" serve-read
   hostport=${url#https://}
   hostport=${hostport%%/*}
   host=${hostport%:*} port=${hostport##*:}
@@ -701,6 +703,7 @@ case ${1:-} in
     fi
     ;;
   tailscale)
+    made_to_fail "tailscale ${*:2}"
     printf 'timeout=%s tailscale %s\n' "$under" "${*:2}" >>"$state/sudo.log"
     TEST_VIA_SUDO=1 exec tailscale "${@:2}"
     ;;
@@ -761,6 +764,7 @@ if [[ $* =~ ^serve\ (--bg\ --https=([0-9]+)\ (http://[^ ]+)|--https=([0-9]+)\ of
     /bin/mv -f -- "$state/serve.json.new" "$state/serve.json"
     /bin/rm -f -- "$state/serve-after-write"
   fi
+  if [[ -z $target ]]; then "${TEST_FAKES:?}/after" serve-off; fi
   exit 0
 fi
 if [[ $* != 'serve status --json' ]]; then
@@ -847,10 +851,15 @@ cat >"$bin/sync" <<'EOF'
 # of a power cut ($TEST_FAKES/power-cut, while one is armed), then a line in $TEST_STATE/fs.log,
 # beside each rename of the fake mv and each removal of the fake rm, in the order they ran:
 # testdata/durable-writes reads that order, which pi-lib.sh's durable_rename and durable_remove keep.
+# $TEST_STATE/fail-sync holding NAME makes every sync of $GHOST_WISPR_DEPLOY_DIR/NAME fail, as on a
+# disk that refuses the write: nothing is logged for it.
 set -euo pipefail
-state=${TEST_STATE:-}
+state=${TEST_STATE:-} deploy=${GHOST_WISPR_DEPLOY_DIR:-}
 if [[ -f $state/cut/at ]]; then
   "${TEST_FAKES:?}/power-cut" sync "$@"
+fi
+if [[ -n $state && -n $deploy && -f $state/fail-sync && ${!#} == "$deploy/$(<"$state/fail-sync")" ]]; then
+  exit 1
 fi
 if [[ -n $state ]]; then
   printf 'sync %s\n' "$*" >>"$state/fs.log"
@@ -860,11 +869,17 @@ EOF
 cat >"$bin/rm" <<'EOF'
 #!/usr/bin/env bash
 # The fake rm: the real one, but each call is first a step of a power cut ($TEST_FAKES/power-cut,
-# while one is armed), then a line in $TEST_STATE/fs.log (see the fake sync).
+# while one is armed), then a line in $TEST_STATE/fs.log (see the fake sync). $TEST_STATE/fail-remove
+# holding NAME makes the removal of $GHOST_WISPR_DEPLOY_DIR/NAME (its last argument) fail, once,
+# and remove nothing.
 set -euo pipefail
-state=${TEST_STATE:-}
+state=${TEST_STATE:-} deploy=${GHOST_WISPR_DEPLOY_DIR:-}
 if [[ -f $state/cut/at ]]; then
   "${TEST_FAKES:?}/power-cut" rm "$@"
+fi
+if [[ -n $state && -n $deploy && -f $state/fail-remove && ${!#} == "$deploy/$(<"$state/fail-remove")" ]]; then
+  /bin/rm -f -- "$state/fail-remove"
+  exit 1
 fi
 if [[ -n $state ]]; then
   printf 'rm %s\n' "$*" >>"$state/fs.log"
@@ -3700,12 +3715,10 @@ serve_unknown 'hanging'
 # verified set, once the listener answered the release's commit with its header and the boundary's
 # refusal of the update's write probe. Then it reads the endpoint through Serve, with the device's
 # own name and curl's check of the certificate by the system's roots, records what it read in
-# read-only-endpoint.json (which GET /api/status serves), and restores the 8443 entry it changed
-# when that read fails. It never overwrites another handler on 8443 and never changes Serve outside
-# 8443. Each case below is rows of the table "The update's states" of the plan (plan.md v12 of
-# dispatch://INFRA-8157). Each checks the record, port 8443 after the run, that Serve outside 8443
-# is as it was, and that nothing ran provision.sh; each case whose read through Serve runs checks
-# that read's arguments.
+# read-only-endpoint.json (which GET /api/status serves). A failed backend or TLS read removes an
+# owned 8443 mapping, even one from an earlier run or provisioning. It never blindly restores an old
+# mapping. Each case checks the record, port 8443 after the run, that Serve outside 8443 is unchanged,
+# and that nothing ran provision.sh. Each case whose read through Serve runs checks its arguments.
 
 # serve_8443 FILE prints the parts of port 8443 of the Serve status in FILE, keys sorted: its TCP
 # port, the Web entries of any name on 8443, and Funnel's entries on 8443. serve_outside_8443 FILE
@@ -3728,8 +3741,7 @@ release_8443=$(jq -cSn --arg hp "$tailnet_name:8443" --arg target "$read_only_ta
 # the update published and recorded.
 readonly old_target=http://127.0.0.1:8091
 readonly old_line="8443 $old_target"
-old_8443=$(jq -cS --arg target "$old_target" '.Web[].Handlers["/"].Proxy = $target' <<<"$release_8443")
-readonly absent_8443 release_8443 old_8443
+readonly absent_8443 release_8443
 # The jq filters of the fixtures that the cases use: no 8443, and 8443 at the old target ($host is
 # the device's name).
 readonly no_8443='del(.TCP["8443"]) | del(.Web[$host + ":8443"])'
@@ -3916,10 +3928,14 @@ live_line() {
     "$endpoint_url" "$1"
 }
 readonly published_line="ghost-wispr update: published $read_only_line in Serve, the read-only endpoint"
-readonly backend_down_like="ghost-wispr update: the release's read-only listener at $read_only_target did not answer within 60 s: .+; Serve is left as it is"
+readonly backend_down_like="ghost-wispr update: the release's read-only listener at $read_only_target did not answer within 60 s: .+"
 readonly occupied_like="ghost-wispr update: Serve's port 8443 holds another handler \\(.+\\), so the read-only endpoint is not published and Serve is left as it is; read the whole setting with: sudo tailscale serve status"
 readonly unreadable_like='ghost-wispr update: Serve: UNKNOWN for the read-only endpoint \(.+\); Serve is left as it is'
-readonly failed_like="ghost-wispr update: the read-only endpoint failed its check \\(.+\\); Serve's port 8443 is back as it was before this run; the release stays installed"
+readonly failed_like="ghost-wispr update: the read-only endpoint failed its check \\(.+\\); the release stays installed"
+readonly removed_line='ghost-wispr update: removed the updater-owned Serve port 8443 mapping and confirmed its absence; everything outside 8443 is unchanged'
+readonly uncertain_line='ghost-wispr update: cannot establish ownership of Serve port 8443; no removal ran and an unverified mapping may remain'
+readonly unconfirmed_line='ghost-wispr update: could not confirm removal of the updater-owned Serve port 8443 mapping with everything outside 8443 unchanged; an unverified mapping may remain'
+readonly backend_rejections=(mute other-commit no-header invalid wrong-refusal writable)
 
 begin serve-first-install
 # serve-first-install (rows 1-2): the Pi runs the updater of main at 27395c24
@@ -3986,6 +4002,77 @@ for row in 3 4; do
   expect_recording_on "$what"
   expect_served_quietly "$what"
 done
+# A record that cannot be replaced must not stay authoritative, and the journal claims live only
+# for a record in place. After the failed rename: the removal (serve-set-rollback below), else an
+# in-place overwrite of a regular file with a failed record, which GET /api/status serves as not
+# live; when every path fails, exit 10 and a line that the earlier result is not authoritative,
+# with no claim that it was invalidated. A symlink is never written through.
+readonly record_unwritten='ghost-wispr update: could not write read-only-endpoint.json'
+readonly record_overwritten='ghost-wispr update: could not remove read-only-endpoint.json, so overwrote it in place with a failed record'
+readonly record_not_authoritative='ghost-wispr update: could not replace, remove or durably overwrite read-only-endpoint.json; its earlier result is not authoritative'
+what='serve-current-publish, the record cannot be renamed or removed, and is overwritten in place'
+serve_pi b "$(serve_fixture published)" "$read_only_line"
+plant_record
+printf 'read-only-endpoint.json\n' >"$state/fail-rename"
+printf 'read-only-endpoint.json\n' >"$state/fail-remove"
+release=b serve_run
+expect_run "$what" 10 "$record_unwritten" "$record_overwritten"
+expect_no_output "$what" 'is live:'
+expect_no_output "$what" 'its earlier result is not authoritative'
+[[ ! -e $state/fail-rename && ! -e $state/fail-remove ]] || fail "$what: the update never tried the rename and the removal of the record"
+[[ -f $opt/read-only-endpoint.json && ! -L $opt/read-only-endpoint.json && $(stat -c %a -- "$opt/read-only-endpoint.json") == 644 ]] \
+  || fail "$what: the record is not the regular file of mode 644 it was"
+jq -e --arg endpoint "$endpoint_url" --arg release "$commit_b" '
+  keys == ["checked_at", "commit", "endpoint", "release", "sessions_counted", "state", "write_refused"]
+  and .state == "failed" and .endpoint == $endpoint and .release == $release and .commit == null
+  and .sessions_counted == null and .write_refused == null
+  and (.checked_at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))' \
+  "$opt/read-only-endpoint.json" >/dev/null \
+  || fail "$what: the record is $(<"$opt/read-only-endpoint.json"), want the failed record written in place"
+grep -Fqx "sync -- $opt/read-only-endpoint.json" "$state/fs.log" || fail "$what: did not sync the record it overwrote: $(<"$state/fs.log")"
+expect_serve_unchanged "$what"
+expect_owned "$what" unchanged
+expect_recording_on "$what"
+expect_served_quietly "$what"
+# Every path fails for a regular file: neither the overwrite nor the emptied file reaches the disk.
+what='serve-current-publish, every invalidation of a regular record fails'
+serve_pi b "$(serve_fixture published)" "$read_only_line"
+plant_record
+printf 'read-only-endpoint.json\n' >"$state/fail-rename"
+printf 'read-only-endpoint.json\n' >"$state/fail-remove"
+printf 'read-only-endpoint.json\n' >"$state/fail-sync"
+release=b serve_run
+expect_run "$what" 10 "$record_unwritten" "$record_not_authoritative"
+expect_no_output "$what" 'is live:'
+expect_no_output "$what" 'removed any earlier read-only-endpoint.json'
+expect_no_output "$what" 'in place'
+if jq -e '.state == "live"' "$opt/read-only-endpoint.json" >/dev/null 2>&1; then
+  fail "$what: the run left a record that says live: $(<"$opt/read-only-endpoint.json")"
+fi
+expect_owned "$what" unchanged
+expect_recording_on "$what"
+expect_served_quietly "$what"
+rm -f -- "$state/fail-sync"
+# Every path fails for a symlink: the removal fails, and the update never writes through the link,
+# so its target keeps the earlier bytes. The run says that result is not authoritative.
+what='serve-current-publish, every invalidation of a symlinked record fails'
+serve_pi b "$(serve_fixture published)" "$read_only_line"
+plant_record
+mv -f -- "$opt/read-only-endpoint.json" "$work_dir/linked-record.json"
+cp -p -- "$work_dir/linked-record.json" "$work_dir/linked-record.before"
+ln -s -- "$work_dir/linked-record.json" "$opt/read-only-endpoint.json"
+printf 'read-only-endpoint.json\n' >"$state/fail-rename"
+printf 'read-only-endpoint.json\n' >"$state/fail-remove"
+release=b serve_run
+expect_run "$what" 10 "$record_unwritten" "$record_not_authoritative"
+expect_no_output "$what" 'is live:'
+expect_no_output "$what" 'in place'
+[[ -L $opt/read-only-endpoint.json && $(readlink -- "$opt/read-only-endpoint.json") == "$work_dir/linked-record.json" ]] \
+  || fail "$what: changed the symlink"
+cmp -s -- "$work_dir/linked-record.before" "$work_dir/linked-record.json" || fail "$what: wrote through the symlink"
+expect_owned "$what" unchanged
+expect_recording_on "$what"
+expect_served_quietly "$what"
 
 begin serve-new-target
 # serve-new-target (row 5): 8443 holds the line an earlier run published, at the target of an
@@ -4012,12 +4099,10 @@ expect_recording_on "$what" 1
 expect_served_quietly "$what"
 
 begin serve-set-rollback
-# serve-set-rollback (rows 6-7): a release whose recorder does not start, or whose read-only
-# listener does not answer as this release's (no answer, another build's commit, no read-only
-# header, an input-validation error or a writable process's answer to the write probe), is a failed
-# installation: the previous set goes back before Serve is touched, and Serve, the ownership record
-# and the record stay as they were. Break it catches: a backend check that takes any answer of the
-# port, so a writable process on 8090 is published.
+# serve-set-rollback (rows 6-7): a recorder start failure withdraws the owned mapping before rollback.
+# It may return only after the restored verified set passes its backend and TLS checks. A failed
+# backend writes a non-live record before rollback, even with no mapping. No earlier live record may
+# survive a failed replacement-record write.
 make_release a "$commit_a" && pack_release a
 make_release broken "$commit_c"
 fake_binary "$wrong_commit" broken >"$releases/broken/ghost-wispr-linux-arm64"
@@ -4031,13 +4116,44 @@ what='serve-set-rollback, the new release does not start (row 6)'
 expect_run "$what" 10
 expect_line_like "$what" 'ghost-wispr update: the new release did not answer /api/version .*; restored the previous release'
 expect_installed_is "$what" "$work_dir/before-a"
-expect_serve_unchanged "$what"
-expect_serve_writes "$what"
+expect_serve "$what" "$absent_8443"
+expect_serve_writes "$what" 'serve --https=8443 off'
 expect_no_serve_read "$what"
-expect_record_unchanged "$what"
+expect_record "$what" backend-down "$commit_a" null null null
 expect_owned "$what" unchanged
 expect_served_quietly "$what"
-for mode in mute other-commit no-header invalid writable; do
+# A previous mapping whose restored backend does answer is republished and freshly checked.
+what='serve-set-rollback, the restored endpoint passes fresh backend and TLS checks'
+serve_pi a "$(serve_fixture published)" "$read_only_line"
+plant_record
+save_installed "$work_dir/before-a"
+release=broken serve_run
+expect_run "$what" 10
+expect_installed_is "$what" "$work_dir/before-a"
+expect_serve "$what" "$release_8443"
+expect_serve_writes "$what" 'serve --https=8443 off' "serve --bg --https=8443 $read_only_target"
+expect_serve_reads "$what"
+expect_record "$what" live "$commit_a" "$commit_a" 2 true
+expect_owned "$what" "$read_only_line"
+expect_served_quietly "$what"
+# Restoration is not safe merely because the old backend answered. A failed restored TLS read
+# must withdraw the mapping again rather than retaining the earlier live record.
+what='serve-set-rollback, the restored endpoint fails its TLS check'
+serve_pi a "$(serve_fixture published)" "$read_only_line"
+plant_record
+save_installed "$work_dir/before-a"
+touch -- "$state/serve-certificate-untrusted"
+release=broken serve_run
+expect_run "$what" 10 "$removed_line"
+expect_installed_is "$what" "$work_dir/before-a"
+expect_serve "$what" "$absent_8443"
+expect_serve_writes "$what" 'serve --https=8443 off' "serve --bg --https=8443 $read_only_target" 'serve --https=8443 off'
+expect_serve_reads "$what"
+expect_record "$what" failed "$commit_a" null null null
+expect_owned "$what" unchanged
+expect_recording_on "$what" 2
+expect_served_quietly "$what"
+for mode in "${backend_rejections[@]}"; do
   what="serve-set-rollback, the new release's read-only listener answers as $mode (row 7)"
   serve_pi a "$(serve_fixture published "$no_8443")"
   plant_record
@@ -4051,17 +4167,52 @@ for mode in mute other-commit no-header invalid writable; do
   expect_serve_unchanged "$what"
   expect_serve_writes "$what"
   expect_no_serve_read "$what"
-  expect_record_unchanged "$what"
+  expect_record "$what" backend-down "$commit_b" null null null
   expect_owned "$what" unchanged
   expect_served_quietly "$what"
 done
+# The same rollback must not retain a planted live record when its replacement cannot be renamed.
+what='serve-set-rollback, replacement record write fails while 8443 is absent'
+serve_pi a "$(serve_fixture published "$no_8443")"
+plant_record
+save_installed "$work_dir/before-a"
+printf 'writable\n' >"$state/read-only-mode"
+printf 'read-only-endpoint.json\n' >"$state/fail-rename"
+release=b serve_run
+expect_run "$what" 10 'ghost-wispr update: could not write read-only-endpoint.json' \
+  'ghost-wispr update: removed any earlier read-only-endpoint.json, so GET /api/status serves no endpoint record'
+expect_installed_is "$what" "$work_dir/before-a"
+expect_serve "$what" "$absent_8443"
+expect_serve_writes "$what"
+expect_no_serve_read "$what"
+[[ ! -e $opt/read-only-endpoint.json ]] || fail "$what: retained an earlier live record after the failed replacement"
+"$script_dir/testdata/durable-writes" "$state/fs.log" "$opt" >/dev/null \
+  || fail "$what: the stale record removal was not durable"
+expect_owned "$what" unchanged
+expect_served_quietly "$what"
+# A matching earlier-owned mapping is also removed before a failed new backend restores the set.
+what='serve-set-rollback, an earlier-owned mapping and a bad new backend'
+serve_pi a "$(serve_fixture published)" "$read_only_line"
+plant_record
+save_installed "$work_dir/before-a"
+printf 'writable\n' >"$state/read-only-mode"
+release=b serve_run
+expect_run "$what" 10 "$removed_line"
+expect_installed_is "$what" "$work_dir/before-a"
+expect_serve "$what" "$absent_8443"
+expect_serve_writes "$what" 'serve --https=8443 off'
+expect_no_serve_read "$what"
+expect_record "$what" backend-down "$commit_a" null null null
+expect_owned "$what" unchanged
+expect_recording_on "$what" 2
+expect_served_quietly "$what"
 
 begin serve-backend-down
-# serve-backend-down (row 8): on the already-current path, the same listeners: no Serve write, the
-# record backend-down with no read through Serve, so write_refused is never true, and the run exits
-# 10 after everything else. A writable process on 8090 is never published.
+# serve-backend-down (row 8): a bad backend is never published. Every rejection class removes an
+# earlier matching mapping too. The recorder continues, the record is non-live, and the deferred
+# failure exits 10 only after unrelated work.
 make_release b "$commit_b" && pack_release b
-for mode in mute other-commit no-header invalid writable; do
+for mode in "${backend_rejections[@]}"; do
   what="serve-backend-down, the read-only listener answers as $mode (row 8)"
   serve_pi b "$(serve_fixture published "$no_8443")"
   printf '%s\n' "$mode" >"$state/read-only-mode"
@@ -4074,6 +4225,79 @@ for mode in mute other-commit no-header invalid writable; do
   expect_record "$what" backend-down "$commit_b" null null null
   expect_owned "$what" unchanged
   expect_recording_on "$what"
+  expect_served_quietly "$what"
+done
+for mode in "${backend_rejections[@]}"; do
+  for entry in recorded release-no-record old-recorded unrelated; do
+    what="serve-backend-down, $mode with $entry"
+    case $entry in
+      recorded) serve_pi b "$(serve_fixture published)" "$read_only_line" ;;
+      release-no-record) serve_pi b "$(serve_fixture published)" ;;
+      old-recorded) serve_pi b "$(serve_fixture published "$at_old_target")" "$old_line" ;;
+      unrelated) serve_pi b "$(serve_fixture text-8443)" "$read_only_line" ;;
+    esac
+    plant_record
+    printf '%s\n' "$mode" >"$state/read-only-mode"
+    release=b serve_run
+    expect_run "$what" 10
+    expect_line_like "$what" "$backend_down_like"
+    if [[ $entry == unrelated ]]; then
+      expect_serve_unchanged "$what"
+      expect_serve_writes "$what"
+      expect_no_output "$what" "$removed_line"
+    else
+      expect_line "$what" "$removed_line"
+      expect_serve "$what" "$absent_8443"
+      expect_serve_writes "$what" 'serve --https=8443 off'
+    fi
+    expect_no_serve_read "$what"
+    expect_record "$what" backend-down "$commit_b" null null null
+    expect_owned "$what" unchanged
+    expect_recording_on "$what"
+    expect_served_quietly "$what"
+  done
+done
+# A later healthy update must republish and verify the entry that the failed check removed.
+what='serve-backend-down, the next healthy update republishes'
+serve_pi b "$(serve_fixture published)" "$read_only_line"
+printf 'writable\n' >"$state/read-only-mode"
+release=b serve_run
+expect_run "$what, failed run" 10 "$removed_line"
+expect_serve "$what, failed run" "$absent_8443"
+rm -f -- "$state/read-only-mode"
+release=b serve_run
+expect_run "$what" 0 "$published_line" "$(live_line "$commit_b")"
+expect_serve "$what" "$release_8443"
+expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target"
+expect_serve_reads "$what"
+expect_record "$what" live "$commit_b" "$commit_b" 2 true
+expect_owned "$what" "$read_only_line"
+expect_recording_on "$what"
+expect_served_quietly "$what"
+# Endpoint failure does not suppress a certificate or secret refresh, nor the restart it needs.
+for refresh in certificate secrets; do
+  what="serve-backend-down, continuing $refresh refresh"
+  serve_pi b "$(serve_fixture published)" "$read_only_line"
+  printf 'writable\n' >"$state/read-only-mode"
+  if [[ $refresh == certificate ]]; then
+    printf 'NEW CERTIFICATE\n' >"$state/certificate"
+  else
+    printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+  fi
+  release=b serve_run
+  expect_run "$what" 10 "$removed_line"
+  if [[ $refresh == certificate ]]; then
+    expect_line "$what" 'ghost-wispr update: installed certificate version 2, not after 2027-11-26T00:00:00Z'
+    [[ $(<"$opt/device.crt") == 'NEW CERTIFICATE' ]] || fail "$what: did not install the renewed certificate"
+  else
+    expect_line "$what" 'ghost-wispr update: installed secrets'
+    expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+      GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  fi
+  expect_serve "$what" "$absent_8443"
+  expect_serve_writes "$what" 'serve --https=8443 off'
+  expect_record "$what" backend-down "$commit_b" null null null
+  expect_recording_on "$what" 1
   expect_served_quietly "$what"
 done
 
@@ -4175,14 +4399,86 @@ for unreadable in serve-exit 'not json' '[]' self-exit 'no IPv4' 'no name'; do
   expect_owned "$what" unchanged
   expect_served_quietly "$what"
 done
+# A failed backend must also report unknown ownership, not retain a planted live record.
+for unreadable in serve-exit self-exit 'not json'; do
+  what="serve-unreadable, failed backend and $unreadable"
+  serve_pi b "$(serve_fixture published)" "$read_only_line"
+  plant_record
+  printf 'writable\n' >"$state/read-only-mode"
+  endpoint=''
+  case $unreadable in
+    serve-exit) echo 1 >"$state/serve-exit" ;;
+    self-exit) echo 1 >"$state/self-exit"; endpoint=null ;;
+    *) printf '%s\n' "$unreadable" >"$state/serve.json" ;;
+  esac
+  release=b serve_run
+  expect_run "$what" 10 "$uncertain_line"
+  expect_line_like "$what" "$backend_down_like"
+  expect_serve_unchanged "$what"
+  expect_serve_writes "$what"
+  expect_no_serve_read "$what"
+  expect_record "$what" serve-unreadable "$commit_b" null null null ${endpoint:+"$endpoint"}
+  expect_owned "$what" unchanged
+  expect_recording_on "$what"
+  expect_served_quietly "$what"
+done
+# An unreadable ownership record cannot establish that a non-release target is ours or unrelated.
+what='serve-unreadable, the ownership record cannot be read'
+serve_pi b "$(serve_fixture published "$at_old_target")"
+plant_record
+ln -s -- "$state/missing-owned-line" "$opt/serve-read-only.line"
+printf 'writable\n' >"$state/read-only-mode"
+release=b serve_run
+expect_run "$what" 10 \
+  'ghost-wispr update: cannot establish ownership of Serve port 8443 because serve-read-only.line is unreadable; no removal ran and an unverified mapping may remain'
+expect_serve_unchanged "$what"
+expect_serve_writes "$what"
+expect_no_serve_read "$what"
+expect_record "$what" serve-unreadable "$commit_b" null null null
+[[ -L $opt/serve-read-only.line ]] || fail "$what: changed the unreadable ownership record"
+expect_recording_on "$what"
+expect_served_quietly "$what"
+# Command failure, a mapping that remains after "off", and an unreadable confirmation all fail.
+# These use the resulting Serve state, not the command's exit, as the removal evidence.
+for failure in command retained unreadable; do
+  what="serve-unreadable, backend cleanup $failure"
+  serve_pi b "$(serve_fixture published)" "$read_only_line"
+  plant_record
+  printf 'writable\n' >"$state/read-only-mode"
+  case $failure in
+    command) printf 'tailscale serve --https=8443 off\n' >"$state/fail-sudo" ;;
+    retained)
+      printf '%s\n' ".TCP[\"8443\"] = {HTTPS: true} | .Web[\"$tailnet_name:8443\"] = {Handlers: {\"/\": {Proxy: \"$read_only_target\"}}}" \
+        >"$state/serve-after-write"
+      ;;
+    unreadable) echo 1 >"$state/serve-exit.after-serve-off" ;;
+  esac
+  release=b serve_run
+  expect_run "$what" 10 "$unconfirmed_line"
+  if [[ $failure == command ]]; then
+    expect_serve "$what" "$release_8443"
+    expect_serve_writes "$what" 'serve --https=8443 off (made to fail)'
+  else
+    if [[ $failure == retained ]]; then
+      expect_serve "$what" "$release_8443"
+    else
+      expect_serve "$what" "$absent_8443"
+    fi
+    expect_serve_writes "$what" 'serve --https=8443 off'
+  fi
+  expect_no_output "$what" "$removed_line"
+  expect_no_output "$what" 'is live:'
+  expect_no_serve_read "$what"
+  expect_record "$what" failed "$commit_b" null null null
+  expect_owned "$what" unchanged
+  expect_recording_on "$what"
+  expect_served_quietly "$what"
+done
 
 begin serve-read-fails
-# serve-read-fails (rows 11-13): the update added or changed 8443, and then the read through Serve
-# fails (curl's check of the certificate by the system's roots fails), or Serve's second reading
-# shows a change outside 8443: the update puts 8443 back as it was (off when it was absent, the
-# earlier line when it held that), records failed, keeps the verified release, and the recorder
-# runs on, not restarted for it. Break it catches: a read that skips the certificate check, so a
-# Serve that a pod cannot reach counts as live; an entry left behind that no read proved.
+# serve-read-fails (rows 11-13): a failed TLS read or publication check removes an owned mapping,
+# whether it existed before this run or this run added it. An earlier owned line is never restored
+# without verification. The verified release remains installed and recording continues.
 make_release a "$commit_a" && pack_release a
 make_release b "$commit_b" && pack_release b
 what='serve-read-fails, the certificate does not verify (row 11)'
@@ -4196,6 +4492,80 @@ expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target" 'serve -
 expect_serve_reads "$what"
 expect_record "$what" failed "$commit_b" null null null
 expect_owned "$what" unchanged
+expect_recording_on "$what"
+expect_served_quietly "$what"
+# The existing mapping is withdrawn on failure even though this invocation made no publication.
+# A release line applied by provisioning counts as owned without an ownership file too.
+for ownership in recorded provisioning; do
+  what="serve-read-fails, the existing $ownership mapping fails TLS"
+  owned=$read_only_line
+  if [[ $ownership == provisioning ]]; then owned=''; fi
+  serve_pi b "$(serve_fixture published)" "$owned"
+  plant_record
+  touch -- "$state/serve-certificate-untrusted"
+  release=b serve_run
+  expect_run "$what" 10 "$removed_line"
+  expect_line_like "$what" "$failed_like"
+  expect_no_output "$what" "$published_line"
+  expect_serve "$what" "$absent_8443"
+  expect_serve_writes "$what" 'serve --https=8443 off'
+  expect_serve_reads "$what"
+  expect_record "$what" failed "$commit_b" null null null
+  expect_owned "$what" unchanged
+  expect_recording_on "$what"
+  expect_served_quietly "$what"
+done
+# Another client can replace an owned mapping between the TLS read and cleanup. The stale record
+# must not authorize removing the replacement. Exercise both another kind and another proxy target.
+for replacement in text proxy; do
+  what="serve-read-fails, an unrelated $replacement replacement during the TLS read"
+  serve_pi b "$(serve_fixture published)" "$read_only_line"
+  plant_record
+  if [[ $replacement == text ]]; then
+    serve_fixture text-8443 >"$state/serve.json.after-serve-read"
+  else
+    serve_fixture published "$at_old_target" >"$state/serve.json.after-serve-read"
+  fi
+  cp -- "$state/serve.json.after-serve-read" "$work_dir/serve.replacement"
+  touch -- "$state/serve-certificate-untrusted"
+  release=b serve_run
+  expect_run "$what" 10
+  expect_line_like "$what" "$failed_like"
+  expect_serve "$what" "$(serve_8443 "$work_dir/serve.replacement")"
+  cmp -s -- "$state/serve.json" "$work_dir/serve.replacement" || fail "$what: cleanup changed the unrelated replacement"
+  expect_serve_writes "$what"
+  expect_serve_reads "$what"
+  expect_record "$what" failed "$commit_b" null null null
+  expect_owned "$what" unchanged
+  expect_recording_on "$what"
+  expect_served_quietly "$what"
+done
+# Cleanup cannot claim success if the state becomes unreadable after a failed TLS read.
+what='serve-read-fails, ownership unreadable after the TLS read'
+serve_pi b "$(serve_fixture published)" "$read_only_line"
+plant_record
+touch -- "$state/serve-certificate-untrusted"
+echo 1 >"$state/serve-exit.after-serve-read"
+release=b serve_run
+expect_run "$what" 10 "$uncertain_line"
+expect_serve "$what" "$release_8443"
+expect_serve_writes "$what"
+expect_serve_reads "$what"
+expect_record "$what" failed "$commit_b" null null null
+expect_owned "$what" unchanged
+expect_recording_on "$what"
+expect_served_quietly "$what"
+# Failed removal of an existing owned line stays non-live and does not restart recording.
+what='serve-read-fails, owned mapping removal fails'
+serve_pi b "$(serve_fixture published)" "$read_only_line"
+touch -- "$state/serve-certificate-untrusted"
+printf 'tailscale serve --https=8443 off\n' >"$state/fail-sudo"
+release=b serve_run
+expect_run "$what" 10 "$unconfirmed_line"
+expect_serve "$what" "$release_8443"
+expect_serve_writes "$what" 'serve --https=8443 off (made to fail)'
+expect_serve_reads "$what"
+expect_record "$what" failed "$commit_b" null null null
 expect_recording_on "$what"
 expect_served_quietly "$what"
 # A responding endpoint still fails when its session list is not an array, or the write answers
@@ -4231,8 +4601,8 @@ expect_run "$what" 10 "ghost-wispr update: installed commit $commit_b (invocatio
 expect_line_like "$what" "$failed_like"
 expect_set_of "$what" b
 expect_verified "$what" b
-expect_serve "$what" "$old_8443"
-expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target" "serve --bg --https=8443 $old_target"
+expect_serve "$what" "$absent_8443"
+expect_serve_writes "$what" "serve --bg --https=8443 $read_only_target" 'serve --https=8443 off'
 expect_serve_reads "$what"
 expect_record "$what" failed "$commit_b" null null null
 expect_owned "$what" unchanged
@@ -4360,6 +4730,53 @@ for condition in unjoined occupied secrets-fail; do
   expect_run "$what, a later timer" 10
   expect_line_like "$what, a later timer" "$occupied_like"
   expect_record "$what, a later timer" occupied "$commit_b" null null null
+done
+# A healthy owned mapping must also remain untouched in the live window, with no TLS claim.
+what='serve-provisioning, a healthy owned mapping'
+serve_pi b "$(serve_fixture published)" "$read_only_line"
+plant_record
+printf '%s %s test-window\n' "$$" "$(lib process_start_ticks "$$")" >"$state/runtime/ghost-wispr-provision-update"
+chmod 0600 "$state/runtime/ghost-wispr-provision-update"
+invocation_id=test-healthy-owned-window release=b serve_run
+expect_run "$what" 0 \
+  'ghost-wispr update: left the read-only endpoint Serve step to the live provisioning run; no endpoint read through Serve ran'
+expect_serve_unchanged "$what"
+expect_serve "$what" "$release_8443"
+expect_serve_writes "$what"
+expect_no_serve_read "$what"
+expect_record "$what" provisioning "$commit_b" null null null
+expect_owned "$what" unchanged
+expect_recording_on "$what"
+expect_served_quietly "$what"
+rm -f -- "$state/runtime/ghost-wispr-provision-update"
+release=b serve_run
+expect_run "$what, after window closure" 0 "$(live_line "$commit_b")"
+expect_serve "$what, after window closure" "$release_8443"
+expect_serve_writes "$what, after window closure"
+expect_serve_reads "$what, after window closure"
+expect_record "$what, after window closure" live "$commit_b" "$commit_b" 2 true
+expect_recording_on "$what, after window closure"
+expect_served_quietly "$what, after window closure"
+# The live window grants a skip only after the backend passes. These assertions fail for a variant
+# that checks provisioning_update_valid before read_only_backend.
+for mode in "${backend_rejections[@]}"; do
+  what="serve-provisioning, a live window with a $mode backend"
+  serve_pi b "$(serve_fixture published)" "$read_only_line"
+  plant_record
+  printf '%s %s test-window\n' "$$" "$(lib process_start_ticks "$$")" >"$state/runtime/ghost-wispr-provision-update"
+  chmod 0600 "$state/runtime/ghost-wispr-provision-update"
+  printf '%s\n' "$mode" >"$state/read-only-mode"
+  invocation_id=test-bad-backend-in-window release=b serve_run
+  expect_run "$what" 10 "$removed_line"
+  expect_line_like "$what" "$backend_down_like"
+  expect_no_output "$what" 'left the read-only endpoint Serve step to the live provisioning run'
+  expect_serve "$what" "$absent_8443"
+  expect_serve_writes "$what" 'serve --https=8443 off'
+  expect_no_serve_read "$what"
+  expect_record "$what" backend-down "$commit_b" null null null
+  expect_owned "$what" unchanged
+  expect_recording_on "$what"
+  expect_served_quietly "$what"
 done
 for stale in killed reused-pid; do
   what="serve-provisioning, a $stale marker does not suppress the next timer"

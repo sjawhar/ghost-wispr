@@ -988,8 +988,10 @@ release run; to keep the Pi on an older release, revert the change on main.
   answer, including its configured read-only listener. A launcher limits each run to 45 minutes.
 - The update publishes the read-only listener through Tailscale Serve on port 8443. It changes only
   that port, refuses an unrelated handler there, and verifies the endpoint through TLS before
-  recording success. A failed Serve read restores that port and leaves the working recorder running.
-  Other Serve differences and provisioning-file differences still produce drift lines.
+  recording success. A failed backend or TLS check removes its owned mapping, including one from
+  an earlier run. It confirms removal and keeps recording running. An earlier mapping returns
+  only after its backend and TLS checks pass. Other Serve and provisioning-file differences still
+  produce drift lines.
 - The Pi's Deepgram key and Dispatch token are in Secret Manager. The update and each start of the
   recorder read them with `ghost-wispr pi-secrets`, and the settings page cannot change the
   Deepgram key (`auth.read_only`).
@@ -1062,6 +1064,13 @@ After each publish attempt, the updater writes `read-only-endpoint.json` in `/op
 The original endpoint's `GET /api/status` serves it as `read_only_endpoint`.
 The record contains the endpoint, release, commit read through Serve, check time, state,
 session count and write-refusal result. It contains no recording text.
+A failed check records a non-live state. The journal says whether owned-mapping removal was confirmed.
+An unreadable state or unconfirmed removal is a failure, never a live result.
+If writing the new record fails, the updater removes the earlier record. If it cannot remove it, it
+overwrites the file in place with a `failed` record, or empties it, so `GET /api/status` serves no
+record, `failed` or `unreadable`, never live. If none of these steps succeeds and reaches the disk,
+the run exits 10 and its journal says that the earlier result is not authoritative. The file can
+then still hold the earlier bytes: the journal line does not change them.
 See the [Pi runbook](docs/pi-setup.md#update-and-inspect) for failure states and rollback.
 
 The first installation from an older updater takes two timer runs. The older updater installs the

@@ -1474,11 +1474,16 @@ Before it changes Serve, the update checks the loopback backend on `127.0.0.1:80
 That listener must report the release commit and `X-Ghost-Wispr-Listener: read-only`.
 An empty session PATCH must get the read-only boundary's fixed `405` refusal.
 An input-validation error from a writable API does not pass this check.
-When a newly installed release fails this backend check, the update restores the previous release.
+A failed backend check removes the current updater-owned mapping, including one recorded by an earlier run.
+When a newly installed recorder fails, the update restores the previous release set.
+It republishes a removed mapping only after the restored verified set passes backend and TLS checks.
+Otherwise port 8443 stays absent until a later successful update.
 
 An unrelated handler on port 8443 is not overwritten. If the port is absent, the update adds its
 entry. It may also replace an entry whose target matches its ownership file, `serve-read-only.line`.
 An entry already equal to the release's line needs no Serve write.
+That matching release line counts as updater-owned even without an ownership file, as provisioning may have applied it.
+A stale ownership file does not authorize removing an unrelated current handler or replacement.
 The update checks that no other Serve setting changed and that port 8443 has no Funnel.
 
 The update then reads the endpoint through Serve at the Pi's own tailnet name.
@@ -1488,9 +1493,13 @@ It uses the system's trusted certificates and checks:
 - `/api/sessions` returns a JSON array. Only its count is recorded.
 - The empty session PATCH gets the boundary's fixed refusal and listener header.
 
-A failed Serve read restores the previous port 8443 entry, or removes the entry this run added.
+A failed Serve read removes the current updater-owned port 8443 mapping, even if this run did not change it.
+The update re-reads Serve to confirm removal and preserve everything outside 8443.
+It never blindly restores an earlier mapping.
+If ownership is unknown or removal cannot be confirmed, the update reports failure, never `live`.
+The journal says whether removal was confirmed or an unverified mapping may remain.
 The verified recorder stays installed. A failure of Serve does not restart or stop recording.
-The run continues its certificate and secret refresh, then exits 10 for the deferred failure.
+The run continues unrelated release, certificate and secret work, then exits 10 for the deferred failure.
 
 The update prints these lines about the endpoint. An unrelated handler is identified only by its
 kind, never its configured value. The lines contain no recording text or raw request-error text:
@@ -1499,17 +1508,35 @@ kind, never its configured value. The lines contain no recording text or raw req
   of <line>, which an earlier run published` when it replaced its own earlier entry
 - `ghost-wispr update: read-only endpoint <endpoint> is live: through Serve it answers commit <commit>,
   a session list of <n> sessions, and the boundary's refusal of a write`
-- `ghost-wispr update: the release's read-only listener at <target> did not answer within 60 s: <why>;
-  Serve is left as it is` (on an install, the rollback line names the same failure)
+- `ghost-wispr update: the release's read-only listener at <target> did not answer within 60 s: <why>`
+  (on an install, the rollback line names the same failure)
 - `ghost-wispr update: Serve: UNKNOWN for the read-only endpoint (...); Serve is left as it is`
 - `ghost-wispr update: Serve's port 8443 holds another handler (<kind>), so the read-only endpoint is
   not published and Serve is left as it is; read the whole setting with: sudo tailscale serve status`
-- `ghost-wispr update: the read-only endpoint failed its check (<what>); Serve's port 8443 is back as
-  it was before this run; the release stays installed`, or `could not restore Serve's port 8443` in
-  place of the middle part
+- `ghost-wispr update: the read-only endpoint failed its check (<what>); the release stays installed`
+- `ghost-wispr update: removed the updater-owned Serve port 8443 mapping and confirmed its absence;
+  everything outside 8443 is unchanged`
+- `ghost-wispr update: Serve port 8443 is confirmed absent`
+- `ghost-wispr update: Serve port 8443 now holds another handler (<kind>); left it unchanged despite
+  any earlier ownership record`
+- `ghost-wispr update: cannot establish ownership of Serve port 8443; no removal ran and an
+  unverified mapping may remain`, with `because serve-read-only.line is unreadable` when that record cannot be read
+- `ghost-wispr update: could not confirm removal of the updater-owned Serve port 8443 mapping with
+  everything outside 8443 unchanged; an unverified mapping may remain`
 - `ghost-wispr update: left the read-only endpoint Serve step to the live provisioning run; no
   endpoint read through Serve ran`
-- `ghost-wispr update: could not write read-only-endpoint.json`
+- `ghost-wispr update: could not write read-only-endpoint.json`, then one of:
+  - `ghost-wispr update: removed any earlier read-only-endpoint.json, so GET /api/status serves no
+    endpoint record`
+  - `ghost-wispr update: could not remove read-only-endpoint.json, so overwrote it in place with a
+    failed record`, or `..., so emptied it in place, which GET /api/status serves as unreadable`.
+    The update writes in place only into a regular file, never through a symlink.
+  - `ghost-wispr update: could not replace, remove or durably overwrite read-only-endpoint.json; its
+    earlier result is not authoritative`. No step succeeded and reached the disk, so the file can
+    still hold the earlier record, `live` included. Treat that record as unknown until a later run
+    replaces it.
+
+  A run whose record write failed never prints the `is live` line, and exits 10.
 
 `/opt/ghost-wispr/read-only-endpoint.json` records the last attempt.
 The original API serves its known fields as `read_only_endpoint` in `GET /api/status`.
@@ -1529,13 +1556,17 @@ Fields for a read that did not run are `null`. The endpoint is also `null` when 
 | --- | --- |
 | `live` | The TLS reads passed, the sessions were counted, and the boundary refused the probe |
 | `occupied` | An unrelated handler holds port 8443. The update changed no Serve entry |
-| `serve-unreadable` | Serve or the device's tailnet name could not be read. The update changed no Serve entry |
-| `provisioning` | This invocation left Serve installation to `provision.sh`. No endpoint read passed |
-| `backend-down` | The installed listener did not pass the backend check. The update changed no Serve entry |
-| `failed` | Publication or a TLS read failed. The update attempted to restore the previous port 8443 setting. The journal says whether restoration succeeded |
-| `unreadable` | The recorder could not read the record or its fields had the wrong shape |
+| `serve-unreadable` | Serve, the ownership record, the device's name or its Tailscale IPv4 address could not be read. Ownership may be unknown. The journal reports any mapping that may remain |
+| `provisioning` | The backend passed within the live provisioning window. This invocation left Serve to `provision.sh` and made no TLS read |
+| `backend-down` | The listener failed backend verification. The update confirmed no owned mapping remains. An unrelated handler is preserved |
+| `failed` | Publication, a TLS read or cleanup failed, or the update could not replace the record and overwrote it in place. The journal says whether removal was confirmed or an unverified mapping may remain |
+| `unreadable` | The recorder could not read the record or its fields had the wrong shape, such as a record the update emptied after a failed replacement |
 
-No `read_only_endpoint` field means that no record exists yet.
+No `read_only_endpoint` field means that no record exists.
+This includes an earlier record removed after a failed replacement.
+A journal line that says the earlier result is not authoritative means that the update could not
+durably replace, remove or overwrite the file. The record that `GET /api/status` serves is then
+unknown, even when it says `live`.
 The first installation from an older updater takes two timer runs.
 The older updater installs the matching binary and configuration.
 The next run uses the new updater and publishes port 8443 without a provisioning command.
@@ -1550,9 +1581,9 @@ An updater invocation that starts in that live window, including one from the ti
 A timer that finishes before the explicit start does not consume the window.
 
 The updater still installs and checks the release, configuration and secrets.
-It also still checks the loopback backend, so `provision.sh` never publishes port 8443 to a
-process that is not this release's read-only listener: a failed backend check fails the run.
-It leaves Serve changes and endpoint reads to provisioning, and records `provisioning`, not `live`.
+It checks the loopback backend before accepting provisioning mode.
+A failed backend check removes the current owned mapping, records failure and fails provisioning before `apply_serve`.
+Only a healthy backend permits the skip: no Serve change, no TLS read, and a `provisioning` record, never `live`.
 `provision.sh` then applies the whole `serve.conf`, including port 8443, and completes the tailnet join.
 
 A timer invocation that starts after the window closes uses the normal backend and TLS checks.

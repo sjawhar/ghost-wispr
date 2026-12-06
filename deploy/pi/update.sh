@@ -11,7 +11,7 @@
 # and the binary, which this script installs and rolls back together, and the five provisioning
 # files: provision.sh, which a person runs, the launcher, the update unit and timer, which it
 # installs, and serve.conf, which it applies whole. This script compares those files and the whole
-# Serve setting, and publishes and restores only serve.conf's 8443 line itself. manifest.json names
+# Serve setting, and publishes or removes only serve.conf's 8443 line itself. manifest.json names
 # each file's SHA-256. deploy.verified records the set this script installed and saw answer its
 # commit last; the .prev copies are that set.
 #
@@ -111,6 +111,9 @@ swapped=() changed_system=() restore_problems='' restore_note=''
 # Print it when found, and finish with exit 10 after the rest of the run, including a held release.
 endpoint_failure=false
 provisioning_update_window=''
+# An owned mapping removed before a failed recorder install may be published again only after the
+# restored, verified set passes the same backend and TLS checks as a normal update.
+rollback_endpoint_line=''
 # A release install whose installed set is not the one deploy.verified lists (a run cut short)
 # keeps no .prev copies, and a rollback of it restores every file that has one (restore_previous).
 restore_all=false
@@ -866,6 +869,7 @@ rollback() {
     restartable "$why"
   fi
   systemctl --user restart ghost-wispr.service || fail "$why; $restore_note but could not restart ghost-wispr.service"
+  restore_read_only
   fail "$why; $restore_note"
 }
 
@@ -1077,17 +1081,24 @@ read_only_backend() {
   return 1
 }
 
-# write_endpoint_record stores only the endpoint and what the read through Serve proved. No read
-# through Serve means null for commit, sessions_counted and write_refused, even when the backend
-# passed. If the device's name cannot be read, endpoint alone is null (state serve-unreadable).
-write_endpoint_record() {
+# endpoint_record_json STATE ENDPOINT COMMIT SESSIONS REFUSED prints the endpoint record. It stores
+# only the endpoint and what the read through Serve proved. No read through Serve means null for
+# commit, sessions_counted and write_refused, even when the backend passed. If the device's name
+# cannot be read, endpoint alone is null (state serve-unreadable).
+endpoint_record_json() {
   local state=$1 endpoint=$2 commit=$3 sessions=$4 refused=$5
   jq -n --arg endpoint "$endpoint" --arg release "$release_commit" --arg commit "$commit" \
     --arg checked "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg state "$state" \
     --argjson sessions "$sessions" --argjson refused "$refused" \
     '{endpoint: (if $endpoint == "" then null else $endpoint end), release: $release,
       commit: (if $commit == "" then null else $commit end), checked_at: $checked, state: $state,
-      sessions_counted: $sessions, write_refused: $refused}' >"$stage/read-only-endpoint.json" \
+      sessions_counted: $sessions, write_refused: $refused}'
+}
+
+# write_endpoint_record STATE ENDPOINT COMMIT SESSIONS REFUSED puts this run's record in place by
+# durable_rename. On failure, the caller runs endpoint_record_failed ENDPOINT.
+write_endpoint_record() {
+  endpoint_record_json "$@" >"$stage/read-only-endpoint.json" \
     && chmod 0644 "$stage/read-only-endpoint.json" \
     && durable_rename "$stage/read-only-endpoint.json" "$DEPLOY_DIR/read-only-endpoint.json"
 }
@@ -1097,24 +1108,123 @@ write_endpoint_record() {
 endpoint_not_published() {
   printf 'ghost-wispr update: %s\n' "$3" >&2
   endpoint_failure=true
-  write_endpoint_record "$1" "$2" '' null null || endpoint_record_failed
+  write_endpoint_record "$1" "$2" '' null null || endpoint_record_failed "$2"
 }
 
-# publish_read_only [install] owns only serve.conf's 8443 line. It runs after a new recorder answered
-# its commit, before write_verified, and before a current or held release's refresh, which secrets
-# failures can end. Only a new release's failed backend rolls the set back: no Serve write ran yet.
-# Failures of Serve itself restore this run's one-port change and keep the release. Reinstalling an
-# older recorder would not repair Serve, and would make a Serve fault stop every later release.
-publish_read_only() {
-  local installing=${1:-} lines line='' target self='' device='' address='' endpoint=''
-  local before after before_outside after_outside state record_state owned='' changed=false problem=''
-  local commit='' sessions=null refused=null good=true port_restored=true
-  lines=$(serve_conf_lines "$set_dir/serve.conf") || lines=''
+# release_read_only_line prints the release's one read-only Serve line, or nothing for a release
+# without this listener.
+release_read_only_line() {
+  local lines line
+  lines=$(serve_conf_lines "$set_dir/serve.conf") || return 1
   while IFS= read -r line; do
-    [[ $line == '8443 '* ]] && break
-    line=''
+    if [[ $line == '8443 '* ]]; then
+      printf '%s\n' "$line"
+      return 0
+    fi
   done <<<"$lines"
-  # A release whose serve.conf names no 8443 line has no read-only listener to publish.
+}
+
+# withdraw_read_only LINE DEVICE re-reads Serve and ownership before removing a mapping. Exactly the
+# release line counts as owned too, since provisioning applies it without an ownership file.
+# An unrelated replacement is never removed, even under a stale ownership file. A failed command
+# may have taken effect before its timeout: only the resulting state confirms removal.
+# Return 1 for an unreadable initial state, 2 for an unconfirmed removal, and 0 when no owned mapping
+# remains. withdrawn_line names a mapping this call removed and confirmed absent.
+withdraw_read_only() {
+  local line=$1 device=$2 owned='' before after state outside after_outside ownership_unreadable=false
+  withdrawn_line=''
+  if ! owned=$(cat -- "$DEPLOY_DIR/serve-read-only.line" 2>/dev/null); then
+    owned=''
+    if [[ -e $DEPLOY_DIR/serve-read-only.line || -L $DEPLOY_DIR/serve-read-only.line ]]; then
+      ownership_unreadable=true
+    fi
+  fi
+  if [[ -z $device ]] \
+    || ! before=$(timeout 10s sudo -n tailscale serve status --json 2>/dev/null) \
+    || ! state=$(serve_port_state "$before" "$device" "$line" "$owned") \
+    || ! outside=$(serve_without_port "$before" 8443); then
+    printf 'ghost-wispr update: cannot establish ownership of Serve port 8443; no removal ran and an unverified mapping may remain\n' >&2
+    return 1
+  fi
+  case $state in
+    absent)
+      printf 'ghost-wispr update: Serve port 8443 is confirmed absent\n' >&2
+      return 0
+      ;;
+    other*)
+      if $ownership_unreadable; then
+        printf 'ghost-wispr update: cannot establish ownership of Serve port 8443 because serve-read-only.line is unreadable; no removal ran and an unverified mapping may remain\n' >&2
+        return 1
+      fi
+      printf 'ghost-wispr update: Serve port 8443 now holds another handler (%s); left it unchanged despite any earlier ownership record\n' "${state#other }" >&2
+      return 0
+      ;;
+  esac
+  timeout 30s sudo -n tailscale serve --https=8443 off >/dev/null 2>&1 || true
+  if ! after=$(timeout 10s sudo -n tailscale serve status --json 2>/dev/null) \
+    || [[ $(serve_port_state "$after" "$device" "$line" "$owned") != absent ]] \
+    || ! after_outside=$(serve_without_port "$after" 8443) || [[ $outside != "$after_outside" ]]; then
+    printf 'ghost-wispr update: could not confirm removal of the updater-owned Serve port 8443 mapping with everything outside 8443 unchanged; an unverified mapping may remain\n' >&2
+    return 2
+  fi
+  if [[ $state == release ]]; then withdrawn_line=$line; else withdrawn_line=$owned; fi
+  printf 'ghost-wispr update: removed the updater-owned Serve port 8443 mapping and confirmed its absence; everything outside 8443 is unchanged\n' >&2
+}
+
+# unverified_read_only LINE INSTALLING withdraws before a failed backend or recorder installation
+# can roll back or continue other work. Write the non-live record before rollback, whose failure or
+# busy-recorder guard can end the run. Never leave an earlier live record authoritative.
+unverified_read_only() {
+  local withdrawn_line=''
+  local line=$1 installing=$2 self device='' endpoint='' cleanup=0 record_state=backend-down
+  if self=$(timeout 10s tailscale status --self --json 2>/dev/null); then
+    device=$(device_tailnet_name "$self") || device=''
+  fi
+  [[ -z $device ]] || endpoint=https://$device:8443
+  withdraw_read_only "$line" "$device" || cleanup=$?
+  case $cleanup in
+    1) record_state='serve-unreadable' ;;
+    2) record_state=failed ;;
+  esac
+  if [[ $installing == install ]]; then rollback_endpoint_line=$withdrawn_line; fi
+  endpoint_failure=true
+  write_endpoint_record "$record_state" "$endpoint" '' null null || endpoint_record_failed "$endpoint"
+}
+
+# rollback_new_recorder handles failures after a recorder restart was attempted. Remove its
+# unverified owned mapping before rollback's status guard, which may have to leave it running.
+rollback_new_recorder() {
+  local line
+  line=$(release_read_only_line) || line=''
+  if [[ -n $line ]]; then unverified_read_only "$line" install; fi
+  rollback "$1"
+}
+
+# restore_read_only never blindly restores a mapping removed before rollback. Only the commit of a
+# restored verified set can authorize republication, through the normal backend and TLS checks.
+# A missing/unverified previous set leaves the port absent and the failure record non-live.
+restore_read_only() {
+  local line=$rollback_endpoint_line verified_line
+  rollback_endpoint_line=''
+  [[ -n $line ]] || return 0
+  if ! installed_set_is_verified; then
+    printf 'ghost-wispr update: left Serve port 8443 absent because the restored set is not verified\n' >&2
+    return 0
+  fi
+  IFS= read -r verified_line <"$VERIFIED" || return 0
+  release_commit=${verified_line#commit }
+  publish_read_only '' "$line"
+}
+
+# publish_read_only [install] [LINE] owns only serve.conf's 8443 line and a recorded earlier line.
+# It runs before write_verified on install and before a current or held release's refresh.
+# A failed backend removes owned mappings before rolling a new recorder back. Serve-only failures
+# also remove owned mappings, but keep the release: reinstalling an older recorder cannot fix Serve.
+publish_read_only() {
+  local installing=${1:-} line=${2:-} target self='' device='' address='' endpoint=''
+  local before after before_outside after_outside state owned='' problem='' withdrawn_line=''
+  local commit='' sessions=null refused=null good=true
+  if [[ -z $line ]]; then line=$(release_read_only_line) || line=''; fi
   [[ -n $line ]] || return 0
   target=${line#8443 }
   if self=$(timeout 10s tailscale status --self --json 2>/dev/null); then
@@ -1123,21 +1233,18 @@ publish_read_only() {
   fi
   [[ -z $device ]] || endpoint=https://$device:8443
   if ! read_only_backend "$target"; then
+    printf "ghost-wispr update: the release's read-only listener at %s did not answer within 60 s: %s\n" "$target" "$BACKEND_PROBLEM" >&2
+    unverified_read_only "$line" "$installing"
     if [[ $installing == install ]]; then
       rollback "the new release's read-only listener at $target did not answer within 60 s: $BACKEND_PROBLEM"
     fi
-    # An unreadable name cannot supply the endpoint of any other state.
-    record_state=backend-down
-    [[ -n $device ]] || record_state='serve-unreadable'
-    endpoint_not_published "$record_state" "$endpoint" \
-      "the release's read-only listener at $target did not answer within 60 s: $BACKEND_PROBLEM; Serve is left as it is"
     return 0
   fi
   if provisioning_update_valid; then
     # The release still had to start and prove its own read-only backend above. Provisioning owns
     # the full Serve application and the tailnet join below its synchronous update start, so a
     # Serve read here would prevent it from repairing exactly the state it was asked to repair.
-    write_endpoint_record provisioning "$endpoint" '' null null || endpoint_record_failed
+    write_endpoint_record provisioning "$endpoint" '' null null || endpoint_record_failed "$endpoint"
     printf 'ghost-wispr update: left the read-only endpoint Serve step to the live provisioning run; no endpoint read through Serve ran\n'
     return 0
   fi
@@ -1156,7 +1263,7 @@ publish_read_only() {
     return 0
   fi
   if [[ $state != release ]]; then
-    changed=true
+    # A command that times out can still have installed the line. Cleanup always re-reads Serve.
     if ! timeout 30s sudo -n tailscale serve --bg --https=8443 "$target" >/dev/null 2>&1; then
       problem='could not publish port 8443'
     else
@@ -1195,37 +1302,47 @@ publish_read_only() {
   fi
   if [[ -n $problem ]]; then
     endpoint_failure=true
-    if $changed; then
-      if [[ $state == absent ]]; then
-        timeout 30s sudo -n tailscale serve --https=8443 off >/dev/null 2>&1 || true
-      else
-        timeout 30s sudo -n tailscale serve --bg --https=8443 "${owned#8443 }" >/dev/null 2>&1 || true
-      fi
-      # A failed write may have changed nothing, or may have taken effect before its timeout.
-      # Judge the restore by what Serve holds now, not by the command's exit.
-      if after=$(timeout 10s sudo -n tailscale serve status --json 2>/dev/null) \
-        && [[ $(serve_port_state "$after" "$device" "$line" "$owned") == "$state" ]]; then
-        port_restored=true
-      else
-        port_restored=false
-      fi
-    fi
-    if $port_restored; then
-      printf "ghost-wispr update: the read-only endpoint failed its check (%s); Serve's port 8443 is back as it was before this run; the release stays installed\n" "$problem" >&2
-    else
-      printf "ghost-wispr update: the read-only endpoint failed its check (%s); could not restore Serve's port 8443; the release stays installed\n" "$problem" >&2
-    fi
-    write_endpoint_record failed "$endpoint" "$commit" "$sessions" "$refused" || endpoint_record_failed
+    printf 'ghost-wispr update: the read-only endpoint failed its check (%s); the release stays installed\n' "$problem" >&2
+    withdraw_read_only "$line" "$device" || true
+    write_endpoint_record failed "$endpoint" "$commit" "$sessions" "$refused" || endpoint_record_failed "$endpoint"
     return 0
   fi
-  write_endpoint_record live "$endpoint" "$commit" "$sessions" "$refused" || endpoint_record_failed
+  # The journal claims live only when the live record is in place.
+  if ! write_endpoint_record live "$endpoint" "$commit" "$sessions" "$refused"; then
+    endpoint_record_failed "$endpoint"
+    return 0
+  fi
   printf "ghost-wispr update: read-only endpoint %s is live: through Serve it answers commit %s, a session list of %s sessions, and the boundary's refusal of a write\n" \
     "$endpoint" "$commit" "$sessions"
 }
 
+# endpoint_record_failed ENDPOINT: write_endpoint_record could not put this run's record in place,
+# and an earlier record must not stay this run's result. It tries, in order:
+# 1. remove the record (durable_remove): GET /api/status then serves no record;
+# 2. for a regular file alone, overwrite it in place with a failed record, or else empty it, and
+#    sync it: GET /api/status serves failed or unreadable, and a cut-off write reads as unreadable.
+#    It never writes through a symlink or into any other kind of file.
+# When every attempt fails, it says that the earlier result is not authoritative, and claims no
+# invalidation: it cannot change bytes that it cannot write. The run ends with exit 10 either way.
 endpoint_record_failed() {
+  local record=$DEPLOY_DIR/read-only-endpoint.json
   endpoint_failure=true
   printf 'ghost-wispr update: could not write read-only-endpoint.json\n' >&2
+  if durable_remove "$record"; then
+    printf 'ghost-wispr update: removed any earlier read-only-endpoint.json, so GET /api/status serves no endpoint record\n' >&2
+    return 0
+  fi
+  if [[ -f $record && ! -L $record ]]; then
+    if endpoint_record_json failed "${1:-}" '' null null 2>/dev/null >"$record" && sync -- "$record"; then
+      printf 'ghost-wispr update: could not remove read-only-endpoint.json, so overwrote it in place with a failed record\n' >&2
+      return 0
+    fi
+    if : 2>/dev/null >"$record" && sync -- "$record"; then
+      printf 'ghost-wispr update: could not remove read-only-endpoint.json, so emptied it in place, which GET /api/status serves as unreadable\n' >&2
+      return 0
+    fi
+  fi
+  printf 'ghost-wispr update: could not replace, remove or durably overwrite read-only-endpoint.json; its earlier result is not authoritative\n' >&2
 }
 
 print_installed_certificate() {
@@ -1355,9 +1472,9 @@ install_release() {
   # A session or a call that started during the swap or the reloads stops the run here, with the
   # previous release's files back.
   leave_if_busy_before_restart
-  systemctl --user restart ghost-wispr.service || rollback "the new release did not start"
+  systemctl --user restart ghost-wispr.service || rollback_new_recorder "the new release did not start"
   wait_for_commit "$release_commit" \
-    || rollback "the new release did not answer /api/version with commit $release_commit and /api/status with a status it could read within 120 s"
+    || rollback_new_recorder "the new release did not answer /api/version with commit $release_commit and /api/status with a status it could read within 120 s"
   publish_read_only install
   write_verified || fail "the new release runs, but $VERIFIED could not be written; the next run installs it again"
   durable_remove "$OLD_VERIFIED"

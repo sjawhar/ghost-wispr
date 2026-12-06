@@ -233,13 +233,13 @@ const readOnlyEndpointFile = "read-only-endpoint.json"
 // readOnlyEndpointLimit bounds the record's read: it is a few hundred bytes.
 const readOnlyEndpointLimit = 64 << 10
 
-// readOnlyEndpointStates are the record's states: the read through Serve
-// passed (live); another handler holds port 8443 (occupied); Serve or the
-// unit's tailnet name could not be read (serve-unreadable); the release's
-// read-only listener did not answer as this release's (backend-down); the
-// publication or the read through Serve failed, and the update put port 8443
-// back (failed); the update ran within provision.sh's live start window,
-// which leaves Serve to provisioning, and made no read (provisioning).
+// readOnlyEndpointStates describe the last endpoint check: passed (live),
+// an unrelated 8443 handler (occupied), unreadable Serve, ownership record or device identity
+// (serve-unreadable), a rejected backend with no owned mapping left
+// (backend-down), or failed publication, TLS verification, cleanup or record replacement (failed).
+// Cleanup failure is never live. The updater reports whether removal was
+// confirmed and preserves unrelated handlers. Only a healthy backend within
+// provision.sh's live window permits a skip with no TLS read (provisioning).
 var readOnlyEndpointStates = []string{"live", "occupied", "serve-unreadable", "backend-down", "failed", "provisioning"}
 
 // readOnlyEndpointUnreadable is the state GET /api/status serves, alone, for
