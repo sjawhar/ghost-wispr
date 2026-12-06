@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net"
 	"net/url"
 	"os"
 	"slices"
@@ -328,6 +329,13 @@ type Config struct {
 	MicDevice             string   `yaml:"mic_device"` // the sound card the microphone opens, by its ALSA id or name; empty opens the default input
 	GDriveFolderID        string   `yaml:"gdrive_folder_id"`
 	GoogleCredentialsFile string   `yaml:"google_credentials_file"`
+	// ReadOnlyAddr is the read-only listener's address (README "API"): the
+	// recorder serves recording reads alone there, for Tailscale Serve to
+	// publish to private pods. Empty starts no such listener. Only the
+	// release config sets it: neither a settings save nor the local
+	// settings file can, and GET /api/config does not echo it. Load refuses
+	// an address off the loopback (validateReadOnlyAddr).
+	ReadOnlyAddr string `yaml:"read_only_addr"`
 	// Providers names each model provider once: its endpoint, wire API and
 	// sign-in. Each role's provider/model names one of them. A file that
 	// names none gets defaultProviders.
@@ -476,6 +484,10 @@ func loadConfig(path string, envFile map[string]string) (l loaded, err error) {
 	if err != nil {
 		return loaded{cfg: release}, err
 	}
+	// read_only_addr is the release file's alone: no local settings file
+	// sets it. It is kept before validate clears an address it refuses in
+	// the release config, so the running config's validate warns of it.
+	readOnlyAddr := release.ReadOnlyAddr
 	// The effective release config: the release file over the defaults, as a
 	// config file. The local settings file merges over it key by key. It
 	// holds no provider default: a Vertex AI provider with no project must
@@ -504,11 +516,16 @@ func loadConfig(path string, envFile map[string]string) (l loaded, err error) {
 		if data, fileData, l.localSettings, l.localSettingsErr = applyLocalSettings(localPath, baseData, releaseData); l.localSettingsErr != nil {
 			l.warnings = append(l.warnings, localSettingsWarning(localPath, l.localSettingsErr))
 		}
+		if _, set := l.localSettings[readOnlyAddrKey]; set {
+			delete(l.localSettings, readOnlyAddrKey)
+			l.warnings = append(l.warnings, fmt.Sprintf("%s sets %s, which only the release config sets; the setting is not applied.", localPath, readOnlyAddrKey))
+		}
 	}
 	cfg, err := decodeEffectiveConfig(data)
 	if err != nil {
 		return loaded{cfg: cfg}, fmt.Errorf("parse config file: %w", err)
 	}
+	cfg.ReadOnlyAddr = readOnlyAddr
 	l.warnings = append(l.warnings, deprecatedEnvoyConfigWarnings(fileData)...)
 	l.warnings = append(l.warnings, removedSettingWarnings(fileData)...)
 
@@ -957,7 +974,32 @@ func validate(cfg *Config) []string {
 	warnings = append(warnings, validateAuth(&cfg.Auth)...)
 	warnings = append(warnings, validateCall(&cfg.Call)...)
 	warnings = append(warnings, validateJitterTarget(&cfg.Call)...)
+	warnings = append(warnings, validateReadOnlyAddr(cfg)...)
 	return warnings
+}
+
+// readOnlyAddrKey is the read-only listener's setting.
+const readOnlyAddrKey = "read_only_addr"
+
+// validateReadOnlyAddr refuses, with a warning, a read-only listener address
+// that is not 127.0.0.1 or ::1 with a port, and leaves the setting empty, so
+// no read-only listener starts and recording goes on. The listener has no
+// authorization of its own: off the loopback, any device that reaches the Pi
+// would reach it without Tailscale Serve, which publishes it to the tailnet
+// alone. localhost is refused too: a name resolves through the system, not
+// surely to the loopback. Port 0 is refused: Serve's line names a fixed port.
+func validateReadOnlyAddr(cfg *Config) []string {
+	if cfg.ReadOnlyAddr == "" {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(cfg.ReadOnlyAddr)
+	n, portErr := strconv.Atoi(port)
+	if err == nil && (host == "127.0.0.1" || host == "::1") && portErr == nil && strconv.Itoa(n) == port && n > 0 && n <= 65535 {
+		return nil
+	}
+	warning := fmt.Sprintf("Invalid %s %q — it must be a loopback address with a port, 127.0.0.1:<port> or [::1]:<port>; no read-only listener starts.", readOnlyAddrKey, cfg.ReadOnlyAddr)
+	cfg.ReadOnlyAddr = ""
+	return []string{warning}
 }
 
 // validateAuth leaves out, with a warning, each authorization row that

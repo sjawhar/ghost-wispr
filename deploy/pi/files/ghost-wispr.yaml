@@ -4,6 +4,11 @@ silence_timeout: 300s
 # The address tailscale serve publishes (provision.sh TAILSCALE_HOSTNAME): the web UI accepts
 # requests from pages there, and Envoy events link to sessions under it.
 public_url: https://ghost-wispr.tail12ec1c.ts.net
+# The read-only recording endpoint's listener (README "API"): the recorder serves recording reads
+# alone here, on the loopback, with no authorization of its own; its route list is the boundary.
+# The nightly update (update.sh) publishes it through tailscale serve at TLS port 8443, the 8443
+# line of serve.conf, so no other process on the Pi may use port 8090.
+read_only_addr: 127.0.0.1:8090
 # The API's authorization (README "API"): before any route runs, each request's principal, the
 # first of the Pi itself, the Google account of an ID token for public_url, and a member's
 # Tailscale login, is checked against these rows. Until enforce is true, a request the rows would

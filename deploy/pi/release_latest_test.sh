@@ -453,13 +453,14 @@ check_refusals() {
 # --- The checks of the jobs.
 
 # check_jobs WORKFLOW: the latest job needs the release job and the publish job, runs when the
-# publish job runs, and alone waits for its other runs, in the group release-latest, and lets a
-# running one finish. It stops after 10 minutes, and may write contents. It checks out main's whole
+# publish job runs, and alone of main's jobs waits for its other runs, in the group release-latest,
+# and lets a running one finish; the one other group is the deploy-rehearsal job's, which runs on
+# pull requests alone. It stops after 10 minutes, and may write contents. It checks out main's whole
 # history at the workflow's own commit and keeps no token there, and its step gets the release
 # job's tag, the publish job's commit, the repository and the token. The run list names the commit
 # that each run of main releases.
 check_jobs() {
-  local wf=$1 publish job step value want key
+  local wf=$1 publish job step value want key rehearsal
   publish=$(job_block "$wf" publish) || why 'release.yml has no publish job' || return 1
   job=$(job_block "$wf" latest) || why 'release.yml has no latest job' || return 1
   value=$(job_needs "$job")
@@ -472,8 +473,20 @@ check_jobs() {
   [[ $value == $'    concurrency:\n      group: release-latest\n      cancel-in-progress: false' ]] \
     || why "the latest job's concurrency is [${value//$'\n'/ }], not the group release-latest with cancel-in-progress: false" || return 1
   # A publish job that waits for another run could be cancelled while it waits, and its commit would
-  # have no release.
-  [[ $(grep -c '^ *concurrency:' "$wf") == 1 ]] || why 'release.yml sets concurrency: outside the latest job' || return 1
+  # have no release. So release.yml sets concurrency: in two jobs alone: the latest job, and the
+  # deploy-rehearsal job (deploy/pi/rehearse.sh), whose group is allowed because that job runs on
+  # pull requests alone: no run of main (its release, publish and latest jobs) ever waits for that
+  # group or is cancelled by it.
+  [[ $(grep -c '^ *concurrency:' "$wf") == 2 ]] \
+    || why 'release.yml sets concurrency: outside the latest job and the deploy-rehearsal job' || return 1
+  rehearsal=$(job_block "$wf" deploy-rehearsal) || why 'release.yml has no deploy-rehearsal job' || return 1
+  value=$(job_key "$rehearsal" concurrency) || why 'the deploy-rehearsal job sets no concurrency: of its own' || return 1
+  # The rehearsal's group must be its own, so main's latest job never waits behind a rehearsal.
+  [[ $value != *release-latest* ]] \
+    || why "the deploy-rehearsal job's concurrency names release-latest: [${value//$'\n'/ }]" || return 1
+  value=$(job_key "$rehearsal" if) || value=
+  [[ $value == "    if: github.event_name == 'pull_request'" ]] \
+    || why "the deploy-rehearsal job runs on [${value#    }], not on pull requests alone" || return 1
   value=$(job_key "$job" timeout-minutes) || value=
   [[ $value == '    timeout-minutes: 10' ]] \
     || why "the latest job has [${value# *}], not timeout-minutes: 10, so a run that hangs could hold the others for hours" || return 1

@@ -247,6 +247,38 @@ var voiceExchangeSchema = map[string]any{
 	},
 }
 
+// readOnlyEndpointSchema is GET /api/status's read_only_endpoint: the
+// record readOnlyEndpointStatus serves.
+var readOnlyEndpointSchema = map[string]any{
+	"type":        "object",
+	"description": "The nightly update's last read of the read-only recording endpoint through Tailscale Serve, as deploy/pi/update.sh records it in read-only-endpoint.json beside the config file, read at each request. Absent while there is no record; {\"state\": \"unreadable\"} alone for a record of another shape. It holds no recording text and no error text.",
+	"properties": map[string]any{
+		"endpoint": map[string]any{
+			"type":        []string{"string", "null"},
+			"description": "The endpoint, https://<the unit's tailnet name>:8443; null when the update could not read the unit's tailnet name (state serve-unreadable)",
+		},
+		"release": map[string]any{"type": "string", "description": "The commit of the release the update run installed or found"},
+		"commit": map[string]any{
+			"type":        []string{"string", "null"},
+			"description": "The commit the endpoint's /api/version reported through Serve; null when no read through Serve ran",
+		},
+		"checked_at": map[string]any{"type": "string", "format": "date-time", "description": "When the update read, in UTC"},
+		"state": map[string]any{
+			"type":        "string",
+			"enum":        append(slices.Clone(readOnlyEndpointStates), readOnlyEndpointUnreadable),
+			"description": "live: TLS reads through Serve proved the release commit, session count and fixed write refusal. occupied: an unrelated handler holds port 8443 and was preserved. serve-unreadable: Serve, its ownership record, the device's tailnet name or its Tailscale IPv4 address could not be read. Ownership may be unknown. backend-down: the backend failed verification and no updater-owned mapping remains. failed: publication, TLS verification, cleanup or the replacement of this record failed. For failed and serve-unreadable, the journal reports whether removal was confirmed or an unverified mapping may remain. Cleanup removes only an owned mapping, including a matching earlier-run or provisioning entry. An unrelated replacement is preserved despite a stale ownership record. An earlier mapping returns only after backend and TLS verification. provisioning: a healthy backend passed within provision.sh's live window. No Serve change or TLS read ran, and commit, sessions_counted and write_refused are null. unreadable: the record is not of this shape, such as a record the update emptied after a failed replacement",
+		},
+		"sessions_counted": map[string]any{
+			"type":        []string{"integer", "null"},
+			"description": "How many sessions the read of /api/sessions through Serve listed; null when that read did not run",
+		},
+		"write_refused": map[string]any{
+			"type":        []string{"boolean", "null"},
+			"description": "Whether the boundary refused the update's write probe, a PATCH that changes nothing even where writes are admitted, with its fixed 405 refusal; null when no probe ran",
+		},
+	},
+}
+
 // callStatusSchema is GET /api/status's call object, as call.Status gives it
 // (C5).
 var callStatusSchema = map[string]any{
@@ -323,7 +355,7 @@ func OpenAPISpec() map[string]any {
 		"openapi": "3.1.0",
 		"info": map[string]any{
 			"title":       "Ghost Wispr API",
-			"description": "REST API for Ghost Wispr meeting transcription and summarization. One authorization admits each request before any route runs (README \"Who may use the API\"): every route but /call admits the unit itself and a member's own device through Tailscale Serve, with no credential, and an agent or a service by a Google ID token for public_url of an account the table names (bearerAuth); /call admits only the call pools' accounts, also by that token. A unit that sets GHOST_WISPR_AUTH_TOKEN also takes Basic auth (basicAuth), before the table. Every POST, PATCH, PUT and DELETE, and the /ws and /call WebSocket handshakes, whose Origin header names another site (or null) gets 403: only the host the request came to and the unit's public_url are accepted. A request with no Origin header, such as curl's, is accepted.",
+			"description": "REST API for Ghost Wispr meeting transcription and summarization. On the original API listener, one authorization admits each request before any route runs (README \"Who may use the API\"): every route but /call admits the unit itself and a member's own device through Tailscale Serve, with no credential, and an agent or a service by a Google ID token for public_url of an account the table names (bearerAuth); /call admits only the call pools' accounts, also by that token. A unit that sets GHOST_WISPR_AUTH_TOKEN also takes Basic auth (basicAuth), before the table. Every POST, PATCH, PUT and DELETE, and the /ws and /call WebSocket handshakes, whose Origin header names another site (or null) gets 403: only the host the request came to and the unit's public_url are accepted. A request with no Origin header, such as curl's, is accepted. The separate read-only recording endpoint on TLS port 8443 uses its recording-read route list instead of these identity and Origin checks. It refuses every write, upgrade, unlisted route and request from the call pools' subnet, and semantic search answers 501. Its responses have X-Ghost-Wispr-Listener: read-only (README \"The read-only recording endpoint\").",
 			"version":     "1.0.0",
 		},
 		"servers": []map[string]any{
@@ -1294,7 +1326,7 @@ func OpenAPISpec() map[string]any {
 								"application/json": map[string]any{
 									"schema": map[string]any{
 										"type":       "object",
-										"properties": map[string]any{"call": callStatusSchema},
+										"properties": map[string]any{"call": callStatusSchema, "read_only_endpoint": readOnlyEndpointSchema},
 									},
 								},
 							},

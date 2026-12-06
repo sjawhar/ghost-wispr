@@ -11,6 +11,7 @@ import (
 	"log"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -2125,6 +2126,16 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// while it starts then shuts the recorder down cleanly.
 	sig := make(chan os.Signal, 1)
 	served := serveHTTP(httpServer, sig, syscall.SIGINT, syscall.SIGTERM)
+	// The read-only listener (read_only_addr), which Tailscale Serve
+	// publishes at port 8443 for private pods, serves recording reads alone.
+	// A listen that fails warns, and the recorder records on: the main
+	// listener above still controls the unit, which is why only its failure
+	// stops the recorder.
+	var readOnlyServer *http.Server
+	if cfg.ReadOnlyAddr != "" {
+		readOnlyServer = newReadOnlyServer(cfg.ReadOnlyAddr, server.ReadOnlyHandler(store, controlHooks, healthChecker, appLogger, cfgStore), appLogger)
+		serveReadOnly(readOnlyServer, warningRegistry, appLogger)
+	}
 
 	go deletion.recoverAtStart(ctx, deletionDrive, warningRegistry)
 
@@ -2182,7 +2193,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		// No request runs once the stop waits for the store's work: a request
 		// after it (a manual start or end, a merge, a delete) would start
 		// work the stop has already refused or no longer waits for.
-		stopServing:   func(ctx context.Context) { stopServing(ctx, httpServer, httpShutdownWait) },
+		stopServing:   func(ctx context.Context) { stopServingAll(ctx, httpShutdownWait, httpServer, readOnlyServer) },
 		stopStoreWork: func(ctx context.Context) { recovery.stop(ctx, manager, lifecyclePublishWait) },
 		stopDevices: func(ctx context.Context, micLoopsEnded bool) {
 			if dgStop != nil {
@@ -2224,6 +2235,80 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	case <-time.After(time.Second):
 		slog.Warn("the authorization's last AUTH-COUNT was not written within 1 s of the stop")
 	}
+}
+
+// readOnlyHeaderWait bounds the read-only listener's wait for a request's
+// header, and readOnlyIdleWait its wait for the next request on a kept-alive
+// connection. The main listener sets neither; this one is reachable from pods,
+// and a client that sends slowly or not at all must not hold a connection for
+// ever: with no idle bound, net/http clears the read deadline between
+// requests, and the header bound starts only once the next request begins.
+const (
+	readOnlyHeaderWait = 10 * time.Second
+	readOnlyIdleWait   = 2 * time.Minute
+)
+
+// readOnlyListenerWarningKey is GET /api/status's warning of a read-only
+// listener that did not start or stopped.
+const readOnlyListenerWarningKey = "read-only-listener"
+
+// newReadOnlyServer is the read-only listener's server at addr, with
+// handler. Its ErrorLog (readOnlyErrorLog) keeps net/http's own reports out
+// of the logs.
+func newReadOnlyServer(addr string, handler http.Handler, logger *slog.Logger) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: readOnlyHeaderWait,
+		IdleTimeout:       readOnlyIdleWait,
+		ErrorLog:          log.New(readOnlyErrorLog{logger: logger}, "", 0),
+	}
+}
+
+// readOnlyErrorLog is the read-only server's ErrorLog. net/http writes there
+// what it reports about a connection or a request, such as a handler's panic
+// value, which can hold text a caller sent. /api/logs serves the app log to
+// any caller of the main listener, and every member who logs in to the Pi
+// reads the journal, so it drops net/http's text and logs one fixed line.
+type readOnlyErrorLog struct{ logger *slog.Logger }
+
+func (l readOnlyErrorLog) Write(p []byte) (int, error) {
+	l.logger.Warn("read-only listener: net/http reported an error", "operation", "serve_read_only")
+	return len(p), nil
+}
+
+// serveReadOnly listens at srv's address and serves there until srv shuts
+// down. A listen that fails, as when another process holds the address,
+// does not stop the recorder: recording goes on, and GET /api/status warns,
+// naming the address and the error, until a start listens. A serve that ends
+// with an error warns the same way.
+func serveReadOnly(srv *http.Server, warnings *warningsRegistry, logger *slog.Logger) {
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		warnings.Set(readOnlyListenerWarningKey, fmt.Sprintf("The read-only listener did not start on %s: %v. Recording goes on; the read-only endpoint answers nothing until the recorder starts with that address free.", srv.Addr, err))
+		logger.Warn("the read-only listener did not start; recording goes on", "operation", "serve_read_only", "address", srv.Addr, "error", err)
+		return
+	}
+	logger.Info("read-only listener available", "operation", "serve_read_only", "address", srv.Addr)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			warnings.Set(readOnlyListenerWarningKey, fmt.Sprintf("The read-only listener on %s stopped: %v. Recording goes on; the read-only endpoint answers nothing until the recorder starts again.", srv.Addr, err))
+			logger.Warn("the read-only listener stopped; recording goes on", "operation", "serve_read_only", "address", srv.Addr, "error", err)
+		}
+	}()
+}
+
+// stopServingAll runs stopServing for each server at once, each within wait,
+// and returns once every one has stopped. A nil server, the read-only
+// listener's when read_only_addr is empty, is skipped.
+func stopServingAll(ctx context.Context, wait time.Duration, servers ...*http.Server) {
+	var wg sync.WaitGroup
+	for _, srv := range servers {
+		if srv != nil {
+			wg.Go(func() { stopServing(ctx, srv, wait) })
+		}
+	}
+	wg.Wait()
 }
 
 // micStreamer is the capture device the mic loop drives. Open opens a fresh

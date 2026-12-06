@@ -306,14 +306,7 @@ func Handler(staticFS fs.FS, hub *Hub, store SessionStore, controls *ControlHook
 
 func HandlerWithLogger(staticFS fs.FS, hub *Hub, store SessionStore, controls *ControlHooks, authToken string, healthChecker HealthChecker, logger *slog.Logger, embeddingClient embedding.Client, cfgStore ...*config.Store) (http.Handler, error) {
 	moduleLogger := logging.WithModule(logger, "server")
-	if healthChecker == nil {
-		healthChecker = &DefaultHealthChecker{}
-	}
-	mux := http.NewServeMux()
-	var routes routeMux = mux
-	if controls != nil && controls.RouteHandler != nil {
-		routes = handledRoutes{mux: mux, handler: controls.RouteHandler}
-	}
+	mux, routes, healthChecker := newHandlerRoutes(controls, healthChecker)
 
 	var cs *config.Store
 	if len(cfgStore) > 0 {
@@ -391,6 +384,21 @@ func (r handledRoutes) HandleFunc(pattern string, handler func(http.ResponseWrit
 
 func (r handledRoutes) Handle(pattern string, handler http.Handler) {
 	r.mux.Handle(pattern, r.handler(pattern, handler))
+}
+
+// newHandlerRoutes is the start of a handler: its ServeMux, and where its
+// routes register, the mux or, with controls' RouteHandler, handledRoutes
+// over it; and healthChecker, or DefaultHealthChecker when it is nil.
+func newHandlerRoutes(controls *ControlHooks, healthChecker HealthChecker) (*http.ServeMux, routeMux, HealthChecker) {
+	if healthChecker == nil {
+		healthChecker = &DefaultHealthChecker{}
+	}
+	mux := http.NewServeMux()
+	var routes routeMux = mux
+	if controls != nil && controls.RouteHandler != nil {
+		routes = handledRoutes{mux: mux, handler: controls.RouteHandler}
+	}
+	return mux, routes, healthChecker
 }
 
 // admitRequests serves each request but a socket's (socketRoutes) through

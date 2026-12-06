@@ -375,7 +375,9 @@ first_provider=$(jq -er '.providers[0].name' <<<"$good_providers") || fail "read
 readonly first_provider
 readonly idle_status='{"paused":false,"capture_state":"capturing","active_session_id":"","warnings":[]}'
 good_serve=$(jq -cn --arg host "$PI_HOST" \
-  '{TCP: {"443": {HTTPS: true}}, Web: {($host + ":443"): {Handlers: {"/": {Proxy: "http://127.0.0.1:8080"}}}}}')
+  '{TCP: {"443": {HTTPS: true}, "8443": {HTTPS: true}}, Web: {
+    ($host + ":443"): {Handlers: {"/": {Proxy: "http://127.0.0.1:8080"}}},
+    ($host + ":8443"): {Handlers: {"/": {Proxy: "http://127.0.0.1:8090"}}}}}')
 readonly good_serve
 
 # The update unit's journal on a Pi that the timer moved from the old release to the new one at
@@ -409,7 +411,7 @@ make_release() {
   cp -- "$script_dir/test-pi.env" "$stage/pi.env"
   cp -- "$script_dir/files/ghost-wispr-update.service" "$script_dir/files/ghost-wispr-update.timer" \
     "$script_dir/files/journald-ghost-wispr.conf" "$stage/"
-  printf '443 http://127.0.0.1:8080\n' >"$stage/serve.conf"
+  printf '443 http://127.0.0.1:8080\n8443 http://127.0.0.1:8090\n' >"$stage/serve.conf"
   printf '#!/bin/sh\n# The launcher: runs update.sh under its time limit.\nexec timeout 45m /opt/ghost-wispr/update.sh\n' \
     >"$stage/ghost-wispr-update-launcher.sh"
   pack_release "$1" "$dir"
@@ -1031,16 +1033,16 @@ expect 7 FAIL Serve 'have 443 "/" proxy' 'http://127.0.0.1:8080' 'read the whole
 new_case 'Serve handlers that hold text'
 jq -c --arg host "$PI_HOST" '.Web[$host + ":443"].Handlers["/"].Proxy = "http://127.0.0.1:9/dummy-serve-proxy-canary"
   | .Web[$host + ":443"].Handlers["/note"] = {Text: "dummy-serve-text-canary"}
-  | .TCP["8443"] = {HTTPS: true} | .Web[$host + ":8443"] = {Handlers: {"/": {Redirect: "https://example.test/dummy-serve-redirect-canary"}}}' \
+  | .TCP["9443"] = {HTTPS: true} | .Web[$host + ":9443"] = {Handlers: {"/": {Redirect: "https://example.test/dummy-serve-redirect-canary"}}}' \
   <<<"$good_serve" >"$state/serve.json"
 [[ $(grep -o 'dummy-serve-[a-z]*-canary' "$state/serve.json" | grep -c .) == 3 ]] || fail "control: the Serve status holds no three canaries: $(<"$state/serve.json")"
 run_driver
 expect_verdicts PASS PASS PASS PASS PASS PASS FAIL PASS
-expect 7 FAIL 'have 443 "/" proxy,443 "/note" text,8443 "/" redirect'
+expect 7 FAIL 'have 443 "/" proxy,443 "/note" text,8443 "/" proxy,9443 "/" redirect'
 ! grep -q 'dummy-serve-[a-z]*-canary' <<<"$out" || fail "the driver printed what a Serve handler holds: $out"
 # An empty Serve, as a Serve apply cut short after its reset leaves it (GPT-6.1 Sol's review of #203):
-# the page is not served, and the nightly update never changes Serve (spec R16), so check 7 fails
-# and names the one command that applies serve.conf again. Break it catches: a check 7 whose line
+# the page is not served. The nightly update publishes 8443 alone, so check 7 still fails and names
+# the command that applies all of serve.conf again. Break it catches: a check 7 whose line
 # does not say how to put Serve back.
 new_case 'an empty Serve'
 printf '{}\n' >"$state/serve.json"
@@ -1180,20 +1182,20 @@ name='no devbox'
 ! grep -niE 'sami''-devbox|dev''-sjawhar@|devbox identity' -- "$driver" || fail "$driver names the devbox"
 
 # Serve's setting is every handler it serves, not its proxies alone. A Serve that also serves files
-# on 8443, which serve.conf does not name, differs from the release; a handler that is not a
+# on 9443, which serve.conf does not name, differs from the release; a handler that is not a
 # handler at all cannot be read, which is UNKNOWN, never a match. Breaks they catch: a Serve reader
 # that drops a handler that is no proxy, so a port someone served by hand passes; one that drops a
 # handler it cannot read.
-new_case 'Serve also serves files on 8443'
+new_case 'Serve also serves files on 9443'
 jq -c --arg host "$PI_HOST" \
-  '.TCP["8443"] = {HTTPS: true} | .Web[$host + ":8443"] = {Handlers: {"/": {Path: "/home/ghost-wispr/public"}}}' \
+  '.TCP["9443"] = {HTTPS: true} | .Web[$host + ":9443"] = {Handlers: {"/": {Path: "/home/ghost-wispr/public"}}}' \
   <<<"$good_serve" >"$state/serve.json"
 run_driver
 expect_verdicts PASS PASS PASS PASS PASS PASS FAIL PASS
-expect 7 FAIL Serve 8443
+expect 7 FAIL Serve 9443
 new_case 'a Serve handler that cannot be read'
 jq -c --arg host "$PI_HOST" \
-  '.TCP["8443"] = {HTTPS: true} | .Web[$host + ":8443"] = {Handlers: {"/": "http://127.0.0.1:8081"}}' \
+  '.TCP["9443"] = {HTTPS: true} | .Web[$host + ":9443"] = {Handlers: {"/": "http://127.0.0.1:8081"}}' \
   <<<"$good_serve" >"$state/serve.json"
 run_driver
 expect_verdicts PASS PASS PASS PASS PASS PASS UNKNOWN PASS

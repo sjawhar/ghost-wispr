@@ -247,6 +247,68 @@ jobs:
           docker push "$images/ghost-wispr-bridge-test:$TAG"
           # bridge-images-push-command:end
 
+  # The read-only listener's real-process checks (dispatch://INFRA-8157, c-read-boundary and
+  # c-caller-text): this pull request's own arm64 build, with its web assets, run by tests/readonly
+  # on temporary storage, with a fake model provider and ALSA's null output. The runner gets the
+  # binary's runtime libraries as the Pi does (deploy/pi/provision.sh). This job runs on pull
+  # requests alone, so it saves no cache, which only its own pull request could restore: it
+  # restores the release job's apt package cache, which main's runs save and which holds them.
+  readonly-process:
+    name: Read-only listener process
+    needs: release
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ghost-wispr-linux-arm64
+          path: ${{ runner.temp }}/build
+
+      # An artifact keeps no file mode: the binary becomes executable once its sum matches.
+      - name: Check the build against its .sha256
+        working-directory: ${{ runner.temp }}/build
+        run: |
+          sha256sum --check --strict ghost-wispr-linux-arm64.sha256
+          chmod +x ghost-wispr-linux-arm64
+
+      - name: Name the release job's apt package cache
+        id: apt-key
+        run: |
+          echo "image=apt-release-$ImageOS-$RUNNER_ARCH-$ImageVersion-ffmpeg-portaudio19-dev" >>"$GITHUB_OUTPUT"
+          echo "os=apt-release-$ImageOS-$RUNNER_ARCH-" >>"$GITHUB_OUTPUT"
+
+      - name: Restore the release job's apt package cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt-key.outputs.image }}
+          restore-keys: |
+            ${{ steps.apt-key.outputs.image }}-
+            ${{ steps.apt-key.outputs.os }}
+
+      - name: Install the Pi's runtime libraries
+        timeout-minutes: 10
+        run: |
+          archives="$HOME/apt-archives"
+          mkdir -p "$archives/partial"
+          sudo chmod o+x "$HOME" # so apt's _apt user reaches the directory, and downloads stay sandboxed
+          apt_get=(sudo DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::Archives="$archives"
+            -o Acquire::Retries=5)
+          "${apt_get[@]}" update
+          "${apt_get[@]}" install -y --no-install-recommends libportaudio2 ffmpeg lame
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run the read-only listener's process tests
+        run: |
+          GHOST_WISPR_PROCESS_BINARY="$RUNNER_TEMP/build/ghost-wispr-linux-arm64" GHOST_WISPR_PROCESS_REQUIRED=1 \
+            go test -count=1 -v -run '^TestReadOnlyProcess(Boundary|CallerText|NegativeControls)$' ./tests/readonly/
+
   publish:
     needs: release
     if: >-
@@ -326,3 +388,69 @@ jobs:
           # release-latest-command:start
           bash deploy/pi/release-latest.sh "$TAG" "$BUILD_SHA"
           # release-latest-command:end
+
+  # The Pi update rehearsal (dispatch://INFRA-8157, check c-update-boundary): deploy/pi/rehearse.sh
+  # makes this runner the office Pi, with the real systemd user manager, the real tailscaled and
+  # tailscale CLI of the Pi's release in TUN mode on tailscale's own test control server
+  # (deploy/pi/rehearsal/control), never the company tailnet, and a certificate of a test CA. The
+  # published Latest's updater installs this pull request's build, and the build's updater runs
+  # the scenarios of the endpoint at 8443. It uses no secret. A pull request that changes none of
+  # the paths the update reads skips the rehearsal: `paths:` filters a whole workflow, not a job,
+  # so the first step compares the test merge commit with its first parent, the base. Its group is
+  # its own, keyed on the pull request's head, and cancels no run in progress: a new head gets a
+  # group of its own, and a second run of one head waits for the first. It runs on pull requests
+  # alone, so no run of main waits for it (deploy/pi/release_latest_test.sh).
+  deploy-rehearsal:
+    name: Pi update rehearsal
+    needs: release
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    concurrency:
+      group: ${{ github.workflow }}-deploy-rehearsal-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Find whether the pull request changes what the update reads
+        id: paths
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          if grep -qE '^(deploy/pi/|internal/server/|internal/config/|internal/storage/|cmd/ghost-wispr/|go\.(mod|sum)$|wait-for-network\.sh$|\.github/workflows/release\.yml$)' <<<"$changed"; then
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "run=false" >>"$GITHUB_OUTPUT"
+            echo "no change under deploy/pi/, internal/server/, internal/config/, internal/storage/, cmd/ghost-wispr/, go.mod, go.sum, wait-for-network.sh or release.yml: no rehearsal"
+          fi
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        if: steps.paths.outputs.run == 'true'
+        with:
+          go-version-file: deploy/pi/rehearsal/control/go.mod
+          # This PR-only job must not save a cache that only its own pull request can restore.
+          cache: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.paths.outputs.run == 'true'
+        with:
+          name: ghost-wispr-linux-arm64
+          path: ${{ runner.temp }}/head
+
+      - name: Rehearse the Pi's update
+        if: steps.paths.outputs.run == 'true'
+        env:
+          REHEARSAL_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash deploy/pi/rehearse.sh --head "$RUNNER_TEMP/head" --report "$RUNNER_TEMP/rehearsal.md"
+
+      - name: Upload the rehearsal's report and fixtures
+        if: ${{ always() && steps.paths.outputs.run == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pi-update-rehearsal
+          path: |
+            ${{ runner.temp }}/rehearsal.md
+            ${{ runner.temp }}/rehearsal-fixtures/
+          if-no-files-found: warn

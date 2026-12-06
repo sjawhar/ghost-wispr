@@ -93,6 +93,11 @@ The web UI is available at `http://localhost:8080`.
 
 Settings live in `ghost-wispr.yaml`, the release config (see `ghost-wispr.yaml.example`). Environment variables with the `GHOST_WISPR_` prefix override them, and a model provider's key is read only from the environment variable its `auth.env` names ([Model providers](#model-providers)). See `.env.example` for the full list.
 
+`read_only_addr` enables a separate recording-read listener. Its host must be `127.0.0.1` or `::1`.
+An empty value disables it. The Pi uses `127.0.0.1:8090`, published through Tailscale Serve on
+TLS port 8443. The settings page, its API and `ghost-wispr.local.yaml` cannot change this setting.
+See [The read-only recording endpoint](#the-read-only-recording-endpoint) for its routes.
+
 The settings page saves its changes in the local settings file, `ghost-wispr.local.yaml`, beside `ghost-wispr.yaml`. For `GHOST_WISPR_CONFIG=/srv/unit.yaml`, the file is `/srv/unit.local.yaml`. Ghost Wispr reads that file over the release config: a map merges key by key, and any other value, a list too, replaces the release value. A save writes only the settings it changes, into the file as it is: settings saved before stay. A setting saved back to the release config's value leaves the file, and the file goes when no setting is left. A summary preset is a map too: a save writes only the preset fields it changed, so a new release config can still change the preset's other fields. A preset deleted on the page stays deleted, the built-in `default` preset too. A save never writes `ghost-wispr.yaml`, so a new release config keeps the saved settings. A save never writes a value that an environment variable gives, such as `GHOST_WISPR_JABRA_MUTE_BUTTON` in `.env`: the variable applies while it is set, and once it is removed, the saved setting or the release config's applies. To remove the saved settings, delete `ghost-wispr.local.yaml` and restart Ghost Wispr.
 
 In `ghost-wispr.local.yaml`, `null` deletes an entry of `providers`, of `summarization.presets` or of a provider's `labels`. A `null` on another setting, such as `voice: null`, is an error. When Ghost Wispr cannot read or parse `ghost-wispr.local.yaml`, or a value in it does not fit its setting, it warns at start and in `GET /api/status`, and uses the release config alone. The warning, `local_settings` in `GET /api/config` and the refusal of a save give the kind of fault and, where yaml names one, its line, such as `a value that does not fit its setting at line 4` or `not valid YAML near line 2`, and never a value or a key of the file: every caller the API serves ([Who may use the API](#who-may-use-the-api)) can read the first two. Until you correct or remove that file and restart Ghost Wispr, each save on the settings page (`PATCH /api/config`) is refused with 400, so a save does not replace the settings in the file.
@@ -979,10 +984,14 @@ release run; to keep the Pi on an older release, revert the change on main.
   `provision.sh --certificate FILE` installs the certificate, and `provision.sh` writes the Google
   credential files, installs the nightly update and joins the tailnet.
 - Each night from 03:30 to 06:00, while the recorder is free, the nightly update installs the latest
-  release's binary and config together, and puts the whole previous set back when the new release
-  does not answer. A launcher runs it under a 45-minute time limit. The update prints a line for each
-  install, hold and failure, and a drift line when a provisioning file or Tailscale Serve differs
-  from the release.
+  release's binary and config together. It restores the previous set when the new release does not
+  answer, including its configured read-only listener. A launcher limits each run to 45 minutes.
+- The update publishes the read-only listener through Tailscale Serve on port 8443. It changes only
+  that port, refuses an unrelated handler there, and verifies the endpoint through TLS before
+  recording success. A failed backend or TLS check removes its owned mapping, including one from
+  an earlier run. It confirms removal and keeps recording running. An earlier mapping returns
+  only after its backend and TLS checks pass. Other Serve and provisioning-file differences still
+  produce drift lines.
 - The Pi's Deepgram key and Dispatch token are in Secret Manager. The update and each start of the
   recorder read them with `ghost-wispr pi-secrets`, and the settings page cannot change the
   Deepgram key (`auth.read_only`).
@@ -1020,9 +1029,57 @@ provisioning steps, the update's lines and the acceptance checks.
 | `WS` | `/ws` | Real-time events (transcripts, session state) |
 | `WS` | `/call` | The call bridge's link: one bridge at a time. The account the table gives `call_preference` takes `/call` from another holder, whose link closes, and a dial of the holder's own account takes `/call` from its earlier connection once the unit has heard nothing on that connection for as long as counts the link down: 250 ms in a call after the chat check, else 750 ms (before that it is another instance of the pool, and gets `409`); any other second client gets `409`. A request that is not a WebSocket handshake, such as a `HEAD`, gets `400` and takes nothing. While a call goes on, only its own bridge or the preferred one changes it: another bridge's link closes with `1013` `call_held` before the unit's hello. |
 
+### The read-only recording endpoint
+
+Port 8443 of the unit's Tailscale Serve name, the host of `public_url`, serves recording reads
+from the same recorder and storage as the original endpoint on port 443. It does not forward
+requests to that writable API.
+Tailscale's access policy determines which callers can reach port 8443.
+
+The listener accepts `GET` and `HEAD` on these routes:
+
+| Routes | Response |
+| --- | --- |
+| `/api/version`, `/healthz/live`, `/healthz/ready` | Build and health metadata |
+| `/api/search` | Keyword search |
+| `/api/search/semantic` | `501`, with the instruction to use keyword search. It sends no query to an embedding provider |
+| `/api/sessions`, `/api/sessions/aggregate` | Session lists and counts |
+| `/api/sessions/current/transcript` | The current recording's transcript |
+| `/api/sessions/{id}`, `/api/sessions/{id}/segments`, `/api/sessions/{id}/context` | Recording details, segments and context |
+| `/api/sessions/{id}/audio` | Recording audio, including range requests |
+| `/api/dates`, `/api/events` | Recording dates and events |
+
+Every response has `X-Ghost-Wispr-Listener: read-only`. The route list applies regardless of
+credentials, identity headers or `auth.enforce`. This listener uses no Basic authentication,
+authorization table or Origin check. It logs no request path, query, header or body.
+
+Every other method gets `405` with `Allow: GET, HEAD`. An upgrade gets `400`, an unlisted path
+gets `404`, and a request from the call pools' subnet (`10.126.0.64/26`) gets `403`.
+Each refusal has the fixed JSON error `the read-only endpoint serves recording reads only`.
+Refusals run no recorder control, batch poll or speech action.
+This endpoint serves neither `/api/status` nor logs, settings, batch results, WebSockets or agent answers.
+The original endpoint keeps its existing reads, writes and authorization.
+
+After each publish attempt, the updater writes `read-only-endpoint.json` in `/opt/ghost-wispr`.
+The original endpoint's `GET /api/status` serves it as `read_only_endpoint`.
+The record contains the endpoint, release, commit read through Serve, check time, state,
+session count and write-refusal result. It contains no recording text.
+A failed check records a non-live state. The journal says whether owned-mapping removal was confirmed.
+An unreadable state or unconfirmed removal is a failure, never a live result.
+If writing the new record fails, the updater removes the earlier record. If it cannot remove it, it
+overwrites the file in place with a `failed` record, or empties it, so `GET /api/status` serves no
+record, `failed` or `unreadable`, never live. If none of these steps succeeds and reaches the disk,
+the run exits 10 and its journal says that the earlier result is not authoritative. The file can
+then still hold the earlier bytes: the journal line does not change them.
+See the [Pi runbook](docs/pi-setup.md#update-and-inspect) for failure states and rollback.
+
+The first installation from an older updater takes two timer runs. The older updater installs the
+binary and config. The next run uses the new updater and publishes port 8443 without provisioning.
+
 ### Who may use the API
 
-Before any route runs, Ghost Wispr resolves who each request comes from, the first of:
+On the original API listener, before any route runs, Ghost Wispr resolves who each request comes
+from, the first of:
 
 1. **The unit itself**: a request on the loopback with no `X-Forwarded-For` header, such as the
    nightly update's reads of `/api/status`. Tailscale Serve sets that header on each request it

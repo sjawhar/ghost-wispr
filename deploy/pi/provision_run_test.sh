@@ -22,6 +22,7 @@
 # or its join is active and whose stop ends every command of it. It also runs provision.sh --key,
 # --certificate and --models. The fakes are no Pi, so a pass does not show one; the unit's real
 # systemd behavior is deploy/pi/provision_unit_test.sh's.
+# shellcheck disable=SC2015,SC2016 # Assertions use A && B || fail; quoted remote-shell programs expand on the fake Pi.
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,7 +37,7 @@ trap 'rm -rf -- "$work_dir"' EXIT
 readonly case_names=(cleanup bundle-refused not-a-release first-run one-update-start
   release-files-first credentials-written bootstrap-files no-env-no-system-files groups-and-linger
   join-command idempotent credentials-same credentials-differ client-id newer-release
-  newer-release-certificate bootstrap-repair serve provision-unit update-fails recorder-unit join
+  newer-release-certificate bootstrap-repair provisioning-window serve provision-unit update-fails recorder-unit join
   route-check manager-env key certificate models)
 current_case=setup
 ran_cases=' '
@@ -563,7 +564,11 @@ EOF
 #   --signal=SIGNAL UNIT sends SIGNAL to the session.
 # - daemon-reload moves the file TEST_MANAGER_ENV_PENDING names, when it exists, over
 #   TEST_MANAGER_ENV: an environment.d line written since the last reload counts from the next. It
-#   loads ghost-wispr-update.service as its file is then, $TEST_LOG.loaded-update-unit.
+#   loads ghost-wispr-update.service as its file is then, $TEST_LOG.loaded-update-unit. With
+#   TEST_TIMER_AT_RELOAD=1 and TEST_REAL_UPDATE=1, the first reload that loads that unit also starts
+#   its ExecStart in the background, as the timer's run that the reload of a changed timer starts at
+#   once (systemd#16732): it returns once that run's first curl call holds it (curl's
+#   $TEST_LOG.reload-timer-hold), so the run began before the reload returned.
 # - show-environment prints the manager's environment: the file TEST_MANAGER_ENV names when it
 #   exists, else the few variables a manager has; it exits TEST_MANAGER_ENV_EXIT (0 by default).
 #   With TEST_MANAGER_ENV_HANG, it never ends.
@@ -577,7 +582,10 @@ EOF
 #   uses: the binary and ghost-wispr.service. With TEST_REAL_UPDATE=1 it runs the ExecStart of the
 #   update unit it loaded instead, the real launcher and update.sh in the deploy directory, into
 #   the journal $TEST_JOURNAL, and fails as systemd does when that program fails or is no program.
-#   With TEST_BUSY_AFTER_UPDATE, the recorder's status becomes that text once the update ended.
+#   With TEST_BUSY_AFTER_UPDATE, the recorder's status becomes that text once the update ended. While
+#   the run that a reload started (TEST_TIMER_AT_RELOAD) still goes on, the start starts nothing: as
+#   systemd joins a start job to the one under way, it lets that run go on, and exits as that run
+#   ended ($TEST_LOG.reload-timer-joined records the join).
 # - restart ghost-wispr.service starts the recorder, with TEST_REAL_UPDATE=1: it answers the commit
 #   that the installed binary's "# answers commit" line names, and is-active says it runs. show -p
 #   ExecMainStartTimestamp --timestamp=us+utc --value prints the real time of that start, as systemd
@@ -696,6 +704,22 @@ case "$*" in
     if [[ -f ${TEST_MANAGER_ENV_PENDING:-} ]]; then
       /bin/mv -f -- "$TEST_MANAGER_ENV_PENDING" "$TEST_MANAGER_ENV"
     fi
+    if [[ ${TEST_TIMER_AT_RELOAD:-} == 1 && ${TEST_REAL_UPDATE:-} == 1 && -f $TEST_LOG.loaded-update-unit \
+      && ! -e $TEST_LOG.reload-timer-started ]]; then
+      program=$(sed -n 's/^ExecStart=//p' "$TEST_LOG.loaded-update-unit")
+      program=${program/#\/opt\/ghost-wispr\//$TEST_DEPLOY/}
+      : >"$TEST_LOG.reload-timer-started"
+      : >"$TEST_LOG.reload-timer-hold"
+      (
+        timer_status=0
+        INVOCATION_ID=test-timer-at-reload "$program" >>"$TEST_JOURNAL" 2>&1 || timer_status=$?
+        printf '%s\n' "$timer_status" >"$TEST_LOG.reload-timer-status"
+      ) </dev/null >/dev/null 2>&1 &
+      for _ in {1..600}; do
+        [[ ! -e $TEST_LOG.reload-timer-held && ! -e $TEST_LOG.reload-timer-status ]] || break
+        "$TEST_REAL_SLEEP" 0.05
+      done
+    fi
     ;;
   'is-active --quiet ghost-wispr.service') [[ -f $TEST_STATE/active ]] ;;
   'show -p MainPID --value ghost-wispr.service') printf '0\n' ;;
@@ -737,12 +761,41 @@ case "$*" in
         printf 'Job for ghost-wispr-update.service failed because the control process exited with error code.\n' >&2
         exit 1
       fi
+      if [[ -e $TEST_LOG.reload-timer-started && ! -e $TEST_LOG.reload-timer-joined ]]; then
+        : >"$TEST_LOG.reload-timer-joined"
+        /bin/rm -f -- "$TEST_LOG.reload-timer-hold"
+        for _ in {1..1200}; do
+          [[ ! -e $TEST_LOG.reload-timer-status ]] || break
+          "$TEST_REAL_SLEEP" 0.05
+        done
+        if [[ $(cat -- "$TEST_LOG.reload-timer-status" 2>/dev/null) != 0 ]]; then
+          printf 'Job for ghost-wispr-update.service failed because the control process exited with error code.\n' >&2
+          exit 1
+        fi
+        cp -- "$TEST_SERVE_STATE" "$TEST_LOG.explicit-serve"
+        exit 0
+      fi
+      # These deterministic races happen after provision.sh opened its private start window.
+      if [[ ${TEST_KILL_PROVISION_DURING_UPDATE:-} == 1 ]]; then
+        read -r caller _ <"$XDG_RUNTIME_DIR/ghost-wispr-provision-update"
+        kill -KILL "$caller"
+        exit 1
+      fi
+      if [[ ${TEST_TIMER_BEFORE_UPDATE:-} == 1 && ! -e $TEST_LOG.timer-completed ]]; then
+        timer_status=0
+        INVOCATION_ID=test-timer-before-explicit "$program" >>"$TEST_JOURNAL" 2>&1 || timer_status=$?
+        ((timer_status == 0)) || exit 1
+        cp -- "$TEST_SERVE_STATE" "$TEST_LOG.timer-serve"
+        cp -- "$TEST_DEPLOY/read-only-endpoint.json" "$TEST_LOG.timer-record"
+        : >"$TEST_LOG.timer-completed"
+      fi
       status=0
       INVOCATION_ID=test-invocation-real "$program" >>"$TEST_JOURNAL" 2>&1 || status=$?
       if ((status != 0)); then
         printf 'Job for ghost-wispr-update.service failed because the control process exited with error code.\n' >&2
         exit 1
       fi
+      cp -- "$TEST_SERVE_STATE" "$TEST_LOG.explicit-serve"
       if [[ -n ${TEST_BUSY_AFTER_UPDATE:-} ]]; then
         printf '%s\n' "$TEST_BUSY_AFTER_UPDATE" >"$TEST_STATE/status.json"
       fi
@@ -817,6 +870,10 @@ unexpected() {
   printf 'fake tailscale: unexpected call: tailscale %s\n' "$*" >&2
   exit 2
 }
+# update.sh uses the equals form. provision.sh's Serve apply uses the separate argument form.
+if [[ ${2:-} == --bg && ${3:-} == --https=* ]]; then
+  set -- serve --bg --https "${3#--https=}" "$4"
+fi
 route_all=$(cat -- "$TEST_ROUTE_ALL" 2>/dev/null) || route_all=false
 case $1 in
   up)
@@ -866,7 +923,7 @@ case $1 in
         if [[ -n ${TEST_SELF_STATUS:-} ]]; then
           printf '%s\n' "$TEST_SELF_STATUS"
         else
-          printf '{"Self":{"Tags":null,"DNSName":"ghost-wispr.example-tailnet.ts.net."}}\n'
+          printf '{"Self":{"Tags":null,"DNSName":"ghost-wispr.example-tailnet.ts.net.","TailscaleIPs":["100.64.0.2","fd7a:115c:a1e0::2"]}}\n'
         fi
         ;;
       --json)
@@ -891,6 +948,9 @@ case $1 in
         cat -- "$state"
         ;;
       reset)
+        # Whether provisioning's update start window was still open when its Serve apply began.
+        if [[ -e $TEST_RUNTIME_DIR/ghost-wispr-provision-update ]]; then echo open; else echo closed; fi \
+          >>"$TEST_LOG.window-at-apply"
         printf '{}\n' >"$state"
         if [[ -n ${TEST_KILL_AFTER_RESET:-} ]]; then
           kill -KILL "$(sed -n 's/^MainPID=//p' "$TEST_SYSTEM_UNITS/ghost-wispr-provision.service")"
@@ -971,15 +1031,33 @@ EOF
 # itself, not through systemd: an error the test reports. With TEST_REAL_UPDATE=1, the nightly
 # update runs through the fake systemctl, and curl answers it: the release API with
 # $TEST_RELEASES/latest.json, each asset URL with its file under $TEST_RELEASES, and the recorder's
-# /api/version (the commit it runs) while it runs.
+# /api/version (the commit it runs) while it runs. The read-only listener on 8090 answers the same
+# commit with its marker and refuses the update's no-op PATCH probe. Through Serve, the fake also
+# checks the 8443 proxy and --resolve. These are supplemental integration answers; update_test.sh
+# checks the boundary failures, certificate arguments and every publish state. The first call of
+# the timer's run that a reload started (TEST_TIMER_AT_RELOAD) waits while $TEST_LOG.reload-timer-hold
+# exists, 30 s at most, so that run is still under way when provision.sh starts the update unit.
 cat >"$bin/curl" <<'EOF'
 #!/usr/bin/env bash
 printf 'curl %s\n' "$*" >>"$TEST_LOG"
+if [[ ${INVOCATION_ID:-} == test-timer-at-reload && -e $TEST_LOG.reload-timer-hold ]]; then
+  : >"$TEST_LOG.reload-timer-held"
+  for _ in {1..600}; do
+    [[ -e $TEST_LOG.reload-timer-hold ]] || break
+    "$TEST_REAL_SLEEP" 0.05
+  done
+fi
 arguments="$*"
-output='' url=''
+output='' url='' headers_file='' write_out='' method=GET data='' content_type='' resolve=''
 while (($#)); do
   case $1 in
-    --output) output=$2 && shift ;;
+    --output) output=$2; shift ;;
+    --dump-header) headers_file=$2; shift ;;
+    --write-out) write_out=$2; shift ;;
+    --request) method=$2; shift ;;
+    --data) data=$2; shift ;;
+    --header) content_type=$2; shift ;;
+    --resolve) resolve=$2; shift ;;
     --connect-timeout | --max-time) shift ;;
     -*) ;;
     *) url=$1 ;;
@@ -999,6 +1077,31 @@ fi
 if [[ ${TEST_REAL_UPDATE:-} != 1 ]]; then
   printf 'fake curl: a call, so provision.sh ran update.sh or the launcher itself: curl %s\n' "$arguments" >>"$TEST_LOG.errors"
   exit 7
+fi
+if [[ $url == http://127.0.0.1:8090/* || $url == "https://$TEST_SERVE_HOST:8443/"* ]]; then
+  [[ -f $TEST_STATE/active ]] || exit 7
+  if [[ $url == https://* ]]; then
+    [[ $resolve == "$TEST_SERVE_HOST:8443:100.64.0.2" ]] || exit 6
+    jq -e --arg hp "$TEST_SERVE_HOST:8443" \
+      '.TCP["8443"] == {HTTPS: true} and .Web[$hp] == {Handlers: {"/": {Proxy: "http://127.0.0.1:8090"}}}' \
+      "$TEST_SERVE_STATE" >/dev/null || exit 7
+  fi
+  path=/${url#*://*/}
+  code=200
+  case "$method $path" in
+    'GET /api/version') body=$(printf '{"commit":"%s"}' "$(<"$TEST_STATE/running-commit")") ;;
+    'GET /api/sessions') body='[]' ;;
+    'PATCH /api/sessions/ghost-wispr-update-write-probe')
+      [[ $data == '{}' && $content_type == 'Content-Type: application/json' ]] || exit 2
+      code=405 body='{"error":"the read-only endpoint serves recording reads only"}'
+      ;;
+    *) exit 2 ;;
+  esac
+  [[ -n $output && -n $headers_file && $write_out == '%{http_code}' ]] || exit 2
+  printf 'HTTP/1.1 %s\r\nX-Ghost-Wispr-Listener: read-only\r\n\r\n' "$code" >"$headers_file"
+  printf '%s\n' "$body" >"$output"
+  printf '%s' "$code"
+  exit 0
 fi
 case $url in
   "$GHOST_WISPR_VERSION_URL")
@@ -1169,6 +1272,7 @@ case ${1:-} in
       printf 'pi-secrets: certificate version %s, not after 2027-12-01T00:00:00Z: newer and signs in\n' "$certificate"
     fi
     ;;
+  google-id-token) exec "$TEST_BINARY" "$@" ;;
   *) exit 3 ;;
 esac
 EOF
@@ -1202,7 +1306,7 @@ real_provision() {
   rm -f -- "$TEST_LOG.errors" "$TEST_LOG.serve-journal"
   : >"$work_dir/journal"
   printf '1000\n' >"$TEST_CLOCK"
-  TEST_REAL_UPDATE=1 TEST_JOURNAL=$work_dir/journal TEST_SELF_STATUS=$joined_status \
+  TEST_REAL_UPDATE=1 TEST_JOURNAL=$work_dir/journal TEST_SELF_STATUS="${real_self_status:-$joined_status}" \
     run_provision "$TEST_RELEASES/$1/ghost-wispr-pi-deploy"
   rm -f -- "$TEST_CLOCK"
 }
@@ -1305,7 +1409,7 @@ serve_now() {
 }
 
 make_stage "$stage"
-readonly joined_status='{"Self":{"Tags":["tag:ghost-wispr"],"DNSName":"ghost-wispr.example-tailnet.ts.net."}}'
+readonly joined_status='{"Self":{"Tags":["tag:ghost-wispr"],"DNSName":"ghost-wispr.example-tailnet.ts.net.","TailscaleIPs":["100.64.0.2","fd7a:115c:a1e0::2"]}}'
 
 # ---------------------------------------------------------------------------------------------------
 # cleanup: a case that fails midway leaves no fake unit of the test running, nor any other process
@@ -1619,8 +1723,8 @@ done
 join_command=$(<"$first_join/join")
 [[ $join_command == *"--client-id='$client_id?ephemeral=false&preauthorized=true'"* ]] \
   || fail "the join does not use pi.env's client id: $join_command"
-[[ $join_command =~ /bin/sh\ $join/($uuid_re)/serve-apply\ $status_url\ 443\ http://127\.0\.0\.1:8080\ \|\|\ rc=\$\?\; ]] \
-  || fail "the join does not run the Serve apply of its own run's directory on serve.conf's line: $join_command"
+[[ $join_command =~ /bin/sh\ $join/($uuid_re)/serve-apply\ $status_url\ 443\ http://127\.0\.0\.1:8080\ 8443\ http://127\.0\.0\.1:8090\ \|\|\ rc=\$\?\; ]] \
+  || fail "the join does not run the Serve apply of its own run's directory on serve.conf's lines: $join_command"
 join_run_id=${BASH_REMATCH[1]}
 stop_post=$(sed -n 's/^--property=ExecStopPost=//p' "$first_join/systemd-run-args")
 [[ $stop_post == "/bin/rm -rf -- $join/$join_run_id" ]] \
@@ -1808,6 +1912,117 @@ expect_ran 'release c on a set that deploy.verified does not list'
 said 'so its .prev copies stay as they are' || fail "provision.sh did not say it kept the .prev copies as they are: $(<"$work_dir/out")"
 [[ $(cd -- "$deploy" && sha256sum -- *.prev) == "$prev_copies" ]] || fail 'provision.sh changed the .prev copies of the set verified last'
 
+begin provisioning-window
+# Provisioning owns the full Serve application and join, so a failing nightly Serve step must not
+# prevent those repairs. Run the real updater in the live start window, with no writable fallback.
+# The third row deterministically finishes a timer before the explicit start, while the marker is
+# open. Both must leave Serve unchanged, and the next timer after its removal must read normally.
+make_release provisioning "$commit_c" "$commit_c"
+readonly unjoined_status='{"Self":{"Tags":null,"DNSName":"ghost-wispr.example-tailnet.ts.net.","TailscaleIPs":["100.64.0.2"]}}'
+# timer_start WHAT starts the update unit as its timer does once provisioning has ended: with the
+# settings, PATH and clock that a run's unit gives the update (run_provision, real_provision), on
+# the joined node, with no provisioning window open. On a failed start it fails with the start's
+# exit status, what systemctl printed, and the update's journal lines.
+timer_start() {
+  local status=0
+  : >"$work_dir/journal"
+  printf '1000\n' >"$TEST_CLOCK"
+  env PATH="$bin:$PATH" XDG_RUNTIME_DIR="$runtime_dir" GHOST_WISPR_DEPLOY_DIR="$deploy" GHOST_WISPR_UNIT_DIR="$units" \
+    GHOST_WISPR_IDENTITY_KEY="$key" GHOST_WISPR_SYSTEM_ROOT="$sysroot" GHOST_WISPR_RELEASE_API="$release_api" \
+    GHOST_WISPR_STATUS_URL="$status_url" GHOST_WISPR_VERSION_URL="$version_url" \
+    TEST_REAL_UPDATE=1 TEST_JOURNAL="$work_dir/journal" TEST_SELF_STATUS="$joined_status" \
+    systemctl --user start ghost-wispr-update.service >"$work_dir/timer.out" 2>&1 || status=$?
+  rm -f -- "$TEST_CLOCK"
+  ((status == 0)) \
+    || fail "$1: the timer's start of ghost-wispr-update.service exited $status: $(<"$work_dir/timer.out"); the update's lines: $(<"$work_dir/journal")"
+}
+# expect_live WHAT: the timer's run published 8443, read it through Serve and recorded it live.
+expect_live() {
+  jq -e --arg commit "$commit_c" '.state == "live" and .release == $commit and .commit == $commit
+    and (.sessions_counted | type) == "number" and .write_refused == true' "$deploy/read-only-endpoint.json" >/dev/null \
+    || fail "$1: the record is $(cat -- "$deploy/read-only-endpoint.json" 2>/dev/null || echo missing), want live; the update's lines: $(<"$work_dir/journal")"
+  jq -e --arg hp "$TEST_SERVE_HOST:8443" '.TCP["8443"] == {HTTPS: true} and .Web[$hp] == {Handlers: {"/": {Proxy: "http://127.0.0.1:8090"}}}' \
+    "$TEST_SERVE_STATE" >/dev/null || fail "$1: Serve's 8443 is not the release's line: $(<"$TEST_SERVE_STATE")"
+  grep -Eq "^curl .*--resolve $TEST_SERVE_HOST:8443:100\\.64\\.0\\.2 .*https://$TEST_SERVE_HOST:8443/api/version" "$TEST_LOG" \
+    || fail "$1: the timer did not read the endpoint through Serve: $(<"$TEST_LOG")"
+}
+for condition in unjoined occupied timer-before-explicit; do
+  new_pi
+  if [[ $condition != unjoined ]]; then
+    jq -n --arg hp "$TEST_SERVE_HOST:8443" \
+      '{TCP: {"8443": {HTTPS: true}}, Web: {($hp): {Handlers: {"/": {Text: "synthetic occupied handler"}}}}}' >"$TEST_SERVE_STATE"
+  fi
+  cp -- "$TEST_SERVE_STATE" "$work_dir/before-provision-serve"
+  timer_race=0
+  [[ $condition != timer-before-explicit ]] || timer_race=1
+  real_self_status=$unjoined_status TEST_TIMER_BEFORE_UPDATE=$timer_race real_provision provisioning
+  expect_ran "provisioning-window, $condition"
+  cmp -s -- "$work_dir/before-provision-serve" "$TEST_LOG.explicit-serve" \
+    || fail "provisioning-window, $condition: the updater changed Serve"
+  jq -e --arg commit "$commit_c" '.state == "provisioning" and .release == $commit
+    and .commit == null and .sessions_counted == null and .write_refused == null' \
+    "$deploy/read-only-endpoint.json" >/dev/null || fail "provisioning-window, $condition: the skipped step claimed a read"
+  grep -qx closed "$TEST_LOG.window-at-apply" 2>/dev/null && ! grep -qx open "$TEST_LOG.window-at-apply" \
+    || fail "provisioning-window, $condition: the start window was not closed when apply_serve reset Serve: $(cat -- "$TEST_LOG.window-at-apply" 2>/dev/null || echo 'no reset')"
+  logged 'tailscale serve --bg --https 8443 http://127.0.0.1:8090' || fail "provisioning-window, $condition: apply_serve was not reached"
+  [[ -s $TEST_LOG.join ]] || fail "provisioning-window, $condition: the join was not reached"
+  if grep -Eq 'curl .*https://[^ /]+:8443/|tailscale serve --bg --https=8443' "$TEST_LOG"; then
+    fail "provisioning-window, $condition: the mode wrote Serve or read through it"
+  fi
+  if [[ $condition == timer-before-explicit ]]; then
+    cmp -s -- "$work_dir/before-provision-serve" "$TEST_LOG.timer-serve" \
+      || fail 'the timer before the explicit start changed Serve'
+    jq -e '.state == "provisioning" and .commit == null and .sessions_counted == null and .write_refused == null' \
+      "$TEST_LOG.timer-record" >/dev/null || fail 'the early timer claimed a read'
+    [[ $(grep -c 'left the read-only endpoint Serve step to the live provisioning run' "$work_dir/journal") == 2 ]] \
+      || fail 'the early timer consumed the explicit start window'
+  fi
+  : >"$TEST_LOG"
+  timer_start "provisioning-window, $condition, the next timer"
+  expect_live "provisioning-window, $condition, the next timer"
+done
+# A timer's run that began before the start window opened, and that provision.sh's start of the
+# update unit joins: the reload that loads a timer whose schedule changed starts the update at once
+# (systemd#16732, as provision.sh says above that start), and systemd joins the start to that run,
+# so the start's result is that run's. The start must still use the mode
+# (dispatch://INFRA-8157/comment/fc148507-54af-445f-b942-bc58a7f9444b, rule 3): on an occupied port
+# 8443, provisioning still reaches apply_serve and the join, and the run leaves Serve to it. Break it
+# catches: a start window that opens after the reload, so the start that systemd joins takes the
+# Serve step, fails on the occupied port and stops provisioning before the Serve apply that repairs
+# it.
+new_pi
+jq -n --arg hp "$TEST_SERVE_HOST:8443" \
+  '{TCP: {"8443": {HTTPS: true}}, Web: {($hp): {Handlers: {"/": {Text: "synthetic occupied handler"}}}}}' >"$TEST_SERVE_STATE"
+cp -- "$TEST_SERVE_STATE" "$work_dir/before-provision-serve"
+real_self_status=$unjoined_status TEST_TIMER_AT_RELOAD=1 real_provision provisioning
+[[ -e $TEST_LOG.reload-timer-joined ]] \
+  || fail "provisioning-window, a timer's run from the reload: the start of the update unit joined no run under way: $(<"$work_dir/out")"
+grep -q 'left the read-only endpoint Serve step to the live provisioning run' "$work_dir/journal" \
+  || fail "provisioning-window, a timer's run from the reload: the joined run took the Serve step: $(<"$work_dir/journal")"
+cmp -s -- "$work_dir/before-provision-serve" "$TEST_LOG.explicit-serve" \
+  || fail "provisioning-window, a timer's run from the reload: the joined run changed Serve"
+expect_ran "provisioning-window, a timer's run from the reload, joined by the start of the update unit"
+logged 'tailscale serve --bg --https 8443 http://127.0.0.1:8090' \
+  || fail "provisioning-window, a timer's run from the reload: apply_serve was not reached"
+[[ -s $TEST_LOG.join ]] || fail "provisioning-window, a timer's run from the reload: the join was not reached"
+# SIGKILL bypasses the provisioning EXIT trap, leaving the marker. The PID/start-time guard must
+# reject that actual leftover on the next timer. A still-live PID with another start time is the
+# PID-reuse control, not permission for the mode.
+new_pi
+TEST_KILL_PROVISION_DURING_UPDATE=1 real_provision provisioning
+[[ $rc != 0 && -f $runtime_dir/ghost-wispr-provision-update ]] || fail 'the killed provisioning run left no marker to test'
+for stale in killed reused-pid; do
+  if [[ $stale == reused-pid ]]; then
+    ticks=$(bash -c 'source "$1"; process_start_ticks "$2"' bash "$script_dir/pi-lib.sh" "$$")
+    printf '%s %s test-window\n' "$$" "$((ticks + 1))" >"$runtime_dir/ghost-wispr-provision-update"
+    chmod 0600 "$runtime_dir/ghost-wispr-provision-update"
+  fi
+  : >"$TEST_LOG"
+  timer_start "provisioning-window, a $stale marker, the next timer"
+  expect_live "provisioning-window, a $stale marker, the next timer"
+done
+rm -f -- "$runtime_dir/ghost-wispr-provision-update"
+
 # newer-release-certificate: the certificate the Pi runs goes back with its set. The nightly update
 # installs each newer certificate with device.crt.version, its version, and a failed install puts
 # both back from device.crt.prev and device.crt.version.prev. So provision.sh from a newer release
@@ -1911,7 +2126,7 @@ said 'already joined' || fail "provision.sh stopped before the join: $(<"$work_d
 # re-authentication. When provision.sh cannot read Serve or the name, or Serve is not serve.conf's
 # after the apply, it stops before the join.
 begin serve
-readonly want_serve='{"TCP":{"443":{"HTTPS":true}},"Web":{"ghost-wispr.example-tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}'
+readonly want_serve='{"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true}},"Web":{"ghost-wispr.example-tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"ghost-wispr.example-tailnet.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8090"}}}}}'
 readonly renamed=$script_dir/testdata/serve-status-after-rename.json
 # serve_is WHAT WANT fails unless Serve is WANT, the JSON of tailscale serve status --json.
 serve_is() {
@@ -1946,13 +2161,13 @@ grep -Eq "^ghost-wispr provision: ghost-wispr-serve-$uuid_re\.service, the Serve
   "$work_dir/out" || fail "provision.sh did not say how its Serve unit ended and name its journal: $(<"$work_dir/out")"
 # The run's apply has a unit and a serve-apply of its own, both named by the run's id, never by the
 # time (GPT-6.1 Sol's review of #203, round 2: two runs in one second shared a unit name), and a
-# RuntimeMaxSec: the status read (20 s), the reset and 4 tries of serve.conf's one line, each call
-# bounded to 5 s and 5 s more to kill it, 3 pauses of 2 s and 30 s to spare, 106 s. serve-apply
-# removes itself and its run's directory when it ends.
+# RuntimeMaxSec: the status read (10 s), the service-state read, the reset and 4 tries of each of
+# serve.conf's two lines, each bounded to 5 s and 5 s more to kill it, 3 pauses of 2 s and 30 s to
+# spare, 146 s. serve-apply removes itself and its run's directory when it ends.
 serve_unit=$(grep -m1 '^sudo systemd-run --wait ' "$TEST_LOG")
-[[ $serve_unit =~ --unit=ghost-wispr-serve-($uuid_re)\ --property=RuntimeMaxSec=106\ /bin/sh\ $join/($uuid_re)/serve-apply\  ]] \
+[[ $serve_unit =~ --unit=ghost-wispr-serve-($uuid_re)\ --property=RuntimeMaxSec=146\ /bin/sh\ $join/($uuid_re)/serve-apply\  ]] \
   && [[ ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] \
-  || fail "the Serve apply's unit and serve-apply are not named by one run id, or its RuntimeMaxSec is not 106 s: $serve_unit"
+  || fail "the Serve apply's unit and serve-apply are not named by one run id, or its RuntimeMaxSec is not 146 s: $serve_unit"
 first_run_id=${BASH_REMATCH[1]}
 [[ ! -e $TEST_LOG.serve-apply-left ]] || fail "serve-apply left itself or its run's directory when its unit ended: $(<"$TEST_LOG.serve-apply-left")"
 # Another run's serve-apply, which a join still to come needs, stays: a run removes only its own
@@ -1964,14 +2179,16 @@ mkdir -p -- "$other_run"
 printf '# the serve-apply of another run\n' >"$other_run/serve-apply"
 # A port and a mount that serve.conf does not list, and a TCP forward: the reset clears them all.
 new_pi
-jq -n --arg host "$TEST_SERVE_HOST" '{TCP: {"443": {HTTPS: true}, "8443": {HTTPS: true}, "2222": {TCPForward: "127.0.0.1:22"}},
+jq -n --arg host "$TEST_SERVE_HOST" '{TCP: {"443": {HTTPS: true}, "9443": {HTTPS: true}, "2222": {TCPForward: "127.0.0.1:22"}},
   Web: {"\($host):443": {Handlers: {"/": {Proxy: "http://127.0.0.1:9999"}, "/debug": {Proxy: "http://127.0.0.1:8082"}}},
-    "\($host):8443": {Handlers: {"/": {Proxy: "http://127.0.0.1:8081"}}}}}' >"$TEST_SERVE_STATE"
+    "\($host):9443": {Handlers: {"/": {Proxy: "http://127.0.0.1:8081"}}}}}' >"$TEST_SERVE_STATE"
 run_provision "$stage"
 expect_ran 'a live port, a mount and a TCP forward that serve.conf does not list'
 serve_is 'a live port, a mount and a TCP forward' "$want_serve"
 logged 'tailscale serve reset' || fail "provision.sh did not reset Serve: $(<"$TEST_LOG")"
-logged 'tailscale serve --bg --https 443 http://127.0.0.1:8080' || fail "provision.sh did not apply serve.conf's line: $(<"$TEST_LOG")"
+logged 'tailscale serve --bg --https 443 http://127.0.0.1:8080' \
+  && logged 'tailscale serve --bg --https 8443 http://127.0.0.1:8090' \
+  || fail "provision.sh did not apply both serve.conf lines: $(<"$TEST_LOG")"
 [[ $(<"$other_run/serve-apply") == '# the serve-apply of another run' ]] || fail "a run removed or replaced another run's serve-apply"
 serve_unit=$(grep -m1 '^sudo systemd-run --wait ' "$TEST_LOG")
 [[ $serve_unit =~ --unit=ghost-wispr-serve-($uuid_re) && ${BASH_REMATCH[1]} != "$first_run_id" ]] \
@@ -2815,13 +3032,14 @@ run_join() {
 
 # J1: no route overlaps a network of the Pi, so the join accepts the routes once the check passed.
 # Its Serve apply reads the recorder's status, finds none running, resets Serve and applies
-# serve.conf's line. The join removes its run's route check, Serve apply, token and directory.
+# both serve.conf lines. The join removes its run's route check, Serve apply, token and directory.
 run_join false "$fixtures/F-status-router"
 j1="the join did not accept the tailnet's subnet routes although no route overlaps the Pi's networks: $(<"$work_dir/join.out")"
 mapfile -t calls < <(grep '^tailscale ' "$TEST_LOG")
-[[ $join_exit == 0 && ${#calls[@]} == 5 && ${calls[0]} == 'tailscale up '* \
+[[ $join_exit == 0 && ${#calls[@]} == 6 && ${calls[0]} == 'tailscale up '* \
   && ${calls[1]} == 'tailscale serve reset' && ${calls[2]} == 'tailscale serve --bg --https 443 http://127.0.0.1:8080' \
-  && ${calls[3]} == 'tailscale status --json' && ${calls[4]} == 'tailscale set --accept-routes' ]] || fail "$j1 (calls: ${calls[*]})"
+  && ${calls[3]} == 'tailscale serve --bg --https 8443 http://127.0.0.1:8090' \
+  && ${calls[4]} == 'tailscale status --json' && ${calls[5]} == 'tailscale set --accept-routes' ]] || fail "$j1 (calls: ${calls[*]})"
 status_read=$(grep -n -F "$status_url" "$TEST_LOG" | head -n1 | cut -d: -f1)
 reset_line=$(grep -n '^tailscale serve reset$' "$TEST_LOG" | head -n1 | cut -d: -f1)
 [[ -n $status_read ]] && ((status_read < reset_line)) || fail "the join's Serve apply did not read the recorder's status before its reset: $(<"$TEST_LOG")"
