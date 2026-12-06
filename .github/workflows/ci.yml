@@ -221,21 +221,52 @@ jobs:
         timeout-minutes: 15
         run: bash deploy/pi/accept_slice3_test.sh
 
-      # The list takes about 19 minutes on a development machine, accept_voice_test.sh 8 of them, which
-      # takes about 9 on a GitHub runner; the step gets twice that.
+  # The deploy scripts' tests, in three jobs side by side. One after the other they took 29 to 34 of
+  # their step's 40 minutes on a GitHub runner (2026-12-05): update_test.sh 10, accept_voice_test.sh
+  # 13.5, and the other seventeen 5.5 together. Each part keeps its scripts in their order.
+  deploy-tests:
+    name: Deploy script tests (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: update
+            tests: deploy/pi/update_test.sh
+          - part: voice
+            tests: deploy/pi/accept_voice_test.sh
+          - part: others
+            tests: >-
+              deploy/pi/provision_run_test.sh deploy/pi/provision_unit_test.sh deploy/pi/provision_models_test.sh
+              deploy/pi/release_publish_test.sh deploy/pi/release_latest_test.sh deploy/pi/check_deploy_test.sh
+              deploy/pi/runbook_blocks_test.sh deploy/pi/accept_slice2_test.sh deploy/pi/workflow_pins_test.sh
+              deploy/pi/claim_tailnet_name_test.sh deploy/pi/accept_slice1_test.sh deploy/pi/wait_for_time_sync_test.sh
+              deploy/pi/recording_times_test.sh deploy/bridge/release_images_test.sh deploy/pi/auth_report_test.sh
+              deploy/pi/callfault_run_test.sh deploy/pi/branch_run_test.sh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # accept_voice_test.sh and auth_report_test.sh build deploy/pi/journalrecords, the logger of
+      # their fake journals.
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install jq
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends jq
+
       - name: Deploy script tests
         timeout-minutes: 40
+        env:
+          TESTS: ${{ matrix.tests }}
         run: |
           # provision.sh renders the credential files in the service user's runtime directory.
           # provision_unit_test.sh starts transient system units, which the runner's systemd and
           # passwordless sudo allow.
           sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 "/run/user/$(id -u)"
-          for test in deploy/pi/update_test.sh deploy/pi/provision_run_test.sh deploy/pi/provision_unit_test.sh \
-            deploy/pi/provision_models_test.sh deploy/pi/release_publish_test.sh deploy/pi/release_latest_test.sh \
-            deploy/pi/check_deploy_test.sh \
-            deploy/pi/runbook_blocks_test.sh deploy/pi/accept_slice2_test.sh deploy/pi/workflow_pins_test.sh \
-            deploy/pi/claim_tailnet_name_test.sh deploy/pi/accept_slice1_test.sh deploy/pi/wait_for_time_sync_test.sh \
-            deploy/pi/recording_times_test.sh deploy/pi/accept_voice_test.sh deploy/bridge/release_images_test.sh \
-            deploy/pi/auth_report_test.sh deploy/pi/callfault_run_test.sh deploy/pi/branch_run_test.sh; do
+          for test in $TESTS; do
             bash "$test"
           done
