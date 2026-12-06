@@ -247,6 +247,93 @@ jobs:
           docker push "$images/ghost-wispr-bridge-test:$TAG"
           # bridge-images-push-command:end
 
+  # The read-only listener's real-process checks (dispatch://INFRA-8157, c-read-boundary and
+  # c-caller-text): this pull request's own arm64 build, with its web assets, run by tests/readonly
+  # on temporary storage, with a fake model provider and ALSA's null output. The runner gets the
+  # binary's runtime libraries as the Pi does (deploy/pi/provision.sh), through an apt package
+  # cache of its own, kept as the release job keeps its one.
+  readonly-process:
+    name: Read-only listener process
+    needs: release
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ghost-wispr-linux-arm64
+          path: ${{ runner.temp }}/build
+
+      # An artifact keeps no file mode: the binary becomes executable once its sum matches.
+      - name: Check the build against its .sha256
+        working-directory: ${{ runner.temp }}/build
+        run: |
+          sha256sum --check --strict ghost-wispr-linux-arm64.sha256
+          chmod +x ghost-wispr-linux-arm64
+
+      - name: Name the apt package cache
+        id: apt-key
+        run: |
+          echo "image=apt-readonly-$ImageOS-$RUNNER_ARCH-$ImageVersion-libportaudio2-ffmpeg-lame" >>"$GITHUB_OUTPUT"
+          echo "os=apt-readonly-$ImageOS-$RUNNER_ARCH-" >>"$GITHUB_OUTPUT"
+
+      - name: Restore the apt package cache
+        id: apt-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt-key.outputs.image }}
+          restore-keys: |
+            ${{ steps.apt-key.outputs.image }}-
+            ${{ steps.apt-key.outputs.os }}
+
+      - name: Install the Pi's runtime libraries
+        id: apt-install
+        timeout-minutes: 10
+        run: |
+          archives="$HOME/apt-archives"
+          mkdir -p "$archives/partial"
+          sudo chmod o+x "$HOME" # so apt's _apt user reaches the directory, and downloads stay sandboxed
+          apt_get=(sudo DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::Archives="$archives"
+            -o Acquire::Retries=5)
+          "${apt_get[@]}" update
+          "${apt_get[@]}" install -y --no-install-recommends libportaudio2 ffmpeg lame
+          installed=$(dpkg-query -W -f='${Package}_${Version}\n' | sed 's/:/%3a/g')
+          for deb in "$archives"/*.deb; do
+            name=${deb##*/}
+            grep -qxF "${name%_*}" <<<"$installed" || sudo rm -f "$deb"
+          done
+
+      - name: List the apt package cache
+        id: apt-contents
+        if: ${{ !cancelled() && steps.apt-install.outcome != 'skipped' }}
+        env:
+          IMAGE_KEY: ${{ steps.apt-key.outputs.image }}
+        run: |
+          archives="$HOME/apt-archives"
+          sudo chown -R "$(id -u):$(id -g)" "$archives"
+          echo "$(find "$archives" -maxdepth 1 -name '*.deb' | wc -l) packages in the apt cache"
+          sum=$(cd "$archives" && find . -type f -printf '%P %s\n' | sort | sha256sum | cut -c1-16)
+          echo "key=$IMAGE_KEY-$sum" >>"$GITHUB_OUTPUT"
+
+      - name: Save the apt package cache
+        if: ${{ !cancelled() && steps.apt-contents.outputs.key != '' && steps.apt-contents.outputs.key != steps.apt-cache.outputs.cache-matched-key }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt-key.outputs.key }}
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run the read-only listener's process tests
+        run: |
+          GHOST_WISPR_PROCESS_BINARY="$RUNNER_TEMP/build/ghost-wispr-linux-arm64" GHOST_WISPR_PROCESS_REQUIRED=1 \
+            go test -count=1 -v -run '^TestReadOnlyProcess(Boundary|CallerText|NegativeControls)$' ./tests/readonly/
+
   publish:
     needs: release
     if: >-
