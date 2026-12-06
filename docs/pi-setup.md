@@ -7,7 +7,8 @@ source checkout, Go, or Node.js.
 
 The recorder is reachable only through Tailscale Serve at
 `https://ghost-wispr.tail12ec1c.ts.net`. Its application process listens on
-`127.0.0.1:8080`.
+`127.0.0.1:8080`. Port 8443 of the same name serves recording reads alone, from the recorder's
+read-only listener at `127.0.0.1:8090`: no writes, speech, agent answers or `/api/status`.
 
 ## The release and its deploy set
 
@@ -25,14 +26,15 @@ names the release's commit and the SHA-256 of the binary and of each other file:
 | `journald-ghost-wispr.conf` | the nightly update | `/etc/systemd/journald.conf.d/90-ghost-wispr.conf` |
 | `ghost-wispr-update-launcher.sh` | `provision.sh` only | `/opt/ghost-wispr/` |
 | `ghost-wispr-update.service`, `ghost-wispr-update.timer` | `provision.sh` only | `~/.config/systemd/user/` |
-| `serve.conf` | `provision.sh` only | Tailscale Serve's setting, one `<port> <proxy target>` line for each HTTPS port |
+| `serve.conf` | `provision.sh` applies the whole file. The nightly update applies only its port 8443 line | Tailscale Serve's setting, one `<port> <proxy target>` line for each HTTPS port |
 | `provision.sh` | a person runs it from the release directory | not installed |
 
 The nightly update installs the first ten files and the binary as one unit ("Update and
 inspect"); `provision.sh` also installs `update.sh`, `pi-lib.sh` and `pi.env`, so that its first
-update can run. The launcher, the update unit and timer, and `serve.conf` reach the Pi only when a
-person runs the release's `provision.sh`, so no release can break the path that installs the next
-one.
+update can run. The launcher and the update unit and timer reach the Pi only when a person runs
+the release's `provision.sh`, so no release can break the path that installs the next one.
+The nightly update publishes only the read-only endpoint's port 8443 line from `serve.conf`.
+It does not change port 443 or other Serve settings.
 `pi.env` holds the Pi's public deployment settings: its tailnet name, its Google project, service
 account and workload identity provider, the names of its Secret Manager secrets, its Tailscale
 client ID and the service account's unique ID, the Dispatch and Envoy hub addresses, and the
@@ -391,9 +393,10 @@ restarts the recorder, and a restart ends a conversation that is being recorded.
      so the apply still ends. When the unit fails or does not end in time, `provision.sh` prints
      `Serve is now [<port> "<path>" <kind>;...]`, or `[none]` when the page is not served, and the
      command to run.
-     When every try failed, or the Pi lost power during the apply, Serve stays empty, and only
-     another run of `./provision.sh` puts it back: the nightly update never changes Serve, and
-     check 7 of `check-deploy.sh` fails with `have none` and names that command. Then
+     When every try failed, or the Pi lost power during the apply, Serve stays empty.
+     Another run of `./provision.sh` restores the whole setting.
+     The nightly update can restore only its read-only entry on port 8443, not port 443.
+     Check 7 of `check-deploy.sh` fails until the whole setting matches and names that command. Then
      `provision.sh` reads Serve again, and stops before the join when Serve is not `serve.conf`'s;
    - starts the tagged tailnet join as a detached unit, with `PI_TAILNET_CLIENT_ID` and
      `PI_SERVICE_ACCOUNT_UNIQUE_ID`, or stops after "already joined" on a Pi that is joined as
@@ -1456,8 +1459,96 @@ A run of `update.sh`:
    - `ghost-wispr update: Serve: UNKNOWN (<why>)`, when it cannot read or parse Serve's setting, or
      read the device's name
 
-   A difference changes no exit code. Apply it with one run of the release's `provision.sh`
-   ("Apply a provisioning change", below).
+   A drift difference changes no exit code. Apply differences outside port 8443 with one run of
+   the release's `provision.sh` ("Apply a provisioning change", below).
+   The update itself publishes the read-only endpoint's port 8443 line.
+
+### The read-only endpoint
+
+The nightly update publishes only `serve.conf`'s port 8443 line. It preserves the original API
+on port 443 and every unrelated Serve setting.
+
+Before it changes Serve, the update checks the loopback backend on `127.0.0.1:8090`.
+That listener must report the release commit and `X-Ghost-Wispr-Listener: read-only`.
+An empty session PATCH must get the read-only boundary's fixed `405` refusal.
+An input-validation error from a writable API does not pass this check.
+When a newly installed release fails this backend check, the update restores the previous release.
+
+An unrelated handler on port 8443 is not overwritten. If the port is absent, the update adds its
+entry. It may also replace an entry whose target matches its ownership file, `serve-read-only.line`.
+An entry already equal to the release's line needs no Serve write.
+The update checks that no other Serve setting changed and that port 8443 has no Funnel.
+
+The update then reads the endpoint through Serve at the Pi's own tailnet name.
+It uses the system's trusted certificates and checks:
+
+- `/api/version` reports the release commit.
+- `/api/sessions` returns a JSON array. Only its count is recorded.
+- The empty session PATCH gets the boundary's fixed refusal and listener header.
+
+A failed Serve read restores the previous port 8443 entry, or removes the entry this run added.
+The verified recorder stays installed. A failure of Serve does not restart or stop recording.
+The run continues its certificate and secret refresh, then exits 10 for the deferred failure.
+
+The update prints these lines about the endpoint. An unrelated handler is identified only by its
+kind, never its configured value. The lines contain no recording text or raw request-error text:
+
+- `ghost-wispr update: published 8443 <target> in Serve, the read-only endpoint`, with `, in place
+  of <line>, which an earlier run published` when it replaced its own earlier entry
+- `ghost-wispr update: read-only endpoint <endpoint> is live: through Serve it answers commit <commit>,
+  a session list of <n> sessions, and the boundary's refusal of a write`
+- `ghost-wispr update: the release's read-only listener at <target> did not answer within 60 s: <why>;
+  Serve is left as it is` (on an install, the rollback line names the same failure)
+- `ghost-wispr update: Serve: UNKNOWN for the read-only endpoint (...); Serve is left as it is`
+- `ghost-wispr update: Serve's port 8443 holds another handler (<kind>), so the read-only endpoint is
+  not published and Serve is left as it is; read the whole setting with: sudo tailscale serve status`
+- `ghost-wispr update: the read-only endpoint failed its check (<what>); Serve's port 8443 is back as
+  it was before this run; the release stays installed`, or `could not restore Serve's port 8443` in
+  place of the middle part
+- `ghost-wispr update: left the read-only endpoint Serve step to the live provisioning run; no
+  endpoint read through Serve ran`
+- `ghost-wispr update: could not write read-only-endpoint.json`
+
+`/opt/ghost-wispr/read-only-endpoint.json` records the last attempt.
+The original API serves its known fields as `read_only_endpoint` in `GET /api/status`.
+Read only that metadata from a tailnet member device, with `public_url` of
+`deploy/pi/files/ghost-wispr.yaml` in `PUBLIC_URL`:
+
+```bash
+curl -fsS --max-time 20 "$PUBLIC_URL/api/status" | jq .read_only_endpoint
+```
+
+The record has `endpoint`, `release`, `commit`, `checked_at`, `state`, `sessions_counted` and
+`write_refused`. It contains no recording text, handler value or error text.
+`commit` is the source commit read through Serve, not just the commit the update intended to install.
+Fields for a read that did not run are `null`. The endpoint is also `null` when its name was unreadable.
+
+| State | Meaning |
+| --- | --- |
+| `live` | The TLS reads passed, the sessions were counted, and the boundary refused the probe |
+| `occupied` | An unrelated handler holds port 8443. The update changed no Serve entry |
+| `serve-unreadable` | Serve or the device's tailnet name could not be read. The update changed no Serve entry |
+| `provisioning` | This invocation left Serve installation to `provision.sh`. No endpoint read passed |
+| `backend-down` | The installed listener did not pass the backend check. The update changed no Serve entry |
+| `failed` | Publication or a TLS read failed. The update attempted to restore the previous port 8443 setting. The journal says whether restoration succeeded |
+| `unreadable` | The recorder could not read the record or its fields had the wrong shape |
+
+No `read_only_endpoint` field means that no record exists yet.
+The first installation from an older updater takes two timer runs.
+The older updater installs the matching binary and configuration.
+The next run uses the new updater and publishes port 8443 without a provisioning command.
+If the first run is the last run of the night, publication waits for the next nightly window.
+
+`provision.sh` enables provisioning mode only during its synchronous start of the update unit.
+An updater invocation that starts in that live window, including one from the timer, uses the mode.
+The updater still installs and checks the release, configuration and secrets.
+It also still checks the loopback backend, so `provision.sh` never publishes port 8443 to a
+process that is not this release's read-only listener: a failed backend check fails the run.
+It leaves Serve changes and endpoint reads to provisioning, and records `provisioning`, not `live`.
+`provision.sh` then applies the whole `serve.conf`, including port 8443, and completes the tailnet join.
+A timer invocation that starts after the window closes uses the normal backend and TLS checks.
+The mode requires the original provisioning process to remain alive with the same process start time.
+A leftover marker after that process dies cannot enable the mode, even if another process reuses its PID.
 
 The Pi keeps no user journal: the lines of its user units are in the system journal. Before each
 run the launcher prints `ghost-wispr launcher: invocation <id> trigger <unit> at <time>`, where the
@@ -1648,10 +1739,11 @@ update writes its own four lines of `.env` and keeps every other line of `.env` 
 variables Ghost Wispr no longer reads, so that line stays through each release. The template's
 `jabra_mute_button: true` applies while no such line and no saved setting sets the button.
 
-A release that changes a provisioning file (the launcher, `ghost-wispr-update.service`,
-`ghost-wispr-update.timer` or `serve.conf`) reaches the Pi only when a person runs that release's
-`provision.sh` ("Update and inspect", "Apply a provisioning change"). Until then, each night's run
-prints its drift line, and check 7 of `check-deploy.sh` fails.
+A release that changes the launcher, `ghost-wispr-update.service` or `ghost-wispr-update.timer`
+reaches those files only when a person runs that release's `provision.sh`.
+The same applies to `serve.conf` changes outside its port 8443 line.
+Until then, each night's run prints its drift line, and check 7 of `check-deploy.sh` fails.
+The nightly update installs port 8443 automatically after it verifies the read-only backend.
 
 The morning after the release publishes, check it from a tailnet member device, in a checkout:
 
@@ -2469,6 +2561,8 @@ at the certificate that expires in 10 days, and use a copied YAML that sets its
 Envoy, speaker, indicator light, power button, and Jabra mute button. Before starting it, seed its
 separate database as paused, and do not resume it: a paused instance opens the microphone, and
 connects to Deepgram, only when someone resumes it.
+Set `read_only_addr: ""` in that copy too. Port 8090 belongs to the production read-only listener.
+The writable test instance stays on port 8081.
 
 The test instance must not open the Jabra at all. PortAudio opens every audio device once when an
 instance first starts its microphone: at start-up, or, for an instance seeded paused, at its

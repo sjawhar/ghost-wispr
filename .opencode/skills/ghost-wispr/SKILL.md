@@ -11,6 +11,18 @@ Always-on transcription appliance. Query it as a knowledge base via REST.
 
 The recorder's address is the value of `GHOST_WISPR_HOST`, or `http://localhost:8080` when that variable is not set. The examples below write the address as `$GHOST_WISPR_HOST`. When `GHOST_WISPR_HOST` is not set, use `http://localhost:8080` in place of `$GHOST_WISPR_HOST`.
 
+## Read-only address
+
+An address on TLS port 8443 serves recording reads only. It reads the same recordings as the
+original endpoint on port 443. Use `GET` or `HEAD` for keyword search, session lists and details,
+transcripts, segments, context, audio, dates and recording events.
+Health and version metadata are also available.
+
+Semantic search answers `501` on this endpoint. Use keyword search instead.
+The endpoint refuses every write, batch-result reads, WebSockets, agent routes, settings,
+logs and `/api/status`. Do not change the address to port 443 to bypass a refusal.
+The agent rules below still apply.
+
 ## Rules for agents
 
 ### Change the recorder only when a person asks
