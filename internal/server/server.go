@@ -183,6 +183,10 @@ type ControlHooks struct {
 	IsPaused          func() bool
 	IsCapturing       func() bool
 	CaptureState      func() string
+	// ListenerReady reports whether a pause would go to listening now: the
+	// paused listener is on, its spotter has loaded and the Jabra's button is
+	// attached. GET /api/status's listener_ready; false when nil.
+	ListenerReady     func() bool
 	OnStatusChanged   func(paused bool)
 	Warnings          func() []string
 	KeptRawRecordings func() KeptRawRecordings

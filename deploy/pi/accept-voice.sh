@@ -521,8 +521,9 @@ service() {
   XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} systemctl --user "$@" "$unit"
 }
 
+# api_status [SECONDS]: GET /api/status, given SECONDS (5 by default) to answer.
 api_status() {
-  curl --fail --silent --show-error --max-time 5 "$api/api/status"
+  curl --fail --silent --show-error --max-time "${1:-5}" "$api/api/status"
 }
 
 api_get() {
@@ -4307,7 +4308,8 @@ listener_settings() {
 }
 
 # start_listener_run on|off: the service on the loopback, capturing, with the listener on or off. A
-# build without the listener warns so on /api/status, and the step cannot run: UNKNOWN.
+# build without the listener warns so on /api/status, and the step cannot run: UNKNOWN. With the
+# listener on, it returns once the listener is ready (wait_listener_ready).
 start_listener_run() {
   local settings
   mapfile -t settings < <(listener_settings "$([[ $1 == on ]] && echo true || echo false)")
@@ -4316,6 +4318,44 @@ start_listener_run() {
   if [[ $1 == on ]] && jq -e '[.warnings[]? | strings | select(contains("no paused listener"))] | length > 0' >/dev/null <<<"$status_json"; then
     unknown "$step: this build has no paused listener (built without -tags kws)"
   fi
+  [[ $1 == off ]] || wait_listener_ready
+}
+
+# wait_listener_ready: wait, for up to --event-timeout, until /api/status reads listener_ready true:
+# the listener is on, its spotter has loaded and the Jabra's button is attached. A pause before
+# then closes the microphone, and it stays closed once the listener is ready (pause_state.go,
+# Pause), so a step that paused at once would find closed where it wants listening. Only a read
+# that curl completed within the time left, holding one JSON object whose listener_ready is the
+# boolean true, ends the wait; a failed or malformed read is read again, and a read that ends
+# after the deadline counts for nothing. A listener not ready by then, or a build whose
+# /api/status does not say, is UNKNOWN.
+wait_listener_ready() {
+  local deadline=$(($(now_ms) + event_timeout * 1000)) left max ready=unread status
+  while :; do
+    left=$((deadline - $(now_ms)))
+    ((left > 0)) || listener_not_ready "$ready"
+    ((left <= 5000)) || left=5000
+    printf -v max '%d.%03d' $((left / 1000)) $((left % 1000))
+    ready=unread
+    if status=$(api_status "$max" 2>/dev/null); then
+      ready=$(jq -rs 'if length == 1 and (.[0] | type) == "object" then .[0] | if has("listener_ready") | not then "absent" elif .listener_ready == true then "true" elif .listener_ready == false then "false" else "not a boolean" end else "not one JSON object" end' <<<"$status" 2>/dev/null) \
+        || ready='not JSON'
+    fi
+    (($(now_ms) < deadline)) || listener_not_ready "$ready" ' in a read that ended after the deadline'
+    case $ready in
+      true)
+        pass "$step: the paused listener is ready (/api/status listener_ready true)"
+        return 0
+        ;;
+      absent) unknown "$step: this build's /api/status has no listener_ready, so the step cannot wait for the paused listener before it pauses" ;;
+    esac
+    sleep 0.2
+  done
+}
+
+# listener_not_ready READING [WHEN]: the wait's UNKNOWN, with the last reading of listener_ready.
+listener_not_ready() {
+  unknown "$step: the paused listener is not ready within $event_timeout s (/api/status listener_ready $1)${2:-}: its spotter has not loaded or the Jabra's button is not attached"
 }
 
 person_answer=

@@ -1347,6 +1347,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 		if controls.CaptureState != nil {
 			captureState = controls.CaptureState()
 		}
+		listenerReady := controls.ListenerReady != nil && controls.ListenerReady()
 		switch captureState {
 		case storage.ComponentStatusStalled:
 			// Clip first: the hook may hand out a slice it keeps.
@@ -1411,6 +1412,7 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 			"paused":                    paused,
 			"capturing":                 capturing,
 			"capture_state":             captureState,
+			"listener_ready":            listenerReady,
 			"warnings":                  warnings,
 			"notices":                   notices,
 			"kept_raw_recordings":       kept.Count,

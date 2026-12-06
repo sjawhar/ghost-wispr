@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -190,6 +192,48 @@ func TestPauseHTTPPersists(t *testing.T) {
 	value, ok, err := store.GetAppState(storage.AppStateCapturePaused)
 	if err != nil || !ok || value != "1" {
 		t.Fatalf("stored pause = (%q, %t, %v), want (1, true, nil)", value, ok, err)
+	}
+}
+
+// TestStatusSaysWhetherAPauseWouldListen fails if /api/status's
+// listener_ready is not what Pause decides by (canListen): false with no
+// listener and with one not ready yet, true once it is ready. A pause before
+// then closes the microphone, and nothing moves it to listening later.
+func TestStatusSaysWhetherAPauseWouldListen(t *testing.T) {
+	store, err := storage.NewSQLiteStore(t.TempDir() + "/state.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	capture := newCaptureGate(nil, nil, nil)
+	controls := newPersistentControls(store, capture.Pause, capture, nil)
+	hooks := &server.ControlHooks{IsPaused: capture.IsPaused}
+	hardware := &hardwareControl{light: &reconnectingLight{light: &pluggableLight{present: true}, warnings: newWarningsRegistry()}}
+	wirePauseControls(hooks, controls, capture, hardware, newWarningsRegistry())
+	handler, err := piHandler(fstest.MapFS{"index.html": {Data: []byte("ok")}}, server.NewHub(), store, hooks, "", nil)
+	if err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+	listenerReady := func() any {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+		var status map[string]any
+		if err := json.Unmarshal(response.Body.Bytes(), &status); err != nil {
+			t.Fatalf("decode status: %v (body=%s)", err, response.Body.String())
+		}
+		return status["listener_ready"]
+	}
+	if got := listenerReady(); got != false {
+		t.Fatalf("no listener: listener_ready = %#v, want false", got)
+	}
+	var ready atomic.Bool
+	controls.useListener(capture, func() {}, ready.Load, func() {})
+	if got := listenerReady(); got != false {
+		t.Fatalf("a listener not ready: listener_ready = %#v, want false", got)
+	}
+	ready.Store(true)
+	if got := listenerReady(); got != true {
+		t.Fatalf("a ready listener: listener_ready = %#v, want true", got)
 	}
 }
 
