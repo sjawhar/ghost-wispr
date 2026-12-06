@@ -46,11 +46,11 @@ func getWithin(t *testing.T, url string) (int, string, string) {
 	return 0, "", ""
 }
 
-// TestAReadOnlyBindFailureKeepsRecording fails if a read-only listener whose
+// TestAReadOnlyBindFailureWarnsWithoutStoppingTheMainListener fails if a read-only listener whose
 // address another process holds leaves GET /api/status without one warning
 // that names the address and the listen error, or stops the main web server
 // serving.
-func TestAReadOnlyBindFailureKeepsRecording(t *testing.T) {
+func TestAReadOnlyBindFailureWarnsWithoutStoppingTheMainListener(t *testing.T) {
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
