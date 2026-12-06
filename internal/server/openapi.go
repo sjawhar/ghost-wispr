@@ -247,6 +247,38 @@ var voiceExchangeSchema = map[string]any{
 	},
 }
 
+// readOnlyEndpointSchema is GET /api/status's read_only_endpoint: the
+// record readOnlyEndpointStatus serves.
+var readOnlyEndpointSchema = map[string]any{
+	"type":        "object",
+	"description": "The nightly update's last read of the read-only recording endpoint through Tailscale Serve, as deploy/pi/update.sh records it in read-only-endpoint.json beside the config file, read at each request. Absent while there is no record; {\"state\": \"unreadable\"} alone for a record of another shape. It holds no recording text and no error text.",
+	"properties": map[string]any{
+		"endpoint": map[string]any{
+			"type":        []string{"string", "null"},
+			"description": "The endpoint, https://<the unit's tailnet name>:8443; null when the update could not read the unit's tailnet name (state serve-unreadable)",
+		},
+		"release": map[string]any{"type": "string", "description": "The commit of the release the update run installed or found"},
+		"commit": map[string]any{
+			"type":        []string{"string", "null"},
+			"description": "The commit the endpoint's /api/version reported through Serve; null when no read through Serve ran",
+		},
+		"checked_at": map[string]any{"type": "string", "format": "date-time", "description": "When the update read, in UTC"},
+		"state": map[string]any{
+			"type":        "string",
+			"enum":        append(slices.Clone(readOnlyEndpointStates), "unreadable"),
+			"description": "live: the read through Serve gave the release's commit, a session list and the boundary's refusal of the update's write probe; occupied: another handler holds port 8443, which the update left as it was; serve-unreadable: the update could not read Serve or the unit's tailnet name, and changed nothing; backend-down: the release's read-only listener did not answer as this release's, and Serve was not changed; failed: the publication or the read through Serve failed, and the update put port 8443 back as it was; unreadable: the record is not of this shape",
+		},
+		"sessions_counted": map[string]any{
+			"type":        []string{"integer", "null"},
+			"description": "How many sessions the read of /api/sessions through Serve listed; null when that read did not run",
+		},
+		"write_refused": map[string]any{
+			"type":        []string{"boolean", "null"},
+			"description": "Whether the boundary refused the update's write probe, a PATCH that changes nothing even where writes are admitted, with its fixed 405 refusal; null when no probe ran",
+		},
+	},
+}
+
 // callStatusSchema is GET /api/status's call object, as call.Status gives it
 // (C5).
 var callStatusSchema = map[string]any{
@@ -1294,7 +1326,7 @@ func OpenAPISpec() map[string]any {
 								"application/json": map[string]any{
 									"schema": map[string]any{
 										"type":       "object",
-										"properties": map[string]any{"call": callStatusSchema},
+										"properties": map[string]any{"call": callStatusSchema, "read_only_endpoint": readOnlyEndpointSchema},
 									},
 								},
 							},

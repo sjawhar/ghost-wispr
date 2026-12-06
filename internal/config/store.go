@@ -62,6 +62,10 @@ type Store struct {
 	revision             Revision
 }
 
+// Path is the release config file the store loaded, "" for none. The Pi's
+// update writes its records beside it, in the deploy directory.
+func (s *Store) Path() string { return s.path }
+
 // NewStore loads config from the given release YAML path and its local
 // settings file (if they exist), applies env overrides, loads secrets,
 // validates, and returns a mutable store.

@@ -1430,6 +1430,12 @@ func registerAPIRoutes(mux routeMux, store SessionStore, controls *ControlHooks,
 		if controls.CallStatus != nil {
 			status["call"] = controls.CallStatus()
 		}
+		// The nightly update's last read of the read-only endpoint through
+		// Serve: the production check reads it here, on the original
+		// endpoint, since the INFRA pod that checks cannot reach port 8443.
+		if record, ok := readOnlyEndpointStatus(cfgStore); ok {
+			status["read_only_endpoint"] = record
+		}
 		writeJSON(w, http.StatusOK, status)
 	})
 

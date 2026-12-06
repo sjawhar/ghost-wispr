@@ -21,6 +21,12 @@ log_level: info
 # sessions under it.
 # public_url: https://ghost-wispr.example.ts.net
 
+# The read-only recording endpoint's listener (README "API"): a second listener of this process
+# that serves recording reads alone, with no authorization of its own, for tailscale serve to
+# publish. Only a loopback address is taken, 127.0.0.1:<port> or [::1]:<port>; empty, the default,
+# starts none. Neither the settings page nor ghost-wispr.local.yaml can set it.
+# read_only_addr: 127.0.0.1:8090
+
 # Who may use the API (README "Who may use the API"): the unit itself, a member's Tailscale login
 # in member_domains, or the Google account of an ID token whose audience is public_url, each on
 # its routes: api (every route but /call) or call (/call, the call bridge's link). call_preference,
