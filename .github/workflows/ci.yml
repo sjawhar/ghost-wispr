@@ -261,6 +261,11 @@ jobs:
         # deploy/pi/ci_deploy_tests_test.sh runs the command between the two markers.
         run: |
           # deploy-tests-command:start
+          # A part that names no script would run nothing and pass.
+          if [[ -z ${TESTS//[[:space:]]/} ]]; then
+            echo "::error::Deploy script tests ($PART): the matrix gives this part no test script, so it would run nothing"
+            exit 1
+          fi
           # provision.sh renders the credential files in the service user's runtime directory.
           # provision_unit_test.sh starts transient system units, which the runner's systemd and
           # passwordless sudo allow.
