@@ -1541,13 +1541,20 @@ The older updater installs the matching binary and configuration.
 The next run uses the new updater and publishes port 8443 without a provisioning command.
 If the first run is the last run of the night, publication waits for the next nightly window.
 
-`provision.sh` enables provisioning mode only during its synchronous start of the update unit.
+`provision.sh` opens its live provisioning window before the first reload of the user manager.
+The window covers updates from an already-installed timer, the new timer's reload and activation,
+and the explicit synchronous service start.
+It removes the private runtime marker immediately when that start returns, on success or failure.
+An earlier failure removes the marker through the EXIT trap.
 An updater invocation that starts in that live window, including one from the timer, uses the mode.
+A timer that finishes before the explicit start does not consume the window.
+
 The updater still installs and checks the release, configuration and secrets.
 It also still checks the loopback backend, so `provision.sh` never publishes port 8443 to a
 process that is not this release's read-only listener: a failed backend check fails the run.
 It leaves Serve changes and endpoint reads to provisioning, and records `provisioning`, not `live`.
 `provision.sh` then applies the whole `serve.conf`, including port 8443, and completes the tailnet join.
+
 A timer invocation that starts after the window closes uses the normal backend and TLS checks.
 The mode requires the original provisioning process to remain alive with the same process start time.
 A leftover marker after that process dies cannot enable the mode, even if another process reuses its PID.

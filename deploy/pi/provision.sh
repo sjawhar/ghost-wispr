@@ -672,7 +672,8 @@ make_staging_dir() {
   trap 'if [[ -n $provision_update_marker ]]; then rm -f -- "$provision_update_marker"; fi; rm -rf -- "$staging_dir"' EXIT
 }
 
-# mark_provision_update opens the live start window around the synchronous update start only.
+# mark_provision_update opens the live start window before provisioning reloads the user manager.
+# It remains open through timer activation and the synchronous update start.
 # The private runtime file names this process, its kernel start time and this window's run ID.
 # A timer that finishes before the explicit start can use the window too. Neither invocation
 # consumes it. The marker is removed immediately when the synchronous start returns, even on
@@ -1035,6 +1036,11 @@ use_runtime_dir
 [[ -f $IDENTITY_KEY ]] || fail "there is no key at $IDENTITY_KEY: run provision.sh --key, then provision.sh --certificate FILE, first"
 [[ -f $DEPLOY_DIR/device.crt ]] || fail "there is no certificate at $DEPLOY_DIR/device.crt: run provision.sh --certificate FILE first"
 
+# Open the window before a manager reload can start an already-installed timer's updater.
+# It also covers the new timer's reload and activation, through the synchronous update start.
+make_staging_dir
+mark_provision_update
+
 # The recorder inherits its user manager's environment. Reload the manager first, so that an
 # environment.d or user.conf line written since its last reload counts.
 systemctl --user daemon-reload \
@@ -1048,7 +1054,6 @@ check_release_directory
 read_pi_env
 read_serve_conf
 readonly TAILSCALE_HOSTNAME="$PI_HOST."
-make_staging_dir
 
 sudo install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 "$DEPLOY_DIR" "$DEPLOY_DIR/data"
 install_credentials
@@ -1102,7 +1107,6 @@ systemctl --user enable --now ghost-wispr-update.timer
 # #208, round 2).
 printf 'ghost-wispr provision: starting the nightly update now (systemctl --user start ghost-wispr-update.service)\n'
 update_status=0
-mark_provision_update
 systemctl --user start ghost-wispr-update.service || update_status=$?
 rm -f -- "$provision_update_marker"
 provision_update_marker=''
