@@ -54,8 +54,8 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly repo_root
 readonly pi_dir=$repo_root/deploy/pi
 
-# The tailscale release the office Pi runs, its clientVersion as agent-infra's
-# legion/checks/tailnet-read.sh read it on 2026-12-06T08:02Z, and the SHA-256 of
+# The tailscale release the office Pi runs, its clientVersion as the tailnet's device list gave it
+# on 2026-12-06T08:02Z, and the SHA-256 of
 # pkgs.tailscale.com's static arm64 tarball of that release (its .sha256 there, read 2026-12-06;
 # the tarball's tailscale and tailscaled carry that clientVersion). deploy/pi/rehearsal/control's
 # go.mod names the same release of tailscale.com.
