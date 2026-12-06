@@ -1,27 +1,27 @@
 {
   "TCP": {
+    "10443": {
+      "HTTPS": true
+    },
     "443": {
       "HTTPS": true
     },
     "8443": {
-      "TCPForward": "127.0.0.1:5432"
-    },
-    "10443": {
-      "HTTPS": true
+      "TCPForward": "127.0.0.1:8090"
     }
   },
   "Web": {
+    "ghost-wispr.example-tailnet.ts.net:10443": {
+      "Handlers": {
+        "/": {
+          "Text": "rehearsal-unrelated-10443"
+        }
+      }
+    },
     "ghost-wispr.example-tailnet.ts.net:443": {
       "Handlers": {
         "/": {
           "Proxy": "http://127.0.0.1:8080"
-        }
-      }
-    },
-    "ghost-wispr.example-tailnet.ts.net:10443": {
-      "Handlers": {
-        "/": {
-          "Proxy": "http://127.0.0.1:9100"
         }
       }
     }

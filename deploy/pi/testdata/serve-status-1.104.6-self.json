@@ -6,31 +6,35 @@
   "AuthURL": "",
   "TailscaleIPs": [
     "100.64.0.1",
-    "fd7a:115c:a1e0::1"
+    "fd7a:115c:a1e0:ab12:4843:cd96:6240:1"
   ],
   "Self": {
-    "ID": "nTEST000001",
+    "ID": "TESTCTRL00000001",
     "NodeID": 1,
-    "PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000001",
+    "PublicKey": "nodekey:71a0db2cb49620587d993b25e94ead625c2296b80085b6992c026f36c6ed7b7d",
     "HostName": "ghost-wispr",
     "DNSName": "ghost-wispr.example-tailnet.ts.net.",
     "OS": "linux",
     "UserID": 1,
     "TailscaleIPs": [
       "100.64.0.1",
-      "fd7a:115c:a1e0::1"
+      "fd7a:115c:a1e0:ab12:4843:cd96:6240:1"
     ],
     "AllowedIPs": [
       "100.64.0.1/32",
-      "fd7a:115c:a1e0::1/128"
+      "fd7a:115c:a1e0:ab12:4843:cd96:6240:1/128"
     ],
-    "Addrs": null,
+    "Addrs": [
+      "127.0.0.1:41641",
+      "10.1.0.42:41641",
+      "172.17.0.1:41641"
+    ],
     "CurAddr": "",
-    "Relay": "",
+    "Relay": "rehearsal",
     "PeerRelay": "",
     "RxBytes": 0,
     "TxBytes": 0,
-    "Created": "2026-12-06T00:00:00Z",
+    "Created": "0001-01-01T00:00:00Z",
     "LastWrite": "0001-01-01T00:00:00Z",
     "LastSeen": "0001-01-01T00:00:00Z",
     "LastHandshake": "0001-01-01T00:00:00Z",
@@ -39,22 +43,37 @@
     "ExitNodeOption": false,
     "Active": false,
     "PeerAPIURL": [
-      "http://100.64.0.1:41641",
-      "http://[fd7a:115c:a1e0::1]:41641"
+      "http://100.64.0.1:58436",
+      "http://[fd7a:115c:a1e0:ab12:4843:cd96:6240:1]:58436"
     ],
     "TaildropTarget": 0,
     "NoFileSharingReason": "",
+    "Capabilities": [
+      "HTTPS://TAILSCALE.COM/s/DEPRECATED-NODE-CAPS#see-https://github.com/tailscale/tailscale/issues/11508",
+      "debug-disable-upnp",
+      "funnel",
+      "https",
+      "https://tailscale.com/cap/file-sharing",
+      "https://tailscale.com/cap/funnel-ports?ports=8080,443"
+    ],
+    "CapMap": {
+      "debug-disable-upnp": null,
+      "funnel": null,
+      "https": null,
+      "https://tailscale.com/cap/file-sharing": null,
+      "https://tailscale.com/cap/funnel-ports?ports=8080,443": null
+    },
     "InNetworkMap": true,
     "InMagicSock": false,
     "InEngine": false
   },
-  "Health": null,
+  "Health": [],
   "MagicDNSSuffix": "example-tailnet.ts.net",
   "CurrentTailnet": {
-    "Name": "example-tailnet.ts.net",
+    "Name": "fake-control.example.net",
     "StableID": "",
     "MagicDNSSuffix": "example-tailnet.ts.net",
-    "MagicDNSEnabled": true
+    "MagicDNSEnabled": false
   },
   "CertDomains": [
     "ghost-wispr.example-tailnet.ts.net"
@@ -64,9 +83,9 @@
   "User": {
     "1": {
       "ID": 1,
-      "LoginName": "user1@example.com",
-      "DisplayName": "User One",
-      "ProfilePicURL": ""
+      "LoginName": "user-1@fake-control.example.net",
+      "DisplayName": "User 1",
+      "ProfilePicURL": "https://tailscale.com/static/images/marketing/team-carney.jpg"
     }
   },
   "ClientVersion": null

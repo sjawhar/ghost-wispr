@@ -83,15 +83,15 @@ readonly commit_a commit_b commit_c commit_d wrong_commit
 readonly drive_id='0AAbCdEf_Gh-Ij'
 readonly template="$repo_root/deploy/pi/files/ghost-wispr.yaml"
 # The answers of tailscale 1.104.6, the office Pi's release, that the read-only endpoint's cases
-# read (INFRA-8157), in deploy/pi/testdata. Each is written by hand for now, in the shape that
-# tailscale v1.104.6 prints: ipn.ServeConfig (ipn/serve.go: TCP, a port to {HTTPS} or {TCPForward};
-# Web, "<name>:<port>" to {Handlers}; AllowFunnel) as `tailscale serve status --json` marshals it,
-# and ipnstate.Status (ipn/ipnstate/ipnstate.go: Self.DNSName with its final dot,
-# Self.TailscaleIPs) as `tailscale status --self --json` marshals it, both with json.MarshalIndent,
-# with the neutral tailnet's names. The rehearsal of the real tailscaled (deploy/pi/rehearse.sh)
-# captures the real answers with `sudo tailscale serve status --json` and `tailscale status --self
-# --json`, which replace each but the Funnel one: testcontrol grants no Funnel on 8443, so that one
-# stays written by hand.
+# read (INFRA-8157), in deploy/pi/testdata, with the neutral tailnet's names. Four are real answers
+# of tailscaled 1.104.6-t3b273a64c-gdf9d2ed85 on tailscale's test control server, captured by
+# deploy/pi/rehearse.sh in the deploy-rehearsal job of .github/workflows/release.yml (run
+# 47633967983) with `sudo tailscale serve status --json` and `tailscale status --self --json`, and
+# copied byte for byte: self (self-status s3), published (s3), text-8443 (s5) and tcp-forward-8443
+# (tcp-8443). The Funnel one is written by hand, from published with AllowFunnel on 8443 set, in
+# the shape of ipn.ServeConfig (tailscale v1.104.6 ipn/serve.go): testcontrol grants Funnel on
+# ports 443 and 8080 alone (tstest/integration/testcontrol/testcontrol.go:1073), so no rehearsal
+# can capture a Funnel on 8443.
 #   serve-status-1.104.6-self.json              the device's status: its name and its addresses
 #   serve-status-1.104.6-published.json         443, the release's 8443 line, and 10443
 #   serve-status-1.104.6-text-8443.json         a text on 8443 (serve --bg --https=8443 text:...)
@@ -174,8 +174,8 @@ cat >"$bin/curl" <<'EOF'
 # URL that the glob TEST_CURL_FAIL matches fails as curl does on a network fault (exit 6, the host
 # could not be resolved).
 #
-# The running image's read-only listener (INFRA-8157) answers at http://ADDRESS/, ADDRESS being
-# $TEST_STATE/read-only-addr or 127.0.0.1:8090, while the recorder's unit is active: /api/version
+# The running image's read-only listener (INFRA-8157) answers at http://127.0.0.1:8090/, while the
+# recorder's unit is active: /api/version
 # the image's commit, /api/sessions a list of two sessions, the update's write probe (PATCH
 # /api/sessions/ghost-wispr-update-write-probe, Content-Type: application/json, body {}) the
 # boundary's refusal (405, Allow: GET, HEAD, and the fixed body), any other request the refusal with
@@ -261,10 +261,16 @@ sum() {
   if [[ -f $1 ]] && s=$(sha256sum -- "$1"); then printf '%s\n' "${s%% *}"; else echo none; fi
 }
 
+# running_commit prints the commit that the running image names in its "# answers commit" line, or
+# nothing when no image runs.
+running_commit() {
+  awk '/^# answers commit / { print $4; exit }' "$state/running-image" 2>/dev/null || true
+}
+
 version_answer() {
   local commit
   [[ -e $state/active && ! -e $state/version-mute ]] || exit 7
-  commit=$(awk '/^# answers commit / { print $4; exit }' "$state/running-image" 2>/dev/null || true)
+  commit=$(running_commit)
   [[ -n $commit ]] || exit 7
   printf '{"commit":"%s"}\n' "$commit"
 }
@@ -307,20 +313,16 @@ respond() {
   exit 0
 }
 
-listener_address() {
-  cat -- "$state/read-only-addr" 2>/dev/null || echo 127.0.0.1:8090
-}
-
 # listener_answer PATH answers a request of PATH as the running image's read-only listener does.
 listener_answer() {
   local mode commit marked=('X-Ghost-Wispr-Listener: read-only')
   local refusal='{"error":"the read-only endpoint serves recording reads only"}'
   mode=${2:-$(cat -- "$state/read-only-mode" 2>/dev/null || echo ok)}
   if [[ ! -e $state/active || $mode == mute ]]; then
-    printf 'curl: (7) Failed to connect to %s: Connection refused\n' "$(listener_address)" >&2
+    printf 'curl: (7) Failed to connect to 127.0.0.1:8090: Connection refused\n' >&2
     exit 7
   fi
-  commit=$(awk '/^# answers commit / { print $4; exit }' "$state/running-image" 2>/dev/null || true)
+  commit=$(running_commit)
   [[ -n $commit ]] || exit 7
   if [[ $mode == other-commit ]]; then
     commit=$(printf '9%.0s' {1..40})
@@ -374,7 +376,7 @@ serve_answer() {
       printf 'curl: (7) Failed to connect to %s port %s: Connection refused\n' "$host" "$port" >&2
       exit 7
       ;;
-    "http://$(listener_address)") listener_answer "$path" "$(cat -- "$state/serve-read-only-mode" 2>/dev/null || true)" ;;
+    http://127.0.0.1:8090) listener_answer "$path" "$(cat -- "$state/serve-read-only-mode" 2>/dev/null || true)" ;;
   esac
   respond 502 'Bad Gateway'
 }
@@ -385,7 +387,7 @@ case $url in
   http://127.0.0.1:*/*)
     hostport=${url#http://}
     hostport=${hostport%%/*}
-    if [[ $hostport != "$(listener_address)" ]]; then
+    if [[ $hostport != 127.0.0.1:8090 ]]; then
       printf 'curl: (7) Failed to connect to %s: Connection refused\n' "$hostport" >&2
       exit 7
     fi
@@ -3504,7 +3506,7 @@ expect_unchanged 'secrets-mode, a read failure' "$before"
 [[ ! -s $state/systemctl.log ]] || fail "secrets-mode, a read failure: called systemctl: $(<"$state/systemctl.log")"
 
 begin drift
-# drift (D4): each run still compares the whole Serve and the bootstrap files with the release.
+# drift (D4): each run compares the whole Serve and the bootstrap files with the release.
 # provision.sh applies the whole file. The update publishes only 8443, and leaves other differences
 # for a person to apply with provision.sh. Reporting a difference itself changes no exit code.
 mapfile -t serve_lines < <(grep -Ev '^[[:space:]]*(#|$)' "$repo_root/deploy/pi/files/serve.conf" | LC_ALL=C sort)
@@ -3623,14 +3625,15 @@ new_pi
 install_set two-ports
 serve_json_for "$releases/two-ports/ghost-wispr-pi-deploy/serve.conf" >"$state/serve.json"
 release=two-ports run_update
-expect_run 'drift (two Serve lines)' 0 "ghost-wispr update: already current at commit $commit_b"
+expect_run 'drift (three Serve lines)' 0 "ghost-wispr update: already current at commit $commit_b"
 expect_no_output 'drift (three Serve lines)' 'Serve differs'
+expect_no_output 'drift (three Serve lines)' 'Serve:'
 new_pi
 install_set two-ports
 release=two-ports run_update
 mapfile -t two_lines < <(grep -Ev '^[[:space:]]*(#|$)' "$releases/two-ports/ghost-wispr-pi-deploy/serve.conf" | LC_ALL=C sort)
 printf -v want_two '%s; ' "${two_lines[@]}"
-expect_run 'drift (one of two Serve lines)' 0 \
+expect_run 'drift (two of three Serve lines)' 0 \
   "ghost-wispr update: Serve differs from the release: want ${want_two%; }, have $proxy_at_root; $read_only_proxy; read the whole setting with: sudo tailscale serve status"
 # A Serve status it cannot read (tailscale fails, answers what is not one ServeConfig, or hangs past
 # its 10 s bound) is UNKNOWN, never a match. So is a Serve of a shape the reader does not know: a
@@ -3729,9 +3732,7 @@ old_8443=$(jq -cS --arg target "$old_target" '.Web[].Handlers["/"].Proxy = $targ
 readonly absent_8443 release_8443 old_8443
 # The jq filters of the fixtures that the cases use: no 8443, and 8443 at the old target ($host is
 # the device's name).
-# shellcheck disable=SC2016 # $host is jq's variable.
 readonly no_8443='del(.TCP["8443"]) | del(.Web[$host + ":8443"])'
-# shellcheck disable=SC2016 # $host is jq's variable.
 readonly at_old_target='.Web[$host + ":8443"].Handlers["/"].Proxy = "http://127.0.0.1:8091"'
 
 # serve_fixture NAME [FILTER] prints the Serve fixture serve-status-1.104.6-NAME.json with the jq
@@ -3776,6 +3777,7 @@ serve_run() {
   : >"$state/curl-args.log"
   : >"$state/sudo.log"
   : >"$state/systemctl.log"
+  : >"$state/fs.log"
   run_update
 }
 
@@ -3855,7 +3857,7 @@ expect_record() {
     and (.checked_at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))' \
     "$file" >/dev/null \
     || fail "$1: $file is $(<"$file"), want state $2, release $3, commit $4, sessions_counted $5, write_refused $6, endpoint ${7:-$endpoint_url}"
-  if grep -q 'dummy-' "$file"; then
+  if grep -Eq 'dummy-|rehearsal-unrelated' "$file"; then
     fail "$1: $file holds what the session list or a handler holds: $(<"$file")"
   fi
   "$script_dir/testdata/durable-writes" "$state/fs.log" "$opt" >/dev/null \
@@ -3898,6 +3900,7 @@ expect_served_quietly() {
     fail "$1: ran provision.sh or its Serve apply: $(cat -- "$state/sudo.log" "$state/systemctl.log")"
   fi
   expect_no_output "$1" 'dummy-'
+  expect_no_output "$1" 'rehearsal-unrelated'
 }
 
 # expect_recording_on WHAT [RESTARTS]: the run restarted the recorder RESTARTS times (none by
@@ -4084,7 +4087,6 @@ begin serve-occupied
 # beside Funnel or another name's entry as its own.
 make_release a "$commit_a" && pack_release a
 make_release b "$commit_b" && pack_release b
-# shellcheck disable=SC2016 # $host is jq's variable.
 occupied_serves=("$(serve_fixture text-8443)" "$(serve_fixture published "$at_old_target")"
   "$(serve_fixture published "$at_old_target")" "$(serve_fixture tcp-forward-8443)" "$(serve_fixture funnel-8443)"
   "$(serve_fixture published '.Web["ghost-wispr-1.example-tailnet.ts.net:8443"] = .Web[$host + ":8443"]')")
@@ -4324,7 +4326,8 @@ make_release b "$commit_b" && pack_release b
 for condition in unjoined occupied secrets-fail; do
   what="serve-provisioning, $condition"
   serve_pi b "$(serve_fixture text-8443)"
-  printf '%s %s test-window\n' "$$" "$(lib process_start_ticks "$$")" >"$state/runtime/ghost-wispr-provision-update"
+  marker_line="$$ $(lib process_start_ticks "$$") test-window"
+  printf '%s\n' "$marker_line" >"$state/runtime/ghost-wispr-provision-update"
   chmod 0600 "$state/runtime/ghost-wispr-provision-update"
   expected=0 endpoint=''
   case $condition in
@@ -4344,13 +4347,14 @@ for condition in unjoined occupied secrets-fail; do
   # Deterministically finish a timer before the explicit start. Both must retain the mode.
   rm -f -- "$state/self-exit" "$state/pi-secrets-mode"
   invocation_id=test-explicit-invocation release=b serve_run
-  expect_run "$what, explicit start after a completed timer" 0
+  expect_run "$what, explicit start after a completed timer" 0 \
+    'ghost-wispr update: left the read-only endpoint Serve step to the live provisioning run; no endpoint read through Serve ran'
   expect_serve_unchanged "$what, explicit start"
   expect_serve_writes "$what, explicit start"
   expect_no_serve_read "$what, explicit start"
   expect_record "$what, explicit start" provisioning "$commit_b" null null null
-  read -r caller ticks window <"$state/runtime/ghost-wispr-provision-update"
-  [[ $caller == "$$" && $window == test-window ]] || fail "$what: the mode consumed or changed the start window"
+  [[ $(<"$state/runtime/ghost-wispr-provision-update") == "$marker_line" ]] \
+    || fail "$what: the mode consumed or changed the start window: $(<"$state/runtime/ghost-wispr-provision-update")"
   rm -f -- "$state/runtime/ghost-wispr-provision-update"
   release=b serve_run
   expect_run "$what, a later timer" 10

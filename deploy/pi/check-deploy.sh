@@ -28,7 +28,7 @@
 #   6  Each protected recording (PI_PROTECTED_RECORDINGS) has its sha256.
 #   7  The three bootstrap files on the Pi have the sha256 the release's manifest gives them, and
 #      Serve's setting matches the release's serve.conf. The nightly update publishes 8443 itself;
-#      provision.sh still applies the whole file.
+#      provision.sh applies the whole file.
 #   8  journald runs the release's journald-ghost-wispr.conf: each value of it is the one that
 #      `systemd-analyze cat-config systemd/journald.conf` gives last, the running journald has this
 #      machine's /var/log/journal/<machine-id>/system.journal open and no journal in /run, and its

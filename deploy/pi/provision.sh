@@ -681,7 +681,7 @@ make_staging_dir() {
 mark_provision_update() {
   local caller=$BASHPID ticks
   ticks=$(process_start_ticks "$caller") || fail 'cannot read the provisioning process start time'
-  provision_update_marker="$runtime_dir/ghost-wispr-provision-update"
+  provision_update_marker="$runtime_dir/$PI_LIB_PROVISION_UPDATE_MARKER"
   if ! { printf '%s %s %s\n' "$caller" "$ticks" "$RUN_ID" >"$staging_dir/provision-update" \
     && chmod 0600 "$staging_dir/provision-update" \
     && mv -f -- "$staging_dir/provision-update" "$provision_update_marker"; }; then

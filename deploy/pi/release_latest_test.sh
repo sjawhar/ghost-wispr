@@ -480,7 +480,10 @@ check_jobs() {
   [[ $(grep -c '^ *concurrency:' "$wf") == 2 ]] \
     || why 'release.yml sets concurrency: outside the latest job and the deploy-rehearsal job' || return 1
   rehearsal=$(job_block "$wf" deploy-rehearsal) || why 'release.yml has no deploy-rehearsal job' || return 1
-  job_key "$rehearsal" concurrency >/dev/null || why 'the deploy-rehearsal job sets no concurrency: of its own' || return 1
+  value=$(job_key "$rehearsal" concurrency) || why 'the deploy-rehearsal job sets no concurrency: of its own' || return 1
+  # The rehearsal's group must be its own, so main's latest job never waits behind a rehearsal.
+  [[ $value != *release-latest* ]] \
+    || why "the deploy-rehearsal job's concurrency names release-latest: [${value//$'\n'/ }]" || return 1
   value=$(job_key "$rehearsal" if) || value=
   [[ $value == "    if: github.event_name == 'pull_request'" ]] \
     || why "the deploy-rehearsal job runs on [${value#    }], not on pull requests alone" || return 1

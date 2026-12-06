@@ -44,6 +44,10 @@ PI_LIB_BUSY_REASON_FILTER='if .active_session_id != "" then "active session" eli
 # stop and its own unit's start; so no two runs replace the release at once.
 # shellcheck disable=SC2034 # callfault-run.sh and branch-run.sh, which source this file, read it.
 PI_LIB_TEMPORARY_UNIT_LOCK=ghost-wispr-temporary-unit.lock
+# The private runtime file (in XDG_RUNTIME_DIR) of provision.sh's live start window around its
+# synchronous start of the nightly update: provision.sh writes it, update.sh reads it.
+# shellcheck disable=SC2034 # provision.sh and update.sh, which source this file, read it.
+PI_LIB_PROVISION_UPDATE_MARKER=ghost-wispr-provision-update
 # The transient system units that a provisioning run is (provision.sh): the run itself, and the
 # detached tailnet join it starts. systemd starts a unit of each name once at a time, so a second
 # run cannot start while the first runs, and the end of a run, however it comes, ends every process
@@ -427,7 +431,7 @@ serve_lines_from_status() {
 process_start_ticks() {
   local pl_stat pl_fields
   [[ $1 =~ ^[1-9][0-9]*$ ]] || return 1
-  IFS= read -r pl_stat <"/proc/$1/stat" 2>/dev/null || return 1
+  { IFS= read -r pl_stat <"/proc/$1/stat"; } 2>/dev/null || return 1
   read -ra pl_fields <<<"${pl_stat##*) }"
   [[ ${pl_fields[0]:-} != Z && ${pl_fields[0]:-} != X && ${pl_fields[19]:-} =~ ^[0-9]+$ ]] || return 1
   printf '%s\n' "${pl_fields[19]}"

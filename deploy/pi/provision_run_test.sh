@@ -911,6 +911,9 @@ case $1 in
         cat -- "$state"
         ;;
       reset)
+        # Whether provisioning's update start window was still open when its Serve apply began.
+        if [[ -e $TEST_RUNTIME_DIR/ghost-wispr-provision-update ]]; then echo open; else echo closed; fi \
+          >>"$TEST_LOG.window-at-apply"
         printf '{}\n' >"$state"
         if [[ -n ${TEST_KILL_AFTER_RESET:-} ]]; then
           kill -KILL "$(sed -n 's/^MainPID=//p' "$TEST_SYSTEM_UNITS/ghost-wispr-provision.service")"
@@ -1870,6 +1873,33 @@ begin provisioning-window
 # open. Both must leave Serve unchanged, and the next timer after its removal must read normally.
 make_release provisioning "$commit_c" "$commit_c"
 readonly unjoined_status='{"Self":{"Tags":null,"DNSName":"ghost-wispr.example-tailnet.ts.net.","TailscaleIPs":["100.64.0.2"]}}'
+# timer_start WHAT starts the update unit as its timer does once provisioning has ended: with the
+# settings, PATH and clock that a run's unit gives the update (run_provision, real_provision), on
+# the joined node, with no provisioning window open. On a failed start it fails with the start's
+# exit status, what systemctl printed, and the update's journal lines.
+timer_start() {
+  local status=0
+  : >"$work_dir/journal"
+  printf '1000\n' >"$TEST_CLOCK"
+  env PATH="$bin:$PATH" XDG_RUNTIME_DIR="$runtime_dir" GHOST_WISPR_DEPLOY_DIR="$deploy" GHOST_WISPR_UNIT_DIR="$units" \
+    GHOST_WISPR_IDENTITY_KEY="$key" GHOST_WISPR_SYSTEM_ROOT="$sysroot" GHOST_WISPR_RELEASE_API="$release_api" \
+    GHOST_WISPR_STATUS_URL="$status_url" GHOST_WISPR_VERSION_URL="$version_url" \
+    TEST_REAL_UPDATE=1 TEST_JOURNAL="$work_dir/journal" TEST_SELF_STATUS="$joined_status" \
+    systemctl --user start ghost-wispr-update.service >"$work_dir/timer.out" 2>&1 || status=$?
+  rm -f -- "$TEST_CLOCK"
+  ((status == 0)) \
+    || fail "$1: the timer's start of ghost-wispr-update.service exited $status: $(<"$work_dir/timer.out"); the update's lines: $(<"$work_dir/journal")"
+}
+# expect_live WHAT: the timer's run published 8443, read it through Serve and recorded it live.
+expect_live() {
+  jq -e --arg commit "$commit_c" '.state == "live" and .release == $commit and .commit == $commit
+    and (.sessions_counted | type) == "number" and .write_refused == true' "$deploy/read-only-endpoint.json" >/dev/null \
+    || fail "$1: the record is $(cat -- "$deploy/read-only-endpoint.json" 2>/dev/null || echo missing), want live; the update's lines: $(<"$work_dir/journal")"
+  jq -e --arg hp "$TEST_SERVE_HOST:8443" '.TCP["8443"] == {HTTPS: true} and .Web[$hp] == {Handlers: {"/": {Proxy: "http://127.0.0.1:8090"}}}' \
+    "$TEST_SERVE_STATE" >/dev/null || fail "$1: Serve's 8443 is not the release's line: $(<"$TEST_SERVE_STATE")"
+  grep -Eq "^curl .*--resolve $TEST_SERVE_HOST:8443:100\\.64\\.0\\.2 .*https://$TEST_SERVE_HOST:8443/api/version" "$TEST_LOG" \
+    || fail "$1: the timer did not read the endpoint through Serve: $(<"$TEST_LOG")"
+}
 for condition in unjoined occupied timer-before-explicit; do
   new_pi
   if [[ $condition != unjoined ]]; then
@@ -1886,7 +1916,8 @@ for condition in unjoined occupied timer-before-explicit; do
   jq -e --arg commit "$commit_c" '.state == "provisioning" and .release == $commit
     and .commit == null and .sessions_counted == null and .write_refused == null' \
     "$deploy/read-only-endpoint.json" >/dev/null || fail "provisioning-window, $condition: the skipped step claimed a read"
-  [[ ! -e $runtime_dir/ghost-wispr-provision-update ]] || fail 'the start window stayed open after systemctl returned'
+  grep -qx closed "$TEST_LOG.window-at-apply" 2>/dev/null && ! grep -qx open "$TEST_LOG.window-at-apply" \
+    || fail "provisioning-window, $condition: the start window was not closed when apply_serve reset Serve: $(cat -- "$TEST_LOG.window-at-apply" 2>/dev/null || echo 'no reset')"
   logged 'tailscale serve --bg --https 8443 http://127.0.0.1:8090' || fail "provisioning-window, $condition: apply_serve was not reached"
   [[ -s $TEST_LOG.join ]] || fail "provisioning-window, $condition: the join was not reached"
   if grep -Eq 'curl .*https://[^ /]+:8443/|tailscale serve --bg --https=8443' "$TEST_LOG"; then
@@ -1900,11 +1931,9 @@ for condition in unjoined occupied timer-before-explicit; do
     [[ $(grep -c 'left the read-only endpoint Serve step to the live provisioning run' "$work_dir/journal") == 2 ]] \
       || fail 'the early timer consumed the explicit start window'
   fi
-  TEST_REAL_UPDATE=1 TEST_JOURNAL="$work_dir/journal" TEST_SELF_STATUS=$joined_status XDG_RUNTIME_DIR=$runtime_dir \
-    "$bin/systemctl" --user start ghost-wispr-update.service \
-    || fail "provisioning-window, $condition: the next normal timer failed"
-  jq -e '.state == "live" and .sessions_counted == 0 and .write_refused == true' \
-    "$deploy/read-only-endpoint.json" >/dev/null || fail 'the timer after the window did not read the endpoint'
+  : >"$TEST_LOG"
+  timer_start "provisioning-window, $condition, the next timer"
+  expect_live "provisioning-window, $condition, the next timer"
 done
 # SIGKILL bypasses the provisioning EXIT trap, leaving the marker. The PID/start-time guard must
 # reject that actual leftover on the next timer. A still-live PID with another start time is the
@@ -1918,11 +1947,9 @@ for stale in killed reused-pid; do
     printf '%s %s test-window\n' "$$" "$((ticks + 1))" >"$runtime_dir/ghost-wispr-provision-update"
     chmod 0600 "$runtime_dir/ghost-wispr-provision-update"
   fi
-  TEST_REAL_UPDATE=1 TEST_JOURNAL="$work_dir/journal" TEST_SELF_STATUS=$joined_status XDG_RUNTIME_DIR=$runtime_dir \
-    "$bin/systemctl" --user start ghost-wispr-update.service \
-    || fail "provisioning-window, $stale: the next timer failed"
-  jq -e '.state == "live" and .write_refused == true' "$deploy/read-only-endpoint.json" >/dev/null \
-    || fail "provisioning-window, $stale: the leftover suppressed the timer"
+  : >"$TEST_LOG"
+  timer_start "provisioning-window, a $stale marker, the next timer"
+  expect_live "provisioning-window, a $stale marker, the next timer"
 done
 rm -f -- "$runtime_dir/ghost-wispr-provision-update"
 
