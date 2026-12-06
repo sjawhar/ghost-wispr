@@ -19,8 +19,10 @@
 // speaks TLS with httptest's certificate, which the node accepts because the map marks it
 // InsecureForTests, as the helper's map does.
 //
-// It listens on loopback alone, refuses any other address, writes the control server's URL to the
-// file -url-file names once each server answers, and runs until it is stopped (SIGTERM or SIGINT).
+// It listens on loopback alone, each server on a port the kernel picks: the control server admits
+// any node that asks, so it must not answer anything but this runner. It writes the control
+// server's URL to the file -url-file names once each server answers, and runs until it is stopped
+// (SIGTERM or SIGINT).
 package main
 
 import (
@@ -50,24 +52,20 @@ import (
 const magicDNSDomain = "example-tailnet.ts.net"
 
 func main() {
-	listen := flag.String("listen", "127.0.0.1:0", "the loopback address the control server listens on")
 	urlFile := flag.String("url-file", "", "the file to write the control server's URL to, once every server answers")
 	flag.Parse()
 	if *urlFile == "" || flag.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "usage: control -url-file FILE [-listen 127.0.0.1:PORT]")
+		fmt.Fprintln(os.Stderr, "usage: control -url-file FILE")
 		os.Exit(2)
 	}
 	log.SetPrefix("rehearsal control: ")
-	if err := run(*listen, *urlFile); err != nil {
+	if err := run(*urlFile); err != nil {
 		log.Printf("%v", err)
 		os.Exit(1)
 	}
 }
 
-func run(listen, urlFile string) error {
-	if err := requireLoopback(listen); err != nil {
-		return err
-	}
+func run(urlFile string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
@@ -118,7 +116,7 @@ func run(listen, urlFile string) error {
 		},
 	}
 
-	controlListener, err := net.Listen("tcp", listen)
+	controlListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return fmt.Errorf("control server: %w", err)
 	}
@@ -156,19 +154,6 @@ func run(listen, urlFile string) error {
 	case err := <-serveErr:
 		return fmt.Errorf("control server: %w", err)
 	}
-}
-
-// requireLoopback refuses a listen address whose host is not a loopback IP: the control server
-// admits any node that asks, so it must not answer anything but this runner.
-func requireLoopback(addr string) error {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("-listen %q: %w", addr, err)
-	}
-	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("-listen %q: the host must be a loopback IP address, such as 127.0.0.1", addr)
-	}
-	return nil
 }
 
 // answers fails unless a GET of url answers status.

@@ -99,11 +99,11 @@ type recorderOptions struct {
 	allowUncleanStop bool
 }
 
-// recorder is one run of the recorder binary: its temporary directory, its
-// two listeners and the fake provider its model providers call.
+// recorder is one run of the recorder binary: its database and output in a
+// temporary directory, its two listeners and the fake provider its model
+// providers call.
 type recorder struct {
 	opts        recorderOptions
-	dir         string
 	dbPath      string
 	outputPath  string // the recorder's stdout and stderr, what systemd's journal gets on the Pi
 	mainURL     string
@@ -128,7 +128,6 @@ func startRecorder(t *testing.T, opts recorderOptions) *recorder {
 	dir := t.TempDir()
 	r := &recorder{
 		opts:       opts,
-		dir:        dir,
 		dbPath:     filepath.Join(dir, "ghost-wispr.db"),
 		outputPath: filepath.Join(dir, "recorder-output.log"),
 		client: &http.Client{
@@ -466,13 +465,13 @@ func logRequest(t *testing.T, listener string, req *request, got answer, extra s
 
 // providerRequest is a request the fake provider received.
 type providerRequest struct {
-	method, uri, kind string
-	body              []byte
+	uri, kind string
+	body      []byte
 }
 
 // fakeProvider stands in for every model provider: the Gemini API's batch
 // jobs and the OpenAI API's embeddings and speech. It records each request's
-// method, path with its query, and body, and answers an embedding, the
+// path with its query, its kind and its body, and answers an embedding, the
 // finished summary batch job of the fixture, and a tenth of a second of
 // silent PCM; anything else gets 404.
 type fakeProvider struct {
@@ -515,7 +514,7 @@ func (p *fakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(io.LimitReader(r.Body, maxAnswer))
 	kind := providerKind(r.Method, r.URL.Path)
 	p.mu.Lock()
-	p.requests = append(p.requests, providerRequest{method: r.Method, uri: r.URL.RequestURI(), kind: kind, body: body})
+	p.requests = append(p.requests, providerRequest{uri: r.URL.RequestURI(), kind: kind, body: body})
 	p.mu.Unlock()
 	switch kind {
 	case "embedding":
@@ -596,8 +595,8 @@ func (p *fakeProvider) kinds() map[string]int {
 	return counts
 }
 
-// scan is the reader of the fake provider's request log: every method,
-// path, query and body it received.
+// scan is the reader of the fake provider's request log: every path, query
+// and body it received.
 func (p *fakeProvider) scan(needles []string) readerResult {
 	p.mu.Lock()
 	defer p.mu.Unlock()

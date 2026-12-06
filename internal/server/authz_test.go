@@ -1071,12 +1071,10 @@ func (l *routeLog) total() int {
 	return n
 }
 
-// everyRouteHandler is the server's whole handler with authz, with every
-// control hook set, so each route a hook enables registers too, and a
-// routeLog in place of each route.
-func everyRouteHandler(t *testing.T, authz *Authorizer) (http.Handler, *routeLog) {
-	t.Helper()
-	routes := &routeLog{reached: map[string]int{}}
+// stubHooks are control hooks with every hook set, so each route a hook
+// enables registers. Each hook returns its zero values, after it calls
+// called, when that is not nil, with the hook's name.
+func stubHooks(called func(name string)) *ControlHooks {
 	hooks := &ControlHooks{}
 	v := reflect.ValueOf(hooks).Elem()
 	for i := range v.NumField() {
@@ -1084,8 +1082,11 @@ func everyRouteHandler(t *testing.T, authz *Authorizer) (http.Handler, *routeLog
 		if field.Kind() != reflect.Func {
 			continue
 		}
-		fn := field.Type()
+		name, fn := v.Type().Field(i).Name, field.Type()
 		field.Set(reflect.MakeFunc(fn, func([]reflect.Value) []reflect.Value {
+			if called != nil {
+				called(name)
+			}
 			out := make([]reflect.Value, fn.NumOut())
 			for j := range out {
 				out[j] = reflect.Zero(fn.Out(j))
@@ -1093,6 +1094,16 @@ func everyRouteHandler(t *testing.T, authz *Authorizer) (http.Handler, *routeLog
 			return out
 		}))
 	}
+	return hooks
+}
+
+// everyRouteHandler is the server's whole handler with authz, with every
+// control hook set (stubHooks), so each route a hook enables registers too,
+// and a routeLog in place of each route.
+func everyRouteHandler(t *testing.T, authz *Authorizer) (http.Handler, *routeLog) {
+	t.Helper()
+	routes := &routeLog{reached: map[string]int{}}
+	hooks := stubHooks(nil)
 	hooks.AdmitRequest = nil // each request is served as it comes
 	hooks.RouteHandler = routes.handler
 	hooks.Authorizer = authz

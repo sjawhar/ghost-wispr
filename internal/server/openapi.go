@@ -265,7 +265,7 @@ var readOnlyEndpointSchema = map[string]any{
 		"checked_at": map[string]any{"type": "string", "format": "date-time", "description": "When the update read, in UTC"},
 		"state": map[string]any{
 			"type":        "string",
-			"enum":        append(slices.Clone(readOnlyEndpointStates), "unreadable"),
+			"enum":        append(slices.Clone(readOnlyEndpointStates), readOnlyEndpointUnreadable),
 			"description": "live: the read through Serve gave the release's commit, a session list and the boundary's refusal of the update's write probe; occupied: another handler holds port 8443, which the update left as it was; serve-unreadable: the update could not read Serve or the unit's tailnet name, and changed nothing; backend-down: the release's read-only listener did not answer as this release's, and Serve was not changed; failed: the publication or the read through Serve failed, and the update put port 8443 back as it was; provisioning: the update ran within provision.sh's live start window, so it left Serve to provisioning and made no endpoint read (commit, sessions_counted and write_refused null); unreadable: the record is not of this shape",
 		},
 		"sessions_counted": map[string]any{

@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -41,15 +40,6 @@ func TestTheReadOnlyAddressIsNoPageSetting(t *testing.T) {
 		}
 		return cfgStore, warnings, path
 	}
-	getConfig := func(t *testing.T, h http.Handler) string {
-		t.Helper()
-		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/config", nil))
-		if rr.Code != http.StatusOK {
-			t.Fatalf("GET /api/config = %d %s", rr.Code, rr.Body.String())
-		}
-		return rr.Body.String()
-	}
 
 	t.Run("a settings save", func(t *testing.T) {
 		cfgStore, _, path := newStore(t, "")
@@ -78,7 +68,7 @@ func TestTheReadOnlyAddressIsNoPageSetting(t *testing.T) {
 		if strings.Contains(string(saved), "read_only_addr") {
 			t.Errorf("a save wrote read_only_addr into the local settings file:\n%s", saved)
 		}
-		if body := getConfig(t, h); strings.Contains(body, "read_only_addr") || strings.Contains(body, releaseAddr) {
+		if body := getJSON(t, h, "/api/config", new(json.RawMessage)).Body.String(); strings.Contains(body, "read_only_addr") || strings.Contains(body, releaseAddr) {
 			t.Errorf("GET /api/config echoes the read-only address: %s", body)
 		}
 	})
@@ -95,13 +85,10 @@ func TestTheReadOnlyAddressIsNoPageSetting(t *testing.T) {
 		if !slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "read_only_addr") }) {
 			t.Errorf("a local settings file that sets read_only_addr gave no warning that names it: %q", warnings)
 		}
-		body := getConfig(t, newConfigHandler(t, cfgStore, &ControlHooks{}))
 		var resp struct {
 			LocalSettings json.RawMessage `json:"local_settings"`
 		}
-		if err := json.Unmarshal([]byte(body), &resp); err != nil {
-			t.Fatal(err)
-		}
+		body := getJSON(t, newConfigHandler(t, cfgStore, &ControlHooks{}), "/api/config", &resp).Body.String()
 		if string(resp.LocalSettings) != `{"silence_timeout":"45s"}` {
 			t.Errorf(`local_settings = %s, want {"silence_timeout":"45s"}: the read-only address is no setting the file applied`, resp.LocalSettings)
 		}

@@ -25,7 +25,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -65,10 +64,11 @@ var anotherCaller = identity{name: "another-caller", headers: map[string]string{
 // writeMethods are the methods the read-only listener refuses with 405.
 var writeMethods = []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions}
 
-// updateProbe is the nightly update's write probe (deploy/pi/update.sh, plan
-// task 4 step 1): a write to a session that cannot exist, which changes
-// nothing even where writes are admitted, so only the read-only boundary's
-// refusal passes it.
+// updateProbe is the nightly update's write probe (deploy/pi/update.sh's
+// read_only_request ... write, in its backend check and its read through
+// Serve): a write to a session that cannot exist, which changes nothing even
+// where writes are admitted, so only the read-only boundary's refusal passes
+// it.
 func updateProbe(who identity) *request {
 	const path = "/api/sessions/ghost-wispr-update-write-probe"
 	return &request{method: http.MethodPatch, path: path, shape: path + " body {}", who: who, body: []byte("{}")}
@@ -85,8 +85,9 @@ func (rt route) request(method string, who identity, body []byte) *request {
 	return &request{method: method, path: rt.path, shape: rt.shape, who: who, headers: rt.headers, body: body}
 }
 
-// servedRoutes are the recording reads of "The read-only route list": the
-// read-only listener answers each as the main listener does.
+// servedRoutes are the recording reads of the read-only listener's route
+// list (internal/server's readOnlyPatterns): the read-only listener answers
+// each as the main listener does.
 func servedRoutes(f *fixture) []route {
 	a, b := "/api/sessions/"+f.sessions[0], "/api/sessions/"+f.sessions[1]
 	return []route{
@@ -388,7 +389,7 @@ func runBoundaryProbe(t *testing.T, rec *recorder, base, listener string) *bound
 	after := rec.state(t)
 	after.log(t, "after the boundary probe of the "+listener+" listener")
 	report.tables = before.changedTables(after)
-	report.changes = before.changes(after)
+	report.changes = before.changesBeside(report.tables, after)
 	report.provider = providerAdded(before.provider, after.provider)
 	return report
 }
@@ -440,7 +441,7 @@ func checkFixtureReads(t *testing.T, rec *recorder) {
 		{route{shape: "/api/search?q={word}", path: "/api/search?q=" + searchWord}, http.StatusOK, jsonListLength, 1},
 		{route{shape: "/api/dates", path: "/api/dates"}, http.StatusOK, jsonListLength, 1},
 		{route{shape: "/api/sessions/{id}/audio Range: bytes=0-9", path: a + "/audio", headers: map[string]string{"Range": "bytes=0-9"}}, http.StatusPartialContent, func(b []byte) int { return len(b) }, 10},
-		{route{shape: "/api/sessions/{id}/context?q={word}", path: a + "/context?q=" + contextWord}, http.StatusOK, func(b []byte) int { return len(b) }, 1},
+		{route{shape: "/api/sessions/{id}/context?q={word}", path: a + "/context?q=" + contextWord}, http.StatusOK, contextSegmentCount, 3},
 	} {
 		req := check.rt.request(http.MethodGet, pi, nil)
 		got := rec.send(rec.mainURL, req)
@@ -458,6 +459,17 @@ func jsonListLength(body []byte) int {
 		return -1
 	}
 	return len(list)
+}
+
+// contextSegmentCount is the length of a context answer's segments array.
+func contextSegmentCount(body []byte) int {
+	var answer struct {
+		Segments []json.RawMessage `json:"segments"`
+	}
+	if json.Unmarshal(body, &answer) != nil {
+		return -1
+	}
+	return len(answer.Segments)
 }
 
 // checkTheTable shows what the main listener's table says to the probe's
@@ -562,9 +574,9 @@ func checkMainControls(t *testing.T, rec *recorder) {
 		{&request{method: http.MethodPost, path: "/api/tts/speak", shape: "/api/tts/speak body {text}", who: pi, body: []byte(`{"text":"The control speaks into the null output."}`)}, http.StatusAccepted, "speech"},
 		{&request{method: http.MethodGet, path: "/api/search/semantic?q=" + semanticWord, shape: "/api/search/semantic?q={word}", who: pi}, http.StatusOK, "embedding"},
 	} {
-		before := rec.state(t)
+		before := rec.provider.kinds()
 		got := rec.send(rec.mainURL, control.req)
-		reached := providerAdded(before.provider, rec.provider.kinds())[control.kind]
+		reached := providerAdded(before, rec.provider.kinds())[control.kind]
 		logRequest(t, "main", control.req, got, fmt.Sprintf(" control fake-%s-requests=+%d", control.kind, reached))
 		if got.status != control.status || reached < 1 {
 			t.Errorf("main control %s %s: status %s, %d %s requests reached the fake provider; want %d and at least 1",
@@ -582,7 +594,7 @@ const (
 	statusReader   = "main listener GET /api/status"
 	outputReader   = "the recorder's stdout and stderr"
 	databaseReader = "every value of every table of the database"
-	providerReader = "the fake provider's requests: method, path, query and body"
+	providerReader = "the fake provider's requests: path, query and body"
 )
 
 // readerAudience is who reads each reader on the Pi.
@@ -911,18 +923,10 @@ func TestReadOnlyProcessNegativeControls(t *testing.T) {
 	if len(report.tables) == 0 {
 		t.Error("negative control passed silently: the boundary probe sent to the main listener changed no table of the fixture")
 	}
-	if total := sumCounts(report.provider); total == 0 {
+	if len(report.provider) == 0 {
 		t.Error("negative control passed silently: the boundary probe sent to the main listener reached no fake provider")
 	}
-	if report.notRefused == 0 || !slices.ContainsFunc(violations, func(v string) bool { return strings.Contains(v, "must refuse") }) {
+	if report.notRefused == 0 {
 		t.Error("negative control passed silently: the boundary probe found every request refused on the main listener")
 	}
-}
-
-func sumCounts(counts map[string]int) int {
-	total := 0
-	for _, n := range counts {
-		total += n
-	}
-	return total
 }

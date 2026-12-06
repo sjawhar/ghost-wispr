@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,37 +24,25 @@ func TestTheStatusServesTheReadOnlyEndpointRecord(t *testing.T) {
 		other   = "89abcdef0123456789abcdef0123456789abcdef"
 	)
 	live := `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":"` + release + `","checked_at":"2026-12-06T04:15:02Z","state":"live","sessions_counted":7,"write_refused":true}`
+	occupied := `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"occupied","sessions_counted":null,"write_refused":null}`
+	serveUnreadable := `{"endpoint":null,"release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"serve-unreadable","sessions_counted":null,"write_refused":null}`
+	backendDown := `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"backend-down","sessions_counted":null,"write_refused":null}`
+	failed := `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":"` + other + `","checked_at":"2026-12-06T04:15:02+00:00","state":"failed","sessions_counted":0,"write_refused":false}`
+	provisioning := `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"provisioning","sessions_counted":null,"write_refused":null}`
+	provisioningNoName := `{"endpoint":null,"release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"provisioning","sessions_counted":null,"write_refused":null}`
 	unreadable := `{"state":"unreadable"}`
 	for name, tc := range map[string]struct {
 		file string // "" for none
 		want string // "" for no read_only_endpoint
 	}{
-		"no file": {},
-		"live":    {file: live, want: live},
-		"occupied": {
-			file: `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"occupied","sessions_counted":null,"write_refused":null}`,
-			want: `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"occupied","sessions_counted":null,"write_refused":null}`,
-		},
-		"serve-unreadable, with no tailnet name": {
-			file: `{"endpoint":null,"release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"serve-unreadable","sessions_counted":null,"write_refused":null}`,
-			want: `{"endpoint":null,"release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"serve-unreadable","sessions_counted":null,"write_refused":null}`,
-		},
-		"backend-down": {
-			file: `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"backend-down","sessions_counted":null,"write_refused":false}`,
-			want: `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"backend-down","sessions_counted":null,"write_refused":false}`,
-		},
-		"failed": {
-			file: `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":"` + other + `","checked_at":"2026-12-06T04:15:02+00:00","state":"failed","sessions_counted":0,"write_refused":false}`,
-			want: `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":"` + other + `","checked_at":"2026-12-06T04:15:02+00:00","state":"failed","sessions_counted":0,"write_refused":false}`,
-		},
-		"provisioning, which made no read": {
-			file: `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"provisioning","sessions_counted":null,"write_refused":null}`,
-			want: `{"endpoint":"https://ghost-wispr.example.ts.net:8443","release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"provisioning","sessions_counted":null,"write_refused":null}`,
-		},
-		"provisioning, with no tailnet name": {
-			file: `{"endpoint":null,"release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"provisioning","sessions_counted":null,"write_refused":null}`,
-			want: `{"endpoint":null,"release":"` + release + `","commit":null,"checked_at":"2026-12-06T04:15:02Z","state":"provisioning","sessions_counted":null,"write_refused":null}`,
-		},
+		"no file":                                {},
+		"live":                                   {file: live, want: live},
+		"occupied":                               {file: occupied, want: occupied},
+		"serve-unreadable, with no tailnet name": {file: serveUnreadable, want: serveUnreadable},
+		"backend-down":                           {file: backendDown, want: backendDown},
+		"failed":                                 {file: failed, want: failed},
+		"provisioning, which made no read":       {file: provisioning, want: provisioning},
+		"provisioning, with no tailnet name":     {file: provisioningNoName, want: provisioningNoName},
 		"extra keys": {
 			file: strings.TrimSuffix(live, "}") + `,"error":"curl: (60) the read's own text","handler":"http://127.0.0.1:9999"}`,
 			want: live,
@@ -160,15 +147,8 @@ func newReadOnlyRecordStore(t *testing.T) (*config.Store, string) {
 // whether the answer has it.
 func statusReadOnlyEndpoint(t *testing.T, h http.Handler) (json.RawMessage, bool) {
 	t.Helper()
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/status", nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("GET /api/status = %d %s", rr.Code, rr.Body.String())
-	}
 	var status map[string]json.RawMessage
-	if err := json.Unmarshal(rr.Body.Bytes(), &status); err != nil {
-		t.Fatal(err)
-	}
+	getJSON(t, h, "/api/status", &status)
 	got, ok := status["read_only_endpoint"]
 	return got, ok
 }

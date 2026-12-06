@@ -250,8 +250,9 @@ jobs:
   # The read-only listener's real-process checks (dispatch://INFRA-8157, c-read-boundary and
   # c-caller-text): this pull request's own arm64 build, with its web assets, run by tests/readonly
   # on temporary storage, with a fake model provider and ALSA's null output. The runner gets the
-  # binary's runtime libraries as the Pi does (deploy/pi/provision.sh), through an apt package
-  # cache of its own, kept as the release job keeps its one.
+  # binary's runtime libraries as the Pi does (deploy/pi/provision.sh). This job runs on pull
+  # requests alone, so it saves no cache, which only its own pull request could restore: it
+  # restores the release job's apt package cache, which main's runs save and which holds them.
   readonly-process:
     name: Read-only listener process
     needs: release
@@ -273,14 +274,13 @@ jobs:
           sha256sum --check --strict ghost-wispr-linux-arm64.sha256
           chmod +x ghost-wispr-linux-arm64
 
-      - name: Name the apt package cache
+      - name: Name the release job's apt package cache
         id: apt-key
         run: |
-          echo "image=apt-readonly-$ImageOS-$RUNNER_ARCH-$ImageVersion-libportaudio2-ffmpeg-lame" >>"$GITHUB_OUTPUT"
-          echo "os=apt-readonly-$ImageOS-$RUNNER_ARCH-" >>"$GITHUB_OUTPUT"
+          echo "image=apt-release-$ImageOS-$RUNNER_ARCH-$ImageVersion-ffmpeg-portaudio19-dev" >>"$GITHUB_OUTPUT"
+          echo "os=apt-release-$ImageOS-$RUNNER_ARCH-" >>"$GITHUB_OUTPUT"
 
-      - name: Restore the apt package cache
-        id: apt-cache
+      - name: Restore the release job's apt package cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/apt-archives
@@ -290,7 +290,6 @@ jobs:
             ${{ steps.apt-key.outputs.os }}
 
       - name: Install the Pi's runtime libraries
-        id: apt-install
         timeout-minutes: 10
         run: |
           archives="$HOME/apt-archives"
@@ -300,30 +299,6 @@ jobs:
             -o Acquire::Retries=5)
           "${apt_get[@]}" update
           "${apt_get[@]}" install -y --no-install-recommends libportaudio2 ffmpeg lame
-          installed=$(dpkg-query -W -f='${Package}_${Version}\n' | sed 's/:/%3a/g')
-          for deb in "$archives"/*.deb; do
-            name=${deb##*/}
-            grep -qxF "${name%_*}" <<<"$installed" || sudo rm -f "$deb"
-          done
-
-      - name: List the apt package cache
-        id: apt-contents
-        if: ${{ !cancelled() && steps.apt-install.outcome != 'skipped' }}
-        env:
-          IMAGE_KEY: ${{ steps.apt-key.outputs.image }}
-        run: |
-          archives="$HOME/apt-archives"
-          sudo chown -R "$(id -u):$(id -g)" "$archives"
-          echo "$(find "$archives" -maxdepth 1 -name '*.deb' | wc -l) packages in the apt cache"
-          sum=$(cd "$archives" && find . -type f -printf '%P %s\n' | sort | sha256sum | cut -c1-16)
-          echo "key=$IMAGE_KEY-$sum" >>"$GITHUB_OUTPUT"
-
-      - name: Save the apt package cache
-        if: ${{ !cancelled() && steps.apt-contents.outputs.key != '' && steps.apt-contents.outputs.key != steps.apt-cache.outputs.cache-matched-key }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/apt-archives
-          key: ${{ steps.apt-key.outputs.key }}
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
@@ -422,8 +397,9 @@ jobs:
   # the scenarios of the endpoint at 8443. It uses no secret. A pull request that changes none of
   # the paths the update reads skips the rehearsal: `paths:` filters a whole workflow, not a job,
   # so the first step compares the test merge commit with its first parent, the base. Its group is
-  # its own, keyed on the head, and cancels nothing (developing-ci, "Cancel replaced runs"); it
-  # runs on pull requests alone, so no run of main waits for it (deploy/pi/release_latest_test.sh).
+  # its own, keyed on the pull request's head, and cancels no run in progress: a new head gets a
+  # group of its own, and a second run of one head waits for the first. It runs on pull requests
+  # alone, so no run of main waits for it (deploy/pi/release_latest_test.sh).
   deploy-rehearsal:
     name: Pi update rehearsal
     needs: release
@@ -431,7 +407,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     concurrency:
-      group: ${{ github.workflow }}-deploy-rehearsal-${{ github.event_name }}-${{ github.event.pull_request.head.sha || github.sha }}
+      group: ${{ github.workflow }}-deploy-rehearsal-${{ github.event.pull_request.head.sha }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -443,11 +419,11 @@ jobs:
         id: paths
         run: |
           changed=$(git diff --name-only HEAD^1 HEAD)
-          if grep -qE '^(deploy/pi/|internal/server/|internal/config/|cmd/ghost-wispr/|\.github/workflows/release\.yml$)' <<<"$changed"; then
+          if grep -qE '^(deploy/pi/|internal/server/|internal/config/|internal/storage/|cmd/ghost-wispr/|go\.(mod|sum)$|wait-for-network\.sh$|\.github/workflows/release\.yml$)' <<<"$changed"; then
             echo "run=true" >>"$GITHUB_OUTPUT"
           else
             echo "run=false" >>"$GITHUB_OUTPUT"
-            echo "no change under deploy/pi/, internal/server/, internal/config/, cmd/ghost-wispr/ or release.yml: no rehearsal"
+            echo "no change under deploy/pi/, internal/server/, internal/config/, internal/storage/, cmd/ghost-wispr/, go.mod, go.sum, wait-for-network.sh or release.yml: no rehearsal"
           fi
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0

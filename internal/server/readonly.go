@@ -91,14 +91,7 @@ func ReadOnlyHandler(store SessionStore, controls *ControlHooks, healthChecker H
 	if controls == nil {
 		controls = &ControlHooks{}
 	}
-	if healthChecker == nil {
-		healthChecker = &DefaultHealthChecker{}
-	}
-	mux := http.NewServeMux()
-	var routes routeMux = mux
-	if controls.RouteHandler != nil {
-		routes = handledRoutes{mux: mux, handler: controls.RouteHandler}
-	}
+	mux, routes, healthChecker := newHandlerRoutes(controls, healthChecker)
 	registerAPIRoutes(readOnlyRoutes{routes: routes}, store, controls, healthChecker, cfgStore, nil)
 	served := noStoreAPI(admitRequests(controls, mux))
 	return readOnlyAnswers(logging.WithModule(logger, "server"), readOnlyBoundary(mux, served))
@@ -249,6 +242,11 @@ const readOnlyEndpointLimit = 64 << 10
 // which leaves Serve to provisioning, and made no read (provisioning).
 var readOnlyEndpointStates = []string{"live", "occupied", "serve-unreadable", "backend-down", "failed", "provisioning"}
 
+// readOnlyEndpointUnreadable is the state GET /api/status serves, alone, for
+// a record that cannot be read or is not of the record's shape. It is none
+// of readOnlyEndpointStates: the update never writes it.
+const readOnlyEndpointUnreadable = "unreadable"
+
 // commitPattern is a full git commit, as update.sh records the release and
 // /api/version gives it.
 var commitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -268,7 +266,8 @@ type readOnlyEndpointRecord struct {
 // readOnlyEndpointStatus is GET /api/status's read_only_endpoint: the record
 // in the directory of the config file the store loaded, read at each request,
 // and false when there is no record, or no config file. A record that cannot
-// be read, or is not of the record's shape, is {"state": "unreadable"}.
+// be read, or is not of the record's shape, is {"state": "unreadable"}
+// (readOnlyEndpointUnreadable).
 func readOnlyEndpointStatus(cfgStore *config.Store) (any, bool) {
 	if cfgStore == nil || cfgStore.Path() == "" {
 		return nil, false
@@ -277,14 +276,12 @@ func readOnlyEndpointStatus(cfgStore *config.Store) (any, bool) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false
 	}
-	if err != nil {
-		return map[string]string{"state": "unreadable"}, true
+	if err == nil {
+		if record, ok := parseReadOnlyEndpointRecord(data); ok {
+			return record, true
+		}
 	}
-	record, ok := parseReadOnlyEndpointRecord(data)
-	if !ok {
-		return map[string]string{"state": "unreadable"}, true
-	}
-	return record, true
+	return map[string]string{"state": readOnlyEndpointUnreadable}, true
 }
 
 // readBounded reads the file at name, and fails for one longer than limit.

@@ -2238,9 +2238,15 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 }
 
 // readOnlyHeaderWait bounds the read-only listener's wait for a request's
-// header. The main listener sets none; this one is reachable from pods, and
-// a client that sends its header slowly must not hold a connection for ever.
-const readOnlyHeaderWait = 10 * time.Second
+// header, and readOnlyIdleWait its wait for the next request on a kept-alive
+// connection. The main listener sets neither; this one is reachable from pods,
+// and a client that sends slowly or not at all must not hold a connection for
+// ever: with no idle bound, net/http clears the read deadline between
+// requests, and the header bound starts only once the next request begins.
+const (
+	readOnlyHeaderWait = 10 * time.Second
+	readOnlyIdleWait   = 2 * time.Minute
+)
 
 // readOnlyListenerWarningKey is GET /api/status's warning of a read-only
 // listener that did not start or stopped.
@@ -2254,6 +2260,7 @@ func newReadOnlyServer(addr string, handler http.Handler, logger *slog.Logger) *
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: readOnlyHeaderWait,
+		IdleTimeout:       readOnlyIdleWait,
 		ErrorLog:          log.New(readOnlyErrorLog{logger: logger}, "", 0),
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -365,11 +366,10 @@ type tableState struct {
 }
 
 // recorderState is what a probe must leave as it found it: every table of
-// the database, the stored events, the sessions recording, and the fake
-// provider's requests by kind.
+// the database, the stored events (the mcp_events table) among them, the
+// sessions recording, and the fake provider's requests by kind.
 type recorderState struct {
 	tables       map[string]tableState
-	events       int
 	summaryReady int
 	recording    int
 	provider     map[string]int
@@ -394,7 +394,6 @@ func (r *recorder) state(t *testing.T) *recorderState {
 		into  *int
 		query string
 	}{
-		{&s.events, `SELECT COUNT(*) FROM mcp_events`},
 		{&s.summaryReady, `SELECT COUNT(*) FROM mcp_events WHERE event_type = 'summary_ready'`},
 		{&s.recording, `SELECT COUNT(*) FROM sessions WHERE status = 'active'`},
 	} {
@@ -415,11 +414,7 @@ func (s *recorderState) totalRows() int {
 
 // databaseHash is the hash of every table's hash, by table name.
 func (s *recorderState) databaseHash() string {
-	names := make([]string, 0, len(s.tables))
-	for name := range s.tables {
-		names = append(names, name)
-	}
-	slices.Sort(names)
+	names := slices.Sorted(maps.Keys(s.tables))
 	rows := make([]string, len(names))
 	for i, name := range names {
 		rows[i] = name + "=" + s.tables[name].hash
@@ -430,7 +425,7 @@ func (s *recorderState) databaseHash() string {
 func (s *recorderState) log(t *testing.T, when string) {
 	t.Helper()
 	t.Logf("state %s: database %d tables, %d rows, text hash %s; events %d (summary_ready %d); sessions recording %d; fake provider requests %s",
-		when, len(s.tables), s.totalRows(), s.databaseHash(), s.events, s.summaryReady, s.recording, kindsText(s.provider))
+		when, len(s.tables), s.totalRows(), s.databaseHash(), s.tables["mcp_events"].rows, s.summaryReady, s.recording, kindsText(s.provider))
 }
 
 // changedTables names each table whose rows or hash differ in after.
@@ -458,10 +453,15 @@ func (s *recorderState) changedTables(after *recorderState) []string {
 
 // changes says each difference of after from s.
 func (s *recorderState) changes(after *recorderState) []string {
-	changes := s.changedTables(after)
-	if after.events != s.events {
-		changes = append(changes, fmt.Sprintf("events %d to %d", s.events, after.events))
-	}
+	return s.changesBeside(s.changedTables(after), after)
+}
+
+// changesBeside is tables, the changes changedTables found, and each other
+// difference of after from s: the sessions recording and the fake provider's
+// requests. The stored events are the mcp_events table, so tables holds
+// their change.
+func (s *recorderState) changesBeside(tables []string, after *recorderState) []string {
+	changes := slices.Clone(tables)
 	if after.recording != s.recording {
 		changes = append(changes, fmt.Sprintf("sessions recording %d to %d", s.recording, after.recording))
 	}
@@ -487,11 +487,7 @@ func kindsText(counts map[string]int) string {
 	if len(counts) == 0 {
 		return "none"
 	}
-	kinds := make([]string, 0, len(counts))
-	for kind := range counts {
-		kinds = append(kinds, kind)
-	}
-	slices.Sort(kinds)
+	kinds := slices.Sorted(maps.Keys(counts))
 	parts := make([]string, len(kinds))
 	for i, kind := range kinds {
 		parts[i] = fmt.Sprintf("%s=%d", kind, counts[kind])

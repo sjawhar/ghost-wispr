@@ -9,15 +9,15 @@
 # ghost-wispr-linux-arm64 and ghost-wispr-pi-deploy.tar.gz, each with its .sha256. FILE gets the
 # report, and rehearsal-fixtures/ beside it the Serve answers captured for update_test.sh.
 #
-# It installs the published Latest with that release's own update.sh into an empty /opt/ghost-wispr
-# (S1), lets that updater install the head release (S2), and runs the head's updater through
-# scenarios S3 to S7 (plan task 6), with the real recorder binary, the real systemd user manager,
-# and the real tailscaled and tailscale CLI of the release the office Pi runs, tailscaled in TUN
-# mode. That tailscaled logs in to tailscale's own test control server, deploy/pi/rehearsal/control,
-# never to the company tailnet, and serves a certificate of a test CA placed in its own certificate
-# store (the architect's decision D1, dispatch://INFRA-8157/comment/9e2555db-0c75-45f8-afc4-86c40bb7d670,
-# and its correction dispatch://INFRA-8157/comment/2349b265-a414-450d-9a81-e46e202bf82b). At
-# tailscale v1.104.6:
+# It installs the published Latest with that release's own update.sh into a deploy directory with
+# no release installed (S1), lets that updater install the head release (S2), and runs the head's
+# updater through the provisioning window P and scenarios S3 to S7, with the real recorder binary,
+# the real systemd user manager, and the real tailscaled and tailscale CLI of the release the office
+# Pi runs, tailscaled in TUN mode. That tailscaled logs in to tailscale's own test control server,
+# deploy/pi/rehearsal/control, never to the company tailnet, and serves a certificate of a test CA
+# placed in its own certificate store (the architect's decision D1,
+# dispatch://INFRA-8157/comment/9e2555db-0c75-45f8-afc4-86c40bb7d670, and its correction
+# dispatch://INFRA-8157/comment/2349b265-a414-450d-9a81-e46e202bf82b). At tailscale v1.104.6:
 # - TS_DEBUG_ACME_DIRECTORY_URL is a URL that is not the default, so tailscaled admits the placed
 #   leaf, whose CA is none of its roots (feature/acme/certstore.go:461-471);
 # - TS_CERT_SHARE_MODE=ro, so tailscaled returns the stored pair before its renewal check, which
@@ -142,7 +142,11 @@ provision_marker=''
 
 # --- Printing.
 
-say() { printf 'rehearsal: %s\n' "$*"; }
+# say prints to the run's own standard output, kept as fd 3, so a line of a step, its FAILED line
+# above all, reaches the job's log also from inside a command whose output goes elsewhere
+# (run_cmd ... >/dev/null).
+exec 3>&1
+say() { printf 'rehearsal: %s\n' "$*" >&3; }
 report() { printf '%s\n' "$@" >>"$report_file"; }
 
 # step NAME starts a step of the setup; ok ends it, and die stops the run with the step's FAILED line.
@@ -372,7 +376,7 @@ setup_packages() {
     tail -n 20 "$work/apt.log"
     die 'apt-get could not install the packages'
   fi
-  ok 'libportaudio2, ffmpeg and lame as provision.sh:1027 installs them, and jq, curl, sqlite3, iptables, openssl, python3'
+  ok "libportaudio2, ffmpeg and lame, the runtime packages provision.sh's apt-get install names, and jq, curl, sqlite3, iptables, openssl, python3"
 }
 
 setup_head_release() {
@@ -477,7 +481,7 @@ setup_release_server() {
 setup_control() {
   step 'control server (tailscale.com/tstest/integration/testcontrol, unchanged)'
   local control_dir=$repo_root/deploy/pi/rehearsal/control version tries
-  (cd -- "$control_dir" && go build -p 1 -o "$work/control" .) >"$work/control-build.log" 2>&1 \
+  (cd -- "$control_dir" && go build -o "$work/control" .) >"$work/control-build.log" 2>&1 \
     || die "go build of deploy/pi/rehearsal/control failed: $(tail -n 5 "$work/control-build.log" | tr '\n' ' ')"
   version=$(cd -- "$control_dir" && go list -m -f '{{.Version}}' tailscale.com)
   [[ $version == "v$TS_VERSION" ]] || die "testcontrol uses $version, not v$TS_VERSION"
@@ -545,8 +549,7 @@ setup_join() {
   fi
   [[ $(device_tailnet_name "$self") == "$DOMAIN" ]] || die "the device's name is $(device_tailnet_name "$self" || true), not $DOMAIN"
   [[ $(jq -c '.CertDomains' <<<"$self") == "[\"$DOMAIN\"]" ]] || die "the certificate domains are $(jq -c .CertDomains <<<"$self"), not [$DOMAIN]"
-  ip4=$(jq -r '[.Self.TailscaleIPs[]? | select(test("^[0-9.]+$"))][0] // empty' <<<"$self")
-  [[ -n $ip4 ]] || die 'the device has no Tailscale IPv4 address'
+  ip4=$(device_tailnet_ipv4 "$self") || die 'the device has no Tailscale IPv4 address'
   report "- node: $DOMAIN, IPv4 $ip4, TUN mode (tailscale0), certificate domains \`$(jq -c .CertDomains <<<"$self")\`"
   ok "Running in TUN mode as $DOMAIN, IPv4 $ip4, certificate domain $DOMAIN"
 }
@@ -580,9 +583,9 @@ setup_pi() {
   step 'the runner prepared as the Pi'
   local user tries
   user=$(id -un)
-  # provision.sh:1034 makes the deploy directory and its data/, which the release config's
-  # db_path and audio_dir name; pi.env goes in first, as provision.sh:1068 puts it, since
-  # update.sh reads the installed one (update.sh:253-260).
+  # provision.sh makes the deploy directory and its data/, which the release config's db_path and
+  # audio_dir name. pi.env goes in first, as provision.sh puts it with update.sh and pi-lib.sh,
+  # since update.sh reads the installed one (its PI_ settings).
   sudo install -d -o "$user" -g "$(id -gn)" -m 0750 "$DEPLOY_DIR" "$DEPLOY_DIR/data"
   install -m 0644 -- "$work/current-set/pi.env" "$DEPLOY_DIR/pi.env"
   (umask 077 && printf '%s\n' "$OPERATOR_LINE" >"$DEPLOY_DIR/.env")
@@ -591,7 +594,7 @@ setup_pi() {
     '# leaves the runner.' 'envoy_enabled: false' 'gdrive_sync_enabled: false' 'voice:' '  enabled: false' \
     >"$DEPLOY_DIR/ghost-wispr.local.yaml")
   local_yaml_sha=$(sha256 "$DEPLOY_DIR/ghost-wispr.local.yaml")
-  # Linger and the user manager, as provision.sh:1073-1075 starts them.
+  # Linger and the user manager, as provision.sh starts them before the update timer.
   sudo loginctl enable-linger "$user"
   sudo systemctl start "user@$(id -u).service"
   XDG_RUNTIME_DIR=/run/user/$(id -u)
@@ -696,7 +699,9 @@ require_recorder() {
   wait_for_commit 8080 "$1" 300 || die "the recorder does not answer commit $1 on 8080 (it answers [$(version_commit 8080)]), so no later scenario can run"
 }
 
-# state_facts MANIFEST_SHA prints the state the plan names for each scenario.
+# state_facts MANIFEST_SHA prints what a scenario leaves: the update's exit, the commit
+# deploy.verified names, the release manifest's SHA-256, the commit on 8080, Serve's shape, the
+# endpoint record and the launcher's failure count.
 state_facts() {
   local json
   json=$(serve_json) || json='{}'
@@ -709,7 +714,9 @@ state_facts() {
   fact 'launcher failure count (update.failed-runs)' "$(cat "$DEPLOY_DIR/update.failed-runs" 2>/dev/null || true)"
 }
 
-# after_checks: what every scenario keeps (plan task 6, "After every scenario").
+# after_checks [COMMIT]: what every scenario must leave as it was: the seeded recordings, the
+# local settings file, the .env operator line, Serve's 443 and 10443, the original endpoint on 443
+# answering COMMIT (the head commit by default), and no run of provision.sh.
 after_checks() {
   local json
   report '' '  After the scenario:' ''
@@ -852,7 +859,7 @@ func main() {
 	}
 }
 EOF
-  (cd -- "$seed_go" && go run -mod=mod -p 2 . "$seed_db") >"$work/seed.log" 2>&1 \
+  (cd -- "$seed_go" && go run -mod=mod . "$seed_db") >"$work/seed.log" 2>&1 \
     || die 'the recorder storage constructor could not create the fixture database'
   seed_audio=$DEPLOY_DIR/data/audio/${SEED_PREFIX}1.wav
   ffmpeg -nostdin -loglevel error -f lavfi -i 'sine=frequency=440:duration=2' -ac 1 -ar 16000 "$seed_audio"
@@ -875,16 +882,16 @@ SQL
 }
 
 scenario_s1() {
-  begin_scenario S1 'provisioned state: the current release, installed by its own update.sh from an empty deploy directory'
+  begin_scenario S1 'provisioned state: the current release, installed by its own update.sh into a deploy directory with no release installed'
   local rc=0
   note_cmd env "GHOST_WISPR_RELEASE_API=$RELEASES_URL/current/release.json" "$work/current-set/update.sh"
   GHOST_WISPR_RELEASE_API=$RELEASES_URL/current/release.json "$work/current-set/update.sh" >"$work/s1-update.log" 2>&1 || rc=$?
   update_exit=$rc update_lines=$(<"$work/s1-update.log")
   show_update_lines
   expect_eq 'the current updater exited 10 (no Google credential)' 10 "$update_exit"
-  # The bootstrap files, as provision.sh:1057-1062 installs them. The timer stays disabled: a run
-  # that it started at one of its times (03:30 to 06:00 local time, UTC on the runner) would join the
-  # scenarios' runs.
+  # The bootstrap files, as provision.sh installs them: the launcher, the update unit and timer.
+  # The timer stays disabled: a run that it started at one of its times (03:30 to 06:00 local time,
+  # UTC on the runner) would join the scenarios' runs.
   run_cmd install -m 0755 "$work/current-set/ghost-wispr-update-launcher.sh" "$DEPLOY_DIR/ghost-wispr-update-launcher.sh"
   run_cmd install -D -m 0644 "$work/current-set/ghost-wispr-update.service" "$UNIT_DIR/ghost-wispr-update.service"
   run_cmd install -D -m 0644 "$work/current-set/ghost-wispr-update.timer" "$UNIT_DIR/ghost-wispr-update.timer"
@@ -908,8 +915,8 @@ scenario_s2() {
   json=$(serve_json) || json='{}'
   expect 'Serve has no 8443: the current updater never writes Serve' "Serve is [$(serve_shape "$json")]" not has_8443 "$json"
   expect_eq 'no read_only_endpoint record: the current updater writes none' '' "$(record_json)"
-  # The required negative control is not optional. If Latest already publishes 8443, this fails
-  # rather than quietly replacing the approved check with a different scenario.
+  # The negative control: after the current updater, the endpoint is not installed. If Latest
+  # already publishes 8443, this assertion fails; it is never skipped or replaced by another check.
   if endpoint_installed; then
     fail 'negative control: endpoint installation fails after the current updater' '8443 is already live'
   else
@@ -927,17 +934,15 @@ scenario_s2() {
 # after the explicit start returns leaves S3 and S5 on the ordinary timer path.
 scenario_provisioning() {
   begin_scenario P 'a live provisioning marker leaves Serve unchanged and reports no endpoint read'
-  local marker=$XDG_RUNTIME_DIR/ghost-wispr-provision-update stat_tail window_id before json packets record fields invocation
+  local marker=$XDG_RUNTIME_DIR/$PI_LIB_PROVISION_UPDATE_MARKER ticks window_id before json packets record invocation
   local rule=(OUTPUT -p tcp -d "$ip4" --dport 8443 -m owner --uid-owner "$(id -u)" -j ACCEPT)
   [[ ! -e $marker ]] || die 'a provisioning marker already exists before the rehearsal creates one'
-  stat_tail=$(<"/proc/$$/stat")
-  stat_tail=${stat_tail##*) }
-  read -r -a fields <<<"$stat_tail"
+  ticks=$(process_start_ticks "$$") || die "process_start_ticks cannot read this shell's start time"
   before=$(whole_hash "$(serve_json)")
   run_cmd sudo iptables -I "${rule[@]}"
   window_id=$(cat /proc/sys/kernel/random/uuid)
-  note_cmd printf '%s %s %s\n' "$$" "${fields[19]}" "$window_id"
-  (umask 077 && printf '%s %s %s\n' "$$" "${fields[19]}" "$window_id" >"$marker")
+  note_cmd printf '%s %s %s\n' "$$" "$ticks" "$window_id"
+  (umask 077 && printf '%s %s %s\n' "$$" "$ticks" "$window_id" >"$marker")
   provision_marker=$marker
   expect_eq 'the runtime marker has mode 0600' 600 "$(stat -c %a "$marker")"
   for invocation in 1 2; do
@@ -1021,7 +1026,7 @@ scenario_s3() {
   json=$(serve_json) || json='{}'
   expect_eq 'everything outside 8443 is byte-equal to S2'\''s (hash)' "$s2_outside" "$(outside_8443_hash "$json")"
   expect 'the ownership record names the line' "serve-read-only.line is [$(cat "$DEPLOY_DIR/serve-read-only.line" 2>/dev/null || true)]" \
-    grep -qF -- 'http://127.0.0.1:8090' "$DEPLOY_DIR/serve-read-only.line"
+    grep -qxF -- "$RELEASE_LINE" "$DEPLOY_DIR/serve-read-only.line"
   caller_text_through_serve
   capture_fixture s3
   state_facts "$head_manifest_sha"
@@ -1034,7 +1039,6 @@ scenario_s4() {
   json=$(serve_json) || json='{}'
   before_serve=$(whole_hash "$json") before_record=$(record_file_sha)
   run_update failed-start
-  run_cmd systemctl --user set-environment "GHOST_WISPR_RELEASE_API=$RELEASES_URL/head/release.json"
   require_recorder "$head_commit"
   expect 'the run rolled the release back' 'no line says restored' \
     grep -qE 'restored the previous release|restored the last verified set' <<<"$update_lines"
@@ -1059,9 +1063,9 @@ scenario_s5() {
   check_head_kept
   json=$(serve_json) || json='{}'
   expect_eq 'Serve is byte-equal, the 8443 handler with it (hash)' "$before" "$(whole_hash "$json")"
-  refusal=$(grep -nE '8443.*text|text.*8443' <<<"$update_lines" | head -n 1 | cut -d: -f1 || true)
+  refusal=$(grep -nF "Serve's port 8443 holds another handler (text)" <<<"$update_lines" | head -n 1 | cut -d: -f1 || true)
   secrets=$(grep -nF '.env keeps its secret lines' <<<"$update_lines" | tail -n 1 | cut -d: -f1 || true)
-  expect 'a refusal line names 8443 and the handler'\''s kind, text' 'no update line names both' test -n "$refusal"
+  expect 'a refusal line names 8443 and the handler'\''s kind, text' "no update line says Serve's port 8443 holds another handler (text)" test -n "$refusal"
   expect 'the run went on to the secrets refresh after the refusal' "the refusal is line ${refusal:-none}, the refresh's line ${secrets:-none}" \
     test "${refusal:-0}" -gt 0 -a "${secrets:-0}" -gt "${refusal:-0}"
   expect 'no update line holds the handler'\''s text' 'a line holds it' not grep -qF -- "$OCCUPYING_TEXT" <<<"$update_lines"

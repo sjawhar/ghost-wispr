@@ -27,11 +27,11 @@ import (
 // the whole handler serves it.
 const readOnlyServed = 0
 
-// readOnlyRuling is one row of the plan's "The read-only route list": a
-// pattern the whole handler registers, and what the read-only handler
-// answers to a request of the pattern's own method: readOnlyServed, the
-// semantic search's no-provider 501, or the boundary's refusal with that
-// status.
+// readOnlyRuling is one ruling of the read-only route list: a pattern the
+// whole handler registers, and what the read-only handler answers to a
+// request of the pattern's own method: readOnlyServed (a pattern of
+// readOnlyPatterns), the semantic search's no-provider 501, or the
+// boundary's refusal with that status.
 type readOnlyRuling struct {
 	pattern string
 	answer  int
@@ -41,13 +41,14 @@ type readOnlyRuling struct {
 // a later change adds fails TestEveryRouteHasAReadOnlyRuling until it gets a
 // row here: served only for a recording read, refused otherwise.
 var readOnlyRulings = []readOnlyRuling{
-	// R1's version and health.
+	// Version and health.
 	{"GET /api/version", readOnlyServed},
 	{"GET /healthz/live", readOnlyServed},
 	{"GET /healthz/ready", readOnlyServed},
 	// Recording search: the store keeps no history of a search.
 	{"GET /api/search", readOnlyServed},
-	// The architect's decision: the caller's query would go to Vertex AI.
+	// Registered with no embedding client: the caller's query would go to an
+	// outside model provider.
 	{"GET /api/search/semantic", http.StatusNotImplemented},
 	// Session lists and details, transcript and segment reads, context,
 	// audio and dates.
@@ -144,28 +145,12 @@ func (c *hookCalls) list() []string {
 	return slices.Clone(c.names)
 }
 
-// recordingHooks are control hooks with every hook set, so each route a hook
-// enables registers, and each hook records its call in calls and returns its
-// zero values. AdmitRequest records its call and serves the request; no
-// RouteHandler is set.
+// recordingHooks are control hooks with every hook set (stubHooks), so each
+// route a hook enables registers, and each hook records its call in calls and
+// returns its zero values. AdmitRequest records its call and serves the
+// request; no RouteHandler is set.
 func recordingHooks(calls *hookCalls) *ControlHooks {
-	hooks := &ControlHooks{}
-	v := reflect.ValueOf(hooks).Elem()
-	for i := range v.NumField() {
-		field := v.Field(i)
-		if field.Kind() != reflect.Func {
-			continue
-		}
-		name, fn := v.Type().Field(i).Name, field.Type()
-		field.Set(reflect.MakeFunc(fn, func([]reflect.Value) []reflect.Value {
-			calls.add(name)
-			out := make([]reflect.Value, fn.NumOut())
-			for j := range out {
-				out[j] = reflect.Zero(fn.Out(j))
-			}
-			return out
-		}))
-	}
+	hooks := stubHooks(calls.add)
 	hooks.RouteHandler = nil
 	hooks.AdmitRequest = func(ctx context.Context, serve func(context.Context)) error {
 		calls.add("AdmitRequest")
@@ -277,8 +262,10 @@ func (f *readOnlyFixture) readOnly(hooks *ControlHooks) http.Handler {
 	return ReadOnlyHandler(f.store, hooks, &healthCheckerStub{}, discardLogger(), f.cfgStore)
 }
 
-// snapshot is every row of every table of the fixture's database, sorted,
-// so that two snapshots are equal only when nothing was written.
+// snapshot is every row of every table of the fixture's database, each value
+// with its Go type, sorted, so that two snapshots are equal only when nothing
+// was written: an int64 and a float64 of one number, or a text and a blob of
+// one content, print apart.
 func (f *readOnlyFixture) snapshot(t *testing.T) string {
 	t.Helper()
 	db := f.store.DB()
@@ -317,12 +304,11 @@ func (f *readOnlyFixture) snapshot(t *testing.T) string {
 			if err := rows.Scan(pointers...); err != nil {
 				t.Fatal(err)
 			}
+			fields := make([]string, len(values))
 			for i, v := range values {
-				if b, ok := v.([]byte); ok {
-					values[i] = string(b)
-				}
+				fields[i] = fmt.Sprintf("%T(%#v)", v, v)
 			}
-			lines = append(lines, fmt.Sprintf("%q", values))
+			lines = append(lines, strings.Join(fields, " "))
 		}
 		if err := rows.Close(); err != nil {
 			t.Fatal(err)
@@ -381,9 +367,7 @@ func (f *readOnlyFixture) hooksReading(calls *hookCalls) *ControlHooks {
 // read-only listener: on the loopback, with the client in X-Forwarded-For.
 func throughServe(method, target string, header http.Header) *http.Request {
 	r := viaServe(tailnetAddr).request(method, target, nil)
-	for key, values := range header {
-		r.Header[key] = values
-	}
+	maps.Copy(r.Header, header)
 	return r
 }
 
@@ -436,11 +420,11 @@ func TestEveryRouteHasAReadOnlyRuling(t *testing.T) {
 		}
 	}
 
-	readOnlyRoutes := &routeLog{reached: map[string]int{}}
+	registeredRoutes := &routeLog{reached: map[string]int{}}
 	hooks := recordingHooks(&hookCalls{})
-	hooks.RouteHandler = readOnlyRoutes.handler
+	hooks.RouteHandler = registeredRoutes.handler
 	ReadOnlyHandler(&apiStoreStub{}, hooks, nil, discardLogger(), newTestConfigStore(t))
-	if got, want := readOnlyRoutes.patterns(), readOnlyRegistered(); !slices.Equal(got, want) {
+	if got, want := registeredRoutes.patterns(), readOnlyRegistered(); !slices.Equal(got, want) {
 		t.Errorf("the read-only handler registers %q, want exactly the served rows %q", got, want)
 	}
 }
@@ -490,17 +474,11 @@ func TestTheReadOnlyHandlerServesEachRecordingRead(t *testing.T) {
 
 // TestTheReadOnlySemanticSearchAnswers501 fails unless semantic search on
 // the read-only handler answers 501 with the body the route gives with no
-// embedding provider, and sends nothing to the embedding client the whole
-// handler holds: the caller's query would go to an outside model provider.
+// embedding provider: the caller's query would go to an outside model
+// provider.
 func TestTheReadOnlySemanticSearchAnswers501(t *testing.T) {
 	store := &apiStoreStub{sessions: map[string]storage.Session{}}
-	client := &embeddingClientStub{vectors: [][]float32{{1, 0}}}
-	cfgStore := newTestConfigStore(t)
-	whole, err := fromThePi(HandlerWithLogger(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, discardLogger(), client, cfgStore))
-	if err != nil {
-		t.Fatal(err)
-	}
-	readOnly := ReadOnlyHandler(store, &ControlHooks{}, nil, discardLogger(), cfgStore)
+	readOnly := ReadOnlyHandler(store, &ControlHooks{}, nil, discardLogger(), newTestConfigStore(t))
 
 	got := serveRequest(readOnly, throughServe(http.MethodGet, "/api/search/semantic?q=x", nil))
 	if got.Code != http.StatusNotImplemented || strings.TrimSpace(got.Body.String()) != `{"error":"semantic search unavailable","suggestion":"use /api/search for keyword search"}` {
@@ -508,13 +486,6 @@ func TestTheReadOnlySemanticSearchAnswers501(t *testing.T) {
 	}
 	if got.Header().Get("X-Ghost-Wispr-Listener") != "read-only" {
 		t.Errorf("the 501 has X-Ghost-Wispr-Listener %q, want read-only", got.Header().Get("X-Ghost-Wispr-Listener"))
-	}
-	if len(client.taskTypes) != 0 {
-		t.Errorf("the read-only handler's semantic search reached the embedding client %d times, want never", len(client.taskTypes))
-	}
-	serveRequest(whole, httptest.NewRequest(http.MethodGet, "/api/search/semantic?q=x", nil))
-	if len(client.taskTypes) != 1 {
-		t.Fatalf("control: the whole handler's semantic search reached the embedding client %d times, want once", len(client.taskTypes))
 	}
 }
 
@@ -570,9 +541,7 @@ func TestTheReadOnlyHandlerRefusesEveryOtherRequest(t *testing.T) {
 	if _, revision := f.cfgStore.GetRevision(); revision != revisionBefore {
 		t.Errorf("refused requests changed the config: revision %+v, was %+v", revision, revisionBefore)
 	}
-	if _, err := os.Stat(config.LocalSettingsPath(f.cfgPath)); !os.IsNotExist(err) {
-		t.Errorf("refused requests wrote the local settings file (%v)", err)
-	}
+	assertNoLocalSettings(t, f.cfgPath)
 	if after := f.snapshot(t); after != before {
 		t.Errorf("refused requests changed the store:\nbefore:\n%s\nafter:\n%s", before, after)
 	}

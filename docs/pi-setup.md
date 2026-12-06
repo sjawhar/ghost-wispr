@@ -1355,7 +1355,9 @@ The unit runs the launcher, `/opt/ghost-wispr/ghost-wispr-update-launcher.sh`, w
 whole run: the unit sets none (`TimeoutStartSec=infinity`), and each step of `update.sh` has a
 limit of its own (`pi-secrets` 60 s, each `sudo -n` call 30 s, the read of Serve 10 s, the version
 check 120 s). `update.sh` exits 0 when it installed, found the release current, held it or found
-the recorder busy, and 10 for each failure that it found and reported, a GitHub outage included.
+the recorder busy, and 10 for each failure that it found and reported, a GitHub outage included: a
+run that held the release or found the recorder busy after a failed read-only endpoint step ("The
+read-only endpoint") exits 10 too.
 Any other exit code, the time limit's 124 and 137 among them, means that `update.sh` itself broke:
 the launcher then runs `/opt/ghost-wispr/update.sh.prev`, the previous release's, at once, when that
 file exists, under the same limit. The launcher counts the runs that failed in a row in
@@ -1410,8 +1412,8 @@ A run of `update.sh`:
    A hold at either read changes no file of the deploy set. When the installed files are the set
    `deploy.verified` lists, the run then drops what it staged for the release, and refreshes the
    secrets and the certificate of the release the Pi runs, as in step 3, so the Pi keeps taking
-   them while a newer release waits. It exits 0, or 10 when step 5 refuses that refresh or the
-   refresh fails.
+   them while a newer release waits. It exits 0, or 10 when step 5 refuses that refresh, the
+   refresh fails, or the read-only endpoint step it runs first fails ("The read-only endpoint").
 5. Refuses to install a release, new secrets or a renewed certificate, and exits 10, while `.env`
    or the environment of `ghost-wispr`'s user manager sets `GHOST_WISPR_CONFIG` or an Envoy override
    variable ("Turn on the meeting voice", step 1), or while `ghost-wispr.service` or
