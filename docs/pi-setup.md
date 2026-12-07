@@ -2373,11 +2373,13 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     `ghost-wispr measure wake -mode transcript`. After each of its four count lines, the transcript
     measurement prints a `false_wake` line for each false wake (the wake phrase's time, whether
     Deepgram's result was final or interim, and its text) and a `missed_call` line for each missed
-    call (its number in `calls.json`, its span, and the final text Deepgram wrote over it). Give it
-    `-save DIR`, a directory that does not exist, to keep each stream's results, interim and final,
-    as `DIR/keyterms-on.json` and `DIR/keyterms-off.json`; `-saved DIR -calls calls.json`, in place
-    of `-audio`, scores them again with no stream and no status read, so a change to the wake rule
-    is scored on the same results in seconds, not in another 20 h of streaming.
+    call (`call=N`, its index from 0 in the array of `calls.json`, its span, and the final text
+    Deepgram wrote over it). Give it `-save DIR`, a directory that does not exist, to keep each
+    stream's results, interim and final, and the error it ended on, as `DIR/keyterms-on.json` and
+    `DIR/keyterms-off.json`, and once both streams completed, the last status read's outcome as
+    `DIR/outcome.json`; `-saved DIR -calls calls.json`, in place of `-audio`, scores them again
+    with no stream and no status read, and ends as the run that saved them did, so a change to the
+    wake rule is scored on the same results in seconds, not in another 20 h of streaming.
 
 ## Accept slice 1
 

@@ -616,7 +616,9 @@ counted at least 10 hits in it. Without them the run prints UNKNOWN.
 `ghost-wispr measure corpus -mode listener` builds the corpus of that 10 h of speech, and
 `-mode transcript` the corpus and the calls of `ghost-wispr measure wake -mode transcript`, from
 recordings that a person supplies, the Pi's own among them (docs/pi-setup.md, "Accept the meeting
-voice", point 10).
+voice", point 10). The transcript measurement prints each false wake (`false_wake`) and each missed
+call (`missed_call`) after its counts; `-save DIR` keeps its results and `-saved DIR` scores them
+again without a stream (point 10 again).
 `ghost-wispr kws-selftest CLIP.wav...` checks a build's spotter on stored clips and times it. The
 release ships `THIRD_PARTY_NOTICES.md`, which carries the licence and notice texts of the code and
 model the listener links, whole.

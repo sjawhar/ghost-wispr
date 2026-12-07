@@ -148,9 +148,9 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 	// -saved scores the results an earlier run saved: it reads no status, as
 	// it reads no corpus and sends nothing to a provider.
 	var status *measurementStatus
-	stopPolling := func() error { return nil }
+	var stopPolling func() error
 	if o.saved != "" {
-		if streamer, err = savedTranscriptStreamer(o.saved); err != nil {
+		if streamer, stopPolling, err = savedTranscriptStreamer(o.saved); err != nil {
 			_, _ = fmt.Fprintf(stderr, "measure wake: %v\n", err)
 			return 1
 		}
@@ -188,10 +188,10 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 	for _, keytermsOn := range keyterms {
 		run, streamErr := streamer.Stream(context.Background(), files, transcriptKeyterms(keytermsOn), status)
 		last.keyterms, last.run = keytermsOn, run
-		// A stream's results are saved whether or not it completed, so an
-		// interrupted run's results can be read too.
+		// A stream's results, and the error it ended on, are saved whether or
+		// not it completed, so an interrupted run's results can be read too.
 		if o.save != "" {
-			if err := saveTranscriptRun(o.save, keytermsOn, run); err != nil {
+			if err := saveTranscriptRun(o.save, keytermsOn, run, streamErr); err != nil {
 				_ = stop()
 				_, _ = fmt.Fprintf(stderr, "measure wake: -save: %v\n", err)
 				return 1
@@ -224,9 +224,16 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 			printTranscriptEvents(stdout, keytermsOn, positionOn, run.text, calls, score)
 		}
 	}
-	if err := stop(); err != nil {
+	statusErr := stop()
+	if o.save != "" {
+		if err := saveOutcome(o.save, statusErr); err != nil {
+			_, _ = fmt.Fprintf(stderr, "measure wake: -save: %v\n", err)
+			return 1
+		}
+	}
+	if statusErr != nil {
 		partial(last.keyterms, last.run)
-		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
+		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", statusErr)
 		return 1
 	}
 
@@ -381,55 +388,112 @@ func printTranscriptEvents(out io.Writer, keyterms, position bool, results []tim
 }
 
 // savedTranscriptRun is one stream's results as -save writes them: the files and samples it sent,
-// whether Deepgram completed it, and each result, interim and final.
+// whether Deepgram completed it, the error it ended on, if any, and each result, interim and final.
 type savedTranscriptRun struct {
 	Keyterms string      `json:"keyterms"`
 	Files    int         `json:"audio_files"`
 	Samples  int         `json:"audio_samples"`
 	Final    bool        `json:"final"`
+	Error    string      `json:"error,omitempty"`
 	Results  []timedText `json:"results"`
+}
+
+// savedOutcome is how a run that streamed both settings ended (outcome.json): the error of its last
+// status read, if any.
+type savedOutcome struct {
+	StatusError string `json:"status_error,omitempty"`
 }
 
 func savedRunPath(dir string, keyterms bool) string {
 	return filepath.Join(dir, "keyterms-"+onOff(keyterms)+".json")
 }
 
-// saveTranscriptRun writes run as DIR/keyterms-on.json or keyterms-off.json, through a file
-// beside it that is renamed into place once whole.
-func saveTranscriptRun(dir string, keyterms bool, run transcriptRun) error {
-	data, err := json.Marshal(savedTranscriptRun{Keyterms: onOff(keyterms), Files: run.files, Samples: run.samples, Final: run.final, Results: run.text})
+// saveJSON writes value as DIR/NAME, through a file beside it that is renamed into place once whole.
+func saveJSON(path string, value any) error {
+	data, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	path := savedRunPath(dir, keyterms)
 	if err := os.WriteFile(path+".tmp", data, 0o640); err != nil {
 		return err
 	}
 	return os.Rename(path+".tmp", path)
 }
 
-// savedTranscriptStreamer reads both runs -save wrote in dir and returns a streamer that gives
-// each keyterms setting its saved run in place of a stream.
-func savedTranscriptStreamer(dir string) (transcriptStreamer, error) {
-	runs := map[bool]transcriptRun{}
+// saveTranscriptRun writes run, and the error its stream ended on, as DIR/keyterms-on.json or
+// keyterms-off.json.
+func saveTranscriptRun(dir string, keyterms bool, run transcriptRun, streamErr error) error {
+	saved := savedTranscriptRun{Keyterms: onOff(keyterms), Files: run.files, Samples: run.samples, Final: run.final, Results: run.text}
+	if streamErr != nil {
+		saved.Error = streamErr.Error()
+	}
+	return saveJSON(savedRunPath(dir, keyterms), saved)
+}
+
+// saveOutcome writes how a run that streamed both settings ended, its last status read's error or
+// none, as DIR/outcome.json.
+func saveOutcome(dir string, statusErr error) error {
+	var outcome savedOutcome
+	if statusErr != nil {
+		outcome.StatusError = statusErr.Error()
+	}
+	return saveJSON(filepath.Join(dir, "outcome.json"), outcome)
+}
+
+func readSaved(path string, value any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read saved run %s: %w", path, err)
+	}
+	if err := json.Unmarshal(data, value); err != nil {
+		return fmt.Errorf("read saved run %s: %w", path, err)
+	}
+	return nil
+}
+
+// savedTranscriptStreamer reads what -save wrote in dir, as far as the run that wrote it got:
+// keyterms-on.json; keyterms-off.json, unless the first stream ended on an error or uncompleted;
+// and outcome.json, once both streams completed. It returns a streamer that gives each keyterms
+// setting its saved run and the error it ended on, and the stop that gives the saved last status
+// read's error, so the run scores and ends as the run that saved it did.
+func savedTranscriptStreamer(dir string) (transcriptStreamer, func() error, error) {
+	runs := map[bool]savedTranscriptRun{}
+	complete := func(r savedTranscriptRun) bool { return r.Error == "" && r.Final }
 	for _, keyterms := range []bool{true, false} {
-		path := savedRunPath(dir, keyterms)
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read saved run %s: %w", path, err)
-		}
 		var saved savedTranscriptRun
-		if err := json.Unmarshal(data, &saved); err != nil {
-			return nil, fmt.Errorf("read saved run %s: %w", path, err)
+		path := savedRunPath(dir, keyterms)
+		if err := readSaved(path, &saved); err != nil {
+			return nil, nil, err
 		}
 		if saved.Keyterms != onOff(keyterms) {
-			return nil, fmt.Errorf("read saved run %s: it holds keyterms=%q", path, saved.Keyterms)
+			return nil, nil, fmt.Errorf("read saved run %s: it holds keyterms=%q", path, saved.Keyterms)
 		}
-		runs[keyterms] = transcriptRun{files: saved.Files, samples: saved.Samples, final: saved.Final, text: saved.Results}
+		runs[keyterms] = saved
+		if !complete(saved) {
+			break
+		}
 	}
-	return transcriptStreamFunc(func(_ context.Context, _ []string, keyterms []string, _ *measurementStatus) (transcriptRun, error) {
-		return runs[len(keyterms) > 0], nil
-	}), nil
+	var outcome savedOutcome
+	if on, off := runs[true], runs[false]; complete(on) && complete(off) {
+		if err := readSaved(filepath.Join(dir, "outcome.json"), &outcome); err != nil {
+			return nil, nil, err
+		}
+	}
+	stream := transcriptStreamFunc(func(_ context.Context, _ []string, keyterms []string, _ *measurementStatus) (transcriptRun, error) {
+		saved := runs[len(keyterms) > 0]
+		run := transcriptRun{files: saved.Files, samples: saved.Samples, final: saved.Final, text: saved.Results}
+		if saved.Error != "" {
+			return run, errors.New(saved.Error)
+		}
+		return run, nil
+	})
+	stop := func() error {
+		if outcome.StatusError != "" {
+			return errors.New(outcome.StatusError)
+		}
+		return nil
+	}
+	return stream, stop, nil
 }
 
 // liveTranscriptStreamer is the concrete Nova-3 stream. It reads one WAV at a
