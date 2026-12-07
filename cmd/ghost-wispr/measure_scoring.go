@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"strings"
 
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
@@ -51,10 +52,13 @@ type falseWake struct {
 // hears nothing its predecessor heard. Deepgram's interim results can run past the final that
 // follows them, so the dropped connection's can cross the cut, and their wakes are found in context
 // too ("LINUX, Whisper. Go ahead." as a wake at "Whisper", "Whisper isn't" as none). A wake in one
-// that starts past the cut counts unless a later connection heard a wake within that result's span:
-// the new connection may hear the utterance again, or, without its context before the cut ("Hey,"
-// in "Hey, Whisper. Sorry."), not as a wake at all. So a call or a false wake is counted once
-// whichever connection heard it. With no reconnect, cuts is empty and every wake counts.
+// that starts past the cut counts unless a later connection heard the same wake again: a wake
+// within that result's span whose nearest wake name in the result is the wake's own (sameWake), as
+// Deepgram revises words' times between connections. Without its context before the cut ("Hey," in
+// "Hey, Whisper. Sorry."), the new connection may not hear it as a wake at all, and a wake it hears
+// at another wake name of the result ("Wispr," in "Hey, Whisper. Sorry. Wispr, status?") is another
+// address. So a call or a false wake is counted once whichever connection heard it. With no
+// reconnect, cuts is empty and every wake counts.
 func scoreTranscriptWake(results []timedText, cuts []float64, calls []expectedCall, position bool) wakeScore {
 	detector := transcript.New([]string{"Wispr", "Ghost Wispr"})
 	heard := make([]bool, len(calls))
@@ -77,9 +81,9 @@ func scoreTranscriptWake(results []timedText, cuts []float64, calls []expectedCa
 		if result.Segment >= len(cuts) || w.from < cuts[result.Segment] {
 			return false // before its connection's span: audio heard again, which a connection at the cut never hears
 		}
-		for j, later := range results { // past its connection's cut: counted unless a later connection heard a wake there
+		for j, later := range results { // past its connection's cut: counted unless a later connection heard it again
 			if later.Segment > result.Segment && wakes[j].found && owns(cuts, later.Segment, wakes[j].from) &&
-				wakes[j].from < result.To && result.From < wakes[j].to {
+				wakes[j].from < result.To && result.From < wakes[j].to && sameWake(result, w.from, wakes[j].from) {
 				return false
 			}
 		}
@@ -123,6 +127,29 @@ func scoreTranscriptWake(results []timedText, cuts []float64, calls []expectedCa
 // that closed it (cuts[s]), the first segment from the corpus's start and the last to its end.
 func owns(cuts []float64, segment int, at float64) bool {
 	return (segment == 0 || segment-1 < len(cuts) && at >= cuts[segment-1]) && (segment >= len(cuts) || at < cuts[segment])
+}
+
+// sameWake reports whether wakes starting at a and b are one wake of result: the wake name in
+// result's words nearest each is the same one. A wake name's start is its own, or that of "Ghost"
+// before it. With no wake name in result's words, each is the same.
+func sameWake(result timedText, a, b float64) bool {
+	nearest := func(at float64) int {
+		best, bestDistance := -1, math.Inf(1)
+		for i, word := range result.Words {
+			if !isWakeName(word.Text) {
+				continue
+			}
+			start := word.From
+			if i > 0 && normaliseWakeWord(result.Words[i-1].Text) == "ghost" {
+				start = result.Words[i-1].From
+			}
+			if distance := math.Abs(start - at); distance < bestDistance {
+				best, bestDistance = i, distance
+			}
+		}
+		return best
+	}
+	return nearest(a) == nearest(b)
 }
 
 // heardOver is the text of Deepgram's final results over a call's span, joined by " | ": what it
