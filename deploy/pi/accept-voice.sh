@@ -10,9 +10,9 @@
 # the Jabra and record it with the rig microphone beside it, after a person confirms the rig on the
 # terminal. Every step that changes the unit refuses to start unless it is paused with no session
 # active, and afterwards puts back the .env byte for byte and the saved capture state it read first.
-# One step records the room: measure-echo, measurement 1, with a person at the Pi and the room's
-# consent, on the unit as it runs, its .env and its microphone untouched; it deletes each test
-# recording session it opens and puts capture back as it found it.
+# One step records the room: measure-echo, measurement 1, with a person at the Pi who tells the room
+# that a test recording runs, on the unit as it runs, its .env and its microphone untouched; it
+# deletes each test recording session it opens and puts capture back as it found it.
 # With --unit NAME the run is on that user unit as it runs, such as ghost-wispr-branch.service, the
 # pull request's build that branch-run.sh runs in the release's place: the driver never starts,
 # stops or restarts a unit and never writes the .env. Each setting a step would write into the .env
@@ -4999,7 +4999,7 @@ stop_speaking() {
 # is UNKNOWN.
 step_measure_echo() {
   local played_ms lines lost rc deadline begun="$work_dir/readers.begun" stop="$work_dir/readers.stop"
-  ask_person "This step records the room through the Jabra into test recording sessions that it deletes at the end. It needs you, a second reader and a laptop with a loudspeaker at the Pi, and everyone in the room must agree to the test recording. Type yes to go on."
+  ask_person "This step records the room through the Jabra into test recording sessions that it deletes at the end. It needs you, a second reader and a laptop with a loudspeaker at the Pi. Tell the people in the room that a test recording is running. Type yes to go on."
   [[ ${person_answer,,} == yes ]] || unknown "$step: no person confirmed on the terminal"
   echo_started=true
   subscribe_ws
@@ -5162,7 +5162,7 @@ fi
 
 # Before any change: refuse unless what the step's exit puts back is the unit as a person left it,
 # and, for every step that restarts the unit on the loopback, unless the Pi can run it without
-# recording the room. measure-echo records the room, with a person's consent, on the unit as it is.
+# recording the room. measure-echo records the room, with a person at the Pi, on the unit as it is.
 if [[ $restarts_unit == true ]]; then
   for command in aplay arecord cmp; do
     command -v "$command" >/dev/null || refuse "missing required command: $command"

@@ -1896,8 +1896,9 @@ the unit.
 
 `deploy/pi/accept-voice.sh` runs slice 1 of the meeting voice on the loopback, so nothing plays in
 the room and nothing of the room is recorded; measurement 1 (point 8) is the one step of the driver
-that records the room, with its consent, and the takes of point 9 record it through the unit, with
-the same consent. The Pi's release does not hold the driver, so copy it
+that records the room, and the takes of point 9 record it through the unit. For both, tell the
+people in the room that a test recording is running; nobody has to agree to it (decided
+2026-12-06). The Pi's release does not hold the driver, so copy it
 to the Pi from a tailnet member device, in a checkout of the commit the Pi runs (its
 `/api/version`), with `recording-times.awk` and `pi-lib.sh`, which the driver reads beside itself
 (each `.env` it writes, and the restore's, goes in place with `pi-lib.sh`'s `durable_rename`, in the
@@ -2193,10 +2194,11 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    `UNKNOWN` means a control stretch got no label or more than one, so Deepgram's score is not
    trusted, or a speaker's labels could not be compared.
 8. Measurement 1, `--step measure-echo --played-text speech.txt --read-text reading.txt`, is the one
-   step of the driver that records the room. It needs a person at the Pi, a second reader, a
-   laptop with a loudspeaker, and the agreement of everyone in the room to a test recording; it
-   does not need the loopback. It runs on the unit as it is: it neither writes `.env` nor restarts
-   the unit, so the microphone and the speaker stay the Jabra. `--played-text` is the known speech, one
+   step of the driver that records the room. It needs a person at the Pi, a second reader and a
+   laptop with a loudspeaker, and the person tells the people in the room that a test recording is
+   running; it does not need the loopback. It runs on the unit as it is: it neither writes `.env`
+   nor restarts the unit, so the microphone and the speaker stay the Jabra. `--played-text` is the
+   known speech, one
    paragraph a line, each short enough for the unit to synthesize within its 30 s limit, and none
    saying "Wispr"; make a recording of it for the laptop with any speech synthesizer.
    `--read-text` is the text the two readers read. It must hold at least 20 words that the known
@@ -2248,8 +2250,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    16-bit mono PCM at the rate the microphone opened at (the unit tries 16 kHz first, the rate the
    cutter and the measurements read), the samples the unit captured, with no MP3 encode. Its words
    never leave the unit, as in point 8. A release from before test sessions were kept as WAV saves
-   an MP3, which the cutter below refuses. The light reads red while the unit records, and
-   everyone in the room must agree to a test recording. Do not record the Jabra with `arecord` or
+   an MP3, which the cutter below refuses. The light reads red while the unit records; tell the
+   people in the room that a test recording is running. Do not record the Jabra with `arecord` or
    any other program instead ("Pause and resume at the unit").
 
    Only a process on the Pi starts a test span: `POST /api/resume?test_session=true` to
