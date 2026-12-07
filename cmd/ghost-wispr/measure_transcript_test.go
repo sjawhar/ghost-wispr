@@ -27,7 +27,7 @@ func TestMeasureTranscriptUsesWholeResultForWake(t *testing.T) {
 		Words: []timedWord{{From: 0, To: .2, Text: "Whisper"}},
 	}}
 
-	if got := scoreTranscriptWake(results, nil, nil, true); got.FalseWakes != 0 {
+	if got := scoreTranscriptWake(results, nil, true); got.FalseWakes != 0 {
 		t.Fatalf("false wakes = %d, want 0", got.FalseWakes)
 	}
 }
@@ -43,7 +43,7 @@ func TestMeasureTranscriptUsesMatchedWakeWordInterval(t *testing.T) {
 		},
 	}}
 
-	got := scoreTranscriptWake(results, nil, []expectedCall{{From: 10, To: 11}}, true)
+	got := scoreTranscriptWake(results, []expectedCall{{From: 10, To: 11}}, true)
 	if got.FalseWakes != 1 || got.MissedCalls != 1 {
 		t.Fatalf("false wakes=%d missed calls=%d, want 1 and 1", got.FalseWakes, got.MissedCalls)
 	}
@@ -57,7 +57,7 @@ func TestMeasureTranscriptPositionOffUsesProductionSpellings(t *testing.T) {
 		Words: []timedWord{{From: 0, To: .3, Text: "Whispr,"}},
 	}}
 
-	if got := scoreTranscriptWake(results, nil, nil, false); got.FalseWakes != 1 {
+	if got := scoreTranscriptWake(results, nil, false); got.FalseWakes != 1 {
 		t.Fatalf("false wakes = %d, want 1", got.FalseWakes)
 	}
 }
@@ -69,7 +69,7 @@ func TestMeasureTranscriptPositionOffRequiresCompletePhrase(t *testing.T) {
 		Text:  "We discussed ghost stories.",
 		Words: []timedWord{{From: .2, To: .4, Text: "ghost"}},
 	}}
-	if got := scoreTranscriptWake(bareGhost, nil, nil, false); got.FalseWakes != 0 {
+	if got := scoreTranscriptWake(bareGhost, nil, false); got.FalseWakes != 0 {
 		t.Fatalf("bare ghost false wakes = %d, want 0", got.FalseWakes)
 	}
 
@@ -79,7 +79,7 @@ func TestMeasureTranscriptPositionOffRequiresCompletePhrase(t *testing.T) {
 		Text:  "ghost whispr, status?",
 		Words: []timedWord{{From: .2, To: .4, Text: "ghost"}, {From: .4, To: .7, Text: "whispr,"}},
 	}}
-	if got := scoreTranscriptWake(complete, nil, nil, false); got.FalseWakes != 1 {
+	if got := scoreTranscriptWake(complete, nil, false); got.FalseWakes != 1 {
 		t.Fatalf("complete phrase false wakes = %d, want 1", got.FalseWakes)
 	}
 }

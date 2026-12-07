@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -35,14 +36,37 @@ import (
 )
 
 // The reconnect corpus: four files of reconnectFileSamples (2.015 s), corpus sample i of value
-// i mod reconnectMark, so a fake Deepgram reads from a connection's first sample where in the
-// corpus it starts, even inside a file. The boundary between files 1 and 2, at 4.030 s, falls
-// inside call 100 (4.020 to 4.040 s).
+// reconnectSample(i), so a fake Deepgram reads from a connection's first three samples where in
+// the corpus it starts (reconnectIndex), even inside a file. The boundary between files 1 and 2, at
+// 4.030 s, falls inside call 100 (4.020 to 4.040 s).
 const (
 	reconnectFiles       = 4
 	reconnectFileSamples = 32240
-	reconnectMark        = 30011 // a prime, over 1.8 s of samples
 )
+
+// reconnectSample is corpus sample i's value: a hash of i (splitmix64's finalizer), so that three
+// samples in a row name where they are in the corpus.
+func reconnectSample(i int) int16 {
+	x := uint64(i) + 0x9e3779b97f4a7c15
+	x = (x ^ x>>30) * 0xbf58476d1ce4e5b9
+	x = (x ^ x>>27) * 0x94d049bb133111eb
+	return int16((x ^ x>>31) >> 48)
+}
+
+// reconnectIndex maps each run of three corpus samples to the index of its first; no two runs are
+// the same.
+var reconnectIndex = sync.OnceValue(func() map[[3]int16]int {
+	samples := reconnectFiles * reconnectFileSamples
+	index := make(map[[3]int16]int, samples)
+	for i := 0; i+2 < samples; i++ {
+		key := [3]int16{reconnectSample(i), reconnectSample(i + 1), reconnectSample(i + 2)}
+		if _, seen := index[key]; seen {
+			panic(fmt.Sprintf("corpus samples %d to %d repeat an earlier run", i, i+2))
+		}
+		index[key] = i
+	}
+	return index
+})
 
 // reconnectFileStart is the corpus second where file starts.
 func reconnectFileStart(file int) float64 {
@@ -60,10 +84,13 @@ func reconnectCalls() []expectedCall {
 
 // reconnectScript is what the fake Deepgram hears in the corpus, in corpus seconds, in the order it
 // answers: each call "Wispr, status?", but every seventh from the fourth "Whisper isn't for 40.",
-// which only the position-off rule hears, and call 124, which ends at the keyterms-on stream's cut
-// (5.0 s), "Wispr, status? Ghost"; each call first as an interim result of its first 5 ms; a false
-// wake between calls 101 and 102; and the ordinary "whisper" that is the position-off control's
-// false wake.
+// which only the position-off rule hears; each call first as an interim result of its first 5 ms;
+// a false wake between calls 101 and 102; and the ordinary "whisper" that is the position-off
+// control's false wake. Call 124's final is "Hey," alone, ending at 5.0 s, the keyterms-on
+// stream's last final before its drop, and its interim "Hey, Whisper." runs past that final's end,
+// as Deepgram's interims can: its wake, at "Whisper." (5.005 s), has its context before the final's
+// end, lies outside every call and is heard only in that interim. A replacement that started after
+// "Hey," would not hear it.
 func reconnectScript() []timedText {
 	var script []timedText
 	for k, call := range reconnectCalls() {
@@ -74,12 +101,15 @@ func reconnectScript() []timedText {
 			result.Text = "Whisper isn't for 40."
 			result.Words = []timedWord{{From: call.From, To: call.From + .01, Text: "Whisper"}, {From: call.From + .01, To: call.To, Text: "isn't"}}
 		case k == 124:
-			result.Text = "Wispr, status? Ghost"
-			result.Words = []timedWord{{From: call.From, To: call.From + .01, Text: "Wispr,"},
-				{From: call.From + .01, To: call.From + .015, Text: "status?"}, {From: call.From + .015, To: call.To, Text: "Ghost"}}
+			result.Text = "Hey,"
+			result.Words = []timedWord{{From: call.From, To: call.To, Text: "Hey,"}}
 		}
 		interim := timedText{From: call.From, To: call.From + .005, Text: result.Text,
 			Words: []timedWord{{From: call.From, To: call.From + .005, Text: result.Words[0].Text}}}
+		if k == 124 {
+			interim = timedText{From: call.From, To: call.To + .025, Text: "Hey, Whisper.", Words: []timedWord{
+				{From: call.From, To: call.From + .01, Text: "Hey,"}, {From: call.To + .005, To: call.To + .015, Text: "Whisper."}}}
+		}
 		script = append(script, interim, result)
 	}
 	script = append(script,
@@ -96,7 +126,7 @@ func reconnectInputs(t *testing.T) (string, string) {
 	for i := range reconnectFiles {
 		pcm := make([]int16, reconnectFileSamples)
 		for j := range pcm {
-			pcm[j] = int16((i*reconnectFileSamples + j) % reconnectMark)
+			pcm[j] = reconnectSample(i*reconnectFileSamples + j)
 		}
 		writeListenerWAV(t, audio, fmt.Sprintf("%d.wav", i), pcm)
 	}
@@ -122,9 +152,8 @@ func reconnectInputs(t *testing.T) (string, string) {
 // reset. resetOnClose resets a stream's first connection on CloseStream, after its reply to
 // Finalize; untimedFinalize sends that reply with no start or duration; and finalAtEnd sends a
 // final result from the connection's last final to the corpus's end once its audio reaches it. A
-// connection hears nothing of the corpus before its first sample, which it reads from the sample's
-// value (reconnectMark), near where its predecessor's last final result ended: like Deepgram, it
-// starts with no context.
+// connection hears nothing of the corpus before its first sample, which it reads from its first
+// three samples' values (reconnectIndex): like Deepgram, it starts with no context.
 type resettingDeepgram struct {
 	mu              sync.Mutex
 	drops           map[string][]float64
@@ -137,14 +166,14 @@ type resettingDeepgram struct {
 	onCloseStream   func(mode string) // called as a connection receives CloseStream, before it answers
 	dialed          map[string]int
 	starts          map[string][]int // each connection's first corpus sample, in dial order
-	lastFinal       map[string]float64
 }
 
 func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettingDeepgram, string) {
 	t.Helper()
 	fake := &resettingDeepgram{drops: drops, resetOnClose: map[string]bool{}, neverClose: map[string]bool{}, dialed: map[string]int{},
-		starts: map[string][]int{}, lastFinal: map[string]float64{}}
+		starts: map[string][]int{}}
 	script := reconnectScript()
+	reconnectIndex() // built here, so a repeated run of samples fails the test, not the handler
 	upgrader := websocket.Upgrader{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mode := "off"
@@ -158,7 +187,6 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 		if n < len(fake.drops[mode]) {
 			dropAt = fake.drops[mode][n]
 		}
-		near := int(fake.lastFinal[mode] * local.SampleRate) // where a replacing connection should start
 		resetClose := n == 0 && fake.resetOnClose[mode]
 		hang := n == 0 && fake.neverClose[mode]
 		untimed, noReply, atEnd, closeEarly, onClose := fake.untimedFinalize, fake.noFinalizeReply, fake.finalAtEnd, fake.closeAfterAudio, fake.onCloseStream
@@ -177,6 +205,7 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 			_ = c.UnderlyingConn().Close()
 		}
 		start, received, next, finalTo := -1.0, 0, 0, 0.0
+		var head []byte // the connection's first bytes of audio, until they hold three samples
 		for {
 			kind, message, err := c.ReadMessage()
 			if err != nil {
@@ -212,16 +241,21 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 				continue
 			}
 			if start < 0 {
-				// The first sample is the corpus sample's index mod reconnectMark: the index nearest
-				// the predecessor's last final end with that remainder.
-				value := int(int16(binary.LittleEndian.Uint16(message)))
-				d := ((value-near)%reconnectMark + reconnectMark) % reconnectMark
-				if d > reconnectMark/2 {
-					d -= reconnectMark
+				if head = append(head, message...); len(head) < 6 {
+					continue
 				}
-				first := near + d
+				var key [3]int16
+				for k := range key {
+					key[k] = int16(binary.LittleEndian.Uint16(head[2*k:]))
+				}
+				first, found := reconnectIndex()[key]
+				if !found {
+					t.Errorf("keyterms=%s connection %d: its first samples %v are no run of corpus samples", mode, n, key)
+					return
+				}
 				start = float64(first) / local.SampleRate
 				finalTo = start
+				received = len(head)/2 - len(message)/2 // the earlier messages', counted with this one's below
 				fake.mu.Lock()
 				fake.starts[mode] = append(fake.starts[mode], first)
 				fake.mu.Unlock()
@@ -236,9 +270,6 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 				_ = c.WriteMessage(websocket.TextMessage, fakeDeepgramResult(result, start))
 				if result.Final {
 					finalTo = result.To
-					fake.mu.Lock()
-					fake.lastFinal[mode] = result.To
-					fake.mu.Unlock()
 				}
 			}
 			if end := reconnectFileStart(reconnectFiles); atEnd && heard >= end && finalTo < end {
@@ -281,8 +312,13 @@ func (f *resettingDeepgram) connections(mode string) (int, []int) {
 	return f.dialed[mode], slices.Clone(f.starts[mode])
 }
 
+// reconnectSeamGap is less than the fake corpus's pause between calls (20 ms), so a seam can lie
+// between two of them.
+const reconnectSeamGap = .015
+
 // reconnectStreamer is the live streamer on the fake Deepgram at host, sending as fast as the
-// socket takes the audio and reconnecting at once.
+// socket takes the audio, reconnecting at once, and starting a new connection in a pause between
+// two calls.
 func reconnectStreamer(host string) *liveTranscriptStreamer {
 	return &liveTranscriptStreamer{
 		open: func(_ context.Context, keyterms []string) (measurementSocketOpener, error) {
@@ -293,6 +329,7 @@ func reconnectStreamer(host string) *liveTranscriptStreamer {
 			}, nil
 		},
 		paceFrom: func() time.Time { return time.Time{} },
+		seamGap:  reconnectSeamGap,
 	}
 }
 
@@ -325,15 +362,18 @@ func reconnectLines(out string) []string {
 	return lines
 }
 
-// TestMeasureTranscriptScoresADroppedStreamAsOneThatNeverDropped is the reconnect's control: the
-// same corpus, once with no reset and once with each stream's first connection reset, gives the
-// same lines and exit code but for one reconnect line each, and each new connection starts at the
-// cut, the end of the last final result its predecessor returned, inside its file. The keyterms-on
-// stream drops at 5.0 s, in file 2 (4.030 to 6.045 s), after call 124's final, which ends at 5.0 s,
-// and call 125's interim: its new connection starts at 5.0 s (sample 80000). The keyterms-off
-// stream drops once it heard file 1's last 100 ms frame, at 4.030 s, with call 100 (4.020 to 4.040
-// s, across the boundary of files 1 and 2) heard only in an interim: its cut is call 99's end, 4.0
-// s (sample 64000), and its new connection hears call 100 whole.
+// TestMeasureTranscriptScoresADroppedStreamAsOneThatNeverDropped is the reconnect's control, the
+// test that decides it: the same corpus, once with no reset and once with each stream's first
+// connection reset, gives the same lines and exit code but for one reconnect line each. Each new
+// connection starts at a seam no result of its predecessor splits, in the pause before the last
+// result that does, inside its file. The keyterms-on stream drops at 5.0 s, in file 2 (4.030 to
+// 6.045 s), after call 124's final "Hey,", which ends at 5.0 s, and its interim "Hey, Whisper.",
+// which runs past it (reconnectScript): its new connection starts in the pause before call 124,
+// at 4.970 s (sample 79520), and hears that interim again. A seam at 5.0 s would lose its false
+// wake. The keyterms-off stream drops once it heard file 1's last 100 ms frame, at 4.030 s, with
+// call 100 (4.020 to 4.040 s, across the boundary of files 1 and 2) heard only in an interim: its
+// last final is call 99's, which ends at 4.0 s, so its seam is the pause before call 99, 3.970 s
+// (sample 63520), and its new connection hears calls 99 and 100 whole.
 func TestMeasureTranscriptScoresADroppedStreamAsOneThatNeverDropped(t *testing.T) {
 	_, steady := startResettingDeepgram(t, nil)
 	want, wantCode := runReconnect(t, safeMeasureStatus(t), steady)
@@ -349,28 +389,28 @@ func TestMeasureTranscriptScoresADroppedStreamAsOneThatNeverDropped(t *testing.T
 	}
 	lines := reconnectLines(got)
 	if len(lines) != 2 ||
-		!strings.HasPrefix(lines[0], "reconnect keyterms=on n=1 ") || !strings.Contains(lines[0], " cut=5.000 cut_sample=80000 resume_file=2.wav ") ||
-		!strings.HasPrefix(lines[1], "reconnect keyterms=off n=1 ") || !strings.Contains(lines[1], " cut=4.000 cut_sample=64000 resume_file=1.wav ") {
-		t.Fatalf("reconnect lines:\n%s\nwant one for each stream, cut at the last final result:\n%s", strings.Join(lines, "\n"), got)
+		!strings.HasPrefix(lines[0], "reconnect keyterms=on n=1 ") || !strings.Contains(lines[0], " cut=4.970 cut_sample=79520 resume_file=2.wav ") ||
+		!strings.HasPrefix(lines[1], "reconnect keyterms=off n=1 ") || !strings.Contains(lines[1], " cut=3.970 cut_sample=63520 resume_file=1.wav ") {
+		t.Fatalf("reconnect lines:\n%s\nwant one for each stream, cut in the pause before the last final result:\n%s", strings.Join(lines, "\n"), got)
 	}
 	for _, line := range lines {
 		if !strings.Contains(line, ` error="`) || strings.Contains(line, ` error=""`) || !strings.Contains(line, " resend_seconds=") || !strings.Contains(line, " sent_to=") {
 			t.Fatalf("reconnect line %q lacks the error or the audio to send again", line)
 		}
 	}
-	for mode, wantStart := range map[string]int{"on": 80000, "off": 64000} {
+	for mode, wantStart := range map[string]int{"on": 79520, "off": 63520} {
 		if n, starts := fake.connections(mode); n != 2 || len(starts) != 2 || starts[0] != 0 || starts[1] != wantStart {
 			t.Fatalf("keyterms=%s connections = %d starting at samples %v, want 2, the second at %d", mode, n, starts, wantStart)
 		}
 	}
 }
 
-// TestMeasureTranscriptHearsTheCallsAtTheCut fails if a call at the cut is lost: the audio after
-// the dropped connection's last final result is sent again, so a call it had heard only in an
-// interim result when it dropped is heard on the new connection, and Deepgram's new connection
-// starts at the cut with no context, so a call within a second after it is heard there too. The
-// keyterms-on stream drops at 5.0 s: call 125 (5.020 to 5.040 s) is then only in an interim, and
-// call 126 (5.060 s) has reached no result.
+// TestMeasureTranscriptHearsTheCallsAtTheCut fails if a call at the cut is lost: the audio from the
+// seam, before the dropped connection's last final result, is sent again, so a call it had heard
+// only in an interim result when it dropped is heard on the new connection, and Deepgram's new
+// connection starts with no context, so a call within a second after the last final is heard there
+// too. The keyterms-on stream drops at 5.0 s: call 125 (5.020 to 5.040 s) is then only in an
+// interim, and call 126 (5.060 s) has reached no result.
 func TestMeasureTranscriptHearsTheCallsAtTheCut(t *testing.T) {
 	_, host := startResettingDeepgram(t, map[string][]float64{"on": {5.0}})
 	saved := filepath.Join(t.TempDir(), "saved")
@@ -405,117 +445,97 @@ func TestMeasureTranscriptHearsTheCallsAtTheCut(t *testing.T) {
 	}
 }
 
-// TestASeamCountsWhatTheOwningConnectionHeard fails if a wake is owned by anything but where it
-// starts: the dropped connection (segment 0) owns every wake that starts before the cut, and the
-// new one (segment 1) only those from it on. The new connection starts at the cut, so its results
-// should hold nothing before it; were one to, as here a call the dropped connection missed and a
-// false wake it did not hear, neither counts, and the score is the dropped connection's, as it
-// would be had it never dropped.
-func TestASeamCountsWhatTheOwningConnectionHeard(t *testing.T) {
-	calls := []expectedCall{{From: 4.02, To: 4.04}}
-	falseWake := func(segment int, at float64) timedText {
-		return timedText{From: at, To: at + .014, Text: "Wispr, what time is it?", Final: true, Segment: segment,
-			Words: []timedWord{{From: at, To: at + .009, Text: "Wispr,"}}}
+// seamWords is a result's words from triples of text, start and end.
+func seamWords(spans ...any) []timedWord {
+	var words []timedWord
+	for i := 0; i < len(spans); i += 3 {
+		words = append(words, timedWord{Text: spans[i].(string), From: spans[i+1].(float64), To: spans[i+2].(float64)})
 	}
-	results := []timedText{
-		{From: 4.02, To: 4.04, Text: "Whisper isn't for 40.", Final: true,
-			Words: []timedWord{{From: 4.02, To: 4.03, Text: "Whisper"}, {From: 4.03, To: 4.04, Text: "isn't"}}},
-		falseWake(0, 4.081),
-		{From: 4.02, To: 4.04, Text: "Wispr, status?", Final: true, Segment: 1, Words: []timedWord{{From: 4.02, To: 4.04, Text: "Wispr,"}}},
-		falseWake(1, 4.081),
-		falseWake(1, 4.5),
-		falseWake(1, 5.2),
-	}
-	score := scoreTranscriptWake(results, []float64{5.0}, calls, true)
-	if score.FalseWakes != 2 || score.MissedCalls != 1 {
-		t.Fatalf("false wakes=%d missed calls=%d, want 2 (at 4.081 from the dropped connection, at 5.2 from the new one) and 1", score.FalseWakes, score.MissedCalls)
-	}
-	// The control: scored with no cut to own them by, the same results count the new connection's
-	// false wake at 4.5 s and its hearing of the call.
-	for i := range results {
-		results[i].Segment = 0
-	}
-	if score := scoreTranscriptWake(results, nil, calls, true); score.FalseWakes != 3 || score.MissedCalls != 0 {
-		t.Fatalf("control: false wakes=%d missed calls=%d with no cut, want 3 and 0", score.FalseWakes, score.MissedCalls)
+	return words
+}
+
+// TestTheSeamSplitsNoResult fails if a replacement could start where a result of the dropped
+// connection has words on both sides, which would leave that result's words to two connections
+// (Sol's reviews of #253 at a610e294, 910fdfb7, 1b80b1ba and f27e1da6 each found a score that
+// changed at such a seam), or anywhere but the latest pause of at least the gap at or before the
+// end of the last final result: then the file's start, and with that split too, the connection's
+// start. The cases are the shapes those reviews found, each with a final "Okay." before it, on a
+// connection that starts at 3.0 s in a file that starts at 2.0 s, with a 0.1 s gap; and the
+// fallbacks. The test checks on its own that no result has words on both sides of each seam.
+func TestTheSeamSplitsNoResult(t *testing.T) {
+	okay := timedText{From: 3.0, To: 4.3, Text: "Okay.", Final: true, Words: seamWords("Okay.", 4.0, 4.3)}
+	for _, tc := range []struct {
+		name                 string
+		results              []timedText
+		fileStart, end, want float64
+	}{
+		{name: `an interim past the last final, its wake's context before the final's end ("Hey, Whisper. Sorry.")`, results: []timedText{okay,
+			{From: 4.6, To: 5.6, Text: "Hey, Whisper. Sorry.", Words: seamWords("Hey,", 4.6, 4.8, "Whisper.", 5.1, 5.35, "Sorry.", 5.4, 5.6)},
+			{From: 4.6, To: 5.0, Text: "Hey,", Final: true, Words: seamWords("Hey,", 4.6, 4.8)}}, fileStart: 2.0, end: 5.0, want: 4.45},
+		{name: `an interim with two addresses ("Hey, Whisper. Sorry. Wispr, status?")`, results: []timedText{okay,
+			{From: 4.6, To: 6.6, Text: "Hey, Whisper. Sorry. Wispr, status?", Words: seamWords("Hey,", 4.6, 4.8, "Whisper.", 5.1, 5.35, "Sorry.", 5.4, 5.6, "Wispr,", 6.0, 6.2, "status?", 6.2, 6.6)},
+			{From: 4.6, To: 5.0, Text: "Hey,", Final: true, Words: seamWords("Hey,", 4.6, 4.8)}}, fileStart: 2.0, end: 5.0, want: 4.45},
+		{name: `an interim whose words run past the final ("Whisper isn't")`, results: []timedText{okay,
+			{From: 4.7, To: 5.15, Text: "Whisper isn't", Words: seamWords("Whisper", 4.8, 4.98, "isn't", 5.01, 5.15)},
+			{From: 4.7, To: 5.0, Text: "Whisper isn't", Final: true, Words: seamWords("Whisper", 4.8, 4.9, "isn't", 4.91, 5.0)}}, fileStart: 2.0, end: 5.0, want: 4.55},
+		{name: `an interim whose wake has its context in the final ("LINUX, Whisper. Go ahead.")`, results: []timedText{okay,
+			{From: 4.5, To: 5.6, Text: "LINUX, Whisper. Go ahead.", Words: seamWords("LINUX,", 4.5, 4.6, "Whisper.", 4.7, 4.9, "Go", 5.2, 5.4, "ahead.", 5.4, 5.6)},
+			{From: 4.5, To: 5.0, Text: "LINUX, Whisper.", Final: true, Words: seamWords("LINUX,", 4.5, 4.6, "Whisper.", 4.7, 4.9)}}, fileStart: 2.0, end: 5.0, want: 4.4},
+		{name: `a phrase across the final's end ("Ghost Wispr, status?")`, results: []timedText{okay,
+			{From: 4.9, To: 5.6, Text: "Ghost Wispr, status?", Words: seamWords("Ghost", 4.9, 5.0, "Wispr,", 5.05, 5.2, "status?", 5.35, 5.6)},
+			{From: 4.9, To: 5.0, Text: "Ghost", Final: true, Words: seamWords("Ghost", 4.9, 5.0)}}, fileStart: 2.0, end: 5.0, want: 4.6},
+		{name: `an interim wholly after a pause before the final's end ("Wispr.")`, results: []timedText{okay,
+			{From: 4.5, To: 5.0, Text: "So.", Final: true, Words: seamWords("So.", 4.5, 4.7)},
+			{From: 4.9, To: 5.5, Text: "Wispr.", Words: seamWords("Wispr.", 5.2, 5.3)}}, fileStart: 2.0, end: 5.0, want: 4.85},
+		{name: "a pause that reaches the final's end", results: []timedText{okay,
+			{From: 4.3, To: 5.0, Text: "Thanks.", Final: true, Words: seamWords("Thanks.", 4.4, 4.6)}}, fileStart: 2.0, end: 5.0, want: 4.8},
+		{name: "no pause in the file: its start", results: []timedText{okay,
+			{From: 4.5, To: 5.0, Text: "a b c d", Final: true, Words: seamWords("a", 4.5, 4.6, "b", 4.65, 4.75, "c", 4.8, 4.9, "d", 4.95, 5.0)}},
+			fileStart: 4.5, end: 5.0, want: 4.5},
+		{name: "no pause in the file, a word across its start: the connection's start", results: []timedText{okay,
+			{From: 4.5, To: 5.0, Text: "a b c d", Final: true, Words: seamWords("a", 4.5, 4.6, "b", 4.65, 4.75, "c", 4.8, 4.9, "d", 4.95, 5.0)}},
+			fileStart: 4.55, end: 5.0, want: 3.0},
+	} {
+		seam := transcriptSeam(tc.results, 3.0, tc.end, tc.fileStart, .1)
+		if math.Abs(seam-tc.want) > 1e-9 {
+			t.Errorf("%s: seam %.3f s, want %.3f s", tc.name, seam, tc.want)
+		}
+		for _, result := range tc.results {
+			before := slices.ContainsFunc(result.Words, func(w timedWord) bool { return w.From < seam })
+			after := slices.ContainsFunc(result.Words, func(w timedWord) bool { return w.To > seam })
+			if before && after {
+				t.Errorf("%s: the seam at %.3f s splits %q", tc.name, seam, result.Text)
+			}
+		}
 	}
 }
 
-// TestADroppedConnectionsInterimPastTheCutKeepsItsContext fails if a result of the dropped
-// connection that runs past the cut is scored on a cropped text, or loses or doubles a wake that
-// starts past the cut (Sol's reviews of #253 at a610e294, 910fdfb7 and 1b80b1ba): Deepgram's
-// interim results can end after the final that follows them and revise its words' times, so the
-// dropped connection's interims can cross the cut. Its wakes are found in the whole result.
-// "Whisper isn't" cropped to "Whisper" would wake; "LINUX, Whisper. Go ahead." cropped to "LINUX,
-// Whisper." would not; a wake past the cut that the new connection hears again counts once; "Hey,
-// Whisper. Sorry.", whose "Hey," lies before the cut, is a wake the new connection cannot hear, as
-// it hears only "Whisper. Sorry."; and in "Hey, Whisper. Sorry. Wispr, status?" the new
-// connection's wake at "Wispr," is the second address, not the first. Each scores as one
-// connection that never dropped, with no call there and with the calls there.
-func TestADroppedConnectionsInterimPastTheCutKeepsItsContext(t *testing.T) {
-	words := func(spans ...any) []timedWord {
-		var w []timedWord
-		for i := 0; i < len(spans); i += 3 {
-			w = append(w, timedWord{Text: spans[i].(string), From: spans[i+1].(float64), To: spans[i+2].(float64)})
-		}
-		return w
+// TestAScoreCountsEachResultForOneConnection fails if a result counts for a connection it does not
+// lie wholly in, or the new connection's hearing of the audio from the seam does not replace the
+// dropped connection's: with the seam at 4.45 s, the dropped connection's "Okay." counts and its
+// "Hey," and "Hey, Whisper. Sorry." do not, interim included; the new connection's results from the
+// seam count, and one before it, which a connection that starts at the seam cannot return, does
+// not. The score is then that of the counted results alone. With no reconnect every result counts.
+func TestAScoreCountsEachResultForOneConnection(t *testing.T) {
+	results := []timedText{
+		{From: 3.0, To: 4.3, Text: "Okay.", Final: true, Words: seamWords("Okay.", 4.0, 4.3)},
+		{From: 4.6, To: 5.6, Text: "Hey, Whisper. Sorry.", Words: seamWords("Hey,", 4.6, 4.8, "Whisper.", 5.1, 5.35, "Sorry.", 5.4, 5.6)},
+		{From: 4.6, To: 5.0, Text: "Hey,", Final: true, Words: seamWords("Hey,", 4.6, 4.8)},
+		{From: 4.0, To: 4.3, Text: "Wispr, stop.", Final: true, Segment: 1, Words: seamWords("Wispr,", 4.0, 4.2, "stop.", 4.2, 4.3)},
+		{From: 4.45, To: 5.6, Text: "Hey, Whisper. Sorry.", Final: true, Segment: 1, Words: seamWords("Hey,", 4.62, 4.8, "Whisper.", 5.12, 5.35, "Sorry.", 5.4, 5.6)},
 	}
-	for _, tc := range []struct {
-		name           string
-		dropped, again []timedText
-		nodrop         []timedText    // what one connection that never dropped returns; dropped if nil
-		calls          []expectedCall // the calls there; one over dropped[0] if nil
-	}{
-		{name: "an interim no wake in context", dropped: []timedText{
-			{From: 4.7, To: 5.15, Text: "Whisper isn't", Words: words("Whisper", 4.8, 4.98, "isn't", 5.01, 5.15)},
-			{From: 4.7, To: 5.0, Text: "Whisper isn't", Final: true, Words: words("Whisper", 4.8, 4.9, "isn't", 4.91, 5.0)},
-		}},
-		{name: "an interim a wake only in context", dropped: []timedText{
-			{From: 4.5, To: 5.6, Text: "LINUX, Whisper. Go ahead.", Words: words("LINUX,", 4.5, 4.6, "Whisper.", 4.7, 4.9, "Go", 5.2, 5.4, "ahead.", 5.4, 5.6)},
-			{From: 4.5, To: 5.0, Text: "LINUX, Whisper.", Final: true, Words: words("LINUX,", 4.5, 4.6, "Whisper.", 4.7, 4.9)},
-		}, again: []timedText{
-			{From: 5.0, To: 5.6, Text: "Go ahead.", Final: true, Segment: 1, Words: words("Go", 5.2, 5.4, "ahead.", 5.4, 5.6)},
-		}},
-		{name: "an interim a wake past the cut", dropped: []timedText{
-			{From: 4.9, To: 5.5, Text: "Wispr, what time is it?", Words: words("Wispr,", 5.2, 5.3, "what", 5.3, 5.5)},
-		}, again: []timedText{
-			{From: 5.31, To: 5.6, Text: "Wispr, what time is it?", Final: true, Segment: 1, Words: words("Wispr,", 5.31, 5.4, "what", 5.4, 5.6)},
-		}},
-		{name: "an interim a wake past the cut only with its context before it", dropped: []timedText{
-			{From: 4.6, To: 5.6, Text: "Hey, Whisper. Sorry.", Words: words("Hey,", 4.6, 4.8, "Whisper.", 5.1, 5.35, "Sorry.", 5.4, 5.6)},
-			{From: 4.6, To: 5.0, Text: "Hey,", Final: true, Words: words("Hey,", 4.6, 4.8)},
-		}, again: []timedText{
-			{From: 5.1, To: 5.6, Text: "Whisper. Sorry.", Final: true, Segment: 1, Words: words("Whisper.", 5.1, 5.35, "Sorry.", 5.4, 5.6)},
-		}},
-		{name: "an interim with two addresses, the first only with its context before the cut", dropped: []timedText{
-			{From: 4.6, To: 6.6, Text: "Hey, Whisper. Sorry. Wispr, status?", Words: words("Hey,", 4.6, 4.8, "Whisper.", 5.1, 5.35, "Sorry.", 5.4, 5.6, "Wispr,", 6.0, 6.2, "status?", 6.2, 6.6)},
-			{From: 4.6, To: 5.0, Text: "Hey,", Final: true, Words: words("Hey,", 4.6, 4.8)},
-		}, again: []timedText{
-			{From: 5.1, To: 5.6, Text: "Whisper. Sorry.", Final: true, Segment: 1, Words: words("Whisper.", 5.1, 5.35, "Sorry.", 5.4, 5.6)},
-			{From: 6.0, To: 6.6, Text: "Wispr, status?", Final: true, Segment: 1, Words: words("Wispr,", 6.0, 6.2, "status?", 6.2, 6.6)},
-		}, nodrop: []timedText{
-			{From: 4.6, To: 6.6, Text: "Hey, Whisper. Sorry. Wispr, status?", Words: words("Hey,", 4.6, 4.8, "Whisper.", 5.1, 5.35, "Sorry.", 5.4, 5.6, "Wispr,", 6.0, 6.2, "status?", 6.2, 6.6)},
-			{From: 4.6, To: 5.6, Text: "Hey, Whisper. Sorry.", Final: true, Words: words("Hey,", 4.6, 4.8, "Whisper.", 5.1, 5.35, "Sorry.", 5.4, 5.6)},
-			{From: 6.0, To: 6.6, Text: "Wispr, status?", Final: true, Words: words("Wispr,", 6.0, 6.2, "status?", 6.2, 6.6)},
-		}, calls: []expectedCall{{From: 4.6, To: 5.6}, {From: 6.0, To: 6.6}}},
-	} {
-		across := append(slices.Clone(tc.dropped), tc.again...)
-		nodrop, calls := tc.nodrop, tc.calls
-		if nodrop == nil {
-			nodrop = tc.dropped
+	heard := heardResults(results, []float64{4.45})
+	same := func(a, b timedText) bool { return a.Text == b.Text && a.Segment == b.Segment && a.From == b.From }
+	if want := []timedText{results[0], results[4]}; !slices.EqualFunc(heard, want, same) {
+		t.Fatalf("counted results %+v, want the dropped connection's \"Okay.\" and the new one's \"Hey, Whisper. Sorry.\"", heard)
+	}
+	for _, position := range []bool{true, false} {
+		if score := scoreTranscriptWake(heard, nil, position); score.FalseWakes != 1 {
+			t.Errorf("position %t: false wakes=%d, want 1, the new connection's", position, score.FalseWakes)
 		}
-		if calls == nil {
-			calls = []expectedCall{{From: tc.dropped[0].From, To: tc.dropped[0].To}}
-		}
-		for _, position := range []bool{true, false} {
-			want := scoreTranscriptWake(nodrop, nil, nil, position).FalseWakes
-			if got := scoreTranscriptWake(across, []float64{5.0}, nil, position).FalseWakes; got != want {
-				t.Errorf("%s, position %t: false wakes=%d across the cut, want %d as with no drop", tc.name, position, got, want)
-			}
-			want = scoreTranscriptWake(nodrop, nil, calls, position).MissedCalls
-			if got := scoreTranscriptWake(across, []float64{5.0}, calls, position).MissedCalls; got != want {
-				t.Errorf("%s, position %t, calls there: missed=%d across the cut, want %d as with no drop", tc.name, position, got, want)
-			}
-		}
+	}
+	if all := heardResults(results, nil); len(all) != len(results) {
+		t.Fatalf("with no reconnect, %d of %d results count, want all", len(all), len(results))
 	}
 }
 
@@ -688,57 +708,93 @@ func TestMeasureTranscriptReadsTheStatusBeforeAFinalDrop(t *testing.T) {
 
 // TestMeasureTranscriptEndsUnknownWhenDeepgramClosesWithoutFinalizing fails if a stream that
 // Deepgram closed normally with no reply to Finalize counts as complete or reconnects (Sol's
-// reviews of #253 at ab1dacb1 and 910fdfb7): no connection failed, and main rejects such a stream,
-// so it ends UNKNOWN with main's message, with no final_drop and no reconnect. Deepgram closes after
-// CloseStream, or right after the last audio, before Finalize; each with and without a final
-// reaching the corpus's end.
+// reviews of #253 at ab1dacb1, 910fdfb7 and f27e1da6): no connection failed, and main rejects such
+// a stream, so it ends UNKNOWN with main's message, with no final_drop and no reconnect. Deepgram
+// closes after CloseStream; or right after the last audio, before Finalize; or so, and the socket
+// answers the close, Finalize then fails on the answered socket ("websocket: close sent"), which
+// aborts it, and only then does the reader return the close (closeHold). Each with and without a
+// final reaching the corpus's end.
 func TestMeasureTranscriptEndsUnknownWhenDeepgramClosesWithoutFinalizing(t *testing.T) {
-	for _, early := range []bool{false, true} {
+	for _, order := range []string{"after CloseStream", "before Finalize", "answered before Finalize, read after it"} {
 		for _, atEnd := range []bool{true, false} {
+			early := order != "after CloseStream"
 			fake, host := startResettingDeepgram(t, nil)
 			fake.mu.Lock()
 			fake.noFinalizeReply, fake.closeAfterAudio, fake.finalAtEnd = !early, early, atEnd
 			fake.mu.Unlock()
 			streamer := reconnectStreamer(host)
-			if early { // Deepgram's close reaches the socket before its Finalize goes out
+			mains := []string{"\nUNKNOWN: deepgram stream ended before final completion\n"}
+			var held *closeHold
+			switch order {
+			case "before Finalize": // Deepgram's close reaches the socket before its Finalize goes out
 				wrapFirstOnSocket(streamer, func(s *deepgramSocket) measurementSocket { return finalizeLate{s} })
+				// main's message for a socket already closed at Finalize, or, closed after it, the same
+				mains = append(mains, "\nUNKNOWN: finalize Deepgram stream: deepgram socket closed\n")
+			case "answered before Finalize, read after it":
+				held = holdCloseAnswer(t)
+				wrapFirstOnSocket(streamer, func(s *deepgramSocket) measurementSocket { return finalizeAfterAnswer{s, held} })
+				mains = []string{"\nUNKNOWN: finalize Deepgram stream: deepgram write: "} // main's, for the failed write
 			}
 			audio, calls := reconnectInputs(t)
 			var buf bytes.Buffer
 			code := runMeasureTranscriptFor([]string{"-status-url", safeMeasureStatus(t), "-audio", audio, "-calls", calls}, &buf, &buf, streamer)
 			out := buf.String()
-			mains := []string{"\nUNKNOWN: deepgram stream ended before final completion\n"}
-			if early { // main's message for a socket already closed at Finalize, or, closed after it, the same
-				mains = append(mains, "\nUNKNOWN: finalize Deepgram stream: deepgram socket closed\n")
+			if held != nil && (!held.ordered || held.err == nil) {
+				t.Fatalf("%s, last final at the end %t: Finalize ran after the answer %t, and failed with %v; want it after the answer and failed:\n%s",
+					order, atEnd, held.ordered, held.err, out)
 			}
 			asMain := slices.ContainsFunc(mains, func(m string) bool { return strings.Contains(out, m) })
 			if n, _ := fake.connections("on"); code != 1 || n != 1 || !asMain || strings.Contains(out, "final_drop ") || len(reconnectLines(out)) != 0 {
-				t.Fatalf("close before Finalize %t, last final at the end %t: exit %d, %d connections:\n%s\nwant exit 1, one connection, main's UNKNOWN, no final_drop and no reconnect",
-					early, atEnd, code, n, out)
+				t.Fatalf("close %s, last final at the end %t: exit %d, %d connections:\n%s\nwant exit 1, one connection, main's UNKNOWN, no final_drop and no reconnect",
+					order, atEnd, code, n, out)
 			}
 		}
 	}
 }
 
-// TestAWakeAcrossTheCutCountsOnce fails if "Ghost Wispr" said across the cut, "Ghost" in the
-// dropped connection's last final and "Wispr" at the new connection's start, counts other than
-// once: as the call it is, or, with no call there, as one false wake.
-func TestAWakeAcrossTheCutCountsOnce(t *testing.T) {
-	results := []timedText{
-		{From: 4.6, To: 5.0, Text: "Let me ask. Ghost", Final: true, Words: []timedWord{
-			{From: 4.6, To: 4.7, Text: "Let"}, {From: 4.7, To: 4.8, Text: "me"}, {From: 4.8, To: 4.9, Text: "ask."}, {From: 4.9, To: 5.0, Text: "Ghost"}}},
-		{From: 5.0, To: 5.4, Text: "Wispr, status?", Final: true, Segment: 1, Words: []timedWord{
-			{From: 5.0, To: 5.2, Text: "Wispr,"}, {From: 5.2, To: 5.4, Text: "status?"}}},
-	}
-	cuts := []float64{5.0}
-	for _, position := range []bool{true, false} {
-		if score := scoreTranscriptWake(results, cuts, []expectedCall{{From: 4.9, To: 5.4}}, position); score.MissedCalls != 0 || score.FalseWakes != 0 {
-			t.Errorf("position %t, a call across the cut: missed=%d false wakes=%d, want it heard once", position, score.MissedCalls, score.FalseWakes)
+// closeHold holds a socket's reader once it has answered Deepgram's close, until Finalize has run
+// (Sol's review of #253 at f27e1da6): answered closes once the answer went out, and release once
+// Finalize returned; ordered says Finalize went out after the answer, and err is what it returned.
+type closeHold struct {
+	answered, release chan struct{}
+	ordered           bool
+	err               error
+}
+
+// holdCloseAnswer makes every socket's answer to Deepgram's close wait, after it went out, for the
+// hold's release, for this test.
+func holdCloseAnswer(t *testing.T) *closeHold {
+	held := &closeHold{answered: make(chan struct{}), release: make(chan struct{})}
+	answer := answerDeepgramClose
+	var once sync.Once
+	answerDeepgramClose = func(conn *websocket.Conn, code int) {
+		answer(conn, code)
+		once.Do(func() { close(held.answered) })
+		select {
+		case <-held.release:
+		case <-time.After(5 * time.Second):
 		}
-		if score := scoreTranscriptWake(results, cuts, nil, position); score.FalseWakes != 1 {
-			t.Errorf("position %t, no call: false wakes=%d, want 1", position, score.FalseWakes)
-		}
 	}
+	t.Cleanup(func() { answerDeepgramClose = answer })
+	return held
+}
+
+// finalizeAfterAnswer is a real Deepgram socket whose Finalize waits for the socket to answer
+// Deepgram's close, goes out while the reader is held, and then lets the reader go on.
+type finalizeAfterAnswer struct {
+	*deepgramSocket
+	held *closeHold
+}
+
+func (s finalizeAfterAnswer) Finalize() error {
+	select {
+	case <-s.held.answered:
+		s.held.ordered = true
+	case <-time.After(5 * time.Second):
+	}
+	s.held.err = s.deepgramSocket.Finalize()
+	close(s.held.release)
+	return s.held.err
 }
 
 // finalizeFails is a real Deepgram socket whose Finalize fails as a failed write does: the socket

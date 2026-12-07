@@ -2385,30 +2385,31 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 
     When Deepgram drops a stream's connection, as it reset one 5.6 h into a run on 2026-12-07, the
     measurement keeps the results the connection returned and, 5 s later and with a status read
-    that shows the recorder still safe, opens a new one. That connection starts at the cut, the
-    corpus sample nearest the end of the last final result the dropped one returned, inside its
-    file, and sends the audio from there again: a call the dropped connection had heard only in an
-    interim result is heard again, and nothing is heard twice. Each wake is found in its result's
-    whole text. The dropped connection's count when they start before the cut, and the new
-    connection's from the cut on; a wake in an interim result of the dropped connection that runs
-    past the cut counts too, unless the new connection heard a wake within that result's span, as
-    the new connection may lack the words before the cut it needs ("Hey," in "Hey, Whisper.
-    Sorry."). So a call or a false wake counts once. Deepgram's new connection starts with no
-    context at the cut, as its next result would have started there had nothing dropped. Each
-    reconnect prints a `reconnect` line before that stream's count lines: the corpus second the
-    dropped connection had sent to, the cut in seconds and as a corpus sample (`cut_sample`), the
-    file it is in, the audio the new connection is to send again (`resend_seconds`), and the
-    error. The audio hours stay the corpus's. What a reconnect cannot recover is a result the
-    dropped connection never delivered whose wake starts before the cut: the connection that heard
-    it is gone. A connection that fails (a reset, a failed write, or a close that Deepgram does not
-    answer in 10 s) after it had sent all the corpus, once Deepgram had replied to its Finalize or
-    its last final reached the corpus's end, leaves no audio without a final result: no connection
-    replaces it, the stream counts as complete, and a `final_drop` line records it (the corpus
-    second sent to, the cut, `cut_sample`, the error). A stream Deepgram closes normally without
-    replying to Finalize, at any point, did not fail, and ends the run `UNKNOWN` with no reconnect.
-    A fourth drop of one stream that needs a reconnect, a second drop in a row whose cut is in the
-    same file, a failed status read, which never reconnects, or a failed dial ends the run
-    `UNKNOWN` with its error.
+    that shows the recorder still safe, opens a new one. That connection starts at the cut, a seam
+    at or before the end of the last final result the dropped one returned that no result of it
+    splits: the middle of the latest pause of at least 0.5 s between its words where no result has
+    words on both sides; with none in that file, the file's start; and with a word across that too,
+    the dropped connection's own start. It sends the audio from the seam again, with no context, as
+    Deepgram never changes audio it has finalized, so a connection that never dropped splits no
+    result there either. The score then counts each result wholly or not at all: the dropped
+    connection's before the seam, the new one's from it on, so nothing is heard twice or matched
+    across connections. A call the dropped connection had heard only in an interim result is heard
+    again, and a detection that only a dropped interim after the seam made does not count: the new
+    connection's hearing of that audio takes its place. Each reconnect prints a `reconnect` line
+    before that stream's count lines: the corpus second the dropped connection had sent to, the cut
+    in seconds and as a corpus sample (`cut_sample`), the file it is in, the audio the new
+    connection is to send again (`resend_seconds`), and the error. The audio hours stay the
+    corpus's. What a reconnect cannot recover is a result the dropped connection never delivered
+    whose wake starts before the seam: the connection that heard it is gone. A connection that
+    fails (a reset, a failed write, or a close that Deepgram does not answer in 10 s) after it had
+    sent all the corpus, once Deepgram had replied to its Finalize or its last final reached the
+    corpus's end, leaves no audio without a final result: no connection replaces it, and if a
+    fresh status read still shows the recorder safe, the stream counts as complete and a
+    `final_drop` line records it (the corpus second sent to, the end of the last final as `cut`
+    and `cut_sample`, the error). A stream Deepgram closes normally without replying to Finalize,
+    at any point, did not fail, and ends the run `UNKNOWN` with no reconnect. A fourth drop of one
+    stream that needs a reconnect, a second drop in a row whose cut is in the same file, a failed
+    status read, which never reconnects, or a failed dial ends the run `UNKNOWN` with its error.
 
 ## Accept slice 1
 

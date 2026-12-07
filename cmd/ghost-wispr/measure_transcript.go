@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -38,7 +39,7 @@ const measurementFrameSamples = local.SampleRate / 10
 // transcriptRun is one completed or interrupted Deepgram run. files and
 // samples count the corpus's files and audio the run reached, each once,
 // whatever a reconnect sent again; reconnects are its connections' drops, each
-// with the cut that splits what the connections before and after it own; and
+// with the cut where the next connection started (heardResults); and
 // finalDrop is a drop after Deepgram had finalized all the corpus, which
 // needed no new connection (Stream).
 type transcriptRun struct {
@@ -55,11 +56,12 @@ const transcriptMaxReconnects = 3
 
 // transcriptReconnect is one drop of a stream's connection and the connection
 // that replaced it. SentTo is how far into the corpus the dropped connection
-// had sent audio, and CutSample the corpus sample nearest the end of the last
-// final result it returned (Cut, in seconds), inside ResumeFile: the new
-// connection starts there and sends the audio from Cut to SentTo again. The
-// dropped connection owns every wake that starts before Cut, and the new one
-// every wake from Cut on (scoreTranscriptWake), so each is counted once.
+// had sent audio, and CutSample the corpus sample the new connection starts at
+// (Cut, in seconds), inside ResumeFile: a seam no result of the dropped
+// connection splits (transcriptSeam). The new connection sends the audio from
+// Cut to SentTo again, and the score counts the dropped connection's results
+// before Cut and the new one's from it (heardResults). For a final drop, Cut is
+// where the last final result ends.
 type transcriptReconnect struct {
 	SentTo     float64 `json:"sent_to"`
 	Cut        float64 `json:"cut"`
@@ -236,9 +238,9 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		}
 
 		hours := float64(run.samples) / local.SampleRate / 3600
-		cuts := run.cuts()
+		heard := heardResults(run.text, run.seams())
 		for _, positionOn := range positions {
-			score := scoreTranscriptWake(run.text, cuts, calls, positionOn)
+			score := scoreTranscriptWake(heard, calls, positionOn)
 			missedRate := float64(score.MissedCalls) / float64(len(calls))
 			scored = append(scored, scoredRun{
 				keyterms:   keytermsOn,
@@ -250,7 +252,7 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 			})
 			_, _ = fmt.Fprintf(stdout, "keyterms=%s position=%s audio_files=%d audio_hours=%.3f calls=%d false_wakes=%d false_wakes_per_hour=%.3f missed_calls=%d missed_rate=%.3f\n",
 				onOff(keytermsOn), onOff(positionOn), run.files, hours, len(calls), score.FalseWakes, falseWakeRate(score, hours), score.MissedCalls, missedRate)
-			printTranscriptEvents(stdout, keytermsOn, positionOn, run.text, cuts, calls, score)
+			printTranscriptEvents(stdout, keytermsOn, positionOn, heard, calls, score)
 		}
 	}
 	statusErr := stop()
@@ -403,9 +405,9 @@ func printTranscriptPartial(out io.Writer, keyterms, position bool, run *transcr
 }
 
 // printTranscriptReconnects prints each reconnect of a stream: how far the dropped connection had
-// sent, its cut in seconds and as the corpus sample the new connection starts at, the file that
-// sample is in, the audio the new connection is to send again, and the error the old connection
-// ended on.
+// sent, its cut, the seam the new connection starts at, in seconds and as a corpus sample, the file
+// that sample is in, the audio the new connection is to send again, and the error the old
+// connection ended on.
 func printTranscriptReconnects(out io.Writer, keyterms bool, reconnects []transcriptReconnect) {
 	for i, r := range reconnects {
 		_, _ = fmt.Fprintf(out, "reconnect keyterms=%s n=%d sent_to=%.3f cut=%.3f cut_sample=%d resume_file=%s resend_seconds=%.3f error=%q\n",
@@ -423,26 +425,26 @@ func printTranscriptFinalDrop(out io.Writer, keyterms bool, drop *transcriptReco
 	}
 }
 
-// cuts are the cuts of run's reconnects, in order (scoreTranscriptWake).
-func (run *transcriptRun) cuts() []float64 {
-	cuts := make([]float64, len(run.reconnects))
+// seams are the cuts of run's reconnects, in order (heardResults).
+func (run *transcriptRun) seams() []float64 {
+	seams := make([]float64, len(run.reconnects))
 	for i, r := range run.reconnects {
-		cuts[i] = r.Cut
+		seams[i] = r.Cut
 	}
-	return cuts
+	return seams
 }
 
 // printTranscriptEvents prints each false wake of a score, with its wake phrase's span, whether
 // Deepgram's result was final, and its text, and each missed call, with its span and what Deepgram
 // wrote over it in its final results (heardOver).
-func printTranscriptEvents(out io.Writer, keyterms, position bool, results []timedText, cuts []float64, calls []expectedCall, score wakeScore) {
+func printTranscriptEvents(out io.Writer, keyterms, position bool, results []timedText, calls []expectedCall, score wakeScore) {
 	for _, wake := range score.FalseWake {
 		_, _ = fmt.Fprintf(out, "false_wake keyterms=%s position=%s at=%.3f to=%.3f final=%t text=%q\n",
 			onOff(keyterms), onOff(position), wake.From, wake.To, wake.Result.Final, wake.Result.Text)
 	}
 	for _, i := range score.Missed {
 		_, _ = fmt.Fprintf(out, "missed_call keyterms=%s position=%s call=%d from=%.3f to=%.3f heard=%q\n",
-			onOff(keyterms), onOff(position), i, calls[i].From, calls[i].To, heardOver(results, cuts, calls[i]))
+			onOff(keyterms), onOff(position), i, calls[i].From, calls[i].To, heardOver(results, calls[i]))
 	}
 }
 
@@ -564,18 +566,26 @@ func savedTranscriptStreamer(dir string) (transcriptStreamer, func() error, erro
 // time and reuses one frame buffer, so a corpus never needs a second, combined
 // audio allocation merely to replay it in real time. open gives the opener of
 // a keyterms setting's connections, paceFrom the time its audio is paced from
-// (a time long past sends it at once), and redial the wait before a new
-// connection after a drop.
+// (a time long past sends it at once), redial the wait before a new
+// connection after a drop, and seamGap the shortest gap between words that a
+// new connection may start in (transcriptSeam).
 type liveTranscriptStreamer struct {
 	open     func(ctx context.Context, keyterms []string) (measurementSocketOpener, error)
 	paceFrom func() time.Time
 	redial   time.Duration
+	seamGap  float64
 }
 
+// transcriptSeamGap is the shortest gap between a dropped connection's words, in seconds, that its
+// replacement starts in: the replacement's first sample lies half of it or more from either word,
+// so it starts in the pause and no word of the audio it hears again is cut.
+const transcriptSeamGap = 0.5
+
 // newLiveTranscriptStreamer streams to the recorder's Deepgram, with its config's host and
-// credential, in real time, and waits 5 s before a new connection.
+// credential, in real time, waits 5 s before a new connection, and starts one in a pause of at
+// least transcriptSeamGap.
 func newLiveTranscriptStreamer() *liveTranscriptStreamer {
-	return &liveTranscriptStreamer{open: openTranscriptDeepgram, paceFrom: time.Now, redial: 5 * time.Second}
+	return &liveTranscriptStreamer{open: openTranscriptDeepgram, paceFrom: time.Now, redial: 5 * time.Second, seamGap: transcriptSeamGap}
 }
 
 // openTranscriptDeepgram reads the recorder's Deepgram host and credential once and returns the
@@ -607,18 +617,20 @@ func openTranscriptDeepgram(ctx context.Context, keyterms []string) (measurement
 
 // Stream sends files to Deepgram as one timeline, a connection at a time. When Deepgram drops a
 // connection, its results are kept, and, after redial, a new connection starts at the dropped
-// connection's cut, the corpus sample nearest the end of the last final result it returned
-// (transcriptReconnect), inside its file: it hears nothing its predecessor heard, its results are
-// timed from the cut, and it owns the corpus from the cut on. A connection that failed after it had
-// sent all the corpus, when Deepgram had replied to its Finalize or its last final ends at the
-// corpus's end, leaves no audio without a final result: no connection replaces it, and, if a fresh
-// status read still finds the recorder safe to measure on, the stream is complete, with the drop
-// kept as its finalDrop. A replacement would send no audio, and Deepgram need not reply to Finalize
-// then. A stream Deepgram closed with a normal close and no reply to Finalize, at any point, did
-// not fail: it ends the run, as on main, and is neither completed nor reconnected; the socket says
-// so (ClosedNormally), as its own aborts leave the stream's state the same. A status failure, a
-// cancelled run or a file that cannot be read ends the run at once, as do a drop after
-// transcriptMaxReconnects reconnects and a second drop in a row whose cut is in the same file.
+// connection's cut (transcriptReconnect): a seam at or before the end of the last final result it
+// returned, which no result it returned splits (transcriptSeam). The new connection hears the audio
+// from the seam again, with no context, its results are timed from the seam, and the score counts
+// each result wholly or not at all (heardResults): the dropped connection's before the seam, the
+// new one's from it on. A connection that failed after it had sent all the corpus, when Deepgram
+// had replied to its Finalize or its last final ends at the corpus's end, leaves no audio without
+// a final result: no connection replaces it, and, if a fresh status read still finds the recorder
+// safe to measure on, the stream is complete, with the drop kept as its finalDrop. A replacement
+// would send no audio, and Deepgram need not reply to Finalize then. A stream Deepgram closed with a
+// normal close and no reply to Finalize, at any point, did not fail: it ends the run, as on main,
+// and is neither completed nor reconnected; the socket says so (ClosedNormally), as its own aborts
+// leave the stream's state the same. A status failure, a cancelled run or a file that cannot be
+// read ends the run at once, as do a drop after transcriptMaxReconnects reconnects and a second
+// drop in a row whose cut is in the same file.
 func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []string, status *measurementStatus) (transcriptRun, error) {
 	if err := status.Check(true); err != nil {
 		return transcriptRun{}, err
@@ -667,16 +679,17 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 		if socket.ClosedNormally() && !finalized { // Deepgram ended the stream itself, unfinalized
 			return run, err
 		}
-		cut := min(max(from, int(math.Round(results.finalTo()*local.SampleRate))), sentTo)
+		// The corpus sample where the last final result the connection returned ends.
+		finalEnd := min(max(from, int(math.Round(results.finalTo()*local.SampleRate))), sentTo)
 		if end, known := corpus.end(); known && sentTo == end {
-			if finalized || cut == end {
+			if finalized || finalEnd == end {
 				// A failed stream did not reach completeMeasurementStream's status read after the
 				// close: read it now, as for a stream that closed cleanly; a failure ends the run.
 				if err := status.Check(true); err != nil {
 					return run, err
 				}
 				run.finalDrop = &transcriptReconnect{
-					SentTo: float64(sentTo) / local.SampleRate, Cut: float64(cut) / local.SampleRate, CutSample: cut, Error: err.Error(),
+					SentTo: float64(sentTo) / local.SampleRate, Cut: float64(finalEnd) / local.SampleRate, CutSample: finalEnd, Error: err.Error(),
 				}
 				run.final = true
 				return run, nil
@@ -685,6 +698,9 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 		if len(run.reconnects) == transcriptMaxReconnects {
 			return run, fmt.Errorf("deepgram dropped the stream a %dth time, after %d reconnects: %w", transcriptMaxReconnects+1, transcriptMaxReconnects, err)
 		}
+		seam := transcriptSeam(results.texts(), float64(from)/local.SampleRate, float64(finalEnd)/local.SampleRate,
+			float64(corpus.starts[corpus.fileOf(finalEnd)])/local.SampleRate, s.seamGap)
+		cut := min(max(from, int(math.Round(seam*local.SampleRate))), finalEnd)
 		file := corpus.fileOf(cut)
 		if file == resumed {
 			return run, fmt.Errorf("deepgram dropped the stream twice in %s: %w", filepath.Base(files[file]), err)
@@ -706,6 +722,49 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 			return run, err
 		}
 	}
+}
+
+// transcriptSeam is where a dropped connection's replacement starts, in corpus seconds: the latest
+// point at or before end, the end of the last final result the connection returned, that lies in a
+// gap of at least gap seconds between the words of results, its results, in the gap's middle, and
+// that no result has words on both sides of; with none from fileStart, the start of the file end
+// lies in, on, that file's start, unless a result's words lie on both sides of it; else from, the
+// connection's own start, before all its words. Deepgram does not change audio it has finalized, so
+// a connection that never dropped splits no result at the seam either. Audio after end may hold
+// speech no result shows yet, so a gap that reaches end counts only to end.
+func transcriptSeam(results []timedText, from, end, fileStart, gap float64) float64 {
+	splits := func(at float64) bool {
+		for _, result := range results {
+			before, after := false, false
+			for _, word := range result.Words {
+				before, after = before || word.From < at, after || word.To > at
+			}
+			if before && after {
+				return true
+			}
+		}
+		return false
+	}
+	words := []timedWord{{From: end, To: end}} // speech may follow the last final result at once
+	for _, result := range results {
+		words = append(words, result.Words...)
+	}
+	slices.SortFunc(words, func(a, b timedWord) int { return cmp.Compare(a.From, b.From) })
+	lowest := max(from, fileStart)
+	seam, spoken := -1.0, from // spoken: where the words so far end
+	for _, word := range words {
+		if at := (spoken + word.From) / 2; word.From-spoken >= gap && at >= lowest && at <= end && !splits(at) {
+			seam = at
+		}
+		spoken = max(spoken, word.To)
+	}
+	switch {
+	case seam >= 0:
+		return seam
+	case fileStart >= from && fileStart <= end && !splits(fileStart):
+		return fileStart
+	}
+	return from
 }
 
 // audioReadError is a corpus file the stream could not read: no reconnect sends it.
@@ -937,7 +996,8 @@ type measurementStream struct {
 // offset is the corpus second where the connection's audio starts, which
 // times its results from the corpus's start, and segment the connection's
 // place in its stream (timedText.Segment); finalEnd is the corpus second where
-// the last final result it returned ends, the cut if it drops.
+// the last final result it returned ends, which its replacement starts at or
+// before if it drops (transcriptSeam).
 type measurementResults struct {
 	measurementStream
 	offset   float64

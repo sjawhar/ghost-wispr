@@ -1,7 +1,6 @@
 package main
 
 import (
-	"math"
 	"strings"
 
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
@@ -17,6 +16,34 @@ type timedText struct {
 	Final   bool        `json:"final"`
 	Segment int         `json:"segment,omitempty"`
 	Words   []timedWord `json:"words"`
+}
+
+// heardResults are the results a run's score counts: each connection's that lie in its span,
+// from the seam its own connection started at (seams[s-1], the first connection from the corpus's
+// start) to the seam its replacement started at (seams[s], the last connection to the corpus's
+// end), where a result's place is that of its words, or its start without words. A replacement
+// hears the audio from its seam again, and no result splits at a seam (transcriptSeam), so every
+// result counts wholly or not at all: the dropped connection's from the seam on count only as the
+// replacement heard them. With no reconnect, seams is empty and every result counts.
+func heardResults(results []timedText, seams []float64) []timedText {
+	if len(seams) == 0 {
+		return results
+	}
+	heard := make([]timedText, 0, len(results))
+	for _, result := range results {
+		first, last := result.From, result.From
+		if len(result.Words) > 0 {
+			first, last = result.Words[0].From, result.Words[0].From
+			for _, word := range result.Words {
+				first, last = min(first, word.From), max(last, word.From)
+			}
+		}
+		s := result.Segment
+		if (s == 0 || s-1 < len(seams) && first >= seams[s-1]) && (s >= len(seams) || last < seams[s]) {
+			heard = append(heard, result)
+		}
+	}
+	return heard
 }
 
 type timedWord struct {
@@ -46,55 +73,17 @@ type falseWake struct {
 	Result   timedText
 }
 
-// scoreTranscriptWake scores results against calls. cuts are the run's reconnects' cuts
-// (transcriptReconnect.Cut), in order: each result's wake is found in its whole text, and counts
-// when its connection owns where the wake starts (owns). A new connection starts at the cut, so it
-// hears nothing its predecessor heard. Deepgram's interim results can run past the final that
-// follows them, so the dropped connection's can cross the cut, and their wakes are found in context
-// too ("LINUX, Whisper. Go ahead." as a wake at "Whisper", "Whisper isn't" as none). A wake in one
-// that starts past the cut counts unless a later connection heard the same wake again: a wake
-// within that result's span whose nearest wake name in the result is the wake's own (sameWake), as
-// Deepgram revises words' times between connections. Without its context before the cut ("Hey," in
-// "Hey, Whisper. Sorry."), the new connection may not hear it as a wake at all, and a wake it hears
-// at another wake name of the result ("Wispr," in "Hey, Whisper. Sorry. Wispr, status?") is another
-// address. So a call or a false wake is counted once whichever connection heard it. With no
-// reconnect, cuts is empty and every wake counts.
-func scoreTranscriptWake(results []timedText, cuts []float64, calls []expectedCall, position bool) wakeScore {
+func scoreTranscriptWake(results []timedText, calls []expectedCall, position bool) wakeScore {
 	detector := transcript.New([]string{"Wispr", "Ghost Wispr"})
 	heard := make([]bool, len(calls))
 	falseWakeUntil := -1.0
 	var score wakeScore
 
-	type wake struct {
-		from, to float64
-		found    bool
-	}
-	wakes := make([]wake, len(results))
-	for i, result := range results {
-		wakes[i].from, wakes[i].to, wakes[i].found = wakeInterval(detector, result, position)
-	}
-	counts := func(i int) bool {
-		w, result := wakes[i], results[i]
-		if !w.found || owns(cuts, result.Segment, w.from) {
-			return w.found
-		}
-		if result.Segment >= len(cuts) || w.from < cuts[result.Segment] {
-			return false // before its connection's span: audio heard again, which a connection at the cut never hears
-		}
-		for j, later := range results { // past its connection's cut: counted unless a later connection heard it again
-			if later.Segment > result.Segment && wakes[j].found && owns(cuts, later.Segment, wakes[j].from) &&
-				wakes[j].from < result.To && result.From < wakes[j].to && sameWake(result, w.from, wakes[j].from) {
-				return false
-			}
-		}
-		return true
-	}
-
-	for r, result := range results {
-		if !counts(r) {
+	for _, result := range results {
+		wakeFrom, wakeTo, found := wakeInterval(detector, result, position)
+		if !found {
 			continue
 		}
-		wakeFrom, wakeTo := wakes[r].from, wakes[r].to
 		matched := -1
 		for i, call := range calls {
 			if wakeFrom < call.To && call.From < wakeTo {
@@ -122,42 +111,12 @@ func scoreTranscriptWake(results []timedText, cuts []float64, calls []expectedCa
 	return score
 }
 
-// owns reports whether the connection that heard a result of segment owns the corpus second at:
-// segment s owns from the cut of the reconnect that opened it (cuts[s-1]) to the cut of the one
-// that closed it (cuts[s]), the first segment from the corpus's start and the last to its end.
-func owns(cuts []float64, segment int, at float64) bool {
-	return (segment == 0 || segment-1 < len(cuts) && at >= cuts[segment-1]) && (segment >= len(cuts) || at < cuts[segment])
-}
-
-// sameWake reports whether wakes starting at a and b are one wake of result: the wake name in
-// result's words nearest each is the same one. A wake name's start is its own, or that of "Ghost"
-// before it. With no wake name in result's words, each is the same.
-func sameWake(result timedText, a, b float64) bool {
-	nearest := func(at float64) int {
-		best, bestDistance := -1, math.Inf(1)
-		for i, word := range result.Words {
-			if !isWakeName(word.Text) {
-				continue
-			}
-			start := word.From
-			if i > 0 && normaliseWakeWord(result.Words[i-1].Text) == "ghost" {
-				start = result.Words[i-1].From
-			}
-			if distance := math.Abs(start - at); distance < bestDistance {
-				best, bestDistance = i, distance
-			}
-		}
-		return best
-	}
-	return nearest(a) == nearest(b)
-}
-
 // heardOver is the text of Deepgram's final results over a call's span, joined by " | ": what it
-// wrote where the call was, of the connection that owns where each result starts (owns).
-func heardOver(results []timedText, cuts []float64, call expectedCall) string {
+// wrote where the call was.
+func heardOver(results []timedText, call expectedCall) string {
 	var texts []string
 	for _, result := range results {
-		if owns(cuts, result.Segment, result.From) && result.Final && result.From < call.To && call.From < result.To {
+		if result.Final && result.From < call.To && call.From < result.To {
 			texts = append(texts, result.Text)
 		}
 	}
