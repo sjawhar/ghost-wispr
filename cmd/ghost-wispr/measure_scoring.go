@@ -6,17 +6,20 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
+// timedText is one of Deepgram's results: its span, text and words, and whether it was a final
+// hypothesis or an interim one. -save writes it as JSON.
 type timedText struct {
-	From  float64
-	To    float64
-	Text  string
-	Words []timedWord
+	From  float64     `json:"from"`
+	To    float64     `json:"to"`
+	Text  string      `json:"text"`
+	Final bool        `json:"final"`
+	Words []timedWord `json:"words"`
 }
 
 type timedWord struct {
-	From float64
-	To   float64
-	Text string
+	From float64 `json:"from"`
+	To   float64 `json:"to"`
+	Text string  `json:"text"`
 }
 
 type expectedCall struct {
@@ -24,9 +27,20 @@ type expectedCall struct {
 	To   float64 `json:"to"`
 }
 
+// wakeScore counts a run's false wakes and missed calls, and keeps each: the false wakes in the
+// order Deepgram sent them, each with its wake phrase's span and the result that held it, and the
+// missed calls by their index in the calls.
 type wakeScore struct {
 	FalseWakes  int
 	MissedCalls int
+	FalseWake   []falseWake
+	Missed      []int
+}
+
+// falseWake is a wake outside every call: the wake phrase's span and the result it was heard in.
+type falseWake struct {
+	From, To float64
+	Result   timedText
 }
 
 func scoreTranscriptWake(results []timedText, calls []expectedCall, position bool) wakeScore {
@@ -55,14 +69,28 @@ func scoreTranscriptWake(results []timedText, calls []expectedCall, position boo
 			continue
 		}
 		score.FalseWakes++
+		score.FalseWake = append(score.FalseWake, falseWake{From: wakeFrom, To: wakeTo, Result: result})
 		falseWakeUntil = wakeTo
 	}
-	for _, wasHeard := range heard {
+	for i, wasHeard := range heard {
 		if !wasHeard {
 			score.MissedCalls++
+			score.Missed = append(score.Missed, i)
 		}
 	}
 	return score
+}
+
+// heardOver is the text of Deepgram's final results over a call's span, joined by " | ": what it
+// wrote where the call was.
+func heardOver(results []timedText, call expectedCall) string {
+	var texts []string
+	for _, result := range results {
+		if result.Final && result.From < call.To && call.From < result.To {
+			texts = append(texts, result.Text)
+		}
+	}
+	return strings.Join(texts, " | ")
 }
 
 func wakeInterval(detector *transcript.Detector, result timedText, position bool) (float64, float64, bool) {

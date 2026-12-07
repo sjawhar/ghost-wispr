@@ -2317,10 +2317,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 10. The two wake measurements, `ghost-wispr measure wake -mode listener` and `-mode transcript`,
     each read a corpus of at least 10 h of speech, which `ghost-wispr measure corpus` builds from
     recordings that a person supplies: it never chooses or synthesizes speech. The listener's
-    speech, the background speech and the call clips are all inputs, and each is a recording of
-    people, so everyone who speaks in it must consent to its use in the measurement. Settle whose
-    recordings may be used, and get that consent, before the build. Keep the inputs and the
-    corpora out of the repository. Every input is a 16 kHz mono 16-bit WAV: the builder refuses any
+    speech, the background speech and the call clips are all inputs, and any recording may be one,
+    the Pi's own recordings included: nobody has to consent to its use in the measurement (decided
+    2026-12-06). Keep the inputs and the corpora out of the repository. Every input is a 16 kHz
+    mono 16-bit WAV: the builder refuses any
     other file, names it and prints the command that converts it,
     `ffmpeg -i IN -ar 16000 -ac 1 -sample_fmt s16 OUT.wav`. Build on the device that holds the
     inputs, in a checkout set up as README's "Requirements" and "Setup" say (`make build` writes
@@ -2370,7 +2370,16 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     On the Pi, the listener corpus is `-audio "$HOME/listener-corpus"` of
     `ghost-wispr measure wake -mode listener`, and the transcript corpus is
     `-audio "$HOME/transcript-corpus" -calls "$HOME/transcript-corpus/calls.json"` of
-    `ghost-wispr measure wake -mode transcript`.
+    `ghost-wispr measure wake -mode transcript`. After each of its four count lines, the transcript
+    measurement prints a `false_wake` line for each false wake (the wake phrase's time, whether
+    Deepgram's result was final or interim, and its text) and a `missed_call` line for each missed
+    call (`call=N`, its index from 0 in the array of `calls.json`, its span, and the final text
+    Deepgram wrote over it). Give it `-save DIR`, a directory that does not exist, to keep each
+    stream's results, interim and final, and the error it ended on, as `DIR/keyterms-on.json` and
+    `DIR/keyterms-off.json`, and once both streams completed, the last status read's outcome as
+    `DIR/outcome.json`; `-saved DIR -calls calls.json`, in place of `-audio`, scores them again
+    with no stream and no status read, and ends as the run that saved them did, so a change to the
+    wake rule is scored on the same results in seconds, not in another 20 h of streaming.
 
 ## Accept slice 1
 
