@@ -34,12 +34,34 @@ const (
 // streams to Deepgram.
 const measurementFrameSamples = local.SampleRate / 10
 
-// transcriptRun is one completed or interrupted Deepgram run. samples counts
-// only audio accepted by Deepgram before the run stopped.
+// transcriptRun is one completed or interrupted Deepgram run. files and
+// samples count the corpus's files and audio the run reached, each once,
+// whatever a reconnect sent again; reconnects are its connections' drops, each
+// with the cut that splits what the connections before and after it own.
 type transcriptRun struct {
 	files, samples int
 	text           []timedText
 	final          bool
+	reconnects     []transcriptReconnect
+}
+
+// transcriptMaxReconnects is how often a stream may reconnect after Deepgram
+// dropped it: the next drop ends the run UNKNOWN.
+const transcriptMaxReconnects = 3
+
+// transcriptReconnect is one drop of a stream's connection and the connection
+// that replaced it. SentTo is how far into the corpus the dropped connection
+// had sent audio, Cut the end of the last final result it returned, and
+// ResumeAt the start of ResumeFile, the last file to start at or before Cut,
+// where the new connection started: it sent the audio from ResumeAt to SentTo
+// again. The dropped connection owns every wake that starts before Cut, and the
+// new one every wake from Cut on (scoreTranscriptWake), so each is counted once.
+type transcriptReconnect struct {
+	SentTo     float64 `json:"sent_to"`
+	Cut        float64 `json:"cut"`
+	ResumeFile string  `json:"resume_file"`
+	ResumeAt   float64 `json:"resume_at"`
+	Error      string  `json:"error"`
 }
 
 // transcriptStreamer sends a corpus to Deepgram. Its implementation keeps the
@@ -60,7 +82,7 @@ func (f transcriptStreamFunc) Stream(ctx context.Context, files, keyterms []stri
 // send it, scored with the position rule on and off, so interim and final
 // hypotheses both enter the score.
 func runMeasureTranscript(args []string, stdout, stderr io.Writer) int {
-	return runMeasureTranscriptFor(args, stdout, stderr, liveTranscriptStreamer{})
+	return runMeasureTranscriptFor(args, stdout, stderr, newLiveTranscriptStreamer())
 }
 
 // transcriptOptions are the transcript measurement's flags.
@@ -197,6 +219,7 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 				return 1
 			}
 		}
+		printTranscriptReconnects(stdout, keytermsOn, run.reconnects)
 		if streamErr == nil && !run.final {
 			streamErr = errors.New("deepgram stream ended before final completion")
 		}
@@ -208,8 +231,9 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		}
 
 		hours := float64(run.samples) / local.SampleRate / 3600
+		cuts := run.cuts()
 		for _, positionOn := range positions {
-			score := scoreTranscriptWake(run.text, calls, positionOn)
+			score := scoreTranscriptWake(run.text, cuts, calls, positionOn)
 			missedRate := float64(score.MissedCalls) / float64(len(calls))
 			scored = append(scored, scoredRun{
 				keyterms:   keytermsOn,
@@ -221,7 +245,7 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 			})
 			_, _ = fmt.Fprintf(stdout, "keyterms=%s position=%s audio_files=%d audio_hours=%.3f calls=%d false_wakes=%d false_wakes_per_hour=%.3f missed_calls=%d missed_rate=%.3f\n",
 				onOff(keytermsOn), onOff(positionOn), run.files, hours, len(calls), score.FalseWakes, falseWakeRate(score, hours), score.MissedCalls, missedRate)
-			printTranscriptEvents(stdout, keytermsOn, positionOn, run.text, calls, score)
+			printTranscriptEvents(stdout, keytermsOn, positionOn, run.text, cuts, calls, score)
 		}
 	}
 	statusErr := stop()
@@ -373,29 +397,50 @@ func printTranscriptPartial(out io.Writer, keyterms, position bool, run transcri
 		onOff(keyterms), onOff(position), run.files, run.samples, float64(run.samples)/local.SampleRate, len(run.text), run.final)
 }
 
+// printTranscriptReconnects prints each reconnect of a stream: how far the dropped connection had
+// sent, its cut, the file and second the new connection resumed at, the audio it sent again, and
+// the error the old connection ended on.
+func printTranscriptReconnects(out io.Writer, keyterms bool, reconnects []transcriptReconnect) {
+	for i, r := range reconnects {
+		_, _ = fmt.Fprintf(out, "reconnect keyterms=%s n=%d sent_to=%.3f cut=%.3f resume_file=%s resume_at=%.3f resent_seconds=%.3f error=%q\n",
+			onOff(keyterms), i+1, r.SentTo, r.Cut, r.ResumeFile, r.ResumeAt, max(0, r.SentTo-r.ResumeAt), r.Error)
+	}
+}
+
+// cuts are the cuts of run's reconnects, in order (scoreTranscriptWake).
+func (run transcriptRun) cuts() []float64 {
+	cuts := make([]float64, len(run.reconnects))
+	for i, r := range run.reconnects {
+		cuts[i] = r.Cut
+	}
+	return cuts
+}
+
 // printTranscriptEvents prints each false wake of a score, with its wake phrase's span, whether
 // Deepgram's result was final, and its text, and each missed call, with its span and what Deepgram
 // wrote over it in its final results (heardOver).
-func printTranscriptEvents(out io.Writer, keyterms, position bool, results []timedText, calls []expectedCall, score wakeScore) {
+func printTranscriptEvents(out io.Writer, keyterms, position bool, results []timedText, cuts []float64, calls []expectedCall, score wakeScore) {
 	for _, wake := range score.FalseWake {
 		_, _ = fmt.Fprintf(out, "false_wake keyterms=%s position=%s at=%.3f to=%.3f final=%t text=%q\n",
 			onOff(keyterms), onOff(position), wake.From, wake.To, wake.Result.Final, wake.Result.Text)
 	}
 	for _, i := range score.Missed {
 		_, _ = fmt.Fprintf(out, "missed_call keyterms=%s position=%s call=%d from=%.3f to=%.3f heard=%q\n",
-			onOff(keyterms), onOff(position), i, calls[i].From, calls[i].To, heardOver(results, calls[i]))
+			onOff(keyterms), onOff(position), i, calls[i].From, calls[i].To, heardOver(results, cuts, calls[i]))
 	}
 }
 
 // savedTranscriptRun is one stream's results as -save writes them: the files and samples it sent,
-// whether Deepgram completed it, the error it ended on, if any, and each result, interim and final.
+// whether Deepgram completed it, the error it ended on, if any, its reconnects, and each result,
+// interim and final, with the connection that heard it.
 type savedTranscriptRun struct {
-	Keyterms string      `json:"keyterms"`
-	Files    int         `json:"audio_files"`
-	Samples  int         `json:"audio_samples"`
-	Final    bool        `json:"final"`
-	Error    string      `json:"error,omitempty"`
-	Results  []timedText `json:"results"`
+	Keyterms   string                `json:"keyterms"`
+	Files      int                   `json:"audio_files"`
+	Samples    int                   `json:"audio_samples"`
+	Final      bool                  `json:"final"`
+	Error      string                `json:"error,omitempty"`
+	Reconnects []transcriptReconnect `json:"reconnects,omitempty"`
+	Results    []timedText           `json:"results"`
 }
 
 // savedOutcome is how a run that streamed both settings ended (outcome.json): the error of its last
@@ -423,7 +468,8 @@ func saveJSON(path string, value any) error {
 // saveTranscriptRun writes run, and the error its stream ended on, as DIR/keyterms-on.json or
 // keyterms-off.json.
 func saveTranscriptRun(dir string, keyterms bool, run transcriptRun, streamErr error) error {
-	saved := savedTranscriptRun{Keyterms: onOff(keyterms), Files: run.files, Samples: run.samples, Final: run.final, Results: run.text}
+	saved := savedTranscriptRun{Keyterms: onOff(keyterms), Files: run.files, Samples: run.samples, Final: run.final,
+		Reconnects: run.reconnects, Results: run.text}
 	if streamErr != nil {
 		saved.Error = streamErr.Error()
 	}
@@ -481,7 +527,7 @@ func savedTranscriptStreamer(dir string) (transcriptStreamer, func() error, erro
 	}
 	stream := transcriptStreamFunc(func(_ context.Context, _ []string, keyterms []string, _ *measurementStatus) (transcriptRun, error) {
 		saved := runs[len(keyterms) > 0]
-		run := transcriptRun{files: saved.Files, samples: saved.Samples, final: saved.Final, text: saved.Results}
+		run := transcriptRun{files: saved.Files, samples: saved.Samples, final: saved.Final, text: saved.Results, reconnects: saved.Reconnects}
 		if saved.Error != "" {
 			return run, errors.New(saved.Error)
 		}
@@ -498,18 +544,29 @@ func savedTranscriptStreamer(dir string) (transcriptStreamer, func() error, erro
 
 // liveTranscriptStreamer is the concrete Nova-3 stream. It reads one WAV at a
 // time and reuses one frame buffer, so a corpus never needs a second, combined
-// audio allocation merely to replay it in real time.
-type liveTranscriptStreamer struct{}
+// audio allocation merely to replay it in real time. open gives the opener of
+// a keyterms setting's connections, paceFrom the time its audio is paced from
+// (a time long past sends it at once), and redial the wait before a new
+// connection after a drop.
+type liveTranscriptStreamer struct {
+	open     func(ctx context.Context, keyterms []string) (measurementSocketOpener, error)
+	paceFrom func() time.Time
+	redial   time.Duration
+}
 
-func (liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []string, status *measurementStatus) (transcriptRun, error) {
-	if err := status.Check(true); err != nil {
-		return transcriptRun{}, err
-	}
+// newLiveTranscriptStreamer streams to the recorder's Deepgram, with its config's host and
+// credential, in real time, and waits 5 s before a new connection.
+func newLiveTranscriptStreamer() *liveTranscriptStreamer {
+	return &liveTranscriptStreamer{open: openTranscriptDeepgram, paceFrom: time.Now, redial: 5 * time.Second}
+}
+
+// openTranscriptDeepgram reads the recorder's Deepgram host and credential once and returns the
+// opener of keyterms' connections, with the recorder's live options.
+func openTranscriptDeepgram(ctx context.Context, keyterms []string) (measurementSocketOpener, error) {
 	deepgram, err := loadMeasurementDeepgram(ctx)
 	if err != nil {
-		return transcriptRun{}, err
+		return nil, err
 	}
-	results := &measurementResults{}
 	options := &interfaces.LiveTranscriptionOptions{
 		Model:          "nova-3",
 		Language:       "en-US",
@@ -521,41 +578,130 @@ func (liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []stri
 		InterimResults: true,
 		Keyterm:        keyterms,
 	}
-	socket, err := deepgram.dial(ctx, options, results)
+	return func(ctx context.Context, callback api.LiveMessageCallback) (measurementSocket, error) {
+		socket, err := deepgram.dial(ctx, options, callback)
+		if err != nil {
+			return nil, err
+		}
+		return socket, nil
+	}, nil
+}
+
+// Stream sends files to Deepgram as one timeline, a connection at a time. When Deepgram drops a
+// connection, its results are kept, and, after redial, a new connection resumes at the last file
+// that starts at or before the dropped connection's cut, the end of the last final result it
+// returned (transcriptReconnect): that connection's results are timed from where it resumed, and
+// own the corpus from the cut on. A status failure, a cancelled run or a file that cannot be read
+// ends the run at once, as do a drop after transcriptMaxReconnects reconnects and a second drop
+// that would resume at the same file.
+func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []string, status *measurementStatus) (transcriptRun, error) {
+	if err := status.Check(true); err != nil {
+		return transcriptRun{}, err
+	}
+	open, err := s.open(ctx, keyterms)
 	if err != nil {
 		return transcriptRun{}, err
 	}
-
-	run := transcriptRun{}
-	closeWith := func(err error) (transcriptRun, error) {
-		_ = socket.Close()
-		run.text = results.texts()
-		return run, err
-	}
-	sender := newMeasurementSender(time.Now())
+	sender := newMeasurementSender(s.paceFrom())
 	defer sender.stop()
-	for _, file := range files {
+	corpus := &transcriptCorpus{files: files, starts: []int{0}}
+	run := transcriptRun{}
+	first, resumed, cut := 0, -1, 0.0
+	for {
+		results := &measurementResults{offset: corpus.seconds(first), segment: len(run.reconnects)}
+		socket, err := open(ctx, results)
+		if err != nil {
+			return run, err
+		}
+		sentTo, err := corpus.send(ctx, socket, results, first, sender, status, &run)
+		if err != nil {
+			_ = socket.Close()
+		} else {
+			err = completeMeasurementStream(socket, &results.measurementStream, status)
+		}
+		run.text = append(run.text, results.texts()...)
+		if err == nil {
+			run.final = true
+			return run, nil
+		}
+		var unreadable audioReadError
+		if status.Err() != nil || ctx.Err() != nil || errors.As(err, &unreadable) {
+			return run, err
+		}
+		if len(run.reconnects) == transcriptMaxReconnects {
+			return run, fmt.Errorf("deepgram dropped the stream a %dth time, after %d reconnects: %w", transcriptMaxReconnects+1, transcriptMaxReconnects, err)
+		}
+		cut = max(cut, results.finalTo())
+		resume := corpus.lastStartingBy(first, cut)
+		if resume == resumed {
+			return run, fmt.Errorf("deepgram dropped the stream twice in %s: %w", filepath.Base(files[resume]), err)
+		}
+		run.reconnects = append(run.reconnects, transcriptReconnect{
+			SentTo: float64(sentTo) / local.SampleRate, Cut: cut,
+			ResumeFile: filepath.Base(files[resume]), ResumeAt: corpus.seconds(resume), Error: err.Error(),
+		})
+		first, resumed = resume, resume
+		if s.redial > 0 {
+			select {
+			case <-ctx.Done():
+				return run, ctx.Err()
+			case <-time.After(s.redial):
+			}
+		}
+	}
+}
+
+// audioReadError is a corpus file the stream could not read: no reconnect sends it.
+type audioReadError struct{ err error }
+
+func (e audioReadError) Error() string { return e.err.Error() }
+func (e audioReadError) Unwrap() error { return e.err }
+
+// transcriptCorpus is a run's files as one timeline: starts[i] is the sample where file i starts,
+// known for each file read so far and the one after it.
+type transcriptCorpus struct {
+	files  []string
+	starts []int
+}
+
+func (c *transcriptCorpus) seconds(file int) float64 {
+	return float64(c.starts[file]) / local.SampleRate
+}
+
+// lastStartingBy is the last file from first on whose start is at or before the corpus second at.
+func (c *transcriptCorpus) lastStartingBy(first int, at float64) int {
+	file := first
+	for file+1 < len(c.files) && file+1 < len(c.starts) && c.seconds(file+1) <= at {
+		file++
+	}
+	return file
+}
+
+// send sends the files from first on to socket and returns the corpus sample the connection's
+// audio reached. It counts in run the files and samples of the corpus reached, each once.
+func (c *transcriptCorpus) send(ctx context.Context, socket measurementSocket, results *measurementResults, first int,
+	sender *measurementSender, status *measurementStatus, run *transcriptRun) (int, error) {
+	sentTo := c.starts[first]
+	for i := first; i < len(c.files); i++ {
 		if err := status.Check(true); err != nil {
-			return closeWith(err)
+			return sentTo, err
 		}
-		pcm, err := local.ReadWAV(file)
+		pcm, err := local.ReadWAV(c.files[i])
 		if err != nil {
-			return closeWith(fmt.Errorf("read audio %s: %w", file, err))
+			return sentTo, audioReadError{fmt.Errorf("read audio %s: %w", c.files[i], err)}
 		}
-		run.files++
+		if i+1 == len(c.starts) {
+			c.starts = append(c.starts, c.starts[i]+len(pcm))
+		}
+		run.files = max(run.files, i+1)
 		sent, err := sender.send(ctx, socket, &results.measurementStream, pcm, status)
-		run.samples += sent
+		sentTo = c.starts[i] + sent
+		run.samples = max(run.samples, sentTo)
 		if err != nil {
-			return closeWith(err)
+			return sentTo, err
 		}
 	}
-	err = completeMeasurementStream(socket, &results.measurementStream, status)
-	run.text = results.texts()
-	if err != nil {
-		return run, err
-	}
-	run.final = true
-	return run, nil
+	return sentTo, nil
 }
 
 // measurementSocket is the part of a Deepgram socket a measurement drives:
@@ -722,9 +868,16 @@ type measurementStream struct {
 // measurementResults keeps the result stream independent of recorder state.
 // An exchange can start from either an interim or a final result, so both are
 // scored; a completed stream needs Deepgram's reply to Finalize and Close.
+// offset is the corpus second where the connection's audio starts, which
+// times its results from the corpus's start, and segment the connection's
+// place in its stream (timedText.Segment); finalEnd is the corpus second where
+// the last final result it returned ends, the cut if it drops.
 type measurementResults struct {
 	measurementStream
-	text []timedText
+	offset   float64
+	segment  int
+	finalEnd float64
+	text     []timedText
 }
 
 func (r *measurementResults) Message(message *api.MessageResponse) error {
@@ -732,6 +885,9 @@ func (r *measurementResults) Message(message *api.MessageResponse) error {
 	defer r.mu.Unlock()
 	if message.FromFinalize {
 		r.final = true
+	}
+	if message.IsFinal {
+		r.finalEnd = max(r.finalEnd, r.offset+message.Start+message.Duration)
 	}
 	if len(message.Channel.Alternatives) == 0 {
 		return nil
@@ -747,16 +903,25 @@ func (r *measurementResults) Message(message *api.MessageResponse) error {
 		if wordText == "" {
 			wordText = word.Word
 		}
-		words = append(words, timedWord{From: word.Start, To: word.End, Text: wordText})
+		words = append(words, timedWord{From: r.offset + word.Start, To: r.offset + word.End, Text: wordText})
 	}
 	r.text = append(r.text, timedText{
-		From:  message.Start,
-		To:    message.Start + message.Duration,
-		Text:  text,
-		Final: message.IsFinal,
-		Words: words,
+		From:    r.offset + message.Start,
+		To:      r.offset + message.Start + message.Duration,
+		Text:    text,
+		Final:   message.IsFinal,
+		Segment: r.segment,
+		Words:   words,
 	})
 	return nil
+}
+
+// finalTo is the corpus second where the last final result the connection returned ends: its
+// start when it returned none.
+func (r *measurementResults) finalTo() float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return max(r.offset, r.finalEnd)
 }
 
 func (r *measurementStream) Error(*api.ErrorResponse) error {

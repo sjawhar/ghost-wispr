@@ -244,7 +244,7 @@ func TestHeardOverTakesFinalResultsThatOverlapTheCall(t *testing.T) {
 		{From: 11, To: 13, Text: "overlaps its end", Final: true},
 		{From: 12, To: 14, Text: "starts where the call ends", Final: true},
 	}
-	if got, want := heardOver(results, call), "overlaps its start | overlaps its end"; got != want {
+	if got, want := heardOver(results, nil, call), "overlaps its start | overlaps its end"; got != want {
 		t.Fatalf("heardOver = %q, want %q", got, want)
 	}
 }

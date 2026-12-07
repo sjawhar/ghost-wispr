@@ -6,14 +6,16 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
-// timedText is one of Deepgram's results: its span, text and words, and whether it was a final
-// hypothesis or an interim one. -save writes it as JSON.
+// timedText is one of Deepgram's results: its span, text and words, whether it was a final
+// hypothesis or an interim one, and the connection that heard it (Segment, 0 for a stream's first
+// and one more for each reconnect). -save writes it as JSON.
 type timedText struct {
-	From  float64     `json:"from"`
-	To    float64     `json:"to"`
-	Text  string      `json:"text"`
-	Final bool        `json:"final"`
-	Words []timedWord `json:"words"`
+	From    float64     `json:"from"`
+	To      float64     `json:"to"`
+	Text    string      `json:"text"`
+	Final   bool        `json:"final"`
+	Segment int         `json:"segment,omitempty"`
+	Words   []timedWord `json:"words"`
 }
 
 type timedWord struct {
@@ -43,7 +45,12 @@ type falseWake struct {
 	Result   timedText
 }
 
-func scoreTranscriptWake(results []timedText, calls []expectedCall, position bool) wakeScore {
+// scoreTranscriptWake scores results against calls. cuts are the run's reconnects' cuts
+// (transcriptReconnect.Cut), in order: a result's wake counts only if its connection owns where the
+// wake starts (owns), so a stretch two connections heard is scored from one of them, and a call or
+// a false wake is counted once whichever connection heard it. With no reconnect, cuts is empty and
+// every result's connection owns all of the corpus.
+func scoreTranscriptWake(results []timedText, cuts []float64, calls []expectedCall, position bool) wakeScore {
 	detector := transcript.New([]string{"Wispr", "Ghost Wispr"})
 	heard := make([]bool, len(calls))
 	falseWakeUntil := -1.0
@@ -51,7 +58,7 @@ func scoreTranscriptWake(results []timedText, calls []expectedCall, position boo
 
 	for _, result := range results {
 		wakeFrom, wakeTo, found := wakeInterval(detector, result, position)
-		if !found {
+		if !found || !owns(cuts, result.Segment, wakeFrom) {
 			continue
 		}
 		matched := -1
@@ -81,12 +88,19 @@ func scoreTranscriptWake(results []timedText, calls []expectedCall, position boo
 	return score
 }
 
+// owns reports whether the connection that heard a result of segment owns the corpus second at:
+// segment s owns from the cut of the reconnect that opened it (cuts[s-1]) to the cut of the one
+// that closed it (cuts[s]), the first segment from the corpus's start and the last to its end.
+func owns(cuts []float64, segment int, at float64) bool {
+	return (segment == 0 || segment-1 < len(cuts) && at >= cuts[segment-1]) && (segment >= len(cuts) || at < cuts[segment])
+}
+
 // heardOver is the text of Deepgram's final results over a call's span, joined by " | ": what it
-// wrote where the call was.
-func heardOver(results []timedText, call expectedCall) string {
+// wrote where the call was, from the connection that owns where each result starts (owns).
+func heardOver(results []timedText, cuts []float64, call expectedCall) string {
 	var texts []string
 	for _, result := range results {
-		if result.Final && result.From < call.To && call.From < result.To {
+		if result.Final && result.From < call.To && call.From < result.To && owns(cuts, result.Segment, result.From) {
 			texts = append(texts, result.Text)
 		}
 	}

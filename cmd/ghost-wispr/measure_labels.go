@@ -260,8 +260,8 @@ func (liveLabelsStreamer) Stream(ctx context.Context, audio string, status *meas
 	return streamLabels(ctx, pcm, open, sender, status)
 }
 
-// labelsSocketOpener opens one Deepgram socket whose messages go to callback.
-type labelsSocketOpener func(ctx context.Context, callback api.LiveMessageCallback) (measurementSocket, error)
+// measurementSocketOpener opens one Deepgram socket whose messages go to callback.
+type measurementSocketOpener func(ctx context.Context, callback api.LiveMessageCallback) (measurementSocket, error)
 
 // labelsReconnectCut is the sample where a meeting of samples reconnects: the
 // start of the 100 ms frame that holds its middle, so the first socket takes
@@ -278,7 +278,7 @@ func labelsReconnectCut(samples int) int {
 // Deepgram's answer across a reconnect. sender keeps one pace for both, so the
 // audio of the time the reconnect took goes at once, as the recorder sends
 // what it held during a reconnect.
-func streamLabels(ctx context.Context, pcm []int16, open labelsSocketOpener, sender *measurementSender, status *measurementStatus) (labelsRun, error) {
+func streamLabels(ctx context.Context, pcm []int16, open measurementSocketOpener, sender *measurementSender, status *measurementStatus) (labelsRun, error) {
 	run := labelsRun{cut: labelsReconnectCut(len(pcm))}
 	if run.cut == 0 {
 		return run, fmt.Errorf("%.3f s of audio is too short to reconnect in", float64(len(pcm))/local.SampleRate)

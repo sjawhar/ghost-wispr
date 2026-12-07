@@ -2383,6 +2383,18 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     with no stream and no status read, and ends as the run that saved them did, so a change to the
     wake rule is scored on the same results in seconds, not in another 20 h of streaming.
 
+    When Deepgram drops a stream's connection, as it reset one 5.6 h into a run on 2026-12-07, the
+    measurement keeps the results the connection returned and, 5 s later, opens a new one. That
+    connection starts at the last corpus file that starts at or before the end of the last final
+    result the dropped one returned (the cut), and sends the audio from there again. The dropped
+    connection's results count for every wake that starts before the cut, and the new
+    connection's for every wake from the cut on, so a call or a false wake that both heard counts
+    once. Each drop prints a `reconnect` line before that stream's count lines: the corpus second
+    the dropped connection had sent to, the cut, the file and second the new connection started
+    at, the audio it sent again, and the error. The audio hours stay the corpus's. A fourth drop of
+    one stream, or a second drop that would start again at the same file, ends the run `UNKNOWN`,
+    as does a failed status read, which never reconnects.
+
 ## Accept slice 1
 
 Run the acceptance driver from a tailnet member device, in a Ghost Wispr checkout, after the
