@@ -65,7 +65,7 @@ func runMeasureTranscript(args []string, stdout, stderr io.Writer) int {
 
 // transcriptOptions are the transcript measurement's flags.
 type transcriptOptions struct {
-	mode, audio, calls, keyterms, position, statusURL string
+	mode, audio, calls, keyterms, position, statusURL, save, saved string
 }
 
 // transcriptFlags defines the transcript measurement's flags into o. The
@@ -79,6 +79,8 @@ func transcriptFlags(o *transcriptOptions, stderr io.Writer) *flag.FlagSet {
 	flags.StringVar(&o.keyterms, "keyterms", "on,off", "comma-separated keyterm modes: on,off")
 	flags.StringVar(&o.position, "position", "on,off", "comma-separated wake-position modes: on,off")
 	flags.StringVar(&o.statusURL, "status-url", defaultStatusURL, "the local /api/status endpoint; it must say paused with no active recorder session")
+	flags.StringVar(&o.save, "save", "", "a directory to create, that does not exist, for each stream's results: keyterms-on.json and keyterms-off.json")
+	flags.StringVar(&o.saved, "saved", "", "score the results -save wrote in this directory, in place of -audio: no status read and no stream")
 	return flags
 }
 
@@ -92,9 +94,22 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		_, _ = fmt.Fprintf(stderr, "measure wake: -mode %q: only transcript is measured here\n", mode)
 		return 2
 	}
-	if audioPath == "" || callsPath == "" {
-		_, _ = fmt.Fprintln(stderr, "measure wake -mode transcript: give -audio and -calls")
+	switch {
+	case o.saved != "" && (audioPath != "" || o.save != ""):
+		_, _ = fmt.Fprintln(stderr, "measure wake -mode transcript: -saved scores saved results; give it no -audio or -save")
 		return 2
+	case callsPath == "" || audioPath == "" && o.saved == "":
+		_, _ = fmt.Fprintln(stderr, "measure wake -mode transcript: give -audio and -calls, or -saved and -calls")
+		return 2
+	}
+	if o.save != "" {
+		if _, err := os.Lstat(o.save); err == nil {
+			_, _ = fmt.Fprintf(stderr, "measure wake: -save %s: exists; give a directory that does not, so no earlier run's results are overwritten\n", o.save)
+			return 2
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			_, _ = fmt.Fprintf(stderr, "measure wake: -save %s: %v\n", o.save, err)
+			return 2
+		}
 	}
 	keyterms, err := measurementModes(keytermModes, "keyterms")
 	if err != nil {
@@ -111,16 +126,18 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		return 2
 	}
 
-	// This is deliberately before calls or audio are read. A measurement that
-	// loses this race must never inspect a corpus or send it to a provider.
-	if err := checkSafeUnit(context.Background(), statusURL); err != nil {
-		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
-		return 1
-	}
-	files, err := transcriptAudioFiles(audioPath)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "measure wake: %v\n", err)
-		return 1
+	var files []string
+	if o.saved == "" {
+		// This is deliberately before calls or audio are read. A measurement that
+		// loses this race must never inspect a corpus or send it to a provider.
+		if err := checkSafeUnit(context.Background(), statusURL); err != nil {
+			_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", err)
+			return 1
+		}
+		if files, err = transcriptAudioFiles(audioPath); err != nil {
+			_, _ = fmt.Fprintf(stderr, "measure wake: %v\n", err)
+			return 1
+		}
 	}
 	calls, err := readExpectedCalls(callsPath)
 	if err != nil {
@@ -128,8 +145,26 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		return 1
 	}
 
-	status := newMeasurementStatus(statusURL)
-	stopPolling := status.startPolling()
+	// -saved scores the results an earlier run saved: it reads no status, as
+	// it reads no corpus and sends nothing to a provider.
+	var status *measurementStatus
+	stopPolling := func() error { return nil }
+	if o.saved != "" {
+		if streamer, err = savedTranscriptStreamer(o.saved); err != nil {
+			_, _ = fmt.Fprintf(stderr, "measure wake: %v\n", err)
+			return 1
+		}
+	} else {
+		status = newMeasurementStatus(statusURL)
+		stopPolling = status.startPolling()
+	}
+	if o.save != "" {
+		if err := os.Mkdir(o.save, 0o750); err != nil {
+			_ = stopPolling()
+			_, _ = fmt.Fprintf(stderr, "measure wake: -save: %v\n", err)
+			return 1
+		}
+	}
 	var last struct {
 		keyterms bool
 		run      transcriptRun
@@ -153,6 +188,15 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 	for _, keytermsOn := range keyterms {
 		run, streamErr := streamer.Stream(context.Background(), files, transcriptKeyterms(keytermsOn), status)
 		last.keyterms, last.run = keytermsOn, run
+		// A stream's results are saved whether or not it completed, so an
+		// interrupted run's results can be read too.
+		if o.save != "" {
+			if err := saveTranscriptRun(o.save, keytermsOn, run); err != nil {
+				_ = stop()
+				_, _ = fmt.Fprintf(stderr, "measure wake: -save: %v\n", err)
+				return 1
+			}
+		}
 		if streamErr == nil && !run.final {
 			streamErr = errors.New("deepgram stream ended before final completion")
 		}
@@ -177,6 +221,7 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 			})
 			_, _ = fmt.Fprintf(stdout, "keyterms=%s position=%s audio_files=%d audio_hours=%.3f calls=%d false_wakes=%d false_wakes_per_hour=%.3f missed_calls=%d missed_rate=%.3f\n",
 				onOff(keytermsOn), onOff(positionOn), run.files, hours, len(calls), score.FalseWakes, falseWakeRate(score, hours), score.MissedCalls, missedRate)
+			printTranscriptEvents(stdout, keytermsOn, positionOn, run.text, calls, score)
 		}
 	}
 	if err := stop(); err != nil {
@@ -319,6 +364,72 @@ func falseWakeRate(score wakeScore, hours float64) float64 {
 func printTranscriptPartial(out io.Writer, keyterms, position bool, run transcriptRun) {
 	_, _ = fmt.Fprintf(out, "keyterms=%s position=%s audio_files=%d audio_samples=%d audio_seconds=%.3f transcript_results=%d completed=%t interrupted=true\n",
 		onOff(keyterms), onOff(position), run.files, run.samples, float64(run.samples)/local.SampleRate, len(run.text), run.final)
+}
+
+// printTranscriptEvents prints each false wake of a score, with its wake phrase's span, whether
+// Deepgram's result was final, and its text, and each missed call, with its span and what Deepgram
+// wrote over it in its final results (heardOver).
+func printTranscriptEvents(out io.Writer, keyterms, position bool, results []timedText, calls []expectedCall, score wakeScore) {
+	for _, wake := range score.FalseWake {
+		_, _ = fmt.Fprintf(out, "false_wake keyterms=%s position=%s at=%.3f to=%.3f final=%t text=%q\n",
+			onOff(keyterms), onOff(position), wake.From, wake.To, wake.Result.Final, wake.Result.Text)
+	}
+	for _, i := range score.Missed {
+		_, _ = fmt.Fprintf(out, "missed_call keyterms=%s position=%s call=%d from=%.3f to=%.3f heard=%q\n",
+			onOff(keyterms), onOff(position), i, calls[i].From, calls[i].To, heardOver(results, calls[i]))
+	}
+}
+
+// savedTranscriptRun is one stream's results as -save writes them: the files and samples it sent,
+// whether Deepgram completed it, and each result, interim and final.
+type savedTranscriptRun struct {
+	Keyterms string      `json:"keyterms"`
+	Files    int         `json:"audio_files"`
+	Samples  int         `json:"audio_samples"`
+	Final    bool        `json:"final"`
+	Results  []timedText `json:"results"`
+}
+
+func savedRunPath(dir string, keyterms bool) string {
+	return filepath.Join(dir, "keyterms-"+onOff(keyterms)+".json")
+}
+
+// saveTranscriptRun writes run as DIR/keyterms-on.json or keyterms-off.json, through a file
+// beside it that is renamed into place once whole.
+func saveTranscriptRun(dir string, keyterms bool, run transcriptRun) error {
+	data, err := json.Marshal(savedTranscriptRun{Keyterms: onOff(keyterms), Files: run.files, Samples: run.samples, Final: run.final, Results: run.text})
+	if err != nil {
+		return err
+	}
+	path := savedRunPath(dir, keyterms)
+	if err := os.WriteFile(path+".tmp", data, 0o640); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
+}
+
+// savedTranscriptStreamer reads both runs -save wrote in dir and returns a streamer that gives
+// each keyterms setting its saved run in place of a stream.
+func savedTranscriptStreamer(dir string) (transcriptStreamer, error) {
+	runs := map[bool]transcriptRun{}
+	for _, keyterms := range []bool{true, false} {
+		path := savedRunPath(dir, keyterms)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read saved run %s: %w", path, err)
+		}
+		var saved savedTranscriptRun
+		if err := json.Unmarshal(data, &saved); err != nil {
+			return nil, fmt.Errorf("read saved run %s: %w", path, err)
+		}
+		if saved.Keyterms != onOff(keyterms) {
+			return nil, fmt.Errorf("read saved run %s: it holds keyterms=%q", path, saved.Keyterms)
+		}
+		runs[keyterms] = transcriptRun{files: saved.Files, samples: saved.Samples, final: saved.Final, text: saved.Results}
+	}
+	return transcriptStreamFunc(func(_ context.Context, _ []string, keyterms []string, _ *measurementStatus) (transcriptRun, error) {
+		return runs[len(keyterms) > 0], nil
+	}), nil
 }
 
 // liveTranscriptStreamer is the concrete Nova-3 stream. It reads one WAV at a
@@ -578,6 +689,7 @@ func (r *measurementResults) Message(message *api.MessageResponse) error {
 		From:  message.Start,
 		To:    message.Start + message.Duration,
 		Text:  text,
+		Final: message.IsFinal,
 		Words: words,
 	})
 	return nil
