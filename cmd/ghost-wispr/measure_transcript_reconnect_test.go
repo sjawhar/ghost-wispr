@@ -112,23 +112,32 @@ func reconnectInputs(t *testing.T) (string, string) {
 // resettingDeepgram is a fake Deepgram live endpoint. It answers each connection's audio with the
 // results of reconnectScript that lie wholly inside what the connection heard, each once the audio
 // passed its end, timed from the connection's first sample, and replies to Finalize and
-// CloseStream as Deepgram does. drops["on"] and drops["off"] give, for the streams with and
-// without keyterms, the corpus second at which each of their connections in turn is reset (a TCP
-// reset, as Deepgram reset the Pi's); a connection past the list is never reset. A connection
-// hears nothing of the corpus before its first sample, which it reads from the sample's value
-// (reconnectMark), near where its predecessor's last final result ended: like Deepgram, it starts
-// with no context.
+// CloseStream as Deepgram does: Finalize with a final result from the connection's last final to
+// the end of its audio (from_finalize), and none for a connection that heard no audio, as Deepgram
+// documents that it need not when no significant audio remains. drops["on"] and drops["off"] give,
+// for the streams with and without keyterms, the corpus second at which each of their connections
+// in turn is reset (a TCP reset, as Deepgram reset the Pi's); a connection past the list is never
+// reset. resetOnClose resets a stream's first connection on CloseStream, after its reply to
+// Finalize; untimedFinalize sends that reply with no start or duration; and finalAtEnd sends a
+// final result from the connection's last final to the corpus's end once its audio reaches it. A
+// connection hears nothing of the corpus before its first sample, which it reads from the sample's
+// value (reconnectMark), near where its predecessor's last final result ended: like Deepgram, it
+// starts with no context.
 type resettingDeepgram struct {
-	mu        sync.Mutex
-	drops     map[string][]float64
-	dialed    map[string]int
-	starts    map[string][]int // each connection's first corpus sample, in dial order
-	lastFinal map[string]float64
+	mu              sync.Mutex
+	drops           map[string][]float64
+	resetOnClose    map[string]bool
+	untimedFinalize bool
+	finalAtEnd      bool
+	dialed          map[string]int
+	starts          map[string][]int // each connection's first corpus sample, in dial order
+	lastFinal       map[string]float64
 }
 
 func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettingDeepgram, string) {
 	t.Helper()
-	fake := &resettingDeepgram{drops: drops, dialed: map[string]int{}, starts: map[string][]int{}, lastFinal: map[string]float64{}}
+	fake := &resettingDeepgram{drops: drops, resetOnClose: map[string]bool{}, dialed: map[string]int{}, starts: map[string][]int{},
+		lastFinal: map[string]float64{}}
 	script := reconnectScript()
 	upgrader := websocket.Upgrader{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -144,13 +153,23 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 			dropAt = fake.drops[mode][n]
 		}
 		near := int(fake.lastFinal[mode] * local.SampleRate) // where a replacing connection should start
+		resetClose := n == 0 && fake.resetOnClose[mode]
+		untimed, atEnd := fake.untimedFinalize, fake.finalAtEnd
 		fake.mu.Unlock()
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer func() { _ = c.Close() }()
-		start, received, next := -1.0, 0, 0
+		reset := func() {
+			// Deepgram's results reach the client before its reset, as they reached the Pi's.
+			time.Sleep(200 * time.Millisecond)
+			if tcp, ok := c.UnderlyingConn().(*net.TCPConn); ok {
+				_ = tcp.SetLinger(0)
+			}
+			_ = c.UnderlyingConn().Close()
+		}
+		start, received, next, finalTo := -1.0, 0, 0, 0.0
 		for {
 			kind, message, err := c.ReadMessage()
 			if err != nil {
@@ -158,9 +177,19 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 			}
 			if kind == websocket.TextMessage {
 				switch {
-				case strings.Contains(string(message), `"Finalize"`):
-					_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"Results","is_final":true,"from_finalize":true,"channel":{"alternatives":[{"transcript":""}]}}`))
+				case strings.Contains(string(message), `"Finalize"`) && received > 0:
+					heard := start + float64(received)/local.SampleRate
+					reply := fmt.Appendf(nil, `{"type":"Results","is_final":true,"from_finalize":true,"start":%.6f,"duration":%.6f,"channel":{"alternatives":[{"transcript":""}]}}`,
+						finalTo-start, heard-finalTo)
+					if untimed {
+						reply = []byte(`{"type":"Results","is_final":true,"from_finalize":true,"channel":{"alternatives":[{"transcript":""}]}}`)
+					}
+					_ = c.WriteMessage(websocket.TextMessage, reply)
 				case strings.Contains(string(message), `"CloseStream"`):
+					if resetClose {
+						reset()
+						return
+					}
 					_ = c.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 					return
 				}
@@ -179,6 +208,7 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 				}
 				first := near + d
 				start = float64(first) / local.SampleRate
+				finalTo = start
 				fake.mu.Lock()
 				fake.starts[mode] = append(fake.starts[mode], first)
 				fake.mu.Unlock()
@@ -192,18 +222,19 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 				}
 				_ = c.WriteMessage(websocket.TextMessage, fakeDeepgramResult(result, start))
 				if result.Final {
+					finalTo = result.To
 					fake.mu.Lock()
 					fake.lastFinal[mode] = result.To
 					fake.mu.Unlock()
 				}
 			}
+			if end := reconnectFileStart(reconnectFiles); atEnd && heard >= end && finalTo < end {
+				_ = c.WriteMessage(websocket.TextMessage, fakeDeepgramResult(timedText{From: finalTo, To: end, Text: "Okay.", Final: true,
+					Words: []timedWord{{From: end - .01, To: end, Text: "Okay."}}}, start))
+				finalTo = end
+			}
 			if dropAt >= 0 && heard >= dropAt {
-				// Deepgram's results reach the client before its reset, as they reached the Pi's.
-				time.Sleep(200 * time.Millisecond)
-				if tcp, ok := c.UnderlyingConn().(*net.TCPConn); ok {
-					_ = tcp.SetLinger(0)
-				}
-				_ = c.UnderlyingConn().Close()
+				reset()
 				return
 			}
 		}
@@ -508,5 +539,63 @@ func TestMeasureTranscriptDoesNotReconnectAfterAStatusFailure(t *testing.T) {
 	out, code := runReconnect(t, status.URL, host)
 	if n, _ := fake.connections("on"); code != 1 || n != 1 || len(reconnectLines(out)) != 0 || !strings.Contains(out, "UNKNOWN: status: HTTP 500") {
 		t.Fatalf("exit %d, %d connections:\n%s\nwant exit 1, one connection, no reconnect, the status's UNKNOWN", code, n, out)
+	}
+}
+
+// TestMeasureTranscriptCompletesAStreamDroppedAfterItsFinalResults fails if a stream that Deepgram
+// dropped after it had sent all the corpus, with no audio left without a final result, ends UNKNOWN
+// (Sol's review of #253 at a4da5782). A replacement would send no audio, for which Deepgram need
+// not reply to Finalize, so none opens: the run prints the same lines and exit code as with no
+// reset but for one final_drop line, and -saved replays it. The keyterms-on stream's first
+// connection is reset on CloseStream after Deepgram's reply to Finalize, which covers the audio to
+// the corpus's end; after a reply with no times, so that its last final, call 199's, ends at 8.0 s;
+// and at the corpus's end with no reply to Finalize, after a final result that ends there.
+func TestMeasureTranscriptCompletesAStreamDroppedAfterItsFinalResults(t *testing.T) {
+	_, steady := startResettingDeepgram(t, nil)
+	want, wantCode := runReconnect(t, safeMeasureStatus(t), steady)
+	end := reconnectFileStart(reconnectFiles)
+	for _, tc := range []struct {
+		name     string
+		drops    map[string][]float64
+		set      func(*resettingDeepgram)
+		wantDrop string
+	}{
+		{name: "reset on close after Finalize's reply", set: func(f *resettingDeepgram) { f.resetOnClose["on"] = true },
+			wantDrop: "final_drop keyterms=on sent_to=8.060 cut=8.060 cut_sample=128960 error=\""},
+		{name: "reset on close after an untimed reply", set: func(f *resettingDeepgram) { f.resetOnClose["on"], f.untimedFinalize = true, true },
+			wantDrop: "final_drop keyterms=on sent_to=8.060 cut=8.000 cut_sample=128000 error=\""},
+		{name: "reset at the end after a final there", drops: map[string][]float64{"on": {end}}, set: func(f *resettingDeepgram) { f.finalAtEnd = true },
+			wantDrop: "final_drop keyterms=on sent_to=8.060 cut=8.060 cut_sample=128960 error=\""},
+	} {
+		fake, host := startResettingDeepgram(t, tc.drops)
+		fake.mu.Lock()
+		tc.set(fake)
+		fake.mu.Unlock()
+		saved := filepath.Join(t.TempDir(), "saved")
+		got, gotCode := runReconnect(t, safeMeasureStatus(t), host, "-save", saved)
+
+		var kept, drops []string
+		for _, line := range strings.Split(got, "\n") {
+			if strings.HasPrefix(line, "final_drop ") {
+				drops = append(drops, line)
+			} else {
+				kept = append(kept, line)
+			}
+		}
+		if gotCode != wantCode || strings.Join(kept, "\n") != want {
+			t.Fatalf("%s: exit %d:\n%s\nwant, as with no reset, exit %d:\n%s", tc.name, gotCode, got, wantCode, want)
+		}
+		if len(drops) != 1 || !strings.HasPrefix(drops[0], tc.wantDrop) || strings.HasSuffix(drops[0], `error=""`) || len(reconnectLines(got)) != 0 {
+			t.Fatalf("%s: drop lines %q and reconnect lines %q, want one %q… and no reconnect", tc.name, drops, reconnectLines(got), tc.wantDrop)
+		}
+		if n, _ := fake.connections("on"); n != 1 {
+			t.Fatalf("%s: keyterms=on opened %d connections, want 1: nothing was left to send", tc.name, n)
+		}
+		_, calls := reconnectInputs(t)
+		var second bytes.Buffer
+		secondCode := runMeasureTranscriptFor([]string{"-calls", calls, "-saved", saved}, &second, &second, nil)
+		if secondCode != gotCode || second.String() != got {
+			t.Fatalf("%s: rescored = exit %d:\n%s\nwant exit %d:\n%s", tc.name, secondCode, second.String(), gotCode, got)
+		}
 	}
 }

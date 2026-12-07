@@ -2395,9 +2395,14 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     dropped. Each reconnect prints a `reconnect` line before that stream's count lines: the corpus
     second the dropped connection had sent to, the cut in seconds and as a corpus sample
     (`cut_sample`), the file it is in, the audio the new connection is to send again
-    (`resend_seconds`), and the error. The audio hours stay the corpus's. A fourth drop of one
-    stream, a second drop in a row whose cut is in the same file, a failed status read, which never
-    reconnects, or a failed dial ends the run `UNKNOWN` with its error.
+    (`resend_seconds`), and the error. The audio hours stay the corpus's. What a reconnect cannot
+    recover is a result the dropped connection never delivered whose wake starts before the cut:
+    the connection that heard it is gone. A drop after the connection had sent all the corpus,
+    once Deepgram had replied to its Finalize or its last final reached the corpus's end, leaves no
+    audio without a final result: no connection replaces it, the stream counts as complete, and a
+    `final_drop` line records it (the corpus second sent to, the cut, `cut_sample`, the error). A
+    fourth drop of one stream, a second drop in a row whose cut is in the same file, a failed
+    status read, which never reconnects, or a failed dial ends the run `UNKNOWN` with its error.
 
 ## Accept slice 1
 
