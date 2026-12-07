@@ -845,12 +845,17 @@ func (s finalizeFails) Finalize() error {
 	return errors.New("deepgram write: i/o timeout")
 }
 
-// finalizeLate is a real Deepgram socket whose Finalize goes out only after what Deepgram had sent
-// arrived, so a close Deepgram sent right after the last audio reaches the socket before Finalize.
+// finalizeLate is a real Deepgram socket whose Finalize goes out only once its reader has returned
+// Deepgram's close, so a close Deepgram sent right after the last audio reaches the socket before
+// Finalize. It waits for the reader, not for a time: under load, a Finalize sent first can reach
+// the closed peer, whose reset discards the close before the reader reads it.
 type finalizeLate struct{ *deepgramSocket }
 
 func (s finalizeLate) Finalize() error {
-	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-s.done:
+	case <-time.After(5 * time.Second):
+	}
 	return s.deepgramSocket.Finalize()
 }
 
