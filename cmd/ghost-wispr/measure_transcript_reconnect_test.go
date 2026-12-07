@@ -56,16 +56,22 @@ func reconnectCalls() []expectedCall {
 
 // reconnectScript is what the fake Deepgram hears in the corpus, in corpus seconds, in the order it
 // answers: each call "Wispr, status?", but every seventh from the fourth "Whisper isn't for 40.",
-// which only the position-off rule hears; a false wake between calls 101 and 102; and the ordinary
+// which only the position-off rule hears, and call 124, which ends at the keyterms-on stream's cut
+// (5.0 s), "Wispr, status? Ghost"; a false wake between calls 101 and 102; and the ordinary
 // "whisper" that is the position-off control's false wake.
 func reconnectScript() []timedText {
 	var script []timedText
 	for k, call := range reconnectCalls() {
 		result := timedText{From: call.From, To: call.To, Text: "Wispr, status?", Final: true,
 			Words: []timedWord{{From: call.From, To: call.To, Text: "Wispr,"}}}
-		if k%7 == 3 {
+		switch {
+		case k%7 == 3:
 			result.Text = "Whisper isn't for 40."
 			result.Words = []timedWord{{From: call.From, To: call.From + .01, Text: "Whisper"}, {From: call.From + .01, To: call.To, Text: "isn't"}}
+		case k == 124:
+			result.Text = "Wispr, status? Ghost"
+			result.Words = []timedWord{{From: call.From, To: call.From + .01, Text: "Wispr,"},
+				{From: call.From + .01, To: call.From + .015, Text: "status?"}, {From: call.From + .015, To: call.To, Text: "Ghost"}}
 		}
 		script = append(script, result)
 	}
@@ -115,7 +121,10 @@ func reconnectInputs(t *testing.T) (string, string) {
 // replaces a reset one hears the stretch its predecessor answered differently, as a new connection
 // of Deepgram's may: each call written "Whisper isn't for 40." it hears as "Wispr, status?", and it
 // hears a false wake there that its predecessor did not (reheard). Scored from both connections,
-// that stretch would hear more calls and more false wakes than a stream that never dropped.
+// that stretch would hear more calls and more false wakes than a stream that never dropped. It
+// also ends its results elsewhere: the last result its predecessor answered and the next are one
+// result, so one result holds a wake before the cut and a call after it, and in the keyterms-on
+// stream "Ghost Wispr" across the cut (call 124's "Ghost" before it, call 125's "Wispr" after).
 type resettingDeepgram struct {
 	mu       sync.Mutex
 	drops    map[string][]float64
@@ -157,6 +166,7 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 		}
 		defer func() { _ = c.Close() }()
 		start, received, next := -1.0, 0, 0
+		var held *timedText // the predecessor's last answered result, which a replacing connection joins to the next
 		for {
 			kind, message, err := c.ReadMessage()
 			if err != nil {
@@ -192,6 +202,15 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 				}
 				if again && result.Text == "Whisper isn't for 40." {
 					result.Text, result.Words = "Wispr, status?", []timedWord{{From: result.From, To: result.To, Text: "Wispr,"}}
+				}
+				if n > 0 && held == nil && result.To == before {
+					held = &result
+					continue
+				}
+				if held != nil {
+					result = timedText{From: held.From, To: result.To, Text: held.Text + " " + result.Text, Final: true,
+						Words: append(slices.Clone(held.Words), result.Words...)}
+					held = nil
 				}
 				_ = c.WriteMessage(websocket.TextMessage, fakeDeepgramResult(result, start))
 				fake.mu.Lock()
@@ -307,8 +326,8 @@ func TestMeasureTranscriptScoresADroppedStreamAsOneThatNeverDropped(t *testing.T
 		t.Fatalf("reconnect lines:\n%s\nwant one for each stream, cut at the last final result and resuming at file 2 and at file 1:\n%s", strings.Join(lines, "\n"), got)
 	}
 	for _, line := range lines {
-		if !strings.Contains(line, ` error="`) || strings.Contains(line, ` error=""`) || !strings.Contains(line, " resent_seconds=") || !strings.Contains(line, " sent_to=") {
-			t.Fatalf("reconnect line %q lacks the error or the audio sent again", line)
+		if !strings.Contains(line, ` error="`) || strings.Contains(line, ` error=""`) || !strings.Contains(line, " resend_seconds=") || !strings.Contains(line, " sent_to=") {
+			t.Fatalf("reconnect line %q lacks the error or the audio to send again", line)
 		}
 	}
 	for mode, wantStart := range map[string]float64{"on": reconnectFileStart(2), "off": reconnectFileStart(1)} {
@@ -350,6 +369,30 @@ func TestASeamCountsWhatTheOwningConnectionHeard(t *testing.T) {
 	}
 	if score := scoreTranscriptWake(results, nil, calls, true); score.FalseWakes != 3 || score.MissedCalls != 0 {
 		t.Fatalf("control: false wakes=%d missed calls=%d with no cut, want 3 and 0", score.FalseWakes, score.MissedCalls)
+	}
+}
+
+// TestAResultAcrossTheCutScoresItsOwnedPart fails if a replacing connection's result that holds
+// words on both sides of the cut is scored by its first wake, which may lie before the cut, and not
+// by its part from the cut on (Sol's review of #253 at e3caf609): "Ghost" before the cut with
+// "Wispr, status?" after it, and an earlier wake before the cut with a call after it. Each part
+// from the cut on is what the dropped connection's next result would have held: here, a call.
+func TestAResultAcrossTheCutScoresItsOwnedPart(t *testing.T) {
+	call := []expectedCall{{From: 4.75, To: 5.95}}
+	for name, result := range map[string]timedText{
+		"Ghost Wispr across the cut": {From: 4.8, To: 5.95, Text: "Ghost Wispr, status?", Final: true, Segment: 1, Words: []timedWord{
+			{From: 4.8, To: 5.0, Text: "Ghost"}, {From: 5.2, To: 5.4, Text: "Wispr,"}, {From: 5.4, To: 5.95, Text: "status?"}}},
+		"a wake before the cut, a call after it": {From: 4.5, To: 5.95, Text: "Wispr, ready? Wispr, status?", Final: true, Segment: 1, Words: []timedWord{
+			{From: 4.5, To: 4.6, Text: "Wispr,"}, {From: 4.6, To: 4.9, Text: "ready?"}, {From: 5.2, To: 5.4, Text: "Wispr,"}, {From: 5.4, To: 5.95, Text: "status?"}}},
+	} {
+		for _, position := range []bool{true, false} {
+			if score := scoreTranscriptWake([]timedText{result}, []float64{5.0}, call, position); score.MissedCalls != 0 || score.FalseWakes != 0 {
+				t.Errorf("%s, position %t: missed calls=%d false wakes=%d, want the call heard and no false wake", name, position, score.MissedCalls, score.FalseWakes)
+			}
+			if got := heardOver([]timedText{result}, []float64{5.0}, call[0]); got != "Wispr, status?" {
+				t.Errorf("%s: heard %q over the call, want the part from the cut on, %q", name, got, "Wispr, status?")
+			}
+		}
 	}
 }
 

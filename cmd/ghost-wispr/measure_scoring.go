@@ -46,19 +46,23 @@ type falseWake struct {
 }
 
 // scoreTranscriptWake scores results against calls. cuts are the run's reconnects' cuts
-// (transcriptReconnect.Cut), in order: a result's wake counts only if its connection owns where the
-// wake starts (owns), so a stretch two connections heard is scored from one of them, and a call or
-// a false wake is counted once whichever connection heard it. With no reconnect, cuts is empty and
-// every result's connection owns all of the corpus.
+// (transcriptReconnect.Cut), in order: each result is scored as the part of it its connection owns
+// (ownedPart), so a stretch two connections heard is scored from one of them, and a call or a false
+// wake is counted once whichever connection heard it. With no reconnect, cuts is empty and every
+// result is scored whole.
 func scoreTranscriptWake(results []timedText, cuts []float64, calls []expectedCall, position bool) wakeScore {
 	detector := transcript.New([]string{"Wispr", "Ghost Wispr"})
 	heard := make([]bool, len(calls))
 	falseWakeUntil := -1.0
 	var score wakeScore
 
-	for _, result := range results {
+	for _, whole := range results {
+		result, owned := ownedPart(whole, cuts)
+		if !owned {
+			continue
+		}
 		wakeFrom, wakeTo, found := wakeInterval(detector, result, position)
-		if !found || !owns(cuts, result.Segment, wakeFrom) {
+		if !found {
 			continue
 		}
 		matched := -1
@@ -95,12 +99,43 @@ func owns(cuts []float64, segment int, at float64) bool {
 	return (segment == 0 || segment-1 < len(cuts) && at >= cuts[segment-1]) && (segment >= len(cuts) || at < cuts[segment])
 }
 
+// ownedPart is the part of result its connection owns (owns), and whether it owns any: the whole
+// result when each of its words starts in the connection's span, or when it has no words and
+// starts there; else the result of the words that start there, its text written again from them.
+// A replacing connection ends its results elsewhere than the dropped one did, and one of them may
+// hold words from before the cut and after it, as "Ghost" before it and "Wispr, status?" after.
+// The cut is where the dropped connection's last final result ended, so with no drop the next
+// result would have started there: the part from the cut on is scored as that result would be.
+func ownedPart(result timedText, cuts []float64) (timedText, bool) {
+	if len(result.Words) == 0 {
+		return result, owns(cuts, result.Segment, result.From)
+	}
+	var kept []timedWord
+	for _, word := range result.Words {
+		if owns(cuts, result.Segment, word.From) {
+			kept = append(kept, word)
+		}
+	}
+	switch len(kept) {
+	case len(result.Words):
+		return result, true
+	case 0:
+		return timedText{}, false
+	}
+	texts := make([]string, len(kept))
+	for i, word := range kept {
+		texts[i] = word.Text
+	}
+	result.From, result.To, result.Text, result.Words = kept[0].From, kept[len(kept)-1].To, strings.Join(texts, " "), kept
+	return result, true
+}
+
 // heardOver is the text of Deepgram's final results over a call's span, joined by " | ": what it
-// wrote where the call was, from the connection that owns where each result starts (owns).
+// wrote where the call was, of each the part its connection owns (ownedPart).
 func heardOver(results []timedText, cuts []float64, call expectedCall) string {
 	var texts []string
-	for _, result := range results {
-		if result.Final && result.From < call.To && call.From < result.To && owns(cuts, result.Segment, result.From) {
+	for _, whole := range results {
+		if result, owned := ownedPart(whole, cuts); owned && result.Final && result.From < call.To && call.From < result.To {
 			texts = append(texts, result.Text)
 		}
 	}

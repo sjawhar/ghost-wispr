@@ -402,7 +402,7 @@ func printTranscriptPartial(out io.Writer, keyterms, position bool, run transcri
 // the error the old connection ended on.
 func printTranscriptReconnects(out io.Writer, keyterms bool, reconnects []transcriptReconnect) {
 	for i, r := range reconnects {
-		_, _ = fmt.Fprintf(out, "reconnect keyterms=%s n=%d sent_to=%.3f cut=%.3f resume_file=%s resume_at=%.3f resent_seconds=%.3f error=%q\n",
+		_, _ = fmt.Fprintf(out, "reconnect keyterms=%s n=%d sent_to=%.3f cut=%.3f resume_file=%s resume_at=%.3f resend_seconds=%.3f error=%q\n",
 			onOff(keyterms), i+1, r.SentTo, r.Cut, r.ResumeFile, r.ResumeAt, max(0, r.SentTo-r.ResumeAt), r.Error)
 	}
 }
@@ -602,8 +602,12 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 	if err != nil {
 		return transcriptRun{}, err
 	}
-	sender := newMeasurementSender(s.paceFrom())
-	defer sender.stop()
+	var sender *measurementSender
+	defer func() {
+		if sender != nil {
+			sender.stop()
+		}
+	}()
 	corpus := &transcriptCorpus{files: files, starts: []int{0}}
 	run := transcriptRun{}
 	first, resumed, cut := 0, -1, 0.0
@@ -612,6 +616,9 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 		socket, err := open(ctx, results)
 		if err != nil {
 			return run, err
+		}
+		if sender == nil { // pace from the first connection, not its handshake
+			sender = newMeasurementSender(s.paceFrom())
 		}
 		sentTo, err := corpus.send(ctx, socket, results, first, sender, status, &run)
 		if err != nil {
@@ -647,6 +654,10 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 				return run, ctx.Err()
 			case <-time.After(s.redial):
 			}
+		}
+		// The recorder must still be safe to measure on before a new connection opens.
+		if err := status.Check(true); err != nil {
+			return run, err
 		}
 	}
 }

@@ -2384,16 +2384,19 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     wake rule is scored on the same results in seconds, not in another 20 h of streaming.
 
     When Deepgram drops a stream's connection, as it reset one 5.6 h into a run on 2026-12-07, the
-    measurement keeps the results the connection returned and, 5 s later, opens a new one. That
-    connection starts at the last corpus file that starts at or before the end of the last final
-    result the dropped one returned (the cut), and sends the audio from there again. The dropped
-    connection's results count for every wake that starts before the cut, and the new
-    connection's for every wake from the cut on, so a call or a false wake that both heard counts
-    once. Each drop prints a `reconnect` line before that stream's count lines: the corpus second
-    the dropped connection had sent to, the cut, the file and second the new connection started
-    at, the audio it sent again, and the error. The audio hours stay the corpus's. A fourth drop of
-    one stream, or a second drop that would start again at the same file, ends the run `UNKNOWN`,
-    as does a failed status read, which never reconnects.
+    measurement keeps the results the connection returned and, 5 s later and with a status read
+    that shows the recorder still safe, opens a new one. That connection starts at the last corpus
+    file that starts at or before the end of the last final result the dropped one returned (the
+    cut), and sends the audio from there again. Each connection's results are scored as the part of
+    them it owns: the dropped connection's before the cut, and the new connection's from the cut
+    on, a result that holds words on both sides of it scored from its words after it, as the
+    result that would have started there had nothing dropped. So a call or a false wake that both
+    heard counts once. Each reconnect prints a `reconnect` line before that stream's count lines:
+    the corpus second the dropped connection had sent to, the cut, the file and second the new
+    connection starts at, the audio it is to send again (`resend_seconds`), and the error. The
+    audio hours stay the corpus's. A fourth drop of one stream, a second drop that would start
+    again at the same file, a failed status read, which never reconnects, or a failed dial ends
+    the run `UNKNOWN` with its error.
 
 ## Accept slice 1
 
