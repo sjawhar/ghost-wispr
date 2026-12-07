@@ -6,14 +6,44 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
-// timedText is one of Deepgram's results: its span, text and words, and whether it was a final
-// hypothesis or an interim one. -save writes it as JSON.
+// timedText is one of Deepgram's results: its span, text and words, whether it was a final
+// hypothesis or an interim one, and the connection that heard it (Segment, 0 for a stream's first
+// and one more for each reconnect). -save writes it as JSON.
 type timedText struct {
-	From  float64     `json:"from"`
-	To    float64     `json:"to"`
-	Text  string      `json:"text"`
-	Final bool        `json:"final"`
-	Words []timedWord `json:"words"`
+	From    float64     `json:"from"`
+	To      float64     `json:"to"`
+	Text    string      `json:"text"`
+	Final   bool        `json:"final"`
+	Segment int         `json:"segment,omitempty"`
+	Words   []timedWord `json:"words"`
+}
+
+// heardResults are the results a run's score counts: each connection's that lie in its span,
+// from the seam its own connection started at (seams[s-1], the first connection from the corpus's
+// start) to the seam its replacement started at (seams[s], the last connection to the corpus's
+// end), where a result's place is that of its words, or its start without words. A replacement
+// hears the audio from its seam again, and no result splits at a seam (transcriptSeam), so every
+// result counts wholly or not at all: the dropped connection's from the seam on count only as the
+// replacement heard them. With no reconnect, seams is empty and every result counts.
+func heardResults(results []timedText, seams []float64) []timedText {
+	if len(seams) == 0 {
+		return results
+	}
+	heard := make([]timedText, 0, len(results))
+	for _, result := range results {
+		first, last := result.From, result.From
+		if len(result.Words) > 0 {
+			first, last = result.Words[0].From, result.Words[0].From
+			for _, word := range result.Words {
+				first, last = min(first, word.From), max(last, word.From)
+			}
+		}
+		s := result.Segment
+		if (s == 0 || s-1 < len(seams) && first >= seams[s-1]) && (s >= len(seams) || last < seams[s]) {
+			heard = append(heard, result)
+		}
+	}
+	return heard
 }
 
 type timedWord struct {

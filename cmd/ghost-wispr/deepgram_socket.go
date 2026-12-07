@@ -164,6 +164,7 @@ func dialDeepgramLive(ctx context.Context, apiKey string, cOptions *interfaces.C
 	}
 	s.router.Store(websocketv1api.NewCallbackRouter(callback))
 	_ = s.router.Load().Open(&msginterfaces.OpenResponse{Type: string(msginterfaces.TypeOpenResponse)})
+	conn.SetCloseHandler(s.peerClosed)
 	go s.read()
 	if cOptions.EnableKeepAlive {
 		go s.keepAlive()
@@ -351,6 +352,12 @@ func (s *deepgramSocket) CloseGracefully(wait time.Duration) error {
 	return errDeepgramStreamIncomplete
 }
 
+// ClosedNormally reports whether Deepgram closed the stream with a normal close before the socket
+// aborted it: the socket's own aborts (a failed write, a close deadline) leave it false.
+func (s *deepgramSocket) ClosedNormally() bool {
+	return s.closedNormally.Load()
+}
+
 // UseStream hands the socket's messages on with stream, the stream its
 // results are timed in (transcribe.StreamedSocket), when its callback takes
 // one.
@@ -443,15 +450,11 @@ func (s *deepgramSocket) read() {
 	for {
 		messageType, message, err := s.conn.ReadMessage()
 		if err != nil {
-			normal := websocket.IsCloseError(err, websocket.CloseNormalClosure)
-			if !s.closed.Load() {
-				if normal {
-					s.closedNormally.Store(true)
-				} else {
-					logSocketEnd(err)
-					if reporter, ok := s.callback.(interface{ SocketClosed(error) }); ok {
-						reporter.SocketClosed(err)
-					}
+			// A normal close is recorded as it arrives (peerClosed).
+			if !s.closed.Load() && !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
+				logSocketEnd(err)
+				if reporter, ok := s.callback.(interface{ SocketClosed(error) }); ok {
+					reporter.SocketClosed(err)
 				}
 			}
 			s.abort()
@@ -466,6 +469,25 @@ func (s *deepgramSocket) read() {
 			_ = s.router.Load().Message(message)
 		}
 	}
+}
+
+// peerClosed is the connection's close handler, which the reader runs as Deepgram's close
+// arrives, before ReadMessage returns it. It records a normal close before the socket answers it:
+// the answer makes every later write fail ("websocket: close sent"), and a write that fails aborts
+// the socket, which would hide that Deepgram had closed the stream normally. A close that arrives
+// after the socket aborted itself is not one.
+func (s *deepgramSocket) peerClosed(code int, _ string) error {
+	if code == websocket.CloseNormalClosure && !s.closed.Load() {
+		s.closedNormally.Store(true)
+	}
+	answerDeepgramClose(s.conn, code)
+	return nil
+}
+
+// answerDeepgramClose answers Deepgram's close, as the websocket library's own close handler does.
+// Tests replace it to hold the reader after the answer.
+var answerDeepgramClose = func(conn *websocket.Conn, code int) {
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(time.Second))
 }
 
 func (s *deepgramSocket) keepAlive() {

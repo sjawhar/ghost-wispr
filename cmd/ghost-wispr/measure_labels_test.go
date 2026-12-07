@@ -445,9 +445,12 @@ func (s *fakeLabelsSocket) CloseGracefully(time.Duration) error {
 
 func (*fakeLabelsSocket) Close() error { return nil }
 
+// ClosedNormally is false: the labels measurement does not ask.
+func (*fakeLabelsSocket) ClosedNormally() bool { return false }
+
 // openFakeSockets opens sockets in turn, each with the callback the stream
 // gives it.
-func openFakeSockets(sockets ...*fakeLabelsSocket) labelsSocketOpener {
+func openFakeSockets(sockets ...*fakeLabelsSocket) measurementSocketOpener {
 	opened := 0
 	return func(_ context.Context, callback api.LiveMessageCallback) (measurementSocket, error) {
 		if opened == len(sockets) {
