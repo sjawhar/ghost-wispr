@@ -32,12 +32,14 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/wake/local"
 )
 
-// The reconnect corpus: four files of reconnectFileSamples (2.015 s), file i's every sample
-// 1000*(i+1), so a fake Deepgram reads from a connection's first sample which file it starts with.
-// The boundary between files 1 and 2, at 4.030 s, falls inside call 100 (4.020 to 4.040 s).
+// The reconnect corpus: four files of reconnectFileSamples (2.015 s), corpus sample i of value
+// i mod reconnectMark, so a fake Deepgram reads from a connection's first sample where in the
+// corpus it starts, even inside a file. The boundary between files 1 and 2, at 4.030 s, falls
+// inside call 100 (4.020 to 4.040 s).
 const (
 	reconnectFiles       = 4
 	reconnectFileSamples = 32240
+	reconnectMark        = 30011 // a prime, over 1.8 s of samples
 )
 
 // reconnectFileStart is the corpus second where file starts.
@@ -57,8 +59,9 @@ func reconnectCalls() []expectedCall {
 // reconnectScript is what the fake Deepgram hears in the corpus, in corpus seconds, in the order it
 // answers: each call "Wispr, status?", but every seventh from the fourth "Whisper isn't for 40.",
 // which only the position-off rule hears, and call 124, which ends at the keyterms-on stream's cut
-// (5.0 s), "Wispr, status? Ghost"; a false wake between calls 101 and 102; and the ordinary
-// "whisper" that is the position-off control's false wake.
+// (5.0 s), "Wispr, status? Ghost"; each call first as an interim result of its first 5 ms; a false
+// wake between calls 101 and 102; and the ordinary "whisper" that is the position-off control's
+// false wake.
 func reconnectScript() []timedText {
 	var script []timedText
 	for k, call := range reconnectCalls() {
@@ -73,20 +76,14 @@ func reconnectScript() []timedText {
 			result.Words = []timedWord{{From: call.From, To: call.From + .01, Text: "Wispr,"},
 				{From: call.From + .01, To: call.From + .015, Text: "status?"}, {From: call.From + .015, To: call.To, Text: "Ghost"}}
 		}
-		script = append(script, result)
+		interim := timedText{From: call.From, To: call.From + .005, Text: result.Text,
+			Words: []timedWord{{From: call.From, To: call.From + .005, Text: result.Words[0].Text}}}
+		script = append(script, interim, result)
 	}
 	script = append(script,
 		timedText{From: 4.081, To: 4.095, Text: "Wispr, what time is it?", Final: true, Words: []timedWord{{From: 4.081, To: 4.09, Text: "Wispr,"}}},
 		timedText{From: 6.041, To: 6.058, Text: "We should whisper it quietly.", Final: true, Words: []timedWord{{From: 6.045, To: 6.05, Text: "whisper"}}})
-	slices.SortStableFunc(script, func(a, b timedText) int {
-		switch {
-		case a.To < b.To:
-			return -1
-		case a.To > b.To:
-			return 1
-		}
-		return 0
-	})
+	slices.SortStableFunc(script, func(a, b timedText) int { return cmp.Compare(a.To, b.To) })
 	return script
 }
 
@@ -97,7 +94,7 @@ func reconnectInputs(t *testing.T) (string, string) {
 	for i := range reconnectFiles {
 		pcm := make([]int16, reconnectFileSamples)
 		for j := range pcm {
-			pcm[j] = int16(1000 * (i + 1))
+			pcm[j] = int16((i*reconnectFileSamples + j) % reconnectMark)
 		}
 		writeListenerWAV(t, audio, fmt.Sprintf("%d.wav", i), pcm)
 	}
@@ -117,34 +114,22 @@ func reconnectInputs(t *testing.T) (string, string) {
 // passed its end, timed from the connection's first sample, and replies to Finalize and
 // CloseStream as Deepgram does. drops["on"] and drops["off"] give, for the streams with and
 // without keyterms, the corpus second at which each of their connections in turn is reset (a TCP
-// reset, as Deepgram reset the Pi's); a connection past the list is never reset. A connection that
-// replaces a reset one hears the stretch its predecessor answered differently, as a new connection
-// of Deepgram's may: each call written "Whisper isn't for 40." it hears as "Wispr, status?", and it
-// hears a false wake there that its predecessor did not (reheard). Scored from both connections,
-// that stretch would hear more calls and more false wakes than a stream that never dropped. It
-// also ends its results elsewhere: the last result its predecessor answered and the next are one
-// result, so one result holds a wake before the cut and a call after it, and in the keyterms-on
-// stream "Ghost Wispr" across the cut (call 124's "Ghost" before it, call 125's "Wispr" after).
+// reset, as Deepgram reset the Pi's); a connection past the list is never reset. A connection
+// hears nothing of the corpus before its first sample, which it reads from the sample's value
+// (reconnectMark), near where its predecessor's last final result ended: like Deepgram, it starts
+// with no context.
 type resettingDeepgram struct {
-	mu       sync.Mutex
-	drops    map[string][]float64
-	dialed   map[string]int
-	starts   map[string][]float64 // each connection's first corpus second, in dial order
-	answered map[string]float64   // the end of the last result sent on each stream's last connection
-}
-
-// reheard are the false wakes only a connection that hears a stretch again hears: one in the
-// stretch each reconnect of TestMeasureTranscriptScoresADroppedStreamAsOneThatNeverDropped sends again.
-var reheard = []timedText{
-	{From: 3.001, To: 3.015, Text: "Wispr, what's up?", Final: true, Words: []timedWord{{From: 3.001, To: 3.01, Text: "Wispr,"}}},
-	{From: 4.481, To: 4.495, Text: "Wispr, what's up?", Final: true, Words: []timedWord{{From: 4.481, To: 4.49, Text: "Wispr,"}}},
+	mu        sync.Mutex
+	drops     map[string][]float64
+	dialed    map[string]int
+	starts    map[string][]int // each connection's first corpus sample, in dial order
+	lastFinal map[string]float64
 }
 
 func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettingDeepgram, string) {
 	t.Helper()
-	fake := &resettingDeepgram{drops: drops, dialed: map[string]int{}, starts: map[string][]float64{}, answered: map[string]float64{}}
-	script := append(reconnectScript(), reheard...)
-	slices.SortStableFunc(script, func(a, b timedText) int { return cmp.Compare(a.To, b.To) })
+	fake := &resettingDeepgram{drops: drops, dialed: map[string]int{}, starts: map[string][]int{}, lastFinal: map[string]float64{}}
+	script := reconnectScript()
 	upgrader := websocket.Upgrader{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mode := "off"
@@ -158,7 +143,7 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 		if n < len(fake.drops[mode]) {
 			dropAt = fake.drops[mode][n]
 		}
-		before := fake.answered[mode] // what the connection this one replaces answered
+		near := int(fake.lastFinal[mode] * local.SampleRate) // where a replacing connection should start
 		fake.mu.Unlock()
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -166,7 +151,6 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 		}
 		defer func() { _ = c.Close() }()
 		start, received, next := -1.0, 0, 0
-		var held *timedText // the predecessor's last answered result, which a replacing connection joins to the next
 		for {
 			kind, message, err := c.ReadMessage()
 			if err != nil {
@@ -186,36 +170,32 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 				continue
 			}
 			if start < 0 {
-				file := int(int16(binary.LittleEndian.Uint16(message)))/1000 - 1
-				start = reconnectFileStart(file)
+				// The first sample is the corpus sample's index mod reconnectMark: the index nearest
+				// the predecessor's last final end with that remainder.
+				value := int(int16(binary.LittleEndian.Uint16(message)))
+				d := ((value-near)%reconnectMark + reconnectMark) % reconnectMark
+				if d > reconnectMark/2 {
+					d -= reconnectMark
+				}
+				first := near + d
+				start = float64(first) / local.SampleRate
 				fake.mu.Lock()
-				fake.starts[mode] = append(fake.starts[mode], start)
+				fake.starts[mode] = append(fake.starts[mode], first)
 				fake.mu.Unlock()
 			}
 			received += len(message) / 2
 			heard := start + float64(received)/local.SampleRate
 			for ; next < len(script) && script[next].To <= heard; next++ {
 				result := script[next]
-				again := n > 0 && result.To <= before
-				if result.From < start-1e-9 || slices.ContainsFunc(reheard, func(r timedText) bool { return r.From == result.From }) && !again {
+				if result.From < start-1e-9 {
 					continue
-				}
-				if again && result.Text == "Whisper isn't for 40." {
-					result.Text, result.Words = "Wispr, status?", []timedWord{{From: result.From, To: result.To, Text: "Wispr,"}}
-				}
-				if n > 0 && held == nil && result.To == before {
-					held = &result
-					continue
-				}
-				if held != nil {
-					result = timedText{From: held.From, To: result.To, Text: held.Text + " " + result.Text, Final: true,
-						Words: append(slices.Clone(held.Words), result.Words...)}
-					held = nil
 				}
 				_ = c.WriteMessage(websocket.TextMessage, fakeDeepgramResult(result, start))
-				fake.mu.Lock()
-				fake.answered[mode] = result.To
-				fake.mu.Unlock()
+				if result.Final {
+					fake.mu.Lock()
+					fake.lastFinal[mode] = result.To
+					fake.mu.Unlock()
+				}
 			}
 			if dropAt >= 0 && heard >= dropAt {
 				// Deepgram's results reach the client before its reset, as they reached the Pi's.
@@ -247,7 +227,7 @@ func fakeDeepgramResult(result timedText, start float64) []byte {
 	return data
 }
 
-func (f *resettingDeepgram) connections(mode string) (int, []float64) {
+func (f *resettingDeepgram) connections(mode string) (int, []int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.dialed[mode], slices.Clone(f.starts[mode])
@@ -299,13 +279,13 @@ func reconnectLines(out string) []string {
 
 // TestMeasureTranscriptScoresADroppedStreamAsOneThatNeverDropped is the reconnect's control: the
 // same corpus, once with no reset and once with each stream's first connection reset, gives the
-// same lines and exit code but for one reconnect line each. The keyterms-on stream drops at 5.0 s,
-// in file 2 (4.030 to 6.045 s), past call 100, which crosses the boundary at 4.030 s, and past
-// the false wake at 4.081 s: its new connection starts at file 2 and hears that false wake again,
-// and the old connection's results own all that starts before the cut, so neither counts twice.
-// The keyterms-off stream drops once it heard file 1's last 100 ms frame, at 4.030 s, inside call
-// 100 and before its result: its cut is call 99's end, and its new connection starts at file 1 and
-// hears call 100 whole.
+// same lines and exit code but for one reconnect line each, and each new connection starts at the
+// cut, the end of the last final result its predecessor returned, inside its file. The keyterms-on
+// stream drops at 5.0 s, in file 2 (4.030 to 6.045 s), after call 124's final, which ends at 5.0 s,
+// and call 125's interim: its new connection starts at 5.0 s (sample 80000). The keyterms-off
+// stream drops once it heard file 1's last 100 ms frame, at 4.030 s, with call 100 (4.020 to 4.040
+// s, across the boundary of files 1 and 2) heard only in an interim: its cut is call 99's end, 4.0
+// s (sample 64000), and its new connection hears call 100 whole.
 func TestMeasureTranscriptScoresADroppedStreamAsOneThatNeverDropped(t *testing.T) {
 	_, steady := startResettingDeepgram(t, nil)
 	want, wantCode := runReconnect(t, safeMeasureStatus(t), steady)
@@ -321,28 +301,68 @@ func TestMeasureTranscriptScoresADroppedStreamAsOneThatNeverDropped(t *testing.T
 	}
 	lines := reconnectLines(got)
 	if len(lines) != 2 ||
-		!strings.HasPrefix(lines[0], "reconnect keyterms=on n=1 ") || !strings.Contains(lines[0], " cut=5.000 resume_file=2.wav resume_at=4.030 ") ||
-		!strings.HasPrefix(lines[1], "reconnect keyterms=off n=1 ") || !strings.Contains(lines[1], " cut=4.000 resume_file=1.wav resume_at=2.015 ") {
-		t.Fatalf("reconnect lines:\n%s\nwant one for each stream, cut at the last final result and resuming at file 2 and at file 1:\n%s", strings.Join(lines, "\n"), got)
+		!strings.HasPrefix(lines[0], "reconnect keyterms=on n=1 ") || !strings.Contains(lines[0], " cut=5.000 cut_sample=80000 resume_file=2.wav ") ||
+		!strings.HasPrefix(lines[1], "reconnect keyterms=off n=1 ") || !strings.Contains(lines[1], " cut=4.000 cut_sample=64000 resume_file=1.wav ") {
+		t.Fatalf("reconnect lines:\n%s\nwant one for each stream, cut at the last final result:\n%s", strings.Join(lines, "\n"), got)
 	}
 	for _, line := range lines {
 		if !strings.Contains(line, ` error="`) || strings.Contains(line, ` error=""`) || !strings.Contains(line, " resend_seconds=") || !strings.Contains(line, " sent_to=") {
 			t.Fatalf("reconnect line %q lacks the error or the audio to send again", line)
 		}
 	}
-	for mode, wantStart := range map[string]float64{"on": reconnectFileStart(2), "off": reconnectFileStart(1)} {
+	for mode, wantStart := range map[string]int{"on": 80000, "off": 64000} {
 		if n, starts := fake.connections(mode); n != 2 || len(starts) != 2 || starts[0] != 0 || starts[1] != wantStart {
-			t.Fatalf("keyterms=%s connections = %d starting at %v, want 2, the second at %.3f s", mode, n, starts, wantStart)
+			t.Fatalf("keyterms=%s connections = %d starting at samples %v, want 2, the second at %d", mode, n, starts, wantStart)
 		}
 	}
 }
 
-// TestASeamCountsWhatTheOwningConnectionHeard fails if the audio both connections heard is scored
-// from both: the new connection (segment 1) starts before the dropped one's cut and hears that
-// stretch again, maybe differently, but the dropped connection (segment 0) owns every wake that
-// starts before the cut, and the new one only those from it on. Here the new connection hears a
-// call the dropped one missed, and a false wake it did not hear, both before the cut: neither
-// counts, so the score is the dropped connection's, as it would be had it never dropped.
+// TestMeasureTranscriptHearsTheCallsAtTheCut fails if a call at the cut is lost: the audio after
+// the dropped connection's last final result is sent again, so a call it had heard only in an
+// interim result when it dropped is heard on the new connection, and Deepgram's new connection
+// starts at the cut with no context, so a call within a second after it is heard there too. The
+// keyterms-on stream drops at 5.0 s: call 125 (5.020 to 5.040 s) is then only in an interim, and
+// call 126 (5.060 s) has reached no result.
+func TestMeasureTranscriptHearsTheCallsAtTheCut(t *testing.T) {
+	_, host := startResettingDeepgram(t, map[string][]float64{"on": {5.0}})
+	saved := filepath.Join(t.TempDir(), "saved")
+	out, _ := runReconnect(t, safeMeasureStatus(t), host, "-save", saved)
+	var run savedTranscriptRun
+	if err := readSaved(filepath.Join(saved, "keyterms-on.json"), &run); err != nil {
+		t.Fatal(err)
+	}
+	heardBy := func(from float64) (interims, finals []int) {
+		for _, result := range run.Results {
+			if result.From > from-1e-6 && result.From < from+1e-6 {
+				if result.Final {
+					finals = append(finals, result.Segment)
+				} else {
+					interims = append(interims, result.Segment)
+				}
+			}
+		}
+		return interims, finals
+	}
+	calls := reconnectCalls()
+	if interims, finals := heardBy(calls[125].From); !slices.Equal(interims, []int{0, 1}) || !slices.Equal(finals, []int{1}) {
+		t.Fatalf("call 125: interims from connections %v and finals from %v, want an interim from each and the final from the new one", interims, finals)
+	}
+	if interims, finals := heardBy(calls[126].From); !slices.Equal(interims, []int{1}) || !slices.Equal(finals, []int{1}) {
+		t.Fatalf("call 126: interims from connections %v and finals from %v, want both from the new one", interims, finals)
+	}
+	for k := 125; k < 150; k++ { // the second after the cut
+		if k%7 != 3 && strings.Contains(out, fmt.Sprintf("missed_call keyterms=on position=on call=%d ", k)) {
+			t.Fatalf("call %d, in the second after the cut, is missed:\n%s", k, out)
+		}
+	}
+}
+
+// TestASeamCountsWhatTheOwningConnectionHeard fails if a wake is owned by anything but where it
+// starts: the dropped connection (segment 0) owns every wake that starts before the cut, and the
+// new one (segment 1) only those from it on. The new connection starts at the cut, so its results
+// should hold nothing before it; were one to, as here a call the dropped connection missed and a
+// false wake it did not hear, neither counts, and the score is the dropped connection's, as it
+// would be had it never dropped.
 func TestASeamCountsWhatTheOwningConnectionHeard(t *testing.T) {
 	calls := []expectedCall{{From: 4.02, To: 4.04}}
 	falseWake := func(segment int, at float64) timedText {
@@ -372,30 +392,6 @@ func TestASeamCountsWhatTheOwningConnectionHeard(t *testing.T) {
 	}
 }
 
-// TestAResultAcrossTheCutScoresItsOwnedPart fails if a replacing connection's result that holds
-// words on both sides of the cut is scored by its first wake, which may lie before the cut, and not
-// by its part from the cut on (Sol's review of #253 at e3caf609): "Ghost" before the cut with
-// "Wispr, status?" after it, and an earlier wake before the cut with a call after it. Each part
-// from the cut on is what the dropped connection's next result would have held: here, a call.
-func TestAResultAcrossTheCutScoresItsOwnedPart(t *testing.T) {
-	call := []expectedCall{{From: 4.75, To: 5.95}}
-	for name, result := range map[string]timedText{
-		"Ghost Wispr across the cut": {From: 4.8, To: 5.95, Text: "Ghost Wispr, status?", Final: true, Segment: 1, Words: []timedWord{
-			{From: 4.8, To: 5.0, Text: "Ghost"}, {From: 5.2, To: 5.4, Text: "Wispr,"}, {From: 5.4, To: 5.95, Text: "status?"}}},
-		"a wake before the cut, a call after it": {From: 4.5, To: 5.95, Text: "Wispr, ready? Wispr, status?", Final: true, Segment: 1, Words: []timedWord{
-			{From: 4.5, To: 4.6, Text: "Wispr,"}, {From: 4.6, To: 4.9, Text: "ready?"}, {From: 5.2, To: 5.4, Text: "Wispr,"}, {From: 5.4, To: 5.95, Text: "status?"}}},
-	} {
-		for _, position := range []bool{true, false} {
-			if score := scoreTranscriptWake([]timedText{result}, []float64{5.0}, call, position); score.MissedCalls != 0 || score.FalseWakes != 0 {
-				t.Errorf("%s, position %t: missed calls=%d false wakes=%d, want the call heard and no false wake", name, position, score.MissedCalls, score.FalseWakes)
-			}
-			if got := heardOver([]timedText{result}, []float64{5.0}, call[0]); got != "Wispr, status?" {
-				t.Errorf("%s: heard %q over the call, want the part from the cut on, %q", name, got, "Wispr, status?")
-			}
-		}
-	}
-}
-
 // TestADroppedConnectionsInterimPastTheCutKeepsItsContext fails if a result of the dropped
 // connection that runs past the cut is scored on a cropped text, or for a wake that starts past the
 // cut (Sol's review of #253 at a610e294): Deepgram's interim results can end after the final that
@@ -403,7 +399,7 @@ func TestAResultAcrossTheCutScoresItsOwnedPart(t *testing.T) {
 // cut. Its wakes are found in the whole result, and the cut decides only which of them it owns.
 // "Whisper isn't" cropped to "Whisper" would wake; "LINUX, Whisper. Go ahead." cropped to "LINUX,
 // Whisper." would not; and a wake that starts past the cut is the new connection's, which hears it
-// again with its times revised. Each scores as with no drop.
+// from the cut with its times revised. Each scores as with no drop.
 func TestADroppedConnectionsInterimPastTheCutKeepsItsContext(t *testing.T) {
 	words := func(spans ...any) []timedWord {
 		var w []timedWord
@@ -424,7 +420,7 @@ func TestADroppedConnectionsInterimPastTheCutKeepsItsContext(t *testing.T) {
 			{From: 4.5, To: 5.6, Text: "LINUX, Whisper. Go ahead.", Words: words("LINUX,", 4.5, 4.6, "Whisper.", 4.7, 4.9, "Go", 5.2, 5.4, "ahead.", 5.4, 5.6)},
 			{From: 4.5, To: 5.0, Text: "LINUX, Whisper.", Final: true, Words: words("LINUX,", 4.5, 4.6, "Whisper.", 4.7, 4.9)},
 		}, again: []timedText{
-			{From: 4.5, To: 5.6, Text: "LINUX, Whisper. Go ahead.", Final: true, Segment: 1, Words: words("LINUX,", 4.5, 4.6, "Whisper.", 4.7, 4.9, "Go", 5.2, 5.4, "ahead.", 5.4, 5.6)},
+			{From: 5.0, To: 5.6, Text: "Go ahead.", Final: true, Segment: 1, Words: words("Go", 5.2, 5.4, "ahead.", 5.4, 5.6)},
 		}},
 		{name: "an interim a wake past the cut", dropped: []timedText{
 			{From: 4.9, To: 5.5, Text: "Wispr, what time is it?", Words: words("Wispr,", 5.2, 5.3, "what", 5.3, 5.5)},

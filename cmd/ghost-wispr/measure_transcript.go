@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -51,16 +52,16 @@ const transcriptMaxReconnects = 3
 
 // transcriptReconnect is one drop of a stream's connection and the connection
 // that replaced it. SentTo is how far into the corpus the dropped connection
-// had sent audio, Cut the end of the last final result it returned, and
-// ResumeAt the start of ResumeFile, the last file to start at or before Cut,
-// where the new connection started: it sent the audio from ResumeAt to SentTo
-// again. The dropped connection owns every wake that starts before Cut, and the
-// new one every wake from Cut on (scoreTranscriptWake), so each is counted once.
+// had sent audio, and CutSample the corpus sample nearest the end of the last
+// final result it returned (Cut, in seconds), inside ResumeFile: the new
+// connection starts there and sends the audio from Cut to SentTo again. The
+// dropped connection owns every wake that starts before Cut, and the new one
+// every wake from Cut on (scoreTranscriptWake), so each is counted once.
 type transcriptReconnect struct {
 	SentTo     float64 `json:"sent_to"`
 	Cut        float64 `json:"cut"`
+	CutSample  int     `json:"cut_sample"`
 	ResumeFile string  `json:"resume_file"`
-	ResumeAt   float64 `json:"resume_at"`
 	Error      string  `json:"error"`
 }
 
@@ -398,12 +399,13 @@ func printTranscriptPartial(out io.Writer, keyterms, position bool, run transcri
 }
 
 // printTranscriptReconnects prints each reconnect of a stream: how far the dropped connection had
-// sent, its cut, the file and second the new connection resumed at, the audio it sent again, and
-// the error the old connection ended on.
+// sent, its cut in seconds and as the corpus sample the new connection starts at, the file that
+// sample is in, the audio the new connection is to send again, and the error the old connection
+// ended on.
 func printTranscriptReconnects(out io.Writer, keyterms bool, reconnects []transcriptReconnect) {
 	for i, r := range reconnects {
-		_, _ = fmt.Fprintf(out, "reconnect keyterms=%s n=%d sent_to=%.3f cut=%.3f resume_file=%s resume_at=%.3f resend_seconds=%.3f error=%q\n",
-			onOff(keyterms), i+1, r.SentTo, r.Cut, r.ResumeFile, r.ResumeAt, max(0, r.SentTo-r.ResumeAt), r.Error)
+		_, _ = fmt.Fprintf(out, "reconnect keyterms=%s n=%d sent_to=%.3f cut=%.3f cut_sample=%d resume_file=%s resend_seconds=%.3f error=%q\n",
+			onOff(keyterms), i+1, r.SentTo, r.Cut, r.CutSample, r.ResumeFile, max(0, r.SentTo-r.Cut), r.Error)
 	}
 }
 
@@ -588,12 +590,12 @@ func openTranscriptDeepgram(ctx context.Context, keyterms []string) (measurement
 }
 
 // Stream sends files to Deepgram as one timeline, a connection at a time. When Deepgram drops a
-// connection, its results are kept, and, after redial, a new connection resumes at the last file
-// that starts at or before the dropped connection's cut, the end of the last final result it
-// returned (transcriptReconnect): that connection's results are timed from where it resumed, and
-// own the corpus from the cut on. A status failure, a cancelled run or a file that cannot be read
-// ends the run at once, as do a drop after transcriptMaxReconnects reconnects and a second drop
-// that would resume at the same file.
+// connection, its results are kept, and, after redial, a new connection starts at the dropped
+// connection's cut, the corpus sample nearest the end of the last final result it returned
+// (transcriptReconnect), inside its file: it hears nothing its predecessor heard, its results are
+// timed from the cut, and it owns the corpus from the cut on. A status failure, a cancelled run or a
+// file that cannot be read ends the run at once, as do a drop after transcriptMaxReconnects
+// reconnects and a second drop in a row whose cut is in the same file.
 func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []string, status *measurementStatus) (transcriptRun, error) {
 	if err := status.Check(true); err != nil {
 		return transcriptRun{}, err
@@ -610,9 +612,9 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 	}()
 	corpus := &transcriptCorpus{files: files, starts: []int{0}}
 	run := transcriptRun{}
-	first, resumed, cut := 0, -1, 0.0
+	from, resumed := 0, -1 // the corpus sample the connection starts at, and the file of the last cut
 	for {
-		results := &measurementResults{offset: corpus.seconds(first), segment: len(run.reconnects)}
+		results := &measurementResults{offset: float64(from) / local.SampleRate, segment: len(run.reconnects)}
 		socket, err := open(ctx, results)
 		if err != nil {
 			return run, err
@@ -620,7 +622,7 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 		if sender == nil { // pace from the first connection, not its handshake
 			sender = newMeasurementSender(s.paceFrom())
 		}
-		sentTo, err := corpus.send(ctx, socket, results, first, sender, status, &run)
+		sentTo, err := corpus.send(ctx, socket, results, from, sender, status, &run)
 		if err != nil {
 			_ = socket.Close()
 		} else {
@@ -641,16 +643,16 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 		if len(run.reconnects) == transcriptMaxReconnects {
 			return run, fmt.Errorf("deepgram dropped the stream a %dth time, after %d reconnects: %w", transcriptMaxReconnects+1, transcriptMaxReconnects, err)
 		}
-		cut = max(cut, results.finalTo())
-		resume := corpus.lastStartingBy(first, cut)
-		if resume == resumed {
-			return run, fmt.Errorf("deepgram dropped the stream twice in %s: %w", filepath.Base(files[resume]), err)
+		cut := min(max(from, int(math.Round(results.finalTo()*local.SampleRate))), sentTo)
+		file := corpus.fileOf(cut)
+		if file == resumed {
+			return run, fmt.Errorf("deepgram dropped the stream twice in %s: %w", filepath.Base(files[file]), err)
 		}
 		run.reconnects = append(run.reconnects, transcriptReconnect{
-			SentTo: float64(sentTo) / local.SampleRate, Cut: cut,
-			ResumeFile: filepath.Base(files[resume]), ResumeAt: corpus.seconds(resume), Error: err.Error(),
+			SentTo: float64(sentTo) / local.SampleRate, Cut: float64(cut) / local.SampleRate, CutSample: cut,
+			ResumeFile: filepath.Base(files[file]), Error: err.Error(),
 		})
-		first, resumed = resume, resume
+		from, resumed = cut, file
 		if s.redial > 0 {
 			select {
 			case <-ctx.Done():
@@ -678,25 +680,23 @@ type transcriptCorpus struct {
 	starts []int
 }
 
-func (c *transcriptCorpus) seconds(file int) float64 {
-	return float64(c.starts[file]) / local.SampleRate
-}
-
-// lastStartingBy is the last file from first on whose start is at or before the corpus second at.
-func (c *transcriptCorpus) lastStartingBy(first int, at float64) int {
-	file := first
-	for file+1 < len(c.files) && file+1 < len(c.starts) && c.seconds(file+1) <= at {
+// fileOf is the file that holds the corpus sample at, of those whose start is known; the last file
+// for the corpus's end.
+func (c *transcriptCorpus) fileOf(at int) int {
+	file := 0
+	for file+1 < len(c.files) && file+1 < len(c.starts) && c.starts[file+1] <= at {
 		file++
 	}
 	return file
 }
 
-// send sends the files from first on to socket and returns the corpus sample the connection's
-// audio reached. It counts in run the files and samples of the corpus reached, each once.
-func (c *transcriptCorpus) send(ctx context.Context, socket measurementSocket, results *measurementResults, first int,
+// send sends the corpus from its sample from on to socket and returns the corpus sample the
+// connection's audio reached. It counts in run the files and samples of the corpus reached, each
+// once.
+func (c *transcriptCorpus) send(ctx context.Context, socket measurementSocket, results *measurementResults, from int,
 	sender *measurementSender, status *measurementStatus, run *transcriptRun) (int, error) {
-	sentTo := c.starts[first]
-	for i := first; i < len(c.files); i++ {
+	sentTo := from
+	for i := c.fileOf(from); i < len(c.files); i++ {
 		if err := status.Check(true); err != nil {
 			return sentTo, err
 		}
@@ -708,8 +708,9 @@ func (c *transcriptCorpus) send(ctx context.Context, socket measurementSocket, r
 			c.starts = append(c.starts, c.starts[i]+len(pcm))
 		}
 		run.files = max(run.files, i+1)
-		sent, err := sender.send(ctx, socket, &results.measurementStream, pcm, status)
-		sentTo = c.starts[i] + sent
+		skip := min(max(from-c.starts[i], 0), len(pcm)) // into the file the connection starts in
+		sent, err := sender.send(ctx, socket, &results.measurementStream, pcm[skip:], status)
+		sentTo = c.starts[i] + skip + sent
 		run.samples = max(run.samples, sentTo)
 		if err != nil {
 			return sentTo, err

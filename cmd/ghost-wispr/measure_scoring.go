@@ -1,7 +1,6 @@
 package main
 
 import (
-	"math"
 	"strings"
 
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
@@ -47,22 +46,20 @@ type falseWake struct {
 }
 
 // scoreTranscriptWake scores results against calls. cuts are the run's reconnects' cuts
-// (transcriptReconnect.Cut), in order: each result is scored from where its connection's span
-// starts (spanPart), and its wake counts only if its connection owns where the wake starts (owns),
-// so a stretch two connections heard is scored from one of them, and a call or a false wake is
-// counted once whichever connection heard it. With no reconnect, cuts is empty and every result is
-// scored whole.
+// (transcriptReconnect.Cut), in order: each result's wake is found in its whole text, and counts
+// only if its connection owns where the wake starts (owns). A new connection starts at the cut, so
+// it hears nothing its predecessor heard; Deepgram's interim results can run past the final that
+// follows them, so the dropped connection's can cross the cut, and a wake in one counts for it
+// only if it starts before the cut ("LINUX, Whisper. Go ahead." as a wake at "Whisper", "Whisper
+// isn't" as none). So a call or a false wake is counted once whichever connection heard it. With
+// no reconnect, cuts is empty and every wake counts.
 func scoreTranscriptWake(results []timedText, cuts []float64, calls []expectedCall, position bool) wakeScore {
 	detector := transcript.New([]string{"Wispr", "Ghost Wispr"})
 	heard := make([]bool, len(calls))
 	falseWakeUntil := -1.0
 	var score wakeScore
 
-	for _, whole := range results {
-		result, inSpan := spanPart(whole, cuts)
-		if !inSpan {
-			continue
-		}
+	for _, result := range results {
 		wakeFrom, wakeTo, found := wakeInterval(detector, result, position)
 		if !found || !owns(cuts, result.Segment, wakeFrom) {
 			continue
@@ -101,59 +98,12 @@ func owns(cuts []float64, segment int, at float64) bool {
 	return (segment == 0 || segment-1 < len(cuts) && at >= cuts[segment-1]) && (segment >= len(cuts) || at < cuts[segment])
 }
 
-// spanStart is the corpus second where segment's span starts: the cut of the reconnect that opened
-// it, or none for a stream's first connection.
-func spanStart(cuts []float64, segment int) float64 {
-	if segment == 0 || segment-1 >= len(cuts) {
-		return math.Inf(-1)
-	}
-	return cuts[segment-1]
-}
-
-// spanPart is result from where its connection's span starts (spanStart), and whether any of it is
-// there: the whole result when each of its words starts there, or when it has no words and starts
-// there; else the result of the words that start there, its text written again from them. Only a
-// replacing connection's result can start before its span, since it began at a file before the
-// cut, and it ends its results elsewhere than the dropped one did: one of them may hold words from
-// before the cut and after it, as "Ghost" before it and "Wispr, status?" after. The cut is where
-// the dropped connection's last final result ended, so with no drop the next result would have
-// started there: the part from the cut on is scored as that result would be. The span's end crops
-// nothing. Deepgram's interim results can run past the final that follows them, so the dropped
-// connection's can cross the cut, and their wakes are found in their whole text, "Whisper isn't"
-// as no wake and "LINUX, Whisper. Go ahead." as one: owns then keeps those that start before it.
-func spanPart(result timedText, cuts []float64) (timedText, bool) {
-	start := spanStart(cuts, result.Segment)
-	if len(result.Words) == 0 {
-		return result, result.From >= start
-	}
-	var kept []timedWord
-	for _, word := range result.Words {
-		if word.From >= start {
-			kept = append(kept, word)
-		}
-	}
-	switch len(kept) {
-	case len(result.Words):
-		return result, true
-	case 0:
-		return timedText{}, false
-	}
-	texts := make([]string, len(kept))
-	for i, word := range kept {
-		texts[i] = word.Text
-	}
-	result.From, result.To, result.Text, result.Words = kept[0].From, kept[len(kept)-1].To, strings.Join(texts, " "), kept
-	return result, true
-}
-
 // heardOver is the text of Deepgram's final results over a call's span, joined by " | ": what it
-// wrote where the call was, of each the part from its connection's span start (spanPart), when its
-// connection owns where that part starts (owns).
+// wrote where the call was, of the connection that owns where each result starts (owns).
 func heardOver(results []timedText, cuts []float64, call expectedCall) string {
 	var texts []string
-	for _, whole := range results {
-		result, inSpan := spanPart(whole, cuts)
-		if inSpan && owns(cuts, result.Segment, result.From) && result.Final && result.From < call.To && call.From < result.To {
+	for _, result := range results {
+		if owns(cuts, result.Segment, result.From) && result.Final && result.From < call.To && call.From < result.To {
 			texts = append(texts, result.Text)
 		}
 	}
