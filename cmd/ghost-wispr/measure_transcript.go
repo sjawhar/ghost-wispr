@@ -625,6 +625,9 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 			_ = socket.Close()
 		} else {
 			err = completeMeasurementStream(socket, &results.measurementStream, status)
+			if err == nil && ctx.Err() != nil { // cancelled while it completed: not a whole run
+				err = ctx.Err()
+			}
 		}
 		run.text = append(run.text, results.texts()...)
 		if err == nil {

@@ -396,6 +396,51 @@ func TestAResultAcrossTheCutScoresItsOwnedPart(t *testing.T) {
 	}
 }
 
+// TestADroppedConnectionsInterimPastTheCutKeepsItsContext fails if a result of the dropped
+// connection that runs past the cut is scored on a cropped text, or for a wake that starts past the
+// cut (Sol's review of #253 at a610e294): Deepgram's interim results can end after the final that
+// follows them and revise its words' times, so the dropped connection's interims can cross the
+// cut. Its wakes are found in the whole result, and the cut decides only which of them it owns.
+// "Whisper isn't" cropped to "Whisper" would wake; "LINUX, Whisper. Go ahead." cropped to "LINUX,
+// Whisper." would not; and a wake that starts past the cut is the new connection's, which hears it
+// again with its times revised. Each scores as with no drop.
+func TestADroppedConnectionsInterimPastTheCutKeepsItsContext(t *testing.T) {
+	words := func(spans ...any) []timedWord {
+		var w []timedWord
+		for i := 0; i < len(spans); i += 3 {
+			w = append(w, timedWord{Text: spans[i].(string), From: spans[i+1].(float64), To: spans[i+2].(float64)})
+		}
+		return w
+	}
+	for _, tc := range []struct {
+		name           string
+		dropped, again []timedText
+	}{
+		{name: "an interim no wake in context", dropped: []timedText{
+			{From: 4.7, To: 5.15, Text: "Whisper isn't", Words: words("Whisper", 4.8, 4.98, "isn't", 5.01, 5.15)},
+			{From: 4.7, To: 5.0, Text: "Whisper isn't", Final: true, Words: words("Whisper", 4.8, 4.9, "isn't", 4.91, 5.0)},
+		}},
+		{name: "an interim a wake only in context", dropped: []timedText{
+			{From: 4.5, To: 5.6, Text: "LINUX, Whisper. Go ahead.", Words: words("LINUX,", 4.5, 4.6, "Whisper.", 4.7, 4.9, "Go", 5.2, 5.4, "ahead.", 5.4, 5.6)},
+			{From: 4.5, To: 5.0, Text: "LINUX, Whisper.", Final: true, Words: words("LINUX,", 4.5, 4.6, "Whisper.", 4.7, 4.9)},
+		}, again: []timedText{
+			{From: 4.5, To: 5.6, Text: "LINUX, Whisper. Go ahead.", Final: true, Segment: 1, Words: words("LINUX,", 4.5, 4.6, "Whisper.", 4.7, 4.9, "Go", 5.2, 5.4, "ahead.", 5.4, 5.6)},
+		}},
+		{name: "an interim a wake past the cut", dropped: []timedText{
+			{From: 4.9, To: 5.5, Text: "Wispr, what time is it?", Words: words("Wispr,", 5.2, 5.3, "what", 5.3, 5.5)},
+		}, again: []timedText{
+			{From: 5.31, To: 5.6, Text: "Wispr, what time is it?", Final: true, Segment: 1, Words: words("Wispr,", 5.31, 5.4, "what", 5.4, 5.6)},
+		}},
+	} {
+		for _, position := range []bool{true, false} {
+			want := scoreTranscriptWake(tc.dropped, nil, nil, position).FalseWakes
+			if got := scoreTranscriptWake(append(slices.Clone(tc.dropped), tc.again...), []float64{5.0}, nil, position).FalseWakes; got != want {
+				t.Errorf("%s, position %t: false wakes=%d across the cut, want %d as with no drop", tc.name, position, got, want)
+			}
+		}
+	}
+}
+
 // TestMeasureTranscriptEndsUnknownAfterTooManyReconnects fails if a stream reconnects without
 // bound: one that drops a fourth time, after three reconnects, ends UNKNOWN.
 func TestMeasureTranscriptEndsUnknownAfterTooManyReconnects(t *testing.T) {
