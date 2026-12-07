@@ -131,6 +131,7 @@ type resettingDeepgram struct {
 	neverClose      map[string]bool // a stream's first connection does not answer CloseStream
 	untimedFinalize bool
 	noFinalizeReply bool // no reply to Finalize, and a normal close on CloseStream
+	closeAfterAudio bool // a normal close as soon as the audio reaches the corpus's end, before Finalize
 	finalAtEnd      bool
 	dialed          map[string]int
 	starts          map[string][]int // each connection's first corpus sample, in dial order
@@ -158,7 +159,7 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 		near := int(fake.lastFinal[mode] * local.SampleRate) // where a replacing connection should start
 		resetClose := n == 0 && fake.resetOnClose[mode]
 		hang := n == 0 && fake.neverClose[mode]
-		untimed, noReply, atEnd := fake.untimedFinalize, fake.noFinalizeReply, fake.finalAtEnd
+		untimed, noReply, atEnd, closeEarly := fake.untimedFinalize, fake.noFinalizeReply, fake.finalAtEnd, fake.closeAfterAudio
 		fake.mu.Unlock()
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -239,6 +240,10 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 				_ = c.WriteMessage(websocket.TextMessage, fakeDeepgramResult(timedText{From: finalTo, To: end, Text: "Okay.", Final: true,
 					Words: []timedWord{{From: end - .01, To: end, Text: "Okay."}}}, start))
 				finalTo = end
+			}
+			if closeEarly && heard >= reconnectFileStart(reconnectFiles) { // a normal close before Finalize
+				_ = c.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+				return
 			}
 			if dropAt >= 0 && heard >= dropAt {
 				reset()
@@ -431,13 +436,14 @@ func TestASeamCountsWhatTheOwningConnectionHeard(t *testing.T) {
 }
 
 // TestADroppedConnectionsInterimPastTheCutKeepsItsContext fails if a result of the dropped
-// connection that runs past the cut is scored on a cropped text, or for a wake that starts past the
-// cut (Sol's review of #253 at a610e294): Deepgram's interim results can end after the final that
-// follows them and revise its words' times, so the dropped connection's interims can cross the
-// cut. Its wakes are found in the whole result, and the cut decides only which of them it owns.
-// "Whisper isn't" cropped to "Whisper" would wake; "LINUX, Whisper. Go ahead." cropped to "LINUX,
-// Whisper." would not; and a wake that starts past the cut is the new connection's, which hears it
-// from the cut with its times revised. Each scores as with no drop.
+// connection that runs past the cut is scored on a cropped text, or loses or doubles a wake that
+// starts past the cut (Sol's reviews of #253 at a610e294 and 910fdfb7): Deepgram's interim results
+// can end after the final that follows them and revise its words' times, so the dropped
+// connection's interims can cross the cut. Its wakes are found in the whole result. "Whisper isn't"
+// cropped to "Whisper" would wake; "LINUX, Whisper. Go ahead." cropped to "LINUX, Whisper." would
+// not; a wake past the cut that the new connection hears again counts once; and "Hey, Whisper.
+// Sorry.", whose "Hey," lies before the cut, is a wake the new connection cannot hear, as it hears
+// only "Whisper. Sorry.". Each scores as with no drop, with no call there and with one.
 func TestADroppedConnectionsInterimPastTheCutKeepsItsContext(t *testing.T) {
 	words := func(spans ...any) []timedWord {
 		var w []timedWord
@@ -465,11 +471,23 @@ func TestADroppedConnectionsInterimPastTheCutKeepsItsContext(t *testing.T) {
 		}, again: []timedText{
 			{From: 5.31, To: 5.6, Text: "Wispr, what time is it?", Final: true, Segment: 1, Words: words("Wispr,", 5.31, 5.4, "what", 5.4, 5.6)},
 		}},
+		{name: "an interim a wake past the cut only with its context before it", dropped: []timedText{
+			{From: 4.6, To: 5.6, Text: "Hey, Whisper. Sorry.", Words: words("Hey,", 4.6, 4.8, "Whisper.", 5.1, 5.35, "Sorry.", 5.4, 5.6)},
+			{From: 4.6, To: 5.0, Text: "Hey,", Final: true, Words: words("Hey,", 4.6, 4.8)},
+		}, again: []timedText{
+			{From: 5.1, To: 5.6, Text: "Whisper. Sorry.", Final: true, Segment: 1, Words: words("Whisper.", 5.1, 5.35, "Sorry.", 5.4, 5.6)},
+		}},
 	} {
+		across := append(slices.Clone(tc.dropped), tc.again...)
+		call := []expectedCall{{From: tc.dropped[0].From, To: tc.dropped[0].To}}
 		for _, position := range []bool{true, false} {
 			want := scoreTranscriptWake(tc.dropped, nil, nil, position).FalseWakes
-			if got := scoreTranscriptWake(append(slices.Clone(tc.dropped), tc.again...), []float64{5.0}, nil, position).FalseWakes; got != want {
+			if got := scoreTranscriptWake(across, []float64{5.0}, nil, position).FalseWakes; got != want {
 				t.Errorf("%s, position %t: false wakes=%d across the cut, want %d as with no drop", tc.name, position, got, want)
+			}
+			want = scoreTranscriptWake(tc.dropped, nil, call, position).MissedCalls
+			if got := scoreTranscriptWake(across, []float64{5.0}, call, position).MissedCalls; got != want {
+				t.Errorf("%s, position %t, a call there: missed=%d across the cut, want %d as with no drop", tc.name, position, got, want)
 			}
 		}
 	}
@@ -608,21 +626,35 @@ func TestMeasureTranscriptCompletesAStreamDroppedAfterItsFinalResults(t *testing
 }
 
 // TestMeasureTranscriptEndsUnknownWhenDeepgramClosesWithoutFinalizing fails if a stream that
-// Deepgram closed normally after all the audio, with no reply to Finalize, counts as complete or
-// reconnects (Sol's review of #253 at ab1dacb1): no connection failed, and main rejects such a
-// stream, so it ends UNKNOWN as on main, with no final_drop and no reconnect, whether or not its
-// last final reaches the corpus's end.
+// Deepgram closed normally with no reply to Finalize counts as complete or reconnects (Sol's
+// reviews of #253 at ab1dacb1 and 910fdfb7): no connection failed, and main rejects such a stream,
+// so it ends UNKNOWN with main's message, with no final_drop and no reconnect. Deepgram closes after
+// CloseStream, or right after the last audio, before Finalize; each with and without a final
+// reaching the corpus's end.
 func TestMeasureTranscriptEndsUnknownWhenDeepgramClosesWithoutFinalizing(t *testing.T) {
-	for _, atEnd := range []bool{true, false} {
-		fake, host := startResettingDeepgram(t, nil)
-		fake.mu.Lock()
-		fake.noFinalizeReply, fake.finalAtEnd = true, atEnd
-		fake.mu.Unlock()
-		out, code := runReconnect(t, safeMeasureStatus(t), host)
-		if n, _ := fake.connections("on"); code != 1 || n != 1 || !strings.Contains(out, "\nUNKNOWN: deepgram stream ended before final completion\n") ||
-			strings.Contains(out, "final_drop ") || len(reconnectLines(out)) != 0 {
-			t.Fatalf("last final at the end %t: exit %d, %d connections:\n%s\nwant exit 1, one connection, main's UNKNOWN, no final_drop and no reconnect",
-				atEnd, code, n, out)
+	for _, early := range []bool{false, true} {
+		for _, atEnd := range []bool{true, false} {
+			fake, host := startResettingDeepgram(t, nil)
+			fake.mu.Lock()
+			fake.noFinalizeReply, fake.closeAfterAudio, fake.finalAtEnd = !early, early, atEnd
+			fake.mu.Unlock()
+			streamer := reconnectStreamer(host)
+			if early { // Deepgram's close reaches the socket before its Finalize goes out
+				wrapFirstOnSocket(streamer, func(s *deepgramSocket) measurementSocket { return finalizeLate{s} })
+			}
+			audio, calls := reconnectInputs(t)
+			var buf bytes.Buffer
+			code := runMeasureTranscriptFor([]string{"-status-url", safeMeasureStatus(t), "-audio", audio, "-calls", calls}, &buf, &buf, streamer)
+			out := buf.String()
+			mains := []string{"\nUNKNOWN: deepgram stream ended before final completion\n"}
+			if early { // main's message for a socket already closed at Finalize, or, closed after it, the same
+				mains = append(mains, "\nUNKNOWN: finalize Deepgram stream: deepgram socket closed\n")
+			}
+			asMain := slices.ContainsFunc(mains, func(m string) bool { return strings.Contains(out, m) })
+			if n, _ := fake.connections("on"); code != 1 || n != 1 || !asMain || strings.Contains(out, "final_drop ") || len(reconnectLines(out)) != 0 {
+				t.Fatalf("close before Finalize %t, last final at the end %t: exit %d, %d connections:\n%s\nwant exit 1, one connection, main's UNKNOWN, no final_drop and no reconnect",
+					early, atEnd, code, n, out)
+			}
 		}
 	}
 }
@@ -659,6 +691,35 @@ func (s finalizeFails) Finalize() error {
 	return errors.New("deepgram write: i/o timeout")
 }
 
+// finalizeLate is a real Deepgram socket whose Finalize goes out only after what Deepgram had sent
+// arrived, so a close Deepgram sent right after the last audio reaches the socket before Finalize.
+type finalizeLate struct{ *deepgramSocket }
+
+func (s finalizeLate) Finalize() error {
+	time.Sleep(200 * time.Millisecond)
+	return s.deepgramSocket.Finalize()
+}
+
+// wrapFirstOnSocket hands the keyterms-on stream's first socket of streamer to wrap.
+func wrapFirstOnSocket(streamer *liveTranscriptStreamer, wrap func(*deepgramSocket) measurementSocket) {
+	open := streamer.open
+	first := true
+	streamer.open = func(ctx context.Context, keyterms []string) (measurementSocketOpener, error) {
+		opener, err := open(ctx, keyterms)
+		if err != nil || len(keyterms) == 0 {
+			return opener, err
+		}
+		return func(ctx context.Context, callback api.LiveMessageCallback) (measurementSocket, error) {
+			socket, err := opener(ctx, callback)
+			if err != nil || !first {
+				return socket, err
+			}
+			first = false
+			return wrap(socket.(*deepgramSocket)), nil
+		}, nil
+	}
+}
+
 // TestMeasureTranscriptCompletesAStreamLocallyAbortedAfterItsFinalResults fails if a socket that
 // aborted itself, after all the corpus was sent and finalized, is taken for Deepgram's normal close
 // (Sol's review of #253 at d0b7bf73): its reader ends without a close cause, so the stream looks
@@ -683,22 +744,7 @@ func TestMeasureTranscriptCompletesAStreamLocallyAbortedAfterItsFinalResults(t *
 		fake.mu.Unlock()
 		streamer := reconnectStreamer(host)
 		if tc.failWrite {
-			open := streamer.open
-			first := true
-			streamer.open = func(ctx context.Context, keyterms []string) (measurementSocketOpener, error) {
-				opener, err := open(ctx, keyterms)
-				if err != nil || len(keyterms) == 0 {
-					return opener, err
-				}
-				return func(ctx context.Context, callback api.LiveMessageCallback) (measurementSocket, error) {
-					socket, err := opener(ctx, callback)
-					if err != nil || !first {
-						return socket, err
-					}
-					first = false
-					return finalizeFails{socket.(*deepgramSocket)}, nil
-				}, nil
-			}
+			wrapFirstOnSocket(streamer, func(s *deepgramSocket) measurementSocket { return finalizeFails{s} })
 		}
 		audio, calls := reconnectInputs(t)
 		var out bytes.Buffer

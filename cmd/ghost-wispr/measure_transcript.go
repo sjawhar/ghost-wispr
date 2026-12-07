@@ -613,10 +613,12 @@ func openTranscriptDeepgram(ctx context.Context, keyterms []string) (measurement
 // sent all the corpus, when Deepgram had replied to its Finalize or its last final ends at the
 // corpus's end, leaves no audio without a final result: no connection replaces it, and the stream
 // is complete, with the drop kept as its finalDrop. A replacement would send no audio, and Deepgram
-// need not reply to Finalize then. A stream Deepgram closed normally after all the corpus with no
-// reply to Finalize did not fail: it ends the run, as on main, and is not reconnected. A status
-// failure, a cancelled run or a file that cannot be read ends the run at once, as do a drop after
-// transcriptMaxReconnects reconnects and a second drop in a row whose cut is in the same file.
+// need not reply to Finalize then. A stream Deepgram closed with a normal close and no reply to
+// Finalize, at any point, did not fail: it ends the run, as on main, and is neither completed nor
+// reconnected; the socket says so (ClosedNormally), as its own aborts leave the stream's state the
+// same. A status failure, a cancelled run or a file that cannot be read ends the run at once, as
+// do a drop after transcriptMaxReconnects reconnects and a second drop in a row whose cut is in the
+// same file.
 func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []string, status *measurementStatus) (transcriptRun, error) {
 	if err := status.Check(true); err != nil {
 		return transcriptRun{}, err
@@ -661,12 +663,13 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 		if status.Err() != nil || ctx.Err() != nil || errors.As(err, &unreadable) {
 			return run, err
 		}
+		_, finalized, _ := results.state()
+		if socket.ClosedNormally() && !finalized { // Deepgram ended the stream itself, unfinalized
+			return run, err
+		}
 		cut := min(max(from, int(math.Round(results.finalTo()*local.SampleRate))), sentTo)
 		if end, known := corpus.end(); known && sentTo == end {
-			if errors.Is(err, errDeepgramClosedUnfinalized) { // Deepgram closed the stream itself, without finalizing it
-				return run, err
-			}
-			if _, finalized, _ := results.state(); finalized || cut == end {
+			if finalized || cut == end {
 				run.finalDrop = &transcriptReconnect{
 					SentTo: float64(sentTo) / local.SampleRate, Cut: float64(cut) / local.SampleRate, CutSample: cut, Error: err.Error(),
 				}
@@ -761,12 +764,14 @@ func (c *transcriptCorpus) send(ctx context.Context, socket measurementSocket, r
 }
 
 // measurementSocket is the part of a Deepgram socket a measurement drives:
-// deepgramSocket's audio writes, Finalize and closes.
+// deepgramSocket's audio writes, Finalize and closes, and whether Deepgram
+// closed the stream with a normal close before the socket aborted it.
 type measurementSocket interface {
 	io.Writer
 	Finalize() error
 	CloseGracefully(time.Duration) error
 	Close() error
+	ClosedNormally() bool
 }
 
 // measurementDeepgram is the Deepgram the recorder reaches: its config, for
@@ -903,19 +908,11 @@ func completeMeasurementStream(socket measurementSocket, stream *measurementStre
 	if err != nil {
 		return err
 	}
-	if closed && !final { // CloseGracefully returned nil: Deepgram closed the stream normally
-		return errDeepgramClosedUnfinalized
-	}
 	if !closed || !final {
 		return errors.New("deepgram stream ended before final completion")
 	}
 	return nil
 }
-
-// errDeepgramClosedUnfinalized is a stream Deepgram closed normally, the one close CloseGracefully
-// returns nil for, with no reply to Finalize: no connection failed, so the stream is no drop
-// (liveTranscriptStreamer.Stream), and it is incomplete as on main, with main's message.
-var errDeepgramClosedUnfinalized = errors.New("deepgram stream ended before final completion")
 
 // measurementStream is one measurement socket's completion: whether Deepgram
 // replied to Finalize (final) and closed the stream (closed), and the error

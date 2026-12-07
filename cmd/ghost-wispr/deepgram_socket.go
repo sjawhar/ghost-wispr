@@ -351,6 +351,12 @@ func (s *deepgramSocket) CloseGracefully(wait time.Duration) error {
 	return errDeepgramStreamIncomplete
 }
 
+// ClosedNormally reports whether Deepgram closed the stream with a normal close before the socket
+// aborted it: the socket's own aborts (a failed write, a close deadline) leave it false.
+func (s *deepgramSocket) ClosedNormally() bool {
+	return s.closedNormally.Load()
+}
+
 // UseStream hands the socket's messages on with stream, the stream its
 // results are timed in (transcribe.StreamedSocket), when its callback takes
 // one.

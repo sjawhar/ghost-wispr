@@ -47,23 +47,50 @@ type falseWake struct {
 
 // scoreTranscriptWake scores results against calls. cuts are the run's reconnects' cuts
 // (transcriptReconnect.Cut), in order: each result's wake is found in its whole text, and counts
-// only if its connection owns where the wake starts (owns). A new connection starts at the cut, so
-// it hears nothing its predecessor heard; Deepgram's interim results can run past the final that
-// follows them, so the dropped connection's can cross the cut, and a wake in one counts for it
-// only if it starts before the cut ("LINUX, Whisper. Go ahead." as a wake at "Whisper", "Whisper
-// isn't" as none). So a call or a false wake is counted once whichever connection heard it. With
-// no reconnect, cuts is empty and every wake counts.
+// when its connection owns where the wake starts (owns). A new connection starts at the cut, so it
+// hears nothing its predecessor heard. Deepgram's interim results can run past the final that
+// follows them, so the dropped connection's can cross the cut, and their wakes are found in context
+// too ("LINUX, Whisper. Go ahead." as a wake at "Whisper", "Whisper isn't" as none). A wake in one
+// that starts past the cut counts unless a later connection heard a wake within that result's span:
+// the new connection may hear the utterance again, or, without its context before the cut ("Hey,"
+// in "Hey, Whisper. Sorry."), not as a wake at all. So a call or a false wake is counted once
+// whichever connection heard it. With no reconnect, cuts is empty and every wake counts.
 func scoreTranscriptWake(results []timedText, cuts []float64, calls []expectedCall, position bool) wakeScore {
 	detector := transcript.New([]string{"Wispr", "Ghost Wispr"})
 	heard := make([]bool, len(calls))
 	falseWakeUntil := -1.0
 	var score wakeScore
 
-	for _, result := range results {
-		wakeFrom, wakeTo, found := wakeInterval(detector, result, position)
-		if !found || !owns(cuts, result.Segment, wakeFrom) {
+	type wake struct {
+		from, to float64
+		found    bool
+	}
+	wakes := make([]wake, len(results))
+	for i, result := range results {
+		wakes[i].from, wakes[i].to, wakes[i].found = wakeInterval(detector, result, position)
+	}
+	counts := func(i int) bool {
+		w, result := wakes[i], results[i]
+		if !w.found || owns(cuts, result.Segment, w.from) {
+			return w.found
+		}
+		if result.Segment >= len(cuts) || w.from < cuts[result.Segment] {
+			return false // before its connection's span: audio heard again, which a connection at the cut never hears
+		}
+		for j, later := range results { // past its connection's cut: counted unless a later connection heard a wake there
+			if later.Segment > result.Segment && wakes[j].found && owns(cuts, later.Segment, wakes[j].from) &&
+				wakes[j].from < result.To && result.From < wakes[j].to {
+				return false
+			}
+		}
+		return true
+	}
+
+	for r, result := range results {
+		if !counts(r) {
 			continue
 		}
+		wakeFrom, wakeTo := wakes[r].from, wakes[r].to
 		matched := -1
 		for i, call := range calls {
 			if wakeFrom < call.To && call.From < wakeTo {
