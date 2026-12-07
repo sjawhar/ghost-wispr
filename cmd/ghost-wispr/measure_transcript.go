@@ -609,13 +609,14 @@ func openTranscriptDeepgram(ctx context.Context, keyterms []string) (measurement
 // connection, its results are kept, and, after redial, a new connection starts at the dropped
 // connection's cut, the corpus sample nearest the end of the last final result it returned
 // (transcriptReconnect), inside its file: it hears nothing its predecessor heard, its results are
-// timed from the cut, and it owns the corpus from the cut on. A drop after the connection had sent
-// all the corpus, when Deepgram had replied to its Finalize or its last final ends at the corpus's
-// end, leaves no audio without a final result: no connection replaces it, and the stream is
-// complete, with the drop kept as its finalDrop. A replacement would send no audio, and Deepgram
-// need not reply to Finalize then. A status failure, a cancelled run or a file that cannot be read
-// ends the run at once, as do a drop after transcriptMaxReconnects reconnects and a second drop in
-// a row whose cut is in the same file.
+// timed from the cut, and it owns the corpus from the cut on. A connection that failed after it had
+// sent all the corpus, when Deepgram had replied to its Finalize or its last final ends at the
+// corpus's end, leaves no audio without a final result: no connection replaces it, and the stream
+// is complete, with the drop kept as its finalDrop. A replacement would send no audio, and Deepgram
+// need not reply to Finalize then. A stream Deepgram closed normally after all the corpus with no
+// reply to Finalize did not fail: it ends the run, as on main, and is not reconnected. A status
+// failure, a cancelled run or a file that cannot be read ends the run at once, as do a drop after
+// transcriptMaxReconnects reconnects and a second drop in a row whose cut is in the same file.
 func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []string, status *measurementStatus) (transcriptRun, error) {
 	if err := status.Check(true); err != nil {
 		return transcriptRun{}, err
@@ -662,7 +663,11 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 		}
 		cut := min(max(from, int(math.Round(results.finalTo()*local.SampleRate))), sentTo)
 		if end, known := corpus.end(); known && sentTo == end {
-			if _, finalized, _ := results.state(); finalized || cut == end {
+			closed, finalized, failure := results.state()
+			if closed && failure == nil { // Deepgram closed the stream itself, without finalizing it
+				return run, err
+			}
+			if finalized || cut == end {
 				run.finalDrop = &transcriptReconnect{
 					SentTo: float64(sentTo) / local.SampleRate, Cut: float64(cut) / local.SampleRate, CutSample: cut, Error: err.Error(),
 				}

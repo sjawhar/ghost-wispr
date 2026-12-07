@@ -128,6 +128,7 @@ type resettingDeepgram struct {
 	drops           map[string][]float64
 	resetOnClose    map[string]bool
 	untimedFinalize bool
+	noFinalizeReply bool // no reply to Finalize, and a normal close on CloseStream
 	finalAtEnd      bool
 	dialed          map[string]int
 	starts          map[string][]int // each connection's first corpus sample, in dial order
@@ -154,7 +155,7 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 		}
 		near := int(fake.lastFinal[mode] * local.SampleRate) // where a replacing connection should start
 		resetClose := n == 0 && fake.resetOnClose[mode]
-		untimed, atEnd := fake.untimedFinalize, fake.finalAtEnd
+		untimed, noReply, atEnd := fake.untimedFinalize, fake.noFinalizeReply, fake.finalAtEnd
 		fake.mu.Unlock()
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -177,7 +178,7 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 			}
 			if kind == websocket.TextMessage {
 				switch {
-				case strings.Contains(string(message), `"Finalize"`) && received > 0:
+				case strings.Contains(string(message), `"Finalize"`) && received > 0 && !noReply:
 					heard := start + float64(received)/local.SampleRate
 					reply := fmt.Appendf(nil, `{"type":"Results","is_final":true,"from_finalize":true,"start":%.6f,"duration":%.6f,"channel":{"alternatives":[{"transcript":""}]}}`,
 						finalTo-start, heard-finalTo)
@@ -596,6 +597,47 @@ func TestMeasureTranscriptCompletesAStreamDroppedAfterItsFinalResults(t *testing
 		secondCode := runMeasureTranscriptFor([]string{"-calls", calls, "-saved", saved}, &second, &second, nil)
 		if secondCode != gotCode || second.String() != got {
 			t.Fatalf("%s: rescored = exit %d:\n%s\nwant exit %d:\n%s", tc.name, secondCode, second.String(), gotCode, got)
+		}
+	}
+}
+
+// TestMeasureTranscriptEndsUnknownWhenDeepgramClosesWithoutFinalizing fails if a stream that
+// Deepgram closed normally after all the audio, with no reply to Finalize, counts as complete or
+// reconnects (Sol's review of #253 at ab1dacb1): no connection failed, and main rejects such a
+// stream, so it ends UNKNOWN as on main, with no final_drop and no reconnect, whether or not its
+// last final reaches the corpus's end.
+func TestMeasureTranscriptEndsUnknownWhenDeepgramClosesWithoutFinalizing(t *testing.T) {
+	for _, atEnd := range []bool{true, false} {
+		fake, host := startResettingDeepgram(t, nil)
+		fake.mu.Lock()
+		fake.noFinalizeReply, fake.finalAtEnd = true, atEnd
+		fake.mu.Unlock()
+		out, code := runReconnect(t, safeMeasureStatus(t), host)
+		if n, _ := fake.connections("on"); code != 1 || n != 1 || !strings.Contains(out, "\nUNKNOWN: deepgram stream ended before final completion\n") ||
+			strings.Contains(out, "final_drop ") || len(reconnectLines(out)) != 0 {
+			t.Fatalf("last final at the end %t: exit %d, %d connections:\n%s\nwant exit 1, one connection, main's UNKNOWN, no final_drop and no reconnect",
+				atEnd, code, n, out)
+		}
+	}
+}
+
+// TestAWakeAcrossTheCutCountsOnce fails if "Ghost Wispr" said across the cut, "Ghost" in the
+// dropped connection's last final and "Wispr" at the new connection's start, counts other than
+// once: as the call it is, or, with no call there, as one false wake.
+func TestAWakeAcrossTheCutCountsOnce(t *testing.T) {
+	results := []timedText{
+		{From: 4.6, To: 5.0, Text: "Let me ask. Ghost", Final: true, Words: []timedWord{
+			{From: 4.6, To: 4.7, Text: "Let"}, {From: 4.7, To: 4.8, Text: "me"}, {From: 4.8, To: 4.9, Text: "ask."}, {From: 4.9, To: 5.0, Text: "Ghost"}}},
+		{From: 5.0, To: 5.4, Text: "Wispr, status?", Final: true, Segment: 1, Words: []timedWord{
+			{From: 5.0, To: 5.2, Text: "Wispr,"}, {From: 5.2, To: 5.4, Text: "status?"}}},
+	}
+	cuts := []float64{5.0}
+	for _, position := range []bool{true, false} {
+		if score := scoreTranscriptWake(results, cuts, []expectedCall{{From: 4.9, To: 5.4}}, position); score.MissedCalls != 0 || score.FalseWakes != 0 {
+			t.Errorf("position %t, a call across the cut: missed=%d false wakes=%d, want it heard once", position, score.MissedCalls, score.FalseWakes)
+		}
+		if score := scoreTranscriptWake(results, cuts, nil, position); score.FalseWakes != 1 {
+			t.Errorf("position %t, no call: false wakes=%d, want 1", position, score.FalseWakes)
 		}
 	}
 }
