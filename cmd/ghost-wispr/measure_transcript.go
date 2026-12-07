@@ -684,9 +684,13 @@ func (s *liveTranscriptStreamer) Stream(ctx context.Context, files, keyterms []s
 		if end, known := corpus.end(); known && sentTo == end {
 			if finalized || finalEnd == end {
 				// A failed stream did not reach completeMeasurementStream's status read after the
-				// close: read it now, as for a stream that closed cleanly; a failure ends the run.
+				// close: read it now, as for a stream that closed cleanly; a failure ends the run,
+				// and so does a cancellation during the read, as after a clean close.
 				if err := status.Check(true); err != nil {
 					return run, err
+				}
+				if ctx.Err() != nil {
+					return run, ctx.Err()
 				}
 				run.finalDrop = &transcriptReconnect{
 					SentTo: float64(sentTo) / local.SampleRate, Cut: float64(finalEnd) / local.SampleRate, CutSample: finalEnd, Error: err.Error(),

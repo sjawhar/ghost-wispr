@@ -706,6 +706,43 @@ func TestMeasureTranscriptReadsTheStatusBeforeAFinalDrop(t *testing.T) {
 	}
 }
 
+// TestMeasureTranscriptDoesNotCompleteAStreamCancelledAtItsLastStatusRead fails if a stream whose
+// context is cancelled during the fresh status read before a final drop counts as complete (Sol's
+// review of #253 at 593891be): the keyterms-on stream's first connection is reset on CloseStream
+// after Deepgram's reply to Finalize, and the recorder, still safe, answers the next status read
+// as the stream's context is cancelled. With a clean close, the control, the same cancellation
+// during completeMeasurementStream's read after the close leaves the stream incomplete, with the
+// cancellation as its error, as on main. Both end so, with no final drop and no reconnect.
+func TestMeasureTranscriptDoesNotCompleteAStreamCancelledAtItsLastStatusRead(t *testing.T) {
+	audio, _ := reconnectInputs(t)
+	files, err := filepath.Glob(filepath.Join(audio, "*.wav"))
+	if err != nil || len(files) != reconnectFiles {
+		t.Fatalf("corpus files %v (%v), want %d", files, err, reconnectFiles)
+	}
+	for _, reset := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		var closing atomic.Bool
+		status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if closing.Load() {
+				cancel()
+			}
+			_, _ = w.Write([]byte(`{"paused":true,"capturing":false,"active_session_id":""}`))
+		}))
+		t.Cleanup(status.Close)
+		fake, host := startResettingDeepgram(t, nil)
+		fake.mu.Lock()
+		fake.resetOnClose["on"] = reset
+		fake.onCloseStream = func(string) { closing.Store(true) }
+		fake.mu.Unlock()
+		run, err := reconnectStreamer(host).Stream(ctx, files, transcriptKeyterms(true), newMeasurementStatus(status.URL))
+		cancel()
+		if !closing.Load() || !errors.Is(err, context.Canceled) || run.final || run.finalDrop != nil || len(run.reconnects) != 0 {
+			t.Fatalf("reset on close %t: CloseStream reached %t; err=%v final=%t final_drop=%v reconnects=%d; want the cancellation, incomplete, no final drop and no reconnect",
+				reset, closing.Load(), err, run.final, run.finalDrop, len(run.reconnects))
+		}
+	}
+}
+
 // TestMeasureTranscriptEndsUnknownWhenDeepgramClosesWithoutFinalizing fails if a stream that
 // Deepgram closed normally with no reply to Finalize counts as complete or reconnects (Sol's
 // reviews of #253 at ab1dacb1, 910fdfb7 and f27e1da6): no connection failed, and main rejects such
