@@ -102,12 +102,20 @@ type phrase struct {
 // openers are words a call may start with before the phrase.
 var openers = map[string]bool{"hey": true, "hi": true, "ok": true, "okay": true, "so": true, "um": true, "uh": true, "and": true}
 
+// addressOpeners are the openers that address someone: after one, a sound-alike spelling that
+// closes its sentence ("Hey, Whisper.") is said to Wispr, so it is a call whatever follows
+// (dispatch://INFRA-4592 R4). Without one, "Whisper." needs a call word next: the office's
+// "Whisper. No. Oh, yeah," of 2026-11-27 was no call, and the Supervisor holds such a final for a
+// request (internal/voice, misheardHold).
+var addressOpeners = map[string]bool{"hey": true, "hi": true, "ok": true, "okay": true}
+
 // soundsLike lists the spellings Deepgram gives the name when it does not
 // write it as configured, "Lispr" among them on 2026-11-21. They count only
-// when the word ends in a comma or the text ends, or a question or request
-// word follows, since "whisper" is also an ordinary word. "Mister" and the
-// like, which Deepgram also wrote for the name, are a person's address and
-// never count.
+// when the word ends in a comma or the text ends, a question or request word
+// follows, or it closes its sentence after an opener that addresses someone
+// ("Hey, Whisper."), since "whisper" is also an ordinary word. "Mister" and
+// the like, which Deepgram also wrote for the name, are a person's address
+// and never count.
 var soundsLike = map[string][]string{
 	"wispr": {"whisper", "wisper", "whispr", "wispa", "whispa", "lispr"},
 }
@@ -123,12 +131,15 @@ var commaOnly = map[string]bool{"lispr": true}
 // heard as "Mister", "Miss Burr" and "Lispr".
 var keytermsLike = map[string]string{"wispr": "Whisper"}
 
-// callWords may follow a sound-alike spelling of the name in a call.
+// callWords may follow a sound-alike spelling of the name in a call: the words a question puts
+// first, and the verbs of the requests Wispr takes.
 var callWords = map[string]bool{
 	"what": true, "what's": true, "whats": true, "who": true, "who's": true, "where": true, "when": true,
 	"why": true, "how": true, "is": true, "are": true, "can": true, "could": true, "would": true, "will": true,
 	"tell": true, "go": true, "stop": true, "please": true, "do": true, "does": true, "did": true,
 	"any": true, "give": true, "read": true, "ask": true, "find": true, "be": true, "never": true,
+	"which": true, "has": true, "have": true, "should": true, "summarize": true, "summarise": true,
+	"remind": true, "list": true, "check": true, "note": true, "post": true, "send": true, "show": true,
 }
 
 // New returns a Detector for phrases, such as "Wispr" and "Ghost Wispr".
@@ -175,15 +186,15 @@ func (d *Detector) Find(text string) (Match, bool) {
 		if !start {
 			continue
 		}
-		at := i
+		at, addressed := i, false
 		if openers[normalise(tokens[i])] && !endsSentence(tokens[i]) && i+1 < len(tokens) {
-			at = i + 1
+			at, addressed = i+1, addressOpeners[normalise(tokens[i])]
 		}
-		if m, ok := d.matchAt(tokens, at); ok {
+		if m, ok := d.matchAt(tokens, at, addressed); ok {
 			return m, true
 		}
 		for at := i + 1; widen && at <= i+2 && at < len(tokens) && strings.HasSuffix(tokens[at-1], ","); at++ {
-			if m, ok := d.matchAt(tokens, at); ok && setOff(tokens, m) && CommandOf(m.Rest) == GoAhead {
+			if m, ok := d.matchAt(tokens, at, false); ok && setOff(tokens, m) && CommandOf(m.Rest) == GoAhead {
 				return m, true
 			}
 		}
@@ -229,8 +240,9 @@ func QuoteAt(text string, i, size int) bool {
 // inWord reports whether r is a letter or a digit.
 func inWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
 
-// matchAt matches a phrase starting at tokens[at].
-func (d *Detector) matchAt(tokens []string, at int) (Match, bool) {
+// matchAt matches a phrase starting at tokens[at]; addressed is whether an
+// opener that addresses someone comes right before it (addressOpeners).
+func (d *Detector) matchAt(tokens []string, at int, addressed bool) (Match, bool) {
 	for _, p := range d.phrases {
 		if at+len(p.words) > len(tokens) {
 			continue
@@ -256,7 +268,7 @@ func (d *Detector) matchAt(tokens []string, at int) (Match, bool) {
 		case exact:
 		case strict && !strings.HasSuffix(tokens[last], ",") && len(rest) > 0:
 			continue
-		case !callFollows(tokens[last], rest):
+		case !callFollows(tokens[last], rest, addressed):
 			continue
 		}
 		return Match{Phrase: p.text, Rest: strings.Join(rest, " ")}, true
@@ -289,9 +301,11 @@ func soundsLikeWord(got, want string) bool {
 }
 
 // callFollows reports whether a sound-alike spelling ending in last reads as
-// a call: a comma after it, nothing after it, or a call word next.
-func callFollows(last string, rest []string) bool {
-	if strings.HasSuffix(last, ",") || len(rest) == 0 {
+// a call: a comma after it, nothing after it, a call word next, or, after an
+// opener that addresses someone (addressed), the name closing its sentence
+// ("Hey, Whisper. Summarize …").
+func callFollows(last string, rest []string, addressed bool) bool {
+	if strings.HasSuffix(last, ",") || len(rest) == 0 || addressed && endsSentence(last) {
 		return true
 	}
 	return callWords[normalise(rest[0])]
