@@ -2397,7 +2397,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     (`cut_sample`), the file it is in, the audio the new connection is to send again
     (`resend_seconds`), and the error. The audio hours stay the corpus's. What a reconnect cannot
     recover is a result the dropped connection never delivered whose wake starts before the cut:
-    the connection that heard it is gone. A connection that fails after it had sent all the corpus,
+    the connection that heard it is gone. A connection that fails (a reset, a failed write, or a
+    close that Deepgram does not answer in 10 s) after it had sent all the corpus,
     once Deepgram had replied to its Finalize or its last final reached the corpus's end, leaves no
     audio without a final result: no connection replaces it, the stream counts as complete, and a
     `final_drop` line records it (the corpus second sent to, the cut, `cut_sample`, the error). A
