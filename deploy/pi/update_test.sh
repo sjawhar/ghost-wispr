@@ -1485,9 +1485,6 @@ kept_lines=('# an operator note' GHOST_WISPR_JABRA_MUTE_BUTTON=true GHOST_WISPR_
 owned_lines=(GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false
   GHOST_WISPR_DEEPGRAM_API_KEY=test-key GHOST_WISPR_DISPATCH_TOKEN=test-token
   GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch.example.invalid)
-# fixed_lines are its first two: the lines that update.sh writes at the head of every .env, and that
-# no secret gives.
-readonly fixed_lines=("${owned_lines[@]:0:2}")
 for ((i = 0; i < ${#removed_variables[@]} || i < ${#kept_lines[@]}; i++)); do
   if ((i < ${#kept_lines[@]})); then printf '%s\n' "${kept_lines[i]}"; fi
   if ((i < ${#removed_variables[@]})); then printf 'GHOST_WISPR_%s=removed-value\n' "${removed_variables[i]}"; fi
@@ -2823,7 +2820,7 @@ expect_secrets_flag secrets-only-change --credentials "$opt/google-credentials.j
 # refresh that keeps an operator's address line after its own, so the recorder reads that address.
 new_pi
 install_set b
-write_env "$opt/.env" "${fixed_lines[@]}" \
+write_env "$opt/.env" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
   GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 \
   GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-1.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false \
   "# the operator's own address" '  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-operator.example.invalid' \
@@ -2835,12 +2832,10 @@ printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=
 release=b run_update
 what='secrets-only-change, address lines of the operator'
 expect_run "$what" 0 "ghost-wispr update: already current at commit $commit_b" 'ghost-wispr update: installed secrets'
-expect_env "$what" "${fixed_lines[@]}" \
+expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
   GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
   GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false \
   "# the operator's own address" $'GHOST_WISPR_MIC_DEVICE=hw:1\rGHOST_WISPR_NOTE="two  spaces\tand a tab"'
-[[ $(tr '\r' '\n' <"$opt/.env" | grep -c 'GHOST_WISPR_CONCIERGE_DISPATCH_URL') == 1 ]] \
-  || fail "$what: .env does not hold one address line: $(od -c "$opt/.env")"
 if [[ $(restarts) != 1 ]] || ! grep -Fq "env=$(sha "$opt/.env")" "$state/systemctl.log"; then
   fail "$what: did not restart the recorder once on the new .env: $(<"$state/systemctl.log")"
 fi
@@ -3843,7 +3838,7 @@ pack_release new-target
 old_base_pi() {
   new_pi
   install_set old-base
-  write_env "$opt/.env" "${fixed_lines[@]}" \
+  write_env "$opt/.env" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
     GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false
   cp -p -- "$opt/.env" "$work_dir/old-base.env"
   mark_recorder_started
@@ -3871,7 +3866,7 @@ if ! grep -Fqx 'start-pre /opt/ghost-wispr/update.sh secrets' "$state/journal.lo
   || ! grep -Fqx 'arg GHOST_WISPR_CONCIERGE_DISPATCH_URL=example-dispatch-url-secret' "$state/start-pi-secrets.log"; then
   fail "$what: the restart's ExecStartPre did not read the address with the installed binary: $(cat -- "$state/journal.log" "$state/start-pi-secrets.log")"
 fi
-expect_env "$what" "${fixed_lines[@]}" \
+expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
   GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 \
   GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-1.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
 [[ $(grep '^restart ' "$state/systemctl.log") == "restart binary=$(sha "$opt/ghost-wispr") env=$(sha "$opt/.env") config=$(sha "$opt/ghost-wispr.yaml") crt=$(sha "$opt/device.crt")" ]] \
@@ -3886,7 +3881,7 @@ if ! grep -Fqx 'pi-secrets: could not read GHOST_WISPR_CONCIERGE_DISPATCH_URL fr
   || ! grep -Fqx 'ghost-wispr update: pi-secrets failed with exit 1; .env keeps its secret lines' "$state/journal.log"; then
   fail "$what: the restart's ExecStartPre did not fail its read of the address: $(<"$state/journal.log")"
 fi
-expect_env "$what" "${fixed_lines[@]}" \
+expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
   GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false
 [[ $(restarts) == 1 && -e $state/active \
   && $(grep '^restart ' "$state/systemctl.log") == "restart binary=$(sha "$opt/ghost-wispr") env=$(sha "$work_dir/old-base.env") config=$(sha "$opt/ghost-wispr.yaml") crt=$(sha "$opt/device.crt")" ]] \

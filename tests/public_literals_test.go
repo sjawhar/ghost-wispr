@@ -24,6 +24,7 @@ var companyLiterals = []string{
 	"8052409" + "12354",
 	"envoy-ghostwispr" + "-signing-secret",
 	"ghost-wispr-device" + "-certificate",
+	"ghost-wispr-dispatch" + "-url",
 	"operator-only-ghost" + "-wispr",
 	"1148810755" + "58003314337",
 	"TWbBfz7fqc11" + "CNTRL-kX7aTA7yJt11CNTRL",

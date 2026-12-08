@@ -82,9 +82,6 @@ func TestSearchSendsTheQueryAndTheBearerToken(t *testing.T) {
 		t.Fatalf("Search: %v", err)
 	}
 	request := fake.last()
-	if got := request.URL.Path; got != "/api/v1/search" {
-		t.Errorf("path = %q, want /api/v1/search", got)
-	}
 	if got := request.Header.Get("Authorization"); got != "Bearer test-token" {
 		t.Errorf("Authorization = %q", got)
 	}

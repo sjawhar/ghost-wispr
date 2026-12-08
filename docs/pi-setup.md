@@ -182,11 +182,11 @@ reached the Pi (above).
     tr -d '\n' | shasum -a 256)
 ```
 
-A Pi on a release from before this secret gets Dispatch's address with no hand step. That
-release's `update.sh` reads the two credentials alone; the nightly update installs the new release
-while the recorder is free, as it installs any release. The first start of the recorder after that
-install runs the new release's `update.sh secrets` before the recorder starts, and that run reads
-the address too, so the recorder starts on a `.env` that holds it.
+A Pi on a release from before `ghost-wispr-dispatch-url` gets Dispatch's address with no hand step.
+That release's `update.sh` reads the two credentials alone; the nightly update installs the new
+release while the recorder is free, as it installs any release. The first start of the recorder
+after that install runs the new release's `update.sh secrets` before the recorder starts, and that
+run reads the address too, so the recorder starts on a `.env` that holds it.
 
 To go back to an earlier address, change nothing on the Pi: no hand edit of `.env` and no forced
 restart. theorem-labs/agent-infra keeps the secret's older versions, and a reviewed change there

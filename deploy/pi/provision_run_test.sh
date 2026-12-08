@@ -1789,15 +1789,11 @@ real_provision a
 expect_ran 'release a on a new Pi'
 update_journaled "ghost-wispr update: installed commit $commit_a" || fail "the update did not install release a: $(<"$work_dir/journal")"
 [[ $(head -n 1 "$deploy/deploy.verified") == "commit $commit_a" ]] || fail "deploy.verified does not name release a: $(<"$deploy/deploy.verified")"
-# The update wrote .env's five lines, in order: the listen address (update_test.sh checks its
-# value), the certificate switch, and one line for each secret pi-secrets read, Dispatch's address
-# the last.
-if [[ $(head -n 1 "$deploy/.env") != GHOST_WISPR_ADDR=* ]] \
-  || ! diff <(printf '%s\n' GOOGLE_API_USE_CLIENT_CERTIFICATE=false GHOST_WISPR_DEEPGRAM_API_KEY=test-key \
-    GHOST_WISPR_DISPATCH_TOKEN=test-token GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch.example.invalid) \
-    <(tail -n +2 "$deploy/.env") >&2; then
-  fail "the update did not write the five lines of .env it owns, in order (diff above): $(<"$deploy/.env")"
-fi
+# The update wrote .env's five lines, in order: the listen address, the certificate switch, and one
+# line for each secret pi-secrets read, Dispatch's address the last.
+diff <(printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false GHOST_WISPR_DEEPGRAM_API_KEY=test-key \
+  GHOST_WISPR_DISPATCH_TOKEN=test-token GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch.example.invalid) "$deploy/.env" >&2 \
+  || fail "the update did not write the five lines of .env it owns, in order (diff above): $(<"$deploy/.env")"
 release_a=$(installed_set)
 [[ $release_a != *missing* && $release_a == *"answers $commit_a" ]] || fail "release a is not installed whole: $release_a"
 real_provision a
