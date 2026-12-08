@@ -20,13 +20,14 @@ readonly pi="$work_dir/pi"
 readonly opt="$pi/opt" units="$pi/units" root="$pi/root" state="$pi/state" device_key="$pi/key.pem"
 readonly releases="$work_dir/releases" bin="$work_dir/bin" timeout_bin="$work_dir/timeout-bin" fakes="$work_dir/fakes"
 
-# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), and those of GPT-6.1 Sol's
-# reviews of #212, durable-writes, power-cut and half-replaced-updater, each of which begin names.
+# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), those of GPT-6.1 Sol's
+# reviews of #212, durable-writes, power-cut and half-replaced-updater, and old-updater-first-start
+# (dispatch://INFRA-5892), each of which begin names.
 readonly case_names=(whole-set system-files-unchanged env-lines local-settings-untouched override-refused
   drop-in-refused rollback-whole-set journald-activation partial-install same-commit-different-set transition
   no-binary-yet prev-copy-by-rename busy-session busy-call busy-during-download held-link-versions bad-manifest
   secrets-only-change secrets-read-fails pi-secrets-hangs certificate release-and-certificate secrets-mode
-  drift launcher half-replaced-updater unit-limits durable-writes power-cut)
+  drift launcher half-replaced-updater old-updater-first-start unit-limits durable-writes power-cut)
 current_case=setup
 ran_cases=' '
 
@@ -938,6 +939,7 @@ PI_GCP_PROJECT=example-project
 PI_CERTIFICATE_SECRET=example-device-certificate
 PI_DEEPGRAM_SECRET=example-deepgram-secret
 PI_DISPATCH_TOKEN_SECRET=example-dispatch-token-secret
+PI_DISPATCH_URL_SECRET=example-dispatch-url-secret
 EOF
 }
 
@@ -1065,8 +1067,9 @@ record_verified() {
 
 # new_pi makes an empty fake Pi: the recorder's unit active and idle, the device key, the credential
 # file and the installed certificate, Serve as the repository's serve.conf sets it, a user manager
-# that sets no override, the fake pi-secrets answering the secret values of the default .env, a
-# machine id, and a fake journald (PID 100) that has logged no usage line.
+# that sets no override, the fake pi-secrets answering the secret values of the default .env (the
+# Deepgram key, the Dispatch token and Dispatch's address, a neutral one), a machine id, and a fake
+# journald (PID 100) that has logged no usage line.
 new_pi() {
   stop_busy_binary
   rm -rf -- "${pi:?}"
@@ -1083,7 +1086,8 @@ new_pi() {
     "$state/clock-synchronized" "$state/status-reads.log"
   serve_json_for "$repo_root/deploy/pi/files/serve.conf" >"$state/serve.json"
   printf '{"Self":{"DNSName":"ghost-wispr.example-tailnet.ts.net."}}\n' >"$state/self.json"
-  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 >"$state/secrets"
+  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 \
+    GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-1.example.invalid >"$state/secrets"
   echo 1000 >"$state/clock"
 }
 
@@ -1113,7 +1117,7 @@ written_after_start() {
 
 # install_set NAME [DRIVE] puts release NAME's deploy set in place on the fake Pi as update.sh
 # leaves a set it installed and verified: each file where C2 puts it, the config rendered with the
-# shared drive DRIVE when given, an .env of the four owned lines and one operator line, the
+# shared drive DRIVE when given, an .env of the five owned lines and one operator line, the
 # bootstrap files as provision.sh installs them, deploy.verified naming the set, the fake journald
 # restarted and flushed on the installed journald setting, so its usage line shows it, and the
 # recorder running the installed binary, started after each of these files was written.
@@ -1127,7 +1131,8 @@ install_set() {
   fi
   install -m 0755 -- "$releases/$name/ghost-wispr-linux-arm64" "$opt/ghost-wispr"
   write_env "$opt/.env" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-    GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+    GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 \
+    GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-1.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
   record_verified "$name"
   GHOST_WISPR_SYSTEM_ROOT=$root "$fakes/journald" "$state/journald" apply
   cp -- "$opt/ghost-wispr" "$state/running-image"
@@ -1471,14 +1476,18 @@ done
 
 begin env-lines
 # env_kept_lines, pi-lib.sh's .env filter, keeps every line of a deployed .env in order, comments
-# included, but the four lines update.sh owns (C3) and the variables Ghost Wispr no longer reads,
+# included, but the five lines update.sh owns (C3) and the variables Ghost Wispr no longer reads,
 # each of which would warn at every start. It keeps the role overrides that share words with removed
 # ones, and the operator's Jabra button line (docs/pi-setup.md).
 kept_lines=('# an operator note' GHOST_WISPR_JABRA_MUTE_BUTTON=true GHOST_WISPR_TTS_VOICE=Kore
   GHOST_WISPR_TTS_MODEL=vertex/tts-1 GHOST_WISPR_EMBEDDING_MODEL=vertex/embed-1
   GHOST_WISPR_BATCH_TRANSCRIPTION_MODEL=deepgram/nova-3 GHOST_WISPR_VOICE_ENGINE=tts)
 owned_lines=(GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false
-  GHOST_WISPR_DEEPGRAM_API_KEY=test-key GHOST_WISPR_DISPATCH_TOKEN=test-token)
+  GHOST_WISPR_DEEPGRAM_API_KEY=test-key GHOST_WISPR_DISPATCH_TOKEN=test-token
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch.example.invalid)
+# fixed_lines are its first two: the lines that update.sh writes at the head of every .env, and that
+# no secret gives.
+readonly fixed_lines=("${owned_lines[@]:0:2}")
 for ((i = 0; i < ${#removed_variables[@]} || i < ${#kept_lines[@]}; i++)); do
   if ((i < ${#kept_lines[@]})); then printf '%s\n' "${kept_lines[i]}"; fi
   if ((i < ${#removed_variables[@]})); then printf 'GHOST_WISPR_%s=removed-value\n' "${removed_variables[i]}"; fi
@@ -1494,31 +1503,46 @@ fi
 # recorder's environment comes from: past leading spaces and tabs, with spaces or tabs before the =,
 # and after a carriage return, which ends a line as a line feed does. systemd keeps a variable's
 # last value, so an indented GHOST_WISPR_ADDR=0.0.0.0:8080 kept after update.sh's own line would
-# have the recorder listen past loopback, and an indented old key would be the key it uses. A
-# comment, and a line inside another variable's quoted value, set nothing and stay. Breaks they
-# catch: a filter that reads a line from its first byte, so an indented or a CR-joined line of an
-# owned or a removed variable stays; one that reads each line alone, so it drops a line of a quoted
-# value, and the lines after it then join that value.
+# have the recorder listen past loopback, an indented old key would be the key it uses, and an
+# indented or a CR-joined address of Dispatch would be the one the Concierge reads. A comment, and a
+# line inside another variable's quoted value, set nothing and stay. Breaks they catch: a filter
+# that reads a line from its first byte, so an indented or a CR-joined line of an owned or a
+# removed variable stays; one that reads each line alone, so it drops a line of a quoted value, and
+# the lines after it then join that value.
 printf '%s\n' '# an operator note' '  GHOST_WISPR_ADDR=0.0.0.0:8080' $'\tGHOST_WISPR_DEEPGRAM_API_KEY=dg-old' \
-  'GHOST_WISPR_DISPATCH_TOKEN =tok-old' $' GHOST_WISPR_GCP_PROJECT\t= old-project' \
+  'GHOST_WISPR_DISPATCH_TOKEN =tok-old' '  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-indented.example.invalid' \
+  $' GHOST_WISPR_GCP_PROJECT\t= old-project' \
   $'GHOST_WISPR_MIC_DEVICE=hw:1\rGHOST_WISPR_ADDR=0.0.0.0:9090' '  # GHOST_WISPR_ADDR=0.0.0.0:7070, a comment' \
+  $'GHOST_WISPR_TTS_VOICE=Kore\rGHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-joined.example.invalid' \
   'GHOST_WISPR_NOTE="a note' 'GHOST_WISPR_ADDR=inside the note"' 'GHOST_WISPR_JABRA_MUTE_BUTTON=true' >"$work_dir/indented.env"
 lib env_kept_lines "$work_dir/indented.env" >"$work_dir/kept.env" || fail 'env_kept_lines refused an .env with indented lines'
-# The CR-joined line keeps the microphone setting and its CR, which ends it as before.
+# Each CR-joined line keeps the setting before its CR, and that CR, which ends it as before.
 printf '%s' '# an operator note' $'\n' 'GHOST_WISPR_MIC_DEVICE=hw:1' $'\r' '  # GHOST_WISPR_ADDR=0.0.0.0:7070, a comment' \
-  $'\n' 'GHOST_WISPR_NOTE="a note' $'\n' 'GHOST_WISPR_ADDR=inside the note"' $'\n' 'GHOST_WISPR_JABRA_MUTE_BUTTON=true' \
-  $'\n' >"$work_dir/kept.want"
+  $'\n' 'GHOST_WISPR_TTS_VOICE=Kore' $'\r' 'GHOST_WISPR_NOTE="a note' $'\n' 'GHOST_WISPR_ADDR=inside the note"' $'\n' \
+  'GHOST_WISPR_JABRA_MUTE_BUTTON=true' $'\n' >"$work_dir/kept.want"
 cmp -s -- "$work_dir/kept.want" "$work_dir/kept.env" \
   || fail "env_kept_lines did not drop exactly the owned and removed variables systemd reads: $(od -c "$work_dir/kept.env")"
-# env_secret_lines prints the two secret lines that systemd reads from an .env, each the last one of
-# its variable, Deepgram's first: the lines a failed pi-secrets read keeps (R9).
+# env_secret_lines prints the lines from Secret Manager that systemd reads from an .env, each the
+# last one of its variable, in this order: the Deepgram key's, the Dispatch token's, then Dispatch's
+# address. They are the lines a failed pi-secrets read keeps (R9).
 lib env_secret_lines "$work_dir/indented.env" >"$work_dir/secret-lines" || fail 'env_secret_lines refused an .env'
-diff <(printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-old 'GHOST_WISPR_DISPATCH_TOKEN =tok-old') "$work_dir/secret-lines" >&2 \
+diff <(printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-old 'GHOST_WISPR_DISPATCH_TOKEN =tok-old' \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-joined.example.invalid) "$work_dir/secret-lines" >&2 \
   || fail 'env_secret_lines did not print the secret lines systemd reads (diff above)'
-printf '%s\n' GHOST_WISPR_DISPATCH_TOKEN=tok-first GHOST_WISPR_DEEPGRAM_API_KEY=dg-first '  GHOST_WISPR_DEEPGRAM_API_KEY=dg-last' \
-  'GHOST_WISPR_NOTE="x' 'GHOST_WISPR_DISPATCH_TOKEN=inside the note"' >"$work_dir/twice.env"
-diff <(printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-last GHOST_WISPR_DISPATCH_TOKEN=tok-first) <(lib env_secret_lines "$work_dir/twice.env") >&2 \
+printf '%s\n' GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-first.example.invalid GHOST_WISPR_DISPATCH_TOKEN=tok-first \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-first '  GHOST_WISPR_DEEPGRAM_API_KEY=dg-last' \
+  '  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-last.example.invalid' 'GHOST_WISPR_NOTE="x' \
+  'GHOST_WISPR_DISPATCH_TOKEN=inside the note' 'GHOST_WISPR_CONCIERGE_DISPATCH_URL=inside the note"' >"$work_dir/twice.env"
+diff <(printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-last GHOST_WISPR_DISPATCH_TOKEN=tok-first \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-last.example.invalid) <(lib env_secret_lines "$work_dir/twice.env") >&2 \
   || fail 'env_secret_lines did not print the last secret line of each variable that systemd reads (diff above)'
+# An .env with no address line, as the update before Dispatch's address secret wrote it, gives none:
+# a failed read there keeps the key and the token alone.
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-old GHOST_WISPR_DISPATCH_TOKEN=tok-old GHOST_WISPR_JABRA_MUTE_BUTTON=true \
+  >"$work_dir/no-address.env"
+diff <(printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-old GHOST_WISPR_DISPATCH_TOKEN=tok-old) \
+  <(lib env_secret_lines "$work_dir/no-address.env") >&2 \
+  || fail 'env_secret_lines did not print the key and the token alone of an .env with no address line (diff above)'
 if lib env_secret_lines "$work_dir/missing.env" >/dev/null 2>&1; then
   fail 'env_secret_lines succeeded without a deployed .env'
 fi
@@ -1531,12 +1555,14 @@ new_pi
 make_release a "$commit_a" && pack_release a
 make_release b "$commit_b" && pack_release b
 install_set a "$drive_id"
-printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
 save_installed "$work_dir/before-a"
 release=b run_update
 expect_run whole-set 0 "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)" \
   'pi-secrets: GHOST_WISPR_DEEPGRAM_API_KEY from example-deepgram-secret version 3' \
-  'pi-secrets: GHOST_WISPR_DISPATCH_TOKEN from example-dispatch-token-secret version 3'
+  'pi-secrets: GHOST_WISPR_DISPATCH_TOKEN from example-dispatch-token-secret version 3' \
+  'pi-secrets: GHOST_WISPR_CONCIERGE_DISPATCH_URL from example-dispatch-url-secret version 3'
 expect_set_of whole-set b
 # The config is the release's, rendered with the drive the Pi had, so sync and GC stay on; the
 # office Pi's recording rules are in it exactly once (the check provision_run_test.sh made of the
@@ -1544,7 +1570,8 @@ expect_set_of whole-set b
 expect_config_with_drive whole-set "$releases/b/ghost-wispr-pi-deploy/ghost-wispr.yaml"
 expect_recording_rules whole-set "$opt/ghost-wispr.yaml"
 expect_env whole-set GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
 # The .prev copies are the set verified last, the rendered config, .env and both system files
 # included, so a rollback can restore all of it.
 expect_prev_is whole-set "$work_dir/before-a"
@@ -1602,12 +1629,13 @@ expect_secrets_flag whole-set --credentials "$opt/google-credentials.json"
 expect_secrets_flag whole-set --project example-project
 expect_secrets_flag whole-set --env-secret "GHOST_WISPR_DEEPGRAM_API_KEY""=example-deepgram-secret"
 expect_secrets_flag whole-set --env-secret "GHOST_WISPR_DISPATCH_TOKEN""=example-dispatch-token-secret"
+expect_secrets_flag whole-set --env-secret "GHOST_WISPR_CONCIERGE_DISPATCH_URL""=example-dispatch-url-secret"
 expect_secrets_flag whole-set --certificate-secret example-device-certificate
 expect_secrets_flag whole-set --key "$device_key"
 expect_secrets_flag whole-set --installed-certificate "$opt/device.crt"
 grep -Fqx 'arg --out' "$state/pi-secrets.log" || fail 'whole-set: pi-secrets ran with no --out'
-# No secret value reaches update.sh's output or an argument.
-for value in dg-test-1 dg-test-2 tok-test-1 tok-test-2; do
+# No value read from Secret Manager reaches update.sh's output or an argument.
+for value in dg-test-1 dg-test-2 tok-test-1 tok-test-2 dispatch-1.example.invalid dispatch-2.example.invalid; do
   expect_no_output whole-set "$value"
   if grep -Fq -- "$value" "$state/pi-secrets.log"; then fail "whole-set: a secret value was an argument: $value"; fi
 done
@@ -1683,9 +1711,11 @@ if grep -Eq 'udevadm|systemd-logind|restart systemd-journald|journalctl --flush|
 fi
 
 begin env-lines
-# env-lines: update.sh owns four .env lines, first and in C3's order; it keeps every operator line
+# env-lines: update.sh owns five .env lines, first and in C3's order; it keeps every operator line
 # (the Jabra button switch, a microphone override) and drops the variables Ghost Wispr no longer
-# reads, so an operator's override survives each release and no removed setting warns.
+# reads, so an operator's override survives each release and no removed setting warns. An older
+# address line of Dispatch, and an operator's own, indented, go too: the recorder reads the one that
+# update.sh writes, once.
 new_pi
 make_release a "$commit_a" && pack_release a
 make_release b "$commit_b" && pack_release b
@@ -1693,12 +1723,15 @@ install_set a
 write_env "$opt/.env" '# set by the operator' GHOST_WISPR_DEEPGRAM_API_KEY=dg-old GHOST_WISPR_JABRA_MUTE_BUTTON=false \
   GHOST_WISPR_EMBEDDING_LOCATION=global GHOST_WISPR_ADDR=0.0.0.0:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=true \
   GHOST_WISPR_DISPATCH_TOKEN=tok-old GHOST_WISPR_MIC_DEVICE=hw:Loopback '  GHOST_WISPR_ADDR=0.0.0.0:9090' \
-  $'\tGHOST_WISPR_DEEPGRAM_API_KEY=dg-older'
-printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+  $'\tGHOST_WISPR_DEEPGRAM_API_KEY=dg-older' GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-old.example.invalid \
+  '  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-operator.example.invalid'
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
 release=b run_update
 expect_run env-lines 0 "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)"
 expect_env env-lines GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 '# set by the operator' \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid '# set by the operator' \
   GHOST_WISPR_JABRA_MUTE_BUTTON=false GHOST_WISPR_MIC_DEVICE=hw:Loopback
 
 begin local-settings-untouched
@@ -1782,7 +1815,8 @@ new_pi
 install_set b
 printf '%s\n' GHOST_WISPR_CONFIG=/x >>"$opt/.env"
 mark_recorder_started
-printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
 printf 'NEW CERTIFICATE\n' >"$state/certificate"
 override_refused 'override-refused (the release current, new secrets and a certificate to install)' GHOST_WISPR_CONFIG
 
@@ -1815,7 +1849,8 @@ for unit in ghost-wispr.service ghost-wispr-update.service; do
   install_set b
   mkdir -p -- "$units/$unit.d"
   printf '[Service]\nEnvironment=GHOST_WISPR_LOG_LEVEL=debug\n' >"$units/$unit.d/override.conf"
-  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+    GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
   printf 'NEW CERTIFICATE\n' >"$state/certificate"
   before=$(snapshot)
   release=b run_update
@@ -1833,7 +1868,8 @@ begin rollback-whole-set
 # binary on the new release's config, units and udev rule.
 new_pi
 install_set a "$drive_id"
-printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
 save_installed "$work_dir/before-a"
 cp -- "$opt/deploy.verified" "$work_dir/verified-a"
 release=broken run_update
@@ -1847,7 +1883,7 @@ expect_installed_is rollback-whole-set "$work_dir/before-a" "${set_files[@]}" gh
 # key a person replaced in Secret Manager, and on no line of the release rolled back.
 [[ $(grep '^start-pre ' "$state/systemctl.log" | tail -n1) == "start-pre env=$(sha "$work_dir/before-a/.env")" ]] \
   || fail "rollback-whole-set: .env was not, byte for byte, the .env installed before when the rollback's restart began: $(<"$state/systemctl.log")"
-secret_pattern='^(GHOST_WISPR_DEEPGRAM_API_KEY|GHOST_WISPR_DISPATCH_TOKEN)='
+secret_pattern='^(GHOST_WISPR_DEEPGRAM_API_KEY|GHOST_WISPR_DISPATCH_TOKEN|GHOST_WISPR_CONCIERGE_DISPATCH_URL)='
 diff <(grep -Ev "$secret_pattern" "$work_dir/before-a/.env") <(grep -Ev "$secret_pattern" "$opt/.env") >&2 \
   || fail 'rollback-whole-set: the restart changed a line of the restored .env other than its secret lines (diff above)'
 diff "$state/secrets" <(grep -E "$secret_pattern" "$opt/.env") >&2 \
@@ -2447,7 +2483,8 @@ expect_set_of no-binary-yet b
 cmp -s -- "$releases/b/ghost-wispr-pi-deploy/ghost-wispr.yaml" "$opt/ghost-wispr.yaml" \
   || fail 'no-binary-yet: the config is not the template as it is, with no shared drive yet'
 expect_env no-binary-yet GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-1.example.invalid
 expect_verified no-binary-yet b
 grep -Fqx "binary-sha $(sha "$releases/b/ghost-wispr-linux-arm64")" "$state/pi-secrets.log" \
   || fail "no-binary-yet: pi-secrets did not run from the staged binary: $(<"$state/pi-secrets.log")"
@@ -2635,7 +2672,8 @@ new_pi
 install_set a
 printf '1\n' >"$opt/device.crt.version"
 printf '%s\n' "$link_status" >"$state/status"
-printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
 printf 'NEW CERTIFICATE\n' >"$state/certificate"
 link_versions='[1]' pack_release linked
 save_installed "$work_dir/before-a"
@@ -2648,7 +2686,8 @@ expect_no_output "$what" 'installed commit'
 expect_installed_is "$what" "$work_dir/before-a" "${set_files[@]}" ghost-wispr
 cmp -s -- "$work_dir/verified-a" "$opt/deploy.verified" || fail "$what: changed deploy.verified"
 expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
 [[ $(<"$opt/device.crt") == 'NEW CERTIFICATE' ]] && cmp -s -- <(printf '2\n') "$opt/device.crt.version" \
   || fail "$what: did not install the newer certificate with its version"
 [[ $(restarts) == 1 ]] && grep -Fqx "restart binary=$(sha "$opt/ghost-wispr") env=$(sha "$opt/.env") config=$(sha "$opt/ghost-wispr.yaml") crt=$(sha "$opt/device.crt")" "$state/systemctl.log" \
@@ -2661,7 +2700,8 @@ install_set a
 mkdir -p -- "$units/ghost-wispr.service.d"
 printf '[Service]\nEnvironment=GHOST_WISPR_CONFIG=/tmp/other.yaml\n' >"$units/ghost-wispr.service.d/override.conf"
 printf '%s\n' "$link_status" >"$state/status"
-printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
 link_versions='[1]' pack_release linked
 before=$(snapshot)
 release=linked run_update
@@ -2694,7 +2734,8 @@ expect_installed_is "$what" "$work_dir/before-a"
 cmp -s -- "$work_dir/verified-a" "$opt/deploy.verified" || fail "$what: changed deploy.verified"
 [[ $(restarts) == 0 ]] || fail "$what: restarted the recorder: $(<"$state/systemctl.log")"
 bridge_changes '[1]'
-printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
 release=linked run_update
 what='held-link-versions, the bridge changed during the download, new secrets'
 expect_run "$what" 0 'ghost-wispr update: held: the bridge accepts link versions [1], this release [2]' \
@@ -2703,7 +2744,8 @@ expect_no_output "$what" 'installed commit'
 expect_installed_is "$what" "$work_dir/before-a" "${set_files[@]}" ghost-wispr
 cmp -s -- "$work_dir/verified-a" "$opt/deploy.verified" || fail "$what: changed deploy.verified"
 expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
 [[ $(restarts) == 1 ]] && grep -Fqx "restart binary=$(sha "$opt/ghost-wispr") env=$(sha "$opt/.env") config=$(sha "$opt/ghost-wispr.yaml") crt=$(sha "$opt/device.crt")" "$state/systemctl.log" \
   || fail "$what: did not restart the recorder once on the new .env: $(<"$state/systemctl.log")"
 [[ $(awk '/^binary / { binary = $2 } END { print binary }' "$state/pi-secrets.log") == "$opt/ghost-wispr" ]] \
@@ -2760,11 +2802,13 @@ begin secrets-only-change
 new_pi
 install_set b
 save_installed "$work_dir/before-b"
-printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
 release=b run_update
 expect_run secrets-only-change 0 "ghost-wispr update: already current at commit $commit_b" 'ghost-wispr update: installed secrets'
 expect_env secrets-only-change GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
 cmp -s -- "$work_dir/before-b/.env" "$opt/.env.prev" || fail 'secrets-only-change: .env.prev is not the .env before'
 expect_set_of secrets-only-change b
 [[ $(restarts) == 1 ]] && grep -Fq "env=$(sha "$opt/.env")" "$state/systemctl.log" \
@@ -2773,11 +2817,39 @@ expect_set_of secrets-only-change b
 grep -Fqx "binary $opt/ghost-wispr" "$state/pi-secrets.log" \
   || fail "secrets-only-change: pi-secrets did not run from the installed binary: $(<"$state/pi-secrets.log")"
 expect_secrets_flag secrets-only-change --credentials "$opt/google-credentials.json"
+# The refresh puts in the address that Secret Manager holds now, and leaves one address line: those
+# an operator added after update.sh's own, an indented one and one after a carriage return, go, as
+# systemd would read the last of them; every other line stays byte for byte. Break it catches: a
+# refresh that keeps an operator's address line after its own, so the recorder reads that address.
+new_pi
+install_set b
+write_env "$opt/.env" "${fixed_lines[@]}" \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-1.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false \
+  "# the operator's own address" '  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-operator.example.invalid' \
+  $'GHOST_WISPR_MIC_DEVICE=hw:1\rGHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-joined.example.invalid' \
+  $'GHOST_WISPR_NOTE="two  spaces\tand a tab"'
+mark_recorder_started
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
+release=b run_update
+what='secrets-only-change, address lines of the operator'
+expect_run "$what" 0 "ghost-wispr update: already current at commit $commit_b" 'ghost-wispr update: installed secrets'
+expect_env "$what" "${fixed_lines[@]}" \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false \
+  "# the operator's own address" $'GHOST_WISPR_MIC_DEVICE=hw:1\rGHOST_WISPR_NOTE="two  spaces\tand a tab"'
+[[ $(tr '\r' '\n' <"$opt/.env" | grep -c 'GHOST_WISPR_CONCIERGE_DISPATCH_URL') == 1 ]] \
+  || fail "$what: .env does not hold one address line: $(od -c "$opt/.env")"
+if [[ $(restarts) != 1 ]] || ! grep -Fq "env=$(sha "$opt/.env")" "$state/systemctl.log"; then
+  fail "$what: did not restart the recorder once on the new .env: $(<"$state/systemctl.log")"
+fi
 # Busy when the run starts, or when the secrets are read: nothing changes, exit 0.
 for hook in status status.after-secrets; do
   new_pi
   install_set b
-  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+    GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
   printf 'SESSION\n' >"$state/$hook"
   before=$(snapshot)
   release=b run_update
@@ -2791,7 +2863,8 @@ done
 # unrestarted, and the run exits 0. Break it catches: a refresh that reads the status before its
 # swap alone, and restarts the recorder mid-session or mid-call.
 write_env "$work_dir/refreshed.env" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
 printf 'NEW CERTIFICATE\n' >"$work_dir/new.crt"
 for busy in "${busy_cases[@]:0:2}"; do
   what="secrets-only-change, ${busy#*|} during the swap"
@@ -2799,7 +2872,8 @@ for busy in "${busy_cases[@]:0:2}"; do
   install_set b
   printf '1\n' >"$opt/device.crt.version"
   save_installed "$work_dir/before-b"
-  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+    GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
   cp -- "$work_dir/new.crt" "$state/certificate"
   # The run's first read and the read just before the swap find the Pi free; the next one, busy.
   printf '%s\n' IDLE IDLE "${busy%%|*}" >"$state/status"
@@ -2817,7 +2891,8 @@ done
 new_pi
 install_set b
 save_installed "$work_dir/before-b"
-printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
 printf '%s\n' IDLE IDLE UNREADABLE >"$state/status"
 release=b run_update
 what='secrets-only-change, no status just before the restart'
@@ -2839,7 +2914,8 @@ cut_short_refresh() {
   cp -p -- "$opt/device.crt.version" "$opt/device.crt.version.prev"
   save_installed "$work_dir/before-b"
   # pi-secrets reads what the cut-short refresh installed, so this run has nothing new to install.
-  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+    GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
   cp -p -- "$work_dir/refreshed.env" "$opt/.env"
   written_after_start "$opt/.env"
 }
@@ -2912,7 +2988,8 @@ expect_no_output 'secrets-only-change, .env 1 ms before the start' 'restarting i
 
 begin secrets-read-fails
 # secrets-read-fails: pi-secrets fails (Secret Manager down, or a grant gone): .env keeps the secret
-# lines it has, a new release still installs, and the run fails, so the failure shows.
+# lines it has, the key, the token and Dispatch's address, a new release still installs, and the run
+# fails, so the failure shows.
 new_pi
 install_set a
 echo fail >"$state/pi-secrets-mode"
@@ -2921,20 +2998,23 @@ expect_run secrets-read-fails 10 "ghost-wispr update: installed commit $commit_b
   'pi-secrets: could not read GHOST_WISPR_DEEPGRAM_API_KEY from example-deepgram-secret'
 expect_set_of secrets-read-fails b
 expect_env secrets-read-fails GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-1.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
 # The secret lines it keeps are the ones systemd reads from .env: the last line of each variable,
 # an indented one too. Break it catches: a fallback that keeps the first unindented line, so a key
-# the recorder never used becomes the one it uses.
+# or an address the recorder never used becomes the one it uses.
 new_pi
 install_set a
 write_env "$opt/.env" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false \
-  '  GHOST_WISPR_DEEPGRAM_API_KEY=dg-indented'
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-1.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false \
+  '  GHOST_WISPR_DEEPGRAM_API_KEY=dg-indented' '  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-indented.example.invalid'
 echo fail >"$state/pi-secrets-mode"
 release=b run_update
 expect_run 'secrets-read-fails, an indented key' 10 "ghost-wispr update: installed commit $commit_b (invocation test-invocation-7)"
 expect_env 'secrets-read-fails, an indented key' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-indented GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-indented GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-indented.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
 # The release current: nothing changes, and the run fails.
 new_pi
 install_set b
@@ -2958,7 +3038,8 @@ for pi_release in a b; do
   [[ $(<"$opt/device.crt") == 'NEW CERTIFICATE' && $(<"$opt/device.crt.prev") == 'INSTALLED CERTIFICATE' ]] \
     || fail "$what: did not install the staged certificate with the old one as device.crt.prev"
   expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-    GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+    GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 \
+    GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-1.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
   expect_set_of "$what" b
   [[ $(restarts) == 1 ]] && grep -Fq "crt=$(sha "$opt/device.crt")" "$state/systemctl.log" \
     || fail "$what: did not restart the recorder once on the new certificate: $(<"$state/systemctl.log")"
@@ -3245,12 +3326,14 @@ begin secrets-mode
 # recorder starts on the lines it has.
 new_pi
 install_set b
-printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
 printf 'NEW CERTIFICATE\n' >"$state/certificate"
 run_update secrets
 expect_run secrets-mode 0 'ghost-wispr update: installed secrets'
 expect_env secrets-mode GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
 [[ ! -s $state/systemctl.log && ! -s $state/curl.log && ! -s $state/sudo.log ]] \
   || fail "secrets-mode: did more than write .env: $(cat -- "$state/systemctl.log" "$state/curl.log" "$state/sudo.log")"
 [[ $(<"$opt/device.crt") == 'INSTALLED CERTIFICATE' ]] || fail 'secrets-mode: installed a certificate'
@@ -3732,6 +3815,84 @@ expect_verified "$what" target
 [[ $(failed_runs) == 0 ]] || fail "$what: the launcher counted $(failed_runs) failed runs, want 0"
 
 # ---------------------------------------------------------------------------------------------------
+# old-updater-first-start: Dispatch's address moves from the config into Secret Manager, and an
+# update.sh from before that reads the key and the token alone. Here the Pi runs main's pair at
+# 533c7247 (testdata/update-533c7247, as in half-replaced-updater), with a pi.env that names no
+# address secret and an .env with no address line, and that update.sh installs this branch's set.
+# Its own read asks for no address. The restart it makes runs the installed unit's ExecStartPre,
+# this branch's update.sh secrets, which reads the address before the recorder starts: the recorder
+# starts on an .env that holds it once, and the Pi needs no hand step. The control: Secret Manager
+# holds no address, so that read fails, .env keeps no address line, and the recorder starts all the
+# same, as the - of the ExecStartPre line lets it. Breaks they catch: a first start that reads no
+# address, so the Concierge cannot reach Dispatch until the next night; an update.sh secrets whose
+# failed read holds the recorder's start.
+begin old-updater-first-start
+make_release old-base "$commit_base"
+for file in update.sh pi-lib.sh; do
+  { cat -- "$base_pair/$file" && printf '# release old-base\n'; } >"$releases/old-base/ghost-wispr-pi-deploy/$file"
+done
+{ test_pi_env | grep -v '^PI_DISPATCH_URL_SECRET=' && printf '# release old-base\n'; } >"$releases/old-base/ghost-wispr-pi-deploy/pi.env"
+if grep -q DISPATCH_URL "$releases/old-base/ghost-wispr-pi-deploy/pi.env"; then
+  fail "control: release old-base's pi.env names an address secret: $(<"$releases/old-base/ghost-wispr-pi-deploy/pi.env")"
+fi
+pack_release old-base
+make_release new-target "$commit_target"
+pack_release new-target
+# old_base_pi makes a Pi on release old-base, its set verified, whose .env holds the lines that
+# release's update.sh writes: the key and the token, and no address. $work_dir/old-base.env is a copy.
+old_base_pi() {
+  new_pi
+  install_set old-base
+  write_env "$opt/.env" "${fixed_lines[@]}" \
+    GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  cp -p -- "$opt/.env" "$work_dir/old-base.env"
+  mark_recorder_started
+}
+old_base_pi
+release=new-target run_update
+what=old-updater-first-start
+expect_run "$what" 0 "ghost-wispr update: installed commit $commit_target (invocation test-invocation-7)"
+expect_set_of "$what" new-target
+expect_verified "$what" new-target
+# The old update.sh read once, the two secrets it knows, and asked for no address.
+[[ $(grep -c '^call$' "$state/pi-secrets.log") == 1 ]] \
+  || fail "$what: the old update.sh ran pi-secrets $(grep -c '^call$' "$state/pi-secrets.log") times, want 1"
+expect_secrets_flag "$what" --env-secret "GHOST_WISPR_DISPATCH_TOKEN""=example-dispatch-token-secret"
+if grep -Fq GHOST_WISPR_CONCIERGE_DISPATCH_URL "$state/pi-secrets.log"; then
+  fail "$what: the old update.sh's own read asked for the address: $(<"$state/pi-secrets.log")"
+fi
+# The one restart began on the .env with no address line, which the old update.sh wrote. Its
+# ExecStartPre ran this branch's update.sh secrets, which read the address with the installed
+# binary, and the recorder started on the .env that holds it once.
+[[ $(restarts) == 1 && $(grep '^start-pre ' "$state/systemctl.log") == "start-pre env=$(sha "$work_dir/old-base.env")" ]] \
+  || fail "$what: the restart did not begin, once, on the .env with no address line: $(<"$state/systemctl.log")"
+if ! grep -Fqx 'start-pre /opt/ghost-wispr/update.sh secrets' "$state/journal.log" \
+  || ! grep -Fqx "binary-sha $(sha "$releases/new-target/ghost-wispr-linux-arm64")" "$state/start-pi-secrets.log" \
+  || ! grep -Fqx 'arg GHOST_WISPR_CONCIERGE_DISPATCH_URL=example-dispatch-url-secret' "$state/start-pi-secrets.log"; then
+  fail "$what: the restart's ExecStartPre did not read the address with the installed binary: $(cat -- "$state/journal.log" "$state/start-pi-secrets.log")"
+fi
+expect_env "$what" "${fixed_lines[@]}" \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-1.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
+[[ $(grep '^restart ' "$state/systemctl.log") == "restart binary=$(sha "$opt/ghost-wispr") env=$(sha "$opt/.env") config=$(sha "$opt/ghost-wispr.yaml") crt=$(sha "$opt/device.crt")" ]] \
+  || fail "$what: the recorder did not start on the .env that holds the address: $(<"$state/systemctl.log")"
+# The control: no address in Secret Manager.
+old_base_pi
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 >"$state/secrets"
+release=new-target run_update
+what='old-updater-first-start control (no address in Secret Manager)'
+expect_run "$what" 0 "ghost-wispr update: installed commit $commit_target (invocation test-invocation-7)"
+if ! grep -Fqx 'pi-secrets: could not read GHOST_WISPR_CONCIERGE_DISPATCH_URL from example-dispatch-url-secret' "$state/journal.log" \
+  || ! grep -Fqx 'ghost-wispr update: pi-secrets failed with exit 1; .env keeps its secret lines' "$state/journal.log"; then
+  fail "$what: the restart's ExecStartPre did not fail its read of the address: $(<"$state/journal.log")"
+fi
+expect_env "$what" "${fixed_lines[@]}" \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+[[ $(restarts) == 1 && -e $state/active \
+  && $(grep '^restart ' "$state/systemctl.log") == "restart binary=$(sha "$opt/ghost-wispr") env=$(sha "$work_dir/old-base.env") config=$(sha "$opt/ghost-wispr.yaml") crt=$(sha "$opt/device.crt")" ]] \
+  || fail "$what: the recorder did not start, on the .env with no address line: $(<"$state/systemctl.log")"
+
+# ---------------------------------------------------------------------------------------------------
 # unit-limits: the update unit's one time limit is TimeoutStartSec=infinity, and it runs the
 # launcher, whose limit is the one bound on a whole run (R8); a unit limit would kill update.sh
 # mid-swap. The recorder unit reads the secrets after its two waits, and goes on when that step
@@ -3884,7 +4045,8 @@ new_pi
 install_set a
 printf '1\n' >"$opt/device.crt.version"
 printf 'NEW CERTIFICATE\n' >"$state/certificate"
-printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
 printf '%s\n' "$units" >"$state/other-device"
 release=b run_update
 what='durable-writes, a release with a certificate and new secrets'
@@ -3892,7 +4054,8 @@ expect_run "$what" 0 "ghost-wispr update: installed commit $commit_b (invocation
   'ghost-wispr update: installed certificate version 2, not after 2027-11-26T00:00:00Z' 'ghost-wispr update: installed secrets'
 expect_set_of "$what" b
 expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
 [[ $(<"$opt/device.crt") == 'NEW CERTIFICATE' && $(<"$opt/device.crt.version") == 2 && $(stat -c %a -- "$opt/device.crt") == 644 \
   && $(stat -c %a -- "$opt/device.crt.version") == 644 ]] \
   || fail "$what: device.crt is [$(<"$opt/device.crt")], mode $(stat -c %a -- "$opt/device.crt"), and device.crt.version [$(<"$opt/device.crt.version")], mode $(stat -c %a -- "$opt/device.crt.version"); want the new pair, mode 644"
@@ -3949,12 +4112,14 @@ expect_durable "$what" remove "$opt/device.crt.version"
 # update.sh secrets: the new .env.
 new_pi
 install_set b
-printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid >"$state/secrets"
 run_update secrets
 what='durable-writes, update.sh secrets'
 expect_run "$what" 0 'ghost-wispr update: installed secrets'
 expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
-  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-2.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
 expect_durable "$what" rename "$opt/.env"
 # A journal of a run cut short before its certificate went in, which the next run removes.
 new_pi

@@ -16,8 +16,10 @@
 # replaced (internal/config, removedEnvironment), such as the Vertex embedding location an earlier
 # provisioner wrote. Each is GHOST_WISPR_ and one of these names.
 PI_LIB_REMOVED_ENV_VARIABLES='ENVOY_WEBHOOK_SECRET|GCP_PROJECT|GCP_LOCATION|GENAI_BACKEND|EMBEDDING_BACKEND|EMBEDDING_LOCATION|DEEPGRAM_MODEL|BATCH_TRANSCRIPTION_PROVIDER|TTS_PROVIDER|TTS_API_KEY|VOICE_TTS_ENGINE|VOICE_TTS_MODEL|VOICE_TTS_VOICE|VOICE_TTS_LOCATION'
-# The four .env lines update.sh owns and writes first (R9).
-PI_LIB_OWNED_ENV_VARIABLES='GHOST_WISPR_ADDR|GOOGLE_API_USE_CLIENT_CERTIFICATE|GHOST_WISPR_DEEPGRAM_API_KEY|GHOST_WISPR_DISPATCH_TOKEN'
+# The five .env lines update.sh owns and writes first (R9): the listen address, the certificate
+# switch, and the three lines it reads from Secret Manager, the Deepgram key, the Dispatch token and
+# Dispatch's address.
+PI_LIB_OWNED_ENV_VARIABLES='GHOST_WISPR_ADDR|GOOGLE_API_USE_CLIENT_CERTIFICATE|GHOST_WISPR_DEEPGRAM_API_KEY|GHOST_WISPR_DISPATCH_TOKEN|GHOST_WISPR_CONCIERGE_DISPATCH_URL'
 # The variable that names the config file the recorder loads (internal/config, PathFromEnvironment);
 # without it, the recorder loads ghost-wispr.yaml in its working directory, the deploy directory.
 # Set in .env or in the user manager's environment, it would have the recorder load another file
@@ -203,11 +205,12 @@ render_config() {
 # return, a key ends at its = with spaces and tabs stripped, a backslash escapes the next byte, a
 # line break included, and a value in single or double quotes runs on across line breaks to its
 # closing quote. A line that starts with # or ; is a comment, and so is a key with no =. With MODE
-# kept it prints ENV_FILE byte for byte but the entries of the four variables update.sh owns and of
+# kept it prints ENV_FILE byte for byte but the entries of the five variables update.sh owns and of
 # the variables Ghost Wispr no longer reads, each from the start of its line to its line break,
-# that included. With MODE secrets it prints the last entry of GHOST_WISPR_DEEPGRAM_API_KEY and
-# of GHOST_WISPR_DISPATCH_TOKEN, in that order, each from its key to its value's end and then a
-# line feed. It fails when it cannot read ENV_FILE.
+# that included. With MODE secrets it prints the last entry of GHOST_WISPR_DEEPGRAM_API_KEY, of
+# GHOST_WISPR_DISPATCH_TOKEN and of GHOST_WISPR_CONCIERGE_DISPATCH_URL, in that order, each from its
+# key to its value's end and then a line feed, and nothing for a variable ENV_FILE does not set. It
+# fails when it cannot read ENV_FILE.
 env_entries() {
   local pl_content
   [[ -r $2 ]] || return 1
@@ -265,8 +268,8 @@ env_entries() {
         }
         printf "%s", out substr(text, at)
       } else {
-        split("GHOST_WISPR_DEEPGRAM_API_KEY GHOST_WISPR_DISPATCH_TOKEN", secret, " ")
-        for (s = 1; s <= 2; s++) {
+        secrets = split("GHOST_WISPR_DEEPGRAM_API_KEY GHOST_WISPR_DISPATCH_TOKEN GHOST_WISPR_CONCIERGE_DISPATCH_URL", secret, " ")
+        for (s = 1; s <= secrets; s++) {
           last = 0
           for (k = 1; k <= count; k++) if (entry_key[k] == secret[s]) last = k
           if (last) printf "%s\n", substr(text, entry_key_start[last], entry_end[last] - entry_key_start[last])
@@ -276,16 +279,17 @@ env_entries() {
 }
 
 # env_kept_lines ENV_FILE prints the .env file ENV_FILE, byte for byte, but the entries systemd
-# reads of the four lines update.sh owns and of the variables Ghost Wispr no longer reads (an
+# reads of the five lines update.sh owns and of the variables Ghost Wispr no longer reads (an
 # indented one and one after a carriage return too: see env_entries). It fails when it cannot read
 # ENV_FILE.
 env_kept_lines() {
   env_entries kept "$1"
 }
 
-# env_secret_lines ENV_FILE prints the two secret lines that systemd reads from the .env file
-# ENV_FILE, each the last of its variable, the Deepgram key's first: the lines a failed pi-secrets
-# read keeps (R9). It fails when it cannot read ENV_FILE.
+# env_secret_lines ENV_FILE prints the lines from Secret Manager that systemd reads from the .env
+# file ENV_FILE, each the last of its variable: the Deepgram key's, the Dispatch token's, then
+# Dispatch's address, of each that ENV_FILE sets. They are the lines a failed pi-secrets read keeps
+# (R9). It fails when it cannot read ENV_FILE.
 env_secret_lines() {
   env_entries secrets "$1"
 }

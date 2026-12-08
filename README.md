@@ -985,9 +985,10 @@ release run; to keep the Pi on an older release, revert the change on main.
   does not answer. A launcher runs it under a 45-minute time limit. The update prints a line for each
   install, hold and failure, and a drift line when a provisioning file or Tailscale Serve differs
   from the release.
-- The Pi's Deepgram key and Dispatch token are in Secret Manager. The update and each start of the
-  recorder read them with `ghost-wispr pi-secrets`, and the settings page cannot change the
-  Deepgram key (`auth.read_only`).
+- The Pi's Deepgram key and Dispatch token are in Secret Manager, and so is Dispatch's address,
+  which the Pi's config template does not hold. The update and each start of the recorder read them
+  with `ghost-wispr pi-secrets` into `.env`, and the settings page cannot change the Deepgram key
+  (`auth.read_only`).
 - Settings saved on the page stay in `ghost-wispr.local.yaml` ("Configuration"), which no release
   changes.
 - `deploy/pi/check-deploy.sh`, run from a tailnet member device, checks that the Pi runs the latest

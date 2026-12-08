@@ -55,8 +55,8 @@ for bad_id in '' 'drive id' 'drive/id' 'drive"id' "drive'id" 'drive:id' $'drive\
 done
 provisioner_function valid_drive_id "$drive_id" || fail 'the shared-drive ID check rejected a valid ID'
 
-# The office Pi's deployment settings, which the template's Google project, Envoy hub, Dispatch
-# server and public_url must agree with.
+# The office Pi's deployment settings, which the template's Google project, Envoy hub and
+# public_url must agree with.
 # shellcheck source=files/pi.env
 source "$test_root/deploy/pi/files/pi.env"
 # The hub's NATS server and its listener are one host: the listener answers on 9020.
@@ -65,15 +65,19 @@ hub_host=${hub_host%:4222}
 [[ $hub_host =~ ^[A-Za-z0-9.-]+$ ]] || fail "PI_NATS_SERVER names no hub host: $PI_NATS_SERVER"
 readonly hub_url="http://$hub_host:9020"
 
-# The Pi's two secrets in Secret Manager, which update.sh reads each night through these settings:
-# each name starts with operator-only-, the prefix that holds every box identity off a secret of the
-# project, so no box can read the Pi's Deepgram key or Dispatch token or add a version of either.
-# provision.sh joins the tailnet with the client id and the service
+# The Pi's two credentials in Secret Manager, which update.sh reads each night through these
+# settings: each name starts with operator-only-, the prefix that holds every box identity off a
+# secret of the project, so no box can read the Pi's Deepgram key or Dispatch token or add a version
+# of either. provision.sh joins the tailnet with the client id and the service
 # account's unique ID, each one token.
 for variable in PI_DEEPGRAM_SECRET PI_DISPATCH_TOKEN_SECRET; do
   [[ ${!variable:-} =~ ^operator-only-[a-z0-9-]+$ ]] \
     || fail "pi.env sets $variable to '${!variable:-}', not a name under operator-only-, the prefix that holds every box identity off it"
 done
+# The secret that holds Dispatch's address, which update.sh writes into .env as
+# GHOST_WISPR_CONCIERGE_DISPATCH_URL: a plain secret name, since the address is no credential.
+[[ ${PI_DISPATCH_URL_SECRET:-} =~ ^[a-z0-9-]+$ ]] \
+  || fail "pi.env sets PI_DISPATCH_URL_SECRET to '${PI_DISPATCH_URL_SECRET:-}', not one secret name"
 [[ ${PI_TAILNET_CLIENT_ID:-} =~ ^[A-Za-z0-9._:-]+$ ]] \
   || fail "pi.env sets PI_TAILNET_CLIENT_ID to '${PI_TAILNET_CLIENT_ID:-}', not one client id"
 [[ ${PI_SERVICE_ACCOUNT_UNIQUE_ID:-} =~ ^[0-9]+$ ]] \
@@ -177,7 +181,8 @@ assert_models() {
 }
 
 # The committed template names the approved providers and models, keeps sync and GC off, and turns
-# Envoy on at the hub's listener, for events and for the Concierge, which reads one Dispatch server.
+# Envoy on at the hub's listener, for events and for the Concierge. It names no Dispatch server: the
+# Concierge reads Dispatch's address from .env, where update.sh writes it from Secret Manager.
 assert_models "$template"
 for line in \
   'google_credentials_file: /opt/ghost-wispr/google-credentials.json' \
@@ -194,7 +199,7 @@ for line in \
   assert_line "$line" "$template"
 done
 assert_count '^gdrive_folder_id:' 0 "$template"
-assert_count '^  dispatch_url: https://[A-Za-z0-9.-][A-Za-z0-9.-]*$' 1 "$template"
+assert_count '^[[:space:]]*dispatch_url:' 0 "$template"
 # The template's public_url is the Pi's tailnet name, which the tailnet join checks it has.
 assert_line "public_url: https://$PI_HOST" "$template"
 assert_count '^public_url:' 1 "$template"

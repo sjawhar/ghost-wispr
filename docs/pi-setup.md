@@ -35,9 +35,9 @@ person runs the release's `provision.sh`, so no release can break the path that 
 one.
 `pi.env` holds the Pi's public deployment settings: its tailnet name, its Google project, service
 account and workload identity provider, the names of its Secret Manager secrets, its Tailscale
-client ID and the service account's unique ID, the Dispatch and Envoy hub addresses, and the
-recordings that no deploy step may change. No file of the release holds a secret, and no release
-holds the local settings file ("Settings saved on the page").
+client ID and the service account's unique ID, the Envoy hub's address, and the recordings that no
+deploy step may change; Dispatch's address is in Secret Manager ("The Pi's secrets"). No file of the
+release holds a secret, and no release holds the local settings file ("Settings saved on the page").
 
 Each release also has `ghost-wispr-callfault-linux-arm64`, with its `.sha256`: the Pi's callfault
 build of the same commit. No update installs it; a member runs it for one live check ("Run the
@@ -63,7 +63,9 @@ A new Pi needs these before `provision.sh` runs. Each is in place for the office
    Secret Manager secrets in `theorem-agent-infra`, with the account's read of each
    (`bootstrap/ghostwispridentity.go`): `operator-only-ghost-wispr-deepgram-key`,
    `operator-only-ghost-wispr-dispatch-token` ("The Pi's secrets") and
-   `ghost-wispr-device-certificate` ("Renew the X.509 certificate").
+   `ghost-wispr-device-certificate` ("Renew the X.509 certificate"). agent-infra also declares
+   `ghost-wispr-dispatch-url`, the secret that holds Dispatch's public address, with its value and
+   the account's read of it ("The Pi's secrets").
 2. Each `operator-only-` secret has a version ("The Pi's secrets").
 3. agent-infra's `root` program declares the Tailscale identity `ghost-wispr-x509`, with which the
    Pi joins the tailnet as `tag:ghost-wispr`. `pi.env` holds its client ID, `PI_TAILNET_CLIENT_ID`,
@@ -81,7 +83,7 @@ The Pi's certificate is signed after the Pi makes its key ("Provision", steps 2 
 
 ## The Pi's secrets
 
-The Pi reads two secrets from Secret Manager: its Deepgram key,
+The Pi reads two credentials from Secret Manager: its Deepgram key,
 `operator-only-ghost-wispr-deepgram-key`, and its own Dispatch token,
 `operator-only-ghost-wispr-dispatch-token`. `pi.env` names them as `PI_DEEPGRAM_SECRET` and
 `PI_DISPATCH_TOKEN_SECRET`. No release and no file that a person keeps holds them. No box
@@ -90,24 +92,34 @@ version: the box identities' Secret Manager access holds off each name that begi
 `operator-only-`. The token is a no-scope agent token, never a person's; the meeting voice's
 Concierge reads Dispatch with it ("Turn on the meeting voice").
 
-`update.sh` writes the two values into `/opt/ghost-wispr/.env`, mode 0600, which
-`ghost-wispr.service` reads. The first four lines of `.env` are the update's, in this order:
+The Pi reads a third secret, `ghost-wispr-dispatch-url`, which `pi.env` names as
+`PI_DISPATCH_URL_SECRET`. It holds Dispatch's public address, which is no credential, so its name
+is not under `operator-only-`. theorem-labs/agent-infra declares the secret and its value; no
+release holds the address. The Pi resolves that address through public DNS and reaches Dispatch
+through Dispatch's protected public path, the outside load balancer, with its own no-scope token.
+So the Pi needs no tailnet route and no tailnet DNS setting for Dispatch. Its subnet routes stay
+as they are, for its other uses ("Accept the tailnet's subnet routes").
+
+`update.sh` writes the three values into `/opt/ghost-wispr/.env`, mode 0600, which
+`ghost-wispr.service` reads. The first five lines of `.env` are the update's, in this order:
 `GHOST_WISPR_ADDR=127.0.0.1:8080`, `GOOGLE_API_USE_CLIENT_CERTIFICATE=false`,
-`GHOST_WISPR_DEEPGRAM_API_KEY` and `GHOST_WISPR_DISPATCH_TOKEN`. It keeps every other line of
-`.env`, such as a person's `GHOST_WISPR_JABRA_MUTE_BUTTON` or `GHOST_WISPR_MIC_DEVICE` line, and
-drops the variables Ghost Wispr no longer reads (README, "Removed settings"). It reads the values
+`GHOST_WISPR_DEEPGRAM_API_KEY`, `GHOST_WISPR_DISPATCH_TOKEN` and
+`GHOST_WISPR_CONCIERGE_DISPATCH_URL`. It drops each other line of those five variables, so `.env`
+holds each of them once, an operator's own address line too. It keeps every other line of `.env`,
+such as a person's `GHOST_WISPR_JABRA_MUTE_BUTTON` or `GHOST_WISPR_MIC_DEVICE` line, and drops the
+variables Ghost Wispr no longer reads (README, "Removed settings"). It reads the values
 with `ghost-wispr pi-secrets`, signed in as `PI_SERVICE_ACCOUNT` with the Pi's certificate, which
 prints the name and version of each secret it read, never a value. It removes one final line feed
 from a value, and then refuses a value that is empty, that holds a carriage return, a line feed or a
 NUL, or a backslash, that starts with a quote, or that has white space at either end: systemd would
 read such a value in `.env` otherwise than it was written. When a read fails or a value is refused,
-`.env` keeps its secret lines, and the run exits 10.
+`.env` keeps its secret lines, Dispatch's address among them, and the run exits 10.
 
 The update reads the secrets at two times:
 
 - before each start of the recorder: after its two waits, `ghost-wispr.service` runs
   `update.sh secrets`. It first puts right a certificate swap that a run cut short ("Renew the X.509
-  certificate") and removes old staging directories ("Update and inspect"). Then it writes the four
+  certificate") and removes old staging directories ("Update and inspect"). Then it writes the five
   lines of `.env`; it installs no release and no certificate. When that read fails, the recorder
   still starts, on the lines that `.env` has;
 - in each nightly run: when a value changed, it installs the new `.env` while the recorder is free,
@@ -121,14 +133,15 @@ ends a conversation that is being recorded:
 ssh ghost-wispr@ghost-wispr 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user restart ghost-wispr.service'
 ```
 
-Each secret's first version was copied once from the Pi's own `.env`, so it holds the value that
-the Pi ran with before. To replace a value, add a new version on your own device, in a Ghost Wispr
-checkout, with your own Google login (`gcloud auth login`). Run each block in bash: zsh, the default
-shell of macOS, reads `read -p` another way, and the block then adds no version. The blocks read
-the names from `deploy/pi/files/pi.env` (`GHOST_WISPR_PI_ENV` names another file, as the tests do).
-Each block reads the value at a prompt without showing it, gives it to `gcloud` in a mode-0600 file
-that it removes, never in a command argument, and adds no version for an empty value. It prints the
-version that it added, never the value. The Deepgram key:
+Each credential's first version was copied once from the Pi's own `.env`, so it holds the value that
+the Pi ran with before. To replace a credential, add a new version on your own device, in a Ghost
+Wispr checkout, with your own Google login (`gcloud auth login`). Run each block in bash: zsh, the
+default shell of macOS, reads `read -p` another way, and the block then adds no version. The blocks
+read the names from `deploy/pi/files/pi.env` (`GHOST_WISPR_PI_ENV` names another file, as the tests
+do). Each block reads the value at a prompt without showing it, gives it to `gcloud` in a mode-0600
+file that it removes, never in a command argument, and adds no version for an empty value. It
+prints the version that it added, never the value. No block adds a version of Dispatch's address:
+it changes only in theorem-labs/agent-infra (below). The Deepgram key:
 
 <!-- runbook_blocks_test.sh: deepgram-key -->
 ```bash
@@ -168,6 +181,17 @@ reached the Pi (above).
   gcloud secrets versions access latest --secret="$PI_DISPATCH_TOKEN_SECRET" --project="$PI_GCP_PROJECT" |
     tr -d '\n' | shasum -a 256)
 ```
+
+A Pi on a release from before this secret gets Dispatch's address with no hand step. That
+release's `update.sh` reads the two credentials alone; the nightly update installs the new release
+while the recorder is free, as it installs any release. The first start of the recorder after that
+install runs the new release's `update.sh secrets` before the recorder starts, and that run reads
+the address too, so the recorder starts on a `.env` that holds it.
+
+To go back to an earlier address, change nothing on the Pi: no hand edit of `.env` and no forced
+restart. theorem-labs/agent-infra keeps the secret's older versions, and a reviewed change there
+makes the earlier address the latest version. The Pi takes it at its next normal start of the
+recorder, or at the nightly run's refresh, which restarts the recorder only while it is free.
 
 ## Flash the card
 
@@ -1024,7 +1048,7 @@ Run the models step once on a Pi, after the shared drive exists and its members 
 takes the shared-drive ID and rejects an absent or malformed one. It renders the release's
 `ghost-wispr.yaml` with that ID, `gdrive_sync_enabled: true` and `gc_enabled: true`, installs the
 result over `/opt/ghost-wispr/ghost-wispr.yaml`, and restarts Ghost Wispr. It writes no `.env`
-line: the restart refreshes the update's four lines ("The Pi's secrets"). A restart ends a
+line: the restart refreshes the update's five lines ("The Pi's secrets"). A restart ends a
 conversation that is being recorded, so run it outside meetings. Settings saved on the page stay in
 the local settings file, `/opt/ghost-wispr/ghost-wispr.local.yaml`, and apply over the installed
 config (README, "Configuration"). Each nightly install renders the release's config with the drive
@@ -1414,7 +1438,7 @@ A run of `update.sh`:
    variable ("Turn on the meeting voice", step 1), or while `ghost-wispr.service` or
    `ghost-wispr-update.service` has a drop-in. Its line names the variable or the drop-in. Remove
    it, and the next run installs. The refresh at each start of the recorder (`update.sh secrets`)
-   still writes the four lines of `.env`.
+   still writes the five lines of `.env`.
 6. Installs the whole set, also when the running binary already answers the release's commit: the
    binary and the ten files, `ghost-wispr.service`, the udev rule, the logind setting and the
    journald setting included. It renders `ghost-wispr.yaml` with the shared drive of the installed
@@ -1644,7 +1668,7 @@ and prints `...; restored the previous release`. A later run tries the release a
 
 A setting in `/opt/ghost-wispr/.env` overrides the YAML. The office Pi can set the Jabra's Mute
 button there, with `GHOST_WISPR_JABRA_MUTE_BUTTON` ("Pause and resume at the unit"). The nightly
-update writes its own four lines of `.env` and keeps every other line of `.env` but those of
+update writes its own five lines of `.env` and keeps every other line of `.env` but those of
 variables Ghost Wispr no longer reads, so that line stays through each release. The template's
 `jabra_mute_button: true` applies while no such line and no saved setting sets the button.
 
@@ -1836,10 +1860,13 @@ Kore`: Gemini TTS's Kore voice, streamed from Vertex AI's `us` multi-region with
 Google identity. The fifth recording rule tells the room that a question sent to an agent leaves
 the unit.
 
-1. Reach. The voice reads `concierge.dispatch_url` and registers its own session with the Envoy
-   listener at `concierge.envoy_url` while `voice.enabled` is on. The session opens independently
-   of the Concierge and closes when the voice turns off. The Pi reaches neither service until the
-   tailnet grant of dispatch://INFRA-4617 is applied; without reach the voice reports it cannot
+1. Reach. The Concierge reads Dispatch's address from `GHOST_WISPR_CONCIERGE_DISPATCH_URL` in
+   `.env`, which the nightly update writes from Secret Manager; the template sets no
+   `concierge.dispatch_url`. The Pi reaches that address as "The Pi's secrets" says. The voice
+   registers its own session with the Envoy listener at `concierge.envoy_url` while
+   `voice.enabled` is on. The session opens independently of the Concierge and closes when the
+   voice turns off. The Pi reaches the Envoy listener only once the tailnet grant of
+   dispatch://INFRA-4617 is applied; without reach the voice reports it cannot
    connect, and the Envoy session retries without a restart. The template
    sets `envoy_enabled: true`, and `envoy_hub_url` and `concierge.envoy_url` to the hub's listener.
    A `.env` line overrides the YAML, so the nightly update refuses to install a release, new secrets
@@ -1862,16 +1889,18 @@ the unit.
    written `environment.d` line counts. `provision.sh` refuses the same way while the manager's
    environment sets one of them, before it changes anything. The models step and `provision.sh`
    name `GHOST_WISPR_CONFIG` first, with why; the nightly update names each variable it found.
-   The refresh at each start of the recorder (`update.sh secrets`) still writes the four lines of
+   The refresh at each start of the recorder (`update.sh secrets`) still writes the five lines of
    `.env`. While a config names a hub with Envoy off, the web page shows a notice
    under the warnings, and `/api/status` gives it in `notices`, never in `warnings`, which check 4
    of `check-deploy.sh` needs empty: no session event goes to the hub, each completed summary waits
    until Envoy is on again, and, with no `concierge.envoy_url`, the voice cannot ask an issue's
    agent.
-2. The Pi's Dispatch token: a no-scope agent token, never a person's, which the nightly update
-   reads from Secret Manager into `.env` as `GHOST_WISPR_DISPATCH_TOKEN`. "The Pi's secrets" says
-   how to replace it, and how to check that the Pi runs with the secret's latest version. Without
-   it the voice answers "I cannot reach Dispatch yet".
+2. The Pi's Dispatch token and Dispatch's address: the token is a no-scope agent token, never a
+   person's, which the nightly update reads from Secret Manager into `.env` as
+   `GHOST_WISPR_DISPATCH_TOKEN`, beside the address, from the secret `ghost-wispr-dispatch-url`, as
+   `GHOST_WISPR_CONCIERGE_DISPATCH_URL`. "The Pi's secrets" says how to replace the token, how to
+   check that the Pi runs with the secret's latest version, and how the address changes. Without
+   either the voice answers "I cannot reach Dispatch yet".
 3. After the deploy, `/api/status` must hold no `voice` warning, and the running process must
    have logged `voice: ready (wake phrases ["Wispr" "Ghost Wispr"]; ...)` and
    `envoy: session is open`. The service writes JSON records, so the journal holds

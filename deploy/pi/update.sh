@@ -3,9 +3,9 @@
 # recorder is busy; or refresh the secret lines of .env alone.
 #
 #   update.sh           the nightly run: ghost-wispr-update-launcher.sh runs it, under its time limit
-#   update.sh secrets   ghost-wispr.service's ExecStartPre: write the four lines of .env that this
-#                       script owns, the secrets from Secret Manager; install nothing else, and
-#                       restart nothing
+#   update.sh secrets   ghost-wispr.service's ExecStartPre: write the five lines of .env that this
+#                       script owns, the Deepgram key, the Dispatch token and Dispatch's address
+#                       from Secret Manager among them; install nothing else, and restart nothing
 #
 # Each release carries its deploy set in ghost-wispr-pi-deploy.tar.gz, beside its binary: ten files
 # and the binary, which this script installs and rolls back together, and the five provisioning
@@ -254,17 +254,19 @@ load_pi_env() {
   [[ -r $file ]] || fail "cannot read the Pi's settings in $file"
   # shellcheck source=/dev/null
   source "$file" || fail "cannot read the Pi's settings in $file"
-  [[ -n ${PI_GCP_PROJECT:-} && -n ${PI_DEEPGRAM_SECRET:-} && -n ${PI_DISPATCH_TOKEN_SECRET:-} && -n ${PI_CERTIFICATE_SECRET:-} ]] \
-    || fail "$file does not set PI_GCP_PROJECT, PI_DEEPGRAM_SECRET, PI_DISPATCH_TOKEN_SECRET and PI_CERTIFICATE_SECRET"
+  [[ -n ${PI_GCP_PROJECT:-} && -n ${PI_DEEPGRAM_SECRET:-} && -n ${PI_DISPATCH_TOKEN_SECRET:-} \
+    && -n ${PI_DISPATCH_URL_SECRET:-} && -n ${PI_CERTIFICATE_SECRET:-} ]] \
+    || fail "$file does not set PI_GCP_PROJECT, PI_DEEPGRAM_SECRET, PI_DISPATCH_TOKEN_SECRET, PI_DISPATCH_URL_SECRET and PI_CERTIFICATE_SECRET"
 }
 
-# secret_lines_valid FILE: FILE, the secrets.env pi-secrets wrote, holds the two secret lines, in
-# order, each with a value.
+# secret_lines_valid FILE: FILE, the secrets.env pi-secrets wrote, holds the three secret lines, in
+# order, each with a value: the Deepgram key, the Dispatch token and Dispatch's address.
 secret_lines_valid() {
   local -a lines
   mapfile -t lines <"$1" || return 1
-  ((${#lines[@]} == 2)) || return 1
-  [[ ${lines[0]} == GHOST_WISPR_DEEPGRAM_API_KEY=?* && ${lines[1]} == GHOST_WISPR_DISPATCH_TOKEN=?* ]]
+  ((${#lines[@]} == 3)) || return 1
+  [[ ${lines[0]} == GHOST_WISPR_DEEPGRAM_API_KEY=?* && ${lines[1]} == GHOST_WISPR_DISPATCH_TOKEN=?* \
+    && ${lines[2]} == GHOST_WISPR_CONCIERGE_DISPATCH_URL=?* ]]
 }
 
 # read_secrets BINARY runs BINARY's pi-secrets (C4) under its bound, and passes its lines through. It
@@ -289,6 +291,7 @@ read_secrets() {
     --credentials "$DEPLOY_DIR/google-credentials.json" \
     --env-secret GHOST_WISPR_DEEPGRAM_API_KEY="$PI_DEEPGRAM_SECRET" \
     --env-secret GHOST_WISPR_DISPATCH_TOKEN="$PI_DISPATCH_TOKEN_SECRET" \
+    --env-secret GHOST_WISPR_CONCIERGE_DISPATCH_URL="$PI_DISPATCH_URL_SECRET" \
     --certificate-secret "$PI_CERTIFICATE_SECRET" --key "$IDENTITY_KEY" \
     --installed-certificate "$DEPLOY_DIR/device.crt" "${version_args[@]}" --out "$out" 2>&1) || status=$?
   if [[ -n $output ]]; then
@@ -299,7 +302,7 @@ read_secrets() {
       if [[ -f $out/secrets.env ]] && secret_lines_valid "$out/secrets.env"; then
         secrets_file=$out/secrets.env
       else
-        secrets_failure='pi-secrets wrote no secrets.env with the two secret lines'
+        secrets_failure='pi-secrets wrote no secrets.env with the three secret lines'
       fi
       ;;
     124 | 137)
@@ -320,9 +323,10 @@ read_secrets() {
 }
 
 # render_env OUT writes the .env to install (R9), mode 0600: GHOST_WISPR_ADDR and
-# GOOGLE_API_USE_CLIENT_CERTIFICATE, then the two secret lines pi-secrets wrote, or the ones systemd
-# reads from the current .env when it failed, then every other line of the current .env but the
-# variables Ghost Wispr no longer reads.
+# GOOGLE_API_USE_CLIENT_CERTIFICATE, then the three secret lines pi-secrets wrote (the Deepgram key,
+# the Dispatch token and Dispatch's address), or the ones systemd reads from the current .env when
+# it failed, then every other line of the current .env but the variables Ghost Wispr no longer reads.
+# Each of the five variables is in it at most once: env_kept_lines drops every other line of one.
 render_env() {
   local out=$1 env=$DEPLOY_DIR/.env
   printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false >"$out" || return 1
