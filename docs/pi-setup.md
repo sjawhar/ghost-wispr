@@ -1410,11 +1410,14 @@ runs no `update.sh.prev`. A fallback run of `update.sh.prev` that installs a rel
 broken `update.sh` there would leave no update that runs once a second such release installs.
 A run cut short between its renames of `pi-lib.sh` and `update.sh` leaves one release's `update.sh`
 beside another's `pi-lib.sh`. `pi-lib.sh` goes in first, so the `update.sh` before reads the new
-library, which runs while a library only adds functions. `update.sh` checks, before it changes
-anything, that its `pi-lib.sh` defines each function it calls, and exits 2 when one is missing, so
-the launcher runs `update.sh.prev` and `pi-lib.sh.prev`, a pair that ran together, at once. That
-pair installs the release again. The update before this one installed `update.sh` first: a Pi
-whose update to this release is cut short there recovers this way the next night.
+library. That pair runs: the supported previous updater, at commit
+`8547f9c67b743f794b8042a0910dd4977b861368`, still finds the helpers it calls, which keep their
+earlier results ("The Pi's secrets"), and the next run installs the new `update.sh`. The opposite
+pair, an `update.sh` beside an older `pi-lib.sh`, comes from an interrupted revert, or from an older
+updater that installed `update.sh` first, as the one at commit `533c7247` did. `update.sh` checks,
+before it changes anything, that its `pi-lib.sh` defines each function it calls, and exits 2 when
+one is missing, so the launcher runs `update.sh.prev` and `pi-lib.sh.prev`, a pair that ran
+together, at once. That pair installs the release again.
 
 At its start, each run, `update.sh secrets` too, puts right a certificate swap that a run cut short
 ("Renew the X.509 certificate"). Then it removes each staging directory
