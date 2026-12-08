@@ -66,7 +66,7 @@ func conciergeConfig(ctx context.Context, cfg *config.Config, store *storage.SQL
 	case cfg.Concierge.DispatchURL == "":
 		logger.Warn("concierge: no concierge.dispatch_url; the voice says it cannot reach Dispatch yet")
 	default:
-		client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, newDispatchHTTP(logger))
+		client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, dispatchUserAgent(), newDispatchHTTP(logger))
 		if err != nil {
 			return nil, fmt.Errorf("concierge: %w", err)
 		}

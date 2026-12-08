@@ -57,6 +57,14 @@ var (
 	BuildTime = "unknown"
 )
 
+// dispatchUserAgent is the User-Agent of the unit's Dispatch calls,
+// ghost-wispr/<commit>, so Dispatch's request log can tell which build
+// called. Commit is the full commit the release build sets (-X
+// main.Commit); Version stays "dev" there.
+func dispatchUserAgent() string {
+	return "ghost-wispr/" + Commit
+}
+
 const defaultListenAddress = "127.0.0.1:8080"
 
 // captureStateWarningKey keys the /api/status warning that capture's saved
@@ -1283,7 +1291,7 @@ func main() {
 	// projects whose spoken keys the voice writes as keys (R4).
 	var dispatchProjects projectKeys
 	if cfg.SpeakerEnabled && cfg.DispatchToken != "" && cfg.Concierge.DispatchURL != "" {
-		if client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, newDispatchHTTP(appLogger)); err != nil {
+		if client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, dispatchUserAgent(), newDispatchHTTP(appLogger)); err != nil {
 			slog.Warn("Dispatch's project keys", "error", err)
 		} else {
 			watchProjectKeys(ctx, client.Projects, projectKeysEvery, &dispatchProjects)

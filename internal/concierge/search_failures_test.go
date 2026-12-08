@@ -91,7 +91,7 @@ func TestASearchFailsOnlyWhenDispatchRefuses(t *testing.T) {
 			})
 			server := httptest.NewServer(mux)
 			t.Cleanup(server.Close)
-			client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+			client, err := dispatch.NewClient(server.URL, "test-token", "", server.Client())
 			if err != nil {
 				t.Fatal(err)
 			}

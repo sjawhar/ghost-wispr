@@ -216,7 +216,7 @@ func TestParseLaneSearchEntryVersusOutbound(t *testing.T) {
 			_, _ = fmt.Fprint(w, `{"results":[]}`)
 		}))
 		defer server.Close()
-		client, err := dispatch.NewClient(server.URL, "loopback-not-a-secret", server.Client())
+		client, err := dispatch.NewClient(server.URL, "loopback-not-a-secret", "", server.Client())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -250,7 +250,7 @@ func TestParseLaneSearchEntryVersusOutbound(t *testing.T) {
 			_, _ = fmt.Fprint(w, `{"results":[{"kind":"issue","issue":{"key":"ABC-12","title":"Realtime voice","status":"in_progress"},"rank":0.9}]}`)
 		}))
 		defer server.Close()
-		client, err := dispatch.NewClient(server.URL, "loopback-not-a-secret", server.Client())
+		client, err := dispatch.NewClient(server.URL, "loopback-not-a-secret", "", server.Client())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -283,7 +283,7 @@ func TestParseLaneSearchEntryVersusOutbound(t *testing.T) {
 			<-r.Context().Done()
 		}))
 		defer server.Close()
-		client, err := dispatch.NewClient(server.URL, "loopback-not-a-secret", server.Client())
+		client, err := dispatch.NewClient(server.URL, "loopback-not-a-secret", "", server.Client())
 		if err != nil {
 			t.Fatal(err)
 		}
