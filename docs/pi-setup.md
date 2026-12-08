@@ -182,11 +182,24 @@ reached the Pi (above).
     tr -d '\n' | shasum -a 256)
 ```
 
-A Pi on a release from before `ghost-wispr-dispatch-url` gets Dispatch's address with no hand step.
-That release's `update.sh` reads the two credentials alone; the nightly update installs the new
-release while the recorder is free, as it installs any release. The first start of the recorder
-after that install runs the new release's `update.sh secrets` before the recorder starts, and that
-run reads the address too, so the recorder starts on a `.env` that holds it.
+The supported previous updater and library are the pair at commit
+`8547f9c67b743f794b8042a0910dd4977b861368`. That updater reads the two credentials alone.
+It installs `pi.env`, then `pi-lib.sh`, then `update.sh`; `provision.sh` installs the library,
+then the updater, then the settings. An interruption after the library but before the updater
+therefore leaves the previous updater loading this release's library, possibly with the new
+settings already installed. Its legacy helpers still refresh only the credentials and preserve
+the installed address and unrelated `.env` bytes, including when a read fails. The matching
+previous pair stays in `.prev` for recovery. This is not a promise about arbitrary historical pairs.
+
+The next nightly run completes the install while the recorder is free. The recorder's first
+start runs the new release's `update.sh secrets`, which reads the configured address before the
+recorder starts. No manual `.env` edit or forced restart is needed.
+
+If installed `pi.env` omits `PI_DISPATCH_URL_SECRET` or sets it empty, the current updater requests
+exactly two fresh credential lines. It retains the last installed address entry once, if present,
+and preserves unrelated bytes. An inherited setting does not select a secret: the updater clears
+it before sourcing installed `pi.env`. A nonempty installed setting selects exactly three fresh
+lines, in key, token, address order. A failed read retains the installed values.
 
 Secret Manager address changes reach the Pi while this release or a later one runs. To restore an
 earlier address while a supporting updater runs, change nothing on the Pi: no manual edit of `.env`
@@ -194,10 +207,14 @@ and no forced restart. theorem-labs/agent-infra keeps the secret's older version
 change there makes the earlier address the latest version. The Pi takes it at its next normal start
 of the recorder, or at the nightly run's refresh, which restarts the recorder only while it is free.
 
-Reverting this release is not an address rollback. An earlier updater does not refresh or remove
-`GHOST_WISPR_CONCIERGE_DISPATCH_URL`. It retains the last address in `.env`, which overrides the
-reverted release's config template. While that earlier updater runs, further Secret Manager address
-changes do not reach the Pi. Normal release installs still need no manual Pi edit or forced restart.
+Reverting to the supported previous pair is not an address rollback. Its updater does not refresh
+or remove `GHOST_WISPR_CONCIERGE_DISPATCH_URL`; the retained `.env` address overrides the reverted
+release's config template. During a revert interrupted after the older settings are installed,
+the current updater also refreshes only the two credentials and retains the installed address.
+If its library has already been replaced, it refuses before changing anything and the launcher
+runs the matching current `.prev` pair to finish the revert. While the previous updater runs,
+further Secret Manager address changes do not reach the Pi. A subsequent current release upgrade
+reads the configured address again at the recorder's first start, without a manual Pi edit.
 
 ## Flash the card
 

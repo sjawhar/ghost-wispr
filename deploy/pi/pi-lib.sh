@@ -4,9 +4,11 @@
 # drift checks of the bootstrap files and Tailscale Serve. deploy/pi/accept-voice.sh uses the
 # durable write too, and deploy/pi/callfault-run.sh and deploy/pi/branch-run.sh use the busy rule
 # and the lock of the temporary units. Each script sources the pi-lib.sh beside it, and
-# update.sh.prev sources pi-lib.sh.prev, so an old script never runs on a new library. Sourcing it
-# runs nothing. It defines no fail and makes no variable readonly, since each script that sources it
-# defines its own fail and readonly settings. Each local variable of its functions starts with pl_:
+# update.sh.prev sources pi-lib.sh.prev. An install interrupted after pi-lib.sh but before update.sh
+# leaves the previous updater (8547f9c6) loading this library; its two-credential helpers keep their
+# earlier contract. Sourcing the library runs nothing. It defines no fail and makes no variable
+# readonly, since each script that sources it defines its own fail and readonly settings.
+# Each local variable of its functions starts with pl_:
 # bash refuses a local whose name is readonly in the caller ("local: NAME: readonly variable"), and
 # provision.sh makes lower-case names readonly. The checks that read ghost-wispr's user manager run
 # systemctl --user, so they need the user's XDG_RUNTIME_DIR.
@@ -16,10 +18,11 @@
 # replaced (internal/config, removedEnvironment), such as the Vertex embedding location an earlier
 # provisioner wrote. Each is GHOST_WISPR_ and one of these names.
 PI_LIB_REMOVED_ENV_VARIABLES='ENVOY_WEBHOOK_SECRET|GCP_PROJECT|GCP_LOCATION|GENAI_BACKEND|EMBEDDING_BACKEND|EMBEDDING_LOCATION|DEEPGRAM_MODEL|BATCH_TRANSCRIPTION_PROVIDER|TTS_PROVIDER|TTS_API_KEY|VOICE_TTS_ENGINE|VOICE_TTS_MODEL|VOICE_TTS_VOICE|VOICE_TTS_LOCATION'
-# The five .env lines update.sh owns and writes first (R9): the listen address, the certificate
-# switch, and the three lines it reads from Secret Manager, the Deepgram key, the Dispatch token and
-# Dispatch's address.
-PI_LIB_OWNED_ENV_VARIABLES='GHOST_WISPR_ADDR|GOOGLE_API_USE_CLIENT_CERTIFICATE|GHOST_WISPR_DEEPGRAM_API_KEY|GHOST_WISPR_DISPATCH_TOKEN|GHOST_WISPR_CONCIERGE_DISPATCH_URL'
+# The four .env variables the previous updater (8547f9c6) owns: its two fixed settings and two
+# credentials. Its env_kept_lines leaves Dispatch's address untouched, and env_secret_lines returns
+# only the credentials. The current updater uses the managed helpers to handle the address too,
+# whether it refreshes that address or retains the last installed entry.
+PI_LIB_OWNED_ENV_VARIABLES='GHOST_WISPR_ADDR|GOOGLE_API_USE_CLIENT_CERTIFICATE|GHOST_WISPR_DEEPGRAM_API_KEY|GHOST_WISPR_DISPATCH_TOKEN'
 # The variable that names the config file the recorder loads (internal/config, PathFromEnvironment);
 # without it, the recorder loads ghost-wispr.yaml in its working directory, the deploy directory.
 # Set in .env or in the user manager's environment, it would have the recorder load another file
@@ -205,12 +208,13 @@ render_config() {
 # return, a key ends at its = with spaces and tabs stripped, a backslash escapes the next byte, a
 # line break included, and a value in single or double quotes runs on across line breaks to its
 # closing quote. A line that starts with # or ; is a comment, and so is a key with no =. With MODE
-# kept it prints ENV_FILE byte for byte but the entries of the five variables update.sh owns and of
+# kept it prints ENV_FILE byte for byte but the entries of the four legacy owned variables and of
 # the variables Ghost Wispr no longer reads, each from the start of its line to its line break,
-# that included. With MODE secrets it prints the last entry of GHOST_WISPR_DEEPGRAM_API_KEY, of
-# GHOST_WISPR_DISPATCH_TOKEN and of GHOST_WISPR_CONCIERGE_DISPATCH_URL, in that order, each from its
-# key to its value's end and then a line feed, and nothing for a variable ENV_FILE does not set.
-# With MODE dispatch-url it prints only that last address entry. It fails when it cannot read ENV_FILE.
+# that included. MODE managed-kept also removes Dispatch's address entries. MODE secrets prints
+# the last Deepgram key and Dispatch token entries, in that order. MODE managed-secrets also prints
+# the last Dispatch address entry, after the credentials. MODE dispatch-url prints only that last
+# address entry. The secret/address modes print each selected entry from its key to its value's
+# end, followed by a line feed; an unset variable gives no entry. A read failure fails every mode.
 env_entries() {
   local pl_content
   [[ -r $2 ]] || return 1
@@ -258,17 +262,18 @@ env_entries() {
         }
       }
       if (state ~ /^(pre_value|value|value_escape|single_quote|double_quote|double_quote_escape)$/) entry(n + 1)
-      if (mode == "kept") {
+      if (mode == "kept" || mode == "managed-kept") {
         out = ""; at = 1
         for (k = 1; k <= count; k++) {
-          if (entry_key[k] ~ drop) {
+          if (entry_key[k] ~ drop || (mode == "managed-kept" && entry_key[k] == "GHOST_WISPR_CONCIERGE_DISPATCH_URL")) {
             out = out substr(text, at, entry_start[k] - at)
             at = entry_end[k] + 1
           }
         }
         printf "%s", out substr(text, at)
       } else {
-        secrets = split("GHOST_WISPR_DEEPGRAM_API_KEY GHOST_WISPR_DISPATCH_TOKEN GHOST_WISPR_CONCIERGE_DISPATCH_URL", secret, " ")
+        secrets = split("GHOST_WISPR_DEEPGRAM_API_KEY GHOST_WISPR_DISPATCH_TOKEN", secret, " ")
+        if (mode == "managed-secrets") secret[++secrets] = "GHOST_WISPR_CONCIERGE_DISPATCH_URL"
         if (mode == "dispatch-url") secrets = split("GHOST_WISPR_CONCIERGE_DISPATCH_URL", secret, " ")
         for (s = 1; s <= secrets; s++) {
           last = 0
@@ -280,17 +285,16 @@ env_entries() {
 }
 
 # env_kept_lines ENV_FILE prints the .env file ENV_FILE, byte for byte, but the entries systemd
-# reads of the five lines update.sh owns and of the variables Ghost Wispr no longer reads (an
-# indented one and one after a carriage return too: see env_entries). It fails when it cannot read
-# ENV_FILE.
+# reads of the four legacy owned variables and of the variables Ghost Wispr no longer reads (an
+# indented one and one after a carriage return too: see env_entries). Dispatch's address stays
+# among the unrelated bytes. It fails when it cannot read ENV_FILE.
 env_kept_lines() {
   env_entries kept "$1"
 }
 
-# env_secret_lines ENV_FILE prints the lines from Secret Manager that systemd reads from the .env
-# file ENV_FILE, each the last of its variable: the Deepgram key's, the Dispatch token's, then
-# Dispatch's address, of each that ENV_FILE sets. They are the lines a failed pi-secrets read keeps
-# (R9). It fails when it cannot read ENV_FILE.
+# env_secret_lines ENV_FILE prints the last Deepgram key and Dispatch token entries systemd reads,
+# in that order. The previous updater's failed read keeps these two credentials here and keeps
+# Dispatch's address through env_kept_lines, never through both helpers.
 env_secret_lines() {
   env_entries secrets "$1"
 }
@@ -298,6 +302,18 @@ env_secret_lines() {
 # env_dispatch_url_line ENV_FILE prints the last Dispatch address entry systemd reads, if any.
 env_dispatch_url_line() {
   env_entries dispatch-url "$1"
+}
+
+# env_managed_kept_lines ENV_FILE excludes the four legacy owned variables, Dispatch's address
+# and the removed variables, preserving every unrelated byte.
+env_managed_kept_lines() {
+  env_entries managed-kept "$1"
+}
+
+# env_managed_secret_lines ENV_FILE prints the last installed key, token and address entries,
+# in that order, for a failed read by the current updater. An unset variable gives no entry.
+env_managed_secret_lines() {
+  env_entries managed-secrets "$1"
 }
 
 # config_override_names ENV_FILE prints, one a line, each variable of PI_LIB_CONFIG_FILE_VARIABLE

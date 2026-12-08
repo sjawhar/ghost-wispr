@@ -26,7 +26,7 @@ readonly case_names=(whole-set system-files-unchanged env-lines local-settings-u
   no-binary-yet prev-copy-by-rename busy-session busy-call busy-during-download held-link-versions bad-manifest
   secrets-only-change secrets-read-fails pi-secrets-hangs certificate release-and-certificate secrets-mode
   secrets-mode-older-env secrets-mode-url-read-fails drift launcher half-replaced-updater old-updater-first-start
-  partial-revert partial-revert-prev unit-limits durable-writes power-cut)
+  library-first-upgrade partial-revert partial-revert-prev unit-limits durable-writes power-cut)
 current_case=setup
 ran_cases=' '
 
@@ -1474,10 +1474,10 @@ for deployed in "$work_dir/two-drives.yaml" "$work_dir/bad-drive.yaml"; do
 done
 
 begin env-lines
-# env_kept_lines, pi-lib.sh's .env filter, keeps every line of a deployed .env in order, comments
-# included, but the five lines update.sh owns (C3) and the variables Ghost Wispr no longer reads,
-# each of which would warn at every start. It keeps the role overrides that share words with removed
-# ones, and the operator's Jabra button line (docs/pi-setup.md).
+# env_managed_kept_lines, the current updater's .env filter, keeps every line of a deployed .env
+# in order, comments included, but the five managed variables (C3) and the variables Ghost Wispr
+# no longer reads, each of which would warn at every start. It keeps the role overrides that share
+# words with removed ones, and the operator's Jabra button line (docs/pi-setup.md).
 kept_lines=('# an operator note' GHOST_WISPR_JABRA_MUTE_BUTTON=true GHOST_WISPR_TTS_VOICE=Kore
   GHOST_WISPR_TTS_MODEL=vertex/tts-1 GHOST_WISPR_EMBEDDING_MODEL=vertex/embed-1
   GHOST_WISPR_BATCH_TRANSCRIPTION_MODEL=deepgram/nova-3 GHOST_WISPR_VOICE_ENGINE=tts)
@@ -1489,11 +1489,11 @@ for ((i = 0; i < ${#removed_variables[@]} || i < ${#kept_lines[@]}; i++)); do
   if ((i < ${#removed_variables[@]})); then printf 'GHOST_WISPR_%s=removed-value\n' "${removed_variables[i]}"; fi
   if ((i < ${#owned_lines[@]})); then printf '%s\n' "${owned_lines[i]}"; fi
 done >"$work_dir/deployed.env"
-lib env_kept_lines "$work_dir/deployed.env" >"$work_dir/kept.env" || fail 'env_kept_lines refused a deployed .env'
+lib env_managed_kept_lines "$work_dir/deployed.env" >"$work_dir/kept.env" || fail 'env_managed_kept_lines refused a deployed .env'
 diff <(printf '%s\n' "${kept_lines[@]}") "$work_dir/kept.env" >&2 \
-  || fail 'env_kept_lines did not keep exactly the operator lines of a deployed .env, in order (diff above)'
-if lib env_kept_lines "$work_dir/missing.env" >/dev/null 2>&1; then
-  fail 'env_kept_lines succeeded without a deployed .env'
+  || fail 'env_managed_kept_lines did not keep exactly the operator lines of a deployed .env, in order (diff above)'
+if lib env_managed_kept_lines "$work_dir/missing.env" >/dev/null 2>&1; then
+  fail 'env_managed_kept_lines succeeded without a deployed .env'
 fi
 # A line counts as systemd's EnvironmentFile= parser reads it (src/basic/env-file.c), which the
 # recorder's environment comes from: past leading spaces and tabs, with spaces or tabs before the =,
@@ -1511,36 +1511,36 @@ printf '%s\n' '# an operator note' '  GHOST_WISPR_ADDR=0.0.0.0:8080' $'\tGHOST_W
   $'GHOST_WISPR_MIC_DEVICE=hw:1\rGHOST_WISPR_ADDR=0.0.0.0:9090' '  # GHOST_WISPR_ADDR=0.0.0.0:7070, a comment' \
   $'GHOST_WISPR_TTS_VOICE=Kore\rGHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-joined.example.invalid' \
   'GHOST_WISPR_NOTE="a note' 'GHOST_WISPR_ADDR=inside the note"' 'GHOST_WISPR_JABRA_MUTE_BUTTON=true' >"$work_dir/indented.env"
-lib env_kept_lines "$work_dir/indented.env" >"$work_dir/kept.env" || fail 'env_kept_lines refused an .env with indented lines'
+lib env_managed_kept_lines "$work_dir/indented.env" >"$work_dir/kept.env" || fail 'env_managed_kept_lines refused an .env with indented lines'
 # Each CR-joined line keeps the setting before its CR, and that CR, which ends it as before.
 printf '%s' '# an operator note' $'\n' 'GHOST_WISPR_MIC_DEVICE=hw:1' $'\r' '  # GHOST_WISPR_ADDR=0.0.0.0:7070, a comment' \
   $'\n' 'GHOST_WISPR_TTS_VOICE=Kore' $'\r' 'GHOST_WISPR_NOTE="a note' $'\n' 'GHOST_WISPR_ADDR=inside the note"' $'\n' \
   'GHOST_WISPR_JABRA_MUTE_BUTTON=true' $'\n' >"$work_dir/kept.want"
 cmp -s -- "$work_dir/kept.want" "$work_dir/kept.env" \
-  || fail "env_kept_lines did not drop exactly the owned and removed variables systemd reads: $(od -c "$work_dir/kept.env")"
-# env_secret_lines prints the lines from Secret Manager that systemd reads from an .env, each the
-# last one of its variable, in this order: the Deepgram key's, the Dispatch token's, then Dispatch's
-# address. They are the lines a failed pi-secrets read keeps (R9).
-lib env_secret_lines "$work_dir/indented.env" >"$work_dir/secret-lines" || fail 'env_secret_lines refused an .env'
+  || fail "env_managed_kept_lines did not drop exactly the owned and removed variables systemd reads: $(od -c "$work_dir/kept.env")"
+# env_managed_secret_lines prints the lines from Secret Manager that systemd reads from an .env,
+# each the last one of its variable, in this order: the Deepgram key's, the Dispatch token's, then
+# Dispatch's address. They are the lines a failed pi-secrets read keeps (R9).
+lib env_managed_secret_lines "$work_dir/indented.env" >"$work_dir/secret-lines" || fail 'env_managed_secret_lines refused an .env'
 diff <(printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-old 'GHOST_WISPR_DISPATCH_TOKEN =tok-old' \
   GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-joined.example.invalid) "$work_dir/secret-lines" >&2 \
-  || fail 'env_secret_lines did not print the secret lines systemd reads (diff above)'
+  || fail 'env_managed_secret_lines did not print the secret lines systemd reads (diff above)'
 printf '%s\n' GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-first.example.invalid GHOST_WISPR_DISPATCH_TOKEN=tok-first \
   GHOST_WISPR_DEEPGRAM_API_KEY=dg-first '  GHOST_WISPR_DEEPGRAM_API_KEY=dg-last' \
   '  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-last.example.invalid' 'GHOST_WISPR_NOTE="x' \
   'GHOST_WISPR_DISPATCH_TOKEN=inside the note' 'GHOST_WISPR_CONCIERGE_DISPATCH_URL=inside the note"' >"$work_dir/twice.env"
 diff <(printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-last GHOST_WISPR_DISPATCH_TOKEN=tok-first \
-  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-last.example.invalid) <(lib env_secret_lines "$work_dir/twice.env") >&2 \
-  || fail 'env_secret_lines did not print the last secret line of each variable that systemd reads (diff above)'
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-last.example.invalid) <(lib env_managed_secret_lines "$work_dir/twice.env") >&2 \
+  || fail 'env_managed_secret_lines did not print the last secret line of each variable that systemd reads (diff above)'
 # An .env with no address line, as the update before Dispatch's address secret wrote it, gives none:
 # a failed read there keeps the key and the token alone.
 printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-old GHOST_WISPR_DISPATCH_TOKEN=tok-old GHOST_WISPR_JABRA_MUTE_BUTTON=true \
   >"$work_dir/no-address.env"
 diff <(printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-old GHOST_WISPR_DISPATCH_TOKEN=tok-old) \
-  <(lib env_secret_lines "$work_dir/no-address.env") >&2 \
-  || fail 'env_secret_lines did not print the key and the token alone of an .env with no address line (diff above)'
-if lib env_secret_lines "$work_dir/missing.env" >/dev/null 2>&1; then
-  fail 'env_secret_lines succeeded without a deployed .env'
+  <(lib env_managed_secret_lines "$work_dir/no-address.env") >&2 \
+  || fail 'env_managed_secret_lines did not print the key and the token alone of an .env with no address line (diff above)'
+if lib env_managed_secret_lines "$work_dir/missing.env" >/dev/null 2>&1; then
+  fail 'env_managed_secret_lines succeeded without a deployed .env'
 fi
 
 # ---------------------------------------------------------------------------------------------------
@@ -3815,21 +3815,161 @@ run_launcher
   || fail "no update.sh.prev, the 11th failed run: exit $status, count $(failed_runs), output $out; want exit 10 and the count 0"
 
 # ---------------------------------------------------------------------------------------------------
+# library-first-upgrade: the supported previous pair at 8547f9c6 installs pi.env and pi-lib.sh
+# before update.sh. Kill that actual updater at its rename onto update.sh, then run its secrets
+# mode against the new library and settings. Its successful two-credential refresh must retain
+# the installed address and unrelated bytes. A failed read on the next nightly run exercises its
+# failed-read renderer too, completes the release, and leaves the matching previous pair intact.
+# The current updater must then refresh the configured address and accept another current release.
+begin library-first-upgrade
+readonly previous_pair=$script_dir/testdata/update-8547f9c6
+# Unmodified git show contents of both files at 8547f9c67b743f794b8042a0910dd4977b861368.
+[[ $(sha "$previous_pair/update.sh") == d68bec0f57a36dda9c25269a8323e6a3198e093ba93121755471c3f8fb18d9b3 \
+  && $(sha "$previous_pair/pi-lib.sh") == 39e3a6753a3093cb40b157b63c10448669c302a2c132249c00be3add2e68edbe ]] \
+  || fail "$previous_pair is not the exact updater and library at 8547f9c67b743f794b8042a0910dd4977b861368"
+make_release library-base "$commit_a"
+for file in update.sh pi-lib.sh; do
+  cp -- "$previous_pair/$file" "$releases/library-base/ghost-wispr-pi-deploy/$file"
+done
+test_pi_env | grep -v '^PI_DISPATCH_URL_SECRET=' >"$releases/library-base/ghost-wispr-pi-deploy/pi.env"
+pack_release library-base
+make_release library-target "$commit_b"
+pack_release library-target
+make_release library-next "$commit_c"
+pack_release library-next
+launcher_shell=$(command -v dash || command -v sh)
+new_pi
+install_set library-base
+printf '%s' $'# operator note\r\nGHOST_WISPR_NOTE="a note\nGHOST_WISPR_CONCIERGE_DISPATCH_URL=https://not-an-entry.example.invalid\nend"\n\tGHOST_WISPR_JABRA_MUTE_BUTTON=false\rGHOST_WISPR_MIC_DEVICE=hw:1' \
+  >"$work_dir/library-kept.env"
+printf '  GHOST_WISPR_CONCIERGE_DISPATCH_URL \t= "https://dispatch-retained.example.invalid"\r' \
+  >"$work_dir/library-address.env"
+write_env "$opt/.env" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+  GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1
+cat -- "$work_dir/library-address.env" "$work_dir/library-kept.env" >>"$opt/.env"
+save_installed "$work_dir/before-library-first"
+printf 'update.sh 1\n' >"$state/kill-at-rename"
+release=library-target run_update
+what='library-first-upgrade, previous updater interrupted before update.sh'
+[[ $status == 137 && ! -e $state/kill-at-rename ]] \
+  || fail "$what: the run was not killed there: exit $status; output: $out"
+cmp -s -- "$previous_pair/update.sh" "$opt/update.sh" \
+  || fail "$what: the interruption did not leave the actual previous updater installed"
+for file in pi.env pi-lib.sh; do
+  cmp -s -- "$releases/library-target/ghost-wispr-pi-deploy/$file" "$opt/$file" \
+    || fail "$what: the interruption did not install the current $file"
+done
+expect_prev_is "$what" "$work_dir/before-library-first"
+cmp -s -- "$work_dir/before-library-first/.env" "$opt/.env" \
+  || fail "$what: the interrupted install changed .env"
+# New settings and an inherited setting must not select the previous caller's helper schema.
+# Supply only the two credentials: an accidental address request cannot pass this read.
+: >"$state/pi-secrets.log"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+PI_DISPATCH_URL_SECRET=example-stale-url-secret run_update secrets
+what='library-first-upgrade, previous updater refresh on the new library'
+expect_run "$what" 0 'ghost-wispr update: installed secrets'
+[[ $(grep -c '^arg --env-secret$' "$state/pi-secrets.log") == 2 ]] \
+  || fail "$what: did not request exactly two credentials: $(<"$state/pi-secrets.log")"
+{
+  printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+    GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2
+  cat -- "$work_dir/library-address.env" "$work_dir/library-kept.env"
+} >"$work_dir/library-legacy.want"
+cmp -s -- "$work_dir/library-legacy.want" "$opt/.env" \
+  || fail "$what: dropped or duplicated the address, or changed unrelated bytes: $(od -c "$opt/.env")"
+[[ $(stat -c %a -- "$opt/.env") == 600 && $(restarts) == 0 ]] \
+  || fail "$what: changed .env's mode or restarted the recorder"
+# This time the old nightly renderer calls both legacy helpers on a failed read. Its restart's
+# current ExecStartPre fails too, so it cannot hide a missing or duplicated retained address.
+printf 'fail\n' >"$state/pi-secrets-mode"
+: >"$state/pi-secrets.log"
+: >"$state/start-pi-secrets.log"
+PI_DISPATCH_URL_SECRET=example-stale-url-secret release=library-target fake_timeout=1 run_launcher
+what='library-first-upgrade, failed read while completing the interrupted install'
+expect_run "$what" 10 "ghost-wispr update: installed commit $commit_b (invocation test-invocation-9)" \
+  'ghost-wispr update: pi-secrets failed with exit 1; .env kept its secret lines'
+expect_no_output "$what" 'running update.sh.prev'
+expect_set_of "$what" library-target
+expect_verified "$what" library-target
+expect_prev_is "$what" "$work_dir/before-library-first"
+cmp -s -- "$work_dir/library-legacy.want" "$opt/.env" \
+  || fail "$what: dropped or duplicated the address, or changed unrelated bytes: $(od -c "$opt/.env")"
+[[ $(grep -c '^arg --env-secret$' "$state/pi-secrets.log") == 2 && $(failed_runs) == 1 \
+  && $(restarts) == 1 && -e $state/active && $(stat -c %a -- "$opt/.env") == 600 ]] \
+  || fail "$what: did not complete with two credential reads, one counted failure and one recorder start"
+grep -Fqx "start-pre env=$(sha "$work_dir/library-legacy.want")" "$state/systemctl.log" \
+  || fail "$what: the old failed-read renderer did not retain the address before ExecStartPre"
+grep -Fqx 'ghost-wispr update: pi-secrets failed with exit 1; .env keeps its secret lines' "$state/journal.log" \
+  || fail "$what: control: the current ExecStartPre did not fail its read"
+# Recovery on the current pair replaces the retained address exactly once, in key/token/URL order.
+rm -- "$state/pi-secrets-mode"
+: >"$state/pi-secrets.log"
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-3 GHOST_WISPR_DISPATCH_TOKEN=tok-test-3 \
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-3.example.invalid >"$state/secrets"
+release=library-target fake_timeout=1 run_launcher
+what='library-first-upgrade, configured current refresh'
+expect_run "$what" 0 'ghost-wispr update: installed secrets'
+{
+  printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+    GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-3 GHOST_WISPR_DISPATCH_TOKEN=tok-test-3 \
+    GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-3.example.invalid
+  cat -- "$work_dir/library-kept.env"
+} >"$work_dir/library-current.want"
+cmp -s -- "$work_dir/library-current.want" "$opt/.env" \
+  || fail "$what: did not replace the address once in order while keeping unrelated bytes"
+[[ $(grep -c '^arg --env-secret$' "$state/pi-secrets.log") == 3 && $(failed_runs) == 0 \
+  && $(stat -c %a -- "$opt/.env") == 600 ]] \
+  || fail "$what: did not request exactly three secrets, clear the failure count or keep mode 600"
+release=library-next fake_timeout=1 run_launcher
+what='library-first-upgrade, subsequent current release'
+expect_run "$what" 0 "ghost-wispr update: installed commit $commit_c (invocation test-invocation-9)"
+expect_set_of "$what" library-next
+expect_verified "$what" library-next
+cmp -s -- "$work_dir/library-current.want" "$opt/.env" \
+  || fail "$what: the next release changed the address or unrelated bytes"
+[[ $(failed_runs) == 0 ]] || fail "$what: the next release left failed runs"
+# The completed current updater still accepts absent and explicitly empty optional settings,
+# even with an inherited selection. Neither may turn this two-credential refresh into three.
+for optional_setting in absent empty; do
+  test_pi_env | grep -v '^PI_DISPATCH_URL_SECRET=' >"$opt/pi.env"
+  if [[ $optional_setting == empty ]]; then
+    printf 'PI_DISPATCH_URL_SECRET=\n' >>"$opt/pi.env"
+  fi
+  : >"$state/pi-secrets.log"
+  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-4 GHOST_WISPR_DISPATCH_TOKEN=tok-test-4 >"$state/secrets"
+  PI_DISPATCH_URL_SECRET=example-stale-url-secret run_update secrets
+  what="library-first-upgrade, current updater with $optional_setting address setting"
+  expect_run "$what" 0
+  {
+    printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+      GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-4 GHOST_WISPR_DISPATCH_TOKEN=tok-test-4 \
+      GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-3.example.invalid
+    cat -- "$work_dir/library-kept.env"
+  } >"$work_dir/library-older-settings.want"
+  cmp -s -- "$work_dir/library-older-settings.want" "$opt/.env" \
+    || fail "$what: did not retain the address once and preserve unrelated bytes"
+  [[ $(grep -c '^arg --env-secret$' "$state/pi-secrets.log") == 2 \
+    && $(stat -c %a -- "$opt/.env") == 600 ]] \
+    || fail "$what: did not request exactly two credentials or keep mode 600"
+done
+
+# ---------------------------------------------------------------------------------------------------
 # half-replaced-updater: a run cut short between its renames of update.sh and pi-lib.sh, by the
 # launcher's limit or a power cut, leaves the update.sh of one release beside the pi-lib.sh of
-# another. Here the Pi runs main's pair at commit 533c7247 (testdata/update-533c7247), whose
-# pi-lib.sh has no durable_rename, and that update.sh installs this branch's set, update.sh before
+# another. This historical regression keeps the pair at commit 533c7247 (testdata/update-533c7247),
+# whose pi-lib.sh has no durable_rename. That update.sh installs this branch's set, update.sh before
 # pi-lib.sh as it orders the set, and is killed at its rename onto pi-lib.sh. The next night the
-# launcher runs this branch's update.sh on main's pi-lib.sh. It finds the functions it needs missing
-# and exits 2, a broken update.sh, before it changes anything, so the launcher runs update.sh.prev
-# with pi-lib.sh.prev, main's whole pair, at once, and that pair installs this branch's whole set.
+# launcher runs this branch's update.sh on that older pi-lib.sh. It finds required functions missing
+# and exits 2 before changing anything, so the launcher runs update.sh.prev with pi-lib.sh.prev,
+# the historical whole pair, at once, and that pair installs this branch's whole set.
 # Break it catches: an update.sh that runs on with a library that lacks what it calls, so its
 # install and its rollback each fail with exit 10, which the launcher counts as an ordinary failure:
 # the Pi keeps the half-replaced pair until the 11th failed run (GPT-6.1 Sol's review of #212, round 2).
 begin half-replaced-updater
 readonly base_pair=$script_dir/testdata/update-533c7247
-# The fixture is main's update.sh and pi-lib.sh at 533c7247, byte for byte (git show
-# 533c7247:deploy/pi/update.sh), so the case runs the pair a Pi ran before this branch.
+# The historical fixture is update.sh and pi-lib.sh at 533c7247, byte for byte (git show
+# 533c7247:deploy/pi/update.sh); library-first-upgrade separately covers the supported previous pair.
 [[ $(sha "$base_pair/update.sh") == f12e81ef75cd4ccaf7ea86eb13acd1e974858b0c2218e963866033922c233e25 \
   && $(sha "$base_pair/pi-lib.sh") == 07c441ab417e8f11376c2613ec5427042a7b315934b8ca1e778bc5bcf9e575a1 ]] \
   || fail "$base_pair is not main's update.sh and pi-lib.sh at 533c7247"
@@ -3868,9 +4008,9 @@ expect_verified "$what" target
 
 # ---------------------------------------------------------------------------------------------------
 # old-updater-first-start: Dispatch's address moves from the config into Secret Manager, and an
-# update.sh from before that reads the key and the token alone. Here the Pi runs main's pair at
-# 533c7247 (testdata/update-533c7247, as in half-replaced-updater), with a pi.env that names no
-# address secret and an .env with no address line, and that update.sh installs this branch's set.
+# update.sh from before that reads the key and the token alone. This historical regression retains
+# the 533c7247 pair (testdata/update-533c7247, as in half-replaced-updater), with a pi.env that names
+# no address secret and an .env with no address line, and that update.sh installs this branch's set.
 # Its own read asks for no address. The restart it makes runs the installed unit's ExecStartPre,
 # this branch's update.sh secrets, which reads the address before the recorder starts: the recorder
 # starts on an .env that holds it once, and the Pi needs no hand step. The control: Secret Manager

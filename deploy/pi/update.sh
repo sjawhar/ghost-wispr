@@ -3,9 +3,9 @@
 # recorder is busy; or refresh the secret lines of .env alone.
 #
 #   update.sh           the nightly run: ghost-wispr-update-launcher.sh runs it, under its time limit
-#   update.sh secrets   ghost-wispr.service's ExecStartPre: write the five lines of .env that this
-#                       script owns, the Deepgram key, the Dispatch token and Dispatch's address
-#                       from Secret Manager among them; install nothing else, and restart nothing
+#   update.sh secrets   ghost-wispr.service's ExecStartPre: refresh the two credentials and, when
+#                       installed pi.env names its secret, Dispatch's address; otherwise retain the
+#                       installed address, if any. Install nothing else, and restart nothing
 #
 # Each release carries its deploy set in ghost-wispr-pi-deploy.tar.gz, beside its binary: ten files
 # and the binary, which this script installs and rolls back together, and the five provisioning
@@ -38,7 +38,7 @@ source "$lib"
 # update.sh.prev with pi-lib.sh.prev, a pair that ran together, at once, and that pair installs the
 # release again (GPT-6.1 Sol's review of #212, round 2). update_test.sh's whole-set holds that this
 # list names each pi-lib.sh function the script calls.
-readonly LIB_FUNCTIONS=(durable_rename durable_remove render_config env_kept_lines env_secret_lines
+readonly LIB_FUNCTIONS=(durable_rename durable_remove render_config env_managed_kept_lines env_managed_secret_lines
   env_dispatch_url_line config_override_names manager_override_names unit_drop_ins serve_conf_lines device_tailnet_name
   serve_lines_from_status bootstrap_drift journald_conf_values journald_value journald_expected
   journald_running journald_differences)
@@ -74,10 +74,11 @@ readonly CERTIFICATE_JOURNAL="$DEPLOY_DIR/device.crt.version.new"
 # A rollback reads the status of a recorder whose state it could not read again every RECHECK_EVERY
 # seconds, and at most ROLLBACK_READS times.
 readonly RECHECK_EVERY=120 ROLLBACK_READS=3
-# The deploy set, with the binary, ghost-wispr (C2). pi-lib.sh goes in before update.sh: a run cut
-# short between the two then leaves the update.sh before beside the new library, which runs while
-# each library only adds functions, and a library that lacks a function update.sh calls makes it
-# exit 2 before it changes anything (LIB_FUNCTIONS).
+# The deploy set, with the binary, ghost-wispr (C2). pi.env and pi-lib.sh go in before update.sh.
+# An interruption between the library and updater leaves the previous updater (8547f9c6) beside
+# this library: its helpers still refresh two credentials and retain the installed address.
+# The reverse mismatch lacks this updater's managed helpers and exits 2 before changing anything,
+# so the launcher runs the matching .prev pair (LIB_FUNCTIONS).
 readonly SET_FILES=(ghost-wispr.yaml pi.env pi-lib.sh update.sh wait-for-network.sh wait-for-time-sync.sh
   ghost-wispr.service 99-ghost-wispr.rules logind-power-key.conf journald-ghost-wispr.conf)
 readonly PROVISIONING_FILES=(provision.sh ghost-wispr-update-launcher.sh ghost-wispr-update.service
@@ -345,10 +346,10 @@ render_env() {
       env_dispatch_url_line "$env" >>"$out" || return 1
     fi
   elif [[ -f $env ]]; then
-    env_secret_lines "$env" >>"$out" || return 1
+    env_managed_secret_lines "$env" >>"$out" || return 1
   fi
   if [[ -f $env ]]; then
-    env_kept_lines "$env" >>"$out" || return 1
+    env_managed_kept_lines "$env" >>"$out" || return 1
   fi
 }
 
