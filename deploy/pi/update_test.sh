@@ -20,14 +20,13 @@ readonly pi="$work_dir/pi"
 readonly opt="$pi/opt" units="$pi/units" root="$pi/root" state="$pi/state" device_key="$pi/key.pem"
 readonly releases="$work_dir/releases" bin="$work_dir/bin" timeout_bin="$work_dir/timeout-bin" fakes="$work_dir/fakes"
 
-# The cases of the spec's check c-update (dispatch://INFRA-5935/spec v5), those of GPT-6.1 Sol's
-# reviews of #212, durable-writes, power-cut and half-replaced-updater, and old-updater-first-start
-# (dispatch://INFRA-5892), each of which begin names.
+# Named cases that begin selects and reports with each failure.
 readonly case_names=(whole-set system-files-unchanged env-lines local-settings-untouched override-refused
   drop-in-refused rollback-whole-set journald-activation partial-install same-commit-different-set transition
   no-binary-yet prev-copy-by-rename busy-session busy-call busy-during-download held-link-versions bad-manifest
   secrets-only-change secrets-read-fails pi-secrets-hangs certificate release-and-certificate secrets-mode
-  drift launcher half-replaced-updater old-updater-first-start unit-limits durable-writes power-cut)
+  secrets-mode-older-env secrets-mode-url-read-fails drift launcher half-replaced-updater old-updater-first-start
+  partial-revert partial-revert-prev unit-limits durable-writes power-cut)
 current_case=setup
 ran_cases=' '
 
@@ -3335,6 +3334,7 @@ expect_env secrets-mode GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CE
 grep -Fqx "binary $opt/ghost-wispr" "$state/pi-secrets.log" && grep -Fqx 'timeout 60s kill-after 5s' "$state/pi-secrets.log" \
   || fail "secrets-mode: pi-secrets did not run from the installed binary under its bound: $(<"$state/pi-secrets.log")"
 expect_secrets_flag secrets-mode --credentials "$opt/google-credentials.json"
+expect_secrets_flag secrets-mode --env-secret GHOST_WISPR_CONCIERGE_DISPATCH_URL=example-dispatch-url-secret
 # It removes a staging directory older than 46 minutes at its start too, and no younger one (see
 # partial-install).
 stale_stages_pi
@@ -3358,6 +3358,63 @@ run_update secrets
 expect_run 'secrets-mode, a read failure' 10
 expect_unchanged 'secrets-mode, a read failure' "$before"
 [[ ! -s $state/systemctl.log ]] || fail "secrets-mode, a read failure: called systemctl: $(<"$state/systemctl.log")"
+
+begin secrets-mode-older-env
+# An older pi.env refreshes only the credentials, even when the caller exports an address secret.
+# Keep the last real address entry once, including its quotes and spacing, but no line inside a
+# quoted operator value. The byte comparison also checks CRs and an unrelated final line without LF.
+printf '%s' $'# operator note\r\nGHOST_WISPR_NOTE="a note\nGHOST_WISPR_CONCIERGE_DISPATCH_URL=https://not-an-entry.example.invalid\nend"\n\tGHOST_WISPR_JABRA_MUTE_BUTTON=false\rGHOST_WISPR_MIC_DEVICE=hw:1' \
+  >"$work_dir/older-env-kept"
+for address in installed absent; do
+  what="secrets-mode-older-env ($address address)"
+  new_pi
+  install_set b
+  test_pi_env | grep -v '^PI_DISPATCH_URL_SECRET=' >"$opt/pi.env"
+  write_env "$opt/.env" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+    GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-1 GHOST_WISPR_DISPATCH_TOKEN=tok-test-1
+  if [[ $address == installed ]]; then
+    printf '%s\n' GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-first.example.invalid >>"$opt/.env"
+    printf '  GHOST_WISPR_CONCIERGE_DISPATCH_URL \t= "https://dispatch-retained.example.invalid"\r' >>"$opt/.env"
+  fi
+  cat -- "$work_dir/older-env-kept" >>"$opt/.env"
+  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+  PI_DISPATCH_URL_SECRET=example-stale-url-secret run_update secrets
+  expect_run "$what" 0 'ghost-wispr update: installed secrets'
+  [[ $(grep -c '^arg --env-secret$' "$state/pi-secrets.log") == 2 ]] \
+    || fail "$what: did not request exactly two credentials: $(<"$state/pi-secrets.log")"
+  if grep -Fq GHOST_WISPR_CONCIERGE_DISPATCH_URL "$state/pi-secrets.log"; then
+    fail "$what: requested an address secret absent from pi.env: $(<"$state/pi-secrets.log")"
+  fi
+  {
+    printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+      GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2
+    if [[ $address == installed ]]; then
+      printf 'GHOST_WISPR_CONCIERGE_DISPATCH_URL \t= "https://dispatch-retained.example.invalid"\n'
+    fi
+    cat -- "$work_dir/older-env-kept"
+  } >"$work_dir/older-env.want"
+  cmp -s -- "$work_dir/older-env.want" "$opt/.env" \
+    || fail "$what: changed the installed address, fabricated one, or changed unrelated .env bytes: $(od -c "$opt/.env")"
+  [[ $(stat -c %a -- "$opt/.env") == 600 ]] || fail "$what: .env is not mode 600"
+  [[ ! -s $state/systemctl.log && ! -s $state/curl.log && ! -s $state/sudo.log ]] \
+    || fail "$what: did more than write .env: $(cat -- "$state/systemctl.log" "$state/curl.log" "$state/sudo.log")"
+done
+
+begin secrets-mode-url-read-fails
+# A configured address whose read fails must keep the whole installed .env, not publish the two
+# freshly read credentials without its address.
+new_pi
+install_set b
+printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+before=$(snapshot)
+run_update secrets
+expect_run secrets-mode-url-read-fails 10 \
+  'pi-secrets: could not read GHOST_WISPR_CONCIERGE_DISPATCH_URL from example-dispatch-url-secret' \
+  'ghost-wispr update: pi-secrets failed with exit 1; .env keeps its secret lines'
+expect_secrets_flag secrets-mode-url-read-fails --env-secret GHOST_WISPR_CONCIERGE_DISPATCH_URL=example-dispatch-url-secret
+expect_unchanged secrets-mode-url-read-fails "$before"
+[[ ! -s $state/systemctl.log && ! -s $state/curl.log && ! -s $state/sudo.log ]] \
+  || fail "secrets-mode-url-read-fails: called a service or release tool: $(cat -- "$state/systemctl.log" "$state/curl.log" "$state/sudo.log")"
 
 begin drift
 # drift (D4): the bootstrap files and Serve are provision.sh's alone. Each run compares them with the
@@ -3886,6 +3943,77 @@ expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFI
 [[ $(restarts) == 1 && -e $state/active \
   && $(grep '^restart ' "$state/systemctl.log") == "restart binary=$(sha "$opt/ghost-wispr") env=$(sha "$work_dir/old-base.env") config=$(sha "$opt/ghost-wispr.yaml") crt=$(sha "$opt/device.crt")" ]] \
   || fail "$what: the recorder did not start, on the .env with no address line: $(<"$state/systemctl.log")"
+
+# A revert cut after pi.env leaves this updater reading the four older required settings. A cut
+# before pi-lib.sh keeps its library. A cut before update.sh leaves the older library, so the
+# launcher must run the current .prev pair. Both paths must finish the earlier release with two
+# refreshed credentials and the installed address, then accept a subsequent current release.
+for cut_before in pi-lib.sh update.sh; do
+  if [[ $cut_before == pi-lib.sh ]]; then
+    begin partial-revert
+  else
+    begin partial-revert-prev
+  fi
+  what=$current_case
+  new_pi
+  install_set new-target
+  save_installed "$work_dir/before-partial-revert"
+  printf '%s 1\n' "$cut_before" >"$state/kill-at-rename"
+  release=old-base run_update
+  [[ $status == 137 && ! -e $state/kill-at-rename ]] \
+    || fail "$what: the revert was not cut before $cut_before: exit $status; output: $out"
+  cmp -s -- "$releases/old-base/ghost-wispr-pi-deploy/pi.env" "$opt/pi.env" \
+    || fail "$what: the revert did not install the older pi.env"
+  cmp -s -- "$releases/new-target/ghost-wispr-pi-deploy/update.sh" "$opt/update.sh" \
+    || fail "$what: the cut did not leave the current update.sh installed"
+  if [[ $cut_before == pi-lib.sh ]]; then
+    cmp -s -- "$releases/new-target/ghost-wispr-pi-deploy/pi-lib.sh" "$opt/pi-lib.sh" \
+      || fail "$what: the cut did not leave the current library installed"
+  else
+    cmp -s -- "$releases/old-base/ghost-wispr-pi-deploy/pi-lib.sh" "$opt/pi-lib.sh" \
+      || fail "$what: the cut did not leave the older library installed"
+  fi
+  for file in update.sh pi-lib.sh; do
+    cmp -s -- "$releases/new-target/ghost-wispr-pi-deploy/$file" "$opt/$file.prev" \
+      || fail "$what: the cut did not retain the current $file as .prev"
+  done
+  : >"$state/pi-secrets.log"
+  : >"$state/start-pi-secrets.log"
+  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 >"$state/secrets"
+  PI_DISPATCH_URL_SECRET=example-stale-url-secret release=old-base fake_timeout=1 run_launcher
+  expect_run "$what" 0 "ghost-wispr update: installed commit $commit_base (invocation test-invocation-9)"
+  if [[ $cut_before == update.sh ]]; then
+    expect_line "$what" 'ghost-wispr launcher: update.sh exited 2; running update.sh.prev'
+  else
+    expect_no_output "$what" 'running update.sh.prev'
+  fi
+  expect_set_of "$what" old-base
+  expect_verified "$what" old-base
+  expect_prev_is "$what" "$work_dir/before-partial-revert"
+  expect_env "$what" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+    GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-2 GHOST_WISPR_DISPATCH_TOKEN=tok-test-2 \
+    GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-1.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  [[ $(grep -c '^arg --env-secret$' "$state/pi-secrets.log") == 2 && $(failed_runs) == 0 ]] \
+    || fail "$what: did not finish with two credential reads and no failed runs: $(<"$state/pi-secrets.log")"
+  if grep -Fq GHOST_WISPR_CONCIERGE_DISPATCH_URL "$state/pi-secrets.log" "$state/start-pi-secrets.log"; then
+    fail "$what: a read requested an address secret absent from pi.env"
+  fi
+  # The installed historical updater still takes the next release. Its restart runs the current
+  # secrets mode, which now reads all three configured secrets and replaces the retained address.
+  : >"$state/pi-secrets.log"
+  : >"$state/start-pi-secrets.log"
+  printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-3 GHOST_WISPR_DISPATCH_TOKEN=tok-test-3 \
+    GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-3.example.invalid >"$state/secrets"
+  release=new-target run_update
+  expect_run "$what, next release" 0 "ghost-wispr update: installed commit $commit_target (invocation test-invocation-7)"
+  expect_set_of "$what, next release" new-target
+  expect_verified "$what, next release" new-target
+  expect_env "$what, next release" GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false \
+    GHOST_WISPR_DEEPGRAM_API_KEY=dg-test-3 GHOST_WISPR_DISPATCH_TOKEN=tok-test-3 \
+    GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://dispatch-3.example.invalid GHOST_WISPR_JABRA_MUTE_BUTTON=false
+  grep -Fqx 'arg GHOST_WISPR_CONCIERGE_DISPATCH_URL=example-dispatch-url-secret' "$state/start-pi-secrets.log" \
+    || fail "$what, next release: ExecStartPre did not request the newly configured address"
+done
 
 # ---------------------------------------------------------------------------------------------------
 # unit-limits: the update unit's one time limit is TimeoutStartSec=infinity, and it runs the

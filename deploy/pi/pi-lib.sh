@@ -209,8 +209,8 @@ render_config() {
 # the variables Ghost Wispr no longer reads, each from the start of its line to its line break,
 # that included. With MODE secrets it prints the last entry of GHOST_WISPR_DEEPGRAM_API_KEY, of
 # GHOST_WISPR_DISPATCH_TOKEN and of GHOST_WISPR_CONCIERGE_DISPATCH_URL, in that order, each from its
-# key to its value's end and then a line feed, and nothing for a variable ENV_FILE does not set. It
-# fails when it cannot read ENV_FILE.
+# key to its value's end and then a line feed, and nothing for a variable ENV_FILE does not set.
+# With MODE dispatch-url it prints only that last address entry. It fails when it cannot read ENV_FILE.
 env_entries() {
   local pl_content
   [[ -r $2 ]] || return 1
@@ -269,6 +269,7 @@ env_entries() {
         printf "%s", out substr(text, at)
       } else {
         secrets = split("GHOST_WISPR_DEEPGRAM_API_KEY GHOST_WISPR_DISPATCH_TOKEN GHOST_WISPR_CONCIERGE_DISPATCH_URL", secret, " ")
+        if (mode == "dispatch-url") secrets = split("GHOST_WISPR_CONCIERGE_DISPATCH_URL", secret, " ")
         for (s = 1; s <= secrets; s++) {
           last = 0
           for (k = 1; k <= count; k++) if (entry_key[k] == secret[s]) last = k
@@ -292,6 +293,11 @@ env_kept_lines() {
 # (R9). It fails when it cannot read ENV_FILE.
 env_secret_lines() {
   env_entries secrets "$1"
+}
+
+# env_dispatch_url_line ENV_FILE prints the last Dispatch address entry systemd reads, if any.
+env_dispatch_url_line() {
+  env_entries dispatch-url "$1"
 }
 
 # config_override_names ENV_FILE prints, one a line, each variable of PI_LIB_CONFIG_FILE_VARIABLE

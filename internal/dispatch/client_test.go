@@ -11,7 +11,6 @@ import (
 	"time"
 )
 
-// testUserAgent is the User-Agent the fake Dispatch's client is given.
 const testUserAgent = "ghost-wispr/0123456789abcdef"
 
 // fakeDispatch serves one handler per path and records the requests.

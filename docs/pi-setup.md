@@ -188,10 +188,16 @@ release while the recorder is free, as it installs any release. The first start 
 after that install runs the new release's `update.sh secrets` before the recorder starts, and that
 run reads the address too, so the recorder starts on a `.env` that holds it.
 
-To go back to an earlier address, change nothing on the Pi: no hand edit of `.env` and no forced
-restart. theorem-labs/agent-infra keeps the secret's older versions, and a reviewed change there
-makes the earlier address the latest version. The Pi takes it at its next normal start of the
-recorder, or at the nightly run's refresh, which restarts the recorder only while it is free.
+Secret Manager address changes reach the Pi while this release or a later one runs. To restore an
+earlier address while a supporting updater runs, change nothing on the Pi: no manual edit of `.env`
+and no forced restart. theorem-labs/agent-infra keeps the secret's older versions, and a reviewed
+change there makes the earlier address the latest version. The Pi takes it at its next normal start
+of the recorder, or at the nightly run's refresh, which restarts the recorder only while it is free.
+
+Reverting this release is not an address rollback. An earlier updater does not refresh or remove
+`GHOST_WISPR_CONCIERGE_DISPATCH_URL`. It retains the last address in `.env`, which overrides the
+reverted release's config template. While that earlier updater runs, further Secret Manager address
+changes do not reach the Pi. Normal release installs still need no manual Pi edit or forced restart.
 
 ## Flash the card
 
