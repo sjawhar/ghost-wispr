@@ -24,7 +24,7 @@ import (
 func TestAFailedSearchLogsNoRoomWords(t *testing.T) {
 	r := newRig(t)
 	logs := r.captureLogs()
-	client, err := dispatch.NewClient("http://127.0.0.1:1", "test-token", &http.Client{Timeout: 2 * time.Second})
+	client, err := dispatch.NewClient("http://127.0.0.1:1", "test-token", "", &http.Client{Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}

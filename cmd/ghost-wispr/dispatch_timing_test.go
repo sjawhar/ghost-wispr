@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,9 +30,16 @@ func TestTheEnvoyClientUsesTheHubTransport(t *testing.T) {
 
 // TestDispatchCallsAreTimedByRouteOnly fails if a Dispatch call of the
 // Concierge's client is not logged with its route and time, or the log holds
-// the issue key or the search's words, which are the room's.
+// the issue key or the search's words, which are the room's. It also fails
+// if a call's User-Agent is not ghost-wispr/<commit>, by which Dispatch's
+// request log tells the unit's calls apart.
 func TestDispatchCallsAreTimedByRouteOnly(t *testing.T) {
+	var mu sync.Mutex
+	var agents []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		agents = append(agents, r.UserAgent())
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/search"):
@@ -43,7 +51,7 @@ func TestDispatchCallsAreTimedByRouteOnly(t *testing.T) {
 	t.Cleanup(server.Close)
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
-	client, err := dispatch.NewClient(server.URL, strings.Repeat("k", 8), newDispatchHTTP(logger))
+	client, err := dispatch.NewClient(server.URL, strings.Repeat("k", 8), dispatchUserAgent(), newDispatchHTTP(logger))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,6 +70,17 @@ func TestDispatchCallsAreTimedByRouteOnly(t *testing.T) {
 	for _, room := range []string{"purple", "elephant", "ABC-12", "abc-12"} {
 		if strings.Contains(got, room) {
 			t.Errorf("the log holds %q, the room's words:\n%s", room, got)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(agents) != 2 {
+		t.Errorf("control: %d calls reached the fake Dispatch, want 2", len(agents))
+	}
+	want := "ghost-wispr/" + Commit
+	for _, agent := range agents {
+		if agent != want {
+			t.Errorf("a Dispatch call's User-Agent = %q, want %q", agent, want)
 		}
 	}
 }
@@ -114,7 +133,7 @@ func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
-			client, err := dispatch.NewClient(tc.url, strings.Repeat("k", 8), newDispatchHTTP(slog.New(slog.NewTextHandler(&logs, nil))))
+			client, err := dispatch.NewClient(tc.url, strings.Repeat("k", 8), dispatchUserAgent(), newDispatchHTTP(slog.New(slog.NewTextHandler(&logs, nil))))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -133,7 +152,7 @@ func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
 		})
 	}
 	var logs bytes.Buffer
-	client, err := dispatch.NewClient(closedURL, strings.Repeat("k", 8), newDispatchHTTP(slog.New(slog.NewTextHandler(&logs, nil))))
+	client, err := dispatch.NewClient(closedURL, strings.Repeat("k", 8), dispatchUserAgent(), newDispatchHTTP(slog.New(slog.NewTextHandler(&logs, nil))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +173,7 @@ func TestAClientTimeoutIsLoggedAsItsBound(t *testing.T) {
 	var logs bytes.Buffer
 	httpClient := newDispatchHTTP(slog.New(slog.NewTextHandler(&logs, nil)))
 	httpClient.Timeout = 4 * time.Millisecond
-	client, err := dispatch.NewClient(held.URL, strings.Repeat("k", 8), httpClient)
+	client, err := dispatch.NewClient(held.URL, strings.Repeat("k", 8), dispatchUserAgent(), httpClient)
 	if err != nil {
 		t.Fatal(err)
 	}

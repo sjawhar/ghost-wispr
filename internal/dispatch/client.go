@@ -39,15 +39,18 @@ const maxAnswerBytes = 8 << 20
 
 // Client calls one Dispatch server.
 type Client struct {
-	base  *url.URL
-	token string
-	http  *http.Client
+	base      *url.URL
+	token     string
+	userAgent string
+	http      *http.Client
 }
 
 // NewClient returns a client for the server at baseURL (scheme and host, such
-// as https://dispatch.example) with the bearer token. httpClient nil uses a
-// client with a 15 s timeout.
-func NewClient(baseURL, token string, httpClient *http.Client) (*Client, error) {
+// as https://dispatch.example) with the bearer token. userAgent is the
+// User-Agent of every call, such as ghost-wispr/<commit>, so Dispatch's
+// request log can tell which program called; empty sends Go's default.
+// httpClient nil uses a client with a 15 s timeout.
+func NewClient(baseURL, token, userAgent string, httpClient *http.Client) (*Client, error) {
 	base, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || base.Scheme == "" || base.Host == "" {
 		return nil, fmt.Errorf("dispatch: the server URL %q names no scheme and host", baseURL)
@@ -59,7 +62,7 @@ func NewClient(baseURL, token string, httpClient *http.Client) (*Client, error) 
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
-	return &Client{base: base, token: token, http: httpClient}, nil
+	return &Client{base: base, token: token, userAgent: userAgent, http: httpClient}, nil
 }
 
 // APIError is an answer that is no success. Code is Dispatch's error code
@@ -351,6 +354,11 @@ func (c *Client) get(ctx context.Context, route, path string, params url.Values,
 	}
 	request.Header.Set("Authorization", "Bearer "+c.token)
 	request.Header.Set("Accept", "application/json")
+	// An empty User-Agent header would send none at all; with no header Go
+	// sends its default.
+	if c.userAgent != "" {
+		request.Header.Set("User-Agent", c.userAgent)
+	}
 	response, err := c.http.Do(request)
 	if err != nil {
 		return fmt.Errorf("%w: %s: %w", ErrUnreachable, route, withoutURL(err))
