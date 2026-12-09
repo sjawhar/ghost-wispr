@@ -911,9 +911,9 @@ step `--unit ghost-wispr-branch.service`:
 bash accept-voice.sh --step states --phrase start.wav --speech stop.wav --unit ghost-wispr-branch.service
 ```
 
-With `--unit`, the driver runs only `states` and the steps that read without changing the unit
-(`reach`, `holder-cases` and `tts-first-audio`). Every other step prints `UNKNOWN`, naming itself,
-before any change: it runs against the release after the merge, as "Accept the meeting voice" says.
+With `--unit`, the driver runs only `states` and `reach`, the step that reads without changing the
+unit. Every other step prints `UNKNOWN`, naming itself, before any change: it runs against the
+release after the merge, as "Accept the meeting voice" says.
 
 The driver runs the step on that unit as it runs: it never starts, stops or restarts a unit and
 never writes `.env`. Where the step would write a setting into `.env` and restart the release, the
@@ -932,15 +932,14 @@ alone: it never resumes or closes it, and fails. It reads the unit at its start 
 before each resume and close. It only pauses what answers when it captures, since the run's resume
 is saved and a new process starts capturing from it; a pause opens no microphone.
 
-The commands the driver runs itself (`ghost-wispr light-state`, `issue-holder` and
-`tts-first-audio`) run the build's own binary: the path of the unit's `ExecStart`, whose `pid` must
-be its main process, with that process's environment alone (`/proc/<MainPID>/environ`), every key
-kept, in `/opt/ghost-wispr`. That environment never passes through a command line: the driver's
-Python helper reads it and starts the binary with it. A variable the driver's own shell holds, such
-as a token, never reaches it. Each setting the driver reads itself, such as `tts-first-audio`'s
-default model, `reach`'s Dispatch URL and token and the Envoy hub's URL, comes from that environment
-too, as the recorder reads it (an empty value is no setting), else from the config the unit loads
-(`GHOST_WISPR_CONFIG` in that environment, else `ghost-wispr.yaml`, a relative path in
+The command `states` runs itself (`ghost-wispr light-state`) runs the build's own binary: the path
+of the unit's `ExecStart`, whose `pid` must be its main process, with that process's environment
+alone (`/proc/<MainPID>/environ`), every key kept, in `/opt/ghost-wispr`. That environment never
+passes through a command line: the driver's Python helper reads it and starts the binary with it. A
+variable the driver's own shell holds, such as a token, never reaches it. Each setting the driver
+reads itself, such as `reach`'s Dispatch URL and token and the Envoy hub's URL, comes from that
+environment too, as the recorder reads it (an empty value is no setting), else from the config the
+unit loads (`GHOST_WISPR_CONFIG` in that environment, else `ghost-wispr.yaml`, a relative path in
 `/opt/ghost-wispr`) and its local settings file beside it, never from `.env`: a setting given with
 `--env` is the one it reads. `reach`'s requests connect directly, through no proxy of the driver's
 own shell, as a build with no proxy does; a unit whose environment names an HTTP proxy
@@ -1934,37 +1933,20 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    Then unload the loopback: `sudo modprobe -r snd-aloop`.
 5. The after-merge checks of slice 1 each run one step: `bash accept-voice.sh --step NAME ...`;
    `--help` lists the steps and what each needs. They need more inputs than the question:
-   - spoken clips made with any speech synthesizer: `--second-question` and `--never-mind` WAVs,
-     and the `--question-dir`, `--talkover-dir` and `--backchannel-dir` directories of WAVs;
-   - for `wake-sound`, `scripted`, `barge-in`, `playback-cancel`, `joined` and `ask-agent`, a USB
-     microphone about 30 cm from the Jabra, named by `--rig-mic` (such as
-     `plughw:CARD=Mic,DEV=0`). These steps play through the Jabra, so run them with the room empty.
-     The step asks you to confirm that, measures the room and sets its sound threshold 10 dB above
-     the room's peak;
-   - for `holder-cases` and `ask-holder`, scratch issues in Dispatch: one claimed by a live agent
-     session (`--issue-live`), one by a stopped session (`--issue-stopped`), one by a person
-     (`--issue-person`) and one with no session (`--issue-none`). The steps only read them, and ask
-     the live agent one question.
+   - for `wake-sound`, `playback-cancel`, `ask-agent` and `pause-closes-vendors`, a USB microphone
+     about 30 cm from the Jabra, named by `--rig-mic` (such as `plughw:CARD=Mic,DEV=0`). These
+     steps play through the Jabra, so run them with the room empty. The step asks you to confirm
+     that, measures the room and sets its sound threshold 10 dB above the room's peak;
    - for `ask-agent`, a question WAV that asks "Ghost Wispr test agent", a `--go-ahead` WAV, and
      `--request-words` containing words from that question. The step opens its own test agent,
      checks the message and reply, LED 2 and answer sound, then checks an unsolicited message.
 
-   `reach`, `holder-cases` and `tts-first-audio` change nothing on the unit; the others restore it as
-   in point 4. `reach` runs its control first: the Dispatch, Envoy hub and NATS probes each read the
-   lowest loopback port that `ss -ltn` shows nothing listens on, and the registry probe asks the hub
-   for a fresh random session id that it does not hold. Each must report the failure, in a `PASS`
-   line. A probe that reports success there reports success whatever it reads, so it is blind: the
-   step prints `UNKNOWN` naming it, makes none of its real reads, and exits 2. `holder-cases` runs
-   `ghost-wispr issue-holder KEY`, which prints the Concierge's answer for the issue's holder without
-   opening an Envoy session; `tts-first-audio` runs
-   `ghost-wispr tts-first-audio --model PROVIDER/MODEL` for each `--model` (by default the unit's
-   `tts.model`), which times each sentence to its first audio frame and plays nothing. To compare
-   Vertex AI's locations and Aura, and run the whole-clip control:
-
-   ```bash
-   bash accept-voice.sh --step tts-first-audio --model vertex-us/gemini-3.8-flash-tts \
-     --model vertex/gemini-3.8-flash-tts --model deepgram/aura-2-harmonia-en --clip
-   ```
+   `reach` changes nothing on the unit; the others restore it as in point 4. `reach` runs its
+   control first: the Dispatch, Envoy hub and NATS probes each read the lowest loopback port that
+   `ss -ltn` shows nothing listens on, and the registry probe asks the hub for a fresh random
+   session id that it does not hold. Each must report the failure, in a `PASS` line. A probe that
+   reports success there reports success whatever it reads, so it is blind: the step prints
+   `UNKNOWN` naming it, makes none of its real reads, and exits 2.
 
    `playback-cancel` starts with `ghost-wispr play-sound wake` and `ghost-wispr play-sound start`,
    which each play that sound once on the speaker as the unit plays it and return once the
@@ -1979,7 +1961,7 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    and another second of quiet. This keeps the next question's chime separate from the start sound.
    A start sound that cannot be identified makes the result `UNKNOWN` unless other audio proves a leak.
    The steps that read the service's log lines (the voice timing lines, the speaker's stream and
-   underrun lines, the Concierge's cancel line) read the system journal with
+   underrun lines) read the system journal with
    `sudo -n journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service _PID=<MainPID> --boot=0`, the
    running process's lines in the current boot: the Pi keeps no user journal, and a process ID can
    recur after a reboot. The underrun check reports UNKNOWN if its journal read fails. The windows
@@ -2024,13 +2006,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    Every check passes or fails only when its verdict holds for every time between the bounds, and
    otherwise reports UNKNOWN with how late the recording's times may be. `playback-cancel` passes a
    stop when the late time of its tail is within 20 ms, and fails it when even the early time is
-   over. `wake-sound`, `scripted` and the exchange step's chime and speech pass a delay when its late
-   bound is within the bound, and fail it when its early bound is over. `barge-in` counts a round as
-   stopped or as speech that went on only when the bounds decide it. A backchannel that may have
-   stopped the speech counts against the allowance, and a talk-over that may not have stopped it
-   makes the step UNKNOWN. `joined` passes when even the early time of the words' onset is at or
-   after the end of the go-ahead and the late time is before `voice_spoken`. It fails when no sound
-   longer than the wake sound can start between them, and otherwise reports UNKNOWN.
+   over. `wake-sound` and the exchange step's chime and speech pass a delay when its late bound is
+   within the bound, and fail it when its early bound is over.
    So an arecord slow to open its device makes no time early, and one held back between its header
    and its first read makes no time early by more than those 61 ms, unless it overran or the
    substream is not shown: then these steps can read UNKNOWN.
@@ -2039,9 +2016,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    after it drains the clip. Its WAV length gives the other bound of each: the clip begins no later
    than its length before `aplay` returned, and ends no earlier than its length after `aplay` began.
    So the clips must be WAV files. A delay from a clip's end, such as the exchange step's speech,
-   `scripted`'s first fact and `joined`'s 1 s gap before the hand sound, and a delay from a clip's
-   start, such as `barge-in`'s talk-over median, lies between the two. `aplay`'s own start and exit
-   on a loaded Pi widen the bounds and can make these checks UNKNOWN.
+   lies between the two. `aplay`'s own start and exit on a loaded Pi widen the bounds and can make
+   these checks UNKNOWN.
    Every time the driver compares is on the Pi's monotonic clock (`CLOCK_MONOTONIC`): its own,
    read by a Python process, and the voice's, which each timing line, `/ws` voice event and test
    agent step carries as `at_mono_ns`. A step of the system clock (an NTP step, `settimeofday`)
@@ -2051,9 +2027,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    sound about 1 to 2 ms after it arrives: its converter's filter and the USB audio class transfer,
    which moves audio in 1 ms frames. The driver allows 2 ms for that delay: every early bound comes
    2 ms earlier, and every silence's lower bound 2 ms shorter. So a time within 2 ms of a bound reads
-   UNKNOWN: words that begin less than 2 ms after the end of the go-ahead do not pass `joined`, and a
-   playback-cancel tail that may be 18 to 20 ms is not a FAIL. The 2 ms is an assumption about the
-   rig, not a measured bound. A microphone slower than that can make an early bound late by the
+   UNKNOWN: words that begin less than 2 ms after the end of the go-ahead do not pass `ask-agent`,
+   and a playback-cancel tail that may be 18 to 20 ms is not a FAIL. The 2 ms is an assumption about
+   the rig, not a measured bound. A microphone slower than that can make an early bound late by the
    difference.
    `playback-cancel` also checks that nothing starts after the next question's chime before its
    answer can be heard. The service logs an `audible` timing line as each sound on the chime or the
