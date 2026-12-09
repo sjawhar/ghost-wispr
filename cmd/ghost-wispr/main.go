@@ -412,7 +412,33 @@ type transcriptCallback struct {
 	// stream is the stream of the socket whose messages this copy hands on,
 	// set once the resilient client gave it one (forStream); nil before.
 	stream *transcribe.Stream
+	// logger is where c's log lines go, a replay's redacted output: the
+	// socket's open and close, at info, and the warnings, its socket's own
+	// included (socketLog). nil: the process's loggers, as the unit writes
+	// them.
+	logger *slog.Logger
 }
+
+// println logs line as c's socket opens or closes.
+func (c transcriptCallback) println(line string) {
+	if c.logger != nil {
+		c.logger.Info(line)
+		return
+	}
+	log.Println(line)
+}
+
+// warnings is where c's warnings go.
+func (c transcriptCallback) warnings() *slog.Logger {
+	if c.logger != nil {
+		return c.logger
+	}
+	return slog.Default()
+}
+
+// socketLog is where the socket c is the callback of logs its own
+// diagnostics (deepgramSocket.warnings); nil, the process's logger.
+func (c transcriptCallback) socketLog() *slog.Logger { return c.logger }
 
 // forStream is c for the messages of the socket with stream
 // (streamedCallback).
@@ -434,7 +460,7 @@ func (c transcriptCallback) admit(kind string, streamSeconds float64) bool {
 	if active, ok := c.manager.(interface{ ActiveSession() (string, time.Time) }); ok {
 		sessionID, _ = active.ActiveSession()
 	}
-	slog.Warn("deepgram: a replaced socket's message came after its wait for its last results; dropped", "kind", kind, "session_id", sessionID, "stream_seconds", streamSeconds)
+	c.warnings().Warn("deepgram: a replaced socket's message came after its wait for its last results; dropped", "kind", kind, "session_id", sessionID, "stream_seconds", streamSeconds)
 	return false
 }
 
@@ -558,7 +584,7 @@ func voiceTranscript(mr *api.MessageResponse, at monoclock.Stamp, stamp func() (
 // before the new socket replaces the dead one, and the reconnect marks the
 // client connected itself once its buffered audio is sent.
 func (c transcriptCallback) Open(*api.OpenResponse) error {
-	log.Println("connected to Deepgram")
+	c.println("connected to Deepgram")
 	return nil
 }
 
@@ -606,7 +632,7 @@ func (c transcriptCallback) UtteranceEnd(ur *api.UtteranceEndResponse) error {
 // A retired socket that ends after its wait for its last results changes
 // nothing: the next socket's results already reach the session.
 func (c transcriptCallback) Close(*api.CloseResponse) error {
-	log.Println("disconnected from Deepgram")
+	c.println("disconnected from Deepgram")
 	if c.stream != nil && !c.stream.Admit() {
 		return nil
 	}
@@ -620,7 +646,7 @@ func (c transcriptCallback) Close(*api.CloseResponse) error {
 // text, which can quote what it heard. The socket logs its own read errors
 // itself (deepgramSocket.read).
 func (c transcriptCallback) Error(er *api.ErrorResponse) error {
-	slog.Warn("deepgram error", "provider", "deepgram", "code", providererr.Token(er.ErrCode), "variant", providererr.Token(er.Variant))
+	c.warnings().Warn("deepgram error", "provider", "deepgram", "code", providererr.Token(er.ErrCode), "variant", providererr.Token(er.Variant))
 	return nil
 }
 

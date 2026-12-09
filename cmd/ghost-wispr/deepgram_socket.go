@@ -100,6 +100,24 @@ type deepgramSocket struct {
 	configWant    []string
 	configSent    []string
 	configAnswer  func(keyterms []string, taken bool)
+
+	// logger is where the socket logs its diagnostics, its callback's
+	// (socketLogger); nil, the process's logger (warnings).
+	logger *slog.Logger
+}
+
+// socketLogger is a socket callback that names where its socket logs: the
+// transcript callback, a replay's redacted output; nil, the process's.
+type socketLogger interface {
+	socketLog() *slog.Logger
+}
+
+// warnings is where the socket's diagnostics go.
+func (s *deepgramSocket) warnings() *slog.Logger {
+	if s.logger != nil {
+		return s.logger
+	}
+	return slog.Default()
 }
 
 // streamedCallback is a socket callback that can take its socket's stream:
@@ -161,6 +179,9 @@ func dialDeepgramLive(ctx context.Context, apiKey string, cOptions *interfaces.C
 		callback: callback,
 		timeout:  timeout,
 		done:     make(chan struct{}),
+	}
+	if l, ok := callback.(socketLogger); ok {
+		s.logger = l.socketLog()
 	}
 	s.router.Store(websocketv1api.NewCallbackRouter(callback))
 	_ = s.router.Load().Open(&msginterfaces.OpenResponse{Type: string(msginterfaces.TypeOpenResponse)})
@@ -251,7 +272,7 @@ func (s *deepgramSocket) configured(message []byte) {
 	_ = json.Unmarshal(message, &answer)
 	taken := answer.Type == "ConfigureSuccess"
 	if !taken {
-		slog.Warn("deepgram refused the keyterms of a join or a leave", "provider", "deepgram", "code", providererr.Token(answer.Code))
+		s.warnings().Warn("deepgram refused the keyterms of a join or a leave", "provider", "deepgram", "code", providererr.Token(answer.Code))
 	}
 	s.configMu.Lock()
 	sent, answered := s.configSent, s.configAnswer
@@ -432,13 +453,13 @@ func (s *deepgramSocket) abort() {
 // logSocketEnd logs why Deepgram's socket ended: a close Deepgram sent by
 // its code alone (the reason a close carries is Deepgram's text), any other
 // read error reduced (providererr.From).
-func logSocketEnd(err error) {
+func (s *deepgramSocket) logSocketEnd(err error) {
 	var closed *websocket.CloseError
 	if errors.As(err, &closed) {
-		slog.Warn("deepgram error", "provider", "deepgram", "close_code", closed.Code)
+		s.warnings().Warn("deepgram error", "provider", "deepgram", "close_code", closed.Code)
 		return
 	}
-	slog.Warn("deepgram error", "error", providererr.From("deepgram", err))
+	s.warnings().Warn("deepgram error", "error", providererr.From("deepgram", err))
 }
 
 // read hands Deepgram's messages to the router until the connection ends,
@@ -452,7 +473,7 @@ func (s *deepgramSocket) read() {
 		if err != nil {
 			// A normal close is recorded as it arrives (peerClosed).
 			if !s.closed.Load() && !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
-				logSocketEnd(err)
+				s.logSocketEnd(err)
 				if reporter, ok := s.callback.(interface{ SocketClosed(error) }); ok {
 					reporter.SocketClosed(err)
 				}
