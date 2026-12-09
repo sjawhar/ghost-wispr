@@ -428,3 +428,39 @@ func TestAJoinedSpeechIsLoggedAsJoined(t *testing.T) {
 		t.Errorf("kept %+v, want %+v: the second speech joined the first's, with no start of its own", got, want)
 	}
 }
+
+// TestAJoinedSpeechIsNotSilence fails if a speech of the voice that the
+// speaker played inside another speech (audio.JoinEvent), which has no
+// start of its own, is scored or reported as never played: a request that
+// accepts silence would pass though the room heard the speech, and one that
+// accepts an answer would fail though it got one. Where the replay cannot
+// place the speech in the request's span (here it knows no bounds of the
+// speech it joined), neither may be marked. Its control, silence, is useful
+// for the request that accepts it, and an answer is not.
+func TestAJoinedSpeechIsNotSilence(t *testing.T) {
+	joined := spokenText{At: lateBase.Add(time.Second), Recording: "S1", Speech: 99, Text: "The tap merged.", Joined: true}
+	silence := &corpusRequest{ID: "silence", Outcomes: []corpusOutcome{{SayNothing: true}}}
+	answer := &corpusRequest{ID: "answer", Outcomes: []corpusOutcome{{Answer: true}}}
+	run := &requestRun{from: lateBase, to: lateBase.Add(time.Minute), spoken: []spokenText{joined}}
+	if got := requestResult(codeCheck(silence, run), nil); got == resultUseful {
+		t.Errorf("a request that accepts silence is %s with a speech that played inside another: the joined audio was scored as silence", got)
+	}
+	if got := requestResult(codeCheck(answer, run), nil); got == resultNotUseful {
+		t.Errorf("a request that accepts an answer is %s with a speech that played inside another: the joined audio was scored as silence", got)
+	}
+	if state := joined.state(); state == "never played" {
+		t.Errorf("the joined speech's state is %q", state)
+	}
+	var r requestReport
+	r.describe(run, lateBase, &replayLog{spoken: run.spoken}, nil, nil, "S1")
+	if len(r.Spoken) != 1 || r.Spoken[0].State == "never played" {
+		t.Errorf("the request reports the speech as %+v; want it reported as played", r.Spoken)
+	}
+	quiet := &requestRun{from: lateBase, to: lateBase.Add(time.Minute)}
+	if got := requestResult(codeCheck(silence, quiet), nil); got != resultUseful {
+		t.Errorf("the control, real silence, is %s for a request that accepts silence", got)
+	}
+	if got := requestResult(codeCheck(answer, quiet), nil); got != resultNotUseful {
+		t.Errorf("the control, real silence, is %s for a request that accepts an answer", got)
+	}
+}

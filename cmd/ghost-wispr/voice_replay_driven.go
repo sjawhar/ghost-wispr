@@ -67,21 +67,29 @@ func (c *loggedConversation) forward() {
 // speeches' first audio and when and how each ended, by its per-speech id
 // (the playback's owner, K1's Speech), and which of them played inside a
 // speech another owner started (audio.JoinEvent), which have no start of
-// their own; a second playback of the speech's own owner is no other's.
-// Other speech on the output, such as the read-back sentence, is not the
-// voice's. It returns what stops it.
+// their own, with that speech's start and end, between which they played; a
+// second playback of the speech's own owner is no other's. Other speech on
+// the output, such as the read-back sentence, is not the voice's, though a
+// speech of the voice can play inside it. It returns what stops it.
 func watchSpeech(out *audio.Output, log *replayLog) (remove func()) {
+	type outputSpeech struct {
+		owner      any
+		start, end time.Time
+		cut        bool
+	}
 	var mu sync.Mutex
-	starters := map[uint64]any{} // each speech's owner, by the Output's number
+	speeches := map[uint64]*outputSpeech{} // the voice input's speeches, by the Output's number
 	unwatch := out.OnSpeech(func(e audio.SpeechEvent) {
 		if e.Input != audio.InputVoice {
 			return
 		}
+		mu.Lock()
 		if e.Started {
-			mu.Lock()
-			starters[e.Speech] = e.Owner
-			mu.Unlock()
+			speeches[e.Speech] = &outputSpeech{owner: e.Owner, start: e.At}
+		} else if s := speeches[e.Speech]; s != nil {
+			s.end, s.cut = e.At, e.Cancelled
 		}
+		mu.Unlock()
 		speech, ok := e.Owner.(uint64)
 		switch {
 		case !ok:
@@ -93,10 +101,13 @@ func watchSpeech(out *audio.Output, log *replayLog) (remove func()) {
 	})
 	unjoin := out.OnJoin(func(e audio.JoinEvent) {
 		mu.Lock()
-		starter := starters[e.Speech]
+		var in outputSpeech
+		if s := speeches[e.Speech]; s != nil {
+			in = *s
+		}
 		mu.Unlock()
-		if joined, ok := e.Owner.(uint64); ok && e.Input == audio.InputVoice && e.Owner != starter {
-			log.joinedIn(joined)
+		if joined, ok := e.Owner.(uint64); ok && e.Input == audio.InputVoice && e.Owner != in.owner {
+			log.joinedIn(joined, in.start, in.end, in.cut)
 		}
 	})
 	return func() { unwatch(); unjoin() }
