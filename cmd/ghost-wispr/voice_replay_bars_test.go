@@ -37,9 +37,10 @@ func barsRun(engine string, wake, wakeUseful, others int, notUseful []string, la
 // text report do not say so: at least 9 in 10 of the requests whose words
 // hold the wake word useful, rounded up (9 of 10, 3 of 3); every request
 // whose words hold none useful; on Deepgram, whose conversation names the
-// exchange, a late-answer count of 0, while on GPT-Live a late answer is
-// reported and is no bar. It fails too if a request's words that hold the
-// wake word, or a sound-alike of it, are not read as holding it.
+// exchange, a late-answer count of 0 as counted, so that an UNKNOWN count
+// misses it, while on GPT-Live a late answer is reported and is no bar. It
+// fails too if a request's words that hold the wake word, or a sound-alike
+// of it, are not read as holding it.
 func TestEachVoiceMeetsTheBarsOnItsOwn(t *testing.T) {
 	one, none := 1, 0
 	for _, c := range []struct {
@@ -53,8 +54,10 @@ func TestEachVoiceMeetsTheBarsOnItsOwn(t *testing.T) {
 		{"2 of 3 wake-word requests: 9 in 10 rounds up to all 3", barsRun(config.VoiceEngineGPTLive, 3, 2, 0, nil, &none), false, "2 of the 3 requests that hold the wake word are useful, fewer than 3"},
 		{"one of the 3 others not useful", barsRun(config.VoiceEngineGPTLive, 10, 10, 3, []string{"o2"}, &none), false, "of the requests that hold no wake word, o2 not useful"},
 		{"Deepgram with a late answer", barsRun(config.VoiceEngineDGAgent, 10, 10, 3, nil, &one), false, "Deepgram's late-answer count is 1"},
+		{"Deepgram with a count of 0", barsRun(config.VoiceEngineDGAgent, 10, 10, 3, nil, &none), true, ""},
 		{"GPT-Live with a late answer", barsRun(config.VoiceEngineGPTLive, 10, 10, 3, nil, &one), true, ""},
-		{"Deepgram with an UNKNOWN count", barsRun(config.VoiceEngineDGAgent, 10, 10, 3, nil, nil), true, ""},
+		{"GPT-Live with an UNKNOWN count", barsRun(config.VoiceEngineGPTLive, 10, 10, 3, nil, nil), true, ""},
+		{"Deepgram with an UNKNOWN count", barsRun(config.VoiceEngineDGAgent, 10, 10, 3, nil, nil), false, "Deepgram's late-answer count is UNKNOWN"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			c.run.Bars = barsOf(c.run)
@@ -74,6 +77,18 @@ func TestEachVoiceMeetsTheBarsOnItsOwn(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a Deepgram run whose joined speech makes its count UNKNOWN", func(t *testing.T) {
+		run := barsRun(config.VoiceEngineDGAgent, 10, 10, 3, nil, nil)
+		joined := spokenText{At: lateBase.Add(22 * time.Second), Recording: "S1", Conversation: 2, Speech: 99, Text: "The tap merged.", Joined: true}
+		run.countLateAnswers(t.Context(), lateLog(false, joined), lateRecord("Wispr, what is new?"), nil)
+		if run.LateAnswers.Count != nil {
+			t.Fatalf("the count is %d; want UNKNOWN for a speech that played inside another", *run.LateAnswers.Count)
+		}
+		run.Bars = barsOf(run)
+		if run.Bars.Met || (&replayDocument{Runs: []*replayRun{run}}).exitCode(-1) != 1 {
+			t.Errorf("the bars are %+v; want them missed, and exit 1, as an UNKNOWN count is no 0", run.Bars)
+		}
+	})
 	t.Run("the wake word in a request's words", func(t *testing.T) {
 		detector := transcript.New([]string{"Wispr", "Ghost Wispr"})
 		for said, want := range map[string]bool{

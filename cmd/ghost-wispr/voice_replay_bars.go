@@ -16,14 +16,15 @@ import (
 
 // replayBarsRule says, for the header, what each run must meet on its own
 // (c-replay's bars, barsOf).
-const replayBarsRule = "each run on its own: at least 9 in 10 of the requests whose words hold the wake word useful (rounded up), every request whose words hold none useful, and on Deepgram a late-answer count of 0"
+const replayBarsRule = "each run on its own: at least 9 in 10 of the requests whose words hold the wake word useful (rounded up), every request whose words hold none useful, and on Deepgram a late-answer count of 0, counted: an UNKNOWN count misses it"
 
 // barsReport is whether a run meets the bars: at least 9 in 10 of the
 // requests whose words hold the wake word useful, rounded up (9 of the 10
 // of 2026-11-30); every request whose words hold none useful (rows 4, 6 and
 // 7 of the review, which GPT-Live heard only because it kept the exchange
 // open); and, on Deepgram, whose conversation names the exchange, a
-// late-answer count of 0. Missed says each bar the run misses.
+// late-answer count of 0, as counted: an UNKNOWN count is no 0, and misses
+// it. Missed says each bar the run misses.
 type barsReport struct {
 	Met         bool     `json:"met"`
 	WakeRows    int      `json:"wake_word_rows"`
@@ -66,8 +67,17 @@ func barsOf(r *replayRun) *barsReport {
 	if len(notUseful) > 0 {
 		b.Missed = append(b.Missed, fmt.Sprintf("of the requests that hold no wake word, %s not useful", strings.Join(notUseful, ", ")))
 	}
-	if late := r.LateAnswers; r.Engine == config.VoiceEngineDGAgent && late != nil && late.Count != nil && *late.Count > 0 {
-		b.Missed = append(b.Missed, fmt.Sprintf("Deepgram's late-answer count is %d; its conversation names the exchange, so it must be 0", *late.Count))
+	if late := r.LateAnswers; r.Engine == config.VoiceEngineDGAgent {
+		switch {
+		case late == nil || late.Count == nil:
+			why := "the run counted none"
+			if late != nil {
+				why = late.Unknown
+			}
+			b.Missed = append(b.Missed, fmt.Sprintf("Deepgram's late-answer count is UNKNOWN (%s); its bar needs a count of 0", why))
+		case *late.Count > 0:
+			b.Missed = append(b.Missed, fmt.Sprintf("Deepgram's late-answer count is %d; its conversation names the exchange, so it must be 0", *late.Count))
+		}
 	}
 	b.Met = len(b.Missed) == 0
 	return b
