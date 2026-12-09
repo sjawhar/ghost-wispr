@@ -375,11 +375,12 @@ type outputInput struct {
 	// speech is the number of the input's speech under way
 	// (SpeechEvent.Speech).
 	speech uint64
-	// starter is the playback whose audio started the speech under way, and
-	// joins the other playbacks whose audio it took, in the order it first
-	// took each (JoinEvent).
-	starter *Playback
-	joins   []pendingJoin
+	// joins are the playbacks whose audio the speech under way took and that
+	// did not start it, in the order it first took each (JoinEvent). The
+	// playback that started it is marked as in it from its start (mixFrame),
+	// and so joins nothing; no pointer to it is kept, so that the Output
+	// holds no playback that played all its audio.
+	joins []pendingJoin
 
 	// takenFrame is the newest frame with its speech's audio that the
 	// stream has taken (wrote), and takenAt when. A speech ends once the
@@ -491,7 +492,7 @@ type Playback struct {
 	gen     *playGen
 	pending int    // samples queued and not yet taken by the stream
 	seq     uint64 // the frame that took its last sample
-	speech  uint64 // latest Output speech that has taken samples from this playback
+	speech  uint64 // latest Output speech that has taken samples from this playback, or that it started
 	played  playedTime
 }
 
@@ -976,12 +977,11 @@ func (in *outputInput) pull() (float32, *Playback) {
 	pb := in.segments[0].pb
 	pb.pending--
 	if pb.speech != in.speech {
-		// The playback's first sample in this speech: a playback that did
-		// not start the speech joined it, once the stream takes this frame.
+		// The playback's first sample in this speech, and not the playback
+		// that started it: it joined the speech, once the stream takes this
+		// frame.
 		pb.speech = in.speech
-		if pb != in.starter {
-			in.joins = append(in.joins, pendingJoin{owner: pb.owner, frame: in.seq})
-		}
+		in.joins = append(in.joins, pendingJoin{owner: pb.owner, frame: in.seq})
 	}
 	pb.played.add(in.rate, 1)
 	in.spoken.add(in.rate, 1)
@@ -1635,10 +1635,11 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 			// starts is its owner's.
 			var started any
 			if queued && !in.speaking {
-				started = in.segments[0].pb.owner
-				in.starter, in.joins = in.segments[0].pb, nil
+				pb := in.segments[0].pb
+				started = pb.owner
 				o.speeches++
-				in.speech = o.speeches
+				in.speech, in.joins = o.speeches, nil
+				pb.speech = in.speech
 			}
 			in.seq = o.mixed
 			in.render(rate)
@@ -1844,7 +1845,7 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 		}
 	}
 	in.speaking, in.startPending, in.cancelled, in.cancelAt, in.cut, in.spoken, in.quietAt, in.owner = false, false, false, time.Time{}, false, playedTime{}, time.Time{}, nil
-	in.starter, in.joins = nil, nil
+	in.joins = nil
 	in.endClock = speechEndClock{}
 	in.audiblePending = false
 	if in.unsettled != nil {
