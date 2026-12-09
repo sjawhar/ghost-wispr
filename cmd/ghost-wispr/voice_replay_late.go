@@ -261,7 +261,9 @@ type speechAnswer struct {
 
 // tie asks the judge which requests of exchanges each of speeches answers,
 // and returns its ties by speech number. An answer that does not tie each
-// speech once, and no other, is no tie.
+// speech once, and no other, or leaves out whether a speech's exchange asked
+// for it, is no tie: a tie read as unasked would be a late answer the judge
+// never gave.
 func (j *replayJudge) tie(ctx context.Context, exchanges []tieExchange, speeches []tieSpeech) (map[int]speechAnswer, error) {
 	var b strings.Builder
 	b.WriteString("The exchanges:\n")
@@ -285,7 +287,11 @@ func (j *replayJudge) tie(ctx context.Context, exchanges []tieExchange, speeches
 		return nil, quietModelError(err)
 	}
 	var got struct {
-		Speeches []speechAnswer `json:"speeches"`
+		Speeches []struct {
+			Speech  int   `json:"speech"`
+			Answers []int `json:"answers"`
+			Asked   *bool `json:"asked"`
+		} `json:"speeches"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(answer))
 	decoder.DisallowUnknownFields()
@@ -303,7 +309,10 @@ func (j *replayJudge) tie(ctx context.Context, exchanges []tieExchange, speeches
 		if _, twice := ties[a.Speech]; twice {
 			return nil, fmt.Errorf("the judge tied speech %d twice", a.Speech)
 		}
-		ties[a.Speech] = a
+		if a.Asked == nil {
+			return nil, fmt.Errorf("the judge did not say whether speech %d's exchange asked for it", a.Speech)
+		}
+		ties[a.Speech] = speechAnswer{Speech: a.Speech, Answers: a.Answers, Asked: *a.Asked}
 	}
 	if len(ties) != len(speeches) {
 		return nil, fmt.Errorf("the judge tied %d of the %d speeches", len(ties), len(speeches))
