@@ -177,7 +177,7 @@ func downloadDriveRecording(ctx context.Context, guard recordingRestoreGuard, se
 	if len(files) == 0 {
 		return fmt.Errorf("drive has no recording named %s", driveName)
 	}
-	expected, cut, err := guard.LatestRecordingSHA256(sessionID, recordingPath)
+	expected, cut, err := guard.LatestRecordingSHA256(recordingPath)
 	if err != nil {
 		return fmt.Errorf("read latest cut hash for recording %s: %w", destination, err)
 	}
