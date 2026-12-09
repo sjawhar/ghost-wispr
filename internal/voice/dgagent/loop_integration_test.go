@@ -600,9 +600,24 @@ func TestTheReadBackIsOurAudioAndTheAgentsIsDropped(t *testing.T) {
 	}
 	r.loop.GateClosed(1)
 	close(speaker.release)
+	// The act's row takes its last status once the act has done all it
+	// will: a write the pause let through has reached the writer by then.
+	var act storage.VoiceItem
+	integrationEventually(t, "the act's last status", func() bool {
+		rows, err := store.VoiceItems("sess-1")
+		i := slices.IndexFunc(rows, func(row storage.VoiceItem) bool { return row.Kind == "write" })
+		if err != nil || i < 0 {
+			return false
+		}
+		act = rows[i]
+		return act.Status != string(tools.StatusHeld)
+	})
 	select {
 	case <-writer.writes:
 		t.Fatal("pause let the write through")
 	default:
+	}
+	if act.Status != string(tools.StatusCancelled) || act.Reason != "paused" {
+		t.Fatalf("the act ended %s (%s), want cancelled for the pause", act.Status, act.Reason)
 	}
 }

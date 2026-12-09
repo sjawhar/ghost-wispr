@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
@@ -410,10 +411,28 @@ func TestThePromptAndHistoryStayWithin25000Characters(t *testing.T) {
 	})
 }
 
+// formats fails naming the first of s's audio formats and speak provider
+// that is not what the session plays and hears: 16 kHz linear16 in, 24 kHz
+// linear16 out with no container, and Deepgram's Aura-2 speak provider, v1.
+func formats(s *dgagenttest.SettingsMessage) error {
+	in, out, speak := s.Audio.Input, s.Audio.Output, s.Agent.Speak.Provider
+	switch {
+	case in["encoding"] != "linear16" || in["sample_rate"] != float64(InputRate):
+		return fmt.Errorf("audio input = %v, want linear16 at %d Hz", in, InputRate)
+	case out["encoding"] != "linear16" || out["sample_rate"] != float64(OutputRate) || out["container"] != "none":
+		return fmt.Errorf("audio output = %v, want linear16 at %d Hz with no container", out, OutputRate)
+	case speak["type"] != "deepgram" || speak["version"] != "v1" || speak["model"] != DefaultSpeakModel || !strings.HasPrefix(DefaultSpeakModel, "aura-2-"):
+		return fmt.Errorf("speak = %v, want Deepgram's v1 provider with Aura-2's %s", speak, DefaultSpeakModel)
+	}
+	return nil
+}
+
 // TestSettingsCarryMIPOptOutAndNoThinkLive fails if the Settings let
-// Deepgram train on the room, listen without Flux, turn Think Live on, or
-// think with other models than the setting's (Deepgram's default first)
-// with Gemini behind it.
+// Deepgram train on the room, listen without Flux, turn Think Live on, think
+// with other models than the setting's (Deepgram's default first) with
+// Gemini behind it, or declare audio formats or a speak provider other than
+// the session's. Its controls are Settings with each format or speak field
+// changed, which formats must name.
 func TestSettingsCarryMIPOptOutAndNoThinkLive(t *testing.T) {
 	o := openWith(t, Config{Keyterms: []string{"Wispr", "Ghost Wispr"}}, voice.Start{SessionID: "sess-1", Functions: s1Set})
 	s := &o.settings
@@ -430,11 +449,28 @@ func TestSettingsCarryMIPOptOutAndNoThinkLive(t *testing.T) {
 	if keyterms, _ := listen["keyterms"].([]any); len(keyterms) != 2 || keyterms[0] != "Wispr" || keyterms[1] != "Ghost Wispr" {
 		t.Errorf("listen keyterms = %v, want the configured ones", listen["keyterms"])
 	}
-	if s.Audio.Input["sample_rate"] != float64(InputRate) || s.Audio.Output["sample_rate"] != float64(OutputRate) || s.Audio.Output["container"] != "none" {
-		t.Errorf("audio = %+v, want 16 kHz in and %d Hz out with no container", s.Audio, OutputRate)
+	if err := formats(s); err != nil {
+		t.Error(err)
 	}
-	if speak := s.Agent.Speak.Provider; speak["model"] != DefaultSpeakModel || !strings.HasPrefix(DefaultSpeakModel, "aura-2-") {
-		t.Errorf("speak = %v, want Aura-2's %s", speak, DefaultSpeakModel)
+	for _, c := range []struct {
+		name   string
+		change func(*dgagenttest.SettingsMessage)
+		want   string
+	}{
+		{"input mulaw", func(s *dgagenttest.SettingsMessage) { s.Audio.Input["encoding"] = "mulaw" }, "audio input"},
+		{"output mulaw", func(s *dgagenttest.SettingsMessage) { s.Audio.Output["encoding"] = "mulaw" }, "audio output"},
+		{"speak from another provider", func(s *dgagenttest.SettingsMessage) { s.Agent.Speak.Provider["type"] = "eleven_labs" }, "speak"},
+		{"speak v2", func(s *dgagenttest.SettingsMessage) { s.Agent.Speak.Provider["version"] = "v2" }, "speak"},
+	} {
+		t.Run("control: "+c.name, func(t *testing.T) {
+			changed := *s
+			changed.Audio.Input, changed.Audio.Output = maps.Clone(s.Audio.Input), maps.Clone(s.Audio.Output)
+			changed.Agent.Speak.Provider = maps.Clone(s.Agent.Speak.Provider)
+			c.change(&changed)
+			if err := formats(&changed); err == nil || !strings.HasPrefix(err.Error(), c.want) {
+				t.Fatalf("formats = %v, want it to name the %s", err, c.want)
+			}
+		})
 	}
 	var names []string
 	for i := range s.Agent.Think {

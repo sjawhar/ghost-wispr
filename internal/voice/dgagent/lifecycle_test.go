@@ -104,24 +104,62 @@ func TestSettingsWaitForWelcome(t *testing.T) {
 }
 
 // TestOpenWaitsForSettingsApplied fails if Open returns before Deepgram has
-// applied the Settings.
+// applied the Settings, if the session sends Deepgram anything but the
+// Settings before SettingsApplied, the room's audio already queued for it
+// included, or if it does not send that audio, sample for sample, first
+// after SettingsApplied.
 func TestOpenWaitsForSettingsApplied(t *testing.T) {
 	server := dgagenttest.NewServer(t)
 	agent, err := New(&Config{APIKey: "k", URL: server.URL()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := openAsync(t, agent, context.Background())
+	room := make(chan audio.Frame, 1)
+	room <- audio.Frame{PCM: []int16{1, 2, 3}, Rate: InputRate, Channels: 1}
+	type result struct {
+		conv voice.Conversation
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		conv, err := agent.Open(context.Background(), &voice.Start{SessionID: "sess-1", Out: newSpeaker(t).out, Audio: room})
+		done <- result{conv, err}
+	}()
 	c := server.Connection(t)
-	c.Expect(t, dgagenttest.Settings)
+	// Every frame, audio and KeepAlive included: the first is the Settings.
+	frame := func(what string) dgagenttest.Frame {
+		t.Helper()
+		select {
+		case f := <-c.Frames():
+			return f
+		case <-time.After(testWait):
+			t.Fatalf("the session sent no %s", what)
+			return dgagenttest.Frame{}
+		}
+	}
+	if f := frame("Settings"); f.Binary || f.Type != dgagenttest.Settings {
+		t.Fatalf("the session's first frame is %q (binary %v), want the Settings", f.Type, f.Binary)
+	}
 	select {
-	case err := <-done:
-		t.Fatalf("Open returned %v before SettingsApplied", err)
+	case r := <-done:
+		t.Fatalf("Open returned %v before SettingsApplied", r.err)
+	case f := <-c.Frames():
+		t.Fatalf("the session sent %q (binary %v, %d bytes) before SettingsApplied", f.Type, f.Binary, len(f.Raw))
 	case <-time.After(200 * time.Millisecond):
 	}
 	c.Send(map[string]any{"type": "SettingsApplied"})
-	if err := <-done; err != nil {
-		t.Fatalf("Open: %v", err)
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(testWait):
+		t.Fatal("Open did not return after SettingsApplied")
+	}
+	if r.err != nil {
+		t.Fatalf("Open: %v", r.err)
+	}
+	t.Cleanup(func() { _ = r.conv.Close() })
+	if f := frame("room audio"); !f.Binary || !bytes.Equal(f.Raw, pcm16(1, 2, 3)) {
+		t.Fatalf("after SettingsApplied the session sent %q (binary %v) %v, want the queued room audio %v", f.Type, f.Binary, f.Raw, pcm16(1, 2, 3))
 	}
 }
 
@@ -206,9 +244,11 @@ func TestOpenRefusesAStartWithNoOutput(t *testing.T) {
 	server.RequireNoConnection(t, 100*time.Millisecond)
 }
 
-// TestCloseReturnsWithin500ms fails if Close, with the agent speaking, a
-// call pending and nobody reading the events, takes more than K1's 500 ms,
-// leaves the socket open or the speech playing, or never closes the events.
+// TestCloseReturnsWithin500ms fails if the session stops reading Deepgram's
+// messages while nobody reads its events, or if Close, with the agent
+// speaking, a call pending and nobody reading the events, takes more than
+// K1's 500 ms, leaves the socket open or the speech playing, or never closes
+// the events.
 func TestCloseReturnsWithin500ms(t *testing.T) {
 	o := open(t, s1Set...)
 	o.conn.ConversationText("assistant", "Here is a long answer.")
@@ -218,7 +258,13 @@ func TestCloseReturnsWithin500ms(t *testing.T) {
 	for i := range 200 { // more events than anything buffers, unread
 		o.conn.ConversationText("user", fmt.Sprintf("room words %d", i))
 	}
-	time.Sleep(200 * time.Millisecond)
+	// Close begins once nobody has read the events the channel holds, all
+	// it can: the session has more to hand on than anyone takes.
+	unread := o.conv.Events()
+	eventually(t, "the unread events to fill their channel", func() bool { return len(unread) == cap(unread) })
+	// The session reads on: a call that comes now is still taken.
+	o.conn.FunctionCallRequest(dgagenttest.Call{ID: "fc_2", Name: "dispatch_read", Arguments: `{}`, ClientSide: true})
+	eventually(t, "the call that came after the events filled their channel", func() bool { return o.conv.Pending() == 2 })
 	began := time.Now()
 	if err := o.conv.Close(); err != nil {
 		t.Errorf("Close = %v", err)

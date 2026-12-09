@@ -2,11 +2,13 @@ package voice_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -80,9 +82,24 @@ func TestTheReadBackIsOurAudioAndTheAgentsIsDropped(t *testing.T) {
 	}
 	close(speaker.release)
 	r.closeGate()
+	// The act's row takes its last status once the act has done all it
+	// will: a write the pause let through has reached the writer by then.
+	var act storage.VoiceItem
+	waitUntil(t, "the act's last status", func() bool {
+		rows, _ := store.VoiceItems("sess-1")
+		i := slices.IndexFunc(rows, func(row storage.VoiceItem) bool { return row.Kind == "write" })
+		if i < 0 {
+			return false
+		}
+		act = rows[i]
+		return act.Status != string(tools.StatusHeld)
+	})
 	select {
 	case <-writer.writes:
 		t.Fatal("the pause did not cancel the write")
 	default:
+	}
+	if act.Status != string(tools.StatusCancelled) || act.Reason != "paused" {
+		t.Fatalf("the act ended %s (%s), want cancelled for the pause", act.Status, act.Reason)
 	}
 }
