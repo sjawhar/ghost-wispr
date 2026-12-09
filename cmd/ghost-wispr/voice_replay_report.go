@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"time"
 
@@ -247,6 +248,9 @@ type replaySummary struct {
 	Requests      int `json:"requests"`
 	UsefulNoNeeds int `json:"useful_no_needs"`
 	NoNeeds       int `json:"no_needs"`
+	// Unknown counts the requests the code check could not mark
+	// (resultUnknown); with any, the run fails.
+	Unknown int `json:"unknown"`
 	// JudgeFailed counts the requests the judge gave no verdict on; with
 	// any, Judgment says the judgment is incomplete.
 	JudgeFailed int    `json:"judge_failed"`
@@ -342,6 +346,8 @@ func (r *replayRun) count(req *requestReport) {
 		if req.Needs == "" {
 			r.Summary.UsefulNoNeeds++
 		}
+	case resultUnknown:
+		r.Summary.Unknown++
 	case resultJudgeFailed:
 		r.Summary.JudgeFailed++
 		r.Summary.Judgment = fmt.Sprintf("incomplete: the judge gave no verdict on %d requests", r.Summary.JudgeFailed)
@@ -349,11 +355,11 @@ func (r *replayRun) count(req *requestReport) {
 }
 
 // failed reports whether the run fails the replay: it marked nothing
-// (UNKNOWN), was stopped or did not run, has a request the judge gave no
-// verdict on, misses its bars (barsOf), or has fewer useful requests than
-// minUseful (when it is 0 or more).
+// (UNKNOWN), was stopped or did not run, has a request the code check could
+// not mark or the judge gave no verdict on, misses its bars (barsOf), or has
+// fewer useful requests than minUseful (when it is 0 or more).
 func (r *replayRun) failed(minUseful int) bool {
-	return r.Unknown != "" || r.Stopped != "" || r.Summary.JudgeFailed > 0 || (r.Bars != nil && !r.Bars.Met) || (minUseful >= 0 && r.Summary.Useful < minUseful)
+	return r.Unknown != "" || r.Stopped != "" || r.Summary.Unknown > 0 || r.Summary.JudgeFailed > 0 || (r.Bars != nil && !r.Bars.Met) || (minUseful >= 0 && r.Summary.Useful < minUseful)
 }
 
 // exitCode is the replay's exit status: 1 when it marked nothing (UNKNOWN),
@@ -381,7 +387,8 @@ func (r *replayRun) fill(ctx context.Context, requests []*corpusRequest, owned m
 			delete(spans, req)
 		}
 	}
-	r.Acts = actsOf(log, record)
+	writes := writesOf(log, record)
+	r.Acts = actsOf(log, writes)
 	r.Replies = repliesOf(log, record)
 	for _, c := range log.dispatch {
 		if !inAnySpan(spans, c.At) {
@@ -400,8 +407,9 @@ func (r *replayRun) fill(ctx context.Context, requests []*corpusRequest, owned m
 			run := &requestRun{from: span[0], to: span[1],
 				sends:   ofRecording(log.sends, req.Session, func(s *envoySend) string { return s.Recording }),
 				lookups: ofRecording(log.lookups, req.Session, func(l *envoyLookup) string { return l.Recording }),
-				writes:  ofRecording(log.writes, req.Session, func(w *dispatchWrite) string { return w.Recording }),
+				writes:  ofRecording(writes, req.Session, func(w *dispatchWrite) string { return w.Recording }),
 				spoken:  ofRecording(log.spoken, req.Session, func(s *spokenText) string { return s.Recording }),
+				replies: ofRecording(log.replies, req.Session, func(e *replyEntry) string { return e.Reply.Session }),
 			}
 			report.ClockUncertain = p.uncertain(span)
 			report.describe(run, p.wall(req.To), log, r.Acts, r.Replies, req.Session)
@@ -425,26 +433,36 @@ func (r *replayRun) fill(ctx context.Context, requests []*corpusRequest, owned m
 	r.Bars = barsOf(r)
 }
 
-// actsOf is every dry act of log, in the order they began: a comment's
-// function is the one whose write row in the voice record holds the text it
-// wrote, as comment and put_notes both comment.
-func actsOf(log *replayLog, record *replayRecord) []actReport {
+// writesOf is every dry Dispatch write of log, each named by the function
+// that made it: a comment's is the one whose write row in the voice record
+// holds the text it wrote, as comment and put_notes both comment.
+func writesOf(log *replayLog, record *replayRecord) []dispatchWrite {
+	writes := slices.Clone(log.writes)
+	for i := range writes {
+		w := &writes[i]
+		if w.Method != "comment" {
+			continue
+		}
+		for j := range record.writes {
+			if row := &record.writes[j]; row.Text == w.Text && row.SessionID == w.Recording {
+				w.Name = row.Name
+			}
+		}
+	}
+	return writes
+}
+
+// actsOf is every dry act of log, in the order they began: each send and
+// publish, each of writes (writesOf), and each notice.
+func actsOf(log *replayLog, writes []dispatchWrite) []actReport {
 	var acts []actReport
 	for i := range log.sends {
 		s := &log.sends[i]
 		acts = append(acts, actReport{at: s.At, Session: s.Recording, Kind: s.kind(), Name: s.act(), Target: s.Target, Text: s.Text, EventID: s.EventID, InReplyTo: s.InReplyTo})
 	}
-	for i := range log.writes {
-		w := &log.writes[i]
-		name := w.Name
-		if w.Method == "comment" {
-			for j := range record.writes {
-				if row := &record.writes[j]; row.Text == w.Text && row.SessionID == w.Recording {
-					name = row.Name
-				}
-			}
-		}
-		acts = append(acts, actReport{at: w.At, Session: w.Recording, Kind: "write", Name: name, Target: w.Target, Title: w.Title, For: w.For, Text: w.Text, Link: w.Link})
+	for i := range writes {
+		w := &writes[i]
+		acts = append(acts, actReport{at: w.At, Session: w.Recording, Kind: "write", Name: w.Name, Target: w.Target, Title: w.Title, For: w.For, Text: w.Text, Link: w.Link})
 	}
 	for i := range log.notices {
 		n := &log.notices[i]

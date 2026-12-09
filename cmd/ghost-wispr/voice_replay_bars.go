@@ -36,15 +36,19 @@ type barsReport struct {
 }
 
 // barsOf is whether r, which played, meets the bars (barsReport); nil when
-// it marked nothing.
+// it marked nothing. A request the code check could not mark (UNKNOWN)
+// misses them: it may or may not be useful.
 func barsOf(r *replayRun) *barsReport {
 	if r.Unknown != "" {
 		return nil
 	}
 	b := &barsReport{}
-	var notUseful []string
+	var notUseful, unknown []string
 	for i := range r.Requests {
 		req := &r.Requests[i]
+		if req.Result == resultUnknown {
+			unknown = append(unknown, req.ID)
+		}
 		switch {
 		case req.WakeWord:
 			b.WakeRows++
@@ -59,6 +63,9 @@ func barsOf(r *replayRun) *barsReport {
 				notUseful = append(notUseful, req.ID)
 			}
 		}
+	}
+	if len(unknown) > 0 {
+		b.Missed = append(b.Missed, fmt.Sprintf("the code check could not mark requests %s (UNKNOWN), so the bars cannot be shown met", strings.Join(unknown, ", ")))
 	}
 	b.WakeNeeded = int(math.Ceil(float64(9*b.WakeRows) / 10))
 	if b.WakeUseful < b.WakeNeeded {

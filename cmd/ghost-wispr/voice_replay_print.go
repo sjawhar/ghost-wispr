@@ -118,8 +118,12 @@ func (r *replayRun) print(b *strings.Builder) {
 			fmt.Fprintf(b, "  %s from %s about %s: %s\n    text: %q\n", reply.At, reply.From, dash(reply.Issue), reply.outcome(), oneLine(reply.Text))
 		}
 	}
-	fmt.Fprintf(b, "\nsummary: %d of %d requests useful; %d of %d with no needs useful; judgment: %s%s\n",
-		r.Summary.Useful, r.Summary.Requests, r.Summary.UsefulNoNeeds, r.Summary.NoNeeds, r.Summary.Judgment, r.sharedNote())
+	unmarked := ""
+	if r.Summary.Unknown > 0 {
+		unmarked = fmt.Sprintf("; %d the code check could not mark (UNKNOWN)", r.Summary.Unknown)
+	}
+	fmt.Fprintf(b, "\nsummary: %d of %d requests useful; %d of %d with no needs useful%s; judgment: %s%s\n",
+		r.Summary.Useful, r.Summary.Requests, r.Summary.UsefulNoNeeds, r.Summary.NoNeeds, unmarked, r.Summary.Judgment, r.sharedNote())
 	r.LateAnswers.print(b)
 	if r.Bars != nil {
 		if r.Bars.Met {
@@ -261,7 +265,7 @@ func (r *requestReport) print(b *strings.Builder) {
 	for i := range r.Outcomes {
 		outcomes = append(outcomes, r.Outcomes[i].String())
 	}
-	fmt.Fprintf(b, "  accepted outcomes: %s\n  code check: %s, %s\n", strings.Join(outcomes, " | "), mark(r.CodeCheck.Useful), r.CodeCheck.Why)
+	fmt.Fprintf(b, "  accepted outcomes: %s\n  code check: %s, %s\n", strings.Join(outcomes, " | "), r.CodeCheck.mark(), r.CodeCheck.Why)
 	switch {
 	case r.Judge == nil:
 		b.WriteString("  judge: not run\n")
@@ -287,6 +291,14 @@ func mark(useful bool) string {
 		return resultUseful
 	}
 	return resultNotUseful
+}
+
+// mark is the code check's verdict as the report writes it.
+func (v *verdict) mark() string {
+	if v.Unknown {
+		return resultUnknown
+	}
+	return mark(v.Useful)
 }
 
 func dash(s string) string {

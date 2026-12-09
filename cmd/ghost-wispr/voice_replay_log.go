@@ -170,7 +170,9 @@ type envoyNotice struct {
 // the speaker started it), its words, when the speaker took its first audio
 // (zero: never), and how and when it ended: played to its end, or cut.
 // Joined says the speaker played its audio in a speech another owner
-// started (audio.SpeechEvent.Joined): it has no start of its own.
+// started (audio.JoinEvent): it has no start of its own, and it played
+// somewhere from JoinedFrom to JoinedTo, that speech's start and end (zero
+// when the log never saw them), which JoinedCut says was cut.
 type spokenText struct {
 	At           time.Time
 	Recording    string
@@ -182,12 +184,20 @@ type spokenText struct {
 	EndedAt      time.Time
 	Cut          bool
 	Joined       bool
+	JoinedFrom   time.Time
+	JoinedTo     time.Time
+	JoinedCut    bool
 }
 
-// state is what became of the speech: played whole, cut, or never played.
-// A speech the speaker never ended was cut by the replay's end.
+// state is what became of the speech: played whole, cut, played inside
+// another speech (cut, when that one was), or never played. A speech the
+// speaker never ended was cut by the replay's end.
 func (s *spokenText) state() string {
 	switch {
+	case s.Played.IsZero() && s.Joined && s.JoinedCut:
+		return "played inside another speech, cut"
+	case s.Played.IsZero() && s.Joined:
+		return "played inside another speech"
 	case s.Played.IsZero():
 		return "never played"
 	case s.Ended && !s.Cut:
@@ -342,8 +352,9 @@ func (l *replayLog) ended(speech uint64, cut bool, at time.Time) {
 }
 
 // joinedIn notes that the speaker played speech's audio in a speech another
-// owner started.
-func (l *replayLog) joinedIn(speech uint64) {
+// owner started, which the speaker started at from and ended at to, cut or
+// not.
+func (l *replayLog) joinedIn(speech uint64, from, to time.Time, cut bool) {
 	recording := l.recordingNow()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -352,7 +363,7 @@ func (l *replayLog) joinedIn(speech uint64) {
 		l.spoken = append(l.spoken, spokenText{At: time.Now(), Recording: recording, Speech: speech})
 		s = &l.spoken[len(l.spoken)-1]
 	}
-	s.Joined = true
+	s.Joined, s.JoinedFrom, s.JoinedTo, s.JoinedCut = true, from, to, cut
 }
 
 // opened keeps a conversation the voice opened now in session, and returns
