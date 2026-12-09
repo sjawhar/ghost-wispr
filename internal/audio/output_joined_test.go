@@ -2,17 +2,19 @@ package audio
 
 import (
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
 
-// TestASpeechNamesThePlaybacksThatJoinedIt fails if a speech's end does not
-// name, in SpeechEvent.Joined, the owner of a playback whose audio the
-// speech took after the playback that started it, or names one the stream
-// took no audio of in it: the starter itself, a playback begun with no
-// audio, or one that starts a speech of its own later. Such a joined
-// playback has no start of its own, and without Joined a listener could not
-// tell it from one cut before its first frame, which has no events at all.
+// TestASpeechNamesThePlaybacksThatJoinedIt fails if, after a speech's end,
+// no join event (OnJoin) names the owner of a playback whose audio the
+// speech took after the playback that started it, or one names a playback
+// the stream took no audio of in another's speech: the starter itself, a
+// playback begun with no audio, or one that starts a speech of its own.
+// Such a joined playback has no start of its own, and without its join a
+// listener could not tell it from one cut before its first frame, which has
+// no events at all.
 func TestASpeechNamesThePlaybacksThatJoinedIt(t *testing.T) {
 	const rate = 48000
 	stream := newFakeStream(rate)
@@ -23,6 +25,13 @@ func TestASpeechNamesThePlaybacksThatJoinedIt(t *testing.T) {
 			events <- e
 		}
 	})()
+	var mu sync.Mutex
+	var joins []JoinEvent
+	defer out.OnJoin(func(e JoinEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		joins = append(joins, e)
+	})()
 	next := func(what string) SpeechEvent {
 		t.Helper()
 		select {
@@ -32,6 +41,12 @@ func TestASpeechNamesThePlaybacksThatJoinedIt(t *testing.T) {
 			t.Fatalf("no %s came", what)
 		}
 		return SpeechEvent{}
+	}
+	joined := func() []JoinEvent {
+		out.FlushSpeech()
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(joins)
 	}
 
 	// A second of audio, so the speech is still under way however late
@@ -49,8 +64,11 @@ func TestASpeechNamesThePlaybacksThatJoinedIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	end := next("end of the first speech")
-	if end.Started || end.Owner != "first" || !slices.Equal(end.Joined, []any{"second"}) {
-		t.Errorf("the speech ended with %+v; want the end of \"first\"'s speech, joined by \"second\" alone", end)
+	if end.Started || end.Owner != "first" {
+		t.Fatalf("the next event is %+v; want the end of \"first\"'s speech", end)
+	}
+	if got, want := joined(), []JoinEvent{{Input: InputVoice, Speech: end.Speech, Owner: "second"}}; !slices.Equal(got, want) {
+		t.Errorf("the joins are %+v; want %+v, \"second\" alone", got, want)
 	}
 
 	// A playback that starts a speech of its own, the control: it joined
@@ -62,7 +80,10 @@ func TestASpeechNamesThePlaybacksThatJoinedIt(t *testing.T) {
 	if e := next("start of the third speech"); !e.Started || e.Owner != "third" {
 		t.Fatalf("the next event is %+v, want the start of \"third\"'s speech", e)
 	}
-	if e := next("end of the third speech"); e.Started || e.Owner != "third" || len(e.Joined) != 0 {
-		t.Errorf("the third speech ended with %+v; want its end, joined by nothing", e)
+	if e := next("end of the third speech"); e.Started || e.Owner != "third" {
+		t.Errorf("the next event is %+v; want the end of \"third\"'s speech", e)
+	}
+	if got := joined(); len(got) != 1 {
+		t.Errorf("the joins are %+v; want the first speech's one alone", got)
 	}
 }

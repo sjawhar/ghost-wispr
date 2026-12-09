@@ -177,13 +177,19 @@ type SpeechEvent struct {
 	// from it, not from when the event comes. Nil for a playback begun with
 	// none. Each listener gets its own copy.
 	Owner any
-	// Joined, on an end, is the owners of the other playbacks whose audio
-	// the speech took after the one that started it (Owner), in the order it
-	// first took each: audio queued while a speech is under way joins it, and
-	// has no start of its own. A playback whose audio no speech that started
-	// took, as one cut before its first frame, is in no speech's Joined.
-	// Every listener's copy shares it: a listener must not change it.
-	Joined []any
+}
+
+// JoinEvent reports that the audio of a playback of owner Owner played in a
+// speech another playback started (SpeechEvent.Owner names that one's
+// owner): audio queued while a speech is under way joins it, and has no
+// start of its own. It comes once for each playback and speech it joined,
+// after that speech's end, in the order the speech first took each. A
+// playback whose audio no speech that started took, as one cut before its
+// first frame, has no JoinEvent, as it has no SpeechEvent.
+type JoinEvent struct {
+	Input  string
+	Speech uint64 // the speech it joined (SpeechEvent.Speech)
+	Owner  any
 }
 
 // AudibleEvent reports when a speech's first sample left the stream's buffer
@@ -292,6 +298,13 @@ type Output struct {
 	timed       []timedAudible
 	disruptions uint64
 	hearFns     []func(AudibleEvent)
+
+	// joining holds the listeners for join events, joins the events
+	// queued for them (OnJoin), and joinFns their list, kept between
+	// deliveries.
+	joining map[int]func(JoinEvent)
+	joins   []JoinEvent
+	joinFns []func(JoinEvent)
 }
 
 // timedAudible is a speech's audible event, timed, the disruptions before the
@@ -361,7 +374,7 @@ type outputInput struct {
 	speech uint64
 	// starter is the playback whose audio started the speech under way, and
 	// joined the owners of the other playbacks whose audio it took, in the
-	// order it first took each (SpeechEvent.Joined).
+	// order it first took each (JoinEvent).
 	starter *Playback
 	joined  []any
 
@@ -375,6 +388,7 @@ type outputInput struct {
 	endPending bool
 	endFrame   uint64
 	endEvent   SpeechEvent
+	endJoined  []any // the pending end's joined owners (JoinEvent)
 	// audioTo is the stream position just past the speech's last audio: past
 	// where its last queued sample lands, after the resampler's delay, or
 	// past its last audible sample, the filter's response to that audio, if
@@ -520,6 +534,7 @@ func NewOutput(cfg OutputConfig) *Output {
 		done:      make(chan struct{}),
 		listeners: map[int]func(SpeechEvent){},
 		hear:      map[int]func(AudibleEvent){},
+		joining:   map[int]func(JoinEvent){},
 		eventWake: make(chan struct{}, 1),
 	}
 	go o.run()
@@ -767,6 +782,22 @@ func (o *Output) OnSpeech(fn func(SpeechEvent)) (remove func()) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		delete(o.listeners, id)
+	}
+}
+
+// OnJoin calls fn with each join event, in order, after the speech events
+// queued with it, on a goroutine of the Output's; remove stops it. fn must
+// not wait on the Output.
+func (o *Output) OnJoin(fn func(JoinEvent)) (remove func()) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	id := o.nextID
+	o.nextID++
+	o.joining[id] = fn
+	return func() {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		delete(o.joining, id)
 	}
 }
 
@@ -1527,6 +1558,10 @@ func (o *Output) emitEndLocked(in *outputInput, at time.Time, atMono int64) {
 		e.At, e.AtMono = in.startedAt, in.startedMono
 	}
 	o.emit(&e)
+	for _, owner := range in.endJoined {
+		o.joins = append(o.joins, JoinEvent{Input: e.Input, Speech: e.Speech, Owner: owner})
+	}
+	in.endJoined = nil
 }
 
 // mixFrame mixes the inputs' next frame into frame, the call inputs' with
@@ -1763,7 +1798,8 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 	// A speech the stream never took audio of never started, and does not
 	// end either.
 	if !in.startPending {
-		in.endEvent = SpeechEvent{Input: in.name, Speech: in.speech, Played: in.spoken.total(), Cancelled: cancelled, Owner: in.owner, Joined: in.joined}
+		in.endEvent = SpeechEvent{Input: in.name, Speech: in.speech, Played: in.spoken.total(), Cancelled: cancelled, Owner: in.owner}
+		in.endJoined = in.joined
 		if !cancelled && in.endClock.position == in.audioTo && in.endClock.confirmed {
 			in.endEvent.AudibleEnd = in.endClock.at
 			in.endEvent.AudibleEndMono = in.endClock.mono
@@ -1846,11 +1882,23 @@ func (o *Output) deliver() (closed bool) {
 		o.hearFns = append(o.hearFns, fn)
 	}
 	hearFns := o.hearFns
+	joins := o.joins
+	o.joins = nil
+	o.joinFns = o.joinFns[:0]
+	for _, fn := range o.joining {
+		o.joinFns = append(o.joinFns, fn)
+	}
+	joinFns := o.joinFns
 	closed = o.closed
 	o.mu.Unlock()
-	for i := range events {
+	for _, e := range events {
 		for _, fn := range fns {
-			fn(events[i])
+			fn(e)
+		}
+	}
+	for _, e := range joins {
+		for _, fn := range joinFns {
+			fn(e)
 		}
 	}
 	for _, e := range audibles {
