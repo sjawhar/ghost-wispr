@@ -188,7 +188,9 @@ Steps:
   ask-agent           ask "Ghost Wispr test agent" in --question, then play --go-ahead for its reply
                       and an unsolicited message. Needs --request-words and --rig-mic.
   write-acts          file, comment, put notes, ask, cancel and undo through the loopback.
-                      Needs --project and --script; writes only to a scratch project.
+                      Needs --project and --script; writes only to a scratch project. UNKNOWN when
+                      Dispatch's people directory does not list the ask's recipient, or its scratch
+                      issue is created with an assignee or a route; the filed issue must have neither.
   holder-cases        ghost-wispr issue-holder on four scratch issues. Needs --issue-live,
                       --issue-stopped, --issue-person, --issue-none. Changes nothing.
   scripted            --questions N questions from --question-dir for each --engine (voice.engine:
@@ -2642,12 +2644,19 @@ step_write_acts() {
   write_actor=$(app_state "$database" voice_envoy_session_id) && [[ -n $write_actor && $write_actor != missing ]] \
     || unknown 'write-acts: no Pi Envoy session'
 
+  expected=$(jq -r '.ask.asked_of' "$script")
+  write_read /api/v1/people
+  jq -e --arg email "$expected" 'type == "array" and any(.[]; (.email // "" | ascii_downcase) == ($email | ascii_downcase))' \
+    "$http_body" >/dev/null || unknown "write-acts: Dispatch's people directory does not list $expected"
+
   body=$(jq -cn --arg project "$project" --arg actor "$write_actor" \
-    --arg title "Voice acceptance preflight $$" '{project:$project,title:$title,spec:"A temporary voice acceptance permission check.",actor:{kind:"session",id:$actor}}')
+    --arg title "Voice acceptance preflight $$" '{project:$project,title:$title,spec:"A temporary voice acceptance permission check.",unassigned:true,actor:{kind:"session",id:$actor}}')
   write_request POST /api/v1/issues "$body" || unknown "write-acts: scratch project create refused: $(http_says)"
   key=$(jq -r '.key // empty' "$http_body")
   [[ $key =~ ^${project}-[0-9]+$ ]] || unknown 'write-acts: scratch create returned no issue key in the requested project'
   write_probe=$key
+  jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
+    || unknown "write-acts: scratch issue $key was created with an assignee or a route; this Dispatch does not create an unassigned issue"
   write_close "$write_probe" || unknown "write-acts: scratch issue close refused: $(http_says)"
   key=$write_probe
   write_probe=
@@ -2723,6 +2732,8 @@ step_write_acts() {
       expected=$(jq -r '.file.title' "$script")
       jq -e --arg key "$key" --arg title "$expected" '.key == $key and .title == $title' "$http_body" >/dev/null \
         || fail 'write-acts: filed issue has the wrong key or title'
+      jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
+        || fail "write-acts: filed issue $key has an assignee or a route"
       write_read "/api/v1/issues/$key/artifacts/spec/text"
       jq -e --arg text "${texts[file]}" '.markdown | contains($text)' "$http_body" >/dev/null \
         || fail 'write-acts: filed issue has the wrong text'

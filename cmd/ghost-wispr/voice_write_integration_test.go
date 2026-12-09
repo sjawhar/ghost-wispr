@@ -97,6 +97,7 @@ func TestVoiceDispatchWritesFollowCurrentEnvoySession(t *testing.T) {
 			return
 		}
 		actors <- body.Actor.ID
+		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"id":"comment-1"}`))
 	}))
 	defer server.Close()

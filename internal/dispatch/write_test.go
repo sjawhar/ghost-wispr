@@ -33,16 +33,26 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 				method, path string
 				body         map[string]any
 			}{r.Method, r.URL.Path, body})
+			// Status codes as Dispatch's routes answer them (legion 3ffa7833).
 			switch r.URL.Path {
 			case "/api/v1/issues":
-				_, _ = w.Write([]byte(`{"key":"ABC-2","assignee":null,"route":null}`))
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"key":"ABC-2","assignee":null,"route":null,"advice":{}}`))
 			case "/api/v1/issues/ABC-1/comments":
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"id":"comment-id","body":"comment","advice":{}}`))
 			case "/api/v1/issues/ABC-1/asks":
-				_, _ = w.Write([]byte(`{"id":"ask-id","waiting_on_person":"ada@example.test"}`))
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":"ask-id","asked_of":"ada@example.test","waiting_on_person":"ada@example.test","advice":{}}`))
+			case "/api/v1/issues/ABC-1/messages":
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":"message-id","body":"reason","advice":{}}`))
+			case "/api/v1/comments/comment-id":
+				_, _ = w.Write([]byte(`{"id":"comment-id","body":"","deleted_at":"2026-12-09T00:00:00Z"}`))
+			case "/api/v1/asks/ask-id/resolve":
+				_, _ = w.Write([]byte(`{"id":"ask-id","state":"retracted"}`))
 			default:
-				w.WriteHeader(http.StatusNoContent)
+				_, _ = w.Write([]byte(`{"key":"ABC-1","status":"done"}`))
 			}
 		}
 	}
@@ -142,11 +152,11 @@ func TestABodysPartyAddressIsWrittenInACodeSpan(t *testing.T) {
 			if body[field] != want {
 				t.Errorf("%s = %q, want %q", field, body[field], want)
 			}
+			w.WriteHeader(http.StatusCreated)
 			switch field {
 			case "spec":
 				_, _ = w.Write([]byte(`{"key":"ABC-2","assignee":null,"route":null}`))
 			case "body":
-				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"id":"c","body":"comment"}`))
 			default:
 				_, _ = w.Write([]byte(`{"id":"a","waiting_on_person":"ada@example.test"}`))

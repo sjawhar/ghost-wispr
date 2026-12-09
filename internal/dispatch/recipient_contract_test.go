@@ -15,7 +15,8 @@ func TestPeopleFiltersNamesAndEmailsWithoutChangingTheRequest(t *testing.T) {
 		if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer test-token" {
 			t.Errorf("unexpected people request: %s %s auth=%q", r.Method, r.URL.String(), r.Header.Get("Authorization"))
 		}
-		_, _ = w.Write([]byte(`[{"name":"Aditya Rao","email":"rao@example.test"},{"name":"Aditya Shah","email":"shah@example.test"},{"name":null,"email":"mira@example.test"}]`))
+		// Dispatch lists people sorted by email; name is null until a sign-in supplies one.
+		_, _ = w.Write([]byte(`[{"name":null,"email":"mira@example.test"},{"name":"Aditya Rao","email":"rao@example.test"},{"name":"Aditya Shah","email":"shah@example.test"}]`))
 	}
 	for _, tc := range []struct {
 		query string
@@ -73,6 +74,7 @@ func TestCreateIssueRequiresExplicitNullAssigneeAndRoute(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request["unassigned"] != true {
 					t.Errorf("request = %#v, %v", request, err)
 				}
+				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(tc.response))
 			}
 			created, err := client.CreateIssue(context.Background(), NewIssue{Project: "ABC", Title: "work"})
@@ -101,6 +103,7 @@ func TestAskRequiresTheServerToConfirmTheRequestedRecipient(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request["asked_of"] != "ada@example.test" {
 					t.Errorf("request = %#v, %v", request, err)
 				}
+				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(tc.response))
 			}
 			created, err := client.OpenAsk(context.Background(), "ABC-1", NewAsk{Text: "Question?", AskedOf: "ada@example.test"})
@@ -122,10 +125,25 @@ func TestAskUnknownEmailIsRefusedByDispatch(t *testing.T) {
 			t.Errorf("request = %+v, %v", request, err)
 		}
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"code":"UNKNOWN_PERSON"}`))
+		_, _ = w.Write([]byte(`{"code":"ASSIGNEE_NOT_ALLOWED","error":"no person has signed in with that email"}`))
 	}
 	created, err := client.OpenAsk(context.Background(), "ABC-1", NewAsk{Text: "Question?", AskedOf: "missing@example.test"})
-	if err == nil || created.Link != "" {
+	var refusal *Refusal
+	if !errors.As(err, &refusal) || refusal.Status != http.StatusBadRequest || refusal.Code != "ASSIGNEE_NOT_ALLOWED" || created != (Created{}) {
 		t.Fatalf("unknown recipient: %+v, %v", created, err)
+	}
+}
+
+func TestCreateIssueRefusedAsInvalidCreatesNothing(t *testing.T) {
+	fake, client := newFakeDispatch(t)
+	client.SetActorSource(func() string { return "pi" })
+	fake.routes["/api/v1/issues"] = func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"code":"INVALID_ISSUE","error":"unassigned cannot be combined with an assignee"}`))
+	}
+	created, err := client.CreateIssue(context.Background(), NewIssue{Project: "ABC", Title: "work"})
+	var refusal *Refusal
+	if !errors.As(err, &refusal) || refusal.Status != http.StatusBadRequest || refusal.Code != "INVALID_ISSUE" || created != (Created{}) {
+		t.Fatalf("invalid issue: %+v, %v", created, err)
 	}
 }

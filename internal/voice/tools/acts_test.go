@@ -200,15 +200,23 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 			reason = body.Body
 			actor = body.Actor.ID
 		}
+		// Status codes as Dispatch's routes answer them (legion 3ffa7833).
 		switch r.Method + " " + r.URL.Path {
 		case "POST /api/v1/issues":
+			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"key":"TEST-9","assignee":null,"route":null}`))
-		case "POST /api/v1/issues/TEST-1/comments":
+		case "POST /api/v1/issues/TEST-1/comments", "POST /api/v1/issues/TEST-9/messages":
+			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
 		case "POST /api/v1/issues/TEST-1/asks":
+			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"ask-1","waiting_on_person":"ben@example.test"}`))
-		case "DELETE /api/v1/comments/comment-1", "POST /api/v1/asks/ask-1/resolve", "POST /api/v1/issues/TEST-9/messages", "POST /api/v1/issues/TEST-9/status-change":
-			w.WriteHeader(http.StatusNoContent)
+		case "DELETE /api/v1/comments/comment-1":
+			_, _ = w.Write([]byte(`{"id":"comment-1","deleted_at":"2026-12-09T00:00:00Z"}`))
+		case "POST /api/v1/asks/ask-1/resolve":
+			_, _ = w.Write([]byte(`{"id":"ask-1","state":"retracted"}`))
+		case "POST /api/v1/issues/TEST-9/status-change":
+			_, _ = w.Write([]byte(`{"key":"TEST-9","status":"done"}`))
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusForbidden)
@@ -294,6 +302,7 @@ func TestAskPersonUsesTheRequestedEmailWithoutHandOn(t *testing.T) {
 			if body.AskedOf != "ben@example.test" {
 				t.Errorf("recipient %q", body.AskedOf)
 			}
+			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"ask-1","waiting_on_person":"ben@example.test"}`))
 		default:
 			t.Errorf("unexpected Dispatch request %s %s", r.Method, r.URL.Path)
@@ -336,10 +345,13 @@ func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *tes
 		paths = append(paths, r.Method+" "+r.URL.Path)
 		switch r.Method + " " + r.URL.Path {
 		case "POST /api/v1/issues":
+			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"key":"TEST-9","assignee":null,"route":null}`))
 		case "POST /api/v1/issues/TEST-1/comments":
+			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"comment-1"}`))
 		case "POST /api/v1/issues/TEST-1/asks":
+			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"ask-1","waiting_on_person":"ben@example.test"}`))
 		default:
 			t.Errorf("forbidden request %s %s", r.Method, r.URL.Path)

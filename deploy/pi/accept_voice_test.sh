@@ -2228,29 +2228,41 @@ def curl(args):
             if authorization != "Bearer good-token":
                 return served(401, {"code": "unauthorized", "error": "invalid token"})
             if "write-acts" in SCENARIO:
+                # Shapes and codes as Dispatch's routes give them (legion 3ffa7833): a refusal is
+                # {code, error}, a create 201, a status change and an ask resolve 200.
+                if method == "GET" and path == "api/v1/people":
+                    if "write-no-people" in SCENARIO:
+                        return answer(404, {"code": "NOT_FOUND", "error": "no route"})
+                    return answer(200, [{"name": None, "email": "other@example.invalid"},
+                                        {"name": "Reader Person", "email": "reader@example.invalid"}])
                 if method == "POST" and path == "api/v1/issues":
                     if "write-refusal" in SCENARIO:
-                        return answer(403, {"code": "REFUSED"})
+                        return answer(403, {"code": "REFUSED", "error": "refused"})
                     if data.get("project") != "ABC" or data.get("actor") != {"kind": "session", "id": "pi-session-1"}:
-                        return answer(400, {"error": "wrong actor or project"})
+                        return answer(400, {"code": "INVALID_ISSUE", "error": "wrong actor or project"})
                     write("preflight-created", "1")
                     if "write-bad-key" in SCENARIO:
-                        return answer(201, {"key": "OTHER" "-123", "id": "probe"})
-                    return answer(201, {"key": "ABC" "-1", "id": "probe"})
+                        return answer(201, {"key": "OTHER" "-123", "assignee": None, "route": None})
+                    # Without unassigned: true, Dispatch's default-assignee rule names a person.
+                    assigned = data.get("unassigned") is not True or "write-preflight-assigned" in SCENARIO
+                    return answer(201, {"key": "ABC" "-1", "assignee": "owner@example.invalid" if assigned else None, "route": None})
                 if method == "POST" and path in ("api/v1/issues/ABC" "-1/messages", "api/v1/issues/ABC" "-1/status-change",
                                                    "api/v1/issues/ABC" "-2/messages", "api/v1/issues/ABC" "-2/status-change",
                                                    "api/v1/asks/ask-1/resolve"):
                     if data.get("actor") != {"kind": "session", "id": "pi-session-1"}:
-                        return answer(400, {"error": "wrong actor"})
+                        return answer(400, {"code": "INVALID_ACTOR", "error": "wrong actor"})
                     if "write-cleanup-refusal" in SCENARIO and path == "api/v1/issues/ABC" "-2/status-change":
-                        return answer(403, {"code": "REFUSED"})
+                        return answer(403, {"code": "REFUSED", "error": "refused"})
                     if "write-close-refusal" in SCENARIO and path == "api/v1/issues/ABC" "-1/status-change":
-                        return answer(403, {"code": "REFUSED"})
+                        return answer(403, {"code": "REFUSED", "error": "refused"})
                     if path.endswith("status-change") and not ("write-cleanup-no-close" in SCENARIO and path == "api/v1/issues/ABC" "-2/status-change"):
                         write("closed-" + path.split("/")[3], "1")
                     if path.endswith("/resolve"):
                         write("ask-retracted", "1")
-                    return answer(204, "")
+                        return answer(200, {"id": "ask-1", "state": "retracted"})
+                    if path.endswith("/messages"):
+                        return answer(201, {"id": "message-1", "body": data.get("body", "")})
+                    return answer(200, {"key": path.split("/")[3], "status": data.get("status")})
                 if method == "GET" and path == "api/v1/issues/ABC" "-2/events?after=0&limit=1&order=asc":
                     row = next((row for row in write_rows() if row.get("act") == "file"), None)
                     if not row:
@@ -2261,7 +2273,9 @@ def curl(args):
                 if method == "GET" and path in ("api/v1/issues/ABC" "-1", "api/v1/issues/ABC" "-2"):
                     issue = path.rsplit("/", 1)[1]
                     title = "Voice acceptance paper bridge"
-                    return answer(200, {"key": issue, "title": title, "status": "done" if read("closed-" + issue) else "backlog"})
+                    assignee = "owner@example.invalid" if issue == "ABC" "-2" and "write-assigned" in SCENARIO else None
+                    return answer(200, {"key": issue, "title": title, "status": "done" if read("closed-" + issue) else "backlog",
+                                        "assignee": assignee, "route": None})
                 if method == "GET" and path == "api/v1/issues/ABC" "-2/artifacts/spec/text":
                     return answer(200, {"markdown": "paper bridge marker"})
                 if method == "GET" and path == "api/v1/issues/ABC" "-2/comments":
@@ -3736,7 +3750,7 @@ run_write_cases() {
 # The write driver must exercise its own reads and refuse a blind or early result.
 write_args=(--step write-acts --project ABC --script @writes.json --event-timeout 10 --answer-timeout 20)
 launch write-pass write-acts '' -- "${write_args[@]}"
-for scenario in refusal bad-key close-refusal wrong-result wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails; do
+for scenario in refusal bad-key close-refusal wrong-result wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
 }
@@ -3783,13 +3797,23 @@ expect_line write-cleanup-no-close "FAIL: write-acts: cannot confirm this run's 
 expect_rc write-pause-fails 1
 expect_line write-pause-fails 'FAIL: write-acts: could not pause before scratch cleanup'
 expect_line write-pause-fails 'NOTE: write-acts: scratch cleanup was not attempted'
-for name in write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak; do
+expect_rc write-no-people 2
+expect_line write-no-people 'UNKNOWN: write-acts: cannot read /api/v1/people: 404 no route'
+[[ ! -e $root/write-no-people/state/preflight-created ]] || check_failed 'write-no-people: an issue was created without the people directory'
+expect_rc write-preflight-assigned 2
+expect_line write-preflight-assigned "UNKNOWN: write-acts: scratch issue $write_probe_key was created with an assignee or a route"
+expect_no_line write-preflight-assigned 'PASS: write-acts: scratch issue created and closed'
+[[ -s $root/write-preflight-assigned/state/closed-$write_probe_key ]] || check_failed 'write-preflight-assigned: the scratch issue was left open'
+expect_rc write-assigned 1
+expect_line write-assigned "FAIL: write-acts: filed issue $write_issue_key has an assignee or a route"
+expect_no_line write-assigned 'PASS: write-acts: file_issue'
+for name in write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-no-people write-preflight-assigned write-assigned; do
   expect_no_line "$name" 'PASS: write-acts: undo'
 done
-for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close; do
+for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned; do
   expect_restored "$name"
 done
-for name in write-pass write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak; do
+for name in write-pass write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-assigned; do
   [[ -s $root/$name/state/closed-$write_probe_key && -s $root/$name/state/closed-$write_issue_key ]] \
     || check_failed "$name: this run's issues were not both closed"
 done
@@ -3797,7 +3821,7 @@ done
 [[ ! -e $root/write-refusal/state/preflight-created ]] || check_failed 'write-refusal: an issue was created despite refusal'
 [[ ! -e $root/write-pause-fails/state/closed-$write_issue_key && ! -e $root/write-pause-fails/state/ask-retracted ]] \
   || check_failed 'write-pause-fails: scratch cleanup ran without a pause'
-for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails; do
+for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned; do
   while IFS= read -r request; do
     case $request in
       "POST https://dispatch.example/api/v1/issues/$write_probe_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_probe_key/status-change"|\
@@ -3816,7 +3840,7 @@ if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
     printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'write-acts acceptance test: 13 cases checked\n'
+  printf 'write-acts acceptance test: 16 cases checked\n'
   exit 0
 fi
 

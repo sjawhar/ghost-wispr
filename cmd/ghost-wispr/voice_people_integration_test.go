@@ -23,7 +23,8 @@ func TestVoicePeopleSelectionBeforeAnAsk(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/v1/people":
-			_, _ = w.Write([]byte(`[{"name":"Avery Finch","email":"finch@example.test"},{"name":"Avery Stone","email":"stone@example.test"},{"name":"Morgan","email":"morgan@example.test"}]`))
+			// Dispatch lists people sorted by email; name is null until a sign-in supplies one.
+			_, _ = w.Write([]byte(`[{"name":"Avery Finch","email":"finch@example.test"},{"name":null,"email":"morgan@example.test"},{"name":"Avery Stone","email":"stone@example.test"}]`))
 		case "POST /api/v1/issues/ABC-1/asks":
 			var body struct {
 				AskedOf string `json:"asked_of"`
@@ -34,6 +35,7 @@ func TestVoicePeopleSelectionBeforeAnAsk(t *testing.T) {
 			mu.Lock()
 			writes = append(writes, body.AskedOf)
 			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"ask-1","waiting_on_person":"stone@example.test"}`))
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -107,6 +109,7 @@ func TestVoiceDoesNotReportSuccessForAnUnconfirmedRecipient(t *testing.T) {
 				if r.Method != http.MethodPost || r.URL.Path != "/api/v1/issues/ABC-1/asks" {
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 				}
+				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(response))
 			}))
 			defer server.Close()

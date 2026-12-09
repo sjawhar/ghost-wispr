@@ -42,6 +42,7 @@ func TestCreatedButUnconfirmedWritesKeepTheirLinksAndSoundAnError(t *testing.T) 
 				if tc.name == "ask_person" && body["asked_of"] != "ada@example.test" {
 					t.Errorf("asked_of request: %#v", body)
 				}
+				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(tc.response))
 			}))
 			defer server.Close()
