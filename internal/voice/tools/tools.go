@@ -62,7 +62,10 @@ type Result struct {
 	reason string
 }
 
-// Config supplies the dependencies individual functions need.
+// Config supplies the dependencies individual functions need. Logf, when
+// set, is where the act runner logs its failures (a replay's redacted
+// output); nil logs them at error on slog's default logger, as the unit
+// does.
 type Config struct {
 	Records   Records
 	Writer    Writer
@@ -75,6 +78,7 @@ type Config struct {
 	Speak       Speaker
 	GitHub      GitHub
 	Clock       func() time.Time
+	Logf        func(format string, args ...any)
 }
 
 // Records reads the Dispatch record.
