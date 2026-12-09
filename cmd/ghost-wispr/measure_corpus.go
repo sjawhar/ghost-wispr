@@ -14,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -49,13 +51,18 @@ var corpusFileSamples = 10 * 60 * local.SampleRate
 //
 // transcript makes measure wake -mode transcript's -audio DIR and -calls DIR/calls.json. The WAVs
 // under -background, at least -min-hours, are one timeline in sorted path order; -calls clips of
-// -clips, each WAV one staged call (a wake phrase, a spoken key and a description), go into it at
-// evenly spread points, each between corpusCallSilence of silence before and after it. -calls is
-// at least transcriptMinimumCalls, the fewest the measurement reads (readExpectedCalls). The
-// result is DIR's WAVs, a timeline in their sorted path order (transcriptAudioFiles), and
-// calls.json gives the span of each call's clip in seconds from that timeline's start. The
-// measurement's position-off control needs sentences in the background that start with
-// "Whisper"; the builder cannot hear words, so whoever chooses the background must see to it.
+// -clips, each WAV one staged call (a wake phrase, a spoken key and a description), go into it
+// between its sentences, each between corpusCallSilence of silence before and after it: the k'th
+// of N calls where the k'th of N+1 even shares of the background ends, or, when a sentence holds
+// that point, at that sentence's nearer end (corpusCallPoint). A call inside a sentence of
+// another speaker is no call a person makes, and Deepgram joins the two into one result (the office
+// Pi's run of 2026-12-08). The builder cannot hear words, so each background WAV NAME.wav needs
+// NAME.sentences.json beside it, the spans of its sentences (readCorpusSentences), from the words
+// a transcript of it holds. -calls is at least transcriptMinimumCalls, the fewest the measurement
+// reads (readExpectedCalls). The result is DIR's WAVs, a timeline in their sorted path order
+// (transcriptAudioFiles), and calls.json gives the span of each call's clip in seconds from that
+// timeline's start. The measurement's position-off control needs sentences in the background that
+// start with "Whisper"; whoever chooses the background must see to that too.
 //
 // Every input is a WAV of 16 kHz mono 16-bit PCM, as local.ReadWAV reads it; the builder refuses
 // any other, naming it and the ffmpeg command that converts it. It checks every input before it
@@ -104,7 +111,7 @@ func corpusFlags(o *corpusOptions, stderr io.Writer) *flag.FlagSet {
 	flags.StringVar(&o.mode, "mode", "", "the corpus to build: listener or transcript")
 	flags.StringVar(&o.out, "out", "", "the directory to create for the corpus; it must not exist")
 	flags.Float64Var(&o.minHours, "min-hours", 10, "the least speech to build from: the SPEECH_DIRs' (listener) or -background's (transcript)")
-	flags.StringVar(&o.background, "background", "", `transcript: directory of background speech WAVs, one timeline in sorted path order, with sentences that start with "Whisper"`)
+	flags.StringVar(&o.background, "background", "", `transcript: directory of background speech WAVs, one timeline in sorted path order, with sentences that start with "Whisper"; each NAME.wav with NAME.sentences.json, the spans [from, to] of its sentences in seconds`)
 	flags.StringVar(&o.clips, "clips", "", "transcript: directory of call clips, each WAV one staged call: a wake phrase, a spoken key and a description")
 	flags.IntVar(&o.calls, "calls", transcriptMinimumCalls, fmt.Sprintf("transcript: the calls to insert, each a clip of -clips of its own; at least %d, the fewest measure wake -mode transcript reads", transcriptMinimumCalls))
 	return flags
@@ -344,14 +351,24 @@ func buildTranscriptCorpus(o *corpusOptions) (string, error) {
 	case backgroundHours < o.minHours:
 		return "", fmt.Errorf("-background %s holds %.3f h of speech, fewer than -min-hours %g", o.background, backgroundHours, o.minHours)
 	}
+	sentences, err := readCorpusSentences(backgroundFiles, background)
+	if err != nil {
+		return "", err
+	}
 
-	// The k'th of N calls goes before background sample (k+1)*B/(N+1), so the N+1 stretches of
-	// background around the calls differ by at most a sample; each is before the end, B.
+	// The k'th of N calls goes where the k'th of N+1 even shares of the background ends, B the
+	// background's samples, out of any sentence there (corpusCallPoint): each is before the end.
 	expected := make([]expectedCall, len(calls))
 	inserted := 0
 	for k := range calls {
 		call := &calls[k]
-		call.at = (k + 1) * total / (len(calls) + 1)
+		call.at = corpusCallPoint(sentences, (k+1)*total/(len(calls)+1), total)
+		switch {
+		case k > 0 && call.at == calls[k-1].at:
+			return "", fmt.Errorf("calls %d and %d both go before background sample %d, the end of one sentence that holds both their points: give more background, or fewer calls", k-1, k, call.at)
+		case k > 0 && call.at < calls[k-1].at:
+			return "", fmt.Errorf("call %d goes before background sample %d, before call %d at %d: one sentence holds both their points; give more background, or fewer calls", k, call.at, k-1, calls[k-1].at)
+		}
 		call.from = call.at + inserted + corpusCallSilence
 		inserted += 2*corpusCallSilence + call.clip.samples
 		expected[k] = expectedCall{From: corpusSeconds(call.from), To: corpusSeconds(call.from + call.clip.samples)}
@@ -439,6 +456,78 @@ func writeTranscriptTimeline(w *timelineWriter, background []corpusSource, calls
 		return fmt.Errorf("inserted %d of %d calls", k, len(calls))
 	}
 	return nil
+}
+
+// corpusSentencesPath is the sentences file of the background WAV wav: NAME.sentences.json beside
+// NAME.wav.
+func corpusSentencesPath(wav string) string {
+	return strings.TrimSuffix(wav, filepath.Ext(wav)) + ".sentences.json"
+}
+
+// readCorpusSentences reads the sentences file of each of files, the background WAVs as background
+// holds them (corpusSentencesPath): a JSON array of the spans [from, to] of the WAV's sentences,
+// in seconds from its start, from the first word's start to the last word's end, "[]" for a WAV
+// with none. It refuses a WAV without one, a file of anything else, and a sentence that ends before
+// it starts or lies outside its WAV. It returns the sentences in samples of the background as one
+// timeline, sorted, those that overlap joined into one.
+func readCorpusSentences(files []string, background []corpusSource) ([][2]int, error) {
+	var spans [][2]int
+	start := 0
+	for i, file := range files {
+		path := corpusSentencesPath(file)
+		data, err := os.ReadFile(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("the background %s has no sentences file %s: calls go only between the background's sentences, and the builder cannot hear words; give the spans of the WAV's sentences there, as [[from, to], ...] in seconds", file, path)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read sentences: %w", err)
+		}
+		var raw [][]float64
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return nil, fmt.Errorf("read sentences %s: give a JSON array of spans [from, to] in seconds: %w", path, err)
+		}
+		samples := background[i].samples
+		for _, s := range raw {
+			if len(s) != 2 {
+				return nil, fmt.Errorf("read sentences %s: %v is no span [from, to] in seconds", path, s)
+			}
+			from, to := int(math.Round(s[0]*local.SampleRate)), int(math.Round(s[1]*local.SampleRate))
+			switch {
+			case to <= from:
+				return nil, fmt.Errorf("sentences %s: the sentence from %g s to %g s ends before it starts", path, s[0], s[1])
+			case from < 0 || to > samples:
+				return nil, fmt.Errorf("sentences %s: the sentence from %g s to %g s reaches past its end at %g s, or before its start", path, s[0], s[1], corpusSeconds(samples))
+			}
+			spans = append(spans, [2]int{start + from, start + to})
+		}
+		start += samples
+	}
+	slices.SortFunc(spans, func(a, b [2]int) int { return a[0] - b[0] })
+	joined := spans[:0]
+	for _, s := range spans {
+		if n := len(joined); n > 0 && s[0] < joined[n-1][1] {
+			joined[n-1][1] = max(joined[n-1][1], s[1])
+			continue
+		}
+		joined = append(joined, s)
+	}
+	return joined, nil
+}
+
+// corpusCallPoint is the background sample before which a call whose even share of the
+// background ends at point goes: point itself, unless a sentence of sentences (sorted, none
+// overlapping) holds it, from its first sample to its last; then that sentence's nearer end, its
+// start on a tie and when its end is the background's (total), which no call goes before.
+func corpusCallPoint(sentences [][2]int, point, total int) int {
+	i := sort.Search(len(sentences), func(i int) bool { return sentences[i][1] > point })
+	if i == len(sentences) || sentences[i][0] >= point {
+		return point
+	}
+	from, to := sentences[i][0], sentences[i][1]
+	if to >= total || point-from <= to-point {
+		return from
+	}
+	return to
 }
 
 // timelineWriter writes one timeline of length samples as WAVs in dir, named so that their sorted

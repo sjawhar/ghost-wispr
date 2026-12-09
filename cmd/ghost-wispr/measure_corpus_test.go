@@ -441,18 +441,37 @@ func setCorpusFileSamples(t *testing.T, n int) {
 }
 
 // writeTranscriptInputs writes background speech files of the given lengths, in/background/00.wav,
-// 01.wav and so on, the i'th of seed i+1, and call clips of the given lengths, in/clips/000.wav and
-// so on, the k'th of clipSeed(k); it returns the two directories.
+// 01.wav and so on, the i'th of seed i+1, each with a sentences file that names no sentence, and
+// call clips of the given lengths, in/clips/000.wav and so on, the k'th of clipSeed(k); it returns
+// the two directories.
 func writeTranscriptInputs(t *testing.T, in string, background, clips []int) (backgroundDir, clipsDir string) {
 	t.Helper()
 	backgroundDir, clipsDir = filepath.Join(in, "background"), filepath.Join(in, "clips")
 	for i, n := range background {
 		writeListenerWAV(t, backgroundDir, fmt.Sprintf("%02d.wav", i), noisePCM(i+1, n))
+		writeSentences(t, filepath.Join(backgroundDir, fmt.Sprintf("%02d.wav", i)), nil)
 	}
 	for k, n := range clips {
 		writeListenerWAV(t, clipsDir, fmt.Sprintf("%03d.wav", k), clipPCM(clipSeed(k), n))
 	}
 	return backgroundDir, clipsDir
+}
+
+// writeSentences writes the sentences file of the background WAV wav (corpusSentencesPath): the
+// spans of its sentences, given in samples, as seconds.
+func writeSentences(t *testing.T, wav string, spans [][2]int) {
+	t.Helper()
+	seconds := make([][2]float64, 0, len(spans))
+	for _, span := range spans {
+		seconds = append(seconds, [2]float64{float64(span[0]) / local.SampleRate, float64(span[1]) / local.SampleRate})
+	}
+	data, err := json.Marshal(seconds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(strings.TrimSuffix(wav, filepath.Ext(wav))+".sentences.json", data, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // callClipLengths is the lengths of n call clips, from base samples up and varied, so that a clip
@@ -600,6 +619,135 @@ func TestCorpusTranscriptInsertsCallsEvenlyBetweenSilences(t *testing.T) {
 	gaps = append(gaps, len(rest)-at[len(at)-1])
 	if slices.Max(gaps)-slices.Min(gaps) > 1 {
 		t.Fatalf("the stretches of background around the calls are %v samples long; want the calls spread evenly", gaps)
+	}
+}
+
+// callInsertionPoints are where in the background each call of the transcript corpus out went:
+// the background sample before which the builder inserted it, from calls.json and the silences.
+func callInsertionPoints(t *testing.T, out string) []int {
+	t.Helper()
+	spans := corpusCalls(t, out)
+	at := make([]int, len(spans))
+	inserted := 0 // the samples of the calls before, with their silences
+	for k, span := range spans {
+		at[k] = span[0] - callSilence - inserted
+		inserted += 2*callSilence + span[1] - span[0]
+	}
+	return at
+}
+
+// TestCorpusTranscriptPutsNoCallInsideASentence fails if a call goes inside a sentence of the
+// background, as call 155 of the office Pi's run of 2026-12-08 went into "I mostly elicit into
+// | The... A good spec for security of a messaging app.", and Deepgram joined the two into one
+// result in which the name opened no sentence (dispatch://INFRA-7461). Each call goes where its
+// even share of the background ends, unless a sentence its file's sentences file names holds that
+// point; then it goes at that sentence's nearer end. The background is 201 shares of 1600 samples,
+// in two files: a sentence holds the point of every third call nearer its start, and of every
+// third call from the second nearer its end, unless it would cross the files' boundary.
+func TestCorpusTranscriptPutsNoCallInsideASentence(t *testing.T) {
+	const share = 1600
+	lengths := []int{100 * share, 101 * share}
+	d := newCorpusDirs(t)
+	bg, clips := writeTranscriptInputs(t, d.in, lengths, callClipLengths(transcriptMinimumCalls, 300))
+	want := make([]int, transcriptMinimumCalls)
+	var sentences [][2]int         // in the background's samples
+	perFile := make([][][2]int, 2) // in each file's own
+	moved := 0
+	for k := range want {
+		point := (k + 1) * share
+		want[k] = point
+		file, start := 0, 0
+		if point >= lengths[0] {
+			file, start = 1, lengths[0]
+		}
+		var span [2]int
+		var to int
+		switch k % 3 {
+		case 0:
+			span, to = [2]int{point - 300, point + 500}, point-300
+		case 1:
+			span, to = [2]int{point - 500, point + 200}, point+200
+		default:
+			continue
+		}
+		if span[0] < start || span[1] > start+lengths[file] {
+			continue
+		}
+		want[k], moved = to, moved+1
+		sentences = append(sentences, span)
+		perFile[file] = append(perFile[file], [2]int{span[0] - start, span[1] - start})
+	}
+	for file := range lengths {
+		writeSentences(t, filepath.Join(bg, fmt.Sprintf("%02d.wav", file)), perFile[file])
+	}
+
+	makeTranscriptCorpus(t, d.out, bg, clips)
+
+	got := callInsertionPoints(t, d.out)
+	if moved < 120 || !slices.Equal(got, want) {
+		t.Fatalf("the calls went before background samples %v; want %v (%d moved out of a sentence)", got, want, moved)
+	}
+	for k, at := range got {
+		for _, s := range sentences {
+			if s[0] < at && at < s[1] {
+				t.Errorf("call %d went before background sample %d, inside the sentence %v", k, at, s)
+			}
+		}
+	}
+}
+
+// TestCorpusTranscriptRefusesWhatHidesTheSentences fails if a transcript corpus is built when the
+// builder cannot tell where the background's sentences are, or when two calls would go at one
+// point: a background WAV with no sentences file, a sentences file that is no list of spans, a
+// sentence that ends before it starts or reaches past its file, and one sentence long enough to
+// hold the points of two calls. Each is refused before anything is written.
+func TestCorpusTranscriptRefusesWhatHidesTheSentences(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		build func(t *testing.T, in string) (args []string, want string)
+	}{
+		{"no sentences file", func(t *testing.T, in string) ([]string, string) {
+			bg, clips := writeTranscriptInputs(t, in, []int{16000, 16000}, callClipLengths(transcriptMinimumCalls, 300))
+			missing := filepath.Join(bg, "01.sentences.json")
+			if err := os.Remove(missing); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"-background", bg, "-clips", clips}, "has no sentences file " + missing
+		}},
+		{"a sentences file that is no list of spans", func(t *testing.T, in string) ([]string, string) {
+			bg, clips := writeTranscriptInputs(t, in, []int{16000}, callClipLengths(transcriptMinimumCalls, 300))
+			if err := os.WriteFile(filepath.Join(bg, "00.sentences.json"), []byte(`[[0.1, 0.2, 0.3]]`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"-background", bg, "-clips", clips}, filepath.Join(bg, "00.sentences.json")
+		}},
+		{"a sentence that ends before it starts", func(t *testing.T, in string) ([]string, string) {
+			bg, clips := writeTranscriptInputs(t, in, []int{16000}, callClipLengths(transcriptMinimumCalls, 300))
+			writeSentences(t, filepath.Join(bg, "00.wav"), [][2]int{{8000, 4000}})
+			return []string{"-background", bg, "-clips", clips}, "ends before it starts"
+		}},
+		{"a sentence past its file", func(t *testing.T, in string) ([]string, string) {
+			bg, clips := writeTranscriptInputs(t, in, []int{16000}, callClipLengths(transcriptMinimumCalls, 300))
+			writeSentences(t, filepath.Join(bg, "00.wav"), [][2]int{{12000, 17600}})
+			return []string{"-background", bg, "-clips", clips}, "past its end"
+		}},
+		{"one sentence for two calls", func(t *testing.T, in string) ([]string, string) {
+			// 201 shares of 100 samples: the sentence holds the points of calls 9 to 12, and the
+			// nearer end of calls 9 (at 1000) and 10 (at 1100) is its start.
+			bg, clips := writeTranscriptInputs(t, in, []int{20100}, callClipLengths(transcriptMinimumCalls, 300))
+			writeSentences(t, filepath.Join(bg, "00.wav"), [][2]int{{950, 1400}})
+			return []string{"-background", bg, "-clips", clips}, "both go before background sample 950"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newCorpusDirs(t)
+			args, want := tc.build(t, d.in)
+			inputs := snapshot(t, d.in)
+
+			code, _, stderr := runCorpus(append([]string{"-mode", "transcript", "-min-hours", "0", "-out", d.out}, args...)...)
+
+			d.requireRefused(t, inputs, code, stderr, want)
+		})
 	}
 }
 
