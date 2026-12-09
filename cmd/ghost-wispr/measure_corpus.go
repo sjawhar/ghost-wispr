@@ -112,7 +112,7 @@ func corpusFlags(o *corpusOptions, stderr io.Writer) *flag.FlagSet {
 	flags.StringVar(&o.mode, "mode", "", "the corpus to build: listener or transcript")
 	flags.StringVar(&o.out, "out", "", "the directory to create for the corpus; it must not exist")
 	flags.Float64Var(&o.minHours, "min-hours", 10, "the least speech to build from: the SPEECH_DIRs' (listener) or -background's (transcript)")
-	flags.StringVar(&o.background, "background", "", `transcript: directory of background speech WAVs, one timeline in sorted path order, with sentences that start with "Whisper"; each NAME.wav with NAME.sentences.json, a JSON array of its sentences' spans [from, to] in seconds from that WAV's start ([] for none); a call goes at its even point, or at the nearer end of the sentence holding it`)
+	flags.StringVar(&o.background, "background", "", `transcript: directory of background speech WAVs, one timeline in sorted path order, with sentences that start with "Whisper"; each NAME.wav with NAME.sentences.json, a JSON array of its sentences' spans [from, to] in seconds from that WAV's start ([] for none); a call goes at its even point, or at the nearer end of the sentence holding it: its start when both are as near, or when the sentence ends the background`)
 	flags.StringVar(&o.clips, "clips", "", "transcript: directory of call clips, each WAV one staged call: a wake phrase, a spoken key and a description")
 	flags.IntVar(&o.calls, "calls", transcriptMinimumCalls, fmt.Sprintf("transcript: the calls to insert, each a clip of -clips of its own; at least %d, the fewest measure wake -mode transcript reads", transcriptMinimumCalls))
 	return flags
@@ -511,7 +511,7 @@ func readCorpusSentences(files []string, background []corpusSource) ([][2]int, [
 		duration := corpusDecimal{coef: big.NewInt(int64(samples) * 625), exp: big.NewInt(-7)} // samples/16000 s
 		for _, s := range raw {
 			switch {
-			case s.to.cmp(s.from) <= 0:
+			case s.to.cmp(s.from) < 0:
 				return nil, nil, fmt.Errorf("sentences %s: the sentence from %s s to %s s ends before it starts", path, s.fromText, s.toText)
 			case s.from.sign() < 0:
 				return nil, nil, fmt.Errorf("sentences %s: the sentence from %s s to %s s starts before its file", path, s.fromText, s.toText)

@@ -840,18 +840,21 @@ func (s finalizeAfterAnswer) Finalize() error {
 // aborts itself, so its reader ends without reporting a close cause, and the write's error returns.
 // It waits for the final result that reaches the corpus's end to arrive first, as it would before
 // a write failed: it waits for the stream's results, not for a time. A 200 ms sleep let the abort
-// come first under CI's load, and the run reconnected (sjawhar/ghost-wispr#257's first CI run).
+// come first under CI's load, and the run reconnected (sjawhar/ghost-wispr#257's first CI run). A
+// wait that expires fails the test (Sol's review of #257 at 7ae74c43): the final could still reach
+// the results before the stream's check, and the test would pass without the case it sets up.
 type finalizeFails struct {
 	*deepgramSocket
 	results *measurementResults
+	t       *testing.T
 }
 
 func (s finalizeFails) Finalize() error {
 	end := float64(reconnectFiles*reconnectFileSamples) / local.SampleRate
 	for deadline := time.Now().Add(5 * time.Second); s.results.finalTo() < end; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			s.abort()
-			return fmt.Errorf("finalizeFails: no final result reached the corpus end (%g s) in 5 s; the last ends at %g s", end, s.results.finalTo())
+			s.t.Errorf("finalizeFails: no final result reached the corpus end (%g s) in 5 s; the last ends at %g s", end, s.results.finalTo())
+			break
 		}
 	}
 	s.abort()
@@ -918,7 +921,7 @@ func TestMeasureTranscriptCompletesAStreamLocallyAbortedAfterItsFinalResults(t *
 		streamer := reconnectStreamer(host)
 		if tc.failWrite {
 			wrapFirstOnSocket(streamer, func(s *deepgramSocket, results api.LiveMessageCallback) measurementSocket {
-				return finalizeFails{s, results.(*measurementResults)}
+				return finalizeFails{s, results.(*measurementResults), t}
 			})
 		}
 		audio, calls := reconnectInputs(t)

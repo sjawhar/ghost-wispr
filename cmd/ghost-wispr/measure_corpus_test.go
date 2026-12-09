@@ -901,6 +901,29 @@ func TestCorpusTranscriptMovesACallOutOfASentenceThatEndsBetweenSamples(t *testi
 	}
 }
 
+// TestCorpusTranscriptTakesASentenceOfNoLength fails if a sentence whose start and end are the
+// same time is refused, or moves a call (Sol's review of #257 at 7ae74c43): it holds no point
+// strictly inside it, so the corpus is the one a file of no sentences gives. The sentences lie on
+// call 0's point (6.25 ms, sample 100), and between two samples (3.1251 ms).
+func TestCorpusTranscriptTakesASentenceOfNoLength(t *testing.T) {
+	build := func(sentences string) string {
+		d := newCorpusDirs(t)
+		bg, clips := writeTranscriptInputs(t, d.in, []int{20100}, callClipLengths(transcriptMinimumCalls, 300))
+		if err := os.WriteFile(filepath.Join(bg, "00.sentences.json"), []byte(sentences), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		makeTranscriptCorpus(t, d.out, bg, clips, "-min-hours", "0")
+		data, err := os.ReadFile(filepath.Join(d.out, "calls.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	if none, zero := build(`[]`), build(`[[0.00625, 0.00625], [0.0031251, 0.0031251]]`); zero != none {
+		t.Fatalf("sentences of no length gave calls.json\n%.300s\nwant the one of no sentences\n%.300s", zero, none)
+	}
+}
+
 // TestCorpusTranscriptManifestStartsEachBackgroundFileAtItsFirstSample fails if manifest.json
 // places a background file where a call and its silences go, not where the file's first sample is
 // (Sol's review of #257 at 7b2b27a5): a sentence that starts at a file's start moves a call there,
