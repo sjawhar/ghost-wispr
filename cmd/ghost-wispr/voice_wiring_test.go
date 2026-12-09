@@ -305,8 +305,8 @@ func (w solBlockedWriter) Write(p []byte) (int, error) {
 }
 
 // TestSolInflightTapCannotReplayBeforePause keeps the real capture gate,
-// wiring, Supervisor and Tap: a destination write held across a pause cannot
-// repopulate the reset tap before the next exchange opens it.
+// wiring, exchange loop and Tap: a destination write held across a pause
+// cannot repopulate the reset tap before the next exchange opens it.
 func TestSolInflightTapCannotReplayBeforePause(t *testing.T) {
 	for _, inflight := range []bool{false, true} {
 		name := "control: write completed before pause"
@@ -318,17 +318,16 @@ func TestSolInflightTapCannotReplayBeforePause(t *testing.T) {
 			capture := newCaptureGate(nil, nil, nil)
 			out := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
 			t.Cleanup(func() { _ = out.Close() })
-			sup := voice.NewSupervisor(&voice.SupervisorConfig{
-				Concierge: stubConcierge{},
-				Speaker:   voice.SpeakerOf(out),
-				Tap:       tap,
-				Red:       func() bool { return !capture.isClosed() },
-				Session:   func() string { return "meeting-1" },
+			loop := voice.NewLoop(&voice.LoopConfig{
+				Output:  out,
+				Tap:     tap,
+				Red:     func() bool { return !capture.isClosed() },
+				Session: func() string { return "meeting-1" },
 			})
-			t.Cleanup(sup.Close)
+			t.Cleanup(loop.Close)
 			link := &voiceLink{}
-			link.set(sup)
-			wireVoiceToCapture(capture, link, nil)
+			link.set(loop)
+			wireVoiceToCapture(capture, link)
 			blocked := solBlockedWriter{make(chan struct{}), make(chan struct{})}
 			writer := capture.Writer(tappedWriter{dst: blocked, tap: tap})
 			data := make([]byte, 8000)
@@ -397,17 +396,16 @@ func TestVoiceTapDropsAFrameAdmittedBeforeALightCheckClosed(t *testing.T) {
 			capture.writeWait = 10 * time.Millisecond
 			out := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
 			t.Cleanup(func() { _ = out.Close() })
-			sup := voice.NewSupervisor(&voice.SupervisorConfig{
-				Concierge: stubConcierge{},
-				Speaker:   voice.SpeakerOf(out),
-				Tap:       tap,
-				Red:       func() bool { return !capture.isClosed() },
-				Session:   func() string { return "meeting-1" },
+			loop := voice.NewLoop(&voice.LoopConfig{
+				Output:  out,
+				Tap:     tap,
+				Red:     func() bool { return !capture.isClosed() },
+				Session: func() string { return "meeting-1" },
 			})
-			t.Cleanup(sup.Close)
+			t.Cleanup(loop.Close)
 			link := &voiceLink{}
-			link.set(sup)
-			wireVoiceToCapture(capture, link, nil)
+			link.set(loop)
+			wireVoiceToCapture(capture, link)
 
 			entered, release := make(chan struct{}), make(chan struct{})
 			var once sync.Once

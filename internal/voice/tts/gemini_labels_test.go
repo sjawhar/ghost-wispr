@@ -63,10 +63,6 @@ func TestGeminiTTSOnVertexAICarriesTheProvidersLabels(t *testing.T) {
 func TestGeminiTTSOnTheGeminiAPICarriesNoLabels(t *testing.T) {
 	var body []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isStream(r) {
-			http.NotFound(w, r)
-			return
-		}
 		body, _ = io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, sseAudio(ramp(0, 960)))

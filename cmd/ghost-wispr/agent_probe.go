@@ -2,15 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 )
 
 const agentProbeUsage = "usage: ghost-wispr agent-probe --reply TEXT [--envoy URL] [--print] [--tell TEXT] [--tell-to SESSION] [--wait SECONDS]"
@@ -18,6 +21,7 @@ const agentProbeUsage = "usage: ghost-wispr agent-probe --reply TEXT [--envoy UR
 type agentProbe struct {
 	session  probeSender
 	out      io.Writer
+	outMu    sync.Mutex
 	messages chan *envoy.Message
 	reply    string
 	print    bool
@@ -25,8 +29,28 @@ type agentProbe struct {
 	sender   string
 }
 
+// probeSender is what the probe needs of its Envoy session: a send. An
+// *envoy.Session is one.
+type probeSender interface {
+	Send(ctx context.Context, request *envoy.SendRequest) (envoy.SendResult, error)
+}
+
+// emit writes one step line: its step, its time on the wall clock (at) and
+// CLOCK_MONOTONIC read with it (at_mono_ns, which the acceptance driver
+// compares with its own reads of that clock), and fields.
 func (p *agentProbe) emit(step string, fields map[string]any) {
-	(&joinedProbe{out: p.out}).emit(step, fields)
+	now := monoclock.Now()
+	line := map[string]any{"step": step, "at": now.Wall.UTC().Format(time.RFC3339Nano)}
+	if now.Mono > 0 {
+		line["at_mono_ns"] = now.Mono
+	}
+	for k, v := range fields {
+		line[k] = v
+	}
+	data, _ := json.Marshal(line)
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+	_, _ = fmt.Fprintf(p.out, "%s\n", data)
 }
 
 func (p *agentProbe) send(ctx context.Context, to, text, inReplyTo string) error {

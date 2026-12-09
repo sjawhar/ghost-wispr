@@ -7,18 +7,16 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
-	"github.com/sjawhar/ghost-wispr/internal/voice/joined"
 )
 
-// envoyLifetime owns the unit's session independently of the Concierge.
+// envoyLifetime owns the unit's Envoy session: open while voice.enabled is
+// on, closed when it is turned off and at shutdown.
 type envoyLifetime struct {
 	ctx     context.Context
 	url     string
 	store   envoy.AppState
 	logger  *slog.Logger
-	roster  *joined.Roster
 	deliver func(context.Context, *envoy.Message) error
-	onOpen  func(envoySession)
 
 	// State operations serialize across runs, without holding mu while a store
 	// operation is blocked. A canceled run cannot write after a newer run.
@@ -34,7 +32,6 @@ type envoyLifetime struct {
 type envoyRun struct {
 	cancel  context.CancelFunc
 	ready   chan func(context.Context)
-	opening *joined.Opening
 	session envoySession // guarded by envoyLifetime.mu
 }
 
@@ -84,9 +81,6 @@ func (l *envoyLifetime) followEnabled(on bool) {
 	if on {
 		ctx, cancel := context.WithCancel(l.ctx)
 		run := &envoyRun{cancel: cancel, ready: make(chan func(context.Context), 1)}
-		if l.roster != nil {
-			run.opening = l.roster.Open()
-		}
 		l.run = run
 		go l.start(ctx, run)
 		l.mu.Unlock()
@@ -143,17 +137,7 @@ func (l *envoyLifetime) start(ctx context.Context, run *envoyRun) {
 			return
 		}
 		run.session = session
-		if run.opening != nil {
-			run.opening.SetAgents(session)
-		}
-		if l.onOpen != nil {
-			l.onOpen(session)
-		}
 		l.mu.Unlock()
-	}, func(ctx context.Context) {
-		if run.opening != nil {
-			run.opening.Close(ctx)
-		}
 	})
 	if err != nil {
 		l.logger.Warn("envoy: cannot start session", "error", err)
@@ -192,14 +176,6 @@ func (l *envoyLifetime) current() envoySession {
 		return nil
 	}
 	return l.run.session
-}
-
-func (l *envoyLifetime) withSession(use func(envoySession)) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.run != nil && l.run.session != nil {
-		use(l.run.session)
-	}
 }
 
 func (l *envoyLifetime) Stop(ctx context.Context) {

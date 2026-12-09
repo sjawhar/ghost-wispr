@@ -31,13 +31,10 @@ type LoopConfig struct {
 	Tap      *Tap
 	Output   *audio.Output
 	Detector *transcript.Detector
-	// OwnTranscript checks another engine's echo before taking the loop's
-	// lock. nil checks only the loop's own speech.
-	OwnTranscript func(*Transcript) bool
 	// Session is the recorder session now ("" while a start is under way).
 	Session func() string
 	// SessionMark and SessionOfStart bind an exchange that opened with no
-	// settled session, as SupervisorConfig's do.
+	// settled session: the session a start's sequence settles on.
 	SessionMark    func() (string, uint64)
 	SessionOfStart func(uint64) string
 	Projects       func() []string
@@ -137,10 +134,13 @@ const (
 // loopTimer is a timer the loop started (time.AfterFunc's in production).
 type loopTimer = interface{ Stop() bool }
 
-// loopOptions are what a test changes of the loop: its timers and its log.
+// loopOptions are what a test changes of the loop: its timers, its log, and
+// where it hears the Output's audible events (Output.OnAudible, which only a
+// device that reports its play position sends).
 type loopOptions struct {
-	after func(time.Duration, func()) loopTimer
-	logf  func(string, ...any)
+	after     func(time.Duration, func()) loopTimer
+	logf      func(string, ...any)
+	onAudible func(func(audio.AudibleEvent)) (remove func())
 }
 
 // loopTiming is a timing line an exchange holds until it has its session.
@@ -283,6 +283,9 @@ type loopExchange struct {
 	voiceLast  time.Time
 	voiceSpoke bool
 	timer      loopTimer
+	// tapDrops is the tap's count of dropped frames when its room audio
+	// opened (Tap.Dropped): what the tap drops past it is this exchange's.
+	tapDrops uint64
 
 	firstAudio bool
 	erred      bool
@@ -332,6 +335,7 @@ type loopSaid struct {
 type loopSound struct {
 	cancel    context.CancelFunc
 	sessionID string
+	answer    bool // a held result's answer sound, which a wake cuts
 }
 
 // NewLoop starts a loop; Close stops it.
@@ -366,9 +370,13 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 	l.gs.idle = make(chan struct{})
 	l.gs.spawn(l.effects.run)
 	if out := cfg.Output; out != nil {
-		// The Supervisor records the shared Output's audible events. The loop
-		// records only its own voice's speech timings.
 		l.unlisten = append(l.unlisten, out.OnSpeech(func(e audio.SpeechEvent) { l.onSpeech(&e) }))
+		if o.onAudible == nil {
+			o.onAudible = out.OnAudible
+		}
+	}
+	if o.onAudible != nil {
+		l.unlisten = append(l.unlisten, o.onAudible(func(e audio.AudibleEvent) { l.onAudible(&e) }))
 	}
 	return l
 }
@@ -675,10 +683,13 @@ func (l *Loop) playLocked(pcm []byte, first func(at monoclock.Stamp)) {
 	l.playWhenLocked(pcm, first, nil, "")
 }
 
-func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowed func() bool, sessionID string) {
+// playWhenLocked plays pcm as playLocked does, while allowed (nil: always)
+// says so before each frame, and returns the sound, which sessionID's end
+// cuts; nil when it does not play.
+func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowed func() bool, sessionID string) *loopSound {
 	out := l.cfg.Output
 	if out == nil || l.closed {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithCancel(l.ctx)
 	s := &loopSound{cancel: cancel, sessionID: sessionID}
@@ -703,23 +714,26 @@ func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowe
 		delete(l.sounds, s)
 		l.mu.Unlock()
 	})
+	return s
+}
+
+// cutAnswerSoundsLocked cuts every answer sound playing, with the audio of
+// it still queued for the speaker.
+func (l *Loop) cutAnswerSoundsLocked() {
+	cut := false
+	for s := range l.sounds {
+		if s.answer {
+			s.cancel()
+			delete(l.sounds, s)
+			cut = true
+		}
+	}
+	if cut && l.cfg.Output != nil {
+		l.cfg.Output.Cancel(audio.InputChime)
+	}
 }
 
 // --- the transcript ---
-
-// RememberTranscript retains room context while the Supervisor handles wakes.
-// own is the Supervisor's verdict after flushing its speaker's speech events.
-// The loop also checks its own speech, including conversations still closing.
-func (l *Loop) RememberTranscript(t *Transcript, own bool) {
-	if own || t.FromFinalize || !t.GateOpen || !t.IsFinal || strings.TrimSpace(t.Text) == "" {
-		return
-	}
-	l.mu.Lock()
-	defer l.unlock()
-	if !l.closed && t.Closings >= l.closings && !l.offLocked() && !l.ownLocked(t.Words, t.saidBy()) {
-		l.keepRecentLocked(t, l.now())
-	}
-}
 
 // OnTranscript reads one Deepgram result. A wake opens an exchange; any room
 // result while one is open is its heard text and keeps its input open. Every
@@ -730,17 +744,13 @@ func (l *Loop) OnTranscript(t *Transcript) {
 	if t.FromFinalize || !t.GateOpen || strings.TrimSpace(t.Text) == "" {
 		return
 	}
-	own := false
-	if l.cfg.OwnTranscript != nil {
-		own = l.cfg.OwnTranscript(t)
-	}
 	l.mu.Lock()
 	if l.closed || t.Closings < l.closings || l.offLocked() {
 		l.unlock()
 		return
 	}
 	now := l.now()
-	own = own || l.ownLocked(t.Words, t.saidBy())
+	own := l.ownLocked(t.Words, t.saidBy())
 	if t.IsFinal && !own {
 		l.keepRecentLocked(t, now)
 	}
@@ -838,6 +848,9 @@ func replayOf(t *Transcript, m transcript.Match, now time.Time) time.Duration {
 // wakeLocked opens an exchange on the wake m in t: the wake sound plays, and
 // the voice's session opens, or its kept one unmutes.
 func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
+	// The wake sound plays within 300 ms of the wake (R4): an answer sound
+	// still playing gives way, also when no exchange opens.
+	l.cutAnswerSoundsLocked()
 	v, err := l.cfg.Voice()
 	if err == nil && v == nil {
 		err = errors.New("no voice")
@@ -890,6 +903,7 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 	// The tap's replay starts now, from the wake word; a kept session gets it,
 	// and what follows, only once its unmute is done, as a muted session drops
 	// what it is sent. The tap queues it meanwhile.
+	ex.tapDrops = l.cfg.Tap.Dropped()
 	stream := l.cfg.Tap.Open(replayOf(t, m, now))
 	stopped := tk.stopped
 	l.gs.spawn(func() {
@@ -1523,6 +1537,9 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 		close(l.floor)
 	}
 	l.cfg.Tap.CloseOut()
+	if dropped := l.cfg.Tap.Dropped() - ex.tapDrops; dropped > 0 {
+		l.logf("voice: the tap dropped %d frames of room audio the voice read too slowly", dropped)
+	}
 	l.logf("voice: exchange ended (%s)", reason)
 	tk := ex.talk
 	l.flushSaidLocked(ex)
@@ -2198,6 +2215,26 @@ func (l *Loop) onSpeech(e *audio.SpeechEvent) {
 		return
 	}
 	l.timingLocked("speech_end", l.sessionNow(), at, "speech", e.Speech)
+}
+
+// onAudible writes an "audible" timing line when a sound on any of the
+// Output's inputs, the chime's or the voice's, left its buffer for the
+// device, by the stream's own account (audio.AudibleEvent): the acceptance
+// driver times the answer against the chime in one recording of the room,
+// and the device's latency, the same for both, cancels. The line is stamped
+// at that instant on both clocks, so its at_mono_ns is its audible_mono_ns,
+// and names its speech, as first_audio and speech_end do. A line heard while
+// an exchange is open names that exchange's session, held until it has one
+// (exTimingLocked); any other names the session now.
+func (l *Loop) onAudible(e *audio.AudibleEvent) {
+	l.mu.Lock()
+	defer l.unlock()
+	kv := []any{"input", e.Input, "speech", e.Speech, "audible_mono_ns", e.At.Mono, "audible_lead_ns", e.Lead, "audible_err_ns", e.Err, "disruptions", e.Disruptions}
+	if ex := l.ex; ex != nil {
+		l.exTimingLocked(ex, "audible", e.At, kv...)
+		return
+	}
+	l.timingLocked("audible", l.sessionNow(), e.At, kv...)
 }
 
 // --- what the room said ---

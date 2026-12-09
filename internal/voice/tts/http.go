@@ -15,10 +15,8 @@ import (
 
 var (
 	// stallTimeout is the longest an HTTP engine's Stream waits for its
-	// provider's answer, or for the next bytes of it, before it fails: a
-	// stalled stream would otherwise hold the Say, and the exchange's floor,
-	// until the exchange ends. Time spent waiting on emit does not count. A
-	// var so tests can shorten it.
+	// provider's answer, or for the next bytes of it, before it fails. Time
+	// spent waiting on emit does not count. A var so tests can shorten it.
 	stallTimeout = 5 * time.Second
 	// retryWait is how long an HTTP engine waits to ask again after its
 	// provider refused a text for its rate (429). It asks again once. A var
@@ -32,19 +30,16 @@ const (
 	// pcmChunk is the most PCM an engine that streams raw PCM emits at once:
 	// 100 ms at 24 kHz mono.
 	pcmChunk = 4800
-	// warmTimeout bounds a Session's warm-up.
-	warmTimeout = 10 * time.Second
 )
 
 // httpEngine is what every engine that speaks over HTTP shares: its
-// provider's signed-in client, the warm-up of a Session's way to the
-// provider, and the guard of each request against a stall.
+// provider's signed-in client, and the guard of each request against a
+// stall.
 type httpEngine struct {
 	name     string // the engine in its errors: "gemini tts", "openai tts", …
 	provider string // who answers, as providererr names it: the provider's name
 	p        *providers.Provider
-	host     string       // the provider's base URL, which a warm-up asks
-	raw      *http.Client // the client the sign-in wraps: the warm-up's
+	host     string       // the provider's base URL, which each endpoint is under
 	client   *http.Client // signed in: each request carries p's credential
 }
 
@@ -54,64 +49,7 @@ func newHTTPEngine(name string, p *providers.Provider, o *options) httpEngine {
 		// No total timeout: a stream lasts as long as its speech plays.
 		raw = &http.Client{}
 	}
-	return httpEngine{name: name, provider: p.Name, p: p, host: p.BaseURL(), raw: raw, client: p.HTTPClient(raw)}
-}
-
-// connect warms a Session's way to the provider and never fails: in the
-// background it gets the provider's credential, which the provider holds
-// until it is due, and opens a connection with a request whose answer it
-// drops, which the engine's HTTP client keeps in its pool for the first Say.
-// A warm-up that fails leaves that Say to sign in and dial as it would have.
-// The Conn streams with stream; its Close stops the warm-up.
-func (e *httpEngine) connect(stream func(ctx context.Context, text string, emit func(pcm []byte) error) error) Conn {
-	ctx, cancel := context.WithTimeout(context.Background(), warmTimeout)
-	c := &warmConn{stream: stream, cancel: cancel, warmed: make(chan struct{})}
-	go func() {
-		defer close(c.warmed)
-		e.warm(ctx)
-	}()
-	return c
-}
-
-// warm gets the credential and opens a connection to the provider at once.
-func (e *httpEngine) warm(ctx context.Context) {
-	credential := make(chan struct{})
-	go func() {
-		defer close(credential)
-		_, _ = e.p.Credential(ctx)
-	}()
-	defer func() { <-credential }()
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, e.host+"/", nil)
-	if err != nil {
-		return
-	}
-	// The unsigned client: the connection is the point, and it lands in the
-	// pool the signed-in client draws from.
-	resp, err := e.raw.Do(req)
-	if err != nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))
-	_ = resp.Body.Close()
-}
-
-// warmConn is a Session's warmed way to an HTTP engine's provider.
-type warmConn struct {
-	stream func(ctx context.Context, text string, emit func(pcm []byte) error) error
-	cancel context.CancelFunc
-	warmed chan struct{} // closed when the warm-up is over
-}
-
-// Stream is the engine's Stream; the warm-up only readied the way.
-func (c *warmConn) Stream(ctx context.Context, text string, emit func(pcm []byte) error) error {
-	return c.stream(ctx, text, emit)
-}
-
-// Close stops the warm-up and waits for it.
-func (c *warmConn) Close() error {
-	c.cancel()
-	<-c.warmed
-	return nil
+	return httpEngine{name: name, provider: p.Name, p: p, host: p.BaseURL(), client: p.HTTPClient(raw)}
 }
 
 // post sends body to url and returns the provider's answer once its status

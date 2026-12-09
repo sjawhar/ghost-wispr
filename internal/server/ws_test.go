@@ -120,7 +120,7 @@ func TestWSDeliversInitialPausedStatus(t *testing.T) {
 
 // TestWSSubscribesBeforeItSaysConnected fails if a socket sends its
 // connection frame before it hears the hub's events. The page reads its
-// joined agents and questions again on that frame, so an event published
+// voice record and questions again on that frame, so an event published
 // after that read but before the subscription reaches neither.
 func TestWSSubscribesBeforeItSaysConnected(t *testing.T) {
 	hub := NewHub()

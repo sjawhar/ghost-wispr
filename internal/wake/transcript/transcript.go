@@ -11,10 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
 	"unicode"
-	"unicode/utf8"
 )
 
 // Deepgram's limits on keyterms for one live request.
@@ -22,66 +19,6 @@ const (
 	MaxKeyterms      = 100
 	MaxKeytermTokens = 500
 )
-
-// Command is what the words after the wake phrase ask for.
-type Command int
-
-const (
-	Ask       Command = iota // a question for the Concierge
-	Stop                     // stop speaking and end the exchange
-	GoAhead                  // speak the pending answer
-	NeverMind                // cancel the newest question to an agent
-	HandsUp                  // say which joined agents have a hand up
-)
-
-func (c Command) String() string {
-	switch c {
-	case Stop:
-		return "stop"
-	case GoAhead:
-		return "go ahead"
-	case NeverMind:
-		return "never mind"
-	case HandsUp:
-		return "hands up"
-	default:
-		return "ask"
-	}
-}
-
-// thanksWords open a thank-you.
-var thanksWords = map[string]bool{"thanks": true, "thank": true, "cheers": true}
-
-// Thanks reports whether text is a thank-you to Wispr ("Thanks, Wispr."),
-// which ends an exchange: a thanks word, an optional "you", then the name,
-// and nothing after it.
-func (d *Detector) Thanks(text string) bool {
-	tokens := strings.Fields(text)
-	if len(tokens) < 2 || !thanksWords[normalise(tokens[0])] {
-		return false
-	}
-	at := 1
-	if normalise(tokens[1]) == "you" {
-		at = 2
-	}
-	for _, p := range d.phrases {
-		if at+len(p.words) != len(tokens) {
-			continue
-		}
-		matched := true
-		for k, want := range p.words {
-			got := normalise(tokens[at+k])
-			if got != want && !soundsLikeWord(got, want) {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return true
-		}
-	}
-	return false
-}
 
 // Match is a wake phrase heard at the start of a sentence.
 type Match struct {
@@ -106,8 +43,7 @@ var openers = map[string]bool{"hey": true, "hi": true, "high": true, "ok": true,
 // addressOpeners are the openers that address someone: after one, a sound-alike spelling that
 // closes its sentence ("Hey, Whisper.") is said to Wispr, so it is a call whatever follows
 // (dispatch://INFRA-4592 R4). Without one, "Whisper." needs a call word next: the office's
-// "Whisper. No. Oh, yeah," of 2026-11-27 was no call, and the Supervisor holds such a final for a
-// request (internal/voice, misheardHold).
+// "Whisper. No. Oh, yeah," of 2026-11-27 was no call.
 var addressOpeners = map[string]bool{"hey": true, "hi": true, "high": true, "ok": true, "okay": true}
 
 // soundsLike lists the spellings Deepgram gives the name when it does not
@@ -166,22 +102,11 @@ func New(phrases []string) *Detector {
 }
 
 // Find returns the first wake phrase that opens a sentence of text, after at
-// most one opener such as "hey". A phrase set off as a name also counts as
-// the second or third word of a sentence when each word before it in the
-// sentence is set off by a comma, the result holds no quotation (Quoted), and
-// "go ahead" follows it
-// ("Yeah. LINUX, Whisper. Go ahead."): the wake rule takes the name in an
-// utterance's first three words (dispatch://INFRA-4592 R4), and words set off
-// that way are an address, not a report of what someone said to Wispr ("Tell
-// Whisper, stop.", Sol's second review of #216). Every other command, and
-// every question, needs the name at the sentence's start, as before
-// (dispatch://INFRA-6916).
+// most one opener such as "hey": "Hey, Wispr, go ahead" is a call, and "Yes,
+// so, Wispr, go ahead" is none. Every command and every question needs the
+// name at the sentence's start (dispatch://INFRA-4592 R11).
 func (d *Detector) Find(text string) (Match, bool) {
 	tokens := strings.Fields(text)
-	// A quotation anywhere in the result may hold the name, however its
-	// marks fall across sentences and words: the wider scan takes none of it
-	// (Sol's third review of #216).
-	widen := !Quoted(text)
 	sentenceStart := true
 	for i := range tokens {
 		start := sentenceStart
@@ -196,52 +121,9 @@ func (d *Detector) Find(text string) (Match, bool) {
 		if m, ok := d.matchAt(tokens, at, addressed); ok {
 			return m, true
 		}
-		for at := i + 1; widen && at <= i+2 && at < len(tokens) && strings.HasSuffix(tokens[at-1], ","); at++ {
-			if m, ok := d.matchAt(tokens, at, false); ok && setOff(tokens, m) && CommandOf(m.Rest) == GoAhead {
-				return m, true
-			}
-		}
 	}
 	return Match{}, false
 }
-
-// setOff reports whether the name m matched ends with a mark that sets it
-// off from the words after it, as a name a person calls is: "Whisper." or
-// "Whisper,".
-func setOff(tokens []string, m Match) bool {
-	last := len(tokens) - len(strings.Fields(m.Rest)) - 1
-	return last >= 0 && strings.ContainsAny(tokens[last][len(tokens[last])-1:], ",.!?")
-}
-
-// Quoted reports whether text holds a quotation mark (QuoteMark) that quotes
-// (QuoteAt): words reported from someone, not said to Wispr. An apostrophe
-// inside a word ("what's", "don’t") quotes nothing.
-func Quoted(text string) bool {
-	for i, r := range text {
-		if QuoteMark(r) && QuoteAt(text, i, utf8.RuneLen(r)) {
-			return true
-		}
-	}
-	return false
-}
-
-// QuoteMark reports whether r is a quotation mark in Unicode's terms: the
-// Quotation_Mark property, or an initial or final punctuation mark (Pi,
-// Pf). That holds "“”‘’«»‹›„‚‟‛「」『』＂＇〝〞" and the rest.
-func QuoteMark(r rune) bool {
-	return unicode.In(r, unicode.Quotation_Mark, unicode.Pi, unicode.Pf)
-}
-
-// QuoteAt reports whether the mark at text[i:i+size] quotes, rather than
-// being an apostrophe inside a word ("that's", "don’t").
-func QuoteAt(text string, i, size int) bool {
-	prev, _ := utf8.DecodeLastRuneInString(text[:i])
-	next, _ := utf8.DecodeRuneInString(text[i+size:])
-	return !inWord(prev) || !inWord(next)
-}
-
-// inWord reports whether r is a letter or a digit.
-func inWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
 
 // matchAt matches a phrase starting at tokens[at]; addressed is whether an
 // opener that addresses someone comes right before it (addressOpeners).
@@ -314,85 +196,6 @@ func callFollows(last string, rest []string, addressed bool) bool {
 	return callWords[normalise(rest[0])]
 }
 
-// CommandOf reads what the words after the wake phrase ask for.
-func CommandOf(rest string) Command {
-	words := strings.Fields(rest)
-	norm := make([]string, 0, 3)
-	for _, w := range words {
-		if n := normalise(w); n != "" {
-			norm = append(norm, n)
-		}
-		if len(norm) == 3 {
-			break
-		}
-	}
-	if len(norm) == 0 {
-		return Ask
-	}
-	first := norm[0]
-	second := ""
-	if len(norm) > 1 {
-		second = norm[1]
-	}
-	switch {
-	case first == "stop" || first == "quiet" || first == "enough" || first == "cancel":
-		return Stop
-	case first == "be" && second == "quiet", first == "shut" && second == "up", first == "that's" && second == "enough", first == "thats" && second == "enough":
-		return Stop
-	case first == "go" && (second == "ahead" || second == "on"):
-		return GoAhead
-	case first == "nevermind", first == "never" && second == "mind", first == "forget" && second == "it":
-		return NeverMind
-	case (first == "who" || first == "who's" || first == "whos") && saysHand(words), first == "any" && (second == "hand" || second == "hands"):
-		return HandsUp
-	}
-	return Ask
-}
-
-// GoAheadAsks reports whether rest, words CommandOf reads as GoAhead, asks
-// for something past the command, the keys an invitation names, and words
-// that only join or soften them: "go ahead and summarize ABC-12?", not "go
-// ahead", "go ahead, ABC-12", "go ahead, please" or "go ahead, ABC-12 and
-// XYZ-34". A key counts only when its project is one of projects, so
-// "summarize 217" is a request; with projects nil, any key form counts. With
-// nothing to invite, words that ask are a request (dispatch://INFRA-6916).
-func GoAheadAsks(rest string, projects []string) bool {
-	tokens := keyTokens(rest)
-	inKey := make([]bool, len(tokens))
-	for _, span := range keySpans(tokens, false) {
-		if project, _, _ := strings.Cut(span.key, "-"); projects != nil && !slices.Contains(projects, project) {
-			continue
-		}
-		for i := span.from; i < span.to; i++ {
-			inKey[i] = true
-		}
-	}
-	command := 0 // "go ahead", "go on": the two words CommandOf read
-	for i, t := range tokens {
-		switch n := normalise(t.text); {
-		case n == "":
-		case command < 2:
-			command++
-		case !inKey[i] && !invitationFiller[n]:
-			return true
-		}
-	}
-	return false
-}
-
-// invitationFiller are words that join or soften an invitation's keys and ask
-// for nothing themselves: "go ahead, please", "ABC-12 and XYZ-34".
-var invitationFiller = map[string]bool{
-	"please": true, "thanks": true, "thank": true, "you": true, "now": true,
-	"and": true, "or": true, "then": true, "okay": true, "ok": true, "so": true,
-}
-
-// saysHand reports whether words hold "hand" or "hands": "who has a hand
-// up?", not "who handles the budget?".
-func saysHand(words []string) bool {
-	return slices.ContainsFunc(words, func(w string) bool { n := normalise(w); return n == "hand" || n == "hands" })
-}
-
 // IssueKeys returns the issue keys text names, in the forms people say them:
 // "INFRA-1027", "infra 1027", "infra ten twenty-seven", "infra one oh two
 // seven", and "in for" before a number, as Deepgram writes "infra". A key is
@@ -415,8 +218,8 @@ func issueKeys(text string, afterName bool) []string {
 }
 
 // WriteKeys writes each key of projects that text says in a spoken form as
-// the key ("in for forty five ninety two" as INFRA-4592), so the Concierge
-// and Dispatch read it; other words stay as they were. "One" after a
+// the key ("in for forty five ninety two" as INFRA-4592), so Dispatch reads
+// it; other words stay as they were. "One" after a
 // project is as often a pronoun as a number ("the INFRA one", "is INFRA one
 // of them"), so a key of one digit said so is not written, and nor is any
 // key of one digit inside other speech ("I bet five dollars"): only a bare
@@ -784,182 +587,28 @@ func Keyterms(phrases, issueKeys []string) []string {
 	return out
 }
 
-// Configurer is a live Deepgram socket as LiveKeyterms reaches it: Configure
-// asks it to replace its keyterms mid-stream and returns at once, and the
-// hook OnConfigured gives hears Deepgram's answer to each Configure, with the
-// keyterms it answers: taken or refused. A socket sends one Configure at a
-// time, as Deepgram takes them (CONFIGURE_ALREADY_PENDING), and one that
-// closes first never answers.
-type Configurer interface {
-	Configure(keyterms []string) error
-	OnConfigured(answer func(keyterms []string, taken bool))
-}
-
-// configureRetryAfter is how long a list Deepgram refused waits before it
-// goes once more.
-const configureRetryAfter = time.Second
-
 // LiveKeyterms are the keyterms of the live Deepgram stream (R4): the wake
-// phrases, then the issue keys of the agents that joined the meeting, then
-// Dispatch's project keys, within Deepgram's limits (Keyterms). A dial reads
-// List. A join or a leave that changes the list sends it to the socket that
-// carries the meeting with Configure, so the stream hears an agent's key from
-// its join on, with no redial. The list is the stream's only once Deepgram
-// takes it: a refused list stays wanted.
+// phrases, then Dispatch's project keys, within Deepgram's limits
+// (Keyterms). Each dial reads List, so a project key that arrives later
+// reaches the stream at its next dial.
 type LiveKeyterms struct {
-	phrases    []string
-	projects   func() []string
-	retryAfter time.Duration
-
-	mu      sync.Mutex
-	joined  []string
-	stream  Configurer
-	taken   []string    // the list stream has: its dial's, or the last Deepgram took
-	asking  bool        // a Configure to stream waits for Deepgram's answer
-	retry   *time.Timer // the resend of a refused list, while it waits
-	retried bool        // a list refused since the last change had its resend
-	refused bool        // Deepgram refused a list, and stream lacks the one wanted since
-	refusal func(refused bool)
+	phrases  []string
+	projects func() []string
 }
 
 // NewLiveKeyterms returns the live stream's keyterms for the wake phrases;
 // projects, nil for none, gives Dispatch's project keys at each read.
 func NewLiveKeyterms(phrases []string, projects func() []string) *LiveKeyterms {
-	return &LiveKeyterms{phrases: slices.Clone(phrases), projects: projects, retryAfter: configureRetryAfter}
-}
-
-// SetRefusalHook makes hook hear, each time it changes, whether the stream
-// lacks the wanted list because Deepgram refused one: true at a refusal that
-// leaves the stream without the wanted list, false once the stream has it
-// (Deepgram took it, or a join or a leave made it the list the stream has),
-// once Deepgram takes another list, or once a new dial attaches.
-func (k *LiveKeyterms) SetRefusalHook(hook func(refused bool)) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	k.refusal = hook
+	return &LiveKeyterms{phrases: slices.Clone(phrases), projects: projects}
 }
 
 // List is the keyterms a dial sends now.
 func (k *LiveKeyterms) List() []string {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	return k.listLocked()
-}
-
-func (k *LiveKeyterms) listLocked() []string {
-	keys := slices.Clone(k.joined)
+	var keys []string
 	if k.projects != nil {
-		keys = append(keys, k.projects()...)
+		keys = k.projects()
 	}
 	return Keyterms(k.phrases, keys)
-}
-
-// SetJoined makes keys the joined agents' issue keys, and sends the socket
-// the new list when it changed.
-func (k *LiveKeyterms) SetJoined(keys []string) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	k.joined = slices.Clone(keys)
-	k.retried = false
-	k.sendLocked()
-}
-
-// Attach makes stream, a socket dialled with the list dialed, the one that
-// carries the meeting; it is sent the list at once when a join or a leave
-// changed it since the dial. nil detaches the last one. The answer of a
-// socket attached before is not heard.
-func (k *LiveKeyterms) Attach(stream Configurer, dialed []string) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	k.stopRetryLocked()
-	k.stream, k.taken, k.asking, k.retried = stream, slices.Clone(dialed), false, false
-	if stream != nil {
-		stream.OnConfigured(func(list []string, taken bool) { k.answered(stream, list, taken) })
-	}
-	k.reportLocked(false)
-	k.sendLocked()
-}
-
-// sendLocked sends the stream the list when it does not have it, unless a
-// Configure waits for its answer, which sends the newest list then. A stream
-// that has the list no longer lacks it after a refusal, whether or not a
-// Configure waits. A send that fails is not retried: the socket is closing,
-// and the next dial reads List.
-func (k *LiveKeyterms) sendLocked() {
-	if k.stream == nil {
-		return
-	}
-	list := k.listLocked()
-	if slices.Equal(list, k.taken) {
-		k.reportLocked(false)
-		return
-	}
-	if k.asking {
-		return
-	}
-	k.stopRetryLocked()
-	if k.stream.Configure(list) == nil {
-		k.asking = true
-	}
-}
-
-// answered takes Deepgram's answer to the Configure of list on stream. Taken,
-// list is the stream's. Refused, the stream keeps the list it had: a newer
-// list goes at once; the same list goes once more after retryAfter, and a
-// second refusal of it waits for the next join or leave, or the next dial. A
-// refusal leaves the stream lacking the wanted list unless a join or a leave
-// since made it the list the stream has.
-func (k *LiveKeyterms) answered(stream Configurer, list []string, taken bool) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if stream != k.stream {
-		return
-	}
-	k.asking = false
-	if taken {
-		k.taken = list
-	}
-	wanted := k.listLocked()
-	k.reportLocked(!taken && !slices.Equal(wanted, k.taken))
-	if !taken && slices.Equal(wanted, list) {
-		if !k.retried {
-			k.retried = true
-			var retry *time.Timer
-			retry = time.AfterFunc(k.retryAfter, func() {
-				k.mu.Lock()
-				defer k.mu.Unlock()
-				if k.retry == retry {
-					k.retry = nil
-					k.sendLocked()
-				}
-			})
-			k.retry = retry
-		}
-		return
-	}
-	k.retried = false
-	k.sendLocked()
-}
-
-// stopRetryLocked drops the resend that waits, if any: a send or a new dial
-// takes its place.
-func (k *LiveKeyterms) stopRetryLocked() {
-	if k.retry != nil {
-		k.retry.Stop()
-		k.retry = nil
-	}
-}
-
-// reportLocked makes the stream lack the wanted list after a refusal, or not,
-// and tells the refusal hook when that changes.
-func (k *LiveKeyterms) reportLocked(refused bool) {
-	if refused == k.refused {
-		return
-	}
-	k.refused = refused
-	if k.refusal != nil {
-		k.refusal(refused)
-	}
 }
 
 // normalise lowercases w and strips the punctuation around it, keeping an

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,7 +20,6 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
-	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
 // staticToken is a token source that always gives test-token.
@@ -67,23 +65,20 @@ func (rt *recordingTransport) RoundTrip(r *http.Request) (*http.Response, error)
 	}, nil
 }
 
-// TestGeminiPlaysTheFirstAudioBeforeTheStreamEnds fails if voice A on Gemini
-// waits for the whole synthesis before it writes the first frame: the fake
-// Vertex AI holds the rest of the stream until the first frame is written.
+// TestGeminiPlaysTheFirstAudioBeforeTheStreamEnds fails if the Gemini
+// engine waits for the whole synthesis before it emits the first audio: the
+// fake Vertex AI holds the rest of the stream until the first chunk is
+// emitted.
 func TestGeminiPlaysTheFirstAudioBeforeTheStreamEnds(t *testing.T) {
 	first, rest := ramp(0, 1501), ramp(40, 1999)
-	out := newFakeOutput()
+	emitted := make(chan struct{})
 	var endedFirst atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isStream(r) {
-			http.NotFound(w, r) // the Session's warm-up, answered at once as Vertex AI does
-			return
-		}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, sseAudio(first))
 		w.(http.Flusher).Flush()
 		select {
-		case <-out.first:
+		case <-emitted:
 		case <-time.After(2 * time.Second):
 			endedFirst.Store(true)
 		}
@@ -91,29 +86,28 @@ func TestGeminiPlaysTheFirstAudioBeforeTheStreamEnds(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	g := newTestGemini(t, srv.URL, nil)
-	s := openSession(t, g, out)
-
-	if err := s.Say(context.Background(), "Twelve open issues, three blocked.", voice.Fact); err != nil {
-		t.Fatalf("Say: %v", err)
+	var got []byte
+	var once sync.Once
+	if err := g.Stream(context.Background(), "Twelve open issues, three blocked.", func(pcm []byte) error {
+		got = append(got, pcm...)
+		once.Do(func() { close(emitted) })
+		return nil
+	}); err != nil {
+		t.Fatalf("Stream: %v", err)
 	}
 	if endedFirst.Load() {
-		t.Fatal("the first frame was written only after the stream ended, want it written as the first chunk arrives")
+		t.Fatal("the first audio was emitted only after the stream ended, want it emitted as the first chunk arrives")
 	}
-	want := append(bytes.Clone(first), rest...)
-	if got := out.waitPlayback(t, 1, len(want))[0].audio(); !bytes.Equal(got, want) {
-		t.Fatalf("played %d bytes, want the stream's %d in order", len(got), len(want))
+	if want := append(bytes.Clone(first), rest...); !bytes.Equal(got, want) {
+		t.Fatalf("emitted %d bytes, want the stream's %d in order", len(got), len(want))
 	}
 }
 
 // TestGeminiRejectsNoAudioWithItsFinishReason fails if a streaming Gemini
-// response with no inline audio reaches voice A as a successful Say, or hides
+// response with no inline audio is a successful Stream, or hides
 // the finish reason that explains why it supplied none.
 func TestGeminiRejectsNoAudioWithItsFinishReason(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isStream(r) {
-			http.NotFound(w, r)
-			return
-		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, `data: {"candidates":[{"finishReason":"SAFETY","content":{"parts":[]}}]}`+"\n\n")
 	}))
@@ -240,10 +234,6 @@ func TestGeminiAPIEngineStreamsFromGooglesGeminiAPI(t *testing.T) {
 	var gotPath, gotQuery, gotKey string
 	var gotBody []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isStream(r) {
-			http.NotFound(w, r)
-			return
-		}
 		gotPath, gotQuery, gotKey = r.URL.Path, r.URL.RawQuery, r.Header.Get("X-Goog-Api-Key")
 		gotBody, _ = io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -286,10 +276,6 @@ func TestGeminiAPIEngineSpeaksThroughAGateway(t *testing.T) {
 	pcm := ramp(3, 1920)
 	var gotPath, gotQuery, gotAuth, gotKey string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isStream(r) {
-			http.NotFound(w, r)
-			return
-		}
 		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
 		gotAuth, gotKey = r.Header.Get("Authorization"), r.Header.Get("X-Goog-Api-Key")
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -361,10 +347,6 @@ func TestGeminiReturnsTheModelItsAnswerNames(t *testing.T) {
 	} {
 		stream := sseAudioNaming(t, pcm[:480], modelVersion) + sseAudioNaming(t, pcm[480:], modelVersion)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !isStream(r) {
-				http.NotFound(w, r)
-				return
-			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, stream)
 		}))
@@ -529,133 +511,6 @@ func BenchmarkGeminiStream(b *testing.B) {
 	}
 }
 
-// countingToken is a token source that counts its calls.
-type countingToken struct{ calls atomic.Int32 }
-
-func (c *countingToken) Token(context.Context) (*auth.Token, error) {
-	c.calls.Add(1)
-	return &auth.Token{Value: "test-token", Type: "Bearer", Expiry: time.Now().Add(time.Hour)}, nil
-}
-
-// failingToken is a token source that always fails.
-type failingToken struct{}
-
-func (failingToken) Token(context.Context) (*auth.Token, error) {
-	return nil, errors.New("no token today")
-}
-
-// isStream reports whether r asks for streamed speech, not a warm-up.
-func isStream(r *http.Request) bool {
-	return strings.HasSuffix(r.URL.Path, ":streamGenerateContent")
-}
-
-// TestGeminiWarmsItsConnectionWhenTheSessionOpens fails if a Gemini Session
-// does not, as it opens, fetch a token and open a connection to Vertex AI
-// that its first Say then uses, so that Say pays neither: the Supervisor
-// opens the voice at the wake, a second or two before it speaks.
-func TestGeminiWarmsItsConnectionWhenTheSessionOpens(t *testing.T) {
-	var conns atomic.Int32
-	warmed := make(chan struct{}, 4)
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isStream(r) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, sseAudio(ramp(0, 960)))
-			return
-		}
-		warmed <- struct{}{}
-		http.NotFound(w, r)
-	}))
-	srv.EnableHTTP2 = true
-	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateNew {
-			conns.Add(1)
-		}
-	}
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-	tokens := &countingToken{}
-	g := newTestGemini(t, srv.URL, auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: tokens}), WithHTTPClient(srv.Client()))
-	s := openSession(t, g, newFakeOutput())
-	select {
-	case <-warmed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("no warm-up request reached Vertex AI 2 s after Open")
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for tokens.calls.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("Open fetched no token in 2 s, want it ready for the first Say")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if err := s.Say(context.Background(), "hello", voice.Fact); err != nil {
-		t.Fatalf("Say: %v", err)
-	}
-	if n := conns.Load(); n != 1 {
-		t.Fatalf("Vertex AI saw %d connections, want the first Say on the one the warm-up opened", n)
-	}
-}
-
-// TestGeminiOpensWhenTheWarmUpFails fails if a warm-up that cannot reach
-// Vertex AI, or get a token, fails Open: the Say would only dial itself.
-func TestGeminiOpensWhenTheWarmUpFails(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	gone := "http://" + ln.Addr().String()
-	_ = ln.Close()
-	g := newTestGemini(t, gone, auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: failingToken{}}))
-	s, err := New(g).Open(context.Background(), &voice.Exchange{Out: newFakeOutput()})
-	if err != nil {
-		t.Fatalf("Open = %v, want the Session even though its warm-up fails", err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-}
-
-// TestGeminiCloseStopsTheWarmUp fails if closing a Session leaves its
-// warm-up running, or waits for a warm-up Vertex AI does not answer.
-func TestGeminiCloseStopsTheWarmUp(t *testing.T) {
-	warmed, ended := make(chan struct{}, 1), make(chan struct{}, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isStream(r) {
-			http.Error(w, "not in this test", http.StatusBadRequest)
-			return
-		}
-		warmed <- struct{}{}
-		select {
-		case <-r.Context().Done():
-			ended <- struct{}{}
-		case <-time.After(5 * time.Second):
-		}
-	}))
-	t.Cleanup(srv.Close)
-	g := newTestGemini(t, srv.URL, nil)
-	s, err := New(g).Open(context.Background(), &voice.Exchange{Out: newFakeOutput()})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	select {
-	case <-warmed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("no warm-up request reached Vertex AI 2 s after Open")
-	}
-	closed := time.Now()
-	if err := s.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if took := time.Since(closed); took > time.Second {
-		t.Fatalf("Close took %v with a warm-up unanswered, want it to stop the warm-up", took)
-	}
-	select {
-	case <-ended:
-	case <-time.After(time.Second):
-		t.Fatal("the warm-up request was still open 1 s after Close")
-	}
-}
-
 // shortStall shortens the stall timeout for one test.
 func shortStall(t *testing.T) {
 	t.Helper()
@@ -666,8 +521,8 @@ func shortStall(t *testing.T) {
 
 // TestGeminiStallFailsTheStream fails if a Gemini stream that sends nothing
 // for the stall timeout, before its answer, before its first event or between
-// two, holds the Say, and with it the exchange's floor, instead of failing
-// it with an error that says the stream stalled.
+// two, holds the Stream instead of failing it with an error that says the
+// stream stalled.
 func TestGeminiStallFailsTheStream(t *testing.T) {
 	shortStall(t)
 	for _, tc := range []struct {

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"log"
 	"math"
 	"os"
@@ -13,15 +15,13 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/genai"
-
 	"github.com/sjawhar/ghost-wispr/internal/audio"
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/embedding"
 	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/tts"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	voicetts "github.com/sjawhar/ghost-wispr/internal/voice/tts"
 )
 
 // liveSentence is what each text-to-speech model speaks, and what batch and
@@ -30,9 +30,9 @@ const liveSentence = "The meeting chose the blue design."
 
 // TestLiveEveryRoleReachesItsProvider calls each role of the config
 // GHOST_WISPR_LIVE_CONFIG names on its real provider, through the unit's own
-// wiring: the settings page's providers check, a summary (plain and JSON),
-// the Concierge's stream, a pair of search embeddings, voice A's first frame
-// and the speak API's clip for tts.model and for each model
+// wiring: the settings page's providers check, a summary (plain and JSON), a
+// pair of search embeddings, the text-to-speech engine's first audio and the
+// speak API's clip for tts.model and for each model
 // GHOST_WISPR_LIVE_TTS_MODELS adds (provider/model, comma-separated), a batch
 // transcription and a live transcription of the first clip, which must each
 // hear its words, and sessions of voices B and C, which must open. Live
@@ -101,35 +101,6 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 		})
 	}
 
-	if ref := cfg.Concierge.Model; ref != "" {
-		t.Run("concierge", func(t *testing.T) {
-			p, model, err := unitProviders.of(&cfg).Model(&cfg, config.RoleConcierge, ref)
-			if err != nil {
-				t.Fatal(err)
-			}
-			generator, err := concierge.NewGenerator(ctx, p)
-			if err != nil {
-				t.Fatal(err)
-			}
-			start := time.Now()
-			var first time.Duration
-			var text strings.Builder
-			for resp, err := range generator.GenerateContentStream(ctx, model, genai.Text("Reply with the one word: ready"), nil) {
-				if err != nil {
-					t.Fatalf("%s streamed an error after %v: %v", ref, time.Since(start), err)
-				}
-				if first == 0 {
-					first = time.Since(start)
-				}
-				text.WriteString(resp.Text())
-			}
-			t.Logf("%s streamed %q, first part in %v, all in %v", ref, text.String(), first.Round(time.Millisecond), time.Since(start).Round(time.Millisecond))
-			if !strings.Contains(strings.ToLower(text.String()), "ready") {
-				t.Errorf("%s: %q, want ready", ref, text.String())
-			}
-		})
-	}
-
 	if ref := cfg.Embedding.Model; ref != "" {
 		t.Run("embeddings", func(t *testing.T) {
 			client, _, err := newEmbeddingClient(&cfg)
@@ -169,14 +140,9 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 			if ref != cfg.TTS.Model {
 				c.TTS.Model, c.TTS.Voice = ref, ""
 			}
-			timer, err := newVoiceATimer(ctx, &c, nil)
+			took, err := engineFirstAudio(ctx, &c, liveSentence)
 			if err != nil {
-				t.Fatal(err)
-			}
-			took, err := timer.firstFrame(ctx, liveSentence)
-			timer.close()
-			if err != nil {
-				t.Fatalf("voice A: %v", err)
+				t.Fatalf("the text-to-speech engine: %v", err)
 			}
 			speech, err := newSpeechProvider(&c)
 			if err != nil {
@@ -187,7 +153,7 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the speak API: %v", err)
 			}
-			t.Logf("%s: voice A's first frame in %v; the speak API's clip of %d bytes (%d ms of audio, model %q, voice %q) in %v",
+			t.Logf("%s: the engine's first audio in %v; the speak API's clip of %d bytes (%d ms of audio, model %q, voice %q) in %v",
 				ref, took.Round(time.Millisecond), len(resp.Audio), resp.DurationMs, resp.Model, resp.Voice, time.Since(start).Round(time.Millisecond))
 			if len(resp.Audio) == 0 {
 				t.Fatal("the clip has no audio")
@@ -328,4 +294,31 @@ func wav24k(pcm []byte) []byte {
 	_ = binary.Write(&b, le, uint32(len(pcm)))
 	b.Write(pcm)
 	return b.Bytes()
+}
+
+// errFirstAudio ends a Stream at its first audio: the measure is taken.
+var errFirstAudio = errors.New("first audio")
+
+// engineFirstAudio is the time from the start of a Stream of text on the
+// text-to-speech engine of cfg's tts.model and tts.voice, built as the unit
+// builds it, to its first audio.
+func engineFirstAudio(ctx context.Context, cfg *config.Config, text string) (time.Duration, error) {
+	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleTTS, cfg.TTS.Model)
+	if err != nil {
+		return 0, err
+	}
+	engine, err := voicetts.NewEngine(p, model, cfg.TTS.Voice)
+	if err != nil {
+		return 0, err
+	}
+	var first time.Duration
+	start := time.Now()
+	err = engine.Stream(ctx, text, func([]byte) error {
+		first = time.Since(start)
+		return errFirstAudio
+	})
+	if !errors.Is(err, errFirstAudio) {
+		return 0, fmt.Errorf("no audio: %w", err)
+	}
+	return first, nil
 }

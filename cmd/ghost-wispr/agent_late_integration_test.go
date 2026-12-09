@@ -157,7 +157,7 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 			name = "kept"
 		}
 		t.Run(name, func(t *testing.T) {
-			store := conciergeStore(t)
+			store := voiceStore(t)
 			if err := store.CreateSession("meeting", time.Now()); err != nil {
 				t.Fatal(err)
 			}

@@ -72,8 +72,7 @@ func TestOrdinaryUsesOfTheWordStayQuiet(t *testing.T) {
 		"The... Those whisper? Yeah.",
 		"I don't know what we call it. It's going to Wispr. Oh, Ghost Wispr. Okay.",
 		// With no opener, the name that closes its sentence before words that neither ask nor
-		// request is the office's misheard final of 2026-11-27: the Supervisor holds the exchange
-		// for a request (internal/voice, misheardHold), so it is no call.
+		// request is no call: the office's misheard final of 2026-11-27.
 		"Whisper. No. Oh, yeah,",
 		"Whisper. They really are.",
 		// After a filler that addresses nobody, the same.

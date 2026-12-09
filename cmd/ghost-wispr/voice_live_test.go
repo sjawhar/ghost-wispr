@@ -17,7 +17,6 @@ import (
 	api "github.com/deepgram/deepgram-go-sdk/v3/pkg/api/listen/v1/websocket/interfaces"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
@@ -53,38 +52,30 @@ func (s *soundsHeard) counts() (started, failed int) {
 	return s.started, s.failed
 }
 
-// TestTheVoiceStartsWithASpeakerAndAConcierge fails if the voice does not
-// start with a speaker and a Concierge, whatever voice.enabled and
-// voice.engine say (both are read live at each call, R13), or starts without
-// either.
-func TestTheVoiceStartsWithASpeakerAndAConcierge(t *testing.T) {
+// TestTheVoiceStartsWithASpeaker fails if the voice does not start with a
+// speaker, whatever voice.enabled and voice.engine say (both are read live at
+// each wake, R13), or starts without one.
+func TestTheVoiceStartsWithASpeaker(t *testing.T) {
 	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 	t.Cleanup(func() { _ = output.Close() })
-	concierge := stubConcierge{answers: make(chan voice.PendingAnswer)}
-	noVoice := func() (voice.SupervisedVoice, error) { return nil, errors.New("no voice in this test") }
 	noLiveVoice := func() (voice.Voice, error) { return nil, errors.New("no voice in this test") }
 	cases := map[string]struct {
-		noSpeaker, noConcierge bool
-		starts                 bool
+		noSpeaker bool
+		starts    bool
 	}{
-		"speaker and Concierge": {starts: true},
-		"no speaker":            {noSpeaker: true},
-		"no Concierge":          {noConcierge: true},
+		"speaker":    {starts: true},
+		"no speaker": {noSpeaker: true},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			var link voiceLink
 			deps := &voiceDeps{
-				output: output, tap: voice.NewTap(), concierge: concierge, link: &link,
-				voices: noVoice, live: noLiveVoice, engine: func() string { return config.VoiceEngineTTS },
+				output: output, tap: voice.NewTap(), link: &link, live: noLiveVoice,
 				enabled: func() bool { return false }, wakePhrases: []string{"Wispr"},
 				session: func() string { return "" }, red: func() bool { return true }, notify: func(string, string) {},
 			}
 			if c.noSpeaker {
 				deps.output = nil
-			}
-			if c.noConcierge {
-				deps.concierge = nil
 			}
 			err := startVoice(deps)
 			if started := link.get() != nil; started != c.starts {
@@ -127,33 +118,14 @@ func TestThePiConfigCanPickVoiceB(t *testing.T) {
 	}
 }
 
-// TestEachSettingBuildsItsVoice checks that settings select the right loop or
-// Supervisor voice and rebuild it when its model or credentials change.
+// TestEachSettingBuildsItsVoice checks that settings select the voice
+// voice.engine names and rebuild it when its model or credentials change.
 func TestEachSettingBuildsItsVoice(t *testing.T) {
 	key := strings.Repeat("k", 8) // any non-empty key; no request leaves the test
 	cfg := deepgramKeyConfig(key)
 	cfg.Providers["openai"] = config.Provider{API: config.APIOpenAI, Auth: config.ProviderAuth{Kind: config.AuthOpenAIWIF}}
-	cfg.TTS = config.TTS{Model: "deepgram/aura-2-thalia-en"}
-	cfg.Voice.Engine, cfg.Voice.GPTLive.Model, cfg.Voice.BackendModel = config.VoiceEngineTTS, "openai/gpt-live-1.1", "gpt-example"
+	cfg.Voice.Engine, cfg.Voice.GPTLive.Model, cfg.Voice.BackendModel = config.VoiceEngineGPTLive, "openai/gpt-live-1.1", "gpt-example"
 	var source voiceSource
-	source.apply(t.Context(), &cfg)
-	first, err := source.Voice()
-	if err != nil || first == nil {
-		t.Fatalf("voice A on Aura: %v, %v", first, err)
-	}
-	if v, err := source.Live(); v != nil || err == nil {
-		t.Fatalf("with voice.engine tts the loop got a voice: %v, %v", v, err)
-	}
-	source.apply(t.Context(), &cfg)
-	if again, _ := source.Voice(); again != first {
-		t.Fatal("the same settings built a second voice")
-	}
-	cfg.TTS.Voice = "aura-2-other-en"
-	source.apply(t.Context(), &cfg)
-	if changed, _ := source.Voice(); changed == first || changed == nil {
-		t.Fatal("a new tts.voice kept the old voice")
-	}
-	cfg.Voice.Engine = config.VoiceEngineGPTLive
 	source.apply(t.Context(), &cfg)
 	if v, err := source.Live(); v != nil || err == nil || !strings.Contains(err.Error(), "identity_provider_id") {
 		t.Fatalf("voice B without its OpenAI ids: %v, %v", v, err)
@@ -164,9 +136,6 @@ func TestEachSettingBuildsItsVoice(t *testing.T) {
 	voiceB, err := source.Live()
 	if _, ok := voiceB.(*gptlive.Voice); !ok || err != nil {
 		t.Fatalf("voice B with its OpenAI ids: %v, %v", voiceB, err)
-	}
-	if v, err := source.Voice(); v != nil || err == nil {
-		t.Fatalf("with voice.engine gptlive the Supervisor got a voice: %v, %v", v, err)
 	}
 	source.apply(t.Context(), &cfg)
 	if again, _ := source.Live(); again != voiceB {
@@ -188,9 +157,6 @@ func TestEachSettingBuildsItsVoice(t *testing.T) {
 	if _, isC := voiceC.(*dgagent.Agent); err != nil || !isC {
 		t.Fatalf("voice C on dgagent: %T, %v", voiceC, err)
 	}
-	if v, err := source.Voice(); v != nil || err == nil {
-		t.Fatalf("with voice.engine dgagent the Supervisor got a voice: %v, %v", v, err)
-	}
 	cfg.Voice.DGAgent.ThinkModel = "open_ai/gpt-4o-mini"
 	source.apply(t.Context(), &cfg)
 	if changed, _ := source.Live(); changed == voiceC || changed == nil {
@@ -201,10 +167,10 @@ func TestEachSettingBuildsItsVoice(t *testing.T) {
 	if v, err := source.Live(); v != nil || err == nil {
 		t.Fatalf("voice C with no key: %v, %v", v, err)
 	}
-	cfg.Voice.Engine = config.VoiceEngineTTS
+	cfg.Voice.Engine = "tts"
 	source.apply(t.Context(), &cfg)
-	if v, err := source.Voice(); v != nil || err == nil {
-		t.Fatalf("voice A on Aura with no key: %v, %v", v, err)
+	if v, err := source.Live(); v != nil || err == nil || !strings.Contains(err.Error(), config.VoiceEngineGPTLive) {
+		t.Fatalf("an engine this build does not have: %v, %v; want no voice and an error naming the engines it has", v, err)
 	}
 }
 
@@ -220,7 +186,7 @@ func TestTheStartSoundPlaysAtTheFirstAudioRecorded(t *testing.T) {
 	heard := &soundsHeard{}
 	link.set(heard)
 	capture := newCaptureGate(nil, nil, nil)
-	wireVoiceToCapture(capture, &link, nil)
+	wireVoiceToCapture(capture, &link)
 	recording := capture.Writer(io.Discard)
 	started := func() int { n, _ := heard.counts(); return n }
 
@@ -262,7 +228,7 @@ func TestAFailedRedCheckPlaysTheErrorSound(t *testing.T) {
 		link.set(heard)
 		capture := newCaptureGate(nil, nil, nil)
 		capture.beforeGateOpen = func() error { return errors.New("the light reads off") }
-		wireVoiceToCapture(capture, &link, nil)
+		wireVoiceToCapture(capture, &link)
 		capture.Pause()
 		capture.Resume()
 		eventuallyTrue(t, "the error sound", func() bool { _, failed := heard.counts(); return failed == 1 })
@@ -272,7 +238,7 @@ func TestAFailedRedCheckPlaysTheErrorSound(t *testing.T) {
 		heard := &soundsHeard{}
 		link.set(heard)
 		capture := newCaptureGate(nil, nil, nil)
-		wireVoiceToCapture(capture, &link, nil)
+		wireVoiceToCapture(capture, &link)
 		guard := newLightGuard(capture, newWarningsRegistry(), time.Hour)
 		guard.apply(errors.New("the light reads blue"))
 		guard.apply(errors.New("the light reads blue"))
@@ -280,57 +246,6 @@ func TestAFailedRedCheckPlaysTheErrorSound(t *testing.T) {
 			t.Fatalf("the error sound was asked %d times for one fault, want once", failed)
 		}
 	})
-}
-
-// TestTheConciergeStartsOnFirstUse fails if a Concierge for a voice that is
-// off at start-up starts before a call needs it, starts twice, or does not
-// pass its answers on once started.
-func TestTheConciergeStartsOnFirstUse(t *testing.T) {
-	cfg := geminiKeyConfig("test")
-	store := conciergeStore(t)
-	starts := 0
-	var started *concierge.Concierge
-	lazy := newLazyConcierge(func() (*concierge.Concierge, func(context.Context), error) {
-		starts++
-		c, stop, err := startConcierge(t.Context(), &cfg, store, discardLogger, nil, nil)
-		started = c
-		return c, stop, err
-	}, nil, discardLogger)
-	t.Cleanup(func() { lazy.Stop(context.Background()) })
-	if err := lazy.Spoken(t.Context(), "t1"); err != nil {
-		t.Fatalf("Spoken before any call: %v", err)
-	}
-	if cancelled, err := lazy.NeverMind(t.Context(), "s1", lazy.QuestionsAsked()); err != nil || cancelled {
-		t.Fatalf("NeverMind before any call = %v, %v; want nothing cancelled", cancelled, err)
-	}
-	if starts != 0 {
-		t.Fatalf("started %d times before any call", starts)
-	}
-	lazy.Heard(t.Context(), &voice.Exchange{SessionID: "s1"}, "what is happening")
-	lazy.Tools(&voice.Exchange{SessionID: "s1"})
-	if starts != 1 || started == nil {
-		t.Fatalf("started %d times on first use, want once", starts)
-	}
-	if lazy.Answers() == nil {
-		t.Fatal("no answers channel")
-	}
-}
-
-// TestALazyConciergeThatCannotStartAnswersUnreachable fails if a Concierge
-// that cannot start leaves a call silent instead of failing it as
-// unreachable, so the voice says sorry and plays the error sound.
-func TestALazyConciergeThatCannotStartAnswersUnreachable(t *testing.T) {
-	lazy := newLazyConcierge(func() (*concierge.Concierge, func(context.Context), error) {
-		return nil, nil, errors.New("no model credentials")
-	}, nil, discardLogger)
-	t.Cleanup(func() { lazy.Stop(context.Background()) })
-	err := lazy.Answer(t.Context(), &voice.Exchange{}, "what is happening", func(context.Context, string, voice.SayMode) error { return nil })
-	if !errors.Is(err, voice.ErrUnreachable) {
-		t.Fatalf("Answer = %v, want an error that wraps voice.ErrUnreachable", err)
-	}
-	if _, err := lazy.Tools(&voice.Exchange{}).Run(t.Context(), voice.ToolCall{Name: "read_issue"}); err == nil {
-		t.Fatal("a tool ran on a Concierge that did not start")
-	}
 }
 
 // TestVoiceTimingIsLogged fails if a timing event does not reach the journal

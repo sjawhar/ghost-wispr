@@ -340,7 +340,7 @@ func (s *actReadbackSynth) Synthesize(_ context.Context, req tts.SpeechRequest) 
 func TestCancelAfterAudibleEndBeforeOutputEventCancelsAct(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	store := conciergeStore(t)
+	store := voiceStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +447,7 @@ func TestReadbackRefusesAnUnmeasurableAudibleEnd(t *testing.T) {
 func TestAnUnmeasurableRealReadbackDoesNotWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	store := conciergeStore(t)
+	store := voiceStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)
 	}

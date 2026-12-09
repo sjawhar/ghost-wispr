@@ -16,16 +16,16 @@ import (
 )
 
 // speechLoudness is the loudness of Wispr's speech, in LUFS: the median
-// BS.1770 short-term (3 s) loudness of voice A's speech, Gemini
-// gemini-3.8-flash-tts with the voice Kore, saying the ten sentences of
-// internal/voice/tts's live test end to end (36.8 s). ffmpeg 6.1.1's ebur128
+// BS.1770 short-term (3 s) loudness of the text-to-speech voice (voice A,
+// since removed), Gemini gemini-3.8-flash-tts with the voice Kore, saying the
+// ten sentences of its live test end to end (36.8 s). ffmpeg 6.1.1's ebur128
 // filter read -15.0 LUFS over the 339 windows wholly inside the speech, from
 // -17.0 to -12.6, and an integrated loudness of -14.3 LUFS.
 const speechLoudness = -15.0
 
 // playedSounds are the sounds as Wispr plays them.
 func playedSounds() map[string][]byte {
-	return map[string][]byte{"wake": WakeChime(), "answer": AnswerChime(), "hand": HandChime(), "start": StartChime(), "error": ErrorChime()}
+	return map[string][]byte{"wake": WakeChime(), "answer": AnswerChime(), "start": StartChime(), "error": ErrorChime()}
 }
 
 // TestChimesAreShortAndDistinct fails if the answer sound lasts less than
@@ -41,7 +41,6 @@ func TestChimesAreShortAndDistinct(t *testing.T) {
 	}{
 		"wake":   {2, 0, 400 * time.Millisecond},
 		"answer": {6, 600 * time.Millisecond, 800 * time.Millisecond},
-		"hand":   {2, 0, 400 * time.Millisecond},
 		"start":  {1, 0, 400 * time.Millisecond},
 		"error":  {2, 0, 400 * time.Millisecond},
 	}

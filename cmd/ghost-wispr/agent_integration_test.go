@@ -43,7 +43,7 @@ func TestAReplyBeforeItsMessageRowCommitsIsNakkedThenHeld(t *testing.T) {
 			name = "role"
 		}
 		t.Run(name, func(t *testing.T) {
-			db := conciergeStore(t)
+			db := voiceStore(t)
 			if err := db.CreateSession("meeting", time.Now()); err != nil {
 				t.Fatal(err)
 			}

@@ -29,10 +29,9 @@ const envoyRetryMax = time.Minute
 
 func nextEnvoyRetry(wait time.Duration) time.Duration { return min(2*wait, envoyRetryMax) }
 
-// startEnvoySession opens and retries the Pi's Envoy session independently of
-// the Concierge. The callbacks keep compatibility with the Concierge and the
-// joined roster until S6 removes them.
-func startEnvoySession(ctx context.Context, url string, state envoy.EnvoyState, logger *slog.Logger, deliver func(context.Context, *envoy.Message) error, opened func(envoySession), beforeClose func(context.Context)) (func(context.Context), error) {
+// startEnvoySession opens the Pi's Envoy session, retrying until it opens,
+// tells opened of it, and returns what closes it.
+func startEnvoySession(ctx context.Context, url string, state envoy.EnvoyState, logger *slog.Logger, deliver func(context.Context, *envoy.Message) error, opened func(envoySession)) (func(context.Context), error) {
 	if url == "" {
 		logger.Warn("envoy: no concierge.envoy_url; the voice cannot ask an issue's agent")
 		return func(context.Context) {}, nil
@@ -68,15 +67,6 @@ func startEnvoySession(ctx context.Context, url string, state envoy.EnvoyState, 
 		}
 	}()
 	closeSession := func(ctx context.Context, session envoySession) {
-		beforeClosed := make(chan struct{})
-		go func() {
-			defer close(beforeClosed)
-			beforeClose(ctx)
-		}()
-		select {
-		case <-beforeClosed:
-		case <-ctx.Done():
-		}
 		closeCtx, done := context.WithTimeout(ctx, 5*time.Second)
 		defer done()
 		if err := session.Close(closeCtx); err != nil {

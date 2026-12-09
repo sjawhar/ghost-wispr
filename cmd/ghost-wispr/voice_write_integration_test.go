@@ -29,7 +29,7 @@ func (s pastReadback) Say(_ context.Context, text string) (monoclock.Stamp, erro
 }
 
 func TestAMessageIsUndoneOnAUnitWithNoToken(t *testing.T) {
-	store := conciergeStore(t)
+	store := voiceStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestVoiceDispatchWritesFollowCurrentEnvoySession(t *testing.T) {
 		t.Fatal(err)
 	}
 	lifetime := &envoyLifetime{}
-	voiceFunctions(client, conciergeStore(t), nil, nil, &unitAgents{lifetime: lifetime}, nil)
+	voiceFunctions(client, voiceStore(t), nil, nil, &unitAgents{lifetime: lifetime}, nil)
 	if _, err := client.Comment(context.Background(), "ABC-1", "before session"); !errors.Is(err, dispatch.ErrNoActor) {
 		t.Fatalf("write without a session: %v", err)
 	}
