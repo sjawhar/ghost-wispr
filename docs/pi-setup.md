@@ -2350,18 +2350,23 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
       measurement prints `UNKNOWN` when that control counts none. The builder cannot hear words,
       so it cannot check this; choose the background for it. Nor can it hear where a sentence
       ends, and a call never goes inside one: each background `NAME.wav` needs
-      `NAME.sentences.json` beside it, a JSON array of the spans of its sentences in seconds from
-      its start, `[[from, to], ...]`, from a sentence's first word's start to its last word's end
-      (a refined transcript of the recording gives them), and `[]` for a file with none. `-clips`
-      is a directory of call clips, each WAV one staged call: the wake phrase, a spoken key and a
-      description. The builder inserts `-calls` (200) calls, each a clip of its own, each with 1 s
-      of silence before and after it: the k'th of N calls where the k'th of N+1 even shares of the
-      background ends, or, when a sentence holds that point, at that sentence's nearer end. A call
-      inside another speaker's sentence is no call a person makes, and Deepgram writes the two as
-      one result in which the name opens no sentence. It refuses a background WAV with no
-      sentences file, a sentence that ends before it starts or reaches past its file, two calls
-      whose points one sentence holds, fewer than 200 calls, the fewest the measurement reads,
-      and fewer clips than calls. The same inputs give the same corpus:
+      `NAME.sentences.json` beside it, a JSON array of the spans of its sentences, each two
+      numbers in seconds from that WAV's start, `[[from, to], ...]`, from a sentence's first
+      word's start to its last word's end (a refined transcript of the recording gives them), and
+      `[]` for a file with none. Each WAV must end between sentences: a sentence cannot cross from
+      one WAV into the next. Overlapping sentences count as one. `-clips` is a directory of call
+      clips, each WAV one staged call: the wake phrase, a spoken key and a description. The
+      builder inserts `-calls` (200) calls, each a clip of its own, each with 1 s of silence
+      before and after it: the k'th of N calls where the k'th of N+1 even shares of the
+      background ends, or, when a sentence holds that point, at that sentence's nearer end: its
+      start when both ends are as near, and when the sentence ends the background. A sentence's
+      ends are the samples at or outside its times. A call inside another speaker's sentence is
+      no call a person makes, and Deepgram writes the two as one result in which the name opens
+      no sentence. It refuses a background WAV with no sentences file, a file that is not such an
+      array, a sentence that ends before it starts, starts before its WAV or ends past it, two
+      calls that would go before one sample, or out of order, because one sentence holds both
+      their points, fewer than 200 calls, the fewest the measurement reads, and fewer clips than
+      calls. The same inputs give the same corpus:
 
       ```bash
       ./ghost-wispr measure corpus -mode transcript -background speech/background -clips speech/calls -out transcript-corpus

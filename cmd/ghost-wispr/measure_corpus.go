@@ -111,7 +111,7 @@ func corpusFlags(o *corpusOptions, stderr io.Writer) *flag.FlagSet {
 	flags.StringVar(&o.mode, "mode", "", "the corpus to build: listener or transcript")
 	flags.StringVar(&o.out, "out", "", "the directory to create for the corpus; it must not exist")
 	flags.Float64Var(&o.minHours, "min-hours", 10, "the least speech to build from: the SPEECH_DIRs' (listener) or -background's (transcript)")
-	flags.StringVar(&o.background, "background", "", `transcript: directory of background speech WAVs, one timeline in sorted path order, with sentences that start with "Whisper"; each NAME.wav with NAME.sentences.json, the spans [from, to] of its sentences in seconds`)
+	flags.StringVar(&o.background, "background", "", `transcript: directory of background speech WAVs, one timeline in sorted path order, with sentences that start with "Whisper"; each NAME.wav with NAME.sentences.json, a JSON array of its sentences' spans [from, to] in seconds from that WAV's start ([] for none); a call goes at its even point, or at the nearer end of the sentence holding it`)
 	flags.StringVar(&o.clips, "clips", "", "transcript: directory of call clips, each WAV one staged call: a wake phrase, a spoken key and a description")
 	flags.IntVar(&o.calls, "calls", transcriptMinimumCalls, fmt.Sprintf("transcript: the calls to insert, each a clip of -clips of its own; at least %d, the fewest measure wake -mode transcript reads", transcriptMinimumCalls))
 	return flags
@@ -415,7 +415,8 @@ func buildTranscriptCorpus(o *corpusOptions) (string, error) {
 
 // writeTranscriptTimeline writes the background to w with each call's clip, read again
 // (rereadCorpusSource), inserted before its background sample, between silences, and records the
-// background and the calls in manifest.
+// background and the calls in manifest. A background file starts in the timeline where its first
+// sample is, after any call that goes before it.
 func writeTranscriptTimeline(w *timelineWriter, background []corpusSource, calls []transcriptCall, manifest *transcriptManifest) error {
 	silence := make([]int16, corpusCallSilence)
 	k, start := 0, 0 // the next call to insert, and the background sample that starts the file
@@ -424,9 +425,8 @@ func writeTranscriptTimeline(w *timelineWriter, background []corpusSource, calls
 		if err != nil {
 			return err
 		}
-		manifest.Background = append(manifest.Background, transcriptManifestFile{
-			Source: source.path, From: corpusSeconds(w.written), Samples: source.samples,
-		})
+		entry := len(manifest.Background)
+		manifest.Background = append(manifest.Background, transcriptManifestFile{Source: source.path, Samples: source.samples})
 		done := 0
 		for ; k < len(calls) && calls[k].at < start+len(pcm); k++ {
 			call := &calls[k]
@@ -435,6 +435,9 @@ func writeTranscriptTimeline(w *timelineWriter, background []corpusSource, calls
 				return err
 			}
 			cut := call.at - start
+			if done == 0 && cut > 0 { // the file's first sample goes out now, before this call
+				manifest.Background[entry].From = corpusSeconds(w.written)
+			}
 			if err := w.write(pcm[done:cut], silence, clip, silence); err != nil {
 				return err
 			}
@@ -446,6 +449,9 @@ func writeTranscriptTimeline(w *timelineWriter, background []corpusSource, calls
 				InsertedIn: source.path,
 				InsertedAt: corpusSeconds(cut),
 			})
+		}
+		if done == 0 { // the file's first sample has not gone out: no call went after it
+			manifest.Background[entry].From = corpusSeconds(w.written)
 		}
 		if err := w.write(pcm[done:]); err != nil {
 			return err
@@ -466,10 +472,12 @@ func corpusSentencesPath(wav string) string {
 
 // readCorpusSentences reads the sentences file of each of files, the background WAVs as background
 // holds them (corpusSentencesPath): a JSON array of the spans [from, to] of the WAV's sentences,
-// in seconds from its start, from the first word's start to the last word's end, "[]" for a WAV
-// with none. It refuses a WAV without one, a file of anything else, and a sentence that ends before
-// it starts or lies outside its WAV. It returns the sentences in samples of the background as one
-// timeline, sorted, those that overlap joined into one.
+// each two numbers, in seconds from its start, from the first word's start to the last word's end,
+// "[]" for a WAV with none. It refuses a WAV without one, a file of anything else, and a sentence
+// that ends before it starts, starts before its WAV or ends past it, by its times as written. It
+// returns the sentences in samples of the background as one timeline, each from the sample at or
+// before its start to the one at or after its end (corpusSentenceSamples), sorted, those that
+// overlap joined into one.
 func readCorpusSentences(files []string, background []corpusSource) ([][2]int, error) {
 	var spans [][2]int
 	start := 0
@@ -482,22 +490,22 @@ func readCorpusSentences(files []string, background []corpusSource) ([][2]int, e
 		if err != nil {
 			return nil, fmt.Errorf("read sentences: %w", err)
 		}
-		var raw [][]float64
-		if err := json.Unmarshal(data, &raw); err != nil {
-			return nil, fmt.Errorf("read sentences %s: give a JSON array of spans [from, to] in seconds: %w", path, err)
+		raw, err := decodeCorpusSentences(data)
+		if err != nil {
+			return nil, fmt.Errorf("read sentences %s: give a JSON array of spans [from, to], two numbers each, in seconds: %w", path, err)
 		}
 		samples := background[i].samples
+		duration := corpusSeconds(samples)
 		for _, s := range raw {
-			if len(s) != 2 {
-				return nil, fmt.Errorf("read sentences %s: %v is no span [from, to] in seconds", path, s)
-			}
-			from, to := int(math.Round(s[0]*local.SampleRate)), int(math.Round(s[1]*local.SampleRate))
 			switch {
-			case to <= from:
+			case s[1] <= s[0]:
 				return nil, fmt.Errorf("sentences %s: the sentence from %g s to %g s ends before it starts", path, s[0], s[1])
-			case from < 0 || to > samples:
-				return nil, fmt.Errorf("sentences %s: the sentence from %g s to %g s reaches past its end at %g s, or before its start", path, s[0], s[1], corpusSeconds(samples))
+			case s[0] < 0:
+				return nil, fmt.Errorf("sentences %s: the sentence from %g s to %g s starts before its file", path, s[0], s[1])
+			case s[1] > duration:
+				return nil, fmt.Errorf("sentences %s: the sentence from %g s to %g s reaches past its end at %g s", path, s[0], s[1], duration)
 			}
+			from, to := corpusSentenceSamples(s[0], s[1], samples)
 			spans = append(spans, [2]int{start + from, start + to})
 		}
 		start += samples
@@ -512,6 +520,49 @@ func readCorpusSentences(files []string, background []corpusSource) ([][2]int, e
 		joined = append(joined, s)
 	}
 	return joined, nil
+}
+
+// decodeCorpusSentences decodes a sentences file: a JSON array of spans, each an array of two
+// numbers. It refuses anything else, null included, which Go would decode as no sentences or as 0.
+func decodeCorpusSentences(data []byte) ([][2]float64, error) {
+	var raw any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("%s is no array", strings.TrimSpace(string(data)))
+	}
+	spans := make([][2]float64, 0, len(list))
+	for _, item := range list {
+		span, ok := item.([]any)
+		if !ok || len(span) != 2 {
+			return nil, fmt.Errorf("%v is no span [from, to]", item)
+		}
+		from, okFrom := span[0].(float64)
+		to, okTo := span[1].(float64)
+		if !okFrom || !okTo {
+			return nil, fmt.Errorf("%v is no span [from, to] of two numbers", item)
+		}
+		spans = append(spans, [2]float64{from, to})
+	}
+	return spans, nil
+}
+
+// corpusSentenceSamples is the samples of a sentence from seconds from to seconds to of a WAV of
+// samples samples: from the last sample at or before from to the first at or after to, so that no
+// call point strictly inside the sentence's times lies outside them, inside the WAV. It starts at
+// the nearest sample and moves outward, so a time that is a sample's own, as seconds written from
+// samples are, keeps that sample.
+func corpusSentenceSamples(from, to float64, samples int) (int, int) {
+	first, last := int(math.Round(from*local.SampleRate)), int(math.Round(to*local.SampleRate))
+	for first > 0 && corpusSeconds(first) > from {
+		first--
+	}
+	for corpusSeconds(last) < to {
+		last++
+	}
+	return max(first, 0), min(last, samples)
 }
 
 // corpusCallPoint is the background sample before which a call whose even share of the
