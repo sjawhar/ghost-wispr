@@ -393,6 +393,52 @@ func TestCorpusRefusesAnInputChangedAfterItsCheck(t *testing.T) {
 	}
 }
 
+// TestCorpusTranscriptRefusesASentencesFileChangedAfterItsCheck fails if a build writes a
+// transcript corpus after a sentences file changed between the build's check and its write (Sol's
+// review of #257 at b9e27e8a): a file of no sentences becomes one whose sentence holds call 0's
+// point, which the build placed by the file it checked, so call 0 would go inside it.
+func TestCorpusTranscriptRefusesASentencesFileChangedAfterItsCheck(t *testing.T) {
+	d := newCorpusDirs(t)
+	bg, clips := writeTranscriptInputs(t, d.in, []int{20100}, callClipLengths(transcriptMinimumCalls, 300))
+	changed := filepath.Join(bg, "00.sentences.json")
+	ran := false
+	setCorpusChecked(t, func() {
+		if err := os.WriteFile(changed, []byte(`[[0.003125, 0.009375]]`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ran = true
+	})
+
+	code, _, stderr := runCorpus("-mode", "transcript", "-background", bg, "-clips", clips, "-min-hours", "0", "-out", d.out)
+
+	if !ran {
+		t.Fatal("the build never ran corpusChecked between its check and its write")
+	}
+	if want := changed + " changed while the corpus was built"; code != 1 || !strings.Contains(stderr, want) {
+		t.Fatalf("exit = %d, stderr = %q; want 1 and %q", code, stderr, want)
+	}
+	if entries, err := os.ReadDir(d.outDir); err != nil || len(entries) != 0 {
+		t.Fatalf("%s holds %d entries (%v) after the refusal; want none", d.outDir, len(entries), err)
+	}
+}
+
+// TestCorpusTranscriptKeepsCallsWhoseEvenPointsCoincide fails if a background with no sentences
+// that main's builder builds is refused (Sol's review of #257 at b9e27e8a): in a one-sample
+// background every call's even point is sample 0, and main puts them all there. Only calls that a
+// sentence brings to one sample are refused.
+func TestCorpusTranscriptKeepsCallsWhoseEvenPointsCoincide(t *testing.T) {
+	d := newCorpusDirs(t)
+	bg, clips := writeTranscriptInputs(t, d.in, []int{1}, callClipLengths(transcriptMinimumCalls, 300))
+
+	makeTranscriptCorpus(t, d.out, bg, clips, "-min-hours", "0")
+
+	for k, at := range callInsertionPoints(t, d.out) {
+		if at != 0 {
+			t.Fatalf("call %d went before background sample %d, want 0, with every other call", k, at)
+		}
+	}
+}
+
 // TestCorpusLeavesADirectoryThatAppearsAtOutAsItWas fails if a build puts its corpus in place of
 // an empty directory that appeared at -out after the build found -out absent, as rename(2) does,
 // or leaves its partial directory behind when it refuses.
@@ -760,6 +806,27 @@ func TestCorpusTranscriptRefusesWhatHidesTheSentences(t *testing.T) {
 			}
 			return []string{"-background", bg, "-clips", clips}, "past its end"
 		}},
+		{"a sentence that ends a million orders past its file", func(t *testing.T, in string) ([]string, string) {
+			bg, clips := writeTranscriptInputs(t, in, []int{20100}, callClipLengths(transcriptMinimumCalls, 300))
+			if err := os.WriteFile(filepath.Join(bg, "00.sentences.json"), []byte(`[[0.001, 1e1000001]]`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"-background", bg, "-clips", clips}, "past its end"
+		}},
+		{"a sentence that starts a million orders before its file", func(t *testing.T, in string) ([]string, string) {
+			bg, clips := writeTranscriptInputs(t, in, []int{20100}, callClipLengths(transcriptMinimumCalls, 300))
+			if err := os.WriteFile(filepath.Join(bg, "00.sentences.json"), []byte(`[[-1e1000001, 0.003]]`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"-background", bg, "-clips", clips}, "starts before its file"
+		}},
+		{"a sentence that ends before it starts, by a millionth exponent", func(t *testing.T, in string) ([]string, string) {
+			bg, clips := writeTranscriptInputs(t, in, []int{20100}, callClipLengths(transcriptMinimumCalls, 300))
+			if err := os.WriteFile(filepath.Join(bg, "00.sentences.json"), []byte(`[[2e-1000001, 1e-1000001]]`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"-background", bg, "-clips", clips}, "ends before it starts"
+		}},
 		{"a sentence that ends before it starts", func(t *testing.T, in string) ([]string, string) {
 			bg, clips := writeTranscriptInputs(t, in, []int{16000}, callClipLengths(transcriptMinimumCalls, 300))
 			writeSentences(t, filepath.Join(bg, "00.wav"), [][2]int{{8000, 4000}})
@@ -812,6 +879,10 @@ func TestCorpusTranscriptMovesACallOutOfASentenceThatEndsBetweenSamples(t *testi
 		{"an end between samples, in two overlapping sentences", `[[0.004, 0.006275], [0.003125, 0.005]]`, 101},
 		{"an end past a sample by less than a float64 holds", `[[0.003125, 0.0062500000000000001]]`, 101},
 		{"an end on the sample, the control", `[[0.003125, 0.00625]]`, 100},
+		// Sol's review of #257 at b9e27e8a: exponents no big.Rat takes are valid JSON numbers.
+		{"a start with an exponent past a million", `[[1e-1000001, 0.0062500000000000001]]`, 101},
+		{"a start with an exponent of a thousand, the control", `[[1e-1000, 0.0062500000000000001]]`, 101},
+		{"times in exponent form", `[[3.125E-3, 6.275e-3]]`, 101},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newCorpusDirs(t)

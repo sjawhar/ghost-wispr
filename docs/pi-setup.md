@@ -2362,11 +2362,13 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
       start when both ends are as near, and when the sentence ends the background. A sentence's
       ends are the samples at or outside its times. A call inside another speaker's sentence is
       no call a person makes, and Deepgram writes the two as one result in which the name opens
-      no sentence. It refuses a background WAV with no sentences file, a file that is not such an
-      array, a sentence that ends before it starts, starts before its WAV or ends past it, two
-      calls that would go before one sample, or out of order, because one sentence holds both
-      their points, fewer than 200 calls, the fewest the measurement reads, and fewer clips than
-      calls. The same inputs give the same corpus:
+      no sentence. Times are read exactly as written, whatever their digits or exponent. It
+      refuses a background WAV with no sentences file, a file that is not such an array, a
+      sentence that ends before it starts, starts before its WAV or ends past it, two calls that a
+      sentence would bring before one sample, or out of order (calls whose even points already
+      coincide, in a background shorter than the calls, go there together), a sentences file that
+      changes during the build, as a WAV that does, fewer than 200 calls, the fewest the
+      measurement reads, and fewer clips than calls. The same inputs give the same corpus:
 
       ```bash
       ./ghost-wispr measure corpus -mode transcript -background speech/background -clips speech/calls -out transcript-corpus

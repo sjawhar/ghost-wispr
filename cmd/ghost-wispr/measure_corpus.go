@@ -352,24 +352,28 @@ func buildTranscriptCorpus(o *corpusOptions) (string, error) {
 	case backgroundHours < o.minHours:
 		return "", fmt.Errorf("-background %s holds %.3f h of speech, fewer than -min-hours %g", o.background, backgroundHours, o.minHours)
 	}
-	sentences, err := readCorpusSentences(backgroundFiles, background)
+	sentences, sentenceFiles, err := readCorpusSentences(backgroundFiles, background)
 	if err != nil {
 		return "", err
 	}
 
 	// The k'th of N calls goes where the k'th of N+1 even shares of the background ends, B the
 	// background's samples, out of any sentence there (corpusCallPoint): each is before the end.
+	// Calls whose even points coincide, in a background shorter than the calls, go there together,
+	// as before sentences; a sentence that brings two calls together is refused.
 	expected := make([]expectedCall, len(calls))
-	inserted := 0
+	inserted, previous := 0, -1 // previous: the last call's even point
 	for k := range calls {
 		call := &calls[k]
-		call.at = corpusCallPoint(sentences, (k+1)*total/(len(calls)+1), total)
+		point := (k + 1) * total / (len(calls) + 1)
+		call.at = corpusCallPoint(sentences, point, total)
 		switch {
-		case k > 0 && call.at == calls[k-1].at:
+		case k > 0 && call.at == calls[k-1].at && point != previous:
 			return "", fmt.Errorf("calls %d and %d both go before background sample %d, the end of one sentence that holds both their points: give more background, or fewer calls", k-1, k, call.at)
 		case k > 0 && call.at < calls[k-1].at:
 			return "", fmt.Errorf("call %d goes before background sample %d, before call %d at %d: one sentence holds both their points; give more background, or fewer calls", k, call.at, k-1, calls[k-1].at)
 		}
+		previous = point
 		call.from = call.at + inserted + corpusCallSilence
 		inserted += 2*corpusCallSilence + call.clip.samples
 		expected[k] = expectedCall{From: corpusSeconds(call.from), To: corpusSeconds(call.from + call.clip.samples)}
@@ -401,6 +405,11 @@ func buildTranscriptCorpus(o *corpusOptions) (string, error) {
 		}
 		for _, clip := range unused {
 			if _, err := rereadCorpusSource(clip); err != nil {
+				return err
+			}
+		}
+		for _, file := range sentenceFiles {
+			if err := rereadCorpusBytes(file); err != nil {
 				return err
 			}
 		}
@@ -478,35 +487,42 @@ func corpusSentencesPath(wav string) string {
 // that ends before it starts, starts before its WAV or ends past it, by its times exactly as
 // written (decodeCorpusSentences). It returns the sentences in samples of the background as one
 // timeline, each from the last sample at or before its start to the first at or after its end
-// (corpusSentenceSamples), sorted, those that overlap joined into one.
-func readCorpusSentences(files []string, background []corpusSource) ([][2]int, error) {
+// (corpusDecimal.samples), sorted, those that overlap joined into one; and the files as it read
+// them, which the build reads again before it puts the corpus in place (rereadCorpusBytes).
+func readCorpusSentences(files []string, background []corpusSource) ([][2]int, []corpusSource, error) {
 	var spans [][2]int
+	var read []corpusSource
 	start := 0
 	for i, file := range files {
 		path := corpusSentencesPath(file)
 		data, err := os.ReadFile(path)
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("the background %s has no sentences file %s: calls go only between the background's sentences, and the builder cannot hear words; give the spans of the WAV's sentences there, as [[from, to], ...] in seconds", file, path)
+			return nil, nil, fmt.Errorf("the background %s has no sentences file %s: calls go only between the background's sentences, and the builder cannot hear words; give the spans of the WAV's sentences there, as [[from, to], ...] in seconds", file, path)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read sentences: %w", err)
+			return nil, nil, fmt.Errorf("read sentences: %w", err)
 		}
+		read = append(read, corpusSource{path: path, sum: sha256.Sum256(data)})
 		raw, err := decodeCorpusSentences(data)
 		if err != nil {
-			return nil, fmt.Errorf("read sentences %s: give a JSON array of spans [from, to], two numbers each, in seconds: %w", path, err)
+			return nil, nil, fmt.Errorf("read sentences %s: give a JSON array of spans [from, to], two numbers each, in seconds: %w", path, err)
 		}
 		samples := background[i].samples
-		duration := big.NewRat(int64(samples), local.SampleRate)
+		duration := corpusDecimal{coef: big.NewInt(int64(samples) * 625), exp: big.NewInt(-7)} // samples/16000 s
 		for _, s := range raw {
 			switch {
-			case s.to.Cmp(s.from) <= 0:
-				return nil, fmt.Errorf("sentences %s: the sentence from %s s to %s s ends before it starts", path, s.fromText, s.toText)
-			case s.from.Sign() < 0:
-				return nil, fmt.Errorf("sentences %s: the sentence from %s s to %s s starts before its file", path, s.fromText, s.toText)
-			case s.to.Cmp(duration) > 0:
-				return nil, fmt.Errorf("sentences %s: the sentence from %s s to %s s reaches past its end at %g s", path, s.fromText, s.toText, corpusSeconds(samples))
+			case s.to.cmp(s.from) <= 0:
+				return nil, nil, fmt.Errorf("sentences %s: the sentence from %s s to %s s ends before it starts", path, s.fromText, s.toText)
+			case s.from.sign() < 0:
+				return nil, nil, fmt.Errorf("sentences %s: the sentence from %s s to %s s starts before its file", path, s.fromText, s.toText)
+			case s.to.cmp(duration) > 0:
+				return nil, nil, fmt.Errorf("sentences %s: the sentence from %s s to %s s reaches past its end at %g s", path, s.fromText, s.toText, corpusSeconds(samples))
 			}
-			from, to := corpusSentenceSamples(s.from, s.to)
+			from, _ := s.from.samples()
+			to, rest := s.to.samples()
+			if rest {
+				to++
+			}
 			spans = append(spans, [2]int{start + from, start + to})
 		}
 		start += samples
@@ -520,19 +536,19 @@ func readCorpusSentences(files []string, background []corpusSource) ([][2]int, e
 		}
 		joined = append(joined, s)
 	}
-	return joined, nil
+	return joined, read, nil
 }
 
 // corpusSentence is one span of a sentences file: its times exactly as written, and as text.
 type corpusSentence struct {
-	from, to         *big.Rat
+	from, to         corpusDecimal
 	fromText, toText string
 }
 
 // decodeCorpusSentences decodes a sentences file: a JSON array of spans, each an array of two
-// numbers, kept exactly as written: a float64 would round 0.0062500000000000001 s to 0.00625 s, a
-// sample's own time, and the sentence would no longer hold that sample. It refuses anything else,
-// null included, which Go would decode as no sentences or as 0.
+// numbers, kept exactly as written (corpusDecimal): a float64 would round 0.0062500000000000001 s
+// to 0.00625 s, a sample's own time, and the sentence would no longer hold that sample. It refuses
+// anything else, null included, which Go would decode as no sentences or as 0.
 func decodeCorpusSentences(data []byte) ([]corpusSentence, error) {
 	decoder := json.NewDecoder(strings.NewReader(string(data)))
 	decoder.UseNumber()
@@ -558,29 +574,110 @@ func decodeCorpusSentences(data []byte) ([]corpusSentence, error) {
 		if !okFrom || !okTo {
 			return nil, fmt.Errorf("%v is no span [from, to] of two numbers", item)
 		}
-		from, okFrom := new(big.Rat).SetString(fromText.String())
-		to, okTo := new(big.Rat).SetString(toText.String())
-		if !okFrom || !okTo {
-			return nil, fmt.Errorf("%v is no span [from, to] of two numbers", item)
+		from, errFrom := parseCorpusDecimal(fromText.String())
+		to, errTo := parseCorpusDecimal(toText.String())
+		if err := errors.Join(errFrom, errTo); err != nil {
+			return nil, fmt.Errorf("%v is no span [from, to] of two numbers: %w", item, err)
 		}
 		spans = append(spans, corpusSentence{from: from, to: to, fromText: fromText.String(), toText: toText.String()})
 	}
 	return spans, nil
 }
 
-// corpusSentenceSamples is the samples of a sentence from seconds from to seconds to, both at or
-// after 0: from the last sample at or before from to the first at or after to, exactly, so that no
-// call point strictly inside the sentence's times lies outside them, and a time that is a sample's
-// own keeps that sample.
-func corpusSentenceSamples(from, to *big.Rat) (int, int) {
-	rate := big.NewRat(local.SampleRate, 1)
-	start, end := new(big.Rat).Mul(from, rate), new(big.Rat).Mul(to, rate)
-	first := new(big.Int).Div(start.Num(), start.Denom()) // floor, the denominator being positive
-	last, rest := new(big.Int).DivMod(end.Num(), end.Denom(), new(big.Int))
-	if rest.Sign() != 0 {
-		last.Add(last, big.NewInt(1))
+// corpusDecimal is a JSON number exactly: (-1 if neg) × coef × 10^exp, coef at or above 0. Its
+// exponent can be any integer, as JSON allows, where big.Rat refuses one past about a million.
+type corpusDecimal struct {
+	neg       bool
+	coef, exp *big.Int
+}
+
+// parseCorpusDecimal parses a number as JSON writes it: an optional minus, digits with an optional
+// fraction, and an optional exponent.
+func parseCorpusDecimal(text string) (corpusDecimal, error) {
+	d := corpusDecimal{coef: new(big.Int), exp: new(big.Int)}
+	s := text
+	if strings.HasPrefix(s, "-") {
+		d.neg, s = true, s[1:]
 	}
-	return int(first.Int64()), int(last.Int64())
+	mantissa, exponent, hasExponent := strings.Cut(strings.ToLower(s), "e")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	if _, ok := d.coef.SetString(whole+fraction, 10); !ok || whole == "" || strings.ContainsAny(whole+fraction, "+-") {
+		return corpusDecimal{}, fmt.Errorf("%s is no number", text)
+	}
+	if hasExponent {
+		if _, ok := d.exp.SetString(exponent, 10); !ok {
+			return corpusDecimal{}, fmt.Errorf("%s is no number", text)
+		}
+	}
+	d.exp.Sub(d.exp, big.NewInt(int64(len(fraction))))
+	return d, nil
+}
+
+// sign is -1, 0 or 1 as d is below, at or above 0.
+func (d corpusDecimal) sign() int {
+	switch {
+	case d.coef.Sign() == 0:
+		return 0
+	case d.neg:
+		return -1
+	}
+	return 1
+}
+
+// magnitude is the number of digits of coef plus exp: a nonzero d's size lies at or above
+// 10^(magnitude-1) and below 10^magnitude.
+func (d corpusDecimal) magnitude() *big.Int {
+	return new(big.Int).Add(d.exp, big.NewInt(int64(len(d.coef.String()))))
+}
+
+// cmp is -1, 0 or 1 as d is below, at or above e, exactly.
+func (d corpusDecimal) cmp(e corpusDecimal) int {
+	if sd, se := d.sign(), e.sign(); sd != se || sd == 0 {
+		return cmpInts(sd, se)
+	}
+	sign := d.sign()
+	if c := d.magnitude().Cmp(e.magnitude()); c != 0 {
+		return c * sign
+	}
+	// The same magnitude: the exponents differ by no more than the digits do, a few at most.
+	a, b := new(big.Int).Set(d.coef), new(big.Int).Set(e.coef)
+	shift := new(big.Int).Sub(d.exp, e.exp)
+	ten := big.NewInt(10)
+	if shift.Sign() >= 0 {
+		a.Mul(a, new(big.Int).Exp(ten, shift, nil))
+	} else {
+		b.Mul(b, new(big.Int).Exp(ten, new(big.Int).Neg(shift), nil))
+	}
+	return a.Cmp(b) * sign
+}
+
+// samples is the last sample at or before d seconds, d at or above 0 and no later than a WAV's
+// end, and whether d lies past it, so that the first sample at or after d is one more.
+func (d corpusDecimal) samples() (int, bool) {
+	y := new(big.Int).Mul(d.coef, big.NewInt(local.SampleRate)) // d × 16000 is y × 10^exp
+	if y.Sign() == 0 {
+		return 0, false
+	}
+	if d.exp.Sign() >= 0 { // d is within a WAV's length, so exp is small
+		return int(new(big.Int).Mul(y, new(big.Int).Exp(big.NewInt(10), d.exp, nil)).Int64()), false
+	}
+	shift := new(big.Int).Neg(d.exp)
+	if shift.Cmp(big.NewInt(int64(len(y.String())))) > 0 { // y × 10^exp is below 1
+		return 0, true
+	}
+	q, r := new(big.Int).DivMod(y, new(big.Int).Exp(big.NewInt(10), shift, nil), new(big.Int))
+	return int(q.Int64()), r.Sign() != 0
+}
+
+// cmpInts is -1, 0 or 1 as a is below, at or above b.
+func cmpInts(a, b int) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
 }
 
 // corpusCallPoint is the background sample before which a call whose even share of the
@@ -746,6 +843,19 @@ func rereadCorpusSource(source corpusSource) ([]int16, error) {
 		err = fmt.Errorf("%s changed while the corpus was built, after its check: build the corpus again", source.path)
 	}
 	return pcm, err
+}
+
+// rereadCorpusBytes reads a file the build checked, such as a sentences file, again, and refuses
+// it unless its bytes are still the ones the build checked, by their SHA-256.
+func rereadCorpusBytes(source corpusSource) error {
+	data, err := os.ReadFile(source.path)
+	if err != nil {
+		return fmt.Errorf("read %s again: %w", source.path, err)
+	}
+	if sha256.Sum256(data) != source.sum {
+		return fmt.Errorf("%s changed while the corpus was built, after its check: build the corpus again", source.path)
+	}
+	return nil
 }
 
 // shellUnsafe matches a character that a POSIX shell reads as more than itself.
