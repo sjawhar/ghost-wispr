@@ -11,10 +11,11 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/loudness"
 )
 
-// testdata/speech.pcm is Wispr's speech: voice A as the office Pi runs it
-// (Gemini gemini-3.8-flash-tts, the voice Kore, Vertex AI location us) saying
-// the ten sentences of internal/voice/tts's live test end to end, 36.8 s of
-// PCM16 LE mono at 24 kHz. speechSentences is how long each sentence lasts.
+// testdata/speech.pcm is Wispr's speech: the text-to-speech engine as the
+// office Pi ran it (Gemini gemini-3.8-flash-tts, the voice Kore, Vertex AI
+// location us) saying the ten sentences of internal/tts's live test end to
+// end, 36.8 s of PCM16 LE mono at 24 kHz. speechSentences is how long each
+// sentence lasts.
 var speechSentences = []time.Duration{3800, 2920, 4080, 4200, 2800, 4240, 3600, 4400, 3200, 3600}
 
 // testdata/sounds holds the sounds Wispr plays, PCM16 LE mono at 24 kHz;

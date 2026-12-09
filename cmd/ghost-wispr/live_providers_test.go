@@ -20,7 +20,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/tts"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
-	voicetts "github.com/sjawhar/ghost-wispr/internal/voice/tts"
 )
 
 // liveSentence is what each text-to-speech model speaks, and what batch and
@@ -306,7 +305,7 @@ func engineFirstAudio(ctx context.Context, cfg *config.Config, text string) (tim
 	if err != nil {
 		return 0, err
 	}
-	engine, err := voicetts.NewEngine(p, model, cfg.TTS.Voice)
+	engine, err := tts.NewEngine(p, model, cfg.TTS.Voice)
 	if err != nil {
 		return 0, err
 	}
