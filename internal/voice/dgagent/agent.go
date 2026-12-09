@@ -190,7 +190,7 @@ func (a *Agent) Open(ctx context.Context, s *voice.Start) (voice.Conversation, e
 	}
 	// A read blocked on the handshake returns when opening ends.
 	stop := context.AfterFunc(opening, func() { _ = conn.Close() })
-	err = a.handshake(conn, s)
+	used, err := a.handshake(conn, s)
 	if fired := !stop(); fired || err != nil {
 		_ = conn.Close()
 		if fired {
@@ -199,25 +199,27 @@ func (a *Agent) Open(ctx context.Context, s *voice.Start) (voice.Conversation, e
 		}
 		return nil, fmt.Errorf("dgagent: open: %w", err)
 	}
-	return start(ctx, &a.cfg, conn, s), nil
+	return start(ctx, &a.cfg, conn, s, used), nil
 }
 
 // handshake waits for Welcome, sends Settings and waits for SettingsApplied,
-// the order the docs require (/docs/voice-agent-message-flow). The Settings
-// hold the room's words and are never logged.
-func (a *Agent) handshake(conn *websocket.Conn, s *voice.Start) error {
+// the order the docs require (/docs/voice-agent-message-flow), and returns
+// how many characters of prompt and History the Settings gave Deepgram. The
+// Settings hold the room's words and are never logged.
+func (a *Agent) handshake(conn *websocket.Conn, s *voice.Start) (int, error) {
 	if err := await(conn, "Welcome"); err != nil {
-		return err
+		return 0, err
 	}
-	data, err := json.Marshal(a.settings(s))
+	st := a.settings(s)
+	data, err := json.Marshal(&st)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
-		return fmt.Errorf("send Settings: %w", err)
+		return 0, fmt.Errorf("send Settings: %w", err)
 	}
-	return await(conn, "SettingsApplied")
+	return st.context(), await(conn, "SettingsApplied")
 }
 
 // await reads until a message of type want, failing on Deepgram's Error.

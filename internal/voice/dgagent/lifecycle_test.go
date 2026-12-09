@@ -608,7 +608,7 @@ func TestCloseIsQuickOnAStalledTLSConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess := start(context.Background(), &agent.cfg, conn, &voice.Start{SessionID: "sess-1", Out: newSpeaker(t).out, Audio: make(chan audio.Frame)})
+	sess := start(context.Background(), &agent.cfg, conn, &voice.Start{SessionID: "sess-1", Out: newSpeaker(t).out, Audio: make(chan audio.Frame)}, 0)
 	t.Cleanup(func() { _ = sess.Close() })
 	raw.stall()
 	began := time.Now()

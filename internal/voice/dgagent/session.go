@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dvonthenen/websocket"
 
@@ -71,6 +72,9 @@ type session struct {
 	saved      []voice.SeedTurn
 	seedTurns  int // how many of saved are the seed's
 	warnedRate bool
+	// context is how many characters of prompt and History Deepgram holds:
+	// the Settings', and every update's since (Context).
+	context int
 
 	eventMu      sync.Mutex
 	eventQueue   []voice.TalkEvent
@@ -98,7 +102,7 @@ func (c *call) pending(now time.Time) bool {
 
 var _ voice.Conversation = (*session)(nil)
 
-func start(parent context.Context, cfg *Config, conn *websocket.Conn, st *voice.Start) *session {
+func start(parent context.Context, cfg *Config, conn *websocket.Conn, st *voice.Start, used int) *session {
 	ctx, cancel := context.WithCancel(context.Background())
 	functions := make(map[string]bool, len(st.Functions))
 	for i := range st.Functions {
@@ -119,6 +123,7 @@ func start(parent context.Context, cfg *Config, conn *websocket.Conn, st *voice.
 		calls:      make(map[string]*call),
 		saved:      append([]voice.SeedTurn(nil), st.Seed.Turns...),
 		seedTurns:  len(st.Seed.Turns),
+		context:    used,
 		eventWake:  make(chan struct{}, 1),
 		events:     make(chan voice.TalkEvent, 64),
 	}
@@ -148,7 +153,15 @@ func (s *session) Mute(muted bool) error {
 }
 
 // Context adds text to the session's prompt with UpdatePrompt, which speaks
-// nothing.
+// nothing. Deepgram adds each update to the prompt and keeps it for the
+// session's life, and the prompt and History may hold maxContext characters
+// in all, so an update that would take them past it is not sent; nor is one
+// longer than shortUpdate, a held reply, that would take the last
+// instructionRoom, which is kept for the loop's instructions and the act
+// runner's sentences. An update not sent is logged without its words, and
+// is no error: a held reply stays held in the meeting's record, and the next
+// session's seed carries it (voice.Seed.Held), whereas an error would only
+// have Envoy deliver it again to this session, which has no more room.
 func (s *session) Context(ctx context.Context, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return nil
@@ -156,7 +169,26 @@ func (s *session) Context(ctx context.Context, text string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.writeJSON(updatePrompt{Type: "UpdatePrompt", Prompt: "\n\n" + text})
+	prompt := "\n\n" + text
+	size := utf8.RuneCountInString(prompt)
+	limit := maxContext
+	if size > shortUpdate {
+		limit -= instructionRoom
+	}
+	s.mu.Lock()
+	fits := s.context+size <= limit
+	if fits {
+		// Counted before it is sent, so updates sent at once cannot pass
+		// the bound together. A failed write ends the session.
+		s.context += size
+	}
+	used := s.context
+	s.mu.Unlock()
+	if !fits {
+		s.log.Warn("an update does not fit the context Deepgram holds; it is not sent", "characters", size, "context", used, "limit", limit)
+		return nil
+	}
+	return s.writeJSON(updatePrompt{Type: "UpdatePrompt", Prompt: prompt})
 }
 
 // Answer sends call callID's result in one FunctionCallResponse, with the

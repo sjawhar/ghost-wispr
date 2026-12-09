@@ -3,12 +3,14 @@ package dgagent_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
@@ -127,9 +129,15 @@ func (*integrationTools) Cancel(string)              {}
 type integrationVoice struct {
 	*dgagent.Agent
 	opened chan *integrationConversation
+	// start, when set, changes a session's start before it opens: a
+	// check's control.
+	start func(*voice.Start)
 }
 
 func (v *integrationVoice) Open(ctx context.Context, start *voice.Start) (voice.Conversation, error) {
+	if v.start != nil {
+		v.start(start)
+	}
 	c, err := v.Agent.Open(ctx, start)
 	if err != nil {
 		return nil, err
@@ -205,6 +213,29 @@ func (c *integrationConn) has(kind, text string) bool {
 		}
 	}
 	return false
+}
+
+// contextHeld is the characters of the context the session's frames so far
+// gave Deepgram: the Settings' prompt and History, and every UpdatePrompt's
+// prompt.
+func (c *integrationConn) contextHeld(t *testing.T) int {
+	t.Helper()
+	n := utf8.RuneCountInString(c.settings.Agent.Think[0].Prompt)
+	for _, m := range c.settings.Agent.Context.Messages {
+		n += utf8.RuneCountInString(m.Content)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, f := range c.frames {
+		if f.Type == dgagenttest.UpdatePrompt {
+			var m struct{ Prompt string }
+			if err := json.Unmarshal(f.Raw, &m); err != nil {
+				t.Fatalf("UpdatePrompt %s: %v", f.Raw, err)
+			}
+			n += utf8.RuneCountInString(m.Prompt)
+		}
+	}
+	return n
 }
 func (c *integrationConn) call(id string) {
 	c.FunctionCallRequest(dgagenttest.Call{ID: id, Name: "dispatch_read", Arguments: `{}`, ClientSide: true})
@@ -353,6 +384,71 @@ func TestAReplyGoesInWithUpdatePrompt(t *testing.T) {
 	integrationEventually(t, "reply in UpdatePrompt", func() bool { return c.has(dgagenttest.UpdatePrompt, m.Text) })
 	if !r.held(m.Text) {
 		t.Fatal("reply was not held in the voice record")
+	}
+}
+
+// contextLimit is R16's bound on the context Deepgram holds: the prompt and
+// the History messages, 25,000 characters in all.
+const contextLimit = 25000
+
+// TestAHeldReplyThatDoesNotFitReachesTheNextSession fails if an agent's
+// reply that comes while the session's context is full takes the context
+// Deepgram holds past 25,000 characters, is refused (Envoy would deliver it
+// again and again), is not held in the voice record, or does not reach the
+// next session whole, in its seed's held results, and play on "go ahead".
+// Its control strips the next session's held results: the check must then
+// find the reply missing.
+func TestAHeldReplyThatDoesNotFitReachesTheNextSession(t *testing.T) {
+	for _, control := range []bool{false, true} {
+		name := "the reply reaches the next session"
+		if control {
+			name = "control: a next session without the held results"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newIntegrationRig(t, nil)
+			for i := range 30 { // the last two minutes fill the seed's share
+				r.hear(fmt.Sprintf("ROOM-%02d %s", i, strings.Repeat("talk ", 200)))
+			}
+			c := r.wake("check the bridge")
+			reply := "HELD-REPLY-START " + strings.Repeat("The bridge is ready. ", 200) + "HELD-REPLY-END"
+			if err := r.loop.Deliver(context.Background(), &envoy.Message{EventID: "reply-1", SourceSession: "agent-1", Text: reply}); err != nil {
+				t.Fatalf("Deliver = %v, want the reply taken: an error has Envoy deliver it again", err)
+			}
+			if !r.held("HELD-REPLY-END") {
+				t.Fatal("the reply was not held in the voice record")
+			}
+			// A call answered after the reply: the frames before its
+			// response have all come.
+			c.call("barrier")
+			r.call()
+			r.tools.result("barrier") <- tools.Result{Output: `{}`, Status: tools.StatusOK}
+			integrationEventually(t, "the barrier's response", func() bool { return c.has(dgagenttest.FunctionCallResponse, "barrier") })
+			c.answer(t, "Checked.")
+			if c.has(dgagenttest.UpdatePrompt, "HELD-REPLY") {
+				t.Fatal("the reply that did not fit went in with UpdatePrompt")
+			}
+			if n := c.contextHeld(t); n > contextLimit {
+				t.Fatalf("the session's context holds %d characters, want at most %d", n, contextLimit)
+			}
+			r.clock.advance(11 * time.Second) // the exchange ends
+			if control {
+				r.voice.start = func(s *voice.Start) { s.Seed.Held = nil }
+			}
+			before := r.startsCount()
+			next := r.wake("go ahead")
+			whole := slices.ContainsFunc(next.settings.Agent.Context.Messages, func(m dgagenttest.History) bool { return m.Content == reply })
+			if control {
+				if whole || strings.Contains(string(next.settings.Raw), "HELD-REPLY") {
+					t.Fatal("control: the reply reached a session seeded without the held results, so the check cannot tell how it came")
+				}
+				return
+			}
+			if !whole {
+				t.Fatal("the next session's History lacks the whole held reply")
+			}
+			next.answer(t, "The bridge is ready.")
+			integrationEventually(t, "the answer after go ahead", func() bool { return r.startsCount() > before })
+		})
 	}
 }
 
