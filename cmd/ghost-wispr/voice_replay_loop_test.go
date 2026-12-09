@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -876,6 +877,60 @@ func TestActsGoInTheReportNotOut(t *testing.T) {
 			t.Errorf("the log kept notices %+v, want the one to agent-7 in reply to event-1", notices)
 		}
 	})
+}
+
+// TestAReplayWithNoSpeechModelMakesNoWrite fails if a replay whose unit
+// names no text-to-speech model makes a write the voice asks for. The
+// write's read-back sentence cannot be said, so, as on the unit, the write
+// is never made: no dry write reaches the report, nothing reaches
+// Dispatch, and the voice is told the write failed. It fails too if the
+// replay does not say, on its output, that no read-back speech plays.
+func TestAReplayWithNoSpeechModelMakesNoWrite(t *testing.T) {
+	_, recognizerURL := startFakeRecognizer(t)
+	dispatchWrites, dispatchURL := writesCounted(t, startReplayDispatch(t))
+	configPath, _, _, _ := loopUnit(t, recognizerURL, dispatchURL, "")
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	speech := []byte("tts:\n  model: vertex-us/gemini-3.8-flash-tts\n  voice: Kore\n")
+	if !bytes.Contains(raw, speech) {
+		t.Fatalf("fixture: the unit's config names no speech model to take out:\n%s", raw)
+	}
+	if err := os.WriteFile(configPath, bytes.Replace(raw, speech, nil, 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v := &replayTestVoice{script: func(c *replayTestConversation) {
+		c.call("file", "file_issue", `{"project":"ABC","title":"Check the tap","body":"The room asked for the tap to be checked."}`)
+	}}
+	// No speaker of the test's: the rig's own read-back speaker, over the
+	// config's speech, plays each write's sentence.
+	deps := &replayDeps{tail: loopTestTail, loopback: newFakeLoopback(), voice: v.of}
+	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpus(t))
+	if report.Unknown != "" {
+		t.Fatalf("exit %d, unknown %q; stderr %q", run.code, report.Unknown, run.stderr)
+	}
+	if n := dispatchWrites.Load(); n != 0 {
+		t.Errorf("the replay made %d requests to Dispatch that are not reads", n)
+	}
+	for _, a := range report.Acts {
+		if a.Kind == "write" {
+			t.Errorf("the report holds a dry write, %+v, though no read-back sentence could play\nstderr %s", a, run.stderr)
+		}
+	}
+	if !strings.Contains(run.stderr, "no read-back speech") {
+		t.Errorf("the replay's output does not say no read-back speech plays: %s", run.stderr)
+	}
+	conversations := v.conversations()
+	if len(conversations) != 1 {
+		t.Fatalf("the voice opened %d conversations, want 1\nstderr %s", len(conversations), run.stderr)
+	}
+	if r, ok := conversations[0].answer("file"); !ok || r.Status != tools.StatusHeld {
+		t.Errorf("the voice's file_issue was answered %+v (%v); want it held for its read-back", r, ok)
+	}
+	if contexts := strings.Join(conversations[0].contextsSoFar(), "\n"); !strings.Contains(contexts, "Could not write: readback_failed") {
+		t.Errorf("the voice was told %q; want that the write failed for its read-back", contexts)
+	}
 }
 
 // TestRepliesArriveAtTheirTimes (S5-1) fails if a recorded reply of
