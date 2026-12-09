@@ -526,7 +526,7 @@ func (p *Provider) callModels(ctx context.Context, client *http.Client, credenti
 // an embedding model, modelCall's. A speech model has no cheap call there.
 func (p *Provider) generateCall(use config.ModelUse) (checkRead, bool) {
 	switch use.Role.Key {
-	case config.RoleSummarization.Key, config.RoleConcierge.Key:
+	case config.RoleSummarization.Key:
 		path := "/v1beta/models/" + url.PathEscape(strings.TrimPrefix(use.Model, "models/")) + ":generateContent"
 		return checkRead{method: http.MethodPost, url: p.BaseURL() + path, body: generateCallBody, keep: true}, true
 	case config.RoleEmbedding.Key:
@@ -555,7 +555,7 @@ func (p *Provider) modelCall(use config.ModelUse) (checkRead, bool) {
 		return checkRead{method: http.MethodPost, url: base + path, body: string(data), keep: true}, true
 	}
 	user := []map[string]string{{"role": "user", "content": "hi"}}
-	chat := use.Role.Key == config.RoleSummarization.Key || use.Role.Key == config.RoleConcierge.Key
+	chat := use.Role.Key == config.RoleSummarization.Key
 	embedding := use.Role.Key == config.RoleEmbedding.Key
 	switch p.API {
 	case config.APIOpenAI:

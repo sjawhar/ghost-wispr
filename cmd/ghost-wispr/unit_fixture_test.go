@@ -50,9 +50,8 @@ func firstAudioUnitAt(t *testing.T, urls fakeURLs, extra string) string {
 }
 
 // unitEnv sets the environment a test unit's .env would: a Deepgram key,
-// Vertex AI credentials that need no network, and a Gemini API key for the
-// Concierge's model client; and clears the Dispatch token and the
-// Concierge's URLs.
+// Vertex AI credentials that need no network, and a Gemini API key; and
+// clears the Dispatch token and the voice's Dispatch and Envoy URLs.
 func unitEnv(t *testing.T) {
 	t.Helper()
 	unitEnvWith(t, t.Setenv)
@@ -69,10 +68,9 @@ func unitEnvWith(t *testing.T, setenv func(key, value string)) {
 	setenv("GHOST_WISPR_GOOGLE_CREDENTIALS_FILE", credentials)
 	setenv("GHOST_WISPR_DEEPGRAM_API_KEY", strings.Repeat("k", 8))
 	setenv(exampleGeminiKeyEnv, strings.Repeat("g", 8))
-	setenv("GHOST_WISPR_CONCIERGE_MODEL", "gemini/gemini-test")
 	setenv("GHOST_WISPR_DISPATCH_TOKEN", "")
-	setenv("GHOST_WISPR_CONCIERGE_DISPATCH_URL", "")
-	setenv("GHOST_WISPR_CONCIERGE_ENVOY_URL", "")
+	setenv("GHOST_WISPR_VOICE_DISPATCH_URL", "")
+	setenv("GHOST_WISPR_VOICE_ENVOY_URL", "")
 }
 
 // sharedEnv returns a setenv for t, a serial top-level test, that sets a

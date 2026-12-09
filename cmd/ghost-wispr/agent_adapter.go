@@ -20,14 +20,14 @@ type unitAgents struct {
 }
 
 func newUnitAgents(cfg *config.Config, lifetime *envoyLifetime, logger *slog.Logger) *unitAgents {
-	if cfg.Concierge.EnvoyURL == "" {
+	if cfg.Voice.EnvoyURL == "" {
 		return nil
 	}
 	var hub *brokertoken.Source
 	if lifetime != nil {
 		hub = lifetime.opener.hub
 	}
-	listener, err := envoy.NewListener(cfg.Concierge.EnvoyURL, newEnvoyHTTP(logger, hub))
+	listener, err := envoy.NewListener(cfg.Voice.EnvoyURL, newEnvoyHTTP(logger, hub))
 	if err != nil {
 		logger.Warn("envoy: cannot configure agent functions", "error", err)
 	}

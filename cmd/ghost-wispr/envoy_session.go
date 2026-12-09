@@ -66,7 +66,7 @@ func nextEnvoyRetry(wait time.Duration) time.Duration { return min(2*wait, envoy
 // it opens, tells opened of it, and returns what closes it.
 func startEnvoySession(ctx context.Context, url string, state envoy.EnvoyState, logger *slog.Logger, opener envoyOpener, deliver func(context.Context, *envoy.Message) error, opened func(envoySession)) (func(context.Context), error) {
 	if url == "" {
-		logger.Warn("envoy: no concierge.envoy_url; the voice cannot ask an issue's agent")
+		logger.Warn("envoy: no voice.envoy_url; the voice cannot ask an agent")
 		return func(context.Context) {}, nil
 	}
 	listener, err := envoy.NewListener(url, newEnvoyHTTP(logger, opener.hub))

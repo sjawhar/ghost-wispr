@@ -65,7 +65,7 @@ func (f *modelAPIFake) sent() ([]string, []map[string]any, []http.Header) {
 }
 
 // gatewayChecked checks a gateway at srv, signed in by ID token, whose
-// embedding role calls gemini-embedding-example and whose Concierge calls
+// embedding role calls gemini-embedding-example and whose summaries call
 // claude-example on it.
 func gatewayChecked(srv *httptest.Server) Status {
 	clk := &clock{t: time.Unix(1_800_000_000, 0)}
@@ -74,8 +74,8 @@ func gatewayChecked(srv *httptest.Server) Status {
 		Providers: map[string]config.Provider{
 			"gateway": {API: config.APIOpenAI, URL: srv.URL + "/v1", Auth: config.ProviderAuth{Kind: config.AuthGoogleIDToken, Audience: "example-gateway"}},
 		},
-		Embedding: config.Embedding{Model: "gateway/gemini-embedding-example"},
-		Concierge: config.Concierge{Model: "gateway/claude-example"},
+		Embedding:     config.Embedding{Model: "gateway/gemini-embedding-example"},
+		Summarization: config.Summarization{Model: "gateway/claude-example"},
 	}, Options{IDToken: m.IDToken, Now: clk.Now}).Get("gateway")
 	return p.Check(context.Background())
 }
@@ -95,15 +95,15 @@ func TestAGatewayCheckCallsEachModelItsRolesCall(t *testing.T) {
 		defer srv.Close()
 		s := gatewayChecked(srv)
 		requests, bodies, headers := fake.sent()
-		want := []string{"GET /v1/models? model=", "POST /v1/embeddings? model=gemini-embedding-example", "POST /v1/chat/completions? model=claude-example"}
+		want := []string{"GET /v1/models? model=", "POST /v1/chat/completions? model=claude-example", "POST /v1/embeddings? model=gemini-embedding-example"}
 		if !s.OK || !s.Asked || strings.Join(requests, "\n") != strings.Join(want, "\n") {
-			t.Fatalf("check %+v after %q; want Works, after the list, an embedding and a chat completion", s, requests)
+			t.Fatalf("check %+v after %q; want Works, after the list, a chat completion and an embedding", s, requests)
 		}
-		if input, _ := bodies[1]["input"].(string); input == "" || strings.Contains(input, " ") {
-			t.Errorf("the embedding embeds %q, want one word", bodies[1]["input"])
+		if input, _ := bodies[2]["input"].(string); input == "" || strings.Contains(input, " ") {
+			t.Errorf("the embedding embeds %q, want one word", bodies[2]["input"])
 		}
-		if bodies[2]["max_completion_tokens"] != float64(1) || len(bodies[2]["messages"].([]any)) != 1 {
-			t.Errorf("the chat completion asks %v, want one message and one token at most", bodies[2])
+		if bodies[1]["max_completion_tokens"] != float64(1) || len(bodies[1]["messages"].([]any)) != 1 {
+			t.Errorf("the chat completion asks %v, want one message and one token at most", bodies[1])
 		}
 		for i, h := range headers {
 			if !strings.HasPrefix(h.Get("Authorization"), "Bearer eyJ") {
@@ -260,7 +260,7 @@ func TestAGatewayWhoseRoleNoCallProvesIsOnlySignedIn(t *testing.T) {
 	const list = `{"data":[{"id":"tts-example"},{"id":"chat-example"}]}`
 	for name, cfg := range map[string]config.Config{
 		"speech alone":  {TTS: config.TTS{Model: "gateway/tts-example"}},
-		"speech + chat": {TTS: config.TTS{Model: "gateway/tts-example"}, Concierge: config.Concierge{Model: "gateway/chat-example"}},
+		"speech + chat": {TTS: config.TTS{Model: "gateway/tts-example"}, Summarization: config.Summarization{Model: "gateway/chat-example"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fake := &modelAPIFake{pages: map[string]string{"": list}}
@@ -277,7 +277,7 @@ func TestAGatewayWhoseRoleNoCallProvesIsOnlySignedIn(t *testing.T) {
 			if !s.OK || s.Asked || !strings.Contains(s.Message, "makes no call of tts-example") {
 				t.Fatalf("check %+v after %q; want Signed in (OK, not Asked), naming the speech model no call proves", s, requests)
 			}
-			if cfg.Concierge.Model != "" && !strings.Contains(strings.Join(requests, "\n"), "POST /v1/chat/completions? model=chat-example") {
+			if cfg.Summarization.Model != "" && !strings.Contains(strings.Join(requests, "\n"), "POST /v1/chat/completions? model=chat-example") {
 				t.Fatalf("the chat model was not called: %q", requests)
 			}
 		})

@@ -21,7 +21,7 @@ import (
 // reads Dispatch's project keys.
 func productConfig() config.Config {
 	cfg := geminiKeyConfig("test")
-	cfg.Voice.Engine, cfg.DispatchToken, cfg.Concierge.DispatchURL, cfg.Concierge.EnvoyURL = config.VoiceEngineGPTLive, "dispatch-token", "https://dispatch.example.test", "https://envoy.example.test"
+	cfg.Voice.Engine, cfg.DispatchToken, cfg.Voice.DispatchURL, cfg.Voice.EnvoyURL = config.VoiceEngineGPTLive, "dispatch-token", "https://dispatch.example.test", "https://envoy.example.test"
 	cfg.SpeakerEnabled = false
 	return cfg
 }

@@ -1948,7 +1948,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		// Every message an agent sends the unit's Envoy session goes to the
 		// exchange loop, which holds it as a result.
 		voiceEnvoy = &envoyLifetime{
-			ctx: ctx, url: cfg.Concierge.EnvoyURL, store: store, logger: appLogger, deliver: voiceHooks.Deliver,
+			ctx: ctx, url: cfg.Voice.EnvoyURL, store: store, logger: appLogger, deliver: voiceHooks.Deliver,
 			opener: envoyOpener{hub: envoyCredential},
 		}
 		followVoiceEnabled(&voiceHooks, voiceEnvoy)(&cfg)

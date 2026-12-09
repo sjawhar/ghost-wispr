@@ -157,8 +157,8 @@ func envoyOffNotice(cfg *config.Config) string {
 		return ""
 	}
 	notice := "Envoy is off (envoy_enabled: false): no session event goes to the Envoy hub, and each completed summary waits until Envoy is on again."
-	if strings.TrimSpace(cfg.Concierge.EnvoyURL) == "" {
-		notice += " The voice cannot ask an issue's agent: no concierge.envoy_url."
+	if strings.TrimSpace(cfg.Voice.EnvoyURL) == "" {
+		notice += " The voice cannot ask an agent: no voice.envoy_url."
 	}
 	return notice
 }

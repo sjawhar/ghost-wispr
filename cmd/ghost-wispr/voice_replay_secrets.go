@@ -25,7 +25,7 @@ type replayURL struct{ field, raw string }
 // none). Each client gets the URL as configured, its user information with
 // it, to dial.
 func replayURLs(cfg *config.Config, engines []string, judge string) []replayURL {
-	urls := []replayURL{{"concierge.envoy_url", cfg.Concierge.EnvoyURL}, {"concierge.dispatch_url", cfg.Concierge.DispatchURL}}
+	urls := []replayURL{{"voice.envoy_url", cfg.Voice.EnvoyURL}, {"voice.dispatch_url", cfg.Voice.DispatchURL}}
 	models := []struct {
 		role config.Role
 		ref  string
@@ -97,7 +97,7 @@ func withoutUserinfo(raw string) string {
 type redactor struct{ replacer *strings.Replacer }
 
 func newRedactor(cfg *config.Config) *redactor {
-	urls := []string{cfg.Concierge.EnvoyURL, cfg.Concierge.DispatchURL, cfg.PublicURL}
+	urls := []string{cfg.Voice.EnvoyURL, cfg.Voice.DispatchURL, cfg.PublicURL}
 	for name := range cfg.Providers {
 		urls = append(urls, cfg.Providers[name].URL)
 	}

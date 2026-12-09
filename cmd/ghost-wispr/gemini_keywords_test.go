@@ -29,8 +29,8 @@ func unitFunctions(t *testing.T, cfg *config.Config) []tools.Function {
 	t.Helper()
 	c := *cfg
 	c.DispatchToken = cmp.Or(c.DispatchToken, "unit-function-set")
-	c.Concierge.DispatchURL = cmp.Or(c.Concierge.DispatchURL, "https://dispatch.invalid")
-	c.Concierge.EnvoyURL = cmp.Or(c.Concierge.EnvoyURL, "http://127.0.0.1:9")
+	c.Voice.DispatchURL = cmp.Or(c.Voice.DispatchURL, "https://dispatch.invalid")
+	c.Voice.EnvoyURL = cmp.Or(c.Voice.EnvoyURL, "http://127.0.0.1:9")
 	logger := slog.New(slog.DiscardHandler)
 	set := voiceFunctions(unitDispatch(&c, logger), timelineNoRecord{}, nil, timelineNoRecord{}, newUnitAgents(&c, &envoyLifetime{}, logger),
 		voiceFunctionOptions{projectKeys: func() []string { return []string{"INFRA", "LINUX"} }})
