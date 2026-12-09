@@ -12,8 +12,7 @@ import (
 const projectKeysEvery = 24 * time.Hour
 
 // projectKeys holds Dispatch's project keys, read at start-up and each day:
-// keyterms of the live transcript, and the projects whose spoken keys the
-// voice writes as keys (R4).
+// keyterms of the live transcript (R4), which each dial reads.
 type projectKeys struct {
 	mu   sync.RWMutex
 	keys []string

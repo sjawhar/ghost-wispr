@@ -262,8 +262,21 @@ func TestAuraStreamEndsWhenEmitFails(t *testing.T) {
 		})
 	})
 	refused := errors.New("the speaker refused the audio")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	start := time.Now()
-	err := newTestAura(t, f).Stream(context.Background(), "a long answer", func([]byte) error { return refused })
+	said := make(chan error, 1)
+	go func() {
+		said <- newTestAura(t, f).Stream(ctx, "a long answer", func([]byte) error { return refused })
+	}()
+	var err error
+	select {
+	case err = <-said:
+	case <-time.After(3 * time.Second):
+		// End the Stream, so its socket and the fake's sender end too.
+		cancel()
+		t.Fatalf("Stream still streaming 3 s after emit failed; cancelled, it returned %v", <-said)
+	}
 	if !errors.Is(err, refused) {
 		t.Fatalf("Stream = %v, want emit's error", err)
 	}
