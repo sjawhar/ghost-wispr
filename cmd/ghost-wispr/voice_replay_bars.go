@@ -220,15 +220,22 @@ func controlInput(req *corpusRequest, session *replaySession, rows []questionRow
 
 // runControl judges what Wispr said and did that day with each of requests
 // (controlInput), and returns the control's report, and why the replay
-// cannot trust the judge, "" when it can: the judge gave no verdict on one,
-// or marked more than maxUseful useful.
+// cannot trust the judge, "" when it can: the export holds no row of any of
+// requests, so it gives the judge nothing Wispr said that day and shows
+// nothing of whether it can tell a bad answer (the report is then nil: the
+// judge judged nothing); the judge gave no verdict on one; or it marked more
+// than maxUseful useful. A request no row answers is judged as Wispr left it
+// that day, with nothing said: no row is made up for it.
 func runControl(ctx context.Context, judge *replayJudge, file string, maxUseful int, requests []*corpusRequest, sessions []*replaySession, rows []questionRow) (*controlReport, string) {
+	of := controlRows(requests, rows)
+	if len(of) == 0 {
+		return nil, fmt.Sprintf("the judge's control (--judge-control): %s holds no question-log row of the replayed requests (%d rows; none of a request's session within %v of it), so it gives the judge nothing Wispr said that day, and cannot show the judge tells a bad answer", file, len(rows), requestSpanMax)
+	}
 	report := &controlReport{File: file, MaxUseful: maxUseful, Requests: len(requests)}
 	bySession := map[string]*replaySession{}
 	for _, s := range sessions {
 		bySession[s.ID] = s
 	}
-	of := controlRows(requests, rows)
 	var failed []string
 	for _, req := range requests {
 		v := controlVerdict{ID: req.ID, Rows: len(of[req])}
