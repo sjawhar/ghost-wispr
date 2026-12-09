@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
 	"sync"
 
 	interfaces "github.com/deepgram/deepgram-go-sdk/v3/pkg/client/interfaces"
@@ -53,8 +52,10 @@ type liveManager interface {
 // broadcast on hub. callback hands each result to the session manager and
 // the voice. The client is the manager's live stream (SetLiveStream) when the
 // manager takes one, so a session's recording starts before the first words
-// Deepgram hears, even when it hears them late after a reconnect.
-func newLiveTranscription(ctx context.Context, key liveKey, cOptions *interfaces.ClientOptions, optsFor func() *interfaces.LiveTranscriptionOptions, config transcribe.ResilientConfig, callback transcriptCallback, warnings *warningsRegistry, hub *server.Hub) *transcribe.ResilientClient {
+// Deepgram hears, even when it hears them late after a reconnect. The client
+// writes its log lines (a dial that failed, a reconnect) with logf: the unit
+// gives log.Printf, and a replay its own redacted output.
+func newLiveTranscription(ctx context.Context, key liveKey, cOptions *interfaces.ClientOptions, optsFor func() *interfaces.LiveTranscriptionOptions, config transcribe.ResilientConfig, callback transcriptCallback, warnings *warningsRegistry, hub *server.Hub, logf func(string, ...any)) *transcribe.ResilientClient {
 	// The warning changes with the client's state, under the client's lock
 	// at the change itself (OnStateChangeLocked): it is local and quick, so
 	// it is never behind. The hub's "deepgram" status is broadcast from the
@@ -81,7 +82,7 @@ func newLiveTranscription(ctx context.Context, key liveKey, cOptions *interfaces
 			hub.BroadcastComponentStatusSeq(changeCtx, "deepgram", current.State.String(), fmt.Sprintf("Deepgram %s", current.State.String()), current.Seq)
 		}
 	}
-	rc = transcribe.NewResilientClient(ctx, nil, config, log.Printf, onChange)
+	rc = transcribe.NewResilientClient(ctx, nil, config, logf, onChange)
 	rc.OnStateChangeLocked = func(change transcribe.StateChange) {
 		if change.State == transcribe.StateConnected {
 			warnings.Clear(deepgramWarningKey)
