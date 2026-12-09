@@ -39,7 +39,6 @@ type LoopConfig struct {
 	// settled session: the session a start's sequence settles on.
 	SessionMark    func() (string, uint64)
 	SessionOfStart func(uint64) string
-	Projects       func() []string
 	Waiting        WaitingLight
 	// Red reads the recording light and capture gate for answer sounds.
 	// A nil check fails closed.

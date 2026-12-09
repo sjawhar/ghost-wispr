@@ -241,7 +241,6 @@ type voiceDeps struct {
 	red         func() bool             // the light reads red and audio passes the gate
 	notify      func(kind, sessionID string)
 	notice      func(context.Context, string, string, string) error
-	projects    func() []string    // Dispatch's project keys, for spoken keys
 	waiting     voice.WaitingLight // shows that something waits for a person; nil shows nothing
 }
 
@@ -270,7 +269,6 @@ func startVoice(deps *voiceDeps) error {
 		Session:        deps.session,
 		SessionMark:    deps.mark,
 		SessionOfStart: deps.ofStart,
-		Projects:       deps.projects,
 		Waiting:        deps.waiting,
 		Red:            deps.red,
 		Timing:         deps.timing,
