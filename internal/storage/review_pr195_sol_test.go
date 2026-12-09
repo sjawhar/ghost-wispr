@@ -12,11 +12,13 @@ import (
 
 // Sol's review of #195 at 17bd4e47 left these probes. The untimed one and the
 // cleanup of erasures outside the app failed there; the other two passed,
-// and stay as regression tests of the edge cases the review asked for.
+// and stay as regression tests of the edge cases the review asked for. They
+// were written on the question log and now run on the voice record's heard
+// rows, which the same erasure covers.
 
 // TestSol195MultipleCuts fails if a segment delete after any order of earlier
 // "Delete text and audio" cuts, before the segment, after it or both, keeps
-// the question heard in the segment, or erases one heard elsewhere.
+// the room's words heard in the segment, or erases those heard elsewhere.
 func TestSol195MultipleCuts(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -50,8 +52,8 @@ func TestSol195MultipleCuts(t *testing.T) {
 			if _, err := s.PublishRefinementAtGeneration("s", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0); err != nil {
 				t.Fatal(err)
 			}
-			askVoiceQuestion(t, s, "s", "target", at.Add(30200*time.Millisecond), at.Add(30700*time.Millisecond))
-			askVoiceQuestion(t, s, "s", "kept", at.Add(80200*time.Millisecond), at.Add(80700*time.Millisecond))
+			hearWords(t, s, "s", "target", at.Add(30200*time.Millisecond), at.Add(30700*time.Millisecond))
+			hearWords(t, s, "s", "kept", at.Add(80200*time.Millisecond), at.Add(80700*time.Millisecond))
 			for i, cut := range tc.cuts {
 				session, err := s.GetSession("s")
 				if err != nil {
@@ -79,8 +81,8 @@ func TestSol195MultipleCuts(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if got := voiceQuestionHeard(t, s); len(got) != 2 {
-				t.Fatalf("control: questions before Target's delete = %q", got)
+			if got := voiceRecordHeard(t, s); len(got) != 2 {
+				t.Fatalf("control: heard rows before Target's delete = %q", got)
 			}
 			session, err := s.GetSession("s")
 			if err != nil {
@@ -89,16 +91,17 @@ func TestSol195MultipleCuts(t *testing.T) {
 			if err := s.DeleteRefinedSegmentText("s", segmentID(t, s, "s", "Target."), session.RefinedRevision); err != nil {
 				t.Fatal(err)
 			}
-			if got := voiceQuestionHeard(t, s); !slices.Equal(got, []string{"heard kept"}) {
-				t.Fatalf("questions after Target's delete = %q, want only the kept one", got)
+			if got := voiceRecordHeard(t, s); !slices.Equal(got, []string{"heard kept"}) {
+				t.Fatalf("heard rows after Target's delete = %q, want only the kept one", got)
 			}
 		})
 	}
 }
 
 // TestSol195ErasureFollowsNestedMerge fails if a segment's erasure stops
-// refusing a late question of its source session once the session is merged
-// twice and renamed, or if deleting the merged session leaves the erasure.
+// refusing a late heard row of its source session once the session is
+// merged twice and renamed, or if deleting the merged session leaves the
+// erasure.
 func TestSol195ErasureFollowsNestedMerge(t *testing.T) {
 	s := newTestSQLiteStore(t)
 	segmentTestSessionWith(t, s, "s", func(time.Time) {})
@@ -126,9 +129,9 @@ func TestSol195ErasureFollowsNestedMerge(t *testing.T) {
 	if _, err := s.DB().Exec(`UPDATE sessions SET title = 'renamed' WHERE id = 'm2'`); err != nil {
 		t.Fatal(err)
 	}
-	q := VoiceQuestion{SessionID: "s", AskedAt: session.StartedAt.Add(3 * time.Second), HeardFrom: session.StartedAt.Add(2500 * time.Millisecond), HeardTo: session.StartedAt.Add(3500 * time.Millisecond), Heard: "erased", Outcome: VoiceQuestionAnswered}
-	if err := s.RecordVoiceQuestion(&q); !errors.Is(err, ErrVoiceQuestionErased) {
-		t.Fatalf("a late question of the source session after two merges: %v, want ErrVoiceQuestionErased", err)
+	from, to := session.StartedAt.Add(2500*time.Millisecond), session.StartedAt.Add(3500*time.Millisecond)
+	if _, _, err := s.AddVoiceItem(spokenItem("s", "heard", "erased", from, to)); !errors.Is(err, ErrVoiceItemErased) {
+		t.Fatalf("a late heard row of the source session after two merges: %v, want ErrVoiceItemErased", err)
 	}
 	if _, err := s.DeleteSession("m2", t.TempDir()); err != nil {
 		t.Fatal(err)
@@ -228,9 +231,9 @@ func TestSol195BackupScrubDropsErasures(t *testing.T) {
 }
 
 // TestSol195UntimedEarlierReceiptNotCapture fails if a delete of an untimed
-// segment keeps the question heard in its words when the result before it
-// was stored long after its own words, as results replayed after an outage
-// are: a stored time is no capture time, and bounds nothing before it. The
+// segment keeps the room's words heard in it when the result before it was
+// stored long after its own words, as results replayed after an outage are:
+// a stored time is no capture time, and bounds nothing before it. The
 // control's earlier result is stored promptly.
 func TestSol195UntimedEarlierReceiptNotCapture(t *testing.T) {
 	for _, late := range []bool{false, true} {
@@ -265,10 +268,10 @@ func TestSol195UntimedEarlierReceiptNotCapture(t *testing.T) {
 			if err := s.EndSession("other", at.Add(2*time.Minute), "", ""); err != nil {
 				t.Fatal(err)
 			}
-			askVoiceQuestion(t, s, "source", "deleted-words-marker", at.Add(10500*time.Millisecond), at.Add(11500*time.Millisecond))
-			askVoiceQuestion(t, s, "source", "kept-words-marker", at.Add(40*time.Second), at.Add(41*time.Second))
-			if got := voiceQuestionHeard(t, s); len(got) != 2 {
-				t.Fatalf("control: questions = %q", got)
+			hearWords(t, s, "source", "deleted-words-marker", at.Add(10500*time.Millisecond), at.Add(11500*time.Millisecond))
+			hearWords(t, s, "source", "kept-words-marker", at.Add(40*time.Second), at.Add(41*time.Second))
+			if got := voiceRecordHeard(t, s); len(got) != 2 {
+				t.Fatalf("control: heard rows = %q", got)
 			}
 			if err := s.MergeSessions("merged", []string{"source", "other"}, at, at.Add(2*time.Minute)); err != nil {
 				t.Fatal(err)
@@ -276,8 +279,8 @@ func TestSol195UntimedEarlierReceiptNotCapture(t *testing.T) {
 			if err := s.DeleteRefinedSegmentText("merged", segmentID(t, s, "merged", "Target utterance."), 0); err != nil {
 				t.Fatal(err)
 			}
-			if got := voiceQuestionHeard(t, s); !slices.Equal(got, []string{"heard kept-words-marker"}) {
-				t.Fatalf("questions after the untimed segment's delete = %q, want only the kept one", got)
+			if got := voiceRecordHeard(t, s); !slices.Equal(got, []string{"heard kept-words-marker"}) {
+				t.Fatalf("heard rows after the untimed segment's delete = %q, want only the kept one", got)
 			}
 		})
 	}
