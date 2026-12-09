@@ -189,7 +189,7 @@ func callUnitsHubRoutes(t *testing.T, hub *headerHub, cfg *config.Config, state 
 		looked <- err
 		return &adapterSession{id: session.SessionID}, nil
 	}
-	stop, err := startEnvoySession(ctx, hub.URL, state, discardLogger, opener, nil, func(envoySession) {}, func(context.Context) {})
+	stop, err := startEnvoySession(ctx, hub.URL, state, discardLogger, opener, nil, func(envoySession) {})
 	if err != nil {
 		t.Fatal(err)
 	}

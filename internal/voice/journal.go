@@ -8,24 +8,23 @@ import (
 	"time"
 )
 
-// journalCap bounds the writes the journal holds unwritten, of every
-// Supervisor and loop together. A write beyond it is dropped and counted
-// (journal.write). Voice logs a few lines a second: 1024 lines is minutes of
-// them, and well under a megabyte.
+// journalCap bounds the writes the journal holds unwritten, of every loop
+// together. A write beyond it is dropped and counted (journal.write). Voice
+// logs a few lines a second: 1024 lines is minutes of them, and well under a
+// megabyte.
 const journalCap = 1024
 
-// journalQueue is the process's journal: the writes every Supervisor and
-// loop queued, in order, and the one worker that makes them. The Supervisor
-// and the loop log, and write their timing lines, with their lock held, and
-// both go to the service's journal. A write there can stall for seconds, as
-// journald's can behind a busy SD card, and under the lock it held up the
-// exchange's end, a barge-in's cut and a stop with it: a test's log write, its
-// output on a busy disk, stalled 1.9 to 4.1 s while the exchange ended, and
-// the voice's session closed only after it (INFRA-1027). A write that never
-// returns holds the worker for good, and the worker lives as long as the
-// process: no Supervisor or loop leaves a goroutine behind on it.
+// journalQueue is the process's journal: the writes every loop queued, in
+// order, and the one worker that makes them. The loop logs, and writes its
+// timing lines, with its lock held, and both go to the service's journal. A
+// write there can stall for seconds, as journald's can behind a busy SD card,
+// and under the lock it held up the exchange's end and a stop with it: a
+// test's log write, its output on a busy disk, stalled 1.9 to 4.1 s while the
+// exchange ended, and the voice's session closed only after it (INFRA-1027).
+// A write that never returns holds the worker for good, and the worker lives
+// as long as the process: no loop leaves a goroutine behind on it.
 //
-// The journal keeps nothing of a Supervisor or loop but its queued writes:
+// The journal keeps nothing of a loop but its queued writes:
 // a write refused because the journal is full only counts in refused, and
 // the worker reports the count through the process's logger (log.Printf,
 // journald on the Pi), before the next write it makes. A reader of the
@@ -48,7 +47,7 @@ type journalEntry struct {
 // theJournal is the process's journal.
 var theJournal journalQueue
 
-// journal is a Supervisor's or a loop's part of the process's journal: its
+// journal is a loop's part of the process's journal: its
 // log lines (Logf) and its timing lines (Timing). A caller only queues the
 // write, and never waits for it.
 type journal struct {
@@ -76,7 +75,7 @@ func (q *journalQueue) start() {
 }
 
 // FlushJournal waits, up to d, until the process's journal has made every
-// write queued before the call, of every Supervisor and loop, and reports
+// write queued before the call, of every loop, and reports
 // whether it has. Their log lines and timing lines reach their Logf and
 // Timing from the journal's worker, after the call that made them returned:
 // a test that reads them calls FlushJournal first. Its mark is no write: it
@@ -155,8 +154,8 @@ func (q *journalQueue) signal() {
 
 // write queues w. When the journal holds journalCap writes it drops w and
 // counts it: the worker writes "voice: journal dropped N lines" before the
-// next write it makes. Once j is closed, or on a nil journal (a Supervisor a
-// test builds by hand), w is made at once on the caller.
+// next write it makes. Once j is closed, or on a nil journal, w is made at
+// once on the caller.
 func (j *journal) write(w func()) {
 	if j == nil {
 		w()

@@ -29,7 +29,7 @@ func registerWSRoute(mux routeMux, hub *Hub, logger *slog.Logger) {
 		defer func() { _ = conn.Close() }()
 
 		// The socket hears the hub's events before it says it is connected:
-		// the page reads its joined agents and questions again on that frame,
+		// the page reads its voice record and questions again on that frame,
 		// and an event published after that read must reach it.
 		ch := hub.Subscribe()
 		defer hub.Unsubscribe(ch)

@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	// auraRate is the rate voice A asks Aura-2 for, the rate every voice
-	// speaks into the Output's mixer.
+	// auraRate is the rate Aura-2 is asked for, the rate every voice speaks
+	// into the Output's mixer.
 	auraRate = 24000
 	// auraWriteTimeout bounds one write to the socket, and is the socket's
 	// TCP_USER_TIMEOUT. A write that takes longer closes the socket.
@@ -36,15 +36,13 @@ const (
 )
 
 // auraStallTimeout is the longest a Stream waits for Deepgram's next message
-// after a Flush, or for its Cleared after a Clear, before it gives the
-// socket up. A var so tests can shorten it.
+// after a Flush before it gives the socket up. A var so tests can shorten it.
 var auraStallTimeout = 5 * time.Second
 
 var errAuraSocketClosed = errors.New("aura: socket closed")
 
 var (
 	auraFlush = []byte(`{"type":"Flush"}`)
-	auraClear = []byte(`{"type":"Clear"}`)
 	auraClose = []byte(`{"type":"Close"}`)
 )
 
@@ -53,21 +51,16 @@ var (
 // back as binary messages, then Flushed. Every socket asks Deepgram to keep
 // the text out of its model training (mip_opt_out=true), and signs in with
 // the provider's header at its dial.
-//
-// Aura is a Connector: a Session holds one socket from Open to Close, so its
-// first Say does not wait for the dial, and an Interrupt sends Clear, which
-// drops the rest of the text in flight.
 type Aura struct {
-	p      *providers.Provider
-	url    string
-	voice  string
-	dialed func(*url.URL)
+	p     *providers.Provider
+	url   string
+	voice string
 }
 
 // newAura is Aura-2 on a Deepgram provider, at the WebSocket of the
 // provider's url (providers.Provider.SocketURL). Each Aura-2 voice is a
 // model: the socket asks for voice, or the model when voice is "".
-func newAura(p *providers.Provider, model, voice string, o *options) (Voiced, error) {
+func newAura(p *providers.Provider, model, voice string) (Voiced, error) {
 	u, err := url.Parse(p.SocketURL())
 	if err != nil {
 		return nil, fmt.Errorf("aura: provider %q: url: %w", p.Name, err)
@@ -83,7 +76,7 @@ func newAura(p *providers.Provider, model, voice string, o *options) (Voiced, er
 		"sample_rate": {strconv.Itoa(auraRate)},
 		"mip_opt_out": {"true"},
 	}.Encode()
-	return &Aura{p: p, url: u.String(), voice: voice, dialed: o.dialed}, nil
+	return &Aura{p: p, url: u.String(), voice: voice}, nil
 }
 
 // Voice is the Aura-2 voice the engine speaks in.
@@ -101,16 +94,8 @@ func (*Aura) Format() audio.AudioFormat {
 	return audio.AudioFormat{SampleRate: auraRate, Channels: 1, Encoding: audio.EncodingPCM16}
 }
 
-// Connect opens the socket a Session speaks over.
-func (a *Aura) Connect(ctx context.Context) (Conn, error) {
-	s, err := a.dial(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &auraConn{aura: a, socket: s}, nil
-}
-
-// Stream speaks text over a socket of its own, for use without a Session.
+// Stream speaks text over a socket of its own, which it closes once the text
+// is spoken, emit fails or ctx ends.
 func (a *Aura) Stream(ctx context.Context, text string, emit func(pcm []byte) error) error {
 	s, err := a.dial(ctx)
 	if err != nil {
@@ -118,88 +103,6 @@ func (a *Aura) Stream(ctx context.Context, text string, emit func(pcm []byte) er
 	}
 	defer func() { _ = s.Close() }()
 	return s.stream(ctx, text, emit)
-}
-
-// auraConn is a Session's connection to Aura-2: one socket, dialled again
-// when Deepgram has closed it.
-type auraConn struct {
-	aura   *Aura
-	mu     sync.Mutex
-	socket *auraSocket
-	closed bool
-}
-
-// Stream speaks text on the Session's socket. When the socket fails before
-// any of the text's audio arrived, as one Deepgram closed while idle does, it
-// says the text again on a new socket, once.
-func (c *auraConn) Stream(ctx context.Context, text string, emit func(pcm []byte) error) error {
-	s, err := c.ready(ctx)
-	if err != nil {
-		return err
-	}
-	emitted := false
-	err = s.stream(ctx, text, func(pcm []byte) error {
-		emitted = true
-		return emit(pcm)
-	})
-	if err == nil || emitted || ctx.Err() != nil || !s.ended() {
-		return err
-	}
-	if s, err = c.redial(ctx); err != nil {
-		return err
-	}
-	return s.stream(ctx, text, emit)
-}
-
-// ready returns the socket to speak on: the open one once Deepgram has
-// confirmed its last Clear, else a new one.
-func (c *auraConn) ready(ctx context.Context) (*auraSocket, error) {
-	c.mu.Lock()
-	s, closed := c.socket, c.closed
-	c.mu.Unlock()
-	if closed {
-		return nil, errAuraSocketClosed
-	}
-	if s.clearing {
-		if err := s.awaitCleared(ctx); err != nil {
-			if ctx.Err() != nil {
-				return nil, context.Cause(ctx)
-			}
-			s.abort()
-		}
-	}
-	if !s.ended() {
-		return s, nil
-	}
-	return c.redial(ctx)
-}
-
-func (c *auraConn) redial(ctx context.Context) (*auraSocket, error) {
-	s, err := c.aura.dial(ctx)
-	if err != nil {
-		return nil, err
-	}
-	c.mu.Lock()
-	old, closed := c.socket, c.closed
-	if !closed {
-		c.socket = s
-	}
-	c.mu.Unlock()
-	if closed {
-		_ = s.Close()
-		return nil, errAuraSocketClosed
-	}
-	_ = old.Close()
-	return s, nil
-}
-
-// Close closes the socket, which ends a Stream waiting on it.
-func (c *auraConn) Close() error {
-	c.mu.Lock()
-	s := c.socket
-	c.closed = true
-	c.mu.Unlock()
-	return s.Close()
 }
 
 // auraSocket is one /v1/speak WebSocket. It owns the TCP connection, as
@@ -217,9 +120,6 @@ type auraSocket struct {
 	msgs    chan auraMessage
 	done    chan struct{} // closed when the reader returns
 	err     error         // why the reader returned, when not closed by us; read after done
-	// clearing is set when a Clear awaits its Cleared. Only the goroutine
-	// that streams touches it.
-	clearing bool
 }
 
 // auraMessage is one of Deepgram's messages: audio, or a text message's type.
@@ -266,9 +166,6 @@ func (a *Aura) dial(ctx context.Context) (*auraSocket, error) {
 		}
 		return nil, fmt.Errorf("aura: connect: %w", providererr.From(a.p.Name, err))
 	}
-	if a.dialed != nil && response != nil && response.Request != nil {
-		a.dialed(response.Request.URL)
-	}
 	s := &auraSocket{
 		conn: conn,
 		raw:  raw,
@@ -281,8 +178,8 @@ func (a *Aura) dial(ctx context.Context) (*auraSocket, error) {
 }
 
 // stream sends text and a Flush, and emits the audio Deepgram sends back
-// until its Flushed. When ctx ends or emit fails, it sends Clear and returns
-// without waiting for the Cleared, which the next stream waits for.
+// until its Flushed. When ctx ends or emit fails, it returns at once; the
+// caller closes the socket, which drops the rest of the text.
 func (s *auraSocket) stream(ctx context.Context, text string, emit func(pcm []byte) error) error {
 	speak, err := json.Marshal(auraSpeak{Type: "Speak", Text: text})
 	if err != nil {
@@ -301,7 +198,6 @@ func (s *auraSocket) stream(ctx context.Context, text string, emit func(pcm []by
 		switch {
 		case m.binary:
 			if err := emit(m.audio); err != nil {
-				s.clear()
 				return false, err
 			}
 		case m.kind == "Flushed":
@@ -317,7 +213,6 @@ func (s *auraSocket) stream(ctx context.Context, text string, emit func(pcm []by
 		select {
 		case m = <-s.msgs:
 		case <-ctx.Done():
-			s.clear()
 			return context.Cause(ctx)
 		case <-s.done:
 			// What the reader handed on before it ended comes first.
@@ -339,35 +234,6 @@ func (s *auraSocket) stream(ctx context.Context, text string, emit func(pcm []by
 	}
 }
 
-// clear asks Deepgram to drop the rest of the text in flight. A socket whose
-// Clear fails is closed, and the next stream dials another.
-func (s *auraSocket) clear() {
-	if s.send(auraClear) == nil {
-		s.clearing = true
-	}
-}
-
-// awaitCleared drops the audio of a cleared text until Deepgram's Cleared.
-func (s *auraSocket) awaitCleared(ctx context.Context) error {
-	stall := time.NewTimer(auraStallTimeout)
-	defer stall.Stop()
-	for {
-		select {
-		case m := <-s.msgs:
-			if m.kind == "Cleared" {
-				s.clearing = false
-				return nil
-			}
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		case <-s.done:
-			return s.endErr()
-		case <-stall.C:
-			return fmt.Errorf("aura: no Cleared %s after a Clear", auraStallTimeout)
-		}
-	}
-}
-
 func (s *auraSocket) send(msg []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -384,9 +250,6 @@ func (s *auraSocket) send(msg []byte) error {
 	}
 	return nil
 }
-
-// ended reports whether the socket can no longer speak.
-func (s *auraSocket) ended() bool { return s.closed.Load() }
 
 // endErr is why the reader ended. Call it only after done. A close Deepgram
 // sent keeps its code alone: its reason can quote the text spoken.

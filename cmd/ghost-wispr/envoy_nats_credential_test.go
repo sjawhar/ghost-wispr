@@ -150,7 +150,7 @@ func openVoiceSession(t *testing.T, hub string, nats *nonceNATS, state envoy.Env
 	}
 	opened := make(chan envoySession, 1)
 	stop, err := startEnvoySession(ctx, hub, state, discardLogger, credential,
-		func(context.Context, *envoy.Message) error { return nil }, func(s envoySession) { opened <- s }, func(context.Context) {})
+		func(context.Context, *envoy.Message) error { return nil }, func(s envoySession) { opened <- s })
 	if err != nil {
 		t.Fatal(err)
 	}

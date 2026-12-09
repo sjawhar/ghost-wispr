@@ -23,9 +23,6 @@ const googleTTSRate = 24000
 // Cloud Text-to-Speech voice is a model (en-US-Chirp3-HD-Charon): the engine
 // speaks in voice, or the model when voice is "", in the language the
 // voice's name begins with.
-//
-// GoogleTTS is a Connector: a Session warms its way to the provider as it
-// opens (httpEngine.connect).
 type GoogleTTS struct {
 	httpEngine
 	endpoint string
@@ -51,9 +48,6 @@ func (e *GoogleTTS) Model() string { return e.voice }
 func (*GoogleTTS) Format() audio.AudioFormat {
 	return audio.AudioFormat{SampleRate: googleTTSRate, Channels: 1, Encoding: audio.EncodingPCM16}
 }
-
-// Connect warms the Session's way to the provider.
-func (e *GoogleTTS) Connect(context.Context) (Conn, error) { return e.connect(e.Stream), nil }
 
 type googleTTSRequest struct {
 	Input struct {

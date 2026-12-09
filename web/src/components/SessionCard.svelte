@@ -3,7 +3,6 @@
   import AudioPlayer from './AudioPlayer.svelte'
   import VoiceRecord from './VoiceRecord.svelte'
   import VoiceTasks from './VoiceTasks.svelte'
-  import JoinedAgents from './JoinedAgents.svelte'
   import type { SessionVoiceTasks } from '../lib/state.svelte'
   import {
     RefinementStatus,
@@ -497,7 +496,6 @@
         {/if}
         <VoiceRecord sessionId={session.id} />
         <VoiceTasks {voiceTasks} />
-        <JoinedAgents sessionId={session.id} />
         <div class="session-actions">
           <button type="button" class="delete-btn" onclick={handleDelete}>
             {localRemovalLabel}

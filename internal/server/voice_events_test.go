@@ -37,7 +37,7 @@ func TestVoiceEventsGoToWebSocketsOnlyAndHoldNoWords(t *testing.T) {
 	ch := hub.Subscribe()
 	defer hub.Unsubscribe(ch)
 
-	kinds := []string{"voice_wake", "voice_exchange_started", "voice_answer_ready", "voice_spoken", "voice_tasks_changed", "voice_record_updated", "voice_record_erased", "agent_joined", "agent_left"}
+	kinds := []string{"voice_wake", "voice_exchange_started", "voice_answer_ready", "voice_spoken", "voice_tasks_changed", "voice_record_updated", "voice_record_erased"}
 	for _, kind := range kinds {
 		before := monotonicNow(t)
 		hub.BroadcastVoiceEvent(kind, "20261119-090000")
