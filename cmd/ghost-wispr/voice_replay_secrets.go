@@ -19,18 +19,34 @@ import (
 // replayURL is a configured URL the replay hands to a client, and its field.
 type replayURL struct{ field, raw string }
 
-// replayURLs are the configured URLs the replay hands to a client: the
-// Concierge's Envoy and Dispatch, and the providers of the Concierge's model
-// and of the judge (judge is its provider/model, "" for none). Each client
-// gets the URL as configured, its user information with it, to dial.
-func replayURLs(cfg *config.Config, judge string) []replayURL {
+// replayURLs are the configured URLs the replay hands to a client: Envoy's
+// and Dispatch's, and the providers of the live transcription, of the voice
+// engine names (engine) and of the judge (judge is its provider/model, ""
+// for none). Each client gets the URL as configured, its user information
+// with it, to dial.
+func replayURLs(cfg *config.Config, engine, judge string) []replayURL {
 	urls := []replayURL{{"concierge.envoy_url", cfg.Concierge.EnvoyURL}, {"concierge.dispatch_url", cfg.Concierge.DispatchURL}}
-	for _, ref := range []string{cfg.Concierge.Model, judge} {
-		if ref == "" {
+	models := []struct {
+		role config.Role
+		ref  string
+	}{{config.RoleTranscription, cfg.Transcription.Model}, {config.RoleConcierge, judge}}
+	if engine == config.VoiceEngineGPTLive {
+		models = append(models, struct {
+			role config.Role
+			ref  string
+		}{config.RoleGPTLive, cfg.Voice.GPTLive.Model})
+	}
+	for _, m := range models {
+		if m.ref == "" {
 			continue
 		}
-		if m, err := cfg.ResolveModel(config.RoleConcierge, ref); err == nil {
-			urls = append(urls, replayURL{"providers." + m.Provider + ".url", m.Config.URL})
+		if resolved, err := cfg.ResolveModel(m.role, m.ref); err == nil {
+			urls = append(urls, replayURL{"providers." + resolved.Provider + ".url", resolved.Config.URL})
+		}
+	}
+	if engine == config.VoiceEngineDGAgent {
+		if resolved, err := cfg.ResolveProvider(config.RoleVoiceAgent, cfg.Voice.DGAgent.Provider); err == nil {
+			urls = append(urls, replayURL{"providers." + resolved.Provider + ".url", resolved.Config.URL})
 		}
 	}
 	return urls
@@ -40,8 +56,8 @@ func replayURLs(cfg *config.Config, judge string) []replayURL {
 // that is no absolute http or https URL: the client's refusal would quote it
 // whole, its user information with it. The refusal names the URL's field and
 // the URL without its user information.
-func checkReplayURLs(cfg *config.Config, judge string) error {
-	for _, u := range replayURLs(cfg, judge) {
+func checkReplayURLs(cfg *config.Config, engine, judge string) error {
+	for _, u := range replayURLs(cfg, engine, judge) {
 		if u.raw == "" {
 			continue
 		}

@@ -9,19 +9,11 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
-	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
-
-// requestSpanMax is how long after its to a request owns what happened, on
-// the recording's clock, unless the next request of its session begins
-// sooner.
-const requestSpanMax = 60 * time.Second
 
 // judgeContext is how much of the transcript before a request the judge reads.
 const judgeContext = 2 * time.Minute
-
-// replayUnmeasured says, for the header, which outcomes cannot match yet.
-const replayUnmeasured = "role targets cannot match: the replay's Concierge publishes to no role; a send that asks no reply is a cancellation notice, not an act"
 
 // replayDocument is a replay's report: --json prints it as it is.
 type replayDocument struct {
@@ -29,62 +21,57 @@ type replayDocument struct {
 	Unknown  string          `json:"unknown"`
 	Header   replayHeader    `json:"header"`
 	Requests []requestReport `json:"requests"`
+	// Acts are every dry act of the replay: each send, publish and Dispatch
+	// write the voice's functions made, and each notice the loop sent, none
+	// of which left the replay.
+	Acts []actReport `json:"acts"`
 	// Outside are the Dispatch calls in no request's span, such as the
-	// project list the Concierge reads before the meeting.
+	// project list the unit reads before the meeting.
 	Outside []dispatchReport `json:"dispatch_outside_requests"`
-	// Tasks are the scratch ledger's questions to agents at the end.
-	Tasks   []taskReport  `json:"tasks"`
-	Replies []replyReport `json:"replies"`
-	Summary replaySummary `json:"summary"`
+	Replies []replyReport    `json:"replies"`
+	Summary replaySummary    `json:"summary"`
 }
 
 type replayHeader struct {
-	Commit      string          `json:"commit"`
-	Sessions    []sessionReport `json:"sessions"`
-	From        string          `json:"from,omitempty"`
-	To          string          `json:"to,omitempty"`
-	Input       string          `json:"input"`
-	Clock       string          `json:"clock"`
-	Jumps       []jumpReport    `json:"clock_jumps"`
-	MaxGap      string          `json:"max_gap"`
-	Tail        string          `json:"tail"`
-	SpeechFinal string          `json:"speech_final"`
-	Model       string          `json:"model"`
-	Judge       string          `json:"judge"`
-	Envoy       string          `json:"envoy"`
-	Joined      []joinedHeader  `json:"joined_agents"`
-	Unmeasured  string          `json:"unmeasured"`
-	Acts        string          `json:"acts"`
+	Commit     string          `json:"commit"`
+	Voice      string          `json:"voice"`
+	Sessions   []sessionReport `json:"sessions"`
+	From       string          `json:"from,omitempty"`
+	To         string          `json:"to,omitempty"`
+	Input      string          `json:"input"`
+	Audio      string          `json:"audio"`
+	Clock      string          `json:"clock"`
+	Jumps      []jumpReport    `json:"clock_jumps"`
+	Tail       string          `json:"tail"`
+	Judge      string          `json:"judge"`
+	Envoy      string          `json:"envoy"`
+	Unmeasured string          `json:"unmeasured"`
+	Acts       string          `json:"acts"`
 	// Stopped is where an interrupt or an error stopped the replay, "" when
 	// every session played to its end.
 	Stopped string `json:"stopped,omitempty"`
 }
 
+// sessionReport is a replayed session: its segments, how many of them
+// played, and its room audio with the stretch of it that played.
 type sessionReport struct {
 	ID       string `json:"id"`
 	Source   string `json:"source"`
 	Segments int    `json:"segments"`
 	Played   int    `json:"played"`
+	Audio    string `json:"audio"`
 }
 
 // jumpReport is a clock jump (clockJump): the segment stored at RecordedAt
-// may play up to Size off, AfterStart into its session's replay.
+// may lie up to Size off.
 type jumpReport struct {
 	Session    string  `json:"session"`
 	RecordedAt string  `json:"recorded_at"`
 	Size       float64 `json:"size_s"`
-	AfterStart float64 `json:"after_start_s"`
-}
-
-// joinedHeader is the joined agents a session was given, for the
-// Concierge's joined hook.
-type joinedHeader struct {
-	Session string `json:"session"`
-	Agents  string `json:"agents"`
 }
 
 // requestReport is one request: its times are seconds after its to, on the
-// playback's clock.
+// replay's clock.
 type requestReport struct {
 	ID             string           `json:"id"`
 	Session        string           `json:"session"`
@@ -96,8 +83,9 @@ type requestReport struct {
 	Heard          []heardReport    `json:"heard"`
 	Dispatch       []dispatchReport `json:"dispatch"`
 	Envoy          []envoyReport    `json:"envoy"`
+	Acts           []actReport      `json:"acts"`
 	Spoken         []spokenReport   `json:"spoken"`
-	Held           heldReport       `json:"held"`
+	Replies        []replyReport    `json:"replies"`
 	FirstAudio     *float64         `json:"first_audio_after_to"`
 	Outcomes       []corpusOutcome  `json:"outcomes"`
 	CodeCheck      verdict          `json:"code_check"`
@@ -106,17 +94,11 @@ type requestReport struct {
 	Result         string           `json:"result"`
 }
 
-// heardReport is a question log row of the request's span: what the
-// Supervisor handed the Concierge, and how it ended.
+// heardReport is a final the live transcription gave in the request's span.
 type heardReport struct {
-	AfterTo      float64 `json:"after_to"`
-	Heard        string  `json:"heard"`
-	Vendor       string  `json:"vendor_wording,omitempty"`
-	Outcome      string  `json:"outcome"`
-	IssueKey     string  `json:"issue_key,omitempty"`
-	Answer       string  `json:"answer"`
-	FirstAudioMS *int64  `json:"first_audio_ms"`
-	TookMS       int64   `json:"took_ms"`
+	AfterTo float64 `json:"after_to"`
+	Speaker int     `json:"speaker"`
+	Text    string  `json:"text"`
 }
 
 type dispatchReport struct {
@@ -127,11 +109,11 @@ type dispatchReport struct {
 	Error    string  `json:"error,omitempty"`
 }
 
-// envoyReport is a registry lookup or a dry send: a question (act
-// ask_agent) or a notice.
+// envoyReport is a registry read (call lookup, sessions or role) or a dry
+// send or publish (act ask_agent, tell_agent or undo).
 type envoyReport struct {
 	AfterTo float64 `json:"after_to"`
-	Call    string  `json:"call"` // lookup or send
+	Call    string  `json:"call"`
 	Act     string  `json:"act,omitempty"`
 	Session string  `json:"session"`
 	Text    string  `json:"text,omitempty"`
@@ -142,55 +124,51 @@ type envoyReport struct {
 	Error   string  `json:"error,omitempty"`
 }
 
-// spokenReport is a text voice A synthesised in the span, at when its first
-// frame played, or, never played, when it was synthesised.
+// actReport is one dry act: a send or a publish (kind send, publish), a
+// Dispatch write (write), or a notice of the loop's (notice); by the
+// function that made it (name), to its target, with what it would have
+// written or sent, and the event or link it answered with.
+type actReport struct {
+	At        string  `json:"at"`
+	AfterTo   float64 `json:"after_to,omitempty"`
+	Session   string  `json:"session"`
+	Kind      string  `json:"kind"`
+	Name      string  `json:"name"`
+	Target    string  `json:"target"`
+	Title     string  `json:"title,omitempty"`
+	For       string  `json:"for,omitempty"`
+	Text      string  `json:"text"`
+	EventID   string  `json:"event_id,omitempty"`
+	InReplyTo string  `json:"in_reply_to,omitempty"`
+	Link      string  `json:"link,omitempty"`
+	at        time.Time
+}
+
+// spokenReport is a speech of the voice in the span, at when its first
+// audio played, or, never played, when the voice said it.
 type spokenReport struct {
 	AfterTo float64 `json:"after_to"`
-	Mode    string  `json:"mode"`
 	Text    string  `json:"text"`
 	State   string  `json:"state"` // played, cut or never played
 }
 
-// heldReport is the held answers of the request's span: the recorded replies
-// delivered in it, the ledger's answers spoken in it, and the replies it owns
-// that were not delivered.
-type heldReport struct {
-	Delivered []replyReport `json:"delivered"`
-	Spoken    []heldSpoken  `json:"spoken"`
-	Unused    []replyReport `json:"unused"`
-}
-
-type heldSpoken struct {
-	AfterTo  float64 `json:"after_to"`
-	Task     string  `json:"task"`
-	IssueKey string  `json:"issue_key"`
-}
-
-type taskReport struct {
-	ID            string `json:"id"`
-	SessionID     string `json:"session_id"`
-	IssueKey      string `json:"issue_key"`
-	Holder        string `json:"holder"`
-	State         string `json:"state"`
-	AskedAt       string `json:"asked_at"`
-	AnswerWritten string `json:"answer_written"`
-	SpokenAt      string `json:"spoken_at,omitempty"`
-}
-
-// replyReport is a recorded reply and what became of it (replyEntry): its
-// recorded arrival (At) and, delivered, when the replay delivered it.
+// replyReport is a recorded reply and what became of it: its recorded
+// arrival (At); delivered, when it arrived on the replay's clock and
+// whether the loop held it; the dry send that went to its sender before it
+// arrived, if any; and why it was not delivered, or why no dry send names
+// it.
 type replyReport struct {
-	Session    string `json:"session"`
-	At         string `json:"at"`
-	Issue      string `json:"issue"`
-	From       string `json:"from"`
-	Text       string `json:"text"`
-	Delivered  bool   `json:"delivered"`
-	ReplayedAt string `json:"replayed_at,omitempty"`
-	Task       string `json:"task,omitempty"`
-	AsFrom     string `json:"as_from,omitempty"`
-	How        string `json:"how,omitempty"`
-	Why        string `json:"why,omitempty"`
+	Session   string `json:"session"`
+	At        string `json:"at"`
+	Issue     string `json:"issue"`
+	From      string `json:"from"`
+	Text      string `json:"text"`
+	Delivered bool   `json:"delivered"`
+	ArrivedAt string `json:"arrived_at,omitempty"`
+	Held      bool   `json:"held"`
+	DrySend   string `json:"dry_send,omitempty"`
+	Why       string `json:"why,omitempty"`
+	arrived   time.Time
 }
 
 type replaySummary struct {
@@ -205,25 +183,21 @@ type replaySummary struct {
 }
 
 // newReplayDocument is the report's header, before anything played.
-func newReplayDocument(opts *replayOptions, cfg *config.Config, sessions []*replaySession, scripted bool, tail time.Duration) *replayDocument {
+func newReplayDocument(opts *replayOptions, cfg *config.Config, sessions []*replaySession, tail time.Duration) *replayDocument {
 	doc := &replayDocument{Header: replayHeader{
-		Commit:      replayCommit(),
-		Input:       replayInputRule,
-		Clock:       replayClockRule,
-		MaxGap:      "off",
-		Tail:        fmt.Sprintf("%v of the recording's clock after each session's last final", tail),
-		SpeechFinal: speechFinalRule,
-		Model:       replayConfigModel(cfg, scripted),
-		Judge:       "not run: no --judge, so the code check alone decides",
-		Envoy:       "none configured",
-		Unmeasured:  replayUnmeasured,
-		Acts:        "dry: no Envoy message was sent and nothing was written to Dispatch",
+		Commit:     replayCommit(),
+		Voice:      opts.engine,
+		Input:      replayInputRule,
+		Audio:      replayAudioRule,
+		Clock:      replayClockRule,
+		Tail:       fmt.Sprintf("%v of the recording's clock after each session's last segment", tail),
+		Judge:      "not run: no --judge, so the code check alone decides",
+		Envoy:      "none configured: the voice has no agent functions",
+		Unmeasured: replayUnmeasured,
+		Acts:       "dry: no Envoy message was sent or published, no notice sent, and nothing was written to Dispatch; Dispatch's and Envoy's reads are live",
 	}, Summary: replaySummary{Judgment: "the code check alone: no --judge"}}
 	if cfg.Concierge.EnvoyURL != "" {
-		doc.Header.Envoy = "the live registry; every send dry"
-	}
-	if opts.maxGap > 0 {
-		doc.Header.MaxGap = fmt.Sprintf("every gap longer than %v shortened to %v, the tail and the deadlines too", opts.maxGap, opts.maxGap)
+		doc.Header.Envoy = "the live registry; every send and publish dry"
 	}
 	if opts.judge != "" {
 		doc.Header.Judge = opts.judge + ": a request is useful when the code check and the judge both say so"
@@ -237,20 +211,16 @@ func newReplayDocument(opts *replayOptions, cfg *config.Config, sessions []*repl
 	}
 	for _, s := range sessions {
 		doc.Header.Sessions = append(doc.Header.Sessions, sessionReport{ID: s.ID, Source: s.Source, Segments: len(s.Segments)})
-		joined := "none given"
-		if n := len(s.Joined); n > 0 {
-			joined = fmt.Sprintf("%d given, each from its join time", n)
-		}
-		doc.Header.Joined = append(doc.Header.Joined, joinedHeader{Session: s.ID, Agents: joined})
 	}
 	return doc
 }
 
-// played notes how many of session's segments played.
-func (d *replayDocument) played(session string, n int) {
+// played notes how many of session's segments played, and its audio as it
+// played.
+func (d *replayDocument) played(session string, n int, audio string) {
 	for i := range d.Header.Sessions {
 		if d.Header.Sessions[i].ID == session {
-			d.Header.Sessions[i].Played = n
+			d.Header.Sessions[i].Played, d.Header.Sessions[i].Audio = n, audio
 		}
 	}
 }
@@ -299,23 +269,16 @@ func (d *replayDocument) exitCode(minUseful int) int {
 	return 0
 }
 
-// fill marks each request and writes what it saw in its span.
-func (d *replayDocument) fill(ctx context.Context, requests []*corpusRequest, owned map[*corpusRequest][]int, plans map[string]*replayPlan, log *replayLog, ledger *ledgerOutcome, judge *replayJudge) {
-	var tasks []storage.VoiceTask
-	for _, of := range ledger.tasks {
-		tasks = append(tasks, of...)
-	}
-	sort.SliceStable(tasks, func(a, b int) bool { return tasks[a].AskedAt.Before(tasks[b].AskedAt) })
-	for i := range tasks {
-		d.Tasks = append(d.Tasks, newTaskReport(&tasks[i]))
-	}
+// fill marks each request and writes what it saw in its span, and lists
+// every dry act and every recorded reply.
+func (d *replayDocument) fill(ctx context.Context, requests []*corpusRequest, owned map[*corpusRequest][]int, plans map[string]*replayPlan, log *replayLog, record *replayRecord, judge *replayJudge) {
 	for _, s := range d.Header.Sessions {
 		p := plans[s.ID]
 		if p == nil {
 			continue
 		}
 		for _, j := range p.jumps {
-			d.Header.Jumps = append(d.Header.Jumps, jumpReport{Session: s.ID, RecordedAt: utcText(p.segments[j.Segment].Timestamp), Size: seconds2(j.Size), AfterStart: seconds2(j.to)})
+			d.Header.Jumps = append(d.Header.Jumps, jumpReport{Session: s.ID, RecordedAt: utcText(p.segments[j.Segment].Timestamp), Size: seconds2(j.Size)})
 		}
 	}
 	// The spans of the requests whose first segment played.
@@ -325,30 +288,8 @@ func (d *replayDocument) fill(ctx context.Context, requests []*corpusRequest, ow
 			delete(spans, req)
 		}
 	}
-	unused := map[*corpusRequest][]replyReport{}
-	for i := range log.replies {
-		entry := &log.replies[i]
-		report := newReplyReport(&entry.Reply, entry)
-		d.Replies = append(d.Replies, report)
-		if !entry.Delivered {
-			if owner := ownerAt(requests, spans, entry.Reply.Session, entry.At); owner != nil {
-				unused[owner] = append(unused[owner], report)
-			}
-		}
-	}
-	for _, s := range d.Header.Sessions {
-		p := plans[s.ID]
-		if p == nil {
-			continue
-		}
-		for _, r := range p.late {
-			report := newReplyReport(r, &replyEntry{Why: "not delivered: it arrived after its session's tail ended"})
-			d.Replies = append(d.Replies, report)
-			if owner := ownerStored(requests, r.Session, r.At); owner != nil {
-				unused[owner] = append(unused[owner], report)
-			}
-		}
-	}
+	d.Acts = actsOf(log, record)
+	d.Replies = repliesOf(log, record)
 	for _, c := range log.dispatch {
 		if !inAnySpan(spans, c.At) {
 			d.Outside = append(d.Outside, dispatchReport{Method: c.Method, Argument: c.Argument, TookMS: c.Took.Milliseconds(), Error: c.Err})
@@ -363,14 +304,14 @@ func (d *replayDocument) fill(ctx context.Context, requests []*corpusRequest, ow
 			p := plans[req.Session]
 			// What another recorder session's meeting did is no evidence for
 			// this request, whatever its time.
-			run := &requestRun{from: span[0], to: span[1], tasks: ledger.tasks[req.Session],
+			run := &requestRun{from: span[0], to: span[1],
 				sends:   ofRecording(log.sends, req.Session, func(s *envoySend) string { return s.Recording }),
 				lookups: ofRecording(log.lookups, req.Session, func(l *envoyLookup) string { return l.Recording }),
+				writes:  ofRecording(log.writes, req.Session, func(w *dispatchWrite) string { return w.Recording }),
 				spoken:  ofRecording(log.spoken, req.Session, func(s *spokenText) string { return s.Recording }),
 			}
 			report.ClockUncertain = p.uncertain(span)
-			report.describe(run, p.wall(req.To), log, ledger, req.Session)
-			report.Held.Unused = unused[req]
+			report.describe(run, p.wall(req.To), log, d.Acts, d.Replies, req.Session)
 			report.CodeCheck = codeCheck(req, run)
 			if judge != nil {
 				report.Judge = &judgeReport{}
@@ -387,6 +328,70 @@ func (d *replayDocument) fill(ctx context.Context, requests []*corpusRequest, ow
 		d.count(&report)
 		d.Requests = append(d.Requests, report)
 	}
+}
+
+// actsOf is every dry act of log, in the order they began: a comment's
+// function is the one whose write row in the voice record holds the text it
+// wrote, as comment and put_notes both comment.
+func actsOf(log *replayLog, record *replayRecord) []actReport {
+	var acts []actReport
+	for i := range log.sends {
+		s := &log.sends[i]
+		acts = append(acts, actReport{at: s.At, Session: s.Recording, Kind: s.kind(), Name: s.act(), Target: s.Target, Text: s.Text, EventID: s.EventID, InReplyTo: s.InReplyTo})
+	}
+	for i := range log.writes {
+		w := &log.writes[i]
+		name := w.Name
+		if w.Method == "comment" {
+			for j := range record.writes {
+				if row := &record.writes[j]; row.Text == w.Text && row.SessionID == w.Recording {
+					name = row.Name
+				}
+			}
+		}
+		acts = append(acts, actReport{at: w.At, Session: w.Recording, Kind: "write", Name: name, Target: w.Target, Title: w.Title, For: w.For, Text: w.Text, Link: w.Link})
+	}
+	for i := range log.notices {
+		n := &log.notices[i]
+		acts = append(acts, actReport{at: n.At, Session: n.Recording, Kind: "notice", Name: "notice", Target: n.Target, Text: n.Text, InReplyTo: n.InReplyTo})
+	}
+	sort.SliceStable(acts, func(a, b int) bool { return acts[a].at.Before(acts[b].at) })
+	for i := range acts {
+		acts[i].At = utcText(acts[i].at)
+	}
+	return acts
+}
+
+// repliesOf is every recorded reply and what became of it: whether the loop
+// held a delivered one, and the newest dry send or publish that asked a
+// reply of its sender, in its session, before it arrived.
+func repliesOf(log *replayLog, record *replayRecord) []replyReport {
+	var replies []replyReport
+	for i := range log.replies {
+		entry := &log.replies[i]
+		r := entry.Reply
+		report := replyReport{Session: r.Session, At: utcText(r.At), Issue: r.Issue, From: r.From, Text: r.Text, Delivered: entry.Delivered, Why: entry.Why, arrived: entry.At}
+		if !entry.Delivered {
+			replies = append(replies, report)
+			continue
+		}
+		report.ArrivedAt = utcText(entry.At)
+		report.Held = entry.Held
+		var newest *envoySend
+		for j := range log.sends {
+			s := &log.sends[j]
+			if s.Recording == r.Session && s.Reply != envoy.ReplyNone && (s.Target == r.From || s.Holder == r.From) && !s.At.After(entry.At) && (newest == nil || !s.At.Before(newest.At)) {
+				newest = s
+			}
+		}
+		if newest != nil {
+			report.DrySend = newest.EventID
+		} else {
+			report.Why = fmt.Sprintf("no dry send went to %s before it arrived", r.From)
+		}
+		replies = append(replies, report)
+	}
+	return replies
 }
 
 // ofRecording is the entries of items kept while session played (or after it,
@@ -411,69 +416,42 @@ func inAnySpan(spans map[*corpusRequest][2]time.Time, at time.Time) bool {
 	return false
 }
 
-// ownerAt is the request of session whose span holds at, a time of the
-// playback's clock, else the newest whose span began before it.
-func ownerAt(requests []*corpusRequest, spans map[*corpusRequest][2]time.Time, session string, at time.Time) *corpusRequest {
-	var newest *corpusRequest
-	for _, req := range requests {
-		span, ok := spans[req]
-		if !ok || req.Session != session || at.Before(span[0]) {
-			continue
-		}
-		if at.Before(span[1]) {
-			return req
-		}
-		if newest == nil || span[0].After(spans[newest][0]) {
-			newest = req
-		}
-	}
-	return newest
-}
-
-// ownerStored is the newest request of session that began by at, a stored
-// time: the owner of a reply too late to be mapped.
-func ownerStored(requests []*corpusRequest, session string, at time.Time) *corpusRequest {
-	var newest *corpusRequest
-	for _, req := range requests {
-		if req.Session == session && !req.From.After(at) && (newest == nil || req.From.After(newest.From)) {
-			newest = req
-		}
-	}
-	return newest
-}
-
 // describe writes what run saw in its span, its times after to.
-func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, ledger *ledgerOutcome, session string) {
+func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, acts []actReport, replies []replyReport, session string) {
 	after := func(t time.Time) float64 { return math.Round(t.Sub(to).Seconds()*1000) / 1000 }
-	for i := range ledger.questions {
-		q := &ledger.questions[i]
-		if q.SessionID != session || !run.holds(q.AskedAt) {
-			continue
+	for _, s := range log.segments {
+		if s.Session == session && run.holds(s.At) {
+			r.Heard = append(r.Heard, heardReport{AfterTo: after(s.At), Speaker: s.Speaker, Text: s.Text})
 		}
-		heard := heardReport{AfterTo: after(q.AskedAt), Heard: q.Heard, Vendor: q.VendorWording, Outcome: string(q.Outcome), IssueKey: q.IssueKey, Answer: q.Answer, TookMS: q.Took.Milliseconds()}
-		if q.FirstAudio != nil {
-			ms := q.FirstAudio.Milliseconds()
-			heard.FirstAudioMS = &ms
-		}
-		r.Heard = append(r.Heard, heard)
 	}
 	for _, c := range log.dispatch {
 		if run.holds(c.At) && c.Recording == session {
 			r.Dispatch = append(r.Dispatch, dispatchReport{AfterTo: after(c.At), Method: c.Method, Argument: c.Argument, TookMS: c.Took.Milliseconds(), Error: c.Err})
 		}
 	}
-	for _, l := range run.lookups {
+	for i := range run.lookups {
+		l := &run.lookups[i]
 		if run.holds(l.At) {
-			r.Envoy = append(r.Envoy, envoyReport{AfterTo: after(l.At), Call: "lookup", Session: l.Session, State: string(l.State), Title: l.Title, Error: l.Err})
+			of := l.Session
+			if l.Holder != "" {
+				of += " held by " + l.Holder
+			}
+			r.Envoy = append(r.Envoy, envoyReport{AfterTo: after(l.At), Call: l.Call, Session: of, State: string(l.State), Title: l.Title, Error: l.Err})
 		}
 	}
 	for i := range run.sends {
 		s := &run.sends[i]
 		if run.holds(s.At) {
-			r.Envoy = append(r.Envoy, envoyReport{AfterTo: after(s.At), Call: "send", Act: s.act(), Session: s.Target, Text: s.Text, Dry: true, EventID: s.EventID, State: string(s.State)})
+			r.Envoy = append(r.Envoy, envoyReport{AfterTo: after(s.At), Call: s.kind(), Act: s.act(), Session: s.Target, Text: s.Text, Dry: true, EventID: s.EventID, State: string(s.State)})
 		}
 	}
 	sort.SliceStable(r.Envoy, func(a, b int) bool { return r.Envoy[a].AfterTo < r.Envoy[b].AfterTo })
+	for i := range acts {
+		if a := acts[i]; a.Session == session && run.holds(a.at) {
+			a.AfterTo = after(a.at)
+			r.Acts = append(r.Acts, a)
+		}
+	}
 	for i := range run.spoken {
 		s := &run.spoken[i]
 		at := s.Played
@@ -481,19 +459,12 @@ func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, 
 			at = s.At
 		}
 		if run.holds(at) {
-			r.Spoken = append(r.Spoken, spokenReport{AfterTo: after(at), Mode: s.Mode.String(), Text: s.Text, State: s.state()})
+			r.Spoken = append(r.Spoken, spokenReport{AfterTo: after(at), Text: s.Text, State: s.state()})
 		}
 	}
-	for i := range log.replies {
-		entry := &log.replies[i]
-		if entry.Delivered && entry.Reply.Session == session && run.holds(entry.At) {
-			r.Held.Delivered = append(r.Held.Delivered, newReplyReport(&entry.Reply, entry))
-		}
-	}
-	for i := range run.tasks {
-		task := &run.tasks[i]
-		if task.SpokenAt != nil && run.holds(*task.SpokenAt) {
-			r.Held.Spoken = append(r.Held.Spoken, heldSpoken{AfterTo: after(*task.SpokenAt), Task: task.ID, IssueKey: task.IssueKey})
+	for i := range replies {
+		if reply := &replies[i]; reply.Delivered && reply.Session == session && run.holds(reply.arrived) {
+			r.Replies = append(r.Replies, *reply)
 		}
 	}
 	for _, e := range log.timings {
@@ -507,7 +478,7 @@ func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, 
 
 // judgeInput is what the judge reads of the request: the room's words, the
 // transcript of the judgeContext before from, and what the report says
-// Wispr said, whether each text played, and what it did.
+// Wispr said, whether each speech played, and what it did.
 func (r *requestReport) judgeInput(req *corpusRequest, log *replayLog, from time.Time) *judgeInput {
 	in := &judgeInput{Said: req.Said, Outcomes: req.Outcomes, Facts: req.Facts, Note: req.Note}
 	for _, s := range log.segments {
@@ -516,7 +487,7 @@ func (r *requestReport) judgeInput(req *corpusRequest, log *replayLog, from time
 		}
 	}
 	for _, s := range r.Spoken {
-		in.Spoken = append(in.Spoken, fmt.Sprintf("%+.2f s %s (%s): %s", s.AfterTo, s.Mode, s.State, s.Text))
+		in.Spoken = append(in.Spoken, fmt.Sprintf("%+.2f s (%s): %s", s.AfterTo, s.State, s.Text))
 	}
 	for _, c := range r.Dispatch {
 		in.Did = append(in.Did, fmt.Sprintf("%+.2f s Dispatch %s %s", c.AfterTo, c.Method, c.Argument))
@@ -524,23 +495,12 @@ func (r *requestReport) judgeInput(req *corpusRequest, log *replayLog, from time
 	for i := range r.Envoy {
 		in.Did = append(in.Did, r.Envoy[i].line())
 	}
+	for i := range r.Acts {
+		if a := &r.Acts[i]; a.Kind == "write" {
+			in.Did = append(in.Did, a.line())
+		}
+	}
 	return in
-}
-
-func newTaskReport(t *storage.VoiceTask) taskReport {
-	report := taskReport{ID: t.ID, SessionID: t.SessionID, IssueKey: t.IssueKey, Holder: t.Holder, State: string(t.State), AskedAt: utcText(t.AskedAt), AnswerWritten: t.AnswerWritten}
-	if t.SpokenAt != nil {
-		report.SpokenAt = utcText(*t.SpokenAt)
-	}
-	return report
-}
-
-func newReplyReport(r *corpusReply, entry *replyEntry) replyReport {
-	report := replyReport{Session: r.Session, At: utcText(r.At), Issue: r.Issue, From: r.From, Text: r.Text, Delivered: entry.Delivered, Task: entry.Task, AsFrom: entry.AsFrom, How: entry.How, Why: entry.Why}
-	if entry.Delivered {
-		report.ReplayedAt = utcText(entry.At)
-	}
-	return report
 }
 
 func utcText(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }

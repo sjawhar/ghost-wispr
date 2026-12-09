@@ -22,6 +22,35 @@ import (
 // are wall times, a few milliseconds off.
 const roomOverlapMax = time.Second
 
+// roomBuffer is the audio of one write to the loopback's playback: the
+// microphone's buffer (main.go opens the microphone at a quarter of its
+// rate).
+const roomBuffer = 250 * time.Millisecond
+
+// replayAudioRule is the rule the report's header states for the room audio.
+const replayAudioRule = "each session's recordings play into the loopback's device 1 in real time, in 250 ms buffers, each once its first sample's time has come, a late one at once and none skipped: a recording's first sample is its own session's start on the recording's clock (a merged session plays each source's recording from that source's start); a span a segment deletion cut out of it is silence where it was; an MP3's encoder delay and padding are trimmed; between and past recordings, silence. What reaches the voice is the unit's own capture, transcription, wake and gating"
+
+// loadRoomAudios is each session's room audio, or why the voice cannot hear
+// one (problem, a refusal), or why it could not be read: the voice decides
+// from the room's audio, so a session without its recording does not play.
+func loadRoomAudios(ctx context.Context, sessions []*replaySession, file string, env *roomEnv) (audios map[string]*roomAudio, problem string, err error) {
+	if file != "" && len(sessions) != 1 {
+		return nil, "--audio: give it with one --session, the export it is the recording of", nil
+	}
+	audios = map[string]*roomAudio{}
+	for _, s := range sessions {
+		a, why, err := sessionRoomAudio(ctx, s, file, env)
+		if err != nil {
+			return nil, "", fmt.Errorf("session %s's recording: %w", s.ID, err)
+		}
+		if why != "" {
+			return nil, fmt.Sprintf("session %s: the voice hears the room's audio, and %s", s.ID, why), nil
+		}
+		audios[s.ID] = a
+	}
+	return audios, "", nil
+}
+
 // roomEnv is where a replay finds a session's recordings: the unit's
 // database and audio folder, which it reads only; the replay's scratch
 // folder, which holds a recording read from Drive until the replay ends; and
@@ -336,5 +365,84 @@ func (r *roomReader) close() {
 		if s != nil {
 			_ = s.close()
 		}
+	}
+}
+
+// duration is how long the timeline plays.
+func (a *roomAudio) duration() time.Duration { return samplesDuration(a.length, a.rate) }
+
+// describe is the room audio as the report names it, each merge overlap
+// with it, and the stretch of it that played: from from, for played, with
+// the silence fed past its end.
+func (a *roomAudio) describe(from, played time.Duration) string {
+	var names []string
+	cuts := 0
+	for _, f := range a.files {
+		names = append(names, f.path)
+		cuts += len(f.cuts)
+	}
+	text := fmt.Sprintf("%s: %d Hz, %.1f s from %s", strings.Join(names, ", "), a.rate, a.duration().Seconds(), utcText(a.startedAt))
+	if cuts > 0 {
+		text += fmt.Sprintf(", %d cuts back in place as silence", cuts)
+	}
+	for _, f := range a.files {
+		if f.shift > 0 {
+			text += fmt.Sprintf("; an overlap: %s begins %.2f s before the recording before it ends, by its session's start, so it and session %s's segments play %.2f s late, clock uncertain", filepath.Base(f.path), f.shift.Seconds(), f.owner, f.shift.Seconds())
+		}
+	}
+	if a.note != "" {
+		text += "; " + a.note
+	}
+	if played <= 0 {
+		return text
+	}
+	to := from + played
+	if from < a.duration() {
+		text += fmt.Sprintf("; played from %.2f s to %.2f s of it", from.Seconds(), min(to, a.duration()).Seconds())
+	}
+	if silence := to - max(from, a.duration()); silence > 0 {
+		text += fmt.Sprintf("; %.2f s of silence past its end", silence.Seconds())
+	}
+	return text
+}
+
+// feed plays the timeline from from into w on clock, as the room said it:
+// one roomBuffer at a time, buffer k at start + k roomBuffers, once its first
+// sample's time has come, so the playback device plays each as the room said
+// it. A buffer that comes due while the device holds the one before goes at
+// once when it returns, and none is skipped: what the room said all plays,
+// a stall late. Nothing is written ahead of its time: the loopback's device
+// 0, which the unit's capture code reads, fills the tap's ring as it plays.
+// Past the timeline's end it writes silence, a quiet room. It writes no
+// buffer due at or past until after start, and stops when ctx ends, or when
+// a recording cannot be read. It returns how much of the timeline, from
+// from, it wrote.
+func (a *roomAudio) feed(ctx context.Context, clock replayClock, w io.Writer, from, until time.Duration, start time.Time) (played time.Duration, err error) {
+	n := int(roomBuffer.Seconds() * float64(a.rate))
+	if n <= 0 {
+		return 0, nil
+	}
+	r := a.reader()
+	defer r.close()
+	first := int(math.Round(from.Seconds() * float64(a.rate)))
+	pcm, buf := make([]int16, n), make([]byte, 2*n)
+	for k := 0; ; k++ {
+		due := time.Duration(k) * roomBuffer
+		if due >= until {
+			return played, nil
+		}
+		if err := clock.Sleep(ctx, start.Add(due).Sub(clock.Now())); err != nil {
+			return played, nil
+		}
+		if err := r.samples(first+k*n, pcm); err != nil {
+			return played, err
+		}
+		for i, v := range pcm {
+			buf[2*i], buf[2*i+1] = byte(v), byte(uint16(v)>>8)
+		}
+		if _, err := w.Write(buf); err != nil {
+			return played, err
+		}
+		played = due + roomBuffer
 	}
 }
