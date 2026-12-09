@@ -183,9 +183,12 @@ type SpeechEvent struct {
 // speech another playback started (SpeechEvent.Owner names that one's
 // owner): audio queued while a speech is under way joins it, and has no
 // start of its own. It comes once for each playback and speech it joined,
-// after that speech's end, in the order the speech first took each. A
-// playback whose audio no speech that started took, as one cut before its
-// first frame, has no JoinEvent, as it has no SpeechEvent.
+// after that speech's end, in the order the speech first took each, and only
+// once the stream took a frame that holds the playback's audio, before any
+// Cancel of its input came, as a speech's start does. A playback whose audio
+// no frame the stream took holds, as one cut before its first frame or whose
+// first frame the stream refused, has no JoinEvent, as it has no
+// SpeechEvent.
 type JoinEvent struct {
 	Input  string
 	Speech uint64 // the speech it joined (SpeechEvent.Speech)
@@ -373,10 +376,10 @@ type outputInput struct {
 	// (SpeechEvent.Speech).
 	speech uint64
 	// starter is the playback whose audio started the speech under way, and
-	// joined the owners of the other playbacks whose audio it took, in the
-	// order it first took each (JoinEvent).
+	// joins the other playbacks whose audio it took, in the order it first
+	// took each (JoinEvent).
 	starter *Playback
-	joined  []any
+	joins   []pendingJoin
 
 	// takenFrame is the newest frame with its speech's audio that the
 	// stream has taken (wrote), and takenAt when. A speech ends once the
@@ -388,7 +391,7 @@ type outputInput struct {
 	endPending bool
 	endFrame   uint64
 	endEvent   SpeechEvent
-	endJoined  []any // the pending end's joined owners (JoinEvent)
+	endJoins   []pendingJoin // the pending end's joins (JoinEvent)
 	// audioTo is the stream position just past the speech's last audio: past
 	// where its last queued sample lands, after the resampler's delay, or
 	// past its last audible sample, the filter's response to that audio, if
@@ -453,6 +456,26 @@ func (p *playedTime) addHeld(v uint32) {
 type segment struct {
 	pb *Playback
 	n  int
+}
+
+// pendingJoin is a playback that joined a speech (JoinEvent): its owner, the
+// frame that holds its first sample in the speech, and whether the stream
+// took that frame before a Cancel came, which reports it.
+type pendingJoin struct {
+	owner any
+	frame uint64
+	taken bool
+}
+
+// takeJoins marks taken each of joins whose frame the stream took with frame
+// seq, at at, unless a Cancel came before (cancelled at cancelAt), as a
+// speech's start is (wrote).
+func takeJoins(joins []pendingJoin, seq uint64, cancelled bool, cancelAt, at time.Time) {
+	for i := range joins {
+		if j := &joins[i]; !j.taken && j.frame <= seq && (!cancelled || cancelAt.After(at)) {
+			j.taken = true
+		}
+	}
 }
 
 // Playback is one writer's audio on an input, such as one spoken answer. Its
@@ -954,10 +977,10 @@ func (in *outputInput) pull() (float32, *Playback) {
 	pb.pending--
 	if pb.speech != in.speech {
 		// The playback's first sample in this speech: a playback that did
-		// not start the speech joined it.
+		// not start the speech joined it, once the stream takes this frame.
 		pb.speech = in.speech
 		if pb != in.starter {
-			in.joined = append(in.joined, pb.owner)
+			in.joins = append(in.joins, pendingJoin{owner: pb.owner, frame: in.seq})
 		}
 	}
 	pb.played.add(in.rate, 1)
@@ -1530,9 +1553,13 @@ func (o *Output) wrote(seq uint64, at time.Time, atMono int64) (timing bool) {
 		if in.takenFrame < in.lastFrame && in.lastFrame <= seq {
 			in.takenFrame, in.takenAt, in.takenMono = in.lastFrame, now, atMono
 		}
+		// A join is the speech's once the stream took its frame, as a start
+		// is: the pending end's first, then the speech under way's.
 		if in.endPending && in.endFrame <= seq {
+			takeJoins(in.endJoins, seq, false, time.Time{}, at)
 			o.emitEndLocked(in, now, atMono)
 		}
+		takeJoins(in.joins, seq, in.cancelled, in.cancelAt, at)
 		// A speech whose first audio the stream took before a Cancel came
 		// started, however late the mixer records it; one Cancel cut while
 		// the stream held that audio never started.
@@ -1558,10 +1585,12 @@ func (o *Output) emitEndLocked(in *outputInput, at time.Time, atMono int64) {
 		e.At, e.AtMono = in.startedAt, in.startedMono
 	}
 	o.emit(&e)
-	for _, owner := range in.endJoined {
-		o.joins = append(o.joins, JoinEvent{Input: e.Input, Speech: e.Speech, Owner: owner})
+	for _, j := range in.endJoins {
+		if j.taken {
+			o.joins = append(o.joins, JoinEvent{Input: e.Input, Speech: e.Speech, Owner: j.owner})
+		}
 	}
-	in.endJoined = nil
+	in.endJoins = nil
 }
 
 // mixFrame mixes the inputs' next frame into frame, the call inputs' with
@@ -1607,7 +1636,7 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 			var started any
 			if queued && !in.speaking {
 				started = in.segments[0].pb.owner
-				in.starter, in.joined = in.segments[0].pb, nil
+				in.starter, in.joins = in.segments[0].pb, nil
 				o.speeches++
 				in.speech = o.speeches
 			}
@@ -1799,7 +1828,7 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 	// end either.
 	if !in.startPending {
 		in.endEvent = SpeechEvent{Input: in.name, Speech: in.speech, Played: in.spoken.total(), Cancelled: cancelled, Owner: in.owner}
-		in.endJoined = in.joined
+		in.endJoins = in.joins
 		if !cancelled && in.endClock.position == in.audioTo && in.endClock.confirmed {
 			in.endEvent.AudibleEnd = in.endClock.at
 			in.endEvent.AudibleEndMono = in.endClock.mono
@@ -1815,7 +1844,7 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 		}
 	}
 	in.speaking, in.startPending, in.cancelled, in.cancelAt, in.cut, in.spoken, in.quietAt, in.owner = false, false, false, time.Time{}, false, playedTime{}, time.Time{}, nil
-	in.starter, in.joined = nil, nil
+	in.starter, in.joins = nil, nil
 	in.endClock = speechEndClock{}
 	in.audiblePending = false
 	if in.unsettled != nil {
