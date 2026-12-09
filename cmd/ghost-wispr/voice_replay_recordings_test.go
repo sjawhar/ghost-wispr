@@ -297,16 +297,24 @@ func TestARemovedRecordingIsReadFromDrive(t *testing.T) {
 	})
 }
 
-// keptDownload is Drive in the erase test: each recording it downloads, it
+// keptDownload is Drive in the erase tests: each recording it downloads, it
 // holds open, as a reader of the device's blocks could, so the test reads
-// what the replay left in the file's blocks once its name is gone.
+// what the replay left in the file's blocks once its name is gone. The
+// download of failName writes the first half of the recording, then fails
+// as an interrupted one does.
 type keptDownload struct {
 	*deletionDriveFake
-	held []*os.File
+	failName string
+	held     []*os.File
 }
 
-func (d *keptDownload) DownloadRecording(ctx context.Context, folder, name, destination string) error {
-	if err := d.deletionDriveFake.DownloadRecording(ctx, folder, name, destination); err != nil {
+func (d *keptDownload) DownloadRecording(_ context.Context, _, name, destination string) error {
+	d.downloaded = append(d.downloaded, name)
+	data := d.downloads[name]
+	if name == d.failName {
+		data = data[:len(data)/2]
+	}
+	if err := os.WriteFile(destination, data, 0o600); err != nil {
 		return err
 	}
 	f, err := os.Open(destination)
@@ -314,7 +322,66 @@ func (d *keptDownload) DownloadRecording(ctx context.Context, folder, name, dest
 		return err
 	}
 	d.held = append(d.held, f)
+	if name == d.failName {
+		return context.Canceled
+	}
 	return nil
+}
+
+// TestAReplayWhoseDownloadFailsErasesItsPartialCopy fails if the part of a
+// recording a replay's failed download wrote into its scratch folder is
+// only unlinked when the restore gives it up, its audio left in the file's
+// blocks: it must read as zeros through a descriptor held on it, and the
+// replay must stop, its recording unread, and leave nothing in its
+// temporary folder. The instrument's check: the held copy holds bytes.
+func TestAReplayWhoseDownloadFailsErasesItsPartialCopy(t *testing.T) {
+	_, recognizerURL := startFakeRecognizer(t)
+	configPath, dir, _, saved := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
+	raw, err := os.ReadFile(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := recordingname.FileName(saved)
+	source := &keptDownload{deletionDriveFake: &deletionDriveFake{files: []*drive.File{{Name: name, MimeType: "audio/wav"}}, downloads: map[string][]byte{name: raw}}, failName: name}
+	if err := os.Remove(saved); err != nil {
+		t.Fatal(err)
+	}
+	unit, err := storage.NewSQLiteStore(filepath.Join(dir, "ghost-wispr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unit.DB().Exec(`UPDATE sessions SET audio_path = '', audio_removed_at = ?, gdrive_folder_id = 'folder-1', sync_state = ?, sync_status = ? WHERE id = ?`,
+		loopStart.Add(time.Hour).Format(time.RFC3339Nano), storage.SyncStateSynced, storage.SyncSynced, loopSession); err != nil {
+		t.Fatal(err)
+	}
+	if err := unit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	deps := &replayDeps{tail: time.Millisecond, loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of, speak: &replayTestSpeaker{},
+		openDrive: func(context.Context) (deletionRecordingSource, error) { return source, nil }}
+	var stdout, stderr cliOutput
+	code := runVoiceReplay(t.Context(), []string{"--session", loopSession, "--corpus", loopCorpus(t), "--engine", "gptlive", "--backend-model", "gpt-6-luna", "--dry-run-acts"}, configPath, deps, &stdout, &stderr)
+	if len(source.held) != 1 {
+		t.Fatalf("exit %d: the replay downloaded %d recordings, want 1\nstderr %s", code, len(source.held), stderr.String())
+	}
+	defer func() { _ = source.held[0].Close() }()
+	left, err := io.ReadAll(io.NewSectionReader(source.held[0], 0, int64(len(raw))))
+	switch {
+	case err != nil:
+		t.Fatal(err)
+	case len(left) == 0:
+		t.Fatal("the partial copy held no bytes: the test cannot see its blocks")
+	case len(bytes.Trim(left, "\x00")) != 0:
+		t.Errorf("exit %d: the replay's partial copy holds %d bytes not zero once it is gone; want it erased", code, len(bytes.Trim(left, "\x00")))
+	}
+	if code == 0 {
+		t.Errorf("exit 0; want the replay to stop, its recording unread\nstdout %s", stdout.String())
+	}
+	if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
+		t.Errorf("the replay left %v in its temporary folder (%v)", entries, err)
+	}
 }
 
 // heldFile is a file of the replay's scratch folder, held open by the test

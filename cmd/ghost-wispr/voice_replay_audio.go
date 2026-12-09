@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/erase"
 	"github.com/sjawhar/ghost-wispr/internal/recording"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
@@ -178,10 +179,11 @@ func sessionRecordingPaths(ctx context.Context, s *replaySession, unit storage.R
 		return nil, "", "", fmt.Errorf("open Drive for what the unit no longer keeps: %w", err)
 	}
 	// The recordings on the unit go by their own paths, so the restore keeps
-	// them; the others go by name, so what it reads lands in the scratch.
+	// them; the others go by name, so what it reads lands in the scratch,
+	// and each copy it gives up is erased (replayDownloads).
 	restore := *row
 	restore.AudioPath = strings.Join(append(present, missing...), ",")
-	set, err := restoreDeletionRecordings(ctx, unit, &restore, env.scratch, drive, "")
+	set, err := restoreDeletionRecordings(ctx, unit, &restore, env.scratch, replayDownloads{drive}, "")
 	if err != nil {
 		return nil, "", fmt.Sprintf("session %s's recording is not on the unit, and Drive gave none: %v", s.ID, err), nil
 	}
@@ -189,6 +191,30 @@ func sessionRecordingPaths(ctx context.Context, s *replaySession, unit storage.R
 		return nil, "", fmt.Sprintf("session %s's recording was removed from the unit, and its Drive folder holds none", s.ID), nil
 	}
 	return set.Paths, fmt.Sprintf("%d of its recordings read from Drive into the replay's scratch folder", len(set.Downloaded)), "", nil
+}
+
+// replayDownloads is the replay's Drive. What it reads are whole copies of a
+// meeting's recording in the replay's scratch folder, so each copy a
+// restore gives up, and the partial copy a download that fails leaves, is
+// erased (erase.Remove), never only unlinked as the unit's segment
+// deletions unlink their copies.
+type replayDownloads struct{ deletionRecordingSource }
+
+func (replayDownloads) discardDownload(path string) error { return erase.Remove(path) }
+
+// partialDiscarder is a source whose download can remove its own partial
+// copy as the caller asks, as gdrive.Syncer's does.
+type partialDiscarder interface {
+	DownloadRecordingDiscarding(ctx context.Context, folderID, name, destination string, discard func(path string) error) error
+}
+
+// DownloadRecording downloads name as the source does, the partial copy of
+// a download that fails erased when the source can erase it.
+func (d replayDownloads) DownloadRecording(ctx context.Context, folderID, name, destination string) error {
+	if s, ok := d.deletionRecordingSource.(partialDiscarder); ok {
+		return s.DownloadRecordingDiscarding(ctx, folderID, name, destination, erase.Remove)
+	}
+	return d.deletionRecordingSource.DownloadRecording(ctx, folderID, name, destination)
 }
 
 // roomAudio is a session's room audio as a replay plays it: its recordings

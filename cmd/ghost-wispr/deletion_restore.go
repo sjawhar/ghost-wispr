@@ -21,13 +21,17 @@ import (
 // Each entry of the session's audio path is read where recording.Resolve
 // finds it (as written, then in audioDir), so the recording spliced is the one
 // the app plays and syncs; one found in neither place is restored into
-// audioDir.
+// audioDir. A download it gives up goes as source discards its downloads
+// (discarderOf).
 func restoreDeletionRecordings(ctx context.Context, guard recordingRestoreGuard, session *storage.Session, audioDir string, source deletionRecordingSource, allowPrecutRecording string) (deletionRecordingSet, error) {
 	set := deletionRecordingSet{}
+	discard := discarderOf(source)
 	keepDownloads := false
 	defer func() {
 		if !keepDownloads {
-			removeFiles(set.Downloaded)
+			for _, path := range set.Downloaded {
+				_ = discard(path)
+			}
 		}
 	}()
 
@@ -155,15 +159,15 @@ func restoreDeletionRecordings(ctx context.Context, guard recordingRestoreGuard,
 			sourceID = session.ID
 		}
 		if err := downloadDriveRecording(ctx, guard, sourceID, folderID, source, driveFiles[name], staged, path, recordingname.FileName(path), filepath.Base(path) == allowPrecutRecording); err != nil {
-			_ = os.Remove(staged)
+			_ = discard(staged)
 			return deletionRecordingSet{}, err
 		}
 		if err := os.Rename(staged, path); err != nil {
-			_ = os.Remove(staged)
+			_ = discard(staged)
 			return deletionRecordingSet{}, fmt.Errorf("install restored recording %s: %w", path, err)
 		}
 		if err := syncRecordingDirectory(path); err != nil {
-			_ = os.Remove(path)
+			_ = discard(path)
 			return deletionRecordingSet{}, err
 		}
 		set.Paths = append(set.Paths, path)
@@ -171,6 +175,24 @@ func restoreDeletionRecordings(ctx context.Context, guard recordingRestoreGuard,
 	}
 	keepDownloads = true
 	return set, nil
+}
+
+// downloadDiscarder is a recording source whose downloads a restore erases
+// when it gives one up (discardDownload), rather than unlinks: the replay's
+// (replayDownloads), whose downloads are whole copies of a meeting's audio
+// in its scratch folder.
+type downloadDiscarder interface {
+	discardDownload(path string) error
+}
+
+// discarderOf is how a restore removes a download of source it gives up: as
+// source discards it (downloadDiscarder), or unlinked, as the unit's segment
+// deletions remove the copies they download (removeFiles).
+func discarderOf(source deletionRecordingSource) func(path string) error {
+	if d, ok := source.(downloadDiscarder); ok {
+		return d.discardDownload
+	}
+	return os.Remove
 }
 
 func downloadDriveRecording(ctx context.Context, guard recordingRestoreGuard, sessionID, folderID string, source deletionRecordingSource, files []*drive.File, destination, recordingPath, driveName string, allowPrecut bool) error {
@@ -194,11 +216,11 @@ func downloadDriveRecording(ctx context.Context, guard recordingRestoreGuard, se
 	if cut && !allowPrecut {
 		hash, err := recordingname.SHA256(destination)
 		if err != nil {
-			_ = os.Remove(destination)
+			_ = discarderOf(source)(destination)
 			return fmt.Errorf("hash restored recording %s: %w", destination, err)
 		}
 		if hash != expected {
-			_ = os.Remove(destination)
+			_ = discarderOf(source)(destination)
 			return fmt.Errorf("refuse restored recording %s: SHA-256 %q does not match the latest cut hash %q", destination, hash, expected)
 		}
 	}

@@ -125,8 +125,17 @@ func (s *Syncer) ListFolderFiles(ctx context.Context, folderID string) ([]*drive
 	return files, nil
 }
 
-// DownloadRecording finds name in folderID and atomically writes it to destination.
+// DownloadRecording finds name in folderID and atomically writes it to
+// destination. A download that fails unlinks the partial copy it wrote
+// beside destination (DownloadRecordingDiscarding).
 func (s *Syncer) DownloadRecording(ctx context.Context, folderID, name, destination string) error {
+	return s.DownloadRecordingDiscarding(ctx, folderID, name, destination, os.Remove)
+}
+
+// DownloadRecordingDiscarding is DownloadRecording with discard, how the
+// partial copy beside destination of a download that fails is removed: a
+// caller whose copies must not stay in the file's blocks erases it.
+func (s *Syncer) DownloadRecordingDiscarding(ctx context.Context, folderID, name, destination string, discard func(path string) error) error {
 	files, err := s.ListFolderFiles(ctx, folderID)
 	if err != nil {
 		return err
@@ -150,7 +159,7 @@ func (s *Syncer) DownloadRecording(ctx context.Context, folderID, name, destinat
 	keepTemp := false
 	defer func() {
 		if !keepTemp {
-			_ = os.Remove(tempPath)
+			_ = discard(tempPath)
 		}
 	}()
 	response, err := s.service.Files.Get(recording.Id).SupportsAllDrives(true).Context(ctx).Download()
