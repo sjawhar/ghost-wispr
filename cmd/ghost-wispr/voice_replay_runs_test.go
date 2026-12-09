@@ -3,6 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -147,5 +151,168 @@ func TestEachVoiceAndModelIsARun(t *testing.T) {
 				t.Errorf("%s: exit %d, stderr %q; want exit 2, its first line naming %s", fmt.Sprint(c.args), code, stderr.String(), c.problem)
 			}
 		})
+	}
+}
+
+// judgeWire is a model provider of every wire API the judge can speak, at
+// one URL: OpenAI's chat completions, Anthropic's messages, and Gemini's
+// generateContent, on Vertex AI (a path in a project) and on the Gemini
+// API. It answers each call with the judge's verdict, and keeps the body of
+// each request by its API.
+type judgeWire struct {
+	t      *testing.T
+	mu     sync.Mutex
+	bodies map[string]map[string]any // by API: openai, anthropic, vertex, gemini
+}
+
+func startJudgeWire(t *testing.T) (*judgeWire, string) {
+	t.Helper()
+	w := &judgeWire{t: t, bodies: map[string]map[string]any{}}
+	srv := httptest.NewServer(w)
+	t.Cleanup(srv.Close)
+	return w, srv.URL
+}
+
+func (w *judgeWire) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	const verdict = `{"useful": true, "why": "It said the tap merged."}`
+	raw, err := io.ReadAll(r.Body)
+	var body map[string]any
+	if err == nil {
+		err = json.Unmarshal(raw, &body)
+	}
+	if err != nil {
+		w.t.Errorf("%s: the request body is no JSON object (%v): %s", r.URL.Path, err, raw)
+	}
+	var api string
+	var answer any
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+		api = config.APIOpenAI
+		answer = map[string]any{"id": "c-1", "object": "chat.completion", "model": "judge", "choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": verdict}, "finish_reason": "stop"}}}
+	case strings.HasSuffix(r.URL.Path, "/messages"):
+		api = config.APIAnthropic
+		answer = map[string]any{"id": "m-1", "type": "message", "role": "assistant", "model": "judge", "content": []any{map[string]any{"type": "text", "text": verdict}}, "stop_reason": "end_turn", "usage": map[string]any{"input_tokens": 1, "output_tokens": 1}}
+	case strings.HasSuffix(r.URL.Path, ":generateContent"):
+		api = config.APIGemini
+		if strings.Contains(r.URL.Path, "/projects/") {
+			api = config.APIVertex
+		}
+		answer = map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"role": "model", "parts": []any{map[string]any{"text": verdict}}}}}}
+	default:
+		w.t.Errorf("the judge called %s, which no API of the judge's has", r.URL.Path)
+		http.NotFound(rw, r)
+		return
+	}
+	w.mu.Lock()
+	w.bodies[api] = body
+	w.mu.Unlock()
+	rw.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(rw).Encode(answer)
+}
+
+func (w *judgeWire) body(api string) (map[string]any, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	body, ok := w.bodies[api]
+	return body, ok
+}
+
+// TestTheJudgeAsksAtTemperatureZero fails if the replay's judge, built as a
+// replay builds it from the unit's config, does not send temperature 0 in
+// its call on each provider that takes one: Anthropic's Messages API,
+// Vertex AI and the Gemini API. It also fails if the judge sends any
+// temperature on an OpenAI API provider, where the model gateway's
+// reasoning models refuse every temperature but 1, or gives no verdict.
+func TestTheJudgeAsksAtTemperatureZero(t *testing.T) {
+	wire, url := startJudgeWire(t)
+	configPath := firstAudioUnitAt(t, fakeURLs{vertex: url}, "")
+	addProvider(t, configPath, fmt.Sprintf("judge-openai: {api: openai, url: %q, auth: {kind: api_key, env: REPLAY_TEST_JUDGE_KEY}}", url+"/v1"))
+	addProvider(t, configPath, fmt.Sprintf("judge-anthropic: {api: anthropic, url: %q, auth: {kind: api_key, env: REPLAY_TEST_JUDGE_KEY}}", url))
+	addProvider(t, configPath, fmt.Sprintf("judge-gemini: {api: gemini, url: %q, auth: {kind: api_key, env: REPLAY_TEST_JUDGE_KEY}}", url))
+	store, _, err := loadRuntimeConfig(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.Get()
+	for _, c := range []struct {
+		api, judge string
+		zero       bool // false: no temperature at all
+	}{
+		{config.APIAnthropic, "judge-anthropic/claude-judge", true},
+		{config.APIVertex, "vertex/gemini-judge", true},
+		{config.APIGemini, "judge-gemini/gemini-judge", true},
+		{config.APIOpenAI, "judge-openai/claude-judge", false},
+	} {
+		t.Run(c.api, func(t *testing.T) {
+			judge, err := newReplayJudge(&cfg, c.judge, []string{config.VoiceEngineGPTLive})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := judge.judge(t.Context(), &judgeInput{Said: "Wispr, is the tap merged?", Spoken: []string{"+1.00 s (played): PR 80 merged the tap."}, Outcomes: []corpusOutcome{{Answer: true}}})
+			if err != nil || !got.Useful {
+				t.Fatalf("the judge's verdict %+v (%v), want useful", got, err)
+			}
+			body, ok := wire.body(c.api)
+			if !ok {
+				t.Fatalf("the judge sent nothing on the %s API", c.api)
+			}
+			value, sent := body["temperature"]
+			if generation, isMap := body["generationConfig"].(map[string]any); !sent && isMap {
+				value, sent = generation["temperature"]
+			}
+			switch {
+			case c.zero && !sent:
+				t.Errorf("the judge sent no temperature on the %s API; want 0", c.api)
+			case c.zero:
+				if f, isNumber := value.(float64); !isNumber || math.Abs(f) > 1e-9 {
+					t.Errorf("the judge sent temperature %v on the %s API; want 0", value, c.api)
+				}
+			case sent:
+				t.Errorf("the judge sent temperature %v on the OpenAI API, whose reasoning models refuse it; want none", value)
+			}
+		})
+	}
+}
+
+// TestASharedMakerIsNamedBesideItsScore fails if a run that compares a
+// think model of the judge's maker (Google's, as google/gemini-3.5-flash is
+// in v16's run) is refused, or if the report, the --json document and the
+// text alike, does not name that maker beside that run's score; or if it
+// names one beside a run whose model the judge's maker does not make.
+func TestASharedMakerIsNamedBesideItsScore(t *testing.T) {
+	endpoint, _ := startJudgeEndpoint(t, `{"useful": true, "why": "It stayed silent, as asked."}`)
+	configPath := firstAudioUnit(t, playUnit)
+	addJudgeProvider(t, configPath, endpoint)
+	session, recording, now := playedExport(t)
+	corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
+		map[string]any{"id": "1", "session": "S1", "from": now.Add(-time.Second), "to": now, "said": "The room talks about a tap."},
+		map[string]any{"say_nothing": true})}})
+	args := []string{"--session", session, "--audio", recording, "--corpus", corpus, "--dry-run-acts", "--judge", "judge-local/gemini-judge",
+		"--engine", "dgagent", "--think-model", "open_ai/gpt-5.6-luna", "--think-model", "google/gemini-3.5-flash"}
+	var stdout, stderr cliOutput
+	code := runVoiceReplay(t.Context(), append(args, "--json"), configPath, playDeps(), &stdout, &stderr)
+	var report struct {
+		Runs []struct {
+			Model       string `json:"model"`
+			SharedMaker string `json:"shared_maker"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal([]byte(stdout.String()), &report); err != nil || code != 0 || len(report.Runs) != 2 {
+		t.Fatalf("exit %d, the report %+v (%v); want exit 0 and two runs\nstderr %s", code, report.Runs, err, stderr.String())
+	}
+	if report.Runs[0].SharedMaker != "" || report.Runs[1].SharedMaker != "Google" {
+		t.Errorf("the runs' shared makers are %+v; want none for open_ai/gpt-5.6-luna, Google for google/gemini-3.5-flash", report.Runs)
+	}
+	var text, textErr cliOutput
+	if code := runVoiceReplay(t.Context(), args, configPath, playDeps(), &text, &textErr); code != 0 {
+		t.Fatalf("exit %d of the text report\nstderr %s", code, textErr.String())
+	}
+	runs := strings.Split(text.String(), "\n== run ")
+	if len(runs) != 3 {
+		t.Fatalf("the text report holds %d runs, want 2:\n%s", len(runs)-1, text.String())
+	}
+	const named = "the judge shares the maker of google/gemini-3.5-flash, Google"
+	if !strings.Contains(runs[2], "summary: 1 of 1 requests useful") || !strings.Contains(runs[2], named) || strings.Contains(runs[1], "the judge shares") {
+		t.Errorf("the text report's runs do not name the shared maker beside the second run's score alone:\n%s", text.String())
 	}
 }

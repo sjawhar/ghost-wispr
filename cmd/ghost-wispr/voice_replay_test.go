@@ -280,12 +280,17 @@ func TestTheJudgeReadsTheRequestAndMustAgree(t *testing.T) {
 	}
 }
 
-// TestTheJudgeIsOfAnotherMaker fails if a replay takes a judge whose model
-// the Concierge's model's maker also makes, or one whose maker it cannot
-// tell (it must fail closed), or refuses one of another maker. A chat model
-// and a reasoning model of one maker are one maker's.
+// TestTheJudgeIsOfAnotherMaker fails if a replay takes a judge that shares
+// the maker of a default model of a voice it runs (voice.backend_model for
+// GPT-Live, voice.dgagent.think_model or the voice's default for Deepgram),
+// or a judge whose maker, or a default model's, it cannot tell (it must
+// fail closed); or if it refuses a judge that shares the maker of a model a
+// run only compares, or of a voice it does not run; or if it resolves the
+// judge as anything but summarization.model, so that a judge on Anthropic's
+// Messages API, which the summary takes and the Concierge did not, is
+// refused. A chat model and a reasoning model of one maker are one maker's.
 func TestTheJudgeIsOfAnotherMaker(t *testing.T) {
-	for _, c := range []struct{ a, b string }{{"gpt-6.1", "o3"}, {"gemini-3.5-flash", "gemma-3"}, {"openai/o4-mini", "chatgpt-5"}} {
+	for _, c := range []struct{ a, b string }{{"gpt-6.1", "o3"}, {"gemini-3.5-flash", "gemma-3"}, {"openai/o4-mini", "chatgpt-5"}, {"open_ai/gpt-5.6-luna", "gpt-6-sol"}} {
 		ma, okA := makerOf(c.a)
 		mb, okB := makerOf(c.b)
 		if !okA || !okB || ma != mb {
@@ -299,28 +304,65 @@ func TestTheJudgeIsOfAnotherMaker(t *testing.T) {
 	if m, ok := makerOf("omni-chat"); ok {
 		t.Errorf("omni-chat, which no maker's prefix names, is made by %q; want unknown", m)
 	}
-	configPath := firstAudioUnit(t, "")
 	at := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	session := writeSessionExport(t, "20261130100000", []transcribe.Segment{{Speaker: 0, Text: "Wispr, what is new?", StartTime: 1, EndTime: 2, Timestamp: at}})
 	corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
 		map[string]any{"id": "1", "session": "20261130100000", "from": at.Add(-time.Second), "to": at, "said": "Wispr, what is new?"},
 		map[string]any{"answer": true},
 	)}})
+	const googleThinks = "voice:\n  dgagent:\n    think_model: google/gemini-3.5-flash\n"
 	for _, c := range []struct {
-		judge   string
-		refused bool
-	}{{"gemini/gemini-other", true}, {"gemini/gemma-judge", true}, {"gemini/mystery-judge", true}, {"gemini/gpt-judge", false}} {
-		var stdout, stderr cliOutput
-		// A judge it takes goes on to the room's audio, which the export
-		// does not carry: the run stops there.
-		code := runVoiceReplay(t.Context(), []string{"--session", session, "--corpus", corpus, "--engine", "gptlive", "--dry-run-acts", "--judge", c.judge}, configPath, &replayDeps{tail: time.Millisecond}, &stdout, &stderr)
-		// The usage printed under every refusal names the maker rule too: the
-		// judge's own refusal is the one that begins "--judge:".
-		refused := code == 2 && strings.Contains(stderr.String(), "voice replay: --judge: ") && strings.Contains(stderr.String(), "maker")
-		if refused != c.refused {
-			t.Errorf("--judge %s against the Concierge's gemini/gemini-test: exit %d, stderr %q; want refused %v", c.judge, code, stderr.String(), c.refused)
-		}
+		name, extra, backend string // backend: GHOST_WISPR_VOICE_BACKEND_MODEL, "" for the default, gpt-6-luna
+		args                 []string
+		refused              bool
+	}{
+		{name: "control: Google's judge of GPT-Live", args: []string{"--engine", "gptlive", "--judge", "gemini/gemini-judge"}},
+		{name: "OpenAI's judge of GPT-Live, whose backend model is OpenAI's", args: []string{"--engine", "gptlive", "--judge", "gemini/gpt-judge"}, refused: true},
+		{name: "OpenAI's judge of Deepgram, whose default think model is OpenAI's", args: []string{"--engine", "dgagent", "--judge", "gemini/gpt-judge"}, refused: true},
+		{name: "control: Google's judge of Deepgram comparing Google's think model", args: []string{"--engine", "dgagent", "--think-model", "google/gemini-3.5-flash", "--judge", "gemini/gemini-judge"}},
+		{name: "Google's judge of Deepgram, whose configured think model is Google's", extra: googleThinks, args: []string{"--engine", "dgagent", "--judge", "gemini/gemini-judge"}, refused: true},
+		{name: "control: Google's judge of GPT-Live alone, Deepgram's think model Google's", extra: googleThinks, args: []string{"--engine", "gptlive", "--judge", "gemini/gemini-judge"}},
+		{name: "a judge of no known maker", args: []string{"--engine", "gptlive", "--judge", "gemini/mystery-judge"}, refused: true},
+		{name: "a backend model of no known maker", backend: "mystery-backend", args: []string{"--engine", "gptlive", "--backend-model", "gpt-6-sol", "--judge", "gemini/gemini-judge"}, refused: true},
+		{name: "control: a judge on Anthropic's Messages API, as summarization.model takes it", args: []string{"--engine", "gptlive", "--judge", "judge-anthropic/claude-judge"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			configPath := firstAudioUnit(t, c.extra)
+			addProvider(t, configPath, `judge-anthropic: {api: anthropic, url: "http://127.0.0.1:1", auth: {kind: api_key, env: REPLAY_TEST_JUDGE_KEY}}`)
+			if c.backend != "" {
+				t.Setenv("GHOST_WISPR_VOICE_BACKEND_MODEL", c.backend)
+			}
+			var stdout, stderr cliOutput
+			// A judge it takes goes on to the room's audio, which the export
+			// does not carry: the run stops there.
+			code := runVoiceReplay(t.Context(), append([]string{"--session", session, "--corpus", corpus, "--dry-run-acts"}, c.args...), configPath, &replayDeps{tail: time.Millisecond}, &stdout, &stderr)
+			// The judge's own refusal is stderr's first line; the usage under
+			// it names the maker rule too.
+			first, _, _ := strings.Cut(stderr.String(), "\n")
+			refused := code == 2 && strings.HasPrefix(first, "voice replay: --judge: ") && strings.Contains(first, "maker")
+			if refused != c.refused || code != 2 || (!c.refused && !strings.Contains(first, "the voice hears the room's audio")) {
+				t.Errorf("exit %d, stderr %q; want refused %v (a judge taken stops at the room's audio)", code, stderr.String(), c.refused)
+			}
+		})
 	}
+}
+
+// addProvider adds entry, one provider's line, to the providers of the
+// unit's config at configPath; its key, REPLAY_TEST_JUDGE_KEY, is in the
+// environment.
+func addProvider(t *testing.T, configPath, entry string) {
+	t.Helper()
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte("providers:\n")) {
+		t.Fatalf("the unit's config has no providers to add to:\n%s", raw)
+	}
+	if err := os.WriteFile(configPath, bytes.Replace(raw, []byte("providers:\n"), []byte("providers:\n  "+entry+"\n"), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REPLAY_TEST_JUDGE_KEY", "synthetic-judge-key")
 }
 
 // TestTheReportPrintsUnknownWhenItReadNothing (c-replay-tool) fails if a
@@ -909,7 +951,7 @@ func TestACredentialInAURLIsPrintedNowhere(t *testing.T) {
 						t.Setenv("GHOST_WISPR_CONCIERGE_DISPATCH_URL", endpoint)
 					default:
 						addJudgeProvider(t, configPath, endpoint)
-						args = append(args, "--judge", "judge-local/gpt-test")
+						args = append(args, "--judge", "judge-local/claude-test")
 					}
 					var stdout, stderr cliOutput
 					code := runVoiceReplay(t.Context(), args, configPath, nil, &stdout, &stderr)
@@ -1064,7 +1106,7 @@ func TestAJudgeAnswerWithTextAfterItsVerdictFails(t *testing.T) {
 				map[string]any{"id": "1", "session": "S1", "from": now.Add(-time.Second), "to": now, "said": "The room talks about a tap."},
 				map[string]any{"say_nothing": true})}})
 			var stdout, stderr cliOutput
-			code := runVoiceReplay(t.Context(), []string{"--session", session, "--audio", recording, "--corpus", corpus, "--engine", "gptlive", "--backend-model", "gpt-6-luna", "--dry-run-acts", "--judge", "judge-local/gpt-test", "--json"},
+			code := runVoiceReplay(t.Context(), []string{"--session", session, "--audio", recording, "--corpus", corpus, "--engine", "gptlive", "--backend-model", "gpt-6-luna", "--dry-run-acts", "--judge", "judge-local/claude-test", "--json"},
 				configPath, playDeps(), &stdout, &stderr)
 			var report struct {
 				Runs []struct {
