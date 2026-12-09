@@ -177,6 +177,13 @@ type SpeechEvent struct {
 	// from it, not from when the event comes. Nil for a playback begun with
 	// none. Each listener gets its own copy.
 	Owner any
+	// Joined, on an end, is the owners of the other playbacks whose audio
+	// the speech took after the one that started it (Owner), in the order it
+	// first took each: audio queued while a speech is under way joins it, and
+	// has no start of its own. A playback whose audio no speech that started
+	// took, as one cut before its first frame, is in no speech's Joined.
+	// Every listener's copy shares it: a listener must not change it.
+	Joined []any
 }
 
 // AudibleEvent reports when a speech's first sample left the stream's buffer
@@ -352,6 +359,11 @@ type outputInput struct {
 	// speech is the number of the input's speech under way
 	// (SpeechEvent.Speech).
 	speech uint64
+	// starter is the playback whose audio started the speech under way, and
+	// joined the owners of the other playbacks whose audio it took, in the
+	// order it first took each (SpeechEvent.Joined).
+	starter *Playback
+	joined  []any
 
 	// takenFrame is the newest frame with its speech's audio that the
 	// stream has taken (wrote), and takenAt when. A speech ends once the
@@ -909,7 +921,14 @@ func (in *outputInput) pull() (float32, *Playback) {
 	in.flush = in.rs.reach()
 	pb := in.segments[0].pb
 	pb.pending--
-	pb.speech = in.speech
+	if pb.speech != in.speech {
+		// The playback's first sample in this speech: a playback that did
+		// not start the speech joined it.
+		pb.speech = in.speech
+		if pb != in.starter {
+			in.joined = append(in.joined, pb.owner)
+		}
+	}
 	pb.played.add(in.rate, 1)
 	in.spoken.add(in.rate, 1)
 	in.last = pb
@@ -1553,6 +1572,7 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 			var started any
 			if queued && !in.speaking {
 				started = in.segments[0].pb.owner
+				in.starter, in.joined = in.segments[0].pb, nil
 				o.speeches++
 				in.speech = o.speeches
 			}
@@ -1743,7 +1763,7 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 	// A speech the stream never took audio of never started, and does not
 	// end either.
 	if !in.startPending {
-		in.endEvent = SpeechEvent{Input: in.name, Speech: in.speech, Played: in.spoken.total(), Cancelled: cancelled, Owner: in.owner}
+		in.endEvent = SpeechEvent{Input: in.name, Speech: in.speech, Played: in.spoken.total(), Cancelled: cancelled, Owner: in.owner, Joined: in.joined}
 		if !cancelled && in.endClock.position == in.audioTo && in.endClock.confirmed {
 			in.endEvent.AudibleEnd = in.endClock.at
 			in.endEvent.AudibleEndMono = in.endClock.mono
@@ -1759,6 +1779,7 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 		}
 	}
 	in.speaking, in.startPending, in.cancelled, in.cancelAt, in.cut, in.spoken, in.quietAt, in.owner = false, false, false, time.Time{}, false, playedTime{}, time.Time{}, nil
+	in.starter, in.joined = nil, nil
 	in.endClock = speechEndClock{}
 	in.audiblePending = false
 	if in.unsettled != nil {
@@ -1827,9 +1848,9 @@ func (o *Output) deliver() (closed bool) {
 	hearFns := o.hearFns
 	closed = o.closed
 	o.mu.Unlock()
-	for _, e := range events {
+	for i := range events {
 		for _, fn := range fns {
-			fn(e)
+			fn(events[i])
 		}
 	}
 	for _, e := range audibles {
