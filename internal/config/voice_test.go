@@ -171,23 +171,36 @@ func TestThePausedListenerComesFromTheEnvironmentForAnAcceptanceRun(t *testing.T
 }
 
 // TestVoiceConfigWarnings fails if a voice that cannot speak or a voice URL
-// that is not absolute passes without a warning.
+// that is not absolute passes without its own warning. Each case names the
+// warning it wants, so another voice warning, such as an unset key of the
+// provider voice.gptlive.model names, cannot stand in for it; a whole voice
+// section, the control, warns none of them.
 func TestVoiceConfigWarnings(t *testing.T) {
 	clearVoiceEnv(t)
-	cases := map[string]string{
-		"no speaker":        "voice:\n  enabled: true\n",
-		"unknown engine":    "speaker_enabled: true\nvoice:\n  enabled: true\n  engine: telepathy\n",
-		"relative dispatch": "speaker_enabled: true\nvoice:\n  enabled: true\n  dispatch_url: dispatch.example.test\n",
-		"relative envoy":    "speaker_enabled: true\nvoice:\n  enabled: true\n  envoy_url: envoy.example.test:9020\n",
-		"no wake phrase":    "speaker_enabled: true\nvoice:\n  enabled: true\n  wake_phrases: []\n",
+	wants := []string{
+		"voice.enabled needs speaker_enabled",
+		"Invalid voice.engine",
+		"voice.dispatch_url must be an absolute",
+		"voice.envoy_url must be an absolute",
+		"voice.wake_phrases is empty",
 	}
-	for name, yaml := range cases {
-		_, warnings, err := Load(writeConfig(t, yaml))
+	for _, tc := range []struct{ name, yaml, want string }{
+		{"no speaker", "voice:\n  enabled: true\n", wants[0]},
+		{"unknown engine", "speaker_enabled: true\nvoice:\n  enabled: true\n  engine: telepathy\n", wants[1]},
+		{"relative dispatch", "speaker_enabled: true\nvoice:\n  enabled: true\n  dispatch_url: dispatch.example.test\n", wants[2]},
+		{"relative envoy", "speaker_enabled: true\nvoice:\n  enabled: true\n  envoy_url: envoy.example.test:9020\n", wants[3]},
+		{"no wake phrase", "speaker_enabled: true\nvoice:\n  enabled: true\n  wake_phrases: []\n", wants[4]},
+		{"control: a whole voice", "speaker_enabled: true\nvoice:\n  enabled: true\n  dispatch_url: https://dispatch.example.test\n  envoy_url: http://envoy.example.test:9020\n", ""},
+	} {
+		_, warnings, err := Load(writeConfig(t, tc.yaml))
 		if err != nil {
-			t.Fatalf("%s: %v", name, err)
+			t.Fatalf("%s: %v", tc.name, err)
 		}
-		if !slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(strings.ToLower(w), "voice") }) {
-			t.Errorf("%s: no voice warning in %q", name, warnings)
+		for _, want := range wants {
+			got := slices.ContainsFunc(warnings, func(w string) bool { return strings.HasPrefix(w, want) })
+			if got != (want == tc.want) {
+				t.Errorf("%s: warning %q given %v, want %v; warnings %q", tc.name, want, got, want == tc.want, warnings)
+			}
 		}
 	}
 }
