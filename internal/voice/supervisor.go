@@ -137,6 +137,12 @@ type loopOptions struct {
 	onAudible func(func(audio.AudibleEvent)) (remove func())
 }
 
+// outputAudible subscribes fn to out's audible events: the loop NewLoop
+// builds hears its Output through it. No device a test binary may open sends
+// audible events (the null PCM never runs), so a test of that wiring
+// (TestNewLoopHearsItsOutputsAudibleEvents) watches this call.
+var outputAudible = (*audio.Output).OnAudible
+
 // loopTiming is a timing line an exchange holds until it has its session.
 type loopTiming struct {
 	event string
@@ -363,7 +369,7 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 	if out := cfg.Output; out != nil {
 		l.unlisten = append(l.unlisten, out.OnSpeech(func(e audio.SpeechEvent) { l.onSpeech(&e) }))
 		if o.onAudible == nil {
-			o.onAudible = out.OnAudible
+			o.onAudible = func(fn func(audio.AudibleEvent)) func() { return outputAudible(out, fn) }
 		}
 	}
 	if o.onAudible != nil {
