@@ -381,3 +381,50 @@ func waitEnded(t *testing.T, out *audio.Output, log *replayLog, i int) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestAJoinedSpeechIsLoggedAsJoined fails if a speech of the voice whose
+// audio the speaker played inside another voice speech, queued while that
+// one was under way, is not kept as joined with no start of its own (the
+// Output's join event), or if the speech it joined is.
+func TestAJoinedSpeechIsLoggedAsJoined(t *testing.T) {
+	log := &replayLog{}
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		return pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
+	}})
+	t.Cleanup(func() { _ = out.Close() })
+	t.Cleanup(watchSpeech(out, log))
+	format := audio.AudioFormat{SampleRate: 24000, Channels: 1, Encoding: audio.EncodingPCM16}
+	pcm := func(length time.Duration) []byte {
+		b := make([]byte, 2*int(length.Seconds()*24000))
+		for i := 0; i < len(b); i += 2 {
+			binary.LittleEndian.PutUint16(b[i:], 3000)
+		}
+		return b
+	}
+	first := out.Begin(audio.InputVoice, uint64(201))
+	go func() { _ = first.WriteAll(t.Context(), pcm(time.Second), format) }()
+	for s := log.snapshot().spoken; len(s) == 0 || s[0].Played.IsZero(); s = log.snapshot().spoken {
+		if t.Context().Err() != nil {
+			t.Fatal("the first speech never started")
+		}
+		out.FlushSpeech()
+		time.Sleep(10 * time.Millisecond)
+	}
+	second := out.Begin(audio.InputVoice, uint64(202))
+	if err := second.WriteAll(t.Context(), pcm(100*time.Millisecond), format); err != nil {
+		t.Fatal(err)
+	}
+	waitEnded(t, out, log, 0)
+	out.FlushSpeech()
+	type kept struct {
+		speech          uint64
+		started, joined bool
+	}
+	var got []kept
+	for _, s := range log.snapshot().spoken {
+		got = append(got, kept{s.Speech, !s.Played.IsZero(), s.Joined})
+	}
+	if want := []kept{{201, true, false}, {202, false, true}}; !slices.Equal(got, want) {
+		t.Errorf("kept %+v, want %+v: the second speech joined the first's, with no start of its own", got, want)
+	}
+}
