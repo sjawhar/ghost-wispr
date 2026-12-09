@@ -8,6 +8,8 @@ import (
 	"math"
 	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -462,5 +464,148 @@ func TestAJoinedSpeechIsNotSilence(t *testing.T) {
 	}
 	if got := requestResult(codeCheck(answer, quiet), nil); got != resultNotUseful {
 		t.Errorf("the control, real silence, is %s for a request that accepts an answer", got)
+	}
+}
+
+// heldFirstWrite is the voice's speaker device in the played-speech test:
+// it holds its first write until release closes, closing holding once it
+// waits, then takes each frame in the time it plays; writes counts them.
+type heldFirstWrite struct {
+	rate             int
+	holding, release chan struct{}
+	once             sync.Once
+	writes           atomic.Int64
+}
+
+func (s *heldFirstWrite) Write(frame []int16) error {
+	s.once.Do(func() {
+		close(s.holding)
+		<-s.release
+	})
+	time.Sleep(samplesDuration(len(frame), s.rate))
+	s.writes.Add(1)
+	return nil
+}
+
+func (*heldFirstWrite) Drop() (int, error) { return 0, nil }
+func (*heldFirstWrite) Close() error       { return nil }
+
+// voicePCM is length of the voice's audio at 24 kHz, its format beside.
+func voicePCM(length time.Duration) ([]byte, audio.AudioFormat) {
+	b := make([]byte, 2*int(length.Seconds()*24000))
+	for i := 0; i < len(b); i += 2 {
+		binary.LittleEndian.PutUint16(b[i:], 3000)
+	}
+	return b, audio.AudioFormat{SampleRate: 24000, Channels: 1, Encoding: audio.EncodingPCM16}
+}
+
+// TestOnlyAPlayedSpeechCounts fails if a speech of the voice whose audio
+// the speaker never took, its first frame held by the device until a Cancel
+// came, counts as said: it must be kept as never played, and a request that
+// accepts an answer is not useful for it, while one that accepts silence
+// is. Its control, the next speech, which plays, counts as an answer.
+func TestOnlyAPlayedSpeechCounts(t *testing.T) {
+	stream := &heldFirstWrite{rate: replaySpeakerRate, holding: make(chan struct{}), release: make(chan struct{})}
+	log := &replayLog{}
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return stream, replaySpeakerRate, nil }})
+	t.Cleanup(func() { _ = out.Close() })
+	t.Cleanup(watchSpeech(out, log))
+	pcm, format := voicePCM(400 * time.Millisecond)
+	from := time.Now()
+	log.said(1, "The tap merged.", time.Now(), 1)
+	held := out.Begin(audio.InputVoice, uint64(1))
+	done := make(chan error, 1)
+	go func() { done <- held.WriteAll(t.Context(), pcm, format) }()
+	select {
+	case <-stream.holding:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the speaker was never given the speech's audio")
+	}
+	out.Cancel(audio.InputVoice)
+	close(stream.release)
+	if err := <-done; !errors.Is(err, audio.ErrCancelled) {
+		t.Fatalf("the cut speech's writer returned %v, want it cancelled", err)
+	}
+	// The held write has returned and the stream taken frames since: the
+	// speaker has decided the cut speech's fate.
+	for stream.writes.Load() < 3 {
+		if t.Context().Err() != nil {
+			t.Fatal("the speaker wrote nothing after the held write")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	out.FlushSpeech()
+	unplayed := log.snapshot().spoken
+	run := &requestRun{from: from, to: from.Add(time.Minute), spoken: unplayed}
+	answer := &corpusRequest{Outcomes: []corpusOutcome{{Answer: true}}}
+	silence := &corpusRequest{Outcomes: []corpusOutcome{{SayNothing: true}}}
+	switch {
+	case len(unplayed) != 1 || unplayed[0].state() != "never played":
+		t.Errorf("the log kept %+v; want the cut speech, never played", unplayed)
+	case codeCheck(answer, run).Useful:
+		t.Errorf("an answer is useful with a speech the speaker never played: %s", codeCheck(answer, run).Why)
+	case !codeCheck(silence, run).Useful:
+		t.Errorf("silence is not useful with a speech the speaker never played: %s", codeCheck(silence, run).Why)
+	}
+
+	log.said(2, "The build is green.", time.Now(), 1)
+	next := out.Begin(audio.InputVoice, uint64(2))
+	if err := next.WriteAll(t.Context(), pcm, format); err != nil {
+		t.Fatal(err)
+	}
+	waitEnded(t, out, log, 1)
+	run.spoken = log.snapshot().spoken
+	if got := codeCheck(answer, run); !got.Useful {
+		t.Errorf("the control, a speech the speaker played, is no answer: %s", got.Why)
+	}
+}
+
+// TestASpeechWhoseWriterStallsIsPlayedWhole fails if a speech whose writer
+// stalls part way, long enough for the speaker to end its audio and start
+// it again when the rest comes, is not kept as one speech played whole: its
+// first audio at its first start, its end at the end of its last audio, and
+// not cut. Its words then answer a request.
+func TestASpeechWhoseWriterStallsIsPlayedWhole(t *testing.T) {
+	log := &replayLog{}
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		return pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
+	}})
+	t.Cleanup(func() { _ = out.Close() })
+	t.Cleanup(watchSpeech(out, log))
+	part, format := voicePCM(200 * time.Millisecond)
+	from := time.Now()
+	log.said(1, "The build is green, and the tap is merged.", time.Now(), 1)
+	pb := out.Begin(audio.InputVoice, uint64(1))
+	if err := pb.WriteAll(t.Context(), part, format); err != nil {
+		t.Fatal(err)
+	}
+	if err := pb.Drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	stalled := time.Now()
+	time.Sleep(600 * time.Millisecond) // the writer stalls past the speaker's end of a speech
+	resumed := time.Now()
+	if err := pb.WriteAll(t.Context(), part, format); err != nil {
+		t.Fatal(err)
+	}
+	if err := pb.Drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for s := log.snapshot().spoken; len(s) != 1 || !s[0].EndedAt.After(resumed); s = log.snapshot().spoken {
+		if t.Context().Err() != nil {
+			t.Fatalf("the speech's last audio never ended: %+v", s)
+		}
+		out.FlushSpeech()
+		time.Sleep(10 * time.Millisecond)
+	}
+	s := log.snapshot().spoken[0]
+	switch {
+	case s.Played.IsZero() || !s.Played.Before(stalled):
+		t.Errorf("the speech's first audio is at %v; want its first start, before the stall at %v", s.Played, stalled)
+	case s.state() != "played":
+		t.Errorf("the speech is %q, want played whole", s.state())
+	}
+	if got := codeCheck(&corpusRequest{Outcomes: []corpusOutcome{{Answer: true}}}, &requestRun{from: from, to: from.Add(time.Minute), spoken: []spokenText{s}}); !got.Useful {
+		t.Errorf("the speech is no answer: %s", got.Why)
 	}
 }
