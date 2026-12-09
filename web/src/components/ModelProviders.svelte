@@ -43,7 +43,6 @@
     'batch_transcription.model': 'Batch transcription',
     'summarization.model': 'Summaries and titles',
     'embedding.model': 'Search embeddings',
-    'concierge.model': 'Concierge',
     'tts.model': 'Text-to-speech',
     'voice.gptlive.model': 'Speech-to-speech: OpenAI GPT-Live',
     'voice.dgagent.provider': 'Voice agent: Deepgram',

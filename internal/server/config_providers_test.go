@@ -638,12 +638,12 @@ func TestOpenAPISpecDocumentsTheProviders(t *testing.T) {
 			t.Errorf("%v summarization properties %v, want model and presets", schema[:3], got)
 		}
 		description, _ := at("models", "description").(string)
-		for _, key := range []string{"live_transcription", "batch_transcription", "summarization", "embedding", "concierge", "tts", "tts_voice", "gptlive", "dgagent_provider"} {
+		for _, key := range []string{"live_transcription", "batch_transcription", "summarization", "embedding", "tts", "tts_voice", "gptlive", "dgagent_provider"} {
 			if !strings.Contains(description, key) {
 				t.Errorf("%v models description does not name %s: %q", schema[:3], key, description)
 			}
 		}
-		for _, gone := range []string{"genai_backend", "gcp_project", "tts_provider", "batch_transcription_provider"} {
+		for _, gone := range []string{"genai_backend", "gcp_project", "tts_provider", "batch_transcription_provider", "concierge"} {
 			if strings.Contains(description, gone) {
 				t.Errorf("%v models description still names %s", schema[:3], gone)
 			}

@@ -215,7 +215,7 @@ func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := geminiKeyConfig("test")
-			cfg.Voice.Engine, cfg.DispatchToken, cfg.Concierge.DispatchURL, cfg.Concierge.EnvoyURL = tc.voice, tc.token, tc.url, tc.envoyURL
+			cfg.Voice.Engine, cfg.DispatchToken, cfg.Voice.DispatchURL, cfg.Voice.EnvoyURL = tc.voice, tc.token, tc.url, tc.envoyURL
 			store := voiceStore(t)
 			state := unitState{
 				capture: func() string { return captureCapturing },

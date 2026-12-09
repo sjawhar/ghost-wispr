@@ -11,7 +11,7 @@ import (
 
 func TestTurningTheVoiceOnOpensTheEnvoySession(t *testing.T) {
 	cfg := geminiKeyConfig(strings.Repeat("k", 8))
-	cfg.Concierge.EnvoyURL = "http://127.0.0.1:1"
+	cfg.Voice.EnvoyURL = "http://127.0.0.1:1"
 	store := voiceStore(t)
 	session := &fakeEnvoySession{}
 	opened := make(chan struct{})
@@ -21,7 +21,7 @@ func TestTurningTheVoiceOnOpensTheEnvoySession(t *testing.T) {
 		close(opened)
 		return session, nil
 	}
-	sessionLife := &envoyLifetime{ctx: t.Context(), url: cfg.Concierge.EnvoyURL, store: store, logger: discardLogger}
+	sessionLife := &envoyLifetime{ctx: t.Context(), url: cfg.Voice.EnvoyURL, store: store, logger: discardLogger}
 	t.Cleanup(func() { sessionLife.Stop(context.Background()) })
 	sessionLife.followEnabled(true)
 	select {
@@ -44,7 +44,7 @@ func TestTurningTheVoiceOnOpensTheEnvoySession(t *testing.T) {
 // off.
 func TestTheVoiceEnabledHookReachesTheVoiceAndTheEnvoySession(t *testing.T) {
 	cfg := geminiKeyConfig(strings.Repeat("k", 8))
-	cfg.Concierge.EnvoyURL = "http://127.0.0.1:1"
+	cfg.Voice.EnvoyURL = "http://127.0.0.1:1"
 	session := &fakeEnvoySession{}
 	opened := make(chan struct{}, 1)
 	original := openEnvoySession
@@ -53,7 +53,7 @@ func TestTheVoiceEnabledHookReachesTheVoiceAndTheEnvoySession(t *testing.T) {
 		opened <- struct{}{}
 		return session, nil
 	}
-	life := &envoyLifetime{ctx: t.Context(), url: cfg.Concierge.EnvoyURL, store: voiceStore(t), logger: discardLogger}
+	life := &envoyLifetime{ctx: t.Context(), url: cfg.Voice.EnvoyURL, store: voiceStore(t), logger: discardLogger}
 	t.Cleanup(func() { life.Stop(context.Background()) })
 	var link voiceLink
 	heard := &closingsHeard{}

@@ -9,7 +9,7 @@ import { deferredFetch, sent, stubFetch, unitConfig } from './configFixture'
 const config: ConfigResponse = {
   ...unitConfig,
   tts: { model: 'vertex/gemini-3.8-flash-tts', voice: 'Kore' },
-  voice: { enabled: true, engine: 'tts' },
+  voice: { enabled: true, engine: 'gptlive' },
 }
 
 function checked(label: string): boolean {
@@ -30,8 +30,7 @@ describe('VoiceSettings', () => {
     render(VoiceSettings, { config })
 
     expect(checked('Enable meeting voice')).toBe(true)
-    expect(checked('Text-to-speech (tts)')).toBe(true)
-    expect(checked('Speech-to-speech: OpenAI GPT-Live (gptlive)')).toBe(false)
+    expect(checked('Speech-to-speech: OpenAI GPT-Live (gptlive)')).toBe(true)
     expect(checked('Voice agent: Deepgram (dgagent)')).toBe(false)
   })
 
@@ -39,11 +38,12 @@ describe('VoiceSettings', () => {
     ['gptlive', 'Speech-to-speech: OpenAI GPT-Live (gptlive)'],
     ['dgagent', 'Voice agent: Deepgram (dgagent)'],
   ] as const)('offers and saves %s without a restart', async (engine, label) => {
+    const other = engine === 'gptlive' ? 'dgagent' : 'gptlive'
     const answer: ConfigResponse = { ...config, voice: { enabled: true, engine } }
     const fetch = stubFetch({ config: answer })
-    render(VoiceSettings, { config })
+    render(VoiceSettings, { config: { ...config, voice: { enabled: true, engine: other } } })
     const radios = screen.getAllByRole('radio') as HTMLInputElement[]
-    expect(radios.map((radio) => radio.value)).toEqual(['gptlive', 'dgagent', 'tts'])
+    expect(radios.map((radio) => radio.value)).toEqual(['gptlive', 'dgagent'])
     await fireEvent.click(screen.getByLabelText(label))
     await save()
     expect(sent(fetch)).toEqual([
@@ -52,43 +52,51 @@ describe('VoiceSettings', () => {
     await waitFor(() => expect(configState.config?.voice.engine).toBe(engine))
   })
 
-  it('offers the text-to-speech model and voice under text-to-speech, not a Gemini or Aura choice', () => {
+  // The voice's read-back and POST /api/tts/speak speak with tts.model under
+  // either voice.
+  it('offers the text-to-speech model and voice for the read-back, not a Gemini or Aura choice', () => {
     render(VoiceSettings, { config })
 
     expect((screen.getByLabelText('Text-to-speech model') as HTMLInputElement).value).toBe(
       'vertex/gemini-3.8-flash-tts',
     )
     expect((screen.getByLabelText('Text-to-speech voice') as HTMLInputElement).value).toBe('Kore')
+    expect(
+      screen.getByText(/^The voice's read-back and other speech \(POST \/api\/tts\/speak\) speak/),
+    ).toBeTruthy()
     expect(screen.queryByLabelText('Gemini')).toBeNull()
     expect(screen.queryByLabelText('Aura')).toBeNull()
   })
 
-  it('shows a voice that is off and another voice, without the text-to-speech fields', () => {
+  it('shows a voice that is off and another voice, with the text-to-speech fields', () => {
     render(VoiceSettings, {
       config: { ...config, voice: { enabled: false, engine: 'dgagent' } },
     })
 
     expect(checked('Enable meeting voice')).toBe(false)
     expect(checked('Voice agent: Deepgram (dgagent)')).toBe(true)
-    expect(checked('Text-to-speech (tts)')).toBe(false)
-    expect(screen.queryByLabelText('Text-to-speech model')).toBeNull()
+    expect(checked('Speech-to-speech: OpenAI GPT-Live (gptlive)')).toBe(false)
+    expect((screen.getByLabelText('Text-to-speech model') as HTMLInputElement).value).toBe(
+      'vertex/gemini-3.8-flash-tts',
+    )
+    expect((screen.getByLabelText('Text-to-speech voice') as HTMLInputElement).value).toBe('Kore')
   })
 
   it('sends only the voice fields that changed, and keeps what the unit answers', async () => {
-    const answer: ConfigResponse = { ...config, voice: { enabled: true, engine: 'gptlive' } }
+    const answer: ConfigResponse = { ...config, voice: { enabled: true, engine: 'dgagent' } }
     const fetch = stubFetch({ config: answer })
     render(VoiceSettings, { config })
 
-    await fireEvent.click(screen.getByLabelText('Speech-to-speech: OpenAI GPT-Live (gptlive)'))
+    await fireEvent.click(screen.getByLabelText('Voice agent: Deepgram (dgagent)'))
     await save()
 
     expect(sent(fetch)).toEqual([
-      { url: '/api/config', method: 'PATCH', body: { voice: { engine: 'gptlive' } } },
+      { url: '/api/config', method: 'PATCH', body: { voice: { engine: 'dgagent' } } },
     ])
     await waitFor(() => expect(configState.config).toEqual(answer))
   })
 
-  it('saves the text-to-speech model and voice with tts', async () => {
+  it('saves the text-to-speech model and voice', async () => {
     const fetch = stubFetch()
     render(VoiceSettings, { config })
 
@@ -197,7 +205,7 @@ describe('VoiceSettings', () => {
       target: { value: 'Puck' },
     })
 
-    await view.rerender({ config: { ...config, voice: { enabled: false, engine: 'tts' } } })
+    await view.rerender({ config: { ...config, voice: { enabled: false, engine: 'gptlive' } } })
 
     expect((screen.getByLabelText('Text-to-speech voice') as HTMLInputElement).value).toBe('Puck')
     expect(checked('Enable meeting voice')).toBe(false)
@@ -209,7 +217,7 @@ describe('VoiceSettings', () => {
     const answer = deferredFetch()
     const { container } = render(VoiceSettings, { config })
     const controls = [...container.querySelectorAll('input')]
-    expect(controls).toHaveLength(6)
+    expect(controls).toHaveLength(5)
 
     await fireEvent.input(screen.getByLabelText('Text-to-speech voice'), {
       target: { value: 'Puck' },
@@ -362,6 +370,31 @@ describe('VoiceSettings', () => {
       screen.queryByText('Changed on the unit or in another tab; your edit was replaced.'),
     ).toBeNull()
   })
+
+  // A page loaded before the unit dropped voice A can still hold engine tts,
+  // which the unit now runs as gptlive. Svelte's bind:group checks only the
+  // radio whose value the engine is, so none is checked, and a save of
+  // another field sends no engine.
+  it('offers and selects no removed voice when the config names one', async () => {
+    const fetch = stubFetch()
+    const stale = {
+      ...config,
+      voice: { enabled: true, engine: 'tts' },
+    } as unknown as ConfigResponse
+    render(VoiceSettings, { config: stale })
+
+    const radios = screen.getAllByRole('radio') as HTMLInputElement[]
+    expect(radios.map((radio) => radio.value)).toEqual(['gptlive', 'dgagent'])
+    expect(radios.filter((radio) => radio.checked)).toEqual([])
+    await fireEvent.input(screen.getByLabelText('Text-to-speech voice'), {
+      target: { value: 'Puck' },
+    })
+    await save()
+
+    expect(sent(fetch)).toEqual([
+      { url: '/api/config', method: 'PATCH', body: { tts: { voice: 'Puck' } } },
+    ])
+  })
 })
 
 describe('SettingsPage', () => {
@@ -375,7 +408,7 @@ describe('SettingsPage', () => {
     render(SettingsPage, { onBack: () => {} })
 
     expect(await screen.findByRole('heading', { name: 'Meeting voice' })).toBeTruthy()
-    expect(checked('Text-to-speech (tts)')).toBe(true)
+    expect(checked('Speech-to-speech: OpenAI GPT-Live (gptlive)')).toBe(true)
   })
 
   // The app loaded the config when it started; the voice was turned off on
@@ -383,7 +416,7 @@ describe('SettingsPage', () => {
   // opens. A save of the voice alone must not turn the meeting voice back on.
   it('shows the config it loads, and a save reverts no change made since the app loaded', async () => {
     setConfig(config)
-    const fetch = stubFetch({ config: { ...config, voice: { enabled: false, engine: 'tts' } } })
+    const fetch = stubFetch({ config: { ...config, voice: { enabled: false, engine: 'gptlive' } } })
     render(SettingsPage, { onBack: () => {} })
     await waitFor(() => expect(configState.config?.voice.enabled).toBe(false))
 

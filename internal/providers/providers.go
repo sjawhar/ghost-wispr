@@ -218,8 +218,8 @@ func (p *Provider) SocketURL() string {
 
 // Ready says whether the provider can try to sign in as configured, asking
 // no one: a key is set, an ID token names its audience, OpenAI workload
-// identity names both its ids. A voice or the Concierge built on a provider
-// that is not ready would fail every call.
+// identity names both its ids. A voice built on a provider that is not ready
+// would fail every call.
 func (p *Provider) Ready() error {
 	switch p.Auth.Kind {
 	case config.AuthAPIKey:

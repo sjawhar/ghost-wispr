@@ -543,7 +543,7 @@ func loopUnitOf(t *testing.T, recognizerURL, dispatchURL, hubURL string, segment
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw = append(raw, fmt.Sprintf("audio_dir: %s\nspeaker_enabled: true\nvoice:\n  enabled: true\ntranscription:\n  model: deepgram/nova-3\nconcierge:\n  dispatch_url: %s\n", strconv.Quote(audioDir), strconv.Quote(dispatchURL))...)
+	raw = append(raw, fmt.Sprintf("audio_dir: %s\nspeaker_enabled: true\ntranscription:\n  model: deepgram/nova-3\nvoice:\n  enabled: true\n  dispatch_url: %s\n", strconv.Quote(audioDir), strconv.Quote(dispatchURL))...)
 	if hubURL != "" {
 		raw = append(raw, fmt.Sprintf("  envoy_url: %s\n", strconv.Quote(hubURL))...)
 	}
@@ -1282,7 +1282,7 @@ func TestTheReplayNeedsTheRoomsAudio(t *testing.T) {
 }
 
 // noEnvoyURLSendsNothingAndTheAskFails fails if a replay of a unit with
-// no concierge.envoy_url lets the voice's ask reach anyone, or count: the
+// no voice.envoy_url lets the voice's ask reach anyone, or count: the
 // report must say Envoy is not configured, hold no send or publish among
 // its dry acts, give the voice's ask_agent call the function set's refusal
 // (it declares no such function), and mark the request that accepts the ask

@@ -129,8 +129,8 @@ func TestThePiConfigLabelsItsGeminiSpendWithItsOwnerProjectAndStream(t *testing.
 
 // TestThePiConfigTurnsEnvoyOnAtTheHub fails if the office Pi's config does not
 // publish to the Envoy hub it names (envoy_enabled, envoy_hub_url), or does not
-// have the Concierge ask an issue's agent through that hub's listener
-// (concierge.envoy_url). With either off, a provision would turn it off on the
+// have the voice ask agents through that hub's listener (voice.envoy_url).
+// With either off, a provision would turn it off on the
 // Pi. deploy/pi/provision_models_test.sh checks that envoy_hub_url is the hub
 // pi.env's PI_NATS_SERVER names.
 func TestThePiConfigTurnsEnvoyOnAtTheHub(t *testing.T) {
@@ -145,8 +145,8 @@ func TestThePiConfigTurnsEnvoyOnAtTheHub(t *testing.T) {
 	if cfg.EnvoyHubURL == "" {
 		t.Error("the Pi's config names no envoy_hub_url; want the hub's listener")
 	}
-	if cfg.Concierge.EnvoyURL != cfg.EnvoyHubURL {
-		t.Errorf("the Pi's Concierge asks agents through %q; want the hub's listener, envoy_hub_url %q", cfg.Concierge.EnvoyURL, cfg.EnvoyHubURL)
+	if cfg.Voice.EnvoyURL != cfg.EnvoyHubURL {
+		t.Errorf("the Pi's voice asks agents through %q; want the hub's listener, envoy_hub_url %q", cfg.Voice.EnvoyURL, cfg.EnvoyHubURL)
 	}
 }
 

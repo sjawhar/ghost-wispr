@@ -8,14 +8,14 @@ import (
 // reads its key from.
 const exampleGeminiKeyEnv = "EXAMPLE_GEMINI_KEY"
 
-// geminiKeyConfig is a config whose Concierge runs on a Gemini API provider
+// geminiKeyConfig is a config whose summaries run on a Gemini API provider
 // that signs in with key; "" sets no key.
 func geminiKeyConfig(key string) config.Config {
 	cfg := config.Config{
 		Providers: map[string]config.Provider{
 			"gemini": {API: config.APIGemini, Auth: config.ProviderAuth{Kind: config.AuthAPIKey, Env: exampleGeminiKeyEnv}},
 		},
-		Concierge: config.Concierge{Model: "gemini/gemini-test"},
+		Summarization: config.Summarization{Model: "gemini/gemini-test"},
 	}
 	if key != "" {
 		cfg.ProviderKeys = map[string]string{exampleGeminiKeyEnv: key}

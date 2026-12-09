@@ -108,7 +108,7 @@ func runAgentProbeCommand(ctx context.Context, args []string, configPath string,
 		if err != nil {
 			return fail(err)
 		}
-		*url = store.Get().Concierge.EnvoyURL
+		*url = store.Get().Voice.EnvoyURL
 	}
 	listener, err := envoy.NewListener(*url, nil)
 	if err != nil {

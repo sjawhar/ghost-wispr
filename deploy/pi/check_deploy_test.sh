@@ -347,7 +347,7 @@ template_providers() {
 # fails that role's case below.
 readonly model_settings=(
   live_transcription=transcription.model batch_transcription=batch_transcription.model
-  summarization=summarization.model embedding=embedding.model concierge=concierge.model
+  summarization=summarization.model embedding=embedding.model
   tts=tts.model tts_voice=tts.voice gptlive=voice.gptlive.model dgagent_provider=voice.dgagent.provider
 )
 # running_config FILE: what GET /api/config answers on a recorder that runs FILE: the model of each
@@ -705,22 +705,22 @@ for entry in "${model_settings[@]}"; do
   [[ $(grep -o 'but the template names' <<<"$(verdict_line 2)" | grep -c .) == 1 ]] \
     || fail "check 2 names a difference besides $role's: $(verdict_line 2)"
 done
-# A role the running config does not report at all was not read: the recorder reports all nine
+# A role the running config does not report at all was not read: the recorder reports all eight
 # (internal/server's GET /api/config), so an answer without one cannot show what that role runs.
 # Check 2 is UNKNOWN and names it, never a model named null, and never the template's model. The
 # control: the same role reported as an empty model is a value the driver read, and differs: FAIL.
 # Breaks it catches: a driver that reads a missing model as a difference, as the model null, or as
 # the template's model; one that reads an empty model as missing.
-new_case 'a running config that reports no concierge model'
-jq -c 'del(.models.concierge)' <<<"$new_config" >"$state/config.json"
+new_case 'a running config that reports no gptlive model'
+jq -c 'del(.models.gptlive)' <<<"$new_config" >"$state/config.json"
 run_driver
 expect_verdicts PASS UNKNOWN PASS PASS PASS PASS PASS PASS
-expect 2 UNKNOWN 'reports no concierge model' concierge.model
+expect 2 UNKNOWN 'reports no gptlive model' voice.gptlive.model
 [[ $(verdict_line 2) != *null* ]] || fail "check 2 calls the missing model null: $(verdict_line 2)"
-jq -c '.models.concierge = ""' <<<"$new_config" >"$state/config.json"
+jq -c '.models.gptlive = ""' <<<"$new_config" >"$state/config.json"
 run_driver
 expect_verdicts PASS FAIL PASS PASS PASS PASS PASS PASS
-expect 2 FAIL 'concierge runs ""' '(concierge.model)'
+expect 2 FAIL 'gptlive runs ""' '(voice.gptlive.model)'
 # The local settings come from the recorder's own report, GET /api/config's local_settings: the
 # settings it applied from ghost-wispr.local.yaml, as JSON. The driver reads no YAML of that file.
 # Each case below writes the file on the fake Pi as the recorder read it, and the report the

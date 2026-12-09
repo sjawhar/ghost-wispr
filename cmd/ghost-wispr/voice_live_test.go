@@ -89,23 +89,27 @@ func TestTheVoiceStartsWithASpeaker(t *testing.T) {
 	}
 }
 
-// The office Pi's config carries voice B's OpenAI workload identity, so that
-// picking gptlive on the settings page builds GPT-Live's session on the
-// exchange loop with no other change. It keeps voice A as the engine it
-// starts with.
+// The office Pi's config names GPT-Live as its voice, never the removed voice
+// A, and carries voice B's OpenAI workload identity, so turning the voice on
+// from the settings page builds GPT-Live's session on the exchange loop with
+// no other change.
 func TestThePiConfigCanPickVoiceB(t *testing.T) {
-	cfg, _, err := config.Load(filepath.Join("..", "..", "deploy", "pi", "files", "ghost-wispr.yaml"))
+	cfg, warnings, err := config.Load(filepath.Join("..", "..", "deploy", "pi", "files", "ghost-wispr.yaml"))
 	if err != nil {
 		t.Fatalf("load the Pi's config: %v", err)
 	}
-	if cfg.Voice.Engine != config.VoiceEngineTTS {
-		t.Errorf("the Pi starts with voice.engine %q, want %q until a build with voice B runs there", cfg.Voice.Engine, config.VoiceEngineTTS)
+	if cfg.Voice.Engine != config.VoiceEngineGPTLive {
+		t.Errorf("the Pi starts with voice.engine %q, want %q", cfg.Voice.Engine, config.VoiceEngineGPTLive)
+	}
+	for _, w := range warnings {
+		if strings.Contains(w, "voice.engine") {
+			t.Errorf("the Pi's config loads with the warning %q, want none about voice.engine", w)
+		}
 	}
 	ids := cfg.Providers["openai"].Auth
 	if ids.Kind != config.AuthOpenAIWIF || !strings.HasPrefix(ids.IdentityProviderID, "idp_") || !strings.HasPrefix(ids.ServiceAccountID, "user-") {
 		t.Fatalf("the Pi's openai provider signs in with %+v, want OpenAI workload identity with its identity provider (idp_…) and service account (user-…)", ids)
 	}
-	cfg.Voice.Engine = config.VoiceEngineGPTLive
 	var source voiceSource
 	source.apply(t.Context(), &cfg)
 	if v, err := source.Live(); err != nil {

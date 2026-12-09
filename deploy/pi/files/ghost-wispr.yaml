@@ -58,11 +58,10 @@ providers:
   #   auth:
   #     kind: google_id_token
   #     audience: model-gateway-gce
-  # Vertex AI in the Pi's Google project, signed in with a Google access token. The Concierge,
-  # summaries and search call Gemini here directly. Each generate call here (the Concierge's and
-  # the summaries') carries these labels, which Vertex AI copies into Cloud Billing, so the Pi's
-  # Gemini spend is attributed to its owner, Dispatch project and stream;
-  # search's embeddings carry none.
+  # Vertex AI in the Pi's Google project, signed in with a Google access token. Summaries and
+  # search call Gemini here directly. Each summary call carries these labels, which Vertex AI
+  # copies into Cloud Billing, so the Pi's Gemini spend is attributed to its owner, Dispatch project
+  # and stream; search's embeddings carry none.
   vertex:
     api: vertex
     project: theorem-agent-infra
@@ -134,8 +133,8 @@ speaker_enabled: true
 # never lit.
 speaker_device: J75
 mic_device: J75
-# Text-to-speech, for voice A and POST /api/tts/speak: Gemini TTS's Kore voice, streamed from
-# Vertex AI's us multi-region.
+# Text-to-speech, for the voice's read-back and POST /api/tts/speak: Gemini TTS's Kore voice,
+# streamed from Vertex AI's us multi-region.
 tts:
   model: vertex-us/gemini-3.8-flash-tts
   voice: Kore
@@ -151,26 +150,25 @@ jabra_mute_button: true
 envoy_enabled: true
 envoy_hub_url: http://envoy-hub.tail12ec1c.ts.net:9020
 # The meeting voice (README "Meeting voice"): "Wispr, …" at the start of a sentence asks about the
-# work in Dispatch. Voice A, text-to-speech, speaks with the provider and model of tts above.
+# work in Dispatch. Voice B, GPT-Live, answers; voice C, Deepgram's, is picked on the settings page.
 voice:
   enabled: true
-  engine: tts
+  engine: gptlive
   wake_phrases: [Wispr, Ghost Wispr]
   # The paused listener ("Wispr, start recording" while paused) stays off until its false starts
   # are measured below 0.5 an hour on 10 h of speech, with both of the measurement's controls fired.
   paused_listener: false
-  # Voice B, picked on the settings page: OpenAI's GPT-Live, signed in by OpenAI workload identity,
-  # which hands each turn to voice.backend_model (gpt-6-luna by default) through Responses delegation.
+  # Voice B: OpenAI's GPT-Live, signed in by OpenAI workload identity, which hands each turn to
+  # voice.backend_model (gpt-6-luna by default) through Responses delegation.
   gptlive:
     model: openai/gpt-live-1.1
   # Voice C, a voice agent, picked on the settings page: Deepgram's Voice Agent, with the Deepgram key.
   dgagent:
     provider: deepgram
-# The Concierge answers on Gemini on Vertex AI. It reads Dispatch with the Pi's own no-scope token
-# (GHOST_WISPR_DISPATCH_TOKEN, Secret Manager's operator-only-ghost-wispr-dispatch-token, which
-# update.sh reads) and asks an issue's agent through the Envoy listener.
-concierge:
-  model: vertex/gemini-3.5-flash-lite
+  # Dispatch, which the voice reads and writes with the Pi's own no-scope token
+  # (GHOST_WISPR_DISPATCH_TOKEN, Secret Manager's operator-only-ghost-wispr-dispatch-token, which
+  # update.sh reads), and the Envoy listener the Pi's Envoy session opens on, which carries its
+  # questions to an issue's agent.
   dispatch_url: https://dispatch.tail12ec1c.ts.net
   envoy_url: http://envoy-hub.tail12ec1c.ts.net:9020
 # What the Pi gives the call bridge in its first message: the bot's name, the notices the bot posts

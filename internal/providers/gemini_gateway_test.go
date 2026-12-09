@@ -248,8 +248,7 @@ func TestAGeminiAPICheckAtAGatewayCallsEachChatModel(t *testing.T) {
 				Providers: map[string]config.Provider{
 					"gw": {API: config.APIGemini, URL: srv.URL, Auth: config.ProviderAuth{Kind: config.AuthGoogleIDToken, Audience: "model-gateway-example"}},
 				},
-				Concierge:     config.Concierge{Model: "gw/gemini-chat-example"},
-				Summarization: config.Summarization{Model: "gw/gemini-sum-example"},
+				Summarization: config.Summarization{Model: "gw/gemini-sum-example", Presets: map[string]config.Preset{"notes": {Model: "gw/gemini-chat-example"}}},
 			}
 			if tc.tts != "" {
 				cfg.TTS = config.TTS{Model: "gw/" + tc.tts}

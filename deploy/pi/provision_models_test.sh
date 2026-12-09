@@ -115,12 +115,14 @@ config_paths() {
   ' "$1"
 }
 
-# The settings that providers replaced (internal/config, removedSettings): a start that finds one
-# warns, and the role it set is off.
+# The removed settings (internal/config, removedSettings): the per-vendor settings that providers
+# replaced, whose role a start that finds one turns off, and the Concierge's, which moved to voice.
+# Each one warns.
 readonly removed_settings=(genai_backend gcp_project gcp_location embedding_model deepgram_model
   tts_provider tts_model tts_voice tts_max_length summarization.base_url batch_transcription.provider
   voice.tts_engine voice.tts_model voice.tts_voice voice.tts_location
-  voice.gptlive.openai_identity_provider_id voice.gptlive.openai_service_account_id)
+  voice.gptlive.openai_identity_provider_id voice.gptlive.openai_service_account_id
+  concierge.model concierge.dispatch_url concierge.envoy_url)
 
 # assert_models FILE: FILE names the office Pi's providers, each in the Pi's Google project where it
 # is Vertex AI, with the request labels Cloud Billing attributes the Pi's Gemini spend by, and each
@@ -153,11 +155,10 @@ assert_models() {
     'batch_transcription.model: deepgram/nova-3' \
     'summarization.model: vertex/gemini-4-carbon' \
     'embedding.model: vertex/gemini-embedding-2' \
-    'concierge.model: vertex/gemini-3.5-flash-lite' \
     'tts.model: vertex-us/gemini-3.8-flash-tts' \
     'tts.voice: Kore' \
     'voice.enabled: true' \
-    'voice.engine: tts' \
+    'voice.engine: gptlive' \
     'voice.gptlive.model: openai/gpt-live-1.1' \
     'voice.dgagent.provider: deepgram'; do
     grep -Fqx -- "$line" <<<"$paths" || fail "$file does not set $line"
@@ -171,13 +172,13 @@ assert_models() {
   done
   for path in "${removed_settings[@]}"; do
     if grep -q "^${path//./[.]}:" <<<"$paths"; then
-      fail "$file still sets $path, which providers replaced"
+      fail "$file still sets $path, which has been removed"
     fi
   done
 }
 
 # The committed template names the approved providers and models, keeps sync and GC off, and turns
-# Envoy on at the hub's listener, for events and for the Concierge, which reads one Dispatch server.
+# Envoy on at the hub's listener, for events and for the voice, which reads one Dispatch server.
 assert_models "$template"
 for line in \
   'google_credentials_file: /opt/ghost-wispr/google-credentials.json' \
@@ -187,14 +188,17 @@ for line in \
   'gc_max_audio_size_mb: 20000' \
   'envoy_enabled: true' \
   "envoy_hub_url: $hub_url" \
-  "  envoy_url: $hub_url" \
   'jabra_mute_button: true' \
   'mic_device: J75' \
   'speaker_device: J75'; do
   assert_line "$line" "$template"
 done
 assert_count '^gdrive_folder_id:' 0 "$template"
-assert_count '^  dispatch_url: https://[A-Za-z0-9.-][A-Za-z0-9.-]*$' 1 "$template"
+# The voice's Envoy listener is the hub's, and its Dispatch server one https URL, each under voice.
+template_paths=$(config_paths "$template")
+grep -Fqx -- "voice.envoy_url: $hub_url" <<<"$template_paths" || fail "$template does not set voice.envoy_url: $hub_url"
+dispatch_urls=$(grep -c '^voice[.]dispatch_url: https://[A-Za-z0-9.-][A-Za-z0-9.-]*$' <<<"$template_paths") || true
+[[ $dispatch_urls == 1 ]] || fail "$template sets voice.dispatch_url to an https URL $dispatch_urls times, want 1"
 # The template's public_url is the Pi's tailnet name, which the tailnet join checks it has.
 assert_line "public_url: https://$PI_HOST" "$template"
 assert_count '^public_url:' 1 "$template"

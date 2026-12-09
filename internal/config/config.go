@@ -70,8 +70,8 @@ type Embedding struct {
 	Model string `yaml:"model"`
 }
 
-// TTS is text-to-speech: the provider/model and voice that voice A and
-// POST /api/tts/speak speak with.
+// TTS is text-to-speech: the provider/model and voice that the voice's
+// read-back and POST /api/tts/speak speak with.
 type TTS struct {
 	Model     string `yaml:"model"`      // provider/model; "" turns text-to-speech off
 	Voice     string `yaml:"voice"`      // "" is the model's default voice
@@ -80,7 +80,6 @@ type TTS struct {
 
 // The voices, voice.engine's values.
 const (
-	VoiceEngineTTS     = "tts"     // voice A: text-to-speech, with the tts role's model
 	VoiceEngineGPTLive = "gptlive" // voice B: speech-to-speech, OpenAI GPT-Live
 	VoiceEngineDGAgent = "dgagent" // voice C: Deepgram's Voice Agent
 )
@@ -89,7 +88,7 @@ const (
 // live transcript, and a voice answers through the speaker.
 type Voice struct {
 	Enabled     bool     `yaml:"enabled"`
-	Engine      string   `yaml:"engine"`       // tts, gptlive or dgagent
+	Engine      string   `yaml:"engine"`       // gptlive or dgagent
 	WakePhrases []string `yaml:"wake_phrases"` // said at the start of a sentence
 	// PausedListener makes a pause from the power button or the page go to
 	// listening, where a listener in the process holds the microphone for
@@ -109,6 +108,11 @@ type Voice struct {
 	GPTLive GPTLive `yaml:"gptlive"`
 	// DGAgent is voice C's provider and the model that keeps its turns.
 	DGAgent DGAgent `yaml:"dgagent"`
+	// DispatchURL is Dispatch's API, which the voice's functions read and
+	// write with the unit's own token (GHOST_WISPR_DISPATCH_TOKEN).
+	DispatchURL string `yaml:"dispatch_url"`
+	// EnvoyURL is the Envoy listener the unit's Envoy session opens on.
+	EnvoyURL string `yaml:"envoy_url"`
 }
 
 // GPTLive configures voice B (voice.engine gptlive).
@@ -148,12 +152,18 @@ func ParseThinkModel(name string) (provider, model string, err error) {
 	return provider, model, nil
 }
 
-// Concierge configures the agent loop that answers the voice from Dispatch
-// and asks the agents that hold issues, through Envoy.
-type Concierge struct {
-	Model       string `yaml:"model"`
-	DispatchURL string `yaml:"dispatch_url"`
-	EnvoyURL    string `yaml:"envoy_url"`
+// removedVoiceEngineTTS is voice A's voice.engine, which is gone: a config or
+// a settings save that still names it speaks with GPT-Live, and says so.
+const removedVoiceEngineTTS = "tts"
+
+// NormalizeVoiceEngine is voice.engine engine as the voice runs it, with the
+// warning to give when engine named the removed voice A (tts), which runs as
+// GPT-Live; "" otherwise.
+func NormalizeVoiceEngine(engine string) (normalized, warning string) {
+	if engine == removedVoiceEngineTTS {
+		return VoiceEngineGPTLive, `voice.engine tts has been removed — the voice speaks with gptlive; set voice.engine to gptlive or dgagent (README, "Removed settings").`
+	}
+	return engine, ""
 }
 
 // The principals an authorization row (Auth) names, and the two sets of
@@ -354,7 +364,6 @@ type Config struct {
 	JabraMuteButton               bool                `yaml:"jabra_mute_button"`
 	TTS                           TTS                 `yaml:"tts"`
 	Voice                         Voice               `yaml:"voice"`
-	Concierge                     Concierge           `yaml:"concierge"`
 	Auth                          Auth                `yaml:"auth"`
 	Call                          Call                `yaml:"call"`
 
@@ -362,7 +371,7 @@ type Config struct {
 	// ProviderKeys are the keys of the api_key providers, by the variable
 	// each one's auth.env names (APIKey reads one).
 	ProviderKeys  map[string]string `yaml:"-"`
-	DispatchToken string            `yaml:"-"` // the unit's own Dispatch credential, for the Concierge
+	DispatchToken string            `yaml:"-"` // the unit's own Dispatch credential, for the voice's Dispatch reads and writes
 	// keysSet are the variables of the keys SetAPIKey set: the only keys a
 	// store writes to .env. A key only the environment holds, such as a
 	// credential broker's short-lived one, stays off the disk.
@@ -799,11 +808,10 @@ func applyEnvOverrides(cfg *Config) []string {
 		cfg.Voice.PausedListenerThreads = n
 	}
 	for key, field := range map[string]*string{
-		"VOICE_ENGINE":           &cfg.Voice.Engine,
-		"VOICE_BACKEND_MODEL":    &cfg.Voice.BackendModel,
-		"CONCIERGE_MODEL":        &cfg.Concierge.Model,
-		"CONCIERGE_DISPATCH_URL": &cfg.Concierge.DispatchURL,
-		"CONCIERGE_ENVOY_URL":    &cfg.Concierge.EnvoyURL,
+		"VOICE_ENGINE":        &cfg.Voice.Engine,
+		"VOICE_BACKEND_MODEL": &cfg.Voice.BackendModel,
+		"VOICE_DISPATCH_URL":  &cfg.Voice.DispatchURL,
+		"VOICE_ENVOY_URL":     &cfg.Voice.EnvoyURL,
 	} {
 		if v := strings.TrimSpace(os.Getenv(EnvPrefix + key)); v != "" {
 			*field = v
@@ -883,6 +891,12 @@ func inspectGoogleCredentialFile(path string) googleCredentialInfo {
 func validate(cfg *Config) []string {
 	var warnings []string
 	cfg.Voice.Engine = strings.ToLower(strings.TrimSpace(cfg.Voice.Engine))
+	// Voice A (tts) is gone: a saved engine: tts, in the file, the local
+	// settings or the environment, speaks with GPT-Live.
+	var removedEngine string
+	if cfg.Voice.Engine, removedEngine = NormalizeVoiceEngine(cfg.Voice.Engine); removedEngine != "" {
+		warnings = append(warnings, removedEngine)
+	}
 	if strings.TrimSpace(cfg.BatchTranscription.Model) == "" {
 		cfg.BatchTranscription.Model = cfg.Transcription.Model
 	}
@@ -1074,15 +1088,9 @@ func validateVoice(cfg *Config) []string {
 		warnings = append(warnings, "voice.enabled needs speaker_enabled: true — the voice is off.")
 	}
 	switch v.Engine {
-	case VoiceEngineTTS, VoiceEngineGPTLive, VoiceEngineDGAgent:
+	case VoiceEngineGPTLive, VoiceEngineDGAgent:
 	default:
-		warnings = append(warnings, fmt.Sprintf("Invalid voice.engine %q — supported engines are tts, gptlive, dgagent.", v.Engine))
-	}
-	if v.Engine == VoiceEngineTTS && strings.TrimSpace(cfg.TTS.Model) == "" {
-		warnings = append(warnings, "voice.engine tts needs tts.model — set it to the provider/model the voice speaks with.")
-	}
-	if v.Engine == VoiceEngineTTS && strings.TrimSpace(cfg.Concierge.Model) == "" {
-		warnings = append(warnings, "The voice needs concierge.model — set it to provider/model, such as vertex/gemini-3.5-flash-lite; the voice cannot answer.")
+		warnings = append(warnings, fmt.Sprintf("Invalid voice.engine %q — supported engines are gptlive, dgagent.", v.Engine))
 	}
 	phrases := v.WakePhrases[:0]
 	for _, p := range v.WakePhrases {
@@ -1100,12 +1108,12 @@ func validateVoice(cfg *Config) []string {
 			warnings = append(warnings, fmt.Sprintf("voice.dgagent.think_model: %v — voice C cannot start.", err))
 		}
 	}
-	for name, raw := range map[string]string{"concierge.dispatch_url": cfg.Concierge.DispatchURL, "concierge.envoy_url": cfg.Concierge.EnvoyURL} {
+	for name, raw := range map[string]string{"voice.dispatch_url": v.DispatchURL, "voice.envoy_url": v.EnvoyURL} {
 		if raw == "" {
 			continue
 		}
 		if u, err := url.Parse(raw); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-			warnings = append(warnings, name+" must be an absolute http or https URL — the Concierge cannot reach it.")
+			warnings = append(warnings, name+" must be an absolute http or https URL — the voice cannot reach it.")
 		}
 	}
 	return warnings

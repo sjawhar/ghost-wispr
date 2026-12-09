@@ -1284,8 +1284,8 @@ func main() {
 	// Dispatch's project keys: keyterms of the live transcript, and the
 	// projects whose spoken keys the voice writes as keys (R4).
 	var dispatchProjects projectKeys
-	if cfg.SpeakerEnabled && cfg.DispatchToken != "" && cfg.Concierge.DispatchURL != "" {
-		if client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, newDispatchHTTP(appLogger)); err != nil {
+	if cfg.SpeakerEnabled && cfg.DispatchToken != "" && cfg.Voice.DispatchURL != "" {
+		if client, err := dispatch.NewClient(cfg.Voice.DispatchURL, cfg.DispatchToken, newDispatchHTTP(appLogger)); err != nil {
 			slog.Warn("Dispatch's project keys", "error", err)
 		} else {
 			watchProjectKeys(ctx, client.Projects, projectKeysEvery, &dispatchProjects)
@@ -1953,7 +1953,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		// Every message an agent sends the unit's Envoy session goes to the
 		// exchange loop, which holds it as a result.
 		voiceEnvoy = &envoyLifetime{
-			ctx: ctx, url: cfg.Concierge.EnvoyURL, store: store, logger: appLogger, deliver: voiceHooks.Deliver,
+			ctx: ctx, url: cfg.Voice.EnvoyURL, store: store, logger: appLogger, deliver: voiceHooks.Deliver,
 		}
 		followVoiceEnabled(&voiceHooks, voiceEnvoy)(&cfg)
 		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, voiceEnvoy))
