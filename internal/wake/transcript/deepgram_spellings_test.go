@@ -16,6 +16,9 @@ func TestDeepgramsSpellingsOfAGreetingAndARequestOpenACall(t *testing.T) {
 		{"High Whisper.", ""},
 		{"High Whisper. When was in for 2440 last updated?", "When was in for 2440 last updated?"},
 		{"High, Whisper. Remind me what Infra eighty two fifty two is about.", "Remind me what Infra eighty two fifty two is about."},
+		// "High" addresses someone: after it, the name that closes its sentence is a call whatever
+		// follows, as after "Hi" (addressOpeners).
+		{"High Whisper. It held the", "It held the"},
 		{"Whisper summarizing for $97.70. Six for me.", "summarizing for $97.70. Six for me."},
 		{"Whisper summarizing for $53.94 for me.", "summarizing for $53.94 for me."},
 		{"Whisper summarising infra twelve for me.", "summarising infra twelve for me."},
