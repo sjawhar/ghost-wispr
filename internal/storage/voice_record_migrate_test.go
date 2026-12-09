@@ -13,7 +13,7 @@ import (
 )
 
 // oldVoiceTime is the text form commit 78fc89d4 gave the question log's and
-// the ledger's times (its voiceTaskTime): fixed width, in UTC.
+// the ledger's times: fixed width, in UTC.
 const oldVoiceTime = "2006-01-02T15:04:05.000000000Z07:00"
 
 // migratedStarted is when the old sessions of the migration tests start.
