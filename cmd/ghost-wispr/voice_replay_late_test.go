@@ -125,7 +125,7 @@ func TestTheLateAnswerCountFindsAPlantedLateAnswer(t *testing.T) {
 	}
 
 	// Through the loop: two wakes of one recorded session, 15.5 s apart.
-	phrases := []recognizedPhrase{{"Wispr, when does the tap ship?", 15, 30}, {"Wispr, what is new on ABC-12?", 170, 190}}
+	phrases := []recognizedPhrase{{text: "Wispr, when does the tap ship?", first: 15, last: 30}, {text: "Wispr, what is new on ABC-12?", first: 170, last: 190}}
 	for _, c := range []struct {
 		name  string
 		keeps bool
