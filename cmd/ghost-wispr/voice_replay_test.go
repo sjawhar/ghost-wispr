@@ -1566,3 +1566,120 @@ func TestAConfigErrorPrintsNoURLUserInformation(t *testing.T) {
 		})
 	}
 }
+
+// heldRun is a played request of session S1, "Wispr, go ahead.", whose
+// span begins when its one segment plays, an hour after base: its plan,
+// the request accepting outcomes, and when its span begins.
+func heldRun(t *testing.T, base time.Time, outcomes ...corpusOutcome) (map[string]*replayPlan, *corpusRequest, map[*corpusRequest][]int, time.Time) {
+	t.Helper()
+	segments := []transcribe.Segment{{Text: "Wispr, go ahead.", StartTime: 1, EndTime: 2, Timestamp: base.Add(2 * time.Second)}}
+	plan := newReplayPlan(segments, clockBases(segments), clockBases(segments)[0], replayTail)
+	plan.start, plan.played = base.Add(time.Hour), 1
+	req := askOf("1", segments[0].Timestamp, segments[0].Timestamp)
+	req.Said, req.Outcomes = "Wispr, go ahead.", outcomes
+	owned, unknown, err := ownSegments([]*corpusRequest{req}, []*replaySession{{ID: "S1", Segments: segments}})
+	if err != nil || unknown != "" {
+		t.Fatalf("ownership: %v, %q", err, unknown)
+	}
+	return map[string]*replayPlan{"S1": plan}, req, owned, plan.saidAt(0)
+}
+
+// TestAHeldAnswerPlayedWhenAskedIsUseful fails if a request that accepts
+// the held answer of a session or an issue (speak_held) cannot be useful
+// when the replay holds what it needs: a recorded reply of that session, or
+// about that issue, delivered to the request's meeting and held there, then
+// a speech the speaker played in the request's span, which is what asked
+// for it, with a judge that agrees the speech says it. It fails too if such
+// a request is useful without that evidence: no reply of its session, one
+// the loop did not hold, one delivered to another meeting, a speech that
+// played before the reply arrived, or none at all.
+func TestAHeldAnswerPlayedWhenAskedIsUseful(t *testing.T) {
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	_, _, _, asked := heldRun(t, base)
+	reply := func(session, from, issue string, at time.Time, held bool) replyEntry {
+		return replyEntry{Reply: corpusReply{Session: session, At: base, Issue: issue, From: from, Text: "PR 80 merged the tap."}, At: at, Delivered: true, Held: held, EventID: "replay-reply-1"}
+	}
+	spoke := spokenText{At: asked.Add(time.Second), Recording: "S1", Speech: 7, Text: "The tap agent says PR 80 merged the tap.", Played: asked.Add(1500 * time.Millisecond), Ended: true}
+	ofAgent := corpusOutcome{SpeakHeld: &corpusTarget{Session: "agent-7"}}
+	ofIssue := corpusOutcome{SpeakHeld: &corpusTarget{Issue: "abc-12"}}
+	for _, c := range []struct {
+		name    string
+		outcome corpusOutcome
+		replies []replyEntry
+		spoken  []spokenText
+		useful  bool
+	}{
+		{"the held reply of agent-7, played when asked", ofAgent, []replyEntry{reply("S1", "agent-7", "ABC-12", asked.Add(-10*time.Second), true)}, []spokenText{spoke}, true},
+		{"the held reply about ABC-12, played when asked", ofIssue, []replyEntry{reply("S1", "agent-7", "ABC-12", asked.Add(-10*time.Second), true)}, []spokenText{spoke}, true},
+		{"no reply of agent-7", ofAgent, []replyEntry{reply("S1", "agent-9", "", asked.Add(-10*time.Second), true)}, []spokenText{spoke}, false},
+		{"a reply the loop did not hold", ofAgent, []replyEntry{reply("S1", "agent-7", "ABC-12", asked.Add(-10*time.Second), false)}, []spokenText{spoke}, false},
+		{"a reply to another meeting", ofAgent, []replyEntry{reply("S2", "agent-7", "ABC-12", asked.Add(-10*time.Second), true)}, []spokenText{spoke}, false},
+		{"a speech that played before the reply arrived", ofAgent, []replyEntry{reply("S1", "agent-7", "ABC-12", asked.Add(5*time.Second), true)}, []spokenText{spoke}, false},
+		{"no speech played", ofAgent, []replyEntry{reply("S1", "agent-7", "ABC-12", asked.Add(-10*time.Second), true)}, nil, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			plans, req, owned, _ := heldRun(t, base, c.outcome)
+			judge := &replayJudge{client: &judgeClient{answer: `{"useful": true, "why": "It spoke the held answer."}`}}
+			run := &replayRun{}
+			run.fill(t.Context(), []*corpusRequest{req}, owned, plans, &replayLog{replies: c.replies, spoken: c.spoken}, &replayRecord{}, judge)
+			if got := &run.Requests[0]; got.Useful != c.useful {
+				t.Errorf("the request is %s (code check %s); want useful %v", got.Result, got.CodeCheck.Why, c.useful)
+			}
+		})
+	}
+}
+
+// TestACorpusOutcomeThatCannotHoldIsRefused fails if the corpus takes an
+// outcome no replay can see hold: an act of a function that makes no act,
+// or a Dispatch write to a session, a title or a role, which a write never
+// reaches. It fails too if an outcome it takes cannot hold: a put_notes
+// write, which the replay's Dispatch writer keeps as a comment, must hold
+// when the voice record names the write put_notes. Its controls, an ask to
+// a role and a comment on an issue, are taken.
+func TestACorpusOutcomeThatCannotHoldIsRefused(t *testing.T) {
+	for _, c := range []struct {
+		name, problem string
+		outcome       map[string]any
+	}{
+		{"an act of no function that acts", "no function whose act the replay sees", map[string]any{"act": "close_issue", "target": map[string]any{"issue": "ABC-12"}}},
+		{"a comment to a session", "its target is an issue", map[string]any{"act": "comment", "target": map[string]any{"session": "agent-7"}}},
+		{"a put_notes to a role", "its target is an issue", map[string]any{"act": "put_notes", "target": map[string]any{"role": "builder"}}},
+		{"control: an ask to a role", "", map[string]any{"act": "ask_agent", "target": map[string]any{"role": "builder"}}},
+		{"control: a put_notes on an issue", "", map[string]any{"act": "put_notes", "target": map[string]any{"issue": "ABC-12"}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			at := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+			path := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(map[string]any{"id": "1", "session": "S1", "from": at, "to": at}, c.outcome)}})
+			_, err := readCorpus(path)
+			switch {
+			case c.problem == "" && err != nil:
+				t.Errorf("the corpus is refused: %v", err)
+			case c.problem != "" && (err == nil || !strings.Contains(err.Error(), c.problem)):
+				t.Errorf("the corpus is read (%v); want it refused, saying %s", err, c.problem)
+			}
+		})
+	}
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name, recorded, act string
+		useful              bool
+	}{
+		{"a put_notes the voice record names", "put_notes", "put_notes", true},
+		{"control: a comment the voice record names", "comment", "comment", true},
+		{"control: a comment, asked for as put_notes", "comment", "put_notes", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			plans, req, owned, asked := heldRun(t, base, corpusOutcome{Act: c.act, Target: &corpusTarget{Issue: "ABC-12"}})
+			log := &replayLog{writes: []dispatchWrite{{At: asked.Add(time.Second), Recording: "S1", Method: "comment", Name: "comment", Target: "ABC-12", Text: "The meeting's notes."}}}
+			record := &replayRecord{writes: []storage.VoiceItem{{SessionID: "S1", Kind: "write", Name: c.recorded, Text: "The meeting's notes."}}}
+			run := &replayRun{}
+			run.fill(t.Context(), []*corpusRequest{req}, owned, plans, log, record, nil)
+			if got := &run.Requests[0]; got.Useful != c.useful {
+				t.Errorf("the request is %s (%s); want useful %v", got.Result, got.CodeCheck.Why, c.useful)
+			}
+			if len(run.Acts) != 1 || run.Acts[0].Name != c.recorded {
+				t.Errorf("the run's acts are %+v; want the one write, named %s", run.Acts, c.recorded)
+			}
+		})
+	}
+}
