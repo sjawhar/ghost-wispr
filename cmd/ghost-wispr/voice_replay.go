@@ -238,26 +238,35 @@ func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
 }
 
 // replaySession is a recorded session as a replay plays it: its id, where it
-// was read from, its segments with their clock bases (clockBases, taken on
-// the whole session before any window), and the agents an export says
-// joined it. The unit keeps no record of an ended meeting's joined agents
-// (GET /api/sessions/<id>/joined-agents lists the live roster only), so a
-// session read from its database has none given.
+// was read from, its segments placed on the recording's clock (placed: each
+// one's base, taken on the whole session before any window, and its owner,
+// the recording session whose recording holds its audio), and the agents an
+// export says joined it. The unit keeps no record of an ended meeting's
+// joined agents (GET /api/sessions/<id>/joined-agents lists the live roster
+// only), so a session read from its database has none given. Its start, when
+// its recording's first sample was taken, and, read from the unit's
+// database, its row, place its recordings (sessionRoomAudio).
 type replaySession struct {
-	ID       string
-	Source   string
-	Segments []transcribe.Segment
-	bases    []time.Time
-	Joined   []server.JoinedAgent
+	ID           string
+	Source       string
+	Segments     []transcribe.Segment
+	bases        []time.Time
+	owners       []string
+	Joined       []server.JoinedAgent
+	startedAt    time.Time
+	fromDatabase bool
+	row          storage.Session
 }
 
 // loadReplaySession reads arg: a JSON export of GET /api/sessions/<id>, with
 // an optional joined_agents array of GET /api/sessions/<id>/joined-agents's
 // shape, or a recorder session id, read from the unit's database at dbPath
-// through a read-only connection, as ghost-wispr voice questions reads it. A
-// segment with no words is left out: no Deepgram final holds none.
+// through a read-only connection (storage.ReadOnly), as ghost-wispr voice
+// questions reads it. A segment with no words is left out: no Deepgram final
+// holds none.
 func loadReplaySession(arg, dbPath string) (*replaySession, error) {
 	var session *replaySession
+	var p *placed
 	if info, err := os.Stat(arg); err == nil && info.Mode().IsRegular() {
 		raw, err := os.ReadFile(arg)
 		if err != nil {
@@ -274,7 +283,14 @@ func loadReplaySession(arg, dbPath string) (*replaySession, error) {
 		if export.Session.ID == "" {
 			return nil, fmt.Errorf("the session export %s names no session id", arg)
 		}
-		session = &replaySession{ID: export.Session.ID, Source: arg, Segments: export.Segments, Joined: export.Joined}
+		session = &replaySession{ID: export.Session.ID, Source: arg, Joined: export.Joined, startedAt: export.Session.StartedAt}
+		var kept []transcribe.Segment
+		for _, seg := range export.Segments {
+			if strings.TrimSpace(seg.Text) != "" {
+				kept = append(kept, seg)
+			}
+		}
+		p = placeExport(session.ID, session.startedAt, kept)
 	} else {
 		if strings.ContainsRune(arg, os.PathSeparator) || strings.HasSuffix(arg, ".json") {
 			return nil, fmt.Errorf("no session export at %s", arg)
@@ -284,37 +300,45 @@ func loadReplaySession(arg, dbPath string) (*replaySession, error) {
 			return nil, err
 		}
 		defer func() { _ = db.Close() }()
-		_, segments, err := storage.ReadSessionTranscript(db, arg)
+		unit := storage.NewReadOnly(db)
+		row, err := unit.GetSession(arg)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("the unit's database at %s holds no session %s", dbPath, arg)
 		}
 		if err != nil {
 			return nil, err
 		}
-		session = &replaySession{ID: arg, Source: "the unit's database", Segments: segments}
-	}
-	kept := session.Segments[:0]
-	for _, seg := range session.Segments {
-		if strings.TrimSpace(seg.Text) != "" {
-			kept = append(kept, seg)
+		stored, err := unit.StoredSegments(arg)
+		if err != nil {
+			return nil, err
+		}
+		kept := stored[:0]
+		for i := range stored {
+			if strings.TrimSpace(stored[i].Text) != "" {
+				kept = append(kept, stored[i])
+			}
+		}
+		session = &replaySession{ID: arg, Source: "the unit's database", startedAt: row.StartedAt, fromDatabase: true, row: row}
+		if p, err = placeStored(unit, &row, kept); err != nil {
+			return nil, err
 		}
 	}
-	session.Segments = kept
-	session.bases = clockBases(kept)
+	session.Segments, session.bases, session.owners = p.segments, p.bases, p.owners
 	return session, nil
 }
 
-// window keeps the segments stored from from to to, with their bases; a zero
-// bound is none.
+// window keeps the segments stored from from to to, with where they lie; a
+// zero bound is none.
 func (s *replaySession) window(from, to time.Time) {
 	var segments []transcribe.Segment
 	var bases []time.Time
+	var owners []string
 	for i, seg := range s.Segments {
 		if (from.IsZero() || !seg.Timestamp.Before(from)) && (to.IsZero() || !seg.Timestamp.After(to)) {
-			segments, bases = append(segments, seg), append(bases, s.bases[i])
+			segments, bases, owners = append(segments, seg), append(bases, s.bases[i]), append(owners, s.owners[i])
 		}
 	}
-	s.Segments, s.bases = segments, bases
+	s.Segments, s.bases, s.owners = segments, bases, owners
 }
 
 // selectRequests are the corpus's requests of the replayed sessions that
