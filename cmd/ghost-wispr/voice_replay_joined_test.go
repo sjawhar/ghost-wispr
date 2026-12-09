@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -142,4 +143,50 @@ func TestAJoinedSpeechIsPlacedByTheSpeechItJoined(t *testing.T) {
 			t.Errorf("the text report does not say the code check is UNKNOWN:\n%s", text.String())
 		}
 	})
+}
+
+// TestAJoinedSpeechIsReportedWhereItPlayed fails if the request's report,
+// and with it what the judge reads and the spoken-fact column, places a
+// speech that played inside another one anywhere but where the code check
+// does: by that speech's start and end, never by when the voice said its
+// words, which can lie outside the span the audio played in. A speech
+// played wholly in the span is reported, given to the judge and measured;
+// one played wholly before it is not, whenever its words came; one that
+// played across the span's edge is reported as UNKNOWN, and its request is
+// UNKNOWN. Its control, words and playback both in the span, is reported.
+func TestAJoinedSpeechIsReportedWhereItPlayed(t *testing.T) {
+	const text = "Jade confirmed the tap merged."
+	for _, c := range []struct {
+		name                     string
+		said, joinFrom, joinTo   time.Duration // after the span's start
+		reported, unknown, given bool
+	}{
+		{"its words before the span, its audio inside it", -time.Second, 2 * time.Second, 3 * time.Second, true, false, true},
+		{"control: its words and its audio inside the span", time.Second, 2 * time.Second, 3 * time.Second, true, false, true},
+		{"its words inside the span, its audio before it", time.Second, -5 * time.Second, -3 * time.Second, false, false, false},
+		{"its audio across the span's start", time.Second, -time.Second, time.Second, true, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			plans, req, owned, from := heldRun(t, lateBase, corpusOutcome{Answer: true})
+			speech := spokenText{At: from.Add(c.said), Recording: "S1", Speech: 99, Text: text, Joined: true, JoinedFrom: from.Add(c.joinFrom), JoinedTo: from.Add(c.joinTo)}
+			model := &judgeClient{answer: `{"useful": true, "why": "It said the tap merged."}`}
+			run := &replayRun{}
+			run.fill(t.Context(), []*corpusRequest{req}, owned, plans, &replayLog{spoken: []spokenText{speech}}, &replayRecord{}, &replayJudge{client: model})
+			got := &run.Requests[0]
+			reported := len(got.Spoken) == 1 && got.Spoken[0].Text == text
+			measured := slices.ContainsFunc(got.SpokenFacts, func(f spokenFact) bool { return f.Text == "Jade" })
+			switch {
+			case reported != c.reported || measured != c.reported:
+				t.Errorf("the request reports %+v and the facts %+v; want the speech reported and measured %v", got.Spoken, got.SpokenFacts, c.reported)
+			case c.reported && strings.Contains(got.Spoken[0].State, "UNKNOWN") != c.unknown:
+				t.Errorf("the speech's state is %q; want it UNKNOWN %v", got.Spoken[0].State, c.unknown)
+			case strings.Contains(model.prompt(), text) != c.given:
+				t.Errorf("the judge was given the speech %v; want %v: %s", strings.Contains(model.prompt(), text), c.given, model.prompt())
+			case c.unknown && got.Result != resultUnknown:
+				t.Errorf("the request is %s; want UNKNOWN, its speech played across the span's edge", got.Result)
+			case !c.unknown && got.CodeCheck.Useful != c.reported:
+				t.Errorf("the code check is %+v; want useful %v, as the report places the speech", got.CodeCheck, c.reported)
+			}
+		})
+	}
 }
