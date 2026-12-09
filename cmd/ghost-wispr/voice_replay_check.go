@@ -33,7 +33,8 @@ type replayCorpus struct {
 // the stored times of the segments it owns (every segment of its session
 // stored from From to To), its words, what it needs ("", "write" or
 // "research"), every outcome it accepts, what a useful answer holds, and
-// what useful means here, for the judge.
+// what useful means here, for the judge. wake, set by the replay, says its
+// words hold the wake word (holdsWakeWord).
 type corpusRequest struct {
 	ID       string          `json:"id"`
 	Session  string          `json:"session"`
@@ -44,6 +45,7 @@ type corpusRequest struct {
 	Outcomes []corpusOutcome `json:"outcomes"`
 	Facts    []string        `json:"facts"`
 	Note     string          `json:"note"`
+	wake     bool
 }
 
 // corpusOutcome is one outcome a request accepts: an act of a function to a
@@ -298,8 +300,8 @@ func (r *requestRun) holds(t time.Time) bool { return !t.Before(r.from) && t.Bef
 // played are the speeches of the span the speaker played a frame of.
 func (r *requestRun) played() []string {
 	var texts []string
-	for _, s := range r.spoken {
-		if !s.Played.IsZero() && r.holds(s.Played) {
+	for i := range r.spoken {
+		if s := &r.spoken[i]; !s.Played.IsZero() && r.holds(s.Played) {
 			texts = append(texts, fmt.Sprintf("%q", s.Text))
 		}
 	}

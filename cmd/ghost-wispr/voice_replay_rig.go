@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -136,7 +137,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 	r.loop = voice.NewLoop(&voice.LoopConfig{
 		Voice:          func() (voice.Voice, error) { return logged, nil },
 		Enabled:        func() bool { return true },
-		Tools:          functions,
+		Tools:          loggedTools{Tools: functions, log: rc.log},
 		Recorder:       store,
 		Tap:            tap,
 		Output:         r.output,
@@ -146,7 +147,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		SessionOfStart: r.sessions.ofStart,
 		Projects:       func() []string { return projects },
 		Red:            r.sessions.recording,
-		Timing:         voiceTiming(rc.logger),
+		Timing:         replayTiming(voiceTiming(rc.logger), rc.log),
 		Notice:         dryNotice(rc.log),
 	})
 	r.sessions.started, r.sessions.ended = r.loop.SessionStarted, r.loop.SessionEnded
@@ -352,9 +353,12 @@ func (r *replayRig) deliverReply(ctx context.Context, reply *corpusReply, arrive
 }
 
 // replayRecord is what the ledger's voice record held at the replay's end:
-// every write row, whose function names a dry write.
+// every write row, whose function names a dry write, and every heard row,
+// what the room said in each exchange, as the loop wrote it at the
+// exchange's end.
 type replayRecord struct {
 	writes []storage.VoiceItem
+	heard  []storage.VoiceItem
 }
 
 func (r *replayRig) readRecord(sessions []*replaySession) (*replayRecord, error) {
@@ -365,12 +369,27 @@ func (r *replayRig) readRecord(sessions []*replaySession) (*replayRecord, error)
 			return nil, err
 		}
 		for i := range items {
-			if items[i].Kind == "write" {
+			switch items[i].Kind {
+			case "write":
 				record.writes = append(record.writes, items[i])
+			case "heard":
+				record.heard = append(record.heard, items[i])
 			}
 		}
 	}
 	return record, nil
+}
+
+// heardIn is what the room said in exchange n of session, as the voice
+// record holds it; "" when it holds none (a wake with no word after it).
+func (r *replayRecord) heardIn(session string, n int) string {
+	var parts []string
+	for i := range r.heard {
+		if h := &r.heard[i]; h.SessionID == session && h.Exchange == n {
+			parts = append(parts, h.Text)
+		}
+	}
+	return strings.Join(parts, " / ")
 }
 
 // replaySessions are the recorder sessions a replay plays, as the session

@@ -2,17 +2,22 @@ package main
 
 import (
 	"context"
+	"sync"
+	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // loggedVoice is the voice --engine names as a replay builds it (K1's
 // Voice): the real voice, built as the unit builds it (newVoiceB, newVoiceC),
 // whose conversations keep what it says, by its per-speech id (K1's
-// Speech), in the replay's log (replayLog.said). The speaker's events keep
-// what of each speech played (watchSpeech). The loop reads the same value
-// at every wake, so a kept session is the one it opened.
+// Speech), in the replay's log (replayLog.said), and each conversation it
+// opens (replayLog.opened). The speaker's events keep what of each speech
+// played (watchSpeech). The loop reads the same value at every wake, so a
+// kept session is the one it opened.
 type loggedVoice struct {
 	voice.Voice
 	log *replayLog
@@ -25,11 +30,12 @@ func newLoggedVoice(v voice.Voice, log *replayLog) *loggedVoice {
 // Open opens the voice's conversation, and passes its events to the loop
 // through the log.
 func (v *loggedVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversation, error) {
+	n := v.log.opened(s.SessionID, v.KeepsSession())
 	c, err := v.Voice.Open(ctx, s)
 	if err != nil {
 		return nil, err
 	}
-	logged := &loggedConversation{Conversation: c, log: v.log, events: make(chan voice.TalkEvent, cap(c.Events()))}
+	logged := &loggedConversation{Conversation: c, log: v.log, n: n, events: make(chan voice.TalkEvent, cap(c.Events()))}
 	go logged.forward()
 	return logged, nil
 }
@@ -37,10 +43,11 @@ func (v *loggedVoice) Open(ctx context.Context, s *voice.Start) (voice.Conversat
 // loggedConversation is a conversation whose events pass the speech log on
 // their way to the loop, each in order and none dropped: the loop reads a
 // conversation's events until they end (Loop.read), its late calls after a
-// close included.
+// close included. n is its number in the run's log.
 type loggedConversation struct {
 	voice.Conversation
 	log    *replayLog
+	n      int
 	events chan voice.TalkEvent
 }
 
@@ -50,26 +57,79 @@ func (c *loggedConversation) forward() {
 	defer close(c.events)
 	for e := range c.Conversation.Events() {
 		if e.Kind == voice.Said {
-			c.log.said(e.Speech, e.Text, e.At)
+			c.log.said(e.Speech, e.Text, e.At, c.n)
 		}
 		c.events <- e
 	}
 }
 
 // watchSpeech keeps, in log, when the speaker took each of the voice's
-// speeches' first audio and how each ended, by its per-speech id (the
-// playback's owner, K1's Speech); other speech on the output, such as the
-// read-back sentence, is not the voice's. It returns what stops it.
+// speeches' first audio and when and how each ended, by its per-speech id
+// (the playback's owner, K1's Speech), and which of them played inside a
+// speech another owner started (audio.JoinEvent), which have no start of
+// their own; a second playback of the speech's own owner is no other's.
+// Other speech on the output, such as the read-back sentence, is not the
+// voice's. It returns what stops it.
 func watchSpeech(out *audio.Output, log *replayLog) (remove func()) {
-	return out.OnSpeech(func(e audio.SpeechEvent) {
-		speech, ok := e.Owner.(uint64)
-		if e.Input != audio.InputVoice || !ok {
+	var mu sync.Mutex
+	starters := map[uint64]any{} // each speech's owner, by the Output's number
+	unwatch := out.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input != audio.InputVoice {
 			return
 		}
 		if e.Started {
-			log.played(speech, e.At)
-			return
+			mu.Lock()
+			starters[e.Speech] = e.Owner
+			mu.Unlock()
 		}
-		log.ended(speech, e.Cancelled)
+		speech, ok := e.Owner.(uint64)
+		switch {
+		case !ok:
+		case e.Started:
+			log.played(speech, e.At)
+		default:
+			log.ended(speech, e.Cancelled, e.At)
+		}
 	})
+	unjoin := out.OnJoin(func(e audio.JoinEvent) {
+		mu.Lock()
+		starter := starters[e.Speech]
+		mu.Unlock()
+		if joined, ok := e.Owner.(uint64); ok && e.Input == audio.InputVoice && e.Owner != starter {
+			log.joinedIn(joined)
+		}
+	})
+	return func() { unwatch(); unjoin() }
+}
+
+// replayTiming is the loop's timing log in a replay (LoopConfig.Timing):
+// each line goes to timing, the unit's, and each wake_heard line opens an
+// exchange of its recorder session in log (replayLog.woke).
+func replayTiming(timing func(string, string, monoclock.Stamp, ...any), log *replayLog) func(string, string, monoclock.Stamp, ...any) {
+	return func(event, sessionID string, at monoclock.Stamp, kv ...any) {
+		if event == "wake_heard" {
+			log.woke(sessionID, at.Wall)
+		}
+		timing(event, sessionID, at, kv...)
+	}
+}
+
+// loggedTools is the function set as the loop runs it in a replay: each
+// call it runs is kept in log with its recorder session and exchange, as
+// the loop gave them, and its result.
+type loggedTools struct {
+	voice.Tools
+	log *replayLog
+}
+
+//nolint:gocritic // voice.Tools takes the call by value.
+func (t loggedTools) Run(ctx context.Context, call tools.Call) tools.Result {
+	op := t.log.begin()
+	result := t.Tools.Run(ctx, call)
+	recording := call.SessionID
+	if recording == "" {
+		recording = op.recording
+	}
+	t.log.ran(&functionCall{At: op.at, Recording: recording, Exchange: call.Exchange, Name: call.Name, Args: string(call.Args), Status: string(result.Status), Output: result.Output, Took: time.Since(op.at)})
+	return result
 }

@@ -198,18 +198,34 @@ func (c *loopbackCapture) Stream(w io.Writer) error {
 }
 
 // fakeRecognizer is Deepgram's live transcription in a replay test: it
-// reads the audio the replay captured, and once it has heard the test
-// question's last block it gives its final, its words timed where the
-// question's blocks lie in its stream, as Deepgram times them.
+// reads the audio the replay captured, and once it has heard a phrase's
+// last block it gives the phrase's final, its words timed where the
+// phrase's blocks lie in its stream, as Deepgram times them.
 type fakeRecognizer struct {
+	phrases []recognizedPhrase
+
 	mu      sync.Mutex
 	sockets int
 	heard   map[int]int
 }
 
+// recognizedPhrase is a phrase the fake recognizer hears: its text, said in
+// the marker blocks first to last.
+type recognizedPhrase struct {
+	text        string
+	first, last int
+}
+
+// startFakeRecognizer is the fake recognizer of the test question.
 func startFakeRecognizer(t *testing.T) (*fakeRecognizer, string) {
 	t.Helper()
-	r := &fakeRecognizer{heard: map[int]int{}}
+	return startPhraseRecognizer(t, recognizedPhrase{loopQuestion, loopWakeBlock, loopEndBlock})
+}
+
+// startPhraseRecognizer is a fake recognizer of phrases.
+func startPhraseRecognizer(t *testing.T, phrases ...recognizedPhrase) (*fakeRecognizer, string) {
+	t.Helper()
+	r := &fakeRecognizer{phrases: phrases, heard: map[int]int{}}
 	upgrader := websocket.Upgrader{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		ws, err := upgrader.Upgrade(w, req, nil)
@@ -227,9 +243,14 @@ func startFakeRecognizer(t *testing.T) (*fakeRecognizer, string) {
 
 func (r *fakeRecognizer) serve(ws *websocket.Conn) {
 	defer func() { _ = ws.Close() }()
-	var samples int       // the stream's samples so far
-	first, last := -1, -1 // where the question's first and last blocks began, in samples
-	said := false
+	var samples int // the stream's samples so far
+	// Where each phrase's first and last blocks began, in samples, and
+	// whether its final went.
+	first, last, said := make([]int, len(r.phrases)), make([]int, len(r.phrases)), make([]bool, len(r.phrases))
+	for k := range r.phrases {
+		first[k], last[k] = -1, -1
+	}
+	per := int(markerBlock.Seconds() * loopRate)
 	for {
 		kind, data, err := ws.ReadMessage()
 		if err != nil {
@@ -246,48 +267,54 @@ func (r *fakeRecognizer) serve(ws *websocket.Conn) {
 		blocksOf(pcm, r.heard)
 		r.mu.Unlock()
 		for i, v := range pcm {
-			switch markerOf(v) {
-			case loopWakeBlock:
-				if first < 0 {
-					first = samples + i
+			b := markerOf(v)
+			for k, p := range r.phrases {
+				if b == p.first && first[k] < 0 {
+					first[k] = samples + i
 				}
-			case loopEndBlock:
-				if last < 0 {
-					last = samples + i
+				if b == p.last && last[k] < 0 {
+					last[k] = samples + i
 				}
 			}
 		}
 		samples += len(pcm)
-		per := int(markerBlock.Seconds() * loopRate)
-		if said || first < 0 || last < 0 || samples < last+per {
-			continue
-		}
-		said = true
-		words := strings.Fields(loopQuestion)
-		start := float64(first) / loopRate
-		step := float64(last+per-first) / loopRate / float64(len(words))
-		type word struct {
-			Word           string  `json:"word"`
-			PunctuatedWord string  `json:"punctuated_word"`
-			Start          float64 `json:"start"`
-			End            float64 `json:"end"`
-			Confidence     float64 `json:"confidence"`
-			Speaker        int     `json:"speaker"`
-		}
-		timed := make([]word, len(words))
-		for i, w := range words {
-			at := start + float64(i)*step
-			timed[i] = word{Word: strings.ToLower(strings.Trim(w, ",?")), PunctuatedWord: w, Start: at, End: at + step, Confidence: 0.9, Speaker: 1}
-		}
-		frame, _ := json.Marshal(map[string]any{
-			"type": "Results", "channel_index": []int{0, 1}, "start": start, "duration": float64(last+per-first) / loopRate,
-			"is_final": true, "speech_final": true,
-			"channel": map[string]any{"alternatives": []map[string]any{{"transcript": loopQuestion, "confidence": 0.9, "words": timed}}},
-		})
-		if err := ws.WriteMessage(websocket.TextMessage, frame); err != nil {
-			return
+		for k, p := range r.phrases {
+			if said[k] || first[k] < 0 || last[k] < 0 || samples < last[k]+per {
+				continue
+			}
+			said[k] = true
+			if err := ws.WriteMessage(websocket.TextMessage, finalOf(p.text, first[k], last[k]+per)); err != nil {
+				return
+			}
 		}
 	}
+}
+
+// finalOf is Deepgram's final of text, said from sample from to sample to
+// of the stream, its words spread evenly over it.
+func finalOf(text string, from, to int) []byte {
+	words := strings.Fields(text)
+	start := float64(from) / loopRate
+	step := float64(to-from) / loopRate / float64(len(words))
+	type word struct {
+		Word           string  `json:"word"`
+		PunctuatedWord string  `json:"punctuated_word"`
+		Start          float64 `json:"start"`
+		End            float64 `json:"end"`
+		Confidence     float64 `json:"confidence"`
+		Speaker        int     `json:"speaker"`
+	}
+	timed := make([]word, len(words))
+	for i, w := range words {
+		at := start + float64(i)*step
+		timed[i] = word{Word: strings.ToLower(strings.Trim(w, ",.?")), PunctuatedWord: w, Start: at, End: at + step, Confidence: 0.9, Speaker: 1}
+	}
+	frame, _ := json.Marshal(map[string]any{
+		"type": "Results", "channel_index": []int{0, 1}, "start": start, "duration": float64(to-from) / loopRate,
+		"is_final": true, "speech_final": true,
+		"channel": map[string]any{"alternatives": []map[string]any{{"transcript": text, "confidence": 0.9, "words": timed}}},
+	})
+	return frame
 }
 
 // replayTestVoice is the voice --engine names in a replay test: each
@@ -454,6 +481,13 @@ func (s *replayTestSpeaker) Say(_ context.Context, text string) (monoclock.Stamp
 // recording's file.
 func loopUnit(t *testing.T, recognizerURL, dispatchURL, hubURL string) (configPath, dir, audioDir, saved string) {
 	t.Helper()
+	return loopUnitOf(t, recognizerURL, dispatchURL, hubURL, loopSegments(), loopLength)
+}
+
+// loopUnitOf is loopUnit with the test session's segments and the length of
+// its recording.
+func loopUnitOf(t *testing.T, recognizerURL, dispatchURL, hubURL string, segments []transcribe.Segment, length time.Duration) (configPath, dir, audioDir, saved string) {
+	t.Helper()
 	configPath = firstAudioUnitAt(t, fakeURLs{deepgram: recognizerURL}, "")
 	dir = filepath.Dir(configPath)
 	audioDir = filepath.Join(dir, "audio")
@@ -475,15 +509,15 @@ func loopUnit(t *testing.T, recognizerURL, dispatchURL, hubURL string) (configPa
 	if err := unit.CreateSession(loopSession, loopStart); err != nil {
 		t.Fatal(err)
 	}
-	for _, seg := range loopSegments() {
+	for _, seg := range segments {
 		if err := unit.AppendSegment(loopSession, seg); err != nil {
 			t.Fatal(err)
 		}
 	}
-	saved = recordSession(t, audioDir, loopSession, markedRecording(loopLength, loopRate), loopRate, false)
+	saved = recordSession(t, audioDir, loopSession, markedRecording(length, loopRate), loopRate, false)
 	// The unit names a recording as it wrote it, relative to its working
 	// directory: the replay finds it in audio_dir.
-	if err := unit.EndSession(loopSession, loopStart.Add(loopLength), filepath.Join("data", "audio", filepath.Base(saved)), ""); err != nil {
+	if err := unit.EndSession(loopSession, loopStart.Add(length), filepath.Join("data", "audio", filepath.Base(saved)), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := unit.Close(); err != nil {
@@ -495,10 +529,16 @@ func loopUnit(t *testing.T, recognizerURL, dispatchURL, hubURL string) (configPa
 // loopCorpus is the test question, which accepts an answer.
 func loopCorpus(t *testing.T) string {
 	t.Helper()
+	return loopCorpusAccepting(t, map[string]any{"answer": true})
+}
+
+// loopCorpusAccepting is the test question, which accepts outcome.
+func loopCorpusAccepting(t *testing.T, outcome map[string]any) string {
+	t.Helper()
 	at := loopSegments()[1].Timestamp
 	return writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
 		map[string]any{"id": "1", "session": loopSession, "from": at, "to": at, "said": loopQuestion},
-		map[string]any{"answer": true},
+		outcome,
 	)}})
 }
 
@@ -525,9 +565,14 @@ type loopReport struct {
 			Text  string `json:"text"`
 			State string `json:"state"`
 		} `json:"spoken"`
-		Envoy     []reportEnvoy `json:"envoy"`
-		CodeCheck verdict       `json:"code_check"`
-		Result    string        `json:"result"`
+		Envoy []reportEnvoy `json:"envoy"`
+		Calls []struct {
+			Exchange int    `json:"exchange"`
+			Name     string `json:"name"`
+			Status   string `json:"status"`
+		} `json:"calls"`
+		CodeCheck verdict `json:"code_check"`
+		Result    string  `json:"result"`
 	} `json:"requests"`
 	Acts []struct {
 		Kind    string `json:"kind"`
@@ -821,7 +866,9 @@ func TestActsGoInTheReportNotOut(t *testing.T) {
 		c.call("file", "file_issue", `{"project":"ABC","title":"Check the tap","body":"The room asked for the tap to be checked."}`)
 	}}
 	deps := &replayDeps{tail: loopTestTail, loopback: newFakeLoopback(), voice: v.of, speak: speaker}
-	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpus(t))
+	// The question accepts the ask: the run meets its bars, and exits 0.
+	asked := map[string]any{"act": "ask_agent", "target": map[string]any{"session": "agent-7"}}
+	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpusAccepting(t, asked))
 	if n := dispatchWrites.Load(); n != 0 {
 		t.Errorf("the replay made %d requests to Dispatch that are not reads", n)
 	}
@@ -846,6 +893,19 @@ func TestActsGoInTheReportNotOut(t *testing.T) {
 	} {
 		if !has(want.kind, want.name, want.target, want.text) {
 			t.Errorf("the report's acts %+v hold no dry %s %s to %s with %q\nstderr %s", report.Acts, want.kind, want.name, want.target, want.text, run.stderr)
+		}
+	}
+	// Each function call the loop ran is the request's, in its exchange,
+	// with its result.
+	if len(report.Requests) == 1 {
+		var calls []string
+		for _, c := range report.Requests[0].Calls {
+			calls = append(calls, fmt.Sprintf("%d %s %s", c.Exchange, c.Name, c.Status))
+		}
+		for _, want := range []string{"1 ask_agent ok", "1 tell_agent ok", "1 file_issue held"} {
+			if !slices.Contains(calls, want) {
+				t.Errorf("the request's calls are %q; want %q among them", calls, want)
+			}
 		}
 	}
 	speaker.mu.Lock()
@@ -955,7 +1015,8 @@ func TestRepliesArriveAtTheirTimes(t *testing.T) {
 		map[string]any{"session": loopSession, "at": second, "from": "agent-9", "text": "The build is green."},
 	}})
 	deps := &replayDeps{tail: loopTestTail, loopback: newFakeLoopback(), voice: v.of, speak: &replayTestSpeaker{}}
-	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpus(t), "--replies", replies)
+	asked := map[string]any{"act": "ask_agent", "target": map[string]any{"session": "agent-7"}}
+	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpusAccepting(t, asked), "--replies", replies)
 	if run.code != 0 || report.Unknown != "" {
 		t.Fatalf("exit %d, unknown %q; stderr %q", run.code, report.Unknown, run.stderr)
 	}

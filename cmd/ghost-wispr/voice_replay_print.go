@@ -63,7 +63,13 @@ func (d *replayDocument) print(w io.Writer) error {
 	for _, j := range h.Jumps {
 		fmt.Fprintf(&b, "clock jump: session %s, the segment stored %s may lie up to %.3f s off\n", j.Session, j.RecordedAt, j.Size)
 	}
-	fmt.Fprintf(&b, "tail: %s\njudge: %s\nEnvoy: %s\nunmeasured: %s\nacts: %s\n", h.Tail, h.Judge, h.Envoy, h.Unmeasured, h.Acts)
+	fmt.Fprintf(&b, "tail: %s\njudge: %s\nEnvoy: %s\nunmeasured: %s\nacts: %s\nbars: %s\njudge control: %s\n", h.Tail, h.Judge, h.Envoy, h.Unmeasured, h.Acts, h.Bars, h.JudgeControlRule)
+	if c := h.JudgeControl; c != nil {
+		fmt.Fprintf(&b, "judge control: %d of the %d requests marked useful on what Wispr said that day (at most %d)\n", c.Useful, c.Requests, c.MaxUseful)
+		for _, v := range c.Verdicts {
+			fmt.Fprintf(&b, "  request %s, %d question-log rows: %s\n", v.ID, v.Rows, v.line())
+		}
+	}
 	if d.Unknown != "" {
 		fmt.Fprintf(&b, "\nUNKNOWN: %s\n", d.Unknown)
 		_, err := io.WriteString(w, b.String())
@@ -114,6 +120,51 @@ func (r *replayRun) print(b *strings.Builder) {
 	}
 	fmt.Fprintf(b, "\nsummary: %d of %d requests useful; %d of %d with no needs useful; judgment: %s%s\n",
 		r.Summary.Useful, r.Summary.Requests, r.Summary.UsefulNoNeeds, r.Summary.NoNeeds, r.Summary.Judgment, r.sharedNote())
+	r.LateAnswers.print(b)
+	if r.Bars != nil {
+		if r.Bars.Met {
+			fmt.Fprintf(b, "bars: met (%d of %d requests with the wake word useful, %d needed; %d of %d others)\n", r.Bars.WakeUseful, r.Bars.WakeRows, r.Bars.WakeNeeded, r.Bars.OtherUseful, r.Bars.OtherRows)
+		} else {
+			fmt.Fprintf(b, "bars: MISSED: %s\n", strings.Join(r.Bars.Missed, "; "))
+		}
+	}
+}
+
+// print writes the late-answer count for a person: the count, or UNKNOWN
+// and why, then each speech that started inside an exchange.
+func (l *lateAnswerReport) print(b *strings.Builder) {
+	if l == nil {
+		return
+	}
+	if l.Count != nil {
+		fmt.Fprintf(b, "late answers: %d\n", *l.Count)
+	} else {
+		fmt.Fprintf(b, "late answers: UNKNOWN: %s\n", l.Unknown)
+	}
+	for i := range l.Speeches {
+		s := &l.Speeches[i]
+		tie := ""
+		switch {
+		case s.Late:
+			tie = fmt.Sprintf("LATE: answers exchange %d, unasked", s.Answers[0])
+		case len(s.Answers) == 1:
+			tie = fmt.Sprintf("answers exchange %d (%s)", s.Answers[0], s.Tied)
+			if s.Asked && s.Answers[0] < s.Exchange {
+				tie += ", asked for"
+			}
+		}
+		if s.Why != "" {
+			tie = strings.TrimPrefix(tie+"; "+s.Why, "; ")
+		}
+		fmt.Fprintf(b, "  session %s, exchange %d, speech %d %q: %s\n", s.Session, s.Exchange, s.Speech, oneLine(s.Text), tie)
+	}
+}
+
+func (v *controlVerdict) line() string {
+	if v.Error != "" {
+		return "no verdict: " + v.Error
+	}
+	return mark(v.Useful) + ", " + v.Why
 }
 
 // sharedNote is what the summary says of the maker the run's model shares
@@ -151,10 +202,19 @@ func (r *requestReport) print(b *strings.Builder) {
 	if r.ClockUncertain {
 		uncertain = ", clock uncertain"
 	}
-	fmt.Fprintf(b, "\nrequest %s, session %s, %s to %s, needs %s%s\n  said: %q\n", r.ID, r.Session, r.From, r.To, needs, uncertain, r.Said)
+	wake := ""
+	if r.WakeWord {
+		wake = ", holds the wake word"
+	}
+	fmt.Fprintf(b, "\nrequest %s, session %s, %s to %s, needs %s%s%s\n  said: %q\n", r.ID, r.Session, r.From, r.To, needs, wake, uncertain, r.Said)
 	b.WriteString("  heard (times after its to):\n")
 	for _, h := range r.Heard {
 		fmt.Fprintf(b, "    %+.2f s speaker %d: %q\n", h.AfterTo, h.Speaker, h.Text)
+	}
+	b.WriteString("  function calls:\n")
+	for i := range r.Calls {
+		c := &r.Calls[i]
+		fmt.Fprintf(b, "    %+.2f s exchange %d %s %s: %s (%d ms) %s\n", c.AfterTo, c.Exchange, c.Name, oneLine(c.Args), c.Status, c.TookMS, clipped(oneLine(c.Output), 240))
 	}
 	b.WriteString("  Dispatch:\n")
 	for _, c := range r.Dispatch {
@@ -184,6 +244,19 @@ func (r *requestReport) print(b *strings.Builder) {
 	} else {
 		b.WriteString("  first audio: none\n")
 	}
+	b.WriteString("  answers held past their exchange:\n")
+	for i := range r.Held {
+		h := &r.Held[i]
+		wait := "never played"
+		if h.WaitS != nil {
+			wait = fmt.Sprintf("played in exchange %d, %.2f s after its words", h.PlayedIn, *h.WaitS)
+		}
+		fmt.Fprintf(b, "    %+.2f s said in exchange %d, %s: %q\n", h.AfterTo, h.SaidIn, wait, oneLine(h.Text))
+	}
+	b.WriteString("  spoken facts no function result, transcript or reply held:\n")
+	for _, f := range r.SpokenFacts {
+		fmt.Fprintf(b, "    %+.2f s %s %q\n", f.AfterTo, f.Kind, f.Text)
+	}
 	outcomes := make([]string, 0, len(r.Outcomes))
 	for i := range r.Outcomes {
 		outcomes = append(outcomes, r.Outcomes[i].String())
@@ -198,6 +271,15 @@ func (r *requestReport) print(b *strings.Builder) {
 		fmt.Fprintf(b, "  judge: %s, %s\n", mark(r.Judge.Useful), r.Judge.Why)
 	}
 	fmt.Fprintf(b, "  %s\n", r.Result)
+}
+
+// clipped is text cut to at most n runes, an ellipsis marking the cut.
+func clipped(text string, n int) string {
+	runes := []rune(text)
+	if len(runes) <= n {
+		return text
+	}
+	return string(runes[:n]) + "…"
 }
 
 func mark(useful bool) string {
