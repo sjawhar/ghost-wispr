@@ -328,7 +328,6 @@ func HandlerWithLogger(staticFS fs.FS, hub *Hub, store SessionStore, controls *C
 	registerCallRoute(routes, controls, authz, moduleLogger)
 	registerAPIRoutes(routes, store, controls, healthChecker, cs, embeddingClient)
 	registerSessionDeleteRoute(routes, store, controls, hub, configuredAudioDir(cs))
-	registerVoiceTasksRoute(routes, store)
 	registerVoiceRecordRoute(routes, store)
 
 	fileServer := http.FileServer(http.FS(staticFS))

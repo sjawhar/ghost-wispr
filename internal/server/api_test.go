@@ -51,8 +51,6 @@ type apiStoreStub struct {
 	cleared []string
 	// sourceSessionIDs is, by merged session, the sessions merged into it.
 	sourceSessionIDs map[string][]string
-	// voiceTasks is, by session, the questions the voice sent agents.
-	voiceTasks map[string][]storage.VoiceTask
 	// voiceItems is, by session, the voice record; voiceItemsErr, when set,
 	// is every read's error.
 	voiceItems    map[string][]storage.VoiceItem
@@ -253,10 +251,6 @@ func (s *apiStoreStub) MergeSessions(newID string, sourceIDs []string, startedAt
 
 func (s *apiStoreStub) GetSessionsForBackfill() ([]string, error) {
 	return nil, nil
-}
-
-func (s *apiStoreStub) VoiceTasks(sessionID string) ([]storage.VoiceTask, error) {
-	return append([]storage.VoiceTask{}, s.voiceTasks[sessionID]...), nil
 }
 
 func (s *apiStoreStub) VoiceItems(sessionID string) ([]storage.VoiceItem, error) {

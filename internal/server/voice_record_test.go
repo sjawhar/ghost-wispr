@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
@@ -288,9 +289,18 @@ func TestThePageSaysAWriteOrMessageLeftTheUnit(t *testing.T) {
 // voiceRecordStubStore holds ended sessions s1 and quiet, and merged session
 // m with sources a and b; items are each session's record.
 func voiceRecordStubStore(items map[string][]storage.VoiceItem) *apiStoreStub {
-	store := voiceTasksStore(nil)
-	store.voiceItems = items
-	return store
+	sessions := map[string]storage.Session{}
+	for _, id := range []string{"s1", "quiet", "m"} {
+		sessions[id] = storage.Session{ID: id, Status: storage.SessionEnded}
+	}
+	for _, id := range []string{"a", "b"} {
+		sessions[id] = storage.Session{ID: id, Status: storage.SessionMerged, MergedInto: "m"}
+	}
+	return &apiStoreStub{
+		sessions:         sessions,
+		sourceSessionIDs: map[string][]string{"m": {"a", "b"}},
+		voiceItems:       items,
+	}
 }
 
 // TestOnlyAWriteOrMessageThatLeftTheUnitSaysSo fails if the page says that
@@ -390,6 +400,108 @@ func TestTheVoiceRecordRouteAnswersAsTheOtherSessionRoutesDo(t *testing.T) {
 	failing.voiceItemsErr = errors.New("database is locked")
 	if rr := getVoiceRecord(t, failing, "s1"); rr.Code != http.StatusInternalServerError || !strings.Contains(rr.Body.String(), "database is locked") {
 		t.Errorf("a record the store cannot read: %d %s, want 500 saying why", rr.Code, rr.Body.String())
+	}
+}
+
+// TestTheVoiceRecordNeedsTheAuthToken fails if a session's record, the
+// agents' replies as they wrote them included, is served without the unit's
+// auth token, or is not served with it.
+func TestTheVoiceRecordNeedsTheAuthToken(t *testing.T) {
+	h, err := piHandler(testStaticFS(t), NewHub(), voiceRecordStore(t, "dispatch://INFRA-9"), &ControlHooks{}, "secret123", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(password string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions/"+recordSession+"/voice-record", nil)
+		if password != "" {
+			req.SetBasicAuth("ghost-wispr", password)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+	for _, password := range []string{"", "wrong"} {
+		if rr := get(password); rr.Code != http.StatusUnauthorized || strings.Contains(rr.Body.String(), "Shipped") {
+			t.Fatalf("password %q: status = %d body %s, want 401 and no reply", password, rr.Code, rr.Body.String())
+		}
+	}
+	if rr := get("secret123"); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Shipped") {
+		t.Fatalf("with the token: status = %d body %s, want 200 and the agent's reply", rr.Code, rr.Body.String())
+	}
+}
+
+// TestTheVoiceRecordOnTheUnitsStoreGoesWithTheSessionDelete fails if, on the
+// unit's SQLite store, a merged session's page does not list the messages
+// its sources sent agents with the replies as written, or if any of them is
+// still served or kept once the session is deleted.
+func TestTheVoiceRecordOnTheUnitsStoreGoesWithTheSessionDelete(t *testing.T) {
+	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	sources := []string{"20261119090000", "20261119093000"}
+	for i, id := range sources {
+		at := recordStart.Add(time.Duration(i) * 30 * time.Minute)
+		if err := store.CreateSession(id, at); err != nil {
+			t.Fatal(err)
+		}
+		message, _, err := store.AddVoiceItem(storage.VoiceItem{SessionID: id, Exchange: 1, At: at.Add(time.Minute), Kind: "message", Name: "ask_agent", Status: "ok", Target: "session:agent-7", EventID: "evt-" + id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.AddVoiceItem(storage.VoiceItem{SessionID: id, Exchange: 1, At: at.Add(2 * time.Minute), Kind: "reply", ReplyTo: &message, Text: "Answer in " + id + ": <b>x</b>"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EndSession(id, at.Add(20*time.Minute), "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const merged = "20261119090000-merged"
+	if err := store.MergeSessions(merged, sources, recordStart, recordStart.Add(50*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := newTestConfigStore(t)
+	if err := cfgStore.Update(func(cfg *config.Config) { cfg.AudioDir = t.TempDir() }); err != nil {
+		t.Fatal(err)
+	}
+	h, err := piHandler(testStaticFS(t), NewHub(), store, &ControlHooks{}, "", nil, cfgStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve := func(method string) *httptest.ResponseRecorder {
+		path := "/api/sessions/" + merged
+		if method == http.MethodGet {
+			path += "/voice-record"
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(method, path, nil))
+		return rr
+	}
+
+	var replies []any
+	for _, exchange := range voiceRecordPage(t, serve(http.MethodGet)) {
+		messages, _ := exchange.(map[string]any)["messages"].([]any)
+		for _, message := range messages {
+			for _, reply := range message.(map[string]any)["replies"].([]any) {
+				replies = append(replies, reply.(map[string]any)["text"])
+			}
+		}
+	}
+	if want := []any{"Answer in " + sources[0] + ": <b>x</b>", "Answer in " + sources[1] + ": <b>x</b>"}; !reflect.DeepEqual(replies, want) {
+		t.Fatalf("the merged session's replies = %v, want %v, its two sources' answers as written, oldest first", replies, want)
+	}
+
+	if rr := serve(http.MethodDelete); rr.Code != http.StatusNoContent {
+		t.Fatalf("DELETE = %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := serve(http.MethodGet); rr.Code != http.StatusNotFound {
+		t.Fatalf("the record of the deleted session: status = %d, want 404; body %s", rr.Code, rr.Body.String())
+	}
+	for _, id := range append([]string{merged}, sources...) {
+		if left, err := store.VoiceItems(id); err != nil || len(left) != 0 {
+			t.Errorf("the record of %s after the delete = %v (%v), want none", id, left, err)
+		}
 	}
 }
 
