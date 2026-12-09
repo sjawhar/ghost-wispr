@@ -68,6 +68,12 @@ type replayRun struct {
 	// Model is the model the run compares: GPT-Live's backend model, or
 	// Deepgram's think model.
 	Model string `json:"model"`
+	// SharedMaker is the maker the run's model shares with the judge, which
+	// the report names beside the run's score: "unknown" when the replay
+	// cannot tell the model's maker, "" when the judge is another maker's or
+	// there is no judge. Only a model the run compares can share it: the
+	// judge of a default model's maker is refused (newReplayJudge).
+	SharedMaker string `json:"shared_maker,omitempty"`
 	// Unknown is why the run could mark no request, "" when it could.
 	Unknown string `json:"unknown"`
 	// Stopped is where an interrupt or an error stopped the run, or why it
