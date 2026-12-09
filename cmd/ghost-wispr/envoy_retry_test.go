@@ -7,13 +7,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 )
 
-// fakeEnvoySession is an Envoy session that records its close.
+// fakeEnvoySession is an Envoy session that records its close; its other
+// methods are the nil session's.
 type fakeEnvoySession struct {
-	concierge.Agents
+	envoySession
 	mu     sync.Mutex
 	closed bool
 }
@@ -53,11 +53,11 @@ func TestTheEnvoySessionIsRetriedUntilItOpens(t *testing.T) {
 		return session, nil
 	}
 
-	state, err := envoy.LoadEnvoyState(conciergeStore(t))
+	state, err := envoy.LoadEnvoyState(voiceStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	stop, err := startEnvoySession(t.Context(), "http://127.0.0.1:1", state, discardLogger, nil, func(envoySession) {}, func(context.Context) {})
+	stop, err := startEnvoySession(t.Context(), "http://127.0.0.1:1", state, discardLogger, nil, func(envoySession) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,11 +95,11 @@ func TestAStopWaitsForTheEnvoySessionsOpeningOnlyWithinItsDeadline(t *testing.T)
 		<-release // it does not see the cancel, and then opens the session
 		return late, nil
 	}
-	state, err := envoy.LoadEnvoyState(conciergeStore(t))
+	state, err := envoy.LoadEnvoyState(voiceStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	stop, err := startEnvoySession(t.Context(), "http://127.0.0.1:1", state, discardLogger, nil, func(envoySession) {}, func(context.Context) {})
+	stop, err := startEnvoySession(t.Context(), "http://127.0.0.1:1", state, discardLogger, nil, func(envoySession) {})
 	if err != nil {
 		t.Fatal(err)
 	}

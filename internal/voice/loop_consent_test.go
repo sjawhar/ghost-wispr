@@ -306,6 +306,31 @@ func TestTheRoomReachesAKeptSessionOnlyOnceUnmuted(t *testing.T) {
 	eventually(t, "the audio after the wake at the session once unmuted", heard(-20000))
 }
 
+// TestTheTapsDropsAreLogged fails if room audio the tap dropped during an
+// exchange, as it does while a kept session's unmute keeps the voice from
+// reading it, goes unreported when the exchange ends. The control, an
+// exchange whose voice read all its audio, logs no drop.
+func TestTheTapsDropsAreLogged(t *testing.T) {
+	dropLogged := func(r *loopRig) bool {
+		return slices.ContainsFunc(r.logsNow(), func(l string) bool { return strings.Contains(l, "the tap dropped") })
+	}
+	r := newLoopRig(t, true, nil)
+	c := r.wake("what is happening?")
+	r.writeTap(TapRate, 1000)
+	eventually(t, "control: the voice read the first exchange's audio", func() bool { return hasMarker(c.samples(), 1000) })
+	r.quiet()
+	eventually(t, "the input muted", c.muted)
+	if dropLogged(r) {
+		t.Fatalf("control: an exchange whose voice read its audio logged %q", r.logsNow())
+	}
+	release := c.gate(func(g chan struct{}) { c.unmuteGate = g })
+	t.Cleanup(release)
+	r.hear("Wispr, and when does it ship?", true)
+	r.writeTap(2*tapQueue*TapRate/4, 2000) // twice what the tap holds for a stream nobody reads
+	r.quiet()
+	eventually(t, "a log line of the tap's drops", func() bool { return dropLogged(r) })
+}
+
 // TestAHeldSpeechLeavesNoEchoWindow fails if the end of a speech the room never
 // heard, held outside an exchange, makes the room's next words count as
 // Wispr's own echo: here they are a wake, and must open an exchange.
@@ -399,9 +424,11 @@ func TestOwnSpeechWakesNothing(t *testing.T) {
 	}
 }
 
-// Remembering a Supervisor transcript must still reject the loop's own echo,
-// including a conversation that is closing and a speech that just ended.
-func TestRememberTranscriptKeepsTheLoopsOwnEchoOutOfRoomHistory(t *testing.T) {
+// TestTheLoopKeepsItsOwnEchoOutOfRoomHistory fails if the loop's own words,
+// heard back with no exchange open, reach the room's history that seeds the
+// next conversation, including while a conversation is closing and just
+// after a speech ended; heard after the echo window, they are the room's.
+func TestTheLoopKeepsItsOwnEchoOutOfRoomHistory(t *testing.T) {
 	const answer = "The release budget is fifty dollars."
 	for _, phase := range []string{"closing-speech", "just-ended", "after-echo-window"} {
 		t.Run(phase, func(t *testing.T) {
@@ -423,9 +450,9 @@ func TestRememberTranscriptKeepsTheLoopsOwnEchoOutOfRoomHistory(t *testing.T) {
 			if r.exchangeOpen() {
 				t.Fatal("control: the loop still owns the floor")
 			}
-			r.l.RememberTranscript(r.result(answer, true), false)
+			r.hear(answer, true)
 			const room = "The deadline is Friday."
-			r.l.RememberTranscript(r.result(room, true), false)
+			r.hear(room, true)
 			release()
 			eventually(t, "old conversation to close", c.isClosed)
 			next := r.wake("what was the deadline?")

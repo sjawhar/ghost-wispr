@@ -10,17 +10,14 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-
-	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
-// spokenText is a line Wispr is asked to say: a Concierge answer that may
-// quote the room.
+// spokenText is a line Wispr is asked to say, which may quote the room.
 const spokenText = "purple elephant on the roof of the office"
 
 // TestGeminiWithholdsAMessageThatQuotesTheText fails if Vertex AI's message
 // that quotes the text to speak, on a refused request or inside the stream,
-// reaches the error, which the Supervisor writes to the journal.
+// reaches the error, which the unit writes to the journal.
 func TestGeminiWithholdsAMessageThatQuotesTheText(t *testing.T) {
 	for name, handler := range map[string]http.HandlerFunc{
 		"refused request": func(w http.ResponseWriter, _ *http.Request) {
@@ -53,7 +50,7 @@ func TestGeminiWithholdsAMessageThatQuotesTheText(t *testing.T) {
 }
 
 // TestAuraWithholdsAWarningThatQuotesTheText fails if Deepgram's warning that
-// quotes the text to speak reaches the Say's error.
+// quotes the text to speak reaches the Stream's error.
 func TestAuraWithholdsAWarningThatQuotesTheText(t *testing.T) {
 	stall := auraStallTimeout
 	auraStallTimeout = 200 * time.Millisecond
@@ -63,50 +60,39 @@ func TestAuraWithholdsAWarningThatQuotesTheText(t *testing.T) {
 			_ = c.send(`{"type":"Warning","description":"Text purple elephant on the roof was cut","code":"TEXT_CUT"}`)
 		}
 	})
-	s := openSession(t, newTestAura(t, f), newFakeOutput())
+	a := newTestAura(t, f)
 	said := make(chan error, 1)
-	go func() { said <- s.Say(context.Background(), spokenText, voice.Fact) }()
+	go func() {
+		_, err := streamed(context.Background(), a, spokenText)
+		said <- err
+	}()
 	select {
 	case err := <-said:
 		if err == nil {
-			t.Fatal("Say succeeded on a stall")
+			t.Fatal("Stream succeeded on a stall")
 		}
 		if msg := strings.ToLower(err.Error()); strings.Contains(msg, "purple") || strings.Contains(msg, "elephant") {
 			t.Fatalf("the error quotes the text to speak: %v", err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("Say still waiting 3 s")
+		t.Fatal("Stream still waiting 3 s")
 	}
 }
 
 // TestAuraWithholdsACloseReasonThatQuotesTheText fails if the reason with
 // which Deepgram closes the socket, when it quotes the text to speak, reaches
-// the Say's error or its EventErr (ReviewPR89's round 3: aura.go:389).
+// the Stream's error (ReviewPR89's round 3).
 func TestAuraWithholdsACloseReasonThatQuotesTheText(t *testing.T) {
 	f := startSpeak(t, func(c *speakConn, typ, _ string) {
 		if typ == "Flush" {
 			c.closeWith(websocket.CloseUnsupportedData, "cannot speak purple elephant")
 		}
 	})
-	s := openSession(t, newTestAura(t, f), newFakeOutput())
-	err := s.Say(context.Background(), spokenText, voice.Fact)
+	_, err := streamed(context.Background(), newTestAura(t, f), spokenText)
 	if err == nil {
-		t.Fatal("Say succeeded on a closed socket")
+		t.Fatal("Stream succeeded on a closed socket")
 	}
 	if msg := strings.ToLower(err.Error()); strings.Contains(msg, "purple") || strings.Contains(msg, "elephant") {
 		t.Fatalf("the error quotes the text to speak: %v", err)
-	}
-	for {
-		select {
-		case e := <-s.Events():
-			if e.Kind == voice.EventErr {
-				if msg := strings.ToLower(e.Err.Error()); strings.Contains(msg, "purple") || strings.Contains(msg, "elephant") {
-					t.Fatalf("EventErr quotes the text to speak: %v", e.Err)
-				}
-				return
-			}
-		case <-time.After(2 * time.Second):
-			return
-		}
 	}
 }

@@ -17,13 +17,8 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-// The tests here hold the voice control: the exchange loop takes the room's
-// words for the engines it runs (gptlive), the Supervisor for the others,
-// chosen at each wake, and both hear every consent and session event.
-
-// sideCalls is one side of the voice control, the loop's or the
-// Supervisor's, in a test: it records each call, and its floor is held while
-// held is set.
+// sideCalls is the voice in a test: it records each call, and its floor is
+// held while held is set.
 type sideCalls struct {
 	mu    sync.Mutex
 	calls []string
@@ -42,7 +37,7 @@ func (s *sideCalls) got() []string {
 	return slices.Clone(s.calls)
 }
 
-// hold holds the side's floor, as an open exchange does, until release.
+// hold holds the voice's floor, as an open exchange does, until release.
 func (s *sideCalls) hold() (release func()) {
 	held := make(chan struct{})
 	s.mu.Lock()
@@ -89,103 +84,52 @@ func (s *sideCalls) WithFloor(ctx context.Context, start func()) error {
 	return nil
 }
 
-// settableEngine is voice.engine as a test sets it.
-type settableEngine struct {
-	mu     sync.Mutex
-	engine string
-}
-
-func (e *settableEngine) set(engine string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.engine = engine
-}
-
-func (e *settableEngine) get() string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.engine
-}
-
-// TestTheVoiceControlHandsConsentAndSessionEventsToBoth fails if a consent
-// event (a gate closing, a Jabra press, the voice turned off, shutdown) or a
-// session event (a start, an end, a delete) reaches only one of the loop and
-// the Supervisor, or if the room's words, the start sound or the error sound
-// reach the side voice.engine does not name.
-func TestTheVoiceControlHandsConsentAndSessionEventsToBoth(t *testing.T) {
-	loop, sup := &sideCalls{}, &sideCalls{}
-	engine := &settableEngine{engine: config.VoiceEngineGPTLive}
-	c := newEngineSwitch(loop, sup, engine.get)
-	c.GateClosed(1)
-	c.Stop("Jabra button")
-	c.EnabledChanged()
-	c.SessionStarted("s1", 1)
-	c.SessionEnded("s1")
-	c.SessionsDeleted([]string{"s1"})
-	c.SegmentsDeleted("s1")
-	both := []string{"GateClosed", "Stop", "EnabledChanged", "SessionStarted", "SessionEnded", "SessionsDeleted", "SegmentsDeleted"}
-	for name, side := range map[string]*sideCalls{"the loop": loop, "the Supervisor": sup} {
-		if got := side.got(); !slices.Equal(got, both) {
-			t.Errorf("%s heard %v, want every consent and session event: %v", name, got, both)
-		}
-	}
-	for _, tc := range []struct {
-		engine     string
-		want, none *sideCalls
-		wantName   string
-	}{
-		{config.VoiceEngineGPTLive, loop, sup, "the loop"},
-		{config.VoiceEngineTTS, sup, loop, "the Supervisor"},
-		{config.VoiceEngineDGAgent, loop, sup, "the loop"},
-	} {
-		engine.set(tc.engine)
-		before, noneBefore := len(tc.want.got()), len(tc.none.got())
-		c.OnTranscript(&voice.Transcript{Text: "Wispr, hello", GateOpen: true})
-		c.OnUtteranceEnd(0, true, time.Now(), monoclock.Now())
-		c.Started()
-		c.RedCheckFailed()
-		if got := tc.want.got()[before:]; !slices.Equal(got, []string{"OnTranscript", "OnUtteranceEnd", "Started", "RedCheckFailed"}) {
-			t.Errorf("voice.engine %s: %s heard %v, want the room's words and the sounds", tc.engine, tc.wantName, got)
-		}
-		if got := tc.none.got()[noneBefore:]; len(got) != 0 {
-			t.Errorf("voice.engine %s: the side it does not name heard %v", tc.engine, got)
-		}
-	}
-	c.Close()
-	for name, side := range map[string]*sideCalls{"the loop": loop, "the Supervisor": sup} {
-		if got := side.got(); got[len(got)-1] != "Close" {
-			t.Errorf("%s was not closed at shutdown: %v", name, got)
-		}
+// TestTheVoiceLinkHandsEveryEventToTheVoice fails if a consent event (a gate
+// closing, a Jabra press, the voice turned off, shutdown), a session event (a
+// start, an end, a delete), the room's words or a sound the unit wires to
+// the voice link does not reach the voice it holds.
+func TestTheVoiceLinkHandsEveryEventToTheVoice(t *testing.T) {
+	side := &sideCalls{}
+	var link voiceLink
+	link.set(side)
+	link.GateClosed(1)
+	link.Stop("Jabra button")
+	link.EnabledChanged()
+	link.SessionStarted("s1", 1)
+	link.SessionEnded("s1")
+	link.SessionsDeleted([]string{"s1"})
+	link.SegmentsDeleted("s1")
+	link.OnTranscript(&voice.Transcript{Text: "Wispr, hello", GateOpen: true})
+	link.OnUtteranceEnd(0, true, time.Now(), monoclock.Now())
+	link.Started()
+	link.RedCheckFailed()
+	link.Close()
+	want := []string{"GateClosed", "Stop", "EnabledChanged", "SessionStarted", "SessionEnded", "SessionsDeleted", "SegmentsDeleted", "OnTranscript", "OnUtteranceEnd", "Started", "RedCheckFailed", "Close"}
+	if got := side.got(); !slices.Equal(got, want) {
+		t.Errorf("the voice heard %v, want %v", got, want)
 	}
 }
 
-// TestOtherSpeechWaitsForTheLoopAndTheSupervisor fails if other speech (POST
-// /api/tts/speak) begins while an exchange holds the floor on either side,
-// or does not begin once neither does.
-func TestOtherSpeechWaitsForTheLoopAndTheSupervisor(t *testing.T) {
-	for _, held := range []string{"the loop", "the Supervisor"} {
-		t.Run(held, func(t *testing.T) {
-			loop, sup := &sideCalls{}, &sideCalls{}
-			c := newEngineSwitch(loop, sup, func() string { return config.VoiceEngineGPTLive })
-			side := loop
-			if held == "the Supervisor" {
-				side = sup
-			}
-			release := side.hold()
-			started := make(chan struct{})
-			go func() { _ = c.WithFloor(context.Background(), func() { close(started) }) }()
-			select {
-			case <-started:
-				t.Fatalf("other speech began while %s held the floor", held)
-			case <-time.After(100 * time.Millisecond):
-			}
-			release()
-			select {
-			case <-started:
-			case <-time.After(2 * time.Second):
-				t.Fatalf("other speech did not begin once %s let the floor go", held)
-			}
-		})
+// TestOtherSpeechWaitsForTheVoicesFloor fails if other speech (POST
+// /api/tts/speak) begins while an exchange holds the floor, or does not
+// begin once it lets it go.
+func TestOtherSpeechWaitsForTheVoicesFloor(t *testing.T) {
+	side := &sideCalls{}
+	var link voiceLink
+	link.set(side)
+	release := side.hold()
+	started := make(chan struct{})
+	go func() { _ = link.WithFloor(context.Background(), func() { close(started) }) }()
+	select {
+	case <-started:
+		t.Fatal("other speech began while an exchange held the floor")
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("other speech did not begin once the exchange let the floor go")
 	}
 }
 
@@ -210,96 +154,44 @@ func roomResult(text string) *voice.Transcript {
 	return tr
 }
 
-// TestTheEngineSwitchCrossesLoopAndSupervisorAtTheNextWake fails if, with
-// the voice as startVoice builds it, a wake does not open the voice of the
-// side voice.engine names (GPT-Live's on the loop, voice A's on the
-// Supervisor), or if a change of voice.engine moves an exchange already open
-// rather than the next wake.
-func TestTheEngineSwitchCrossesLoopAndSupervisorAtTheNextWake(t *testing.T) {
+// TestAWakeOpensTheVoiceStartVoiceBuilds fails if, with the voice as
+// startVoice builds it, a wake does not open the voice voice.engine names
+// with the meeting's session, the speaker output and the function set's
+// functions, or a room result with no wake opens it.
+func TestAWakeOpensTheVoiceStartVoiceBuilds(t *testing.T) {
 	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 	t.Cleanup(func() { _ = output.Close() })
-	supOpened, loopOpened := make(chan context.Context, 4), make(chan *voice.Start, 4)
-	engine := &settableEngine{engine: config.VoiceEngineTTS}
-	functions := tools.New(&tools.Config{Store: conciergeStore(t)})
+	opened := make(chan *voice.Start, 4)
+	functions := tools.New(&tools.Config{Store: voiceStore(t)})
 	var link voiceLink
 	if err := startVoice(&voiceDeps{
-		output: output, tap: voice.NewTap(), concierge: stubConcierge{answers: make(chan voice.PendingAnswer)}, link: &link,
-		voices:    func() (voice.SupervisedVoice, error) { return openingVoice{opened: supOpened}, nil },
-		live:      func() (voice.Voice, error) { return loopVoice{opened: loopOpened}, nil },
-		engine:    engine.get,
+		output: output, tap: voice.NewTap(), link: &link,
+		live:      func() (voice.Voice, error) { return loopVoice{opened: opened}, nil },
 		functions: functions,
 		enabled:   func() bool { return true }, wakePhrases: []string{"Wispr"},
-		session: func() string { return "meeting" }, meeting: func(string) context.Context { return context.Background() },
-		red: func() bool { return true }, notify: func(string, string) {},
+		session: func() string { return "meeting" },
+		red:     func() bool { return true }, notify: func(string, string) {},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(link.Close)
-	noOpen := func(what string, opened <-chan *voice.Start) {
-		t.Helper()
-		select {
-		case <-opened:
-			t.Fatal(what)
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
-	noSupervisorOpen := func(what string) {
-		t.Helper()
-		select {
-		case <-supOpened:
-			t.Fatal(what)
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
 
-	// voice.engine tts: the Supervisor's voice takes the wake.
-	link.OnTranscript(roomResult("Wispr, what is the status of the release?"))
-	var supExchange context.Context
+	link.OnTranscript(roomResult("We should check the release."))
 	select {
-	case supExchange = <-supOpened:
-	case <-time.After(2 * time.Second):
-		t.Fatal("with voice.engine tts, the wake opened no Supervisor exchange")
-	}
-	noOpen("with voice.engine tts, the wake opened the loop's voice too", loopOpened)
-
-	// A switch to gptlive while the Supervisor's exchange is open: the
-	// exchange keeps the room's words.
-	engine.set(config.VoiceEngineGPTLive)
-	link.OnTranscript(roomResult("Wispr, and what about the budget?"))
-	noOpen("a switch to gptlive moved the Supervisor's open exchange to the loop", loopOpened)
-
-	// Its exchange ended, the next wake is the loop's.
-	link.Stop("Jabra button")
-	select {
-	case <-supExchange.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("control: the Jabra press did not end the Supervisor's exchange")
+	case <-opened:
+		t.Fatal("control: a room result with no wake opened the voice")
+	case <-time.After(200 * time.Millisecond):
 	}
 	link.OnTranscript(roomResult("Wispr, what is happening with INFRA-1027?"))
 	var start *voice.Start
 	select {
-	case start = <-loopOpened:
+	case start = <-opened:
 	case <-time.After(2 * time.Second):
-		t.Fatal("after the switch to gptlive, the next wake opened no loop session")
+		t.Fatal("the wake opened no session of the voice")
 	}
 	if start.SessionID != "meeting" || start.Out != output || len(start.Functions) != len(functions.Functions()) {
-		t.Errorf("the loop's session started with %+v, want the meeting, the speaker and the function set's %d functions", start, len(functions.Functions()))
+		t.Errorf("the voice's session started with %+v, want the meeting, the speaker and the function set's %d functions", start, len(functions.Functions()))
 	}
-	noSupervisorOpen("with voice.engine gptlive, the wake opened the Supervisor's voice too")
-
-	// A switch back to tts while the loop's exchange is open: the loop keeps
-	// it, and the next wake after it is the Supervisor's.
-	engine.set(config.VoiceEngineTTS)
-	link.OnTranscript(roomResult("Wispr, and who reviews it?"))
-	noSupervisorOpen("a switch to tts moved the loop's open exchange to the Supervisor")
-	link.Stop("Jabra button")
-	link.OnTranscript(roomResult("Wispr, what is on the agenda?"))
-	select {
-	case <-supOpened:
-	case <-time.After(2 * time.Second):
-		t.Fatal("after the switch back to tts, the next wake opened no Supervisor exchange")
-	}
-	noOpen("with voice.engine tts again, the wake opened the loop's voice", loopOpened)
 }
 
 // The declaration follows the two independent Dispatch and Envoy settings.
@@ -324,7 +216,7 @@ func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := geminiKeyConfig("test")
 			cfg.Voice.Engine, cfg.DispatchToken, cfg.Concierge.DispatchURL, cfg.Concierge.EnvoyURL = tc.voice, tc.token, tc.url, tc.envoyURL
-			store := conciergeStore(t)
+			store := voiceStore(t)
 			state := unitState{
 				capture: func() string { return captureCapturing },
 				engine:  func() string { return tc.voice },

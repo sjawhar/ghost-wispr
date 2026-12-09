@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
@@ -16,24 +15,14 @@ import (
 type Option func(*options)
 
 type options struct {
-	base   *http.Client
-	dialed func(*url.URL)
+	base *http.Client
 }
 
 // WithHTTPClient makes an engine that speaks over HTTP send its requests
-// through base, which the provider's sign-in wraps (Provider.HTTPClient). A
-// Session's warm-up goes through base itself, so the connection it opens is
-// in the pool the first request draws from. The default is a plain client.
+// through base, which the provider's sign-in wraps (Provider.HTTPClient). The
+// default is a plain client.
 func WithHTTPClient(base *http.Client) Option {
 	return func(o *options) { o.base = base }
-}
-
-// WithDialed tells dialed the URL of each socket's handshake request, as it
-// went to the provider, once the provider accepted it: ghost-wispr
-// tts-first-audio reads from Aura's whether it asked with mip_opt_out=true.
-// Engines that speak over HTTP open no socket.
-func WithDialed(dialed func(*url.URL)) Option {
-	return func(o *options) { o.dialed = dialed }
 }
 
 // Voiced is an Engine that names the voice it speaks in and the model it
@@ -86,7 +75,7 @@ func NewEngine(p *providers.Provider, model, voice string, opts ...Option) (Voic
 	case config.APIOpenAI:
 		return newOpenAI(p, model, voice, &o), nil
 	case config.APIDeepgram:
-		return newAura(p, model, voice, &o)
+		return newAura(p, model, voice)
 	case config.APIElevenLabs:
 		return newElevenLabs(p, model, voice, &o), nil
 	case config.APIGoogleTTS:

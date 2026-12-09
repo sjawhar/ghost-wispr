@@ -86,9 +86,9 @@ type SessionDeletedEvent struct {
 }
 
 // VoiceEvent tells a web client what the voice did (voice_wake,
-// voice_exchange_started, voice_answer_ready, voice_spoken, agent_joined,
-// agent_left) or that a session's questions to agents or voice record changed
-// (voice_tasks_changed, voice_record_updated, voice_record_erased): a session id and no words. It
+// voice_exchange_started, voice_answer_ready, voice_spoken) or that a
+// session's questions to agents or voice record changed (voice_tasks_changed,
+// voice_record_updated, voice_record_erased): a session id and no words. It
 // is never stored.
 // AtMonoNs is CLOCK_MONOTONIC read with its timestamp, which the acceptance
 // driver compares with its own reads of that clock (monoclock).

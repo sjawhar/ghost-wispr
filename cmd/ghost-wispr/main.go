@@ -26,10 +26,8 @@ import (
 	client "github.com/deepgram/deepgram-go-sdk/v3/pkg/client/listen"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
-	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/gc"
 	"github.com/sjawhar/ghost-wispr/internal/gdrive"
 	"github.com/sjawhar/ghost-wispr/internal/googleauth"
@@ -439,7 +437,7 @@ func (c transcriptCallback) admit(kind string, streamSeconds float64) bool {
 }
 
 // voiceListener is the voice as the transcript reader feeds it: the
-// voice.Supervisor.
+// exchange loop.
 type voiceListener interface {
 	OnTranscript(t *voice.Transcript)
 	OnUtteranceEnd(closings int, gateOpen bool, lastWordEnd time.Time, at monoclock.Stamp)
@@ -823,8 +821,7 @@ func refreshKeptRawRecordings(ctx context.Context, background backgroundWork, ke
 // with the key key gives then. optsFor builds the request options fresh for
 // each dial, so a reconnect (after a disconnect or a forced one) carries the
 // settings as they stand, such as no_delay following voice.enabled. Each dial
-// carries the live keyterms as they are then, and is the socket a join's
-// Configure goes to until the next dial.
+// carries the live keyterms as they are then.
 func makeDeepgramClientFactory(_ context.Context, key liveKey, cOptions *interfaces.ClientOptions, optsFor func() *interfaces.LiveTranscriptionOptions, callback transcriptCallback, writeTimeout time.Duration) transcribe.ClientFactory {
 	return func(factoryCtx context.Context) (io.WriteCloser, error) {
 		apiKey, err := key(factoryCtx)
@@ -842,9 +839,6 @@ func makeDeepgramClientFactory(_ context.Context, key liveKey, cOptions *interfa
 		socket, err := dialDeepgramLive(factoryCtx, apiKey, cOptions, options, callback, writeTimeout)
 		if err != nil {
 			return nil, err // never a nil *deepgramSocket in the interface
-		}
-		if callback.keyterms != nil {
-			callback.keyterms.Attach(socket, keyterms)
 		}
 		return socket, nil
 	}
@@ -908,19 +902,17 @@ func ttsStatusResponse(status *tts.SpeakStatus) map[string]any {
 }
 
 // newSpeechProvider builds POST /api/tts/speak's provider: the tts role's
-// model, voice and length. opts go to its engines: ghost-wispr
-// tts-first-audio's tests are told the Aura sockets it dials.
-func newSpeechProvider(cfg *config.Config, opts ...voicetts.Option) (*tts.EngineProvider, error) {
+// model, voice and length.
+func newSpeechProvider(cfg *config.Config) (*tts.EngineProvider, error) {
 	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleTTS, cfg.TTS.Model)
 	if err != nil {
 		return nil, err
 	}
-	return tts.NewEngineProvider(p, model, cfg.TTS.Voice, cfg.TTS.MaxLength, opts...)
+	return tts.NewEngineProvider(p, model, cfg.TTS.Voice, cfg.TTS.MaxLength)
 }
 
 // speechSource is POST /api/tts/speak's provider of the settings saved last:
-// a settings change of the tts role or its provider reaches the next request,
-// as it reaches voice A's next call.
+// a settings change of the tts role or its provider reaches the next request.
 type speechSource struct {
 	store interface{ Get() config.Config }
 	// warnings, when set, holds the tts warning of /api/status: a provider's
@@ -1045,9 +1037,6 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "measure" {
 		os.Exit(runMeasureCommand(os.Args[1:], os.Stdout, os.Stderr))
 	}
-	if len(os.Args) > 1 && os.Args[1] == "tts-first-audio" {
-		os.Exit(runTTSFirstAudioCommand(context.Background(), os.Args[1:], configPath, nil, os.Stdin, os.Stdout, os.Stderr))
-	}
 	if len(os.Args) > 1 && os.Args[1] == "play-sound" {
 		// Its stderr is for why it failed: the speaker stream's notes would
 		// crowd the cause out of the 300 bytes accept-voice.sh keeps.
@@ -1058,16 +1047,6 @@ func main() {
 		// Its stderr is for why it failed, as play-sound's.
 		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
 		os.Exit(runCallClickCommand(os.Args[1:], configPath, nil, time.Now, os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "issue-holder" {
-		// Its stderr is for why it failed: the scratch ledger's start-up notes
-		// would crowd the cause out of the 300 bytes accept-voice.sh keeps.
-		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
-		os.Exit(runIssueHolderCommand(context.Background(), os.Args[1:], configPath, os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "joined-probe" {
-		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
-		os.Exit(runJoinedProbeCommand(context.Background(), os.Args[1:], configPath, os.Stdout, os.Stderr))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "agent-probe" {
 		logging.SetDefault(logging.New(os.Stderr, slog.LevelWarn))
@@ -1200,13 +1179,11 @@ func main() {
 	}
 
 	manager := session.NewManager(store, audioRecorder, sessionSummarizer, hub, detector, cfg.MinSessionSegments, appLogger)
-	// The meeting voice and its Concierge, once they run, drop what an ended
-	// session still waits on and forget a deleted session. The voice link is
-	// wired to the capture gate below, before anything can close it.
-	var conciergeSessionHooks conciergeHooks
+	// The meeting voice, once it runs, drops what an ended session still
+	// holds and forgets a deleted session. The voice link is wired to the
+	// capture gate below, before anything can close it.
 	var voiceHooks voiceLink
-	var joinedLink joinedHooks // the joined agents' roster, once the voice has a speaker
-	sessionsForgotten := wireVoiceSessionHooks(manager, &conciergeSessionHooks, &voiceHooks, &joinedLink)
+	sessionsForgotten := wireVoiceSessionHooks(manager, &voiceHooks)
 
 	// exitCode is the recorder's exit status, set when it stops on a fault
 	// (its web server failed), so systemd starts it again. Registered before
@@ -1253,7 +1230,7 @@ func main() {
 	// it, the one restorePause may make included; the voice itself starts
 	// once the speaker output exists, below. Its tap is one more writer
 	// behind the gate, while the unit has a speaker for a voice.
-	wireVoiceToCapture(capture, &voiceHooks, &conciergeSessionHooks)
+	wireVoiceToCapture(capture, &voiceHooks)
 	var voiceTap *voice.Tap
 	var voiceAudio io.Writer // nil with no speaker: the mic writes nothing more
 	if cfg.SpeakerEnabled {
@@ -1289,13 +1266,9 @@ func main() {
 			watchProjectKeys(ctx, client.Projects, projectKeysEvery, &dispatchProjects)
 		}
 	}
-	// The live transcript's keyterms, which a join or a leave changes on the
-	// open Deepgram stream (R4, R17); nil when the voice cannot run.
+	// The live transcript's keyterms (R4), read at each dial; nil when the
+	// voice cannot run.
 	liveKeyterms := newLiveKeyterms(&cfg, dispatchProjects.Get)
-	if liveKeyterms != nil {
-		// A keyterm list Deepgram refused shows on /api/status until one is taken.
-		liveKeyterms.SetRefusalHook(keytermsRefusedWarning(warningRegistry))
-	}
 	if restorePauseErr != nil {
 		warningRegistry.Set(captureStateWarningKey, "Capture pause state could not be restored; the recorder started paused")
 	}
@@ -1935,12 +1908,11 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		controlHooks.TTSHasSpeaker = ttsOrchestrator.HasSpeaker
 	}
 
-	// The meeting voice: the exchange loop and the Supervisor over the speaker
-	// output, whenever the unit has a speaker, since a person turns the voice
-	// on and picks it on the settings page with no restart (R13). The voice for
-	// each wake is built from the settings saved last; the Concierge runs only
-	// while the voice is on.
-	var conc *lazyConcierge
+	// The meeting voice: the exchange loop over the speaker output, whenever
+	// the unit has a speaker, since a person turns the voice on and picks it
+	// on the settings page with no restart (R13). The voice for each wake is
+	// built from the settings saved last; the unit's Envoy session is open
+	// only while the voice is on.
 	var voiceEnvoy *envoyLifetime
 	if output != nil {
 		var voices voiceSource
@@ -1950,55 +1922,16 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			voices.apply(ctx, newCfg)
 			voices.warnBuild(newCfg.Voice.Enabled, warningRegistry)
 		})
-		// Dispatch with the unit's own token, for the joined agents' issue
-		// titles and the voice's Dispatch reads.
+		// Dispatch with the unit's own token, for the voice's Dispatch reads
+		// and writes.
 		issues := unitDispatch(&cfg, appLogger)
-		// Agents a person tells, through Dispatch, to join the meeting (R17).
-		roster := startJoinedAgents(ctx, &joinedDeps{
-			session:   func() string { id, _ := manager.ActiveSession(); return id },
-			meeting:   manager.MeetingContext,
-			store:     store,
-			floor:     &voiceHooks,
-			dispatch:  issues,
-			notify:    hub.BroadcastVoiceEvent,
-			keyterms:  liveKeyterms,
-			publicURL: cfg.PublicURL,
-		})
-		joinedLink.set(roster)
-		wireJoinedRoutes(controlHooks, roster)
+		// Every message an agent sends the unit's Envoy session goes to the
+		// exchange loop, which holds it as a result.
 		voiceEnvoy = &envoyLifetime{
-			ctx: ctx, url: cfg.Concierge.EnvoyURL, store: store, logger: appLogger, roster: roster,
+			ctx: ctx, url: cfg.Concierge.EnvoyURL, store: store, logger: appLogger, deliver: voiceHooks.Deliver,
 		}
-		voiceEnvoy.deliver = func(ctx context.Context, message *envoy.Message) error {
-			if handled, err := roster.Deliver(ctx, message); handled {
-				return err
-			}
-			if onLoop(voices.Engine()) {
-				return voiceHooks.Deliver(ctx, message)
-			}
-			if c := conc.started(); c != nil {
-				return c.Deliver(ctx, message)
-			}
-			return errors.New("voice: no recipient is ready for the Envoy message")
-		}
-		voiceEnvoy.onOpen = func(session envoySession) {
-			if c := conc.started(); c != nil {
-				c.SetAgents(session)
-			}
-		}
-		conc = newLazyConcierge(func() (*concierge.Concierge, func(context.Context), error) {
-			current := cfgStore.Get()
-			return startConcierge(ctx, &current, store, appLogger, func(sessionID string) {
-				hub.BroadcastVoiceEvent("voice_tasks_changed", sessionID)
-			}, roster)
-		}, func(c *concierge.Concierge) {
-			conciergeSessionHooks.follow(c)
-			if c != nil {
-				voiceEnvoy.withSession(func(session envoySession) { c.SetAgents(session) })
-			}
-		}, appLogger)
-		followVoiceEnabled(&voiceHooks, conc, voiceEnvoy)(&cfg)
-		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, conc, voiceEnvoy))
+		followVoiceEnabled(&voiceHooks, voiceEnvoy)(&cfg)
+		onConfigChange(cfgStore, followVoiceEnabled(&voiceHooks, voiceEnvoy))
 		// The live transcription asks for no_delay only while the meeting voice
 		// is enabled (liveTranscriptionOptions). A change of that setting marks
 		// the stream's options changed; its one reconnect owner redials once
@@ -2022,29 +1955,25 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			hardware: hardware,
 			engine:   voices.Engine,
 		}, agents, &readbackSpeaker{provider: speech, output: output})
-		if err := startVoice(withConciergeHooks(&voiceDeps{
+		if err := startVoice(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,
-			concierge:   conc,
 			link:        &voiceHooks,
-			voices:      voices.Voice,
 			live:        voices.Live,
-			engine:      voices.Engine,
 			functions:   functions,
 			recorder:    store,
 			enabled:     func() bool { return cfgStore.Get().Voice.Enabled },
 			wakePhrases: cfg.Voice.WakePhrases,
+			timing:      voiceTiming(appLogger),
 			session:     manager.SettledSession,
 			mark:        manager.SessionMark,
 			ofStart:     manager.SessionOfStart,
-			meeting:     manager.MeetingContext,
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
-			segment:     joinedLink.OnSegment,
-			handDone:    joinedLink.HandDone,
+			projects:    dispatchProjects.Get,
 			waiting:     waitingLED{hardware},
-		}, dispatchProjects.Get, store, appLogger)); err != nil {
+		}); err != nil {
 			slog.Warn("the meeting voice is off", "error", err)
 			warningRegistry.Set("voice", "The meeting voice is off: "+err.Error())
 		}
@@ -2192,9 +2121,6 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			}
 			if mic := micRef.Load(); mic != nil && micLoopsEnded {
 				_ = mic.Stop()
-			}
-			if conc != nil {
-				conc.Stop(ctx)
 			}
 			if voiceEnvoy != nil {
 				voiceEnvoy.Stop(ctx)

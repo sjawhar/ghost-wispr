@@ -2,12 +2,179 @@ package voice
 
 import (
 	"context"
+	"math"
+	"strings"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
+	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
+
+// The /ws events the voice sends. Each carries a session id and never words,
+// and none is stored.
+const (
+	EventWakeHeard       = "voice_wake"
+	EventExchangeStarted = "voice_exchange_started"
+	EventAnswerReady     = "voice_answer_ready"
+	EventSpoken          = "voice_spoken"
+	EventRecordUpdated   = "voice_record_updated"
+)
+
+const (
+	// finalMoves is how far, in seconds, Deepgram's final may move a word
+	// from where an interim put it, edge included.
+	finalMoves = 0.3
+	// finalMovesDuration is finalMoves as a duration, with the slack
+	// sameStart allows.
+	finalMovesDuration = time.Duration(finalMoves*float64(time.Second)) + time.Microsecond
+	// echoHold is how long after the voice's speech ends its own words, heard
+	// back, still count as its own.
+	echoHold = 1500 * time.Millisecond
+)
+
+// ownWordsKept is how long Wispr's spoken words are kept for the own-speech
+// match.
+var ownWordsKept = 30 * time.Second
+
+// recentKept is how much of the transcript a conversation gets as
+// Seed.Recent.
+var recentKept = 2 * time.Minute
+
+// Transcript is one Deepgram result, as the loop reads it.
+type Transcript struct {
+	Text         string
+	Words        []Word
+	IsFinal      bool
+	SpeechFinal  bool      // Deepgram's endpoint: the speaker's turn is over
+	FromFinalize bool      // the reply to a Finalize, which a capture pause sends
+	Closings     int       // the capture gate's closings count when it arrived
+	GateOpen     bool      // the capture gate was open when it arrived
+	At           time.Time // when the unit's transcript callback began handling it, before the session manager's work on it
+	Mono         int64     // CLOCK_MONOTONIC read with At (monoclock), for the timing log
+	// From is when the result's audio began, by capture: Deepgram's start of
+	// the result, which an interim and the final that replaces it share
+	// while their first words can move (Sol's twenty-eighth review of #191);
+	// zero when the stream gave no capture time.
+	From time.Time
+	// FromExact: the capture clock timed From exactly. A start older than
+	// the clock's history is timed by the oldest audio it holds, the latest
+	// it can be, and is not exact (Sol's twenty-ninth review of #191).
+	FromExact bool
+}
+
+// Word is one word of a Transcript, with Deepgram's speaker label and its
+// times on the socket, in seconds. At is when its start was captured, on the
+// system clock, as the live stream times it (main.go's voiceTranscript); a
+// word older than the stream's clock history is timed by the oldest audio
+// that history keeps, the latest it can have been said. A word with no At is
+// taken as captured when its result arrived (Transcript.At), as the session
+// manager takes the words of a result with no live stream.
+type Word struct {
+	Text       string
+	Speaker    int
+	Start, End float64
+	At         time.Time
+}
+
+// heardAt is when w, a word of t or nil, was said: when its start was
+// captured, or, untimed, when its result arrived.
+func (t *Transcript) heardAt(w *Word) time.Time {
+	if w == nil || w.At.IsZero() {
+		return t.At
+	}
+	return w.At
+}
+
+// saidBy is when t's last word was said, by its capture time (heardAt), or
+// when t came with no words: the own-speech filter asks whether the voice
+// could be heard back then, not when the result arrived, which can be
+// seconds later.
+func (t *Transcript) saidBy() time.Time {
+	if len(t.Words) == 0 {
+		return t.At
+	}
+	var by time.Time
+	for i := range t.Words {
+		if at := t.heardAt(&t.Words[i]); at.After(by) {
+			by = at
+		}
+	}
+	return by
+}
+
+// endsAt is when t's last word ended, by capture (heardAt and its length),
+// or when t came with no words.
+func (t *Transcript) endsAt() time.Time {
+	if len(t.Words) == 0 {
+		return t.At
+	}
+	last := &t.Words[len(t.Words)-1]
+	return t.heardAt(last).Add(time.Duration(math.Round((last.End - last.Start) * float64(time.Second))))
+}
+
+// ownWords are words Wispr said at at, for the own-speech filter.
+type ownWords struct {
+	words map[string]bool
+	at    time.Time
+}
+
+// normWord is w as the own-speech filter compares it: lower case, without
+// the punctuation around it.
+func normWord(w string) string {
+	return strings.ToLower(strings.Trim(w, ".,!?;:\"'()[]"))
+}
+
+// wakeStart is the start on the socket of the wake phrase's first word in t.
+func wakeStart(t *Transcript, m transcript.Match) float64 {
+	if w := wakeWord(t, m); w != nil {
+		return w.Start
+	}
+	return 0
+}
+
+// wakeWord is the wake phrase's first word in t, or t's first word when the
+// words do not line up with the text; nil when t has no words.
+func wakeWord(t *Transcript, m transcript.Match) *Word {
+	if len(t.Words) == 0 {
+		return nil
+	}
+	rest := len(strings.Fields(m.Rest))
+	phrase := len(strings.Fields(m.Phrase))
+	i := len(t.Words) - rest - phrase
+	if i < 0 || i >= len(t.Words) {
+		i = 0
+	}
+	return &t.Words[i]
+}
+
+// wakeLag is how far back from the end of t's audio the wake word started:
+// the tap replays that much, so the voice hears no audio from before it.
+func wakeLag(t *Transcript, m transcript.Match) time.Duration {
+	if len(t.Words) == 0 {
+		return 0
+	}
+	lag := t.Words[len(t.Words)-1].End - wakeStart(t, m)
+	return max(0, time.Duration(lag*float64(time.Second)))
+}
+
+// wakeSaidAt is when the wake phrase's first word in t was captured, or zero
+// when it was untimed.
+func wakeSaidAt(t *Transcript, m transcript.Match) time.Time {
+	if w := wakeWord(t, m); w != nil {
+		return w.At
+	}
+	return time.Time{}
+}
+
+// sameStart reports whether two results' wake words, at stream times a and
+// b, are one word: Deepgram's final may move it by up to finalMoves, edge
+// included. The times are binary fractions, so 10.3 - 10 is a little over
+// 0.3, and a nanosecond's slack keeps the edge.
+func sameStart(a, b float64) bool {
+	return math.Abs(a-b) <= finalMoves+1e-9
+}
 
 // Voice opens a realtime conversation for the meeting.
 // A new conversation holds playback until its owner installs it and calls

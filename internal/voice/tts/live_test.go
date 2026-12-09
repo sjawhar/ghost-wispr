@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptrace"
 	"os"
@@ -14,14 +15,12 @@ import (
 
 	"cloud.google.com/go/auth"
 
-	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/googleauth"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
-	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
-// liveSentences are ten answers of the kind voice A speaks in a meeting.
+// liveSentences are ten sentences of the kind the unit speaks in a meeting.
 var liveSentences = []string{
 	"Twelve issues are open, and three of them are blocked.",
 	"The build on main passed twenty minutes ago.",
@@ -35,32 +34,8 @@ var liveSentences = []string{
 	"I could not find an issue with that name.",
 }
 
-// firstFrameOutput is an Output that plays nothing and keeps time: armed, it
-// sends the time of the next frame written.
-type firstFrameOutput struct {
-	armed atomic.Bool
-	first chan time.Time
-}
-
-func (o *firstFrameOutput) Begin() voice.Playback { return firstFramePlayback{o} }
-
-type firstFramePlayback struct{ o *firstFrameOutput }
-
-func (p firstFramePlayback) Write(context.Context, []byte, audio.AudioFormat) error {
-	if p.o.armed.CompareAndSwap(true, false) {
-		p.o.first <- time.Now()
-	}
-	return nil
-}
-
-func (firstFramePlayback) Drain(context.Context) error { return nil }
-
-// liveWakeToTurn is how long before the asker's turn is final the Supervisor
-// opens the voice: it opens at the wake phrase, 1 to 2 s before.
-const liveWakeToTurn = time.Second
-
 // streamConns notes whether each streaming request went out on a connection
-// that was already open, as the Session's warm-up leaves one.
+// that was already open.
 type streamConns struct {
 	base   http.RoundTripper
 	reused atomic.Bool
@@ -96,7 +71,7 @@ func (c *streamConns) describe() string {
 // liveEngine builds the engine GHOST_WISPR_LIVE_TTS names, with nothing
 // shared with an earlier one: Gemini gets credentials and a connection pool
 // of its own, so its first request pays the token and the dial as the first
-// exchange after a long quiet does, and the pool is traced (nil for Aura).
+// speech after a long quiet does, and the pool is traced (nil for Aura).
 // It skips the test when no engine is named.
 func liveEngine(t *testing.T, logCredentials bool) (Engine, *streamConns) {
 	t.Helper()
@@ -167,22 +142,23 @@ func liveProvider(t *testing.T, p *config.Provider, credentials *auth.Credential
 	return got
 }
 
-// sayFirstFrame says text and returns the time from the call to its first
-// frame written to out.
-func sayFirstFrame(t *testing.T, s voice.SupervisedSession, out *firstFrameOutput, text string) time.Duration {
+// errFirstAudio ends a Stream at its first audio: the measure is taken.
+var errFirstAudio = errors.New("first audio")
+
+// streamFirstAudio streams text on e and returns the time from the call to
+// its first audio.
+func streamFirstAudio(t *testing.T, e Engine, text string) time.Duration {
 	t.Helper()
-	out.armed.Store(true)
-	said := time.Now()
-	if err := s.Say(context.Background(), text, voice.Fact); err != nil {
-		t.Fatalf("Say %q: %v", text, err)
+	var first time.Time
+	start := time.Now()
+	err := e.Stream(context.Background(), text, func([]byte) error {
+		first = time.Now()
+		return errFirstAudio
+	})
+	if !errors.Is(err, errFirstAudio) {
+		t.Fatalf("Stream %q ended with %v before any audio", text, err)
 	}
-	select {
-	case first := <-out.first:
-		return first.Sub(said)
-	default:
-		t.Fatalf("Say %q returned without writing a frame", text)
-	}
-	return 0
+	return first.Sub(start)
 }
 
 func logMedian(t *testing.T, name, what string, waits []time.Duration) {
@@ -194,8 +170,8 @@ func logMedian(t *testing.T, name, what string, waits []time.Duration) {
 }
 
 // TestLiveTimeToFirstAudio measures, against the real service, the time from
-// each of ten Says in one Session to its first frame written to the Output,
-// and the median. It runs only when GHOST_WISPR_LIVE_TTS names an engine:
+// each of ten Streams on one engine to its first audio, and the median. It
+// runs only when GHOST_WISPR_LIVE_TTS names an engine:
 //
 //	GHOST_WISPR_LIVE_TTS=aura GHOST_WISPR_DEEPGRAM_API_KEY=<key> go test -run TestLive -v ./internal/voice/tts
 //	GHOST_WISPR_LIVE_TTS=gemini GHOST_WISPR_LIVE_GCP_PROJECT=<project> go test -run TestLive -v ./internal/voice/tts
@@ -207,45 +183,27 @@ func logMedian(t *testing.T, name, what string, waits []time.Duration) {
 // gemini-3.8-flash-tts by default) and GHOST_WISPR_LIVE_TTS_VOICE.
 func TestLiveTimeToFirstAudio(t *testing.T) {
 	engine, _ := liveEngine(t, true)
-	out := &firstFrameOutput{first: make(chan time.Time, 1)}
-	opened := time.Now()
-	s, err := New(engine).Open(context.Background(), &voice.Exchange{Out: out})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	t.Logf("%s: Open took %v", engine.Name(), time.Since(opened).Round(time.Millisecond))
-
 	waits := make([]time.Duration, 0, len(liveSentences))
 	for i, text := range liveSentences {
-		wait := sayFirstFrame(t, s, out, text)
+		wait := streamFirstAudio(t, engine, text)
 		waits = append(waits, wait)
-		t.Logf("%s: Say %2d: first frame after %v (%q)", engine.Name(), i+1, wait.Round(time.Millisecond), text)
+		t.Logf("%s: Stream %2d: first audio after %v (%q)", engine.Name(), i+1, wait.Round(time.Millisecond), text)
 	}
 	logMedian(t, engine.Name(), "time to first audio", waits)
 }
 
-// TestLiveFirstSayTimeToFirstAudio measures, against the real service, the
-// first Say of ten fresh Sessions, each with a fresh engine, as an exchange
-// meets it: the Session opens at the wake, liveWakeToTurn before the turn is
-// final, and then speaks. It runs as TestLiveTimeToFirstAudio does.
-func TestLiveFirstSayTimeToFirstAudio(t *testing.T) {
+// TestLiveFirstStreamTimeToFirstAudio measures, against the real service,
+// the first Stream of ten fresh engines, as the first speech after a long
+// quiet meets it: it pays the sign-in and the dial. It runs as
+// TestLiveTimeToFirstAudio does.
+func TestLiveFirstStreamTimeToFirstAudio(t *testing.T) {
 	waits := make([]time.Duration, 0, len(liveSentences))
 	for i, text := range liveSentences {
 		engine, conns := liveEngine(t, i == 0)
-		out := &firstFrameOutput{first: make(chan time.Time, 1)}
-		opened := time.Now()
-		s, err := New(engine).Open(context.Background(), &voice.Exchange{Out: out})
-		if err != nil {
-			t.Fatalf("Open %d: %v", i+1, err)
-		}
-		open := time.Since(opened)
-		time.Sleep(liveWakeToTurn)
-		wait := sayFirstFrame(t, s, out, text)
-		_ = s.Close()
+		wait := streamFirstAudio(t, engine, text)
 		waits = append(waits, wait)
-		t.Logf("%s: Session %2d: Open took %v, first frame %v after its first Say, which went out on %s (%q)",
-			engine.Name(), i+1, open.Round(time.Millisecond), wait.Round(time.Millisecond), conns.describe(), text)
+		t.Logf("%s: engine %2d: first audio %v after its first Stream, which went out on %s (%q)",
+			engine.Name(), i+1, wait.Round(time.Millisecond), conns.describe(), text)
 	}
-	logMedian(t, "first Say", "time to first audio", waits)
+	logMedian(t, "first Stream", "time to first audio", waits)
 }

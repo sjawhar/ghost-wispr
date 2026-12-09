@@ -38,7 +38,7 @@ func (*adapterSession) Publish(context.Context, *envoy.PublishRequest) (envoy.Pu
 func (*adapterSession) Close(context.Context) error { return nil }
 
 func TestAskAgentSendsOnTheNewSessionAfterATurnOffAndOn(t *testing.T) {
-	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger}
+	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: voiceStore(t), logger: discardLogger}
 	first, second := &adapterSession{id: "first"}, &adapterSession{id: "second"}
 	opened := make(chan *adapterSession, 2)
 	original := openEnvoySession
@@ -51,7 +51,7 @@ func TestAskAgentSendsOnTheNewSessionAfterATurnOffAndOn(t *testing.T) {
 		opened <- s
 		return s, nil
 	}
-	store := conciergeStore(t)
+	store := voiceStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestAskAgentSendsOnTheNewSessionAfterATurnOffAndOn(t *testing.T) {
 }
 
 func TestAskAgentIsUnreachableWhileNoSessionIsOpen(t *testing.T) {
-	set := voiceFunctions(nil, conciergeStore(t), nil, nil, &unitAgents{lifetime: &envoyLifetime{}}, nil)
+	set := voiceFunctions(nil, voiceStore(t), nil, nil, &unitAgents{lifetime: &envoyLifetime{}}, nil)
 	result := set.Run(context.Background(), tools.Call{ID: "one", Name: "ask_agent", Args: json.RawMessage(`{"target":"worker","text":"Is it ready?"}`), SessionID: "meeting", Exchange: 1})
 	if result.Status != tools.StatusUnreachable {
 		t.Fatalf("status = %q, want unreachable", result.Status)

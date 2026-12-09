@@ -147,8 +147,6 @@ export interface VoiceEvent extends BaseEvent {
     | 'voice_tasks_changed'
     | 'voice_record_updated'
     | 'voice_record_erased'
-    | 'agent_joined'
-    | 'agent_left'
   session_id: string
 }
 
@@ -350,14 +348,4 @@ export interface VoiceExchange {
   writes: VoiceWrite[]
   messages: VoiceMessage[]
   replies: VoiceReply[]
-}
-
-// An agent that joined the meeting of a recording session, from GET
-// /api/sessions/{id}/joined-agents: its Envoy session, its issue ('' when it
-// named none), the issue's title, and when it joined.
-export interface JoinedAgent {
-  agent: string
-  issue_key: string
-  title: string
-  joined_at: string
 }
