@@ -471,7 +471,7 @@ case $step in
     ((${#engines[@]} <= 1)) || usage_error 'write-acts takes at most one --engine'
     ((${#engines[@]} > 0)) || engines=(gptlive)
     [[ ${engines[0]} == gptlive || ${engines[0]} == dgagent ]] || usage_error 'write-acts engine must be gptlive or dgagent'
-    [[ -z $project || $project =~ ^[A-Z][A-Z0-9]*$ ]] || usage_error '--project must be an uppercase project key'
+    [[ -z $project || $project =~ ^[[:upper:]][[:upper:][:digit:]]*$ ]] || usage_error '--project must be an uppercase project key'
     ;;
   ask-agent)
     need --question "$question" 'a question to Ghost Wispr test agent'
