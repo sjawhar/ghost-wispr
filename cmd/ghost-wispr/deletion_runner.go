@@ -140,7 +140,7 @@ type deletionRecordingSource interface {
 }
 
 type recordingRestoreGuard interface {
-	LatestRecordingSHA256(sessionID, recording string) (string, bool, error)
+	LatestRecordingSHA256(recording string) (string, bool, error)
 	RefinementRecordingSources(sessionID string) ([]storage.RefinementRecordingSource, error)
 }
 

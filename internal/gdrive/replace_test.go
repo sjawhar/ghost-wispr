@@ -236,7 +236,7 @@ func TestReplaceDeletesExtraAppCreatedUpload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, _, err := replacementFiles(fixture.id, &session, []string{fixture.recording}, fixture.store)
+	files, _, err := replacementFiles(&session, []string{fixture.recording}, fixture.store)
 	if err != nil {
 		t.Fatal(err)
 	}

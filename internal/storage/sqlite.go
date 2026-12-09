@@ -1269,8 +1269,12 @@ func (s *SQLiteStore) SetSessionSampleRate(id string, rate int) error {
 // captured at (SetSessionSampleRate), or 0 for a session a build before that
 // recorded none for. An unknown session is refused with sql.ErrNoRows.
 func (s *SQLiteStore) SessionSampleRate(id string) (int, error) {
+	return sessionSampleRate(s.db, id)
+}
+
+func sessionSampleRate(q querier, id string) (int, error) {
 	var rate int
-	if err := s.db.QueryRow(`SELECT sample_rate FROM sessions WHERE id = ?`, id).Scan(&rate); err != nil {
+	if err := q.QueryRow(`SELECT sample_rate FROM sessions WHERE id = ?`, id).Scan(&rate); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, sql.ErrNoRows
 		}
