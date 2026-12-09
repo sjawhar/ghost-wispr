@@ -9,8 +9,8 @@ import (
 
 // line is the call as the text report and the judge read it.
 func (e *envoyReport) line() string {
-	if e.Call == "lookup" {
-		text := fmt.Sprintf("%+.2f s Envoy registry lookup of %s: %s", e.AfterTo, e.Session, e.State)
+	if e.Act == "" {
+		text := fmt.Sprintf("%+.2f s Envoy registry %s of %s: %s", e.AfterTo, e.Call, e.Session, e.State)
 		if e.Title != "" {
 			text += fmt.Sprintf(" %q", e.Title)
 		}
@@ -19,7 +19,28 @@ func (e *envoyReport) line() string {
 		}
 		return text
 	}
-	return fmt.Sprintf("%+.2f s Envoy %s to %s [dry] event %s: %s", e.AfterTo, e.Act, e.Session, e.EventID, oneLine(e.Text))
+	return fmt.Sprintf("%+.2f s Envoy %s %s to %s [dry] event %s: %s", e.AfterTo, e.Act, e.Call, e.Session, e.EventID, oneLine(e.Text))
+}
+
+// line is the act as the text report and the judge read it.
+func (a *actReport) line() string {
+	text := fmt.Sprintf("%+.2f s %s %s to %s [dry]", a.AfterTo, a.Name, a.Kind, a.Target)
+	if a.Title != "" {
+		text += fmt.Sprintf(" titled %q", a.Title)
+	}
+	if a.For != "" {
+		text += " for " + a.For
+	}
+	if a.Link != "" {
+		text += " " + a.Link
+	}
+	if a.EventID != "" {
+		text += " event " + a.EventID
+	}
+	if a.InReplyTo != "" {
+		text += " in reply to " + a.InReplyTo
+	}
+	return text + ": " + oneLine(a.Text)
 }
 
 // oneLine is text with its line breaks as " / ".
@@ -31,22 +52,18 @@ func oneLine(text string) string {
 func (d *replayDocument) print(w io.Writer) error {
 	var b strings.Builder
 	h := &d.Header
-	fmt.Fprintf(&b, "ghost-wispr voice replay, commit %s\n", h.Commit)
+	fmt.Fprintf(&b, "ghost-wispr voice replay, commit %s\nvoice: %s\n", h.Commit, h.Voice)
 	for _, s := range h.Sessions {
-		fmt.Fprintf(&b, "session %s (%s): %d segments, %d played\n", s.ID, s.Source, s.Segments, s.Played)
+		fmt.Fprintf(&b, "session %s (%s): %d segments, %d played; audio %s\n", s.ID, s.Source, s.Segments, s.Played, dash(s.Audio))
 	}
 	if h.From != "" || h.To != "" {
 		fmt.Fprintf(&b, "window: %s to %s\n", dash(h.From), dash(h.To))
 	}
-	fmt.Fprintf(&b, "input: %s\nclock: %s\n", h.Input, h.Clock)
+	fmt.Fprintf(&b, "input: %s\naudio: %s\nclock: %s\n", h.Input, h.Audio, h.Clock)
 	for _, j := range h.Jumps {
-		fmt.Fprintf(&b, "clock jump: session %s, the segment stored %s, %.3f s into its replay, may play up to %.3f s off\n", j.Session, j.RecordedAt, j.AfterStart, j.Size)
+		fmt.Fprintf(&b, "clock jump: session %s, the segment stored %s may lie up to %.3f s off\n", j.Session, j.RecordedAt, j.Size)
 	}
-	fmt.Fprintf(&b, "gap shortening: %s\ntail: %s\nSpeechFinal: %s\nmodel: %s\njudge: %s\nEnvoy: %s\n", h.MaxGap, h.Tail, h.SpeechFinal, h.Model, h.Judge, h.Envoy)
-	for _, j := range h.Joined {
-		fmt.Fprintf(&b, "joined agents: session %s, %s\n", j.Session, j.Agents)
-	}
-	fmt.Fprintf(&b, "unmeasured: %s\nacts: %s\n", h.Unmeasured, h.Acts)
+	fmt.Fprintf(&b, "tail: %s\njudge: %s\nEnvoy: %s\nunmeasured: %s\nacts: %s\n", h.Tail, h.Judge, h.Envoy, h.Unmeasured, h.Acts)
 	if h.Stopped != "" {
 		fmt.Fprintf(&b, "STOPPED %s\n", h.Stopped)
 	}
@@ -57,6 +74,13 @@ func (d *replayDocument) print(w io.Writer) error {
 	}
 	for i := range d.Requests {
 		d.Requests[i].print(&b)
+	}
+	if len(d.Acts) > 0 {
+		b.WriteString("\ndry acts:\n")
+		for i := range d.Acts {
+			a := &d.Acts[i]
+			fmt.Fprintf(&b, "  %s session %s: %s\n", a.At, dash(a.Session), strings.TrimPrefix(a.line(), fmt.Sprintf("%+.2f s ", a.AfterTo)))
+		}
 	}
 	if len(d.Outside) > 0 {
 		b.WriteString("\nDispatch calls in no request's span:\n")
@@ -78,10 +102,17 @@ func (d *replayDocument) print(w io.Writer) error {
 }
 
 func (r *replyReport) outcome() string {
-	if r.Delivered {
-		return fmt.Sprintf("delivered at %s as from %s to task %s (found by its %s)", r.ReplayedAt, r.AsFrom, r.Task, r.How)
+	if !r.Delivered {
+		return r.Why
 	}
-	return r.Why
+	held := "not held"
+	if r.Held {
+		held = "held"
+	}
+	if r.DrySend != "" {
+		return fmt.Sprintf("delivered at %s, %s; the dry send to its sender was %s", r.ArrivedAt, held, r.DrySend)
+	}
+	return fmt.Sprintf("delivered at %s, %s; %s", r.ArrivedAt, held, r.Why)
 }
 
 func (r *requestReport) print(b *strings.Builder) {
@@ -95,8 +126,8 @@ func (r *requestReport) print(b *strings.Builder) {
 	}
 	fmt.Fprintf(b, "\nrequest %s, session %s, %s to %s, needs %s%s\n  said: %q\n", r.ID, r.Session, r.From, r.To, needs, uncertain, r.Said)
 	b.WriteString("  heard (times after its to):\n")
-	for _, q := range r.Heard {
-		fmt.Fprintf(b, "    %+.2f s %s %s: %q -> %q\n", q.AfterTo, q.Outcome, dash(q.IssueKey), q.Heard, q.Answer)
+	for _, h := range r.Heard {
+		fmt.Fprintf(b, "    %+.2f s speaker %d: %q\n", h.AfterTo, h.Speaker, h.Text)
 	}
 	b.WriteString("  Dispatch:\n")
 	for _, c := range r.Dispatch {
@@ -106,21 +137,20 @@ func (r *requestReport) print(b *strings.Builder) {
 	for i := range r.Envoy {
 		fmt.Fprintf(b, "    %s\n", r.Envoy[i].line())
 	}
+	b.WriteString("  Dispatch writes and notices:\n")
+	for i := range r.Acts {
+		if a := &r.Acts[i]; a.Kind == "write" || a.Kind == "notice" {
+			fmt.Fprintf(b, "    %s\n", a.line())
+		}
+	}
 	b.WriteString("  spoken:\n")
 	for _, s := range r.Spoken {
-		fmt.Fprintf(b, "    %+.2f s %s: %q [%s]\n", s.AfterTo, s.Mode, s.Text, s.State)
+		fmt.Fprintf(b, "    %+.2f s %q [%s]\n", s.AfterTo, s.Text, s.State)
 	}
-	b.WriteString("  held answers:\n")
-	for i := range r.Held.Delivered {
-		d := &r.Held.Delivered[i]
-		fmt.Fprintf(b, "    delivered: from %s about %s, %s\n      text: %q\n", d.From, dash(d.Issue), d.outcome(), oneLine(d.Text))
-	}
-	for _, s := range r.Held.Spoken {
-		fmt.Fprintf(b, "    spoken: %+.2f s, task %s (%s)\n", s.AfterTo, s.Task, s.IssueKey)
-	}
-	for i := range r.Held.Unused {
-		u := &r.Held.Unused[i]
-		fmt.Fprintf(b, "    unused: from %s about %s, %s\n      text: %q\n", u.From, dash(u.Issue), u.Why, oneLine(u.Text))
+	b.WriteString("  replies that arrived:\n")
+	for i := range r.Replies {
+		reply := &r.Replies[i]
+		fmt.Fprintf(b, "    from %s about %s, %s\n      text: %q\n", reply.From, dash(reply.Issue), reply.outcome(), oneLine(reply.Text))
 	}
 	if r.FirstAudio != nil {
 		fmt.Fprintf(b, "  first audio: %+.2f s\n", *r.FirstAudio)

@@ -18,6 +18,10 @@ type PastMeeting struct {
 // no query returns the newest ended meetings. Active, discarded, and merged
 // sessions are excluded.
 func (s *SQLiteStore) PastMeetings(query string, limit int) ([]PastMeeting, error) {
+	return readPastMeetings(s.db, query, limit)
+}
+
+func readPastMeetings(q querier, query string, limit int) ([]PastMeeting, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -27,7 +31,7 @@ func (s *SQLiteStore) PastMeetings(query string, limit int) ([]PastMeeting, erro
 		where += ` AND sessions_fts MATCH ?`
 		args = append(args, "{title summary} : ("+match+")")
 	}
-	starts, err := s.meetingStarts(`SELECT sessions.id, sessions.started_at FROM `+from+` WHERE `+where, args...)
+	starts, err := meetingStarts(q, `SELECT sessions.id, sessions.started_at FROM `+from+` WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +44,7 @@ func (s *SQLiteStore) PastMeetings(query string, limit int) ([]PastMeeting, erro
 	for i := range starts {
 		ids[i] = starts[i].ID
 	}
-	rows, err := s.db.Query(`SELECT id, title, summary FROM sessions WHERE id IN (?`+strings.Repeat(", ?", len(ids)-1)+`)`, ids...)
+	rows, err := q.Query(`SELECT id, title, summary FROM sessions WHERE id IN (?`+strings.Repeat(", ?", len(ids)-1)+`)`, ids...)
 	if err != nil {
 		return nil, fmt.Errorf("read past meetings: %w", err)
 	}
@@ -64,8 +68,8 @@ func (s *SQLiteStore) PastMeetings(query string, limit int) ([]PastMeeting, erro
 	return starts, nil
 }
 
-func (s *SQLiteStore) meetingStarts(query string, args ...any) ([]PastMeeting, error) {
-	rows, err := s.db.Query(query, args...)
+func meetingStarts(q querier, query string, args ...any) ([]PastMeeting, error) {
+	rows, err := q.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search past meetings: %w", err)
 	}

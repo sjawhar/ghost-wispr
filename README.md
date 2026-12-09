@@ -861,34 +861,41 @@ What the voice hears, and where the room's words go:
   no earlier limit.
   `ghost-wispr voice questions [--since DATE] [--json]` prints the log, read without writing to
   the database.
-- `ghost-wispr voice replay --session ID|FILE --corpus FILE --dry-run-acts` measures the
-  Concierge on real requests: it plays a recorded session through the real Supervisor and
-  Concierge, with a silent text voice, and plays the agents' recorded replies at the times they
-  came. Its input is a simulation made from the finals' audio times, not the unit's recognition
-  results: an interim of the words so far after each word, then the final, with inferred
-  endpoints. Each segment's audio times go on the recording's clock by the lowest stored lag of
-  it and of every segment stored after it; where that base rises by more than 2 s (a pause, a
-  reconnect or a storing delay), the report lists a clock jump and marks the requests across it
-  clock uncertain. `--max-gap` shortens every long gap, the tail and the deadlines with it. The
-  Concierge reads the live Dispatch and Envoy's registry (with no `concierge.envoy_url` it gets
-  no agents, as on the unit); it sends no Envoy message and writes nothing to Dispatch, and the
-  command refuses to run without `--dry-run-acts`. Its scratch ledger is deleted at the end.
-  A request of the corpus (a JSON file of the requests, the outcomes each accepts and the
-  recorded replies, kept outside this repository) owns the segments of its session stored from
-  its `from` to its `to`; its span runs from its first segment's first result for 60 s past its
-  `to`, or to the next request, and never past its own session's end. The report gives what Wispr
-  heard, read, did and said, with each reply's text, and marks a request useful when an accepted
-  outcome of its own session holds: an `ask_agent` to its target, or a held answer, an answer or
-  silence that the speaker played. A send that asks no reply is a notice, never an act. A
-  recorded reply waits for every question sent before it to be keyed in the ledger before it is
-  routed. With `--judge PROVIDER/MODEL`, a judge of another model maker must agree; a request it
-  gives no verdict on, or an answer that holds more than its one verdict object, is
-  `JUDGE FAILED`, and the run exits 1. It prints `UNKNOWN` and exits 1 when it read no request, a
-  request accepts no outcome or owns no segment that plays, or no segment played. A configured URL
-  the replay would dial that does not parse is refused by its field, without its user
-  information, and no output carries a configured password, token or key, nor, even before the
-  config loads, any URL's user information. The `--json` document is redacted value by value, so
-  it stays valid JSON with its keys.
+- `ghost-wispr voice replay --session ID|FILE --corpus FILE --engine gptlive|dgagent --dry-run-acts`
+  measures the meeting voice on real requests, as the unit runs it. It plays each session's
+  recording in real time into the ALSA loopback's device 1 (`snd-aloop`; `--loopback CARD` names
+  its card, `Loopback` by default), and in its own process captures the loopback's device 0
+  through the unit's own capture code, live transcription, wake detector, tap and exchange loop,
+  with the voice `--engine` names. A session of the unit's database plays its own recordings: a
+  span a segment delete cut out is silence where it was, a merged session plays each source's
+  recording from that source's start, and a recording the unit no longer keeps is read from Drive
+  into the replay's scratch folder. An export needs its recording, given with `--audio FILE`.
+  `--replies FILE` (`{"replies": [...]}`, each with its session, arrival, sender and text)
+  delivers the agents' recorded replies to the voice at the times they came, as Envoy delivered
+  them, with no `in_reply_to`. The voice's functions read the live Dispatch, Envoy's registry and
+  the unit's past meetings, from the unit's database opened read-only. Their Dispatch writes,
+  Envoy sends and publishes, and the loop's notices go in the report and never leave the replay,
+  and the command refuses to run without `--dry-run-acts`. Its scratch folder, with the
+  recordings it read from Drive and its scratch ledger, is deleted at the end. Each segment's
+  audio times go on the recording's clock by the lowest stored lag of it and of every segment
+  stored after it; where that base rises by more than 2 s (a pause, a reconnect or a storing
+  delay), the report lists a clock jump and marks the requests across it clock uncertain.
+  A request of the corpus (a JSON file of the requests and the outcomes each accepts, kept outside
+  this repository) owns the segments of its session stored from its `from` to its `to`; its span
+  runs from where its first segment's audio played for 60 s of the recording past its `to`, or to
+  the next request, and never past its own session's end. The report lists every dry act and every
+  reply (whether the voice held it, and the dry send that went to its sender), and gives what the
+  live transcription heard, what the voice read, did and said, for each request. It marks a
+  request useful when an accepted outcome of its own session holds: an act of the accepted
+  function to its target, or an answer or silence that the speaker played. A message that asks
+  no reply is an undo, never an ask or a tell. With `--judge PROVIDER/MODEL`, a judge of another
+  model maker must agree; a request it gives no verdict on, or an answer that holds more than its
+  one verdict object, is `JUDGE FAILED`, and the run exits 1. It prints `UNKNOWN` and exits 1 when
+  it read no request, a request accepts no outcome or owns no segment that plays, or no segment
+  played. A configured URL the replay would dial that does not parse is refused by its field,
+  without its user information, and no output carries a configured password, token or key, nor,
+  even before the config loads, any URL's user information. The `--json` document is redacted
+  value by value, so it stays valid JSON with its keys.
 - The `voice_tasks` ledger of questions sent to agents holds none of the room's words: it holds
   the issue, the holder, the state and the agent's written answer, which the session's page shows
   under "Questions to agents". Deleting a session erases its questions and the answers the agents

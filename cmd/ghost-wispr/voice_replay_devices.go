@@ -2,271 +2,33 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
-	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
 
-	"github.com/sjawhar/ghost-wispr/internal/audio"
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
-	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-// The replay's audio: the speaker device's rate, the text voice's rate, and
-// how fast the text voice speaks.
-const (
-	replaySpeakerRate   = 48000
-	replayTextVoiceRate = 24000
-	replayWordsASecond  = 2.5
-)
-
-// silentEngine is the replay's text voice: a text-to-speech engine that keeps
-// each text it is given, with its time, the mode the voice was given it in
-// (replayLog.given) and its length, and gives audio for as long as the text
-// takes to say at replayWordsASecond. Each sample of a text's audio is its
-// tag (textTag), so the speaker can tell which text a frame carries
-// (taggingSpeaker), which plays it as silence.
-type silentEngine struct{ log *replayLog }
-
-func (*silentEngine) Name() string { return "the replay's silent text voice" }
-
-func (*silentEngine) Format() audio.AudioFormat {
-	return audio.AudioFormat{SampleRate: replayTextVoiceRate, Channels: 1, Encoding: audio.EncodingPCM16}
-}
-
-func (e *silentEngine) Stream(ctx context.Context, text string, emit func(pcm []byte) error) error {
-	samples := int(float64(len(strings.Fields(text))) / replayWordsASecond * replayTextVoiceRate)
-	i := e.log.spokenBegin(text, time.Now(), samplesDuration(samples, replayTextVoiceRate))
-	chunk := make([]byte, replayTextVoiceRate/50*2) // 20 ms
-	for j := 0; j < len(chunk); j += 2 {
-		binary.LittleEndian.PutUint16(chunk[j:], uint16(textTag(i)))
-	}
-	for left := samples * 2; left > 0; {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n := min(left, len(chunk))
-		if err := emit(chunk[:n]); err != nil {
-			return err
-		}
-		left -= n
-	}
-	return nil
-}
+// replaySpeakerRate is the rate of the replay's speaker device.
+const replaySpeakerRate = 48000
 
 // samplesDuration is how long n samples at rate play.
 func samplesDuration(n, rate int) time.Duration {
 	return time.Duration(n) * time.Second / time.Duration(rate)
 }
 
-// replayVoice is voice A as the replay builds it: the real voice over the
-// silent engine, whose sessions tell the engine's log the mode of each text
-// they are given. Voice A's engine never sees the mode (its Say drops it), so
-// the session is where text and mode meet.
-type replayVoice struct {
-	voice.SupervisedVoice
-	log *replayLog
-}
-
-// Engine names the voice as voice A does (voice.NamedEngine).
-func (v replayVoice) Engine() string {
-	if named, ok := v.SupervisedVoice.(voice.NamedEngine); ok {
-		return named.Engine()
-	}
-	return ""
-}
-
-// textVoiceSession is voice A's session as the Supervisor uses it: it says
-// when each text begins to play, and waits for its speech to play.
-type textVoiceSession interface {
-	voice.SupervisedSession
-	voice.TextAudioReporter
-	voice.SpeechWaiter
-}
-
-// Open opens voice A's session and wraps it. A session that no longer is
-// exactly a textVoiceSession is refused: the wrap would hide from the
-// Supervisor what it now reports, and the replay drift from the unit.
-func (v replayVoice) Open(ctx context.Context, x *voice.Exchange) (voice.SupervisedSession, error) {
-	opened, err := v.SupervisedVoice.Open(ctx, x)
-	if err != nil {
-		return nil, err
-	}
-	session, ok := opened.(textVoiceSession)
-	if _, counts := opened.(voice.EventCounter); !ok || counts {
-		_ = opened.Close()
-		return nil, errors.New("voice replay: voice A's session changed what it reports; the replay's text voice must change with it")
-	}
-	return modedSession{textVoiceSession: session, log: v.log}, nil
-}
-
-// modedSession is voice A's session, telling the engine's log the mode of
-// each text before voice A takes it.
-type modedSession struct {
-	textVoiceSession
-	log *replayLog
-}
-
-func (s modedSession) Say(ctx context.Context, text string, mode voice.SayMode) error {
-	s.log.given(text, mode)
-	return s.textVoiceSession.Say(ctx, text, mode)
-}
-
-// taggingSpeaker is the replay's speaker: the real speaker output, whose
-// voice input's playbacks it wraps to learn which text each frame voice A
-// writes carries (its tag), and how much of each the device has taken
-// (audio.Playback.Played). poll turns that into when each text's first frame
-// played and whether its last did (replayLog.spoken); the device plays each
-// frame as silence. Every other method is the output's own.
-type taggingSpeaker struct {
-	voice.Speaker
-	output *audio.Output
-	log    *replayLog
-
-	mu        sync.Mutex
-	playbacks []*taggedPlayback
-}
-
-func newTaggingSpeaker(output *audio.Output, log *replayLog) *taggingSpeaker {
-	return &taggingSpeaker{Speaker: voice.SpeakerOf(output), output: output, log: log}
-}
-
-// OnAudible is the output's: the Supervisor times the voice's first audio by
-// it, as on the unit.
-func (s *taggingSpeaker) OnAudible(fn func(audio.AudibleEvent)) (remove func()) {
-	return s.output.OnAudible(fn)
-}
-
-// playedCounter is a playback that reports how much of its audio the device
-// took; *audio.Playback is one.
-type playedCounter interface {
-	Played() time.Duration
-}
-
-func (s *taggingSpeaker) Begin(input string, owner any) voice.Playback {
-	pb := s.Speaker.Begin(input, owner)
-	counter, ok := pb.(playedCounter)
-	if input != audio.InputVoice || !ok {
-		return pb
-	}
-	tagged := &taggedPlayback{Playback: pb, played: counter, log: s.log}
-	s.mu.Lock()
-	s.playbacks = append(s.playbacks, tagged)
-	s.mu.Unlock()
-	return tagged
-}
-
-// poll notes, as of now, what of each text the device has taken.
-func (s *taggingSpeaker) poll(now time.Time) {
-	s.mu.Lock()
-	playbacks := slices.Clone(s.playbacks)
-	s.mu.Unlock()
-	for _, pb := range playbacks {
-		pb.poll(now)
-	}
-}
-
-// watch polls every 10 ms until ctx ends, and once more then.
-func (s *taggingSpeaker) watch(ctx context.Context) {
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			s.poll(time.Now())
-			return
-		case now := <-ticker.C:
-			s.poll(now)
-		}
-	}
-}
-
-// taggedPlayback is a playback of the voice input: it reads each frame's text
-// from its tag, writes silence in its place, and keeps where in its audio
-// each text lies.
-type taggedPlayback struct {
-	voice.Playback
-	played playedCounter
-	log    *replayLog
-
-	mu      sync.Mutex
-	samples int // written, at rate
-	rate    int
-	texts   []*placedText
-	silence []byte
-}
-
-// placedText is where a text lies in a playback's audio, in samples, and
-// what of it the device has taken.
-type placedText struct {
-	text           int
-	from, to       int
-	first, through bool
-}
-
-func (p *taggedPlayback) Write(ctx context.Context, frame []byte, format audio.AudioFormat) error {
-	text := -1
-	if len(frame) >= 2 {
-		text = p.log.textOfTag(int16(binary.LittleEndian.Uint16(frame)))
-	}
-	p.mu.Lock()
-	if len(p.silence) < len(frame) {
-		p.silence = make([]byte, len(frame))
-	}
-	silence := p.silence[:len(frame)]
-	p.mu.Unlock()
-	err := p.Playback.Write(ctx, silence, format)
-	if err != nil || text < 0 || format.Channels <= 0 {
-		return err
-	}
-	n := len(frame) / (2 * format.Channels)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.rate = format.SampleRate
-	if k := len(p.texts); k == 0 || p.texts[k-1].text != text {
-		p.texts = append(p.texts, &placedText{text: text, from: p.samples})
-	}
-	p.samples += n
-	// The text's end moved: whether the device played it through is asked
-	// again, so a poll that came while the writer paused mid-text does not
-	// leave a text played to its end marked cut.
-	last := p.texts[len(p.texts)-1]
-	last.to, last.through = p.samples, false
-	return nil
-}
-
-// poll notes, as of now, which texts' first frames the device has taken, and
-// which it has taken through.
-func (p *taggedPlayback) poll(now time.Time) {
-	played := p.played.Played()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.rate == 0 {
-		return
-	}
-	for _, t := range p.texts {
-		if !t.first && played > samplesDuration(t.from, p.rate) {
-			t.first = true
-			p.log.playedFrom(t.text, now)
-		}
-		if t.first && !t.through && played+time.Millisecond >= samplesDuration(t.to, p.rate) {
-			t.through = true
-			p.log.playedWhole(t.text, samplesDuration(t.to-t.from, p.rate))
-		}
-	}
-}
-
 // pacedSilence is the replay's speaker device: it plays nothing, and takes
 // each frame in the time a device takes to play it, so the speaker output
-// reports real speech starts and ends to the Supervisor.
+// reports real speech starts and ends. A frame has played once its write
+// returns: the device holds nothing (Delay), so the output times each
+// speech's audible end, which the read-back sentence waits for, as on the
+// unit's device.
 type pacedSilence struct{ rate int }
 
 func (p pacedSilence) Write(frame []int16) error {
@@ -274,15 +36,17 @@ func (p pacedSilence) Write(frame []int16) error {
 	return nil
 }
 
-func (pacedSilence) Drop() (int, error) { return 0, nil }
-func (pacedSilence) Close() error       { return nil }
+func (pacedSilence) Drop() (int, error)            { return 0, nil }
+func (pacedSilence) Close() error                  { return nil }
+func (pacedSilence) Delay() (time.Duration, error) { return 0, nil }
 
-// dryAgents is the Concierge's Envoy in a replay: Envoy's real registry, for
-// whether a session is live, and sends that never leave the replay. Every call
-// is kept for the report. A dry send answers with an event id of its own and
-// the recipient's state as the registry gave it. When concierge.Agents grows
-// (Envoy's session list, roles and role publishes), each new method goes
-// here: a read to the real Envoy, kept; an act, kept and never sent.
+// dryAgents is the function set's Envoy in a replay (tools.Agents): Envoy's
+// real registry, for whether a session is live, a title's sessions and a
+// role's holder, and sends and publishes that never leave the replay. Every
+// call is kept for the report. A dry send answers with an event id of its
+// own and the recipient's state as the registry gave it. When tools.Agents
+// grows, each new method goes here: a read to the real Envoy, kept; an act,
+// kept and never sent.
 type dryAgents struct {
 	id       string
 	registry *envoy.Listener
@@ -310,8 +74,25 @@ func (a *dryAgents) Lookup(ctx context.Context, id string) (envoy.SessionInfo, e
 func (a *dryAgents) lookup(ctx context.Context, id, recording string) (envoy.SessionInfo, error) {
 	at := time.Now()
 	info, err := a.registry.Lookup(ctx, id)
-	a.log.lookedUp(&envoyLookup{At: at, Recording: recording, Session: id, State: info.State, Title: info.Title, Err: errText(err)})
+	a.log.lookedUp(&envoyLookup{At: at, Recording: recording, Call: "lookup", Session: id, State: info.State, Title: info.Title, Err: errText(err)})
 	return info, err
+}
+
+// Sessions reads the sessions of a title (and a directory) from the
+// registry, and keeps the read.
+func (a *dryAgents) Sessions(ctx context.Context, title, dir string) ([]envoy.ListedSession, error) {
+	op := a.log.begin()
+	sessions, err := a.registry.Sessions(ctx, title, dir)
+	a.log.lookedUp(&envoyLookup{At: op.at, Recording: op.recording, Call: "sessions", Session: fmt.Sprintf("title %q, directory %q: %d sessions", title, dir, len(sessions)), Err: errText(err)})
+	return sessions, err
+}
+
+// Role reads role's holder from the registry, and keeps the read.
+func (a *dryAgents) Role(ctx context.Context, role string) (envoy.RoleHolder, error) {
+	op := a.log.begin()
+	holder, err := a.registry.Role(ctx, role)
+	a.log.lookedUp(&envoyLookup{At: op.at, Recording: op.recording, Call: "role", Session: "role:" + role, Holder: holder.Holder, State: holder.HolderState, Title: holder.Title, Err: errText(err)})
+	return holder, err
 }
 
 // Send keeps the message and sends nothing. The recipient's state and title
@@ -336,10 +117,106 @@ func (a *dryAgents) Send(ctx context.Context, request *envoy.SendRequest) (envoy
 	return envoy.SendResult{EventID: event, RecipientState: state}, nil
 }
 
-// recordedRecords is the Concierge's Dispatch in a replay: the real client,
-// with every call kept for the report: its method, argument, time and error.
+// Publish keeps the message to role's holder and publishes nothing. The
+// holder is the registry's, as the newest role read that answered gave it
+// (the function set reads the role before it publishes), else as a read
+// gives it now.
+func (a *dryAgents) Publish(ctx context.Context, request *envoy.PublishRequest) (envoy.PublishResult, error) {
+	op := a.log.begin()
+	if err := envoy.ValidRole(request.Role); err != nil {
+		return envoy.PublishResult{}, err
+	}
+	holder, state := a.log.holderOf(request.Role)
+	if holder == "" {
+		if read, err := a.Role(ctx, request.Role); err == nil {
+			holder, state = read.Holder, read.HolderState
+		}
+	}
+	event := "dry-" + uuid.NewString()
+	a.log.sent(&envoySend{At: op.at, Recording: op.recording, Target: "role:" + request.Role, Role: request.Role, Holder: holder, Text: request.Message, Reply: request.Reply, EventID: event, State: state})
+	return envoy.PublishResult{EventID: event, Holder: holder, HolderState: state}, nil
+}
+
+// notice is LoopConfig.Notice in a replay: the notice is kept and sent to
+// nobody.
+func (a *dryAgents) notice(ctx context.Context, to, inReplyTo, text string) error {
+	return dryNotice(a.log)(ctx, to, inReplyTo, text)
+}
+
+// dryNotice is a notice recorder on log, for a replay with Envoy or without.
+func dryNotice(log *replayLog) func(context.Context, string, string, string) error {
+	return func(_ context.Context, to, inReplyTo, text string) error {
+		op := log.begin()
+		log.noticed(&envoyNotice{At: op.at, Recording: op.recording, Target: to, InReplyTo: inReplyTo, Text: text})
+		return nil
+	}
+}
+
+// dryWriter is the function set's Dispatch writer in a replay
+// (tools.Writer): every write is kept for the report and none reaches
+// Dispatch. A write answers with a link of its own, its key a dry one, so
+// that an undo of it finds what to take back.
+type dryWriter struct{ log *replayLog }
+
+func (w dryWriter) keep(write *dispatchWrite) {
+	op := w.log.begin()
+	write.At, write.Recording = op.at, op.recording
+	w.log.wrote(write)
+}
+
+//nolint:gocritic // Writer takes NewIssue by value.
+func (w dryWriter) CreateIssue(_ context.Context, n dispatch.NewIssue) (dispatch.Created, error) {
+	key := strings.ToUpper(strings.TrimSpace(n.Project)) + "-DRY"
+	created := dispatch.Created{ID: "dry-" + uuid.NewString(), Key: key, Link: "dispatch://" + key}
+	w.keep(&dispatchWrite{Method: "create_issue", Name: "file_issue", Target: n.Project, Title: n.Title, For: n.Parent, Text: n.Body, Link: created.Link})
+	return created, nil
+}
+
+func (w dryWriter) Comment(_ context.Context, key, body string) (dispatch.Created, error) {
+	id := "dry-" + uuid.NewString()
+	created := dispatch.Created{ID: id, Key: key, Link: "dispatch://" + key + "/comment/" + id}
+	w.keep(&dispatchWrite{Method: "comment", Name: "comment", Target: key, Text: body, Link: created.Link})
+	return created, nil
+}
+
+func (w dryWriter) OpenAsk(_ context.Context, key string, a dispatch.NewAsk) (dispatch.Created, error) {
+	id := "dry-" + uuid.NewString()
+	created := dispatch.Created{ID: id, Key: key, Link: "dispatch://" + key + "/ask/" + id}
+	w.keep(&dispatchWrite{Method: "open_ask", Name: "ask_person", Target: key, For: a.AskedOf, Text: a.Text, Link: created.Link})
+	return created, nil
+}
+
+func (w dryWriter) DeleteComment(_ context.Context, id string) error {
+	w.keep(&dispatchWrite{Method: "delete_comment", Name: "undo", Target: id})
+	return nil
+}
+
+func (w dryWriter) RetractAsk(_ context.Context, id string) error {
+	w.keep(&dispatchWrite{Method: "retract_ask", Name: "undo", Target: id})
+	return nil
+}
+
+func (w dryWriter) CloseIssue(_ context.Context, key, reason string) error {
+	w.keep(&dispatchWrite{Method: "close_issue", Name: "undo", Target: key, Text: reason})
+	return nil
+}
+
+// dispatchReads are the Dispatch reads a replay makes: the function set's
+// (tools.Records), and the project keys the loop reads. *dispatch.Client
+// makes them.
+type dispatchReads interface {
+	Search(ctx context.Context, query string, limit int) ([]dispatch.SearchHit, error)
+	Read(ctx context.Context, ref string) (dispatch.Item, error)
+	Issue(ctx context.Context, key string) (*dispatch.Issue, error)
+	RoleHolders(ctx context.Context, key string) ([]dispatch.RoleHolder, error)
+	People(ctx context.Context, query string) ([]dispatch.Person, error)
+	Projects(ctx context.Context) ([]string, error)
+}
+
+// recordedRecords is the replay's Dispatch reads: the real client, with
+// every call kept for the report: its method, argument, time and error.
 type recordedRecords struct {
-	next concierge.Records
+	next dispatchReads
 	log  *replayLog
 }
 
@@ -354,11 +231,11 @@ func (r recordedRecords) Search(ctx context.Context, query string, limit int) ([
 	return hits, err
 }
 
-func (r recordedRecords) SearchKeywords(ctx context.Context, query string, limit int) ([]dispatch.SearchHit, error) {
+func (r recordedRecords) Read(ctx context.Context, ref string) (dispatch.Item, error) {
 	op := r.log.begin()
-	hits, err := r.next.SearchKeywords(ctx, query, limit)
-	r.keep("search_keywords", fmt.Sprintf("%q (limit %d)", query, limit), op, err)
-	return hits, err
+	item, err := r.next.Read(ctx, ref)
+	r.keep("read", ref, op, err)
+	return item, err
 }
 
 func (r recordedRecords) Issue(ctx context.Context, key string) (*dispatch.Issue, error) {
@@ -368,13 +245,6 @@ func (r recordedRecords) Issue(ctx context.Context, key string) (*dispatch.Issue
 	return issue, err
 }
 
-func (r recordedRecords) Events(ctx context.Context, key string, before int64, limit int) ([]dispatch.Event, error) {
-	op := r.log.begin()
-	events, err := r.next.Events(ctx, key, before, limit)
-	r.keep("events", fmt.Sprintf("%s (before %d, limit %d)", key, before, limit), op, err)
-	return events, err
-}
-
 func (r recordedRecords) RoleHolders(ctx context.Context, key string) ([]dispatch.RoleHolder, error) {
 	op := r.log.begin()
 	holders, err := r.next.RoleHolders(ctx, key)
@@ -382,11 +252,11 @@ func (r recordedRecords) RoleHolders(ctx context.Context, key string) ([]dispatc
 	return holders, err
 }
 
-func (r recordedRecords) DocumentText(ctx context.Context, key, slug string) (string, error) {
+func (r recordedRecords) People(ctx context.Context, query string) ([]dispatch.Person, error) {
 	op := r.log.begin()
-	text, err := r.next.DocumentText(ctx, key, slug)
-	r.keep("document", key+"/"+slug, op, err)
-	return text, err
+	people, err := r.next.People(ctx, query)
+	r.keep("people", fmt.Sprintf("%q", query), op, err)
+	return people, err
 }
 
 func (r recordedRecords) Projects(ctx context.Context) ([]string, error) {
@@ -395,6 +265,28 @@ func (r recordedRecords) Projects(ctx context.Context) ([]string, error) {
 	r.keep("projects", "", op, err)
 	return keys, err
 }
+
+// replayStore is the function set's store in a replay (tools.Store): the
+// scratch ledger, which holds the replayed sessions, what the live
+// transcription gave of them and their voice record, and the unit's
+// database, read only, for its past meetings, as the function reads them on
+// the unit. unitErr is why the unit's database cannot be read, when it
+// cannot.
+type replayStore struct {
+	*storage.SQLiteStore
+	unit    *storage.ReadOnly
+	unitErr error
+}
+
+func (s *replayStore) PastMeetings(query string, limit int) ([]storage.PastMeeting, error) {
+	if s.unit == nil {
+		return nil, fmt.Errorf("the past meetings: %w", s.unitErr)
+	}
+	return s.unit.PastMeetings(query, limit)
+}
+
+// The build fails if the replay's store stops being the function set's.
+var _ tools.Store = (*replayStore)(nil)
 
 // errText is err's text, "" for none.
 func errText(err error) string {
