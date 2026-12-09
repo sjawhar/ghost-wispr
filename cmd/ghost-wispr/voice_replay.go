@@ -13,32 +13,39 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 const voiceReplayUsage = "usage: ghost-wispr voice replay --session ID|FILE [--session ...] [--audio FILE] [--from TIME --to TIME] --corpus FILE\n" +
-	"                         [--replies FILE] --engine gptlive|dgagent --dry-run-acts [--loopback CARD] [--judge PROVIDER/MODEL]\n" +
+	"                         [--replies FILE] --engine gptlive|dgagent [--engine ...] [--backend-model MODEL ...]\n" +
+	"                         [--think-model PROVIDER/MODEL ...] --dry-run-acts [--loopback CARD] [--judge PROVIDER/MODEL]\n" +
 	"                         [--min-useful N] [--json] [--config FILE]\n" +
 	"  Replays recorded meetings through the meeting voice as the unit runs it, dry, and reports whether each request\n" +
 	"  of the corpus was useful. Each session's recording plays in real time into the ALSA loopback's device 1\n" +
 	"  (snd-aloop; --loopback names its card, Loopback by default), and the replay captures the loopback's device 0\n" +
 	"  through the unit's own capture code, live transcription, wake detector, tap and exchange loop, with the voice\n" +
-	"  --engine names. --session is a recorder session id, read from the unit's database without writing to it, with\n" +
-	"  its recordings, or a JSON export of GET /api/sessions/<id> with its recording given by --audio; sessions\n" +
-	"  replay one after the other. --from and --to (RFC 3339) keep only the segments stored between them. A request\n" +
-	"  owns the segments of its session stored from its from to its to. --replies is a file of the agents' recorded\n" +
-	"  replies, {\"replies\": [...]}, each delivered to the voice at its time, as Envoy delivered it. --judge adds a\n" +
-	"  model judge of another maker than the Concierge's model's. --min-useful exits 1 when fewer requests are\n" +
-	"  useful. The voice's functions read the live Dispatch, with GHOST_WISPR_DISPATCH_TOKEN, Envoy's registry and\n" +
-	"  the unit's past meetings; they message no agent and write nothing to Dispatch: each act goes in the report."
+	"  --engine names. Each --engine runs once for each model it compares: GPT-Live (gptlive) for each --backend-model,\n" +
+	"  gpt-6-luna and gpt-6-sol when none is given; Deepgram's Voice Agent (dgagent) for each --think-model, the\n" +
+	"  config's voice.dgagent.think_model when none is given. --session is a recorder session id, read from the unit's\n" +
+	"  database without writing to it, with its recordings, or a JSON export of GET /api/sessions/<id> with its\n" +
+	"  recording given by --audio; sessions replay one after the other. --from and --to (RFC 3339) keep only the\n" +
+	"  segments stored between them. A request owns the segments of its session stored from its from to its to.\n" +
+	"  --replies is a file of the agents' recorded replies, {\"replies\": [...]}, each delivered to the voice at its\n" +
+	"  time, as Envoy delivered it. --judge adds a model judge of another maker than the Concierge's model's.\n" +
+	"  --min-useful exits 1 when fewer requests of a run are useful. The voice's functions read the live Dispatch,\n" +
+	"  with GHOST_WISPR_DISPATCH_TOKEN, Envoy's registry and the unit's past meetings; they message no agent and\n" +
+	"  write nothing to Dispatch: each act goes in the report."
 
 // replayNeedsDry is why a replay needs --dry-run-acts: a past meeting's
 // questions, sent from the unit's identity, would reach real agents stale.
@@ -46,26 +53,75 @@ const replayNeedsDry = "a replay never messages an agent or writes to Dispatch: 
 
 // replayDeps is what a test adds to a replay; ghost-wispr passes nil.
 type replayDeps struct {
-	tail      time.Duration // 0: replayTail
-	loopback  replayLoopback
-	voice     voice.Voice   // nil: the voice --engine names, from the config
+	tail     time.Duration // 0: replayTail
+	loopback replayLoopback
+	// voice is the voice of a run of engine, whose config is cfg (the model
+	// it compares set); nil: the voice engine names, built from cfg.
+	voice     func(engine string, cfg *config.Config) voice.Voice
 	speak     tools.Speaker // nil: the read-back speaker over the config's speech
 	openDrive func(context.Context) (deletionRecordingSource, error)
 }
 
 // replayOptions are a replay's arguments.
 type replayOptions struct {
-	sessions   []string
-	audio      string
-	from, to   time.Time
-	corpus     string
-	replies    string
-	engine     string
-	card       string
-	judge      string
-	minUseful  int // -1: none
-	json       bool
-	configPath string
+	sessions      []string
+	audio         string
+	from, to      time.Time
+	corpus        string
+	replies       string
+	engines       []string
+	backendModels []string // --backend-model, in order
+	thinkModels   []string // --think-model, in order
+	card          string
+	judge         string
+	minUseful     int // -1: none
+	json          bool
+	configPath    string
+}
+
+// replayBackendModels are the backend models a GPT-Live run compares when
+// --backend-model names none: voice.backend_model's default and gpt-6-sol
+// (the spec's call 9).
+var replayBackendModels = []string{"gpt-6-luna", "gpt-6-sol"}
+
+// voiceRun is one run of a replay: the voice engine names, and the model the
+// run compares (GPT-Live's backend model, Deepgram's think model), set in
+// cfg, the config the run's rig is built from.
+type voiceRun struct {
+	engine string
+	model  string
+	cfg    config.Config
+}
+
+// voiceRuns are the replay's runs, one for each engine and model it
+// compares, in the order the arguments give them: each --backend-model of
+// GPT-Live, else replayBackendModels; each --think-model of Deepgram, else
+// the config's voice.dgagent.think_model, or the voice's default when it
+// names none.
+func voiceRuns(opts *replayOptions, cfg *config.Config) []voiceRun {
+	var runs []voiceRun
+	for _, engine := range opts.engines {
+		models := opts.backendModels
+		if engine == config.VoiceEngineDGAgent {
+			models = opts.thinkModels
+		}
+		if len(models) == 0 {
+			models = replayBackendModels
+			if engine == config.VoiceEngineDGAgent {
+				models = []string{cmp.Or(cfg.Voice.DGAgent.ThinkModel, dgagent.DefaultThinkModel)}
+			}
+		}
+		for _, model := range models {
+			run := voiceRun{engine: engine, model: model, cfg: *cfg}
+			if engine == config.VoiceEngineGPTLive {
+				run.cfg.Voice.BackendModel = model
+			} else {
+				run.cfg.Voice.DGAgent.ThinkModel = model
+			}
+			runs = append(runs, run)
+		}
+	}
+	return runs
 }
 
 // runVoiceReplay is ghost-wispr voice replay (voiceReplayUsage). It prints
@@ -125,7 +181,7 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 		return 1
 	}
 	// No client gets a URL whose refusal would quote it whole.
-	if err := checkReplayURLs(&cfg, opts.engine, opts.judge); err != nil {
+	if err := checkReplayURLs(&cfg, opts.engines, opts.judge); err != nil {
 		return fail(err)
 	}
 	dbPath, err := databasePath(cfg.DBPath)
@@ -186,43 +242,105 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 		doc.Unknown = why
 		return printReplay(out, doc, opts.json, opts.minUseful)
 	}
-	log := &replayLog{}
-	logger := slog.New(timingCapture{next: logging.New(stderr, slog.LevelWarn).Handler(), log: log})
+	runs := voiceRuns(&opts, &cfg)
+	// Every run's voice builds before the first plays: a run that cannot
+	// start never ends a replay whose earlier runs played for an hour.
+	for i := range runs {
+		if _, _, err := replayVoice(&runs[i].cfg, runs[i].engine, deps.voice); err != nil {
+			return fail(fmt.Errorf("--engine %s with %s: %w", runs[i].engine, runs[i].model, err))
+		}
+	}
 	logf := func(format string, args ...any) { _, _ = fmt.Fprintf(stderr, "voice replay: "+format+"\n", args...) }
-	rig, err := newReplayRig(ctx, &replayRigConfig{store: cfgStore, engine: opts.engine, card: opts.card, scratch: scratch, dbPath: dbPath, deps: deps, logger: logger, log: log, logf: logf})
+	// A run that stops (an interrupt, a playback that fails, a rig that does
+	// not start) stops the runs after it; the report holds what played.
+	stopped := ""
+	for i := range runs {
+		run := doc.newRun(&runs[i], len(sessions))
+		if err := ctx.Err(); err != nil && stopped == "" {
+			stopped = err.Error()
+		}
+		if stopped != "" {
+			run.Stopped = "not run: the replay stopped before it (" + stopped + ")"
+			continue
+		}
+		_, _ = fmt.Fprintf(stderr, "voice replay: run %d of %d: %s with %s\n", i+1, len(runs), runs[i].engine, runs[i].model)
+		dir := filepath.Join(scratch, fmt.Sprintf("run-%d", i+1))
+		played := &playedRun{sessions: sessions, audios: audios, replies: replies, windowed: !opts.from.IsZero(), tail: tail}
+		err := os.Mkdir(dir, 0o700)
+		if err == nil {
+			err = played.play(ctx, &replayRigConfig{store: (*fixedConfig)(&runs[i].cfg), engine: runs[i].engine, card: opts.card, scratch: dir, dbPath: dbPath, deps: deps, logf: logf}, run, stderr)
+		}
+		if err != nil {
+			run.Stopped = "it did not run: " + err.Error()
+			_, _ = fmt.Fprintf(stderr, "voice replay: run %d %s\n", i+1, run.Stopped)
+		}
+		if run.Stopped != "" {
+			stopped = fmt.Sprintf("run %d stopped", i+1)
+		}
+		if err != nil {
+			continue
+		}
+		if played.count == 0 {
+			run.Unknown = "no segment played"
+			continue
+		}
+		run.fill(ctx, requests, owned, played.plans, played.log, played.record, judge)
+	}
+	return printReplay(out, doc, opts.json, opts.minUseful)
+}
+
+// playedRun is one run's playback of the sessions, one after the other,
+// through a rig of its own: what it planned and played, and what the rig
+// kept.
+type playedRun struct {
+	sessions []*replaySession
+	audios   map[string]*roomAudio
+	replies  []corpusReply
+	windowed bool // --from was given: each session plays from replayLead before its first segment
+	tail     time.Duration
+
+	plans  map[string]*replayPlan
+	count  int // the segments that played
+	log    *replayLog
+	record *replayRecord
+}
+
+// play builds the run's rig on rc, with the run's log, and plays each
+// session through it, noting in run what played. An interrupt or a
+// playback error stops the run (run.Stopped) and the sessions after it; an
+// error that leaves nothing to report is returned.
+func (p *playedRun) play(ctx context.Context, rc *replayRigConfig, run *replayRun, stderr io.Writer) error {
+	log := &replayLog{}
+	rc.log = log
+	rc.logger = slog.New(timingCapture{next: logging.New(stderr, slog.LevelWarn).Handler(), log: log})
+	rig, err := newReplayRig(ctx, rc)
 	if err != nil {
-		return fail(err)
+		return err
 	}
 	defer func() { _ = rig.store.Close() }()
-	doc.Header.Voice = rig.voice
-	plans := map[string]*replayPlan{}
-	played := 0
-	for _, session := range sessions {
-		room := audios[session.ID]
-		from := playFrom(session, room, !opts.from.IsZero())
-		plan := newReplayPlan(session.Segments, session.bases, room.startedAt.Add(from), tail)
-		plans[session.ID] = plan
+	run.Voice = rig.voice
+	p.plans = map[string]*replayPlan{}
+	for _, session := range p.sessions {
+		room := p.audios[session.ID]
+		from := playFrom(session, room, p.windowed)
+		plan := newReplayPlan(session.Segments, session.bases, room.startedAt.Add(from), p.tail)
+		p.plans[session.ID] = plan
 		_, _ = fmt.Fprintf(stderr, "voice replay: session %s, %d segments, %s of its room's audio from %s\n", session.ID, len(session.Segments), plan.end().Round(time.Second), from.Round(time.Millisecond))
-		heard, err := rig.play(ctx, wallClock{}, session, plan, room, from, sessionReplies(replies, session.ID))
-		played += plan.played
-		doc.played(session.ID, plan.played, room.describe(from, heard))
+		heard, err := rig.play(ctx, wallClock{}, session, plan, room, from, sessionReplies(p.replies, session.ID))
+		p.count += plan.played
+		run.played(session.ID, plan.played, room.describe(from, heard))
 		if err != nil {
-			doc.Header.Stopped = fmt.Sprintf("in session %s: %v; the report holds what played", session.ID, err)
-			_, _ = fmt.Fprintf(stderr, "voice replay: stopped %s\n", doc.Header.Stopped)
+			run.Stopped = fmt.Sprintf("in session %s: %v; the report holds what played", session.ID, err)
+			_, _ = fmt.Fprintf(stderr, "voice replay: stopped %s\n", run.Stopped)
 			break
 		}
 	}
 	rig.close()
-	record, err := rig.readRecord(sessions)
-	if err != nil {
-		return fail(err)
+	if p.record, err = rig.readRecord(p.sessions); err != nil {
+		return err
 	}
-	if played == 0 {
-		doc.Unknown = "no segment played"
-		return printReplay(out, doc, opts.json, opts.minUseful)
-	}
-	doc.fill(ctx, requests, owned, plans, log.snapshot(), record, judge)
-	return printReplay(out, doc, opts.json, opts.minUseful)
+	p.log = log.snapshot()
+	return nil
 }
 
 // playFrom is where in session's room audio its playback begins: with a
@@ -248,8 +366,9 @@ func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
 	to := flags.String("to", "", "")
 	flags.StringVar(&opts.corpus, "corpus", "", "")
 	flags.StringVar(&opts.replies, "replies", "", "")
-	engines := 0
-	flags.Func("engine", "", func(v string) error { engines++; opts.engine = v; return nil })
+	flags.Func("engine", "", func(v string) error { opts.engines = append(opts.engines, v); return nil })
+	flags.Func("backend-model", "", func(v string) error { opts.backendModels = append(opts.backendModels, v); return nil })
+	flags.Func("think-model", "", func(v string) error { opts.thinkModels = append(opts.thinkModels, v); return nil })
 	flags.StringVar(&opts.card, "loopback", replayLoopbackCard, "")
 	dry := flags.Bool("dry-run-acts", false, "")
 	flags.StringVar(&opts.judge, "judge", "", "")
@@ -268,10 +387,13 @@ func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
 		return opts, "no --session"
 	case opts.corpus == "":
 		return opts, "no --corpus"
-	case engines != 1 || (opts.engine != config.VoiceEngineGPTLive && opts.engine != config.VoiceEngineDGAgent):
-		return opts, fmt.Sprintf("give one --engine, %s or %s: the voice the replay drives", config.VoiceEngineGPTLive, config.VoiceEngineDGAgent)
+	case len(opts.engines) == 0:
+		return opts, fmt.Sprintf("give --engine %s, --engine %s or both: the voices the replay drives", config.VoiceEngineGPTLive, config.VoiceEngineDGAgent)
 	case strings.TrimSpace(opts.card) == "":
 		return opts, "--loopback names no card"
+	}
+	if problem := checkVoiceArgs(&opts); problem != "" {
+		return opts, problem
 	}
 	for _, t := range []struct {
 		name, text string
@@ -289,14 +411,58 @@ func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
 	if !opts.from.IsZero() && !opts.to.IsZero() && opts.to.Before(opts.from) {
 		return opts, "--to is before --from"
 	}
-	seen := map[string]bool{}
-	for _, s := range opts.sessions {
-		if seen[s] {
-			return opts, fmt.Sprintf("--session %s is given twice", s)
-		}
-		seen[s] = true
+	if name := twice(opts.sessions); name != "" {
+		return opts, fmt.Sprintf("--session %s is given twice", name)
 	}
 	return opts, ""
+}
+
+// checkVoiceArgs says what is wrong with the voices and models a replay is
+// given: an engine the loop does not run, or one given twice; a backend
+// model with no GPT-Live run, a think model with no Deepgram run, a model
+// given twice, and a model name voice.backend_model or
+// voice.dgagent.think_model would not take.
+func checkVoiceArgs(opts *replayOptions) string {
+	for _, engine := range opts.engines {
+		if engine != config.VoiceEngineGPTLive && engine != config.VoiceEngineDGAgent {
+			return fmt.Sprintf("--engine %q is no voice the loop runs; give %s or %s", engine, config.VoiceEngineGPTLive, config.VoiceEngineDGAgent)
+		}
+	}
+	if name := twice(opts.engines); name != "" {
+		return fmt.Sprintf("--engine %s is given twice: each engine runs once for each model it compares", name)
+	}
+	switch {
+	case len(opts.backendModels) > 0 && !slices.Contains(opts.engines, config.VoiceEngineGPTLive):
+		return "--backend-model names GPT-Live's backend model: give --engine " + config.VoiceEngineGPTLive
+	case len(opts.thinkModels) > 0 && !slices.Contains(opts.engines, config.VoiceEngineDGAgent):
+		return "--think-model names Deepgram's think model: give --engine " + config.VoiceEngineDGAgent
+	}
+	for _, model := range opts.backendModels {
+		if strings.TrimSpace(model) == "" || strings.ContainsFunc(model, unicode.IsSpace) {
+			return fmt.Sprintf("--backend-model %q is no model name", model)
+		}
+	}
+	for _, model := range opts.thinkModels {
+		if _, _, err := config.ParseThinkModel(model); err != nil || model != strings.TrimSpace(model) {
+			return fmt.Sprintf("--think-model %q is no think model: give Deepgram's provider/model, as voice.dgagent.think_model takes it", model)
+		}
+	}
+	if name := cmp.Or(twice(opts.backendModels), twice(opts.thinkModels)); name != "" {
+		return fmt.Sprintf("the model %s is given twice", name)
+	}
+	return ""
+}
+
+// twice is the first of names given before, "" when none is.
+func twice(names []string) string {
+	seen := map[string]bool{}
+	for _, name := range names {
+		if seen[name] {
+			return name
+		}
+		seen[name] = true
+	}
+	return ""
 }
 
 // replaySession is a recorded session as a replay plays it: its id, where it

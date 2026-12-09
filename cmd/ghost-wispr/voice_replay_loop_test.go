@@ -320,6 +320,9 @@ func (v *replayTestVoice) conversations() []*replayTestConversation {
 	return slices.Clone(v.opened)
 }
 
+// of is the voice of every run of the replay (replayDeps.voice): v itself.
+func (v *replayTestVoice) of(string, *config.Config) voice.Voice { return v }
+
 type replayTestConversation struct {
 	start  *voice.Start
 	events chan voice.TalkEvent
@@ -498,18 +501,23 @@ func loopCorpus(t *testing.T) string {
 	)}})
 }
 
+// loopSessionPlayed is a session as the loop replay tests read a run's
+// played sessions.
+type loopSessionPlayed struct {
+	ID    string `json:"id"`
+	Audio string `json:"audio"`
+}
+
 // loopReport is what the loop replay tests read of the report --json
-// prints.
+// prints, of its one run: the header's input rule, and the run's voice and
+// played sessions under Header.
 type loopReport struct {
 	Unknown string `json:"unknown"`
 	Header  struct {
-		Voice    string `json:"voice"`
-		Input    string `json:"input"`
-		Sessions []struct {
-			ID    string `json:"id"`
-			Audio string `json:"audio"`
-		} `json:"sessions"`
-	} `json:"header"`
+		Voice    string
+		Input    string
+		Sessions []loopSessionPlayed
+	} `json:"-"`
 	Requests []struct {
 		ID     string `json:"id"`
 		Spoken []struct {
@@ -539,19 +547,44 @@ type loopReport struct {
 	} `json:"replies"`
 }
 
-// runLoopReplay runs the replay with --json and its test deps, and reads its
-// report.
+// runLoopReplay runs the replay of GPT-Live with one backend model, with
+// --json and its test deps, and reads its report's one run.
 func runLoopReplay(t *testing.T, configPath string, deps *replayDeps, args ...string) (loopReport, cliRun) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	var stdout, stderr cliOutput
-	code := runVoiceReplay(ctx, append(args, "--engine", "gptlive", "--dry-run-acts", "--json"), configPath, deps, &stdout, &stderr)
+	code := runVoiceReplay(ctx, append(args, "--engine", "gptlive", "--backend-model", "gpt-6-luna", "--dry-run-acts", "--json"), configPath, deps, &stdout, &stderr)
 	run := cliRun{stdout: stdout.String(), stderr: stderr.String(), code: code}
-	var report loopReport
-	if err := json.Unmarshal([]byte(run.stdout), &report); err != nil {
+	var document struct {
+		Unknown string `json:"unknown"`
+		Header  struct {
+			Input string `json:"input"`
+		} `json:"header"`
+		Runs []json.RawMessage `json:"runs"`
+	}
+	if err := json.Unmarshal([]byte(run.stdout), &document); err != nil {
 		t.Fatalf("the report is no JSON document (%v); exit %d, stdout %q, stderr %q", err, run.code, run.stdout, run.stderr)
 	}
+	var report loopReport
+	report.Unknown, report.Header.Input = document.Unknown, document.Header.Input
+	if document.Unknown != "" {
+		return report, run
+	}
+	if len(document.Runs) != 1 {
+		t.Fatalf("the report holds %d runs, want the one of gptlive with gpt-6-luna; stdout %q", len(document.Runs), run.stdout)
+	}
+	var played struct {
+		Voice    string              `json:"voice"`
+		Sessions []loopSessionPlayed `json:"sessions"`
+	}
+	if err := json.Unmarshal(document.Runs[0], &report); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(document.Runs[0], &played); err != nil {
+		t.Fatal(err)
+	}
+	report.Header.Voice, report.Header.Sessions = played.Voice, played.Sessions
 	return report, run
 }
 
@@ -589,7 +622,7 @@ func loopbackReplay(t *testing.T, fromDrive bool) {
 		time.Sleep(500 * time.Millisecond)
 		c.say(1, "ABC-12 is in review in PR 80.")
 	}}
-	deps := &replayDeps{tail: loopTestTail, loopback: loopback, voice: v, speak: &replayTestSpeaker{}}
+	deps := &replayDeps{tail: loopTestTail, loopback: loopback, voice: v.of, speak: &replayTestSpeaker{}}
 	if fromDrive {
 		// Drive holds the recording; the unit's GC removed it.
 		wav, err := os.ReadFile(saved)
@@ -786,7 +819,7 @@ func TestActsGoInTheReportNotOut(t *testing.T) {
 		c.call("tell", "tell_agent", `{"target":"role:builder","text":"The tap needs a build."}`)
 		c.call("file", "file_issue", `{"project":"ABC","title":"Check the tap","body":"The room asked for the tap to be checked."}`)
 	}}
-	deps := &replayDeps{tail: loopTestTail, loopback: newFakeLoopback(), voice: v, speak: speaker}
+	deps := &replayDeps{tail: loopTestTail, loopback: newFakeLoopback(), voice: v.of, speak: speaker}
 	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpus(t))
 	if n := dispatchWrites.Load(); n != 0 {
 		t.Errorf("the replay made %d requests to Dispatch that are not reads", n)
@@ -866,7 +899,7 @@ func TestRepliesArriveAtTheirTimes(t *testing.T) {
 		map[string]any{"session": loopSession, "at": first, "from": "agent-7", "issue": "ABC-12", "text": "Yes, PR 80 merged the tap."},
 		map[string]any{"session": loopSession, "at": second, "from": "agent-9", "text": "The build is green."},
 	}})
-	deps := &replayDeps{tail: loopTestTail, loopback: newFakeLoopback(), voice: v, speak: &replayTestSpeaker{}}
+	deps := &replayDeps{tail: loopTestTail, loopback: newFakeLoopback(), voice: v.of, speak: &replayTestSpeaker{}}
 	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpus(t), "--replies", replies)
 	if run.code != 0 || report.Unknown != "" {
 		t.Fatalf("exit %d, unknown %q; stderr %q", run.code, report.Unknown, run.stderr)
@@ -950,8 +983,8 @@ func TestTheReplayNeedsTheRoomsAudio(t *testing.T) {
 	run := func(t *testing.T, corpus string, args ...string) cliRun {
 		t.Helper()
 		var stdout, stderr cliOutput
-		deps := &replayDeps{loopback: newFakeLoopback(), voice: &replayTestVoice{}, speak: &replayTestSpeaker{}}
-		code := runVoiceReplay(t.Context(), append(args, "--corpus", corpus, "--engine", "gptlive", "--dry-run-acts"), configPath, deps, &stdout, &stderr)
+		deps := &replayDeps{loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of, speak: &replayTestSpeaker{}}
+		code := runVoiceReplay(t.Context(), append(args, "--corpus", corpus, "--engine", "gptlive", "--backend-model", "gpt-6-luna", "--dry-run-acts"), configPath, deps, &stdout, &stderr)
 		return cliRun{stdout: stdout.String(), stderr: stderr.String(), code: code}
 	}
 	for name, args := range map[string][]string{

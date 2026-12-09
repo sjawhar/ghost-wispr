@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
@@ -154,21 +156,28 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 	return r, nil
 }
 
-// replayVoice is the voice engine names, built as the unit builds it, or
-// override, a test's; and the voice as the report's header names it.
-func replayVoice(cfg *config.Config, engine string, override voice.Voice) (voice.Voice, string, error) {
-	if override != nil {
-		return override, engine + " (replaced by a test's voice)", nil
-	}
+// replayVoice is the voice engine names, built from cfg as the unit builds
+// it, or the one override, a test's, gives for it; and the voice as the
+// report names it, with its models.
+func replayVoice(cfg *config.Config, engine string, override func(string, *config.Config) voice.Voice) (voice.Voice, string, error) {
+	var name string
 	switch engine {
 	case config.VoiceEngineGPTLive:
-		v, err := newVoiceB(cfg)
-		return v, fmt.Sprintf("gptlive: GPT-Live %s, handing its turns to %s", cfg.Voice.GPTLive.Model, cfg.Voice.BackendModel), err
+		name = fmt.Sprintf("gptlive: GPT-Live %s, handing its turns to %s", cfg.Voice.GPTLive.Model, cfg.Voice.BackendModel)
 	case config.VoiceEngineDGAgent:
-		v, err := newVoiceC(cfg)
-		return v, fmt.Sprintf("dgagent: Deepgram's Voice Agent, thinking with %s", cfg.Voice.DGAgent.ThinkModel), err
+		name = fmt.Sprintf("dgagent: Deepgram's Voice Agent, thinking with %s", cmp.Or(cfg.Voice.DGAgent.ThinkModel, dgagent.DefaultThinkModel))
+	default:
+		return nil, "", fmt.Errorf("--engine %q is no voice the loop runs; give %s or %s", engine, config.VoiceEngineGPTLive, config.VoiceEngineDGAgent)
 	}
-	return nil, "", fmt.Errorf("--engine %q is no voice the loop runs; give %s or %s", engine, config.VoiceEngineGPTLive, config.VoiceEngineDGAgent)
+	if override != nil {
+		return override(engine, cfg), name + " (replaced by a test's voice)", nil
+	}
+	if engine == config.VoiceEngineGPTLive {
+		v, err := newVoiceB(cfg)
+		return v, name, err
+	}
+	v, err := newVoiceC(cfg)
+	return v, name, err
 }
 
 // replayFunctions is the voice's function set in a replay, built as the

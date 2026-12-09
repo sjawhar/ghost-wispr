@@ -519,7 +519,7 @@ func playedExport(t *testing.T) (session, recording string, at time.Time) {
 // playDeps are a replay's deps on the test's fakes: the loopback, a voice
 // that never speaks, the read-back speaker, and no tail.
 func playDeps() *replayDeps {
-	return &replayDeps{tail: time.Millisecond, loopback: newFakeLoopback(), voice: &replayTestVoice{}, speak: &replayTestSpeaker{}}
+	return &replayDeps{tail: time.Millisecond, loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of, speak: &replayTestSpeaker{}}
 }
 
 // playUnit is the extra config of a unit whose replay plays: the live
@@ -951,14 +951,15 @@ func TestAFailedJudgeLeavesTheJudgmentIncomplete(t *testing.T) {
 			t.Errorf("judge %+v: %s, want %s", c.judge, got, c.want)
 		}
 	}
-	doc := &replayDocument{}
-	doc.count(&requestReport{Result: resultUseful})
+	run := &replayRun{}
+	doc := &replayDocument{Runs: []*replayRun{run}}
+	run.count(&requestReport{Result: resultUseful})
 	if got := doc.exitCode(-1); got != 0 {
 		t.Errorf("a judged run exits %d, want 0", got)
 	}
-	doc.count(&requestReport{Result: resultJudgeFailed})
-	if got := doc.exitCode(-1); got != 1 || doc.Summary.JudgeFailed != 1 || !strings.Contains(doc.Summary.Judgment, "incomplete") {
-		t.Errorf("a run with a failed judgment exits %d, summary %+v; want 1 and incomplete", got, doc.Summary)
+	run.count(&requestReport{Result: resultJudgeFailed})
+	if got := doc.exitCode(-1); got != 1 || run.Summary.JudgeFailed != 1 || !strings.Contains(run.Summary.Judgment, "incomplete") {
+		t.Errorf("a run with a failed judgment exits %d, summary %+v; want 1 and incomplete", got, run.Summary)
 	}
 }
 
@@ -1009,9 +1010,9 @@ func TestAnActInAnotherSessionIsNotThisRequests(t *testing.T) {
 			if err != nil || unknown != "" {
 				t.Fatalf("ownership: %v, %q", err, unknown)
 			}
-			doc := newReplayDocument(&replayOptions{}, &config.Config{}, sessions, replayTail)
-			doc.fill(t.Context(), []*corpusRequest{req}, owned, map[string]*replayPlan{"S1": first, "S2": second}, c.log, &replayRecord{}, nil)
-			if got := doc.Requests[0]; got.Useful != c.useful {
+			run := &replayRun{}
+			run.fill(t.Context(), []*corpusRequest{req}, owned, map[string]*replayPlan{"S1": first, "S2": second}, c.log, &replayRecord{}, nil)
+			if got := run.Requests[0]; got.Useful != c.useful {
 				t.Errorf("useful %v (%s), want %v", got.Useful, got.CodeCheck.Why, c.useful)
 			}
 		})
@@ -1063,24 +1064,26 @@ func TestAJudgeAnswerWithTextAfterItsVerdictFails(t *testing.T) {
 				map[string]any{"id": "1", "session": "S1", "from": now.Add(-time.Second), "to": now, "said": "The room talks about a tap."},
 				map[string]any{"say_nothing": true})}})
 			var stdout, stderr cliOutput
-			code := runVoiceReplay(t.Context(), []string{"--session", session, "--audio", recording, "--corpus", corpus, "--engine", "gptlive", "--dry-run-acts", "--judge", "judge-local/gpt-test", "--json"},
+			code := runVoiceReplay(t.Context(), []string{"--session", session, "--audio", recording, "--corpus", corpus, "--engine", "gptlive", "--backend-model", "gpt-6-luna", "--dry-run-acts", "--judge", "judge-local/gpt-test", "--json"},
 				configPath, playDeps(), &stdout, &stderr)
 			var report struct {
-				Requests []struct {
-					Result string `json:"result"`
-				} `json:"requests"`
+				Runs []struct {
+					Requests []struct {
+						Result string `json:"result"`
+					} `json:"requests"`
+				} `json:"runs"`
 			}
 			if err := json.Unmarshal([]byte(stdout.String()), &report); err != nil {
 				t.Fatalf("exit %d, the report is no JSON document (%v)\nstdout %s\nstderr %s", code, err, stdout.String(), stderr.String())
 			}
-			if calls.Load() == 0 || len(report.Requests) != 1 {
-				t.Fatalf("the judge's endpoint took %d calls and the report has %d requests; want the request judged\nstderr %s", calls.Load(), len(report.Requests), stderr.String())
+			if calls.Load() == 0 || len(report.Runs) != 1 || len(report.Runs[0].Requests) != 1 {
+				t.Fatalf("the judge's endpoint took %d calls and the report has runs %+v; want one run, its request judged\nstderr %s", calls.Load(), report.Runs, stderr.String())
 			}
 			want, wantCode := resultUseful, 0
 			if c.failed {
 				want, wantCode = resultJudgeFailed, 1
 			}
-			if got := report.Requests[0].Result; got != want || code != wantCode {
+			if got := report.Runs[0].Requests[0].Result; got != want || code != wantCode {
 				t.Errorf("the judge answered %q: %s, exit %d; want %s, exit %d\nstderr %s", c.answer, got, code, want, wantCode, stderr.String())
 			}
 		})
@@ -1094,10 +1097,10 @@ func TestTheTextReportPrintsEachReplysText(t *testing.T) {
 	now := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	delivered := replyReport{Session: "S1", At: utcText(now), Issue: "ABC-12", From: "agent-7", Text: "Yes, PR 80 merged the tap.", Delivered: true, ArrivedAt: utcText(now), Held: true, DrySend: "dry-1"}
 	late := replyReport{Session: "S1", At: utcText(now), Issue: "GHI-56", From: "agent-9", Text: "Nothing to report on GHI-56.", Why: "not delivered: it arrived after its session's tail ended"}
-	doc := &replayDocument{
+	doc := &replayDocument{Runs: []*replayRun{{
 		Requests: []requestReport{{ID: "1", Session: "S1", Result: resultUseful, Replies: []replyReport{delivered, late}}},
 		Replies:  []replyReport{delivered, late},
-	}
+	}}}
 	var b bytes.Buffer
 	if err := doc.print(&b); err != nil {
 		t.Fatal(err)
@@ -1412,31 +1415,43 @@ func TestTheJSONReportKeepsItsSyntaxWhateverThePassword(t *testing.T) {
 				map[string]any{"id": "1", "session": "S1", "from": now.Add(-time.Second), "to": now, "said": "The room talks about a tap."},
 				map[string]any{"say_nothing": true})}})
 			var stdout, stderr cliOutput
-			code := runVoiceReplay(t.Context(), []string{"--session", session, "--audio", recording, "--corpus", corpus, "--engine", "gptlive", "--dry-run-acts", "--json"}, configPath,
+			code := runVoiceReplay(t.Context(), []string{"--session", session, "--audio", recording, "--corpus", corpus, "--engine", "gptlive", "--backend-model", "gpt-6-luna", "--dry-run-acts", "--json"}, configPath,
 				playDeps(), &stdout, &stderr)
 			var document map[string]any
 			if err := json.Unmarshal([]byte(stdout.String()), &document); err != nil {
 				t.Fatalf("exit %d: the --json document does not parse (%v):\n%s\nstderr %s", code, err, stdout.String(), stderr.String())
 			}
-			for _, key := range []string{"unknown", "header", "requests", "acts", "dispatch_outside_requests", "replies", "summary"} {
+			for _, key := range []string{"unknown", "header", "runs"} {
 				if _, ok := document[key]; !ok {
 					t.Errorf("the document has no key %q:\n%s", key, stdout.String())
+				}
+			}
+			if runs, _ := document["runs"].([]any); len(runs) == 1 {
+				run, _ := runs[0].(map[string]any)
+				for _, key := range []string{"voice", "engine", "model", "unknown", "sessions", "requests", "acts", "dispatch_outside_requests", "replies", "summary"} {
+					if _, ok := run[key]; !ok {
+						t.Errorf("the run has no key %q:\n%s", key, stdout.String())
+					}
 				}
 			}
 			var report struct {
 				Header struct {
 					Sessions []struct {
 						Segments int `json:"segments"`
-						Played   int `json:"played"`
 					} `json:"sessions"`
 				} `json:"header"`
-				Requests []struct {
-					Useful bool `json:"useful"`
-				} `json:"requests"`
+				Runs []struct {
+					Sessions []struct {
+						Played int `json:"played"`
+					} `json:"sessions"`
+					Requests []struct {
+						Useful bool `json:"useful"`
+					} `json:"requests"`
+				} `json:"runs"`
 			}
-			if err := json.Unmarshal([]byte(stdout.String()), &report); err != nil || len(report.Header.Sessions) != 1 ||
-				report.Header.Sessions[0].Segments != 1 || report.Header.Sessions[0].Played != 1 || len(report.Requests) != 1 || !report.Requests[0].Useful || code != 0 {
-				t.Errorf("exit %d, the report %+v (%v); want one session of 1 segment played, its request useful, exit 0\nstderr %s", code, report, err, stderr.String())
+			if err := json.Unmarshal([]byte(stdout.String()), &report); err != nil || len(report.Header.Sessions) != 1 || report.Header.Sessions[0].Segments != 1 || len(report.Runs) != 1 ||
+				len(report.Runs[0].Sessions) != 1 || report.Runs[0].Sessions[0].Played != 1 || len(report.Runs[0].Requests) != 1 || !report.Runs[0].Requests[0].Useful || code != 0 {
+				t.Errorf("exit %d, the report %+v (%v); want one session of 1 segment, one run that played it, its request useful, exit 0\nstderr %s", code, report, err, stderr.String())
 			}
 			if password == "" {
 				return
