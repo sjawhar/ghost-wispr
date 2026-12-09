@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -578,12 +579,9 @@ func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, 
 	}
 	for i := range run.spoken {
 		s := &run.spoken[i]
-		at := s.Played
-		if at.IsZero() {
-			at = s.At
-		}
-		if run.holds(at) {
-			r.Spoken = append(r.Spoken, spokenReport{AfterTo: after(at), Text: s.Text, State: s.state()})
+		at, state, in := spokenPlace(run, s)
+		if in != holdsNot {
+			r.Spoken = append(r.Spoken, spokenReport{AfterTo: after(at), Text: s.Text, State: state})
 			if !s.Played.IsZero() || s.Joined {
 				for _, f := range spokenFacts(s.Text, evidenceBefore(log, session, s.At)) {
 					f.AfterTo = after(at)
@@ -605,6 +603,33 @@ func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, 
 			r.Replies = append(r.Replies, *reply)
 		}
 	}
+}
+
+// spokenPlace is where the report puts s in run's span, as the code check
+// places it (playedIn): a speech the speaker started, at its first audio; a
+// speech that played inside another one (Joined), which has no start of its
+// own, by that speech's start and end, in the span when it lay wholly in
+// it, UNKNOWN when it lay across the span's edge or its times were never
+// seen (which state then says), never by when the voice said its words; a
+// speech that never played, at its words.
+func spokenPlace(run *requestRun, s *spokenText) (at time.Time, state string, in holding) {
+	switch {
+	case !s.Played.IsZero():
+		at = s.Played
+	case s.Joined:
+		at = cmp.Or(s.JoinedFrom, s.At)
+		in = run.playedIn(s, time.Time{})
+		if in == holdsUnknown {
+			return at, s.state() + "; UNKNOWN whether in this request's span: the speech it played inside lay across the span's edge, or was never seen", in
+		}
+		return at, s.state(), in
+	default:
+		at = s.At
+	}
+	if run.holds(at) {
+		in = holdsYes
+	}
+	return at, s.state(), in
 }
 
 // heldPast is s as an answer held past its exchange: one whose words the
