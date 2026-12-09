@@ -32,7 +32,7 @@ func TestR10LatestRecordingSHA256UsesInsertionOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	hash, found, err := store.LatestRecordingSHA256("session", "session.mp3")
+	hash, found, err := store.LatestRecordingSHA256("session.mp3")
 	if err != nil || !found || hash != "latest" {
 		t.Fatalf("latest hash = %q, found:%t err:%v, want latest", hash, found, err)
 	}

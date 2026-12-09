@@ -7,28 +7,35 @@ import (
 	"strings"
 )
 
-// LatestRecordingSHA256 returns the latest post-splice hash for recording in
-// sessionID. A matching hash is required before a Drive restore can replace a
-// cut recording on the unit.
-func (s *SQLiteStore) LatestRecordingSHA256(sessionID, recording string) (string, bool, error) {
-	rows, err := s.db.Query(`SELECT audio_path, sha256_after FROM deleted_segments
-		WHERE session_id = ? ORDER BY rowid DESC`, sessionID)
+// LatestRecordingSHA256 returns the latest post-splice hash of recording, by
+// its file name, whichever session the cut was made under: a merged
+// session's recording can be cut under its source before the merge, or
+// under the merged session after it, and its file name is its recording
+// session's id, which names no other recording. A matching hash is required
+// before a Drive restore can replace a cut recording on the unit, or a
+// Drive replacement upload one.
+func (s *SQLiteStore) LatestRecordingSHA256(recording string) (string, bool, error) {
+	return latestRecordingSHA256(s.db, recording)
+}
+
+func latestRecordingSHA256(q querier, recording string) (string, bool, error) {
+	name := filepath.Base(recording)
+	rows, err := q.Query(`SELECT audio_path, sha256_after FROM deleted_segments ORDER BY rowid DESC`)
 	if err != nil {
-		return "", false, fmt.Errorf("list deleted recording hashes for session %s: %w", sessionID, err)
+		return "", false, fmt.Errorf("list the cut hashes of recording %s: %w", name, err)
 	}
 	defer func() { _ = rows.Close() }()
-	name := filepath.Base(recording)
 	for rows.Next() {
 		var path, hash string
 		if err := rows.Scan(&path, &hash); err != nil {
-			return "", false, fmt.Errorf("scan deleted recording hash for session %s: %w", sessionID, err)
+			return "", false, fmt.Errorf("scan a cut hash of recording %s: %w", name, err)
 		}
 		if filepath.Base(path) == name {
 			return hash, true, nil
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return "", false, fmt.Errorf("iterate deleted recording hashes for session %s: %w", sessionID, err)
+		return "", false, fmt.Errorf("iterate the cut hashes of recording %s: %w", name, err)
 	}
 	return "", false, nil
 }
@@ -46,7 +53,11 @@ type RefinementRecordingSource struct {
 // merges to the original source session that owns each recording and Drive
 // folder. Without provenance, a restore must refuse rather than guess.
 func (s *SQLiteStore) RefinementRecordingSources(sessionID string) ([]RefinementRecordingSource, error) {
-	rows, err := s.db.Query(`WITH RECURSIVE source(recording_path, session_id, folder_session_id) AS (
+	return refinementRecordingSources(s.db, sessionID)
+}
+
+func refinementRecordingSources(q querier, sessionID string) ([]RefinementRecordingSource, error) {
+	rows, err := q.Query(`WITH RECURSIVE source(recording_path, session_id, folder_session_id) AS (
 			SELECT recording_path, source_session_id, source_session_id
 			FROM recording_sources WHERE merged_session_id = ?
 			UNION ALL
