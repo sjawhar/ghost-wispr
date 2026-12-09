@@ -44,8 +44,7 @@ type Manager struct {
 	currentStartedAt time.Time
 	// meeting is the current session's meeting context, which ends in the
 	// same step that clears or replaces the session (moveSessionLocked),
-	// before any session-ended hook runs: what joined agents and the voice
-	// do for a meeting ends with it there (MeetingContext).
+	// before any session-ended hook runs (MeetingContext).
 	meeting                        context.Context
 	meetingCancel                  context.CancelFunc
 	manualSession                  bool
