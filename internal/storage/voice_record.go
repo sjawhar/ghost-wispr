@@ -51,6 +51,16 @@ func spokenKind(kind string) bool { return kind == "heard" || kind == "said" }
 
 const voiceItemColumns = `id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, announced_at, reason`
 
+// voiceRecordTime is the text form of the record's times, and of the erased
+// spans' (voice_question_erasures): fixed width, so text order is time order
+// ("…00.500000000Z" before "…00.550000000Z").
+const voiceRecordTime = "2006-01-02T15:04:05.000000000Z07:00"
+
+// recordTime is t's text form, voiceRecordTime's, in UTC.
+func recordTime(t time.Time) string {
+	return t.UTC().Format(voiceRecordTime)
+}
+
 const voiceRecordSchema = `(
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -128,7 +138,7 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 		WHERE (NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?))
 		  AND (? != 'reply' OR ? = '' OR NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = ?))
 		ON CONFLICT DO NOTHING`,
-		item.SessionID, item.Exchange, questionTime(item.At), from, to, item.Kind,
+		item.SessionID, item.Exchange, recordTime(item.At), from, to, item.Kind,
 		optionalText(item.Name), optionalText(item.Act), optionalText(item.Status), optionalText(item.Target), optionalText(item.Link),
 		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held, item.SessionID, optionalText(item.Reason),
 		spoken, item.SessionID, to, from, item.Kind, item.EventID, item.EventID)
@@ -164,6 +174,19 @@ func (s *SQLiteStore) SetVoiceItem(id int64, u VoiceItemUpdate) error {
 		return fmt.Errorf("set voice record row %d: %w", id, err)
 	}
 	return oneRow(result, fmt.Sprintf("set voice record row %d", id))
+}
+
+// oneRow is nil when result changed a row, and sql.ErrNoRows, under what,
+// when it changed none.
+func oneRow(result sql.Result, what string) error {
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	if changed == 0 {
+		return fmt.Errorf("%s: %w", what, sql.ErrNoRows)
+	}
+	return nil
 }
 
 // SetVoiceItemText replaces a said row's joined transcript. An erased row is
@@ -215,7 +238,7 @@ func (s *SQLiteStore) MarkVoiceReplyAnnounced(id int64, at time.Time) (bool, err
 		WHERE id = ? AND kind = 'reply' AND held != 0 AND announced_at IS NULL
 		  AND EXISTS (SELECT 1 FROM sessions WHERE id = voice_record.session_id AND status = 'active')
 		  AND NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = voice_record.event_id)`,
-		questionTime(at), id)
+		recordTime(at), id)
 	if err != nil {
 		return false, fmt.Errorf("mark voice reply %d announced: %w", id, err)
 	}
@@ -308,12 +331,12 @@ func scanVoiceItem(row interface{ Scan(...any) error }) (VoiceItem, error) {
 	return item, nil
 }
 
-// optionalTime is t's text form (questionTime), or NULL for none.
+// optionalTime is t's text form (recordTime), or NULL for none.
 func optionalTime(t *time.Time) any {
 	if t == nil {
 		return nil
 	}
-	return questionTime(*t)
+	return recordTime(*t)
 }
 
 // optionalText is text, or NULL when it is empty: a reply with no event id

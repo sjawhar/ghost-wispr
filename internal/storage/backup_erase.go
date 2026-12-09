@@ -293,9 +293,11 @@ func scrubBackupSegment(tx *sql.Tx, columns func(table string) (map[string]bool,
 			return fmt.Errorf("clear backup refined words: %w", err)
 		}
 	}
-	// The backup's questions of the affected sessions go whole: placing them
-	// against the deleted segment would need its times in the backup's own
-	// schema, and the backup only serves a rollback.
+	// A backup taken before the question log moved into the record
+	// (migrateOldVoiceTables) still holds it. Its questions of the affected
+	// sessions go whole: placing them against the deleted segment would need
+	// its times in the backup's own schema, and the backup only serves a
+	// rollback.
 	if questions, err := columns("voice_questions"); err != nil {
 		return err
 	} else if questions["session_id"] {

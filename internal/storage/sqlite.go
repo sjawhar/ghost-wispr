@@ -965,34 +965,6 @@ func (s *SQLiteStore) init(dbPath string) error {
 		return fmt.Errorf("migrate embedding model names: %w", err)
 	}
 
-	// voice_tasks: the ledger of questions the voice sent an agent
-	// (voice_tasks.go). It holds no words of the room: the asker's words went
-	// in the Envoy message only. The foreign key deletes a session's rows with
-	// it, in the delete's own transaction, so the write-ahead log erase that
-	// follows the delete covers them. asked_number is the question's place
-	// among the questions asked, a number and no words; a row from before the
-	// column existed keeps 0, asked first.
-	if _, err := s.db.Exec(`
-		CREATE TABLE IF NOT EXISTS voice_tasks (
-			id TEXT PRIMARY KEY,
-			session_id TEXT NOT NULL,
-			asked_at TEXT NOT NULL,
-			issue_key TEXT NOT NULL DEFAULT '',
-			holder TEXT NOT NULL DEFAULT '',
-			state TEXT NOT NULL DEFAULT 'working' CHECK (state IN ('working', 'done', 'cancelled', 'replaced')),
-			answer_written TEXT NOT NULL DEFAULT '',
-			spoken_at TEXT,
-			asked_number INTEGER NOT NULL DEFAULT 0,
-			FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
-		);
-		CREATE INDEX IF NOT EXISTS idx_voice_tasks_session_id ON voice_tasks(session_id);
-	`); err != nil {
-		return fmt.Errorf("create voice_tasks table: %w", err)
-	}
-	if _, err := s.db.Exec(`ALTER TABLE voice_tasks ADD COLUMN asked_number INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		return fmt.Errorf("migrate voice_tasks asked number: %w", err)
-	}
-
 	// voice_record: the meeting voice's record (voice_record.go), one row for
 	// each thing an exchange heard, said, called, wrote or sent, and each
 	// reply an agent sent back. It holds the room's words (heard), Wispr's
@@ -1072,40 +1044,11 @@ func (s *SQLiteStore) init(dbPath string) error {
 		return fmt.Errorf("clear held results of ended sessions: %w", err)
 	}
 
-	// voice_questions: the question log, one row for each turn the
-	// Concierge handled (voice_questions.go). It holds the room's words: the
-	// turn as heard, a driving voice's wording of it, and Wispr's answer. The
-	// foreign key deletes a session's rows with it, in the delete's own
-	// transaction, so the write-ahead log erase that follows the delete
-	// covers them; a segment deletion erases the rows heard in its segment
-	// (eraseQuestionsHeardIn). heard_from and heard_to are when its words
-	// were said, on the wall clock, which places it among the segments.
-	if _, err := s.db.Exec(`
-		CREATE TABLE IF NOT EXISTS voice_questions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			session_id TEXT NOT NULL,
-			asked_at TEXT NOT NULL,
-			heard_from TEXT NOT NULL,
-			heard_to TEXT NOT NULL,
-			heard TEXT NOT NULL DEFAULT '',
-			vendor_wording TEXT NOT NULL DEFAULT '',
-			engine TEXT NOT NULL DEFAULT '',
-			issue_key TEXT NOT NULL DEFAULT '',
-			outcome TEXT NOT NULL,
-			answer TEXT NOT NULL DEFAULT '',
-			first_audio_ms INTEGER,
-			took_ms INTEGER NOT NULL,
-			FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
-		);
-		CREATE INDEX IF NOT EXISTS idx_voice_questions_session_id ON voice_questions(session_id, heard_from);
-		CREATE INDEX IF NOT EXISTS idx_voice_questions_asked_at ON voice_questions(asked_at);
-	`); err != nil {
-		return fmt.Errorf("create voice_questions table: %w", err)
-	}
-	// voice_question_erasures: each span a segment deletion erased questions
-	// in, for each session, with no words (eraseQuestionsHeardIn), so a
-	// question whose write lands after the deletion is refused. The foreign
-	// key deletes a session's rows with it.
+	// voice_question_erasures: each span a segment deletion erased the
+	// record's words in, for each session, with no words
+	// (eraseQuestionsHeardIn), so a heard or said row whose write lands after
+	// the deletion is refused. The foreign key deletes a session's rows with
+	// it.
 	if _, err := s.db.Exec(`
 		CREATE TABLE IF NOT EXISTS voice_question_erasures (
 			session_id TEXT NOT NULL,
@@ -1116,6 +1059,11 @@ func (s *SQLiteStore) init(dbPath string) error {
 		CREATE INDEX IF NOT EXISTS idx_voice_question_erasures_session_id ON voice_question_erasures(session_id);
 	`); err != nil {
 		return fmt.Errorf("create voice_question_erasures table: %w", err)
+	}
+	// The question log and the ledger of questions to agents, which a build
+	// before the record kept, go into the record (migrateOldVoiceTables).
+	if err := migrateOldVoiceTables(s.db); err != nil {
+		return err
 	}
 
 	if _, err := s.db.Exec("CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at)"); err != nil {

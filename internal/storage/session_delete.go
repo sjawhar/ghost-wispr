@@ -232,13 +232,15 @@ func clearSessionsDeleted(tx *sql.Tx) (int64, error) {
 // audio" refused (refused_cuts), which the status page forgets once its
 // session is gone anyway, and a claimed summary request (summary_requests),
 // which would also keep a session made later with the same id from claiming
-// one, which no foreign key deletes with it; and the voice's questions
-// (voice_questions), the spans a segment deletion erased them in
-// (voice_question_erasures), questions to agents (voice_tasks) and the voice
-// record (voice_record), which hold the room's words, when they were said,
-// and an agent's answer, and which their foreign key deletes only on a
-// connection with foreign keys on, as the sqlite3 shell's is not. A table the
-// database does not have yet is left alone.
+// one, which no foreign key deletes with it; and the voice record
+// (voice_record) and the spans a segment deletion erased its words in
+// (voice_question_erasures), which hold the room's words, when they were
+// said, and an agent's answer, and which their foreign key deletes only on a
+// connection with foreign keys on, as the sqlite3 shell's is not. So do the
+// tables a build before the record kept (oldVoiceTables), while a database
+// still has them: the start sweeps before it takes the pre-migration backup,
+// and moves them into the record only after. A table the database does not
+// have is left alone.
 //
 // A deleted text span (deleted_text_spans) stays. It holds no words: the
 // recording's file name, the span's times and the recording's SHA-256. It is
@@ -248,7 +250,11 @@ func clearSessionsDeleted(tx *sql.Tx) (int64, error) {
 // for good. It belongs to its recording, not to the session the text was
 // deleted in, and is read by the recording's name (TextDeletionSpans).
 func dropRowsOfDeletedSessions(tx *sql.Tx) error {
-	for _, table := range []string{"refused_cuts", "summary_requests", "voice_questions", "voice_question_erasures", "voice_tasks", "voice_record"} {
+	tables := []string{"refused_cuts", "summary_requests", "voice_question_erasures", "voice_record"}
+	for _, old := range oldVoiceTables {
+		tables = append(tables, old.name)
+	}
+	for _, table := range tables {
 		if exists, err := tableExists(tx, table); err != nil {
 			return fmt.Errorf("check table %s before deleting the rows of deleted sessions: %w", table, err)
 		} else if !exists {
