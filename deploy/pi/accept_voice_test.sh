@@ -4311,6 +4311,20 @@ launch cancel-drain-slow-read long,asound,stop-rounds-2,drain,arecord-slow-start
 # seconds late: a false PASS). FAIL or UNKNOWN, with the substream's close named, never PASS.
 # shellcheck disable=SC2086
 launch cancel-drain-terminal-stall long,asound,stop-rounds-2,drain,arecord-terminal-stall yes -- $cancel_args
+# A good cancel recorded by an arecord that reads 8 s after its header with the driver and its
+# sampler held up as long (arecord-freeze-8s), and no playback after the stops (--playback-seconds
+# 0), so the last stop's window runs to the recording's end. The recording's start is 8 s early;
+# its end lies between the start plus its length and what the anchors show, which bound it within
+# the capture's buffer (#146: an end counted from the start alone came 8 s early, and a check
+# against it read the silence after a stop wrongly). A load case, as cancel.
+# shellcheck disable=SC2086
+launch cancel-frozen-end long,asound,stop-rounds-2,arecord-freeze-8s yes -- ${cancel_args/--playback-seconds 3/--playback-seconds 0}
+# A good cancel recorded by an arecord that rewrites its header as it ends and holds 800 ms before it
+# closes (arecord-final-rewrite): its offset in the file is then 44 though the file holds the whole
+# recording. A reader of that offset took a read with no sample for a bound on every later sample,
+# so each early bound came after its late one (Sol's review of #149 at 6d98ad98). A load case.
+# shellcheck disable=SC2086
+launch cancel-final-rewrite long,asound,stop-rounds-2,arecord-final-rewrite yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-slow-start long,asound,stop-rounds-2,arecord-start-3s yes -- $cancel_args
 # shellcheck disable=SC2086
@@ -5690,6 +5704,15 @@ expect_rc cancel-drain-terminal-stall 1 2
 expect_discontinuity cancel-drain-terminal-stall 'NOTE: recording: the capture substream arecord held read CLOSED during the recording, so the recording'"'"'s early bounds come from its start alone'
 expect_no_line cancel-drain-terminal-stall "PASS: playback-cancel: no stop's speech was heard"
 expect_restored cancel-drain-terminal-stall
+# The 8 s freeze before the recording's first sample: the anchors still bound its end, so the last
+# stop's window, which runs to it, is decided as cancel's.
+[[ -s $root/cancel-frozen-end/state/arecord-froze ]] \
+  || check_failed 'cancel-frozen-end: the fake arecord did not hold the driver up, so the case shows nothing'
+expect_load_case cancel-frozen-end
+expect_restored cancel-frozen-end
+# The header rewritten as arecord ends: no bound comes from the read that saw only the header.
+expect_load_case cancel-final-rewrite
+expect_restored cancel-final-rewrite
 expect_rc cancel-leak-late 1
 expect_line cancel-leak-late "FAIL: playback-cancel: a stop's speech was heard at the rig microphone "
 expect_between 'cancel-leak-late: how long the word after a long silence is heard' "$(heard_after cancel-leak-late)" 1300 1500
