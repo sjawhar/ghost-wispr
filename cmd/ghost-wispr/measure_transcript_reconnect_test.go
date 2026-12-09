@@ -764,12 +764,14 @@ func TestMeasureTranscriptEndsUnknownWhenDeepgramClosesWithoutFinalizing(t *test
 			var held *closeHold
 			switch order {
 			case "before Finalize": // Deepgram's close reaches the socket before its Finalize goes out
-				wrapFirstOnSocket(streamer, func(s *deepgramSocket) measurementSocket { return finalizeLate{s} })
+				wrapFirstOnSocket(streamer, func(s *deepgramSocket, _ api.LiveMessageCallback) measurementSocket { return finalizeLate{s} })
 				// main's message for a socket already closed at Finalize, or, closed after it, the same
 				mains = append(mains, "\nUNKNOWN: finalize Deepgram stream: deepgram socket closed\n")
 			case "answered before Finalize, read after it":
 				held = holdCloseAnswer(t)
-				wrapFirstOnSocket(streamer, func(s *deepgramSocket) measurementSocket { return finalizeAfterAnswer{s, held} })
+				wrapFirstOnSocket(streamer, func(s *deepgramSocket, _ api.LiveMessageCallback) measurementSocket {
+					return finalizeAfterAnswer{s, held}
+				})
 				mains = []string{"\nUNKNOWN: finalize Deepgram stream: deepgram write: "} // main's, for the failed write
 			}
 			audio, calls := reconnectInputs(t)
@@ -836,11 +838,25 @@ func (s finalizeAfterAnswer) Finalize() error {
 
 // finalizeFails is a real Deepgram socket whose Finalize fails as a failed write does: the socket
 // aborts itself, so its reader ends without reporting a close cause, and the write's error returns.
-// It waits for the results Deepgram had sent to arrive first, as they would before a write failed.
-type finalizeFails struct{ *deepgramSocket }
+// It waits for the final result that reaches the corpus's end to arrive first, as it would before
+// a write failed: it waits for the stream's results, not for a time. A 200 ms sleep let the abort
+// come first under CI's load, and the run reconnected (sjawhar/ghost-wispr#257's first CI run). A
+// wait that expires fails the test (Sol's review of #257 at 7ae74c43): the final could still reach
+// the results before the stream's check, and the test would pass without the case it sets up.
+type finalizeFails struct {
+	*deepgramSocket
+	results *measurementResults
+	t       *testing.T
+}
 
 func (s finalizeFails) Finalize() error {
-	time.Sleep(200 * time.Millisecond)
+	end := float64(reconnectFiles*reconnectFileSamples) / local.SampleRate
+	for deadline := time.Now().Add(5 * time.Second); s.results.finalTo() < end; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			s.t.Errorf("finalizeFails: no final result reached the corpus end (%g s) in 5 s; the last ends at %g s", end, s.results.finalTo())
+			break
+		}
+	}
 	s.abort()
 	return errors.New("deepgram write: i/o timeout")
 }
@@ -859,8 +875,9 @@ func (s finalizeLate) Finalize() error {
 	return s.deepgramSocket.Finalize()
 }
 
-// wrapFirstOnSocket hands the keyterms-on stream's first socket of streamer to wrap.
-func wrapFirstOnSocket(streamer *liveTranscriptStreamer, wrap func(*deepgramSocket) measurementSocket) {
+// wrapFirstOnSocket hands the keyterms-on stream's first socket of streamer, and the results it
+// reports to, to wrap.
+func wrapFirstOnSocket(streamer *liveTranscriptStreamer, wrap func(*deepgramSocket, api.LiveMessageCallback) measurementSocket) {
 	open := streamer.open
 	first := true
 	streamer.open = func(ctx context.Context, keyterms []string) (measurementSocketOpener, error) {
@@ -874,7 +891,7 @@ func wrapFirstOnSocket(streamer *liveTranscriptStreamer, wrap func(*deepgramSock
 				return socket, err
 			}
 			first = false
-			return wrap(socket.(*deepgramSocket)), nil
+			return wrap(socket.(*deepgramSocket), callback), nil
 		}, nil
 	}
 }
@@ -903,7 +920,9 @@ func TestMeasureTranscriptCompletesAStreamLocallyAbortedAfterItsFinalResults(t *
 		fake.mu.Unlock()
 		streamer := reconnectStreamer(host)
 		if tc.failWrite {
-			wrapFirstOnSocket(streamer, func(s *deepgramSocket) measurementSocket { return finalizeFails{s} })
+			wrapFirstOnSocket(streamer, func(s *deepgramSocket, results api.LiveMessageCallback) measurementSocket {
+				return finalizeFails{s, results.(*measurementResults), t}
+			})
 		}
 		audio, calls := reconnectInputs(t)
 		var out bytes.Buffer
