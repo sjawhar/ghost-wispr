@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -474,10 +475,10 @@ func corpusSentencesPath(wav string) string {
 // holds them (corpusSentencesPath): a JSON array of the spans [from, to] of the WAV's sentences,
 // each two numbers, in seconds from its start, from the first word's start to the last word's end,
 // "[]" for a WAV with none. It refuses a WAV without one, a file of anything else, and a sentence
-// that ends before it starts, starts before its WAV or ends past it, by its times as written. It
-// returns the sentences in samples of the background as one timeline, each from the sample at or
-// before its start to the one at or after its end (corpusSentenceSamples), sorted, those that
-// overlap joined into one.
+// that ends before it starts, starts before its WAV or ends past it, by its times exactly as
+// written (decodeCorpusSentences). It returns the sentences in samples of the background as one
+// timeline, each from the last sample at or before its start to the first at or after its end
+// (corpusSentenceSamples), sorted, those that overlap joined into one.
 func readCorpusSentences(files []string, background []corpusSource) ([][2]int, error) {
 	var spans [][2]int
 	start := 0
@@ -495,17 +496,17 @@ func readCorpusSentences(files []string, background []corpusSource) ([][2]int, e
 			return nil, fmt.Errorf("read sentences %s: give a JSON array of spans [from, to], two numbers each, in seconds: %w", path, err)
 		}
 		samples := background[i].samples
-		duration := corpusSeconds(samples)
+		duration := big.NewRat(int64(samples), local.SampleRate)
 		for _, s := range raw {
 			switch {
-			case s[1] <= s[0]:
-				return nil, fmt.Errorf("sentences %s: the sentence from %g s to %g s ends before it starts", path, s[0], s[1])
-			case s[0] < 0:
-				return nil, fmt.Errorf("sentences %s: the sentence from %g s to %g s starts before its file", path, s[0], s[1])
-			case s[1] > duration:
-				return nil, fmt.Errorf("sentences %s: the sentence from %g s to %g s reaches past its end at %g s", path, s[0], s[1], duration)
+			case s.to.Cmp(s.from) <= 0:
+				return nil, fmt.Errorf("sentences %s: the sentence from %s s to %s s ends before it starts", path, s.fromText, s.toText)
+			case s.from.Sign() < 0:
+				return nil, fmt.Errorf("sentences %s: the sentence from %s s to %s s starts before its file", path, s.fromText, s.toText)
+			case s.to.Cmp(duration) > 0:
+				return nil, fmt.Errorf("sentences %s: the sentence from %s s to %s s reaches past its end at %g s", path, s.fromText, s.toText, corpusSeconds(samples))
 			}
-			from, to := corpusSentenceSamples(s[0], s[1], samples)
+			from, to := corpusSentenceSamples(s.from, s.to)
 			spans = append(spans, [2]int{start + from, start + to})
 		}
 		start += samples
@@ -522,47 +523,64 @@ func readCorpusSentences(files []string, background []corpusSource) ([][2]int, e
 	return joined, nil
 }
 
+// corpusSentence is one span of a sentences file: its times exactly as written, and as text.
+type corpusSentence struct {
+	from, to         *big.Rat
+	fromText, toText string
+}
+
 // decodeCorpusSentences decodes a sentences file: a JSON array of spans, each an array of two
-// numbers. It refuses anything else, null included, which Go would decode as no sentences or as 0.
-func decodeCorpusSentences(data []byte) ([][2]float64, error) {
+// numbers, kept exactly as written: a float64 would round 0.0062500000000000001 s to 0.00625 s, a
+// sample's own time, and the sentence would no longer hold that sample. It refuses anything else,
+// null included, which Go would decode as no sentences or as 0.
+func decodeCorpusSentences(data []byte) ([]corpusSentence, error) {
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.UseNumber()
 	var raw any
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := decoder.Decode(&raw); err != nil {
 		return nil, err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, errors.New("more follows the array")
 	}
 	list, ok := raw.([]any)
 	if !ok {
 		return nil, fmt.Errorf("%s is no array", strings.TrimSpace(string(data)))
 	}
-	spans := make([][2]float64, 0, len(list))
+	spans := make([]corpusSentence, 0, len(list))
 	for _, item := range list {
 		span, ok := item.([]any)
 		if !ok || len(span) != 2 {
 			return nil, fmt.Errorf("%v is no span [from, to]", item)
 		}
-		from, okFrom := span[0].(float64)
-		to, okTo := span[1].(float64)
+		fromText, okFrom := span[0].(json.Number)
+		toText, okTo := span[1].(json.Number)
 		if !okFrom || !okTo {
 			return nil, fmt.Errorf("%v is no span [from, to] of two numbers", item)
 		}
-		spans = append(spans, [2]float64{from, to})
+		from, okFrom := new(big.Rat).SetString(fromText.String())
+		to, okTo := new(big.Rat).SetString(toText.String())
+		if !okFrom || !okTo {
+			return nil, fmt.Errorf("%v is no span [from, to] of two numbers", item)
+		}
+		spans = append(spans, corpusSentence{from: from, to: to, fromText: fromText.String(), toText: toText.String()})
 	}
 	return spans, nil
 }
 
-// corpusSentenceSamples is the samples of a sentence from seconds from to seconds to of a WAV of
-// samples samples: from the last sample at or before from to the first at or after to, so that no
-// call point strictly inside the sentence's times lies outside them, inside the WAV. It starts at
-// the nearest sample and moves outward, so a time that is a sample's own, as seconds written from
-// samples are, keeps that sample.
-func corpusSentenceSamples(from, to float64, samples int) (int, int) {
-	first, last := int(math.Round(from*local.SampleRate)), int(math.Round(to*local.SampleRate))
-	for first > 0 && corpusSeconds(first) > from {
-		first--
+// corpusSentenceSamples is the samples of a sentence from seconds from to seconds to, both at or
+// after 0: from the last sample at or before from to the first at or after to, exactly, so that no
+// call point strictly inside the sentence's times lies outside them, and a time that is a sample's
+// own keeps that sample.
+func corpusSentenceSamples(from, to *big.Rat) (int, int) {
+	rate := big.NewRat(local.SampleRate, 1)
+	start, end := new(big.Rat).Mul(from, rate), new(big.Rat).Mul(to, rate)
+	first := new(big.Int).Div(start.Num(), start.Denom()) // floor, the denominator being positive
+	last, rest := new(big.Int).DivMod(end.Num(), end.Denom(), new(big.Int))
+	if rest.Sign() != 0 {
+		last.Add(last, big.NewInt(1))
 	}
-	for corpusSeconds(last) < to {
-		last++
-	}
-	return max(first, 0), min(last, samples)
+	return int(first.Int64()), int(last.Int64())
 }
 
 // corpusCallPoint is the background sample before which a call whose even share of the

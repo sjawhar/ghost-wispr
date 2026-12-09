@@ -848,8 +848,11 @@ type finalizeFails struct {
 
 func (s finalizeFails) Finalize() error {
 	end := float64(reconnectFiles*reconnectFileSamples) / local.SampleRate
-	for deadline := time.Now().Add(5 * time.Second); s.results.finalTo() < end && time.Now().Before(deadline); {
-		time.Sleep(5 * time.Millisecond)
+	for deadline := time.Now().Add(5 * time.Second); s.results.finalTo() < end; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			s.abort()
+			return fmt.Errorf("finalizeFails: no final result reached the corpus end (%g s) in 5 s; the last ends at %g s", end, s.results.finalTo())
+		}
 	}
 	s.abort()
 	return errors.New("deepgram write: i/o timeout")

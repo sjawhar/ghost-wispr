@@ -751,6 +751,15 @@ func TestCorpusTranscriptRefusesWhatHidesTheSentences(t *testing.T) {
 			}
 			return []string{"-background", bg, "-clips", clips}, "past its end"
 		}},
+		{"a sentence that ends past its file by less than a float64 holds", func(t *testing.T, in string) ([]string, string) {
+			// 1.25625000000000001 s decodes to the float64 of 1.25625 s, the file's end (Sol's
+			// review of #257 at a7c765bf); as written it is past it.
+			bg, clips := writeTranscriptInputs(t, in, []int{20100}, callClipLengths(transcriptMinimumCalls, 300))
+			if err := os.WriteFile(filepath.Join(bg, "00.sentences.json"), []byte(`[[1.25, 1.25625000000000001]]`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"-background", bg, "-clips", clips}, "past its end"
+		}},
 		{"a sentence that ends before it starts", func(t *testing.T, in string) ([]string, string) {
 			bg, clips := writeTranscriptInputs(t, in, []int{16000}, callClipLengths(transcriptMinimumCalls, 300))
 			writeSentences(t, filepath.Join(bg, "00.wav"), [][2]int{{8000, 4000}})
@@ -782,13 +791,16 @@ func TestCorpusTranscriptRefusesWhatHidesTheSentences(t *testing.T) {
 }
 
 // TestCorpusTranscriptMovesACallOutOfASentenceThatEndsBetweenSamples fails if a call goes
-// strictly inside a sentence whose times fall between two samples (Sol's review of #257 at
-// 7b2b27a5): the background is 201 shares of 100 samples, and call 0's point, sample 100 (6.25
-// ms), lies inside 6.225 ms to 9.375 ms, and inside 3.125 ms to 6.275 ms. Rounding the sentence's
-// start or end to the nearest sample put it on the point, and the call stayed there. The sentence's
-// samples must hold its whole span: the point goes to the sentence's nearer end, the sample before
-// its start (99, 6.1875 ms) or the one after its end (101, 6.3125 ms). Overlapping sentences are
-// one: the second case's sentence, given again as two that overlap, moves the call the same way.
+// strictly inside a sentence whose times fall between two samples (Sol's reviews of #257 at
+// 7b2b27a5 and a7c765bf): the background is 201 shares of 100 samples, and call 0's point, sample
+// 100 (6.25 ms), lies inside 6.225 ms to 9.375 ms, inside 3.125 ms to 6.275 ms, and inside 3.125
+// ms to 6.2500000000000001 ms, which decodes to the float64 of 6.25 ms. Rounding the sentence's
+// times, to the nearest sample or to a float64, put it on the point, and the call stayed there.
+// The sentence's samples must hold its whole span as written: the point goes to the sentence's
+// nearer end, the sample before its start (99, 6.1875 ms) or the one after its end (101, 6.3125
+// ms). A time that is a sample's own keeps it: a sentence that ends at 6.25 ms leaves the call at
+// sample 100. Overlapping sentences are one: the second case's sentence, given again as two that
+// overlap, moves the call the same way.
 func TestCorpusTranscriptMovesACallOutOfASentenceThatEndsBetweenSamples(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -798,6 +810,8 @@ func TestCorpusTranscriptMovesACallOutOfASentenceThatEndsBetweenSamples(t *testi
 		{"a start between samples", `[[0.006225, 0.009375]]`, 99},
 		{"an end between samples", `[[0.003125, 0.006275]]`, 101},
 		{"an end between samples, in two overlapping sentences", `[[0.004, 0.006275], [0.003125, 0.005]]`, 101},
+		{"an end past a sample by less than a float64 holds", `[[0.003125, 0.0062500000000000001]]`, 101},
+		{"an end on the sample, the control", `[[0.003125, 0.00625]]`, 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newCorpusDirs(t)
