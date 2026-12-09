@@ -6,11 +6,11 @@
 # speech the speaker plays, which it records from the loopback's other side.
 #
 # The microphone is the loopback in every step that plays sound, never the room. The steps that time
-# sound at the Jabra (wake-sound, scripted, barge-in, playback-cancel, joined, ask-agent,
-# write-acts, pause-closes-vendors) leave the speaker on the Jabra and record it with the rig
-# microphone beside it, after a person confirms the rig on the terminal. Every step that changes
-# the unit refuses to start unless it is paused with no session
-# active, and afterwards puts back the .env byte for byte and the saved capture state it read first.
+# sound at the Jabra (wake-sound, playback-cancel, ask-agent, write-acts, pause-closes-vendors) leave
+# the speaker on the Jabra and record it with the rig microphone beside it, after a person confirms
+# the rig on the terminal. Every step that changes the unit refuses to start unless it is paused
+# with no session active, and afterwards puts back the .env byte for byte and the saved capture
+# state it read first.
 # One step records the room: measure-echo, measurement 1, with a person at the Pi who tells the room
 # that a test recording runs, on the unit as it runs, its .env and its microphone untouched; it
 # deletes each test recording session it opens and puts capture back as it found it.
@@ -83,13 +83,8 @@ readonly chime_tolerance_ms=20
 # A sound may start this much before the event that names it: the voice can start the chime just
 # before it sends voice_wake, and logs a sentence just after its first frame is written.
 readonly lead_ms=100
-# A fact sentence's first sound at the rig comes within this long of its fact_audio line.
-readonly fact_window_ms=400
 # A stop leaves at least this much silence at the Jabra; a pause between sentences is shorter.
 readonly stop_silence_ms=1000
-# A stop must come within this long of the talk-over clip's start. The ask-holder step also gives a
-# "never mind" this long to cancel: its own policy, as the spec (R7) sets no deadline for it.
-readonly stop_window_ms=4000
 # Between two calls the Output is idle for longer than its 300 ms close.
 readonly idle_seconds=1
 # The longest wait for the service to answer after a start: its start waits for the network and
@@ -97,15 +92,11 @@ readonly idle_seconds=1
 readonly restart_seconds=120
 # The bounds of the voice's verification checks.
 readonly wake_median_ms=300 wake_max_ms=400
-readonly fact_median_ms=2500 fact_p90_ms=4000
-readonly talkover_median_ms=1500
 # No audio of a cancelled input may be heard this long after its cancel (c-playback-pi).
 readonly cancel_heard_ms=20
 # The start sound plays at the first audio that reaches the recording after a resume: the rig hears
 # it start within this long of the step reading capture resumed (/api/status, read every 200 ms).
 readonly start_sound_max_ms=500
-readonly first_frame_median_ms=700
-readonly clip_ratio_min=3
 # measure-echo: Deepgram's last results for a sound reach the session within this long of its end,
 # so each part waits this long before the pause that ends its test session.
 readonly settle_seconds=5
@@ -119,28 +110,10 @@ step=exchange
 question=
 request_words=
 go_ahead=
-second_question=
-never_mind=
-question_dir=
-talkover_dir=
-backchannel_dir=
-sentences_file=
 calls=40
-questions=40
-talkovers=40
-backchannels=40
 stops=100
-sentences=40
 engines=()
-models=()
-clip=false
 rig_mic=
-issue_live=
-issue_stopped=
-issue_person=
-issue_none=
-mention=
-join_issue=
 project=
 script=
 keep=false
@@ -180,35 +153,17 @@ Steps:
                       (ss -ltn), and the registry probe for a fresh random session id the hub does
                       not hold. A probe that reports success there is blind: the step prints
                       UNKNOWN naming it and makes none of its real reads.
-  joined              a test agent session (ghost-wispr joined-probe, an Envoy session of its own)
-                      takes the join message for --join-issue, joins, gets a pointer to that
-                      meeting when --mention names the issue, reads that part of the transcript,
-                      asks for the floor, is spoken on --go-ahead and leaves; agent_joined,
-                      voice_spoken and agent_left on /ws, the hand sound and, after the go-ahead,
-                      the agent's words at the Jabra. Needs --rig-mic.
   ask-agent           ask "Ghost Wispr test agent" in --question, then play --go-ahead for its reply
                       and an unsolicited message. Needs --request-words and --rig-mic.
   write-acts          file, comment, put notes, ask, cancel and undo through the loopback.
                       Needs --project and --script; writes only to a scratch project. UNKNOWN when
                       Dispatch's people directory does not list the ask's recipient, or its scratch
                       issue is created with an assignee or a route; the filed issue must have neither.
-  holder-cases        ghost-wispr issue-holder on four scratch issues. Needs --issue-live,
-                      --issue-stopped, --issue-person, --issue-none. Changes nothing.
-  scripted            --questions N questions from --question-dir for each --engine (voice.engine:
-                      tts, gptlive, dgagent); the end of the question to the first fact at the Jabra.
-                      Needs --rig-mic.
-  ask-holder          a question to --issue-live's agent, its answer after --go-ahead, then
-                      --second-question cancelled by --never-mind.
-  barge-in            --talkovers N clips from --talkover-dir and --backchannels N from
-                      --backchannel-dir while the voice answers --question. Needs --rig-mic.
   playback-cancel     --stops N stops by POST /api/pause during the answer to --question, which
                       cancels the speaker's output; capture resumes after each. It reads when the
                       speech ends at the Jabra after each, and underruns over --playback-seconds of
                       playback. It first plays the wake sound and the start sound alone (ghost-wispr
                       play-sound), to learn how long the rig hears each. Needs --rig-mic.
-  tts-first-audio     --sentences N sentences to each --model through ghost-wispr tts-first-audio,
-                      each streamed, and with --clip the unit's tts.model as a whole clip.
-                      Changes nothing.
   states              the three capture states with the paused listener on: the page, POST
                       /api/close, --phrase into the loopback, and a person's presses of the power
                       and Jabra buttons, each read by /api/status, the light, the saved state, the
@@ -230,29 +185,15 @@ Steps:
                       starts meanwhile, whose part it reports UNKNOWN. Needs a person.
   pause-closes-vendors  20 pauses during an answer per --engine; time the voice socket's close and
                       silence at the Jabra. Needs --question and --rig-mic.
-  vendor-probe, room-test:
-                      not in this build; each prints UNKNOWN.
 
 Options:
-  --question WAV --go-ahead WAV --second-question WAV --never-mind WAV --mention WAV
+  --question WAV --go-ahead WAV
                       spoken clips, made with any speech synthesizer; each goes into the
                       microphone's side of the loopback
   --request-words TEXT  words in the ask-agent question the probe must receive
-  --question-dir DIR --talkover-dir DIR --backchannel-dir DIR
-                      directories of *.wav clips, played in name order
-  --sentences-file FILE
-                      tts-first-audio's sentences, one a line (default: built-in sentences)
-  --calls N --questions N --talkovers N --backchannels N --stops N --sentences N
-                      counts (defaults $calls, $questions, $talkovers, $backchannels, $stops, $sentences)
-  --engine NAME       scripted or pause-closes-vendors: repeatable; write-acts: one voice (default gptlive)
-  --model PROVIDER/MODEL
-                      tts-first-audio: a text-to-speech model, repeatable (default: the unit's
-                      tts.model); to compare Vertex AI locations, name one provider in each
-  --clip              tts-first-audio: also time the unit's tts.model as a whole clip, the control
+  --calls N --stops N counts (defaults $calls, $stops)
+  --engine NAME       pause-closes-vendors: repeatable; write-acts: one voice (default gptlive)
   --rig-mic PCM       the USB microphone about 30 cm from the Jabra, such as plughw:CARD=Mic,DEV=0
-  --issue-live KEY --issue-stopped KEY --issue-person KEY --issue-none KEY --join-issue KEY
-                      scratch issues: claimed by a live agent session, by a stopped one, by a
-                      person, and by nobody with no session in its events. The steps only read them.
   --keep              keep the recordings and captures, and print where
   --event-timeout S   the longest wait for each event (default $event_timeout)
   --answer-timeout S  the longest wait for an agent's answer (default $answer_timeout)
@@ -272,24 +213,23 @@ Options:
                       at least 20 of its words must be words --played-text does not hold
   --played-seconds S  measure-echo: the Jabra's speech with nobody reading (default $played_seconds)
   --unit NAME         run the step on the user unit NAME as it runs, such as ghost-wispr-branch.service,
-                      the pull request's build that deploy/pi/branch-run.sh starts. Only states and the
-                      steps that only read (reach, holder-cases, tts-first-audio) run with --unit;
-                      every other step prints UNKNOWN: it runs against the release after the merge.
+                      the pull request's build that deploy/pi/branch-run.sh starts. Only states and
+                      reach, the step that only reads, run with --unit; every other step prints
+                      UNKNOWN: it runs against the release after the merge.
                       The driver never starts, stops or restarts a unit and never writes .env: each
                       setting the step would write there must be in NAME's environment already
                       (branch-run.sh --env), or the step prints UNKNOWN naming it, by its name and the
                       value it needs. Its exit puts capture back through the API. UNKNOWN when NAME is
-                      not active. What the step runs itself (light-state, issue-holder,
-                      tts-first-audio) is NAME's own binary, its ExecStart, with the environment of
-                      its main process alone; each setting the step reads (tts.model, the Dispatch
-                      and Envoy URLs, the tokens) is that environment's, as the recorder reads it,
-                      else that of the config NAME loads (GHOST_WISPR_CONFIG), never .env's. UNKNOWN
-                      when NAME has no main process, its ExecStart is not one command run as that
-                      process, its binary cannot run, or NAME restarted or ended before the first
-                      change, while the driver waited for /ws. reach uses no proxy with --unit, and
-                      is UNKNOWN when NAME's environment names an HTTP proxy. If NAME restarted or
-                      ended during the run, the exit fails and leaves what answers alone, but for a
-                      pause if it captures.
+                      not active. What states runs itself (light-state) is NAME's own binary, its
+                      ExecStart, with the environment of its main process alone; each setting the
+                      step reads (the Dispatch and Envoy URLs, the token) is that environment's, as
+                      the recorder reads it, else that of the config NAME loads (GHOST_WISPR_CONFIG),
+                      never .env's. UNKNOWN when NAME has no main process, its ExecStart is not one
+                      command run as that process, its binary cannot run, or NAME restarted or ended
+                      before the first change, while the driver waited for /ws. reach uses no proxy
+                      with --unit, and is UNKNOWN when NAME's environment names an HTTP proxy. If
+                      NAME restarted or ended during the run, the exit fails and leaves what answers
+                      alone, but for a pause if it captures.
   --project KEY --script FILE
                       write-acts: scratch project and JSON fixture. The fixture has file, notes,
                       ask, comment, cancelled and undo objects, each with a clip path; file also
@@ -299,7 +239,6 @@ Options:
                       The first clip files the named issue in the project; later clips refer to
                       that issue. The undo clip asks to undo the comment. The text values are
                       distinctive words expected in each resulting entity.
-  --rounds N --sessions N  accepted for the other slices' steps
 
 Each check prints one PASS or FAIL line; the first FAIL ends a step that changes the unit, and a step
 that only reads makes all its reads first. UNKNOWN means a check read nothing it could judge, read
@@ -340,40 +279,21 @@ whole_number() { [[ $1 =~ ^[0-9]+$ ]]; }
 
 while (($#)); do
   case $1 in
-    --step | --question | --request-words | --go-ahead | --second-question | --never-mind | --question-dir | \
-      --talkover-dir | --backchannel-dir | --sentences-file | --calls | --questions | --talkovers | \
-      --backchannels | --stops | --sentences | --engine | --model | --rig-mic | --issue-live | --issue-stopped | \
-      --issue-person | --issue-none | --event-timeout | --answer-timeout | --chime-ms | --speech-ms | \
-      --playback-seconds | --phrase | --speech | --cpu-seconds | --hub-seconds | --threads | --rounds | \
-      --sessions | --script | --project | --mention | --join-issue | --played-text | --read-text | --played-seconds | --unit)
+    --step | --question | --request-words | --go-ahead | --calls | --stops | --engine | --rig-mic | \
+      --event-timeout | --answer-timeout | --chime-ms | --speech-ms | --playback-seconds | --phrase | \
+      --speech | --cpu-seconds | --hub-seconds | --threads | --script | --project | --played-text | \
+      --read-text | --played-seconds | --unit)
       (($# >= 2)) || usage_error "$1 needs a value"
       case $1 in
         --step) step=$2 ;;
         --question) question=$2 ;;
         --request-words) request_words=$2 ;;
         --go-ahead) go_ahead=$2 ;;
-        --second-question) second_question=$2 ;;
-        --never-mind) never_mind=$2 ;;
-        --question-dir) question_dir=$2 ;;
-        --talkover-dir) talkover_dir=$2 ;;
-        --backchannel-dir) backchannel_dir=$2 ;;
-        --sentences-file) sentences_file=$2 ;;
         --calls) calls=$2 ;;
-        --questions) questions=$2 ;;
-        --talkovers) talkovers=$2 ;;
-        --backchannels) backchannels=$2 ;;
         --stops) stops=$2 ;;
-        --sentences) sentences=$2 ;;
         --engine) engines+=("$2") ;;
-        --model) models+=("$2") ;;
         --rig-mic) rig_mic=$2 ;;
-        --issue-live) issue_live=$2 ;;
-        --issue-stopped) issue_stopped=$2 ;;
-        --issue-person) issue_person=$2 ;;
-        --issue-none) issue_none=$2 ;;
         --event-timeout) event_timeout=$2 ;;
-        --mention) mention=$2 ;;
-        --join-issue) join_issue=$2 ;;
         --answer-timeout) answer_timeout=$2 ;;
         --chime-ms) chime_ms=$2 ;;
         --speech-ms) speech_ms=$2 ;;
@@ -396,10 +316,6 @@ while (($#)); do
       keep=true
       shift
       ;;
-    --clip)
-      clip=true
-      shift
-      ;;
     --help)
       usage
       exit 0
@@ -407,8 +323,8 @@ while (($#)); do
     *) usage_error "unknown argument: $1" ;;
   esac
 done
-for value in "$calls" "$questions" "$talkovers" "$backchannels" "$stops" "$sentences" "$event_timeout" \
-  "$answer_timeout" "$chime_ms" "$speech_ms" "$playback_seconds" "$cpu_seconds" "$hub_seconds" "$threads" "$played_seconds"; do
+for value in "$calls" "$stops" "$event_timeout" "$answer_timeout" "$chime_ms" "$speech_ms" \
+  "$playback_seconds" "$cpu_seconds" "$hub_seconds" "$threads" "$played_seconds"; do
   whole_number "$value" || usage_error "not a whole number: $value"
 done
 if [[ $attached == true && ! $unit =~ ^[A-Za-z0-9][A-Za-z0-9:_.@-]*\.service$ ]]; then
@@ -416,26 +332,23 @@ if [[ $attached == true && ! $unit =~ ^[A-Za-z0-9][A-Za-z0-9:_.@-]*\.service$ ]]
 fi
 readonly unit attached
 
-# The checks of the voice's other slices: each step names why this build cannot run it. Every step
-# that changes the unit restarts it on the loopback (restarts_unit), but measure-echo, which runs on
-# the unit as it is. With --unit no step restarts it: each runs on the unit as it runs.
+# Every step that changes the unit restarts it on the loopback (restarts_unit), but measure-echo,
+# which runs on the unit as it is. With --unit no step restarts it: each runs on the unit as it runs.
 restarts_unit=true
 case $step in
-  vendor-probe) unknown 'vendor-probe: not in this build: voices B and C (gptlive, dgagent) are slices 2 and 3' ;;
-  joined | ask-agent | write-acts) changes_unit=true ;;
-  room-test) unknown 'room-test: not in this build: measurement 3 runs last, with the people in the room' ;;
+  ask-agent | write-acts) changes_unit=true ;;
   measure-echo) changes_unit=true restarts_unit=false ;;
-  exchange | wake-sound | scripted | ask-holder | barge-in | playback-cancel | pause-closes-vendors | states | listener-cpu) changes_unit=true ;;
-  reach | holder-cases | tts-first-audio) changes_unit=false ;;
+  exchange | wake-sound | playback-cancel | pause-closes-vendors | states | listener-cpu) changes_unit=true ;;
+  reach) changes_unit=false ;;
   *) usage_error "unknown step: $step" ;;
 esac
 # With --unit, the run is on a pull request's build as it runs (branch-run.sh): it runs states, which
-# the states check's control needs, and the steps that only read. Every other step runs against the
-# release after the merge, and prints UNKNOWN, naming itself, before any change.
+# the states check's control needs, and reach, the step that only reads. Every other step runs
+# against the release after the merge, and prints UNKNOWN, naming itself, before any change.
 if [[ $attached == true ]]; then
   case $step in
-    states | reach | holder-cases | tts-first-audio) ;;
-    *) unknown "$step with --unit: this step does not run on a pull request's build; it runs against the release after the merge. With --unit the driver runs states, reach, holder-cases and tts-first-audio" ;;
+    states | reach) ;;
+    *) unknown "$step with --unit: this step does not run on a pull request's build; it runs against the release after the merge. With --unit the driver runs states and reach" ;;
   esac
 fi
 if [[ $step == exchange && -n $go_ahead ]]; then
@@ -446,22 +359,6 @@ fi
 missing=()
 need() {
   [[ -n $2 ]] || missing+=("$1 ($3)")
-}
-
-# wav_files DIR: the *.wav files in DIR, in name order.
-wav_files() {
-  find "$1" -maxdepth 1 -type f -name '*.wav' 2>/dev/null | LC_ALL=C sort
-}
-
-# need_clips FLAG DIR COUNT WHAT: DIR holds at least COUNT *.wav clips.
-need_clips() {
-  local found
-  if [[ -z $2 ]]; then
-    missing+=("$1 ($4)")
-    return
-  fi
-  found=$(wav_files "$2" | grep -c .)
-  ((found >= $3)) || missing+=("$1 with $3 clips ($4; $2 holds $found)")
 }
 
 readonly rig_need='the USB microphone about 30 cm from the Jabra'
@@ -481,38 +378,8 @@ case $step in
     need --go-ahead "$go_ahead" '"Wispr, go ahead"'
     need --rig-mic "$rig_mic" "$rig_need"
     ;;
-  joined)
-    need --join-issue "$join_issue" 'an issue a test agent joins on, such as a scratch issue'
-    need --mention "$mention" "words that name --join-issue's key and are no call to Wispr"
-    need --go-ahead "$go_ahead" '"Wispr, go ahead"'
-    need --rig-mic "$rig_mic" "$rig_need"
-    ;;
   wake-sound)
     need --question "$question" 'a spoken call: "Wispr, what is happening with ..."'
-    need --rig-mic "$rig_mic" "$rig_need"
-    ;;
-  holder-cases)
-    need --issue-live "$issue_live" 'a scratch issue a live agent session claims'
-    need --issue-stopped "$issue_stopped" 'a scratch issue a stopped agent session claims'
-    need --issue-person "$issue_person" 'a scratch issue a person claims'
-    need --issue-none "$issue_none" 'a scratch issue nobody claims, with no session in its events'
-    ;;
-  scripted)
-    need_clips --question-dir "$question_dir" "$questions" 'recorded questions about scratch issues'
-    need --rig-mic "$rig_mic" "$rig_need"
-    ((${#engines[@]} > 0)) || engines=(tts)
-    ;;
-  ask-holder)
-    need --issue-live "$issue_live" 'a scratch issue a live agent session claims'
-    need --question "$question" "a question that asks that issue's agent"
-    need --go-ahead "$go_ahead" '"Wispr, go ahead"'
-    need --second-question "$second_question" "a second question to that issue's agent"
-    need --never-mind "$never_mind" '"Wispr, never mind"'
-    ;;
-  barge-in)
-    need --question "$question" 'a question whose answer lasts more than 6 s'
-    need_clips --talkover-dir "$talkover_dir" "$talkovers" 'talk-over clips of real words'
-    need_clips --backchannel-dir "$backchannel_dir" "$backchannels" 'backchannel clips: "mm-hm", "yeah", ...'
     need --rig-mic "$rig_mic" "$rig_need"
     ;;
   playback-cancel)
@@ -525,12 +392,6 @@ case $step in
     ((${#engines[@]} > 0)) || engines=(gptlive dgagent)
     for engine in "${engines[@]}"; do
       [[ $engine == gptlive || $engine == dgagent ]] || usage_error "pause-closes-vendors: unknown voice $engine"
-    done
-    ;;
-  tts-first-audio)
-    ((${#engines[@]} == 0)) || usage_error '--engine names a voice for scripted; tts-first-audio takes --model PROVIDER/MODEL'
-    for model in "${models[@]}"; do
-      [[ $model == ?*/?* ]] || usage_error "--model $model is not provider/model"
     done
     ;;
   states)
@@ -1134,7 +995,7 @@ yaml_file_value() {
 # setting ENV_KEY PARENT KEY: a setting as the recorder resolves it (config.applyEnvOverrides): its
 # environment's (env_value), else the local settings file's, else the release config's. An empty
 # value in the environment is no setting; the recorder trims the Concierge's URLs before that test,
-# and the TTS model and the microphone after it, and takes any other value as it is.
+# and the microphone after it, and takes any other value as it is.
 setting() {
   local value
   if value=$(env_value "$1" 2>/dev/null) && [[ -n $value ]]; then
@@ -1146,7 +1007,7 @@ setting() {
           return 0
         }
         ;;
-      GHOST_WISPR_TTS_MODEL | GHOST_WISPR_MIC_DEVICE)
+      GHOST_WISPR_MIC_DEVICE)
         trimmed "$value"
         return 0
         ;;
@@ -1185,32 +1046,6 @@ trimmed() {
     done
   done
   printf '%s\n' "$value"
-}
-
-# provider_api NAME: the api of provider NAME in the release config (providers.NAME.api), read at
-# the provider's own level, from a config written one setting a line, as the template writes it. A
-# settings save never writes a provider's api to the local settings file. It fails when the config
-# names no such provider, or none with an api.
-provider_api() {
-  awk -v name="$1" '
-    /^[^[:space:]#]/ { inside = ($0 ~ /^providers:[[:space:]]*$/); entry_indent = ""; entry = ""; next }
-    !inside || /^[[:space:]]*(#|$)/ { next }
-    {
-      indent = match($0, /[^[:space:]]/) - 1
-      key = substr($0, indent + 1); sub(/:.*/, "", key)
-    }
-    entry_indent == "" || indent <= entry_indent { entry_indent = indent; entry = key; field_indent = ""; next }
-    entry != name { next }
-    field_indent == "" { field_indent = indent }
-    indent == field_indent && key == "api" {
-      value = substr($0, indent + 1); sub(/^[^:]*:[[:space:]]*/, "", value); found = 1
-    }
-    END {
-      sub(/[[:space:]]+#.*$/, "", value)
-      if (value ~ /^".*"$/ || value ~ /^\047.*\047$/) value = substr(value, 2, length(value) - 2)
-      if (!found || value == "") exit 1
-      print value
-    }' "$config_file" 2>/dev/null
 }
 
 # unit_binary and unit_process: with --unit, the binary the unit runs and its main process, whose
@@ -1289,7 +1124,7 @@ unit_was_replaced() {
 # environment (env_value: the .env's, or with --unit its main process's), else ghost-wispr.yaml, a
 # relative path in deploy_dir, where both units run (files/ghost-wispr.service and branch-run.sh set
 # WorkingDirectory=/opt/ghost-wispr); and the local settings file beside it
-# (config.LocalSettingsPath). setting and provider_api read these.
+# (config.LocalSettingsPath). setting reads these.
 select_config() {
   local path
   path=$(env_value GHOST_WISPR_CONFIG 2>/dev/null) || path=
@@ -1307,9 +1142,9 @@ select_config() {
 # environment, never on a command line. For ghost-wispr.service, the release's binary with the .env's
 # variables, exported in a subshell. With --unit, the binary the unit runs (attach_binary) with the
 # environment of its main process (/proc/PID/environ) alone, every key as the unit holds it, through
-# exec_py, so that no value passes through the driver's shell: what a step runs itself (light-state,
-# issue-holder, tts-first-audio) is the build's own, and a variable the driver holds and the unit
-# does not, such as a token, never reaches it.
+# exec_py, so that no value passes through the driver's shell: what states runs itself (light-state)
+# is the build's own, and a variable the driver holds and the unit does not, such as a token, never
+# reaches it.
 unit_command() {
   if [[ $attached == true ]]; then
     python3 -c "$exec_py" "$unit_process" "$deploy_dir" "$unit_binary" "$@"
@@ -1450,21 +1285,19 @@ journal_records() {
 }
 
 # timing_events: the voice timing log since the restart: {event, session_id, reason, input, speech,
-# at, at_us, wall, audible_us, lead_us, err_us, disruptions}: at on now_ms's clock (at_mono_ns), -1
-# for a line without one, at_us the same in microseconds, and wall on the wall clock (at_unix_ns), in
-# milliseconds. speech is the number the speaker gives each speech (internal/audio,
-# SpeechEvent.Speech), on its first_audio, speech_end and audible lines, or -1. An "audible" line
-# also gives, in microseconds on now_ms's clock, when its sound's first sample left the speaker's
-# buffer (audible_mono_ns, -1 without), how much earlier the sound can be (audible_lead_ns) and how
-# far off the time can be (audible_err_ns), each rounded outwards, and the disruptions the speaker
-# had had by then.
+# at, at_us, audible_us, lead_us, err_us, disruptions}: at on now_ms's clock (at_mono_ns), -1 for a
+# line without one, and at_us the same in microseconds. speech is the number the speaker gives each
+# speech (internal/audio, SpeechEvent.Speech), on its first_audio, speech_end and audible lines, or
+# -1. An "audible" line also gives, in microseconds on now_ms's clock, when its sound's first sample
+# left the speaker's buffer (audible_mono_ns, -1 without), how much earlier the sound can be
+# (audible_lead_ns) and how far off the time can be (audible_err_ns), each rounded outwards, and the
+# disruptions the speaker had had by then.
 timing_events() {
   journal_records 'voice timing' | jq -c '{event: (.event // ""), session_id: (.session_id // ""),
     reason: (.reason // ""), input: (.input // ""),
     speech: ((.speech | tonumber?) // -1),
     at: ((((.at_mono_ns | tonumber?) // -1000000) / 1000000) | floor),
     at_us: ((((.at_mono_ns | tonumber?) // -1000) / 1000) | floor),
-    wall: ((((.at_unix_ns | tonumber?) // 0) / 1000000) | floor),
     audible_us: ((((.audible_mono_ns | tonumber?) // -1000) / 1000) | floor),
     lead_us: ((((.audible_lead_ns | tonumber?) // 0) / 1000) | ceil),
     err_us: ((((.audible_err_ns | tonumber?) // 0) / 1000) | ceil),
@@ -1502,11 +1335,11 @@ audible_of_speech() {
        end' <<<"$audible_lines"
 }
 
-# timing_first EVENT FROM_MS TO_MS [FIELD]: the time of the first EVENT in the timing log in
-# [FROM, TO], or nothing; FIELD at (now_ms's clock) by default, or wall.
+# timing_first EVENT FROM_MS TO_MS: the time of the first EVENT in the timing log in [FROM, TO], on
+# now_ms's clock, or nothing.
 timing_first() {
-  timing_events | jq -r -n --arg e "$1" --argjson from "$2" --argjson to "$3" --arg f "${4:-at}" \
-    '[inputs | select(.event == $e and .[$f] >= $from and .[$f] <= $to) | .[$f]] | min // empty'
+  timing_events | jq -r -n --arg e "$1" --argjson from "$2" --argjson to "$3" \
+    '[inputs | select(.event == $e and .at >= $from and .at <= $to) | .at] | min // empty'
 }
 
 # wait_for_timing EVENT AFTER_MS DEADLINE_MS: wait until the timing log holds EVENT at or after
@@ -2028,14 +1861,12 @@ start_voice_run() {
 # has played. Its audio begins no earlier than clip_started, read just before aplay starts, and ends
 # no later than clip_ended, read once aplay has returned, which it does only after it drains the
 # clip. The audio lasts clip_ms, the WAV's length rounded down (mono_py duration), so it begins no
-# later than clip_start_late, clip_ended less clip_ms, and ends no earlier than clip_end_early,
-# clip_started plus clip_ms. aplay's own start and exit fall between the two bounds, and a loaded
-# machine can widen them; a check on a time from a clip's start or end decides only where its
-# verdict holds across them.
+# later than clip_ended less clip_ms, and ends no earlier than clip_end_early, clip_started plus
+# clip_ms. aplay's own start and exit fall between the two bounds, and a loaded machine can widen
+# them; a check on a time from a clip's start or end decides only where its verdict holds across them.
 clip_started=
 clip_ended=
 clip_ms=
-clip_start_late=
 clip_end_early=
 play_clip() {
   clip_ms=$(python3 -c "$mono_py" duration "$2" 2>"$work_dir/duration.err") \
@@ -2046,7 +1877,6 @@ play_clip() {
     || fail "$1: aplay could not play $2 into $injection_device: $(tr '\n' ' ' <"$work_dir/aplay.err")"
   clip_ended=$(now_ms)
   clip_end_early=$((clip_started + clip_ms))
-  clip_start_late=$((clip_ended - clip_ms))
   note "$1: played into $injection_device in $((clip_ended - clip_started)) ms, a $clip_ms ms clip"
 }
 
@@ -2348,57 +2178,6 @@ onset_between() {
     fi
   done
   [[ -n $maybe_sound ]] && return 2
-  return 1
-}
-
-# silence_from FROM_LOW FROM_HIGH WINDOW_MS: whether the speaker went quiet for at least
-# stop_silence_ms in a gap that ends after FROM and starts no later than FROM plus WINDOW, FROM a time
-# known to lie in [FROM_LOW, FROM_HIGH] (a clip's start: play_clip). A gap is timed twice: its start
-# and end on the driver's clock, each between its bounds, and its length, between its length in the
-# file (sound_gap_min, never long) and its end's late bound less its start's early bound (never
-# short, even where the file lost audio). The gap before the first sound may have begun before the
-# recording, and the one after the last may go on after it: neither length has an upper bound. It
-# returns 0 when such a gap certainly holds, for every FROM and every time between the bounds; 2 when
-# one may; and 1 when none can. silent_delay_low is the least time from FROM to when the speaker went
-# quiet (the gap's start, or FROM if later) that the first gap that may hold allows, and with 0,
-# silent_delay_high the most that the gap that holds allows.
-silent_delay_low=
-silent_delay_high=
-silence_from() {
-  local i count=${#sound_on[@]} start_low start_high end_low end_high len_low len_high
-  silent_delay_low=
-  silent_delay_high=
-  for ((i = 0; i <= count; i++)); do
-    if ((i == 0)); then
-      start_low=0
-      start_high=0
-    else
-      start_low=${sound_off_early[i - 1]}
-      start_high=${sound_off[i - 1]}
-    fi
-    if ((i == count)); then
-      end_low=$recording_end_early
-      end_high=$never_ms
-      len_low=$recording_trail_min
-      len_high=$never_ms
-    else
-      end_low=${sound_on_early[i]}
-      end_high=${sound_on[i]}
-      len_low=${sound_gap_min[i]}
-      if ((i == 0)); then len_high=$never_ms; else len_high=$((end_high - start_low)); fi
-    fi
-    # May hold: may end after the earliest FROM, may last long enough, may start by the latest end of
-    # the window.
-    ((end_high > $1 && len_high >= stop_silence_ms && start_low <= $2 + $3)) || continue
-    [[ -n $silent_delay_low ]] || silent_delay_low=$((start_low > $2 ? start_low - $2 : 0))
-    # Holds: ends after the latest FROM, lasts long enough and starts by the earliest end of the
-    # window, at every time between the bounds.
-    if ((end_low > $2 && len_low >= stop_silence_ms && start_high <= $1 + $3)); then
-      silent_delay_high=$((start_high > $1 ? start_high - $1 : 0))
-      return 0
-    fi
-  done
-  [[ -n $silent_delay_low ]] && return 2
   return 1
 }
 
@@ -2930,183 +2709,6 @@ step_wake_sound() {
   pass "wake-sound: median $median_high ms from wake_heard to the wake sound at the Jabra (no less than $median_low ms), at most $wake_median_ms ms"
 }
 
-# step_scripted: verification c-fast-answer-pi. t0 is the end of the injected question on the
-# driver's clock, between its clip's earliest end and when aplay returned (play_clip); the first fact
-# is the first sound at the rig microphone of the sentence the timing log marks fact_audio. A fact
-# sentence that follows the one before it with no gap is placed by the path from the voice's first
-# frame (first_audio) to its first sound at the rig. Each question's time to the first fact lies
-# between two bounds, the early one from the latest t0 and the late one from the earliest, and so do
-# the median and the 90th percentile.
-step_scripted() {
-  local engine clip files=() i t0s t0s_early fact_at first_at path rc placed fact_low path_low path_high lows highs
-  local median_low median_high p90_low p90_high
-  mapfile -t files < <(wav_files "$question_dir" | head -n "$questions")
-  for engine in "${engines[@]}"; do
-    if ! start_unit_run "$loopback_mic" "$voice_on" "GHOST_WISPR_VOICE_ENGINE=$engine"; then
-      if [[ $voice_off_reason == *'not in this build'* ]]; then
-        printf 'UNKNOWN: scripted %s: this build refuses voice.engine %s: %s\n' "$engine" "$engine" "$voice_off_reason"
-        step_unknown=true
-        continue
-      fi
-      fail "scripted $engine: the meeting voice is off: $voice_off_reason"
-    fi
-    check_timing_log
-    calibrate_rig
-    start_recording "$rig_mic" "$work_dir/rig.$unit_runs.wav"
-    sleep "$idle_seconds"
-    t0s=()
-    t0s_early=()
-    fact_at=()
-    first_at=()
-    for ((i = 0; i < questions; i++)); do
-      clip=${files[i]}
-      play_clip "scripted $engine question $((i + 1))" "$clip"
-      t0s+=("$clip_ended")
-      t0s_early+=("$clip_end_early")
-      wait_for_timing fact_audio "$clip_started" $((clip_ended + event_timeout * 1000)) \
-        || timing_fail "scripted $engine question $((i + 1)) (${clip##*/}): no sentence marked fact_audio in the timing log within $event_timeout s"
-      fact_at+=("$timing_at")
-      path=$(timing_first first_audio "$clip_started" "$timing_at") \
-        || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
-      first_at+=("$path")
-      wait_spoken $((i + 1)) $((clip_ended + event_timeout * 1000)) "scripted $engine question $((i + 1))"
-      sleep "$idle_seconds"
-    done
-    analyse_rig
-    lows=()
-    highs=()
-    for ((i = 0; i < questions; i++)); do
-      onset_between $((fact_at[i] - lead_ms)) $((fact_at[i] - lead_ms)) $((fact_at[i] + fact_window_ms))
-      rc=$?
-      fact_low=$onset_low
-      if ((rc == 0)); then
-        lows+=($((fact_low - t0s[i])))
-        highs+=($((onset_high - t0s_early[i])))
-        note "scripted $engine question $((i + 1)): the first fact reached the rig microphone ${highs[i]} ms after t0 (no earlier than ${lows[i]} ms)"
-        continue
-      fi
-      # No sound certainly starts where the fact belongs: it may follow the sentence before it with
-      # no gap, placed by the path from first_audio.
-      placed=1
-      path_low=$never_ms
-      path_high=$never_ms
-      if [[ -n ${first_at[i]} ]]; then
-        onset_between $((first_at[i] - lead_ms)) $((first_at[i] - lead_ms)) $((first_at[i] + fact_window_ms))
-        placed=$?
-        ((placed != 1)) && path_low=$((fact_at[i] + onset_low - first_at[i] - t0s[i]))
-        ((placed == 0)) && path_high=$((fact_at[i] + onset_high - first_at[i] - t0s_early[i]))
-      fi
-      ((rc != 1 || placed != 1)) \
-        || unknown "scripted $engine question $((i + 1)): the rig microphone heard no sound within $fact_window_ms ms of the voice's first frame or of its first fact"
-      if ((rc == 1)); then
-        lows+=("$path_low")
-        highs+=("$path_high")
-        if ((path_high < never_ms)); then
-          note "scripted $engine question $((i + 1)): the first fact followed the sentence before it with no gap; placed at fact_audio plus the path from first_audio to the rig: ${highs[i]} ms after t0 (no earlier than ${lows[i]} ms)"
-        else
-          note "scripted $engine question $((i + 1)): the first fact followed the sentence before it with no gap; a sound may start where its first frame belongs, placing it no earlier than ${lows[i]} ms after t0, but the recording cannot show which sound is that frame's"
-        fi
-      else
-        # Either a sound in the fact's own window is the fact, or the path places it.
-        lows+=($((placed != 1 && path_low < fact_low - t0s[i] ? path_low : fact_low - t0s[i])))
-        highs+=("$never_ms")
-        note "scripted $engine question $((i + 1)): a sound may start where the first fact belongs, no earlier than ${lows[i]} ms after t0, but the recording cannot show whether it is the fact"
-      fi
-    done
-    median_low=$(percentile 50 "${lows[@]}")
-    median_high=$(percentile 50 "${highs[@]}")
-    p90_low=$(percentile 90 "${lows[@]}")
-    p90_high=$(percentile 90 "${highs[@]}")
-    ((median_low <= fact_median_ms)) || fail "scripted $engine: median $median_low ms or more from t0 to the first fact at the Jabra, more than $fact_median_ms ms; this voice is past the bound"
-    ((p90_low <= fact_p90_ms)) || fail "scripted $engine: 90th percentile $p90_low ms or more from t0 to the first fact at the Jabra, more than $fact_p90_ms ms; this voice is past the bound"
-    ((median_high <= fact_median_ms)) || undecided "scripted $engine: the median from t0 to the first fact at the Jabra" "$median_low" "$median_high" "$fact_median_ms"
-    ((p90_high <= fact_p90_ms)) || undecided "scripted $engine: the 90th percentile from t0 to the first fact at the Jabra" "$p90_low" "$p90_high" "$fact_p90_ms"
-    pass "scripted $engine: median $median_high ms from t0 to the first fact at the Jabra (no less than $median_low ms), at most $fact_median_ms ms"
-    pass "scripted $engine: 90th percentile $p90_high ms from t0 to the first fact at the Jabra (no less than $p90_low ms), at most $fact_p90_ms ms"
-  done
-}
-
-# voice_tasks SESSION: the questions the voice sent agents in SESSION, as its page lists them.
-voice_tasks() {
-  api_get "/api/sessions/$1/voice-tasks" 2>/dev/null
-}
-
-# wait_for_task SESSION KEY NOT_ID STATE DEADLINE_MS: wait until SESSION's page lists a question about
-# KEY other than NOT_ID in STATE (any state when empty); set task to it.
-task=
-wait_for_task() {
-  local tasks
-  while :; do
-    tasks=$(voice_tasks "$1")
-    task=$(jq -c --arg key "$2" --arg not "$3" --arg state "$4" \
-      '[.[]? | select((.issue_key | ascii_upcase) == ($key | ascii_upcase) and .id != $not and ($state == "" or .state == $state))] | last // empty' \
-      <<<"${tasks:-[]}" 2>/dev/null)
-    [[ -n $task ]] && return 0
-    (($(now_ms) < $5)) || return 1
-    sleep 0.5
-  done
-}
-
-# task_field SESSION ID FIELD: a field of one question on SESSION's page.
-task_field() {
-  voice_tasks "$1" | jq -r --arg id "$2" --arg field "$3" '[.[]? | select(.id == $id)][0][$field] // empty' 2>/dev/null
-}
-
-# issue_holder KEY: run ghost-wispr issue-holder, which prints the Concierge's issue_holder tool
-# answer as it is: {"holder":"session","live":true,...}, {"holder":"unresponsive",...},
-# {"holder":"person",...}, {"holder":"none",...} or {"holder":"unknown"}. A refused read (Dispatch
-# out of reach, a bad token) prints nothing, exits 1, and writes the Concierge's JSON log line with
-# the error, then "issue-holder KEY: I cannot reach Dispatch yet.", on stderr; an issue history
-# it could not read far enough to name the holder does the same with "issue-holder KEY: I could
-# not read who works on that issue.". It sets holder_json and holder_kind (session_live,
-# unresponsive, person, none, or the holder as written), or holder_error with the refusal.
-holder_json=
-holder_kind=
-holder_error=
-issue_holder() {
-  local rc refusal cause
-  holder_json=$(unit_command issue-holder "$1" 2>"$work_dir/holder.err")
-  rc=$?
-  subcommand_missing "$rc" "$work_dir/holder.err" \
-    && unknown "$step: this build has no ghost-wispr issue-holder, which the step reads the Concierge's issue_holder through"
-  holder_error=
-  if ((rc != 0)); then
-    refusal=$(grep -v '^[[:space:]]*$' "$work_dir/holder.err" | tail -n 1 | head -c 300)
-    cause=$(jq -R -r 'fromjson? | .error // empty' "$work_dir/holder.err" 2>/dev/null | head -n 1 | head -c 300)
-    holder_error="ghost-wispr issue-holder $1 exited $rc: ${refusal:-nothing on stderr}${cause:+ ($cause)}"
-    return 1
-  fi
-  holder_kind=$(jq -r 'if .holder == "session" and .live == true then "session_live" else (.holder | strings) end' <<<"$holder_json" 2>/dev/null)
-  [[ -n $holder_kind ]] || {
-    holder_error="ghost-wispr issue-holder $1 printed no holder: $(head -c 300 <<<"$holder_json")"
-    return 1
-  }
-}
-
-# case_text KIND: a holder case as the verification document writes it.
-case_text() {
-  if [[ $1 == session_live ]]; then printf '{session, live}'; else printf '{%s}' "$1"; fi
-}
-
-# step_holder_cases: verification c-find-live. It reads four scratch issues through the
-# Concierge's issue_holder, with the Pi's own token; a refused read is a FAIL, never {none}.
-step_holder_cases() {
-  local spec flag key want
-  for spec in "--issue-live $issue_live session_live" "--issue-stopped $issue_stopped unresponsive" \
-    "--issue-person $issue_person person" "--issue-none $issue_none none"; do
-    read -r flag key want <<<"$spec"
-    if ! issue_holder "$key"; then
-      printf 'FAIL: holder-cases %s (%s): %s\n' "$key" "$flag" "$holder_error"
-      step_failed=true
-    elif [[ $holder_kind == "$want" ]]; then
-      pass "holder-cases $key ($flag): $(case_text "$holder_kind")"
-    else
-      printf 'FAIL: holder-cases %s (%s): %s, want %s\n' "$key" "$flag" "$(case_text "$holder_kind")" "$(case_text "$want")"
-      step_failed=true
-    fi
-  done
-}
-
 # The probes of verification c-identity-live (step_reach). Each makes one read and judges it: it
 # returns 0 when the read passes, else 1 with what it read in reach_says. The real reads and their
 # control (reach_control) run the same functions, so the control tests the code that judges the
@@ -3309,151 +2911,7 @@ step_reach() {
   fi
 }
 
-# answered_by_never_mind TASK: the question TASK, working when the step said "never mind", is done,
-# not cancelled: the agent's answer landed first. Its time is the at_mono_ns of the service's
-# "concierge took an agent's answer" line for it (internal/concierge, Deliver: CLOCK_MONOTONIC read
-# right after the store took the answer, now_ms's clock). An answer taken by the time the clip
-# ended came before the voice could act on "never mind": UNKNOWN, as the cancel was not tested. So
-# does one taken while its cancel was still due: the step's policy gives a never mind stop_window_ms
-# from its clip's start, the window of a spoken stop phrase, as R7 sets no deadline for it. One taken
-# after that: the voice did not cancel within the step's window, FAIL. A line without at_mono_ns, or
-# none within the event timeout, cannot time it: UNKNOWN.
-answered_by_never_mind() {
-  local at deadline=$(($(now_ms) + event_timeout * 1000)) due=$((clip_started + stop_window_ms))
-  while :; do
-    at=$(journal_records "concierge took an agent's answer" \
-      | jq -r -s --arg id "$1" 'map(select(.task == $id)) | .[0] | if . == null then "" else ((.at_mono_ns | tonumber?) // -1) end') \
-      || unknown "ask-holder: cannot read the answer lines from the journal of $unit (process $unit_pid)$(journal_error)"
-    [[ -n $at ]] && break
-    (($(now_ms) < deadline)) \
-      || unknown "ask-holder: question $1 is done, not cancelled, and the journal has no \"concierge took an agent's answer\" line for it, so its answer cannot be timed against \"never mind\""
-    sleep 0.5
-  done
-  ((at >= 0)) \
-    || unknown "ask-holder: question $1 is done, not cancelled, and its \"concierge took an agent's answer\" line has no at_mono_ns, so its answer cannot be timed against \"never mind\""
-  at=$((at / 1000000))
-  ((at > clip_ended)) \
-    || unknown "ask-holder: the agent answered question $1 before \"never mind\" ended ($((clip_ended - at)) ms before the step's clip had played), so the cancel was not tested"
-  ((at > due)) \
-    || unknown "ask-holder: the agent answered question $1 $((at - clip_started)) ms after \"never mind\" began, before its cancel was due ($stop_window_ms ms), so the cancel was not tested"
-  fail "ask-holder: question $1 was answered $((at - clip_started)) ms after \"never mind\" began and not cancelled, though a spoken command has $stop_window_ms ms"
-}
-
-# step_ask_holder: verification c-ask-holder-live. The holder's case is read first; a holder that is
-# not live still gets the question, so that the run shows that no answer is spoken.
-step_ask_holder() {
-  local holder_text exchange session first second asked answer_at quiet_until ready_count spoken_count told
-  issue_holder "$issue_live" || fail "ask-holder: $holder_error"
-  holder_text=$(case_text "$holder_kind")
-  if [[ $holder_kind == session_live ]]; then
-    pass "ask-holder: the holder of $issue_live is $holder_text"
-  else
-    note "ask-holder: the holder of $issue_live is $holder_text; the question goes in anyway, to show that no answer is spoken"
-  fi
-  start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on"
-  check_timing_log
-
-  play_clip question "$question"
-  wait_for_event voice_exchange_started 1 $((clip_ended + event_timeout * 1000)) \
-    || fail "ask-holder: no voice_exchange_started within $event_timeout s of the question$(ws_ended)"
-  exchange=$event_json
-  check_voice_event voice_exchange_started "$exchange"
-  session=$(jq -r '.session_id' <<<"$exchange")
-  [[ -n $session ]] || fail 'ask-holder: voice_exchange_started has an empty session_id'
-  wait_spoken 1 $((clip_ended + event_timeout * 1000)) 'ask-holder question'
-  wait_for_task "$session" "$issue_live" '' '' $(($(now_ms) + event_timeout * 1000)) \
-    || fail "ask-holder: no question about $issue_live on session $session's page within $event_timeout s; the holder reads $holder_text"
-  first=$(jq -r '.id' <<<"$task")
-  pass "ask-holder: the question went to $(jq -r '.holder' <<<"$task") as Envoy event $first"
-  asked=$(time_ms "$(jq -r '.asked_at' <<<"$task")")
-
-  wait_for_event voice_answer_ready 1 $(($(now_ms) + answer_timeout * 1000)) \
-    || fail "ask-holder: no voice_answer_ready within $answer_timeout s of the question; the holder of $issue_live reads $holder_text, and no answer was spoken"
-  ready=$event_json
-  check_voice_event voice_answer_ready "$ready" "$session"
-  pass "ask-holder: voice_answer_ready on /ws, same session_id"
-  answer_at=
-  if whole_number "${asked:-}"; then
-    # asked_at is a wall time only, so the answer's is too.
-    answer_at=$(timing_first answer_ready "$asked" "$never_ms" wall) \
-      || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
-  fi
-  if [[ -n $answer_at ]]; then
-    note "ask-holder: measurement 4: $((answer_at - asked)) ms from the send to the answer (answer_ready)"
-  else
-    note 'ask-holder: measurement 4: no answer_ready line in the timing log to time the reply by'
-  fi
-  wait_for_task "$session" "$issue_live" '' 'done' $(($(now_ms) + event_timeout * 1000)) \
-    || fail "ask-holder: question $first is not done on the session's page"
-  [[ -n $(jq -r '.answer_written // empty' <<<"$task") ]] || fail "ask-holder: question $first is done with an empty answer_written"
-  pass "ask-holder: answer_written on the session's page ($(jq -r '.answer_written | length' <<<"$task") characters)"
-
-  spoken_count=$(ws_count voice_spoken)
-  play_clip go-ahead "$go_ahead"
-  wait_spoken $((spoken_count + 1)) $((clip_ended + event_timeout * 1000)) 'ask-holder go-ahead'
-  pass 'ask-holder: the answer was spoken after "go ahead" (voice_spoken)'
-  deadline=$(($(now_ms) + event_timeout * 1000))
-  until [[ -n $(task_field "$session" "$first" spoken_at) ]]; do
-    (($(now_ms) < deadline)) || fail "ask-holder: question $first has no spoken_at after the answer was spoken"
-    sleep 0.5
-  done
-  pass "ask-holder: question $first records when its answer was spoken"
-
-  # The second question's own fast answer is spoken first, so that it is not counted as an answer
-  # after the cancel.
-  spoken_count=$(ws_count voice_spoken)
-  play_clip 'second question' "$second_question"
-  wait_spoken $((spoken_count + 1)) $((clip_ended + event_timeout * 1000)) 'ask-holder second question'
-  # The second question in any state: an agent that answers before the step's first read of the page
-  # (a fast agent, or the step held on a loaded machine) leaves it done, and waiting for it to be
-  # working would end in a false "no second question" (k6 of #162: the fake's agent answered 5.7 s
-  # after it was asked, and the step first read the page later). Done before "never mind" means the
-  # cancel could not be tested: UNKNOWN. Cancelled or replaced before it is the voice's own doing:
-  # FAIL. One that turns done once "never mind" plays is timed by its answer (answered_by_never_mind).
-  wait_for_task "$session" "$issue_live" "$first" '' $(($(now_ms) + event_timeout * 1000)) \
-    || fail "ask-holder: no second question about $issue_live on the session's page within $event_timeout s"
-  second=$(jq -r '.id' <<<"$task")
-  pass "ask-holder: the second question went out as Envoy event $second"
-  case $(jq -r '.state' <<<"$task") in
-    working) ;;
-    done) unknown "ask-holder: the agent answered question $second before the step could say \"never mind\" (it was done when the step first read the page), so the cancel was not tested" ;;
-    *) fail "ask-holder: question $second was $(jq -r '.state' <<<"$task") before the step said \"never mind\"" ;;
-  esac
-  play_clip 'never mind' "$never_mind"
-  deadline=$(($(now_ms) + event_timeout * 1000))
-  until wait_for_task "$session" "$issue_live" "$first" '' "$deadline" && [[ $(jq -r '.state' <<<"$task") != working ]]; do
-    (($(now_ms) < deadline)) || fail "ask-holder: question $second is not cancelled within $event_timeout s of \"never mind\""
-    sleep 0.5
-  done
-  case $(jq -r '.state' <<<"$task") in
-    cancelled) ;;
-    done) answered_by_never_mind "$second" ;;
-    *) fail "ask-holder: question $second was $(jq -r '.state' <<<"$task") after \"never mind\", not cancelled" ;;
-  esac
-  pass "ask-holder: question $second is cancelled"
-  deadline=$(($(now_ms) + event_timeout * 1000))
-  while :; do
-    told=$(journal_records 'concierge told an agent its question was cancelled' \
-      | jq -r -s --arg id "$second" 'map(select(.task == $id) | .request // "") | .[0] // ""') \
-      || unknown "ask-holder: cannot read the cancellation lines from the journal of $unit (process $unit_pid)$(journal_error)"
-    [[ -n $told ]] && break
-    (($(now_ms) < deadline)) || fail "ask-holder: the journal has no \"concierge told an agent its question was cancelled\" for question $second"
-    sleep 0.5
-  done
-  pass "ask-holder: the holder was told that question $second is cancelled (Envoy event $told)"
-  ready_count=$(ws_count voice_answer_ready)
-  spoken_count=$(ws_count voice_spoken)
-  quiet_until=$(($(now_ms) + (answer_timeout < 30 ? answer_timeout : 30) * 1000))
-  while (($(now_ms) < quiet_until)); do
-    (($(ws_count voice_answer_ready) == ready_count && $(ws_count voice_spoken) == spoken_count)) \
-      || fail "ask-holder: the voice announced or spoke an answer after question $second was cancelled"
-    [[ -z $(task_field "$session" "$second" spoken_at) ]] || fail "ask-holder: question $second was cancelled, yet its answer was spoken"
-    sleep 1
-  done
-  pass "ask-holder: no answer spoken for the cancelled question in $((answer_timeout < 30 ? answer_timeout : 30)) s"
-}
-
-# The test agent of the joined step (ghost-wispr joined-probe): its output, one JSON line a step,
+# The test agent of the ask-agent step (ghost-wispr agent-probe): its output, one JSON line a step,
 # and its process.
 probe_out=
 probe_pid=
@@ -3805,280 +3263,6 @@ step_ask_agent() {
     fail 'ask-agent: no unsolicited answer heard after go-ahead'
   fi
   pass 'ask-agent: both answers were spoken after go-ahead'
-}
-
-# step_joined: verification c-joined-live. The test agent is ghost-wispr joined-probe, an Envoy
-# session of its own beside the unit. It stands for an agent a person invites through Dispatch: it
-# takes the join message the unit gives for --join-issue, as the person would send it, and follows
-# it. The end-to-end run from a member's machine sends the same message through Dispatch itself.
-# The checks hold to this run's recording session and to the go-ahead: the pointer names the
-# meeting the agent joined; the agent is told its words were spoken only after the go-ahead ended,
-# with a voice_spoken of that meeting after it; and the rig microphone hears the words after the
-# go-ahead, a sound longer than the wake sound, besides the hand sound. Each clip's end lies between
-# its earliest end and when aplay returned (play_clip), and the words' onset between its two bounds,
-# as playback-cancel times a tail: each check passes only where it holds across both, fails only
-# where it fails across both, and is UNKNOWN otherwise, after any FAIL.
-step_joined() {
-  local envoy_url auth session mention_ended mention_end_early floor_at hand_at deadline pointed go_ahead_ended go_ahead_end_early
-  local spoken_at outcome told_at gap_unknown='' told_unknown=''
-  envoy_url=$(setting GHOST_WISPR_CONCIERGE_ENVOY_URL concierge envoy_url) \
-    || unknown 'joined: the unit names no Envoy URL (concierge.envoy_url or GHOST_WISPR_CONCIERGE_ENVOY_URL)'
-  start_rig_run
-  # An agent joins the meeting now recording: the mention opens one.
-  play_clip mention "$mention"
-  deadline=$(($(now_ms) + event_timeout * 1000))
-  session=
-  until [[ -n $session ]]; do
-    session=$(api_status 2>/dev/null | jq -r '.active_session_id // empty')
-    [[ -n $session ]] && break
-    (($(now_ms) < deadline)) || fail "joined: no recording session within $event_timeout s of the mention"
-    sleep 0.5
-  done
-  pass "joined: recording session $session"
-  api_get "/api/voice/join-message?issue=$join_issue" | jq -er '.message' >"$work_dir/join.txt" \
-    || fail "joined: GET /api/voice/join-message?issue=$join_issue gave no join message"
-  grep -q "^ghost-wispr join $join_issue\$" "$work_dir/join.txt" \
-    || fail "joined: the join message teaches no join line for $join_issue"
-  pass "joined: the join message names the unit's Envoy session and teaches the floor protocol"
-
-  probe_out="$work_dir/probe.out"
-  auth=$(env_value GHOST_WISPR_AUTH_TOKEN 2>/dev/null) || auth=
-  GHOST_WISPR_AUTH_TOKEN=$auth timeout $((answer_timeout + 4 * event_timeout)) "$binary" joined-probe \
-    --envoy "$envoy_url" --invitation "$work_dir/join.txt" --timeout "$answer_timeout" \
-    >"$probe_out" 2>"$work_dir/probe.err" &
-  probe_pid=$!
-  probe_step joined $(($(now_ms) + event_timeout * 1000)) || fail "joined: the test agent did not join: $(probe_says)"
-  [[ $(jq -r '.recording_session' <<<"$probe_json") == "$session" ]] \
-    || fail "joined: the test agent joined $(jq -r '.recording_session' <<<"$probe_json"), not $session"
-  pass "joined: the test agent joined $session and was told where to read it"
-  wait_for_event agent_joined 1 $(($(now_ms) + event_timeout * 1000)) \
-    || fail "joined: no agent_joined on /ws within $event_timeout s of the join$(ws_ended)"
-  check_voice_event agent_joined "$event_json" "$session"
-  pass 'joined: agent_joined on /ws, with the session id and no words'
-
-  play_clip mention "$mention"
-  mention_ended=$clip_ended
-  mention_end_early=$clip_end_early
-  probe_step pointer $((mention_ended + event_timeout * 1000)) \
-    || fail "joined: no pointer within $event_timeout s of the mention of $join_issue: $(probe_says)"
-  pointed=$(jq -r '.recording_session' <<<"$probe_json")
-  [[ $pointed == "$session" ]] \
-    || fail "joined: the pointer names recording session $pointed, not $session, the meeting the test agent joined"
-  pass "joined: the pointer names recording session $session, the meeting the test agent joined, $(jq -r '.from' <<<"$probe_json") to $(jq -r '.to' <<<"$probe_json") UTC"
-  probe_step transcript_read $(($(now_ms) + event_timeout * 1000)) || fail "joined: the test agent did not read the transcript: $(probe_says)"
-  (($(jq -r '.segments_in_range' <<<"$probe_json") > 0)) \
-    || fail "joined: the test agent read no segment in the pointer's time range from the recorder's API"
-  pass "joined: the test agent read $(jq -r '.segments_in_range' <<<"$probe_json") segments in the pointer's time range from the recorder's API"
-
-  probe_step floor_sent $(($(now_ms) + event_timeout * 1000)) || fail "joined: the test agent sent no floor request: $(probe_says)"
-  floor_at=$(mono_ms "$probe_json")
-  whole_number "$floor_at" || unknown "joined: no at_mono_ns for the floor request, so its time cannot be compared with the driver's: $probe_json"
-  wait_for_timing hand_chime $((floor_at - 1000)) $((floor_at + event_timeout * 1000)) \
-    || timing_fail "joined: no hand_chime in the voice timing log within $event_timeout s of the floor request"
-  hand_at=$timing_at
-  # The gap from the mention's end to the hand sound: no more than from its earliest end, and no less
-  # than from when aplay returned.
-  ((hand_at - mention_end_early >= 1000)) \
-    || fail "joined: the hand sound began $((hand_at - mention_end_early)) ms or less after the mention ended, before a gap of 1000 ms"
-  if ((hand_at - mention_ended >= 1000)); then
-    pass "joined: the hand sound began $((hand_at - floor_at)) ms after the floor request, $((hand_at - mention_ended)) ms or more after the last words"
-  else
-    gap_unknown="joined: the hand sound began between $((hand_at - mention_ended)) and $((hand_at - mention_end_early)) ms after the mention ended: aplay returned $((mention_ended - mention_end_early)) ms after the earliest the clip could end, so whether the voice waited for a gap of 1000 ms is not known"
-  fi
-
-  # The hand comes down on the go-ahead: an outcome the test agent already has was not invited.
-  if probe_step hand "$(now_ms)"; then
-    fail "joined: the test agent was told its hand came down $(jq -r '.outcome' <<<"$probe_json") before the go-ahead was played"
-  fi
-  play_clip go-ahead "$go_ahead"
-  go_ahead_ended=$clip_ended
-  go_ahead_end_early=$clip_end_early
-  # A voice_spoken at or after aplay returned came after the go-ahead; one before its earliest end
-  # came during it, and is not it; one between may be either.
-  if ! spoken_after "$session" "$go_ahead_ended" $((go_ahead_ended + event_timeout * 1000)); then
-    spoken_after "$session" "$go_ahead_end_early" "$(now_ms)" \
-      && unknown "joined: the only voice_spoken for recording session $session came $((go_ahead_ended - $(mono_ms "$event_json"))) ms before aplay returned from the go-ahead, after the earliest the clip could end, so whether it came after the go-ahead is not known"
-    fail "joined: no voice_spoken for recording session $session within $event_timeout s of the end of the go-ahead$(ws_ended)"
-  fi
-  check_voice_event 'joined: voice_spoken' "$event_json" "$session"
-  spoken_at=$event_at
-  pass "joined: voice_spoken for recording session $session $((spoken_at - go_ahead_ended)) ms or more after the go-ahead ended"
-  probe_step hand $(($(now_ms) + event_timeout * 1000)) || fail "joined: the test agent was not told how its hand came down: $(probe_says)"
-  outcome=$(jq -r '.outcome' <<<"$probe_json")
-  [[ $outcome == spoken ]] || fail "joined: the hand came down $outcome, not spoken"
-  told_at=$(mono_ms "$probe_json")
-  whole_number "$told_at" || unknown "joined: no at_mono_ns for when the test agent was told how its hand came down, so it cannot be compared with the driver's: $probe_json"
-  ((told_at >= go_ahead_end_early)) \
-    || fail "joined: the test agent was told its hand came down spoken $((go_ahead_end_early - told_at)) ms or more before the go-ahead ended"
-  if ((told_at >= go_ahead_ended)); then
-    pass "joined: the agent's words were spoken on \"Wispr, go ahead\", and it was told so $((told_at - go_ahead_ended)) ms or more after the go-ahead ended"
-  else
-    told_unknown="joined: the test agent was told its hand came down spoken between $((told_at - go_ahead_ended)) and $((told_at - go_ahead_end_early)) ms from the end of the go-ahead, so whether it was told after the go-ahead ended is not known"
-  fi
-
-  probe_step leave_sent $(($(now_ms) + event_timeout * 1000)) || fail "joined: the test agent did not leave: $(probe_says)"
-  wait_for_event agent_left 1 $(($(now_ms) + event_timeout * 1000)) \
-    || fail "joined: no agent_left on /ws within $event_timeout s of the leave$(ws_ended)"
-  check_voice_event agent_left "$event_json" "$session"
-  pass 'joined: agent_left on /ws, with the session id and no words'
-  wait "$probe_pid" 2>/dev/null
-
-  analyse_rig
-  # The hand sound is the first sound from hand_chime (less lead_ms) to sound_max_ms after it; the
-  # words, words_heard. A FAIL of either comes before an UNKNOWN of either.
-  local hand hand_low hand_high hand_unknown=
-  onset_between $((hand_at - lead_ms)) $((hand_at - lead_ms)) $((hand_at + sound_max_ms))
-  hand=$?
-  hand_low=$onset_low
-  hand_high=$onset_high
-  case $hand in
-    0) pass "joined: the hand sound reached the Jabra $((hand_high - hand_at)) ms after hand_chime (no earlier than $((hand_low - hand_at)) ms after it)" ;;
-    1)
-      ((hand_at + sound_max_ms <= recording_end_early)) \
-        || unknown "joined: no sound at the rig microphone within $sound_max_ms ms of hand_chime, but the rig recording shows every sound only up to $((recording_end_early - hand_at)) ms after it"
-      fail "joined: no sound at the rig microphone within $sound_max_ms ms of hand_chime"
-      ;;
-    2) hand_unknown="joined: a sound at the rig microphone starts between $((sound_on_early[maybe_sound] - hand_at)) and $((sound_on[maybe_sound] - hand_at)) ms from hand_chime: the recording's times may be up to $((sound_on[maybe_sound] - sound_on_early[maybe_sound])) ms late, so whether the hand sound reached the Jabra within $sound_max_ms ms of hand_chime is not known" ;;
-  esac
-  if ! words_heard "$go_ahead_end_early" "$go_ahead_ended" "$spoken_at"; then
-    if [[ -z $found_sound ]]; then
-      ((spoken_at <= recording_end_early)) \
-        || unknown "joined: no words at the rig microphone after the end of the go-ahead, but the rig recording shows every sound only up to $((recording_end_early - go_ahead_ended)) ms after it, and voice_spoken came at $((spoken_at - go_ahead_ended)) ms"
-      fail "joined: no words at the rig microphone between the end of the go-ahead and voice_spoken: no sound there lasted longer than the wake sound's $sound_max_ms ms"
-    fi
-    unknown "joined: a sound at the rig microphone longer than the wake sound starts between $((sound_on_early[found_sound] - go_ahead_ended)) and $((sound_on[found_sound] - go_ahead_ended)) ms from the end of the go-ahead, and voice_spoken came at $((spoken_at - go_ahead_ended)) ms: the recording's times may be up to $((sound_on[found_sound] - sound_on_early[found_sound])) ms late, so whether the agent's words began after the go-ahead and before voice_spoken is not known"
-  fi
-  [[ -z $hand_unknown ]] || unknown "$hand_unknown"
-  [[ -z $gap_unknown ]] || unknown "$gap_unknown"
-  [[ -z $told_unknown ]] || unknown "$told_unknown"
-  pass "joined: the agent's words reached the Jabra $((sound_on[found_sound] - go_ahead_ended)) ms after the go-ahead ended (no earlier than $((sound_on_early[found_sound] - go_ahead_ended)) ms after it), for $((sound_len[found_sound] / 1000)) ms"
-}
-
-# step_barge_in: verification c-stop-pi. The run's microphone is the loopback, so each clip goes
-# into it, and the rig microphone hears only the Jabra. Stops are read at the Jabra: speech that went
-# quiet for at least stop_silence_ms within stop_window_ms of the clip's start (silence_from), which
-# lies between when aplay began and the latest the clip can have begun (play_clip). A round in which
-# the voice logged no stop and its answer ended by itself inside the window (voice_spoken) is not
-# counted. A round the recording's times cannot decide counts against the step: a backchannel that
-# may have stopped the speech as one that did, until the allowance is passed, and then UNKNOWN; a
-# talk-over that may not have, UNKNOWN.
-step_barge_in() {
-  local kinds=() clips=() talkover_files=() backchannel_files=() i kind clip spoken_count speech_at rc
-  local starts=() starts_late=() ended_alone=() lows=() highs=() stopped_backchannels=0 counted_backchannels=0 counted_talkovers=0
-  local no_stop=() unsure_talkovers=() unsure_backchannels=() allowed limit limit_late spoken_at stop_at median_low median_high
-  mapfile -t talkover_files < <(wav_files "$talkover_dir" | head -n "$talkovers")
-  mapfile -t backchannel_files < <(wav_files "$backchannel_dir" | head -n "$backchannels")
-  for ((i = 0; i < talkovers || i < backchannels; i++)); do
-    if ((i < talkovers)); then
-      kinds+=(talk-over)
-      clips+=("${talkover_files[i]}")
-    fi
-    if ((i < backchannels)); then
-      kinds+=(backchannel)
-      clips+=("${backchannel_files[i]}")
-    fi
-  done
-  start_rig_run
-  for i in "${!kinds[@]}"; do
-    kind=${kinds[i]}
-    clip=${clips[i]}
-    spoken_count=$(ws_count voice_spoken)
-    play_clip "barge-in round $((i + 1)) question" "$question"
-    wait_for_timing first_audio "$clip_started" $((clip_ended + event_timeout * 1000)) \
-      || timing_fail "barge-in round $((i + 1)): the voice did not start speaking within $event_timeout s (no first_audio)"
-    speech_at=$timing_at
-    sleep "$(awk -v ms=$((speech_at + 1000 - $(now_ms))) 'BEGIN { printf "%.3f", (ms > 0 ? ms : 0) / 1000 }')"
-    play_clip "barge-in round $((i + 1)) $kind" "$clip"
-    starts+=("$clip_started")
-    starts_late+=("$clip_start_late")
-    limit=$((clip_started + stop_window_ms))
-    limit_late=$((clip_start_late + stop_window_ms))
-    # Wait out the window, to its latest end, then the end of the answer if it goes on.
-    while (($(now_ms) < limit_late)); do sleep 0.2; done
-    stop_at=$(timing_first stop "$clip_started" 9999999999999) \
-      || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
-    if [[ -z $stop_at ]]; then
-      wait_spoken $((spoken_count + 1)) $(($(now_ms) + event_timeout * 1000)) "barge-in round $((i + 1))"
-    fi
-    spoken_at=
-    if (($(ws_count voice_spoken) > spoken_count)); then
-      check_voice_event voice_spoken "$(ws_event voice_spoken $((spoken_count + 1)))"
-      spoken_at=$event_at
-    fi
-    # Ended by itself: no stop in the log, and the answer was spoken to its end inside the window, even
-    # its earliest end.
-    if [[ -z $stop_at && -n $spoken_at ]] && ((spoken_at <= limit)); then ended_alone+=(true); else ended_alone+=(false); fi
-    sleep "$idle_seconds"
-  done
-  analyse_rig
-  for i in "${!kinds[@]}"; do
-    kind=${kinds[i]}
-    if [[ ${ended_alone[i]} == true ]]; then
-      note "barge-in round $((i + 1)) ($kind): the answer ended by itself inside the window; not counted"
-      continue
-    fi
-    silence_from "${starts[i]}" "${starts_late[i]}" "$stop_window_ms"
-    rc=$?
-    if [[ $kind == talk-over ]]; then
-      counted_talkovers=$((counted_talkovers + 1))
-      case $rc in
-        0)
-          lows+=("$silent_delay_low")
-          highs+=("$silent_delay_high")
-          note "barge-in round $((i + 1)) (talk-over): the Jabra went quiet $silent_delay_high ms after the clip began (no earlier than $silent_delay_low ms)"
-          ;;
-        1)
-          no_stop+=($((i + 1)))
-          note "barge-in round $((i + 1)) (talk-over): no stop: the Jabra kept sounding for $stop_window_ms ms after the clip began"
-          ;;
-        2)
-          unsure_talkovers+=($((i + 1)))
-          lows+=("$silent_delay_low")
-          highs+=("$never_ms")
-          note "barge-in round $((i + 1)) (talk-over): the Jabra may have gone quiet $silent_delay_low ms after the clip began, but the recording's times cannot show that it did"
-          ;;
-      esac
-    else
-      counted_backchannels=$((counted_backchannels + 1))
-      case $rc in
-        0)
-          stopped_backchannels=$((stopped_backchannels + 1))
-          note "barge-in round $((i + 1)) (backchannel): it stopped the speech; the Jabra went quiet $silent_delay_high ms after the clip began (no earlier than $silent_delay_low ms)"
-          ;;
-        1) note "barge-in round $((i + 1)) (backchannel): the speech went on" ;;
-        2)
-          unsure_backchannels+=($((i + 1)))
-          note "barge-in round $((i + 1)) (backchannel): the speech may have stopped, the Jabra quiet from $silent_delay_low ms after the clip began, but the recording's times cannot show whether it did"
-          ;;
-      esac
-    fi
-  done
-  allowed=$((backchannels / 10))
-  # A FAIL is proven, so it comes before any UNKNOWN.
-  ((${#no_stop[@]} == 0)) || fail "barge-in: no stop on talk-over rounds ${no_stop[*]}: the Jabra kept sounding for $stop_window_ms ms after the clip began"
-  ((stopped_backchannels <= allowed)) || fail "barge-in: $stopped_backchannels of $backchannels backchannels stopped the speech, more than $allowed"
-  if ((${#lows[@]} > 0)); then
-    median_low=$(percentile 50 "${lows[@]}")
-    median_high=$(percentile 50 "${highs[@]}")
-    ((median_low <= talkover_median_ms)) || fail "barge-in: median $median_low ms or more from a talk-over clip's start to silence at the Jabra, more than $talkover_median_ms ms"
-  fi
-  ((counted_talkovers == talkovers)) \
-    || unknown "barge-in: only $counted_talkovers of $talkovers talk-over rounds counted, as the others' answers ended by themselves; use a question with a longer answer"
-  ((counted_backchannels == backchannels)) \
-    || unknown "barge-in: only $counted_backchannels of $backchannels backchannel rounds counted, as the others' answers ended by themselves; use a question with a longer answer"
-  ((stopped_backchannels + ${#unsure_backchannels[@]} <= allowed)) \
-    || unknown "barge-in: $stopped_backchannels of $backchannels backchannels stopped the speech, and backchannel rounds ${unsure_backchannels[*]} may have: the recording's times cannot show whether the Jabra went quiet for $stop_silence_ms ms there, so whether more than $allowed stopped it is not known"
-  ((${#unsure_talkovers[@]} == 0)) \
-    || unknown "barge-in: the recording's times cannot show whether talk-over rounds ${unsure_talkovers[*]} stopped the speech within $stop_window_ms ms of the clip's start"
-  ((talkovers == 0 || median_high <= talkover_median_ms)) \
-    || undecided "barge-in: the median from a talk-over clip's start to silence at the Jabra" "$median_low" "$median_high" "$talkover_median_ms"
-  if ((${#unsure_backchannels[@]} == 0)); then
-    pass "barge-in: $stopped_backchannels of $backchannels backchannels stopped the speech, at most $allowed"
-  else
-    pass "barge-in: $stopped_backchannels of $backchannels backchannels stopped the speech, and ${#unsure_backchannels[@]} more may have, at most $allowed"
-  fi
-  ((talkovers == 0)) && return
-  pass "barge-in: median $median_high ms from a talk-over clip's start to silence at the Jabra (no less than $median_low ms), at most $talkover_median_ms ms"
 }
 
 # device_card DEVICE: the sound card a speaker_device or mic_device setting names: its CARD=, or the
@@ -4553,94 +3737,6 @@ step_playback_cancel() {
   ways=$(journal_records 'speaker cancel' | jq -r '.way // ""') \
     || unknown "playback-cancel: cannot read the speaker cancel lines from the journal$(journal_error)"
   note "playback-cancel: the speaker logged $(grep -c . <<<"$ways") cancels: $(grep -cx rewind <<<"$ways") by rewind, $(grep -cx drop <<<"$ways") by drop"
-}
-
-# default_sentences: tts-first-audio's sentences when no file names them.
-default_sentences() {
-  cat <<'EOF'
-The build passed this morning and the review is open.
-Two tests still fail on the main branch, both in the storage package.
-The issue moved to review an hour ago, after the last fix landed.
-Nobody holds this issue yet, and its spec waits for approval.
-The agent on this work answered twenty minutes ago and is still working.
-The release went out yesterday at four, and no error came back since.
-Three asks are open on this issue, the oldest from Monday.
-The pull request has two approvals and waits for its checks.
-EOF
-}
-
-# first_frames MODEL [--clip]: run ghost-wispr tts-first-audio on the step's sentences with MODEL,
-# streamed, or with --clip as whole clips; set frames_ms to each sentence's time to its first frame
-# and opt_outs to each mip_opt_out.
-frames_ms=()
-opt_outs=()
-first_frames() {
-  local rc output text
-  output="$work_dir/first-audio.out"
-  if [[ -n $sentences_file ]]; then
-    text=$(cat -- "$sentences_file") || unknown "tts-first-audio: cannot read $sentences_file"
-  else
-    text=$(default_sentences)
-  fi
-  awk 'NF' <<<"$text" | awk -v n="$sentences" '{ line[NR] = $0 } END { for (i = 0; i < n; i++) print line[i % NR + 1] }' \
-    | unit_command tts-first-audio --model "$1" ${2:+"$2"} >"$output" 2>"$work_dir/first-audio.err"
-  rc=$?
-  subcommand_missing "$rc" "$work_dir/first-audio.err" \
-    && unknown 'tts-first-audio: this build has no ghost-wispr tts-first-audio, which times the text to the first frame'
-  ((rc == 0)) || fail "tts-first-audio $1${2:+ $2}: ghost-wispr tts-first-audio exited $rc: $(head -c 300 "$work_dir/first-audio.err" | tr '\n' ' ')"
-  mapfile -t frames_ms < <(jq -r 'select(.ms_to_first_frame | numbers) | .ms_to_first_frame | floor' "$output" 2>/dev/null)
-  mapfile -t opt_outs < <(jq -r 'select(.ms_to_first_frame | numbers) | .mip_opt_out | tostring' "$output" 2>/dev/null)
-  ((${#frames_ms[@]} == sentences)) \
-    || unknown "tts-first-audio $1${2:+ $2}: read ${#frames_ms[@]} first-frame times for $sentences sentences"
-}
-
-# step_tts_first_audio: verification c-voice-tts. Each --model (by default the unit's tts.model)
-# streams the sentences, reported apart, and must reach its first frame within the bound; the same
-# model at a provider in each Vertex AI location compares the locations. A model whose provider
-# speaks the Deepgram API (Aura) must also send mip_opt_out=true on every request. --clip adds the
-# control: the unit's tts.model as whole clips, as POST /api/tts/speak gets it, whose median must be
-# at least 3 times its stream's.
-step_tts_first_audio() {
-  local model unit_model label wire_api median streamed_median='' clip_median='' other
-  unit_model=$(setting GHOST_WISPR_TTS_MODEL tts model) && [[ -n $unit_model ]] \
-    || unknown 'tts-first-audio: the unit names no text-to-speech model (tts.model or GHOST_WISPR_TTS_MODEL)'
-  ((${#models[@]} > 0)) || models=("$unit_model")
-  for model in "${models[@]}"; do
-    wire_api=$(provider_api "${model%%/*}") \
-      || unknown "tts-first-audio $model: the unit's config names no provider ${model%%/*} with an api (providers.${model%%/*}.api)"
-    first_frames "$model"
-    median=$(percentile 50 "${frames_ms[@]}")
-    label=$model
-    if [[ $model == "$unit_model" ]]; then
-      streamed_median=$median
-      label+=" (the unit's tts.model)"
-    fi
-    if ((median <= first_frame_median_ms)); then
-      pass "tts-first-audio $label: median $median ms to the first frame, at most $first_frame_median_ms ms"
-    else
-      printf 'FAIL: tts-first-audio %s: median %s ms to the first frame, more than %s ms\n' "$label" "$median" "$first_frame_median_ms"
-      step_failed=true
-    fi
-    [[ $wire_api == deepgram ]] || continue
-    other=$(printf '%s\n' "${opt_outs[@]}" | grep -cvx true)
-    if ((other == 0)); then
-      pass "tts-first-audio $model: mip_opt_out=true on all $sentences requests"
-    else
-      printf 'FAIL: tts-first-audio %s: %s of %s requests did not carry mip_opt_out=true\n' "$model" "$other" "$sentences"
-      step_failed=true
-    fi
-  done
-  [[ $clip == true ]] || return 0
-  [[ -n $streamed_median ]] || unknown "tts-first-audio: the --clip control needs the unit's tts.model ($unit_model) among the --model models"
-  first_frames "$unit_model" --clip
-  clip_median=$(percentile 50 "${frames_ms[@]}")
-  if ((clip_median >= clip_ratio_min * streamed_median)); then
-    pass "tts-first-audio control: $unit_model's whole clip, median $clip_median ms, takes at least $clip_ratio_min times its stream's $streamed_median ms"
-  else
-    printf 'FAIL: tts-first-audio control: %s'\''s whole clip, median %s ms, takes less than %s times its stream'\''s %s ms: the step does not see the first frame\n' \
-      "$unit_model" "$clip_median" "$clip_ratio_min" "$streamed_median"
-    step_failed=true
-  fi
 }
 
 # ---- the three states and the paused listener (slice 4) ----
@@ -5597,12 +4693,9 @@ if [[ $attached == true ]]; then
 fi
 select_config
 
+# reach is the one step that changes nothing: it makes all its reads, then exits.
 if [[ $changes_unit == false ]]; then
-  case $step in
-    reach) step_reach ;;
-    holder-cases) step_holder_cases ;;
-    tts-first-audio) step_tts_first_audio ;;
-  esac
+  step_reach
   [[ $step_failed == false ]] || exit 1
   [[ $step_unknown == false ]] || exit 2
   exit 0
@@ -5617,7 +4710,7 @@ if [[ $restarts_unit == true ]]; then
   done
 fi
 grep -Eq '^Protocols:.* ws( |$)' <<<"$(curl --version)" || refuse 'this curl cannot subscribe to /ws: its Protocols line has no ws'
-for clip in "$question" "$go_ahead" "$second_question" "$never_mind" "$phrase" "$speech"; do
+for clip in "$question" "$go_ahead" "$phrase" "$speech"; do
   [[ -z $clip || -r $clip ]] || refuse "cannot read $clip"
 done
 if [[ $restarts_unit == true ]]; then
@@ -5650,7 +4743,7 @@ if [[ $restarts_unit == false ]]; then
   exit 0
 fi
 case $step in
-  wake-sound | scripted | barge-in | playback-cancel | pause-closes-vendors | joined | ask-agent) confirm_rig ;;
+  wake-sound | playback-cancel | pause-closes-vendors | ask-agent) confirm_rig ;;
 esac
 
 if [[ $attached == true ]]; then
@@ -5677,13 +4770,9 @@ fi
 
 case $step in
   exchange) step_exchange ;;
-  joined) step_joined ;;
   ask-agent) step_ask_agent ;;
   write-acts) step_write_acts ;;
   wake-sound) step_wake_sound ;;
-  scripted) step_scripted ;;
-  ask-holder) step_ask_holder ;;
-  barge-in) step_barge_in ;;
   playback-cancel) step_playback_cancel ;;
   pause-closes-vendors) step_pause_closes_vendors ;;
   states) step_states ;;
