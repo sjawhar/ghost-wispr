@@ -127,7 +127,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		speak = readback
 	}
 	gate := newCaptureGate(nil, nil, nil)
-	functions, err := replayFunctions(&cfg, rc.log, records, functionStore, replayState{gate: gate, engine: rc.engine}, speak)
+	functions, err := replayFunctions(&cfg, rc.log, records, functionStore, replayState{gate: gate, engine: rc.engine}, speak, rc.logf)
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +153,9 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		Red:            r.sessions.recording,
 		Timing:         replayTiming(voiceTiming(rc.logger), rc.log),
 		Notice:         dryNotice(rc.log),
+		// The loop's lines go to the replay's redacted output, its act
+		// timing lines too.
+		Logf: rc.logf,
 	})
 	r.sessions.started, r.sessions.ended = r.loop.SessionStarted, r.loop.SessionEnded
 	r.room = audio.NewOutput(audio.OutputConfig{Device: rc.card, Open: r.loopback.Playback})
@@ -192,9 +195,10 @@ func replayVoice(cfg *config.Config, engine string, override func(string, *confi
 // writes through dryWriter, and Envoy through dryAgents, which reads the
 // registry and sends nothing. With no Dispatch client it declares no
 // Dispatch reads or writes, and with no concierge.envoy_url no agents, as
-// the unit does.
-func replayFunctions(cfg *config.Config, log *replayLog, records tools.Records, store tools.Store, state tools.StateReader, speak tools.Speaker) (*tools.Set, error) {
-	c := &tools.Config{Store: store, State: state, Speak: speak}
+// the unit does. Its act runner logs through logf, the replay's redacted
+// output (nil: as the unit logs).
+func replayFunctions(cfg *config.Config, log *replayLog, records tools.Records, store tools.Store, state tools.StateReader, speak tools.Speaker, logf func(string, ...any)) (*tools.Set, error) {
+	c := &tools.Config{Store: store, State: state, Speak: speak, Logf: logf}
 	if records != nil {
 		c.Records, c.Writer = records, dryWriter{log: log}
 	}

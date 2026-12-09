@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1122,4 +1124,54 @@ func TestTheReplayNeedsTheRoomsAudio(t *testing.T) {
 			t.Fatalf("exit %d, stdout %q, stderr %q; want it past the refusal, to UNKNOWN for an empty corpus", got.code, got.stdout, got.stderr)
 		}
 	})
+}
+
+// failingSpeaker is the read-back speaker in the loop log test: it fails
+// every sentence with err.
+type failingSpeaker struct{ err error }
+
+func (s failingSpeaker) Say(context.Context, string) (monoclock.Stamp, error) {
+	return monoclock.Stamp{}, s.err
+}
+
+// TestTheLoopAndItsActsLogThroughTheReplaysRedactor fails if a line the
+// exchange loop or its act runner logs during a replay goes to the process's
+// loggers, past the replay's redactor, or reaches the replay's output with a
+// secret of the config's in it. The voice fails with an error that quotes
+// the Dispatch token (the loop logs "voice: the voice failed"), and its
+// write's read-back sentence fails the same way (the act runner logs
+// "voice: act read-back"). In the same run the control: the replay's output
+// holds both lines, the token taken out.
+func TestTheLoopAndItsActsLogThroughTheReplaysRedactor(t *testing.T) {
+	_, recognizerURL := startFakeRecognizer(t)
+	configPath, _, _, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
+	keepDefaultLogger(t)
+	process := &cliOutput{}
+	log.SetOutput(process)
+	slog.SetDefault(slog.New(slog.NewTextHandler(process, nil)))
+	leak := fmt.Errorf("synthetic failure, signed in with %s", replayToken)
+	v := &replayTestVoice{script: func(c *replayTestConversation) {
+		c.emit(voice.TalkEvent{Kind: voice.Err, Err: leak, At: time.Now()})
+		c.call("file", "file_issue", `{"project":"ABC","title":"Check the tap","body":"The room asked for the tap to be checked."}`)
+	}}
+	deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of, speak: failingSpeaker{err: leak}}
+	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpus(t))
+	log.SetOutput(&cliOutput{})
+	slog.SetDefault(slog.New(slog.NewTextHandler(&cliOutput{}, nil)))
+	if report.Unknown != "" || len(v.conversations()) != 1 {
+		t.Fatalf("exit %d, unknown %q, %d conversations; stderr %q", run.code, report.Unknown, len(v.conversations()), run.stderr)
+	}
+	for _, line := range strings.Split(process.String(), "\n") {
+		if strings.Contains(line, replayToken) || strings.Contains(line, "voice: ") {
+			t.Errorf("the process's logger, past the replay's redactor, got the loop's line %q", line)
+		}
+	}
+	if strings.Contains(run.stderr+run.stdout, replayToken) {
+		t.Errorf("the replay's output holds the Dispatch token; stderr %s", run.stderr)
+	}
+	for _, want := range []string{"voice: the voice failed: synthetic failure, signed in with <redacted>", "voice: act read-back (act a1): synthetic failure, signed in with <redacted>"} {
+		if !strings.Contains(run.stderr, want) {
+			t.Errorf("the replay's output holds no %q; stderr %s", want, run.stderr)
+		}
+	}
 }
