@@ -29,7 +29,8 @@ func (s *recordingEventStore) HasSession(string) (bool, error) { return true, ni
 // TestVoiceEventsGoToWebSocketsOnlyAndHoldNoWords fails if a voice event is
 // stored, carries anything but its type, version, time, CLOCK_MONOTONIC time
 // and session id, or if the hub sends a voice event of a kind the voice
-// contract does not name.
+// contract does not name: voice_tasks_changed, the dropped question ledger's
+// (voice_tasks), included.
 func TestVoiceEventsGoToWebSocketsOnlyAndHoldNoWords(t *testing.T) {
 	store := &recordingEventStore{}
 	hub := NewHub()
@@ -37,7 +38,7 @@ func TestVoiceEventsGoToWebSocketsOnlyAndHoldNoWords(t *testing.T) {
 	ch := hub.Subscribe()
 	defer hub.Unsubscribe(ch)
 
-	kinds := []string{"voice_wake", "voice_exchange_started", "voice_answer_ready", "voice_spoken", "voice_tasks_changed", "voice_record_updated", "voice_record_erased"}
+	kinds := []string{"voice_wake", "voice_exchange_started", "voice_answer_ready", "voice_spoken", "voice_record_updated", "voice_record_erased"}
 	for _, kind := range kinds {
 		before := monotonicNow(t)
 		hub.BroadcastVoiceEvent(kind, "20261119-090000")
@@ -68,11 +69,13 @@ func TestVoiceEventsGoToWebSocketsOnlyAndHoldNoWords(t *testing.T) {
 		t.Errorf("stored %v, want no voice event stored", store.stored)
 	}
 
-	hub.BroadcastVoiceEvent("voice_transcript", "20261119-090000")
-	select {
-	case msg := <-ch:
-		t.Errorf("an unnamed voice event went out: %s", msg)
-	case <-time.After(100 * time.Millisecond):
+	for _, unnamed := range []string{"voice_transcript", "voice_tasks_changed"} {
+		hub.BroadcastVoiceEvent(unnamed, "20261119-090000")
+		select {
+		case msg := <-ch:
+			t.Errorf("an unnamed voice event went out: %s", msg)
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
 

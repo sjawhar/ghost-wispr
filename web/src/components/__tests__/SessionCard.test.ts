@@ -3,13 +3,13 @@ import type { ComponentProps } from 'svelte'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import SessionCard from '../SessionCard.svelte'
 import sessionCardSource from '../SessionCard.svelte?raw'
+import { appState, resetState } from '../../lib/state.svelte'
 import {
   RefinementStatus,
   SessionStatus,
   SummaryStatus,
   SyncState,
   SyncStatus,
-  VoiceTaskState,
   type SessionSummary,
 } from '../../lib/types'
 
@@ -30,13 +30,12 @@ const baseSession: SessionSummary = {
 type SessionCardProps = ComponentProps<typeof SessionCard>
 
 function render(
-  props: Omit<SessionCardProps, 'onRefreshSession' | 'onSegmentDeleted' | 'voiceTasks'> &
-    Partial<Pick<SessionCardProps, 'onRefreshSession' | 'onSegmentDeleted' | 'voiceTasks'>>,
+  props: Omit<SessionCardProps, 'onRefreshSession' | 'onSegmentDeleted'> &
+    Partial<Pick<SessionCardProps, 'onRefreshSession' | 'onSegmentDeleted'>>,
 ) {
   return renderSvelte(SessionCard, {
     onRefreshSession: vi.fn().mockResolvedValue(undefined),
     onSegmentDeleted: vi.fn(),
-    voiceTasks: undefined,
     ...props,
   })
 }
@@ -44,6 +43,7 @@ function render(
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.useRealTimers()
+  resetState()
 })
 
 describe('SessionCard', () => {
@@ -177,6 +177,27 @@ describe('SessionCard', () => {
     )
     const hostile = (n: number) => `<img src=x onerror="window.summaryXss = ${n}"><b>bold</b>`
     const session = { ...baseSession, title: hostile(1) }
+    appState.voiceRecord = new Map([
+      [
+        session.id,
+        {
+          exchanges: [
+            {
+              session_id: session.id,
+              exchange: 1,
+              at: '2026-11-11T10:00:00Z',
+              heard: [],
+              said: [],
+              calls: [],
+              writes: [],
+              messages: [],
+              replies: [{ id: 1, at: '2026-11-11T10:00:00Z', text: hostile(3), held: false }],
+            },
+          ],
+          error: '',
+        },
+      ],
+    ])
     const { container } = render({
       session,
       detail: {
@@ -195,19 +216,6 @@ describe('SessionCard', () => {
       },
       expanded: true,
       presets: {},
-      voiceTasks: {
-        tasks: [
-          {
-            id: 't1',
-            issue_key: 'INFRA-1',
-            holder: 'agent',
-            state: VoiceTaskState.Done,
-            asked_at: '2026-11-11T10:00:00Z',
-            answer_written: hostile(3),
-          },
-        ],
-        error: '',
-      },
       onToggle: vi.fn(),
       onLoadDetail: vi.fn(),
       onResummarize: vi.fn(),

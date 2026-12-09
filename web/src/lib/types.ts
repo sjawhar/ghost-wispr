@@ -135,16 +135,15 @@ export interface SessionDeletedEvent extends BaseEvent {
 }
 
 // What the meeting voice did, in the recording session session_id: no words.
-// voice_answer_ready, voice_spoken and voice_tasks_changed change the session's
-// questions to agents and its voice record; voice_exchange_started and
-// voice_record_updated reload the record; voice_record_erased first drops cached words.
+// voice_answer_ready, voice_spoken, voice_exchange_started and
+// voice_record_updated reload the session's voice record; voice_record_erased
+// first drops cached words.
 export interface VoiceEvent extends BaseEvent {
   type:
     | 'voice_wake'
     | 'voice_exchange_started'
     | 'voice_answer_ready'
     | 'voice_spoken'
-    | 'voice_tasks_changed'
     | 'voice_record_updated'
     | 'voice_record_erased'
   session_id: string
@@ -257,27 +256,6 @@ export interface SearchResult {
 }
 
 export type PresetMap = Record<string, string>
-
-// Where a question the voice sent an agent stands.
-export enum VoiceTaskState {
-  Working = 'working',
-  Done = 'done',
-  Cancelled = 'cancelled',
-  Replaced = 'replaced',
-}
-
-// One question the voice sent the agent that holds an issue, from GET
-// /api/sessions/{id}/voice-tasks. answer_written is the agent's own text.
-export interface VoiceTask {
-  id: string
-  issue_key: string
-  holder: string
-  state: VoiceTaskState
-  asked_at: string
-  // When the voice spoke the answer; absent until it does.
-  spoken_at?: string
-  answer_written: string
-}
 
 // What the room or the voice said in an exchange of the voice record. held:
 // the answer waits for the room to ask for it.
