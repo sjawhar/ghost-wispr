@@ -14,19 +14,17 @@ import (
 	"strings"
 	"time"
 
-	"google.golang.org/genai"
-
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
-	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/llm"
 )
 
-// replayCorpus is the requests a replay checks and the agents' recorded
-// replies it plays. It holds a company's words, so it is kept outside the
-// repository.
+// replayCorpus is the requests a replay checks. It holds a company's words,
+// so it is kept outside the repository. The agents' recorded replies come
+// with --replies (readReplies), and a corpus that carries replies is
+// refused, so none is read as delivered when it was not.
 type replayCorpus struct {
 	Requests []corpusRequest `json:"requests"`
-	Replies  []corpusReply   `json:"replies"`
+	Replies  json.RawMessage `json:"replies"`
 }
 
 // corpusRequest is one request the room made of Wispr: its recorder session,
@@ -46,7 +44,7 @@ type corpusRequest struct {
 	Note     string          `json:"note"`
 }
 
-// corpusOutcome is one outcome a request accepts: an act of a kind to a
+// corpusOutcome is one outcome a request accepts: an act of a function to a
 // target, a held answer spoken, nothing said, or an answer said.
 type corpusOutcome struct {
 	Act        string        `json:"act,omitempty"`
@@ -66,8 +64,8 @@ type corpusTarget struct {
 }
 
 // corpusReply is an agent's real reply of the meeting: its recorder session,
-// when it arrived, the issue its question named, the replying session, and
-// its text.
+// when it arrived, on the recording's clock, the issue its question named,
+// the replying session, and its text.
 type corpusReply struct {
 	Session string    `json:"session"`
 	At      time.Time `json:"at"`
@@ -79,15 +77,12 @@ type corpusReply struct {
 // readCorpus reads and checks the corpus at path; any field it does not know
 // is refused, so a misspelt one is never read as absent.
 func readCorpus(path string) (*replayCorpus, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
+	var corpus replayCorpus
+	if err := decodeStrict(path, &corpus); err != nil {
 		return nil, err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	var corpus replayCorpus
-	if err := decoder.Decode(&corpus); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+	if replies := bytes.TrimSpace(corpus.Replies); len(replies) > 0 && !bytes.Equal(replies, []byte("null")) && !bytes.Equal(replies, []byte("[]")) {
+		return nil, fmt.Errorf("%s holds replies: a replay delivers the replies of --replies FILE, which may be this file", path)
 	}
 	seen := map[string]bool{}
 	for i := range corpus.Requests {
@@ -107,12 +102,44 @@ func readCorpus(path string) (*replayCorpus, error) {
 			}
 		}
 	}
-	for i, r := range corpus.Replies {
+	return &corpus, nil
+}
+
+// readReplies reads and checks the replies at path: {"replies": [...]}, as
+// a corpus carried them; any other member is ignored, so a corpus file can
+// be given as its replies.
+func readReplies(path string) ([]corpusReply, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var file struct {
+		Replies []corpusReply `json:"replies"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	for i, r := range file.Replies {
 		if r.Session == "" || r.At.IsZero() || r.From == "" || r.Text == "" {
 			return nil, fmt.Errorf("%s: reply %d needs a session, an at, a from and a text", path, i+1)
 		}
 	}
-	return &corpus, nil
+	return file.Replies, nil
+}
+
+// decodeStrict decodes the JSON document at path into v, refusing a field v
+// does not know.
+func decodeStrict(path string, v any) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(v); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
 }
 
 // check refuses an outcome that is not exactly one kind, or a target that
@@ -212,13 +239,17 @@ func ownSegments(requests []*corpusRequest, sessions []*replaySession) (owned ma
 	return owned, unknown, nil
 }
 
-// requestSpans is each request's span on the playback's clock, for the
+// requestSpanMax is how long after its to a request owns what happened, on
+// the recording's clock, unless the next request of its session begins
+// sooner.
+const requestSpanMax = 60 * time.Second
+
+// requestSpans is each request's span on the replay's clock, for the
 // requests whose first segment played: from when its first owned segment's
-// first result played, until the earliest of the next request of its
-// session beginning, its deadline (its to plus requestSpanMax, a time of the
-// recording's clock mapped as every other is), and its session's replay end
-// (its last final plus the tail, as mapped): nothing after its own meeting
-// is its.
+// audio played, until the earliest of the next request of its session
+// beginning, its deadline (its to plus requestSpanMax, a time of the
+// recording's clock), and its session's playback end: nothing after its own
+// meeting is its.
 func requestSpans(requests []*corpusRequest, owned map[*corpusRequest][]int, plans map[string]*replayPlan) map[*corpusRequest][2]time.Time {
 	spans := map[*corpusRequest][2]time.Time{}
 	for _, req := range requests {
@@ -227,7 +258,7 @@ func requestSpans(requests []*corpusRequest, owned map[*corpusRequest][]int, pla
 			continue
 		}
 		first := owned[req][0]
-		from, to := p.resultAt(first), p.wall(req.To.Add(requestSpanMax))
+		from, to := p.saidAt(first), p.wall(req.To.Add(requestSpanMax))
 		if end := p.start.Add(p.end()); end.Before(to) {
 			to = end
 		}
@@ -235,7 +266,7 @@ func requestSpans(requests []*corpusRequest, owned map[*corpusRequest][]int, pla
 			if other == req || other.Session != req.Session || len(owned[other]) == 0 || owned[other][0] <= first {
 				continue
 			}
-			if at := p.resultAt(owned[other][0]); at.Before(to) {
+			if at := p.saidAt(owned[other][0]); at.Before(to) {
 				to = at
 			}
 		}
@@ -248,21 +279,21 @@ func requestSpans(requests []*corpusRequest, owned map[*corpusRequest][]int, pla
 }
 
 // requestRun is what the replay saw in one request's span, from (inclusive)
-// to (exclusive), on the playback's clock, as the code check and the judge
-// read it: the dry sends, the registry lookups, the ledger's tasks of its
-// session and the texts the voice was given. Each list may hold more than
+// to (exclusive), on the replay's clock, as the code check and the judge
+// read it: the dry sends and publishes, the registry reads, the dry
+// Dispatch writes, and the voice's speeches. Each list may hold more than
 // the span.
 type requestRun struct {
 	from, to time.Time
 	sends    []envoySend
 	lookups  []envoyLookup
-	tasks    []storage.VoiceTask
+	writes   []dispatchWrite
 	spoken   []spokenText
 }
 
 func (r *requestRun) holds(t time.Time) bool { return !t.Before(r.from) && t.Before(r.to) }
 
-// played are the texts of the span the speaker played a frame of.
+// played are the speeches of the span the speaker played a frame of.
 func (r *requestRun) played() []string {
 	var texts []string
 	for _, s := range r.spoken {
@@ -280,8 +311,8 @@ type verdict struct {
 }
 
 // codeCheck marks a request useful when one outcome it accepts holds in its
-// span, read from the ledger and the recorded calls, never from the
-// Concierge's internals.
+// span, read from the dry acts and the speaker, never from the voice's
+// internals.
 func codeCheck(req *corpusRequest, run *requestRun) verdict {
 	var failed []string
 	for i := range req.Outcomes {
@@ -295,45 +326,35 @@ func codeCheck(req *corpusRequest, run *requestRun) verdict {
 	return verdict{Why: strings.Join(failed, "; ")}
 }
 
+// replayUnmeasured says, for the header, which outcomes the code check
+// cannot match.
+const replayUnmeasured = "speak_held cannot match: the voice is told a held answer as context, and the code check cannot tell which held answer a speech says; the judge reads it"
+
 // outcomeHolds reports whether o holds in the run's span, and why or why
-// not. Speech is what the speaker played: a text synthesised and never
-// played was not said.
+// not. Speech is what the speaker played: words the voice said and the
+// speaker never played were not said.
 func (r *requestRun) outcomeHolds(o *corpusOutcome) (bool, string) {
 	played := r.played()
 	switch {
 	case o.SayNothing:
 		if len(played) == 0 {
-			return true, "no text was played in its span"
+			return true, "no speech was played in its span"
 		}
 		return false, "it played " + strings.Join(played, ", ")
 	case o.Answer:
 		if len(played) > 0 {
 			return true, "it played " + strings.Join(played, ", ")
 		}
-		return false, "no text was played in its span"
+		return false, "no speech was played in its span"
 	case o.SpeakHeld != nil:
-		return r.heldSpoken(o.SpeakHeld)
+		return false, "not measured: " + replayUnmeasured
 	}
 	return r.actHolds(o)
 }
 
-// heldSpoken reports whether a task of target's issue, or to its session,
-// was spoken in the span.
-func (r *requestRun) heldSpoken(target *corpusTarget) (bool, string) {
-	key := strings.ToUpper(target.Issue)
-	for i := range r.tasks {
-		task := &r.tasks[i]
-		if task.SpokenAt == nil || !r.holds(*task.SpokenAt) {
-			continue
-		}
-		if (key != "" && task.IssueKey == key) || (target.Session != "" && task.Holder == "session:"+target.Session) {
-			return true, fmt.Sprintf("the answer of task %s (%s) was spoken", task.ID, task.IssueKey)
-		}
-	}
-	return false, "no held answer of " + target.String() + " was spoken in its span"
-}
-
-// actHolds reports whether an act of o's kind reached o's target in the span.
+// actHolds reports whether an act of o's function reached o's target in the
+// span: a dry send or publish (ask_agent, tell_agent, undo), or a dry
+// Dispatch write (file_issue, comment, put_notes, ask_person, undo).
 func (r *requestRun) actHolds(o *corpusOutcome) (bool, string) {
 	var acts []string
 	for i := range r.sends {
@@ -343,20 +364,25 @@ func (r *requestRun) actHolds(o *corpusOutcome) (bool, string) {
 		}
 		acts = append(acts, send.act()+" to "+send.Target)
 		if send.act() == o.Act && r.reaches(send, o.Target) {
-			return true, fmt.Sprintf("a dry %s to %s", send.act(), send.Target)
+			return true, fmt.Sprintf("a dry %s %s to %s", send.act(), send.kind(), send.Target)
+		}
+	}
+	for i := range r.writes {
+		write := &r.writes[i]
+		if !r.holds(write.At) {
+			continue
+		}
+		acts = append(acts, write.Name+" to "+write.Target)
+		if write.Name == o.Act && o.Target.Issue != "" && strings.EqualFold(write.Target, o.Target.Issue) {
+			return true, fmt.Sprintf("a dry %s write to %s", write.Name, write.Target)
 		}
 	}
 	why := "no act in its span"
 	if len(acts) > 0 {
-		why = "its span's sends were " + strings.Join(acts, ", ")
+		why = "its span's acts were " + strings.Join(acts, ", ")
 	}
-	switch {
-	case o.Act == "tell_agent" && o.Target.Role == "":
+	if o.Act == "tell_agent" {
 		why += "; no tell_agent reached the target"
-	case o.Target.Role != "":
-		why += "; and no role publish can be recorded: the Concierge publishes to no role yet"
-	case o.Act != "ask_agent" && o.Act != "tell_agent":
-		why += "; and the replay records no act of kind " + o.Act + " yet"
 	}
 	return false, why
 }
@@ -365,23 +391,21 @@ func (r *requestRun) actHolds(o *corpusOutcome) (bool, string) {
 // is not ABC-12.
 var issueKeys = regexp.MustCompile(`\b[A-Z][A-Z0-9]*-[0-9]+\b`)
 
-// reaches reports whether send went to target: an issue its ledger task
-// names, or, for a task that names none, that its text names as a whole key;
-// a session by id; or a session whose registry title, as known when the send
-// began (envoySend.Title), holds the title's words.
+// reaches reports whether send went to target: an issue its text names as a
+// whole key; a session by id; a session whose registry title, as known when
+// the send began (envoySend.Title), holds the title's words; or a role, by
+// its publish.
 func (r *requestRun) reaches(send *envoySend, target *corpusTarget) bool {
 	switch {
 	case target.Issue != "":
-		key := strings.ToUpper(target.Issue)
-		if i := slices.IndexFunc(r.tasks, func(t storage.VoiceTask) bool { return t.ID == send.EventID }); i >= 0 && r.tasks[i].IssueKey != "" {
-			return r.tasks[i].IssueKey == key
-		}
-		return slices.Contains(issueKeys.FindAllString(strings.ToUpper(send.Text), -1), key)
+		return slices.Contains(issueKeys.FindAllString(strings.ToUpper(send.Text), -1), strings.ToUpper(target.Issue))
 	case target.Session != "":
-		return send.Target == target.Session
+		return send.Role == "" && send.Target == target.Session
 	case target.Title != "":
 		title := strings.ToLower(send.Title)
-		return send.TitleRead && title != "" && strings.Contains(title, strings.ToLower(target.Title))
+		return send.Role == "" && send.TitleRead && title != "" && strings.Contains(title, strings.ToLower(target.Title))
+	case target.Role != "":
+		return send.Role == target.Role
 	}
 	return false
 }
@@ -424,7 +448,7 @@ func usefulOf(code verdict, judge *judgeReport) bool {
 
 // judgePrompt is what the judge is: a reader of one request and what Wispr
 // did with it.
-const judgePrompt = `You judge a meeting voice named Wispr on one request the room made of it. You get the room's words, the two minutes of transcript before them, what Wispr said and when (and whether the speaker played it whole, cut it, or never played it), what it did (its Dispatch reads and its Envoy calls, which were not sent), the outcomes the request accepts, the facts a useful answer holds, and a note on what useful means for this request. Mark it useful only when what Wispr said or did gives the room what it asked for: one of the accepted outcomes, and, where it answers, the facts. Answer only with the JSON object {"useful": true or false, "why": "one sentence"}.`
+const judgePrompt = `You judge a meeting voice named Wispr on one request the room made of it. You get the room's words, the two minutes of transcript before them, what Wispr said and when (and whether the speaker played it whole, cut it, or never played it), what it did (its Dispatch reads, and its Dispatch writes and Envoy messages, which were not sent), the outcomes the request accepts, the facts a useful answer holds, and a note on what useful means for this request. Mark it useful only when what Wispr said or did gives the room what it asked for: one of the accepted outcomes, and, where it answers, the facts. Answer only with the JSON object {"useful": true or false, "why": "one sentence"}.`
 
 // judgeSchema is the fixed shape of the judge's answer.
 var judgeSchema = map[string]any{
@@ -438,13 +462,9 @@ var judgeSchema = map[string]any{
 }
 
 // replayJudge is the model judge, of another maker than the Concierge's
-// model, built from the config's providers as cmd/ear-corpus builds its
-// judge.
-type replayJudge struct {
-	generator   concierge.Generator
-	model       string
-	temperature *float32
-}
+// model, built from the config's providers as the unit's text clients are
+// (llm.NewClient).
+type replayJudge struct{ client llm.Client }
 
 // judgeInput is what the judge reads of one request, as the report writes it.
 type judgeInput struct {
@@ -487,7 +507,7 @@ func makerOf(model string) (string, bool) {
 // newReplayJudge builds the judge on ref, a provider/model of cfg. It refuses
 // a model whose maker it cannot tell, the judge's or the Concierge's (it
 // fails closed), and one the Concierge's model's maker also makes.
-func newReplayJudge(ctx context.Context, cfg *config.Config, ref string) (*replayJudge, error) {
+func newReplayJudge(cfg *config.Config, ref string) (*replayJudge, error) {
 	judged, err := cfg.ResolveModel(config.RoleConcierge, cfg.Concierge.Model)
 	if err != nil {
 		return nil, err
@@ -507,24 +527,18 @@ func newReplayJudge(ctx context.Context, cfg *config.Config, ref string) (*repla
 	case judgeMaker == conciergeMaker:
 		return nil, fmt.Errorf("the judge %s and the Concierge's model %s are both of the maker %s; judge with another maker's", ref, cfg.Concierge.Model, judgeMaker)
 	}
-	p, _, err := unitProviders.of(cfg).Model(cfg, config.RoleConcierge, ref)
+	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleConcierge, ref)
 	if err != nil {
 		return nil, err
 	}
 	if err := p.Ready(); err != nil {
 		return nil, err
 	}
-	generator, err := concierge.NewGenerator(ctx, p)
+	client, err := llm.NewClient(p, model)
 	if err != nil {
 		return nil, err
 	}
-	j := &replayJudge{generator: generator, model: m.Model}
-	// 0, so a request gets the same verdict each run, but none on an OpenAI
-	// API provider, whose reasoning models refuse any but 1 (cmd/ear-corpus).
-	if m.Config.API != config.APIOpenAI {
-		j.temperature = genai.Ptr[float32](0)
-	}
-	return j, nil
+	return &replayJudge{client: client}, nil
 }
 
 // judge asks the judge about in, and returns its verdict. An answer that is
@@ -552,31 +566,15 @@ func (j *replayJudge) judge(ctx context.Context, in *judgeInput) (verdict, error
 	section("The outcomes the request accepts (JSON)", []string{string(outcomes)})
 	section("The facts a useful answer holds", in.Facts)
 	section("What useful means here", []string{in.Note})
-	request := &genai.GenerateContentConfig{
-		SystemInstruction:  genai.NewContentFromText(judgePrompt, genai.RoleUser),
-		Temperature:        j.temperature,
-		ResponseMIMEType:   "application/json",
-		ResponseJsonSchema: judgeSchema,
-	}
-	var answer strings.Builder
-	for response, err := range j.generator.GenerateContentStream(ctx, j.model, []*genai.Content{genai.NewContentFromText(b.String(), genai.RoleUser)}, request) {
-		if err != nil {
-			return verdict{}, quietModelError(err)
-		}
-		if response == nil || len(response.Candidates) == 0 || response.Candidates[0].Content == nil {
-			continue
-		}
-		for _, part := range response.Candidates[0].Content.Parts {
-			if !part.Thought {
-				answer.WriteString(part.Text)
-			}
-		}
+	answer, err := j.client.CompleteJSON(ctx, []llm.Message{{Role: "system", Content: judgePrompt}, {Role: "user", Content: b.String()}}, judgeSchema)
+	if err != nil {
+		return verdict{}, quietModelError(err)
 	}
 	var got struct {
 		Useful *bool  `json:"useful"`
 		Why    string `json:"why"`
 	}
-	decoder := json.NewDecoder(strings.NewReader(answer.String()))
+	decoder := json.NewDecoder(bytes.NewReader(answer))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&got); err != nil || got.Useful == nil {
 		return verdict{}, errors.New(`the judge's answer is not {"useful": true|false, "why": "..."}`)
@@ -592,19 +590,12 @@ func (j *replayJudge) judge(ctx context.Context, in *judgeInput) (verdict, error
 	return verdict{Useful: *got.Useful, Why: got.Why}, nil
 }
 
-// quietModelError is a model error without the server's message, which may
-// quote the request: an API error keeps its code and status, and a transport
-// error loses the URL, which can hold a key.
+// quietModelError is a model error without a URL, which can hold a key: a
+// transport error loses it. The text clients' own errors keep none of the
+// provider's words (providererr).
 func quietModelError(err error) error {
-	var refused genai.APIError
-	var refusedPointer *genai.APIError
 	var transport *url.Error
-	switch {
-	case errors.As(err, &refused):
-		return fmt.Errorf("the model answered %d %s", refused.Code, refused.Status)
-	case errors.As(err, &refusedPointer):
-		return fmt.Errorf("the model answered %d %s", refusedPointer.Code, refusedPointer.Status)
-	case errors.As(err, &transport):
+	if errors.As(err, &transport) {
 		return transport.Err
 	}
 	return err

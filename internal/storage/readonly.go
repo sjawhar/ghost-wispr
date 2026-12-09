@@ -51,6 +51,11 @@ func (r ReadOnly) RefinementRecordingSources(sessionID string) ([]RefinementReco
 	return refinementRecordingSources(r.db, sessionID)
 }
 
+// PastMeetings is SQLiteStore.PastMeetings.
+func (r ReadOnly) PastMeetings(query string, limit int) ([]PastMeeting, error) {
+	return readPastMeetings(r.db, query, limit)
+}
+
 // RecordingCut is a span a segment deletion cut out of a recording: Start to
 // End seconds of the recording as it was just before the cut. Complete says
 // the recording on disk has been spliced; until then it may hold the span.
