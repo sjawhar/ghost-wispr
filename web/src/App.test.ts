@@ -271,7 +271,6 @@ describe('App', () => {
       '/api/sessions?date=2026-12-03': [session],
       '/api/sessions/s1': { session, segments: [] },
       '/api/sessions/s1/voice-tasks': [],
-      '/api/sessions/s1/joined-agents': [],
       [url]: [exchange],
     }
     const fetchMock = stubUnit(rules, {}, unit)

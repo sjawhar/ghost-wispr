@@ -23,6 +23,89 @@ import (
 // a fake voice record, the real Tap and a real audio.Output on a paced fake
 // device.
 
+// testWait bounds every wait of a test for something the loop does on a
+// goroutine of its own.
+const testWait = 2 * time.Second
+
+// eventually fails if cond does not become true within testWait.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(testWait)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// never fails if cond becomes true within d.
+func never(t *testing.T, what string, d time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if cond() {
+			t.Fatalf("%s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// waitFor fails if ch does not close within testWait.
+func waitFor(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(testWait):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// timingLine is one timing event as the loop reported it.
+type timingLine struct {
+	event, sessionID string
+	at               monoclock.Stamp
+	kv               []any
+}
+
+// pacedDevice takes each frame as fast as a 48 kHz device plays it.
+type pacedDevice struct{}
+
+func (*pacedDevice) Write(frame []int16) error {
+	time.Sleep(time.Duration(len(frame)) * time.Second / 48000)
+	return nil
+}
+func (*pacedDevice) Drop() (int, error) { return 0, nil }
+func (*pacedDevice) Close() error       { return nil }
+
+// fakeWaitingLight records each On and Off of LED 2.
+type fakeWaitingLight struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (l *fakeWaitingLight) On()  { l.record("on") }
+func (l *fakeWaitingLight) Off() { l.record("off") }
+
+func (l *fakeWaitingLight) record(call string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, call)
+}
+
+// lit reports whether the light's last call was On.
+func (l *fakeWaitingLight) lit() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.calls) > 0 && l.calls[len(l.calls)-1] == "on"
+}
+
+func (l *fakeWaitingLight) callsCopy() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.calls)
+}
+
 // loopBase is the test clock's start.
 var loopBase = time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
 
@@ -837,6 +920,9 @@ type loopRig struct {
 	rec   *fakeLoopRecorder
 	tap   *Tap
 	out   *audio.Output
+	// onAudible, set by a change, stands for the Output's audible events,
+	// which the paced device cannot give (loopOptions.onAudible).
+	onAudible func(func(audio.AudibleEvent)) (remove func())
 
 	mu       sync.Mutex
 	enabled  bool
@@ -861,7 +947,7 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 		t: t, clock: newFakeLoopClock(), voice: newFakeTalkVoice(keeps), tools: newFakeLoopTools(), rec: &fakeLoopRecorder{},
 		tap: NewTap(), enabled: true, session: "sess-1", seq: 1, starts: map[uint64]string{1: "sess-1"},
 	}
-	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &reviewPacedDevice{}, 48000, nil }})
+	r.out = audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &pacedDevice{}, 48000, nil }})
 	t.Cleanup(func() { _ = r.out.Close() })
 	remove := r.out.OnSpeech(func(e audio.SpeechEvent) {
 		r.speechMu.Lock()
@@ -895,7 +981,7 @@ func newLoopRig(t *testing.T, keeps bool, change func(*LoopConfig, *loopRig)) *l
 	if change != nil {
 		change(cfg, r)
 	}
-	r.l = newLoop(cfg, loopOptions{after: r.clock.AfterFunc, logf: r.logf})
+	r.l = newLoop(cfg, loopOptions{after: r.clock.AfterFunc, logf: r.logf, onAudible: r.onAudible})
 	t.Cleanup(r.l.Close)
 	return r
 }

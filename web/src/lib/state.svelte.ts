@@ -1,9 +1,8 @@
-import { fetchJoinedAgents, fetchVoiceRecord, fetchVoiceTasks, requestErrorMessage } from './api'
+import { fetchVoiceRecord, fetchVoiceTasks, requestErrorMessage } from './api'
 import { ComponentStatus as ComponentStatusValue, SummaryStatus } from './types'
 import type {
   CallStatus,
   ComponentStatusEvent,
-  JoinedAgent,
   LiveTranscriptEvent,
   PresetMap,
   SessionDetailResponse,
@@ -39,12 +38,6 @@ export type SessionVoiceRecord = {
   error: string
 }
 
-// A session's joined agents as last read, and why the last read failed.
-export type SessionJoinedAgents = {
-  agents: JoinedAgent[]
-  error: string
-}
-
 type AppState = {
   connected: boolean
   paused: boolean
@@ -63,8 +56,6 @@ type AppState = {
   voiceTasks: Map<string, SessionVoiceTasks>
   // By session, the meeting voice's record, once the tab has read it.
   voiceRecord: Map<string, SessionVoiceRecord>
-  // By session, the agents that joined its meeting, once the tab read them.
-  joinedAgents: Map<string, SessionJoinedAgents>
   dates: string[]
   warnings: string[]
   notices: string[]
@@ -90,7 +81,6 @@ export const appState = $state<AppState>({
   sessionDetails: new Map(),
   voiceTasks: new Map(),
   voiceRecord: new Map(),
-  joinedAgents: new Map(),
   dates: [],
   warnings: [],
   notices: [],
@@ -111,8 +101,6 @@ const summaryDeletionTimes = new Map<string, number>()
 const voiceTaskReads = new Map<string, number>()
 // By session, the number of the latest read of its voice record.
 const voiceRecordReads = new Map<string, number>()
-// By session, the number of the latest read of its joined agents.
-const joinedAgentReads = new Map<string, number>()
 
 export function getTodaysSessions(): SessionSummary[] {
   const today = new Date().toISOString().slice(0, 10)
@@ -130,14 +118,11 @@ export function setConnected(connected: boolean): void {
         { ...held, seq: undefined },
       ]),
     )
-    // A join, a leave, an answer or an exchange while this page was not
-    // connected never reached it: every session whose agents, questions or
-    // voice record this tab read reads them again. The socket's open and the
-    // server's connection frame, which it sends once it hears the unit's
-    // events, both come here, and only the later read is shown.
-    for (const sessionID of joinedAgentReads.keys()) {
-      void loadJoinedAgents(sessionID)
-    }
+    // An answer or an exchange while this page was not connected never
+    // reached it: every session whose questions or voice record this tab
+    // read reads them again. The socket's open and the server's connection
+    // frame, which it sends once it hears the unit's events, both come here,
+    // and only the later read is shown.
     for (const sessionID of voiceTaskReads.keys()) {
       void loadVoiceTasks(sessionID)
     }
@@ -277,32 +262,6 @@ export async function loadVoiceRecord(sessionID: string): Promise<void> {
   const voiceRecord = new Map(appState.voiceRecord)
   voiceRecord.set(sessionID, next)
   appState.voiceRecord = voiceRecord
-}
-
-// loadJoinedAgents reads the agents that joined the session's meeting. Only
-// the latest read is shown, and none of a session this tab removed. A failed
-// read keeps the agents shown and says why.
-export async function loadJoinedAgents(sessionID: string): Promise<void> {
-  if (removedSessions.has(sessionID)) {
-    return
-  }
-  const read = (joinedAgentReads.get(sessionID) ?? 0) + 1
-  joinedAgentReads.set(sessionID, read)
-  let next: SessionJoinedAgents
-  try {
-    next = { agents: await fetchJoinedAgents(sessionID), error: '' }
-  } catch (error) {
-    next = {
-      agents: appState.joinedAgents.get(sessionID)?.agents ?? [],
-      error: requestErrorMessage(error),
-    }
-  }
-  if (joinedAgentReads.get(sessionID) !== read || removedSessions.has(sessionID)) {
-    return
-  }
-  const joinedAgents = new Map(appState.joinedAgents)
-  joinedAgents.set(sessionID, next)
-  appState.joinedAgents = joinedAgents
 }
 
 // The server has removed the selected timed occurrence and queued a fresh
@@ -514,14 +473,6 @@ export function applyEvent(event: WebSocketEvent): void {
         void loadVoiceRecord(event.session_id)
       }
       return
-    // An agent joined or left: a session whose agents this tab read reads
-    // them again.
-    case 'agent_joined':
-    case 'agent_left':
-      if (joinedAgentReads.has(event.session_id)) {
-        void loadJoinedAgents(event.session_id)
-      }
-      return
     default:
       return
   }
@@ -569,13 +520,11 @@ export function resetState(): void {
   summaryDeletionTimes.clear()
   voiceTaskReads.clear()
   voiceRecordReads.clear()
-  joinedAgentReads.clear()
   removedSessions.clear()
   appState.sessionsByDate = new Map()
   appState.sessionDetails = new Map()
   appState.voiceTasks = new Map()
   appState.voiceRecord = new Map()
-  appState.joinedAgents = new Map()
   appState.dates = []
   appState.activeSessionId = ''
   appState.activeSessionStartedAt = 0
@@ -623,11 +572,6 @@ export function removeSession(sessionId: string): void {
     const nextVoiceRecord = new Map(appState.voiceRecord)
     nextVoiceRecord.delete(sessionId)
     appState.voiceRecord = nextVoiceRecord
-  }
-  if (appState.joinedAgents.has(sessionId)) {
-    const nextJoinedAgents = new Map(appState.joinedAgents)
-    nextJoinedAgents.delete(sessionId)
-    appState.joinedAgents = nextJoinedAgents
   }
   appState.componentStatuses = Object.fromEntries(
     Object.entries(appState.componentStatuses).filter(([, s]) => s.sessionId !== sessionId),

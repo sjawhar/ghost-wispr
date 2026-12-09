@@ -9,9 +9,8 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-// The tests here bind an exchange to its recording session (ported from the
-// Supervisor's, whose copies are TestSupervisor…), and give each function
-// call its exchange, its heard text and its record.
+// The tests here bind an exchange to its recording session, and give each
+// function call its exchange, its heard text and its record.
 
 // unsentHas reports whether the open exchange holds a timing line of event
 // for its session.

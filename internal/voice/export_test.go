@@ -21,7 +21,7 @@ func NewLoopOn(c *LoopConfig, clock *LoopClock) *Loop {
 }
 
 // PacedDevice takes each frame as fast as a 48 kHz device plays it.
-type PacedDevice = reviewPacedDevice
+type PacedDevice = pacedDevice
 
 // The loop's waits, and what it tells a voice.
 const (

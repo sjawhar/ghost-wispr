@@ -55,7 +55,7 @@ func TestCommittedRecorderErrorRedeliveryAnnouncesOneReply(t *testing.T) {
 		{name: "reread fails", failReread: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := conciergeStore(t)
+			db := voiceStore(t)
 			if err := db.CreateSession("meeting", time.Now()); err != nil {
 				t.Fatal(err)
 			}

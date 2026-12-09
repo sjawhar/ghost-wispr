@@ -296,7 +296,7 @@ func TestActErrorSoundWithoutDeviceTimingHasNoAudibleEnd(t *testing.T) {
 	slog.SetDefault(slog.New(handler))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
-		return &reviewPacedDevice{}, 48000, nil
+		return &pacedDevice{}, 48000, nil
 	}})
 	t.Cleanup(func() { _ = out.Close() })
 	ends := make(chan audio.SpeechEvent, 1)

@@ -33,9 +33,6 @@ const (
 // PCM16 at 24 kHz mono as base64 inline data, one server-sent event at a
 // time. Each event is decoded once, straight into the audio it carries, and
 // names the model that spoke in modelVersion (StreamModel).
-//
-// Gemini is a Connector: a Session warms its way to the provider as it
-// opens, so the first Say pays neither the sign-in nor the TLS dial.
 type Gemini struct {
 	httpEngine
 	endpoint string
@@ -78,9 +75,6 @@ func (g *Gemini) Model() string { return g.model }
 func (*Gemini) Format() audio.AudioFormat {
 	return audio.AudioFormat{SampleRate: geminiRate, Channels: 1, Encoding: audio.EncodingPCM16}
 }
-
-// Connect warms the Session's way to the provider (httpEngine.connect).
-func (g *Gemini) Connect(context.Context) (Conn, error) { return g.connect(g.Stream), nil }
 
 type geminiRequest struct {
 	Contents         []geminiContent        `json:"contents"`

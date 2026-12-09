@@ -39,7 +39,9 @@ func envoyPublishingOn(cfg *config.Config) bool {
 }
 
 // recoverStaleSessions ends the sessions a previous run left active
-// (storage.SQLiteStore.RecoverStaleSessions), and cancels their questions.
+// (storage.SQLiteStore.RecoverStaleSessions), which ends their held results
+// in the same write, as a session end does while the unit runs: a result that
+// came for a meeting that is over is never announced in a later one.
 // With Envoy events on, each end queues its session_ended event in the same
 // write: a stop before publishRecoveredEnds sends it leaves it for the next
 // start's sweep, which would otherwise never learn of the end, since the
@@ -56,7 +58,6 @@ func recoverStaleSessions(store *storage.SQLiteStore, cfg *config.Config) []stri
 	}
 	if len(ids) > 0 {
 		log.Printf("recovered %d stale session(s): %v", len(ids), ids)
-		cancelRecoveredQuestions(store, ids)
 	}
 	return ids
 }

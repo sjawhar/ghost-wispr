@@ -74,15 +74,15 @@ func (s *closeTracked) Close(ctx context.Context) error {
 	return s.Session.Close(ctx)
 }
 
-// TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown fails if the
-// shutdown of the Envoy lifetime waits past its deadline while a NATS reconnect's
+// TestAnEnvoyResumeWriteDoesNotHoldTheShutdown fails if the shutdown of the
+// Envoy lifetime waits past its deadline while a NATS reconnect's
 // registration writes the resume point to the real store, whose only
 // connection another holds: the write waits for the connection and sees no
 // cancel, and main could not reach closeStore. It also fails if the
 // shutdown, its deadline already past, returns without closing the open
 // session. The control lets the write land first. From review 6006047326 of
 // #132.
-func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) {
+func TestAnEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) {
 	for _, held := range []bool{false, true} {
 		name := "control: the resume write lands first"
 		if held {
@@ -90,7 +90,7 @@ func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) 
 		}
 		t.Run(name, func(t *testing.T) {
 			natsURL, connections := localNATS(t)
-			store := conciergeStore(t)
+			store := voiceStore(t)
 			// The reconnect's registration, the second, notes the store's
 			// waits as it answers: its resume write comes after the answer,
 			// so a wait past that count is the resume write's.
@@ -181,9 +181,12 @@ func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) 
 	}
 }
 
-func TestEnvoyStopClosesSessionWhenBeforeCloseIsBlocked(t *testing.T) {
+// TestEnvoyStopDeregistersTheSession fails if the stop of the unit's Envoy
+// session does not deregister it at Envoy, naming its instance, within the
+// stop's deadline.
+func TestEnvoyStopDeregistersTheSession(t *testing.T) {
 	natsURL, _ := localNATS(t)
-	deleted := make(chan string, 1)
+	deleted := make(chan string, 2)
 	listener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			deleted <- r.URL.Query().Get("client_instance_id")
@@ -199,11 +202,8 @@ func TestEnvoyStopClosesSessionWhenBeforeCloseIsBlocked(t *testing.T) {
 		return envoy.OpenSession(ctx, l, &local)
 	}
 	opened := make(chan struct{})
-	entered, release := make(chan struct{}), make(chan struct{})
-	defer close(release)
 	stop, err := startEnvoySession(context.Background(), listener.URL, envoy.EnvoyState{SessionID: "close-test"}, discardLogger, nil,
-		func(envoySession) { close(opened) },
-		func(context.Context) { close(entered); <-release })
+		func(envoySession) { close(opened) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,31 +212,21 @@ func TestEnvoyStopClosesSessionWhenBeforeCloseIsBlocked(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("control: session did not open")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	stopped := make(chan struct{})
 	go func() { defer close(stopped); stop(ctx) }()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("control: beforeClose did not start")
-	}
-	select {
-	case <-stopped:
-	case <-time.After(2 * time.Second):
-		t.Fatal("beforeClose held the stop past its deadline")
-	}
 	select {
 	case instance := <-deleted:
 		if instance == "" {
 			t.Error("DELETE did not identify the closing instance")
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("session was not deregistered while beforeClose was blocked")
+		t.Fatal("the stop did not deregister the session")
 	}
 	select {
-	case <-deleted:
+	case <-stopped:
 	case <-time.After(5 * time.Second):
-		t.Fatal("session cleanup did not finish")
+		t.Fatal("the stop did not return")
 	}
 }

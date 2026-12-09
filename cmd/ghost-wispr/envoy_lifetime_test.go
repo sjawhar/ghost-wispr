@@ -18,25 +18,29 @@ func (s *deliveringSide) Deliver(_ context.Context, message *envoy.Message) erro
 	return nil
 }
 
+// TestEnvoyMessageReachesTheExchangeLoop fails if a message to the unit's
+// Envoy session, as main delivers it (voiceLink.Deliver), does not reach the
+// exchange loop, a join message of the old skill included: it is a message
+// like any other now.
 func TestEnvoyMessageReachesTheExchangeLoop(t *testing.T) {
-	loop := &deliveringSide{messages: make(chan string, 1)}
-	control := newEngineSwitch(loop, &sideCalls{}, func() string { return "gptlive" })
-	deliverer, ok := any(control).(interface {
-		Deliver(context.Context, *envoy.Message) error
-	})
-	if !ok {
-		t.Fatal("the voice control cannot route an Envoy message to the exchange loop")
+	loop := &deliveringSide{messages: make(chan string, 2)}
+	var link voiceLink
+	if err := link.Deliver(t.Context(), &envoy.Message{EventID: "before"}); err == nil {
+		t.Fatal("control: a link with no voice took the message")
 	}
-	if err := deliverer.Deliver(t.Context(), &envoy.Message{EventID: "event-1"}); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case id := <-loop.messages:
-		if id != "event-1" {
-			t.Fatalf("received event %q, want event-1", id)
+	link.set(loop)
+	for _, m := range []*envoy.Message{{EventID: "event-1", Text: "The tap is merged."}, {EventID: "event-2", Text: "ghost-wispr join\nissue: ABC-12"}} {
+		if err := link.Deliver(t.Context(), m); err != nil {
+			t.Fatal(err)
 		}
-	default:
-		t.Fatal("the exchange loop did not receive the message")
+		select {
+		case id := <-loop.messages:
+			if id != m.EventID {
+				t.Fatalf("received event %q, want %s", id, m.EventID)
+			}
+		default:
+			t.Fatalf("the exchange loop did not receive %s", m.EventID)
+		}
 	}
 }
 
@@ -49,7 +53,7 @@ func TestTurningTheVoiceOffClosesItWithinTheDeadline(t *testing.T) {
 		opened <- session
 		return session, nil
 	}
-	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger}
+	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: voiceStore(t), logger: discardLogger}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	lifetime.followEnabled(true)
 	var first *fakeEnvoySession
@@ -111,7 +115,7 @@ func TestShutdownWaitsForEnvoyTurnOffWithinItsDeadline(t *testing.T) {
 			openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 				return session, nil
 			}
-			lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger}
+			lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: voiceStore(t), logger: discardLogger}
 			lifetime.followEnabled(true)
 			waitUntil(t, "Envoy session installed", func() bool { return lifetime.current() == session })
 			offDone := make(chan struct{})
@@ -152,7 +156,7 @@ func TestEnvoyTurnOffHeldInStoreDoesNotBlockShutdown(t *testing.T) {
 			name = "state load waits for the store"
 		}
 		t.Run(name, func(t *testing.T) {
-			store := conciergeStore(t)
+			store := voiceStore(t)
 			if store.DB().Stats().MaxOpenConnections != 1 {
 				t.Fatal("control: expected the store's single connection")
 			}

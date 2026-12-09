@@ -29,18 +29,6 @@ func TestTheVoiceLinkIsInertUntilTheVoiceStarts(t *testing.T) {
 	link.Close()
 }
 
-type stubConcierge struct{ answers chan voice.PendingAnswer }
-
-func (stubConcierge) Tools(*voice.Exchange) voice.SupervisedTools    { return nil }
-func (stubConcierge) Heard(context.Context, *voice.Exchange, string) {}
-func (stubConcierge) Answer(context.Context, *voice.Exchange, string, voice.SayFunc) error {
-	return nil
-}
-func (c stubConcierge) Answers() <-chan voice.PendingAnswer                   { return c.answers }
-func (stubConcierge) Spoken(context.Context, string) error                    { return nil }
-func (stubConcierge) QuestionsAsked() uint64                                  { return 0 }
-func (stubConcierge) NeverMind(context.Context, string, uint64) (bool, error) { return false, nil }
-
 // TestVoiceCTakesTheKeyTheWakePhrasesAndTheThinkModel fails if voice C is
 // not built with the unit's Deepgram key, the wake phrases as Flux keyterms,
 // so Deepgram hears the name the room calls it by, and the think model
@@ -127,7 +115,7 @@ func TestAPauseStopsTheVoiceThroughTheGate(t *testing.T) {
 	heard := &closingsHeard{}
 	link.set(heard)
 	capture := newCaptureGate(nil, nil, nil)
-	wireVoiceToCapture(capture, &link, nil)
+	wireVoiceToCapture(capture, &link)
 	capture.Pause()
 	capture.Resume()
 	waitOpen(t, capture)

@@ -7,14 +7,15 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
-	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
-// Both engines listen to the same Output. Each completed speech must produce
-// one timing line, whether the loop or an external TTS request owns it.
-func TestSharedVoiceOutputTimesEachSpeechEndOnce(t *testing.T) {
+// TestTheVoiceTimesEachOfItsSpeechesOnce fails if a speech of the voice on
+// the speaker output, as startVoice builds the voice, has no speech_end
+// timing line or more than one, or if other speech on the voice input (POST
+// /api/tts/speak's, which names no speech) is timed as the voice's.
+func TestTheVoiceTimesEachOfItsSpeechesOnce(t *testing.T) {
 	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
 		return pacedSilence{rate: 48000}, 48000, nil
 	}})
@@ -23,8 +24,7 @@ func TestSharedVoiceOutputTimesEachSpeechEndOnce(t *testing.T) {
 	ends := map[uint64]int{}
 	var link voiceLink
 	if err := startVoice(&voiceDeps{
-		output: output, tap: voice.NewTap(), concierge: stubConcierge{answers: make(chan voice.PendingAnswer)}, link: &link,
-		engine:  func() string { return config.VoiceEngineGPTLive },
+		output: output, tap: voice.NewTap(), link: &link,
 		session: func() string { return "meeting" },
 		timing: func(event, _ string, _ monoclock.Stamp, kv ...any) {
 			if event != "speech_end" {
@@ -42,7 +42,7 @@ func TestSharedVoiceOutputTimesEachSpeechEndOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(link.Close)
-	for _, owner := range []any{uint64(1), nil} {
+	for _, owner := range []any{uint64(1), nil, uint64(2)} {
 		pb := output.Begin(audio.InputVoice, owner)
 		for range 5 {
 			if err := pb.Write(context.Background(), make([]byte, 960), voice.ChimeFormat); err != nil {
@@ -58,7 +58,7 @@ func TestSharedVoiceOutputTimesEachSpeechEndOnce(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	if len(ends) != 2 {
-		t.Fatalf("timed %d speeches, want 2: %v", len(ends), ends)
+		t.Fatalf("timed %d speeches, want the voice's 2: %v", len(ends), ends)
 	}
 	for id, n := range ends {
 		if n != 1 {

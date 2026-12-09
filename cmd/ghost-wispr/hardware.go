@@ -168,15 +168,11 @@ With no subcommand, ghost-wispr runs the recorder. Subcommands:
   pi-secrets         read named deployment secrets and a newer device certificate from Secret Manager
   pi-secrets check-key [--public-key] PATH   exit 0 when the Pi can use the private key at PATH as its identity, else print why and exit 1; --public-key prints its public key
   seed-paused-state  save capture as paused in the recorder's database, and print the database's path
-  tts-first-audio    time each sentence on stdin to its first text-to-speech audio (--model, --voice, --clip)
   measure wake       measure paused-listener wake recognition from stored audio (-audio DIR or -phrases DIR; recorder paused; -status-url URL; -tags kws builds)
   measure labels     score Deepgram's speaker labels on a meeting WAV against hand labels (-audio FILE -vendors deepgram [-labels FILE]; recorder paused; -status-url URL)
   measure cut-phrases  cut a 16 kHz mono WAV of one person saying the start phrase N times into DIR/01.wav ... one clip a phrase, for measure wake -phrases (-audio FILE -out DIR -expect N [-min-gap 1s] [-margin 250ms]; reads FILE alone)
   measure corpus     build the 10 h corpus of measure wake -mode listener or -mode transcript from WAV speech a person supplies (-mode, -out; reads nothing of the room)
-  issue-holder KEY   print the Concierge's issue_holder answer for Dispatch issue KEY
-  joined-probe       act as an agent session that joins a meeting, for the joined agents' acceptance (--invitation FILE or --wait-invitation)
   agent-probe        exercise Envoy agent messaging
-  voice questions    print the meeting voice's question log: each turn the Concierge handled and how it ended (--since DATE, --json)
   voice replay       replay recorded meetings' audio through the ALSA loopback into the meeting voice's exchange loop, dry, and report each request of a corpus useful or not (--session, --corpus, --engine, --dry-run-acts)
   play-sound NAME    play one of Wispr's sounds (wake, answer, start or error) once on the speaker
   call-click         play one click on the speaker and print when it plays, from the speaker's ALSA delay (CALL-CLICK played_at_us=)

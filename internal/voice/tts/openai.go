@@ -23,9 +23,6 @@ const (
 // OpenAI synthesises speech with the OpenAI API's /audio/speech, whose pcm
 // answer streams by chunked transfer: each part of the PCM is emitted as it
 // arrives. A model gateway that speaks the OpenAI API serves it the same way.
-//
-// OpenAI is a Connector: a Session warms its way to the provider as it
-// opens (httpEngine.connect).
 type OpenAI struct {
 	httpEngine
 	endpoint string
@@ -51,9 +48,6 @@ func (e *OpenAI) Model() string { return e.model }
 func (*OpenAI) Format() audio.AudioFormat {
 	return audio.AudioFormat{SampleRate: openAIRate, Channels: 1, Encoding: audio.EncodingPCM16}
 }
-
-// Connect warms the Session's way to the provider.
-func (e *OpenAI) Connect(context.Context) (Conn, error) { return e.connect(e.Stream), nil }
 
 type openAISpeech struct {
 	Model          string `json:"model"`

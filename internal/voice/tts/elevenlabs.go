@@ -22,9 +22,6 @@ const (
 // ElevenLabs synthesises speech with ElevenLabs' streaming text-to-speech,
 // /v1/text-to-speech/{voice}/stream, as PCM at 24 kHz, and emits each part
 // as it arrives. The model is ElevenLabs' model_id, the voice its voice id.
-//
-// ElevenLabs is a Connector: a Session warms its way to the provider as it
-// opens (httpEngine.connect).
 type ElevenLabs struct {
 	httpEngine
 	endpoint string
@@ -51,9 +48,6 @@ func (e *ElevenLabs) Model() string { return e.model }
 func (*ElevenLabs) Format() audio.AudioFormat {
 	return audio.AudioFormat{SampleRate: elevenLabsRate, Channels: 1, Encoding: audio.EncodingPCM16}
 }
-
-// Connect warms the Session's way to the provider.
-func (e *ElevenLabs) Connect(context.Context) (Conn, error) { return e.connect(e.Stream), nil }
 
 type elevenLabsSpeech struct {
 	Text    string `json:"text"`

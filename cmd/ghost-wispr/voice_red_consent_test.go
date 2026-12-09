@@ -118,7 +118,7 @@ func TestHeldAnswerSoundUsesConfirmedPhysicalLight(t *testing.T) {
 					hardware.checkLight()
 				}
 			}
-			store := conciergeStore(t)
+			store := voiceStore(t)
 			if err := store.CreateSession("meeting", time.Now()); err != nil {
 				t.Fatal(err)
 			}
