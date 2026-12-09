@@ -976,13 +976,6 @@ func (in *outputInput) pull() (float32, *Playback) {
 	in.flush = in.rs.reach()
 	pb := in.segments[0].pb
 	pb.pending--
-	if pb.speech != in.speech {
-		// The playback's first sample in this speech, and not the playback
-		// that started it: it joined the speech, once the stream takes this
-		// frame.
-		pb.speech = in.speech
-		in.joins = append(in.joins, pendingJoin{owner: pb.owner, frame: in.seq})
-	}
 	pb.played.add(in.rate, 1)
 	in.spoken.add(in.rate, 1)
 	in.last = pb
@@ -1067,8 +1060,16 @@ func (in *outputInput) render(rate int) {
 
 // land counts one queued sample of pb, at the input's rate, at landed[j],
 // who it came from (owners), and how far into the stream the frame's queued
-// audio reaches (landedTo).
+// audio reaches (landedTo). A playback's first sample in the speech under
+// way, when it did not start it, joins the speech (JoinEvent) at the frame
+// it lands in: the stream's taking that frame, before any Cancel, reports
+// the join. Through the resampler, a sample taken while one frame is mixed
+// may land, by the filter's delay, in a later one.
 func (in *outputInput) land(j int, pb *Playback) {
+	if pb.speech != in.speech {
+		pb.speech = in.speech
+		in.joins = append(in.joins, pendingJoin{owner: pb.owner, frame: in.seq + uint64(j/len(in.contrib))})
+	}
 	n := int(in.landed[j] >> 24)
 	if o := &in.landedBy[j]; o.last != pb {
 		if o.last != nil && o.first == nil {

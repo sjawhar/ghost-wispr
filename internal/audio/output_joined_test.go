@@ -216,3 +216,120 @@ func TestAJoinIsReportedOnlyOnceTheStreamTookItsAudio(t *testing.T) {
 		})
 	}
 }
+
+// countedStream is a playback stream that holds its first write until
+// release closes (closing holding once it waits), takes its frames before
+// write number refuse, refusing that one and every later one, and keeps a
+// copy of each frame it took. It takes each frame in the time it plays.
+type countedStream struct {
+	rate             int
+	refuse           int
+	holding, release chan struct{}
+
+	mu     sync.Mutex
+	writes int
+	taken  [][]int16
+}
+
+func (s *countedStream) Write(frame []int16) error {
+	s.mu.Lock()
+	s.writes++
+	n := s.writes
+	s.mu.Unlock()
+	if n == 1 {
+		close(s.holding)
+		<-s.release
+	}
+	if n >= s.refuse {
+		return errors.New("the device refused the frame")
+	}
+	s.mu.Lock()
+	s.taken = append(s.taken, slices.Clone(frame))
+	s.mu.Unlock()
+	time.Sleep(time.Duration(len(frame)) * time.Second / time.Duration(s.rate))
+	return nil
+}
+
+func (*countedStream) Drop() (int, error) { return 0, nil }
+func (*countedStream) Close() error       { return nil }
+
+// TestAResampledJoinIsReportedOnlyOnceAFrameHoldingItsAudioIsTaken fails if
+// a join event names a playback whose resampled audio no frame the stream
+// took holds. At 24 kHz into a 48 kHz stream, the first playback's 479
+// samples fill the stream's first two frames; the second playback's first
+// sample is taken from its queue while the second frame is mixed, but the
+// resampler's delay lands its audio in the third. The stream takes two
+// frames and refuses the third: the second playback played nothing, and has
+// no join. The instrument's check: the two frames it took are the very
+// frames of the first playback alone. Its control, the stream taking the
+// third frame, holding the second playback's audio, reports the join.
+func TestAResampledJoinIsReportedOnlyOnceAFrameHoldingItsAudioIsTaken(t *testing.T) {
+	const rate = 48000
+	format := AudioFormat{SampleRate: 24000, Channels: 1, Encoding: EncodingPCM16}
+	play := func(second bool, refuse int) ([][]int16, []JoinEvent) {
+		t.Helper()
+		stream := &countedStream{rate: rate, refuse: refuse, holding: make(chan struct{}), release: make(chan struct{})}
+		out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) { return stream, rate, nil }})
+		defer func() { _ = out.Close() }()
+		ended := make(chan struct{}, 8)
+		defer out.OnSpeech(func(e SpeechEvent) {
+			if !e.Started {
+				ended <- struct{}{}
+			}
+		})()
+		var mu sync.Mutex
+		var joins []JoinEvent
+		defer out.OnJoin(func(e JoinEvent) {
+			mu.Lock()
+			defer mu.Unlock()
+			joins = append(joins, e)
+		})()
+		first := out.Begin(InputVoice, "first")
+		if err := first.WriteAll(testContext(t), constant(24000, 20*time.Millisecond, 1000)[:2*479], format); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-stream.holding:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the stream was never given the first frame")
+		}
+		if second {
+			if err := out.Begin(InputVoice, "second").WriteAll(testContext(t), constant(24000, 50*time.Millisecond, 20000), format); err != nil {
+				t.Fatal(err)
+			}
+		}
+		close(stream.release)
+		select {
+		case <-ended:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the speech never ended")
+		}
+		out.FlushSpeech()
+		mu.Lock()
+		defer mu.Unlock()
+		stream.mu.Lock()
+		defer stream.mu.Unlock()
+		return slices.Clone(stream.taken), slices.Clone(joins)
+	}
+	alone, _ := play(false, 3)
+	taken, joins := play(true, 3)
+	if len(alone) != 2 || len(taken) != 2 {
+		t.Fatalf("the stream took %d frames of the first playback alone and %d with the second; want 2 each", len(alone), len(taken))
+	}
+	for i := range taken {
+		if !slices.Equal(alone[i], taken[i]) {
+			t.Fatalf("frame %d the stream took holds the second playback's audio: this arrangement cannot show the fault", i+1)
+		}
+	}
+	if len(joins) != 0 {
+		t.Errorf("the joins are %+v; want none: no frame the stream took holds the second playback's audio", joins)
+	}
+	taken, joins = play(true, 4)
+	loud := func(v int16) bool { return v > 5000 || v < -5000 }
+	if len(taken) != 3 || !slices.ContainsFunc(taken[2], loud) {
+		t.Fatalf("the control's stream took %d frames; want 3, the third holding the second playback's audio", len(taken))
+	}
+	if !slices.ContainsFunc(joins, func(e JoinEvent) bool { return e.Owner == "second" }) {
+		t.Errorf("the control's joins are %+v; want the second playback's, whose audio the third frame holds", joins)
+	}
+}
