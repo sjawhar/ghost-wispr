@@ -174,7 +174,6 @@ type Role struct {
 // The roles. A role's provider must speak one of its APIs.
 var (
 	RoleSummarization      = Role{"summarization.model", []string{APIOpenAI, APIAnthropic, APIVertex, APIGemini}}
-	RoleConcierge          = Role{"concierge.model", []string{APIVertex, APIGemini, APIOpenAI}}
 	RoleEmbedding          = Role{"embedding.model", []string{APIOpenAI, APIVertex, APIGemini}}
 	RoleTTS                = Role{"tts.model", []string{APIVertex, APIGemini, APIOpenAI, APIDeepgram, APIElevenLabs, APIGoogleTTS}}
 	RoleTranscription      = Role{"transcription.model", []string{APIDeepgram}}
@@ -462,6 +461,9 @@ var removedSettings = []struct{ path, instead string }{
 	{"voice.tts_location", "set the location of the Vertex AI provider tts.model names"},
 	{"voice.gptlive.openai_identity_provider_id", "set it in the auth of the provider voice.gptlive.model names, with kind openai_wif"},
 	{"voice.gptlive.openai_service_account_id", "set it in the auth of the provider voice.gptlive.model names, with kind openai_wif"},
+	{"concierge.model", "the voices word their own answers, so nothing replaces it"},
+	{"concierge.dispatch_url", "set voice.dispatch_url"},
+	{"concierge.envoy_url", "set voice.envoy_url"},
 }
 
 // removedEnvironment are the variables of removed settings and keys.
@@ -479,6 +481,9 @@ var removedEnvironment = []struct{ name, instead string }{
 	{"VOICE_TTS_MODEL", "set " + EnvPrefix + "TTS_MODEL to provider/model"},
 	{"VOICE_TTS_VOICE", "set " + EnvPrefix + "TTS_VOICE"},
 	{"VOICE_TTS_LOCATION", "set the location of the Vertex AI provider tts.model names"},
+	{"CONCIERGE_MODEL", "the voices word their own answers, so nothing replaces it"},
+	{"CONCIERGE_DISPATCH_URL", "set " + EnvPrefix + "VOICE_DISPATCH_URL"},
+	{"CONCIERGE_ENVOY_URL", "set " + EnvPrefix + "VOICE_ENVOY_URL"},
 }
 
 // removedSettingWarnings warns about each removed setting the file sets.
@@ -561,7 +566,6 @@ func validateRoles(cfg *Config) []string {
 		check(Role{presetModelKey(name), RoleSummarization.APIs}, cfg.Summarization.Presets[name].Model)
 	}
 	check(RoleEmbedding, cfg.Embedding.Model)
-	check(RoleConcierge, cfg.Concierge.Model)
 	check(RoleTTS, cfg.TTS.Model)
 	check(RoleTranscription, cfg.Transcription.Model)
 	check(RoleBatchTranscription, cfg.BatchTranscription.Model)
@@ -621,7 +625,6 @@ func rolesInUse(cfg *Config) []roleUse {
 	}
 	uses = append(uses,
 		roleUse{role: RoleEmbedding, ref: cfg.Embedding.Model},
-		roleUse{role: RoleConcierge, ref: cfg.Concierge.Model},
 		roleUse{role: RoleTTS, ref: cfg.TTS.Model},
 	)
 	switch cfg.Voice.Engine {

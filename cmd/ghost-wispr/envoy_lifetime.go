@@ -102,7 +102,7 @@ func (l *envoyLifetime) followEnabled(on bool) {
 
 func (l *envoyLifetime) start(ctx context.Context, run *envoyRun) {
 	if l.url == "" {
-		l.logger.Warn("envoy: no concierge.envoy_url; the voice cannot ask an issue's agent")
+		l.logger.Warn("envoy: no voice.envoy_url; the voice cannot ask an agent")
 		run.ready <- nil
 		return
 	}

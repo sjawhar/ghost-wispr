@@ -3441,7 +3441,7 @@ cp -- "$work_dir/release-binary" "$binary"
 # release's config with the shared drive and restarts the recorder. It writes no .env, which the
 # nightly update owns. It refuses before it writes anything while a line of the deployed .env could
 # set GHOST_WISPR_CONFIG, which would replace the installed config with another file, or a variable
-# that would override the template's envoy_enabled, envoy_hub_url or concierge.envoy_url: a line
+# that would override the template's envoy_enabled, envoy_hub_url or voice.envoy_url: a line
 # that, past leading space and an export, starts with the name and =. It names the variable and
 # why, prints no value, and leaves every file byte for byte as it was. GHOST_WISPR_CONFIG's reason
 # comes first when .env sets both kinds. A match inside a multi-line quoted value refuses too: a
@@ -3464,10 +3464,10 @@ for case in \
   $'GHOST_WISPR_CONFIG|GHOST_WISPR_ENVOY_ENABLED=false\nGHOST_WISPR_CONFIG=/srv/elsewhere/ghost-wispr.yaml' \
   'GHOST_WISPR_ENVOY_ENABLED|GHOST_WISPR_ENVOY_ENABLED=false' \
   'GHOST_WISPR_ENVOY_HUB_URL|GHOST_WISPR_ENVOY_HUB_URL=http://hub.example.test:9020' \
-  'GHOST_WISPR_CONCIERGE_ENVOY_URL|  export GHOST_WISPR_CONCIERGE_ENVOY_URL = http://hub.example.test:9020' \
+  'GHOST_WISPR_VOICE_ENVOY_URL|  export GHOST_WISPR_VOICE_ENVOY_URL = http://hub.example.test:9020' \
   $'GHOST_WISPR_ENVOY_ENABLED|GHOST_WISPR_DISPATCH_TOKEN="first line\nGHOST_WISPR_ENVOY_ENABLED=true\nlast line"' \
   $'GHOST_WISPR_ENVOY_ENABLED|GHOST_WISPR_ADDR=127.0.0.1:8080\rGHOST_WISPR_ENVOY_ENABLED=true' \
-  $'GHOST_WISPR_CONCIERGE_ENVOY_URL|GHOST_WISPR_ADDR=127.0.0.1:8080\r\nGHOST_WISPR_CONCIERGE_ENVOY_URL=http://hub.example.test:9020\r'; do
+  $'GHOST_WISPR_VOICE_ENVOY_URL|GHOST_WISPR_ADDR=127.0.0.1:8080\r\nGHOST_WISPR_VOICE_ENVOY_URL=http://hub.example.test:9020\r'; do
   name=${case%%|*} content=${case#*|} eol='' reason="override the template's"
   [[ $content != *$'\r\n'* ]] || eol=$'\r'
   [[ $name != GHOST_WISPR_CONFIG ]] || reason='replace the installed config'
@@ -3577,7 +3577,7 @@ for case in \
   $'GHOST_WISPR_CONFIG|GHOST_WISPR_ENVOY_ENABLED=false\nGHOST_WISPR_CONFIG=/srv/elsewhere/ghost-wispr.yaml' \
   'GHOST_WISPR_ENVOY_ENABLED|GHOST_WISPR_ENVOY_ENABLED=false' \
   'GHOST_WISPR_ENVOY_HUB_URL|GHOST_WISPR_ENVOY_HUB_URL=http://hub.example.test:9020' \
-  'GHOST_WISPR_CONCIERGE_ENVOY_URL|GHOST_WISPR_CONCIERGE_ENVOY_URL=http://hub.example.test:9020'; do
+  'GHOST_WISPR_VOICE_ENVOY_URL|GHOST_WISPR_VOICE_ENVOY_URL=http://hub.example.test:9020'; do
   name=${case%%|*} reason="override the template's"
   [[ $name != GHOST_WISPR_CONFIG ]] || reason='replace the installed config'
   manager_env "${case#*|}"
@@ -3621,7 +3621,7 @@ done
 # is as it was.
 printf '%s\n' GHOST_WISPR_DEEPGRAM_API_KEY=dg-1 '# GHOST_WISPR_CONFIG=/srv/elsewhere/ghost-wispr.yaml' \
   '# GHOST_WISPR_ENVOY_HUB_URL=http://hub.example.test:9020' '# GHOST_WISPR_ENVOY_ENABLED=true' \
-  '# GHOST_WISPR_CONCIERGE_ENVOY_URL=http://hub.example.test:9020' 'GHOST_WISPR_ENVOY_ENABLED_BEFORE=true' \
+  '# GHOST_WISPR_VOICE_ENVOY_URL=http://hub.example.test:9020' 'GHOST_WISPR_ENVOY_ENABLED_BEFORE=true' \
   'GHOST_WISPR_CONFIG_DIR=/srv/elsewhere' >"$models_dir/.env"
 cp -- "$models_dir/.env" "$work_dir/models.env"
 manager_env 'GHOST_WISPR_CONFIG_DIR=/srv/elsewhere' 'GHOST_WISPR_ENVOY_ENABLED_BEFORE=true' \

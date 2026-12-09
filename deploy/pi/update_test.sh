@@ -1349,7 +1349,8 @@ expect_secrets_flag() {
 # about (pi-lib.sh's PI_LIB_REMOVED_ENV_VARIABLES).
 readonly removed_variables=(GCP_PROJECT GCP_LOCATION GENAI_BACKEND EMBEDDING_BACKEND EMBEDDING_LOCATION
   DEEPGRAM_MODEL BATCH_TRANSCRIPTION_PROVIDER TTS_PROVIDER TTS_API_KEY VOICE_TTS_ENGINE VOICE_TTS_MODEL
-  VOICE_TTS_VOICE VOICE_TTS_LOCATION ENVOY_WEBHOOK_SECRET)
+  VOICE_TTS_VOICE VOICE_TTS_LOCATION CONCIERGE_MODEL CONCIERGE_DISPATCH_URL CONCIERGE_ENVOY_URL
+  ENVOY_WEBHOOK_SECRET)
 
 # lib FUNCTION ARGUMENT... runs one function of pi-lib.sh in a subshell.
 lib() {
@@ -1473,10 +1474,12 @@ begin env-lines
 # env_kept_lines, pi-lib.sh's .env filter, keeps every line of a deployed .env in order, comments
 # included, but the four lines update.sh owns (C3) and the variables Ghost Wispr no longer reads,
 # each of which would warn at every start. It keeps the role overrides that share words with removed
-# ones, and the operator's Jabra button line (docs/pi-setup.md).
+# ones, among them the voice's Dispatch URL, which moved from the Concierge's, and the operator's
+# Jabra button line (docs/pi-setup.md).
 kept_lines=('# an operator note' GHOST_WISPR_JABRA_MUTE_BUTTON=true GHOST_WISPR_TTS_VOICE=Kore
   GHOST_WISPR_TTS_MODEL=vertex/tts-1 GHOST_WISPR_EMBEDDING_MODEL=vertex/embed-1
-  GHOST_WISPR_BATCH_TRANSCRIPTION_MODEL=deepgram/nova-3 GHOST_WISPR_VOICE_ENGINE=tts)
+  GHOST_WISPR_BATCH_TRANSCRIPTION_MODEL=deepgram/nova-3 GHOST_WISPR_VOICE_ENGINE=tts
+  GHOST_WISPR_VOICE_DISPATCH_URL=https://dispatch.example.test)
 owned_lines=(GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false
   GHOST_WISPR_DEEPGRAM_API_KEY=test-key GHOST_WISPR_DISPATCH_TOKEN=test-token)
 for ((i = 0; i < ${#removed_variables[@]} || i < ${#kept_lines[@]}; i++)); do

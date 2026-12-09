@@ -5,9 +5,9 @@ export interface PresetDetail {
   model: string
 }
 
-// The voice that answers in a meeting: voice A (text-to-speech), voice B
-// (speech-to-speech: OpenAI GPT-Live) or voice C (voice agent: Deepgram).
-export type VoiceEngine = 'tts' | 'gptlive' | 'dgagent'
+// The voice that answers in a meeting: voice B (speech-to-speech: OpenAI
+// GPT-Live) or voice C (voice agent: Deepgram).
+export type VoiceEngine = 'gptlive' | 'dgagent'
 
 // The wire APIs this build has a client for (providers.<name>.api). A unit's
 // config can name another, which the unit warns about at start and still
@@ -89,8 +89,9 @@ export interface ConfigResponse {
     max_age_days: number
     max_audio_size_mb: number
   }
-  // Text-to-speech: the provider/model voice A and agents' speech speak
-  // with, and its voice ("" is the model's default).
+  // Text-to-speech: the provider/model the voice's read-back and other
+  // speech (POST /api/tts/speak) speak with, and its voice ("" is the
+  // model's default).
   tts: {
     model: string
     voice: string

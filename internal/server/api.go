@@ -1838,7 +1838,6 @@ func handleGetConfig(cfgStore *config.Store) http.HandlerFunc {
 				"batch_transcription": cfg.BatchTranscription.Model,
 				"summarization":       cfg.Summarization.Model,
 				"embedding":           cfg.Embedding.Model,
-				"concierge":           cfg.Concierge.Model,
 				"tts":                 cfg.TTS.Model,
 				"tts_voice":           cfg.TTS.Voice,
 				"gptlive":             cfg.Voice.GPTLive.Model,
@@ -2080,11 +2079,17 @@ func applyConfigPatch(c *config.Config, p *configPatch) error {
 			c.Voice.Enabled = *p.Voice.Enabled
 		}
 		if p.Voice.Engine != nil {
-			switch *p.Voice.Engine {
-			case config.VoiceEngineTTS, config.VoiceEngineGPTLive, config.VoiceEngineDGAgent:
-				c.Voice.Engine = *p.Voice.Engine
+			// Voice A (tts) is gone: a page or script that still saves it
+			// gets GPT-Live, with the load's warning in the journal.
+			engine, removed := config.NormalizeVoiceEngine(*p.Voice.Engine)
+			switch engine {
+			case config.VoiceEngineGPTLive, config.VoiceEngineDGAgent:
+				if removed != "" {
+					slog.Warn(removed)
+				}
+				c.Voice.Engine = engine
 			default:
-				return fmt.Errorf("invalid voice.engine %q: supported engines are tts, gptlive, dgagent", *p.Voice.Engine)
+				return fmt.Errorf("invalid voice.engine %q: supported engines are gptlive, dgagent", *p.Voice.Engine)
 			}
 		}
 	}

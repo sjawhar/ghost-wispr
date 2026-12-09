@@ -19,10 +19,10 @@ type unitAgents struct {
 }
 
 func newUnitAgents(cfg *config.Config, lifetime *envoyLifetime, logger *slog.Logger) *unitAgents {
-	if cfg.Concierge.EnvoyURL == "" {
+	if cfg.Voice.EnvoyURL == "" {
 		return nil
 	}
-	listener, err := envoy.NewListener(cfg.Concierge.EnvoyURL, newEnvoyHTTP(logger))
+	listener, err := envoy.NewListener(cfg.Voice.EnvoyURL, newEnvoyHTTP(logger))
 	if err != nil {
 		logger.Warn("envoy: cannot configure agent functions", "error", err)
 	}

@@ -220,7 +220,7 @@ type Claim struct {
 	At    time.Time `json:"at"`
 }
 
-// Issue is what the Concierge reads of an issue. HolderState is Dispatch's
+// Issue is what the voice reads of an issue. HolderState is Dispatch's
 // judgment of a session claim's holder, named as Envoy names a session's
 // state: live, unresponsive, or gone when the session is in no list the
 // listener gave Dispatch; or unknown when the listener gave it no list. It

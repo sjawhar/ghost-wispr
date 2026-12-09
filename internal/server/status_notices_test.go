@@ -15,7 +15,7 @@ import (
 // TestAPIStatusSaysWhenEnvoyIsOffWithAHubNamed fails if GET /api/status gives
 // no notice that a config naming an Envoy hub with Envoy off sends no session
 // event and keeps each completed summary for later, and, with no
-// concierge.envoy_url as well, that the voice cannot ask an issue's agent; if
+// voice.envoy_url as well, that the voice cannot ask an agent; if
 // it says so in warnings, which the rollout's check and the acceptance scripts
 // need empty; or if a unit that names no hub, or has Envoy on by its file or
 // its environment, gets a notice.
@@ -23,7 +23,7 @@ func TestAPIStatusSaysWhenEnvoyIsOffWithAHubNamed(t *testing.T) {
 	const (
 		hub      = "http://hub.example.test:9020"
 		off      = "Envoy is off (envoy_enabled: false): no session event goes to the Envoy hub, and each completed summary waits until Envoy is on again."
-		noAgents = " The voice cannot ask an issue's agent: no concierge.envoy_url."
+		noAgents = " The voice cannot ask an agent: no voice.envoy_url."
 	)
 	for name, tc := range map[string]struct {
 		yaml string
@@ -31,23 +31,23 @@ func TestAPIStatusSaysWhenEnvoyIsOffWithAHubNamed(t *testing.T) {
 		want []string
 	}{
 		"no hub named": {yaml: "envoy_enabled: false\n"},
-		"on":           {yaml: "envoy_enabled: true\nenvoy_hub_url: " + hub + "\nconcierge:\n  envoy_url: " + hub + "\n"},
-		"off, a hub named, no concierge.envoy_url": {
-			yaml: "envoy_enabled: false\nenvoy_hub_url: " + hub + "\nconcierge:\n  envoy_url: \"\"\n",
+		"on":           {yaml: "envoy_enabled: true\nenvoy_hub_url: " + hub + "\nvoice:\n  envoy_url: " + hub + "\n"},
+		"off, a hub named, no voice.envoy_url": {
+			yaml: "envoy_enabled: false\nenvoy_hub_url: " + hub + "\nvoice:\n  envoy_url: \"\"\n",
 			want: []string{off + noAgents},
 		},
-		"off, a hub named, a concierge.envoy_url": {
-			yaml: "envoy_enabled: false\nenvoy_hub_url: " + hub + "\nconcierge:\n  envoy_url: " + hub + "\n",
+		"off, a hub named, a voice.envoy_url": {
+			yaml: "envoy_enabled: false\nenvoy_hub_url: " + hub + "\nvoice:\n  envoy_url: " + hub + "\n",
 			want: []string{off},
 		},
 		"off in the file, on by the environment": {
-			yaml: "envoy_enabled: false\nenvoy_hub_url: " + hub + "\nconcierge:\n  envoy_url: \"\"\n",
-			env:  map[string]string{config.EnvPrefix + "ENVOY_ENABLED": "true", config.EnvPrefix + "CONCIERGE_ENVOY_URL": hub},
+			yaml: "envoy_enabled: false\nenvoy_hub_url: " + hub + "\nvoice:\n  envoy_url: \"\"\n",
+			env:  map[string]string{config.EnvPrefix + "ENVOY_ENABLED": "true", config.EnvPrefix + "VOICE_ENVOY_URL": hub},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			newTestConfigStore(t) // clears the environment
-			t.Setenv(config.EnvPrefix+"CONCIERGE_ENVOY_URL", "")
+			t.Setenv(config.EnvPrefix+"VOICE_ENVOY_URL", "")
 			for key, value := range tc.env {
 				t.Setenv(key, value)
 			}

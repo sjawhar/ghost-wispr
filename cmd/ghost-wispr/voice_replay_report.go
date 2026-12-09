@@ -280,7 +280,7 @@ func newReplayDocument(opts *replayOptions, cfg *config.Config, sessions []*repl
 	default:
 		doc.Header.JudgeControlRule = fmt.Sprintf("the judge, on what Wispr said on the replayed day (%s), may mark at most %d of the requests useful, else the replay prints UNKNOWN", opts.judgeControl, opts.controlMax)
 	}
-	if cfg.Concierge.EnvoyURL != "" {
+	if cfg.Voice.EnvoyURL != "" {
 		doc.Header.Envoy = "the live registry; every send and publish dry"
 	}
 	if opts.judge != "" {
