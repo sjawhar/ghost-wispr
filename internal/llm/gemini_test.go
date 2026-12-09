@@ -60,7 +60,7 @@ func TestGemini_Complete_EmptyResult(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client, err := newGeminiClient(keyProvider(t, config.APIGemini, server.URL), "gemini-test")
+	client, err := newGeminiClient(keyProvider(t, config.APIGemini, server.URL), "gemini-test", settings{})
 	if err != nil {
 		t.Fatalf("newGeminiClient failed: %v", err)
 	}
@@ -95,7 +95,7 @@ func TestGeminiCompleteReportsProviderModelVersion(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	client, err := newGeminiClient(keyProvider(t, config.APIGemini, server.URL), configuredModel)
+	client, err := newGeminiClient(keyProvider(t, config.APIGemini, server.URL), configuredModel, settings{})
 	if err != nil {
 		t.Fatalf("newGeminiClient: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestGeminiCompleteJSONMarksMissingModelVersion(t *testing.T) {
 		})
 	}))
 	t.Cleanup(server.Close)
-	client, err := newGeminiClient(keyProvider(t, config.APIGemini, server.URL), "configured-summary-model")
+	client, err := newGeminiClient(keyProvider(t, config.APIGemini, server.URL), "configured-summary-model", settings{})
 	if err != nil {
 		t.Fatalf("newGeminiClient: %v", err)
 	}

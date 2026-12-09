@@ -17,6 +17,7 @@ type geminiClient struct {
 	model    string
 	provider string            // the provider's name, which its errors name
 	labels   map[string]string // the provider's GenerateLabels, which each call carries
+	settings                   // the request settings NewClient was given
 	// reported is each answer's ModelVersion. Vertex may omit it; the
 	// model resolved into the request is then the only model identity the
 	// API provides, and the report says the answer named none.
@@ -25,7 +26,7 @@ type geminiClient struct {
 
 // newGeminiClient returns the client of model on a Vertex AI or Gemini API
 // provider.
-func newGeminiClient(p *providers.Provider, model string) (*geminiClient, error) {
+func newGeminiClient(p *providers.Provider, model string, s settings) (*geminiClient, error) {
 	config, err := p.GenAIConfig()
 	if err != nil {
 		return nil, err
@@ -34,7 +35,17 @@ func newGeminiClient(p *providers.Provider, model string) (*geminiClient, error)
 	if err != nil {
 		return nil, fmt.Errorf("create gemini client: %w", err)
 	}
-	return &geminiClient{client: client, model: model, provider: p.Name, labels: p.GenerateLabels()}, nil
+	return &geminiClient{client: client, model: model, provider: p.Name, labels: p.GenerateLabels(), settings: s}, nil
+}
+
+// config is a call's settings: the system instruction, the provider's
+// labels, and the temperature, if the client has one.
+func (c *geminiClient) config(systemInstruction *genai.Content) *genai.GenerateContentConfig {
+	config := &genai.GenerateContentConfig{SystemInstruction: systemInstruction, Labels: c.labels}
+	if c.temperature != nil {
+		config.Temperature = genai.Ptr(*c.temperature)
+	}
+	return config
 }
 
 func convertGeminiMessages(messages []Message) (*genai.Content, []*genai.Content) {
@@ -69,7 +80,7 @@ func (c *geminiClient) Complete(ctx context.Context, messages []Message) (string
 		return "", fmt.Errorf("gemini: no user message provided")
 	}
 
-	config := &genai.GenerateContentConfig{SystemInstruction: systemInstruction, Labels: c.labels}
+	config := c.config(systemInstruction)
 	result, err := c.client.Models.GenerateContent(ctx, c.model, contents, config)
 	if err != nil {
 		return "", fmt.Errorf("%s completion: %w", c.provider, providererr.From(c.provider, err))
@@ -97,12 +108,9 @@ func (c *geminiClient) CompleteJSON(ctx context.Context, messages []Message, sch
 		return nil, fmt.Errorf("gemini: no user message provided")
 	}
 
-	config := &genai.GenerateContentConfig{
-		SystemInstruction:  systemInstruction,
-		ResponseMIMEType:   "application/json",
-		ResponseJsonSchema: schema,
-		Labels:             c.labels,
-	}
+	config := c.config(systemInstruction)
+	config.ResponseMIMEType = "application/json"
+	config.ResponseJsonSchema = schema
 	result, err := c.client.Models.GenerateContent(ctx, c.model, contents, config)
 	if err != nil {
 		return nil, fmt.Errorf("%s json completion: %w", c.provider, providererr.From(c.provider, err))
