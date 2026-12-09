@@ -67,7 +67,23 @@ func (s *Set) runActs() {
 
 func (s *Set) setActRow(a *Act, status, link, note string) {
 	if err := s.actConfig.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Status: status, Link: link, Reason: note}); err != nil {
-		slog.Error("voice: recording act status", "error", err)
+		s.logError("voice: recording act status", "", err)
+	}
+}
+
+// logError logs the act runner's failure msg, of act when it names one, with
+// err: through Config.Logf when it is set, else at error on slog's default
+// logger.
+func (s *Set) logError(msg, act string, err error) {
+	switch {
+	case s.actConfig.Logf != nil && act != "":
+		s.actConfig.Logf("%s (act %s): %v", msg, act, err)
+	case s.actConfig.Logf != nil:
+		s.actConfig.Logf("%s: %v", msg, err)
+	case act != "":
+		slog.Error(msg, "act", act, "error", err)
+	default:
+		slog.Error(msg, "error", err)
 	}
 }
 
@@ -89,10 +105,10 @@ func (s *Set) sayAct(ctx context.Context, h ActHooks, text string) (monoclock.St
 	return ended, nil
 }
 
-func tellAct(ctx context.Context, h ActHooks, text string) {
+func (s *Set) tellAct(ctx context.Context, h ActHooks, text string) {
 	if h.Tell != nil {
 		if err := h.Tell(ctx, text); err != nil && ctx.Err() == nil {
-			slog.Error("voice: telling act outcome", "error", err)
+			s.logError("voice: telling act outcome", "", err)
 		}
 	}
 }
@@ -100,7 +116,7 @@ func tellAct(ctx context.Context, h ActHooks, text string) {
 func (s *Set) sentence(ctx context.Context, h ActHooks, text string) (monoclock.Stamp, error) {
 	ended, err := s.sayAct(ctx, h, text)
 	if err == nil {
-		tellAct(ctx, h, "Wispr said to the room: "+text)
+		s.tellAct(ctx, h, "Wispr said to the room: "+text)
 	}
 	return ended, err
 }
@@ -129,16 +145,16 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 			if h.ErrorSound != nil {
 				h.ErrorSound()
 			}
-			tellAct(ctx, h, "Could not write: no_audible_end")
+			s.tellAct(ctx, h, "Could not write: no_audible_end")
 		default:
 			// The read-back could not be said, so nothing is written; the room
 			// still hears that its request failed.
-			slog.Error("voice: act read-back", "act", a.ID, "error", err)
+			s.logError("voice: act read-back", a.ID, err)
 			s.setActRow(a, string(StatusError), "", "readback_failed")
 			if h.ErrorSound != nil {
 				h.ErrorSound()
 			}
-			tellAct(ctx, h, "Could not write: readback_failed")
+			s.tellAct(ctx, h, "Could not write: readback_failed")
 		}
 		return
 	}
@@ -163,7 +179,7 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 	// frame, not when a potentially slow Context call returns.
 	wait := max(time.Until(ended.Wall.Add(10*time.Second)), 0)
 	timer := s.actAfter(wait)
-	go tellAct(ctx, h, "Wispr said to the room: "+ReadBack(a))
+	go s.tellAct(ctx, h, "Wispr said to the room: "+ReadBack(a))
 	select {
 	case <-ctx.Done():
 	case <-run.wake:
@@ -205,10 +221,10 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 		}
 		if created.Link != "" {
 			_, _ = s.sentence(ctx, h, "I could not confirm that write")
-			tellAct(ctx, h, "Dispatch created "+created.Link+" but the write was not confirmed: "+code)
+			s.tellAct(ctx, h, "Dispatch created "+created.Link+" but the write was not confirmed: "+code)
 		} else {
 			_, _ = s.sentence(ctx, h, "I could not write that")
-			tellAct(ctx, h, "Dispatch refused the write: "+code)
+			s.tellAct(ctx, h, "Dispatch refused the write: "+code)
 		}
 		return
 	}

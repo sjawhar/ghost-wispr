@@ -816,7 +816,7 @@ func TestNoEnvoyURLDeclaresNoAgents(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			cfg := &config.Config{}
 			cfg.Concierge.EnvoyURL = c.url
-			set, err := replayFunctions(cfg, &replayLog{}, nil, nil, nil, nil)
+			set, err := replayFunctions(cfg, &replayLog{}, nil, nil, nil, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

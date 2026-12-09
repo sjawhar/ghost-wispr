@@ -52,6 +52,11 @@ type LoopConfig struct {
 	Notice func(context.Context, string, string, string) error
 	// Clock supplies the time and timers; nil uses the real clock.
 	Clock LoopTime
+	// Logf is where the loop logs its lines and its acts' timing lines (a
+	// replay's redacted output); nil logs them as the unit does: its lines
+	// through the log package, the act timing lines on slog's default
+	// logger.
+	Logf func(format string, args ...any)
 }
 
 // LoopTime supplies the time and cancellable timers used by an exchange loop.
@@ -344,6 +349,9 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 	}
 	if o.after == nil {
 		o.after = cfg.Clock.AfterFunc
+	}
+	if o.logf == nil {
+		o.logf = cfg.Logf
 	}
 	if o.logf == nil {
 		o.logf = log.Printf
@@ -1336,11 +1344,16 @@ func (l *Loop) holdLocked(tk *talk) {
 func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 	return tools.ActHooks{
 		Timing: func(event, sessionID, actID string, at monoclock.Stamp) {
-			if at.Mono == 0 {
+			switch {
+			case l.cfg.Logf != nil && at.Mono == 0:
+				l.cfg.Logf("voice act timing event=%s session_id=%s act=%s", event, sessionID, actID)
+			case l.cfg.Logf != nil:
+				l.cfg.Logf("voice act timing event=%s session_id=%s act=%s at_mono_ns=%d", event, sessionID, actID, at.Mono)
+			case at.Mono == 0:
 				slog.Info("voice act timing", "event", event, "session_id", sessionID, "act", actID)
-				return
+			default:
+				slog.Info("voice act timing", "event", event, "session_id", sessionID, "act", actID, "at_mono_ns", at.Mono)
 			}
-			slog.Info("voice act timing", "event", event, "session_id", sessionID, "act", actID, "at_mono_ns", at.Mono)
 		},
 		Context: tk.actCtx,
 		ErrorSound: func() {
