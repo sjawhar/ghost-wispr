@@ -1483,6 +1483,16 @@ def arecord(args):
         f.write(max(data, 0).to_bytes(4, "little"))
         f.flush()
 
+    final = {"held": False}
+
+    def final_hold():
+        """arecord-final-rewrite: the header's rewrite, then 800 ms (2 s with arecord-final-hold-2s,
+        so that the sampler reads in the hold however loaded the machine) with the file still open,
+        so that a sampler that reads arecord's offset reads 44 bytes for as long as it lasts."""
+        rewrite_header()
+        time.sleep(2.0 if "arecord-final-hold-2s" in SCENARIO else 0.8)
+        final["held"] = True
+
     def stopped(*_):
         # The time arecord was told to stop, by the fake's clock: no sample it captured after it is
         # in the file (arecord-stopped-at, which a case reads).
@@ -1512,6 +1522,11 @@ def arecord(args):
                 status.write("closed\n")
             os.replace(status_path + ".closed", status_path)
             log_to("terminal-stall", "the held write of %d bytes, to %d, landed after the sampler's size read; the substream then closed" % (held, stalled["until"]))
+        # With arecord-final-rewrite, the hold comes before the capture's close, as aplay.c's
+        # end_wave comes before snd_pcm_close: the substream shows the capture running while the file
+        # already holds all it ever will. After a terminal stall the close came first.
+        if "arecord-final-rewrite" in SCENARIO and f is not None and stalled["sampler"] is None:
+            final_hold()
         write("recording-stopped", "1")
         close_substream()
         sys.exit(0)
@@ -1778,14 +1793,12 @@ def arecord(args):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if unlock is not None:
             os.chmod(unlock[0], unlock[1])
-        # arecord-final-rewrite holds 800 ms after the header's rewrite (2 s with
-        # arecord-final-hold-2s, so that the sampler reads in the hold however loaded the machine),
-        # and keeps the file open until it has written its sounds, so that a sampler that reads
-        # arecord's offset reads 44 bytes for as long as arecord lives. But for
-        # arecord-terminal-stall's close, the substream shows it running through the hold.
-        if "arecord-final-rewrite" in SCENARIO and f is not None:
-            rewrite_header()
-            time.sleep(2.0 if "arecord-final-hold-2s" in SCENARIO else 0.8)
+        # arecord-final-rewrite's hold, where the stop did not hold already (after a terminal stall,
+        # whose substream is closed by now); and the file stays open until the fake has written its
+        # sounds, so that a sampler that reads arecord's offset reads 44 bytes for as long as arecord
+        # lives.
+        if "arecord-final-rewrite" in SCENARIO and f is not None and not final["held"]:
+            final_hold()
         for pid in frozen:
             os.kill(pid, signal.SIGCONT)
         close_substream()
