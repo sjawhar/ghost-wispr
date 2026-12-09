@@ -17,16 +17,34 @@ type anthropicClient struct {
 	client   anthropic.Client
 	model    string
 	provider string // the provider's name, which its errors name
+	settings        // the request settings NewClient was given
 	reported        // the model each answer names
 }
 
-func newAnthropicClient(p *providers.Provider, model string) *anthropicClient {
+func newAnthropicClient(p *providers.Provider, model string, s settings) *anthropicClient {
 	client := anthropic.NewClient(
 		option.WithAPIKey(providers.KeyPlaceholder),
 		option.WithBaseURL(p.BaseURL()),
 		option.WithHTTPClient(p.HTTPClient(nil)),
 	)
-	return &anthropicClient{client: client, model: model, provider: p.Name}
+	return &anthropicClient{client: client, model: model, provider: p.Name, settings: s}
+}
+
+// params is a message of messages with the client's settings: the answer's
+// token cap, which the Messages API needs, and the temperature, if the
+// client has one.
+func (c *anthropicClient) params(messages []Message) anthropic.MessageNewParams {
+	systemBlocks, chatMessages := c.convertMessages(messages)
+	params := anthropic.MessageNewParams{
+		Model:     anthropic.Model(c.model),
+		MaxTokens: maxAnswerTokens,
+		System:    systemBlocks,
+		Messages:  chatMessages,
+	}
+	if c.temperature != nil {
+		params.Temperature = anthropic.Float(float64(*c.temperature))
+	}
+	return params
 }
 
 func (c *anthropicClient) convertMessages(messages []Message) ([]anthropic.TextBlockParam, []anthropic.MessageParam) {
@@ -61,13 +79,7 @@ func (c *anthropicClient) extractText(resp *anthropic.Message) (string, error) {
 }
 
 func (c *anthropicClient) Complete(ctx context.Context, messages []Message) (string, error) {
-	systemBlocks, chatMessages := c.convertMessages(messages)
-	resp, err := c.client.Messages.New(ctx, anthropic.MessageNewParams{
-		Model:     anthropic.Model(c.model),
-		MaxTokens: maxAnswerTokens,
-		System:    systemBlocks,
-		Messages:  chatMessages,
-	})
+	resp, err := c.client.Messages.New(ctx, c.params(messages))
 	if err != nil {
 		return "", fmt.Errorf("%s completion: %w", c.provider, providererr.From(c.provider, err))
 	}
@@ -80,18 +92,13 @@ func (c *anthropicClient) Complete(ctx context.Context, messages []Message) (str
 }
 
 func (c *anthropicClient) CompleteJSON(ctx context.Context, messages []Message, schema map[string]any) (json.RawMessage, error) {
-	systemBlocks, chatMessages := c.convertMessages(messages)
-	resp, err := c.client.Messages.New(ctx, anthropic.MessageNewParams{
-		Model:     anthropic.Model(c.model),
-		MaxTokens: maxAnswerTokens,
-		System:    systemBlocks,
-		Messages:  chatMessages,
-		OutputConfig: anthropic.OutputConfigParam{
-			Format: anthropic.JSONOutputFormatParam{
-				Schema: schema,
-			},
+	params := c.params(messages)
+	params.OutputConfig = anthropic.OutputConfigParam{
+		Format: anthropic.JSONOutputFormatParam{
+			Schema: schema,
 		},
-	})
+	}
+	resp, err := c.client.Messages.New(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("%s json completion: %w", c.provider, providererr.From(c.provider, err))
 	}
