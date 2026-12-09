@@ -1674,8 +1674,9 @@ func TestACorpusOutcomeThatCannotHoldIsRefused(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			plans, req, owned, asked := heldRun(t, base, corpusOutcome{Act: c.act, Target: &corpusTarget{Issue: "ABC-12"}})
-			log := &replayLog{writes: []dispatchWrite{{At: asked.Add(time.Second), Recording: "S1", Method: "comment", Name: "comment", Target: "ABC-12", Text: "The meeting's notes."}}}
-			record := &replayRecord{writes: []storage.VoiceItem{{SessionID: "S1", Kind: "write", Name: c.recorded, Text: "The meeting's notes."}}}
+			const link = "dispatch://ABC-12/comment/dry-1"
+			log := &replayLog{writes: []dispatchWrite{{At: asked.Add(time.Second), Recording: "S1", Method: "comment", Name: "comment", Target: "ABC-12", Text: "The meeting's notes.", Link: link}}}
+			record := &replayRecord{writes: []storage.VoiceItem{{SessionID: "S1", Kind: "write", Name: c.recorded, Target: "ABC-12", Text: "The meeting's notes.", Status: "ok", Link: link}}}
 			run := &replayRun{}
 			run.fill(t.Context(), []*corpusRequest{req}, owned, plans, log, record, nil)
 			if got := &run.Requests[0]; got.Useful != c.useful {
@@ -1683,6 +1684,56 @@ func TestACorpusOutcomeThatCannotHoldIsRefused(t *testing.T) {
 			}
 			if len(run.Acts) != 1 || run.Acts[0].Name != c.recorded {
 				t.Errorf("the run's acts are %+v; want the one write, named %s", run.Acts, c.recorded)
+			}
+		})
+	}
+}
+
+// TestAWriteIsNamedByItsOwnLink fails if a comment write is named by the
+// voice-record row of another write of the same text: a comment on ABC-12
+// and the meeting's notes on XYZ-34, in one meeting, with one body (both
+// functions write through Writer.Comment, so equal text is no malformed
+// input). Each row holds the link the dry writer returned for its own write,
+// and only that link names it, in either order. The request that accepts a
+// comment on ABC-12 is then useful, and one that accepts notes on ABC-12 is
+// not. Its control, two bodies, names them the same.
+func TestAWriteIsNamedByItsOwnLink(t *testing.T) {
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name          string
+		first, second string // the functions, in the order they wrote
+		sameText      bool
+	}{
+		{"a comment, then notes of the same text", "comment", "put_notes", true},
+		{"notes, then a comment of the same text", "put_notes", "comment", true},
+		{"control: a comment, then notes of another text", "comment", "put_notes", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, _, _, asked := heldRun(t, base)
+			second := "The tap merged."
+			if !c.sameText {
+				second = "The notes differ."
+			}
+			log := &replayLog{writes: []dispatchWrite{
+				{At: asked.Add(time.Second), Recording: "S1", Method: "comment", Name: "comment", Target: "ABC-12", Text: "The tap merged.", Link: "dispatch://ABC-12/comment/dry-1"},
+				{At: asked.Add(20 * time.Second), Recording: "S1", Method: "comment", Name: "comment", Target: "XYZ-34", Text: second, Link: "dispatch://XYZ-34/comment/dry-2"},
+			}}
+			record := &replayRecord{writes: []storage.VoiceItem{
+				{SessionID: "S1", Kind: "write", Name: c.first, Target: "ABC-12", Text: "The tap merged.", Status: "ok", Link: "dispatch://ABC-12/comment/dry-1"},
+				{SessionID: "S1", Kind: "write", Name: c.second, Target: "XYZ-34", Text: second, Status: "ok", Link: "dispatch://XYZ-34/comment/dry-2"},
+			}}
+			writes := writesOf(log, record)
+			if len(writes) != 2 || writes[0].Name != c.first || writes[1].Name != c.second {
+				t.Fatalf("the writes are named %+v; want %s on ABC-12, then %s on XYZ-34", writes, c.first, c.second)
+			}
+			other := map[string]string{"comment": "put_notes", "put_notes": "comment"}[c.first]
+			for _, act := range []string{c.first, other} {
+				plans, req, owned, _ := heldRun(t, base, corpusOutcome{Act: act, Target: &corpusTarget{Issue: "ABC-12"}})
+				run := &replayRun{}
+				run.fill(t.Context(), []*corpusRequest{req}, owned, plans, log, record, nil)
+				if got := &run.Requests[0]; got.Useful != (act == c.first) {
+					t.Errorf("the request that accepts %s on ABC-12 is %s (%s); want useful %v", act, got.Result, got.CodeCheck.Why, act == c.first)
+				}
 			}
 		})
 	}

@@ -435,17 +435,20 @@ func (r *replayRun) fill(ctx context.Context, requests []*corpusRequest, owned m
 
 // writesOf is every dry Dispatch write of log, each named by the function
 // that made it: a comment's is the one whose write row in the voice record
-// holds the text it wrote, as comment and put_notes both comment.
+// holds the link the dry writer returned for it, as comment and put_notes
+// both comment. A link names one write: another write of the same text is
+// never named by it. A comment no row holds the link of keeps its name.
 func writesOf(log *replayLog, record *replayRecord) []dispatchWrite {
 	writes := slices.Clone(log.writes)
 	for i := range writes {
 		w := &writes[i]
-		if w.Method != "comment" {
+		if w.Method != "comment" || w.Link == "" {
 			continue
 		}
 		for j := range record.writes {
-			if row := &record.writes[j]; row.Text == w.Text && row.SessionID == w.Recording {
+			if row := &record.writes[j]; row.Link == w.Link {
 				w.Name = row.Name
+				break
 			}
 		}
 	}
