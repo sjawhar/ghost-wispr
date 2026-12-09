@@ -163,10 +163,10 @@ describe('App', () => {
     })
   })
 
-  // The session's page shows its questions to agents with its other data,
-  // reads them again when an answer lands and when it is spoken, and shows
-  // none once the session is deleted: it failed while the page showed none.
-  it("shows a session's questions to agents as their answers land and are spoken", async () => {
+  // The session's page shows its voice record with its other data, reads it
+  // again when an agent's answer lands and when it is spoken, and shows none
+  // once the session is deleted: it failed while the page showed none.
+  it("shows a session's agent replies as they land and are spoken, and none once deleted", async () => {
     const session = {
       id: 's1',
       title: 'Standup',
@@ -178,19 +178,33 @@ describe('App', () => {
       summary_preset: 'default',
       audio_path: '',
     }
-    const task = {
-      id: 'evt-1',
-      issue_key: 'ABC-12',
-      holder: 'session:agent-7',
-      state: 'working',
-      asked_at: '2026-11-19T09:10:00Z',
-      answer_written: '',
+    const message = {
+      id: 1,
+      at: '2026-11-19T09:10:00Z',
+      act: 'a1',
+      name: 'ask_agent',
+      status: 'ok',
+      target: 'session:agent-7',
+      text: 'Is ABC-12 merged?',
+      replies: [],
     }
+    const asked: VoiceExchange = {
+      session_id: 's1',
+      exchange: 1,
+      at: '2026-11-19T09:10:00Z',
+      heard: [],
+      said: [],
+      calls: [],
+      writes: [],
+      messages: [message],
+      replies: [],
+    }
+    const url = '/api/sessions/s1/voice-record'
     const unit: Record<string, unknown> = {
       '/api/dates': ['2026-11-19'],
       '/api/sessions?date=2026-11-19': [session],
       '/api/sessions/s1': { session, segments: [] },
-      '/api/sessions/s1/voice-tasks': [task],
+      [url]: [asked],
     }
     const fetchMock = stubUnit(rules, {}, unit)
     const voiceEvent = (type: string) =>
@@ -203,29 +217,24 @@ describe('App', () => {
     render(App)
 
     await fireEvent.click(await screen.findByText('Standup'))
-    const questions = await screen.findByRole('region', { name: 'Questions to agents' })
-    expect(within(questions).getByText('ABC-12')).toBeTruthy()
-    expect(within(questions).getByText('waiting')).toBeTruthy()
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toContain('/api/sessions/s1')
+    const record = await screen.findByRole('region', { name: 'Voice record' })
+    expect(within(record).getByText('Is ABC-12 merged?')).toBeTruthy()
+    expect(fetchMock.mock.calls.map(([input]) => String(input))).toContain('/api/sessions/s1')
 
-    const answered = { ...task, state: 'done', answer_written: 'It merged.' }
-    unit['/api/sessions/s1/voice-tasks'] = [answered]
+    const reply = { id: 2, at: '2026-11-19T09:12:00Z', text: 'It merged.', held: false }
+    const answered: VoiceExchange = { ...asked, messages: [{ ...message, replies: [reply] }] }
+    unit[url] = [answered]
     voiceEvent('voice_answer_ready')
-    expect(await screen.findByText('It merged.')).toBeTruthy()
-    expect(screen.getByText('answered')).toBeTruthy()
-    expect(screen.getByRole('region', { name: 'Questions to agents' }).textContent).toContain(
-      'not spoken',
-    )
+    expect(await within(record).findByText('It merged.')).toBeTruthy()
 
-    unit['/api/sessions/s1/voice-tasks'] = [{ ...answered, spoken_at: '2026-11-19T09:13:00Z' }]
+    unit[url] = [
+      {
+        ...answered,
+        said: [{ id: 3, at: '2026-11-19T09:13:00Z', text: 'ABC-12 merged.', held: false }],
+      },
+    ]
     voiceEvent('voice_spoken')
-    await waitFor(() =>
-      expect(
-        screen
-          .getByRole('region', { name: 'Questions to agents' })
-          .querySelector('time[datetime="2026-11-19T09:13:00Z"]'),
-      ).not.toBeNull(),
-    )
+    expect(await within(record).findByText('ABC-12 merged.')).toBeTruthy()
 
     applyEvent({
       type: 'session_deleted',
@@ -234,9 +243,7 @@ describe('App', () => {
       session_id: 's1',
       source_session_ids: [],
     } as never)
-    await waitFor(() =>
-      expect(screen.queryByRole('region', { name: 'Questions to agents' })).toBeNull(),
-    )
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Voice record' })).toBeNull())
     expect(screen.queryByText('It merged.')).toBeNull()
   })
 
@@ -270,7 +277,6 @@ describe('App', () => {
       '/api/dates': ['2026-12-03'],
       '/api/sessions?date=2026-12-03': [session],
       '/api/sessions/s1': { session, segments: [] },
-      '/api/sessions/s1/voice-tasks': [],
       [url]: [exchange],
     }
     const fetchMock = stubUnit(rules, {}, unit)
