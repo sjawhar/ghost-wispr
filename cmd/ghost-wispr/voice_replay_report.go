@@ -564,7 +564,7 @@ func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, 
 		if run.holds(at) {
 			r.Spoken = append(r.Spoken, spokenReport{AfterTo: after(at), Text: s.Text, State: s.state()})
 			if !s.Played.IsZero() || s.Joined {
-				for _, f := range spokenFacts(s.Text, evidenceBefore(log, s.At)) {
+				for _, f := range spokenFacts(s.Text, evidenceBefore(log, session, s.At)) {
 					f.AfterTo = after(at)
 					r.SpokenFacts = append(r.SpokenFacts, f)
 				}

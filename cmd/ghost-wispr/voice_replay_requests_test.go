@@ -71,3 +71,63 @@ func TestEachRequestReportsItsCallsHeldAnswersAndSpokenFacts(t *testing.T) {
 		}
 	}
 }
+
+// TestASentenceInitialNameIsMeasured fails if the spoken-fact column drops
+// a name because it begins a sentence, as "Maria" in "Maria owns the tap.",
+// or reports as a name a word any sentence can begin with ("The", "Sure",
+// "It's"). Its control, the same name inside a sentence, is measured too,
+// and a name the evidence holds is not reported.
+func TestASentenceInitialNameIsMeasured(t *testing.T) {
+	for _, c := range []struct {
+		text, evidence string
+		want           []string
+	}{
+		{"Maria owns the tap.", "", []string{"name Maria"}},
+		{"Sure. Maria merged it. It's in review; it ships Friday.", "", []string{"name Maria", "name Friday"}},
+		{"The build is green. Yes, Kowalski says so!", "", []string{"name Kowalski"}},
+		{"control: The owner is Maria.", "", []string{"name Maria"}},
+		{"Maria owns the tap.", "Maria filed it.", nil},
+	} {
+		var got []string
+		for _, f := range spokenFacts(strings.TrimPrefix(c.text, "control: "), c.evidence) {
+			got = append(got, f.Kind+" "+f.Text)
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("the facts of %q with evidence %q are %q; want %q", c.text, c.evidence, got, c.want)
+		}
+	}
+}
+
+// TestTheSpokenFactsReadOnlyTheirMeetingsEvidence fails if what another
+// recorder session's voice was given, its transcript, its function results
+// or its replies, counts as evidence for a speech of this meeting: that
+// meeting's conversation ended with it, so a fact this meeting's voice
+// repeats from it came from nowhere this voice was given. Its controls: the
+// same evidence in this meeting, and a function result of this meeting that
+// reads the earlier one (past_meetings), hold the facts.
+func TestTheSpokenFactsReadOnlyTheirMeetingsEvidence(t *testing.T) {
+	base := lateBase
+	speech := spokenText{At: base.Add(10 * time.Second), Played: base.Add(11 * time.Second), Recording: "S2", Speech: 1, Text: "The owner is Maria; ABC-12 ships Friday in PR 80.", Ended: true}
+	facts := "Maria owns ABC-12; PR 80 ships Friday."
+	for _, c := range []struct {
+		name string
+		log  *replayLog
+		want int
+	}{
+		{"the other meeting's transcript", &replayLog{segments: []heardSegment{{At: base, Session: "S1", Text: facts}}}, 4},
+		{"the other meeting's function result", &replayLog{calls: []functionCall{{At: base, Recording: "S1", Name: "dispatch_read", Status: "ok", Output: facts}}}, 4},
+		{"a reply to the other meeting", &replayLog{replies: []replyEntry{{Reply: corpusReply{Session: "S1", From: "agent-7", Text: facts}, At: base, Delivered: true, Held: true}}}, 4},
+		{"control: this meeting's transcript", &replayLog{segments: []heardSegment{{At: base, Session: "S2", Text: facts}}}, 0},
+		{"control: this meeting's read of the earlier one", &replayLog{calls: []functionCall{{At: base, Recording: "S2", Name: "past_meetings", Status: "ok", Output: facts}}}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			c.log.spoken = []spokenText{speech}
+			run := &requestRun{from: base, to: base.Add(time.Minute), spoken: c.log.spoken}
+			var r requestReport
+			r.describe(run, base, c.log, nil, nil, "S2")
+			if len(r.SpokenFacts) != c.want {
+				t.Errorf("the spoken facts are %+v; want %d", r.SpokenFacts, c.want)
+			}
+		})
+	}
+}
