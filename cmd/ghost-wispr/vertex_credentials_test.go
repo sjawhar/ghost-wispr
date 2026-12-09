@@ -72,8 +72,8 @@ func carries(seen []string, token string) bool {
 	return false
 }
 
-// TestVertexUsesConfiguredCredentials fails if a summary, an embedding or a
-// genai call (the Concierge's) on a Vertex AI provider does not carry the
+// TestVertexUsesConfiguredCredentials fails if a summary, an embedding or
+// another genai call on a Vertex AI provider does not carry the
 // token of the credential file google_credentials_file names, the office
 // Pi's X.509 workload identity, or if a Vertex AI provider is taken for a
 // summary batch provider: genai sends it no batch of inlined requests.
