@@ -9,17 +9,20 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// TestReadmeStatesVoiceConsent fails if the README's voice section, or the
-// office Pi's posted recording rules, leave out what the meeting voice hears,
-// where the room's words go, or what a deletion cannot recall: a question sent
-// to an agent leaves the unit (plan "Decisions": deletion; dispatch://INFRA-4592).
+// TestReadmeStatesVoiceConsent fails if the README leaves out the three
+// capture states and what the unit captures and sends in each, what leaves
+// the unit on GPT-Live and on the Deepgram voice and when, or what a deletion
+// cannot recall: a write or a message to an agent leaves the unit, and an
+// agent keeps what it read through the API. It also fails if the office Pi
+// turns the voice on with no posted recording rule saying that a question to
+// an agent leaves the unit, or turns the paused listener on.
 func TestReadmeStatesVoiceConsent(t *testing.T) {
 	readme := readmeText(t)
 	for _, words := range []string{
 		"The voice hears the room only while the light reads red",
 		"While capture is paused, nothing of the voice hears the room: no wake phrase is read",
 		"In listening, only the paused listener hears it, on the unit, for the start",
-		// R1, R2 and R20: the three states, and what each captures and sends.
+		// The three states, and what each captures and sends.
 		"| recording | red | not muted | open | Audio passes the capture gate to the recording, Deepgram and, during an exchange, the voice |",
 		"| listening | off | not muted | open, for the paused listener only | Only the paused listener hears the room",
 		"It stores, sends and logs nothing: no audio reaches the recording, Deepgram or a voice",
@@ -29,66 +32,60 @@ func TestReadmeStatesVoiceConsent(t *testing.T) {
 		"A pause saved before the listener comes back closed",
 		"A saved listening comes back closed at start-up until the Jabra's button is",
 		"The service unit sets `LimitCORE=0` and `MemorySwapMax=0`",
-		"Voice A, text-to-speech (`voice.engine: tts`), sends no room audio anywhere",
-		"The asker's words after the wake phrase go to the Concierge's model",
-		"The text Wispr speaks goes to the text-to-speech provider",
-		"A question sent to an agent leaves the unit, and deleting the segment or the session cannot recall it",
-		"Deleting a session erases its questions and the answers the agents wrote",
-		"An agent's written answer may quote the asker, and only a session delete erases it: a segment delete does not",
-		"The `voice_tasks` ledger of questions sent to agents holds none of the room's words",
-		// The question log (dispatch://INFRA-5782).
-		"The unit keeps each question to Wispr, its answer and how it ended, and deletes them with its session or with a segment its words were heard in.",
-		"A segment delete erases each question whose words",
-		"With voice A, every pause, light hold, press of the Jabra's Mute button",
-		"With `voice.engine: dgagent` (voice C, a voice agent), during an exchange only",
-		"open_ai/gpt-5.6-luna",
-		"google/gemini-3.5-flash",
-		"Between exchanges no room audio goes to the Voice Agent",
-		"Deepgram's model answers itself using the unit's functions",
-		// R14, GPT-Live (voice B): what leaves the unit, and when.
-		"Voice B, speech-to-speech (`voice.engine: gptlive`), sends room audio to OpenAI's GPT-Live during an exchange only",
+		"Every pause, light hold, press of the Jabra's Mute button and shutdown closes the voice's sessions at once",
+		// GPT-Live: what leaves the unit, and when.
+		"GPT-Live (`voice.engine: gptlive`) sends room audio to OpenAI's GPT-Live during an exchange only",
 		"from the wake phrase on: nothing said before the wake phrase goes",
-		"When a session opens, the last 2 minutes of the transcript and the conversation the unit saved of this recording session go to OpenAI with it",
+		"When a session opens, the last 2 minutes of the transcript, the conversation the unit saved of this recording session and its held results go to OpenAI with it",
 		"Any part of the transcript the backend reads with `transcript`",
 		"The backend's search words go to OpenAI's web search",
-		"its Dispatch search words and reads go to Dispatch, and what Dispatch returns goes to OpenAI",
 		"Between exchanges the session stays open with its input muted: no room audio goes",
-		"A requested write sends its text to Dispatch; deleting the local recording or transcript does",
-		"not recall it. For meeting notes, the transcript so far goes to the configured summarization",
-		"provider, and the resulting summary goes to Dispatch. The read-back and outcome sentences go to",
-		"the text-to-speech provider `tts.model` names.",
+		"A pause, a light hold, a press of the Jabra's Mute button and shutdown close GPT-Live's session within 500 ms",
+		"a backend response already running when someone pauses can finish at OpenAI",
+		// The Deepgram voice: what leaves the unit, and when.
+		"The Deepgram voice (`voice.engine: dgagent`) sends room audio to Deepgram's Voice Agent during an exchange only",
+		"When a session opens, the last 2 minutes of the transcript, the saved conversation and the held results go to Deepgram, and at each function call its result goes too",
+		"Deepgram sends all of it, with the room's words it transcribes, to the maker of the think model it runs: by default OpenAI, or Google when the fallback runs",
+		"(`open_ai/gpt-5.6-luna` by default, with `google/gemini-3.5-flash` behind it when it fails a turn)",
+		"Between exchanges no room audio goes to the Voice Agent",
+		// Either voice: Dispatch, the agents, and what a deletion cannot recall.
+		"On either voice, Dispatch search words, reads and writes go to Dispatch, with the unit's own token, and what Dispatch returns goes to the voice's model",
+		"A message to an agent (`ask_agent`, `tell_agent`) goes through Envoy to the agent's session",
+		"The agent reads the message with its own model, so the message also reaches that model's vendor",
+		"A write leaves the unit, and so does a message to an agent: deleting a segment or the session recalls neither",
+		"An agent that read the transcript through the unit's API keeps what it read",
+		"Any agent can tell the meeting something: it sends the unit's Envoy session a message",
+		"The message becomes a held result of the meeting that records now",
+		// The record and its deletion.
+		"Deleting a session erases its record",
+		"A segment delete erases each heard and said row of the record whose words",
+		// The writes.
+		"A requested write sends its text to Dispatch; deleting the local recording or transcript does not recall it",
+		"For meeting notes, the transcript so far goes to the configured summarization provider, and the resulting summary goes to Dispatch",
+		"The read-back and outcome sentences go to the text-to-speech provider `tts.model` names",
 		"Before each Dispatch write or undo, Wispr speaks one sentence saying what it will do and where,",
 		"without reading the content, then waits 10 seconds from the end of the sentence.",
 		"A pause or light hold cancels a waiting write without speaking.",
 		"The limit is five sends, writes and undos combined per exchange, and 30 per hour.",
-		// R8: an ask waits on the person the room chose, and a new issue goes to nobody.
+		// An ask waits on the person the room chose, and a new issue goes to nobody.
 		"and it sends the chosen person's email as the ask's recipient. The ask waits on that person,",
 		"and Wispr reports success only when Dispatch confirms them as its recipient. A new issue has no",
 		"assignee and no route; if Dispatch does not confirm both empty, Wispr reports the write as",
-		"A pause, a light hold, a press of the Jabra's Mute button and shutdown close GPT-Live's session within 500 ms",
-		"a backend response already running when someone pauses can finish at OpenAI",
 		"| `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` |",
 		"| `voice.engine` (`GHOST_WISPR_VOICE_ENGINE`) | `gptlive` |",
 		"| `voice.gptlive.model` | `openai/gpt-live-1.1` with no `providers` |",
-		// R7 and R10: when an answer may speak, and the sounds.
-		"It speaks by itself only when nobody has spoken since the question and the light still reads red",
-		"Every gate closing, a pause or a light hold, ends the recording session, and an ended session's answers are never spoken: they stay in writing on that session's page",
-		"Wispr plays a rising three-note sound twice after a second in which nobody speaks",
-		"For 6 s after Wispr's answer, a follow-up that the transcript ends with a question mark needs no wake phrase",
-		"Anything else said in those 6 s is side talk: no voice answers it, and nothing of it goes to Dispatch",
-		"the live Deepgram request carries them, and Dispatch's project keys, as Nova-3 keyterms",
-		"\"In for\" reads as INFRA only before a number of three or more digits",
-		"\"Wispr, never mind\" cancels the newest question to an agent that has not answered yet; with no such question, it drops the meeting's newest answer still waiting, which then never sounds or speaks",
-		"the blink(1)'s LED 2 flashes green while the unit records",
+		// Held results, and the sounds.
+		"a held result plays the answer sound, a rising three-note sound played twice, and the blink(1)'s LED 2 flashes green for 60 seconds",
+		"The voice says a held result only when someone asks for it",
+		"Every gate closing, a pause or a light hold, ends the recording session, and an ended session's held results are never spoken: they stay in writing on that session's page",
 		"a single high note when capture starts recording",
 		"a falling two-note sound when Wispr cannot do what was asked",
-		// R13: the settings page.
+		"the live Deepgram request carries them, and Dispatch's project keys, as Nova-3 keyterms",
+		// The settings page.
 		"The settings page turns the voice on or off and picks the voice and the text-to-speech provider, with no restart",
-		"With the voice off, the unit reads no wake phrase, closes its voice Envoy session and runs no Concierge",
-		// R20: every text recipient, and vendor errors.
-		"so the question also reaches that model's vendor",
+		"With the voice off, the unit reads no wake phrase and closes its voice Envoy session",
+		// Vendor errors.
 		"A speech vendor's error message that quotes the text to speak is left out of the journal",
-		"`voice_tasks_changed`",
 	} {
 		if !strings.Contains(readme, words) {
 			t.Errorf("the README does not say %q", words)

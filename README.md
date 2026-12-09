@@ -35,9 +35,9 @@ Microphone → Deepgram WebSocket → Session Manager → SQLite
 - `internal/summary/` — session summaries
 - `internal/config/` — settings, and the model providers each role names; `internal/providers/` — how Ghost Wispr signs in to each provider, and its check
 - `internal/gdrive/` — Google Drive sync (optional)
-- `internal/voice/` — the meeting voice: the exchange loop (voices B and C) and the Supervisor (voice A), the room-audio tap, the chimes; `internal/voice/tts/` is voice A, `internal/voice/gptlive/` voice B, `internal/voice/dgagent/` voice C, `internal/voice/tools/` their shared functions
+- `internal/voice/` — the meeting voice: the exchange loop, the room-audio tap, the chimes; `internal/voice/gptlive/` is GPT-Live, `internal/voice/dgagent/` the Deepgram voice, `internal/voice/tools/` their shared functions; `internal/tts/` — the text-to-speech engines
 - `internal/wake/transcript/` — the wake phrase on the live transcript
-- `internal/concierge/`, `internal/dispatch/`, `internal/envoy/` — the Concierge, its Dispatch client and the unit's Envoy session
+- `internal/dispatch/`, `internal/envoy/` — the Dispatch client and the unit's Envoy session
 - `cmd/ghost-wispr-bridge/` — the call bridge, which runs beside the Attendee meeting bot in a cloud instance (mode `bridge`), and the watcher, which starts and stops that instance from the bot's calendar (mode `watch`); its `callfault` build is the test instance's
 - `internal/call/` — the link between the call bridge and the unit: audio frames, control messages, link versions; `internal/calendar/` — which calendar events bring the bot, and when
 - `tools/callprobe/` — the measuring tool for a test call: delay, echo and the link's ping times
@@ -110,7 +110,7 @@ In `ghost-wispr.local.yaml`, `null` deletes an entry of `providers`, of `summari
 | `GHOST_WISPR_GDRIVE_FOLDER_ID` | No | — | Google Drive folder for audio sync |
 | `GHOST_WISPR_PUBLIC_URL` | No | — | The unit's own HTTPS address (`public_url`), such as its tailnet name: pages there may use the API, and Envoy events link to sessions under it |
 | `GHOST_WISPR_RECORDING_RULES` | No | — | The rules the web UI shows under Recording rules (`recording_rules`), as a JSON list of strings. A settings save never writes them into `ghost-wispr.local.yaml`: once the variable is removed, the config's rules apply |
-| `GHOST_WISPR_ENVOY_ENABLED`, `GHOST_WISPR_ENVOY_HUB_URL` | No | `false`, — | Publish session events to the Envoy hub's listener (`envoy_enabled`, `envoy_hub_url`; [Envoy events](#envoy-events)). It turns only the events on or off: the meeting voice's own Envoy session follows `concierge.envoy_url` alone |
+| `GHOST_WISPR_ENVOY_ENABLED`, `GHOST_WISPR_ENVOY_HUB_URL` | No | `false`, — | Publish session events to the Envoy hub's listener (`envoy_enabled`, `envoy_hub_url`; [Envoy events](#envoy-events)). It turns only the events on or off: the meeting voice's own Envoy session follows `voice.envoy_url` alone |
 | `google_credentials_file` | No | — | Authoritative Google credential file, for Google Drive and each provider that signs in with Google; when empty, Application Default Credentials are used |
 
 `ghost-wispr google-id-token --audience URL` mints an ID token from this credential file. Use `--credentials PATH` to override it for one command. `ghost-wispr --help` lists every subcommand.
@@ -165,8 +165,6 @@ summarization:
   model: vertex/gemini-4-carbon
 embedding:
   model: gateway/gemini-embedding-2
-concierge:
-  model: vertex/gemini-3.5-flash-lite
 tts:
   model: vertex-us/gemini-3.8-flash-tts
   voice: Kore
@@ -188,7 +186,7 @@ has no providers.
 | `api` | The wire API: `openai` (the OpenAI API), `anthropic` (Anthropic's Messages API), `vertex` (Google Vertex AI), `gemini` (Google's Gemini API), `deepgram`, `elevenlabs` or `google-tts` (Google Cloud Text-to-Speech) |
 | `url` | The API's base URL. Empty is its public address: `https://api.openai.com/v1`, `https://api.anthropic.com`, `https://generativelanguage.googleapis.com`, `https://api.deepgram.com`, `https://api.elevenlabs.io`, `https://texttospeech.googleapis.com`, and for Vertex AI the host of its location. An OpenAI API URL ends in `/v1` |
 | `project`, `location` | Vertex AI only: the Google Cloud project (by default the project of a service-account credential file), and the location: `global` (the default), `us`, `eu` or a region such as `us-central1` |
-| `labels` | Vertex AI only: request labels, such as `owner: example-owner`, that each Gemini generate call on the provider carries (`generateContent` and `streamGenerateContent`: summaries, the Concierge and Gemini TTS); Vertex AI copies them into Cloud Billing for pay-as-you-go traffic. Each provider carries its own. Embeddings and the provider check carry none. Google's rules allow a key of 1 to 63 lowercase or international letters, digits, `_` or `-` that starts with a letter, a value of up to 63 of them, and at most 64 labels a call. Labels that break these rules warn at start, and are sent as written: Vertex AI answers such a call, but Cloud Billing may not attribute spend by them. Labels on another API warn at start, and its calls carry none |
+| `labels` | Vertex AI only: request labels, such as `owner: example-owner`, that each Gemini generate call on the provider carries (`generateContent` and `streamGenerateContent`: summaries and Gemini TTS); Vertex AI copies them into Cloud Billing for pay-as-you-go traffic. Each provider carries its own. Embeddings and the provider check carry none. Google's rules allow a key of 1 to 63 lowercase or international letters, digits, `_` or `-` that starts with a letter, a value of up to 63 of them, and at most 64 labels a call. Labels that break these rules warn at start, and are sent as written: Vertex AI answers such a call, but Cloud Billing may not attribute spend by them. Labels on another API warn at start, and its calls carry none |
 | `auth.kind` | How Ghost Wispr signs in, one of the kinds below |
 | `auth.read_only` | `api_key` only: `true` means the deployment owns the `auth.env` key. The settings page does not offer a key input, and a `provider_keys` PATCH for it returns 400. On another `auth.kind` it does nothing, and the start warns |
 
@@ -209,10 +207,9 @@ a new token.
 | `batch_transcription.model` | `GHOST_WISPR_BATCH_TRANSCRIPTION_MODEL` | `deepgram` | `transcription.model` | Transcribes a session's recording again after it ends |
 | `summarization.model`, a preset's `model` | `GHOST_WISPR_SUMMARIZATION_MODEL` | `openai`, `anthropic`, `vertex`, `gemini` | `openai/gpt-4o-mini` | Summaries, titles and speaker names |
 | `embedding.model` | `GHOST_WISPR_EMBEDDING_MODEL` | `openai`, `vertex`, `gemini` | off | Semantic search |
-| `concierge.model` | `GHOST_WISPR_CONCIERGE_MODEL` | `vertex`, `gemini`, `openai` | — | The meeting voice's Concierge. On an `openai` provider it streams chat completions with tool calls, so a model gateway's OpenAI API serves it, with Claude, OpenAI or Gemini models |
-| `tts.model`, `tts.voice`, `tts.max_length` | `GHOST_WISPR_TTS_MODEL`, `GHOST_WISPR_TTS_VOICE`, `GHOST_WISPR_TTS_MAX_LENGTH` | `vertex`, `gemini`, `openai`, `deepgram`, `elevenlabs`, `google-tts` | off; the model's default voice; 5000 characters | Text-to-speech: voice A, and `POST /api/tts/speak` |
-| `voice.gptlive.model` | — | `openai` | `openai/gpt-live-1.1` | Voice B: speech-to-speech, OpenAI GPT-Live |
-| `voice.dgagent.provider` | — | `deepgram` | `deepgram` | Voice C: Deepgram's Voice Agent. It names a provider alone: `voice.dgagent.think_model` uses Deepgram's own model names |
+| `tts.model`, `tts.voice`, `tts.max_length` | `GHOST_WISPR_TTS_MODEL`, `GHOST_WISPR_TTS_VOICE`, `GHOST_WISPR_TTS_MAX_LENGTH` | `vertex`, `gemini`, `openai`, `deepgram`, `elevenlabs`, `google-tts` | off; the model's default voice; 5000 characters | Text-to-speech: the meeting voice's read-back of each write, and `POST /api/tts/speak` |
+| `voice.gptlive.model` | — | `openai` | `openai/gpt-live-1.1` | The meeting voice GPT-Live: speech to speech |
+| `voice.dgagent.provider` | — | `deepgram` | `deepgram` | The meeting voice on Deepgram's Voice Agent. It names a provider alone: `voice.dgagent.think_model` uses Deepgram's own model names |
 
 A role whose provider/model names no provider, or a provider whose API the role cannot call, is
 off, and so is a role whose `api_key` provider has no key; the start warns about each, and
@@ -295,8 +292,8 @@ APIs, in the table above:
 2. Sign in: `google_id_token`, with the audience the gateway checks, when it admits Google ID
    tokens and lists the unit's service account; or `api_key`, with the gateway's key in `auth.env`.
 3. Name the gateway in the role, with the model as the gateway names it:
-   `embedding.model: gateway/gemini-embedding-2`, `summarization.model: gateway/<model>`,
-   `concierge.model: gateway/claude-haiku-4-5` or `gateway/openai/gpt-5-mini`.
+   `embedding.model: gateway/gemini-embedding-2`, or `summarization.model: gateway/<model>`, such as
+   `gateway/claude-haiku-4-5` or `gateway/openai/gpt-5-mini`.
 4. Check that it signs in: the settings page lists it, or `GET /api/providers?refresh=1`. The check
    of an `api: gemini` provider lists its models (`GET <url>/v1beta/models`) and counts a short
    text's tokens on each. When that list answers 404, as a gateway's Google routes do, it makes one
@@ -347,7 +344,7 @@ began with a key a save has since replaced is not kept as the provider's last ch
 - `GET /api/config` returns `tts` (`model`, `voice`) among its settings and, read-only, `providers` (each
   provider's settings, with no secret) and `models`: each role's provider/model as the running
   process resolved it, environment overrides included, under `live_transcription`,
-  `batch_transcription`, `summarization`, `embedding`, `concierge`, `tts`, `tts_voice`, `gptlive`
+  `batch_transcription`, `summarization`, `embedding`, `tts`, `tts_voice`, `gptlive`
   and `dgagent_provider`. It and each `PATCH /api/config` answer carry `revision: {run, count}`, the
   state of the config they hold: `count` rises by one with each change in this run of the unit,
   which `run` names. Of two answers in one run, the one with the higher count holds the later state,
@@ -452,14 +449,12 @@ The blink(1) has two LEDs. LED 1, the top one (`blink1-tool --led 1`), is the re
 means the unit records. Every check reads LED 1 alone back, and only exact red (255,0,0) lets audio
 through; a read that fails, or any other colour, stops capture as above. The recorder writes both
 LEDs red while it records and both off when it stops. LED 2, the bottom one, flashes green, half a
-second on and half a second off, while an agent's answer or a joined agent's raised hand waits for
-"Wispr, go ahead" (see "Meeting voice"). It goes back to red once nothing waits: the answer or the
-hand is spoken, "Wispr, never mind" drops the answer, the answer or the hand waits 60 s unspoken
-and drops (an answer stays in writing on the session's page), the hand comes down, or its session ends. At
-a pause, a light hold or shutdown it goes off with LED 1, and it never flashes while the unit does
-not record: in listening and in closed both LEDs are off, and a pause to either ends the session,
-which drops its waiting answers and hands. "Wispr, start recording" in listening brings LED 1 to
-red before LED 2 flashes again. It flashes only while room audio reaches the recording:
+second on and half a second off, for 60 s after a held result of the meeting arrives (see "Meeting
+voice"). It goes back to red when those 60 s end, when the voice turns off, or when its session
+ends; a held result stays in writing on the session's page. At a pause, a light hold or shutdown it
+goes off with LED 1, and it never flashes while the unit does not record: in listening and in closed
+both LEDs are off, and a pause to either ends the session, and with it the session's held results. It
+flashes only while room audio reaches the recording:
 while LED 1 is red for another reason, as while the microphone closes after a pause or reopens,
 LED 2 shows red. A check that finds LED 1 not red writes both LEDs red, and LED 2 stays red until a
 check finds LED 1 red again. A flash writes LED 2 alone, holds the lock below as every command
@@ -661,86 +656,67 @@ network, no transcript.
 
 ## Meeting voice
 
-With `voice.enabled`, people in the room can ask Wispr about the work tracked in Dispatch. They
-say the wake phrase at the start of a sentence: "Wispr, what is happening with the issue about
-the meeting voice?" ("Ghost Wispr" and "Hey Wispr" work too; "I will whisper it to you" does not).
-Wispr plays a short two-note sound and answers. With voices B and C, the selected model answers
-using the unit's functions (below). With voice A, the Concierge reads Dispatch's record, the voice
-speaks the answer, and the rest of this paragraph holds. For 6 s after Wispr's answer, a follow-up that the transcript ends with a question mark needs no wake phrase, and so does a reply when Wispr asked ("Did you mean Infra forty-five ninety-two, or
-Infra ten twenty-seven?", each key as people say one, or "What is its key?"). Anything else said in those 6 s is side talk: no voice answers it, and nothing of it goes to Dispatch.
-Voice A treats a reply to a question as side talk unless it picks an offered issue, names a key
-alone, or asks another question. A take-back such as "never mind" cancels the words before it,
-including across pauses; a question after the take-back can still be answered. Quoted words are
-not a take-back, and a quotation that never closes quotes nothing.
-"Thanks, Wispr" ends the exchange. When the record cannot answer, the Concierge asks the agent that holds the issue. When
-its answer lands, Wispr plays a rising three-note sound twice after a second in which nobody speaks, the
-blink(1)'s LED 2 flashes green while the unit records (see "Recording light"), and Wispr speaks
-the answer on "Wispr, go ahead" ("Wispr, go ahead, ABC-12" picks one of several), also when the
-transcript pieces it apart: "Whisper." and then "Go ahead." in a result of its own while an answer
-or a hand waits (with nothing waiting, those words are the call's request), or the name as a
-sentence's second or third word after words set off by commas ("Yeah. LINUX, Whisper. Go ahead.");
-said about Wispr ("Tell Whisper, go ahead") or quoted, it is no call. With voice A and nothing
-waiting, "Wispr, go ahead and …" is a request to the Concierge; a bare "Wispr, go ahead" then
-does nothing. An answer nobody invites drops after
-60 s, as a raised hand does. It speaks by
-itself only when nobody has spoken since the question and the light still reads red. "Wispr, never
-mind" cancels the newest question to an agent that has not answered yet; with no such question, it
-drops the meeting's newest answer still waiting, which then never sounds or speaks, and LED 2 stops
-flashing once no answer waits. The dropped answer stays in writing on the session's page.
-"Wispr, stop" stops it, and so does talking over it
-with real words; "mm-hm" or "yeah" alone does not. Only words said while it plays count, timed by
-when the microphone read them: the question it answers, or one asked in a pause, does not stop it
-when the live transcript sends that question's words late, up to about 8 minutes of audio. Other speech (`POST /api/tts/speak`) waits in
-its queue while the voice speaks. Two more sounds: a single high note when capture starts
-recording, and a falling two-note sound when Wispr cannot do what was asked (Dispatch or Envoy out
-of reach, a voice that fails, or a failed red check). A Dispatch search that finds nothing in its
-time is no outage: Wispr says "Dispatch's search is slow right now." with no error sound; a search
-Dispatch refuses is an outage, even when the refusal's body never comes. A key with a one-digit
-number is read as a key only when its project is one of Dispatch's and it is written as a key
-("INFRA-7") or said as the question's whole object ("what about Infra seven", "Infra 7"); inside
-other speech it is speech ("I bet 5", "the Infra 3 times", "Ops 1 and 2"), as are "the last 7 days"
-and "one" after a project ("the Infra one"). Wispr says an issue's status in words ("needs
-review"), even when its model writes the status as Dispatch does.
+With `voice.enabled`, people in the room can ask Wispr about the work tracked in Dispatch, ask it
+to write there, and ask it to reach an agent. They say the wake phrase at the start of a sentence,
+after at most one opener such as "Hey": "Wispr, what is happening with the issue about the meeting
+voice?" ("Ghost Wispr" and "Hey Wispr" work too; "I will whisper it to you" and "Yes, so, Wispr,
+go ahead" do not). Wispr plays a short two-note sound and answers. `voice.engine` picks the voice:
+GPT-Live (`gptlive`, the default) or Deepgram's Voice Agent (`dgagent`). Each voice hears the room
+and answers itself, with the unit's functions (below).
 
-With voice B (`voice.engine: gptlive`), GPT-Live hears the question and answers it itself, on
-OpenAI's `voice.gptlive.model`, through its backend model (`voice.backend_model`). The backend has
-OpenAI's web search and the functions the unit runs for it: `dispatch_search` and `dispatch_read`
-read Dispatch with the unit's own token, `transcript` reads this recording session's transcript
-with speaker labels, `past_meetings` searches the summaries and titles of ended meetings, and
-`agents`, `ask_agent` and `tell_agent` find and message an agent over Envoy. A message carries the
-request, at most 300 characters from the room and a pointer to the recording's time range. A role
-receives it only while it has a live holder; an unresponsive session can still receive it.
-`wispr_state` says whether the unit records, what the physical recording light shows (`red`, `off`,
-`other`, `unknown` when its read fails, or `unavailable` without a configured light), which voice runs,
-the held results, and this section as GPT-Live's help. A wake opens GPT-Live's session, seeded with the
-conversation the unit saved of this recording session and the last 2 minutes of the transcript, or
-unmutes the session already open. Its input flows from the wake until 10 s pass with no room speech after GPT-Live's
-last word, or 4 s with no word after the wake; then the unit mutes it, and the exchange ends. A
-follow-up in those 10 s needs no wake phrase. Input stays open while GPT-Live speaks, so the room
-can cut in: GPT-Live takes the turns, yields when someone speaks over it and stops on "Wispr, stop"
-by itself. GPT-Live's audio waits until the exchange loop installs the session's playback state.
-It plays only during an exchange: an answer that comes after its exchange ended is not played,
-and GPT-Live is told that the room has not heard it. Agent replies and other messages to the unit
-also become held results. While recording, the answer sound plays and LED 2 flashes for up to
-60 seconds; ask "Wispr, go ahead" to hear a result. Held results stay available until the recording
-session ends. The session closes after
-2 minutes muted with nothing playing or pending, when the recording session ends, and when OpenAI
-ends it; the next wake opens a new one from what the unit saved. Other speech
-(`POST /api/tts/speak`) waits while an exchange is open. The session's page lists what the room
-said to Wispr and what Wispr said, each function call with its status, and messages with their replies.
-After a reconnect, the page clears its cached voice record before reading it again.
-An error during an exchange plays one error sound. Errors and session closes between exchanges
-do not sound in the room.
-If the speaker cannot open or fails before queued speech starts, that playback is dropped;
-pending answers settle and later audio uses a fresh playback. Cancellation also drops queued
-continuations, even when the preceding speech's end callback has already arrived.
-Function results waiting for delivery remain cancellable. An older exchange's result waits
-until any newer exchange ends. Socket writes respect each caller's deadline. A failed write or
-more than 120 seconds of buffered model audio closes the conversation and drops pending work.
-A pause interrupts pending deletion refusals as well as normal answers.
+A wake opens an exchange. The voice hears the room from the wake word on, until 10 s pass with no
+room speech after its last word, or 4 s with no word after the wake; then the exchange ends. A
+follow-up in those 10 s needs no wake phrase. The room can cut in: the voice stops its reply when
+someone speaks over it, and on "Wispr, stop". The voice's audio plays only during an exchange: an
+answer that comes after its exchange ended is not played, the voice is told that the room has not
+heard it, and the answer becomes a held result (below). An older exchange's result waits until any
+newer exchange ends. Other speech (`POST /api/tts/speak`) waits while an exchange is open. Two more
+sounds: a single high note when capture starts recording, and a falling two-note sound when Wispr
+cannot do what was asked (no voice opens, a voice fails, an act fails, or a red check fails). An
+error during an exchange plays one error sound. Errors and session closes between exchanges do not
+sound in the room.
 
-With voice B, a person can ask Wispr to file an issue, comment on an issue, put a summary of
-the meeting on an issue, or open an ask for a named person. For an ask, Wispr looks the name up
+GPT-Live answers on OpenAI's `voice.gptlive.model`, through its backend model
+(`voice.backend_model`), which has OpenAI's web search and the unit's functions. A wake opens
+GPT-Live's session, seeded with the conversation the unit saved of this recording session, its held
+results and the last 2 minutes of the transcript, or unmutes the session already open. When the
+exchange ends, the unit mutes the session's input. The session closes after 2 minutes muted with
+nothing playing or pending, when the recording session ends, and when OpenAI ends it; the next wake
+opens a new one from what the unit saved. GPT-Live's audio waits until the exchange loop installs
+the session's playback state. If the speaker cannot open or fails before queued speech starts, that
+playback is dropped; pending answers settle and later audio uses a fresh playback. Cancellation
+also drops queued continuations, even when the preceding speech's end callback has already arrived.
+Function results waiting for delivery remain cancellable. Socket writes respect each caller's
+deadline. A failed write or more than 120 seconds of buffered model audio closes the conversation
+and drops pending work. A pause interrupts pending deletion refusals as well as normal answers.
+
+Deepgram's Voice Agent answers with its think model, `voice.dgagent.think_model`
+(`open_ai/gpt-5.6-luna` by default, with `google/gemini-3.5-flash` behind it when it fails a turn),
+and the unit's functions. It has no web search: it can route a web question to an agent or file an
+issue when those functions are available. The unit opens a Deepgram session for each exchange,
+seeded as GPT-Live's is; a session with a pending function can stay open to receive its result.
+
+The functions: `dispatch_search` and `dispatch_read` read Dispatch with the unit's own token,
+`people` finds a person in Dispatch's people directory, `transcript` reads this recording session's
+transcript with speaker labels, `past_meetings` searches the summaries and titles of ended
+meetings, and `agents`, `ask_agent` and `tell_agent` find and message an agent over Envoy. A message
+carries the request, at most 300 characters from the room and a pointer to the recording's time
+range. A role receives it only while it has a live holder; an unresponsive session can still
+receive it. `wispr_state` says whether the unit records, what the physical recording light shows
+(`red`, `off`, `other`, `unknown` when its read fails, or `unavailable` without a configured light),
+which voice runs, the held results, and this section as the voice's help. `file_issue`, `comment`,
+`put_notes`, `ask_person` and `undo` write (below).
+
+Agents' replies, the messages any agent sends the unit ("Agents that speak up", below) and answers
+that came after their exchange are held results of the recording session. While the unit records,
+a held result plays the answer sound, a rising three-note sound played twice, and the blink(1)'s
+LED 2 flashes green for 60 seconds (see "Recording light"). The voice says a held result only when
+someone asks for it: ask "Wispr, go ahead" to hear one. Held results stay available until the
+recording session ends. Every gate closing, a pause or a light hold, ends the recording session,
+and an ended session's held results are never spoken: they stay in writing on that session's page.
+
+Either voice can file an issue, comment on an issue, put a summary of the meeting on an issue, or
+open an ask for a named person, when a person asks. For an ask, Wispr looks the name up
 in Dispatch's people directory; when more than one person matches, it asks the room which one,
 and it sends the chosen person's email as the ask's recipient. The ask waits on that person,
 and Wispr reports success only when Dispatch confirms them as its recipient. A new issue has no
@@ -766,8 +742,10 @@ or answer an ask.
 The settings page turns the voice on or off and picks the voice and the text-to-speech provider, with no restart; the change
 applies from the next exchange. A change between GPT-Live and Deepgram preserves the preceding two minutes of room
 context, excluding detected echoes of Wispr's speech even after its exchange closes.
-With the voice off, the unit reads no wake phrase, closes its voice Envoy session and runs no
-Concierge. It plays only the start sound and the error sound of a failed red check.
+With the voice off, the unit reads no wake phrase and closes its voice Envoy session. It plays only
+the start sound and the error sound of a failed red check. The session's page lists what the room
+said to Wispr and what Wispr said, each function call with its status, and messages with their
+replies. After a reconnect, the page clears its cached voice record before reading it again.
 
 What the voice hears, and where the room's words go:
 
@@ -776,25 +754,17 @@ What the voice hears, and where the room's words go:
   Deepgram. While capture is paused, nothing of the voice hears the room: no wake phrase is read,
   and nothing is sent. In listening, only the paused listener hears it, on the unit, for the start
   phrase alone.
-- With voice A, every pause, light hold, press of the Jabra's Mute button, "Wispr, stop" and shutdown stop the voice at once: its speech, its
-  chimes and the Concierge's calls end within 100 ms, and a question not yet sent to an agent is not
-  sent. Every gate closing, a pause or a light hold, ends the recording session, and an ended
-  session's answers are never spoken: they stay in writing on that session's page. A gate closing
+- Every pause, light hold, press of the Jabra's Mute button and shutdown closes the voice's sessions
+  at once, cuts its speech and its sounds, and refuses every function call after it. A gate closing
   also clears the two minutes of transcript the voice keeps.
-- Voice A, text-to-speech (`voice.engine: tts`), sends no room audio anywhere. The asker's words after the wake phrase go to the
-  Concierge's model (`concierge.model`), with the last two minutes of the transcript. The text
-  Wispr speaks goes to the text-to-speech provider `tts.model` names; a Deepgram Aura request
-  carries `mip_opt_out=true`.
-- Voice B, speech-to-speech (`voice.engine: gptlive`), sends room audio to OpenAI's GPT-Live during an exchange only,
+- GPT-Live (`voice.engine: gptlive`) sends room audio to OpenAI's GPT-Live during an exchange only,
   while the light reads red, from the wake phrase on: nothing said before the wake phrase goes.
-  When a session opens, the last 2 minutes of the transcript and the conversation the unit saved of this recording session go to OpenAI with it,
-  at most 128 messages and 8,192 tokens in all. Any part of the transcript the backend reads with `transcript`, the summaries and
-  titles it reads with `past_meetings`, and what `wispr_state` says go to OpenAI too. The backend's search words go to OpenAI's web search;
-  its Dispatch search words and reads go to Dispatch, and what Dispatch returns goes to OpenAI.
-  A requested write sends its text to Dispatch; deleting the local recording or transcript does
-  not recall it. For meeting notes, the transcript so far goes to the configured summarization
-  provider, and the resulting summary goes to Dispatch. The read-back and outcome sentences go to
-  the text-to-speech provider `tts.model` names.
+  When a session opens, the last 2 minutes of the transcript, the conversation the unit saved of
+  this recording session and its held results go to OpenAI with it, at most 128 messages and 8,192
+  tokens in all, and each held result that arrives while the session is open goes too. Any part of
+  the transcript the backend reads with `transcript`, the summaries and titles it reads with
+  `past_meetings`, what `wispr_state` says and each function's result go to OpenAI too. The
+  backend's search words go to OpenAI's web search.
   Between exchanges the session stays open with its input muted: no room audio goes, only the
   result of a function call that was still running and the unit's word that the room has not heard
   an answer. A pause, a light hold, a press of the Jabra's Mute button and shutdown close GPT-Live's session within 500 ms,
@@ -802,69 +772,40 @@ What the voice hears, and where the room's words go:
   a web search among them. The session starts with `store: false`, so OpenAI stores no recording
   of it to fork later, and no remote MCP server is declared. With an `openai_wif` provider, the
   unit signs in to OpenAI with its own Google identity and holds no OpenAI key.
-- With `voice.engine: dgagent` (voice C, a voice agent), during an exchange only, the unit streams the room's
-  audio to Deepgram's Voice Agent and sends the last two minutes of the transcript, the saved
-  conversation and held results when the session opens. `mip_opt_out` is set so Deepgram does not
-  use them to train its models. Deepgram's model answers itself using the unit's functions; the
-  configured `voice.dgagent.think_model` defaults to `open_ai/gpt-5.6-luna`, with
-  `google/gemini-3.5-flash` as fallback. Deepgram sends the transcript, conversation context and
-  function results to the model provider it uses. Function calls and their results also go to
-  Deepgram, and Dispatch searches and reads go to Dispatch. Deepgram has no web search: it can route a web
-  question to an agent or file an issue when those functions are available. The unit opens a
-  session for each exchange. Between exchanges no room audio goes to the Voice Agent; a session
-  with a pending function can remain open to receive its result. A pause, a light hold, a press of
-  the Jabra's Mute button and shutdown close its sessions and cut its speech.
-- With voice A, Dispatch's search gets the question as spoken, without the wake phrase. When Deepgram's final
-  result drops the name or writes it otherwise ("Mister"), the turn is that result whole, so words
-  said just before the wake can go with the question. Each search runs two of Dispatch's searches
-  at once:
-  - Its search by words and meaning gets the question whole: in lower case, without the
-    punctuation around each word, a name spelled letter by letter written as the word it spells,
-    and an issue key left out (a key of one of Dispatch's projects, or, while the unit cannot tell
-    Dispatch's projects because it has not read them or its last read failed, any word that reads
-    as a key). This search sends the question to Dispatch's embedding model, Cohere Embed v4 on
-    Microsoft Azure, even when the keyword search answers first.
-  - Its keyword search, which reaches no embedding model, gets only the question's words that name
-    work, without words such as "what", "the" or "happening" and without anything that reads as a
-    key. For "the issue about X", it gets X's words alone.
-
-  The voice starts its search while the person is still speaking, once the words said so far
-  have stayed the same for 0.4 s, so the start of a question can reach Dispatch and the embedding
-  model before the person finishes it. A question makes at most two searches, those made while it
-  is still being asked included. When the Concierge's model searches again, it
-  sends the question or the description of the work in its own words, which can draw on the last
-  two minutes of the transcript it holds, and that text goes the same way. Dispatch searches at
-  most 1000 characters, so a longer text is cut there, between words. A search's words travel in
-  the query of its address, which Dispatch's access log does not keep. An issue key the asker
-  says ("infra 4592") goes to Dispatch in the address of that issue's read, which Dispatch's
-  access log records. A number said after a word that is no project of Dispatch ("the last 30
-  days") is not read as a key, and stays in the question. "In for" reads as INFRA only before a
-  number of three or more digits, as Deepgram sometimes writes "infra 4592"; "in for thirty
-  minutes" is no key.
-- When the record cannot answer, the Concierge asks the agent that holds the issue, over Envoy.
-  The message carries the asker's question, framed as a read-only question from someone the unit
-  cannot identify, with the recording session's id and time, not the transcript. A question sent to
-  an agent leaves the unit, and deleting the segment or the session cannot recall it: Envoy keeps
-  messages for 72 hours, and the agent keeps what it read. The agent reads the question with its
-  own model, so the question also reaches that model's vendor.
-- The unit keeps each question to Wispr, its answer and how it ended, and deletes them with its session or with a segment its words were heard in.
-  This question log (`voice_questions`) is the test bed of the Concierge's answers for voice A. Each row holds
-  the turn as heard after the wake phrase, the voice, the issue taken, the answer Wispr was given to say, the outcome
-  (`answered`, `asked_back`, `picked`, `side_talk`, `outage`, `asked_agent`, `stopped`,
-  `never_mind`, `failed` or `unconfirmed`), when its words were said, and the time to its first
-  audio and to its end. A reply to Wispr's own question that asks nothing is kept as `side_talk`; other side talk,
-  and a wake with no question, are not kept. Words the room takes back are never kept: a turn
-  keeps only what follows its last take-back, with no vendor wording, and a question "Wispr,
-  never mind" cancels is kept as `never_mind` with its times and no words.
-  A segment delete erases each question whose words were said within a second of the segment's
-  span, placed by when the words were said, also after an earlier "Delete text and audio"
-  shortened the recording, and a question the unit writes after that delete is not kept. A
-  segment of a merged session that has no recording keeps no time its words were said, and the
-  unit can replay audio older than a recording after an outage, so its delete erases every
-  question of the session it came from whose words were heard before the segment was stored, with
-  no earlier limit.
-  `ghost-wispr voice questions [--since DATE] [--json]` prints the log, read without writing to
-  the database.
+- The Deepgram voice (`voice.engine: dgagent`) sends room audio to Deepgram's Voice Agent during an
+  exchange only, while the light reads red, from the wake phrase on. When a session opens, the last
+  2 minutes of the transcript, the saved conversation and the held results go to Deepgram, and at
+  each function call its result goes too. Deepgram sends all of it, with the room's words it
+  transcribes, to the maker of the think model it runs: by default OpenAI, or Google when the
+  fallback runs. The session's settings carry `mip_opt_out`, so Deepgram does not use the session
+  to train its models. Between exchanges no room audio goes to the Voice Agent; a session with a
+  pending function can remain open to receive its result.
+- On either voice, Dispatch search words, reads and writes go to Dispatch, with the unit's own
+  token, and what Dispatch returns goes to the voice's model. Dispatch's search sends the search
+  words to its embedding model, Cohere Embed v4 on Microsoft Azure. A requested write sends its text
+  to Dispatch; deleting the local recording or transcript does not recall it. For meeting notes, the
+  transcript so far goes to the configured summarization provider, and the resulting summary goes to
+  Dispatch. The read-back and outcome sentences go to the text-to-speech provider `tts.model` names;
+  a Deepgram Aura request carries `mip_opt_out=true`.
+- A message to an agent (`ask_agent`, `tell_agent`) goes through Envoy to the agent's session, with
+  the request, at most 300 characters of what the room said, and the recording session's id and
+  time range. Envoy keeps messages for 72 hours. The agent reads the message with its own model, so
+  the message also reaches that model's vendor.
+- A write leaves the unit, and so does a message to an agent: deleting a segment or the session
+  recalls neither. An agent that read the transcript through the unit's API keeps what it read.
+- The voice record (`voice_record`), which the session's page shows, holds what the room said to
+  Wispr and what Wispr said, with when the words were said, each function call with its status,
+  each write with its outcome, each message with its reply, and each message an agent sent the
+  unit. Deleting a session erases its
+  record. A segment delete erases each heard and said row of the record whose words were said
+  within a second of the segment's span, placed by when the words were said, also after an earlier
+  "Delete text and audio" shortened the recording, and such a row the unit writes after that delete
+  is not kept. A segment of a merged session that has no recording keeps no time its words were
+  said, and the unit can replay audio older than a recording after an outage, so its delete erases
+  every heard and said row of the session it came from whose words were heard before the segment
+  was stored, with no earlier limit. The record's other rows stay until the session is deleted: a
+  write's or a message's text is what was sent outside the unit, a call holds no words, and a reply
+  is an agent's text, which may quote the room.
 - `ghost-wispr voice replay --session ID|FILE --corpus FILE --engine gptlive|dgagent --dry-run-acts`
   measures the meeting voice on real requests, as the unit runs it. It plays each session's
   recording in real time into the ALSA loopback's device 1 (`snd-aloop`; `--loopback CARD` names
@@ -900,18 +841,8 @@ What the voice hears, and where the room's words go:
   without its user information, and no output carries a configured password, token or key, nor,
   even before the config loads, any URL's user information. The `--json` document is redacted
   value by value, so it stays valid JSON with its keys.
-- The `voice_tasks` ledger of questions sent to agents holds none of the room's words: it holds
-  the issue, the holder, the state and the agent's written answer, which the session's page shows
-  under "Questions to agents". Deleting a session erases its questions and the answers the agents
-  wrote. An agent's written answer may quote the asker, and only a session delete erases it: a segment delete does not.
-- An agent a person invites through Dispatch can join the meeting (below). It reads the words from
-  the unit's own API, which honours deletions, never from a copy the unit sends it: the unit sends
-  a joined agent a pointer, a recording session and a time range with no words, when its issue
-  comes up, at most once a minute. What the agent read before a deletion stays in its session, and
-  the unit cannot recall it. A joined agent's floor request holds the agent's own words, which the
-  voice speaks after its issue key, and the unit keeps them only until they are spoken or dropped.
 - The voice's `/ws` events (`voice_wake`, `voice_exchange_started`, `voice_answer_ready`,
-  `voice_spoken`, `voice_tasks_changed`, `voice_record_updated`, `voice_record_erased`, `agent_joined` and `agent_left`)
+  `voice_spoken`, `voice_record_updated` and `voice_record_erased`)
   carry the recording session's id and no words, and none is stored. The exchange loop sends
   `voice_record_updated` after each record write, including exchange-end room and Wispr words,
   late transcript fragments and call status changes, so an open session page reads the record again.
@@ -924,65 +855,31 @@ What the voice hears, and where the room's words go:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `voice.enabled` (`GHOST_WISPR_VOICE_ENABLED`) | `false` | Turn the meeting voice on; it needs `speaker_enabled`. While it is on, the live Deepgram request carries `no_delay`, which ends the turn without Deepgram's wait for an entity (such as a spoken issue key) to look complete, so the voice answers fast; it trades some of Deepgram's number and entity formatting for that speed, and the voice reads a spoken key either way. With the voice off, a recording keeps Deepgram's full formatting |
-| `voice.engine` (`GHOST_WISPR_VOICE_ENGINE`) | `gptlive` | The voice: `gptlive` (voice B, OpenAI GPT-Live), `dgagent` (voice C, Deepgram's Voice Agent) or `tts` (voice A, text-to-speech: the `tts.model` provider reads the Concierge's answers). B and C answer with the unit's functions. A change takes effect at the next wake; an exchange already open ends on the voice it began with |
-| `voice.dgagent.think_model` | `open_ai/gpt-5.6-luna` | Voice C's model as Deepgram's provider/model; `google/gemini-3.5-flash` stands behind it if it fails. `deepgram/think-fast` is refused: it needs Deepgram's model training, which voice C opts out of |
+| `voice.enabled` (`GHOST_WISPR_VOICE_ENABLED`) | `false` | Turn the meeting voice on; it needs `speaker_enabled`. While it is on, the live Deepgram request carries `no_delay`, which ends the turn without Deepgram's wait for an entity (such as a spoken issue key) to look complete, so the voice answers fast; it trades some of Deepgram's number and entity formatting for that speed. With the voice off, a recording keeps Deepgram's full formatting |
+| `voice.engine` (`GHOST_WISPR_VOICE_ENGINE`) | `gptlive` | The voice: `gptlive` (OpenAI GPT-Live, which the unit's log and warnings call voice B) or `dgagent` (Deepgram's Voice Agent, voice C there). A change takes effect at the next wake; an exchange already open ends on the voice it began with |
+| `voice.dgagent.think_model` | `open_ai/gpt-5.6-luna` | The Deepgram voice's model as Deepgram's provider/model; `google/gemini-3.5-flash` stands behind it if it fails. `deepgram/think-fast` is refused: it needs Deepgram's model training, which the Deepgram voice opts out of |
 | `voice.wake_phrases` | `[Wispr, Ghost Wispr]` | The phrases that call Wispr; the live Deepgram request carries them, and Dispatch's project keys, as Nova-3 keyterms, with "Whisper" right after "Wispr", since Nova-3 knows how that word sounds. Besides "Whisper", the wake phrase reads "Lispr" and a few other spellings Deepgram writes for the name; never "Mister" and the like |
-| `tts.model`, `tts.voice` | — | Voice A's text-to-speech provider/model and voice ([Text-to-speech](#text-to-speech)) |
+| `tts.model`, `tts.voice` | — | The read-back's text-to-speech provider/model and voice ([Text-to-speech](#text-to-speech)) |
 | `voice.paused_listener` | `false` | A pause from the power button or the page goes to listening, where the paused listener hears only "Wispr, start recording" ([The three states of the microphone](#the-three-states-of-the-microphone)); it needs `voice.enabled`, a build with the listener and the Jabra's mute button. Turned off, a listening unit closes its microphone at once |
-| `voice.gptlive.model` | `openai/gpt-live-1.1` with no `providers` | Voice B's provider/model, on an `openai` provider. With `openai_wif`, the unit exchanges its Google ID token (`google_credentials_file`) for an OpenAI access token of an hour at most |
-| `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` | Voice B: the OpenAI model GPT-Live hands each turn to through Responses delegation, which runs web search and the unit's functions |
-| `voice.dgagent.provider` | `deepgram` with no `providers` | Voice C's provider, a `deepgram` one, whose key opens the Voice Agent |
-| `concierge.model` (`GHOST_WISPR_CONCIERGE_MODEL`) | — | Voice A's Concierge model, on a `vertex`, `gemini` or `openai` provider |
-| `concierge.dispatch_url` (`GHOST_WISPR_CONCIERGE_DISPATCH_URL`), `GHOST_WISPR_DISPATCH_TOKEN` | — | Dispatch and the unit's own token, for the Concierge and voices B and C's `dispatch_search` and `dispatch_read`; without both, the loop declares no Dispatch function |
-| `concierge.envoy_url` (`GHOST_WISPR_CONCIERGE_ENVOY_URL`) | — | The Envoy listener the unit registers its voice session with while the voice is enabled. `envoy_enabled` controls session events, not this voice session. Without the URL, the unit opens no voice Envoy session or agent functions |
+| `voice.gptlive.model` | `openai/gpt-live-1.1` with no `providers` | GPT-Live's provider/model, on an `openai` provider. With `openai_wif`, the unit exchanges its Google ID token (`google_credentials_file`) for an OpenAI access token of an hour at most |
+| `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` | The OpenAI model GPT-Live hands each turn to through Responses delegation, which runs web search and the unit's functions |
+| `voice.dgagent.provider` | `deepgram` with no `providers` | The Deepgram voice's provider, a `deepgram` one, whose key opens the Voice Agent |
+| `voice.dispatch_url` (`GHOST_WISPR_VOICE_DISPATCH_URL`), `GHOST_WISPR_DISPATCH_TOKEN` | — | Dispatch and the unit's own token, for the voice's Dispatch functions; without both, the loop declares no Dispatch function |
+| `voice.envoy_url` (`GHOST_WISPR_VOICE_ENVOY_URL`) | — | The Envoy listener the unit registers its own session with while the voice is enabled. `envoy_enabled` controls session events, not this session. Without the URL, the unit opens no Envoy session and declares no agent function, and no agent can tell the meeting anything |
 
-### Agents in a meeting
+### Agents that speak up
 
-A person can tell an agent, through Dispatch, to join the meeting the unit records. The unit
-writes the join message (`GET /api/voice/join-message?issue=KEY`), and the person sends it to the
-agent's session (`dispatch send-to-agent`). It names the unit's own Envoy session and the whole
-floor protocol, so an agent with an older copy of the Ghost Wispr skill can follow it. The agent
-joins, asks for the floor and leaves with Envoy messages to that session, each one line:
-`ghost-wispr join KEY`, `ghost-wispr floor` with its words on the lines after it, and
-`ghost-wispr leave`. A join is taken on trust from any session Envoy does not list as gone, with no
-check that a person invited it, since any agent on the tailnet can already ask the Concierge and
-read the API, a pointer holds no words, and a hand speaks only on a person's "go ahead". A command
-Envoy delivers again acts only once, for as long as Envoy can deliver it again (its stream keeps a
-message 72 hours), and a floor request or a leave sent before the agent's latest join is not
-taken. The unit keeps at most 4,096 commands of those 72 hours from one sending session, and
-1,048,576 from all of them: a session past its share replaces its own oldest, which Envoy could then
-deliver again, and past the total the session holding the most does. No command is refused, so one
-session's flood cannot hold off another agent's. With 256 sessions at their share, the record holds
-about 20 MiB; many sessions holding a command or two each cost more a command (131,072 sessions of
-one command each, about 46 MiB, and about 8 MiB after they expire). A
-command that comes before the unit's Envoy session is ready waits up to 2 s for it, then is not
-acknowledged, so Envoy delivers it again.
-
-A joined agent follows the meeting through the unit's own API, and gets a pointer with no words
-when its issue comes up: a final segment that names its key, its number, or two words of its
-issue's title, at most once in 60 s for an agent, across its joins.
-`GET /api/sessions/{id}/joined-agents` lists the agents in a meeting, and so does the session's
-page. Each joined agent's issue key becomes a keyterm of the live transcript from its join, with no
-redial. "Wispr, ask the ABC-12 agent …" goes to the agent that joined on ABC-12 before the issue's
-claim in Dispatch, and reaches it once.
-
-A floor request is at most 50 words as the room hears them, the attribution the voice says first
-("ABC-12's agent says:") included, written for the ear, at most one in 5 minutes for an agent,
-across its joins. The room hears a short two-tap sound at the next gap, and LED 2 flashes green
-while the hand is up, as it does for a waiting answer; LED 1 stays red. The voice says the words,
-after the agent's issue key, only when a person says "Wispr, go ahead" ("Wispr, go ahead, ABC-12"
-picks one of several), and drops them after 60 s; the agent is told which. "Wispr, never mind"
-leaves a hand up: it drops answers only, and a hand still sounds while one waits. "Wispr, who has a
-hand up?" names the agents waiting. An agent leaves when it says so, when the meeting ends or is
-deleted, when the voice stops, or when Envoy lists its session as not live for 10 minutes. The
-moment the recorder ends a meeting, or leaves recording for listening or closed, nothing more is
-sent or spoken for it: not a pointer on its way, a hand's sound or words, nor an exchange of the
-voice. A sound is its answers' or hands' until the speaker has played its last frame, so the last
-hand coming down stops it wherever it has got to, and a hand raised while one plays gets a sound of
-its own after it. A hand's sound stops with the membership of the last hand it sounds for, and a
-sound cut before it played out (by an exchange, or by a never mind holding answers back) sounds
-again.
+Any agent can tell the meeting something: it sends the unit's Envoy session a message. That
+session is open while the voice is enabled; it is titled "Ghost Wispr", in the directory
+`ghost-wispr`. A person can give an agent its id, or the agent finds it in Envoy's list of sessions
+(`GET /v1/sessions?title=Ghost%20Wispr`). The message becomes a held result of the meeting that
+records now: the answer sound plays, LED 2 flashes, and Wispr says it when someone asks. It stays in
+writing on the session's page. A message that comes while no meeting records is not kept, and its
+sender gets a notice that nobody heard it. A reply to a message the unit sent goes to that message's
+meeting; when that meeting was deleted, its sender is told not to quote it. An agent finds the
+meeting under way in `GET /api/status` (`active_session_id`), and reads its transcript through the
+unit's API (`GET /api/sessions/current/transcript`, `GET /api/sessions/{id}/segments`), which
+honours deletions.
 
 ## Deployment
 
