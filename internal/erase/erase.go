@@ -356,6 +356,22 @@ func zero(f *os.File, size int64) error {
 	return f.Sync()
 }
 
+// Zero overwrites what the open file f holds with zeros and flushes it,
+// leaving its name, if it still has one, as it is. It is for a file another
+// program removes plainly, as SQLite removes a database's write-ahead log
+// when its last connection closes: a descriptor opened before still reaches
+// the file's blocks.
+func Zero(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", f.Name(), err)
+	}
+	if err := zero(f, info.Size()); err != nil {
+		return fmt.Errorf("overwrite %s: %w", f.Name(), err)
+	}
+	return nil
+}
+
 // hiddenName returns a name in dir that no file has, starting hiddenPrefix.
 func hiddenName(dir string) (string, error) {
 	random := make([]byte, 12)
