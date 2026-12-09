@@ -43,8 +43,7 @@ func firstAudioUnit(t *testing.T, extra string) string {
 // Gemini on Vertex AI's us multi-region with voice Kore, with Vertex AI in
 // us and global and Deepgram at the fakes, and extra appended. It sets the
 // environment the unit's .env would: a Deepgram key, Vertex AI credentials
-// that need no network, and a Gemini API key for the Concierge's model
-// client. It returns the config's path.
+// that need no network, and a Gemini API key. It returns the config's path.
 func firstAudioUnitAt(t *testing.T, urls fakeURLs, extra string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -56,10 +55,9 @@ func firstAudioUnitAt(t *testing.T, urls fakeURLs, extra string) string {
 	t.Setenv("GHOST_WISPR_GOOGLE_CREDENTIALS_FILE", credentials)
 	t.Setenv("GHOST_WISPR_DEEPGRAM_API_KEY", strings.Repeat("k", 8))
 	t.Setenv(exampleGeminiKeyEnv, strings.Repeat("g", 8))
-	t.Setenv("GHOST_WISPR_CONCIERGE_MODEL", "gemini/gemini-test")
 	t.Setenv("GHOST_WISPR_DISPATCH_TOKEN", "")
-	t.Setenv("GHOST_WISPR_CONCIERGE_DISPATCH_URL", "")
-	t.Setenv("GHOST_WISPR_CONCIERGE_ENVOY_URL", "")
+	t.Setenv("GHOST_WISPR_VOICE_DISPATCH_URL", "")
+	t.Setenv("GHOST_WISPR_VOICE_ENVOY_URL", "")
 	nowhere := "http://127.0.0.1:1"
 	vertex, deepgram := cmp.Or(urls.vertex, nowhere), cmp.Or(urls.deepgram, nowhere)
 	yaml := fmt.Sprintf(`db_path: %s

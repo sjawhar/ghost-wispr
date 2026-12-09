@@ -184,15 +184,15 @@ func replayVoice(cfg *config.Config, engine string, override func(string, *confi
 // unit builds it (voiceFunctions), its reads live and its acts dry: Dispatch
 // writes through dryWriter, and Envoy through dryAgents, which reads the
 // registry and sends nothing. With no Dispatch client it declares no
-// Dispatch reads or writes, and with no concierge.envoy_url no agents, as
+// Dispatch reads or writes, and with no voice.envoy_url no agents, as
 // the unit does.
 func replayFunctions(cfg *config.Config, log *replayLog, records tools.Records, store tools.Store, state tools.StateReader, speak tools.Speaker) (*tools.Set, error) {
 	c := &tools.Config{Store: store, State: state, Speak: speak}
 	if records != nil {
 		c.Records, c.Writer = records, dryWriter{log: log}
 	}
-	if cfg.Concierge.EnvoyURL != "" {
-		agents, err := newDryAgents(cfg.Concierge.EnvoyURL, log)
+	if cfg.Voice.EnvoyURL != "" {
+		agents, err := newDryAgents(cfg.Voice.EnvoyURL, log)
 		if err != nil {
 			return nil, err
 		}

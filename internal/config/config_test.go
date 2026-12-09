@@ -260,8 +260,8 @@ func TestDefaults(t *testing.T) {
 	if cfg.Transcription.Model != "deepgram/nova-3" {
 		t.Fatalf("expected default transcription.model deepgram/nova-3, got %q", cfg.Transcription.Model)
 	}
-	if cfg.Embedding.Model != "" || cfg.TTS.Model != "" || cfg.Concierge.Model != "" {
-		t.Fatalf("embedding %q, tts %q, concierge %q by default; want each off", cfg.Embedding.Model, cfg.TTS.Model, cfg.Concierge.Model)
+	if cfg.Embedding.Model != "" || cfg.TTS.Model != "" {
+		t.Fatalf("embedding %q, tts %q by default; want each off", cfg.Embedding.Model, cfg.TTS.Model)
 	}
 }
 

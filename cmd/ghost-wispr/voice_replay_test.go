@@ -806,16 +806,16 @@ func TestAnUnreadRequestIsUnknown(t *testing.T) {
 }
 
 // TestNoEnvoyURLDeclaresNoAgents fails if a replay with no
-// concierge.envoy_url gives the voice agents to ask, as the unit with none
+// voice.envoy_url gives the voice agents to ask, as the unit with none
 // gives it none; its control, an Envoy URL, declares them, dry.
 func TestNoEnvoyURLDeclaresNoAgents(t *testing.T) {
 	for _, c := range []struct {
 		name, url string
 		agents    bool
-	}{{"no concierge.envoy_url", "", false}, {"control: an Envoy URL", "http://127.0.0.1:1", true}} {
+	}{{"no voice.envoy_url", "", false}, {"control: an Envoy URL", "http://127.0.0.1:1", true}} {
 		t.Run(c.name, func(t *testing.T) {
 			cfg := &config.Config{}
-			cfg.Concierge.EnvoyURL = c.url
+			cfg.Voice.EnvoyURL = c.url
 			set, err := replayFunctions(cfg, &replayLog{}, nil, nil, nil, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -904,7 +904,7 @@ func TestTheRedactorTakesEveryFormOfAPassword(t *testing.T) {
 		for _, encoded := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%d chars, encoded %v", len(password), encoded), func(t *testing.T) {
 				cfg := &config.Config{}
-				cfg.Concierge.EnvoyURL = credentialedURL(password, encoded)
+				cfg.Voice.EnvoyURL = credentialedURL(password, encoded)
 				r := newRedactor(cfg)
 				forms := passwordForms(t, password)
 				for _, form := range forms {
@@ -936,7 +936,7 @@ func TestACredentialInAURLIsPrintedNowhere(t *testing.T) {
 	corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
 		map[string]any{"id": "1", "session": "S1", "from": now.Add(-time.Second), "to": now, "said": "Check the tap."},
 		map[string]any{"answer": true})}})
-	for _, field := range []string{"concierge.envoy_url", "concierge.dispatch_url", "providers.judge-local.url"} {
+	for _, field := range []string{"voice.envoy_url", "voice.dispatch_url", "providers.judge-local.url"} {
 		for _, password := range replayPasswords {
 			for _, encoded := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s, %d chars, encoded %v", field, len(password), encoded), func(t *testing.T) {
@@ -945,10 +945,10 @@ func TestACredentialInAURLIsPrintedNowhere(t *testing.T) {
 					endpoint := credentialedURL(password, encoded)
 					args := []string{"--session", session, "--corpus", corpus, "--engine", "gptlive", "--dry-run-acts"}
 					switch field {
-					case "concierge.envoy_url":
-						t.Setenv("GHOST_WISPR_CONCIERGE_ENVOY_URL", endpoint)
-					case "concierge.dispatch_url":
-						t.Setenv("GHOST_WISPR_CONCIERGE_DISPATCH_URL", endpoint)
+					case "voice.envoy_url":
+						t.Setenv("GHOST_WISPR_VOICE_ENVOY_URL", endpoint)
+					case "voice.dispatch_url":
+						t.Setenv("GHOST_WISPR_VOICE_DISPATCH_URL", endpoint)
 					default:
 						addJudgeProvider(t, configPath, endpoint)
 						args = append(args, "--judge", "judge-local/claude-test")
@@ -1450,7 +1450,7 @@ func TestTheJSONReportKeepsItsSyntaxWhateverThePassword(t *testing.T) {
 		t.Run(fmt.Sprintf("password %q", password), func(t *testing.T) {
 			configPath := firstAudioUnit(t, playUnit)
 			if password != "" {
-				t.Setenv("GHOST_WISPR_CONCIERGE_ENVOY_URL", (&url.URL{Scheme: "http", User: url.UserPassword("probe-user", password), Host: "127.0.0.1:1"}).String())
+				t.Setenv("GHOST_WISPR_VOICE_ENVOY_URL", (&url.URL{Scheme: "http", User: url.UserPassword("probe-user", password), Host: "127.0.0.1:1"}).String())
 			}
 			session, recording, now := playedExport(t)
 			corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
@@ -1547,7 +1547,7 @@ func TestAConfigErrorPrintsNoURLUserInformation(t *testing.T) {
 	for _, password := range replayPasswords {
 		t.Run(fmt.Sprintf("%d chars", len(password)), func(t *testing.T) {
 			endpoint := (&url.URL{Scheme: "http", User: url.UserPassword("probe-user", password), Host: "127.0.0.1:1"}).String()
-			configPath := firstAudioUnit(t, fmt.Sprintf("concierge:\n  envoy_url: !!int %s\n", strconv.Quote(endpoint)))
+			configPath := firstAudioUnit(t, fmt.Sprintf("voice:\n  envoy_url: !!int %s\n", strconv.Quote(endpoint)))
 			if _, _, err := loadRuntimeConfig(configPath); err == nil || !strings.Contains(err.Error(), endpoint) {
 				t.Fatalf("the loader's own error is %v; the control needs it to quote %s whole", err, endpoint)
 			}

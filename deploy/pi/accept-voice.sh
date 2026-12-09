@@ -994,13 +994,13 @@ yaml_file_value() {
 
 # setting ENV_KEY PARENT KEY: a setting as the recorder resolves it (config.applyEnvOverrides): its
 # environment's (env_value), else the local settings file's, else the release config's. An empty
-# value in the environment is no setting; the recorder trims the Concierge's URLs before that test,
-# and the microphone after it, and takes any other value as it is.
+# value in the environment is no setting; the recorder trims the voice's Dispatch and Envoy URLs
+# before that test, and the microphone after it, and takes any other value as it is.
 setting() {
   local value
   if value=$(env_value "$1" 2>/dev/null) && [[ -n $value ]]; then
     case $1 in
-      GHOST_WISPR_CONCIERGE_*)
+      GHOST_WISPR_VOICE_DISPATCH_URL | GHOST_WISPR_VOICE_ENVOY_URL)
         value=$(trimmed "$value")
         [[ -z $value ]] || {
           printf '%s\n' "$value"
@@ -2418,7 +2418,7 @@ step_write_acts() {
   [[ $clip == /* ]] || clip="$fixture_dir/$clip"
   [[ -r $clip ]] || unknown "write-acts: cannot read cancel clip $clip"
   clips[cancel]=$clip
-  write_dispatch_url=$(setting GHOST_WISPR_CONCIERGE_DISPATCH_URL concierge dispatch_url) \
+  write_dispatch_url=$(setting GHOST_WISPR_VOICE_DISPATCH_URL voice dispatch_url) \
     || unknown 'write-acts: no Dispatch URL'
   write_dispatch_url=${write_dispatch_url%/}
   write_token=$(env_value GHOST_WISPR_DISPATCH_TOKEN) && [[ -n $write_token ]] \
@@ -2841,10 +2841,10 @@ reach_proxy() {
 # makes them all.
 step_reach() {
   local dispatch_url envoy_url token host db session_id
-  dispatch_url=$(setting GHOST_WISPR_CONCIERGE_DISPATCH_URL concierge dispatch_url) \
-    || unknown 'reach: the unit names no Dispatch URL (concierge.dispatch_url or GHOST_WISPR_CONCIERGE_DISPATCH_URL)'
-  envoy_url=$(setting GHOST_WISPR_CONCIERGE_ENVOY_URL concierge envoy_url) \
-    || unknown 'reach: the unit names no Envoy hub URL (concierge.envoy_url or GHOST_WISPR_CONCIERGE_ENVOY_URL)'
+  dispatch_url=$(setting GHOST_WISPR_VOICE_DISPATCH_URL voice dispatch_url) \
+    || unknown 'reach: the unit names no Dispatch URL (voice.dispatch_url or GHOST_WISPR_VOICE_DISPATCH_URL)'
+  envoy_url=$(setting GHOST_WISPR_VOICE_ENVOY_URL voice envoy_url) \
+    || unknown 'reach: the unit names no Envoy hub URL (voice.envoy_url or GHOST_WISPR_VOICE_ENVOY_URL)'
   token=$(env_value GHOST_WISPR_DISPATCH_TOKEN 2>/dev/null) && [[ -n $token ]] \
     || unknown "reach: $(env_source) holds no GHOST_WISPR_DISPATCH_TOKEN"
   dispatch_url=${dispatch_url%/}
@@ -2889,7 +2889,7 @@ step_reach() {
   db=$(service_database) || unknown "reach: $unit is not running for this user, so its Envoy session id cannot be read"
   session_id=$(app_state "$db" voice_envoy_session_id) || unknown "reach: cannot read app_state in $db"
   if [[ $session_id == missing ]]; then
-    printf 'FAIL: reach: the unit has no Envoy session id (voice_envoy_session_id in %s): its Concierge never opened one\n' "$db"
+    printf 'FAIL: reach: the unit has no Envoy session id (voice_envoy_session_id in %s): it never opened one\n' "$db"
     step_failed=true
     return
   fi
@@ -3131,7 +3131,7 @@ step_ask_agent() {
   local envoy_url session probe_session pi_session body deadline record ready1 ready2 go1 go2 early1 early2 start1 start2 spoken1 spoken2 i
   local reply='The fictional bridge is ready.' tell='The fictional bridge has new information.'
   local cal_from=() cal_to=() cal_until=() cal_sound=() residual residual_value residual_limit
-  envoy_url=$(setting GHOST_WISPR_CONCIERGE_ENVOY_URL concierge envoy_url) \
+  envoy_url=$(setting GHOST_WISPR_VOICE_ENVOY_URL voice envoy_url) \
     || unknown 'ask-agent: the unit names no Envoy URL'
   start_rig_run "$voice_gptlive"
   for i in 0 1; do
@@ -3990,8 +3990,8 @@ hub_bytes() {
 # Drive and Vertex, is listed and not counted.
 check_listening_sends_nothing() {
   local sockets peer address kind vendors=0 envoy_url host addresses before after deadline
-  envoy_url=$(setting GHOST_WISPR_CONCIERGE_ENVOY_URL concierge envoy_url) \
-    || unknown "$step: the unit names no Envoy hub (concierge.envoy_url)"
+  envoy_url=$(setting GHOST_WISPR_VOICE_ENVOY_URL voice envoy_url) \
+    || unknown "$step: the unit names no Envoy hub (voice.envoy_url)"
   host=${envoy_url#*://}
   host=${host%%/*}
   host=${host%:*}

@@ -28,7 +28,7 @@ func (b *nopBatch) Transcribe(context.Context, string) (transcribe.BatchResult, 
 }
 
 // TestTheSessionEndedHookRunsAsWorkTheStopWaitsFor fails if StopBackground
-// returns while the session-ended hook still runs (the Concierge's part of it
+// returns while the session-ended hook still runs (the voice's part of it
 // writes the store, which closes after the stop), or if a session that ends
 // after the stop runs the hook.
 func TestTheSessionEndedHookRunsAsWorkTheStopWaitsFor(t *testing.T) {

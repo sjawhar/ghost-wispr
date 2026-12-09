@@ -43,8 +43,7 @@ func (f *structuredFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, `{"choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"length"}]}`)
 }
 
-// structuredChecked checks a gateway at f whose summaries call sum-example
-// and whose Concierge calls chat-example.
+// structuredChecked checks a gateway at f whose summaries call sum-example.
 func structuredChecked(t *testing.T, f *structuredFake) (Status, string) {
 	t.Helper()
 	f.bodies = map[string]map[string]any{}
@@ -54,7 +53,6 @@ func structuredChecked(t *testing.T, f *structuredFake) (Status, string) {
 		Providers:     map[string]config.Provider{"gateway": {API: config.APIOpenAI, URL: srv.URL + "/v1", Auth: config.ProviderAuth{Kind: config.AuthAPIKey, Env: "EXAMPLE_KEY"}}},
 		ProviderKeys:  map[string]string{"EXAMPLE_KEY": "sk-1"},
 		Summarization: config.Summarization{Model: "gateway/sum-example"},
-		Concierge:     config.Concierge{Model: "gateway/chat-example"},
 	}, Options{}).Get("gateway")
 	return p.Check(context.Background()), strings.TrimPrefix(srv.URL, "http://")
 }
@@ -81,8 +79,7 @@ func strictMap(format map[string]any) bool {
 // call of a summarization model leaves out the structured output the
 // summarizer asks for (a strict JSON schema of the summary's shape, whose
 // speakers is a list of {id, name, confidence}), so a gateway that refuses
-// every summary reads as working; or if the Concierge's call, whose client
-// asks for none, carries one. internal/summary's
+// every summary reads as working. internal/summary's
 // TestTheProviderCheckAsksForTheSummarysSchema holds the copy to the
 // summary's schema.
 func TestAGatewayCheckAsksForASummarysStructuredOutput(t *testing.T) {
@@ -102,9 +99,6 @@ func TestAGatewayCheckAsksForASummarysStructuredOutput(t *testing.T) {
 		items, _ := speakers["items"].(map[string]any)
 		if format["type"] != "json_schema" || schema["strict"] != true || speakers["type"] != "array" || fmt.Sprint(items["required"]) != "[confidence id name]" {
 			t.Errorf("the summarization call's response_format = %v; want a strict json_schema whose speakers is a list of {id, name, confidence}", format)
-		}
-		if f.bodies["chat-example"]["response_format"] != nil {
-			t.Errorf("the Concierge's call carries a response_format %v; its client sends none", f.bodies["chat-example"]["response_format"])
 		}
 	})
 	t.Run("a gateway that refuses structured output", func(t *testing.T) {

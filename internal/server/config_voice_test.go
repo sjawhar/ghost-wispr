@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -117,7 +118,7 @@ func TestPatchConfigChangesTheVoiceAndKeepsItsOtherFields(t *testing.T) {
 	}{
 		{`{"voice":{"engine":"gptlive"}}`, map[string]any{"enabled": true, "engine": "gptlive"}},
 		{`{"voice":{"enabled":false}}`, map[string]any{"enabled": false, "engine": "gptlive"}},
-		{`{"voice":{"enabled":true,"engine":"tts"}}`, map[string]any{"enabled": true, "engine": "tts"}},
+		{`{"voice":{"enabled":true,"engine":"dgagent"}}`, map[string]any{"enabled": true, "engine": "dgagent"}},
 	} {
 		rr := patchConfig(h, step.body)
 		if rr.Code != http.StatusOK {
@@ -130,7 +131,7 @@ func TestPatchConfigChangesTheVoiceAndKeepsItsOtherFields(t *testing.T) {
 
 	want := config.Voice{
 		Enabled:     true,
-		Engine:      "tts",
+		Engine:      "dgagent",
 		WakePhrases: []string{"Wispr", "Hey Wispr"},
 		// The listener's threads are never in the file: the default, 1.
 		PausedListenerThreads: 1,
@@ -151,7 +152,8 @@ func TestPatchConfigChangesTheVoiceAndKeepsItsOtherFields(t *testing.T) {
 }
 
 // TestPatchConfigRefusesAnUnknownVoice fails if PATCH /api/config accepts a
-// voice.engine other than tts, gptlive and dgagent, answers the refusal in
+// voice.engine other than gptlive and dgagent (or the removed tts, taken as
+// gptlive), answers the refusal in
 // another shape than the other settings' {"error": ...}, or changes anything
 // (the config, its file, a listener) when it refuses.
 func TestPatchConfigRefusesAnUnknownVoice(t *testing.T) {
@@ -195,6 +197,36 @@ func TestPatchConfigRefusesAnUnknownVoice(t *testing.T) {
 	}
 }
 
+// TestPatchConfigTakesTheRemovedVoiceAAsGPTLive fails if PATCH /api/config
+// with the removed voice.engine tts, which a stale page or script can still
+// send, is refused, saves tts, or saves gptlive without the warning in the
+// journal that says tts has been removed.
+func TestPatchConfigTakesTheRemovedVoiceAAsGPTLive(t *testing.T) {
+	var journal bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&journal, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	cfgStore, path := newVoiceConfigStore(t)
+	h := newVoiceConfigHandler(t, cfgStore)
+
+	if rr := patchConfig(h, `{"voice":{"engine":"tts"}}`); rr.Code != http.StatusOK {
+		t.Fatalf("PATCH engine tts = %d %s, want 200", rr.Code, rr.Body.String())
+	}
+	if got := cfgStore.Get().Voice.Engine; got != config.VoiceEngineGPTLive {
+		t.Errorf("after PATCH engine tts the voice is %q, want gptlive", got)
+	}
+	reloaded, _, err := config.NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Get().Voice.Engine; got != config.VoiceEngineGPTLive {
+		t.Errorf("the saved voice.engine reloads as %q, want gptlive", got)
+	}
+	if !strings.Contains(journal.String(), "voice.engine tts has been removed") {
+		t.Errorf("the journal does not say tts was removed: %q", journal.String())
+	}
+}
+
 // TestOpenAPISpecDocumentsTheVoiceSettings fails if the OpenAPI spec of GET
 // and PATCH /api/config does not give voice.enabled as a boolean and the
 // values voice.engine accepts in the standard terms, or still documents a
@@ -219,11 +251,11 @@ func TestOpenAPISpecDocumentsTheVoiceSettings(t *testing.T) {
 		if typ := dig(t, voice, "enabled", "type"); typ != "boolean" {
 			t.Errorf("%v voice.enabled type %v, want boolean", schema[:3], typ)
 		}
-		if got, want := dig(t, voice, "engine", "enum"), []any{"tts", "gptlive", "dgagent"}; !reflect.DeepEqual(got, want) {
+		if got, want := dig(t, voice, "engine", "enum"), []any{"gptlive", "dgagent"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("%v voice.engine enum %v, want %v", schema[:3], got, want)
 		}
 		description, _ := dig(t, voice, "engine", "description").(string)
-		for _, words := range []string{"text-to-speech", "speech-to-speech: OpenAI GPT-Live", "voice agent: Deepgram"} {
+		for _, words := range []string{"speech-to-speech: OpenAI GPT-Live", "voice agent: Deepgram", "removed tts (voice A) is taken as gptlive"} {
 			if !strings.Contains(description, words) {
 				t.Errorf("%v voice.engine description %q does not say %q", schema[:3], description, words)
 			}

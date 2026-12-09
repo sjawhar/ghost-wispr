@@ -14,7 +14,6 @@
   const engines: { value: VoiceEngine; label: string }[] = [
     { value: 'gptlive', label: 'Speech-to-speech: OpenAI GPT-Live (gptlive)' },
     { value: 'dgagent', label: 'Voice agent: Deepgram (dgagent)' },
-    { value: 'tts', label: 'Text-to-speech (tts)' },
   ]
 
   // After a save the fields show what the unit answered, as the settings page
@@ -99,34 +98,32 @@
     <ReplacedNote shown={engine.replaced} />
   </fieldset>
 
-  {#if engine.value === 'tts'}
-    <div class="field">
-      <label for="tts-model">Text-to-speech model</label>
-      <input
-        id="tts-model"
-        type="text"
-        bind:value={ttsModel.value}
-        disabled={saving}
-        placeholder="provider/model, such as vertex/gemini-3.8-flash-tts"
-      />
-      <p class="hint">
-        As provider/model: the provider is one of the Model providers under Integrations. Empty
-        turns text-to-speech off.
-      </p>
-      <ReplacedNote shown={ttsModel.replaced} />
-    </div>
-    <div class="field">
-      <label for="tts-voice">Text-to-speech voice</label>
-      <input
-        id="tts-voice"
-        type="text"
-        bind:value={ttsVoice.value}
-        disabled={saving}
-        placeholder="The model's default voice"
-      />
-      <ReplacedNote shown={ttsVoice.replaced} />
-    </div>
-  {/if}
+  <div class="field">
+    <label for="tts-model">Text-to-speech model</label>
+    <input
+      id="tts-model"
+      type="text"
+      bind:value={ttsModel.value}
+      disabled={saving}
+      placeholder="provider/model, such as vertex/gemini-3.8-flash-tts"
+    />
+    <p class="hint">
+      The voice's read-back and other speech (POST /api/tts/speak) speak with it. As provider/model:
+      the provider is one of the Model providers under Integrations. Empty turns text-to-speech off.
+    </p>
+    <ReplacedNote shown={ttsModel.replaced} />
+  </div>
+  <div class="field">
+    <label for="tts-voice">Text-to-speech voice</label>
+    <input
+      id="tts-voice"
+      type="text"
+      bind:value={ttsVoice.value}
+      disabled={saving}
+      placeholder="The model's default voice"
+    />
+    <ReplacedNote shown={ttsVoice.replaced} />
+  </div>
 
   <p class="hint">Changes apply from the next call; no restart.</p>
 

@@ -225,7 +225,7 @@ func newReplayDocument(opts *replayOptions, cfg *config.Config, sessions []*repl
 		Unmeasured: replayUnmeasured,
 		Acts:       "dry: no Envoy message was sent or published, no notice sent, and nothing was written to Dispatch; Dispatch's and Envoy's reads are live",
 	}}
-	if cfg.Concierge.EnvoyURL != "" {
+	if cfg.Voice.EnvoyURL != "" {
 		doc.Header.Envoy = "the live registry; every send and publish dry"
 	}
 	if opts.judge != "" {

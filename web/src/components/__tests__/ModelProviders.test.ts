@@ -217,10 +217,10 @@ describe('ModelProviders', () => {
     expect(within(gateway).getByText('Search embeddings')).toBeTruthy()
     const vertex = await row('vertex')
     expect(within(vertex).getByText('Vertex AI')).toBeTruthy()
-    expect(within(vertex).getByText('Summaries and titles, Concierge, Text-to-speech')).toBeTruthy()
+    expect(within(vertex).getByText('Summaries and titles, Text-to-speech')).toBeTruthy()
     const openai = await row('openai')
     expect(within(openai).getByText('OpenAI API')).toBeTruthy()
-    expect(within(openai).getByText('Nothing uses it')).toBeTruthy()
+    expect(within(openai).getByText('Speech-to-speech: OpenAI GPT-Live')).toBeTruthy()
   })
 
   it('says when each provider was checked', async () => {
@@ -417,24 +417,34 @@ describe('ModelProviders', () => {
 
   it('asks again what uses each provider when the config the page holds changes', async () => {
     // The unit names the roles from the config it holds now: after another
-    // section's save, openai serves the voice that is now selected.
-    const gptlive: ConfigResponse = { ...unitConfig, voice: { enabled: true, engine: 'gptlive' } }
+    // section's save, deepgram serves the voice that is now selected, and
+    // openai serves nothing.
+    const dgagent: ConfigResponse = { ...unitConfig, voice: { enabled: true, engine: 'dgagent' } }
+    const afterSave = providerStatuses.map((status) =>
+      status.name === 'openai'
+        ? { ...status, roles: [] }
+        : status.name === 'deepgram'
+          ? { ...status, roles: [...status.roles, 'voice.dgagent.provider'] }
+          : status,
+    )
     let checks = 0
     const fetch = vi.fn<(input: RequestInfo | URL) => Promise<Response>>(() => {
       checks++
-      const statuses =
-        checks === 1 ? providerStatuses : withStatus('openai', { roles: ['voice.gptlive.model'] })
+      const statuses = checks === 1 ? providerStatuses : afterSave
       return Promise.resolve(new Response(JSON.stringify({ providers: statuses })))
     })
     vi.stubGlobal('fetch', fetch)
     render(ModelProviders, { config: unitConfig })
-    expect(within(await row('openai')).getByText('Nothing uses it')).toBeTruthy()
+    expect(within(await row('openai')).getByText('Speech-to-speech: OpenAI GPT-Live')).toBeTruthy()
 
-    setConfig(gptlive)
+    setConfig(dgagent)
 
     expect(
-      await within(screen.getByRole('listitem', { name: 'openai' })).findByText(
-        'Speech-to-speech: OpenAI GPT-Live',
+      await within(screen.getByRole('listitem', { name: 'openai' })).findByText('Nothing uses it'),
+    ).toBeTruthy()
+    expect(
+      within(screen.getByRole('listitem', { name: 'deepgram' })).getByText(
+        'Live transcription, Batch transcription, Voice agent: Deepgram',
       ),
     ).toBeTruthy()
     expect(fetch.mock.calls.map(([input]) => String(input))).toEqual([

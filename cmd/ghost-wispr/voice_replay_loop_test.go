@@ -464,8 +464,8 @@ func loopUnit(t *testing.T, recognizerURL, dispatchURL, hubURL string) (configPa
 	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("GHOST_WISPR_CONCIERGE_DISPATCH_URL", dispatchURL)
-	t.Setenv("GHOST_WISPR_CONCIERGE_ENVOY_URL", hubURL)
+	t.Setenv("GHOST_WISPR_VOICE_DISPATCH_URL", dispatchURL)
+	t.Setenv("GHOST_WISPR_VOICE_ENVOY_URL", hubURL)
 	t.Setenv("GHOST_WISPR_DISPATCH_TOKEN", replayToken)
 	unit, err := storage.NewSQLiteStore(filepath.Join(dir, "ghost-wispr.db"))
 	if err != nil {

@@ -92,8 +92,9 @@ fi
 readonly original_env=$'# Ghost Wispr settings\nGHOST_WISPR_DEEPGRAM_API_KEY=example-not-a-key\nGHOST_WISPR_DISPATCH_TOKEN="good-token"\nGHOST_WISPR_ADDR=127.0.0.1:8080\nGHOST_WISPR_VOICE_ENABLED=false\nGHOST_WISPR_NOTE="two  spaces\tand a tab"\nLAST_LINE=no-newline'
 # The config each case starts with, as the Pi's ghost-wispr.yaml holds it: its providers written as
 # yaml.v3 writes them and as a person may (an api after a nested auth, an auth in flow style), its
-# tts and voice sections, and the devices and Concierge URLs the steps read (setting).
-readonly config_yaml=$'db_path: data/ghost-wispr.db\nspeaker_device: J75\nmic_device: J75\nproviders:\n  vertex:\n    api: vertex\n    project: example-project\n    auth:\n      kind: google\n  vertex-us:\n    api: vertex\n    project: example-project\n    location: us\n    auth: {kind: google}\n  deepgram:\n    auth:\n      kind: api_key\n      env: GHOST_WISPR_DEEPGRAM_API_KEY\n    api: deepgram\ntts:\n  model: vertex-us/gemini-3.8-flash-tts\n  voice: Kore\nvoice:\n  enabled: false\nconcierge:\n  dispatch_url: https://dispatch.example\n  envoy_url: http://envoy.example:9020\n'
+# tts and voice sections, and the devices and the voice's Dispatch and Envoy URLs the steps read
+# (setting).
+readonly config_yaml=$'db_path: data/ghost-wispr.db\nspeaker_device: J75\nmic_device: J75\nproviders:\n  vertex:\n    api: vertex\n    project: example-project\n    auth:\n      kind: google\n  vertex-us:\n    api: vertex\n    project: example-project\n    location: us\n    auth: {kind: google}\n  deepgram:\n    auth:\n      kind: api_key\n      env: GHOST_WISPR_DEEPGRAM_API_KEY\n    api: deepgram\ntts:\n  model: vertex-us/gemini-3.8-flash-tts\n  voice: Kore\nvoice:\n  enabled: false\n  dispatch_url: https://dispatch.example\n  envoy_url: http://envoy.example:9020\n'
 
 cat >"$fakepi" <<'EOF'
 """The fake Pi of accept_voice_test.sh: every fake command, chosen by its first argument."""
@@ -4079,8 +4080,8 @@ done
 # Then the four refusals of the unit's binary, each before any change, on the states step: a unit
 # active with no main process; an ExecStart of two commands; one whose pid is not the main process;
 # and one whose path holds no binary.
-readonly override_env=$original_env$'\nGHOST_WISPR_CONCIERGE_DISPATCH_URL=https://env.dispatch.example'
-readonly override_settings='GHOST_WISPR_CONCIERGE_DISPATCH_URL=https://build.dispatch.example'
+readonly override_env=$original_env$'\nGHOST_WISPR_VOICE_DISPATCH_URL=https://env.dispatch.example'
+readonly override_settings='GHOST_WISPR_VOICE_DISPATCH_URL=https://build.dispatch.example'
 branch_env[reach-unit]=$override_settings
 launch reach-env pass '' "$override_env" -- --step reach
 # shellcheck disable=SC2086
@@ -4088,19 +4089,19 @@ launch reach-unit pass '' "$override_env" -- --step reach $unit_flag
 # The URL with Unicode white space at its ends, which the recorder trims (Go's strings.TrimSpace:
 # U+00A0 and U+0085 among it) whatever the driver's locale (Sol's review of #245 at 5acc6625); the
 # plain URL of reach-unit is its control.
-branch_env[reach-unit-unicode-space]=$'GHOST_WISPR_CONCIERGE_DISPATCH_URL=\xc2\xa0https://build.dispatch.example\xc2\x85'
+branch_env[reach-unit-unicode-space]=$'GHOST_WISPR_VOICE_DISPATCH_URL=\xc2\xa0https://build.dispatch.example\xc2\x85'
 # shellcheck disable=SC2086
 launch reach-unit-unicode-space pass '' "$override_env" -- --step reach $unit_flag
 # The unit's own config file (Sol's review of #245 at a7196d9e): GHOST_WISPR_CONFIG names alt.yaml,
 # relative to the unit's directory, whose Dispatch URL is not ghost-wispr.yaml's, and the unit's
 # environment names no URL: the step reads alt.yaml's. Then an empty
-# GHOST_WISPR_CONCIERGE_DISPATCH_URL in the unit's environment, which the recorder ignores
+# GHOST_WISPR_VOICE_DISPATCH_URL in the unit's environment, which the recorder ignores
 # (config.applyEnvOverrides): the step reads the URL of the config the unit loads.
 branch_env[reach-unit-config]=GHOST_WISPR_CONFIG=alt.yaml
 alt_config[reach-unit-config]=${config_yaml/"https://dispatch.example"/"https://alt.dispatch.example"}
 # shellcheck disable=SC2086
 launch reach-unit-config pass '' -- --step reach $unit_flag
-branch_env[reach-unit-config-empty]=$'GHOST_WISPR_CONFIG=alt.yaml\nGHOST_WISPR_CONCIERGE_DISPATCH_URL='
+branch_env[reach-unit-config-empty]=$'GHOST_WISPR_CONFIG=alt.yaml\nGHOST_WISPR_VOICE_DISPATCH_URL='
 alt_config[reach-unit-config-empty]=${alt_config[reach-unit-config]}
 # shellcheck disable=SC2086
 launch reach-unit-config-empty pass '' -- --step reach $unit_flag
@@ -4108,7 +4109,7 @@ launch reach-unit-config-empty pass '' -- --step reach $unit_flag
 # ghost-wispr.yaml; new_case keeps a file the case's deploy directory holds before launch, here as a
 # settings save writes it (yaml.v3, four spaces).
 mkdir -p "$root/reach-local/deploy"
-printf 'concierge:\n    dispatch_url: https://local.dispatch.example\n' >"$root/reach-local/deploy/ghost-wispr.local.yaml"
+printf 'voice:\n    dispatch_url: https://local.dispatch.example\n' >"$root/reach-local/deploy/ghost-wispr.local.yaml"
 launch reach-local pass '' -- --step reach
 # A proxy in the unit's environment, which the recorder's Go clients take (http.ProxyFromEnvironment)
 # by rules curl does not follow (NO_PROXY's forms, a proxy's default port): with --unit, reach is

@@ -272,14 +272,14 @@ func startVoice(deps *voiceDeps) error {
 	return nil
 }
 
-// unitDispatch is the Dispatch client of concierge.dispatch_url with the
-// unit's own token (GHOST_WISPR_DISPATCH_TOKEN): nil without either, or when
-// the URL does not parse, which it logs.
+// unitDispatch is the Dispatch client of voice.dispatch_url with the unit's
+// own token (GHOST_WISPR_DISPATCH_TOKEN): nil without either, or when the URL
+// does not parse, which it logs.
 func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
-	if cfg.DispatchToken == "" || cfg.Concierge.DispatchURL == "" {
+	if cfg.DispatchToken == "" || cfg.Voice.DispatchURL == "" {
 		return nil
 	}
-	client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, newDispatchHTTP(logger))
+	client, err := dispatch.NewClient(cfg.Voice.DispatchURL, cfg.DispatchToken, newDispatchHTTP(logger))
 	if err != nil {
 		logger.Warn("the unit's Dispatch client", "error", err)
 		return nil

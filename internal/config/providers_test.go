@@ -47,8 +47,6 @@ summarization:
   model: vertex/gemini-example
 embedding:
   model: gateway/gemini-embedding-example
-concierge:
-  model: vertex/gemini-example-lite
 tts:
   model: vertex-us/gemini-example-tts
   voice: Kore
@@ -86,7 +84,6 @@ func TestProvidersAreNamedOnceInTheConfigFile(t *testing.T) {
 	}{
 		{RoleSummarization, cfg.Summarization.Model, "vertex", "gemini-example", APIVertex},
 		{RoleEmbedding, cfg.Embedding.Model, "gateway", "gemini-embedding-example", APIOpenAI},
-		{RoleConcierge, cfg.Concierge.Model, "vertex", "gemini-example-lite", APIVertex},
 		{RoleTTS, cfg.TTS.Model, "vertex-us", "gemini-example-tts", APIVertex},
 		{RoleTranscription, cfg.Transcription.Model, "deepgram", "nova-3", APIDeepgram},
 		{RoleBatchTranscription, cfg.BatchTranscription.Model, "deepgram", "nova-3", APIDeepgram},
@@ -131,7 +128,7 @@ func TestAModelSplitsAtTheFirstSlash(t *testing.T) {
 
 // TestARoleRefusesAProviderItCannotCall fails if a role resolves a provider the
 // file does not name, or one whose API the role has no client for: the
-// Concierge has no client for Deepgram's API. It fails too if the Concierge
+// summarizer has no client for Deepgram's API. It fails too if summaries
 // cannot run on the gateway's OpenAI API, which serves Claude, OpenAI and
 // Gemini models.
 func TestARoleRefusesAProviderItCannotCall(t *testing.T) {
@@ -140,11 +137,11 @@ func TestARoleRefusesAProviderItCannotCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m, err := cfg.ResolveModel(RoleConcierge, "gateway/claude-example"); err != nil || m.Provider != "gateway" || m.Model != "claude-example" || m.Config.API != APIOpenAI {
-		t.Errorf("the Concierge on the gateway's OpenAI API resolved to %+v, %v; want the gateway and claude-example", m, err)
+	if m, err := cfg.ResolveModel(RoleSummarization, "gateway/claude-example"); err != nil || m.Provider != "gateway" || m.Model != "claude-example" || m.Config.API != APIOpenAI {
+		t.Errorf("summaries on the gateway's OpenAI API resolved to %+v, %v; want the gateway and claude-example", m, err)
 	}
-	if _, err := cfg.ResolveModel(RoleConcierge, "deepgram/nova-3"); err == nil || !strings.Contains(err.Error(), "deepgram") {
-		t.Errorf("the Concierge on Deepgram's API: err = %v, want a refusal naming the provider and its API", err)
+	if _, err := cfg.ResolveModel(RoleSummarization, "deepgram/nova-3"); err == nil || !strings.Contains(err.Error(), "deepgram") {
+		t.Errorf("summaries on Deepgram's API: err = %v, want a refusal naming the provider and its API", err)
 	}
 	if _, err := cfg.ResolveModel(RoleSummarization, "elsewhere/model"); err == nil || !strings.Contains(err.Error(), "elsewhere") {
 		t.Errorf("a provider the file does not name: err = %v, want a refusal naming it", err)
@@ -283,6 +280,9 @@ func TestRemovedSettingsWarn(t *testing.T) {
 	clearVoiceEnv(t)
 	t.Setenv(EnvPrefix+"GCP_PROJECT", "example-project")
 	t.Setenv(EnvPrefix+"EMBEDDING_LOCATION", "global")
+	t.Setenv(EnvPrefix+"CONCIERGE_MODEL", "vertex/gemini-example")
+	t.Setenv(EnvPrefix+"CONCIERGE_DISPATCH_URL", "https://dispatch.example.test")
+	t.Setenv(EnvPrefix+"CONCIERGE_ENVOY_URL", "http://envoy.example.test:9020")
 	_, warnings, err := Load(writeConfig(t, `
 gcp_project: example-project
 genai_backend: vertex
@@ -299,6 +299,10 @@ voice:
   tts_location: us
   gptlive:
     openai_identity_provider_id: idp-example
+concierge:
+  model: vertex/gemini-example
+  dispatch_url: https://dispatch.example.test
+  envoy_url: http://envoy.example.test:9020
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -306,7 +310,9 @@ voice:
 	for _, key := range []string{
 		"gcp_project", "genai_backend", "embedding_model", "deepgram_model", "tts_provider", "summarization.base_url",
 		"batch_transcription.provider", "voice.tts_engine", "voice.tts_location", "voice.gptlive.openai_identity_provider_id",
+		"concierge.model", "concierge.dispatch_url", "concierge.envoy_url",
 		EnvPrefix + "GCP_PROJECT", EnvPrefix + "EMBEDDING_LOCATION",
+		EnvPrefix + "CONCIERGE_MODEL", EnvPrefix + "CONCIERGE_DISPATCH_URL", EnvPrefix + "CONCIERGE_ENVOY_URL",
 	} {
 		if !slices.ContainsFunc(warnings, func(w string) bool { return strings.HasPrefix(w, key+" has been removed") }) {
 			t.Errorf("no warning says %s has been removed; warnings: %q", key, warnings)
@@ -316,6 +322,17 @@ voice:
 	for key, off := range map[string]string{"embedding_model": "search is off until then", "tts_provider": "text-to-speech is off until then"} {
 		if !slices.ContainsFunc(warnings, func(w string) bool { return strings.HasPrefix(w, key+" has been removed") && strings.Contains(w, off) }) {
 			t.Errorf("the warning for %s does not say %q; warnings: %q", key, off, warnings)
+		}
+	}
+	// A moved setting names where it went.
+	for key, instead := range map[string]string{
+		"concierge.dispatch_url": "set voice.dispatch_url", "concierge.envoy_url": "set voice.envoy_url",
+		EnvPrefix + "CONCIERGE_ENVOY_URL": "set " + EnvPrefix + "VOICE_ENVOY_URL",
+	} {
+		if !slices.ContainsFunc(warnings, func(w string) bool {
+			return strings.HasPrefix(w, key+" has been removed") && strings.Contains(w, instead)
+		}) {
+			t.Errorf("the warning for %s does not say %q; warnings: %q", key, instead, warnings)
 		}
 	}
 }
@@ -401,7 +418,7 @@ func TestRoleModelsComeFromTheEnvironment(t *testing.T) {
 	for key, value := range map[string]string{
 		"TRANSCRIPTION_MODEL": "deepgram/nova-example", "BATCH_TRANSCRIPTION_MODEL": "deepgram/nova-batch",
 		"SUMMARIZATION_MODEL": "gateway/openai/gpt-example", "EMBEDDING_MODEL": "vertex/gemini-embedding-example",
-		"CONCIERGE_MODEL": "vertex/gemini-other", "TTS_MODEL": "deepgram/aura-example", "TTS_VOICE": "Puck",
+		"TTS_MODEL": "deepgram/aura-example", "TTS_VOICE": "Puck",
 	} {
 		t.Setenv(EnvPrefix+key, value)
 	}
@@ -409,8 +426,8 @@ func TestRoleModelsComeFromTheEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := []string{cfg.Transcription.Model, cfg.BatchTranscription.Model, cfg.Summarization.Model, cfg.Embedding.Model, cfg.Concierge.Model, cfg.TTS.Model, cfg.TTS.Voice}
-	want := []string{"deepgram/nova-example", "deepgram/nova-batch", "gateway/openai/gpt-example", "vertex/gemini-embedding-example", "vertex/gemini-other", "deepgram/aura-example", "Puck"}
+	got := []string{cfg.Transcription.Model, cfg.BatchTranscription.Model, cfg.Summarization.Model, cfg.Embedding.Model, cfg.TTS.Model, cfg.TTS.Voice}
+	want := []string{"deepgram/nova-example", "deepgram/nova-batch", "gateway/openai/gpt-example", "vertex/gemini-embedding-example", "deepgram/aura-example", "Puck"}
 	if !slices.Equal(got, want) {
 		t.Errorf("roles %q, want the environment's %q", got, want)
 	}
@@ -606,7 +623,7 @@ func TestEachProviderNamesTheRolesThatCallIt(t *testing.T) {
 	}
 	want := map[string][]string{
 		"deepgram":  {"transcription.model", "batch_transcription.model"},
-		"vertex":    {"summarization.model", "concierge.model"},
+		"vertex":    {"summarization.model"},
 		"openai":    {"summarization.model", "voice.gptlive.model"},
 		"gateway":   {"embedding.model"},
 		"vertex-us": {"tts.model"},
@@ -614,10 +631,11 @@ func TestEachProviderNamesTheRolesThatCallIt(t *testing.T) {
 	if got := cfg.ProviderRoles(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ProviderRoles = %v, want %v", got, want)
 	}
-	cfg.Voice.Engine = VoiceEngineTTS
+	cfg.Voice.Engine = VoiceEngineDGAgent
 	want["openai"] = []string{"summarization.model"}
+	want["deepgram"] = append(want["deepgram"], "voice.dgagent.provider")
 	if got := cfg.ProviderRoles(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("ProviderRoles with tts = %v, want %v", got, want)
+		t.Fatalf("ProviderRoles with dgagent = %v, want %v", got, want)
 	}
 }
 
@@ -641,7 +659,7 @@ func TestEachProviderNamesTheModelsItServes(t *testing.T) {
 	}
 	want := map[string][]string{
 		"deepgram":  {"nova-3"},
-		"vertex":    {"gemini-example", "gemini-example-lite"},
+		"vertex":    {"gemini-example"},
 		"openai":    {"gpt-example", "gpt-live-example"},
 		"gateway":   {"gemini-embedding-example"},
 		"vertex-us": {"gemini-example-tts"},
@@ -649,10 +667,10 @@ func TestEachProviderNamesTheModelsItServes(t *testing.T) {
 	if got := cfg.ProviderModels(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ProviderModels = %v, want %v", got, want)
 	}
-	cfg.Voice.Engine = VoiceEngineTTS
+	cfg.Voice.Engine = VoiceEngineDGAgent
 	want["openai"] = []string{"gpt-example"}
 	if got := cfg.ProviderModels(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("ProviderModels with tts = %v, want %v", got, want)
+		t.Fatalf("ProviderModels with dgagent = %v, want %v", got, want)
 	}
 }
 
@@ -663,8 +681,8 @@ func TestEachProviderNamesTheModelsItServes(t *testing.T) {
 func TestEachModelInUseNamesTheRoleThatCallsIt(t *testing.T) {
 	clearVoiceEnv(t)
 	withPreset := strings.Replace(examplePi, "summarization:\n  model: vertex/gemini-example\n",
-		"summarization:\n  model: vertex/gemini-example\n  presets:\n    again: {model: vertex/gemini-example}\n", 1)
-	cfg, _, err := Load(writeConfig(t, strings.Replace(withPreset, "concierge:\n  model: vertex/gemini-example-lite\n", "concierge:\n  model: gateway/claude-example\n", 1)))
+		"summarization:\n  model: vertex/gemini-example\n  presets:\n    again: {model: vertex/gemini-example}\n    chat: {model: gateway/claude-example}\n", 1)
+	cfg, _, err := Load(writeConfig(t, withPreset))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,16 +701,16 @@ func TestEachModelInUseNamesTheRoleThatCallsIt(t *testing.T) {
 	want := map[string][]string{
 		"deepgram":  {"transcription.model nova-3", "batch_transcription.model nova-3"},
 		"vertex":    {"summarization.model gemini-example"},
-		"gateway":   {"embedding.model gemini-embedding-example", "concierge.model claude-example"},
+		"gateway":   {"summarization.model claude-example", "embedding.model gemini-embedding-example"},
 		"openai":    {"voice.gptlive.model gpt-live-example"},
 		"vertex-us": {"tts.model gemini-example-tts"},
 	}
 	if got := modelUses(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ProviderModelUses = %v, want %v", got, want)
 	}
-	cfg.Voice.Engine = VoiceEngineTTS
+	cfg.Voice.Engine = VoiceEngineDGAgent
 	delete(want, "openai")
 	if got := modelUses(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("ProviderModelUses with tts = %v, want %v", got, want)
+		t.Fatalf("ProviderModelUses with dgagent = %v, want %v", got, want)
 	}
 }

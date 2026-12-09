@@ -210,7 +210,7 @@ rules_difference() {
 # Each role /api/config reports under "models", and the template setting that names it.
 readonly MODEL_SETTINGS=(
   live_transcription=transcription.model batch_transcription=batch_transcription.model
-  summarization=summarization.model embedding=embedding.model concierge=concierge.model
+  summarization=summarization.model embedding=embedding.model
   tts=tts.model tts_voice=tts.voice gptlive=voice.gptlive.model dgagent_provider=voice.dgagent.provider
 )
 

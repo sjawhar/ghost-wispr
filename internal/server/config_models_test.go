@@ -27,7 +27,6 @@ transcription: {model: deepgram/nova-3}
 batch_transcription: {model: deepgram/nova-3-general}
 summarization: {model: vertex/gemini-4-carbon}
 embedding: {model: gateway/gemini-embedding-2}
-concierge: {model: vertex/gemini-3.5-flash-lite}
 tts: {model: vertex-us/gemini-3.8-flash-tts, voice: Kore}
 voice:
   engine: gptlive
@@ -101,7 +100,6 @@ func TestGetConfigReportsTheModelOfEveryRole(t *testing.T) {
 		"batch_transcription": "deepgram/nova-3-general",
 		"summarization":       "vertex/gemini-4-carbon",
 		"embedding":           "gateway/overridden-embedding",
-		"concierge":           "vertex/gemini-3.5-flash-lite",
 		"tts":                 "vertex-us/gemini-3.8-flash-tts",
 		"tts_voice":           "Kore",
 		"gptlive":             "openai/gpt-live-1",

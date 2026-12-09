@@ -27,7 +27,6 @@ readonly cert_test_port=8081
 readonly transcription_model=deepgram/nova-3
 readonly summarization_model=vertex/gemini-4-carbon
 readonly embedding_model=vertex/gemini-embedding-2
-readonly concierge_model=vertex/gemini-3.5-flash-lite
 readonly tts_model=vertex-us/gemini-3.8-flash-tts
 readonly tts_voice=Kore
 readonly gptlive_model=openai/gpt-live-1.1
@@ -43,17 +42,17 @@ expected_config_lines=(
   "batch_transcription.model: $transcription_model"
   "summarization.model: $summarization_model"
   "embedding.model: $embedding_model"
-  "concierge.model: $concierge_model"
   "tts.model: $tts_model"
   "tts.voice: $tts_voice"
 )
-# The settings that providers replaced (internal/config, removedSettings): a start that finds one
-# warns, and the role it set is off.
+# The removed settings (internal/config, removedSettings): the per-vendor settings that providers
+# replaced, whose role a start that finds one turns off, and the Concierge's, which moved to voice.
+# Each one warns.
 removed_settings=(
   genai_backend gcp_project gcp_location embedding_model deepgram_model tts_provider tts_model tts_voice
   tts_max_length summarization.base_url batch_transcription.provider voice.tts_engine voice.tts_model
   voice.tts_voice voice.tts_location voice.gptlive.openai_identity_provider_id
-  voice.gptlive.openai_service_account_id
+  voice.gptlive.openai_service_account_id concierge.model concierge.dispatch_url concierge.envoy_url
 )
 # Environment variables that override the YAML settings above (internal/config/config.go applyEnvOverrides).
 config_override_variables=(
@@ -61,19 +60,19 @@ config_override_variables=(
   GHOST_WISPR_BATCH_TRANSCRIPTION_MODEL
   GHOST_WISPR_SUMMARIZATION_MODEL
   GHOST_WISPR_EMBEDDING_MODEL
-  GHOST_WISPR_CONCIERGE_MODEL
   GHOST_WISPR_GDRIVE_FOLDER_ID
   GHOST_WISPR_GOOGLE_CREDENTIALS_FILE
   GHOST_WISPR_TTS_MODEL
   GHOST_WISPR_TTS_VOICE
 )
-# The variables of the settings that providers replaced (internal/config, removedEnvironment), which
-# the nightly update removes from .env: a start that finds one warns.
+# The variables of the removed settings (internal/config, removedEnvironment), which the nightly
+# update removes from .env: a start that finds one warns.
 removed_variables=(
   GHOST_WISPR_GCP_PROJECT GHOST_WISPR_GCP_LOCATION GHOST_WISPR_GENAI_BACKEND GHOST_WISPR_EMBEDDING_BACKEND
   GHOST_WISPR_EMBEDDING_LOCATION GHOST_WISPR_DEEPGRAM_MODEL GHOST_WISPR_BATCH_TRANSCRIPTION_PROVIDER
   GHOST_WISPR_TTS_PROVIDER GHOST_WISPR_TTS_API_KEY GHOST_WISPR_VOICE_TTS_ENGINE GHOST_WISPR_VOICE_TTS_MODEL
-  GHOST_WISPR_VOICE_TTS_VOICE GHOST_WISPR_VOICE_TTS_LOCATION
+  GHOST_WISPR_VOICE_TTS_VOICE GHOST_WISPR_VOICE_TTS_LOCATION GHOST_WISPR_CONCIERGE_MODEL
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL GHOST_WISPR_CONCIERGE_ENVOY_URL
 )
 
 usage() {
@@ -257,12 +256,12 @@ assert_expected_providers() {
   fi
 }
 
-# assert_no_removed_settings FLATTENED: a flattened YAML sets no setting that providers replaced.
+# assert_no_removed_settings FLATTENED: a flattened YAML sets no removed setting.
 assert_no_removed_settings() {
   local flattened=$1 path
   for path in "${removed_settings[@]}"; do
     if grep -q "^${path//./[.]}:" <<<"$flattened"; then
-      printf 'configuration still sets %s, which providers replaced\n' "$path" >&2
+      printf 'configuration still sets %s, which has been removed\n' "$path" >&2
       return 1
     fi
   done
@@ -275,7 +274,6 @@ expected_running_models=(
   "batch_transcription=$transcription_model"
   "summarization=$summarization_model"
   "embedding=$embedding_model"
-  "concierge=$concierge_model"
   "tts=$tts_model"
   "tts_voice=$tts_voice"
   "gptlive=$gptlive_model"
@@ -388,12 +386,12 @@ assert_no_config_overrides() {
 }
 
 # assert_no_removed_variables NAMES: the service environment (its variable names, NAMES) sets no
-# variable of a setting that providers replaced.
+# variable of a removed setting.
 assert_no_removed_variables() {
   local names=$1 variable
   for variable in "${removed_variables[@]}"; do
     if grep -Fqx -- "$variable" <<<"$names"; then
-      printf '%s is set, but providers replaced its setting; the nightly update removes it from .env\n' "$variable" >&2
+      printf '%s is set, but its setting has been removed; the nightly update removes it from .env\n' "$variable" >&2
       return 1
     fi
   done
@@ -1136,8 +1134,6 @@ voice:
   enabled: true
   gptlive:
     model: openai/gpt-live-1.1
-concierge:
-  model: vertex/gemini-3.5-flash-lite
   dispatch_url: https://dispatch.example.test
 EOF
   }
@@ -1192,7 +1188,7 @@ EOF
     "summarization": {"model": "vertex/gemini-4-carbon"},
     "models": {"live_transcription": "deepgram/nova-3", "batch_transcription": "deepgram/nova-3",
       "summarization": "vertex/gemini-4-carbon", "embedding": "vertex/gemini-embedding-2",
-      "concierge": "vertex/gemini-3.5-flash-lite", "tts": "vertex-us/gemini-3.8-flash-tts", "tts_voice": "Kore",
+      "tts": "vertex-us/gemini-3.8-flash-tts", "tts_voice": "Kore",
       "gptlive": "openai/gpt-live-1.1", "dgagent_provider": "deepgram"},
     "providers": {
       "vertex": {"api": "vertex", "project": $project, "location": "global", "auth": {"kind": "google"},
@@ -1208,8 +1204,7 @@ EOF
   assert_running_models "$good_running_config" || fail 'A8 self-test rejected the running models of the plan'
   for drift in '.models.summarization = "vertex/gemini-2.5-flash"' '.models.embedding = "gateway/gemini-embedding-2"' \
     '.models.live_transcription = "deepgram/nova-2"' '.models.batch_transcription = "deepgram/whisper"' \
-    '.models.tts_voice = "Charon"' '.models.tts = "vertex/gemini-3.8-flash-tts"' \
-    '.models.concierge = "gateway/gemini-3.5-flash-lite"' '.models.gptlive = "gateway/gpt-live-1.1"' \
+    '.models.tts_voice = "Charon"' '.models.tts = "vertex/gemini-3.8-flash-tts"' '.models.gptlive = "gateway/gpt-live-1.1"' \
     '.models.dgagent_provider = "gateway"' '.models.genai_backend = "vertex"' 'del(.models.tts)' 'del(.models)'; do
     if assert_running_models "$(jq -c "$drift" <<<"$good_running_config")" 2>/dev/null; then
       fail "A8 self-test accepted a running process with $drift"
@@ -1425,7 +1420,7 @@ EOF
   if a8_output=$(run_a8 2>&1); then
     fail 'A8 self-test accepted a service environment that still sets GHOST_WISPR_EMBEDDING_LOCATION'
   fi
-  [[ "$a8_output" == *'GHOST_WISPR_EMBEDDING_LOCATION is set, but providers replaced its setting'* ]] \
+  [[ "$a8_output" == *'GHOST_WISPR_EMBEDDING_LOCATION is set, but its setting has been removed'* ]] \
     || fail "A8 self-test rejected a service environment with a removed variable, but not for that variable: $a8_output"
   printf 'A8 self-test RAN: every role is compared with the model the running process reports\n'
   printf 'A8 self-test RAN: every role passes on a model the provider did not report, and later roles still run\n'
