@@ -1484,6 +1484,9 @@ def arecord(args):
         f.flush()
 
     def stopped(*_):
+        # The time arecord was told to stop, by the fake's clock: no sample it captured after it is
+        # in the file (arecord-stopped-at, which a case reads).
+        log_to("arecord-stopped-at", "%d %s" % (now_ms(), path))
         # Stopped while a sample waits unwritten past the buffer, as a loaded machine can leave the
         # fake: the capture overran, though arecord reads no more to say so, and an anchor the
         # sampler read in that wait must keep no floor. The fake reports it here (overran). The
@@ -1775,12 +1778,14 @@ def arecord(args):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if unlock is not None:
             os.chmod(unlock[0], unlock[1])
-        # arecord-final-rewrite holds 800 ms after the header's rewrite, and keeps the file open
-        # until it has written its sounds, so that a sampler that reads arecord's offset reads 44
-        # bytes for as long as arecord lives.
+        # arecord-final-rewrite holds 800 ms after the header's rewrite (2 s with
+        # arecord-final-hold-2s, so that the sampler reads in the hold however loaded the machine),
+        # and keeps the file open until it has written its sounds, so that a sampler that reads
+        # arecord's offset reads 44 bytes for as long as arecord lives. But for
+        # arecord-terminal-stall's close, the substream shows it running through the hold.
         if "arecord-final-rewrite" in SCENARIO and f is not None:
             rewrite_header()
-            time.sleep(0.8)
+            time.sleep(2.0 if "arecord-final-hold-2s" in SCENARIO else 0.8)
         for pid in frozen:
             os.kill(pid, signal.SIGCONT)
         close_substream()
@@ -4338,6 +4343,13 @@ launch cancel-frozen-end long,asound,stop-rounds-2,arecord-freeze-8s yes -- ${ca
 # close named, never PASS.
 # shellcheck disable=SC2086
 launch cancel-drain-final-rewrite long,asound,stop-rounds-2,drain,arecord-terminal-stall,arecord-final-rewrite yes -- $cancel_args
+# A good cancel whose arecord, told to stop, rewrites its header and keeps its capture open 2 s, the
+# substream shown running (arecord-final-rewrite, arecord-final-hold-2s), with no playback after the
+# stops, so that the last stop's window runs to the recording's end. The sampler's reads in the hold
+# find the whole file: they must not put the recording's end after arecord was told to stop, or the
+# step claims the rig quiet for audio it never recorded. A load case, as cancel.
+# shellcheck disable=SC2086
+launch cancel-end-hold long,asound,stop-rounds-2,arecord-final-rewrite,arecord-final-hold-2s yes -- ${cancel_args/--playback-seconds 3/--playback-seconds 0}
 # shellcheck disable=SC2086
 launch cancel-slow-start long,asound,stop-rounds-2,arecord-start-3s yes -- $cancel_args
 # shellcheck disable=SC2086
@@ -5730,6 +5742,38 @@ expect_rc cancel-drain-final-rewrite 1 2
 expect_discontinuity cancel-drain-final-rewrite 'NOTE: recording: the capture substream arecord held read CLOSED during the recording, so the recording'"'"'s early bounds come from its start alone'
 expect_no_line cancel-drain-final-rewrite "PASS: playback-cancel: no stop's speech was heard"
 expect_restored cancel-drain-final-rewrite
+# expect_window_within_recording NAME: the last stop's window, which runs to the recording's end,
+# ends no later than arecord was told to stop, by the fake's clock (arecord-stopped-at): the driver's
+# NOTE says the rig stayed quiet until the step's next sound, so many ms after the stop, and no sound
+# after that time is in the file. The check prints ok, or why not, so that a check that read nothing
+# fails.
+expect_window_within_recording() {
+  local result
+  result=$(python3 - "$root/$1/state" "$root/$1/out" <<'EOF'
+import json, os, re, sys
+state, out = sys.argv[1], sys.argv[2]
+items = [json.loads(line) for line in open(os.path.join(state, "timeline.jsonl")) if line.strip()]
+stops = sorted(i["due"] for i in items if i.get("kind") == "timing" and i.get("event") == "stop")
+try:
+    stopped = [int(line.split()[0]) for line in open(os.path.join(state, "arecord-stopped-at")) if line.strip()]
+except OSError:
+    stopped = []
+notes = re.finditer(r"^NOTE: playback-cancel stop (\d+): the rig microphone heard sound until .* until the step's next sound could start, (-?\d+) ms after it$", open(out).read(), re.M)
+windows = {int(m[1]): int(m[2]) for m in notes}
+if not stops or not stopped or len(stops) not in windows:
+    print("no last stop's window to check: stops %r, arecord told to stop %r, windows %r" % (stops, stopped, windows))
+elif stops[-1] + windows[len(stops)] > stopped[-1]:
+    claim = stops[-1] + windows[len(stops)]
+    print("the driver claims the rig quiet until %d ms, %d ms after arecord was told to stop at %d ms: audio it never recorded" % (claim, claim - stopped[-1], stopped[-1]))
+else:
+    print("ok")
+EOF
+  )
+  [[ $result == ok ]] || check_failed "$1: ${result:-the check printed nothing}"
+}
+expect_load_case cancel-end-hold
+expect_window_within_recording cancel-end-hold
+expect_restored cancel-end-hold
 expect_rc cancel-leak-late 1
 expect_line cancel-leak-late "FAIL: playback-cancel: a stop's speech was heard at the rig microphone "
 expect_between 'cancel-leak-late: how long the word after a long silence is heard' "$(heard_after cancel-leak-late)" 1300 1500
