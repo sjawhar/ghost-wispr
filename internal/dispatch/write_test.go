@@ -50,9 +50,9 @@ func TestWritesUseRoutesBodiesAndCurrentSession(t *testing.T) {
 			case "/api/v1/comments/comment-id":
 				_, _ = w.Write([]byte(`{"id":"comment-id","body":"","deleted_at":"2026-12-09T00:00:00Z"}`))
 			case "/api/v1/asks/ask-id/resolve":
-				_, _ = w.Write([]byte(`{"id":"ask-id","state":"retracted"}`))
+				_, _ = w.Write([]byte(`{"id":"ask-id","state":"resolved","resolution":{"kind":"retracted"}}`))
 			default:
-				_, _ = w.Write([]byte(`{"key":"ABC-1","status":"done"}`))
+				_, _ = w.Write([]byte(`{"issue":{"key":"ABC-1","status":"done"},"changed":true}`))
 			}
 		}
 	}

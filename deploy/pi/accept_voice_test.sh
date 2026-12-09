@@ -1057,7 +1057,12 @@ def write_act(kind, start, end):
     written = readback + delay
     emit(kind="log", due=written, level="INFO", msg="voice act timing",
          fields={"event": "write_start", "session_id": "session-1", "act": act, "at_mono_ns": written * 1_000_000})
-    emit(kind="write-row", due=written, act=act, row={"status": "ok", "link": link})
+    final = {"status": "ok", "link": link}
+    if kind == "write-file" and "write-assigned" in SCENARIO:
+        # The real client: Dispatch created the issue but did not confirm it unassigned and
+        # unrouted, so the act fails and keeps the created link (internal/dispatch CreateIssue).
+        final = {"status": "error", "link": link, "reason": "dispatch_assigned"}
+    emit(kind="write-row", due=written, act=act, row=final)
 
 
 def write_rows():
@@ -2259,10 +2264,10 @@ def curl(args):
                         write("closed-" + path.split("/")[3], "1")
                     if path.endswith("/resolve"):
                         write("ask-retracted", "1")
-                        return answer(200, {"id": "ask-1", "state": "retracted"})
+                        return answer(200, {"id": "ask-1", "state": "resolved", "resolution": {"kind": "retracted"}})
                     if path.endswith("/messages"):
                         return answer(201, {"id": "message-1", "body": data.get("body", "")})
-                    return answer(200, {"key": path.split("/")[3], "status": data.get("status")})
+                    return answer(200, {"issue": {"key": path.split("/")[3], "status": data.get("status")}, "changed": True})
                 if method == "GET" and path == "api/v1/issues/ABC" "-2/events?after=0&limit=1&order=asc":
                     row = next((row for row in write_rows() if row.get("act") == "file"), None)
                     if not row:
@@ -2273,7 +2278,10 @@ def curl(args):
                 if method == "GET" and path in ("api/v1/issues/ABC" "-1", "api/v1/issues/ABC" "-2"):
                     issue = path.rsplit("/", 1)[1]
                     title = "Voice acceptance paper bridge"
-                    assignee = "owner@example.invalid" if issue == "ABC" "-2" and "write-assigned" in SCENARIO else None
+                    # write-assigned: the real client's error row; write-assigned-ok: a row that says
+                    # ok, from a client that did not check, so the driver's own read must catch it.
+                    assigned = "write-assigned" in SCENARIO or "write-assigned-ok" in SCENARIO
+                    assignee = "owner@example.invalid" if issue == "ABC" "-2" and assigned else None
                     return answer(200, {"key": issue, "title": title, "status": "done" if read("closed-" + issue) else "backlog",
                                         "assignee": assignee, "route": None})
                 if method == "GET" and path == "api/v1/issues/ABC" "-2/artifacts/spec/text":
@@ -3750,7 +3758,7 @@ run_write_cases() {
 # The write driver must exercise its own reads and refuse a blind or early result.
 write_args=(--step write-acts --project ABC --script @writes.json --event-timeout 10 --answer-timeout 20)
 launch write-pass write-acts '' -- "${write_args[@]}"
-for scenario in refusal bad-key close-refusal wrong-result wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned; do
+for scenario in refusal bad-key close-refusal wrong-result wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
 }
@@ -3805,15 +3813,18 @@ expect_line write-preflight-assigned "UNKNOWN: write-acts: scratch issue $write_
 expect_no_line write-preflight-assigned 'PASS: write-acts: scratch issue created and closed'
 [[ -s $root/write-preflight-assigned/state/closed-$write_probe_key ]] || check_failed 'write-preflight-assigned: the scratch issue was left open'
 expect_rc write-assigned 1
-expect_line write-assigned "FAIL: write-acts: filed issue $write_issue_key has an assignee or a route"
+expect_line write-assigned "FAIL: write-acts: file_issue status error (dispatch_assigned): Dispatch created $write_issue_key but the write was not confirmed"
 expect_no_line write-assigned 'PASS: write-acts: file_issue'
-for name in write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-no-people write-preflight-assigned write-assigned; do
+expect_rc write-assigned-ok 1
+expect_line write-assigned-ok "FAIL: write-acts: filed issue $write_issue_key has an assignee or a route"
+expect_no_line write-assigned-ok 'PASS: write-acts: file_issue'
+for name in write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
   expect_no_line "$name" 'PASS: write-acts: undo'
 done
-for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned; do
+for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
   expect_restored "$name"
 done
-for name in write-pass write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-assigned; do
+for name in write-pass write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-assigned write-assigned-ok; do
   [[ -s $root/$name/state/closed-$write_probe_key && -s $root/$name/state/closed-$write_issue_key ]] \
     || check_failed "$name: this run's issues were not both closed"
 done
@@ -3821,7 +3832,7 @@ done
 [[ ! -e $root/write-refusal/state/preflight-created ]] || check_failed 'write-refusal: an issue was created despite refusal'
 [[ ! -e $root/write-pause-fails/state/closed-$write_issue_key && ! -e $root/write-pause-fails/state/ask-retracted ]] \
   || check_failed 'write-pause-fails: scratch cleanup ran without a pause'
-for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned; do
+for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
   while IFS= read -r request; do
     case $request in
       "POST https://dispatch.example/api/v1/issues/$write_probe_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_probe_key/status-change"|\
@@ -3840,7 +3851,7 @@ if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
     printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'write-acts acceptance test: 16 cases checked\n'
+  printf 'write-acts acceptance test: 17 cases checked\n'
   exit 0
 fi
 

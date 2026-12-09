@@ -2564,7 +2564,7 @@ write_status() {
   while :; do
     write_row "$name" "$n" "$deadline"
     status=$(jq -r '.status // empty' <<<"$write_row_json")
-    [[ $status == "$wanted" ]] && return 0
+    [[ $status == "$wanted" || ($wanted == settled && -n $status && $status != held) ]] && return 0
     [[ $status == held ]] || fail "write-acts: $name status $status, want $wanted"
     (($(now_ms) < deadline)) || unknown "write-acts: $name stayed held"
     sleep 0.2
@@ -2616,7 +2616,7 @@ write_read() {
 }
 
 step_write_acts() {
-  local fixture_dir body key name index clip expected act link id deadline kind start path field created row_at comment_link= comment_id= comment_act=
+  local fixture_dir body key name index clip expected act link id deadline kind start path field created row_at status comment_link= comment_id= comment_act=
   local -A clips texts
   [[ -r $script ]] || unknown "write-acts: cannot read fixture $script"
   jq -e 'type == "object" and
@@ -2709,16 +2709,21 @@ step_write_acts() {
       pass 'write-acts: cancelled write has no link'
       continue
     fi
-    write_status "$kind" "$index" ok "$deadline"
-    link=$(jq -r '.link // empty' <<<"$write_row_json")
+    if [[ $name == file ]]; then
+      # An issue Dispatch created but did not confirm unassigned and unrouted comes back as an error
+      # row that keeps its link (dispatch_assigned): the issue is still this run's to close.
+      write_status "$kind" "$index" settled "$deadline"
+      status=$(jq -r '.status // empty' <<<"$write_row_json")
+      link=$(jq -r '.link // empty' <<<"$write_row_json")
+      [[ $status == ok || ($status == error && -n $link) ]] || fail "write-acts: $kind status $status, want ok"
+    else
+      write_status "$kind" "$index" ok "$deadline"
+      link=$(jq -r '.link // empty' <<<"$write_row_json")
+    fi
     [[ -n $link ]] || fail "write-acts: $kind has no record link"
     if [[ $name == file ]]; then
       key=${link#dispatch://}
       [[ $key =~ ^${project}-[0-9]+$ ]] || fail "write-acts: filed issue $link is outside the scratch project; it was not changed by cleanup"
-      [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$project" ]] \
-        || fail 'write-acts: file_issue row names the wrong project'
-      jq -e --arg text "${texts[file]}" '.text | contains($text)' <<<"$write_row_json" >/dev/null \
-        || fail 'write-acts: file_issue row has the wrong text'
       row_at=$(time_ms "$(jq -r '.at // empty' <<<"$write_row_json")")
       whole_number "$row_at" || unknown 'write-acts: file_issue row has no readable time'
       write_read "/api/v1/issues/$key/events?after=0&limit=1&order=asc"
@@ -2728,6 +2733,12 @@ step_write_acts() {
       whole_number "$created" || unknown "write-acts: cannot identify the creation of $key by the Pi"
       ((created >= row_at)) || unknown "write-acts: $key predates this run's file request"
       write_issue=$key
+      [[ $status == ok ]] \
+        || fail "write-acts: file_issue status error ($(jq -r '.reason // "no reason"' <<<"$write_row_json")): Dispatch created $key but the write was not confirmed"
+      [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$project" ]] \
+        || fail 'write-acts: file_issue row names the wrong project'
+      jq -e --arg text "${texts[file]}" '.text | contains($text)' <<<"$write_row_json" >/dev/null \
+        || fail 'write-acts: file_issue row has the wrong text'
       write_read "/api/v1/issues/$key"
       expected=$(jq -r '.file.title' "$script")
       jq -e --arg key "$key" --arg title "$expected" '.key == $key and .title == $title' "$http_body" >/dev/null \

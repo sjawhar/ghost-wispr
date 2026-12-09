@@ -60,6 +60,10 @@ func TestReadmeStatesVoiceConsent(t *testing.T) {
 		"without reading the content, then waits 10 seconds from the end of the sentence.",
 		"A pause or light hold cancels a waiting write without speaking.",
 		"The limit is five sends, writes and undos combined per exchange, and 30 per hour.",
+		// R8: an ask waits on the person the room chose, and a new issue goes to nobody.
+		"and it sends the chosen person's email as the ask's recipient. The ask waits on that person,",
+		"and Wispr reports success only when Dispatch confirms them as its recipient. A new issue has no",
+		"assignee and no route; if Dispatch does not confirm both empty, Wispr reports the write as",
 		"A pause, a light hold, a press of the Jabra's Mute button and shutdown close GPT-Live's session within 500 ms",
 		"a backend response already running when someone pauses can finish at OpenAI",
 		"| `voice.backend_model` (`GHOST_WISPR_VOICE_BACKEND_MODEL`) | `gpt-6-luna` |",

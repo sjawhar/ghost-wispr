@@ -131,7 +131,14 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 			}
 			tellAct(ctx, h, "Could not write: no_audible_end")
 		default:
-			s.setActRow(a, string(StatusError), "", err.Error())
+			// The read-back could not be said, so nothing is written; the room
+			// still hears that its request failed.
+			slog.Error("voice: act read-back", "act", a.ID, "error", err)
+			s.setActRow(a, string(StatusError), "", "readback_failed")
+			if h.ErrorSound != nil {
+				h.ErrorSound()
+			}
+			tellAct(ctx, h, "Could not write: readback_failed")
 		}
 		return
 	}

@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -434,6 +435,51 @@ func TestAnUntimedReadbackFailsClosed(t *testing.T) {
 	select {
 	case <-r.writer.writes:
 		t.Fatal("untimed readback wrote to Dispatch")
+	default:
+	}
+}
+
+type failingSpeaker struct{}
+
+func (failingSpeaker) Say(context.Context, string) (monoclock.Stamp, error) {
+	return monoclock.Stamp{}, errors.New("text-to-speech: provider unavailable")
+}
+
+// A read-back the speaker cannot say writes nothing, and the room and the
+// voice still hear that the requested write failed: one error sound and one
+// failure told to the conversation, as for an unmeasurable read-back.
+func TestAFailedReadbackPlaysTheErrorSoundAndTellsTheVoice(t *testing.T) {
+	r := newRunnerRig(t)
+	r.set.actConfig.Speak = failingSpeaker{}
+	r.enqueue(t, "one")
+	receive(t, r.holds)
+	receive(t, r.holds)
+	select {
+	case <-r.sounds:
+	case <-time.After(3 * time.Second):
+		t.Fatal("failed write recorded but no error sound")
+	}
+	if told := receive(t, r.told); !strings.HasPrefix(told, "Could not write: ") {
+		t.Fatalf("told %q, want the write's failure", told)
+	}
+	deadline := time.After(3 * time.Second)
+	for r.set.Busy() {
+		select {
+		case <-deadline:
+			t.Fatal("runner did not end")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	rows, _ := r.store.VoiceItems("meeting")
+	if len(rows) != 1 || rows[0].Status != "error" || rows[0].Reason != "readback_failed" {
+		t.Fatalf("rows %+v", rows)
+	}
+	select {
+	case <-r.writer.writes:
+		t.Fatal("failed readback wrote to Dispatch")
+	case <-r.sounds:
+		t.Fatal("a second error sound")
 	default:
 	}
 }

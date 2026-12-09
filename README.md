@@ -737,17 +737,20 @@ more than 120 seconds of buffered model audio closes the conversation and drops 
 A pause interrupts pending deletion refusals as well as normal answers.
 
 With voice B, a person can ask Wispr to file an issue, comment on an issue, put a summary of
-the meeting on an issue, or open an ask for a named person. The ask waits on the issue's
-assignee, or the project's default assignee if the issue has none; naming someone in the
-question does not redirect it. A new issue is not routed or messaged to anyone; Dispatch applies
-its usual assignee default. Each write identifies the requester
-when the room supplied a name, or says "a person in the meeting".
+the meeting on an issue, or open an ask for a named person. For an ask, Wispr looks the name up
+in Dispatch's people directory; when more than one person matches, it asks the room which one,
+and it sends the chosen person's email as the ask's recipient. The ask waits on that person,
+and Wispr reports success only when Dispatch confirms them as its recipient. A new issue has no
+assignee and no route; if Dispatch does not confirm both empty, Wispr reports the write as
+failed and keeps the issue's link in the record, and does not close the issue. Each write
+identifies the requester when the room supplied a name, or says "a person in the meeting".
 
 Before each Dispatch write or undo, Wispr speaks one sentence saying what it will do and where,
 without reading the content, then waits 10 seconds from the end of the sentence. Say "cancel"
 in that window to stop it. A pause or light hold cancels a waiting write without speaking.
-After a write Wispr says its key; if Dispatch refuses it, Wispr says it could not write and
-plays the error sound. The session page records the act and its outcome.
+After a write Wispr says its key. If Dispatch refuses the write, Wispr says it could not write
+and plays the error sound; if Wispr cannot say the read-back, it writes nothing, plays the error
+sound and tells the voice the write failed. The session page records the act and its outcome.
 
 Ask Wispr to undo an act from this recording session: it deletes a comment or notes, retracts
 an ask, closes an issue it filed in error, or sends a withdrawal notice to the recipient of a

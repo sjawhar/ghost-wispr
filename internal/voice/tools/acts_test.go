@@ -214,9 +214,9 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 		case "DELETE /api/v1/comments/comment-1":
 			_, _ = w.Write([]byte(`{"id":"comment-1","deleted_at":"2026-12-09T00:00:00Z"}`))
 		case "POST /api/v1/asks/ask-1/resolve":
-			_, _ = w.Write([]byte(`{"id":"ask-1","state":"retracted"}`))
+			_, _ = w.Write([]byte(`{"id":"ask-1","state":"resolved","resolution":{"kind":"retracted"}}`))
 		case "POST /api/v1/issues/TEST-9/status-change":
-			_, _ = w.Write([]byte(`{"key":"TEST-9","status":"done"}`))
+			_, _ = w.Write([]byte(`{"issue":{"key":"TEST-9","status":"done"},"changed":true}`))
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusForbidden)
