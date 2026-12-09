@@ -96,13 +96,15 @@ func heardBlocks(heard map[int]int, least int) []int {
 // fakeLoopback is the ALSA loopback in a replay test: what is played into
 // its device 1 comes out of its device 0, a buffer of the capture's every
 // buffer's time, silence where nothing was played. The playback takes each
-// frame in the time it plays, as a device does.
+// frame in the time it plays, as a device does; started is when it took its
+// first frame holding a marker block.
 type fakeLoopback struct {
 	rate int
 
 	mu       sync.Mutex
 	pending  []int16 // played, not captured yet
 	played   map[int]int
+	started  time.Time
 	opened   []string // the devices it was asked for
 	captures int
 }
@@ -140,6 +142,9 @@ func (p loopbackPlayback) Write(frame []int16) error {
 	p.l.mu.Lock()
 	p.l.pending = append(p.l.pending, frame...)
 	blocksOf(frame, p.l.played)
+	if p.l.started.IsZero() && slices.ContainsFunc(frame, func(v int16) bool { return markerOf(v) >= 0 }) {
+		p.l.started = time.Now()
+	}
 	p.l.mu.Unlock()
 	time.Sleep(samplesDuration(len(frame), p.l.rate))
 	return nil
@@ -212,16 +217,18 @@ type fakeRecognizer struct {
 }
 
 // recognizedPhrase is a phrase the fake recognizer hears: its text, said in
-// the marker blocks first to last.
+// the marker blocks first to last, and whether the recognizer gives an
+// interim of it each half second while it is said, as Deepgram does.
 type recognizedPhrase struct {
 	text        string
 	first, last int
+	interims    bool
 }
 
 // startFakeRecognizer is the fake recognizer of the test question.
 func startFakeRecognizer(t *testing.T) (*fakeRecognizer, string) {
 	t.Helper()
-	return startPhraseRecognizer(t, recognizedPhrase{loopQuestion, loopWakeBlock, loopEndBlock})
+	return startPhraseRecognizer(t, recognizedPhrase{text: loopQuestion, first: loopWakeBlock, last: loopEndBlock})
 }
 
 // startPhraseRecognizer is a fake recognizer of phrases.
@@ -246,9 +253,9 @@ func startPhraseRecognizer(t *testing.T, phrases ...recognizedPhrase) (*fakeReco
 func (r *fakeRecognizer) serve(ws *websocket.Conn) {
 	defer func() { _ = ws.Close() }()
 	var samples int // the stream's samples so far
-	// Where each phrase's first and last blocks began, in samples, and
-	// whether its final went.
-	first, last, said := make([]int, len(r.phrases)), make([]int, len(r.phrases)), make([]bool, len(r.phrases))
+	// Where each phrase's first and last blocks began, in samples, whether
+	// its final went, and where its next interim is due.
+	first, last, said, interim := make([]int, len(r.phrases)), make([]int, len(r.phrases)), make([]bool, len(r.phrases)), make([]int, len(r.phrases))
 	for k := range r.phrases {
 		first[k], last[k] = -1, -1
 	}
@@ -272,7 +279,7 @@ func (r *fakeRecognizer) serve(ws *websocket.Conn) {
 			b := markerOf(v)
 			for k, p := range r.phrases {
 				if b == p.first && first[k] < 0 {
-					first[k] = samples + i
+					first[k], interim[k] = samples+i, samples+i+5*per
 				}
 				if b == p.last && last[k] < 0 {
 					last[k] = samples + i
@@ -281,7 +288,16 @@ func (r *fakeRecognizer) serve(ws *websocket.Conn) {
 		}
 		samples += len(pcm)
 		for k, p := range r.phrases {
-			if said[k] || first[k] < 0 || last[k] < 0 || samples < last[k]+per {
+			if said[k] || first[k] < 0 {
+				continue
+			}
+			if p.interims && last[k] < 0 && samples >= interim[k] {
+				interim[k] += 5 * per
+				if err := ws.WriteMessage(websocket.TextMessage, resultOf(p.text, first[k], samples, false)); err != nil {
+					return
+				}
+			}
+			if last[k] < 0 || samples < last[k]+per {
 				continue
 			}
 			said[k] = true
@@ -294,7 +310,11 @@ func (r *fakeRecognizer) serve(ws *websocket.Conn) {
 
 // finalOf is Deepgram's final of text, said from sample from to sample to
 // of the stream, its words spread evenly over it.
-func finalOf(text string, from, to int) []byte {
+func finalOf(text string, from, to int) []byte { return resultOf(text, from, to, true) }
+
+// resultOf is Deepgram's result of text, said from sample from to sample to
+// of the stream, its words spread evenly over it: a final, or an interim.
+func resultOf(text string, from, to int, final bool) []byte {
 	words := strings.Fields(text)
 	start := float64(from) / loopRate
 	step := float64(to-from) / loopRate / float64(len(words))
@@ -313,7 +333,7 @@ func finalOf(text string, from, to int) []byte {
 	}
 	frame, _ := json.Marshal(map[string]any{
 		"type": "Results", "channel_index": []int{0, 1}, "start": start, "duration": float64(to-from) / loopRate,
-		"is_final": true, "speech_final": true,
+		"is_final": final, "speech_final": final,
 		"channel": map[string]any{"alternatives": []map[string]any{{"transcript": text, "confidence": 0.9, "words": timed}}},
 	})
 	return frame
@@ -552,13 +572,14 @@ type loopSessionPlayed struct {
 }
 
 // loopReport is what the loop replay tests read of the report --json
-// prints, of its one run: the header's input rule, and the run's voice and
-// played sessions under Header.
+// prints, of its one run: the header's input and Envoy rules, and the run's
+// voice and played sessions under Header.
 type loopReport struct {
 	Unknown string `json:"unknown"`
 	Header  struct {
 		Voice    string
 		Input    string
+		Envoy    string
 		Sessions []loopSessionPlayed
 	} `json:"-"`
 	Requests []struct {
@@ -593,6 +614,9 @@ type loopReport struct {
 		DrySend   string `json:"dry_send"`
 		Why       string `json:"why"`
 	} `json:"replies"`
+	Outside []struct {
+		Method string `json:"method"`
+	} `json:"dispatch_outside_requests"`
 }
 
 // runLoopReplay runs the replay of GPT-Live with one backend model, with
@@ -608,6 +632,7 @@ func runLoopReplay(t *testing.T, configPath string, deps *replayDeps, args ...st
 		Unknown string `json:"unknown"`
 		Header  struct {
 			Input string `json:"input"`
+			Envoy string `json:"envoy"`
 		} `json:"header"`
 		Runs []json.RawMessage `json:"runs"`
 	}
@@ -615,7 +640,7 @@ func runLoopReplay(t *testing.T, configPath string, deps *replayDeps, args ...st
 		t.Fatalf("the report is no JSON document (%v); exit %d, stdout %q, stderr %q", err, run.code, run.stdout, run.stderr)
 	}
 	var report loopReport
-	report.Unknown, report.Header.Input = document.Unknown, document.Header.Input
+	report.Unknown, report.Header.Input, report.Header.Envoy = document.Unknown, document.Header.Input, document.Header.Envoy
 	if document.Unknown != "" {
 		return report, run
 	}
@@ -855,7 +880,8 @@ func writesCounted(t *testing.T, next string) (*atomic.Int64, string) {
 // each act, dry, with what it would have written or sent. Its read-back
 // sentence plays and its write waits the 10 s window, as on the unit. It
 // also fails if a notice the loop sends (LoopConfig.Notice) leaves the
-// replay.
+// replay, or if the project keys the unit reads at its start, before any
+// meeting, are missing from the Dispatch calls in no request's span.
 func TestActsGoInTheReportNotOut(t *testing.T) {
 	_, recognizerURL := startFakeRecognizer(t)
 	hub, hubURL := startActsHub(t)
@@ -879,6 +905,13 @@ func TestActsGoInTheReportNotOut(t *testing.T) {
 	}
 	if run.code != 0 || report.Unknown != "" {
 		t.Fatalf("exit %d, unknown %q; stderr %q", run.code, report.Unknown, run.stderr)
+	}
+	if !slices.ContainsFunc(report.Outside, func(c struct {
+		Method string `json:"method"`
+	}) bool {
+		return c.Method == "projects"
+	}) {
+		t.Errorf("the report keeps no projects read among the Dispatch calls in no request's span: %+v", report.Outside)
 	}
 	has := func(kind, name, target, text string) bool {
 		for _, a := range report.Acts {
@@ -999,9 +1032,12 @@ func TestAReplayWithNoSpeechModelMakesNoWrite(t *testing.T) {
 // --replies does not reach the loop at its time, each as a message with no
 // in_reply_to, held as any other message during the recorder session: one
 // from agent-7, whom the voice asked a question, and one from agent-9, whom
-// no dry send went to, held all the same. It fails if the report does not
-// name, for each reply, the dry send that went to its sender, or say that
-// none did; or if the voice was not given each as held context.
+// no dry send went to, held all the same. Its time is the recording's: a
+// reply 9 s into it arrives 9 s after the recording began to play into the
+// loopback, and one past its session's tail is never delivered, and says
+// so. It fails if the report does not name, for each reply, the dry send
+// that went to its sender, or say that none did; or if the voice was not
+// given each delivered one as held context, and only those.
 func TestRepliesArriveAtTheirTimes(t *testing.T) {
 	_, recognizerURL := startFakeRecognizer(t)
 	hub, hubURL := startActsHub(t)
@@ -1010,13 +1046,17 @@ func TestRepliesArriveAtTheirTimes(t *testing.T) {
 		c.call("ask", "ask_agent", `{"target":"agent-7","text":"Is the tap merged?"}`)
 	}}
 	// The question's final lands about 7.6 s into the recording; the replies
-	// arrive 9 s and 11 s into it, by the recording's clock.
-	first, second := loopStart.Add(9*time.Second), loopStart.Add(11*time.Second)
+	// arrive 9 s and 11 s into it, by the recording's clock, and the last
+	// 40 s into it, after the session's tail (its last segment's end, 7.5 s,
+	// and the 14 s tail).
+	first, second, late := loopStart.Add(9*time.Second), loopStart.Add(11*time.Second), loopStart.Add(40*time.Second)
 	replies := writeJSON(t, "replies.json", map[string]any{"replies": []any{
 		map[string]any{"session": loopSession, "at": first, "from": "agent-7", "issue": "ABC-12", "text": "Yes, PR 80 merged the tap."},
 		map[string]any{"session": loopSession, "at": second, "from": "agent-9", "text": "The build is green."},
+		map[string]any{"session": loopSession, "at": late, "from": "agent-8", "text": "The release is out."},
 	}})
-	deps := &replayDeps{tail: loopTestTail, loopback: newFakeLoopback(), voice: v.of, speak: &replayTestSpeaker{}}
+	loopback := newFakeLoopback()
+	deps := &replayDeps{tail: loopTestTail, loopback: loopback, voice: v.of, speak: &replayTestSpeaker{}}
 	asked := map[string]any{"act": "ask_agent", "target": map[string]any{"session": "agent-7"}}
 	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpusAccepting(t, asked), "--replies", replies)
 	if run.code != 0 || report.Unknown != "" {
@@ -1025,8 +1065,8 @@ func TestRepliesArriveAtTheirTimes(t *testing.T) {
 	if n := hub.writes.Load(); n != 0 {
 		t.Errorf("the replay sent %d messages through Envoy", n)
 	}
-	if len(report.Replies) != 2 {
-		t.Fatalf("the report holds replies %+v, want 2\nstderr %s", report.Replies, run.stderr)
+	if len(report.Replies) != 3 {
+		t.Fatalf("the report holds replies %+v, want 3\nstderr %s", report.Replies, run.stderr)
 	}
 	var ask string
 	for _, a := range report.Acts {
@@ -1039,6 +1079,12 @@ func TestRepliesArriveAtTheirTimes(t *testing.T) {
 	}
 	arrivals := map[string]time.Time{}
 	for _, r := range report.Replies {
+		if r.From == "agent-8" {
+			if r.Delivered || r.ArrivedAt != "" || !strings.Contains(r.Why, "after its session's tail ended") {
+				t.Errorf("the reply past the tail: delivered %v at %q, why %q; want it not delivered, as it came after its session's tail ended", r.Delivered, r.ArrivedAt, r.Why)
+			}
+			continue
+		}
 		at, err := time.Parse(time.RFC3339Nano, r.ArrivedAt)
 		if !r.Delivered || !r.Held || err != nil {
 			t.Errorf("reply from %s: delivered %v, held %v, arrived %q (%v); want delivered and held\nstderr %s", r.From, r.Delivered, r.Held, r.ArrivedAt, err, run.stderr)
@@ -1059,6 +1105,12 @@ func TestRepliesArriveAtTheirTimes(t *testing.T) {
 	if gap := arrivals["agent-9"].Sub(arrivals["agent-7"]); (gap - 2*time.Second).Abs() > 300*time.Millisecond {
 		t.Errorf("the replies arrived %v apart, want the 2 s between them on the recording's clock", gap)
 	}
+	loopback.mu.Lock()
+	started := loopback.started
+	loopback.mu.Unlock()
+	if after := arrivals["agent-7"].Sub(started); started.IsZero() || (after-9*time.Second).Abs() > 300*time.Millisecond {
+		t.Errorf("the reply 9 s into the recording arrived %v after the recording began to play into the loopback (at %v); want 9 s", after, started)
+	}
 	conversations := v.conversations()
 	if len(conversations) != 1 {
 		t.Fatalf("the voice opened %d conversations, want 1", len(conversations))
@@ -1068,6 +1120,9 @@ func TestRepliesArriveAtTheirTimes(t *testing.T) {
 		if !strings.Contains(contexts, text) {
 			t.Errorf("the voice was told %q; want each reply as held context, %q among them", contexts, text)
 		}
+	}
+	if strings.Contains(contexts, "The release is out.") {
+		t.Errorf("the voice was told the reply that came after its session's tail: %q", contexts)
 	}
 }
 
@@ -1124,6 +1179,167 @@ func TestTheReplayNeedsTheRoomsAudio(t *testing.T) {
 			t.Fatalf("exit %d, stdout %q, stderr %q; want it past the refusal, to UNKNOWN for an empty corpus", got.code, got.stdout, got.stderr)
 		}
 	})
+}
+
+// TestNoEnvoyURLSendsNothingAndTheAskFails fails if a replay of a unit with
+// no concierge.envoy_url lets the voice's ask reach anyone, or count: the
+// report must say Envoy is not configured, hold no send or publish among
+// its dry acts, give the voice's ask_agent call the function set's refusal
+// (it declares no such function), and mark the request that accepts the ask
+// not useful, so the run misses its bars and exits 1.
+func TestNoEnvoyURLSendsNothingAndTheAskFails(t *testing.T) {
+	_, recognizerURL := startFakeRecognizer(t)
+	configPath, _, _, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
+	v := &replayTestVoice{script: func(c *replayTestConversation) {
+		c.call("ask", "ask_agent", `{"target":"agent-7","text":"Is the tap merged?"}`)
+	}}
+	deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of, speak: &replayTestSpeaker{}}
+	asked := map[string]any{"act": "ask_agent", "target": map[string]any{"session": "agent-7"}}
+	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", loopCorpusAccepting(t, asked))
+	if report.Unknown != "" || len(report.Requests) != 1 {
+		t.Fatalf("exit %d, unknown %q, %d requests; stderr %q", run.code, report.Unknown, len(report.Requests), run.stderr)
+	}
+	if !strings.HasPrefix(report.Header.Envoy, "none configured") {
+		t.Errorf("the header's Envoy is %q; want none configured", report.Header.Envoy)
+	}
+	for _, a := range report.Acts {
+		if a.Kind == "send" || a.Kind == "publish" {
+			t.Errorf("with no Envoy, the report holds the dry %s %+v", a.Kind, a)
+		}
+	}
+	req := report.Requests[0]
+	var asks []string
+	for _, c := range req.Calls {
+		if c.Name == "ask_agent" {
+			asks = append(asks, c.Status)
+		}
+	}
+	if len(asks) != 1 || asks[0] == string(tools.StatusOK) {
+		t.Errorf("the voice's ask_agent calls ended %q; want one, refused", asks)
+	}
+	if conversations := v.conversations(); len(conversations) != 1 {
+		t.Errorf("the voice opened %d conversations, want 1", len(conversations))
+	} else if r, ok := conversations[0].answer("ask"); !ok || r.Status == tools.StatusOK {
+		t.Errorf("the voice's ask_agent was answered %+v (%v); want a refusal", r, ok)
+	}
+	if req.Result != resultNotUseful || run.code != 1 {
+		t.Errorf("the request is %s (%s), exit %d; want NOT USEFUL, exit 1", req.Result, req.CodeCheck.Why, run.code)
+	}
+}
+
+// TestAWakeAloneThenItsQuestionReachesTheVoice fails if a request shaped as
+// row 9 of 2026-11-30, "Whisper." alone, then the question, its final
+// stored 4.08 s later, does not reach the voice through the replay's
+// capture: the live transcription's interims of the question, given while
+// it is said, are words after the wake, which keep the exchange open past
+// the loop's 4 s with no word; so the voice hears the whole question and
+// answers it. Its control, the same question given as a final alone, after
+// the 4 s, ends the exchange before the question's end: the voice never
+// hears it, and the request is not useful.
+func TestAWakeAloneThenItsQuestionReachesTheVoice(t *testing.T) {
+	const question = "It's... Sorry. It's ABC-1863. Ask that agent."
+	// The live stream starts 1.5 s into the recording: "Whisper." from
+	// 1.5 s to 2 s of it (blocks 15 to 19), the question from 3.8 s to
+	// 7.3 s (blocks 38 to 72).
+	stream := loopStart.Add(1500 * time.Millisecond)
+	segments := []transcribe.Segment{
+		{Speaker: 5, Text: "Whisper.", StartTime: 0, EndTime: 0.5, Timestamp: stream.Add(500 * time.Millisecond)},
+		{Speaker: 4, Text: question, StartTime: 2.3, EndTime: 5.8, Timestamp: stream.Add(4580 * time.Millisecond)},
+	}
+	for _, c := range []struct {
+		name     string
+		interims bool
+		useful   bool
+	}{
+		{"the question's interims keep the exchange", true, true},
+		{"control: its final alone comes after the 4 s", false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, recognizerURL := startPhraseRecognizer(t, recognizedPhrase{text: "Whisper.", first: 15, last: 19}, recognizedPhrase{text: question, first: 38, last: 72, interims: c.interims})
+			configPath, _, _, _ := loopUnitOf(t, recognizerURL, startReplayDispatch(t), "", segments, 10*time.Second)
+			heard := make(chan struct{})
+			v := &replayTestVoice{script: func(conv *replayTestConversation) {
+				for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+					if slices.Contains(conv.blocks(int(markerBlock.Seconds()*loopRate/10)), 72) {
+						close(heard)
+						conv.say(1, "I asked the agent on ABC-1863.")
+						return
+					}
+				}
+			}}
+			corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
+				map[string]any{"id": "9", "session": loopSession, "from": segments[0].Timestamp.Add(-time.Second), "to": segments[1].Timestamp, "said": "Whisper. " + question},
+				map[string]any{"answer": true})}})
+			deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of, speak: &replayTestSpeaker{}}
+			report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", corpus)
+			if report.Unknown != "" || len(report.Requests) != 1 {
+				t.Fatalf("exit %d, unknown %q, %d requests; stderr %q", run.code, report.Unknown, len(report.Requests), run.stderr)
+			}
+			if len(v.conversations()) != 1 {
+				t.Fatalf("the voice opened %d conversations; want 1, at the wake\nstderr %s", len(v.conversations()), run.stderr)
+			}
+			select {
+			case <-heard:
+				if !c.useful {
+					t.Error("the voice heard the question's end, though its exchange had no word after the wake for 4 s")
+				}
+			default:
+				if c.useful {
+					t.Errorf("the voice never heard the question's last block; it heard blocks %v", v.conversations()[0].blocks(int(markerBlock.Seconds()*loopRate/10)))
+				}
+			}
+			if req := report.Requests[0]; (req.Result == resultUseful) != c.useful {
+				t.Errorf("request 9 is %s (%s); want useful %v\nstderr %s", req.Result, req.CodeCheck.Why, c.useful, run.stderr)
+			}
+		})
+	}
+}
+
+// TestARequestOfAnEmptySessionIsUnknownBesideAnother fails if a replay of
+// two sessions marks a request of the one that plays no segment useful or
+// not, as another session's segments made its own look silent: the whole
+// replay must print UNKNOWN, naming it, exit 1 and play nothing. Its
+// control, a request of the session that plays, is marked.
+func TestARequestOfAnEmptySessionIsUnknownBesideAnother(t *testing.T) {
+	_, recognizerURL := startFakeRecognizer(t)
+	configPath, dir, audioDir, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
+	const empty = "20261130110000"
+	unit, err := storage.NewSQLiteStore(filepath.Join(dir, "ghost-wispr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unit.CreateSession(empty, loopStart.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	saved := recordSession(t, audioDir, empty, markedRecording(time.Second, loopRate), loopRate, false)
+	if err := unit.EndSession(empty, loopStart.Add(time.Hour+time.Second), filepath.Join("data", "audio", filepath.Base(saved)), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := unit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	at := loopSegments()[1].Timestamp
+	for _, c := range []struct {
+		name, session string
+		unknown       bool
+	}{
+		{"a request of the session with no segment", empty, true},
+		{"control: a request of the session that plays", loopSession, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
+				map[string]any{"id": "1", "session": c.session, "from": at, "to": at, "said": loopQuestion},
+				map[string]any{"say_nothing": true})}})
+			deps := &replayDeps{tail: time.Millisecond, loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of, speak: &replayTestSpeaker{}}
+			report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--session", empty, "--corpus", corpus)
+			switch {
+			case c.unknown && (run.code != 1 || !strings.Contains(report.Unknown, "request 1 owns no segment that plays")):
+				t.Errorf("exit %d, unknown %q; want exit 1 and UNKNOWN naming request 1\nstdout %s", run.code, report.Unknown, run.stdout)
+			case !c.unknown && (report.Unknown != "" || len(report.Requests) != 1 || report.Requests[0].Result != resultUseful):
+				t.Errorf("unknown %q, requests %+v; want request 1 marked, useful as it was silent\nstderr %s", report.Unknown, report.Requests, run.stderr)
+			}
+		})
+	}
 }
 
 // failingSpeaker is the read-back speaker in the loop log test: it fails

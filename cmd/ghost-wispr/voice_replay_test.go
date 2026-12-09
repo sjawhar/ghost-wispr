@@ -806,8 +806,10 @@ func TestAnUnreadRequestIsUnknown(t *testing.T) {
 }
 
 // TestNoEnvoyURLDeclaresNoAgents fails if a replay with no
-// concierge.envoy_url gives the voice agents to ask, as the unit with none
-// gives it none; its control, an Envoy URL, declares them, dry.
+// concierge.envoy_url gives the voice any function of the agents, as the
+// unit with none gives it none: each is checked on its own, so one that
+// leaks alone is seen. Its control, an Envoy URL, declares each of them,
+// dry. (With no Dispatch either, undo takes back only an agent's act.)
 func TestNoEnvoyURLDeclaresNoAgents(t *testing.T) {
 	for _, c := range []struct {
 		name, url string
@@ -824,8 +826,10 @@ func TestNoEnvoyURLDeclaresNoAgents(t *testing.T) {
 			for _, f := range set.Functions() {
 				names = append(names, f.Name)
 			}
-			if got := slices.Contains(names, "ask_agent") && slices.Contains(names, "tell_agent"); got != c.agents {
-				t.Errorf("the voice's functions are %q; want ask_agent and tell_agent %v", names, c.agents)
+			for _, name := range []string{"agents", "ask_agent", "tell_agent", "undo"} {
+				if got := slices.Contains(names, name); got != c.agents {
+					t.Errorf("the voice's functions are %q; want %s declared %v", names, name, c.agents)
+				}
 			}
 		})
 	}
@@ -1679,6 +1683,45 @@ func TestACorpusOutcomeThatCannotHoldIsRefused(t *testing.T) {
 			}
 			if len(run.Acts) != 1 || run.Acts[0].Name != c.recorded {
 				t.Errorf("the run's acts are %+v; want the one write, named %s", run.Acts, c.recorded)
+			}
+		})
+	}
+}
+
+// TestTheNewestSendBeforeAReplyNamesIt fails if the report names, for a
+// delivered reply, any dry send but the newest one that asked a reply of
+// its sender in its meeting before it arrived: by send time, whatever order
+// the log kept them in, the later kept of two sent at one instant, a tell
+// (which takes an optional reply) as an ask; never a withdrawal (which
+// asks none), a send after the reply arrived, or one of another meeting.
+func TestTheNewestSendBeforeAReplyNamesIt(t *testing.T) {
+	at := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	send := func(event string, sent time.Time, reply envoy.Reply, recording string) envoySend {
+		return envoySend{At: sent, Recording: recording, Target: "agent-7", Reply: reply, EventID: event}
+	}
+	old, newer := send("dry-old", at.Add(-2*time.Second), envoy.ReplyRequired, "S1"), send("dry-new", at.Add(-time.Second), envoy.ReplyRequired, "S1")
+	for _, c := range []struct {
+		name  string
+		sends []envoySend
+		want  string
+	}{
+		{"control: kept in send order", []envoySend{old, newer}, "dry-new"},
+		{"kept in reverse send order", []envoySend{newer, old}, "dry-new"},
+		{"two sent at one instant", []envoySend{send("dry-first", at.Add(-time.Second), envoy.ReplyRequired, "S1"), send("dry-second", at.Add(-time.Second), envoy.ReplyRequired, "S1")}, "dry-second"},
+		{"a tell after the ask", []envoySend{old, send("dry-tell", at.Add(-time.Second), envoy.ReplyOptional, "S1")}, "dry-tell"},
+		{"a withdrawal after the ask", []envoySend{old, send("dry-withdrawal", at.Add(-time.Second), envoy.ReplyNone, "S1")}, "dry-old"},
+		{"a send after the reply arrived", []envoySend{old, send("dry-later", at.Add(time.Second), envoy.ReplyRequired, "S1")}, "dry-old"},
+		{"a send of another meeting", []envoySend{old, send("dry-other", at.Add(-time.Second), envoy.ReplyRequired, "S2")}, "dry-old"},
+		{"no send to its sender", []envoySend{send("dry-elsewhere", at.Add(-time.Second), envoy.ReplyRequired, "S2")}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			log := &replayLog{sends: c.sends, replies: []replyEntry{{Reply: corpusReply{Session: "S1", At: at, From: "agent-7", Text: "Yes."}, At: at, Delivered: true, Held: true}}}
+			replies := repliesOf(log, &replayRecord{})
+			if len(replies) != 1 || replies[0].DrySend != c.want {
+				t.Errorf("the reply names the dry send %+v; want %q", replies, c.want)
+			}
+			if c.want == "" && (len(replies) != 1 || !strings.Contains(replies[0].Why, "no dry send went to agent-7")) {
+				t.Errorf("the reply %+v does not say no dry send went to its sender", replies)
 			}
 		})
 	}
