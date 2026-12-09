@@ -58,18 +58,39 @@ type Client interface {
 	CompleteJSON(ctx context.Context, messages []Message, schema map[string]any) (json.RawMessage, error)
 }
 
+// Option is an optional setting of every request a Client makes.
+type Option func(*settings)
+
+// settings are the optional settings of a client's requests.
+type settings struct {
+	// temperature is the sampling temperature each request asks at; nil
+	// sends none, so the model answers at its provider's default.
+	temperature *float32
+}
+
+// WithTemperature has every request of the client ask at temperature t. A
+// client built without it sends no temperature at all, and the model answers
+// at its provider's default.
+func WithTemperature(t float32) Option {
+	return func(s *settings) { s.temperature = &t }
+}
+
 // NewClient returns the client of model on provider p, by the wire API p
 // speaks: the OpenAI API's chat completions, Anthropic's Messages API, or
 // Gemini on Vertex AI or the Gemini API. Every request goes to p's base URL
-// and carries p's credential.
-func NewClient(p *providers.Provider, model string) (Client, error) {
+// and carries p's credential, and the settings opts give.
+func NewClient(p *providers.Provider, model string, opts ...Option) (Client, error) {
+	var s settings
+	for _, o := range opts {
+		o(&s)
+	}
 	switch p.API {
 	case config.APIOpenAI:
-		return newOpenAIClient(p, model), nil
+		return newOpenAIClient(p, model, s), nil
 	case config.APIAnthropic:
-		return newAnthropicClient(p, model), nil
+		return newAnthropicClient(p, model, s), nil
 	case config.APIVertex, config.APIGemini:
-		return newGeminiClient(p, model)
+		return newGeminiClient(p, model, s)
 	default:
 		return nil, fmt.Errorf("provider %q speaks the %s API; a text client needs openai, anthropic, vertex or gemini", p.Name, p.API)
 	}
