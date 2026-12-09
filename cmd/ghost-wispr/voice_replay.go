@@ -42,10 +42,12 @@ const voiceReplayUsage = "usage: ghost-wispr voice replay --session ID|FILE [--s
 	"  recording given by --audio; sessions replay one after the other. --from and --to (RFC 3339) keep only the\n" +
 	"  segments stored between them. A request owns the segments of its session stored from its from to its to.\n" +
 	"  --replies is a file of the agents' recorded replies, {\"replies\": [...]}, each delivered to the voice at its\n" +
-	"  time, as Envoy delivered it. --judge adds a model judge of another maker than the Concierge's model's.\n" +
-	"  --min-useful exits 1 when fewer requests of a run are useful. The voice's functions read the live Dispatch,\n" +
-	"  with GHOST_WISPR_DISPATCH_TOKEN, Envoy's registry and the unit's past meetings; they message no agent and\n" +
-	"  write nothing to Dispatch: each act goes in the report."
+	"  time, as Envoy delivered it. --judge adds a model judge, a provider/model as summarization.model names one, at\n" +
+	"  temperature 0 where its provider takes one, of another maker than each default model of the voices run\n" +
+	"  (voice.backend_model, voice.dgagent.think_model); a compared model of the judge's maker runs, and the report\n" +
+	"  names the shared maker beside its score. --min-useful exits 1 when fewer requests of a run are useful. The\n" +
+	"  voice's functions read the live Dispatch, with GHOST_WISPR_DISPATCH_TOKEN, Envoy's registry and the unit's\n" +
+	"  past meetings; they message no agent and write nothing to Dispatch: each act goes in the report."
 
 // replayNeedsDry is why a replay needs --dry-run-acts: a past meeting's
 // questions, sent from the unit's identity, would reach real agents stale.
@@ -208,9 +210,10 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 	}
 	var judge *replayJudge
 	if opts.judge != "" {
-		if judge, err = newReplayJudge(&cfg, opts.judge); err != nil {
+		if judge, err = newReplayJudge(&cfg, opts.judge, opts.engines); err != nil {
 			return usage("--judge: " + err.Error())
 		}
+		doc.Header.Judge = fmt.Sprintf("%s, of the maker %s, %s: a request is useful when the code check and the judge both say so", opts.judge, judge.maker, judge.temperature)
 	}
 	scratch, err := os.MkdirTemp("", "ghost-wispr-replay-")
 	if err != nil {
@@ -256,6 +259,9 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 	stopped := ""
 	for i := range runs {
 		run := doc.newRun(&runs[i], len(sessions))
+		if judge != nil {
+			run.SharedMaker = judge.sharedMaker(runs[i].model)
+		}
 		if err := ctx.Err(); err != nil && stopped == "" {
 			stopped = err.Error()
 		}

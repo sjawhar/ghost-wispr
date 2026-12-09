@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/llm"
+	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 )
 
 // replayCorpus is the requests a replay checks. It holds a company's words,
@@ -461,10 +463,16 @@ var judgeSchema = map[string]any{
 	"additionalProperties": false,
 }
 
-// replayJudge is the model judge, of another maker than the Concierge's
-// model, built from the config's providers as the unit's text clients are
-// (llm.NewClient).
-type replayJudge struct{ client llm.Client }
+// replayJudge is the model judge, built from the config's providers as the
+// unit's summary client is (llm.NewClient, under config.RoleSummarization),
+// of another maker (maker) than each default model of the voices the replay
+// runs, and asking at temperature 0 where its provider takes one
+// (judgeTemperature); temperature says which, for the header.
+type replayJudge struct {
+	client      llm.Client
+	maker       string
+	temperature string
+}
 
 // judgeInput is what the judge reads of one request, as the report writes it.
 type judgeInput struct {
@@ -504,41 +512,91 @@ func makerOf(model string) (string, bool) {
 	return "", false
 }
 
-// newReplayJudge builds the judge on ref, a provider/model of cfg. It refuses
-// a model whose maker it cannot tell, the judge's or the Concierge's (it
-// fails closed), and one the Concierge's model's maker also makes.
-func newReplayJudge(cfg *config.Config, ref string) (*replayJudge, error) {
-	judged, err := cfg.ResolveModel(config.RoleConcierge, cfg.Concierge.Model)
+// defaultModel is a default model of a voice the replay runs: its setting
+// and the model it names.
+type defaultModel struct{ setting, model string }
+
+// defaultModels are the default models of the voices of engines, as cfg
+// names them: voice.backend_model for GPT-Live, voice.dgagent.think_model
+// (the voice's default when it names none) for Deepgram.
+func defaultModels(cfg *config.Config, engines []string) []defaultModel {
+	var models []defaultModel
+	for _, engine := range engines {
+		switch engine {
+		case config.VoiceEngineGPTLive:
+			models = append(models, defaultModel{"voice.backend_model", cfg.Voice.BackendModel})
+		case config.VoiceEngineDGAgent:
+			models = append(models, defaultModel{"voice.dgagent.think_model", cmp.Or(cfg.Voice.DGAgent.ThinkModel, dgagent.DefaultThinkModel)})
+		}
+	}
+	return models
+}
+
+// judgeTemperature is what the judge asks at on a provider of api, and how
+// the header says it: temperature 0, so a request gets the same verdict
+// each run; on an OpenAI API provider none, since the model gateway's
+// reasoning models there refuse any temperature but 1 (HTTP 400, "Only
+// temperature=1 is supported"), as cmd/ear-corpus's judge found.
+func judgeTemperature(api string) ([]llm.Option, string) {
+	if api == config.APIOpenAI {
+		return nil, "at its provider's default temperature: an OpenAI API provider's reasoning models take none but 1"
+	}
+	return []llm.Option{llm.WithTemperature(0)}, "at temperature 0"
+}
+
+// newReplayJudge builds the judge on ref, a provider/model of cfg, resolved
+// as summarization.model is. It refuses a judge whose maker it cannot tell,
+// or one that shares the maker of a default model of a voice of engines
+// (defaultModels), and fails closed: a default model whose maker it cannot
+// tell refuses the judge too. A model a run only compares may share the
+// judge's maker; the report names it beside that run's score
+// (sharedMaker).
+func newReplayJudge(cfg *config.Config, ref string, engines []string) (*replayJudge, error) {
+	m, err := cfg.ResolveModel(config.RoleSummarization, ref)
 	if err != nil {
 		return nil, err
-	}
-	m, err := cfg.ResolveModel(config.RoleConcierge, ref)
-	if err != nil {
-		return nil, err
-	}
-	conciergeMaker, ok := makerOf(judged.Model)
-	if !ok {
-		return nil, fmt.Errorf("cannot tell the maker of the Concierge's model %s, so cannot tell the judge is another maker's", cfg.Concierge.Model)
 	}
 	judgeMaker, ok := makerOf(m.Model)
-	switch {
-	case !ok:
+	if !ok {
 		return nil, fmt.Errorf("cannot tell the maker of the judge %s; judge with a model the replay knows the maker of", ref)
-	case judgeMaker == conciergeMaker:
-		return nil, fmt.Errorf("the judge %s and the Concierge's model %s are both of the maker %s; judge with another maker's", ref, cfg.Concierge.Model, judgeMaker)
 	}
-	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleConcierge, ref)
+	for _, d := range defaultModels(cfg, engines) {
+		maker, ok := makerOf(d.model)
+		switch {
+		case !ok:
+			return nil, fmt.Errorf("cannot tell the maker of %s %s, so cannot tell the judge %s is another maker's", d.setting, d.model, ref)
+		case maker == judgeMaker:
+			return nil, fmt.Errorf("the judge %s and %s %s are both of the maker %s; judge with another maker's", ref, d.setting, d.model, judgeMaker)
+		}
+	}
+	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleSummarization, ref)
 	if err != nil {
 		return nil, err
 	}
 	if err := p.Ready(); err != nil {
 		return nil, err
 	}
-	client, err := llm.NewClient(p, model)
+	options, temperature := judgeTemperature(p.API)
+	client, err := llm.NewClient(p, model, options...)
 	if err != nil {
 		return nil, err
 	}
-	return &replayJudge{client: client}, nil
+	return &replayJudge{client: client, maker: judgeMaker, temperature: temperature}, nil
+}
+
+// sharedMaker is what the report says beside the score of a run that
+// compares model: the maker model shares with the judge, "unknown" when
+// the replay cannot tell model's maker, "" when the judge is another
+// maker's.
+func (j *replayJudge) sharedMaker(model string) string {
+	maker, ok := makerOf(model)
+	switch {
+	case !ok:
+		return "unknown"
+	case maker == j.maker:
+		return maker
+	}
+	return ""
 }
 
 // judge asks the judge about in, and returns its verdict. An answer that is

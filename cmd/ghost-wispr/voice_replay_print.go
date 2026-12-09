@@ -112,8 +112,20 @@ func (r *replayRun) print(b *strings.Builder) {
 			fmt.Fprintf(b, "  %s from %s about %s: %s\n    text: %q\n", reply.At, reply.From, dash(reply.Issue), reply.outcome(), oneLine(reply.Text))
 		}
 	}
-	fmt.Fprintf(b, "\nsummary: %d of %d requests useful; %d of %d with no needs useful; judgment: %s\n",
-		r.Summary.Useful, r.Summary.Requests, r.Summary.UsefulNoNeeds, r.Summary.NoNeeds, r.Summary.Judgment)
+	fmt.Fprintf(b, "\nsummary: %d of %d requests useful; %d of %d with no needs useful; judgment: %s%s\n",
+		r.Summary.Useful, r.Summary.Requests, r.Summary.UsefulNoNeeds, r.Summary.NoNeeds, r.Summary.Judgment, r.sharedNote())
+}
+
+// sharedNote is what the summary says of the maker the run's model shares
+// with the judge (SharedMaker), "" when it shares none.
+func (r *replayRun) sharedNote() string {
+	switch r.SharedMaker {
+	case "":
+		return ""
+	case "unknown":
+		return fmt.Sprintf("; the replay cannot tell the maker of %s, so cannot tell whether the judge shares it", r.Model)
+	}
+	return fmt.Sprintf("; the judge shares the maker of %s, %s", r.Model, r.SharedMaker)
 }
 
 func (r *replyReport) outcome() string {

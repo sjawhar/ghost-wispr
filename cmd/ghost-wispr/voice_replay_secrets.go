@@ -29,7 +29,7 @@ func replayURLs(cfg *config.Config, engines []string, judge string) []replayURL 
 	models := []struct {
 		role config.Role
 		ref  string
-	}{{config.RoleTranscription, cfg.Transcription.Model}, {config.RoleConcierge, judge}}
+	}{{config.RoleTranscription, cfg.Transcription.Model}, {config.RoleSummarization, judge}}
 	if slices.Contains(engines, config.VoiceEngineGPTLive) {
 		models = append(models, struct {
 			role config.Role
