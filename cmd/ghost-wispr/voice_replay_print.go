@@ -52,9 +52,9 @@ func oneLine(text string) string {
 func (d *replayDocument) print(w io.Writer) error {
 	var b strings.Builder
 	h := &d.Header
-	fmt.Fprintf(&b, "ghost-wispr voice replay, commit %s\nvoice: %s\n", h.Commit, h.Voice)
+	fmt.Fprintf(&b, "ghost-wispr voice replay, commit %s\n", h.Commit)
 	for _, s := range h.Sessions {
-		fmt.Fprintf(&b, "session %s (%s): %d segments, %d played; audio %s\n", s.ID, s.Source, s.Segments, s.Played, dash(s.Audio))
+		fmt.Fprintf(&b, "session %s (%s): %d segments\n", s.ID, s.Source, s.Segments)
 	}
 	if h.From != "" || h.To != "" {
 		fmt.Fprintf(&b, "window: %s to %s\n", dash(h.From), dash(h.To))
@@ -64,41 +64,56 @@ func (d *replayDocument) print(w io.Writer) error {
 		fmt.Fprintf(&b, "clock jump: session %s, the segment stored %s may lie up to %.3f s off\n", j.Session, j.RecordedAt, j.Size)
 	}
 	fmt.Fprintf(&b, "tail: %s\njudge: %s\nEnvoy: %s\nunmeasured: %s\nacts: %s\n", h.Tail, h.Judge, h.Envoy, h.Unmeasured, h.Acts)
-	if h.Stopped != "" {
-		fmt.Fprintf(&b, "STOPPED %s\n", h.Stopped)
-	}
 	if d.Unknown != "" {
 		fmt.Fprintf(&b, "\nUNKNOWN: %s\n", d.Unknown)
 		_, err := io.WriteString(w, b.String())
 		return err
 	}
-	for i := range d.Requests {
-		d.Requests[i].print(&b)
+	for i, r := range d.Runs {
+		fmt.Fprintf(&b, "\n== run %d of %d: %s\n", i+1, len(d.Runs), cmp.Or(r.Voice, r.Engine+" with "+r.Model))
+		r.print(&b)
 	}
-	if len(d.Acts) > 0 {
-		b.WriteString("\ndry acts:\n")
-		for i := range d.Acts {
-			a := &d.Acts[i]
-			fmt.Fprintf(&b, "  %s session %s: %s\n", a.At, dash(a.Session), strings.TrimPrefix(a.line(), fmt.Sprintf("%+.2f s ", a.AfterTo)))
-		}
-	}
-	if len(d.Outside) > 0 {
-		b.WriteString("\nDispatch calls in no request's span:\n")
-		for _, c := range d.Outside {
-			fmt.Fprintf(&b, "  %s %s (%d ms)%s\n", c.Method, c.Argument, c.TookMS, errNote(c.Error))
-		}
-	}
-	if len(d.Replies) > 0 {
-		b.WriteString("\nrecorded replies:\n")
-		for i := range d.Replies {
-			r := &d.Replies[i]
-			fmt.Fprintf(&b, "  %s from %s about %s: %s\n    text: %q\n", r.At, r.From, dash(r.Issue), r.outcome(), oneLine(r.Text))
-		}
-	}
-	fmt.Fprintf(&b, "\nsummary: %d of %d requests useful; %d of %d with no needs useful; judgment: %s\n",
-		d.Summary.Useful, d.Summary.Requests, d.Summary.UsefulNoNeeds, d.Summary.NoNeeds, d.Summary.Judgment)
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// print writes the run for a person.
+func (r *replayRun) print(b *strings.Builder) {
+	for _, s := range r.Sessions {
+		fmt.Fprintf(b, "session %s: %d segments played; audio %s\n", s.ID, s.Played, dash(s.Audio))
+	}
+	if r.Stopped != "" {
+		fmt.Fprintf(b, "STOPPED %s\n", r.Stopped)
+	}
+	if r.Unknown != "" {
+		fmt.Fprintf(b, "UNKNOWN: %s\n", r.Unknown)
+		return
+	}
+	for i := range r.Requests {
+		r.Requests[i].print(b)
+	}
+	if len(r.Acts) > 0 {
+		b.WriteString("\ndry acts:\n")
+		for i := range r.Acts {
+			a := &r.Acts[i]
+			fmt.Fprintf(b, "  %s session %s: %s\n", a.At, dash(a.Session), strings.TrimPrefix(a.line(), fmt.Sprintf("%+.2f s ", a.AfterTo)))
+		}
+	}
+	if len(r.Outside) > 0 {
+		b.WriteString("\nDispatch calls in no request's span:\n")
+		for _, c := range r.Outside {
+			fmt.Fprintf(b, "  %s %s (%d ms)%s\n", c.Method, c.Argument, c.TookMS, errNote(c.Error))
+		}
+	}
+	if len(r.Replies) > 0 {
+		b.WriteString("\nrecorded replies:\n")
+		for i := range r.Replies {
+			reply := &r.Replies[i]
+			fmt.Fprintf(b, "  %s from %s about %s: %s\n    text: %q\n", reply.At, reply.From, dash(reply.Issue), reply.outcome(), oneLine(reply.Text))
+		}
+	}
+	fmt.Fprintf(b, "\nsummary: %d of %d requests useful; %d of %d with no needs useful; judgment: %s\n",
+		r.Summary.Useful, r.Summary.Requests, r.Summary.UsefulNoNeeds, r.Summary.NoNeeds, r.Summary.Judgment)
 }
 
 func (r *replyReport) outcome() string {
