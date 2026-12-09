@@ -876,48 +876,63 @@ What the voice hears, and where the room's words go:
   the unit's past meetings, from the unit's database opened read-only. Their Dispatch writes,
   Envoy sends and publishes, and the loop's notices go in the report and never leave the replay,
   and the command refuses to run without `--dry-run-acts`. Its scratch folder, with the
-  recordings it read from Drive and its scratch ledger, is deleted at the end. Each segment's
-  audio times go on the recording's clock by the lowest stored lag of it and of every segment
-  stored after it; where that base rises by more than 2 s (a pause, a reconnect or a storing
-  delay), the report lists a clock jump and marks the requests across it clock uncertain.
+  recordings it read from Drive and each run's scratch ledger (its write-ahead log included), is
+  erased at the end, whatever way the command ends: each file is overwritten with zeros and
+  flushed before it is removed, as the unit erases a recording it removes. The unit's own
+  recordings are never touched. Each segment's audio times go on the recording's clock by the
+  lowest stored lag of it and of every segment stored after it; where that base rises by more
+  than 2 s (a pause, a reconnect or a storing delay), the report lists a clock jump and marks the
+  requests across it clock uncertain.
   A request of the corpus (a JSON file of the requests and the outcomes each accepts, kept outside
   this repository) owns the segments of its session stored from its `from` to its `to`; its span
   runs from where its first segment's audio played for 60 s of the recording past its `to`, or to
-  the next request, and never past its own session's end. `--engine` is repeatable, and each engine
-  runs once for each model it compares: GPT-Live for each `--backend-model` (`gpt-6-luna` and
-  `gpt-6-sol` when none is given), Deepgram for each `--think-model` (the config's think model when
-  none is given). The report lists, for each run, every dry act and every reply (whether the voice
-  held it, and the dry send that went to its sender), and for each request what the live
-  transcription heard, each function call with its exchange and result, what the voice read, did
-  and said, its first audio after the request, the answers held past their exchange with how long
-  each waited, and the spoken facts: each issue key, number and name the voice said that no
-  function result, transcript or delivered reply held. It marks a request useful when an accepted
-  outcome of its own session holds: an act of the accepted function to its target, or an answer or
-  silence that the speaker played. A message that asks no reply is an undo, never an ask or a
-  tell. With `--judge PROVIDER/MODEL` (resolved as `summarization.model` is, at temperature 0
-  where its provider takes one), a judge of another maker than each voice's default model must
-  agree; a request it gives no verdict on, or an answer that holds more than its one verdict
-  object, is `JUDGE FAILED`, and the run exits 1. A compared model of the judge's maker runs, and
-  the report names the shared maker beside its score. Each run must meet its bars on its own: at
-  least 9 in 10 of the requests whose words hold the wake word useful, rounded up (a request holds
-  it when one of its words is the wake word or a sound-alike, as "Whisper"), every other request
-  useful, and on Deepgram a late-answer count of 0; a run that misses one exits 1. The late-answer
-  count of each run is the voice's speeches that started inside exchange N and answer an earlier
-  exchange's request that exchange N's own words did not ask for: a speech of a conversation
-  opened for one exchange (Deepgram) answers that exchange; a speech in a session's first exchange
-  answers it, as no earlier request exists; on a kept session (GPT-Live) the judge ties every
-  other speech. The count is `UNKNOWN` with no judge, with a speech the judge cannot tie to one
-  request, or with a speech that played inside another's speech. A speech the speaker never started
-  counts nothing. `--judge-control FILE --control-max-useful N` is the judge's control: before
-  anything plays, the judge marks what Wispr said and did on the replayed day with each request,
-  from the question log's export (`ghost-wispr voice questions --json`), and when it marks more
-  than `N` useful it cannot tell a bad answer, and the replay prints `UNKNOWN` and exits 1. It
-  prints `UNKNOWN` and exits 1 too when it read no request, a request accepts no outcome or owns no
-  segment that plays, or no segment played. A configured URL the replay would dial that does not
-  parse is refused by its field, without its user information, and no output carries a
-  configured password, token or key, nor, even before the config loads, any URL's user
-  information: the live transcription's log lines go through the same redaction. The `--json`
-  document is redacted value by value, so it stays valid JSON with its keys.
+  the next request, and never past its own session's end. The corpus is refused when an outcome
+  could never hold: an act of a function that makes none, or a Dispatch write (`file_issue`,
+  `comment`, `put_notes`, `ask_person`) to anything but an issue. `--engine` is repeatable, and
+  each engine runs once for each model it compares: GPT-Live for each `--backend-model`
+  (`gpt-6-luna` and `gpt-6-sol` when none is given), Deepgram for each `--think-model` (the
+  config's think model when none is given). The report lists, for each run, every dry act and
+  every reply (whether the voice held it, and the dry send that went to its sender), and for each
+  request what the live transcription heard, each function call with its exchange and result,
+  what the voice read, did and said, its first audio after the request, the answers held past
+  their exchange with how long each waited, and the spoken facts: each issue key, number and name
+  the voice said that no function result, transcript or delivered reply of its own meeting held
+  (a name is a capitalized word, and at a sentence's start any but the words a sentence opens
+  with, as "The", "Sure" or "It's"). It marks a request useful when an accepted outcome of its
+  own session holds: an act of the accepted function to its target; an answer or silence that
+  the speaker played; or a held answer (`speak_held`): a reply of the named session, or about the
+  named issue, delivered to the meeting and held, then a speech the speaker played in the span,
+  whose words the judge reads. A speech the speaker played inside another speech counts where
+  that speech played; when that speech lay across the span's edge, the request is `UNKNOWN`, and
+  the run exits 1. A message that asks no reply is an undo, never an ask or a tell. With
+  `--judge PROVIDER/MODEL` (resolved as `summarization.model` is, at temperature 0 where its
+  provider takes one), a judge of another maker than each voice's default model must agree; a
+  request it gives no verdict on, or an answer that holds more than its one verdict object, is
+  `JUDGE FAILED`, and the run exits 1. A compared model of the judge's maker runs, and the report
+  names the shared maker beside its score. Each run must meet its bars on its own: at least 9 in
+  10 of the requests whose words hold the wake word useful, rounded up (a request holds it when
+  one of its words is the wake word or a sound-alike, as "Whisper"), every other request useful,
+  and on Deepgram a late-answer count of 0, as counted: an `UNKNOWN` count misses it; a run that
+  misses one exits 1. The late-answer count of each run is the voice's speeches that started
+  inside exchange N and answer an earlier exchange's request that exchange N's own words did not
+  ask for: a speech of a conversation opened for one exchange (Deepgram) answers that exchange; a
+  speech in a session's first exchange answers it, as no earlier request exists; on a kept
+  session (GPT-Live) the judge ties every other speech. The count is `UNKNOWN` with no judge,
+  with a speech the judge cannot tie to one request or whose tie leaves out whether it was asked
+  for, or with a speech that played inside another's speech. A speech the speaker never started,
+  or whose first frame it never took, counts nothing. `--judge-control FILE --control-max-useful
+  N` is the judge's control: before anything plays, the judge marks what Wispr said and did on
+  the replayed day with each request, from the question log's export (`ghost-wispr voice
+  questions --json`); when the export holds no row of the replayed requests it gives the judge
+  nothing to read, and when the judge marks more than `N` useful it cannot tell a bad answer:
+  either way the replay prints `UNKNOWN` and exits 1. It prints `UNKNOWN` and exits 1 too when it
+  read no request, a request accepts no outcome or owns no segment that plays, or no segment
+  played. A configured URL the replay would dial that does not parse is refused by its field,
+  without its user information, and no output carries a configured password, token or key, nor,
+  even before the config loads, any URL's user information: every log line of the live
+  transcription (its client's, its callback's and its sockets'), of the exchange loop and of its
+  act runner goes through the same redaction. The `--json` document is redacted value by value,
+  so it stays valid JSON with its keys.
 - The `voice_tasks` ledger of questions sent to agents holds none of the room's words: it holds
   the issue, the holder, the state and the agent's written answer, which the session's page shows
   under "Questions to agents". Deleting a session erases its questions and the answers the agents

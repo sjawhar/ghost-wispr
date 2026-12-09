@@ -50,16 +50,18 @@ const voiceReplayUsage = "usage: ghost-wispr voice replay --session ID|FILE [--s
 	"  (voice.backend_model, voice.dgagent.think_model); a compared model of the judge's maker runs, and the report\n" +
 	"  names the shared maker beside its score. --judge-control is the question log of the replayed day\n" +
 	"  (ghost-wispr voice questions --json): before anything plays, the judge marks what Wispr said that day with\n" +
-	"  each request, and when it marks more than --control-max-useful useful it cannot tell a bad answer, and the\n" +
-	"  replay prints UNKNOWN. Each run must meet its bars on its own: at least 9 in 10 of the requests whose words\n" +
-	"  hold the wake word useful (a word that is the wake word or a sound-alike of it, as \"Whisper\"), every other\n" +
-	"  request useful, and on Deepgram a late-answer count of 0; a run that misses them, or with fewer useful\n" +
-	"  requests than --min-useful, exits 1. The late-answer count is the voice's speeches that started inside an\n" +
-	"  exchange and answer an earlier exchange's request it did not ask for: a conversation opened for one exchange\n" +
-	"  (Deepgram) answers that exchange; a speech in a session's first exchange answers it; on a kept session\n" +
-	"  (GPT-Live) the judge ties the others, and without one the count is UNKNOWN. The voice's functions read the\n" +
-	"  live Dispatch, with GHOST_WISPR_DISPATCH_TOKEN, Envoy's registry and the unit's past meetings; they message\n" +
-	"  no agent and write nothing to Dispatch: each act goes in the report."
+	"  each request; an export that holds no row of the replayed requests, or a judge that marks more than\n" +
+	"  --control-max-useful useful, cannot show it tells a bad answer, and the replay prints UNKNOWN. Each run must\n" +
+	"  meet its bars on its own: at least 9 in 10 of the requests whose words hold the wake word useful (a word that\n" +
+	"  is the wake word or a sound-alike of it, as \"Whisper\"), every other request useful, and on Deepgram a\n" +
+	"  late-answer count of 0, counted (UNKNOWN misses it); a run that misses them, holds a request the code check\n" +
+	"  cannot mark (UNKNOWN), or has fewer useful requests than --min-useful, exits 1. The late-answer count is the\n" +
+	"  voice's speeches that started inside an exchange and answer an earlier exchange's request it did not ask\n" +
+	"  for: a conversation opened for one exchange (Deepgram) answers that exchange; a speech in a session's first\n" +
+	"  exchange answers it; on a kept session (GPT-Live) the judge ties the others, and without one the count is\n" +
+	"  UNKNOWN. The voice's functions read the live Dispatch, with GHOST_WISPR_DISPATCH_TOKEN, Envoy's registry and\n" +
+	"  the unit's past meetings; they message no agent and write nothing to Dispatch: each act goes in the report.\n" +
+	"  The replay's copies of recordings and its scratch ledger are erased (overwritten, then removed) as it ends."
 
 // replayNeedsDry is why a replay needs --dry-run-acts: a past meeting's
 // questions, sent from the unit's identity, would reach real agents stale.
