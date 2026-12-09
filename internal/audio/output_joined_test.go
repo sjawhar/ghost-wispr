@@ -1,8 +1,10 @@
 package audio
 
 import (
+	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -85,5 +87,132 @@ func TestASpeechNamesThePlaybacksThatJoinedIt(t *testing.T) {
 	}
 	if got := joined(); len(got) != 1 {
 		t.Errorf("the joins are %+v; want the first speech's one alone", got)
+	}
+}
+
+// joinStream is a playback stream that takes each frame in the time it
+// plays, as a device does, and, at the frames that hold value (the joining
+// playback's audio), refuses them (refuse) or holds the first of them until
+// release closes, closing holding once it waits. taken counts the frames
+// holding value it took, and refused those it refused.
+type joinStream struct {
+	rate    int
+	value   int16
+	refuse  bool
+	release chan struct{} // nil: hold nothing
+	holding chan struct{}
+	once    sync.Once
+
+	taken, refused atomic.Int64
+}
+
+func (s *joinStream) Write(frame []int16) error {
+	if slices.Contains(frame, s.value) {
+		switch {
+		case s.refuse:
+			s.refused.Add(1)
+			return errors.New("the device refused the frame")
+		case s.release != nil:
+			s.once.Do(func() { close(s.holding) })
+			<-s.release
+		}
+		s.taken.Add(1)
+	}
+	time.Sleep(time.Duration(len(frame)) * time.Second / time.Duration(s.rate))
+	return nil
+}
+
+func (*joinStream) Drop() (int, error) { return 0, nil }
+func (*joinStream) Close() error       { return nil }
+
+// TestAJoinIsReportedOnlyOnceTheStreamTookItsAudio fails if a join event
+// names a playback whose audio no frame the stream took holds: the stream
+// refused the first frame that held it (a failed write), or a Cancel came
+// while the stream held that frame. Such a playback played nothing, as one
+// cut before its first frame; a join event for it would read, to a
+// listener, as a speech the room heard. Its control, the stream taking the
+// frame, reports the join.
+func TestAJoinIsReportedOnlyOnceTheStreamTookItsAudio(t *testing.T) {
+	const rate = 48000
+	for _, c := range []struct {
+		name   string
+		refuse bool
+		cancel bool
+		joined bool
+	}{
+		{"the stream refuses the first frame of the joining playback", true, false, false},
+		{"a Cancel comes while the stream holds that frame", false, true, false},
+		{"control: the stream takes it", false, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stream := &joinStream{rate: rate, value: 2000, refuse: c.refuse, holding: make(chan struct{})}
+			if c.cancel {
+				stream.release = make(chan struct{})
+			}
+			out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) { return stream, rate, nil }})
+			t.Cleanup(func() { _ = out.Close() })
+			events := make(chan SpeechEvent, 16)
+			defer out.OnSpeech(func(e SpeechEvent) {
+				if e.Input == InputVoice {
+					events <- e
+				}
+			})()
+			var mu sync.Mutex
+			var joins []JoinEvent
+			defer out.OnJoin(func(e JoinEvent) {
+				mu.Lock()
+				defer mu.Unlock()
+				joins = append(joins, e)
+			})()
+			next := func(what string) SpeechEvent {
+				t.Helper()
+				select {
+				case e := <-events:
+					return e
+				case <-time.After(5 * time.Second):
+					t.Fatalf("no %s came", what)
+				}
+				return SpeechEvent{}
+			}
+
+			// Half a second, so the speech is under way when the second
+			// playback's audio queues behind it.
+			first := out.Begin(InputVoice, "first")
+			go func() { _ = first.WriteAll(testContext(t), constant(rate, 500*time.Millisecond, 1000), mono48k) }()
+			if e := next("start of the first speech"); !e.Started || e.Owner != "first" {
+				t.Fatalf("the first event is %+v, want the start of the speech of \"first\"", e)
+			}
+			second := out.Begin(InputVoice, "second")
+			go func() { _ = second.WriteAll(testContext(t), constant(rate, 100*time.Millisecond, 2000), mono48k) }()
+			if c.cancel {
+				select {
+				case <-stream.holding:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the stream was never given the second playback's audio")
+				}
+				out.Cancel(InputVoice)
+				close(stream.release)
+			}
+			end := next("end of the first speech")
+			if end.Started || end.Owner != "first" {
+				t.Fatalf("the next event is %+v; want the end of \"first\"'s speech", end)
+			}
+			out.FlushSpeech()
+			mu.Lock()
+			got := slices.Clone(joins)
+			mu.Unlock()
+			switch {
+			case c.refuse && (stream.refused.Load() == 0 || stream.taken.Load() != 0):
+				t.Fatalf("the stream refused %d and took %d frames of the second playback; want it to refuse its first and take none", stream.refused.Load(), stream.taken.Load())
+			case c.joined && stream.taken.Load() == 0:
+				t.Fatal("the stream took no frame of the second playback")
+			}
+			if want := []JoinEvent{{Input: InputVoice, Speech: end.Speech, Owner: "second"}}; c.joined && !slices.Equal(got, want) {
+				t.Errorf("the joins are %+v; want %+v", got, want)
+			}
+			if !c.joined && len(got) != 0 {
+				t.Errorf("the joins are %+v; want none: the stream took no frame of \"second\"'s audio", got)
+			}
+		})
 	}
 }
