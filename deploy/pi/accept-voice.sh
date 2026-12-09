@@ -2281,10 +2281,8 @@ stop_recording() {
 # late; sound_len its length in the file, in microseconds; sound_gap_min the silence before it, from
 # the end of the sound before it (or from the file's start), never long; sound_at and sound_until its
 # onset and end as sample indices in the recording, exact. The recording shows every sound that
-# starts before recording_end_early and nothing after recording_end_late (never_ms when no anchor
-# bounds it); recording_trail_min is the silence after its last sound, to the file's end, never long
-# (recording-times.awk). A true time lies between its two bounds, and a check decides PASS or FAIL
-# only where it holds for every time between them, else UNKNOWN.
+# starts before recording_end_early (recording-times.awk). A true time lies between its two bounds,
+# and a check decides PASS or FAIL only where it holds for every time between them, else UNKNOWN.
 #
 # Every time here is when a sound reached the rig microphone. A USB microphone captures a sound a
 # little after it arrives: its converter's filter and its USB audio class transfer, which moves audio
@@ -2304,8 +2302,6 @@ sound_gap_min=()
 sound_at=()
 sound_until=()
 recording_end_early=
-recording_end_late=
-recording_trail_min=
 # recording_continuous is true when the recording is shown to have lost no capture: a capture
 # substream names arecord, arecord reported no overrun and no suspend, and every state read after a
 # size showed it running from its first trigger. Only then does the time between two sounds count
@@ -2359,10 +2355,10 @@ analyse_sounds() {
   sound_times "$analysis" "$floor"
 }
 
-# sound_times ANALYSIS FLOOR_US: sound_on to sound_until and recording_end_early to
-# recording_trail_min, as analyse_recording describes them, and recording_samples, the samples read,
-# from what mono_py's sounds or loud printed (ANALYSIS), through recording-times.awk and the anchors
-# written so far; with FLOOR_US empty, every early bound comes from the recording's start alone.
+# sound_times ANALYSIS FLOOR_US: sound_on to sound_until and recording_end_early, as
+# analyse_recording describes them, and recording_samples, the samples read, from what mono_py's
+# sounds or loud printed (ANALYSIS), through recording-times.awk and the anchors written so far;
+# with FLOOR_US empty, every early bound comes from the recording's start alone.
 recording_samples=
 sound_times() {
   local kind rest on off len on_early off_early gap at until
@@ -2375,8 +2371,6 @@ sound_times() {
   sound_at=()
   sound_until=()
   recording_end_early=
-  recording_end_late=
-  recording_trail_min=
   recording_samples=${1%%$'\n'*}
   recording_samples=${recording_samples#samples }
   while read -r kind rest; do
@@ -2392,13 +2386,12 @@ sound_times() {
         sound_at+=("$at")
         sound_until+=("$until")
         ;;
-      end) read -r recording_end_early recording_end_late recording_trail_min <<<"$rest" ;;
+      end) recording_end_early=$rest ;;
       error) unknown "recording: $recording: $rest" ;;
     esac
   done < <(awk -v rate="$sample_rate" -v header="$wav_header_bytes" -v frame="$sample_bytes" \
     -v started_us="$recording_started" -v mic_delay_us="$mic_delay_us" -v floor_us="$2" -f "$recording_times" "$anchors_file" - <<<"$1")
-  [[ $recording_end_late == none ]] && recording_end_late=$never_ms
-  [[ $recording_end_early =~ ^[0-9]+$ && $recording_end_late =~ ^[0-9]+$ && $recording_trail_min =~ ^[0-9]+$ && $recording_samples =~ ^[0-9]+$ ]] \
+  [[ $recording_end_early =~ ^[0-9]+$ && $recording_samples =~ ^[0-9]+$ ]] \
     || unknown "recording: the times of $recording could not be read"
 }
 
