@@ -3,8 +3,8 @@
 # read the WAV file in sample indices: every loud sample counted at its exact place, at any length.
 # Then deploy/pi/recording-times.awk, which gives the driver's times of those sounds: never early, so
 # that no bound on a measured time (a cancel's tail, a latency) passes on an early time; their early
-# bounds; the silences between them, never long; and the end of what the recording shows, between two
-# bounds. Recordings here are made up: WAV files, and anchors as the driver writes them with the
+# bounds; the silences between them, never long; and the time before which the recording shows every
+# sound, never late. Recordings here are made up: WAV files, and anchors as the driver writes them with the
 # sounds as mono_py prints them, for a sound card whose clock runs up to 200 ppm off the driver's and
 # an arecord that writes late or loses audio in an overrun.
 set -euo pipefail
@@ -222,9 +222,9 @@ off=$(awk '$1 == "sound" { print $3; exit }' <<<"$out")
 
 # Never early, and late only by the read delays and the rounding: for a clock 200 ppm fast, 200 ppm
 # slow and right; anchors every 0.5 s, each read up to 30 ms late, or every 5 s on time; an overrun
-# that loses 250 ms 5 s into the file. The end is never later than the time of the file's end, and
-# its late bound never earlier. A silence's length, before each sound and after the last, is never
-# longer than the true one, and shorter only by 400 ppm, the rounding and any audio lost in it.
+# that loses 250 ms 5 s into the file. The end is never later than the time of the file's end. A
+# silence's length before each sound is never longer than the true one, and shorter only by 400 ppm,
+# the rounding and any audio lost in it.
 python3 - "$work_dir" "$program" <<'EOF' || fail "a time came out early or far late (above)"
 import math, os, random, subprocess, sys
 d, program = sys.argv[1], sys.argv[2]
@@ -315,23 +315,14 @@ for speed in (1.0002, 0.9998, 1.0):
                     failures.append("%s: the silence from %d to %d samples lasts %.3f ms, given %d ms: far short" % (case, start, on, true_gap, gap))
                 prev_off = off
             end = [line.split() for line in out if line.startswith("end ")]
-            if not end or len(end[0]) != 4:
-                failures.append("%s: the end line %s, want end END_MS END_LATE_MS TRAIL_MS" % (case, end))
+            if not end or len(end[0]) != 2:
+                failures.append("%s: the end line %s, want end END_MS" % (case, end))
                 continue
             checked += 1
             if int(end[0][1]) > true_ms(length):
                 failures.append("%s: the end %s is later than %.3f ms, the time of the file's end" % (case, end, true_ms(length)))
             elif int(end[0][1]) < true_ms(length) - (14000 * 0.0004 + lost + 2):
                 failures.append("%s: the end %s is far before %.3f ms, the time of the file's end" % (case, end, true_ms(length)))
-            checked += 1
-            if end[0][2] == "none" or int(end[0][2]) < true_ms(length) or int(end[0][2]) > true_ms(length) + 7:
-                failures.append("%s: the end's late bound %s, want %.3f to %.3f ms: the last anchor bounds it" % (case, end[0][2], true_ms(length), true_ms(length) + 7))
-            true_trail = true_ms(length) - true_ms(sounds[-1][1])
-            checked += 1
-            if int(end[0][3]) > true_trail:
-                failures.append("%s: the silence after the last sound lasts %.3f ms to the file's end, given %s ms: long" % (case, true_trail, end[0][3]))
-            elif int(end[0][3]) < true_trail - ((length - sounds[-1][1]) / 24 * 0.0004 + 1):
-                failures.append("%s: the silence after the last sound lasts %.3f ms to the file's end, given %s ms: far short" % (case, true_trail, end[0][3]))
 if checked == 0:
     failures.append("no place was checked")
 for line in failures[:20]:
@@ -510,21 +501,43 @@ for row in '3000500 44 3000400' "3000500 $((44 + 2000 * 48)) 3000400"; do
     || fail "with the anchor '$row', an early bound comes after its late bound: $out"
 done
 
-# A sound still going at the end of the file runs to its end and leaves no silence after it; a file
-# with no sound is all silence; a sound out of order or past the file's end, or no sample count, is
-# an error, not a time.
+# A read of the whole file while the substream still shows it running, 800 ms after arecord's last
+# write, as one between its header's rewrite and its capture's close (alsa-utils aplay.c, end_wave
+# then snd_pcm_close): its floor bounds no sample, as none comes after it, so it must not put the end,
+# or a sound running to it, later than the file's last sample (about 2938 ms, which the reads during
+# the recording bound). The start is 1 s early, so that the start alone cannot stand in for them. The
+# same recording without that read is the control.
+hold_end() {
+  printf '%s\n' "1500100 $((44 + 500 * 48)) 1500000" "2000100 $((44 + 1000 * 48)) 2000000" \
+    "2500100 $((44 + 1500 * 48)) 2500000" "3000100 $((44 + 2000 * 48)) 3000000" "$@" \
+    "3900000 $((44 + 2000 * 48))" >"$work_dir/hold.anchors"
+  times "$work_dir/hold.anchors" "$work_dir/hold.txt" 0 -v floor_us=61000
+}
+printf '%s\n' "samples $((2000 * 24))" "sound $((1800 * 24)) $((2000 * 24))" >"$work_dir/hold.txt"
+for row in '' "3800100 $((44 + 2000 * 48)) 3800000"; do
+  out=$(hold_end ${row:+"$row"}) || fail "the program failed with the hold read '$row': $out"
+  end_ms=$(awk '$1 == "end" { print $2 }' <<<"$out")
+  off_early=$(awk '$1 == "sound" { print $6 }' <<<"$out")
+  ((${end_ms:-99999} <= 3000 && ${off_early:-99999} <= 3000)) \
+    || fail "with the hold read '$row', the end (${end_ms:-none} ms) or the early end of the sound that runs to it (${off_early:-none} ms) is after the file's last sample at 3000 ms: $out"
+  ((${end_ms:-0} >= 2936 && ${off_early:-0} >= 2936)) \
+    || fail "with the hold read '$row', the end (${end_ms:-none} ms) or the early end of the sound that runs to it (${off_early:-none} ms) is far before 3000 ms: the reads during the recording bound it within 61 ms: $out"
+done
+
+# A sound still going at the end of the file runs to its end; a file with no sound ends 2000 ms in,
+# less 200 ppm; a sound out of order or past the file's end, or no sample count, is an error, not a
+# time.
 printf '2000000 %s\n' $((44 + 2000 * 48)) >"$work_dir/edge.anchors"
 printf '%s\n' "samples $((2000 * 24))" "sound $((500 * 24)) $((800 * 24))" "sound $((1600 * 24)) $((2000 * 24))" >"$work_dir/edge.txt"
 out=$(times "$work_dir/edge.anchors" "$work_dir/edge.txt" 0) || fail "the edge cases failed: $out"
 [[ $(grep -c '^sound ' <<<"$out") == 2 ]] || fail "want 2 sounds (0.5 to 0.8 s, and 1.6 s to the end): $out"
 [[ $(awk '$1 == "sound" { off = $3 } END { print off }' <<<"$out") == 2001 ]] \
   || fail "the sound still going at the end does not run to the end of the file, 2001 ms on the clock: $out"
-[[ $(awk '$1 == "end" { print $4 }' <<<"$out") == 0 ]] || fail "a sound still going at the end leaves no silence after it: $out"
 [[ $(awk '$1 == "sound" { print $7; exit }' <<<"$out") == 499 ]] || fail "the silence before the first sound, 500 ms less 200 ppm, is not 499 ms: $out"
 printf '%s\n' "samples $((2000 * 24))" >"$work_dir/silent.txt"
 out=$(times "$work_dir/edge.anchors" "$work_dir/silent.txt" 0) || fail "the silent case failed: $out"
 ! grep -q '^sound ' <<<"$out" || fail "a file with no sound has a sound: $out"
-[[ $(awk '$1 == "end" { print $4 }' <<<"$out") == 1999 ]] || fail "a file with no sound is not 2000 ms of silence less 200 ppm: $out"
+[[ $(awk '$1 == "end" { print $2 }' <<<"$out") == 1999 ]] || fail "a file with no sound does not end 2000 ms in, less 200 ppm: $out"
 for bad in "sound 900 800" "sound 100 200
 sound 150 300" "sound 100 $((2000 * 24 + 1))"; do
   printf '%s\n' "samples $((2000 * 24))" "$bad" >"$work_dir/bad.txt"
@@ -557,10 +570,11 @@ printf '1000000 %s\n' $((44 + 1000 * 48)) >"$work_dir/short.anchors"
 out=$(times "$work_dir/short.anchors" "$work_dir/edge.txt" 0)
 grep -q '^error ' <<<"$out" || fail "no error for a sound after the last anchor: $out"
 # A file whose last anchor came before its end, with no sound after the anchor: the sounds have
-# times, and the end's late bound is none.
+# times, and so does the end.
 printf '%s\n' "samples $((2000 * 24))" "sound $((500 * 24)) $((800 * 24))" >"$work_dir/quiet-end.txt"
 out=$(times "$work_dir/short.anchors" "$work_dir/quiet-end.txt" 0) || fail "the unbounded end failed: $out"
-[[ $(awk '$1 == "end" { print $3 }' <<<"$out") == none ]] || fail "an end after the last anchor has a late bound: $out"
+! grep -q '^error ' <<<"$out" || fail "a file whose last anchor came before its end: $out"
+[[ $(awk '$1 == "end" { print NF }' <<<"$out") == 2 ]] || fail "a file whose last anchor came before its end has no end: $out"
 
 # ---- mono_py's size reader: the file's length, never arecord's offset ----
 
