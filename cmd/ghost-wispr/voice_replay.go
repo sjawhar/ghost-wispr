@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -11,27 +12,33 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/concierge"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
-	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
-const voiceReplayUsage = "usage: ghost-wispr voice replay --session ID|FILE [--session ...] [--from TIME --to TIME] --corpus FILE --dry-run-acts\n" +
-	"                         [--max-gap DURATION] [--judge PROVIDER/MODEL] [--min-useful N] [--json] [--config FILE]\n" +
-	"  Replays recorded meetings through the meeting voice's real Supervisor and Concierge, dry, and reports whether\n" +
-	"  each request of the corpus was useful. --session is a recorder session id, read from the unit's database\n" +
-	"  without writing to it, or a JSON export of GET /api/sessions/<id>; sessions replay one after the other.\n" +
-	"  --from and --to (RFC 3339) keep only the segments stored between them. A request owns the segments of its\n" +
-	"  session stored from its from to its to. --max-gap shortens every gap between results longer than it to it.\n" +
-	"  --judge adds a model judge of another maker than the Concierge's model's. --min-useful exits 1 when fewer\n" +
-	"  requests are useful. The Concierge reads the live Dispatch, with GHOST_WISPR_DISPATCH_TOKEN, and Envoy's\n" +
-	"  registry; it messages no agent and writes nothing to Dispatch."
+const voiceReplayUsage = "usage: ghost-wispr voice replay --session ID|FILE [--session ...] [--audio FILE] [--from TIME --to TIME] --corpus FILE\n" +
+	"                         [--replies FILE] --engine gptlive|dgagent --dry-run-acts [--loopback CARD] [--judge PROVIDER/MODEL]\n" +
+	"                         [--min-useful N] [--json] [--config FILE]\n" +
+	"  Replays recorded meetings through the meeting voice as the unit runs it, dry, and reports whether each request\n" +
+	"  of the corpus was useful. Each session's recording plays in real time into the ALSA loopback's device 1\n" +
+	"  (snd-aloop; --loopback names its card, Loopback by default), and the replay captures the loopback's device 0\n" +
+	"  through the unit's own capture code, live transcription, wake detector, tap and exchange loop, with the voice\n" +
+	"  --engine names. --session is a recorder session id, read from the unit's database without writing to it, with\n" +
+	"  its recordings, or a JSON export of GET /api/sessions/<id> with its recording given by --audio; sessions\n" +
+	"  replay one after the other. --from and --to (RFC 3339) keep only the segments stored between them. A request\n" +
+	"  owns the segments of its session stored from its from to its to. --replies is a file of the agents' recorded\n" +
+	"  replies, {\"replies\": [...]}, each delivered to the voice at its time, as Envoy delivered it. --judge adds a\n" +
+	"  model judge of another maker than the Concierge's model's. --min-useful exits 1 when fewer requests are\n" +
+	"  useful. The voice's functions read the live Dispatch, with GHOST_WISPR_DISPATCH_TOKEN, Envoy's registry and\n" +
+	"  the unit's past meetings; they message no agent and write nothing to Dispatch: each act goes in the report."
 
 // replayNeedsDry is why a replay needs --dry-run-acts: a past meeting's
 // questions, sent from the unit's identity, would reach real agents stale.
@@ -39,17 +46,22 @@ const replayNeedsDry = "a replay never messages an agent or writes to Dispatch: 
 
 // replayDeps is what a test adds to a replay; ghost-wispr passes nil.
 type replayDeps struct {
-	clock     replayClock         // nil: the wall clock
-	generator concierge.Generator // nil: the Concierge's model from the config
-	tail      time.Duration       // 0: replayTail
+	tail      time.Duration // 0: replayTail
+	loopback  replayLoopback
+	voice     voice.Voice   // nil: the voice --engine names, from the config
+	speak     tools.Speaker // nil: the read-back speaker over the config's speech
+	openDrive func(context.Context) (deletionRecordingSource, error)
 }
 
 // replayOptions are a replay's arguments.
 type replayOptions struct {
 	sessions   []string
+	audio      string
 	from, to   time.Time
 	corpus     string
-	maxGap     time.Duration
+	replies    string
+	engine     string
+	card       string
 	judge      string
 	minUseful  int // -1: none
 	json       bool
@@ -60,18 +72,21 @@ type replayOptions struct {
 // UNKNOWN and exits 1 when it read no request, a request has no outcome, a
 // request owns no segment that plays, or no segment played; it exits 1 when
 // the judge gave no verdict on a request, when fewer than --min-useful
-// requests are useful, or when it cannot run; and 2 on wrong arguments,
-// a corpus it refuses included. It prints no secret of the config's.
+// requests are useful, or when it cannot run; and 2 on wrong arguments, a
+// corpus it refuses and a session whose recording it cannot play included.
+// It prints no secret of the config's, and leaves nothing behind: the
+// recordings it read from Drive and its scratch ledger go with its scratch
+// folder.
 func runVoiceReplay(ctx context.Context, args []string, configPath string, deps *replayDeps, stdout, stderr io.Writer) int {
 	if deps == nil {
 		deps = &replayDeps{}
 	}
-	clock, tail := deps.clock, deps.tail
-	if clock == nil {
-		clock = wallClock{}
-	}
+	tail := deps.tail
 	if tail <= 0 {
 		tail = replayTail
+	}
+	if deps.loopback == nil {
+		deps.loopback = &alsaLoopback{}
 	}
 	// Nothing printed holds a URL's user information, from the first line: a
 	// config that does not load can quote a URL whole. Once the config has
@@ -92,6 +107,12 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 	if err != nil {
 		return usage("the corpus: " + err.Error())
 	}
+	var replies []corpusReply
+	if opts.replies != "" {
+		if replies, err = readReplies(opts.replies); err != nil {
+			return usage("--replies: " + err.Error())
+		}
+	}
 	cfgStore, _, err := loadRuntimeConfig(opts.configPath)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "voice replay: config: %v\n", err)
@@ -104,7 +125,7 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 		return 1
 	}
 	// No client gets a URL whose refusal would quote it whole.
-	if err := checkReplayURLs(&cfg, opts.judge); err != nil {
+	if err := checkReplayURLs(&cfg, opts.engine, opts.judge); err != nil {
 		return fail(err)
 	}
 	dbPath, err := databasePath(cfg.DBPath)
@@ -120,23 +141,18 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 		session.window(opts.from, opts.to)
 		sessions = append(sessions, session)
 	}
-	doc := newReplayDocument(&opts, &cfg, sessions, deps.generator != nil, tail)
+	doc := newReplayDocument(&opts, &cfg, sessions, tail)
+	// What the replay refuses comes first: a corpus whose requests share a
+	// span, a judge of the voice's maker, a session whose recording does not
+	// play. Only then is a run that can mark nothing UNKNOWN.
 	requests := selectRequests(corpus, sessions, opts.from, opts.to)
-	if why := unknownBeforePlay(corpus, requests, sessions); why != "" {
-		doc.Unknown = why
-		return printReplay(out, doc, opts.json, opts.minUseful)
-	}
 	owned, unknown, err := ownSegments(requests, sessions)
 	if err != nil {
 		return usage("the corpus: " + err.Error())
 	}
-	if unknown != "" {
-		doc.Unknown = unknown
-		return printReplay(out, doc, opts.json, opts.minUseful)
-	}
 	var judge *replayJudge
 	if opts.judge != "" {
-		if judge, err = newReplayJudge(ctx, &cfg, opts.judge); err != nil {
+		if judge, err = newReplayJudge(&cfg, opts.judge); err != nil {
 			return usage("--judge: " + err.Error())
 		}
 	}
@@ -145,21 +161,51 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 		return fail(err)
 	}
 	defer func() { _ = os.RemoveAll(scratch) }()
-	log := &replayLog{}
-	logger := slog.New(timingCapture{next: logging.New(stderr, slog.LevelWarn).Handler(), log: log})
-	rig, err := newReplayRig(ctx, &cfg, scratch, deps, logger, log)
+	// The recordings read from Drive go into a folder of the scratch's own,
+	// which goes with it.
+	env := &roomEnv{dbPath: dbPath, audioDir: cfg.AudioDir, scratch: filepath.Join(scratch, "recordings"), openDrive: deps.openDrive}
+	if err := os.Mkdir(env.scratch, 0o700); err != nil {
+		return fail(err)
+	}
+	if env.openDrive == nil {
+		env.openDrive = func(ctx context.Context) (deletionRecordingSource, error) {
+			if cfg.GDriveFolderID == "" {
+				return nil, errors.New("google Drive root folder is not configured")
+			}
+			return newDriveSyncer(ctx, &cfg, logging.New(stderr, slog.LevelWarn))
+		}
+	}
+	audios, problem, err := loadRoomAudios(ctx, sessions, opts.audio, env)
 	if err != nil {
 		return fail(err)
 	}
+	if problem != "" {
+		return usage(problem)
+	}
+	if why := cmp.Or(unknownBeforePlay(corpus, requests, sessions), unknown); why != "" {
+		doc.Unknown = why
+		return printReplay(out, doc, opts.json, opts.minUseful)
+	}
+	log := &replayLog{}
+	logger := slog.New(timingCapture{next: logging.New(stderr, slog.LevelWarn).Handler(), log: log})
+	logf := func(format string, args ...any) { _, _ = fmt.Fprintf(stderr, "voice replay: "+format+"\n", args...) }
+	rig, err := newReplayRig(ctx, &replayRigConfig{store: cfgStore, engine: opts.engine, card: opts.card, scratch: scratch, dbPath: dbPath, deps: deps, logger: logger, log: log, logf: logf})
+	if err != nil {
+		return fail(err)
+	}
+	defer func() { _ = rig.store.Close() }()
+	doc.Header.Voice = rig.voice
 	plans := map[string]*replayPlan{}
 	played := 0
 	for _, session := range sessions {
-		plan := newReplayPlanOn(session.Segments, session.bases, repliesOf(corpus, session.ID), opts.maxGap, tail)
+		room := audios[session.ID]
+		from := playFrom(session, room, !opts.from.IsZero())
+		plan := newReplayPlan(session.Segments, session.bases, room.startedAt.Add(from), tail)
 		plans[session.ID] = plan
-		_, _ = fmt.Fprintf(stderr, "voice replay: session %s, %d segments, %s on the replay's clock\n", session.ID, len(session.Segments), plan.end().Round(time.Second))
-		n, err := rig.play(ctx, clock, session, plan)
-		played += n
-		doc.played(session.ID, n)
+		_, _ = fmt.Fprintf(stderr, "voice replay: session %s, %d segments, %s of its room's audio from %s\n", session.ID, len(session.Segments), plan.end().Round(time.Second), from.Round(time.Millisecond))
+		heard, err := rig.play(ctx, wallClock{}, session, plan, room, from, sessionReplies(replies, session.ID))
+		played += plan.played
+		doc.played(session.ID, plan.played, room.describe(from, heard))
 		if err != nil {
 			doc.Header.Stopped = fmt.Sprintf("in session %s: %v; the report holds what played", session.ID, err)
 			_, _ = fmt.Fprintf(stderr, "voice replay: stopped %s\n", doc.Header.Stopped)
@@ -167,8 +213,7 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 		}
 	}
 	rig.close()
-	outcome, err := rig.readLedger(sessions)
-	_ = rig.store.Close()
+	record, err := rig.readRecord(sessions)
 	if err != nil {
 		return fail(err)
 	}
@@ -176,8 +221,19 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 		doc.Unknown = "no segment played"
 		return printReplay(out, doc, opts.json, opts.minUseful)
 	}
-	doc.fill(ctx, requests, owned, plans, log.snapshot(), outcome, judge)
+	doc.fill(ctx, requests, owned, plans, log.snapshot(), record, judge)
 	return printReplay(out, doc, opts.json, opts.minUseful)
+}
+
+// playFrom is where in session's room audio its playback begins: with a
+// window, replayLead before its first segment's audio, else at the
+// recording's first sample.
+func playFrom(s *replaySession, room *roomAudio, windowed bool) time.Duration {
+	if !windowed || len(s.Segments) == 0 {
+		return 0
+	}
+	at := s.bases[0].Add(seconds(s.Segments[0].StartTime)).Sub(room.startedAt) - replayLead
+	return max(0, at)
 }
 
 // parseReplayArgs reads a replay's arguments, or says what is wrong with
@@ -187,11 +243,15 @@ func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
 	flags := flag.NewFlagSet("voice replay", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.Func("session", "", func(v string) error { opts.sessions = append(opts.sessions, v); return nil })
+	flags.StringVar(&opts.audio, "audio", "", "")
 	from := flags.String("from", "", "")
 	to := flags.String("to", "", "")
 	flags.StringVar(&opts.corpus, "corpus", "", "")
+	flags.StringVar(&opts.replies, "replies", "", "")
+	engines := 0
+	flags.Func("engine", "", func(v string) error { engines++; opts.engine = v; return nil })
+	flags.StringVar(&opts.card, "loopback", replayLoopbackCard, "")
 	dry := flags.Bool("dry-run-acts", false, "")
-	flags.DurationVar(&opts.maxGap, "max-gap", 0, "")
 	flags.StringVar(&opts.judge, "judge", "", "")
 	flags.IntVar(&opts.minUseful, "min-useful", -1, "")
 	flags.BoolVar(&opts.json, "json", false, "")
@@ -208,8 +268,10 @@ func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
 		return opts, "no --session"
 	case opts.corpus == "":
 		return opts, "no --corpus"
-	case opts.maxGap < 0:
-		return opts, "--max-gap is negative"
+	case engines != 1 || (opts.engine != config.VoiceEngineGPTLive && opts.engine != config.VoiceEngineDGAgent):
+		return opts, fmt.Sprintf("give one --engine, %s or %s: the voice the replay drives", config.VoiceEngineGPTLive, config.VoiceEngineDGAgent)
+	case strings.TrimSpace(opts.card) == "":
+		return opts, "--loopback names no card"
 	}
 	for _, t := range []struct {
 		name, text string
@@ -238,13 +300,10 @@ func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
 }
 
 // replaySession is a recorded session as a replay plays it: its id, where it
-// was read from, its segments placed on the recording's clock (placed: each
-// one's base, taken on the whole session before any window, and its owner,
-// the recording session whose recording holds its audio), and the agents an
-// export says joined it. The unit keeps no record of an ended meeting's
-// joined agents (GET /api/sessions/<id>/joined-agents lists the live roster
-// only), so a session read from its database has none given. Its start, when
-// its recording's first sample was taken, and, read from the unit's
+// was read from, and its segments placed on the recording's clock (placed:
+// each one's base, taken on the whole session before any window, and its
+// owner, the recording session whose recording holds its audio). Its start,
+// when its recording's first sample was taken, and, read from the unit's
 // database, its row, place its recordings (sessionRoomAudio).
 type replaySession struct {
 	ID           string
@@ -252,18 +311,16 @@ type replaySession struct {
 	Segments     []transcribe.Segment
 	bases        []time.Time
 	owners       []string
-	Joined       []server.JoinedAgent
 	startedAt    time.Time
 	fromDatabase bool
 	row          storage.Session
 }
 
-// loadReplaySession reads arg: a JSON export of GET /api/sessions/<id>, with
-// an optional joined_agents array of GET /api/sessions/<id>/joined-agents's
-// shape, or a recorder session id, read from the unit's database at dbPath
-// through a read-only connection (storage.ReadOnly), as ghost-wispr voice
-// questions reads it. A segment with no words is left out: no Deepgram final
-// holds none.
+// loadReplaySession reads arg: a JSON export of GET /api/sessions/<id>, or a
+// recorder session id, read from the unit's database at dbPath through a
+// read-only connection (storage.ReadOnly), as ghost-wispr voice questions
+// reads it. A segment with no words is left out: no Deepgram final holds
+// none.
 func loadReplaySession(arg, dbPath string) (*replaySession, error) {
 	var session *replaySession
 	var p *placed
@@ -275,7 +332,6 @@ func loadReplaySession(arg, dbPath string) (*replaySession, error) {
 		var export struct {
 			Session  storage.Session      `json:"session"`
 			Segments []transcribe.Segment `json:"segments"`
-			Joined   []server.JoinedAgent `json:"joined_agents"`
 		}
 		if err := json.Unmarshal(raw, &export); err != nil {
 			return nil, fmt.Errorf("the session export %s: %w", arg, err)
@@ -283,7 +339,7 @@ func loadReplaySession(arg, dbPath string) (*replaySession, error) {
 		if export.Session.ID == "" {
 			return nil, fmt.Errorf("the session export %s names no session id", arg)
 		}
-		session = &replaySession{ID: export.Session.ID, Source: arg, Joined: export.Joined, startedAt: export.Session.StartedAt}
+		session = &replaySession{ID: export.Session.ID, Source: arg, startedAt: export.Session.StartedAt}
 		var kept []transcribe.Segment
 		for _, seg := range export.Segments {
 			if strings.TrimSpace(seg.Text) != "" {
@@ -379,39 +435,15 @@ func unknownBeforePlay(corpus *replayCorpus, requests []*corpusRequest, sessions
 	return "no segment played: the sessions hold none in the window"
 }
 
-// repliesOf are the corpus's replies of session.
-func repliesOf(corpus *replayCorpus, session string) []corpusReply {
-	var replies []corpusReply
-	for _, r := range corpus.Replies {
+// sessionReplies are the recorded replies of session.
+func sessionReplies(replies []corpusReply, session string) []corpusReply {
+	var of []corpusReply
+	for _, r := range replies {
 		if r.Session == session {
-			replies = append(replies, r)
+			of = append(of, r)
 		}
 	}
-	return replies
-}
-
-// ledgerOutcome is what the scratch ledger held at the replay's end: each
-// session's tasks, and the question log.
-type ledgerOutcome struct {
-	tasks     map[string][]storage.VoiceTask
-	questions []storage.VoiceQuestion
-}
-
-func (r *replayRig) readLedger(sessions []*replaySession) (*ledgerOutcome, error) {
-	out := &ledgerOutcome{tasks: map[string][]storage.VoiceTask{}}
-	for _, s := range sessions {
-		tasks, err := r.store.VoiceTasks(s.ID)
-		if err != nil {
-			return nil, err
-		}
-		out.tasks[s.ID] = tasks
-	}
-	questions, err := storage.ReadVoiceQuestions(r.store.DB(), time.Time{})
-	if err != nil {
-		return nil, err
-	}
-	out.questions = questions
-	return out, nil
+	return of
 }
 
 // replayOutput is where a replay prints: the text report and every message
@@ -459,12 +491,4 @@ func (out *replayOutput) printJSON(doc *replayDocument) error {
 	indented.WriteByte('\n')
 	_, err = out.json.Write(indented.Bytes())
 	return err
-}
-
-// replayConfigModel is the Concierge's model as the report names it.
-func replayConfigModel(cfg *config.Config, scripted bool) string {
-	if scripted {
-		return cfg.Concierge.Model + " (replaced by a test's scripted model)"
-	}
-	return cfg.Concierge.Model
 }

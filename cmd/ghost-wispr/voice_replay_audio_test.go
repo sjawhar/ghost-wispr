@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
 // The test recording: every markerBlock of it holds one constant sample
@@ -120,5 +122,262 @@ func readAllSamples(t *testing.T, f *roomRecording) []int16 {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// timedWrites keeps each buffer written to the loopback's playback: when, on
+// the test's clock, the marker block it starts in, its samples, and whether
+// it is silence. stall, when set, is how long its first write holds the
+// clock, as a playback device slow to start holds its writer.
+type timedWrites struct {
+	clock  *testClock
+	stall  time.Duration
+	writes []timedWrite
+}
+
+type timedWrite struct {
+	at             time.Time
+	block, samples int
+	silent         bool
+}
+
+func (w *timedWrites) Write(p []byte) (int, error) {
+	silent := true
+	for _, b := range p {
+		if b != 0 {
+			silent = false
+			break
+		}
+	}
+	w.writes = append(w.writes, timedWrite{at: w.clock.Now(), block: markerOf(int16(binary.LittleEndian.Uint16(p))), samples: len(p) / 2, silent: silent})
+	if len(w.writes) == 1 && w.stall > 0 {
+		w.clock.mu.Lock()
+		w.clock.now = w.clock.now.Add(w.stall)
+		w.clock.mu.Unlock()
+	}
+	return len(p), nil
+}
+
+// feedTestRoom is a 9 s marked recording at rate, laid on its timeline from
+// start.
+func feedTestRoom(t *testing.T, rate int, start time.Time) *roomAudio {
+	t.Helper()
+	f, err := readRecordingFile(recordSession(t, t.TempDir(), "20261201090000", markedRecording(9*time.Second, rate), rate, false), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.startedAt = start
+	room, why := layRoomAudio([]*roomRecording{f})
+	if why != "" {
+		t.Fatal(why)
+	}
+	return room
+}
+
+// TestTheRecordingPlaysInStepIntoTheLoopback (the audio replay, on the
+// loopback) fails if the recording does not reach the loopback's playback as
+// it was recorded, in real time: in buffers of 250 ms, each once its first
+// sample's time has come, a time of the recording's clock being the
+// stretch's first sample plus its offset; with nothing written ahead of its
+// time, no buffer at or past the playback's end, and silence past the
+// recording's end.
+func TestTheRecordingPlaysInStepIntoTheLoopback(t *testing.T) {
+	const rate = 16000
+	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name        string
+		from, until time.Duration
+		block       int // the block of the first write
+		sounding    int // the writes that hold the recording; the rest are silence
+	}{
+		{"from 1 s, for 4 s", time.Second, 4 * time.Second, 10, 16},
+		{"from 8 s, for 2 s, past its end", 8 * time.Second, 2 * time.Second, 80, 4},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			clock := &testClock{now: start}
+			room := feedTestRoom(t, rate, start)
+			w := &timedWrites{clock: clock}
+			played, err := room.feed(t.Context(), clock, w, c.from, c.until, start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := int(c.until / roomBuffer); len(w.writes) != want || played != c.until {
+				t.Fatalf("%d writes, %v played; want %d buffers of 250 ms, %v", len(w.writes), played, want, c.until)
+			}
+			for i, wr := range w.writes {
+				at := start.Add(time.Duration(i) * roomBuffer)
+				if i >= c.sounding {
+					if wr.samples != rate/4 || !wr.silent || !wr.at.Equal(at) {
+						t.Errorf("write %d: %d samples, silent %v, at %v; want %d samples of silence at %v", i, wr.samples, wr.silent, wr.at.Sub(start), rate/4, at.Sub(start))
+					}
+					continue
+				}
+				block := c.block + 25*i/10 // each buffer is 2.5 blocks
+				if wr.samples != rate/4 || wr.block != block || !wr.at.Equal(at) {
+					t.Errorf("write %d: %d samples of block %d at %v; want %d samples of block %d at %v", i, wr.samples, wr.block, wr.at.Sub(start), rate/4, block, at.Sub(start))
+				}
+			}
+		})
+	}
+}
+
+// TestSolR5ReplaySlowFillPreservesWakeSamples is Sol's round 5 finding 4 on
+// #225 (a slow fill of the history ring could drop the request's own audio
+// while the command exits 0), ported to the loopback path. The loopback path
+// has no fill: the room's audio plays into the loopback's device 1 as the
+// room said it, and the unit's own capture code fills the tap's ring from
+// device 0 as it captures. A playback device slow to start, whose first write
+// holds the writer 1.2 s, must still be given every buffer of the stretch, in
+// order, the late ones at once and none skipped, so all of the request's
+// audio (blocks 14 to 24, 1.4 s to 2.5 s) plays; and once caught up, the
+// buffers go on time again.
+func TestSolR5ReplaySlowFillPreservesWakeSamples(t *testing.T) {
+	const rate = 16000
+	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	clock := &testClock{now: start}
+	room := feedTestRoom(t, rate, start)
+	w := &timedWrites{clock: clock, stall: 1200 * time.Millisecond}
+	if _, err := room.feed(t.Context(), clock, w, time.Second, 4*time.Second, start); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.writes) != 16 {
+		t.Fatalf("%d writes, want the stretch's 16 buffers", len(w.writes))
+	}
+	heard := map[int]bool{}
+	for i, wr := range w.writes {
+		if block := 10 + 25*i/10; wr.block != block {
+			t.Errorf("write %d starts in block %d, want %d: a buffer was skipped or repeated", i, wr.block, block)
+		}
+		for b := (1000 + 250*i) / 100; b*100 < 1000+250*(i+1); b++ {
+			heard[b] = true
+		}
+		// Buffers 1 to 4 came due while the device held the first write: they
+		// go at once when it returns; from buffer 5 on, each at its time.
+		want := start.Add(time.Duration(i) * roomBuffer)
+		if i >= 1 && i <= 4 {
+			want = start.Add(1200 * time.Millisecond)
+		}
+		if !wr.at.Equal(want) {
+			t.Errorf("write %d at %v, want %v", i, wr.at.Sub(start), want.Sub(start))
+		}
+	}
+	for b := 14; b <= 24; b++ {
+		if !heard[b] {
+			t.Errorf("the request's block %d never played", b)
+		}
+	}
+}
+
+// speakFor says text as speech id of conversation c on out, for length of
+// audio on the voice input, as a voice does: its words before their audio.
+// It returns the first write's or the drain's error.
+func speakFor(ctx context.Context, c *replayTestConversation, out *audio.Output, id uint64, text string, length time.Duration) error {
+	c.emit(voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: time.Now()})
+	pb := out.Begin(audio.InputVoice, id)
+	c.emit(voice.TalkEvent{Kind: voice.SpeechStarted, Speech: id, At: time.Now()})
+	defer c.emit(voice.TalkEvent{Kind: voice.SpeechEnded, Speech: id, At: time.Now()})
+	frame := make([]byte, 2*480) // 20 ms at 24 kHz
+	for i := 0; i < len(frame); i += 2 {
+		binary.LittleEndian.PutUint16(frame[i:], 3000)
+	}
+	format := audio.AudioFormat{SampleRate: 24000, Channels: 1, Encoding: audio.EncodingPCM16}
+	for written := time.Duration(0); written < length; written += 20 * time.Millisecond {
+		if err := pb.Write(ctx, frame, format); err != nil {
+			return err
+		}
+	}
+	return pb.Drain(ctx)
+}
+
+// TestTheVoicesWordsAreLoggedAsItsSpeechPlays fails if what the voice
+// --engine names says is not kept with its own speech, by the per-speech id
+// its events and the speaker's share (K1's Speech), and as the speaker
+// played it: a speech played to its end as played, one the speaker's cancel
+// cut as cut, and words whose audio never came as never played. It also
+// fails if the loop reads fewer events than the voice emitted: the log sits
+// between the two.
+func TestTheVoicesWordsAreLoggedAsItsSpeechPlays(t *testing.T) {
+	log := &replayLog{}
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		return pacedSilence{rate: replaySpeakerRate}, replaySpeakerRate, nil
+	}})
+	t.Cleanup(func() { _ = out.Close() })
+	t.Cleanup(watchSpeech(out, log))
+	inner := &replayTestVoice{}
+	v := newLoggedVoice(inner, log)
+	if v.Engine() != inner.Engine() || v.KeepsSession() != inner.KeepsSession() {
+		t.Fatalf("the logged voice is engine %q and keeps its session %v; want the voice's own", v.Engine(), v.KeepsSession())
+	}
+	room := make(chan audio.Frame)
+	t.Cleanup(func() { close(room) })
+	conv, err := v.Open(t.Context(), &voice.Start{Out: out, Audio: room})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := inner.conversations()[0]
+	read := make(chan int)
+	go func() {
+		n := 0
+		for range conv.Events() {
+			n++
+		}
+		read <- n
+	}()
+
+	if err := speakFor(t.Context(), c, out, 101, "ABC-12 is ready.", 400*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	// The next speech begins once this one has ended, as a voice's next
+	// answer does: audio queued on the input before its end goes on the same
+	// speech.
+	waitEnded(t, out, log, 0)
+	cutCtx, cut := context.WithCancel(t.Context())
+	go func() {
+		for cutCtx.Err() == nil {
+			if s := log.snapshot().spoken; len(s) == 2 && !s[1].Played.IsZero() {
+				out.Cancel(audio.InputVoice)
+				cut()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	if err := speakFor(cutCtx, c, out, 102, "The build is green, and the tap is merged.", 3*time.Second); err == nil {
+		t.Fatal("the cut speech played to its end")
+	}
+	cut()
+	// A speech the speaker never ended reads as cut too: the log must have
+	// the cut speech's own end, and keep it as a cut.
+	waitEnded(t, out, log, 1)
+	c.emit(voice.TalkEvent{Kind: voice.Said, Text: "Anything else?", Speech: 103, At: time.Now()})
+	if err := conv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := <-read; n != 7 {
+		t.Errorf("the loop read %d events, and the voice emitted 7", n)
+	}
+	out.FlushSpeech()
+
+	type kept struct{ text, state string }
+	var got []kept
+	for _, s := range log.snapshot().spoken {
+		got = append(got, kept{s.Text, s.state()})
+	}
+	want := []kept{{"ABC-12 is ready.", "played"}, {"The build is green, and the tap is merged.", "cut"}, {"Anything else?", "never played"}}
+	if !slices.Equal(got, want) {
+		t.Errorf("kept %+v, want %+v", got, want)
+	}
+}
+
+// waitEnded waits until log holds the end of its speech i, delivering the
+// output's queued speech events meanwhile.
+func waitEnded(t *testing.T, out *audio.Output, log *replayLog, i int) {
+	t.Helper()
+	for s := log.snapshot().spoken; len(s) <= i || !s[i].Ended; s = log.snapshot().spoken {
+		if t.Context().Err() != nil {
+			t.Fatalf("speech %d never ended", i+1)
+		}
+		out.FlushSpeech()
+		time.Sleep(10 * time.Millisecond)
 	}
 }
