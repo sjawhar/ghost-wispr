@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -66,7 +67,8 @@ func (l *alsaLoopback) release() {
 // capture gate, the recorder's tee (which records nothing: no session of it
 // starts), the live transcription and the voice's tap, as main wires them
 // (startMicPipeline). Its log lines, the live transcription's among them, go
-// to logf, the replay's redacted output.
+// to the replay's redacted output: logf for the loops and the resilient
+// client, live for the transcript callback and its sockets.
 type replayCapture struct {
 	live   *transcribe.ResilientClient
 	loops  sync.WaitGroup
@@ -80,7 +82,7 @@ type replayCapture struct {
 // keeper (the session's transcript) and listener (the loop), and into tap.
 // It refuses a config with no key for live transcription: the voice wakes
 // only on what it transcribes.
-func startReplayCapture(ctx context.Context, store interface{ Get() config.Config }, gate *captureGate, loopback replayLoopback, card string, tap *voice.Tap, keeper *transcriptKeeper, listener voiceListener, projects []string, scratch string, logf func(string, ...any)) (*replayCapture, error) {
+func startReplayCapture(ctx context.Context, store interface{ Get() config.Config }, gate *captureGate, loopback replayLoopback, card string, tap *voice.Tap, keeper *transcriptKeeper, listener voiceListener, projects []string, scratch string, logf func(string, ...any), live *slog.Logger) (*replayCapture, error) {
 	cfg := store.Get()
 	if cfg.LiveTranscriptionKey() == "" {
 		return nil, errors.New("the voice wakes on the live transcription: transcription.model's provider has no key")
@@ -117,7 +119,7 @@ func startReplayCapture(ctx context.Context, store interface{ Get() config.Confi
 		current := store.Get()
 		return liveTranscriptionOptions(&current, rate, projects)
 	}
-	callback := transcriptCallback{manager: keeper, voice: listener, stamp: gate.voiceStamp}
+	callback := transcriptCallback{manager: keeper, voice: listener, stamp: gate.voiceStamp, logger: live}
 	c.live = newLiveTranscription(captureCtx, liveTranscriptionCredential(store), liveTranscriptionClientOptions(&cfg), optsFor, liveTranscriptionConfig(&cfg, rate), callback, newWarningsRegistry(), nil, logf)
 	wait := func(d time.Duration) { gate.sleepUnlessPaused(captureCtx, d) }
 	startMicMonitoring(captureCtx, &c.loops, gate, mic, recorder, c.live, tap, wait, logf, nil)

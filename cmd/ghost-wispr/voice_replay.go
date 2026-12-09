@@ -350,7 +350,7 @@ type playedRun struct {
 func (p *playedRun) play(ctx context.Context, rc *replayRigConfig, run *replayRun, stderr io.Writer) error {
 	log := &replayLog{}
 	rc.log = log
-	rc.logger = logging.New(stderr, slog.LevelWarn)
+	rc.logger, rc.live = logging.New(stderr, slog.LevelWarn), logging.New(stderr, slog.LevelInfo)
 	rig, err := newReplayRig(ctx, rc)
 	if err != nil {
 		return err

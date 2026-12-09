@@ -53,7 +53,10 @@ type replayRig struct {
 	logf func(string, ...any)
 }
 
-// replayRigConfig is what a rig is built from.
+// replayRigConfig is what a rig is built from. logger, live and logf write
+// to the replay's redacted output: logger the warnings of the rig's clients,
+// live the live transcription's callback and socket lines, open and close
+// included, and logf the rig's own lines.
 type replayRigConfig struct {
 	store   interface{ Get() config.Config }
 	engine  string
@@ -62,6 +65,7 @@ type replayRigConfig struct {
 	dbPath  string
 	deps    *replayDeps
 	logger  *slog.Logger
+	live    *slog.Logger
 	log     *replayLog
 	logf    func(string, ...any)
 }
@@ -153,7 +157,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 	r.sessions.started, r.sessions.ended = r.loop.SessionStarted, r.loop.SessionEnded
 	r.room = audio.NewOutput(audio.OutputConfig{Device: rc.card, Open: r.loopback.Playback})
 	keeper := &transcriptKeeper{store: store, log: rc.log, session: r.sessions.settled, logf: rc.logf}
-	if r.capture, err = startReplayCapture(ctx, rc.store, gate, r.loopback, rc.card, tap, keeper, r.loop, projects, rc.scratch, rc.logf); err != nil {
+	if r.capture, err = startReplayCapture(ctx, rc.store, gate, r.loopback, rc.card, tap, keeper, r.loop, projects, rc.scratch, rc.logf, rc.live); err != nil {
 		return nil, err
 	}
 	return r, nil
