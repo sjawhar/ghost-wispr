@@ -5428,8 +5428,10 @@ expect_no_line wake-frozen 'PASS: wake-sound: no call passed'
 expect_restored wake-frozen
 if floor_decided wake-frozen-floor; then
   expect_rc wake-frozen-floor 1
-  expect_line wake-frozen-floor 'FAIL: wake-sound: a call took '
-  expect_between "wake-frozen-floor: the FAIL's early bound, the true delay 600 ms" "$(late_wake_fail wake-frozen-floor)" 401 600
+  # The anchors bound the chime within 271 ms of its true 600 ms, so the early bound can be under the
+  # 400 ms a call may take and over the 300 ms median: either FAIL, as wake-median-slow-read's.
+  expect_either_line wake-frozen-floor 'FAIL: wake-sound: median ' 'FAIL: wake-sound: a call took '
+  expect_between "wake-frozen-floor: the FAIL's early bound, the true delay 600 ms" "$(late_wake_fail wake-frozen-floor)" 301 600
 else
   expect_rc wake-frozen-floor 2
   expect_no_line wake-frozen-floor 'FAIL: wake-sound: '
