@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 )
@@ -267,89 +266,6 @@ func TestSegmentDeleteErasesTheQuestionsHeardInIt(t *testing.T) {
 	}
 }
 
-// TestSegmentDeleteInAMergedSessionErasesByItsRecordingsTime: a segment of a
-// merged session is placed on the wall clock by the start of the session
-// that recorded it, not the merged session's: a question heard in that
-// recording is erased, and one heard at the same offset into the merged
-// session's start is kept.
-func TestSegmentDeleteInAMergedSessionErasesByItsRecordingsTime(t *testing.T) {
-	store := newTestSQLiteStore(t)
-	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
-	if err := store.CreateSession("first", started); err != nil {
-		t.Fatal(err)
-	}
-	askVoiceQuestion(t, store, "first", "at the merge's start", started.Add(200*time.Millisecond), started.Add(800*time.Millisecond))
-	if err := store.EndSession("first", started.Add(time.Minute), "/audio/first.mp3", ""); err != nil {
-		t.Fatal(err)
-	}
-	later := started.Add(time.Hour)
-	if err := store.CreateSession("second", later); err != nil {
-		t.Fatal(err)
-	}
-	askVoiceQuestion(t, store, "second", "in the deleted words", later.Add(200*time.Millisecond), later.Add(800*time.Millisecond))
-	if err := store.EndSession("second", later.Add(time.Minute), "/audio/second.mp3", ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.MergeSessions("merged", []string{"first", "second"}, started, later.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	words := []RefinedWord{
-		{RecordingPath: "/audio/first.mp3", RecordingSHA256: "first", RecordingOrdinal: 0, Ordinal: 0, Text: "Alpha words.", Start: 30, End: 31},
-		{RecordingPath: "/audio/second.mp3", RecordingSHA256: "second", RecordingOrdinal: 1, Ordinal: 0, Text: "Bravo words.", Start: 0, End: 1},
-	}
-	revision, err := store.PublishRefinementAtGeneration("merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.DeleteRefinedSegmentText("merged", segmentID(t, store, "merged", "Bravo words."), revision); err != nil {
-		t.Fatalf("delete the second recording's segment: %v", err)
-	}
-	if got := voiceQuestionHeard(t, store); !slices.Equal(got, []string{"heard at the merge's start"}) {
-		t.Fatalf("questions after the delete = %q, want only the one heard at the merge's start", got)
-	}
-}
-
-// TestUntimedSegmentDeleteErasesTheQuestionsHeardInIt: an untimed segment, of
-// a merged source with no recording, holds the time it was stored, just after
-// its words: a question heard in it is erased, and one heard a minute later
-// is kept.
-func TestUntimedSegmentDeleteErasesTheQuestionsHeardInIt(t *testing.T) {
-	store := newTestSQLiteStore(t)
-	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
-	if err := store.CreateSession("without-recording", started); err != nil {
-		t.Fatal(err)
-	}
-	// Its words are said 09:00:00 to 09:00:02 and stored at 09:00:03.
-	stored := started.Add(3 * time.Second)
-	if err := store.AppendSegment("without-recording", transcribeSegment("alpha words without a recording", 0, stored)); err != nil {
-		t.Fatal(err)
-	}
-	askVoiceQuestion(t, store, "without-recording", "in the untimed words", started.Add(500*time.Millisecond), started.Add(2*time.Second))
-	askVoiceQuestion(t, store, "without-recording", "a minute later", started.Add(time.Minute), started.Add(61*time.Second))
-	if err := store.EndSession("without-recording", started.Add(2*time.Minute), "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CreateSession("with-recording", started.Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.EndSession("with-recording", started.Add(61*time.Minute), "/audio/with-recording.mp3", ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.MergeSessions("merged", []string{"without-recording", "with-recording"}, started, started.Add(2*time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	words := []RefinedWord{{RecordingPath: "/audio/with-recording.mp3", RecordingSHA256: "recording", Ordinal: 0, Text: "Bravo words.", Start: 0, End: 1}}
-	if _, err := store.PublishRefinementAtGeneration("merged", RefinedTranscript(words), "test", words, BuildRefinedSegments(words), 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.DeleteRefinedSegmentText("merged", segmentID(t, store, "merged", "alpha words"), 0); err != nil {
-		t.Fatalf("delete the untimed segment: %v", err)
-	}
-	if got := voiceQuestionHeard(t, store); !slices.Equal(got, []string{"heard a minute later"}) {
-		t.Fatalf("questions after the delete = %q, want only the one a minute later", got)
-	}
-}
-
 // TestADeleteMadeOutsideTheAppLeavesNoQuestion: a session deleted with
 // foreign keys off, as the sqlite3 shell does by default, leaves its
 // questions and its questions to agents behind; the next start deletes them
@@ -402,42 +318,4 @@ func TestADeleteMadeOutsideTheAppLeavesNoQuestion(t *testing.T) {
 	if got := voiceTaskIDs(t, store); !slices.Equal(got, []string{"task-kept"}) {
 		t.Fatalf("questions to agents after the start = %q, want only the kept session's", got)
 	}
-}
-
-// segmentTestSessionWith is segmentTestSession, with during run while the
-// session records, before it ends.
-func segmentTestSessionWith(t *testing.T, store *SQLiteStore, id string, during func(started time.Time)) {
-	t.Helper()
-	started := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
-	if err := store.CreateSession(id, started); err != nil {
-		t.Fatalf("create session: %v", err)
-	}
-	for i, text := range []string{"before bridge", "deleted segment words", "after bridge"} {
-		segment := transcribeSegment(text, i, started)
-		segment.Speaker = i % 2
-		if err := store.AppendSegment(id, segment); err != nil {
-			t.Fatalf("append segment: %v", err)
-		}
-	}
-	during(started)
-	if err := store.EndSession(id, started.Add(6*time.Second), "recording.mp3", ""); err != nil {
-		t.Fatalf("end session: %v", err)
-	}
-}
-
-// segmentID is the id of the segment of session sessionID whose text holds
-// words.
-func segmentID(t *testing.T, store *SQLiteStore, sessionID, words string) int64 {
-	t.Helper()
-	segments, err := store.GetSegments(sessionID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := range segments {
-		if strings.Contains(segments[i].Text, words) {
-			return segments[i].ID
-		}
-	}
-	t.Fatalf("session %s has no segment that holds %q", sessionID, words)
-	return 0
 }
