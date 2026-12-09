@@ -1,6 +1,7 @@
-// Package tts holds the streaming text-to-speech engines on the provider and
-// model the tts role names (NewEngine), which POST /api/tts/speak and the
-// voice's read-back speak through (internal/tts.EngineProvider).
+// Package tts is the unit's text-to-speech: the streaming engines on the
+// provider and model the tts role names (NewEngine), the EngineProvider
+// that collects an engine's speech into one clip, for POST /api/tts/speak and
+// the voice's read-back, and the Orchestrator that plays it.
 package tts
 
 import (

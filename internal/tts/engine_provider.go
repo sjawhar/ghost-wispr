@@ -9,7 +9,6 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/llm"
 	"github.com/sjawhar/ghost-wispr/internal/providers"
-	voicetts "github.com/sjawhar/ghost-wispr/internal/voice/tts"
 )
 
 // maxEngines bounds the engines an EngineProvider holds: a request may name
@@ -17,10 +16,9 @@ import (
 const maxEngines = 16
 
 // EngineProvider is the tts role as a Provider: it speaks the role's model
-// through the streaming engines (voicetts.NewEngine),
-// collecting an engine's PCM into one SpeechResponse. It builds one engine
-// for each voice a request names, once, and speaks a request that names
-// none in tts.voice.
+// through the streaming engines (NewEngine), collecting an engine's PCM into
+// one SpeechResponse. It builds one engine for each voice a request names,
+// once, and speaks a request that names none in tts.voice.
 type EngineProvider struct {
 	provider *providers.Provider
 	model    string
@@ -28,7 +26,7 @@ type EngineProvider struct {
 	maxLen   int
 
 	mu      sync.Mutex
-	engines map[string]voicetts.Voiced // by the voice asked for
+	engines map[string]Voiced // by the voice asked for
 }
 
 // NewEngineProvider returns the Provider of the tts role: model, as p names
@@ -42,7 +40,7 @@ func NewEngineProvider(p *providers.Provider, model, voice string, maxLength int
 		model:    strings.TrimSpace(model),
 		voice:    strings.TrimSpace(voice),
 		maxLen:   DefaultMaxTextLength,
-		engines:  map[string]voicetts.Voiced{},
+		engines:  map[string]Voiced{},
 	}
 	if maxLength > 0 {
 		e.maxLen = maxLength
@@ -78,7 +76,7 @@ func (e *EngineProvider) Synthesize(ctx context.Context, req SpeechRequest) (*Sp
 		return nil
 	}
 	model := engine.Model()
-	if reporter, ok := engine.(voicetts.ModelReporter); ok {
+	if reporter, ok := engine.(ModelReporter); ok {
 		reported, err := reporter.StreamModel(ctx, req.Text, collect)
 		if err != nil {
 			return nil, err
@@ -94,7 +92,7 @@ func (e *EngineProvider) Synthesize(ctx context.Context, req SpeechRequest) (*Sp
 	}
 	pcm = pcm[:len(pcm)-len(pcm)%frame]
 	if len(pcm) == 0 {
-		return nil, fmt.Errorf("tts: %s: %w", e.provider.Name, voicetts.ErrNoAudio)
+		return nil, fmt.Errorf("tts: %s: %w", e.provider.Name, ErrNoAudio)
 	}
 	samples := int64(len(pcm) / frame)
 	return &SpeechResponse{
@@ -108,13 +106,13 @@ func (e *EngineProvider) Synthesize(ctx context.Context, req SpeechRequest) (*Sp
 
 // engine returns the engine of voice, built the first time it is asked for.
 // When maxEngines are held, it drops one, never tts.voice's.
-func (e *EngineProvider) engine(voice string) (voicetts.Voiced, error) {
+func (e *EngineProvider) engine(voice string) (Voiced, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if engine, ok := e.engines[voice]; ok {
 		return engine, nil
 	}
-	engine, err := voicetts.NewEngine(e.provider, e.model, voice)
+	engine, err := NewEngine(e.provider, e.model, voice)
 	if err != nil {
 		return nil, err
 	}
