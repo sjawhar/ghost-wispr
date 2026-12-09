@@ -296,7 +296,7 @@ func (o *Orchestrator) replaceFolder(ctx context.Context, ownerID string, genera
 		if !own {
 			folderRecordings = recordingsInFolder(recordings, target.existing, target.rows)
 		}
-		if target.files, _, err = replacementFiles(ownerID, &target.session, folderRecordings, o.store); err != nil {
+		if target.files, _, err = replacementFiles(&target.session, folderRecordings, o.store); err != nil {
 			return fmt.Errorf("build replacements for session %s: %w", target.session.ID, err)
 		}
 	}
@@ -455,8 +455,8 @@ func (o *Orchestrator) deleteReplacedFiles(ctx context.Context, ownerID string, 
 	return nil
 }
 
-func replacementFiles(ownerID string, sess *storage.Session, recordings []string, checksums interface {
-	LatestRecordingSHA256(sessionID, recording string) (string, bool, error)
+func replacementFiles(sess *storage.Session, recordings []string, checksums interface {
+	LatestRecordingSHA256(recording string) (string, bool, error)
 }) ([]SyncFile, string, error) {
 	syncSession := toSyncSession(sess)
 	summary, transcript := renderDocuments(&syncSession, nil)
@@ -472,7 +472,7 @@ func replacementFiles(ownerID string, sess *storage.Session, recordings []string
 		if err != nil {
 			return nil, "", fmt.Errorf("hash spliced recording %s: %w", recording, err)
 		}
-		expected, cut, err := checksums.LatestRecordingSHA256(ownerID, recording)
+		expected, cut, err := checksums.LatestRecordingSHA256(recording)
 		if err != nil {
 			return nil, "", fmt.Errorf("read latest cut hash for recording %s: %w", recording, err)
 		}
