@@ -1,18 +1,23 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/api/drive/v3"
 
+	"github.com/sjawhar/ghost-wispr/internal/erase"
 	recordingname "github.com/sjawhar/ghost-wispr/internal/recording"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
@@ -288,6 +293,196 @@ func TestARemovedRecordingIsReadFromDrive(t *testing.T) {
 		u.session(t, "S2", at, audioPath)
 		if _, why := u.roomAudioOf(t, "S2", nil); !strings.Contains(why, "neither on the unit nor in a Drive folder") {
 			t.Fatalf("refused with %q, want it said that the recording is kept neither on the unit nor in a Drive folder", why)
+		}
+	})
+}
+
+// keptDownload is Drive in the erase test: each recording it downloads, it
+// holds open, as a reader of the device's blocks could, so the test reads
+// what the replay left in the file's blocks once its name is gone.
+type keptDownload struct {
+	*deletionDriveFake
+	held []*os.File
+}
+
+func (d *keptDownload) DownloadRecording(ctx context.Context, folder, name, destination string) error {
+	if err := d.deletionDriveFake.DownloadRecording(ctx, folder, name, destination); err != nil {
+		return err
+	}
+	f, err := os.Open(destination)
+	if err != nil {
+		return err
+	}
+	d.held = append(d.held, f)
+	return nil
+}
+
+// heldFile is a file of the replay's scratch folder, held open by the test
+// from while the replay ran, by its path under the folder.
+type heldFile struct {
+	name string
+	f    *os.File
+}
+
+// holdScratch opens every regular file of the replay's scratch folders
+// under tmp (TMPDIR), as a reader of the device's blocks could, so the test
+// can read what the replay left in each once its name is gone.
+func holdScratch(tmp string) []heldFile {
+	var held []heldFile
+	roots, _ := filepath.Glob(filepath.Join(tmp, "ghost-wispr-replay-*"))
+	for _, root := range roots {
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || !d.Type().IsRegular() {
+				return nil
+			}
+			if f, err := os.Open(path); err == nil {
+				rel, _ := filepath.Rel(root, path)
+				held = append(held, heldFile{name: rel, f: f})
+			}
+			return nil
+		})
+	}
+	return held
+}
+
+// TestTheReplayErasesEveryFileOfItsScratchFolder fails if a file the
+// replay made in its scratch folder, a recording it read from Drive or a
+// run's scratch ledger (which holds the meeting's words), its write-ahead
+// log included, is only unlinked, its bytes left in the file's blocks: each
+// must be overwritten with zeros and flushed before it goes (internal/erase),
+// after a replay that played to its end, one stopped part way (an
+// interrupt), and one that stopped before anything played; and the scratch
+// folder must be gone. The unit's own recording, which the replay plays from
+// its audio folder, must be left whole: the control. The instrument's
+// control: erase.Remove on a file reads as zeros through a descriptor held
+// open on it.
+func TestTheReplayErasesEveryFileOfItsScratchFolder(t *testing.T) {
+	_, recognizerURL := startFakeRecognizer(t)
+	playThrough := loopCorpusAccepting(t, map[string]any{"say_nothing": true})
+	stopBefore := writeJSON(t, "corpus.json", map[string]any{"requests": []any{
+		map[string]any{"id": "1", "session": loopSession, "from": loopSegments()[1].Timestamp, "to": loopSegments()[1].Timestamp, "said": loopQuestion, "outcomes": []any{}},
+	}})
+	for _, c := range []struct {
+		name      string
+		fromDrive bool
+		corpus    string
+		played    bool // the voice opens, and the test holds the scratch's files then
+		interrupt bool // the replay is stopped once the test holds them
+	}{
+		{"a replay played to its end", true, playThrough, true, false},
+		{"a replay stopped part way", true, playThrough, true, true},
+		{"a replay stopped before anything played", true, stopBefore, false, false},
+		{"control: the unit's own recording", false, stopBefore, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			configPath, dir, _, saved := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
+			raw, err := os.ReadFile(saved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmp := t.TempDir()
+			t.Setenv("TMPDIR", tmp)
+			ctx, interrupt := context.WithCancel(t.Context())
+			defer interrupt()
+			var mu sync.Mutex
+			var held []heldFile
+			v := &replayTestVoice{script: func(*replayTestConversation) {
+				// The meeting's question is in the ledger once the voice
+				// opens on it.
+				time.Sleep(300 * time.Millisecond)
+				mu.Lock()
+				held = holdScratch(tmp)
+				mu.Unlock()
+				if c.interrupt {
+					interrupt()
+				}
+			}}
+			deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of, speak: &replayTestSpeaker{}}
+			download := &keptDownload{deletionDriveFake: &deletionDriveFake{}}
+			var own *os.File
+			if c.fromDrive {
+				name := recordingname.FileName(saved)
+				download.files, download.downloads = []*drive.File{{Name: name, MimeType: "audio/wav"}}, map[string][]byte{name: raw}
+				deps.openDrive = func(context.Context) (deletionRecordingSource, error) { return download, nil }
+				if err := os.Remove(saved); err != nil {
+					t.Fatal(err)
+				}
+				unit, err := storage.NewSQLiteStore(filepath.Join(dir, "ghost-wispr.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := unit.DB().Exec(`UPDATE sessions SET audio_path = '', audio_removed_at = ?, gdrive_folder_id = 'folder-1', sync_state = ?, sync_status = ? WHERE id = ?`,
+					loopStart.Add(time.Hour).Format(time.RFC3339Nano), storage.SyncStateSynced, storage.SyncSynced, loopSession); err != nil {
+					t.Fatal(err)
+				}
+				if err := unit.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else if own, err = os.Open(saved); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr cliOutput
+			code := runVoiceReplay(ctx, []string{"--session", loopSession, "--corpus", c.corpus, "--engine", "gptlive", "--backend-model", "gpt-6-luna", "--dry-run-acts"}, configPath, deps, &stdout, &stderr)
+			t.Logf("exit %d", code)
+			mu.Lock()
+			files := slices.Clone(held)
+			mu.Unlock()
+			for _, f := range download.held {
+				files = append(files, heldFile{name: "the Drive download " + filepath.Base(f.Name()), f: f})
+			}
+			defer func() {
+				for _, h := range files {
+					_ = h.f.Close()
+				}
+			}()
+			var names []string
+			for _, h := range files {
+				names = append(names, h.name)
+			}
+			switch {
+			case c.fromDrive && len(download.held) != 1:
+				t.Fatalf("the replay downloaded %d recordings, want 1\nstderr %s", len(download.held), stderr.String())
+			case c.played && (!slices.Contains(names, filepath.Join("run-1", "ledger.db")) || !slices.Contains(names, filepath.Join("run-1", "ledger.db-wal"))):
+				t.Fatalf("the test held %q of the scratch folder; want the run's ledger and its write-ahead log among them\nstderr %s", names, stderr.String())
+			}
+			for _, h := range files {
+				left, err := io.ReadAll(io.NewSectionReader(h.f, 0, 1<<40))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rest := bytes.Trim(left, "\x00"); len(rest) != 0 {
+					t.Errorf("the scratch file %s holds %d of its %d bytes not zero once it is gone; want it overwritten with zeros", h.name, len(rest), len(left))
+				}
+			}
+			if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
+				t.Errorf("the replay left %v in its temporary folder (%v)", left, err)
+			}
+			if own != nil {
+				defer func() { _ = own.Close() }()
+				if left, err := io.ReadAll(own); err != nil || !bytes.Equal(left, raw) {
+					t.Errorf("the unit's own recording changed (%v): the replay erased or rewrote a recording it did not make", err)
+				}
+				if _, err := os.Stat(saved); err != nil {
+					t.Errorf("the unit's own recording is gone: %v", err)
+				}
+			}
+		})
+	}
+	t.Run("the instrument: erase.Remove reads as zeros through a held descriptor", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "copy.wav")
+		if err := os.WriteFile(path, markedRecording(time.Second, loopRate), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+		if err := erase.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if left, err := io.ReadAll(f); err != nil || len(left) == 0 || len(bytes.Trim(left, "\x00")) != 0 {
+			t.Fatalf("erase.Remove left %d bytes, not all zero (%v)", len(left), err)
 		}
 	})
 }

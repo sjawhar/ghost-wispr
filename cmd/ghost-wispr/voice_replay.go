@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"unicode"
 
 	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/erase"
 	"github.com/sjawhar/ghost-wispr/internal/logging"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
@@ -145,8 +147,8 @@ func voiceRuns(opts *replayOptions, cfg *config.Config) []voiceRun {
 // requests are useful, or when it cannot run; and 2 on wrong arguments, a
 // corpus it refuses and a session whose recording it cannot play included.
 // It prints no secret of the config's, and leaves nothing behind: the
-// recordings it read from Drive and its scratch ledger go with its scratch
-// folder.
+// recordings it read from Drive and its scratch ledger are erased with its
+// scratch folder (removeScratch), on every way out.
 func runVoiceReplay(ctx context.Context, args []string, configPath string, deps *replayDeps, stdout, stderr io.Writer) int {
 	if deps == nil {
 		deps = &replayDeps{}
@@ -241,7 +243,7 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 	if err != nil {
 		return fail(err)
 	}
-	defer func() { _ = os.RemoveAll(scratch) }()
+	defer removeScratch(scratch, stderr)
 	// The recordings read from Drive go into a folder of the scratch's own,
 	// which goes with it.
 	env := &roomEnv{dbPath: dbPath, audioDir: cfg.AudioDir, scratch: filepath.Join(scratch, "recordings"), openDrive: deps.openDrive}
@@ -327,6 +329,27 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 	return printReplay(out, doc, opts.json, opts.minUseful)
 }
 
+// removeScratch erases each file of the replay's scratch folder, the
+// recordings it read from Drive and its runs' ledgers, each a copy the
+// replay made of a meeting's audio or words, as the unit erases a recording
+// it removes (erase.Remove: overwritten with zeros and flushed, then
+// removed), and then removes the folder. Nothing outside it is touched: the
+// unit's own recordings play from its audio folder. A file it cannot erase
+// is named on errw, and removed with the folder all the same.
+func removeScratch(scratch string, errw io.Writer) {
+	_ = filepath.WalkDir(scratch, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if err := erase.Remove(path); err != nil {
+				_, _ = fmt.Fprintf(errw, "voice replay: erase %s: %v\n", path, err)
+			}
+		}
+		return nil
+	})
+	if err := os.RemoveAll(scratch); err != nil {
+		_, _ = fmt.Fprintf(errw, "voice replay: remove the scratch folder: %v\n", err)
+	}
+}
+
 // playedRun is one run's playback of the sessions, one after the other,
 // through a rig of its own: what it planned and played, and what the rig
 // kept.
@@ -355,7 +378,7 @@ func (p *playedRun) play(ctx context.Context, rc *replayRigConfig, run *replayRu
 	if err != nil {
 		return err
 	}
-	defer func() { _ = rig.store.Close() }()
+	defer rig.closeLedger()
 	run.Voice = rig.voice
 	p.plans = map[string]*replayPlan{}
 	for _, session := range p.sessions {

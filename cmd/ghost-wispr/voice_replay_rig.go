@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/erase"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
@@ -38,6 +40,7 @@ const replayRoomInput = "room"
 // live transcription gave of them and their voice record.
 type replayRig struct {
 	store    *storage.SQLiteStore
+	ledger   string // the store's file
 	unitDB   *sql.DB
 	log      *replayLog
 	sessions replaySessions
@@ -75,15 +78,16 @@ type replayRigConfig struct {
 // before the first session plays.
 func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err error) {
 	cfg := rc.store.Get()
-	store, err := storage.NewSQLiteStore(filepath.Join(rc.scratch, "ledger.db"))
+	ledger := filepath.Join(rc.scratch, "ledger.db")
+	store, err := storage.NewSQLiteStore(ledger)
 	if err != nil {
 		return nil, fmt.Errorf("open a scratch ledger: %w", err)
 	}
-	r := &replayRig{store: store, log: rc.log, loopback: rc.deps.loopback, logf: rc.logf}
+	r := &replayRig{store: store, ledger: ledger, log: rc.log, loopback: rc.deps.loopback, logf: rc.logf}
 	defer func() {
 		if err != nil {
 			r.close()
-			_ = store.Close()
+			r.closeLedger()
 		}
 	}()
 	// Each entry the log keeps names the recorder session that played then.
@@ -164,6 +168,30 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		return nil, err
 	}
 	return r, nil
+}
+
+// closeLedger closes the run's scratch ledger, which holds the meeting's
+// words, and erases what SQLite removes itself as it closes: its write-ahead
+// log and its shared memory, which SQLite unlinks plainly, are overwritten
+// with zeros through descriptors opened before the close (erase.Zero). What
+// stays in the scratch folder, the ledger itself among it, removeScratch
+// erases.
+func (r *replayRig) closeLedger() {
+	var held []*os.File
+	for _, name := range []string{r.ledger + "-wal", r.ledger + "-shm"} {
+		if f, err := os.OpenFile(name, os.O_RDWR, 0); err == nil {
+			held = append(held, f)
+		}
+	}
+	if err := r.store.Close(); err != nil {
+		r.logf("close the scratch ledger: %v", err)
+	}
+	for _, f := range held {
+		if err := erase.Zero(f); err != nil {
+			r.logf("erase the scratch ledger's %s: %v", filepath.Base(f.Name()), err)
+		}
+		_ = f.Close()
+	}
 }
 
 // replayVoice is the voice engine names, built from cfg as the unit builds
