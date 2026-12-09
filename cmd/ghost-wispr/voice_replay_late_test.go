@@ -152,6 +152,38 @@ func TestTheLateAnswerCountFindsAPlantedLateAnswer(t *testing.T) {
 	}
 }
 
+// TestAJudgeTieWithNoAskedIsNoTie fails if the judge's tie of a speech that
+// leaves out "asked", whether its exchange's words asked for the earlier
+// answer it gives, is read as unasked: the late-answer count would then be a
+// number the judge never gave. The count must be UNKNOWN, as with any other
+// answer of the judge's it cannot use. Its controls, "asked" false and true,
+// count 1 and 0.
+func TestAJudgeTieWithNoAskedIsNoTie(t *testing.T) {
+	answer := "The tap ships on Friday."
+	for _, c := range []struct {
+		name, ties string
+		count      int // -1: UNKNOWN
+	}{
+		{"no asked", `{"speeches": [{"speech": 1, "answers": [1]}]}`, -1},
+		{"control: asked false", `{"speeches": [{"speech": 1, "answers": [1], "asked": false}]}`, 1},
+		{"control: asked true", `{"speeches": [{"speech": 1, "answers": [1], "asked": true}]}`, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			run := &replayRun{Engine: config.VoiceEngineGPTLive}
+			run.countLateAnswers(t.Context(), lateLog(true, played(1, 41, answer, 22*time.Second)), lateRecord("Wispr, what is new on ABC-12?"), &replayJudge{client: &judgeClient{answer: c.ties}})
+			late := run.LateAnswers
+			switch {
+			case c.count < 0 && late.Count != nil:
+				t.Errorf("the count is %d; want UNKNOWN, the judge never said whether exchange 2 asked for it", *late.Count)
+			case c.count < 0 && !strings.Contains(late.Unknown, "asked"):
+				t.Errorf("the count is UNKNOWN for %q; want it to say the judge left out whether the speech was asked for", late.Unknown)
+			case c.count >= 0 && (late.Count == nil || *late.Count != c.count):
+				t.Errorf("the count is %v (%s); want %d", late.Count, late.Unknown, c.count)
+			}
+		})
+	}
+}
+
 // lateThroughTheLoop replays a session whose room says phrases (two
 // wakes), on a voice that keeps its session (keeps) or opens one for each
 // exchange; the voice speaks once exchange 2 opens: on the kept session the
