@@ -3,6 +3,7 @@ package dgagent_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -92,6 +93,7 @@ type integrationTools struct {
 	mu       sync.Mutex
 	run      chan tools.Call
 	releases map[string]chan tools.Result
+	hooks    *tools.ActHooks // the loop's act runner hooks, once it set them
 }
 
 func newIntegrationTools() *integrationTools {
@@ -120,11 +122,28 @@ func (s *integrationTools) Run(ctx context.Context, c tools.Call) tools.Result {
 		return tools.Result{Status: tools.StatusCancelled}
 	}
 }
-func (*integrationTools) Heard(string, time.Time)    {}
-func (*integrationTools) Busy() bool                 { return false }
-func (*integrationTools) Sending() bool              { return false }
-func (*integrationTools) SetActHooks(tools.ActHooks) {}
-func (*integrationTools) Cancel(string)              {}
+func (*integrationTools) Heard(string, time.Time) {}
+func (*integrationTools) Busy() bool              { return false }
+func (*integrationTools) Sending() bool           { return false }
+func (s *integrationTools) SetActHooks(h tools.ActHooks) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hooks = &h
+}
+
+// actHooks is the hooks the loop gave the act runner for the exchange.
+func (s *integrationTools) actHooks(t *testing.T) tools.ActHooks {
+	t.Helper()
+	var h *tools.ActHooks
+	integrationEventually(t, "the loop to give the act runner its hooks", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		h = s.hooks
+		return h != nil
+	})
+	return *h
+}
+func (*integrationTools) Cancel(string) {}
 
 type integrationVoice struct {
 	*dgagent.Agent
@@ -391,38 +410,72 @@ func TestAReplyGoesInWithUpdatePrompt(t *testing.T) {
 // the History messages, 25,000 characters in all.
 const contextLimit = 25000
 
+// fillSeed has the room say enough in the last two minutes to fill the
+// seed's share of the context.
+func (r *integrationRig) fillSeed() {
+	for i := range 30 {
+		r.hear(fmt.Sprintf("ROOM-%02d %s", i, strings.Repeat("talk ", 200)))
+	}
+}
+
+// barrier has the agent call a function and the loop answer it: the frames
+// the session sent before the response have all come once it has.
+func (r *integrationRig) barrier(t *testing.T, c *integrationConn, id string) {
+	t.Helper()
+	c.call(id)
+	r.call()
+	r.tools.result(id) <- tools.Result{Output: `{}`, Status: tools.StatusOK}
+	integrationEventually(t, "the barrier's response", func() bool { return c.has(dgagenttest.FunctionCallResponse, id) })
+}
+
+// endExchange waits for c's calls to settle (their answers' words settle in
+// real time), ends the exchange on the loop's clock, and waits for the
+// session, with nothing pending, to close.
+func (r *integrationRig) endExchange(t *testing.T, c *integrationConn) {
+	t.Helper()
+	integrationEventually(t, "the session's calls to settle", func() bool { return c.observed.Pending() == 0 })
+	r.clock.advance(11 * time.Second)
+	select {
+	case <-c.Done():
+	case <-time.After(integrationWait):
+		t.Fatal("the session did not close once its exchange ended with nothing pending")
+	}
+}
+
+// withoutNotes is a seed's saved turns without the notes a full session
+// kept: the room's and the agent's turns alone.
+func withoutNotes(turns []voice.SeedTurn) []voice.SeedTurn {
+	return slices.DeleteFunc(turns, func(turn voice.SeedTurn) bool { return turn.Role != "user" && turn.Role != "assistant" })
+}
+
 // TestAHeldReplyThatDoesNotFitReachesTheNextSession fails if an agent's
 // reply that comes while the session's context is full takes the context
-// Deepgram holds past 25,000 characters, is refused (Envoy would deliver it
-// again and again), is not held in the voice record, or does not reach the
-// next session whole, in its seed's held results, and play on "go ahead".
-// Its control strips the next session's held results: the check must then
-// find the reply missing.
+// Deepgram holds past 25,000 characters, is taken as delivered (Deliver must
+// return the voice's ErrContextFull, so Envoy delivers it again), is not
+// held in the voice record, keeps Envoy delivering it once the full session
+// closed, or does not reach the next session once, whole, in its seed's
+// held results, and play on "go ahead". Its control strips the next
+// session's held results and notes: the check must then find the reply
+// missing.
 func TestAHeldReplyThatDoesNotFitReachesTheNextSession(t *testing.T) {
 	for _, control := range []bool{false, true} {
 		name := "the reply reaches the next session"
 		if control {
-			name = "control: a next session without the held results"
+			name = "control: a next session without the held results or notes"
 		}
 		t.Run(name, func(t *testing.T) {
 			r := newIntegrationRig(t, nil)
-			for i := range 30 { // the last two minutes fill the seed's share
-				r.hear(fmt.Sprintf("ROOM-%02d %s", i, strings.Repeat("talk ", 200)))
-			}
+			r.fillSeed()
 			c := r.wake("check the bridge")
-			reply := "HELD-REPLY-START " + strings.Repeat("The bridge is ready. ", 200) + "HELD-REPLY-END"
-			if err := r.loop.Deliver(context.Background(), &envoy.Message{EventID: "reply-1", SourceSession: "agent-1", Text: reply}); err != nil {
-				t.Fatalf("Deliver = %v, want the reply taken: an error has Envoy deliver it again", err)
+			reply := "HELD-REPLY-START " + strings.Repeat("The bridge is ready. ", 300) + "HELD-REPLY-END"
+			m := &envoy.Message{EventID: "reply-1", SourceSession: "agent-1", Text: reply}
+			if err := r.loop.Deliver(context.Background(), m); !errors.Is(err, dgagent.ErrContextFull) {
+				t.Fatalf("Deliver = %v, want the voice's ErrContextFull: the open session could not take the reply", err)
 			}
 			if !r.held("HELD-REPLY-END") {
 				t.Fatal("the reply was not held in the voice record")
 			}
-			// A call answered after the reply: the frames before its
-			// response have all come.
-			c.call("barrier")
-			r.call()
-			r.tools.result("barrier") <- tools.Result{Output: `{}`, Status: tools.StatusOK}
-			integrationEventually(t, "the barrier's response", func() bool { return c.has(dgagenttest.FunctionCallResponse, "barrier") })
+			r.barrier(t, c, "barrier")
 			c.answer(t, "Checked.")
 			if c.has(dgagenttest.UpdatePrompt, "HELD-REPLY") {
 				t.Fatal("the reply that did not fit went in with UpdatePrompt")
@@ -430,24 +483,152 @@ func TestAHeldReplyThatDoesNotFitReachesTheNextSession(t *testing.T) {
 			if n := c.contextHeld(t); n > contextLimit {
 				t.Fatalf("the session's context holds %d characters, want at most %d", n, contextLimit)
 			}
-			r.clock.advance(11 * time.Second) // the exchange ends
+			r.endExchange(t, c)
+			// Envoy delivers the reply again: no session is open to take it.
+			if err := r.loop.Deliver(context.Background(), m); err != nil {
+				t.Fatalf("Deliver again = %v, want it taken once the full session closed", err)
+			}
 			if control {
-				r.voice.start = func(s *voice.Start) { s.Seed.Held = nil }
+				r.voice.start = func(s *voice.Start) { s.Seed.Held, s.Seed.Turns = nil, withoutNotes(s.Seed.Turns) }
 			}
 			before := r.startsCount()
 			next := r.wake("go ahead")
 			whole := slices.ContainsFunc(next.settings.Agent.Context.Messages, func(m dgagenttest.History) bool { return m.Content == reply })
 			if control {
 				if whole || strings.Contains(string(next.settings.Raw), "HELD-REPLY") {
-					t.Fatal("control: the reply reached a session seeded without the held results, so the check cannot tell how it came")
+					t.Fatal("control: the reply reached a session seeded without the held results or notes, so the check cannot tell how it came")
 				}
 				return
 			}
 			if !whole {
 				t.Fatal("the next session's History lacks the whole held reply")
 			}
+			if strings.Contains(next.settings.Agent.Think[0].Prompt, "HELD-REPLY") {
+				t.Fatal("the next session's prompt holds the reply too: the seed carries it twice")
+			}
 			next.answer(t, "The bridge is ready.")
 			integrationEventually(t, "the answer after go ahead", func() bool { return r.startsCount() > before })
+		})
+	}
+}
+
+// TestAnActSentenceThatDoesNotFitReachesTheNextSession fails if a sentence
+// the act runner tells the voice through the loop (its Tell hook) while the
+// session's context is full reaches Deepgram, takes the context past 25,000
+// characters, is taken as delivered (Tell must return the voice's
+// ErrContextFull), or does not reach the next session's prompt once the full
+// session closed. Its control strips the notes from the next session's seed:
+// the check must then find the sentence missing.
+func TestAnActSentenceThatDoesNotFitReachesTheNextSession(t *testing.T) {
+	sentence := "Wispr said to the room: " + tools.ReadBack(&tools.Act{Kind: "comment", Target: "LINUX-1622"})
+	for _, control := range []bool{false, true} {
+		name := "the sentence reaches the next session"
+		if control {
+			name = "control: a next session without the notes"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newIntegrationRig(t, nil)
+			r.fillSeed()
+			c := r.wake("write a comment on LINUX-1622")
+			tell := r.tools.actHooks(t).Tell
+			// A long sentence that leaves the context 40 characters, fewer
+			// than the act's sentence takes.
+			left := contextLimit - c.contextHeld(t) - 40
+			filler := "FILLER " + strings.Repeat("f", left-2-len("FILLER "))
+			if err := tell(t.Context(), filler); err != nil {
+				t.Fatalf("Tell of a sentence that fits = %v", err)
+			}
+			if err := tell(t.Context(), sentence); !errors.Is(err, dgagent.ErrContextFull) {
+				t.Fatalf("Tell = %v, want the voice's ErrContextFull: the open session could not take the sentence", err)
+			}
+			r.barrier(t, c, "barrier")
+			c.answer(t, "Done.")
+			if !c.has(dgagenttest.UpdatePrompt, "FILLER") || c.has(dgagenttest.UpdatePrompt, "I will comment") {
+				t.Fatalf("the filler went in %v and the sentence %v, want the filler alone", c.has(dgagenttest.UpdatePrompt, "FILLER"), c.has(dgagenttest.UpdatePrompt, "I will comment"))
+			}
+			if n := c.contextHeld(t); n > contextLimit {
+				t.Fatalf("the session's context holds %d characters, want at most %d", n, contextLimit)
+			}
+			r.endExchange(t, c)
+			if control {
+				r.voice.start = func(s *voice.Start) { s.Seed.Turns = withoutNotes(s.Seed.Turns) }
+			}
+			next := r.wake("did it work?")
+			got := strings.Contains(next.settings.Agent.Think[0].Prompt, sentence)
+			if control {
+				if got || strings.Contains(string(next.settings.Raw), "I will comment") {
+					t.Fatal("control: the sentence reached a session seeded without the notes, so the check cannot tell how it came")
+				}
+				return
+			}
+			if !got {
+				t.Fatalf("the next session's prompt lacks the sentence:\n%s", next.settings.Agent.Think[0].Prompt)
+			}
+		})
+	}
+}
+
+// saidRow is the said row of the voice record that holds text, or nil.
+func (r *integrationRig) saidRow(text string) *storage.VoiceItem {
+	rows, err := r.store.VoiceItems("sess-1")
+	if err != nil {
+		return nil
+	}
+	for i := range rows {
+		if rows[i].Kind == "said" && strings.Contains(rows[i].Text, text) {
+			return &rows[i]
+		}
+	}
+	return nil
+}
+
+// TestUnheardAnswerWordsAreHeld fails if the words of an answer the room did
+// not hear, which come once its exchange ended, are recorded as heard: they
+// must be a held result, while the reply the room heard is not. The
+// session's first reply stops with no AgentAudioDone, then the call's
+// response goes, with no sentence after it in the exchange, or with one
+// (Sol's re-review at 48bd222a: the late words joined that sentence's row,
+// recorded heard).
+func TestUnheardAnswerWordsAreHeld(t *testing.T) {
+	for _, sentence := range []bool{false, true} {
+		name := "no sentence after the response"
+		if sentence {
+			name = "a sentence after the response"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newIntegrationRig(t, nil)
+			c := r.wake("check the bridge")
+			c.call("first")
+			r.call()
+			ended := c.observed.count(voice.SpeechEnded)
+			c.ConversationText("assistant", "Let me check.")
+			c.Audio(integrationTone()) // and no AgentAudioDone
+			integrationEventually(t, "the first reply to end at the speaker", func() bool { return c.observed.count(voice.SpeechEnded) > ended })
+			r.tools.result("first") <- tools.Result{Output: `{"status":"ready"}`, Status: tools.StatusOK}
+			integrationEventually(t, "the function response", func() bool { return c.has(dgagenttest.FunctionCallResponse, "first") })
+			if sentence {
+				n := c.observed.count(voice.Said)
+				c.ConversationText("assistant", "One more check.")
+				integrationEventually(t, "the sentence after the response", func() bool { return c.observed.count(voice.Said) > n })
+			}
+			r.clock.advance(11 * time.Second)
+			integrationEventually(t, "the exchange to hold the session's audio", c.observed.isHeld)
+			n := c.observed.count(voice.Said)
+			c.ConversationText("assistant", "The bridge is ready.")
+			c.Audio(integrationTone())
+			c.AgentAudioDone()
+			integrationEventually(t, "the late words", func() bool { return c.observed.count(voice.Said) > n })
+			integrationEventually(t, "the loop to hold the late words", func() bool {
+				return c.has(dgagenttest.UpdatePrompt, "The room has not heard this answer")
+			})
+			r.clock.advance(time.Second)
+			integrationEventually(t, "the late words recorded", func() bool { return r.saidRow("The bridge is ready.") != nil })
+			if heard := r.saidRow("Let me check."); heard == nil || heard.Held {
+				t.Fatalf("the reply the room heard is recorded %+v, want it heard", heard)
+			}
+			if late := r.saidRow("The bridge is ready."); !late.Held {
+				t.Fatalf("the unheard answer is recorded heard: %q", late.Text)
+			}
 		})
 	}
 }

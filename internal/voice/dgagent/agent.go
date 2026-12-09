@@ -51,6 +51,11 @@ var (
 	// ErrUnknownCall is what Answer returns for a call the session does not
 	// wait on: one it never had, or one Deepgram cancelled.
 	ErrUnknownCall = errors.New("no function call waits for that id")
+	// ErrContextFull is what Context returns for an update that would take
+	// the prompt and History Deepgram holds past maxContext. The update is
+	// not sent; the session keeps it, a note of its saved conversation
+	// (Saved), for the next session's seed.
+	ErrContextFull = errors.New("the context Deepgram holds is full; the update waits for the next session")
 )
 
 // DefaultThinkModel is the model that keeps the voice's turns, as

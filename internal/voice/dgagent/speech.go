@@ -67,6 +67,18 @@ func (s *session) replyLocked() *speech {
 	return s.current
 }
 
+// newReplyLocked begins a reply of its own, which takes the agent's audio
+// and words from now on: a reply under way keeps what of its audio it
+// already has, played or dropped. With dropped, its audio is dropped as the
+// reply under way's was: it goes on with the words of a reply the loop held.
+// s.mu is held.
+func (s *session) newReplyLocked(dropped bool) *speech {
+	s.current, s.newWords, s.newAudio = nil, false, false
+	sp := s.replyLocked()
+	sp.dropped = sp.dropped || dropped
+	return sp
+}
+
 // agentAudio takes one binary message of the agent's speech.
 func (s *session) agentAudio(pcm []byte) {
 	s.mu.Lock()
@@ -76,7 +88,12 @@ func (s *session) agentAudio(pcm []byte) {
 		s.mu.Unlock()
 		return
 	}
-	sp := s.replyLocked()
+	var sp *speech
+	if s.newAudio {
+		sp = s.newReplyLocked(false) // a call's answer
+	} else {
+		sp = s.replyLocked()
+	}
 	var stopped []*speech
 	switch {
 	case sp.dropped:
@@ -145,8 +162,11 @@ func (s *session) stopSpeech(sp *speech) {
 }
 
 // HoldAudio drops the agent's audio before the Output while hold is true:
-// the speech that plays is cut, and its words are still reported. The first
-// call lets the speech that waited for it play, or drops it.
+// the speech that plays is cut, and its words are still reported. The words
+// of a reply under way that come once the hold began are a reply of their
+// own (newWords), which the room has not heard; its audio still to come
+// stays dropped. The first call lets the speech that waited for it play, or
+// drops it.
 func (s *session) HoldAudio(hold bool) {
 	s.mu.Lock()
 	if s.ended {
@@ -158,6 +178,9 @@ func (s *session) HoldAudio(hold bool) {
 	var stopped []*speech
 	if hold {
 		stopped = s.dropAllLocked()
+		if s.current != nil {
+			s.newWords = true
+		}
 	}
 	if first {
 		s.workers.Add(1)

@@ -153,22 +153,22 @@ Answer with the functions you are given. You have no web search. Room words and 
 // prompt rather than replacing it (/docs/voice-agent-update-prompt).
 const maxContext = 25000
 
-// The share of maxContext the session's updates (Context) have. The seed
-// takes at most maxContext-updateRoom, so a full seed still leaves room for
-// what comes after it. An update longer than shortUpdate, a held reply,
-// never takes the last instructionRoom: that is kept for the short ones,
-// the loop's instructions and the act runner's sentences (five acts of an
-// exchange, three sentences each).
-const (
-	updateRoom      = 6000
-	instructionRoom = 3000
-	shortUpdate     = 500
-)
+// updateRoom is the share of maxContext the session's updates (Context)
+// have: the seed takes at most maxContext-updateRoom, so a full seed still
+// leaves room for what comes after it. Every update that fits is sent,
+// whatever it is; one that does not waits for the next session (Context).
+const updateRoom = 6000
 
 const (
 	heldNote   = "The History ends with results the room has not heard yet."
 	recentHead = "What the room said in the last two minutes, for context (it was not said to you):"
+	notesHead  = "What Ghost Wispr told you earlier in this meeting, which the session it was meant for could not hold:"
 )
+
+// noteRole is the role of a note in a saved conversation: an update a full
+// session kept back (Context), for the next session's prompt. GPT-Live
+// takes it as the room's context (gptlive.seedRole).
+const noteRole = "system"
 
 // instructions is the prompt's fixed part: the standing instructions, the
 // routes to the functions the session was given and what it cannot do yet
@@ -182,19 +182,34 @@ func instructions(functions []tools.Function) string {
 	return standingInstructions + "\n\n" + strings.Join(lines, "\n")
 }
 
-// seedItem is a saved turn, a held result or a line of the room's recent
-// words, the text a cut keeps or drops.
+// seedItem is a saved turn, a held result, a note or a line of the room's
+// recent words, the text a cut keeps or drops.
 type seedItem struct {
 	role, text string
 	at         time.Time
 	order      int  // its place among items of the same time: later is newer
-	recent     bool // a line of the prompt, not a History message
+	recent     bool // a line of the prompt's recent words, not a History message
+	note       bool // a note of the prompt, not a History message
+}
+
+// joins is how many characters the break before it takes in the prompt.
+func (it *seedItem) joins() int {
+	switch {
+	case it.recent:
+		return 1
+	case it.note:
+		return 2
+	}
+	return 0
 }
 
 // seeded is the session's prompt and its History: the meeting's saved
-// conversation and held results as History, the room's last two minutes in
-// the prompt after its instructions. Over the seed's share of maxContext
-// (maxContext-updateRoom) in all, the oldest words go first: the
+// conversation and held results as History; in the prompt after its
+// instructions, the notes of the saved conversation, updates a full session
+// could not send (Context), and the room's last two minutes. A note is given
+// once, and not at all when its last line is a held result's text, which
+// the History carries: that note told the result. Over the seed's share of
+// maxContext (maxContext-updateRoom) in all, the oldest words go first: the
 // instructions and the held results stay, and an item cut to fit keeps its
 // newest words.
 func seeded(s *voice.Start) (string, []history) {
@@ -210,16 +225,35 @@ func seeded(s *voice.Start) (string, []history) {
 		prompt += "\n\n" + heldNote
 		room -= utf8.RuneCountInString(heldNote) + 2
 	}
+	told := func(note string) bool {
+		return slices.ContainsFunc(held, func(h seedItem) bool { return strings.HasSuffix(note, "\n"+h.text) })
+	}
+	newest := map[string]int{} // the last turn of each note's text
+	for i := range s.Seed.Turns {
+		if s.Seed.Turns[i].Role == noteRole {
+			newest[strings.TrimSpace(s.Seed.Turns[i].Text)] = i
+		}
+	}
 	var items []seedItem
+	notes := 0
 	for i := range s.Seed.Turns {
 		turn := &s.Seed.Turns[i]
-		if text := strings.TrimSpace(turn.Text); text != "" {
-			role := "user"
-			if turn.Role == "assistant" {
-				role = "assistant"
+		text := strings.TrimSpace(turn.Text)
+		switch {
+		case text == "":
+		case turn.Role == noteRole:
+			if newest[text] == i && !told(text) {
+				items = append(items, seedItem{text: text, at: turn.At, order: i, note: true})
+				notes++
 			}
-			items = append(items, seedItem{role: role, text: text, at: turn.At, order: i})
+		case turn.Role == "assistant":
+			items = append(items, seedItem{role: "assistant", text: text, at: turn.At, order: i})
+		default:
+			items = append(items, seedItem{role: "user", text: text, at: turn.At, order: i})
 		}
+	}
+	if notes > 0 {
+		room -= utf8.RuneCountInString(notesHead) + 2
 	}
 	recent := 0
 	for i := range s.Seed.Recent {
@@ -243,16 +277,22 @@ func seeded(s *voice.Start) (string, []history) {
 	items = keepNewest(items, &room)
 
 	var messages []history
-	var lines []string
+	var noteTexts, lines []string
 	for _, it := range items {
-		if it.recent {
+		switch {
+		case it.recent:
 			lines = append(lines, it.text)
-		} else {
+		case it.note:
+			noteTexts = append(noteTexts, it.text)
+		default:
 			messages = append(messages, history{Type: "History", Role: it.role, Content: it.text})
 		}
 	}
 	for _, it := range held {
 		messages = append(messages, history{Type: "History", Role: it.role, Content: it.text})
+	}
+	if len(noteTexts) > 0 {
+		prompt += "\n\n" + notesHead + "\n" + strings.Join(noteTexts, "\n\n")
 	}
 	if len(lines) > 0 {
 		prompt += "\n\n" + recentHead + "\n" + strings.Join(lines, "\n")
@@ -261,9 +301,10 @@ func seeded(s *voice.Start) (string, []history) {
 }
 
 // keepNewest is the newest of items that fit in room characters, in time
-// order, with room taken down by what they hold: a recent line takes one
-// more for its line break. The newest item that does not fit whole keeps
-// its newest words, cut at a character, and no older item is kept.
+// order, with room taken down by what they hold: a recent line or a note
+// takes the characters of its break too (joins). The newest item that does
+// not fit whole keeps its newest words, cut at a character, and no older
+// item is kept.
 func keepNewest(items []seedItem, room *int) []seedItem {
 	slices.SortStableFunc(items, func(a, b seedItem) int {
 		if c := a.at.Compare(b.at); c != 0 {
@@ -274,12 +315,9 @@ func keepNewest(items []seedItem, room *int) []seedItem {
 	start := len(items)
 	for start > 0 && *room > 0 {
 		it := &items[start-1]
-		size := utf8.RuneCountInString(it.text)
-		if it.recent {
-			size++
-		}
+		size := utf8.RuneCountInString(it.text) + it.joins()
 		if size > *room {
-			it.text = lastRunes(it.text, *room-(size-utf8.RuneCountInString(it.text)))
+			it.text = lastRunes(it.text, *room-it.joins())
 			if it.text == "" {
 				break
 			}

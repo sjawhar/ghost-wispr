@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,6 +73,13 @@ type session struct {
 	saved      []voice.SeedTurn
 	seedTurns  int // how many of saved are the seed's
 	warnedRate bool
+	// newWords says the next words of the agent's begin a reply of their
+	// own: a call's answer went to Deepgram, or the loop held the audio of
+	// the reply under way, whose words from then on the room has not heard.
+	// newAudio says the agent's next audio does too: a call's answer, which
+	// Deepgram begins once it has the result. Neither applies while the
+	// room's cut stands: what comes then is the cut reply's.
+	newWords, newAudio bool
 	// context is how many characters of prompt and History Deepgram holds:
 	// the Settings', and every update's since (Context).
 	context int
@@ -155,13 +163,14 @@ func (s *session) Mute(muted bool) error {
 // Context adds text to the session's prompt with UpdatePrompt, which speaks
 // nothing. Deepgram adds each update to the prompt and keeps it for the
 // session's life, and the prompt and History may hold maxContext characters
-// in all, so an update that would take them past it is not sent; nor is one
-// longer than shortUpdate, a held reply, that would take the last
-// instructionRoom, which is kept for the loop's instructions and the act
-// runner's sentences. An update not sent is logged without its words, and
-// is no error: a held reply stays held in the meeting's record, and the next
-// session's seed carries it (voice.Seed.Held), whereas an error would only
-// have Envoy deliver it again to this session, which has no more room.
+// in all. An update that would take them past it is not sent: Context
+// returns ErrContextFull, logs it without its words, and keeps its text, a
+// note of the saved conversation (Saved), which the loop gives the next
+// session's seed and that session puts in its prompt (seeded). The open
+// session never holds it: Deepgram has no message that takes words out of
+// its context, and this voice's session lasts one exchange (K1), so the next
+// exchange's session is where it goes. A held reply also stays held in the
+// meeting's record (voice.Seed.Held).
 func (s *session) Context(ctx context.Context, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return nil
@@ -171,24 +180,34 @@ func (s *session) Context(ctx context.Context, text string) error {
 	}
 	prompt := "\n\n" + text
 	size := utf8.RuneCountInString(prompt)
-	limit := maxContext
-	if size > shortUpdate {
-		limit -= instructionRoom
-	}
 	s.mu.Lock()
-	fits := s.context+size <= limit
+	used := s.context
+	fits := used+size <= maxContext
 	if fits {
 		// Counted before it is sent, so updates sent at once cannot pass
 		// the bound together. A failed write ends the session.
 		s.context += size
+	} else {
+		s.noteLocked(strings.TrimSpace(text), time.Now())
 	}
-	used := s.context
 	s.mu.Unlock()
 	if !fits {
-		s.log.Warn("an update does not fit the context Deepgram holds; it is not sent", "characters", size, "context", used, "limit", limit)
-		return nil
+		s.log.Warn(fullMessage, "characters", size, "context", used, "limit", maxContext)
+		return fmt.Errorf("dgagent: an update of %d characters with %d of %d held: %w", size, used, maxContext, ErrContextFull)
 	}
 	return s.writeJSON(updatePrompt{Type: "UpdatePrompt", Prompt: prompt})
+}
+
+// fullMessage is the log record of an update Context kept back.
+const fullMessage = "an update does not fit the context Deepgram holds; the next session's seed carries it"
+
+// noteLocked keeps text, an update the session could not send, as a note of
+// its saved conversation, once: Envoy delivers a reply again until it is
+// taken. s.mu is held.
+func (s *session) noteLocked(text string, at time.Time) {
+	if !slices.ContainsFunc(s.saved[s.seedTurns:], func(t voice.SeedTurn) bool { return t.Role == noteRole && t.Text == text }) {
+		s.saved = append(s.saved, voice.SeedTurn{Role: noteRole, Text: text, At: at})
+	}
 }
 
 // Answer sends call callID's result in one FunctionCallResponse, with the
@@ -211,13 +230,11 @@ func (s *session) Answer(ctx context.Context, callID string, r tools.Result) err
 		return fmt.Errorf("dgagent: call %s is already answered", plainID(callID))
 	}
 	c.answering = true
-	// The answer is a reply of its own: the reply before it has ended,
-	// whether or not its AgentAudioDone came (the call's own AgentAudioDone
-	// is the first after its response), and no late word of an earlier one
-	// is due once Deepgram has the result.
-	if sp := s.current; sp != nil {
-		sp.ended, s.current = true, nil
-	}
+	// The answer is a reply of its own: what Deepgram sends next, words or
+	// audio, begins it, and no late word of an earlier reply is due. The
+	// reply under way stays current until then, so a cut of the room's
+	// still finds it and drops its audio in flight (newWords, newAudio).
+	s.newWords, s.newAudio = true, true
 	s.last = nil
 	s.mu.Unlock()
 	err := ctx.Err()
@@ -247,7 +264,8 @@ func (s *session) Pending() int {
 }
 
 // Saved is the conversation so far: the seed's turns, then what Deepgram
-// heard the room say and what the agent said, a turn of each role at a time.
+// heard the room say and what the agent said, a turn of each role at a time,
+// and a note (noteRole) of each update the session could not send (Context).
 func (s *session) Saved() []voice.SeedTurn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -494,7 +512,9 @@ func (s *session) heard(text string) {
 
 // said takes words of the agent's: those of the reply whose audio comes
 // now, else the late words of the reply that ended last, else the first of
-// a reply whose audio has not come. Answered calls note them.
+// a reply whose audio has not come; after a call's answer, or once the loop
+// held the reply under way, the first of a reply of their own (newWords).
+// Answered calls note them.
 func (s *session) said(text string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -510,6 +530,10 @@ func (s *session) said(text string) {
 	// audio-done message or a heard user turn establishes the next boundary.
 	sp := s.current
 	switch {
+	case s.newWords && !s.cut:
+		// After a hold with no answer since, the words go on with the held
+		// reply, whose audio stays dropped; after an answer, they begin it.
+		sp = s.newReplyLocked(!s.newAudio && sp != nil && sp.dropped)
 	case sp != nil:
 	case s.last != nil:
 		sp = s.last

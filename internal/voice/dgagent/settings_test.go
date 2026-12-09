@@ -411,6 +411,67 @@ func TestThePromptAndHistoryStayWithin25000Characters(t *testing.T) {
 	})
 }
 
+// TestTheNotesOfAFullSessionSeedTheNext fails if the updates a full session
+// kept back, the notes of its saved conversation, do not reach the next
+// session's prompt under their heading, where UpdatePrompt would have put
+// them, but come as History; if a note the session kept twice is given
+// twice; or if a note that told a held result the seed carries stays beside
+// it, so the result takes the seed twice. Its control is the same seed
+// without the held result: the note that told it must then stay, so the
+// check sees a note at all.
+func TestTheNotesOfAFullSessionSeedTheNext(t *testing.T) {
+	at := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	const (
+		reply    = "HELD-REPLY The bridge is ready."
+		sentence = "NOTE-SENTENCE Wispr said to the room: Done: LINUX-1622."
+	)
+	told := "The room has not heard this answer; say it only when someone asks for it.\n" + reply
+	seed := voice.Seed{
+		Turns: []voice.SeedTurn{
+			{Role: "user", Text: "SAVED-QUESTION is the bridge ready?", At: at},
+			{Role: noteRole, Text: sentence, At: at.Add(time.Second)},
+			{Role: noteRole, Text: told, At: at.Add(2 * time.Second)},
+			{Role: noteRole, Text: sentence, At: at.Add(3 * time.Second)},
+		},
+		Held: []storage.VoiceItem{{Held: true, Text: reply, At: at.Add(2 * time.Second)}},
+	}
+	for _, control := range []bool{false, true} {
+		name := "the held result stands for its note"
+		if control {
+			name = "control: no held result"
+		}
+		t.Run(name, func(t *testing.T) {
+			seed := seed
+			if control {
+				seed.Held = nil
+			}
+			o := openWith(t, Config{}, voice.Start{SessionID: "sess-1", Seed: seed})
+			prompt := o.settings.Agent.Think[0].Prompt
+			history := ""
+			for _, m := range o.settings.Agent.Context.Messages {
+				history += m.Role + ": " + m.Content + "\n"
+			}
+			if strings.Contains(history, "NOTE-SENTENCE") || strings.Contains(history, "has not heard") {
+				t.Errorf("a note came as History:\n%s", history)
+			}
+			where := strings.Index(prompt, notesHead)
+			if where < 0 || strings.Count(prompt, sentence) != 1 || strings.Index(prompt, sentence) < where {
+				t.Errorf("the prompt holds the note %d times, want once under %q:\n%s", strings.Count(prompt, sentence), notesHead, prompt)
+			}
+			if control {
+				if strings.Count(prompt, told) != 1 {
+					t.Fatalf("control: the note that told the reply is not in the prompt once, so the check cannot see it go:\n%s", prompt)
+				}
+				return
+			}
+			if strings.Contains(prompt, reply) || !strings.Contains(history, "assistant: "+reply) {
+				t.Errorf("the reply is in the prompt %v and the History %v, want the History alone:\n%s\n%s",
+					strings.Contains(prompt, reply), strings.Contains(history, reply), prompt, history)
+			}
+		})
+	}
+}
+
 // formats fails naming the first of s's audio formats and speak provider
 // that is not what the session plays and hears: 16 kHz linear16 in, 24 kHz
 // linear16 out with no container, and Deepgram's Aura-2 speak provider, v1.
