@@ -1791,8 +1791,8 @@ type configGCResponse struct {
 	MaxAudioSizeMB int  `json:"max_audio_size_mb"`
 }
 
-// configTTSResponse is the text-to-speech role: the provider/model that voice
-// A and POST /api/tts/speak speak with, and its voice.
+// configTTSResponse is the text-to-speech role: the provider/model that the
+// meeting voice's read-back and POST /api/tts/speak speak with, and its voice.
 type configTTSResponse struct {
 	Model string `json:"model"`
 	Voice string `json:"voice"`

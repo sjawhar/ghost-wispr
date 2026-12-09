@@ -115,7 +115,7 @@ var configSchema = map[string]any{
 		},
 		"tts": map[string]any{
 			"type":        "object",
-			"description": "Text-to-speech: what voice A and POST /api/tts/speak speak with. A change applies from the next speech, with no restart.",
+			"description": "Text-to-speech: what the meeting voice's read-back and POST /api/tts/speak speak with. A change applies from the next speech, with no restart.",
 			"properties": map[string]any{
 				"model": map[string]any{"type": "string", "description": "The provider/model, such as vertex-us/gemini-3.8-flash-tts; empty turns text-to-speech off. A model no provider serves is refused with 400. A new model speaks in its own default voice (voice becomes empty) unless the same patch names a voice."},
 				"voice": map[string]any{"type": "string", "description": "The model's voice, such as Kore; empty is the model's default"},
