@@ -44,7 +44,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 	"github.com/sjawhar/ghost-wispr/internal/tts"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
-	voicetts "github.com/sjawhar/ghost-wispr/internal/voice/tts"
 	"github.com/sjawhar/ghost-wispr/internal/wake/local"
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
@@ -986,7 +985,7 @@ const ttsModelCheck = "check that tts.model names a speech model and tts.voice o
 
 // warn sets the tts warning when the provider refused a speech of model, a
 // refusal no retry mends, naming its status and code and none of its words,
-// or returned no audio for it (voicetts.ErrNoAudio), which POST
+// or returned no audio for it (tts.ErrNoAudio), which POST
 // /api/tts/speak answers 502; a speech that worked clears it. A speech that
 // failed another way leaves it.
 func (s *speechSource) warn(model string, err error) {
@@ -998,7 +997,7 @@ func (s *speechSource) warn(model string, err error) {
 		s.warnings.Clear(ttsWarningKey)
 	case refused:
 		s.warnings.Set(ttsWarningKey, fmt.Sprintf("Text-to-speech with %s failed: %s", model, refusalWarning(refusal, ttsModelCheck)))
-	case errors.Is(err, voicetts.ErrNoAudio):
+	case errors.Is(err, tts.ErrNoAudio):
 		provider, _, _ := config.ParseModelRef(model)
 		s.warnings.Set(ttsWarningKey, fmt.Sprintf("Text-to-speech with %s failed: %s returned no audio; %s", model, provider, ttsModelCheck))
 	}
