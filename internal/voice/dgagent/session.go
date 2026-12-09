@@ -211,8 +211,13 @@ func (s *session) Answer(ctx context.Context, callID string, r tools.Result) err
 		return fmt.Errorf("dgagent: call %s is already answered", plainID(callID))
 	}
 	c.answering = true
-	// The answer is a reply of its own: no late word of an earlier one is
-	// due once Deepgram has the result.
+	// The answer is a reply of its own: the reply before it has ended,
+	// whether or not its AgentAudioDone came (the call's own AgentAudioDone
+	// is the first after its response), and no late word of an earlier one
+	// is due once Deepgram has the result.
+	if sp := s.current; sp != nil {
+		sp.ended, s.current = true, nil
+	}
 	s.last = nil
 	s.mu.Unlock()
 	err := ctx.Err()

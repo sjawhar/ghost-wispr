@@ -1,13 +1,17 @@
 package dgagent
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent/dgagenttest"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // sampleDevice records what the real Output's mixer hands to the device.
@@ -60,14 +64,14 @@ func (d *sampleDevice) played() []int16 {
 	return got
 }
 
-func openSampleOutput(t *testing.T, block bool) (*opened, *sampleDevice) {
+func openSampleOutput(t *testing.T, block bool, functions ...tools.Function) (*opened, *sampleDevice) {
 	t.Helper()
 	d := newSampleDevice(block)
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
 		return d, OutputRate, nil
 	}})
 	t.Cleanup(func() { _ = out.Close() })
-	o := openWith(t, Config{}, voice.Start{SessionID: "sample-test", Out: out})
+	o := openWith(t, Config{}, voice.Start{SessionID: "sample-test", Out: out, Functions: functions})
 	// Release even after a fatal assertion, before closing the conversation/output.
 	t.Cleanup(d.openGate)
 	return o, d
@@ -310,5 +314,310 @@ func TestBlockedOutputCancellationAndClose(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestAnInterruptedReplyWithNoTextIsNotPlayedLater fails if a reply whose
+// audio came before any of its words, cut when the room spoke over it,
+// plays its audio still in flight, or takes the words or the audio of the
+// reply after the room's turn and its AgentAudioDone: the next reply must
+// play whole, as a speech of its own, with its words on that speech.
+func TestAnInterruptedReplyWithNoTextIsNotPlayedLater(t *testing.T) {
+	o, d := openSampleOutput(t, false)
+	old := samplePattern(0x1101, OutputRate)
+	late := samplePattern(0x3301, OutputRate/10)
+	next := samplePattern(0x5501, OutputRate/5)
+	o.conn.Audio(pcm16(old...)) // its audio, before any of its words
+	cut := waitEvent(t, o.conv, voice.SpeechStarted)
+	o.conn.UserStartedSpeaking()
+	if ended := waitEvent(t, o.conv, voice.SpeechEnded); ended.Speech != cut.Speech {
+		t.Fatalf("the cut ended speech %d, want %d", ended.Speech, cut.Speech)
+	}
+	o.conn.Audio(pcm16(late...)) // in flight when the room spoke
+	o.conn.ConversationText("user", "Wait.")
+	if e := waitEvent(t, o.conv, voice.Heard); e.Text != "Wait." {
+		t.Fatalf("Heard = %q", e.Text)
+	}
+	o.conn.AgentAudioDone()
+	sendSampleReply(o, []string{"text", "audio", "done"}, "The next reply.", next)
+	said := waitEvent(t, o.conv, voice.Said)
+	if said.Speech == cut.Speech || said.Text != "The next reply." {
+		t.Fatalf("the next reply's words came as %q on speech %d, want them alone on a speech other than the cut %d", said.Text, said.Speech, cut.Speech)
+	}
+	if started := waitEvent(t, o.conv, voice.SpeechStarted); started.Speech != said.Speech {
+		t.Fatalf("the next reply played as speech %d, want its words' speech %d", started.Speech, said.Speech)
+	}
+	waitEvent(t, o.conv, voice.SpeechEnded)
+	got := d.played()
+	if n := countPatternSamples(got, 0x3301); n != 0 {
+		t.Fatalf("%d samples of the cut reply's audio in flight played", n)
+	}
+	if len(got) < len(next) || !slices.Equal(got[len(got)-len(next):], next) {
+		t.Fatalf("the next reply did not play whole and in order: %d samples", len(got))
+	}
+	if played := got[:len(got)-len(next)]; len(played) >= len(old) || !slices.Equal(played, old[:len(played)]) {
+		t.Fatalf("the device played %d samples before the next reply, want only the start of the cut reply's", len(played))
+	}
+}
+
+// TestSpeechEndsWhenDeepgramStopsSending fails if a reply whose audio stops
+// with no AgentAudioDone stays the reply that takes the agent's audio and
+// words: the next reply, after the room's turn or after the answer to a
+// call, must play whole as a speech of its own, with its words on that
+// speech, and the stopped reply's speech must neither stay under way nor
+// begin again.
+func TestSpeechEndsWhenDeepgramStopsSending(t *testing.T) {
+	for _, after := range []string{"the room's turn", "the answer to a call"} {
+		t.Run(after, func(t *testing.T) {
+			o, d := openSampleOutput(t, false, function("dispatch_read"))
+			first := samplePattern(0x1101, OutputRate/5)
+			next := samplePattern(0x5501, OutputRate/5)
+			o.conn.ConversationText("assistant", "Let me check.")
+			firstSaid := waitEvent(t, o.conv, voice.Said)
+			o.conn.Audio(pcm16(first...)) // and no AgentAudioDone
+			if e := waitEvent(t, o.conv, voice.SpeechStarted); e.Speech != firstSaid.Speech {
+				t.Fatalf("the first reply played as speech %d, want %d", e.Speech, firstSaid.Speech)
+			}
+			if e := waitEvent(t, o.conv, voice.SpeechEnded); e.Speech != firstSaid.Speech {
+				t.Fatalf("speech %d ended, want the first reply's %d", e.Speech, firstSaid.Speech)
+			}
+			if after == "the room's turn" {
+				o.conn.UserStartedSpeaking()
+				o.conn.ConversationText("user", "And the budget?")
+				waitEvent(t, o.conv, voice.Heard)
+			} else {
+				o.conn.FunctionCallRequest(dgagenttest.Call{ID: "fc_1", Name: "dispatch_read", Arguments: `{}`, ClientSide: true})
+				waitEvent(t, o.conv, voice.Call)
+				if err := o.conv.Answer(t.Context(), "fc_1", tools.Result{Output: `{"budget":"due Friday"}`}); err != nil {
+					t.Fatal(err)
+				}
+				o.conn.ExpectResponse(t)
+			}
+			sendSampleReply(o, []string{"text", "audio", "done"}, "The budget is due.", next)
+			said := waitEvent(t, o.conv, voice.Said)
+			if said.Speech == firstSaid.Speech || said.Text != "The budget is due." {
+				t.Fatalf("the next reply's words came as %q on speech %d, want them alone on a speech other than the stopped %d", said.Text, said.Speech, firstSaid.Speech)
+			}
+			if e := waitEvent(t, o.conv, voice.SpeechStarted); e.Speech != said.Speech {
+				t.Fatalf("the next reply played as speech %d, want its words' speech %d", e.Speech, said.Speech)
+			}
+			if e := waitEvent(t, o.conv, voice.SpeechEnded); e.Speech != said.Speech {
+				t.Fatalf("speech %d ended, want the next reply's %d", e.Speech, said.Speech)
+			}
+			if got, want := d.played(), append(slices.Clone(first), next...); !slices.Equal(got, want) {
+				t.Fatalf("device samples differ: got %d, want %d; first mismatch at %d", len(got), len(want), firstMismatch(got, want))
+			}
+		})
+	}
+}
+
+// replyEvent is one of a reply's three messages on the wire.
+type replyEvent struct {
+	reply int
+	kind  string // "audio", "done" or "text"
+}
+
+// everyTrailingTextInterleaving yields each order of the messages of
+// replies replies whose words come after their AgentAudioDone, the order on
+// the wire allows: audio frames carry no reply, so a reply's audio begins
+// after the AgentAudioDone before it; ConversationText carries none either,
+// so the words keep the replies' order, though a reply's words may come
+// after the next reply's audio began.
+func everyTrailingTextInterleaving(replies int, yield func([]replyEvent)) {
+	order := [...]string{"audio", "done", "text"}
+	next := make([]int, replies)
+	trace := make([]replyEvent, 0, replies*len(order))
+	var visit func()
+	visit = func() {
+		if len(trace) == cap(trace) {
+			yield(slices.Clone(trace))
+			return
+		}
+		for r := range next {
+			switch {
+			case next[r] == len(order):
+				continue
+			case next[r] == 0 && r > 0 && next[r-1] < 2: // audio after the last AgentAudioDone
+				continue
+			case next[r] == 2 && r > 0 && next[r-1] < 3: // words in the replies' order
+				continue
+			}
+			trace = append(trace, replyEvent{reply: r, kind: order[next[r]]})
+			next[r]++
+			visit()
+			next[r]--
+			trace = trace[:len(trace)-1]
+		}
+	}
+	visit()
+}
+
+func traceName(trace []replyEvent) string {
+	parts := make([]string, len(trace))
+	for i, e := range trace {
+		parts[i] = fmt.Sprintf("%s%d", e.kind, e.reply+1)
+	}
+	return strings.Join(parts, "-")
+}
+
+// TestCrossReplyInterleavingsKeepEachOrder fails if, in any interleaving of
+// two or three replies whose words come after their AgentAudioDone and may
+// come after the next reply's audio began, a reply's audio is lost,
+// corrupted, reordered or left playing, or a reply's words are lost or come
+// out of order, or on a speech older than an earlier reply's words. Every
+// reply plays: the session holds back no reply of the model's.
+func TestCrossReplyInterleavingsKeepEachOrder(t *testing.T) {
+	for _, replies := range []int{2, 3} {
+		t.Run(fmt.Sprintf("%d replies", replies), func(t *testing.T) {
+			n := 0
+			everyTrailingTextInterleaving(replies, func(trace []replyEvent) {
+				n++
+				t.Run(traceName(trace), func(t *testing.T) {
+					t.Parallel()
+					runTrailingTextInterleaving(t, replies, trace)
+				})
+			})
+			if want := map[int]int{2: 3, 3: 12}[replies]; n != want {
+				t.Fatalf("%d interleavings of %d replies, want %d", n, replies, want)
+			}
+		})
+	}
+}
+
+func runTrailingTextInterleaving(t *testing.T, replies int, trace []replyEvent) {
+	t.Helper()
+	// The device takes nothing until every message is in: the replies wait
+	// in the session's queue, longer together than the Output holds.
+	o, d := openSampleOutput(t, true)
+	var want []int16
+	samples := make([][]int16, replies)
+	for r := range samples {
+		samples[r] = samplePattern(int16(0x1101+0x1100*r), OutputRate*3/20)
+		want = append(want, samples[r]...)
+	}
+	for _, e := range trace {
+		switch e.kind {
+		case "audio":
+			// Three messages, split inside a sample: several wait in the
+			// queue at once behind the blocked device.
+			pcm := pcm16(samples[e.reply]...)
+			third := len(pcm)/3 | 1
+			o.conn.Audio(pcm[:third])
+			o.conn.Audio(pcm[third : 2*third])
+			o.conn.Audio(pcm[2*third:])
+		case "done":
+			o.conn.AgentAudioDone()
+		case "text":
+			o.conn.ConversationText("assistant", fmt.Sprintf("Reply %d.", e.reply+1))
+		}
+	}
+	// The reader emits in wire order: every Said is in before this Heard.
+	o.conn.ConversationText("user", "Barrier.")
+	var words []string
+	var speeches []uint64
+	starts, ends := 0, 0
+	count := func(e *voice.TalkEvent) {
+		switch e.Kind {
+		case voice.SpeechStarted:
+			starts++
+		case voice.SpeechEnded:
+			ends++
+		}
+	}
+	deadline := time.After(testWait)
+barrier:
+	for {
+		select {
+		case e := <-o.conv.Events():
+			count(&e)
+			switch {
+			case e.Kind == voice.Said:
+				words, speeches = append(words, strings.TrimSpace(e.Text)), append(speeches, e.Speech)
+			case e.Kind == voice.Heard && e.Text == "Barrier.":
+				break barrier
+			}
+		case <-deadline:
+			t.Fatal("no barrier after the replies")
+		}
+	}
+	d.openGate()
+	eventually(t, "every reply's samples at the device", func() bool { return len(d.played()) >= len(want) })
+	for starts == 0 || ends < starts {
+		select {
+		case e := <-o.conv.Events():
+			count(&e)
+		case <-deadline:
+			t.Fatalf("%d speeches began and %d ended: a speech is left playing", starts, ends)
+		}
+	}
+	if got := d.played(); !slices.Equal(got, want) {
+		t.Fatalf("device samples differ: got %d, want %d; first mismatch at %d", len(got), len(want), firstMismatch(got, want))
+	}
+	var wantWords []string
+	for r := range replies {
+		wantWords = append(wantWords, fmt.Sprintf("Reply %d.", r+1))
+	}
+	if !slices.Equal(words, wantWords) {
+		t.Fatalf("the words came as %q, want %q", words, wantWords)
+	}
+	if !slices.IsSorted(speeches) {
+		t.Fatalf("the words came on speeches %v: a later reply's words on an older speech", speeches)
+	}
+}
+
+// TestCloseBeginsNoQueuedReply fails if, at Close, a reply that waits behind
+// another still draining to a blocked device reaches the device: the one
+// frame already handed to the device may finish, and nothing after it.
+func TestCloseBeginsNoQueuedReply(t *testing.T) {
+	o, d := openSampleOutput(t, true)
+	// Longer than the Output holds, so the second reply waits in the
+	// session's queue; short enough that a player going on after Close
+	// reaches the second within the wait below.
+	first := samplePattern(0x1201, OutputRate/4)
+	second := samplePattern(0x4401, OutputRate/2)
+	sendSampleReply(o, []string{"text", "audio", "done"}, "First reply.", first)
+	waitDevice(t, d)
+	o.conn.ConversationText("user", "And the second?")
+	sendSampleReply(o, []string{"text", "audio"}, "Second reply.", second)
+	// The reader emits in wire order: the second reply's audio is queued
+	// once this Heard comes.
+	o.conn.ConversationText("user", "Barrier.")
+	queued := false
+	deadline := time.After(testWait)
+barrier:
+	for {
+		select {
+		case e := <-o.conv.Events():
+			switch {
+			case e.Kind == voice.Said && e.Text == "Second reply.":
+				queued = true
+			case e.Kind == voice.Heard && e.Text == "Barrier.":
+				break barrier
+			}
+		case <-deadline:
+			t.Fatal("no barrier after the second reply")
+		}
+	}
+	if !queued {
+		t.Fatal("the second reply's words did not come as a reply of their own")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- o.conv.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(testWait):
+		t.Fatal("Close waited for the blocked device")
+	}
+	d.openGate()
+	time.Sleep(600 * time.Millisecond)
+	got := d.played()
+	if n := countPatternSamples(got, 0x4401); n != 0 {
+		t.Fatalf("%d samples of the queued reply reached the device after Close", n)
+	}
+	if len(got) > OutputRate/100 || !slices.Equal(got, first[:len(got)]) {
+		t.Fatalf("the draining reply leaked past its in-flight device frame: %d samples", len(got))
 	}
 }
