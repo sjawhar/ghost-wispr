@@ -173,8 +173,8 @@ func logMedian(t *testing.T, name, what string, waits []time.Duration) {
 // each of ten Streams on one engine to its first audio, and the median. It
 // runs only when GHOST_WISPR_LIVE_TTS names an engine:
 //
-//	GHOST_WISPR_LIVE_TTS=aura GHOST_WISPR_DEEPGRAM_API_KEY=<key> go test -run TestLive -v ./internal/voice/tts
-//	GHOST_WISPR_LIVE_TTS=gemini GHOST_WISPR_LIVE_GCP_PROJECT=<project> go test -run TestLive -v ./internal/voice/tts
+//	GHOST_WISPR_LIVE_TTS=aura GHOST_WISPR_DEEPGRAM_API_KEY=<key> go test -run TestLive -v ./internal/tts
+//	GHOST_WISPR_LIVE_TTS=gemini GHOST_WISPR_LIVE_GCP_PROJECT=<project> go test -run TestLive -v ./internal/tts
 //
 // Gemini, on Vertex AI, reads Application Default Credentials, or the file
 // GHOST_WISPR_GOOGLE_CREDENTIALS_FILE names; GHOST_WISPR_LIVE_TTS_LOCATION
