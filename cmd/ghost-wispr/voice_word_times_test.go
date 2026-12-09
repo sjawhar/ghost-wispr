@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"math"
 	"testing"
 	"time"
@@ -27,7 +28,7 @@ func TestTheVoiceGetsWhenEachWordWasCaptured(t *testing.T) {
 		&interfaces.ClientOptions{Host: host},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		transcribe.ResilientConfig{SampleRate: 16000, InitialReconnectDelay: 20 * time.Millisecond, MaxReconnectBackoff: 50 * time.Millisecond},
-		transcriptCallback{voice: heard, stamp: func() (int, bool) { return 1, true }}, newWarningsRegistry(), nil)
+		transcriptCallback{voice: heard, stamp: func() (int, bool) { return 1, true }}, newWarningsRegistry(), nil, log.Printf)
 	t.Cleanup(func() { _ = rc.Close() })
 	waitUntil(t, "a socket", func() bool { return rc.IsConnected() && peer.latest() != nil })
 	socket := peer.latest()

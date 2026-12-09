@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -39,7 +40,7 @@ func TestWordsFromBeforeAPauseAfterALongOutageDoNotReachTheNextSession(t *testin
 		&interfaces.ClientOptions{Host: host},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		transcribe.ResilientConfig{SampleRate: 16000, InitialReconnectDelay: 20 * time.Millisecond, MaxReconnectBackoff: 50 * time.Millisecond},
-		transcriptCallback{manager: manager}, newWarningsRegistry(), nil)
+		transcriptCallback{manager: manager}, newWarningsRegistry(), nil, log.Printf)
 	t.Cleanup(func() { _ = rc.Close() })
 	t.Cleanup(func() { _ = manager.ForceEndSession(context.Background()) })
 	mic := recorder.Writer(rc)

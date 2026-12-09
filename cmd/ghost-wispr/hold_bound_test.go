@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"net"
 	"slices"
 	"sync"
@@ -92,7 +93,7 @@ func TestAPauseDuringTheDeepgramDialLetsTheLightGoOff(t *testing.T) {
 			clients <- newLiveTranscription(ctx, fixedKey("test-key"),
 				&interfaces.ClientOptions{Host: host},
 				constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
-				transcribe.ResilientConfig{}, transcriptCallback{}, newWarningsRegistry(), nil)
+				transcribe.ResilientConfig{}, transcriptCallback{}, newWarningsRegistry(), nil, log.Printf)
 			return nil
 		})
 	})

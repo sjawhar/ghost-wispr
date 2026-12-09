@@ -48,6 +48,8 @@ type replayRig struct {
 	unwatch  func()
 	// voice is the voice as the report's header names it.
 	voice string
+	// logf writes the rig's log lines to the replay's redacted output.
+	logf func(string, ...any)
 }
 
 // replayRigConfig is what a rig is built from.
@@ -72,7 +74,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 	if err != nil {
 		return nil, fmt.Errorf("open a scratch ledger: %w", err)
 	}
-	r := &replayRig{store: store, log: rc.log, loopback: rc.deps.loopback}
+	r := &replayRig{store: store, log: rc.log, loopback: rc.deps.loopback, logf: rc.logf}
 	defer func() {
 		if err != nil {
 			r.close()
@@ -149,7 +151,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 	})
 	r.sessions.started, r.sessions.ended = r.loop.SessionStarted, r.loop.SessionEnded
 	r.room = audio.NewOutput(audio.OutputConfig{Device: rc.card, Open: r.loopback.Playback})
-	keeper := &transcriptKeeper{store: store, log: rc.log, session: r.sessions.settled}
+	keeper := &transcriptKeeper{store: store, log: rc.log, session: r.sessions.settled, logf: rc.logf}
 	if r.capture, err = startReplayCapture(ctx, rc.store, gate, r.loopback, rc.card, tap, keeper, r.loop, projects, rc.scratch, rc.logf); err != nil {
 		return nil, err
 	}
@@ -311,7 +313,11 @@ func (r *replayRig) play(ctx context.Context, clock replayClock, session *replay
 	}
 	delivering.Wait()
 	plan.stopped(played)
-	r.sessions.end(session.ID, func() error { return r.store.EndSession(session.ID, time.Now(), "", "") })
+	r.sessions.end(session.ID, func() {
+		if err := r.store.EndSession(session.ID, time.Now(), "", ""); err != nil {
+			r.logf("the scratch ledger did not end session %s: %v", session.ID, err)
+		}
+	})
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -400,14 +406,12 @@ func (s *replaySessions) begin(id string) {
 
 // end ends id's meeting, then saves its end (save), then tells the loop, in
 // that order, as the session manager does.
-func (s *replaySessions) end(id string, save func() error) {
+func (s *replaySessions) end(id string, save func()) {
 	s.mu.Lock()
 	s.current = ""
 	ended := s.ended
 	s.mu.Unlock()
-	if err := save(); err != nil {
-		slog.Warn("voice replay: the scratch ledger did not end a session", "session", id, "error", err)
-	}
+	save()
 	if ended != nil {
 		ended(id)
 	}

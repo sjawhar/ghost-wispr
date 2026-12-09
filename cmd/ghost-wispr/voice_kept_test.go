@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -54,7 +55,7 @@ func TestALateWakeFromBeforeAPauseDoesNotReachTheVoice(t *testing.T) {
 				&interfaces.ClientOptions{Host: host},
 				constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 				transcribe.ResilientConfig{SampleRate: 16000, InitialReconnectDelay: 20 * time.Millisecond, MaxReconnectBackoff: 50 * time.Millisecond},
-				callback, newWarningsRegistry(), nil)
+				callback, newWarningsRegistry(), nil, log.Printf)
 			if tc.hideKept {
 				manager.SetLiveStream(rc) // as for the real manager, which the callback sets
 			}

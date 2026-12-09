@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -110,7 +111,7 @@ func TestAReconnectAfterAKeySaveUsesTheSavedKey(t *testing.T) {
 	defer cancel()
 	rc := newLiveTranscription(ctx, liveTranscriptionCredential(cfgStore), liveTranscriptionClientOptions(&cfg), constOpts(liveTranscriptionOptions(&cfg, 16000, nil)),
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: 20 * time.Millisecond, MaxReconnectBackoff: 50 * time.Millisecond},
-		transcriptCallback{}, newWarningsRegistry(), nil)
+		transcriptCallback{}, newWarningsRegistry(), nil, log.Printf)
 	t.Cleanup(func() { _ = rc.Close() })
 	waitUntil(t, "the first dial to connect", rc.IsConnected)
 	if got := peer.handshakes(); len(got) != 1 || got[0] != "token dg-1" {

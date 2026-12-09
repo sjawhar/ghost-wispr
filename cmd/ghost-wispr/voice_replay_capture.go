@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -66,11 +65,13 @@ func (l *alsaLoopback) release() {
 // loopback's device 0 in its own process: the microphone loop behind the
 // capture gate, the recorder's tee (which records nothing: no session of it
 // starts), the live transcription and the voice's tap, as main wires them
-// (startMicPipeline).
+// (startMicPipeline). Its log lines, the live transcription's among them, go
+// to logf, the replay's redacted output.
 type replayCapture struct {
 	live   *transcribe.ResilientClient
 	loops  sync.WaitGroup
 	cancel context.CancelFunc
+	logf   func(string, ...any)
 }
 
 // startReplayCapture opens card's device 0 at the first of the config's
@@ -111,13 +112,13 @@ func startReplayCapture(ctx context.Context, store interface{ Get() config.Confi
 		return nil, fmt.Errorf("start the loopback %s's capture: %w", card, err)
 	}
 	captureCtx, cancel := context.WithCancel(ctx)
-	c := &replayCapture{cancel: cancel}
+	c := &replayCapture{cancel: cancel, logf: logf}
 	optsFor := func() *interfaces.LiveTranscriptionOptions {
 		current := store.Get()
 		return liveTranscriptionOptions(&current, rate, projects)
 	}
 	callback := transcriptCallback{manager: keeper, voice: listener, stamp: gate.voiceStamp}
-	c.live = newLiveTranscription(captureCtx, liveTranscriptionCredential(store), liveTranscriptionClientOptions(&cfg), optsFor, liveTranscriptionConfig(&cfg, rate), callback, newWarningsRegistry(), nil)
+	c.live = newLiveTranscription(captureCtx, liveTranscriptionCredential(store), liveTranscriptionClientOptions(&cfg), optsFor, liveTranscriptionConfig(&cfg, rate), callback, newWarningsRegistry(), nil, logf)
 	wait := func(d time.Duration) { gate.sleepUnlessPaused(captureCtx, d) }
 	startMicMonitoring(captureCtx, &c.loops, gate, mic, recorder, c.live, tap, wait, logf, nil)
 	return c, nil
@@ -129,7 +130,7 @@ func (c *replayCapture) close() {
 	c.cancel()
 	c.loops.Wait()
 	if err := c.live.Close(); err != nil {
-		slog.Warn("voice replay: close the live transcription", "error", err)
+		c.logf("close the live transcription: %v", err)
 	}
 }
 
@@ -138,10 +139,12 @@ func (c *replayCapture) close() {
 // while a session plays goes into the scratch ledger as a segment of it, as
 // the session manager stores it, so the voice's transcript read sees what was
 // said so far and nothing later; and into the replay's log, for the report.
+// Its warnings go to logf, the replay's redacted output.
 type transcriptKeeper struct {
 	store   *storage.SQLiteStore
 	log     *replayLog
 	session func() string // the recorder session that plays, "" between sessions
+	logf    func(string, ...any)
 }
 
 func (k *transcriptKeeper) Message(mr *api.MessageResponse) error {
@@ -160,7 +163,7 @@ func (k *transcriptKeeper) Message(mr *api.MessageResponse) error {
 	}
 	seg := transcribe.Segment{Speaker: speaker, Text: text, StartTime: mr.Start, EndTime: mr.Start + mr.Duration, Timestamp: time.Now()}
 	if err := k.store.AppendSegment(id, seg); err != nil {
-		slog.Warn("voice replay: the scratch ledger did not keep a segment", "error", err)
+		k.logf("the scratch ledger did not keep a segment of session %s: %v", id, err)
 	}
 	k.log.heard(&heardSegment{At: seg.Timestamp, Session: id, Speaker: speaker, Text: text})
 	return nil
