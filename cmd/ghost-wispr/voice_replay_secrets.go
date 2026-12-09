@@ -20,17 +20,17 @@ import (
 type replayURL struct{ field, raw string }
 
 // replayURLs are the configured URLs the replay hands to a client: Envoy's
-// and Dispatch's, and the providers of the live transcription, of the voice
-// engine names (engine) and of the judge (judge is its provider/model, ""
-// for none). Each client gets the URL as configured, its user information
-// with it, to dial.
-func replayURLs(cfg *config.Config, engine, judge string) []replayURL {
+// and Dispatch's, and the providers of the live transcription, of each voice
+// engine of engines and of the judge (judge is its provider/model, "" for
+// none). Each client gets the URL as configured, its user information with
+// it, to dial.
+func replayURLs(cfg *config.Config, engines []string, judge string) []replayURL {
 	urls := []replayURL{{"concierge.envoy_url", cfg.Concierge.EnvoyURL}, {"concierge.dispatch_url", cfg.Concierge.DispatchURL}}
 	models := []struct {
 		role config.Role
 		ref  string
 	}{{config.RoleTranscription, cfg.Transcription.Model}, {config.RoleConcierge, judge}}
-	if engine == config.VoiceEngineGPTLive {
+	if slices.Contains(engines, config.VoiceEngineGPTLive) {
 		models = append(models, struct {
 			role config.Role
 			ref  string
@@ -44,7 +44,7 @@ func replayURLs(cfg *config.Config, engine, judge string) []replayURL {
 			urls = append(urls, replayURL{"providers." + resolved.Provider + ".url", resolved.Config.URL})
 		}
 	}
-	if engine == config.VoiceEngineDGAgent {
+	if slices.Contains(engines, config.VoiceEngineDGAgent) {
 		if resolved, err := cfg.ResolveProvider(config.RoleVoiceAgent, cfg.Voice.DGAgent.Provider); err == nil {
 			urls = append(urls, replayURL{"providers." + resolved.Provider + ".url", resolved.Config.URL})
 		}
@@ -56,8 +56,8 @@ func replayURLs(cfg *config.Config, engine, judge string) []replayURL {
 // that is no absolute http or https URL: the client's refusal would quote it
 // whole, its user information with it. The refusal names the URL's field and
 // the URL without its user information.
-func checkReplayURLs(cfg *config.Config, engine, judge string) error {
-	for _, u := range replayURLs(cfg, engine, judge) {
+func checkReplayURLs(cfg *config.Config, engines []string, judge string) error {
+	for _, u := range replayURLs(cfg, engines, judge) {
 		if u.raw == "" {
 			continue
 		}

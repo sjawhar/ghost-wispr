@@ -18,24 +18,18 @@ const judgeContext = 2 * time.Minute
 // replayDocument is a replay's report: --json prints it as it is.
 type replayDocument struct {
 	// Unknown is why no request could be marked, "" when they were.
-	Unknown  string          `json:"unknown"`
-	Header   replayHeader    `json:"header"`
-	Requests []requestReport `json:"requests"`
-	// Acts are every dry act of the replay: each send, publish and Dispatch
-	// write the voice's functions made, and each notice the loop sent, none
-	// of which left the replay.
-	Acts []actReport `json:"acts"`
-	// Outside are the Dispatch calls in no request's span, such as the
-	// project list the unit reads before the meeting.
-	Outside []dispatchReport `json:"dispatch_outside_requests"`
-	Replies []replyReport    `json:"replies"`
-	Summary replaySummary    `json:"summary"`
+	Unknown string       `json:"unknown"`
+	Header  replayHeader `json:"header"`
+	// Runs are the replay's runs, one for each voice engine and model it
+	// compares (voiceRuns), in order.
+	Runs []*replayRun `json:"runs"`
+	// judged says a judge marks the requests too.
+	judged bool
 }
 
 type replayHeader struct {
 	Commit     string          `json:"commit"`
-	Voice      string          `json:"voice"`
-	Sessions   []sessionReport `json:"sessions"`
+	Sessions   []sessionHeader `json:"sessions"`
 	From       string          `json:"from,omitempty"`
 	To         string          `json:"to,omitempty"`
 	Input      string          `json:"input"`
@@ -47,19 +41,49 @@ type replayHeader struct {
 	Envoy      string          `json:"envoy"`
 	Unmeasured string          `json:"unmeasured"`
 	Acts       string          `json:"acts"`
-	// Stopped is where an interrupt or an error stopped the replay, "" when
-	// every session played to its end.
-	Stopped string `json:"stopped,omitempty"`
 }
 
-// sessionReport is a replayed session: its segments, how many of them
-// played, and its room audio with the stretch of it that played.
-type sessionReport struct {
+// sessionHeader is a replayed session: where it was read from, and its
+// segments.
+type sessionHeader struct {
 	ID       string `json:"id"`
 	Source   string `json:"source"`
 	Segments int    `json:"segments"`
-	Played   int    `json:"played"`
-	Audio    string `json:"audio"`
+}
+
+// sessionPlayed is a session as a run played it: how many of its segments
+// played, and its room audio with the stretch of it that played.
+type sessionPlayed struct {
+	ID     string `json:"id"`
+	Played int    `json:"played"`
+	Audio  string `json:"audio"`
+}
+
+// replayRun is one run of the replay: the voice, built from the config
+// with the model the run compares, and what it did with each request.
+type replayRun struct {
+	// Voice names the voice and its models, as the run built it.
+	Voice  string `json:"voice"`
+	Engine string `json:"engine"`
+	// Model is the model the run compares: GPT-Live's backend model, or
+	// Deepgram's think model.
+	Model string `json:"model"`
+	// Unknown is why the run could mark no request, "" when it could.
+	Unknown string `json:"unknown"`
+	// Stopped is where an interrupt or an error stopped the run, or why it
+	// did not run; "" when every session played to its end.
+	Stopped  string          `json:"stopped,omitempty"`
+	Sessions []sessionPlayed `json:"sessions"`
+	Requests []requestReport `json:"requests"`
+	// Acts are every dry act of the run: each send, publish and Dispatch
+	// write the voice's functions made, and each notice the loop sent, none
+	// of which left the replay.
+	Acts []actReport `json:"acts"`
+	// Outside are the Dispatch calls in no request's span, such as the
+	// project list the unit reads before the meeting.
+	Outside []dispatchReport `json:"dispatch_outside_requests"`
+	Replies []replyReport    `json:"replies"`
+	Summary replaySummary    `json:"summary"`
 }
 
 // jumpReport is a clock jump (clockJump): the segment stored at RecordedAt
@@ -186,7 +210,6 @@ type replaySummary struct {
 func newReplayDocument(opts *replayOptions, cfg *config.Config, sessions []*replaySession, tail time.Duration) *replayDocument {
 	doc := &replayDocument{Header: replayHeader{
 		Commit:     replayCommit(),
-		Voice:      opts.engine,
 		Input:      replayInputRule,
 		Audio:      replayAudioRule,
 		Clock:      replayClockRule,
@@ -195,13 +218,13 @@ func newReplayDocument(opts *replayOptions, cfg *config.Config, sessions []*repl
 		Envoy:      "none configured: the voice has no agent functions",
 		Unmeasured: replayUnmeasured,
 		Acts:       "dry: no Envoy message was sent or published, no notice sent, and nothing was written to Dispatch; Dispatch's and Envoy's reads are live",
-	}, Summary: replaySummary{Judgment: "the code check alone: no --judge"}}
+	}}
 	if cfg.Concierge.EnvoyURL != "" {
 		doc.Header.Envoy = "the live registry; every send and publish dry"
 	}
 	if opts.judge != "" {
 		doc.Header.Judge = opts.judge + ": a request is useful when the code check and the judge both say so"
-		doc.Summary.Judgment = "complete"
+		doc.judged = true
 	}
 	if !opts.from.IsZero() {
 		doc.Header.From = utcText(opts.from)
@@ -210,19 +233,29 @@ func newReplayDocument(opts *replayOptions, cfg *config.Config, sessions []*repl
 		doc.Header.To = utcText(opts.to)
 	}
 	for _, s := range sessions {
-		doc.Header.Sessions = append(doc.Header.Sessions, sessionReport{ID: s.ID, Source: s.Source, Segments: len(s.Segments)})
+		doc.Header.Sessions = append(doc.Header.Sessions, sessionHeader{ID: s.ID, Source: s.Source, Segments: len(s.Segments)})
+		for _, j := range clockJumps(s.bases) {
+			doc.Header.Jumps = append(doc.Header.Jumps, jumpReport{Session: s.ID, RecordedAt: utcText(s.Segments[j.Segment].Timestamp), Size: seconds2(j.Size)})
+		}
 	}
 	return doc
 }
 
-// played notes how many of session's segments played, and its audio as it
-// played.
-func (d *replayDocument) played(session string, n int, audio string) {
-	for i := range d.Header.Sessions {
-		if d.Header.Sessions[i].ID == session {
-			d.Header.Sessions[i].Played, d.Header.Sessions[i].Audio = n, audio
-		}
+// newRun adds the report of a run of v, which has yet to play the
+// sessions, and returns it.
+func (d *replayDocument) newRun(v *voiceRun, sessions int) *replayRun {
+	run := &replayRun{Engine: v.engine, Model: v.model, Sessions: make([]sessionPlayed, 0, sessions), Summary: replaySummary{Judgment: "the code check alone: no --judge"}}
+	if d.judged {
+		run.Summary.Judgment = "complete"
 	}
+	d.Runs = append(d.Runs, run)
+	return run
+}
+
+// played notes how many of session's segments played in the run, and its
+// audio as it played.
+func (r *replayRun) played(session string, n int, audio string) {
+	r.Sessions = append(r.Sessions, sessionPlayed{ID: session, Played: n, Audio: audio})
 }
 
 // replayCommit is the commit the binary was built from: the release's, else
@@ -241,46 +274,49 @@ func replayCommit() string {
 	return Commit
 }
 
-// count adds r to the summary.
-func (d *replayDocument) count(r *requestReport) {
-	d.Summary.Requests++
-	if r.Needs == "" {
-		d.Summary.NoNeeds++
+// count adds req to the run's summary.
+func (r *replayRun) count(req *requestReport) {
+	r.Summary.Requests++
+	if req.Needs == "" {
+		r.Summary.NoNeeds++
 	}
-	switch r.Result {
+	switch req.Result {
 	case resultUseful:
-		d.Summary.Useful++
-		if r.Needs == "" {
-			d.Summary.UsefulNoNeeds++
+		r.Summary.Useful++
+		if req.Needs == "" {
+			r.Summary.UsefulNoNeeds++
 		}
 	case resultJudgeFailed:
-		d.Summary.JudgeFailed++
-		d.Summary.Judgment = fmt.Sprintf("incomplete: the judge gave no verdict on %d requests", d.Summary.JudgeFailed)
+		r.Summary.JudgeFailed++
+		r.Summary.Judgment = fmt.Sprintf("incomplete: the judge gave no verdict on %d requests", r.Summary.JudgeFailed)
 	}
 }
 
-// exitCode is the run's exit status: 1 when it marked nothing (UNKNOWN), was
-// stopped, has a request the judge gave no verdict on, or has fewer useful
-// requests than minUseful (when it is 0 or more); else 0.
+// failed reports whether the run fails the replay: it marked nothing
+// (UNKNOWN), was stopped or did not run, has a request the judge gave no
+// verdict on, or has fewer useful requests than minUseful (when it is 0 or
+// more).
+func (r *replayRun) failed(minUseful int) bool {
+	return r.Unknown != "" || r.Stopped != "" || r.Summary.JudgeFailed > 0 || (minUseful >= 0 && r.Summary.Useful < minUseful)
+}
+
+// exitCode is the replay's exit status: 1 when it marked nothing (UNKNOWN),
+// ran nothing, or a run failed (replayRun.failed); else 0.
 func (d *replayDocument) exitCode(minUseful int) int {
-	if d.Unknown != "" || d.Header.Stopped != "" || d.Summary.JudgeFailed > 0 || (minUseful >= 0 && d.Summary.Useful < minUseful) {
+	if d.Unknown != "" || len(d.Runs) == 0 {
 		return 1
+	}
+	for _, r := range d.Runs {
+		if r.failed(minUseful) {
+			return 1
+		}
 	}
 	return 0
 }
 
-// fill marks each request and writes what it saw in its span, and lists
-// every dry act and every recorded reply.
-func (d *replayDocument) fill(ctx context.Context, requests []*corpusRequest, owned map[*corpusRequest][]int, plans map[string]*replayPlan, log *replayLog, record *replayRecord, judge *replayJudge) {
-	for _, s := range d.Header.Sessions {
-		p := plans[s.ID]
-		if p == nil {
-			continue
-		}
-		for _, j := range p.jumps {
-			d.Header.Jumps = append(d.Header.Jumps, jumpReport{Session: s.ID, RecordedAt: utcText(p.segments[j.Segment].Timestamp), Size: seconds2(j.Size)})
-		}
-	}
+// fill marks each request and writes what the run saw in its span, and
+// lists every dry act and every recorded reply of the run.
+func (r *replayRun) fill(ctx context.Context, requests []*corpusRequest, owned map[*corpusRequest][]int, plans map[string]*replayPlan, log *replayLog, record *replayRecord, judge *replayJudge) {
 	// The spans of the requests whose first segment played.
 	spans := requestSpans(requests, owned, plans)
 	for req := range spans {
@@ -288,11 +324,11 @@ func (d *replayDocument) fill(ctx context.Context, requests []*corpusRequest, ow
 			delete(spans, req)
 		}
 	}
-	d.Acts = actsOf(log, record)
-	d.Replies = repliesOf(log, record)
+	r.Acts = actsOf(log, record)
+	r.Replies = repliesOf(log, record)
 	for _, c := range log.dispatch {
 		if !inAnySpan(spans, c.At) {
-			d.Outside = append(d.Outside, dispatchReport{Method: c.Method, Argument: c.Argument, TookMS: c.Took.Milliseconds(), Error: c.Err})
+			r.Outside = append(r.Outside, dispatchReport{Method: c.Method, Argument: c.Argument, TookMS: c.Took.Milliseconds(), Error: c.Err})
 		}
 	}
 	for _, req := range requests {
@@ -311,7 +347,7 @@ func (d *replayDocument) fill(ctx context.Context, requests []*corpusRequest, ow
 				spoken:  ofRecording(log.spoken, req.Session, func(s *spokenText) string { return s.Recording }),
 			}
 			report.ClockUncertain = p.uncertain(span)
-			report.describe(run, p.wall(req.To), log, d.Acts, d.Replies, req.Session)
+			report.describe(run, p.wall(req.To), log, r.Acts, r.Replies, req.Session)
 			report.CodeCheck = codeCheck(req, run)
 			if judge != nil {
 				report.Judge = &judgeReport{}
@@ -325,8 +361,8 @@ func (d *replayDocument) fill(ctx context.Context, requests []*corpusRequest, ow
 		}
 		report.Result = requestResult(report.CodeCheck, report.Judge)
 		report.Useful = report.Result == resultUseful
-		d.count(&report)
-		d.Requests = append(d.Requests, report)
+		r.count(&report)
+		r.Requests = append(r.Requests, report)
 	}
 }
 
