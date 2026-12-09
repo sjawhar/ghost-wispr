@@ -1473,6 +1473,16 @@ def arecord(args):
     # while the held write lands and the substream closes.
     stalled = {"sampler": None, "until": None}
 
+    def rewrite_header():
+        """arecord-final-rewrite: as arecord ends, it seeks back to write the data chunk's size into
+        the header (alsa-utils aplay.c, end_wave), before it closes its capture (snd_pcm_close): its
+        offset in the file is then 44, though the file holds the whole recording."""
+        f.flush()
+        data = os.path.getsize(path) - 44
+        f.seek(40)
+        f.write(max(data, 0).to_bytes(4, "little"))
+        f.flush()
+
     def stopped(*_):
         # Stopped while a sample waits unwritten past the buffer, as a loaded machine can leave the
         # fake: the capture overran, though arecord reads no more to say so, and an anchor the
@@ -1488,6 +1498,11 @@ def arecord(args):
             with open(status_path, "w") as status:
                 held = max(2 * int((stalled["until"] - skip - begun) * CLOCK * 24) - written, 0)
                 put(bytes(held))
+                # With arecord-final-rewrite, the header is rewritten before the close, as aplay.c
+                # does: a sampler that reads arecord's offset when it finds the close then reads 44
+                # bytes, and misses the held write.
+                if "arecord-final-rewrite" in SCENARIO and f is not None:
+                    rewrite_header()
                 status.write("closed\n")
                 status.flush()
             with open(status_path + ".closed", "w") as status:
@@ -1760,20 +1775,16 @@ def arecord(args):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if unlock is not None:
             os.chmod(unlock[0], unlock[1])
-        # arecord-final-rewrite: as arecord ends, it seeks back to write the data chunk's size into
-        # the header (alsa-utils aplay.c, end_wave) and holds 800 ms before it closes: its offset in
-        # the file is then 44, though the file holds the whole recording.
+        # arecord-final-rewrite holds 800 ms after the header's rewrite, and keeps the file open
+        # until it has written its sounds, so that a sampler that reads arecord's offset reads 44
+        # bytes for as long as arecord lives.
         if "arecord-final-rewrite" in SCENARIO and f is not None:
-            f.flush()
-            data = os.path.getsize(path) - 44
-            f.seek(40)
-            f.write(max(data, 0).to_bytes(4, "little"))
-            f.flush()
+            rewrite_header()
             time.sleep(0.8)
         for pid in frozen:
             os.kill(pid, signal.SIGCONT)
         close_substream()
-        if f is not None:
+        if f is not None and "arecord-final-rewrite" not in SCENARIO:
             f.close()
         render(path)
 
@@ -4319,12 +4330,14 @@ launch cancel-drain-terminal-stall long,asound,stop-rounds-2,drain,arecord-termi
 # against it read the silence after a stop wrongly). A load case, as cancel.
 # shellcheck disable=SC2086
 launch cancel-frozen-end long,asound,stop-rounds-2,arecord-freeze-8s yes -- ${cancel_args/--playback-seconds 3/--playback-seconds 0}
-# A good cancel recorded by an arecord that rewrites its header as it ends and holds 800 ms before it
-# closes (arecord-final-rewrite): its offset in the file is then 44 though the file holds the whole
-# recording. A reader of that offset took a read with no sample for a bound on every later sample,
-# so each early bound came after its late one (Sol's review of #149 at 6d98ad98). A load case.
+# cancel-drain-terminal-stall again, with arecord rewriting its header as it ends, before it closes
+# its capture, and keeping the file open after (arecord-final-rewrite): its offset in the file is
+# then 44 though the file holds the whole recording. The sampler finds the close with a read of the
+# file's length, which holds the held write, and names the close; a read of arecord's offset there
+# finds only the header and misses it (Sol's review of #149 at 6d98ad98). FAIL or UNKNOWN, with the
+# close named, never PASS.
 # shellcheck disable=SC2086
-launch cancel-final-rewrite long,asound,stop-rounds-2,arecord-final-rewrite yes -- $cancel_args
+launch cancel-drain-final-rewrite long,asound,stop-rounds-2,drain,arecord-terminal-stall,arecord-final-rewrite yes -- $cancel_args
 # shellcheck disable=SC2086
 launch cancel-slow-start long,asound,stop-rounds-2,arecord-start-3s yes -- $cancel_args
 # shellcheck disable=SC2086
@@ -5710,9 +5723,13 @@ expect_restored cancel-drain-terminal-stall
   || check_failed 'cancel-frozen-end: the fake arecord did not hold the driver up, so the case shows nothing'
 expect_load_case cancel-frozen-end
 expect_restored cancel-frozen-end
-# The header rewritten as arecord ends: no bound comes from the read that saw only the header.
-expect_load_case cancel-final-rewrite
-expect_restored cancel-final-rewrite
+# The same with the header rewritten before the close: the close is still named.
+expect_rc cancel-drain-final-rewrite 1 2
+[[ -s $root/cancel-drain-final-rewrite/state/terminal-stall ]] \
+  || check_failed 'cancel-drain-final-rewrite: the fake arecord never stalled, so the case shows nothing'
+expect_discontinuity cancel-drain-final-rewrite 'NOTE: recording: the capture substream arecord held read CLOSED during the recording, so the recording'"'"'s early bounds come from its start alone'
+expect_no_line cancel-drain-final-rewrite "PASS: playback-cancel: no stop's speech was heard"
+expect_restored cancel-drain-final-rewrite
 expect_rc cancel-leak-late 1
 expect_line cancel-leak-late "FAIL: playback-cancel: a stop's speech was heard at the rig microphone "
 expect_between 'cancel-leak-late: how long the word after a long silence is heard' "$(heard_after cancel-leak-late)" 1300 1500
