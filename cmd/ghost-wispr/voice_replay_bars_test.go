@@ -188,3 +188,72 @@ func TestAJudgeThatPassesWhatWisprSaidMakesTheRunUnknown(t *testing.T) {
 		})
 	}
 }
+
+// TestAControlExportWithNoRowOfTheRequestsIsUnknown fails if the judge's
+// control (--judge-control) certifies the judge on an export that holds no
+// row of the replayed requests: an empty one, one of another session alone,
+// or one whose rows lie far from every request. Such a control gives the
+// judge nothing Wispr said that day, so a judge that marks every request
+// not useful passes it without reading a single old answer; the replay must
+// print UNKNOWN, ask the judge nothing and play nothing. Its control, an
+// export that answers one request of two, is taken: a request that truly
+// got no answer that day is judged with nothing said, and no answer is
+// made up for it.
+func TestAControlExportWithNoRowOfTheRequestsIsUnknown(t *testing.T) {
+	first := &corpusRequest{ID: "1", Session: "S1", From: lateBase, To: lateBase.Add(time.Second), Said: "Wispr, what is new?", Outcomes: []corpusOutcome{{Answer: true}}}
+	second := &corpusRequest{ID: "2", Session: "S1", From: lateBase.Add(5 * time.Minute), To: lateBase.Add(5*time.Minute + time.Second), Said: "Wispr, say nothing.", Outcomes: []corpusOutcome{{SayNothing: true}}}
+	row := func(session string, at time.Time) questionRow {
+		return questionRow{SessionID: session, HeardFrom: at, HeardTo: at.Add(time.Second), Heard: "wispr what is new", Outcome: "answered", Answer: "OLD-ANSWER The tap is blue."}
+	}
+	for _, c := range []struct {
+		name    string
+		rows    []questionRow
+		unknown bool
+	}{
+		{"an empty export", nil, true},
+		{"an export of another session", []questionRow{row("S2", lateBase)}, true},
+		{"an export whose rows lie far from every request", []questionRow{row("S1", lateBase.Add(time.Hour))}, true},
+		{"control: an export that answers one request of two", []questionRow{row("S1", lateBase)}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			model := &judgeClient{answer: `{"useful": false, "why": "It did not answer."}`}
+			report, why := runControl(t.Context(), &replayJudge{client: model}, "questions.json", 4, []*corpusRequest{first, second}, nil, c.rows)
+			switch {
+			case c.unknown && !strings.Contains(why, "holds no question-log row of the replayed requests"):
+				t.Errorf("the control is taken (why %q, report %+v); want UNKNOWN, the export holding no row of the requests", why, report)
+			case c.unknown && model.prompt() != "":
+				t.Errorf("the judge was asked about a control with no row: %s", model.prompt())
+			case !c.unknown && (why != "" || report == nil || len(report.Verdicts) != 2 || report.Verdicts[0].Rows != 1 || report.Verdicts[1].Rows != 0):
+				t.Errorf("why %q, report %+v; want both requests judged, the second with no row of its own", why, report)
+			case !c.unknown && !strings.Contains(model.prompt(), "OLD-ANSWER The tap is blue."):
+				t.Errorf("the judge was not given what Wispr said that day: %s", model.prompt())
+			}
+		})
+	}
+	t.Run("through the command: an empty export plays nothing", func(t *testing.T) {
+		var asked atomic.Int64
+		endpoint := startScriptedJudge(t, func(string, string) string {
+			asked.Add(1)
+			return `{"useful": false, "why": "It did not answer."}`
+		})
+		configPath := firstAudioUnit(t, playUnit)
+		addJudgeProvider(t, configPath, endpoint)
+		session, recording, now := playedExport(t)
+		corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
+			map[string]any{"id": "1", "session": "S1", "from": now.Add(-time.Second), "to": now, "said": "The room talks about a tap."},
+			map[string]any{"say_nothing": true})}})
+		var stdout, stderr cliOutput
+		code := runVoiceReplay(t.Context(), []string{"--session", session, "--audio", recording, "--corpus", corpus, "--engine", "gptlive", "--backend-model", "gpt-6-luna", "--dry-run-acts",
+			"--judge", "judge-local/claude-test", "--judge-control", writeJSON(t, "questions.json", []any{}), "--control-max-useful", "4", "--json"}, configPath, playDeps(), &stdout, &stderr)
+		var report struct {
+			Unknown string            `json:"unknown"`
+			Runs    []json.RawMessage `json:"runs"`
+		}
+		if err := json.Unmarshal([]byte(stdout.String()), &report); err != nil {
+			t.Fatalf("exit %d, the report is no JSON document (%v)\nstdout %s\nstderr %s", code, err, stdout.String(), stderr.String())
+		}
+		if code != 1 || !strings.Contains(report.Unknown, "holds no question-log row") || len(report.Runs) != 0 || asked.Load() != 0 {
+			t.Errorf("exit %d, unknown %q, %d runs, %d judge calls; want exit 1, UNKNOWN for an export with no row, no run and no call\nstderr %s", code, report.Unknown, len(report.Runs), asked.Load(), stderr.String())
+		}
+	})
+}
