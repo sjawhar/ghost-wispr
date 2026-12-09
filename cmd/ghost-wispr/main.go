@@ -1281,8 +1281,8 @@ func main() {
 		slog.Warn("raw erase reservations", "error", err)
 	}
 	startCertificateExpiryChecks(ctx, cfgStore, warningRegistry, certificateExpiryCheckEvery, googleauth.CertExpiry)
-	// Dispatch's project keys: keyterms of the live transcript, and the
-	// projects whose spoken keys the voice writes as keys (R4).
+	// Dispatch's project keys: keyterms of the live transcript, read at each
+	// dial (R4).
 	var dispatchProjects projectKeys
 	if cfg.SpeakerEnabled && cfg.DispatchToken != "" && cfg.Voice.DispatchURL != "" {
 		if client, err := dispatch.NewClient(cfg.Voice.DispatchURL, cfg.DispatchToken, newDispatchHTTP(appLogger)); err != nil {
@@ -1996,7 +1996,6 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			red:         func() bool { return hardware.voiceRed(capture, micStatus) },
 			notify:      hub.BroadcastVoiceEvent,
 			notice:      agents.notice,
-			projects:    dispatchProjects.Get,
 			waiting:     waitingLED{hardware},
 		}); err != nil {
 			slog.Warn("the meeting voice is off", "error", err)

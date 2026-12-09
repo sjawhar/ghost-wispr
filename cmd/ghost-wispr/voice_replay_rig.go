@@ -110,7 +110,7 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		keys, err := recorded.Projects(readCtx)
 		cancel()
 		if err != nil {
-			rc.logger.Warn("voice replay: Dispatch's project keys could not be read; spoken keys are not written as keys", "error", err)
+			rc.logger.Warn("voice replay: Dispatch's project keys could not be read; the replayed transcript's keyterms hold none", "error", err)
 		}
 		projects = keys
 	}
@@ -153,7 +153,6 @@ func newReplayRig(ctx context.Context, rc *replayRigConfig) (_ *replayRig, err e
 		Session:        r.sessions.settled,
 		SessionMark:    r.sessions.mark,
 		SessionOfStart: r.sessions.ofStart,
-		Projects:       func() []string { return projects },
 		Red:            r.sessions.recording,
 		Timing:         replayTiming(voiceTiming(rc.logger), rc.log),
 		Notice:         dryNotice(rc.log),
