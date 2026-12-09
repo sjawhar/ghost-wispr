@@ -1998,11 +1998,14 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    write: it turns the bound off only if the file grows after it. A sample not yet in the file was
    captured at most two periods and the buffer before (61 ms with arecord's 40 ms buffer and 10 ms
    periods). That includes 1 ms for the interrupt that delivers a period, an assumption about the
-   Pi, not a measured bound. The size
+   Pi, not a measured bound. That holds only for a sample that reaches the file, so a read that
+   finds the whole file bounds nothing: arecord rewrites its header and closes the file before it
+   closes its capture, and the substream can show it running after its last write. The size
    read is the file's length, never arecord's offset in it: arecord seeks back to rewrite the
    header as it ends, and a read that finds only the header counts only before the first sample.
-   The recording's end lies between the start plus its length
-   and the last anchor, and a silence's length is never longer than its length in the file.
+   The recording shows every sound that starts before its end's early bound, which the start plus
+   its length gives, or a read that found fewer samples than the file holds, whichever is later;
+   and a silence's length is never longer than its length in the file.
    Every check passes or fails only when its verdict holds for every time between the bounds, and
    otherwise reports UNKNOWN with how late the recording's times may be. `playback-cancel` passes a
    stop when the late time of its tail is within 20 ms, and fails it when even the early time is
