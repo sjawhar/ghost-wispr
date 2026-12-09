@@ -41,6 +41,11 @@ type replayHeader struct {
 	Envoy      string          `json:"envoy"`
 	Unmeasured string          `json:"unmeasured"`
 	Acts       string          `json:"acts"`
+	Bars       string          `json:"bars"`
+	// JudgeControl is the judge's control (runControl), nil when none was
+	// given; JudgeControlRule says which.
+	JudgeControl     *controlReport `json:"judge_control"`
+	JudgeControlRule string         `json:"judge_control_rule"`
 }
 
 // sessionHeader is a replayed session: where it was read from, and its
@@ -89,7 +94,13 @@ type replayRun struct {
 	// project list the unit reads before the meeting.
 	Outside []dispatchReport `json:"dispatch_outside_requests"`
 	Replies []replyReport    `json:"replies"`
-	Summary replaySummary    `json:"summary"`
+	// LateAnswers is the run's late-answer count (countLateAnswers), nil
+	// when the run did not play.
+	LateAnswers *lateAnswerReport `json:"late_answers"`
+	Summary     replaySummary     `json:"summary"`
+	// Bars is whether the run meets the replay's bars (barsOf), nil when
+	// it did not play.
+	Bars *barsReport `json:"bars"`
 }
 
 // jumpReport is a clock jump (clockJump): the segment stored at RecordedAt
@@ -101,7 +112,8 @@ type jumpReport struct {
 }
 
 // requestReport is one request: its times are seconds after its to, on the
-// replay's clock.
+// replay's clock. WakeWord says its words hold the wake word, which a bar
+// reads (barsOf).
 type requestReport struct {
 	ID             string           `json:"id"`
 	Session        string           `json:"session"`
@@ -109,19 +121,48 @@ type requestReport struct {
 	To             string           `json:"to"`
 	Needs          string           `json:"needs"`
 	Said           string           `json:"said"`
+	WakeWord       bool             `json:"wake_word"`
 	ClockUncertain bool             `json:"clock_uncertain"`
 	Heard          []heardReport    `json:"heard"`
+	Calls          []callReport     `json:"calls"`
 	Dispatch       []dispatchReport `json:"dispatch"`
 	Envoy          []envoyReport    `json:"envoy"`
 	Acts           []actReport      `json:"acts"`
 	Spoken         []spokenReport   `json:"spoken"`
 	Replies        []replyReport    `json:"replies"`
 	FirstAudio     *float64         `json:"first_audio_after_to"`
+	Held           []heldReport     `json:"held_past_exchange"`
+	SpokenFacts    []spokenFact     `json:"spoken_facts"`
 	Outcomes       []corpusOutcome  `json:"outcomes"`
 	CodeCheck      verdict          `json:"code_check"`
 	Judge          *judgeReport     `json:"judge"`
 	Useful         bool             `json:"useful"`
 	Result         string           `json:"result"`
+}
+
+// callReport is one function call the loop ran in the request's span: the
+// exchange it belongs to, the function, its arguments, and its result.
+type callReport struct {
+	AfterTo  float64 `json:"after_to"`
+	Exchange int     `json:"exchange"`
+	Name     string  `json:"name"`
+	Args     string  `json:"args"`
+	Status   string  `json:"status"`
+	Output   string  `json:"output"`
+	TookMS   int64   `json:"took_ms"`
+}
+
+// heldReport is an answer of the voice whose words it said in the request's
+// span, in exchange SaidIn, and whose audio the speaker started only in a
+// later exchange, PlayedIn, WaitS seconds after its words; or never (WaitS
+// nil): held to the replay's end, or cut before its first frame.
+type heldReport struct {
+	AfterTo  float64  `json:"after_to"`
+	Text     string   `json:"text"`
+	SaidIn   int      `json:"said_in_exchange"`
+	PlayedIn int      `json:"played_in_exchange,omitempty"`
+	WaitS    *float64 `json:"wait_s"`
+	State    string   `json:"state"`
 }
 
 // heardReport is a final the live transcription gave in the request's span.
@@ -224,7 +265,16 @@ func newReplayDocument(opts *replayOptions, cfg *config.Config, sessions []*repl
 		Envoy:      "none configured: the voice has no agent functions",
 		Unmeasured: replayUnmeasured,
 		Acts:       "dry: no Envoy message was sent or published, no notice sent, and nothing was written to Dispatch; Dispatch's and Envoy's reads are live",
+		Bars:       replayBarsRule,
 	}}
+	switch {
+	case opts.judge == "":
+		doc.Header.JudgeControlRule = "none: no --judge"
+	case opts.judgeControl == "":
+		doc.Header.JudgeControlRule = "none: no --judge-control, so nothing shows the judge can tell a bad answer"
+	default:
+		doc.Header.JudgeControlRule = fmt.Sprintf("the judge, on what Wispr said on the replayed day (%s), may mark at most %d of the requests useful, else the replay prints UNKNOWN", opts.judgeControl, opts.controlMax)
+	}
 	if cfg.Concierge.EnvoyURL != "" {
 		doc.Header.Envoy = "the live registry; every send and publish dry"
 	}
@@ -300,10 +350,10 @@ func (r *replayRun) count(req *requestReport) {
 
 // failed reports whether the run fails the replay: it marked nothing
 // (UNKNOWN), was stopped or did not run, has a request the judge gave no
-// verdict on, or has fewer useful requests than minUseful (when it is 0 or
-// more).
+// verdict on, misses its bars (barsOf), or has fewer useful requests than
+// minUseful (when it is 0 or more).
 func (r *replayRun) failed(minUseful int) bool {
-	return r.Unknown != "" || r.Stopped != "" || r.Summary.JudgeFailed > 0 || (minUseful >= 0 && r.Summary.Useful < minUseful)
+	return r.Unknown != "" || r.Stopped != "" || r.Summary.JudgeFailed > 0 || (r.Bars != nil && !r.Bars.Met) || (minUseful >= 0 && r.Summary.Useful < minUseful)
 }
 
 // exitCode is the replay's exit status: 1 when it marked nothing (UNKNOWN),
@@ -320,8 +370,9 @@ func (d *replayDocument) exitCode(minUseful int) int {
 	return 0
 }
 
-// fill marks each request and writes what the run saw in its span, and
-// lists every dry act and every recorded reply of the run.
+// fill marks each request and writes what the run saw in its span, lists
+// every dry act and every recorded reply of the run, counts its late
+// answers, and reads its bars.
 func (r *replayRun) fill(ctx context.Context, requests []*corpusRequest, owned map[*corpusRequest][]int, plans map[string]*replayPlan, log *replayLog, record *replayRecord, judge *replayJudge) {
 	// The spans of the requests whose first segment played.
 	spans := requestSpans(requests, owned, plans)
@@ -338,7 +389,7 @@ func (r *replayRun) fill(ctx context.Context, requests []*corpusRequest, owned m
 		}
 	}
 	for _, req := range requests {
-		report := requestReport{ID: req.ID, Session: req.Session, From: utcText(req.From), To: utcText(req.To), Needs: req.Needs, Said: req.Said, Outcomes: req.Outcomes}
+		report := requestReport{ID: req.ID, Session: req.Session, From: utcText(req.From), To: utcText(req.To), Needs: req.Needs, Said: req.Said, WakeWord: req.wake, Outcomes: req.Outcomes}
 		span, played := spans[req]
 		if !played {
 			report.CodeCheck = verdict{Why: "its segments did not play"}
@@ -370,6 +421,8 @@ func (r *replayRun) fill(ctx context.Context, requests []*corpusRequest, owned m
 		r.count(&report)
 		r.Requests = append(r.Requests, report)
 	}
+	r.countLateAnswers(ctx, log, record, judge)
+	r.Bars = barsOf(r)
 }
 
 // actsOf is every dry act of log, in the order they began: a comment's
@@ -458,12 +511,20 @@ func inAnySpan(spans map[*corpusRequest][2]time.Time, at time.Time) bool {
 	return false
 }
 
-// describe writes what run saw in its span, its times after to.
+// describe writes what run saw in its span, its times after to: what the
+// room said, each function call, read and dry act, what the voice said and
+// its first audio, its answers held past their exchange, and the facts it
+// said that nothing it was given held (spokenFacts).
 func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, acts []actReport, replies []replyReport, session string) {
 	after := func(t time.Time) float64 { return math.Round(t.Sub(to).Seconds()*1000) / 1000 }
 	for _, s := range log.segments {
 		if s.Session == session && run.holds(s.At) {
 			r.Heard = append(r.Heard, heardReport{AfterTo: after(s.At), Speaker: s.Speaker, Text: s.Text})
+		}
+	}
+	for i := range log.calls {
+		if c := &log.calls[i]; c.Recording == session && run.holds(c.At) {
+			r.Calls = append(r.Calls, callReport{AfterTo: after(c.At), Exchange: c.Exchange, Name: c.Name, Args: c.Args, Status: c.Status, Output: c.Output, TookMS: c.Took.Milliseconds()})
 		}
 	}
 	for _, c := range log.dispatch {
@@ -502,6 +563,20 @@ func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, 
 		}
 		if run.holds(at) {
 			r.Spoken = append(r.Spoken, spokenReport{AfterTo: after(at), Text: s.Text, State: s.state()})
+			if !s.Played.IsZero() || s.Joined {
+				for _, f := range spokenFacts(s.Text, evidenceBefore(log, s.At)) {
+					f.AfterTo = after(at)
+					r.SpokenFacts = append(r.SpokenFacts, f)
+				}
+			}
+		}
+		if !s.Played.IsZero() && run.holds(s.Played) && (r.FirstAudio == nil || after(s.Played) < *r.FirstAudio) {
+			first := after(s.Played)
+			r.FirstAudio = &first
+		}
+		if held, ok := heldPast(s, log.exchanges); ok && run.holds(s.At) {
+			held.AfterTo = after(s.At)
+			r.Held = append(r.Held, held)
 		}
 	}
 	for i := range replies {
@@ -509,13 +584,31 @@ func (r *requestReport) describe(run *requestRun, to time.Time, log *replayLog, 
 			r.Replies = append(r.Replies, *reply)
 		}
 	}
-	for _, e := range log.timings {
-		if e.Event == "first_audio" && e.Session == session && run.holds(e.At) {
-			first := after(e.At)
-			r.FirstAudio = &first
-			break
-		}
+}
+
+// heldPast is s as an answer held past its exchange: one whose words the
+// voice said in an exchange of its session and whose audio the speaker
+// started only in a later one, or never started (and that played inside no
+// other speech). ok is false for any other speech.
+func heldPast(s *spokenText, exchanges []exchangeEntry) (heldReport, bool) {
+	saidIn := exchangeAt(exchanges, s.Recording, s.At)
+	if saidIn == 0 {
+		return heldReport{}, false
 	}
+	held := heldReport{Text: s.Text, SaidIn: saidIn, State: s.state()}
+	switch {
+	case s.Played.IsZero() && !s.Joined:
+		return held, true
+	case s.Played.IsZero():
+		return heldReport{}, false
+	}
+	held.PlayedIn = exchangeAt(exchanges, s.Recording, s.Played)
+	if held.PlayedIn <= saidIn {
+		return heldReport{}, false
+	}
+	wait := seconds2(s.Played.Sub(s.At))
+	held.WaitS = &wait
+	return held, true
 }
 
 // judgeInput is what the judge reads of the request: the room's words, the

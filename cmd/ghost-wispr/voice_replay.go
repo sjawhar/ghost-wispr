@@ -25,12 +25,13 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
+	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
 const voiceReplayUsage = "usage: ghost-wispr voice replay --session ID|FILE [--session ...] [--audio FILE] [--from TIME --to TIME] --corpus FILE\n" +
 	"                         [--replies FILE] --engine gptlive|dgagent [--engine ...] [--backend-model MODEL ...]\n" +
-	"                         [--think-model PROVIDER/MODEL ...] --dry-run-acts [--loopback CARD] [--judge PROVIDER/MODEL]\n" +
-	"                         [--min-useful N] [--json] [--config FILE]\n" +
+	"                         [--think-model PROVIDER/MODEL ...] --dry-run-acts [--loopback CARD] [--judge PROVIDER/MODEL\n" +
+	"                         [--judge-control FILE --control-max-useful N]] [--min-useful N] [--json] [--config FILE]\n" +
 	"  Replays recorded meetings through the meeting voice as the unit runs it, dry, and reports whether each request\n" +
 	"  of the corpus was useful. Each session's recording plays in real time into the ALSA loopback's device 1\n" +
 	"  (snd-aloop; --loopback names its card, Loopback by default), and the replay captures the loopback's device 0\n" +
@@ -45,9 +46,18 @@ const voiceReplayUsage = "usage: ghost-wispr voice replay --session ID|FILE [--s
 	"  time, as Envoy delivered it. --judge adds a model judge, a provider/model as summarization.model names one, at\n" +
 	"  temperature 0 where its provider takes one, of another maker than each default model of the voices run\n" +
 	"  (voice.backend_model, voice.dgagent.think_model); a compared model of the judge's maker runs, and the report\n" +
-	"  names the shared maker beside its score. --min-useful exits 1 when fewer requests of a run are useful. The\n" +
-	"  voice's functions read the live Dispatch, with GHOST_WISPR_DISPATCH_TOKEN, Envoy's registry and the unit's\n" +
-	"  past meetings; they message no agent and write nothing to Dispatch: each act goes in the report."
+	"  names the shared maker beside its score. --judge-control is the question log of the replayed day\n" +
+	"  (ghost-wispr voice questions --json): before anything plays, the judge marks what Wispr said that day with\n" +
+	"  each request, and when it marks more than --control-max-useful useful it cannot tell a bad answer, and the\n" +
+	"  replay prints UNKNOWN. Each run must meet its bars on its own: at least 9 in 10 of the requests whose words\n" +
+	"  hold the wake word useful (a word that is the wake word or a sound-alike of it, as \"Whisper\"), every other\n" +
+	"  request useful, and on Deepgram a late-answer count of 0; a run that misses them, or with fewer useful\n" +
+	"  requests than --min-useful, exits 1. The late-answer count is the voice's speeches that started inside an\n" +
+	"  exchange and answer an earlier exchange's request it did not ask for: a conversation opened for one exchange\n" +
+	"  (Deepgram) answers that exchange; a speech in a session's first exchange answers it; on a kept session\n" +
+	"  (GPT-Live) the judge ties the others, and without one the count is UNKNOWN. The voice's functions read the\n" +
+	"  live Dispatch, with GHOST_WISPR_DISPATCH_TOKEN, Envoy's registry and the unit's past meetings; they message\n" +
+	"  no agent and write nothing to Dispatch: each act goes in the report."
 
 // replayNeedsDry is why a replay needs --dry-run-acts: a past meeting's
 // questions, sent from the unit's identity, would reach real agents stale.
@@ -76,7 +86,9 @@ type replayOptions struct {
 	thinkModels   []string // --think-model, in order
 	card          string
 	judge         string
-	minUseful     int // -1: none
+	judgeControl  string // --judge-control: the question log of the replayed day
+	controlMax    int    // --control-max-useful, -1: none
+	minUseful     int    // -1: none
 	json          bool
 	configPath    string
 }
@@ -204,6 +216,10 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 	// span, a judge of the voice's maker, a session whose recording does not
 	// play. Only then is a run that can mark nothing UNKNOWN.
 	requests := selectRequests(corpus, sessions, opts.from, opts.to)
+	detector := transcript.New(cfg.Voice.WakePhrases)
+	for _, req := range requests {
+		req.wake = holdsWakeWord(detector, req.Said)
+	}
 	owned, unknown, err := ownSegments(requests, sessions)
 	if err != nil {
 		return usage("the corpus: " + err.Error())
@@ -214,6 +230,12 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 			return usage("--judge: " + err.Error())
 		}
 		doc.Header.Judge = fmt.Sprintf("%s, of the maker %s, %s: a request is useful when the code check and the judge both say so", opts.judge, judge.maker, judge.temperature)
+	}
+	var controlRowsRead []questionRow
+	if opts.judgeControl != "" {
+		if controlRowsRead, err = readQuestionRows(opts.judgeControl); err != nil {
+			return usage("--judge-control: " + err.Error())
+		}
 	}
 	scratch, err := os.MkdirTemp("", "ghost-wispr-replay-")
 	if err != nil {
@@ -251,6 +273,16 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 	for i := range runs {
 		if _, _, err := replayVoice(&runs[i].cfg, runs[i].engine, deps.voice); err != nil {
 			return fail(fmt.Errorf("--engine %s with %s: %w", runs[i].engine, runs[i].model, err))
+		}
+	}
+	// The judge's control comes before anything plays: a judge that cannot
+	// tell a bad answer makes every run's judgment UNKNOWN.
+	if judge != nil && opts.judgeControl != "" {
+		control, why := runControl(ctx, judge, opts.judgeControl, opts.controlMax, requests, sessions, controlRowsRead)
+		doc.Header.JudgeControl = control
+		if why != "" {
+			doc.Unknown = why
+			return printReplay(out, doc, opts.json, opts.minUseful)
 		}
 	}
 	logf := func(format string, args ...any) { _, _ = fmt.Fprintf(stderr, "voice replay: "+format+"\n", args...) }
@@ -318,7 +350,7 @@ type playedRun struct {
 func (p *playedRun) play(ctx context.Context, rc *replayRigConfig, run *replayRun, stderr io.Writer) error {
 	log := &replayLog{}
 	rc.log = log
-	rc.logger = slog.New(timingCapture{next: logging.New(stderr, slog.LevelWarn).Handler(), log: log})
+	rc.logger = logging.New(stderr, slog.LevelWarn)
 	rig, err := newReplayRig(ctx, rc)
 	if err != nil {
 		return err
@@ -363,7 +395,7 @@ func playFrom(s *replaySession, room *roomAudio, windowed bool) time.Duration {
 // parseReplayArgs reads a replay's arguments, or says what is wrong with
 // them.
 func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
-	opts := replayOptions{minUseful: -1, configPath: configPath}
+	opts := replayOptions{minUseful: -1, controlMax: -1, configPath: configPath}
 	flags := flag.NewFlagSet("voice replay", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.Func("session", "", func(v string) error { opts.sessions = append(opts.sessions, v); return nil })
@@ -378,6 +410,8 @@ func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
 	flags.StringVar(&opts.card, "loopback", replayLoopbackCard, "")
 	dry := flags.Bool("dry-run-acts", false, "")
 	flags.StringVar(&opts.judge, "judge", "", "")
+	flags.StringVar(&opts.judgeControl, "judge-control", "", "")
+	flags.IntVar(&opts.controlMax, "control-max-useful", -1, "")
 	flags.IntVar(&opts.minUseful, "min-useful", -1, "")
 	flags.BoolVar(&opts.json, "json", false, "")
 	flags.StringVar(&opts.configPath, "config", configPath, "")
@@ -397,6 +431,10 @@ func parseReplayArgs(args []string, configPath string) (replayOptions, string) {
 		return opts, fmt.Sprintf("give --engine %s, --engine %s or both: the voices the replay drives", config.VoiceEngineGPTLive, config.VoiceEngineDGAgent)
 	case strings.TrimSpace(opts.card) == "":
 		return opts, "--loopback names no card"
+	case opts.judgeControl != "" && opts.judge == "":
+		return opts, "--judge-control is the judge's control: give --judge"
+	case (opts.judgeControl != "") != (opts.controlMax >= 0):
+		return opts, "--judge-control and --control-max-useful N (0 or more) go together: the control's file, and how many of its requests the judge may mark useful"
 	}
 	if problem := checkVoiceArgs(&opts); problem != "" {
 		return opts, problem

@@ -15,16 +15,55 @@ type replayLog struct {
 	// (replaySessions.playing); the rig sets it before anything is kept.
 	recording func() string
 
-	mu       sync.Mutex
-	dispatch []dispatchCall
-	lookups  []envoyLookup
-	sends    []envoySend
-	writes   []dispatchWrite
-	notices  []envoyNotice
-	spoken   []spokenText
-	timings  []timingEvent
-	segments []heardSegment
-	replies  []replyEntry
+	mu            sync.Mutex
+	dispatch      []dispatchCall
+	lookups       []envoyLookup
+	sends         []envoySend
+	writes        []dispatchWrite
+	notices       []envoyNotice
+	spoken        []spokenText
+	segments      []heardSegment
+	replies       []replyEntry
+	calls         []functionCall
+	conversations []conversationEntry
+	exchanges     []exchangeEntry
+}
+
+// exchangeEntry is one exchange the loop opened in a recorder session: its
+// number there, from 1, as the loop numbers them (each wake of a session
+// that plays opens the next), and when its wake was heard (the loop's
+// wake_heard timing line). An exchange ends before the next one opens, and
+// the voice's audio is held between exchanges, so a speech that starts
+// after an exchange opened and before the next starts in it.
+type exchangeEntry struct {
+	Recording string
+	N         int
+	At        time.Time
+}
+
+// functionCall is one function call the loop ran on the function set: its
+// recorder session and exchange (as the loop gave them, tools.Call), when it
+// began, its arguments, and its result.
+type functionCall struct {
+	At        time.Time
+	Recording string
+	Exchange  int
+	Name      string
+	Args      string
+	Status    string
+	Output    string
+	Took      time.Duration
+}
+
+// conversationEntry is one conversation the voice opened (loggedVoice): its
+// number in the run, from 1, its recorder session, when the loop opened it,
+// and whether it is one session for the meeting (GPT-Live) or one for an
+// exchange (Deepgram; voice.Voice.KeepsSession).
+type conversationEntry struct {
+	N       int
+	Session string
+	Opened  time.Time
+	Keeps   bool
 }
 
 // dispatchCall is one Dispatch read the voice's functions made.
@@ -126,16 +165,23 @@ type envoyNotice struct {
 }
 
 // spokenText is one speech of the voice, by its per-speech id (K1's Speech):
-// when the voice said its first words, its words, when the speaker took its
-// first audio (zero: never), and how it ended: played to its end, or cut.
+// the conversation that spoke it (conversationEntry.N, 0 when the log never
+// saw its words), when the voice said its first words (or, before any, when
+// the speaker started it), its words, when the speaker took its first audio
+// (zero: never), and how and when it ended: played to its end, or cut.
+// Joined says the speaker played its audio in a speech another owner
+// started (audio.SpeechEvent.Joined): it has no start of its own.
 type spokenText struct {
-	At        time.Time
-	Recording string
-	Speech    uint64
-	Text      string
-	Played    time.Time
-	Ended     bool
-	Cut       bool
+	At           time.Time
+	Recording    string
+	Conversation int
+	Speech       uint64
+	Text         string
+	Played       time.Time
+	Ended        bool
+	EndedAt      time.Time
+	Cut          bool
+	Joined       bool
 }
 
 // state is what became of the speech: played whole, cut, or never played.
@@ -148,12 +194,6 @@ func (s *spokenText) state() string {
 		return "played"
 	}
 	return "cut"
-}
-
-type timingEvent struct {
-	At      time.Time
-	Event   string
-	Session string
 }
 
 // heardSegment is one final the live transcription gave while a session
@@ -257,17 +297,24 @@ func (l *replayLog) holderOf(role string) (holder string, state envoy.SessionSta
 	return "", ""
 }
 
-// said keeps the words the voice said in speech, at at: a speech's words
-// can come in parts, which the loop joins as they come (loopSaid).
-func (l *replayLog) said(speech uint64, text string, at time.Time) {
+// said keeps the words the voice said in speech, at at, in conversation
+// (conversationEntry.N): a speech's words can come in parts, which the loop
+// joins as they come (loopSaid).
+func (l *replayLog) said(speech uint64, text string, at time.Time, conversation int) {
 	recording := l.recordingNow()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if s := l.speechLocked(speech); s != nil {
+		if s.Text == "" {
+			s.At = at
+		}
 		s.Text += text
+		if s.Conversation == 0 {
+			s.Conversation = conversation
+		}
 		return
 	}
-	l.spoken = append(l.spoken, spokenText{At: at, Recording: recording, Speech: speech, Text: text})
+	l.spoken = append(l.spoken, spokenText{At: at, Recording: recording, Conversation: conversation, Speech: speech, Text: text})
 }
 
 // played notes that the speaker took speech's first audio at at.
@@ -285,13 +332,61 @@ func (l *replayLog) played(speech uint64, at time.Time) {
 	}
 }
 
-// ended notes that speech ended: played to its end, or cut.
-func (l *replayLog) ended(speech uint64, cut bool) {
+// ended notes that speech ended at at: played to its end, or cut.
+func (l *replayLog) ended(speech uint64, cut bool, at time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if s := l.speechLocked(speech); s != nil {
-		s.Ended, s.Cut = true, cut
+		s.Ended, s.EndedAt, s.Cut = true, at, cut
 	}
+}
+
+// joinedIn notes that the speaker played speech's audio in a speech another
+// owner started.
+func (l *replayLog) joinedIn(speech uint64) {
+	recording := l.recordingNow()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.speechLocked(speech)
+	if s == nil {
+		l.spoken = append(l.spoken, spokenText{At: time.Now(), Recording: recording, Speech: speech})
+		s = &l.spoken[len(l.spoken)-1]
+	}
+	s.Joined = true
+}
+
+// opened keeps a conversation the voice opened now in session, and returns
+// its number in the run.
+func (l *replayLog) opened(session string, keeps bool) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := len(l.conversations) + 1
+	l.conversations = append(l.conversations, conversationEntry{N: n, Session: session, Opened: time.Now(), Keeps: keeps})
+	return n
+}
+
+// ran keeps a function call the loop ran.
+func (l *replayLog) ran(c *functionCall) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, *c)
+}
+
+// woke keeps the exchange a wake heard at at opened in session; a wake with
+// no recorder session opens no numbered exchange.
+func (l *replayLog) woke(session string, at time.Time) {
+	if session == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 1
+	for i := range l.exchanges {
+		if l.exchanges[i].Recording == session {
+			n++
+		}
+	}
+	l.exchanges = append(l.exchanges, exchangeEntry{Recording: session, N: n, At: at})
 }
 
 // speechLocked is the entry of speech, or nil. The caller holds mu.
@@ -302,12 +397,6 @@ func (l *replayLog) speechLocked(speech uint64) *spokenText {
 		}
 	}
 	return nil
-}
-
-func (l *replayLog) timed(e *timingEvent) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.timings = append(l.timings, *e)
 }
 
 func (l *replayLog) heard(s *heardSegment) {
@@ -329,6 +418,7 @@ func (l *replayLog) snapshot() *replayLog {
 	return &replayLog{
 		dispatch: slices.Clone(l.dispatch), lookups: slices.Clone(l.lookups), sends: slices.Clone(l.sends),
 		writes: slices.Clone(l.writes), notices: slices.Clone(l.notices), spoken: slices.Clone(l.spoken),
-		timings: slices.Clone(l.timings), segments: slices.Clone(l.segments), replies: slices.Clone(l.replies),
+		segments: slices.Clone(l.segments), replies: slices.Clone(l.replies), calls: slices.Clone(l.calls),
+		conversations: slices.Clone(l.conversations), exchanges: slices.Clone(l.exchanges),
 	}
 }

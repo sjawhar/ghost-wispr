@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"strings"
 	"time"
 
@@ -294,46 +293,4 @@ func errText(err error) string {
 		return ""
 	}
 	return err.Error()
-}
-
-// timingCapture is the replay's log: it keeps the voice's timing lines
-// (voiceTiming), and passes the warnings on to next.
-type timingCapture struct {
-	next slog.Handler
-	log  *replayLog
-}
-
-func (h timingCapture) Enabled(_ context.Context, level slog.Level) bool {
-	return level >= slog.LevelInfo
-}
-
-//nolint:gocritic // slog.Handler's Handle takes the record by value.
-func (h timingCapture) Handle(ctx context.Context, record slog.Record) error {
-	if record.Message == "voice timing" {
-		event := timingEvent{}
-		record.Attrs(func(a slog.Attr) bool {
-			switch a.Key {
-			case "event":
-				event.Event = a.Value.String()
-			case "session_id":
-				event.Session = a.Value.String()
-			case "at_unix_ns":
-				event.At = time.Unix(0, a.Value.Int64())
-			}
-			return true
-		})
-		h.log.timed(&event)
-	}
-	if record.Level >= slog.LevelWarn && h.next.Enabled(ctx, record.Level) {
-		return h.next.Handle(ctx, record)
-	}
-	return nil
-}
-
-func (h timingCapture) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return timingCapture{next: h.next.WithAttrs(attrs), log: h.log}
-}
-
-func (h timingCapture) WithGroup(name string) slog.Handler {
-	return timingCapture{next: h.next.WithGroup(name), log: h.log}
 }
