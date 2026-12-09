@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -348,7 +349,7 @@ func TestASlowRetiredResultHoldsTheNextSocketsAtMostItsWait(t *testing.T) {
 		&interfaces.ClientOptions{Host: "ws://" + srv.Listener.Addr().String()},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		transcribe.ResilientConfig{InitialReconnectDelay: time.Millisecond},
-		transcriptCallback{manager: manager}, newWarningsRegistry(), nil)
+		transcriptCallback{manager: manager}, newWarningsRegistry(), nil, log.Printf)
 	t.Cleanup(func() { _ = rc.Close() })
 	t.Cleanup(release) // before the client's close joins the readers
 	waitForHardwareWithin(t, 3*time.Second, "the first socket", rc.IsConnected)

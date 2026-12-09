@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -229,7 +230,7 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 			heard := &recordingManager{}
 			start := time.Now()
 			rc := newLiveTranscription(ctx, fixedKey(key), liveTranscriptionClientOptions(&cfg), constOpts(liveTranscriptionOptions(&cfg, rate, nil)),
-				liveTranscriptionConfig(&cfg, rate), transcriptCallback{manager: heard}, newWarningsRegistry(), nil)
+				liveTranscriptionConfig(&cfg, rate), transcriptCallback{manager: heard}, newWarningsRegistry(), nil, log.Printf)
 			defer func() { _ = rc.Close() }()
 			// The clip, then 2 s of silence, so Deepgram ends the utterance.
 			pcm := append(slices.Clone(clip), make([]byte, 2*2*rate)...)

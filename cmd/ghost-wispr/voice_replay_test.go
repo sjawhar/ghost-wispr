@@ -1221,7 +1221,7 @@ func TestAnOperationKeepsTheMeetingItBeganIn(t *testing.T) {
 			done := make(chan struct{})
 			go func() { begin(); close(done) }()
 			<-entered
-			sessions.end("S1", func() error { return nil })
+			sessions.end("S1", func() {})
 			sessions.begin("S2")
 			close(release)
 			<-done
@@ -1389,7 +1389,7 @@ func TestATitleReadInAnEarlierMeetingNamesTheNextSend(t *testing.T) {
 		}
 	}
 	send()
-	sessions.end("S1", func() error { return nil })
+	sessions.end("S1", func() {})
 	sessions.begin("S2")
 	send()
 	if got := log.snapshot().lookups; len(got) != 1 {

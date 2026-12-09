@@ -1799,7 +1799,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 		}
 		resilientConfig := liveTranscriptionConfig(&cfg, sampleRate)
 		callback := transcriptCallback{manager: manager, voice: &voiceHooks, stamp: capture.voiceStamp, keyterms: liveKeyterms}
-		candidateResilient := newLiveTranscription(ctx, liveTranscriptionCredential(cfgStore), cOptions, optsFor, resilientConfig, callback, warningRegistry, hub)
+		candidateResilient := newLiveTranscription(ctx, liveTranscriptionCredential(cfgStore), cOptions, optsFor, resilientConfig, callback, warningRegistry, hub, log.Printf)
 		resilientRef.Store(candidateResilient)
 		deepgramSendRef.Store(startMicMonitoring(ctx, &micLoops, capture, ordered, audioRecorder, candidateResilient, voiceAudio, micWait, log.Printf, hub))
 		return nil

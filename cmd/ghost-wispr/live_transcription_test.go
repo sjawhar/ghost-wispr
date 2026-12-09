@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -72,7 +73,7 @@ func TestLiveTranscriptionConnectsAfterATransientFirstDialFailure(t *testing.T) 
 		&interfaces.ClientOptions{Host: host, EnableKeepAlive: true},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: 200 * time.Millisecond, MaxReconnectBackoff: 200 * time.Millisecond},
-		transcriptCallback{}, warnings, nil)
+		transcriptCallback{}, warnings, nil, log.Printf)
 	t.Cleanup(func() { _ = rc.Close() })
 	if rc.IsConnected() {
 		t.Fatal("live transcription says connected after its first dial got HTTP 503")
@@ -196,7 +197,7 @@ func TestDeepgramWarningFollowsLaterDisconnects(t *testing.T) {
 		&interfaces.ClientOptions{Host: host, EnableKeepAlive: true},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: 20 * time.Millisecond, MaxReconnectBackoff: 50 * time.Millisecond},
-		transcriptCallback{}, warnings, nil)
+		transcriptCallback{}, warnings, nil, log.Printf)
 	t.Cleanup(func() { _ = rc.Close() })
 	// The first dial runs in the background.
 	waitForHardwareWithin(t, 3*time.Second, "the first dial to connect and clear the warning", func() bool {
@@ -272,7 +273,7 @@ func TestTheHubsDeepgramStatusEndsAtTheClientsState(t *testing.T) {
 		&interfaces.ClientOptions{Host: host, EnableKeepAlive: true},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: 20 * time.Millisecond, MaxReconnectBackoff: 50 * time.Millisecond},
-		transcriptCallback{}, newWarningsRegistry(), hub)
+		transcriptCallback{}, newWarningsRegistry(), hub, log.Printf)
 	t.Cleanup(func() { _ = rc.Close() })
 
 	settled := func(what string) {
@@ -371,7 +372,7 @@ func TestTheWarningChangesWithTheClientsStateAtOnce(t *testing.T) {
 		&interfaces.ClientOptions{Host: host, EnableKeepAlive: true},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: time.Hour, MaxReconnectBackoff: time.Hour},
-		transcriptCallback{}, warnings, hub)
+		transcriptCallback{}, warnings, hub, log.Printf)
 	t.Cleanup(func() { close(store.end); _ = rc.Close() })
 
 	select {
@@ -411,7 +412,7 @@ func TestCloseCancelsAStatusStoreItWaitsOn(t *testing.T) {
 		&interfaces.ClientOptions{Host: host, EnableKeepAlive: true},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: time.Hour, MaxReconnectBackoff: time.Hour},
-		transcriptCallback{}, newWarningsRegistry(), hub)
+		transcriptCallback{}, newWarningsRegistry(), hub, log.Printf)
 	select {
 	case <-store.entered:
 	case <-time.After(3 * time.Second):
@@ -485,7 +486,7 @@ func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.
 		&interfaces.ClientOptions{Host: host, EnableKeepAlive: true},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: time.Hour, MaxReconnectBackoff: time.Hour},
-		transcriptCallback{}, newWarningsRegistry(), hub)
+		transcriptCallback{}, newWarningsRegistry(), hub, log.Printf)
 	select {
 	case <-store.entered:
 		storeStart = time.Now()
@@ -542,7 +543,7 @@ func TestALateConnectedNeverHidesACurrentOutage(t *testing.T) {
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		// No reconnect during the test: the outage lasts.
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: time.Hour, MaxReconnectBackoff: time.Hour},
-		transcriptCallback{}, warnings, hub)
+		transcriptCallback{}, warnings, hub, log.Printf)
 	t.Cleanup(func() { free(); close(store.end); _ = rc.Close() })
 
 	select {
@@ -609,7 +610,7 @@ func TestEveryLiveSocketOptsOutOfDeepgramModelImprovement(t *testing.T) {
 		&interfaces.ClientOptions{Host: host, EnableKeepAlive: true},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: 20 * time.Millisecond, MaxReconnectBackoff: 50 * time.Millisecond},
-		transcriptCallback{}, newWarningsRegistry(), nil)
+		transcriptCallback{}, newWarningsRegistry(), nil, log.Printf)
 	t.Cleanup(func() { _ = rc.Close() })
 	// The peer keeps a connection only after its handshake reply, which can
 	// reach the client first: wait for both, so the drop closes it.
@@ -659,7 +660,7 @@ func TestTheLiveSocketAsksForResultsWithNoEntityDelay(t *testing.T) {
 			&interfaces.ClientOptions{Host: host, EnableKeepAlive: true},
 			constOpts(liveTranscriptionOptions(&cfg, 16000, []string{"INFRA"})),
 			transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: 20 * time.Millisecond, MaxReconnectBackoff: 50 * time.Millisecond},
-			transcriptCallback{}, newWarningsRegistry(), nil)
+			transcriptCallback{}, newWarningsRegistry(), nil, log.Printf)
 		waitForHardwareWithin(t, 3*time.Second, "the socket to connect", func() bool { return len(peer.handshakes()) >= 1 })
 		query := peer.handshakes()[0]
 		_ = rc.Close()
@@ -740,7 +741,7 @@ func TestAnOptionsChangeRedialsWithTheCurrentOptions(t *testing.T) {
 		&interfaces.ClientOptions{Host: host, EnableKeepAlive: true},
 		optsFor,
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: 20 * time.Millisecond, MaxReconnectBackoff: 50 * time.Millisecond},
-		transcriptCallback{}, newWarningsRegistry(), nil)
+		transcriptCallback{}, newWarningsRegistry(), nil, log.Printf)
 	t.Cleanup(func() { _ = rc.Close() })
 	waitForHardwareWithin(t, 3*time.Second, "the first socket", func() bool { return rc.IsConnected() && len(peer.handshakes()) >= 1 })
 	if q := peer.handshakes()[0]; len(q["no_delay"]) != 0 {
@@ -946,7 +947,7 @@ func TestAnOptionsChangeKeepsTheOldSocketsFinalResult(t *testing.T) {
 		&interfaces.ClientOptions{Host: host, EnableKeepAlive: true},
 		constOpts(&interfaces.LiveTranscriptionOptions{Model: "nova-3", Language: "en-US", Encoding: "linear16", SampleRate: 16000, Channels: 1}),
 		transcribe.ResilientConfig{BufferSize: 1 << 16, InitialReconnectDelay: 20 * time.Millisecond, MaxReconnectBackoff: 50 * time.Millisecond},
-		transcriptCallback{voice: heard}, newWarningsRegistry(), nil)
+		transcriptCallback{voice: heard}, newWarningsRegistry(), nil, log.Printf)
 	t.Cleanup(func() { _ = rc.Close() })
 	waitForHardwareWithin(t, 3*time.Second, "the first socket", rc.IsConnected)
 	_, _ = rc.Write(make([]byte, 3200)) // audio the old socket accepts

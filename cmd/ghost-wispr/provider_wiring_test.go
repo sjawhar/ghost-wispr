@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -455,7 +456,7 @@ func TestLiveTranscriptionDialsTheProviderURL(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	rc := newLiveTranscription(ctx, fixedKey(cfg.LiveTranscriptionKey()), liveTranscriptionClientOptions(&cfg),
-		constOpts(liveTranscriptionOptions(&cfg, 16000, nil)), liveTranscriptionConfig(&cfg, 16000), transcriptCallback{}, newWarningsRegistry(), nil)
+		constOpts(liveTranscriptionOptions(&cfg, 16000, nil)), liveTranscriptionConfig(&cfg, 16000), transcriptCallback{}, newWarningsRegistry(), nil, log.Printf)
 	t.Cleanup(func() { _ = rc.Close() })
 	select {
 	case d := <-dials:
