@@ -39,14 +39,9 @@ type Manager struct {
 	sessionEnded       func(sessionID string)
 	sessionStarted     func(sessionID string, seq uint64)
 
-	mu               sync.Mutex
-	currentSessionID string
-	currentStartedAt time.Time
-	// meeting is the current session's meeting context, which ends in the
-	// same step that clears or replaces the session (moveSessionLocked),
-	// before any session-ended hook runs (MeetingContext).
-	meeting                        context.Context
-	meetingCancel                  context.CancelFunc
+	mu                             sync.Mutex
+	currentSessionID               string
+	currentStartedAt               time.Time
 	manualSession                  bool
 	prevTimeout                    time.Duration
 	capturePaused                  bool              // no session may start while true
@@ -1230,45 +1225,12 @@ func (m *Manager) ActiveSession() (string, time.Time) {
 	return m.currentSessionID, m.currentStartedAt
 }
 
-// endedMeeting is the meeting context of every session that is not current:
-// it is done from the start.
-var endedMeeting = func() context.Context {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	return ctx
-}()
-
-// MeetingContext is the meeting context of recording session id: live while
-// id is the current session and the unit records, and done in the same step
-// that ends or replaces the session, or that pauses capture (PauseCapture),
-// before the session-ended hook. It is done at once for any other id. It
-// takes the manager's lock briefly and calls nothing.
-func (m *Manager) MeetingContext(id string) context.Context {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if id == "" || id != m.currentSessionID || m.meeting == nil {
-		return endedMeeting
-	}
-	return m.meeting
-}
-
-// moveSessionLocked makes id ("" for none) the current session: the last
-// session's meeting context ends here, and id's begins, done at once while
-// capture is paused (a start already under way when the pause came). With
-// none current, none is a test session (currentTest). m.mu is held.
+// moveSessionLocked makes id ("" for none) the current session. With none
+// current, none is a test session (currentTest). m.mu is held.
 func (m *Manager) moveSessionLocked(id string) {
-	if m.meetingCancel != nil {
-		m.meetingCancel()
-	}
 	m.currentSessionID = id
-	m.meeting, m.meetingCancel = nil, nil
 	if id == "" {
 		m.currentTest = false
-		return
-	}
-	m.meeting, m.meetingCancel = context.WithCancel(context.Background())
-	if m.capturePaused {
-		m.meetingCancel()
 	}
 }
 
@@ -1592,23 +1554,18 @@ func (m *Manager) endManualLocked() {
 	m.prevTimeout = 0
 }
 
-// PauseCapture stops new sessions from starting until ResumeCapture, and ends
-// the current session's meeting context: the meeting ends the moment the unit
-// leaves recording, whatever the session's end still has to save. It only
-// sets a flag and cancels a context, and waits for nothing, so the capture
-// gate can close at once; a session start already under way still finishes,
-// and WaitForSessionStarts waits for it. It does not end the active session;
-// the capture pause does that once Deepgram's last words are in. It leaves a
-// test span as it is (ArmTestSessions): a hold for the light or the call's
-// link closes the gate with the switch on, and the capture its release opens
-// again is the same span.
+// PauseCapture stops new sessions from starting until ResumeCapture. It only
+// sets a flag and waits for nothing, so the capture gate can close at once; a
+// session start already under way still finishes, and WaitForSessionStarts
+// waits for it. It does not end the active session; the capture pause does
+// that once Deepgram's last words are in. It leaves a test span as it is
+// (ArmTestSessions): a hold for the light or the call's link closes the gate
+// with the switch on, and the capture its release opens again is the same
+// span.
 func (m *Manager) PauseCapture() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.capturePaused = true
-	if m.meetingCancel != nil {
-		m.meetingCancel()
-	}
 }
 
 // ArmTestSessions makes the capture the next ResumeCapture opens a test span,
