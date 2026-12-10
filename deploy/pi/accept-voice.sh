@@ -140,6 +140,8 @@ issue_person=
 issue_none=
 mention=
 join_issue=
+project=
+script=
 keep=false
 event_timeout=60
 answer_timeout=300
@@ -185,6 +187,10 @@ Steps:
                       the agent's words at the Jabra. Needs --rig-mic.
   ask-agent           ask "Ghost Wispr test agent" in --question, then play --go-ahead for its reply
                       and an unsolicited message. Needs --request-words and --rig-mic.
+  write-acts          file, comment, put notes, ask, cancel and undo through the loopback.
+                      Needs --project and --script; writes only to a scratch project. UNKNOWN when
+                      Dispatch's people directory does not list the ask's recipient, or its scratch
+                      issue is created with an assignee or a route; the filed issue must have neither.
   holder-cases        ghost-wispr issue-holder on four scratch issues. Needs --issue-live,
                       --issue-stopped, --issue-person, --issue-none. Changes nothing.
   scripted            --questions N questions from --question-dir for each --engine (voice.engine:
@@ -235,7 +241,7 @@ Options:
                       tts-first-audio's sentences, one a line (default: built-in sentences)
   --calls N --questions N --talkovers N --backchannels N --stops N --sentences N
                       counts (defaults $calls, $questions, $talkovers, $backchannels, $stops, $sentences)
-  --engine NAME       scripted: a voice (voice.engine), repeatable
+  --engine NAME       scripted: repeatable; write-acts: one voice (default gptlive)
   --model PROVIDER/MODEL
                       tts-first-audio: a text-to-speech model, repeatable (default: the unit's
                       tts.model); to compare Vertex AI locations, name one provider in each
@@ -281,8 +287,16 @@ Options:
                       is UNKNOWN when NAME's environment names an HTTP proxy. If NAME restarted or
                       ended during the run, the exit fails and leaves what answers alone, but for a
                       pause if it captures.
-  --rounds N --sessions N --script FILE
-                      accepted for the other slices' steps
+  --project KEY --script FILE
+                      write-acts: scratch project and JSON fixture. The fixture has file, notes,
+                      ask, comment, cancelled and undo objects, each with a clip path; file also
+                      has title and text, notes/ask/comment/cancelled each have text, ask has
+                      asked_of (the recipient's email), and cancel is a spoken "cancel" clip.
+                      Paths are relative to the JSON file.
+                      The first clip files the named issue in the project; later clips refer to
+                      that issue. The undo clip asks to undo the comment. The text values are
+                      distinctive words expected in each resulting entity.
+  --rounds N --sessions N  accepted for the other slices' steps
 
 Each check prints one PASS or FAIL line; the first FAIL ends a step that changes the unit, and a step
 that only reads makes all its reads first. UNKNOWN means a check read nothing it could judge, read
@@ -328,7 +342,7 @@ while (($#)); do
       --backchannels | --stops | --sentences | --engine | --model | --rig-mic | --issue-live | --issue-stopped | \
       --issue-person | --issue-none | --event-timeout | --answer-timeout | --chime-ms | --speech-ms | \
       --playback-seconds | --phrase | --speech | --cpu-seconds | --hub-seconds | --threads | --rounds | \
-      --sessions | --script | --mention | --join-issue | --played-text | --read-text | --played-seconds | --unit)
+      --sessions | --script | --project | --mention | --join-issue | --played-text | --read-text | --played-seconds | --unit)
       (($# >= 2)) || usage_error "$1 needs a value"
       case $1 in
         --step) step=$2 ;;
@@ -370,6 +384,8 @@ while (($#)); do
         --read-text) read_text=$2 ;;
         --played-seconds) played_seconds=$2 ;;
         --unit) unit=$2 attached=true ;;
+        --project) project=$2 ;;
+        --script) script=$2 ;;
       esac
       shift 2
       ;;
@@ -404,7 +420,7 @@ restarts_unit=true
 case $step in
   pause-closes-vendors) unknown 'pause-closes-vendors: not in this build: voices B and C (gptlive, dgagent) are slices 2 and 3' ;;
   vendor-probe) unknown 'vendor-probe: not in this build: voices B and C (gptlive, dgagent) are slices 2 and 3' ;;
-  joined | ask-agent) changes_unit=true ;;
+  joined | ask-agent | write-acts) changes_unit=true ;;
   room-test) unknown 'room-test: not in this build: measurement 3 runs last, with the people in the room' ;;
   measure-echo) changes_unit=true restarts_unit=false ;;
   exchange | wake-sound | scripted | ask-holder | barge-in | playback-cancel | states | listener-cpu) changes_unit=true ;;
@@ -449,6 +465,14 @@ need_clips() {
 readonly rig_need='the USB microphone about 30 cm from the Jabra'
 case $step in
   exchange) need --question "$question" 'the spoken question' ;;
+  write-acts)
+    need --project "$project" 'a scratch Dispatch project'
+    need --script "$script" 'the write-acts JSON fixture'
+    ((${#engines[@]} <= 1)) || usage_error 'write-acts takes at most one --engine'
+    ((${#engines[@]} > 0)) || engines=(gptlive)
+    [[ ${engines[0]} == gptlive || ${engines[0]} == dgagent ]] || usage_error 'write-acts engine must be gptlive or dgagent'
+    [[ -z $project || $project =~ ^[[:upper:]][[:upper:][:digit:]]*$ ]] || usage_error '--project must be an uppercase project key'
+    ;;
   ask-agent)
     need --question "$question" 'a question to Ghost Wispr test agent'
     need --request-words "$request_words" 'words of the request in the question'
@@ -1753,6 +1777,13 @@ step_unknown=false
 step_failed=false
 # measure-echo has begun to change the unit: its exits clean up (echo_cleanup), never restore.
 echo_started=false
+write_dispatch_url=
+write_token=
+write_actor=
+write_probe=
+write_issue=
+write_ask=
+write_session=
 
 # on_exit: every exit after the first change restores the unit, and a restore that fails makes
 # the run fail; for measure-echo, which changes neither .env nor the service, the exit deletes its
@@ -1765,6 +1796,9 @@ on_exit() {
   trap - EXIT
   trap '' INT TERM HUP
   stop_background
+  if [[ $step == write-acts ]] && ! write_cleanup; then
+    [[ $status == 2 ]] || status=1
+  fi
   if [[ $changed == true ]] && ! restore; then
     status=1
   fi
@@ -2451,6 +2485,306 @@ undecided() {
 }
 
 # ---- steps ----
+# Dispatch writes use the Pi's token and its current Envoy actor. The token and JSON body are
+# passed to curl on file descriptors, not in its argument list.
+write_request() {
+  local method=$1 path=$2 body=${3:-}
+  http_body="$work_dir/write-http.body"
+  http_code=$(curl --silent --max-time 10 --output "$http_body" --write-out '%{http_code}' \
+    --request "$method" --config <(printf 'header = "Authorization: Bearer %s"\n' "$write_token") \
+    --header 'Content-Type: application/json' --data-binary @<(printf '%s' "$body") "$write_dispatch_url$path" 2>/dev/null)
+  [[ $http_code =~ ^[0-9]{3}$ ]] || http_code=000
+  [[ $http_code == 2?? ]]
+}
+
+write_close() {
+  local key=$1 body
+  body=$(jq -cn --arg id "$write_actor" '{body:"Voice acceptance scratch issue; closing after the run.",actor:{kind:"session",id:$id}}')
+  write_request POST "/api/v1/issues/$key/messages" "$body" || return 1
+  body=$(jq -cn --arg id "$write_actor" '{status:"done",actor:{kind:"session",id:$id}}')
+  write_request POST "/api/v1/issues/$key/status-change" "$body"
+}
+
+# Only keys obtained from this run's create response or its validated file_issue row are closed.
+write_cleanup() {
+  local result=0 body key
+  if [[ $changed == true ]]; then
+    if ! api_post /api/pause >/dev/null 2>&1; then
+      printf 'FAIL: write-acts: could not pause before scratch cleanup\n'
+      printf 'NOTE: write-acts: scratch cleanup was not attempted while the unit might still write; issues: %s %s; ask: %s\n' \
+        "${write_probe:-none}" "${write_issue:-none}" "${write_ask:-none}"
+      return 1
+    fi
+  fi
+  if [[ -n $write_ask ]]; then
+    body=$(jq -cn --arg id "$write_actor" '{kind:"retracted",reason:"Voice acceptance complete",actor:{kind:"session",id:$id}}')
+    if ! write_request POST "/api/v1/asks/$write_ask/resolve" "$body"; then
+      printf 'FAIL: write-acts: could not retract this run'"'"'s ask %s: %s\n' "$write_ask" "$(http_says)"
+      result=1
+    fi
+  fi
+  for key in "$write_issue" "$write_probe"; do
+    [[ -n $key ]] || continue
+    if ! write_close "$key"; then
+      printf 'FAIL: write-acts: could not close this run'"'"'s issue %s: %s\n' "$key" "$(http_says)"
+      result=1
+    else
+      http_get "$write_dispatch_url/api/v1/issues/$key" "$write_token"
+      if [[ $http_code != 200 ]] || ! jq -e --arg key "$key" '.key == $key and .status == "done"' "$http_body" >/dev/null; then
+        printf 'FAIL: write-acts: cannot confirm this run'"'"'s issue %s is closed\n' "$key"
+        result=1
+      fi
+    fi
+  done
+  return "$result"
+}
+
+write_record() {
+  write_record_json=$(api_get "/api/sessions/$write_session/voice-record") \
+    || unknown 'write-acts: cannot read the session voice record'
+  jq -e 'type == "array"' >/dev/null 2>&1 <<<"$write_record_json" \
+    || unknown 'write-acts: invalid voice record'
+}
+
+# The nth row of a name is taken from this recorder session, not another merged session.
+write_row() {
+  local name=$1 n=$2 deadline=$3
+  while :; do
+    write_record
+    write_row_json=$(jq -c --arg session "$write_session" --arg name "$name" --argjson n "$n" \
+      '[.[] | select(.session_id == $session) | .writes[]? | select(.name == $name)] | .[$n - 1] // empty' <<<"$write_record_json")
+    [[ -n $write_row_json ]] && return 0
+    (($(now_ms) < deadline)) || unknown "write-acts: no $name row in this session"
+    sleep 0.2
+  done
+}
+
+write_status() {
+  local name=$1 n=$2 wanted=$3 deadline=$4 status
+  while :; do
+    write_row "$name" "$n" "$deadline"
+    status=$(jq -r '.status // empty' <<<"$write_row_json")
+    [[ $status == "$wanted" || ($wanted == settled && -n $status && $status != held) ]] && return 0
+    [[ $status == held ]] || fail "write-acts: $name status $status, want $wanted"
+    (($(now_ms) < deadline)) || unknown "write-acts: $name stayed held"
+    sleep 0.2
+  done
+}
+
+# The runner logs the precise monotonic times, tied to the act and session. Do not infer an end
+# from an unrelated voice_spoken or a write time from when the page happened to be polled.
+write_timing() {
+  local act=$1 event=$2 deadline=$3 found
+  while :; do
+    journal_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
+    found=$(python3 - "$work_dir/write-journal" "$write_session" "$act" "$event" <<'PY'
+import json, sys
+found = set()
+for line in open(sys.argv[1]):
+    try:
+        item = json.loads(line)
+    except ValueError:
+        continue
+    if (item.get("message") == "voice act timing" and item.get("session_id") == sys.argv[2]
+            and item.get("act") == sys.argv[3] and item.get("event") == sys.argv[4]
+            and isinstance(item.get("at_mono_ns"), int) and item["at_mono_ns"] > 0):
+        found.add(item["at_mono_ns"])
+if len(found) == 1:
+    print(found.pop())
+elif len(found) > 1:
+    print("ambiguous")
+PY
+    )
+    [[ $found != ambiguous ]] || unknown "write-acts: conflicting $event times for $act"
+    if [[ -n $found ]]; then write_time=$found; return; fi
+    (($(now_ms) < deadline)) || unknown "write-acts: no $event timing for $act"
+    sleep 0.2
+  done
+}
+
+write_check_timing() {
+  local act=$1 deadline=$2 end start
+  write_timing "$act" readback_end "$deadline"; end=$write_time
+  write_timing "$act" write_start "$deadline"; start=$write_time
+  ((start >= end && start - end >= 10000000000)) \
+    || fail "write-acts: $act write began $((start - end)) ns after read-back, less than 10 s"
+}
+
+write_read() {
+  http_get "$write_dispatch_url$1" "$write_token"
+  [[ $http_code == 200 ]] || unknown "write-acts: cannot read $1: $(http_says)"
+}
+
+step_write_acts() {
+  local fixture_dir body key name index clip expected act link id deadline kind start path field created row_at status comment_link= comment_id= comment_act=
+  local -A clips texts
+  [[ -r $script ]] || unknown "write-acts: cannot read fixture $script"
+  jq -e 'type == "object" and
+    ([.file,.notes,.ask,.comment,.cancelled,.undo] | all(type == "object" and (.clip | type == "string" and length > 0))) and
+    ([.file.title,.file.text,.notes.text,.ask.text,.ask.asked_of,.comment.text,.cancelled.text,.cancel] | all(type == "string" and length > 0)) and
+    (.ask.asked_of | test("^[^@[:space:]]+@[^@[:space:]]+$"))' \
+    "$script" >/dev/null 2>&1 || unknown 'write-acts: invalid fixture'
+  fixture_dir=$(cd -- "$(dirname -- "$script")" && pwd) || unknown 'write-acts: cannot locate fixture directory'
+  for name in file notes ask comment cancelled undo; do
+    clip=$(jq -r --arg n "$name" '.[$n].clip' "$script")
+    [[ $clip == /* ]] || clip="$fixture_dir/$clip"
+    [[ -r $clip ]] || unknown "write-acts: cannot read $name clip $clip"
+    clips[$name]=$clip
+    texts[$name]=$(jq -r --arg n "$name" '.[$n].text // ""' "$script")
+  done
+  clip=$(jq -r '.cancel' "$script")
+  [[ $clip == /* ]] || clip="$fixture_dir/$clip"
+  [[ -r $clip ]] || unknown "write-acts: cannot read cancel clip $clip"
+  clips[cancel]=$clip
+  write_dispatch_url=$(setting GHOST_WISPR_CONCIERGE_DISPATCH_URL concierge dispatch_url) \
+    || unknown 'write-acts: no Dispatch URL'
+  write_dispatch_url=${write_dispatch_url%/}
+  write_token=$(env_value GHOST_WISPR_DISPATCH_TOKEN) && [[ -n $write_token ]] \
+    || unknown 'write-acts: no Pi Dispatch token'
+  write_actor=$(app_state "$database" voice_envoy_session_id) && [[ -n $write_actor && $write_actor != missing ]] \
+    || unknown 'write-acts: no Pi Envoy session'
+
+  expected=$(jq -r '.ask.asked_of' "$script")
+  write_read /api/v1/people
+  jq -e --arg email "$expected" 'type == "array" and any(.[]; (.email // "" | ascii_downcase) == ($email | ascii_downcase))' \
+    "$http_body" >/dev/null || unknown "write-acts: Dispatch's people directory does not list $expected"
+
+  body=$(jq -cn --arg project "$project" --arg actor "$write_actor" \
+    --arg title "Voice acceptance preflight $$" '{project:$project,title:$title,spec:"A temporary voice acceptance permission check.",unassigned:true,actor:{kind:"session",id:$actor}}')
+  write_request POST /api/v1/issues "$body" || unknown "write-acts: scratch project create refused: $(http_says)"
+  key=$(jq -r '.key // empty' "$http_body")
+  [[ $key =~ ^${project}-[0-9]+$ ]] || unknown 'write-acts: scratch create returned no issue key in the requested project'
+  write_probe=$key
+  jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
+    || unknown "write-acts: scratch issue $key was created with an assignee or a route; this Dispatch does not create an unassigned issue"
+  write_close "$write_probe" || unknown "write-acts: scratch issue close refused: $(http_says)"
+  key=$write_probe
+  write_probe=
+  write_read "/api/v1/issues/$key"
+  jq -e --arg key "$key" '.key == $key and .status == "done"' "$http_body" >/dev/null \
+    || fail 'write-acts: scratch issue was not closed'
+  pass 'write-acts: scratch issue created and closed with the Pi token'
+
+  start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "GHOST_WISPR_VOICE_ENGINE=${engines[0]}"
+  for name in file notes ask comment cancelled undo; do
+    case $name in file) kind=file_issue; index=1 ;; notes) kind=put_notes; index=1 ;;
+      ask) kind=ask_person; index=1 ;; comment) kind=comment; index=1 ;;
+      cancelled) kind=comment; index=2 ;; undo) kind=undo; index=1 ;; esac
+    play_clip "$name" "${clips[$name]}"
+    deadline=$(($(now_ms) + answer_timeout * 1000))
+    if [[ -z $write_session ]]; then
+      wait_for_event voice_exchange_started 1 "$deadline" || unknown 'write-acts: no voice exchange event'
+      check_voice_event voice_exchange_started "$event_json"
+      write_session=$(jq -r '.session_id // empty' <<<"$event_json")
+      [[ -n $write_session ]] || unknown 'write-acts: exchange has no session'
+    fi
+    write_row "$kind" "$index" "$deadline"
+    act=$(jq -r '.act // empty' <<<"$write_row_json")
+    [[ -n $act ]] || unknown "write-acts: $kind row has no act id"
+    if [[ $name == cancelled ]]; then
+      write_timing "$act" readback_end "$deadline"
+      start=$write_time
+      (($(now_ms) * 1000000 < start + 9000000000)) \
+        || unknown 'write-acts: too late to inject cancel inside the window'
+      play_clip cancel "${clips[cancel]}"
+      ((clip_ended * 1000000 <= start + 10000000000)) \
+        || unknown 'write-acts: the cancel clip may have ended outside the window'
+      write_status "$kind" "$index" cancelled "$deadline"
+      jq -e '.link == ""' >/dev/null <<<"$write_row_json" || fail 'write-acts: cancelled write has a link'
+      [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$write_issue" ]] \
+        || fail 'write-acts: cancelled write targeted another issue'
+      jq -e --arg text "${texts[cancelled]}" '.text | contains($text)' <<<"$write_row_json" >/dev/null \
+        || fail 'write-acts: cancelled row has the wrong text'
+      while (($(now_ms) * 1000000 < start + 11000000000)); do sleep 0.2; done
+      journal_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
+      if jq -e -R --arg session "$write_session" --arg act "$act" \
+        'fromjson? | select(.message == "voice act timing" and .event == "write_start" and .session_id == $session and .act == $act)' \
+        "$work_dir/write-journal" >/dev/null; then
+        fail 'write-acts: cancelled write reached Dispatch'
+      fi
+      write_read "/api/v1/issues/$write_issue/comments"
+      jq -e --arg id "$comment_id" --arg text "${texts[cancelled]}" \
+        'type == "array" and any(.[]; .id == $id) and (all(.[]; ((.body // "") | contains($text) | not)))' \
+        "$http_body" >/dev/null || fail 'write-acts: cancelled comment exists, or the comment list missed the control'
+      pass 'write-acts: cancelled write has no link'
+      continue
+    fi
+    if [[ $name == file ]]; then
+      # An issue Dispatch created but did not confirm unassigned and unrouted comes back as an error
+      # row that keeps its link (dispatch_assigned): the issue is still this run's to close.
+      write_status "$kind" "$index" settled "$deadline"
+      status=$(jq -r '.status // empty' <<<"$write_row_json")
+      link=$(jq -r '.link // empty' <<<"$write_row_json")
+      [[ $status == ok || ($status == error && -n $link) ]] || fail "write-acts: $kind status $status, want ok"
+    else
+      write_status "$kind" "$index" ok "$deadline"
+      link=$(jq -r '.link // empty' <<<"$write_row_json")
+    fi
+    [[ -n $link ]] || fail "write-acts: $kind has no record link"
+    if [[ $name == file ]]; then
+      key=${link#dispatch://}
+      [[ $key =~ ^${project}-[0-9]+$ ]] || fail "write-acts: filed issue $link is outside the scratch project; it was not changed by cleanup"
+      row_at=$(time_ms "$(jq -r '.at // empty' <<<"$write_row_json")")
+      whole_number "$row_at" || unknown 'write-acts: file_issue row has no readable time'
+      write_read "/api/v1/issues/$key/events?after=0&limit=1&order=asc"
+      created=$(jq -r --arg key "$key" --arg actor "$write_actor" \
+        '[.[] | select(.type == "issue.created" and .issue_key == $key and .actor.kind == "session" and .actor.id == $actor) | .created_at] | if length == 1 then .[0] else empty end' "$http_body")
+      created=$(time_ms "$created")
+      whole_number "$created" || unknown "write-acts: cannot identify the creation of $key by the Pi"
+      ((created >= row_at)) || unknown "write-acts: $key predates this run's file request"
+      write_issue=$key
+      [[ $status == ok ]] \
+        || fail "write-acts: file_issue status error ($(jq -r '.reason // "no reason"' <<<"$write_row_json")): Dispatch created $key but the write was not confirmed"
+      [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$project" ]] \
+        || fail 'write-acts: file_issue row names the wrong project'
+      jq -e --arg text "${texts[file]}" '.text | contains($text)' <<<"$write_row_json" >/dev/null \
+        || fail 'write-acts: file_issue row has the wrong text'
+      write_read "/api/v1/issues/$key"
+      expected=$(jq -r '.file.title' "$script")
+      jq -e --arg key "$key" --arg title "$expected" '.key == $key and .title == $title' "$http_body" >/dev/null \
+        || fail 'write-acts: filed issue has the wrong key or title'
+      jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
+        || fail "write-acts: filed issue $key has an assignee or a route"
+      write_read "/api/v1/issues/$key/artifacts/spec/text"
+      jq -e --arg text "${texts[file]}" '.markdown | contains($text)' "$http_body" >/dev/null \
+        || fail 'write-acts: filed issue has the wrong text'
+    elif [[ $name == undo ]]; then
+      [[ $link == "$comment_link" ]] || fail 'write-acts: undo does not name the comment'
+      [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$comment_act" ]] || fail 'write-acts: undo names another act'
+      write_read "/api/v1/comments/$comment_id"
+      jq -e '.comment.deleted_at != null and (.comment.body // "") == ""' "$http_body" >/dev/null \
+        || fail 'write-acts: undone comment is not marked deleted'
+    else
+      [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$write_issue" ]] \
+        || fail "write-acts: $kind targeted another issue"
+      case $name in
+        notes|comment) [[ $link == "dispatch://$write_issue/comment/"* ]] || fail "write-acts: invalid $kind link"; id=${link##*/}; path="/api/v1/comments/$id"; field=comment ;;
+        ask) [[ $link == "dispatch://$write_issue/ask/"* ]] || fail 'write-acts: invalid ask link'; id=${link##*/}; path="/api/v1/asks/$id"; field=ask ;;
+      esac
+      [[ $id =~ ^[A-Za-z0-9_-]+$ ]] || fail "write-acts: invalid $kind id"
+      jq -e --arg text "${texts[$name]}" '.text | contains($text)' <<<"$write_row_json" >/dev/null \
+        || fail "write-acts: $kind row has the wrong text"
+      write_read "$path"
+      jq -e --arg field "$field" --arg id "$id" --arg issue "$write_issue" --arg actor "$write_actor" \
+        '.[$field] | .id == $id and .issue_key == $issue and .author.kind == "session" and .author.id == $actor' \
+        "$http_body" >/dev/null || fail "write-acts: $kind does not belong to this run's issue and actor"
+      [[ $name != ask ]] || write_ask=$id
+      jq -e --arg field "$field" --arg text "${texts[$name]}" \
+        '.[$field] | (.body // .question // "") | contains($text)' "$http_body" >/dev/null \
+        || fail "write-acts: $kind read back the wrong text"
+      if [[ $name == ask ]]; then
+        expected=$(jq -r '.ask.asked_of' "$script")
+        jq -e --arg expected "$expected" \
+          '(.ask.waiting_on_person // "" | ascii_downcase) == ($expected | ascii_downcase)' "$http_body" >/dev/null \
+          || fail 'write-acts: ask_person waits on the wrong person'
+      fi
+      if [[ $name == comment ]]; then comment_link=$link; comment_id=$id; comment_act=$act; fi
+    fi
+    write_check_timing "$act" "$deadline"
+    pass "write-acts: $kind row $act and $link, read back after its 10 s window"
+  done
+}
+
 
 # step_exchange: one question on GPT-Live (voice.engine gptlive), the exchange loop's voice. Its
 # events: voice_wake at the wake, voice_exchange_started once GPT-Live's session opened or its kept
@@ -5231,6 +5565,7 @@ case $step in
   exchange) step_exchange ;;
   joined) step_joined ;;
   ask-agent) step_ask_agent ;;
+  write-acts) step_write_acts ;;
   wake-sound) step_wake_sound ;;
   scripted) step_scripted ;;
   ask-holder) step_ask_holder ;;

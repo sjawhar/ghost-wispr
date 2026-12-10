@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -183,6 +184,7 @@ type Loop struct {
 	saved          []SeedTurn // the saved conversation of savedFor
 	savedFor       string
 	own            []ownWords
+	actSpeech      []*loopActSpeech
 	ended          time.Time                // when the voice last stopped speaking
 	speeches       map[uint64]*loopExchange // the Output's voice speeches, by number
 	sounds         map[*loopSound]struct{}  // sounds playing on the chime input
@@ -231,7 +233,15 @@ type talk struct {
 	// a close during the open stops it, and no session opens after.
 	openCtx    context.Context
 	openCancel context.CancelFunc
+	actCtx     context.Context
+	actCancel  context.CancelFunc
 	stopped    chan struct{} // closed as it begins to close
+}
+
+// loopActSpeech keeps the capture span even when its transcript arrives late.
+type loopActSpeech struct {
+	start, end time.Time
+	words      map[string]bool
 }
 
 // loopExchange is one exchange: from a wake to the quiet that ends it.
@@ -549,6 +559,9 @@ func (l *Loop) consentLocked(reason string, keep bool) {
 	}
 	l.timingLocked("stop", sessionID, monoclock.Now(), "reason", reason)
 	for _, tk := range slices.Clone(l.talks) {
+		if tk.actCancel != nil {
+			tk.actCancel()
+		}
 		tk.paused = true
 		if tk.closing {
 			l.closeNowLocked(tk, !keep, string(tools.StatusRefused))
@@ -919,11 +932,13 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 		}
 	}
 	openCtx, openCancel := context.WithCancel(l.ctx)
+	actCtx, actCancel := context.WithCancel(l.ctx)
 	tk = &talk{
 		source: v, keeps: v.KeepsSession(), openSeq: ex.openSeq, sessionID: ex.sessionID,
 		ops: newLoopQueue(), calls: map[string]*loopCall{}, toldHeld: map[uint64]bool{}, audible: map[uint64]bool{},
 		audio: make(chan audio.Frame, loopAudioQueue), gone: make(chan struct{}), stopped: make(chan struct{}),
 		openCtx: openCtx, openCancel: openCancel,
+		actCtx: actCtx, actCancel: actCancel,
 	}
 	l.talks = append(l.talks, tk)
 	start := &Start{SessionID: ex.sessionID, Audio: tk.audio, Out: l.cfg.Output}
@@ -1320,13 +1335,41 @@ func (l *Loop) holdLocked(tk *talk) {
 // hooksOf is the act runner's hooks for an exchange on tk.
 func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 	return tools.ActHooks{
+		Timing: func(event, sessionID, actID string, at monoclock.Stamp) {
+			if at.Mono == 0 {
+				slog.Info("voice act timing", "event", event, "session_id", sessionID, "act", actID)
+				return
+			}
+			slog.Info("voice act timing", "event", event, "session_id", sessionID, "act", actID, "at_mono_ns", at.Mono)
+		},
+		Context: tk.actCtx,
+		ErrorSound: func() {
+			l.mu.Lock()
+			defer l.unlock()
+			if tk.actCtx.Err() != nil || tk.closing || l.closed || l.cfg.Red == nil || !l.cfg.Red() {
+				return
+			}
+			l.playWhenLocked(ErrorChime(), func(at monoclock.Stamp) {
+				l.mu.Lock()
+				defer l.unlock()
+				l.timingLocked("error_sound", tk.sessionID, at)
+			}, func() bool { return tk.actCtx.Err() == nil && l.cfg.Red() }, tk.sessionID)
+		},
 		HoldVoiceAudio: func(hold bool) {
 			l.mu.Lock()
 			defer l.unlock()
 			if hold {
 				tk.actHolds++
+				now := l.now()
+				l.actSpeech = slices.DeleteFunc(l.actSpeech, func(s *loopActSpeech) bool {
+					return !s.end.IsZero() && s.end.Before(now.Add(-ownWordsKept))
+				})
+				l.actSpeech = append(l.actSpeech, &loopActSpeech{start: now})
 			} else if tk.actHolds > 0 {
 				tk.actHolds--
+				if n := len(l.actSpeech); n > 0 {
+					l.actSpeech[n-1].end = l.now()
+				}
 			}
 			if !tk.closing {
 				l.holdLocked(tk)
@@ -1336,6 +1379,15 @@ func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 			l.mu.Lock()
 			defer l.unlock()
 			l.addOwnLocked(text, l.now())
+			if n := len(l.actSpeech); n > 0 {
+				words := make(map[string]bool)
+				for _, word := range strings.Fields(text) {
+					if w := normWord(word); w != "" {
+						words[w] = true
+					}
+				}
+				l.actSpeech[n-1].words = words
+			}
 		},
 		Tell: func(ctx context.Context, text string) error {
 			l.mu.Lock()
@@ -1574,6 +1626,9 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 		}
 	}
 	tk.closing = true
+	if tk.actCancel != nil {
+		tk.actCancel()
+	}
 	close(tk.stopped)
 	if tk.timer != nil {
 		tk.timer.Stop()
@@ -2055,7 +2110,7 @@ func (l *Loop) setRowLocked(c *loopCall, status string) {
 		if row.id == 0 {
 			return
 		}
-		if err := rec.SetVoiceItem(row.id, status, ""); err != nil {
+		if err := rec.SetVoiceItem(row.id, storage.VoiceItemUpdate{Status: status}); err != nil {
 			l.logf("voice: record a call's status: %v", err)
 			return
 		}
@@ -2206,6 +2261,20 @@ func (l *Loop) addOwnLocked(text string, now time.Time) {
 func (l *Loop) ownLocked(words []Word, said time.Time) bool {
 	if len(words) == 0 {
 		return false
+	}
+	for _, span := range l.actSpeech {
+		if said.Before(span.start) || (!span.end.IsZero() && said.After(span.end.Add(echoHold))) {
+			continue
+		}
+		matched := 0
+		for _, word := range words {
+			if span.words[normWord(word.Text)] {
+				matched++
+			}
+		}
+		if matched*10 >= 6*len(words) {
+			return true
+		}
 	}
 	speaking := slices.ContainsFunc(l.talks, func(tk *talk) bool { return tk.speaking && !tk.held })
 	if !speaking && said.Sub(l.ended) >= echoHold {

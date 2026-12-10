@@ -736,6 +736,30 @@ until any newer exchange ends. Socket writes respect each caller's deadline. A f
 more than 120 seconds of buffered model audio closes the conversation and drops pending work.
 A pause interrupts pending deletion refusals as well as normal answers.
 
+With voice B, a person can ask Wispr to file an issue, comment on an issue, put a summary of
+the meeting on an issue, or open an ask for a named person. For an ask, Wispr looks the name up
+in Dispatch's people directory; when more than one person matches, it asks the room which one,
+and it sends the chosen person's email as the ask's recipient. The ask waits on that person,
+and Wispr reports success only when Dispatch confirms them as its recipient. A new issue has no
+assignee and no route; if Dispatch does not confirm both empty, Wispr reports the write as
+failed and keeps the issue's link in the record, and does not close the issue. Each write
+identifies the requester when the room supplied a name, or says "a person in the meeting".
+
+Before each Dispatch write or undo, Wispr speaks one sentence saying what it will do and where,
+without reading the content, then waits 10 seconds from the end of the sentence. Say "cancel"
+in that window to stop it. A pause or light hold cancels a waiting write without speaking.
+After a write Wispr says its key. If Dispatch refuses the write, Wispr says it could not write
+and plays the error sound; if Wispr cannot say the read-back, it writes nothing, plays the error
+sound and tells the voice the write failed. The session page records the act and its outcome.
+
+Ask Wispr to undo an act from this recording session: it deletes a comment or notes, retracts
+an ask, closes an issue it filed in error, or sends a withdrawal notice to the recipient of a
+message. A withdrawal cannot erase a message the recipient already received. Without a Dispatch
+token, Dispatch writes are unavailable; with Envoy configured, undo can still withdraw messages.
+The limit is five sends, writes and undos combined per exchange, and 30 per hour. Wispr cannot
+change an existing issue's status, label, assignee or claim, edit an existing document, approve,
+or answer an ask.
+
 The settings page turns the voice on or off and picks the voice and the text-to-speech provider, with no restart; the change
 applies from the next exchange. A change to GPT-Live preserves the preceding two minutes of room
 context, excluding detected echoes of Wispr's speech even after its exchange closes.
@@ -764,6 +788,10 @@ What the voice hears, and where the room's words go:
   at most 128 messages and 8,192 tokens in all. Any part of the transcript the backend reads with `transcript`, the summaries and
   titles it reads with `past_meetings`, and what `wispr_state` says go to OpenAI too. The backend's search words go to OpenAI's web search;
   its Dispatch search words and reads go to Dispatch, and what Dispatch returns goes to OpenAI.
+  A requested write sends its text to Dispatch; deleting the local recording or transcript does
+  not recall it. For meeting notes, the transcript so far goes to the configured summarization
+  provider, and the resulting summary goes to Dispatch. The read-back and outcome sentences go to
+  the text-to-speech provider `tts.model` names.
   Between exchanges the session stays open with its input muted: no room audio goes, only the
   result of a function call that was still running and the unit's word that the room has not heard
   an answer. A pause, a light hold, a press of the Jabra's Mute button and shutdown close GPT-Live's session within 500 ms,

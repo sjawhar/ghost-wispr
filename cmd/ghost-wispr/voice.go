@@ -552,19 +552,17 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 	return client
 }
 
-// voiceFunctions is the function set the exchange loop gives its voice: the
-// Dispatch reads over records, the meeting record's reads over store, and
-// wispr_state over state. Without a Dispatch client (a nil records, which in
-// tools.Config's interface would declare the reads) it declares no Dispatch
-// function. summarize is the unit's summarizer (summarizeWith), which the
-// set holds for a meeting's notes.
-func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader, agents *unitAgents) *tools.Set {
-	c := &tools.Config{Store: store, State: state, Summarize: summarize}
+// voiceFunctions builds the loop's functions over the unit's dependencies.
+// Without a Dispatch client it declares no Dispatch reads or writes.
+func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader, agents *unitAgents, speak tools.Speaker) *tools.Set {
+	c := &tools.Config{Store: store, State: state, Summarize: summarize, Speak: speak}
 	if agents != nil {
 		c.Agents = agents
 	}
 	if records != nil {
 		c.Records = records
+		records.SetActorSource(agents.ID)
+		c.Writer = records
 	}
 	return tools.New(c)
 }

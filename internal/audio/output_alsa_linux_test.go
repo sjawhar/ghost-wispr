@@ -1256,7 +1256,7 @@ type replaySpy struct {
 	done         chan struct{}
 }
 
-func (s *replaySpy) bufferFrames() int { return s.base.bufferFrames() }
+func (s *replaySpy) BufferFrames() int { return s.base.BufferFrames() }
 func (s *replaySpy) queuedFrames() int { return s.base.queuedFrames() }
 func (s *replaySpy) Close() error      { return s.base.Close() }
 
@@ -1406,5 +1406,71 @@ func TestTheSpeakerStreamsDelayIsWhatItHoldsAndHasInFlightWhileItRuns(t *testing
 				t.Fatalf("Delay = %v, %v; want %v", got, err, tc.want)
 			}
 		})
+	}
+}
+
+// The ALSA stream's real Delay method times the final audible frame, rather
+// than the earlier write or the later speech-end event delivery.
+func TestALSAReportsTheAudibleEndOfSpeech(t *testing.T) {
+	pcm := newFakePCM(48000, 48*150)
+	out := outputOnPCM(t, pcm, 100*time.Millisecond)
+	ends := make(chan SpeechEvent, 4)
+	defer out.OnSpeech(func(e SpeechEvent) {
+		if e.Input == InputVoice && !e.Started {
+			ends <- e
+		}
+	})()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	chime := out.Begin(InputChime, nil)
+	go func() { _ = chime.WriteAll(ctx, constant(48000, 2*time.Second, 7), mono48k) }()
+	if err := out.Begin(InputVoice, nil).WriteAll(ctx, constant(48000, 200*time.Millisecond, 1000), mono48k); err != nil {
+		t.Fatal(err)
+	}
+	var end SpeechEvent
+	select {
+	case end = <-ends:
+	case <-ctx.Done():
+		t.Fatal("speech end missing")
+	}
+	if end.AudibleEnd.IsZero() {
+		t.Fatal("ALSA speech has no audible end")
+	}
+	var last time.Time
+	pcm.heard(func(sample int16, at time.Time) {
+		if sample > 100 {
+			last = at
+		}
+	})
+	if last.IsZero() {
+		t.Fatal("control: the device never played the voice")
+	}
+	if delta := end.AudibleEnd.Sub(last); delta < -10*time.Millisecond || delta > 20*time.Millisecond {
+		t.Fatalf("audible end %v, device last frame %v (difference %v)", end.AudibleEnd, last, delta)
+	}
+}
+
+func TestALSAReportsNoAudibleEndWhenStatusCannotBeRead(t *testing.T) {
+	pcm := newFakePCM(48000, 48*150)
+	pcm.statusFails = true
+	out := outputOnPCM(t, pcm, 100*time.Millisecond)
+	ends := make(chan SpeechEvent, 1)
+	defer out.OnSpeech(func(e SpeechEvent) {
+		if e.Input == InputVoice && !e.Started {
+			ends <- e
+		}
+	})()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := out.Begin(InputVoice, nil).WriteAll(ctx, constant(48000, 200*time.Millisecond, 1000), mono48k); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case end := <-ends:
+		if !end.AudibleEnd.IsZero() {
+			t.Fatalf("an unreadable ALSA status gave %v", end.AudibleEnd)
+		}
+	case <-ctx.Done():
+		t.Fatal("speech end missing")
 	}
 }

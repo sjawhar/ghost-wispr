@@ -1024,6 +1024,55 @@ def start_heard_ms():
     """How long the rig hears the start sound, as the unit plays it at a resume and as play-sound
     plays it alone: 200 ms."""
     return 200
+def write_act(kind, start, end):
+    """The loopback's write calls, their record rows, and independently dated runner events."""
+    cases = {
+        "write-file": ("file_issue", "file", "ABC", "dispatch://ABC" "-2", "paper bridge marker"),
+        "write-notes": ("put_notes", "notes", "ABC" "-2", "dispatch://ABC" "-2/comment/notes-1", "meeting summary marker"),
+        "write-ask": ("ask_person", "ask", "ABC" "-2", "dispatch://ABC" "-2/ask/ask-1", "ask marker"),
+        "write-comment": ("comment", "comment", "ABC" "-2", "dispatch://ABC" "-2/comment/comment-1", "comment marker"),
+        "write-cancelled": ("comment", "cancelled", "ABC" "-2", "", "cancelled marker"),
+        "write-undo": ("undo", "undo", "comment", "dispatch://ABC" "-2/comment/comment-1", ""),
+    }
+    if kind == "write-cancel":
+        if "write-cancel-leak" in SCENARIO:
+            emit(kind="log", due=end + 200, level="INFO", msg="voice act timing",
+                 fields={"event": "write_start", "session_id": "session-1", "act": "cancelled", "at_mono_ns": (end + 200) * 1_000_000})
+        emit(kind="write-row", due=end, act="cancelled", row={"status": "cancelled"})
+        return
+    name, act, target, link, text = cases[kind]
+    if kind == "write-file":
+        write("active-session", "session-1\n")
+        emit(kind="ws", due=end + 50, event={"type": "voice_exchange_started", "session_id": "session-1"})
+    readback = end + 400
+    row = {"id": len(cases) + list(cases).index(kind), "at": iso(end + 100), "act": act, "name": name,
+           "status": "held", "target": target, "link": "", "text": text}
+    emit(kind="write-row", due=end + 100, act=act, row=row)
+    if "write-no-event" not in SCENARIO:
+        emit(kind="log", due=readback, level="INFO", msg="voice act timing",
+             fields={"event": "readback_end", "session_id": "session-1", "act": act, "at_mono_ns": readback * 1_000_000})
+    if kind == "write-cancelled":
+        return
+    delay = 9000 if "write-timing-failure" in SCENARIO else 10000
+    written = readback + delay
+    emit(kind="log", due=written, level="INFO", msg="voice act timing",
+         fields={"event": "write_start", "session_id": "session-1", "act": act, "at_mono_ns": written * 1_000_000})
+    final = {"status": "ok", "link": link}
+    if kind == "write-file" and "write-assigned" in SCENARIO:
+        # The real client: Dispatch created the issue but did not confirm it unassigned and
+        # unrouted, so the act fails and keeps the created link (internal/dispatch CreateIssue).
+        final = {"status": "error", "link": link, "reason": "dispatch_assigned"}
+    emit(kind="write-row", due=written, act=act, row=final)
+
+
+def write_rows():
+    rows = {}
+    for item in sorted(timeline(), key=lambda item: item.get("due", 0)):
+        if item["kind"] == "write-row" and item["due"] <= now_ms():
+            rows.setdefault(item["act"], {}).update(item["row"])
+    return list(rows.values())
+
+
 
 
 def react(kind, key, start, end):
@@ -1036,6 +1085,9 @@ def react(kind, key, start, end):
             # stops.log says why a stop-like clip got no reaction, so that an expected stop line
             # missing from the timing log shows its cause.
             log_to("stops.log", "%d: a %s clip began at %d, and the service reads %s, so nothing reacts" % (now_ms(), kind, start, json.dumps(service)))
+        return
+    if "write-acts" in SCENARIO and kind.startswith("write-"):
+        write_act(kind, start, end)
         return
     n = voice_state(lambda s: s.__setitem__("n", s.get("n", 0) + 1) or s["n"])
     if kind in ("question", "ask", "second"):
@@ -2066,7 +2118,7 @@ def curl_proxy(url):
 
 
 def curl(args):
-    method, url, output, write_out, config, headers, fail, connect_to, body = "GET", "", None, None, None, [], False, None, None
+    method, url, output, write_out, config, headers, fail, connect_to, body, data = "GET", "", None, None, None, [], False, None, None, None
     max_time = None
     i = 0
     while i < len(args):
@@ -2097,12 +2149,15 @@ def curl(args):
             connect_to = args[i + 1]
             i += 2
         elif a == "--data-binary":
-            # The request body, from a file as @FILE names it.
-            data = args[i + 1]
-            if data.startswith("@"):
-                with open(data[1:]) as f:
-                    data = f.read()
-            body = data
+            # The request body, from a file as @FILE names it; data is that body as JSON, when it is.
+            body = args[i + 1]
+            if body.startswith("@"):
+                with open(body[1:]) as f:
+                    body = f.read()
+            try:
+                data = json.loads(body)
+            except ValueError:
+                data = None
             i += 2
         elif a in ("--fail", "-f"):
             fail = True
@@ -2177,6 +2232,78 @@ def curl(args):
         if "dispatch.example" in url or ("envoy.example" not in url and path.startswith("api/")):
             if authorization != "Bearer good-token":
                 return served(401, {"code": "unauthorized", "error": "invalid token"})
+            if "write-acts" in SCENARIO:
+                # Shapes and codes as Dispatch's routes give them (legion 3ffa7833): a refusal is
+                # {code, error}, a create 201, a status change and an ask resolve 200.
+                if method == "GET" and path == "api/v1/people":
+                    if "write-no-people" in SCENARIO:
+                        return answer(404, {"code": "NOT_FOUND", "error": "no route"})
+                    return answer(200, [{"name": None, "email": "other@example.invalid"},
+                                        {"name": "Reader Person", "email": "reader@example.invalid"}])
+                if method == "POST" and path == "api/v1/issues":
+                    if "write-refusal" in SCENARIO:
+                        return answer(403, {"code": "REFUSED", "error": "refused"})
+                    if data.get("project") != "ABC" or data.get("actor") != {"kind": "session", "id": "pi-session-1"}:
+                        return answer(400, {"code": "INVALID_ISSUE", "error": "wrong actor or project"})
+                    write("preflight-created", "1")
+                    if "write-bad-key" in SCENARIO:
+                        return answer(201, {"key": "OTHER" "-123", "assignee": None, "route": None})
+                    # Without unassigned: true, Dispatch's default-assignee rule names a person.
+                    assigned = data.get("unassigned") is not True or "write-preflight-assigned" in SCENARIO
+                    return answer(201, {"key": "ABC" "-1", "assignee": "owner@example.invalid" if assigned else None, "route": None})
+                if method == "POST" and path in ("api/v1/issues/ABC" "-1/messages", "api/v1/issues/ABC" "-1/status-change",
+                                                   "api/v1/issues/ABC" "-2/messages", "api/v1/issues/ABC" "-2/status-change",
+                                                   "api/v1/asks/ask-1/resolve"):
+                    if data.get("actor") != {"kind": "session", "id": "pi-session-1"}:
+                        return answer(400, {"code": "INVALID_ACTOR", "error": "wrong actor"})
+                    if "write-cleanup-refusal" in SCENARIO and path == "api/v1/issues/ABC" "-2/status-change":
+                        return answer(403, {"code": "REFUSED", "error": "refused"})
+                    if "write-close-refusal" in SCENARIO and path == "api/v1/issues/ABC" "-1/status-change":
+                        return answer(403, {"code": "REFUSED", "error": "refused"})
+                    if path.endswith("status-change") and not ("write-cleanup-no-close" in SCENARIO and path == "api/v1/issues/ABC" "-2/status-change"):
+                        write("closed-" + path.split("/")[3], "1")
+                    if path.endswith("/resolve"):
+                        write("ask-retracted", "1")
+                        return answer(200, {"id": "ask-1", "state": "resolved", "resolution": {"kind": "retracted"}})
+                    if path.endswith("/messages"):
+                        return answer(201, {"id": "message-1", "body": data.get("body", "")})
+                    return answer(200, {"issue": {"key": path.split("/")[3], "status": data.get("status")}, "changed": True})
+                if method == "GET" and path == "api/v1/issues/ABC" "-2/events?after=0&limit=1&order=asc":
+                    row = next((row for row in write_rows() if row.get("act") == "file"), None)
+                    if not row:
+                        return answer(200, [])
+                    return answer(200, [{"type": "issue.created", "issue_key": "ABC" "-2",
+                                         "actor": {"kind": "session", "id": "pi-session-1"},
+                                         "created_at": iso(now_ms())}])
+                if method == "GET" and path in ("api/v1/issues/ABC" "-1", "api/v1/issues/ABC" "-2"):
+                    issue = path.rsplit("/", 1)[1]
+                    title = "Voice acceptance paper bridge"
+                    # write-assigned: the real client's error row; write-assigned-ok: a row that says
+                    # ok, from a client that did not check, so the driver's own read must catch it.
+                    assigned = "write-assigned" in SCENARIO or "write-assigned-ok" in SCENARIO
+                    assignee = "owner@example.invalid" if issue == "ABC" "-2" and assigned else None
+                    return answer(200, {"key": issue, "title": title, "status": "done" if read("closed-" + issue) else "backlog",
+                                        "assignee": assignee, "route": None})
+                if method == "GET" and path == "api/v1/issues/ABC" "-2/artifacts/spec/text":
+                    return answer(200, {"markdown": "paper bridge marker"})
+                if method == "GET" and path == "api/v1/issues/ABC" "-2/comments":
+                    return answer(200, [{"id": "comment-1", "body": "comment marker"}, {"id": "notes-1", "body": "meeting summary marker"}])
+                if method == "GET" and path.startswith("api/v1/comments/"):
+                    ident = path.rsplit("/", 1)[1]
+                    undone = any(row.get("act") == "undo" and row.get("status") == "ok" for row in write_rows())
+                    body = "wrong text" if ident == "notes-1" and "write-wrong-result" in SCENARIO else ("meeting summary marker" if ident == "notes-1" else "comment marker")
+                    return answer(200, {"comment": {"id": ident, "issue_key": "ABC" "-2",
+                                                     "author": {"kind": "session", "id": "pi-session-1"},
+                                                     "body": "" if undone and ident == "comment-1" else body,
+                                                     "deleted_at": iso(now_ms()) if undone and ident == "comment-1" else None}})
+                if method == "GET" and path == "api/v1/asks/ask-1":
+                    return answer(200, {"ask": {"id": "ask-1", "issue_key": "ABC" "-2",
+                                                "author": {"kind": "session", "id": "pi-session-1"},
+                                                "question": "ask marker", "state": "open",
+                                                "asked_of": "reader@example.invalid",
+                                                "waiting_on_person": (None if "write-missing-recipient" in SCENARIO else
+                                                                      "other@example.invalid" if "write-wrong-recipient" in SCENARIO else
+                                                                      "reader@example.invalid")}})
             if path == "api/v1/whoami":
                 return served(200, {"actor": "pi", "scopes": ["admin"] if "scoped-token" in SCENARIO else []})
             if path == "api/v1/projects":
@@ -2277,7 +2404,7 @@ def curl(args):
                 emit(kind="sound", start=t + 60 + start_heard_ms() - 30, end=t + 60 + start_heard_ms() + 220, tag="leaked-word")
         return answer(204, "")
     if method == "POST" and path == "/api/pause":
-        if "pause-fails" in SCENARIO:
+        if SCENARIO & {"pause-fails", "write-pause-fails"}:
             return answer(500, {"error": "pause not saved"})
         # A paused unit stays as it is; a pause ends the recording session, and its gate closing
         # stops the voice's answer that plays (the Output's cancel).
@@ -2303,6 +2430,8 @@ def curl(args):
             tasks.setdefault(item["task"], {}).update(item["set"])
         return answer(200, sorted(tasks.values(), key=lambda task: task["asked_at"]))
     if method == "GET" and path.endswith("/voice-record"):
+        if "write-acts" in SCENARIO:
+            return answer(200, [{"session_id": "session-1", "exchange": 1, "writes": write_rows()}])
         messages = [] if "agent-no-row" in SCENARIO else [{"name": "ask_agent", "target": "probe-session"}]
         replies = [{"text": "The fictional bridge is ready.", "held": True}, {"text": "The fictional bridge has new information.", "held": True}]
         return answer(200, [{"messages": messages, "replies": replies}])
@@ -2872,7 +3001,10 @@ import sys
 
 for name, words in (("question", "question"), ("go-ahead", "go-ahead"), ("mention", "mention join-5"),
                     ("ask", "ask live-1"), ("second", "second live-1"), ("never-mind", "never-mind"),
-                    ("phrase", "phrase"), ("speech", "speech"), ("talkover", "talkover"), ("backchannel", "backchannel")):
+                    ("phrase", "phrase"), ("speech", "speech"), ("talkover", "talkover"), ("backchannel", "backchannel"),
+                    ("write-file", "write-file"), ("write-notes", "write-notes"), ("write-ask", "write-ask"),
+                    ("write-comment", "write-comment"), ("write-cancelled", "write-cancelled"),
+                    ("write-cancel", "write-cancel"), ("write-undo", "write-undo")):
     tag = words.encode()
     data = bytes(2 * 16000 * 300 // 1000)
     body = (b"WAVE" + b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16)
@@ -2958,6 +3090,17 @@ new_case() {
     cp -- "$root/clips/$name.wav" "$dir/$name.wav"
   done
   cp -- "$root/clips/echo.txt" "$root/clips/read.txt" "$root/clips/read-overlap.txt" "$dir/"
+  for name in write-file write-notes write-ask write-comment write-cancelled write-cancel write-undo; do
+    cp -- "$root/clips/$name.wav" "$dir/$name.wav"
+  done
+  cat >"$dir/writes.json" <<'JSON'
+{"file":{"clip":"write-file.wav","title":"Voice acceptance paper bridge","text":"paper bridge marker"},
+ "notes":{"clip":"write-notes.wav","text":"meeting summary marker"},
+ "ask":{"clip":"write-ask.wav","text":"ask marker","asked_of":"reader@example.invalid"},
+ "comment":{"clip":"write-comment.wav","text":"comment marker"},
+ "cancelled":{"clip":"write-cancelled.wav","text":"cancelled marker"},
+ "cancel":"write-cancel.wav","undo":{"clip":"write-undo.wav"}}
+JSON
   for name in q1 q2 q3; do cp -- "$root/clips/question.wav" "$dir/questions/$name.wav"; done
   for name in t1 t2; do cp -- "$root/clips/talkover.wav" "$dir/talkovers/$name.wav"; done
   for name in b1 b2; do cp -- "$root/clips/backchannel.wav" "$dir/backchannels/$name.wav"; done
@@ -3608,6 +3751,109 @@ check_agent_cases() {
   expect_line agent-pass 'PASS: ask-agent: both answers were spoken after go-ahead'
   expect_restored agent-pass
 }
+
+run_write_cases() {
+  local scenario
+  local -a write_args
+# The write driver must exercise its own reads and refuse a blind or early result.
+write_args=(--step write-acts --project ABC --script @writes.json --event-timeout 10 --answer-timeout 20)
+launch write-pass write-acts '' -- "${write_args[@]}"
+for scenario in refusal bad-key close-refusal wrong-result wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok; do
+  launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
+done
+}
+
+check_write_cases() {
+  local line name request write_probe_key write_issue_key
+expect_rc write-pass 0
+for line in 'PASS: write-acts: scratch issue created and closed' \
+  'PASS: write-acts: file_issue' 'PASS: write-acts: put_notes' \
+  'PASS: write-acts: ask_person' 'PASS: write-acts: comment' \
+  'PASS: write-acts: cancelled' 'PASS: write-acts: undo'; do
+  expect_line write-pass "$line"
+done
+expect_restored write-pass
+write_probe_key=ABC
+write_probe_key+=-1
+write_issue_key=ABC
+write_issue_key+=-2
+expect_rc write-refusal 2
+expect_line write-refusal 'UNKNOWN: write-acts: scratch'
+expect_rc write-bad-key 2
+expect_line write-bad-key 'UNKNOWN: write-acts: scratch create returned no issue key'
+expect_rc write-close-refusal 2
+expect_line write-close-refusal 'UNKNOWN: write-acts: scratch issue close refused'
+expect_line write-close-refusal "FAIL: write-acts: could not close this run's issue $write_probe_key"
+expect_rc write-wrong-result 1
+expect_line write-wrong-result 'FAIL: write-acts:'
+for name in write-wrong-recipient write-missing-recipient; do
+  expect_rc "$name" 1
+  expect_line "$name" 'FAIL: write-acts: ask_person waits on the wrong person'
+  expect_no_line "$name" 'PASS: write-acts: ask_person'
+  [[ -s $root/$name/state/ask-retracted ]] || check_failed "$name: the run left its ask open"
+done
+expect_rc write-no-event 2
+expect_line write-no-event 'UNKNOWN: write-acts:'
+expect_rc write-timing-failure 1
+expect_line write-timing-failure 'FAIL: write-acts:'
+expect_rc write-cancel-leak 1
+expect_line write-cancel-leak 'FAIL: write-acts: cancelled write reached Dispatch'
+expect_rc write-cleanup-refusal 1
+expect_line write-cleanup-refusal "FAIL: write-acts: could not close this run's issue $write_issue_key"
+expect_rc write-cleanup-no-close 1
+expect_line write-cleanup-no-close "FAIL: write-acts: cannot confirm this run's issue $write_issue_key is closed"
+expect_rc write-pause-fails 1
+expect_line write-pause-fails 'FAIL: write-acts: could not pause before scratch cleanup'
+expect_line write-pause-fails 'NOTE: write-acts: scratch cleanup was not attempted'
+expect_rc write-no-people 2
+expect_line write-no-people 'UNKNOWN: write-acts: cannot read /api/v1/people: 404 no route'
+[[ ! -e $root/write-no-people/state/preflight-created ]] || check_failed 'write-no-people: an issue was created without the people directory'
+expect_rc write-preflight-assigned 2
+expect_line write-preflight-assigned "UNKNOWN: write-acts: scratch issue $write_probe_key was created with an assignee or a route"
+expect_no_line write-preflight-assigned 'PASS: write-acts: scratch issue created and closed'
+[[ -s $root/write-preflight-assigned/state/closed-$write_probe_key ]] || check_failed 'write-preflight-assigned: the scratch issue was left open'
+expect_rc write-assigned 1
+expect_line write-assigned "FAIL: write-acts: file_issue status error (dispatch_assigned): Dispatch created $write_issue_key but the write was not confirmed"
+expect_no_line write-assigned 'PASS: write-acts: file_issue'
+expect_rc write-assigned-ok 1
+expect_line write-assigned-ok "FAIL: write-acts: filed issue $write_issue_key has an assignee or a route"
+expect_no_line write-assigned-ok 'PASS: write-acts: file_issue'
+for name in write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
+  expect_no_line "$name" 'PASS: write-acts: undo'
+done
+for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
+  expect_restored "$name"
+done
+for name in write-pass write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-assigned write-assigned-ok; do
+  [[ -s $root/$name/state/closed-$write_probe_key && -s $root/$name/state/closed-$write_issue_key ]] \
+    || check_failed "$name: this run's issues were not both closed"
+done
+[[ -s $root/write-pass/state/ask-retracted ]] || check_failed 'write-pass: the run left its ask open'
+[[ ! -e $root/write-refusal/state/preflight-created ]] || check_failed 'write-refusal: an issue was created despite refusal'
+[[ ! -e $root/write-pause-fails/state/closed-$write_issue_key && ! -e $root/write-pause-fails/state/ask-retracted ]] \
+  || check_failed 'write-pause-fails: scratch cleanup ran without a pause'
+for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
+  while IFS= read -r request; do
+    case $request in
+      "POST https://dispatch.example/api/v1/issues/$write_probe_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_probe_key/status-change"|\
+      "POST https://dispatch.example/api/v1/issues/$write_issue_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_issue_key/status-change") ;;
+      'DELETE '*|'POST https://dispatch.example/api/v1/issues/'*) check_failed "$name: unexpected mutation: $request" ;;
+    esac
+  done <"$root/$name/state/curl.log"
+done
+}
+
+if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
+  run_write_cases
+  wait
+  check_write_cases
+  if ((failures > 0)); then
+    printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
+    exit 1
+  fi
+  printf 'write-acts acceptance test: 17 cases checked\n'
+  exit 0
+fi
 
 if [[ ${GW_TEST_ONLY:-} == ask-agent ]]; then
   run_agent_cases
@@ -4434,6 +4680,7 @@ launch joined-slow-exit joined,slow-exit-mention yes -- $joined_args
 launch joined-spoken-slow-start joined,joined-spoken-during-clip,slow-aplay-go-ahead yes -- $joined_args
 # shellcheck disable=SC2086
 launch joined-told-slow-start joined,joined-told-during-clip,slow-aplay-go-ahead yes -- $joined_args
+run_write_cases
 run_agent_cases
 wait
 
@@ -6247,6 +6494,7 @@ else
 fi
 expect_restored joined-words-slow-read
 check_agent_cases
+check_write_cases
 ((floor_cases > 0)) \
   || check_failed "no case was timed by the anchors' bound: in every floor case the fake arecord reported an overrun, so the run tested none of it"
 # Only the chime cases count, each in its own assertions after its chime-relative checks

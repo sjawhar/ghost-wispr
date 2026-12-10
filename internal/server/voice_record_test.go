@@ -418,7 +418,7 @@ func TestOpenAPISpecDocumentsTheVoiceRecord(t *testing.T) {
 		}
 	}
 	for list, fields := range map[string][]string{
-		"writes":   {"act", "status", "target", "link", "left_the_unit"},
+		"writes":   {"act", "status", "reason", "target", "link", "left_the_unit"},
 		"messages": {"act", "status", "target", "left_the_unit", "replies"},
 		"calls":    {"name", "status"},
 	} {
@@ -435,5 +435,18 @@ func TestOpenAPISpecDocumentsTheVoiceRecord(t *testing.T) {
 		if len(required) == 0 || slices.Contains(required, "left_the_unit") {
 			t.Errorf("%s required = %v, want the fields every row has, without left_the_unit", list, required)
 		}
+	}
+}
+
+func TestWriteReasonAppearsInTheRecordPage(t *testing.T) {
+	store := voiceRecordStore(t, "dispatch://INFRA-9")
+	if err := store.SetVoiceItem(6, storage.VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err != nil {
+		t.Fatal(err)
+	}
+	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+	exchange := page[1].(map[string]any)
+	write := exchange["writes"].([]any)[0].(map[string]any)
+	if write["reason"] != "DENIED" || write["text"] != "Meeting notes, 2 December" {
+		t.Fatalf("write: %#v", write)
 	}
 }

@@ -737,12 +737,23 @@ func (r *fakeLoopRecorder) AddVoiceItem(item storage.VoiceItem) (int64, bool, er
 	return item.ID, true, nil
 }
 
-func (r *fakeLoopRecorder) SetVoiceItem(id int64, status, link string) error {
+func (r *fakeLoopRecorder) SetVoiceItem(id int64, u storage.VoiceItemUpdate) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := range r.items {
 		if r.items[i].ID == id {
-			r.items[i].Status, r.items[i].Link = status, link
+			if u.Status != "" {
+				r.items[i].Status = u.Status
+			}
+			if u.Link != "" {
+				r.items[i].Link = u.Link
+			}
+			if u.Reason != "" {
+				r.items[i].Reason = u.Reason
+			}
+			if u.Text != "" && r.items[i].Kind == "write" {
+				r.items[i].Text = u.Text
+			}
 			return nil
 		}
 	}

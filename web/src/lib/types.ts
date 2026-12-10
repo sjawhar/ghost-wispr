@@ -316,6 +316,7 @@ export interface VoiceWrite {
   act: string
   name: string
   status: string
+  reason?: string
   target: string
   link: string
   text: string

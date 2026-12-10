@@ -1,8 +1,5 @@
-// Package dispatch reads a Dispatch server's issue record: full-text search,
-// one issue with its claim, an issue's events newest first, and an issue's
-// documents. It writes nothing. Every call carries the unit's bearer token
-// (GHOST_WISPR_DISPATCH_TOKEN), a token with no scope, which these routes
-// accept.
+// Package dispatch reads and writes a Dispatch server's records using the
+// unit's bearer token. Writes also name the unit's current Envoy session.
 package dispatch
 
 import (
@@ -39,9 +36,10 @@ const maxAnswerBytes = 8 << 20
 
 // Client calls one Dispatch server.
 type Client struct {
-	base  *url.URL
-	token string
-	http  *http.Client
+	base        *url.URL
+	token       string
+	http        *http.Client
+	actorSource func() string
 }
 
 // NewClient returns a client for the server at baseURL (scheme and host, such
@@ -113,6 +111,29 @@ func (c *Client) Projects(ctx context.Context) ([]string, error) {
 		keys = append(keys, project.Key)
 	}
 	return keys, nil
+}
+
+// People matches names and emails case-insensitively. A person without a name
+// matches the email's local part or the complete email, not its domain alone.
+func (c *Client) People(ctx context.Context, query string) ([]Person, error) {
+	var people []Person
+	if err := c.get(ctx, "people", "/api/v1/people", nil, &people); err != nil {
+		return nil, err
+	}
+	query = strings.ToLower(strings.TrimSpace(query))
+	matches := make([]Person, 0)
+	for _, person := range people {
+		email := strings.ToLower(person.Email)
+		if person.Name == "" {
+			local, _, _ := strings.Cut(email, "@")
+			if strings.Contains(local, query) || email == query {
+				matches = append(matches, person)
+			}
+		} else if strings.Contains(strings.ToLower(person.Name), query) || strings.Contains(email, query) {
+			matches = append(matches, person)
+		}
+	}
+	return matches, nil
 }
 
 // Search runs Dispatch's normal search, words and meaning, and returns up to

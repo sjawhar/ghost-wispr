@@ -508,3 +508,125 @@ func TestAudibleEventWaitsForItsTimeToPassUndisrupted(t *testing.T) {
 		})
 	}
 }
+
+// delayOnlyStream supplies a delay account without a playPosition account.
+type delayOnlyStream struct {
+	*fakeStream
+	delay time.Duration
+	err   error
+}
+
+func (s *delayOnlyStream) Delay() (time.Duration, error) { return s.delay, s.err }
+
+type stoppedPositionWithDelayStream struct{ *clockedStream }
+
+func (*stoppedPositionWithDelayStream) Delay() (time.Duration, error) { return 0, nil }
+
+// With the last sample at the write position, the measured end is the
+// account time plus the stream's ten milliseconds of unplayed audio.
+func TestSpeechEndEstimateIncludesDelay(t *testing.T) {
+	in := &outputInput{speaking: true, audioTo: 4800}
+	out := &Output{order: []*outputInput{in}, pos: 4800}
+	stream := &delayOnlyStream{fakeStream: newFakeStream(48000), delay: 10 * time.Millisecond}
+	before := monoclock.Now()
+	out.timeSpeechEnds(nil, stream, 48000)
+	after := monoclock.Now()
+	if in.endClock.at.Before(before.Wall.Add(10*time.Millisecond)) ||
+		in.endClock.at.After(after.Wall.Add(10*time.Millisecond)) {
+		t.Fatalf("audible end %v is not the account time plus 10 ms", in.endClock.at)
+	}
+	if before.Mono != 0 && after.Mono != 0 &&
+		(in.endClock.mono < before.Mono+int64(10*time.Millisecond) ||
+			in.endClock.mono > after.Mono+int64(10*time.Millisecond)) {
+		t.Fatalf("monotonic audible end %d is not the account time plus 10 ms", in.endClock.mono)
+	}
+}
+
+// A stream without a reliable account must not give an audible end, while a
+// stream with a valid Delay account must still time both clocks.
+func TestAudibleEndUsesDelayAndFailsClosedWithoutAnAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		open  func() PlaybackStream
+		timed bool
+	}{
+		{"no account", func() PlaybackStream { return newFakeStream(48000) }, false},
+		{"delay error", func() PlaybackStream {
+			return &delayOnlyStream{fakeStream: newFakeStream(48000), err: errors.New("no account")}
+		}, false},
+		{"negative delay", func() PlaybackStream {
+			return &delayOnlyStream{fakeStream: newFakeStream(48000), delay: -time.Millisecond}
+		}, false},
+		{"stopped position despite valid delay", func() PlaybackStream {
+			return &stoppedPositionWithDelayStream{newClockedStream(480)}
+		}, false},
+		{"valid delay", func() PlaybackStream {
+			return &delayOnlyStream{fakeStream: newFakeStream(48000), delay: 10 * time.Millisecond}
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := tc.open()
+			r := &audibleRig{t: t, speech: make(chan SpeechEvent, 16)}
+			r.out = NewOutput(OutputConfig{IdleClose: 10 * time.Second, Open: func(string) (PlaybackStream, int, error) {
+				return stream, 48000, nil
+			}})
+			t.Cleanup(func() { _ = r.out.Close() })
+			r.out.OnSpeech(func(e SpeechEvent) { r.speech <- e })
+			r.play(InputVoice, 48000, 200*time.Millisecond, 1000)
+			end := r.waitSpeech(InputVoice, false)
+			if tc.timed {
+				if end.AudibleEnd.IsZero() || end.AudibleEndMono == 0 {
+					t.Fatalf("valid delay gave an untimed end: %+v", end)
+				}
+			} else if !end.AudibleEnd.IsZero() || end.AudibleEndMono != 0 {
+				t.Fatalf("unreliable account gave a timed end: %+v", end)
+			}
+		})
+	}
+}
+
+// A stream with both accounts must use its position, even if Delay fails.
+type positionAndFailedDelayStream struct{ *liveStream }
+
+func (*positionAndFailedDelayStream) Delay() (time.Duration, error) {
+	return 0, errors.New("delay unavailable")
+}
+
+// The end's monotonic value must come from the same device account as its
+// wall value, not from a later event-delivery clock.
+func TestAudibleEndMonotonicUsesTheDeviceAccount(t *testing.T) {
+	base := monoclock.Now()
+	r := &audibleRig{t: t, stream: newClockedStream(4800), speech: make(chan SpeechEvent, 16)}
+	r.stream.set(true, 0)
+	device := &positionAndFailedDelayStream{&liveStream{r.stream}}
+	r.out = NewOutput(OutputConfig{IdleClose: 10 * time.Second, Open: func(string) (PlaybackStream, int, error) { return device, 48000, nil }})
+	t.Cleanup(func() { _ = r.out.Close() })
+	r.out.OnSpeech(func(e SpeechEvent) { r.speech <- e })
+	r.play(InputVoice, 48000, 200*time.Millisecond, 1000)
+	end := r.waitSpeech(InputVoice, false)
+	if end.AudibleEnd.IsZero() || end.AudibleEndMono == 0 {
+		t.Fatalf("untimed end: %+v", end)
+	}
+	samples := r.stream.samples()
+	last := int64(-1)
+	for i, sample := range samples {
+		if sample != 0 {
+			last = int64(i + 1)
+		}
+	}
+	if last < 0 {
+		t.Fatal("control: the stream played no voice")
+	}
+	for _, a := range r.stream.accounts() {
+		want := a.after + (last-(a.written-int64(r.stream.delay)))*int64(time.Second)/48000
+		if a.running && end.AudibleEndMono == want {
+			wallDelta := end.AudibleEnd.Sub(base.Wall)
+			monoDelta := time.Duration(end.AudibleEndMono - base.Mono)
+			if delta := wallDelta - monoDelta; delta > 2*time.Millisecond || delta < -2*time.Millisecond {
+				t.Fatalf("wall %v and mono %v differ", wallDelta, monoDelta)
+			}
+			return
+		}
+	}
+	t.Fatalf("mono %d was not measured from the stream's final sample", end.AudibleEndMono)
+}
