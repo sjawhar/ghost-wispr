@@ -125,7 +125,7 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 		return 0, false, fmt.Errorf("%s: it has no heard span, so no segment deletion could find it", what)
 	}
 	from, to := optionalTime(item.HeardFrom), optionalTime(item.HeardTo)
-	arguments := optionalText(item.Arguments)
+	var arguments any
 	if item.Kind == "write" || item.Kind == "message" {
 		arguments = item.Arguments
 	}
