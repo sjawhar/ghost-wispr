@@ -247,7 +247,10 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, row := range rows {
-					if row.Kind == "message" {
+					if row.Kind == "message" && row.Status != string(tools.StatusHeld) {
+						if row.Status != string(tools.StatusOK) {
+							t.Fatalf("late call status = %q, want ok", row.Status)
+						}
 						sent := session.sends()
 						if len(sent) != 1 {
 							t.Fatalf("sends = %d", len(sent))
