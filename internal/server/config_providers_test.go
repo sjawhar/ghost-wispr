@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -378,6 +380,106 @@ func TestPatchConfigRefusesTheRemovedFields(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPatchConfigWarnsOfEachRemovedSetting fails if PATCH /api/config with a
+// setting this build removed (config.RemovedSettingWarnings) is not refused
+// with a 400 that gives the start's warning for it, which names it and what
+// replaced it, if the journal does not get that warning, or if any of the
+// patch is saved. Its control: the warning of voice.engine tts, which a PATCH
+// takes, reaches the same journal.
+func TestPatchConfigWarnsOfEachRemovedSetting(t *testing.T) {
+	var journal bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&journal, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	t.Run("control: voice.engine tts", func(t *testing.T) {
+		cfgStore, _ := newVoiceConfigStore(t)
+		h := newVoiceConfigHandler(t, cfgStore)
+		journal.Reset()
+		if rr := patchConfig(h, `{"voice":{"engine":"tts"}}`); rr.Code != http.StatusOK || !strings.Contains(journal.String(), "voice.engine tts has been removed") {
+			t.Fatalf("PATCH engine tts = %d %s with the journal %q, want 200 and its warning", rr.Code, rr.Body.String(), journal.String())
+		}
+	})
+	for _, tc := range []struct {
+		body string
+		// removed is each removed setting the body sets, with what its
+		// warning says replaced it.
+		removed map[string]string
+	}{
+		{`{"concierge":{"model":"vertex/gemini-example"}}`, map[string]string{"concierge.model": "nothing replaces it"}},
+		{`{"concierge":{"dispatch_url":"https://dispatch.example.test"}}`, map[string]string{"concierge.dispatch_url": "set voice.dispatch_url"}},
+		{`{"concierge":{"envoy_url":"http://envoy.example.test:9020"}}`, map[string]string{"concierge.envoy_url": "set voice.envoy_url"}},
+		{
+			`{"voice":{"enabled":false,"gptlive":{"openai_service_account_id":"sa-example"}},"concierge":{"model":"vertex/gemini-example","envoy_url":"http://envoy.example.test:9020"}}`,
+			map[string]string{"voice.gptlive.openai_service_account_id": "with kind openai_wif", "concierge.model": "nothing replaces it", "concierge.envoy_url": "set voice.envoy_url"},
+		},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			cfgStore, path := newVoiceConfigStore(t)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			warnings := map[string]string{}
+			for setting, instead := range tc.removed {
+				warnings[setting] = startWarning(t, tc.body, setting)
+				if !strings.Contains(warnings[setting], instead) {
+					t.Fatalf("the start's warning for %s does not say %q: %q", setting, instead, warnings[setting])
+				}
+			}
+			var announced atomic.Int32
+			cfgStore.OnChange(func(config.Config) { announced.Add(1) })
+			h := newVoiceConfigHandler(t, cfgStore)
+
+			journal.Reset()
+			rr := patchConfig(h, tc.body)
+			var refusal map[string]string
+			if err := json.Unmarshal(rr.Body.Bytes(), &refusal); rr.Code != http.StatusBadRequest || err != nil || len(refusal) != 1 {
+				t.Fatalf("PATCH %s = %d %s, want 400 {\"error\": ...}", tc.body, rr.Code, rr.Body.String())
+			}
+			for setting, warning := range warnings {
+				if !strings.Contains(refusal["error"], warning) {
+					t.Errorf("the refusal %q does not give the start's warning for %s, %q", refusal["error"], setting, warning)
+				}
+				if !strings.Contains(journal.String(), strconv.Quote(warning)) {
+					t.Errorf("the journal %q does not give the start's warning for %s, %q", journal.String(), setting, warning)
+				}
+			}
+			if v := cfgStore.Get().Voice; !v.Enabled || v.Engine != "dgagent" {
+				t.Errorf("a refused PATCH changed the voice: enabled %v, engine %q; want true, dgagent", v.Enabled, v.Engine)
+			}
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, before) {
+				t.Errorf("a refused PATCH rewrote the config file (%v):\n%s", err, after)
+			}
+			assertNoLocalSettings(t, path)
+			if n := announced.Load(); n != 0 {
+				t.Errorf("a refused PATCH announced %d config changes", n)
+			}
+		})
+	}
+}
+
+// startWarning is the warning a start gives for the removed setting when its
+// config file holds body.
+func startWarning(t *testing.T, body, setting string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ghost-wispr.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, warnings, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range warnings {
+		if strings.HasPrefix(w, setting+" has been removed") {
+			return w
+		}
+	}
+	t.Fatalf("a start whose config file holds %s gives no warning for %s: %q", body, setting, warnings)
+	return ""
 }
 
 // testClock is a clock a test moves.
