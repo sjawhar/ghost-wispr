@@ -21,13 +21,12 @@ type blockingMessageStore struct {
 	release chan struct{}
 }
 
-//nolint:gocritic // The Store interface takes VoiceItem by value.
-func (s *blockingMessageStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
-	if item.Kind == "message" {
+func (s *blockingMessageStore) SetVoiceItem(id int64, update *storage.VoiceItemUpdate) error {
+	if update != nil && update.EventID != "" {
 		close(s.entered)
 		<-s.release
 	}
-	return s.SQLiteStore.AddVoiceItem(item)
+	return s.SQLiteStore.SetVoiceItem(id, update)
 }
 
 type raceAgentSession struct{ adapterSession }
@@ -78,7 +77,7 @@ func TestAReplyBeforeItsMessageRowCommitsIsNakkedThenHeld(t *testing.T) {
 			select {
 			case <-store.entered:
 			case <-time.After(3 * time.Second):
-				t.Fatal("message did not reach store")
+				t.Fatal("message event identity did not reach store")
 			}
 			m := &envoy.Message{EventID: "reply", InReplyTo: event, SourceSession: "worker", Text: "Ready", IssuedAt: time.Now()}
 			if err := loop.Deliver(context.Background(), m); err == nil {

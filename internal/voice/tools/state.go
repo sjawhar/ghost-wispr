@@ -69,7 +69,7 @@ func voiceRecordState(items []storage.VoiceItem) ([]string, []replyPending) {
 		if item.Held && item.Text != "" {
 			held = append(held, item.Text)
 		}
-		if item.Kind == "message" && item.Name == "ask_agent" && !replied[item.ID] {
+		if item.Kind == "message" && item.Name == "ask_agent" && item.Status == string(StatusOK) && item.EventID != "" && !replied[item.ID] {
 			pending = append(pending, replyPending{Text: item.Text, Target: item.Target, EventID: item.EventID})
 		}
 	}

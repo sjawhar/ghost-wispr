@@ -68,10 +68,6 @@ type agentStore struct {
 
 //nolint:gocritic // The Store interface takes VoiceItem by value.
 func (s *agentStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
-	if s.entered != nil {
-		close(s.entered)
-		<-s.release
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.items = append(s.items, item)
@@ -79,6 +75,10 @@ func (s *agentStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
 }
 
 func (s *agentStore) SetVoiceItem(id int64, update *storage.VoiceItemUpdate) error {
+	if s.entered != nil && update.EventID != "" {
+		close(s.entered)
+		<-s.release
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if id < 1 || int(id) > len(s.items) {
@@ -302,7 +302,7 @@ func TestSendingStaysTrueUntilTheMessageRowIsStored(t *testing.T) {
 			go func() { done <- set.Run(context.Background(), agentCall("ask_agent", target, "check", 1)) }()
 			<-store.entered
 			if !set.Sending() {
-				t.Error("not sending while message row is blocked")
+				t.Error("not sending while message event identity is blocked")
 			}
 			close(store.release)
 			if got := <-done; got.Status != StatusOK {
