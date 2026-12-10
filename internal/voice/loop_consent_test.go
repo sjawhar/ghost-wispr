@@ -191,11 +191,12 @@ func TestLateWriteCallsKeepArgumentsWithoutRunning(t *testing.T) {
 			}
 			for _, tc := range cases {
 				row, ok := byName[tc.name]
-				if !ok || row.Status != string(tools.StatusRefused) {
+				switch {
+				case !ok || row.Status != string(tools.StatusRefused):
 					t.Errorf("%s: refused call missing: %+v", tc.name, row)
-				} else if tc.write && (row.Arguments == nil || *row.Arguments != tc.arguments) {
+				case tc.write && (row.Arguments == nil || *row.Arguments != tc.arguments):
 					t.Errorf("%s: arguments = %v, want %q", tc.name, row.Arguments, tc.arguments)
-				} else if !tc.write && row.Arguments != nil {
+				case !tc.write && row.Arguments != nil:
 					t.Errorf("%s: nonwrite arguments should not be recorded", tc.name)
 				}
 			}
