@@ -78,6 +78,28 @@ func (s *agentStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
 	return int64(len(s.items)), true, s.err
 }
 
+func (s *agentStore) SetVoiceItem(id int64, update storage.VoiceItemUpdate) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id < 1 || int(id) > len(s.items) {
+		return errors.New("missing message row")
+	}
+	item := &s.items[id-1]
+	if update.Status != "" {
+		item.Status = update.Status
+	}
+	if update.Target != "" {
+		item.Target = update.Target
+	}
+	if update.Text != "" {
+		item.Text = update.Text
+	}
+	if update.EventID != "" {
+		item.EventID = update.EventID
+	}
+	return nil
+}
+
 type agentRecords struct {
 	fakeRecords
 	issue *dispatch.Issue
@@ -392,7 +414,7 @@ func TestMessageRecordFailureIsReportedAndSendingClears(t *testing.T) {
 	a := &agentFixture{}
 	set := New(&Config{Agents: a, Store: &agentStore{err: errors.New("disk failed")}})
 	got := set.Run(context.Background(), agentCall("tell_agent", "worker", "hello", 1))
-	if got.Status != StatusError || !strings.Contains(got.Output, "sent") || len(a.sends) != 1 || set.Sending() {
+	if got.Status != StatusError || len(a.sends) != 0 || set.Sending() {
 		t.Fatalf("result %v sends %d", got, len(a.sends))
 	}
 }
@@ -503,5 +525,18 @@ func TestInvalidAgentTargetsAreNotOutages(t *testing.T) {
 	}
 	if len(a.sends) != 0 || len(a.publishes) != 0 {
 		t.Fatalf("invalid target reached Envoy: %v %v", a.sends, a.publishes)
+	}
+}
+
+func TestAgentMessagePreservesSuppliedArguments(t *testing.T) {
+	store := &agentStore{}
+	agents := &agentFixture{sendState: envoy.StateLive}
+	set := New(&Config{Agents: agents, Store: store})
+	const args = ` { "target":"worker", "text":"hello", "extra":1, "extra":2 } `
+	call := agentCall("ask_agent", "worker", "hello", 1)
+	call.Args = json.RawMessage(args)
+	result := set.Run(context.Background(), call)
+	if result.Status != StatusOK || len(store.items) != 1 || store.items[0].Arguments != args {
+		t.Fatalf("result %+v, rows %+v", result, store.items)
 	}
 }

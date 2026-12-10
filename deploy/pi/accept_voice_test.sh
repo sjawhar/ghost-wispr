@@ -1062,6 +1062,23 @@ def write_act(kind, start, end):
         # The real client: Dispatch created the issue but did not confirm it unassigned and
         # unrouted, so the act fails and keeps the created link (internal/dispatch CreateIssue).
         final = {"status": "error", "link": link, "reason": "dispatch_assigned"}
+    if kind == "write-file" and "write-assigned" not in SCENARIO and SCENARIO & {"write-refused", "write-no-failure-chime", "write-no-failure-sentence", "write-foreign-failure"}:
+        final = {"status": "error", "link": "", "reason": "refused"}
+    if final["status"] == "error":
+        # The row settles before either sound finishes. A pause cuts their future
+        # events, just as closing the capture gate cancels the real Output.
+        for event, due, omitted in (
+            ("failure_chime_end", written + 1200, "write-no-failure-chime"),
+            ("failure_sentence_end", written + 2500, "write-no-failure-sentence"),
+        ):
+            if omitted not in SCENARIO:
+                emit(kind="log", due=due, tag="write-failure", level="INFO", msg="voice act timing",
+                     fields={"event": event, "session_id": "session-1", "act": act, "at_mono_ns": due * 1_000_000})
+        if SCENARIO & {"write-foreign-failure", "write-no-failure-chime", "write-no-failure-sentence"}:
+            for event in ("failure_chime_end", "failure_sentence_end"):
+                emit(kind="log", due=written + 100, level="INFO", msg="voice act timing",
+                     fields={"event": event, "session_id": "session-1", "act": "other", "at_mono_ns": (written + 100) * 1_000_000})
+        emit(kind="sound", start=written + 100, end=written + 2500, tag="write-failure")
     emit(kind="write-row", due=written, act=act, row=final)
 
 
@@ -2410,6 +2427,9 @@ def curl(args):
         # stops the voice's answer that plays (the Output's cancel).
         if level() == "recording":
             t = now_ms()
+            if "write-acts" in SCENARIO:
+                log_to("write-pauses.log", str(t))
+                emit(kind="cut", tag="write-failure", at=t, sound_end=t)
             if any(i["kind"] == "sound" and i["tag"].startswith("speech-") and i["start"] <= t + 5 < i["end"] for i in timeline()):
                 stop_speech(t + 5, "capture gate closed", "POST /api/pause at %d" % t)
                 write("pause-stops", "%d\n" % (int(read("pause-stops", "0").strip() or 0) + 1))
@@ -3758,9 +3778,11 @@ run_write_cases() {
 # The write driver must exercise its own reads and refuse a blind or early result.
 write_args=(--step write-acts --project ABC --script @writes.json --event-timeout 10 --answer-timeout 20)
 launch write-pass write-acts '' -- "${write_args[@]}"
-for scenario in refusal bad-key close-refusal wrong-result wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok; do
+for scenario in refusal bad-key close-refusal wrong-result wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused no-failure-chime no-failure-sentence foreign-failure; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
+launch write-assigned-no-chime 'write-acts,write-assigned,write-no-failure-chime' '' -- "${write_args[@]}"
+launch write-assigned-no-sentence 'write-acts,write-assigned,write-no-failure-sentence' '' -- "${write_args[@]}"
 }
 
 check_write_cases() {
@@ -3815,24 +3837,50 @@ expect_no_line write-preflight-assigned 'PASS: write-acts: scratch issue created
 expect_rc write-assigned 1
 expect_line write-assigned "FAIL: write-acts: file_issue status error (dispatch_assigned): Dispatch created $write_issue_key but the write was not confirmed"
 expect_no_line write-assigned 'PASS: write-acts: file_issue'
+for name in write-assigned write-refused write-foreign-failure; do
+  expect_rc "$name" 1
+  expect_line "$name" 'NOTE: write-acts: failure chime and sentence finished'
+  # The pause must be no earlier than both real end events, not just a status
+  # row or another act's event. A missing pause or event is a failed control.
+  python3 - "$root/$name/state/timeline.jsonl" "$root/$name/state/write-pauses.log" <<'PY' \
+    || check_failed "$name: pause preceded the failure sounds or the control saw no events"
+import json, sys
+items = [json.loads(line) for line in open(sys.argv[1])]
+ends = [item["due"] for item in items if item.get("kind") == "log"
+        and item.get("fields", {}).get("act") == "file"
+        and item["fields"].get("event") in ("failure_chime_end", "failure_sentence_end")]
+pauses = [int(line) for line in open(sys.argv[2])]
+if len(ends) != 2 or not pauses or pauses[0] < max(ends):
+    raise SystemExit(1)
+PY
+done
+for name in write-no-failure-chime write-no-failure-sentence write-assigned-no-chime write-assigned-no-sentence; do
+  expect_rc "$name" 1
+  expect_line "$name" 'FAIL: write-acts: missing failure'
+  expect_no_line "$name" 'NOTE: write-acts: failure chime and sentence finished'
+done
 expect_rc write-assigned-ok 1
 expect_line write-assigned-ok "FAIL: write-acts: filed issue $write_issue_key has an assignee or a route"
 expect_no_line write-assigned-ok 'PASS: write-acts: file_issue'
 for name in write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
   expect_no_line "$name" 'PASS: write-acts: undo'
 done
-for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
+for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence; do
   expect_restored "$name"
 done
-for name in write-pass write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-assigned write-assigned-ok; do
+for name in write-pass write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-assigned write-assigned-ok write-assigned-no-chime write-assigned-no-sentence; do
   [[ -s $root/$name/state/closed-$write_probe_key && -s $root/$name/state/closed-$write_issue_key ]] \
     || check_failed "$name: this run's issues were not both closed"
+done
+for name in write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure; do
+  [[ -s $root/$name/state/closed-$write_probe_key && ! -e $root/$name/state/closed-$write_issue_key ]] \
+    || check_failed "$name: cleanup closed an unowned issue or left the preflight issue open"
 done
 [[ -s $root/write-pass/state/ask-retracted ]] || check_failed 'write-pass: the run left its ask open'
 [[ ! -e $root/write-refusal/state/preflight-created ]] || check_failed 'write-refusal: an issue was created despite refusal'
 [[ ! -e $root/write-pause-fails/state/closed-$write_issue_key && ! -e $root/write-pause-fails/state/ask-retracted ]] \
   || check_failed 'write-pause-fails: scratch cleanup ran without a pause'
-for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
+for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence; do
   while IFS= read -r request; do
     case $request in
       "POST https://dispatch.example/api/v1/issues/$write_probe_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_probe_key/status-change"|\
@@ -3851,7 +3899,7 @@ if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
     printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'write-acts acceptance test: 17 cases checked\n'
+  printf 'write-acts acceptance test: 23 cases checked\n'
   exit 0
 fi
 

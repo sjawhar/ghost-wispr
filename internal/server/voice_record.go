@@ -78,6 +78,7 @@ type voiceWriteView struct {
 	Target      string    `json:"target"`
 	Link        string    `json:"link"`
 	Text        string    `json:"text"`
+	Arguments   string    `json:"arguments"`
 	LeftTheUnit string    `json:"left_the_unit,omitempty"`
 }
 
@@ -89,6 +90,7 @@ type voiceMessageView struct {
 	Status      string           `json:"status"`
 	Target      string           `json:"target"`
 	Text        string           `json:"text"`
+	Arguments   string           `json:"arguments"`
 	LeftTheUnit string           `json:"left_the_unit,omitempty"`
 	Replies     []voiceReplyView `json:"replies"`
 }
@@ -193,14 +195,14 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 			exchange := of(item)
 			exchange.Writes = append(exchange.Writes, voiceWriteView{
 				ID: item.ID, At: item.At, Act: item.Act, Name: item.Name, Status: item.Status,
-				Target: item.Target, Link: item.Link, Text: item.Text, Reason: item.Reason, LeftTheUnit: leftTheUnit(item.Status, item.Link, writeLeftTheUnit),
+				Target: item.Target, Link: item.Link, Text: item.Text, Reason: item.Reason, Arguments: item.Arguments, LeftTheUnit: leftTheUnit(item.Status, item.Link, writeLeftTheUnit),
 			})
 		case "message":
 			exchange := of(item)
 			messages[item.ID] = place{exchange, len(exchange.Messages)}
 			exchange.Messages = append(exchange.Messages, voiceMessageView{
 				ID: item.ID, At: item.At, Act: item.Act, Name: item.Name, Status: item.Status,
-				Target: item.Target, Text: item.Text, LeftTheUnit: leftTheUnit(item.Status, item.EventID, messageLeftTheUnit), Replies: []voiceReplyView{},
+				Target: item.Target, Text: item.Text, Arguments: item.Arguments, LeftTheUnit: leftTheUnit(item.Status, item.EventID, messageLeftTheUnit), Replies: []voiceReplyView{},
 			})
 		}
 	}

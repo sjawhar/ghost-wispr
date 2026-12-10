@@ -127,7 +127,7 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 		case errors.Is(err, ErrNoAudibleEnd):
 			s.setActRow(a, string(StatusError), "", "no_audible_end")
 			if h.ErrorSound != nil {
-				h.ErrorSound()
+				h.ErrorSound(a.SessionID, a.ID)
 			}
 			tellAct(ctx, h, "Could not write: no_audible_end")
 		default:
@@ -136,7 +136,7 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 			slog.Error("voice: act read-back", "act", a.ID, "error", err)
 			s.setActRow(a, string(StatusError), "", "readback_failed")
 			if h.ErrorSound != nil {
-				h.ErrorSound()
+				h.ErrorSound(a.SessionID, a.ID)
 			}
 			tellAct(ctx, h, "Could not write: readback_failed")
 		}
@@ -201,13 +201,22 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 		}
 		s.setActRow(a, string(StatusError), created.Link, code)
 		if h.ErrorSound != nil && ctx.Err() == nil {
-			h.ErrorSound()
+			h.ErrorSound(a.SessionID, a.ID)
+		}
+		text := "I could not write that"
+		if created.Link != "" {
+			text = "I could not confirm that write"
+		}
+		end, sentenceErr := s.sayAct(ctx, h, text)
+		if sentenceErr == nil {
+			if !end.Wall.IsZero() && end.Mono > 0 && h.Timing != nil {
+				h.Timing("failure_sentence_end", a.SessionID, a.ID, end)
+			}
+			tellAct(ctx, h, "Wispr said to the room: "+text)
 		}
 		if created.Link != "" {
-			_, _ = s.sentence(ctx, h, "I could not confirm that write")
 			tellAct(ctx, h, "Dispatch created "+created.Link+" but the write was not confirmed: "+code)
 		} else {
-			_, _ = s.sentence(ctx, h, "I could not write that")
 			tellAct(ctx, h, "Dispatch refused the write: "+code)
 		}
 		return

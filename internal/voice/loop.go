@@ -664,10 +664,10 @@ func (l *Loop) exErrorLocked(ex *loopExchange) {
 // playLocked plays pcm on the chime input, in 20 ms frames, calling first
 // with the time of its first frame; a consent event cuts it.
 func (l *Loop) playLocked(pcm []byte, first func(at monoclock.Stamp)) {
-	l.playWhenLocked(pcm, first, nil, "")
+	l.playWhenLocked(pcm, first, nil, "", nil)
 }
 
-func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowed func() bool, sessionID string) {
+func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowed func() bool, sessionID string, ended func(monoclock.Stamp)) {
 	out := l.cfg.Output
 	if out == nil || l.closed {
 		return
@@ -677,20 +677,50 @@ func (l *Loop) playWhenLocked(pcm []byte, first func(at monoclock.Stamp), allowe
 	l.sounds[s] = struct{}{}
 	l.gs.spawn(func() {
 		defer cancel()
-		pb := out.Begin(audio.InputChime, nil)
+		owner := new(byte)
+		var ends chan audio.SpeechEvent
+		if ended != nil {
+			ends = make(chan audio.SpeechEvent, 1)
+			remove := out.OnSpeech(func(e audio.SpeechEvent) {
+				if e.Input == audio.InputChime && e.Owner == owner && !e.Started {
+					select {
+					case ends <- e:
+					default:
+					}
+				}
+			})
+			defer remove()
+		}
+		pb := out.Begin(audio.InputChime, owner)
 		const frame = 960 // 20 ms at 24 kHz mono PCM16
+		complete := true
 		for off := 0; off < len(pcm); off += frame {
 			if allowed != nil && !allowed() {
+				complete = false
 				break
 			}
 			if pb.Write(ctx, pcm[off:min(off+frame, len(pcm))], ChimeFormat) != nil {
+				complete = false
 				break
 			}
 			if off == 0 {
 				first(monoclock.Now())
 			}
 		}
-		_ = pb.Drain(ctx)
+		if pb.Drain(ctx) == nil && complete && ended != nil {
+			// Output holds the end event until the device has accounted for
+			// the last sample. If this sound shared an earlier speech, its
+			// owner is different and no act-specific end can be claimed.
+			select {
+			case e := <-ends:
+				length := time.Duration(len(pcm)/2) * time.Second / time.Duration(ChimeFormat.SampleRate)
+				if !e.Cancelled && e.Played >= length && !e.AudibleEnd.IsZero() && e.AudibleEndMono > 0 {
+					ended(monoclock.Stamp{Wall: e.AudibleEnd, Mono: e.AudibleEndMono})
+				}
+			case <-ctx.Done():
+			case <-time.After(2 * time.Second):
+			}
+		}
 		l.mu.Lock()
 		delete(l.sounds, s)
 		l.mu.Unlock()
@@ -1343,7 +1373,7 @@ func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 			slog.Info("voice act timing", "event", event, "session_id", sessionID, "act", actID, "at_mono_ns", at.Mono)
 		},
 		Context: tk.actCtx,
-		ErrorSound: func() {
+		ErrorSound: func(sessionID, actID string) {
 			l.mu.Lock()
 			defer l.unlock()
 			if tk.actCtx.Err() != nil || tk.closing || l.closed || l.cfg.Red == nil || !l.cfg.Red() {
@@ -1353,7 +1383,9 @@ func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 				l.mu.Lock()
 				defer l.unlock()
 				l.timingLocked("error_sound", tk.sessionID, at)
-			}, func() bool { return tk.actCtx.Err() == nil && l.cfg.Red() }, tk.sessionID)
+			}, func() bool { return tk.actCtx.Err() == nil && l.cfg.Red() }, sessionID, func(at monoclock.Stamp) {
+				slog.Info("voice act timing", "event", "failure_chime_end", "session_id", sessionID, "act", actID, "at_mono_ns", at.Mono)
+			})
 		},
 		HoldVoiceAudio: func(hold bool) {
 			l.mu.Lock()

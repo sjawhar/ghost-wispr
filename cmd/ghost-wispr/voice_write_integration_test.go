@@ -33,14 +33,21 @@ func TestAMessageIsUndoneOnAUnitWithNoToken(t *testing.T) {
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	session := &adapterSession{id: "pi"}
+	session := &adapterSession{id: "pi-1"}
 	agents := &unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}}
 	speaker := pastReadback{sentences: make(chan string, 2)}
 	set := voiceFunctions(nil, store, nil, nil, agents, speaker)
 	set.SetActHooks(tools.ActHooks{Context: context.Background()})
-	message := set.Run(context.Background(), tools.Call{ID: "send", Name: "tell_agent", Args: json.RawMessage(`{"target":"worker","text":"The meeting starts now"}`), SessionID: "meeting", Exchange: 1})
+	message := set.Run(context.Background(), tools.Call{ID: "send", Name: "tell_agent", Args: json.RawMessage(`{"target":"worker1","text":"The meeting starts now"}`), SessionID: "meeting", Exchange: 1})
 	if message.Status != tools.StatusOK {
 		t.Fatalf("send: %+v", message)
+	}
+	row, matched, err := store.VoiceItemByEvent("event-pi-1")
+	if err != nil || !matched || row.Target != "worker1" || row.EventID != "event-pi-1" {
+		t.Fatalf("reply lookup lost exact identity: %+v, %v, %v", row, matched, err)
+	}
+	if _, found, err := store.VoiceItemByEvent("event-pi-2"); err != nil || found {
+		t.Fatalf("reply lookup false-positive control: %v, %v", found, err)
 	}
 	var sent struct {
 		Act string `json:"act"`
@@ -64,7 +71,7 @@ func TestAMessageIsUndoneOnAUnitWithNoToken(t *testing.T) {
 		}
 	}
 	sends := session.sends()
-	if len(sends) != 2 || sends[1].Target != "worker" || sends[1].Message != "Withdrawn: ignore my message event-pi" || sends[1].Reply != envoy.ReplyNone {
+	if len(sends) != 2 || sends[1].Target != "worker1" || sends[1].Message != "Withdrawn: ignore my message event-pi-1" || sends[1].Reply != envoy.ReplyNone {
 		t.Fatalf("sent messages = %+v", sends)
 	}
 	rows, err := store.VoiceItems("meeting")
@@ -120,5 +127,35 @@ func TestVoiceDispatchWritesFollowCurrentEnvoySession(t *testing.T) {
 		if got := <-actors; got != id {
 			t.Fatalf("actor = %q, want %q", got, id)
 		}
+	}
+}
+
+func TestVoiceWriteKeepsSuppliedProjectWhenTargetIsCanonicalized(t *testing.T) {
+	store := conciergeStore(t)
+	if err := store.CreateSession("meeting", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	client, err := dispatch.NewClient("http://localhost", "dispatch-token", http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := voiceFunctions(client, store, nil, nil, &unitAgents{lifetime: &envoyLifetime{}}, nil,
+		voiceFunctionOptions{projectKeys: func() []string { return []string{"SMOKE"} }})
+	result := set.Run(context.Background(), tools.Call{ID: "file", Name: "file_issue",
+		Args:      json.RawMessage(`{"project":"Smoke","title":"check","body":"details"}`),
+		SessionID: "meeting", Exchange: 1})
+	if result.Status != tools.StatusHeld {
+		t.Fatalf("file issue: %+v", result)
+	}
+	rows, err := store.VoiceItems("meeting")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("stored rows: %+v, %v", rows, err)
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(rows[0].Arguments), &args); err != nil {
+		t.Fatal(err)
+	}
+	if rows[0].Target != "SMOKE" || args["project"] != "Smoke" {
+		t.Fatalf("normalized target %q, supplied arguments %#v", rows[0].Target, args)
 	}
 }

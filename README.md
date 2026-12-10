@@ -744,13 +744,19 @@ and Wispr reports success only when Dispatch confirms them as its recipient. A n
 assignee and no route; if Dispatch does not confirm both empty, Wispr reports the write as
 failed and keeps the issue's link in the record, and does not close the issue. Each write
 identifies the requester when the room supplied a name, or says "a person in the meeting".
+For `file_issue`, Wispr matches the supplied project key case-insensitively against the current
+Dispatch keys; without a key snapshot it sends the supplied value unchanged for Dispatch to
+validate, without guessing a project name.
 
 Before each Dispatch write or undo, Wispr speaks one sentence saying what it will do and where,
 without reading the content, then waits 10 seconds from the end of the sentence. Say "cancel"
 in that window to stop it. A pause or light hold cancels a waiting write without speaking.
 After a write Wispr says its key. If Dispatch refuses the write, Wispr says it could not write
 and plays the error sound; if Wispr cannot say the read-back, it writes nothing, plays the error
-sound and tells the voice the write failed. The session page records the act and its outcome.
+sound and tells the voice the write failed. The session page records each Dispatch write or agent
+message, its outcome, and the exact argument text supplied by the model before target normalization,
+including malformed text. The arguments are not redacted. A session delete erases them; a segment
+delete does not.
 
 Ask Wispr to undo an act from this recording session: it deletes a comment or notes, retracts
 an ask, closes an issue it filed in error, or sends a withdrawal notice to the recipient of a

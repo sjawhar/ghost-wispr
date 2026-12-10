@@ -233,6 +233,7 @@ var voiceExchangeSchema = map[string]any{
 			"target":        map[string]any{"type": "string", "description": "Where it was written, such as an issue key"},
 			"link":          map[string]any{"type": "string", "description": "What was written, as a dispatch:// or https address; empty until it is known"},
 			"text":          map[string]any{"type": "string"},
+			"arguments":     map[string]any{"type": "string", "description": "Exact argument text supplied by the model before target normalization, including malformed JSON; empty for older records or an empty call"},
 			"left_the_unit": map[string]any{"type": "string", "description": "The sentence the page shows beside a write that left the unit: no delete on the Pi reaches it. Absent when it did not leave: no link, or status held, cancelled, refused, unreachable or error"},
 		}, "left_the_unit", "reason")},
 		"messages": map[string]any{"type": "array", "description": "Each message the voice sent, or tried to send, an agent", "items": voiceRowFields(map[string]any{
@@ -241,6 +242,7 @@ var voiceExchangeSchema = map[string]any{
 			"status":        map[string]any{"type": "string"},
 			"target":        map[string]any{"type": "string", "description": "The agent it went to, as its Envoy address"},
 			"text":          map[string]any{"type": "string"},
+			"arguments":     map[string]any{"type": "string", "description": "Exact argument text supplied by the model before target normalization, including malformed JSON; empty for older records or an empty call"},
 			"left_the_unit": map[string]any{"type": "string", "description": "The sentence the page shows beside a message that left the unit: no delete on the Pi reaches it. Absent when it did not leave: no Envoy event id, or status held, cancelled, refused, unreachable or error"},
 			"replies":       map[string]any{"type": "array", "description": "The agents' replies to it, as they came", "items": voiceReplySchema},
 		}, "left_the_unit")},
@@ -962,7 +964,7 @@ func OpenAPISpec() map[string]any {
 			"/api/sessions/{id}/voice-record": map[string]any{
 				"get": map[string]any{
 					"summary":     "List the meeting voice's record",
-					"description": "The meeting voice's record of this session and of the sessions merged into it, one entry for each exchange, as they happened: what the room said and what the voice said, each function call with its status, each write with its link and each message to an agent with the agents' replies to it. A reply that answers no message of the page stands in the exchange it came in. No row holds a function's arguments. Deleting the session erases its record from the unit, and deleting a segment erases what the room and the voice said in it; a write or a message that left the unit stays where it went, and no delete on the Pi reaches it, as left_the_unit says beside each one that left.",
+					"description": "The meeting voice's record of this session and of the sessions merged into it, one entry for each exchange, as they happened: what the room said and what the voice said, each function call with its status, each write with its link and each message to an agent with the agents' replies to it. A reply that answers no message of the page stands in the exchange it came in. Write and message rows include the model's supplied argument text; other call rows do not. Deleting the session erases its record from the unit, and deleting a segment erases what the room and the voice said in it; a write or a message that left the unit stays where it went, and no delete on the Pi reaches it, as left_the_unit says beside each one that left.",
 					"tags":        []string{"sessions"},
 					"security":    apiSecurity,
 					"parameters": []map[string]any{

@@ -552,10 +552,17 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 	return client
 }
 
+type voiceFunctionOptions struct {
+	projectKeys func() []string
+}
+
 // voiceFunctions builds the loop's functions over the unit's dependencies.
 // Without a Dispatch client it declares no Dispatch reads or writes.
-func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader, agents *unitAgents, speak tools.Speaker) *tools.Set {
+func voiceFunctions(records *dispatch.Client, store tools.Store, summarize func(ctx context.Context, sessionID, transcript string) (string, error), state tools.StateReader, agents *unitAgents, speak tools.Speaker, options ...voiceFunctionOptions) *tools.Set {
 	c := &tools.Config{Store: store, State: state, Summarize: summarize, Speak: speak}
+	if len(options) != 0 {
+		c.ProjectKeys = options[0].projectKeys
+	}
 	if agents != nil {
 		c.Agents = agents
 	}
