@@ -335,16 +335,18 @@ func TestAMessageIsFoundByItsEventID(t *testing.T) {
 	}
 }
 
+func voiceArguments(value string) *string { return &value }
+
 // recordOfEachKind stores, for session sessionID, a row of each kind whose
 // text holds words (a call holds none), heard from from to to.
 func recordOfEachKind(t *testing.T, store *SQLiteStore, sessionID, words string, from, to time.Time) {
 	t.Helper()
-	message := addVoiceItem(t, store, VoiceItem{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "message", Act: "a2", Target: "session:agent-7", Status: "sent", EventID: "evt-" + sessionID, Text: "message " + words, Arguments: `{"text":"arguments ` + words + `"}`})
+	message := addVoiceItem(t, store, VoiceItem{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "message", Act: "a2", Target: "session:agent-7", Status: "sent", EventID: "evt-" + sessionID, Text: "message " + words, Arguments: voiceArguments(`{"text":"arguments ` + words + `"}`)})
 	items := []VoiceItem{
 		spokenItem(sessionID, "heard", "heard "+words, from, to),
 		spokenItem(sessionID, "said", "said "+words, from, to),
 		{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "call", Name: "dispatch_read", Status: "ok"},
-		{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "write", Act: "a1", Name: "file_issue", Status: "done", Link: "dispatch://INFRA-9", Text: "write " + words, Arguments: `{"title":"arguments ` + words + `"}`},
+		{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "write", Act: "a1", Name: "file_issue", Status: "done", Link: "dispatch://INFRA-9", Text: "write " + words, Arguments: voiceArguments(`{"title":"arguments ` + words + `"}`)},
 		{SessionID: sessionID, Exchange: 1, At: to, Kind: "reply", EventID: "evt-reply-" + sessionID, ReplyTo: &message, Text: "reply " + words},
 	}
 	for i := range items {
@@ -523,10 +525,10 @@ func TestSegmentDeleteErasesItsVoiceText(t *testing.T) {
 			}
 			foundArguments := map[string]bool{}
 			for _, item := range items {
-				if item.Kind == "write" && item.Arguments == `{"title":"arguments in the deleted words"}` {
+				if item.Kind == "write" && item.Arguments != nil && *item.Arguments == `{"title":"arguments in the deleted words"}` {
 					foundArguments["write"] = true
 				}
-				if item.Kind == "message" && item.Arguments == `{"text":"arguments in the deleted words"}` {
+				if item.Kind == "message" && item.Arguments != nil && *item.Arguments == `{"text":"arguments in the deleted words"}` {
 					foundArguments["message"] = true
 				}
 			}
@@ -760,14 +762,14 @@ func TestVoiceRecordArgumentsMigrateAndDelete(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	old, err := store.VoiceItems("old")
-	if err != nil || len(old) != 1 || old[0].Text != "old write" || old[0].Arguments != "" {
+	if err != nil || len(old) != 1 || old[0].Text != "old write" || old[0].Arguments != nil {
 		t.Fatalf("old record after migration: %+v, %v", old, err)
 	}
 	for _, id := range []string{"deleted", "kept"} {
-		addVoiceItem(t, store, VoiceItem{SessionID: id, At: recordStarted, Kind: "write", Arguments: `{"title":"argument-` + id + `"}`})
+		addVoiceItem(t, store, VoiceItem{SessionID: id, At: recordStarted, Kind: "write", Arguments: voiceArguments(`{"title":"argument-` + id + `"}`)})
 	}
 	rows, err := store.VoiceItems("deleted")
-	if err != nil || len(rows) != 1 || rows[0].Arguments != `{"title":"argument-deleted"}` {
+	if err != nil || len(rows) != 1 || rows[0].Arguments == nil || *rows[0].Arguments != `{"title":"argument-deleted"}` {
 		t.Fatalf("stored arguments: %+v, %v", rows, err)
 	}
 	log, err := os.ReadFile(path + "-wal")
@@ -789,7 +791,7 @@ func TestSessionDeleteErasesWriteArgumentsFromOlderBackup(t *testing.T) {
 	recordSessions(t, store, "deleted", "kept")
 	for _, id := range []string{"deleted", "kept"} {
 		addVoiceItem(t, store, VoiceItem{SessionID: id, At: recordStarted, Kind: "write",
-			Arguments: `{"title":"backup-argument-` + id + `"}`})
+			Arguments: voiceArguments(`{"title":"backup-argument-` + id + `"}`)})
 		if err := store.EndSession(id, recordStarted.Add(time.Minute), "", ""); err != nil {
 			t.Fatal(err)
 		}

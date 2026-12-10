@@ -1062,15 +1062,21 @@ def write_act(kind, start, end):
         # The real client: Dispatch created the issue but did not confirm it unassigned and
         # unrouted, so the act fails and keeps the created link (internal/dispatch CreateIssue).
         final = {"status": "error", "link": link, "reason": "dispatch_assigned"}
-    if kind == "write-file" and "write-assigned" not in SCENARIO and SCENARIO & {"write-refused", "write-no-failure-chime", "write-no-failure-sentence", "write-foreign-failure"}:
+    if kind == "write-file" and "write-assigned" not in SCENARIO and (
+        SCENARIO & {"write-refused", "write-no-failure-chime", "write-no-failure-sentence", "write-foreign-failure"}
+        or any(s.startswith("write-deadline-") for s in SCENARIO)
+    ):
         final = {"status": "error", "link": "", "reason": "refused"}
     if final["status"] == "error":
         # The row settles before either sound finishes. A pause cuts their future
         # events, just as closing the capture gate cancels the real Output.
-        for event, due, omitted in (
+        # The deadline cases schedule their ends at the driver's actual deadline
+        # in journalctl, after its clock records that deadline.
+        ends = () if any(s.startswith("write-deadline-") for s in SCENARIO) else (
             ("failure_chime_end", written + 1200, "write-no-failure-chime"),
             ("failure_sentence_end", written + 2500, "write-no-failure-sentence"),
-        ):
+        )
+        for event, due, omitted in ends:
             if omitted not in SCENARIO:
                 emit(kind="log", due=due, tag="write-failure", level="INFO", msg="voice act timing",
                      fields={"event": event, "session_id": "session-1", "act": act, "at_mono_ns": due * 1_000_000})
@@ -1078,7 +1084,8 @@ def write_act(kind, start, end):
             for event in ("failure_chime_end", "failure_sentence_end"):
                 emit(kind="log", due=written + 100, level="INFO", msg="voice act timing",
                      fields={"event": event, "session_id": "session-1", "act": "other", "at_mono_ns": (written + 100) * 1_000_000})
-        emit(kind="sound", start=written + 100, end=written + 2500, tag="write-failure")
+        if ends:
+            emit(kind="sound", start=written + 100, end=written + 2500, tag="write-failure")
     emit(kind="write-row", due=written, act=act, row=final)
 
 
@@ -2032,6 +2039,29 @@ def journalctl(args):
     if "journal-blind" in SCENARIO:
         return 0
     t = now_ms()
+    if any(s.startswith("write-deadline-") for s in SCENARIO) and read("write-deadline"):
+        deadline = int(read("write-deadline"))
+        # Hold the journal read that begins after the error row, and collect
+        # its snapshot only after the deadline. Both events are from this act.
+        if not read("write-deadline-read") and any(
+            i["kind"] == "write-row" and i.get("act") == "file"
+            and i.get("row", {}).get("status") == "error" and i["due"] <= t
+            for i in timeline()
+        ):
+            offsets = {
+                "write-deadline-late": (100, 200),
+                "write-deadline-late-chime": (100, -500),
+                "write-deadline-late-sentence": (-800, 200),
+                "write-deadline-on-time": (-800, -500),
+            }[next(s for s in SCENARIO if s.startswith("write-deadline-"))]
+            for event, offset in zip(("failure_chime_end", "failure_sentence_end"), offsets):
+                due = deadline + offset
+                emit(kind="log", due=due, tag="write-failure", level="INFO", msg="voice act timing",
+                     fields={"event": event, "session_id": "session-1", "act": "file", "at_mono_ns": due * 1_000_000})
+            emit(kind="sound", start=t, end=deadline + max(offsets), tag="write-failure")
+            time.sleep(max(0, deadline + 500 - now_ms()) / 1000)
+            write("write-deadline-read", "%d %d\n" % (t, now_ms()))
+    t = now_ms()
     for event in ("stop", "answer_ready"):
         # journal-error-after-EVENT: the journal cannot be read once EVENT's timing line is logged.
         if "journal-error-after-" + event in SCENARIO and any(i["kind"] == "timing" and i["event"] == event and i["due"] <= t for i in timeline()):
@@ -2883,11 +2913,19 @@ def clock_replace(args):
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.SIG_IGN)
     write("clock-fake", "1\n")
+    clip_reads = 0
     for _ in sys.stdin:
         if read("clock-armed", "").strip() and not read("clock-replaced", "").strip():
             write("clock-replaced", "1\n")
             replace_unit(RELEASE_UNIT if "clock-replace-release" in SCENARIO else BRANCH_UNIT)
-        sys.stdout.write("%d\n" % (time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000))
+        stamp = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000
+        if any(s.startswith("write-deadline-") for s in SCENARIO) and read("aplay-end.1"):
+            clip_reads += 1
+            if clip_reads == 2:
+                # play_clip reads once on aplay exit; the next read creates the
+                # --answer-timeout 20 deadline. Record the same milliseconds.
+                write("write-deadline", "%d\n" % (stamp // 1000 + 20_000))
+        sys.stdout.write("%d\n" % stamp)
         sys.stdout.flush()
 
 
@@ -2957,7 +2995,7 @@ shim_found=$(python_executable "$root/shim-check:$PATH")
   || check_failed "the real python3 is [$real_python3], not an interpreter"
 cat >"$root/bin/python3" <<EOF
 #!/usr/bin/env bash
-if [[ \${GW_FAKE_SCENARIO:-} == *clock-replace* && \${1:-} == -c && \${3:-} == clock ]]; then
+if [[ ( \${GW_FAKE_SCENARIO:-} == *clock-replace* || \${GW_FAKE_SCENARIO:-} == *write-deadline-* ) && \${1:-} == -c && \${3:-} == clock ]]; then
   exec $(printf '%q' "$real_python3") $(printf '%q' "$fakepi") clock
 fi
 exec $(printf '%q' "$real_python3") "\$@"
@@ -3783,6 +3821,10 @@ for scenario in refusal bad-key close-refusal wrong-result wrong-recipient missi
 done
 launch write-assigned-no-chime 'write-acts,write-assigned,write-no-failure-chime' '' -- "${write_args[@]}"
 launch write-assigned-no-sentence 'write-acts,write-assigned,write-no-failure-sentence' '' -- "${write_args[@]}"
+launch write-deadline-late 'write-acts,write-deadline-late' '' -- "${write_args[@]}"
+launch write-deadline-on-time 'write-acts,write-deadline-on-time' '' -- "${write_args[@]}"
+launch write-deadline-late-chime 'write-acts,write-deadline-late-chime' '' -- "${write_args[@]}"
+launch write-deadline-late-sentence 'write-acts,write-deadline-late-sentence' '' -- "${write_args[@]}"
 }
 
 check_write_cases() {
@@ -3859,6 +3901,42 @@ for name in write-no-failure-chime write-no-failure-sentence write-assigned-no-c
   expect_line "$name" 'FAIL: write-acts: missing failure'
   expect_no_line "$name" 'NOTE: write-acts: failure chime and sentence finished'
 done
+for name in write-deadline-late write-deadline-late-chime write-deadline-late-sentence; do
+  expect_rc "$name" 1
+  expect_line "$name" 'FAIL: write-acts: missing failure'
+  expect_no_line "$name" 'NOTE: write-acts: failure chime and sentence finished'
+done
+expect_rc write-deadline-on-time 1
+expect_line write-deadline-on-time 'NOTE: write-acts: failure chime and sentence finished'
+expect_line write-deadline-on-time 'FAIL: write-acts: file_issue status error'
+# The controls must prove the held read crossed the actual deadline and saw
+# two ends on the named side of it; an empty or misdated fixture is not a pass.
+for name in write-deadline-late write-deadline-late-chime write-deadline-late-sentence write-deadline-on-time; do
+  python3 - "$root/$name/state/write-deadline" "$root/$name/state/write-deadline-read" \
+    "$root/$name/state/timeline.jsonl" "$name" <<'PY' \
+    || check_failed "$name: deadline fixture did not exercise its claimed timing"
+import json, sys
+deadline = int(open(sys.argv[1]).read())
+before, after = map(int, open(sys.argv[2]).read().split())
+events = [i for i in map(json.loads, open(sys.argv[3])) if i.get("kind") == "log"
+          and i.get("fields", {}).get("act") == "file"
+          and i["fields"].get("event") in ("failure_chime_end", "failure_sentence_end")]
+ends = {i["fields"]["event"]: i["fields"]["at_mono_ns"] for i in events}
+expected = {
+    "write-deadline-late": (True, True),
+    "write-deadline-late-chime": (True, False),
+    "write-deadline-late-sentence": (False, True),
+    "write-deadline-on-time": (False, False),
+}[sys.argv[4]]
+if not (before < deadline < after and len(events) == 2 and
+        set(ends) == {"failure_chime_end", "failure_sentence_end"} and
+        tuple(ends[e] > deadline * 1_000_000 for e in ("failure_chime_end", "failure_sentence_end")) == expected):
+    raise SystemExit(1)
+PY
+  expect_restored "$name"
+  [[ -s $root/$name/state/closed-$write_probe_key && ! -e $root/$name/state/closed-$write_issue_key ]] \
+    || check_failed "$name: cleanup changed an unowned issue or left the preflight issue open"
+done
 expect_rc write-assigned-ok 1
 expect_line write-assigned-ok "FAIL: write-acts: filed issue $write_issue_key has an assignee or a route"
 expect_no_line write-assigned-ok 'PASS: write-acts: file_issue'
@@ -3880,7 +3958,7 @@ done
 [[ ! -e $root/write-refusal/state/preflight-created ]] || check_failed 'write-refusal: an issue was created despite refusal'
 [[ ! -e $root/write-pause-fails/state/closed-$write_issue_key && ! -e $root/write-pause-fails/state/ask-retracted ]] \
   || check_failed 'write-pause-fails: scratch cleanup ran without a pause'
-for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence; do
+for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence write-deadline-late write-deadline-late-chime write-deadline-late-sentence write-deadline-on-time; do
   while IFS= read -r request; do
     case $request in
       "POST https://dispatch.example/api/v1/issues/$write_probe_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_probe_key/status-change"|\
@@ -3899,7 +3977,7 @@ if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
     printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'write-acts acceptance test: 23 cases checked\n'
+  printf 'write-acts acceptance test: 27 cases checked\n'
   exit 0
 fi
 

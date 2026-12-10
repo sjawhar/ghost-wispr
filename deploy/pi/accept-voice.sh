@@ -2596,7 +2596,8 @@ PY
     read -r chime sentence <<<"$times"
     now=$(now_ms)
     if [[ ${chime:-0} != 0 && ${sentence:-0} != 0 ]] \
-      && ((now * 1000000 >= chime && now * 1000000 >= sentence)); then
+      && ((chime <= deadline * 1000000 && sentence <= deadline * 1000000 &&
+           now * 1000000 >= chime && now * 1000000 >= sentence)); then
       note "write-acts: failure chime and sentence finished for $act"
       return
     fi

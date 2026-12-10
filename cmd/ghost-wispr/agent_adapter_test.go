@@ -96,7 +96,7 @@ func TestAskAgentIsUnreachableWhileNoSessionIsOpen(t *testing.T) {
 		t.Fatalf("status = %q, want unreachable", result.Status)
 	}
 	rows, err := store.VoiceItems("meeting")
-	if err != nil || len(rows) != 1 || rows[0].Status != string(tools.StatusUnreachable) || rows[0].Arguments != `{"target":"worker","text":"Is it ready?"}` {
+	if err != nil || len(rows) != 1 || rows[0].Status != string(tools.StatusUnreachable) || rows[0].Arguments == nil || *rows[0].Arguments != `{"target":"worker","text":"Is it ready?"}` {
 		t.Fatalf("unreachable message record = %+v, %v", rows, err)
 	}
 }

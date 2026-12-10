@@ -753,10 +753,10 @@ without reading the content, then waits 10 seconds from the end of the sentence.
 in that window to stop it. A pause or light hold cancels a waiting write without speaking.
 After a write Wispr says its key. If Dispatch refuses the write, Wispr says it could not write
 and plays the error sound; if Wispr cannot say the read-back, it writes nothing, plays the error
-sound and tells the voice the write failed. The session page records each Dispatch write or agent
-message, its outcome, and the exact argument text supplied by the model before target normalization,
-including malformed text. The arguments are not redacted. A session delete erases them; a segment
-delete does not.
+sound and tells the voice the write failed. The session page shows each Dispatch write or agent
+message and its outcome. The voice-record API also returns the model's exact argument text before
+target normalization, including malformed text and writes refused after pause. The arguments are
+not redacted. A session delete erases them; a segment delete does not.
 
 Ask Wispr to undo an act from this recording session: it deletes a comment or notes, retracts
 an ask, closes an issue it filed in error, or sends a withdrawal notice to the recipient of a

@@ -300,9 +300,10 @@ func (s *Set) recordRejected(call *Call, result Result) Result {
 	if call.Name == "ask_agent" || call.Name == "tell_agent" {
 		kind = "message"
 	}
+	arguments := string(call.Args)
 	_, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{
 		SessionID: call.SessionID, Exchange: call.Exchange, At: at, Kind: kind,
-		Name: call.Name, Act: call.act, Status: string(result.Status), Arguments: string(call.Args),
+		Name: call.Name, Act: call.act, Status: string(result.Status), Arguments: &arguments,
 	})
 	if err != nil {
 		return errorResult(err)

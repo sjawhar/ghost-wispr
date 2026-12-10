@@ -25,7 +25,7 @@ type VoiceItem struct {
 	Target      string
 	Link        string
 	Text        string
-	Arguments   string
+	Arguments   *string
 	EventID     string
 	ReplyTo     *int64
 	Held        bool
@@ -126,7 +126,7 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 	}
 	from, to := optionalTime(item.HeardFrom), optionalTime(item.HeardTo)
 	var arguments any
-	if item.Kind == "write" || item.Kind == "message" {
+	if item.Kind == "write" || item.Kind == "message" || item.Kind == "call" {
 		arguments = item.Arguments
 	}
 	// One statement: a deletion commits wholly before it or after it.
@@ -314,7 +314,9 @@ func scanVoiceItem(row interface{ Scan(...any) error }) (VoiceItem, error) {
 	item.Name, item.Act, item.Status, item.Target = name.String, act.String, status.String, target.String
 	item.Link, item.Text, item.EventID = link.String, text.String, eventID.String
 	item.Reason = reason.String
-	item.Arguments = arguments.String
+	if arguments.Valid {
+		item.Arguments = &arguments.String
+	}
 	if replyTo.Valid {
 		item.ReplyTo = &replyTo.Int64
 	}

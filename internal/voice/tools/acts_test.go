@@ -515,7 +515,7 @@ func TestWriteArgumentsKeepWhitespaceAndDuplicateKeys(t *testing.T) {
 	const args = ` { "issue": "TEST-1", "body": "value", "extra": 1, "extra": 2 } `
 	result := set.Run(context.Background(), Call{ID: "one", Name: "comment",
 		Args: json.RawMessage(args), SessionID: "meeting-1"})
-	if result.Status != StatusHeld || len(store.rows) != 1 || store.rows[0].Arguments != args {
+	if result.Status != StatusHeld || len(store.rows) != 1 || store.rows[0].Arguments == nil || *store.rows[0].Arguments != args {
 		t.Fatalf("result %+v, rows %+v", result, store.rows)
 	}
 }

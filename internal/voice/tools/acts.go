@@ -118,7 +118,8 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 	if a.Kind != "put_notes" && a.Kind != "undo" {
 		text = actText(&a, a.Body)
 	}
-	id, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{SessionID: a.SessionID, Exchange: a.Exchange, At: a.At, Kind: "write", Name: a.Kind, Act: a.ID, Status: string(StatusHeld), Target: a.Target, Text: text, Arguments: string(c.Args)})
+	arguments := string(c.Args)
+	id, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{SessionID: a.SessionID, Exchange: a.Exchange, At: a.At, Kind: "write", Name: a.Kind, Act: a.ID, Status: string(StatusHeld), Target: a.Target, Text: text, Arguments: &arguments})
 	if err != nil {
 		return errorResult(err)
 	}

@@ -152,7 +152,10 @@ func TestVoiceWriteKeepsSuppliedProjectWhenTargetIsCanonicalized(t *testing.T) {
 		t.Fatalf("stored rows: %+v, %v", rows, err)
 	}
 	var args map[string]any
-	if err := json.Unmarshal([]byte(rows[0].Arguments), &args); err != nil {
+	if rows[0].Arguments == nil {
+		t.Fatal("the supplied arguments were not recorded")
+	}
+	if err := json.Unmarshal([]byte(*rows[0].Arguments), &args); err != nil {
 		t.Fatal(err)
 	}
 	if rows[0].Target != "SMOKE" || args["project"] != "Smoke" {

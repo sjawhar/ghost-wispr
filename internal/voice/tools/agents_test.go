@@ -358,7 +358,7 @@ func TestConcurrentActsRespectLimitsAndHaveUniqueIDs(t *testing.T) {
 		default:
 			t.Fatalf("unexpected attempt status %q", item.Status)
 		}
-		if item.Arguments == "" {
+		if item.Arguments == nil || *item.Arguments == "" {
 			t.Fatal("attempt lost its supplied arguments")
 		}
 	}
@@ -473,7 +473,7 @@ func TestConcurrentExchangeLimit(t *testing.T) {
 	succeeded, refused := 0, 0
 	seen := map[string]bool{}
 	for _, item := range store.items {
-		if item.Act == "" || seen[item.Act] || item.Arguments == "" {
+		if item.Act == "" || seen[item.Act] || item.Arguments == nil || *item.Arguments == "" {
 			t.Fatalf("invalid or duplicate attempt: %+v", item)
 		}
 		seen[item.Act] = true
@@ -570,7 +570,7 @@ func TestAgentMessagePreservesSuppliedArguments(t *testing.T) {
 	call := agentCall("ask_agent", "worker", "hello", 1)
 	call.Args = json.RawMessage(args)
 	result := set.Run(context.Background(), call)
-	if result.Status != StatusOK || len(store.items) != 1 || store.items[0].Arguments != args {
+	if result.Status != StatusOK || len(store.items) != 1 || store.items[0].Arguments == nil || *store.items[0].Arguments != args {
 		t.Fatalf("result %+v, rows %+v", result, store.items)
 	}
 }

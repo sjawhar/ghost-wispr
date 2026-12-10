@@ -995,9 +995,9 @@ func (s *SQLiteStore) init(dbPath string) error {
 
 	// voice_record: the meeting voice's record (voice_record.go), one row for
 	// each thing an exchange heard, said, called, wrote or sent, and each
-	// reply an agent sent back. Write and message rows also hold the model's
-	// supplied argument text; other calls do not. The foreign key deletes a
-	// session's rows with it, in the
+	// reply an agent sent back. Write and message rows hold the model's
+	// supplied arguments; a write call refused after pause holds them too. The
+	// foreign key deletes a session's rows with it, in the
 	// delete's own transaction, so the write-ahead log erase that follows
 	// the delete covers them; a segment deletion erases the heard and said
 	// rows heard in its segment

@@ -517,6 +517,63 @@ func TestWriteArgumentsReachTheRecordPage(t *testing.T) {
 	}
 }
 
+// A late write's call row exposes even empty or malformed arguments, while
+// an older call with no arguments keeps the field absent.
+func TestLateWriteCallArgumentsAppearOnlyWhenPresent(t *testing.T) {
+	store := voiceRecordStore(t, "")
+	for _, tc := range []struct {
+		exchange int
+		value    *string
+	}{{60, nil}, {61, new(string)}, {62, pointerTo(` {"project":"Smoke","body":"unfinished"`)}} {
+		id, inserted, err := store.AddVoiceItem(storage.VoiceItem{
+			SessionID: recordSession, Exchange: tc.exchange, At: recordStart,
+			Kind: "call", Name: "file_issue", Status: "refused",
+		})
+		if err != nil || !inserted {
+			t.Fatalf("insert call %d: %d %v %v", tc.exchange, id, inserted, err)
+		}
+		if tc.value != nil {
+			if _, err := store.DB().Exec(`UPDATE voice_record SET arguments = ? WHERE id = ?`, *tc.value, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+	seen := map[int]bool{}
+	for _, entry := range page {
+		exchange := entry.(map[string]any)
+		n := int(exchange["exchange"].(float64))
+		if n < 60 || n > 62 {
+			continue
+		}
+		calls := exchange["calls"].([]any)
+		if len(calls) != 1 {
+			t.Fatalf("exchange %d calls: %#v", n, calls)
+		}
+		args, present := calls[0].(map[string]any)["arguments"]
+		switch n {
+		case 60:
+			if present {
+				t.Errorf("old call has invented arguments: %#v", args)
+			}
+		case 61:
+			if !present || args != "" {
+				t.Errorf("empty argument = %#v present=%t", args, present)
+			}
+		case 62:
+			if !present || args != ` {"project":"Smoke","body":"unfinished"` {
+				t.Errorf("malformed argument = %#v present=%t", args, present)
+			}
+		}
+		seen[n] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("call rows missing from API: %+v", seen)
+	}
+}
+
+func pointerTo(value string) *string { return &value }
+
 // An empty model call is still a recorded argument string, not a missing value.
 // Rows from before the argument column stay NULL.
 func TestEmptyWriteArgumentsAreStoredAsText(t *testing.T) {

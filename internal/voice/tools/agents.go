@@ -189,9 +189,10 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 	if at.IsZero() {
 		at = s.clock()
 	}
+	arguments := string(call.Args)
 	rowID, inserted, err := cfg.Store.AddVoiceItem(storage.VoiceItem{
 		SessionID: call.SessionID, Exchange: call.Exchange, At: at, Kind: "message",
-		Name: call.Name, Act: call.act, Status: string(StatusHeld), Arguments: string(call.Args),
+		Name: call.Name, Act: call.act, Status: string(StatusHeld), Arguments: &arguments,
 	})
 	if err != nil {
 		return errorResult(fmt.Errorf("record the message before sending: %w", err))

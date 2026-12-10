@@ -201,6 +201,7 @@ type talk struct {
 	sessionID string // its recorder session, "" until one binds
 	ops       *loopQueue
 	exchanges []*loopExchange
+	functions []tools.Function     // declarations given to this conversation
 	calls     map[string]*loopCall // its calls not yet settled
 	keptBack  []*loopCall          // answers kept back while a newer exchange is open
 	toldHeld  map[uint64]bool      // speeches it was told the room has not heard
@@ -1066,6 +1067,7 @@ wait:
 		err = errors.New("no conversation")
 	}
 	l.mu.Lock()
+	tk.functions = start.Functions
 	defer l.unlock()
 	if err != nil {
 		if !tk.closing {
@@ -1857,7 +1859,14 @@ func (l *Loop) lateCallLocked(tk *talk, e *TalkEvent) {
 	if ex == nil {
 		return
 	}
-	l.rowLocked(ex, &storage.VoiceItem{Kind: "call", At: l.now(), Name: e.Call.Name, Status: string(tools.StatusRefused), Text: refusedPaused}, nil)
+	item := &storage.VoiceItem{Kind: "call", At: l.now(), Name: e.Call.Name, Status: string(tools.StatusRefused), Text: refusedPaused}
+	if slices.ContainsFunc(tk.functions, func(f tools.Function) bool {
+		return f.Name == e.Call.Name && f.Writes
+	}) {
+		arguments := string(e.Call.Args)
+		item.Arguments = &arguments
+	}
+	l.rowLocked(ex, item, nil)
 	l.exTimingLocked(ex, "function_call", monoclock.Now(), "name", e.Call.Name)
 }
 

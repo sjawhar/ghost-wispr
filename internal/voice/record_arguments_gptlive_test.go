@@ -130,7 +130,7 @@ func TestMessageReplyUsesExactRecordedEventIdentity(t *testing.T) {
 		t.Fatalf("send: %+v", result)
 	}
 	original, found, err := store.VoiceItemByEvent("event-1")
-	if err != nil || !found || original.Target != "worker1" || original.Arguments != args {
+	if err != nil || !found || original.Target != "worker1" || original.Arguments == nil || *original.Arguments != args {
 		t.Fatalf("message identity = %+v, %v, %v", original, found, err)
 	}
 	if _, found, err := store.VoiceItemByEvent("event-2"); err != nil || found {
