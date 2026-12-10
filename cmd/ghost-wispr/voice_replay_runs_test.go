@@ -70,8 +70,10 @@ type runsReport struct {
 // a run does not mark the request. It also fails if wrong voice arguments
 // are taken: an engine the loop does not run or given twice, a backend model
 // with no GPT-Live run, a think model with no Deepgram run, a model given
-// twice, a think model that is not provider/model, or no --engine.
+// twice, a think model that is not provider/model, or no --engine. Its rows
+// replay beside each other (replaySlot).
 func TestEachVoiceAndModelIsARun(t *testing.T) {
+	parallelUnitEnv(t)
 	for _, c := range []struct {
 		name string
 		args []string
@@ -85,8 +87,9 @@ func TestEachVoiceAndModelIsARun(t *testing.T) {
 			[]string{"dgagent open_ai/gpt-5.6-luna", "gptlive gpt-backend-example"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			configPath := firstAudioUnit(t, playUnit)
-			session, recording, now := playedExport(t)
+			replaySlot(t)
+			configPath := unitConfig(t, fakeURLs{}, playUnit)
+			session, recording, now := sharedPlayedExport(t)
 			corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
 				map[string]any{"id": "1", "session": "S1", "from": now.Add(-time.Second), "to": now, "said": "The room talks about a tap."},
 				map[string]any{"say_nothing": true})}})
@@ -141,7 +144,7 @@ func TestEachVoiceAndModelIsARun(t *testing.T) {
 	}
 	for _, c := range refusals {
 		t.Run("refused: "+c.name, func(t *testing.T) {
-			configPath := firstAudioUnit(t, playUnit)
+			configPath := unitConfig(t, fakeURLs{}, playUnit)
 			var stdout, stderr cliOutput
 			args := append([]string{"--session", "S1", "--corpus", writeJSON(t, "corpus.json", map[string]any{"requests": []any{}}), "--dry-run-acts"}, c.args...)
 			code := runVoiceReplay(t.Context(), args, configPath, playDeps(), &stdout, &stderr)

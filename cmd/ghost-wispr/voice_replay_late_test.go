@@ -59,8 +59,8 @@ func played(n int, speech uint64, text string, after time.Duration) spokenText {
 // (Deepgram) the conversation names the exchange, and no judge is needed.
 // A speech the speaker never started counts nothing; one that played inside
 // another's speech, untied or holding two answers makes the count UNKNOWN.
-// Its last subtests count a planted late answer through the loop, the
-// loopback and the speaker.
+// Its counterpart through the loop, the loopback and the speaker is
+// theLateAnswerCountThroughTheLoop, a test of TestTheLoopReplays.
 func TestTheLateAnswerCountFindsAPlantedLateAnswer(t *testing.T) {
 	answer := "The tap ships on Friday."
 	for _, c := range []struct {
@@ -123,26 +123,36 @@ func TestTheLateAnswerCountFindsAPlantedLateAnswer(t *testing.T) {
 			}
 		})
 	}
+}
 
-	// Through the loop: two wakes of one recorded session, 15.5 s apart.
+// theLateAnswerCountThroughTheLoop, a test of TestTheLoopReplays, fails if
+// the late-answer count of a replayed session whose room wakes Wispr twice,
+// 15.5 s apart, misses a late answer a kept session (GPT-Live) speaks
+// unasked inside exchange 2, or counts one when each exchange has a
+// conversation of its own (Deepgram): the count's one started speech must
+// be speech 7, in exchange 2. It plays through the loop, the loopback and
+// the speaker, its rows beside the group's other replays (replaySlot).
+func theLateAnswerCountThroughTheLoop(t *testing.T) {
+	t.Parallel()
 	phrases := []recognizedPhrase{{text: "Wispr, when does the tap ship?", first: 15, last: 30}, {text: "Wispr, what is new on ABC-12?", first: 170, last: 190}}
 	for _, c := range []struct {
 		name  string
 		keeps bool
 		count int
 	}{
-		{"through the loop: a kept session speaks exchange 1's answer unasked inside exchange 2", true, 1},
-		{"through the loop: a conversation for each exchange answers its own request", false, 0},
+		{"a kept session speaks exchange 1's answer unasked inside exchange 2", true, 1},
+		{"a conversation for each exchange answers its own request", false, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			replaySlot(t)
 			late := lateThroughTheLoop(t, phrases, c.keeps)
 			if late == nil || late.Count == nil || *late.Count != c.count {
 				t.Fatalf("the late-answer count is %+v; want %d", late, c.count)
 			}
 			var started []speechTie
-			for _, s := range late.Speeches {
-				if s.Started != "" {
-					started = append(started, s)
+			for i := range late.Speeches {
+				if s := &late.Speeches[i]; s.Started != "" {
+					started = append(started, *s)
 				}
 			}
 			if len(started) != 1 || started[0].Exchange != 2 || started[0].Speech != 7 {
@@ -205,7 +215,7 @@ func lateThroughTheLoop(t *testing.T, phrases []recognizedPhrase, keeps bool) *l
 		}
 		return `{"useful": true, "why": "It answered."}`
 	})
-	addJudgeProvider(t, configPath, judgeURL)
+	pointJudge(t, configPath, judgeURL)
 	corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{
 		withOutcomes(map[string]any{"id": "1", "session": loopSession, "from": segments[0].Timestamp, "to": segments[0].Timestamp, "said": phrases[0].text}, map[string]any{"say_nothing": true}),
 		withOutcomes(map[string]any{"id": "2", "session": loopSession, "from": segments[1].Timestamp, "to": segments[1].Timestamp, "said": phrases[1].text}, map[string]any{"answer": true}),

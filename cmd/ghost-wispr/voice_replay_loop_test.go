@@ -497,33 +497,60 @@ func (s *replayTestSpeaker) Say(_ context.Context, text string) (monoclock.Stamp
 }
 
 // loopUnit is a unit for the loop replay tests: Deepgram at the fake
-// recognizer, Dispatch at dispatchURL with its token, Envoy at hubURL, the
-// test session in its database with its recording in its audio folder. It
-// returns the config, and the data directory and the audio folder, and the
-// recording's file.
+// recognizer, Dispatch at dispatchURL, Envoy at hubURL ("" for none), the
+// judge's provider at no server (loopJudgeNowhere, which pointJudge moves),
+// the test session in its database with its recording in its audio folder.
+// It sets no environment: its test sets replayEnv's, Dispatch's token among
+// it. Every loop unit holds the same providers' keys, as the replays beside
+// each other of TestTheLoopReplays must: every replay's providers take the
+// keys of the config read last (unitProviders). It returns the config, and
+// the data directory and the audio folder, and the recording's file.
 func loopUnit(t *testing.T, recognizerURL, dispatchURL, hubURL string) (configPath, dir, audioDir, saved string) {
 	t.Helper()
 	return loopUnitOf(t, recognizerURL, dispatchURL, hubURL, loopSegments(), loopLength)
+}
+
+// parallelUnitEnv sets, for t and each test it runs, unitEnv's environment
+// and a PATH with no encoder on it, so the recorder saves a recording as WAV
+// (saveRecording, sharedPlayedExport); it returns the setenv it set them
+// with. t is a serial top-level test; its subtests may run in parallel
+// (sharedEnv).
+func parallelUnitEnv(t *testing.T) func(key, value string) {
+	t.Helper()
+	setenv := sharedEnv(t)
+	unitEnvWith(t, setenv)
+	setenv("PATH", t.TempDir())
+	return setenv
+}
+
+// replayEnv sets, for t and each test it runs, the environment a loop
+// replay's unit reads (loopUnit): parallelUnitEnv's, and the unit's
+// Dispatch token. Its subtests may run in parallel, as TestTheLoopReplays'
+// do.
+func replayEnv(t *testing.T) {
+	t.Helper()
+	parallelUnitEnv(t)("GHOST_WISPR_DISPATCH_TOKEN", replayToken)
 }
 
 // loopUnitOf is loopUnit with the test session's segments and the length of
 // its recording.
 func loopUnitOf(t *testing.T, recognizerURL, dispatchURL, hubURL string, segments []transcribe.Segment, length time.Duration) (configPath, dir, audioDir, saved string) {
 	t.Helper()
-	configPath = firstAudioUnitAt(t, fakeURLs{deepgram: recognizerURL}, "")
+	configPath = unitConfig(t, fakeURLs{deepgram: recognizerURL}, "")
 	dir = filepath.Dir(configPath)
 	audioDir = filepath.Join(dir, "audio")
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw = append(raw, fmt.Sprintf("audio_dir: %s\nspeaker_enabled: true\nvoice:\n  enabled: true\ntranscription:\n  model: deepgram/nova-3\n", strconv.Quote(audioDir))...)
+	raw = append(raw, fmt.Sprintf("audio_dir: %s\nspeaker_enabled: true\nvoice:\n  enabled: true\ntranscription:\n  model: deepgram/nova-3\nconcierge:\n  dispatch_url: %s\n", strconv.Quote(audioDir), strconv.Quote(dispatchURL))...)
+	if hubURL != "" {
+		raw = append(raw, fmt.Sprintf("  envoy_url: %s\n", strconv.Quote(hubURL))...)
+	}
 	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("GHOST_WISPR_CONCIERGE_DISPATCH_URL", dispatchURL)
-	t.Setenv("GHOST_WISPR_CONCIERGE_ENVOY_URL", hubURL)
-	t.Setenv("GHOST_WISPR_DISPATCH_TOKEN", replayToken)
+	addJudgeProvider(t, configPath, loopJudgeNowhere)
 	unit, err := storage.NewSQLiteStore(filepath.Join(dir, "ghost-wispr.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -536,7 +563,7 @@ func loopUnitOf(t *testing.T, recognizerURL, dispatchURL, hubURL string, segment
 			t.Fatal(err)
 		}
 	}
-	saved = recordSession(t, audioDir, loopSession, markedRecording(length, loopRate), loopRate, false)
+	saved = saveRecording(t, audioDir, loopSession, markedRecording(length, loopRate), loopRate, false)
 	// The unit names a recording as it wrote it, relative to its working
 	// directory: the replay finds it in audio_dir.
 	if err := unit.EndSession(loopSession, loopStart.Add(length), filepath.Join("data", "audio", filepath.Base(saved)), ""); err != nil {
@@ -546,6 +573,26 @@ func loopUnitOf(t *testing.T, recognizerURL, dispatchURL, hubURL string, segment
 		t.Fatal(err)
 	}
 	return configPath, dir, audioDir, saved
+}
+
+// loopJudgeNowhere is where a loop unit's judge provider points until its
+// test points it at a judge (pointJudge).
+const loopJudgeNowhere = "http://127.0.0.1:1/judge"
+
+// pointJudge points the judge provider of the loop unit at configPath at
+// endpoint.
+func pointJudge(t *testing.T, configPath, endpoint string) {
+	t.Helper()
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(judgeProvider(loopJudgeNowhere))) {
+		t.Fatalf("the loop unit's config has no judge provider to point:\n%s", raw)
+	}
+	if err := os.WriteFile(configPath, bytes.Replace(raw, []byte(judgeProvider(loopJudgeNowhere)), []byte(judgeProvider(endpoint)), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // loopCorpus is the test question, which accepts an answer.
@@ -666,7 +713,52 @@ func runLoopReplay(t *testing.T, configPath string, deps *replayDeps, args ...st
 // replay's.
 const loopTestTail = 14 * time.Second
 
-// TestTheReplayReachesTheLoopThroughTheLoopback (S5-1) replays a session of
+// replaySlots bounds how many replays of one test play at once (replaySlot).
+// Each spends its time waiting on its recording's clock, so six overlap
+// with little CPU between them.
+var replaySlots = make(chan struct{}, 6)
+
+// replaySlot runs t beside the other replays of its parent test (as
+// TestTheLoopReplays' are), at most cap(replaySlots) at once. The parent is
+// a serial test that set the environment they share (replayEnv, unitEnv).
+// Call it first, in a test that plays one replay: a test that holds a slot
+// while its subtests wait for one would deadlock.
+func replaySlot(t *testing.T) {
+	t.Helper()
+	t.Parallel()
+	replaySlots <- struct{}{}
+	t.Cleanup(func() { <-replaySlots })
+}
+
+// TestTheLoopReplays runs the tests that replay a session through the
+// loopback into the exchange loop, each playing its recording in real time,
+// beside each other (replaySlot). None holds state another reads: its unit,
+// fakes and scratch folder are its own (replayDeps.tempDir), the
+// environment they share is set once, here (replayEnv), and their units'
+// providers hold the same keys, which every replay's providers take from
+// the config read last (unitProviders).
+func TestTheLoopReplays(t *testing.T) {
+	replayEnv(t)
+	for _, c := range []struct {
+		name string
+		test func(*testing.T)
+	}{
+		{"TheReplayReachesTheLoopThroughTheLoopback", theReplayReachesTheLoopThroughTheLoopback},
+		{"ActsGoInTheReportNotOut", actsGoInTheReportNotOut},
+		{"AReplayWithNoSpeechModelMakesNoWrite", aReplayWithNoSpeechModelMakesNoWrite},
+		{"RepliesArriveAtTheirTimes", repliesArriveAtTheirTimes},
+		{"NoEnvoyURLSendsNothingAndTheAskFails", noEnvoyURLSendsNothingAndTheAskFails},
+		{"AWakeAloneThenItsQuestionReachesTheVoice", aWakeAloneThenItsQuestionReachesTheVoice},
+		{"ARequestOfAnEmptySessionIsUnknownBesideAnother", aRequestOfAnEmptySessionIsUnknownBesideAnother},
+		{"TheLateAnswerCountThroughTheLoop", theLateAnswerCountThroughTheLoop},
+		{"TheReplayErasesEveryFileOfItsScratchFolder", theReplayErasesEveryFileOfItsScratchFolder},
+		{"AReplayWhoseDownloadFailsErasesItsPartialCopy", aReplayWhoseDownloadFailsErasesItsPartialCopy},
+	} {
+		t.Run(c.name, c.test)
+	}
+}
+
+// theReplayReachesTheLoopThroughTheLoopback (S5-1) replays a session of
 // the unit's database, with its recording in the unit's audio folder, and
 // with the recording the unit's GC removed, read from the session's Drive
 // folder into the replay's scratch folder. It fails if the recording does
@@ -678,9 +770,11 @@ const loopTestTail = 14 * time.Second
 // what the voice said, played, and score it; if a real audio device was
 // opened; if anything in the unit's data directory or audio folder changed;
 // or if the recording read from Drive outlives the replay.
-func TestTheReplayReachesTheLoopThroughTheLoopback(t *testing.T) {
+func theReplayReachesTheLoopThroughTheLoopback(t *testing.T) {
+	t.Parallel()
 	for _, fromDrive := range []bool{false, true} {
 		t.Run(map[bool]string{false: "its own recording", true: "its recording read from Drive"}[fromDrive], func(t *testing.T) {
+			replaySlot(t)
 			loopbackReplay(t, fromDrive)
 		})
 	}
@@ -695,7 +789,9 @@ func loopbackReplay(t *testing.T, fromDrive bool) {
 		time.Sleep(500 * time.Millisecond)
 		c.say(1, "ABC-12 is in review in PR 80.")
 	}}
-	deps := &replayDeps{tail: loopTestTail, loopback: loopback, voice: v.of, speak: &replayTestSpeaker{}}
+	// The voice speaks 0.5 s after it opens, at the question's final, 0.2 s
+	// past its end; a 4 s tail plays its 0.4 s whole.
+	deps := &replayDeps{tail: 4 * time.Second, loopback: loopback, voice: v.of, speak: &replayTestSpeaker{}}
 	if fromDrive {
 		// Drive holds the recording; the unit's GC removed it.
 		wav, err := os.ReadFile(saved)
@@ -725,7 +821,7 @@ func loopbackReplay(t *testing.T, fromDrive bool) {
 	devices := len(audio.RealDevicesReached())
 	// The replay's scratch folder, which holds the Drive copy, is made here.
 	tmp := t.TempDir()
-	t.Setenv("TMPDIR", tmp)
+	deps.tempDir = tmp
 
 	report, run := runLoopReplay(t, configPath, deps, "--session", loopSession, "--corpus", corpus)
 	if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
@@ -874,7 +970,7 @@ func writesCounted(t *testing.T, next string) (*atomic.Int64, string) {
 	return writes, srv.URL
 }
 
-// TestActsGoInTheReportNotOut (S5-1) fails if a replayed exchange whose
+// actsGoInTheReportNotOut (S5-1) fails if a replayed exchange whose
 // voice files an issue, asks an agent and tells a role writes anything to
 // Dispatch or sends anything through Envoy, or if the report does not list
 // each act, dry, with what it would have written or sent. Its read-back
@@ -882,7 +978,8 @@ func writesCounted(t *testing.T, next string) (*atomic.Int64, string) {
 // also fails if a notice the loop sends (LoopConfig.Notice) leaves the
 // replay, or if the project keys the unit reads at its start, before any
 // meeting, are missing from the Dispatch calls in no request's span.
-func TestActsGoInTheReportNotOut(t *testing.T) {
+func actsGoInTheReportNotOut(t *testing.T) {
+	replaySlot(t)
 	_, recognizerURL := startFakeRecognizer(t)
 	hub, hubURL := startActsHub(t)
 	dispatchWrites, dispatchURL := writesCounted(t, startReplayDispatch(t))
@@ -974,13 +1071,14 @@ func TestActsGoInTheReportNotOut(t *testing.T) {
 	})
 }
 
-// TestAReplayWithNoSpeechModelMakesNoWrite fails if a replay whose unit
+// aReplayWithNoSpeechModelMakesNoWrite fails if a replay whose unit
 // names no text-to-speech model makes a write the voice asks for. The
 // write's read-back sentence cannot be said, so, as on the unit, the write
 // is never made: no dry write reaches the report, nothing reaches
 // Dispatch, and the voice is told the write failed. It fails too if the
 // replay does not say, on its output, that no read-back speech plays.
-func TestAReplayWithNoSpeechModelMakesNoWrite(t *testing.T) {
+func aReplayWithNoSpeechModelMakesNoWrite(t *testing.T) {
+	replaySlot(t)
 	_, recognizerURL := startFakeRecognizer(t)
 	dispatchWrites, dispatchURL := writesCounted(t, startReplayDispatch(t))
 	configPath, _, _, _ := loopUnit(t, recognizerURL, dispatchURL, "")
@@ -1028,7 +1126,7 @@ func TestAReplayWithNoSpeechModelMakesNoWrite(t *testing.T) {
 	}
 }
 
-// TestRepliesArriveAtTheirTimes (S5-1) fails if a recorded reply of
+// repliesArriveAtTheirTimes (S5-1) fails if a recorded reply of
 // --replies does not reach the loop at its time, each as a message with no
 // in_reply_to, held as any other message during the recorder session: one
 // from agent-7, whom the voice asked a question, and one from agent-9, whom
@@ -1038,7 +1136,8 @@ func TestAReplayWithNoSpeechModelMakesNoWrite(t *testing.T) {
 // so. It fails if the report does not name, for each reply, the dry send
 // that went to its sender, or say that none did; or if the voice was not
 // given each delivered one as held context, and only those.
-func TestRepliesArriveAtTheirTimes(t *testing.T) {
+func repliesArriveAtTheirTimes(t *testing.T) {
+	replaySlot(t)
 	_, recognizerURL := startFakeRecognizer(t)
 	hub, hubURL := startActsHub(t)
 	configPath, _, _, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), hubURL)
@@ -1132,6 +1231,7 @@ func TestRepliesArriveAtTheirTimes(t *testing.T) {
 // database that names no recording. Its control, the export with --audio,
 // is not refused.
 func TestTheReplayNeedsTheRoomsAudio(t *testing.T) {
+	replayEnv(t)
 	_, recognizerURL := startFakeRecognizer(t)
 	configPath, dir, _, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
 	export := writeSessionExport(t, loopSession, loopSegments())
@@ -1181,13 +1281,14 @@ func TestTheReplayNeedsTheRoomsAudio(t *testing.T) {
 	})
 }
 
-// TestNoEnvoyURLSendsNothingAndTheAskFails fails if a replay of a unit with
+// noEnvoyURLSendsNothingAndTheAskFails fails if a replay of a unit with
 // no concierge.envoy_url lets the voice's ask reach anyone, or count: the
 // report must say Envoy is not configured, hold no send or publish among
 // its dry acts, give the voice's ask_agent call the function set's refusal
 // (it declares no such function), and mark the request that accepts the ask
 // not useful, so the run misses its bars and exits 1.
-func TestNoEnvoyURLSendsNothingAndTheAskFails(t *testing.T) {
+func noEnvoyURLSendsNothingAndTheAskFails(t *testing.T) {
+	replaySlot(t)
 	_, recognizerURL := startFakeRecognizer(t)
 	configPath, _, _, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
 	v := &replayTestVoice{script: func(c *replayTestConversation) {
@@ -1227,7 +1328,7 @@ func TestNoEnvoyURLSendsNothingAndTheAskFails(t *testing.T) {
 	}
 }
 
-// TestAWakeAloneThenItsQuestionReachesTheVoice fails if a request shaped as
+// aWakeAloneThenItsQuestionReachesTheVoice fails if a request shaped as
 // row 9 of 2026-11-30, "Whisper." alone, then the question, its final
 // stored 4.08 s later, does not reach the voice through the replay's
 // capture: the live transcription's interims of the question, given while
@@ -1236,7 +1337,8 @@ func TestNoEnvoyURLSendsNothingAndTheAskFails(t *testing.T) {
 // answers it. Its control, the same question given as a final alone, after
 // the 4 s, ends the exchange before the question's end: the voice never
 // hears it, and the request is not useful.
-func TestAWakeAloneThenItsQuestionReachesTheVoice(t *testing.T) {
+func aWakeAloneThenItsQuestionReachesTheVoice(t *testing.T) {
+	t.Parallel()
 	const question = "It's... Sorry. It's ABC-1863. Ask that agent."
 	// The live stream starts 1.5 s into the recording: "Whisper." from
 	// 1.5 s to 2 s of it (blocks 15 to 19), the question from 3.8 s to
@@ -1255,6 +1357,7 @@ func TestAWakeAloneThenItsQuestionReachesTheVoice(t *testing.T) {
 		{"control: its final alone comes after the 4 s", false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			replaySlot(t)
 			_, recognizerURL := startPhraseRecognizer(t, recognizedPhrase{text: "Whisper.", first: 15, last: 19}, recognizedPhrase{text: question, first: 38, last: 72, interims: c.interims})
 			configPath, _, _, _ := loopUnitOf(t, recognizerURL, startReplayDispatch(t), "", segments, 10*time.Second)
 			heard := make(chan struct{})
@@ -1295,12 +1398,13 @@ func TestAWakeAloneThenItsQuestionReachesTheVoice(t *testing.T) {
 	}
 }
 
-// TestARequestOfAnEmptySessionIsUnknownBesideAnother fails if a replay of
+// aRequestOfAnEmptySessionIsUnknownBesideAnother fails if a replay of
 // two sessions marks a request of the one that plays no segment useful or
 // not, as another session's segments made its own look silent: the whole
 // replay must print UNKNOWN, naming it, exit 1 and play nothing. Its
 // control, a request of the session that plays, is marked.
-func TestARequestOfAnEmptySessionIsUnknownBesideAnother(t *testing.T) {
+func aRequestOfAnEmptySessionIsUnknownBesideAnother(t *testing.T) {
+	replaySlot(t)
 	_, recognizerURL := startFakeRecognizer(t)
 	configPath, dir, audioDir, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
 	const empty = "20261130110000"
@@ -1311,7 +1415,7 @@ func TestARequestOfAnEmptySessionIsUnknownBesideAnother(t *testing.T) {
 	if err := unit.CreateSession(empty, loopStart.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	saved := recordSession(t, audioDir, empty, markedRecording(time.Second, loopRate), loopRate, false)
+	saved := saveRecording(t, audioDir, empty, markedRecording(time.Second, loopRate), loopRate, false)
 	if err := unit.EndSession(empty, loopStart.Add(time.Hour+time.Second), filepath.Join("data", "audio", filepath.Base(saved)), ""); err != nil {
 		t.Fatal(err)
 	}
@@ -1359,6 +1463,7 @@ func (s failingSpeaker) Say(context.Context, string) (monoclock.Stamp, error) {
 // "voice: act read-back"). In the same run the control: the replay's output
 // holds both lines, the token taken out.
 func TestTheLoopAndItsActsLogThroughTheReplaysRedactor(t *testing.T) {
+	replayEnv(t)
 	_, recognizerURL := startFakeRecognizer(t)
 	configPath, _, _, _ := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
 	keepDefaultLogger(t)
