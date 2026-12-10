@@ -2559,12 +2559,65 @@ write_row() {
   done
 }
 
+# An error row precedes the sounds. Wait for the act's measured audible ends,
+# not the chime's queued first frame or another speech's end, before cleanup
+# pauses capture. Both waits share the original step deadline.
+write_wait_failure() {
+  local act=$1 deadline=$2 times chime sentence now
+  while :; do
+    if ! journal_lines >"$work_dir/write-journal"; then
+      printf 'FAIL: write-acts: cannot read failure timing journal%s\n' "$(journal_error)"
+      return 1
+    fi
+    times=$(python3 - "$work_dir/write-journal" "$write_session" "$act" <<'PY'
+import json, sys
+events = {"failure_chime_end": set(), "failure_sentence_end": set()}
+for line in open(sys.argv[1]):
+    try:
+        item = json.loads(line)
+    except ValueError:
+        continue
+    event = item.get("event")
+    at = item.get("at_mono_ns")
+    if (item.get("message") == "voice act timing" and item.get("session_id") == sys.argv[2]
+            and item.get("act") == sys.argv[3] and event in events
+            and type(at) is int and at > 0):
+        events[event].add(at)
+if any(len(values) > 1 for values in events.values()):
+    print("ambiguous")
+else:
+    print(*(next(iter(events[event]), 0) for event in ("failure_chime_end", "failure_sentence_end")))
+PY
+    )
+    if [[ $times == ambiguous ]]; then
+      printf 'FAIL: write-acts: conflicting failure timing for %s\n' "$act"
+      return 1
+    fi
+    read -r chime sentence <<<"$times"
+    now=$(now_ms)
+    if [[ ${chime:-0} != 0 && ${sentence:-0} != 0 ]] \
+      && ((chime <= deadline * 1000000 && sentence <= deadline * 1000000 &&
+           now * 1000000 >= chime && now * 1000000 >= sentence)); then
+      note "write-acts: failure chime and sentence finished for $act"
+      return
+    fi
+    if ((now >= deadline)); then
+      printf 'FAIL: write-acts: missing failure chime or sentence audible end for %s within the deadline\n' "$act"
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
 write_status() {
   local name=$1 n=$2 wanted=$3 deadline=$4 status
   while :; do
     write_row "$name" "$n" "$deadline"
     status=$(jq -r '.status // empty' <<<"$write_row_json")
     [[ $status == "$wanted" || ($wanted == settled && -n $status && $status != held) ]] && return 0
+    if [[ $status == error ]]; then
+      write_wait_failure "$(jq -r '.act // empty' <<<"$write_row_json")" "$deadline" || exit 1
+    fi
     [[ $status == held ]] || fail "write-acts: $name status $status, want $wanted"
     (($(now_ms) < deadline)) || unknown "write-acts: $name stayed held"
     sleep 0.2
@@ -2616,7 +2669,7 @@ write_read() {
 }
 
 step_write_acts() {
-  local fixture_dir body key name index clip expected act link id deadline kind start path field created row_at status comment_link= comment_id= comment_act=
+  local fixture_dir body key name index clip expected act link id deadline kind start path field created row_at status failure_wait comment_link= comment_id= comment_act=
   local -A clips texts
   [[ -r $script ]] || unknown "write-acts: cannot read fixture $script"
   jq -e 'type == "object" and
@@ -2715,7 +2768,15 @@ step_write_acts() {
       write_status "$kind" "$index" settled "$deadline"
       status=$(jq -r '.status // empty' <<<"$write_row_json")
       link=$(jq -r '.link // empty' <<<"$write_row_json")
-      [[ $status == ok || ($status == error && -n $link) ]] || fail "write-acts: $kind status $status, want ok"
+      failure_wait=0
+      if [[ $status == error ]]; then
+        write_wait_failure "$act" "$deadline" || failure_wait=1
+        if [[ -z $link ]]; then
+          ((failure_wait == 0)) || exit 1
+          fail "write-acts: $kind status $status, want ok"
+        fi
+      fi
+      [[ $status == ok || $status == error ]] || fail "write-acts: $kind status $status, want ok"
     else
       write_status "$kind" "$index" ok "$deadline"
       link=$(jq -r '.link // empty' <<<"$write_row_json")
@@ -2733,6 +2794,7 @@ step_write_acts() {
       whole_number "$created" || unknown "write-acts: cannot identify the creation of $key by the Pi"
       ((created >= row_at)) || unknown "write-acts: $key predates this run's file request"
       write_issue=$key
+      ((failure_wait == 0)) || exit 1
       [[ $status == ok ]] \
         || fail "write-acts: file_issue status error ($(jq -r '.reason // "no reason"' <<<"$write_row_json")): Dispatch created $key but the write was not confirmed"
       [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$project" ]] \

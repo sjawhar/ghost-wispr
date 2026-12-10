@@ -161,7 +161,7 @@ func TestSetVoiceItemRecordsStatusAndLink(t *testing.T) {
 		id           int64
 		status, link string
 	}{{call, "ok", ""}, {write, "done", "dispatch://INFRA-9/comment/c1"}, {write, "undone", ""}} {
-		if err := store.SetVoiceItem(set.id, VoiceItemUpdate{Status: set.status, Link: set.link}); err != nil {
+		if err := store.SetVoiceItem(set.id, &VoiceItemUpdate{Status: set.status, Link: set.link}); err != nil {
 			t.Fatalf("SetVoiceItem(%d, %q, %q): %v", set.id, set.status, set.link, err)
 		}
 	}
@@ -172,8 +172,15 @@ func TestSetVoiceItemRecordsStatusAndLink(t *testing.T) {
 	if len(got) != 2 || got[0].Status != "ok" || got[0].Link != "" || got[1].Status != "undone" || got[1].Link != "dispatch://INFRA-9/comment/c1" {
 		t.Errorf("rows = %+v, want the call ok with no link and the write undone keeping its link", got)
 	}
-	if err := store.SetVoiceItem(write+100, VoiceItemUpdate{Status: "ok"}); err == nil {
+	if err := store.SetVoiceItem(write+100, &VoiceItemUpdate{Status: "ok"}); err == nil {
 		t.Error("SetVoiceItem of an id the record does not hold answered no error")
+	}
+}
+
+func TestSetVoiceItemRejectsNilUpdate(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	if err := store.SetVoiceItem(1, nil); err == nil {
+		t.Fatal("nil update succeeded; want an error")
 	}
 }
 
@@ -212,19 +219,19 @@ func TestSetVoiceItemRecordsWriteReasons(t *testing.T) {
 	if _, err := store.DB().Exec("DELETE FROM sessions WHERE id = ?", "deleted"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetVoiceItem(paused, VoiceItemUpdate{Status: "cancelled", Reason: "paused"}); err != nil {
+	if err := store.SetVoiceItem(paused, &VoiceItemUpdate{Status: "cancelled", Reason: "paused"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetVoiceItem(refused, VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err != nil {
+	if err := store.SetVoiceItem(refused, &VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetVoiceItem(refused, VoiceItemUpdate{Text: "sent text"}); err != nil {
+	if err := store.SetVoiceItem(refused, &VoiceItemUpdate{Text: "sent text"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetVoiceItem(said, VoiceItemUpdate{Text: "not a write"}); err == nil {
+	if err := store.SetVoiceItem(said, &VoiceItemUpdate{Text: "not a write"}); err == nil {
 		t.Fatal("updated said text through write update")
 	}
-	if err := store.SetVoiceItem(gone, VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err == nil {
+	if err := store.SetVoiceItem(gone, &VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err == nil {
 		t.Fatal("updated a deleted row")
 	}
 	rows, err := store.VoiceItems("s1")
@@ -328,16 +335,18 @@ func TestAMessageIsFoundByItsEventID(t *testing.T) {
 	}
 }
 
+func voiceArguments(value string) *string { return &value }
+
 // recordOfEachKind stores, for session sessionID, a row of each kind whose
 // text holds words (a call holds none), heard from from to to.
 func recordOfEachKind(t *testing.T, store *SQLiteStore, sessionID, words string, from, to time.Time) {
 	t.Helper()
-	message := addVoiceItem(t, store, VoiceItem{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "message", Act: "a2", Target: "session:agent-7", Status: "sent", EventID: "evt-" + sessionID, Text: "message " + words})
+	message := addVoiceItem(t, store, VoiceItem{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "message", Act: "a2", Target: "session:agent-7", Status: "sent", EventID: "evt-" + sessionID, Text: "message " + words, Arguments: voiceArguments(`{"text":"arguments ` + words + `"}`)})
 	items := []VoiceItem{
 		spokenItem(sessionID, "heard", "heard "+words, from, to),
 		spokenItem(sessionID, "said", "said "+words, from, to),
 		{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "call", Name: "dispatch_read", Status: "ok"},
-		{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "write", Act: "a1", Name: "file_issue", Status: "done", Link: "dispatch://INFRA-9", Text: "write " + words},
+		{SessionID: sessionID, Exchange: 1, At: to, HeardFrom: &from, HeardTo: &to, Kind: "write", Act: "a1", Name: "file_issue", Status: "done", Link: "dispatch://INFRA-9", Text: "write " + words, Arguments: voiceArguments(`{"title":"arguments ` + words + `"}`)},
 		{SessionID: sessionID, Exchange: 1, At: to, Kind: "reply", EventID: "evt-reply-" + sessionID, ReplyTo: &message, Text: "reply " + words},
 	}
 	for i := range items {
@@ -509,6 +518,22 @@ func TestSegmentDeleteErasesItsVoiceText(t *testing.T) {
 			want := []string{"s message message in the deleted words", "s call ", "s write write in the deleted words", "s reply reply in the deleted words", "s heard heard after it"}
 			if got := voiceRecordRows(t, store); !slices.Equal(got, want) {
 				t.Fatalf("the record after the delete = %q, want %q", got, want)
+			}
+			items, err := store.VoiceItems("s")
+			if err != nil {
+				t.Fatal(err)
+			}
+			foundArguments := map[string]bool{}
+			for _, item := range items {
+				if item.Kind == "write" && item.Arguments != nil && *item.Arguments == `{"title":"arguments in the deleted words"}` {
+					foundArguments["write"] = true
+				}
+				if item.Kind == "message" && item.Arguments != nil && *item.Arguments == `{"text":"arguments in the deleted words"}` {
+					foundArguments["message"] = true
+				}
+			}
+			if !foundArguments["write"] || !foundArguments["message"] {
+				t.Fatalf("segment delete removed write or message arguments: %v", foundArguments)
 			}
 			for _, kind := range []string{"heard", "said"} {
 				assertDatabaseFilesLack(t, path, kind+" in the deleted words", "heard after it")
@@ -703,11 +728,107 @@ func TestVoiceRecordReasonMigratesAnExistingDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	if err := store.SetVoiceItem(id, VoiceItemUpdate{Status: "cancelled", Reason: "paused"}); err != nil {
+	if err := store.SetVoiceItem(id, &VoiceItemUpdate{Status: "cancelled", Reason: "paused"}); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := store.VoiceItems("s1")
 	if err != nil || len(rows) != 1 || rows[0].Text != "kept" || rows[0].Reason != "paused" {
 		t.Fatalf("rows %+v, error %v", rows, err)
+	}
+}
+
+func TestVoiceRecordArgumentsMigrateAndDelete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "voice.db")
+	store, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordSessions(t, store, "old", "deleted", "kept")
+	for _, id := range []string{"old", "deleted", "kept"} {
+		if err := store.EndSession(id, recordStarted.Add(time.Minute), "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addVoiceItem(t, store, VoiceItem{SessionID: "old", At: recordStarted, Kind: "write", Text: "old write"})
+	if _, err := store.DB().Exec(`ALTER TABLE voice_record DROP COLUMN arguments`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	old, err := store.VoiceItems("old")
+	if err != nil || len(old) != 1 || old[0].Text != "old write" || old[0].Arguments != nil {
+		t.Fatalf("old record after migration: %+v, %v", old, err)
+	}
+	for _, id := range []string{"deleted", "kept"} {
+		addVoiceItem(t, store, VoiceItem{SessionID: id, At: recordStarted, Kind: "write", Arguments: voiceArguments(`{"title":"argument-` + id + `"}`)})
+	}
+	rows, err := store.VoiceItems("deleted")
+	if err != nil || len(rows) != 1 || rows[0].Arguments == nil || *rows[0].Arguments != `{"title":"argument-deleted"}` {
+		t.Fatalf("stored arguments: %+v, %v", rows, err)
+	}
+	log, err := os.ReadFile(path + "-wal")
+	if err != nil || !bytes.Contains(log, []byte("argument-deleted")) {
+		t.Fatalf("control: write-ahead log must contain deleted argument before delete: %v", err)
+	}
+	if _, err := store.DeleteSession("deleted", t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	assertDatabaseFilesLack(t, path, "argument-deleted", "argument-kept")
+}
+
+func TestSessionDeleteErasesWriteArgumentsFromOlderBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "voice.db")
+	store, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordSessions(t, store, "deleted", "kept")
+	for _, id := range []string{"deleted", "kept"} {
+		addVoiceItem(t, store, VoiceItem{SessionID: id, At: recordStarted, Kind: "write",
+			Arguments: voiceArguments(`{"title":"backup-argument-` + id + `"}`)})
+		if err := store.EndSession(id, recordStarted.Add(time.Minute), "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.DB().Exec(`ALTER TABLE sessions DROP COLUMN drive_replace_error`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	backup, err := sql.Open("sqlite", preMigrationBackupPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before int
+	if err := backup.QueryRow(`SELECT count(*) FROM voice_record WHERE arguments LIKE '%backup-argument-%'`).Scan(&before); err != nil || before != 2 {
+		t.Fatalf("control: backup held %d argument rows before delete: %v", before, err)
+	}
+	if err := backup.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DeleteSession("deleted", t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	backup, err = sql.Open("sqlite", preMigrationBackupPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = backup.Close() }()
+	var deleted, kept int
+	err = backup.QueryRow(`SELECT count(*) FILTER (WHERE arguments LIKE '%backup-argument-deleted%'), count(*) FILTER (WHERE arguments LIKE '%backup-argument-kept%') FROM voice_record`).Scan(&deleted, &kept)
+	if err != nil || deleted != 0 || kept != 1 {
+		t.Fatalf("backup argument rows after delete: deleted %d kept %d: %v", deleted, kept, err)
 	}
 }

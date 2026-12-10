@@ -66,10 +66,22 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 	}
 	switch a.Kind {
 	case "file_issue":
-		a.Target = a.Project
 		if a.Project == "" || a.Title == "" || a.Body == "" {
-			return refusedResult("A project, title and body are required.")
+			return refusedResult("A project key, title and body are required.")
 		}
+		var keys []string
+		if s.actConfig.ProjectKeys != nil {
+			keys = s.actConfig.ProjectKeys()
+		}
+		project := a.Project
+		if len(keys) == 0 {
+			project = args.Project
+		}
+		key, ok := projectKey(project, keys)
+		if !ok {
+			return refusedResult("The project does not match exactly one current project key. Ask the room which project key they mean.")
+		}
+		a.Project, a.Target = key, key
 	case "comment":
 		a.Target = strings.TrimSpace(args.Issue)
 		if a.Target == "" || a.Body == "" {
@@ -106,7 +118,8 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 	if a.Kind != "put_notes" && a.Kind != "undo" {
 		text = actText(&a, a.Body)
 	}
-	id, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{SessionID: a.SessionID, Exchange: a.Exchange, At: a.At, Kind: "write", Name: a.Kind, Act: a.ID, Status: string(StatusHeld), Target: a.Target, Text: text})
+	arguments := string(c.Args)
+	id, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{SessionID: a.SessionID, Exchange: a.Exchange, At: a.At, Kind: "write", Name: a.Kind, Act: a.ID, Status: string(StatusHeld), Target: a.Target, Text: text, Arguments: &arguments})
 	if err != nil {
 		return errorResult(err)
 	}
@@ -202,7 +215,7 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 		}
 	}
 	body = actText(a, body)
-	if err := cfg.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Text: body}); err != nil {
+	if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: body}); err != nil {
 		return dispatch.Created{}, err
 	}
 	switch a.Kind {
@@ -212,7 +225,7 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 		if errors.Is(err, dispatch.ErrParentRefused) && n.Parent != "" {
 			n.Body = a.Body + "\n\nRequested parent: " + n.Parent + "\n\n" + attribution(a)
 			n.Parent = ""
-			if err := cfg.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Text: n.Body}); err != nil {
+			if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: n.Body}); err != nil {
 				return dispatch.Created{}, err
 			}
 			return cfg.Writer.CreateIssue(ctx, n)
@@ -234,7 +247,7 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 	}
 	if row.Kind == "message" {
 		text := "Withdrawn: ignore my message " + row.EventID
-		if err := s.actConfig.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Text: text}); err != nil {
+		if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: text}); err != nil {
 			return dispatch.Created{}, err
 		}
 		if role, ok := strings.CutPrefix(row.Target, "role:"); ok {
@@ -252,7 +265,7 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 	switch row.Name {
 	case "file_issue":
 		reason := "filed in error by Wispr, undone in the room"
-		if err := s.actConfig.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Text: reason}); err != nil {
+		if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: reason}); err != nil {
 			return dispatch.Created{}, err
 		}
 		err = s.actConfig.Writer.CloseIssue(ctx, key, reason)

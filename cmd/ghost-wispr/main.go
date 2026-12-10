@@ -2021,7 +2021,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 			capture:  func() string { return capture.captureState(micStatus) },
 			hardware: hardware,
 			engine:   voices.Engine,
-		}, agents, &readbackSpeaker{provider: speech, output: output})
+		}, agents, &readbackSpeaker{provider: speech, output: output}, voiceFunctionOptions{projectKeys: dispatchProjects.Get})
 		if err := startVoice(withConciergeHooks(&voiceDeps{
 			output:      output,
 			tap:         voiceTap,

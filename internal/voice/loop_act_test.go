@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -157,11 +158,156 @@ func TestActErrorSoundStopsAtConsent(t *testing.T) {
 	r := newLoopRig(t, true, func(c *LoopConfig, _ *loopRig) { c.Red = func() bool { return true } })
 	r.wake("write a comment")
 	h := loopActHooks(t, r)
-	h.ErrorSound()
+	h.ErrorSound("sess-1", "a1")
 	eventually(t, "one error sound", func() bool { return r.count("error_sound") == 1 })
 	r.closeGate()
-	h.ErrorSound()
+	h.ErrorSound("sess-1", "a1")
 	never(t, "error sound after consent", 100*time.Millisecond, func() bool { return r.count("error_sound") > 1 })
+}
+
+type actTimedDevice struct{}
+
+func (*actTimedDevice) Write(p []int16) error {
+	time.Sleep(time.Duration(len(p)) * time.Second / 48000)
+	return nil
+}
+func (*actTimedDevice) Drop() (int, error)            { return 0, nil }
+func (*actTimedDevice) Close() error                  { return nil }
+func (*actTimedDevice) Delay() (time.Duration, error) { return 0, nil }
+
+// The act's chime end must come from the Output's own completed speech, not
+// from queuing the first frame or from a different sound.
+func TestActErrorSoundTimesItsOwnAudibleEnd(t *testing.T) {
+	handler := &actTimingHandler{records: make(chan slog.Record, 4)}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(handler))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		return &actTimedDevice{}, 48000, nil
+	}})
+	t.Cleanup(func() { _ = out.Close() })
+	ends := make(chan audio.SpeechEvent, 4)
+	remove := out.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input == audio.InputChime && !e.Started {
+			ends <- e
+		}
+	})
+	t.Cleanup(remove)
+	l := NewLoop(&LoopConfig{Output: out, Red: func() bool { return true }})
+	t.Cleanup(l.Close)
+	h := l.hooksOf(&talk{sessionID: "sess-1", actCtx: context.Background()})
+	h.ErrorSound("sess-1", "a1")
+	select {
+	case record := <-handler.records:
+		t.Fatalf("timed queued chime before its end: %v", record)
+	default:
+	}
+	var end audio.SpeechEvent
+	select {
+	case end = <-ends:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing chime speech end")
+	}
+	if end.Cancelled || end.AudibleEnd.IsZero() || end.AudibleEndMono == 0 {
+		t.Fatalf("control: chime has no audible end: %+v", end)
+	}
+	select {
+	case record := <-handler.records:
+		got := map[string]any{}
+		record.Attrs(func(a slog.Attr) bool { got[a.Key] = a.Value.Any(); return true })
+		want := map[string]any{"event": "failure_chime_end", "session_id": "sess-1", "act": "a1", "at_mono_ns": end.AudibleEndMono}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("chime timing %+v, want %+v", got, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing chime timing")
+	}
+}
+
+// A device with no position account can play the entire sound, but must not
+// give the driver an invented audible end.
+func TestActErrorSoundWithoutDeviceTimingHasNoAudibleEnd(t *testing.T) {
+	handler := &actTimingHandler{records: make(chan slog.Record, 4)}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(handler))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		return &reviewPacedDevice{}, 48000, nil
+	}})
+	t.Cleanup(func() { _ = out.Close() })
+	ends := make(chan audio.SpeechEvent, 1)
+	remove := out.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input == audio.InputChime && !e.Started {
+			ends <- e
+		}
+	})
+	t.Cleanup(remove)
+	l := NewLoop(&LoopConfig{Output: out, Red: func() bool { return true }})
+	t.Cleanup(l.Close)
+	h := l.hooksOf(&talk{sessionID: "sess-1", actCtx: context.Background()})
+	h.ErrorSound("sess-1", "a1")
+	select {
+	case end := <-ends:
+		if end.Cancelled || !end.AudibleEnd.IsZero() || end.AudibleEndMono != 0 {
+			t.Fatalf("control: expected an untimed completed sound: %+v", end)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing chime speech end")
+	}
+	select {
+	case record := <-handler.records:
+		t.Fatalf("untimed chime produced act timing: %v", record)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// Closing consent during a chime must cancel it and must never publish a
+// completed audible end for the interrupted act.
+func TestActErrorSoundCutByConsentHasNoAudibleEnd(t *testing.T) {
+	handler := &actTimingHandler{records: make(chan slog.Record, 4)}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(handler))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		return &actTimedDevice{}, 48000, nil
+	}})
+	t.Cleanup(func() { _ = out.Close() })
+	starts := make(chan struct{}, 1)
+	ends := make(chan audio.SpeechEvent, 1)
+	remove := out.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input != audio.InputChime {
+			return
+		}
+		if e.Started {
+			starts <- struct{}{}
+		} else {
+			ends <- e
+		}
+	})
+	t.Cleanup(remove)
+	l := NewLoop(&LoopConfig{Output: out, Red: func() bool { return true }})
+	t.Cleanup(l.Close)
+	h := l.hooksOf(&talk{sessionID: "sess-1", actCtx: context.Background()})
+	h.ErrorSound("sess-1", "a1")
+	select {
+	case <-starts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("chime never started")
+	}
+	l.GateClosed(1)
+	select {
+	case end := <-ends:
+		if !end.Cancelled {
+			t.Fatalf("control: consent did not cut the sound: %+v", end)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing cancelled chime end")
+	}
+	select {
+	case record := <-handler.records:
+		t.Fatalf("cancelled chime produced act timing: %v", record)
+	case <-time.After(300 * time.Millisecond):
+	}
 }
 
 type actTimingHandler struct{ records chan slog.Record }

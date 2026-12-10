@@ -995,10 +995,9 @@ func (s *SQLiteStore) init(dbPath string) error {
 
 	// voice_record: the meeting voice's record (voice_record.go), one row for
 	// each thing an exchange heard, said, called, wrote or sent, and each
-	// reply an agent sent back. It holds the room's words (heard), Wispr's
-	// (said), text the voice sent or tried to send outside the unit (a write,
-	// a message) and text that came into it (a reply); never a function's
-	// arguments. The foreign key deletes a session's rows with it, in the
+	// reply an agent sent back. Write and message rows hold the model's
+	// supplied arguments; a write call refused after pause holds them too. The
+	// foreign key deletes a session's rows with it, in the
 	// delete's own transaction, so the write-ahead log erase that follows
 	// the delete covers them; a segment deletion erases the heard and said
 	// rows heard in its segment
@@ -1019,6 +1018,9 @@ func (s *SQLiteStore) init(dbPath string) error {
 	}
 	if _, err := s.db.Exec(`ALTER TABLE voice_record ADD COLUMN reason TEXT`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		return fmt.Errorf("migrate voice record reason: %w", err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE voice_record ADD COLUMN arguments TEXT`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return fmt.Errorf("migrate voice record arguments: %w", err)
 	}
 	if err := migrateVoiceRecordIDs(s.db); err != nil {
 		return err

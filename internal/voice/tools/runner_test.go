@@ -26,7 +26,7 @@ func (s *runnerStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) 
 	defer s.mu.Unlock()
 	return s.actStore.AddVoiceItem(item)
 }
-func (s *runnerStore) SetVoiceItem(id int64, u storage.VoiceItemUpdate) error {
+func (s *runnerStore) SetVoiceItem(id int64, u *storage.VoiceItemUpdate) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.actStore.SetVoiceItem(id, u)
@@ -97,7 +97,7 @@ func newRunnerRig(t *testing.T) *runnerRig {
 	t.Cleanup(cancel)
 	r.set = New(&Config{Writer: r.writer, Store: r.store, Speak: r.speaker})
 	r.set.actAfter = func(time.Duration) <-chan time.Time { ch := make(chan time.Time, 1); r.windows <- ch; return ch }
-	r.set.SetActHooks(ActHooks{Context: ctx, HoldVoiceAudio: func(v bool) { r.holds <- v }, OwnSpeech: func(string) {}, Tell: func(_ context.Context, text string) error { r.told <- text; return nil }, ErrorSound: func() { r.sounds <- struct{}{} }})
+	r.set.SetActHooks(ActHooks{Context: ctx, HoldVoiceAudio: func(v bool) { r.holds <- v }, OwnSpeech: func(string) {}, Tell: func(_ context.Context, text string) error { r.told <- text; return nil }, ErrorSound: func(_, _ string) { r.sounds <- struct{}{} }})
 	return r
 }
 func (r *runnerRig) enqueue(t *testing.T, id string) {
@@ -512,6 +512,92 @@ func TestActTimingUsesExactReadbackStampAndWriteBoundary(t *testing.T) {
 		t.Fatalf("write timing %+v, bounds %d..%d", second, before, after)
 	}
 	r.finishSentence(t, "Done: LINUX-1622.")
+}
+
+// A refused Dispatch write must not report its failure sentence as audible
+// before Say returns, or without the exact audible-end stamp it returned.
+func TestRefusedWriteTimesItsFailureSentence(t *testing.T) {
+	r := newRunnerRig(t)
+	r.writer.refusal = errors.New("refused")
+	r.speaker.mono = 123456789
+	type timing struct {
+		event, session, act string
+		stamp               monoclock.Stamp
+	}
+	lines := make(chan timing, 4)
+	r.set.mu.Lock()
+	h := r.set.hooks
+	r.set.mu.Unlock()
+	h.Timing = func(event, session, act string, stamp monoclock.Stamp) {
+		lines <- timing{event, session, act, stamp}
+	}
+	r.set.SetActHooks(h)
+	r.enqueue(t, "one")
+	end, window := r.readback(t)
+	receive(t, lines) // readback_end
+	window <- end.Add(10 * time.Second)
+	receive(t, r.writer.writes)
+	receive(t, lines) // write_start
+	receive(t, r.sounds)
+	if got := receive(t, r.speaker.sentences); got != "I could not write that" {
+		t.Fatalf("failure sentence %q", got)
+	}
+	if !receive(t, r.holds) {
+		t.Fatal("failure sentence did not hold voice audio")
+	}
+	select {
+	case line := <-lines:
+		t.Fatalf("timed failure before the sentence ended: %+v", line)
+	default:
+	}
+	spokenEnd := time.Now()
+	r.speaker.release <- spokenEnd
+	line := receive(t, lines)
+	if line.event != "failure_sentence_end" || line.session != "meeting" || line.act != "a1" ||
+		line.stamp.Mono != 123456789 || !line.stamp.Wall.Equal(spokenEnd) {
+		t.Fatalf("failure timing %+v, want the exact sentence end", line)
+	}
+}
+
+type untimedOutcomeSpeaker struct{ readback *runnerSpeaker }
+
+func (s untimedOutcomeSpeaker) Say(ctx context.Context, text string) (monoclock.Stamp, error) {
+	if strings.Contains(text, "Say cancel") {
+		return s.readback.Say(ctx, text)
+	}
+	return monoclock.Stamp{Wall: time.Now()}, nil
+}
+
+// A speaker that cannot account for the failure sentence's end must not
+// manufacture an act timing, even if Say returns nil error.
+func TestRefusedWriteWithoutAudibleEndDoesNotTimeSentence(t *testing.T) {
+	r := newRunnerRig(t)
+	r.writer.refusal = errors.New("refused")
+	r.set.actConfig.Speak = untimedOutcomeSpeaker{readback: r.speaker}
+	lines := make(chan string, 4)
+	r.set.mu.Lock()
+	h := r.set.hooks
+	r.set.mu.Unlock()
+	h.Timing = func(event, _, _ string, _ monoclock.Stamp) { lines <- event }
+	r.set.SetActHooks(h)
+	r.enqueue(t, "one")
+	end, window := r.readback(t)
+	receive(t, lines)
+	window <- end.Add(10 * time.Second)
+	receive(t, r.writer.writes)
+	receive(t, lines)
+	receive(t, r.sounds)
+	if !receive(t, r.holds) || receive(t, r.holds) {
+		t.Fatal("failure sentence did not hold and release voice audio")
+	}
+	if got := receive(t, r.told); got != "Wispr said to the room: I could not write that" {
+		t.Fatalf("sentence notification %q", got)
+	}
+	select {
+	case event := <-lines:
+		t.Fatalf("untimed sentence produced timing %q", event)
+	default:
+	}
 }
 
 type actTimingCapture struct{ records chan slog.Record }

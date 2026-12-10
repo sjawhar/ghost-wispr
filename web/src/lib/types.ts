@@ -290,12 +290,13 @@ export interface VoiceWords {
   held: boolean
 }
 
-// A function the voice called in an exchange, with no arguments.
+// A function the voice called. A write refused after pause includes its arguments.
 export interface VoiceCall {
   id: number
   at: string
   name: string
   status: string
+  arguments?: string
 }
 
 // An agent's reply, as it wrote it.

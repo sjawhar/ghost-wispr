@@ -82,7 +82,7 @@ type TalkEvent struct {
 // Recorder persists the meeting voice record.
 type Recorder interface {
 	AddVoiceItem(storage.VoiceItem) (int64, bool, error)
-	SetVoiceItem(int64, storage.VoiceItemUpdate) error
+	SetVoiceItem(int64, *storage.VoiceItemUpdate) error
 	SetVoiceItemText(int64, string) error
 	VoiceItems(string) ([]storage.VoiceItem, error)
 	ClearHeld(string) error

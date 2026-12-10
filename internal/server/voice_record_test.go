@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/dispatch"
+	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // recordSession is the session voiceRecordStore's record belongs to.
@@ -78,10 +82,10 @@ const wantRecordPage = `[
      {"id": 5, "at": "2026-12-02T09:01:05Z", "name": "file_issue", "status": "done"},
      {"id": 7, "at": "2026-12-02T09:01:07Z", "name": "ask_agent", "status": "ok"}],
    "writes": [{"id": 6, "at": "2026-12-02T09:01:06Z", "act": "a1", "name": "file_issue", "status": "done", "target": "INFRA",
-     "link": "dispatch://INFRA-9", "text": "Meeting notes, 2 December",
+     "link": "dispatch://INFRA-9", "text": "Meeting notes, 2 December", "arguments": "",
      "left_the_unit": "This write left the unit: no delete on the Pi reaches it."}],
    "messages": [{"id": 8, "at": "2026-12-02T09:01:08Z", "act": "a2", "name": "ask_agent", "status": "sent", "target": "session:release-agent",
-     "text": "Ben asks: did the release ship?",
+     "text": "Ben asks: did the release ship?", "arguments": "",
      "left_the_unit": "This message left the unit: no delete on the Pi reaches it.",
      "replies": [{"id": 10, "at": "2026-12-02T09:02:00Z", "text": "<b>Shipped</b> at noon.", "held": true}]}],
    "replies": []},
@@ -418,8 +422,8 @@ func TestOpenAPISpecDocumentsTheVoiceRecord(t *testing.T) {
 		}
 	}
 	for list, fields := range map[string][]string{
-		"writes":   {"act", "status", "reason", "target", "link", "left_the_unit"},
-		"messages": {"act", "status", "target", "left_the_unit", "replies"},
+		"writes":   {"act", "status", "reason", "target", "link", "arguments", "left_the_unit"},
+		"messages": {"act", "status", "target", "arguments", "left_the_unit", "replies"},
 		"calls":    {"name", "status"},
 	} {
 		properties, _ := dig(t, exchange, list, "items", "properties").(map[string]any)
@@ -440,7 +444,7 @@ func TestOpenAPISpecDocumentsTheVoiceRecord(t *testing.T) {
 
 func TestWriteReasonAppearsInTheRecordPage(t *testing.T) {
 	store := voiceRecordStore(t, "dispatch://INFRA-9")
-	if err := store.SetVoiceItem(6, storage.VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err != nil {
+	if err := store.SetVoiceItem(6, &storage.VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err != nil {
 		t.Fatal(err)
 	}
 	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
@@ -448,5 +452,313 @@ func TestWriteReasonAppearsInTheRecordPage(t *testing.T) {
 	write := exchange["writes"].([]any)[0].(map[string]any)
 	if write["reason"] != "DENIED" || write["text"] != "Meeting notes, 2 December" {
 		t.Fatalf("write: %#v", write)
+	}
+}
+
+type recordArgumentWriter struct{}
+
+func (recordArgumentWriter) CreateIssue(context.Context, dispatch.NewIssue) (dispatch.Created, error) {
+	return dispatch.Created{}, nil
+}
+func (recordArgumentWriter) Comment(context.Context, string, string) (dispatch.Created, error) {
+	return dispatch.Created{}, nil
+}
+func (recordArgumentWriter) OpenAsk(context.Context, string, dispatch.NewAsk) (dispatch.Created, error) {
+	return dispatch.Created{}, nil
+}
+func (recordArgumentWriter) DeleteComment(context.Context, string) error      { return nil }
+func (recordArgumentWriter) RetractAsk(context.Context, string) error         { return nil }
+func (recordArgumentWriter) CloseIssue(context.Context, string, string) error { return nil }
+
+// A model's supplied arguments must survive admission, SQLite and the page,
+// rather than being reconstructed from the normalized write or its sent text.
+func TestWriteArgumentsReachTheRecordPage(t *testing.T) {
+	store := voiceRecordStore(t, "dispatch://INFRA-9")
+	set := tools.New(&tools.Config{
+		Store: store, Writer: recordArgumentWriter{},
+		Summarize: func(context.Context, string, string) (string, error) { return "notes", nil },
+	})
+	if _, inserted, err := store.AddVoiceItem(storage.VoiceItem{
+		SessionID: recordSession, Exchange: 9, At: recordStart, Kind: "write",
+		Act: "previous", Name: "comment", Status: "ok", Link: "dispatch://INFRA-9/comment/old",
+	}); err != nil || !inserted {
+		t.Fatalf("undo control: insert previous write: %v, %v", inserted, err)
+	}
+	cases := []struct{ name, args string }{
+		{"file_issue", `{"project":" INFRA ","title":" Release ","body":" Body ","parent":" INFRA-8 ","requester":" Ben ","extra":{"items":[1,true]}}`},
+		{"comment", ` { "issue":" INFRA-9 ", "body":" comment ", "requester":" Jo ", "duplicate":1, "duplicate":2 } `},
+		{"ask_person", `{"issue":" INFRA-9 ","person":" ben@example.com ","question":" why? ","requester":" Jo "}`},
+		{"put_notes", `{"issue":" INFRA-9 ","requester":" Jo "}`},
+		{"undo", `{"act":" previous "}`},
+	}
+	for i, tc := range cases {
+		result := set.Run(context.Background(), tools.Call{
+			ID: fmt.Sprintf("args-%d", i), Name: tc.name, Args: json.RawMessage(tc.args),
+			SessionID: recordSession, Exchange: 20 + i, At: recordStart.Add(time.Duration(i) * time.Second),
+		})
+		if result.Status != tools.StatusHeld {
+			t.Fatalf("%s was not admitted: %+v", tc.name, result)
+		}
+	}
+	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+	found := map[string]string{}
+	for _, entry := range page {
+		for _, value := range entry.(map[string]any)["writes"].([]any) {
+			row := value.(map[string]any)
+			if row["arguments"] != "" {
+				found[row["name"].(string)] = row["arguments"].(string)
+			}
+		}
+	}
+	for _, tc := range cases {
+		if found[tc.name] != tc.args {
+			t.Errorf("%s arguments = %q, want %q", tc.name, found[tc.name], tc.args)
+		}
+	}
+}
+
+// A late write's call row exposes even empty or malformed arguments, while
+// an older call with no arguments keeps the field absent.
+func TestLateWriteCallArgumentsAppearOnlyWhenPresent(t *testing.T) {
+	store := voiceRecordStore(t, "")
+	for _, tc := range []struct {
+		exchange int
+		value    *string
+	}{{60, nil}, {61, new(string)}, {62, pointerTo(` {"project":"Smoke","body":"unfinished"`)}} {
+		id, inserted, err := store.AddVoiceItem(storage.VoiceItem{
+			SessionID: recordSession, Exchange: tc.exchange, At: recordStart,
+			Kind: "call", Name: "file_issue", Status: "refused",
+		})
+		if err != nil || !inserted {
+			t.Fatalf("insert call %d: %d %v %v", tc.exchange, id, inserted, err)
+		}
+		if tc.value != nil {
+			if _, err := store.DB().Exec(`UPDATE voice_record SET arguments = ? WHERE id = ?`, *tc.value, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+	seen := map[int]bool{}
+	for _, entry := range page {
+		exchange := entry.(map[string]any)
+		n := int(exchange["exchange"].(float64))
+		if n < 60 || n > 62 {
+			continue
+		}
+		calls := exchange["calls"].([]any)
+		if len(calls) != 1 {
+			t.Fatalf("exchange %d calls: %#v", n, calls)
+		}
+		args, present := calls[0].(map[string]any)["arguments"]
+		switch n {
+		case 60:
+			if present {
+				t.Errorf("old call has invented arguments: %#v", args)
+			}
+		case 61:
+			if !present || args != "" {
+				t.Errorf("empty argument = %#v present=%t", args, present)
+			}
+		case 62:
+			if !present || args != ` {"project":"Smoke","body":"unfinished"` {
+				t.Errorf("malformed argument = %#v present=%t", args, present)
+			}
+		}
+		seen[n] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("call rows missing from API: %+v", seen)
+	}
+}
+
+func pointerTo(value string) *string { return &value }
+
+// An empty model call is still a recorded argument string, not a missing value.
+// Rows from before the argument column stay NULL.
+func TestEmptyWriteArgumentsAreStoredAsText(t *testing.T) {
+	store := voiceRecordStore(t, "")
+	legacyID, inserted, err := store.AddVoiceItem(storage.VoiceItem{
+		SessionID: recordSession, Exchange: 49, At: recordStart, Kind: "write",
+		Act: "legacy-empty", Name: "comment", Status: "ok",
+	})
+	if err != nil || !inserted {
+		t.Fatalf("insert old row: %d %v %v", legacyID, inserted, err)
+	}
+	if _, err := store.DB().Exec(`UPDATE voice_record SET arguments = NULL WHERE id = ?`, legacyID); err != nil {
+		t.Fatal(err)
+	}
+	set := tools.New(&tools.Config{Store: store, Writer: recordArgumentWriter{}, Agents: recordArgumentAgents{}})
+	for _, tc := range []struct {
+		name     string
+		exchange int
+	}{{"file_issue", 50}, {"ask_agent", 51}} {
+		result := set.Run(context.Background(), tools.Call{ID: tc.name, Name: tc.name,
+			Args: json.RawMessage(""), SessionID: recordSession, Exchange: tc.exchange, At: recordStart})
+		if result.Status != tools.StatusRefused {
+			t.Fatalf("empty %s: %+v", tc.name, result)
+		}
+	}
+	for _, tc := range []struct {
+		exchange int
+		kind     string
+		wantType string
+	}{{49, "write", "null"}, {50, "write", "text"}, {51, "message", "text"}} {
+		var typ, value string
+		err := store.DB().QueryRow(`SELECT typeof(arguments), COALESCE(arguments, '') FROM voice_record WHERE session_id = ? AND exchange = ? AND kind = ?`, recordSession, tc.exchange, tc.kind).Scan(&typ, &value)
+		if err != nil || typ != tc.wantType || value != "" {
+			t.Errorf("exchange %d: SQLite arguments type=%q value=%q error=%v; want %s and empty", tc.exchange, typ, value, err, tc.wantType)
+		}
+	}
+	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+	found := map[int]bool{}
+	for _, entry := range page {
+		exchange := entry.(map[string]any)
+		n := int(exchange["exchange"].(float64))
+		field := map[int]string{50: "writes", 51: "messages"}[n]
+		if field == "" {
+			continue
+		}
+		rows := exchange[field].([]any)
+		if len(rows) != 1 || rows[0].(map[string]any)["arguments"] != "" {
+			t.Fatalf("empty call API record: %#v", rows)
+		}
+		found[n] = true
+	}
+	if !found[50] || !found[51] {
+		t.Fatalf("empty calls missing from the voice-record API: %+v", found)
+	}
+}
+
+func TestRefusedWritesKeepSuppliedArguments(t *testing.T) {
+	store := voiceRecordStore(t, "")
+	const secret = "supplied-value-9c3e"
+	set := tools.New(&tools.Config{Store: store, Writer: recordArgumentWriter{}})
+	bad := set.Run(context.Background(), tools.Call{ID: "bad", Name: "file_issue",
+		Args:      json.RawMessage(`{"project":"INFRA","title":"` + secret + `","body":""}`),
+		SessionID: recordSession, Exchange: 50, At: recordStart})
+	if bad.Status != tools.StatusRefused {
+		t.Fatalf("validation control: %+v", bad)
+	}
+	for i := range 5 {
+		result := set.Run(context.Background(), tools.Call{ID: fmt.Sprintf("limited-%d", i), Name: "comment",
+			Args:      json.RawMessage(`{"issue":"INFRA-9","body":"safe"}`),
+			SessionID: recordSession, Exchange: 51, At: recordStart})
+		if result.Status != tools.StatusHeld {
+			t.Fatalf("limit setup %d: %+v", i, result)
+		}
+	}
+	limited := set.Run(context.Background(), tools.Call{ID: "over-limit", Name: "comment",
+		Args:      json.RawMessage(`{"issue":"INFRA-9","body":"` + secret + `"}`),
+		SessionID: recordSession, Exchange: 51, At: recordStart})
+	if limited.Status != tools.StatusRefused {
+		t.Fatalf("rate-limit control: %+v", limited)
+	}
+	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+	encoded, err := json.Marshal(page)
+	if err != nil || !strings.Contains(string(encoded), secret) {
+		t.Fatalf("supplied value missing from API: %s (%v)", encoded, err)
+	}
+	var refused int
+	for _, entry := range page {
+		for _, value := range entry.(map[string]any)["writes"].([]any) {
+			row := value.(map[string]any)
+			if row["status"] == "refused" {
+				refused++
+				args, ok := row["arguments"].(string)
+				if !ok || !strings.Contains(args, secret) {
+					t.Errorf("refused write arguments: %#v", row)
+				}
+			}
+		}
+	}
+	if refused != 2 {
+		t.Fatalf("got %d refused writes, want validation and rate-limit refusals", refused)
+	}
+}
+
+type recordArgumentAgents struct{}
+
+func (recordArgumentAgents) ID() string { return "unit" }
+func (recordArgumentAgents) Lookup(context.Context, string) (envoy.SessionInfo, error) {
+	return envoy.SessionInfo{}, nil
+}
+func (recordArgumentAgents) Sessions(context.Context, string, string) ([]envoy.ListedSession, error) {
+	return nil, nil
+}
+func (recordArgumentAgents) Role(context.Context, string) (envoy.RoleHolder, error) {
+	return envoy.RoleHolder{}, nil
+}
+func (recordArgumentAgents) Send(context.Context, *envoy.SendRequest) (envoy.SendResult, error) {
+	return envoy.SendResult{EventID: "event-message", RecipientState: envoy.StateLive}, nil
+}
+func (recordArgumentAgents) Publish(context.Context, *envoy.PublishRequest) (envoy.PublishResult, error) {
+	return envoy.PublishResult{}, nil
+}
+
+func TestAgentMessageArgumentsReachTheRecordPageEvenWhenRefused(t *testing.T) {
+	store := voiceRecordStore(t, "")
+	set := tools.New(&tools.Config{Store: store, Agents: recordArgumentAgents{}})
+	for i, tc := range []struct {
+		name, args string
+		status     tools.Status
+	}{
+		{"ask_agent", `{"target":" worker ","text":" check agent-secret-498 ","extra":3}`, tools.StatusOK},
+		{"tell_agent", `{"target":" worker ","text":" update "}`, tools.StatusOK},
+		{"ask_agent", `{"target":"","text":"not sent"}`, tools.StatusRefused},
+	} {
+		result := set.Run(context.Background(), tools.Call{ID: fmt.Sprint(i), Name: tc.name,
+			Args: json.RawMessage(tc.args), SessionID: recordSession, Exchange: 60 + i, At: recordStart})
+		if result.Status != tc.status {
+			t.Fatalf("%s = %+v, want %s", tc.name, result, tc.status)
+		}
+	}
+	for i := range 6 {
+		result := set.Run(context.Background(), tools.Call{ID: fmt.Sprintf("rate-%d", i), Name: "tell_agent",
+			Args:      json.RawMessage(`{"target":"worker","text":"rate test"}`),
+			SessionID: recordSession, Exchange: 70, At: recordStart})
+		if i < 5 && result.Status != tools.StatusOK || i == 5 && result.Status != tools.StatusRefused {
+			t.Fatalf("rate control %d: %+v", i, result)
+		}
+	}
+	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+	encoded, err := json.Marshal(page)
+	if err != nil || !strings.Contains(string(encoded), "agent-secret-498") {
+		t.Fatalf("agent argument missing from API: %s (%v)", encoded, err)
+	}
+	var got []map[string]any
+	for _, entry := range page {
+		for _, value := range entry.(map[string]any)["messages"].([]any) {
+			row := value.(map[string]any)
+			if row["arguments"] != "" {
+				got = append(got, row)
+			}
+		}
+	}
+	if len(got) != 9 {
+		t.Fatalf("got %d message argument records, want 9: %#v", len(got), got)
+	}
+	var rateRefusals int
+	for _, row := range got {
+		var args map[string]any
+		if err := json.Unmarshal([]byte(row["arguments"].(string)), &args); err != nil {
+			t.Fatalf("decode arguments: %v", err)
+		}
+		if row["name"] == "ask_agent" && row["status"] == "ok" && args["text"] != " check agent-secret-498 " {
+			t.Errorf("agent arguments changed: %#v", args)
+		}
+		if args["text"] == "rate test" {
+			if row["status"] == "refused" && args["target"] == "worker" {
+				rateRefusals++
+			}
+			continue
+		}
+		if args["text"] == nil || (row["status"] == "refused" && args["target"] != "") ||
+			(row["status"] == "ok" && args["target"] != " worker ") {
+			t.Errorf("message arguments or status lost: %#v", row)
+		}
+	}
+	if rateRefusals != 1 {
+		t.Fatalf("rate-limited agent message arguments not recorded: %#v", got)
 	}
 }

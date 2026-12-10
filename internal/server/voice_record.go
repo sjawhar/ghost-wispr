@@ -62,10 +62,18 @@ type voiceWordsView struct {
 }
 
 type voiceCallView struct {
-	ID     int64     `json:"id"`
-	At     time.Time `json:"at"`
-	Name   string    `json:"name"`
-	Status string    `json:"status"`
+	ID        int64     `json:"id"`
+	At        time.Time `json:"at"`
+	Name      string    `json:"name"`
+	Status    string    `json:"status"`
+	Arguments *string   `json:"arguments,omitempty"`
+}
+
+func argumentText(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
 }
 
 type voiceWriteView struct {
@@ -78,6 +86,7 @@ type voiceWriteView struct {
 	Target      string    `json:"target"`
 	Link        string    `json:"link"`
 	Text        string    `json:"text"`
+	Arguments   string    `json:"arguments"`
 	LeftTheUnit string    `json:"left_the_unit,omitempty"`
 }
 
@@ -89,6 +98,7 @@ type voiceMessageView struct {
 	Status      string           `json:"status"`
 	Target      string           `json:"target"`
 	Text        string           `json:"text"`
+	Arguments   string           `json:"arguments"`
 	LeftTheUnit string           `json:"left_the_unit,omitempty"`
 	Replies     []voiceReplyView `json:"replies"`
 }
@@ -188,19 +198,19 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 			exchange.Said = append(exchange.Said, voiceWordsView{ID: item.ID, At: item.At, Text: item.Text, Held: item.Held})
 		case "call":
 			exchange := of(item)
-			exchange.Calls = append(exchange.Calls, voiceCallView{ID: item.ID, At: item.At, Name: item.Name, Status: item.Status})
+			exchange.Calls = append(exchange.Calls, voiceCallView{ID: item.ID, At: item.At, Name: item.Name, Status: item.Status, Arguments: item.Arguments})
 		case "write":
 			exchange := of(item)
 			exchange.Writes = append(exchange.Writes, voiceWriteView{
 				ID: item.ID, At: item.At, Act: item.Act, Name: item.Name, Status: item.Status,
-				Target: item.Target, Link: item.Link, Text: item.Text, Reason: item.Reason, LeftTheUnit: leftTheUnit(item.Status, item.Link, writeLeftTheUnit),
+				Target: item.Target, Link: item.Link, Text: item.Text, Reason: item.Reason, Arguments: argumentText(item.Arguments), LeftTheUnit: leftTheUnit(item.Status, item.Link, writeLeftTheUnit),
 			})
 		case "message":
 			exchange := of(item)
 			messages[item.ID] = place{exchange, len(exchange.Messages)}
 			exchange.Messages = append(exchange.Messages, voiceMessageView{
 				ID: item.ID, At: item.At, Act: item.Act, Name: item.Name, Status: item.Status,
-				Target: item.Target, Text: item.Text, LeftTheUnit: leftTheUnit(item.Status, item.EventID, messageLeftTheUnit), Replies: []voiceReplyView{},
+				Target: item.Target, Text: item.Text, Arguments: argumentText(item.Arguments), LeftTheUnit: leftTheUnit(item.Status, item.EventID, messageLeftTheUnit), Replies: []voiceReplyView{},
 			})
 		}
 	}

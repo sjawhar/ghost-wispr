@@ -68,14 +68,36 @@ type agentStore struct {
 
 //nolint:gocritic // The Store interface takes VoiceItem by value.
 func (s *agentStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
-	if s.entered != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.items = append(s.items, item)
+	return int64(len(s.items)), true, s.err
+}
+
+func (s *agentStore) SetVoiceItem(id int64, update *storage.VoiceItemUpdate) error {
+	if s.entered != nil && update.EventID != "" {
 		close(s.entered)
 		<-s.release
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.items = append(s.items, item)
-	return int64(len(s.items)), true, s.err
+	if id < 1 || int(id) > len(s.items) {
+		return errors.New("missing message row")
+	}
+	item := &s.items[id-1]
+	if update.Status != "" {
+		item.Status = update.Status
+	}
+	if update.Target != "" {
+		item.Target = update.Target
+	}
+	if update.Text != "" {
+		item.Text = update.Text
+	}
+	if update.EventID != "" {
+		item.EventID = update.EventID
+	}
+	return nil
 }
 
 type agentRecords struct {
@@ -280,7 +302,7 @@ func TestSendingStaysTrueUntilTheMessageRowIsStored(t *testing.T) {
 			go func() { done <- set.Run(context.Background(), agentCall("ask_agent", target, "check", 1)) }()
 			<-store.entered
 			if !set.Sending() {
-				t.Error("not sending while message row is blocked")
+				t.Error("not sending while message event identity is blocked")
 			}
 			close(store.release)
 			if got := <-done; got.Status != StatusOK {
@@ -318,15 +340,30 @@ func TestConcurrentActsRespectLimitsAndHaveUniqueIDs(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	if len(store.items) != 30 {
-		t.Fatalf("stored %d acts, want 30", len(store.items))
+	if len(store.items) != 40 || len(a.sends) != 30 {
+		t.Fatalf("stored %d attempts and sent %d messages, want 40 attempts and 30 sends", len(store.items), len(a.sends))
 	}
 	seen := map[string]bool{}
+	succeeded, refused := 0, 0
 	for _, item := range store.items {
 		if seen[item.Act] || item.Act == "" {
 			t.Fatalf("duplicate act %q", item.Act)
 		}
 		seen[item.Act] = true
+		switch item.Status {
+		case string(StatusOK):
+			succeeded++
+		case string(StatusRefused):
+			refused++
+		default:
+			t.Fatalf("unexpected attempt status %q", item.Status)
+		}
+		if item.Arguments == nil || *item.Arguments == "" {
+			t.Fatal("attempt lost its supplied arguments")
+		}
+	}
+	if succeeded != 30 || refused != 10 {
+		t.Fatalf("succeeded %d refused %d, want 30 and 10", succeeded, refused)
 	}
 }
 
@@ -392,7 +429,7 @@ func TestMessageRecordFailureIsReportedAndSendingClears(t *testing.T) {
 	a := &agentFixture{}
 	set := New(&Config{Agents: a, Store: &agentStore{err: errors.New("disk failed")}})
 	got := set.Run(context.Background(), agentCall("tell_agent", "worker", "hello", 1))
-	if got.Status != StatusError || !strings.Contains(got.Output, "sent") || len(a.sends) != 1 || set.Sending() {
+	if got.Status != StatusError || len(a.sends) != 0 || set.Sending() {
 		t.Fatalf("result %v sends %d", got, len(a.sends))
 	}
 }
@@ -430,8 +467,27 @@ func TestConcurrentExchangeLimit(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	if len(store.items) != 5 {
-		t.Fatalf("stored %d acts, want 5", len(store.items))
+	if len(store.items) != 20 || len(a.sends) != 5 {
+		t.Fatalf("stored %d attempts and sent %d messages, want 20 attempts and 5 sends", len(store.items), len(a.sends))
+	}
+	succeeded, refused := 0, 0
+	seen := map[string]bool{}
+	for _, item := range store.items {
+		if item.Act == "" || seen[item.Act] || item.Arguments == nil || *item.Arguments == "" {
+			t.Fatalf("invalid or duplicate attempt: %+v", item)
+		}
+		seen[item.Act] = true
+		switch item.Status {
+		case string(StatusOK):
+			succeeded++
+		case string(StatusRefused):
+			refused++
+		default:
+			t.Fatalf("unexpected attempt status %q", item.Status)
+		}
+	}
+	if succeeded != 5 || refused != 15 {
+		t.Fatalf("succeeded %d refused %d, want 5 and 15", succeeded, refused)
 	}
 }
 
@@ -503,5 +559,18 @@ func TestInvalidAgentTargetsAreNotOutages(t *testing.T) {
 	}
 	if len(a.sends) != 0 || len(a.publishes) != 0 {
 		t.Fatalf("invalid target reached Envoy: %v %v", a.sends, a.publishes)
+	}
+}
+
+func TestAgentMessagePreservesSuppliedArguments(t *testing.T) {
+	store := &agentStore{}
+	agents := &agentFixture{sendState: envoy.StateLive}
+	set := New(&Config{Agents: agents, Store: store})
+	const args = ` { "target":"worker", "text":"hello", "extra":1, "extra":2 } `
+	call := agentCall("ask_agent", "worker", "hello", 1)
+	call.Args = json.RawMessage(args)
+	result := set.Run(context.Background(), call)
+	if result.Status != StatusOK || len(store.items) != 1 || store.items[0].Arguments == nil || *store.items[0].Arguments != args {
+		t.Fatalf("result %+v, rows %+v", result, store.items)
 	}
 }

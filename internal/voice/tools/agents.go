@@ -174,7 +174,38 @@ func listAgents(ctx context.Context, cfg *Config, call *Call) Result {
 	}{sessions[start:end], page, end < len(sessions)})
 }
 
-func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) Result {
+func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Result) {
+	if cfg.Store == nil {
+		return errorResult(errors.New("the message record is unavailable; nothing was sent"))
+	}
+	if call.SessionID == "" {
+		return refusedResult("A recorder session is required.")
+	}
+	s.mu.Lock()
+	s.sending++
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); s.sending--; s.mu.Unlock() }()
+	at := call.At
+	if at.IsZero() {
+		at = s.clock()
+	}
+	arguments := string(call.Args)
+	rowID, inserted, err := cfg.Store.AddVoiceItem(storage.VoiceItem{
+		SessionID: call.SessionID, Exchange: call.Exchange, At: at, Kind: "message",
+		Name: call.Name, Act: call.act, Status: string(StatusHeld), Arguments: &arguments,
+	})
+	if err != nil {
+		return errorResult(fmt.Errorf("record the message before sending: %w", err))
+	}
+	if !inserted {
+		return errorResult(errors.New("the message was not recorded; nothing was sent"))
+	}
+	var eventID string
+	defer func() {
+		if err := cfg.Store.SetVoiceItem(rowID, &storage.VoiceItemUpdate{Status: string(out.Status), EventID: eventID}); err != nil {
+			out = errorResult(fmt.Errorf("update the message record: %w", err))
+		}
+	}()
 	var args struct {
 		Target string `json:"target"`
 		Text   string `json:"text"`
@@ -183,9 +214,6 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) Result {
 		return refusedResult("A target and request text are required.")
 	}
 	args.Target = strings.TrimSpace(args.Target)
-	if cfg.Store == nil {
-		return errorResult(errors.New("the message record is unavailable; nothing was sent"))
-	}
 	role, isRole := strings.CutPrefix(args.Target, "role:")
 	if isRole {
 		if err := envoy.ValidRole(role); err != nil {
@@ -205,17 +233,15 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) Result {
 		return Result{Status: StatusCancelled}
 	}
 	body := agentMessage(call, args.Text)
+	if err := cfg.Store.SetVoiceItem(rowID, &storage.VoiceItemUpdate{Target: args.Target, Text: body}); err != nil {
+		return errorResult(fmt.Errorf("record the message before sending: %w", err))
+	}
 	reply := envoy.ReplyOptional
 	if call.Name == "ask_agent" {
 		reply = envoy.ReplyRequired
 	}
 	// Envoy's idempotency keys are UUIDs; each admitted call is a new act.
 	key := uuid.NewString()
-	s.mu.Lock()
-	s.sending++
-	s.mu.Unlock()
-	defer func() { s.mu.Lock(); s.sending--; s.mu.Unlock() }()
-	var eventID string
 	var state envoy.SessionState
 	if isRole {
 		result, err := cfg.Agents.Publish(ctx, &envoy.PublishRequest{Role: role, Message: body, Reply: reply, IdempotencyKey: key})
@@ -232,17 +258,6 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) Result {
 	}
 	if eventID == "" {
 		return errorResult(errors.New("envoy returned no event id for the message"))
-	}
-	at := call.At
-	if at.IsZero() {
-		at = s.clock()
-	}
-	_, inserted, err := cfg.Store.AddVoiceItem(storage.VoiceItem{SessionID: call.SessionID, Exchange: call.Exchange, At: at, Kind: "message", Name: call.Name, Act: call.act, Status: string(StatusOK), Target: args.Target, EventID: eventID, Text: body})
-	if err != nil {
-		return errorResult(fmt.Errorf("message sent but its record failed: %w", err))
-	}
-	if !inserted {
-		return errorResult(errors.New("message sent but its record was not stored"))
 	}
 	return jsonResult(struct {
 		Act     string             `json:"act"`

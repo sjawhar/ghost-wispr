@@ -28,7 +28,7 @@ func (s *actStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
 	s.rows = append(s.rows, item)
 	return item.ID, true, nil
 }
-func (s *actStore) SetVoiceItem(id int64, u storage.VoiceItemUpdate) error {
+func (s *actStore) SetVoiceItem(id int64, u *storage.VoiceItemUpdate) error {
 	for i := range s.rows {
 		if s.rows[i].ID == id {
 			if u.Status != "" {
@@ -37,11 +37,17 @@ func (s *actStore) SetVoiceItem(id int64, u storage.VoiceItemUpdate) error {
 			if u.Reason != "" {
 				s.rows[i].Reason = u.Reason
 			}
-			if u.Text != "" && s.rows[i].Kind == "write" {
+			if u.Text != "" && (s.rows[i].Kind == "write" || s.rows[i].Kind == "message") {
 				s.rows[i].Text = u.Text
 			}
 			if u.Link != "" {
 				s.rows[i].Link = u.Link
+			}
+			if u.Target != "" {
+				s.rows[i].Target = u.Target
+			}
+			if u.EventID != "" {
+				s.rows[i].EventID = u.EventID
 			}
 			return nil
 		}
@@ -115,7 +121,7 @@ func performAct(t *testing.T, s *Set, store *actStore, a Act) dispatch.Created {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Status: "ok", Link: created.Link}); err != nil {
+	if err := store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Status: "ok", Link: created.Link}); err != nil {
 		t.Fatal(err)
 	}
 	return created
@@ -275,7 +281,7 @@ func TestUndoRefusesAnotherSessionsAct(t *testing.T) {
 			if result.Status != StatusRefused {
 				t.Fatalf("undo from another meeting: %+v", result)
 			}
-			if len(w.deleted) != 0 || len(w.retracted) != 0 || len(w.closed) != 0 || len(agents.sends) != 0 || len(agents.publishes) != 0 || len(store.rows) != 1 {
+			if len(w.deleted) != 0 || len(w.retracted) != 0 || len(w.closed) != 0 || len(agents.sends) != 0 || len(agents.publishes) != 0 || len(store.rows) != 2 || store.rows[0].SessionID != "another" || store.rows[1].Status != "refused" {
 				t.Fatalf("undo changed another meeting: writer=%+v agents=%+v rows=%+v", w, agents, store.rows)
 			}
 		})
@@ -454,8 +460,13 @@ func TestAskPersonRefusesANameBeforeQueuingAWrite(t *testing.T) {
 			t.Fatalf("person %q: %+v", person, got)
 		}
 	}
-	if len(store.rows) != 0 || len(writer.asks) != 0 {
+	if len(store.rows) != 3 || len(writer.asks) != 0 {
 		t.Fatalf("name queued or written: %+v %+v", store.rows, writer.asks)
+	}
+	for _, row := range store.rows {
+		if row.Status != "refused" || row.Name != "ask_person" {
+			t.Fatalf("missing refused attempt: %+v", row)
+		}
 	}
 }
 
@@ -475,5 +486,36 @@ func TestTheRecordKeepsTheTextActuallySent(t *testing.T) {
 	performAct(t, s, store, notes)
 	if store.rows[1].Text != w.comments[0] || !strings.Contains(store.rows[1].Text, "actual meeting notes") {
 		t.Fatalf("notes row %+v, sent %q", store.rows[1], w.comments[0])
+	}
+}
+
+type failingActStore struct{ actStore }
+
+func (*failingActStore) AddVoiceItem(storage.VoiceItem) (int64, bool, error) {
+	return 0, false, errors.New("storage unavailable")
+}
+
+func TestUnrecordableWriteNeverEntersTheQueue(t *testing.T) {
+	store := &failingActStore{}
+	writer := &actWriter{}
+	set := New(&Config{Store: store, Writer: writer})
+	result := set.Run(context.Background(), Call{ID: "one", Name: "comment",
+		Args: json.RawMessage(`{"issue":"TEST-1","body":"message"}`), SessionID: "meeting-1"})
+	if result.Status != StatusError {
+		t.Fatalf("write without a record: %+v", result)
+	}
+	if _, ok := set.dequeueAct(); ok || len(writer.comments) != 0 {
+		t.Fatal("an unrecorded write was queued or sent")
+	}
+}
+
+func TestWriteArgumentsKeepWhitespaceAndDuplicateKeys(t *testing.T) {
+	store := &actStore{}
+	set := New(&Config{Store: store, Writer: &actWriter{}})
+	const args = ` { "issue": "TEST-1", "body": "value", "extra": 1, "extra": 2 } `
+	result := set.Run(context.Background(), Call{ID: "one", Name: "comment",
+		Args: json.RawMessage(args), SessionID: "meeting-1"})
+	if result.Status != StatusHeld || len(store.rows) != 1 || store.rows[0].Arguments == nil || *store.rows[0].Arguments != args {
+		t.Fatalf("result %+v, rows %+v", result, store.rows)
 	}
 }

@@ -466,7 +466,7 @@ func TestAnUnmeasurableRealReadbackDoesNotWrite(t *testing.T) {
 	sounds := make(chan struct{}, 1)
 	agents := &unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: &adapterSession{id: "pi"}}}}
 	set := voiceFunctions(client, store, nil, nil, agents, speaker)
-	set.SetActHooks(tools.ActHooks{Context: ctx, ErrorSound: func() { sounds <- struct{}{} }})
+	set.SetActHooks(tools.ActHooks{Context: ctx, ErrorSound: func(_, _ string) { sounds <- struct{}{} }})
 	result := set.Run(ctx, tools.Call{ID: "call", Name: "comment", Args: json.RawMessage(`{"issue":"LINUX-1622","body":"message"}`), SessionID: "meeting", Exchange: 1})
 	if result.Status != tools.StatusHeld {
 		t.Fatal(result)
