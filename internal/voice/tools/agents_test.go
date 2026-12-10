@@ -340,15 +340,30 @@ func TestConcurrentActsRespectLimitsAndHaveUniqueIDs(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	if len(store.items) != 30 {
-		t.Fatalf("stored %d acts, want 30", len(store.items))
+	if len(store.items) != 40 || len(a.sends) != 30 {
+		t.Fatalf("stored %d attempts and sent %d messages, want 40 attempts and 30 sends", len(store.items), len(a.sends))
 	}
 	seen := map[string]bool{}
+	succeeded, refused := 0, 0
 	for _, item := range store.items {
 		if seen[item.Act] || item.Act == "" {
 			t.Fatalf("duplicate act %q", item.Act)
 		}
 		seen[item.Act] = true
+		switch item.Status {
+		case string(StatusOK):
+			succeeded++
+		case string(StatusRefused):
+			refused++
+		default:
+			t.Fatalf("unexpected attempt status %q", item.Status)
+		}
+		if item.Arguments == "" {
+			t.Fatal("attempt lost its supplied arguments")
+		}
+	}
+	if succeeded != 30 || refused != 10 {
+		t.Fatalf("succeeded %d refused %d, want 30 and 10", succeeded, refused)
 	}
 }
 
@@ -452,8 +467,27 @@ func TestConcurrentExchangeLimit(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	if len(store.items) != 5 {
-		t.Fatalf("stored %d acts, want 5", len(store.items))
+	if len(store.items) != 20 || len(a.sends) != 5 {
+		t.Fatalf("stored %d attempts and sent %d messages, want 20 attempts and 5 sends", len(store.items), len(a.sends))
+	}
+	succeeded, refused := 0, 0
+	seen := map[string]bool{}
+	for _, item := range store.items {
+		if item.Act == "" || seen[item.Act] || item.Arguments == "" {
+			t.Fatalf("invalid or duplicate attempt: %+v", item)
+		}
+		seen[item.Act] = true
+		switch item.Status {
+		case string(StatusOK):
+			succeeded++
+		case string(StatusRefused):
+			refused++
+		default:
+			t.Fatalf("unexpected attempt status %q", item.Status)
+		}
+	}
+	if succeeded != 5 || refused != 15 {
+		t.Fatalf("succeeded %d refused %d, want 5 and 15", succeeded, refused)
 	}
 }
 
