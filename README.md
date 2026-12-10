@@ -386,8 +386,10 @@ began with a key a save has since replaced is not kept as the provider's last ch
 ### Removed settings
 
 These settings are gone, and setting one does nothing: a start that finds one in the config file,
-the environment or the `.env` file beside the config warns and names what replaced it. The last
-three rows are fields of the HTTP API; a `PATCH /api/config` that sends one answers 400.
+the environment or the `.env` file beside the config warns and names what replaced it. A
+`PATCH /api/config` that sends one of them answers 400 and saves nothing; its body and the journal
+give the same warning. The last three rows are fields of the HTTP API; a `PATCH /api/config` that
+sends one answers 400.
 
 | Removed | What replaced it |
 |---------|------------------|
