@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // oldVoiceTables are the tables the voice kept before its record, each with
@@ -35,10 +37,10 @@ type oldVoiceEntry struct {
 // heard and, when Wispr was given an answer, a said row of it, at when its
 // first audio played (when the answer was given, if none played), both with
 // the question's heard span, which a segment deletion matches. A ledger row
-// becomes a message (name ask_agent, the holder as its target, the row's id,
-// the Envoy event id of the question once sent, as its event id) and, when
-// the agent wrote an answer, a reply to it at when the answer was spoken
-// (when the question was asked, if never). Each question and each message
+// becomes a message (name ask_agent, the holder as its target) and, when the
+// agent wrote an answer, a reply to it at when the answer was spoken (when
+// the question was asked, if never). The message says the question was sent
+// only on what proves it (oldTaskMessage). Each question and each message
 // takes an exchange of its own, numbered on from its session's last, in the
 // order they happened. A row of a session the database no longer has is not
 // copied: a delete outside the app left it, and the start's sweep erases its
@@ -156,7 +158,7 @@ func readOldQuestions(tx *sql.Tx) ([]oldVoiceEntry, error) {
 // readOldTasks reads the ledger's rows of the sessions the database has, as
 // the message and reply rows they become.
 func readOldTasks(tx *sql.Tx) ([]oldVoiceEntry, error) {
-	rows, err := tx.Query(`SELECT id, session_id, asked_at, holder, answer_written, COALESCE(spoken_at, asked_at) FROM voice_tasks
+	rows, err := tx.Query(`SELECT id, session_id, asked_at, holder, state, answer_written, COALESCE(spoken_at, asked_at) FROM voice_tasks
 		WHERE session_id IN (SELECT id FROM sessions) ORDER BY asked_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("read the questions to agents: %w", err)
@@ -164,17 +166,15 @@ func readOldTasks(tx *sql.Tx) ([]oldVoiceEntry, error) {
 	defer func() { _ = rows.Close() }()
 	var entries []oldVoiceEntry
 	for rows.Next() {
-		var id, sessionID, asked, holder, answer, answeredAt string
-		if err := rows.Scan(&id, &sessionID, &asked, &holder, &answer, &answeredAt); err != nil {
+		var id, sessionID, asked, holder, state, answer, answeredAt string
+		if err := rows.Scan(&id, &sessionID, &asked, &holder, &state, &answer, &answeredAt); err != nil {
 			return nil, fmt.Errorf("read the questions to agents: %w", err)
 		}
 		times, err := parseOldVoiceTimes(asked, answeredAt)
 		if err != nil {
 			return nil, fmt.Errorf("read question %s to an agent: %w", id, err)
 		}
-		entry := oldVoiceEntry{sessionID: sessionID, start: times[0], items: []VoiceItem{
-			{At: times[0], Kind: "message", Name: "ask_agent", Status: oldTaskSent, Target: holder, EventID: id},
-		}}
+		entry := oldVoiceEntry{sessionID: sessionID, start: times[0], items: []VoiceItem{oldTaskMessage(id, state, answer, holder, times[0])}}
 		if answer != "" {
 			entry.items = append(entry.items, VoiceItem{At: times[1], Kind: "reply", Text: answer})
 		}
@@ -186,11 +186,53 @@ func readOldTasks(tx *sql.Tx) ([]oldVoiceEntry, error) {
 	return entries, nil
 }
 
-// oldTaskSent is a migrated message's status: every ledger row was sent (the
-// Concierge deleted the row of a question it did not send), so it left the
-// unit, whatever became of the question. It is the status a message the
-// voice sends now gets (tools.StatusOK).
-const oldTaskSent = "ok"
+// The statuses of a migrated message: sent, as a message the voice sends now
+// is (tools.StatusOK), or not known to have been sent.
+const (
+	oldTaskSent        = "ok"
+	oldTaskUnconfirmed = "unconfirmed"
+)
+
+// oldTaskMessage is the message a ledger row becomes. A ledger row is no proof
+// of a send: the Concierge created it, under a local id from uuid.NewString(),
+// before it sent the question, and a stop between the two, or a send that
+// failed with a delete of the row that failed too, left a row for a question
+// that never left the unit. What proves the send is, in the row:
+//   - an id that is not that local id: the event id Envoy returned for the
+//     question, which the row took only once the send succeeded
+//     (RekeyVoiceTask); it is the message's event id, and the only one a
+//     migrated message gets, so a late reply to it finds its question;
+//   - the agent's answer (answer_written, or the state done, which only an
+//     answer set): the agent had the question;
+//   - the state replaced: only a question whose send succeeded could be
+//     replaced by a newer one.
+//
+// A row that still holds its local id after a send (Envoy took it as a
+// duplicate, or the rekey failed) and has no answer and was not replaced
+// cannot be told from one never sent: its message is unconfirmed, with no
+// event id, so the session's page does not say it left the unit.
+func oldTaskMessage(id, state, answer, holder string, asked time.Time) VoiceItem {
+	message := VoiceItem{At: asked, Kind: "message", Name: "ask_agent", Status: oldTaskUnconfirmed, Target: holder}
+	rekeyed := !localTaskID(id)
+	if rekeyed {
+		message.EventID = id
+	}
+	if rekeyed || answer != "" || state == "done" || state == "replaced" {
+		message.Status = oldTaskSent
+	}
+	return message
+}
+
+// localTaskID reports whether id is of the form of the local id the Concierge
+// gave a ledger row before it sent its question: uuid.NewString()'s, 36
+// characters with hyphens. Envoy's event ids are 32 hex digits.
+func localTaskID(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
+	_, err := uuid.Parse(id)
+	return err == nil
+}
 
 // parseOldVoiceTimes parses the old tables' times, written in RFC 3339.
 func parseOldVoiceTimes(texts ...string) ([]time.Time, error) {

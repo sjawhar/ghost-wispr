@@ -74,9 +74,32 @@ func oldTask(t *testing.T, old *sql.DB, id, sessionID string, asked time.Duratio
 		id, sessionID, migratedStarted.Add(asked).UTC().Format(oldVoiceTime), holder, state, answer, spokenAt)
 }
 
+// The ids a ledger row held at 78fc89d4. The Concierge created each row with
+// a local id from uuid.NewString() before it sent the question
+// (internal/concierge/tools.go:1059,1071), and gave it the event id Envoy
+// returned once the send succeeded (RekeyVoiceTask, :1139); a send Envoy
+// answered as a duplicate, or a rekey that failed, left the local id. Envoy's
+// event ids are 32 hex digits, as the Pi's hub gave them
+// (report-pi-voice.md:981).
+const (
+	sentEventA = "2bb01c7fea2a9a014f1079c8462c535a"
+	sentEventB = "e214b1065fa269553d9e9c9537434dd5"
+	sentEventC = "440ff0431ba1fc6354a3e1590843b2bc"
+	localPre   = "6f1c3b9e-2a4d-4c8e-9b1a-0d2e3f4a5b6c"
+	localEnded = "0a9b8c7d-6e5f-4a3b-8c2d-1e0f9a8b7c6d"
+	localReply = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a"
+	localSwap  = "9e8d7c6b-5a4f-4e3d-9c2b-1a0f9e8d7c6b"
+)
+
 // oldVoiceRows writes, in old, two ended sessions' question-log and ledger
 // rows, a row of each for a session the database no longer has (a delete
-// outside the app leaves them), and a span a segment deletion erased.
+// outside the app leaves them), and a span a segment deletion erased. The
+// ledger rows are each state 78fc89d4 could leave: sent and rekeyed (sentEventA
+// answered, sentEventB cancelled when its meeting ended); committed before its
+// send and never sent, or sent with no word back (localPre working, localEnded
+// cancelled); and sent but left with its local id (localReply answered, Envoy
+// having held it as a duplicate; localSwap replaced by a newer question,
+// which only a sent question can be).
 func oldVoiceRows(t *testing.T, old *sql.DB) {
 	t.Helper()
 	for _, id := range []string{"s1", "s2"} {
@@ -85,13 +108,16 @@ func oldVoiceRows(t *testing.T, old *sql.DB) {
 	}
 	never := time.Duration(-1)
 	oldQuestion(t, old, "s1", 12*time.Second, 8*time.Second, 11*time.Second, "Wispr, what is happening with ABC-12?", "ABC-12 is in review. I asked its agent.", 1250)
-	oldTask(t, old, "evt-1", "s1", 13*time.Second, "session:agent-7", "done", "It merged.\n<b>x</b>", 90*time.Second)
+	oldTask(t, old, sentEventA, "s1", 13*time.Second, "session:agent-7", "done", "It merged.\n<b>x</b>", 90*time.Second)
 	oldQuestion(t, old, "s1", 60*time.Second, 58*time.Second, 59*time.Second, "okay, let's move on", "", nil)
-	oldTask(t, old, "evt-2", "s1", 70*time.Second, "session:agent-8", "cancelled", "", never)
+	oldTask(t, old, sentEventB, "s1", 70*time.Second, "session:agent-8", "cancelled", "", never)
 	oldQuestion(t, old, "s2", 5*time.Second, 2*time.Second, 4*time.Second, "Wispr, never mind", "Okay.", nil)
-	oldTask(t, old, "local-3", "s2", 30*time.Second, "session:agent-9", "working", "", never)
+	oldTask(t, old, localPre, "s2", 30*time.Second, "session:agent-9", "working", "", never)
+	oldTask(t, old, localEnded, "s2", 40*time.Second, "session:agent-9", "cancelled", "", never)
+	oldTask(t, old, localReply, "s2", 50*time.Second, "session:agent-6", "done", "Shipped.", 80*time.Second)
+	oldTask(t, old, localSwap, "s2", 60*time.Second, "session:agent-5", "replaced", "", never)
 	oldQuestion(t, old, "gone", 5*time.Second, 2*time.Second, 4*time.Second, "words of a deleted session", "its answer", nil)
-	oldTask(t, old, "evt-gone", "gone", 6*time.Second, "session:agent-1", "done", "an answer of a deleted session", never)
+	oldTask(t, old, sentEventC, "gone", 6*time.Second, "session:agent-1", "done", "an answer of a deleted session", never)
 	oldExec(t, old, `INSERT INTO voice_question_erasures(session_id, heard_from, heard_to) VALUES('s1', '', ?)`,
 		migratedStarted.Add(time.Second).UTC().Format(oldVoiceTime))
 }
@@ -186,12 +212,15 @@ func countRows(t *testing.T, db *sql.DB, query string) int {
 // database made by commit 78fc89d4, a question-log row (voice_questions)
 // does not become a heard row and, when it holds an answer, a said row, both
 // with its heard span; if a ledger row (voice_tasks) does not become a
-// message row with its holder as the target and its id as the event id, and,
-// when it holds the agent's written answer, a reply to that message; if each
-// question and each message does not get an exchange of its own, in the order
-// they happened; if a row of a session the database no longer has is copied;
-// if the two tables are not dropped, or voice_question_erasures is; or if a
-// second start changes anything.
+// message row with its holder as the target and, when it holds the agent's
+// written answer, a reply to that message; if a message says it was sent
+// ("ok") without what proves it was (an id Envoy gave, an answer, or a newer
+// question that replaced it), or takes as its Envoy event id the local id the
+// Concierge made before it sent; if each question and each message does not
+// get an exchange of its own, in the order they happened; if a row of a
+// session the database no longer has is copied; if the two tables are not
+// dropped, or voice_question_erasures is; or if a second start changes
+// anything.
 func TestOldVoiceTablesMigrateIntoTheRecord(t *testing.T) {
 	path, old := oldDatabase(t)
 	oldVoiceRows(t, old)
@@ -207,15 +236,19 @@ func TestOldVoiceTablesMigrateIntoTheRecord(t *testing.T) {
 		"s1": {
 			`1 heard at 8s heard 8s..11s name "" act "" status "" target "" event "" reply to - held false announced - text "Wispr, what is happening with ABC-12?"`,
 			`1 said at 13.25s heard 8s..11s name "" act "" status "" target "" event "" reply to - held false announced - text "ABC-12 is in review. I asked its agent."`,
-			`2 message at 13s heard -..- name "ask_agent" act "" status "ok" target "session:agent-7" event "evt-1" reply to - held false announced - text ""`,
+			`2 message at 13s heard -..- name "ask_agent" act "" status "ok" target "session:agent-7" event "` + sentEventA + `" reply to - held false announced - text ""`,
 			`2 reply at 1m30s heard -..- name "" act "" status "" target "" event "" reply to line 3 held false announced - text "It merged.\n<b>x</b>"`,
 			`3 heard at 58s heard 58s..59s name "" act "" status "" target "" event "" reply to - held false announced - text "okay, let's move on"`,
-			`4 message at 1m10s heard -..- name "ask_agent" act "" status "ok" target "session:agent-8" event "evt-2" reply to - held false announced - text ""`,
+			`4 message at 1m10s heard -..- name "ask_agent" act "" status "ok" target "session:agent-8" event "` + sentEventB + `" reply to - held false announced - text ""`,
 		},
 		"s2": {
 			`1 heard at 2s heard 2s..4s name "" act "" status "" target "" event "" reply to - held false announced - text "Wispr, never mind"`,
 			`1 said at 5s heard 2s..4s name "" act "" status "" target "" event "" reply to - held false announced - text "Okay."`,
-			`2 message at 30s heard -..- name "ask_agent" act "" status "ok" target "session:agent-9" event "local-3" reply to - held false announced - text ""`,
+			`2 message at 30s heard -..- name "ask_agent" act "" status "unconfirmed" target "session:agent-9" event "" reply to - held false announced - text ""`,
+			`3 message at 40s heard -..- name "ask_agent" act "" status "unconfirmed" target "session:agent-9" event "" reply to - held false announced - text ""`,
+			`4 message at 50s heard -..- name "ask_agent" act "" status "ok" target "session:agent-6" event "" reply to - held false announced - text ""`,
+			`4 reply at 1m20s heard -..- name "" act "" status "" target "" event "" reply to line 5 held false announced - text "Shipped."`,
+			`5 message at 1m0s heard -..- name "ask_agent" act "" status "ok" target "session:agent-5" event "" reply to - held false announced - text ""`,
 		},
 	}
 	for _, id := range []string{"s1", "s2"} {
@@ -267,7 +300,8 @@ func TestAMigrationThatFailsPartWayLeavesTheOldTables(t *testing.T) {
 	// parent is missing takes one off SQLite's count of violations, and would
 	// offset the pinned row's.
 	oldExec(t, old, `DELETE FROM voice_questions WHERE session_id = 'gone'; DELETE FROM voice_tasks WHERE session_id = 'gone';
-		CREATE TABLE pinned_task (id TEXT REFERENCES voice_tasks(id)); INSERT INTO pinned_task VALUES('evt-1')`)
+		CREATE TABLE pinned_task (id TEXT REFERENCES voice_tasks(id))`)
+	oldExec(t, old, `INSERT INTO pinned_task VALUES(?)`, sentEventA)
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +316,7 @@ func TestAMigrationThatFailsPartWayLeavesTheOldTables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for table, want := range map[string]int{"voice_questions": 3, "voice_tasks": 3, "voice_record": 0} {
+	for table, want := range map[string]int{"voice_questions": 3, "voice_tasks": 6, "voice_record": 0} {
 		if n := countRows(t, after, `SELECT count(*) FROM `+table); n != want {
 			t.Errorf("after the stopped migration %s holds %d rows, want %d", table, n, want)
 		}
@@ -297,8 +331,8 @@ func TestAMigrationThatFailsPartWayLeavesTheOldTables(t *testing.T) {
 		t.Fatalf("the next start: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	if n := countRows(t, store.DB(), `SELECT count(*) FROM voice_record`); n != 9 {
-		t.Errorf("the next start left %d rows in the record, want each of the 9 once", n)
+	if n := countRows(t, store.DB(), `SELECT count(*) FROM voice_record`); n != 13 {
+		t.Errorf("the next start left %d rows in the record, want each of the 13 once", n)
 	}
 	if left := oldVoiceTablesLeft(t, store.DB()); len(left) != 0 {
 		t.Errorf("after the next start the database still has %q", left)
