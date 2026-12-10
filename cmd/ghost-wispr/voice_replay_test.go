@@ -544,17 +544,31 @@ type reportEnvoy struct {
 }
 
 // playedExport is a session export of one segment, "The room talks about a
-// tap.", said 2 s into its 3 s recording, which it returns too, and its
-// segment's stored time.
+// tap.", said over the whole of its 1 s recording, which it returns too, and
+// its segment's stored time: a replay of it plays 1 s of the room's audio.
+// It saves the recording on a PATH with no encoder, which it sets for t
+// (recordSession).
 func playedExport(t *testing.T) (session, recording string, at time.Time) {
 	t.Helper()
+	return writePlayedExport(t, recordSession)
+}
+
+// sharedPlayedExport is playedExport for a test that replays beside others,
+// whose parent emptied the PATH (parallelUnitEnv): it sets no environment.
+func sharedPlayedExport(t *testing.T) (session, recording string, at time.Time) {
+	t.Helper()
+	return writePlayedExport(t, saveRecording)
+}
+
+func writePlayedExport(t *testing.T, save func(t *testing.T, audioDir, id string, pcm []byte, rate int, mp3 bool) string) (session, recording string, at time.Time) {
+	t.Helper()
 	at = time.Now().UTC().Truncate(time.Second)
-	started := at.Add(-3 * time.Second)
+	started := at.Add(-time.Second)
 	session = writeJSON(t, "session-S1.json", map[string]any{
 		"session":  map[string]any{"id": "S1", "status": "ended", "started_at": started},
-		"segments": []transcribe.Segment{{ID: 1, Text: "The room talks about a tap.", StartTime: 1, EndTime: 2, Timestamp: at}},
+		"segments": []transcribe.Segment{{ID: 1, Text: "The room talks about a tap.", StartTime: 0, EndTime: 1, Timestamp: at}},
 	})
-	recording = recordSession(t, t.TempDir(), "S1", markedRecording(3*time.Second, loopRate), loopRate, false)
+	recording = save(t, t.TempDir(), "S1", markedRecording(time.Second, loopRate), loopRate, false)
 	return session, recording, at
 }
 
@@ -881,21 +895,37 @@ func credentialedURL(password string, encoded bool) string {
 }
 
 // addJudgeProvider adds to the unit's config at configPath the provider
-// judge-local, an OpenAI API at endpoint whose key is in the environment.
+// judge-local, an OpenAI API at endpoint whose key the unit's .env holds,
+// as a provider's key may be: it sets no environment, so a test whose
+// replays run beside each other can call it.
 func addJudgeProvider(t *testing.T, configPath, endpoint string) {
 	t.Helper()
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider := fmt.Sprintf("providers:\n  judge-local: {api: openai, url: %s, auth: {kind: api_key, env: REPLAY_TEST_JUDGE_KEY}}\n", strconv.Quote(endpoint))
 	if !bytes.Contains(raw, []byte("providers:\n")) {
 		t.Fatalf("the unit's config has no providers to add to:\n%s", raw)
 	}
-	if err := os.WriteFile(configPath, bytes.Replace(raw, []byte("providers:\n"), []byte(provider), 1), 0o600); err != nil {
+	if err := os.WriteFile(configPath, bytes.Replace(raw, []byte("providers:\n"), []byte("providers:\n"+judgeProvider(endpoint)), 1), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("REPLAY_TEST_JUDGE_KEY", "synthetic-judge-key")
+	env, err := os.OpenFile(filepath.Join(filepath.Dir(configPath), ".env"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.WriteString("REPLAY_TEST_JUDGE_KEY=synthetic-judge-key\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// judgeProvider is the config's line of the provider judge-local at
+// endpoint (addJudgeProvider).
+func judgeProvider(endpoint string) string {
+	return fmt.Sprintf("  judge-local: {api: openai, url: %s, auth: {kind: api_key, env: REPLAY_TEST_JUDGE_KEY}}\n", strconv.Quote(endpoint))
 }
 
 // TestTheRedactorTakesEveryFormOfAPassword fails if a configured URL's
@@ -1088,8 +1118,10 @@ func startJudgeEndpoint(t *testing.T, answer string) (string, *atomic.Int64) {
 // that holds more than its one verdict object, a ] or a } or other text
 // after it, counts as a verdict, or if such a run exits 0, through the whole
 // command and the real provider adapter. The controls, the object alone and
-// with white space after it, are verdicts.
+// with white space after it, are verdicts. Its rows replay beside each other
+// (replaySlot).
 func TestAJudgeAnswerWithTextAfterItsVerdictFails(t *testing.T) {
+	parallelUnitEnv(t)
 	const object = `{"useful": true, "why": "It stayed silent, as asked."}`
 	for _, c := range []struct {
 		name, answer string
@@ -1102,10 +1134,11 @@ func TestAJudgeAnswerWithTextAfterItsVerdictFails(t *testing.T) {
 		{"text after it", object + " Done.", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			replaySlot(t)
 			endpoint, calls := startJudgeEndpoint(t, c.answer)
-			configPath := firstAudioUnit(t, playUnit)
+			configPath := unitConfig(t, fakeURLs{}, playUnit)
 			addJudgeProvider(t, configPath, endpoint)
-			session, recording, now := playedExport(t)
+			session, recording, now := sharedPlayedExport(t)
 			corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
 				map[string]any{"id": "1", "session": "S1", "from": now.Add(-time.Second), "to": now, "said": "The room talks about a tap."},
 				map[string]any{"say_nothing": true})}})
@@ -1448,15 +1481,19 @@ func TestACleanedTitleNamesNothing(t *testing.T) {
 // URL's password that is a JSON literal (null, 1), a key of the report
 // (header) or a quotation mark breaks the --json document, renames a key,
 // or changes a number, or if it survives in any string value. The
-// controls, no password and a long one, keep the same document.
+// controls, no password and a long one, keep the same document. Its rows
+// replay beside each other (replaySlot).
 func TestTheJSONReportKeepsItsSyntaxWhateverThePassword(t *testing.T) {
+	parallelUnitEnv(t)
 	for _, password := range []string{"", "synthetic-long-canary-password", "null", "1", "header", `"`} {
 		t.Run(fmt.Sprintf("password %q", password), func(t *testing.T) {
-			configPath := firstAudioUnit(t, playUnit)
+			replaySlot(t)
+			extra := playUnit
 			if password != "" {
-				t.Setenv("GHOST_WISPR_CONCIERGE_ENVOY_URL", (&url.URL{Scheme: "http", User: url.UserPassword("probe-user", password), Host: "127.0.0.1:1"}).String())
+				extra += "concierge:\n  envoy_url: " + strconv.Quote((&url.URL{Scheme: "http", User: url.UserPassword("probe-user", password), Host: "127.0.0.1:1"}).String()) + "\n"
 			}
-			session, recording, now := playedExport(t)
+			configPath := unitConfig(t, fakeURLs{}, extra)
+			session, recording, now := sharedPlayedExport(t)
 			corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
 				map[string]any{"id": "1", "session": "S1", "from": now.Add(-time.Second), "to": now, "said": "The room talks about a tap."},
 				map[string]any{"say_nothing": true})}})

@@ -76,6 +76,9 @@ type replayDeps struct {
 	voice     func(engine string, cfg *config.Config) voice.Voice
 	speak     tools.Speaker // nil: the read-back speaker over the config's speech
 	openDrive func(context.Context) (deletionRecordingSource, error)
+	// tempDir is where the replay makes its scratch folder; "": the
+	// system's temporary folder (os.TempDir).
+	tempDir string
 }
 
 // replayOptions are a replay's arguments.
@@ -241,7 +244,7 @@ func runVoiceReplay(ctx context.Context, args []string, configPath string, deps 
 			return usage("--judge-control: " + err.Error())
 		}
 	}
-	scratch, err := os.MkdirTemp("", "ghost-wispr-replay-")
+	scratch, err := os.MkdirTemp(deps.tempDir, "ghost-wispr-replay-")
 	if err != nil {
 		return fail(err)
 	}

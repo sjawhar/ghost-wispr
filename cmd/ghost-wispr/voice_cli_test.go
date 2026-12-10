@@ -45,24 +45,67 @@ func firstAudioUnit(t *testing.T, extra string) string {
 // firstAudioUnitAt writes a unit's ghost-wispr.yaml, whose text-to-speech is
 // Gemini on Vertex AI's us multi-region with voice Kore, with Vertex AI in
 // us and global and Deepgram at the fakes, and extra appended. It sets the
-// environment the unit's .env would: a Deepgram key, Vertex AI credentials
-// that need no network, and a Gemini API key for the Concierge's model
-// client. It returns the config's path.
+// environment the unit's .env would (unitEnv). It returns the config's path.
 func firstAudioUnitAt(t *testing.T, urls fakeURLs, extra string) string {
 	t.Helper()
-	dir := t.TempDir()
+	unitEnv(t)
+	return unitConfig(t, urls, extra)
+}
+
+// unitEnv sets the environment a test unit's .env would: a Deepgram key,
+// Vertex AI credentials that need no network, and a Gemini API key for the
+// Concierge's model client; and clears the Dispatch token and the
+// Concierge's URLs.
+func unitEnv(t *testing.T) {
+	t.Helper()
+	unitEnvWith(t, t.Setenv)
+}
+
+// unitEnvWith is unitEnv, each variable set with setenv.
+func unitEnvWith(t *testing.T, setenv func(key, value string)) {
+	t.Helper()
 	credentials := googleauthtest.X509CredentialFile(t, vertexTestToken)
-	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("CLOUDSDK_CONFIG", t.TempDir())
-	t.Setenv("GCE_METADATA_HOST", "127.0.0.1:1")
-	t.Setenv("GHOST_WISPR_GOOGLE_CREDENTIALS_FILE", credentials)
-	t.Setenv("GHOST_WISPR_DEEPGRAM_API_KEY", strings.Repeat("k", 8))
-	t.Setenv(exampleGeminiKeyEnv, strings.Repeat("g", 8))
-	t.Setenv("GHOST_WISPR_CONCIERGE_MODEL", "gemini/gemini-test")
-	t.Setenv("GHOST_WISPR_DISPATCH_TOKEN", "")
-	t.Setenv("GHOST_WISPR_CONCIERGE_DISPATCH_URL", "")
-	t.Setenv("GHOST_WISPR_CONCIERGE_ENVOY_URL", "")
+	setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	setenv("HOME", t.TempDir())
+	setenv("CLOUDSDK_CONFIG", t.TempDir())
+	setenv("GCE_METADATA_HOST", "127.0.0.1:1")
+	setenv("GHOST_WISPR_GOOGLE_CREDENTIALS_FILE", credentials)
+	setenv("GHOST_WISPR_DEEPGRAM_API_KEY", strings.Repeat("k", 8))
+	setenv(exampleGeminiKeyEnv, strings.Repeat("g", 8))
+	setenv("GHOST_WISPR_CONCIERGE_MODEL", "gemini/gemini-test")
+	setenv("GHOST_WISPR_DISPATCH_TOKEN", "")
+	setenv("GHOST_WISPR_CONCIERGE_DISPATCH_URL", "")
+	setenv("GHOST_WISPR_CONCIERGE_ENVOY_URL", "")
+}
+
+// sharedEnv returns a setenv for t, a serial top-level test, that sets a
+// variable for t and the tests it runs, which may run in parallel, and
+// restores it once they have ended. Go refuses t.Parallel below a
+// t.Setenv, as a parallel test of another top-level test could read the
+// change; but no test runs beside a serial top-level test except its own,
+// and those only read what it set.
+func sharedEnv(t *testing.T) func(key, value string) {
+	t.Helper()
+	return func(key, value string) {
+		prev, had := os.LookupEnv(key)
+		if err := os.Setenv(key, value); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(key, prev)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		})
+	}
+}
+
+// unitConfig writes firstAudioUnitAt's ghost-wispr.yaml, and sets no
+// environment: the unit reads unitEnv's. It returns the config's path.
+func unitConfig(t *testing.T, urls fakeURLs, extra string) string {
+	t.Helper()
+	dir := t.TempDir()
 	nowhere := "http://127.0.0.1:1"
 	vertex, deepgram := cmp.Or(urls.vertex, nowhere), cmp.Or(urls.deepgram, nowhere)
 	yaml := fmt.Sprintf(`db_path: %s

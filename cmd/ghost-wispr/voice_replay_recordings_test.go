@@ -328,13 +328,14 @@ func (d *keptDownload) DownloadRecording(_ context.Context, _, name, destination
 	return nil
 }
 
-// TestAReplayWhoseDownloadFailsErasesItsPartialCopy fails if the part of a
+// aReplayWhoseDownloadFailsErasesItsPartialCopy fails if the part of a
 // recording a replay's failed download wrote into its scratch folder is
 // only unlinked when the restore gives it up, its audio left in the file's
 // blocks: it must read as zeros through a descriptor held on it, and the
 // replay must stop, its recording unread, and leave nothing in its
 // temporary folder. The instrument's check: the held copy holds bytes.
-func TestAReplayWhoseDownloadFailsErasesItsPartialCopy(t *testing.T) {
+func aReplayWhoseDownloadFailsErasesItsPartialCopy(t *testing.T) {
+	replaySlot(t)
 	_, recognizerURL := startFakeRecognizer(t)
 	configPath, dir, _, saved := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
 	raw, err := os.ReadFile(saved)
@@ -358,8 +359,7 @@ func TestAReplayWhoseDownloadFailsErasesItsPartialCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	tmp := t.TempDir()
-	t.Setenv("TMPDIR", tmp)
-	deps := &replayDeps{tail: time.Millisecond, loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of, speak: &replayTestSpeaker{},
+	deps := &replayDeps{tail: time.Millisecond, loopback: newFakeLoopback(), voice: (&replayTestVoice{}).of, speak: &replayTestSpeaker{}, tempDir: tmp,
 		openDrive: func(context.Context) (deletionRecordingSource, error) { return source, nil }}
 	var stdout, stderr cliOutput
 	code := runVoiceReplay(t.Context(), []string{"--session", loopSession, "--corpus", loopCorpus(t), "--engine", "gptlive", "--backend-model", "gpt-6-luna", "--dry-run-acts"}, configPath, deps, &stdout, &stderr)
@@ -392,8 +392,8 @@ type heldFile struct {
 }
 
 // holdScratch opens every regular file of the replay's scratch folders
-// under tmp (TMPDIR), as a reader of the device's blocks could, so the test
-// can read what the replay left in each once its name is gone.
+// under tmp (replayDeps.tempDir), as a reader of the device's blocks could,
+// so the test can read what the replay left in each once its name is gone.
 func holdScratch(tmp string) []heldFile {
 	var held []heldFile
 	roots, _ := filepath.Glob(filepath.Join(tmp, "ghost-wispr-replay-*"))
@@ -412,7 +412,7 @@ func holdScratch(tmp string) []heldFile {
 	return held
 }
 
-// TestTheReplayErasesEveryFileOfItsScratchFolder fails if a file the
+// theReplayErasesEveryFileOfItsScratchFolder fails if a file the
 // replay made in its scratch folder, a recording it read from Drive or a
 // run's scratch ledger (which holds the meeting's words), its write-ahead
 // log included, is only unlinked, its bytes left in the file's blocks: each
@@ -423,7 +423,8 @@ func holdScratch(tmp string) []heldFile {
 // its audio folder, must be left whole: the control. The instrument's
 // control: erase.Remove on a file reads as zeros through a descriptor held
 // open on it.
-func TestTheReplayErasesEveryFileOfItsScratchFolder(t *testing.T) {
+func theReplayErasesEveryFileOfItsScratchFolder(t *testing.T) {
+	t.Parallel()
 	_, recognizerURL := startFakeRecognizer(t)
 	playThrough := loopCorpusAccepting(t, map[string]any{"say_nothing": true})
 	stopBefore := writeJSON(t, "corpus.json", map[string]any{"requests": []any{
@@ -442,13 +443,13 @@ func TestTheReplayErasesEveryFileOfItsScratchFolder(t *testing.T) {
 		{"control: the unit's own recording", false, stopBefore, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			replaySlot(t)
 			configPath, dir, _, saved := loopUnit(t, recognizerURL, startReplayDispatch(t), "")
 			raw, err := os.ReadFile(saved)
 			if err != nil {
 				t.Fatal(err)
 			}
 			tmp := t.TempDir()
-			t.Setenv("TMPDIR", tmp)
 			ctx, interrupt := context.WithCancel(t.Context())
 			defer interrupt()
 			var mu sync.Mutex
@@ -464,7 +465,7 @@ func TestTheReplayErasesEveryFileOfItsScratchFolder(t *testing.T) {
 					interrupt()
 				}
 			}}
-			deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of, speak: &replayTestSpeaker{}}
+			deps := &replayDeps{tail: 3 * time.Second, loopback: newFakeLoopback(), voice: v.of, speak: &replayTestSpeaker{}, tempDir: tmp}
 			download := &keptDownload{deletionDriveFake: &deletionDriveFake{}}
 			var own *os.File
 			if c.fromDrive {
