@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -269,6 +270,29 @@ drainWake:
 	conn.DelegationCreated("delegation-1", "response-1")
 	conn.ResponseCreated("delegation-1", "response-1")
 	conn.ResponseFailed("delegation-1", "backend_failed")
+	// The Output writes silence while its stream stays open between the two
+	// sounds, as much as the wait before the error sound lasts; the first
+	// frame with audio in it is the error sound's first.
+	deadline := time.After(testWait)
+	var frame []int16
+	for frame == nil {
+		select {
+		case got := <-f.stream.frames:
+			if slices.ContainsFunc(got, func(sample int16) bool { return sample != 0 }) {
+				frame = got
+			}
+		case <-deadline:
+			t.Fatal("the backend error sound produced no PCM")
+		}
+	}
+	pcm := make([]byte, 2*len(frame))
+	for i, sample := range frame {
+		pcm[2*i], pcm[2*i+1] = byte(sample), byte(sample>>8)
+	}
+	want := voice.ErrorChime()
+	if len(pcm) > len(want) || !bytes.Equal(pcm, want[:len(pcm)]) {
+		t.Fatal("the backend failure did not play the error chime's PCM")
+	}
 	select {
 	case <-starts:
 	case <-time.After(testWait):
@@ -278,19 +302,6 @@ drainWake:
 	case <-ends:
 	case <-time.After(testWait):
 		t.Fatal("the backend error sound did not end")
-	}
-	select {
-	case frame := <-f.stream.frames:
-		pcm := make([]byte, 2*len(frame))
-		for i, sample := range frame {
-			pcm[2*i], pcm[2*i+1] = byte(sample), byte(sample>>8)
-		}
-		want := voice.ErrorChime()
-		if len(pcm) == 0 || len(pcm) > len(want) || !bytes.Equal(pcm, want[:len(pcm)]) {
-			t.Fatal("the backend failure did not play the error chime's PCM")
-		}
-	case <-time.After(testWait):
-		t.Fatal("the backend error sound produced no PCM")
 	}
 }
 
