@@ -505,7 +505,9 @@ func loadConfig(path string, envFile map[string]string) (l loaded, err error) {
 		return loaded{cfg: release}, fmt.Errorf("read the release config: %w", err)
 	}
 
-	l.warnings = deprecatedEnvoyEnvironmentWarnings()
+	if os.Getenv(EnvPrefix+"ENVOY_WEBHOOK_SECRET") != "" {
+		l.warnings = append(l.warnings, leftoverEnvoyWebhookSecretWarning)
+	}
 	// data is the config to decode. fileData is the config as its files
 	// write it, for the warnings about a removed setting.
 	data, fileData := baseData, releaseData
@@ -519,7 +521,6 @@ func loadConfig(path string, envFile map[string]string) (l loaded, err error) {
 	if err != nil {
 		return loaded{cfg: cfg}, fmt.Errorf("parse config file: %w", err)
 	}
-	l.warnings = append(l.warnings, deprecatedEnvoyConfigWarnings(fileData)...)
 	l.warnings = append(l.warnings, removedSettingWarnings(fileData)...)
 
 	l.warnings = append(l.warnings, applyEnvOverrides(&cfg)...)
@@ -585,40 +586,6 @@ func normalizeFileSettings(cfg *Config) {
 		cfg.DeepgramBufferSize = 0
 	}
 	cfg.IndicatorLight = strings.ToLower(strings.TrimSpace(cfg.IndicatorLight))
-}
-
-// removedEnvoyKeys are the settings of the Envoy paths Ghost Wispr no longer
-// has: NATS, then the webhook. A start that finds one says so, since the unit
-// would otherwise send nothing and say nothing.
-var removedEnvoyKeys = []string{"nats_url", "envoy_topic", "envoy_webhook_url", "envoy_webhook_secret_name"}
-
-func deprecatedEnvoyConfigWarnings(data []byte) []string {
-	var values map[string]any
-	if err := yaml.Unmarshal(data, &values); err != nil {
-		return nil
-	}
-
-	var warnings []string
-	for _, key := range removedEnvoyKeys {
-		if _, found := values[key]; found {
-			warnings = append(warnings, key+" has been removed; use envoy_hub_url instead.")
-		}
-	}
-	return warnings
-}
-
-func deprecatedEnvoyEnvironmentWarnings() []string {
-	var warnings []string
-	for _, key := range removedEnvoyKeys {
-		name := EnvPrefix + strings.ToUpper(key)
-		if os.Getenv(name) != "" {
-			warnings = append(warnings, name+" has been removed; use envoy_hub_url ("+EnvPrefix+"ENVOY_HUB_URL) instead.")
-		}
-	}
-	if os.Getenv(EnvPrefix+"ENVOY_WEBHOOK_SECRET") != "" {
-		warnings = append(warnings, leftoverEnvoyWebhookSecretWarning)
-	}
-	return warnings
 }
 
 // ParsedSilenceTimeout returns SilenceTimeout as a time.Duration,

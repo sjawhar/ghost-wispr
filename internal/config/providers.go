@@ -440,10 +440,13 @@ func validateProviders(providers map[string]Provider) []string {
 	return warnings
 }
 
-// removedSettings are the per-vendor settings that providers replaced, by
-// their path in ghost-wispr.yaml, each with what replaced it. A start that
-// finds one says so: the role it set would otherwise be quietly off. A PATCH
-// /api/config that sends one is refused with the same warning.
+// removedSettings are the settings this build removed, by their path in
+// ghost-wispr.yaml, each with what replaced it: the per-vendor settings that
+// providers replaced, the Concierge's, and those of the Envoy paths Ghost
+// Wispr no longer has (NATS, then the webhook). A start that finds one says
+// so: the role it set would otherwise be quietly off, and a unit set up for
+// NATS or the webhook would send nothing and say nothing. A PATCH /api/config
+// that sends one is refused with the same warning.
 var removedSettings = []struct{ path, instead string }{
 	{"genai_backend", "name a provider with api: vertex (and its project and location) or api: gemini"},
 	{"gcp_project", "set it as a Vertex AI provider's project"},
@@ -465,6 +468,10 @@ var removedSettings = []struct{ path, instead string }{
 	{"concierge.model", "the voices word their own answers, so nothing replaces it"},
 	{"concierge.dispatch_url", "set voice.dispatch_url"},
 	{"concierge.envoy_url", "set voice.envoy_url"},
+	{"nats_url", "use envoy_hub_url instead"},
+	{"envoy_topic", "use envoy_hub_url instead"},
+	{"envoy_webhook_url", "use envoy_hub_url instead"},
+	{"envoy_webhook_secret_name", "use envoy_hub_url instead"},
 }
 
 // removedEnvironment are the variables of removed settings and keys.
@@ -485,6 +492,10 @@ var removedEnvironment = []struct{ name, instead string }{
 	{"CONCIERGE_MODEL", "the voices word their own answers, so nothing replaces it"},
 	{"CONCIERGE_DISPATCH_URL", "set " + EnvPrefix + "VOICE_DISPATCH_URL"},
 	{"CONCIERGE_ENVOY_URL", "set " + EnvPrefix + "VOICE_ENVOY_URL"},
+	{"NATS_URL", "use envoy_hub_url (" + EnvPrefix + "ENVOY_HUB_URL) instead"},
+	{"ENVOY_TOPIC", "use envoy_hub_url (" + EnvPrefix + "ENVOY_HUB_URL) instead"},
+	{"ENVOY_WEBHOOK_URL", "use envoy_hub_url (" + EnvPrefix + "ENVOY_HUB_URL) instead"},
+	{"ENVOY_WEBHOOK_SECRET_NAME", "use envoy_hub_url (" + EnvPrefix + "ENVOY_HUB_URL) instead"},
 }
 
 // removedSettingWarnings warns about each removed setting the file sets.

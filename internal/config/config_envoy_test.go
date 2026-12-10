@@ -105,8 +105,9 @@ func TestEnvoyEnabledWarnings(t *testing.T) {
 }
 
 // TestRemovedEnvoyKeysWarn fails if a setting of an Envoy path Ghost Wispr no
-// longer has is taken silently: a unit configured for NATS or the webhook
-// would send nothing and say nothing.
+// longer has, or its variable (removedSettings, removedEnvironment), is taken
+// silently: a unit configured for NATS or the webhook would send nothing and
+// say nothing.
 func TestRemovedEnvoyKeysWarn(t *testing.T) {
 	clearEnv(t)
 	path := writeConfig(t, "nats_url: nats://broker.example.test:4222\nenvoy_topic: notifications.legacy\n"+

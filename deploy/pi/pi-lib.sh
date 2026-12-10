@@ -14,8 +14,9 @@
 # The .env variables Ghost Wispr no longer reads, each of which a start warns about: the Envoy
 # webhook signing key an earlier provisioner wrote, and the variables of the removed settings
 # (internal/config, removedEnvironment), such as the Vertex embedding location an earlier
-# provisioner wrote and the Concierge's model and URLs. Each is GHOST_WISPR_ and one of these names.
-PI_LIB_REMOVED_ENV_VARIABLES='ENVOY_WEBHOOK_SECRET|GCP_PROJECT|GCP_LOCATION|GENAI_BACKEND|EMBEDDING_BACKEND|EMBEDDING_LOCATION|DEEPGRAM_MODEL|BATCH_TRANSCRIPTION_PROVIDER|TTS_PROVIDER|TTS_API_KEY|VOICE_TTS_ENGINE|VOICE_TTS_MODEL|VOICE_TTS_VOICE|VOICE_TTS_LOCATION|CONCIERGE_MODEL|CONCIERGE_DISPATCH_URL|CONCIERGE_ENVOY_URL'
+# provisioner wrote, the Concierge's model and URLs, and the NATS and webhook Envoy settings. Each
+# is GHOST_WISPR_ and one of these names.
+PI_LIB_REMOVED_ENV_VARIABLES='ENVOY_WEBHOOK_SECRET|GCP_PROJECT|GCP_LOCATION|GENAI_BACKEND|EMBEDDING_BACKEND|EMBEDDING_LOCATION|DEEPGRAM_MODEL|BATCH_TRANSCRIPTION_PROVIDER|TTS_PROVIDER|TTS_API_KEY|VOICE_TTS_ENGINE|VOICE_TTS_MODEL|VOICE_TTS_VOICE|VOICE_TTS_LOCATION|CONCIERGE_MODEL|CONCIERGE_DISPATCH_URL|CONCIERGE_ENVOY_URL|NATS_URL|ENVOY_TOPIC|ENVOY_WEBHOOK_URL|ENVOY_WEBHOOK_SECRET_NAME'
 # The four .env lines update.sh owns and writes first (R9).
 PI_LIB_OWNED_ENV_VARIABLES='GHOST_WISPR_ADDR|GOOGLE_API_USE_CLIENT_CERTIFICATE|GHOST_WISPR_DEEPGRAM_API_KEY|GHOST_WISPR_DISPATCH_TOKEN'
 # The variable that names the config file the recorder loads (internal/config, PathFromEnvironment);

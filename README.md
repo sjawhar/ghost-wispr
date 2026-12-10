@@ -408,6 +408,7 @@ sends one answers 400.
 | `GHOST_WISPR_TTS_API_KEY`, and any `GHOST_WISPR_..._API_KEY` that no provider's `auth.env` names | The variable a provider's `auth.env` names |
 | `concierge.model`, `GHOST_WISPR_CONCIERGE_MODEL` | Nothing: the voices word their own answers |
 | `concierge.dispatch_url`, `concierge.envoy_url`, `GHOST_WISPR_CONCIERGE_DISPATCH_URL`, `GHOST_WISPR_CONCIERGE_ENVOY_URL` | `voice.dispatch_url`, `voice.envoy_url`, `GHOST_WISPR_VOICE_DISPATCH_URL`, `GHOST_WISPR_VOICE_ENVOY_URL` |
+| `nats_url`, `envoy_topic`, `envoy_webhook_url`, `envoy_webhook_secret_name`, `GHOST_WISPR_NATS_URL`, `GHOST_WISPR_ENVOY_TOPIC`, `GHOST_WISPR_ENVOY_WEBHOOK_URL`, `GHOST_WISPR_ENVOY_WEBHOOK_SECRET_NAME` | `envoy_hub_url` (`GHOST_WISPR_ENVOY_HUB_URL`), the Envoy hub's listener ("Envoy events") |
 | `voice.engine: tts` (voice A), in the config file, the local settings, the environment or a `PATCH /api/config` | `gptlive`, which the unit uses instead, with a warning |
 | `api_keys` in `GET` and `PATCH /api/config` | `providers` and `provider_keys` |
 | `summarization.base_url` and `voice.tts_engine` in `/api/config`, `provider` in `POST /api/tts/speak` | `tts` in `/api/config`; the speech uses `tts.model` |
@@ -1064,8 +1065,9 @@ Every send of one event carries the same `idempotency_key`, the name-based UUID 
 `<session>.<event>` (and `.<version>` for `summary_ready`), so Envoy stores and delivers a resend
 once. An event the hub does not take stays pending, and the five-minute sweep sends it again;
 recording does not depend on it. With Envoy enabled and no `envoy_hub_url`, no event is sent and
-the start warns. The webhook settings `envoy_webhook_url` and `envoy_webhook_secret_name` are
-gone, and a start that finds one, or a leftover `GHOST_WISPR_ENVOY_WEBHOOK_SECRET`, warns.
+the start warns. The NATS and webhook settings, such as `envoy_webhook_url` and
+`envoy_webhook_secret_name`, are gone ("Removed settings"), and a start that finds one, or a
+leftover `GHOST_WISPR_ENVOY_WEBHOOK_SECRET`, warns.
 
 ## Development
 

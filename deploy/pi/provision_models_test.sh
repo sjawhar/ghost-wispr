@@ -116,13 +116,14 @@ config_paths() {
 }
 
 # The removed settings (internal/config, removedSettings): the per-vendor settings that providers
-# replaced, whose role a start that finds one turns off, and the Concierge's, which moved to voice.
-# Each one warns.
+# replaced, whose role a start that finds one turns off, the Concierge's, which moved to voice, and
+# those of the Envoy paths Ghost Wispr no longer has (NATS, then the webhook). Each one warns.
 readonly removed_settings=(genai_backend gcp_project gcp_location embedding_model deepgram_model
   tts_provider tts_model tts_voice tts_max_length summarization.base_url batch_transcription.provider
   voice.tts_engine voice.tts_model voice.tts_voice voice.tts_location
   voice.gptlive.openai_identity_provider_id voice.gptlive.openai_service_account_id
-  concierge.model concierge.dispatch_url concierge.envoy_url)
+  concierge.model concierge.dispatch_url concierge.envoy_url
+  nats_url envoy_topic envoy_webhook_url envoy_webhook_secret_name)
 
 # assert_models FILE: FILE names the office Pi's providers, each in the Pi's Google project where it
 # is Vertex AI, with the request labels Cloud Billing attributes the Pi's Gemini spend by, and each
@@ -221,11 +222,8 @@ for path in "${removed_settings[@]}"; do
   [[ $refusal == *"still sets $path,"* ]] || fail "the template check refused $path planted in it for another reason: $refusal"
 done
 
-# The template holds every setting the nightly update installs: nothing is substituted, and no Envoy
-# webhook setting is left.
-for key in envoy_webhook_url envoy_webhook_secret_name; do
-  assert_count "^$key:" 0 "$template"
-done
+# The template holds every setting the nightly update installs: nothing is substituted. (No Envoy
+# webhook setting is left: assert_models above refuses each removed setting.)
 assert_count '__[A-Z_]*__' 0 "$template"
 
 # The sentence can wrap in the runbook, so each line break reads as a space.
