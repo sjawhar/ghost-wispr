@@ -44,6 +44,13 @@ func recordSession(t *testing.T, audioDir, id string, pcm []byte, rate int, mp3 
 	} else {
 		t.Setenv("PATH", t.TempDir())
 	}
+	return saveRecording(t, audioDir, id, pcm, rate, mp3)
+}
+
+// saveRecording is recordSession on the PATH its test set: as WAV, a PATH
+// with no encoder on it, as replayEnv sets for the loop replays.
+func saveRecording(t *testing.T, audioDir, id string, pcm []byte, rate int, mp3 bool) string {
+	t.Helper()
 	rec := audio.NewRecorder(audioDir)
 	if err := rec.SetSampleRate(rate); err != nil {
 		t.Fatal(err)
