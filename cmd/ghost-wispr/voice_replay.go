@@ -48,8 +48,8 @@ const voiceReplayUsage = "usage: ghost-wispr voice replay --session ID|FILE [--s
 	"  time, as Envoy delivered it. --judge adds a model judge, a provider/model as summarization.model names one, at\n" +
 	"  temperature 0 where its provider takes one, of another maker than each default model of the voices run\n" +
 	"  (voice.backend_model, voice.dgagent.think_model); a compared model of the judge's maker runs, and the report\n" +
-	"  names the shared maker beside its score. --judge-control is the question log of the replayed day\n" +
-	"  (ghost-wispr voice questions --json): before anything plays, the judge marks what Wispr said that day with\n" +
+	"  names the shared maker beside its score. --judge-control is the question log of the replayed day, as\n" +
+	"  exported before the log was dropped: before anything plays, the judge marks what Wispr said that day with\n" +
 	"  each request; an export that holds no row of the replayed requests, or a judge that marks more than\n" +
 	"  --control-max-useful useful, cannot show it tells a bad answer, and the replay prints UNKNOWN. Each run must\n" +
 	"  meet its bars on its own: at least 9 in 10 of the requests whose words hold the wake word useful (a word that\n" +
@@ -556,9 +556,9 @@ type replaySession struct {
 
 // loadReplaySession reads arg: a JSON export of GET /api/sessions/<id>, or a
 // recorder session id, read from the unit's database at dbPath through a
-// read-only connection (storage.ReadOnly), as ghost-wispr voice questions
-// reads it. A segment with no words is left out: no Deepgram final holds
-// none.
+// read-only connection (storage.ReadOnly, opened by openUnitDatabase), which
+// writes nothing to it. A segment with no words is left out: no Deepgram
+// final holds none.
 func loadReplaySession(arg, dbPath string) (*replaySession, error) {
 	var session *replaySession
 	var p *placed
