@@ -163,7 +163,10 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 
 // SetVoiceItem updates nonempty fields; only writes and messages can change
 // text or reason, and only messages can change their target or event ID.
-func (s *SQLiteStore) SetVoiceItem(id int64, u VoiceItemUpdate) error {
+func (s *SQLiteStore) SetVoiceItem(id int64, u *VoiceItemUpdate) error {
+	if u == nil {
+		return errors.New("set voice record: nil update")
+	}
 	result, err := s.db.Exec(`UPDATE voice_record SET status = COALESCE(?, status), link = COALESCE(?, link), reason = COALESCE(?, reason), text = COALESCE(?, text), target = COALESCE(?, target), event_id = COALESCE(?, event_id) WHERE id = ? AND ((? = '' AND ? = '') OR kind IN ('write', 'message')) AND ((? = '' AND ? = '') OR kind = 'message')`, optionalText(u.Status), optionalText(u.Link), optionalText(u.Reason), optionalText(u.Text), optionalText(u.Target), optionalText(u.EventID), id, u.Reason, u.Text, u.Target, u.EventID)
 	if err != nil {
 		return fmt.Errorf("set voice record row %d: %w", id, err)

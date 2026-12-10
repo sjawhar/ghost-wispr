@@ -103,7 +103,7 @@ type Store interface {
 	SegmentsBetween(string, time.Time, time.Time) ([]transcribe.Segment, error)
 	PastMeetings(string, int) ([]storage.PastMeeting, error)
 	AddVoiceItem(storage.VoiceItem) (int64, bool, error)
-	SetVoiceItem(int64, storage.VoiceItemUpdate) error
+	SetVoiceItem(int64, *storage.VoiceItemUpdate) error
 	SetVoiceItemText(int64, string) error
 	VoiceItems(string) ([]storage.VoiceItem, error)
 }

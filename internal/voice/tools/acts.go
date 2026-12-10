@@ -214,7 +214,7 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 		}
 	}
 	body = actText(a, body)
-	if err := cfg.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Text: body}); err != nil {
+	if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: body}); err != nil {
 		return dispatch.Created{}, err
 	}
 	switch a.Kind {
@@ -224,7 +224,7 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 		if errors.Is(err, dispatch.ErrParentRefused) && n.Parent != "" {
 			n.Body = a.Body + "\n\nRequested parent: " + n.Parent + "\n\n" + attribution(a)
 			n.Parent = ""
-			if err := cfg.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Text: n.Body}); err != nil {
+			if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: n.Body}); err != nil {
 				return dispatch.Created{}, err
 			}
 			return cfg.Writer.CreateIssue(ctx, n)
@@ -246,7 +246,7 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 	}
 	if row.Kind == "message" {
 		text := "Withdrawn: ignore my message " + row.EventID
-		if err := s.actConfig.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Text: text}); err != nil {
+		if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: text}); err != nil {
 			return dispatch.Created{}, err
 		}
 		if role, ok := strings.CutPrefix(row.Target, "role:"); ok {
@@ -264,7 +264,7 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 	switch row.Name {
 	case "file_issue":
 		reason := "filed in error by Wispr, undone in the room"
-		if err := s.actConfig.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Text: reason}); err != nil {
+		if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: reason}); err != nil {
 			return dispatch.Created{}, err
 		}
 		err = s.actConfig.Writer.CloseIssue(ctx, key, reason)

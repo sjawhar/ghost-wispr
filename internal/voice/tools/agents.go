@@ -201,7 +201,7 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 	}
 	var eventID string
 	defer func() {
-		if err := cfg.Store.SetVoiceItem(rowID, storage.VoiceItemUpdate{Status: string(out.Status), EventID: eventID}); err != nil {
+		if err := cfg.Store.SetVoiceItem(rowID, &storage.VoiceItemUpdate{Status: string(out.Status), EventID: eventID}); err != nil {
 			out = errorResult(fmt.Errorf("update the message record: %w", err))
 		}
 	}()
@@ -232,7 +232,7 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 		return Result{Status: StatusCancelled}
 	}
 	body := agentMessage(call, args.Text)
-	if err := cfg.Store.SetVoiceItem(rowID, storage.VoiceItemUpdate{Target: args.Target, Text: body}); err != nil {
+	if err := cfg.Store.SetVoiceItem(rowID, &storage.VoiceItemUpdate{Target: args.Target, Text: body}); err != nil {
 		return errorResult(fmt.Errorf("record the message before sending: %w", err))
 	}
 	reply := envoy.ReplyOptional

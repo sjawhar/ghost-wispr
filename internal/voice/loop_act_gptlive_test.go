@@ -34,7 +34,7 @@ func (s *liveActStore) AddVoiceItem(row storage.VoiceItem) (int64, bool, error) 
 	s.rows = append(s.rows, row)
 	return row.ID, true, nil
 }
-func (s *liveActStore) SetVoiceItem(id int64, u storage.VoiceItemUpdate) error {
+func (s *liveActStore) SetVoiceItem(id int64, u *storage.VoiceItemUpdate) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if u.Status != "" {

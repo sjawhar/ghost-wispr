@@ -66,7 +66,7 @@ func (s *Set) runActs() {
 }
 
 func (s *Set) setActRow(a *Act, status, link, note string) {
-	if err := s.actConfig.Store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Status: status, Link: link, Reason: note}); err != nil {
+	if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Status: status, Link: link, Reason: note}); err != nil {
 		slog.Error("voice: recording act status", "error", err)
 	}
 }

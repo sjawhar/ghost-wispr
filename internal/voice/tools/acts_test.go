@@ -28,7 +28,7 @@ func (s *actStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
 	s.rows = append(s.rows, item)
 	return item.ID, true, nil
 }
-func (s *actStore) SetVoiceItem(id int64, u storage.VoiceItemUpdate) error {
+func (s *actStore) SetVoiceItem(id int64, u *storage.VoiceItemUpdate) error {
 	for i := range s.rows {
 		if s.rows[i].ID == id {
 			if u.Status != "" {
@@ -121,7 +121,7 @@ func performAct(t *testing.T, s *Set, store *actStore, a Act) dispatch.Created {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetVoiceItem(a.RowID, storage.VoiceItemUpdate{Status: "ok", Link: created.Link}); err != nil {
+	if err := store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Status: "ok", Link: created.Link}); err != nil {
 		t.Fatal(err)
 	}
 	return created

@@ -161,7 +161,7 @@ func TestSetVoiceItemRecordsStatusAndLink(t *testing.T) {
 		id           int64
 		status, link string
 	}{{call, "ok", ""}, {write, "done", "dispatch://INFRA-9/comment/c1"}, {write, "undone", ""}} {
-		if err := store.SetVoiceItem(set.id, VoiceItemUpdate{Status: set.status, Link: set.link}); err != nil {
+		if err := store.SetVoiceItem(set.id, &VoiceItemUpdate{Status: set.status, Link: set.link}); err != nil {
 			t.Fatalf("SetVoiceItem(%d, %q, %q): %v", set.id, set.status, set.link, err)
 		}
 	}
@@ -172,8 +172,15 @@ func TestSetVoiceItemRecordsStatusAndLink(t *testing.T) {
 	if len(got) != 2 || got[0].Status != "ok" || got[0].Link != "" || got[1].Status != "undone" || got[1].Link != "dispatch://INFRA-9/comment/c1" {
 		t.Errorf("rows = %+v, want the call ok with no link and the write undone keeping its link", got)
 	}
-	if err := store.SetVoiceItem(write+100, VoiceItemUpdate{Status: "ok"}); err == nil {
+	if err := store.SetVoiceItem(write+100, &VoiceItemUpdate{Status: "ok"}); err == nil {
 		t.Error("SetVoiceItem of an id the record does not hold answered no error")
+	}
+}
+
+func TestSetVoiceItemRejectsNilUpdate(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	if err := store.SetVoiceItem(1, nil); err == nil {
+		t.Fatal("nil update succeeded; want an error")
 	}
 }
 
@@ -212,19 +219,19 @@ func TestSetVoiceItemRecordsWriteReasons(t *testing.T) {
 	if _, err := store.DB().Exec("DELETE FROM sessions WHERE id = ?", "deleted"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetVoiceItem(paused, VoiceItemUpdate{Status: "cancelled", Reason: "paused"}); err != nil {
+	if err := store.SetVoiceItem(paused, &VoiceItemUpdate{Status: "cancelled", Reason: "paused"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetVoiceItem(refused, VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err != nil {
+	if err := store.SetVoiceItem(refused, &VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetVoiceItem(refused, VoiceItemUpdate{Text: "sent text"}); err != nil {
+	if err := store.SetVoiceItem(refused, &VoiceItemUpdate{Text: "sent text"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetVoiceItem(said, VoiceItemUpdate{Text: "not a write"}); err == nil {
+	if err := store.SetVoiceItem(said, &VoiceItemUpdate{Text: "not a write"}); err == nil {
 		t.Fatal("updated said text through write update")
 	}
-	if err := store.SetVoiceItem(gone, VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err == nil {
+	if err := store.SetVoiceItem(gone, &VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err == nil {
 		t.Fatal("updated a deleted row")
 	}
 	rows, err := store.VoiceItems("s1")
@@ -719,7 +726,7 @@ func TestVoiceRecordReasonMigratesAnExistingDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	if err := store.SetVoiceItem(id, VoiceItemUpdate{Status: "cancelled", Reason: "paused"}); err != nil {
+	if err := store.SetVoiceItem(id, &VoiceItemUpdate{Status: "cancelled", Reason: "paused"}); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := store.VoiceItems("s1")

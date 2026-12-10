@@ -444,7 +444,7 @@ func TestOpenAPISpecDocumentsTheVoiceRecord(t *testing.T) {
 
 func TestWriteReasonAppearsInTheRecordPage(t *testing.T) {
 	store := voiceRecordStore(t, "dispatch://INFRA-9")
-	if err := store.SetVoiceItem(6, storage.VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err != nil {
+	if err := store.SetVoiceItem(6, &storage.VoiceItemUpdate{Status: "error", Reason: "DENIED"}); err != nil {
 		t.Fatal(err)
 	}
 	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))

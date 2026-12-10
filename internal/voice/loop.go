@@ -2142,7 +2142,7 @@ func (l *Loop) setRowLocked(c *loopCall, status string) {
 		if row.id == 0 {
 			return
 		}
-		if err := rec.SetVoiceItem(row.id, storage.VoiceItemUpdate{Status: status}); err != nil {
+		if err := rec.SetVoiceItem(row.id, &storage.VoiceItemUpdate{Status: status}); err != nil {
 			l.logf("voice: record a call's status: %v", err)
 			return
 		}

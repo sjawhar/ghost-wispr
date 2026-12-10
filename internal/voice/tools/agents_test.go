@@ -78,7 +78,7 @@ func (s *agentStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) {
 	return int64(len(s.items)), true, s.err
 }
 
-func (s *agentStore) SetVoiceItem(id int64, update storage.VoiceItemUpdate) error {
+func (s *agentStore) SetVoiceItem(id int64, update *storage.VoiceItemUpdate) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if id < 1 || int(id) > len(s.items) {

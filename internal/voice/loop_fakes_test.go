@@ -737,7 +737,7 @@ func (r *fakeLoopRecorder) AddVoiceItem(item storage.VoiceItem) (int64, bool, er
 	return item.ID, true, nil
 }
 
-func (r *fakeLoopRecorder) SetVoiceItem(id int64, u storage.VoiceItemUpdate) error {
+func (r *fakeLoopRecorder) SetVoiceItem(id int64, u *storage.VoiceItemUpdate) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := range r.items {

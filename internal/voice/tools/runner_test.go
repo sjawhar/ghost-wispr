@@ -26,7 +26,7 @@ func (s *runnerStore) AddVoiceItem(item storage.VoiceItem) (int64, bool, error) 
 	defer s.mu.Unlock()
 	return s.actStore.AddVoiceItem(item)
 }
-func (s *runnerStore) SetVoiceItem(id int64, u storage.VoiceItemUpdate) error {
+func (s *runnerStore) SetVoiceItem(id int64, u *storage.VoiceItemUpdate) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.actStore.SetVoiceItem(id, u)
