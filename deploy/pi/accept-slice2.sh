@@ -46,13 +46,14 @@ expected_config_lines=(
   "tts.voice: $tts_voice"
 )
 # The removed settings (internal/config, removedSettings): the per-vendor settings that providers
-# replaced, whose role a start that finds one turns off, and the Concierge's, which moved to voice.
-# Each one warns.
+# replaced, whose role a start that finds one turns off, the Concierge's, which moved to voice, and
+# those of the Envoy paths Ghost Wispr no longer has (NATS, then the webhook). Each one warns.
 removed_settings=(
   genai_backend gcp_project gcp_location embedding_model deepgram_model tts_provider tts_model tts_voice
   tts_max_length summarization.base_url batch_transcription.provider voice.tts_engine voice.tts_model
   voice.tts_voice voice.tts_location voice.gptlive.openai_identity_provider_id
   voice.gptlive.openai_service_account_id concierge.model concierge.dispatch_url concierge.envoy_url
+  nats_url envoy_topic envoy_webhook_url envoy_webhook_secret_name
 )
 # Environment variables that override the YAML settings above (internal/config/config.go applyEnvOverrides).
 config_override_variables=(
@@ -72,7 +73,8 @@ removed_variables=(
   GHOST_WISPR_EMBEDDING_LOCATION GHOST_WISPR_DEEPGRAM_MODEL GHOST_WISPR_BATCH_TRANSCRIPTION_PROVIDER
   GHOST_WISPR_TTS_PROVIDER GHOST_WISPR_TTS_API_KEY GHOST_WISPR_VOICE_TTS_ENGINE GHOST_WISPR_VOICE_TTS_MODEL
   GHOST_WISPR_VOICE_TTS_VOICE GHOST_WISPR_VOICE_TTS_LOCATION GHOST_WISPR_CONCIERGE_MODEL
-  GHOST_WISPR_CONCIERGE_DISPATCH_URL GHOST_WISPR_CONCIERGE_ENVOY_URL
+  GHOST_WISPR_CONCIERGE_DISPATCH_URL GHOST_WISPR_CONCIERGE_ENVOY_URL GHOST_WISPR_NATS_URL
+  GHOST_WISPR_ENVOY_TOPIC GHOST_WISPR_ENVOY_WEBHOOK_URL GHOST_WISPR_ENVOY_WEBHOOK_SECRET_NAME
 )
 
 usage() {

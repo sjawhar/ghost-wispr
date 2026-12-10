@@ -415,6 +415,14 @@ func TestPatchConfigWarnsOfEachRemovedSetting(t *testing.T) {
 			`{"voice":{"enabled":false,"gptlive":{"openai_service_account_id":"sa-example"}},"concierge":{"model":"vertex/gemini-example","envoy_url":"http://envoy.example.test:9020"}}`,
 			map[string]string{"voice.gptlive.openai_service_account_id": "with kind openai_wif", "concierge.model": "nothing replaces it", "concierge.envoy_url": "set voice.envoy_url"},
 		},
+		{`{"nats_url":"nats://broker.example.test:4222"}`, map[string]string{"nats_url": "use envoy_hub_url instead"}},
+		{`{"envoy_topic":"notifications.legacy"}`, map[string]string{"envoy_topic": "use envoy_hub_url instead"}},
+		{`{"envoy_webhook_url":"https://relay.example.test/webhook/ghostwispr"}`, map[string]string{"envoy_webhook_url": "use envoy_hub_url instead"}},
+		{`{"envoy_webhook_secret_name":"projects/p/secrets/s/versions/2"}`, map[string]string{"envoy_webhook_secret_name": "use envoy_hub_url instead"}},
+		{
+			`{"voice":{"enabled":false},"nats_url":"nats://broker.example.test:4222","envoy_webhook_url":"https://relay.example.test/webhook/ghostwispr"}`,
+			map[string]string{"nats_url": "use envoy_hub_url instead", "envoy_webhook_url": "use envoy_hub_url instead"},
+		},
 	} {
 		t.Run(tc.body, func(t *testing.T) {
 			cfgStore, path := newVoiceConfigStore(t)
