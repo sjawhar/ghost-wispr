@@ -517,6 +517,62 @@ func TestWriteArgumentsReachTheRecordPage(t *testing.T) {
 	}
 }
 
+// An empty model call is still a recorded argument string, not a missing value.
+// Rows from before the argument column stay NULL.
+func TestEmptyWriteArgumentsAreStoredAsText(t *testing.T) {
+	store := voiceRecordStore(t, "")
+	legacyID, inserted, err := store.AddVoiceItem(storage.VoiceItem{
+		SessionID: recordSession, Exchange: 49, At: recordStart, Kind: "write",
+		Act: "legacy-empty", Name: "comment", Status: "ok",
+	})
+	if err != nil || !inserted {
+		t.Fatalf("insert old row: %d %v %v", legacyID, inserted, err)
+	}
+	if _, err := store.DB().Exec(`UPDATE voice_record SET arguments = NULL WHERE id = ?`, legacyID); err != nil {
+		t.Fatal(err)
+	}
+	set := tools.New(&tools.Config{Store: store, Writer: recordArgumentWriter{}, Agents: recordArgumentAgents{}})
+	for _, tc := range []struct {
+		name     string
+		exchange int
+	}{{"file_issue", 50}, {"ask_agent", 51}} {
+		result := set.Run(context.Background(), tools.Call{ID: tc.name, Name: tc.name,
+			Args: json.RawMessage(""), SessionID: recordSession, Exchange: tc.exchange, At: recordStart})
+		if result.Status != tools.StatusRefused {
+			t.Fatalf("empty %s: %+v", tc.name, result)
+		}
+	}
+	for _, tc := range []struct {
+		exchange int
+		kind     string
+		wantType string
+	}{{49, "write", "null"}, {50, "write", "text"}, {51, "message", "text"}} {
+		var typ, value string
+		err := store.DB().QueryRow(`SELECT typeof(arguments), COALESCE(arguments, '') FROM voice_record WHERE session_id = ? AND exchange = ? AND kind = ?`, recordSession, tc.exchange, tc.kind).Scan(&typ, &value)
+		if err != nil || typ != tc.wantType || value != "" {
+			t.Errorf("exchange %d: SQLite arguments type=%q value=%q error=%v; want %s and empty", tc.exchange, typ, value, err, tc.wantType)
+		}
+	}
+	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+	found := map[int]bool{}
+	for _, entry := range page {
+		exchange := entry.(map[string]any)
+		n := int(exchange["exchange"].(float64))
+		field := map[int]string{50: "writes", 51: "messages"}[n]
+		if field == "" {
+			continue
+		}
+		rows := exchange[field].([]any)
+		if len(rows) != 1 || rows[0].(map[string]any)["arguments"] != "" {
+			t.Fatalf("empty call API record: %#v", rows)
+		}
+		found[n] = true
+	}
+	if !found[50] || !found[51] {
+		t.Fatalf("empty calls missing from the voice-record API: %+v", found)
+	}
+}
+
 func TestRefusedWritesKeepSuppliedArguments(t *testing.T) {
 	store := voiceRecordStore(t, "")
 	const secret = "supplied-value-9c3e"
