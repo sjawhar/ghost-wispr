@@ -102,10 +102,10 @@ func holdsWakeWord(detector *transcript.Detector, said string) bool {
 	return false
 }
 
-// questionRow is one row of the unit's question log as ghost-wispr voice
-// questions --json prints it (S5-3's export of 2026-11-30): a turn of the
-// meeting and what Wispr said and did with it. The replay reads the export,
-// not the log: S6 drops the log.
+// questionRow is one row of the question log of the replayed day as it was
+// exported before the log was dropped (S5-3's export of 2026-11-30): a turn
+// of the meeting and what Wispr said and did with it. The replay reads the
+// export: the unit keeps no question log.
 type questionRow struct {
 	SessionID     string    `json:"session_id"`
 	HeardFrom     time.Time `json:"heard_from"`
@@ -127,7 +127,7 @@ func readQuestionRows(path string) ([]questionRow, error) {
 	}
 	var rows []questionRow
 	if err := json.Unmarshal(raw, &rows); err != nil {
-		return nil, fmt.Errorf("%s is no export of ghost-wispr voice questions --json: %w", path, err)
+		return nil, fmt.Errorf("%s is no export of the question log, a JSON array of its rows: %w", path, err)
 	}
 	for i := range rows {
 		if rows[i].SessionID == "" || rows[i].HeardTo.IsZero() {

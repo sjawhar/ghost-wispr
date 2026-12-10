@@ -867,17 +867,19 @@ What the voice hears, and where the room's words go:
   for, or with a speech that played inside another's speech. A speech the speaker never started,
   or whose first frame it never took, counts nothing. `--judge-control FILE --control-max-useful
   N` is the judge's control: before anything plays, the judge marks what Wispr said and did on
-  the replayed day with each request, from the question log's export (`ghost-wispr voice
-  questions --json`); when the export holds no row of the replayed requests it gives the judge
-  nothing to read, and when the judge marks more than `N` useful it cannot tell a bad answer:
-  either way the replay prints `UNKNOWN` and exits 1. It prints `UNKNOWN` and exits 1 too when it
-  read no request, a request accepts no outcome or owns no segment that plays, or no segment
-  played. A configured URL the replay would dial that does not parse is refused by its field,
-  without its user information, and no output carries a configured password, token or key, nor,
-  even before the config loads, any URL's user information: every log line of the live
-  transcription (its client's, its callback's and its sockets'), of the exchange loop and of its
-  act runner goes through the same redaction. The `--json` document is redacted value by value,
-  so it stays valid JSON with its keys.
+  the replayed day with each request, from `FILE`; when `FILE` holds no row of the replayed
+  requests it gives the judge nothing to read, and when the judge marks more than `N` useful it
+  cannot tell a bad answer: either way the replay prints `UNKNOWN` and exits 1. `--judge-control
+  FILE` is the question log of the replayed day as it was exported before the log was dropped: a
+  JSON array of rows, each with `session_id` and `heard_to` (both needed), `heard_from`, `heard`,
+  `vendor_wording`, `engine`, `issue_key`, `outcome`, `answer` and `first_audio_ms`. It prints
+  `UNKNOWN` and exits 1 too when it read no request, a request accepts no outcome or owns no
+  segment that plays, or no segment played. A configured URL the replay would dial that does not
+  parse is refused by its field, without its user information, and no output carries a configured
+  password, token or key, nor, even before the config loads, any URL's user information: every log
+  line of the live transcription (its client's, its callback's and its sockets'), of the exchange
+  loop and of its act runner goes through the same redaction. The `--json` document is redacted
+  value by value, so it stays valid JSON with its keys.
 - The voice's `/ws` events (`voice_wake`, `voice_exchange_started`, `voice_answer_ready`,
   `voice_spoken`, `voice_record_updated` and `voice_record_erased`)
   carry the recording session's id and no words, and none is stored. The exchange loop sends
