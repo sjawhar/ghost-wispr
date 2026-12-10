@@ -442,7 +442,8 @@ func validateProviders(providers map[string]Provider) []string {
 
 // removedSettings are the per-vendor settings that providers replaced, by
 // their path in ghost-wispr.yaml, each with what replaced it. A start that
-// finds one says so: the role it set would otherwise be quietly off.
+// finds one says so: the role it set would otherwise be quietly off. A PATCH
+// /api/config that sends one is refused with the same warning.
 var removedSettings = []struct{ path, instead string }{
 	{"genai_backend", "name a provider with api: vertex (and its project and location) or api: gemini"},
 	{"gcp_project", "set it as a Vertex AI provider's project"},
@@ -492,6 +493,13 @@ func removedSettingWarnings(data []byte) []string {
 	if err := yaml.Unmarshal(data, &values); err != nil {
 		return nil
 	}
+	return RemovedSettingWarnings(values)
+}
+
+// RemovedSettingWarnings is the start's warning for each removed setting
+// values sets, values being a config file, or the body of PATCH /api/config,
+// decoded: each names the setting and what replaced it.
+func RemovedSettingWarnings(values map[string]any) []string {
 	var warnings []string
 	for _, s := range removedSettings {
 		if hasPath(values, strings.Split(s.path, ".")) {

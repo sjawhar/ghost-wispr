@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -1934,12 +1935,27 @@ type voicePatch struct {
 func handlePatchConfig(cfgStore *config.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
+			return
+		}
 		var patch configPatch
 		// A field the settings do not have is refused rather than ignored,
 		// so a page or script that sends one is told nothing was saved.
-		dec := json.NewDecoder(r.Body)
+		dec := json.NewDecoder(bytes.NewReader(body))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&patch); err != nil {
+			// A removed setting is refused as any unknown field is, but
+			// named, with what replaced it: the start's warning for it,
+			// which the journal gets too.
+			if removed := removedSettingWarnings(body); len(removed) > 0 {
+				for _, warning := range removed {
+					slog.Warn(warning)
+				}
+				writeJSONError(w, http.StatusBadRequest, "invalid request body: "+strings.Join(removed, " "))
+				return
+			}
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
 			return
 		}
@@ -1969,6 +1985,17 @@ func handlePatchConfig(cfgStore *config.Store) http.HandlerFunc {
 		// Return updated config.
 		handleGetConfig(cfgStore)(w, r)
 	}
+}
+
+// removedSettingWarnings is the start's warning for each removed setting the
+// first JSON value of a PATCH /api/config body sets
+// (config.RemovedSettingWarnings).
+func removedSettingWarnings(body []byte) []string {
+	var values map[string]any
+	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&values); err != nil {
+		return nil
+	}
+	return config.RemovedSettingWarnings(values)
 }
 
 func applyConfigPatch(c *config.Config, p *configPatch) error {
