@@ -86,3 +86,28 @@ func TestFileIssueDescriptionUsesCurrentProjectKeys(t *testing.T) {
 		t.Fatalf("description %q does not reflect the new snapshot", desc)
 	}
 }
+
+func TestWriteDescriptionsExplainTheReadBackAndCancellation(t *testing.T) {
+	set := New(&Config{Writer: &actWriter{}, ProjectKeys: func() []string { return []string{"ABC"} }})
+	remaining := map[string]bool{"file_issue": true, "comment": true, "ask_person": true, "put_notes": true, "undo": true}
+	for _, fn := range set.Functions() {
+		if !remaining[fn.Name] {
+			continue
+		}
+		delete(remaining, fn.Name)
+		for _, want := range []string{
+			"call the write function without asking for confirmation",
+			"do not repeat the content",
+			"one-sentence read-back",
+			"10 seconds to cancel",
+			"missing or ambiguous required information",
+		} {
+			if !strings.Contains(fn.Description, want) {
+				t.Errorf("%s description lacks %q: %s", fn.Name, want, fn.Description)
+			}
+		}
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("missing write functions: %v", remaining)
+	}
+}

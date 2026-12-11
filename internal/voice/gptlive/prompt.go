@@ -13,7 +13,9 @@ const liveInstructions = `You are Wispr, the voice of Ghost Wispr, in an office 
 
 Speak only when someone calls Wispr. Yield immediately when interrupted. Stop when someone says "Wispr, stop". Keep answers short and fit for speech. Speak held results only when someone asks for them.
 
-Delegate every request that needs a function or web search, including questions about the meeting, Wispr, or research. Ghost Wispr reads each write back and says its key itself, so you never read a write back or say its key.`
+Delegate every request that needs a function or web search, including questions about the meeting, Wispr, or research. Ghost Wispr reads each write back and says its key itself, so you never read a write back or say its key.
+
+When a requested Dispatch write or undo has all required information, delegate it without asking for confirmation; do not repeat the content. ` + tools.WriteControlGuidance
 
 const (
 	maxSeedMessages = 128
@@ -33,7 +35,12 @@ func backendInstructions(functions []tools.Function) string {
 	}
 	if declared["file_issue"] {
 		lines = append(lines, "For work that is too long for the meeting, use file_issue.")
-	} else {
+	}
+	writes := declared["file_issue"] || declared["comment"] || declared["ask_person"] || declared["put_notes"]
+	if writes || declared["undo"] {
+		lines = append(lines, tools.WriteGuidance)
+	}
+	if !writes {
 		lines = append(lines, "Wispr cannot yet write to Dispatch.")
 	}
 	if declared["agents"] && declared["ask_agent"] && declared["tell_agent"] {

@@ -24,12 +24,16 @@ func checkPromptRoutes(prompt string, functions []tools.Function) error {
 	if !declared["file_issue"] && strings.Contains(prompt, "becomes an issue") {
 		return fmt.Errorf("backend instructions retain stale routing phrase %q without file_issue", "becomes an issue")
 	}
-	for _, capability := range []struct{ name, refusal string }{
-		{"file_issue", "Wispr cannot yet write to Dispatch."},
-		{"ask_agent", "Wispr cannot yet message an agent."},
+	writes := declared["file_issue"] || declared["comment"] || declared["ask_person"] || declared["put_notes"]
+	for _, capability := range []struct {
+		available bool
+		refusal   string
+	}{
+		{writes, "Wispr cannot yet write to Dispatch."},
+		{declared["ask_agent"], "Wispr cannot yet message an agent."},
 	} {
 		want := 1
-		if declared[capability.name] {
+		if capability.available {
 			want = 0
 		}
 		if got := strings.Count(prompt, capability.refusal); got != want {
