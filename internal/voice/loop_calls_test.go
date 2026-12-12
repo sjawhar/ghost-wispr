@@ -338,6 +338,26 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 		}
 		c.endSpeaking(t, id)
 	})
+	t.Run("the readback's echo does not enter a later call", func(t *testing.T) {
+		r := newLoopRig(t, true, nil)
+		c := r.wake("please write a comment")
+		eventually(t, "the act hooks", func() bool { r.tools.mu.Lock(); defer r.tools.mu.Unlock(); return len(r.tools.hooks) > 0 })
+		r.tools.mu.Lock()
+		h := r.tools.hooks[len(r.tools.hooks)-1]
+		r.tools.mu.Unlock()
+		h.HoldVoiceAudio(true)
+		h.OwnSpeech("I will comment on LINUX-1622. Say cancel to stop.")
+		r.clock.Advance(3 * time.Second)
+		echo := r.result("I will comment on LINUX-1622. Say cancel to stop.", true)
+		h.HoldVoiceAudio(false)
+		r.clock.Advance(2 * time.Second)
+		r.l.OnTranscript(echo) // the final arrived after the sentence ended
+		c.call(t, "after-readback", r.clock.Now())
+		call := r.tools.waitRun(t)
+		if strings.Contains(call.Heard, "Say cancel") || !strings.Contains(call.Heard, "please write a comment") {
+			t.Fatalf("call heard %q", call.Heard)
+		}
+	})
 	t.Run("results before the session started", func(t *testing.T) {
 		r := newLoopRig(t, false, nil)
 		r.setSession("")

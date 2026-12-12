@@ -163,7 +163,7 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 			}
 			session := &adapterSession{id: "pi"}
 			agents := &unitAgents{lifetime: &envoyLifetime{run: &envoyRun{session: session}}}
-			set := voiceFunctions(nil, store, nil, nil, agents)
+			set := voiceFunctions(nil, store, nil, nil, agents, nil)
 			out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 			defer func() { _ = out.Close() }()
 			v := &lateIntegrationVoice{keeps: keeps, opened: make(chan *lateIntegrationConversation, 2)}
@@ -247,7 +247,10 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, row := range rows {
-					if row.Kind == "message" {
+					if row.Kind == "message" && row.Status != string(tools.StatusHeld) {
+						if row.Status != string(tools.StatusOK) {
+							t.Fatalf("late call status = %q, want ok", row.Status)
+						}
 						sent := session.sends()
 						if len(sent) != 1 {
 							t.Fatalf("sends = %d", len(sent))

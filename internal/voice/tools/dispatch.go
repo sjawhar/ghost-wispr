@@ -31,6 +31,26 @@ func registerReadHandlers(set *Set, cfg *Config) {
 		},
 		run: func(ctx context.Context, call *Call) Result { return dispatchRead(ctx, cfg, call) },
 	}
+	set.handlers["people"] = handler{
+		function: Function{
+			Name:        "people",
+			Description: "Find existing Dispatch people by name or email. Before asking a person, use this to find their email. If there are no matches or several matches, ask the room who they mean before calling ask_person.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`),
+		},
+		run: func(ctx context.Context, call *Call) Result {
+			var args struct {
+				Query string `json:"query"`
+			}
+			if err := decodeArgs(call, &args); err != nil || strings.TrimSpace(args.Query) == "" {
+				return refusedResult("people needs a name or email query")
+			}
+			people, err := cfg.Records.People(ctx, args.Query)
+			if err != nil {
+				return resultFromError(err)
+			}
+			return jsonResult(people)
+		},
+	}
 }
 
 func dispatchSearch(ctx context.Context, cfg *Config, call *Call) Result {

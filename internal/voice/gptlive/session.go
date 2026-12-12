@@ -511,7 +511,7 @@ func (s *session) responseTerminal(delegationID string, failed bool, code string
 		return
 	}
 	if continueResponse {
-		if err := s.send(responseCreate{Type: evResponseCreate}); err != nil {
+		if err := s.send(responseCreate{Type: evResponseCreate}); err != nil && s.ctx.Err() == nil {
 			s.finish(err)
 		}
 	}
@@ -1143,7 +1143,9 @@ func (s *session) sendContext(parent context.Context, event any) error {
 		err = ctx.Err()
 	}
 	if err != nil {
-		s.finish(err)
+		if s.ctx.Err() == nil {
+			s.finish(err)
+		}
 		if ctx.Err() != nil {
 			return errors.Join(ctx.Err(), err)
 		}
@@ -1377,14 +1379,19 @@ func encodePCM(samples []int16) string {
 	return base64.StdEncoding.EncodeToString(bytes)
 }
 
-func (s *session) send(event any) error { return s.sendContext(s.ctx, event) }
+// Session cancellation stops new writes; an in-flight internal write may
+// finish so Close can send the protocol close on the same connection.
+func (s *session) send(event any) error { return s.sendContext(context.Background(), event) }
 
 func (s *session) trySendCloseFor(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
 	select {
 	case s.writer <- struct{}{}:
 		defer func() { <-s.writer }()
-	default:
-		return errors.New("gptlive: socket writer is busy")
+	case <-timer.C:
+		return fmt.Errorf("gptlive: waiting for socket writer: %w", context.DeadlineExceeded)
 	}
 	s.mu.Lock()
 	closed := s.closed
@@ -1392,7 +1399,7 @@ func (s *session) trySendCloseFor(timeout time.Duration) error {
 	if closed {
 		return ErrClosed
 	}
-	_ = s.conn.SetWriteDeadline(time.Now().Add(timeout))
+	_ = s.conn.SetWriteDeadline(deadline)
 	return s.conn.WriteJSON(simpleEvent{Type: evSessionClose})
 }
 

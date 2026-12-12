@@ -69,6 +69,7 @@
                 <code>{write.name}</code>
                 {#if write.target}<span class="voice-target">{write.target}</span>{/if}
                 <span class={`voice-status ${write.status}`}>{write.status}</span>
+                {#if write.reason}<span class="voice-reason">{write.reason}</span>{/if}
               </p>
               {#if write.link}
                 <p class="voice-act-link">

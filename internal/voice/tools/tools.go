@@ -4,12 +4,14 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
@@ -60,9 +62,11 @@ type Config struct {
 	Store     Store
 	State     StateReader
 	Summarize func(ctx context.Context, sessionID, transcript string) (string, error)
-	Speak     Speaker
-	GitHub    GitHub
-	Clock     func() time.Time
+	// ProjectKeys returns the latest snapshot of Dispatch project keys.
+	ProjectKeys func() []string
+	Speak       Speaker
+	GitHub      GitHub
+	Clock       func() time.Time
 }
 
 // Records reads the Dispatch record.
@@ -71,6 +75,7 @@ type Records interface {
 	Read(context.Context, string) (dispatch.Item, error)
 	Issue(context.Context, string) (*dispatch.Issue, error)
 	RoleHolders(context.Context, string) ([]dispatch.RoleHolder, error)
+	People(context.Context, string) ([]dispatch.Person, error)
 }
 
 // Writer changes the Dispatch record.
@@ -98,7 +103,7 @@ type Store interface {
 	SegmentsBetween(string, time.Time, time.Time) ([]transcribe.Segment, error)
 	PastMeetings(string, int) ([]storage.PastMeeting, error)
 	AddVoiceItem(storage.VoiceItem) (int64, bool, error)
-	SetVoiceItem(int64, string, string) error
+	SetVoiceItem(int64, *storage.VoiceItemUpdate) error
 	SetVoiceItemText(int64, string) error
 	VoiceItems(string) ([]storage.VoiceItem, error)
 }
@@ -117,7 +122,7 @@ type StateReader interface {
 
 // Speaker reads one sentence to the room.
 type Speaker interface {
-	Say(context.Context, string) (time.Time, error)
+	Say(context.Context, string) (monoclock.Stamp, error)
 }
 
 // GitHub reads one GitHub path through the airlock.
@@ -127,9 +132,12 @@ type GitHub interface {
 
 // ActHooks lets the loop control a read-back act.
 type ActHooks struct {
+	Context        context.Context
+	ErrorSound     func(sessionID, actID string)
 	HoldVoiceAudio func(bool)
 	OwnSpeech      func(text string)
 	Tell           func(context.Context, string) error
+	Timing         func(event, sessionID, actID string, at monoclock.Stamp)
 }
 
 type handler struct {
@@ -153,6 +161,13 @@ type Set struct {
 	exchangeActs map[exchangeKey]int
 	hourActs     []time.Time
 	sending      int
+	acts         []Act
+	actHooks     map[string]ActHooks
+	actCancelled map[string]bool
+	activeAct    *runningAct
+	actRunning   bool
+	actAfter     func(time.Duration) <-chan time.Time
+	actConfig    *Config
 }
 
 // New returns the S1 read functions configured with their dependencies.
@@ -163,7 +178,10 @@ func New(cfg *Config) *Set {
 	set := &Set{
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
 		actNumbers: make(map[string]int), exchangeActs: make(map[exchangeKey]int),
-		clock: cfg.Clock,
+		actHooks: make(map[string]ActHooks), actCancelled: make(map[string]bool),
+		actAfter:  time.After,
+		clock:     cfg.Clock,
+		actConfig: cfg,
 	}
 	if set.clock == nil {
 		set.clock = time.Now
@@ -172,6 +190,7 @@ func New(cfg *Config) *Set {
 	registerTranscriptHandlers(set, cfg)
 	registerStateHandler(set, cfg)
 	registerAgentHandlers(set, cfg)
+	registerActHandlers(set, cfg)
 	return set
 }
 
@@ -180,6 +199,13 @@ func (s *Set) Functions() []Function {
 	functions := make(map[string]Function, len(s.handlers))
 	for _, handler := range s.handlers {
 		function := handler.function
+		if function.Name == "file_issue" && s.actConfig != nil {
+			var keys []string
+			if s.actConfig.ProjectKeys != nil {
+				keys = s.actConfig.ProjectKeys()
+			}
+			function.Description += " " + projectKeyInstructions(keys)
+		}
 		if function.Name != "" {
 			functions[function.Name] = function
 		}
@@ -197,6 +223,15 @@ func (s *Set) Functions() []Function {
 //nolint:gocritic // hugeParam: K2 passes Call by value
 func (s *Set) Run(ctx context.Context, call Call) Result {
 	if err := ctx.Err(); err != nil {
+		s.mu.Lock()
+		handler, ok := s.handlers[call.Name]
+		if ok && handler.function.Writes {
+			call.act = s.nextAct(call.SessionID)
+			result := s.recordRejected(&call, Result{Status: StatusCancelled})
+			s.mu.Unlock()
+			return result
+		}
+		s.mu.Unlock()
 		return Result{Status: StatusCancelled}
 	}
 
@@ -206,12 +241,31 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		s.mu.Unlock()
 		return Result{Status: StatusError}
 	}
-	if call.Name == "ask_agent" || call.Name == "tell_agent" {
-		if !s.reserveActLocked(call.SessionID, call.Exchange) {
-			s.mu.Unlock()
-			return refusedResult("The act limit is five per exchange and thirty per hour.")
-		}
+	if handler.function.Writes {
 		call.act = s.nextAct(call.SessionID)
+		if !s.reserveActLocked(call.SessionID, call.Exchange) {
+			result := refusedResult("The act limit is five per exchange and thirty per hour.")
+			result = s.recordRejected(&call, result)
+			s.mu.Unlock()
+			return result
+		}
+	}
+	// Admit held writes and record them under the same lock that allocates
+	// their IDs, so concurrent calls enter the runner in allocation order.
+	if handler.function.Writes && call.Name != "ask_agent" && call.Name != "tell_agent" {
+		result := handler.run(ctx, &call)
+		if result.Status != StatusHeld {
+			result = s.recordRejected(&call, result)
+		}
+		if result.Status == StatusHeld && s.actConfig.Speak != nil {
+			s.actHooks[call.ID] = s.hooks
+			if !s.actRunning {
+				s.actRunning = true
+				go s.runActs()
+			}
+		}
+		s.mu.Unlock()
+		return result
 	}
 	callCtx, cancel := context.WithCancel(ctx)
 	running := &runningCall{cancel: cancel}
@@ -233,11 +287,63 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 	return result
 }
 
-// Heard gives the act runner one room word. Acts are added in S4-3.
-func (*Set) Heard(string, time.Time) {}
+// recordRejected retains attempts that did not reach the held-write queue.
+func (s *Set) recordRejected(call *Call, result Result) Result {
+	if call.SessionID == "" || s.actConfig.Store == nil {
+		return result
+	}
+	at := call.At
+	if at.IsZero() {
+		at = s.clock()
+	}
+	kind := "write"
+	if call.Name == "ask_agent" || call.Name == "tell_agent" {
+		kind = "message"
+	}
+	arguments := string(call.Args)
+	_, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{
+		SessionID: call.SessionID, Exchange: call.Exchange, At: at, Kind: kind,
+		Name: call.Name, Act: call.act, Status: string(result.Status), Arguments: &arguments,
+	})
+	if err != nil {
+		return errorResult(err)
+	}
+	if !inserted {
+		return errorResult(errors.New("the refused write was not recorded"))
+	}
+	return result
+}
 
-// Busy reports whether an act is active. Acts are added in S4-3.
-func (*Set) Busy() bool { return false }
+// Heard reports a room word with its capture time to the active act.
+func (s *Set) Heard(text string, spokenAt time.Time) {
+	if !containsCancel(text) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.activeAct
+	if a == nil || a.executing {
+		return
+	}
+	if a.ended.IsZero() {
+		a.pending = append(a.pending, spokenAt)
+		return
+	}
+	if !spokenAt.Before(a.ended) && !spokenAt.After(a.ended.Add(10*time.Second)) {
+		a.cancelled = true
+		select {
+		case a.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Busy reports whether an act is queued or active.
+func (s *Set) Busy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.actRunning
+}
 
 // Sending reports whether an Envoy send is awaiting its message record.
 func (s *Set) Sending() bool {
@@ -253,10 +359,19 @@ func (s *Set) SetActHooks(hooks ActHooks) {
 	s.hooks = hooks
 }
 
-// Cancel stops a running function call. Queued acts are added in S4-3.
+// Cancel withdraws a function call or a write that has not run.
 func (s *Set) Cancel(callID string) {
 	s.mu.Lock()
 	running := s.calls[callID]
+	if a := s.activeAct; a != nil && a.id == callID && !a.executing {
+		a.cancelled = true
+		select {
+		case a.wake <- struct{}{}:
+		default:
+		}
+	} else if _, ok := s.actHooks[callID]; ok {
+		s.actCancelled[callID] = true
+	}
 	s.mu.Unlock()
 	if running != nil {
 		running.cancel()

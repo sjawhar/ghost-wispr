@@ -2,7 +2,9 @@ package gptlive
 
 import (
 	"context"
+	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,6 +12,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // A slow successful close write and local teardown must share the same budget
@@ -80,4 +83,123 @@ func (c *delayedCloseWrite) Write(data []byte) (int, error) {
 		time.Sleep(90 * time.Millisecond)
 	}
 	return c.Conn.Write(data)
+}
+
+// Hold response.create after the bytes reach the server but before the
+// writer releases its slot. Close must serialize session.close after it.
+func TestCloseWaitsForInFlightResponseWrite(t *testing.T) {
+	server := gptlivetest.NewServer(t)
+	v, err := New(Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var socket *closeAfterWrite
+	v.dialer.NetDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		socket = &closeAfterWrite{Conn: conn, written: make(chan struct{}), release: make(chan struct{})}
+		return socket, nil
+	}
+	output := audio.NewOutput(audio.OutputConfig{})
+	t.Cleanup(func() { _ = output.Close() })
+	opened := make(chan voice.Conversation, 1)
+	go func() {
+		conversation, openErr := v.Open(context.Background(), &voice.Start{Out: output, Functions: []tools.Function{{Name: "dispatch_read"}}})
+		if openErr != nil {
+			t.Error(openErr)
+		}
+		opened <- conversation
+	}()
+	conn := server.Connection(t)
+	conn.Start(t)
+	conversation := <-opened
+	if conversation == nil {
+		t.Fatal("Open returned no conversation")
+	}
+	s := conversation.(*session)
+	release := sync.OnceFunc(func() { close(socket.release) })
+	t.Cleanup(release)
+	conn.DelegationCreated("delegation", "response")
+	conn.ResponseCreated("delegation", "response")
+	conn.FunctionCall("delegation", "call", "dispatch_read", []byte(`{}`))
+	lifecycleEvent(t, s, voice.Call)
+	if err := s.Answer(context.Background(), "call", tools.Result{Output: "result"}); err != nil {
+		t.Fatal(err)
+	}
+	conn.Expect(t, gptlivetest.ResponseItemCreate)
+	socket.armed.Store(true)
+	conn.ResponseCompleted("delegation")
+	conn.Expect(t, gptlivetest.ResponseCreate)
+	<-socket.written
+	done := make(chan error, 1)
+	go func() { done <- s.Close() }()
+	<-s.ctx.Done()
+	select {
+	case err := <-done:
+		t.Fatalf("Close returned while the response writer held the socket: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	release()
+	conn.Expect(t, gptlivetest.SessionClose)
+	conn.SessionClosed()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not finish after the response write and acknowledgement")
+	}
+}
+
+func TestCloseReportsWriterThatDoesNotFinish(t *testing.T) {
+	s, conn, socket := openSecondReviewSocket(t)
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	entered := make(chan struct{}, 1)
+	socket.mu.Lock()
+	socket.gate, socket.entered = gate, entered
+	socket.mu.Unlock()
+	written := make(chan error, 1)
+	go func() { written <- s.Context(context.Background(), "in flight") }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("write did not reach the transport")
+	}
+	if err := s.Close(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close with a stuck writer = %v, want deadline exceeded", err)
+	}
+	select {
+	case <-conn.Done():
+	case <-time.After(time.Second):
+		t.Fatal("Close did not close the stuck transport")
+	}
+	select {
+	case err := <-written:
+		if err == nil {
+			t.Fatal("stuck write succeeded after the transport closed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stuck write did not end when the transport closed")
+	}
+}
+
+type closeAfterWrite struct {
+	net.Conn
+	armed   atomic.Bool
+	written chan struct{}
+	release chan struct{}
+}
+
+func (c *closeAfterWrite) Write(data []byte) (int, error) {
+	n, err := c.Conn.Write(data)
+	if c.armed.CompareAndSwap(true, false) {
+		close(c.written)
+		<-c.release
+	}
+	return n, err
 }

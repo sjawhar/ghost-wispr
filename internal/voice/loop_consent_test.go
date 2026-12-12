@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"sync"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
 // The tests here carry the names of c-tap's and c-wake's checks in
@@ -143,6 +146,63 @@ func TestNoFunctionRunsAfterAPause(t *testing.T) {
 			eventually(t, "the late call's row", func() bool { return len(r.rec.rows("call")) == 1 })
 			if row := r.rec.rows("call")[0]; row.Status != "refused" || row.Text != refusedPaused {
 				t.Errorf("the late call's row reads %q (%q), want refused (%q)", row.Status, row.Text, refusedPaused)
+			}
+			c.endEvents()
+		})
+	}
+}
+
+func TestLateWriteCallsKeepArgumentsWithoutRunning(t *testing.T) {
+	cases := []struct {
+		name, arguments string
+		write           bool
+	}{
+		{"file_issue", ` {"project":"Smoke","title":"bridge","extra":1} `, true},
+		{"comment", `{"body":"unfinished"`, true},
+		{"ask_person", "", true},
+		{"put_notes", `{"issue":"ABC-1"}`, true},
+		{"undo", `{"act":"a1"}`, true},
+		{"ask_agent", `{"target":"worker","text":"status"}`, true},
+		{"tell_agent", `{"target":"worker","text":"done"}`, true},
+		{"dispatch_read", `{"ref":"dispatch://ABC-1"}`, false},
+	}
+	for _, lc := range lifecycles {
+		t.Run(lc.name, func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.tools.mu.Lock()
+			for _, tc := range cases {
+				r.tools.function = append(r.tools.function, tools.Function{Name: tc.name, Writes: tc.write})
+			}
+			r.tools.mu.Unlock()
+			r.voice.lingers = true
+			c := r.wake("what is happening?")
+			r.closeGate()
+			eventually(t, "the session to close", c.isClosed)
+			for _, tc := range cases {
+				if !c.send(TalkEvent{Kind: Call, Call: tools.Call{ID: tc.name, Name: tc.name, Args: json.RawMessage(tc.arguments)}, HandedAt: r.clock.Now()}) {
+					t.Fatalf("the loop did not take late call %s", tc.name)
+				}
+			}
+			c.barrier(t)
+			eventually(t, "the late call rows", func() bool { return len(r.rec.rows("call")) == len(cases) })
+			byName := map[string]storage.VoiceItem{}
+			for _, row := range r.rec.rows("call") {
+				byName[row.Name] = row
+			}
+			for _, tc := range cases {
+				row, ok := byName[tc.name]
+				switch {
+				case !ok || row.Status != string(tools.StatusRefused):
+					t.Errorf("%s: refused call missing: %+v", tc.name, row)
+				case tc.write && (row.Arguments == nil || *row.Arguments != tc.arguments):
+					t.Errorf("%s: arguments = %v, want %q", tc.name, row.Arguments, tc.arguments)
+				case !tc.write && row.Arguments != nil:
+					t.Errorf("%s: nonwrite arguments should not be recorded", tc.name)
+				}
+			}
+			never(t, "a function ran after the pause", 100*time.Millisecond, func() bool { return len(r.tools.runsNow()) > 0 })
+			if a := c.answersNow(); len(a) != 0 {
+				t.Errorf("answered %+v after the pause", a)
 			}
 			c.endEvents()
 		})

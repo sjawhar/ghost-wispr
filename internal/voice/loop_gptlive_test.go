@@ -327,6 +327,7 @@ type liveRig struct {
 	out          *audio.Output
 	tap          *voice.Tap
 	tools        *liveTools
+	actTools     voice.Tools
 	rec          voice.Recorder
 	waiting      voice.WaitingLight
 	l            *voice.Loop
@@ -372,9 +373,13 @@ func newLiveRig(t *testing.T, change func(*liveRig)) *liveRig {
 		defer r.mu.Unlock()
 		r.speeches = append(r.speeches, e)
 	}))
+	configuredTools := voice.Tools(r.tools)
+	if r.actTools != nil {
+		configuredTools = r.actTools
+	}
 	r.l = voice.NewLoopOn(&voice.LoopConfig{
 		Voice:    func() (voice.Voice, error) { return liveVoice{Voice: v, r: r}, nil },
-		Tools:    r.tools,
+		Tools:    configuredTools,
 		Recorder: r.rec,
 		Waiting:  r.waiting,
 		Red:      func() bool { return true },

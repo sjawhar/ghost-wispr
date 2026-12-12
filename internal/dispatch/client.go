@@ -1,8 +1,5 @@
-// Package dispatch reads a Dispatch server's issue record: full-text search,
-// one issue with its claim, an issue's events newest first, and an issue's
-// documents. It writes nothing. Every call carries the unit's bearer token
-// (GHOST_WISPR_DISPATCH_TOKEN), a token with no scope, which these routes
-// accept.
+// Package dispatch reads and writes a Dispatch server's records using the
+// unit's bearer token. Writes also name the unit's current Envoy session.
 package dispatch
 
 import (
@@ -39,10 +36,11 @@ const maxAnswerBytes = 8 << 20
 
 // Client calls one Dispatch server.
 type Client struct {
-	base      *url.URL
-	token     string
-	userAgent string
-	http      *http.Client
+	base        *url.URL
+	token       string
+	userAgent   string
+	http        *http.Client
+	actorSource func() string
 }
 
 // NewClient returns a client for the server at baseURL (scheme and host, such
@@ -116,6 +114,29 @@ func (c *Client) Projects(ctx context.Context) ([]string, error) {
 		keys = append(keys, project.Key)
 	}
 	return keys, nil
+}
+
+// People matches names and emails case-insensitively. A person without a name
+// matches the email's local part or the complete email, not its domain alone.
+func (c *Client) People(ctx context.Context, query string) ([]Person, error) {
+	var people []Person
+	if err := c.get(ctx, "people", "/api/v1/people", nil, &people); err != nil {
+		return nil, err
+	}
+	query = strings.ToLower(strings.TrimSpace(query))
+	matches := make([]Person, 0)
+	for _, person := range people {
+		email := strings.ToLower(person.Email)
+		if person.Name == "" {
+			local, _, _ := strings.Cut(email, "@")
+			if strings.Contains(local, query) || email == query {
+				matches = append(matches, person)
+			}
+		} else if strings.Contains(strings.ToLower(person.Name), query) || strings.Contains(email, query) {
+			matches = append(matches, person)
+		}
+	}
+	return matches, nil
 }
 
 // Search runs Dispatch's normal search, words and meaning, and returns up to
@@ -341,6 +362,17 @@ func NormalizeIssueKey(key string) (string, error) {
 	return strings.ToUpper(key), nil
 }
 
+// setHeaders sets the headers every call carries: the bearer token, the JSON
+// Accept and the client's User-Agent. An empty User-Agent header would send
+// none at all; with no header Go sends its default.
+func (c *Client) setHeaders(request *http.Request) {
+	request.Header.Set("Authorization", "Bearer "+c.token)
+	request.Header.Set("Accept", "application/json")
+	if c.userAgent != "" {
+		request.Header.Set("User-Agent", c.userAgent)
+	}
+}
+
 // get reads path into into. Its errors name route, never path. The status
 // is read before the body: an answer that is no success is an APIError even
 // when its body never comes (a 503 whose body stalls to the call's end), so
@@ -352,13 +384,7 @@ func (c *Client) get(ctx context.Context, route, path string, params url.Values,
 	if err != nil {
 		return fmt.Errorf("dispatch: build the %s call: %w", route, withoutURL(err))
 	}
-	request.Header.Set("Authorization", "Bearer "+c.token)
-	request.Header.Set("Accept", "application/json")
-	// An empty User-Agent header would send none at all; with no header Go
-	// sends its default.
-	if c.userAgent != "" {
-		request.Header.Set("User-Agent", c.userAgent)
-	}
+	c.setHeaders(request)
 	response, err := c.http.Do(request)
 	if err != nil {
 		return fmt.Errorf("%w: %s: %w", ErrUnreachable, route, withoutURL(err))

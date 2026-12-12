@@ -21,13 +21,25 @@ type VoiceItem struct {
 	Name        string
 	Act         string
 	Status      string
+	Reason      string
 	Target      string
 	Link        string
 	Text        string
+	Arguments   *string
 	EventID     string
 	ReplyTo     *int64
 	Held        bool
 	AnnouncedAt *time.Time
+}
+
+// VoiceItemUpdate changes only nonempty fields of a record row.
+type VoiceItemUpdate struct {
+	Status  string
+	Link    string
+	Reason  string
+	Text    string
+	Target  string
+	EventID string
 }
 
 // voiceItemKinds are the kinds of row the record keeps: what the room said
@@ -40,7 +52,7 @@ var voiceItemKinds = []string{"heard", "said", "call", "write", "message", "repl
 // by the voice, which a segment deletion erases (eraseQuestionsHeardIn).
 func spokenKind(kind string) bool { return kind == "heard" || kind == "said" }
 
-const voiceItemColumns = `id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, announced_at`
+const voiceItemColumns = `id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, announced_at, reason, arguments`
 
 const voiceRecordSchema = `(
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -58,6 +70,8 @@ const voiceRecordSchema = `(
 	text TEXT,
 	event_id TEXT,
 	reply_to INTEGER,
+	reason TEXT,
+	arguments TEXT,
 	held INTEGER NOT NULL DEFAULT 0,
 	announced_at TEXT
 )`
@@ -111,16 +125,20 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 		return 0, false, fmt.Errorf("%s: it has no heard span, so no segment deletion could find it", what)
 	}
 	from, to := optionalTime(item.HeardFrom), optionalTime(item.HeardTo)
+	var arguments any
+	if item.Kind == "write" || item.Kind == "message" || item.Kind == "call" {
+		arguments = item.Arguments
+	}
 	// One statement: a deletion commits wholly before it or after it.
-	result, err := s.db.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held)
+	result, err := s.db.Exec(`INSERT INTO voice_record(session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text, event_id, reply_to, held, reason, arguments)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END
+		       CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND status = 'active') THEN 1 ELSE 0 END, ?, ?
 		WHERE (NOT ? OR NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = ? AND heard_from <= ? AND heard_to >= ?))
 		  AND (? != 'reply' OR ? = '' OR NOT EXISTS (SELECT 1 FROM voice_reply_erasures WHERE event_id = ?))
 		ON CONFLICT DO NOTHING`,
 		item.SessionID, item.Exchange, questionTime(item.At), from, to, item.Kind,
 		optionalText(item.Name), optionalText(item.Act), optionalText(item.Status), optionalText(item.Target), optionalText(item.Link),
-		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held, item.SessionID,
+		optionalText(item.Text), optionalText(item.EventID), item.ReplyTo, item.Held, item.SessionID, optionalText(item.Reason), arguments,
 		spoken, item.SessionID, to, from, item.Kind, item.EventID, item.EventID)
 	if err != nil {
 		return 0, false, fmt.Errorf("%s: %w", what, err)
@@ -147,10 +165,13 @@ func (s *SQLiteStore) AddVoiceItem(item VoiceItem) (int64, bool, error) {
 	return reply.ID, false, nil
 }
 
-// SetVoiceItem sets row id's status, and its link when link is not empty: a
-// status set with no link keeps the link the row has.
-func (s *SQLiteStore) SetVoiceItem(id int64, status, link string) error {
-	result, err := s.db.Exec(`UPDATE voice_record SET status = ?, link = COALESCE(?, link) WHERE id = ?`, optionalText(status), optionalText(link), id)
+// SetVoiceItem updates nonempty fields; only writes and messages can change
+// text or reason, and only messages can change their target or event ID.
+func (s *SQLiteStore) SetVoiceItem(id int64, u *VoiceItemUpdate) error {
+	if u == nil {
+		return errors.New("set voice record: nil update")
+	}
+	result, err := s.db.Exec(`UPDATE voice_record SET status = COALESCE(?, status), link = COALESCE(?, link), reason = COALESCE(?, reason), text = COALESCE(?, text), target = COALESCE(?, target), event_id = COALESCE(?, event_id) WHERE id = ? AND ((? = '' AND ? = '') OR kind IN ('write', 'message')) AND ((? = '' AND ? = '') OR kind = 'message')`, optionalText(u.Status), optionalText(u.Link), optionalText(u.Reason), optionalText(u.Text), optionalText(u.Target), optionalText(u.EventID), id, u.Reason, u.Text, u.Target, u.EventID)
 	if err != nil {
 		return fmt.Errorf("set voice record row %d: %w", id, err)
 	}
@@ -171,7 +192,7 @@ func (s *SQLiteStore) SetVoiceItemText(id int64, text string) error {
 func (s *SQLiteStore) VoiceItems(sessionID string) ([]VoiceItem, error) {
 	rows, err := s.db.Query(`SELECT id, session_id, exchange, at, heard_from, heard_to, kind, name, act, status, target, link, text,
 		COALESCE(event_id, (SELECT event_id FROM voice_reply_duplicate_events WHERE voice_record_id = voice_record.id)),
-		reply_to, held, announced_at FROM voice_record WHERE session_id = ? ORDER BY exchange, at, id`, sessionID)
+		reply_to, held, announced_at, reason, arguments FROM voice_record WHERE session_id = ? ORDER BY exchange, at, id`, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("list the voice record of session %s: %w", sessionID, err)
 	}
@@ -265,9 +286,9 @@ func (s *SQLiteStore) VoiceReplyByEvent(eventID string) (VoiceItem, bool, error)
 func scanVoiceItem(row interface{ Scan(...any) error }) (VoiceItem, error) {
 	var item VoiceItem
 	var at string
-	var heardFrom, heardTo, announcedAt, name, act, status, target, link, text, eventID sql.NullString
+	var heardFrom, heardTo, announcedAt, name, act, status, target, link, text, eventID, reason, arguments sql.NullString
 	var replyTo sql.NullInt64
-	if err := row.Scan(&item.ID, &item.SessionID, &item.Exchange, &at, &heardFrom, &heardTo, &item.Kind, &name, &act, &status, &target, &link, &text, &eventID, &replyTo, &item.Held, &announcedAt); err != nil {
+	if err := row.Scan(&item.ID, &item.SessionID, &item.Exchange, &at, &heardFrom, &heardTo, &item.Kind, &name, &act, &status, &target, &link, &text, &eventID, &replyTo, &item.Held, &announcedAt, &reason, &arguments); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return VoiceItem{}, err
 		}
@@ -292,6 +313,10 @@ func scanVoiceItem(row interface{ Scan(...any) error }) (VoiceItem, error) {
 	}
 	item.Name, item.Act, item.Status, item.Target = name.String, act.String, status.String, target.String
 	item.Link, item.Text, item.EventID = link.String, text.String, eventID.String
+	item.Reason = reason.String
+	if arguments.Valid {
+		item.Arguments = &arguments.String
+	}
 	if replyTo.Valid {
 		item.ReplyTo = &replyTo.Int64
 	}

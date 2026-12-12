@@ -99,15 +99,16 @@ type phrase struct {
 	words []string // normalised
 }
 
-// openers are words a call may start with before the phrase.
-var openers = map[string]bool{"hey": true, "hi": true, "ok": true, "okay": true, "so": true, "um": true, "uh": true, "and": true}
+// openers are words a call may start with before the phrase. "high" is how Deepgram writes the
+// greeting "Hi" (the office Pi's transcript run of 2026-12-08, dispatch://INFRA-7461).
+var openers = map[string]bool{"hey": true, "hi": true, "high": true, "ok": true, "okay": true, "so": true, "um": true, "uh": true, "and": true}
 
 // addressOpeners are the openers that address someone: after one, a sound-alike spelling that
 // closes its sentence ("Hey, Whisper.") is said to Wispr, so it is a call whatever follows
 // (dispatch://INFRA-4592 R4). Without one, "Whisper." needs a call word next: the office's
 // "Whisper. No. Oh, yeah," of 2026-11-27 was no call, and the Supervisor holds such a final for a
 // request (internal/voice, misheardHold).
-var addressOpeners = map[string]bool{"hey": true, "hi": true, "ok": true, "okay": true}
+var addressOpeners = map[string]bool{"hey": true, "hi": true, "high": true, "ok": true, "okay": true}
 
 // soundsLike lists the spellings Deepgram gives the name when it does not
 // write it as configured, "Lispr" among them on 2026-11-21. They count only
@@ -132,13 +133,15 @@ var commaOnly = map[string]bool{"lispr": true}
 var keytermsLike = map[string]string{"wispr": "Whisper"}
 
 // callWords may follow a sound-alike spelling of the name in a call: the words a question puts
-// first, and the verbs of the requests Wispr takes.
+// first, and the verbs of the requests Wispr takes, with "summarizing" and "summarising", as
+// Deepgram writes "summarize infra" (the run of 2026-12-08).
 var callWords = map[string]bool{
 	"what": true, "what's": true, "whats": true, "who": true, "who's": true, "where": true, "when": true,
 	"why": true, "how": true, "is": true, "are": true, "can": true, "could": true, "would": true, "will": true,
 	"tell": true, "go": true, "stop": true, "please": true, "do": true, "does": true, "did": true,
 	"any": true, "give": true, "read": true, "ask": true, "find": true, "be": true, "never": true,
 	"which": true, "has": true, "have": true, "should": true, "summarize": true, "summarise": true,
+	"summarizing": true, "summarising": true,
 	"remind": true, "list": true, "check": true, "note": true, "post": true, "send": true, "show": true,
 }
 

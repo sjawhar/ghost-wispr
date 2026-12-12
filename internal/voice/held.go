@@ -334,7 +334,7 @@ func (l *Loop) signalHeldLocked(sessionID string, sound bool) {
 			l.mu.Lock()
 			defer l.unlock()
 			l.timingLocked("answer_chime", sessionID, at)
-		}, l.cfg.Red, sessionID)
+		}, l.cfg.Red, sessionID, nil)
 	}
 	l.timingLocked("answer_ready", sessionID, monoclock.Now())
 	l.notifyLocked(EventAnswerReady, sessionID)
