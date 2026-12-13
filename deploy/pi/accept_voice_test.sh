@@ -1052,6 +1052,19 @@ def write_act(kind, start, end):
         sessions_state(open_write)
         write("session-1.wav", "synthetic audio")
         write("active-session", "session-1\n")
+        emit(kind="ws", due=start + 10, event={"type": "session_started", "session_id": "session-1"})
+        if "audit-no-active" in SCENARIO:
+            def end_write(sessions):
+                next(s for s in sessions if s["id"] == "session-1")["ends_at"] = now_ms()
+            sessions_state(end_write)
+            os.remove(spath("active-session"))
+        if "audit-foreign-active" in SCENARIO:
+            def foreign(sessions):
+                sessions.append({"id": "foreign-2", "started_at": iso(start), "ends_at": None, "segments": [], "test": True})
+            sessions_state(foreign)
+            write("foreign-2.wav", "unrelated synthetic audio")
+            write("active-session", "foreign-2\n")
+            emit(kind="ws", due=start + 20, event={"type": "session_started", "session_id": "foreign-2"})
         # The fake records the test span it actually opened. An ordinary span
         # also emits lifecycle notifications, as the recorder does.
         span = read("span").strip()
@@ -2519,6 +2532,8 @@ def curl(args):
         return answer(200, sorted(tasks.values(), key=lambda task: task["asked_at"]))
     if method == "GET" and path.endswith("/voice-record"):
         if "write-acts" in SCENARIO:
+            if "audit-keep-record-fail" in SCENARIO and level() != "recording":
+                return answer(503, {"error": "record temporarily unavailable"})
             return answer(200, [{"session_id": "session-1", "exchange": 1, "writes": write_rows()}])
         messages = [] if "agent-no-row" in SCENARIO else [{"name": "ask_agent", "target": "probe-session"}]
         replies = [{"text": "The fictional bridge is ready.", "held": True}, {"text": "The fictional bridge has new information.", "held": True}]
@@ -2794,6 +2809,10 @@ def echo_api(method, path, body, answer):
                   for s in seeded() if s["started_at"][:10] == query.get("date")]
         if query.get("include_discarded") != "true":
             listed = [s for s in listed if s["status"] != "discarded"]
+        if "audit-null-owned" in SCENARIO and read("write-session-kind"):
+            return answer(200, "null")
+        if "audit-omit-owned" in SCENARIO and read("write-session-kind"):
+            listed = [s for s in listed if s["id"] != "session-1"]
         return answer(200, listed)
     session_id = path.rsplit("/", 1)[1]
     if method == "GET":
@@ -2801,7 +2820,10 @@ def echo_api(method, path, body, answer):
             if s["id"] == session_id:
                 status = session_status(s, t)
                 log_to("session-reads.log", "%s %s" % (session_id, status))
-                return answer(200, {"session": {"id": s["id"], "started_at": s["started_at"], "status": status, "test_session": s.get("test", False)}, "segments": s["segments"]})
+                segments = list(s["segments"])
+                if "slow-session-end" in SCENARIO and status == "ended":
+                    segments.append({"text": "final delayed transcript"})
+                return answer(200, {"session": {"id": s["id"], "started_at": s["started_at"], "status": status, "test_session": s.get("test", False)}, "segments": segments})
         return answer(404, {"error": "get session: not found"})
     if method == "DELETE":
         def delete(sessions):
@@ -3871,6 +3893,13 @@ launch write-empty-comments 'write-acts,write-empty-comments' '' -- "${write_arg
 launch write-no-control-comment 'write-acts,write-no-control-comment' '' -- "${write_args[@]}"
 launch write-no-test-sessions 'write-acts,no-test-sessions' '' -- "${write_args[@]}"
 launch write-no-exchange 'write-acts,write-no-exchange' '' -- "${write_args[@]}"
+launch audit-omit 'write-acts,audit-omit-owned' '' -- "${write_args[@]}"
+launch audit-null 'write-acts,audit-null-owned' '' -- "${write_args[@]}"
+launch audit-ended 'write-acts,write-no-exchange,audit-no-active' '' -- "${write_args[@]}"
+launch audit-foreign 'write-acts,write-no-exchange,audit-no-active,audit-foreign-active' '' -- "${write_args[@]}"
+launch audit-keep-slow 'write-acts,slow-session-end' '' -- "${write_args[@]}" --keep
+launch audit-keep-error 'write-acts,audit-keep-record-fail' '' -- "${write_args[@]}" --keep
+launch audit-no-keep-error 'write-acts,audit-keep-record-fail' '' -- "${write_args[@]}"
 for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused no-failure-chime no-failure-sentence foreign-failure; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
@@ -3912,6 +3941,37 @@ for name in write-pass write-confirmation-question write-wrong-title write-no-ex
 done
 expect_rc write-no-exchange 2
 expect_line write-no-exchange 'UNKNOWN: write-acts: no voice exchange event'
+for name in audit-omit audit-null audit-no-keep-error; do
+  expect_rc "$name" 0
+done
+for name in audit-ended audit-foreign; do
+  expect_rc "$name" 2
+done
+expect_rc audit-keep-slow 0
+for name in audit-omit audit-null audit-ended audit-foreign audit-keep-slow audit-no-keep-error; do
+  [[ -s $root/$name/state/deleted.log ]] && grep -Fxq session-1 "$root/$name/state/deleted.log" \
+    || check_failed "$name: the known test session was not deleted"
+  [[ ! -e $root/$name/state/session-1.wav ]] || check_failed "$name: the known test session's WAV remains"
+  [[ -s $root/$name/state/sessions.json ]] && jq -e 'any(.[]; .id == "earlier-1") and all(.[]; .id != "session-1")' "$root/$name/state/sessions.json" >/dev/null \
+    || check_failed "$name: the earlier session did not remain, or the known session survived"
+done
+[[ -s $root/audit-foreign/state/foreign-2.wav ]] &&
+  jq -e 'any(.[]; .id == "foreign-2")' "$root/audit-foreign/state/sessions.json" >/dev/null &&
+  ! grep -Fxq foreign-2 "$root/audit-foreign/state/deleted.log" \
+  || check_failed 'audit-foreign: cleanup deleted or lost the unrelated active test session'
+files=("$root/audit-keep-slow/tmp/"*/write-session-session-1.json)
+[[ -f ${files[0]} ]] &&
+  jq -e '.session.status == "ended" and any(.segments[]; .text == "final delayed transcript")' "${files[0]}" >/dev/null \
+  || check_failed 'audit-keep-slow: the saved session lacks finalized state or final transcript'
+expect_rc audit-keep-error 1
+[[ -s $root/audit-keep-error/state/session-1.wav ]] &&
+  jq -e 'any(.[]; .id == "session-1")' "$root/audit-keep-error/state/sessions.json" >/dev/null &&
+  [[ ! -s $root/audit-keep-error/state/deleted.log ]] \
+  || check_failed 'audit-keep-error: failed retained evidence did not leave the session and WAV for recovery'
+expect_line audit-keep-error 'curl --request DELETE http://127.0.0.1:8080/api/sessions/session-1'
+for name in audit-omit audit-null audit-ended audit-foreign audit-keep-slow audit-keep-error audit-no-keep-error; do
+  expect_restored "$name"
+done
 expect_rc write-keep 0
 expect_rc write-keep-fail 1
 for name in write-keep write-keep-fail; do
@@ -4122,7 +4182,7 @@ if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
     printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'write-acts acceptance test: 39 cases checked\n'
+  printf 'write-acts acceptance test: 46 cases checked\n'
   exit 0
 fi
 

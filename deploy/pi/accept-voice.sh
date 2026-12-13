@@ -191,8 +191,9 @@ Steps:
                       Needs --project and --script; writes only to a scratch project. UNKNOWN when
                       Dispatch's people directory does not list the ask's recipient, or its scratch
                       issue is created with an assignee or a route; the filed issue must have neither.
-                      It deletes its test session and recording on exit. With --keep, it saves the
-                      session and voice-record JSON in the kept captures before deletion.
+                      It deletes its test session and recording on exit. With --keep, it first saves
+                      the finished session and voice-record JSON. If it cannot save valid JSON, it
+                      leaves the test session and prints the command to delete it after recovery.
   holder-cases        ghost-wispr issue-holder on four scratch issues. Needs --issue-live,
                       --issue-stopped, --issue-person, --issue-none. Changes nothing.
   scripted            --questions N questions from --question-dir for each --engine (voice.engine:
@@ -1798,10 +1799,17 @@ on_exit() {
   local status=$?
   trap - EXIT
   trap '' INT TERM HUP
-  stop_background
+  if [[ $step == write-acts && $write_tracking == true ]]; then
+    stop_recording
+    stop_poller
+    stop_speaking
+  else
+    stop_background
+  fi
   if [[ $step == write-acts ]] && ! write_cleanup; then
     [[ $status == 2 ]] || status=1
   fi
+  stop_ws
   if [[ $changed == true ]] && ! restore; then
     status=1
   fi
@@ -2514,16 +2522,7 @@ write_close() {
 
 # Only keys obtained from this run's create response or its validated file_issue row are closed.
 write_cleanup() {
-  local result=0 body key active= status_json id
-  if [[ $write_tracking == true ]]; then
-    if status_json=$(api_status 2>/dev/null); then
-      active=$(jq -r '.active_session_id // empty' <<<"$status_json")
-    else
-      printf 'FAIL: write-acts: cannot identify the active test session before cleanup\n'
-      result=1
-    fi
-    [[ -n $write_session ]] || write_session=$active
-  fi
+  local result=0 body key id started
   if [[ $changed == true ]]; then
     if ! api_post /api/pause >/dev/null 2>&1; then
       printf 'FAIL: write-acts: could not pause before scratch cleanup\n'
@@ -2553,38 +2552,72 @@ write_cleanup() {
     fi
   done
   if [[ $write_tracking == true ]]; then
-    if new_sessions; then
-      for id in "${new_ids[@]}"; do
-        if [[ -z $write_session || $id != "$write_session" ]]; then
-          printf 'FAIL: write-acts: left unrecognized test session %s; cannot prove it belongs to this run\n' "$id"
-          result=1
-          continue
-        fi
-        # Preserve the synthetic record only with the existing --keep option.
-        if [[ $keep == true ]]; then
-          if ! api_get "/api/sessions/$id" >"$work_dir/write-session-$id.json" ||
-             ! api_get "/api/sessions/$id/voice-record" >"$work_dir/write-voice-record-$id.json"; then
-            printf 'FAIL: write-acts: could not save test session %s before deletion\n' "$id"
-            result=1
-          fi
-        fi
-        if delete_session "$id"; then
-          pass "write-acts: deleted test session $id and its recording"
-        else
-          printf 'FAIL: write-acts: %s\n' "$delete_says"
-          result=1
-        fi
-      done
-      for id in "${new_ordinary[@]}"; do
-        printf 'FAIL: write-acts: left ordinary session %s that started during the run\n' "$id"
+    # The first recorder start belongs to the test span. Never infer ownership
+    # from whichever session happens to be active when cleanup runs.
+    started=
+    if [[ -n ${ws_capture:-} ]]; then
+      started=$(ws_event session_started 1)
+    fi
+    id=$(jq -r '.session_id // empty' <<<"${started:-null}" 2>/dev/null)
+    if [[ -z $id ]]; then
+      if ! new_sessions || ((${#new_ids[@]} > 0)); then
+        printf 'FAIL: write-acts: cannot identify the test session from its session_started event\n'
         result=1
-      done
-    else
-      printf 'FAIL: write-acts: cannot list test sessions for cleanup\n'
+      fi
+    elif [[ -n $write_session && $write_session != "$id" ]]; then
+      printf 'FAIL: write-acts: session_started names %s but the voice exchange names %s; neither was deleted\n' "$id" "$write_session"
+      result=1
+    elif [[ ! $id =~ ^[A-Za-z0-9_-]+$ || -n ${known_session[$id]+x} ]]; then
+      printf 'FAIL: write-acts: session_started named an invalid or earlier session; it was not deleted\n'
+      result=1
+    elif ! write_cleanup_session "$id"; then
       result=1
     fi
   fi
   return "$result"
+}
+# A kept record must be complete before the recorder's delete removes it.
+write_cleanup_session() {
+  local id=$1 state deadline record
+  deadline=$(($(now_ms) + save_seconds * 1000))
+  while :; do
+    http_get "$api/api/sessions/$id"
+    if [[ $http_code == 404 && $keep != true ]]; then
+      pass "write-acts: test session $id is already absent"
+      return 0
+    fi
+    if [[ $http_code != 200 ]] ||
+       ! jq -e --arg id "$id" '.session.id == $id and .session.test_session == true and
+         (.session.status == "active" or .session.status == "ended" or .session.status == "discarded") and
+         (.segments | type == "array")' "$http_body" >/dev/null 2>&1; then
+      printf 'FAIL: write-acts: cannot validate test session %s; leave it for recovery: curl --request DELETE %s/api/sessions/%s\n' "$id" "$api" "$id"
+      return 1
+    fi
+    state=$(jq -r '.session.status' "$http_body")
+    if [[ $keep != true || $state != active ]]; then
+      break
+    fi
+    if (($(now_ms) >= deadline)); then
+      printf 'FAIL: write-acts: test session %s did not finish; leave it for recovery: curl --request DELETE %s/api/sessions/%s\n' "$id" "$api" "$id"
+      return 1
+    fi
+    sleep 0.5
+  done
+  if [[ $keep == true ]]; then
+    record="$work_dir/write-voice-record-$id.json"
+    if ! cp "$http_body" "$work_dir/write-session-$id.json" ||
+       ! api_get "/api/sessions/$id/voice-record" >"$record" ||
+       ! jq -e --arg id "$id" 'type == "array" and all(.[]; .session_id == $id)' "$record" >/dev/null 2>&1; then
+      printf 'FAIL: write-acts: cannot save valid evidence for test session %s; leave it for recovery: curl --request DELETE %s/api/sessions/%s\n' "$id" "$api" "$id"
+      return 1
+    fi
+  fi
+  if delete_session "$id"; then
+    pass "write-acts: deleted test session $id and its recording"
+    return 0
+  fi
+  printf 'FAIL: write-acts: %s\n' "$delete_says"
+  return 1
 }
 
 write_record() {
@@ -2804,10 +2837,12 @@ step_write_acts() {
     play_clip "$name" "${clips[$name]}"
     deadline=$(($(now_ms) + answer_timeout * 1000))
     if [[ -z $write_session ]]; then
-      wait_for_event voice_exchange_started 1 "$deadline" || unknown 'write-acts: no voice exchange event'
-      check_voice_event voice_exchange_started "$event_json"
+      wait_for_event session_started 1 "$deadline" || unknown 'write-acts: no recorder session start event'
       write_session=$(jq -r '.session_id // empty' <<<"$event_json")
-      [[ -n $write_session ]] || unknown 'write-acts: exchange has no session'
+      [[ $write_session =~ ^[A-Za-z0-9_-]+$ && -z ${known_session[$write_session]+x} ]] \
+        || unknown 'write-acts: recorder session start has no new valid session'
+      wait_for_event voice_exchange_started 1 "$deadline" || unknown 'write-acts: no voice exchange event'
+      check_voice_event voice_exchange_started "$event_json" "$write_session"
     fi
     write_row "$kind" "$index" "$deadline"
     act=$(jq -r '.act // empty' <<<"$write_row_json")
@@ -5131,7 +5166,8 @@ sessions_listed() {
   listed_test=()
   while IFS= read -r day; do
     listing=$(api_get "/api/sessions?date=$day&include_discarded=true") || return 1
-    rows=$(jq -r '(. // []) | sort_by(.started_at) | .[] | select(.id | type == "string") | "\(.id)\t\(.test_session == true)"' <<<"$listing") || return 1
+    jq -e 'type == "array"' >/dev/null <<<"$listing" || return 1
+    rows=$(jq -r 'sort_by(.started_at) | .[] | select(.id | type == "string") | "\(.id)\t\(.test_session == true)"' <<<"$listing") || return 1
     while IFS=$'\t' read -r id test; do
       [[ -n $id ]] || continue
       listed_ids+=("$id")
