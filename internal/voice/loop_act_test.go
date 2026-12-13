@@ -12,6 +12,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
@@ -100,9 +101,9 @@ func TestActHoldBeforeVoiceOpenIsApplied(t *testing.T) {
 	}
 }
 
-// The fake voice drops held frames itself, and writes a tone to the real
-// Output when released; observing the Output catches a missing hold or release.
-func TestTheVoiceIsHeardInTheWindowBetweenSentences(t *testing.T) {
+// A sentence-only hold releases audio after the sentence ends.
+// The write runner separately holds the cancellation window.
+func TestTheVoiceIsHeardAfterASentenceOnlyHold(t *testing.T) {
 	r := newLoopRig(t, true, nil)
 	c := r.wake("write a comment")
 	h := loopActHooks(t, r)
@@ -113,8 +114,71 @@ func TestTheVoiceIsHeardInTheWindowBetweenSentences(t *testing.T) {
 	h.HoldVoiceAudio(false)
 	r.clock.Advance(3 * time.Second)
 	playing := c.startSpeaking(t)
-	eventually(t, "voice audio in the write window", func() bool { return len(r.voiceSpeeches()) > 0 })
+	eventually(t, "voice audio after the sentence-only hold", func() bool { return len(r.voiceSpeeches()) > 0 })
 	c.endSpeaking(t, playing)
+}
+
+func TestQueuedTextKeepsBackendDropAttributionAcrossTheWindow(t *testing.T) {
+	r := newLoopRig(t, true, nil)
+	c := r.wake("write a comment")
+	h := loopActHooks(t, r)
+
+	// The first event was emitted before the hold, but reaches the loop after it.
+	h.HoldCancelWindow(true)
+	if !c.send(TalkEvent{Kind: Said, Speech: 101, Text: "Before."}) ||
+		!c.send(TalkEvent{Kind: Said, Speech: 102, Text: "Interrupted."}) ||
+		!c.send(TalkEvent{Kind: SpeechUncertain, Speech: 102}) {
+		t.Fatal("the pre-hold events did not reach the loop")
+	}
+	h.HoldCancelWindow(false)
+	if !c.send(TalkEvent{Kind: Said, Speech: 103, Text: "Unconfirmed.", Uncertain: true}) {
+		t.Fatal("the late unconfirmed event did not reach the loop")
+	}
+	// This event was emitted after a wake, even if another hold is active now.
+	h.HoldCancelWindow(true)
+	if !c.send(TalkEvent{Kind: Said, Speech: 104, Text: "After."}) {
+		t.Fatal("the post-wake event did not reach the loop")
+	}
+	h.HoldCancelWindow(false)
+	r.quiet()
+	drainRecord(t, r)
+	rows := r.rec.rows("said")
+	if len(rows) != 4 {
+		t.Fatalf("got %d said rows, want 4: %+v", len(rows), rows)
+	}
+	for i, want := range []struct {
+		text   string
+		status string
+	}{{"Before.", ""}, {"Interrupted.", storage.VoiceDeliveryUnknown}, {"Unconfirmed.", storage.VoiceDeliveryUnknown}, {"After.", ""}} {
+		if rows[i].Text != want.text || rows[i].Status != want.status || rows[i].Held {
+			t.Errorf("row %d = %+v, want text %q status %q and not held", i, rows[i], want.text, want.status)
+		}
+	}
+}
+
+func TestInterruptedSpeechUpdatesAnAlreadyStoredRow(t *testing.T) {
+	r := newLoopRig(t, true, nil)
+	c := r.wake("write an issue")
+	c.setPending(1)
+	if !c.send(TalkEvent{Kind: Said, Speech: 301, Text: "Possibly heard."}) {
+		t.Fatal("the speech event did not reach the loop")
+	}
+	c.barrier(t)
+	r.quiet()
+	drainRecord(t, r)
+	before := r.rec.rows("said")
+	if len(before) != 1 || before[0].Status != "" {
+		t.Fatalf("heard control = %+v", before)
+	}
+	if !c.send(TalkEvent{Kind: SpeechUncertain, Speech: 301}) {
+		t.Fatal("the interrupted-speech event did not reach the loop")
+	}
+	c.barrier(t)
+	drainRecord(t, r)
+	after := r.rec.rows("said")
+	if len(after) != 1 || after[0].Status != storage.VoiceDeliveryUnknown || after[0].Held {
+		t.Fatalf("interrupted speech = %+v", after)
+	}
 }
 
 func TestAWakeDuringTheWindowKeepsTheAct(t *testing.T) {

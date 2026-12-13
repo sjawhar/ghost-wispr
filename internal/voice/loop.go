@@ -194,19 +194,20 @@ type Loop struct {
 
 // talk is one conversation of the voice.
 type talk struct {
-	conv      Conversation // nil while it opens
-	source    Voice        // the exact configuration that opened conv
-	keeps     bool
-	openSeq   uint64 // SessionMark's count at its open
-	sessionID string // its recorder session, "" until one binds
-	ops       *loopQueue
-	exchanges []*loopExchange
-	functions []tools.Function     // declarations given to this conversation
-	calls     map[string]*loopCall // its calls not yet settled
-	keptBack  []*loopCall          // answers kept back while a newer exchange is open
-	toldHeld  map[uint64]bool      // speeches it was told the room has not heard
-	timer     loopTimer
-	idleSince time.Time // when its last exchange ended
+	conv            Conversation // nil while it opens
+	source          Voice        // the exact configuration that opened conv
+	keeps           bool
+	openSeq         uint64 // SessionMark's count at its open
+	sessionID       string // its recorder session, "" until one binds
+	ops             *loopQueue
+	exchanges       []*loopExchange
+	functions       []tools.Function     // declarations given to this conversation
+	calls           map[string]*loopCall // its calls not yet settled
+	keptBack        []*loopCall          // answers kept back while a newer exchange is open
+	toldHeld        map[uint64]bool      // speeches it was told the room has not heard
+	uncertainSpeech map[uint64]bool      // owners whose playback was interrupted
+	timer           loopTimer
+	idleSince       time.Time // when its last exchange ended
 
 	audio     chan audio.Frame // Start.Audio
 	audioMu   sync.Mutex
@@ -215,6 +216,7 @@ type talk struct {
 	inExchange   bool
 	actHolds     int
 	held         bool
+	discardAudio bool
 	muted        bool
 	speaking     bool
 	speechID     uint64          // the speech it speaks now
@@ -316,12 +318,13 @@ type loopRowItem struct {
 // loopSaid keeps a speech's raw transcript and its one record row. Audio can
 // end before its transcript, so later fragments revise the same row.
 type loopSaid struct {
-	speech uint64
-	at     time.Time
-	text   strings.Builder
-	row    *loopRow
-	held   bool
-	dirty  bool
+	speech    uint64
+	at        time.Time
+	text      strings.Builder
+	row       *loopRow
+	held      bool
+	uncertain bool
+	dirty     bool
 }
 
 // loopSound is a sound the loop plays.
@@ -1046,7 +1049,7 @@ wait:
 			items, seedErr = l.cfg.Recorder.VoiceItems(start.SessionID)
 			if seedErr == nil {
 				for i := range items {
-					if items[i].Held {
+					if items[i].Held && items[i].Status != storage.VoiceDeliveryUnknown {
 						start.Seed.Held = append(start.Seed.Held, items[i])
 					}
 				}
@@ -1082,7 +1085,7 @@ wait:
 		return
 	}
 	tk.conv = conv
-	conv.HoldAudio(tk.held || tk.closing)
+	holdConversation(conv, tk.held || tk.closing, tk.actHolds > 0)
 	if tk.closing {
 		// Closed while it opened, and opened all the same: it said nothing to
 		// keep. Its events are still read, so a call it sends late is refused
@@ -1136,6 +1139,8 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 			l.lateCallLocked(tk, e)
 		case Cancelled:
 			l.cancelledLocked(tk, e.CallID)
+		case SpeechUncertain:
+			l.speechUncertainLocked(tk, e.Speech)
 		}
 		return
 	}
@@ -1147,12 +1152,17 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 	inExchange := ex != nil && l.ex == ex
 	switch e.Kind {
 	case Said:
-		l.addOwnLocked(e.Text, now)
-		l.heldSpeechLocked(tk, e.Speech)
+		uncertain := e.Uncertain || tk.uncertainSpeech[e.Speech]
+		if uncertain {
+			l.speechUncertainLocked(tk, e.Speech)
+		} else {
+			l.addOwnLocked(e.Text, now, e.Speech)
+			l.heldSpeechLocked(tk, e.Speech)
+		}
 		saidEx, said := tk.saidFor(e.Speech)
 		if saidEx != nil && !tk.noRows && !saidEx.heardFrom.IsZero() && !saidEx.heardTo.IsZero() && e.Text != "" {
 			if said == nil {
-				said = &loopSaid{speech: e.Speech, at: now, held: !inExchange}
+				said = &loopSaid{speech: e.Speech, at: now, held: !inExchange && !uncertain, uncertain: uncertain}
 				saidEx.said = append(saidEx.said, said)
 			}
 			said.text.WriteString(e.Text)
@@ -1164,6 +1174,8 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 				l.settleSaidLocked(saidEx, now)
 			}
 		}
+	case SpeechUncertain:
+		l.speechUncertainLocked(tk, e.Speech)
 	case SpeechStarted:
 		if owner, said := tk.saidFor(e.Speech); owner != nil && said == nil {
 			owner.said = append(owner.said, &loopSaid{speech: e.Speech, at: now, held: !inExchange})
@@ -1227,6 +1239,43 @@ func (tk *talk) saidFor(speech uint64) (*loopExchange, *loopSaid) {
 	return tk.current(), nil
 }
 
+// speechUncertainLocked prevents a cut speech and its late fragments from
+// being reported as heard or used by the own-speech filter.
+func (l *Loop) speechUncertainLocked(tk *talk, speech uint64) {
+	if speech == 0 || tk.noRows {
+		return
+	}
+	if tk.uncertainSpeech == nil {
+		tk.uncertainSpeech = make(map[uint64]bool)
+	}
+	tk.uncertainSpeech[speech] = true
+	l.own = slices.DeleteFunc(l.own, func(words ownWords) bool { return words.speech == speech })
+	for _, ex := range tk.exchanges {
+		for _, said := range ex.said {
+			if said.speech != speech || said.uncertain {
+				continue
+			}
+			said.uncertain, said.held = true, false
+			if said.row == nil || l.cfg.Recorder == nil {
+				continue
+			}
+			rec, row, sessionID := l.cfg.Recorder, said.row, ex.sessionID
+			l.effects.push(func() {
+				if row.id == 0 {
+					return
+				}
+				if err := rec.SetVoiceItem(row.id, &storage.VoiceItemUpdate{Status: storage.VoiceDeliveryUnknown}); err != nil {
+					l.logf("voice: mark speech delivery uncertain: %v", err)
+					return
+				}
+				if l.cfg.Notify != nil {
+					l.cfg.Notify(EventRecordUpdated, sessionID)
+				}
+			})
+		}
+	}
+}
+
 // flushSaidLocked records joined words at an exchange or conversation boundary,
 // and an ended exchange's late words once they settle (settleSaidLocked).
 // SpeechEnded is only an audio boundary: held/cut speech can still send Said.
@@ -1249,7 +1298,11 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 		if said.row == nil {
 			said.row = &loopRow{}
 			from, to := ex.heardFrom, ex.heardTo
-			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to, Held: said.held}, said.row)
+			status := ""
+			if said.uncertain {
+				status = storage.VoiceDeliveryUnknown
+			}
+			l.rowLocked(ex, &storage.VoiceItem{Kind: "said", At: said.at, Text: text, HeardFrom: &from, HeardTo: &to, Held: said.held, Status: status}, said.row)
 		} else if rec := l.cfg.Recorder; rec != nil {
 			row := said.row
 			sessionID := ex.sessionID
@@ -1348,19 +1401,29 @@ func (l *Loop) contextLocked(tk *talk, text string) {
 	})
 }
 
-// holdLocked takes or releases the hold on tk's audio: held outside an
-// exchange, and while the act runner's sentence plays.
+// holdConversation sends an act's discard mode when the backend supports it.
+func holdConversation(conv Conversation, held, discard bool) {
+	if mode, ok := conv.(AudioHoldMode); ok {
+		mode.HoldAudioMode(held, discard)
+	} else {
+		conv.HoldAudio(held)
+	}
+}
+
+// holdLocked holds late answers, and discards audio during an act's read-back
+// and cancellation window.
 func (l *Loop) holdLocked(tk *talk) {
 	held := !tk.inExchange || tk.actHolds > 0
-	if held == tk.held {
+	discard := tk.actHolds > 0
+	if held == tk.held && discard == tk.discardAudio {
 		return
 	}
-	tk.held = held
+	tk.held, tk.discardAudio = held, discard
 	if !held && tk.speaking {
 		tk.audible[tk.speechID] = true // the rest of the speech plays
 	}
 	if tk.conv != nil {
-		tk.conv.HoldAudio(held)
+		holdConversation(tk.conv, held, discard)
 	}
 }
 
@@ -1409,10 +1472,22 @@ func (l *Loop) hooksOf(tk *talk) tools.ActHooks {
 				l.holdLocked(tk)
 			}
 		},
+		HoldCancelWindow: func(hold bool) {
+			l.mu.Lock()
+			defer l.unlock()
+			if hold {
+				tk.actHolds++
+			} else if tk.actHolds > 0 {
+				tk.actHolds--
+			}
+			if !tk.closing {
+				l.holdLocked(tk)
+			}
+		},
 		OwnSpeech: func(text string) {
 			l.mu.Lock()
 			defer l.unlock()
-			l.addOwnLocked(text, l.now())
+			l.addOwnLocked(text, l.now(), 0)
 			if n := len(l.actSpeech); n > 0 {
 				words := make(map[string]bool)
 				for _, word := range strings.Fields(text) {
@@ -2284,7 +2359,7 @@ func (l *Loop) recentLocked(now time.Time) []TurnText {
 
 // addOwnLocked keeps the words of text, which Wispr says, for the own-speech
 // filter.
-func (l *Loop) addOwnLocked(text string, now time.Time) {
+func (l *Loop) addOwnLocked(text string, now time.Time, speech uint64) {
 	words := map[string]bool{}
 	for _, w := range strings.Fields(text) {
 		if n := normWord(w); n != "" {
@@ -2293,7 +2368,7 @@ func (l *Loop) addOwnLocked(text string, now time.Time) {
 	}
 	horizon := now.Add(-ownWordsKept)
 	l.own = slices.DeleteFunc(l.own, func(o ownWords) bool { return !o.at.After(horizon) })
-	l.own = append(l.own, ownWords{words: words, at: now})
+	l.own = append(l.own, ownWords{words: words, at: now, speech: speech})
 }
 
 // ownLocked reports whether words, said at said, are Wispr's own heard back:

@@ -66,7 +66,7 @@ func voiceRecordState(items []storage.VoiceItem) ([]string, []replyPending) {
 	pending := make([]replyPending, 0, len(items))
 	for i := range items {
 		item := &items[i]
-		if item.Held && item.Text != "" {
+		if item.Held && item.Status != storage.VoiceDeliveryUnknown && item.Text != "" {
 			held = append(held, item.Text)
 		}
 		if item.Kind == "message" && item.Name == "ask_agent" && item.Status == string(StatusOK) && item.EventID != "" && !replied[item.ID] {

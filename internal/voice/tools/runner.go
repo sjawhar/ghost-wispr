@@ -71,7 +71,7 @@ func (s *Set) setActRow(a *Act, status, link, note string) {
 	}
 }
 
-func (s *Set) sayAct(ctx context.Context, h ActHooks, text string) (monoclock.Stamp, error) {
+func (s *Set) sayAct(ctx context.Context, h ActHooks, text string, holdWindow bool) (monoclock.Stamp, error) {
 	if err := ctx.Err(); err != nil {
 		return monoclock.Stamp{}, err
 	}
@@ -86,6 +86,9 @@ func (s *Set) sayAct(ctx context.Context, h ActHooks, text string) (monoclock.St
 	if err != nil {
 		return monoclock.Stamp{}, err
 	}
+	if holdWindow && h.HoldCancelWindow != nil {
+		h.HoldCancelWindow(true)
+	}
 	return ended, nil
 }
 
@@ -98,7 +101,7 @@ func tellAct(ctx context.Context, h ActHooks, text string) {
 }
 
 func (s *Set) sentence(ctx context.Context, h ActHooks, text string) (monoclock.Stamp, error) {
-	ended, err := s.sayAct(ctx, h, text)
+	ended, err := s.sayAct(ctx, h, text, false)
 	if err == nil {
 		tellAct(ctx, h, "Wispr said to the room: "+text)
 	}
@@ -119,7 +122,7 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 		_, _ = s.sentence(ctx, h, "Cancelled")
 		return
 	}
-	ended, err := s.sayAct(ctx, h, ReadBack(a))
+	ended, err := s.sayAct(ctx, h, ReadBack(a), true)
 	if err != nil {
 		switch {
 		case ctx.Err() != nil:
@@ -142,6 +145,12 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 		}
 		return
 	}
+	windowHeld := h.HoldCancelWindow != nil
+	defer func() {
+		if windowHeld {
+			h.HoldCancelWindow(false)
+		}
+	}()
 	if h.Timing != nil {
 		h.Timing("readback_end", a.SessionID, a.ID, ended)
 	}
@@ -168,6 +177,10 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 	case <-ctx.Done():
 	case <-run.wake:
 	case <-timer:
+	}
+	if windowHeld {
+		h.HoldCancelWindow(false)
+		windowHeld = false
 	}
 	s.mu.Lock()
 	paused := ctx.Err() != nil
@@ -207,7 +220,7 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 		if created.Link != "" {
 			text = "I could not confirm that write"
 		}
-		end, sentenceErr := s.sayAct(ctx, h, text)
+		end, sentenceErr := s.sayAct(ctx, h, text, false)
 		if sentenceErr == nil {
 			if !end.Wall.IsZero() && end.Mono > 0 && h.Timing != nil {
 				h.Timing("failure_sentence_end", a.SessionID, a.ID, end)

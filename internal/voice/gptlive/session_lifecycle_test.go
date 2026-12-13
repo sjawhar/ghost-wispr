@@ -3,7 +3,10 @@ package gptlive
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -452,5 +455,192 @@ func TestBoundedUnstartedSpeechQueuesUntilCarrierAudioOrHold(t *testing.T) {
 			}
 			requireTwoLifecycleTurns(t, s, "The answer is ready.")
 		})
+	}
+}
+
+func TestActHoldOmitsUnstartedBoundedSpeech(t *testing.T) {
+	output, entered, release := gatedLifecycleOutput(t)
+	s, conn := openLifecycleSession(t, output, nil)
+	defer release()
+	conn.DelegationCreated("work", "response")
+	conn.OutputTranscript("Unplayed acknowledgement.")
+	conn.OutputAudio([]int16{1000, 1000})
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("output did not reach its gate")
+	}
+	conn.ResponseCompleted("work")
+	conn.OutputTranscript("Unplayed answer.")
+	conn.DelegationCreated("barrier", "barrier-response")
+	lifecycleCallWithoutSaid(t, s, conn, "before-hold")
+	s.HoldAudioMode(true, true)
+	lifecycleCallWithoutSaid(t, s, conn, "after-hold")
+	for _, turn := range s.Saved() {
+		if strings.Contains(turn.Text, "Unplayed") {
+			t.Fatalf("unplayed text entered saved history: %+v", turn)
+		}
+	}
+}
+
+type secondVoiceFrameGate struct {
+	mu      sync.Mutex
+	writes  int
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *secondVoiceFrameGate) Write(samples []int16) error {
+	if !slices.ContainsFunc(samples, func(sample int16) bool { return sample != 0 }) {
+		return nil
+	}
+	g.mu.Lock()
+	g.writes++
+	block := g.writes == 2
+	if block {
+		close(g.entered)
+	}
+	g.mu.Unlock()
+	if block {
+		<-g.release
+	}
+	return nil
+}
+
+func (*secondVoiceFrameGate) Close() error       { return nil }
+func (*secondVoiceFrameGate) Drop() (int, error) { return 0, nil }
+
+func TestActHoldMarksInterruptedSpeechUncertainAndForgetsItsHistory(t *testing.T) {
+	gate := &secondVoiceFrameGate{entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(gate.release) })
+	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		return gate, 24000, nil
+	}})
+	t.Cleanup(func() { release(); _ = output.Close() })
+	s, conn := openLifecycleSession(t, output, nil)
+	samples := make([]int16, 24000)
+	for i := range samples {
+		samples[i] = 1000
+	}
+	conn.OutputTranscript("A sentence that will be interrupted.")
+	conn.OutputAudio(samples)
+	started := lifecycleEvent(t, s, voice.SpeechStarted)
+	said := lifecycleEvent(t, s, voice.Said)
+	select {
+	case <-gate.entered:
+	case <-time.After(time.Second):
+		t.Fatal("the second played frame did not reach the gate")
+	}
+	done := make(chan struct{})
+	go func() {
+		s.HoldAudioMode(true, true)
+		close(done)
+	}()
+	uncertain := lifecycleEvent(t, s, voice.SpeechUncertain)
+	if uncertain.Speech != started.Speech || said.Speech != started.Speech {
+		t.Fatalf("interrupted owner started=%+v said=%+v uncertain=%+v", started, said, uncertain)
+	}
+	release()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("act hold did not complete")
+	}
+	for _, turn := range s.Saved() {
+		if strings.Contains(turn.Text, "interrupted") {
+			t.Fatalf("interrupted text entered saved history: %+v", turn)
+		}
+	}
+}
+
+func TestUnstartedSpeechRetainsAttributionOnPlaybackFailure(t *testing.T) {
+	for _, samples := range []int{2, SampleRate * 3} {
+		for _, uncertain := range []bool{false, true} {
+			t.Run(fmt.Sprintf("samples=%d/uncertain=%t", samples, uncertain), func(t *testing.T) {
+				entered, gate := make(chan struct{}), make(chan struct{})
+				release := sync.OnceFunc(func() { close(gate) })
+				output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+					close(entered)
+					<-gate
+					return nil, 0, errors.New("test speaker unavailable")
+				}})
+				t.Cleanup(func() { release(); _ = output.Close() })
+				s, conn := openLifecycleSession(t, output, nil)
+				if uncertain {
+					s.HoldAudioMode(true, true)
+					s.HoldAudioMode(false, false)
+				}
+				conn.OutputTranscript("Queued text.")
+				pcm := make([]int16, samples)
+				pcm[0] = 1000
+				conn.OutputAudio(pcm)
+				select {
+				case <-entered:
+				case <-time.After(time.Second):
+					t.Fatal("playback did not reach its failure gate")
+				}
+				conn.DelegationCreated("barrier", "barrier-response")
+				lifecycleCallWithoutSaid(t, s, conn, "pre-failure")
+				release()
+				said := lifecycleEvent(t, s, voice.Said)
+				if said.Speech == 0 || said.Text != "Queued text." || said.Uncertain != uncertain {
+					t.Fatalf("playback failure said = %+v; want uncertain=%t", said, uncertain)
+				}
+				terminal := lifecycleTerminalWithoutDuplicateSaid(t, s, voice.Err)
+				if terminal.Err == nil || terminal.Err.Error() != "gptlive: backend audio_output_failed" {
+					t.Fatalf("failure terminal = %+v", terminal)
+				}
+			})
+		}
+	}
+}
+
+func TestUnstartedSpeechRetainsAttributionOnClose(t *testing.T) {
+	for _, uncertain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("uncertain=%t", uncertain), func(t *testing.T) {
+			output, entered, release := gatedLifecycleOutput(t)
+			s, conn := openLifecycleSession(t, output, nil)
+			if uncertain {
+				s.HoldAudioMode(true, true)
+				s.HoldAudioMode(false, false)
+			}
+			conn.OutputTranscript("Queued text.")
+			conn.OutputAudio([]int16{1000, 1000})
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("playback did not reach its gate")
+			}
+			conn.DelegationCreated("barrier", "barrier-response")
+			lifecycleCallWithoutSaid(t, s, conn, "pre-close")
+			conn.SessionClosed()
+			said := lifecycleEvent(t, s, voice.Said)
+			if said.Speech == 0 || said.Text != "Queued text." || said.Uncertain != uncertain {
+				t.Fatalf("close said = %+v; want uncertain=%t", said, uncertain)
+			}
+			release()
+			lifecycleTerminalWithoutDuplicateSaid(t, s, voice.Closed)
+		})
+	}
+}
+
+func lifecycleTerminalWithoutDuplicateSaid(t *testing.T, s *session, kind voice.TalkEventKind) voice.TalkEvent {
+	t.Helper()
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case event, ok := <-s.Events():
+			if !ok {
+				t.Fatalf("events closed before terminal %d", kind)
+			}
+			if event.Kind == voice.Said {
+				t.Fatalf("duplicate speech after fallback: %+v", event)
+			}
+			if event.Kind == kind {
+				return event
+			}
+		case <-deadline:
+			t.Fatalf("no terminal event %d", kind)
+		}
 	}
 }

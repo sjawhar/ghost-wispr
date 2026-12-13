@@ -281,8 +281,7 @@ export interface VoiceTask {
   answer_written: string
 }
 
-// What the room or the voice said in an exchange of the voice record. held:
-// the answer waits for the room to ask for it.
+// What the room or voice said. held is a result waiting for the room to ask.
 export interface VoiceWords {
   id: number
   at: string
@@ -347,6 +346,7 @@ export interface VoiceExchange {
   at: string
   heard: VoiceWords[]
   said: VoiceWords[]
+  uncertain?: VoiceWords[]
   calls: VoiceCall[]
   writes: VoiceWrite[]
   messages: VoiceMessage[]

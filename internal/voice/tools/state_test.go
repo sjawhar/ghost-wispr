@@ -70,3 +70,15 @@ func TestWisprStateTracksOnlyUnansweredAsks(t *testing.T) {
 		t.Errorf("held results = %q, want the reply", held)
 	}
 }
+
+func TestWisprStateNeverTreatsUncertainSpeechAsPending(t *testing.T) {
+	items := []storage.VoiceItem{
+		{Kind: "said", Text: "unconfirmed", Held: true, Status: "delivery_unknown"},
+		{Kind: "said", Text: "genuine late answer", Held: true},
+		{Kind: "reply", Text: "agent reply", Held: true},
+	}
+	held, _ := voiceRecordState(items)
+	if !slices.Equal(held, []string{"genuine late answer", "agent reply"}) {
+		t.Fatalf("held results = %q", held)
+	}
+}

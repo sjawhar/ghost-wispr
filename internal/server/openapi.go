@@ -221,6 +221,10 @@ var voiceExchangeSchema = map[string]any{
 			"text": map[string]any{"type": "string"},
 			"held": map[string]any{"type": "boolean", "description": "The answer waits for the room to ask for it"},
 		})},
+		"uncertain": map[string]any{"type": "array", "description": "Model text whose playback could not be confirmed; it is not a pending answer", "items": voiceRowFields(map[string]any{
+			"text": map[string]any{"type": "string"},
+			"held": map[string]any{"type": "boolean"},
+		})},
 		"calls": map[string]any{"type": "array", "description": "Each function the voice called; a write refused after pause includes its arguments", "items": voiceRowFields(map[string]any{
 			"name":      map[string]any{"type": "string", "description": "The function, such as dispatch_read"},
 			"status":    map[string]any{"type": "string", "description": "Where the call stands, such as ok, error, refused or cancelled"},
