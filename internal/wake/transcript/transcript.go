@@ -278,9 +278,9 @@ func (d *Detector) matchAt(tokens []string, at int, addressed bool) (Match, bool
 		case strict && !strings.HasSuffix(tokens[last], ",") && len(rest) > 0:
 			continue
 		// A sound-alike of a longer phrase's first word ("Post" for "Ghost") is also an
-		// ordinary word before the name as a noun ("Post Wispr notes to the channel."): the name
-		// must be set off, by a comma or by closing its sentence (Sol's review of #262 at 5de65f3e).
-		case lead && !strings.HasSuffix(tokens[last], ",") && !endsSentence(tokens[last]):
+		// ordinary posting instruction with product names. The alias needs a comma or sentence end,
+		// and a request word after it: "Post Wispr, check …", not "Post Wispr, Otter …".
+		case lead && !aliasCallFollows(tokens[last], rest):
 			continue
 		case !callFollows(tokens[last], rest, addressed):
 			continue
@@ -292,9 +292,9 @@ func (d *Detector) matchAt(tokens []string, at int, addressed bool) (Match, bool
 
 // IsName reports whether word, followed by next and after ("" for none), is how Deepgram writes the
 // first word of a wake phrase: as configured, or as a sound-alike spelling. A sound-alike of the
-// first word of a longer phrase is the name only when it has the rest of the phrase and that name is
-// set off by a comma or sentence end: "Post Wispr," or "Post Wispr.", not the request object in
-// "Post Wispr notes to the channel." (Sol's review of #262 at b8b1904c).
+// first word of a longer phrase is the name only when it has the rest of the phrase, that name is
+// set off, and a request word follows: "Post Wispr, check", not the request object in "Post Wispr
+// notes to the channel." (Sol's review of #262 at b8b1904c).
 func (d *Detector) IsName(word, next, after string) bool {
 	n := normalise(word)
 	if n == "" {
@@ -309,12 +309,18 @@ func (d *Detector) IsName(word, next, after string) bool {
 			return true
 		default:
 			if m := normalise(next); (m == p.words[1] || soundsLikeWord(m, p.words[1])) &&
-				(strings.HasSuffix(next, ",") || endsSentence(next)) {
+				aliasCallFollows(next, []string{after}) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// aliasCallFollows reports whether the set-off sound-alike of a longer phrase's first word has a
+// request after it, as "Post Wispr, check …" does.
+func aliasCallFollows(last string, rest []string) bool {
+	return (strings.HasSuffix(last, ",") || endsSentence(last)) && len(rest) > 0 && callWords[normalise(rest[0])]
 }
 
 func soundsLikeWord(got, want string) bool {

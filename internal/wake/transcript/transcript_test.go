@@ -623,7 +623,7 @@ func TestIsName(t *testing.T) {
 	}{
 		{"Wispr,", "", "", true}, {"wispr", "status", "", true}, {"Whisper.", "", "", true}, {"Ghost", "", "", true},
 		{"Lispr,", "", "", true}, {"Post", "Wispr,", "check", true}, {"Post", "whisper.", "What", true},
-		{"Post", "Wispr", "notes", false}, {"Post", "a", "comment", false}, {"Post", "", "", false},
+		{"Post", "Wispr", "notes", false}, {"Post", "Wispr,", "Otter", false}, {"Post", "a", "comment", false}, {"Post", "", "", false},
 		{"Tell", "", "", false}, {"whiskey", "", "", false}, {"Mister,", "", "", false}, {"", "", "", false},
 	} {
 		if got := d.IsName(c.word, c.next, c.after); got != c.want {

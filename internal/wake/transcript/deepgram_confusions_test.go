@@ -52,6 +52,8 @@ func TestTheConfusionFormsStayQuietInOrdinarySpeech(t *testing.T) {
 		"Post Wispr's notes in the doc.",
 		"Post Wispr notes to the channel.",
 		"Post Whisper notes to the channel.",
+		"Post Wispr, Otter, and Teams in the comparison table.",
+		"Post Whisper, not Otter, in the comparison doc.",
 		"A whisper is all it takes.", "A whisper. Then nothing.", "A, whisper when you can.",
 		"I whisper to my plants.", "I whispered to Zen for forty.", "I whisper when the baby is asleep.",
 		"I whisper what she tells me.", "I whisper.", "I whisper to her. What did she say?",
