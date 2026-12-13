@@ -191,6 +191,8 @@ Steps:
                       Needs --project and --script; writes only to a scratch project. UNKNOWN when
                       Dispatch's people directory does not list the ask's recipient, or its scratch
                       issue is created with an assignee or a route; the filed issue must have neither.
+                      It deletes its test session and recording on exit. With --keep, it saves the
+                      session and voice-record JSON in the kept captures before deletion.
   holder-cases        ghost-wispr issue-holder on four scratch issues. Needs --issue-live,
                       --issue-stopped, --issue-person, --issue-none. Changes nothing.
   scripted            --questions N questions from --question-dir for each --engine (voice.engine:
@@ -1784,6 +1786,7 @@ write_probe=
 write_issue=
 write_ask=
 write_session=
+write_tracking=false
 
 # on_exit: every exit after the first change restores the unit, and a restore that fails makes
 # the run fail; for measure-echo, which changes neither .env nor the service, the exit deletes its
@@ -2511,7 +2514,16 @@ write_close() {
 
 # Only keys obtained from this run's create response or its validated file_issue row are closed.
 write_cleanup() {
-  local result=0 body key
+  local result=0 body key active= status_json id
+  if [[ $write_tracking == true ]]; then
+    if status_json=$(api_status 2>/dev/null); then
+      active=$(jq -r '.active_session_id // empty' <<<"$status_json")
+    else
+      printf 'FAIL: write-acts: cannot identify the active test session before cleanup\n'
+      result=1
+    fi
+    [[ -n $write_session ]] || write_session=$active
+  fi
   if [[ $changed == true ]]; then
     if ! api_post /api/pause >/dev/null 2>&1; then
       printf 'FAIL: write-acts: could not pause before scratch cleanup\n'
@@ -2540,6 +2552,38 @@ write_cleanup() {
       fi
     fi
   done
+  if [[ $write_tracking == true ]]; then
+    if new_sessions; then
+      for id in "${new_ids[@]}"; do
+        if [[ -z $write_session || $id != "$write_session" ]]; then
+          printf 'FAIL: write-acts: left unrecognized test session %s; cannot prove it belongs to this run\n' "$id"
+          result=1
+          continue
+        fi
+        # Preserve the synthetic record only with the existing --keep option.
+        if [[ $keep == true ]]; then
+          if ! api_get "/api/sessions/$id" >"$work_dir/write-session-$id.json" ||
+             ! api_get "/api/sessions/$id/voice-record" >"$work_dir/write-voice-record-$id.json"; then
+            printf 'FAIL: write-acts: could not save test session %s before deletion\n' "$id"
+            result=1
+          fi
+        fi
+        if delete_session "$id"; then
+          pass "write-acts: deleted test session $id and its recording"
+        else
+          printf 'FAIL: write-acts: %s\n' "$delete_says"
+          result=1
+        fi
+      done
+      for id in "${new_ordinary[@]}"; do
+        printf 'FAIL: write-acts: left ordinary session %s that started during the run\n' "$id"
+        result=1
+      done
+    else
+      printf 'FAIL: write-acts: cannot list test sessions for cleanup\n'
+      result=1
+    fi
+  fi
   return "$result"
 }
 
@@ -2745,6 +2789,12 @@ step_write_acts() {
   jq -e --arg key "$key" '.key == $key and .status == "done"' "$http_body" >/dev/null \
     || fail 'write-acts: scratch issue was not closed'
   pass 'write-acts: scratch issue created and closed with the Pi token'
+  echo_day=$(date -u +%F)
+  sessions_listed || unknown 'write-acts: cannot list sessions before capture'
+  for id in "${listed_ids[@]}"; do
+    known_session[$id]=1
+  done
+  write_tracking=true
 
   start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "GHOST_WISPR_VOICE_ENGINE=${engines[0]}"
   for name in file notes ask comment cancelled undo; do

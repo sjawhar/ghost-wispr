@@ -1043,6 +1043,14 @@ def write_act(kind, start, end):
         return
     name, act, target, link, text = cases[kind]
     if kind == "write-file":
+        seeded()
+        # Model the recorder's own session and WAV, not only its voice rows.
+        def open_write(sessions):
+            sessions.append({"id": "session-1", "started_at": iso(start), "ends_at": None,
+                             "segments": [{"text": "synthetic file request"}, {"text": "synthetic notes request"}],
+                             "test": read("span").strip() == "test"})
+        sessions_state(open_write)
+        write("session-1.wav", "synthetic audio")
         write("active-session", "session-1\n")
         # The fake records the test span it actually opened. An ordinary span
         # also emits lifecycle notifications, as the recorder does.
@@ -1050,7 +1058,8 @@ def write_act(kind, start, end):
         write("write-session-kind", span + "\n")
         if span != "test":
             log_to("write-envoy-events.log", "session.started\nsession.ended\nsummary.ready")
-        emit(kind="ws", due=end + 50, event={"type": "voice_exchange_started", "session_id": "session-1"})
+        if "write-no-exchange" not in SCENARIO:
+            emit(kind="ws", due=end + 50, event={"type": "voice_exchange_started", "session_id": "session-1"})
         if "write-confirmation-question" in SCENARIO:
             # The voice asks for permission instead of calling file_issue. Its words are
             # fixture metadata, not a field on the public voice_spoken event.
@@ -2801,6 +2810,9 @@ def echo_api(method, path, body, answer):
                     if session_status(s, t) == "active":
                         return 409
                     sessions.remove(s)
+                    audio = spath(session_id + ".wav")
+                    if os.path.exists(audio):
+                        os.remove(audio)
                     log_to("deleted.log", session_id)
                     return 204
             return 404
@@ -3856,6 +3868,7 @@ launch write-cancel-case-leak 'write-acts,write-cancel-case-leak' '' -- "${write
 launch write-empty-comments 'write-acts,write-empty-comments' '' -- "${write_args[@]}"
 launch write-no-control-comment 'write-acts,write-no-control-comment' '' -- "${write_args[@]}"
 launch write-no-test-sessions 'write-acts,no-test-sessions' '' -- "${write_args[@]}"
+launch write-no-exchange 'write-acts,write-no-exchange' '' -- "${write_args[@]}"
 for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused no-failure-chime no-failure-sentence foreign-failure; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
@@ -3887,6 +3900,16 @@ for name in write-pass write-case-record write-case-dispatch write-case-unicode;
   [[ $(cat "$root/$name/state/write-session-kind") == test ]] || check_failed "$name: the write session was not a test session"
   [[ ! -s $root/$name/state/write-envoy-events.log ]] || check_failed "$name: the fake published a test session to Envoy"
 done
+for name in write-pass write-confirmation-question write-wrong-title write-no-exchange; do
+  [[ -s $root/$name/state/write-session-kind ]] || check_failed "$name: the fake did not open a write session"
+  [[ -s $root/$name/state/deleted.log ]] && grep -Fxq session-1 "$root/$name/state/deleted.log" \
+    || check_failed "$name: the write session was not deleted"
+  [[ ! -e $root/$name/state/session-1.wav ]] || check_failed "$name: the write session's WAV remains"
+  [[ -s $root/$name/state/sessions.json ]] && jq -e 'any(.[]; .id == "earlier-1") and all(.[]; .id != "session-1")' "$root/$name/state/sessions.json" >/dev/null \
+    || check_failed "$name: the earlier session did not remain, or the write session survived"
+done
+expect_rc write-no-exchange 2
+expect_line write-no-exchange 'UNKNOWN: write-acts: no voice exchange event'
 expect_rc write-cancel-case-leak 1
 expect_line write-cancel-case-leak 'FAIL: write-acts: cancelled comment exists'
 for name in write-empty-comments write-no-control-comment; do
@@ -4055,6 +4078,7 @@ for name in write-pass write-case-record write-case-dispatch write-case-unicode 
     case $request in
       "POST https://dispatch.example/api/v1/issues/$write_probe_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_probe_key/status-change"|\
       "POST https://dispatch.example/api/v1/issues/$write_issue_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_issue_key/status-change") ;;
+      'DELETE http://127.0.0.1:8080/api/sessions/session-1') ;;
       'DELETE '*|'POST https://dispatch.example/api/v1/issues/'*) check_failed "$name: unexpected mutation: $request" ;;
     esac
   done <"$root/$name/state/curl.log"
@@ -4069,7 +4093,7 @@ if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
     printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'write-acts acceptance test: 36 cases checked\n'
+  printf 'write-acts acceptance test: 37 cases checked\n'
   exit 0
 fi
 
