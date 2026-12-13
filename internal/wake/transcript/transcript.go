@@ -148,10 +148,10 @@ var keytermsLike = map[string]string{"wispr": "Whisper"}
 
 // callWords may follow a sound-alike spelling of the name in a call: the words a question puts
 // first, and the verbs of the requests Wispr takes, with "summarizing" and "summarising", as
-// Deepgram writes "summarize infra" (the run of 2026-12-08), and each request or command verb with
-// -s or in the past: when Deepgram loses the comma after the name, it reads the name as the subject
-// and gives the verb a subject's form ("Whisper lists the pull requests", "Whisper showed the last
-// three comments", the run of 2026-12-12; "Whisper stops talking", CommandOf).
+// Deepgram writes "summarize infra" (the run of 2026-12-08), and the request verbs listed here and
+// the command verbs "stop" and "go" with -s or in the past: when Deepgram loses the comma after the
+// name, it reads the name as the subject and gives the verb a subject's form ("Whisper lists the
+// pull requests", "Whisper showed the last three comments", the run of 2026-12-12; "Whisper stops talking", CommandOf).
 var callWords = map[string]bool{
 	"what": true, "what's": true, "whats": true, "who": true, "who's": true, "where": true, "when": true,
 	"why": true, "how": true, "is": true, "are": true, "can": true, "could": true, "would": true, "will": true,
@@ -215,7 +215,7 @@ func (d *Detector) Find(text string) (Match, bool) {
 		if n := normalise(tokens[i]); openers[n] && (!commaOpeners[n] || strings.HasSuffix(tokens[i], ",")) && !endsSentence(tokens[i]) && i+1 < len(tokens) {
 			at, addressed, setOffOnly = i+1, addressOpeners[n], setOffOpeners[n]
 		}
-		if m, ok := d.matchAt(tokens, at, addressed); ok && (!setOffOnly || nameSetOff(tokens, m)) {
+		if m, ok := d.matchAt(tokens, at, addressed); ok && (!setOffOnly || d.calledAfterOpener(text, tokens, m)) {
 			return m, true
 		}
 		for at := i + 1; widen && at <= i+2 && at < len(tokens) && strings.HasSuffix(tokens[at-1], ","); at++ {
@@ -272,7 +272,7 @@ func (d *Detector) matchAt(tokens []string, at int, addressed bool) (Match, bool
 		if at+len(p.words) > len(tokens) {
 			continue
 		}
-		exact, ok, strict := true, true, false
+		exact, ok, strict, lead := true, true, false, false
 		for k, want := range p.words {
 			got := normalise(tokens[at+k])
 			if got == want {
@@ -283,6 +283,7 @@ func (d *Detector) matchAt(tokens []string, at int, addressed bool) (Match, bool
 				break
 			}
 			exact, strict = false, strict || commaOnly[got]
+			lead = lead || k == 0 && len(p.words) > 1
 		}
 		if !ok {
 			continue
@@ -293,6 +294,11 @@ func (d *Detector) matchAt(tokens []string, at int, addressed bool) (Match, bool
 		case exact:
 		case strict && !strings.HasSuffix(tokens[last], ",") && len(rest) > 0:
 			continue
+		// A sound-alike of a longer phrase's first word ("Post" for "Ghost") is also an
+		// ordinary word before the name as a noun ("Post Wispr notes to the channel."): the name
+		// must be set off, by a comma or by closing its sentence (Sol's review of #262 at 5de65f3e).
+		case lead && !strings.HasSuffix(tokens[last], ",") && !endsSentence(tokens[last]):
+			continue
 		case !callFollows(tokens[last], rest, addressed):
 			continue
 		}
@@ -301,12 +307,30 @@ func (d *Detector) matchAt(tokens []string, at int, addressed bool) (Match, bool
 	return Match{}, false
 }
 
-// nameSetOff reports whether the name m matched is set off from the words after it as a name a
-// person calls: by a comma, or by closing its sentence before a call word.
-func nameSetOff(tokens []string, m Match) bool {
+// calledAfterOpener reports whether the name m matched, after an opener of setOffOpeners, is called:
+// set off by a comma or by closing its sentence, in a text with no quotation; and, when Deepgram
+// wrote it as a sound-alike, with a call word next. After "I", a comma alone does not make "whisper"
+// the name: "I whisper, especially in meetings." is the verb (Sol's review of #262 at 5de65f3e).
+func (d *Detector) calledAfterOpener(text string, tokens []string, m Match) bool {
 	rest := strings.Fields(m.Rest)
-	last := tokens[len(tokens)-len(rest)-1]
-	return strings.HasSuffix(last, ",") || endsSentence(last) && len(rest) > 0 && callWords[normalise(rest[0])]
+	end := len(tokens) - len(rest)
+	last := tokens[end-1]
+	if Quoted(text) || !strings.HasSuffix(last, ",") && !endsSentence(last) {
+		return false
+	}
+	for _, p := range d.phrases {
+		if p.text != m.Phrase || end < len(p.words) {
+			continue
+		}
+		exact := true
+		for k, want := range p.words {
+			exact = exact && normalise(tokens[end-len(p.words)+k]) == want
+		}
+		if exact {
+			return true
+		}
+	}
+	return len(rest) > 0 && callWords[normalise(rest[0])]
 }
 
 // IsName reports whether word, followed by next ("" for none), is how Deepgram writes the first
