@@ -2609,6 +2609,13 @@ def stream():
             if event["type"].startswith(("voice_", "agent_")):
                 event["at_mono_ns"] = item["due"] * 1_000_000
             event.update({k: v for k, v in item["event"].items() if k != "type"})
+            if event.get("session_id") == "foreign-2" and "write-partial-foreign" in SCENARIO:
+                sys.stdout.write(json.dumps(event)[:20])
+                sys.stdout.flush()
+                write("foreign-start-delivered", "partial\n")
+                while test_running():
+                    time.sleep(0.1)
+                return 0
             sys.stdout.write(json.dumps(event))
         sys.stdout.flush()
         if any(item["event"].get("type") == "session_started" and item["event"].get("session_id") == "foreign-2" for item in due):
@@ -2837,6 +2844,8 @@ def echo_api(method, path, body, answer):
                 return answer(200, {"id": speech["id"], "status": "completed" if done else "playing", "bytes_written": 0, "duration_ms": SPEECH_MS if done else 0})
         return answer(404, {"error": "unknown request id"})
     if method == "GET" and path.startswith("/api/sessions?"):
+        if "write-inventory-unreadable" in SCENARIO and read("foreign-start-delivered"):
+            return answer(503, {"error": "session listing unavailable"})
         query = dict(part.split("=", 1) for part in path.split("?", 1)[1].split("&") if "=" in part)
         listed = [{"id": s["id"], "started_at": s["started_at"], "status": session_status(s, t), "test_session": s.get("test", False)}
                   for s in seeded() if s["started_at"][:10] == query.get("date")]
@@ -3927,6 +3936,8 @@ launch write-no-control-comment 'write-acts,write-no-control-comment' '' -- "${w
 launch write-no-test-sessions 'write-acts,no-test-sessions' '' -- "${write_args[@]}"
 launch write-no-exchange 'write-acts,write-no-exchange' '' -- "${write_args[@]}"
 launch write-foreign-before-resume 'write-acts,write-foreign-before-resume' '' -- "${write_args[@]}"
+launch write-foreign-partial 'write-acts,write-foreign-before-resume,write-partial-foreign' '' -- "${write_args[@]}"
+launch write-foreign-unreadable 'write-acts,write-foreign-before-resume,write-partial-foreign,write-inventory-unreadable' '' -- "${write_args[@]}"
 launch write-foreign-before-accept 'write-acts,write-foreign-before-accept' '' -- "${write_args[@]}"
 launch audit-omit 'write-acts,audit-omit-owned' '' -- "${write_args[@]}"
 launch audit-null 'write-acts,audit-null-owned' '' -- "${write_args[@]}"
@@ -3985,6 +3996,19 @@ expect_restored write-foreign-before-resume
   jq -e 'any(.[]; .id == "foreign-2")' "$root/write-foreign-before-resume/state/sessions.json" >/dev/null &&
   ! grep -Fxq foreign-2 "$root/write-foreign-before-resume/state/deleted.log" 2>/dev/null \
   || check_failed 'write-foreign-before-resume: the unrelated session or WAV was deleted'
+expect_rc write-foreign-partial 1
+expect_line write-foreign-partial 'foreign-2 is kept and unowned'
+expect_restored write-foreign-partial
+expect_rc write-foreign-unreadable 1
+expect_line write-foreign-unreadable 'UNKNOWN: write-acts: cannot identify retained unowned sessions'
+expect_restored write-foreign-unreadable
+for name in write-foreign-partial write-foreign-unreadable; do
+  [[ $(cat "$root/$name/state/foreign-start-delivered") == partial &&
+     -s $root/$name/state/foreign-2.wav ]] &&
+    jq -e 'any(.[]; .id == "foreign-2")' "$root/$name/state/sessions.json" >/dev/null &&
+    ! grep -Fxq foreign-2 "$root/$name/state/deleted.log" 2>/dev/null \
+    || check_failed "$name: the partial-event control lost the foreign session or its WAV"
+done
 expect_rc write-foreign-before-accept 0
 expect_restored write-foreign-before-accept
 [[ -s $root/write-foreign-before-accept/state/foreign-start-delivered &&
@@ -4235,7 +4259,7 @@ if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
     printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'write-acts acceptance test: 48 cases checked\n'
+  printf 'write-acts acceptance test: 50 cases checked\n'
   exit 0
 fi
 

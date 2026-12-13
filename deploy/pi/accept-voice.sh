@@ -2529,9 +2529,37 @@ write_unowned_starts() {
     event=$(ws_event session_started "$n") || return 1
     [[ -n $event ]] || return 0
     id=$(jq -r '.session_id // empty' <<<"$event")
-    [[ -z $id ]] || note "$id is kept and unowned"
+    [[ -z $id ]] || printf '%s\n' "$id"
     n=$((n + 1))
   done
+}
+
+# Inventory supplements the old stream only for reporting. It never grants
+# authority to delete a session.
+write_report_unowned() {
+  local events= id event_ok=true inventory_ok=true count=0
+  local -A reported=()
+  events=$(write_unowned_starts) || event_ok=false
+  while IFS= read -r id; do
+    [[ $id =~ ^[A-Za-z0-9_-]+$ && -z ${reported[$id]+x} ]] || continue
+    reported[$id]=1
+    note "$id is kept and unowned"
+    count=$((count + 1))
+  done <<<"$events"
+  if new_sessions; then
+    for id in "${new_ids[@]}" "${new_ordinary[@]}"; do
+      [[ $id =~ ^[A-Za-z0-9_-]+$ && -z ${reported[$id]+x} ]] || continue
+      reported[$id]=1
+      note "$id is kept and unowned"
+      count=$((count + 1))
+    done
+  else
+    inventory_ok=false
+  fi
+  if ((count == 0)) && [[ $event_ok != true || $inventory_ok != true ]]; then
+    printf 'UNKNOWN: write-acts: cannot identify retained unowned sessions\n'
+    return 1
+  fi
 }
 
 
@@ -2571,7 +2599,7 @@ write_cleanup() {
     if [[ $write_event_scope != true ]]; then
       # No subscription was opened after our successful resume. All starts
       # visible on the earlier subscription are unowned.
-      write_unowned_starts || result=1
+      write_report_unowned || result=1
     elif [[ -n ${ws_capture:-} ]]; then
       started=$(ws_event session_started 1)
     fi
