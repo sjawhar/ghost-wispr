@@ -2405,8 +2405,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     stream completed is printed as `status after the streams:` and changes no verdict. Give it
     `-save DIR`, a directory that does not exist, to keep each stream's results, interim and
     final, and the error it ended on, as `DIR/keyterms-on.json` and, when that stream runs,
-    `DIR/keyterms-off.json`, and once the keyterms-on stream completed, the status failure read
-    after the last stream, if any, as `DIR/outcome.json`; `-saved DIR -calls calls.json`, in place
+    `DIR/keyterms-off.json`, and once the run streams no more, the status failure read after the
+    last stream, if any, as `DIR/outcome.json`; `-saved DIR -calls calls.json`, in place
     of `-audio`, with the `-keyterms` the saving run had, scores them again with no stream and no
     status read, and ends as the run that saved them did, so a change to the wake rule is scored
     on the same results in seconds, not in another night of streaming.

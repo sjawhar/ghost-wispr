@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -204,6 +205,64 @@ func TestALateStatusFailureIsPrintedAndChangesNoVerdict(t *testing.T) {
 		!strings.Contains(late.String(), "\nstatus after the streams: status: HTTP 503\n") {
 		t.Fatalf("with a late status failure: exit %d:\n%s\nwant the status line, and the keyterms=on lines, verdict and exit %d of:\n%s",
 			lateCode, late.String(), firstCode, first.String())
+	}
+}
+
+// releaseOnWrite is stdout for a run that closes release once the run prints a line holding mark.
+type releaseOnWrite struct {
+	bytes.Buffer
+	mark    string
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *releaseOnWrite) Write(p []byte) (int, error) {
+	n, err := w.Buffer.Write(p)
+	if strings.Contains(w.String(), w.mark) {
+		w.once.Do(func() { close(w.release) })
+	}
+	return n, err
+}
+
+// TestALateStatusFailureIsKeptWhenTheVerdictStreamFails fails if a status failure that a background
+// poll reads after the keyterms-on stream ended on its own error is lost (Sol's review of #261 at
+// bc9dff34): the poll is pending as the stream returns, and its HTTP 503 arrives once the run printed
+// the stream's partial lines, after the stream's status read. The run prints it as `status after
+// the streams:` before the stream's UNKNOWN, saves it, and the -saved replay prints the same, in
+// both modes.
+func TestALateStatusFailureIsKeptWhenTheVerdictStreamFails(t *testing.T) {
+	shortMeasurementStatusBackgroundPoll(t)
+	audio, callsPath := transcriptMeasurementInputs(t)
+	for _, keyterms := range []string{"on", "on,off"} {
+		var reads atomic.Int32
+		held := make(chan struct{})
+		out := &releaseOnWrite{mark: "interrupted=true", release: make(chan struct{})}
+		var heldOnce sync.Once
+		status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if reads.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"paused":true,"capturing":false,"active_session_id":""}`))
+				return
+			}
+			heldOnce.Do(func() { close(held) })
+			<-out.release
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		}))
+		saved := filepath.Join(t.TempDir(), "saved")
+		code := runMeasureTranscriptFor([]string{"-status-url", status.URL, "-audio", audio, "-calls", callsPath, "-keyterms", keyterms, "-save", saved},
+			out, out, transcriptStreamFunc(func(context.Context, []string, []string, *measurementStatus) (transcriptRun, error) {
+				<-held
+				return transcriptRun{files: 1, samples: local.SampleRate, final: true}, errors.New("provider failed")
+			}))
+		status.Close()
+		first := out.String()
+		if code != 1 || !strings.HasSuffix(first, "\nstatus after the streams: status: HTTP 503\nUNKNOWN: provider failed\n") {
+			t.Errorf("-keyterms %s: exit %d:\n%s\nwant exit 1, the late status failure, then the stream's UNKNOWN", keyterms, code, first)
+		}
+		var replay bytes.Buffer
+		replayCode := runMeasureTranscriptFor([]string{"-calls", callsPath, "-saved", saved, "-keyterms", keyterms}, &replay, &replay, nil)
+		if replayCode != code || replay.String() != first {
+			t.Errorf("-keyterms %s: replay = exit %d:\n%s\nwant exit %d:\n%s", keyterms, replayCode, replay.String(), code, first)
+		}
 	}
 }
 
