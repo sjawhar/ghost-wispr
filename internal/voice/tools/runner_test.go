@@ -78,26 +78,27 @@ func (s *runnerSpeaker) Say(ctx context.Context, text string) (monoclock.Stamp, 
 }
 
 type runnerRig struct {
-	set     *Set
-	store   *runnerStore
-	writer  *runnerWriter
-	speaker *runnerSpeaker
-	windows chan chan time.Time
-	told    chan string
-	holds   chan bool
-	sounds  chan struct{}
-	cancel  context.CancelFunc
+	set         *Set
+	store       *runnerStore
+	writer      *runnerWriter
+	speaker     *runnerSpeaker
+	windows     chan chan time.Time
+	told        chan string
+	holds       chan bool
+	windowHolds chan bool
+	sounds      chan struct{}
+	cancel      context.CancelFunc
 }
 
 func newRunnerRig(t *testing.T) *runnerRig {
 	t.Helper()
-	r := &runnerRig{store: &runnerStore{}, writer: &runnerWriter{writes: make(chan string, 4)}, speaker: &runnerSpeaker{sentences: make(chan string, 8), release: make(chan time.Time, 8)}, windows: make(chan chan time.Time, 4), told: make(chan string, 8), holds: make(chan bool, 8), sounds: make(chan struct{}, 4)}
+	r := &runnerRig{store: &runnerStore{}, writer: &runnerWriter{writes: make(chan string, 4)}, speaker: &runnerSpeaker{sentences: make(chan string, 8), release: make(chan time.Time, 8)}, windows: make(chan chan time.Time, 4), told: make(chan string, 8), holds: make(chan bool, 8), windowHolds: make(chan bool, 16), sounds: make(chan struct{}, 4)}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	t.Cleanup(cancel)
 	r.set = New(&Config{Writer: r.writer, Store: r.store, Speak: r.speaker})
 	r.set.actAfter = func(time.Duration) <-chan time.Time { ch := make(chan time.Time, 1); r.windows <- ch; return ch }
-	r.set.SetActHooks(ActHooks{Context: ctx, HoldVoiceAudio: func(v bool) { r.holds <- v }, OwnSpeech: func(string) {}, Tell: func(_ context.Context, text string) error { r.told <- text; return nil }, ErrorSound: func(_, _ string) { r.sounds <- struct{}{} }})
+	r.set.SetActHooks(ActHooks{Context: ctx, HoldVoiceAudio: func(v bool) { r.holds <- v }, HoldCancelWindow: func(v bool) { r.windowHolds <- v }, OwnSpeech: func(string) {}, Tell: func(_ context.Context, text string) error { r.told <- text; return nil }, ErrorSound: func(_, _ string) { r.sounds <- struct{}{} }})
 	return r
 }
 func (r *runnerRig) enqueue(t *testing.T, id string) {
@@ -151,6 +152,60 @@ func (r *runnerRig) finishSentence(t *testing.T, want string) {
 	}
 	if got := receive(t, r.told); got != "Wispr said to the room: "+want {
 		t.Fatal(got)
+	}
+}
+
+func TestActWindowHoldSurvivesUntilTimeoutCancelOrPause(t *testing.T) {
+	for _, ending := range []string{"timeout", "cancel", "pause"} {
+		t.Run(ending, func(t *testing.T) {
+			r := newRunnerRig(t)
+			r.enqueue(t, "one")
+			end, window := r.readback(t)
+			select {
+			case held := <-r.windowHolds:
+				if !held {
+					t.Fatal("window hold was not acquired")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("window hold was not acquired")
+			}
+			select {
+			case v := <-r.windowHolds:
+				t.Fatalf("window hold changed before the outcome: %t", v)
+			default:
+			}
+			switch ending {
+			case "timeout":
+				window <- end.Add(10 * time.Second)
+			case "cancel":
+				r.set.Heard("cancel", end.Add(time.Second))
+			case "pause":
+				r.cancel()
+			}
+			if receive(t, r.windowHolds) {
+				t.Fatal("window hold was not released")
+			}
+			switch ending {
+			case "timeout":
+				if got := receive(t, r.writer.writes); got != "LINUX-1622" {
+					t.Fatal(got)
+				}
+				r.finishSentence(t, "Done: LINUX-1622.")
+			case "cancel":
+				r.finishSentence(t, "Cancelled")
+			case "pause":
+				select {
+				case <-r.writer.writes:
+					t.Fatal("a paused act wrote")
+				default:
+				}
+			}
+			select {
+			case v := <-r.windowHolds:
+				t.Fatalf("window hold changed more than twice: %t", v)
+			default:
+			}
+		})
 	}
 }
 

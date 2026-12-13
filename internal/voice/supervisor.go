@@ -404,8 +404,9 @@ type pendingAnswer struct {
 }
 
 type ownWords struct {
-	words map[string]bool
-	at    time.Time
+	words  map[string]bool
+	at     time.Time
+	speech uint64 // zero for application speech or the legacy supervisor
 }
 
 // exchangeTimes are when an exchange's wake and its last turn were; they hold

@@ -9,6 +9,9 @@ import (
 	"time"
 )
 
+// VoiceDeliveryUnknown marks generated speech not confirmed heard by the room.
+const VoiceDeliveryUnknown = "delivery_unknown"
+
 // VoiceItem is one row of the meeting voice record.
 type VoiceItem struct {
 	ID          int64

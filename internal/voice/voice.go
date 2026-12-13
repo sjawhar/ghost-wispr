@@ -53,6 +53,11 @@ type Conversation interface {
 	Close() error
 }
 
+// AudioHoldMode distinguishes discarded act audio from a pending late answer.
+type AudioHoldMode interface {
+	HoldAudioMode(held, discard bool)
+}
+
 // TalkEventKind identifies one event emitted by a Conversation.
 type TalkEventKind int
 
@@ -65,18 +70,20 @@ const (
 	Cancelled
 	Err
 	Closed
+	SpeechUncertain
 )
 
 // TalkEvent is one event emitted by a Conversation.
 type TalkEvent struct {
-	Kind     TalkEventKind
-	Text     string
-	Speech   uint64
-	Call     tools.Call
-	HandedAt time.Time
-	CallID   string
-	Err      error
-	At       time.Time
+	Kind      TalkEventKind
+	Text      string
+	Speech    uint64
+	Uncertain bool // playback of this text cannot be confirmed
+	Call      tools.Call
+	HandedAt  time.Time
+	CallID    string
+	Err       error
+	At        time.Time
 }
 
 // Recorder persists the meeting voice record.

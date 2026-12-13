@@ -54,6 +54,7 @@ type observed struct {
 
 	mu      sync.Mutex
 	handled []voice.TalkEventKind
+	events  []voice.TalkEvent
 	holds   []bool
 }
 
@@ -71,6 +72,7 @@ func observe(c voice.Conversation, ignoreHold, muteOnSpeech bool, beforeError fu
 			o.out <- e
 			o.out <- voice.TalkEvent{}
 			o.mu.Lock()
+			o.events = append(o.events, e)
 			o.handled = append(o.handled, e.Kind)
 			o.mu.Unlock()
 		}
@@ -90,6 +92,20 @@ func (o *observed) HoldAudio(hold bool) {
 	o.Conversation.HoldAudio(hold)
 }
 
+func (o *observed) HoldAudioMode(hold, discard bool) {
+	o.mu.Lock()
+	o.holds = append(o.holds, hold)
+	o.mu.Unlock()
+	if hold && o.ignoreHold {
+		return
+	}
+	if mode, ok := o.Conversation.(voice.AudioHoldMode); ok {
+		mode.HoldAudioMode(hold, discard)
+	} else {
+		o.Conversation.HoldAudio(hold)
+	}
+}
+
 // count is how many events of kind the loop has handled.
 func (o *observed) count(kind voice.TalkEventKind) int {
 	o.mu.Lock()
@@ -101,6 +117,12 @@ func (o *observed) count(kind voice.TalkEventKind) int {
 		}
 	}
 	return n
+}
+
+func (o *observed) eventsNow() []voice.TalkEvent {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return slices.Clone(o.events)
 }
 
 func (o *observed) held() bool {

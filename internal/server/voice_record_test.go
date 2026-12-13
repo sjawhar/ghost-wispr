@@ -107,6 +107,51 @@ func getVoiceRecord(t *testing.T, store SessionStore, sessionID string) *httptes
 	return rr
 }
 
+func TestVoiceRecordSeparatesUncertainSpeechAfterSessionEnd(t *testing.T) {
+	store := voiceRecordStore(t, "dispatch://INFRA-9")
+	from, to := recordStart.Add(2*time.Minute), recordStart.Add(2*time.Minute+time.Second)
+	_, inserted, err := store.AddVoiceItem(storage.VoiceItem{
+		SessionID: recordSession, Exchange: 4, At: to, HeardFrom: &from, HeardTo: &to,
+		Kind: "said", Text: "unconfirmed words", Status: "delivery_unknown",
+	})
+	if err != nil || !inserted {
+		t.Fatalf("add unconfirmed speech: inserted=%t err=%v", inserted, err)
+	}
+	if err := store.EndSession(recordSession, to.Add(time.Minute), "", "session_ended"); err != nil {
+		t.Fatal(err)
+	}
+	rr := getVoiceRecord(t, store, recordSession)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var page []struct {
+		Said []struct {
+			Text string `json:"text"`
+		} `json:"said"`
+		Uncertain []struct {
+			Text string `json:"text"`
+		} `json:"uncertain"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	var found, heardControl bool
+	for _, exchange := range page {
+		for _, said := range exchange.Said {
+			if said.Text == "unconfirmed words" {
+				t.Error("unconfirmed speech was presented as heard")
+			}
+			heardControl = heardControl || said.Text == "INFRA-1027 is in review."
+		}
+		for _, unknown := range exchange.Uncertain {
+			found = found || unknown.Text == "unconfirmed words"
+		}
+	}
+	if !found || !heardControl {
+		t.Fatalf("unconfirmed speech found=%t, normal said control found=%t", found, heardControl)
+	}
+}
+
 // voiceRecordPage decodes a 200 answer as JSON values, so a field that is
 // missing or misnamed shows.
 func voiceRecordPage(t *testing.T, rr *httptest.ResponseRecorder) []any {
@@ -416,15 +461,20 @@ func TestOpenAPISpecDocumentsTheVoiceRecord(t *testing.T) {
 		}
 	}
 	exchange, _ := dig(t, responses, "200", "content", "application/json", "schema", "items", "properties").(map[string]any)
-	for _, field := range []string{"session_id", "exchange", "at", "heard", "said", "calls", "writes", "messages", "replies"} {
+	for _, field := range []string{"session_id", "exchange", "at", "heard", "said", "uncertain", "calls", "writes", "messages", "replies"} {
 		if _, found := exchange[field]; !found {
 			t.Errorf("an exchange's properties = %v, want %s", exchange, field)
 		}
 	}
+	required, _ := dig(t, responses, "200", "content", "application/json", "schema", "items", "required").([]string)
+	if len(required) == 0 || slices.Contains(required, "uncertain") {
+		t.Errorf("exchange required = %v, want uncertain optional", required)
+	}
 	for list, fields := range map[string][]string{
-		"writes":   {"act", "status", "reason", "target", "link", "arguments", "left_the_unit"},
-		"messages": {"act", "status", "target", "arguments", "left_the_unit", "replies"},
-		"calls":    {"name", "status"},
+		"uncertain": {"text", "held"},
+		"writes":    {"act", "status", "reason", "target", "link", "arguments", "left_the_unit"},
+		"messages":  {"act", "status", "target", "arguments", "left_the_unit", "replies"},
+		"calls":     {"name", "status"},
 	} {
 		properties, _ := dig(t, exchange, list, "items", "properties").(map[string]any)
 		for _, field := range fields {

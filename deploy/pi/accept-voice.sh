@@ -1947,7 +1947,11 @@ start_unit_run() {
   subscribe_ws
   # The run's first change is the resume below, which with --unit reads the unit last, after the
   # clock and right before the POST, and only then arms the exit's restore (resume_capture's ARM).
-  resume_capture '' '' changed
+  if [[ $step == write-acts ]]; then
+    resume_capture '' '/api/resume?test_session=true' changed
+  else
+    resume_capture '' '' changed
+  fi
   pass "capture: resumed on the loopback in $capturing_ms ms"
   pass "deepgram: connected $connected_ms ms after the resume"
 }
@@ -2668,9 +2672,33 @@ write_read() {
   [[ $http_code == 200 ]] || unknown "write-acts: cannot read $1: $(http_says)"
 }
 
+# Match a text marker without treating capitalization as a content change.
+write_has_text() {
+  python3 -c 'import sys
+text = sys.stdin.read()
+raise SystemExit(0 if sys.argv[1].casefold() in text.casefold() else 1)
+' "$1"
+}
+
+write_cancelled_absent() {
+  python3 -c 'import json, sys
+rows = json.load(sys.stdin)
+control, marker = sys.argv[1], sys.argv[2].casefold()
+valid = isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+if valid:
+    valid = any(row.get("id") == control for row in rows)
+if valid:
+    valid = all(row.get("body") is None or (isinstance(row["body"], str) and marker not in row["body"].casefold()) for row in rows)
+raise SystemExit(0 if valid else 1)
+' "$1" "$2"
+}
+
 step_write_acts() {
-  local fixture_dir body key name index clip expected act link id deadline kind start path field created row_at status failure_wait comment_link= comment_id= comment_act=
+  local fixture_dir body key name index clip expected act link id deadline kind start path field created row_at status failure_wait spec comment_link= comment_id= comment_act=
   local -A clips texts
+  spec=$(api_get /api/openapi.json) || unknown 'write-acts: cannot read test-session support'
+  jq -e '.paths["/api/resume"].post.parameters // [] | any(.name == "test_session")' >/dev/null <<<"$spec" \
+    || unknown 'write-acts: this unit does not support test sessions'
   [[ -r $script ]] || unknown "write-acts: cannot read fixture $script"
   jq -e 'type == "object" and
     ([.file,.notes,.ask,.comment,.cancelled,.undo] | all(type == "object" and (.clip | type == "string" and length > 0))) and
@@ -2746,7 +2774,7 @@ step_write_acts() {
       jq -e '.link == ""' >/dev/null <<<"$write_row_json" || fail 'write-acts: cancelled write has a link'
       [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$write_issue" ]] \
         || fail 'write-acts: cancelled write targeted another issue'
-      jq -e --arg text "${texts[cancelled]}" '.text | contains($text)' <<<"$write_row_json" >/dev/null \
+      jq -er '.text | strings' <<<"$write_row_json" | write_has_text "${texts[cancelled]}" \
         || fail 'write-acts: cancelled row has the wrong text'
       while (($(now_ms) * 1000000 < start + 11000000000)); do sleep 0.2; done
       journal_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
@@ -2756,9 +2784,8 @@ step_write_acts() {
         fail 'write-acts: cancelled write reached Dispatch'
       fi
       write_read "/api/v1/issues/$write_issue/comments"
-      jq -e --arg id "$comment_id" --arg text "${texts[cancelled]}" \
-        'type == "array" and any(.[]; .id == $id) and (all(.[]; ((.body // "") | contains($text) | not)))' \
-        "$http_body" >/dev/null || fail 'write-acts: cancelled comment exists, or the comment list missed the control'
+      write_cancelled_absent "$comment_id" "${texts[cancelled]}" <"$http_body" \
+        || fail 'write-acts: cancelled comment exists, or the comment list missed the control'
       pass 'write-acts: cancelled write has no link'
       continue
     fi
@@ -2799,7 +2826,7 @@ step_write_acts() {
         || fail "write-acts: file_issue status error ($(jq -r '.reason // "no reason"' <<<"$write_row_json")): Dispatch created $key but the write was not confirmed"
       [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$project" ]] \
         || fail 'write-acts: file_issue row names the wrong project'
-      jq -e --arg text "${texts[file]}" '.text | contains($text)' <<<"$write_row_json" >/dev/null \
+      jq -er '.text | strings' <<<"$write_row_json" | write_has_text "${texts[file]}" \
         || fail 'write-acts: file_issue row has the wrong text'
       write_read "/api/v1/issues/$key"
       expected=$(jq -r '.file.title' "$script")
@@ -2808,7 +2835,7 @@ step_write_acts() {
       jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
         || fail "write-acts: filed issue $key has an assignee or a route"
       write_read "/api/v1/issues/$key/artifacts/spec/text"
-      jq -e --arg text "${texts[file]}" '.markdown | contains($text)' "$http_body" >/dev/null \
+      jq -er '.markdown | strings' "$http_body" | write_has_text "${texts[file]}" \
         || fail 'write-acts: filed issue has the wrong text'
     elif [[ $name == undo ]]; then
       [[ $link == "$comment_link" ]] || fail 'write-acts: undo does not name the comment'
@@ -2824,15 +2851,15 @@ step_write_acts() {
         ask) [[ $link == "dispatch://$write_issue/ask/"* ]] || fail 'write-acts: invalid ask link'; id=${link##*/}; path="/api/v1/asks/$id"; field=ask ;;
       esac
       [[ $id =~ ^[A-Za-z0-9_-]+$ ]] || fail "write-acts: invalid $kind id"
-      jq -e --arg text "${texts[$name]}" '.text | contains($text)' <<<"$write_row_json" >/dev/null \
+      jq -er '.text | strings' <<<"$write_row_json" | write_has_text "${texts[$name]}" \
         || fail "write-acts: $kind row has the wrong text"
       write_read "$path"
       jq -e --arg field "$field" --arg id "$id" --arg issue "$write_issue" --arg actor "$write_actor" \
         '.[$field] | .id == $id and .issue_key == $issue and .author.kind == "session" and .author.id == $actor' \
         "$http_body" >/dev/null || fail "write-acts: $kind does not belong to this run's issue and actor"
       [[ $name != ask ]] || write_ask=$id
-      jq -e --arg field "$field" --arg text "${texts[$name]}" \
-        '.[$field] | (.body // .question // "") | contains($text)' "$http_body" >/dev/null \
+      jq -er --arg field "$field" '.[$field] | (.body // .question // "") | strings' "$http_body" \
+        | write_has_text "${texts[$name]}" \
         || fail "write-acts: $kind read back the wrong text"
       if [[ $name == ask ]]; then
         expected=$(jq -r '.ask.asked_of' "$script")

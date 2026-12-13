@@ -1,12 +1,116 @@
 package gptlive_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
+
+func TestActSuppressionAndNextWakeBoundDeliveryAttribution(t *testing.T) {
+	conversation, conn, _, _ := open(t)
+	defer closeConversation(t, conversation)
+	conn.InputTranscript("question?")
+	waitEvent(t, conversation, voice.Heard)
+
+	conn.OutputTranscript("Before.")
+	conn.OutputAudio([]int16{1000, 1000})
+	waitEvent(t, conversation, voice.SpeechStarted)
+	before := waitEvent(t, conversation, voice.Said)
+	waitEvent(t, conversation, voice.SpeechEnded)
+	mode, ok := conversation.(voice.AudioHoldMode)
+	if !ok {
+		t.Fatal("GPT-Live does not implement the act hold mode")
+	}
+	mode.HoldAudioMode(true, true)
+	conn.OutputTranscript("Suppressed.")
+	conn.OutputAudio([]int16{1000, 1000})
+	conn.InputTranscript("hold barrier")
+	deadline := time.After(time.Second)
+barrier:
+	for {
+		select {
+		case event := <-conversation.Events():
+			if event.Kind == voice.Said && event.Text == "Suppressed." {
+				t.Fatal("act-suppressed text was emitted")
+			}
+			if event.Kind == voice.Heard && event.Text == "hold barrier" {
+				break barrier
+			}
+		case <-deadline:
+			t.Fatal("hold barrier was not received")
+		}
+	}
+	mode.HoldAudioMode(false, false)
+	correction := conn.Expect(t, gptlivetest.SessionThinking)
+	if !strings.Contains(correction.Content, "did not hear") {
+		t.Fatalf("correction does not tell Live the room missed speech: %+v", correction)
+	}
+	conn.OutputTranscript("Uncertain after hold.")
+	conn.OutputAudio([]int16{1000, 1000})
+	waitEvent(t, conversation, voice.SpeechStarted)
+	unknown := waitEvent(t, conversation, voice.Said)
+	waitEvent(t, conversation, voice.SpeechEnded)
+	mode.HoldAudioMode(true, false)
+	mode.HoldAudioMode(false, false)
+	conn.OutputTranscript("After wake.")
+	conn.OutputAudio([]int16{1000, 1000})
+	waitEvent(t, conversation, voice.SpeechStarted)
+	after := waitEvent(t, conversation, voice.Said)
+	waitEvent(t, conversation, voice.SpeechEnded)
+	if before.Uncertain || !unknown.Uncertain || after.Uncertain {
+		t.Fatalf("delivery attribution before=%+v unknown=%+v after=%+v", before, unknown, after)
+	}
+	var savedBefore, savedAfter bool
+	for _, turn := range conversation.Saved() {
+		if turn.Text == "Suppressed." || turn.Text == "Uncertain after hold." {
+			t.Errorf("unconfirmed text entered saved history: %+v", turn)
+		}
+		savedBefore = savedBefore || turn.Text == "Before."
+		savedAfter = savedAfter || turn.Text == "After wake."
+	}
+	if !savedBefore || !savedAfter {
+		t.Fatalf("heard controls missing from saved history: before=%t after=%t", savedBefore, savedAfter)
+	}
+}
+
+func TestActDiscardDoesNotEraseAnEarlierPendingAnswer(t *testing.T) {
+	conversation, conn, _, _ := open(t)
+	defer closeConversation(t, conversation)
+	conversation.HoldAudio(true)
+	conn.OutputTranscript("Earlier pending answer.")
+	pending := waitEvent(t, conversation, voice.Said)
+	if pending.Uncertain {
+		t.Fatalf("earlier pending answer = %+v", pending)
+	}
+	mode := conversation.(voice.AudioHoldMode)
+	mode.HoldAudioMode(true, true)
+	conn.OutputTranscript("Suppressed act speech.")
+	conn.InputTranscript("act barrier")
+	for {
+		event := waitEvent(t, conversation, voice.Heard)
+		if event.Text == "act barrier" {
+			break
+		}
+	}
+	mode.HoldAudioMode(false, false)
+	correction := conn.Expect(t, gptlivetest.SessionThinking)
+	if !strings.Contains(correction.Content, "did not hear") {
+		t.Fatalf("missing discard correction: %+v", correction)
+	}
+	var pendingSaved bool
+	for _, turn := range conversation.Saved() {
+		pendingSaved = pendingSaved || turn.Text == "Earlier pending answer."
+		if turn.Text == "Suppressed act speech." {
+			t.Fatal("act-suppressed text entered saved history")
+		}
+	}
+	if !pendingSaved {
+		t.Fatalf("earlier pending answer was lost: %+v", conversation.Saved())
+	}
+}
 
 func TestAHeldAnswerDoesNotReuseItsEndedAcknowledgement(t *testing.T) {
 	conversation, conn, _, _ := open(t)
@@ -24,6 +128,9 @@ func TestAHeldAnswerDoesNotReuseItsEndedAcknowledgement(t *testing.T) {
 	answer := waitEvent(t, conversation, voice.Said)
 	if answer.Speech == 0 || answer.Speech == ack.Speech {
 		t.Fatalf("held answer reused acknowledgement owner %d: %+v", ack.Speech, answer)
+	}
+	if answer.Uncertain {
+		t.Fatal("a pending late answer was marked dropped")
 	}
 	conn.OutputAudio([]int16{2000, 2000})
 	conn.ResponseCompleted("work")

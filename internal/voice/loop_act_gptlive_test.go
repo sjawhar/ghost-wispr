@@ -12,6 +12,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -181,4 +182,81 @@ func TestTheReadbackEchoIsNotHeardByARealGPTLiveCall(t *testing.T) {
 	}
 	r.closeGate()
 	close(gate)
+}
+
+// A real session and act runner must keep model audio held until the room
+// cancels, without holding the incoming transcript that supplies the cancel.
+func TestWriteWindowDropsModelAudioAndStillHearsCancel(t *testing.T) {
+	store := &liveActStore{}
+	recorder := &liveHeldRecord{}
+	writer := &liveActWriter{writes: make(chan struct{}, 1)}
+	speaker := &liveActSpeaker{said: make(chan string, 2)}
+	set := tools.New(&tools.Config{Store: store, Writer: writer, Speak: speaker})
+	r := newLiveRig(t, func(r *liveRig) { r.actTools, r.rec = set, recorder })
+	c := r.wake("write a comment")
+	c.DelegationCreated("d1", "r1")
+	c.FunctionCall("d1", "c1", "comment", json.RawMessage(`{"issue":"LINUX-1622","body":"details"}`))
+	select {
+	case sentence := <-speaker.said:
+		if !strings.Contains(sentence, "Say cancel") {
+			t.Fatalf("read-back does not name cancel: %q", sentence)
+		}
+	case <-time.After(liveWait):
+		t.Fatal("read-back did not play")
+	}
+	c.waitFor(t, "read-back context", gptlivetest.SessionThinking, 1)
+	if !c.obs.held() {
+		t.Fatal("model audio was released during the cancellation window")
+	}
+	starts := r.voiceStarts()
+	heard := c.obs.count(voice.Heard)
+	c.OutputTranscript("The extra model sentence.")
+	c.OutputAudio(tone(100 * time.Millisecond))
+	c.InputTranscript("window barrier")
+	waitUntil(t, "the model frame barrier", func() bool { return c.obs.count(voice.Heard) > heard })
+	time.Sleep(100 * time.Millisecond)
+	if got := r.voiceStarts(); got != starts {
+		t.Fatalf("model audio started during the window: %d to %d", starts, got)
+	}
+	r.clock.Advance(time.Second)
+	r.hear("cancel")
+	select {
+	case sentence := <-speaker.said:
+		if sentence != "Cancelled" {
+			t.Fatalf("outcome %q, want Cancelled", sentence)
+		}
+	case <-time.After(liveWait):
+		t.Fatal("spoken cancel did not cancel the write")
+	}
+	waitUntil(t, "cancelled act to finish", func() bool { return !set.Busy() })
+	select {
+	case <-writer.writes:
+		t.Fatal("cancelled write reached Dispatch")
+	default:
+	}
+	waitUntil(t, "model audio released after cancel", func() bool { return !c.obs.held() })
+	starts = r.voiceStarts()
+	c.OutputAudio(tone(100 * time.Millisecond))
+	waitUntil(t, "model audio after cancel", func() bool { return r.voiceStarts() > starts })
+	for _, event := range c.obs.eventsNow() {
+		if event.Kind == voice.Said && event.Text == "The extra model sentence." {
+			t.Fatal("act-suppressed text reached the loop")
+		}
+	}
+	r.endSession()
+	waitUntil(t, "the room question in the record", func() bool {
+		rows, _ := recorder.VoiceItems("sess-1")
+		for _, row := range rows {
+			if row.Kind == "heard" {
+				return true
+			}
+		}
+		return false
+	})
+	rows, _ := recorder.VoiceItems("sess-1")
+	for _, row := range rows {
+		if row.Kind == "said" && row.Text == "The extra model sentence." {
+			t.Fatalf("act-suppressed text reached the record: %+v", row)
+		}
+	}
 }

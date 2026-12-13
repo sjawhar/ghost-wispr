@@ -171,30 +171,34 @@ type session struct {
 	startOnce sync.Once
 	closedAck chan struct{}
 
-	mu             sync.Mutex
-	closed         bool
-	holdAudio      bool
-	playbackReady  bool // first HoldAudio installs the loop's playback state
-	resampler      resampler
-	current        *speech
-	lastSpeech     *speech
-	heldSpeech     uint64
-	heldAudioAt    time.Time
-	heldTailSpeech uint64 // prior owner of contiguous audio after a bounded hold
-	heldTailAt     time.Time
-	endingSpeeches map[uint64]bool
-	pendingSaid    []string
-	pendingAt      time.Time
-	heardText      strings.Builder
-	heardAt        time.Time
-	heldText       strings.Builder
-	heldAt         time.Time
-	saved          []voice.SeedTurn
-	functions      map[string]bool
-	delegations    map[string]*delegationState
-	responses      map[string]*responseState
-	calls          map[string]*callState
-	removeSpeech   func()
+	mu               sync.Mutex
+	closed           bool
+	holdAudio        bool
+	discardHeld      bool
+	uncertain        bool // act-suppressed output may arrive until the next wake
+	discarded        bool // an act hold discarded model text or audio
+	playbackReady    bool // first HoldAudio installs the loop's playback state
+	resampler        resampler
+	current          *speech
+	lastSpeech       *speech
+	heldSpeech       uint64
+	heldAudioAt      time.Time
+	heldTailSpeech   uint64 // prior owner of contiguous audio after a bounded hold
+	heldTailAt       time.Time
+	endingSpeeches   map[uint64]bool
+	pendingUncertain bool
+	pendingSaid      []string
+	pendingAt        time.Time
+	heardText        strings.Builder
+	heardAt          time.Time
+	heldText         strings.Builder
+	heldAt           time.Time
+	saved            []voice.SeedTurn
+	functions        map[string]bool
+	delegations      map[string]*delegationState
+	responses        map[string]*responseState
+	calls            map[string]*callState
+	removeSpeech     func()
 
 	eventMu      sync.Mutex
 	eventQueue   []voice.TalkEvent
@@ -207,6 +211,7 @@ type speech struct {
 	id                uint64
 	playback          *audio.Playback
 	transcriptBounded bool   // guarded by session.mu
+	uncertain         bool   // guarded by session.mu
 	failed            bool   // guarded by session.mu; WriteAll and Drain share the fault
 	outputEnded       uint64 // latest consumed Output end; guarded by session.mu
 
@@ -646,17 +651,25 @@ func (s *session) flushPendingLocked() {
 		return
 	}
 	id := speechOwners.Add(1)
-	s.saved = append(s.saved, voice.SeedTurn{Role: "assistant", Text: strings.Join(s.pendingSaid, ""), At: s.pendingAt})
+	if !s.pendingUncertain {
+		s.saved = append(s.saved, voice.SeedTurn{Role: "assistant", Text: strings.Join(s.pendingSaid, ""), At: s.pendingAt})
+	}
 	for _, text := range s.pendingSaid {
-		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: s.pendingAt})
+		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, Uncertain: s.pendingUncertain, At: s.pendingAt})
 	}
 	s.pendingSaid = nil
 	s.pendingAt = time.Time{}
+	s.pendingUncertain = false
 }
 
 func (s *session) saveSpeechLocked(active *speech) {
 	active.mu.Lock()
 	defer active.mu.Unlock()
+	if active.uncertain {
+		active.savedText.Reset()
+		active.savedAt = time.Time{}
+		return
+	}
 	if active.savedText.Len() == 0 {
 		return
 	}
@@ -698,22 +711,33 @@ func (s *session) said(text string) {
 		s.mu.Unlock()
 		return
 	}
+	if s.discardHeld {
+		s.discarded = true
+		s.mu.Unlock()
+		return
+	}
 	active := s.current
 	if active == nil {
 		if last := s.lastSpeech; last != nil {
 			last.mu.Lock()
-			appendFragment(&last.savedText, &last.savedAt, text, now)
+			if !last.uncertain {
+				appendFragment(&last.savedText, &last.savedAt, text, now)
+			}
 			last.mu.Unlock()
 			s.saveSpeechLocked(last)
+			uncertain := last.uncertain
 			s.mu.Unlock()
-			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: last.id, At: now})
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: last.id, Uncertain: uncertain, At: now})
 			return
 		}
 		if s.holdAudio || s.heldSpeech != 0 {
 			id := s.heldSpeechLocked(now)
-			s.appendHeldLocked(text, now)
+			if !s.uncertain {
+				s.appendHeldLocked(text, now)
+			}
+			uncertain := s.uncertain
 			s.mu.Unlock()
-			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: now})
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, Uncertain: uncertain, At: now})
 			return
 		}
 	}
@@ -724,23 +748,26 @@ func (s *session) said(text string) {
 			}
 			s.flushHeardLocked()
 			s.pendingAt = now
+			s.pendingUncertain = s.uncertain
 		}
 		s.pendingSaid = append(s.pendingSaid, text)
 		s.mu.Unlock()
 		return
 	}
 	active.mu.Lock()
-	appendFragment(&active.savedText, &active.savedAt, text, now)
+	if !active.uncertain {
+		appendFragment(&active.savedText, &active.savedAt, text, now)
+	}
 	if !active.started {
 		active.texts = append(active.texts, text)
 		active.mu.Unlock()
 		s.mu.Unlock()
 		return
 	}
-	id := active.id
+	id, uncertain := active.id, active.uncertain
 	active.mu.Unlock()
 	s.mu.Unlock()
-	s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: now})
+	s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, Uncertain: uncertain, At: now})
 }
 
 // A held input has no Output callback. Use the same 100ms audio gap to
@@ -782,6 +809,9 @@ func (s *session) outputAudio(delta string) {
 		return
 	}
 	if s.holdAudio {
+		if s.discardHeld {
+			s.discarded = true
+		}
 		id := s.heldAudioOwnerLocked(time.Now())
 		s.observeSpeechLocked(id, true)
 		s.mu.Unlock()
@@ -794,7 +824,7 @@ func (s *session) outputAudio(delta string) {
 		}
 		s.flushHeldLocked()
 		id := speechOwners.Add(1)
-		active = &speech{id: id, savedIndex: -1, playback: s.start.Out.Begin(audio.InputVoice, id), wake: make(chan struct{}, 1), done: make(chan struct{})}
+		active = &speech{id: id, savedIndex: -1, uncertain: s.uncertain, playback: s.start.Out.Begin(audio.InputVoice, id), wake: make(chan struct{}, 1), done: make(chan struct{})}
 		s.heldSpeech = 0
 		s.heldAudioAt = time.Time{}
 		s.heldTailSpeech = 0
@@ -818,9 +848,11 @@ func (s *session) outputAudio(delta string) {
 			active.savedIndex = -1
 			active.transcriptBounded = false
 		}
-		texts, at := s.pendingSaid, s.pendingAt
-		for _, text := range texts {
-			appendFragment(&active.savedText, &active.savedAt, text, at)
+		texts, at, uncertain := s.pendingSaid, s.pendingAt, s.pendingUncertain
+		if !uncertain {
+			for _, text := range texts {
+				appendFragment(&active.savedText, &active.savedAt, text, at)
+			}
 		}
 		if !active.started && len(texts) != 0 {
 			if len(active.texts) == 0 {
@@ -832,9 +864,10 @@ func (s *session) outputAudio(delta string) {
 		}
 		s.pendingSaid = nil
 		s.pendingAt = time.Time{}
+		s.pendingUncertain = false
 		active.mu.Unlock()
 		for _, text := range texts {
-			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, At: at})
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, Uncertain: uncertain, At: at})
 		}
 	}
 	s.observeSpeechLocked(active.id, false)
@@ -901,6 +934,7 @@ func (s *session) playbackFailed(active *speech, err error) {
 	cancelled := errors.Is(err, audio.ErrCancelled)
 	var texts []string
 	var at time.Time
+	var uncertain bool
 	s.mu.Lock()
 	if active.failed || cancelled && s.current != active {
 		s.mu.Unlock()
@@ -922,13 +956,13 @@ func (s *session) playbackFailed(active *speech, err error) {
 			}
 			s.endingSpeeches[active.id] = true
 		}
-		texts, at = active.texts, active.savedAt
+		texts, at, uncertain = active.texts, active.savedAt, active.uncertain
 		active.texts = nil
 		active.mu.Unlock()
 	}
 	s.mu.Unlock()
 	for _, text := range texts {
-		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, At: at})
+		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, Uncertain: uncertain, At: at})
 	}
 	if !cancelled {
 		s.backendError("audio_output_failed")
@@ -1004,10 +1038,11 @@ func (s *session) onSpeech(event audio.SpeechEvent) {
 		texts := append([]string(nil), active.texts...)
 		active.texts = nil
 		active.mu.Unlock()
+		uncertain := active.uncertain
 		s.mu.Unlock()
 		s.emit(&voice.TalkEvent{Kind: voice.SpeechStarted, Speech: id, At: event.At})
 		for _, text := range texts {
-			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: event.At})
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, Uncertain: uncertain, At: event.At})
 		}
 		return
 	}
@@ -1200,11 +1235,34 @@ func (s *session) Answer(ctx context.Context, callID string, result tools.Result
 }
 
 func (s *session) HoldAudio(hold bool) {
-	var id, oldID uint64
+	s.HoldAudioMode(hold, false)
+}
+
+func (s *session) HoldAudioMode(hold, discard bool) {
+	var id, oldID, cutID uint64
 	var texts, oldTexts []string
 	var oldAt time.Time
+	var textsUncertain, oldUncertain, tell bool
 	s.mu.Lock()
-	wasReady := s.playbackReady
+	wasReady, wasHeld, wasDiscard := s.playbackReady, s.holdAudio, s.discardHeld
+	if hold && discard && !wasDiscard {
+		s.uncertain = true
+	}
+	if wasDiscard && (!hold || !discard) {
+		tell, s.discarded = s.discarded, false
+	}
+	if wasReady && wasHeld && !wasDiscard && !hold && s.uncertain {
+		s.flushPendingLocked()
+		s.uncertain = false
+	}
+	s.discardHeld = hold && discard
+	if wasReady && wasHeld == hold {
+		s.mu.Unlock()
+		if tell {
+			go s.tellDiscarded()
+		}
+		return
+	}
 	s.playbackReady = true
 	s.holdAudio = hold
 	active := s.current
@@ -1220,16 +1278,28 @@ func (s *session) HoldAudio(hold bool) {
 				}
 				s.endingSpeeches[active.id] = true
 			}
-			if bounded {
-				oldID, oldTexts, oldAt = active.id, active.texts, active.savedAt
-			} else {
+			switch {
+			case discard:
+				if active.started {
+					cutID = active.id
+				}
+				if active.savedIndex >= 0 && active.savedIndex < len(s.saved) {
+					s.saved[active.savedIndex].Text = ""
+				}
+				active.uncertain = true
+				active.savedText.Reset()
+				active.savedAt = time.Time{}
+				s.discarded = true
+			case bounded:
+				oldID, oldTexts, oldAt, oldUncertain = active.id, active.texts, active.savedAt, active.uncertain
+			default:
 				id = active.id
 				s.heldSpeech = id
 				s.heldAudioAt = time.Now()
 				s.heldTailSpeech = 0
 				s.heldTailAt = time.Time{}
-				texts = active.texts
-				if active.savedText.Len() != 0 {
+				texts, textsUncertain = active.texts, active.uncertain
+				if active.savedText.Len() != 0 && !active.uncertain {
 					s.appendHeldLocked(active.savedText.String(), active.savedAt)
 					active.savedText.Reset()
 					active.savedAt = time.Time{}
@@ -1249,18 +1319,26 @@ func (s *session) HoldAudio(hold bool) {
 			s.endSpeechLocked(active.id, true)
 		}
 		if len(s.pendingSaid) != 0 {
-			now := s.pendingAt
-			id = s.heldSpeechLocked(now)
-			if len(texts) == 0 {
-				texts = s.pendingSaid
+			if discard {
+				s.discarded = true
 			} else {
-				texts = append(texts, s.pendingSaid...)
-			}
-			for _, text := range s.pendingSaid {
-				s.appendHeldLocked(text, now)
+				now := s.pendingAt
+				id = s.heldSpeechLocked(now)
+				if len(texts) == 0 {
+					texts, textsUncertain = s.pendingSaid, s.pendingUncertain
+				} else {
+					texts = append(texts, s.pendingSaid...)
+					textsUncertain = textsUncertain || s.pendingUncertain
+				}
+				if !s.pendingUncertain {
+					for _, text := range s.pendingSaid {
+						s.appendHeldLocked(text, now)
+					}
+				}
 			}
 			s.pendingSaid = nil
 			s.pendingAt = time.Time{}
+			s.pendingUncertain = false
 		}
 	} else {
 		if !wasReady && active != nil {
@@ -1273,15 +1351,25 @@ func (s *session) HoldAudio(hold bool) {
 		s.heldTailAt = time.Time{}
 	}
 	s.mu.Unlock()
+	if cutID != 0 {
+		s.emit(&voice.TalkEvent{Kind: voice.SpeechUncertain, Speech: cutID, At: time.Now()})
+	}
 	for _, text := range oldTexts {
-		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: oldID, At: oldAt})
+		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: oldID, Uncertain: oldUncertain, At: oldAt})
 	}
 	for _, text := range texts {
-		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, At: time.Now()})
+		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, Uncertain: textsUncertain, At: time.Now()})
 	}
 	if hold && active != nil {
 		s.start.Out.Cancel(audio.InputVoice)
 	}
+	if tell {
+		go s.tellDiscarded()
+	}
+}
+
+func (s *session) tellDiscarded() {
+	_ = s.Context(s.ctx, "The room did not hear the model speech suppressed during the write. Do not assume it was heard.")
 }
 
 func (s *session) Events() <-chan voice.TalkEvent { return s.events }
@@ -1295,18 +1383,23 @@ func (s *session) Pending() int {
 func (s *session) Saved() []voice.SeedTurn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := append([]voice.SeedTurn(nil), s.saved...)
+	out := make([]voice.SeedTurn, 0, len(s.saved))
+	for _, turn := range s.saved {
+		if turn.Text != "" {
+			out = append(out, turn)
+		}
+	}
 	if s.heldText.Len() != 0 {
 		out = append(out, voice.SeedTurn{Role: "assistant", Text: s.heldText.String(), At: s.heldAt})
 	}
 	if s.current != nil {
 		s.current.mu.Lock()
-		if s.current.savedText.Len() != 0 {
+		if !s.current.uncertain && s.current.savedText.Len() != 0 {
 			out = append(out, voice.SeedTurn{Role: "assistant", Text: s.current.savedText.String(), At: s.current.savedAt})
 		}
 		s.current.mu.Unlock()
 	}
-	if len(s.pendingSaid) != 0 {
+	if !s.pendingUncertain && len(s.pendingSaid) != 0 {
 		out = append(out, voice.SeedTurn{Role: "assistant", Text: strings.Join(s.pendingSaid, ""), At: s.pendingAt})
 	}
 	if s.heardText.Len() != 0 {
@@ -1457,7 +1550,7 @@ func (s *session) finishLocked(err error) {
 		s.saveSpeechLocked(active)
 		active.stop()
 		for _, text := range texts {
-			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, At: at})
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, Uncertain: active.uncertain, At: at})
 		}
 	}
 	s.flushHeldLocked()

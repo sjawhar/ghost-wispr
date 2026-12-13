@@ -132,12 +132,13 @@ type GitHub interface {
 
 // ActHooks lets the loop control a read-back act.
 type ActHooks struct {
-	Context        context.Context
-	ErrorSound     func(sessionID, actID string)
-	HoldVoiceAudio func(bool)
-	OwnSpeech      func(text string)
-	Tell           func(context.Context, string) error
-	Timing         func(event, sessionID, actID string, at monoclock.Stamp)
+	Context          context.Context
+	ErrorSound       func(sessionID, actID string)
+	HoldVoiceAudio   func(bool)
+	HoldCancelWindow func(bool) // holds model audio without marking room words as app speech
+	OwnSpeech        func(text string)
+	Tell             func(context.Context, string) error
+	Timing           func(event, sessionID, actID string, at monoclock.Stamp)
 }
 
 type handler struct {

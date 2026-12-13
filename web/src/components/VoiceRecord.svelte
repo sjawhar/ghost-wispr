@@ -52,6 +52,13 @@
               {#if words.held}<span class="voice-held">held</span>{/if}
             </p>
           {/each}
+          {#each exchange.uncertain ?? [] as words (words.id)}
+            <p class="voice-line" data-testid="voice-uncertain">
+              <span class="voice-who">Wispr</span>
+              <span class="voice-text">{words.text}</span>
+              <span class="voice-held">not confirmed heard</span>
+            </p>
+          {/each}
           {#if exchange.calls.length > 0}
             <ul class="voice-calls" aria-label="Calls">
               {#each exchange.calls as call (call.id)}

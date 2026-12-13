@@ -194,6 +194,22 @@ func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
 		t.Fatalf("context called %d times, want failed attempt and retry", count)
 	}
 }
+func TestUncertainSpeechNeverSeedsHeldResults(t *testing.T) {
+	r, rec, _ := heldRig(t)
+	for _, item := range []storage.VoiceItem{
+		{SessionID: "sess-1", Kind: "said", Text: "late answer", Held: true},
+		{SessionID: "sess-1", Kind: "said", Text: "unconfirmed answer", Held: true, Status: storage.VoiceDeliveryUnknown},
+	} {
+		if _, inserted, err := rec.AddVoiceItem(item); err != nil || !inserted {
+			t.Fatalf("store control %q: inserted=%t err=%v", item.Text, inserted, err)
+		}
+	}
+	c := r.wake("what is held")
+	if len(c.start.Seed.Held) != 1 || c.start.Seed.Held[0].Text != "late answer" {
+		t.Fatalf("seed contains %+v, want only the genuine late answer", c.start.Seed.Held)
+	}
+}
+
 func TestHeldResultsEndWithTheRecorderSession(t *testing.T) {
 	r, rec, _ := heldRig(t)
 	if err := r.l.Deliver(context.Background(), message()); err != nil {
@@ -306,6 +322,31 @@ func TestARowCommittedBetweenTheTwoReadsIsNotLost(t *testing.T) {
 		t.Fatal("committed message was not found")
 	}
 }
+func TestGenuineLateAnswerSeedsReplacementConversation(t *testing.T) {
+	r, rec, _ := heldRig(t)
+	c := r.wake("what happened")
+	c.setPending(1)
+	r.quiet()
+	c.say(t, "The bridge is ready.")
+	c.barrier(t)
+	r.clock.Advance(loopSaidSettle)
+	drainRecord(t, r)
+	if !slices.ContainsFunc(heldRows(rec), func(i storage.VoiceItem) bool {
+		return i.Text == "The bridge is ready." && i.Status != storage.VoiceDeliveryUnknown
+	}) {
+		t.Fatal("control: the genuine late answer was not held")
+	}
+	c.send(TalkEvent{Kind: Closed})
+	c.endEvents()
+	eventually(t, "the first conversation to close", c.isClosed)
+	next := r.wake("what is held")
+	if !slices.ContainsFunc(next.start.Seed.Held, func(item storage.VoiceItem) bool {
+		return item.Text == "The bridge is ready." && item.Status != storage.VoiceDeliveryUnknown
+	}) {
+		t.Fatalf("replacement seed did not hold the late answer: %+v", next.start.Seed.Held)
+	}
+}
+
 func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	r, rec, light := heldRig(t)
 	c := r.wake("what happened")

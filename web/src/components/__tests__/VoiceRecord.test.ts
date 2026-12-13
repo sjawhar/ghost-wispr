@@ -16,6 +16,7 @@ function exchangeOfEachKind(text = (words: string) => words): VoiceExchange {
     at: '2026-12-02T09:01:04Z',
     heard: [{ id: 4, at: '2026-12-02T09:01:04Z', text: text('File the notes.'), held: false }],
     said: [{ id: 9, at: '2026-12-02T09:01:10Z', text: text('I filed INFRA-9.'), held: true }],
+    uncertain: [{ id: 12, at: '2026-12-02T09:01:11Z', text: text('Unconfirmed.'), held: false }],
     calls: [{ id: 5, at: '2026-12-02T09:01:05Z', name: 'file_issue', status: 'done' }],
     writes: [
       {
@@ -83,6 +84,10 @@ describe('VoiceRecord', () => {
     const said = within(exchange).getByTestId('voice-said')
     expect(said.textContent).toContain('I filed INFRA-9.')
     expect(said.textContent).toContain('held')
+    const uncertain = within(exchange).getByTestId('voice-uncertain')
+    expect(uncertain.textContent).toContain('Unconfirmed.')
+    expect(uncertain.textContent).toContain('not confirmed heard')
+    expect(uncertain.textContent).not.toContain('held')
     const call = within(exchange).getByTestId('voice-call')
     expect(call.textContent).toContain('file_issue')
     expect(call.textContent).toContain('done')
@@ -102,6 +107,7 @@ describe('VoiceRecord', () => {
     expect(message.textContent).toContain('Did the release ship?')
     expect(message.textContent).toContain(messageLeft)
     expect(within(message).getByTestId('voice-reply').textContent).toContain('Shipped at noon.')
+    expect(within(message).getByTestId('voice-reply').textContent).toContain('held')
 
     const replies = within(exchange).getAllByTestId('voice-reply')
     expect(replies.map((reply) => reply.textContent)).toEqual([
@@ -165,8 +171,16 @@ describe('VoiceRecord', () => {
     show('s1', [exchangeOfEachKind(markup)])
     const { container } = render(VoiceRecord, { sessionId: 's1' })
 
-    for (const id of ['voice-heard', 'voice-said', 'voice-write', 'voice-message']) {
-      expect(screen.getByTestId(id).textContent).toContain('<b>')
+    for (const id of [
+      'voice-heard',
+      'voice-said',
+      'voice-uncertain',
+      'voice-write',
+      'voice-message',
+    ]) {
+      for (const row of screen.getAllByTestId(id)) {
+        expect(row.textContent).toContain('<b>')
+      }
     }
     for (const reply of screen.getAllByTestId('voice-reply')) {
       expect(reply.textContent).toContain('<img src="x" alt="y">')

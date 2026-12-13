@@ -48,6 +48,7 @@ type voiceExchangeView struct {
 	At        time.Time          `json:"at"`
 	Heard     []voiceWordsView   `json:"heard"`
 	Said      []voiceWordsView   `json:"said"`
+	Uncertain []voiceWordsView   `json:"uncertain,omitempty"`
 	Calls     []voiceCallView    `json:"calls"`
 	Writes    []voiceWriteView   `json:"writes"`
 	Messages  []voiceMessageView `json:"messages"`
@@ -195,7 +196,13 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 			exchange.Heard = append(exchange.Heard, voiceWordsView{ID: item.ID, At: item.At, Text: item.Text, Held: item.Held})
 		case "said":
 			exchange := of(item)
-			exchange.Said = append(exchange.Said, voiceWordsView{ID: item.ID, At: item.At, Text: item.Text, Held: item.Held})
+			words := voiceWordsView{ID: item.ID, At: item.At, Text: item.Text, Held: item.Held}
+			if item.Status == storage.VoiceDeliveryUnknown {
+				words.Held = false
+				exchange.Uncertain = append(exchange.Uncertain, words)
+			} else {
+				exchange.Said = append(exchange.Said, words)
+			}
 		case "call":
 			exchange := of(item)
 			exchange.Calls = append(exchange.Calls, voiceCallView{ID: item.ID, At: item.At, Name: item.Name, Status: item.Status, Arguments: item.Arguments})

@@ -1044,6 +1044,12 @@ def write_act(kind, start, end):
     name, act, target, link, text = cases[kind]
     if kind == "write-file":
         write("active-session", "session-1\n")
+        # The fake records the test span it actually opened. An ordinary span
+        # also emits lifecycle notifications, as the recorder does.
+        span = read("span").strip()
+        write("write-session-kind", span + "\n")
+        if span != "test":
+            log_to("write-envoy-events.log", "session.started\nsession.ended\nsummary.ready")
         emit(kind="ws", due=end + 50, event={"type": "voice_exchange_started", "session_id": "session-1"})
         if "write-confirmation-question" in SCENARIO:
             # The voice asks for permission instead of calling file_issue. Its words are
@@ -1051,6 +1057,10 @@ def write_act(kind, start, end):
             speech("speech-confirmation-question", end + 100, 900,
                    text="Should I file the issue in project ABC?")
             return
+    if kind == "write-file" and "write-case-record" in SCENARIO:
+        text = "Paper bridge marker"
+    if kind == "write-file" and "write-case-unicode" in SCENARIO:
+        text = "Straße"
     readback = end + 400
     row = {"id": len(cases) + list(cases).index(kind), "at": iso(end + 100), "act": act, "name": name,
            "status": "held", "target": target, "link": "", "text": text}
@@ -2339,9 +2349,17 @@ def curl(args):
                     return answer(200, {"key": issue, "title": title, "status": "done" if read("closed-" + issue) else "backlog",
                                         "assignee": assignee, "route": None})
                 if method == "GET" and path == "api/v1/issues/ABC" "-2/artifacts/spec/text":
-                    return answer(200, {"markdown": "paper bridge marker"})
+                    markdown = "Straße" if "write-case-unicode" in SCENARIO else "Paper bridge marker" if "write-case-dispatch" in SCENARIO else "paper bridge marker"
+                    return answer(200, {"markdown": markdown})
                 if method == "GET" and path == "api/v1/issues/ABC" "-2/comments":
-                    return answer(200, [{"id": "comment-1", "body": "comment marker"}, {"id": "notes-1", "body": "meeting summary marker"}])
+                    rows = [{"id": "comment-1", "body": "comment marker"}, {"id": "notes-1", "body": "meeting summary marker"}]
+                    if "write-empty-comments" in SCENARIO:
+                        rows = []
+                    if "write-no-control-comment" in SCENARIO:
+                        rows = [{"id": "notes-1", "body": "meeting summary marker"}]
+                    if "write-cancel-case-leak" in SCENARIO:
+                        rows.append({"id": "cancel-leak", "body": "CANCELLED MARKER"})
+                    return answer(200, rows)
                 if method == "GET" and path.startswith("api/v1/comments/"):
                     ident = path.rsplit("/", 1)[1]
                     undone = any(row.get("act") == "undo" and row.get("status") == "ok" for row in write_rows())
@@ -3166,6 +3184,10 @@ new_case() {
  "cancelled":{"clip":"write-cancelled.wav","text":"cancelled marker"},
  "cancel":"write-cancel.wav","undo":{"clip":"write-undo.wav"}}
 JSON
+  if [[ $1 == write-case-unicode ]]; then
+    jq '.file.text = "strasse"' "$dir/writes.json" >"$dir/writes-unicode.json"
+    mv -- "$dir/writes-unicode.json" "$dir/writes.json"
+  fi
   for name in q1 q2 q3; do cp -- "$root/clips/question.wav" "$dir/questions/$name.wav"; done
   for name in t1 t2; do cp -- "$root/clips/talkover.wav" "$dir/talkovers/$name.wav"; done
   for name in b1 b2; do cp -- "$root/clips/backchannel.wav" "$dir/backchannels/$name.wav"; done
@@ -3823,6 +3845,13 @@ run_write_cases() {
 # The write driver must exercise its own reads and refuse a blind or early result.
 write_args=(--step write-acts --project ABC --script @writes.json --event-timeout 10 --answer-timeout 20)
 launch write-pass write-acts '' -- "${write_args[@]}"
+launch write-case-record 'write-acts,write-case-record' '' -- "${write_args[@]}"
+launch write-case-dispatch 'write-acts,write-case-dispatch' '' -- "${write_args[@]}"
+launch write-case-unicode 'write-acts,write-case-unicode' '' -- "${write_args[@]}"
+launch write-cancel-case-leak 'write-acts,write-cancel-case-leak' '' -- "${write_args[@]}"
+launch write-empty-comments 'write-acts,write-empty-comments' '' -- "${write_args[@]}"
+launch write-no-control-comment 'write-acts,write-no-control-comment' '' -- "${write_args[@]}"
+launch write-no-test-sessions 'write-acts,no-test-sessions' '' -- "${write_args[@]}"
 for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused no-failure-chime no-failure-sentence foreign-failure; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
@@ -3836,6 +3865,10 @@ launch write-deadline-late-sentence 'write-acts,write-deadline-late-sentence' ''
 
 check_write_cases() {
   local line name request write_probe_key write_issue_key
+write_probe_key=ABC
+write_probe_key+=-1
+write_issue_key=ABC
+write_issue_key+=-2
 expect_rc write-pass 0
 for line in 'PASS: write-acts: scratch issue created and closed' \
   'PASS: write-acts: file_issue' 'PASS: write-acts: put_notes' \
@@ -3844,10 +3877,25 @@ for line in 'PASS: write-acts: scratch issue created and closed' \
   expect_line write-pass "$line"
 done
 expect_restored write-pass
-write_probe_key=ABC
-write_probe_key+=-1
-write_issue_key=ABC
-write_issue_key+=-2
+for name in write-pass write-case-record write-case-dispatch write-case-unicode; do
+  expect_rc "$name" 0
+  expect_line "$name" 'PASS: write-acts: file_issue'
+  [[ $(cat "$root/$name/state/write-session-kind") == test ]] || check_failed "$name: the write session was not a test session"
+  [[ ! -s $root/$name/state/write-envoy-events.log ]] || check_failed "$name: the fake published a test session to Envoy"
+done
+expect_rc write-cancel-case-leak 1
+expect_line write-cancel-case-leak 'FAIL: write-acts: cancelled comment exists'
+for name in write-empty-comments write-no-control-comment; do
+  expect_rc "$name" 1
+  expect_line "$name" 'FAIL: write-acts: cancelled comment exists, or the comment list missed the control'
+  expect_restored "$name"
+  [[ -s $root/$name/state/closed-$write_probe_key && -s $root/$name/state/closed-$write_issue_key && -s $root/$name/state/ask-retracted ]] \
+    || check_failed "$name: cleanup did not close both issues and retract the ask"
+done
+expect_rc write-no-test-sessions 2
+expect_line write-no-test-sessions 'UNKNOWN: write-acts: this unit does not support test sessions'
+[[ ! -e $root/write-no-test-sessions/state/resumes.log && ! -e $root/write-no-test-sessions/state/preflight-created ]] \
+  || check_failed 'write-no-test-sessions: the driver resumed capture or wrote before checking test-session support'
 # The file request got a question, not a write. The driver must not treat speech
 # as evidence of a successful file_issue, even when it reports the missing row
 # as UNKNOWN rather than FAIL.
@@ -3976,13 +4024,13 @@ done
 expect_rc write-assigned-ok 1
 expect_line write-assigned-ok "FAIL: write-acts: filed issue $write_issue_key has an assignee or a route"
 expect_no_line write-assigned-ok 'PASS: write-acts: file_issue'
-for name in write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
+for name in write-cancel-case-leak write-no-test-sessions write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
   expect_no_line "$name" 'PASS: write-acts: undo'
 done
-for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-cancel-case-leak write-empty-comments write-no-control-comment write-no-test-sessions write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence; do
   expect_restored "$name"
 done
-for name in write-pass write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-assigned write-assigned-ok write-assigned-no-chime write-assigned-no-sentence; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-cancel-case-leak write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-assigned write-assigned-ok write-assigned-no-chime write-assigned-no-sentence; do
   [[ -s $root/$name/state/closed-$write_probe_key && -s $root/$name/state/closed-$write_issue_key ]] \
     || check_failed "$name: this run's issues were not both closed"
 done
@@ -3990,11 +4038,13 @@ for name in write-refused write-no-failure-chime write-no-failure-sentence write
   [[ -s $root/$name/state/closed-$write_probe_key && ! -e $root/$name/state/closed-$write_issue_key ]] \
     || check_failed "$name: cleanup closed an unowned issue or left the preflight issue open"
 done
-[[ -s $root/write-pass/state/ask-retracted ]] || check_failed 'write-pass: the run left its ask open'
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-cancel-case-leak; do
+  [[ -s $root/$name/state/ask-retracted ]] || check_failed "$name: the run left its ask open"
+done
 [[ ! -e $root/write-refusal/state/preflight-created ]] || check_failed 'write-refusal: an issue was created despite refusal'
 [[ ! -e $root/write-pause-fails/state/closed-$write_issue_key && ! -e $root/write-pause-fails/state/ask-retracted ]] \
   || check_failed 'write-pause-fails: scratch cleanup ran without a pause'
-for name in write-pass write-confirmation-question write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence write-deadline-late write-deadline-late-chime write-deadline-late-sentence write-deadline-on-time; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-cancel-case-leak write-empty-comments write-no-control-comment write-no-test-sessions write-confirmation-question write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence write-deadline-late write-deadline-late-chime write-deadline-late-sentence write-deadline-on-time; do
   while IFS= read -r request; do
     case $request in
       "POST https://dispatch.example/api/v1/issues/$write_probe_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_probe_key/status-change"|\
@@ -4013,7 +4063,7 @@ if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
     printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'write-acts acceptance test: 28 cases checked\n'
+  printf 'write-acts acceptance test: 35 cases checked\n'
   exit 0
 fi
 
