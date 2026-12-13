@@ -1788,6 +1788,7 @@ write_issue=
 write_ask=
 write_session=
 write_tracking=false
+write_event_scope=false
 
 # on_exit: every exit after the first change restores the unit, and a restore that fails makes
 # the run fail; for measure-echo, which changes neither .env nor the service, the exit deletes its
@@ -2520,6 +2521,48 @@ write_close() {
   write_request POST "/api/v1/issues/$key/status-change" "$body"
 }
 
+# When our resume was refused, name starts without treating them as ours.
+write_unowned_starts() {
+  local n=1 event id
+  [[ -n ${ws_capture:-} ]] || return 0
+  while :; do
+    event=$(ws_event session_started "$n") || return 1
+    [[ -n $event ]] || return 0
+    id=$(jq -r '.session_id // empty' <<<"$event")
+    [[ -z $id ]] || printf '%s\n' "$id"
+    n=$((n + 1))
+  done
+}
+
+# Inventory supplements the old stream only for reporting. It never grants
+# authority to delete a session.
+write_report_unowned() {
+  local events= id event_ok=true inventory_ok=true count=0
+  local -A reported=()
+  events=$(write_unowned_starts) || event_ok=false
+  while IFS= read -r id; do
+    [[ $id =~ ^[A-Za-z0-9_-]+$ && -z ${reported[$id]+x} ]] || continue
+    reported[$id]=1
+    note "$id is kept and unowned"
+    count=$((count + 1))
+  done <<<"$events"
+  if new_sessions; then
+    for id in "${new_ids[@]}" "${new_ordinary[@]}"; do
+      [[ $id =~ ^[A-Za-z0-9_-]+$ && -z ${reported[$id]+x} ]] || continue
+      reported[$id]=1
+      note "$id is kept and unowned"
+      count=$((count + 1))
+    done
+  else
+    inventory_ok=false
+  fi
+  if ((count == 0)) && [[ $event_ok != true || $inventory_ok != true ]]; then
+    printf 'UNKNOWN: write-acts: cannot identify retained unowned sessions\n'
+    return 1
+  fi
+}
+
+
 # Only keys obtained from this run's create response or its validated file_issue row are closed.
 write_cleanup() {
   local result=0 body key id started
@@ -2552,14 +2595,18 @@ write_cleanup() {
     fi
   done
   if [[ $write_tracking == true ]]; then
-    # The first recorder start belongs to the test span. Never infer ownership
-    # from whichever session happens to be active when cleanup runs.
     started=
-    if [[ -n ${ws_capture:-} ]]; then
+    if [[ $write_event_scope != true ]]; then
+      # No subscription was opened after our successful resume. All starts
+      # visible on the earlier subscription are unowned.
+      write_report_unowned || result=1
+    elif [[ -n ${ws_capture:-} ]]; then
       started=$(ws_event session_started 1)
     fi
     id=$(jq -r '.session_id // empty' <<<"${started:-null}" 2>/dev/null)
-    if [[ -z $id ]]; then
+    if [[ $write_event_scope != true ]]; then
+      :
+    elif [[ -z $id ]]; then
       if ! new_sessions || ((${#new_ids[@]} > 0)); then
         printf 'FAIL: write-acts: cannot identify the test session from its session_started event\n'
         result=1
@@ -2830,6 +2877,11 @@ step_write_acts() {
   write_tracking=true
 
   start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "GHOST_WISPR_VOICE_ENGINE=${engines[0]}"
+  # The old subscription can still deliver starts from before the accepted
+  # resume. A fresh one establishes the ownership boundary without a clock.
+  stop_ws
+  subscribe_ws
+  write_event_scope=true
   for name in file notes ask comment cancelled undo; do
     case $name in file) kind=file_issue; index=1 ;; notes) kind=put_notes; index=1 ;;
       ask) kind=ask_person; index=1 ;; comment) kind=comment; index=1 ;;
