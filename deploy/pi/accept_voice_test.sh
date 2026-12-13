@@ -2482,11 +2482,42 @@ def curl(args):
         if query and query != "test_session=true" and "no-test-sessions" not in SCENARIO:
             return answer(400, {"error": "test_session takes one value, true"})
         test = query == "test_session=true" and "no-test-sessions" not in SCENARIO
+        if test and "write-foreign-before-resume" in SCENARIO:
+            seeded()
+            set_level("recording")
+            t = now_ms()
+            def open_foreign(sessions):
+                sessions.append({"id": "foreign-2", "started_at": iso(t), "ends_at": None,
+                                 "segments": [{"text": "unrelated"}], "test": True})
+            sessions_state(open_foreign)
+            write("foreign-2.wav", "unrelated synthetic audio")
+            write("active-session", "foreign-2\n")
+            emit(kind="ws", due=t, event={"type": "session_started", "session_id": "foreign-2"})
+            deadline = time.time() + 10
+            while not read("foreign-start-delivered") and time.time() < deadline:
+                time.sleep(0.01)
+            if not read("foreign-start-delivered"):
+                return answer(500, {"error": "test fixture did not deliver the foreign start"})
+            return answer(409, {"error": "capture is not paused"})
         if test and level() == "recording":
             return answer(409, {"error": "capture is not paused: a test span starts only from a paused unit"})
         log_to("resumes.log", "test" if test else "plain")
         write("span", "test\n" if test else "plain\n")
         set_level("recording")
+        if test and "write-foreign-before-accept" in SCENARIO:
+            seeded()
+            t = now_ms()
+            def foreign_before_accept(sessions):
+                sessions.append({"id": "foreign-2", "started_at": iso(t), "ends_at": t,
+                                 "segments": [{"text": "unrelated"}], "test": True})
+            sessions_state(foreign_before_accept)
+            write("foreign-2.wav", "unrelated synthetic audio")
+            emit(kind="ws", due=t, event={"type": "session_started", "session_id": "foreign-2"})
+            deadline = time.time() + 10
+            while not read("foreign-start-delivered") and time.time() < deadline:
+                time.sleep(0.01)
+            if not read("foreign-start-delivered"):
+                return answer(500, {"error": "test fixture did not deliver the foreign start"})
         t = now_ms()
         write("resumed-at", "%d\n" % t)
         write("resume-reads", read("status-reads", "0"))
@@ -2580,6 +2611,8 @@ def stream():
             event.update({k: v for k, v in item["event"].items() if k != "type"})
             sys.stdout.write(json.dumps(event))
         sys.stdout.flush()
+        if any(item["event"].get("type") == "session_started" and item["event"].get("session_id") == "foreign-2" for item in due):
+            write("foreign-start-delivered", "1\n")
         time.sleep(0.02)
     return 0
 
@@ -3893,6 +3926,8 @@ launch write-empty-comments 'write-acts,write-empty-comments' '' -- "${write_arg
 launch write-no-control-comment 'write-acts,write-no-control-comment' '' -- "${write_args[@]}"
 launch write-no-test-sessions 'write-acts,no-test-sessions' '' -- "${write_args[@]}"
 launch write-no-exchange 'write-acts,write-no-exchange' '' -- "${write_args[@]}"
+launch write-foreign-before-resume 'write-acts,write-foreign-before-resume' '' -- "${write_args[@]}"
+launch write-foreign-before-accept 'write-acts,write-foreign-before-accept' '' -- "${write_args[@]}"
 launch audit-omit 'write-acts,audit-omit-owned' '' -- "${write_args[@]}"
 launch audit-null 'write-acts,audit-null-owned' '' -- "${write_args[@]}"
 launch audit-ended 'write-acts,write-no-exchange,audit-no-active' '' -- "${write_args[@]}"
@@ -3941,6 +3976,24 @@ for name in write-pass write-confirmation-question write-wrong-title write-no-ex
 done
 expect_rc write-no-exchange 2
 expect_line write-no-exchange 'UNKNOWN: write-acts: no voice exchange event'
+expect_rc write-foreign-before-resume 1
+expect_line write-foreign-before-resume 'FAIL: capture: POST /api/resume?test_session=true failed'
+expect_line write-foreign-before-resume 'foreign-2 is kept and unowned'
+expect_restored write-foreign-before-resume
+[[ -s $root/write-foreign-before-resume/state/foreign-start-delivered &&
+   -s $root/write-foreign-before-resume/state/foreign-2.wav ]] &&
+  jq -e 'any(.[]; .id == "foreign-2")' "$root/write-foreign-before-resume/state/sessions.json" >/dev/null &&
+  ! grep -Fxq foreign-2 "$root/write-foreign-before-resume/state/deleted.log" 2>/dev/null \
+  || check_failed 'write-foreign-before-resume: the unrelated session or WAV was deleted'
+expect_rc write-foreign-before-accept 0
+expect_restored write-foreign-before-accept
+[[ -s $root/write-foreign-before-accept/state/foreign-start-delivered &&
+   -s $root/write-foreign-before-accept/state/foreign-2.wav &&
+   ! -e $root/write-foreign-before-accept/state/session-1.wav ]] &&
+  jq -e 'any(.[]; .id == "foreign-2") and all(.[]; .id != "session-1")' "$root/write-foreign-before-accept/state/sessions.json" >/dev/null &&
+  grep -Fxq session-1 "$root/write-foreign-before-accept/state/deleted.log" &&
+  ! grep -Fxq foreign-2 "$root/write-foreign-before-accept/state/deleted.log" \
+  || check_failed 'write-foreign-before-accept: cleanup did not distinguish the foreign pre-response session from its own'
 for name in audit-omit audit-null audit-no-keep-error; do
   expect_rc "$name" 0
 done
@@ -4182,7 +4235,7 @@ if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
     printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'write-acts acceptance test: 46 cases checked\n'
+  printf 'write-acts acceptance test: 48 cases checked\n'
   exit 0
 fi
 
