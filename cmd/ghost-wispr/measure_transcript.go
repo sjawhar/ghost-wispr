@@ -104,11 +104,11 @@ func transcriptFlags(o *transcriptOptions, stderr io.Writer) *flag.FlagSet {
 	flags.StringVar(&o.mode, "mode", "transcript", "what to measure: transcript")
 	flags.StringVar(&o.audio, "audio", "", "directory of 16 kHz mono PCM16 WAV audio")
 	flags.StringVar(&o.calls, "calls", "", "JSON array of expected calls with from and to seconds")
-	flags.StringVar(&o.keyterms, "keyterms", "on,off", "comma-separated keyterm modes: on,off")
+	flags.StringVar(&o.keyterms, "keyterms", "on,off", "the keyterms streams: on,off, or on for the verdict's stream alone, in half the time")
 	flags.StringVar(&o.position, "position", "on,off", "comma-separated wake-position modes: on,off")
 	flags.StringVar(&o.statusURL, "status-url", defaultStatusURL, "the local /api/status endpoint; it must say paused with no active recorder session")
-	flags.StringVar(&o.save, "save", "", "a directory to create, that does not exist, for each stream's results: keyterms-on.json and keyterms-off.json")
-	flags.StringVar(&o.saved, "saved", "", "score the results -save wrote in this directory, in place of -audio: no status read and no stream")
+	flags.StringVar(&o.save, "save", "", "a directory to create, that does not exist, for each stream's results: keyterms-on.json, and keyterms-off.json when that stream runs")
+	flags.StringVar(&o.saved, "saved", "", "score the results -save wrote in this directory, in place of -audio: no status read and no stream; give the -keyterms the saving run had")
 	return flags
 }
 
@@ -149,8 +149,14 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		_, _ = fmt.Fprintf(stderr, "measure wake: %v\n", err)
 		return 2
 	}
-	if len(keyterms) != 2 || len(positions) != 2 {
-		_, _ = fmt.Fprintln(stderr, "measure wake -mode transcript: -keyterms and -position must each be on,off")
+	// The verdict is keyterms on, position on, and needs its position-off control: a run may stream
+	// keyterms on alone, the verdict's stream in half the time, but never keyterms off alone.
+	switch {
+	case len(positions) != 2:
+		_, _ = fmt.Fprintln(stderr, "measure wake -mode transcript: -position must be on,off: the verdict needs position on and its position-off control")
+		return 2
+	case !keyterms[0]:
+		_, _ = fmt.Fprintln(stderr, "measure wake -mode transcript: -keyterms off gives no verdict: give on, or on,off")
 		return 2
 	}
 
@@ -178,7 +184,7 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 	var status *measurementStatus
 	var stopPolling func() error
 	if o.saved != "" {
-		if streamer, stopPolling, err = savedTranscriptStreamer(o.saved); err != nil {
+		if streamer, stopPolling, err = savedTranscriptStreamer(o.saved, keyterms); err != nil {
 			_, _ = fmt.Fprintf(stderr, "measure wake: %v\n", err)
 			return 1
 		}
@@ -462,8 +468,8 @@ type savedTranscriptRun struct {
 	Results    []timedText           `json:"results"`
 }
 
-// savedOutcome is how a run that streamed both settings ended (outcome.json): the error of its last
-// status read, if any.
+// savedOutcome is how a run ended once every stream it ran completed (outcome.json): the error of
+// its last status read, if any.
 type savedOutcome struct {
 	StatusError string `json:"status_error,omitempty"`
 }
@@ -495,8 +501,8 @@ func saveTranscriptRun(dir string, keyterms bool, run *transcriptRun, streamErr 
 	return saveJSON(savedRunPath(dir, keyterms), saved)
 }
 
-// saveOutcome writes how a run that streamed both settings ended, its last status read's error or
-// none, as DIR/outcome.json.
+// saveOutcome writes how a run ended once every stream it ran completed, its last status read's
+// error or none, as DIR/outcome.json.
 func saveOutcome(dir string, statusErr error) error {
 	var outcome savedOutcome
 	if statusErr != nil {
@@ -516,15 +522,16 @@ func readSaved(path string, value any) error {
 	return nil
 }
 
-// savedTranscriptStreamer reads what -save wrote in dir, as far as the run that wrote it got:
-// keyterms-on.json; keyterms-off.json, unless the first stream ended on an error or uncompleted;
-// and outcome.json, once both streams completed. It returns a streamer that gives each keyterms
-// setting its saved run and the error it ended on, and the stop that gives the saved last status
-// read's error, so the run scores and ends as the run that saved it did.
-func savedTranscriptStreamer(dir string) (transcriptStreamer, func() error, error) {
+// savedTranscriptStreamer reads what -save wrote in dir for the keyterms settings a run streamed, in
+// its order, as far as the run that wrote it got: each setting's file, up to the first that ended on
+// an error or uncompleted; and outcome.json, once every one completed. It returns a streamer that
+// gives each keyterms setting its saved run and the error it ended on, and the stop that gives the
+// saved last status read's error, so the run scores and ends as the run that saved it did.
+func savedTranscriptStreamer(dir string, settings []bool) (transcriptStreamer, func() error, error) {
 	runs := map[bool]savedTranscriptRun{}
 	complete := func(r savedTranscriptRun) bool { return r.Error == "" && r.Final }
-	for _, keyterms := range []bool{true, false} {
+	all := true
+	for _, keyterms := range settings {
 		var saved savedTranscriptRun
 		path := savedRunPath(dir, keyterms)
 		if err := readSaved(path, &saved); err != nil {
@@ -535,11 +542,12 @@ func savedTranscriptStreamer(dir string) (transcriptStreamer, func() error, erro
 		}
 		runs[keyterms] = saved
 		if !complete(saved) {
+			all = false
 			break
 		}
 	}
 	var outcome savedOutcome
-	if on, off := runs[true], runs[false]; complete(on) && complete(off) {
+	if all {
 		if err := readSaved(filepath.Join(dir, "outcome.json"), &outcome); err != nil {
 			return nil, nil, err
 		}

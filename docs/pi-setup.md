@@ -2387,16 +2387,21 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     On the Pi, the listener corpus is `-audio "$HOME/listener-corpus"` of
     `ghost-wispr measure wake -mode listener`, and the transcript corpus is
     `-audio "$HOME/transcript-corpus" -calls "$HOME/transcript-corpus/calls.json"` of
-    `ghost-wispr measure wake -mode transcript`. After each of its four count lines, the transcript
+    `ghost-wispr measure wake -mode transcript`. After each of its count lines, the transcript
     measurement prints a `false_wake` line for each false wake (the wake phrase's time, whether
     Deepgram's result was final or interim, and its text) and a `missed_call` line for each missed
     call (`call=N`, its index from 0 in the array of `calls.json`, its span, and the final text
-    Deepgram wrote over it). Give it `-save DIR`, a directory that does not exist, to keep each
-    stream's results, interim and final, and the error it ended on, as `DIR/keyterms-on.json` and
-    `DIR/keyterms-off.json`, and once both streams completed, the last status read's outcome as
-    `DIR/outcome.json`; `-saved DIR -calls calls.json`, in place of `-audio`, scores them again
-    with no stream and no status read, and ends as the run that saved them did, so a change to the
-    wake rule is scored on the same results in seconds, not in another 20 h of streaming.
+    Deepgram wrote over it). It streams the corpus once for each keyterms setting, keyterms on and
+    off, about 21 h for a 10.65 h corpus; `-keyterms on` streams the verdict's setting alone, about
+    10.7 h, one night with the office empty, and prints its two count lines, position on and its
+    position-off control, and the same verdict. `-keyterms off` alone, or a `-position` other than
+    `on,off`, gives no verdict and is refused. Give it `-save DIR`, a directory that does not exist,
+    to keep each stream's results, interim and final, and the error it ended on, as
+    `DIR/keyterms-on.json` and, when that stream runs, `DIR/keyterms-off.json`, and once every stream
+    completed, the last status read's outcome as `DIR/outcome.json`; `-saved DIR -calls calls.json`,
+    in place of `-audio`, with the `-keyterms` the saving run had, scores them again with no stream
+    and no status read, and ends as the run that saved them did, so a change to the wake rule is
+    scored on the same results in seconds, not in another night of streaming.
 
     When Deepgram drops a stream's connection, as it reset one 5.6 h into a run on 2026-12-07, the
     measurement keeps the results the connection returned and, 5 s later and with a status read
