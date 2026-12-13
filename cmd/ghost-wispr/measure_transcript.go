@@ -242,8 +242,8 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		}
 		// A status failure the recorder read while this stream ran belongs to this stream: its
 		// error, or beside the error it ended on, unless that error is the failure itself.
-		if failure := status.Err(); failure != nil {
-			taken = failure
+		failure := status.Err()
+		if failure != nil {
 			switch {
 			case streamErr == nil:
 				streamErr = failure
@@ -255,10 +255,29 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		// not it completed, so an interrupted run's results can be read too.
 		if o.save != "" {
 			if err := saveTranscriptRun(o.save, keytermsOn, &run, streamErr); err != nil {
-				_ = stopPolling()
 				_, _ = fmt.Fprintf(stderr, "measure wake: -save: %v\n", err)
+				// The stream's file does not hold its status failure: outcome.json keeps it, or one
+				// read later, as far as it can be written; the stream's line reports it.
+				kept := stopPolling()
+				if failure != nil {
+					kept = failure
+				}
+				if err := saveOutcome(o.save, kept); err != nil {
+					_, _ = fmt.Fprintf(stderr, "measure wake: -save: %v\n", err)
+				}
+				switch {
+				case streamErr != nil && keytermsOn:
+					_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", streamErr)
+				case streamErr != nil:
+					_, _ = fmt.Fprintf(stdout, "comparison keyterms=off UNKNOWN: %v\n", streamErr)
+				case kept != nil:
+					_, _ = fmt.Fprintf(stdout, "status after the streams: %v\n", kept)
+				}
 				return 1
 			}
+		}
+		if failure != nil {
+			taken = failure // the stream's file holds it
 		}
 		printTranscriptReconnects(stdout, keytermsOn, run.reconnects)
 		printTranscriptFinalDrop(stdout, keytermsOn, run.finalDrop)

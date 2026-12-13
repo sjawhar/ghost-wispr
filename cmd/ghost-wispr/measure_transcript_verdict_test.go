@@ -224,6 +224,66 @@ func (w *releaseOnWrite) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// TestASaveErrorKeepsTheStatusFailure fails if a stream's status failure is lost when the stream's
+// results cannot be saved (Sol's review of #261 at 30c434ad): a directory where the stream's file is
+// written makes the save fail, after the stream read a status failure and ended on its own error.
+// The run still prints the stream's line with the status failure, once, beside the save error, and
+// keeps the failure in outcome.json, for the verdict's stream in both modes and for the comparison.
+// With nothing in the way, the control, the run prints the failure once and writes outcome.json.
+func TestASaveErrorKeepsTheStatusFailure(t *testing.T) {
+	audio, callsPath := transcriptMeasurementInputs(t)
+	calls, err := readExpectedCalls(callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := transcriptRun{files: 1, samples: 10 * 60 * 60 * local.SampleRate, text: eventResults(calls), final: true}
+	for _, tc := range []struct{ keyterms, failing, line string }{
+		{"on", "on", "UNKNOWN: provider failed; status: HTTP 500"},
+		{"on,off", "on", "UNKNOWN: provider failed; status: HTTP 500"},
+		{"on,off", "off", "comparison keyterms=off UNKNOWN: provider failed; status: HTTP 500"},
+	} {
+		for _, obstruct := range []bool{false, true} {
+			saved := filepath.Join(t.TempDir(), "saved")
+			stream := transcriptStreamFunc(func(_ context.Context, _ []string, terms []string, status *measurementStatus) (transcriptRun, error) {
+				setting := onOff(len(terms) > 0)
+				if setting != tc.failing {
+					return good, nil
+				}
+				if obstruct {
+					if err := os.Mkdir(savedRunPath(saved, setting == "on")+".tmp", 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				_ = status.Check(true)
+				return transcriptRun{files: 1, samples: local.SampleRate, final: true}, errors.New("provider failed")
+			})
+			var out, errOut bytes.Buffer
+			code := runMeasureTranscriptFor([]string{"-status-url", failingAfterStatus(t, 1), "-audio", audio, "-calls", callsPath,
+				"-keyterms", tc.keyterms, "-save", saved}, &out, &errOut, stream)
+			outcome, readErr := os.ReadFile(filepath.Join(saved, "outcome.json"))
+			all := out.String() + errOut.String()
+			// A save error ends the run, exit 1; so does a failed verdict stream. A failed comparison
+			// alone changes no exit code (the verdict rule).
+			wantCode := 1
+			if tc.failing == "off" && !obstruct {
+				wantCode = code
+			}
+			if code != wantCode || strings.Count(all, "status: HTTP 500") != 1 || !strings.Contains("\n"+out.String(), "\n"+tc.line+"\n") ||
+				obstruct != strings.Contains(errOut.String(), "-save: ") {
+				t.Errorf("keyterms=%s stream fails, -keyterms %s, save obstructed %t: exit %d\nstdout:\n%s\nstderr:\n%s\nwant exit %d, %q, the status failure once, a save error only when obstructed",
+					tc.failing, tc.keyterms, obstruct, code, out.String(), errOut.String(), wantCode, tc.line)
+			}
+			if obstruct && (readErr != nil || !strings.Contains(string(outcome), "HTTP 500")) {
+				t.Errorf("keyterms=%s stream fails, -keyterms %s, save obstructed: outcome.json = %q (%v), want it to keep the status failure",
+					tc.failing, tc.keyterms, outcome, readErr)
+			}
+			if !obstruct && readErr != nil {
+				t.Errorf("keyterms=%s stream fails, -keyterms %s: no outcome.json (%v)", tc.failing, tc.keyterms, readErr)
+			}
+		}
+	}
+}
+
 // TestALateStatusFailureIsKeptWhenTheVerdictStreamFails fails if a status failure that a background
 // poll reads after the keyterms-on stream ended on its own error is lost (Sol's review of #261 at
 // bc9dff34): the poll is pending as the stream returns, and its HTTP 503 arrives once the run printed
