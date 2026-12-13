@@ -1247,6 +1247,10 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 	wasReady, wasHeld, wasDiscard := s.playbackReady, s.holdAudio, s.discardHeld
 	if hold && discard && !wasDiscard {
 		s.uncertain = true
+		s.heldSpeech = 0
+		s.heldAudioAt = time.Time{}
+		s.heldTailSpeech = 0
+		s.heldTailAt = time.Time{}
 	}
 	if wasDiscard && (!hold || !discard) {
 		tell, s.discarded = s.discarded, false
