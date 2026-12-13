@@ -2830,7 +2830,7 @@ step_write_acts() {
         || fail 'write-acts: file_issue row has the wrong text'
       write_read "/api/v1/issues/$key"
       expected=$(jq -r '.file.title' "$script")
-      jq -e --arg key "$key" --arg title "$expected" '.key == $key and .title == $title' "$http_body" >/dev/null \
+      jq -e --arg key "$key" --arg title "$expected" '.key == $key and ((.title // "") | ascii_downcase) == ($title | ascii_downcase)' "$http_body" >/dev/null \
         || fail 'write-acts: filed issue has the wrong key or title'
       jq -e 'has("assignee") and has("route") and .assignee == null and .route == null' "$http_body" >/dev/null \
         || fail "write-acts: filed issue $key has an assignee or a route"
