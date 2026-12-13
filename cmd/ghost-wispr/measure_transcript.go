@@ -215,25 +215,42 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		hours, missedRate float64
 	}
 	verdict := map[bool]scoredRun{} // keyterms-on, by position
-	var taken error                 // the status failure a stream took, if any
-	// finish stops the status polling once the run streams no more. A status failure that no
-	// stream took was read after the last one: it is printed and saved (outcome.json), and changes
-	// no verdict. It returns false when the save fails.
-	finish := func() bool {
+	// Reporting and saving are independent. A save that fails is reported on stderr and makes the
+	// run exit 1; it never stops a stream's lines, its end, or a status failure from being printed.
+	saveFailed := false
+	saveErr := func(err error) {
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "measure wake: -save: %v\n", err)
+			saveFailed = true
+		}
+	}
+	// printed is the status failure a stream's line reports, and held the one a saved stream file
+	// holds; the status keeps the first failure it reads, so there is at most one.
+	var printed, held error
+	// end stops the status polling once the run streams no more, and ends the run with last, its
+	// final line, and code. A status failure no stream's line reports was read after the last
+	// stream: it is printed as `status after the streams:` before last, and changes no verdict.
+	// outcome.json keeps the status failure no saved stream file holds.
+	end := func(last string, code int) int {
 		late := stopPolling()
-		if taken != nil {
-			late = nil
+		if printed != nil {
+			late = nil // the failure a stream's line reports
 		}
 		if o.save != "" {
-			if err := saveOutcome(o.save, late); err != nil {
-				_, _ = fmt.Fprintf(stderr, "measure wake: -save: %v\n", err)
-				return false
+			kept := late
+			if held == nil && printed != nil {
+				kept = printed
 			}
+			saveErr(saveOutcome(o.save, kept))
 		}
 		if late != nil {
 			_, _ = fmt.Fprintf(stdout, "status after the streams: %v\n", late)
 		}
-		return true
+		_, _ = fmt.Fprintln(stdout, last)
+		if saveFailed {
+			return 1
+		}
+		return code
 	}
 	for _, keytermsOn := range keyterms {
 		run, streamErr := streamer.Stream(context.Background(), files, transcriptKeyterms(keytermsOn), status)
@@ -244,6 +261,7 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		// error, or beside the error it ended on, unless that error is the failure itself.
 		failure := status.Err()
 		if failure != nil {
+			printed = failure
 			switch {
 			case streamErr == nil:
 				streamErr = failure
@@ -255,79 +273,52 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		// not it completed, so an interrupted run's results can be read too.
 		if o.save != "" {
 			if err := saveTranscriptRun(o.save, keytermsOn, &run, streamErr); err != nil {
-				_, _ = fmt.Fprintf(stderr, "measure wake: -save: %v\n", err)
-				// The stream's file does not hold its status failure: outcome.json keeps it, or one
-				// read later, as far as it can be written; the stream's line reports it.
-				kept := stopPolling()
-				if failure != nil {
-					kept = failure
-				}
-				if err := saveOutcome(o.save, kept); err != nil {
-					_, _ = fmt.Fprintf(stderr, "measure wake: -save: %v\n", err)
-				}
-				switch {
-				case streamErr != nil && keytermsOn:
-					_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", streamErr)
-				case streamErr != nil:
-					_, _ = fmt.Fprintf(stdout, "comparison keyterms=off UNKNOWN: %v\n", streamErr)
-				case kept != nil:
-					_, _ = fmt.Fprintf(stdout, "status after the streams: %v\n", kept)
-				}
-				return 1
+				saveErr(err)
+			} else if failure != nil {
+				held = failure
 			}
-		}
-		if failure != nil {
-			taken = failure // the stream's file holds it
 		}
 		printTranscriptReconnects(stdout, keytermsOn, run.reconnects)
 		printTranscriptFinalDrop(stdout, keytermsOn, run.finalDrop)
 		if streamErr != nil {
 			partial(keytermsOn, &run)
 			if keytermsOn {
-				if !finish() {
-					return 1
-				}
-				_, _ = fmt.Fprintf(stdout, "UNKNOWN: %v\n", streamErr)
-				return 1
+				return end(fmt.Sprintf("UNKNOWN: %v", streamErr), 1)
 			}
 			_, _ = fmt.Fprintf(stdout, "comparison keyterms=off UNKNOWN: %v\n", streamErr)
-			continue
-		}
-
-		hours := float64(run.samples) / local.SampleRate / 3600
-		heard := heardResults(run.text, run.seams())
-		for _, positionOn := range positions {
-			score := scoreTranscriptWake(heard, calls, positionOn)
-			missedRate := float64(score.MissedCalls) / float64(len(calls))
-			if keytermsOn {
-				verdict[positionOn] = scoredRun{score: score, hours: hours, missedRate: missedRate}
+		} else {
+			hours := float64(run.samples) / local.SampleRate / 3600
+			heard := heardResults(run.text, run.seams())
+			for _, positionOn := range positions {
+				score := scoreTranscriptWake(heard, calls, positionOn)
+				missedRate := float64(score.MissedCalls) / float64(len(calls))
+				if keytermsOn {
+					verdict[positionOn] = scoredRun{score: score, hours: hours, missedRate: missedRate}
+				}
+				_, _ = fmt.Fprintf(stdout, "keyterms=%s position=%s audio_files=%d audio_hours=%.3f calls=%d false_wakes=%d false_wakes_per_hour=%.3f missed_calls=%d missed_rate=%.3f\n",
+					onOff(keytermsOn), onOff(positionOn), run.files, hours, len(calls), score.FalseWakes, falseWakeRate(score, hours), score.MissedCalls, missedRate)
+				printTranscriptEvents(stdout, keytermsOn, positionOn, heard, calls, score)
+				if !keytermsOn && !positionOn && score.FalseWakes == 0 {
+					_, _ = fmt.Fprintln(stdout, "comparison keyterms=off UNKNOWN: position-off control counted no false wakes")
+				}
 			}
-			_, _ = fmt.Fprintf(stdout, "keyterms=%s position=%s audio_files=%d audio_hours=%.3f calls=%d false_wakes=%d false_wakes_per_hour=%.3f missed_calls=%d missed_rate=%.3f\n",
-				onOff(keytermsOn), onOff(positionOn), run.files, hours, len(calls), score.FalseWakes, falseWakeRate(score, hours), score.MissedCalls, missedRate)
-			printTranscriptEvents(stdout, keytermsOn, positionOn, heard, calls, score)
-			if !keytermsOn && !positionOn && score.FalseWakes == 0 {
-				_, _ = fmt.Fprintln(stdout, "comparison keyterms=off UNKNOWN: position-off control counted no false wakes")
-			}
 		}
-	}
-	if !finish() {
-		return 1
+		// A stream whose results could not be saved ends the run: its lines are printed above.
+		if saveFailed {
+			return end(fmt.Sprintf("UNKNOWN: the keyterms=%s stream's results could not be saved (-save)", onOff(keytermsOn)), 1)
+		}
 	}
 
 	selected, control := verdict[true], verdict[false]
 	switch {
 	case control.score.FalseWakes == 0:
-		_, _ = fmt.Fprintln(stdout, "UNKNOWN: position-off control counted no false wakes")
-		return 1
+		return end("UNKNOWN: position-off control counted no false wakes", 1)
 	case selected.hours < transcriptMinimumHours:
-		_, _ = fmt.Fprintf(stdout, "UNKNOWN: %.3f h of audio, fewer than %d h\n", selected.hours, transcriptMinimumHours)
-		return 1
+		return end(fmt.Sprintf("UNKNOWN: %.3f h of audio, fewer than %d h", selected.hours, transcriptMinimumHours), 1)
 	case falseWakeRate(selected.score, selected.hours) > .5 || selected.missedRate > .05:
-		_, _ = fmt.Fprintln(stdout, "FAIL")
-		return 1
+		return end("FAIL", 1)
 	default:
-		_, _ = fmt.Fprintln(stdout, "PASS")
-		return 0
+		return end("PASS", 0)
 	}
 }
 

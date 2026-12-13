@@ -224,6 +224,108 @@ func (w *releaseOnWrite) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// TestAPendingStatusFailureIsReportedWhenTheSaveFails fails if a status failure that a pending poll
+// delivers after a stream's save failed is kept but not printed (Sol's review of #261 at b0290046):
+// the failing stream arms the status server, waits until a poll is pending, and returns its own
+// error with its file's path obstructed; the poll's HTTP 503 arrives once stderr holds the save
+// error. The run prints the failure once, keeps it in outcome.json and exits 1, for the verdict's
+// stream in both modes and for the comparison.
+func TestAPendingStatusFailureIsReportedWhenTheSaveFails(t *testing.T) {
+	shortMeasurementStatusBackgroundPoll(t)
+	audio, callsPath := transcriptMeasurementInputs(t)
+	calls, err := readExpectedCalls(callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := transcriptRun{files: 1, samples: 10 * 60 * 60 * local.SampleRate, text: eventResults(calls), final: true}
+	for _, tc := range []struct{ keyterms, failing string }{{"on", "on"}, {"on,off", "on"}, {"on,off", "off"}} {
+		var armed atomic.Bool
+		held := make(chan struct{})
+		var heldOnce sync.Once
+		errOut := &releaseOnWrite{mark: "-save: ", release: make(chan struct{})}
+		status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if !armed.Load() {
+				_, _ = w.Write([]byte(`{"paused":true,"capturing":false,"active_session_id":""}`))
+				return
+			}
+			heldOnce.Do(func() { close(held) })
+			<-errOut.release
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		}))
+		saved := filepath.Join(t.TempDir(), "saved")
+		var out bytes.Buffer
+		code := runMeasureTranscriptFor([]string{"-status-url", status.URL, "-audio", audio, "-calls", callsPath, "-keyterms", tc.keyterms, "-save", saved},
+			&out, errOut, transcriptStreamFunc(func(_ context.Context, _ []string, terms []string, _ *measurementStatus) (transcriptRun, error) {
+				setting := onOff(len(terms) > 0)
+				if setting != tc.failing {
+					return good, nil
+				}
+				if err := os.Mkdir(savedRunPath(saved, setting == "on")+".tmp", 0o700); err != nil {
+					t.Fatal(err)
+				}
+				armed.Store(true)
+				<-held
+				return transcriptRun{files: 1, samples: local.SampleRate, final: true}, errors.New("provider failed")
+			}))
+		status.Close()
+		outcome, readErr := os.ReadFile(filepath.Join(saved, "outcome.json"))
+		if code != 1 || strings.Count(out.String()+errOut.String(), "status: HTTP 503") != 1 || readErr != nil || !strings.Contains(string(outcome), "HTTP 503") {
+			t.Errorf("keyterms=%s stream fails, -keyterms %s: exit %d, outcome.json %q (%v)\nstdout:\n%s\nstderr:\n%s\nwant exit 1, the status failure printed once and kept",
+				tc.failing, tc.keyterms, code, outcome, readErr, out.String(), errOut.String())
+		}
+	}
+}
+
+// TestASaveErrorNeverHidesTheStreamLine fails if a save that fails stops the run from printing what
+// a stream heard or how it ended (Sol's review of #261 at b0290046): an obstructed outcome.json after
+// the verdict stream read a status failure and ended on its own error, in both modes; and an
+// obstructed stream file for a keyterms-on stream that completed. Each run prints the stream's lines,
+// the status failure once where there is one, the save error, and exits 1.
+func TestASaveErrorNeverHidesTheStreamLine(t *testing.T) {
+	audio, callsPath := transcriptMeasurementInputs(t)
+	calls, err := readExpectedCalls(callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := transcriptRun{files: 1, samples: 10 * 60 * 60 * local.SampleRate, text: eventResults(calls), final: true}
+	for _, tc := range []struct {
+		name, keyterms, obstruct, status, want, failure string
+		run                                             func(*measurementStatus) (transcriptRun, error)
+	}{
+		{"outcome.json obstructed after the verdict stream failed", "on", "outcome.json", failingAfterStatus(t, 1),
+			"UNKNOWN: provider failed; status: HTTP 500", "status: HTTP 500", func(status *measurementStatus) (transcriptRun, error) {
+				_ = status.Check(true)
+				return transcriptRun{files: 1, samples: local.SampleRate, final: true}, errors.New("provider failed")
+			}},
+		{"outcome.json obstructed after the verdict stream failed, both modes", "on,off", "outcome.json", failingAfterStatus(t, 1),
+			"UNKNOWN: provider failed; status: HTTP 500", "status: HTTP 500", func(status *measurementStatus) (transcriptRun, error) {
+				_ = status.Check(true)
+				return transcriptRun{files: 1, samples: local.SampleRate, final: true}, errors.New("provider failed")
+			}},
+		{"the stream file obstructed after the verdict stream completed", "on", "keyterms-on.json", safeMeasureStatus(t),
+			"keyterms=on position=on audio_files=1", "", func(*measurementStatus) (transcriptRun, error) { return good, nil }},
+	} {
+		saved := filepath.Join(t.TempDir(), "saved")
+		var out, errOut bytes.Buffer
+		code := runMeasureTranscriptFor([]string{"-status-url", tc.status, "-audio", audio, "-calls", callsPath, "-keyterms", tc.keyterms, "-save", saved},
+			&out, &errOut, transcriptStreamFunc(func(_ context.Context, _ []string, terms []string, status *measurementStatus) (transcriptRun, error) {
+				if len(terms) == 0 {
+					return good, nil
+				}
+				if err := os.Mkdir(filepath.Join(saved, tc.obstruct+".tmp"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return tc.run(status)
+			}))
+		all := out.String() + errOut.String()
+		if code != 1 || !strings.Contains("\n"+out.String(), "\n"+tc.want) || !strings.Contains(errOut.String(), "-save: ") ||
+			tc.failure != "" && strings.Count(all, tc.failure) != 1 || !strings.HasPrefix(lastLine(out.String()), "UNKNOWN: ") {
+			t.Errorf("%s: exit %d\nstdout:\n%s\nstderr:\n%s\nwant exit 1, %q, the save error, the status failure once, and an UNKNOWN last line",
+				tc.name, code, out.String(), errOut.String(), tc.want)
+		}
+	}
+}
+
 // TestASaveErrorKeepsTheStatusFailure fails if a stream's status failure is lost when the stream's
 // results cannot be saved (Sol's review of #261 at 30c434ad): a directory where the stream's file is
 // written makes the save fail, after the stream read a status failure and ended on its own error.
