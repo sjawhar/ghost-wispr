@@ -179,6 +179,14 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		return 1
 	}
 
+	// The save directory is made before the status polling starts, so a run that cannot save reads
+	// no status it would have to report.
+	if o.save != "" {
+		if err := os.Mkdir(o.save, 0o750); err != nil {
+			_, _ = fmt.Fprintf(stderr, "measure wake: -save: %v\n", err)
+			return 1
+		}
+	}
 	// -saved scores the results an earlier run saved: it reads no status, as
 	// it reads no corpus and sends nothing to a provider.
 	var status *measurementStatus
@@ -191,13 +199,6 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 	} else {
 		status = newMeasurementStatus(statusURL)
 		stopPolling = status.startPolling()
-	}
-	if o.save != "" {
-		if err := os.Mkdir(o.save, 0o750); err != nil {
-			_ = stopPolling()
-			_, _ = fmt.Fprintf(stderr, "measure wake: -save: %v\n", err)
-			return 1
-		}
 	}
 	partial := func(keyterms bool, run *transcriptRun) {
 		for _, positionOn := range positions {

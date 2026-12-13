@@ -224,6 +224,38 @@ func (w *releaseOnWrite) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// TestASaveDirectoryErrorReadsNoStatus fails if a run whose save directory cannot be made starts
+// its background status polling first, and loses a failure a poll reads (Sol's review of #261 at
+// ccf2aab5): -save names a directory under a parent that does not exist; the status answers the
+// first read safe and every later one HTTP 503, polled every nanosecond. The run must end on the
+// save error before any poll, with no stream and the status read once, in each of 20 tries.
+func TestASaveDirectoryErrorReadsNoStatus(t *testing.T) {
+	shortMeasurementStatusBackgroundPoll(t)
+	audio, callsPath := transcriptMeasurementInputs(t)
+	for try := range 20 {
+		var reads atomic.Int32
+		status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if reads.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"paused":true,"capturing":false,"active_session_id":""}`))
+				return
+			}
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		}))
+		var out, errOut bytes.Buffer
+		code := runMeasureTranscriptFor([]string{"-status-url", status.URL, "-audio", audio, "-calls", callsPath,
+			"-save", filepath.Join(t.TempDir(), "missing-parent", "saved")}, &out, &errOut,
+			transcriptStreamFunc(func(context.Context, []string, []string, *measurementStatus) (transcriptRun, error) {
+				t.Error("the run streamed")
+				return transcriptRun{}, errors.New("no stream")
+			}))
+		status.Close()
+		if code != 1 || !strings.Contains(errOut.String(), "-save: mkdir ") || reads.Load() != 1 {
+			t.Fatalf("try %d: exit %d, %d status reads\nstdout:\n%s\nstderr:\n%s\nwant exit 1, the save error, and one status read",
+				try, code, reads.Load(), out.String(), errOut.String())
+		}
+	}
+}
+
 // TestAPendingStatusFailureIsReportedWhenTheSaveFails fails if a status failure that a pending poll
 // delivers after a stream's save failed is kept but not printed (Sol's review of #261 at b0290046):
 // the failing stream arms the status server, waits until a poll is pending, and returns its own

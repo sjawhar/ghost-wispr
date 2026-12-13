@@ -2403,8 +2403,11 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     run `UNKNOWN` before any keyterms-off stream. A status failure read while a stream ran is
     printed on that stream's line, beside any error the stream ended on. One read after the last
     stream ended is printed as `status after the streams:` and changes no verdict. A save that
-    fails is printed on stderr and ends the run `UNKNOWN`, exit 1, after the stream's lines and any
-    status failure; `outcome.json` keeps a status failure no saved stream file holds. Give it
+    fails is printed on stderr and makes the run exit 1, after the stream's lines and any status
+    failure: a stream file that cannot be saved ends the run `UNKNOWN`; an `outcome.json` that
+    cannot be saved keeps the run's final line. `outcome.json` keeps a status failure no saved
+    stream file holds, and a save directory that cannot be made ends the run before any status
+    polling. Give it
     `-save DIR`, a directory that does not exist, to keep each stream's results, interim and
     final, and the error it ended on, as `DIR/keyterms-on.json` and, when that stream runs,
     `DIR/keyterms-off.json`, and once the run streams no more, the status failure read after the
