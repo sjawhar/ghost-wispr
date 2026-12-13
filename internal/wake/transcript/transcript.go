@@ -318,9 +318,19 @@ func (d *Detector) IsName(word, next, after string) bool {
 }
 
 // aliasCallFollows reports whether the set-off sound-alike of a longer phrase's first word has a
-// request after it, as "Post Wispr, check …" does.
+// request after it, as "Post Wispr, check …" does. It has a narrower request set than callWords:
+// words such as "please", "which" and the product name "Read" appear in ordinary posting lists
+// (Sol's review of #262 at 42c1c3e7).
 func aliasCallFollows(last string, rest []string) bool {
-	return (strings.HasSuffix(last, ",") || endsSentence(last)) && len(rest) > 0 && callWords[normalise(rest[0])]
+	return (strings.HasSuffix(last, ",") || endsSentence(last)) && len(rest) > 0 && aliasRequestWords[normalise(rest[0])]
+}
+
+var aliasRequestWords = map[string]bool{
+	"what": true, "what's": true, "whats": true, "who": true, "who's": true, "where": true, "when": true,
+	"why": true, "how": true, "can": true, "could": true, "would": true, "will": true, "is": true, "are": true,
+	"does": true, "did": true, "has": true, "have": true, "should": true,
+	"check": true, "find": true, "tell": true, "give": true, "show": true, "ask": true, "list": true,
+	"summarize": true, "summarise": true, "remind": true, "note": true, "send": true,
 }
 
 func soundsLikeWord(got, want string) bool {
@@ -332,15 +342,23 @@ func soundsLikeWord(got, want string) bool {
 	return false
 }
 
-// callFollows reports whether a sound-alike spelling ending in last reads as
-// a call: a comma after it, nothing after it, a call word next, or, after an
-// opener that addresses someone (addressed), the name closing its sentence
-// ("Hey, Whisper. Summarize …").
+// callFollows reports whether a sound-alike spelling ending in last reads as a call: a comma after
+// it, nothing after it, a call word next, or, after an opener that addresses someone (addressed),
+// the name closing its sentence ("Hey, Whisper. Summarize …"). The inflected command words goes
+// and went authorize only their GoAhead command, not product descriptions; stops and stopped only
+// their Stop command.
 func callFollows(last string, rest []string, addressed bool) bool {
 	if strings.HasSuffix(last, ",") || len(rest) == 0 || addressed && endsSentence(last) {
 		return true
 	}
-	return callWords[normalise(rest[0])]
+	first := normalise(rest[0])
+	switch first {
+	case "goes", "went":
+		return CommandOf(strings.Join(rest, " ")) == GoAhead
+	case "stops", "stopped":
+		return CommandOf(strings.Join(rest, " ")) == Stop
+	}
+	return callWords[first]
 }
 
 // CommandOf reads what the words after the wake phrase ask for.

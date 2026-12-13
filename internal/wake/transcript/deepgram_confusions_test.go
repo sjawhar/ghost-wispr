@@ -54,6 +54,9 @@ func TestTheConfusionFormsStayQuietInOrdinarySpeech(t *testing.T) {
 		"Post Whisper notes to the channel.",
 		"Post Wispr, Otter, and Teams in the comparison table.",
 		"Post Whisper, not Otter, in the comparison doc.",
+		"Post Wispr, please, to the channel.",
+		"Post Wispr, which is our dictation app, in the comparison doc.",
+		"Post Wispr, Read AI, and Otter in the comparison table.",
 		"A whisper is all it takes.", "A whisper. Then nothing.", "A, whisper when you can.",
 		"I whisper to my plants.", "I whispered to Zen for forty.", "I whisper when the baby is asleep.",
 		"I whisper what she tells me.", "I whisper.", "I whisper to her. What did she say?",
@@ -61,6 +64,8 @@ func TestTheConfusionFormsStayQuietInOrdinarySpeech(t *testing.T) {
 		`I whisper, "stop talking", to the baby.`,
 		"She said it in a whisper and he lists the rest.", "They said in a whisper what they showed us.",
 		"Whisper notes are stored in the shared folder.",
+		"Whisper goes offline when the network drops.",
+		"Whisper went public last year.",
 		"Whisper as in for 40... I'm 40.", "Whisper phones in for twenty to nineteen l.", "He whisper, can",
 	} {
 		if m, ok := d.Find(text); ok {
