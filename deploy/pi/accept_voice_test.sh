@@ -2341,7 +2341,7 @@ def curl(args):
                                          "created_at": iso(now_ms())}])
                 if method == "GET" and path in ("api/v1/issues/ABC" "-1", "api/v1/issues/ABC" "-2"):
                     issue = path.rsplit("/", 1)[1]
-                    # write-case-dispatch: Dispatch keeps the voice's capitalization, as SMOKE-116 did;
+                    # write-case-dispatch: Dispatch keeps the voice's capitalization, as the 2026-12-13 live run's issue did;
                     # write-wrong-title: an unrelated title, which the driver must still refuse.
                     title = ("Voice Acceptance Paper Bridge" if "write-case-dispatch" in SCENARIO
                              else "Unrelated scratch title" if "write-wrong-title" in SCENARIO
