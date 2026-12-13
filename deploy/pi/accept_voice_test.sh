@@ -3861,6 +3861,8 @@ run_write_cases() {
 # The write driver must exercise its own reads and refuse a blind or early result.
 write_args=(--step write-acts --project ABC --script @writes.json --event-timeout 10 --answer-timeout 20)
 launch write-pass write-acts '' -- "${write_args[@]}"
+launch write-keep write-acts '' -- "${write_args[@]}" --keep
+launch write-keep-fail 'write-acts,write-wrong-title' '' -- "${write_args[@]}" --keep
 launch write-case-record 'write-acts,write-case-record' '' -- "${write_args[@]}"
 launch write-case-dispatch 'write-acts,write-case-dispatch' '' -- "${write_args[@]}"
 launch write-case-unicode 'write-acts,write-case-unicode' '' -- "${write_args[@]}"
@@ -3900,7 +3902,7 @@ for name in write-pass write-case-record write-case-dispatch write-case-unicode;
   [[ $(cat "$root/$name/state/write-session-kind") == test ]] || check_failed "$name: the write session was not a test session"
   [[ ! -s $root/$name/state/write-envoy-events.log ]] || check_failed "$name: the fake published a test session to Envoy"
 done
-for name in write-pass write-confirmation-question write-wrong-title write-no-exchange; do
+for name in write-pass write-confirmation-question write-wrong-title write-no-exchange write-keep write-keep-fail; do
   [[ -s $root/$name/state/write-session-kind ]] || check_failed "$name: the fake did not open a write session"
   [[ -s $root/$name/state/deleted.log ]] && grep -Fxq session-1 "$root/$name/state/deleted.log" \
     || check_failed "$name: the write session was not deleted"
@@ -3910,6 +3912,33 @@ for name in write-pass write-confirmation-question write-wrong-title write-no-ex
 done
 expect_rc write-no-exchange 2
 expect_line write-no-exchange 'UNKNOWN: write-acts: no voice exchange event'
+expect_rc write-keep 0
+expect_rc write-keep-fail 1
+for name in write-keep write-keep-fail; do
+  files=("$root/$name/tmp/"*/write-session-session-1.json)
+  if ((${#files[@]} != 1)) || [[ ! -f ${files[0]} ]]; then
+    check_failed "$name: --keep did not save the session JSON"
+    continue
+  fi
+  jq -e '.session.id == "session-1" and .session.test_session == true' "${files[0]}" >/dev/null \
+    || check_failed "$name: the saved session JSON is not this test session"
+  record=${files[0]%/*}/write-voice-record-session-1.json
+  jq -e 'type == "array" and any(.[]; .session_id == "session-1")' "$record" >/dev/null \
+    || check_failed "$name: --keep did not save this session's voice record"
+  python3 - "$root/$name/state/curl.log" <<'PY' \
+    || check_failed "$name: the kept session and voice record were not read after pause and before deletion"
+import sys
+rows = open(sys.argv[1]).read().splitlines()
+pause = rows.index("POST http://127.0.0.1:8080/api/pause")
+deleted = rows.index("DELETE http://127.0.0.1:8080/api/sessions/session-1")
+for path in ("/api/sessions/session-1", "/api/sessions/session-1/voice-record"):
+    assert "GET http://127.0.0.1:8080" + path in rows[pause + 1:deleted]
+PY
+done
+if compgen -G "$root/write-pass/tmp/*/write-session-*.json" >/dev/null ||
+   compgen -G "$root/write-pass/tmp/*/write-voice-record-*.json" >/dev/null; then
+  check_failed 'write-pass: session JSON was kept without --keep'
+fi
 expect_rc write-cancel-case-leak 1
 expect_line write-cancel-case-leak 'FAIL: write-acts: cancelled comment exists'
 for name in write-empty-comments write-no-control-comment; do
@@ -4093,7 +4122,7 @@ if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
     printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'write-acts acceptance test: 37 cases checked\n'
+  printf 'write-acts acceptance test: 39 cases checked\n'
   exit 0
 fi
 
