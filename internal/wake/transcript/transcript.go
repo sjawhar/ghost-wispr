@@ -100,19 +100,8 @@ type phrase struct {
 }
 
 // openers are words a call may start with before the phrase. "high" is how Deepgram writes the
-// greeting "Hi" (the office Pi's transcript run of 2026-12-08, dispatch://INFRA-7461); "a" and "i"
-// are how it writes "Hey" and "Hi" without their "h" (the run of 2026-12-12, four voices).
-var openers = map[string]bool{"hey": true, "hi": true, "high": true, "ok": true, "okay": true, "so": true, "um": true, "uh": true, "and": true,
-	"a": true, "i": true}
-
-// commaOpeners are the openers that count only written with a comma: Deepgram writes the
-// interjection "Hey," as "A,", and the article "a" ("A whisper is all it takes.") takes none.
-var commaOpeners = map[string]bool{"a": true}
-
-// setOffOpeners are the openers after which the name counts only set off, by a comma or by closing
-// its sentence before a call word: "I whisper, give me …" and "I whisper. How many …", not the verb
-// in "I whisper when the baby is asleep." (Sol's review of #262 at 5830fc64).
-var setOffOpeners = map[string]bool{"a": true, "i": true}
+// greeting "Hi" (the office Pi's transcript run of 2026-12-08).
+var openers = map[string]bool{"hey": true, "hi": true, "high": true, "ok": true, "okay": true, "so": true, "um": true, "uh": true, "and": true}
 
 // addressOpeners are the openers that address someone: after one, a sound-alike spelling that
 // closes its sentence ("Hey, Whisper.") is said to Wispr, so it is a call whatever follows
@@ -147,11 +136,9 @@ var commaOnly = map[string]bool{"lispr": true}
 var keytermsLike = map[string]string{"wispr": "Whisper"}
 
 // callWords may follow a sound-alike spelling of the name in a call: the words a question puts
-// first, and the verbs of the requests Wispr takes, with "summarizing" and "summarising", as
-// Deepgram writes "summarize infra" (the run of 2026-12-08), and the request verbs listed here and
-// the command verbs "stop" and "go" with -s or in the past: when Deepgram loses the comma after the
-// name, it reads the name as the subject and gives the verb a subject's form ("Whisper lists the
-// pull requests", "Whisper showed the last three comments", the run of 2026-12-12; "Whisper stops talking", CommandOf).
+// first, and the base verbs of the requests Wispr takes, with "summarizing" and "summarising", as
+// Deepgram writes "summarize infra" (the run of 2026-12-08). Command forms "stops", "stopped",
+// "goes" and "went" are included because CommandOf gives them the Stop and GoAhead commands.
 var callWords = map[string]bool{
 	"what": true, "what's": true, "whats": true, "who": true, "who's": true, "where": true, "when": true,
 	"why": true, "how": true, "is": true, "are": true, "can": true, "could": true, "would": true, "will": true,
@@ -160,10 +147,6 @@ var callWords = map[string]bool{
 	"which": true, "has": true, "have": true, "should": true, "summarize": true, "summarise": true,
 	"summarizing": true, "summarising": true,
 	"remind": true, "list": true, "check": true, "note": true, "post": true, "send": true, "show": true,
-	"tells": true, "gives": true, "reads": true, "asks": true, "finds": true, "summarizes": true, "summarises": true,
-	"reminds": true, "lists": true, "checks": true, "notes": true, "posts": true, "sends": true, "shows": true,
-	"told": true, "gave": true, "asked": true, "found": true, "summarized": true, "summarised": true,
-	"reminded": true, "listed": true, "checked": true, "noted": true, "posted": true, "sent": true, "showed": true,
 	"goes": true, "went": true, "stops": true, "stopped": true,
 }
 
@@ -211,11 +194,11 @@ func (d *Detector) Find(text string) (Match, bool) {
 		if !start {
 			continue
 		}
-		at, addressed, setOffOnly := i, false, false
-		if n := normalise(tokens[i]); openers[n] && (!commaOpeners[n] || strings.HasSuffix(tokens[i], ",")) && !endsSentence(tokens[i]) && i+1 < len(tokens) {
-			at, addressed, setOffOnly = i+1, addressOpeners[n], setOffOpeners[n]
+		at, addressed := i, false
+		if n := normalise(tokens[i]); openers[n] && !endsSentence(tokens[i]) && i+1 < len(tokens) {
+			at, addressed = i+1, addressOpeners[n]
 		}
-		if m, ok := d.matchAt(tokens, at, addressed); ok && (!setOffOnly || d.calledAfterOpener(text, tokens, m)) {
+		if m, ok := d.matchAt(tokens, at, addressed); ok {
 			return m, true
 		}
 		for at := i + 1; widen && at <= i+2 && at < len(tokens) && strings.HasSuffix(tokens[at-1], ","); at++ {
@@ -307,37 +290,12 @@ func (d *Detector) matchAt(tokens []string, at int, addressed bool) (Match, bool
 	return Match{}, false
 }
 
-// calledAfterOpener reports whether the name m matched, after an opener of setOffOpeners, is called:
-// set off by a comma or by closing its sentence, in a text with no quotation; and, when Deepgram
-// wrote it as a sound-alike, with a call word next. After "I", a comma alone does not make "whisper"
-// the name: "I whisper, especially in meetings." is the verb (Sol's review of #262 at 5de65f3e).
-func (d *Detector) calledAfterOpener(text string, tokens []string, m Match) bool {
-	rest := strings.Fields(m.Rest)
-	end := len(tokens) - len(rest)
-	last := tokens[end-1]
-	if Quoted(text) || !strings.HasSuffix(last, ",") && !endsSentence(last) {
-		return false
-	}
-	for _, p := range d.phrases {
-		if p.text != m.Phrase || end < len(p.words) {
-			continue
-		}
-		exact := true
-		for k, want := range p.words {
-			exact = exact && normalise(tokens[end-len(p.words)+k]) == want
-		}
-		if exact {
-			return true
-		}
-	}
-	return len(rest) > 0 && callWords[normalise(rest[0])]
-}
-
-// IsName reports whether word, followed by next ("" for none), is how Deepgram writes the first
-// word of a wake phrase: as configured, or as a sound-alike spelling. A sound-alike of the first word
-// of a longer phrase is the name only before the phrase's next word: "Post" before "Wispr", not the
-// request verb in "Post a comment" (Sol's review of #262 at 5830fc64).
-func (d *Detector) IsName(word, next string) bool {
+// IsName reports whether word, followed by next and after ("" for none), is how Deepgram writes the
+// first word of a wake phrase: as configured, or as a sound-alike spelling. A sound-alike of the
+// first word of a longer phrase is the name only when it has the rest of the phrase and that name is
+// set off by a comma or sentence end: "Post Wispr," or "Post Wispr.", not the request object in
+// "Post Wispr notes to the channel." (Sol's review of #262 at b8b1904c).
+func (d *Detector) IsName(word, next, after string) bool {
 	n := normalise(word)
 	if n == "" {
 		return false
@@ -350,7 +308,8 @@ func (d *Detector) IsName(word, next string) bool {
 		case len(p.words) == 1:
 			return true
 		default:
-			if m := normalise(next); m == p.words[1] || soundsLikeWord(m, p.words[1]) {
+			if m := normalise(next); (m == p.words[1] || soundsLikeWord(m, p.words[1])) &&
+				(strings.HasSuffix(next, ",") || endsSentence(next)) {
 				return true
 			}
 		}

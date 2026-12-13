@@ -4105,15 +4105,18 @@ func wakeLag(t *Transcript, m transcript.Match) time.Duration {
 	return max(0, time.Duration(lag*float64(time.Second)))
 }
 
-// nameAt reports whether words hold the name at stream time at, within
-// finalMoves: a word that is the name with the word after it (IsName).
+// nameAt reports whether words hold the name at stream time at, within finalMoves: a word that is
+// the name with the two words after it (IsName).
 func (s *Supervisor) nameAt(words []Word, at float64) bool {
 	for i, w := range words {
-		next := ""
+		next, after := "", ""
 		if i+1 < len(words) {
 			next = words[i+1].Text
 		}
-		if moved(w.Start, at) && s.wake.IsName(w.Text, next) {
+		if i+2 < len(words) {
+			after = words[i+2].Text
+		}
+		if moved(w.Start, at) && s.wake.IsName(w.Text, next, after) {
 			return true
 		}
 	}
