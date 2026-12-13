@@ -613,15 +613,22 @@ func TestKeytermsRefusalLastsWhileTheWantedListIsMissing(t *testing.T) {
 
 // TestIsName fails if a word Deepgram writes for the name, as configured or as
 // a sound-alike, is not recognised as the name, or another word is. "Post" is
-// how Deepgram writes "Ghost" of "Ghost Wispr" (soundsLike).
+// how Deepgram writes "Ghost" of "Ghost Wispr" (soundsLike), and is the name
+// only before the rest of that phrase: before "a" it is the request verb
+// (Sol's review of #262 at 5830fc64).
 func TestIsName(t *testing.T) {
 	d := New([]string{"Wispr", "Ghost Wispr"})
-	for word, want := range map[string]bool{
-		"Wispr,": true, "wispr": true, "Whisper.": true, "Ghost": true, "Lispr,": true, "Post": true,
-		"Tell": false, "whiskey": false, "Mister,": false, "": false,
+	for _, c := range []struct {
+		word, next string
+		want       bool
+	}{
+		{"Wispr,", "", true}, {"wispr", "status", true}, {"Whisper.", "", true}, {"Ghost", "", true},
+		{"Lispr,", "", true}, {"Post", "Wispr,", true}, {"Post", "whisper.", true},
+		{"Post", "a", false}, {"Post", "", false},
+		{"Tell", "", false}, {"whiskey", "", false}, {"Mister,", "", false}, {"", "", false},
 	} {
-		if got := d.IsName(word); got != want {
-			t.Errorf("IsName(%q) = %v, want %v", word, got, want)
+		if got := d.IsName(c.word, c.next); got != c.want {
+			t.Errorf("IsName(%q, %q) = %v, want %v", c.word, c.next, got, c.want)
 		}
 	}
 }

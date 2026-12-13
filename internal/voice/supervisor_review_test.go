@@ -184,6 +184,21 @@ func TestAFinalThatDropsTheNameKeepsTheCall(t *testing.T) {
 	}
 }
 
+// TestAFinalThatDropsTheNameBeforePostKeepsTheCall fails if "Post", Deepgram's spelling of "Ghost"
+// in "Ghost Wispr", is taken for the name when it opens a final as the request verb (Sol's review
+// of #262 at 5830fc64): "Wispr, post a comment" finalised as "Post a comment on the voice issue."
+// hands the question over, as the "Tell" control does.
+func TestAFinalThatDropsTheNameBeforePostKeepsTheCall(t *testing.T) {
+	c := newFakeConcierge("fact")
+	r := newRig(t, c)
+	r.heard("Wispr, post a comment", false, false)
+	r.waitSession()
+	r.heard("Post a comment on the voice issue.", true, true)
+	if got := r.waitTurn(); got != "Post a comment on the voice issue." {
+		t.Fatalf("turn %q, want the final's request", got)
+	}
+}
+
 // TestAnAnswerOfASessionNoLongerRecordingIsNeverSpoken fails if a held answer
 // whose session is not the one recording now (it ended before the Supervisor
 // heard, or the answer arrived after the end) chimes or speaks, by itself or

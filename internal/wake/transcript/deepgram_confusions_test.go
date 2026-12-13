@@ -9,10 +9,13 @@ import "testing"
 //     (run of 2026-12-08, one voice; run of 2026-12-12, three voices);
 //   - "A," for "Hey," and "I" for "Hi" before the name: the greeting without its "h" (2026-12-12,
 //     four voices). "A" counts only written with a comma, as Deepgram writes the interjection: the
-//     article takes none;
+//     article takes none. After either, the name must be set off, by a comma or by closing its
+//     sentence before a call word: "I whisper when …" is the verb (Sol's review of #262 at
+//     5830fc64);
 //   - a request verb inflected after the name, "Whisper lists" for "Whisper, list" and "Whisper
 //     showed" for "Whisper, show": with the comma lost, Deepgram reads the name as the subject and
-//     gives the verb a subject's form, with -s or in the past (2026-12-12).
+//     gives the verb a subject's form, with -s or in the past (2026-12-12), the command words "stop"
+//     and "go" with the rest, and the command is the one the base form gives.
 //
 // Each text is a result Deepgram wrote for a call, or the same confusion in another call's words.
 func TestDeepgramsSystematicConfusionsOfTheWakePhrasesOpenACall(t *testing.T) {
@@ -32,10 +35,29 @@ func TestDeepgramsSystematicConfusionsOfTheWakePhrasesOpenACall(t *testing.T) {
 		{"Whisper reminds the team that infra six is due on Friday.", "Wispr", "reminds the team that infra six is due on Friday."},
 		{"Whisper showed the last three comments", "Wispr", "showed the last three comments"},
 		{"Whisper sent a note to infra twelve that the review is done.", "Wispr", "sent a note to infra twelve that the review is done."},
+		{"Whisper stops talking.", "Wispr", "stops talking."},
+		{"Whisper stopped talking.", "Wispr", "stopped talking."},
+		{"Whisper goes ahead.", "Wispr", "goes ahead."},
+		{"Whisper went ahead.", "Wispr", "went ahead."},
 	} {
 		m, ok := d.Find(c.text)
 		if !ok || m.Phrase != c.phrase || m.Rest != c.rest {
 			t.Errorf("Find(%q) = {%q, %q}, %v; want {%q, %q}, true", c.text, m.Phrase, m.Rest, ok, c.phrase, c.rest)
+		}
+	}
+}
+
+// TestTheInflectedCommandWordsGiveTheBaseCommand fails if "stops", "stopped", "goes" or "went", the
+// forms Deepgram writes when the comma after the name is lost, read as another command than "stop"
+// or "go" do (Sol's review of #262 at 5830fc64).
+func TestTheInflectedCommandWordsGiveTheBaseCommand(t *testing.T) {
+	for rest, want := range map[string]Command{
+		"stops talking.": Stop, "stopped talking.": Stop, "stop talking.": Stop,
+		"goes ahead.": GoAhead, "went ahead.": GoAhead, "go ahead.": GoAhead, "went on.": GoAhead,
+		"goes to the store.": Ask, "stopwatch, please.": Ask,
+	} {
+		if got := CommandOf(rest); got != want {
+			t.Errorf("CommandOf(%q) = %v, want %v", rest, got, want)
 		}
 	}
 }
@@ -57,6 +79,11 @@ func TestTheConfusionFormsStayQuietInOrdinarySpeech(t *testing.T) {
 		"I whispered to Zen for forty.",
 		"She said it in a whisper and he lists the rest.",
 		"They said in a whisper what they showed us.",
+		"I whisper when the baby is asleep.",
+		"I whisper what she tells me.",
+		"I whisper.",
+		"I whisper to her. What did she say?",
+		"A, whisper when you can.",
 		"Whisper as in for 40... I'm 40.",
 		"Whisper phones in for twenty to nineteen l.",
 		"He whisper, can",

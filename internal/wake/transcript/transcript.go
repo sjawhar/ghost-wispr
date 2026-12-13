@@ -109,6 +109,11 @@ var openers = map[string]bool{"hey": true, "hi": true, "high": true, "ok": true,
 // interjection "Hey," as "A,", and the article "a" ("A whisper is all it takes.") takes none.
 var commaOpeners = map[string]bool{"a": true}
 
+// setOffOpeners are the openers after which the name counts only set off, by a comma or by closing
+// its sentence before a call word: "I whisper, give me …" and "I whisper. How many …", not the verb
+// in "I whisper when the baby is asleep." (Sol's review of #262 at 5830fc64).
+var setOffOpeners = map[string]bool{"a": true, "i": true}
+
 // addressOpeners are the openers that address someone: after one, a sound-alike spelling that
 // closes its sentence ("Hey, Whisper.") is said to Wispr, so it is a call whatever follows
 // (dispatch://INFRA-4592 R4). Without one, "Whisper." needs a call word next: the office's
@@ -143,10 +148,10 @@ var keytermsLike = map[string]string{"wispr": "Whisper"}
 
 // callWords may follow a sound-alike spelling of the name in a call: the words a question puts
 // first, and the verbs of the requests Wispr takes, with "summarizing" and "summarising", as
-// Deepgram writes "summarize infra" (the run of 2026-12-08), and each request verb with -s or in
-// the past: when Deepgram loses the comma after the name, it reads the name as the subject and
-// gives the verb a subject's form ("Whisper lists the pull requests", "Whisper showed the last
-// three comments", the run of 2026-12-12).
+// Deepgram writes "summarize infra" (the run of 2026-12-08), and each request or command verb with
+// -s or in the past: when Deepgram loses the comma after the name, it reads the name as the subject
+// and gives the verb a subject's form ("Whisper lists the pull requests", "Whisper showed the last
+// three comments", the run of 2026-12-12; "Whisper stops talking", CommandOf).
 var callWords = map[string]bool{
 	"what": true, "what's": true, "whats": true, "who": true, "who's": true, "where": true, "when": true,
 	"why": true, "how": true, "is": true, "are": true, "can": true, "could": true, "would": true, "will": true,
@@ -159,6 +164,7 @@ var callWords = map[string]bool{
 	"reminds": true, "lists": true, "checks": true, "notes": true, "posts": true, "sends": true, "shows": true,
 	"told": true, "gave": true, "asked": true, "found": true, "summarized": true, "summarised": true,
 	"reminded": true, "listed": true, "checked": true, "noted": true, "posted": true, "sent": true, "showed": true,
+	"goes": true, "went": true, "stops": true, "stopped": true,
 }
 
 // New returns a Detector for phrases, such as "Wispr" and "Ghost Wispr".
@@ -205,11 +211,11 @@ func (d *Detector) Find(text string) (Match, bool) {
 		if !start {
 			continue
 		}
-		at, addressed := i, false
+		at, addressed, setOffOnly := i, false, false
 		if n := normalise(tokens[i]); openers[n] && (!commaOpeners[n] || strings.HasSuffix(tokens[i], ",")) && !endsSentence(tokens[i]) && i+1 < len(tokens) {
-			at, addressed = i+1, addressOpeners[normalise(tokens[i])]
+			at, addressed, setOffOnly = i+1, addressOpeners[n], setOffOpeners[n]
 		}
-		if m, ok := d.matchAt(tokens, at, addressed); ok {
+		if m, ok := d.matchAt(tokens, at, addressed); ok && (!setOffOnly || nameSetOff(tokens, m)) {
 			return m, true
 		}
 		for at := i + 1; widen && at <= i+2 && at < len(tokens) && strings.HasSuffix(tokens[at-1], ","); at++ {
@@ -295,16 +301,34 @@ func (d *Detector) matchAt(tokens []string, at int, addressed bool) (Match, bool
 	return Match{}, false
 }
 
-// IsName reports whether word is how Deepgram writes the first word of a wake
-// phrase: as configured, or as a sound-alike spelling.
-func (d *Detector) IsName(word string) bool {
+// nameSetOff reports whether the name m matched is set off from the words after it as a name a
+// person calls: by a comma, or by closing its sentence before a call word.
+func nameSetOff(tokens []string, m Match) bool {
+	rest := strings.Fields(m.Rest)
+	last := tokens[len(tokens)-len(rest)-1]
+	return strings.HasSuffix(last, ",") || endsSentence(last) && len(rest) > 0 && callWords[normalise(rest[0])]
+}
+
+// IsName reports whether word, followed by next ("" for none), is how Deepgram writes the first
+// word of a wake phrase: as configured, or as a sound-alike spelling. A sound-alike of the first word
+// of a longer phrase is the name only before the phrase's next word: "Post" before "Wispr", not the
+// request verb in "Post a comment" (Sol's review of #262 at 5830fc64).
+func (d *Detector) IsName(word, next string) bool {
 	n := normalise(word)
 	if n == "" {
 		return false
 	}
 	for _, p := range d.phrases {
-		if n == p.words[0] || soundsLikeWord(n, p.words[0]) {
+		switch {
+		case n == p.words[0]:
 			return true
+		case !soundsLikeWord(n, p.words[0]):
+		case len(p.words) == 1:
+			return true
+		default:
+			if m := normalise(next); m == p.words[1] || soundsLikeWord(m, p.words[1]) {
+				return true
+			}
 		}
 	}
 	return false
@@ -351,11 +375,11 @@ func CommandOf(rest string) Command {
 		second = norm[1]
 	}
 	switch {
-	case first == "stop" || first == "quiet" || first == "enough" || first == "cancel":
+	case first == "stop" || first == "stops" || first == "stopped" || first == "quiet" || first == "enough" || first == "cancel":
 		return Stop
 	case first == "be" && second == "quiet", first == "shut" && second == "up", first == "that's" && second == "enough", first == "thats" && second == "enough":
 		return Stop
-	case first == "go" && (second == "ahead" || second == "on"):
+	case (first == "go" || first == "goes" || first == "went") && (second == "ahead" || second == "on"):
 		return GoAhead
 	case first == "nevermind", first == "never" && second == "mind", first == "forget" && second == "it":
 		return NeverMind
