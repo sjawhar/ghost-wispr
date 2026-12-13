@@ -612,11 +612,12 @@ func TestKeytermsRefusalLastsWhileTheWantedListIsMissing(t *testing.T) {
 }
 
 // TestIsName fails if a word Deepgram writes for the name, as configured or as
-// a sound-alike, is not recognised as the name, or another word is.
+// a sound-alike, is not recognised as the name, or another word is. "Post" is
+// how Deepgram writes "Ghost" of "Ghost Wispr" (soundsLike).
 func TestIsName(t *testing.T) {
 	d := New([]string{"Wispr", "Ghost Wispr"})
 	for word, want := range map[string]bool{
-		"Wispr,": true, "wispr": true, "Whisper.": true, "Ghost": true, "Lispr,": true,
+		"Wispr,": true, "wispr": true, "Whisper.": true, "Ghost": true, "Lispr,": true, "Post": true,
 		"Tell": false, "whiskey": false, "Mister,": false, "": false,
 	} {
 		if got := d.IsName(word); got != want {

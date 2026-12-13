@@ -35,8 +35,9 @@ func TestDeepgramsSpellingsOfAGreetingAndARequestOpenACall(t *testing.T) {
 // background of the run of 2026-12-08 (the Pi's recordings of 2026-11-16 to 2026-11-24), its one
 // use of "summarized" in the Pi's transcripts to 2026-12-08, uses of "summarizing" in ordinary
 // speech (the office's transcripts hold none), and "high" before an ordinary "whisper" that opens
-// no sentence. The openers Deepgram also wrote for a greeting in that run, "He" for "Hey" and
-// "Post" for "Ghost", stay outside the rule: "he" and "post" open ordinary sentences.
+// no sentence. "He" for "Hey", which Deepgram also wrote for a greeting in that run, stays outside
+// the rule: "he" opens ordinary sentences. ("Post" for "Ghost" opens a call since the run of
+// 2026-12-12: TestDeepgramsSystematicConfusionsOfTheWakePhrasesOpenACall.)
 func TestHighAndSummarizingStayQuietWithoutTheName(t *testing.T) {
 	d := New([]string{"Wispr", "Ghost Wispr"})
 	for _, text := range []string{
@@ -53,7 +54,6 @@ func TestHighAndSummarizingStayQuietWithoutTheName(t *testing.T) {
 		"She said it in a high whisper.",
 		"He whispered, can you give me the latest warning for seven forty four?",
 		"He whisper, can",
-		"Post Wispr, check with her in for fifty.",
 	} {
 		if m, ok := d.Find(text); ok {
 			t.Errorf("Find(%q) woke with {%q, %q}, want no call", text, m.Phrase, m.Rest)

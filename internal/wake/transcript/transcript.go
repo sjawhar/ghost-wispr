@@ -100,8 +100,14 @@ type phrase struct {
 }
 
 // openers are words a call may start with before the phrase. "high" is how Deepgram writes the
-// greeting "Hi" (the office Pi's transcript run of 2026-12-08, dispatch://INFRA-7461).
-var openers = map[string]bool{"hey": true, "hi": true, "high": true, "ok": true, "okay": true, "so": true, "um": true, "uh": true, "and": true}
+// greeting "Hi" (the office Pi's transcript run of 2026-12-08, dispatch://INFRA-7461); "a" and "i"
+// are how it writes "Hey" and "Hi" without their "h" (the run of 2026-12-12, four voices).
+var openers = map[string]bool{"hey": true, "hi": true, "high": true, "ok": true, "okay": true, "so": true, "um": true, "uh": true, "and": true,
+	"a": true, "i": true}
+
+// commaOpeners are the openers that count only written with a comma: Deepgram writes the
+// interjection "Hey," as "A,", and the article "a" ("A whisper is all it takes.") takes none.
+var commaOpeners = map[string]bool{"a": true}
 
 // addressOpeners are the openers that address someone: after one, a sound-alike spelling that
 // closes its sentence ("Hey, Whisper.") is said to Wispr, so it is a call whatever follows
@@ -119,6 +125,9 @@ var addressOpeners = map[string]bool{"hey": true, "hi": true, "high": true, "ok"
 // and never count.
 var soundsLike = map[string][]string{
 	"wispr": {"whisper", "wisper", "whispr", "wispa", "whispa", "lispr"},
+	// "Post" for "Ghost": one plosive for another at the start of "Ghost Wispr" (the runs of
+	// 2026-12-08 and 2026-12-12, four voices).
+	"ghost": {"post"},
 }
 
 // commaOnly are the spellings of soundsLike that count only before a comma
@@ -134,7 +143,10 @@ var keytermsLike = map[string]string{"wispr": "Whisper"}
 
 // callWords may follow a sound-alike spelling of the name in a call: the words a question puts
 // first, and the verbs of the requests Wispr takes, with "summarizing" and "summarising", as
-// Deepgram writes "summarize infra" (the run of 2026-12-08).
+// Deepgram writes "summarize infra" (the run of 2026-12-08), and each request verb with -s or in
+// the past: when Deepgram loses the comma after the name, it reads the name as the subject and
+// gives the verb a subject's form ("Whisper lists the pull requests", "Whisper showed the last
+// three comments", the run of 2026-12-12).
 var callWords = map[string]bool{
 	"what": true, "what's": true, "whats": true, "who": true, "who's": true, "where": true, "when": true,
 	"why": true, "how": true, "is": true, "are": true, "can": true, "could": true, "would": true, "will": true,
@@ -143,6 +155,10 @@ var callWords = map[string]bool{
 	"which": true, "has": true, "have": true, "should": true, "summarize": true, "summarise": true,
 	"summarizing": true, "summarising": true,
 	"remind": true, "list": true, "check": true, "note": true, "post": true, "send": true, "show": true,
+	"tells": true, "gives": true, "reads": true, "asks": true, "finds": true, "summarizes": true, "summarises": true,
+	"reminds": true, "lists": true, "checks": true, "notes": true, "posts": true, "sends": true, "shows": true,
+	"told": true, "gave": true, "asked": true, "found": true, "summarized": true, "summarised": true,
+	"reminded": true, "listed": true, "checked": true, "noted": true, "posted": true, "sent": true, "showed": true,
 }
 
 // New returns a Detector for phrases, such as "Wispr" and "Ghost Wispr".
@@ -190,7 +206,7 @@ func (d *Detector) Find(text string) (Match, bool) {
 			continue
 		}
 		at, addressed := i, false
-		if openers[normalise(tokens[i])] && !endsSentence(tokens[i]) && i+1 < len(tokens) {
+		if n := normalise(tokens[i]); openers[n] && (!commaOpeners[n] || strings.HasSuffix(tokens[i], ",")) && !endsSentence(tokens[i]) && i+1 < len(tokens) {
 			at, addressed = i+1, addressOpeners[normalise(tokens[i])]
 		}
 		if m, ok := d.matchAt(tokens, at, addressed); ok {
