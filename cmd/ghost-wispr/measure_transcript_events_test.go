@@ -204,10 +204,12 @@ func TestMeasureTranscriptReplaysAStreamError(t *testing.T) {
 	}
 }
 
-// TestMeasureTranscriptReplaysAFinalStatusFailure fails if -saved gives a verdict for a run whose
-// last status read failed after both streams completed: the saving run ended UNKNOWN on it, and so
-// must its replay, which reads no status (Sol's review of #251 at ee3ed281).
-func TestMeasureTranscriptReplaysAFinalStatusFailure(t *testing.T) {
+// TestMeasureTranscriptReplaysAStatusFailureDuringTheVerdictStream fails if -saved gives a verdict
+// for a run whose status read failed while its keyterms-on stream ran, though the stream reported
+// success: the saving run ended UNKNOWN on it, and so must its replay, which reads no status (Sol's
+// reviews of #251 at ee3ed281 and #261 at 64c6fc33). A status failure read after the last stream
+// is TestALateStatusFailureIsPrintedAndChangesNoVerdict's.
+func TestMeasureTranscriptReplaysAStatusFailureDuringTheVerdictStream(t *testing.T) {
 	reads := 0
 	status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		reads++

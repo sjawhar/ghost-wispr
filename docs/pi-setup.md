@@ -2400,8 +2400,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     about 10.7 h, one night with the office empty, and prints the same keyterms-on lines and
     verdict. `-keyterms off` alone, or a `-position` other than `on,off`, gives no verdict and is
     refused. A failure of the keyterms-on stream, or a status failure read while it ran, ends the
-    run `UNKNOWN` before any keyterms-off stream. A status failure read after the last stream
-    completed is printed as `status after the streams:` and changes no verdict. Give it
+    run `UNKNOWN` before any keyterms-off stream. A status failure read while a stream ran is
+    printed on that stream's line, beside any error the stream ended on. One read after the last
+    stream completed is printed as `status after the streams:` and changes no verdict. Give it
     `-save DIR`, a directory that does not exist, to keep each stream's results, interim and
     final, and the error it ended on, as `DIR/keyterms-on.json` and, when that stream runs,
     `DIR/keyterms-off.json`, and once the keyterms-on stream completed, the status failure read

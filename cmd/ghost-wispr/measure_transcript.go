@@ -222,12 +222,15 @@ func runMeasureTranscriptFor(args []string, stdout, stderr io.Writer, streamer t
 		if streamErr == nil && !run.final {
 			streamErr = errors.New("deepgram stream ended before final completion")
 		}
-		// A status failure the recorder read while this stream ran belongs to this stream, though
-		// the stream itself completed.
+		// A status failure the recorder read while this stream ran belongs to this stream: its
+		// error, or beside the error it ended on, unless that error is the failure itself.
 		if failure := status.Err(); failure != nil {
 			taken = failure
-			if streamErr == nil {
+			switch {
+			case streamErr == nil:
 				streamErr = failure
+			case !errors.Is(streamErr, failure):
+				streamErr = fmt.Errorf("%w; %w", streamErr, failure)
 			}
 		}
 		// A stream's results, and the error it ended on, are saved whether or

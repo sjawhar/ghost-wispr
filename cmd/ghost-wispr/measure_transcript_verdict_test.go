@@ -133,6 +133,80 @@ func TestAStatusFailureDuringTheVerdictStreamEndsUnknown(t *testing.T) {
 	}
 }
 
+// TestAStreamErrorKeepsItsStatusFailure fails if a status failure the recorder read while a stream
+// ran is lost because the same stream also ended on its own error or incomplete (Sol's review of
+// #261 at 64c6fc33): the stream's line names both, for the verdict's stream in both modes and for
+// the comparison stream, and the -saved replay prints the same.
+func TestAStreamErrorKeepsItsStatusFailure(t *testing.T) {
+	audio, callsPath := transcriptMeasurementInputs(t)
+	calls, err := readExpectedCalls(callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := transcriptRun{files: 1, samples: 10 * 60 * 60 * local.SampleRate, text: eventResults(calls), final: true}
+	for _, own := range []struct {
+		name, want string
+		run        transcriptRun
+		err        error
+	}{
+		{"an incomplete stream", "deepgram stream ended before final completion", transcriptRun{files: 1, samples: local.SampleRate}, nil},
+		{"a stream error", "provider failed", transcriptRun{files: 1, samples: local.SampleRate, final: true}, errors.New("provider failed")},
+	} {
+		for _, tc := range []struct{ keyterms, failing, line string }{
+			{"on,off", "on", "UNKNOWN: "},
+			{"on", "on", "UNKNOWN: "},
+			{"on,off", "off", "comparison keyterms=off UNKNOWN: "},
+		} {
+			stream := transcriptStreamFunc(func(_ context.Context, _ []string, terms []string, status *measurementStatus) (transcriptRun, error) {
+				if onOff(len(terms) > 0) != tc.failing {
+					return good, nil
+				}
+				_ = status.Check(true)
+				return own.run, own.err
+			})
+			saved := filepath.Join(t.TempDir(), "saved")
+			var first, replay bytes.Buffer
+			firstCode := runMeasureTranscriptFor([]string{"-status-url", failingAfterStatus(t, 1), "-audio", audio, "-calls", callsPath,
+				"-keyterms", tc.keyterms, "-save", saved}, &first, &first, stream)
+			want := tc.line + own.want + "; status: HTTP 500"
+			if !strings.Contains(first.String(), "\n"+want+"\n") {
+				t.Errorf("%s in the keyterms=%s stream, -keyterms %s: output lacks %q:\n%s", own.name, tc.failing, tc.keyterms, want, first.String())
+			}
+			replayCode := runMeasureTranscriptFor([]string{"-calls", callsPath, "-saved", saved, "-keyterms", tc.keyterms}, &replay, &replay, nil)
+			if replayCode != firstCode || replay.String() != first.String() {
+				t.Errorf("%s in the keyterms=%s stream, -keyterms %s: replay = exit %d:\n%s\nwant exit %d:\n%s", own.name, tc.failing, tc.keyterms,
+					replayCode, replay.String(), firstCode, first.String())
+			}
+		}
+	}
+}
+
+// TestALateStatusFailureIsPrintedAndChangesNoVerdict fails if a status failure the recorder read
+// after the last stream completed is lost or changes the verdict: a saved run whose outcome.json
+// holds one replays with a `status after the streams:` line, the same keyterms=on lines and the
+// same verdict and exit code as with none.
+func TestALateStatusFailureIsPrintedAndChangesNoVerdict(t *testing.T) {
+	audio, callsPath := transcriptMeasurementInputs(t)
+	calls, err := readExpectedCalls(callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := filepath.Join(t.TempDir(), "saved")
+	var first, late bytes.Buffer
+	firstCode := runMeasureTranscriptFor([]string{"-status-url", safeMeasureStatus(t), "-audio", audio, "-calls", callsPath, "-save", saved},
+		&first, &first, eventStream(eventResults(calls)))
+	if err := os.WriteFile(filepath.Join(saved, "outcome.json"), []byte(`{"status_error":"status: HTTP 503"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lateCode := runMeasureTranscriptFor([]string{"-calls", callsPath, "-saved", saved}, &late, &late, nil)
+	if lateCode != firstCode || lastLine(late.String()) != lastLine(first.String()) ||
+		strings.Join(keytermLines(late.String(), "on"), "\n") != strings.Join(keytermLines(first.String(), "on"), "\n") ||
+		!strings.Contains(late.String(), "\nstatus after the streams: status: HTTP 503\n") {
+		t.Fatalf("with a late status failure: exit %d:\n%s\nwant the status line, and the keyterms=on lines, verdict and exit %d of:\n%s",
+			lateCode, late.String(), firstCode, first.String())
+	}
+}
+
 // keytermLines are the lines of out that belong to one keyterms setting: its count, false-wake and
 // missed-call lines.
 func keytermLines(out, keyterms string) []string {
