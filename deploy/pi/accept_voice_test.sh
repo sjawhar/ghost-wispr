@@ -2341,7 +2341,11 @@ def curl(args):
                                          "created_at": iso(now_ms())}])
                 if method == "GET" and path in ("api/v1/issues/ABC" "-1", "api/v1/issues/ABC" "-2"):
                     issue = path.rsplit("/", 1)[1]
-                    title = "Voice acceptance paper bridge"
+                    # write-case-dispatch: Dispatch keeps the voice's capitalization, as the 2026-12-13 live run's issue did;
+                    # write-wrong-title: an unrelated title, which the driver must still refuse.
+                    title = ("Voice Acceptance Paper Bridge" if "write-case-dispatch" in SCENARIO
+                             else "Unrelated scratch title" if "write-wrong-title" in SCENARIO
+                             else "Voice acceptance paper bridge")
                     # write-assigned: the real client's error row; write-assigned-ok: a row that says
                     # ok, from a client that did not check, so the driver's own read must catch it.
                     assigned = "write-assigned" in SCENARIO or "write-assigned-ok" in SCENARIO
@@ -3852,7 +3856,7 @@ launch write-cancel-case-leak 'write-acts,write-cancel-case-leak' '' -- "${write
 launch write-empty-comments 'write-acts,write-empty-comments' '' -- "${write_args[@]}"
 launch write-no-control-comment 'write-acts,write-no-control-comment' '' -- "${write_args[@]}"
 launch write-no-test-sessions 'write-acts,no-test-sessions' '' -- "${write_args[@]}"
-for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused no-failure-chime no-failure-sentence foreign-failure; do
+for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-title wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused no-failure-chime no-failure-sentence foreign-failure; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
 launch write-assigned-no-chime 'write-acts,write-assigned,write-no-failure-chime' '' -- "${write_args[@]}"
@@ -3934,6 +3938,8 @@ expect_line write-close-refusal 'UNKNOWN: write-acts: scratch issue close refuse
 expect_line write-close-refusal "FAIL: write-acts: could not close this run's issue $write_probe_key"
 expect_rc write-wrong-result 1
 expect_line write-wrong-result 'FAIL: write-acts:'
+expect_rc write-wrong-title 1
+expect_line write-wrong-title 'FAIL: write-acts: filed issue has the wrong key or title'
 for name in write-wrong-recipient write-missing-recipient; do
   expect_rc "$name" 1
   expect_line "$name" 'FAIL: write-acts: ask_person waits on the wrong person'
@@ -4027,7 +4033,7 @@ expect_no_line write-assigned-ok 'PASS: write-acts: file_issue'
 for name in write-cancel-case-leak write-no-test-sessions write-refusal write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-no-people write-preflight-assigned write-assigned write-assigned-ok; do
   expect_no_line "$name" 'PASS: write-acts: undo'
 done
-for name in write-pass write-case-record write-case-dispatch write-case-unicode write-cancel-case-leak write-empty-comments write-no-control-comment write-no-test-sessions write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence; do
+for name in write-pass write-case-record write-case-dispatch write-case-unicode write-cancel-case-leak write-empty-comments write-no-control-comment write-no-test-sessions write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-title write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence; do
   expect_restored "$name"
 done
 for name in write-pass write-case-record write-case-dispatch write-case-unicode write-cancel-case-leak write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-assigned write-assigned-ok write-assigned-no-chime write-assigned-no-sentence; do
@@ -4063,7 +4069,7 @@ if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
     printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'write-acts acceptance test: 35 cases checked\n'
+  printf 'write-acts acceptance test: 36 cases checked\n'
   exit 0
 fi
 
