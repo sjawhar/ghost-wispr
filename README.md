@@ -748,9 +748,11 @@ For `file_issue`, Wispr matches the supplied project key case-insensitively agai
 Dispatch keys; without a key snapshot it sends the supplied value unchanged for Dispatch to
 validate, without guessing a project name.
 
-Before each Dispatch write or undo, Wispr speaks one sentence saying what it will do and where,
-without reading the content, then waits 10 seconds from the end of the sentence. Say "cancel"
-in that window to stop it. A pause or light hold cancels a waiting write without speaking.
+When a requested write has the required information, Wispr proceeds without asking for a
+confirmation. It asks for information that is missing or ambiguous, such as the destination
+project. Before each Dispatch write or undo, Wispr speaks one sentence saying what it will do
+and where, without reading the content, then waits 10 seconds from the end of the sentence.
+Say "cancel" in that window to stop it. A pause or light hold cancels a waiting write without speaking.
 After a write Wispr says its key. If Dispatch refuses the write, Wispr says it could not write
 and plays the error sound; if Wispr cannot say the read-back, it writes nothing, plays the error
 sound and tells the voice the write failed. The session page shows each Dispatch write or agent

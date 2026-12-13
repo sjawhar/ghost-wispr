@@ -37,6 +37,12 @@ type actArgs struct {
 	Requester string `json:"requester"`
 }
 
+// WriteControlGuidance describes the room's control over a requested write.
+const WriteControlGuidance = "Ghost Wispr gives a one-sentence read-back and 10 seconds to cancel before writing. Ask only for missing or ambiguous required information."
+
+// WriteGuidance tells the backend how to start a requested write.
+const WriteGuidance = "When a requested Dispatch write or undo has all required information, call the write function without asking for confirmation; do not repeat the content. " + WriteControlGuidance
+
 func registerActHandlers(s *Set, cfg *Config) {
 	if cfg.Writer != nil {
 		definitions := []struct{ name, description, properties, required string }{
@@ -47,11 +53,11 @@ func registerActHandlers(s *Set, cfg *Config) {
 		}
 		for _, d := range definitions {
 			d := d
-			s.handlers[d.name] = handler{function: Function{Name: d.name, Description: d.description, Parameters: json.RawMessage(`{"type":"object","properties":{` + d.properties + `},"required":[` + d.required + `],"additionalProperties":false}`), Writes: true}, run: func(ctx context.Context, c *Call) Result { return s.holdAct(ctx, c) }}
+			s.handlers[d.name] = handler{function: Function{Name: d.name, Description: d.description + " " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{` + d.properties + `},"required":[` + d.required + `],"additionalProperties":false}`), Writes: true}, run: func(ctx context.Context, c *Call) Result { return s.holdAct(ctx, c) }}
 		}
 	}
 	if cfg.Writer != nil || cfg.Agents != nil {
-		s.handlers["undo"] = handler{function: Function{Name: "undo", Description: "Take back an act from this recorder session.", Parameters: json.RawMessage(`{"type":"object","properties":{"act":{"type":"string"}},"required":["act"],"additionalProperties":false}`), Writes: true}, run: func(ctx context.Context, c *Call) Result { return s.holdAct(ctx, c) }}
+		s.handlers["undo"] = handler{function: Function{Name: "undo", Description: "Take back an act from this recorder session. " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{"act":{"type":"string"}},"required":["act"],"additionalProperties":false}`), Writes: true}, run: func(ctx context.Context, c *Call) Result { return s.holdAct(ctx, c) }}
 	}
 }
 

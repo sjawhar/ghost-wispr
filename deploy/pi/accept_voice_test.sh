@@ -963,7 +963,7 @@ def answer_line(task, at, tag):
     emit(**item)
 
 
-def speech(tag, start, length, session="session-1", fact=None):
+def speech(tag, start, length, session="session-1", fact=None, text=None):
     """The voice speaks: its first frame, the fact sentence, the sound, the speaker's stream line,
     the end of its speech and voice_spoken."""
     emit(kind="timing", due=start, tag=tag, event="first_audio", session_id=session, speech=speech_number(tag))
@@ -971,7 +971,8 @@ def speech(tag, start, length, session="session-1", fact=None):
     # As internal/audio's alsaStream logs it for the hw_params new_case writes (480 and 1920 frames
     # at 48 kHz): period and buffer are time.Durations, which the journal holds in nanoseconds.
     emit(kind="log", due=start, tag=tag, level="INFO", msg="speaker stream", fields={"device": "plughw:CARD=J75,DEV=0", "rate": 48000, "channels": 2, "period": 10_000_000, "buffer": 40_000_000, "rewind": True})
-    emit(kind="sound", start=start + SPEAKER_QUEUE_MS, end=start + length, tag=tag)
+    emit(kind="sound", start=start + SPEAKER_QUEUE_MS, end=start + length, tag=tag,
+         **({"text": text} if text is not None else {}))
     audible("voice", start + SPEAKER_QUEUE_MS, session, tag)
     emit(kind="timing", due=start + length, tag=tag, event="speech_end", session_id=session, speech=speech_number(tag))
     spoken(tag, start + length, session)
@@ -1044,6 +1045,12 @@ def write_act(kind, start, end):
     if kind == "write-file":
         write("active-session", "session-1\n")
         emit(kind="ws", due=end + 50, event={"type": "voice_exchange_started", "session_id": "session-1"})
+        if "write-confirmation-question" in SCENARIO:
+            # The voice asks for permission instead of calling file_issue. Its words are
+            # fixture metadata, not a field on the public voice_spoken event.
+            speech("speech-confirmation-question", end + 100, 900,
+                   text="Should I file the issue in project ABC?")
+            return
     readback = end + 400
     row = {"id": len(cases) + list(cases).index(kind), "at": iso(end + 100), "act": act, "name": name,
            "status": "held", "target": target, "link": "", "text": text}
@@ -3816,7 +3823,7 @@ run_write_cases() {
 # The write driver must exercise its own reads and refuse a blind or early result.
 write_args=(--step write-acts --project ABC --script @writes.json --event-timeout 10 --answer-timeout 20)
 launch write-pass write-acts '' -- "${write_args[@]}"
-for scenario in refusal bad-key close-refusal wrong-result wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused no-failure-chime no-failure-sentence foreign-failure; do
+for scenario in confirmation-question refusal bad-key close-refusal wrong-result wrong-recipient missing-recipient no-event timing-failure cancel-leak cleanup-refusal cleanup-no-close pause-fails no-people preflight-assigned assigned assigned-ok refused no-failure-chime no-failure-sentence foreign-failure; do
   launch "write-$scenario" "write-acts,write-$scenario" '' -- "${write_args[@]}"
 done
 launch write-assigned-no-chime 'write-acts,write-assigned,write-no-failure-chime' '' -- "${write_args[@]}"
@@ -3841,6 +3848,35 @@ write_probe_key=ABC
 write_probe_key+=-1
 write_issue_key=ABC
 write_issue_key+=-2
+# The file request got a question, not a write. The driver must not treat speech
+# as evidence of a successful file_issue, even when it reports the missing row
+# as UNKNOWN rather than FAIL.
+expect_rc write-confirmation-question 1 2
+expect_line write-confirmation-question 'PASS: write-acts: scratch issue created and closed'
+expect_either_line write-confirmation-question 'UNKNOWN: write-acts: no file_issue row in this session' 'FAIL: write-acts:'
+expect_no_line write-confirmation-question 'PASS: write-acts: file_issue'
+expect_no_line write-confirmation-question 'PASS: write-acts: undo'
+python3 - "$root/write-confirmation-question/state/timeline.jsonl" "$root/write-confirmation-question/state/write-pauses.log" <<'PY' \
+  || check_failed 'write-confirmation-question: the question did not finish, or a write was emitted'
+import json, sys
+items = [json.loads(line) for line in open(sys.argv[1])]
+sounds = [item for item in items if item.get("kind") == "sound"
+          and item.get("tag") == "speech-confirmation-question"
+          and item.get("text") == "Should I file the issue in project ABC?"]
+spoken = [item for item in items if item.get("kind") == "ws"
+          and item.get("tag") == "speech-confirmation-question"
+          and item.get("event", {}).get("type") == "voice_spoken"]
+pauses = [int(line) for line in open(sys.argv[2])]
+if (len(sounds) != 1 or len(spoken) != 1 or spoken[0]["due"] != sounds[0]["end"]
+        or not pauses or pauses[0] < sounds[0]["end"]
+        or any(item.get("kind") == "write-row" for item in items)
+        or any(item.get("kind") == "log" and item.get("fields", {}).get("event") == "write_start"
+               for item in items)):
+    raise SystemExit(1)
+PY
+expect_restored write-confirmation-question
+[[ -s $root/write-confirmation-question/state/closed-$write_probe_key && ! -e $root/write-confirmation-question/state/closed-$write_issue_key ]] \
+  || check_failed 'write-confirmation-question: cleanup changed an unowned issue or left the preflight issue open'
 expect_rc write-refusal 2
 expect_line write-refusal 'UNKNOWN: write-acts: scratch'
 expect_rc write-bad-key 2
@@ -3958,7 +3994,7 @@ done
 [[ ! -e $root/write-refusal/state/preflight-created ]] || check_failed 'write-refusal: an issue was created despite refusal'
 [[ ! -e $root/write-pause-fails/state/closed-$write_issue_key && ! -e $root/write-pause-fails/state/ask-retracted ]] \
   || check_failed 'write-pause-fails: scratch cleanup ran without a pause'
-for name in write-pass write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence write-deadline-late write-deadline-late-chime write-deadline-late-sentence write-deadline-on-time; do
+for name in write-pass write-confirmation-question write-refusal write-bad-key write-close-refusal write-wrong-result write-wrong-recipient write-missing-recipient write-no-event write-timing-failure write-cancel-leak write-cleanup-refusal write-cleanup-no-close write-pause-fails write-no-people write-preflight-assigned write-assigned write-assigned-ok write-refused write-no-failure-chime write-no-failure-sentence write-foreign-failure write-assigned-no-chime write-assigned-no-sentence write-deadline-late write-deadline-late-chime write-deadline-late-sentence write-deadline-on-time; do
   while IFS= read -r request; do
     case $request in
       "POST https://dispatch.example/api/v1/issues/$write_probe_key/messages"|"POST https://dispatch.example/api/v1/issues/$write_probe_key/status-change"|\
@@ -3977,7 +4013,7 @@ if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
     printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
     exit 1
   fi
-  printf 'write-acts acceptance test: 27 cases checked\n'
+  printf 'write-acts acceptance test: 28 cases checked\n'
   exit 0
 fi
 
