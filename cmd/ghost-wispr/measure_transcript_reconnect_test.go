@@ -673,10 +673,12 @@ func TestMeasureTranscriptCompletesAStreamDroppedAfterItsFinalResults(t *testing
 
 // TestMeasureTranscriptReadsTheStatusBeforeAFinalDrop fails if a stream dropped after its final
 // results completes on a cached status read (Sol's review of #253 at 1b80b1ba): the recorder starts
-// recording as Deepgram receives the keyterms-off stream's CloseStream, the last status change
-// before the run ends. With a clean close, the control, the read after the close ends the run
-// UNKNOWN, as on main; with a reset after Finalize's reply, the run reads the status again before it
-// accepts the drop, and ends UNKNOWN the same, with no final_drop and no reconnect.
+// recording as Deepgram receives the keyterms-on stream's CloseStream, the stream the verdict reads.
+// With a clean close, the control, the read after the close ends the run UNKNOWN, as on main; with a
+// reset after Finalize's reply, the run reads the status again before it accepts the drop, and ends
+// UNKNOWN the same, with no final_drop, no reconnect and no keyterms-off stream. (Until #261 the
+// keyterms-off stream met the recorder here; a comparison stream's UNKNOWN no longer ends the run,
+// so the verdict's stream meets it.)
 func TestMeasureTranscriptReadsTheStatusBeforeAFinalDrop(t *testing.T) {
 	for _, reset := range []bool{false, true} {
 		var recording atomic.Bool
@@ -690,18 +692,20 @@ func TestMeasureTranscriptReadsTheStatusBeforeAFinalDrop(t *testing.T) {
 		t.Cleanup(status.Close)
 		fake, host := startResettingDeepgram(t, nil)
 		fake.mu.Lock()
-		fake.resetOnClose["off"] = reset
+		fake.resetOnClose["on"] = reset
 		fake.onCloseStream = func(mode string) {
-			if mode == "off" {
+			if mode == "on" {
 				recording.Store(true)
 			}
 		}
 		fake.mu.Unlock()
 		out, code := runReconnect(t, status.URL, host)
-		if n, _ := fake.connections("off"); code != 1 || n != 1 || !strings.Contains(out, "\nUNKNOWN: refusing to run while recording") ||
+		on, _ := fake.connections("on")
+		off, _ := fake.connections("off")
+		if code != 1 || on != 1 || off != 0 || !strings.Contains(out, "\nUNKNOWN: refusing to run while recording") ||
 			strings.Contains(out, "final_drop ") || len(reconnectLines(out)) != 0 {
-			t.Fatalf("reset on close %t: exit %d, %d keyterms=off connections:\n%s\nwant exit 1, one connection, the recorder's UNKNOWN, no final_drop and no reconnect",
-				reset, code, n, out)
+			t.Fatalf("reset on close %t: exit %d, %d keyterms=on and %d keyterms=off connections:\n%s\nwant exit 1, one keyterms=on connection and none without, the recorder's UNKNOWN, no final_drop and no reconnect",
+				reset, code, on, off, out)
 		}
 	}
 }

@@ -4,11 +4,134 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/sjawhar/ghost-wispr/internal/wake/local"
 )
+
+// failingAfterStatus is a recorder status that reads safe for its first `safe` reads and fails
+// after, so a stream's forced status read can fail at a chosen point.
+func failingAfterStatus(t *testing.T, safe int32) string {
+	t.Helper()
+	var reads atomic.Int32
+	status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if reads.Add(1) > safe {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"paused":true,"capturing":false,"active_session_id":""}`))
+	}))
+	t.Cleanup(status.Close)
+	return status.URL
+}
+
+// TestTheComparisonStreamNeverChangesTheVerdict fails if the keyterms-off stream, a comparison, can
+// change the verdict or the exit code (Sol's review of #261 at da9923f6): the verdict reads only the
+// keyterms-on stream and its own position-off control. With the keyterms-on stream the same, the
+// keyterms-off stream completes with a position-off control that counts nothing, ends on an error,
+// ends incomplete, or meets a status failure; each time -keyterms on,off prints the same keyterms=on
+// lines, verdict and exit code as -keyterms on, and a line that names the comparison's UNKNOWN.
+// Its -saved replay prints the same lines and exit code, with no status read and no stream.
+func TestTheComparisonStreamNeverChangesTheVerdict(t *testing.T) {
+	audio, callsPath := transcriptMeasurementInputs(t)
+	calls, err := readExpectedCalls(callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	onRun := transcriptRun{files: 1, samples: 10 * 60 * 60 * local.SampleRate, text: eventResults(calls), final: true}
+	heardOnly := make([]timedText, 0, len(calls))
+	for _, call := range calls {
+		heardOnly = append(heardOnly, timedText{From: call.From, To: call.To, Text: "Wispr, status?", Final: true,
+			Words: []timedWord{{From: call.From, To: call.To, Text: "Wispr,"}}})
+	}
+	for _, tc := range []struct {
+		name, status, want string
+		off                func(*measurementStatus) (transcriptRun, error)
+	}{
+		{"a silent position-off control", "", "comparison keyterms=off UNKNOWN: position-off control counted no false wakes",
+			func(*measurementStatus) (transcriptRun, error) {
+				return transcriptRun{files: 1, samples: onRun.samples, text: heardOnly, final: true}, nil
+			}},
+		{"a stream error", "", "comparison keyterms=off UNKNOWN: deepgram reported a stream error",
+			func(*measurementStatus) (transcriptRun, error) {
+				return transcriptRun{files: 1, samples: 2 * local.SampleRate, final: true}, errors.New("deepgram reported a stream error")
+			}},
+		{"an incomplete stream", "", "comparison keyterms=off UNKNOWN: deepgram stream ended before final completion",
+			func(*measurementStatus) (transcriptRun, error) {
+				return transcriptRun{files: 1, samples: onRun.samples, text: eventResults(calls)}, nil
+			}},
+		{"a status failure", failingAfterStatus(t, 1), "comparison keyterms=off UNKNOWN: status: HTTP 500",
+			func(status *measurementStatus) (transcriptRun, error) {
+				_ = status.Check(true)
+				return transcriptRun{files: 1, samples: onRun.samples, text: eventResults(calls), final: true}, nil
+			}},
+	} {
+		statusURL := tc.status
+		if statusURL == "" {
+			statusURL = safeMeasureStatus(t)
+		}
+		stream := transcriptStreamFunc(func(_ context.Context, _ []string, keyterms []string, status *measurementStatus) (transcriptRun, error) {
+			if len(keyterms) > 0 {
+				return onRun, nil
+			}
+			return tc.off(status)
+		})
+		saved := filepath.Join(t.TempDir(), "saved")
+		var both, alone, replay bytes.Buffer
+		bothCode := runMeasureTranscriptFor([]string{"-status-url", statusURL, "-audio", audio, "-calls", callsPath, "-save", saved},
+			&both, &both, stream)
+		aloneCode := runMeasureTranscriptFor([]string{"-status-url", safeMeasureStatus(t), "-audio", audio, "-calls", callsPath, "-keyterms", "on"},
+			&alone, &alone, stream)
+		if bothCode != aloneCode || lastLine(both.String()) != lastLine(alone.String()) ||
+			strings.Join(keytermLines(both.String(), "on"), "\n") != strings.Join(keytermLines(alone.String(), "on"), "\n") {
+			t.Errorf("%s: -keyterms on,off gave exit %d:\n%s\n-keyterms on gave exit %d:\n%s\nwant the same keyterms=on lines, verdict and exit code",
+				tc.name, bothCode, both.String(), aloneCode, alone.String())
+		}
+		if !strings.Contains(both.String(), "\n"+tc.want+"\n") {
+			t.Errorf("%s: -keyterms on,off output lacks %q:\n%s", tc.name, tc.want, both.String())
+		}
+		replayCode := runMeasureTranscriptFor([]string{"-calls", callsPath, "-saved", saved}, &replay, &replay,
+			transcriptStreamFunc(func(context.Context, []string, []string, *measurementStatus) (transcriptRun, error) {
+				t.Errorf("%s: -saved streamed", tc.name)
+				return transcriptRun{}, errors.New("no stream")
+			}))
+		if replayCode != bothCode || replay.String() != both.String() {
+			t.Errorf("%s: replay = exit %d:\n%s\nwant exit %d:\n%s", tc.name, replayCode, replay.String(), bothCode, both.String())
+		}
+	}
+}
+
+// TestAStatusFailureDuringTheVerdictStreamEndsUnknown fails if a status failure that the recorder
+// read while the keyterms-on stream ran gives a verdict, in either mode: the stream's own forced
+// read fails, and the run ends UNKNOWN on it before any keyterms-off stream, as on main.
+func TestAStatusFailureDuringTheVerdictStreamEndsUnknown(t *testing.T) {
+	audio, callsPath := transcriptMeasurementInputs(t)
+	calls, err := readExpectedCalls(callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, keyterms := range []string{"on,off", "on"} {
+		offStreams := 0
+		var out bytes.Buffer
+		code := runMeasureTranscriptFor([]string{"-status-url", failingAfterStatus(t, 1), "-audio", audio, "-calls", callsPath, "-keyterms", keyterms},
+			&out, &out, transcriptStreamFunc(func(_ context.Context, _ []string, terms []string, status *measurementStatus) (transcriptRun, error) {
+				if len(terms) == 0 {
+					offStreams++
+				}
+				_ = status.Check(true)
+				return transcriptRun{files: 1, samples: 10 * 60 * 60 * local.SampleRate, text: eventResults(calls), final: true}, nil
+			}))
+		if code != 1 || lastLine(out.String()) != "UNKNOWN: status: HTTP 500" || offStreams != 0 {
+			t.Errorf("-keyterms %s: exit %d, %d keyterms-off streams:\n%s\nwant exit 1, UNKNOWN on the status, no keyterms-off stream", keyterms, code, offStreams, out.String())
+		}
+	}
+}
 
 // keytermLines are the lines of out that belong to one keyterms setting: its count, false-wake and
 // missed-call lines.

@@ -2391,17 +2391,24 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     measurement prints a `false_wake` line for each false wake (the wake phrase's time, whether
     Deepgram's result was final or interim, and its text) and a `missed_call` line for each missed
     call (`call=N`, its index from 0 in the array of `calls.json`, its span, and the final text
-    Deepgram wrote over it). It streams the corpus once for each keyterms setting, keyterms on and
-    off, about 21 h for a 10.65 h corpus; `-keyterms on` streams the verdict's setting alone, about
-    10.7 h, one night with the office empty, and prints its two count lines, position on and its
-    position-off control, and the same verdict. `-keyterms off` alone, or a `-position` other than
-    `on,off`, gives no verdict and is refused. Give it `-save DIR`, a directory that does not exist,
-    to keep each stream's results, interim and final, and the error it ended on, as
-    `DIR/keyterms-on.json` and, when that stream runs, `DIR/keyterms-off.json`, and once every stream
-    completed, the last status read's outcome as `DIR/outcome.json`; `-saved DIR -calls calls.json`,
-    in place of `-audio`, with the `-keyterms` the saving run had, scores them again with no stream
-    and no status read, and ends as the run that saved them did, so a change to the wake rule is
-    scored on the same results in seconds, not in another night of streaming.
+    Deepgram wrote over it). The verdict rule: the verdict reads only the keyterms-on stream, its
+    position-on line and its own position-off control, which must count a false wake. It streams
+    the corpus once for each keyterms setting, keyterms on and then off, about 21 h for a 10.65 h
+    corpus; the keyterms-off stream is a comparison, and an error, an incomplete stream, a status
+    failure or a silent position-off control of its own prints a `comparison keyterms=off
+    UNKNOWN:` line and changes no verdict. `-keyterms on` streams the verdict's setting alone,
+    about 10.7 h, one night with the office empty, and prints the same keyterms-on lines and
+    verdict. `-keyterms off` alone, or a `-position` other than `on,off`, gives no verdict and is
+    refused. A failure of the keyterms-on stream, or a status failure read while it ran, ends the
+    run `UNKNOWN` before any keyterms-off stream. A status failure read after the last stream
+    completed is printed as `status after the streams:` and changes no verdict. Give it
+    `-save DIR`, a directory that does not exist, to keep each stream's results, interim and
+    final, and the error it ended on, as `DIR/keyterms-on.json` and, when that stream runs,
+    `DIR/keyterms-off.json`, and once the keyterms-on stream completed, the status failure read
+    after the last stream, if any, as `DIR/outcome.json`; `-saved DIR -calls calls.json`, in place
+    of `-audio`, with the `-keyterms` the saving run had, scores them again with no stream and no
+    status read, and ends as the run that saved them did, so a change to the wake rule is scored
+    on the same results in seconds, not in another night of streaming.
 
     When Deepgram drops a stream's connection, as it reset one 5.6 h into a run on 2026-12-07, the
     measurement keeps the results the connection returned and, 5 s later and with a status read
@@ -2427,9 +2434,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     fresh status read still shows the recorder safe, the stream counts as complete and a
     `final_drop` line records it (the corpus second sent to, the end of the last final as `cut`
     and `cut_sample`, the error). A stream Deepgram closes normally without replying to Finalize,
-    at any point, did not fail, and ends the run `UNKNOWN` with no reconnect. A fourth drop of one
+    at any point, did not fail and gets no reconnect: it is incomplete. That, a fourth drop of one
     stream that needs a reconnect, a second drop in a row whose cut is in the same file, a failed
-    status read, which never reconnects, or a failed dial ends the run `UNKNOWN` with its error.
+    status read, which never reconnects, or a failed dial ends that stream with its error: the run
+    `UNKNOWN` for the keyterms-on stream, the comparison's `UNKNOWN` for the keyterms-off stream.
 
 ## Accept slice 1
 
