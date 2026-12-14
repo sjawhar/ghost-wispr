@@ -12,9 +12,9 @@
   } = $props()
 
   const engines: { value: VoiceEngine; label: string }[] = [
-    { value: 'tts', label: 'Text-to-speech (tts)' },
     { value: 'gptlive', label: 'Speech-to-speech: OpenAI GPT-Live (gptlive)' },
     { value: 'dgagent', label: 'Voice agent: Deepgram (dgagent)' },
+    { value: 'tts', label: 'Text-to-speech (tts)' },
   ]
 
   // After a save the fields show what the unit answered, as the settings page

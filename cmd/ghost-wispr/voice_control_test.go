@@ -136,7 +136,7 @@ func TestTheVoiceControlHandsConsentAndSessionEventsToBoth(t *testing.T) {
 	}{
 		{config.VoiceEngineGPTLive, loop, sup, "the loop"},
 		{config.VoiceEngineTTS, sup, loop, "the Supervisor"},
-		{config.VoiceEngineDGAgent, sup, loop, "the Supervisor"},
+		{config.VoiceEngineDGAgent, loop, sup, "the loop"},
 	} {
 		engine.set(tc.engine)
 		before, noneBefore := len(tc.want.got()), len(tc.none.got())

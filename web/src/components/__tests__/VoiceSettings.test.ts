@@ -35,6 +35,23 @@ describe('VoiceSettings', () => {
     expect(checked('Voice agent: Deepgram (dgagent)')).toBe(false)
   })
 
+  it.each([
+    ['gptlive', 'Speech-to-speech: OpenAI GPT-Live (gptlive)'],
+    ['dgagent', 'Voice agent: Deepgram (dgagent)'],
+  ] as const)('offers and saves %s without a restart', async (engine, label) => {
+    const answer: ConfigResponse = { ...config, voice: { enabled: true, engine } }
+    const fetch = stubFetch({ config: answer })
+    render(VoiceSettings, { config })
+    const radios = screen.getAllByRole('radio') as HTMLInputElement[]
+    expect(radios.map((radio) => radio.value)).toEqual(['gptlive', 'dgagent', 'tts'])
+    await fireEvent.click(screen.getByLabelText(label))
+    await save()
+    expect(sent(fetch)).toEqual([
+      { url: '/api/config', method: 'PATCH', body: { voice: { engine } } },
+    ])
+    await waitFor(() => expect(configState.config?.voice.engine).toBe(engine))
+  })
+
   it('offers the text-to-speech model and voice under text-to-speech, not a Gemini or Aura choice', () => {
     render(VoiceSettings, { config })
 

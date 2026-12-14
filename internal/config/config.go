@@ -122,10 +122,11 @@ type GPTLive struct {
 type DGAgent struct {
 	// Provider names the Deepgram API provider whose key opens the agent.
 	Provider string `yaml:"provider"`
-	// ThinkModel is the model Deepgram runs to keep the voice's turns, by
-	// Deepgram's own provider/model names, such as
-	// google/gemini-3.1-flash-lite, since Deepgram's servers call it; "" is
-	// the voice's default. The Concierge words every answer either way.
+	// ThinkModel is the model Deepgram runs for the voice, which words its
+	// answers and calls the unit's functions, by Deepgram's own
+	// provider/model names, such as google/gemini-3.1-flash-lite, since
+	// Deepgram's servers call it; "" is the voice's default,
+	// open_ai/gpt-5.6-luna, with google/gemini-3.5-flash behind it.
 	ThinkModel string `yaml:"think_model"`
 }
 
@@ -403,7 +404,7 @@ func defaults() Config {
 		DeepgramReconnectMaxBackoff:   "30s",
 		TTS:                           TTS{MaxLength: 5000},
 		Voice: Voice{
-			Engine:                VoiceEngineTTS,
+			Engine:                VoiceEngineGPTLive,
 			WakePhrases:           []string{"Wispr", "Ghost Wispr"},
 			GPTLive:               GPTLive{Model: "openai/gpt-live-1.1"},
 			BackendModel:          "gpt-6-luna",
@@ -1080,7 +1081,7 @@ func validateVoice(cfg *Config) []string {
 	if v.Engine == VoiceEngineTTS && strings.TrimSpace(cfg.TTS.Model) == "" {
 		warnings = append(warnings, "voice.engine tts needs tts.model — set it to the provider/model the voice speaks with.")
 	}
-	if strings.TrimSpace(cfg.Concierge.Model) == "" {
+	if v.Engine == VoiceEngineTTS && strings.TrimSpace(cfg.Concierge.Model) == "" {
 		warnings = append(warnings, "The voice needs concierge.model — set it to provider/model, such as vertex/gemini-3.5-flash-lite; the voice cannot answer.")
 	}
 	phrases := v.WakePhrases[:0]

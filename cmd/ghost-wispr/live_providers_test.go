@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -264,7 +263,7 @@ func TestLiveEveryRoleReachesItsProvider(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		openLiveVoice(ctx, t, "voice C on "+m.Provider, v)
+		openLiveSession(ctx, t, "voice C on "+cfg.Voice.DGAgent.Provider, v)
 	})
 
 	t.Run("voice B", func(t *testing.T) {
@@ -299,23 +298,6 @@ func openLiveSession(ctx context.Context, t *testing.T, name string, v voice.Voi
 		t.Fatalf("%s: the provider did not take the session: %v", name, err)
 	}
 	if err := c.Close(); err != nil {
-		t.Errorf("%s: close: %v", name, err)
-	}
-}
-
-// openLiveVoice opens a session of v on its real provider, which must take
-// it, and closes it.
-func openLiveVoice(ctx context.Context, t *testing.T, name string, v voice.SupervisedVoice) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	start := time.Now()
-	s, err := v.Open(ctx, &voice.Exchange{SessionID: "live-providers", Out: silentOutput{}, Tools: unreachableTools{errors.New("no tools in this test")}})
-	t.Logf("%s: the session opened in %v (err %v)", name, time.Since(start).Round(time.Millisecond), err)
-	if err != nil {
-		t.Fatalf("%s: the provider did not take the session: %v", name, err)
-	}
-	if err := s.Close(); err != nil {
 		t.Errorf("%s: close: %v", name, err)
 	}
 }

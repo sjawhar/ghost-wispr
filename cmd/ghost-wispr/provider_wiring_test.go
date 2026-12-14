@@ -8,7 +8,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -283,26 +282,6 @@ func takeSocketCall(t *testing.T, calls chan socketCall) socketCall {
 	}
 }
 
-// silentOutput is a speaker output that plays nothing.
-type silentOutput struct{}
-
-func (silentOutput) Begin() voice.Playback { return silentOutput{} }
-func (silentOutput) Write(context.Context, []byte, audio.AudioFormat) error {
-	return nil
-}
-func (silentOutput) Drain(context.Context) error { return nil }
-
-// openExchange opens v for one exchange; the fake provider ends it.
-func openExchange(t *testing.T, v voice.SupervisedVoice) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	s, err := v.Open(ctx, &voice.Exchange{SessionID: "s1", Out: silentOutput{}, Tools: unreachableTools{errors.New("no tools in this test")}})
-	if err == nil {
-		_ = s.Close()
-	}
-}
-
 // openSession opens v's session once, on a speaker output that plays
 // nothing; the fake provider ends it.
 func openSession(t *testing.T, v voice.Voice) {
@@ -357,16 +336,41 @@ func TestVoiceBDialsTheProviderItsModelNames(t *testing.T) {
 	}
 }
 
-// TestVoiceCDialsTheProviderItsSettingsName fails if voice C, as newVoiceC
-// builds it, does not open Deepgram's Voice Agent at the url of the provider
-// voice.dgagent.provider names (here not one named deepgram), with that
-// provider's key and voice.dgagent.think_model in its Settings.
+// TestVoiceCDialsTheProviderItsSettingsName checks the URL, credential and
+// think model in the Voice Agent session opened by the unit's wiring.
 func TestVoiceCDialsTheProviderItsSettingsName(t *testing.T) {
 	const keyEnv = "EXAMPLE_AGENT_KEY"
-	calls, url := startProviderSocket(t, `{"type":"Welcome","request_id":"r1"}`)
+	calls := make(chan socketCall, 1)
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := socketCall{path: r.URL.Path, auth: r.Header.Get("Authorization")}
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			calls <- call
+			return
+		}
+		defer func() { _ = c.Close() }()
+		if err := c.WriteMessage(websocket.TextMessage, []byte(`{"type":"Welcome"}`)); err != nil {
+			return
+		}
+		_, call.first, err = c.ReadMessage()
+		if err != nil {
+			return
+		}
+		calls <- call
+		if err := c.WriteMessage(websocket.TextMessage, []byte(`{"type":"SettingsApplied"}`)); err != nil {
+			return
+		}
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
 	cfg := &config.Config{
 		Providers: map[string]config.Provider{
-			"office-agent": {API: config.APIDeepgram, URL: url, Auth: config.ProviderAuth{Kind: config.AuthAPIKey, Env: keyEnv}},
+			"office-agent": {API: config.APIDeepgram, URL: srv.URL, Auth: config.ProviderAuth{Kind: config.AuthAPIKey, Env: keyEnv}},
 		},
 		ProviderKeys: map[string]string{keyEnv: "dg-1"},
 		Voice: config.Voice{Engine: config.VoiceEngineDGAgent, WakePhrases: []string{"Wispr"},
@@ -376,20 +380,26 @@ func TestVoiceCDialsTheProviderItsSettingsName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	openExchange(t, v)
+	openLiveSession(t.Context(), t, "voice C", v)
 	call := takeSocketCall(t, calls)
 	var settings struct {
 		Type  string `json:"type"`
 		Agent struct {
 			Think []struct {
-				Provider struct{ Type, Model string } `json:"provider"`
+				Provider struct {
+					Type  string `json:"type"`
+					Model string `json:"model"`
+				} `json:"provider"`
 			} `json:"think"`
 		} `json:"agent"`
 	}
-	_ = json.Unmarshal(call.first, &settings)
-	if call.path != "/v1/agent/converse" || call.auth != "token dg-1" || settings.Type != "Settings" ||
-		len(settings.Agent.Think) == 0 || settings.Agent.Think[0].Provider.Type != "google" || settings.Agent.Think[0].Provider.Model != "gemini-example" {
-		t.Fatalf("voice C dialled %q with Authorization %q and sent %s; want /v1/agent/converse, the provider's key and think model google/gemini-example", call.path, call.auth, call.first)
+	if err := json.Unmarshal(call.first, &settings); err != nil {
+		t.Fatalf("decode Settings %q: %v", call.first, err)
+	}
+	if call.path != "/v1/agent/converse" || call.auth != "token dg-1" ||
+		settings.Type != "Settings" || len(settings.Agent.Think) == 0 ||
+		settings.Agent.Think[0].Provider.Type != "google" || settings.Agent.Think[0].Provider.Model != "gemini-example" {
+		t.Fatalf("voice C dialled %q with Authorization %q and Settings %s; want provider URL, key and google/gemini-example", call.path, call.auth, call.first)
 	}
 }
 
@@ -511,7 +521,7 @@ func TestTheProvidersFollowTheModelsTheirRolesCall(t *testing.T) {
 	first := unitProviders.of(&cfg)
 	var voices voiceSource
 	voices.apply(t.Context(), &cfg)
-	voice, err := voices.Voice()
+	voice, err := voices.Live()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -524,7 +534,7 @@ func TestTheProvidersFollowTheModelsTheirRolesCall(t *testing.T) {
 		t.Error("a new summarization.model kept the providers.Set built for the model before")
 	}
 	voices.apply(t.Context(), &cfg)
-	if kept, _ := voices.Voice(); kept != voice {
+	if kept, _ := voices.Live(); kept != voice {
 		t.Error("a new summarization.model rebuilt voice C")
 	}
 }

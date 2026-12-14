@@ -416,6 +416,7 @@ def append(item):
     item["id"] = os.urandom(6).hex()
     item.setdefault("pid", service_pid())
     item.setdefault("unit", running_unit())
+    item.setdefault("generation", int(read("starts", "0").strip() or 0))
     item.setdefault("boot", "current")
     with open(spath("timeline.jsonl"), "a") as f:
         f.write(json.dumps(item) + "\n")
@@ -447,18 +448,20 @@ def timeline():
             item = json.loads(line)
         except ValueError:
             continue
+        key = (item.get("boot", "current"), item.get("generation", 0), item.get("tag"))
         if item["kind"] == "cut":
-            cuts[item["tag"]] = item
+            cuts[key] = item
         elif item["kind"] == "hold":
-            holds[item["tag"]] = item
+            holds[key] = item
         else:
             items.append(item)
     out = []
     for item in items:
-        if item.get("tag") in holds:
-            item = hold_item(item, holds[item["tag"]])
-        if item and item.get("tag") in cuts:
-            item = cut_item(item, cuts[item["tag"]])
+        key = (item.get("boot", "current"), item.get("generation", 0), item.get("tag"))
+        if key in holds:
+            item = hold_item(item, holds[key])
+        if item and key in cuts:
+            item = cut_item(item, cuts[key])
         if item and (item["kind"] != "sound" or item["end"] > item["start"]):
             out.append(item)
     return out
@@ -629,7 +632,7 @@ def start(unit=RELEASE_UNIT):
     # This build runs tts on the Supervisor and gptlive on the exchange loop; no-gptlive is a build
     # from before the loop, which refuses it.
     engine = variables.get("GHOST_WISPR_VOICE_ENGINE", "tts")
-    engines = ("tts",) if "no-gptlive" in SCENARIO else ("tts", "gptlive")
+    engines = ("tts",) if "no-gptlive" in SCENARIO else ("tts", "gptlive", "dgagent")
     voice_off = "" if engine in engines else 'voice.engine "%s" is not in this build; use "tts"' % engine
     voice = variables.get("GHOST_WISPR_VOICE_ENABLED") == "true"
     wants_listener = voice and variables.get("GHOST_WISPR_VOICE_PAUSED_LISTENER") == "true"
@@ -657,6 +660,8 @@ def start(unit=RELEASE_UNIT):
     write("mic", "loopback\n" if "Loopback" in variables.get("GHOST_WISPR_MIC_DEVICE", "") else "jabra\n")
     write_mic(level())
     write("voice.json", "{}")
+    if "vendor-close" in SCENARIO:
+        write("questions.log", "")
     environment = {k: v for k, v in os.environ.items() if k == "PATH" or k.startswith("GW_FAKE_") or k in ("GHOST_WISPR_DEPLOY_DIR", "GHOST_WISPR_TIME_SCALE")}
     environment.update(variables)
     # The service's stderr goes to service.err, which the self-test reports: a fake service that
@@ -2645,10 +2650,12 @@ def curl(args):
             sys.stdout.write("%d" % code)
         return 0
 
-    if url in ("https://api.deepgram.com/", "https://api.openai.com/"):
-        # The certificate check of a peer: only the vendor-socket scenario's peer serves Deepgram's.
+    if url in ("https://api.deepgram.com/", "https://agent.deepgram.com/", "https://api.openai.com/"):
+        # The fixture gives each voice a different peer. No connection carries credentials.
         host = url.split("/")[2]
         peer = (connect_to or "").split(":", 2)[2] if (connect_to or "").count(":") >= 2 else ""
+        if "vendor-close" in SCENARIO:
+            return 0 if (host, peer) in (("agent.deepgram.com", "203.0.113.5:443"), ("api.openai.com", "203.0.113.6:443")) else 60
         return 0 if host == "api.deepgram.com" and peer == "203.0.113.5:443" and "vendor-socket" in SCENARIO else 60
     address = url.split("://", 1)[-1].split("/", 1)[0]
     if url.startswith("telnet://"):
@@ -2874,6 +2881,9 @@ def curl(args):
         t = now_ms()
         write("resumed-at", "%d\n" % t)
         write("resume-reads", read("status-reads", "0"))
+        write("vendor-resumed", "%d\n" % t)
+        if "vendor-close" in SCENARIO:
+            write("vendor-paused", "")
         emit(kind="ws", due=t + 50, event={"type": "component_status", "component": "deepgram", "status": "connected", "message": "Deepgram connected"})
         # After a pause that stopped an answer, the start sound plays at the resume's first audio,
         # as the unit plays it at every opening into recording: a sound at the rig after the stop
@@ -2921,6 +2931,8 @@ def curl(args):
             # the listener was ready, which decides listening or closed.
             log_to("pauses.log", "reads=%s ready=%s" % (read("status-reads", "0").strip(), "yes" if listener_ready() else "no"))
             set_level(pause_to())
+            if "vendor-close" in SCENARIO:
+                write("vendor-paused", "1\n")
             if read("active-session"):
                 os.remove(spath("active-session"))
         return answer(204, "")
@@ -3371,12 +3383,21 @@ def ss(args):
     read while the unit listens. With -l, the listening sockets instead (ss_listening)."""
     if any(a.startswith("-") and "l" in a for a in args):
         return ss_listening()
+    if "vendor-ss-slow" in SCENARIO and read("vendor-paused").strip() == "1":
+        time.sleep(1)
     pid = service_pid()
+    if "vendor-ss-error" in SCENARIO:
+        sys.stderr.write("ss: cannot inspect sockets\n")
+        return 1
+    if "vendor-ss-blind" in SCENARIO:
+        print("ESTAB 0 0 192.168.1.5:40000 192.0.2.10:4222")
+        return 0
     lines = []
 
     def socket(local, peer, sent, owner='"ghost-wispr",pid=%d,fd=9' % pid):
         lines.append("ESTAB 0      0      %s %s users:((%s))" % (local, peer, owner))
-        lines.append("\t cubic wscale:7,7 rto:204 bytes_sent:%d bytes_acked:%d" % (sent, sent))
+        lines.append("\t cubic wscale:7,7 rto:204" if sent is None else
+                     "\t cubic wscale:7,7 rto:204 bytes_sent:%d bytes_acked:%d" % (sent, sent))
 
     hub = int(read("hub-bytes", "1000").strip() or 1000)
     if "hub-chatty" in SCENARIO and level() == "listening":
@@ -3384,6 +3405,13 @@ def ss(args):
     write("hub-bytes", "%d\n" % hub)
     socket("192.168.1.5:40000", "192.0.2.10:4222", hub)
     socket("192.168.1.5:40002", "198.51.100.7:443", 5000)
+    if "vendor-close" in SCENARIO:
+        service = json.loads(read("service.json") or "{}")
+        questions = read("questions.log").splitlines()
+        if "vendor-missing" not in SCENARIO and questions and int(questions[-1].split()[1]) >= int(read("vendor-resumed", "0").strip() or 0) and (level() == "recording" or "vendor-stuck" in SCENARIO):
+            engine = service.get("engine")
+            peer = "203.0.113.6:443" if engine == "gptlive" else "203.0.113.5:443"
+            socket("192.168.1.5:40006", peer, None if "vendor-no-bytes" in SCENARIO else 100)
     if "vendor-socket" in SCENARIO:
         socket("192.168.1.5:40004", "203.0.113.5:443", 100)
     socket("192.168.1.5:40010", "203.0.113.5:443", 99999, owner='"other",pid=1,fd=3')
@@ -3481,6 +3509,38 @@ def clock_replace(args):
         sys.stdout.flush()
 
 
+def vendor_fast_server():
+    # Keep Python and its imports resident across the 500 ms observation.
+    # Both calls use the same fake pause and ss implementations as other cases.
+    # Its modules are imported here, as sqlite3's are where they are used: the
+    # other fake commands never need them.
+    import contextlib
+    import io
+    import socketserver
+
+    class VendorFastHandler(socketserver.StreamRequestHandler):
+        def handle(self):
+            command = self.rfile.readline().decode().strip()
+            output, errors = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                if command == "pause":
+                    status = curl(["--fail", "--silent", "--show-error", "--max-time", "30",
+                                   "--request", "POST", "http://127.0.0.1:8080/api/pause"])
+                elif command == "ss":
+                    status = ss([])
+                else:
+                    status = 1
+            self.wfile.write(("%d\n%s" % (status or 0, output.getvalue())).encode())
+
+    with socketserver.TCPServer(("127.0.0.1", 0), VendorFastHandler) as server:
+        server.timeout = 0.5
+        write("vendor-fast-port", str(server.server_address[1]) + "\n")
+        with open(spath("vendor-fast-ready"), "w") as ready:
+            ready.write("ready\n")
+        while test_running():
+            server.handle_request()
+
+
 def main():
     tool = sys.argv[1]
     handlers = {"systemctl": systemctl, "curl": curl, "aplay": aplay, "arecord": arecord, "journalctl": journalctl, "binary": binary,
@@ -3488,10 +3548,26 @@ def main():
     if tool == "service":
         service()
         sys.exit(0)
+    if tool == "vendor-fast-server":
+        vendor_fast_server()
+        sys.exit(0)
     sys.exit(handlers[tool](sys.argv[2:]) or 0)
 EOF
 printf '%s\n' 'import fakepi_lib' 'fakepi_lib.main()' >"$fakepi"
 python3 -m py_compile "$fakepi_lib" || { printf 'voice acceptance test: python3 cannot compile the fake Pi\n'; exit 1; }
+
+cat >"$root/bin/vendor-fast" <<'EOF'
+#!/usr/bin/env bash
+IFS= read -r port <"$GW_FAKE_STATE/vendor-fast-port" || exit 1
+exec 3<>"/dev/tcp/127.0.0.1/$port" || exit 1
+printf '%s\n' "$1" >&3
+IFS= read -r status <&3 || exit 1
+while IFS= read -r line <&3; do
+  printf '%s\n' "$line"
+done
+[[ $status =~ ^[0-9]+$ ]] || exit 1
+exit "$status"
+EOF
 
 for tool in systemctl curl aplay arecord journalctl ss getent; do
   if [[ $tool == systemctl ]]; then
@@ -3507,15 +3583,27 @@ if [[ \${GW_FAKE_SCENARIO:-} == *sigint* && \${1:-} == --user && \${2:-} == stop
 fi
 exec python3 $(printf '%q' "$fakepi") systemctl "\$@"
 EOF
+  elif [[ $tool == curl ]]; then
+    cat >"$root/bin/$tool" <<EOF
+#!/usr/bin/env bash
+if [[ \${GW_FAKE_SCENARIO:-} == *vendor-close* && " \$* " == *" --request POST http://127.0.0.1:8080/api/pause "* ]]; then
+  exec vendor-fast pause
+fi
+exec python3 $(printf '%q' "$fakepi") curl "\$@"
+EOF
   elif [[ $tool == ss ]]; then
     # ss -l… with ports-full: a listener on every TCP port, 1 to 65535. seq writes the 65,535 lines
-    # once per case, into the case's state; every other ss is the Python fake's.
+    # once per case, into the case's state. With vendor-close, the resident fake answers every other
+    # ss; otherwise the Python fake does.
     cat >"$root/bin/$tool" <<EOF
 #!/usr/bin/env bash
 if [[ \${GW_FAKE_SCENARIO:-} == *ports-full* && \${1:-} == -*l* ]]; then
   listing=\$GW_FAKE_STATE/ss-listening
   [[ -s \$listing ]] || seq -f 'LISTEN 0      4096   0.0.0.0:%.0f   0.0.0.0:*' 1 65535 >"\$listing" || exit 1
   exec cat -- "\$listing"
+fi
+if [[ \${GW_FAKE_SCENARIO:-} == *vendor-close* && \${1:-} != -*l* ]]; then
+  exec vendor-fast ss
 fi
 exec python3 $(printf '%q' "$fakepi") ss "\$@"
 EOF
@@ -3860,12 +3948,33 @@ launch() {
       if [[ $arg == @* ]]; then args+=("$dir/${arg#@}"); else args+=("$arg"); fi
     done
     mapfile -t vars < <(driver_env "$dir" "$scenario")
+    fast_pid=
+    if [[ $scenario == *vendor-close* ]]; then
+      mkfifo "$dir/state/vendor-fast-ready"
+      exec 9<>"$dir/state/vendor-fast-ready"
+      env "${vars[@]}" python3 "$fakepi" vendor-fast-server >"$dir/vendor-fast.log" 2>&1 &
+      fast_pid=$!
+      if IFS= read -r -t 30 ready <&9; then
+        :
+      else
+        kill "$fast_pid" 2>/dev/null
+        wait "$fast_pid" 2>/dev/null
+        printf 'vendor fake did not start; see %s\n' "$dir/vendor-fast.log" >"$dir/out"
+        printf '1\n' >"$dir/rc"
+        exit 0
+      fi
+      exec 9>&-
+    fi
     if [[ -n $input ]]; then
       printf '%s\n' "$input" | env "${vars[@]}" bash "${case_driver[$name]:-$driver}" "${args[@]}" >"$dir/out" 2>&1
     else
       env "${vars[@]}" bash "${case_driver[$name]:-$driver}" "${args[@]}" </dev/null >"$dir/out" 2>&1
     fi
     rc=$?
+    if [[ -n $fast_pid ]]; then
+      kill "$fast_pid" 2>/dev/null
+      wait "$fast_pid" 2>/dev/null
+    fi
     printf '%s\n' "$rc" >"$dir/rc"
     record_time "$name" "$started" "$rc"
   ) &
@@ -5236,6 +5345,79 @@ if len(first) < 2 or first[1] + 900 not in stops:
 PY
 }
 
+# The voice socket is opened only by a question, and closes on pause. The other fake sockets remain
+# open: they prove the reader can still see this unit after the voice socket disappears. A unit that
+# keeps the voice socket open must fail, and unreadable or ownerless socket output must be UNKNOWN.
+# The steps section runs them (run_steps_cases), each alone, at the Pi's pace (pi_pace).
+run_vendor_cases() {
+local vendor_args="--step pause-closes-vendors --question @question.wav --rig-mic $rig --event-timeout 60"
+# The 500 ms measurement must not compete with the other fake Pi cases.
+wait
+# shellcheck disable=SC2086
+launch vendor-pass vendor-close,stop-rounds-20 yes -- $vendor_args --engine gptlive --engine dgagent
+wait
+# shellcheck disable=SC2086
+launch vendor-stuck vendor-close,vendor-stuck,stop-rounds-20 yes -- $vendor_args --engine gptlive
+wait
+# shellcheck disable=SC2086
+launch vendor-stuck-no-bytes vendor-close,vendor-stuck,vendor-no-bytes,stop-rounds-20 yes -- $vendor_args --engine dgagent
+wait
+# shellcheck disable=SC2086
+launch vendor-blind vendor-close,vendor-ss-blind,stop-rounds-20 yes -- $vendor_args --engine dgagent
+wait
+# shellcheck disable=SC2086
+launch vendor-ss-error vendor-close,vendor-ss-error,stop-rounds-20 yes -- $vendor_args --engine gptlive
+wait
+# shellcheck disable=SC2086
+launch vendor-missing vendor-close,vendor-missing,stop-rounds-20 yes -- $vendor_args --engine dgagent
+wait
+# shellcheck disable=SC2086
+launch vendor-audio-drain vendor-close,stop-rounds-20,drain yes -- $vendor_args --engine gptlive
+wait
+# shellcheck disable=SC2086
+launch vendor-silent vendor-close,stop-rounds-20,silent yes -- $vendor_args --engine dgagent
+wait
+# shellcheck disable=SC2086
+launch vendor-slow vendor-close,vendor-ss-slow,stop-rounds-20 yes -- $vendor_args --engine gptlive
+wait
+launch vendor-needs pass '' -- --step pause-closes-vendors
+}
+
+check_vendor_cases() {
+local name
+expect_rc vendor-pass 0
+expect_line vendor-pass 'PASS: pause-closes-vendors gptlive: 20 rounds'
+expect_line vendor-pass 'PASS: pause-closes-vendors dgagent: 20 rounds'
+[[ $(grep -c '^NOTE: pause-closes-vendors gptlive round [0-9]*: socket closed' "$root/vendor-pass/out") == 20 ]] \
+  || check_failed 'vendor-pass: GPT-Live did not time all 20 rounds'
+[[ $(grep -c '^NOTE: pause-closes-vendors dgagent round [0-9]*: socket closed' "$root/vendor-pass/out") == 20 ]] \
+  || check_failed 'vendor-pass: Deepgram did not time all 20 rounds'
+expect_restored vendor-pass
+expect_rc vendor-stuck 1
+expect_line vendor-stuck 'FAIL: pause-closes-vendors gptlive round 1:'
+expect_line vendor-stuck 'socket'
+expect_restored vendor-stuck
+expect_rc vendor-stuck-no-bytes 1
+expect_line vendor-stuck-no-bytes 'FAIL: pause-closes-vendors dgagent round 1:'
+expect_line vendor-stuck-no-bytes 'socket'
+expect_restored vendor-stuck-no-bytes
+for name in vendor-blind vendor-ss-error vendor-missing vendor-silent; do
+  expect_rc "$name" 2
+  expect_line "$name" 'UNKNOWN:'
+  expect_no_line "$name" 'PASS: pause-closes-vendors'
+  expect_restored "$name"
+done
+expect_rc vendor-slow 2
+expect_line vendor-slow 'UNKNOWN: pause-closes-vendors gptlive round 1: the voice socket closed by'
+expect_no_line vendor-slow 'PASS: pause-closes-vendors'
+expect_restored vendor-slow
+expect_rc vendor-audio-drain 1
+expect_line vendor-audio-drain 'FAIL: pause-closes-vendors gptlive round 1: sound continued'
+expect_restored vendor-audio-drain
+expect_rc vendor-needs 2
+expect_line vendor-needs 'UNKNOWN: pause-closes-vendors needs:'
+expect_untouched vendor-needs
+}
 # ---- the runs ----
 
 # Each section's cases (run_SECTION_cases) and their checks (check_SECTION_cases), which "the run"
@@ -5293,12 +5475,13 @@ launch leftover pass '' "$original_env"$'\nGHOST_WISPR_MIC_DEVICE=Loopback' -- -
 launch no-loopback no-loopback '' -- --question @question.wav
 
 # The other slices' steps, and a step that lacks what it needs.
-for other in pause-closes-vendors vendor-probe room-test; do
+for other in vendor-probe room-test; do
   launch "other-$other" pass '' -- --step "$other" --engine gptlive --rounds 20 --sessions 40 --script x
 done
 launch wake-needs pass '' -- --step wake-sound --calls 2
 launch joined-needs pass '' -- --step joined
 launch ask-agent-needs pass '' -- --step ask-agent
+run_vendor_cases
 
 # states (c-states-pi): a pass; the light at (200, 0, 0) by hand while recording, the check's negative
 # control; a ring that stays unmuted in closed; a socket to Deepgram while listening; the Envoy hub's
@@ -6345,12 +6528,13 @@ expect_line no-loopback 'REFUSED: the ALSA loopback is not loaded'
 expect_untouched no-loopback
 
 # The other slices' steps are UNKNOWN and touch nothing; a step that lacks what it needs names it.
-for other in pause-closes-vendors vendor-probe room-test; do
+for other in vendor-probe room-test; do
   expect_rc "other-$other" 2
   expect_line "other-$other" "UNKNOWN: $other: not in this build: "
   expect_untouched "other-$other"
   expect_no_leftovers "other-$other"
 done
+check_vendor_cases
 expect_rc wake-needs 2
 expect_line wake-needs 'UNKNOWN: wake-sound needs: --question ('
 expect_line wake-needs '--rig-mic (the USB microphone about 30 cm from the Jabra)'

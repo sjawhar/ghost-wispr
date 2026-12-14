@@ -32,8 +32,8 @@ func TestVoiceIsOffByDefault(t *testing.T) {
 	if v.Enabled || v.PausedListener {
 		t.Errorf("voice enabled %v, paused listener %v by default; want both off", v.Enabled, v.PausedListener)
 	}
-	if v.Engine != VoiceEngineTTS || v.GPTLive.Model != "openai/gpt-live-1.1" || v.BackendModel != "gpt-6-luna" || v.DGAgent.Provider != "deepgram" {
-		t.Errorf("engine %q, gptlive %q, backend model %q, dgagent provider %q; want tts, openai/gpt-live-1.1, gpt-6-luna, deepgram", v.Engine, v.GPTLive.Model, v.BackendModel, v.DGAgent.Provider)
+	if v.Engine != VoiceEngineGPTLive || v.GPTLive.Model != "openai/gpt-live-1.1" || v.BackendModel != "gpt-6-luna" || v.DGAgent.Provider != "deepgram" {
+		t.Errorf("engine %q, gptlive %q, backend model %q, dgagent provider %q; want gptlive, openai/gpt-live-1.1, gpt-6-luna, deepgram", v.Engine, v.GPTLive.Model, v.BackendModel, v.DGAgent.Provider)
 	}
 	if !slices.Equal(v.WakePhrases, []string{"Wispr", "Ghost Wispr"}) {
 		t.Errorf("wake phrases %q, want Wispr and Ghost Wispr", v.WakePhrases)
@@ -179,8 +179,8 @@ func TestVoiceConfigWarnings(t *testing.T) {
 	cases := map[string]string{
 		"no speaker":         "voice:\n  enabled: true\n",
 		"unknown engine":     "speaker_enabled: true\nvoice:\n  enabled: true\n  engine: telepathy\n",
-		"no tts model":       "speaker_enabled: true\nproviders:\n  vertex: {api: vertex, project: p, auth: {kind: google}}\nconcierge:\n  model: vertex/gemini\nvoice:\n  enabled: true\n",
-		"no concierge model": "speaker_enabled: true\nproviders:\n  vertex: {api: vertex, project: p, auth: {kind: google}}\ntts:\n  model: vertex/gemini-tts\nvoice:\n  enabled: true\n",
+		"no tts model":       "speaker_enabled: true\nproviders:\n  vertex: {api: vertex, project: p, auth: {kind: google}}\nconcierge:\n  model: vertex/gemini\nvoice:\n  enabled: true\n  engine: tts\n",
+		"no concierge model": "speaker_enabled: true\nproviders:\n  vertex: {api: vertex, project: p, auth: {kind: google}}\ntts:\n  model: vertex/gemini-tts\nvoice:\n  enabled: true\n  engine: tts\n",
 		"relative dispatch":  "speaker_enabled: true\nproviders:\n  vertex: {api: vertex, project: p, auth: {kind: google}}\ntts:\n  model: vertex/gemini-tts\nvoice:\n  enabled: true\nconcierge:\n  model: vertex/gemini\n  dispatch_url: dispatch.example.test\n",
 		"no wake phrase":     "speaker_enabled: true\n" + vertex + "voice:\n  enabled: true\n  wake_phrases: []\n",
 	}
@@ -198,6 +198,29 @@ func TestVoiceConfigWarnings(t *testing.T) {
 		if !found {
 			t.Errorf("%s: no voice or concierge warning in %q", name, warnings)
 		}
+	}
+}
+
+func TestOnlyVoiceANeedsAConciergeModel(t *testing.T) {
+	clearVoiceEnv(t)
+	for _, tc := range []struct {
+		engine string
+		want   bool
+	}{
+		{VoiceEngineTTS, true},
+		{VoiceEngineGPTLive, false},
+		{VoiceEngineDGAgent, false},
+	} {
+		t.Run(tc.engine, func(t *testing.T) {
+			_, warnings, err := Load(writeConfig(t, "speaker_enabled: true\nvoice:\n  enabled: true\n  engine: "+tc.engine+"\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "needs concierge.model") })
+			if got != tc.want {
+				t.Fatalf("engine %s concierge warning = %v, want %v: %q", tc.engine, got, tc.want, warnings)
+			}
+		})
 	}
 }
 
