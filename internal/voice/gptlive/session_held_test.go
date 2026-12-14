@@ -1,85 +1,203 @@
 package gptlive
 
 import (
+	"encoding/base64"
+	"fmt"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
 
-func TestHeldSpeechUsesTheHundredMillisecondAudioBoundary(t *testing.T) {
-	at := time.Unix(100, 0)
-	s := &session{}
-	first := s.heldSpeechLocked(at)
-	s.heldAudioAt = at
-	s.appendHeldLocked("first answer", at)
-	if id := s.heldSpeechLocked(at.Add(99 * time.Millisecond)); id != first {
-		t.Fatalf("speech after 99ms without audio = %d, want the first speech %d", id, first)
+// toneDelta is n samples of a 440 Hz tone of amplitude amp at 24 kHz.
+func toneDelta(n int, amp float64) []int16 {
+	out := make([]int16, n)
+	for i := range out {
+		out[i] = int16(math.Round(amp * math.Cos(2*math.Pi*440*float64(i)/SampleRate)))
 	}
-	id := s.heldSpeechLocked(at.Add(100 * time.Millisecond))
-	if id == 0 || id == first {
-		t.Fatalf("speech after 100ms without audio = %d, want a new speech after %d", id, first)
-	}
-	if saved := s.Saved(); len(saved) != 1 || saved[0].Text != "first answer" {
-		t.Fatalf("Saved after the held audio boundary = %+v, want the completed first answer", saved)
-	}
-	if later := s.heldSpeechLocked(at.Add(time.Second)); later != id {
-		t.Fatalf("speech with no new audio = %d, want the already allocated next speech %d", later, id)
+	return out
+}
+
+// delta64 is samples as the wire's base64 PCM16 LE.
+func delta64(samples []int16) string {
+	return base64.StdEncoding.EncodeToString(pcmBytes(samples))
+}
+
+// untilHeard sends an input transcript as a barrier the session reads after
+// everything sent before it, and returns every event it emitted up to that
+// barrier's Heard.
+func untilHeard(t *testing.T, s *session, conn *gptlivetest.Conn, barrier string) []voice.TalkEvent {
+	t.Helper()
+	conn.InputTranscript(barrier)
+	var events []voice.TalkEvent
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case event, ok := <-s.Events():
+			if !ok {
+				t.Fatalf("events ended before the barrier %q", barrier)
+			}
+			if event.Kind == voice.Heard && event.Text == barrier {
+				return events
+			}
+			events = append(events, event)
+		case <-deadline:
+			t.Fatalf("the barrier %q did not come", barrier)
+			return nil
+		}
 	}
 }
 
-func TestTextOnlyHeldAnswerStartsWithNoAudioTimestamp(t *testing.T) {
+// saidSpeeches is the speech of each Said among events, by its text.
+func saidSpeeches(events []voice.TalkEvent) map[string]uint64 {
+	out := map[string]uint64{}
+	for i := range events {
+		if e := &events[i]; e.Kind == voice.Said {
+			out[e.Text] = e.Speech
+		}
+	}
+	return out
+}
+
+// TestHeldSpeechSplitsOnlyAfterZOfQuiet fails if held audio is cut into
+// speeches by the time between its deltas' arrivals rather than by D1's rule
+// on the primary stream: deltas 120 to 300 ms apart, as delivery jitter
+// leaves them, are one speech, and so is one that follows 1.9 s with no loud
+// frame; 2.1 s with no loud frame ends the speech, and the next held words
+// are another's. On main, the 100 ms arrival-gap rule split at the first gap
+// of 120 ms.
+func TestHeldSpeechSplitsOnlyAfterZOfQuiet(t *testing.T) {
+	output := audio.NewOutput(audio.OutputConfig{})
+	t.Cleanup(func() { _ = output.Close() })
+	s, conn := openLifecycleSession(t, output, nil)
+	s.HoldAudio(true)
+	loud := toneDelta(2400, 3000)
+	quiet := func(d time.Duration) {
+		for range int(d / gptlivetest.StreamDelta) {
+			conn.OutputAudio(make([]int16, 2400))
+		}
+	}
+	for i, gap := range []time.Duration{0, 120 * time.Millisecond, 300 * time.Millisecond, 180 * time.Millisecond, 250 * time.Millisecond} {
+		time.Sleep(gap)
+		conn.OutputAudio(loud)
+		conn.OutputTranscript(fmt.Sprintf("part %d ", i))
+	}
+	quiet(1900 * time.Millisecond)
+	conn.OutputAudio(loud)
+	conn.OutputTranscript("after 1.9 s ")
+	quiet(2100 * time.Millisecond)
+	conn.OutputAudio(loud)
+	conn.OutputTranscript("after 2.1 s")
+	speeches := saidSpeeches(untilHeard(t, s, conn, "barrier"))
+	first := speeches["part 0 "]
+	if first == 0 {
+		t.Fatalf("held words %v: none for the first part", speeches)
+	}
+	for _, text := range []string{"part 1 ", "part 2 ", "part 3 ", "part 4 ", "after 1.9 s "} {
+		if got, ok := speeches[text]; !ok || got != first {
+			t.Errorf("held words %q are speech %d (%t), want speech %d: no 2 s with no loud frame came before them", text, got, ok, first)
+		}
+	}
+	if next := speeches["after 2.1 s"]; next == 0 || next == first {
+		t.Errorf("held words after 2.1 s with no loud frame are speech %d, want a new one after %d", next, first)
+	}
+	for _, kind := range speechEdges(untilHeard(t, s, conn, "end barrier")) {
+		t.Errorf("held speech emitted a speech event of kind %d", kind)
+	}
+}
+
+// speechEdges is the kind of each SpeechStarted and SpeechEnded among events.
+func speechEdges(events []voice.TalkEvent) []voice.TalkEventKind {
+	var out []voice.TalkEventKind
+	for i := range events {
+		if k := events[i].Kind; k == voice.SpeechStarted || k == voice.SpeechEnded {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// TestTextOnlyHeldAnswerKeepsAFreshOwner fails if held text after a speech
+// whose transcript was bounded joins that speech, or if a held answer with no
+// audio yet changes owner before its audio begins.
+func TestTextOnlyHeldAnswerKeepsAFreshOwner(t *testing.T) {
 	output := audio.NewOutput(audio.OutputConfig{})
 	t.Cleanup(func() { _ = output.Close() })
 	s, _ := openLifecycleSession(t, output, nil)
 	old := speechOwners.Add(1)
 	s.mu.Lock()
-	s.current = &speech{id: old, transcriptBounded: true, savedIndex: -1, done: make(chan struct{})}
+	s.current = &speech{id: old, transcriptBounded: true, savedIndex: -1, done: make(chan struct{}), playback: output.Begin(audio.InputVoice, old)}
 	s.mu.Unlock()
 	s.HoldAudio(true)
-	s.said("fresh answer prefix")
+	s.said(&serverEvent{Delta: "fresh answer prefix"})
 	s.mu.Lock()
-	first, audioAt := s.heldSpeech, s.heldAudioAt
-	later := s.heldSpeechLocked(time.Now().Add(250 * time.Millisecond))
+	first := s.heldSpeech
+	later := s.heldSpeechLocked()
 	s.mu.Unlock()
-	if first == 0 || first == old || !audioAt.IsZero() {
-		t.Fatalf("text-only owner=%d, old=%d, audio timestamp=%v; want a fresh owner with no audio timestamp", first, old, audioAt)
+	if first == 0 || first == old {
+		t.Fatalf("text-only owner=%d, old=%d; want a fresh owner", first, old)
 	}
 	if later != first {
 		t.Fatalf("text-only owner changed from %d to %d before its audio began", first, later)
 	}
 }
 
-func TestHeldTailAndFreshAnswerUseIndependentAudioClocks(t *testing.T) {
-	at := time.Unix(100, 0)
-	old := speechOwners.Add(1)
-	s := &session{heldTailSpeech: old, heldTailAt: at}
-	fresh := s.heldSpeechLocked(at.Add(time.Millisecond))
-	s.appendHeldLocked("fresh answer prefix", at.Add(time.Millisecond))
-	if fresh == old || !s.heldAudioAt.IsZero() {
-		t.Fatal("fresh text inherited the old tail's owner or audio time")
+// TestHeldTailKeepsItsSpeechUntilZOfQuiet fails if the held tail of a speech
+// whose transcript was bounded does not stay that speech's until 2 s with no
+// loud frame end it, or if the fresh answer's text does not keep its own
+// owner, which the answer's first loud audio after that tail then takes: a
+// tail must not release the next delegation (observeSpeechLocked), nor the
+// answer start a speech of its own apart from its text. A separate answer
+// after another 2 s with no loud frame is a new speech.
+func TestHeldTailKeepsItsSpeechUntilZOfQuiet(t *testing.T) {
+	output := audio.NewOutput(audio.OutputConfig{})
+	t.Cleanup(func() { _ = output.Close() })
+	s, _ := openLifecycleSession(t, output, nil)
+	loud, zeros := delta64(toneDelta(2400, 3000)), delta64(make([]int16, 2400))
+	s.outputAudio(loud)
+	s.mu.Lock()
+	if s.current == nil {
+		s.mu.Unlock()
+		t.Fatal("control: a loud delta opened no speech")
 	}
-	for _, elapsed := range []time.Duration{99 * time.Millisecond, 198 * time.Millisecond} {
-		now := at.Add(elapsed)
-		if owner := s.heldAudioOwnerLocked(now); owner != old {
-			t.Fatalf("contiguous tail at %v got owner %d, want %d", elapsed, owner, old)
+	old := s.current.id
+	s.current.transcriptBounded = true
+	s.mu.Unlock()
+	s.HoldAudio(true)
+	s.said(&serverEvent{Delta: "fresh answer prefix"})
+	state := func() (seg, held uint64, open bool) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.segID, s.heldSpeech, s.seg.open
+	}
+	_, fresh, _ := state()
+	if fresh == 0 || fresh == old {
+		t.Fatalf("fresh text owner %d, want one apart from the bounded speech %d", fresh, old)
+	}
+	for i := range 3 {
+		s.outputAudio(loud)
+		if seg, held, open := state(); seg != old || held != fresh || !open {
+			t.Fatalf("held tail delta %d: speech %d (open %t), text owner %d; want the tail in %d and the text in %d", i, seg, open, held, old, fresh)
 		}
-		if s.heldSpeech != fresh || !s.heldAudioAt.IsZero() || !s.heldTailAt.Equal(now) {
-			t.Fatal("old tail changed fresh answer timing or did not refresh its own timing")
-		}
 	}
-	start := at.Add(298 * time.Millisecond)
-	if owner := s.heldAudioOwnerLocked(start); owner != fresh {
-		t.Fatalf("delayed first answer audio got owner %d, want fresh owner %d", owner, fresh)
+	for range speechQuiet / 2400 {
+		s.outputAudio(zeros)
 	}
-	if s.heldTailSpeech != 0 || !s.heldTailAt.IsZero() || !s.heldAudioAt.Equal(start) {
-		t.Fatal("expired tail survived into the fresh answer's own audio")
+	if _, _, open := state(); open {
+		t.Fatal("2 s with no loud frame did not end the held tail")
 	}
-	if owner := s.heldAudioOwnerLocked(start.Add(99 * time.Millisecond)); owner != fresh {
-		t.Fatalf("answer audio within its own gap got owner %d, want %d", owner, fresh)
+	s.outputAudio(loud)
+	if seg, held, _ := state(); seg != fresh || held != fresh {
+		t.Fatalf("the answer's first loud audio opened speech %d (text owner %d), want its text's %d", seg, held, fresh)
 	}
-	next := s.heldAudioOwnerLocked(start.Add(199 * time.Millisecond))
-	if next == 0 || next == fresh || next == old {
-		t.Fatalf("separate answer after its own 100ms silence got old owner %d", next)
+	for range speechQuiet / 2400 {
+		s.outputAudio(zeros)
+	}
+	s.outputAudio(loud)
+	if seg, held, _ := state(); seg == 0 || seg == fresh || seg == old || held != seg {
+		t.Fatalf("a separate answer after 2 s with no loud frame opened speech %d (text owner %d), want a new one", seg, held)
 	}
 }

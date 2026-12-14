@@ -82,8 +82,10 @@ func TestCancelledStartupPlaybackRetiresWithoutError(t *testing.T) {
 	conn.ResponseCreated("later", "later-response")
 	conn.ResponseCompleted("later")
 	conn.OutputAudio([]int16{2000, 2000})
+	// The later answer's speech ends by D1, 2 s of quiet stream after it.
+	sendQuiet(conn, speechQuiet*time.Second/SampleRate)
 	started, ended := false, false
-	deadline := time.After(time.Second)
+	deadline := time.After(5 * time.Second)
 	for !ended {
 		select {
 		case event := <-s.Events():

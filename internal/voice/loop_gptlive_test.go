@@ -28,9 +28,21 @@ import (
 
 const liveWait = 3 * time.Second
 
+// speechEndWait is how long a test waits for a GPT-Live speech to end once its
+// loud audio was queued on the stream: GPT-Live ends a speech only at the
+// delta in which 2 s with no loud frame complete (D1), so the wait allows
+// that, and one delta more, on top of liveWait.
+const speechEndWait = liveWait + 2*time.Second + gptlivetest.StreamDelta
+
 func waitUntil(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(liveWait)
+	waitWithin(t, liveWait, what, cond)
+}
+
+// waitWithin waits up to d for cond.
+func waitWithin(t *testing.T, d time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -253,23 +265,24 @@ func tone(d time.Duration) []int16 {
 	return s
 }
 
-// answer has GPT-Live say text in 100 ms of audio, and returns once the loop
-// handled the speech's end.
+// answer has GPT-Live say text in 100 ms of loud audio on its stream, and
+// returns once the loop handled the speech's end, which D1 puts at the delta
+// in which 2 s of stream with no loud frame complete.
 func (c *liveConn) answer(t *testing.T, text string) {
 	t.Helper()
 	n := c.obs.count(voice.SpeechEnded)
 	c.OutputTranscript(text)
-	c.OutputAudio(tone(100 * time.Millisecond))
-	waitUntil(t, "the loop to handle the end of GPT-Live's "+text, func() bool { return c.obs.count(voice.SpeechEnded) > n })
+	c.QueueAudio(tone(100 * time.Millisecond))
+	waitWithin(t, speechEndWait, "the loop to handle the end of GPT-Live's "+text, func() bool { return c.obs.count(voice.SpeechEnded) > n })
 }
 
-// speak has GPT-Live start to say text in d of audio, and returns once the
-// loop handled the speech's start.
+// speak has GPT-Live start to say text in d of loud audio on its stream, and
+// returns once the loop handled the speech's start.
 func (c *liveConn) speak(t *testing.T, text string, d time.Duration) {
 	t.Helper()
 	n := c.obs.count(voice.SpeechStarted)
 	c.OutputTranscript(text)
-	c.OutputAudio(tone(d))
+	c.QueueAudio(tone(d))
 	waitUntil(t, "the loop to handle the start of GPT-Live's "+text, func() bool { return c.obs.count(voice.SpeechStarted) > n })
 }
 
@@ -457,11 +470,14 @@ func (r *liveRig) wake(question string) *liveConn {
 	return r.connect()
 }
 
-// connect takes the next GPT-Live connection and starts its session.
+// connect takes the next GPT-Live connection, starts its session, and starts
+// its stream: GPT-Live's primary connection sends a 100 ms output audio delta
+// every 100 ms from session.started until close, silence as zeros (D1).
 func (r *liveRig) connect() *liveConn {
 	r.t.Helper()
 	conn := r.server.Connection(r.t)
 	c := &liveConn{Conn: conn, start: conn.Start(r.t)}
+	conn.Stream(r.t)
 	select {
 	case c.obs = <-r.opened:
 	case <-time.After(liveWait):
@@ -511,6 +527,22 @@ func (r *liveRig) voiceStarts() int {
 		}
 	}
 	return n
+}
+
+// voiceQuiet reports whether the speaker ended every speech of the voice
+// input it began.
+func (r *liveRig) voiceQuiet() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, e := range r.speeches {
+		if e.Started {
+			n++
+		} else {
+			n--
+		}
+	}
+	return n == 0
 }
 
 func (r *liveRig) cancelledSpeech() bool {
@@ -642,7 +674,9 @@ func TestAFollowUp7sAfterWisprIsHeard(t *testing.T) {
 
 // inputStaysOpen speaks 2 s of GPT-Live's audio and runs the clock 30 s
 // while it plays: it says which mute reached the server while GPT-Live spoke,
-// or "" when none did and the input muted once GPT-Live was quiet.
+// or "" when none did and the input muted once GPT-Live was quiet. The speech
+// ends 2 s after its audio (D1), so the wait for its end allows its 2 s of
+// audio on top of speechEndWait.
 func inputStaysOpen(t *testing.T, r *liveRig) string {
 	t.Helper()
 	c := r.wake("what is happening?")
@@ -652,7 +686,7 @@ func inputStaysOpen(t *testing.T, r *liveRig) string {
 	if muted := c.got(gptlivetest.SessionMute); len(muted) > 0 {
 		return fmt.Sprintf("%s while GPT-Live spoke", muted[0].Raw)
 	}
-	waitUntil(t, "the end of GPT-Live's speech", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
+	waitWithin(t, speechEndWait+2*time.Second, "the end of GPT-Live's speech", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
 	r.quiet()
 	c.waitFor(t, "the input muted once GPT-Live was quiet", gptlivetest.SessionMute, 1)
 	return ""
@@ -675,7 +709,10 @@ func TestInputStaysOpenWhileWisprSpeaks(t *testing.T) {
 
 // droppedOutsideTheExchange has GPT-Live speak an answer after its exchange
 // ended: it says what of that answer reached the speaker, or "" when none did
-// and GPT-Live was told the room has not heard it.
+// and GPT-Live was told the room has not heard it. A GPT-Live speech plays
+// its 2 s quiet tail (D1, D2), and audio that follows that tail with no gap
+// joins its speech on the speaker, where voiceStarts cannot see it: the late
+// answer comes once the speaker ended the first speech.
 func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 	t.Helper()
 	c := r.wake("what is happening?")
@@ -684,10 +721,12 @@ func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 	r.quiet()
 	c.waitFor(t, "the input muted once the exchange ended", gptlivetest.SessionMute, 1)
 	waitUntil(t, "the audio held once the exchange ended", c.obs.held)
+	waitUntil(t, "the speaker to end GPT-Live's first speech", r.voiceQuiet)
 	started := r.voiceStarts()
 	n := c.obs.count(voice.Said)
 	c.OutputTranscript("It ships on Friday.")
-	c.OutputAudio(tone(100 * time.Millisecond))
+	c.QueueAudio(tone(100 * time.Millisecond))
+	c.WaitSent(t)
 	waitUntil(t, "the loop to handle GPT-Live's late words", func() bool { return c.obs.count(voice.Said) > n })
 	time.Sleep(300 * time.Millisecond)
 	if r.voiceStarts() > started {
@@ -826,14 +865,15 @@ func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
 	}
 	c.ResponseCompleted("d1")
 	c.waitFor(t, "the response continued once the call had its output", gptlivetest.ResponseCreate, 1)
-	waitUntil(t, "the end of the acknowledgement", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
+	waitWithin(t, speechEndWait, "the end of the acknowledgement", func() bool { return c.obs.count(voice.SpeechEnded) > 0 })
 	r.quiet()
 	c.waitFor(t, "the input muted", gptlivetest.SessionMute, 1)
 	r.clock.Advance(voice.LoopIdleClose + 30*time.Second)
 	c.noneOf(t, "the muted session with a delegation pending", gptlivetest.SessionClose, 100*time.Millisecond)
 	c.ResponseCreated("d1", "r2")
 	c.OutputTranscript("It ships on Friday.")
-	c.OutputAudio(tone(100 * time.Millisecond))
+	c.QueueAudio(tone(100 * time.Millisecond))
+	c.WaitSent(t)
 	c.ResponseCompleted("d1")
 	waitUntil(t, "the delegation to end", func() bool { return c.obs.Pending() == 0 })
 	r.clock.Advance(voice.LoopCheckEvery)

@@ -219,8 +219,9 @@ type talk struct {
 	discardAudio bool
 	muted        bool
 	speaking     bool
-	speechID     uint64          // the speech it speaks now
-	audible      map[uint64]bool // its speeches some audio of which played: only their ends open the echo window
+	speechID     uint64               // the speech it speaks now
+	audible      map[uint64]bool      // its speeches some audio of which played: only their ends open the echo window
+	startedAt    map[uint64]time.Time // when each speech's SpeechStarted arrived, until its SpeechEnded
 	closing      bool
 	closeAtEnd   string        // a delete's refusal: close it once its exchange ends, as it holds deleted words
 	noRows       bool          // it holds deleted words: nothing it says is recorded or saved
@@ -969,7 +970,7 @@ func (l *Loop) talkForLocked(v Voice, ex *loopExchange) (tk *talk, unmuted <-cha
 	actCtx, actCancel := context.WithCancel(l.ctx)
 	tk = &talk{
 		source: v, keeps: v.KeepsSession(), openSeq: ex.openSeq, sessionID: ex.sessionID,
-		ops: newLoopQueue(), calls: map[string]*loopCall{}, toldHeld: map[uint64]bool{}, audible: map[uint64]bool{},
+		ops: newLoopQueue(), calls: map[string]*loopCall{}, toldHeld: map[uint64]bool{}, audible: map[uint64]bool{}, startedAt: map[uint64]time.Time{},
 		audio: make(chan audio.Frame, loopAudioQueue), gone: make(chan struct{}), stopped: make(chan struct{}),
 		openCtx: openCtx, openCancel: openCancel,
 		actCtx: actCtx, actCancel: actCancel,
@@ -1181,6 +1182,7 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 			owner.said = append(owner.said, &loopSaid{speech: e.Speech, at: now, held: !inExchange})
 		}
 		tk.speaking, tk.speechID = true, e.Speech
+		tk.startedAt[e.Speech] = now
 		if !tk.held {
 			tk.audible[e.Speech] = true
 		}
@@ -1190,14 +1192,28 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 		}
 	case SpeechEnded:
 		tk.speaking = false
+		// The voice's speech ended when the stream took its last voiced
+		// sample (At): R5's quiet and the echo window count from there, kept
+		// within the speech's start and now. A zero At is the arrival.
+		last := now
+		if !e.At.IsZero() && e.At.Before(now) {
+			last = e.At
+			if started, ok := tk.startedAt[e.Speech]; ok && last.Before(started) {
+				last = started
+			}
+		}
+		delete(tk.startedAt, e.Speech)
 		// Only a speech the room heard can echo back: a held one's end
 		// opens no echo window.
-		if tk.audible[e.Speech] {
-			l.ended = now
+		if tk.audible[e.Speech] && last.After(l.ended) {
+			l.ended = last
 		}
 		delete(tk.audible, e.Speech)
 		if inExchange {
-			ex.voiceLast, ex.voiceSpoke = now, true
+			if last.After(ex.voiceLast) {
+				ex.voiceLast = last
+			}
+			ex.voiceSpoke = true
 			l.noteLocked(ex, EventSpoken)
 			l.armQuietLocked(ex)
 		}
@@ -1620,6 +1636,7 @@ func (l *Loop) endExchangeLocked(ex *loopExchange, reason string) {
 	}
 	l.cfg.Tap.CloseOut()
 	l.logf("voice: exchange ended (%s)", reason)
+	l.exTimingLocked(ex, "exchange_end", monoclock.Now(), "reason", reason)
 	tk := ex.talk
 	l.flushSaidLocked(ex)
 	if text, from, to := ex.heardText(); text != "" && !from.IsZero() && !to.IsZero() && (tk == nil || !tk.noRows) {

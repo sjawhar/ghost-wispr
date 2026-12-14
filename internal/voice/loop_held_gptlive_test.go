@@ -142,10 +142,14 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	c.answer(t, "Let me check.")
 	r.quiet()
 	waitUntil(t, "audio held after exchange", c.obs.held)
+	// The first speech's 2 s quiet tail plays out (D1, D2) before the late
+	// answer, which would otherwise join its speech on the speaker unseen.
+	waitUntil(t, "the speaker to end the first speech", r.voiceQuiet)
 	started := r.voiceStarts()
 	n := c.obs.count(voice.Said)
 	c.OutputTranscript("The bridge is ready.")
-	c.OutputAudio(tone(100 * time.Millisecond))
+	c.QueueAudio(tone(100 * time.Millisecond))
+	c.WaitSent(t)
 	waitUntil(t, "late transcript", func() bool { return c.obs.count(voice.Said) > n })
 	r.clock.Advance(time.Second)
 	waitUntil(t, "held late answer", func() bool { return rec.has("The bridge is ready.") })

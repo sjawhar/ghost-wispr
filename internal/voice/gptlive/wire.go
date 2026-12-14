@@ -123,6 +123,11 @@ type serverEvent struct {
 	DelegationID string          `json:"delegation_id"`
 	Event        json.RawMessage `json:"event"`
 	Error        apiError        `json:"error"`
+	// An output transcript delta's place on the session's timeline, in
+	// milliseconds, and the event's id: nil or "" when the event has none.
+	StartMS *int64 `json:"start_ms"`
+	EndMS   *int64 `json:"end_ms"`
+	EventID string `json:"event_id"`
 }
 
 type responseEvent struct {

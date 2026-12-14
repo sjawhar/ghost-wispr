@@ -55,7 +55,8 @@ func openLifecycleSession(t *testing.T, output *audio.Output, dial func(context.
 
 func lifecycleEvent(t *testing.T, s *session, kind voice.TalkEventKind) voice.TalkEvent {
 	t.Helper()
-	deadline := time.After(time.Second)
+	// A speech ends 2 s after its last loud frame (D1).
+	deadline := time.After(5 * time.Second)
 	for {
 		select {
 		case event, ok := <-s.Events():
@@ -141,6 +142,7 @@ func TestReopenedSessionRejectsAnEarlierSpeechCallback(t *testing.T) {
 	// No hardware worker runs: install the held speech as the active speech
 	// so delayed callbacks can be delivered deterministically.
 	next.current = &speech{id: nextID, savedIndex: -1, done: make(chan struct{})}
+	next.speeches[nextID] = next.current
 	next.mu.Unlock()
 	if oldID == nextID {
 		t.Errorf("reopened speech reused owner %d", oldID)
@@ -194,7 +196,7 @@ func TestClosedStateIgnoresAlreadyDispatchedServerEvents(t *testing.T) {
 		{"invalid envelope", func(s *session) { s.responseEvent(&serverEvent{Event: []byte("{")}) }, nil, voice.Err},
 		{"heard", func(s *session) { s.heard("late room text") },
 			func(s *session) bool { return s.heardText.Len() != 0 }, voice.Heard},
-		{"said", func(s *session) { s.said("late answer") },
+		{"said", func(s *session) { s.said(&serverEvent{Delta: "late answer"}) },
 			func(s *session) bool { return len(s.pendingSaid) != 0 || len(s.saved) != 0 }, 0},
 		{"output audio", func(s *session) { s.outputAudio(encodePCM([]int16{1000, 1000})) },
 			func(s *session) bool { return s.heldSpeech != 0 }, 0},

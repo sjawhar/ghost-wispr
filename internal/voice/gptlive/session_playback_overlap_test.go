@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,8 @@ import (
 // Unlike TestRenewedPlaybackEndsAfterDelayedCallback, this keeps the original
 // watcher alive. Removing its completed-write recheck must lose the watch on the
 // queued continuation, so Cancel/failure cannot retire the retained writer.
+// A delayed natural end retires nothing (D1); the speech ends at the cut, or,
+// live, by D1 once 2 s with no loud frame follow it.
 func TestPlaybackWatcherKeepsWriteBeforeItReturns(t *testing.T) {
 	for _, how := range []string{"control: live continuation", "cancel", "stream failure"} {
 		t.Run(how, func(t *testing.T) {
@@ -119,12 +122,12 @@ func TestPlaybackWatcherKeepsWriteBeforeItReturns(t *testing.T) {
 			s.onSpeech(firstStart)
 			lifecycleEvent(t, s, voice.SpeechStarted)
 			s.onSpeech(firstEnd)
-			lifecycleEvent(t, s, voice.SpeechEnded)
+			events := untilHeard(t, s, conn, "stale end barrier")
 			s.mu.Lock()
 			retained := s.current == active
 			s.mu.Unlock()
-			if !retained || s.Pending() != 2 {
-				t.Fatalf("delayed callback retained writer=%t Pending=%d, want true/2", retained, s.Pending())
+			if n := count(events, voice.SpeechEnded, 0); n != 0 || !retained || s.Pending() != 2 {
+				t.Fatalf("delayed callback: %d SpeechEnded, retained writer=%t, Pending=%d; want none, true and 2", n, retained, s.Pending())
 			}
 			// A restarted watcher cannot satisfy this: the player is still
 			// gated and only the original watcher can observe this invalidation.
@@ -145,16 +148,17 @@ func TestPlaybackWatcherKeepsWriteBeforeItReturns(t *testing.T) {
 				default:
 					t.Fatal("ended queued continuation was not retired")
 				}
+				events = untilHeard(t, s, conn, "retire barrier")
 				s.mu.Lock()
 				current := s.current
 				s.mu.Unlock()
-				if current != nil || s.Pending() != 0 {
-					t.Fatalf("ended continuation left writer=%t Pending=%d", current != nil, s.Pending())
+				if n := count(events, voice.SpeechEnded, active.id); n != 1 || current != nil || s.Pending() != 0 {
+					t.Fatalf("ended continuation: %d SpeechEnded, writer=%t, Pending=%d; want 1, none and 0", n, current != nil, s.Pending())
 				}
 				if deviceErr != nil {
-					event := lifecycleEvent(t, s, voice.Err)
-					if event.Err == nil || event.Err.Error() != "gptlive: backend audio_output_failed" {
-						t.Fatalf("device failure event = %+v", event)
+					i := slices.IndexFunc(events, func(e voice.TalkEvent) bool { return e.Kind == voice.Err })
+					if i < 0 || events[i].Err == nil || events[i].Err.Error() != "gptlive: backend audio_output_failed" {
+						t.Fatalf("device failure events = %+v", events)
 					}
 				}
 				queue("later", 3000)
@@ -165,11 +169,14 @@ func TestPlaybackWatcherKeepsWriteBeforeItReturns(t *testing.T) {
 				t.Fatalf("next speech owner = %v, old owner = %d, case = %s", start.Owner, active.id, how)
 			}
 			s.onSpeech(start)
-			lifecycleEvent(t, s, voice.SpeechStarted)
+			if how != "control: live continuation" {
+				lifecycleEvent(t, s, voice.SpeechStarted)
+			}
 			s.onSpeech(next(false))
+			sendQuiet(conn, speechQuiet*time.Second/SampleRate)
 			lifecycleEvent(t, s, voice.SpeechEnded)
 			if got := s.Pending(); got != 0 {
-				t.Fatalf("Pending after natural end = %d, want 0", got)
+				t.Fatalf("Pending after the speech's close = %d, want 0", got)
 			}
 		})
 	}

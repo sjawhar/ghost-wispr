@@ -16,6 +16,10 @@ import (
 
 // These tests exercise how the session handles choices supplied by a fake
 // model. They do not test whether a real model makes either choice.
+//
+// The question runs on GPT-Live's stream: its transcript comes after its
+// audio, while the speech is open, and the speech ends 2 s after its last
+// loud frame (D1).
 func TestSimulatedMissingProjectQuestionReachesRoomWithoutCall(t *testing.T) {
 	fixture := newFixture(t)
 	input := make(chan audio.Frame, 1)
@@ -26,6 +30,7 @@ func TestSimulatedMissingProjectQuestionReachesRoomWithoutCall(t *testing.T) {
 		Out:       fixture.output,
 	})
 	defer closeConversation(t, conversation)
+	conn.Stream(t)
 
 	// The frame is a wire marker, not synthesized speech. The input transcript
 	// and the question are both supplied by the simulated model.
@@ -38,7 +43,8 @@ func TestSimulatedMissingProjectQuestionReachesRoomWithoutCall(t *testing.T) {
 		t.Fatalf("heard = %q", event.Text)
 	}
 
-	conn.OutputAudio([]int16{1000, 1000, 1000, 1000})
+	conn.QueueAudio([]int16{1000, 1000, 1000, 1000})
+	conn.WaitSent(t)
 	conn.OutputTranscript("Which project should I file it in?")
 	// The barrier is ordered after the model's output on the socket. Playback
 	// callbacks are asynchronous, so wait for both the barrier and speech end.

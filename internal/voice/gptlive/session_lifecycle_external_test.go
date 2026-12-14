@@ -78,11 +78,17 @@ func TestUnsolicitedSessionClosedIsTerminal(t *testing.T) {
 	closeConversation(t, conversation)
 }
 
+// TestHeldQuestionsRemainBeforeTheirAnswers runs on GPT-Live's stream. Its
+// "audio gap" boundary is held loud audio followed by 2.1 s with no loud
+// frame, which ends the held speech (D1); it was quiet held audio followed by
+// a 150 ms pause under the removed 100 ms arrival-gap rule, and D1 never
+// counts quiet audio as speech.
 func TestHeldQuestionsRemainBeforeTheirAnswers(t *testing.T) {
 	for _, boundary := range []string{"release", "audio gap", "close"} {
 		t.Run(boundary, func(t *testing.T) {
 			conversation, conn, _, _ := open(t, function("dispatch_search"))
 			defer closeConversation(t, conversation)
+			conn.Stream(t)
 			conversation.HoldAudio(true)
 			conn.InputTranscript("first question?")
 			waitEvent(t, conversation, voice.Heard)
@@ -90,11 +96,12 @@ func TestHeldQuestionsRemainBeforeTheirAnswers(t *testing.T) {
 			waitEvent(t, conversation, voice.Said)
 			switch boundary {
 			case "audio gap":
-				conn.OutputAudio([]int16{100, 100})
+				conn.QueueAudio([]int16{1000, 1000})
+				conn.QueueAudio(make([]int16, 2100*gptlive.SampleRate/1000))
+				conn.WaitSent(t)
 				conn.DelegationCreated("barrier-delegation", "barrier-response")
 				conn.FunctionCall("barrier-delegation", "barrier-call", "dispatch_search", []byte(`{"query":"barrier"}`))
 				waitEvent(t, conversation, voice.Call)
-				time.Sleep(150 * time.Millisecond)
 			case "close":
 				closeConversation(t, conversation)
 				assertSavedTexts(t, conversation, []string{"user:first question?", "assistant:first answer."})
@@ -115,6 +122,8 @@ func TestHeldQuestionsRemainBeforeTheirAnswers(t *testing.T) {
 	}
 }
 
+// TestTranscriptAfterAudioEndStaysWithItsSpeech runs on GPT-Live's stream:
+// each speech ends 2 s after its last loud frame (D1).
 func TestTranscriptAfterAudioEndStaysWithItsSpeech(t *testing.T) {
 	for _, tc := range []struct {
 		name, prefix, late string
@@ -125,10 +134,11 @@ func TestTranscriptAfterAudioEndStaysWithItsSpeech(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			conversation, conn, _, _ := open(t)
 			defer closeConversation(t, conversation)
+			conn.Stream(t)
 			conn.InputTranscript("question?")
 			waitEvent(t, conversation, voice.Heard)
 			conn.OutputTranscript(tc.prefix)
-			conn.OutputAudio([]int16{1000, 1000})
+			conn.QueueAudio([]int16{1000, 1000})
 			started := waitEvent(t, conversation, voice.SpeechStarted)
 			if tc.prefix != "" {
 				waitEvent(t, conversation, voice.Said)
@@ -143,7 +153,7 @@ func TestTranscriptAfterAudioEndStaysWithItsSpeech(t *testing.T) {
 			conn.InputTranscript("next question?")
 			waitEvent(t, conversation, voice.Heard)
 			conn.OutputTranscript("Next answer.")
-			conn.OutputAudio([]int16{2000, 2000})
+			conn.QueueAudio([]int16{2000, 2000})
 			next := waitEvent(t, conversation, voice.SpeechStarted)
 			nextSaid := waitEvent(t, conversation, voice.Said)
 			if next.Speech == started.Speech || nextSaid.Speech != next.Speech || nextSaid.Text != "Next answer." {
@@ -247,10 +257,14 @@ func TestMicrophoneResamplesSixteenKilohertzAcrossFrames(t *testing.T) {
 	}
 }
 
+// TestReopenedConversationsUseDistinctSpeechOwners runs the first
+// conversation on GPT-Live's stream: its speech ends 2 s after its last loud
+// frame (D1).
 func TestReopenedConversationsUseDistinctSpeechOwners(t *testing.T) {
 	fixture := newFixture(t)
 	first, firstConn, _ := openWithStart(t, fixture, &voice.Start{Out: fixture.output})
-	firstConn.OutputAudio([]int16{1000, 1000})
+	firstConn.Stream(t)
+	firstConn.QueueAudio([]int16{1000, 1000})
 	firstSpeech := waitEvent(t, first, voice.SpeechStarted)
 	waitEvent(t, first, voice.SpeechEnded)
 	closeConversation(t, first)

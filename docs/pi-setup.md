@@ -2389,6 +2389,66 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     stream that needs a reconnect, a second drop in a row whose cut is in the same file, a failed
     status read, which never reconnects, or a failed dial ends that stream with its error: the run
     `UNKNOWN` for the keyterms-on stream, the comparison's `UNKNOWN` for the keyterms-off stream.
+11. `--step follow-up --question question.wav --follow-up follow-up.wav` times GPT-Live's first
+    audio and the 10 s window of its exchange, after which words with no name open nothing. It runs
+    on the loopback with the speaker recorded, as the exchange step does, and restores the unit as
+    in point 4. Make both clips with any text-to-speech engine: the question starts with the name
+    and lasts at least 2 s, so that the chime ends before it does ("Wispr, what is the capital of
+    France?"); the follow-up holds no name ("And what is the capital of Italy?"). `--engine` names
+    the voice, `gptlive` (the default) or `dgagent`, and repeats as for `scripted`: a voice the
+    build refuses reads `UNKNOWN`, and the step goes on to the next. Each voice runs four rounds,
+    with the follow-up 7 s, 11 s, 7 s and 11 s after the voice's last word, in about two minutes;
+    longer on a build whose exchange does not end. Each round plays the question and, without
+    waiting for `voice_spoken`, which a build can send at a gap inside its words or not at all,
+    reads the speaker's recording every 250 ms while it records, up to the bytes the sampler's last
+    anchor found. It reads at the voice's loud level: a 20 ms frame is loud when it peaks at 1000 of
+    32767 or more (−30.3 dBFS), the level at which a GPT-Live speech opens and from which its 10 s
+    window counts. The voice's last word, L, is the end of the first loud sound after the question
+    (and after the chime, when the question brought a `voice_wake`) that 3000 ms with no loud frame
+    follows; a pause inside one answer lasts at most 1.9 s. The other steps' −50 dBFS level would
+    read L late: GPT-Live's quiet frames come up to 1.9 s after its last loud one. The step plays
+    the follow-up its 7 s or 11 s after L's late bound, so at least that long after the true last
+    word, and, before the next question, waits for an `exchange_end` line in the voice timing log,
+    at most 15 s after the voice's last word. Once a voice's rounds end, the step reads the whole
+    recording and judges each round, with L between its two bounds:
+    - a 7 s round passes when no `voice_wake` comes for the follow-up and a loud sound starts after
+      the follow-up ends, within `--event-timeout`: the exchange was still open. With no such
+      sound, or with a `voice_wake`, the round is `UNKNOWN`: without an open window at 7 s, a quiet
+      11 s round shows no closed one, so the step is `UNKNOWN` unless a check fails;
+    - an 11 s round passes when no loud sound starts within 15 s after the follow-up ends, and fails
+      when one does: the follow-up was "heard as a follow-up 11 s after the voice's last word";
+    - a round with no loud sound within `--event-timeout` of the question's end, or no 3000 ms of
+      quiet after the voice's words within `--answer-timeout`, is `UNKNOWN`, and plays no follow-up.
+      A question that brings no `voice_wake` goes on: an exchange still open hears it as the room's
+      words, with no wake and no chime, as on a build whose exchange never ends, and its `NOTE` says
+      so.
+
+    Each round prints a `NOTE` line of its numbers, each an interval that holds the true one: when L
+    came after the question; when the follow-up began after L; the first-audio lead, the exchange's
+    `first_audio` line less the answer's onset at the loud level; `voice_spoken` less L (`none`
+    when none came before the follow-up); `exchange_end` less the voice's last word before it, with
+    its reason; and the answer to the follow-up. A 7 s follow-up continues the exchange, so its
+    `exchange_end` counts from the end of the answer to the follow-up. On a build that logs
+    `exchange_end`, it must come 9500 to 10500 ms after that last word, and the first-audio lead
+    must lie from −500 to 100 ms: the speech's pre-roll before its first loud frame, the 80 ms device
+    buffer and the capture's latency all come before the onset the step reads. An interval outside
+    fails, and one across a limit is `UNKNOWN`. A round with no `exchange_end` before the next
+    question fails too: its exchange outlasted the window by 5 s or more. A round with no
+    `first_audio` is `UNKNOWN`. A build that logs no `exchange_end`, as before GPT-Live's speech
+    boundaries, gets one `NOTE` ("this build logs no exchange_end: the clips decide the window"),
+    and its first-audio lead is a number alone. Each round's `NOTE` comes once the voice's rounds
+    end, with its verdict. After the rounds, the step prints one `JSON:` line of every voice's rounds
+    and numbers, for the record of the run: per round `gap_ms`, `outcome`,
+    `last_word_after_question_ms`, `follow_up_after_last_word_ms`, `first_audio_lead_ms`,
+    `voice_spoken_after_last_word_ms`, `exchange_end_after_last_word_ms`, `exchange_end_reason`,
+    `follow_up_answer_after_clip_ms`, `question_wake` and `follow_up_wake`, each interval
+    `[low, high]` and `null` for none. Then come its `FAIL` lines, before any `UNKNOWN`, or else its
+    `PASS` and `UNKNOWN` lines.
+
+    The step times a release from before it too, such as the release a change to GPT-Live's speech
+    replaces. Copy the driver from a checkout of the branch that has the step, in the block at the
+    start of this section, in place of a checkout of the commit the Pi runs, and run the same
+    command before and after the Pi updates.
 
 ## Accept slice 1
 

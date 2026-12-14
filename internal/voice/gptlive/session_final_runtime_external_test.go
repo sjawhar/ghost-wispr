@@ -6,6 +6,12 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
+// TestStreamingDelegationsShareCarrierWhenCompletionFollowsAudio fails if a
+// delegation whose answer audio all comes in another delegation's speech
+// before its completion is not released with that speech when it ends, by D1
+// or by a hold's cut. The audio comes on GPT-Live's stream: the second
+// answer's loud frame comes 1 s after the first's, within D1's 2 s, so one
+// speech holds both, and its natural end is D1's close, not the Output's.
 func TestStreamingDelegationsShareCarrierWhenCompletionFollowsAudio(t *testing.T) {
 	for _, hold := range []bool{false, true} {
 		name := "natural end"
@@ -15,17 +21,19 @@ func TestStreamingDelegationsShareCarrierWhenCompletionFollowsAudio(t *testing.T
 		t.Run(name, func(t *testing.T) {
 			conversation, conn, _, _ := open(t)
 			defer closeConversation(t, conversation)
+			conn.Stream(t)
 			conn.DelegationCreated("delegation-1", "response-1")
 			conn.ResponseCreated("delegation-1", "response-1")
 			conn.ResponseCompleted("delegation-1")
 			first := make([]int16, 24000)
 			first[0] = 1000
-			conn.OutputAudio(first)
+			conn.QueueAudio(first)
 			started := waitEvent(t, conversation, voice.SpeechStarted)
 			conn.DelegationCreated("delegation-2", "response-2")
 			conn.ResponseCreated("delegation-2", "response-2")
 			// All of the second response's audio arrives before its completion.
-			conn.OutputAudio([]int16{2000, 2000})
+			conn.QueueAudio([]int16{2000, 2000})
+			conn.WaitSent(t)
 			conn.ResponseCompleted("delegation-2")
 			serverBarrier(t, conversation, conn)
 			if got := conversation.Pending(); got != 2 {
