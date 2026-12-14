@@ -74,8 +74,7 @@ func liveTranscript(t *testing.T) string {
 //
 // A model gateway's models, such as gateway/openai/gpt-6.1-terra, need a
 // config that names the gateway in GHOST_WISPR_LIVE_SUMMARY_CONFIG: the
-// shipped config keeps its gateway entry commented out until the gateway
-// admits the Pi.
+// shipped config names no gateway.
 func TestLiveASummaryNamesBothSpeakers(t *testing.T) {
 	if os.Getenv("GHOST_WISPR_LIVE_SUMMARY") != "1" {
 		t.Skip("set GHOST_WISPR_LIVE_SUMMARY=1 and GHOST_WISPR_LIVE_SUMMARY_MODELS to summarize on real providers")

@@ -122,13 +122,24 @@ readonly removed_settings=(genai_backend gcp_project gcp_location embedding_mode
   voice.tts_engine voice.tts_model voice.tts_voice voice.tts_location
   voice.gptlive.openai_identity_provider_id voice.gptlive.openai_service_account_id)
 
-# assert_models FILE: FILE names the office Pi's providers, each in the Pi's Google project where it
-# is Vertex AI, with the request labels Cloud Billing attributes the Pi's Gemini spend by, and each
-# role's provider/model; it sets no removed setting, and names no gateway provider, which refuses
-# the Pi until it admits it.
+# The office Pi's providers: the ones A8 (accept-slice2.sh, expected_running_providers) checks the
+# running process against. The template names exactly these.
+readonly pi_providers=(deepgram openai vertex vertex-us)
+
+# assert_models FILE: FILE names exactly the office Pi's providers, each in the Pi's Google project
+# where it is Vertex AI, with the request labels Cloud Billing attributes the Pi's Gemini spend by,
+# and each role's provider/model; it sets no removed setting.
 assert_models() {
-  local file=$1 paths line path
+  local file=$1 paths line path names name
   paths=$(config_paths "$file")
+  names=$(awk -F: '/^providers[.][^.:]+:/ { print substr($1, length("providers.") + 1) }' <<<"$paths" | LC_ALL=C sort -u)
+  for name in "${pi_providers[@]}"; do
+    grep -Fqx -- "$name" <<<"$names" || fail "$file names no provider $name"
+  done
+  while IFS= read -r name; do
+    [[ -z $name || " ${pi_providers[*]} " == *" $name "* ]] \
+      || fail "$file names the provider $name, which is not one of the Pi's (${pi_providers[*]})"
+  done <<<"$names"
   for line in \
     'providers.vertex.api: vertex' \
     "providers.vertex.project: $PI_GCP_PROJECT" \
@@ -162,9 +173,6 @@ assert_models() {
     'voice.dgagent.provider: deepgram'; do
     grep -Fqx -- "$line" <<<"$paths" || fail "$file does not set $line"
   done
-  if grep -q '^providers[.]gateway[.:]' <<<"$paths"; then
-    fail "$file names the gateway provider, which refuses the Pi until it admits it"
-  fi
   # OpenAI's workload identity ids are the office's own.
   for path in providers.openai.auth.identity_provider_id providers.openai.auth.service_account_id; do
     grep -Eq "^${path//./[.]}: [^[:space:]]+$" <<<"$paths" || fail "$file sets no $path"
@@ -216,6 +224,22 @@ for path in "${removed_settings[@]}"; do
   fi
   [[ $refusal == *"still sets $path,"* ]] || fail "the template check refused $path planted in it for another reason: $refusal"
 done
+
+# The provider check sees a provider added to the template, such as a model gateway, and one removed
+# from it, and names it.
+cp -- "$template" "$planted"
+printf 'providers:\n  gateway:\n    api: openai\n' >>"$planted"
+if refusal=$(assert_models "$planted" 2>&1); then
+  fail 'the template check did not find a gateway provider added to it'
+fi
+[[ $refusal == *'names the provider gateway,'* ]] \
+  || fail "the template check refused a gateway provider added to it for another reason: $refusal"
+awk '/^  deepgram:/ { skip = 1; next } skip && /^    / { next } { skip = 0; print }' "$template" >"$planted"
+if refusal=$(assert_models "$planted" 2>&1); then
+  fail 'the template check did not find the deepgram provider removed from it'
+fi
+[[ $refusal == *'names no provider deepgram'* ]] \
+  || fail "the template check refused the template without deepgram for another reason: $refusal"
 
 # The template holds every setting the nightly update installs: nothing is substituted, and no Envoy
 # webhook setting is left.
