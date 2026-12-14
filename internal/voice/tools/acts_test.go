@@ -101,6 +101,15 @@ func (w *actWriter) CloseIssue(_ context.Context, key, reason string) error {
 	return nil
 }
 
+type actRecords struct{ fakeRecords }
+
+func (actRecords) People(_ context.Context, query string) ([]dispatch.Person, error) {
+	if strings.Contains(query, "@") {
+		return []dispatch.Person{{Email: query}}, nil
+	}
+	return []dispatch.Person{}, nil
+}
+
 func heldAct(t *testing.T, s *Set, kind, args string, exchange int) Act {
 	t.Helper()
 	result := s.Run(context.Background(), Call{ID: fmt.Sprintf("call-%d", exchange), Name: kind, Args: json.RawMessage(args), SessionID: "meeting-1", Exchange: exchange, At: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), Heard: "Ben asks Wispr"})
@@ -166,7 +175,7 @@ func TestAWriteUnderARefusingParentHasNoParentAndNamesIt(t *testing.T) {
 func TestEachWrittenTextEndsWithTheRequestLine(t *testing.T) {
 	w := &actWriter{}
 	store := &actStore{fakeStore: fakeStore{segments: []transcribe.Segment{{Text: "a transcript"}}}}
-	s := New(&Config{Writer: w, Store: store, Summarize: func(_ context.Context, session, transcript string) (string, error) {
+	s := New(&Config{Records: actRecords{}, Writer: w, Store: store, Summarize: func(_ context.Context, session, transcript string) (string, error) {
 		if session != "meeting-1" || !strings.Contains(transcript, "a transcript") {
 			t.Fatalf("summary input %q %q", session, transcript)
 		}
@@ -237,7 +246,7 @@ func TestUndoTakesBackEachKind(t *testing.T) {
 	client.SetActorSource(func() string { return currentActor })
 	agents := &agentFixture{sendState: envoy.StateLive}
 	store := &actStore{}
-	set := New(&Config{Writer: client, Agents: agents, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "summary", nil }})
+	set := New(&Config{Records: actRecords{}, Writer: client, Agents: agents, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "summary", nil }})
 	for i, tc := range []struct{ name, args string }{
 		{"file_issue", `{"project":"TEST","title":"title","body":"body"}`},
 		{"comment", `{"issue":"TEST-1","body":"body"}`},
@@ -337,7 +346,7 @@ func TestAskPersonUsesTheRequestedEmailWithoutHandOn(t *testing.T) {
 	}
 	client.SetActorSource(func() string { return "pi-session" })
 	store := &actStore{}
-	set := New(&Config{Writer: client, Store: store})
+	set := New(&Config{Records: actRecords{}, Writer: client, Store: store})
 	a := heldAct(t, set, "ask_person", `{"issue":"TEST-1","person":"ben@example.test","question":"Can you check?"}`, 1)
 	performAct(t, set, store, a)
 	if fmt.Sprint(paths) != "[POST /api/v1/issues/TEST-1/asks]" || !strings.HasPrefix(question, "ben@example.test: Can you check?") {
@@ -371,7 +380,7 @@ func TestNoFunctionWritesStatusLabelAssigneeClaimDocumentApprovalOrAnswer(t *tes
 	}
 	client.SetActorSource(func() string { return "pi" })
 	store := &actStore{}
-	set := New(&Config{Writer: client, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "notes", nil }})
+	set := New(&Config{Records: actRecords{}, Writer: client, Store: store, Summarize: func(context.Context, string, string) (string, error) { return "notes", nil }})
 	for i, tc := range []struct{ name, args string }{
 		{"file_issue", `{"project":"TEST","title":"work","body":"text"}`},
 		{"comment", `{"issue":"TEST-1","body":"text"}`},
@@ -433,7 +442,7 @@ func TestUndoRoleMessagePublishesNoticeToSameRole(t *testing.T) {
 }
 
 func TestAskPersonResultNamesWhoReceivesTheAsk(t *testing.T) {
-	set := New(&Config{Writer: &actWriter{}, Store: &actStore{}})
+	set := New(&Config{Records: actRecords{}, Writer: &actWriter{}, Store: &actStore{}})
 	got := set.Run(context.Background(), Call{ID: "ask", Name: "ask_person", Args: json.RawMessage(`{"issue":"TEST-1","person":"ben@example.test","question":"Question?"}`), SessionID: "meeting-1"})
 	var result struct {
 		WaitsOn string `json:"waits_on"`
@@ -446,10 +455,10 @@ func TestAskPersonResultNamesWhoReceivesTheAsk(t *testing.T) {
 	}
 }
 
-func TestAskPersonRefusesANameBeforeQueuingAWrite(t *testing.T) {
+func TestAskPersonRefusesUnknownOrMalformedRecipientsBeforeQueuingAWrite(t *testing.T) {
 	store := &actStore{}
 	writer := &actWriter{}
-	set := New(&Config{Writer: writer, Store: store})
+	set := New(&Config{Records: actRecords{}, Writer: writer, Store: store})
 	for _, person := range []string{"Aditya", "", "Aditya <a@example.test>"} {
 		args, err := json.Marshal(map[string]string{"issue": "TEST-1", "person": person, "question": "Question?"})
 		if err != nil {

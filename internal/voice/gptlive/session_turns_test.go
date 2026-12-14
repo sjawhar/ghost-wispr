@@ -1,7 +1,6 @@
 package gptlive_test
 
 import (
-	"strings"
 	"testing"
 	"time"
 
@@ -44,10 +43,7 @@ barrier:
 		}
 	}
 	mode.HoldAudioMode(false, false)
-	correction := conn.Expect(t, gptlivetest.SessionThinking)
-	if !strings.Contains(correction.Content, "did not hear") {
-		t.Fatalf("correction does not tell Live the room missed speech: %+v", correction)
-	}
+	conn.RequireQuiet(t, 150*time.Millisecond)
 	conn.OutputTranscript("Uncertain after hold.")
 	conn.OutputAudio([]int16{1000, 1000})
 	waitEvent(t, conversation, voice.SpeechStarted)
@@ -96,10 +92,7 @@ func TestActDiscardDoesNotEraseAnEarlierPendingAnswer(t *testing.T) {
 		}
 	}
 	mode.HoldAudioMode(false, false)
-	correction := conn.Expect(t, gptlivetest.SessionThinking)
-	if !strings.Contains(correction.Content, "did not hear") {
-		t.Fatalf("missing discard correction: %+v", correction)
-	}
+	conn.RequireQuiet(t, 150*time.Millisecond)
 	var pendingSaved bool
 	for _, turn := range conversation.Saved() {
 		pendingSaved = pendingSaved || turn.Text == "Earlier pending answer."

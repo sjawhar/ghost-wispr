@@ -34,7 +34,7 @@ func registerReadHandlers(set *Set, cfg *Config) {
 	set.handlers["people"] = handler{
 		function: Function{
 			Name:        "people",
-			Description: "Find existing Dispatch people by name or email. Before asking a person, use this to find their email. If there are no matches or several matches, ask the room who they mean before calling ask_person.",
+			Description: "Find existing Dispatch people by name or email. Use this to inspect possible recipients.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`),
 		},
 		run: func(ctx context.Context, call *Call) Result {

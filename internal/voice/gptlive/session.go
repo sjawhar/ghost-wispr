@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -176,7 +177,6 @@ type session struct {
 	holdAudio        bool
 	discardHeld      bool
 	uncertain        bool // act-suppressed output may arrive until the next wake
-	discarded        bool // an act hold discarded model text or audio
 	playbackReady    bool // first HoldAudio installs the loop's playback state
 	resampler        resampler
 	current          *speech
@@ -431,6 +431,8 @@ func (s *session) responseLocked(responseID, delegationID string) *responseState
 }
 
 func (s *session) functionCall(delegationID string, item *responseItem) {
+	now := time.Now()
+	slog.Info("gptlive function call", "name", item.Name, "at", now)
 	s.mu.Lock()
 	if s.closed || s.ctx.Err() != nil {
 		s.mu.Unlock()
@@ -458,7 +460,6 @@ func (s *session) functionCall(delegationID string, item *responseItem) {
 	handedAt := delegation.handedAt
 	s.mu.Unlock()
 
-	now := time.Now()
 	s.emit(&voice.TalkEvent{Kind: voice.Call, Call: tools.Call{ID: item.CallID, Name: item.Name, Args: decodedArguments(item.Arguments), SessionID: s.start.SessionID, At: now}, HandedAt: handedAt, CallID: item.CallID, At: now})
 }
 
@@ -712,7 +713,6 @@ func (s *session) said(text string) {
 		return
 	}
 	if s.discardHeld {
-		s.discarded = true
 		s.mu.Unlock()
 		return
 	}
@@ -809,9 +809,6 @@ func (s *session) outputAudio(delta string) {
 		return
 	}
 	if s.holdAudio {
-		if s.discardHeld {
-			s.discarded = true
-		}
 		id := s.heldAudioOwnerLocked(time.Now())
 		s.observeSpeechLocked(id, true)
 		s.mu.Unlock()
@@ -1242,7 +1239,7 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 	var id, oldID, cutID uint64
 	var texts, oldTexts []string
 	var oldAt time.Time
-	var textsUncertain, oldUncertain, tell bool
+	var textsUncertain, oldUncertain bool
 	s.mu.Lock()
 	wasReady, wasHeld, wasDiscard := s.playbackReady, s.holdAudio, s.discardHeld
 	if hold && discard && !wasDiscard {
@@ -1252,9 +1249,6 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 		s.heldTailSpeech = 0
 		s.heldTailAt = time.Time{}
 	}
-	if wasDiscard && (!hold || !discard) {
-		tell, s.discarded = s.discarded, false
-	}
 	if wasReady && wasHeld && !wasDiscard && !hold && s.uncertain {
 		s.flushPendingLocked()
 		s.uncertain = false
@@ -1262,9 +1256,6 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 	s.discardHeld = hold && discard
 	if wasReady && wasHeld == hold {
 		s.mu.Unlock()
-		if tell {
-			go s.tellDiscarded()
-		}
 		return
 	}
 	s.playbackReady = true
@@ -1293,7 +1284,6 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 				active.uncertain = true
 				active.savedText.Reset()
 				active.savedAt = time.Time{}
-				s.discarded = true
 			case bounded:
 				oldID, oldTexts, oldAt, oldUncertain = active.id, active.texts, active.savedAt, active.uncertain
 			default:
@@ -1323,9 +1313,7 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 			s.endSpeechLocked(active.id, true)
 		}
 		if len(s.pendingSaid) != 0 {
-			if discard {
-				s.discarded = true
-			} else {
+			if !discard {
 				now := s.pendingAt
 				id = s.heldSpeechLocked(now)
 				if len(texts) == 0 {
@@ -1367,13 +1355,6 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 	if hold && active != nil {
 		s.start.Out.Cancel(audio.InputVoice)
 	}
-	if tell {
-		go s.tellDiscarded()
-	}
-}
-
-func (s *session) tellDiscarded() {
-	_ = s.Context(s.ctx, "The room did not hear the model speech suppressed during the write. Do not assume it was heard.")
 }
 
 func (s *session) Events() <-chan voice.TalkEvent { return s.events }
