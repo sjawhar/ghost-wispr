@@ -59,6 +59,7 @@ type session struct {
 	ended   bool    // Close ran, or the connection was lost
 	ready   bool    // the loop said once whether the audio is held: speech may begin
 	hold    bool    // the loop holds the session's audio
+	discard bool    // the hold is an act's: the agent's words are dropped too (HoldAudioMode)
 	current *speech // the reply that takes the agent's audio and words now
 	// last is the reply that ended last. Its words may come after its
 	// AgentAudioDone, and the model begins no reply of its own: words before
@@ -108,7 +109,10 @@ func (c *call) pending(now time.Time) bool {
 	return !c.answered || !c.audioDone || !c.said || now.Before(c.settled)
 }
 
-var _ voice.Conversation = (*session)(nil)
+var (
+	_ voice.Conversation  = (*session)(nil)
+	_ voice.AudioHoldMode = (*session)(nil)
+)
 
 func start(parent context.Context, cfg *Config, conn *websocket.Conn, st *voice.Start, used int) *session {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -514,7 +518,8 @@ func (s *session) heard(text string) {
 // now, else the late words of the reply that ended last, else the first of
 // a reply whose audio has not come; after a call's answer, or once the loop
 // held the reply under way, the first of a reply of their own (newWords).
-// Answered calls note them.
+// Answered calls note them. While an act's hold lasts they are dropped, and
+// the rest of their reply is uncertain (HoldAudioMode).
 func (s *session) said(text string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -533,7 +538,11 @@ func (s *session) said(text string) {
 	case s.newWords && !s.cut:
 		// After a hold with no answer since, the words go on with the held
 		// reply, whose audio stays dropped; after an answer, they begin it.
-		sp = s.newReplyLocked(!s.newAudio && sp != nil && sp.dropped)
+		var held *speech
+		if !s.newAudio && sp != nil && sp.dropped {
+			held = sp
+		}
+		sp = s.newReplyLocked(held)
 	case sp != nil:
 	case s.last != nil:
 		sp = s.last
@@ -546,7 +555,16 @@ func (s *session) said(text string) {
 			c.settled = later(c.settled, now.Add(s.textSettle))
 		}
 	}
-	s.saveLocked("assistant", text, now)
+	if s.discard {
+		sp.uncertain = true
+		s.mu.Unlock()
+		return
+	}
+	uncertain := sp.uncertain
+	if !uncertain {
+		// An uncertain reply's words stay out of the next session's seed.
+		s.saveLocked("assistant", text, now)
+	}
 	// Deepgram reports a reply a sentence at a time, with no space between
 	// them, and the loop joins a speech's Said events as they come.
 	said := text
@@ -555,7 +573,7 @@ func (s *session) said(text string) {
 	}
 	sp.said = true
 	s.mu.Unlock()
-	s.emit(&voice.TalkEvent{Kind: voice.Said, Text: said, Speech: sp.id, At: now})
+	s.emit(&voice.TalkEvent{Kind: voice.Said, Text: said, Speech: sp.id, Uncertain: uncertain, At: now})
 }
 
 // audioDone takes Deepgram's AgentAudioDone: the reply's audio has all

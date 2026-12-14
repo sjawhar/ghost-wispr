@@ -735,7 +735,7 @@ until any newer exchange ends. Socket writes respect each caller's deadline. A f
 more than 120 seconds of buffered model audio closes the conversation and drops pending work.
 A pause interrupts pending deletion refusals as well as normal answers.
 
-With voice B, a person can ask Wispr to file an issue, comment on an issue, put a summary of
+With voices B and C, a person can ask Wispr to file an issue, comment on an issue, put a summary of
 the meeting on an issue, or open an ask for a person. For an ask, the Pi resolves the person's
 name or email against Dispatch's people directory. If none or more than one person matches, the
 ask is refused with the candidates so Wispr can ask the room to clarify. It sends the matched
@@ -753,9 +753,11 @@ confirmation. It asks for information that is missing or ambiguous, such as the 
 project. Before each Dispatch write or undo, Wispr speaks one sentence saying what it will do
 and where, without reading the content, then waits 10 seconds from the end of the sentence.
 Say "cancel" in that window to stop it. Model audio is held during the window; the room can
-still speak. The voice record omits text suppressed during the hold. Until a wake opens the next
-exchange, it lists model text separately as "not confirmed heard". GPT-Live does not identify
-which audio belongs to each text fragment, so the heard record can omit words the room heard.
+still speak. The voice record omits text suppressed during the hold. With voice B, until a wake
+opens the next exchange, it lists model text separately as "not confirmed heard". GPT-Live does
+not identify which audio belongs to each text fragment, so the heard record can omit words the
+room heard. With voice C, it lists as "not confirmed heard" the reply the hold cut and the rest
+of that reply after the window.
 A pause or light hold cancels a waiting write without speaking.
 After a write Wispr says its key. If Dispatch refuses the write, Wispr says it could not write
 and plays the error sound; if Wispr cannot say the read-back, it writes nothing, plays the error

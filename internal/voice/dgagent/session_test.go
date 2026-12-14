@@ -495,6 +495,55 @@ func TestHoldingCutsTheSpeechPlaying(t *testing.T) {
 	}
 }
 
+// TestAnActsHoldDropsTheAgentsWords fails if, while an act's hold lasts
+// (HoldAudioMode with discard), the agent's words are reported or saved; if
+// the reply the hold cut is not reported uncertain, nor the words that go on
+// with it after the hold; or if the answer to a call after the hold is
+// uncertain. A plain hold still reports the words
+// (TestHeldAudioIsDroppedAndItsWordsReported).
+func TestAnActsHoldDropsTheAgentsWords(t *testing.T) {
+	o := open(t, s1Set...)
+	mode, ok := o.conv.(voice.AudioHoldMode)
+	if !ok {
+		t.Fatal("the session has no hold mode for an act's hold")
+	}
+	o.conn.ConversationText("assistant", "Here is a long answer.")
+	o.conn.Audio(tone(2*time.Second, 3000))
+	started := waitEvent(t, o.conv, voice.SpeechStarted)
+	mode.HoldAudioMode(true, true)
+	if e := waitEvent(t, o.conv, voice.SpeechUncertain); e.Speech != started.Speech {
+		t.Fatalf("SpeechUncertain = %+v, want the cut reply %d", e, started.Speech)
+	}
+	o.conn.ConversationText("assistant", "I will write that.")
+	o.conn.Audio(tone(200*time.Millisecond, 3000))
+	// The session answers a function it was not given at once, after what
+	// came before it.
+	o.conn.FunctionCallRequest(dgagenttest.Call{ID: "fc_barrier", Name: "not_declared", Arguments: `{}`, ClientSide: true})
+	o.conn.ExpectResponse(t)
+	noEvent(t, o.conv, voice.Said, 200*time.Millisecond)
+
+	mode.HoldAudioMode(false, false)
+	o.conn.ConversationText("assistant", "It is done.")
+	if e := waitEvent(t, o.conv, voice.Said); !e.Uncertain || e.Speech == started.Speech || e.Text != "It is done." {
+		t.Fatalf("Said after the hold = %+v, want the held reply's rest, uncertain, on a speech of its own", e)
+	}
+	o.conn.FunctionCallRequest(dgagenttest.Call{ID: "fc_1", Name: "dispatch_read", Arguments: `{}`, ClientSide: true})
+	waitEvent(t, o.conv, voice.Call)
+	if err := o.conv.Answer(t.Context(), "fc_1", tools.Result{Output: `{}`}); err != nil {
+		t.Fatal(err)
+	}
+	o.conn.ExpectResponse(t)
+	speak(o.conn, "It ships on Friday.", 60*time.Millisecond, 2000)
+	if e := waitEvent(t, o.conv, voice.Said); e.Uncertain || e.Text != "It ships on Friday." {
+		t.Fatalf("the answer's Said = %+v, want it certain", e)
+	}
+	for _, turn := range o.conv.Saved() {
+		if strings.Contains(turn.Text, "I will write that.") || strings.Contains(turn.Text, "It is done.") {
+			t.Fatalf("Saved() keeps words the room did not hear: %+v", o.conv.Saved())
+		}
+	}
+}
+
 // TestRepliesPlayInWireOrder fails if the agent's replies, each after a turn
 // of the room's, do not each play, in the order Deepgram sent them, with
 // each reply's words on its own speech, whatever the order of a reply's

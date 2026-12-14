@@ -190,6 +190,19 @@ func (c *integrationConversation) HoldAudio(held bool) {
 	c.mu.Unlock()
 	c.Conversation.HoldAudio(held)
 }
+
+// HoldAudioMode passes the loop's hold mode on, as the loop gives it to a
+// session that has one (voice.AudioHoldMode).
+func (c *integrationConversation) HoldAudioMode(held, discard bool) {
+	c.mu.Lock()
+	c.held = held
+	c.mu.Unlock()
+	if mode, ok := c.Conversation.(voice.AudioHoldMode); ok {
+		mode.HoldAudioMode(held, discard)
+	} else {
+		c.Conversation.HoldAudio(held)
+	}
+}
 func (c *integrationConversation) isHeld() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.held }
 func (c *integrationConversation) count(kind voice.TalkEventKind) int {
 	c.mu.Lock()
@@ -744,6 +757,10 @@ func (s *integrationSpeaker) Say(ctx context.Context, text string) (monoclock.St
 	}
 }
 
+// TestTheReadBackIsOurAudioAndTheAgentsIsDropped fails if the agent's audio
+// plays during an act's read-back, a pause lets the write through, or the
+// record says the room heard words of the agent's that the read-back's hold
+// dropped.
 func TestTheReadBackIsOurAudioAndTheAgentsIsDropped(t *testing.T) {
 	writer := &integrationWriter{writes: make(chan struct{}, 1)}
 	var output *audio.Output
@@ -760,6 +777,7 @@ func TestTheReadBackIsOurAudioAndTheAgentsIsDropped(t *testing.T) {
 	r := newIntegrationRig(t, set)
 	output = r.out
 	c := r.wake("write a comment on LINUX-1622")
+	c.answer(t, "Let me write that.")
 	c.FunctionCallRequest(dgagenttest.Call{ID: "write", Name: "comment", Arguments: `{"issue":"LINUX-1622","body":"details"}`, ClientSide: true})
 	select {
 	case <-speaker.played:
@@ -770,11 +788,13 @@ func TestTheReadBackIsOurAudioAndTheAgentsIsDropped(t *testing.T) {
 	if before == 0 {
 		t.Fatal("the readback did not start audio output")
 	}
-	n := c.observed.count(voice.Said)
 	c.ConversationText("assistant", "I will write that comment.")
 	c.Audio(integrationTone())
 	c.AgentAudioDone()
-	integrationEventually(t, "agent words during readback", func() bool { return c.observed.count(voice.Said) > n })
+	// The session answers a function it was not given at once, after what
+	// came before it: the agent's words during the read-back.
+	c.FunctionCallRequest(dgagenttest.Call{ID: "barrier", Name: "not_declared", Arguments: `{}`, ClientSide: true})
+	integrationEventually(t, "the barrier's response", func() bool { return c.has(dgagenttest.FunctionCallResponse, "barrier") })
 	time.Sleep(300 * time.Millisecond)
 	if r.startsCount() != before {
 		t.Fatal("agent audio played during our readback")
@@ -800,5 +820,15 @@ func TestTheReadBackIsOurAudioAndTheAgentsIsDropped(t *testing.T) {
 	}
 	if act.Status != string(tools.StatusCancelled) || act.Reason != "paused" {
 		t.Fatalf("the act ended %s (%s), want cancelled for the pause", act.Status, act.Reason)
+	}
+	// The reply the room heard before the act is recorded heard. The words
+	// the agent said while the read-back held its audio never played, so no
+	// row may say the room heard them (HoldAudioMode).
+	integrationEventually(t, "the heard reply recorded", func() bool { return r.saidRow("Let me write that.") != nil })
+	if heard := r.saidRow("Let me write that."); heard.Held || heard.Status != "" {
+		t.Fatalf("the reply the room heard is recorded %+v, want it heard", heard)
+	}
+	if row := r.saidRow("I will write that comment."); row != nil && row.Status != storage.VoiceDeliveryUnknown {
+		t.Fatalf("words the room never heard are recorded heard: %+v", row)
 	}
 }
