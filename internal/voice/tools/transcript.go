@@ -76,7 +76,7 @@ func transcript(_ context.Context, cfg *Config, call *Call) Result {
 	}
 	segments, err := cfg.Store.SegmentsBetween(call.SessionID, from, to)
 	if err != nil {
-		return resultFromError(err)
+		return resultFromError("the transcript read", err)
 	}
 	lines := transcriptLines(segments, args.Query)
 	return transcriptResult(lines)
@@ -174,7 +174,7 @@ func pastMeetings(_ context.Context, cfg *Config, call *Call) Result {
 	}
 	meetings, err := cfg.Store.PastMeetings(args.Query, maxPastMeetings)
 	if err != nil {
-		return resultFromError(err)
+		return resultFromError("the past meetings read", err)
 	}
 	return jsonResult(struct {
 		Meetings []storage.PastMeeting `json:"meetings"`

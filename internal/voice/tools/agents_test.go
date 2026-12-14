@@ -183,70 +183,6 @@ func TestAskAgentSendsTheRequestQuoteAndPointerOnly(t *testing.T) {
 	}
 }
 
-func TestTheSixthActAndThe31stAreRefused(t *testing.T) {
-	now := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
-	a := &agentFixture{}
-	store := &agentStore{}
-	set := New(&Config{Agents: a, Store: store, Clock: func() time.Time { return now }})
-	for i := range 30 {
-		call := agentCall("tell_agent", "worker", "hello", i/5)
-		call.ID = fmt.Sprint(i)
-		if got := set.Run(context.Background(), call); got.Status != StatusOK {
-			t.Fatalf("act %d: %v", i+1, got)
-		}
-		if i == 4 {
-			call.ID = "sixth"
-			if got := set.Run(context.Background(), call); got.Status != StatusRefused {
-				t.Fatalf("sixth: %v", got)
-			}
-		}
-	}
-	if got := set.Run(context.Background(), agentCall("ask_agent", "worker", "hello", 8)); got.Status != StatusRefused {
-		t.Fatalf("31st: %v", got)
-	}
-	if len(a.sends) != 30 {
-		t.Fatalf("sent %d, want 30", len(a.sends))
-	}
-	now = now.Add(time.Hour + time.Second)
-	if got := set.Run(context.Background(), agentCall("ask_agent", "worker", "hello", 9)); got.Status != StatusOK {
-		t.Fatalf("expired window: %v", got)
-	}
-	t.Run("mixed writes sends and undo", func(t *testing.T) {
-		store := &actStore{}
-		set := New(&Config{Agents: &agentFixture{}, Writer: &actWriter{}, Store: store, Clock: func() time.Time { return now }})
-		for i := range 30 {
-			var call Call
-			switch i % 3 {
-			case 0:
-				call = agentCall("tell_agent", "worker", "hello", i/5)
-			case 1:
-				call = Call{Name: "comment", Args: json.RawMessage(`{"issue":"TEST-1","body":"note"}`), SessionID: "meeting-1", Exchange: i / 5}
-			default:
-				call = Call{Name: "undo", Args: json.RawMessage(`{"act":"a1"}`), SessionID: "meeting-1", Exchange: i / 5}
-			}
-			call.ID = fmt.Sprintf("mixed-%d", i)
-			result := set.Run(context.Background(), call)
-			want := StatusHeld
-			if i%3 == 0 {
-				want = StatusOK
-			}
-			if result.Status != want {
-				t.Fatalf("act %d: %+v", i+1, result)
-			}
-			if i == 4 {
-				sixth := Call{ID: "mixed-sixth", Name: "comment", Args: json.RawMessage(`{"issue":"TEST-1","body":"sixth"}`), SessionID: "meeting-1", Exchange: 0}
-				if got := set.Run(context.Background(), sixth); got.Status != StatusRefused {
-					t.Fatalf("sixth: %+v", got)
-				}
-			}
-		}
-		last := Call{ID: "mixed-31", Name: "undo", Args: json.RawMessage(`{"act":"a1"}`), SessionID: "meeting-1", Exchange: 7}
-		if got := set.Run(context.Background(), last); got.Status != StatusRefused {
-			t.Fatalf("31st: %+v", got)
-		}
-	})
-}
-
 func TestARoleWithNoLiveHolderGetsNothingAndTheRoomIsTold(t *testing.T) {
 	a := &agentFixture{role: envoy.RoleHolder{Role: "builder", Holder: "old", HolderState: envoy.StateUnresponsive, LastSeen: time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)}}
 	set := New(&Config{Agents: a, Store: &agentStore{}})
@@ -325,7 +261,7 @@ func TestSendingIsFalseAfterAFailedSend(t *testing.T) {
 	}
 }
 
-func TestConcurrentActsRespectLimitsAndHaveUniqueIDs(t *testing.T) {
+func TestConcurrentActsInOneExchangeAllSendWithUniqueIDs(t *testing.T) {
 	a := &agentFixture{}
 	store := &agentStore{}
 	set := New(&Config{Agents: a, Store: store})
@@ -334,36 +270,27 @@ func TestConcurrentActsRespectLimitsAndHaveUniqueIDs(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			call := agentCall("tell_agent", "worker", "x", i)
+			call := agentCall("tell_agent", "worker", "x", 1)
 			call.ID = fmt.Sprint(i)
 			set.Run(context.Background(), call)
 		}(i)
 	}
 	wg.Wait()
-	if len(store.items) != 40 || len(a.sends) != 30 {
-		t.Fatalf("stored %d attempts and sent %d messages, want 40 attempts and 30 sends", len(store.items), len(a.sends))
+	if len(store.items) != 40 || len(a.sends) != 40 {
+		t.Fatalf("stored %d attempts and sent %d messages, want 40 of each", len(store.items), len(a.sends))
 	}
 	seen := map[string]bool{}
-	succeeded, refused := 0, 0
 	for _, item := range store.items {
 		if seen[item.Act] || item.Act == "" {
 			t.Fatalf("duplicate act %q", item.Act)
 		}
 		seen[item.Act] = true
-		switch item.Status {
-		case string(StatusOK):
-			succeeded++
-		case string(StatusRefused):
-			refused++
-		default:
+		if item.Status != string(StatusOK) {
 			t.Fatalf("unexpected attempt status %q", item.Status)
 		}
 		if item.Arguments == nil || *item.Arguments == "" {
 			t.Fatal("attempt lost its supplied arguments")
 		}
-	}
-	if succeeded != 30 || refused != 10 {
-		t.Fatalf("succeeded %d refused %d, want 30 and 10", succeeded, refused)
 	}
 }
 
@@ -449,45 +376,6 @@ func TestActIDsArePerRecorderSession(t *testing.T) {
 		if store.items[i].Act != want {
 			t.Fatalf("item %d act = %s, want %s", i, store.items[i].Act, want)
 		}
-	}
-}
-
-func TestConcurrentExchangeLimit(t *testing.T) {
-	a := &agentFixture{}
-	store := &agentStore{}
-	set := New(&Config{Agents: a, Store: store})
-	var wg sync.WaitGroup
-	for i := range 20 {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			call := agentCall("ask_agent", "worker", "check", 1)
-			call.ID = fmt.Sprint(i)
-			set.Run(context.Background(), call)
-		}(i)
-	}
-	wg.Wait()
-	if len(store.items) != 20 || len(a.sends) != 5 {
-		t.Fatalf("stored %d attempts and sent %d messages, want 20 attempts and 5 sends", len(store.items), len(a.sends))
-	}
-	succeeded, refused := 0, 0
-	seen := map[string]bool{}
-	for _, item := range store.items {
-		if item.Act == "" || seen[item.Act] || item.Arguments == nil || *item.Arguments == "" {
-			t.Fatalf("invalid or duplicate attempt: %+v", item)
-		}
-		seen[item.Act] = true
-		switch item.Status {
-		case string(StatusOK):
-			succeeded++
-		case string(StatusRefused):
-			refused++
-		default:
-			t.Fatalf("unexpected attempt status %q", item.Status)
-		}
-	}
-	if succeeded != 5 || refused != 15 {
-		t.Fatalf("succeeded %d refused %d, want 5 and 15", succeeded, refused)
 	}
 }
 

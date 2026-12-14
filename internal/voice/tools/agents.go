@@ -17,31 +17,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
-type exchangeKey struct {
-	session  string
-	exchange int
-}
-
-// reserveActLocked admits an act atomically with all other acts in this set.
-func (s *Set) reserveActLocked(session string, exchange int) bool {
-	now := s.clock()
-	cutoff := now.Add(-time.Hour)
-	kept := s.hourActs[:0]
-	for _, at := range s.hourActs {
-		if at.After(cutoff) {
-			kept = append(kept, at)
-		}
-	}
-	s.hourActs = kept
-	key := exchangeKey{session, exchange}
-	if s.exchangeActs[key] >= 5 || len(s.hourActs) >= 30 {
-		return false
-	}
-	s.exchangeActs[key]++
-	s.hourActs = append(s.hourActs, now)
-	return true
-}
-
 // nextAct allocates an act ID while s.mu is held.
 func (s *Set) nextAct(sessionID string) string {
 	s.actNumbers[sessionID]++
@@ -101,14 +76,14 @@ func listAgents(ctx context.Context, cfg *Config, call *Call) Result {
 		}
 		issue, err := cfg.Records.Issue(ctx, args.Issue)
 		if err != nil {
-			return resultFromError(err)
+			return resultFromError("the Dispatch issue request", err)
 		}
 		if issue == nil {
 			return errorResult(errors.New("dispatch returned no issue"))
 		}
 		roles, err := cfg.Records.RoleHolders(ctx, args.Issue)
 		if err != nil {
-			return resultFromError(err)
+			return resultFromError("the Dispatch role holders request", err)
 		}
 		out := struct {
 			Issue      string             `json:"issue"`
@@ -122,7 +97,7 @@ func listAgents(ctx context.Context, cfg *Config, call *Call) Result {
 			}
 			info, lookupErr := cfg.Agents.Lookup(ctx, issue.Claim.Actor.ID)
 			if lookupErr != nil {
-				return envoyErrorResult(lookupErr)
+				return envoyErrorResult("the Envoy session lookup", lookupErr)
 			}
 			out.ClaimState = &info
 		}
@@ -132,7 +107,7 @@ func listAgents(ctx context.Context, cfg *Config, call *Call) Result {
 			}
 			info, lookupErr := cfg.Agents.Lookup(ctx, role.Session)
 			if lookupErr != nil {
-				return envoyErrorResult(lookupErr)
+				return envoyErrorResult("the Envoy session lookup", lookupErr)
 			}
 			out.Roles = append(out.Roles, issueAgent{Role: role.Role, Session: role.Session, State: info})
 		}
@@ -144,13 +119,13 @@ func listAgents(ctx context.Context, cfg *Config, call *Call) Result {
 		}
 		role, err := cfg.Agents.Role(ctx, args.Role)
 		if err != nil {
-			return envoyErrorResult(err)
+			return envoyErrorResult("the Envoy role lookup", err)
 		}
 		return jsonResult(role)
 	}
 	sessions, err := cfg.Agents.Sessions(ctx, args.Title, "")
 	if err != nil {
-		return envoyErrorResult(err)
+		return envoyErrorResult("the Envoy session list", err)
 	}
 	sort.SliceStable(sessions, func(i, j int) bool {
 		return sessions[i].State == envoy.StateLive && sessions[j].State != envoy.StateLive
@@ -202,7 +177,7 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 	}
 	var eventID string
 	defer func() {
-		if err := cfg.Store.SetVoiceItem(rowID, &storage.VoiceItemUpdate{Status: string(out.Status), EventID: eventID}); err != nil {
+		if err := cfg.Store.SetVoiceItem(rowID, &storage.VoiceItemUpdate{Status: string(out.Status), Reason: out.reason, EventID: eventID}); err != nil {
 			out = errorResult(fmt.Errorf("update the message record: %w", err))
 		}
 	}()
@@ -221,10 +196,13 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 		}
 		holder, err := cfg.Agents.Role(ctx, role)
 		if err != nil {
-			return envoyErrorResult(err)
+			return envoyErrorResult("the Envoy role lookup", err)
 		}
 		if !holder.Live() {
-			return refusedResult(fmt.Sprintf("Role %s has no live holder; last holder %s, last seen %s.", role, holder.Holder, holder.LastSeen.UTC().Format(time.RFC3339Nano)))
+			// The voice is told the holder Envoy names; the record keeps only what Ghost Wispr wrote.
+			refused := refusedResult(fmt.Sprintf("Role %s has no live holder; last holder %s, last seen %s.", role, holder.Holder, holder.LastSeen.UTC().Format(time.RFC3339Nano)))
+			refused.reason = "Role " + role + " has no live holder."
+			return refused
 		}
 	} else if err := envoy.ValidSessionID(args.Target); err != nil {
 		return refusedResult(err.Error())
@@ -246,13 +224,13 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 	if isRole {
 		result, err := cfg.Agents.Publish(ctx, &envoy.PublishRequest{Role: role, Message: body, Reply: reply, IdempotencyKey: key})
 		if err != nil {
-			return envoyErrorResult(err)
+			return envoyErrorResult("the Envoy publish", err)
 		}
 		eventID, state = result.EventID, result.HolderState
 	} else {
 		result, err := cfg.Agents.Send(ctx, &envoy.SendRequest{Target: args.Target, Message: body, Reply: reply, IdempotencyKey: key})
 		if err != nil {
-			return envoyErrorResult(err)
+			return envoyErrorResult("the Envoy send", err)
 		}
 		eventID, state = result.EventID, result.RecipientState
 	}
@@ -267,13 +245,16 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 	}{call.act, args.Target, eventID, state})
 }
 
-func envoyErrorResult(err error) Result {
+// envoyErrorResult fails with err, which call to Envoy returned. The voice is
+// told err; the record keeps only remoteReason.
+func envoyErrorResult(call string, err error) Result {
+	result := Result{Status: StatusUnreachable, Output: errorOutput(err), reason: remoteReason(call, err)}
 	var refusal *envoy.ListenerError
 	if errors.As(err, &refusal) && refusal.Status < http.StatusInternalServerError &&
 		refusal.Status != http.StatusRequestTimeout && refusal.Status != http.StatusTooManyRequests {
-		return Result{Status: StatusRefused, Output: errorOutput(err)}
+		result.Status = StatusRefused
 	}
-	return Result{Status: StatusUnreachable, Output: errorOutput(err)}
+	return result
 }
 
 func agentMessage(call *Call, text string) string {

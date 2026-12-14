@@ -69,6 +69,21 @@ describe('VoiceRecord', () => {
     expect(write.textContent).toContain('Meeting notes')
   })
 
+  it('shows the reason a message was refused without replacing its text', () => {
+    const exchange = exchangeOfEachKind()
+    exchange.messages[0] = {
+      ...exchange.messages[0],
+      status: 'refused',
+      reason: 'A function call with this ID is already running.',
+      left_the_unit: undefined,
+    }
+    show('s1', [exchange])
+    render(VoiceRecord, { sessionId: 's1' })
+    const message = screen.getByTestId('voice-message')
+    expect(message.textContent).toContain('A function call with this ID is already running.')
+    expect(message.textContent).toContain('Did the release ship?')
+  })
+
   // Each kind of row shows in its exchange: what the room and the voice
   // said, each call with its status, each write with its link and each
   // message with its reply, and a reply that answers no message.

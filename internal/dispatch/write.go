@@ -22,6 +22,10 @@ var ErrParentRefused = errors.New("dispatch: parent refused")
 // ErrAssigned means Dispatch did not confirm the new issue is unassigned and unrouted.
 var ErrAssigned = errors.New("dispatch_assigned")
 
+// ErrRecipientUnconfirmed means Dispatch created the ask but did not confirm
+// it waits on the person it was sent for.
+var ErrRecipientUnconfirmed = errors.New("dispatch: ask created but its recipient was not confirmed")
+
 func (r *Refusal) Error() string {
 	return fmt.Sprintf("dispatch: refused %d %s", r.Status, r.Code)
 }
@@ -190,7 +194,7 @@ func (c *Client) OpenAsk(ctx context.Context, key string, ask NewAsk) (Created, 
 	}
 	created := Created{ID: answer.ID, Key: key, Link: "dispatch://" + key + "/ask/" + answer.ID}
 	if !strings.EqualFold(answer.WaitingOnPerson, recipient) {
-		return created, errors.New("dispatch: ask created but its recipient was not confirmed")
+		return created, ErrRecipientUnconfirmed
 	}
 	return created, nil
 }

@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"regexp"
 	"sort"
 	"sync"
 	"time"
@@ -53,6 +55,11 @@ const (
 type Result struct {
 	Output string
 	Status Status
+	// reason is why a write or message was not made, as its record row
+	// keeps it: refusal text the function set wrote where it refused, an
+	// error of its own, or remoteReason of a call to another service; never
+	// text another service answered.
+	reason string
 }
 
 // Config supplies the dependencies individual functions need.
@@ -150,6 +157,9 @@ type handler struct {
 type runningCall struct {
 	cancel    context.CancelFunc
 	cancelled bool
+	// session and act name the message a running send makes; act is empty
+	// for a read.
+	session, act string
 }
 
 // Set owns the voice functions and their active calls.
@@ -161,8 +171,6 @@ type Set struct {
 	calls        map[string]*runningCall
 	clock        func() time.Time
 	actNumbers   map[string]int
-	exchangeActs map[exchangeKey]int
-	hourActs     []time.Time
 	sending      int
 	acts         []Act
 	actHooks     map[string]ActHooks
@@ -171,6 +179,9 @@ type Set struct {
 	actRunning   bool
 	actAfter     func(time.Duration) <-chan time.Time
 	actConfig    *Config
+	// undone holds, by session and then act, the undo whose destructive call
+	// took the act back, whatever its record says.
+	undone map[string]map[string]string
 }
 
 // New returns the S1 read functions configured with their dependencies.
@@ -180,7 +191,7 @@ func New(cfg *Config) *Set {
 	}
 	set := &Set{
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
-		actNumbers: make(map[string]int), exchangeActs: make(map[exchangeKey]int),
+		actNumbers: make(map[string]int), undone: make(map[string]map[string]string),
 		actHooks: make(map[string]ActHooks), actCancelled: make(map[string]bool),
 		actAfter:  time.After,
 		clock:     cfg.Clock,
@@ -292,12 +303,6 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 	}
 	if handler.function.Writes {
 		call.act = s.nextAct(call.SessionID)
-		if !s.reserveActLocked(call.SessionID, call.Exchange) {
-			result := refusedResult("The act limit is five per exchange and thirty per hour.")
-			result = s.recordRejected(&call, result)
-			s.mu.Unlock()
-			return result
-		}
 	}
 	if preparation != nil {
 		result := s.recordRejected(&call, *preparation)
@@ -322,7 +327,7 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		return result
 	}
 	callCtx, cancel := context.WithCancel(ctx)
-	running := &runningCall{cancel: cancel}
+	running := &runningCall{cancel: cancel, session: call.SessionID, act: call.act}
 	s.calls[call.ID] = running
 	s.mu.Unlock()
 
@@ -370,7 +375,8 @@ func (s *Set) refuseDuplicateLocked(call *Call, writes bool) Result {
 	return result
 }
 
-// recordRejected retains attempts that did not reach the held-write queue.
+// recordRejected retains attempts that did not reach the held-write queue,
+// with the result's reason.
 func (s *Set) recordRejected(call *Call, result Result) Result {
 	if call.SessionID == "" || s.actConfig.Store == nil {
 		return result
@@ -386,7 +392,7 @@ func (s *Set) recordRejected(call *Call, result Result) Result {
 	arguments := string(call.Args)
 	_, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{
 		SessionID: call.SessionID, Exchange: call.Exchange, At: at, Kind: kind,
-		Name: call.Name, Act: call.act, Status: string(result.Status), Arguments: &arguments,
+		Name: call.Name, Act: call.act, Status: string(result.Status), Reason: result.reason, Arguments: &arguments,
 	})
 	if err != nil {
 		return errorResult(err)
@@ -395,6 +401,78 @@ func (s *Set) recordRejected(call *Call, result Result) Result {
 		return errorResult(errors.New("the refused write was not recorded"))
 	}
 	return result
+}
+
+// machineCode is a backend's error code the record keeps: Dispatch's codes
+// are upper snake case (NOT_FOUND, PARENT_STATUS_CONFLICT).
+var machineCode = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
+
+// remoteError is an error that call (such as "the Dispatch write") to
+// another service returned. Its text is the error's own, for the voice; the
+// record keeps remoteReason of it.
+type remoteError struct {
+	call string
+	err  error
+}
+
+func (e *remoteError) Error() string { return e.err.Error() }
+func (e *remoteError) Unwrap() error { return e.err }
+
+// remote marks err as returned by call to another service; nil stays nil.
+func remote(call string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &remoteError{call: call, err: err}
+}
+
+// remoteReason is what the record keeps of err, which call to another
+// service returned. Of a Dispatch or Envoy answer it keeps a fixed
+// description, the HTTP status, and the code when that is a machine code; of
+// an error the Dispatch client defines, that error's fixed text; of any other
+// failure only that call failed. A service's own text, and an HTTP client's
+// error, can quote what the service answered or was sent, a credential among
+// it, so none is kept.
+func remoteReason(call string, err error) string {
+	var refusal *dispatch.Refusal
+	var answer *dispatch.APIError
+	var listener *envoy.ListenerError
+	switch {
+	case errors.As(err, &refusal):
+		return "Dispatch refused the write" + httpDetail(refusal.Status, refusal.Code)
+	case errors.As(err, &answer):
+		return "the Dispatch " + answer.Route + " request failed" + httpDetail(answer.Status, answer.Code)
+	case errors.As(err, &listener):
+		return "the Envoy request failed" + httpDetail(listener.Status, listener.Reason)
+	case errors.Is(err, dispatch.ErrUnreachable):
+		return "Dispatch did not answer"
+	}
+	for _, defined := range []error{dispatch.ErrAssigned, dispatch.ErrRecipientUnconfirmed, dispatch.ErrNoActor, dispatch.ErrBadIssueKey} {
+		if errors.Is(err, defined) {
+			return defined.Error()
+		}
+	}
+	return call + " failed"
+}
+
+// actReason is what the record keeps of a held act's failure: remoteReason
+// of an error a call to another service returned (each such call in
+// executeAct and executeUndo is marked with remote), and the text of any
+// other, which the function set wrote: a check of the act, or the voice
+// record's own error.
+func actReason(err error) string {
+	var failed *remoteError
+	if errors.As(err, &failed) {
+		return remoteReason(failed.call, failed.err)
+	}
+	return err.Error()
+}
+
+func httpDetail(status int, code string) string {
+	if machineCode.MatchString(code) {
+		return fmt.Sprintf(" (HTTP %d, %s)", status, code)
+	}
+	return fmt.Sprintf(" (HTTP %d)", status)
 }
 
 // Heard reports a room word with its capture time to the active act.

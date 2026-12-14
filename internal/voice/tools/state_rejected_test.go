@@ -11,7 +11,7 @@ import (
 )
 
 func TestRejectedAsksDoNotAppearAsPendingReplies(t *testing.T) {
-	for _, mode := range []string{"validation", "rate-limit", "unreachable", "cancelled"} {
+	for _, mode := range []string{"validation", "unreachable", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
 			store, err := storage.NewSQLiteStore(t.TempDir() + "/voice.db")
 			if err != nil {
@@ -45,12 +45,6 @@ func TestRejectedAsksDoNotAppearAsPendingReplies(t *testing.T) {
 			switch mode {
 			case "validation":
 				call.Args = json.RawMessage(`{"target":"","text":"not delivered"}`)
-			case "rate-limit":
-				for i := range 5 {
-					if result := set.Run(ctx, agentCall("tell_agent", "worker", "limit setup", 101)); result.Status != StatusOK {
-						t.Fatalf("limit setup %d: %+v", i, result)
-					}
-				}
 			case "unreachable":
 				agents.err = &envoy.ListenerError{Status: 503}
 				want = StatusUnreachable

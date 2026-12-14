@@ -473,7 +473,7 @@ func TestOpenAPISpecDocumentsTheVoiceRecord(t *testing.T) {
 	for list, fields := range map[string][]string{
 		"uncertain": {"text", "held"},
 		"writes":    {"act", "status", "reason", "target", "link", "arguments", "left_the_unit"},
-		"messages":  {"act", "status", "target", "arguments", "left_the_unit", "replies"},
+		"messages":  {"act", "status", "reason", "target", "arguments", "left_the_unit", "replies"},
 		"calls":     {"name", "status"},
 	} {
 		properties, _ := dig(t, exchange, list, "items", "properties").(map[string]any)
@@ -703,19 +703,11 @@ func TestRefusedWritesKeepSuppliedArguments(t *testing.T) {
 	if bad.Status != tools.StatusRefused {
 		t.Fatalf("validation control: %+v", bad)
 	}
-	for i := range 5 {
-		result := set.Run(context.Background(), tools.Call{ID: fmt.Sprintf("limited-%d", i), Name: "comment",
-			Args:      json.RawMessage(`{"issue":"INFRA-9","body":"safe"}`),
-			SessionID: recordSession, Exchange: 51, At: recordStart})
-		if result.Status != tools.StatusHeld {
-			t.Fatalf("limit setup %d: %+v", i, result)
-		}
-	}
-	limited := set.Run(context.Background(), tools.Call{ID: "over-limit", Name: "comment",
-		Args:      json.RawMessage(`{"issue":"INFRA-9","body":"` + secret + `"}`),
+	missing := set.Run(context.Background(), tools.Call{ID: "missing-issue", Name: "comment",
+		Args:      json.RawMessage(`{"issue":"","body":"` + secret + `"}`),
 		SessionID: recordSession, Exchange: 51, At: recordStart})
-	if limited.Status != tools.StatusRefused {
-		t.Fatalf("rate-limit control: %+v", limited)
+	if missing.Status != tools.StatusRefused {
+		t.Fatalf("missing-issue control: %+v", missing)
 	}
 	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
 	encoded, err := json.Marshal(page)
@@ -736,7 +728,7 @@ func TestRefusedWritesKeepSuppliedArguments(t *testing.T) {
 		}
 	}
 	if refused != 2 {
-		t.Fatalf("got %d refused writes, want validation and rate-limit refusals", refused)
+		t.Fatalf("got %d refused writes, want the file_issue and comment validation refusals", refused)
 	}
 }
 
@@ -776,13 +768,12 @@ func TestAgentMessageArgumentsReachTheRecordPageEvenWhenRefused(t *testing.T) {
 			t.Fatalf("%s = %+v, want %s", tc.name, result, tc.status)
 		}
 	}
-	for i := range 6 {
-		result := set.Run(context.Background(), tools.Call{ID: fmt.Sprintf("rate-%d", i), Name: "tell_agent",
-			Args:      json.RawMessage(`{"target":"worker","text":"rate test"}`),
-			SessionID: recordSession, Exchange: 70, At: recordStart})
-		if i < 5 && result.Status != tools.StatusOK || i == 5 && result.Status != tools.StatusRefused {
-			t.Fatalf("rate control %d: %+v", i, result)
-		}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if result := set.Run(cancelled, tools.Call{ID: "cancelled", Name: "tell_agent",
+		Args:      json.RawMessage(`{"target":"worker","text":"cancelled before sending"}`),
+		SessionID: recordSession, Exchange: 70, At: recordStart}); result.Status != tools.StatusCancelled {
+		t.Fatalf("cancelled control: %+v", result)
 	}
 	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
 	encoded, err := json.Marshal(page)
@@ -798,10 +789,10 @@ func TestAgentMessageArgumentsReachTheRecordPageEvenWhenRefused(t *testing.T) {
 			}
 		}
 	}
-	if len(got) != 9 {
-		t.Fatalf("got %d message argument records, want 9: %#v", len(got), got)
+	if len(got) != 4 {
+		t.Fatalf("got %d message argument records, want 4: %#v", len(got), got)
 	}
-	var rateRefusals int
+	var cancelledRows int
 	for _, row := range got {
 		var args map[string]any
 		if err := json.Unmarshal([]byte(row["arguments"].(string)), &args); err != nil {
@@ -810,9 +801,9 @@ func TestAgentMessageArgumentsReachTheRecordPageEvenWhenRefused(t *testing.T) {
 		if row["name"] == "ask_agent" && row["status"] == "ok" && args["text"] != " check agent-secret-498 " {
 			t.Errorf("agent arguments changed: %#v", args)
 		}
-		if args["text"] == "rate test" {
-			if row["status"] == "refused" && args["target"] == "worker" {
-				rateRefusals++
+		if args["text"] == "cancelled before sending" {
+			if row["status"] == "cancelled" && args["target"] == "worker" {
+				cancelledRows++
 			}
 			continue
 		}
@@ -821,7 +812,179 @@ func TestAgentMessageArgumentsReachTheRecordPageEvenWhenRefused(t *testing.T) {
 			t.Errorf("message arguments or status lost: %#v", row)
 		}
 	}
-	if rateRefusals != 1 {
-		t.Fatalf("rate-limited agent message arguments not recorded: %#v", got)
+	if cancelledRows != 1 {
+		t.Fatalf("arguments of an agent message cancelled before sending not recorded: %#v", got)
+	}
+}
+
+// blockingAgents holds each send until release is closed, and says on
+// entered when one arrived.
+type blockingAgents struct {
+	recordArgumentAgents
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (a blockingAgents) Send(ctx context.Context, r *envoy.SendRequest) (envoy.SendResult, error) {
+	a.entered <- struct{}{}
+	<-a.release
+	return a.recordArgumentAgents.Send(ctx, r)
+}
+
+// TestARejectedMessageShowsItsReasonInTheRecordPage is Sol's probe of PR
+// #269: a tell_agent whose call ID is still sending is refused, and the page
+// shows that row's reason; so does a message refused for its missing text.
+// The message that was sent shows none.
+func TestARejectedMessageShowsItsReasonInTheRecordPage(t *testing.T) {
+	store := voiceRecordStore(t, "")
+	agents := blockingAgents{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	set := tools.New(&tools.Config{Store: store, Agents: agents})
+	first := tools.Call{ID: "same", Name: "tell_agent", Args: json.RawMessage(`{"target":"worker","text":"first"}`), SessionID: recordSession, Exchange: 80, At: recordStart}
+	done := make(chan tools.Result, 1)
+	go func() { done <- set.Run(context.Background(), first) }()
+	select {
+	case <-agents.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first message never reached Envoy")
+	}
+	duplicate := first
+	duplicate.Args = json.RawMessage(`{"target":"worker","text":"second"}`)
+	if got := set.Run(context.Background(), duplicate); got.Status != tools.StatusRefused {
+		t.Fatalf("duplicate call ID: %+v", got)
+	}
+	close(agents.release)
+	if got := <-done; got.Status != tools.StatusOK {
+		t.Fatalf("first message: %+v", got)
+	}
+	if got := set.Run(context.Background(), tools.Call{ID: "empty", Name: "tell_agent", Args: json.RawMessage(`{"target":"worker","text":""}`), SessionID: recordSession, Exchange: 81, At: recordStart}); got.Status != tools.StatusRefused {
+		t.Fatalf("message without text: %+v", got)
+	}
+	reasons := map[string]any{}
+	for _, entry := range voiceRecordPage(t, getVoiceRecord(t, store, recordSession)) {
+		exchange := entry.(map[string]any)
+		for _, value := range exchange["messages"].([]any) {
+			row := value.(map[string]any)
+			reasons[fmt.Sprintf("%v %v", exchange["exchange"], row["status"])] = row["reason"]
+		}
+	}
+	want := map[string]any{
+		"80 ok":      nil,
+		"80 refused": "A function call with this ID is already running.",
+		"81 refused": "A target and request text are required.",
+	}
+	for key, reason := range want {
+		if got, found := reasons[key]; !found || got != reason {
+			t.Errorf("message row %s: reason %#v, want %#v (rows: %#v)", key, got, reason, reasons)
+		}
+	}
+}
+
+// TestABackendCodeThatEchoesTheCredentialNeverReachesTheRecordPage is Sol's
+// probe of PR #269: Dispatch's people lookup answers 400 with a code that
+// echoes the request's Authorization header, so the ask is rejected. The page
+// shows its reason as a fixed description and the HTTP status, without the
+// code, and with the code when it is a machine code.
+func TestABackendCodeThatEchoesTheCredentialNeverReachesTheRecordPage(t *testing.T) {
+	const credential = "synthetic-review269-credential-never-in-arguments"
+	for _, tc := range []struct{ name, code, want string }{
+		{"code echoes the credential", "", "the Dispatch people request failed (HTTP 400)"},
+		{"machine code", "BAD_QUERY", "the Dispatch people request failed (HTTP 400, BAD_QUERY)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				code := tc.code
+				if code == "" {
+					code = "backend detail: " + r.Header.Get("Authorization")
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "error": "private marker " + r.Header.Get("Authorization")})
+			}))
+			defer server.Close()
+			client, err := dispatch.NewClient(server.URL, credential, server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := voiceRecordStore(t, "")
+			set := tools.New(&tools.Config{Records: client, Writer: client, Store: store})
+			if got := set.Run(context.Background(), tools.Call{ID: "ask", Name: "ask_person", Args: json.RawMessage(`{"issue":"SMOKE-1","person":"Sami","question":"Is it ready?"}`), SessionID: recordSession, Exchange: 90, At: recordStart}); got.Status != tools.StatusError {
+				t.Fatalf("ask_person: %+v", got)
+			}
+			page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+			encoded, err := json.Marshal(page)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(encoded), credential) || strings.Contains(string(encoded), "private marker") {
+				t.Fatalf("the page holds the backend's text: %s", encoded)
+			}
+			var reason any
+			for _, entry := range page {
+				exchange := entry.(map[string]any)
+				if exchange["exchange"] == float64(90) {
+					reason = exchange["writes"].([]any)[0].(map[string]any)["reason"]
+				}
+			}
+			if reason != tc.want {
+				t.Fatalf("the rejected ask's reason %#v, want %q", reason, tc.want)
+			}
+		})
+	}
+}
+
+// TestAMalformedEnvoyRedirectNeverReachesTheRecordPage is Sol's second-round
+// probe of PR #269: Envoy answers a tell_agent with a 307 whose Location
+// header does not parse, so the HTTP client's error quotes that header. The
+// stored and exported reason says only that the Envoy send failed. The
+// control, a 403 with code NOT_ALLOWED, keeps its status and code. The voice
+// is still told the error as it came.
+func TestAMalformedEnvoyRedirectNeverReachesTheRecordPage(t *testing.T) {
+	const marker = "private-backend-detail"
+	for _, tc := range []struct{ name, location, want string }{
+		{"refusal", "", "the Envoy request failed (HTTP 403, NOT_ALLOWED)"},
+		{"malformed redirect", "http://[" + marker, "the Envoy send failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.location != "" {
+					w.Header().Set("Location", tc.location)
+					w.WriteHeader(http.StatusTemporaryRedirect)
+					return
+				}
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": marker, "reason": "NOT_ALLOWED"})
+			}))
+			defer backend.Close()
+			listener, err := envoy.NewListener(backend.URL, backend.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := voiceRecordStore(t, "")
+			set := tools.New(&tools.Config{Agents: &envoy.Session{Listener: listener}, Store: store})
+			got := set.Run(context.Background(), tools.Call{ID: "send", Name: "tell_agent", Args: json.RawMessage(`{"target":"worker","text":"check the build"}`), SessionID: recordSession, Exchange: 93, At: recordStart})
+			if (got.Status != tools.StatusUnreachable && got.Status != tools.StatusRefused) || !strings.Contains(got.Output, marker) {
+				t.Fatalf("control: the voice was not told the error as it came: %+v", got)
+			}
+			rows, err := store.VoiceItems(recordSession)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stored *storage.VoiceItem
+			for i := range rows {
+				if rows[i].Exchange == 93 {
+					stored = &rows[i]
+				}
+			}
+			if stored == nil || stored.Reason != tc.want {
+				t.Fatalf("the stored message row %+v, want reason %q", stored, tc.want)
+			}
+			page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+			encoded, err := json.Marshal(page)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(encoded), marker) {
+				t.Fatalf("the page holds the backend's text: %s", encoded)
+			}
+		})
 	}
 }

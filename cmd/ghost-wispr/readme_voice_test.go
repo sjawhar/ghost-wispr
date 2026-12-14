@@ -59,7 +59,6 @@ func TestReadmeStatesVoiceConsent(t *testing.T) {
 		"Before each Dispatch write or undo, Wispr speaks one sentence saying what it will do and where,",
 		"without reading the content, then waits 10 seconds from the end of the sentence.",
 		"A pause or light hold cancels a waiting write without speaking.",
-		"The limit is five sends, writes and undos combined per exchange, and 30 per hour.",
 		// R8: an ask waits on the person the room chose, and a new issue goes to nobody.
 		"For an ask, the Pi resolves the person's name or email against Dispatch's people directory.",
 		"It sends the matched person's directory email as the ask's recipient. The ask waits on that person,",

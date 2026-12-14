@@ -187,6 +187,29 @@ func TestBothModelsAreToldToWriteWithoutConfirmation(t *testing.T) {
 	}
 }
 
+// TestBothModelsAreToldToSayARefusedWriteWasNotDone: in INFRA-7459's live write check of session
+// 20261214031148 an undo was refused, and the voice told the room "Okay." and never said the undo
+// was not done.
+func TestBothModelsAreToldToSayARefusedWriteWasNotDone(t *testing.T) {
+	for _, functions := range [][]tools.Function{{function("comment")}, {function("undo")}} {
+		conversation, _, start, _ := open(t, functions...)
+		for _, tc := range []struct{ name, prompt string }{
+			{"live", start.Session.Instructions},
+			{"backend", start.Session.Delegation.Responses.Instructions},
+		} {
+			for _, want := range []string{
+				"Do not say that a write or undo is under way: the read-back says so.",
+				"If a write or undo is refused or fails, tell the room in one sentence that it was not done, and why.",
+			} {
+				if !strings.Contains(tc.prompt, want) {
+					t.Errorf("%s instructions with %s lack %q:\n%s", tc.name, functions[0].Name, want, tc.prompt)
+				}
+			}
+		}
+		closeConversation(t, conversation)
+	}
+}
+
 func TestACommentOnlyBackendGetsWriteGuidance(t *testing.T) {
 	conversation, _, start, _ := open(t, function("comment"))
 	defer closeConversation(t, conversation)
