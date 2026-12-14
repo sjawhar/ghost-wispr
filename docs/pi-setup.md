@@ -1794,7 +1794,8 @@ times, with the same credential.
    "Wispr, name twenty different fruits, one after another." Each starts with "Wispr," (the voice
    speaks only when called). The command plays them in name order, and from the first again after
    the last, and a question played twice repeats its answer's words, which are then not measured:
-   make enough that none plays twice. These forty cover ten minutes of answers:
+   make enough that none plays twice. Start with these forty; answer lengths vary, so check the
+   measured duration and the report's repeated-question notes:
 
    ```text
    Wispr, name twenty different fruits, one after another.
@@ -1870,11 +1871,16 @@ times, with the same credential.
    transcript splits across deltas (" raind", "rops,") is one word, from its first delta's
    `start_ms` to its last's `end_ms`. A word's end offset is where its audio ends less its
    `end_ms`, and its start offset where its audio starts less its `start_ms`, both counted on the
-   stream GPT-Live sends, every delta of it, never on what the speaker played. The report gives
-   the words measured and the speeches they came from, the largest end offset and the smallest
-   start offset with medians and 90th percentiles, each half of the session apart, the longest
-   run with no loud frame inside one answer against Z (2 s), each answer that the voice split
-   into two speeches, with its quiet run, and each question that played more than once. It passes
+   stream GPT-Live sends, every delta of it, never on what the speaker played. For each answer and
+   speech, and across answers, the report gives measured/available counts for the first five,
+   last five, middle and first word after a pause of at least 1,500 ms with no loud frame. Available
+   means words whisper-1 returned, including the excluded first word of each region; it does not
+   count words whisper-1 missed. First and last groups overlap when fewer than ten words are
+   available, and the middle excludes both. A group with no available words reads 0/0.
+   The report also gives the largest end offset and the smallest start offset with medians and 90th
+   percentiles, each half of the session apart, the longest run with no loud frame inside one
+   answer against Z (2 s), each answer the voice split into two speeches, and each question played
+   more than once. It passes
    when at least 200 words were measured, every end offset is at most `-window-end-ms` (2000)
    less 300 ms and every start offset at least `-window-start-ms` (600) plus 50 ms. Before the
    verdict it runs its controls: the same words moved past each bound must fail the same check
@@ -1885,9 +1891,15 @@ times, with the same credential.
    (the verdict names the count) or a run that stopped early reads UNKNOWN. A word outside the
    window, or a voice whose count of the stream differs from the command's own, reads FAIL.
 
-Post the report on dispatch://INFRA-7459. A word end later than 1,700 ms, a start earlier than
-650 ms or a quiet run inside one answer longer than 1,700 ms moves the window's bounds (B, its
-start, or Z) before the delivery change merges.
+Post the report on dispatch://INFRA-7459. A PASS is a result on the measured sample, not evidence
+for an uncovered answer or position when choosing B or the window start. The verdict says
+`PASS (sample; ...)` and lists answers or speeches with zero measured words, aggregate position
+groups with zero measured words, and per-answer or per-speech groups that have available words
+but none measured and are covered elsewhere. When a group is uncovered overall, its local counts
+are still in the report. A 0/0 group is listed in the counts and, when aggregate, in the verdict.
+A word end later than 1,700 ms, a start earlier than 650 ms or a quiet run inside one answer longer
+than 1,700 ms moves the window's bounds (B, its start, or Z) before the delivery
+change merges.
 
 ## Turn on the meeting voice
 

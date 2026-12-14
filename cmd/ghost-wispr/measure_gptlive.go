@@ -899,6 +899,14 @@ type timelineWord struct {
 	endOff, startOff         int64
 }
 
+// coverageWord is a word returned by whisper-1, including those excluded from
+// the measurement. end is on the primary sample clock.
+type coverageWord struct {
+	end      int64
+	speech   int
+	measured bool
+}
+
 // timelineReport is a run's report: its lines, its verdict, and the numbers they give.
 type timelineReport struct {
 	lines                []string
@@ -946,10 +954,11 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 		span    timelineSpan
 		words   []whisperWord
 		matched int
+		speech  int
 	}
 	var regions []region
 	var refused []string
-	for _, sp := range speeches {
+	for speech, sp := range speeches {
 		span := timelineSpan{max(0, sp.firstLoud-timelineRegionPad), min(r.n, sp.lastLoudEnd+timelineRegionPad)}
 		audio := make([]byte, 2*(span.end-span.start))
 		if _, err := pcm.ReadAt(audio, 2*span.start); err != nil {
@@ -961,7 +970,7 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 			refused = append(refused, err.Error())
 			continue
 		}
-		regions = append(regions, region{span: span, words: heard})
+		regions = append(regions, region{span: span, words: heard, speech: speech})
 	}
 	// A word is measured only when its text occurs once in the whole transcript and once in
 	// whisper-1's words for the run: then the two can be nothing but each other, whatever
@@ -984,6 +993,7 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 		match[p.heard] = p.said
 	}
 	var words []timelineWord
+	var coverage []coverageWord
 	untimed, next := 0, 0
 	for k := range regions {
 		rg := &regions[k]
@@ -991,6 +1001,9 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 		for i, hw := range rg.words {
 			m, ok := match[next]
 			next++
+			coverage = append(coverage, coverageWord{
+				end: int64(math.Round((baseMS + hw.End*1000) * timelineRate / 1000)), speech: rg.speech,
+			})
 			// whisper-1 puts a region's leading silence into its first word.
 			if !ok || i == 0 {
 				continue
@@ -1006,10 +1019,12 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 				startOff: int64(math.Round(start - float64(said[m].startMS))),
 			})
 			rg.matched++
+			coverage[len(coverage)-1].measured = true
 		}
 	}
 	rep.words, rep.regions = len(words), len(regions)
 	rep.printf("gptlive-timeline: %d questions, %.1f s of answer audio; %d words measured in %d regions", len(r.questions), float64(answers.audio)/timelineRate, len(words), len(regions))
+	uncovered := reportTimelineCoverage(rep, r.questions, coverage, loud, len(speeches))
 	rep.printf("matching: %d transcript words and %d whisper-1 words; %d occur once in each, %d of them dropped as out of order; no other word is measured", len(said), len(heardNorms), len(pairs)+crossed, crossed)
 	if untimed > 0 {
 		rep.printf("NOTE: %d words that occur once in each have a delta with no start_ms or end_ms, and are not measured", untimed)
@@ -1115,7 +1130,11 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 	case why != "":
 		rep.verdict = "FAIL: " + why
 	default:
-		rep.verdict = fmt.Sprintf("PASS: %d words, every end offset at most %d ms and every start offset at least %d ms", len(words), window.endLimit, window.startLimit)
+		if uncovered != "" {
+			rep.verdict = fmt.Sprintf("PASS (sample; %s): %d words, every end offset at most %d ms and every start offset at least %d ms", uncovered, len(words), window.endLimit, window.startLimit)
+		} else {
+			rep.verdict = fmt.Sprintf("PASS: %d words, every end offset at most %d ms and every start offset at least %d ms", len(words), window.endLimit, window.startLimit)
+		}
 	}
 	return rep
 }
@@ -1436,4 +1455,161 @@ func insertControl(ctx context.Context, w *whisperClient, audio []byte, before [
 		return fmt.Sprintf("matched %d words before the zeros and %d after", nBefore, nAfter), false
 	}
 	return fmt.Sprintf("%d words before moved at most %.0f ms, %d words after moved %.0f to %.0f ms", nBefore, worstBefore, nAfter, lowAfter, highAfter), ok
+}
+
+// coverageCount counts all whisper-1 words available at a position, including
+// region-first words, untimed words and words excluded by identity matching.
+type coverageCount struct{ measured, available int }
+
+func (c *coverageCount) add(measured bool) {
+	c.available++
+	if measured {
+		c.measured++
+	}
+}
+
+type coveragePositions struct {
+	total, first, last, pause, middle coverageCount
+}
+
+func (c *coveragePositions) add(words []coverageWord, indices []int, afterPause []bool) {
+	for pos, index := range indices {
+		measured := words[index].measured
+		c.total.add(measured)
+		if pos < 5 {
+			c.first.add(measured)
+		}
+		if pos >= len(indices)-5 {
+			c.last.add(measured)
+		}
+		if pos >= 5 && pos < len(indices)-5 {
+			c.middle.add(measured)
+		}
+		if afterPause[index] {
+			c.pause.add(measured)
+		}
+	}
+}
+
+func (c *coveragePositions) line() string {
+	return fmt.Sprintf("%d/%d measured; first 5: %d/%d; last 5: %d/%d; after pause: %d/%d; middle: %d/%d",
+		c.total.measured, c.total.available, c.first.measured, c.first.available,
+		c.last.measured, c.last.available, c.pause.measured, c.pause.available,
+		c.middle.measured, c.middle.available)
+}
+
+// emptyAvailable names groups with words available but none measured. An
+// absent group (0/0) is shown in the report and in the aggregate verdict.
+func (c *coveragePositions) emptyAvailable(prefix string) []string {
+	var missing []string
+	for _, group := range []struct {
+		name  string
+		count coverageCount
+	}{{"first 5", c.first}, {"last 5", c.last}, {"after pause", c.pause}, {"middle", c.middle}} {
+		if group.count.available > 0 && group.count.measured == 0 {
+			missing = append(missing, prefix+":"+group.name)
+		}
+	}
+	return missing
+}
+
+// reportTimelineCoverage reports the sample selected by identity matching.
+// Available means words returned by whisper-1, not all words actually spoken.
+// First and last groups overlap for answers shorter than ten words; middle is
+// everything outside both. An after-pause word is the first whisper word whose
+// end follows the resumed loud frame after at least 1.5 seconds without a loud
+// frame inside the same answer. This threshold includes the measured 1.5-second
+// in-answer pause in the probe; it is independent of the speech split Z.
+func reportTimelineCoverage(rep *timelineReport, questions []timelineQuestion, words []coverageWord, loud []timelineSpan, speeches int) string {
+	answers := make([][]int, len(questions))
+	bySpeech := make([][]int, speeches)
+	var unassigned int
+	for i, word := range words {
+		answer := sort.Search(len(questions), func(j int) bool { return questions[j].start >= word.end }) - 1
+		if answer < 0 {
+			unassigned++
+		} else {
+			answers[answer] = append(answers[answer], i)
+		}
+		if word.speech >= 0 && word.speech < len(bySpeech) {
+			bySpeech[word.speech] = append(bySpeech[word.speech], i)
+		}
+	}
+	afterPause := make([]bool, len(words))
+	for i := 1; i < len(loud); i++ {
+		if loud[i].start-loud[i-1].end < 1500*timelineRate/1000 {
+			continue
+		}
+		before := sort.Search(len(questions), func(j int) bool { return questions[j].start > loud[i-1].end }) - 1
+		after := sort.Search(len(questions), func(j int) bool { return questions[j].start > loud[i].start }) - 1
+		if before < 0 || before != after {
+			continue
+		}
+		for _, index := range answers[after] {
+			if words[index].end > loud[i].start {
+				afterPause[index] = true
+				break
+			}
+		}
+	}
+	var total coveragePositions
+	var emptyAnswers, emptySpeeches, emptyPositions []string
+	for i, indices := range answers {
+		var positions coveragePositions
+		positions.add(words, indices, afterPause)
+		total.add(words, indices, afterPause)
+		rep.printf("coverage answer %d (%s): %s", i+1, questions[i].name, positions.line())
+		if positions.total.measured == 0 {
+			emptyAnswers = append(emptyAnswers, fmt.Sprint(i+1))
+		} else {
+			emptyPositions = append(emptyPositions, positions.emptyAvailable(fmt.Sprintf("answer %d", i+1))...)
+		}
+	}
+	for i, indices := range bySpeech {
+		var positions coveragePositions
+		positions.add(words, indices, afterPause)
+		rep.printf("coverage speech %d: %s", i+1, positions.line())
+		if positions.total.measured == 0 {
+			emptySpeeches = append(emptySpeeches, fmt.Sprint(i+1))
+		} else {
+			emptyPositions = append(emptyPositions, positions.emptyAvailable(fmt.Sprintf("speech %d", i+1))...)
+		}
+	}
+	rep.printf("coverage positions across answers (after pause >= 1500 ms): %s; %d words unassigned to an answer", total.line(), unassigned)
+	var missing []string
+	for _, group := range []struct {
+		name  string
+		count coverageCount
+	}{{"first 5", total.first}, {"last 5", total.last}, {"after pause", total.pause}, {"middle", total.middle}} {
+		if group.count.measured == 0 {
+			missing = append(missing, group.name)
+		}
+	}
+	// An aggregate empty group already describes every local instance. Keep
+	// local details for the groups that are covered elsewhere.
+	emptyPositions = slices.DeleteFunc(emptyPositions, func(position string) bool {
+		for _, group := range missing {
+			if strings.HasSuffix(position, ":"+group) {
+				return true
+			}
+		}
+		return false
+	})
+	var notes []string
+	if len(missing) > 0 {
+		notes = append(notes, "uncovered: "+strings.Join(missing, ", "))
+	}
+	if len(emptyAnswers) > 0 {
+		notes = append(notes, "uncovered answers: "+strings.Join(emptyAnswers, ", "))
+	}
+	if len(emptySpeeches) > 0 {
+		notes = append(notes, "uncovered speeches: "+strings.Join(emptySpeeches, ", "))
+	}
+	if len(emptyPositions) > 0 {
+		notes = append(notes, "uncovered positions: "+strings.Join(emptyPositions, ", "))
+	}
+	if unassigned > 0 {
+		notes = append(notes, fmt.Sprintf("%d words unassigned to answers", unassigned))
+	}
+	return strings.Join(notes, "; ")
 }

@@ -546,7 +546,7 @@ func TestARepeatedWordIsNotMeasured(t *testing.T) {
 // match.
 func TestOnlyWordsOnceInEachMeetTheMinimum(t *testing.T) {
 	for _, tc := range []struct{ mode, verdict string }{
-		{"control: 54 and 55 named apart", "PASS: 200 words"},
+		{"control: 54 and 55 named apart", "PASS (sample; uncovered answers: 7"},
 		{"control: 55 gone from both", "UNKNOWN: measured 199 words"},
 		{"one transcript the, two heard", "UNKNOWN: measured 198 words"},
 	} {
@@ -580,8 +580,8 @@ func TestOnlyWordsOnceInEachMeetTheMinimum(t *testing.T) {
 				return name, true
 			}
 			report := analyseTimeline(t.Context(), recordSynth(t, b), whisper.client(), defaultTimelineOptions())
-			if !strings.HasPrefix(report.verdict, tc.verdict) {
-				t.Fatalf("verdict %q, want %s", report.verdict, tc.verdict)
+			if !strings.HasPrefix(report.verdict, tc.verdict) || apart && report.words != 200 {
+				t.Fatalf("verdict %q, measured %d; want %s (and 200 for the control)", report.verdict, report.words, tc.verdict)
 			}
 		})
 	}
