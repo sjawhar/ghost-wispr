@@ -2452,7 +2452,8 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     follow-up was not certainly answered, or brought a `voice_wake`, `exchange_end` is a number
     alone: the follow-up's words, heard, move the end (the room's speech re-arms the quiet), from a
     time the step cannot read, so neither a late end nor a missing one there fails. A round with no
-    `first_audio` is `UNKNOWN`. A build that logs no `exchange_end`, as before GPT-Live's speech
+    `first_audio`, or whose chime cannot be identified within 400 ms of the wake, is `UNKNOWN` and
+    has no first-audio lead. A build that logs no `exchange_end`, as before GPT-Live's speech
     boundaries, gets one `NOTE` ("this build logs no exchange_end: the clips decide the window"),
     and its first-audio lead is a number alone. Each round's `NOTE` comes once the voice's rounds
     end, with its verdict. After the rounds, the step prints one `JSON:` line of every voice's rounds

@@ -3240,15 +3240,18 @@ live_sounds() {
 # at or after the question's end, a time in [END_LOW, END_HIGH], and, when a sound starts within
 # chime_ms of the wake (WAKE_MS, less lead_ms: the timing log's wake_heard, or voice_wake), which is
 # the chime, at least sound_max_ms after its onset, as the exchange step reads the speech after the
-# chime. answer_low and answer_high bound it.
+# chime. answer_low and answer_high bound it. chime_identified is true only when the same first sound
+# is certainly within the chime window; a missing or ambiguous sound cannot identify the chime.
 answer_low=
 answer_high=
+chime_identified=false
 answer_from() {
   answer_low=$2
   answer_high=$3
+  chime_identified=false
   onset_between $(($1 - lead_ms)) $(($1 - lead_ms)) $(($1 + chime_ms))
   case $? in
-    0) ;;
+    0) [[ $maybe_sound != "$found_sound" ]] || chime_identified=true ;;
     2) onset_high=${sound_on[maybe_sound]} ;;
     *) return 0 ;;
   esac
@@ -3467,7 +3470,7 @@ round_json=
 follow_up_round() {
   local engine=$1 r=$2 logged=$3 timing=$4 gap=${follow_up_gaps[$2]} label fails=${#follow_fails[@]} unknowns=${#follow_unknowns[@]}
   local rc=0 outcome=pass onset_lo=0 onset_hi=0 word_low=0 word_high=0 listen=0 to=0 ee='' ee_reason='' j=0 wake=null first_audio='' spoken_at=''
-  local question_wake=false wake_at='' heard_at='' judged=true voice_lo=0 voice_hi=0
+  local question_wake=false wake_at='' heard_at='' judged=true voice_lo=0 voice_hi=0 lead_readable=true
   local -a word=() follow=() lead=() spoken=() ended=() answer=() notes=()
   label="follow-up $engine round $((r + 1)) ($((gap / 1000)) s)"
   to=${round_until[r]}
@@ -3502,16 +3505,26 @@ follow_up_round() {
         '[inputs | select(.event == "first_audio" and .at >= $from and .at <= $to) | .at] | min // empty' <<<"$timing")
       if [[ -n $first_audio ]]; then
         voice_lo=$onset_lo voice_hi=$onset_hi
-        if [[ -n $heard_at ]]; then
-          answer_from "$heard_at" "$heard_at" "$heard_at"
-          onset_between "$answer_low" "$answer_high" "$never_ms"
-          case $? in
-            0) voice_lo=$onset_low voice_hi=$onset_high ;;
-            2) voice_lo=$onset_low voice_hi=$never_ms ;;
-          esac
+        if [[ -n $heard_at || -n $wake_at ]]; then
+          answer_from "${heard_at:-$wake_at}" "${heard_at:-$wake_at}" "${heard_at:-$wake_at}"
+          if [[ $chime_identified == true ]]; then
+            onset_between "$answer_low" "$answer_high" "$never_ms"
+            case $? in
+              0) voice_lo=$onset_low voice_hi=$onset_high ;;
+              2) voice_lo=$onset_low voice_hi=$never_ms ;;
+              *) lead_readable=false; follow_unknowns+=("$label: no voice sound after the chime, so its first sound cannot be read") ;;
+            esac
+          else
+            lead_readable=false
+            follow_unknowns+=("$label: cannot identify the chime within $chime_ms ms of the wake, so the voice's first sound cannot be read")
+          fi
         fi
-        lead=($((voice_hi >= never_ms ? -never_ms : first_audio - voice_hi)) $((first_audio - voice_lo)))
-        notes+=("first_audio $(span_text "${lead[@]}") after the voice's first sound")
+        if [[ $lead_readable == true ]]; then
+          lead=($((voice_hi >= never_ms ? -never_ms : first_audio - voice_hi)) $((first_audio - voice_lo)))
+          notes+=("first_audio $(span_text "${lead[@]}") after the voice's first sound")
+        else
+          notes+=("first_audio lead unknown")
+        fi
       else
         notes+=("first_audio none")
       fi
@@ -3604,7 +3617,7 @@ follow_up_round() {
       if [[ $logged == true ]]; then
         if [[ -z $first_audio ]]; then
           follow_unknowns+=("$label: no first_audio for the exchange in the voice timing log, so its lead on the voice's first sound cannot be read")
-        else
+        elif ((${#lead[@]} > 0)); then
           within "${lead[@]}" "$lead_min_ms" "$lead_max_ms"
           case $? in
             1) follow_fails+=("$label: first_audio came $(span_text "${lead[@]}") after the voice's first sound on the loopback, outside $lead_min_ms to $lead_max_ms ms") ;;

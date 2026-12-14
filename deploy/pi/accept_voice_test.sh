@@ -1422,7 +1422,8 @@ def follow_up_react(kind, n, start, end):
         sent = end + SESSION_START_MS if "follow-up-late-first-wake" in SCENARIO and not session else wake
         emit(kind="ws", due=sent, event={"type": "voice_wake", "session_id": ""})
         emit(kind="timing", due=wake, event="wake_heard", session_id="session-1")
-        emit(kind="sound", start=wake + 120, end=wake + 120 + wake_heard_ms(), tag="chime-%d" % n)
+        chime = 650 if "follow-up-late-chime" in SCENARIO else 120
+        emit(kind="sound", start=wake + chime, end=wake + chime + wake_heard_ms(), tag="chime-%d" % n)
         emit(kind="ws", due=max(wake + 100, sent), event={"type": "voice_exchange_started", "session_id": "session-1"})
         ack = None
         if "follow-up-ack" in SCENARIO:
@@ -1460,6 +1461,8 @@ def follow_up_answer(n, end, opens, ack=None):
     last = onset + FOLLOW_ANSWER_MS
     if opens:
         first_audio = end + 300 if early else (onset if ack is None else ack) - 100
+        if "follow-up-late-chime-early" in SCENARIO:
+            first_audio = end - 1800  # 550 ms after the wake in question-long
         emit(kind="timing", due=first_audio, tag=tag, event="first_audio", session_id="session-1", speech=speech_number(tag))
     if ack is not None:
         emit(kind="sound", start=ack, end=ack + FOLLOW_ACK_MS, tag="ack-%d" % n)
@@ -4438,7 +4441,7 @@ done
 # main's build (follow-up-main). The driver reads the speaker's recording while it records, so the
 # fake arecord writes each sound as it plays (live-render). The ack case plays the 2.5 s question, so
 # that the voice's word can come before it ends. Run and checked alone too (GW_TEST_ONLY=follow-up).
-readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent ack'
+readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent ack late-chime late-chime-early'
 run_follow_up_cases() {
   local name scenario follow_args="--step follow-up --question @question.wav --follow-up @follow-up.wav --event-timeout 10"
   for name in $follow_up_cases; do
@@ -4446,13 +4449,14 @@ run_follow_up_cases() {
       pass | dgagent) scenario=follow-up,live-render ;;
       silent) scenario=follow-up,live-render,silent ;;
       wake-late-answer) scenario=follow-up,live-render,follow-up-wake,follow-up-late-answer ;;
+      late-chime-early) scenario=follow-up,live-render,follow-up-late-chime,follow-up-late-chime-early ;;
       ack) scenario=follow-up,live-render,follow-up-ack,follow-up-late-first-wake ;;
       *) scenario=follow-up,live-render,follow-up-$name ;;
     esac
     if [[ $name == dgagent ]]; then
       # shellcheck disable=SC2086
       launch "follow-up-$name" "$scenario" '' -- $follow_args --engine dgagent
-    elif [[ $name == ack ]]; then
+    elif [[ $name == ack || $name == late-chime || $name == late-chime-early ]]; then
       # shellcheck disable=SC2086
       launch "follow-up-$name" "$scenario" '' -- ${follow_args/@question.wav/@question-long.wav}
     else
@@ -4627,6 +4631,15 @@ check_follow_up_cases() {
   follow_json follow-up-ack 'all(.engines[0].rounds[]; .outcome == "pass" and .question_wake == true and .first_audio_lead_ms[0] <= -100 and -100 <= .first_audio_lead_ms[1])'
   [[ $(awk '$1 == "ack" { ack = $3 } $1 == "answer" && ack { printf "%d ", ($3 - ack >= 1100); ack = 0 }' "$root/follow-up-ack/state/follow-ups.log" 2>/dev/null) == '1 1 1 1 ' ]] \
     || check_failed "follow-up-ack: the fake's words did not each come 1.1 s or more before their answers: $(tr '\n' '|' <"$root/follow-up-ack/state/follow-ups.log" 2>/dev/null)"
+
+  # The chime is 650 ms after the wake, beyond its 400 ms identification window. Neither a correct
+  # first_audio nor the early one 100 ms before that chime may use it as the voice's first sound.
+  for name in late-chime late-chime-early; do
+    expect_rc "follow-up-$name" 2
+    expect_no_line "follow-up-$name" 'FAIL'
+    expect_line "follow-up-$name" 'UNKNOWN: follow-up gptlive round 1 (7 s): cannot identify the chime'
+    follow_json "follow-up-$name" 'all(.engines[0].rounds[]; .outcome == "unknown" and .first_audio_lead_ms == null)'
+  done
 
   # A voice_wake for the follow-up, which holds no wake word: its answer shows no open window.
   expect_rc follow-up-wake 2
