@@ -42,7 +42,7 @@ func TestEngineChangeKeepsRecentRoomWithoutProcessingWakeTwice(t *testing.T) {
 			clock.Advance(3 * time.Minute)
 			switcher.OnTranscript(roomResult("The release budget is fifty dollars."))
 			switcher.OnTranscript(roomResult("Wispr, remember the deadline is Friday."))
-			if engineName == config.VoiceEngineGPTLive {
+			if onLoop(engineName) {
 				select {
 				case <-opened:
 				case <-time.After(2 * time.Second):
@@ -91,7 +91,7 @@ func TestEngineChangeKeepsRecentRoomWithoutProcessingWakeTwice(t *testing.T) {
 // The Supervisor's text and playback events identify its echo; the inactive
 // loop has neither. A change to GPT-Live must keep the room's words, not that echo.
 func TestEngineChangeDoesNotSeedSupervisorsEchoAsRoomSpeech(t *testing.T) {
-	for _, engineName := range []string{config.VoiceEngineTTS, config.VoiceEngineDGAgent} {
+	for _, engineName := range []string{config.VoiceEngineTTS} {
 		for _, phase := range []string{"before-switch", "after-switch", "after-switch-close"} {
 			for _, speaking := range []bool{false, true} {
 				name := engineName + "/room-repeats-answer"
@@ -193,11 +193,16 @@ func TestEngineChangeDoesNotSeedSupervisorsEchoAsRoomSpeech(t *testing.T) {
 }
 
 func TestEngineChangeDoesNotSeedClosingLoopsEchoAsRoomSpeech(t *testing.T) {
-	for _, engineName := range []string{config.VoiceEngineTTS, config.VoiceEngineDGAgent} {
+	for _, engines := range []struct{ source, other string }{
+		{config.VoiceEngineGPTLive, config.VoiceEngineTTS},
+		{config.VoiceEngineGPTLive, config.VoiceEngineDGAgent},
+		{config.VoiceEngineDGAgent, config.VoiceEngineTTS},
+		{config.VoiceEngineDGAgent, config.VoiceEngineGPTLive},
+	} {
 		for _, speaking := range []bool{false, true} {
-			name := engineName + "/room-repeats-answer"
+			name := engines.source + "-to-" + engines.other + "/room-repeats-answer"
 			if speaking {
-				name = engineName + "/answer-heard-back"
+				name = engines.source + "-to-" + engines.other + "/answer-heard-back"
 			}
 			t.Run(name, func(t *testing.T) {
 				out := audio.NewOutput(audio.OutputConfig{Open: noSpeaker})
@@ -206,7 +211,7 @@ func TestEngineChangeDoesNotSeedClosingLoopsEchoAsRoomSpeech(t *testing.T) {
 				release := sync.OnceFunc(func() { close(gate) })
 				defer release()
 				live := &historyLoopVoice{opened: make(chan *historyLoopSession, 2), closeGate: gate}
-				engine := &settableEngine{engine: config.VoiceEngineGPTLive}
+				engine := &settableEngine{engine: engines.source}
 				var link voiceLink
 				if err := startVoice(&voiceDeps{
 					output: out, tap: voice.NewTap(), link: &link,
@@ -230,13 +235,13 @@ func TestEngineChangeDoesNotSeedClosingLoopsEchoAsRoomSpeech(t *testing.T) {
 				}
 				session.send(t, &voice.TalkEvent{Kind: voice.Said, Speech: 1, Text: answer})
 				session.send(t, &voice.TalkEvent{}) // wait until the answer's text was read
-				engine.set(engineName)
+				engine.set(engines.other)
 				link.Stop("Jabra button")
 				link.OnTranscript(roomResult(answer))
 				const room = "The deadline is Friday."
 				link.OnTranscript(roomResult(room))
 				release()
-				engine.set(config.VoiceEngineGPTLive)
+				engine.set(engines.source)
 				link.OnTranscript(roomResult("Wispr, what was the deadline?"))
 				next := live.waitOpen(t)
 				counts := map[string]int{}
