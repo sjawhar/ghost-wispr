@@ -82,6 +82,38 @@ func TestStreamSendsADeltaEvery100msWithZerosBetweenQueuedAudio(t *testing.T) {
 	conn.StopStream()
 }
 
+// TestAReplyAfterTheTestClosedItsConnectionIsNoError fails if a send on a
+// connection the test's own cleanup already closed reports an error: a fake
+// answering the client's session.close (as a rig's reader does) races the
+// cleanup that closes the server's socket when the test ends, and that race
+// is the fake's, not a fault of the client. The control: a send while the
+// connection is open reaches the client.
+func TestAReplyAfterTheTestClosedItsConnectionIsNoError(t *testing.T) {
+	server := NewServer(t)
+	client, response, err := websocket.DefaultDialer.Dial(server.URL(), http.Header{"Authorization": {"Bearer access-token"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response != nil && response.Body != nil {
+		_ = response.Body.Close()
+	}
+	defer func() { _ = client.Close() }()
+	var conn *Conn
+	t.Run("the session", func(t *testing.T) {
+		conn = server.Connection(t)
+		conn.SessionClosed()
+		var e struct {
+			Type string `json:"type"`
+		}
+		if err := client.ReadJSON(&e); err != nil || e.Type != "session.closed" {
+			t.Fatalf("control: the client read %+v (%v), want session.closed", e, err)
+		}
+	})
+	// The subtest's cleanup closed the server's side; a late reply goes nowhere.
+	conn.SessionClosed()
+	conn.OutputAudio([]int16{1000})
+}
+
 func TestFunctionCallSendsArgumentJSONAsAString(t *testing.T) {
 	server := NewServer(t)
 	client, response, err := websocket.DefaultDialer.Dial(server.URL(), http.Header{"Authorization": {"Bearer access-token"}})

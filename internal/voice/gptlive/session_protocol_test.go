@@ -16,7 +16,12 @@ import (
 
 // TestResponsesLifecycleKeepsDelegationPendingThroughContinuationAndSpeech
 // runs on GPT-Live's stream: the delegated speech stays open until 2 s after
-// its last loud frame (D1), and Pending falls at that end.
+// its last loud frame (D1), and Pending falls at that end. The speech that
+// starts during the chained call's phase is that phase's; the continuation's
+// answer is its own loud audio after it is created, in the same speech. Only
+// voiced audio of the continuation's phase can be its answer (Sol's review of
+// #271, finding 2: TestAPlayingToolTailCarriesNoContinuation), so a
+// continuation with none keeps the delegation pending.
 func TestResponsesLifecycleKeepsDelegationPendingThroughContinuationAndSpeech(t *testing.T) {
 	conversation, conn, _, _ := open(t, function("dispatch_search"))
 	defer closeConversation(t, conversation)
@@ -51,6 +56,8 @@ func TestResponsesLifecycleKeepsDelegationPendingThroughContinuationAndSpeech(t 
 	conn.ResponseCompleted("delegation-1")
 	conn.Expect(t, gptlivetest.ResponseCreate)
 	conn.ResponseCreated("delegation-1", "response-3")
+	conn.QueueAudio([]int16{3000, 3000, 3000, 3000})
+	conn.WaitSent(t)
 	conn.ResponseCompleted("delegation-1")
 	if got := conversation.Pending(); got != 1 {
 		t.Fatalf("Pending during delegated speech = %d, want 1", got)

@@ -1361,12 +1361,15 @@ def react(kind, key, start, end):
 # first_audio, which the loop logs once an exchange. follow-up-end-N ends the exchange N ms after
 # the last loud frame; follow-up-early-first-audio logs first_audio as main's build does, 2 s before
 # the answer's sound; follow-up-late-answer answers a follow-up after its exchange ended, though it
-# logged that end; follow-up-no-answer answers no follow-up; follow-up-wake hears a wake in each
-# follow-up (voice_wake).
+# logged that end; follow-up-no-answer answers no follow-up, though it hears one inside its exchange:
+# the follow-up's words still continue it (internal/voice/loop.go, OnTranscript: room speech moves
+# lastRoom and re-arms the quiet), so its end moves to 10 s after their transcript, which comes
+# FOLLOW_HEARD_MS after the clip ends; follow-up-wake hears a wake in each follow-up (voice_wake).
 # follow-ups.log keeps each follow-up's times and whether it came inside the exchange, and each
 # answer's true sound, which the checks compare with what the driver read.
 FOLLOW_ONSET_MS = 800
 FOLLOW_ANSWER_MS = 1500
+FOLLOW_HEARD_MS = 500
 # After its last loud frame each answer has quiet frames, peaks of 120 (below the loud level, over
 # -50 dBFS), from FOLLOW_TAIL_MS[0] to FOLLOW_TAIL_MS[1] ms after it, as GPT-Live's stream had them up
 # to 1.9 s after its last loud frame: a driver that read the last word at -50 dBFS would read it
@@ -1398,11 +1401,18 @@ def follow_up_react(kind, n, start, end):
         exchange = voice_state(lambda s: dict(s.get("exchange", {})))
         inside = "follow-up-main" in SCENARIO or start < exchange.get("closes", 0)
         log_to("follow-ups.log", "follow-up %d %d %s" % (start, end, "inside" if inside else "after"))
-        if "follow-up-no-answer" in SCENARIO or not (inside or "follow-up-late-answer" in SCENARIO):
+        if not (inside or "follow-up-late-answer" in SCENARIO):
             return
         if exchange.get("end_tag"):
             # The follow-up continues the exchange: the end it had coming is gone.
             emit(kind="cut", tag=exchange["end_tag"], at=start, sound_end=start)
+        if "follow-up-no-answer" in SCENARIO:
+            if inside and "follow-up-main" not in SCENARIO:
+                closes = end + FOLLOW_HEARD_MS + follow_up_window()
+                tag = "heard-%d" % n
+                emit(kind="timing", due=closes, tag=tag, event="exchange_end", session_id="session-1", reason="quiet")
+                voice_state(lambda s: s.__setitem__("exchange", {"closes": closes, "end_tag": tag}))
+            return
         follow_up_answer(n, end, False)
 
 
@@ -4378,13 +4388,14 @@ done
 # main's build (follow-up-main). The driver reads the speaker's recording while it records, so the
 # fake arecord writes each sound as it plays (live-render). Run and checked alone too
 # (GW_TEST_ONLY=follow-up).
-readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake silent dgagent'
+readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent'
 run_follow_up_cases() {
   local name scenario follow_args="--step follow-up --question @question.wav --follow-up @follow-up.wav --event-timeout 10"
   for name in $follow_up_cases; do
     case $name in
       pass | dgagent) scenario=follow-up,live-render ;;
       silent) scenario=follow-up,live-render,silent ;;
+      wake-late-answer) scenario=follow-up,live-render,follow-up-wake,follow-up-late-answer ;;
       *) scenario=follow-up,live-render,follow-up-$name ;;
     esac
     if [[ $name == dgagent ]]; then
@@ -4497,12 +4508,17 @@ check_follow_up_cases() {
     follow_json "follow-up-$name" 'all(.engines[0].rounds[]; .follow_up_wake == false)'
   done
 
-  # The 7 s follow-up unanswered: the 11 s rounds show nothing, so UNKNOWN, never a pass.
+  # The 7 s follow-up heard but unanswered: the 11 s rounds show nothing, so UNKNOWN, never a pass.
+  # Its words continue the exchange, whose end then counts from them, 10 s after their transcript: the
+  # step waits for that end before the next question, and notes it, but does not judge it against the
+  # voice's last word, so it fails nothing.
   expect_rc follow-up-no-answer 2
   expect_line follow-up-no-answer "UNKNOWN: follow-up gptlive round 1 (7 s): the voice did not answer a follow-up 7 s after its last word, so the 11 s rounds cannot show a closed window"
   expect_line follow-up-no-answer "UNKNOWN: follow-up gptlive round 3 (7 s): the voice did not answer a follow-up 7 s after its last word"
   expect_no_line follow-up-no-answer 'FAIL'
   expect_no_line follow-up-no-answer 'PASS: follow-up gptlive: the voice answered'
+  follow_json follow-up-no-answer '[.engines[0].rounds[] | .outcome] == ["unknown", "pass", "unknown", "pass"]'
+  follow_json follow-up-no-answer '[.engines[0].rounds[0, 2] | .exchange_end_reason == "quiet" and .exchange_end_after_last_word_ms[0] > 10500] == [true, true]'
 
   # No sound at all: each round is UNKNOWN, and no follow-up is played.
   expect_rc follow-up-silent 2
@@ -4536,6 +4552,15 @@ check_follow_up_cases() {
   expect_rc follow-up-wake 2
   expect_line follow-up-wake 'UNKNOWN: follow-up gptlive round 1 (7 s): a voice_wake came for the follow-up, which holds no wake word, so its answer does not show the exchange still open'
   follow_json follow-up-wake '.engines[0].rounds[0].follow_up_wake == true'
+
+  # The same in an 11 s round: a false wake answered after a window that closed on time is UNKNOWN,
+  # not a window still open. The end and the first audio were in bounds, so nothing fails.
+  expect_rc follow-up-wake-late-answer 2
+  expect_line follow-up-wake-late-answer 'UNKNOWN: follow-up gptlive round 2 (11 s): a voice_wake came for the follow-up, which holds no wake word, so its answer does not show the exchange still open'
+  expect_line follow-up-wake-late-answer 'UNKNOWN: follow-up gptlive round 4 (11 s): a voice_wake came for the follow-up'
+  expect_no_line follow-up-wake-late-answer 'FAIL'
+  follow_json follow-up-wake-late-answer '[.engines[0].rounds[] | .outcome] == ["unknown", "unknown", "unknown", "unknown"] and all(.engines[0].rounds[]; .follow_up_wake == true)'
+  follow_json follow-up-wake-late-answer '[.engines[0].rounds[1, 3] | .follow_up_answer_after_clip_ms != null] == [true, true]'
 
   # --engine dgagent runs as scripted runs it: this build refuses it, UNKNOWN.
   expect_rc follow-up-dgagent 2

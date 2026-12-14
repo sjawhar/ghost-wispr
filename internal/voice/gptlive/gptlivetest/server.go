@@ -133,12 +133,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.conns <- conn
 }
 
-// Connection waits for the next client connection.
+// Connection waits for the next client connection. The test's cleanup closes
+// the server's side of it.
 func (s *Server) Connection(t testing.TB) *Conn {
 	t.Helper()
 	select {
 	case conn := <-s.conns:
-		t.Cleanup(func() { _ = conn.ws.Close() })
+		t.Cleanup(conn.closeServerSide)
 		return conn
 	case <-time.After(defaultWait):
 		t.Fatal("no connection reached the GPT-Live test server")
@@ -151,7 +152,7 @@ func (s *Server) RequireNoConnection(t testing.TB, wait time.Duration) {
 	t.Helper()
 	select {
 	case conn := <-s.conns:
-		_ = conn.ws.Close()
+		conn.closeServerSide()
 		t.Fatal("a client connected to the GPT-Live test server")
 	case <-time.After(wait):
 	}
@@ -164,6 +165,10 @@ type Conn struct {
 	events  chan ClientEvent
 	done    chan struct{}
 	writeMu sync.Mutex
+	// closed says the test closed the server's side (its cleanup, or Drop):
+	// a send after it, as a reply to the client's session.close racing the
+	// test's end, goes nowhere and is no error. Guarded by writeMu.
+	closed bool
 
 	streamMu  sync.Mutex
 	streaming bool
@@ -469,9 +474,14 @@ func (c *Conn) Done() <-chan struct{} { return c.done }
 func (c *Conn) Events() <-chan ClientEvent { return c.events }
 
 // Drop ends the connection with no session.closed, as a lost connection does.
-func (c *Conn) Drop() {
+func (c *Conn) Drop() { c.closeServerSide() }
+
+// closeServerSide closes the server's side of the connection, after which a
+// send goes nowhere.
+func (c *Conn) closeServerSide() {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	c.closed = true
 	_ = c.ws.Close()
 }
 
@@ -496,6 +506,9 @@ func (c *Conn) responseEvent(delegationID string, event any) {
 func (c *Conn) send(event any) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.closed {
+		return
+	}
 	if err := c.ws.WriteJSON(event); err != nil {
 		c.t.Errorf("GPT-Live test server write: %v", err)
 	}

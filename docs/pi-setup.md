@@ -2409,12 +2409,16 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     read L late: GPT-Live's quiet frames come up to 1.9 s after its last loud one. The step plays
     the follow-up its 7 s or 11 s after L's late bound, so at least that long after the true last
     word, and, before the next question, waits for an `exchange_end` line in the voice timing log,
-    at most 15 s after the voice's last word. Once a voice's rounds end, the step reads the whole
-    recording and judges each round, with L between its two bounds:
-    - a 7 s round passes when no `voice_wake` comes for the follow-up and a loud sound starts after
-      the follow-up ends, within `--event-timeout`: the exchange was still open. With no such
-      sound, or with a `voice_wake`, the round is `UNKNOWN`: without an open window at 7 s, a quiet
-      11 s round shows no closed one, so the step is `UNKNOWN` unless a check fails;
+    at most 15 s after the later of the voice's last word and the follow-up's end: a follow-up the
+    exchange hears moves its end, answered or not. Once a voice's rounds end, the step reads the
+    whole recording and judges each round, with L between its two bounds:
+    - a round whose follow-up brings a `voice_wake` is `UNKNOWN`, whatever follows it: the
+      follow-up holds no wake word, and a wake can open an exchange of its own, so an answer after
+      it shows neither an open window at 7 s nor one that did not close by 11 s;
+    - a 7 s round passes when a loud sound starts after the follow-up ends, within
+      `--event-timeout`: the exchange was still open. With no such sound, or one that may have
+      started before the follow-up ended, the round is `UNKNOWN`: without an open window at 7 s, a
+      quiet 11 s round shows no closed one, so the step is `UNKNOWN` unless a check fails;
     - an 11 s round passes when no loud sound starts within 15 s after the follow-up ends, and fails
       when one does: the follow-up was "heard as a follow-up 11 s after the voice's last word";
     - a round with no loud sound within `--event-timeout` of the question's end, or no 3000 ms of
@@ -2433,7 +2437,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     must lie from −500 to 100 ms: the speech's pre-roll before its first loud frame, the 80 ms device
     buffer and the capture's latency all come before the onset the step reads. An interval outside
     fails, and one across a limit is `UNKNOWN`. A round with no `exchange_end` before the next
-    question fails too: its exchange outlasted the window by 5 s or more. A round with no
+    question fails too: its exchange outlasted the window by 5 s or more. In a 7 s round whose
+    follow-up was not certainly answered, or brought a `voice_wake`, `exchange_end` is a number
+    alone: the follow-up's words, heard, move the end (the room's speech re-arms the quiet), from a
+    time the step cannot read, so neither a late end nor a missing one there fails. A round with no
     `first_audio` is `UNKNOWN`. A build that logs no `exchange_end`, as before GPT-Live's speech
     boundaries, gets one `NOTE` ("this build logs no exchange_end: the clips decide the window"),
     and its first-audio lead is a number alone. Each round's `NOTE` comes once the voice's rounds

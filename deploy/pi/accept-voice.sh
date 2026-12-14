@@ -3359,7 +3359,9 @@ round_until=()
 # gap after that word's late bound, so that the follow-up comes no earlier than the gap after the true
 # last word. A 7 s round reads the answer to the follow-up and its last word, within the event
 # timeout; an 11 s round listens follow_up_listen_ms after the follow-up ends. Each then waits for the
-# exchange to end, at most follow_up_listen_ms after the voice's last word.
+# exchange to end, at most follow_up_listen_ms after the later of the voice's last word and the
+# follow-up's end: a follow-up the exchange hears moves its end, answered or not (internal/voice/loop.go,
+# OnTranscript: room speech re-arms the quiet).
 follow_up_rounds() {
   local engine=$1 r gap listen_until last_low last_high rc
   round_state=() round_q_started=() round_q_ended=() round_q_end_early=()
@@ -3388,7 +3390,7 @@ follow_up_rounds() {
     if await_voice '' "$clip_end_early" "$clip_ended" "$listen_until"; then
       last_low=$heard_low last_high=$heard_high
     fi
-    await_exchange_end "$last_low" $((last_high + follow_up_listen_ms))
+    await_exchange_end "$last_low" $(((last_high > clip_ended ? last_high : clip_ended) + follow_up_listen_ms))
   done
   round_until[${#follow_up_gaps[@]} - 1]=$(now_ms)
 }
@@ -3412,21 +3414,27 @@ follow_lead_high=
 # interval that holds the true one.
 # - The answer: the first sound after the question, and after its chime when the question brought a
 #   voice_wake (answer_from), and its last word. An exchange still open hears a question with none.
-# - A 7 s round passes when no voice_wake comes for the follow-up and a sound starts after it ends,
-#   within the event timeout: the window is open. None, or a voice_wake, is UNKNOWN: the 11 s rounds
-#   then show no closed window.
+# - A voice_wake for the follow-up, which holds no wake word, makes the round UNKNOWN, before anything
+#   else is read from it: a wake can open an exchange of its own, so an answer after it shows neither
+#   an open 7 s window nor an 11 s one that did not close.
+# - A 7 s round passes when a sound starts after the follow-up ends, within the event timeout: the
+#   window is open. None, or one that may have started before the follow-up ended, is UNKNOWN: the
+#   11 s rounds then show no closed window.
 # - An 11 s round passes when no sound starts within follow_up_listen_ms after the follow-up ends, and
 #   fails when one does.
 # - The exchange's end: the first exchange_end of the round, less the end of the last sound before it,
 #   the voice's last word in the exchange: the answer's in an 11 s round, the answer to the follow-up's
 #   in a 7 s round, which continued the exchange. On a build that logs exchange_end it must lie within
 #   [window_min_ms, window_max_ms], and the first-audio lead, the exchange's first_audio less the
-#   answer's onset, within [lead_min_ms, lead_max_ms]; elsewhere both are numbers alone.
+#   answer's onset, within [lead_min_ms, lead_max_ms]; elsewhere both are numbers alone. In a 7 s round
+#   whose follow-up was not certainly answered, or brought a voice_wake, the end is a number alone: the
+#   follow-up's words, heard, move it (internal/voice/loop.go, OnTranscript), from a time the step
+#   cannot read, and a missing or late end there is no window fault.
 round_json=
 follow_up_round() {
   local engine=$1 r=$2 logged=$3 timing=$4 gap=${follow_up_gaps[$2]} label fails=${#follow_fails[@]} unknowns=${#follow_unknowns[@]}
   local rc=0 outcome=pass onset_lo=0 onset_hi=0 word_low=0 word_high=0 listen=0 to=0 ee='' ee_reason='' j=0 wake=null first_audio='' spoken_at=''
-  local question_wake=false wake_at=''
+  local question_wake=false wake_at='' judged=true
   local -a word=() follow=() lead=() spoken=() ended=() answer=() notes=()
   label="follow-up $engine round $((r + 1)) ($((gap / 1000)) s)"
   to=${round_until[r]}
@@ -3493,9 +3501,15 @@ follow_up_round() {
         else
           notes+=("no answer to the follow-up")
         fi
-        if [[ $wake == true ]]; then
-          follow_unknowns+=("$label: a voice_wake came for the follow-up, which holds no wake word, so its answer does not show the exchange still open")
-        elif ((rc == 2)); then
+      elif ((rc == 0)); then
+        notes+=("a voice sound began $(span_text "${answer[@]}") after the follow-up ended")
+      fi
+      if [[ $wake == true ]]; then
+        follow_unknowns+=("$label: a voice_wake came for the follow-up, which holds no wake word, so its answer does not show the exchange still open")
+        ((gap >= window_min_ms)) || judged=false
+      elif ((gap < window_min_ms)); then
+        ((rc == 0)) || judged=false
+        if ((rc == 2)); then
           follow_unknowns+=("$label: a sound starts $(span_text $((sound_on_early[maybe_sound] - round_f_ended[r])) $((sound_on[maybe_sound] - round_f_end_early[r]))) from the end of the follow-up, so whether the voice answered it after it ended is not known")
         elif ((rc == 1 && recording_end_early < to)); then
           follow_unknowns+=("$label: the recording shows the speaker only up to $((recording_end_early - round_f_ended[r])) ms after the follow-up ended, less than the $event_timeout s the voice has to answer it")
@@ -3503,8 +3517,7 @@ follow_up_round() {
           follow_unknowns+=("$label: the voice did not answer a follow-up 7 s after its last word, so the 11 s rounds cannot show a closed window")
         fi
       elif ((rc == 0)); then
-        notes+=("a voice sound began $(span_text "${answer[@]}") after the follow-up ended")
-        follow_fails+=("$label: heard as a follow-up 11 s after the voice's last word: a voice sound began $(span_text "${answer[@]}") after the follow-up ended$([[ $wake == true ]] && printf ', and a voice_wake came for it')")
+        follow_fails+=("$label: heard as a follow-up 11 s after the voice's last word: a voice sound began $(span_text "${answer[@]}") after the follow-up ended")
       elif ((round_f_ended[r] + listen > round_until[r])); then
         follow_unknowns+=("$label: the next question began $((round_until[r] - round_f_ended[r])) ms after the follow-up ended, before the $listen ms the round listens")
       else
@@ -3529,7 +3542,9 @@ follow_up_round() {
       else
         notes+=("exchange_end none")
       fi
-      if [[ $logged == true ]]; then
+      if [[ $logged == true && $judged == false ]]; then
+        notes+=("exchange_end not judged: the follow-up's words, not certainly answered, move it")
+      elif [[ $logged == true ]]; then
         if [[ -z $ee ]]; then
           follow_fails+=("$label: no exchange_end before the next question, $follow_up_listen_ms ms or more after the voice's last word: the exchange outlasted its 10 s window")
         else
@@ -3541,6 +3556,8 @@ follow_up_round() {
           ((ended[0] < follow_ee_low)) && follow_ee_low=${ended[0]}
           ((ended[1] > follow_ee_high)) && follow_ee_high=${ended[1]}
         fi
+      fi
+      if [[ $logged == true ]]; then
         if [[ -z $first_audio ]]; then
           follow_unknowns+=("$label: no first_audio for the exchange in the voice timing log, so its lead on the answer cannot be read")
         else
