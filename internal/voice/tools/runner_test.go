@@ -282,7 +282,7 @@ func TestARefusedWriteSaysSoAndRecordsTheCode(t *testing.T) {
 	r.finishSentence(t, "I could not write that")
 	receive(t, r.sounds)
 	rows, _ := r.store.VoiceItems("meeting")
-	if len(rows) != 1 || rows[0].Status != "error" || rows[0].Reason != "DENIED" {
+	if len(rows) != 1 || rows[0].Status != "error" || rows[0].Reason != "Dispatch refused the write (HTTP 403, DENIED)" {
 		t.Fatalf("rows %+v", rows)
 	}
 	if got := receive(t, r.told); !strings.Contains(got, "DENIED") {

@@ -18,6 +18,7 @@ var ErrNoAudibleEnd = errors.New("no audible end")
 
 type runningAct struct {
 	id        string
+	act       Act // the act, as undo reads what is running
 	ended     time.Time
 	pending   []time.Time
 	cancelled bool
@@ -35,24 +36,20 @@ func containsCancel(text string) bool {
 }
 
 // runActs is the only consumer of the held-write queue. It keeps ownership
-// until the outcome sentence has finished, before taking the next write.
+// until the outcome sentence has finished, before taking the next write. It
+// takes an act from the queue and makes it active in one hold of s.mu, so the
+// act is always one or the other to a reader such as undo.
 func (s *Set) runActs() {
 	for {
-		a, ok := s.dequeueAct()
+		s.mu.Lock()
+		a, ok := s.dequeueActLocked()
 		if !ok {
-			s.mu.Lock()
-			// An admission can race the empty dequeue; keep the consumer alive.
-			if len(s.acts) != 0 {
-				s.mu.Unlock()
-				continue
-			}
 			s.actRunning = false
 			s.mu.Unlock()
 			return
 		}
-		s.mu.Lock()
 		hooks := s.actHooks[a.CallID]
-		run := &runningAct{id: a.CallID, wake: make(chan struct{}, 1), cancelled: s.actCancelled[a.CallID]}
+		run := &runningAct{id: a.CallID, act: a, wake: make(chan struct{}, 1), cancelled: s.actCancelled[a.CallID]}
 		delete(s.actCancelled, a.CallID)
 		s.activeAct = run
 		s.mu.Unlock()
@@ -207,12 +204,14 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 			s.setActRow(a, string(StatusCancelled), "", "paused")
 			return
 		}
+		// The voice is told Dispatch's code as it came; the record keeps only
+		// errorReason, as a backend's code can echo what it was sent.
 		code := err.Error()
 		var refusal *dispatch.Refusal
 		if errors.As(err, &refusal) && refusal.Code != "" {
 			code = refusal.Code
 		}
-		s.setActRow(a, string(StatusError), created.Link, code)
+		s.setActRow(a, string(StatusError), created.Link, errorReason(err))
 		if h.ErrorSound != nil && ctx.Err() == nil {
 			h.ErrorSound(a.SessionID, a.ID)
 		}

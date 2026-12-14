@@ -94,6 +94,7 @@
                 <code>{message.name}</code>
                 {#if message.target}<span class="voice-target">to {message.target}</span>{/if}
                 <span class={`voice-status ${message.status}`}>{message.status}</span>
+                {#if message.reason}<span class="voice-reason">{message.reason}</span>{/if}
               </p>
               {#if message.text}<p class="voice-act-text">{message.text}</p>{/if}
               {#if message.left_the_unit}<p class="voice-left">{message.left_the_unit}</p>{/if}

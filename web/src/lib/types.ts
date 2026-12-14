@@ -324,13 +324,15 @@ export interface VoiceWrite {
 }
 
 // A message the voice sent, or tried to send, an agent, with the replies to
-// it. left_the_unit as a write's, with the Envoy event id in the link's place.
+// it. left_the_unit as a write's, with the Envoy event id in the link's place;
+// reason, as a write's, says why it was refused or failed.
 export interface VoiceMessage {
   id: number
   at: string
   act: string
   name: string
   status: string
+  reason?: string
   target: string
   text: string
   left_the_unit?: string

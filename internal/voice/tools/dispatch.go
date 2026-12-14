@@ -123,19 +123,20 @@ func jsonResult(value any) Result {
 }
 
 func errorResult(err error) Result {
-	return Result{Status: StatusError, Output: errorOutput(err)}
+	return Result{Status: StatusError, Output: errorOutput(err), reason: errorReason(err)}
 }
 
+// refusedResult refuses with message, which Ghost Wispr wrote.
 func refusedResult(message string) Result {
-	return Result{Status: StatusRefused, Output: errorOutput(errors.New(message))}
+	return Result{Status: StatusRefused, Output: errorOutput(errors.New(message)), reason: message}
 }
 
 func resultFromError(err error) Result {
 	if errors.Is(err, dispatch.ErrUnreachable) {
-		return Result{Status: StatusUnreachable, Output: errorOutput(err)}
+		return Result{Status: StatusUnreachable, Output: errorOutput(err), reason: errorReason(err)}
 	}
 	if dispatch.IsRefused(err) {
-		return Result{Status: StatusRefused, Output: errorOutput(err)}
+		return Result{Status: StatusRefused, Output: errorOutput(err), reason: errorReason(err)}
 	}
 	return errorResult(err)
 }

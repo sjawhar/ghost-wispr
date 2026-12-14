@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"regexp"
 	"sort"
 	"sync"
 	"time"
@@ -53,6 +55,9 @@ const (
 type Result struct {
 	Output string
 	Status Status
+	// reason is why a write or message was not made, as its record row
+	// keeps it: text Ghost Wispr wrote, never a backend's own (errorReason).
+	reason string
 }
 
 // Config supplies the dependencies individual functions need.
@@ -150,6 +155,9 @@ type handler struct {
 type runningCall struct {
 	cancel    context.CancelFunc
 	cancelled bool
+	// session and act name the message a running send makes; act is empty
+	// for a read.
+	session, act string
 }
 
 // Set owns the voice functions and their active calls.
@@ -169,6 +177,9 @@ type Set struct {
 	actRunning   bool
 	actAfter     func(time.Duration) <-chan time.Time
 	actConfig    *Config
+	// undone holds, by session and then act, the undo whose destructive call
+	// took the act back, whatever its record says.
+	undone map[string]map[string]string
 }
 
 // New returns the S1 read functions configured with their dependencies.
@@ -178,8 +189,8 @@ func New(cfg *Config) *Set {
 	}
 	set := &Set{
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
-		actNumbers: make(map[string]int),
-		actHooks:   make(map[string]ActHooks), actCancelled: make(map[string]bool),
+		actNumbers: make(map[string]int), undone: make(map[string]map[string]string),
+		actHooks: make(map[string]ActHooks), actCancelled: make(map[string]bool),
 		actAfter:  time.After,
 		clock:     cfg.Clock,
 		actConfig: cfg,
@@ -314,7 +325,7 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		return result
 	}
 	callCtx, cancel := context.WithCancel(ctx)
-	running := &runningCall{cancel: cancel}
+	running := &runningCall{cancel: cancel, session: call.SessionID, act: call.act}
 	s.calls[call.ID] = running
 	s.mu.Unlock()
 
@@ -363,7 +374,7 @@ func (s *Set) refuseDuplicateLocked(call *Call, writes bool) Result {
 }
 
 // recordRejected retains attempts that did not reach the held-write queue,
-// with the error the voice was given as the row's reason.
+// with the result's reason.
 func (s *Set) recordRejected(call *Call, result Result) Result {
 	if call.SessionID == "" || s.actConfig.Store == nil {
 		return result
@@ -376,14 +387,10 @@ func (s *Set) recordRejected(call *Call, result Result) Result {
 	if call.Name == "ask_agent" || call.Name == "tell_agent" {
 		kind = "message"
 	}
-	var output struct {
-		Error string `json:"error"`
-	}
-	_ = json.Unmarshal([]byte(result.Output), &output) // a result without an error object leaves no reason
 	arguments := string(call.Args)
 	_, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{
 		SessionID: call.SessionID, Exchange: call.Exchange, At: at, Kind: kind,
-		Name: call.Name, Act: call.act, Status: string(result.Status), Reason: output.Error, Arguments: &arguments,
+		Name: call.Name, Act: call.act, Status: string(result.Status), Reason: result.reason, Arguments: &arguments,
 	})
 	if err != nil {
 		return errorResult(err)
@@ -392,6 +399,39 @@ func (s *Set) recordRejected(call *Call, result Result) Result {
 		return errorResult(errors.New("the refused write was not recorded"))
 	}
 	return result
+}
+
+// machineCode is a backend's error code the record keeps: Dispatch's codes
+// are upper snake case (NOT_FOUND, PARENT_STATUS_CONFLICT).
+var machineCode = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
+
+// errorReason is what the record keeps of err. Of an answer from Dispatch or
+// Envoy it keeps a fixed description, the HTTP status, and the backend's
+// code only when it is a machine code: any other text a backend answers can
+// echo what it was sent, a credential among it. Of any other error it keeps
+// its text, which Ghost Wispr wrote.
+func errorReason(err error) string {
+	var refusal *dispatch.Refusal
+	var answer *dispatch.APIError
+	var listener *envoy.ListenerError
+	switch {
+	case errors.As(err, &refusal):
+		return "Dispatch refused the write" + httpDetail(refusal.Status, refusal.Code)
+	case errors.As(err, &answer):
+		return "the Dispatch " + answer.Route + " request failed" + httpDetail(answer.Status, answer.Code)
+	case errors.As(err, &listener):
+		return "the Envoy request failed" + httpDetail(listener.Status, listener.Reason)
+	case errors.Is(err, dispatch.ErrUnreachable):
+		return "Dispatch did not answer"
+	}
+	return err.Error()
+}
+
+func httpDetail(status int, code string) string {
+	if machineCode.MatchString(code) {
+		return fmt.Sprintf(" (HTTP %d, %s)", status, code)
+	}
+	return fmt.Sprintf(" (HTTP %d)", status)
 }
 
 // Heard reports a room word with its capture time to the active act.

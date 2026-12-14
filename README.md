@@ -762,7 +762,10 @@ After a write Wispr says its key. If Dispatch refuses the write, Wispr says it c
 and plays the error sound; if Wispr cannot say the read-back, it writes nothing, plays the error
 sound and tells the voice the write failed. If a write or undo is refused, the voice is told to
 say that it was not done, and why. The session page shows each Dispatch write or agent message and
-its outcome, and a write or undo refused before its read-back shows the reason the voice was given.
+its outcome, and the reason of one that was refused or failed. Of an answer from Dispatch or Envoy,
+the reason keeps a fixed description, the HTTP status and the error code when it is a machine code
+(upper case, digits and underscores, such as `NOT_FOUND`), never the backend's own text, which can
+echo what it was sent.
 The voice-record API also returns the model's exact argument text before target normalization,
 including malformed text and writes refused after pause. The arguments are not redacted. A session
 delete erases them; a segment delete does not.
@@ -771,10 +774,13 @@ Ask Wispr to undo an act from this recording session: it deletes a comment or no
 an ask, closes an issue it filed in error, or sends a withdrawal notice to the recipient of a
 message. A withdrawal cannot erase a message the recipient already received. Without a Dispatch
 token, Dispatch writes are unavailable; with Envoy configured, undo can still withdraw messages.
-Undo takes back each act once. When it cannot take back the act named, it is refused with the
-reason (cancelled, refused, failed, not finished, already undone, or a kind undo does not take
-back) and the acts of the session it can take back, newest first, each with its kind, target and
-the start of its text, so the voice can name one or ask the room.
+Undo takes back each act once: an act stays taken back once an undo's delete, retraction, close
+or withdrawal succeeded, even if the record of that failed, until the service restarts. An undo
+reserves its act only while it waits for or runs its read-back and write; a cancelled undo leaves
+the act undoable. When undo cannot take back the act named, it is refused with the reason
+(cancelled, refused, failed, not finished, no recorded outcome, already undone, or a kind undo
+does not take back) and the acts of the session it can take back, newest first, each with its
+kind, target and the start of its text, so the voice can name one or ask the room.
 Wispr cannot change an existing issue's status, label, assignee or claim, edit an existing
 document, approve, or answer an ask.
 

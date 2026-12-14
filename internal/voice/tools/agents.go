@@ -177,7 +177,7 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 	}
 	var eventID string
 	defer func() {
-		if err := cfg.Store.SetVoiceItem(rowID, &storage.VoiceItemUpdate{Status: string(out.Status), EventID: eventID}); err != nil {
+		if err := cfg.Store.SetVoiceItem(rowID, &storage.VoiceItemUpdate{Status: string(out.Status), Reason: out.reason, EventID: eventID}); err != nil {
 			out = errorResult(fmt.Errorf("update the message record: %w", err))
 		}
 	}()
@@ -199,7 +199,10 @@ func (s *Set) sendAgent(ctx context.Context, cfg *Config, call *Call) (out Resul
 			return envoyErrorResult(err)
 		}
 		if !holder.Live() {
-			return refusedResult(fmt.Sprintf("Role %s has no live holder; last holder %s, last seen %s.", role, holder.Holder, holder.LastSeen.UTC().Format(time.RFC3339Nano)))
+			// The voice is told the holder Envoy names; the record keeps only what Ghost Wispr wrote.
+			refused := refusedResult(fmt.Sprintf("Role %s has no live holder; last holder %s, last seen %s.", role, holder.Holder, holder.LastSeen.UTC().Format(time.RFC3339Nano)))
+			refused.reason = "Role " + role + " has no live holder."
+			return refused
 		}
 	} else if err := envoy.ValidSessionID(args.Target); err != nil {
 		return refusedResult(err.Error())
@@ -246,9 +249,9 @@ func envoyErrorResult(err error) Result {
 	var refusal *envoy.ListenerError
 	if errors.As(err, &refusal) && refusal.Status < http.StatusInternalServerError &&
 		refusal.Status != http.StatusRequestTimeout && refusal.Status != http.StatusTooManyRequests {
-		return Result{Status: StatusRefused, Output: errorOutput(err)}
+		return Result{Status: StatusRefused, Output: errorOutput(err), reason: errorReason(err)}
 	}
-	return Result{Status: StatusUnreachable, Output: errorOutput(err)}
+	return Result{Status: StatusUnreachable, Output: errorOutput(err), reason: errorReason(err)}
 }
 
 func agentMessage(call *Call, text string) string {

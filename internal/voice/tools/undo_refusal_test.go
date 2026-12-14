@@ -66,7 +66,7 @@ func refuseUndo(t *testing.T, s *Set, store *actStore, w *actWriter, act string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	deleted, retracted, closed, rows := len(w.deleted), len(w.retracted), len(w.closed), len(store.rows)
+	deleted, retracted, closed, rows, queued := len(w.deleted), len(w.retracted), len(w.closed), len(store.rows), len(s.acts)
 	result := s.Run(context.Background(), Call{ID: "undo-" + act, Name: "undo", Args: args, SessionID: "meeting-1", Exchange: 30})
 	if result.Status != StatusRefused {
 		t.Fatalf("undo %q: %+v, want refused", act, result)
@@ -74,7 +74,7 @@ func refuseUndo(t *testing.T, s *Set, store *actStore, w *actWriter, act string)
 	if len(w.deleted) != deleted || len(w.retracted) != retracted || len(w.closed) != closed {
 		t.Fatalf("refused undo %q wrote: deleted %v retracted %v closed %v", act, w.deleted, w.retracted, w.closed)
 	}
-	if _, queued := s.dequeueAct(); queued {
+	if len(s.acts) != queued {
 		t.Fatalf("refused undo %q was queued", act)
 	}
 	if len(store.rows) != rows+1 || store.rows[rows].Name != "undo" || store.rows[rows].Status != "refused" {
@@ -116,11 +116,24 @@ func TestUndoRefusalSaysWhyTheNamedActCannotBeUndone(t *testing.T) {
 	}
 	t.Run("held act", func(t *testing.T) {
 		s, store, w := liveRunSession(t)
-		heldAct(t, s, "comment", `{"issue":"SMOKE-132","body":"not yet written"}`, 6)
+		if got := s.Run(context.Background(), Call{ID: "queued", Name: "comment", Args: json.RawMessage(`{"issue":"SMOKE-132","body":"not yet written"}`), SessionID: "meeting-1", Exchange: 6}); got.Status != StatusHeld {
+			t.Fatalf("control: queue a comment: %+v", got)
+		}
 		got, _ := refuseUndo(t, s, store, w, "a6")
 		want := undoRefusalOutput{Error: "Act a6 is not finished yet." + undoChoose, Undoable: liveRunUndoable}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("undo of a held act:\n got %+v\nwant %+v", got, want)
+		}
+	})
+	// A held row whose act is neither queued nor running lost its outcome: the
+	// record update that would have ended it failed.
+	t.Run("held row with no act running", func(t *testing.T) {
+		s, store, w := liveRunSession(t)
+		heldAct(t, s, "comment", `{"issue":"SMOKE-132","body":"outcome lost"}`, 6)
+		got, _ := refuseUndo(t, s, store, w, "a6")
+		want := undoRefusalOutput{Error: "Act a6 has no recorded outcome, so undo cannot take it back." + undoChoose, Undoable: liveRunUndoable}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("undo of an act whose outcome was lost:\n got %+v\nwant %+v", got, want)
 		}
 	})
 	for _, tc := range []struct{ name, status, link, note, reason string }{
@@ -202,13 +215,38 @@ func TestUndoTakesBackAnActOnlyOnce(t *testing.T) {
 			t.Fatalf("second undo of a4:\n got %+v\nwant %+v", got, want)
 		}
 	})
-	t.Run("an undo held for the act refuses another", func(t *testing.T) {
+	t.Run("an undo queued for the act refuses another", func(t *testing.T) {
 		s, store, w := liveRunSession(t)
-		heldAct(t, s, "undo", `{"act":"a4"}`, 6)
+		if got := s.Run(context.Background(), Call{ID: "queued", Name: "undo", Args: json.RawMessage(`{"act":"a4"}`), SessionID: "meeting-1", Exchange: 6}); got.Status != StatusHeld {
+			t.Fatalf("control: queue undo a6 of a4: %+v", got)
+		}
 		got, _ := refuseUndo(t, s, store, w, "a4")
 		want := undoRefusalOutput{Error: "Act a4 is already being undone by a6." + undoChoose, Undoable: liveRunUndoable[1:]}
 		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("undo of a4 while a6 holds:\n got %+v\nwant %+v", got, want)
+			t.Fatalf("undo of a4 while a6 is queued:\n got %+v\nwant %+v", got, want)
+		}
+	})
+	// An undo row left held by a failed record update, with no undo queued or
+	// running, reserves nothing.
+	t.Run("a held undo row with no undo running leaves its act undoable", func(t *testing.T) {
+		s, store, w := liveRunSession(t)
+		heldAct(t, s, "undo", `{"act":"a4"}`, 6)
+		performAct(t, s, store, heldAct(t, s, "undo", `{"act":"a4"}`, 7))
+		if len(w.deleted) != 1 {
+			t.Fatalf("undo deleted %v, want one delete", w.deleted)
+		}
+	})
+	// An undo whose delete succeeded stays done though its row was never set ok.
+	t.Run("an undo that deleted refuses another though its record failed", func(t *testing.T) {
+		s, store, w := liveRunSession(t)
+		held := heldAct(t, s, "undo", `{"act":"a4"}`, 6)
+		if _, err := s.executeAct(context.Background(), &held); err != nil || len(w.deleted) != 1 {
+			t.Fatalf("control: undo a6 of a4: %v, deleted %v", err, w.deleted)
+		}
+		got, _ := refuseUndo(t, s, store, w, "a4")
+		want := undoRefusalOutput{Error: "Act a4 was already undone by a6." + undoChoose, Undoable: liveRunUndoable[1:]}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("undo of a4 after a6 deleted it:\n got %+v\nwant %+v", got, want)
 		}
 	})
 	t.Run("an undo done meanwhile stops a held undo", func(t *testing.T) {

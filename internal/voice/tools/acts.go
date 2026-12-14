@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/mail"
 	"strings"
 	"time"
@@ -107,6 +108,7 @@ func (s *Set) resolveAskPerson(ctx context.Context, c *Call) (string, Result) {
 			Candidates []dispatch.Person `json:"candidates"`
 		}{message, matches})
 		result.Status = StatusRefused
+		result.reason = message
 		return "", result
 	}
 	address, err := mail.ParseAddress(matches[0].Email)
@@ -162,7 +164,7 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 		}
 	case "undo":
 		a.Target = strings.TrimSpace(args.Act)
-		if _, err := s.undoTarget(a.SessionID, a.Target, a.ID); err != nil {
+		if _, err := s.undoTarget(a.SessionID, a.Target, s.liveActsLocked(a.SessionID, a.ID)); err != nil {
 			var refusal *undoRefusal
 			if errors.As(err, &refusal) {
 				return refusal.result()
@@ -208,6 +210,10 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 func (s *Set) dequeueAct() (Act, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.dequeueActLocked()
+}
+
+func (s *Set) dequeueActLocked() (Act, bool) {
 	if len(s.acts) == 0 {
 		return Act{}, false
 	}
@@ -215,6 +221,50 @@ func (s *Set) dequeueAct() (Act, bool) {
 	s.acts[0] = Act{}
 	s.acts = s.acts[1:]
 	return a, true
+}
+
+// liveActs is what the function set knows now of a session's acts, which a
+// record update that failed cannot leave stale.
+type liveActs struct {
+	running map[string]bool   // each act queued, running or sending
+	undoing map[string]string // by act, the undo queued or running that takes it back
+	undone  map[string]string // by act, the undo whose destructive call took it back
+}
+
+// liveActsLocked reads session's live acts other than self, with s.mu held.
+func (s *Set) liveActsLocked(session, self string) liveActs {
+	live := liveActs{running: make(map[string]bool), undoing: make(map[string]string), undone: maps.Clone(s.undone[session])}
+	add := func(a *Act) {
+		if a.SessionID != session || a.ID == self {
+			return
+		}
+		live.running[a.ID] = true
+		if _, found := live.undoing[a.Target]; a.Kind == "undo" && !found {
+			live.undoing[a.Target] = a.ID
+		}
+	}
+	if s.activeAct != nil {
+		add(&s.activeAct.act)
+	}
+	for i := range s.acts {
+		add(&s.acts[i])
+	}
+	for _, call := range s.calls {
+		if call.session == session && call.act != "" {
+			live.running[call.act] = true
+		}
+	}
+	return live
+}
+
+// markUndone records that undo took back act with its destructive call.
+func (s *Set) markUndone(session, act, undo string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.undone[session] == nil {
+		s.undone[session] = make(map[string]string)
+	}
+	s.undone[session][act] = undo
 }
 
 // undoRefusal says why undo cannot take back the act it names, and lists the
@@ -236,6 +286,7 @@ func (r *undoRefusal) result() Result {
 		Undoable []undoCandidate `json:"undoable"`
 	}{message, r.undoable})
 	result.Status = StatusRefused
+	result.reason = message
 	return result
 }
 
@@ -249,9 +300,9 @@ type undoCandidate struct {
 }
 
 // undoTarget returns the row of act id that undo takes back. For an act undo
-// cannot take back, the error is an *undoRefusal. self is the act of the undo
-// that asks: its own row is not another undo of id.
-func (s *Set) undoTarget(session, id, self string) (storage.VoiceItem, error) {
+// cannot take back, the error is an *undoRefusal. live holds the session's
+// acts other than the undo that asks.
+func (s *Set) undoTarget(session, id string, live liveActs) (storage.VoiceItem, error) {
 	if s.actConfig.Store == nil {
 		return storage.VoiceItem{}, errors.New("the voice record is unavailable; nothing was undone")
 	}
@@ -259,15 +310,12 @@ func (s *Set) undoTarget(session, id, self string) (storage.VoiceItem, error) {
 	if err != nil {
 		return storage.VoiceItem{}, err
 	}
-	// undos holds, by the act it takes back, each other undo done or held.
-	undos := make(map[string]*storage.VoiceItem)
+	// undone holds, by the act it took back, each undo the record shows done.
+	undone := make(map[string]string)
 	for i := range rows {
 		row := &rows[i]
-		if row.SessionID != session || row.Kind != "write" || row.Name != "undo" || row.Act == self {
-			continue
-		}
-		if row.Status == string(StatusOK) || (row.Status == string(StatusHeld) && undos[row.Target] == nil) {
-			undos[row.Target] = row
+		if _, found := undone[row.Target]; row.SessionID == session && row.Kind == "write" && row.Name == "undo" && row.Status == string(StatusOK) && !found {
+			undone[row.Target] = row.Act
 		}
 	}
 	reason := "No act was named."
@@ -278,7 +326,7 @@ func (s *Set) undoTarget(session, id, self string) (storage.VoiceItem, error) {
 			if row.SessionID != session || row.Act != id {
 				continue
 			}
-			if reason = s.undoBlock(row, undos); reason == "" {
+			if reason = s.undoBlock(row, undone, live); reason == "" {
 				return *row, nil
 			}
 		}
@@ -286,15 +334,18 @@ func (s *Set) undoTarget(session, id, self string) (storage.VoiceItem, error) {
 	undoable := []undoCandidate{}
 	for i := len(rows) - 1; i >= 0; i-- {
 		row := &rows[i]
-		if row.SessionID == session && row.Act != "" && s.undoBlock(row, undos) == "" {
+		if row.SessionID == session && row.Act != "" && s.undoBlock(row, undone, live) == "" {
 			undoable = append(undoable, undoCandidate{Act: row.Act, Kind: row.Name, Target: row.Target, Excerpt: undoExcerpt(row.Text)})
 		}
 	}
 	return storage.VoiceItem{}, &undoRefusal{reason: reason, undoable: undoable}
 }
 
-// undoBlock says why undo cannot take back row's act, or is empty when it can.
-func (s *Set) undoBlock(row *storage.VoiceItem, undos map[string]*storage.VoiceItem) string {
+// undoBlock says why undo cannot take back row's act, or is empty when it
+// can. undone holds the undos the record shows done, by the act each took
+// back. A held row blocks only while its act is live: a row left held by a
+// record update that failed reserves nothing.
+func (s *Set) undoBlock(row *storage.VoiceItem, undone map[string]string, live liveActs) string {
 	act := "Act " + row.Act
 	done := "written"
 	if row.Kind == "message" {
@@ -303,7 +354,10 @@ func (s *Set) undoBlock(row *storage.VoiceItem, undos map[string]*storage.VoiceI
 	switch row.Status {
 	case string(StatusOK):
 	case string(StatusHeld):
-		return act + " is not finished yet."
+		if live.running[row.Act] {
+			return act + " is not finished yet."
+		}
+		return act + " has no recorded outcome, so undo cannot take it back."
 	case string(StatusCancelled):
 		if row.Reason == "paused" {
 			return act + " stopped when Wispr paused, before it finished."
@@ -317,11 +371,14 @@ func (s *Set) undoBlock(row *storage.VoiceItem, undos map[string]*storage.VoiceI
 		}
 		return act + " failed."
 	}
-	if undo := undos[row.Act]; undo != nil {
-		if undo.Status == string(StatusOK) {
-			return act + " was already undone by " + undo.Act + "."
-		}
-		return act + " is already being undone by " + undo.Act + "."
+	if undo, found := undone[row.Act]; found {
+		return act + " was already undone by " + undo + "."
+	}
+	if undo, found := live.undone[row.Act]; found {
+		return act + " was already undone by " + undo + "."
+	}
+	if undo, found := live.undoing[row.Act]; found {
+		return act + " is already being undone by " + undo + "."
 	}
 	switch {
 	case row.Kind == "message" && s.actConfig.Agents == nil:
@@ -418,7 +475,10 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 }
 
 func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error) {
-	row, err := s.undoTarget(a.SessionID, a.Target, a.ID)
+	s.mu.Lock()
+	live := s.liveActsLocked(a.SessionID, a.ID)
+	s.mu.Unlock()
+	row, err := s.undoTarget(a.SessionID, a.Target, live)
 	if err != nil {
 		return dispatch.Created{}, err
 	}
@@ -431,6 +491,9 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 			_, err = s.actConfig.Agents.Publish(ctx, &envoy.PublishRequest{Role: role, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: uuid.NewString()})
 		} else {
 			_, err = s.actConfig.Agents.Send(ctx, &envoy.SendRequest{Target: row.Target, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: uuid.NewString()})
+		}
+		if err == nil {
+			s.markUndone(a.SessionID, row.Act, a.ID)
 		}
 		return dispatch.Created{Key: row.Target}, err
 	}
@@ -458,6 +521,9 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 		err = s.actConfig.Writer.RetractAsk(ctx, parts[2])
 	default:
 		return dispatch.Created{}, fmt.Errorf("cannot undo %s", row.Name)
+	}
+	if err == nil {
+		s.markUndone(a.SessionID, row.Act, a.ID)
 	}
 	return dispatch.Created{Key: key, Link: row.Link}, err
 }
