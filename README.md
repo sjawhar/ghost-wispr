@@ -760,18 +760,23 @@ which audio belongs to each text fragment, so the heard record can omit words th
 A pause or light hold cancels a waiting write without speaking.
 After a write Wispr says its key. If Dispatch refuses the write, Wispr says it could not write
 and plays the error sound; if Wispr cannot say the read-back, it writes nothing, plays the error
-sound and tells the voice the write failed. The session page shows each Dispatch write or agent
-message and its outcome. The voice-record API also returns the model's exact argument text before
-target normalization, including malformed text and writes refused after pause. The arguments are
-not redacted. A session delete erases them; a segment delete does not.
+sound and tells the voice the write failed. If a write or undo is refused, the voice is told to
+say that it was not done, and why. The session page shows each Dispatch write or agent message and
+its outcome, and a write or undo refused before its read-back shows the reason the voice was given.
+The voice-record API also returns the model's exact argument text before target normalization,
+including malformed text and writes refused after pause. The arguments are not redacted. A session
+delete erases them; a segment delete does not.
 
 Ask Wispr to undo an act from this recording session: it deletes a comment or notes, retracts
 an ask, closes an issue it filed in error, or sends a withdrawal notice to the recipient of a
 message. A withdrawal cannot erase a message the recipient already received. Without a Dispatch
 token, Dispatch writes are unavailable; with Envoy configured, undo can still withdraw messages.
-The limit is five sends, writes and undos combined per exchange, and 30 per hour. Wispr cannot
-change an existing issue's status, label, assignee or claim, edit an existing document, approve,
-or answer an ask.
+Undo takes back each act once. When it cannot take back the act named, it is refused with the
+reason (cancelled, refused, failed, not finished, already undone, or a kind undo does not take
+back) and the acts of the session it can take back, newest first, each with its kind, target and
+the start of its text, so the voice can name one or ask the room.
+Wispr cannot change an existing issue's status, label, assignee or claim, edit an existing
+document, approve, or answer an ask.
 
 The settings page turns the voice on or off and picks the voice and the text-to-speech provider, with no restart; the change
 applies from the next exchange. A change to GPT-Live preserves the preceding two minutes of room

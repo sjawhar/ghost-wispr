@@ -161,8 +161,6 @@ type Set struct {
 	calls        map[string]*runningCall
 	clock        func() time.Time
 	actNumbers   map[string]int
-	exchangeActs map[exchangeKey]int
-	hourActs     []time.Time
 	sending      int
 	acts         []Act
 	actHooks     map[string]ActHooks
@@ -180,8 +178,8 @@ func New(cfg *Config) *Set {
 	}
 	set := &Set{
 		handlers: make(map[string]handler), calls: make(map[string]*runningCall),
-		actNumbers: make(map[string]int), exchangeActs: make(map[exchangeKey]int),
-		actHooks: make(map[string]ActHooks), actCancelled: make(map[string]bool),
+		actNumbers: make(map[string]int),
+		actHooks:   make(map[string]ActHooks), actCancelled: make(map[string]bool),
 		actAfter:  time.After,
 		clock:     cfg.Clock,
 		actConfig: cfg,
@@ -292,12 +290,6 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 	}
 	if handler.function.Writes {
 		call.act = s.nextAct(call.SessionID)
-		if !s.reserveActLocked(call.SessionID, call.Exchange) {
-			result := refusedResult("The act limit is five per exchange and thirty per hour.")
-			result = s.recordRejected(&call, result)
-			s.mu.Unlock()
-			return result
-		}
 	}
 	if preparation != nil {
 		result := s.recordRejected(&call, *preparation)
@@ -370,7 +362,8 @@ func (s *Set) refuseDuplicateLocked(call *Call, writes bool) Result {
 	return result
 }
 
-// recordRejected retains attempts that did not reach the held-write queue.
+// recordRejected retains attempts that did not reach the held-write queue,
+// with the error the voice was given as the row's reason.
 func (s *Set) recordRejected(call *Call, result Result) Result {
 	if call.SessionID == "" || s.actConfig.Store == nil {
 		return result
@@ -383,10 +376,14 @@ func (s *Set) recordRejected(call *Call, result Result) Result {
 	if call.Name == "ask_agent" || call.Name == "tell_agent" {
 		kind = "message"
 	}
+	var output struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal([]byte(result.Output), &output) // a result without an error object leaves no reason
 	arguments := string(call.Args)
 	_, inserted, err := s.actConfig.Store.AddVoiceItem(storage.VoiceItem{
 		SessionID: call.SessionID, Exchange: call.Exchange, At: at, Kind: kind,
-		Name: call.Name, Act: call.act, Status: string(result.Status), Arguments: &arguments,
+		Name: call.Name, Act: call.act, Status: string(result.Status), Reason: output.Error, Arguments: &arguments,
 	})
 	if err != nil {
 		return errorResult(err)

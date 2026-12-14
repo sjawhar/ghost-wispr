@@ -101,6 +101,8 @@ func TestWriteDescriptionsExplainTheReadBackAndCancellation(t *testing.T) {
 			"one-sentence read-back",
 			"10 seconds to cancel",
 			"missing or ambiguous required information",
+			"Do not say that a write or undo is under way: the read-back says so.",
+			"If a write or undo is refused or fails, tell the room in one sentence that it was not done, and why.",
 		} {
 			if !strings.Contains(fn.Description, want) {
 				t.Errorf("%s description lacks %q: %s", fn.Name, want, fn.Description)

@@ -703,19 +703,11 @@ func TestRefusedWritesKeepSuppliedArguments(t *testing.T) {
 	if bad.Status != tools.StatusRefused {
 		t.Fatalf("validation control: %+v", bad)
 	}
-	for i := range 5 {
-		result := set.Run(context.Background(), tools.Call{ID: fmt.Sprintf("limited-%d", i), Name: "comment",
-			Args:      json.RawMessage(`{"issue":"INFRA-9","body":"safe"}`),
-			SessionID: recordSession, Exchange: 51, At: recordStart})
-		if result.Status != tools.StatusHeld {
-			t.Fatalf("limit setup %d: %+v", i, result)
-		}
-	}
-	limited := set.Run(context.Background(), tools.Call{ID: "over-limit", Name: "comment",
-		Args:      json.RawMessage(`{"issue":"INFRA-9","body":"` + secret + `"}`),
+	missing := set.Run(context.Background(), tools.Call{ID: "missing-issue", Name: "comment",
+		Args:      json.RawMessage(`{"issue":"","body":"` + secret + `"}`),
 		SessionID: recordSession, Exchange: 51, At: recordStart})
-	if limited.Status != tools.StatusRefused {
-		t.Fatalf("rate-limit control: %+v", limited)
+	if missing.Status != tools.StatusRefused {
+		t.Fatalf("missing-issue control: %+v", missing)
 	}
 	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
 	encoded, err := json.Marshal(page)
@@ -736,7 +728,7 @@ func TestRefusedWritesKeepSuppliedArguments(t *testing.T) {
 		}
 	}
 	if refused != 2 {
-		t.Fatalf("got %d refused writes, want validation and rate-limit refusals", refused)
+		t.Fatalf("got %d refused writes, want the file_issue and comment validation refusals", refused)
 	}
 }
 
@@ -776,13 +768,12 @@ func TestAgentMessageArgumentsReachTheRecordPageEvenWhenRefused(t *testing.T) {
 			t.Fatalf("%s = %+v, want %s", tc.name, result, tc.status)
 		}
 	}
-	for i := range 6 {
-		result := set.Run(context.Background(), tools.Call{ID: fmt.Sprintf("rate-%d", i), Name: "tell_agent",
-			Args:      json.RawMessage(`{"target":"worker","text":"rate test"}`),
-			SessionID: recordSession, Exchange: 70, At: recordStart})
-		if i < 5 && result.Status != tools.StatusOK || i == 5 && result.Status != tools.StatusRefused {
-			t.Fatalf("rate control %d: %+v", i, result)
-		}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if result := set.Run(cancelled, tools.Call{ID: "cancelled", Name: "tell_agent",
+		Args:      json.RawMessage(`{"target":"worker","text":"cancelled before sending"}`),
+		SessionID: recordSession, Exchange: 70, At: recordStart}); result.Status != tools.StatusCancelled {
+		t.Fatalf("cancelled control: %+v", result)
 	}
 	page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
 	encoded, err := json.Marshal(page)
@@ -798,10 +789,10 @@ func TestAgentMessageArgumentsReachTheRecordPageEvenWhenRefused(t *testing.T) {
 			}
 		}
 	}
-	if len(got) != 9 {
-		t.Fatalf("got %d message argument records, want 9: %#v", len(got), got)
+	if len(got) != 4 {
+		t.Fatalf("got %d message argument records, want 4: %#v", len(got), got)
 	}
-	var rateRefusals int
+	var cancelledRows int
 	for _, row := range got {
 		var args map[string]any
 		if err := json.Unmarshal([]byte(row["arguments"].(string)), &args); err != nil {
@@ -810,9 +801,9 @@ func TestAgentMessageArgumentsReachTheRecordPageEvenWhenRefused(t *testing.T) {
 		if row["name"] == "ask_agent" && row["status"] == "ok" && args["text"] != " check agent-secret-498 " {
 			t.Errorf("agent arguments changed: %#v", args)
 		}
-		if args["text"] == "rate test" {
-			if row["status"] == "refused" && args["target"] == "worker" {
-				rateRefusals++
+		if args["text"] == "cancelled before sending" {
+			if row["status"] == "cancelled" && args["target"] == "worker" {
+				cancelledRows++
 			}
 			continue
 		}
@@ -821,7 +812,7 @@ func TestAgentMessageArgumentsReachTheRecordPageEvenWhenRefused(t *testing.T) {
 			t.Errorf("message arguments or status lost: %#v", row)
 		}
 	}
-	if rateRefusals != 1 {
-		t.Fatalf("rate-limited agent message arguments not recorded: %#v", got)
+	if cancelledRows != 1 {
+		t.Fatalf("arguments of an agent message cancelled before sending not recorded: %#v", got)
 	}
 }

@@ -17,31 +17,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
-type exchangeKey struct {
-	session  string
-	exchange int
-}
-
-// reserveActLocked admits an act atomically with all other acts in this set.
-func (s *Set) reserveActLocked(session string, exchange int) bool {
-	now := s.clock()
-	cutoff := now.Add(-time.Hour)
-	kept := s.hourActs[:0]
-	for _, at := range s.hourActs {
-		if at.After(cutoff) {
-			kept = append(kept, at)
-		}
-	}
-	s.hourActs = kept
-	key := exchangeKey{session, exchange}
-	if s.exchangeActs[key] >= 5 || len(s.hourActs) >= 30 {
-		return false
-	}
-	s.exchangeActs[key]++
-	s.hourActs = append(s.hourActs, now)
-	return true
-}
-
 // nextAct allocates an act ID while s.mu is held.
 func (s *Set) nextAct(sessionID string) string {
 	s.actNumbers[sessionID]++

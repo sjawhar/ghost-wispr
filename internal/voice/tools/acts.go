@@ -37,8 +37,9 @@ type actArgs struct {
 	Requester string `json:"requester"`
 }
 
-// WriteControlGuidance describes the room's control over a requested write.
-const WriteControlGuidance = "Ghost Wispr gives a one-sentence read-back and 10 seconds to cancel before writing. Ask only for missing or ambiguous required information."
+// WriteControlGuidance describes the room's control over a requested write,
+// and what the voice says when it is refused.
+const WriteControlGuidance = "Ghost Wispr gives a one-sentence read-back and 10 seconds to cancel before writing. Ask only for missing or ambiguous required information. Do not say that a write or undo is under way: the read-back says so. If a write or undo is refused or fails, tell the room in one sentence that it was not done, and why."
 
 // WriteGuidance tells the backend how to start a requested write.
 const WriteGuidance = "When a requested Dispatch write or undo has all required information, call the write function without asking for confirmation; do not repeat the content. " + WriteControlGuidance
@@ -161,7 +162,11 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 		}
 	case "undo":
 		a.Target = strings.TrimSpace(args.Act)
-		if _, err := s.undoTarget(a.SessionID, a.Target); err != nil {
+		if _, err := s.undoTarget(a.SessionID, a.Target, a.ID); err != nil {
+			var refusal *undoRefusal
+			if errors.As(err, &refusal) {
+				return refusal.result()
+			}
 			return refusedResult(err.Error())
 		}
 	}
@@ -212,27 +217,142 @@ func (s *Set) dequeueAct() (Act, bool) {
 	return a, true
 }
 
-func (s *Set) undoTarget(session, id string) (storage.VoiceItem, error) {
-	if s.actConfig.Store == nil || id == "" {
-		return storage.VoiceItem{}, errors.New("no undoable act in this recorder session")
+// undoRefusal says why undo cannot take back the act it names, and lists the
+// acts it can, so the voice can pick one or ask the room.
+type undoRefusal struct {
+	reason   string
+	undoable []undoCandidate
+}
+
+func (r *undoRefusal) Error() string { return r.reason }
+
+func (r *undoRefusal) result() Result {
+	message := r.reason + " No act in this recorder session can be undone."
+	if len(r.undoable) != 0 {
+		message = r.reason + " Undo can take back the acts in undoable, newest first. Call undo with the one the room means, or ask the room which one."
+	}
+	result := jsonResult(struct {
+		Error    string          `json:"error"`
+		Undoable []undoCandidate `json:"undoable"`
+	}{message, r.undoable})
+	result.Status = StatusRefused
+	return result
+}
+
+// undoCandidate is an act undo can take back: its kind is the function that
+// made it, and its excerpt the start of what it wrote or sent.
+type undoCandidate struct {
+	Act     string `json:"act"`
+	Kind    string `json:"kind"`
+	Target  string `json:"target"`
+	Excerpt string `json:"excerpt"`
+}
+
+// undoTarget returns the row of act id that undo takes back. For an act undo
+// cannot take back, the error is an *undoRefusal. self is the act of the undo
+// that asks: its own row is not another undo of id.
+func (s *Set) undoTarget(session, id, self string) (storage.VoiceItem, error) {
+	if s.actConfig.Store == nil {
+		return storage.VoiceItem{}, errors.New("the voice record is unavailable; nothing was undone")
 	}
 	rows, err := s.actConfig.Store.VoiceItems(session)
 	if err != nil {
 		return storage.VoiceItem{}, err
 	}
+	// undos holds, by the act it takes back, each other undo done or held.
+	undos := make(map[string]*storage.VoiceItem)
 	for i := range rows {
 		row := &rows[i]
-		if row.SessionID != session || row.Act != id || row.Status != string(StatusOK) {
+		if row.SessionID != session || row.Kind != "write" || row.Name != "undo" || row.Act == self {
 			continue
 		}
-		if row.Kind == "message" && s.actConfig.Agents != nil && row.EventID != "" && row.Target != "" {
-			return *row, nil
-		}
-		if row.Kind == "write" && s.actConfig.Writer != nil && row.Link != "" && (row.Name == "file_issue" || row.Name == "comment" || row.Name == "put_notes" || row.Name == "ask_person") {
-			return *row, nil
+		if row.Status == string(StatusOK) || (row.Status == string(StatusHeld) && undos[row.Target] == nil) {
+			undos[row.Target] = row
 		}
 	}
-	return storage.VoiceItem{}, errors.New("no undoable act in this recorder session")
+	reason := "No act was named."
+	if id != "" {
+		reason = "This recorder session has no act " + id + "."
+		for i := range rows {
+			row := &rows[i]
+			if row.SessionID != session || row.Act != id {
+				continue
+			}
+			if reason = s.undoBlock(row, undos); reason == "" {
+				return *row, nil
+			}
+		}
+	}
+	undoable := []undoCandidate{}
+	for i := len(rows) - 1; i >= 0; i-- {
+		row := &rows[i]
+		if row.SessionID == session && row.Act != "" && s.undoBlock(row, undos) == "" {
+			undoable = append(undoable, undoCandidate{Act: row.Act, Kind: row.Name, Target: row.Target, Excerpt: undoExcerpt(row.Text)})
+		}
+	}
+	return storage.VoiceItem{}, &undoRefusal{reason: reason, undoable: undoable}
+}
+
+// undoBlock says why undo cannot take back row's act, or is empty when it can.
+func (s *Set) undoBlock(row *storage.VoiceItem, undos map[string]*storage.VoiceItem) string {
+	act := "Act " + row.Act
+	done := "written"
+	if row.Kind == "message" {
+		done = "sent"
+	}
+	switch row.Status {
+	case string(StatusOK):
+	case string(StatusHeld):
+		return act + " is not finished yet."
+	case string(StatusCancelled):
+		if row.Reason == "paused" {
+			return act + " stopped when Wispr paused, before it finished."
+		}
+		return act + " was cancelled, so nothing was " + done + "."
+	case string(StatusRefused):
+		return act + " was refused, so nothing was " + done + "."
+	default:
+		if row.Link != "" {
+			return act + " was not confirmed, so undo cannot take it back."
+		}
+		return act + " failed."
+	}
+	if undo := undos[row.Act]; undo != nil {
+		if undo.Status == string(StatusOK) {
+			return act + " was already undone by " + undo.Act + "."
+		}
+		return act + " is already being undone by " + undo.Act + "."
+	}
+	switch {
+	case row.Kind == "message" && s.actConfig.Agents == nil:
+		return act + " is an agent message, and agent messages are unavailable."
+	case row.Kind == "message" && (row.EventID == "" || row.Target == ""):
+		return act + " has no Envoy event in the record, so undo cannot withdraw it."
+	case row.Kind == "message":
+		return ""
+	case row.Kind != "write" || (row.Name != "file_issue" && row.Name != "comment" && row.Name != "put_notes" && row.Name != "ask_person"):
+		return "Undo does not take back act " + row.Act + ": it is of kind " + row.Name + "."
+	case s.actConfig.Writer == nil:
+		return act + " is a Dispatch write, and Dispatch writes are unavailable."
+	case row.Link == "":
+		return act + " has no Dispatch link in the record, so undo cannot take it back."
+	}
+	return ""
+}
+
+// undoExcerpt is the start of text's first paragraph, which holds what an act
+// wrote or sent: at most 80 characters, cut at a space.
+func undoExcerpt(text string) string {
+	first, _, _ := strings.Cut(text, "\n\n")
+	excerpt := []rune(strings.Join(strings.Fields(first), " "))
+	if len(excerpt) <= 80 {
+		return string(excerpt)
+	}
+	cut := string(excerpt[:80])
+	if i := strings.LastIndexByte(cut, ' '); i > 0 && excerpt[80] != ' ' {
+		cut = cut[:i]
+	}
+	return cut + "…"
 }
 
 func attribution(a *Act) string {
@@ -298,7 +418,7 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 }
 
 func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error) {
-	row, err := s.undoTarget(a.SessionID, a.Target)
+	row, err := s.undoTarget(a.SessionID, a.Target, a.ID)
 	if err != nil {
 		return dispatch.Created{}, err
 	}
