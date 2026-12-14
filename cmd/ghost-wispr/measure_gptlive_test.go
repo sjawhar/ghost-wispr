@@ -1,0 +1,778 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/audio"
+	"github.com/sjawhar/ghost-wispr/internal/config"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
+)
+
+// int64Ptr is v's address: the module's go 1.25 has no new(expr).
+func int64Ptr(v int64) *int64 { return &v }
+
+// synthDelta is one delta of the synthetic primary stream: 100 ms, as
+// GPT-Live's primary connection sends.
+const synthDelta = 2400
+
+// synthStep is one thing the synthetic run gives the recorder, in order: a
+// Trace event, a question's start, or a SpeechEnded.
+type synthStep struct {
+	trace     *gptlive.TraceEvent
+	question  string
+	speechEnd bool
+}
+
+// synthWord is one placed word: where its audio lies on the primary stream,
+// the offsets its fragment was given, and whether it is the first word of
+// its region (a D1 speech), which the measurement skips.
+type synthWord struct {
+	audioStart, audioEnd int64 // samples
+	startOff, endOff     int64 // ms
+	first                bool
+}
+
+// synthRun builds a primary stream of GPT-Live answers whose words lie at
+// known offsets from their fragments. Each word is 200 ms of a square wave
+// whose amplitude names it (3000 + 10*id; fakeWhisper reads it back), with
+// its own fragment " w<id>". It is frame aligned: every length is a whole
+// number of 20 ms frames.
+type synthRun struct {
+	steps    []synthStep
+	pending  []int16
+	sent     int64
+	nextID   int
+	lastLoud int64 // the end of the last word's audio; -1 before any
+	endAt    int64 // where D1 closes the open speech; -1 when none is open
+	words    []synthWord
+}
+
+func newSynthRun() *synthRun { return &synthRun{lastLoud: -1, endAt: -1} }
+
+func (b *synthRun) total() int64 { return b.sent + int64(len(b.pending)) }
+
+func (b *synthRun) flush() {
+	for len(b.pending) >= synthDelta {
+		d := b.pending[:synthDelta]
+		b.steps = append(b.steps, synthStep{trace: &gptlive.TraceEvent{Kind: gptlive.TraceAudio, N: b.sent, Audio: int16Bytes(d)}})
+		b.sent += synthDelta
+		b.pending = b.pending[synthDelta:]
+		// D1 closes a speech at the end of the delta in which Z (2 s) with
+		// no loud frame completes; its SpeechEnded comes then.
+		if b.endAt >= 0 && b.sent >= b.endAt {
+			b.steps = append(b.steps, synthStep{speechEnd: true})
+			b.endAt = -1
+		}
+	}
+}
+
+func (b *synthRun) quiet(ms int) {
+	b.pending = append(b.pending, make([]int16, ms*24)...)
+	b.flush()
+}
+
+func (b *synthRun) question(name string) {
+	b.flush()
+	b.steps = append(b.steps, synthStep{question: name})
+}
+
+func (b *synthRun) word(startOff, endOff int64, pauseAfterMS int) {
+	id := b.nextID
+	b.nextID++
+	s := b.total()
+	e := s + 4800
+	b.steps = append(b.steps, synthStep{trace: &gptlive.TraceEvent{
+		Kind: gptlive.TraceTranscript, N: b.sent, Text: fmt.Sprintf(" w%d", id),
+		StartMS: int64Ptr(s/24 - startOff), EndMS: int64Ptr(e/24 - endOff), EventID: fmt.Sprintf("event_%d", id),
+	}})
+	amp := int16(3000 + 10*id)
+	for i := range 4800 {
+		b.pending = append(b.pending, amp*int16(1-2*(i%2)))
+	}
+	b.words = append(b.words, synthWord{audioStart: s, audioEnd: e, startOff: startOff, endOff: endOff, first: b.lastLoud < 0 || s-b.lastLoud >= 2*gptlive.SampleRate})
+	b.lastLoud, b.endAt = e, e+2*gptlive.SampleRate
+	b.pending = append(b.pending, make([]int16, pauseAfterMS*24)...)
+	b.flush()
+}
+
+func (b *synthRun) feed(r *timelineRecorder) {
+	for _, s := range b.steps {
+		switch {
+		case s.trace != nil:
+			r.trace(*s.trace)
+		case s.question != "":
+			r.questionStarted(s.question)
+		case s.speechEnd:
+			r.speechEnded()
+		}
+	}
+}
+
+// matched is the words the measurement can match: all but the first of each
+// region.
+func (b *synthRun) matched() []synthWord {
+	var out []synthWord
+	for _, w := range b.words {
+		if !w.first {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// synthAnswers is eight answers of 30 words, 240 words in nine regions: the
+// fifth answer pauses 2.4 s after its sixteenth word, which splits it (D1),
+// and the third 1.5 s after its eleventh, which does not. Word 57's fragment
+// ends 1,600 ms before its audio and word 133's starts 680 ms before: the
+// largest end offset and the smallest start offset.
+func synthAnswers() *synthRun {
+	b := newSynthRun()
+	b.quiet(1000)
+	for a := range 8 {
+		b.question(fmt.Sprintf("q%d.wav", a+1))
+		b.quiet(500)
+		for w := range 30 {
+			id := b.nextID
+			startOff, endOff := int64(700+(id*53)%400), int64(700+(id*37)%800)
+			switch id {
+			case 57:
+				endOff = 1600
+			case 133:
+				startOff = 680
+			}
+			pause := 100
+			switch {
+			case a == 2 && w == 10:
+				pause = 1500
+			case a == 4 && w == 15:
+				pause = 2400
+			case w == 29:
+				pause = 0
+			}
+			b.word(startOff, endOff, pause)
+		}
+		b.quiet(5000)
+	}
+	return b
+}
+
+// fakeWhisper is OpenAI's transcription endpoint for whisper-1 with word
+// timestamps, over the synthetic stream: each run of loud 20 ms frames in the
+// WAV is a word, named by its amplitude, from its first loud sample to its
+// last; the first word starts at 0, since whisper-1 puts a region's leading
+// silence into its first word. ignoreInsert makes it answer a WAV that holds
+// the same words as one it answered before with the times it gave then, as a
+// transcriber whose times do not follow the audio.
+type fakeWhisper struct {
+	t            *testing.T
+	server       *httptest.Server
+	ignoreInsert bool
+	noWords      bool
+	mu           sync.Mutex
+	asked        int
+	answered     map[string]json.RawMessage
+}
+
+func newFakeWhisper(t *testing.T) *fakeWhisper {
+	f := &fakeWhisper{t: t, answered: map[string]json.RawMessage{}}
+	f.server = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func (f *fakeWhisper) client() *whisperClient {
+	return &whisperClient{url: f.server.URL + "/v1/audio/transcriptions", client: f.server.Client()}
+}
+
+func (f *fakeWhisper) requests() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.asked
+}
+
+func (f *fakeWhisper) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.asked++
+	f.mu.Unlock()
+	if r.Method != http.MethodPost || r.URL.Path != "/v1/audio/transcriptions" {
+		http.Error(w, "no such route", http.StatusNotFound)
+		return
+	}
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	for field, want := range map[string]string{"model": "whisper-1", "response_format": "verbose_json", "timestamp_granularities[]": "word"} {
+		if got := r.FormValue(field); got != want {
+			http.Error(w, fmt.Sprintf("%s = %q, want %q", field, got, want), http.StatusBadRequest)
+			return
+		}
+	}
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	data, _ := io.ReadAll(file)
+	pcm, err := decode24kWAV(data)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var words []map[string]any
+	var names []string
+	for k, burst := range loudBursts(pcm) {
+		start := float64(burst.first) / gptlive.SampleRate
+		if k == 0 {
+			start = 0
+		}
+		name := fmt.Sprintf("w%d", (burst.peak-3000)/10)
+		names = append(names, name)
+		words = append(words, map[string]any{"word": name, "start": start, "end": float64(burst.last+1) / gptlive.SampleRate})
+	}
+	if f.noWords {
+		words = []map[string]any{}
+	}
+	answer, _ := json.Marshal(words)
+	key := strings.Join(names, " ")
+	f.mu.Lock()
+	if before, ok := f.answered[key]; ok && f.ignoreInsert {
+		answer = before
+	} else {
+		f.answered[key] = answer
+	}
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = fmt.Fprintf(w, `{"task":"transcribe","language":"english","text":%q,"words":%s}`, key, answer)
+}
+
+// decode24kWAV reads the canonical 44-byte header of a 24 kHz mono 16-bit
+// WAV and its samples.
+func decode24kWAV(data []byte) ([]int16, error) {
+	le := binary.LittleEndian
+	if len(data) < 44 || string(data[:4]) != "RIFF" || string(data[8:16]) != "WAVEfmt " || string(data[36:40]) != "data" {
+		return nil, fmt.Errorf("not a canonical WAV")
+	}
+	if le.Uint16(data[20:]) != 1 || le.Uint16(data[22:]) != 1 || le.Uint32(data[24:]) != gptlive.SampleRate || le.Uint16(data[34:]) != 16 {
+		return nil, fmt.Errorf("want PCM, 1 channel, 24000 Hz, 16 bits")
+	}
+	if int(le.Uint32(data[40:])) != len(data)-44 {
+		return nil, fmt.Errorf("data chunk size %d, file holds %d", le.Uint32(data[40:]), len(data)-44)
+	}
+	pcm := make([]int16, (len(data)-44)/2)
+	for i := range pcm {
+		pcm[i] = int16(le.Uint16(data[44+2*i:]))
+	}
+	return pcm, nil
+}
+
+type loudBurst struct {
+	first, last int
+	peak        int
+}
+
+// loudBursts is the runs of loud 20 ms frames in pcm: each with its first and
+// last loud sample and its peak.
+func loudBursts(pcm []int16) []loudBurst {
+	var out []loudBurst
+	open := false
+	for f := 0; f*480 < len(pcm); f++ {
+		loud := false
+		for i := f * 480; i < min((f+1)*480, len(pcm)); i++ {
+			v := int(pcm[i])
+			if v >= 1000 || v <= -1000 {
+				if !open {
+					out = append(out, loudBurst{first: i})
+					open = true
+				}
+				b := &out[len(out)-1]
+				b.last, b.peak, loud = i, max(b.peak, abs(v)), true
+			}
+		}
+		if !loud {
+			open = false
+		}
+	}
+	return out
+}
+
+func abs(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func recordSynth(t *testing.T, b *synthRun) *timelineRecorder {
+	t.Helper()
+	r, err := newTimelineRecorder(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.feed(r)
+	if err := r.close(); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func defaultTimelineOptions() *timelineOptions {
+	return &timelineOptions{windowEndMS: 2000, windowStartMS: 600}
+}
+
+func linesHold(t *testing.T, report *timelineReport, want ...string) {
+	t.Helper()
+	all := strings.Join(report.lines, "\n")
+	for _, w := range want {
+		if !strings.Contains(all, w) {
+			t.Errorf("the report lacks %q:\n%s", w, all)
+		}
+	}
+}
+
+// TestTheTimelineFindsTheKnownOffsets fails if words whose audio lies at
+// known offsets from their fragments do not give the largest end offset
+// (1,600 ms) and the smallest start offset (680 ms) on the primary clock, the
+// matched words and regions (each region's first word skipped), each half's
+// extremes, the longest quiet run inside one answer and the split it made,
+// and PASS with both shifted controls FAILing and the insert control
+// following the audio.
+func TestTheTimelineFindsTheKnownOffsets(t *testing.T) {
+	b := synthAnswers()
+	report := analyseTimeline(t.Context(), recordSynth(t, b), newFakeWhisper(t).client(), defaultTimelineOptions())
+	matched := b.matched()
+	if report.words != len(matched) || report.regions != 9 {
+		t.Fatalf("matched %d words in %d regions, want %d in 9", report.words, report.regions, len(matched))
+	}
+	if report.maxEndMS != 1600 || report.minStartMS != 680 {
+		t.Fatalf("largest end offset %d ms, smallest start offset %d ms; want 1600 and 680", report.maxEndMS, report.minStartMS)
+	}
+	if report.longestPauseMS != 2400 || len(report.splits) != 1 || report.splits[0] != 2400 {
+		t.Fatalf("longest quiet run %d ms, splits %v; want 2400 and one split of 2400", report.longestPauseMS, report.splits)
+	}
+	mid := b.sent / 2
+	var firstHalf, secondHalf int
+	firstMax, secondMin := int64(0), int64(1<<62)
+	for _, w := range matched {
+		if w.audioEnd < mid {
+			firstHalf++
+			firstMax = max(firstMax, w.endOff)
+		} else {
+			secondHalf++
+			secondMin = min(secondMin, w.startOff)
+		}
+	}
+	linesHold(t, report,
+		fmt.Sprintf("%d words matched in 9 regions", len(matched)),
+		"end offset (word audio end - fragment end_ms): max 1600 ms",
+		"start offset (word audio start - fragment start_ms): min 680 ms",
+		fmt.Sprintf("first half: %d words; end max %d ms", firstHalf, firstMax),
+		fmt.Sprintf("second half: %d words;", secondHalf), fmt.Sprintf("start min %d ms", secondMin),
+		"longest run with no loud frame inside one answer: 2400 ms (q5.wav", "Z is 2000 ms",
+		"split: q5.wav", "quiet run 2400 ms",
+		"control (a): ends moved 500 ms later: FAIL", "control (a): starts moved 180 ms earlier: FAIL",
+		"control (b): 1000 ms of zeros after word 3",
+		"NOTE: on the Output's clock",
+	)
+	if !strings.HasPrefix(report.verdict, "PASS") {
+		t.Fatalf("verdict %q, want PASS", report.verdict)
+	}
+}
+
+// TestTheTimelineFailsAWordPastTheWindow fails if an end offset past
+// -window-end-ms - 300, or a start offset before -window-start-ms + 50,
+// does not FAIL the run.
+func TestTheTimelineFailsAWordPastTheWindow(t *testing.T) {
+	r := recordSynth(t, synthAnswers())
+	whisper := newFakeWhisper(t).client()
+	for _, tc := range []struct {
+		name string
+		o    timelineOptions
+	}{
+		{"an end offset past B - 300 ms (B 1,800 ms: 1,500 ms)", timelineOptions{windowEndMS: 1800, windowStartMS: 600}},
+		{"a start offset under the start + 50 ms (start 640 ms: 690 ms)", timelineOptions{windowEndMS: 2000, windowStartMS: 640}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := analyseTimeline(t.Context(), r, whisper, &tc.o)
+			if !strings.HasPrefix(report.verdict, "FAIL") {
+				t.Fatalf("verdict %q, want FAIL", report.verdict)
+			}
+		})
+	}
+}
+
+// TestTheTimelineWithNoMatchedWordIsUnknown fails if a run in which no word
+// matched reads anything but UNKNOWN.
+func TestTheTimelineWithNoMatchedWordIsUnknown(t *testing.T) {
+	whisper := newFakeWhisper(t)
+	whisper.noWords = true
+	report := analyseTimeline(t.Context(), recordSynth(t, synthAnswers()), whisper.client(), defaultTimelineOptions())
+	if report.verdict != "UNKNOWN: matched 0 words; the verdict needs 200" {
+		t.Fatalf("verdict %q, want UNKNOWN for no matched word", report.verdict)
+	}
+}
+
+// TestATranscriberThatIgnoresTheInsertIsUnknown fails if word times that do
+// not move with 1,000 ms of zeros inserted in the audio (control b) leave the
+// run anything but UNKNOWN.
+func TestATranscriberThatIgnoresTheInsertIsUnknown(t *testing.T) {
+	whisper := newFakeWhisper(t)
+	whisper.ignoreInsert = true
+	report := analyseTimeline(t.Context(), recordSynth(t, synthAnswers()), whisper.client(), defaultTimelineOptions())
+	if report.verdict != "UNKNOWN: whisper-1's word times do not follow the audio" {
+		t.Fatalf("verdict %q, want UNKNOWN for word times that ignore the insert", report.verdict)
+	}
+}
+
+// TestATraceThatSkipsUnsubmittedDeltasFails fails if a Trace whose n counts
+// only the deltas the Output got (the deltas that hold sound) does not FAIL
+// the run: the instrument counts every delta itself.
+func TestATraceThatSkipsUnsubmittedDeltasFails(t *testing.T) {
+	b := synthAnswers()
+	var submitted int64
+	for i := range b.steps {
+		e := b.steps[i].trace
+		if e == nil {
+			continue
+		}
+		skipped := *e
+		skipped.N = submitted
+		b.steps[i].trace = &skipped
+		if e.Kind == gptlive.TraceAudio && strings.Trim(string(e.Audio), "\x00") != "" {
+			submitted += int64(len(e.Audio) / 2)
+		}
+	}
+	report := analyseTimeline(t.Context(), recordSynth(t, b), newFakeWhisper(t).client(), defaultTimelineOptions())
+	if !strings.HasPrefix(report.verdict, "FAIL: the adapter's clock is not the primary stream's") {
+		t.Fatalf("verdict %q, want FAIL for the adapter's clock", report.verdict)
+	}
+}
+
+// statusServer answers GET /api/status with the recorder idle and paused,
+// or with a session active once active is set.
+func statusServer(t *testing.T, active *atomic.Bool) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		id := ""
+		if active.Load() {
+			id = "2026-12-14-meeting"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"paused": id == "", "capturing": id != "", "active_session_id": id})
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL + "/api/status"
+}
+
+// writeQuestions writes n questions, each 400 ms of a 16 kHz tone.
+func writeQuestions(t *testing.T, n int) string {
+	t.Helper()
+	dir := t.TempDir()
+	for i := range n {
+		pcm := make([]int16, 6400)
+		for j := range pcm {
+			pcm[j] = int16(5000 * (1 - 2*((j/8)%2)))
+		}
+		if err := writeCorpusWAV(filepath.Join(dir, fmt.Sprintf("q%d.wav", i+1)), pcm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// fakeLiveBackends is the instrument's GPT-Live on the test server, its
+// Output on a speaker that plays nothing in real time, and whisper-1 on f.
+func fakeLiveBackends(server *gptlivetest.Server, f *fakeWhisper) timelineBackends {
+	return timelineBackends{
+		voice: func(trace func(gptlive.TraceEvent)) (voice.Voice, error) {
+			return gptlive.New(gptlive.Config{URL: server.URL(), Model: "gpt-live-1.1", BackendModel: "gpt-5.2",
+				Token: func(context.Context) (string, error) { return "access-token", nil }, Trace: trace})
+		},
+		whisper: f.client(),
+		output: func() *audio.Output {
+			return audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+				return pacedSilence{rate: gptlive.SampleRate}, gptlive.SampleRate, nil
+			}})
+		},
+	}
+}
+
+// answerQuestions plays GPT-Live on conn: it streams, and once a question's
+// audio has come and stopped it answers with 8 words, 2.3 s from its first
+// loud frame to its last, each with its fragment. It reports each question
+// heard on heard, and closes closed when the client sends session.close. The
+// first answer's fragments lie at 0 ms and the later ones' far ahead, so that
+// each answer's words match its own fragments: the matcher reads the
+// fragments that end no more than 2 s before an answer's speech.
+func answerQuestions(conn *gptlivetest.Conn, heard chan<- int, closed chan<- struct{}) {
+	inQuestion, questions, words := false, 0, 0
+	for event := range conn.Events() {
+		switch event.Type {
+		case gptlivetest.SessionClose:
+			conn.SessionClosed()
+			close(closed)
+			return
+		case gptlivetest.SessionAudioAppend:
+			raw, _ := base64.StdEncoding.DecodeString(event.Audio)
+			sound := strings.Trim(string(raw), "\x00") != ""
+			switch {
+			case sound && !inQuestion:
+				inQuestion = true
+			case !sound && inQuestion:
+				inQuestion = false
+				questions++
+				heard <- questions
+				var pcm []int16
+				for range 8 {
+					at := int64(1 << 40)
+					if questions == 1 {
+						at = 0
+					}
+					conn.OutputTranscriptAt(fmt.Sprintf(" w%d", words), at, at, fmt.Sprintf("event_%d", words))
+					amp := int16(3000 + 10*words)
+					for i := range 4800 {
+						pcm = append(pcm, amp*int16(1-2*(i%2)))
+					}
+					pcm = append(pcm, make([]int16, 2400)...)
+					words++
+				}
+				conn.QueueAudio(pcm)
+			}
+		}
+	}
+}
+
+// TestTheTimelinePlaysEachQuestionAndKeepsTheStream fails if the command,
+// against GPT-Live's test server, does not unmute the session, play each
+// question into its input in real time, the next once the answer has had
+// quietAfter with no loud frame, stop once -minutes of answer audio were
+// measured, close its session, and keep the primary stream and the
+// transcript deltas under -out with -keep; or if a correct adapter's clock
+// FAILs it. Its few words make it UNKNOWN. quietAfter is 2.1 s, past Z, so
+// each answer is a speech of its own.
+func TestTheTimelinePlaysEachQuestionAndKeepsTheStream(t *testing.T) {
+	server, whisper := gptlivetest.NewServer(t), newFakeWhisper(t)
+	out := filepath.Join(t.TempDir(), "run")
+	o := &timelineOptions{
+		questions: writeQuestions(t, 3), minutes: 3.6 / 60, out: out, keep: true,
+		windowEndMS: 2000, windowStartMS: 600, statusURL: statusServer(t, new(atomic.Bool)),
+		quietAfter: 2100 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 100 * time.Millisecond,
+	}
+	var stdout, stderr strings.Builder
+	done := make(chan int, 1)
+	go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, whisper), &stdout, &stderr) }()
+	conn := server.Connection(t)
+	conn.Start(t)
+	// The unmute comes first: no question plays into a muted session.
+	conn.Expect(t, gptlivetest.SessionUnmute)
+	conn.Stream(t)
+	heard, closed := make(chan int, 8), make(chan struct{})
+	go answerQuestions(conn, heard, closed)
+	var code int
+	select {
+	case code = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the run did not end")
+	}
+	select {
+	case <-closed:
+	default:
+		t.Fatal("the run ended without closing its session")
+	}
+	if n := len(heard); n != 2 {
+		t.Fatalf("the server heard %d questions, want 2: two answers of 2.3 s hold the 3.6 s asked for", n)
+	}
+	report := stdout.String()
+	for _, want := range []string{"2 questions, 4.6 s of answer audio", "14 words matched in 2 regions", "UNKNOWN: matched 14 words; the verdict needs 200", "kept in " + out} {
+		if !strings.Contains(report, want) {
+			t.Errorf("the report lacks %q:\n%s%s", want, report, stderr.String())
+		}
+	}
+	if code != 1 || strings.Contains(report, "FAIL") {
+		t.Fatalf("exit %d with %q, want 1 and no FAIL", code, report)
+	}
+	info, err := os.Stat(out)
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("-out %s: %v, mode %v; want a directory of mode 0700", out, err, info)
+	}
+	pcm, err := os.ReadFile(filepath.Join(out, "primary.pcm"))
+	if err != nil || len(pcm) == 0 || len(pcm)%(2*synthDelta) != 0 {
+		t.Fatalf("primary.pcm: %d bytes, %v; want the whole stream in 100 ms deltas", len(pcm), err)
+	}
+	f, err := os.Open(filepath.Join(out, "transcript.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	var lines int
+	for scan := bufio.NewScanner(f); scan.Scan(); lines++ {
+		var fragment struct {
+			Text    string `json:"text"`
+			StartMS *int64 `json:"start_ms"`
+			EndMS   *int64 `json:"end_ms"`
+			EventID string `json:"event_id"`
+			N       *int64 `json:"n"`
+		}
+		if err := json.Unmarshal(scan.Bytes(), &fragment); err != nil || fragment.Text != fmt.Sprintf(" w%d", lines) || fragment.StartMS == nil || fragment.EndMS == nil || fragment.EventID == "" || fragment.N == nil {
+			t.Fatalf("transcript.jsonl line %d = %s (%v), want fragment w%d with its times, event_id and n", lines+1, scan.Text(), err, lines)
+		}
+	}
+	if lines != 16 {
+		t.Fatalf("transcript.jsonl holds %d fragments, want 16", lines)
+	}
+}
+
+// TestTheTimelineStopsWhenTheUnitLeavesPause fails if the command, once GET
+// /api/status reads a session active, does not close its session and stop
+// UNKNOWN, deleting -out.
+func TestTheTimelineStopsWhenTheUnitLeavesPause(t *testing.T) {
+	server, whisper := gptlivetest.NewServer(t), newFakeWhisper(t)
+	active := new(atomic.Bool)
+	out := filepath.Join(t.TempDir(), "run")
+	o := &timelineOptions{
+		questions: writeQuestions(t, 3), minutes: 10, out: out,
+		windowEndMS: 2000, windowStartMS: 600, statusURL: statusServer(t, active),
+		quietAfter: 400 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 100 * time.Millisecond,
+	}
+	var stdout, stderr strings.Builder
+	done := make(chan int, 1)
+	go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, whisper), &stdout, &stderr) }()
+	conn := server.Connection(t)
+	conn.Start(t)
+	conn.Stream(t)
+	heard, closed := make(chan int, 8), make(chan struct{})
+	go answerQuestions(conn, heard, closed)
+	<-heard
+	active.Store(true)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session stayed open after the unit left pause")
+	}
+	var code int
+	select {
+	case code = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run did not end")
+	}
+	if code != 1 || !strings.Contains(stdout.String(), "UNKNOWN: refusing to run while recording") {
+		t.Fatalf("exit %d with %q, want 1 and UNKNOWN for the recorder", code, stdout.String())
+	}
+	if whisper.requests() != 0 {
+		t.Errorf("whisper-1 was asked %d times after the unit left pause, want none", whisper.requests())
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("-out after the run: %v, want it deleted", err)
+	}
+}
+
+// TestTheTimelineRefusesWhileASessionIsActive fails if the command, while GET
+// /api/status reads a session active, opens GPT-Live, creates -out or
+// exits other than 1 with UNKNOWN.
+func TestTheTimelineRefusesWhileASessionIsActive(t *testing.T) {
+	server, whisper := gptlivetest.NewServer(t), newFakeWhisper(t)
+	active := new(atomic.Bool)
+	active.Store(true)
+	out := filepath.Join(t.TempDir(), "run")
+	o := &timelineOptions{questions: writeQuestions(t, 1), minutes: 10, out: out, windowEndMS: 2000, windowStartMS: 600, statusURL: statusServer(t, active)}
+	var stdout, stderr strings.Builder
+	code := runTimeline(t.Context(), o, fakeLiveBackends(server, whisper), &stdout, &stderr)
+	server.RequireNoConnection(t, 300*time.Millisecond)
+	if code != 1 || !strings.HasPrefix(stdout.String(), "UNKNOWN: refusing to run while recording") {
+		t.Fatalf("exit %d with %q, want 1 and UNKNOWN", code, stdout.String())
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("-out: %v, want it not created", err)
+	}
+}
+
+// TestTheTimelineDialsTheVoicesProvider fails if the instrument does not
+// open GPT-Live as voice B does (newVoiceB: the provider voice.gptlive.model
+// names, its credential, the model and voice.backend_model), or sends
+// whisper-1's requests anywhere but that provider, with its credential.
+func TestTheTimelineDialsTheVoicesProvider(t *testing.T) {
+	const keyEnv = "EXAMPLE_LIVE_KEY"
+	calls, url := startProviderSocket(t, "")
+	cfg := &config.Config{
+		Providers: map[string]config.Provider{
+			"office-live": {API: config.APIOpenAI, URL: url + "/v1", Auth: config.ProviderAuth{Kind: config.AuthAPIKey, Env: keyEnv}},
+		},
+		ProviderKeys: map[string]string{keyEnv: "sk-1"},
+		Voice: config.Voice{Engine: config.VoiceEngineGPTLive, BackendModel: "gpt-backend-example",
+			GPTLive: config.GPTLive{Model: "office-live/gpt-live-example"}},
+	}
+	b, err := timelineBackendsFor(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := b.voice(func(gptlive.TraceEvent) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openSession(t, v)
+	call := takeSocketCall(t, calls)
+	var start struct {
+		Session struct {
+			Model      string `json:"model"`
+			Delegation struct {
+				Responses struct {
+					Model string            `json:"model"`
+					Tools []json.RawMessage `json:"tools"`
+				} `json:"responses"`
+			} `json:"delegation"`
+		} `json:"session"`
+	}
+	_ = json.Unmarshal(call.first, &start)
+	if call.path != "/v1/live/sessions" || call.auth != "Bearer sk-1" || start.Session.Model != "gpt-live-example" || start.Session.Delegation.Responses.Model != "gpt-backend-example" {
+		t.Fatalf("the instrument dialled %q with Authorization %q and started %s; want voice B's session", call.path, call.auth, call.first)
+	}
+	if _, err := b.whisper.words(t.Context(), make([]byte, 4800)); err == nil {
+		t.Fatal("the provider socket answered a transcription")
+	}
+	if call := takeSocketCall(t, calls); call.path != "/v1/audio/transcriptions" || call.auth != "Bearer sk-1" {
+		t.Fatalf("whisper-1 went to %q with Authorization %q; want the provider's /v1/audio/transcriptions with its key", call.path, call.auth)
+	}
+}
+
+func TestMeasureUsageNamesTheTimeline(t *testing.T) {
+	if !strings.Contains(measureUsage, "ghost-wispr measure gptlive-timeline -questions DIR") {
+		t.Fatalf("measureUsage does not name measure gptlive-timeline:\n%s", measureUsage)
+	}
+}
+
+// TestRunbookSaysHowToMeasureGPTLiveWordTiming fails if docs/pi-setup.md does
+// not say how to make the questions, how to run the measurement with the
+// recorder's environment, and where its report goes.
+func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
+	section := runbookSection(t, "## Measure GPT-Live's word timing")
+	for _, words := range []string{
+		"`ffmpeg -i IN -ar 16000 -ac 1 -sample_fmt s16 OUT.wav`",
+		`"Wispr, explain in a few sentences how a rainbow forms."`,
+		"--property=EnvironmentFile=/opt/ghost-wispr/.env",
+		`/opt/ghost-wispr/ghost-wispr measure gptlive-timeline -questions "$HOME/gptlive-questions"`,
+		"with the unit paused and no session active",
+		"ALSA's `null` PCM",
+		"`-keep`",
+		"dispatch://INFRA-7459",
+	} {
+		if !strings.Contains(section, words) {
+			t.Errorf("the runbook's \"Measure GPT-Live's word timing\" does not say %q", words)
+		}
+	}
+}

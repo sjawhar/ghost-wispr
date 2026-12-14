@@ -738,21 +738,31 @@ func voiceTiming(logger *slog.Logger) func(event, sessionID string, at monoclock
 // workload identity on the office Pi), which hands each turn to
 // voice.backend_model through Responses delegation.
 func newVoiceB(cfg *config.Config) (voice.Voice, error) {
-	if strings.TrimSpace(cfg.Voice.BackendModel) == "" {
-		return nil, errors.New("voice B: set voice.backend_model to the model GPT-Live hands its turns to")
-	}
-	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
+	conf, _, err := voiceBConfig(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("voice B: %w", err)
+		return nil, err
 	}
-	if err := p.Ready(); err != nil {
-		return nil, fmt.Errorf("voice B: %w", err)
-	}
-	live, err := gptlive.New(gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, BackendModel: strings.TrimSpace(cfg.Voice.BackendModel), Token: p.Credential})
+	live, err := gptlive.New(conf)
 	if err != nil {
 		return nil, fmt.Errorf("voice B: %w", err)
 	}
 	return live, nil
+}
+
+// voiceBConfig is voice B's GPT-Live configuration, and the provider it signs
+// in to: what newVoiceB builds, and ghost-wispr measure gptlive-timeline too.
+func voiceBConfig(cfg *config.Config) (gptlive.Config, *providers.Provider, error) {
+	if strings.TrimSpace(cfg.Voice.BackendModel) == "" {
+		return gptlive.Config{}, nil, errors.New("voice B: set voice.backend_model to the model GPT-Live hands its turns to")
+	}
+	p, model, err := unitProviders.of(cfg).Model(cfg, config.RoleGPTLive, cfg.Voice.GPTLive.Model)
+	if err != nil {
+		return gptlive.Config{}, nil, fmt.Errorf("voice B: %w", err)
+	}
+	if err := p.Ready(); err != nil {
+		return gptlive.Config{}, nil, fmt.Errorf("voice B: %w", err)
+	}
+	return gptlive.Config{URL: socketURL(p, "/live/sessions"), Model: model, BackendModel: strings.TrimSpace(cfg.Voice.BackendModel), Token: p.Credential}, p, nil
 }
 
 // socketURL is the WebSocket URL of path on a provider that names a url

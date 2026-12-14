@@ -747,7 +747,7 @@ func (w *timelineWriter) open() error {
 	}
 	w.file, w.buf, w.end = f, buf, w.written+samples
 	w.files = append(w.files, transcriptManifestFile{File: name, From: corpusSeconds(w.written), Samples: samples})
-	_, err = buf.Write(corpusWAVHeader(samples))
+	_, err = buf.Write(pcmWAVHeader(samples, local.SampleRate))
 	return err
 }
 
@@ -973,17 +973,18 @@ func writeCorpusJSON(path string, v any) error {
 // writeCorpusWAV writes pcm to path as a WAV of the measurements' format.
 func writeCorpusWAV(path string, pcm []int16) error {
 	return writeCorpusFile(path, func(buf *bufio.Writer) error {
-		if _, err := buf.Write(corpusWAVHeader(len(pcm))); err != nil {
+		if _, err := buf.Write(pcmWAVHeader(len(pcm), local.SampleRate)); err != nil {
 			return err
 		}
 		return writeSamples(buf, pcm)
 	})
 }
 
-// corpusWAVHeader is the header of a WAV of samples samples of 16 kHz mono 16-bit PCM, the format
-// local.ReadWAV reads: the RIFF chunk, then the fmt chunk (16 bytes: PCM, one channel, the sample
-// rate, the bytes a second, 2 bytes a sample, 16 bits a sample), then the data chunk's header.
-func corpusWAVHeader(samples int) []byte {
+// pcmWAVHeader is the header of a WAV of samples samples of mono 16-bit PCM at rate, the format
+// local.ReadWAV reads at 16 kHz: the RIFF chunk, then the fmt chunk (16 bytes: PCM, one channel,
+// the sample rate, the bytes a second, 2 bytes a sample, 16 bits a sample), then the data chunk's
+// header.
+func pcmWAVHeader(samples, rate int) []byte {
 	le := binary.LittleEndian
 	header := make([]byte, 0, 44)
 	header = append(header, "RIFF"...)
@@ -992,8 +993,8 @@ func corpusWAVHeader(samples int) []byte {
 	header = le.AppendUint32(header, 16)
 	header = le.AppendUint16(header, 1)
 	header = le.AppendUint16(header, 1)
-	header = le.AppendUint32(header, local.SampleRate)
-	header = le.AppendUint32(header, 2*local.SampleRate)
+	header = le.AppendUint32(header, uint32(rate))
+	header = le.AppendUint32(header, uint32(2*rate))
 	header = le.AppendUint16(header, 2)
 	header = le.AppendUint16(header, 16)
 	header = append(header, "data"...)
