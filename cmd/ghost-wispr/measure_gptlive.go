@@ -81,20 +81,18 @@ const (
 // of -questions, in name order and again from the first, into the session in real time, the
 // next once the answer has had 5 s with no loud frame, until -minutes of answer audio (each
 // answer's first to last loud frame) were measured. Then it sends each speech of GPT-Live's own
-// primary audio to OpenAI's whisper-1, with the voice's credential, for its word times, matches
-// them by their place to the transcript's words, rebuilt across its deltas, and reports. A word
-// is measured only when every longest match gives it the same transcript word. The primary
-// stream and the transcript deltas are kept in -out (mode 0700), deleted at the end unless
-// -keep.
+// primary audio to OpenAI's whisper-1, with the voice's credential, for its word times, and
+// reports. A word is measured only when its text occurs once in the run's transcript, rebuilt
+// across its deltas, and once in whisper-1's words (timelineUniquePairs); no other word decides
+// anything. The primary stream and the transcript deltas are kept in -out (mode 0700), deleted
+// at the end unless -keep.
 //
 // PASS: at least 200 words measured, each word's audio ending at most -window-end-ms - 300 ms
 // after its end_ms and starting at least -window-start-ms + 50 ms after its start_ms. FAIL: a
-// word outside them, a word that could be more than one transcript word and lies outside as
-// each, or an adapter whose primary count is not the instrument's. UNKNOWN: fewer words, a word
-// that could be more than one transcript word and lies outside as one and inside as another, a
-// control that does not fail, the recorder leaving pause, or a run that ends short: the session
-// ending, or three questions in a row with no answer within 30 s. A wrong argument exits 2;
-// anything but PASS exits 1.
+// measured word outside them, or an adapter whose primary count is not the instrument's.
+// UNKNOWN: fewer measured words, a control that does not fail, the recorder leaving pause, or a
+// run that ends short: the session ending, or three questions in a row with no answer within
+// 30 s. A wrong argument exits 2; anything but PASS exits 1.
 func runMeasureGPTLiveTimeline(args []string, stdout, stderr io.Writer) int {
 	o := timelineOptions{quietAfter: 5 * time.Second, answerTimeout: 30 * time.Second, statusEvery: 5 * time.Second}
 	flags := flag.NewFlagSet("measure gptlive-timeline", flag.ContinueOnError)
@@ -965,12 +963,10 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 		}
 		regions = append(regions, region{span: span, words: heard})
 	}
-	// Every region's words, in order, are matched to the whole transcript's words by their
-	// place among the others, never by their times: a word whose audio lies far from its
-	// transcript times is the one the measurement is for. A word is measured only when every
-	// longest match of the two sequences gives it the same transcript word; one that could be
-	// either of several, as a "the" whose neighbours whisper-1 dropped, is kept aside with each
-	// of them, and the verdict asks whether which one it is decides the window.
+	// A word is measured only when its text occurs once in the whole transcript and once in
+	// whisper-1's words for the run: then the two can be nothing but each other, whatever
+	// their times, and a word whose audio lies far from its transcript times is still found.
+	// Every other word, "the" and every repeat, is not measured and decides nothing.
 	said := timelineTranscriptWords(r.fragments)
 	saidNorms := make([]string, len(said))
 	for i := range said {
@@ -982,48 +978,28 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 			heardNorms = append(heardNorms, timelineNorm(hw.Word))
 		}
 	}
-	correspondence := timelineCorrespondence(saidNorms, heardNorms)
+	pairs, crossed := timelineUniquePairs(saidNorms, heardNorms)
+	match := make(map[int]int, len(pairs)) // heard index → said index
+	for _, p := range pairs {
+		match[p.heard] = p.said
+	}
 	var words []timelineWord
-	var uncertain []timelineUncertain
-	untimed, next, one, several := 0, 0, 0, 0
+	untimed, next := 0, 0
 	for k := range regions {
 		rg := &regions[k]
 		baseMS := samplesMS(rg.span.start)
 		for i, hw := range rg.words {
-			candidates := correspondence[next]
+			m, ok := match[next]
 			next++
-			switch {
-			case len(candidates) == 1:
-				one++
-			case len(candidates) > 1:
-				several++
-			}
 			// whisper-1 puts a region's leading silence into its first word.
-			if len(candidates) == 0 || i == 0 {
+			if !ok || i == 0 {
 				continue
 			}
-			start, end := baseMS+hw.Start*1000, baseMS+hw.End*1000
-			if len(candidates) > 1 {
-				u := timelineUncertain{text: heardNorms[next-1], audioStartMS: start}
-				for _, c := range candidates {
-					if !said[c].timed {
-						u.untimed++
-						continue
-					}
-					u.candidates = append(u.candidates, timelineCandidate{
-						startMS: said[c].startMS, endMS: said[c].endMS,
-						endOff:   int64(math.Round(end - float64(said[c].endMS))),
-						startOff: int64(math.Round(start - float64(said[c].startMS))),
-					})
-				}
-				uncertain = append(uncertain, u)
-				continue
-			}
-			m := candidates[0]
 			if !said[m].timed {
 				untimed++
 				continue
 			}
+			start, end := baseMS+hw.Start*1000, baseMS+hw.End*1000
 			words = append(words, timelineWord{
 				text: said[m].norm, audioStartMS: start, audioEndMS: end,
 				endOff:   int64(math.Round(end - float64(said[m].endMS))),
@@ -1033,13 +1009,20 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 		}
 	}
 	rep.words, rep.regions = len(words), len(regions)
-	rep.printf("gptlive-timeline: %d questions, %.1f s of answer audio; %d words matched in %d regions", len(r.questions), float64(answers.audio)/timelineRate, len(words), len(regions))
-	rep.printf("alignment: of %d whisper-1 words, %d match one transcript word, %d could be more than one, %d match none; the transcript has %d words", len(heardNorms), one, several, len(heardNorms)-one-several, len(said))
-	if len(uncertain) > 0 {
-		rep.printf("NOTE: %d whisper-1 words could each be more than one transcript word, and are not measured", len(uncertain))
-	}
+	rep.printf("gptlive-timeline: %d questions, %.1f s of answer audio; %d words measured in %d regions", len(r.questions), float64(answers.audio)/timelineRate, len(words), len(regions))
+	rep.printf("matching: %d transcript words and %d whisper-1 words; %d occur once in each, %d of them dropped as out of order; no other word is measured", len(said), len(heardNorms), len(pairs)+crossed, crossed)
 	if untimed > 0 {
-		rep.printf("NOTE: %d matched words have a delta with no start_ms or end_ms, and are not measured", untimed)
+		rep.printf("NOTE: %d words that occur once in each have a delta with no start_ms or end_ms, and are not measured", untimed)
+	}
+	plays := map[string]int{}
+	for _, q := range r.questions {
+		plays[q.name]++
+	}
+	for _, q := range r.questions {
+		if n := plays[q.name]; n > 1 {
+			rep.printf("NOTE: %s played %d times: words its answers repeat occur more than once and are not measured; give more questions", q.name, n)
+			plays[q.name] = 0
+		}
 	}
 	if len(refused) > 0 {
 		rep.printf("NOTE: %d of %d speeches were not transcribed; the first: %s", len(refused), len(speeches), refused[0])
@@ -1093,7 +1076,7 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 		rep.verdict = "FAIL: the adapter's clock is not the primary stream's (" + r.clockFault + ")"
 		return rep
 	case len(words) < timelineMinWords:
-		rep.verdict = fmt.Sprintf("UNKNOWN: matched %d words; the verdict needs %d", len(words), timelineMinWords)
+		rep.verdict = fmt.Sprintf("UNKNOWN: measured %d words that occur once in the transcript and once in whisper-1's words; the verdict needs %d", len(words), timelineMinWords)
 		return rep
 	}
 	// Control (a) and the verdict take the one decision, timelineWindow.fails: a control that
@@ -1124,29 +1107,6 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 		insertOK = ok
 		break
 	}
-	// An uncertain word that lies outside the window as each transcript word it could be is
-	// outside; one that lies outside as one and inside as another leaves the verdict open.
-	var outside, open *timelineUncertain
-	for k := range uncertain {
-		u := &uncertain[k]
-		in, out := 0, 0
-		for _, c := range u.candidates {
-			if window.fails([]int64{c.endOff}, []int64{c.startOff}) == "" {
-				in++
-			} else {
-				out++
-			}
-		}
-		switch {
-		case out > 0 && in == 0 && u.untimed == 0 && outside == nil:
-			outside = u
-		case out > 0 && in > 0:
-			rep.printf("uncertain: %s", u.describe(window))
-			if open == nil {
-				open = u
-			}
-		}
-	}
 	switch why := window.fails(ends, starts); {
 	case endsControl == "" || startsControl == "":
 		rep.verdict = "UNKNOWN: the window check cannot fail"
@@ -1154,10 +1114,6 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 		rep.verdict = "UNKNOWN: whisper-1's word times do not follow the audio"
 	case why != "":
 		rep.verdict = "FAIL: " + why
-	case outside != nil:
-		rep.verdict = "FAIL: " + outside.describe(window) + "; it lies outside the window as each"
-	case open != nil:
-		rep.verdict = "UNKNOWN: " + open.describe(window) + "; which it is decides the verdict"
 	default:
 		rep.verdict = fmt.Sprintf("PASS: %d words, every end offset at most %d ms and every start offset at least %d ms", len(words), window.endLimit, window.startLimit)
 	}
@@ -1324,102 +1280,61 @@ func timelineTranscriptWords(fragments []timelineFragment) []timelineTranscriptW
 	return out
 }
 
-// timelineCorrespondence matches heard to said, two sequences of normalised words, by their
-// longest common subsequences: each word is matched by its place among the others, whatever its
-// times. It returns, for each word of heard, the indices of said, in order, that some longest
-// common subsequence matches it to: one when every longest match agrees, more when the order
-// leaves a choice (a repeated word whose neighbours one side dropped), none when no longest
-// match takes it. An empty word matches none.
-//
-// (i, j) lies on a longest common subsequence of length L exactly when said[i] == heard[j] and
-// LCS(said[:i], heard[:j]) + 1 + LCS(said[i+1:], heard[j+1:]) == L. It reads the forward and
-// backward scores row by row, keeping the forward score of each pair of equal words alone.
-func timelineCorrespondence(said, heard []string) [][]int {
-	n, m := len(said), len(heard)
-	at := map[string][]int{} // each word's indices in heard
-	for j, w := range heard {
-		if w != "" {
-			at[w] = append(at[w], j)
-		}
-	}
-	// forward[i][k]: LCS(said[:i], heard[:at[said[i]][k]]).
-	forward := make([][]int32, n)
-	row, next := make([]int32, m+1), make([]int32, m+1)
-	for i := range n {
-		js := at[said[i]]
-		if len(js) > 0 {
-			forward[i] = make([]int32, len(js))
-			for k, j := range js {
-				forward[i][k] = row[j]
-			}
-		}
-		next[0] = 0
-		for j := 1; j <= m; j++ {
-			if len(js) > 0 && said[i] == heard[j-1] {
-				next[j] = row[j-1] + 1
-			} else {
-				next[j] = max(row[j], next[j-1])
-			}
-		}
-		row, next = next, row
-	}
-	longest := row[m]
-	correspondence := make([][]int, m)
-	clear(row) // backward: row holds LCS(said[i+1:], heard[j:]) for j in [0, m]
-	for i := n - 1; i >= 0; i-- {
-		js := at[said[i]]
-		for k, j := range js {
-			if forward[i][k]+1+row[j+1] == longest {
-				correspondence[j] = append(correspondence[j], i)
-			}
-		}
-		next[m] = 0
-		for j := m - 1; j >= 0; j-- {
-			if len(js) > 0 && said[i] == heard[j] {
-				next[j] = row[j+1] + 1
-			} else {
-				next[j] = max(row[j], next[j+1])
-			}
-		}
-		row, next = next, row
-	}
-	for _, c := range correspondence {
-		slices.Reverse(c)
-	}
-	return correspondence
+// timelinePair is a transcript word and a whisper-1 word matched by identity: their normalised
+// text occurs once in the transcript and once in whisper-1's words, so they can be nothing but
+// each other.
+type timelinePair struct {
+	said, heard int
 }
 
-// timelineUncertain is a whisper-1 word that more than one transcript word could be: its
-// normalised text, its audio's start on the primary stream, and its offsets as each timed
-// transcript word it could be, with how many it could be have no time. It is not measured.
-type timelineUncertain struct {
-	text         string
-	audioStartMS float64
-	candidates   []timelineCandidate
-	untimed      int
-}
-
-// timelineCandidate is one transcript word an uncertain word could be: its times on the
-// session's timeline, and the word's offsets as it.
-type timelineCandidate struct {
-	startMS, endMS   int64
-	endOff, startOff int64
-}
-
-// describe names the word and what it would be as each transcript word it could be.
-func (u *timelineUncertain) describe(window timelineWindow) string {
-	as := make([]string, len(u.candidates))
-	for k, c := range u.candidates {
-		where := "inside"
-		if window.fails([]int64{c.endOff}, []int64{c.startOff}) != "" {
-			where = "outside the window"
+// timelineUniquePairs matches heard to said, two sequences of normalised words, by identity
+// alone: a word is paired only when its text occurs exactly once in said and exactly once in
+// heard. It returns the pairs in said's order, and how many pairs it dropped because their
+// order crosses another pair's: one of two crossing pairs is wrong (a word whisper-1 misheard as
+// another's text), and nothing tells which, so both go. An empty word is never paired.
+func timelineUniquePairs(said, heard []string) (pairs []timelinePair, crossed int) {
+	heardAt := timelineOnce(heard)
+	saidAt := timelineOnce(said)
+	var found []timelinePair
+	for i, w := range said {
+		if j, ok := heardAt[w]; ok && j >= 0 && saidAt[w] == i {
+			found = append(found, timelinePair{said: i, heard: j})
 		}
-		as[k] = fmt.Sprintf("the transcript's %q over [%d, %d] ms (end offset %d ms, start offset %d ms: %s)", u.text, c.startMS, c.endMS, c.endOff, c.startOff, where)
 	}
-	if u.untimed > 0 {
-		as = append(as, fmt.Sprintf("%d with no time", u.untimed))
+	// A pair crosses another when a pair before it in said comes after it in heard, or one
+	// after it in said comes before it in heard.
+	later := make([]int, len(found)+1) // later[k]: the least heard index of found[k:]
+	later[len(found)] = len(heard)
+	for k := len(found) - 1; k >= 0; k-- {
+		later[k] = min(later[k+1], found[k].heard)
 	}
-	return fmt.Sprintf("whisper-1's %q at %.2f s could be %s", u.text, u.audioStartMS/1000, strings.Join(as, " or "))
+	earlier := -1 // the greatest heard index of found[:k]
+	for k, p := range found {
+		if earlier > p.heard || later[k+1] < p.heard {
+			crossed++
+		} else {
+			pairs = append(pairs, p)
+		}
+		earlier = max(earlier, p.heard)
+	}
+	return pairs, crossed
+}
+
+// timelineOnce is where each nonempty word of words occurs: its index when it occurs once, -1
+// when it occurs more than once.
+func timelineOnce(words []string) map[string]int {
+	at := make(map[string]int, len(words))
+	for i, w := range words {
+		if w == "" {
+			continue
+		}
+		if _, seen := at[w]; seen {
+			at[w] = -1
+		} else {
+			at[w] = i
+		}
+	}
+	return at
 }
 
 // timelineWindow is the window's decision on a run's offsets, the one the verdict and its
@@ -1463,11 +1378,11 @@ func offsetStats(offsets []int64, high bool) string {
 }
 
 // insertControl is control (b): a copy of a region's audio with 1,000 ms of zeros inserted
-// between its third and fourth words, transcribed again. Each word matched in both must move as
-// the audio did: by at most 120 ms before the insert, by 1,000 +- 120 ms after it. The two
-// edges that touch the zeros, the third word's end and the fourth's start, are not checked:
-// whisper-1 puts silence into the word beside it, as it puts a region's leading silence into
-// its first word.
+// between its third and fourth words, transcribed again. Each word that occurs once in each
+// transcription (timelineUniquePairs) must move as the audio did: by at most 120 ms before the
+// insert, by 1,000 +- 120 ms after it. The two edges that touch the zeros, the third word's
+// end and the fourth's start, are not checked: whisper-1 puts silence into the word beside it,
+// as it puts a region's leading silence into its first word.
 func insertControl(ctx context.Context, w *whisperClient, audio []byte, before []whisperWord) (string, bool) {
 	cut := int64(math.Round((before[2].End + before[3].Start) / 2 * timelineRate))
 	cut = max(0, min(cut, int64(len(audio)/2)))
@@ -1491,12 +1406,10 @@ func insertControl(ctx context.Context, w *whisperClient, audio []byte, before [
 	for j := range after {
 		afterNorms[j] = timelineNorm(after[j].Word)
 	}
-	// A word is compared only with the one word every longest match gives it.
-	for j, candidates := range timelineCorrespondence(beforeNorms, afterNorms) {
-		if len(candidates) != 1 {
-			continue
-		}
-		i := candidates[0]
+	// A word is compared only with the one word of its text in the other transcription.
+	pairs, _ := timelineUniquePairs(beforeNorms, afterNorms)
+	for _, p := range pairs {
+		i, j := p.said, p.heard
 		// Before the zeros, the third word's end touches them; after, the fourth's start.
 		moves := []float64{(after[j].Start - before[i].Start) * 1000, (after[j].End - before[i].End) * 1000}
 		if i <= 2 {
