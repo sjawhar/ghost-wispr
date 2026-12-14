@@ -186,9 +186,12 @@ type fakeWhisper struct {
 	server       *httptest.Server
 	ignoreInsert bool
 	noWords      bool
-	mu           sync.Mutex
-	asked        int
-	answered     map[string]json.RawMessage
+	// edit, when set, renames each word it is given, or drops it (keep false),
+	// in every answer, the insert control's included.
+	edit     func(name string) (renamed string, keep bool)
+	mu       sync.Mutex
+	asked    int
+	answered map[string]json.RawMessage
 }
 
 func newFakeWhisper(t *testing.T) *fakeWhisper {
@@ -245,6 +248,13 @@ func (f *fakeWhisper) serve(w http.ResponseWriter, r *http.Request) {
 			start = 0
 		}
 		name := fmt.Sprintf("w%d", (burst.peak-3000)/10)
+		if f.edit != nil {
+			renamed, keep := f.edit(name)
+			if !keep {
+				continue
+			}
+			name = renamed
+		}
 		names = append(names, name)
 		words = append(words, map[string]any{"word": name, "start": start, "end": float64(burst.last+1) / gptlive.SampleRate})
 	}
@@ -451,6 +461,104 @@ func TestALateWordIsMatchedByItsPlaceNotItsTime(t *testing.T) {
 	}
 	if report.verdict != "FAIL: the largest end offset is 3100 ms, past 1700 ms" {
 		t.Fatalf("verdict %q, want FAIL for the late word", report.verdict)
+	}
+}
+
+// TestARepeatedWordWhoseMatchIsUncertainDecidesNothing fails if a whisper-1
+// word that could be either of two transcript words, because whisper-1
+// dropped the words between them, is measured as one of them: as the later
+// one its real 2,300 ms end offset reads 1,400 ms and the run passes. Sol's
+// reproduction on PR #272, round 2 (TestR2RepeatedWordOutlier): words 54 to
+// 57 have their audio 2,300 ms after their end_ms, word 54 is "the"; in the
+// ambiguous case word 57 is "the" too and whisper-1 drops 55 to 57. Its two
+// controls, the repeat with nothing dropped and the drops with no repeat,
+// still match word 54 to itself and FAIL.
+//
+// With the four words' audio 3,300 ms after their end_ms, the uncertain word
+// lies outside the window as either word, and the run FAILs naming it.
+func TestARepeatedWordWhoseMatchIsUncertainDecidesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		repeat, drop bool
+		late         int64
+	}{
+		{"control: the repeat, nothing dropped", true, false, 2300},
+		{"control: the drops, no repeat", false, true, 2300},
+		{"the repeat, and the words between dropped", true, true, 2300},
+		{"the repeat, the words between dropped, both matches outside", true, true, 3300},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := synthAnswers()
+			for _, id := range []int{54, 55, 56, 57} {
+				e := b.steps[b.transcriptStep(t, id)].trace
+				e.StartMS, e.EndMS = int64Ptr(b.words[id].audioStart/24-tc.late-200), int64Ptr(b.words[id].audioEnd/24-tc.late)
+			}
+			b.steps[b.transcriptStep(t, 54)].trace.Text = " the"
+			if tc.repeat {
+				b.steps[b.transcriptStep(t, 57)].trace.Text = " the"
+			}
+			whisper := newFakeWhisper(t)
+			whisper.edit = func(name string) (string, bool) {
+				switch {
+				case tc.drop && (name == "w55" || name == "w56" || name == "w57"):
+					return "", false
+				case name == "w54" || tc.repeat && name == "w57":
+					return "the", true
+				}
+				return name, true
+			}
+			report := analyseTimeline(t.Context(), recordSynth(t, b), whisper.client(), defaultTimelineOptions())
+			switch {
+			case !tc.drop || !tc.repeat:
+				if report.verdict != "FAIL: the largest end offset is 2300 ms, past 1700 ms" {
+					t.Fatalf("verdict %q, want FAIL for word 54's 2,300 ms end offset", report.verdict)
+				}
+				return
+			case tc.late == 3300:
+				if !strings.HasPrefix(report.verdict, `FAIL: whisper-1's "the" at `) || !strings.HasSuffix(report.verdict, "; it lies outside the window as each") ||
+					!strings.Contains(report.verdict, "end offset 3300 ms") || !strings.Contains(report.verdict, "end offset 2400 ms") {
+					t.Fatalf("verdict %q, want FAIL naming the word, outside as each of its matches", report.verdict)
+				}
+				return
+			}
+			if !strings.HasPrefix(report.verdict, `UNKNOWN: whisper-1's "the" at `) || !strings.Contains(report.verdict, "end offset 2300 ms") ||
+				!strings.Contains(report.verdict, "outside the window") || !strings.Contains(report.verdict, "end offset 1400 ms") {
+				t.Fatalf("verdict %q, want UNKNOWN naming the word and both of its matches, at 2,300 ms outside the window and 1,400 ms inside", report.verdict)
+			}
+			if report.words != len(b.matched())-4 {
+				t.Fatalf("measured %d words, want %d: the three dropped and the uncertain one are not measured", report.words, len(b.matched())-4)
+			}
+		})
+	}
+}
+
+// TestACorrespondenceIsTheTranscriptWordsEveryLongestMatchGives fails if a
+// heard word's correspondence is not every transcript word that some longest
+// common subsequence matches it to: one when the order leaves it one, more
+// when it does not, none for a word nothing matches or an empty word.
+func TestACorrespondenceIsTheTranscriptWordsEveryLongestMatchGives(t *testing.T) {
+	for _, tc := range []struct {
+		said, heard string
+		want        [][]int
+	}{
+		{"the a the b", "the b", [][]int{{0, 2}, {3}}},
+		{"x the y the", "the the", [][]int{{1}, {3}}},
+		{"a b a b", "a b", [][]int{{0, 2}, {1, 3}}},
+		{"the a the", "the a", [][]int{{0}, {1}}},
+		{"one two", "two zero", [][]int{{1}, nil}},
+	} {
+		got := timelineCorrespondence(strings.Fields(tc.said), strings.Fields(tc.heard))
+		if len(got) != len(tc.want) {
+			t.Fatalf("%q in %q: %v, want %v", tc.heard, tc.said, got, tc.want)
+		}
+		for j := range got {
+			if !slices.Equal(got[j], tc.want[j]) {
+				t.Errorf("%q in %q: heard word %d matches %v, want %v", tc.heard, tc.said, j, got[j], tc.want[j])
+			}
+		}
+	}
+	if got := timelineCorrespondence([]string{"", "a"}, []string{"", "a"}); got[0] != nil || !slices.Equal(got[1], []int{1}) {
+		t.Errorf("empty words: %v, want an empty word to match nothing", got)
 	}
 }
 
@@ -1014,6 +1122,8 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"ALSA's `null` PCM",
 		"`-keep`",
 		"dispatch://INFRA-7459",
+		"A word is measured only when every such longest match gives it the same transcript word.",
+		"the run reads UNKNOWN and names it",
 	} {
 		if !strings.Contains(section, words) {
 			t.Errorf("the runbook's \"Measure GPT-Live's word timing\" does not say %q", words)
