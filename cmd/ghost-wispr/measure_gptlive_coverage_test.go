@@ -151,3 +151,68 @@ func TestPositionalCoverageNamesAnEmptyGroupInOneAnswer(t *testing.T) {
 	}
 	linesHold(t, report, "coverage answer 1 (q1.wav): 30/40 measured; first 5: 0/5; last 5: 0/5")
 }
+
+// TestObservedPauseWithoutReturnedWords ports Sol's round-five probe. The
+// audio has a qualifying pause, but whisper-1 omits every word after it in
+// answer 1. Other answers have measured post-pause words. A 0/0 group must
+// not be mistaken for an answer that never had a qualifying pause.
+func TestObservedPauseWithoutReturnedWords(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		pauseFirst, twoPauses bool
+		dropFrom, dropTo      int
+		wantWords             int
+		wantSample            bool
+		pauseLine             string
+	}{
+		{"observed pause and omitted tail", true, false, 35, 40, 307, true, "after pause: 0/0; middle: 25/25; observed pauses: 1"},
+		{"no pause and omitted tail", false, false, 35, 40, 307, false, "after pause: 0/0; middle: 25/25; observed pauses: 0"},
+		{"one uncovered of two observed pauses", true, true, 15, 35, 292, true, "after pause: 1/1; middle: 10/10; observed pauses: 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newSynthRun()
+			b.quiet(4000)
+			for answer := range 8 {
+				b.question(fmt.Sprintf("q%d.wav", answer+1))
+				b.quiet(500)
+				for pos := range 40 {
+					pause := 100
+					if pos == 34 && (answer > 0 || tc.pauseFirst) || answer == 0 && pos == 14 && tc.twoPauses {
+						pause = 1500
+					}
+					if pos == 39 {
+						pause = 0
+					}
+					b.word(800, 1000, pause)
+				}
+				b.quiet(5000)
+			}
+			f := newFakeWhisper(t)
+			f.edit = func(name string) (string, bool) {
+				var id int
+				if _, err := fmt.Sscanf(name, "w%d", &id); err != nil {
+					t.Fatal(err)
+				}
+				return name, id < tc.dropFrom || id >= tc.dropTo
+			}
+			report := analyseTimeline(t.Context(), recordSynth(t, b), f.client(), defaultTimelineOptions())
+			if report.words != tc.wantWords {
+				t.Fatalf("measured %d words, want %d", report.words, tc.wantWords)
+			}
+			linesHold(t, report,
+				fmt.Sprintf("coverage answer 1 (q1.wav): %d/%d measured; first 5: 4/5; last 5: 5/5; %s", tc.wantWords-273, tc.wantWords-272, tc.pauseLine),
+				fmt.Sprintf("coverage speech 1: %d/%d measured; first 5: 4/5; last 5: 5/5; %s", tc.wantWords-273, tc.wantWords-272, tc.pauseLine),
+			)
+			if tc.wantSample {
+				for _, want := range []string{"PASS (sample;", "answer 1:after pause", "speech 1:after pause"} {
+					if !strings.Contains(report.verdict, want) {
+						t.Errorf("verdict %q does not name %q", report.verdict, want)
+					}
+				}
+			} else if !strings.HasPrefix(report.verdict, "PASS:") {
+				t.Errorf("verdict %q, want plain PASS when answer 1 had no qualifying pause", report.verdict)
+			}
+			t.Logf("verdict: %s\n%s", report.verdict, strings.Join(report.lines, "\n"))
+		})
+	}
+}

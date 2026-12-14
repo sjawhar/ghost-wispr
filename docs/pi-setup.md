@@ -1873,10 +1873,12 @@ times, with the same credential.
    `end_ms`, and its start offset where its audio starts less its `start_ms`, both counted on the
    stream GPT-Live sends, every delta of it, never on what the speaker played. For each answer and
    speech, and across answers, the report gives measured/available counts for the first five,
-   last five, middle and first word after a pause of at least 1,500 ms with no loud frame. Available
-   means words whisper-1 returned, including the excluded first word of each region; it does not
-   count words whisper-1 missed. First and last groups overlap when fewer than ten words are
-   available, and the middle excludes both. A group with no available words reads 0/0.
+   last five, middle and first word after a pause of at least 1,500 ms with no loud frame. It also
+   counts observed pauses in each answer and speech, even when whisper-1 returned no word after
+   one. Available means words whisper-1 returned, including the excluded first word of each
+   region; it does not count words whisper-1 missed. First and last groups overlap when fewer than
+   ten words are available, and the middle excludes both. A group with no available words reads
+   0/0. Observed pauses distinguish 0/0 after a real pause from 0/0 with no qualifying pause.
    The report also gives the largest end offset and the smallest start offset with medians and 90th
    percentiles, each half of the session apart, the longest run with no loud frame inside one
    answer against Z (2 s), each answer the voice split into two speeches, and each question played
@@ -1895,8 +1897,11 @@ Post the report on dispatch://INFRA-7459. A PASS is a result on the measured sam
 for an uncovered answer or position when choosing B or the window start. The verdict says
 `PASS (sample; ...)` and lists answers or speeches with zero measured words, aggregate position
 groups with zero measured words, and per-answer or per-speech groups that have available words
-but none measured and are covered elsewhere. When a group is uncovered overall, its local counts
-are still in the report. A 0/0 group is listed in the counts and, when aggregate, in the verdict.
+but none measured and are covered elsewhere. It also names each answer and speech with an observed
+pause whose following position has no measured word, even if whisper-1 returned no word there or
+another pause in the same answer was measured. When a group is uncovered overall, its other local
+counts are still in the report. Other 0/0 groups are listed in the counts and, when aggregate, in
+the verdict.
 A word end later than 1,700 ms, a start earlier than 650 ms or a quiet run inside one answer longer
 than 1,700 ms moves the window's bounds (B, its start, or Z) before the delivery
 change merges.
