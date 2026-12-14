@@ -338,7 +338,9 @@ func TestNaturalEndDoesNotRetireQueuedContinuation(t *testing.T) {
 // Once a delayed natural end has come, which retires nothing (D1),
 // cancellation or failure of the renewed writer before its first physical
 // frame must still end its speech once and settle every queued response, and
-// a later answer must play on a fresh Playback.
+// a later answer must play on a fresh Playback. A device failure reports one
+// output error in the whole subtest, counted over every event it reads, the
+// later answer's included (main's nextEvent did the same).
 func TestRenewedPlaybackEndsAfterDelayedCallback(t *testing.T) {
 	for _, how := range []string{"control: live continuation", "cancel", "stream failure"} {
 		t.Run(how, func(t *testing.T) {
@@ -357,6 +359,39 @@ func TestRenewedPlaybackEndsAfterDelayedCallback(t *testing.T) {
 			t.Cleanup(func() { unblock(); _ = out.Close() })
 			s, conn := openLifecycleSession(t, out, nil)
 			s.removeSpeech()
+			wantErrors := 0
+			if how == "stream failure" {
+				wantErrors = 1
+			}
+			// seen is every event the subtest reads, so that the output errors
+			// are counted over all of them, those a wait for another kind
+			// passed over included.
+			var seen []voice.TalkEvent
+			nextEvent := func(kind voice.TalkEventKind) voice.TalkEvent {
+				t.Helper()
+				deadline := time.After(5 * time.Second)
+				for {
+					select {
+					case event, ok := <-s.Events():
+						if !ok {
+							t.Fatalf("events ended before one of kind %d", kind)
+						}
+						seen = append(seen, event)
+						if event.Kind == kind {
+							return event
+						}
+					case <-deadline:
+						t.Fatalf("no event of kind %d", kind)
+						return voice.TalkEvent{}
+					}
+				}
+			}
+			heard := func(barrier string) []voice.TalkEvent {
+				t.Helper()
+				events := untilHeard(t, s, conn, barrier)
+				seen = append(seen, events...)
+				return events
+			}
 			physical := make(chan audio.SpeechEvent, 16)
 			remove := out.OnSpeech(func(event audio.SpeechEvent) { physical <- event })
 			t.Cleanup(remove)
@@ -378,7 +413,7 @@ func TestRenewedPlaybackEndsAfterDelayedCallback(t *testing.T) {
 			conn.ResponseCompleted("first")
 			conn.OutputAudio([]int16{1000, 1000})
 			s.onSpeech(next(true))
-			lifecycleEvent(t, s, voice.SpeechStarted)
+			nextEvent(voice.SpeechStarted)
 			firstEnd := next(false)
 			s.mu.Lock()
 			active := s.current
@@ -400,13 +435,13 @@ func TestRenewedPlaybackEndsAfterDelayedCallback(t *testing.T) {
 			conn.ResponseCreated("second", "second-response")
 			conn.ResponseCompleted("second")
 			conn.InputTranscript("continuation response barrier")
-			lifecycleEvent(t, s, voice.Heard)
+			nextEvent(voice.Heard)
 			s.outputAudio(encodePCM([]int16{2000, 2000}))
 			waitOwnerPlayback(t, active, func() bool { return active.writes == 2 && active.watching })
 			// The stale callback runs while the queued continuation is still
 			// valid, before the Cancel or device failure.
 			s.onSpeech(firstEnd)
-			events := untilHeard(t, s, conn, "stale end barrier")
+			events := heard("stale end barrier")
 			s.mu.Lock()
 			current := s.current
 			s.mu.Unlock()
@@ -422,7 +457,7 @@ func TestRenewedPlaybackEndsAfterDelayedCallback(t *testing.T) {
 				s.onSpeech(start)
 				s.onSpeech(next(false))
 				sendQuiet(conn, speechQuiet*time.Second/SampleRate)
-				lifecycleEvent(t, s, voice.SpeechEnded)
+				nextEvent(voice.SpeechEnded)
 			} else {
 				if how == "cancel" {
 					out.Cancel(audio.InputVoice)
@@ -433,18 +468,15 @@ func TestRenewedPlaybackEndsAfterDelayedCallback(t *testing.T) {
 				case <-time.After(5 * time.Second):
 					t.Fatal("ended queued continuation was not retired after stale callback")
 				}
-				wantErrors := 0
-				if how == "stream failure" {
-					wantErrors = 1
-				}
 				events = retiredEvents(t, s, conn, active.id, wantErrors)
+				seen = append(seen, events...)
 				s.mu.Lock()
 				current = s.current
 				s.mu.Unlock()
 				if n := count(events, voice.SpeechEnded, active.id); n != 1 || current != nil || s.Pending() != 0 {
 					t.Fatalf("ended continuation: %d SpeechEnded, writer %t, Pending %d; want 1, none and 0", n, current != nil, s.Pending())
 				}
-				if errs := count(events, voice.Err, 0); how == "stream failure" && errs != 1 || how == "cancel" && errs != 0 {
+				if errs := count(events, voice.Err, 0); errs != wantErrors {
 					t.Fatalf("%s reported %d errors", how, errs)
 				}
 				if how == "stream failure" {
@@ -464,16 +496,17 @@ func TestRenewedPlaybackEndsAfterDelayedCallback(t *testing.T) {
 					t.Fatal("later answer reused the ended writer")
 				}
 				s.onSpeech(start)
-				lifecycleEvent(t, s, voice.SpeechStarted)
+				nextEvent(voice.SpeechStarted)
 				s.onSpeech(next(false))
 				sendQuiet(conn, speechQuiet*time.Second/SampleRate)
-				lifecycleEvent(t, s, voice.SpeechEnded)
+				nextEvent(voice.SpeechEnded)
 			}
 			if got := s.Pending(); got != 0 {
 				t.Fatalf("Pending after the last speech ended = %d, want 0", got)
 			}
-			if errs := count(untilHeard(t, s, conn, "error delivery barrier"), voice.Err, 0); errs != 0 {
-				t.Fatalf("%d more output errors after the last speech", errs)
+			heard("error delivery barrier")
+			if errs := count(seen, voice.Err, 0); errs != wantErrors {
+				t.Fatalf("output errors = %d, want %d", errs, wantErrors)
 			}
 		})
 	}
