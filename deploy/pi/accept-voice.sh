@@ -70,7 +70,7 @@ source "${recording_times%/*}/pi-lib.sh" || {
 # room's own level (calibrate_rig).
 readonly loopback_threshold_db=-50
 readonly silence_seconds=0.15 silence_ms=150
-# The sound after voice_wake, the wake sound, lasts at most 400 ms, so speech is a sound that starts
+# The sound after the wake, the wake sound, lasts at most 400 ms, so speech is a sound that starts
 # at least that long after the chime starts. (The answer sound lasts 660 ms; it plays only once an
 # agent's answer is ready.)
 readonly sound_max_ms=400
@@ -205,7 +205,7 @@ Steps:
                       without waiting for voice_spoken, --follow-up 7 s, 11 s, 7 s and 11 s after the
                       voice's last word on the speaker. The voice must answer the 7 s follow-ups and
                       not the 11 s ones; a build that logs exchange_end must log it 9500 to 10500 ms
-                      after the last word, and first_audio -500 to 100 ms from the answer's onset.
+                      after the last word, and first_audio -500 to 100 ms from the voice's first sound.
                       Each round's numbers are a NOTE line, and all of them one JSON line.
   ask-holder          a question to --issue-live's agent, its answer after --go-ahead, then
                       --second-question cancelled by --never-mind.
@@ -265,7 +265,8 @@ Options:
   --keep              keep the recordings and captures, and print where
   --event-timeout S   the longest wait for each event (default $event_timeout)
   --answer-timeout S  the longest wait for an agent's answer (default $answer_timeout)
-  --chime-ms MS       exchange: the latest the chime may start after voice_wake (default $chime_ms)
+  --chime-ms MS       exchange: the latest the chime may start after the wake, the timing log's
+                      wake_heard, or voice_wake on a build that logs none (default $chime_ms)
   --speech-ms MS      exchange: the latest speech may start after the question (default $speech_ms)
   --playback-seconds S
                       playback-cancel: the playback that the underrun check needs (default $playback_seconds)
@@ -3068,11 +3069,15 @@ step_write_acts() {
 
 # step_exchange: one question on GPT-Live (voice.engine gptlive), the exchange loop's voice. Its
 # events: voice_wake at the wake, voice_exchange_started once GPT-Live's session opened or its kept
-# session unmuted (which can come before the question ends), voice_spoken once its first speech in
-# the exchange ended.
+# session unmuted (which can come before the question ends) and the exchange had its recording
+# session, voice_spoken once its first speech in the exchange ended. The chime is timed from the
+# wake on the unit's clock, the timing log's wake_heard: a build up to 6e44ac48 sent the voice_wake
+# of an exchange that starts its recording session only once that session started, at the
+# question's first final transcript, a second or more after the chime (internal/voice/loop.go). On
+# a build that logs no wake_heard, it is timed from voice_wake.
 step_exchange() {
   local wake exchange spoken wake_ms exchange_ms spoken_ms session question_started question_ended question_end_early
-  local rc chime_low chime_high chime_len from_low from_high speech_low speech_high
+  local rc heard_ms from_ms from_name chime_low chime_high chime_len from_low from_high speech_low speech_high
   start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$voice_gptlive"
   start_recording "$speaker_capture" "$work_dir/speaker.wav"
   play_clip question "$question"
@@ -3095,7 +3100,7 @@ step_exchange() {
   session=$(jq -r '.session_id' <<<"$exchange")
   [[ -n $session ]] || fail 'voice_exchange_started: its session_id is empty'
   ((exchange_ms >= wake_ms)) || fail "voice_exchange_started: $((wake_ms - exchange_ms)) ms before voice_wake"
-  pass "voice_exchange_started $((exchange_ms - wake_ms)) ms after voice_wake, as GPT-Live's session opened or unmuted; session_id \"$session\""
+  pass "voice_exchange_started $((exchange_ms - wake_ms)) ms after voice_wake, once GPT-Live's session opened or unmuted and the exchange had its recording session; session_id \"$session\""
 
   wait_for_event voice_spoken 1 $((exchange_ms + event_timeout * 1000)) \
     || fail "voice_spoken: none within $event_timeout s of voice_exchange_started$(ws_ended)"
@@ -3104,49 +3109,61 @@ step_exchange() {
   spoken_ms=$event_at
   pass "voice_spoken $((spoken_ms - exchange_ms)) ms after voice_exchange_started; same session_id"
 
-  # A short tail, then the recording ends and is read: a chime soon after voice_wake, and speech
-  # after voice_exchange_started soon after the end of the question. Each is the first sound from its
-  # event on, and its delay lies between two bounds.
+  # A short tail, then the recording ends and is read: a chime soon after the wake, and speech soon
+  # after the end of the question. Each is the first sound from its start on, and its delay lies
+  # between two bounds.
   sleep 0.3
   stop_recording
+  # By voice_spoken the exchange had its recording session, so the unit has written the timing lines
+  # it held for that session, wake_heard among them.
+  heard_ms=$(timing_first wake_heard "$question_started" "$never_ms") \
+    || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
+  if [[ -n $heard_ms ]]; then
+    from_ms=$heard_ms from_name=wake_heard
+    note "voice_wake came $((wake_ms - heard_ms)) ms after the timing log's wake_heard, from which the chime is timed"
+  else
+    from_ms=$wake_ms from_name=voice_wake
+    note 'the timing log holds no wake_heard for the question, so the chime is timed from voice_wake'
+  fi
   analyse_recording "$loopback_threshold_db"
   ((${#sound_on[@]} > 0)) \
     || unknown "speaker recording: no sound at all, though voice_spoken came: it could not hear the speaker"
-  onset_between $((wake_ms - lead_ms)) $((wake_ms - lead_ms)) "$never_ms"
+  onset_between $((from_ms - lead_ms)) $((from_ms - lead_ms)) "$never_ms"
   rc=$?
   if ((rc == 1)); then
-    ((wake_ms + chime_ms <= recording_end_early)) \
-      || unknown "chime: no sound in the speaker recording after voice_wake, which shows every sound only up to $((recording_end_early - wake_ms)) ms after it, less than $chime_ms ms"
-    fail 'chime: no sound in the speaker recording after voice_wake'
+    ((from_ms + chime_ms <= recording_end_early)) \
+      || unknown "chime: no sound in the speaker recording after $from_name, which shows every sound only up to $((recording_end_early - from_ms)) ms after it, less than $chime_ms ms"
+    fail "chime: no sound in the speaker recording after $from_name"
   fi
   chime_low=$onset_low
   chime_high=$never_ms
   ((rc == 0)) && chime_high=$onset_high
   chime_len=${sound_len[${found_sound:-$maybe_sound}]}
-  ((chime_low - wake_ms <= chime_ms)) || fail "chime: no earlier than $((chime_low - wake_ms)) ms after voice_wake, more than $chime_ms ms"
-  # The speech starts at least sound_max_ms after the chime's onset, and at or after
-  # voice_exchange_started.
-  from_low=$((chime_low + sound_max_ms > exchange_ms ? chime_low + sound_max_ms : exchange_ms))
+  ((chime_low - from_ms <= chime_ms)) || fail "chime: no earlier than $((chime_low - from_ms)) ms after $from_name, more than $chime_ms ms"
+  # The speech starts at least sound_max_ms after the chime's onset; not at or after
+  # voice_exchange_started, which an exchange that starts its recording session sends only once it
+  # has that session, and the voice can speak before then.
+  from_low=$((chime_low + sound_max_ms))
   from_high=$never_ms
-  ((chime_high < never_ms)) && from_high=$((chime_high + sound_max_ms > exchange_ms ? chime_high + sound_max_ms : exchange_ms))
+  ((chime_high < never_ms)) && from_high=$((chime_high + sound_max_ms))
   onset_between "$from_low" "$from_high" "$never_ms"
   rc=$?
   if ((rc == 1)); then
     ((question_ended + speech_ms <= recording_end_early)) \
-      || unknown "speech: no sound in the speaker recording after the chime and voice_exchange_started, which shows every sound only up to $((recording_end_early - question_ended)) ms after the end of the question, less than $speech_ms ms"
-    fail 'speech: no sound in the speaker recording after the chime and voice_exchange_started'
+      || unknown "speech: no sound in the speaker recording after the chime, which shows every sound only up to $((recording_end_early - question_ended)) ms after the end of the question, less than $speech_ms ms"
+    fail 'speech: no sound in the speaker recording after the chime'
   fi
   # The question ended between question_end_early and question_ended: the delay is no less than the
   # onset's early bound less the latest end, and no more than its late bound less the earliest.
   speech_low=$((onset_low - question_ended))
   speech_high=$never_ms
   ((rc == 0)) && speech_high=$((onset_high - question_end_early))
-  chime_low=$((chime_low - wake_ms))
-  ((chime_high < never_ms)) && chime_high=$((chime_high - wake_ms))
+  chime_low=$((chime_low - from_ms))
+  ((chime_high < never_ms)) && chime_high=$((chime_high - from_ms))
   ((speech_low <= speech_ms)) || fail "speech: no earlier than $speech_low ms after the end of the question, more than $speech_ms ms"
-  ((chime_high <= chime_ms)) || undecided 'chime: its delay after voice_wake' "$chime_low" "$chime_high" "$chime_ms"
+  ((chime_high <= chime_ms)) || undecided "chime: its delay after $from_name" "$chime_low" "$chime_high" "$chime_ms"
   ((speech_high <= speech_ms)) || undecided 'speech: its delay after the end of the question' "$speech_low" "$speech_high" "$speech_ms"
-  pass "chime $chime_high ms after voice_wake (no earlier than $chime_low ms); the sound lasts $((chime_len / 1000)) ms"
+  pass "chime $chime_high ms after $from_name (no earlier than $chime_low ms); the sound lasts $((chime_len / 1000)) ms"
   pass "speech $speech_high ms after the end of the question (no earlier than $speech_low ms)"
 }
 
@@ -3221,8 +3238,9 @@ live_sounds() {
 
 # answer_from WAKE_MS END_LOW END_HIGH: where an answer to a question can start, from the sounds read:
 # at or after the question's end, a time in [END_LOW, END_HIGH], and, when a sound starts within
-# chime_ms of voice_wake (WAKE_MS, less lead_ms), which is the chime, at least sound_max_ms after its
-# onset, as the exchange step reads the speech after the chime. answer_low and answer_high bound it.
+# chime_ms of the wake (WAKE_MS, less lead_ms: the timing log's wake_heard, or voice_wake), which is
+# the chime, at least sound_max_ms after its onset, as the exchange step reads the speech after the
+# chime. answer_low and answer_high bound it.
 answer_low=
 answer_high=
 answer_from() {
@@ -3261,11 +3279,14 @@ last_word() {
 # records, from a second before FROM_LOW, until the voice speaks at or after FROM, a time in [FROM_LOW,
 # FROM_HIGH], and then goes quiet for last_word_quiet_ms: heard_low and heard_high then bound the end
 # of its last word, and it returns 0. With WAKE_FROM, a question's start, the voice speaks after the
-# chime of the first voice_wake from then on, when one has come (answer_from); an exchange still open
-# hears a question with no wake and no chime. It does not wait for voice_spoken, which a build can
-# send at a gap in a word, or never. It returns 1 when no loud sound has started by UNTIL_MS, as the
-# recording shows once it holds every sound up to then, and 3 when the voice spoke and did not go
-# quiet within answer_timeout of FROM.
+# chime of the first wake from then on, when one has come (answer_from): its time is the timing log's
+# wake_heard, read once /ws has a voice_wake, which a build up to 6e44ac48 sent a second after the
+# chime (follow_up_round), or the voice_wake's own when the log holds no wake_heard yet: the unit
+# writes an exchange's timing lines only once the exchange has its recording session. An exchange
+# still open hears a question with no wake and no chime. It does not wait for voice_spoken, which a
+# build can send at a gap in a word, or never. It returns 1 when no loud sound has started by
+# UNTIL_MS, as the recording shows once it holds every sound up to then, and 3 when the voice spoke
+# and did not go quiet within answer_timeout of FROM.
 heard_low=
 heard_high=
 await_voice() {
@@ -3274,7 +3295,11 @@ await_voice() {
   while :; do
     rc=1
     if live_sounds "$start"; then
-      [[ -z $1 ]] || wake=$(ws_after voice_wake "$1" "$never_ms")
+      if [[ -n $1 && -z $wake && -n $(ws_after voice_wake "$1" "$never_ms") ]]; then
+        wake=$(timing_first wake_heard "$1" "$never_ms") \
+          || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
+        [[ -n $wake ]] || wake=$(ws_after voice_wake "$1" "$never_ms")
+      fi
       if [[ -n $wake ]]; then answer_from "$wake" "$2" "$3"; else answer_low=$2 answer_high=$3; fi
       onset_between "$answer_low" "$answer_high" "$never_ms"
       rc=$?
@@ -3413,7 +3438,15 @@ follow_lead_high=
 # logs exchange_end. L is the end of the voice's last word, between its two bounds; each number is an
 # interval that holds the true one.
 # - The answer: the first sound after the question, and after its chime when the question brought a
-#   voice_wake (answer_from), and its last word. An exchange still open hears a question with none.
+#   wake (answer_from), and its last word. An exchange still open hears a question with none. The
+#   chime is looked for from the timing log's wake_heard, the wake on the unit's clock: a build up to
+#   6e44ac48 sent the voice_wake of an exchange that opens a meeting session only once that session
+#   started, at the question's first final transcript, about a second after the question ends
+#   (internal/voice/loop.go held it until the exchange had its session), while the chime plays at
+#   the wake.
+# - The voice's first sound: the first sound after the chime, from the wake on, which may come before
+#   the question ends: GPT-Live can answer the bare wake word ("Go ahead.") while the question goes on,
+#   in the speech that then carries the answer, and the exchange's first_audio is that speech's.
 # - A voice_wake for the follow-up, which holds no wake word, makes the round UNKNOWN, before anything
 #   else is read from it: a wake can open an exchange of its own, so an answer after it shows neither
 #   an open 7 s window nor an 11 s one that did not close.
@@ -3426,7 +3459,7 @@ follow_lead_high=
 #   the voice's last word in the exchange: the answer's in an 11 s round, the answer to the follow-up's
 #   in a 7 s round, which continued the exchange. On a build that logs exchange_end it must lie within
 #   [window_min_ms, window_max_ms], and the first-audio lead, the exchange's first_audio less the
-#   answer's onset, within [lead_min_ms, lead_max_ms]; elsewhere both are numbers alone. In a 7 s round
+#   voice's first sound, within [lead_min_ms, lead_max_ms]; elsewhere both are numbers alone. In a 7 s round
 #   whose follow-up was not certainly answered, or brought a voice_wake, the end is a number alone: the
 #   follow-up's words, heard, move it (internal/voice/loop.go, OnTranscript), from a time the step
 #   cannot read, and a missing or late end there is no window fault.
@@ -3434,12 +3467,14 @@ round_json=
 follow_up_round() {
   local engine=$1 r=$2 logged=$3 timing=$4 gap=${follow_up_gaps[$2]} label fails=${#follow_fails[@]} unknowns=${#follow_unknowns[@]}
   local rc=0 outcome=pass onset_lo=0 onset_hi=0 word_low=0 word_high=0 listen=0 to=0 ee='' ee_reason='' j=0 wake=null first_audio='' spoken_at=''
-  local question_wake=false wake_at='' judged=true
+  local question_wake=false wake_at='' heard_at='' judged=true voice_lo=0 voice_hi=0
   local -a word=() follow=() lead=() spoken=() ended=() answer=() notes=()
   label="follow-up $engine round $((r + 1)) ($((gap / 1000)) s)"
   to=${round_until[r]}
   [[ ${round_state[r]} == heard ]] && to=$((round_f_started[r] - 1))
   wake_at=$(ws_after voice_wake "${round_q_started[r]}" "$to")
+  heard_at=$(jq -r -n --argjson from "${round_q_started[r]}" --argjson to "$to" \
+    '[inputs | select(.event == "wake_heard" and .at >= $from and .at <= $to) | .at] | min // empty' <<<"$timing")
   if [[ -n $wake_at ]]; then
     question_wake=true
   else
@@ -3451,7 +3486,7 @@ follow_up_round() {
   esac
   if [[ ${round_state[r]} == heard ]]; then
     answer_low=${round_q_end_early[r]} answer_high=${round_q_ended[r]}
-    [[ -z $wake_at ]] || answer_from "$wake_at" "${round_q_end_early[r]}" "${round_q_ended[r]}"
+    [[ -z $wake_at ]] || answer_from "${heard_at:-$wake_at}" "${round_q_end_early[r]}" "${round_q_ended[r]}"
     onset_between "$answer_low" "$answer_high" "$never_ms"
     rc=$?
     if ((rc == 1)) || ! last_word "$maybe_sound"; then
@@ -3466,8 +3501,17 @@ follow_up_round() {
       first_audio=$(jq -r -n --argjson from "${round_q_started[r]}" --argjson to "$word_high" \
         '[inputs | select(.event == "first_audio" and .at >= $from and .at <= $to) | .at] | min // empty' <<<"$timing")
       if [[ -n $first_audio ]]; then
-        lead=($((onset_hi >= never_ms ? -never_ms : first_audio - onset_hi)) $((first_audio - onset_lo)))
-        notes+=("first_audio $(span_text "${lead[@]}") after the answer's onset")
+        voice_lo=$onset_lo voice_hi=$onset_hi
+        if [[ -n $heard_at ]]; then
+          answer_from "$heard_at" "$heard_at" "$heard_at"
+          onset_between "$answer_low" "$answer_high" "$never_ms"
+          case $? in
+            0) voice_lo=$onset_low voice_hi=$onset_high ;;
+            2) voice_lo=$onset_low voice_hi=$never_ms ;;
+          esac
+        fi
+        lead=($((voice_hi >= never_ms ? -never_ms : first_audio - voice_hi)) $((first_audio - voice_lo)))
+        notes+=("first_audio $(span_text "${lead[@]}") after the voice's first sound")
       else
         notes+=("first_audio none")
       fi
@@ -3559,12 +3603,12 @@ follow_up_round() {
       fi
       if [[ $logged == true ]]; then
         if [[ -z $first_audio ]]; then
-          follow_unknowns+=("$label: no first_audio for the exchange in the voice timing log, so its lead on the answer cannot be read")
+          follow_unknowns+=("$label: no first_audio for the exchange in the voice timing log, so its lead on the voice's first sound cannot be read")
         else
           within "${lead[@]}" "$lead_min_ms" "$lead_max_ms"
           case $? in
-            1) follow_fails+=("$label: first_audio came $(span_text "${lead[@]}") after the answer's onset on the loopback, outside $lead_min_ms to $lead_max_ms ms") ;;
-            2) follow_unknowns+=("$label: first_audio came $(span_text "${lead[@]}") after the answer's onset on the loopback, so whether it is within $lead_min_ms to $lead_max_ms ms is not known") ;;
+            1) follow_fails+=("$label: first_audio came $(span_text "${lead[@]}") after the voice's first sound on the loopback, outside $lead_min_ms to $lead_max_ms ms") ;;
+            2) follow_unknowns+=("$label: first_audio came $(span_text "${lead[@]}") after the voice's first sound on the loopback, so whether it is within $lead_min_ms to $lead_max_ms ms is not known") ;;
           esac
           ((lead[0] < follow_lead_low)) && follow_lead_low=${lead[0]}
           ((lead[1] > follow_lead_high)) && follow_lead_high=${lead[1]}
@@ -3613,7 +3657,7 @@ follow_up_verdicts() {
   follow_passes+=("follow-up $engine: the voice answered both follow-ups 7 s after its last word, and neither 11 s after it")
   [[ $logged == true ]] || return 0
   follow_passes+=("follow-up $engine: exchange_end $(span_text "$follow_ee_low" "$follow_ee_high") after the voice's last word in every round, within $window_min_ms to $window_max_ms ms"
-    "follow-up $engine: first_audio $(span_text "$follow_lead_low" "$follow_lead_high") after the answer's onset in every round, within $lead_min_ms to $lead_max_ms ms")
+    "follow-up $engine: first_audio $(span_text "$follow_lead_low" "$follow_lead_high") after the voice's first sound in every round, within $lead_min_ms to $lead_max_ms ms")
 }
 
 # step_follow_up: the voice's first audio and the 10 s window of its exchange (R5), on the loopback with
