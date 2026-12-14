@@ -11,6 +11,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
+	"github.com/sjawhar/ghost-wispr/internal/storage"
 )
 
 // syntheticCredential is the Dispatch token of the backend probes. No
@@ -97,6 +98,62 @@ func TestARefusedWriteKeepsNoBackendTextInItsReason(t *testing.T) {
 				t.Fatalf("rows %+v", rows)
 			}
 			checkReason(t, rows[0].Reason, tc.want)
+		})
+	}
+}
+
+// redirectingEnvoy is an Envoy listener whose every answer is a 307 with
+// location as its Location header, or, for an empty location, a 403 refusal
+// with code NOT_ALLOWED and error private-backend-detail.
+func redirectingEnvoy(t *testing.T, location string) *envoy.Session {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if location != "" {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "private-backend-detail", "reason": "NOT_ALLOWED"})
+	}))
+	t.Cleanup(server.Close)
+	listener, err := envoy.NewListener(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &envoy.Session{Listener: listener}
+}
+
+// TestAFailedWithdrawalKeepsNoTransportTextInItsReason is Sol's second-round
+// probe on the runner's path: undo a2 of message a1 sends its withdrawal, and
+// Envoy answers a redirect whose Location header does not parse, so the HTTP
+// client's error quotes that header. The row keeps only that the Envoy send
+// failed; the control, a 403 with code NOT_ALLOWED, keeps its status and
+// code. The voice is still told the error as it came.
+func TestAFailedWithdrawalKeepsNoTransportTextInItsReason(t *testing.T) {
+	for _, tc := range []struct{ name, location, want string }{
+		{"malformed redirect", "http://[private-backend-detail", "the Envoy send failed"},
+		{"refusal", "", "the Envoy request failed (HTTP 403, NOT_ALLOWED)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRunnerRig(t)
+			r.set.actConfig.Agents = redirectingEnvoy(t, tc.location)
+			r.store.rows = append(r.store.rows, storage.VoiceItem{ID: 1, SessionID: "meeting", Exchange: 1, Kind: "message", Name: "tell_agent", Act: "a1", Status: "ok", Target: "worker", EventID: "event-1", Text: "check the build"})
+			r.set.actNumbers["meeting"] = 1
+			if got := r.undo("undo"); got.Status != StatusHeld {
+				t.Fatalf("undo a1: %+v", got)
+			}
+			end, window := r.readback(t)
+			window <- end.Add(10 * time.Second)
+			r.finishSentence(t, "I could not write that")
+			receive(t, r.sounds)
+			if got := receive(t, r.told); !strings.Contains(got, "private-backend-detail") {
+				t.Fatalf("control: the voice was not told the error as it came: %q", got)
+			}
+			row := r.row(t, "a2")
+			if row.Status != string(StatusError) || strings.Contains(row.Reason, "private-backend-detail") || row.Reason != tc.want {
+				t.Fatalf("undo a2's row: status %s, reason %q; want error, %q", row.Status, row.Reason, tc.want)
+			}
 		})
 	}
 }

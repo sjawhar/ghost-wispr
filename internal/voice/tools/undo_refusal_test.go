@@ -30,7 +30,7 @@ const liveRunNotes = `Instruction to Whispr to create an issue in the smoke proj
 // liveRunUndoable are the acts of liveRunSession that undo can take back, newest first.
 var liveRunUndoable = []undoChoice{
 	{"a4", "comment", "SMOKE-132", "The marker is green harbor and the paper bridge passed its test."},
-	{"a3", "ask_person", "SMOKE-132", "sami@theorem.dev: Is the copper kettle bridge ready to ship?"},
+	{"a3", "ask_person", "SMOKE-132", "sam@example.test: Is the copper kettle bridge ready to ship?"},
 	{"a2", "put_notes", "SMOKE-132", `Instruction to Whispr to create an issue in the smoke project titled "Voice…`},
 	{"a1", "file_issue", "SMOKE", "The paper bridge needs a final check."},
 }
@@ -48,7 +48,7 @@ func liveRunSession(t *testing.T) (*Set, *actStore, *actWriter) {
 	for i, tc := range []struct{ name, args string }{
 		{"file_issue", `{"project":"SMOKE","title":"Voice acceptance paper bridge","body":"The paper bridge needs a final check."}`},
 		{"put_notes", `{"issue":"SMOKE-132"}`},
-		{"ask_person", `{"issue":"SMOKE-132","person":"sami@theorem.dev","question":"Is the copper kettle bridge ready to ship?"}`},
+		{"ask_person", `{"issue":"SMOKE-132","person":"sam@example.test","question":"Is the copper kettle bridge ready to ship?"}`},
 		{"comment", `{"issue":"SMOKE-132","body":"The marker is green harbor and the paper bridge passed its test."}`},
 	} {
 		performAct(t, s, store, heldAct(t, s, tc.name, tc.args, i+1))

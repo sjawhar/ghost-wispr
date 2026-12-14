@@ -204,14 +204,15 @@ func (s *Set) runAct(a *Act, run *runningAct, h ActHooks) {
 			s.setActRow(a, string(StatusCancelled), "", "paused")
 			return
 		}
-		// The voice is told Dispatch's code as it came; the record keeps only
-		// errorReason, as a backend's code can echo what it was sent.
+		// The voice is told the error and Dispatch's code as they came; the
+		// record keeps only actReason, as another service's text can echo
+		// what it was sent.
 		code := err.Error()
 		var refusal *dispatch.Refusal
 		if errors.As(err, &refusal) && refusal.Code != "" {
 			code = refusal.Code
 		}
-		s.setActRow(a, string(StatusError), created.Link, errorReason(err))
+		s.setActRow(a, string(StatusError), created.Link, actReason(err))
 		if h.ErrorSound != nil && ctx.Err() == nil {
 			h.ErrorSound(a.SessionID, a.ID)
 		}

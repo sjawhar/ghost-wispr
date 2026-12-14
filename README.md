@@ -764,8 +764,9 @@ sound and tells the voice the write failed. If a write or undo is refused, the v
 say that it was not done, and why. The session page shows each Dispatch write or agent message and
 its outcome, and the reason of one that was refused or failed. Of an answer from Dispatch or Envoy,
 the reason keeps a fixed description, the HTTP status and the error code when it is a machine code
-(upper case, digits and underscores, such as `NOT_FOUND`), never the backend's own text, which can
-echo what it was sent.
+(upper case, digits and underscores, such as `NOT_FOUND`); of any other failure of a call to
+Dispatch, Envoy or the summarizer, only which call failed, such as "the Envoy send failed". It never
+keeps the backend's own text or the HTTP client's error, which can echo what was sent or answered.
 The voice-record API also returns the model's exact argument text before target normalization,
 including malformed text and writes refused after pause. The arguments are not redacted. A session
 delete erases them; a segment delete does not.

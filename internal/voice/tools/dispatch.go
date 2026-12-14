@@ -46,7 +46,7 @@ func registerReadHandlers(set *Set, cfg *Config) {
 			}
 			people, err := cfg.Records.People(ctx, args.Query)
 			if err != nil {
-				return resultFromError(err)
+				return resultFromError("the Dispatch people request", err)
 			}
 			return jsonResult(people)
 		},
@@ -65,7 +65,7 @@ func dispatchSearch(ctx context.Context, cfg *Config, call *Call) Result {
 	}
 	hits, err := cfg.Records.Search(ctx, args.Query, 10)
 	if err != nil {
-		return resultFromError(err)
+		return resultFromError("the Dispatch search", err)
 	}
 	if len(hits) > 10 {
 		hits = hits[:10]
@@ -102,7 +102,7 @@ func dispatchRead(ctx context.Context, cfg *Config, call *Call) Result {
 	}
 	item, err := cfg.Records.Read(ctx, args.Ref)
 	if err != nil {
-		return resultFromError(err)
+		return resultFromError("the Dispatch read", err)
 	}
 	return jsonResult(item)
 }
@@ -122,23 +122,30 @@ func jsonResult(value any) Result {
 	return Result{Status: StatusOK, Output: string(encoded)}
 }
 
+// errorResult fails with err, an error of the function set's own: the record
+// keeps its text. An error a call to another service returned goes through
+// resultFromError or envoyErrorResult instead.
 func errorResult(err error) Result {
-	return Result{Status: StatusError, Output: errorOutput(err), reason: errorReason(err)}
+	return Result{Status: StatusError, Output: errorOutput(err), reason: err.Error()}
 }
 
-// refusedResult refuses with message, which Ghost Wispr wrote.
+// refusedResult refuses with message, which the function set wrote.
 func refusedResult(message string) Result {
 	return Result{Status: StatusRefused, Output: errorOutput(errors.New(message)), reason: message}
 }
 
-func resultFromError(err error) Result {
-	if errors.Is(err, dispatch.ErrUnreachable) {
-		return Result{Status: StatusUnreachable, Output: errorOutput(err), reason: errorReason(err)}
+// resultFromError fails with err, which call returned: a Dispatch read or a
+// read of the meeting record. The voice is told err; the record keeps only
+// remoteReason, as err can quote what Dispatch answered.
+func resultFromError(call string, err error) Result {
+	result := Result{Status: StatusError, Output: errorOutput(err), reason: remoteReason(call, err)}
+	switch {
+	case errors.Is(err, dispatch.ErrUnreachable):
+		result.Status = StatusUnreachable
+	case dispatch.IsRefused(err):
+		result.Status = StatusRefused
 	}
-	if dispatch.IsRefused(err) {
-		return Result{Status: StatusRefused, Output: errorOutput(err), reason: errorReason(err)}
-	}
-	return errorResult(err)
+	return result
 }
 
 func errorOutput(err error) string {

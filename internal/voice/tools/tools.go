@@ -56,7 +56,9 @@ type Result struct {
 	Output string
 	Status Status
 	// reason is why a write or message was not made, as its record row
-	// keeps it: text Ghost Wispr wrote, never a backend's own (errorReason).
+	// keeps it: refusal text the function set wrote where it refused, an
+	// error of its own, or remoteReason of a call to another service; never
+	// text another service answered.
 	reason string
 }
 
@@ -405,12 +407,33 @@ func (s *Set) recordRejected(call *Call, result Result) Result {
 // are upper snake case (NOT_FOUND, PARENT_STATUS_CONFLICT).
 var machineCode = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
 
-// errorReason is what the record keeps of err. Of an answer from Dispatch or
-// Envoy it keeps a fixed description, the HTTP status, and the backend's
-// code only when it is a machine code: any other text a backend answers can
-// echo what it was sent, a credential among it. Of any other error it keeps
-// its text, which Ghost Wispr wrote.
-func errorReason(err error) string {
+// remoteError is an error that call (such as "the Dispatch write") to
+// another service returned. Its text is the error's own, for the voice; the
+// record keeps remoteReason of it.
+type remoteError struct {
+	call string
+	err  error
+}
+
+func (e *remoteError) Error() string { return e.err.Error() }
+func (e *remoteError) Unwrap() error { return e.err }
+
+// remote marks err as returned by call to another service; nil stays nil.
+func remote(call string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &remoteError{call: call, err: err}
+}
+
+// remoteReason is what the record keeps of err, which call to another
+// service returned. Of a Dispatch or Envoy answer it keeps a fixed
+// description, the HTTP status, and the code when that is a machine code; of
+// an error the Dispatch client defines, that error's fixed text; of any other
+// failure only that call failed. A service's own text, and an HTTP client's
+// error, can quote what the service answered or was sent, a credential among
+// it, so none is kept.
+func remoteReason(call string, err error) string {
 	var refusal *dispatch.Refusal
 	var answer *dispatch.APIError
 	var listener *envoy.ListenerError
@@ -423,6 +446,24 @@ func errorReason(err error) string {
 		return "the Envoy request failed" + httpDetail(listener.Status, listener.Reason)
 	case errors.Is(err, dispatch.ErrUnreachable):
 		return "Dispatch did not answer"
+	}
+	for _, defined := range []error{dispatch.ErrAssigned, dispatch.ErrRecipientUnconfirmed, dispatch.ErrNoActor, dispatch.ErrBadIssueKey} {
+		if errors.Is(err, defined) {
+			return defined.Error()
+		}
+	}
+	return call + " failed"
+}
+
+// actReason is what the record keeps of a held act's failure: remoteReason
+// of an error a call to another service returned (each such call in
+// executeAct and executeUndo is marked with remote), and the text of any
+// other, which the function set wrote: a check of the act, or the voice
+// record's own error.
+func actReason(err error) string {
+	var failed *remoteError
+	if errors.As(err, &failed) {
+		return remoteReason(failed.call, failed.err)
 	}
 	return err.Error()
 }

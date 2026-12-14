@@ -930,3 +930,61 @@ func TestABackendCodeThatEchoesTheCredentialNeverReachesTheRecordPage(t *testing
 		})
 	}
 }
+
+// TestAMalformedEnvoyRedirectNeverReachesTheRecordPage is Sol's second-round
+// probe of PR #269: Envoy answers a tell_agent with a 307 whose Location
+// header does not parse, so the HTTP client's error quotes that header. The
+// stored and exported reason says only that the Envoy send failed. The
+// control, a 403 with code NOT_ALLOWED, keeps its status and code. The voice
+// is still told the error as it came.
+func TestAMalformedEnvoyRedirectNeverReachesTheRecordPage(t *testing.T) {
+	const marker = "private-backend-detail"
+	for _, tc := range []struct{ name, location, want string }{
+		{"refusal", "", "the Envoy request failed (HTTP 403, NOT_ALLOWED)"},
+		{"malformed redirect", "http://[" + marker, "the Envoy send failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.location != "" {
+					w.Header().Set("Location", tc.location)
+					w.WriteHeader(http.StatusTemporaryRedirect)
+					return
+				}
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": marker, "reason": "NOT_ALLOWED"})
+			}))
+			defer backend.Close()
+			listener, err := envoy.NewListener(backend.URL, backend.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := voiceRecordStore(t, "")
+			set := tools.New(&tools.Config{Agents: &envoy.Session{Listener: listener}, Store: store})
+			got := set.Run(context.Background(), tools.Call{ID: "send", Name: "tell_agent", Args: json.RawMessage(`{"target":"worker","text":"check the build"}`), SessionID: recordSession, Exchange: 93, At: recordStart})
+			if (got.Status != tools.StatusUnreachable && got.Status != tools.StatusRefused) || !strings.Contains(got.Output, marker) {
+				t.Fatalf("control: the voice was not told the error as it came: %+v", got)
+			}
+			rows, err := store.VoiceItems(recordSession)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stored *storage.VoiceItem
+			for i := range rows {
+				if rows[i].Exchange == 93 {
+					stored = &rows[i]
+				}
+			}
+			if stored == nil || stored.Reason != tc.want {
+				t.Fatalf("the stored message row %+v, want reason %q", stored, tc.want)
+			}
+			page := voiceRecordPage(t, getVoiceRecord(t, store, recordSession))
+			encoded, err := json.Marshal(page)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(encoded), marker) {
+				t.Fatalf("the page holds the backend's text: %s", encoded)
+			}
+		})
+	}
+}

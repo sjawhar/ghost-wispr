@@ -84,7 +84,7 @@ func (s *Set) resolveAskPerson(ctx context.Context, c *Call) (string, Result) {
 	}
 	matches, err := s.actConfig.Records.People(ctx, person)
 	if err != nil {
-		return "", resultFromError(err)
+		return "", resultFromError("the Dispatch people request", err)
 	}
 	if strings.Contains(person, "@") {
 		exact := matches[:0]
@@ -431,7 +431,9 @@ func actText(a *Act, body string) string {
 	return body + "\n\n" + attribution(a)
 }
 
-// executeAct performs a queued operation after the runner's cancellation window.
+// executeAct performs a queued operation after the runner's cancellation
+// window. Each error a call to another service returns is marked with remote,
+// so the record keeps only its remoteReason (actReason).
 func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) {
 	cfg := s.actConfig
 	if a.Kind == "undo" {
@@ -445,7 +447,7 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 		}
 		body, err = cfg.Summarize(ctx, a.SessionID, strings.Join(transcriptLines(segments, ""), "\n"))
 		if err != nil {
-			return dispatch.Created{}, err
+			return dispatch.Created{}, remote("the meeting summarizer", err)
 		}
 	}
 	body = actText(a, body)
@@ -462,13 +464,15 @@ func (s *Set) executeAct(ctx context.Context, a *Act) (dispatch.Created, error) 
 			if err := cfg.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: n.Body}); err != nil {
 				return dispatch.Created{}, err
 			}
-			return cfg.Writer.CreateIssue(ctx, n)
+			created, err = cfg.Writer.CreateIssue(ctx, n)
 		}
-		return created, err
+		return created, remote("the Dispatch write", err)
 	case "comment", "put_notes":
-		return cfg.Writer.Comment(ctx, a.Target, body)
+		created, err := cfg.Writer.Comment(ctx, a.Target, body)
+		return created, remote("the Dispatch write", err)
 	case "ask_person":
-		return cfg.Writer.OpenAsk(ctx, a.Target, dispatch.NewAsk{Text: body, AskedOf: a.For})
+		created, err := cfg.Writer.OpenAsk(ctx, a.Target, dispatch.NewAsk{Text: body, AskedOf: a.For})
+		return created, remote("the Dispatch write", err)
 	default:
 		return dispatch.Created{}, errors.New("unknown act kind")
 	}
@@ -489,8 +493,10 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 		}
 		if role, ok := strings.CutPrefix(row.Target, "role:"); ok {
 			_, err = s.actConfig.Agents.Publish(ctx, &envoy.PublishRequest{Role: role, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: uuid.NewString()})
+			err = remote("the Envoy publish", err)
 		} else {
 			_, err = s.actConfig.Agents.Send(ctx, &envoy.SendRequest{Target: row.Target, Message: text, Reply: envoy.ReplyNone, IdempotencyKey: uuid.NewString()})
+			err = remote("the Envoy send", err)
 		}
 		if err == nil {
 			s.markUndone(a.SessionID, row.Act, a.ID)
@@ -508,17 +514,17 @@ func (s *Set) executeUndo(ctx context.Context, a *Act) (dispatch.Created, error)
 		if err := s.actConfig.Store.SetVoiceItem(a.RowID, &storage.VoiceItemUpdate{Text: reason}); err != nil {
 			return dispatch.Created{}, err
 		}
-		err = s.actConfig.Writer.CloseIssue(ctx, key, reason)
+		err = remote("the Dispatch write", s.actConfig.Writer.CloseIssue(ctx, key, reason))
 	case "comment", "put_notes":
 		if len(parts) != 3 || parts[1] != "comment" || parts[2] == "" {
 			return dispatch.Created{}, errors.New("the comment link has no id")
 		}
-		err = s.actConfig.Writer.DeleteComment(ctx, parts[2])
+		err = remote("the Dispatch write", s.actConfig.Writer.DeleteComment(ctx, parts[2]))
 	case "ask_person":
 		if len(parts) != 3 || parts[1] != "ask" || parts[2] == "" {
 			return dispatch.Created{}, errors.New("the ask link has no id")
 		}
-		err = s.actConfig.Writer.RetractAsk(ctx, parts[2])
+		err = remote("the Dispatch write", s.actConfig.Writer.RetractAsk(ctx, parts[2]))
 	default:
 		return dispatch.Created{}, fmt.Errorf("cannot undo %s", row.Name)
 	}
