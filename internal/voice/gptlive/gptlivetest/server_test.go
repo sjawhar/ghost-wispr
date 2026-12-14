@@ -1,12 +1,118 @@
 package gptlivetest
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+// TestStreamSendsADeltaEvery100msWithZerosBetweenQueuedAudio fails if the
+// stream mode does not send what GPT-Live's primary connection sends: one
+// delta of 2400 samples (100 ms) every 100 ms, the audio a test queued, padded
+// with zeros, and exact zeros between, with a transcript event the test sends
+// meanwhile in its place among them.
+func TestStreamSendsADeltaEvery100msWithZerosBetweenQueuedAudio(t *testing.T) {
+	server := NewServer(t)
+	client, response, err := websocket.DefaultDialer.Dial(server.URL(), http.Header{"Authorization": {"Bearer access-token"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response != nil && response.Body != nil {
+		_ = response.Body.Close()
+	}
+	defer func() { _ = client.Close() }()
+	conn := server.Connection(t)
+	conn.QueueAudio([]int16{1000, -1000, 7})
+	conn.Stream(t)
+	type event struct {
+		Type    string `json:"type"`
+		Delta   string `json:"delta"`
+		StartMS int64  `json:"start_ms"`
+		EndMS   int64  `json:"end_ms"`
+		EventID string `json:"event_id"`
+	}
+	read := func() (event, time.Time) {
+		t.Helper()
+		var e event
+		if err := client.ReadJSON(&e); err != nil {
+			t.Fatal(err)
+		}
+		return e, time.Now()
+	}
+	samples := func(e event) []int16 {
+		t.Helper()
+		raw, err := base64.StdEncoding.DecodeString(e.Delta)
+		if err != nil || e.Type != "session.output_audio.delta" {
+			t.Fatalf("stream sent %+v (%v), want an output audio delta", e, err)
+		}
+		out := make([]int16, len(raw)/2)
+		for i := range out {
+			out[i] = int16(binary.LittleEndian.Uint16(raw[2*i:]))
+		}
+		return out
+	}
+	first, firstAt := read()
+	got := samples(first)
+	if len(got) != 2400 || got[0] != 1000 || got[1] != -1000 || got[2] != 7 || got[3] != 0 || got[2399] != 0 {
+		t.Fatalf("first delta holds %d samples starting %v, want the queued audio padded with zeros to 2400", len(got), got[:4])
+	}
+	conn.OutputTranscriptAt(" Paris", 200, 400, "event_1")
+	text, _ := read()
+	if text.Type != "session.output_transcript.delta" || text.Delta != " Paris" || text.StartMS != 200 || text.EndMS != 400 || text.EventID != "event_1" {
+		t.Fatalf("timed transcript = %+v", text)
+	}
+	var lastAt time.Time
+	for i := range 5 {
+		e, at := read()
+		for _, s := range samples(e) {
+			if s != 0 {
+				t.Fatalf("delta %d after the queued audio holds %d, want exact zeros", i+2, s)
+			}
+		}
+		lastAt = at
+	}
+	if gap := lastAt.Sub(firstAt); gap < 450*time.Millisecond || gap > 1500*time.Millisecond {
+		t.Fatalf("six deltas took %v, want one every 100 ms", gap)
+	}
+	conn.StopStream()
+}
+
+// TestAReplyAfterTheTestClosedItsConnectionIsNoError fails if a send on a
+// connection the test's own cleanup already closed reports an error: a fake
+// answering the client's session.close (as a rig's reader does) races the
+// cleanup that closes the server's socket when the test ends, and that race
+// is the fake's, not a fault of the client. The control: a send while the
+// connection is open reaches the client.
+func TestAReplyAfterTheTestClosedItsConnectionIsNoError(t *testing.T) {
+	server := NewServer(t)
+	client, response, err := websocket.DefaultDialer.Dial(server.URL(), http.Header{"Authorization": {"Bearer access-token"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response != nil && response.Body != nil {
+		_ = response.Body.Close()
+	}
+	defer func() { _ = client.Close() }()
+	var conn *Conn
+	t.Run("the session", func(t *testing.T) {
+		conn = server.Connection(t)
+		conn.SessionClosed()
+		var e struct {
+			Type string `json:"type"`
+		}
+		if err := client.ReadJSON(&e); err != nil || e.Type != "session.closed" {
+			t.Fatalf("control: the client read %+v (%v), want session.closed", e, err)
+		}
+	})
+	// The subtest's cleanup closed the server's side; a late reply goes nowhere.
+	conn.SessionClosed()
+	conn.OutputAudio([]int16{1000})
+}
 
 func TestFunctionCallSendsArgumentJSONAsAString(t *testing.T) {
 	server := NewServer(t)

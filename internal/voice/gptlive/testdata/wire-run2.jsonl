@@ -1,0 +1,594 @@
+{"kind":"audio","at_us":0,"offset":0,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":101622,"offset":2400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":201856,"offset":4800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":301445,"offset":7200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":401516,"offset":9600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":501408,"offset":12000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":601544,"offset":14400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":701425,"offset":16800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":828163,"offset":19200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":932953,"offset":21600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"text","at_us":1038743,"text":" A rainbow","start_ms":400,"end_ms":600,"event_id":"event_EuyrB91dZMNttTrLBUJVS"}
+{"kind":"audio","at_us":1040405,"offset":24000,"samples":2400,"peaks":[0,0,1,2,38]}
+{"kind":"audio","at_us":1100301,"offset":26400,"samples":2400,"peaks":[5152,6400,5888,4016,4384]}
+{"kind":"text","at_us":1124217,"text":" forms","start_ms":600,"end_ms":800,"event_id":"event_EuyrBRm6l1tTFM7VtQXYJ"}
+{"kind":"audio","at_us":1200406,"offset":28800,"samples":2400,"peaks":[8128,8096,6272,5216,4864]}
+{"kind":"audio","at_us":1304041,"offset":31200,"samples":2400,"peaks":[3712,3216,2272,1992,1064]}
+{"kind":"audio","at_us":1402283,"offset":33600,"samples":2400,"peaks":[1680,5504,5376,5280,4960]}
+{"kind":"audio","at_us":1500519,"offset":36000,"samples":2400,"peaks":[2384,828,1200,1088,796]}
+{"kind":"text","at_us":1530529,"text":" when","start_ms":1000,"end_ms":1200,"event_id":"event_EuyrBfNVfN42R8qzxGgO7"}
+{"kind":"audio","at_us":1600593,"offset":38400,"samples":2400,"peaks":[720,5472,5792,5984,5440]}
+{"kind":"audio","at_us":1700460,"offset":40800,"samples":2400,"peaks":[5024,4384,4416,4800,5024]}
+{"kind":"text","at_us":1727701,"text":" sunlight","start_ms":1200,"end_ms":1400,"event_id":"event_EuyrBQUu0m5384yQHFMhM"}
+{"kind":"audio","at_us":1802183,"offset":43200,"samples":2400,"peaks":[4480,4992,4960,4960,5632]}
+{"kind":"audio","at_us":1901865,"offset":45600,"samples":2400,"peaks":[4160,4048,402,708,7136]}
+{"kind":"audio","at_us":2001118,"offset":48000,"samples":2400,"peaks":[6720,5632,5440,5440,4896]}
+{"kind":"audio","at_us":2140162,"offset":50400,"samples":2400,"peaks":[2720,2960,3200,5376,5152]}
+{"kind":"text","at_us":2140210,"text":" passes","start_ms":1600,"end_ms":1800,"event_id":"event_EuyrCZN4GQ5V8615kO8SM"}
+{"kind":"audio","at_us":2245061,"offset":52800,"samples":2400,"peaks":[6144,7456,7296,6816,5920]}
+{"kind":"audio","at_us":2369488,"offset":55200,"samples":2400,"peaks":[6240,6304,6112,7424,8096]}
+{"kind":"audio","at_us":2400882,"offset":57600,"samples":2400,"peaks":[7584,7488,7552,4576,3024]}
+{"kind":"audio","at_us":2500834,"offset":60000,"samples":2400,"peaks":[452,127,83,3104,2528]}
+{"kind":"text","at_us":2512224,"text":" through","start_ms":2000,"end_ms":2200,"event_id":"event_EuyrClcU6fBLLlTp6MIRv"}
+{"kind":"audio","at_us":2601389,"offset":62400,"samples":2400,"peaks":[2720,2432,6560,8832,5728]}
+{"kind":"audio","at_us":2701167,"offset":64800,"samples":2400,"peaks":[3008,2144,1704,4224,4800]}
+{"kind":"audio","at_us":2801485,"offset":67200,"samples":2400,"peaks":[5472,4320,3280,5248,3952]}
+{"kind":"audio","at_us":2901238,"offset":69600,"samples":2400,"peaks":[4512,5632,5408,4128,936]}
+{"kind":"text","at_us":2939883,"text":" raind","start_ms":2400,"end_ms":2600,"event_id":"event_EuyrDuMpFMvUADjUWX82R"}
+{"kind":"audio","at_us":3002242,"offset":72000,"samples":2400,"peaks":[109,1664,1088,2480,3296]}
+{"kind":"audio","at_us":3101694,"offset":74400,"samples":2400,"peaks":[3424,3584,3216,3072,2992]}
+{"kind":"text","at_us":3140630,"text":"rops,","start_ms":2600,"end_ms":2800,"event_id":"event_EuyrD3FiNO8ePhkCFCSIk"}
+{"kind":"audio","at_us":3201492,"offset":76800,"samples":2400,"peaks":[2368,1136,884,4800,6976]}
+{"kind":"audio","at_us":3300023,"offset":79200,"samples":2400,"peaks":[5600,4192,4640,4608,4192]}
+{"kind":"audio","at_us":3471274,"offset":81600,"samples":2400,"peaks":[3584,2896,1728,832,1632]}
+{"kind":"audio","at_us":3601421,"offset":84000,"samples":2400,"peaks":[6464,6144,8704,3648,6176]}
+{"kind":"audio","at_us":3708807,"offset":86400,"samples":2400,"peaks":[4672,1672,1984,97,84]}
+{"kind":"audio","at_us":3710235,"offset":88800,"samples":2400,"peaks":[58,1368,4736,6304,4416]}
+{"kind":"text","at_us":3716367,"text":" which","start_ms":3200,"end_ms":3400,"event_id":"event_EuyrDm2LJViRZDtCjQeM0"}
+{"kind":"audio","at_us":3802140,"offset":91200,"samples":2400,"peaks":[3168,2256,2064,520,89]}
+{"kind":"audio","at_us":3902502,"offset":93600,"samples":2400,"peaks":[82,140,198,258,180]}
+{"kind":"audio","at_us":4001508,"offset":96000,"samples":2400,"peaks":[173,136,168,116,114]}
+{"kind":"audio","at_us":4104800,"offset":98400,"samples":2400,"peaks":[95,59,67,79,59]}
+{"kind":"text","at_us":4148550,"text":" act","start_ms":3600,"end_ms":3800,"event_id":"event_EuyrE62Ppsd6xAAP7Mxe3"}
+{"kind":"audio","at_us":4200365,"offset":100800,"samples":2400,"peaks":[31,46,2288,7232,9024]}
+{"kind":"audio","at_us":4302540,"offset":103200,"samples":2400,"peaks":[11136,9344,364,3696,6240]}
+{"kind":"text","at_us":4365332,"text":" like","start_ms":3800,"end_ms":4000,"event_id":"event_EuyrEUpDhdJEmyh9h1gZo"}
+{"kind":"audio","at_us":4400606,"offset":105600,"samples":2400,"peaks":[2528,242,10240,6712,14016]}
+{"kind":"audio","at_us":4498534,"offset":108000,"samples":2400,"peaks":[12864,9408,7136,2480,253]}
+{"kind":"text","at_us":4525007,"text":" tiny","start_ms":4000,"end_ms":4200,"event_id":"event_EuyrEx9c9ffR7IOWPWmoF"}
+{"kind":"audio","at_us":4601288,"offset":110400,"samples":2400,"peaks":[191,1248,696,3472,7296]}
+{"kind":"audio","at_us":4702015,"offset":112800,"samples":2400,"peaks":[7616,5600,3408,444,177]}
+{"kind":"audio","at_us":4829965,"offset":115200,"samples":2400,"peaks":[117,47,88,3632,1440]}
+{"kind":"audio","at_us":4934955,"offset":117600,"samples":2400,"peaks":[2256,2080,2672,1592,2736]}
+{"kind":"audio","at_us":5043575,"offset":120000,"samples":2400,"peaks":[5056,5536,6176,6592,7264]}
+{"kind":"audio","at_us":5102127,"offset":122400,"samples":2400,"peaks":[7680,7424,7360,8256,8000]}
+{"kind":"audio","at_us":5200936,"offset":124800,"samples":2400,"peaks":[8000,7840,7712,7264,7040]}
+{"kind":"audio","at_us":5302363,"offset":127200,"samples":2400,"peaks":[6528,6016,5056,3968,2880]}
+{"kind":"audio","at_us":5401613,"offset":129600,"samples":2400,"peaks":[1784,844,84,43,47]}
+{"kind":"audio","at_us":5501465,"offset":132000,"samples":2400,"peaks":[36,30,38,37,39]}
+{"kind":"audio","at_us":5600960,"offset":134400,"samples":2400,"peaks":[26,15,32,32,38]}
+{"kind":"audio","at_us":5701559,"offset":136800,"samples":2400,"peaks":[21,29,35,29,41]}
+{"kind":"audio","at_us":5801157,"offset":139200,"samples":2400,"peaks":[44,14,29,28,46]}
+{"kind":"audio","at_us":5902759,"offset":141600,"samples":2400,"peaks":[25,40,40,23,38]}
+{"kind":"audio","at_us":6000124,"offset":144000,"samples":2400,"peaks":[20,24,32,17,25]}
+{"kind":"audio","at_us":6142532,"offset":146400,"samples":2400,"peaks":[24,28,26,11,40]}
+{"kind":"audio","at_us":6253574,"offset":148800,"samples":2400,"peaks":[29,24,27,22,36]}
+{"kind":"audio","at_us":6357611,"offset":151200,"samples":2400,"peaks":[20,18,18,23,16]}
+{"kind":"audio","at_us":6400512,"offset":153600,"samples":2400,"peaks":[19,21,31,24,28]}
+{"kind":"audio","at_us":6502040,"offset":156000,"samples":2400,"peaks":[19,10,16,32,29]}
+{"kind":"audio","at_us":6600549,"offset":158400,"samples":2400,"peaks":[22,15,29,31,30]}
+{"kind":"audio","at_us":6702621,"offset":160800,"samples":2400,"peaks":[28,37,39,32,37]}
+{"kind":"audio","at_us":6801106,"offset":163200,"samples":2400,"peaks":[17,41,46,13,44]}
+{"kind":"audio","at_us":6901701,"offset":165600,"samples":2400,"peaks":[36,30,33,33,37]}
+{"kind":"audio","at_us":7001868,"offset":168000,"samples":2400,"peaks":[32,31,30,25,33]}
+{"kind":"audio","at_us":7101665,"offset":170400,"samples":2400,"peaks":[32,30,24,46,42]}
+{"kind":"audio","at_us":7202473,"offset":172800,"samples":2400,"peaks":[28,30,34,26,129]}
+{"kind":"audio","at_us":7302774,"offset":175200,"samples":2400,"peaks":[103,58,43,39,33]}
+{"kind":"audio","at_us":7458996,"offset":177600,"samples":2400,"peaks":[21,410,86,23,18]}
+{"kind":"audio","at_us":7567396,"offset":180000,"samples":2400,"peaks":[900,318,68,430,430]}
+{"kind":"audio","at_us":7674498,"offset":182400,"samples":2400,"peaks":[852,888,980,724,712]}
+{"kind":"audio","at_us":7700906,"offset":184800,"samples":2400,"peaks":[508,448,584,370,41]}
+{"kind":"audio","at_us":7801084,"offset":187200,"samples":2400,"peaks":[27,27,3904,9472,9600]}
+{"kind":"audio","at_us":7901841,"offset":189600,"samples":2400,"peaks":[2024,1096,1112,10752,11584]}
+{"kind":"audio","at_us":8001515,"offset":192000,"samples":2400,"peaks":[11584,10752,9472,6080,5440]}
+{"kind":"audio","at_us":8101445,"offset":194400,"samples":2400,"peaks":[1376,524,600,800,964]}
+{"kind":"audio","at_us":8200918,"offset":196800,"samples":2400,"peaks":[880,1352,1368,12032,11456]}
+{"kind":"audio","at_us":8302798,"offset":199200,"samples":2400,"peaks":[9984,5600,656,772,1184]}
+{"kind":"audio","at_us":8401166,"offset":201600,"samples":2400,"peaks":[114,231,2032,5696,6048]}
+{"kind":"audio","at_us":8501227,"offset":204000,"samples":2400,"peaks":[5248,5056,3632,628,2672]}
+{"kind":"audio","at_us":8601541,"offset":206400,"samples":2400,"peaks":[5088,5408,3824,1952,752]}
+{"kind":"audio","at_us":8772250,"offset":208800,"samples":2400,"peaks":[700,3120,5632,6208,6048]}
+{"kind":"audio","at_us":8877877,"offset":211200,"samples":2400,"peaks":[5600,5536,5536,5408,4896]}
+{"kind":"audio","at_us":8984316,"offset":213600,"samples":2400,"peaks":[3136,2944,3536,3376,3792]}
+{"kind":"audio","at_us":9001650,"offset":216000,"samples":2400,"peaks":[2528,215,156,912,6656]}
+{"kind":"audio","at_us":9101292,"offset":218400,"samples":2400,"peaks":[5728,6816,4480,3984,3888]}
+{"kind":"audio","at_us":9200642,"offset":220800,"samples":2400,"peaks":[4800,4512,3936,2528,2336]}
+{"kind":"audio","at_us":9301719,"offset":223200,"samples":2400,"peaks":[1888,1312,1368,1376,1376]}
+{"kind":"audio","at_us":9402416,"offset":225600,"samples":2400,"peaks":[5696,5056,3456,3312,2336]}
+{"kind":"audio","at_us":9501880,"offset":228000,"samples":2400,"peaks":[2688,1888,1560,226,238]}
+{"kind":"audio","at_us":9601954,"offset":230400,"samples":2400,"peaks":[49,27,31,31,31]}
+{"kind":"audio","at_us":9701971,"offset":232800,"samples":2400,"peaks":[34,270,47,24,2416]}
+{"kind":"audio","at_us":9801696,"offset":235200,"samples":2400,"peaks":[8000,8704,10368,11328,10688]}
+{"kind":"audio","at_us":9900399,"offset":237600,"samples":2400,"peaks":[9152,7424,7232,7648,5376]}
+{"kind":"audio","at_us":10085697,"offset":240000,"samples":2400,"peaks":[2416,1760,119,31,17]}
+{"kind":"audio","at_us":10192653,"offset":242400,"samples":2400,"peaks":[16,15,17,11,2]}
+{"kind":"audio","at_us":10300539,"offset":244800,"samples":2400,"peaks":[6,1,2,2,1]}
+{"kind":"audio","at_us":10303443,"offset":247200,"samples":2400,"peaks":[2,1,2,1,0]}
+{"kind":"audio","at_us":10401673,"offset":249600,"samples":2400,"peaks":[1,1,0,0,0]}
+{"kind":"audio","at_us":10501512,"offset":252000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":10601811,"offset":254400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":10702341,"offset":256800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":10801317,"offset":259200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":10901464,"offset":261600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":11004222,"offset":264000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":11102756,"offset":266400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"text","at_us":11128732,"text":" One","start_ms":10600,"end_ms":10800,"event_id":"event_EuyrL9pLIcEjiWDtTTWUy"}
+{"kind":"audio","at_us":11201298,"offset":268800,"samples":2400,"peaks":[0,1,1,0,1]}
+{"kind":"audio","at_us":11401444,"offset":271200,"samples":2400,"peaks":[116,2320,2672,3024,2992]}
+{"kind":"text","at_us":11507976,"text":" sec,","start_ms":10800,"end_ms":11000,"event_id":"event_EuyrL0BvuPXZ6teKKLbKT"}
+{"kind":"audio","at_us":11508089,"offset":273600,"samples":2400,"peaks":[3056,3152,3408,3345,3536]}
+{"kind":"audio","at_us":11615157,"offset":276000,"samples":2400,"peaks":[3184,2976,2816,2096,3824]}
+{"kind":"audio","at_us":11621774,"offset":278400,"samples":2400,"peaks":[4928,3424,5440,6368,4928]}
+{"kind":"audio","at_us":11701519,"offset":280800,"samples":2400,"peaks":[450,3344,4160,2624,2896]}
+{"kind":"audio","at_us":11801382,"offset":283200,"samples":2400,"peaks":[864,536,111,48,42]}
+{"kind":"audio","at_us":11900278,"offset":285600,"samples":2400,"peaks":[31,32,1360,1256,502]}
+{"kind":"text","at_us":11975255,"text":" checking","start_ms":11400,"end_ms":11600,"event_id":"event_EuyrMdQjW7TtBqqIW6jQk"}
+{"kind":"audio","at_us":12000465,"offset":288000,"samples":2400,"peaks":[276,207,152,66,54]}
+{"kind":"audio","at_us":12102083,"offset":290400,"samples":2400,"peaks":[28,15,39,49,28]}
+{"kind":"audio","at_us":12201520,"offset":292800,"samples":2400,"peaks":[43,26,28,30,26]}
+{"kind":"audio","at_us":12302020,"offset":295200,"samples":2400,"peaks":[35,17,40,1104,3168]}
+{"kind":"audio","at_us":12400623,"offset":297600,"samples":2400,"peaks":[2736,968,8384,7360,6176]}
+{"kind":"audio","at_us":12501379,"offset":300000,"samples":2400,"peaks":[2597,117,65,470,4080]}
+{"kind":"text","at_us":12547116,"text":".","start_ms":12000,"end_ms":12200,"event_id":"event_EuyrMMy7QqOA2cs9kNROG"}
+{"kind":"audio","at_us":12603969,"offset":302400,"samples":2400,"peaks":[968,6144,5728,896,2320]}
+{"kind":"audio","at_us":12718527,"offset":304800,"samples":2400,"peaks":[1472,1632,1816,2128,2640]}
+{"kind":"audio","at_us":12934745,"offset":307200,"samples":2400,"peaks":[2368,1856,892,166,44]}
+{"kind":"audio","at_us":12938344,"offset":309600,"samples":2400,"peaks":[42,31,32,29,28]}
+{"kind":"audio","at_us":13000745,"offset":312000,"samples":2400,"peaks":[41,24,20,42,35]}
+{"kind":"audio","at_us":13101460,"offset":314400,"samples":2400,"peaks":[43,34,33,36,31]}
+{"kind":"audio","at_us":13200698,"offset":316800,"samples":2400,"peaks":[30,30,38,45,32]}
+{"kind":"audio","at_us":13301548,"offset":319200,"samples":2400,"peaks":[33,37,45,45,32]}
+{"kind":"audio","at_us":13401098,"offset":321600,"samples":2400,"peaks":[33,33,0,0,0]}
+{"kind":"audio","at_us":13500652,"offset":324000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":13601377,"offset":326400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":13701508,"offset":328800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":13800963,"offset":331200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":13902217,"offset":333600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":14040025,"offset":336000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":14251274,"offset":338400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":14258916,"offset":340800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":14300021,"offset":343200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":14401614,"offset":345600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":14500063,"offset":348000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"text","at_us":14563428,"text":" A rainbow","start_ms":14000,"end_ms":14200,"event_id":"event_EuyrOLA1M4zVJWBigyMjz"}
+{"kind":"audio","at_us":14599977,"offset":350400,"samples":2400,"peaks":[0,0,3,1,25]}
+{"kind":"audio","at_us":14700104,"offset":352800,"samples":2400,"peaks":[2256,5856,6112,4672,2384]}
+{"kind":"text","at_us":14721753,"text":" forms","start_ms":14200,"end_ms":14400,"event_id":"event_EuyrO3xwg9HSgYTEohtF3"}
+{"kind":"audio","at_us":14802456,"offset":355200,"samples":2400,"peaks":[6336,7712,6784,6368,6592]}
+{"kind":"audio","at_us":14900182,"offset":357600,"samples":2400,"peaks":[7584,7200,6752,6336,3456]}
+{"kind":"audio","at_us":15000886,"offset":360000,"samples":2400,"peaks":[1984,8576,8448,6432,4160]}
+{"kind":"audio","at_us":15102317,"offset":362400,"samples":2400,"peaks":[2080,904,1088,924,1136]}
+{"kind":"audio","at_us":15201341,"offset":364800,"samples":2400,"peaks":[348,5376,6016,6400,6368]}
+{"kind":"text","at_us":15208536,"text":" when","start_ms":14600,"end_ms":14800,"event_id":"event_EuyrP1bCWnlVzrLh0BZaw"}
+{"kind":"audio","at_us":15353133,"offset":367200,"samples":2400,"peaks":[6016,6432,6304,6112,5376]}
+{"kind":"audio","at_us":15460464,"offset":369600,"samples":2400,"peaks":[4608,5184,5568,5312,3392]}
+{"kind":"text","at_us":15563992,"text":" sunlight","start_ms":14800,"end_ms":15000,"event_id":"event_EuyrPXSHBvtiKEcI0np4D"}
+{"kind":"audio","at_us":15564906,"offset":372000,"samples":2400,"peaks":[3328,4704,964,225,5312]}
+{"kind":"audio","at_us":15601217,"offset":374400,"samples":2400,"peaks":[7712,8256,6976,5984,5088]}
+{"kind":"audio","at_us":15701232,"offset":376800,"samples":2400,"peaks":[3528,4448,7072,7040,7232]}
+{"kind":"text","at_us":15789969,"text":" enters","start_ms":15200,"end_ms":15400,"event_id":"event_EuyrPpwur51OloVt6dVGU"}
+{"kind":"audio","at_us":15801192,"offset":379200,"samples":2400,"peaks":[5408,4544,7136,7744,7616]}
+{"kind":"audio","at_us":15900625,"offset":381600,"samples":2400,"peaks":[7904,7712,7744,7552,7392]}
+{"kind":"audio","at_us":16001771,"offset":384000,"samples":2400,"peaks":[7072,8256,8192,7741,7520]}
+{"kind":"audio","at_us":16100989,"offset":386400,"samples":2400,"peaks":[7232,5600,1152,2368,636]}
+{"kind":"text","at_us":16187001,"text":" raind","start_ms":15600,"end_ms":15800,"event_id":"event_EuyrQPzqpZs6210bMlnnh"}
+{"kind":"audio","at_us":16201018,"offset":388800,"samples":2400,"peaks":[1688,4800,6080,6304,5016]}
+{"kind":"audio","at_us":16301049,"offset":391200,"samples":2400,"peaks":[4448,2896,3264,2192,752]}
+{"kind":"text","at_us":16366915,"text":"rops,","start_ms":15800,"end_ms":16000,"event_id":"event_EuyrQ7sNYonMTJnxoUy0H"}
+{"kind":"audio","at_us":16401569,"offset":393600,"samples":2400,"peaks":[3376,5440,5856,5202,3968]}
+{"kind":"audio","at_us":16499111,"offset":396000,"samples":2400,"peaks":[1944,2040,2112,1128,378]}
+{"kind":"audio","at_us":16664978,"offset":398400,"samples":2400,"peaks":[4768,7264,6592,6496,5440]}
+{"kind":"audio","at_us":16769488,"offset":400800,"samples":2400,"peaks":[4384,4000,4672,4512,2832]}
+{"kind":"audio","at_us":16879001,"offset":403200,"samples":2400,"peaks":[1808,4800,6624,6304,8192]}
+{"kind":"audio","at_us":16904921,"offset":405600,"samples":2400,"peaks":[8192,5408,4832,2784,270]}
+{"kind":"text","at_us":16922146,"text":" bends,","start_ms":16400,"end_ms":16600,"event_id":"event_EuyrQOOFcfSAZPRHGHyND"}
+{"kind":"audio","at_us":17001738,"offset":408000,"samples":2400,"peaks":[101,60,41,1296,2800]}
+{"kind":"audio","at_us":17101991,"offset":410400,"samples":2400,"peaks":[4608,4800,5024,4048,2352]}
+{"kind":"audio","at_us":17203895,"offset":412800,"samples":2400,"peaks":[150,40,41,106,33]}
+{"kind":"audio","at_us":17301155,"offset":415200,"samples":2400,"peaks":[1288,5856,6368,7616,7520]}
+{"kind":"text","at_us":17339620,"text":" and","start_ms":16800,"end_ms":17000,"event_id":"event_EuyrREE3fCLIJWR2TMpgJ"}
+{"kind":"audio","at_us":17401600,"offset":417600,"samples":2400,"peaks":[7296,6432,5088,4512,4160]}
+{"kind":"audio","at_us":17501332,"offset":420000,"samples":2400,"peaks":[3136,3360,3280,3216,3184]}
+{"kind":"text","at_us":17530429,"text":" separates","start_ms":17000,"end_ms":17200,"event_id":"event_EuyrRbOIcdI044A5vsRcY"}
+{"kind":"audio","at_us":17602160,"offset":422400,"samples":2400,"peaks":[3088,3136,2752,2672,3472]}
+{"kind":"audio","at_us":17701467,"offset":424800,"samples":2400,"peaks":[4576,1904,1568,67,2224]}
+{"kind":"audio","at_us":17800072,"offset":427200,"samples":2400,"peaks":[4448,4256,4000,3840,2944]}
+{"kind":"audio","at_us":17976111,"offset":429600,"samples":2400,"peaks":[2848,2480,4832,5728,4256]}
+{"kind":"audio","at_us":18085162,"offset":432000,"samples":2400,"peaks":[3360,3984,6912,6071,4016]}
+{"kind":"audio","at_us":18191186,"offset":434400,"samples":2400,"peaks":[516,121,92,1800,3728]}
+{"kind":"text","at_us":18191242,"text":" into different","start_ms":17600,"end_ms":17800,"event_id":"event_EuyrSNL6FgkWuIXqQzVaC"}
+{"kind":"audio","at_us":18201151,"offset":436800,"samples":2400,"peaks":[6368,5568,5472,6208,6784]}
+{"kind":"audio","at_us":18301583,"offset":439200,"samples":2400,"peaks":[6912,5984,1184,992,2040]}
+{"kind":"audio","at_us":18401966,"offset":441600,"samples":2400,"peaks":[2960,1576,5952,5120,4768]}
+{"kind":"audio","at_us":18500276,"offset":444000,"samples":2400,"peaks":[2960,2752,1160,3872,1728]}
+{"kind":"text","at_us":18518158,"text":" colors.","start_ms":18000,"end_ms":18200,"event_id":"event_EuyrSefex6DUWfwJ9JJ0P"}
+{"kind":"audio","at_us":18601131,"offset":446400,"samples":2400,"peaks":[1040,2544,6432,4864,2384]}
+{"kind":"audio","at_us":18700956,"offset":448800,"samples":2400,"peaks":[696,1096,800,5088,4384]}
+{"kind":"audio","at_us":18801862,"offset":451200,"samples":2400,"peaks":[3376,2560,1952,398,2528]}
+{"kind":"audio","at_us":18900725,"offset":453600,"samples":2400,"peaks":[1392,1400,5856,6752,5312]}
+{"kind":"audio","at_us":19000727,"offset":456000,"samples":2400,"peaks":[5440,4096,3616,3120,3840]}
+{"kind":"audio","at_us":19101884,"offset":458400,"samples":2400,"peaks":[3120,2448,1384,1800,1600]}
+{"kind":"audio","at_us":19290283,"offset":460800,"samples":2400,"peaks":[1168,888,1816,2864,3088]}
+{"kind":"audio","at_us":19402411,"offset":463200,"samples":2400,"peaks":[2736,2272,1776,1224,290]}
+{"kind":"text","at_us":19402457,"text":" Some","start_ms":18800,"end_ms":19000,"event_id":"event_EuyrTfu4QfKwUELlFsKcd"}
+{"kind":"audio","at_us":19508361,"offset":465600,"samples":2400,"peaks":[52,37,34,51,59]}
+{"kind":"audio","at_us":19510132,"offset":468000,"samples":2400,"peaks":[63,46,45,45,53]}
+{"kind":"audio","at_us":19601742,"offset":470400,"samples":2400,"peaks":[41,65,58,49,44]}
+{"kind":"audio","at_us":19701495,"offset":472800,"samples":2400,"peaks":[43,40,41,135,1856]}
+{"kind":"text","at_us":19763826,"text":" of the","start_ms":19200,"end_ms":19400,"event_id":"event_EuyrTvpnOuZzbwTxtD8ej"}
+{"kind":"audio","at_us":19800772,"offset":475200,"samples":2400,"peaks":[3696,5792,5056,4386,1800]}
+{"kind":"audio","at_us":19903097,"offset":477600,"samples":2400,"peaks":[10496,10816,9088,6368,5600]}
+{"kind":"text","at_us":19942166,"text":" light","start_ms":19400,"end_ms":19600,"event_id":"event_EuyrUbBX5dSDhGsZiZEYO"}
+{"kind":"audio","at_us":20002457,"offset":480000,"samples":2400,"peaks":[5824,6400,5344,1264,372]}
+{"kind":"audio","at_us":20101504,"offset":482400,"samples":2400,"peaks":[346,258,8704,11008,9024]}
+{"kind":"text","at_us":20147913,"text":" reflects","start_ms":19600,"end_ms":19800,"event_id":"event_EuyrUhS9VW4OEamtCngme"}
+{"kind":"audio","at_us":20200012,"offset":484800,"samples":2400,"peaks":[8320,8256,6144,4928,8448]}
+{"kind":"audio","at_us":20301678,"offset":487200,"samples":2400,"peaks":[10240,9664,8192,8832,5472]}
+{"kind":"audio","at_us":20401646,"offset":489600,"samples":2400,"peaks":[1872,1272,1608,4352,5920]}
+{"kind":"audio","at_us":20502626,"offset":492000,"samples":2400,"peaks":[6336,3856,572,764,820]}
+{"kind":"text","at_us":20610038,"text":" inside","start_ms":20000,"end_ms":20200,"event_id":"event_EuyrUYPAR9jp3EFY7f1gL"}
+{"kind":"audio","at_us":20716239,"offset":494400,"samples":2400,"peaks":[704,244,5504,9472,9536]}
+{"kind":"audio","at_us":20719200,"offset":496800,"samples":2400,"peaks":[8256,3984,282,106,660]}
+{"kind":"audio","at_us":20824947,"offset":499200,"samples":2400,"peaks":[302,1152,3600,4352,964]}
+{"kind":"audio","at_us":20900095,"offset":501600,"samples":2400,"peaks":[235,49,3360,5888,4224]}
+{"kind":"audio","at_us":21001525,"offset":504000,"samples":2400,"peaks":[3984,3728,3504,2496,2560]}
+{"kind":"text","at_us":21045496,"text":" each","start_ms":20400,"end_ms":20600,"event_id":"event_EuyrVzgj6jvEXhBF9UHpI"}
+{"kind":"audio","at_us":21102330,"offset":506400,"samples":2400,"peaks":[3872,3376,1815,5344,5824]}
+{"kind":"audio","at_us":21201047,"offset":508800,"samples":2400,"peaks":[5728,5888,5728,5664,1312]}
+{"kind":"text","at_us":21204756,"text":" drop","start_ms":20600,"end_ms":20800,"event_id":"event_EuyrVa22ylOjcwX72IFiP"}
+{"kind":"audio","at_us":21300336,"offset":511200,"samples":2400,"peaks":[2800,3872,3552,3232,3376]}
+{"kind":"audio","at_us":21400557,"offset":513600,"samples":2400,"peaks":[1928,436,2192,3280,4096]}
+{"kind":"audio","at_us":21503049,"offset":516000,"samples":2400,"peaks":[3072,2128,148,1928,2896]}
+{"kind":"text","at_us":21541809,"text":" before","start_ms":21000,"end_ms":21200,"event_id":"event_EuyrVDt2FQkiGY1ObEGh1"}
+{"kind":"audio","at_us":21600969,"offset":518400,"samples":2400,"peaks":[1944,5728,6752,8256,8128]}
+{"kind":"audio","at_us":21701177,"offset":520800,"samples":2400,"peaks":[6752,4416,3584,4896,924]}
+{"kind":"audio","at_us":21801010,"offset":523200,"samples":2400,"peaks":[125,129,117,35,2032]}
+{"kind":"audio","at_us":21925064,"offset":525600,"samples":2400,"peaks":[4960,3328,824,804,908]}
+{"kind":"text","at_us":22132349,"text":" bending","start_ms":21400,"end_ms":21600,"event_id":"event_EuyrWVWk4xE0zLh6zp19z"}
+{"kind":"audio","at_us":22133360,"offset":528000,"samples":2400,"peaks":[820,520,612,976,2928]}
+{"kind":"audio","at_us":22134350,"offset":530400,"samples":2400,"peaks":[6912,7712,8064,7840,7232]}
+{"kind":"text","at_us":22136560,"text":" again","start_ms":21600,"end_ms":21800,"event_id":"event_EuyrWi9LJCZcd1vchRQQ0"}
+{"kind":"audio","at_us":22201020,"offset":532800,"samples":2400,"peaks":[6272,3216,1832,792,1640]}
+{"kind":"audio","at_us":22302918,"offset":535200,"samples":2400,"peaks":[7040,6400,5824,4736,3952]}
+{"kind":"audio","at_us":22402246,"offset":537600,"samples":2400,"peaks":[3968,3840,3616,5344,6304]}
+{"kind":"audio","at_us":22500782,"offset":540000,"samples":2400,"peaks":[5568,3824,3856,3920,4320]}
+{"kind":"text","at_us":22549037,"text":" as","start_ms":22000,"end_ms":22200,"event_id":"event_EuyrWvmClVqODCL4GPvJW"}
+{"kind":"audio","at_us":22602358,"offset":542400,"samples":2400,"peaks":[4288,4224,2480,1496,372]}
+{"kind":"audio","at_us":22702205,"offset":544800,"samples":2400,"peaks":[2256,5216,5024,5472,6112]}
+{"kind":"text","at_us":22728371,"text":" it comes","start_ms":22200,"end_ms":22400,"event_id":"event_EuyrWQmJCtOSlNx3LpvSs"}
+{"kind":"audio","at_us":22801277,"offset":547200,"samples":2400,"peaks":[6176,6048,6496,6144,5216]}
+{"kind":"audio","at_us":22899878,"offset":549600,"samples":2400,"peaks":[4080,3920,4512,4608,3856]}
+{"kind":"audio","at_us":23000971,"offset":552000,"samples":2400,"peaks":[3680,2896,2368,2368,3008]}
+{"kind":"audio","at_us":23102060,"offset":554400,"samples":2400,"peaks":[4096,3520,338,220,231]}
+{"kind":"text","at_us":23125184,"text":" out.","start_ms":22600,"end_ms":22800,"event_id":"event_EuyrXgByjrhG2O8rQYQeX"}
+{"kind":"audio","at_us":23235763,"offset":556800,"samples":2400,"peaks":[3408,1208,1264,1208,5408]}
+{"kind":"audio","at_us":23342034,"offset":559200,"samples":2400,"peaks":[4384,3168,2848,2848,2432]}
+{"kind":"audio","at_us":23449495,"offset":561600,"samples":2400,"peaks":[3040,3472,2592,4608,5504]}
+{"kind":"audio","at_us":23500090,"offset":564000,"samples":2400,"peaks":[6592,6592,6272,6528,4224]}
+{"kind":"audio","at_us":23600194,"offset":566400,"samples":2400,"peaks":[3504,1272,1248,62,57]}
+{"kind":"audio","at_us":23700085,"offset":568800,"samples":2400,"peaks":[29,956,832,444,190]}
+{"kind":"text","at_us":23755082,"text":" You","start_ms":23200,"end_ms":23400,"event_id":"event_EuyrXWJZ4Pkvi23i50Px4"}
+{"kind":"audio","at_us":23803850,"offset":571200,"samples":2400,"peaks":[34,21,24,29,31]}
+{"kind":"audio","at_us":23901770,"offset":573600,"samples":2400,"peaks":[33,37,41,42,41]}
+{"kind":"text","at_us":23923021,"text":" see","start_ms":23400,"end_ms":23600,"event_id":"event_EuyrX7gNDvo5vmcrLUOIw"}
+{"kind":"audio","at_us":24000240,"offset":576000,"samples":2400,"peaks":[44,36,41,35,41]}
+{"kind":"audio","at_us":24101034,"offset":578400,"samples":2400,"peaks":[30,29,40,33,45]}
+{"kind":"text","at_us":24135450,"text":" a","start_ms":23600,"end_ms":23800,"event_id":"event_EuyrY58gnhFsfzEhoHegy"}
+{"kind":"audio","at_us":24201225,"offset":580800,"samples":2400,"peaks":[27,176,3488,5472,7008]}
+{"kind":"audio","at_us":24301334,"offset":583200,"samples":2400,"peaks":[7936,7936,6272,3376,3872]}
+{"kind":"text","at_us":24324552,"text":" rainbow","start_ms":23800,"end_ms":24000,"event_id":"event_EuyrYSPW0wMYrhueFlavd"}
+{"kind":"audio","at_us":24401236,"offset":585600,"samples":2400,"peaks":[5056,7264,6560,4960,4048]}
+{"kind":"audio","at_us":24547545,"offset":588000,"samples":2400,"peaks":[5280,5568,5728,5280,6944]}
+{"kind":"audio","at_us":24654947,"offset":590400,"samples":2400,"peaks":[7680,7136,4992,2944,5216]}
+{"kind":"audio","at_us":24760484,"offset":592800,"samples":2400,"peaks":[8448,10112,6080,6304,6464]}
+{"kind":"text","at_us":24765667,"text":" when","start_ms":24200,"end_ms":24400,"event_id":"event_EuyrYIuwIkcKFbV1qTyfM"}
+{"kind":"audio","at_us":24800518,"offset":595200,"samples":2400,"peaks":[6560,5888,5664,5056,2560]}
+{"kind":"audio","at_us":24900651,"offset":597600,"samples":2400,"peaks":[9024,9088,9536,9408,7808]}
+{"kind":"text","at_us":24947449,"text":" these","start_ms":24400,"end_ms":24600,"event_id":"event_EuyrZS05IQZRoMB0q2J5L"}
+{"kind":"audio","at_us":24999754,"offset":600000,"samples":2400,"peaks":[6016,5664,5312,4736,4192]}
+{"kind":"audio","at_us":25102766,"offset":602400,"samples":2400,"peaks":[2256,5504,9472,8704,5792]}
+{"kind":"text","at_us":25123536,"text":" colors","start_ms":24600,"end_ms":24800,"event_id":"event_EuyrZIc5DfKLPwiSxt75g"}
+{"kind":"audio","at_us":25199708,"offset":604800,"samples":2400,"peaks":[5344,4576,4512,3824,4192]}
+{"kind":"audio","at_us":25301212,"offset":607200,"samples":2400,"peaks":[5024,4672,4416,4160,2864]}
+{"kind":"audio","at_us":25403433,"offset":609600,"samples":2400,"peaks":[4768,5312,4192,320,2384]}
+{"kind":"audio","at_us":25501149,"offset":612000,"samples":2400,"peaks":[1960,1096,1680,1464,4640]}
+{"kind":"text","at_us":25556433,"text":" reach","start_ms":25000,"end_ms":25200,"event_id":"event_EuyrZu4PKLmQhHDBft7we"}
+{"kind":"audio","at_us":25602407,"offset":614400,"samples":2400,"peaks":[5696,5024,4704,4288,4864]}
+{"kind":"audio","at_us":25702198,"offset":616800,"samples":2400,"peaks":[4640,4800,4096,3536,3184]}
+{"kind":"text","at_us":25729831,"text":" your","start_ms":25200,"end_ms":25400,"event_id":"event_EuyrZj86D6pgTSyltvPAj"}
+{"kind":"audio","at_us":25860871,"offset":619200,"samples":2400,"peaks":[2640,1960,2336,2784,1080]}
+{"kind":"audio","at_us":26066478,"offset":621600,"samples":2400,"peaks":[296,1568,2560,2608,2528]}
+{"kind":"text","at_us":26070069,"text":" eyes","start_ms":25400,"end_ms":25600,"event_id":"event_EuyrakB5K86TgQUzI6RzZ"}
+{"kind":"audio","at_us":26070849,"offset":624000,"samples":2400,"peaks":[2304,1352,251,816,2304]}
+{"kind":"audio","at_us":26100819,"offset":626400,"samples":2400,"peaks":[2592,2176,2304,4800,5088]}
+{"kind":"text","at_us":26127746,"text":" from","start_ms":25600,"end_ms":25800,"event_id":"event_EuyraHBV9wWVwKT9P309L"}
+{"kind":"audio","at_us":26202627,"offset":628800,"samples":2400,"peaks":[2928,4576,3792,127,5408]}
+{"kind":"audio","at_us":26301402,"offset":631200,"samples":2400,"peaks":[6464,6368,3888,3312,4768]}
+{"kind":"text","at_us":26333578,"text":" many","start_ms":25800,"end_ms":26000,"event_id":"event_Euyramis0QfgyNZBsVQQd"}
+{"kind":"audio","at_us":26401419,"offset":633600,"samples":2400,"peaks":[6272,5920,5024,4384,4288]}
+{"kind":"audio","at_us":26501619,"offset":636000,"samples":2400,"peaks":[3072,2928,3424,4016,3568]}
+{"kind":"audio","at_us":26601430,"offset":638400,"samples":2400,"peaks":[1096,536,584,2800,5248]}
+{"kind":"audio","at_us":26702593,"offset":640800,"samples":2400,"peaks":[4704,3312,3440,3488,3248]}
+{"kind":"text","at_us":26747226,"text":" drops","start_ms":26200,"end_ms":26400,"event_id":"event_Euyra8IjkFT2tNjKHKVk8"}
+{"kind":"audio","at_us":26803025,"offset":643200,"samples":2400,"peaks":[3168,3072,3120,4448,6112]}
+{"kind":"audio","at_us":26900318,"offset":645600,"samples":2400,"peaks":[5984,5568,4640,5248,6208]}
+{"kind":"text","at_us":26935132,"text":" at","start_ms":26400,"end_ms":26600,"event_id":"event_EuyrbYxVFT8MBy8p9Nzlo"}
+{"kind":"audio","at_us":27000234,"offset":648000,"samples":2400,"peaks":[6560,6816,6560,3520,1088]}
+{"kind":"audio","at_us":27100376,"offset":650400,"samples":2400,"peaks":[2144,4896,6912,7936,8768]}
+{"kind":"text","at_us":27136840,"text":" once.","start_ms":26600,"end_ms":26800,"event_id":"event_EuyrbLmacU2mfQBngLSvx"}
+{"kind":"audio","at_us":27200709,"offset":652800,"samples":2400,"peaks":[8704,8320,3008,123,193]}
+{"kind":"audio","at_us":27300343,"offset":655200,"samples":2400,"peaks":[1456,3728,2736,2880,2576]}
+{"kind":"audio","at_us":27400799,"offset":657600,"samples":2400,"peaks":[4736,6880,3760,2024,1016]}
+{"kind":"audio","at_us":27502003,"offset":660000,"samples":2400,"peaks":[1856,3856,4960,5632,4992]}
+{"kind":"audio","at_us":27601067,"offset":662400,"samples":2400,"peaks":[5984,2096,2496,1480,1848]}
+{"kind":"audio","at_us":27701004,"offset":664800,"samples":2400,"peaks":[1376,360,1304,2040,2656]}
+{"kind":"audio","at_us":27800641,"offset":667200,"samples":2400,"peaks":[2320,1864,2768,2304,1056]}
+{"kind":"audio","at_us":27901412,"offset":669600,"samples":2400,"peaks":[182,23,30,38,43]}
+{"kind":"audio","at_us":28101751,"offset":672000,"samples":2400,"peaks":[40,43,40,39,39]}
+{"kind":"audio","at_us":28208096,"offset":674400,"samples":2400,"peaks":[42,34,28,31,34]}
+{"kind":"text","at_us":28208138,"text":" Cloudy","start_ms":27600,"end_ms":27800,"event_id":"event_Euyrc6dwOox3t6rM7fysB"}
+{"kind":"audio","at_us":28315168,"offset":676800,"samples":2400,"peaks":[31,38,35,32,33]}
+{"kind":"audio","at_us":28320566,"offset":679200,"samples":2400,"peaks":[31,32,35,23,45]}
+{"kind":"audio","at_us":28402413,"offset":681600,"samples":2400,"peaks":[162,28,34,18,334]}
+{"kind":"audio","at_us":28498861,"offset":684000,"samples":2400,"peaks":[2688,844,716,592,3376]}
+{"kind":"text","at_us":28552488,"text":" skies","start_ms":28000,"end_ms":28200,"event_id":"event_Euyrc7azCQ9qEmUXKxYJd"}
+{"kind":"audio","at_us":28601291,"offset":686400,"samples":2400,"peaks":[11008,12288,12416,11392,11456]}
+{"kind":"audio","at_us":28701576,"offset":688800,"samples":2400,"peaks":[10048,8384,2192,6240,6080]}
+{"kind":"audio","at_us":28801489,"offset":691200,"samples":2400,"peaks":[5312,4704,3600,4352,4800]}
+{"kind":"audio","at_us":28901075,"offset":693600,"samples":2400,"peaks":[4928,5600,5600,676,254]}
+{"kind":"text","at_us":28983202,"text":" can","start_ms":28400,"end_ms":28600,"event_id":"event_EuyrdtYCZxsIfWtMqKLCP"}
+{"kind":"audio","at_us":28999881,"offset":696000,"samples":2400,"peaks":[3760,8576,10240,9344,9472]}
+{"kind":"audio","at_us":29101537,"offset":698400,"samples":2400,"peaks":[9728,9408,9344,9600,8384]}
+{"kind":"audio","at_us":29201353,"offset":700800,"samples":2400,"peaks":[6496,3568,4016,5632,4736]}
+{"kind":"text","at_us":29211285,"text":" make","start_ms":28600,"end_ms":28800,"event_id":"event_EuyrdVw58CZfaH5wjzBgQ"}
+{"kind":"audio","at_us":29299965,"offset":703200,"samples":2400,"peaks":[494,103,2352,1840,2432]}
+{"kind":"audio","at_us":29418174,"offset":705600,"samples":2400,"peaks":[5856,4544,4512,4192,4064]}
+{"kind":"text","at_us":29522540,"text":" one","start_ms":28800,"end_ms":29000,"event_id":"event_EuyrdNnxtlPB0C51IGgws"}
+{"kind":"audio","at_us":29523065,"offset":708000,"samples":2400,"peaks":[4032,5920,4896,5888,4960]}
+{"kind":"audio","at_us":29629251,"offset":710400,"samples":2400,"peaks":[1496,137,288,1960,450]}
+{"kind":"audio","at_us":29698464,"offset":712800,"samples":2400,"peaks":[5248,6304,6336,5440,4007]}
+{"kind":"text","at_us":29698496,"text":" harder","start_ms":29000,"end_ms":29200,"event_id":"event_EuyrdKK1ykhhC2QjnE7s8"}
+{"kind":"audio","at_us":29800988,"offset":715200,"samples":2400,"peaks":[3824,2704,2256,1352,1360]}
+{"kind":"audio","at_us":29901734,"offset":717600,"samples":2400,"peaks":[1488,1256,9152,9472,9024]}
+{"kind":"text","at_us":29914604,"text":" to","start_ms":29200,"end_ms":29400,"event_id":"event_EuyrdaFjXEC19u2D1ZFnD"}
+{"kind":"audio","at_us":30001745,"offset":720000,"samples":2400,"peaks":[7718,5792,2288,3648,5216]}
+{"kind":"text","at_us":30072894,"text":" spot,","start_ms":29400,"end_ms":29600,"event_id":"event_EuyreJ6wRfs72XGQBJy3l"}
+{"kind":"audio","at_us":30100857,"offset":722400,"samples":2400,"peaks":[5024,3456,688,99,2224]}
+{"kind":"audio","at_us":30208177,"offset":724800,"samples":2400,"peaks":[1968,4416,3968,2752,4704]}
+{"kind":"audio","at_us":30300906,"offset":727200,"samples":2400,"peaks":[6112,5248,6240,4160,402]}
+{"kind":"audio","at_us":30400430,"offset":729600,"samples":2400,"peaks":[151,61,3712,7744,6688]}
+{"kind":"audio","at_us":30502105,"offset":732000,"samples":2400,"peaks":[7264,6976,7712,8320,9152]}
+{"kind":"audio","at_us":30601770,"offset":734400,"samples":2400,"peaks":[8512,7168,6304,9408,3505]}
+{"kind":"audio","at_us":30729622,"offset":736800,"samples":2400,"peaks":[576,134,57,37,41]}
+{"kind":"text","at_us":30837351,"text":" but","start_ms":30200,"end_ms":30400,"event_id":"event_EuyrejenvzIHnTlyO0tLe"}
+{"kind":"audio","at_us":30837935,"offset":739200,"samples":2400,"peaks":[27,29,29,26,26]}
+{"kind":"audio","at_us":30943182,"offset":741600,"samples":2400,"peaks":[25,31,25,40,28]}
+{"kind":"text","at_us":30948696,"text":" it","start_ms":30400,"end_ms":30600,"event_id":"event_Euyrflaj0isMCSv07alP8"}
+{"kind":"audio","at_us":31001334,"offset":744000,"samples":2400,"peaks":[35,28,32,23,35]}
+{"kind":"audio","at_us":31101293,"offset":746400,"samples":2400,"peaks":[29,225,6432,9856,9856]}
+{"kind":"text","at_us":31140884,"text":" can","start_ms":30600,"end_ms":30800,"event_id":"event_Euyrfg2pRlFn38VvlaYA5"}
+{"kind":"audio","at_us":31200730,"offset":748800,"samples":2400,"peaks":[8256,7552,6848,5920,5280]}
+{"kind":"audio","at_us":31301511,"offset":751200,"samples":2400,"peaks":[4512,2912,340,1688,556]}
+{"kind":"text","at_us":31325736,"text":" appear","start_ms":30800,"end_ms":31000,"event_id":"event_EuyrfrqxgwZ7vhWJVawdt"}
+{"kind":"audio","at_us":31401321,"offset":753600,"samples":2400,"peaks":[2736,4736,5408,2848,133]}
+{"kind":"audio","at_us":31499527,"offset":756000,"samples":2400,"peaks":[50,1768,1104,1496,4864]}
+{"kind":"text","at_us":31532078,"text":" if","start_ms":31000,"end_ms":31200,"event_id":"event_Euyrf709lxIR09ZozcPxY"}
+{"kind":"audio","at_us":31601179,"offset":758400,"samples":2400,"peaks":[4992,5056,6528,6336,3648]}
+{"kind":"audio","at_us":31701051,"offset":760800,"samples":2400,"peaks":[2112,320,1648,1000,1020]}
+{"kind":"text","at_us":31732967,"text":" sunlight","start_ms":31200,"end_ms":31400,"event_id":"event_Euyrf3WwzR26kQw8WpVK6"}
+{"kind":"audio","at_us":31800960,"offset":763200,"samples":2400,"peaks":[740,3600,4608,4016,4544]}
+{"kind":"audio","at_us":31899794,"offset":765600,"samples":2400,"peaks":[4608,5088,6656,7744,9088]}
+{"kind":"audio","at_us":32044185,"offset":768000,"samples":2400,"peaks":[8832,4928,1208,2224,7808]}
+{"kind":"audio","at_us":32149968,"offset":770400,"samples":2400,"peaks":[6752,6752,7680,5344,9472]}
+{"kind":"text","at_us":32152444,"text":" shines","start_ms":31600,"end_ms":31800,"event_id":"event_Euyrgb4Et5xxYXvvTAyLB"}
+{"kind":"audio","at_us":32257145,"offset":772800,"samples":2400,"peaks":[9344,8160,6784,6976,7264]}
+{"kind":"audio","at_us":32301994,"offset":775200,"samples":2400,"peaks":[6912,7488,7872,8576,7872]}
+{"kind":"audio","at_us":32401767,"offset":777600,"samples":2400,"peaks":[7808,5888,2976,1012,1280]}
+{"kind":"audio","at_us":32501901,"offset":780000,"samples":2400,"peaks":[3776,4128,4640,2832,3488]}
+{"kind":"text","at_us":32555497,"text":" through","start_ms":32000,"end_ms":32200,"event_id":"event_EuyrgPWd8l5wsTlvHgXs3"}
+{"kind":"audio","at_us":32601384,"offset":782400,"samples":2400,"peaks":[5920,6656,7680,5184,4064]}
+{"kind":"audio","at_us":32698531,"offset":784800,"samples":2400,"peaks":[4048,3872,3792,3872,3008]}
+{"kind":"text","at_us":32698563,"text":" a gap","start_ms":32200,"end_ms":32400,"event_id":"event_Euyrg2bsnFsOMyN9nEtID"}
+{"kind":"audio","at_us":32801736,"offset":787200,"samples":2400,"peaks":[1768,2368,2416,1408,266]}
+{"kind":"audio","at_us":32902428,"offset":789600,"samples":2400,"peaks":[420,684,3648,3856,4016]}
+{"kind":"audio","at_us":33002792,"offset":792000,"samples":2400,"peaks":[5120,5760,5120,3840,2704]}
+{"kind":"audio","at_us":33101907,"offset":794400,"samples":2400,"peaks":[1056,120,1360,6656,5376]}
+{"kind":"text","at_us":33146094,"text":" in the","start_ms":32600,"end_ms":32800,"event_id":"event_EuyrhZsfmzQpo0ZaeWAL9"}
+{"kind":"audio","at_us":33200021,"offset":796800,"samples":2400,"peaks":[4736,3616,3904,4320,2880]}
+{"kind":"audio","at_us":33359214,"offset":799200,"samples":2400,"peaks":[2608,206,68,78,48]}
+{"kind":"text","at_us":33359272,"text":" clouds.","start_ms":32800,"end_ms":33000,"event_id":"event_EuyrhRXl1hsFOViTSCnbF"}
+{"kind":"audio","at_us":33568873,"offset":801600,"samples":2400,"peaks":[52,1400,1224,256,544]}
+{"kind":"audio","at_us":33572245,"offset":804000,"samples":2400,"peaks":[2528,3232,3216,2928,2624]}
+{"kind":"audio","at_us":33600426,"offset":806400,"samples":2400,"peaks":[4048,2528,288,65,2160]}
+{"kind":"audio","at_us":33703029,"offset":808800,"samples":2400,"peaks":[996,520,3360,6528,3376]}
+{"kind":"audio","at_us":33801508,"offset":811200,"samples":2400,"peaks":[6656,4512,4128,1312,3392]}
+{"kind":"audio","at_us":33902581,"offset":813600,"samples":2400,"peaks":[1072,1344,600,1152,1424]}
+{"kind":"audio","at_us":34000578,"offset":816000,"samples":2400,"peaks":[660,2000,2352,3568,5792]}
+{"kind":"audio","at_us":34101239,"offset":818400,"samples":2400,"peaks":[3568,2256,1080,221,75]}
+{"kind":"text","at_us":34136671,"text":" Look","start_ms":33600,"end_ms":33800,"event_id":"event_EuyriweGI3sM0i3ZPUURw"}
+{"kind":"audio","at_us":34200441,"offset":820800,"samples":2400,"peaks":[51,50,55,40,40]}
+{"kind":"audio","at_us":34302309,"offset":823200,"samples":2400,"peaks":[23,35,35,44,43]}
+{"kind":"audio","at_us":34401416,"offset":825600,"samples":2400,"peaks":[29,47,40,42,220]}
+{"kind":"audio","at_us":34500077,"offset":828000,"samples":2400,"peaks":[44,111,48,43,458]}
+{"kind":"text","at_us":34541194,"text":" opposite","start_ms":34000,"end_ms":34200,"event_id":"event_EuyriXYmCYnlTdrm2GJCj"}
+{"kind":"audio","at_us":34668503,"offset":830400,"samples":2400,"peaks":[3600,4544,5088,6432,7712]}
+{"kind":"audio","at_us":34802620,"offset":832800,"samples":2400,"peaks":[8320,9088,5504,436,170]}
+{"kind":"audio","at_us":34908568,"offset":835200,"samples":2400,"peaks":[65,6304,1216,113,67]}
+{"kind":"audio","at_us":34912029,"offset":837600,"samples":2400,"peaks":[18,240,10752,10560,10368]}
+{"kind":"audio","at_us":35003387,"offset":840000,"samples":2400,"peaks":[9664,8384,4896,241,176]}
+{"kind":"audio","at_us":35101463,"offset":842400,"samples":2400,"peaks":[52,372,6560,6624,3792]}
+{"kind":"text","at_us":35149187,"text":" the Sun","start_ms":34600,"end_ms":34800,"event_id":"event_EuyrjgdNVFe2sLRed51Ve"}
+{"kind":"audio","at_us":35201820,"offset":844800,"samples":2400,"peaks":[3616,3824,4080,3712,2848]}
+{"kind":"audio","at_us":35301502,"offset":847200,"samples":2400,"peaks":[5664,5952,4256,584,118]}
+{"kind":"text","at_us":35317925,"text":".","start_ms":34800,"end_ms":35000,"event_id":"event_EuyrjtKYAau2PElhtbwD9"}
+{"kind":"audio","at_us":35401215,"offset":849600,"samples":2400,"peaks":[65,53,1696,3888,5504]}
+{"kind":"audio","at_us":35502159,"offset":852000,"samples":2400,"peaks":[2672,4608,4960,4000,4352]}
+{"kind":"audio","at_us":35601059,"offset":854400,"samples":2400,"peaks":[4640,4640,4608,4128,1560]}
+{"kind":"audio","at_us":35701338,"offset":856800,"samples":2400,"peaks":[3312,3440,3296,556,1976]}
+{"kind":"audio","at_us":35803196,"offset":859200,"samples":2400,"peaks":[1240,1352,2128,1896,520]}
+{"kind":"audio","at_us":35901670,"offset":861600,"samples":2400,"peaks":[189,169,108,55,44]}
+{"kind":"audio","at_us":36218806,"offset":864000,"samples":2400,"peaks":[41,36,31,0,0]}
+{"kind":"audio","at_us":36221039,"offset":866400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":36226341,"offset":868800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":36301449,"offset":871200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":36402131,"offset":873600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":36502679,"offset":876000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":36600728,"offset":878400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":36701707,"offset":880800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":36802718,"offset":883200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":36903159,"offset":885600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":37001563,"offset":888000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":37101708,"offset":890400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":37200982,"offset":892800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":37321524,"offset":895200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":37429393,"offset":897600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":37533055,"offset":900000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":37600884,"offset":902400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":37700115,"offset":904800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":37800257,"offset":907200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":37906301,"offset":909600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":37998891,"offset":912000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":38101578,"offset":914400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":38204212,"offset":916800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":38300414,"offset":919200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":38401227,"offset":921600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":38501780,"offset":924000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":38637801,"offset":926400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":38741128,"offset":928800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":38849105,"offset":931200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":38898455,"offset":933600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":39001099,"offset":936000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":39101425,"offset":938400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":39201778,"offset":940800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":39301327,"offset":943200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":39400624,"offset":945600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":39501452,"offset":948000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":39599659,"offset":950400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":39701548,"offset":952800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":39801231,"offset":955200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":39948575,"offset":957600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":40057205,"offset":960000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":40161709,"offset":962400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":40199868,"offset":964800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":40301336,"offset":967200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":40400304,"offset":969600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":40501107,"offset":972000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":40602780,"offset":974400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":40700465,"offset":976800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":40802456,"offset":979200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":40900468,"offset":981600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":41000086,"offset":984000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":41101899,"offset":986400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":41265434,"offset":988800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":41369215,"offset":991200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":41477939,"offset":993600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":41501703,"offset":996000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":41601512,"offset":998400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":41700872,"offset":1000800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"text","at_us":41719106,"text":" A fridge","start_ms":41200,"end_ms":41400,"event_id":"event_Euyrp4NhNyGtHKxoHZlWR"}
+{"kind":"audio","at_us":41801022,"offset":1003200,"samples":2400,"peaks":[0,0,0,2,249]}
+{"kind":"audio","at_us":41900994,"offset":1005600,"samples":2400,"peaks":[1696,816,1544,2128,1880]}
+{"kind":"audio","at_us":42001169,"offset":1008000,"samples":2400,"peaks":[1952,1680,1464,1020,4096]}
+{"kind":"audio","at_us":42101173,"offset":1010400,"samples":2400,"peaks":[6560,5984,5664,6880,7264]}
+{"kind":"text","at_us":42145524,"text":" uses","start_ms":41600,"end_ms":41800,"event_id":"event_Euyrqdae6NNkGPDDZpfx4"}
+{"kind":"audio","at_us":42201930,"offset":1012800,"samples":2400,"peaks":[4224,2032,2111,1936,1280]}
+{"kind":"audio","at_us":42301594,"offset":1015200,"samples":2400,"peaks":[2432,2192,2464,2240,4768]}
+{"kind":"text","at_us":42349777,"text":" a","start_ms":41800,"end_ms":42000,"event_id":"event_EuyrqMST8QhlIOIT3ZdVV"}
+{"kind":"audio","at_us":42401918,"offset":1017600,"samples":2400,"peaks":[5728,6368,6485,6784,6272]}
+{"kind":"audio","at_us":42577661,"offset":1020000,"samples":2400,"peaks":[4320,3648,3648,3760,6976]}
+{"kind":"text","at_us":42577714,"text":" closed","start_ms":42000,"end_ms":42200,"event_id":"event_EuyrqbCnFTYUaPwZobk8Z"}
+{"kind":"audio","at_us":42681830,"offset":1022400,"samples":2400,"peaks":[8256,7648,5440,3344,5312]}
+{"kind":"audio","at_us":42793201,"offset":1024800,"samples":2400,"peaks":[3696,6112,7424,6400,812]}
+{"kind":"audio","at_us":42800568,"offset":1027200,"samples":2400,"peaks":[113,29,1800,1784,1384]}
+{"kind":"audio","at_us":42900605,"offset":1029600,"samples":2400,"peaks":[1000,824,692,328,4224]}
+{"kind":"text","at_us":42947371,"text":" loop","start_ms":42400,"end_ms":42600,"event_id":"event_Euyrr9DGfKL3VNDP4W58Y"}
+{"kind":"audio","at_us":43001172,"offset":1032000,"samples":2400,"peaks":[6784,7328,6144,5568,6272]}
+{"kind":"audio","at_us":43101162,"offset":1034400,"samples":2400,"peaks":[6432,6624,5472,3440,3904]}
+{"kind":"text","at_us":43154971,"text":" of","start_ms":42600,"end_ms":42800,"event_id":"event_EuyrrGwfPJPrnDzEbtLJj"}
+{"kind":"audio","at_us":43201334,"offset":1036800,"samples":2400,"peaks":[3312,2752,1670,182,1768]}
+{"kind":"audio","at_us":43301441,"offset":1039200,"samples":2400,"peaks":[3840,3920,3296,3328,5888]}
+{"kind":"text","at_us":43311783,"text":" refrigerant","start_ms":42800,"end_ms":43000,"event_id":"event_EuyrrxFf8l29aMkaqPHpj"}
+{"kind":"audio","at_us":43401495,"offset":1041600,"samples":2400,"peaks":[5984,5472,4960,1720,398]}
+{"kind":"audio","at_us":43501628,"offset":1044000,"samples":2400,"peaks":[115,1520,4576,7520,6432]}
+{"kind":"audio","at_us":43601172,"offset":1046400,"samples":2400,"peaks":[2864,588,416,3744,5088]}
+{"kind":"audio","at_us":43699734,"offset":1048800,"samples":2400,"peaks":[5472,3520,1352,1616,1024]}
+{"kind":"audio","at_us":43887630,"offset":1051200,"samples":2400,"peaks":[908,692,502,5952,6912]}
+{"kind":"audio","at_us":44000886,"offset":1053600,"samples":2400,"peaks":[3904,1240,684,1576,600]}
+{"kind":"text","at_us":44003364,"text":" that","start_ms":43400,"end_ms":43600,"event_id":"event_EuyrrfV2qSZ6MKYAYFqqL"}
+{"kind":"audio","at_us":44108846,"offset":1056000,"samples":2400,"peaks":[2320,4352,4352,3200,3296]}
+{"kind":"audio","at_us":44112636,"offset":1058400,"samples":2400,"peaks":[2560,2960,1944,1464,1984]}
+{"kind":"text","at_us":44132553,"text":" evaporates","start_ms":43600,"end_ms":43800,"event_id":"event_EuyrsvADyLWjGkfCIc6D6"}
+{"kind":"audio","at_us":44200008,"offset":1060800,"samples":2400,"peaks":[1544,139,111,166,4352]}
+{"kind":"audio","at_us":44299985,"offset":1063200,"samples":2400,"peaks":[4352,4800,4048,6144,5728]}
+{"kind":"audio","at_us":44400075,"offset":1065600,"samples":2400,"peaks":[5408,3608,2080,1680,1264]}
+{"kind":"audio","at_us":44501960,"offset":1068000,"samples":2400,"peaks":[912,824,6048,8896,9856]}
+{"kind":"audio","at_us":44602627,"offset":1070400,"samples":2400,"peaks":[9472,10816,10688,7744,1416]}
+{"kind":"audio","at_us":44700322,"offset":1072800,"samples":2400,"peaks":[139,116,912,404,3920]}
+{"kind":"text","at_us":44703338,"text":" inside","start_ms":44200,"end_ms":44400,"event_id":"event_EuyrsofBVKleDimR183PC"}
+{"kind":"audio","at_us":44800100,"offset":1075200,"samples":2400,"peaks":[4736,5120,4928,4992,4736]}
+{"kind":"audio","at_us":44900353,"offset":1077600,"samples":2400,"peaks":[5216,5344,4576,764,113]}
+{"kind":"audio","at_us":45000586,"offset":1080000,"samples":2400,"peaks":[1336,4736,4384,628,119]}
+{"kind":"audio","at_us":45102789,"offset":1082400,"samples":2400,"peaks":[1672,604,4048,6272,6912]}
+{"kind":"audio","at_us":45213024,"offset":1084800,"samples":2400,"peaks":[6656,6816,6944,6752,6272]}
+{"kind":"audio","at_us":45319513,"offset":1087200,"samples":2400,"peaks":[4576,3872,6048,5504,5856]}
+{"kind":"audio","at_us":45424072,"offset":1089600,"samples":2400,"peaks":[48,0,0,0,0]}
+{"kind":"audio","at_us":45500345,"offset":1092000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":45600953,"offset":1094400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":45700616,"offset":1096800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":45801749,"offset":1099200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":45900445,"offset":1101600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":46001090,"offset":1104000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":46101067,"offset":1106400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":46200401,"offset":1108800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":46304602,"offset":1111200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":46400592,"offset":1113600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":46521815,"offset":1116000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":46733667,"offset":1118400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":46735986,"offset":1120800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":46801122,"offset":1123200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":46901221,"offset":1125600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":47001884,"offset":1128000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":47100758,"offset":1130400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":47201722,"offset":1132800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":47301892,"offset":1135200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":47401526,"offset":1137600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":47499841,"offset":1140000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":47601254,"offset":1142400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":47701309,"offset":1144800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":47837327,"offset":1147200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":47941509,"offset":1149600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":48049767,"offset":1152000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":48101757,"offset":1154400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":48200072,"offset":1156800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":48301663,"offset":1159200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":48401056,"offset":1161600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":48499961,"offset":1164000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":48599908,"offset":1166400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":48700034,"offset":1168800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":48798494,"offset":1171200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":48902737,"offset":1173600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":49001735,"offset":1176000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":49101888,"offset":1178400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":49302482,"offset":1180800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":49407094,"offset":1183200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":49515096,"offset":1185600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":49515800,"offset":1188000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":49622295,"offset":1190400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":49722154,"offset":1192800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":49801781,"offset":1195200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":49900603,"offset":1197600,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":50001915,"offset":1200000,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":50100883,"offset":1202400,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":50200587,"offset":1204800,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":50300334,"offset":1207200,"samples":2400,"peaks":[0,0,0,0,0]}
+{"kind":"audio","at_us":50721956,"offset":1209600,"samples":1440,"peaks":[0,0,0]}

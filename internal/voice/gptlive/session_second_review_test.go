@@ -263,7 +263,9 @@ func TestModelAudioBacklogHasFiniteNonblockingFailure(t *testing.T) {
 			s, _ := openGatedReviewSession(t, out)
 			// Startup deliberately leaves play blocked; this is the same queue
 			// the socket reader fills while Output.WriteAll waits on a device.
-			frame := encodePCM(make([]int16, SampleRate))
+			// Loud throughout, the audio is one speech (D1) whose every delta
+			// is queued.
+			frame := encodePCM(loudSecond())
 			done := make(chan struct{})
 			go func() {
 				for range seconds {
@@ -331,7 +333,7 @@ func TestAudioBacklogDropsWhileSpeakerWriteBlocks(t *testing.T) {
 	s, _ := openGatedReviewSession(t, out)
 	t.Cleanup(release)
 	s.HoldAudio(false)
-	frame := encodePCM(make([]int16, SampleRate))
+	frame := encodePCM(loudSecond())
 	s.outputAudio(frame)
 	select {
 	case <-stream.entered:
@@ -377,4 +379,13 @@ func TestAudioBacklogDropsWhileSpeakerWriteBlocks(t *testing.T) {
 	}
 	release()
 	lifecycleEvent(t, s, voice.Err)
+}
+
+// loudSecond is a second of audio every 20 ms frame of which is loud (D1).
+func loudSecond() []int16 {
+	pcm := make([]int16, SampleRate)
+	for i := range pcm {
+		pcm[i] = loudPeak
+	}
+	return pcm
 }

@@ -2,6 +2,7 @@
 package gptlive
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,7 +34,19 @@ const (
 	handshakeTimeout = 15 * time.Second
 	writeTimeout     = 5 * time.Second
 	closeWait        = 400 * time.Millisecond
-	heldSpeechGap    = 100 * time.Millisecond
+
+	// GPT-Live's primary connection sends a 100 ms delta every 100 ms until
+	// close, silence as exact zeros, and no event where a speech ends. A
+	// speech is a run of that stream (D1): it opens at the first delta that
+	// holds a loud 20 ms frame, one that peaks at loudPeak of 32767 (-30.3
+	// dBFS) or more, and closes at the end of the delta in which speechQuiet
+	// samples (Z, 2 s) with no loud frame complete.
+	loudPeak    = 1000
+	loudFrame   = 20 * SampleRate / 1000
+	speechQuiet = 2 * SampleRate
+	// fragmentsKept is how much of the primary stream the output transcript
+	// fragments are kept for: 30 s.
+	fragmentsKept = 30 * SampleRate
 )
 
 var (
@@ -172,20 +186,35 @@ type session struct {
 	startOnce sync.Once
 	closedAck chan struct{}
 
-	mu               sync.Mutex
-	closed           bool
-	holdAudio        bool
-	discardHeld      bool
-	uncertain        bool // act-suppressed output may arrive until the next wake
-	playbackReady    bool // first HoldAudio installs the loop's playback state
-	resampler        resampler
-	current          *speech
-	lastSpeech       *speech
-	heldSpeech       uint64
-	heldAudioAt      time.Time
-	heldTailSpeech   uint64 // prior owner of contiguous audio after a bounded hold
-	heldTailAt       time.Time
-	endingSpeeches   map[uint64]bool
+	mu            sync.Mutex
+	closed        bool
+	holdAudio     bool
+	discardHeld   bool
+	uncertain     bool          // act-suppressed output may arrive until the next wake
+	playbackReady bool          // first HoldAudio installs the loop's playback state
+	ready         chan struct{} // closed once playbackReady: a speech's play loop waits for it
+	resampler     resampler
+	// seg is the primary stream and its speeches (D1); segID is the id of
+	// the speech it has open, held or not. While audio plays, the open
+	// speech is current; while it is held, its deltas are counted under
+	// segID and dropped.
+	seg        segmenter
+	segID      uint64
+	current    *speech
+	lastSpeech *speech
+	heldSpeech uint64 // the speech held text belongs to (heldSpeechLocked)
+	// recent is the last two deltas outside any speech, not held, oldest
+	// first: a speech's pre-roll (D3).
+	recent []recentDelta
+	// speeches are those whose SpeechEnded is still to come, by id;
+	// lastPlay is closed once the newest speech's play loop returns, which
+	// the next one waits for. playing are the speeches some of whose audio
+	// may still wait on the speaker (mayPlay), oldest first: D1's close of a
+	// speech is not the end of its playback, which Close still cuts.
+	speeches         map[uint64]*speech
+	lastPlay         chan struct{}
+	playing          []*speech
+	fragments        []fragment
 	pendingUncertain bool
 	pendingSaid      []string
 	pendingAt        time.Time
@@ -210,10 +239,25 @@ type session struct {
 type speech struct {
 	id                uint64
 	playback          *audio.Playback
-	transcriptBounded bool   // guarded by session.mu
-	uncertain         bool   // guarded by session.mu
-	failed            bool   // guarded by session.mu; WriteAll and Drain share the fault
-	outputEnded       uint64 // latest consumed Output end; guarded by session.mu
+	transcriptBounded bool // guarded by session.mu
+	uncertain         bool // guarded by session.mu
+	failed            bool // guarded by session.mu; WriteAll and Drain share the fault
+	// Guarded by session.mu: first is the primary index of its first
+	// submitted sample, its pre-roll's (D3), and lastLoud of its last loud
+	// sample. closed: D1 closed it, no later delta joins it and its queue
+	// plays out; cut: a hold or a failure cut it, at cutAt, and the end of
+	// cutSpeech, the Output speech under way then, ends it. lastEnd is the
+	// latest Output speech that ended under it, at lastEndAt; ended says its
+	// SpeechEnded was emitted. after is closed once the speech before it
+	// stopped playing, and played once its own play loop returns.
+	first, lastLoud int64
+	closed, cut     bool
+	cutAt           time.Time
+	cutSpeech       uint64
+	lastEnd         uint64
+	lastEndAt       time.Time
+	ended           bool
+	after, played   chan struct{}
 
 	mu          sync.Mutex
 	frames      [][]byte
@@ -227,15 +271,96 @@ type speech struct {
 	started     bool
 	savedIndex  int
 	stopped     bool
+	finished    bool // no more frames come: its play loop returns once its queue is empty
 	wake        chan struct{}
 	done        chan struct{}
 	once        sync.Once
 }
 
+// recentDelta is a delta of the primary stream and the primary index of its
+// first sample.
+type recentDelta struct {
+	pcm   []byte
+	start int64
+}
+
+// fragment is one output transcript delta as the wire gave it: its text, its
+// place on the session's timeline (nil when the event has none), its
+// event_id, and the primary stream's count of samples when it came.
+type fragment struct {
+	text           string
+	startMS, endMS *int64
+	eventID        string
+	n              int64
+}
+
+// segmenter is D1's rule on GPT-Live's primary stream. n counts the samples
+// of every delta from the first, zeros included. A speech opens at the first
+// delta that holds a loud 20 ms frame while none is open; quiet counts the
+// samples since its last loud frame, and lastLoud is the primary index of its
+// last loud sample. voiced says the last delta held a loud frame.
+type segmenter struct {
+	n        int64
+	open     bool
+	quiet    int64
+	lastLoud int64
+	voiced   bool
+}
+
+// add counts the next delta, PCM16 LE in 20 ms frames from its start, and
+// reports whether it lies in a speech, and whether it opened that speech or
+// closed it: a delta in which speechQuiet samples with no loud frame complete
+// is the last of its speech.
+func (g *segmenter) add(pcm []byte) (inside, opened, closed bool) {
+	start, samples := g.n, len(pcm)/2
+	g.n += int64(samples)
+	g.voiced = false
+	for off := 0; off < samples; off += loudFrame {
+		end := min(off+loudFrame, samples)
+		last := -1
+		for i := off; i < end; i++ {
+			if v := int16(binary.LittleEndian.Uint16(pcm[2*i:])); v >= loudPeak || v <= -loudPeak {
+				last = i
+			}
+		}
+		switch {
+		case last >= 0:
+			opened = opened || !g.open
+			g.open, g.quiet, g.lastLoud, g.voiced = true, 0, start+int64(last), true
+		case g.open:
+			g.quiet += int64(end - off)
+		}
+	}
+	if !g.open {
+		return false, false, false
+	}
+	if g.quiet >= speechQuiet {
+		g.open = false
+		return true, opened, true
+	}
+	return true, opened, false
+}
+
+// firstVoiced is the offset of the first 20 ms frame of pcm, from its start,
+// that holds a nonzero sample, in samples, or -1 when none does.
+func firstVoiced(pcm []byte) int {
+	for i := 0; i+1 < len(pcm); i += 2 {
+		if pcm[i] != 0 || pcm[i+1] != 0 {
+			return i / 2 / loudFrame * loudFrame
+		}
+	}
+	return -1
+}
+
+// delegationState is one Responses delegation. phaseAt is the primary
+// stream's count of samples when its current phase began: the delegation, or
+// the continuation its answered calls asked for. Only voiced audio from then
+// on can be that phase's answer (responseTerminal).
 type delegationState struct {
 	handedAt   time.Time
 	responseID string
 	waiting    bool
+	phaseAt    int64
 }
 
 type responseState struct {
@@ -273,6 +398,9 @@ func newSession(parent context.Context, start *voice.Start, conn *websocket.Conn
 		started:     make(chan struct{}),
 		startErr:    make(chan error, 1),
 		closedAck:   make(chan struct{}),
+		ready:       make(chan struct{}),
+		recent:      make([]recentDelta, 0, 2),
+		speeches:    make(map[uint64]*speech),
 		saved:       saved,
 		resampler:   resampler{to: SampleRate},
 		functions:   functions,
@@ -329,7 +457,7 @@ func (s *session) handle(event *serverEvent) {
 	case evInputTranscriptDelta:
 		s.heard(event.Delta)
 	case evOutputTranscriptDelta:
-		s.said(event.Delta)
+		s.said(event)
 	case evOutputAudioDelta:
 		s.outputAudio(event.Delta)
 	case evError:
@@ -356,7 +484,7 @@ func (s *session) delegationCreated(event *serverEvent) {
 		return
 	}
 	if _, found := s.delegations[event.Delegation.ID]; !found {
-		s.delegations[event.Delegation.ID] = &delegationState{handedAt: time.Now()}
+		s.delegations[event.Delegation.ID] = &delegationState{handedAt: time.Now(), phaseAt: s.seg.n}
 	}
 	if event.Delegation.ResponseID != "" {
 		delegation := s.delegations[event.Delegation.ID]
@@ -503,7 +631,12 @@ func (s *session) responseTerminal(delegationID string, failed bool, code string
 			}
 		}
 	}
-	if !failed && len(response.calls) == 0 && response.speechID == 0 && s.current != nil {
+	// A completed answer with no owned speech takes the speech under way only
+	// if its voiced audio came in this phase: an acknowledgement of an earlier
+	// phase, its quiet tail still playing, is not the answer, or its end
+	// would release the delegation before the answer played.
+	if !failed && len(response.calls) == 0 && response.speechID == 0 && s.current != nil &&
+		(s.current.lastLoud >= delegation.phaseAt || response.carrierID == s.current.id) {
 		if owner := s.speechOwnerLocked(s.current.id); owner == nil || owner == response || owner.delegationID == delegationID || response.carrierID == s.current.id {
 			response.speechID = s.current.id
 		}
@@ -533,7 +666,8 @@ func (s *session) continueLocked(response *responseState) bool {
 		}
 	}
 	response.continued = true
-	s.delegations[response.delegationID].waiting = true
+	delegation := s.delegations[response.delegationID]
+	delegation.waiting, delegation.phaseAt = true, s.seg.n
 	return true
 }
 
@@ -702,7 +836,8 @@ func (s *session) heard(text string) {
 	s.emit(&voice.TalkEvent{Kind: voice.Heard, Text: text, At: now})
 }
 
-func (s *session) said(text string) {
+func (s *session) said(event *serverEvent) {
+	text := event.Delta
 	if text == "" {
 		return
 	}
@@ -712,6 +847,7 @@ func (s *session) said(text string) {
 		s.mu.Unlock()
 		return
 	}
+	s.keepFragmentLocked(event)
 	if s.discardHeld {
 		s.mu.Unlock()
 		return
@@ -731,7 +867,7 @@ func (s *session) said(text string) {
 			return
 		}
 		if s.holdAudio || s.heldSpeech != 0 {
-			id := s.heldSpeechLocked(now)
+			id := s.heldSpeechLocked()
 			if !s.uncertain {
 				s.appendHeldLocked(text, now)
 			}
@@ -770,10 +906,11 @@ func (s *session) said(text string) {
 	s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, Uncertain: uncertain, At: now})
 }
 
-// A held input has no Output callback. Use the same 100ms audio gap to
-// separate its speeches, without treating backend completion as a boundary.
-func (s *session) heldSpeechLocked(now time.Time) uint64 {
-	if s.heldSpeech != 0 && (s.heldAudioAt.IsZero() || now.Sub(s.heldAudioAt) < heldSpeechGap) {
+// heldSpeechLocked is the speech held text belongs to: the one held text or
+// held audio began, or else a new one. A held speech ends at a release, or
+// when its audio has had no loud frame for speechQuiet (outputAudio).
+func (s *session) heldSpeechLocked() uint64 {
+	if s.heldSpeech != 0 {
 		return s.heldSpeech
 	}
 	s.flushHeldLocked()
@@ -781,23 +918,27 @@ func (s *session) heldSpeechLocked(now time.Time) uint64 {
 		s.flushHeardLocked()
 	}
 	s.heldSpeech = speechOwners.Add(1)
-	s.heldAudioAt = time.Time{}
 	return s.heldSpeech
 }
 
-// An interrupted carrier's tail does not start a fresh answer's audio clock.
-func (s *session) heldAudioOwnerLocked(now time.Time) uint64 {
-	if s.heldTailSpeech != 0 && now.Sub(s.heldTailAt) < heldSpeechGap {
-		s.heldTailAt = now
-		return s.heldTailSpeech
+// keepFragmentLocked keeps an output transcript delta's text, its place on
+// the session's timeline and its event_id, with the primary stream's count
+// of samples as it came, for the last fragmentsKept of the stream.
+func (s *session) keepFragmentLocked(event *serverEvent) {
+	old := 0
+	for old < len(s.fragments) && s.seg.n-s.fragments[old].n > fragmentsKept {
+		old++
 	}
-	s.heldTailSpeech = 0
-	s.heldTailAt = time.Time{}
-	id := s.heldSpeechLocked(now)
-	s.heldAudioAt = now
-	return id
+	s.fragments = append(s.fragments[:0], s.fragments[old:]...)
+	s.fragments = append(s.fragments, fragment{text: event.Delta, startMS: event.StartMS, endMS: event.EndMS, eventID: event.EventID, n: s.seg.n})
 }
 
+// outputAudio takes one delta of the primary stream. Every delta counts on
+// the primary clock (D1). While audio plays, a delta in a speech goes to its
+// Playback, its zeros too (D2), and one outside any speech goes nowhere; the
+// delta that opens a speech brings the two before it, from their first
+// voiced frame (D3). While audio is held, a delta is counted and dropped,
+// under its held speech's id when it lies in one.
 func (s *session) outputAudio(delta string) {
 	pcm, err := base64.StdEncoding.DecodeString(delta)
 	if err != nil || len(pcm) == 0 || len(pcm)%2 != 0 {
@@ -808,31 +949,48 @@ func (s *session) outputAudio(delta string) {
 		s.mu.Unlock()
 		return
 	}
+	// A speech whose audio joined an Output speech still under way, as one
+	// opening while the last one's tail plays, has no Output start of its
+	// own: it starts when the stream took its first sample (startIfTaken). A
+	// closed speech whose last loud sample the stream had not yet taken ends
+	// once it has (endIfDueLocked).
+	for _, sp := range s.speeches {
+		s.startIfTakenLocked(sp)
+		s.endIfDueLocked(sp)
+	}
+	s.playing = slices.DeleteFunc(s.playing, func(sp *speech) bool { return !sp.mayPlay() })
+	start := s.seg.n
+	inside, opened, closed := s.seg.add(pcm)
 	if s.holdAudio {
-		id := s.heldAudioOwnerLocked(time.Now())
-		s.observeSpeechLocked(id, true)
+		if opened {
+			s.segID = s.heldSpeechLocked()
+		}
+		// Only voiced audio is an answer's: the quiet of a speech's last 2 s
+		// carries no delegation's answer.
+		if inside && s.seg.voiced {
+			s.observeSpeechLocked(s.segID, true)
+		}
+		if closed && s.heldSpeech == s.segID {
+			s.heldSpeech = 0
+		}
+		s.mu.Unlock()
+		return
+	}
+	if !inside {
+		if len(s.recent) == cap(s.recent) {
+			s.recent = append(s.recent[:0], s.recent[1:]...)
+		}
+		s.recent = append(s.recent, recentDelta{pcm: pcm, start: start})
 		s.mu.Unlock()
 		return
 	}
 	active := s.current
 	if active == nil {
-		if len(s.pendingSaid) == 0 {
-			s.flushHeardLocked()
-		}
-		s.flushHeldLocked()
-		id := speechOwners.Add(1)
-		active = &speech{id: id, savedIndex: -1, uncertain: s.uncertain, playback: s.start.Out.Begin(audio.InputVoice, id), wake: make(chan struct{}, 1), done: make(chan struct{})}
-		s.heldSpeech = 0
-		s.heldAudioAt = time.Time{}
-		s.heldTailSpeech = 0
-		s.heldTailAt = time.Time{}
-		s.current = active
-		s.lastSpeech = nil
-		if s.playbackReady {
-			go s.play(active)
-		}
+		active = s.openSpeechLocked(start)
 	}
-	if active.transcriptBounded || len(s.pendingSaid) != 0 {
+	// Words held back for the answer's audio (a bounded transcript) join the
+	// speech at its next voiced delta, not at the quiet of its last 2 s.
+	if s.seg.voiced && (active.transcriptBounded || len(s.pendingSaid) != 0) {
 		bounded := active.transcriptBounded
 		if bounded {
 			s.saveSpeechLocked(active)
@@ -867,20 +1025,99 @@ func (s *session) outputAudio(delta string) {
 			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, Uncertain: uncertain, At: at})
 		}
 	}
-	s.observeSpeechLocked(active.id, false)
+	if s.seg.voiced {
+		s.observeSpeechLocked(active.id, false)
+	}
 	if !active.enqueue(pcm) {
-		// Drop subsequent deltas immediately while teardown cancels Output.
-		// The socket reader must never wait on a blocked speaker.
-		s.holdAudio = true
-		active.stop()
-		s.mu.Unlock()
-		go s.finish(errors.New("gptlive: model audio backlog exceeded 120 seconds"))
+		s.backlogLocked(active)
 		return
+	}
+	active.lastLoud = s.seg.lastLoud
+	if closed {
+		// Its queued samples play out; no later delta joins it.
+		s.saveSpeechLocked(active)
+		active.finish()
+		active.closed = true
+		s.current = nil
+		if !active.transcriptBounded {
+			s.lastSpeech = active
+		}
+		s.endIfDueLocked(active)
 	}
 	s.mu.Unlock()
 }
 
+// openSpeechLocked opens a speech at the delta whose first sample is the
+// primary stream's start: its Playback begins with the pre-roll (D3), the
+// up-to-two deltas just before it that lay outside any speech and were not
+// held, from their first voiced 20 ms frame.
+func (s *session) openSpeechLocked(start int64) *speech {
+	if len(s.pendingSaid) == 0 {
+		s.flushHeardLocked()
+	}
+	s.flushHeldLocked()
+	id := speechOwners.Add(1)
+	active := &speech{
+		id: id, savedIndex: -1, uncertain: s.uncertain, playback: s.start.Out.Begin(audio.InputVoice, id),
+		first: start, after: s.lastPlay, played: make(chan struct{}),
+		wake: make(chan struct{}, 1), done: make(chan struct{}),
+	}
+	s.lastPlay = active.played
+	s.playing = append(s.playing, active)
+	// The deltas that end where the next begins, back from the opening one.
+	from, next := len(s.recent), start
+	for from > 0 && s.recent[from-1].start+int64(len(s.recent[from-1].pcm)/2) == next {
+		from--
+		next = s.recent[from].start
+	}
+	voiced := false
+	for _, d := range s.recent[from:] {
+		if voiced {
+			active.enqueue(d.pcm)
+			continue
+		}
+		if off := firstVoiced(d.pcm); off >= 0 {
+			voiced, active.first = true, d.start+int64(off)
+			active.enqueue(d.pcm[2*off:])
+		}
+	}
+	s.recent = s.recent[:0]
+	s.heldSpeech = 0
+	s.current = active
+	s.lastSpeech = nil
+	s.segID = id
+	s.speeches[id] = active
+	go s.play(active)
+	return active
+}
+
+// backlogLocked drops the rest of the stream once a speech's queue passes
+// maxAudioBacklog, and closes the session: the socket reader must never wait
+// on a blocked speaker. The caller holds mu, which it releases.
+func (s *session) backlogLocked(active *speech) {
+	s.holdAudio = true
+	active.stop()
+	s.mu.Unlock()
+	go s.finish(errors.New("gptlive: model audio backlog exceeded 120 seconds"))
+}
+
+// play writes the speech's queue to its Playback once playback is ready
+// (HoldAudio) and the speech before it stopped playing, until the speech
+// stops or its last frame is written.
 func (s *session) play(active *speech) {
+	defer close(active.played)
+	for _, wait := range []chan struct{}{s.ready, active.after} {
+		if wait == nil {
+			continue
+		}
+		select {
+		case <-wait:
+		case <-active.done:
+			return
+		case <-s.ctx.Done():
+			return
+		}
+	}
 	for {
 		frame, ok := active.next(s.ctx)
 		if !ok {
@@ -928,12 +1165,13 @@ func (s *session) playbackFailed(active *speech, err error) {
 	if s.ctx.Err() != nil {
 		return
 	}
+	defer s.settleCut(active)
 	cancelled := errors.Is(err, audio.ErrCancelled)
 	var texts []string
 	var at time.Time
 	var uncertain bool
 	s.mu.Lock()
-	if active.failed || cancelled && s.current != active {
+	if active.failed || cancelled && s.current != active && !active.closed {
 		s.mu.Unlock()
 		return
 	}
@@ -941,21 +1179,26 @@ func (s *session) playbackFailed(active *speech, err error) {
 		active.failed = true
 	}
 	if s.current == active {
+		// The failure cuts the speech: the next loud delta opens another.
 		s.saveSpeechLocked(active)
 		active.stop()
 		s.current = nil
 		s.lastSpeech = nil
+		s.seg.open = false
 		s.endSpeechLocked(active.id, true)
+		s.cutLocked(active)
 		active.mu.Lock()
-		if active.started {
-			if s.endingSpeeches == nil {
-				s.endingSpeeches = make(map[uint64]bool)
-			}
-			s.endingSpeeches[active.id] = true
-		}
 		texts, at, uncertain = active.texts, active.savedAt, active.uncertain
 		active.texts = nil
 		active.mu.Unlock()
+	} else {
+		// A closed speech whose queue was playing out: words it held for its
+		// start, which will not come, are reported now.
+		active.mu.Lock()
+		texts, at, uncertain = active.texts, active.savedAt, active.uncertain
+		active.texts = nil
+		active.mu.Unlock()
+		s.endIfDueLocked(active)
 	}
 	s.mu.Unlock()
 	for _, text := range texts {
@@ -964,6 +1207,101 @@ func (s *session) playbackFailed(active *speech, err error) {
 	if !cancelled {
 		s.backendError("audio_output_failed")
 	}
+}
+
+// cutLocked ends sp at a hold or a failure that cuts it: a speech whose audio
+// started on the Output ends when the Output speech under way ends, by the
+// Cancel or by itself, at that end's At (onSpeech), or at once if it had
+// already ended (or at the cut, settleCut, if none will come); one whose
+// audio never started emits no events. The caller holds mu.
+func (s *session) cutLocked(sp *speech) {
+	sp.cut, sp.cutAt = true, time.Now()
+	sp.mu.Lock()
+	started := sp.started
+	sp.mu.Unlock()
+	if !started {
+		delete(s.speeches, sp.id)
+		return
+	}
+	generation, _, _ := sp.playback.SpeechProgress()
+	if sp.lastEnd >= generation {
+		// Nothing of it was under way on the Output to cut.
+		at := sp.lastEndAt
+		if at.IsZero() {
+			at = time.Now()
+		}
+		s.speechEndedLocked(sp, at)
+		return
+	}
+	sp.cutSpeech = generation
+}
+
+// settleCut ends a speech a hold or a failure cut whose Output end has not
+// come once its Playback has settled: the Output queues the end of the speech
+// a Cancel or failure cut before the Playback's Drain returns, so a speech
+// still waiting once those events are delivered had no Output speech under way
+// that will end (its first write never returned), and ends at the cut.
+func (s *session) settleCut(active *speech) {
+	s.mu.Lock()
+	waiting := active.cut && !active.ended && s.speeches[active.id] == active
+	s.mu.Unlock()
+	if !waiting {
+		return
+	}
+	_ = active.playback.Drain(s.ctx)
+	s.start.Out.FlushSpeech()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if active.cut && !active.ended && s.speeches[active.id] == active {
+		s.speechEndedLocked(active, active.cutAt)
+	}
+}
+
+// endIfDueLocked ends a speech D1 closed once its audio started on the
+// Output and the stream took the frame with its last loud sample, at that
+// frame's time (D4): the stream has played that sample. A closed speech whose
+// Playback a Cancel, a failure or Close ended first ends at the last Output
+// end under it, or now; one whose audio never started emits no events. The
+// caller holds mu.
+func (s *session) endIfDueLocked(sp *speech) {
+	if !sp.closed || sp.cut || sp.ended {
+		return
+	}
+	sp.mu.Lock()
+	started := sp.started
+	sp.mu.Unlock()
+	if at, _, ok := sp.playback.SampleTaken(sp.lastLoud - sp.first); ok && started {
+		s.speechEndedLocked(sp, at)
+		return
+	}
+	if _, _, gone := sp.playback.SpeechProgress(); !gone && !sp.failed {
+		return
+	}
+	if !started {
+		delete(s.speeches, sp.id)
+		s.endSpeechLocked(sp.id, true)
+		return
+	}
+	at := sp.lastEndAt
+	if at.IsZero() {
+		at = time.Now()
+	}
+	s.speechEndedLocked(sp, at)
+}
+
+// speechEndedLocked emits sp's SpeechEnded, once, at at. A speech D1 closed
+// releases the delegation its audio answered here (endSpeechLocked); a cut
+// released it at the cut. The caller holds mu.
+func (s *session) speechEndedLocked(sp *speech, at time.Time) {
+	if sp.ended {
+		return
+	}
+	sp.ended = true
+	delete(s.speeches, sp.id)
+	if !sp.cut {
+		s.endSpeechLocked(sp.id, false)
+	}
+	s.emit(&voice.TalkEvent{Kind: voice.SpeechEnded, Speech: sp.id, At: at})
 }
 
 const maxAudioBacklog = 120 * SampleRate * 2
@@ -991,9 +1329,9 @@ func (speech *speech) next(ctx context.Context) ([]byte, bool) {
 			speech.mu.Unlock()
 			return frame, true
 		}
-		stopped := speech.stopped
+		over := speech.stopped || speech.finished
 		speech.mu.Unlock()
-		if stopped {
+		if over {
 			return nil, false
 		}
 		select {
@@ -1017,68 +1355,110 @@ func (speech *speech) stop() {
 	})
 }
 
+// finish says no more frames come: the play loop writes what is queued and
+// returns.
+func (speech *speech) finish() {
+	speech.mu.Lock()
+	speech.finished = true
+	speech.mu.Unlock()
+	signal(speech.wake)
+}
+
+// mayPlay reports whether some of the speech's audio may still wait to be
+// taken by the stream: its play loop has not returned, or the stream has not
+// taken its last sample, and no Cancel, failure or Close ended its Playback.
+func (speech *speech) mayPlay() bool {
+	if _, _, ended := speech.playback.SpeechProgress(); ended {
+		return false
+	}
+	select {
+	case <-speech.played:
+	default:
+		return true
+	}
+	speech.mu.Lock()
+	n, watching := speech.samples, speech.watching
+	speech.mu.Unlock()
+	if n == 0 {
+		return false
+	}
+	if _, _, taken := speech.playback.SampleTaken(n - 1); taken {
+		return false
+	}
+	// Its last write's Drain still waits on the stream.
+	return watching
+}
+
+// onSpeech takes the Output's events of the session's speeches. The first
+// start of a speech's audio is its SpeechStarted; a later one, after a gap in
+// delivery left the Output nothing to play, is none, and the Output's end
+// that gap brought ends nothing: D1 decides where a speech ends
+// (outputAudio). The end of the Output speech a cut came in ends a cut speech
+// (cutLocked).
+//
 //nolint:gocritic // audio.Output's callback contract passes SpeechEvent by value.
 func (s *session) onSpeech(event audio.SpeechEvent) {
 	id, ok := event.Owner.(uint64)
 	if !ok {
 		return
 	}
-	if event.Started {
-		s.mu.Lock()
-		active := s.current
-		if active == nil || active.id != id {
-			s.mu.Unlock()
-			return
-		}
-		active.mu.Lock()
-		active.started = true
-		texts := append([]string(nil), active.texts...)
-		active.texts = nil
-		active.mu.Unlock()
-		uncertain := active.uncertain
-		s.mu.Unlock()
-		s.emit(&voice.TalkEvent{Kind: voice.SpeechStarted, Speech: id, At: event.At})
-		for _, text := range texts {
-			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, Uncertain: uncertain, At: event.At})
-		}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sp := s.speeches[id]
+	if sp == nil {
 		return
 	}
+	if event.Started {
+		s.startedLocked(sp, event.At)
+		return
+	}
+	if event.Speech > sp.lastEnd {
+		sp.lastEnd, sp.lastEndAt = event.Speech, event.At
+	}
+	if sp.cut && event.Speech >= sp.cutSpeech {
+		s.speechEndedLocked(sp, event.At)
+		return
+	}
+	s.endIfDueLocked(sp)
+}
 
-	s.mu.Lock()
-	if (s.current == nil || s.current.id != id) && s.heldSpeech != id {
-		if !s.endingSpeeches[id] {
-			s.mu.Unlock()
-			return
-		}
+// startedLocked emits sp's SpeechStarted, once, at at, with the words it held
+// for it, under mu, so that a SpeechEnded comes after them. The caller holds
+// mu.
+func (s *session) startedLocked(sp *speech, at time.Time) {
+	sp.mu.Lock()
+	if sp.started {
+		sp.mu.Unlock()
+		return
 	}
-	delete(s.endingSpeeches, id)
-	if s.current != nil && s.current.id == id {
-		active := s.current
-		if event.Speech != 0 && event.Speech <= active.outputEnded {
-			s.mu.Unlock()
-			return
-		}
-		active.outputEnded = event.Speech
-		generation, played, ended := active.playback.SpeechProgress()
-		active.mu.Lock()
-		renewed := !event.Cancelled && !ended && (generation > event.Speech || time.Duration(active.samples)*time.Second/SampleRate > played)
-		active.mu.Unlock()
-		// Natural completion does not invalidate Playback. More audio can
-		// reuse it before this callback arrives, even before the mixer has
-		// taken that audio. Retain only a still-valid playback: a Cancel or
-		// failure before its next frame has no later end to retire it.
-		if !renewed {
-			s.saveSpeechLocked(active)
-			active.stop()
-			s.current = nil
-			if !active.transcriptBounded {
-				s.lastSpeech = active
-			}
-			s.endSpeechLocked(id, event.Cancelled)
-		}
+	sp.started = true
+	texts := sp.texts
+	sp.texts = nil
+	sp.mu.Unlock()
+	s.emit(&voice.TalkEvent{Kind: voice.SpeechStarted, Speech: sp.id, At: at})
+	for _, text := range texts {
+		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: sp.id, Uncertain: sp.uncertain, At: at})
 	}
-	s.mu.Unlock()
-	s.emit(&voice.TalkEvent{Kind: voice.SpeechEnded, Speech: id, At: event.At})
+	s.endIfDueLocked(sp)
+}
+
+// startIfTakenLocked starts sp once the stream took the frame of its first
+// sample, which it reports as the speech's start: the Output gives no start of
+// its own to a Playback whose audio joins an Output speech still under way,
+// as the speech before's tail. The caller holds mu.
+func (s *session) startIfTakenLocked(sp *speech) {
+	if sp.cut {
+		return
+	}
+	sp.mu.Lock()
+	started := sp.started
+	sp.mu.Unlock()
+	if started || sp.playback == nil {
+		return
+	}
+	if at, _, ok := sp.playback.SampleTaken(0); ok {
+		s.startedLocked(sp, at)
+	}
 }
 
 func (s *session) backendError(code string) {
@@ -1235,19 +1615,21 @@ func (s *session) HoldAudio(hold bool) {
 	s.HoldAudioMode(hold, false)
 }
 
+// HoldAudioMode holds or releases the voice's audio. A hold that starts in a
+// speech cuts what of it plays (the Output's Cancel) and keeps its id for the
+// held part (D5); a release closes the held speech, and the next loud delta
+// opens a new one, which plays.
 func (s *session) HoldAudioMode(hold, discard bool) {
-	var id, oldID, cutID uint64
+	var id, oldID uint64
 	var texts, oldTexts []string
 	var oldAt time.Time
 	var textsUncertain, oldUncertain bool
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	wasReady, wasHeld, wasDiscard := s.playbackReady, s.holdAudio, s.discardHeld
 	if hold && discard && !wasDiscard {
 		s.uncertain = true
 		s.heldSpeech = 0
-		s.heldAudioAt = time.Time{}
-		s.heldTailSpeech = 0
-		s.heldTailAt = time.Time{}
 	}
 	if wasReady && wasHeld && !wasDiscard && !hold && s.uncertain {
 		s.flushPendingLocked()
@@ -1255,106 +1637,133 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 	}
 	s.discardHeld = hold && discard
 	if wasReady && wasHeld == hold {
-		s.mu.Unlock()
 		return
 	}
-	s.playbackReady = true
+	if !wasReady {
+		s.playbackReady = true
+		close(s.ready)
+	}
 	s.holdAudio = hold
 	active := s.current
-	if hold {
-		s.lastSpeech = nil
-		if active != nil {
-			bounded := active.transcriptBounded
-			active.transcriptBounded = true
-			active.mu.Lock()
-			if active.started {
-				if s.endingSpeeches == nil {
-					s.endingSpeeches = make(map[uint64]bool)
-				}
-				s.endingSpeeches[active.id] = true
-			}
-			switch {
-			case discard:
-				if active.started {
-					cutID = active.id
-				}
-				if active.savedIndex >= 0 && active.savedIndex < len(s.saved) {
-					s.saved[active.savedIndex].Text = ""
-				}
-				active.uncertain = true
-				active.savedText.Reset()
-				active.savedAt = time.Time{}
-			case bounded:
-				oldID, oldTexts, oldAt, oldUncertain = active.id, active.texts, active.savedAt, active.uncertain
-			default:
-				id = active.id
-				s.heldSpeech = id
-				s.heldAudioAt = time.Now()
-				s.heldTailSpeech = 0
-				s.heldTailAt = time.Time{}
-				texts, textsUncertain = active.texts, active.uncertain
-				if active.savedText.Len() != 0 && !active.uncertain {
-					s.appendHeldLocked(active.savedText.String(), active.savedAt)
-					active.savedText.Reset()
-					active.savedAt = time.Time{}
-				}
-			}
-			active.texts = nil
-			active.mu.Unlock()
-			if bounded {
-				s.saveSpeechLocked(active)
-				s.heldSpeech = 0
-				s.heldTailSpeech = active.id
-				s.heldAudioAt = time.Time{}
-				s.heldTailAt = time.Now()
-			}
-			active.stop()
-			s.current = nil
-			s.endSpeechLocked(active.id, true)
-		}
-		if len(s.pendingSaid) != 0 {
-			if !discard {
-				now := s.pendingAt
-				id = s.heldSpeechLocked(now)
-				if len(texts) == 0 {
-					texts, textsUncertain = s.pendingSaid, s.pendingUncertain
-				} else {
-					texts = append(texts, s.pendingSaid...)
-					textsUncertain = textsUncertain || s.pendingUncertain
-				}
-				if !s.pendingUncertain {
-					for _, text := range s.pendingSaid {
-						s.appendHeldLocked(text, now)
-					}
-				}
-			}
-			s.pendingSaid = nil
-			s.pendingAt = time.Time{}
-			s.pendingUncertain = false
-		}
-	} else {
-		if !wasReady && active != nil {
-			go s.play(active)
-		}
+	if !hold {
 		s.flushHeldLocked()
 		s.heldSpeech = 0
-		s.heldAudioAt = time.Time{}
-		s.heldTailSpeech = 0
-		s.heldTailAt = time.Time{}
+		if active == nil {
+			s.seg.open = false
+		}
+		return
 	}
-	s.mu.Unlock()
-	if cutID != 0 {
-		s.emit(&voice.TalkEvent{Kind: voice.SpeechUncertain, Speech: cutID, At: time.Now()})
+	s.lastSpeech = nil
+	// Held deltas never pre-roll, so neither do those before them.
+	s.recent = s.recent[:0]
+	if active != nil {
+		bounded := active.transcriptBounded
+		active.transcriptBounded = true
+		active.mu.Lock()
+		switch {
+		case discard:
+			if active.started {
+				s.emit(&voice.TalkEvent{Kind: voice.SpeechUncertain, Speech: active.id, At: time.Now()})
+			}
+			if active.savedIndex >= 0 && active.savedIndex < len(s.saved) {
+				s.saved[active.savedIndex].Text = ""
+			}
+			active.uncertain = true
+			active.savedText.Reset()
+			active.savedAt = time.Time{}
+		case bounded:
+			oldID, oldTexts, oldAt, oldUncertain = active.id, active.texts, active.savedAt, active.uncertain
+		default:
+			id = active.id
+			s.heldSpeech = id
+			texts, textsUncertain = active.texts, active.uncertain
+			if active.savedText.Len() != 0 && !active.uncertain {
+				s.appendHeldLocked(active.savedText.String(), active.savedAt)
+				active.savedText.Reset()
+				active.savedAt = time.Time{}
+			}
+		}
+		active.texts = nil
+		active.mu.Unlock()
+		if bounded {
+			// Its transcript was bounded: the next held text is a new
+			// speech's, though its audio goes on under this id.
+			s.saveSpeechLocked(active)
+			s.heldSpeech = 0
+		}
+		active.stop()
+		s.current = nil
+		s.endSpeechLocked(active.id, true)
+	}
+	if len(s.pendingSaid) != 0 {
+		if !discard {
+			now := s.pendingAt
+			id = s.heldSpeechLocked()
+			if len(texts) == 0 {
+				texts, textsUncertain = s.pendingSaid, s.pendingUncertain
+			} else {
+				texts = append(texts, s.pendingSaid...)
+				textsUncertain = textsUncertain || s.pendingUncertain
+			}
+			if !s.pendingUncertain {
+				for _, text := range s.pendingSaid {
+					s.appendHeldLocked(text, now)
+				}
+			}
+		}
+		s.pendingSaid = nil
+		s.pendingAt = time.Time{}
+		s.pendingUncertain = false
 	}
 	for _, text := range oldTexts {
 		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: oldID, Uncertain: oldUncertain, At: oldAt})
 	}
+	now := time.Now()
 	for _, text := range texts {
-		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, Uncertain: textsUncertain, At: time.Now()})
+		s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: id, Uncertain: textsUncertain, At: now})
 	}
-	if hold && active != nil {
+	if active != nil {
+		s.cutLocked(active)
+	}
+	// A speech D1 closed whose audio has not all played yet is cut too:
+	// audio held from the room never plays late.
+	others := s.othersLocked()
+	for _, sp := range others {
+		texts, _ := s.unstartedTextsLocked(sp)
+		for _, text := range texts {
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: sp.id, Uncertain: sp.uncertain, At: now})
+		}
+		sp.stop()
+		s.endSpeechLocked(sp.id, true)
+		s.cutLocked(sp)
+	}
+	if active != nil || len(others) != 0 {
 		s.start.Out.Cancel(audio.InputVoice)
 	}
+}
+
+// othersLocked is the speeches besides the current one whose SpeechEnded is
+// still to come and which no cut ended, oldest first: speeches D1 closed
+// whose audio has not all played. The caller holds mu.
+func (s *session) othersLocked() []*speech {
+	var out []*speech
+	for _, sp := range s.speeches {
+		if sp != s.current && !sp.cut {
+			out = append(out, sp)
+		}
+	}
+	slices.SortFunc(out, func(a, b *speech) int { return cmp.Compare(a.id, b.id) })
+	return out
+}
+
+// unstartedTextsLocked takes the words sp held for the start of its audio,
+// and when the first came. The caller holds mu.
+func (s *session) unstartedTextsLocked(sp *speech) ([]string, time.Time) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	texts := sp.texts
+	sp.texts = nil
+	return texts, sp.savedAt
 }
 
 func (s *session) Events() <-chan voice.TalkEvent { return s.events }
@@ -1524,19 +1933,50 @@ func (s *session) finishLocked(err error) {
 	clear(s.delegations)
 	clear(s.responses)
 	clear(s.calls)
-	clear(s.endingSpeeches)
 	active := s.current
 	s.current = nil
+	// Words a speech D1 closed held for a start that will not come go
+	// before the current speech's.
+	for _, sp := range s.othersLocked() {
+		texts, at := s.unstartedTextsLocked(sp)
+		for _, text := range texts {
+			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: sp.id, Uncertain: sp.uncertain, At: at})
+		}
+	}
 	if active != nil {
 		active.mu.Lock()
 		texts, at := active.texts, active.savedAt
 		active.texts = nil
 		active.mu.Unlock()
 		s.saveSpeechLocked(active)
-		active.stop()
 		for _, text := range texts {
 			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, Uncertain: active.uncertain, At: at})
 		}
+	}
+	// The close cuts the session's audio still to play: the open speech's,
+	// and any a speech D1 closed left waiting on the speaker.
+	cut := active != nil
+	for _, sp := range s.playing {
+		cut = cut || sp.mayPlay()
+		sp.stop()
+	}
+	s.playing = nil
+	// It ends every speech still to end: its Output end, past the listener's
+	// removal, will not come.
+	now := time.Now()
+	for _, sp := range s.speeches {
+		sp.stop()
+		sp.mu.Lock()
+		started := sp.started
+		sp.mu.Unlock()
+		if started && !sp.ended {
+			sp.ended = true
+			s.emit(&voice.TalkEvent{Kind: voice.SpeechEnded, Speech: sp.id, At: now})
+		}
+	}
+	clear(s.speeches)
+	if active != nil {
+		active.stop()
 	}
 	s.flushHeldLocked()
 	s.flushPendingLocked()
@@ -1544,7 +1984,7 @@ func (s *session) finishLocked(err error) {
 	s.mu.Unlock()
 	s.cancel()
 	_ = s.conn.Close()
-	if active != nil {
+	if cut {
 		s.start.Out.Cancel(audio.InputVoice)
 	}
 	if s.removeSpeech != nil {

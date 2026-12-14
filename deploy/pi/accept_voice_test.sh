@@ -21,9 +21,11 @@
 # verification check's negative control. Cases run in parallel; each records its failures, and the
 # run goes on, so that one run shows every assertion that fails. On 2 CPUs a whole run takes 8 to 11
 # minutes (488 s and 507 s on 2026-11-20; 627 s, 670 s and 662 s on 2026-11-21, on a machine at a
-# load average of about 400), so give it a timeout of 15 minutes or more. Killed early, it leaves
-# nothing for long: its fake services end within 5 s of it, and a driver still restoring its case
-# within 150 s.
+# load average of about 400), so give it a timeout of 15 minutes or more; the ten follow-up cases,
+# about two to three minutes each (four rounds of a voice), add to that, and start first so that they
+# share the CPUs with the shorter cases. GW_TEST_ONLY=follow-up runs those alone, in about three
+# minutes on 24 CPUs. Killed early, it leaves nothing for long: its fake services end within 5 s of
+# it, and a driver still restoring its case within 150 s.
 set -uo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -1153,6 +1155,9 @@ def react(kind, key, start, end):
         write_act(kind, start, end)
         return
     n = voice_state(lambda s: s.__setitem__("n", s.get("n", 0) + 1) or s["n"])
+    if "follow-up" in SCENARIO:
+        follow_up_react(kind, n, start, end)
+        return
     if kind in ("question", "ask", "second"):
         if read("stop-count"):
             # A word of a cancelled answer still plays as the next question goes in: well before its
@@ -1339,6 +1344,101 @@ def react(kind, key, start, end):
             emit(kind="log", due=first + 500, level="WARN", msg="speaker underrun", fields={"device": "plughw:CARD=J75,DEV=0", "underruns": 1, "buffer": 40_000_000})
         if "xrun" in SCENARIO:
             emit(kind="xrun", due=first + 500)
+
+
+# ---- the follow-up step's voice ----
+
+# The follow-up step's fake voice answers each question, and each follow-up it hears inside its
+# exchange, with one loud sound FOLLOW_ANSWER_MS long, FOLLOW_ONSET_MS after the clip ends. By default
+# it is the build after GPT-Live's speech boundaries: its speech opens with a pre-roll 100 ms before
+# the first loud frame, where it logs first_audio; voice_spoken comes 2 s after the last loud frame,
+# and the exchange ends 10 s after it (exchange_end, reason quiet), unless a follow-up with no wake
+# comes first, which continues the exchange: its end then moves to 10 s after the answer to that.
+# follow-up-main is main's build: first_audio at the stream's first zero delta, 300 ms after the
+# question and 2 s before the answer's sound, no voice_spoken, no exchange_end, and an exchange that
+# never ends by quiet, so that it answers every follow-up, and hears each later question inside it as
+# the room's words, with no wake (internal/voice/loop.go, OnTranscript), no chime and no new
+# first_audio, which the loop logs once an exchange. follow-up-end-N ends the exchange N ms after
+# the last loud frame; follow-up-early-first-audio logs first_audio as main's build does, 2 s before
+# the answer's sound; follow-up-late-answer answers a follow-up after its exchange ended, though it
+# logged that end; follow-up-no-answer answers no follow-up, though it hears one inside its exchange:
+# the follow-up's words still continue it (internal/voice/loop.go, OnTranscript: room speech moves
+# lastRoom and re-arms the quiet), so its end moves to 10 s after their transcript, which comes
+# FOLLOW_HEARD_MS after the clip ends; follow-up-wake hears a wake in each follow-up (voice_wake).
+# follow-ups.log keeps each follow-up's times and whether it came inside the exchange, and each
+# answer's true sound, which the checks compare with what the driver read.
+FOLLOW_ONSET_MS = 800
+FOLLOW_ANSWER_MS = 1500
+FOLLOW_HEARD_MS = 500
+# After its last loud frame each answer has quiet frames, peaks of 120 (below the loud level, over
+# -50 dBFS), from FOLLOW_TAIL_MS[0] to FOLLOW_TAIL_MS[1] ms after it, as GPT-Live's stream had them up
+# to 1.9 s after its last loud frame: a driver that read the last word at -50 dBFS would read it
+# that much late.
+FOLLOW_TAIL_MS = (1700, 1900)
+FOLLOW_TAIL_LEVEL = 120
+
+
+def follow_up_window():
+    """How long after its last loud frame the fake voice's exchange ends: 10 s, or follow-up-end-N."""
+    return next((int(t[len("follow-up-end-"):]) for t in SCENARIO if t.startswith("follow-up-end-")), 10000)
+
+
+def follow_up_react(kind, n, start, end):
+    """The follow-up step's voice, for a clip of KIND played from START to END (react's Nth)."""
+    if kind == "question":
+        if "follow-up-main" in SCENARIO and voice_state(lambda s: "exchange" in s):
+            follow_up_answer(n, end, False)
+            return
+        wake = start + 150
+        emit(kind="ws", due=wake, event={"type": "voice_wake", "session_id": ""})
+        emit(kind="timing", due=wake, event="wake_heard", session_id="session-1")
+        emit(kind="sound", start=wake + 120, end=wake + 120 + wake_heard_ms(), tag="chime-%d" % n)
+        emit(kind="ws", due=wake + 100, event={"type": "voice_exchange_started", "session_id": "session-1"})
+        follow_up_answer(n, end, True)
+    elif kind == "follow-up":
+        if "follow-up-wake" in SCENARIO:
+            emit(kind="ws", due=start + 150, event={"type": "voice_wake", "session_id": ""})
+        exchange = voice_state(lambda s: dict(s.get("exchange", {})))
+        inside = "follow-up-main" in SCENARIO or start < exchange.get("closes", 0)
+        log_to("follow-ups.log", "follow-up %d %d %s" % (start, end, "inside" if inside else "after"))
+        if not (inside or "follow-up-late-answer" in SCENARIO):
+            return
+        if exchange.get("end_tag"):
+            # The follow-up continues the exchange: the end it had coming is gone.
+            emit(kind="cut", tag=exchange["end_tag"], at=start, sound_end=start)
+        if "follow-up-no-answer" in SCENARIO:
+            if inside and "follow-up-main" not in SCENARIO:
+                closes = end + FOLLOW_HEARD_MS + follow_up_window()
+                tag = "heard-%d" % n
+                emit(kind="timing", due=closes, tag=tag, event="exchange_end", session_id="session-1", reason="quiet")
+                voice_state(lambda s: s.__setitem__("exchange", {"closes": closes, "end_tag": tag}))
+            return
+        follow_up_answer(n, end, False)
+
+
+def follow_up_answer(n, end, opens):
+    """The answer to a clip that ended at END; OPENS when it is the exchange's first speech, whose
+    first_audio the loop logs once an exchange."""
+    main = "follow-up-main" in SCENARIO
+    tag = "speech-%d" % n
+    early = main or "follow-up-early-first-audio" in SCENARIO
+    onset = end + (2300 if early else FOLLOW_ONSET_MS)
+    last = onset + FOLLOW_ANSWER_MS
+    if opens:
+        first_audio = end + 300 if early else onset - 100
+        emit(kind="timing", due=first_audio, tag=tag, event="first_audio", session_id="session-1", speech=speech_number(tag))
+    emit(kind="sound", start=onset, end=last, tag=tag)
+    emit(kind="sound", start=last + FOLLOW_TAIL_MS[0], end=last + FOLLOW_TAIL_MS[1], tag="quiet-%d" % n, level=FOLLOW_TAIL_LEVEL)
+    log_to("follow-ups.log", "answer %s %d %d" % (tag, onset, last))
+    if main:
+        voice_state(lambda s: s.__setitem__("exchange", {"closes": FAR}))
+        return
+    emit(kind="timing", due=last + 2000, tag=tag, event="speech_end", session_id="session-1", speech=speech_number(tag))
+    spoken(tag, last + 2000, "session-1")
+    end_tag = "exchange-end-%d" % n
+    closes = last + follow_up_window()
+    emit(kind="timing", due=closes, tag=end_tag, event="exchange_end", session_id="session-1", reason="quiet")
+    voice_state(lambda s: s.__setitem__("exchange", {"closes": closes, "end_tag": end_tag}))
 
 
 def stop_speech(stop_at, reason, cause):
@@ -1579,65 +1679,81 @@ def wav_header(data_bytes):
 SOUND_AMPLITUDE = 8000
 
 
+def rendered(begun, start, stop, items):
+    """The samples START to STOP (one past) of a recording that began at BEGUN, with the sounds the
+    timeline's ITEMS put in it: zeros elsewhere. A sound's place in the file is its time since the
+    recording began, in ms of the rig's clock; a quiet stretch is a pause in whatever plays then.
+    render writes a whole file of them as arecord ends; with live-render the fake arecord writes each
+    stretch as it captures it, so that a driver that reads the recording while it records (the
+    follow-up step) hears what has played so far."""
+    samples = array.array("h", bytes(2 * max(0, stop - start)))
+    if "silent" in SCENARIO or stop <= start:
+        return samples
+    duration = stop / 24
+    sounds, quiets = [], []
+    # A capture gap loses what played during it: every later sound sits that much earlier.
+    gaps = [(i["start"], i["end"]) for i in items if i["kind"] == "capture-gap"]
+
+    def captured(at):
+        return at - begun - sum(max(0, min(at, b) - max(a, begun)) for a, b in gaps)
+
+    for item in items:
+        if item["kind"] in ("sound", "quiet"):
+            a, b = max(captured(item["start"]) * CLOCK, 0), min(captured(item["end"]) * CLOCK, duration)
+            if b > a:
+                (sounds if item["kind"] == "sound" else quiets).append([a, b, item.get("tag", ""), captured(item["start"]) * CLOCK, item.get("level", SOUND_AMPLITUDE)])
+    for qa, qb, _, _, _ in quiets:
+        sounds = [piece for a, b, tag, origin, level in sounds for piece in ([[a, b, tag, origin, level]] if qb <= a or qa >= b else [p for p in ([a, qa, tag, origin, level], [qb, b, tag, origin, level]) if p[1] > p[0]])]
+    for a, b, tag, origin, level in sounds:
+        first, last = round(a * 24), min(round(b * 24), stop)
+        low = max(first, start)
+        if last <= low:
+            continue
+        if tag in ("answer-sound", "tell-sound", "answer-calibration"):
+            notes = ((0, 783.99, .48), (.08, 1046.50, .48), (.16, 1318.51, .406),
+                     (.33, 783.99, .48), (.41, 1046.50, .48), (.49, 1318.51, .406))
+            for i in range(low, last):
+                t = (i - round(origin * 24)) / 24000
+                value = 0.0
+                for at, hz, amp in notes:
+                    dt = t - at
+                    if dt >= 0:
+                        phase = 2 * math.pi * hz * dt
+                        value += amp * min(1, dt / .005) * math.exp(-dt / .09) * (.85 * math.sin(phase) + .15 * math.sin(2 * phase))
+                samples[i - start] = int(max(-1, min(1, value)) * 20000)
+        elif tag == "premature-speech":
+            with wave.open(os.path.join(os.path.dirname(__file__), "agent-speech.wav"), "rb") as speech:
+                pcm = array.array("h", speech.readframes(speech.getnframes()))
+            if sys.byteorder == "big":
+                pcm.byteswap()
+            onset = next((i for i, value in enumerate(pcm) if abs(value) > 2000), 0)
+            for i in range(low, last):
+                index = onset + (i - round(origin * 24)) * 2 // 3
+                if 0 <= index < len(pcm):
+                    samples[i - start] = max(-32768, min(32767, samples[i - start] + pcm[index] * 3))
+        else:
+            # The square wave, of the sound's level (SOUND_AMPLITUDE unless it gives one), starts at
+            # the sound's first sample, wherever the stretch starts.
+            pair = [level, -level] if (low - first) % 2 == 0 else [-level, level]
+            tone = array.array("h", pair) * ((last - low + 1) // 2)
+            samples[low - start:last - start] = tone[:last - low]
+    return samples
+
+
 def render(path):
-    """Write into the recording at PATH, in place, the sounds the timeline put in it: zeros elsewhere.
-    A sound's place in the file is its time since the recording began (the recordings log's last
-    entry for PATH, which an overrun moves on), in ms of the rig's clock; a quiet stretch is a pause in
-    whatever plays then. The size of the file does not change, so the anchors the driver read stand."""
+    """Write into the recording at PATH, in place, the sounds the timeline put in it (rendered): its
+    start is the recordings log's last entry for PATH, which an overrun moves on. The size of the file
+    does not change, so the anchors the driver read stand."""
     if not os.path.exists(path):
         return
     size = os.path.getsize(path)
     count = max(0, (size - 44) // 2)
-    samples = array.array("h", bytes(2 * count))
     begun = None
     for line in read("recordings").splitlines():
         name, _, at = line.rpartition(" ")
         if name == path:
             begun = int(at)
-    if begun is not None and "silent" not in SCENARIO:
-        duration = count / 24
-        sounds, quiets = [], []
-        items = timeline()
-        # A capture gap loses what played during it: every later sound sits that much earlier.
-        gaps = [(i["start"], i["end"]) for i in items if i["kind"] == "capture-gap"]
-
-        def captured(at):
-            return at - begun - sum(max(0, min(at, b) - max(a, begun)) for a, b in gaps)
-
-        for item in items:
-            if item["kind"] in ("sound", "quiet"):
-                a, b = max(captured(item["start"]) * CLOCK, 0), min(captured(item["end"]) * CLOCK, duration)
-                if b > a:
-                    (sounds if item["kind"] == "sound" else quiets).append([a, b, item.get("tag", ""), captured(item["start"]) * CLOCK])
-        for qa, qb, _, _ in quiets:
-            sounds = [piece for a, b, tag, origin in sounds for piece in ([[a, b, tag, origin]] if qb <= a or qa >= b else [p for p in ([a, qa, tag, origin], [qb, b, tag, origin]) if p[1] > p[0]])]
-        for a, b, tag, origin in sounds:
-            first, last = round(a * 24), min(round(b * 24), count)
-            if last > first and tag in ("answer-sound", "tell-sound", "answer-calibration"):
-                notes = ((0, 783.99, .48), (.08, 1046.50, .48), (.16, 1318.51, .406),
-                         (.33, 783.99, .48), (.41, 1046.50, .48), (.49, 1318.51, .406))
-                for i in range(first, last):
-                    t = (i - round(origin * 24)) / 24000
-                    value = 0.0
-                    for at, hz, amp in notes:
-                        dt = t - at
-                        if dt >= 0:
-                            phase = 2 * math.pi * hz * dt
-                            value += amp * min(1, dt / .005) * math.exp(-dt / .09) * (.85 * math.sin(phase) + .15 * math.sin(2 * phase))
-                    samples[i] = int(max(-1, min(1, value)) * 20000)
-            elif last > first and tag == "premature-speech":
-                with wave.open(os.path.join(os.path.dirname(__file__), "agent-speech.wav"), "rb") as speech:
-                    pcm = array.array("h", speech.readframes(speech.getnframes()))
-                if sys.byteorder == "big":
-                    pcm.byteswap()
-                start = next((i for i, value in enumerate(pcm) if abs(value) > 2000), 0)
-                for i in range(first, last):
-                    index = start + (i - round(origin * 24)) * 2 // 3
-                    if 0 <= index < len(pcm):
-                        samples[i] = max(-32768, min(32767, samples[i] + pcm[index] * 3))
-            elif last > first:
-                tone = array.array("h", [SOUND_AMPLITUDE, -SOUND_AMPLITUDE]) * ((last - first + 1) // 2)
-                samples[first:last] = tone[:last - first]
+    samples = rendered(begun, 0, count, timeline()) if begun is not None else array.array("h", bytes(2 * count))
     if sys.byteorder == "big":
         samples.byteswap()
     with open(path, "r+b") as f:
@@ -1893,6 +2009,10 @@ def arecord(args):
         clipped, shown, said_unwatched = None, "RUNNING", False
         write_stalls = 2 if "arecord-write-stall" in SCENARIO else 0
         start_at_sampler, started_at = "arecord-start-at-sampler" in SCENARIO, None
+        # live-render writes each stretch with the sounds that played in it (rendered), from the
+        # timeline read again whenever it has grown, so that a driver that reads the recording while
+        # it records hears them; every other case writes zeros, and render fills the file at its end.
+        live, items, items_size = "live-render" in SCENARIO, [], -1
         while True:
             time.sleep(0.005)
             t = now_ms()
@@ -2022,7 +2142,19 @@ def arecord(args):
                 if write_stalls and written:
                     write_stalls -= 1
                     time.sleep(0.033)
-                put(bytes(target - written))
+                if live:
+                    try:
+                        size_now = os.path.getsize(spath("timeline.jsonl"))
+                    except OSError:
+                        size_now = 0
+                    if size_now != items_size:
+                        items, items_size = timeline(), size_now
+                    data = rendered(begun + skip, written // 2, target // 2, items)
+                    if sys.byteorder == "big":
+                        data.byteswap()
+                    put(data.tobytes())
+                else:
+                    put(bytes(target - written))
                 written = target
                 for pid in frozen:
                     os.kill(pid, signal.SIGCONT)
@@ -3167,7 +3299,7 @@ for name, words in (("question", "question"), ("go-ahead", "go-ahead"), ("mentio
                     ("phrase", "phrase"), ("speech", "speech"), ("talkover", "talkover"), ("backchannel", "backchannel"),
                     ("write-file", "write-file"), ("write-notes", "write-notes"), ("write-ask", "write-ask"),
                     ("write-comment", "write-comment"), ("write-cancelled", "write-cancelled"),
-                    ("write-cancel", "write-cancel"), ("write-undo", "write-undo")):
+                    ("write-cancel", "write-cancel"), ("write-undo", "write-undo"), ("follow-up", "follow-up")):
     tag = words.encode()
     data = bytes(2 * 16000 * 300 // 1000)
     body = (b"WAVE" + b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16)
@@ -3249,7 +3381,7 @@ new_case() {
   printf 'access: RW_INTERLEAVED\nformat: S16_LE\nchannels: 2\nrate: 48000 (48000/1)\nperiod_size: 480\nbuffer_size: 1920\n' \
     >"$dir/asound/card3/pcm0p/sub0/hw_params"
   printf 'closed\n' >"$dir/asound/card3/pcm0p/sub0/status"
-  for name in question go-ahead mention ask second never-mind phrase speech; do
+  for name in question go-ahead mention ask second never-mind phrase speech follow-up; do
     cp -- "$root/clips/$name.wav" "$dir/$name.wav"
   done
   cp -- "$root/clips/echo.txt" "$root/clips/read.txt" "$root/clips/read-overlap.txt" "$dir/"
@@ -4251,6 +4383,226 @@ for name in write-pass write-case-record write-case-dispatch write-case-unicode 
 done
 }
 
+# The follow-up step: R5's 10 s window and GPT-Live's first audio, four rounds a voice (7 s, 11 s, 7 s,
+# 11 s), against the fake voice of the build after GPT-Live's speech boundaries (follow-up) and of
+# main's build (follow-up-main). The driver reads the speaker's recording while it records, so the
+# fake arecord writes each sound as it plays (live-render). Run and checked alone too
+# (GW_TEST_ONLY=follow-up).
+readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent'
+run_follow_up_cases() {
+  local name scenario follow_args="--step follow-up --question @question.wav --follow-up @follow-up.wav --event-timeout 10"
+  for name in $follow_up_cases; do
+    case $name in
+      pass | dgagent) scenario=follow-up,live-render ;;
+      silent) scenario=follow-up,live-render,silent ;;
+      wake-late-answer) scenario=follow-up,live-render,follow-up-wake,follow-up-late-answer ;;
+      *) scenario=follow-up,live-render,follow-up-$name ;;
+    esac
+    if [[ $name == dgagent ]]; then
+      # shellcheck disable=SC2086
+      launch "follow-up-$name" "$scenario" '' -- $follow_args --engine dgagent
+    else
+      # shellcheck disable=SC2086
+      launch "follow-up-$name" "$scenario" '' -- $follow_args
+    fi
+  done
+}
+
+# follow_json NAME FILTER: jq -e FILTER holds for the JSON line of NAME's output.
+follow_json() {
+  local json
+  json=$(sed -n 's/^JSON: //p' "$root/$1/out")
+  jq -e "$2" >/dev/null 2>&1 <<<"$json" || check_failed "$1: its JSON does not satisfy $2: ${json:-no JSON line}"
+}
+
+# follow_up_starts NAME: by the fake's own clock, each follow-up's start less the end of the answer
+# before it (follow-ups.log), one a line: how long after the voice's true last word the driver played
+# it.
+follow_up_starts() {
+  awk '$1 == "answer" { last = $4 } $1 == "follow-up" { print $2 - last }' "$root/$1/state/follow-ups.log" 2>/dev/null
+}
+
+# late_answers NAME: by the fake's own clock (follow-ups.log), for each follow-up that came after the
+# exchange ended, the onset of the next answer the fake gave less that clip's end, in ms, each followed
+# by a space: FOLLOW_ONSET_MS (800) when it answered the follow-up, longer when the next answer is the
+# next question's, and nothing when none came.
+late_answers() {
+  awk '$1 == "follow-up" { after = ($4 == "after"); end = $3 } $1 == "answer" && after { printf "%d ", $3 - end; after = 0 }' \
+    "$root/$1/state/follow-ups.log" 2>/dev/null
+}
+
+check_follow_up_cases() {
+  local name line i gap starts
+  local -a deltas
+  local -r last_word="the voice's last word"
+  # The pass: each round's verdict and numbers, the restore as the exchange step's, and every number an
+  # interval that holds the fake's true one: exchange_end 10 s after the last word, the first audio
+  # 100 ms before the answer's onset, voice_spoken 2 s after the last word.
+  expect_rc follow-up-pass 0
+  for line in 'PASS: precondition: the unit is paused with no active session' \
+    'PASS: loopback: ghost-wispr.service runs with GHOST_WISPR_MIC_DEVICE=Loopback GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1 GHOST_WISPR_VOICE_ENABLED=true GHOST_WISPR_VOICE_ENGINE=gptlive' \
+    'PASS: voice timing log: the journal of ghost-wispr.service reads from its restart' \
+    'NOTE: follow-up gptlive round 1 (7 s): ' 'NOTE: follow-up gptlive round 2 (11 s): ' \
+    'NOTE: follow-up gptlive round 3 (7 s): ' 'NOTE: follow-up gptlive round 4 (11 s): ' \
+    "PASS: follow-up gptlive: the voice answered both follow-ups 7 s after its last word, and neither 11 s after it" \
+    "PASS: follow-up gptlive: exchange_end " "after $last_word in every round, within 9500 to 10500 ms" \
+    "PASS: follow-up gptlive: first_audio " "after the answer's onset in every round, within -500 to 100 ms" \
+    'PASS: restore: capture paused' 'PASS: restore: ghost-wispr.service stopped' \
+    'PASS: restore: .env is byte for byte as before (cmp)' 'PASS: restore: the saved capture state is 1 again' \
+    'PASS: restore: /api/status reads paused'; do
+    expect_line follow-up-pass "$line"
+  done
+  expect_no_line follow-up-pass 'FAIL'
+  expect_no_line follow-up-pass 'UNKNOWN'
+  expect_no_line follow-up-pass 'logs no exchange_end'
+  follow_json follow-up-pass '.step == "follow-up" and (.engines | length) == 1 and .engines[0].engine == "gptlive" and .engines[0].exchange_end_logged == true'
+  follow_json follow-up-pass '[.engines[0].rounds[] | .gap_ms] == [7000, 11000, 7000, 11000] and all(.engines[0].rounds[]; .outcome == "pass")'
+  follow_json follow-up-pass 'all(.engines[0].rounds[]; .exchange_end_after_last_word_ms[0] <= 10000 and 10000 <= .exchange_end_after_last_word_ms[1] and .exchange_end_reason == "quiet")'
+  follow_json follow-up-pass 'all(.engines[0].rounds[]; .first_audio_lead_ms[0] <= -100 and -100 <= .first_audio_lead_ms[1])'
+  follow_json follow-up-pass 'all(.engines[0].rounds[]; .voice_spoken_after_last_word_ms[0] <= 2000 and 2000 <= .voice_spoken_after_last_word_ms[1])'
+  follow_json follow-up-pass 'all(.engines[0].rounds[]; .follow_up_after_last_word_ms[0] >= .gap_ms and .follow_up_wake == false and .question_wake == true)'
+  follow_json follow-up-pass '[.engines[0].rounds[] | .follow_up_answer_after_clip_ms != null] == [true, false, true, false]'
+  # By the fake's own clock: the 7 s follow-ups came inside the exchange and the 11 s ones after it,
+  # each played at least its gap after the true last word, and soon enough after it that the 7 s one
+  # still lands inside the 10 s window.
+  [[ $(awk '$1 == "follow-up" { printf "%s ", $4 }' "$root/follow-up-pass/state/follow-ups.log" 2>/dev/null) == 'inside after inside after ' ]] \
+    || check_failed "follow-up-pass: the fake heard the follow-ups as $(awk '$1 == "follow-up" { printf "%s ", $4 }' "$root/follow-up-pass/state/follow-ups.log" 2>/dev/null), want inside after inside after"
+  mapfile -t deltas < <(follow_up_starts follow-up-pass)
+  if ((${#deltas[@]} != 4)); then
+    check_failed "follow-up-pass: the fake logged ${#deltas[@]} follow-ups, want 4"
+  else
+    for i in 0 1 2 3; do
+      gap=$((i % 2 == 0 ? 7000 : 11000))
+      ((deltas[i] >= gap && deltas[i] < gap + 2000)) \
+        || check_failed "follow-up-pass: follow-up $((i + 1)) began ${deltas[i]} ms after the voice's true last word, want $gap to $((gap + 2000)) ms"
+    done
+  fi
+  [[ $(grep -c "$root/follow-up-pass/follow-up.wav" "$root/follow-up-pass/state/aplay.log" 2>/dev/null) == 4 &&
+    $(grep -c "$root/follow-up-pass/question.wav" "$root/follow-up-pass/state/aplay.log" 2>/dev/null) == 4 ]] \
+    || check_failed "follow-up-pass: aplay did not play four questions and four follow-ups: $(tr '\n' '|' <"$root/follow-up-pass/state/aplay.log" 2>/dev/null)"
+  grep -Fq -- '-D plughw:CARD=Loopback,DEV=1,SUBDEV=1 ' "$root/follow-up-pass/state/arecord.log" 2>/dev/null \
+    || check_failed "follow-up-pass: arecord did not record the speaker's side of the loopback: $(cat "$root/follow-up-pass/state/arecord.log" 2>/dev/null)"
+  expect_no_leftovers follow-up-pass
+
+  # Main's build: no exchange_end line, so the clips decide; its 11 s follow-ups are answered, and its
+  # first audio, seconds before the answer's sound, is a NOTE only.
+  expect_rc follow-up-main 1
+  expect_line follow-up-main 'NOTE: follow-up gptlive: this build logs no exchange_end: the clips decide the window'
+  expect_line follow-up-main "FAIL: follow-up gptlive round 2 (11 s): heard as a follow-up 11 s after $last_word: a voice sound began "
+  expect_line follow-up-main "FAIL: follow-up gptlive round 4 (11 s): heard as a follow-up 11 s after $last_word"
+  expect_no_line follow-up-main 'FAIL: follow-up gptlive round 1 '
+  expect_no_line follow-up-main 'FAIL: follow-up gptlive round 3 '
+  ! grep -Eq '^FAIL: .*(first_audio|exchange_end)' "$root/follow-up-main/out" \
+    || check_failed "follow-up-main: a FAIL names first_audio or exchange_end, which a build with no exchange_end only notes: $(grep -E '^FAIL: ' "$root/follow-up-main/out" | tr '\n' '|')"
+  follow_json follow-up-main '.engines[0].exchange_end_logged == false and all(.engines[0].rounds[]; .exchange_end_after_last_word_ms == null and .voice_spoken_after_last_word_ms == null)'
+  # Its exchange never ends, so only the first question wakes the voice and logs first_audio; each
+  # later one is answered inside the exchange, with no voice_wake, and its round still runs.
+  follow_json follow-up-main '.engines[0].rounds[0].first_audio_lead_ms | .[0] <= -2000 and -2000 <= .[1]'
+  follow_json follow-up-main '[.engines[0].rounds[] | .question_wake] == [true, false, false, false] and [.engines[0].rounds[1:][] | .first_audio_lead_ms] == [null, null, null]'
+  expect_line follow-up-main 'NOTE: follow-up gptlive round 2 (11 s): no voice_wake came for the question'
+  follow_json follow-up-main '[.engines[0].rounds[] | .outcome] == ["pass", "fail", "pass", "fail"]'
+
+  # The 11 s follow-up answered by a build whose exchange_end said the exchange had ended.
+  expect_rc follow-up-late-answer 1
+  expect_line follow-up-late-answer "FAIL: follow-up gptlive round 2 (11 s): heard as a follow-up 11 s after $last_word: a voice sound began "
+  expect_line follow-up-late-answer "FAIL: follow-up gptlive round 4 (11 s): heard as a follow-up 11 s after $last_word"
+  ! grep -Eq '^FAIL: .*(first_audio|exchange_end)' "$root/follow-up-late-answer/out" \
+    || check_failed "follow-up-late-answer: a FAIL names first_audio or exchange_end, which were in bounds: $(grep -E '^FAIL: ' "$root/follow-up-late-answer/out" | tr '\n' '|')"
+  [[ $(awk '$1 == "follow-up" { printf "%s ", $4 }' "$root/follow-up-late-answer/state/follow-ups.log" 2>/dev/null) == 'inside after inside after ' ]] \
+    || check_failed "follow-up-late-answer: the fake did not hear the 11 s follow-ups after the exchange ended"
+  # The answered follow-up's round ends early, and the next question's voice_wake comes within 15 s of
+  # the follow-up: it is not one for the follow-up.
+  for name in late-answer end-12000 main; do
+    expect_no_line "follow-up-$name" 'a voice_wake came'
+    follow_json "follow-up-$name" 'all(.engines[0].rounds[]; .follow_up_wake == false)'
+  done
+
+  # The 7 s follow-up heard but unanswered: the 11 s rounds show nothing, so UNKNOWN, never a pass.
+  # Its words continue the exchange, whose end then counts from them, 10 s after their transcript: the
+  # step waits for that end before the next question, and notes it, but does not judge it against the
+  # voice's last word, so it fails nothing.
+  expect_rc follow-up-no-answer 2
+  expect_line follow-up-no-answer "UNKNOWN: follow-up gptlive round 1 (7 s): the voice did not answer a follow-up 7 s after its last word, so the 11 s rounds cannot show a closed window"
+  expect_line follow-up-no-answer "UNKNOWN: follow-up gptlive round 3 (7 s): the voice did not answer a follow-up 7 s after its last word"
+  expect_no_line follow-up-no-answer 'FAIL'
+  expect_no_line follow-up-no-answer 'PASS: follow-up gptlive: the voice answered'
+  follow_json follow-up-no-answer '[.engines[0].rounds[] | .outcome] == ["unknown", "pass", "unknown", "pass"]'
+  follow_json follow-up-no-answer '[.engines[0].rounds[0, 2] | .exchange_end_reason == "quiet" and .exchange_end_after_last_word_ms[0] > 10500] == [true, true]'
+
+  # No sound at all: each round is UNKNOWN, and no follow-up is played.
+  expect_rc follow-up-silent 2
+  expect_line follow-up-silent 'UNKNOWN: follow-up gptlive round 1 (7 s): no voice sound within 10 s of the end of the question'
+  expect_line follow-up-silent 'UNKNOWN: follow-up gptlive round 4 (11 s): no voice sound within 10 s of the end of the question'
+  expect_no_line follow-up-silent 'FAIL'
+  ! grep -Fq "$root/follow-up-silent/follow-up.wav" "$root/follow-up-silent/state/aplay.log" 2>/dev/null \
+    || check_failed 'follow-up-silent: the driver played a follow-up after a question it heard no answer to'
+
+  # exchange_end 12 s and 9 s after the last word: outside [9500, 10500] ms, FAIL, the interval holding
+  # the fake's true number.
+  for name in end-12000 end-9000; do
+    expect_rc "follow-up-$name" 1
+    expect_line "follow-up-$name" "FAIL: follow-up gptlive round 1 (7 s): exchange_end came "
+    expect_line "follow-up-$name" "after $last_word, outside 9500 to 10500 ms"
+    follow_json "follow-up-$name" ".engines[0].rounds[0].exchange_end_after_last_word_ms as \$s | \$s[0] <= ${name#end-} and ${name#end-} <= \$s[1]"
+  done
+  # At 9 s the window has closed by 11 s, so the clips pass; at 12 s it has not.
+  expect_no_line follow-up-end-9000 'heard as a follow-up'
+  expect_line follow-up-end-12000 "FAIL: follow-up gptlive round 2 (11 s): heard as a follow-up 11 s after $last_word"
+
+  # first_audio 2 s before the answer's sound, on a build that logs exchange_end: FAIL.
+  expect_rc follow-up-early-first-audio 1
+  expect_line follow-up-early-first-audio "FAIL: follow-up gptlive round 1 (7 s): first_audio came "
+  expect_line follow-up-early-first-audio "after the answer's onset on the loopback, outside -500 to 100 ms"
+  ! grep -Eq '^FAIL: .*(exchange_end|heard as a follow-up)' "$root/follow-up-early-first-audio/out" \
+    || check_failed "follow-up-early-first-audio: a FAIL names exchange_end or the window, which were in bounds"
+  follow_json follow-up-early-first-audio 'all(.engines[0].rounds[]; .first_audio_lead_ms[0] <= -2000 and -2000 <= .first_audio_lead_ms[1])'
+
+  # A voice_wake for the follow-up, which holds no wake word: its answer shows no open window.
+  expect_rc follow-up-wake 2
+  expect_line follow-up-wake 'UNKNOWN: follow-up gptlive round 1 (7 s): a voice_wake came for the follow-up, which holds no wake word, so its answer does not show the exchange still open'
+  follow_json follow-up-wake '.engines[0].rounds[0].follow_up_wake == true'
+
+  # The same in an 11 s round: a false wake answered after a window that closed on time is UNKNOWN,
+  # not a window still open. The end and the first audio were in bounds, so nothing fails.
+  expect_rc follow-up-wake-late-answer 2
+  expect_line follow-up-wake-late-answer 'UNKNOWN: follow-up gptlive round 2 (11 s): a voice_wake came for the follow-up, which holds no wake word, so its answer does not show the exchange still open'
+  expect_line follow-up-wake-late-answer 'UNKNOWN: follow-up gptlive round 4 (11 s): a voice_wake came for the follow-up'
+  expect_no_line follow-up-wake-late-answer 'FAIL'
+  follow_json follow-up-wake-late-answer '[.engines[0].rounds[] | .outcome] == ["unknown", "unknown", "unknown", "unknown"] and all(.engines[0].rounds[]; .follow_up_wake == true)'
+  # The fake answered both 11 s follow-ups, by its own clock (late_answers). The driver need not time
+  # those answers: when aplay returns late, onset_between may leave the onset undecided, and with a
+  # wake the round is UNKNOWN either way.
+  [[ $(late_answers follow-up-wake-late-answer) == '800 800 ' ]] \
+    || check_failed "follow-up-wake-late-answer: the fake's answers to the follow-ups after the exchange began '$(late_answers follow-up-wake-late-answer)' ms after them, want '800 800 '"
+
+  # --engine dgagent runs as scripted runs it: this build refuses it, UNKNOWN.
+  expect_rc follow-up-dgagent 2
+  expect_line follow-up-dgagent 'UNKNOWN: follow-up dgagent: this build refuses voice.engine dgagent: voice.engine "dgagent" is not in this build'
+  expect_no_line follow-up-dgagent 'NOTE: follow-up dgagent round'
+
+  for name in $follow_up_cases; do
+    expect_restored "follow-up-$name"
+  done
+}
+
+if [[ ${GW_TEST_ONLY:-} == follow-up ]]; then
+  run_follow_up_cases
+  wait
+  check_follow_up_cases
+  for name in $follow_up_cases; do
+    [[ ! -e $root/follow-up-$name/setup-error ]] || check_failed "follow-up-$name: $(<"$root/follow-up-$name/setup-error")"
+    [[ ! -e $root/follow-up-$name/state/fake-error ]] || check_failed "follow-up-$name: the fake Pi: $(<"$root/follow-up-$name/state/fake-error")"
+    [[ ! -s $root/follow-up-$name/state/service.err ]] \
+      || check_failed "follow-up-$name: the fake service wrote to stderr: $(head -c 1500 "$root/follow-up-$name/state/service.err" | tr '\n' '|')"
+  done
+  if ((failures > 0)); then
+    printf 'follow-up acceptance test: %d assertions failed\n' "$failures"
+    exit 1
+  fi
+  printf 'follow-up acceptance test: %d cases checked\n' "$(wc -w <<<"$follow_up_cases")"
+  exit 0
+fi
+
 if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
   run_write_cases
   wait
@@ -4276,6 +4628,10 @@ if [[ ${GW_TEST_ONLY:-} == ask-agent ]]; then
 fi
 
 # ---- the runs ----
+
+# The follow-up cases first: each runs about two minutes, the longest of the run, so they share the
+# CPUs with every shorter case instead of ending the run alone.
+run_follow_up_cases
 
 # The exchange step (the default), on GPT-Live and the exchange loop: a full pass and its failures.
 # Held results need slice 3; --go-ahead must refuse before any change, even with --keep.
@@ -4592,7 +4948,7 @@ launch_person states-unit-documented-control pass "$original_env"$'\nGHOST_WISPR
 # Under --unit, only states and the read-only steps run (reach, holder-cases, tts-first-audio):
 # every other step runs against the release after the merge, and prints UNKNOWN naming itself
 # before any change (after six rounds of review of #245).
-readonly unit_refused_steps='exchange wake-sound scripted ask-holder barge-in playback-cancel listener-cpu measure-echo ask-agent joined'
+readonly unit_refused_steps='exchange wake-sound scripted ask-holder barge-in playback-cancel listener-cpu measure-echo ask-agent joined follow-up'
 for refused in $unit_refused_steps; do
   branch_env[unit-refused-$refused]=GHOST_WISPR_VOICE_ENABLED=true
   # shellcheck disable=SC2086
@@ -6901,6 +7257,7 @@ else
   expect_no_line joined-words-slow-read "PASS: joined: the agent's words reached the Jabra"
 fi
 expect_restored joined-words-slow-read
+check_follow_up_cases
 check_agent_cases
 check_write_cases
 ((floor_cases > 0)) \

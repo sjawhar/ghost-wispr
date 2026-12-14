@@ -711,9 +711,11 @@ receives it only while it has a live holder; an unresponsive session can still r
 `other`, `unknown` when its read fails, or `unavailable` without a configured light), which voice runs,
 the held results, and this section as GPT-Live's help. A wake opens GPT-Live's session, seeded with the
 conversation the unit saved of this recording session and the last 2 minutes of the transcript, or
-unmutes the session already open. Its input flows from the wake until 10 s pass with no room speech after GPT-Live's
-last word, or 4 s with no word after the wake; then the unit mutes it, and the exchange ends. A
-follow-up in those 10 s needs no wake phrase. Input stays open while GPT-Live speaks, so the room
+unmutes the session already open. GPT-Live sends silence between its answers; the unit plays an
+answer from just before its first voiced audio to 2 s after its last, and plays none of the
+silence between. Its input flows from the wake until 10 s pass with no room speech after
+GPT-Live's last voiced audio, or 4 s with no word after the wake; then the unit mutes it, and the
+exchange ends. A follow-up in those 10 s needs no wake phrase. Input stays open while GPT-Live speaks, so the room
 can cut in: GPT-Live takes the turns, yields when someone speaks over it and stops on "Wispr, stop"
 by itself. GPT-Live's audio waits until the exchange loop installs the session's playback state.
 It plays only during an exchange: an answer that comes after its exchange ended is not played,

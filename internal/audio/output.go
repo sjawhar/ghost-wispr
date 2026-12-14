@@ -285,6 +285,12 @@ type Output struct {
 	timed       []timedAudible
 	disruptions uint64
 	hearFns     []func(AudibleEvent)
+
+	// stamps is a ring of the last frameStamps frames mixed, each at its
+	// number modulo frameStamps, and streamFrom the first frame of the open
+	// stream, whose positions count from 0 (SampleTaken).
+	stamps     [frameStamps]frameStamp
+	streamFrom uint64
 }
 
 // timedAudible is a speech's audible event, timed, the disruptions before the
@@ -444,7 +450,49 @@ type Playback struct {
 	seq     uint64 // the frame that took its last sample
 	speech  uint64 // latest Output speech that has taken samples from this playback
 	played  playedTime
+	// taken counts its samples the mixer has pulled, in written order, each
+	// counted at the stream position it lands at (land). marks is a ring of
+	// the last frames that hold any of them, markN of them from markHead:
+	// each frame's number and how many of its samples land in it or before
+	// it; samples before markFloor are older than the ring. dropped is how
+	// many landed before the first one the resampler held when a Cancel,
+	// a failure or Close dropped them, which no stream takes; -1 when none
+	// were dropped (SampleTaken).
+	taken           int64
+	marks           []sampleMark
+	markHead, markN int
+	markFloor       int64
+	dropped         int64
+	unlanding       int64 // scratch of dropLanded
 }
+
+// sampleMark is a frame that holds a playback's samples: its number, and
+// how many of the playback's samples land in it or before it.
+type sampleMark struct {
+	frame uint64
+	end   int64
+}
+
+// sampleMarks is how many frames a playback's ring of marks holds: at least
+// 10 s of its audio, a frame of 10 ms (outputFrame) apiece.
+const sampleMarks = 1024
+
+// frameStamp is a frame the mixer mixed: its number, the stream position of
+// its first sample, its length, and, once the stream took it, when, on both
+// clocks (SampleTaken). A replay that writes its positions again stamps it
+// again.
+type frameStamp struct {
+	frame uint64
+	pos   int64
+	n     int
+	taken bool
+	at    time.Time
+	mono  int64
+}
+
+// frameStamps is how many of the last frames the Output keeps the stamps of:
+// 20 s, more than the 10 s of positions each playback keeps.
+const frameStamps = 2048
 
 // playGen is how the playbacks begun on an input since its last end ended:
 // err is nil until Cancel (ErrCancelled), a stream failure or Close
@@ -537,7 +585,7 @@ func (o *Output) Begin(input string, owner any) *Playback {
 		o.inputs[input] = in
 		o.order = append(o.order, in)
 	}
-	p := &Playback{out: o, in: in, owner: owner, wake: make(chan struct{}, 1), gen: in.gen}
+	p := &Playback{out: o, in: in, owner: owner, wake: make(chan struct{}, 1), gen: in.gen, dropped: -1}
 	if o.closed {
 		p.gen = &playGen{err: ErrOutputClosed}
 	}
@@ -668,6 +716,64 @@ func (p *Playback) SpeechProgress() (generation uint64, played time.Duration, en
 	p.out.mu.Lock()
 	defer p.out.mu.Unlock()
 	return p.speech, p.played.total(), p.gen.err != nil
+}
+
+// SampleTaken reports when the stream took the frame that holds the stream
+// position sample k of the playback reaches, counted from its first written
+// sample, at its input's rate: the position after the resampler's delay
+// (land). The time is on the clock of SpeechEvent.At, read once the stream's
+// write of that frame returned (wrote), or the last write of it again after a
+// Drop (replayed), at and mono on the wall clock and CLOCK_MONOTONIC (0 when
+// it could not be read). ok is false until that write returned, for a sample
+// the stream will never take (a Cancel, a failure or Close dropped it while
+// queued or while the resampler held it), for k past what the playback was
+// given, and for a sample older than the playback's last 10 s of positions
+// (sampleMarks) or the Output's last frames (frameStamps).
+func (p *Playback) SampleTaken(k int64) (at time.Time, mono int64, ok bool) {
+	o := p.out
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if k < p.markFloor || k >= p.taken || p.dropped >= 0 && k >= p.dropped || p.markN == 0 {
+		return time.Time{}, 0, false
+	}
+	// The first frame whose count of samples landed passes k holds it.
+	lo, hi := 0, p.markN
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if p.marks[(p.markHead+mid)%len(p.marks)].end > k {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	frame := p.marks[(p.markHead+lo)%len(p.marks)].frame
+	s := &o.stamps[frame%uint64(len(o.stamps))]
+	if s.frame != frame || !s.taken {
+		return time.Time{}, 0, false
+	}
+	return s.at, s.mono, true
+}
+
+// mark counts the playback's next sample as landing in frame. The caller
+// holds the Output's mu.
+func (p *Playback) mark(frame uint64) {
+	p.taken++
+	if p.marks == nil {
+		p.marks = make([]sampleMark, sampleMarks)
+	}
+	if p.markN > 0 {
+		if last := &p.marks[(p.markHead+p.markN-1)%len(p.marks)]; last.frame == frame {
+			last.end = p.taken
+			return
+		}
+	}
+	if p.markN == len(p.marks) {
+		p.markFloor = p.marks[p.markHead].end
+		p.markHead = (p.markHead + 1) % len(p.marks)
+		p.markN--
+	}
+	p.marks[(p.markHead+p.markN)%len(p.marks)] = sampleMark{frame: frame, end: p.taken}
+	p.markN++
 }
 
 // waitRoom waits, with mu released, until the stream takes audio or a
@@ -809,8 +915,8 @@ func signal(c chan struct{}) {
 // end drops what the input holds and ends each of its playbacks with err: the
 // generation they share ends, and a new one begins. The audio the resampler
 // held, which will not reach the stream, comes off what its playbacks played,
-// and is kept in unlanded for a Cancel's take-back of the speech. The caller
-// holds the Output's mu.
+// and is kept in unlanded for a Cancel's take-back of the speech; no stream
+// takes it (dropLanded). The caller holds the Output's mu.
 func (in *outputInput) end(err error) {
 	in.gen.err = err
 	in.gen = &playGen{}
@@ -821,9 +927,39 @@ func (in *outputInput) end(err error) {
 	in.rs.reset()
 	clear(in.tails)
 	in.tails = in.tails[:0]
+	in.dropLanded()
 	takeBack(in.landed, in.landedBy, &in.unlanded)
 	clear(in.landed)
 	clear(in.landedBy)
+}
+
+// dropLanded marks, for each playback, the samples the resampler held as
+// never taken by the stream (Playback.dropped): those landed past the frames
+// mixed, its latest, counted as takeBack charges them. The caller holds the
+// Output's mu.
+func (in *outputInput) dropLanded() {
+	each := func(fn func(pb *Playback, n int64)) {
+		for i, v := range in.landed {
+			if v == 0 {
+				continue
+			}
+			n, o := int(v>>24), in.landedBy[i]
+			first := 0
+			if o.first != nil {
+				first = min(o.firstN, n)
+				fn(o.first, int64(first))
+			}
+			if o.last != nil {
+				fn(o.last, int64(min(o.lastN, n-first)))
+			}
+		}
+	}
+	each(func(pb *Playback, n int64) { pb.unlanding += n })
+	each(func(pb *Playback, _ int64) {
+		if pb.unlanding > 0 {
+			pb.dropped, pb.unlanding = pb.taken-pb.unlanding, 0
+		}
+	})
 }
 
 // takeBack adds the queued samples counted in held to lost, and takes each
@@ -1006,6 +1142,7 @@ func (in *outputInput) land(j int, pb *Playback) {
 	in.landedBy[j].lastN++
 	in.landed[j] = heldCount(n+1, in.rate)
 	in.landedTo = max(in.landedTo, j+1)
+	pb.mark(in.seq + uint64(j/len(in.contrib)))
 }
 
 // run is the Output's mixer: it waits for audio, then plays a stream until
@@ -1347,6 +1484,17 @@ func (o *Output) replayed(back, off, end int, now time.Time, nowMono int64) {
 			in.takenAt, in.takenMono = now, nowMono
 		}
 	}
+	// The frames of this stream whose positions the write held were taken
+	// again (SampleTaken).
+	for frame := o.mixed; frame >= o.streamFrom && frame > 0 && o.mixed-frame < uint64(len(o.stamps)); frame-- {
+		s := &o.stamps[frame%uint64(len(o.stamps))]
+		if s.frame != frame || s.pos+int64(s.n) <= from+int64(off) {
+			break
+		}
+		if s.taken && s.pos < from+int64(end) {
+			s.at, s.mono = now, nowMono
+		}
+	}
 }
 
 // pacer keeps the mixer to real time on a stream that never makes a write
@@ -1386,7 +1534,7 @@ func (p *pacer) wrote(took time.Duration, now time.Time) {
 func (o *Output) startStream() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.pos = 0
+	o.pos, o.streamFrom = 0, o.mixed+1
 	// A speech waiting to be timed counts positions on the stream that closed.
 	for _, in := range o.order {
 		in.audiblePending = false
@@ -1469,6 +1617,9 @@ func (o *Output) wrote(seq uint64, at time.Time, atMono int64) (timing bool) {
 	o.lockForMix()
 	defer o.mu.Unlock()
 	o.written = seq
+	if s := &o.stamps[seq%uint64(len(o.stamps))]; s.frame == seq {
+		s.taken, s.at, s.mono = true, at, atMono
+	}
 	// A speech starts when the stream has taken its first audio: a write the
 	// device holds back holds back its start. A speech Cancel cut while its
 	// first write was held never starts: its start would come after whatever
@@ -1619,6 +1770,7 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 	for i, s := range sum {
 		frame[i] = clip(s)
 	}
+	o.stamps[o.mixed%uint64(len(o.stamps))] = frameStamp{frame: o.mixed, pos: o.pos, n: len(frame)}
 	o.pos += int64(len(frame))
 	return active
 }

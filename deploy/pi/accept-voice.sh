@@ -116,6 +116,7 @@ readonly save_seconds=300
 
 step=exchange
 question=
+follow_up=
 request_words=
 go_ahead=
 second_question=
@@ -199,6 +200,13 @@ Steps:
   scripted            --questions N questions from --question-dir for each --engine (voice.engine:
                       tts, gptlive, dgagent); the end of the question to the first fact at the Jabra.
                       Needs --rig-mic.
+  follow-up           GPT-Live's first audio and its exchange's 10 s window, four rounds for each
+                      --engine (gptlive, dgagent; default gptlive) on the loopback: --question, then,
+                      without waiting for voice_spoken, --follow-up 7 s, 11 s, 7 s and 11 s after the
+                      voice's last word on the speaker. The voice must answer the 7 s follow-ups and
+                      not the 11 s ones; a build that logs exchange_end must log it 9500 to 10500 ms
+                      after the last word, and first_audio -500 to 100 ms from the answer's onset.
+                      Each round's numbers are a NOTE line, and all of them one JSON line.
   ask-holder          a question to --issue-live's agent, its answer after --go-ahead, then
                       --second-question cancelled by --never-mind.
   barge-in            --talkovers N clips from --talkover-dir and --backchannels N from
@@ -234,7 +242,7 @@ Steps:
                       not in this build; each prints UNKNOWN.
 
 Options:
-  --question WAV --go-ahead WAV --second-question WAV --never-mind WAV --mention WAV
+  --question WAV --follow-up WAV --go-ahead WAV --second-question WAV --never-mind WAV --mention WAV
                       spoken clips, made with any speech synthesizer; each goes into the
                       microphone's side of the loopback
   --request-words TEXT  words in the ask-agent question the probe must receive
@@ -244,7 +252,8 @@ Options:
                       tts-first-audio's sentences, one a line (default: built-in sentences)
   --calls N --questions N --talkovers N --backchannels N --stops N --sentences N
                       counts (defaults $calls, $questions, $talkovers, $backchannels, $stops, $sentences)
-  --engine NAME       scripted: repeatable; write-acts: one voice (default gptlive)
+  --engine NAME       scripted, follow-up: repeatable (default tts, gptlive); write-acts: one voice
+                      (default gptlive)
   --model PROVIDER/MODEL
                       tts-first-audio: a text-to-speech model, repeatable (default: the unit's
                       tts.model); to compare Vertex AI locations, name one provider in each
@@ -340,7 +349,7 @@ whole_number() { [[ $1 =~ ^[0-9]+$ ]]; }
 
 while (($#)); do
   case $1 in
-    --step | --question | --request-words | --go-ahead | --second-question | --never-mind | --question-dir | \
+    --step | --question | --follow-up | --request-words | --go-ahead | --second-question | --never-mind | --question-dir | \
       --talkover-dir | --backchannel-dir | --sentences-file | --calls | --questions | --talkovers | \
       --backchannels | --stops | --sentences | --engine | --model | --rig-mic | --issue-live | --issue-stopped | \
       --issue-person | --issue-none | --event-timeout | --answer-timeout | --chime-ms | --speech-ms | \
@@ -350,6 +359,7 @@ while (($#)); do
       case $1 in
         --step) step=$2 ;;
         --question) question=$2 ;;
+        --follow-up) follow_up=$2 ;;
         --request-words) request_words=$2 ;;
         --go-ahead) go_ahead=$2 ;;
         --second-question) second_question=$2 ;;
@@ -426,7 +436,7 @@ case $step in
   joined | ask-agent | write-acts) changes_unit=true ;;
   room-test) unknown 'room-test: not in this build: measurement 3 runs last, with the people in the room' ;;
   measure-echo) changes_unit=true restarts_unit=false ;;
-  exchange | wake-sound | scripted | ask-holder | barge-in | playback-cancel | states | listener-cpu) changes_unit=true ;;
+  exchange | follow-up | wake-sound | scripted | ask-holder | barge-in | playback-cancel | states | listener-cpu) changes_unit=true ;;
   reach | holder-cases | tts-first-audio) changes_unit=false ;;
   *) usage_error "unknown step: $step" ;;
 esac
@@ -502,6 +512,14 @@ case $step in
     need_clips --question-dir "$question_dir" "$questions" 'recorded questions about scratch issues'
     need --rig-mic "$rig_mic" "$rig_need"
     ((${#engines[@]} > 0)) || engines=(tts)
+    ;;
+  follow-up)
+    need --question "$question" 'a spoken question that starts with the name, such as "Wispr, what is the capital of France?"'
+    need --follow-up "$follow_up" 'a spoken follow-up without the name, such as "And what is the capital of Italy?"'
+    ((${#engines[@]} > 0)) || engines=(gptlive)
+    for engine in "${engines[@]}"; do
+      [[ $engine == gptlive || $engine == dgagent ]] || usage_error "follow-up engine must be gptlive or dgagent, not $engine"
+    done
     ;;
   ask-holder)
     need --issue-live "$issue_live" 'a scratch issue a live agent session claims'
@@ -902,18 +920,12 @@ def samples_of(path, rate):
     return samples
 
 
-def sounds(path, rate, threshold_db, silence_s):
-    """The sounds in the recording at PATH, in sample indices, exact at any length: a sample is loud
-    when its magnitude is at least THRESHOLD_DB of full scale, as ffmpeg's silencedetect counts it
-    (silence is under noise * 32767), and a silence is a run of quiet samples at least SILENCE_S long.
-    A sound runs from its first loud sample to one past its last, and holds the shorter quiet runs
-    inside it. It prints "samples N", then "sound ON OFF" for each sound."""
-    samples = samples_of(path, rate)
-    loud_from = math.ceil(10 ** (threshold_db / 20) * 32767)
-    min_quiet = round(silence_s * rate)
-    print("samples %d" % len(samples))
+def runs(samples, loud_from, min_quiet, at=0):
+    """Print "sound ON OFF" for each sound in SAMPLES, the recording's samples from index AT on, in
+    sample indices of the recording: a sample is loud when its magnitude is at least LOUD_FROM, and a
+    silence is a run of at least MIN_QUIET quiet samples. A sound runs from its first loud sample to
+    one past its last, and holds the shorter quiet runs inside it."""
     on = off = None
-    at = 0
     for loud, run in itertools.groupby(map(loud_from.__le__, map(abs, samples))):
         # The last of enumerate(run, 1) is the run's length, counted in C, not one Python step a sample.
         n = collections.deque(enumerate(run, 1), maxlen=1)[0][0]
@@ -927,6 +939,28 @@ def sounds(path, rate, threshold_db, silence_s):
         at += n
     if on is not None:
         print("sound %d %d" % (on, off))
+
+
+def sounds(path, rate, threshold_db, silence_s):
+    """The sounds in the recording at PATH, in sample indices, exact at any length: a sample is loud
+    when its magnitude is at least THRESHOLD_DB of full scale, as ffmpeg's silencedetect counts it
+    (silence is under noise * 32767), and a silence is a run of quiet samples at least SILENCE_S long.
+    It prints "samples N", then "sound ON OFF" for each sound (runs)."""
+    samples = samples_of(path, rate)
+    print("samples %d" % len(samples))
+    runs(samples, math.ceil(10 ** (threshold_db / 20) * 32767), round(silence_s * rate))
+
+
+def loud(path, rate, magnitude, silence_s, start, end):
+    """The sounds in the recording at PATH as sounds prints them, a sample loud when its magnitude is
+    at least MAGNITUDE, over its samples from START to END, one past, or to its last sample when it
+    holds fewer: "samples N", N that end, then each sound's place in the whole recording. A sound that
+    began before START starts at START. The follow-up step reads the recording so far with it, up to
+    the bytes the sampler's last anchor found, and the whole recording once it ends."""
+    samples = samples_of(path, rate)
+    end = min(end, len(samples))
+    print("samples %d" % end)
+    runs(samples[start:end], magnitude, round(silence_s * rate), start)
 
 
 def peak(path, rate):
@@ -978,6 +1012,8 @@ elif mode == "duration":
     duration(sys.argv[2])
 elif mode == "sounds":
     sounds(sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]))
+elif mode == "loud":
+    loud(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7]))
 elif mode == "peak":
     peak(sys.argv[2], int(sys.argv[3]))
 elif mode == "matched":
@@ -2250,8 +2286,14 @@ recording_trail_min=
 # in samples of the file (answer_earliest).
 recording_continuous=false
 analyse_recording() {
-  local analysis kind rest on off len on_early off_early gap at until floor=$capture_residency_us
-  analysis=$(python3 -c "$mono_py" sounds "$recording" "$sample_rate" "$1" "$silence_seconds" 2>"$work_dir/sounds.err") \
+  analyse_sounds sounds "$recording" "$sample_rate" "$1" "$silence_seconds"
+}
+
+# analyse_sounds MODE ARGS...: analyse_recording, from the sounds mono_py's MODE finds with ARGS:
+# sounds at a level in dB of full scale, or loud at a sample magnitude (the follow-up step's level).
+analyse_sounds() {
+  local analysis floor=$capture_residency_us
+  analysis=$(python3 -c "$mono_py" "$@" 2>"$work_dir/sounds.err") \
     || unknown "recording: cannot read the sounds of $recording: $(tail -n 3 "$work_dir/sounds.err" | tr '\n' ' ')"
   [[ $recording_cut == false ]] \
     || unknown "recording: arecord stopped before the step ended it, so the recording does not cover the step: $(tr '\n' ' ' <"$work_dir/arecord.err")"
@@ -2262,17 +2304,6 @@ analyse_recording() {
     [[ $last != "$first" ]] || last=
     unknown "recording: the sampler of $recording failed (exit status $sampler_status), so its anchors stop where it failed and no time after can be bounded by them: ${first:-it wrote nothing}${last:+ … $last}"
   fi
-  sound_on=()
-  sound_off=()
-  sound_on_early=()
-  sound_off_early=()
-  sound_len=()
-  sound_gap_min=()
-  sound_at=()
-  sound_until=()
-  recording_end_early=
-  recording_end_late=
-  recording_trail_min=
   recording_continuous=false
   # An overrun or a suspend drops what ALSA's buffer held, and a sample can then stay captured and
   # not yet in the file for longer than capture_residency_us: the early bounds come from the start
@@ -2299,6 +2330,29 @@ analyse_recording() {
     note "recording: the capture substream arecord held read $discontinuous during the recording, so the recording's early bounds come from its start alone"
   fi
   [[ -n $floor ]] && recording_continuous=true
+  sound_times "$analysis" "$floor"
+}
+
+# sound_times ANALYSIS FLOOR_US: sound_on to sound_until and recording_end_early to
+# recording_trail_min, as analyse_recording describes them, and recording_samples, the samples read,
+# from what mono_py's sounds or loud printed (ANALYSIS), through recording-times.awk and the anchors
+# written so far; with FLOOR_US empty, every early bound comes from the recording's start alone.
+recording_samples=
+sound_times() {
+  local kind rest on off len on_early off_early gap at until
+  sound_on=()
+  sound_off=()
+  sound_on_early=()
+  sound_off_early=()
+  sound_len=()
+  sound_gap_min=()
+  sound_at=()
+  sound_until=()
+  recording_end_early=
+  recording_end_late=
+  recording_trail_min=
+  recording_samples=${1%%$'\n'*}
+  recording_samples=${recording_samples#samples }
   while read -r kind rest; do
     case $kind in
       sound)
@@ -2316,9 +2370,9 @@ analyse_recording() {
       error) unknown "recording: $recording: $rest" ;;
     esac
   done < <(awk -v rate="$sample_rate" -v header="$wav_header_bytes" -v frame="$sample_bytes" \
-    -v started_us="$recording_started" -v mic_delay_us="$mic_delay_us" -v floor_us="$floor" -f "$recording_times" "$anchors_file" - <<<"$analysis")
+    -v started_us="$recording_started" -v mic_delay_us="$mic_delay_us" -v floor_us="$2" -f "$recording_times" "$anchors_file" - <<<"$1")
   [[ $recording_end_late == none ]] && recording_end_late=$never_ms
-  [[ $recording_end_early =~ ^[0-9]+$ && $recording_end_late =~ ^[0-9]+$ && $recording_trail_min =~ ^[0-9]+$ ]] \
+  [[ $recording_end_early =~ ^[0-9]+$ && $recording_end_late =~ ^[0-9]+$ && $recording_trail_min =~ ^[0-9]+$ && $recording_samples =~ ^[0-9]+$ ]] \
     || unknown "recording: the times of $recording could not be read"
 }
 
@@ -3094,6 +3148,507 @@ step_exchange() {
   ((speech_high <= speech_ms)) || undecided 'speech: its delay after the end of the question' "$speech_low" "$speech_high" "$speech_ms"
   pass "chime $chime_high ms after voice_wake (no earlier than $chime_low ms); the sound lasts $((chime_len / 1000)) ms"
   pass "speech $speech_high ms after the end of the question (no earlier than $speech_low ms)"
+}
+
+# ---- follow-up: the voice's first audio and its exchange's 10 s window ----
+
+# The voice's loud level: a 20 ms frame is loud when it peaks at 1000 of 32767 or more (-30.3 dBFS),
+# the level at which a GPT-Live speech opens, and from whose last loud frame the exchange's 10 s quiet
+# window counts. A frame is loud when a sample in it is, so the step reads each sound from its first
+# sample of that magnitude to one past its last (mono_py loud). The other steps' -50 dBFS level would
+# move the voice's last word late: GPT-Live's quiet frames, of peaks near 100, come up to 1.9 s after
+# its last loud frame.
+readonly loud_magnitude=1000
+# The voice's last word ends a loud sound followed by this long with no loud sample: a pause inside one
+# GPT-Live answer lasts at most 1.9 s.
+readonly last_word_quiet_ms=3000
+# Each round plays the follow-up this long after the voice's last word: inside the exchange's 10 s
+# window, then after it, twice each.
+readonly follow_up_gaps=(7000 11000 7000 11000)
+# An 11 s round listens this long after its follow-up ends for an answer, and each round waits at most
+# this long after the voice's last word for the exchange to end, before the next question.
+readonly follow_up_listen_ms=15000
+# On a build that logs exchange_end, its time after the voice's last word, and first_audio's after the
+# onset of the answer, must lie within these.
+readonly window_min_ms=9500 window_max_ms=10500
+readonly lead_min_ms=-500 lead_max_ms=100
+# The recording is read every this many seconds while it records.
+readonly poll_seconds=0.25
+
+# sleep_until MS: wait, in the driver's own shell, until its clock reads MS.
+sleep_until() {
+  local left
+  left=$(($1 - $(now_ms)))
+  ((left > 0)) || return 0
+  sleep "$((left / 1000)).$(printf '%03d' $((left % 1000)))"
+}
+
+# ws_times TYPE: the time on now_ms's clock (at_mono_ns) of each /ws message of TYPE so far in this unit
+# run, in order, one a line; a message without one is left out. jq prints each as it reads it, so a
+# message still arriving ends the list without hiding the ones before it.
+ws_times() {
+  jq -r -n --arg type "$1" 'inputs | select(type == "object" and .type == $type) | (.at_mono_ns | numbers) / 1000000 | floor' \
+    "$ws_capture" 2>/dev/null
+}
+
+# ws_after TYPE FROM_MS TO_MS: the time of the first /ws message of TYPE in [FROM, TO], or nothing.
+ws_after() {
+  ws_times "$1" | awk -v from="$2" -v to="$3" '$1 >= from && $1 <= to { print; exit }'
+}
+
+# place_before MS: a place in the recording a second or more before the time MS on the driver's clock,
+# from its start: what the recording holds from there holds every sound that starts at MS or later.
+place_before() {
+  local place=$((($1 * 1000 - recording_started) * sample_rate / 1000000 - sample_rate))
+  printf '%s\n' $((place > 0 ? place : 0))
+}
+
+# live_sounds FROM: read the recording while it records, at the loud level, from its sample FROM to the
+# bytes the sampler's last anchor found, so that an anchor bounds every time: sound_on to sound_until,
+# recording_end_early and recording_samples, as analyse_recording sets them. The early bounds come from
+# the recording's start alone: these reads only time the step's clips and waits, which take late
+# bounds, and every verdict comes from the whole recording once it ends. It returns 1 while no sample
+# from FROM on is bounded.
+live_sounds() {
+  local bytes analysis
+  bytes=$(awk 'NF >= 2 { b = $2 } END { print b + 0 }' "$anchors_file" 2>/dev/null) || bytes=0
+  (((bytes - wav_header_bytes) / sample_bytes > $1)) || return 1
+  analysis=$(python3 -c "$mono_py" loud "$recording" "$sample_rate" "$loud_magnitude" "$silence_seconds" "$1" \
+    $(((bytes - wav_header_bytes) / sample_bytes)) 2>"$work_dir/sounds.err") \
+    || unknown "recording: cannot read the sounds of $recording while it records: $(tail -n 3 "$work_dir/sounds.err" | tr '\n' ' ')"
+  sound_times "$analysis" ''
+}
+
+# answer_from WAKE_MS END_LOW END_HIGH: where an answer to a question can start, from the sounds read:
+# at or after the question's end, a time in [END_LOW, END_HIGH], and, when a sound starts within
+# chime_ms of voice_wake (WAKE_MS, less lead_ms), which is the chime, at least sound_max_ms after its
+# onset, as the exchange step reads the speech after the chime. answer_low and answer_high bound it.
+answer_low=
+answer_high=
+answer_from() {
+  answer_low=$2
+  answer_high=$3
+  onset_between $(($1 - lead_ms)) $(($1 - lead_ms)) $(($1 + chime_ms))
+  case $? in
+    0) ;;
+    2) onset_high=${sound_on[maybe_sound]} ;;
+    *) return 0 ;;
+  esac
+  ((onset_low + sound_max_ms > answer_low)) && answer_low=$((onset_low + sound_max_ms))
+  ((onset_high + sound_max_ms > answer_high)) && answer_high=$((onset_high + sound_max_ms))
+  return 0
+}
+
+# last_word FIRST: set word_sound to the first sound from sound FIRST on that last_word_quiet_ms with
+# no loud sample follows, before the next sound or the end of what was read (recording_samples): the
+# sound that ends the voice's last word. It fails when no sound does yet.
+word_sound=
+last_word() {
+  local i next quiet=$((last_word_quiet_ms * sample_rate / 1000))
+  word_sound=
+  for ((i = $1; i < ${#sound_on[@]}; i++)); do
+    next=$recording_samples
+    ((i + 1 < ${#sound_on[@]})) && next=${sound_at[i + 1]}
+    if ((next - sound_until[i] >= quiet)); then
+      word_sound=$i
+      return 0
+    fi
+  done
+  return 1
+}
+
+# await_voice WAKE_FROM FROM_LOW FROM_HIGH UNTIL_MS: read the recording every poll_seconds while it
+# records, from a second before FROM_LOW, until the voice speaks at or after FROM, a time in [FROM_LOW,
+# FROM_HIGH], and then goes quiet for last_word_quiet_ms: heard_low and heard_high then bound the end
+# of its last word, and it returns 0. With WAKE_FROM, a question's start, the voice speaks after the
+# chime of the first voice_wake from then on, when one has come (answer_from); an exchange still open
+# hears a question with no wake and no chime. It does not wait for voice_spoken, which a build can
+# send at a gap in a word, or never. It returns 1 when no loud sound has started by UNTIL_MS, as the
+# recording shows once it holds every sound up to then, and 3 when the voice spoke and did not go
+# quiet within answer_timeout of FROM.
+heard_low=
+heard_high=
+await_voice() {
+  local start rc=1 wake=''
+  start=$(place_before "$2")
+  while :; do
+    rc=1
+    if live_sounds "$start"; then
+      [[ -z $1 ]] || wake=$(ws_after voice_wake "$1" "$never_ms")
+      if [[ -n $wake ]]; then answer_from "$wake" "$2" "$3"; else answer_low=$2 answer_high=$3; fi
+      onset_between "$answer_low" "$answer_high" "$never_ms"
+      rc=$?
+      if ((rc != 1)); then
+        if last_word "$maybe_sound"; then
+          heard_low=${sound_off_early[word_sound]}
+          heard_high=${sound_off[word_sound]}
+          return 0
+        fi
+        (($(now_ms) < $3 + answer_timeout * 1000)) || return 3
+      elif ((recording_end_early >= $4)); then
+        return 1
+      fi
+    fi
+    if ((rc == 1 && $(now_ms) >= $4 + event_timeout * 1000)); then
+      unknown "recording: $recording shows the speaker only up to $((recording_end_early - $4)) ms from a time it should have reached $((event_timeout * 1000)) ms ago: its sampler writes no anchor"
+    fi
+    sleep "$poll_seconds"
+  done
+}
+
+# await_exchange_end FROM_MS DEADLINE_MS: before the next question, which would be part of an exchange
+# still open, wait until the voice timing log holds an exchange_end at FROM or later, or until
+# DEADLINE_MS: a build that logs none waits to the deadline.
+await_exchange_end() {
+  local found
+  while :; do
+    found=$(timing_first exchange_end "$1" "$never_ms") \
+      || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
+    [[ -z $found ]] || return 0
+    (($(now_ms) < $2)) || return 0
+    sleep 0.5
+  done
+}
+
+# span_text LOW HIGH: an interval for a line: "LOW to HIGH ms", "HIGH ms or less" when LOW is
+# unbounded (-never_ms), "LOW ms or more" when HIGH is (never_ms).
+span_text() {
+  if (($1 <= -never_ms)); then
+    printf '%s ms or less' "$2"
+  elif (($2 >= never_ms)); then
+    printf '%s ms or more' "$1"
+  else
+    printf '%s to %s ms' "$1" "$2"
+  fi
+}
+
+# json_span [LOW HIGH]: the same interval in the step's JSON, [LOW, HIGH] with null for an unbounded
+# end, or null with no interval.
+json_span() {
+  if (($# < 2)); then
+    printf 'null'
+  else
+    printf '[%s,%s]' "$( (($1 <= -never_ms)) && printf null || printf '%s' "$1")" "$( (($2 >= never_ms)) && printf null || printf '%s' "$2")"
+  fi
+}
+
+# within LOW HIGH MIN MAX: 0 when every time in [LOW, HIGH] lies in [MIN, MAX], 1 when none does, 2 when
+# the interval crosses a limit, so that the recording's bounds cannot decide.
+within() {
+  (($1 >= $3 && $2 <= $4)) && return 0
+  (($2 < $3 || $1 > $4)) && return 1
+  return 2
+}
+
+# Each round's times on the driver's clock, from the step's own reads while it ran: round_state is
+# heard (the voice answered the question and went quiet), no-answer or no-quiet; the question's clip
+# (play_clip); the follow-up's clip; and round_until, when the round ended, as the next question
+# began.
+round_state=()
+round_q_started=()
+round_q_ended=()
+round_q_end_early=()
+round_f_started=()
+round_f_ended=()
+round_f_end_early=()
+round_f_start_late=()
+round_until=()
+
+# follow_up_rounds ENGINE: the four rounds on the speaker recording that runs. Each plays the question
+# and reads the recording while it records until the voice's last word, then plays the follow-up its
+# gap after that word's late bound, so that the follow-up comes no earlier than the gap after the true
+# last word. A 7 s round reads the answer to the follow-up and its last word, within the event
+# timeout; an 11 s round listens follow_up_listen_ms after the follow-up ends. Each then waits for the
+# exchange to end, at most follow_up_listen_ms after the later of the voice's last word and the
+# follow-up's end: a follow-up the exchange hears moves its end, answered or not (internal/voice/loop.go,
+# OnTranscript: room speech re-arms the quiet).
+follow_up_rounds() {
+  local engine=$1 r gap listen_until last_low last_high rc
+  round_state=() round_q_started=() round_q_ended=() round_q_end_early=()
+  round_f_started=() round_f_ended=() round_f_end_early=() round_f_start_late=() round_until=()
+  for r in "${!follow_up_gaps[@]}"; do
+    gap=${follow_up_gaps[r]}
+    ((r == 0)) || round_until[r - 1]=$(now_ms)
+    play_clip "follow-up $engine round $((r + 1)) question" "$question"
+    round_q_started[r]=$clip_started round_q_ended[r]=$clip_ended round_q_end_early[r]=$clip_end_early
+    await_voice "$clip_started" "$clip_end_early" "$clip_ended" $((clip_ended + event_timeout * 1000))
+    rc=$?
+    if ((rc != 0)); then
+      round_state[r]=no-quiet
+      ((rc == 1)) && round_state[r]=no-answer
+      await_exchange_end "${round_q_started[r]}" $(($(now_ms) + follow_up_listen_ms))
+      continue
+    fi
+    round_state[r]=heard
+    last_low=$heard_low last_high=$heard_high
+    sleep_until $((heard_high + gap))
+    play_clip "follow-up $engine round $((r + 1)) follow-up" "$follow_up"
+    round_f_started[r]=$clip_started round_f_ended[r]=$clip_ended
+    round_f_end_early[r]=$clip_end_early round_f_start_late[r]=$clip_start_late
+    listen_until=$((clip_ended + follow_up_listen_ms))
+    ((gap < window_min_ms)) && listen_until=$((clip_ended + event_timeout * 1000))
+    if await_voice '' "$clip_end_early" "$clip_ended" "$listen_until"; then
+      last_low=$heard_low last_high=$heard_high
+    fi
+    await_exchange_end "$last_low" $(((last_high > clip_ended ? last_high : clip_ended) + follow_up_listen_ms))
+  done
+  round_until[${#follow_up_gaps[@]} - 1]=$(now_ms)
+}
+
+# The verdicts and numbers of the step, over its voices: the FAIL and UNKNOWN reasons and PASS lines it
+# prints at its end, and each voice's object of the JSON line.
+follow_fails=()
+follow_unknowns=()
+follow_passes=()
+follow_engines=()
+# Over one voice's rounds: the widest exchange_end and first-audio intervals of its PASS lines.
+follow_ee_low=
+follow_ee_high=
+follow_lead_low=
+follow_lead_high=
+
+# follow_up_round ENGINE R LOGGED TIMING: round R's verdicts and numbers, from the whole recording (the
+# sounds analyse_sounds read), the voice timing log since the restart (TIMING, timing_events) and /ws,
+# into follow_fails and follow_unknowns, one NOTE line and round_json. LOGGED is true when the build
+# logs exchange_end. L is the end of the voice's last word, between its two bounds; each number is an
+# interval that holds the true one.
+# - The answer: the first sound after the question, and after its chime when the question brought a
+#   voice_wake (answer_from), and its last word. An exchange still open hears a question with none.
+# - A voice_wake for the follow-up, which holds no wake word, makes the round UNKNOWN, before anything
+#   else is read from it: a wake can open an exchange of its own, so an answer after it shows neither
+#   an open 7 s window nor an 11 s one that did not close.
+# - A 7 s round passes when a sound starts after the follow-up ends, within the event timeout: the
+#   window is open. None, or one that may have started before the follow-up ended, is UNKNOWN: the
+#   11 s rounds then show no closed window.
+# - An 11 s round passes when no sound starts within follow_up_listen_ms after the follow-up ends, and
+#   fails when one does.
+# - The exchange's end: the first exchange_end of the round, less the end of the last sound before it,
+#   the voice's last word in the exchange: the answer's in an 11 s round, the answer to the follow-up's
+#   in a 7 s round, which continued the exchange. On a build that logs exchange_end it must lie within
+#   [window_min_ms, window_max_ms], and the first-audio lead, the exchange's first_audio less the
+#   answer's onset, within [lead_min_ms, lead_max_ms]; elsewhere both are numbers alone. In a 7 s round
+#   whose follow-up was not certainly answered, or brought a voice_wake, the end is a number alone: the
+#   follow-up's words, heard, move it (internal/voice/loop.go, OnTranscript), from a time the step
+#   cannot read, and a missing or late end there is no window fault.
+round_json=
+follow_up_round() {
+  local engine=$1 r=$2 logged=$3 timing=$4 gap=${follow_up_gaps[$2]} label fails=${#follow_fails[@]} unknowns=${#follow_unknowns[@]}
+  local rc=0 outcome=pass onset_lo=0 onset_hi=0 word_low=0 word_high=0 listen=0 to=0 ee='' ee_reason='' j=0 wake=null first_audio='' spoken_at=''
+  local question_wake=false wake_at='' judged=true
+  local -a word=() follow=() lead=() spoken=() ended=() answer=() notes=()
+  label="follow-up $engine round $((r + 1)) ($((gap / 1000)) s)"
+  to=${round_until[r]}
+  [[ ${round_state[r]} == heard ]] && to=$((round_f_started[r] - 1))
+  wake_at=$(ws_after voice_wake "${round_q_started[r]}" "$to")
+  if [[ -n $wake_at ]]; then
+    question_wake=true
+  else
+    notes+=("no voice_wake came for the question")
+  fi
+  case ${round_state[r]} in
+    no-answer) follow_unknowns+=("$label: no voice sound within $event_timeout s of the end of the question") ;;
+    no-quiet) follow_unknowns+=("$label: the voice did not go quiet for $last_word_quiet_ms ms within $answer_timeout s of the end of the question") ;;
+  esac
+  if [[ ${round_state[r]} == heard ]]; then
+    answer_low=${round_q_end_early[r]} answer_high=${round_q_ended[r]}
+    [[ -z $wake_at ]] || answer_from "$wake_at" "${round_q_end_early[r]}" "${round_q_ended[r]}"
+    onset_between "$answer_low" "$answer_high" "$never_ms"
+    rc=$?
+    if ((rc == 1)) || ! last_word "$maybe_sound"; then
+      follow_unknowns+=("$label: the whole recording does not show the answer and its last word that the step read while it recorded")
+    else
+      onset_lo=$onset_low onset_hi=$never_ms
+      ((rc == 0)) && onset_hi=$onset_high
+      word_low=${sound_off_early[word_sound]} word_high=${sound_off[word_sound]}
+      word=($((word_low - round_q_ended[r])) $((word_high - round_q_end_early[r])))
+      follow=($((round_f_started[r] - word_high)) $((round_f_start_late[r] - word_low)))
+      notes+=("the voice's last word ended $(span_text "${word[@]}") after the question" "the follow-up began $(span_text "${follow[@]}") after it")
+      first_audio=$(jq -r -n --argjson from "${round_q_started[r]}" --argjson to "$word_high" \
+        '[inputs | select(.event == "first_audio" and .at >= $from and .at <= $to) | .at] | min // empty' <<<"$timing")
+      if [[ -n $first_audio ]]; then
+        lead=($((onset_hi >= never_ms ? -never_ms : first_audio - onset_hi)) $((first_audio - onset_lo)))
+        notes+=("first_audio $(span_text "${lead[@]}") after the answer's onset")
+      else
+        notes+=("first_audio none")
+      fi
+      spoken_at=$(ws_after voice_spoken "${round_q_started[r]}" $((round_f_started[r] - 1)))
+      if [[ -n $spoken_at ]]; then
+        spoken=($((spoken_at - word_high)) $((spoken_at - word_low)))
+        notes+=("voice_spoken $(span_text "${spoken[@]}") after the last word")
+      else
+        notes+=("voice_spoken none")
+      fi
+      # The follow-up: a voice_wake for it, and a sound after it, before the next question began
+      # (round_until), whose own voice_wake and chime are not the follow-up's.
+      listen=$follow_up_listen_ms
+      ((gap < window_min_ms)) && listen=$((event_timeout * 1000))
+      to=$((round_f_ended[r] + listen < round_until[r] ? round_f_ended[r] + listen : round_until[r]))
+      wake=false
+      if [[ -n $(ws_after voice_wake "${round_f_started[r]}" "$to") ]]; then
+        wake=true
+        notes+=("a voice_wake came for the follow-up")
+      fi
+      ((gap < window_min_ms)) \
+        || to=$((round_f_end_early[r] + listen < round_until[r] ? round_f_end_early[r] + listen : round_until[r]))
+      onset_between "${round_f_end_early[r]}" "${round_f_ended[r]}" "$to"
+      rc=$?
+      if ((rc == 0)); then
+        answer=($((onset_low - round_f_ended[r])) $((onset_high - round_f_end_early[r])))
+      fi
+      if ((gap < window_min_ms)); then
+        if ((rc == 0)); then
+          notes+=("the voice answered the follow-up $(span_text "${answer[@]}") after it ended")
+        else
+          notes+=("no answer to the follow-up")
+        fi
+      elif ((rc == 0)); then
+        notes+=("a voice sound began $(span_text "${answer[@]}") after the follow-up ended")
+      fi
+      if [[ $wake == true ]]; then
+        follow_unknowns+=("$label: a voice_wake came for the follow-up, which holds no wake word, so its answer does not show the exchange still open")
+        ((gap >= window_min_ms)) || judged=false
+      elif ((gap < window_min_ms)); then
+        ((rc == 0)) || judged=false
+        if ((rc == 2)); then
+          follow_unknowns+=("$label: a sound starts $(span_text $((sound_on_early[maybe_sound] - round_f_ended[r])) $((sound_on[maybe_sound] - round_f_end_early[r]))) from the end of the follow-up, so whether the voice answered it after it ended is not known")
+        elif ((rc == 1 && recording_end_early < to)); then
+          follow_unknowns+=("$label: the recording shows the speaker only up to $((recording_end_early - round_f_ended[r])) ms after the follow-up ended, less than the $event_timeout s the voice has to answer it")
+        elif ((rc == 1)); then
+          follow_unknowns+=("$label: the voice did not answer a follow-up 7 s after its last word, so the 11 s rounds cannot show a closed window")
+        fi
+      elif ((rc == 0)); then
+        follow_fails+=("$label: heard as a follow-up 11 s after the voice's last word: a voice sound began $(span_text "${answer[@]}") after the follow-up ended")
+      elif ((round_f_ended[r] + listen > round_until[r])); then
+        follow_unknowns+=("$label: the next question began $((round_until[r] - round_f_ended[r])) ms after the follow-up ended, before the $listen ms the round listens")
+      else
+        onset_between "${round_f_end_early[r]}" "${round_f_ended[r]}" $((round_f_ended[r] + listen))
+        rc=$?
+        if ((rc == 1 && recording_end_early >= round_f_ended[r] + listen)); then
+          notes+=("no voice sound within $listen ms after the follow-up ended")
+        elif ((rc == 1)); then
+          follow_unknowns+=("$label: the recording shows the speaker only up to $((recording_end_early - round_f_ended[r])) ms after the follow-up ended, less than $listen ms")
+        else
+          follow_unknowns+=("$label: a sound starts $(span_text $((sound_on_early[maybe_sound] - round_f_ended[r])) $((sound_on[maybe_sound] - round_f_end_early[r]))) from the end of the follow-up, so whether it began within $listen ms of it is not known")
+        fi
+      fi
+      # The exchange's end, from the voice's last word before it.
+      read -r ee ee_reason < <(jq -r -n --argjson from "${round_q_started[r]}" --argjson to "${round_until[r]}" \
+        '[inputs | select(.event == "exchange_end" and .at >= $from and .at < $to)] | min_by(.at) // empty | "\(.at) \(.reason)"' <<<"$timing")
+      if [[ -n $ee ]]; then
+        j=$word_sound
+        while ((j + 1 < ${#sound_on[@]} && sound_on[j + 1] < ee)); do j=$((j + 1)); done
+        ended=($((ee - sound_off[j])) $((ee - sound_off_early[j])))
+        notes+=("exchange_end $(span_text "${ended[@]}") after the voice's last word (${ee_reason:-no reason})")
+      else
+        notes+=("exchange_end none")
+      fi
+      if [[ $logged == true && $judged == false ]]; then
+        notes+=("exchange_end not judged: the follow-up's words, not certainly answered, move it")
+      elif [[ $logged == true ]]; then
+        if [[ -z $ee ]]; then
+          follow_fails+=("$label: no exchange_end before the next question, $follow_up_listen_ms ms or more after the voice's last word: the exchange outlasted its 10 s window")
+        else
+          within "${ended[@]}" "$window_min_ms" "$window_max_ms"
+          case $? in
+            1) follow_fails+=("$label: exchange_end came $(span_text "${ended[@]}") after the voice's last word, outside $window_min_ms to $window_max_ms ms") ;;
+            2) follow_unknowns+=("$label: exchange_end came $(span_text "${ended[@]}") after the voice's last word, so whether it is within $window_min_ms to $window_max_ms ms is not known") ;;
+          esac
+          ((ended[0] < follow_ee_low)) && follow_ee_low=${ended[0]}
+          ((ended[1] > follow_ee_high)) && follow_ee_high=${ended[1]}
+        fi
+      fi
+      if [[ $logged == true ]]; then
+        if [[ -z $first_audio ]]; then
+          follow_unknowns+=("$label: no first_audio for the exchange in the voice timing log, so its lead on the answer cannot be read")
+        else
+          within "${lead[@]}" "$lead_min_ms" "$lead_max_ms"
+          case $? in
+            1) follow_fails+=("$label: first_audio came $(span_text "${lead[@]}") after the answer's onset on the loopback, outside $lead_min_ms to $lead_max_ms ms") ;;
+            2) follow_unknowns+=("$label: first_audio came $(span_text "${lead[@]}") after the answer's onset on the loopback, so whether it is within $lead_min_ms to $lead_max_ms ms is not known") ;;
+          esac
+          ((lead[0] < follow_lead_low)) && follow_lead_low=${lead[0]}
+          ((lead[1] > follow_lead_high)) && follow_lead_high=${lead[1]}
+        fi
+      fi
+    fi
+  fi
+  outcome=pass
+  ((${#follow_unknowns[@]} == unknowns)) || outcome=unknown
+  ((${#follow_fails[@]} == fails)) || outcome=fail
+  if ((${#notes[@]} > 0)); then
+    note "$label: $(printf '%s; ' "${notes[@]}" | sed 's/; $//')"
+  else
+    note "$label: ${round_state[r]}"
+  fi
+  round_json=$(jq -cn --argjson round $((r + 1)) --argjson gap "$gap" --arg outcome "$outcome" \
+    --argjson word "$(json_span "${word[@]}")" --argjson follow "$(json_span "${follow[@]}")" \
+    --argjson lead "$(json_span "${lead[@]}")" --argjson spoken "$(json_span "${spoken[@]}")" \
+    --argjson ended "$(json_span "${ended[@]}")" --arg reason "$ee_reason" \
+    --argjson answer "$(json_span "${answer[@]}")" --argjson question_wake "$question_wake" --argjson wake "$wake" \
+    '{round: $round, gap_ms: $gap, outcome: $outcome, last_word_after_question_ms: $word,
+      follow_up_after_last_word_ms: $follow, first_audio_lead_ms: $lead, voice_spoken_after_last_word_ms: $spoken,
+      exchange_end_after_last_word_ms: $ended, exchange_end_reason: (if $reason == "" then null else $reason end),
+      follow_up_answer_after_clip_ms: $answer, question_wake: $question_wake, follow_up_wake: $wake}')
+}
+
+# follow_up_verdicts ENGINE: stop the recording, read it whole at the loud level, and judge each round
+# (follow_up_round); then this voice's object of the JSON line and, when no round failed or was
+# UNKNOWN, its PASS lines.
+follow_up_verdicts() {
+  local engine=$1 r timing logged=false fails=${#follow_fails[@]} unknowns=${#follow_unknowns[@]} rounds=()
+  sleep 0.3
+  stop_recording
+  analyse_sounds loud "$recording" "$sample_rate" "$loud_magnitude" "$silence_seconds" 0 "$never_ms"
+  timing=$(timing_events) || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
+  jq -e -n 'any(inputs; .event == "exchange_end")' >/dev/null <<<"$timing" && logged=true
+  [[ $logged == true ]] || note "follow-up $engine: this build logs no exchange_end: the clips decide the window"
+  follow_ee_low=$never_ms follow_ee_high=$((-never_ms)) follow_lead_low=$never_ms follow_lead_high=$((-never_ms))
+  for r in "${!follow_up_gaps[@]}"; do
+    follow_up_round "$engine" "$r" "$logged" "$timing"
+    rounds+=("$round_json")
+  done
+  follow_engines+=("$(jq -cn --arg engine "$engine" --argjson logged "$logged" --argjson rounds "[$(IFS=,; printf '%s' "${rounds[*]}")]" \
+    '{engine: $engine, exchange_end_logged: $logged, rounds: $rounds}')")
+  ((${#follow_fails[@]} == fails && ${#follow_unknowns[@]} == unknowns)) || return 0
+  follow_passes+=("follow-up $engine: the voice answered both follow-ups 7 s after its last word, and neither 11 s after it")
+  [[ $logged == true ]] || return 0
+  follow_passes+=("follow-up $engine: exchange_end $(span_text "$follow_ee_low" "$follow_ee_high") after the voice's last word in every round, within $window_min_ms to $window_max_ms ms"
+    "follow-up $engine: first_audio $(span_text "$follow_lead_low" "$follow_lead_high") after the answer's onset in every round, within $lead_min_ms to $lead_max_ms ms")
+}
+
+# step_follow_up: the voice's first audio and the 10 s window of its exchange (R5), on the loopback with
+# the speaker recorded, as the exchange step runs, for each --engine as scripted runs them: an engine
+# this build refuses is UNKNOWN, and the step goes on to the next. Each voice runs four rounds
+# (follow_up_rounds), judged once its recording ends (follow_up_verdicts). The step prints every
+# number in one JSON line, then its FAIL lines, which come before any UNKNOWN, else its PASS and
+# UNKNOWN lines.
+step_follow_up() {
+  local engine
+  for engine in "${engines[@]}"; do
+    if ! start_unit_run "$loopback_mic" "$loopback_speaker" "$voice_on" "GHOST_WISPR_VOICE_ENGINE=$engine"; then
+      if [[ $voice_off_reason == *'not in this build'* ]]; then
+        printf 'UNKNOWN: follow-up %s: this build refuses voice.engine %s: %s\n' "$engine" "$engine" "$voice_off_reason"
+        step_unknown=true
+        continue
+      fi
+      fail "follow-up $engine: the meeting voice is off: $voice_off_reason"
+    fi
+    check_timing_log
+    start_recording "$speaker_capture" "$work_dir/speaker.$unit_runs.wav"
+    sleep "$idle_seconds"
+    follow_up_rounds "$engine"
+    follow_up_verdicts "$engine"
+  done
+  printf 'JSON: %s\n' "$(jq -cn --argjson engines "[$(IFS=,; printf '%s' "${follow_engines[*]}")]" '{step: "follow-up", engines: $engines}')"
+  if ((${#follow_fails[@]} > 0)); then
+    printf 'FAIL: %s\n' "${follow_fails[@]}"
+    exit 1
+  fi
+  ((${#follow_passes[@]} == 0)) || printf 'PASS: %s\n' "${follow_passes[@]}"
+  if ((${#follow_unknowns[@]} > 0)); then
+    printf 'UNKNOWN: %s\n' "${follow_unknowns[@]}"
+    step_unknown=true
+  fi
 }
 
 # step_wake_sound: verification c-wake-pi. Each call goes in with the Output closed (idle longer than
@@ -5730,7 +6285,7 @@ if [[ $restarts_unit == true ]]; then
   done
 fi
 grep -Eq '^Protocols:.* ws( |$)' <<<"$(curl --version)" || refuse 'this curl cannot subscribe to /ws: its Protocols line has no ws'
-for clip in "$question" "$go_ahead" "$second_question" "$never_mind" "$phrase" "$speech"; do
+for clip in "$question" "$follow_up" "$go_ahead" "$second_question" "$never_mind" "$phrase" "$speech"; do
   [[ -z $clip || -r $clip ]] || refuse "cannot read $clip"
 done
 if [[ $restarts_unit == true ]]; then
@@ -5790,6 +6345,7 @@ fi
 
 case $step in
   exchange) step_exchange ;;
+  follow-up) step_follow_up ;;
   joined) step_joined ;;
   ask-agent) step_ask_agent ;;
   write-acts) step_write_acts ;;

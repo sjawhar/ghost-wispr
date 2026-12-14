@@ -133,12 +133,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.conns <- conn
 }
 
-// Connection waits for the next client connection.
+// Connection waits for the next client connection. The test's cleanup closes
+// the server's side of it.
 func (s *Server) Connection(t testing.TB) *Conn {
 	t.Helper()
 	select {
 	case conn := <-s.conns:
-		t.Cleanup(func() { _ = conn.ws.Close() })
+		t.Cleanup(conn.closeServerSide)
 		return conn
 	case <-time.After(defaultWait):
 		t.Fatal("no connection reached the GPT-Live test server")
@@ -151,7 +152,7 @@ func (s *Server) RequireNoConnection(t testing.TB, wait time.Duration) {
 	t.Helper()
 	select {
 	case conn := <-s.conns:
-		_ = conn.ws.Close()
+		conn.closeServerSide()
 		t.Fatal("a client connected to the GPT-Live test server")
 	case <-time.After(wait):
 	}
@@ -164,6 +165,17 @@ type Conn struct {
 	events  chan ClientEvent
 	done    chan struct{}
 	writeMu sync.Mutex
+	// closed says the test closed the server's side (its cleanup, or Drop):
+	// a send after it, as a reply to the client's session.close racing the
+	// test's end, goes nowhere and is no error. Guarded by writeMu.
+	closed bool
+
+	streamMu  sync.Mutex
+	streaming bool
+	queued    []int16 // audio the stream sends next, then zeros (Stream)
+	unsent    int     // samples queued and not yet written to the socket
+	stop      chan struct{}
+	stopped   chan struct{}
 }
 
 func (c *Conn) read() {
@@ -315,16 +327,135 @@ func (c *Conn) InputTranscript(text string) {
 
 // OutputAudio gives a model audio delta to the client.
 func (c *Conn) OutputAudio(samples []int16) {
+	c.send(audioDelta(samples))
+}
+
+func audioDelta(samples []int16) map[string]any {
 	bytes := make([]byte, len(samples)*2)
 	for i, sample := range samples {
 		binary.LittleEndian.PutUint16(bytes[2*i:], uint16(sample))
 	}
-	c.send(map[string]any{"type": "session.output_audio.delta", "delta": base64.StdEncoding.EncodeToString(bytes)})
+	return map[string]any{"type": "session.output_audio.delta", "delta": base64.StdEncoding.EncodeToString(bytes)}
 }
 
-// OutputTranscript gives a model transcript delta to the client.
+// StreamDelta is how much audio one delta of the stream holds, and how often
+// the stream sends one: 100 ms, 2400 samples at 24 kHz, as GPT-Live's primary
+// connection does.
+const (
+	StreamDelta        = 100 * time.Millisecond
+	streamDeltaSamples = 2400
+)
+
+// Stream starts the stream mode: one 100 ms output audio delta every 100 ms,
+// as GPT-Live's primary connection sends from session.started until close,
+// silence as exact zeros. Each delta holds the next audio QueueAudio queued,
+// padded with zeros, or zeros when none is queued. It runs until StopStream,
+// the connection's end, or the test's end. Transcript and other events sent
+// meanwhile interleave with its deltas in the order they are sent.
+func (c *Conn) Stream(t testing.TB) {
+	t.Helper()
+	c.streamMu.Lock()
+	if c.streaming {
+		c.streamMu.Unlock()
+		t.Fatal("the GPT-Live test stream is already running")
+	}
+	c.streaming = true
+	c.stop, c.stopped = make(chan struct{}), make(chan struct{})
+	stop, stopped := c.stop, c.stopped
+	c.streamMu.Unlock()
+	t.Cleanup(c.StopStream)
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(StreamDelta)
+		defer ticker.Stop()
+		for {
+			delta, queued := c.nextDelta()
+			// The client may close the socket at any time: the stream ends
+			// with it, with no error.
+			c.writeMu.Lock()
+			err := c.ws.WriteJSON(audioDelta(delta))
+			c.writeMu.Unlock()
+			if err != nil {
+				return
+			}
+			c.streamMu.Lock()
+			c.unsent -= queued
+			c.streamMu.Unlock()
+			select {
+			case <-ticker.C:
+			case <-stop:
+				return
+			case <-c.done:
+				return
+			}
+		}
+	}()
+}
+
+// QueueAudio queues samples for the stream's next deltas (Stream).
+func (c *Conn) QueueAudio(samples []int16) {
+	c.streamMu.Lock()
+	defer c.streamMu.Unlock()
+	c.queued = append(c.queued, samples...)
+	c.unsent += len(samples)
+}
+
+// WaitSent waits until the stream has written every sample queued so far to
+// the socket, so that an event sent after it reaches the client after them.
+func (c *Conn) WaitSent(t testing.TB) {
+	t.Helper()
+	c.streamMu.Lock()
+	deadline := time.Now().Add(defaultWait + time.Duration(c.unsent/streamDeltaSamples+1)*StreamDelta)
+	c.streamMu.Unlock()
+	for {
+		c.streamMu.Lock()
+		unsent, streaming := c.unsent, c.streaming
+		c.streamMu.Unlock()
+		if unsent <= 0 {
+			return
+		}
+		if !streaming || time.Now().After(deadline) {
+			t.Fatalf("the GPT-Live test stream did not send %d queued samples", unsent)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// StopStream stops the stream mode and waits until it sends no more.
+func (c *Conn) StopStream() {
+	c.streamMu.Lock()
+	if !c.streaming {
+		c.streamMu.Unlock()
+		return
+	}
+	c.streaming = false
+	close(c.stop)
+	stopped := c.stopped
+	c.streamMu.Unlock()
+	<-stopped
+}
+
+// nextDelta is the stream's next delta, and how many queued samples it holds.
+func (c *Conn) nextDelta() ([]int16, int) {
+	c.streamMu.Lock()
+	defer c.streamMu.Unlock()
+	delta := make([]int16, streamDeltaSamples)
+	n := copy(delta, c.queued)
+	c.queued = c.queued[n:]
+	return delta, n
+}
+
+// OutputTranscript gives a model transcript delta to the client, with no
+// place on the session's timeline.
 func (c *Conn) OutputTranscript(text string) {
 	c.send(map[string]any{"type": "session.output_transcript.delta", "delta": text})
+}
+
+// OutputTranscriptAt gives a model transcript delta to the client as the wire
+// does: with its place on the session's timeline, startMS to endMS, and its
+// event_id.
+func (c *Conn) OutputTranscriptAt(text string, startMS, endMS int64, eventID string) {
+	c.send(map[string]any{"type": "session.output_transcript.delta", "delta": text, "start_ms": startMS, "end_ms": endMS, "event_id": eventID})
 }
 
 // SessionClosed confirms the session.close request.
@@ -343,9 +474,14 @@ func (c *Conn) Done() <-chan struct{} { return c.done }
 func (c *Conn) Events() <-chan ClientEvent { return c.events }
 
 // Drop ends the connection with no session.closed, as a lost connection does.
-func (c *Conn) Drop() {
+func (c *Conn) Drop() { c.closeServerSide() }
+
+// closeServerSide closes the server's side of the connection, after which a
+// send goes nowhere.
+func (c *Conn) closeServerSide() {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	c.closed = true
 	_ = c.ws.Close()
 }
 
@@ -370,6 +506,9 @@ func (c *Conn) responseEvent(delegationID string, event any) {
 func (c *Conn) send(event any) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.closed {
+		return
+	}
 	if err := c.ws.WriteJSON(event); err != nil {
 		c.t.Errorf("GPT-Live test server write: %v", err)
 	}

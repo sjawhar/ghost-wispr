@@ -8,14 +8,19 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
 
+// TestActSuppressionAndNextWakeBoundDeliveryAttribution runs on GPT-Live's
+// stream (one 100 ms delta every 100 ms, silence as zeros): each speech ends
+// 2 s after its last loud frame (D1), and the suppressed audio is all sent
+// before the hold barrier.
 func TestActSuppressionAndNextWakeBoundDeliveryAttribution(t *testing.T) {
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
+	conn.Stream(t)
 	conn.InputTranscript("question?")
 	waitEvent(t, conversation, voice.Heard)
 
 	conn.OutputTranscript("Before.")
-	conn.OutputAudio([]int16{1000, 1000})
+	conn.QueueAudio([]int16{1000, 1000})
 	waitEvent(t, conversation, voice.SpeechStarted)
 	before := waitEvent(t, conversation, voice.Said)
 	waitEvent(t, conversation, voice.SpeechEnded)
@@ -25,7 +30,8 @@ func TestActSuppressionAndNextWakeBoundDeliveryAttribution(t *testing.T) {
 	}
 	mode.HoldAudioMode(true, true)
 	conn.OutputTranscript("Suppressed.")
-	conn.OutputAudio([]int16{1000, 1000})
+	conn.QueueAudio([]int16{1000, 1000})
+	conn.WaitSent(t)
 	conn.InputTranscript("hold barrier")
 	deadline := time.After(time.Second)
 barrier:
@@ -45,14 +51,14 @@ barrier:
 	mode.HoldAudioMode(false, false)
 	conn.RequireQuiet(t, 150*time.Millisecond)
 	conn.OutputTranscript("Uncertain after hold.")
-	conn.OutputAudio([]int16{1000, 1000})
+	conn.QueueAudio([]int16{1000, 1000})
 	waitEvent(t, conversation, voice.SpeechStarted)
 	unknown := waitEvent(t, conversation, voice.Said)
 	waitEvent(t, conversation, voice.SpeechEnded)
 	mode.HoldAudioMode(true, false)
 	mode.HoldAudioMode(false, false)
 	conn.OutputTranscript("After wake.")
-	conn.OutputAudio([]int16{1000, 1000})
+	conn.QueueAudio([]int16{1000, 1000})
 	waitEvent(t, conversation, voice.SpeechStarted)
 	after := waitEvent(t, conversation, voice.Said)
 	waitEvent(t, conversation, voice.SpeechEnded)
@@ -105,14 +111,18 @@ func TestActDiscardDoesNotEraseAnEarlierPendingAnswer(t *testing.T) {
 	}
 }
 
+// TestAHeldAnswerDoesNotReuseItsEndedAcknowledgement runs on GPT-Live's
+// stream: the acknowledgement ends 2 s after its last loud frame (D1), and
+// the held answer's audio is sent before its response completes.
 func TestAHeldAnswerDoesNotReuseItsEndedAcknowledgement(t *testing.T) {
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
+	conn.Stream(t)
 	conn.InputTranscript("question?")
 	waitEvent(t, conversation, voice.Heard)
 	conn.DelegationCreated("work", "response")
 	conn.OutputTranscript("Let me look.")
-	conn.OutputAudio([]int16{1000, 1000})
+	conn.QueueAudio([]int16{1000, 1000})
 	ack := waitEvent(t, conversation, voice.SpeechStarted)
 	waitEvent(t, conversation, voice.Said)
 	waitEvent(t, conversation, voice.SpeechEnded)
@@ -125,7 +135,8 @@ func TestAHeldAnswerDoesNotReuseItsEndedAcknowledgement(t *testing.T) {
 	if answer.Uncertain {
 		t.Fatal("a pending late answer was marked dropped")
 	}
-	conn.OutputAudio([]int16{2000, 2000})
+	conn.QueueAudio([]int16{2000, 2000})
+	conn.WaitSent(t)
 	conn.ResponseCompleted("work")
 	eventually(t, "held answer completion", func() bool { return conversation.Pending() == 0 })
 	conversation.HoldAudio(false)
@@ -134,14 +145,17 @@ func TestAHeldAnswerDoesNotReuseItsEndedAcknowledgement(t *testing.T) {
 	assertSavedTexts(t, conversation, []string{"user:question?", "assistant:Let me look.", "assistant:The answer is ready."})
 }
 
+// TestAnAnswersTranscriptBeforeItsAudioDoesNotExtendTheAcknowledgement runs
+// on GPT-Live's stream: each speech ends 2 s after its last loud frame (D1).
 func TestAnAnswersTranscriptBeforeItsAudioDoesNotExtendTheAcknowledgement(t *testing.T) {
 	conversation, conn, _, _ := open(t, function("dispatch_read"))
 	defer closeConversation(t, conversation)
+	conn.Stream(t)
 	conn.InputTranscript("question?")
 	waitEvent(t, conversation, voice.Heard)
 	conn.DelegationCreated("work", "response")
 	conn.OutputTranscript("Let me look.")
-	conn.OutputAudio([]int16{1000, 1000})
+	conn.QueueAudio([]int16{1000, 1000})
 	ack := waitEvent(t, conversation, voice.SpeechStarted)
 	waitEvent(t, conversation, voice.Said)
 	waitEvent(t, conversation, voice.SpeechEnded)
@@ -165,7 +179,7 @@ barrier:
 			t.Fatal("answer transcript barrier was not delivered")
 		}
 	}
-	conn.OutputAudio([]int16{2000, 2000})
+	conn.QueueAudio([]int16{2000, 2000})
 	answer := waitEvent(t, conversation, voice.SpeechStarted)
 	said := waitEvent(t, conversation, voice.Said)
 	if answer.Speech == ack.Speech || said.Speech != answer.Speech || said.Text != "The answer is ready." {
@@ -211,15 +225,19 @@ func TestRoomSpeechAfterAHeldAnswerStartsStaysAfterTheAnswer(t *testing.T) {
 	}
 }
 
+// pendingAnswer opens a conversation on GPT-Live's stream whose
+// acknowledgement ended (D1: 2 s after its last loud frame) before its
+// response completed.
 func pendingAnswer(t *testing.T) (voice.Conversation, *gptlivetest.Conn, uint64) {
 	t.Helper()
 	conversation, conn, _, _ := open(t, function("dispatch_read"))
 	t.Cleanup(func() { closeConversation(t, conversation) })
+	conn.Stream(t)
 	conn.InputTranscript("question?")
 	waitEvent(t, conversation, voice.Heard)
 	conn.DelegationCreated("work", "response")
 	conn.OutputTranscript("Let me look.")
-	conn.OutputAudio([]int16{1000, 1000})
+	conn.QueueAudio([]int16{1000, 1000})
 	ack := waitEvent(t, conversation, voice.SpeechStarted)
 	waitEvent(t, conversation, voice.Said)
 	waitEvent(t, conversation, voice.SpeechEnded)
@@ -312,7 +330,7 @@ func TestPendingTranscriptStaysBeforeNewerRoomText(t *testing.T) {
 			var said []voice.TalkEvent
 			switch mode {
 			case "audio":
-				conn.OutputAudio([]int16{2000, 2000})
+				conn.QueueAudio([]int16{2000, 2000})
 				waitEvent(t, conversation, voice.SpeechStarted)
 				said = append(said, waitEvent(t, conversation, voice.Said), waitEvent(t, conversation, voice.Said))
 				waitEvent(t, conversation, voice.SpeechEnded)
@@ -331,16 +349,19 @@ func TestPendingTranscriptStaysBeforeNewerRoomText(t *testing.T) {
 	}
 }
 
+// TestCreationEventsDoNotBoundAnEndedSpeech runs on GPT-Live's stream: the
+// speech ends 2 s after its last loud frame (D1).
 func TestCreationEventsDoNotBoundAnEndedSpeech(t *testing.T) {
 	for _, creation := range []string{"delegation", "response"} {
 		t.Run(creation, func(t *testing.T) {
 			conversation, conn, _, _ := open(t)
 			defer closeConversation(t, conversation)
+			conn.Stream(t)
 			if creation == "response" {
 				conn.DelegationCreated("work", "response")
 			}
 			conn.OutputTranscript("The answer ")
-			conn.OutputAudio([]int16{1000, 1000})
+			conn.QueueAudio([]int16{1000, 1000})
 			started := waitEvent(t, conversation, voice.SpeechStarted)
 			waitEvent(t, conversation, voice.Said)
 			waitEvent(t, conversation, voice.SpeechEnded)
@@ -359,14 +380,19 @@ func TestCreationEventsDoNotBoundAnEndedSpeech(t *testing.T) {
 	}
 }
 
+// TestTerminalDuringAcknowledgementCannotReopenItsTranscriptAtSpeechEnd runs
+// on GPT-Live's stream: the acknowledgement's 2 s of audio, loud only in its
+// first frame, plays while its response completes, and it ends 2 s after that
+// frame (D1); the answer ends 2 s after its own last loud frame.
 func TestTerminalDuringAcknowledgementCannotReopenItsTranscriptAtSpeechEnd(t *testing.T) {
 	conversation, conn, _, _ := open(t, function("dispatch_read"))
 	defer closeConversation(t, conversation)
+	conn.Stream(t)
 	conn.DelegationCreated("work", "response")
 	conn.OutputTranscript("Let me look.")
 	ackAudio := make([]int16, 48000)
 	ackAudio[0] = 1000
-	conn.OutputAudio(ackAudio)
+	conn.QueueAudio(ackAudio)
 	ack := waitEvent(t, conversation, voice.SpeechStarted)
 	waitEvent(t, conversation, voice.Said)
 	conn.ResponseCompleted("work")
@@ -405,7 +431,7 @@ answerQueued:
 			t.Fatal("answer barrier was not delivered")
 		}
 	}
-	conn.OutputAudio([]int16{2000, 2000})
+	conn.QueueAudio([]int16{2000, 2000})
 	answer := waitEvent(t, conversation, voice.SpeechStarted)
 	said := waitEvent(t, conversation, voice.Said)
 	if answer.Speech == ack.Speech || said.Speech != answer.Speech || said.Text != "The answer is ready." {
@@ -415,15 +441,22 @@ answerQueued:
 	assertSavedTexts(t, conversation, []string{"assistant:Let me look.", "assistant:The answer is ready."})
 }
 
+// playingBoundedAcknowledgement opens a conversation on GPT-Live's stream
+// whose acknowledgement, 2 s of audio loud only in its first frame, is still
+// open (D1) when its response completes. It returns once the stream sent at
+// least two more deltas of the acknowledgement's quiet tail, as the wire does
+// between a response's end and the next text or audio: those deltas are no
+// answer's audio.
 func playingBoundedAcknowledgement(t *testing.T) (voice.Conversation, *gptlivetest.Conn, uint64) {
 	t.Helper()
 	conversation, conn, _, _ := open(t, function("dispatch_read"))
 	t.Cleanup(func() { closeConversation(t, conversation) })
+	conn.Stream(t)
 	conn.DelegationCreated("work", "response")
 	conn.OutputTranscript("Let me look.")
 	audio := make([]int16, 48000)
 	audio[0] = 1000
-	conn.OutputAudio(audio)
+	conn.QueueAudio(audio)
 	ack := waitEvent(t, conversation, voice.SpeechStarted)
 	waitEvent(t, conversation, voice.Said)
 	conn.ResponseCompleted("work")
@@ -437,6 +470,7 @@ func playingBoundedAcknowledgement(t *testing.T) (voice.Conversation, *gptlivete
 				t.Fatal("control: acknowledgement ended before its terminal event was handled")
 			}
 			if event.Kind == voice.Call && event.Call.ID == "terminal-barrier" {
+				time.Sleep(2*gptlivetest.StreamDelta + gptlivetest.StreamDelta/2)
 				return conversation, conn, ack.Speech
 			}
 		case <-deadline:
@@ -473,7 +507,7 @@ func TestBoundedPlayingAcknowledgementQueuesTextUntilAnswerAudio(t *testing.T) {
 	conn.OutputTranscript("The answer ")
 	requireAnswerPrefixQueued(t, conversation, conn)
 	assertSavedTexts(t, conversation, []string{"assistant:Let me look.", "assistant:The answer "})
-	conn.OutputAudio([]int16{2000, 2000})
+	conn.QueueAudio([]int16{2000, 2000})
 	prefix := waitEvent(t, conversation, voice.Said)
 	if prefix.Speech != ack || prefix.Text != "The answer " {
 		t.Fatalf("answer prefix = %+v, want the actual carrying speech %d", prefix, ack)
@@ -540,7 +574,8 @@ func TestHoldAfterBoundedPlayingAcknowledgementUsesFreshAnswerOwner(t *testing.T
 			if tc.delayedAudio {
 				time.Sleep(150 * time.Millisecond)
 			}
-			conn.OutputAudio([]int16{2000, 2000})
+			conn.QueueAudio([]int16{2000, 2000})
+			conn.WaitSent(t)
 			conn.OutputTranscript("is ready.")
 			suffix := waitEvent(t, conversation, voice.Said)
 			if suffix.Speech != answer || suffix.Text != "is ready." {

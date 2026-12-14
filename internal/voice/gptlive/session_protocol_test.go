@@ -14,9 +14,18 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
 
+// TestResponsesLifecycleKeepsDelegationPendingThroughContinuationAndSpeech
+// runs on GPT-Live's stream: the delegated speech stays open until 2 s after
+// its last loud frame (D1), and Pending falls at that end. The speech that
+// starts during the chained call's phase is that phase's; the continuation's
+// answer is its own loud audio after it is created, in the same speech. Only
+// voiced audio of the continuation's phase can be its answer (Sol's review of
+// #271, finding 2: TestAPlayingToolTailCarriesNoContinuation), so a
+// continuation with none keeps the delegation pending.
 func TestResponsesLifecycleKeepsDelegationPendingThroughContinuationAndSpeech(t *testing.T) {
 	conversation, conn, _, _ := open(t, function("dispatch_search"))
 	defer closeConversation(t, conversation)
+	conn.Stream(t)
 
 	conn.DelegationCreated("delegation-1", "response-1")
 	conn.ResponseCreated("delegation-1", "response-1")
@@ -42,11 +51,13 @@ func TestResponsesLifecycleKeepsDelegationPendingThroughContinuationAndSpeech(t 
 		t.Fatalf("chained Answer: %v", err)
 	}
 	conn.Expect(t, gptlivetest.ResponseItemCreate)
-	conn.OutputAudio([]int16{1000, 1000, 1000, 1000})
+	conn.QueueAudio([]int16{1000, 1000, 1000, 1000})
 	waitEvent(t, conversation, voice.SpeechStarted)
 	conn.ResponseCompleted("delegation-1")
 	conn.Expect(t, gptlivetest.ResponseCreate)
 	conn.ResponseCreated("delegation-1", "response-3")
+	conn.QueueAudio([]int16{3000, 3000, 3000, 3000})
+	conn.WaitSent(t)
 	conn.ResponseCompleted("delegation-1")
 	if got := conversation.Pending(); got != 1 {
 		t.Fatalf("Pending during delegated speech = %d, want 1", got)
@@ -254,14 +265,19 @@ func TestHeldSpeechEndsWithoutErrorAndKeepsItsText(t *testing.T) {
 	}
 }
 
+// TestConversationSavesWholeHeardAndSaidTurns runs on GPT-Live's stream: the
+// transcript's suffix comes after the audio, while the speech is open, and
+// the speech ends 2 s after its last loud frame (D1).
 func TestConversationSavesWholeHeardAndSaidTurns(t *testing.T) {
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
+	conn.Stream(t)
 
 	conn.InputTranscript("Wispr, ")
 	conn.InputTranscript("what changed?")
 	conn.OutputTranscript("The answer ")
-	conn.OutputAudio([]int16{1000, 1000, 1000, 1000})
+	conn.QueueAudio([]int16{1000, 1000, 1000, 1000})
+	conn.WaitSent(t)
 	conn.OutputTranscript("is ready.")
 	waitEvent(t, conversation, voice.Heard)
 	waitEvent(t, conversation, voice.SpeechStarted)

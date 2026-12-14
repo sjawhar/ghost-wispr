@@ -21,7 +21,9 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/wake/transcript"
 )
 
-const testWait = 3 * time.Second
+// testWait bounds each wait for an event. A speech ends 2 s after its last
+// loud frame (D1), so an event after a speech's end can take that long.
+const testWait = 5 * time.Second
 
 func TestMain(m *testing.M) { audiotest.Main(m) }
 
@@ -384,9 +386,13 @@ drainWake:
 	}
 }
 
+// TestAWebSearchOnlyDelegationCountsAsPending runs on GPT-Live's stream: the
+// answer's speech ends 2 s after its last loud frame (D1), and Pending falls
+// there.
 func TestAWebSearchOnlyDelegationCountsAsPending(t *testing.T) {
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
+	conn.Stream(t)
 
 	conn.DelegationCreated("delegation-1", "response-1")
 	eventually(t, "the delegation to become pending", func() bool { return conversation.Pending() == 1 })
@@ -396,7 +402,7 @@ func TestAWebSearchOnlyDelegationCountsAsPending(t *testing.T) {
 	if got := conversation.Pending(); got != 1 {
 		t.Fatalf("Pending after a web-only completion = %d, want 1 until its speech ends", got)
 	}
-	conn.OutputAudio([]int16{1000, 1000, 1000, 1000})
+	conn.QueueAudio([]int16{1000, 1000, 1000, 1000})
 	waitEvent(t, conversation, voice.SpeechStarted)
 	waitEvent(t, conversation, voice.SpeechEnded)
 	eventually(t, "web-only speech completion", func() bool { return conversation.Pending() == 0 })
@@ -468,11 +474,16 @@ func TestTheSeedKeepsHeldResultsWithinTheBound(t *testing.T) {
 	}
 }
 
+// TestTheOutputAndSaidEventsNameTheSameSpeech runs on GPT-Live's stream: the
+// transcript comes after the audio, while the speech is open, and the speech
+// ends 2 s after its last loud frame (D1).
 func TestTheOutputAndSaidEventsNameTheSameSpeech(t *testing.T) {
 	conversation, conn, _, _ := open(t)
 	defer closeConversation(t, conversation)
+	conn.Stream(t)
 
-	conn.OutputAudio([]int16{1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000})
+	conn.QueueAudio([]int16{1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000})
+	conn.WaitSent(t)
 	conn.OutputTranscript("The delegated answer is ready.")
 	started := waitEvent(t, conversation, voice.SpeechStarted)
 	said := waitEvent(t, conversation, voice.Said)
