@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
@@ -34,9 +35,10 @@ func TestTheDeepgramVoiceIsPerExchange(t *testing.T) {
 
 // TestAFunctionCallRequestRunsAndAnswers fails if a client-side
 // FunctionCallRequest does not become one Call event with the call's id,
-// name, arguments and recorder session, or if Answer does not send one
-// FunctionCallResponse with the call's id, name and result, and the
-// request's thought_signature, or answers a call twice or one it never had.
+// name, arguments as Deepgram sent them, empty ones too, and recorder
+// session, or if Answer does not send one FunctionCallResponse with the
+// call's id, name and result, and the request's thought_signature, or
+// answers a call twice or one it never had.
 func TestAFunctionCallRequestRunsAndAnswers(t *testing.T) {
 	o := open(t, s1Set...)
 	o.conn.FunctionCallRequest(
@@ -69,8 +71,8 @@ func TestAFunctionCallRequestRunsAndAnswers(t *testing.T) {
 	o.conn.RequireNone(t, dgagenttest.FunctionCallResponse, 200*time.Millisecond)
 
 	o.conn.FunctionCallRequest(dgagenttest.Call{ID: "fc_2", Name: "transcript", Arguments: "", ClientSide: true})
-	if e := waitEvent(t, o.conv, voice.Call); e.Call.ID != "fc_2" || string(e.Call.Args) != "{}" {
-		t.Fatalf("Call = %+v, want fc_2 with {} for its empty arguments", e.Call)
+	if e := waitEvent(t, o.conv, voice.Call); e.Call.ID != "fc_2" || string(e.Call.Args) != "" {
+		t.Fatalf("Call = %+v, want fc_2 with its empty arguments as sent", e.Call)
 	}
 	if err := o.conv.Answer(t.Context(), "fc_2", tools.Result{Output: `{"ok":true}`}); err != nil {
 		t.Fatal(err)
@@ -112,6 +114,15 @@ func responseError(t *testing.T, r *dgagenttest.Response) string {
 	return content.Error
 }
 
+// wireBarrier has Deepgram call a function the session was not given, which
+// the session answers at once: every message Deepgram sent before the call
+// has been handled once the answer comes.
+func wireBarrier(t *testing.T, o *opened) {
+	t.Helper()
+	o.conn.FunctionCallRequest(dgagenttest.Call{ID: "fc_barrier", Name: "not_declared", Arguments: `{}`, ClientSide: true})
+	o.conn.ExpectResponse(t)
+}
+
 // noEvent fails if conv sends an event of kind within d.
 func noEvent(t *testing.T, conv voice.Conversation, kind voice.TalkEventKind, d time.Duration) {
 	t.Helper()
@@ -144,14 +155,21 @@ func TestAnUndeclaredFunctionIsAnsweredWithAnError(t *testing.T) {
 	}
 }
 
-// TestBadArgumentsAnswerWithAnError fails if a call whose arguments are not
-// JSON reaches the loop, or leaves Deepgram without an answer.
-func TestBadArgumentsAnswerWithAnError(t *testing.T) {
-	o := open(t, s1Set...)
-	o.conn.FunctionCallRequest(dgagenttest.Call{ID: "fc_b", Name: "dispatch_read", Arguments: `{"query":`, ClientSide: true})
-	r := o.conn.ExpectResponse(t)
-	responseError(t, &r)
-	noEvent(t, o.conv, voice.Call, 200*time.Millisecond)
+// TestBadArgumentsReachTheLoopAsSent fails if the session answers a call to
+// a function it was given whose arguments are not JSON, or are empty, or
+// hands the loop other arguments than Deepgram sent. The function set
+// refuses the call and records a write with its arguments (tools.Set.Run),
+// as it does GPT-Live's.
+func TestBadArgumentsReachTheLoopAsSent(t *testing.T) {
+	o := open(t, s4Set...)
+	for i, arguments := range []string{` {"issue":"SMOKE-1","body":"fragment`, ""} {
+		id := fmt.Sprintf("fc_bad%d", i)
+		o.conn.FunctionCallRequest(dgagenttest.Call{ID: id, Name: "comment", Arguments: arguments, ClientSide: true})
+		if e := waitEvent(t, o.conv, voice.Call); e.Call.ID != id || string(e.Call.Args) != arguments {
+			t.Fatalf("Call = %+v, want %s with its arguments %q as sent", e.Call, id, arguments)
+		}
+	}
+	o.conn.RequireNone(t, dgagenttest.FunctionCallResponse, 200*time.Millisecond)
 }
 
 // TestFunctionCallsAreLoggedAtArrivalWithoutArguments fails if a function
@@ -541,6 +559,132 @@ func TestAnActsHoldDropsTheAgentsWords(t *testing.T) {
 		if strings.Contains(turn.Text, "I will write that.") || strings.Contains(turn.Text, "It is done.") {
 			t.Fatalf("Saved() keeps words the room did not hear: %+v", o.conv.Saved())
 		}
+	}
+}
+
+// TestAnActsCutStaysUncertainAfterItsAudioDone fails if the words of a reply
+// an act's hold cut, which come once the hold has ended, are reported
+// certain or saved, when they come after the reply's AgentAudioDone as when
+// they come before it; or if the room's next reply, after its turn, is not
+// a certain reply of its own. The words before AgentAudioDone are the
+// control, which passed at 2dc8d02b (Sol's review of PR #270, finding 1).
+func TestAnActsCutStaysUncertainAfterItsAudioDone(t *testing.T) {
+	for _, done := range []bool{false, true} {
+		name := "words before AgentAudioDone"
+		if done {
+			name = "AgentAudioDone before the words"
+		}
+		t.Run(name, func(t *testing.T) {
+			o := open(t, s1Set...)
+			mode := o.conv.(voice.AudioHoldMode)
+			o.conn.ConversationText("assistant", "The answer begins.")
+			waitEvent(t, o.conv, voice.Said)
+			o.conn.Audio(tone(2*time.Second, 3000))
+			waitEvent(t, o.conv, voice.SpeechStarted)
+			mode.HoldAudioMode(true, true)
+			waitEvent(t, o.conv, voice.SpeechUncertain)
+			if done {
+				o.conn.AgentAudioDone()
+			}
+			wireBarrier(t, o)
+			mode.HoldAudioMode(false, false)
+			o.conn.ConversationText("assistant", "The withheld remainder.")
+			rest := waitEvent(t, o.conv, voice.Said)
+			if !rest.Uncertain {
+				t.Fatalf("the cut reply's rest = %+v, want it uncertain", rest)
+			}
+			if !done {
+				o.conn.AgentAudioDone()
+			}
+			for _, turn := range o.conv.Saved() {
+				if strings.Contains(turn.Text, "The withheld remainder.") {
+					t.Fatalf("Saved() keeps the cut reply's rest: %+v", o.conv.Saved())
+				}
+			}
+			o.conn.ConversationText("user", "And next?")
+			waitEvent(t, o.conv, voice.Heard)
+			o.conn.ConversationText("assistant", "The next reply.")
+			next := waitEvent(t, o.conv, voice.Said)
+			if next.Uncertain || next.Speech == rest.Speech || next.Text != "The next reply." {
+				t.Fatalf("the next reply's Said = %+v, want it certain on a speech of its own", next)
+			}
+			o.conn.Audio(tone(60*time.Millisecond, 2000))
+			if e := waitEvent(t, o.conv, voice.SpeechStarted); e.Speech != next.Speech {
+				t.Fatalf("SpeechStarted = %+v, want the next reply %d", e, next.Speech)
+			}
+		})
+	}
+}
+
+// answerCall has Deepgram call dispatch_read as id, and answers it.
+func answerCall(t *testing.T, o *opened, id string) {
+	t.Helper()
+	o.conn.FunctionCallRequest(dgagenttest.Call{ID: id, Name: "dispatch_read", Arguments: `{}`, ClientSide: true})
+	waitEvent(t, o.conv, voice.Call)
+	if err := o.conv.Answer(t.Context(), id, tools.Result{Output: `{}`}); err != nil {
+		t.Fatal(err)
+	}
+	o.conn.ExpectResponse(t)
+}
+
+// TestAnActsCutLeavesTheNextSessionsSeed fails if the words of a reply an
+// act's hold cut stay in Saved, and so in the next session's History as
+// words the room heard; or if the cut takes out words the room heard, or a
+// result the loop held, which Saved joins with the cut reply's words in one
+// turn of the agent's. The reply played whole is the control: its words
+// stay (Sol's review of PR #270, finding 2; GPT-Live's
+// TestActHoldMarksInterruptedSpeechUncertainAndForgetsItsHistory).
+func TestAnActsCutLeavesTheNextSessionsSeed(t *testing.T) {
+	const heard, held, cut = "Let me check.", "It is in review.", "The requested deployment has definitely completed."
+	for _, cutting := range []bool{false, true} {
+		name := "played whole"
+		if cutting {
+			name = "cut by an act"
+		}
+		t.Run(name, func(t *testing.T) {
+			o := open(t, s1Set...)
+			speak(o.conn, heard, 60*time.Millisecond, 2000)
+			waitEvent(t, o.conv, voice.SpeechEnded)
+			// An answer the loop holds: a result the room has not heard.
+			o.conv.HoldAudio(true)
+			answerCall(t, o, "fc_held")
+			speak(o.conn, held, 60*time.Millisecond, 2000)
+			waitEvent(t, o.conv, voice.Said)
+			o.conv.HoldAudio(false)
+			answerCall(t, o, "fc_cut")
+			o.conn.ConversationText("assistant", cut)
+			said := waitEvent(t, o.conv, voice.Said)
+			d := 60 * time.Millisecond
+			if cutting {
+				d = 2 * time.Second
+			}
+			o.conn.Audio(tone(d, 3000))
+			if e := waitEvent(t, o.conv, voice.SpeechStarted); e.Speech != said.Speech {
+				t.Fatalf("SpeechStarted = %+v, want the reply %d", e, said.Speech)
+			}
+			if cutting {
+				o.conv.(voice.AudioHoldMode).HoldAudioMode(true, true)
+				if e := waitEvent(t, o.conv, voice.SpeechUncertain); e.Speech != said.Speech {
+					t.Fatalf("SpeechUncertain = %+v, want the cut reply %d", e, said.Speech)
+				}
+			} else {
+				waitEvent(t, o.conv, voice.SpeechEnded)
+				o.conn.AgentAudioDone()
+				wireBarrier(t, o)
+			}
+			saved := o.conv.Saved()
+			next := openWith(t, Config{}, voice.Start{SessionID: "next-seed", Seed: voice.Seed{Turns: saved}})
+			var history strings.Builder
+			for _, m := range next.settings.Agent.Context.Messages {
+				history.WriteString(m.Content + "\n")
+			}
+			if !strings.Contains(history.String(), heard) || !strings.Contains(history.String(), held) {
+				t.Fatalf("the next session's History lost words the room heard or a held result: %+v", saved)
+			}
+			if strings.Contains(history.String(), cut) == cutting {
+				t.Fatalf("cut=%v, and the next session's History holds the reply: %v; Saved() = %+v", cutting, !cutting, saved)
+			}
+		})
 	}
 }
 

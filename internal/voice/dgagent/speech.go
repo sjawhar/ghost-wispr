@@ -39,7 +39,7 @@ var speechIDs atomic.Uint64
 type speech struct {
 	id      uint64
 	dropped bool // its audio does not play: held, cut, or closed (session.mu)
-	ended   bool // Deepgram's AgentAudioDone ended its audio (session.mu)
+	ended   bool // Deepgram's AgentAudioDone ended its audio, or that of the held reply it goes on with (session.mu)
 	said    bool // a Said event carried its words (session.mu)
 	// uncertain says the room may not have heard its words: an act's hold
 	// cut it, or it began while one lasted (HoldAudioMode). Its Said events
@@ -114,13 +114,11 @@ func (s *session) agentAudio(pcm []byte) {
 		signal(s.wake)
 	}
 	s.mu.Unlock()
-	for _, sp := range stopped {
-		s.stopSpeech(sp)
-	}
+	s.stopSpeeches(stopped)
 }
 
 // dropLocked stops sp's audio, played or waiting, and returns it to stop
-// with stopSpeech once s.mu is released; nil when it was already dropped.
+// with stopSpeeches once s.mu is released; nil when it was already dropped.
 // s.mu is held.
 func (s *session) dropLocked(sp *speech) []*speech {
 	if sp.dropped {
@@ -149,27 +147,36 @@ func (s *session) dropAllLocked() []*speech {
 	return stopped
 }
 
-// stopSpeech ends a dropped speech's writes, and cuts what of it the
-// Output still holds; it reports whether audio of it was cut before it
-// played. A speech the Output has all taken is left alone: another
-// conversation's speech may play on the voice input now.
-func (s *session) stopSpeech(sp *speech) bool {
-	sp.stop()
-	s.mu.Lock()
-	pb := sp.pb
-	s.mu.Unlock()
-	if pb == nil {
-		return false
+// stopSpeeches ends dropped speeches' writes, and cuts what of them the
+// Output still holds; it reports, for each, whether audio of it was cut
+// before it played. Each is judged before the Cancel, which cuts every
+// speech of the voice input at once. Speeches the Output has all taken are
+// left alone: another conversation's speech may play on the voice input
+// now.
+func (s *session) stopSpeeches(stopped []*speech) []bool {
+	for _, sp := range stopped {
+		sp.stop()
 	}
-	sp.writeMu.Lock()
-	written := sp.written
-	sp.writeMu.Unlock()
-	_, played, ended := pb.SpeechProgress()
-	if ended || time.Duration(written)*time.Second/OutputRate <= played {
-		return false
+	cut := make([]bool, len(stopped))
+	cancel := false
+	for i, sp := range stopped {
+		s.mu.Lock()
+		pb := sp.pb
+		s.mu.Unlock()
+		if pb == nil {
+			continue
+		}
+		sp.writeMu.Lock()
+		written := sp.written
+		sp.writeMu.Unlock()
+		_, played, ended := pb.SpeechProgress()
+		cut[i] = !ended && time.Duration(written)*time.Second/OutputRate > played
+		cancel = cancel || cut[i]
 	}
-	s.out.Cancel(audio.InputVoice)
-	return true
+	if cancel {
+		s.out.Cancel(audio.InputVoice)
+	}
+	return cut
 }
 
 // HoldAudio is HoldAudioMode for a hold that keeps the agent's words: the
@@ -185,10 +192,13 @@ func (s *session) HoldAudio(hold bool) { s.HoldAudioMode(hold, false) }
 // With discard, the hold of an act's read-back and cancel window
 // (voice.AudioHoldMode), the agent's words are dropped as well: none is
 // reported or saved while it lasts, as GPT-Live drops its own. A reply its
-// start cuts before all its audio played, or whose words were reported with
-// none of its audio begun, is reported uncertain (voice.SpeechUncertain). A
-// reply begun while it lasts, or going on with one it cut, has uncertain
-// words: they are reported uncertain and not saved.
+// start cuts is reported uncertain (voice.SpeechUncertain), and its words
+// leave Saved: one with audio not yet played, one whose words were reported
+// with none of its audio begun, and the reply that takes the agent's audio
+// before its AgentAudioDone, the rest of whose audio may still come, though
+// the speaker played all it had. A reply begun while it lasts, or going on
+// with one it cut, has uncertain words: they are reported uncertain and not
+// saved.
 func (s *session) HoldAudioMode(hold, discard bool) {
 	s.mu.Lock()
 	if s.ended {
@@ -199,11 +209,15 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 	entering := hold && discard && !s.discard
 	s.ready, s.hold, s.discard = true, hold, hold && discard
 	var stopped []*speech
-	var reported []bool // whether stopped[i]'s words were reported, and none of its audio began
+	var reported []bool // whether stopped[i]'s words were reported, and the hold drops audio of it still to come
 	if hold {
+		taking := s.current // the reply the agent's next audio goes to (agentAudio)
+		if s.newAudio {
+			taking = nil
+		}
 		stopped = s.dropAllLocked()
 		for _, sp := range stopped {
-			reported = append(reported, sp.said && sp.pb == nil)
+			reported = append(reported, sp.said && (sp.pb == nil || sp == taking))
 		}
 		if s.current != nil {
 			s.newWords = true
@@ -215,13 +229,22 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 		go s.play()
 	}
 	s.mu.Unlock()
+	cut := s.stopSpeeches(stopped)
+	if !entering {
+		return
+	}
+	var uncertain []uint64
+	s.mu.Lock()
 	for i, sp := range stopped {
-		if cut := s.stopSpeech(sp); entering && (cut || reported[i]) {
-			s.mu.Lock()
+		if cut[i] || reported[i] {
 			sp.uncertain = true
-			s.mu.Unlock()
-			s.emit(&voice.TalkEvent{Kind: voice.SpeechUncertain, Speech: sp.id, At: time.Now()})
+			s.forgetLocked(sp)
+			uncertain = append(uncertain, sp.id)
 		}
+	}
+	s.mu.Unlock()
+	for _, id := range uncertain {
+		s.emit(&voice.TalkEvent{Kind: voice.SpeechUncertain, Speech: id, At: time.Now()})
 	}
 }
 

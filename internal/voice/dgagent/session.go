@@ -71,8 +71,8 @@ type session struct {
 	queued     int          // bytes in queue
 	wake       chan struct{}
 	calls      map[string]*call
-	saved      []voice.SeedTurn
-	seedTurns  int // how many of saved are the seed's
+	saved      []savedTurn // the seed's turns, then the session's (Saved)
+	seedTurns  int         // how many of saved are the seed's
 	warnedRate bool
 	// newWords says the next words of the agent's begin a reply of their
 	// own: a call's answer went to Deepgram, or the loop held the audio of
@@ -133,11 +133,14 @@ func start(parent context.Context, cfg *Config, conn *websocket.Conn, st *voice.
 		cancel:     cancel,
 		wake:       make(chan struct{}, 1),
 		calls:      make(map[string]*call),
-		saved:      append([]voice.SeedTurn(nil), st.Seed.Turns...),
+		saved:      make([]savedTurn, len(st.Seed.Turns)),
 		seedTurns:  len(st.Seed.Turns),
 		context:    used,
 		eventWake:  make(chan struct{}, 1),
 		events:     make(chan voice.TalkEvent, 64),
+	}
+	for i := range st.Seed.Turns {
+		s.saved[i].SeedTurn = st.Seed.Turns[i]
 	}
 	s.removeSpeech = st.Out.OnSpeech(s.onSpeech)
 	s.workers.Add(3) // before anything can Close the session and wait for them
@@ -209,8 +212,8 @@ const fullMessage = "an update does not fit the context Deepgram holds; the next
 // its saved conversation, once: Envoy delivers a reply again until it is
 // taken. s.mu is held.
 func (s *session) noteLocked(text string, at time.Time) {
-	if !slices.ContainsFunc(s.saved[s.seedTurns:], func(t voice.SeedTurn) bool { return t.Role == noteRole && t.Text == text }) {
-		s.saved = append(s.saved, voice.SeedTurn{Role: noteRole, Text: text, At: at})
+	if !slices.ContainsFunc(s.saved[s.seedTurns:], func(t savedTurn) bool { return t.Role == noteRole && t.Text == text }) {
+		s.saved = append(s.saved, savedTurn{SeedTurn: voice.SeedTurn{Role: noteRole, Text: text, At: at}})
 	}
 }
 
@@ -270,20 +273,46 @@ func (s *session) Pending() int {
 // Saved is the conversation so far: the seed's turns, then what Deepgram
 // heard the room say and what the agent said, a turn of each role at a time,
 // and a note (noteRole) of each update the session could not send (Context).
+// A reply an act's hold cut is not in it (HoldAudioMode).
 func (s *session) Saved() []voice.SeedTurn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]voice.SeedTurn(nil), s.saved...)
+	out := make([]voice.SeedTurn, 0, len(s.saved))
+	for i := range s.saved {
+		t := s.saved[i].SeedTurn
+		if n := len(out); i > s.seedTurns && t.Role != noteRole && out[n-1].Role == t.Role {
+			out[n-1].Text += " " + t.Text
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
 }
 
-// saveLocked adds text to the saved conversation: to the session's last
-// turn when it is role's, else as a turn of its own. s.mu is held.
-func (s *session) saveLocked(role, text string, at time.Time) {
-	if n := len(s.saved); n > s.seedTurns && s.saved[n-1].Role == role {
+// savedTurn is a turn of the saved conversation, and the reply whose words
+// it holds: the agent's words are saved a reply at a time, so that an act's
+// hold that cuts a reply takes out its words alone (forgetLocked). Saved
+// joins the turns of a role that follow each other.
+type savedTurn struct {
+	voice.SeedTurn
+	speech *speech // nil for the room's words and the notes
+}
+
+// saveLocked adds text, the room's words or those of reply sp, to the saved
+// conversation: to the session's last turn when it is role's and sp's, else
+// as a turn of its own. s.mu is held.
+func (s *session) saveLocked(role, text string, at time.Time, sp *speech) {
+	if n := len(s.saved); n > s.seedTurns && s.saved[n-1].Role == role && s.saved[n-1].speech == sp {
 		s.saved[n-1].Text += " " + text
 		return
 	}
-	s.saved = append(s.saved, voice.SeedTurn{Role: role, Text: text, At: at})
+	s.saved = append(s.saved, savedTurn{SeedTurn: voice.SeedTurn{Role: role, Text: text, At: at}, speech: sp})
+}
+
+// forgetLocked takes the words of reply sp out of the saved conversation:
+// the room may not have heard them. s.mu is held.
+func (s *session) forgetLocked(sp *speech) {
+	s.saved = slices.DeleteFunc(s.saved, func(t savedTurn) bool { return t.speech == sp })
 }
 
 // Close ends the session: the socket closes at once, the agent's speech
@@ -321,9 +350,7 @@ func (s *session) finish(cause error) {
 				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(20*time.Millisecond))
 		}
 		s.abort()
-		for _, sp := range stopped {
-			s.stopSpeech(sp)
-		}
+		s.stopSpeeches(stopped)
 		s.removeSpeech()
 		s.mu.Lock()
 		unlink := s.unlink
@@ -509,7 +536,7 @@ func (s *session) heard(text string) {
 		s.cut, s.current = false, nil
 	}
 	s.last = nil
-	s.saveLocked("user", text, now)
+	s.saveLocked("user", text, now, nil)
 	s.mu.Unlock()
 	s.emit(&voice.TalkEvent{Kind: voice.Heard, Text: text, At: now})
 }
@@ -517,7 +544,8 @@ func (s *session) heard(text string) {
 // said takes words of the agent's: those of the reply whose audio comes
 // now, else the late words of the reply that ended last, else the first of
 // a reply whose audio has not come; after a call's answer, or once the loop
-// held the reply under way, the first of a reply of their own (newWords).
+// held the reply under way, the first of a reply of their own (newWords),
+// which goes on with the held reply, though its AgentAudioDone came since.
 // Answered calls note them. While an act's hold lasts they are dropped, and
 // the rest of their reply is uncertain (HoldAudioMode).
 func (s *session) said(text string) {
@@ -538,11 +566,20 @@ func (s *session) said(text string) {
 	case s.newWords && !s.cut:
 		// After a hold with no answer since, the words go on with the held
 		// reply, whose audio stays dropped; after an answer, they begin it.
-		var held *speech
-		if !s.newAudio && sp != nil && sp.dropped {
-			held = sp
+		held := sp
+		if held == nil {
+			held = s.last
+		}
+		if s.newAudio || held == nil || !held.dropped {
+			held = nil
 		}
 		sp = s.newReplyLocked(held)
+		if held != nil && held.ended {
+			// The held reply's audio has all come: the words are the last
+			// reply's, and the agent's next audio begins a reply of its own.
+			sp.ended = true
+			s.current, s.last = nil, sp
+		}
 	case sp != nil:
 	case s.last != nil:
 		sp = s.last
@@ -563,7 +600,7 @@ func (s *session) said(text string) {
 	uncertain := sp.uncertain
 	if !uncertain {
 		// An uncertain reply's words stay out of the next session's seed.
-		s.saveLocked("assistant", text, now)
+		s.saveLocked("assistant", text, now, sp)
 	}
 	// Deepgram reports a reply a sentence at a time, with no space between
 	// them, and the loop joins a speech's Said events as they come.
@@ -614,32 +651,24 @@ func (s *session) userSpoke() {
 	}
 	stopped := s.dropAllLocked()
 	s.mu.Unlock()
-	for _, sp := range stopped {
-		s.stopSpeech(sp)
-	}
+	s.stopSpeeches(stopped)
 }
 
 // callRequested takes one client-side function of a FunctionCallRequest: a
-// call the loop runs, or, for a function the session was not given or
-// arguments that are not JSON, an error answered at once. Each call is logged
-// at its arrival with its name, never its arguments, as GPT-Live's are. A call
-// whose id repeats one still running is a call of its own to the loop, so the
-// function set's guard refuses it (tools.Set.Run).
+// call the loop runs, with its arguments as Deepgram sent them, or, for a
+// function the session was not given, an error answered at once. Arguments
+// that are not JSON, or none, go to the loop too, as GPT-Live's do: the
+// function set refuses the call, and records a write with them
+// (tools.Set.Run). Each call is logged at its arrival with its name, never
+// its arguments, as GPT-Live's are. A call whose id repeats one still
+// running is a call of its own to the loop, so the function set's guard
+// refuses it.
 func (s *session) callRequested(f *functionCall) {
 	now := time.Now()
 	s.log.Info("dgagent function call", "name", plain(f.Name), "at", now)
-	args := json.RawMessage(f.Arguments)
-	if strings.TrimSpace(f.Arguments) == "" {
-		args = json.RawMessage("{}")
-	}
-	switch {
-	case !s.functions[f.Name]:
+	if !s.functions[f.Name] {
 		s.log.Warn("Deepgram called a function the session does not declare", "call_id", plainID(f.ID), "function", plain(f.Name))
 		go s.respondError(*f, "there is no function "+f.Name)
-		return
-	case !json.Valid(args):
-		s.log.Warn("function call arguments are not JSON", "call_id", plainID(f.ID), "function", plain(f.Name))
-		go s.respondError(*f, "the arguments were not JSON")
 		return
 	}
 	s.mu.Lock()
@@ -651,7 +680,7 @@ func (s *session) callRequested(f *functionCall) {
 	s.mu.Unlock()
 	s.emit(&voice.TalkEvent{
 		Kind: voice.Call, CallID: f.ID, At: now,
-		Call: tools.Call{ID: f.ID, Name: f.Name, Args: args, SessionID: s.sessionID, At: now},
+		Call: tools.Call{ID: f.ID, Name: f.Name, Args: json.RawMessage(f.Arguments), SessionID: s.sessionID, At: now},
 	})
 }
 

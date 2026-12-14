@@ -756,8 +756,9 @@ Say "cancel" in that window to stop it. Model audio is held during the window; t
 still speak. The voice record omits text suppressed during the hold. With voice B, until a wake
 opens the next exchange, it lists model text separately as "not confirmed heard". GPT-Live does
 not identify which audio belongs to each text fragment, so the heard record can omit words the
-room heard. With voice C, it lists as "not confirmed heard" the reply the hold cut and the rest
-of that reply after the window.
+room heard. With voice C, it lists as "not confirmed heard" each reply the hold cut, including a
+reply whose audio Deepgram had not finished sending, and the rest of that reply after the window.
+The next exchange's voice session does not receive those replies as conversation history.
 A pause or light hold cancels a waiting write without speaking.
 After a write Wispr says its key. If Dispatch refuses the write, Wispr says it could not write
 and plays the error sound; if Wispr cannot say the read-back, it writes nothing, plays the error

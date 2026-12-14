@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 	"unicode/utf8"
 
@@ -17,6 +20,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/dispatch"
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
+	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/dgagent"
@@ -830,5 +834,74 @@ func TestTheReadBackIsOurAudioAndTheAgentsIsDropped(t *testing.T) {
 	}
 	if row := r.saidRow("I will write that comment."); row != nil && row.Status != storage.VoiceDeliveryUnknown {
 		t.Fatalf("words the room never heard are recorded heard: %+v", row)
+	}
+}
+
+// TestRefusedWriteArgumentsReachTheRecordAsSent fails if a write's arguments,
+// as the model sent them, do not reach the function set, which refuses the
+// write and records it with them, in SQLite and in the voice record's API:
+// malformed JSON and empty arguments, as GPT-Live's do
+// (internal/voice/record_arguments_gptlive_test.go). The JSON object that
+// lacks the comment's body is the control: its refusal reached the record at
+// 2dc8d02b, so the check reads refused writes at all (Sol's review of PR
+// #270, finding 5).
+func TestRefusedWriteArgumentsReachTheRecordAsSent(t *testing.T) {
+	for _, tc := range []struct{ name, arguments string }{
+		{"control: JSON without the body", ` {"issue":"SMOKE-1"} `},
+		{"malformed JSON", ` {"issue":"SMOKE-1","body":"fragment`},
+		{"empty", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "arguments.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			if err := store.CreateSession("sess-1", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			set := tools.New(&tools.Config{Store: store, Writer: &integrationWriter{writes: make(chan struct{}, 1)}})
+			r := newIntegrationRig(t, set)
+			c := r.wake("write a comment")
+			c.FunctionCallRequest(dgagenttest.Call{ID: "fc_arguments", Name: "comment", Arguments: tc.arguments, ClientSide: true})
+			integrationEventually(t, "the refusal", func() bool { return c.has(dgagenttest.FunctionCallResponse, "fc_arguments") })
+			rows, err := store.VoiceItems("sess-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			writes := slices.DeleteFunc(rows, func(row storage.VoiceItem) bool { return row.Kind != "write" })
+			if len(writes) != 1 || writes[0].Arguments == nil || *writes[0].Arguments != tc.arguments || writes[0].Status != string(tools.StatusRefused) {
+				t.Fatalf("SQLite writes = %+v, want one refused with the arguments %q", writes, tc.arguments)
+			}
+			handler, err := server.Handler(fstest.MapFS{"index.html": {Data: []byte("test")}}, server.NewHub(), store, &server.ControlHooks{}, "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := httptest.NewRequest(http.MethodGet, "/api/sessions/sess-1/voice-record", http.NoBody)
+			request.RemoteAddr = "127.0.0.1:1234"
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			var page []struct {
+				Writes []struct {
+					Arguments *string `json:"arguments"`
+					Status    string  `json:"status"`
+				} `json:"writes"`
+			}
+			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &page) != nil {
+				t.Fatalf("API = %d %s", response.Code, response.Body.String())
+			}
+			n := 0
+			for _, exchange := range page {
+				for _, w := range exchange.Writes {
+					n++
+					if w.Arguments == nil || *w.Arguments != tc.arguments || w.Status != string(tools.StatusRefused) {
+						t.Fatalf("API write = %+v, want refused with the arguments %q", w, tc.arguments)
+					}
+				}
+			}
+			if n != 1 {
+				t.Fatalf("API writes = %d, want 1: %s", n, response.Body.String())
+			}
+		})
 	}
 }

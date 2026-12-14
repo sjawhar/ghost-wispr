@@ -573,6 +573,132 @@ func TestAHeldReplyStaysDroppedAfterTheHold(t *testing.T) {
 	}
 }
 
+// uncertainThrough returns the speeches reported uncertain until the room's
+// turn it has Deepgram send comes back: every event before the turn is read,
+// so no event is taken as absent from a sleep.
+func uncertainThrough(t *testing.T, o *opened) map[uint64]bool {
+	t.Helper()
+	o.conn.ConversationText("user", "Barrier.")
+	got := map[uint64]bool{}
+	deadline := time.After(testWait)
+	for {
+		select {
+		case e, ok := <-o.conv.Events():
+			if !ok {
+				t.Fatal("the events ended before the barrier")
+			}
+			switch {
+			case e.Kind == voice.SpeechUncertain:
+				got[e.Speech] = true
+			case e.Kind == voice.Heard && e.Text == "Barrier.":
+				return got
+			}
+		case <-deadline:
+			t.Fatal("the barrier did not come back")
+		}
+	}
+}
+
+// savedHolds reports whether a turn of conv's Saved holds text.
+func savedHolds(conv voice.Conversation, text string) bool {
+	return slices.ContainsFunc(conv.Saved(), func(turn voice.SeedTurn) bool { return strings.Contains(turn.Text, text) })
+}
+
+// TestAnActsHoldMarksEveryQueuedReplyUncertain fails if an act's hold that
+// cuts two replies waiting at the speaker reports either heard, or keeps its
+// words in Saved: the Output's Cancel drops every playback of the voice
+// input at once, the second reply's with the first's. The first reply's
+// SpeechUncertain shows the check reads the event at all (Sol's review of
+// PR #270, finding 3).
+func TestAnActsHoldMarksEveryQueuedReplyUncertain(t *testing.T) {
+	o, d := openSampleOutput(t, true)
+	o.conn.ConversationText("assistant", "First queued reply.")
+	first := waitEvent(t, o.conv, voice.Said)
+	o.conn.Audio(pcm16(samplePattern(0x1101, OutputRate*3/100)...))
+	waitDevice(t, d)
+	o.conn.AgentAudioDone()
+	o.conn.ConversationText("user", "Second question.")
+	waitEvent(t, o.conv, voice.Heard)
+	o.conn.ConversationText("assistant", "Second queued reply.")
+	second := waitEvent(t, o.conv, voice.Said)
+	o.conn.Audio(pcm16(samplePattern(0x3301, OutputRate*3/100)...))
+	s := o.conv.(*session)
+	eventually(t, "both replies to wait at the speaker", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if len(s.speeches) != 2 {
+			return false
+		}
+		for _, sp := range s.speeches {
+			if sp.pb == nil {
+				return false
+			}
+			sp.writeMu.Lock()
+			written := sp.written
+			sp.writeMu.Unlock()
+			if written == 0 {
+				return false
+			}
+		}
+		return true
+	})
+	if n := len(d.played()); n != 0 {
+		t.Fatalf("the blocked device took %d samples", n)
+	}
+	o.conv.(voice.AudioHoldMode).HoldAudioMode(true, true)
+	uncertain := uncertainThrough(t, o)
+	d.openGate()
+	if !uncertain[first.Speech] || !uncertain[second.Speech] {
+		t.Fatalf("uncertain = %v, want both cut replies, %d and %d", uncertain, first.Speech, second.Speech)
+	}
+	if savedHolds(o.conv, "queued reply") {
+		t.Fatalf("Saved() keeps a cut reply's words: %+v", o.conv.Saved())
+	}
+}
+
+// TestAnActsHoldInAGapOfAReplysAudioIsUncertain fails if an act's hold that
+// comes once the speaker has played all of a reply's audio so far, but
+// before Deepgram's AgentAudioDone, leaves the reply heard, or its words in
+// Saved: the rest of its audio may still come, and the hold drops it. The
+// control's AgentAudioDone comes before the hold: all of its audio played,
+// and it stays heard (Sol's review of PR #270, finding 4).
+func TestAnActsHoldInAGapOfAReplysAudioIsUncertain(t *testing.T) {
+	const text = "A complete sentence whose audio is still arriving."
+	for _, done := range []bool{true, false} {
+		name := "AgentAudioDone before the hold"
+		if !done {
+			name = "audio still to come"
+		}
+		t.Run(name, func(t *testing.T) {
+			o, d := openSampleOutput(t, false)
+			o.conn.ConversationText("assistant", text)
+			said := waitEvent(t, o.conv, voice.Said)
+			o.conn.Audio(pcm16(samplePattern(0x1101, OutputRate/10)...))
+			waitEvent(t, o.conv, voice.SpeechStarted)
+			waitEvent(t, o.conv, voice.SpeechEnded)
+			if done {
+				o.conn.AgentAudioDone()
+				wireBarrier(t, o)
+			}
+			o.conv.(voice.AudioHoldMode).HoldAudioMode(true, true)
+			if !done {
+				o.conn.Audio(pcm16(samplePattern(0x3301, OutputRate/5)...))
+				o.conn.AgentAudioDone()
+			}
+			uncertain := uncertainThrough(t, o)
+			if uncertain[said.Speech] == done {
+				t.Fatalf("AgentAudioDone before the hold %v, and the reply is uncertain: %v", done, !done)
+			}
+			if n := countPatternSamples(d.played(), 0x3301); n != 0 {
+				t.Fatalf("%d samples of the reply's rest played during the hold", n)
+			}
+			if savedHolds(o.conv, text) != done {
+				t.Fatalf("AgentAudioDone before the hold %v, and Saved() = %+v", done, o.conv.Saved())
+			}
+		})
+	}
+}
+
 // TestSpeechEndsWhenDeepgramStopsSending fails if a reply whose audio stops
 // with no AgentAudioDone stays the reply that takes the agent's audio and
 // words: the next reply, after the room's turn or after the answer to a
