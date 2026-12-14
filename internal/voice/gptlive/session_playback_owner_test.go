@@ -10,6 +10,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 )
 
 // count is how many of events are of kind and, when speech is nonzero, name
@@ -180,6 +181,9 @@ func TestNaturalEndDoesNotRetireQueuedContinuation(t *testing.T) {
 			closed := make(chan struct{})
 			markClosed := sync.OnceFunc(func() { close(closed) })
 			out := audio.NewOutput(audio.OutputConfig{
+				// The stream stays open on silence while the test holds its
+				// next write (gatedIdleClose).
+				IdleClose: gatedIdleClose,
 				Open: func(string) (audio.PlaybackStream, int, error) {
 					return stream, SampleRate, nil
 				},
@@ -294,14 +298,14 @@ func TestNaturalEndDoesNotRetireQueuedContinuation(t *testing.T) {
 				case <-time.After(5 * time.Second):
 					t.Fatal("ended writer was not stopped")
 				}
-				events = untilHeard(t, s, conn, "retire barrier")
-				s.mu.Lock()
-				current = s.current
-				s.mu.Unlock()
 				wantErrors := 0
 				if how == "stream failure" {
 					wantErrors = 1
 				}
+				events = retiredEvents(t, s, conn, active.id, wantErrors)
+				s.mu.Lock()
+				current = s.current
+				s.mu.Unlock()
 				if n, errs := count(events, voice.SpeechEnded, active.id), count(events, voice.Err, 0); n != 1 || errs != wantErrors || current != nil || s.Pending() != 0 {
 					t.Fatalf("retired continuation: %d SpeechEnded, %d errors, writer %t, Pending %d; want 1, %d, none and 0", n, errs, current != nil, s.Pending(), wantErrors)
 				}
@@ -347,7 +351,7 @@ func TestRenewedPlaybackEndsAfterDelayedCallback(t *testing.T) {
 				stream.err = errors.New("test speaker disconnected after stale callback")
 			}
 			unblock := sync.OnceFunc(func() { close(stream.release) })
-			out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+			out := audio.NewOutput(audio.OutputConfig{IdleClose: gatedIdleClose, Open: func(string) (audio.PlaybackStream, int, error) {
 				return stream, SampleRate, nil
 			}})
 			t.Cleanup(func() { unblock(); _ = out.Close() })
@@ -429,7 +433,11 @@ func TestRenewedPlaybackEndsAfterDelayedCallback(t *testing.T) {
 				case <-time.After(5 * time.Second):
 					t.Fatal("ended queued continuation was not retired after stale callback")
 				}
-				events = untilHeard(t, s, conn, "retire barrier")
+				wantErrors := 0
+				if how == "stream failure" {
+					wantErrors = 1
+				}
+				events = retiredEvents(t, s, conn, active.id, wantErrors)
 				s.mu.Lock()
 				current = s.current
 				s.mu.Unlock()
@@ -471,6 +479,31 @@ func TestRenewedPlaybackEndsAfterDelayedCallback(t *testing.T) {
 	}
 }
 
+// retiredEvents is the session's events once a writer a Cancel or a device
+// failure ended has retired: up to its SpeechEnded and the failure's errors,
+// wantErrors of them, then up to a barrier, which shows any more. The writer
+// stops under the session's lock, and the failure's error is emitted after
+// that lock is released, on the writer's goroutine, as a cut speech's end can
+// be once its Playback settles (settleCut): a barrier sent once the writer
+// stopped can overtake them, so it is sent only after they came.
+func retiredEvents(t *testing.T, s *session, conn *gptlivetest.Conn, speech uint64, wantErrors int) []voice.TalkEvent {
+	t.Helper()
+	var events []voice.TalkEvent
+	deadline := time.After(5 * time.Second)
+	for count(events, voice.SpeechEnded, speech) < 1 || count(events, voice.Err, 0) < wantErrors {
+		select {
+		case e, ok := <-s.Events():
+			if !ok {
+				t.Fatalf("events ended before the retired writer's end and %d errors: %+v", wantErrors, events)
+			}
+			events = append(events, e)
+		case <-deadline:
+			t.Fatalf("timed out waiting for the retired writer's end and %d errors: %+v", wantErrors, events)
+		}
+	}
+	return append(events, untilHeard(t, s, conn, "retire barrier")...)
+}
+
 func waitOwnerPlayback(t *testing.T, active *speech, ready func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
@@ -487,6 +520,13 @@ func waitOwnerPlayback(t *testing.T, active *speech, ready func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// gatedIdleClose is the Output's idle close in the tests that hold the
+// stream's next write (ownerGatedStream): after the first answer drains, the
+// Output writes silence until it has been idle this long, and the test sets
+// the hold between. With the default 300 ms, a test descheduled that long on
+// a loaded runner found the stream closed and its hold never entered.
+const gatedIdleClose = time.Minute
 
 type ownerGatedStream struct {
 	startupStream

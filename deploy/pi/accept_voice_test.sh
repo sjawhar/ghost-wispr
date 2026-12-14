@@ -4422,6 +4422,15 @@ follow_up_starts() {
   awk '$1 == "answer" { last = $4 } $1 == "follow-up" { print $2 - last }' "$root/$1/state/follow-ups.log" 2>/dev/null
 }
 
+# late_answers NAME: by the fake's own clock (follow-ups.log), for each follow-up that came after the
+# exchange ended, the onset of the next answer the fake gave less that clip's end, in ms, each followed
+# by a space: FOLLOW_ONSET_MS (800) when it answered the follow-up, longer when the next answer is the
+# next question's, and nothing when none came.
+late_answers() {
+  awk '$1 == "follow-up" { after = ($4 == "after"); end = $3 } $1 == "answer" && after { printf "%d ", $3 - end; after = 0 }' \
+    "$root/$1/state/follow-ups.log" 2>/dev/null
+}
+
 check_follow_up_cases() {
   local name line i gap starts
   local -a deltas
@@ -4560,7 +4569,11 @@ check_follow_up_cases() {
   expect_line follow-up-wake-late-answer 'UNKNOWN: follow-up gptlive round 4 (11 s): a voice_wake came for the follow-up'
   expect_no_line follow-up-wake-late-answer 'FAIL'
   follow_json follow-up-wake-late-answer '[.engines[0].rounds[] | .outcome] == ["unknown", "unknown", "unknown", "unknown"] and all(.engines[0].rounds[]; .follow_up_wake == true)'
-  follow_json follow-up-wake-late-answer '[.engines[0].rounds[1, 3] | .follow_up_answer_after_clip_ms != null] == [true, true]'
+  # The fake answered both 11 s follow-ups, by its own clock (late_answers). The driver need not time
+  # those answers: when aplay returns late, onset_between may leave the onset undecided, and with a
+  # wake the round is UNKNOWN either way.
+  [[ $(late_answers follow-up-wake-late-answer) == '800 800 ' ]] \
+    || check_failed "follow-up-wake-late-answer: the fake's answers to the follow-ups after the exchange began '$(late_answers follow-up-wake-late-answer)' ms after them, want '800 800 '"
 
   # --engine dgagent runs as scripted runs it: this build refuses it, UNKNOWN.
   expect_rc follow-up-dgagent 2

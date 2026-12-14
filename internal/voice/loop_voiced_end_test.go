@@ -55,9 +55,18 @@ func TestTheQuietWindowCountsFromTheLastVoicedSample(t *testing.T) {
 			if ended < 0 {
 				t.Errorf("timing lines %v, want exchange_end with reason quiet", r.timingEvents())
 			}
+			// The exchange's end mutes a kept session and closes one that lives
+			// an exchange, whose events then end: no barrier can follow it there.
+			// Wait for that end instead; OnTranscript decides under the loop's
+			// lock whether a room utterance continues an exchange, so the check
+			// after it needs none.
+			if lc.keeps {
+				eventually(t, "the input muted once the exchange ended", c.muted)
+			} else {
+				eventually(t, "the exchange's session to close", c.isClosed)
+			}
 			advanceTo(r, t0.Add(11*time.Second))
 			r.hear("And when does it ship?", true)
-			c.barrier(t)
 			if r.exchangeOpen() {
 				t.Error("a room utterance with no wake 11 s after the voice's last voiced sample continued the exchange")
 			}
