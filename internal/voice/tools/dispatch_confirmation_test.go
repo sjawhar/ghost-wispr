@@ -53,6 +53,7 @@ func TestCreatedButUnconfirmedWritesKeepTheirLinksAndSoundAnError(t *testing.T) 
 			client.SetActorSource(func() string { return "pi" })
 			r := newRunnerRig(t)
 			r.set.actConfig.Writer = client
+			r.set.actConfig.Records = actRecords{}
 			result := r.set.Run(context.Background(), Call{ID: "one", Name: tc.name, Args: json.RawMessage(tc.args), SessionID: "meeting", Exchange: 1})
 			if result.Status != StatusHeld {
 				t.Fatal(result)

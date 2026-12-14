@@ -48,7 +48,7 @@ func registerActHandlers(s *Set, cfg *Config) {
 		definitions := []struct{ name, description, properties, required string }{
 			{"file_issue", "File an unassigned issue in a project. Supply requester only when the room identified the person who asked.", `"project":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"parent":{"type":"string"},"requester":{"type":"string"}`, `"project","title","body"`},
 			{"comment", "Write a comment on an issue. Supply requester only when the room identified the person who asked.", `"issue":{"type":"string"},"body":{"type":"string"},"requester":{"type":"string"}`, `"issue","body"`},
-			{"ask_person", "Open an ask for a person using their email, not their name. First use people to find them. If there are zero or several matches, ask the room who they mean before calling ask_person. Supply requester only when known.", `"issue":{"type":"string"},"person":{"type":"string","description":"The chosen person's email from people"},"question":{"type":"string"},"requester":{"type":"string"}`, `"issue","person","question"`},
+			{"ask_person", "Open an ask for a person on an issue. Give the person's name as said in the room, or their email. If the match is missing or ambiguous, ask the room to clarify. Supply requester only when known.", `"issue":{"type":"string"},"person":{"type":"string","description":"The person's name as said in the room, or their email"},"question":{"type":"string"},"requester":{"type":"string"}`, `"issue","person","question"`},
 			{"put_notes", "Put a summary of this meeting on an issue. Supply requester only when known.", `"issue":{"type":"string"},"requester":{"type":"string"}`, `"issue"`},
 		}
 		for _, d := range definitions {
@@ -59,6 +59,60 @@ func registerActHandlers(s *Set, cfg *Config) {
 	if cfg.Writer != nil || cfg.Agents != nil {
 		s.handlers["undo"] = handler{function: Function{Name: "undo", Description: "Take back an act from this recorder session. " + WriteGuidance, Parameters: json.RawMessage(`{"type":"object","properties":{"act":{"type":"string"}},"required":["act"],"additionalProperties":false}`), Writes: true}, run: func(ctx context.Context, c *Call) Result { return s.holdAct(ctx, c) }}
 	}
+}
+
+// resolveAskPerson reads the directory before a write is admitted or read back.
+func (s *Set) resolveAskPerson(ctx context.Context, c *Call) (string, Result) {
+	var args actArgs
+	if decodeArgs(c, &args) != nil || c.SessionID == "" {
+		return "", refusedResult("A recorder session and valid arguments are required.")
+	}
+	person := strings.TrimSpace(args.Person)
+	if strings.TrimSpace(args.Issue) == "" || strings.TrimSpace(args.Question) == "" || person == "" {
+		return "", refusedResult("An issue, person and question are required.")
+	}
+	if strings.Contains(person, "@") {
+		address, err := mail.ParseAddress(person)
+		if err != nil || address.Address != person {
+			return "", refusedResult("Give the person's name or email.")
+		}
+	}
+	if s.actConfig.Records == nil {
+		return "", errorResult(errors.New("the people directory is unavailable"))
+	}
+	matches, err := s.actConfig.Records.People(ctx, person)
+	if err != nil {
+		return "", resultFromError(err)
+	}
+	if strings.Contains(person, "@") {
+		exact := matches[:0]
+		for _, match := range matches {
+			if strings.EqualFold(match.Email, person) {
+				exact = append(exact, match)
+			}
+		}
+		matches = exact
+	}
+	if len(matches) != 1 {
+		if matches == nil {
+			matches = []dispatch.Person{}
+		}
+		message := "No person matched. Ask the room who they mean."
+		if len(matches) > 1 {
+			message = "Several people matched. Ask the room who they mean."
+		}
+		result := jsonResult(struct {
+			Error      string            `json:"error"`
+			Candidates []dispatch.Person `json:"candidates"`
+		}{message, matches})
+		result.Status = StatusRefused
+		return "", result
+	}
+	address, err := mail.ParseAddress(matches[0].Email)
+	if err != nil || address.Address != matches[0].Email || !strings.Contains(matches[0].Email, "@") {
+		return "", errorResult(errors.New("the matched person has no valid email"))
+	}
+	return matches[0].Email, Result{Status: StatusOK}
 }
 
 func (s *Set) holdAct(ctx context.Context, c *Call) Result {
@@ -96,10 +150,7 @@ func (s *Set) holdAct(ctx context.Context, c *Call) Result {
 	case "ask_person":
 		a.Target = strings.TrimSpace(args.Issue)
 		a.Body = strings.TrimSpace(args.Question)
-		address, err := mail.ParseAddress(a.For)
-		if a.Target == "" || a.Body == "" || err != nil || address.Address != a.For || !strings.Contains(a.For, "@") {
-			return refusedResult("An issue, person's email and question are required. Use people to find the email.")
-		}
+		a.For = c.resolvedPerson
 	case "put_notes":
 		a.Target = strings.TrimSpace(args.Issue)
 		if a.Target == "" {

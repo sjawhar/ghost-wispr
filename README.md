@@ -737,9 +737,10 @@ more than 120 seconds of buffered model audio closes the conversation and drops 
 A pause interrupts pending deletion refusals as well as normal answers.
 
 With voice B, a person can ask Wispr to file an issue, comment on an issue, put a summary of
-the meeting on an issue, or open an ask for a named person. For an ask, Wispr looks the name up
-in Dispatch's people directory; when more than one person matches, it asks the room which one,
-and it sends the chosen person's email as the ask's recipient. The ask waits on that person,
+the meeting on an issue, or open an ask for a person. For an ask, Wispr matches the name or
+email against Dispatch's people directory. If none or more than one person matches, the ask is
+refused with the candidates so Wispr can ask the room to clarify. It sends the matched person's
+email as the ask's recipient. The ask waits on that person,
 and Wispr reports success only when Dispatch confirms them as its recipient. A new issue has no
 assignee and no route; if Dispatch does not confirm both empty, Wispr reports the write as
 failed and keeps the issue's link in the record, and does not close the issue. Each write

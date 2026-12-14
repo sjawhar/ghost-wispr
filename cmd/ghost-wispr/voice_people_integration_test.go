@@ -106,6 +106,10 @@ func TestVoiceDoesNotReportSuccessForAnUnconfirmedRecipient(t *testing.T) {
 	for _, response := range []string{`{"id":"a1"}`, `{"id":"a1","waiting_on_person":"other@example.test"}`} {
 		t.Run(response, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/people" {
+					_, _ = w.Write([]byte(`[{"name":null,"email":"shah@example.test"}]`))
+					return
+				}
 				if r.Method != http.MethodPost || r.URL.Path != "/api/v1/issues/ABC-1/asks" {
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 				}

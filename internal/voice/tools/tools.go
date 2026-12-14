@@ -25,15 +25,16 @@ type Function struct {
 
 // Call is one request from a voice to run a Function.
 type Call struct {
-	ID, Name  string
-	Args      json.RawMessage
-	SessionID string
-	Exchange  int
-	At        time.Time
-	Heard     string
-	HeardFrom time.Time
-	HeardTo   time.Time
-	act       string
+	ID, Name       string
+	Args           json.RawMessage
+	SessionID      string
+	Exchange       int
+	At             time.Time
+	Heard          string
+	HeardFrom      time.Time
+	HeardTo        time.Time
+	act            string
+	resolvedPerson string
 }
 
 // Status is a function call's outcome.
@@ -147,7 +148,8 @@ type handler struct {
 }
 
 type runningCall struct {
-	cancel context.CancelFunc
+	cancel    context.CancelFunc
+	cancelled bool
 }
 
 // Set owns the voice functions and their active calls.
@@ -236,11 +238,46 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 		return Result{Status: StatusCancelled}
 	}
 
-	s.mu.Lock()
+	var preparation *Result
+	if call.Name == "ask_person" {
+		s.mu.Lock()
+		handler, ok := s.handlers[call.Name]
+		if !ok || handler.run == nil {
+			s.mu.Unlock()
+			return Result{Status: StatusError}
+		}
+		callCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		running := &runningCall{cancel: cancel}
+		s.calls[call.ID] = running
+		s.mu.Unlock()
+
+		person, result := s.resolveAskPerson(callCtx, &call)
+		s.mu.Lock()
+		if s.calls[call.ID] == running {
+			delete(s.calls, call.ID)
+		}
+		if running.cancelled || callCtx.Err() != nil {
+			result = Result{Status: StatusCancelled}
+		}
+		if result.Status != StatusOK {
+			preparation = &result
+		} else {
+			call.resolvedPerson = person
+		}
+	} else {
+		s.mu.Lock()
+	}
 	handler, ok := s.handlers[call.Name]
 	if !ok || handler.run == nil {
 		s.mu.Unlock()
 		return Result{Status: StatusError}
+	}
+	if preparation != nil && preparation.Status == StatusCancelled {
+		call.act = s.nextAct(call.SessionID)
+		result := s.recordRejected(&call, *preparation)
+		s.mu.Unlock()
+		return result
 	}
 	if handler.function.Writes {
 		call.act = s.nextAct(call.SessionID)
@@ -250,6 +287,11 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 			s.mu.Unlock()
 			return result
 		}
+	}
+	if preparation != nil {
+		result := s.recordRejected(&call, *preparation)
+		s.mu.Unlock()
+		return result
 	}
 	// Admit held writes and record them under the same lock that allocates
 	// their IDs, so concurrent calls enter the runner in allocation order.
@@ -364,6 +406,9 @@ func (s *Set) SetActHooks(hooks ActHooks) {
 func (s *Set) Cancel(callID string) {
 	s.mu.Lock()
 	running := s.calls[callID]
+	if running != nil {
+		running.cancelled = true
+	}
 	if a := s.activeAct; a != nil && a.id == callID && !a.executing {
 		a.cancelled = true
 		select {

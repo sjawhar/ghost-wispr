@@ -524,8 +524,21 @@ func (recordArgumentWriter) CloseIssue(context.Context, string, string) error { 
 // rather than being reconstructed from the normalized write or its sent text.
 func TestWriteArgumentsReachTheRecordPage(t *testing.T) {
 	store := voiceRecordStore(t, "dispatch://INFRA-9")
+	people := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/people" {
+			t.Errorf("unexpected people request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`[{"name":null,"email":"ben@example.com"}]`))
+	}))
+	defer people.Close()
+	records, err := dispatch.NewClient(people.URL, "token", people.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
 	set := tools.New(&tools.Config{
-		Store: store, Writer: recordArgumentWriter{},
+		Store: store, Writer: recordArgumentWriter{}, Records: records,
 		Summarize: func(context.Context, string, string) (string, error) { return "notes", nil },
 	})
 	if _, inserted, err := store.AddVoiceItem(storage.VoiceItem{
