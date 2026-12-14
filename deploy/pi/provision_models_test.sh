@@ -115,6 +115,26 @@ config_paths() {
   ' "$1"
 }
 
+# provider_names FILE prints the name of each provider FILE names, one a line, as written: each key
+# one level under the top-level providers key, read as config_paths reads the file. A name may hold
+# a dot (internal/config's providerNameOK takes any name with no slash and no whitespace), which a
+# dotted path cannot tell from a setting under the provider, so the names are not read from
+# config_paths.
+provider_names() {
+  awk '
+    /^[[:space:]]*(#|-|$)/ { next }
+    {
+      indent = match($0, /[^[:space:]]/) - 1
+      line = substr($0, indent + 1)
+      if (line !~ /^[^:]+:([[:space:]]|$)/) next
+      while (depth > 0 && indents[depth] >= indent) depth--
+      key = line; sub(/:.*/, "", key)
+      if (depth == 1 && keys[1] == "providers") print key
+      depth++; indents[depth] = indent; keys[depth] = key
+    }
+  ' "$1"
+}
+
 # The settings that providers replaced (internal/config, removedSettings): a start that finds one
 # warns, and the role it set is off.
 readonly removed_settings=(genai_backend gcp_project gcp_location embedding_model deepgram_model
@@ -132,7 +152,7 @@ readonly pi_providers=(deepgram openai vertex vertex-us)
 assert_models() {
   local file=$1 paths line path names name
   paths=$(config_paths "$file")
-  names=$(awk -F: '/^providers[.][^.:]+:/ { print substr($1, length("providers.") + 1) }' <<<"$paths" | LC_ALL=C sort -u)
+  names=$(provider_names "$file" | LC_ALL=C sort -u)
   for name in "${pi_providers[@]}"; do
     grep -Fqx -- "$name" <<<"$names" || fail "$file names no provider $name"
   done
@@ -225,15 +245,17 @@ for path in "${removed_settings[@]}"; do
   [[ $refusal == *"still sets $path,"* ]] || fail "the template check refused $path planted in it for another reason: $refusal"
 done
 
-# The provider check sees a provider added to the template, such as a model gateway, and one removed
-# from it, and names it.
-cp -- "$template" "$planted"
-printf 'providers:\n  gateway:\n    api: openai\n' >>"$planted"
-if refusal=$(assert_models "$planted" 2>&1); then
-  fail 'the template check did not find a gateway provider added to it'
-fi
-[[ $refusal == *'names the provider gateway,'* ]] \
-  || fail "the template check refused a gateway provider added to it for another reason: $refusal"
+# The provider check sees a provider added to the template, such as a model gateway, by any name,
+# one with a dot in it too, and one removed from it, and names it.
+for extra in gateway gateway.v1; do
+  awk -v extra="$extra" '{ print } /^providers:$/ { print "  " extra ":"; print "    api: openai" }' \
+    "$template" >"$planted"
+  if refusal=$(assert_models "$planted" 2>&1); then
+    fail "the template check did not find a $extra provider added to it"
+  fi
+  [[ $refusal == *"names the provider $extra,"* ]] \
+    || fail "the template check refused a $extra provider added to it for another reason: $refusal"
+done
 awk '/^  deepgram:/ { skip = 1; next } skip && /^    / { next } { skip = 0; print }' "$template" >"$planted"
 if refusal=$(assert_models "$planted" 2>&1); then
   fail 'the template check did not find the deepgram provider removed from it'
