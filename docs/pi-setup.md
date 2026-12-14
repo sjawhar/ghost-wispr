@@ -1772,6 +1772,140 @@ steps on the Pi as `ghost-wispr`, outside meetings, with no session active.
    `capture_state` `capturing` (or `paused`) with no `No microphone found` warning: the Jabra is
    the microphone again.
 
+## Measure GPT-Live's word timing
+
+`ghost-wispr measure gptlive-timeline` measures where GPT-Live's words play in the audio stream it
+sends, against the transcript times it gives them (`start_ms`, `end_ms`): the bounds that decide
+when the voice record calls a GPT-Live word heard (dispatch://INFRA-4592, slice S2). Run it on the
+Pi as `ghost-wispr`, outside meetings, with the unit paused and no session active. It refuses
+otherwise. It reads `/api/status` again every 5 s from before it opens the session until it prints
+its report, the session's opening and the transcription included, and stops, closing its session,
+once that changes; a read still under way when the session ends counts, and one more read comes
+before any audio goes to `whisper-1`. It opens one GPT-Live session as voice B does (the provider
+and credential of `voice.gptlive.model`, and `voice.backend_model`), with no functions. Its
+speaker is ALSA's `null` PCM, so nothing plays in the room, and its only input is the questions.
+It sends GPT-Live's own answers, and nothing of the room, to OpenAI's `whisper-1` for their word
+times, with the same credential.
+
+1. Make the questions: WAV files of synthesized speech, as "Inject speech for acceptance" uses, in
+   16 kHz mono 16-bit (`ffmpeg -i IN -ar 16000 -ac 1 -sample_fmt s16 OUT.wav`). Only a word that
+   occurs once in the whole run is measured (step 3), so ask for answers whose words do not
+   repeat: lists of distinct things, each question a different kind of thing, such as
+   "Wispr, name twenty different fruits, one after another." Each starts with "Wispr," (the voice
+   speaks only when called). The command plays them in name order, and from the first again after
+   the last, and a question played twice repeats its answer's words, which are then not measured:
+   make enough that none plays twice. Start with these forty; answer lengths vary, so check the
+   measured duration and the report's repeated-question notes:
+
+   ```text
+   Wispr, name twenty different fruits, one after another.
+   Wispr, name twenty different vegetables, one after another.
+   Wispr, name twenty different countries in Africa, one after another.
+   Wispr, name twelve different countries in South America, one after another.
+   Wispr, name twenty different capital cities in Europe, one after another.
+   Wispr, name twenty different musical instruments, one after another.
+   Wispr, name twenty different birds, one after another.
+   Wispr, name twenty different kinds of fish, one after another.
+   Wispr, name twenty different trees, one after another.
+   Wispr, name twenty different flowers, one after another.
+   Wispr, name twenty different chemical elements, one after another.
+   Wispr, name twenty different gemstones, one after another.
+   Wispr, name twenty different dog breeds, one after another.
+   Wispr, name twenty different rivers of the world, one after another.
+   Wispr, name twenty different mountains of the world, one after another.
+   Wispr, name twenty different painters, one after another.
+   Wispr, name twenty different composers of classical music, one after another.
+   Wispr, name twenty different moons in the solar system, one after another.
+   Wispr, name twenty different sports, one after another.
+   Wispr, name twenty different board games, one after another.
+   Wispr, name twenty different kitchen utensils, one after another.
+   Wispr, name twenty different woodworking tools, one after another.
+   Wispr, name twenty different fabrics, one after another.
+   Wispr, name twenty different spices, one after another.
+   Wispr, name twenty different cheeses, one after another.
+   Wispr, name twenty different kinds of bread, one after another.
+   Wispr, name twenty different insects, one after another.
+   Wispr, name twenty different reptiles, one after another.
+   Wispr, name twenty different wild animals of Africa, one after another.
+   Wispr, name twenty different constellations, one after another.
+   Wispr, name twenty different languages, one after another.
+   Wispr, name twenty different states of the United States, one after another.
+   Wispr, name twenty different gods of Greek myth, one after another.
+   Wispr, name twenty different programming languages, one after another.
+   Wispr, name twenty different car makers, one after another.
+   Wispr, name twenty different currencies, one after another.
+   Wispr, name twenty different dances, one after another.
+   Wispr, name twenty different kinds of hat, one after another.
+   Wispr, name twenty different kinds of shoe, one after another.
+   Wispr, name twenty different famous scientists, one after another.
+   ```
+
+2. Run it in the directory and with the environment the recorder has, as the speaker labels'
+   measurement does:
+
+   ```bash
+   XDG_RUNTIME_DIR=/run/user/$(id -u) systemd-run --user --wait --pipe --quiet \
+     --property=WorkingDirectory=/opt/ghost-wispr --property=EnvironmentFile=/opt/ghost-wispr/.env \
+     /opt/ghost-wispr/ghost-wispr measure gptlive-timeline -questions "$HOME/gptlive-questions"
+   ```
+
+   It plays each question into the session in real time, the next once the answer has had 5 s
+   with no loud frame (a 20 ms frame that peaks at 1000 of 32767 or more), until `-minutes` (10)
+   of answer audio, each answer from its first loud frame to its last, are measured. With short
+   answers that takes about 30 minutes, and the transcription a few more. It keeps GPT-Live's
+   stream and its transcript in `-out` (a new temporary directory unless given, mode 0700) and
+   deletes them at the end unless `-keep` is given. Three questions in a row with no answer
+   within 30 s, or a session that ends, stop it early, UNKNOWN; Ctrl-C stops it too.
+3. Read the report. Each word whisper-1 hears is matched to the transcript by its text alone. A
+   word is measured only when its text occurs exactly once in the run's whole transcript and
+   exactly once in all of whisper-1's words for the run: then the two can be nothing but each
+   other, whatever their times, and a word whose audio lies far from its transcript times is
+   still found. The matched pairs, in the transcript's order, must also be in whisper-1's order;
+   when two pairs cross, one of them is a misheard word and nothing tells which, so both are
+   dropped, and the report counts them. Uniqueness is counted over the whole run, not each
+   answer: counting it per answer would need to know which part of the transcript an answer's
+   audio can cover, which is the timing the command measures. Every other word, "the" and any
+   word two answers share, is not measured, and cannot change the verdict even when its audio
+   lies outside the window: the verdict is about the measured words, as a sample of GPT-Live's
+   timing. A word with no `start_ms` or `end_ms` is not measured either. A word GPT-Live's
+   transcript splits across deltas (" raind", "rops,") is one word, from its first delta's
+   `start_ms` to its last's `end_ms`. A word's end offset is where its audio ends less its
+   `end_ms`, and its start offset where its audio starts less its `start_ms`, both counted on the
+   stream GPT-Live sends, every delta of it, never on what the speaker played. For each answer and
+   speech, and across answers, the report gives measured/available counts for the first five,
+   last five, middle and first word after a pause of at least 1,500 ms with no loud frame. It also
+   counts observed pauses in each answer and speech, even when whisper-1 returned no word after
+   one. Available means words whisper-1 returned, including the excluded first word of each
+   region; it does not count words whisper-1 missed. First and last groups overlap when fewer than
+   ten words are available, and the middle excludes both. A group with no available words reads
+   0/0. Observed pauses distinguish 0/0 after a real pause from 0/0 with no qualifying pause.
+   The report also gives the largest end offset and the smallest start offset with medians and 90th
+   percentiles, each half of the session apart, the longest run with no loud frame inside one
+   answer against Z (2 s), each answer the voice split into two speeches, and each question played
+   more than once. It passes
+   when at least 200 words were measured, every end offset is at most `-window-end-ms` (2000)
+   less 300 ms and every start offset at least `-window-start-ms` (600) plus 50 ms. Before the
+   verdict it runs its controls: the same words moved past each bound must fail the same check
+   that passes the run; a copy of one speech with 1 s of zeros inserted after its third word must
+   move whisper-1's later words by 1 s and the earlier ones not at all, comparing only words that
+   occur once in each of its two transcriptions; and a NOTE gives how far a word's time moves when
+   counted on what the speaker got. A control that does not fail, fewer than 200 measured words
+   (the verdict names the count) or a run that stopped early reads UNKNOWN. A word outside the
+   window, or a voice whose count of the stream differs from the command's own, reads FAIL.
+
+Post the report on dispatch://INFRA-7459. A PASS is a result on the measured sample, not evidence
+for an uncovered answer or position when choosing B or the window start. The verdict says
+`PASS (sample; ...)` and lists answers or speeches with zero measured words, aggregate position
+groups with zero measured words, and per-answer or per-speech groups that have available words
+but none measured and are covered elsewhere. It also names each answer and speech with an observed
+pause whose following position has no measured word, even if whisper-1 returned no word there or
+another pause in the same answer was measured. When a group is uncovered overall, its other local
+counts are still in the report. Other 0/0 groups are listed in the counts and, when aggregate, in
+the verdict.
+A word end later than 1,700 ms, a start earlier than 650 ms or a quiet run inside one answer longer
+than 1,700 ms moves the window's bounds (B, its start, or Z) before the delivery
+change merges.
+
 ## Turn on the meeting voice
 
 The template turns the meeting voice on (`voice.enabled: true`; README, "Meeting voice"): "Wispr,

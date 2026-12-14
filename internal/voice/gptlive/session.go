@@ -65,6 +65,36 @@ type Config struct {
 	Model        string
 	BackendModel string
 	Token        func(context.Context) (string, error)
+	// Trace, when set, is given each output audio delta and each output
+	// transcript delta that holds text, as the reader takes them, in the
+	// order they came, for ghost-wispr measure gptlive-timeline. It runs on
+	// the reader's goroutine while the session's state is locked, so it
+	// must not block or call the conversation. The unit sets none.
+	Trace func(TraceEvent)
+}
+
+// TraceKind says what a TraceEvent is.
+type TraceKind int
+
+const (
+	TraceAudio      TraceKind = iota + 1 // an output audio delta
+	TraceTranscript                      // an output transcript delta
+)
+
+// TraceEvent is one delta of the primary connection as the reader took it.
+// N is the primary stream's count of samples: before the delta, for audio,
+// and when it came, for a transcript delta; it counts every audio delta from
+// the first, zeros included, whether or not the Output got it (D1).
+type TraceEvent struct {
+	Kind TraceKind
+	N    int64
+	// Audio is a copy of an audio delta's PCM16 LE at SampleRate.
+	Audio []byte
+	// Text, StartMS, EndMS and EventID are a transcript delta's, as the wire
+	// gave them: StartMS and EndMS are nil, and EventID "", when it gave none.
+	Text           string
+	StartMS, EndMS *int64
+	EventID        string
 }
 
 // Voice opens one K1 GPT-Live conversation for a meeting.
@@ -119,6 +149,7 @@ func (v *Voice) Open(ctx context.Context, start *voice.Start) (voice.Conversatio
 	}
 
 	s := newSession(ctx, start, conn)
+	s.trace = v.cfg.Trace
 	go s.read()
 	if err := s.send(sessionStart{
 		Type: evSessionStart,
@@ -178,6 +209,7 @@ type session struct {
 	conn   *websocket.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
+	trace  func(TraceEvent) // Config.Trace; set before the reader starts
 
 	writer    chan struct{}
 	closeOnce sync.Once
@@ -848,6 +880,9 @@ func (s *session) said(event *serverEvent) {
 		return
 	}
 	s.keepFragmentLocked(event)
+	if s.trace != nil {
+		s.trace(TraceEvent{Kind: TraceTranscript, N: s.seg.n, Text: text, StartMS: event.StartMS, EndMS: event.EndMS, EventID: event.EventID})
+	}
 	if s.discardHeld {
 		s.mu.Unlock()
 		return
@@ -960,6 +995,9 @@ func (s *session) outputAudio(delta string) {
 	}
 	s.playing = slices.DeleteFunc(s.playing, func(sp *speech) bool { return !sp.mayPlay() })
 	start := s.seg.n
+	if s.trace != nil {
+		s.trace(TraceEvent{Kind: TraceAudio, N: start, Audio: slices.Clone(pcm)})
+	}
 	inside, opened, closed := s.seg.add(pcm)
 	if s.holdAudio {
 		if opened {
