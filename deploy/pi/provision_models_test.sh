@@ -124,8 +124,8 @@ readonly removed_settings=(genai_backend gcp_project gcp_location embedding_mode
 
 # assert_models FILE: FILE names the office Pi's providers, each in the Pi's Google project where it
 # is Vertex AI, with the request labels Cloud Billing attributes the Pi's Gemini spend by, and each
-# role's provider/model; it sets no removed setting, and names no gateway provider, which refuses
-# the Pi until it admits it.
+# role's provider/model; it sets no removed setting. That the template names no other provider is
+# internal/config's TestThePiConfigNamesExactlyThePisProviders, on the loader the Pi runs.
 assert_models() {
   local file=$1 paths line path
   paths=$(config_paths "$file")
@@ -162,9 +162,6 @@ assert_models() {
     'voice.dgagent.provider: deepgram'; do
     grep -Fqx -- "$line" <<<"$paths" || fail "$file does not set $line"
   done
-  if grep -q '^providers[.]gateway[.:]' <<<"$paths"; then
-    fail "$file names the gateway provider, which refuses the Pi until it admits it"
-  fi
   # OpenAI's workload identity ids are the office's own.
   for path in providers.openai.auth.identity_provider_id providers.openai.auth.service_account_id; do
     grep -Eq "^${path//./[.]}: [^[:space:]]+$" <<<"$paths" || fail "$file sets no $path"

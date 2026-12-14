@@ -10,10 +10,10 @@ import (
 	"testing"
 )
 
-// examplePi is a config in the office Pi's shape: a model gateway signed in by
-// a Google ID token, Vertex AI in two locations by Google workload identity
-// with billing labels, OpenAI by OpenAI workload identity and Deepgram by a
-// key.
+// examplePi is a config with the office Pi's providers (Vertex AI in two
+// locations by Google workload identity with billing labels, OpenAI by OpenAI
+// workload identity and Deepgram by a key) and a model gateway signed in by a
+// Google ID token, so it holds a provider of each sign-in kind.
 const examplePi = `
 google_credentials_file: /etc/example/google-credentials.json
 providers:

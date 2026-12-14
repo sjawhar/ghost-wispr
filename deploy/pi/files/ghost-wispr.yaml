@@ -42,22 +42,8 @@ recording_rules:
 # below but Deepgram signs in with it, so the Pi holds no model key but Deepgram's.
 google_credentials_file: /opt/ghost-wispr/google-credentials.json
 # Each model provider, named once (README "Model providers"); each role below names one as
-# provider/model. Moving a role to another provider, such as the gateway, is a change to its
-# provider/model here, once that provider serves the model to the Pi.
+# provider/model.
 providers:
-  # Theorem's model gateway admits a caller by a Google ID token for its audience whose account is
-  # on its list, so the Pi signs in with a token minted from its own identity and needs no gateway
-  # key (docs/pi-setup.md, "The model gateway"). It would serve the Pi embeddings only: it has no
-  # Gemini chat or speech model, and no route for streaming audio. It refuses the Pi until
-  # its list holds the Pi's account, and a provider that refuses reads Fails on
-  # the settings page, so the entry stays commented out until then. The switch, then: this entry
-  # uncommented, and embedding.model below set to gateway/gemini-embedding-2.
-  # gateway:
-  #   api: openai
-  #   url: https://model-gateway.tail12ec1c.ts.net/v1
-  #   auth:
-  #     kind: google_id_token
-  #     audience: model-gateway-gce
   # Vertex AI in the Pi's Google project, signed in with a Google access token. The Concierge,
   # summaries and search call Gemini here directly. Each generate call here (the Concierge's and
   # the summaries') carries these labels, which Vertex AI copies into Cloud Billing, so the Pi's
@@ -85,8 +71,9 @@ providers:
       owner: sjawhar
       project: infra
       stream: agents-no-stream
-  # OpenAI, for voice B's GPT-Live, which no gateway route carries: the Pi exchanges its Google ID
-  # token for an OpenAI access token with these workload identity ids, which are not secrets.
+  # OpenAI, for voice B's GPT-Live, called directly: Theorem's model gateway has no Live route. The
+  # Pi exchanges its Google ID token for an OpenAI access token with these workload identity ids,
+  # which are not secrets.
   openai:
     api: openai
     auth:
@@ -114,10 +101,7 @@ summarization:
   batch_jobs: false
 embedding:
   # gemini-embedding-2 on Vertex AI at global: the model and location of the vectors the Pi
-  # already holds, which search labels gemini-embedding-2 whichever provider serves it, so the
-  # deploy embeds no session again. Once the gateway lists the Pi's account, the one-line switch
-  # to the gateway is `model: gateway/gemini-embedding-2`, with the gateway entry under providers
-  # uncommented (docs/pi-setup.md, "The model gateway").
+  # already holds, so a deploy embeds no session again.
   model: vertex/gemini-embedding-2
 # provision.sh --models <shared-drive-id> establishes gdrive_folder_id; update.sh keeps that drive
 # ID in releases and turns gdrive_sync_enabled and gc_enabled on. GC removes only local audio that

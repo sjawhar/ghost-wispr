@@ -961,63 +961,6 @@ ssh ghost-wispr@ghost-wispr 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user
 After it ends, `ghost-wispr.service` is active again, and `/api/version` answers the release's
 commit.
 
-## The model gateway
-
-The Pi's search embeddings move to Theorem's model gateway, the LiteLLM proxy at
-`https://model-gateway.tail12ec1c.ts.net`, which speaks the OpenAI API under `/v1`, once it admits
-the Pi. Its `gateway` provider, commented out in `deploy/pi/files/ghost-wispr.yaml`, signs in with
-a Google ID token for the audience `model-gateway-gce`, which Ghost Wispr mints from
-`google_credentials_file` by impersonating `ghost-wispr@theorem-agent-infra.iam.gserviceaccount.com`
-with its email in the token. The gateway admits a token whose email is on its account list, so the
-Pi holds no gateway key.
-
-Until theorem-labs/agent-infra#5187 is merged and applied, the gateway refuses the Pi, and a
-provider that refuses reads Fails on the settings page. So the template names no gateway provider
-and sends search to `vertex/gemini-embedding-2`: the model and location (`global`) of the vectors
-the Pi already holds. Search labels a vector `gemini-embedding-2` whichever provider serves the
-model, so the move to the gateway embeds no session again either.
-
-The gateway serves the Pi `gemini-embedding-2` and no Gemini chat, text-to-speech or streaming
-audio model. So the Concierge and summaries call Gemini on Vertex AI directly, text-to-speech
-streams from Vertex AI's `us` multi-region, Deepgram takes its key, and GPT-Live signs in by OpenAI
-workload identity. Each of them is a named provider: moving a role to the gateway, once the gateway
-serves its model to the Pi, is a change of that role's provider/model in the template, which the
-nightly update installs with its release.
-
-The admission is one agent-infra change, theorem-labs/agent-infra#5187:
-
-- `shared/boxaccounts` lists the Pi's account as a `Fleet` entry in team `legion-infra`, with no
-  project or instance, since a token from `generateIdToken` carries no Compute Engine claim; the
-  gateway's rendered account lists carry it.
-- `model-gateway/main.go` gives team `legion-infra` `gemini-embedding-2`, under the one
-  inputs-a-minute bound all its embedding teams share. `model-gateway/` applies on merge, by CI.
-- `root/tailnetpolicy.go` lets `tag:ghost-wispr` reach `tag:model-gateway` on tcp:443. `root/`
-  applies by the seed workflow's `root` job, behind an approval of a member of the theorem-labs
-  team `infrastructure`.
-
-Check it from the Pi once both apply. Before `root/` applies, the name does not resolve; before
-`model-gateway/` applies, the embedding answers 401. After both, the first prints `200` and the
-second the length of a vector, 3072:
-
-```bash
-ssh ghost-wispr@ghost-wispr "curl -sS -o /dev/null -w '%{http_code}\n' https://model-gateway.tail12ec1c.ts.net/health/liveliness"
-ssh ghost-wispr@ghost-wispr 'GOOGLE_API_USE_CLIENT_CERTIFICATE=false /opt/ghost-wispr/ghost-wispr google-id-token \
-    --credentials /opt/ghost-wispr/google-credentials.json --audience model-gateway-gce |
-  { IFS= read -r t; printf "Authorization: Bearer %s\n" "$t"; } |
-  curl -sS -H @- -H "content-type: application/json" \
-    -d "{\"model\":\"gemini-embedding-2\",\"input\":\"office search probe\",\"encoding_format\":\"float\",\"task_type\":\"RETRIEVAL_QUERY\"}" \
-    https://model-gateway.tail12ec1c.ts.net/v1/embeddings | jq ".data[0].embedding | length"'
-```
-
-Then move search to the gateway in one pull request. In `deploy/pi/files/ghost-wispr.yaml`, the
-switch is the line `model: gateway/gemini-embedding-2` under `embedding`, with the commented-out
-`gateway` entry under `providers` uncommented. The checks that pin the Pi's plan move with it:
-`embedding_model` and a `gateway` row in `expected_running_providers` (its `url` and
-`auth.audience` compared with the template's) in `deploy/pi/accept-slice2.sh`, the embedding line
-and the gateway check in `deploy/pi/provision_models_test.sh`, and `internal/config`'s
-`TestThePiConfigSearchesOnVertexAIUntilTheGatewayAdmitsThePi`. The nightly update installs it with
-that release ("A release that changes config"); the Pi's credentials do not change.
-
 ## Enable models and Drive sync
 
 Run the models step once on a Pi, after the shared drive exists and its members are added. It
@@ -1056,13 +999,15 @@ That YAML names the Pi's providers (README, "Model providers"): `vertex` and `ve
 in `theorem-agent-infra` at `global` and at the `us` multi-region, signed in with the Pi's Google
 workload identity; `openai`, by OpenAI workload identity; and `deepgram`, by the key that the
 nightly update reads from Secret Manager into `.env` as `GHOST_WISPR_DEEPGRAM_API_KEY` ("The Pi's
-secrets"). Both Vertex AI providers carry
+secrets"). The Pi calls each of them directly: Theorem's model gateway carries none of its calls
+(dispatch://INFRA-4853), since it has no route for GPT-Live, refuses Deepgram pass-through, answers
+an embedding call that comes over the tailnet with 400, and serves no speech model. Both Vertex AI
+providers carry
 the labels `owner: sjawhar`, `project: infra` and `stream: agents-no-stream`: every Gemini generate
 call (the Concierge, summaries, speech) sends them, and Vertex AI copies them into Cloud Billing, so
 the Pi's Gemini spend is attributed to its owner, Dispatch project and stream
 (dispatch://INFRA-1027); search's embeddings
-carry none. The model gateway's `gateway` entry is there commented out, until the gateway admits
-the Pi ("The model gateway"). Its roles:
+carry none. Its roles:
 `deepgram/nova-3` for live and batch transcription,
 `vertex/gemini-4-carbon` for summaries (each session online: `summarization.batch_jobs: false`,
 because `theorem-agent-infra`'s IAM deny policy `vertex-jobs-fence`, dispatch://INFRA-3614, refuses

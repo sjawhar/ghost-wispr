@@ -176,8 +176,8 @@ for provider in vertex vertex-us; do
     fail "self-test accepted a running process whatever its $provider labels"
   fi
 done
-# A8 refuses a running process that names a provider the plan does not, such as the gateway the
-# template keeps commented out until it admits the Pi: that provider's row can read Fails.
+# A8 refuses a running process that names a provider the plan does not, such as a model gateway:
+# that provider's row can read Fails.
 source_text=$(<"$driver")
 # shellcheck disable=SC2016 # The needle is the driver's source text.
 needle='if [[ "$names" != "$want_names" ]]; then'

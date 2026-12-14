@@ -309,8 +309,7 @@ assert_running_models() {
 # own settings (plan_provider_settings). OpenAI's workload identity ids are the office's own, which
 # only the template names; each Vertex AI provider runs in the Pi's Google project, with exactly the
 # template's billing labels (a build from before providers took labels ignores them, and its calls
-# carry none). The plan names no other provider: the model gateway refuses the Pi until it admits
-# it, so the template keeps the gateway's entry commented out (deploy/pi/files/ghost-wispr.yaml).
+# carry none). The plan names no other provider.
 # shellcheck disable=SC2016 # $project and $plan are jq variables, which assert_running_providers passes.
 expected_running_providers=(
   'vertex|.api == "vertex" and .project == $project and .location == "global" and .auth.kind == "google" and .labels == {"owner": $plan["providers.vertex.labels.owner"], "project": $plan["providers.vertex.labels.project"], "stream": $plan["providers.vertex.labels.stream"]}'
@@ -346,8 +345,8 @@ plan_provider_settings() {
 }
 
 # assert_running_providers CONFIG: the running process (its /api/config response, CONFIG) signs in
-# to each provider as the plan says, and names no provider the plan does not name: such a provider,
-# as the gateway is until it admits the Pi, can read Fails on the settings page.
+# to each provider as the plan says, and names no provider the plan does not name: such a provider
+# can read Fails on the settings page.
 assert_running_providers() {
   local config=$1 entry name test plan names want_names
   if [[ ! -r "$plan_yaml" ]]; then
@@ -1217,9 +1216,9 @@ EOF
   done
   assert_running_providers "$good_running_config" || fail 'A8 self-test rejected the running providers of the plan'
   # Each id below is well formed and not the template's: OpenAI's ids of another workload identity.
-  # A provider the plan does not name, the gateway the template keeps commented out, fails as well,
-  # as do a Vertex AI provider with no labels (a build that ignores them), one with no project
-  # label, another label value, or a label the plan does not set.
+  # A provider the plan does not name, such as a model gateway, fails as well, as do a Vertex AI
+  # provider with no labels (a build that ignores them), one with no project label, another label
+  # value, or a label the plan does not set.
   for drift in '.providers.vertex.project = "other-project"' '.providers["vertex-us"].location = "global"' \
     '.providers.gateway = {"api": "openai", "url": "https://gateway.example.test/v1", "auth": {"kind": "google_id_token", "audience": "example-gateway"}}' \
     '.providers.openai.auth.kind = "api_key"' 'del(.providers.openai.auth.service_account_id)' \

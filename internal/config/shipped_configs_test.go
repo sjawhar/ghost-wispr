@@ -3,10 +3,8 @@ package config
 import (
 	"encoding/json"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -72,16 +70,11 @@ func TestThePiConfigHoldsTheDeepgramKeyReadOnly(t *testing.T) {
 	}
 }
 
-// TestThePiConfigSearchesOnVertexAIUntilTheGatewayAdmitsThePi fails if the
-// office Pi's config embeds for search with anything but gemini-embedding-2 on
-// Vertex AI at global, signed in by the Pi's Google identity: the model and
-// location of the vectors the Pi already holds, which the indexer labels
-// gemini-embedding-2 whichever provider serves the model, so the deploy embeds
-// no session again. It fails too if a provider signs in with a Google ID
-// token, as only the model gateway does: the gateway refuses the Pi until its
-// admission applies (docs/pi-setup.md, "The model gateway"), and its row on the
-// settings page would read Fails.
-func TestThePiConfigSearchesOnVertexAIUntilTheGatewayAdmitsThePi(t *testing.T) {
+// TestThePiConfigSearchesOnVertexAI fails if the office Pi's config embeds for
+// search with anything but gemini-embedding-2 on Vertex AI at global, signed
+// in by the Pi's Google identity: the model and location of the vectors the Pi
+// already holds, so a deploy embeds no session again.
+func TestThePiConfigSearchesOnVertexAI(t *testing.T) {
 	clearVoiceEnv(t)
 	cfg, _, err := Load(piConfigPath)
 	if err != nil {
@@ -91,9 +84,30 @@ func TestThePiConfigSearchesOnVertexAIUntilTheGatewayAdmitsThePi(t *testing.T) {
 	if err != nil || m.Model != "gemini-embedding-2" || m.Config.API != APIVertex || m.Config.Location != "global" || m.Config.Auth.Kind != AuthGoogle {
 		t.Errorf("search embeds with %q: %+v, %v; want gemini-embedding-2 on Vertex AI at global by Google sign-in", cfg.Embedding.Model, m, err)
 	}
+}
+
+// piProviders are the office Pi's providers: the ones deploy/pi/accept-slice2.sh's
+// A8 (expected_running_providers) checks the running process against.
+var piProviders = []string{"deepgram", "openai", "vertex", "vertex-us"}
+
+// TestThePiConfigNamesExactlyThePisProviders fails if the office Pi's config,
+// read by the loader the unit runs, lacks one of piProviders or names another
+// provider beside them, such as a model gateway, whose row on the settings page
+// can read Fails. It names each missing or extra provider.
+func TestThePiConfigNamesExactlyThePisProviders(t *testing.T) {
+	clearVoiceEnv(t)
+	cfg, _, err := Load(piConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range piProviders {
+		if _, ok := cfg.Providers[name]; !ok {
+			t.Errorf("%s names no provider %q", piConfigPath, name)
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(cfg.Providers)) {
-		if cfg.Providers[name].Auth.Kind == AuthGoogleIDToken {
-			t.Errorf("provider %s signs in with a Google ID token, as the model gateway does, which refuses the Pi until its admission applies", name)
+		if !slices.Contains(piProviders, name) {
+			t.Errorf("%s names the provider %q, which is not one of the Pi's %q", piConfigPath, name, piProviders)
 		}
 	}
 }
@@ -147,51 +161,5 @@ func TestThePiConfigTurnsEnvoyOnAtTheHub(t *testing.T) {
 	}
 	if cfg.Concierge.EnvoyURL != cfg.EnvoyHubURL {
 		t.Errorf("the Pi's Concierge asks agents through %q; want the hub's listener, envoy_hub_url %q", cfg.Concierge.EnvoyURL, cfg.EnvoyHubURL)
-	}
-}
-
-// TestThePiConfigsGatewaySwitchLoads fails if the switch the office Pi's
-// config names for search once the gateway admits the Pi, its commented-out
-// gateway entry uncommented and embedding.model set to
-// gateway/gemini-embedding-2, does not load with no warning, or does not send
-// search to that gateway's gemini-embedding-2 by a Google ID token for its
-// audience, at an https address under /v1.
-func TestThePiConfigsGatewaySwitchLoads(t *testing.T) {
-	clearVoiceEnv(t)
-	t.Setenv(EnvPrefix+"DEEPGRAM_API_KEY", "dg-1")
-	raw, err := os.ReadFile(piConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(string(raw), "\n")
-	start := slices.Index(lines, "  # gateway:")
-	if start < 0 {
-		t.Fatalf("%s holds no commented-out gateway entry (a line %q)", piConfigPath, "  # gateway:")
-	}
-	end := start + 1
-	for end < len(lines) && strings.HasPrefix(lines[end], "  #   ") {
-		end++
-	}
-	for i := start; i < end; i++ {
-		lines[i] = "  " + strings.TrimPrefix(lines[i], "  # ")
-	}
-	switched := strings.Join(lines, "\n")
-	const onVertex, onGateway = "\n  model: vertex/gemini-embedding-2\n", "\n  model: gateway/gemini-embedding-2\n"
-	if n := strings.Count(switched, onVertex); n != 1 {
-		t.Fatalf("%s sets %q %d times, want once, under embedding", piConfigPath, strings.TrimSpace(onVertex), n)
-	}
-	switched = strings.Replace(switched, onVertex, onGateway, 1)
-	cfg, warnings, err := Load(writeConfig(t, switched))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(warnings) > 0 {
-		t.Errorf("the switched config warned: %q", warnings)
-	}
-	m, err := cfg.ResolveModel(RoleEmbedding, cfg.Embedding.Model)
-	if err != nil || m.Provider != "gateway" || m.Model != "gemini-embedding-2" || m.Config.API != APIOpenAI ||
-		m.Config.Auth.Kind != AuthGoogleIDToken || m.Config.Auth.Audience == "" ||
-		!strings.HasPrefix(m.Config.URL, "https://") || !strings.HasSuffix(m.Config.URL, "/v1") {
-		t.Errorf("after the switch search embeds with %q: %+v, %v; want the gateway's gemini-embedding-2 by a Google ID token, at https …/v1", cfg.Embedding.Model, m, err)
 	}
 }
