@@ -3,6 +3,7 @@ package dgagent
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -192,13 +193,15 @@ func (s *session) HoldAudio(hold bool) { s.HoldAudioMode(hold, false) }
 // With discard, the hold of an act's read-back and cancel window
 // (voice.AudioHoldMode), the agent's words are dropped as well: none is
 // reported or saved while it lasts, as GPT-Live drops its own. A reply its
-// start cuts is reported uncertain (voice.SpeechUncertain), and its words
-// leave Saved: one with audio not yet played, one whose words were reported
-// with none of its audio begun, and the reply that takes the agent's audio
-// before its AgentAudioDone, the rest of whose audio may still come, though
-// the speaker played all it had. A reply begun while it lasts, or going on
-// with one it cut, has uncertain words: they are reported uncertain and not
-// saved.
+// start cuts is reported uncertain (voice.SpeechUncertain), whether or not
+// its words have come, and its words leave Saved: one whose audio waits for
+// the speaker or plays; the reply that takes the agent's audio, before its
+// AgentAudioDone, the rest of whose audio may still come, though the speaker
+// played all it had; and one whose words were reported with none of its
+// audio begun. Its words that come after are uncertain too, and not saved
+// (said). A reply all of whose audio played before the hold stays heard. A
+// reply begun while it lasts, or going on with one it cut, has uncertain
+// words: they are reported uncertain and not saved.
 func (s *session) HoldAudioMode(hold, discard bool) {
 	s.mu.Lock()
 	if s.ended {
@@ -209,19 +212,25 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 	entering := hold && discard && !s.discard
 	s.ready, s.hold, s.discard = true, hold, hold && discard
 	var stopped []*speech
-	var reported []bool // whether stopped[i]'s words were reported, and the hold drops audio of it still to come
+	var unheard []bool // whether the hold drops audio of stopped[i] that waits or may still come, or its words came with none of its audio
 	if hold {
 		taking := s.current // the reply the agent's next audio goes to (agentAudio)
 		if s.newAudio {
 			taking = nil
 		}
-		stopped = s.dropAllLocked()
-		for _, sp := range stopped {
-			reported = append(reported, sp.said && (sp.pb == nil || sp == taking))
+		for _, sp := range s.speeches {
+			if sp.dropped {
+				continue
+			}
+			waiting := entering && slices.ContainsFunc(s.queue, func(it speechItem) bool { return it.sp == sp }) // only an act's hold reads unheard
+			stopped = append(stopped, s.dropLocked(sp)...)
+			unheard = append(unheard, waiting || sp == taking || (sp.said && sp.pb == nil))
 		}
 		if s.current != nil {
 			s.newWords = true
-			s.current.uncertain = s.current.uncertain || entering
+		}
+		if taking != nil {
+			taking.uncertain = taking.uncertain || entering
 		}
 	}
 	if first {
@@ -236,7 +245,7 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 	var uncertain []uint64
 	s.mu.Lock()
 	for i, sp := range stopped {
-		if cut[i] || reported[i] {
+		if cut[i] || unheard[i] {
 			sp.uncertain = true
 			s.forgetLocked(sp)
 			uncertain = append(uncertain, sp.id)

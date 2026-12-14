@@ -2,6 +2,7 @@ package dgagent
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -574,12 +575,21 @@ func TestAHeldReplyStaysDroppedAfterTheHold(t *testing.T) {
 }
 
 // uncertainThrough returns the speeches reported uncertain until the room's
-// turn it has Deepgram send comes back: every event before the turn is read,
-// so no event is taken as absent from a sleep.
+// turn it has Deepgram send comes back (eventsThrough).
 func uncertainThrough(t *testing.T, o *opened) map[uint64]bool {
 	t.Helper()
+	uncertain, _ := eventsThrough(t, o)
+	return uncertain
+}
+
+// eventsThrough returns the speeches reported uncertain, and the Said events
+// by their words, until the room's turn it has Deepgram send comes back:
+// every event before the turn is read, so no event is taken as absent from a
+// sleep.
+func eventsThrough(t *testing.T, o *opened) (uncertain map[uint64]bool, said map[string]voice.TalkEvent) {
+	t.Helper()
 	o.conn.ConversationText("user", "Barrier.")
-	got := map[uint64]bool{}
+	uncertain, said = map[uint64]bool{}, map[string]voice.TalkEvent{}
 	deadline := time.After(testWait)
 	for {
 		select {
@@ -589,9 +599,11 @@ func uncertainThrough(t *testing.T, o *opened) map[uint64]bool {
 			}
 			switch {
 			case e.Kind == voice.SpeechUncertain:
-				got[e.Speech] = true
+				uncertain[e.Speech] = true
+			case e.Kind == voice.Said:
+				said[strings.TrimSpace(e.Text)] = e
 			case e.Kind == voice.Heard && e.Text == "Barrier.":
-				return got
+				return uncertain, said
 			}
 		case <-deadline:
 			t.Fatal("the barrier did not come back")
@@ -697,6 +709,247 @@ func TestAnActsHoldInAGapOfAReplysAudioIsUncertain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAnActsHoldMarksAQueuedReplyBeforeItsWords fails if a reply whose audio
+// waits in the session's queue, with no playback begun and no words yet,
+// after its AgentAudioDone, is not uncertain once an act's hold drops its
+// audio: its first words, after the hold, must be reported uncertain and
+// kept out of Saved. Its control has no hold: the same reply plays whole,
+// all 1,440 samples, and its words are heard and saved (Sol's re-review of
+// PR #270 at 47ff1bcb).
+func TestAnActsHoldMarksAQueuedReplyBeforeItsWords(t *testing.T) {
+	const words = "The second answer was never played."
+	reply := samplePattern(0x3301, OutputRate*6/100)
+	for _, hold := range []bool{false, true} {
+		name := "control: no hold"
+		if hold {
+			name = "an act's hold before its first words"
+		}
+		t.Run(name, func(t *testing.T) {
+			o, d := openSampleOutput(t, true)
+			o.conn.ConversationText("assistant", "A first reply that blocks the speaker.")
+			waitEvent(t, o.conv, voice.Said)
+			o.conn.Audio(pcm16(samplePattern(0x1101, OutputRate*2)...))
+			waitDevice(t, d)
+			o.conn.AgentAudioDone()
+			o.conn.ConversationText("user", "And the next question?")
+			waitEvent(t, o.conv, voice.Heard)
+			o.conn.Audio(pcm16(reply...))
+			o.conn.AgentAudioDone()
+			wireBarrier(t, o)
+			s := o.conv.(*session)
+			s.mu.Lock()
+			queued := len(s.speeches) == 2 && s.speeches[1].pb == nil && !s.speeches[1].said && s.speeches[1].ended && s.last == s.speeches[1]
+			s.mu.Unlock()
+			if !queued {
+				t.Fatal("the second reply is not the last one, its audio waiting and no words yet")
+			}
+			if hold {
+				mode := o.conv.(voice.AudioHoldMode)
+				mode.HoldAudioMode(true, true)
+				mode.HoldAudioMode(false, false)
+			}
+			o.conn.ConversationText("assistant", words)
+			said := waitEvent(t, o.conv, voice.Said)
+			saved := savedHolds(o.conv, words)
+			d.openGate()
+			if !hold {
+				eventually(t, "the reply at the device", func() bool { return countPatternSamples(d.played(), 0x3301) == len(reply) })
+				if said.Uncertain || !saved {
+					t.Fatalf("control: Said = %+v, saved %v; want the played reply heard and saved", said, saved)
+				}
+				return
+			}
+			if !said.Uncertain || saved {
+				t.Fatalf("Said = %+v, saved %v; want the dropped reply's words uncertain and not saved", said, saved)
+			}
+			// The next reply plays after whatever was queued before it.
+			o.conn.ConversationText("user", "Barrier.")
+			waitEvent(t, o.conv, voice.Heard)
+			next := samplePattern(0x7701, OutputRate/10)
+			sendSampleReply(o, []string{"text", "audio", "done"}, "The next reply.", next)
+			eventually(t, "the next reply at the device", func() bool { return countPatternSamples(d.played(), 0x7701) >= len(next) })
+			if n := countPatternSamples(d.played(), 0x3301); n != 0 {
+				t.Fatalf("%d samples of the dropped reply played", n)
+			}
+		})
+	}
+}
+
+// TestAnActsHoldInEveryReplyState fails if an act's hold misjudges a reply
+// of the agent's, in any state it can find one in, or the words of the reply
+// that come after the hold. The reply's audio is none, waiting in the
+// session's queue, playing at the speaker, or all played; its words come
+// none, after the hold only, before and after it, before it only, or while
+// it lasts and after it; its AgentAudioDone comes before the hold, during
+// it, or after the hold and its last words; and a call's answer goes to
+// Deepgram after it or not.
+//
+// The reply is uncertain (voice.SpeechUncertain, and its words out of Saved)
+// when the hold drops audio of it, waiting or playing; when it is the reply
+// that takes the agent's audio, before its AgentAudioDone and with no answer
+// sent, whose audio may still come; or when its words came with none of its
+// audio. Else all of its audio played, and the room heard it. Words while
+// the hold lasts are never reported or saved, and change none of this. Its
+// words after the hold are as uncertain as it is; after an answer, they are
+// the answer's, which are uncertain when the answer began during the hold.
+// Audio the hold drops never plays. Sol's reviews of PR #270 found six of
+// these states misjudged; this table holds them all.
+func TestAnActsHoldInEveryReplyState(t *testing.T) {
+	const before, during, after = "The reply's first words.", "Words while the hold lasts.", "The reply's last words."
+	for _, audio := range []string{"none", "queued", "playing", "drained"} {
+		for _, words := range []string{"none", "late", "some", "all", "during"} {
+			for _, done := range []string{"before", "during", "after"} {
+				for _, answered := range []bool{false, true} {
+					wordsBefore, wordsAfter := words == "some" || words == "all", words == "late" || words == "some" || words == "during"
+					if audio == "none" && !wordsBefore {
+						continue // no reply when the hold begins
+					}
+					name := fmt.Sprintf("audio %s, words %s, AgentAudioDone %s, answered %v", audio, words, done, answered)
+					t.Run(name, func(t *testing.T) {
+						t.Parallel()
+						o, d := openSampleOutput(t, audio == "queued" || audio == "playing", function("dispatch_read"))
+						s := o.conv.(*session)
+						var blocker uint64
+						if audio == "queued" {
+							// A reply before it plays at the blocked speaker, so
+							// its audio waits in the session's queue.
+							o.conn.ConversationText("assistant", "A reply that blocks the speaker.")
+							blocker = waitEvent(t, o.conv, voice.Said).Speech
+							o.conn.Audio(pcm16(samplePattern(0x1101, OutputRate*2)...))
+							waitDevice(t, d)
+							o.conn.AgentAudioDone()
+							o.conn.ConversationText("user", "And the next question?")
+							waitEvent(t, o.conv, voice.Heard)
+						}
+						if wordsBefore {
+							o.conn.ConversationText("assistant", before)
+							waitEvent(t, o.conv, voice.Said)
+						}
+						reply := samplePattern(0x3301, OutputRate/10)
+						if audio != "none" {
+							o.conn.Audio(pcm16(reply...))
+						}
+						if audio == "drained" {
+							waitEvent(t, o.conv, voice.SpeechEnded)
+						}
+						if done == "before" {
+							o.conn.AgentAudioDone()
+						}
+						if answered {
+							answerCall(t, o, "fc_answer")
+						} else {
+							wireBarrier(t, o)
+						}
+						s.mu.Lock()
+						sp := s.speeches[len(s.speeches)-1]
+						s.mu.Unlock()
+						if audio == "playing" {
+							eventually(t, "the reply to play at the blocked speaker", func() bool { return unplayed(s, sp) })
+						}
+						s.mu.Lock()
+						waiting := slices.ContainsFunc(s.queue, func(it speechItem) bool { return it.sp == sp })
+						state := map[string]bool{
+							"no playback": sp.pb == nil, "waiting": waiting, "said": sp.said, "ended": sp.ended,
+							"current": s.current == sp, "last": s.last == sp, "answer next": s.newAudio,
+						}
+						s.mu.Unlock()
+						state["unplayed"] = unplayed(s, sp)
+						want := map[string]bool{
+							"no playback": audio == "none" || audio == "queued", "waiting": audio == "queued", "said": wordsBefore,
+							"ended": done == "before", "current": done != "before", "last": done == "before" && !answered,
+							"answer next": answered, "unplayed": audio == "playing",
+						}
+						if !maps.Equal(state, want) {
+							t.Fatalf("the reply's state is %v, want %v", state, want)
+						}
+
+						mode := o.conv.(voice.AudioHoldMode)
+						mode.HoldAudioMode(true, true)
+						if done != "before" {
+							// The rest of the reply's audio, or the answer's,
+							// comes while the hold lasts.
+							o.conn.Audio(pcm16(samplePattern(0x5501, OutputRate/10)...))
+							if done == "during" {
+								o.conn.AgentAudioDone()
+							}
+						}
+						if words == "during" {
+							o.conn.ConversationText("assistant", during)
+						}
+						wireBarrier(t, o)
+						mode.HoldAudioMode(false, false)
+						if wordsAfter {
+							o.conn.ConversationText("assistant", after)
+						}
+						if done == "after" || (answered && done == "before") {
+							// The reply's AgentAudioDone, or the answer's, which
+							// ends it as Deepgram ends every reply.
+							o.conn.AgentAudioDone()
+						}
+						uncertain, said := eventsThrough(t, o)
+
+						wantUncertain := audio == "queued" || audio == "playing" || // audio of it dropped
+							(done != "before" && !answered) || // audio of it may still come
+							audio == "none" // words with none of its audio
+						wantAfter := wantUncertain
+						if answered {
+							// The answer began during the hold, with its audio
+							// or its words.
+							wantAfter = done != "before" || words == "during"
+						}
+						if uncertain[sp.id] != wantUncertain {
+							t.Errorf("the reply is uncertain: %v, want %v", uncertain[sp.id], wantUncertain)
+						}
+						if blocker != 0 && !uncertain[blocker] {
+							t.Errorf("the blocking reply the hold cut is not uncertain: %v", uncertain)
+						}
+						if e, ok := said[after]; wordsAfter && (!ok || e.Uncertain != wantAfter) {
+							t.Errorf("the words after the hold: %+v (reported %v), want uncertain %v", e, ok, wantAfter)
+						}
+						if _, ok := said[during]; ok || savedHolds(o.conv, during) {
+							t.Errorf("words while the hold lasted are reported: %v, or saved: %+v", ok, o.conv.Saved())
+						}
+						if got := savedHolds(o.conv, before); wordsBefore && got == wantUncertain {
+							t.Errorf("its words before the hold are saved: %v, want %v; Saved() = %+v", got, !wantUncertain, o.conv.Saved())
+						}
+						if got := savedHolds(o.conv, after); wordsAfter && got == wantAfter {
+							t.Errorf("its words after the hold are saved: %v, want %v; Saved() = %+v", got, !wantAfter, o.conv.Saved())
+						}
+
+						// The next reply plays after whatever was queued before it.
+						d.openGate()
+						next := samplePattern(0x7701, OutputRate/10)
+						sendSampleReply(o, []string{"text", "audio", "done"}, "The next reply.", next)
+						eventually(t, "the next reply at the device", func() bool { return countPatternSamples(d.played(), 0x7701) >= len(next) })
+						if n := countPatternSamples(d.played(), 0x5501); n != 0 {
+							t.Errorf("%d samples of the audio the hold dropped played", n)
+						}
+						played := countPatternSamples(d.played(), 0x3301)
+						if (audio == "queued" && played != 0) || (audio == "playing" && played >= len(reply)) || (audio == "drained" && played != len(reply)) {
+							t.Errorf("%d of the reply's %d samples played", played, len(reply))
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// unplayed reports whether the Output holds audio of sp it has not played.
+func unplayed(s *session, sp *speech) bool {
+	s.mu.Lock()
+	pb := sp.pb
+	s.mu.Unlock()
+	if pb == nil {
+		return false
+	}
+	sp.writeMu.Lock()
+	written := sp.written
+	sp.writeMu.Unlock()
+	_, played, ended := pb.SpeechProgress()
+	return !ended && time.Duration(written)*time.Second/OutputRate > played
 }
 
 // TestSpeechEndsWhenDeepgramStopsSending fails if a reply whose audio stops

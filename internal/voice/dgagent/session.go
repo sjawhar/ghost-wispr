@@ -547,7 +547,9 @@ func (s *session) heard(text string) {
 // held the reply under way, the first of a reply of their own (newWords),
 // which goes on with the held reply, though its AgentAudioDone came since.
 // Answered calls note them. While an act's hold lasts they are dropped, and
-// the rest of their reply is uncertain (HoldAudioMode).
+// change nothing of their reply's: the hold judged, as it began, whether the
+// room heard each reply, and a reply begun while it lasts is uncertain
+// (HoldAudioMode).
 func (s *session) said(text string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -593,7 +595,6 @@ func (s *session) said(text string) {
 		}
 	}
 	if s.discard {
-		sp.uncertain = true
 		s.mu.Unlock()
 		return
 	}
