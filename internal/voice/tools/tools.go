@@ -246,6 +246,11 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 			s.mu.Unlock()
 			return Result{Status: StatusError}
 		}
+		if s.callInFlightLocked(call.ID) {
+			result := s.refuseDuplicateLocked(&call, handler.function.Writes)
+			s.mu.Unlock()
+			return result
+		}
 		callCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		running := &runningCall{cancel: cancel}
@@ -254,10 +259,11 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 
 		person, result := s.resolveAskPerson(callCtx, &call)
 		s.mu.Lock()
-		if s.calls[call.ID] == running {
+		owned := s.calls[call.ID] == running
+		if owned {
 			delete(s.calls, call.ID)
 		}
-		if running.cancelled || callCtx.Err() != nil {
+		if !owned || running.cancelled || callCtx.Err() != nil {
 			result = Result{Status: StatusCancelled}
 		}
 		if result.Status != StatusOK {
@@ -276,6 +282,11 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 	if preparation != nil && preparation.Status == StatusCancelled {
 		call.act = s.nextAct(call.SessionID)
 		result := s.recordRejected(&call, *preparation)
+		s.mu.Unlock()
+		return result
+	}
+	if s.callInFlightLocked(call.ID) {
+		result := s.refuseDuplicateLocked(&call, handler.function.Writes)
 		s.mu.Unlock()
 		return result
 	}
@@ -326,6 +337,35 @@ func (s *Set) Run(ctx context.Context, call Call) Result {
 	result := handler.run(callCtx, &call)
 	if callCtx.Err() != nil {
 		return Result{Status: StatusCancelled}
+	}
+	return result
+}
+
+// callInFlightLocked includes a write while it waits for or speaks its read-back.
+func (s *Set) callInFlightLocked(id string) bool {
+	if _, ok := s.calls[id]; ok {
+		return true
+	}
+	if _, ok := s.actHooks[id]; ok {
+		return true
+	}
+	if s.activeAct != nil && s.activeAct.id == id {
+		return true
+	}
+	for i := range s.acts {
+		if s.acts[i].CallID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// refuseDuplicateLocked leaves the original call's cancellation handle intact.
+func (s *Set) refuseDuplicateLocked(call *Call, writes bool) Result {
+	result := refusedResult("A function call with this ID is already running.")
+	if writes {
+		call.act = s.nextAct(call.SessionID)
+		return s.recordRejected(call, result)
 	}
 	return result
 }

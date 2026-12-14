@@ -55,3 +55,18 @@ func TestFunctionCallsAreLoggedAtArrivalWithoutArguments(t *testing.T) {
 		t.Fatalf("logged calls = %v, want both names in arrival order", found)
 	}
 }
+
+func TestDuplicateFunctionItemsReachTheToolBoundary(t *testing.T) {
+	conversation, conn, _, _ := open(t, function("ask_person"))
+	defer closeConversation(t, conversation)
+	conn.DelegationCreated("delegation", "response")
+	conn.ResponseCreated("delegation", "response")
+	for range 2 {
+		conn.FunctionCall("delegation", "same-call", "ask_person", json.RawMessage(`{"person":"Sam"}`))
+	}
+	first := waitEvent(t, conversation, voice.Call)
+	second := waitEvent(t, conversation, voice.Call)
+	if first.Call.ID != "same-call" || second.Call.ID != "same-call" {
+		t.Fatalf("duplicate items became calls %q and %q", first.Call.ID, second.Call.ID)
+	}
+}
