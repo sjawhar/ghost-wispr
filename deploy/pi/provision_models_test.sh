@@ -115,26 +115,6 @@ config_paths() {
   ' "$1"
 }
 
-# provider_names FILE prints the name of each provider FILE names, one a line, as written: each key
-# one level under the top-level providers key, read as config_paths reads the file. A name may hold
-# a dot (internal/config's providerNameOK takes any name with no slash and no whitespace), which a
-# dotted path cannot tell from a setting under the provider, so the names are not read from
-# config_paths.
-provider_names() {
-  awk '
-    /^[[:space:]]*(#|-|$)/ { next }
-    {
-      indent = match($0, /[^[:space:]]/) - 1
-      line = substr($0, indent + 1)
-      if (line !~ /^[^:]+:([[:space:]]|$)/) next
-      while (depth > 0 && indents[depth] >= indent) depth--
-      key = line; sub(/:.*/, "", key)
-      if (depth == 1 && keys[1] == "providers") print key
-      depth++; indents[depth] = indent; keys[depth] = key
-    }
-  ' "$1"
-}
-
 # The settings that providers replaced (internal/config, removedSettings): a start that finds one
 # warns, and the role it set is off.
 readonly removed_settings=(genai_backend gcp_project gcp_location embedding_model deepgram_model
@@ -142,24 +122,13 @@ readonly removed_settings=(genai_backend gcp_project gcp_location embedding_mode
   voice.tts_engine voice.tts_model voice.tts_voice voice.tts_location
   voice.gptlive.openai_identity_provider_id voice.gptlive.openai_service_account_id)
 
-# The office Pi's providers: the ones A8 (accept-slice2.sh, expected_running_providers) checks the
-# running process against. The template names exactly these.
-readonly pi_providers=(deepgram openai vertex vertex-us)
-
-# assert_models FILE: FILE names exactly the office Pi's providers, each in the Pi's Google project
-# where it is Vertex AI, with the request labels Cloud Billing attributes the Pi's Gemini spend by,
-# and each role's provider/model; it sets no removed setting.
+# assert_models FILE: FILE names the office Pi's providers, each in the Pi's Google project where it
+# is Vertex AI, with the request labels Cloud Billing attributes the Pi's Gemini spend by, and each
+# role's provider/model; it sets no removed setting. That the template names no other provider is
+# internal/config's TestThePiConfigNamesExactlyThePisProviders, on the loader the Pi runs.
 assert_models() {
-  local file=$1 paths line path names name
+  local file=$1 paths line path
   paths=$(config_paths "$file")
-  names=$(provider_names "$file" | LC_ALL=C sort -u)
-  for name in "${pi_providers[@]}"; do
-    grep -Fqx -- "$name" <<<"$names" || fail "$file names no provider $name"
-  done
-  while IFS= read -r name; do
-    [[ -z $name || " ${pi_providers[*]} " == *" $name "* ]] \
-      || fail "$file names the provider $name, which is not one of the Pi's (${pi_providers[*]})"
-  done <<<"$names"
   for line in \
     'providers.vertex.api: vertex' \
     "providers.vertex.project: $PI_GCP_PROJECT" \
@@ -244,24 +213,6 @@ for path in "${removed_settings[@]}"; do
   fi
   [[ $refusal == *"still sets $path,"* ]] || fail "the template check refused $path planted in it for another reason: $refusal"
 done
-
-# The provider check sees a provider added to the template, such as a model gateway, by any name,
-# one with a dot in it too, and one removed from it, and names it.
-for extra in gateway gateway.v1; do
-  awk -v extra="$extra" '{ print } /^providers:$/ { print "  " extra ":"; print "    api: openai" }' \
-    "$template" >"$planted"
-  if refusal=$(assert_models "$planted" 2>&1); then
-    fail "the template check did not find a $extra provider added to it"
-  fi
-  [[ $refusal == *"names the provider $extra,"* ]] \
-    || fail "the template check refused a $extra provider added to it for another reason: $refusal"
-done
-awk '/^  deepgram:/ { skip = 1; next } skip && /^    / { next } { skip = 0; print }' "$template" >"$planted"
-if refusal=$(assert_models "$planted" 2>&1); then
-  fail 'the template check did not find the deepgram provider removed from it'
-fi
-[[ $refusal == *'names no provider deepgram'* ]] \
-  || fail "the template check refused the template without deepgram for another reason: $refusal"
 
 # The template holds every setting the nightly update installs: nothing is substituted, and no Envoy
 # webhook setting is left.

@@ -86,6 +86,32 @@ func TestThePiConfigSearchesOnVertexAI(t *testing.T) {
 	}
 }
 
+// piProviders are the office Pi's providers: the ones deploy/pi/accept-slice2.sh's
+// A8 (expected_running_providers) checks the running process against.
+var piProviders = []string{"deepgram", "openai", "vertex", "vertex-us"}
+
+// TestThePiConfigNamesExactlyThePisProviders fails if the office Pi's config,
+// read by the loader the unit runs, lacks one of piProviders or names another
+// provider beside them, such as a model gateway, whose row on the settings page
+// can read Fails. It names each missing or extra provider.
+func TestThePiConfigNamesExactlyThePisProviders(t *testing.T) {
+	clearVoiceEnv(t)
+	cfg, _, err := Load(piConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range piProviders {
+		if _, ok := cfg.Providers[name]; !ok {
+			t.Errorf("%s names no provider %q", piConfigPath, name)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Providers)) {
+		if !slices.Contains(piProviders, name) {
+			t.Errorf("%s names the provider %q, which is not one of the Pi's %q", piConfigPath, name, piProviders)
+		}
+	}
+}
+
 // TestThePiConfigLabelsItsGeminiSpendWithItsOwnerProjectAndStream fails if
 // the office Pi's config does not name its Vertex AI providers vertex and
 // vertex-us, or if a generate call on one of its Vertex AI providers would
