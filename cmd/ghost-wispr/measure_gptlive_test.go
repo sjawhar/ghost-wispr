@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -387,12 +388,122 @@ func TestTheTimelineFindsTheKnownOffsets(t *testing.T) {
 		fmt.Sprintf("second half: %d words;", secondHalf), fmt.Sprintf("start min %d ms", secondMin),
 		"longest run with no loud frame inside one answer: 2400 ms (q5.wav", "Z is 2000 ms",
 		"split: q5.wav", "quiet run 2400 ms",
-		"control (a): ends moved 500 ms later: FAIL", "control (a): starts moved 180 ms earlier: FAIL",
+		"control (a): ends moved 500 ms later: FAIL: the largest end offset is 2100 ms, past 1700 ms",
+		"control (a): starts moved 180 ms earlier: FAIL: the smallest start offset is 500 ms, under 650 ms",
 		"control (b): 1000 ms of zeros after word 3",
 		"NOTE: on the Output's clock",
 	)
 	if !strings.HasPrefix(report.verdict, "PASS") {
 		t.Fatalf("verdict %q, want PASS", report.verdict)
+	}
+}
+
+// transcriptStep is the index in b.steps of word id's transcript delta.
+func (b *synthRun) transcriptStep(t *testing.T, id int) int {
+	t.Helper()
+	for i, s := range b.steps {
+		if s.trace != nil && s.trace.Kind == gptlive.TraceTranscript && s.trace.Text == fmt.Sprintf(" w%d", id) {
+			return i
+		}
+	}
+	t.Fatalf("no transcript delta for w%d", id)
+	return -1
+}
+
+// TestAWordSplitAcrossDeltasIsMeasuredWhole fails if a word whose transcript
+// comes in two deltas, as GPT-Live sends " raind" then "rops," (wire-run2
+// lines 37 and 40), is not matched as one word from its first delta's
+// start_ms to its last delta's end_ms. Sol's reproduction on PR #272: w57,
+// its audio ending 2,000 ms after its transcript, split into " w" and "57",
+// was dropped, and the run passed.
+func TestAWordSplitAcrossDeltasIsMeasuredWhole(t *testing.T) {
+	b := synthAnswers()
+	i := b.transcriptStep(t, 57)
+	n := b.steps[i].trace.N
+	e := b.words[57].audioEnd/24 - 2000
+	b.steps = slices.Insert(slices.Delete(b.steps, i, i+1), i,
+		synthStep{trace: &gptlive.TraceEvent{Kind: gptlive.TraceTranscript, N: n, Text: " w", StartMS: int64Ptr(e - 400), EndMS: int64Ptr(e - 200), EventID: "event_57a"}},
+		synthStep{trace: &gptlive.TraceEvent{Kind: gptlive.TraceTranscript, N: n, Text: "57", StartMS: int64Ptr(e - 200), EndMS: int64Ptr(e), EventID: "event_57b"}},
+	)
+	report := analyseTimeline(t.Context(), recordSynth(t, b), newFakeWhisper(t).client(), defaultTimelineOptions())
+	if report.words != len(b.matched()) || report.maxEndMS != 2000 {
+		t.Fatalf("matched %d words, largest end offset %d ms; want %d and 2000: the split word is one word", report.words, report.maxEndMS, len(b.matched()))
+	}
+	if report.verdict != "FAIL: the largest end offset is 2000 ms, past 1700 ms" {
+		t.Fatalf("verdict %q, want FAIL for the split word's end", report.verdict)
+	}
+}
+
+// TestALateWordIsMatchedByItsPlaceNotItsTime fails if a word whose audio lies
+// far after its transcript times is left out of the measurement: the
+// instrument exists to find such words. Sol's reproduction on PR #272: w30 and
+// w31, the first two words of the second answer, given transcript times
+// 3,100 ms before their audio, were not matched, and the run passed.
+func TestALateWordIsMatchedByItsPlaceNotItsTime(t *testing.T) {
+	b := synthAnswers()
+	for _, id := range []int{30, 31} {
+		e := b.steps[b.transcriptStep(t, id)].trace
+		e.StartMS, e.EndMS = int64Ptr(b.words[id].audioStart/24-3100), int64Ptr(b.words[id].audioEnd/24-3100)
+	}
+	report := analyseTimeline(t.Context(), recordSynth(t, b), newFakeWhisper(t).client(), defaultTimelineOptions())
+	if report.words != len(b.matched()) || report.maxEndMS != 3100 {
+		t.Fatalf("matched %d words, largest end offset %d ms; want %d and 3100: w31 is measured", report.words, report.maxEndMS, len(b.matched()))
+	}
+	if report.verdict != "FAIL: the largest end offset is 3100 ms, past 1700 ms" {
+		t.Fatalf("verdict %q, want FAIL for the late word", report.verdict)
+	}
+}
+
+// TestTheWireRunsWordsAreRebuiltAcrossDeltas fails if the transcript words
+// rebuilt from the probe's recorded wire (internal/voice/gptlive/testdata) do
+// not join " raind" and "rops," into "raindrops" over both deltas' times, keep
+// a "." delta from moving " Paris"'s end, or start a new word at "10" after a
+// delta that is a space alone.
+func TestTheWireRunsWordsAreRebuiltAcrossDeltas(t *testing.T) {
+	rebuilt := map[string][]timelineTranscriptWord{}
+	for _, run := range []string{"wire-run1.jsonl", "wire-run2.jsonl"} {
+		f, err := os.Open(filepath.Join("..", "..", "internal", "voice", "gptlive", "testdata", run))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fragments []timelineFragment
+		for scan := bufio.NewScanner(f); scan.Scan(); {
+			var e struct {
+				Kind    string `json:"kind"`
+				Text    string `json:"text"`
+				StartMS *int64 `json:"start_ms"`
+				EndMS   *int64 `json:"end_ms"`
+			}
+			if err := json.Unmarshal(scan.Bytes(), &e); err != nil {
+				t.Fatalf("%s: %v", run, err)
+			}
+			if e.Kind == "text" {
+				fragments = append(fragments, timelineFragment{Text: e.Text, StartMS: e.StartMS, EndMS: e.EndMS})
+			}
+		}
+		_ = f.Close()
+		rebuilt[run] = timelineTranscriptWords(fragments)
+	}
+	for _, want := range []struct {
+		run, norm  string
+		start, end int64
+	}{
+		{"wire-run2.jsonl", "raindrops", 2400, 2800},
+		{"wire-run2.jsonl", "raindrops", 15600, 16000},
+		{"wire-run1.jsonl", "paris", 200, 400},
+		{"wire-run1.jsonl", "or", 54600, 54800},
+		{"wire-run1.jsonl", "ten", 55000, 55200},
+	} {
+		if !slices.Contains(rebuilt[want.run], timelineTranscriptWord{norm: want.norm, startMS: want.start, endMS: want.end, timed: true}) {
+			t.Errorf("%s: no word %q over [%d, %d] ms in %v", want.run, want.norm, want.start, want.end, rebuilt[want.run])
+		}
+	}
+	for run, words := range rebuilt {
+		for _, w := range words {
+			if w.norm == "raind" || w.norm == "rops" || w.norm == "orten" {
+				t.Errorf("%s: a word %q rebuilt from parts of others", run, w.norm)
+			}
+		}
 	}
 }
 
@@ -480,6 +591,48 @@ func statusServer(t *testing.T, active *atomic.Bool) string {
 	return srv.URL + "/api/status"
 }
 
+// statusRig answers GET /api/status as statusServer does, counts the reads,
+// and holds read number hold (from 1; 0 holds none) until release closes,
+// closing held when it comes.
+type statusRig struct {
+	url      string
+	active   atomic.Bool
+	reads    atomic.Int64
+	hold     int64
+	held     chan struct{}
+	release  chan struct{}
+	released sync.Once
+}
+
+func newStatusRig(t *testing.T, hold int64) *statusRig {
+	t.Helper()
+	r := &statusRig{hold: hold, held: make(chan struct{}), release: make(chan struct{})}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if r.reads.Add(1) == r.hold {
+			close(r.held)
+			<-r.release
+		}
+		id := ""
+		if r.active.Load() {
+			id = "2026-12-14-meeting"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"paused": id == "", "capturing": id != "", "active_session_id": id})
+	}))
+	t.Cleanup(func() {
+		r.released.Do(func() { close(r.release) })
+		srv.Close()
+	})
+	r.url = srv.URL + "/api/status"
+	return r
+}
+
+// meetingStarts makes the status read a session active, and answers a held
+// read so.
+func (r *statusRig) meetingStarts() {
+	r.active.Store(true)
+	r.released.Do(func() { close(r.release) })
+}
+
 // writeQuestions writes n questions, each 400 ms of a 16 kHz tone.
 func writeQuestions(t *testing.T, n int) string {
 	t.Helper()
@@ -514,14 +667,12 @@ func fakeLiveBackends(server *gptlivetest.Server, f *fakeWhisper) timelineBacken
 }
 
 // answerQuestions plays GPT-Live on conn: it streams, and once a question's
-// audio has come and stopped it answers with 8 words, 2.3 s from its first
-// loud frame to its last, each with its fragment. It reports each question
-// heard on heard, and closes closed when the client sends session.close. The
-// first answer's fragments lie at 0 ms and the later ones' far ahead, so that
-// each answer's words match its own fragments: the matcher reads the
-// fragments that end no more than 2 s before an answer's speech.
-func answerQuestions(conn *gptlivetest.Conn, heard chan<- int, closed chan<- struct{}) {
-	inQuestion, questions, words := false, 0, 0
+// audio has come and stopped it answers with words words, each 200 ms of
+// sound and 100 ms of quiet, each with its fragment at 0 ms (the words match
+// their fragments by their place). It reports each question heard on heard,
+// and closes closed when the client sends session.close.
+func answerQuestions(conn *gptlivetest.Conn, words int, heard chan<- int, closed chan<- struct{}) {
+	inQuestion, questions, sent := false, 0, 0
 	for event := range conn.Events() {
 		switch event.Type {
 		case gptlivetest.SessionClose:
@@ -539,18 +690,14 @@ func answerQuestions(conn *gptlivetest.Conn, heard chan<- int, closed chan<- str
 				questions++
 				heard <- questions
 				var pcm []int16
-				for range 8 {
-					at := int64(1 << 40)
-					if questions == 1 {
-						at = 0
-					}
-					conn.OutputTranscriptAt(fmt.Sprintf(" w%d", words), at, at, fmt.Sprintf("event_%d", words))
-					amp := int16(3000 + 10*words)
+				for range words {
+					conn.OutputTranscriptAt(fmt.Sprintf(" w%d", sent), 0, 0, fmt.Sprintf("event_%d", sent))
+					amp := int16(3000 + 10*sent)
 					for i := range 4800 {
 						pcm = append(pcm, amp*int16(1-2*(i%2)))
 					}
 					pcm = append(pcm, make([]int16, 2400)...)
-					words++
+					sent++
 				}
 				conn.QueueAudio(pcm)
 			}
@@ -583,7 +730,7 @@ func TestTheTimelinePlaysEachQuestionAndKeepsTheStream(t *testing.T) {
 	conn.Expect(t, gptlivetest.SessionUnmute)
 	conn.Stream(t)
 	heard, closed := make(chan int, 8), make(chan struct{})
-	go answerQuestions(conn, heard, closed)
+	go answerQuestions(conn, 8, heard, closed)
 	var code int
 	select {
 	case code = <-done:
@@ -657,7 +804,7 @@ func TestTheTimelineStopsWhenTheUnitLeavesPause(t *testing.T) {
 	conn.Start(t)
 	conn.Stream(t)
 	heard, closed := make(chan int, 8), make(chan struct{})
-	go answerQuestions(conn, heard, closed)
+	go answerQuestions(conn, 8, heard, closed)
 	<-heard
 	active.Store(true)
 	select {
@@ -699,6 +846,103 @@ func TestTheTimelineRefusesWhileASessionIsActive(t *testing.T) {
 	}
 	if _, err := os.Stat(out); !os.IsNotExist(err) {
 		t.Fatalf("-out: %v, want it not created", err)
+	}
+}
+
+// TestAMeetingFoundAsTheRunEndsStopsIt fails if a status read in flight when
+// the session ends normally, which then reads a session active, does not stop
+// the run UNKNOWN before whisper-1 is asked anything. Sol's reproduction on PR
+// #272: the normal end took the stop first, the read's refusal was dropped,
+// and the run uploaded a speech.
+func TestAMeetingFoundAsTheRunEndsStopsIt(t *testing.T) {
+	server, whisper := gptlivetest.NewServer(t), newFakeWhisper(t)
+	status := newStatusRig(t, 2) // the first read after the start's
+	o := &timelineOptions{
+		questions: writeQuestions(t, 1), minutes: 0.3 / 60, windowEndMS: 2000, windowStartMS: 600, statusURL: status.url,
+		quietAfter: 300 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 50 * time.Millisecond,
+	}
+	var stdout, stderr strings.Builder
+	done := make(chan int, 1)
+	go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, whisper), &stdout, &stderr) }()
+	conn := server.Connection(t)
+	conn.Start(t)
+	conn.Stream(t)
+	heard, closed := make(chan int, 8), make(chan struct{})
+	go answerQuestions(conn, 2, heard, closed)
+	select {
+	case <-status.held:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the run read the status no second time")
+	}
+	select {
+	case <-closed:
+	case <-time.After(4 * time.Second):
+		t.Fatal("the run did not end its session")
+	}
+	// The read stays under way 1 s past the session's end: a run that does not wait for it
+	// asks whisper-1 meanwhile.
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if n := whisper.requests(); n != 0 {
+			t.Fatalf("whisper-1 was asked %d times while a status read was still under way", n)
+		}
+	}
+	status.meetingStarts()
+	var code int
+	select {
+	case code = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run did not end")
+	}
+	if code != 1 || !strings.Contains(stdout.String(), "UNKNOWN: refusing to run while recording") {
+		t.Fatalf("exit %d with %q, want 1 and UNKNOWN for the recorder", code, stdout.String())
+	}
+	if n := whisper.requests(); n != 0 {
+		t.Fatalf("whisper-1 was asked %d times, want none: the status read found a meeting before the analysis", n)
+	}
+}
+
+// TestTheStatusIsReadWhileGPTLiveOpens fails if the run does not read the
+// status every statusEvery while GPT-Live has not yet started the session,
+// or if a meeting found then does not stop the open UNKNOWN, with no unmute
+// and no question sent. Sol's reproduction on PR #272: no read in five
+// intervals of a held start.
+func TestTheStatusIsReadWhileGPTLiveOpens(t *testing.T) {
+	server, whisper := gptlivetest.NewServer(t), newFakeWhisper(t)
+	status := newStatusRig(t, 0)
+	o := &timelineOptions{
+		questions: writeQuestions(t, 1), minutes: 10, windowEndMS: 2000, windowStartMS: 600, statusURL: status.url,
+		quietAfter: 300 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 20 * time.Millisecond,
+	}
+	var stdout, stderr strings.Builder
+	done := make(chan int, 1)
+	go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, whisper), &stdout, &stderr) }()
+	conn := server.Connection(t)
+	conn.Expect(t, gptlivetest.SessionStart) // and no session.started
+	for deadline := time.Now().Add(time.Second); status.reads.Load() < 4; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the status was read %d times in 1 s while GPT-Live opened, want 4 or more", status.reads.Load())
+		}
+	}
+	status.meetingStarts()
+	var code int
+	select {
+	case code = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the open went on after the unit left pause")
+	}
+	if code != 1 || !strings.Contains(stdout.String(), "UNKNOWN: refusing to run while recording") {
+		t.Fatalf("exit %d with %q, want 1 and UNKNOWN for the recorder", code, stdout.String())
+	}
+	for {
+		select {
+		case event := <-conn.Events():
+			if event.Type == gptlivetest.SessionUnmute || event.Type == gptlivetest.SessionAudioAppend {
+				t.Fatalf("the run sent %s after the unit left pause", event.Type)
+			}
+			continue
+		case <-time.After(100 * time.Millisecond):
+		}
+		break
 	}
 }
 

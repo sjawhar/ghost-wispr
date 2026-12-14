@@ -23,6 +23,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
@@ -60,12 +62,6 @@ const (
 	timelineInsert          = timelineRate
 	timelineInsertWords     = 8
 	timelineInsertTolerance = 120
-	// timelineMatchAhead is how many transcript words ahead a whisper-1 word may match
-	// (gptlive-timeline-20261214/wordoff.py).
-	timelineMatchAhead = 4
-	// timelineFragmentsBefore is how long before a region's start a fragment may end and still
-	// be read for its words.
-	timelineFragmentsBefore = 2000
 	// timelineQuestionRate is the questions' rate, the microphone's, and timelineFeedFrame how
 	// much of them each input frame carries.
 	timelineQuestionRate = local.SampleRate
@@ -79,21 +75,23 @@ const (
 //	ghost-wispr measure gptlive-timeline -questions DIR [-minutes 10] [-out DIR] [-keep]
 //
 // It refuses unless -status-url reads the recorder paused with no active session, reads it
-// again every 5 s, and stops, closing its session, when that changes. Its Output plays on
-// ALSA's null PCM, so nothing plays in the room, and its only input is the questions. It plays
-// each 16 kHz mono 16-bit WAV of -questions, in name order and again from the first, into the
-// session in real time, the next once the answer has had 5 s with no loud frame, until
-// -minutes of answer audio (each answer's first to last loud frame) were measured. Then it
-// sends each speech of GPT-Live's own primary audio to OpenAI's whisper-1, with the voice's
-// credential, for its word times, and reports. The primary stream and the transcript deltas
-// are kept in -out (mode 0700), deleted at the end unless -keep.
+// again every 5 s from before it opens the session until it prints its report, and stops,
+// closing its session, when that changes. Its Output plays on ALSA's null PCM, so nothing
+// plays in the room, and its only input is the questions. It plays each 16 kHz mono 16-bit WAV
+// of -questions, in name order and again from the first, into the session in real time, the
+// next once the answer has had 5 s with no loud frame, until -minutes of answer audio (each
+// answer's first to last loud frame) were measured. Then it sends each speech of GPT-Live's own
+// primary audio to OpenAI's whisper-1, with the voice's credential, for its word times, matches
+// them by their place to the transcript's words, rebuilt across its deltas, and reports. The
+// primary stream and the transcript deltas are kept in -out (mode 0700), deleted at the end
+// unless -keep.
 //
 // PASS: at least 200 words matched, each word's audio ending at most -window-end-ms - 300 ms
-// after its fragment's end_ms and starting at least -window-start-ms + 50 ms after its
-// start_ms. FAIL: a word outside them, or an adapter whose primary count is not the
-// instrument's. UNKNOWN: fewer words, a control that does not fail, the recorder leaving
-// pause, or a run that ends short: the session ending, or three questions in a row with no
-// answer within 30 s. A wrong argument exits 2; anything but PASS exits 1.
+// after its end_ms and starting at least -window-start-ms + 50 ms after its start_ms. FAIL: a
+// word outside them, or an adapter whose primary count is not the instrument's. UNKNOWN: fewer
+// words, a control that does not fail, the recorder leaving pause, or a run that ends short:
+// the session ending, or three questions in a row with no answer within 30 s. A wrong argument
+// exits 2; anything but PASS exits 1.
 func runMeasureGPTLiveTimeline(args []string, stdout, stderr io.Writer) int {
 	o := timelineOptions{quietAfter: 5 * time.Second, answerTimeout: 30 * time.Second, statusEvery: 5 * time.Second}
 	flags := flag.NewFlagSet("measure gptlive-timeline", flag.ContinueOnError)
@@ -244,16 +242,38 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 		_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: %v\n", err)
 		return 1
 	}
-	stopped := playTimeline(ctx, o, b, rec, questions, stderr)
-	if err := rec.close(); err != nil {
+	// The guard reads the status from here to the report. The open, the session and
+	// whisper-1's requests run under its context, which a refusal cancels.
+	guard := startTimelineGuard(ctx, o.statusURL, o.statusEvery)
+	defer func() { _ = guard.stop() }()
+	stopped := playTimeline(guard.ctx, o, b, rec, questions, stderr)
+	closeErr := rec.close()
+	// A refusal wins over every other end of the session, its normal end included: settle
+	// waits for a read still in flight, and reads once more, before whisper-1 hears anything.
+	if err := guard.settle(); err != nil {
 		kept()
-		return unknown("the primary stream could not be kept in %s: %v", dir, err)
+		return unknown("%v", err)
 	}
-	if stopped.abort != "" {
+	switch {
+	case ctx.Err() != nil:
+		kept()
+		return unknown("interrupted")
+	case closeErr != nil:
+		kept()
+		return unknown("the primary stream could not be kept in %s: %v", dir, closeErr)
+	case stopped.abort != "":
 		kept()
 		return unknown("%s", stopped.abort)
 	}
-	report := analyseTimeline(ctx, rec, b.whisper, o)
+	report := analyseTimeline(guard.ctx, rec, b.whisper, o)
+	if err := guard.stop(); err != nil {
+		kept()
+		return unknown("%v", err)
+	}
+	if ctx.Err() != nil {
+		kept()
+		return unknown("interrupted")
+	}
 	if stopped.short != "" && !strings.HasPrefix(report.verdict, "FAIL: the adapter's clock") {
 		report.verdict = "UNKNOWN: " + stopped.short
 	}
@@ -268,15 +288,93 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 	return 1
 }
 
+// timelineGuard reads the recorder's status every interval while a run goes on. The first read
+// that refuses is kept and cancels ctx, under which the run opens its session, plays it and asks
+// whisper-1: the refusal stops each of them, and decides the run however else it ends.
+type timelineGuard struct {
+	url    string
+	parent context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
+	// reading is held through each read, so that settle waits for a read in flight.
+	reading  sync.Mutex
+	mu       sync.Mutex
+	err      error
+	quit     chan struct{}
+	quitOnce sync.Once
+	done     chan struct{}
+}
+
+func startTimelineGuard(parent context.Context, url string, every time.Duration) *timelineGuard {
+	ctx, cancel := context.WithCancel(parent)
+	g := &timelineGuard{url: url, parent: parent, ctx: ctx, cancel: cancel, quit: make(chan struct{}), done: make(chan struct{})}
+	go g.watch(every)
+	return g
+}
+
+func (g *timelineGuard) watch(every time.Duration) {
+	defer close(g.done)
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-g.quit:
+			return
+		case <-g.ctx.Done():
+			return
+		case <-ticker.C:
+			_ = g.read()
+		}
+	}
+}
+
+// read reads the status once, unless a read refused before, and returns the first refusal. A
+// read the run's interrupt cut short is no refusal.
+func (g *timelineGuard) read() error {
+	g.reading.Lock()
+	defer g.reading.Unlock()
+	if err := g.failure(); err != nil {
+		return err
+	}
+	err := checkSafeUnit(g.parent, g.url)
+	if err == nil || g.parent.Err() != nil {
+		return nil
+	}
+	g.mu.Lock()
+	g.err = err
+	g.mu.Unlock()
+	g.cancel()
+	return err
+}
+
+func (g *timelineGuard) failure() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.err
+}
+
+// settle waits for a read in flight, reads once more, and returns the first refusal.
+func (g *timelineGuard) settle() error { return g.read() }
+
+// stop ends the reads, after the one in flight, and returns the first refusal.
+func (g *timelineGuard) stop() error {
+	g.quitOnce.Do(func() { close(g.quit) })
+	<-g.done
+	g.cancel()
+	return g.failure()
+}
+
 // timelineStop is why a session stopped before -minutes of answer audio: abort when the run
-// must not go on to the analysis (the recorder left pause, an interrupt, a session that would
-// not open), short when it may but the verdict cannot rest on it.
+// must not go on to the analysis (a session that would not open or unmute), short when it
+// may but the verdict cannot rest on it. A refusal of the status and an interrupt are the
+// guard's and the context's, which runTimeline reads first.
 type timelineStop struct {
 	abort, short string
 }
 
 // playTimeline runs the session: it opens GPT-Live, unmutes it and releases its audio, as a
-// wake does, plays the questions into it in real time, and closes it.
+// wake does, plays the questions into it in real time, and closes it. ctx's end, a refusal of
+// the status or an interrupt, stops it at any point, the open included.
 func playTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, rec *timelineRecorder, questions []timelineQuestionClip, stderr io.Writer) timelineStop {
 	out := b.output()
 	defer func() { _ = out.Close() }()
@@ -292,23 +390,32 @@ func playTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, r
 	p := &timelinePlay{o: o, rec: rec, in: in, clips: make(chan []int16), clipDone: make(chan struct{}), stop: make(chan struct{})}
 	var wg sync.WaitGroup
 	wg.Go(func() { p.events(ctx, conv, stderr) })
+	wg.Go(func() {
+		select {
+		case <-ctx.Done():
+			p.end("")
+		case <-p.stop:
+		}
+	})
 	if err := conv.Mute(false); err != nil {
-		p.halt(timelineStop{abort: fmt.Sprintf("GPT-Live did not unmute: %v", err)})
+		_ = conv.Close()
+		p.end("")
+		wg.Wait()
+		return timelineStop{abort: fmt.Sprintf("GPT-Live did not unmute: %v", err)}
 	}
 	conv.HoldAudio(false)
 	wg.Go(p.feed)
-	wg.Go(func() { p.guard(ctx) })
 	p.ask(questions)
-	p.halt(timelineStop{})
+	p.end("")
 	_ = conv.Close()
 	wg.Wait()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.why
+	return timelineStop{short: p.short}
 }
 
 // timelinePlay is one session's driving: the feeder plays clips into in, the asker waits for
-// each answer on the recorder, and the first stop halts every part.
+// each answer on the recorder, and end stops every part.
 type timelinePlay struct {
 	o        *timelineOptions
 	rec      *timelineRecorder
@@ -316,26 +423,31 @@ type timelinePlay struct {
 	clips    chan []int16
 	clipDone chan struct{}
 	stop     chan struct{}
-	once     sync.Once
+	stopOnce sync.Once
 	mu       sync.Mutex
-	why      timelineStop
-	answered int64 // samples of answer audio measured
+	short    string // why the session ended short, the first reason given
+	answered int64  // samples of answer audio measured
 }
 
-func (p *timelinePlay) halt(why timelineStop) {
-	p.once.Do(func() {
+// end stops the session's driving. why, when not "", is why the session ended short: the
+// first one given is kept, whether or not the driving had already stopped.
+func (p *timelinePlay) end(why string) {
+	if why != "" {
 		p.mu.Lock()
-		p.why = why
+		if p.short == "" {
+			p.short = why
+		}
 		p.mu.Unlock()
-		close(p.stop)
-	})
+	}
+	p.stopOnce.Do(func() { close(p.stop) })
 }
 
-// shortOf is a short stop: why, and how much of the answer audio asked for was measured.
-func (p *timelinePlay) shortOf(why string) timelineStop {
+// shortOf is why a session ended short, with how much of the answer audio asked for was
+// measured.
+func (p *timelinePlay) shortOf(why string) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return timelineStop{short: fmt.Sprintf("%s after %.1f of the %.1f s of answer audio asked for", why, float64(p.answered)/timelineRate, p.o.minutes*60)}
+	return fmt.Sprintf("%s after %.1f of the %.1f s of answer audio asked for", why, float64(p.answered)/timelineRate, p.o.minutes*60)
 }
 
 // timelineUnanswered is how many questions in a row may go unanswered before a run stops.
@@ -358,7 +470,7 @@ func (p *timelinePlay) ask(questions []timelineQuestionClip) {
 			return
 		}
 		if unanswered == timelineUnanswered {
-			p.halt(p.shortOf(fmt.Sprintf("%d questions in a row were not answered", unanswered)))
+			p.end(p.shortOf(fmt.Sprintf("%d questions in a row were not answered", unanswered)))
 			return
 		}
 		q := questions[k%len(questions)]
@@ -443,30 +555,9 @@ func (p *timelinePlay) feed() {
 	}
 }
 
-// guard reads the recorder's status every statusEvery and stops the run once it does not
-// read paused with no active session; an interrupt stops it too.
-func (p *timelinePlay) guard(ctx context.Context) {
-	ticker := time.NewTicker(p.o.statusEvery)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-p.stop:
-			return
-		case <-ctx.Done():
-			p.halt(timelineStop{abort: "interrupted"})
-			return
-		case <-ticker.C:
-			if err := checkSafeUnit(ctx, p.o.statusURL); err != nil {
-				p.halt(timelineStop{abort: err.Error()})
-				return
-			}
-		}
-	}
-}
-
 // events takes the conversation's events until they close: each SpeechEnded on the recorder,
-// each error on stderr, and a close the run did not ask for as a short stop, or, after an
-// interrupt, which closes the session too, as the interrupt.
+// each error on stderr, and a close that neither the run nor ctx's end asked for as a short
+// end.
 func (p *timelinePlay) events(ctx context.Context, conv voice.Conversation, stderr io.Writer) {
 	for event := range conv.Events() {
 		switch event.Kind {
@@ -475,10 +566,13 @@ func (p *timelinePlay) events(ctx context.Context, conv voice.Conversation, stde
 		case voice.Err:
 			_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: GPT-Live: %v\n", event.Err)
 		case voice.Closed:
-			if ctx.Err() != nil {
-				p.halt(timelineStop{abort: "interrupted"})
+			select {
+			case <-p.stop:
+			default:
+				if ctx.Err() == nil {
+					p.end(p.shortOf("the session ended"))
+				}
 			}
-			p.halt(p.shortOf("the session ended"))
 		}
 	}
 }
@@ -796,7 +890,7 @@ func timelineSpeeches(deltas []timelineDelta) []timelineSpeech {
 	return speeches
 }
 
-// timelineWord is one whisper-1 word matched to the fragment that holds it: its audio on the
+// timelineWord is one whisper-1 word matched to the transcript word it is: its audio on the
 // primary stream and its offsets, in ms.
 type timelineWord struct {
 	text                     string
@@ -821,8 +915,8 @@ func (rep *timelineReport) printf(format string, args ...any) {
 func samplesMS(n int64) float64 { return float64(n) * 1000 / timelineRate }
 
 // analyseTimeline reads a closed recorder: the answers and their quiet runs, each speech's
-// word times from whisper-1 matched to the fragments, the offsets on the primary clock, the
-// controls, and the verdict.
+// word times from whisper-1 matched to the transcript's words, the offsets on the primary
+// clock, the controls, and the verdict.
 func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient, o *timelineOptions) *timelineReport {
 	rep := &timelineReport{}
 	speeches := timelineSpeeches(r.deltas)
@@ -853,7 +947,6 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 		matched int
 	}
 	var regions []region
-	var words []timelineWord
 	var refused []string
 	for _, sp := range speeches {
 		span := timelineSpan{max(0, sp.firstLoud-timelineRegionPad), min(r.n, sp.lastLoudEnd+timelineRegionPad)}
@@ -867,12 +960,60 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 			refused = append(refused, err.Error())
 			continue
 		}
-		matched := matchTimelineWords(heard, r.fragments, samplesMS(span.start))
-		regions = append(regions, region{span: span, words: heard, matched: len(matched)})
-		words = append(words, matched...)
+		regions = append(regions, region{span: span, words: heard})
+	}
+	// Every region's words, in order, are matched to the whole transcript's words by their
+	// place among the others, never by their times: a word whose audio lies far from its
+	// transcript times is the one the measurement is for.
+	said := timelineTranscriptWords(r.fragments)
+	saidNorms := make([]string, len(said))
+	for i := range said {
+		saidNorms[i] = said[i].norm
+	}
+	var heardNorms []string
+	for _, rg := range regions {
+		for _, hw := range rg.words {
+			heardNorms = append(heardNorms, timelineNorm(hw.Word))
+		}
+	}
+	match := alignTimelineWords(saidNorms, heardNorms)
+	var words []timelineWord
+	untimed, next := 0, 0
+	for k := range regions {
+		rg := &regions[k]
+		baseMS := samplesMS(rg.span.start)
+		for i, hw := range rg.words {
+			m := match[next]
+			next++
+			// whisper-1 puts a region's leading silence into its first word.
+			if m < 0 || i == 0 {
+				continue
+			}
+			if !said[m].timed {
+				untimed++
+				continue
+			}
+			start, end := baseMS+hw.Start*1000, baseMS+hw.End*1000
+			words = append(words, timelineWord{
+				text: said[m].norm, audioStartMS: start, audioEndMS: end,
+				endOff:   int64(math.Round(end - float64(said[m].endMS))),
+				startOff: int64(math.Round(start - float64(said[m].startMS))),
+			})
+			rg.matched++
+		}
+	}
+	saidMatched := 0
+	for _, m := range match {
+		if m >= 0 {
+			saidMatched++
+		}
 	}
 	rep.words, rep.regions = len(words), len(regions)
 	rep.printf("gptlive-timeline: %d questions, %.1f s of answer audio; %d words matched in %d regions", len(r.questions), float64(answers.audio)/timelineRate, len(words), len(regions))
+	rep.printf("alignment: %d of %d transcript words matched to %d whisper-1 words", saidMatched, len(said), len(heardNorms))
+	if untimed > 0 {
+		rep.printf("NOTE: %d matched words have a delta with no start_ms or end_ms, and are not measured", untimed)
+	}
 	if len(refused) > 0 {
 		rep.printf("NOTE: %d of %d speeches were not transcribed; the first: %s", len(refused), len(speeches), refused[0])
 	}
@@ -928,17 +1069,19 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 		rep.verdict = fmt.Sprintf("UNKNOWN: matched %d words; the verdict needs %d", len(words), timelineMinWords)
 		return rep
 	}
-	endLimit, startLimit := o.windowEndMS-timelineEndMargin, o.windowStartMS+timelineStartMargin
+	// Control (a) and the verdict take the one decision, timelineWindow.fails: a control that
+	// the decision lets through means the decision that passes the run cannot fail.
+	window := timelineWindow{endLimit: o.windowEndMS - timelineEndMargin, startLimit: o.windowStartMS + timelineStartMargin}
 	endShift := o.windowEndMS - rep.maxEndMS + timelineShiftPast
 	startShift := rep.minStartMS - o.windowStartMS + timelineShiftPast
 	shiftedEnds, shiftedStarts := make([]int64, len(words)), make([]int64, len(words))
 	for i := range words {
 		shiftedEnds[i], shiftedStarts[i] = ends[i]+endShift, starts[i]-startShift
 	}
-	endsControl := timelineWindowHolds(shiftedEnds, starts, endLimit, startLimit)
-	startsControl := timelineWindowHolds(ends, shiftedStarts, endLimit, startLimit)
-	rep.printf("control (a): ends moved %d ms later: %s", endShift, passFail(endsControl))
-	rep.printf("control (a): starts moved %d ms earlier: %s", startShift, passFail(startsControl))
+	endsControl := window.fails(shiftedEnds, starts)
+	startsControl := window.fails(ends, shiftedStarts)
+	rep.printf("control (a): ends moved %d ms later: %s", endShift, failOrPass(endsControl))
+	rep.printf("control (a): starts moved %d ms earlier: %s", startShift, failOrPass(startsControl))
 	insertOK := false
 	for _, rg := range regions {
 		if rg.matched < timelineInsertWords || len(rg.words) < 4 {
@@ -954,17 +1097,15 @@ func analyseTimeline(ctx context.Context, r *timelineRecorder, w *whisperClient,
 		insertOK = ok
 		break
 	}
-	switch {
-	case endsControl || startsControl:
+	switch why := window.fails(ends, starts); {
+	case endsControl == "" || startsControl == "":
 		rep.verdict = "UNKNOWN: the window check cannot fail"
 	case !insertOK:
 		rep.verdict = "UNKNOWN: whisper-1's word times do not follow the audio"
-	case rep.maxEndMS > endLimit:
-		rep.verdict = fmt.Sprintf("FAIL: the largest end offset is %d ms, past %d ms", rep.maxEndMS, endLimit)
-	case rep.minStartMS < startLimit:
-		rep.verdict = fmt.Sprintf("FAIL: the smallest start offset is %d ms, under %d ms", rep.minStartMS, startLimit)
+	case why != "":
+		rep.verdict = "FAIL: " + why
 	default:
-		rep.verdict = fmt.Sprintf("PASS: %d words, every end offset at most %d ms and every start offset at least %d ms", len(words), endLimit, startLimit)
+		rep.verdict = fmt.Sprintf("PASS: %d words, every end offset at most %d ms and every start offset at least %d ms", len(words), window.endLimit, window.startLimit)
 	}
 	return rep
 }
@@ -1072,71 +1213,133 @@ func timelineNorm(word string) string {
 	return w
 }
 
-// matchTimelineWords matches whisper-1's words of a region that starts at baseMS on the primary
-// stream, in order, to the words of the fragments that end no more than 2 s before it, each
-// within four words ahead of the last match (wordoff.py). The region's first word is matched
-// but not kept: whisper-1 puts the region's leading silence into it.
-func matchTimelineWords(heard []whisperWord, fragments []timelineFragment, baseMS float64) []timelineWord {
-	type token struct {
-		word string
-		f    *timelineFragment
+// timelineTranscriptWord is one word of GPT-Live's transcript, rebuilt from its deltas, as the
+// matcher compares it (timelineNorm). Its start_ms is that of the first delta that holds one of
+// its letters or digits, and its end_ms that of the last: punctuation in a delta of its own,
+// as "." after " Paris", moves neither. timed is false when either delta gave no time.
+type timelineTranscriptWord struct {
+	norm           string
+	startMS, endMS int64
+	timed          bool
+}
+
+// timelineTranscriptWords rebuilds the transcript's words from its deltas, which split words
+// where they will: a delta that starts with no space goes on with the word the delta before it
+// ended in, as " raind" and "rops," make "raindrops,"; a delta that ends with a space, or holds
+// nothing but space, ends the word.
+func timelineTranscriptWords(fragments []timelineFragment) []timelineTranscriptWord {
+	var out []timelineTranscriptWord
+	var raw strings.Builder
+	var start, end *int64
+	spoken, open := false, false
+	flush := func() {
+		if n := timelineNorm(raw.String()); open && n != "" {
+			w := timelineTranscriptWord{norm: n, timed: start != nil && end != nil}
+			if w.timed {
+				w.startMS, w.endMS = *start, *end
+			}
+			out = append(out, w)
+		}
+		raw.Reset()
+		start, end, spoken, open = nil, nil, false, false
 	}
-	var seq []token
 	for i := range fragments {
 		f := &fragments[i]
-		if f.StartMS == nil || f.EndMS == nil || float64(*f.EndMS+timelineFragmentsBefore) < baseMS {
-			continue
-		}
-		for _, w := range strings.Fields(f.Text) {
-			if n := timelineNorm(w); n != "" {
-				seq = append(seq, token{n, f})
+		pieces := strings.Fields(f.Text)
+		first, _ := utf8.DecodeRuneInString(f.Text)
+		last, _ := utf8.DecodeLastRuneInString(f.Text)
+		leading := unicode.IsSpace(first)
+		for k, piece := range pieces {
+			if k > 0 || leading || !open {
+				flush()
+				open = true
+			}
+			raw.WriteString(piece)
+			if strings.IndexFunc(piece, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) >= 0 {
+				if !spoken {
+					start, spoken = f.StartMS, true
+				}
+				end = f.EndMS
 			}
 		}
-	}
-	var out []timelineWord
-	j := 0
-	for k, w := range heard {
-		n := timelineNorm(w.Word)
-		for jj := j; jj < min(j+timelineMatchAhead, len(seq)); jj++ {
-			if seq[jj].word != n {
-				continue
-			}
-			if k > 0 {
-				start, end := baseMS+w.Start*1000, baseMS+w.End*1000
-				out = append(out, timelineWord{
-					text: n, audioStartMS: start, audioEndMS: end,
-					endOff:   int64(math.Round(end - float64(*seq[jj].f.EndMS))),
-					startOff: int64(math.Round(start - float64(*seq[jj].f.StartMS))),
-				})
-			}
-			j = jj + 1
-			break
+		if len(pieces) == 0 || unicode.IsSpace(last) {
+			flush()
 		}
 	}
+	flush()
 	return out
 }
 
-// timelineWindowHolds says whether every end offset is at most endLimit and every start offset
-// at least startLimit.
-func timelineWindowHolds(ends, starts []int64, endLimit, startLimit int64) bool {
-	for _, e := range ends {
-		if e > endLimit {
-			return false
+// alignTimelineWords matches heard to said, two sequences of normalised words, by a longest
+// common subsequence: each word is matched by its place among the others, whatever its times.
+// It returns, for each word of heard, the index of the word of said it matched, or -1. An empty
+// word matches none.
+func alignTimelineWords(said, heard []string) []int {
+	n, m := len(said), len(heard)
+	// dirs holds, two bits a cell, how the best alignment of said[:i] and heard[:j] ends:
+	// 0 with said[i-1] matched to heard[j-1], 1 with said[i-1] left out, 2 with heard[j-1].
+	dirs := make([]byte, (n*m+3)/4)
+	prev, cur := make([]int32, m+1), make([]int32, m+1)
+	for i := 1; i <= n; i++ {
+		cur[0] = 0
+		for j := 1; j <= m; j++ {
+			k := (i-1)*m + j - 1
+			switch {
+			case said[i-1] != "" && said[i-1] == heard[j-1]:
+				cur[j] = prev[j-1] + 1
+			case prev[j] >= cur[j-1]:
+				cur[j] = prev[j]
+				dirs[k/4] |= 1 << (2 * (k % 4))
+			default:
+				cur[j] = cur[j-1]
+				dirs[k/4] |= 2 << (2 * (k % 4))
+			}
+		}
+		prev, cur = cur, prev
+	}
+	match := make([]int, m)
+	for j := range match {
+		match[j] = -1
+	}
+	for i, j := n, m; i > 0 && j > 0; {
+		k := (i-1)*m + j - 1
+		switch dirs[k/4] >> (2 * (k % 4)) & 3 {
+		case 0:
+			match[j-1] = i - 1
+			i, j = i-1, j-1
+		case 1:
+			i--
+		default:
+			j--
 		}
 	}
-	for _, s := range starts {
-		if s < startLimit {
-			return false
-		}
-	}
-	return true
+	return match
 }
 
-func passFail(pass bool) string {
-	if pass {
+// timelineWindow is the window's decision on a run's offsets, the one the verdict and its
+// shifted controls all take: every end offset at most endLimit, every start offset at least
+// startLimit.
+type timelineWindow struct {
+	endLimit, startLimit int64
+}
+
+// fails is why a word lies outside the window, or "" when every word lies inside.
+func (w timelineWindow) fails(ends, starts []int64) string {
+	if len(ends) > 0 && slices.Max(ends) > w.endLimit {
+		return fmt.Sprintf("the largest end offset is %d ms, past %d ms", slices.Max(ends), w.endLimit)
+	}
+	if len(starts) > 0 && slices.Min(starts) < w.startLimit {
+		return fmt.Sprintf("the smallest start offset is %d ms, under %d ms", slices.Min(starts), w.startLimit)
+	}
+	return ""
+}
+
+// failOrPass is a control's line for the window's decision on it.
+func failOrPass(why string) string {
+	if why == "" {
 		return "PASS"
 	}
-	return "FAIL"
+	return "FAIL: " + why
 }
 
 // offsetStats is the extreme (the largest when high, else the smallest), the median and the
@@ -1175,36 +1378,37 @@ func insertControl(ctx context.Context, w *whisperClient, audio []byte, before [
 	var worstBefore float64
 	lowAfter, highAfter := math.Inf(1), math.Inf(-1)
 	ok := true
-	j := 0
-	for i, word := range before {
-		n := timelineNorm(word.Word)
-		for jj := j; jj < min(j+timelineMatchAhead, len(after)); jj++ {
-			if timelineNorm(after[jj].Word) != n {
-				continue
+	beforeNorms, afterNorms := make([]string, len(before)), make([]string, len(after))
+	for i := range before {
+		beforeNorms[i] = timelineNorm(before[i].Word)
+	}
+	for j := range after {
+		afterNorms[j] = timelineNorm(after[j].Word)
+	}
+	for j, i := range alignTimelineWords(beforeNorms, afterNorms) {
+		if i < 0 {
+			continue
+		}
+		// Before the zeros, the third word's end touches them; after, the fourth's start.
+		moves := []float64{(after[j].Start - before[i].Start) * 1000, (after[j].End - before[i].End) * 1000}
+		if i <= 2 {
+			nBefore++
+			if i == 2 {
+				moves = moves[:1]
 			}
-			// Before the zeros, the third word's end touches them; after, the fourth's start.
-			moves := []float64{(after[jj].Start - word.Start) * 1000, (after[jj].End - word.End) * 1000}
-			if i <= 2 {
-				nBefore++
-				if i == 2 {
-					moves = moves[:1]
-				}
-				for _, d := range moves {
-					worstBefore = max(worstBefore, math.Abs(d))
-					ok = ok && math.Abs(d) <= timelineInsertTolerance
-				}
-			} else {
-				nAfter++
-				if i == 3 {
-					moves = moves[1:]
-				}
-				for _, d := range moves {
-					lowAfter, highAfter = min(lowAfter, d), max(highAfter, d)
-					ok = ok && math.Abs(d-moved) <= timelineInsertTolerance
-				}
+			for _, d := range moves {
+				worstBefore = max(worstBefore, math.Abs(d))
+				ok = ok && math.Abs(d) <= timelineInsertTolerance
 			}
-			j = jj + 1
-			break
+		} else {
+			nAfter++
+			if i == 3 {
+				moves = moves[1:]
+			}
+			for _, d := range moves {
+				lowAfter, highAfter = min(lowAfter, d), max(highAfter, d)
+				ok = ok && math.Abs(d-moved) <= timelineInsertTolerance
+			}
 		}
 	}
 	if nBefore == 0 || nAfter == 0 {

@@ -1778,12 +1778,14 @@ steps on the Pi as `ghost-wispr`, outside meetings, with no session active.
 sends, against the transcript times it gives them (`start_ms`, `end_ms`): the bounds that decide
 when the voice record calls a GPT-Live word heard (dispatch://INFRA-4592, slice S2). Run it on the
 Pi as `ghost-wispr`, outside meetings, with the unit paused and no session active. It refuses
-otherwise, reads `/api/status` again every 5 s, and stops, closing its session, once that changes.
-It opens one GPT-Live session as voice B does (the provider and credential of
-`voice.gptlive.model`, and `voice.backend_model`), with no functions. Its speaker is ALSA's `null`
-PCM, so nothing plays in the room, and its only input is the questions. It sends GPT-Live's own
-answers, and nothing of the room, to OpenAI's `whisper-1` for their word times, with the same
-credential.
+otherwise. It reads `/api/status` again every 5 s from before it opens the session until it prints
+its report, the session's opening and the transcription included, and stops, closing its session,
+once that changes; a read still under way when the session ends counts, and one more read comes
+before any audio goes to `whisper-1`. It opens one GPT-Live session as voice B does (the provider
+and credential of `voice.gptlive.model`, and `voice.backend_model`), with no functions. Its
+speaker is ALSA's `null` PCM, so nothing plays in the room, and its only input is the questions.
+It sends GPT-Live's own answers, and nothing of the room, to OpenAI's `whisper-1` for their word
+times, with the same credential.
 
 1. Make the questions: WAV files of synthesized speech, as "Inject speech for acceptance" uses, in
    16 kHz mono 16-bit (`ffmpeg -i IN -ar 16000 -ac 1 -sample_fmt s16 OUT.wav`). Each starts with
@@ -1806,21 +1808,23 @@ credential.
    stream and its transcript in `-out` (a new temporary directory unless given, mode 0700) and
    deletes them at the end unless `-keep` is given. Three questions in a row with no answer
    within 30 s, or a session that ends, stop it early, UNKNOWN; Ctrl-C stops it too.
-3. Read the report. A word's end offset is where its audio ends less its fragment's `end_ms`, and
-   its start offset where its audio starts less the fragment's `start_ms`, both counted on the
-   stream GPT-Live sends, every delta of it, never on what the speaker played. The report gives
-   the words matched and the speeches they came from, the largest end offset and the smallest
-   start offset with medians and 90th percentiles, each half of the session apart, the longest
-   run with no loud frame inside one answer against Z (2 s), and each answer that the voice split
-   into two speeches, with its quiet run. It passes when at least 200 words matched, every end
-   offset is at most `-window-end-ms` (2000) less 300 ms and every start offset at least
+3. Read the report. Each word is matched to the transcript by its place among the others, never by
+   its times, and a word GPT-Live's transcript splits across deltas (" raind", "rops,") is one
+   word, from its first delta's `start_ms` to its last's `end_ms`. A word's end offset is where its
+   audio ends less its `end_ms`, and its start offset where its audio starts less its `start_ms`,
+   both counted on the stream GPT-Live sends, every delta of it, never on what the speaker played.
+   The report gives the words matched and the speeches they came from, the largest end offset and
+   the smallest start offset with medians and 90th percentiles, each half of the session apart,
+   the longest run with no loud frame inside one answer against Z (2 s), and each answer that the
+   voice split into two speeches, with its quiet run. It passes when at least 200 words matched,
+   every end offset is at most `-window-end-ms` (2000) less 300 ms and every start offset at least
    `-window-start-ms` (600) plus 50 ms. Before the verdict it runs its controls: the same words
-   moved past each bound must fail; a copy of one speech with 1 s of zeros inserted after its
-   third word must move whisper-1's later words by 1 s and the earlier ones not at all; and a
-   NOTE gives how far a word's time moves when counted on what the speaker got. A control that
-   does not fail, fewer than 200 matched words or a run that stopped early reads UNKNOWN. A word
-   outside the window, or a voice whose count of the stream differs from the command's own,
-   reads FAIL.
+   moved past each bound must fail the same check that passes the run; a copy of one speech with 1
+   s of zeros inserted after its third word must move whisper-1's later words by 1 s and the
+   earlier ones not at all; and a NOTE gives how far a word's time moves when counted on what the
+   speaker got. A control that does not fail, fewer than 200 matched words or a run that stopped
+   early reads UNKNOWN. A word outside the window, or a voice whose count of the stream differs
+   from the command's own, reads FAIL.
 
 Post the report on dispatch://INFRA-7459. A word end later than 1,700 ms, a start earlier than
 650 ms or a quiet run inside one answer longer than 1,700 ms moves the window's bounds (B, its
