@@ -108,7 +108,7 @@ func TestVoiceDispatchWritesFollowCurrentEnvoySession(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":"comment-1"}`))
 	}))
 	defer server.Close()
-	client, err := dispatch.NewClient(server.URL, "token", server.Client())
+	client, err := dispatch.NewClient(server.URL, "token", "", server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestVoiceWriteKeepsSuppliedProjectWhenTargetIsCanonicalized(t *testing.T) {
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	client, err := dispatch.NewClient("http://localhost", "dispatch-token", http.DefaultClient)
+	client, err := dispatch.NewClient("http://localhost", "dispatch-token", "", http.DefaultClient)
 	if err != nil {
 		t.Fatal(err)
 	}

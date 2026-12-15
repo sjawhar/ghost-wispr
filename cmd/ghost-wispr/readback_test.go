@@ -351,7 +351,7 @@ func TestCancelAfterAudibleEndBeforeOutputEventCancelsAct(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":"comment-1"}`))
 	}))
 	defer server.Close()
-	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+	client, err := dispatch.NewClient(server.URL, "test-token", "", server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +454,7 @@ func TestAnUnmeasurableRealReadbackDoesNotWrite(t *testing.T) {
 	writes := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { writes <- struct{}{}; w.WriteHeader(http.StatusCreated) }))
 	defer server.Close()
-	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+	client, err := dispatch.NewClient(server.URL, "test-token", "", server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}

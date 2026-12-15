@@ -207,7 +207,7 @@ func TestEachSearchHitsReferenceReadsItsItem(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+	client, err := dispatch.NewClient(server.URL, "test-token", "", server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +265,7 @@ func TestAnUnreachableDispatchIsStatusUnreachable(t *testing.T) {
 func TestARefusedDispatchReadIsStatusRefused(t *testing.T) {
 	server := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)
-	client, err := dispatch.NewClient(server.URL, "test-token", server.Client())
+	client, err := dispatch.NewClient(server.URL, "test-token", "", server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}

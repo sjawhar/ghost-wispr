@@ -100,7 +100,7 @@ func TestLiveConciergeRoundTrip(t *testing.T) {
 			t.Fatalf("build the Gemini client: %v", err)
 		}
 	}
-	records, err := dispatch.NewClient(need("GHOST_WISPR_DISPATCH_URL"), need("GHOST_WISPR_DISPATCH_TOKEN"), nil)
+	records, err := dispatch.NewClient(need("GHOST_WISPR_DISPATCH_URL"), need("GHOST_WISPR_DISPATCH_TOKEN"), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

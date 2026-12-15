@@ -544,7 +544,7 @@ func unitDispatch(cfg *config.Config, logger *slog.Logger) *dispatch.Client {
 	if cfg.DispatchToken == "" || cfg.Concierge.DispatchURL == "" {
 		return nil
 	}
-	client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, newDispatchHTTP(logger))
+	client, err := dispatch.NewClient(cfg.Concierge.DispatchURL, cfg.DispatchToken, dispatchUserAgent(), newDispatchHTTP(logger))
 	if err != nil {
 		logger.Warn("the unit's Dispatch client", "error", err)
 		return nil

@@ -468,7 +468,7 @@ readonly dispatch_variable=GHOST_WISPR_DISPATCH_TOKEN deepgram_variable=GHOST_WI
 declare -A secret_of=([deepgram-key]=$PI_DEEPGRAM_SECRET [dispatch-token]=$PI_DISPATCH_TOKEN_SECRET)
 declare -A value_of=([deepgram-key]=$deepgram_value [dispatch-token]=$dispatch_value)
 
-# gcloud adds a version of one of the Pi's two secrets as Secret Manager does, from a file alone: it
+# gcloud adds a version of one of the Pi's two credentials as Secret Manager does, from a file alone: it
 # records its arguments, refuses an empty file, and keeps the file's bytes and mode in
 # $TEST_SECRETS. TEST_GCLOUD_FAIL refuses every call. curl logs its call and fails: no secret block
 # calls a web API.

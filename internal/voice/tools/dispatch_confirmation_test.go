@@ -46,7 +46,7 @@ func TestCreatedButUnconfirmedWritesKeepTheirLinksAndSoundAnError(t *testing.T) 
 				_, _ = w.Write([]byte(tc.response))
 			}))
 			defer server.Close()
-			client, err := dispatch.NewClient(server.URL, "token", server.Client())
+			client, err := dispatch.NewClient(server.URL, "token", "", server.Client())
 			if err != nil {
 				t.Fatal(err)
 			}

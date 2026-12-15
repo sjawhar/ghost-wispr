@@ -3,9 +3,9 @@
 # recorder is busy; or refresh the secret lines of .env alone.
 #
 #   update.sh           the nightly run: ghost-wispr-update-launcher.sh runs it, under its time limit
-#   update.sh secrets   ghost-wispr.service's ExecStartPre: write the four lines of .env that this
-#                       script owns, the secrets from Secret Manager; install nothing else, and
-#                       restart nothing
+#   update.sh secrets   ghost-wispr.service's ExecStartPre: refresh the two credentials and, when
+#                       installed pi.env names its secret, Dispatch's address; otherwise retain the
+#                       installed address, if any. Install nothing else, and restart nothing
 #
 # Each release carries its deploy set in ghost-wispr-pi-deploy.tar.gz, beside its binary: ten files
 # and the binary, which this script installs and rolls back together, and the five provisioning
@@ -38,8 +38,8 @@ source "$lib"
 # update.sh.prev with pi-lib.sh.prev, a pair that ran together, at once, and that pair installs the
 # release again (GPT-6.1 Sol's review of #212, round 2). update_test.sh's whole-set holds that this
 # list names each pi-lib.sh function the script calls.
-readonly LIB_FUNCTIONS=(durable_rename durable_remove render_config env_kept_lines env_secret_lines
-  config_override_names manager_override_names unit_drop_ins serve_conf_lines device_tailnet_name
+readonly LIB_FUNCTIONS=(durable_rename durable_remove render_config env_managed_kept_lines env_managed_secret_lines
+  env_dispatch_url_line config_override_names manager_override_names unit_drop_ins serve_conf_lines device_tailnet_name
   serve_lines_from_status bootstrap_drift journald_conf_values journald_value journald_expected
   journald_running journald_differences)
 lib_missing=()
@@ -74,10 +74,11 @@ readonly CERTIFICATE_JOURNAL="$DEPLOY_DIR/device.crt.version.new"
 # A rollback reads the status of a recorder whose state it could not read again every RECHECK_EVERY
 # seconds, and at most ROLLBACK_READS times.
 readonly RECHECK_EVERY=120 ROLLBACK_READS=3
-# The deploy set, with the binary, ghost-wispr (C2). pi-lib.sh goes in before update.sh: a run cut
-# short between the two then leaves the update.sh before beside the new library, which runs while
-# each library only adds functions, and a library that lacks a function update.sh calls makes it
-# exit 2 before it changes anything (LIB_FUNCTIONS).
+# The deploy set, with the binary, ghost-wispr (C2). pi.env and pi-lib.sh go in before update.sh.
+# An interruption between the library and updater leaves the previous updater (8547f9c6) beside
+# this library: its helpers still refresh two credentials and retain the installed address.
+# The reverse mismatch lacks this updater's managed helpers and exits 2 before changing anything,
+# so the launcher runs the matching .prev pair (LIB_FUNCTIONS).
 readonly SET_FILES=(ghost-wispr.yaml pi.env pi-lib.sh update.sh wait-for-network.sh wait-for-time-sync.sh
   ghost-wispr.service 99-ghost-wispr.rules logind-power-key.conf journald-ghost-wispr.conf)
 readonly PROVISIONING_FILES=(provision.sh ghost-wispr-update-launcher.sh ghost-wispr-update.service
@@ -252,19 +253,25 @@ wait_for_commit() {
 load_pi_env() {
   local file=$DEPLOY_DIR/pi.env
   [[ -r $file ]] || fail "cannot read the Pi's settings in $file"
+  # An earlier pi.env names no address secret, even if the caller's environment names one.
+  PI_DISPATCH_URL_SECRET=''
   # shellcheck source=/dev/null
   source "$file" || fail "cannot read the Pi's settings in $file"
-  [[ -n ${PI_GCP_PROJECT:-} && -n ${PI_DEEPGRAM_SECRET:-} && -n ${PI_DISPATCH_TOKEN_SECRET:-} && -n ${PI_CERTIFICATE_SECRET:-} ]] \
+  [[ -n ${PI_GCP_PROJECT:-} && -n ${PI_DEEPGRAM_SECRET:-} && -n ${PI_DISPATCH_TOKEN_SECRET:-} \
+    && -n ${PI_CERTIFICATE_SECRET:-} ]] \
     || fail "$file does not set PI_GCP_PROJECT, PI_DEEPGRAM_SECRET, PI_DISPATCH_TOKEN_SECRET and PI_CERTIFICATE_SECRET"
 }
 
-# secret_lines_valid FILE: FILE, the secrets.env pi-secrets wrote, holds the two secret lines, in
-# order, each with a value.
+# secret_lines_valid FILE checks the two credential lines pi-secrets wrote, in order, with values.
+# When pi.env names an address secret, FILE must also hold its third line with a value.
 secret_lines_valid() {
   local -a lines
+  local expected=2
+  [[ -z ${PI_DISPATCH_URL_SECRET:-} ]] || expected=3
   mapfile -t lines <"$1" || return 1
-  ((${#lines[@]} == 2)) || return 1
-  [[ ${lines[0]} == GHOST_WISPR_DEEPGRAM_API_KEY=?* && ${lines[1]} == GHOST_WISPR_DISPATCH_TOKEN=?* ]]
+  ((${#lines[@]} == expected)) || return 1
+  [[ ${lines[0]} == GHOST_WISPR_DEEPGRAM_API_KEY=?* && ${lines[1]} == GHOST_WISPR_DISPATCH_TOKEN=?* ]] || return 1
+  ((expected == 2)) || [[ ${lines[2]} == GHOST_WISPR_CONCIERGE_DISPATCH_URL=?* ]]
 }
 
 # read_secrets BINARY runs BINARY's pi-secrets (C4) under its bound, and passes its lines through. It
@@ -277,7 +284,12 @@ secret_lines_valid() {
 # --installed-certificate-version).
 read_secrets() {
   local binary=$1 out=$stage/secrets output status=0 line version='' end='' installed_version='' version_args=()
+  local url_args=() secret_count=two
   load_pi_env
+  if [[ -n $PI_DISPATCH_URL_SECRET ]]; then
+    url_args=(--env-secret GHOST_WISPR_CONCIERGE_DISPATCH_URL="$PI_DISPATCH_URL_SECRET")
+    secret_count=three
+  fi
   mkdir -m 0700 -- "$out" || fail "cannot make $out"
   if [[ -f $DEPLOY_DIR/device.crt.version ]]; then
     installed_version=$(<"$DEPLOY_DIR/device.crt.version") || installed_version=''
@@ -289,6 +301,7 @@ read_secrets() {
     --credentials "$DEPLOY_DIR/google-credentials.json" \
     --env-secret GHOST_WISPR_DEEPGRAM_API_KEY="$PI_DEEPGRAM_SECRET" \
     --env-secret GHOST_WISPR_DISPATCH_TOKEN="$PI_DISPATCH_TOKEN_SECRET" \
+    "${url_args[@]}" \
     --certificate-secret "$PI_CERTIFICATE_SECRET" --key "$IDENTITY_KEY" \
     --installed-certificate "$DEPLOY_DIR/device.crt" "${version_args[@]}" --out "$out" 2>&1) || status=$?
   if [[ -n $output ]]; then
@@ -299,7 +312,7 @@ read_secrets() {
       if [[ -f $out/secrets.env ]] && secret_lines_valid "$out/secrets.env"; then
         secrets_file=$out/secrets.env
       else
-        secrets_failure='pi-secrets wrote no secrets.env with the two secret lines'
+        secrets_failure="pi-secrets wrote no secrets.env with the $secret_count secret lines"
       fi
       ;;
     124 | 137)
@@ -319,21 +332,24 @@ read_secrets() {
   fi
 }
 
-# render_env OUT writes the .env to install (R9), mode 0600: GHOST_WISPR_ADDR and
-# GOOGLE_API_USE_CLIENT_CERTIFICATE, then the two secret lines pi-secrets wrote, or the ones systemd
-# reads from the current .env when it failed, then every other line of the current .env but the
-# variables Ghost Wispr no longer reads.
+# render_env OUT writes the .env to install, mode 0600: the listen address, the certificate switch,
+# then the secret lines pi-secrets wrote, or the installed lines when that read failed. When pi.env
+# names no address secret, a successful read refreshes the two credentials and keeps the installed
+# address, if any. The parser keeps its last assignment once and preserves unrelated .env bytes.
 render_env() {
   local out=$1 env=$DEPLOY_DIR/.env
   printf '%s\n' GHOST_WISPR_ADDR=127.0.0.1:8080 GOOGLE_API_USE_CLIENT_CERTIFICATE=false >"$out" || return 1
   chmod 0600 "$out" || return 1
   if [[ -n $secrets_file ]]; then
     cat -- "$secrets_file" >>"$out" || return 1
+    if [[ -z $PI_DISPATCH_URL_SECRET && -f $env ]]; then
+      env_dispatch_url_line "$env" >>"$out" || return 1
+    fi
   elif [[ -f $env ]]; then
-    env_secret_lines "$env" >>"$out" || return 1
+    env_managed_secret_lines "$env" >>"$out" || return 1
   fi
   if [[ -f $env ]]; then
-    env_kept_lines "$env" >>"$out" || return 1
+    env_managed_kept_lines "$env" >>"$out" || return 1
   fi
 }
 
