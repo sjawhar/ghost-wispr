@@ -70,15 +70,28 @@ const (
 	Cancelled
 	Err
 	Closed
-	SpeechUncertain
+	Delivered
 )
 
-// TalkEvent is one event emitted by a Conversation.
+// Outcome describes the final disposition of a speech fragment.
+type Outcome int
+
+const (
+	OutcomeConfirmed Outcome = iota + 1
+	OutcomeHeld
+	OutcomeUnknown
+)
+
+// TalkEvent is one event emitted by a Conversation. Said's speech is the
+// provisional owner at text arrival; Delivered's speech is its final owner.
+// Fragment is the stable key across that change.
 type TalkEvent struct {
 	Kind      TalkEventKind
 	Text      string
 	Speech    uint64
-	Uncertain bool // playback of this text cannot be confirmed
+	Fragment  string
+	Fragments []string
+	Outcome   Outcome
 	Call      tools.Call
 	HandedAt  time.Time
 	CallID    string
@@ -92,6 +105,7 @@ type Recorder interface {
 	SetVoiceItem(int64, *storage.VoiceItemUpdate) error
 	SetVoiceItemText(int64, string) error
 	VoiceItems(string) ([]storage.VoiceItem, error)
+	SetVoiceDelivery(int64, string, string, bool, int, time.Time, time.Time) (bool, error)
 	ClearHeld(string) error
 	VoiceItemByEvent(string) (storage.VoiceItem, bool, error)
 	MarkVoiceReplyAnnounced(int64, time.Time) (bool, error)

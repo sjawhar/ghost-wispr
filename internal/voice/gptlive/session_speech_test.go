@@ -211,7 +211,7 @@ func TestAReleaseMidSpeechOpensANewSpeech(t *testing.T) {
 	events := logEvents(s)
 	loud := toneDelta(2400, 3000)
 	conn.OutputAudio(loud)
-	conn.OutputTranscript("before the hold ")
+	conn.OutputTranscriptAt("before the hold ", 0, 100, "before")
 	events.wait(t, "the speech to start", 5*time.Second, func(e []timedEvent) bool {
 		return slices.ContainsFunc(e, func(e timedEvent) bool { return e.Kind == voice.SpeechStarted })
 	})
@@ -221,7 +221,7 @@ func TestAReleaseMidSpeechOpensANewSpeech(t *testing.T) {
 	conn.OutputAudio(loud)
 	time.Sleep(150 * time.Millisecond)
 	conn.OutputAudio(loud)
-	conn.OutputTranscript("held words")
+	conn.OutputTranscriptAt("held words", 200, 300, "held")
 	events.barrier(t, conn, "held barrier")
 	s.HoldAudio(false)
 	for range 3 {
@@ -232,7 +232,7 @@ func TestAReleaseMidSpeechOpensANewSpeech(t *testing.T) {
 		t.Fatalf("%d SpeechStarted after quiet deltas that followed the release, want only the first speech's", n)
 	}
 	conn.OutputAudio(loud)
-	conn.OutputTranscript("after the release")
+	conn.OutputTranscriptAt("after the release", 600, 700, "after")
 	all := events.wait(t, "a second speech", 5*time.Second, func(e []timedEvent) bool {
 		return slices.ContainsFunc(e, func(e timedEvent) bool { return e.Kind == voice.Said && e.Text == "after the release" })
 	})

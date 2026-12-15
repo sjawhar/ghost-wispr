@@ -269,7 +269,7 @@ func TestPreStartSpeakerFailureRetiresPlayback(t *testing.T) {
 			conn.DelegationCreated("first", "first-response")
 			conn.ResponseCreated("first", "first-response")
 			conn.ResponseCompleted("first")
-			conn.OutputTranscript("The dropped answer.")
+			conn.OutputTranscriptAt("The dropped answer.", 0, 100, "dropped")
 			pcm := make([]int16, samples)
 			pcm[0] = 1000
 			conn.OutputAudio(pcm)
@@ -306,7 +306,7 @@ func TestPlaybackFailurePreservesTheStartedSpeechEnd(t *testing.T) {
 	out := discardOutput(t)
 	s, _ := openLifecycleSession(t, out, nil)
 	id := speechOwners.Add(1)
-	active := &speech{id: id, playback: out.Begin(audio.InputVoice, id), savedIndex: -1, done: make(chan struct{})}
+	active := &speech{id: id, playback: out.Begin(audio.InputVoice, id), done: make(chan struct{})}
 	s.mu.Lock()
 	s.current = active
 	s.speeches[id] = active

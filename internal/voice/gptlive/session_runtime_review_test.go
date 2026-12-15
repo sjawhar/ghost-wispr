@@ -52,10 +52,9 @@ func TestCancelledStartupPlaybackRetiresWithoutError(t *testing.T) {
 	conn.DelegationCreated("cancelled", "cancelled-response")
 	conn.ResponseCreated("cancelled", "cancelled-response")
 	conn.ResponseCompleted("cancelled")
-	conn.OutputTranscript("The unheard answer.")
+	conn.OutputTranscriptAt("The unheard answer.", 0, 100, "unheard")
 	conn.OutputAudio([]int16{1000, 1000})
-	conn.InputTranscript("startup queue barrier")
-	lifecycleEvent(t, s, voice.Heard)
+	events := untilHeard(t, s, conn, "startup queue barrier")
 	s.mu.Lock()
 	active := s.current
 	s.mu.Unlock()
@@ -69,8 +68,14 @@ func TestCancelledStartupPlaybackRetiresWithoutError(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cancelled startup playback was not retired")
 	}
-	if event := lifecycleEvent(t, s, voice.Said); event.Text != "The unheard answer." || event.Speech != active.id {
-		t.Fatalf("retired transcript = %+v", event)
+	var said voice.TalkEvent
+	for _, event := range events {
+		if event.Kind == voice.Said {
+			said = event
+		}
+	}
+	if said.Text != "The unheard answer." || said.Speech != active.id {
+		t.Fatalf("provisional transcript = %+v", said)
 	}
 	s.mu.Lock()
 	current := s.current

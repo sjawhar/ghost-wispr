@@ -82,14 +82,14 @@ func TestHeldSpeechSplitsOnlyAfterZOfQuiet(t *testing.T) {
 	for i, gap := range []time.Duration{0, 120 * time.Millisecond, 300 * time.Millisecond, 180 * time.Millisecond, 250 * time.Millisecond} {
 		time.Sleep(gap)
 		conn.OutputAudio(loud)
-		conn.OutputTranscript(fmt.Sprintf("part %d ", i))
+		conn.OutputTranscriptAt(fmt.Sprintf("part %d ", i), int64(i*100), int64((i+1)*100), fmt.Sprintf("part-%d", i))
 	}
 	quiet(1900 * time.Millisecond)
 	conn.OutputAudio(loud)
-	conn.OutputTranscript("after 1.9 s ")
+	conn.OutputTranscriptAt("after 1.9 s ", 2400, 2500, "after-1.9")
 	quiet(2100 * time.Millisecond)
 	conn.OutputAudio(loud)
-	conn.OutputTranscript("after 2.1 s")
+	conn.OutputTranscriptAt("after 2.1 s", 4600, 4700, "after-2.1")
 	speeches := saidSpeeches(untilHeard(t, s, conn, "barrier"))
 	first := speeches["part 0 "]
 	if first == 0 {
@@ -127,7 +127,7 @@ func TestTextOnlyHeldAnswerKeepsAFreshOwner(t *testing.T) {
 	s, _ := openLifecycleSession(t, output, nil)
 	old := speechOwners.Add(1)
 	s.mu.Lock()
-	s.current = &speech{id: old, transcriptBounded: true, savedIndex: -1, done: make(chan struct{}), playback: output.Begin(audio.InputVoice, old)}
+	s.current = &speech{id: old, transcriptBounded: true, done: make(chan struct{}), playback: output.Begin(audio.InputVoice, old)}
 	s.mu.Unlock()
 	s.HoldAudio(true)
 	s.said(&serverEvent{Delta: "fresh answer prefix"})
@@ -196,5 +196,44 @@ func TestHeldTailKeepsItsSpeechUntilZOfQuiet(t *testing.T) {
 	s.outputAudio(loud)
 	if seg, held, _ := state(); seg == 0 || seg == fresh || seg == old || held != seg {
 		t.Fatalf("a separate answer after 2 s with no loud frame opened speech %d (text owner %d), want a new one", seg, held)
+	}
+}
+
+func TestBoundedTranscriptKeepsItsContinuingPlaybackOwner(t *testing.T) {
+	output, _ := newWireOutput(t)
+	s, conn := openLifecycleSession(t, output, nil)
+	log := logEvents(s)
+	conn.DelegationCreated("work", "response")
+	conn.OutputAudio(toneDelta(2400, 3000))
+	events := log.wait(t, "the first speech", 5*time.Second, func(events []timedEvent) bool {
+		return len(ofKind(events, voice.SpeechStarted)) == 1
+	})
+	owner := ofKind(events, voice.SpeechStarted)[0].Speech
+	conn.ResponseCompleted("work")
+	log.barrier(t, conn, "bounded")
+	s.mu.Lock()
+	bounded := s.current != nil && s.current.transcriptBounded
+	s.mu.Unlock()
+	if !bounded {
+		t.Fatal("control: the continuing speech was not transcript-bounded")
+	}
+	conn.OutputTranscriptAt("continuation", 100, 200, "continuation")
+	log.barrier(t, conn, "text before the next audio")
+	var provisional uint64
+	for _, event := range log.of(voice.Said) {
+		if event.Text == "continuation" {
+			provisional = event.Speech
+		}
+	}
+	if provisional != owner {
+		t.Fatalf("provisional speech = %d, continuing playback owner = %d", provisional, owner)
+	}
+	conn.OutputAudio(toneDelta(2400, 3000))
+	log.barrier(t, conn, "continuing audio")
+	s.mu.Lock()
+	current := s.current
+	s.mu.Unlock()
+	if current == nil || current.id != owner {
+		t.Fatalf("the uninterrupted audio no longer uses playback owner %d", owner)
 	}
 }

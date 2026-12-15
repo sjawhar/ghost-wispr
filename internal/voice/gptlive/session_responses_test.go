@@ -484,10 +484,24 @@ func TestTheOutputAndSaidEventsNameTheSameSpeech(t *testing.T) {
 
 	conn.QueueAudio([]int16{1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000})
 	conn.WaitSent(t)
-	conn.OutputTranscript("The delegated answer is ready.")
-	started := waitEvent(t, conversation, voice.SpeechStarted)
-	said := waitEvent(t, conversation, voice.Said)
-	ended := waitEvent(t, conversation, voice.SpeechEnded)
+	conn.OutputTranscriptAt("The delegated answer is ready.", 0, 100, "answer")
+	var started, said, ended voice.TalkEvent
+	deadline := time.After(testWait)
+	for started.Speech == 0 || said.Speech == 0 || ended.Speech == 0 {
+		select {
+		case event := <-conversation.Events():
+			switch event.Kind {
+			case voice.SpeechStarted:
+				started = event
+			case voice.Said:
+				said = event
+			case voice.SpeechEnded:
+				ended = event
+			}
+		case <-deadline:
+			t.Fatalf("events start=%+v said=%+v end=%+v", started, said, ended)
+		}
+	}
 	if started.Speech == 0 || said.Speech != started.Speech || ended.Speech != started.Speech {
 		t.Fatalf("speech ids start=%d said=%d end=%d, want one nonzero id", started.Speech, said.Speech, ended.Speech)
 	}

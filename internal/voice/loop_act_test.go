@@ -130,18 +130,21 @@ func TestQueuedTextKeepsBackendDropAttributionAcrossTheWindow(t *testing.T) {
 
 	// The first event was emitted before the hold, but reaches the loop after it.
 	h.HoldCancelWindow(true)
-	if !c.send(TalkEvent{Kind: Said, Speech: 101, Text: "Before."}) ||
-		!c.send(TalkEvent{Kind: Said, Speech: 102, Text: "Interrupted."}) ||
-		!c.send(TalkEvent{Kind: SpeechUncertain, Speech: 102}) {
+	if !c.send(TalkEvent{Kind: Said, Speech: 101, Fragment: "before", Text: "Before."}) ||
+		!c.send(TalkEvent{Kind: Delivered, Speech: 101, Fragments: []string{"before"}, Outcome: OutcomeConfirmed}) ||
+		!c.send(TalkEvent{Kind: Said, Speech: 102, Fragment: "interrupted", Text: "Interrupted."}) ||
+		!c.send(TalkEvent{Kind: Delivered, Speech: 102, Fragments: []string{"interrupted"}, Outcome: OutcomeUnknown}) {
 		t.Fatal("the pre-hold events did not reach the loop")
 	}
 	h.HoldCancelWindow(false)
-	if !c.send(TalkEvent{Kind: Said, Speech: 103, Text: "Unconfirmed.", Uncertain: true}) {
+	if !c.send(TalkEvent{Kind: Said, Speech: 103, Fragment: "unconfirmed", Text: "Unconfirmed."}) ||
+		!c.send(TalkEvent{Kind: Delivered, Speech: 103, Fragments: []string{"unconfirmed"}, Outcome: OutcomeUnknown}) {
 		t.Fatal("the late unconfirmed event did not reach the loop")
 	}
 	// This event was emitted after a wake, even if another hold is active now.
 	h.HoldCancelWindow(true)
-	if !c.send(TalkEvent{Kind: Said, Speech: 104, Text: "After."}) {
+	if !c.send(TalkEvent{Kind: Said, Speech: 104, Fragment: "after", Text: "After."}) ||
+		!c.send(TalkEvent{Kind: Delivered, Speech: 104, Fragments: []string{"after"}, Outcome: OutcomeConfirmed}) {
 		t.Fatal("the post-wake event did not reach the loop")
 	}
 	h.HoldCancelWindow(false)
@@ -166,20 +169,21 @@ func TestInterruptedSpeechUpdatesAnAlreadyStoredRow(t *testing.T) {
 	r := newLoopRig(t, true, nil)
 	c := r.wake("write an issue")
 	c.setPending(1)
-	if !c.send(TalkEvent{Kind: Said, Speech: 301, Text: "Possibly heard."}) {
+	if !c.send(TalkEvent{Kind: Said, Speech: 301, Fragment: "interrupted", Text: "Possibly heard."}) {
 		t.Fatal("the speech event did not reach the loop")
 	}
 	c.barrier(t)
 	r.quiet()
 	drainRecord(t, r)
 	before := r.rec.rows("said")
-	if len(before) != 1 || before[0].Status != "" {
-		t.Fatalf("heard control = %+v", before)
+	if len(before) != 1 || before[0].Status != storage.VoiceDeliveryPending {
+		t.Fatalf("pending control = %+v", before)
 	}
-	if !c.send(TalkEvent{Kind: SpeechUncertain, Speech: 301}) {
+	if !c.send(TalkEvent{Kind: Delivered, Speech: 301, Fragments: []string{"interrupted"}, Outcome: OutcomeUnknown}) {
 		t.Fatal("the interrupted-speech event did not reach the loop")
 	}
 	c.barrier(t)
+	r.clock.Advance(loopSaidSettle)
 	drainRecord(t, r)
 	after := r.rec.rows("said")
 	if len(after) != 1 || after[0].Status != storage.VoiceDeliveryUnknown || after[0].Held {

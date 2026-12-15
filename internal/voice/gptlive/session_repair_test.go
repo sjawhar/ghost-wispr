@@ -115,7 +115,7 @@ func TestHeldTailDeltasCannotReleaseTheNextDelegation(t *testing.T) {
 			if got := conversation.Pending(); got != 1 {
 				t.Fatalf("Pending after delegation-1 released = %d, want delegation-2", got)
 			}
-			conn.OutputTranscript("first answer tail")
+			conn.OutputTranscriptAt("first answer tail", 0, 100, "tail")
 			first := waitEvent(t, conversation, voice.Said)
 			for frame := range 3 {
 				conversation.HoldAudio(true)
@@ -131,7 +131,7 @@ func TestHeldTailDeltasCannotReleaseTheNextDelegation(t *testing.T) {
 			streamQuiet(t, conn)
 			conn.QueueAudio([]int16{2000, 2000})
 			conn.WaitSent(t)
-			conn.OutputTranscript("second answer")
+			conn.OutputTranscriptAt("second answer", 2200, 2300, "second")
 			second := waitEvent(t, conversation, voice.Said)
 			previous := first.Speech
 			if playing {

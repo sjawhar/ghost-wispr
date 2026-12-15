@@ -730,7 +730,21 @@ session ends. The session closes after
 ends it; the next wake opens a new one from what the unit saved. Other speech
 (`POST /api/tts/speak`) waits while an exchange is open. The session's page lists what the room
 said to Wispr and what Wispr said, each function call with its status, and messages with their replies.
-After a reconnect, the page clears its cached voice record before reading it again.
+GPT-Live words appear under what Wispr said once their audio is confirmed played. Until then they
+read "not confirmed heard yet". Words whose audio an act's hold, a pause, a failure or the session's
+close kept from the room read "not confirmed heard" and do not enter the next session. A late
+answer's words appear under held; after the recording session ends they read "held, not played".
+After a reconnect, the page clears its cached voice record before reading it again. Deepgram does
+not yet use this delivery confirmation.
+The GPT-Live timing window is an empirical estimate; `measure gptlive-timeline` can measure it on
+the Pi. A word cut mid-word by the server can still be confirmed. A fragment whose window reaches
+an act hold is not confirmed even if its audio played before the hold. If a window contains loud
+audio from more than one speech, its fragment is unknown rather than assigned to either speech.
+Audio with no transcript has no recorded words. GPT-Live's own stop on a barge-in drops no audio,
+so words up to the stop confirm. A timeline reset makes the rest of that session's words unknown.
+A fragment can remain pending until more audio arrives or the session closes. An old held row whose
+recording session ended before delivery status was recorded cannot be distinguished from a heard
+row and still reads as said.
 An error during an exchange plays one error sound. Errors and session closes between exchanges
 do not sound in the room.
 If the speaker cannot open or fails before queued speech starts, that playback is dropped;
@@ -759,10 +773,8 @@ confirmation. It asks for information that is missing or ambiguous, such as the 
 project. Before each Dispatch write or undo, Wispr speaks one sentence saying what it will do
 and where, without reading the content, then waits 10 seconds from the end of the sentence.
 Say "cancel" in that window to stop it. Model audio is held during the window; the room can
-still speak. The voice record omits text suppressed during the hold. Until a wake opens the next
-exchange, it lists model text separately as "not confirmed heard". GPT-Live does not identify
-which audio belongs to each text fragment, so the heard record can omit words the room heard.
-A pause or light hold cancels a waiting write without speaking.
+still speak. The record labels the held audio's words "not confirmed heard". A pause or light hold
+cancels a waiting write without speaking.
 After a write Wispr says its key. If Dispatch refuses the write, Wispr says it could not write
 and plays the error sound; if Wispr cannot say the read-back, it writes nothing, plays the error
 sound and tells the voice the write failed. If a write or undo is refused, the voice is told to

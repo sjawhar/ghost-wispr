@@ -60,6 +60,19 @@ func (s *liveActStore) SetVoiceItemText(id int64, text string) error {
 	}
 	return nil
 }
+func (s *liveActStore) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, from, to time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.rows {
+		item := &s.rows[i]
+		if item.ID == id && item.Kind == "said" && item.Status == storage.VoiceDeliveryPending {
+			item.Text, item.Status, item.Held = text, status, held
+			item.Exchange, item.HeardFrom, item.HeardTo = exchange, &from, &to
+			return true, nil
+		}
+	}
+	return false, nil
+}
 func (s *liveActStore) VoiceItems(string) ([]storage.VoiceItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -212,12 +225,11 @@ func TestWriteWindowDropsModelAudioAndStillHearsCancel(t *testing.T) {
 		t.Fatal("model audio was released during the cancellation window")
 	}
 	starts := r.voiceStarts()
-	heard := c.obs.count(voice.Heard)
-	c.OutputTranscript("The extra model sentence.")
-	c.OutputAudio(tone(100 * time.Millisecond))
-	c.InputTranscript("window barrier")
-	waitUntil(t, "the model frame barrier", func() bool { return c.obs.count(voice.Heard) > heard })
-	time.Sleep(100 * time.Millisecond)
+	waitUntil(t, "the primary clock to reach 600 ms", func() bool { return c.PrimarySamples() >= 600*24 })
+	key := c.timedText("The extra model sentence.", 600)
+	c.QueueAudio(tone(100 * time.Millisecond))
+	c.WaitSent(t)
+	c.waitDelivery(t, key, voice.OutcomeUnknown)
 	if got := r.voiceStarts(); got != starts {
 		t.Fatalf("model audio started during the window: %d to %d", starts, got)
 	}
@@ -241,25 +253,28 @@ func TestWriteWindowDropsModelAudioAndStillHearsCancel(t *testing.T) {
 	starts = r.voiceStarts()
 	c.OutputAudio(tone(100 * time.Millisecond))
 	waitUntil(t, "model audio after cancel", func() bool { return r.voiceStarts() > starts })
-	for _, event := range c.obs.eventsNow() {
-		if event.Kind == voice.Said && event.Text == "The extra model sentence." {
-			t.Fatal("act-suppressed text reached the loop")
-		}
+	if c.obs.count(voice.Said) == 0 {
+		t.Fatal("control: the provisional act-held text did not reach the loop")
 	}
 	r.endSession()
-	waitUntil(t, "the room question in the record", func() bool {
+	waitUntil(t, "the room question and unknown act-held words", func() bool {
 		rows, _ := recorder.VoiceItems("sess-1")
+		var heard, unknown bool
 		for _, row := range rows {
-			if row.Kind == "heard" {
-				return true
-			}
+			heard = heard || row.Kind == "heard"
+			unknown = unknown || row.Kind == "said" && row.Text == "The extra model sentence." &&
+				row.Status == storage.VoiceDeliveryUnknown && !row.Held
 		}
-		return false
+		return heard && unknown
 	})
 	rows, _ := recorder.VoiceItems("sess-1")
+	var found bool
 	for _, row := range rows {
 		if row.Kind == "said" && row.Text == "The extra model sentence." {
-			t.Fatalf("act-suppressed text reached the record: %+v", row)
+			found = row.Status == storage.VoiceDeliveryUnknown && !row.Held
 		}
+	}
+	if !found {
+		t.Fatalf("act-held text was not recorded as unknown: %+v", rows)
 	}
 }

@@ -204,7 +204,8 @@ func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
 				t.Fatal("control: first exchange did not start")
 			}
 			handed := clock.Now()
-			c.events <- voice.TalkEvent{Kind: voice.Said, Text: "Checking."}
+			c.events <- voice.TalkEvent{Kind: voice.Said, Text: "Checking.", Fragment: "checking"}
+			c.events <- voice.TalkEvent{Kind: voice.Delivered, Fragments: []string{"checking"}, Outcome: voice.OutcomeConfirmed}
 			c.events <- voice.TalkEvent{Kind: voice.SpeechEnded}
 			select {
 			case <-spoken:

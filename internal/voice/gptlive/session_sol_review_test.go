@@ -25,7 +25,7 @@ func TestCancelledSpeechEndSurvivesHoldRelease(t *testing.T) {
 				s, _ := openLifecycleSession(t, out, nil)
 				id := speechOwners.Add(1)
 				s.mu.Lock()
-				active := &speech{id: id, playback: out.Begin(audio.InputVoice, id), savedIndex: -1, transcriptBounded: bounded, done: make(chan struct{})}
+				active := &speech{id: id, playback: out.Begin(audio.InputVoice, id), transcriptBounded: bounded, done: make(chan struct{})}
 				s.current = active
 				s.speeches[id] = active
 				s.mu.Unlock()

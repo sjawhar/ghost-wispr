@@ -200,7 +200,7 @@ func TestUncertainSpeechNeverSeedsHeldResults(t *testing.T) {
 	runParallel(t)
 	r, rec, _ := heldRig(t)
 	for _, item := range []storage.VoiceItem{
-		{SessionID: "sess-1", Kind: "said", Text: "late answer", Held: true},
+		{SessionID: "sess-1", Kind: "said", Text: "late answer", Held: true, Status: storage.VoiceDeliveryHeld},
 		{SessionID: "sess-1", Kind: "said", Text: "unconfirmed answer", Held: true, Status: storage.VoiceDeliveryUnknown},
 	} {
 		if _, inserted, err := rec.AddVoiceItem(item); err != nil || !inserted {
