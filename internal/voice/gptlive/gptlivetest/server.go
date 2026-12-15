@@ -147,6 +147,22 @@ func (s *Server) Connection(t testing.TB) *Conn {
 	}
 }
 
+// ConnectionBefore is Connection, but returns nil, with no failure, when stop
+// closes before a client connects.
+func (s *Server) ConnectionBefore(t testing.TB, stop <-chan struct{}) *Conn {
+	t.Helper()
+	select {
+	case conn := <-s.conns:
+		t.Cleanup(conn.closeServerSide)
+		return conn
+	case <-stop:
+		return nil
+	case <-time.After(defaultWait):
+		t.Fatal("no connection reached the GPT-Live test server")
+		return nil
+	}
+}
+
 // RequireNoConnection fails if a client connects within wait.
 func (s *Server) RequireNoConnection(t testing.TB, wait time.Duration) {
 	t.Helper()
@@ -412,15 +428,27 @@ func (c *Conn) QueueAudio(samples []int16) {
 // the socket, so that an event sent after it reaches the client after them.
 func (c *Conn) WaitSent(t testing.TB) {
 	t.Helper()
+	c.WaitSentBefore(t, nil)
+}
+
+// WaitSentBefore is WaitSent, but returns false, with no failure, when stop
+// closes first: a client that ended its session takes no more of the stream.
+func (c *Conn) WaitSentBefore(t testing.TB, stop <-chan struct{}) bool {
+	t.Helper()
 	c.streamMu.Lock()
 	deadline := time.Now().Add(defaultWait + time.Duration(c.unsent/streamDeltaSamples+1)*StreamDelta)
 	c.streamMu.Unlock()
 	for {
+		select {
+		case <-stop:
+			return false
+		default:
+		}
 		c.streamMu.Lock()
 		unsent, streaming := c.unsent, c.streaming
 		c.streamMu.Unlock()
 		if unsent <= 0 {
-			return
+			return true
 		}
 		if !streaming || time.Now().After(deadline) {
 			t.Fatalf("the GPT-Live test stream did not send %d queued samples", unsent)

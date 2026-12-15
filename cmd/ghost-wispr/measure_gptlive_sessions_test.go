@@ -29,10 +29,11 @@ func lastLoudEnd(loud []int64, at int64) int64 {
 // after a web question plays before that question's search (a Responses delegation) has been
 // answered and the answer has had 5 s with no loud frame (D23: "one sec", then the answer); if a
 // web question with no search waits more than the 5 s every answer waits; or if one whose search
-// never ends waits other than searchWait after its audio, or is not marked search_timeout in
-// questions.jsonl. The D23 run of 2026-12-15 (release 7bd85fc2) asked each next question 5.0 s
-// after the acknowledgement, 13 web answers came in later questions' answers and 12 never, and
-// web had 30 measured words.
+// never ends waits other than searchWait after its audio, is not marked search_timeout in
+// questions.jsonl where the run stopped waiting, or is followed by another question in its
+// session, instead of the run going on in a new one from the question after it. The D23 run of
+// 2026-12-15 (release 7bd85fc2) asked each next question 5.0 s after the acknowledgement, 13 web
+// answers came in later questions' answers and 12 never, and web had 30 measured words.
 func TestAWebQuestionWaitsForItsSearchsAnswer(t *testing.T) {
 	runParallel(t)
 	dir := writeQuestions(t, []string{"1-web.wav", "2-list.wav", "3-web.wav", "4-list.wav", "5-web.wav", "6-list.wav"}, 400)
@@ -49,8 +50,8 @@ func TestAWebQuestionWaitsForItsSearchsAnswer(t *testing.T) {
 	}
 	_, report, _ := liveRun(t, o, newFakeListen(t), func(q int) *liveAnswer { return answers[q] })
 	kept := questionsKept(t, out)
-	if len(kept) != 6 {
-		t.Fatalf("questions.jsonl holds %+v, want six questions\n%s", kept, report)
+	if len(kept) != 5 {
+		t.Fatalf("the first session's questions.jsonl holds %+v, want five questions, the last 5-web.wav\n%s", kept, report)
 	}
 	loud := keptLoud(t, out)
 	ms := func(samples int64) float64 { return float64(samples) / timelinePerMS }
@@ -62,19 +63,210 @@ func TestAWebQuestionWaitsForItsSearchsAnswer(t *testing.T) {
 			t.Errorf("%s started %.0f ms after the answer before it, want 5000 to %d", kept[k].Name, ms(gap), 5000+paceSlack)
 		}
 	}
-	// The bound counts from where the stream was when the clip had played, which the feeder
-	// times on the wall clock and the test stream by its ticks: they drift up to some 100 ms.
-	clipEnd := kept[4].N + 400*timelinePerMS
-	if wait := kept[5].N - clipEnd; wait < 19500*timelinePerMS || wait > 21000*timelinePerMS {
-		t.Errorf("6-list.wav started %.0f ms after 5-web.wav's audio, whose search never ended; want searchWait, 19500 to 21000", ms(wait))
-	}
 	for k, q := range kept {
-		if q.SearchTimeout != (k == 4) {
-			t.Errorf("%s: search_timeout %v, want %v", q.Name, q.SearchTimeout, k == 4)
+		if (q.SearchTimeout != nil) != (k == 4) {
+			t.Errorf("%s: search_timeout %v, want one %v", q.Name, q.SearchTimeout, k == 4)
 		}
 	}
-	if want := "\nweb: 3 asked; GPT-Live began a search in 2 of their answers; the run stopped waiting for the search's answer of 1: 5-web.wav\n"; !strings.Contains(report, want) {
+	// The bound counts from where the stream was when the clip had played, which the feeder
+	// times on the wall clock and the test stream by its ticks.
+	if at := kept[4].SearchTimeout; at != nil {
+		if wait := *at - (kept[4].N + 400*timelinePerMS); wait < 19500*timelinePerMS || wait > (20000+paceSlack)*timelinePerMS {
+			t.Errorf("the run stopped waiting for 5-web.wav's search %.0f ms after its audio, want searchWait, 19500 to %d", ms(wait), 20000+paceSlack)
+		}
+	}
+	if got := keptNames(t, filepath.Join(out, "session-2")); !slices.Equal(got, []string{"6-list.wav"}) {
+		t.Errorf("session-2 asked %v, want 6-list.wav, the question after the one whose search timed out", got)
+	}
+	data, err := os.ReadFile(filepath.Join(out, timelineEndFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var end timelineEndLine
+	if err := json.Unmarshal(data, &end); err != nil || len(end.Reopened) != 1 || !strings.HasPrefix(end.Reopened[0], "the search of 5-web.wav did not answer within 20s after ") || !slices.Equal(end.Asked, []int{5, 1}) {
+		t.Errorf("%s holds %s; want one reopen for 5-web.wav's search, and sessions that asked 5 and 1 questions", timelineEndFile, data)
+	}
+	if want := "\nsession 1: web: 3 asked; GPT-Live began a search in 2 of their answers; the run stopped waiting for the search's answer of 1: 5-web.wav\n"; !strings.Contains(report, want) {
 		t.Errorf("the report lacks %q:\n%s", want, report)
+	}
+}
+
+// TestASearchsLateAnswerIsNotTheNextQuestions fails if, over GPT-Live's test server, a web
+// answer that comes after its search timed out (searchWait, 90 s) counts as the answer of the
+// question after it, live or under -score: here 2-web.wav's search ends 97 s on and 3-list.wav
+// gets no answer of its own, so list has no measured word; or if the run goes on asking in the
+// session that can still bring that answer. Sol's reproduction on PR #277, round 1: the late web
+// answer gave list 109 measured words and the run read PASS, exit 0, live and under -score; with
+// searchWait 120 s, the control, it read UNKNOWN: list 0.
+func TestASearchsLateAnswerIsNotTheNextQuestions(t *testing.T) {
+	runParallel(t)
+	out := filepath.Join(t.TempDir(), "run")
+	o := liveOptions(t, writeQuestions(t, []string{"1-web.wav", "2-web.wav", "3-list.wav"}, 400))
+	// 3-list.wav gets no answer: 2 s of the wall clock (20 s of stream) shows it.
+	o.out, o.keep, o.answerTimeout = out, true, 2*time.Second
+	deepgram := newFakeListen(t)
+	code, report, _ := liveRun(t, o, deepgram, func(q int) *liveAnswer {
+		switch q {
+		case 1:
+			return plainAnswer(110)
+		case 2:
+			return &liveAnswer{words: 113, late: -1, reset: -1, ack: 3, search: 97000}
+		}
+		return nil
+	})
+	var stdout, stderr strings.Builder
+	rescored := scoreTimeline(t.Context(), &timelineOptions{score: out}, deepgram.client(), &stdout, &stderr)
+	if code == 0 || rescored == 0 {
+		t.Fatalf("an unanswered list question passed on a late web answer: live exit %d, -score exit %d\n%s\n%s", code, rescored, report, stdout.String())
+	}
+	if got := keptNames(t, out); !slices.Equal(got, []string{"1-web.wav", "2-web.wav"}) {
+		t.Errorf("the first session asked %v, want 1-web.wav and 2-web.wav: no question after a search timed out in the session that can still bring its answer", got)
+	}
+	if got := keptNames(t, filepath.Join(out, "session-2")); !slices.Equal(got, []string{"3-list.wav"}) {
+		t.Errorf("session-2 asked %v, want 3-list.wav", got)
+	}
+	if last := lastLine(stdout.String()); !strings.HasPrefix(last, "UNKNOWN: measured words by kind: list 0") {
+		t.Errorf("-score: %q, want UNKNOWN for list's 0 measured words\n%s", last, stdout.String())
+	}
+}
+
+// lateWebAnswer is a kept session of 1-web.wav answered in 110 words, 2-web.wav answered "one
+// sec" in 3 words, and 3-list.wav, after which comes 2-web.wav's late answer, 110 words that go
+// on its timeline; at, the stream's count 2 s after the 3 words, where the run stopped waiting for
+// 2-web.wav's search when timedOut. It is scored under -score.
+func lateWebAnswer(t *testing.T, timedOut bool) (verdict string, code int) {
+	t.Helper()
+	b := newSynthRun()
+	b.quiet(1000)
+	b.question("1-web.wav")
+	b.offset = 700
+	b.quiet(500)
+	for range 110 {
+		b.word(0, 100)
+	}
+	b.quiet(5000)
+	b.question("2-web.wav")
+	b.offset = 800
+	b.quiet(500)
+	for range 3 {
+		b.word(0, 100)
+	}
+	b.quiet(2000)
+	at := b.sent
+	b.quiet(3000)
+	b.question("3-list.wav")
+	b.quiet(500)
+	for range 110 {
+		b.word(0, 100)
+	}
+	b.quiet(5000)
+	r, err := newTimelineRecorder(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.feed(r)
+	if timedOut {
+		r.questions[1].searchTimeout = at
+	}
+	if err := r.close(); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr strings.Builder
+	code = scoreTimeline(t.Context(), &timelineOptions{score: r.dir}, newFakeListen(t).client(), &stdout, &stderr)
+	return lastLine(stdout.String()), code
+}
+
+// TestWordsAfterASearchTimedOutAreUnknown fails if -score of a kept session counts a word whose
+// audio comes after the run stopped waiting for a web question's search as known, or as a later
+// question's: here 2-web.wav's late answer, which comes in 3-list.wav's answer, must leave list
+// with no measured word. The control, the same session with no timeout, gives list its 109.
+func TestWordsAfterASearchTimedOutAreUnknown(t *testing.T) {
+	if verdict, code := lateWebAnswer(t, false); code != 0 || !strings.Contains(verdict, "list 109 measured, 0 unknown") {
+		t.Fatalf("control, no timeout: exit %d, %q; want PASS with list's 109 words", code, verdict)
+	}
+	verdict, code := lateWebAnswer(t, true)
+	if code == 0 || !strings.HasPrefix(verdict, "UNKNOWN: measured words by kind: list 0") {
+		t.Fatalf("2-web.wav's search timed out before its late answer: exit %d, %q; want UNKNOWN, list 0 measured", code, verdict)
+	}
+}
+
+// twoSessions keeps a run of two synthetic sessions (synthAnswers), the first question of session
+// web renamed q1-web.wav, and returns its directory: list has 432 measured words and web 29, so
+// the run reads UNKNOWN for web.
+func twoSessions(t *testing.T, web int) string {
+	t.Helper()
+	session := func(n int) *synthRun {
+		b := synthAnswers()
+		if n == web {
+			for i := range b.steps {
+				if b.steps[i].question == "q1.wav" {
+					b.steps[i].question = "q1-web.wav"
+				}
+			}
+		}
+		return b
+	}
+	first := recordSynth(t, session(1))
+	run := &timelineRun{dir: first.dir, sessions: []*timelineRecorder{first}}
+	if err := run.reopen("3 questions in a row were not answered after 9.0 s of answer audio"); err != nil {
+		t.Fatal(err)
+	}
+	session(2).feed(run.current())
+	if err := run.close(); err != nil {
+		t.Fatal(err)
+	}
+	return first.dir
+}
+
+// TestASessionsQuestionsMustAllBeKept fails if -score of a kept run passes when a session's
+// questions.jsonl is missing or lacks a question the session asked: the kinds of the questions
+// lost leave the verdict, and their words count as another's. The control: the whole run reads
+// UNKNOWN for web. Sol's reproduction on PR #277, round 1: session-2's questions.jsonl removed,
+// the run read PASS, exit 0, list 462 measured.
+func TestASessionsQuestionsMustAllBeKept(t *testing.T) {
+	dropFirstLine := func(t *testing.T, path string) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rest, _ := bytes.Cut(data, []byte("\n"))
+		if err := os.WriteFile(path, rest, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		web    int
+		damage func(t *testing.T, dir string)
+	}{
+		{"session-2's questions.jsonl missing", 2, func(t *testing.T, dir string) {
+			if err := os.Remove(filepath.Join(dir, "session-2", timelineQuestionsFile)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"session-2's questions.jsonl short of its first question", 2, func(t *testing.T, dir string) {
+			dropFirstLine(t, filepath.Join(dir, "session-2", timelineQuestionsFile))
+		}},
+		{"the first session's questions.jsonl short of its first question", 1, func(t *testing.T, dir string) {
+			dropFirstLine(t, filepath.Join(dir, timelineQuestionsFile))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := twoSessions(t, tc.web)
+			deepgram := newFakeListen(t)
+			score := func() (string, int) {
+				var stdout, stderr strings.Builder
+				code := scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
+				return lastLine(stdout.String()), code
+			}
+			if verdict, code := score(); code != 1 || !strings.HasPrefix(verdict, "UNKNOWN: measured words by kind: web 29") {
+				t.Fatalf("control: exit %d, %q; want UNKNOWN for web's 29 words", code, verdict)
+			}
+			tc.damage(t, dir)
+			if verdict, code := score(); code != 1 || !strings.HasPrefix(verdict, "UNKNOWN: ") || !strings.Contains(verdict, timelineQuestionsFile) {
+				t.Fatalf("exit %d, %q; want UNKNOWN naming %s", code, verdict, timelineQuestionsFile)
+			}
+		})
 	}
 }
 
@@ -509,10 +701,21 @@ func TestTheWakeWordsAcknowledgementIsNotTheAnswer(t *testing.T) {
 	if kept[2].Interrupt == nil {
 		t.Fatal("questions.jsonl records no interrupt for 3-barge.wav")
 	}
-	// The answer begins 2,000 ms after the clip; its reply came while the clip played.
-	answerStart := loud[sort.Search(len(loud), func(i int) bool { return loud[i] >= kept[2].N+(clip+1000)*timelinePerMS })]
+	// The fake names each word by its tone's amplitude (3000 + 10*id), the reply to the wake
+	// word's id one below the answer's first word's: the frames are found by what they say, not
+	// by where a starved test clock would put them (Sol's review of PR #277).
+	first := func(at int64) int64 { return loud[sort.Search(len(loud), func(i int) bool { return loud[i] >= at })] }
+	reply := first(kept[2].N)
+	answerStart := first(reply + timelineFrame)
+	if keptAmp(t, out, answerStart) != keptAmp(t, out, reply)+10 {
+		t.Fatalf("3-barge.wav's first loud frames at %.0f and %.0f ms say words of amplitude %d and %d, want the reply to the wake word and then the answer's first word",
+			ms(reply-kept[2].N), ms(answerStart-kept[2].N), keptAmp(t, out, reply), keptAmp(t, out, answerStart))
+	}
+	if reply >= kept[2].N+clip*timelinePerMS {
+		t.Errorf("the reply to 3-barge.wav's wake word came %.0f ms after the question began, past its %d ms clip: the fake was held up", ms(reply-kept[2].N), clip)
+	}
 	if gap := *kept[2].Interrupt - answerStart; gap < 4000*timelinePerMS || gap > (4000+paceSlack)*timelinePerMS {
-		t.Errorf("interrupt.wav started %.0f ms after the barge answer's first loud frame, want 4000 to %d", ms(gap), 4000+paceSlack)
+		t.Errorf("interrupt.wav started %.0f ms after the barge answer's first loud frame (the reply to the wake word %.0f ms before it), want 4000 to %d", ms(gap), ms(answerStart-reply), 4000+paceSlack)
 	}
 }
 

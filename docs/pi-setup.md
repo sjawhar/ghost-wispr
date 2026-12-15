@@ -1810,8 +1810,11 @@ provider with its key.
      search is done, and the next question waits for that answer. While a search GPT-Live began
      after the question started (a Responses delegation, in `events.jsonl`) runs on, or no loud
      frame has ended since it ended, the answer is not over; after that it waits 5 s with no loud
-     frame, as `list`. A question whose search's answer has not come 90 s after its audio is
-     marked `search_timeout` in `questions.jsonl`, and the next one plays.
+     frame, as `list`. When a question's search has not answered 90 s after its audio, the
+     command marks `search_timeout` in `questions.jsonl` (where on the stream it stopped
+     waiting) and ends the session there, since the late answer could still come in it and
+     would be taken for the next question's; the run goes on in a new session from the question
+     after it (step 2).
    - `back`: a short follow-up, played once the answer before it has had 2 s with no loud frame
      (the voice's speech closed), so the answers come about 4 s apart. Put each after a `list` or
      `explain` question. When the answer before it goes on after the follow-up started (a pause
@@ -1861,11 +1864,13 @@ provider with its key.
    no answer within 30 s, the last three of `-once` included, GPT-Live closes the session, or its
    primary stream stops (a stream that brings nothing for 30 s while an answer waits on it), the
    session ends. If it answered a question, the command closes it, opens a new GPT-Live session
-   and asks again from the first question the old one left unanswered. It keeps each new
-   session's files, all but `run-end.json`, in `session-2`, `session-3` and on under `-out`, and
-   why each session ended in `run-end.json` (`reopened`). A session that answered no question
-   stops the run early, UNKNOWN, as the recorder leaving pause does, during a session or the
-   transcription; Ctrl-C stops it too.
+   and asks again from the first question the old one left unanswered. A web question whose
+   search timed out ends its session too, and the new one asks from the question after it. It
+   keeps each new session's files, all but `run-end.json`, in `session-2`, `session-3` and on
+   under `-out`, and in `run-end.json` why each session ended (`reopened`) and how many
+   questions each asked (`asked`). A session that answered no question stops the run early,
+   UNKNOWN, as the recorder leaving pause does, during a session or the transcription; Ctrl-C
+   stops it too.
 3. Score a kept run again, with the same `systemd-run` line and this command in place of the
    last line:
 
@@ -1884,8 +1889,11 @@ provider with its key.
    window rests on the adapter's counts and a run cut short looks like a shorter run. A record
    not marked final comes first: such a run reads UNKNOWN even with a clock fault or a word
    outside its window. A kept directory with no `questions.jsonl`, from before the kinds, is one
-   `list` question; its report leaves out what needs to know where each answer starts. One with
-   no `events.jsonl`, from before it, reports no GPT-Live events.
+   `list` question; its report leaves out what needs to know where each answer starts. A later
+   session with no `questions.jsonl`, or a session whose `questions.jsonl` holds fewer or more
+   questions than `run-end.json`'s `asked` says, reads UNKNOWN: a lost question would take its
+   kind out of the verdict. One with no `events.jsonl`, from before it, reports no GPT-Live
+   events.
 4. Read the report. Each session is scored on its own stream: its words, their windows and its
    anchors are its own, since no anchor carries over to a new session (D15), and the verdict
    takes every session's words per kind. Each word Deepgram hears is matched to the transcript by
@@ -1897,7 +1905,10 @@ provider with its key.
    which, so both are dropped, and the report counts them. Every other word, "the" and any word
    two answers share, is not measured and decides nothing. A word with no `start_ms` or `end_ms`
    is not measured either. A word GPT-Live's transcript splits across deltas (" raind", "rops,")
-   is one word. Each measured word belongs to the question whose answer holds its audio.
+   is one word. Each measured word belongs to the question whose answer holds its audio, but for
+   a word whose audio comes after a search timed out in its session: it belongs to the question
+   whose search timed out and is unknown ("after a search timed out"), since nothing tells a late
+   search's answer from a later question's own.
 
    The rule gives each measured word its window, and decides it as the voice would: unknown when
    it holds text at or after a reset of GPT-Live's transcript timeline (a `start_ms` below the

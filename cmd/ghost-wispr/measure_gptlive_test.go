@@ -1472,7 +1472,9 @@ func speakAnswer(t testing.TB, conn *gptlivetest.Conn, a *liveAnswer, first int,
 				return
 			}
 			conn.QueueAudio(make([]int16, a.search*24))
-			conn.WaitSent(t)
+			if !conn.WaitSentBefore(t, stop) { // the client ended the session: no answer comes
+				return
+			}
 			conn.ResponseCompleted(id)
 			slot += int64(a.search)
 		}
@@ -1495,38 +1497,55 @@ func speakAnswer(t testing.TB, conn *gptlivetest.Conn, a *liveAnswer, first int,
 		}
 		pcm = append(pcm, make([]int16, 1920+a.pause[i]*24)...)
 		conn.QueueAudio(pcm)
-		conn.WaitSent(t)
+		if !conn.WaitSentBefore(t, stop) {
+			return
+		}
 	}
 }
 
 // liveRun runs the instrument against GPT-Live's test server, which answers as answerFor says,
 // liveSpeed times as fast as real time, and returns its exit code, its report and the questions
-// the server heard.
+// the server heard. It serves each session the run opens, a new one after a short end included:
+// answerFor numbers the questions across them, from 1.
 func liveRun(t *testing.T, o *timelineOptions, deepgram *fakeListen, answerFor func(int) *liveAnswer) (code int, report string, heard int) {
 	t.Helper()
 	server := gptlivetest.NewServer(t)
 	var stdout, stderr strings.Builder
 	o.playRate = timelineQuestionRate * liveSpeed
-	done := make(chan int, 1)
+	finished := make(chan struct{})
 	go func() {
-		done <- runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, liveSpeed), &stdout, &stderr)
+		defer close(finished)
+		code = runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, liveSpeed), &stdout, &stderr)
 	}()
-	conn := server.Connection(t)
-	conn.Start(t)
-	conn.Expect(t, gptlivetest.SessionUnmute)
-	conn.StreamEvery(t, gptlivetest.StreamDelta/liveSpeed)
-	questions, closed := make(chan int, 64), make(chan struct{})
-	go speakAnswers(t, conn, answerFor, questions, closed)
-	select {
-	case code = <-done:
-	case <-time.After(90 * time.Second):
-		t.Fatal("the run did not end")
+	questions := make(chan int, 256)
+	deadline := time.After(90 * time.Second)
+	for first := true; ; first = false {
+		var conn *gptlivetest.Conn
+		if first {
+			conn = server.Connection(t)
+		} else if conn = server.ConnectionBefore(t, finished); conn == nil {
+			break
+		}
+		conn.Start(t)
+		conn.Expect(t, gptlivetest.SessionUnmute)
+		conn.StreamEvery(t, gptlivetest.StreamDelta/liveSpeed)
+		closed, before := make(chan struct{}), len(questions)
+		go speakAnswers(t, conn, func(q int) *liveAnswer { return answerFor(before + q) }, questions, closed)
+		select {
+		case <-closed:
+			continue
+		case <-finished:
+		case <-deadline:
+			t.Fatal("the run did not end")
+		}
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the run ended without closing its session")
+		}
+		break
 	}
-	select {
-	case <-closed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the run ended without closing its session")
-	}
+	<-finished
 	return code, stdout.String() + stderr.String(), len(questions)
 }
 
@@ -1624,6 +1643,22 @@ func keptLoud(t *testing.T, dir string) []int64 {
 		}
 	}
 	return starts
+}
+
+// keptAmp is the amplitude of the kept primary.pcm's frame that starts at sample at: the largest
+// magnitude in it, which names a fake answer's word (3000 + 10*id).
+func keptAmp(t *testing.T, dir string, at int64) int {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "primary.pcm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	amp := 0
+	for i := at; i < at+timelineFrame && 2*i+2 <= int64(len(data)); i++ {
+		v := int(int16(binary.LittleEndian.Uint16(data[2*i:])))
+		amp = max(amp, v, -v)
+	}
+	return amp
 }
 
 // TestTheQuestionsArePacedByKind fails if, over GPT-Live's test server with -once: a back
@@ -2298,7 +2333,10 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"ALSA's `null` PCM",
 		"Deepgram's `nova-3`",
 		"`deepgram-regions.json`", "`windows.jsonl`", "`questions.jsonl`", "`adapter-clock.json`", "`run-end.json`", "`events.jsonl`",
-		"`search_timeout`", "`session-2`",
+		"`search_timeout`", "`session-2`", "`asked`",
+		"ends the session there, since the late answer could still come in it and would be taken for the next question's",
+		"A later session with no `questions.jsonl`, or a session whose `questions.jsonl` holds fewer or more questions than `run-end.json`'s `asked` says, reads UNKNOWN",
+		"it belongs to the question whose search timed out and is unknown",
 		"the next question waits for that answer",
 		"opens a new GPT-Live session and asks again from the first question the old one left unanswered",
 		"Each session is scored on its own stream",
