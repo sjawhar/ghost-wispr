@@ -197,7 +197,7 @@ func TestClosedStateIgnoresAlreadyDispatchedServerEvents(t *testing.T) {
 		{"said", func(s *session) {
 			start, end := int64(0), int64(100)
 			s.said(&serverEvent{Delta: "late answer", StartMS: &start, EndMS: &end, EventID: "late"})
-		}, func(s *session) bool { return len(s.fragments) != 0 }, voice.Said},
+		}, func(s *session) bool { return len(s.frags) != 0 }, voice.Said},
 		{"output audio", func(s *session) { s.outputAudio(encodePCM([]int16{1000, 1000})) },
 			func(s *session) bool { return s.heldSpeech != 0 }, 0},
 	} {

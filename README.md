@@ -730,23 +730,30 @@ session ends. The session closes after
 ends it; the next wake opens a new one from what the unit saved. Other speech
 (`POST /api/tts/speak`) waits while an exchange is open. The session's page lists what the room
 said to Wispr and what Wispr said, each function call with its status, and messages with their replies.
-GPT-Live words appear under what Wispr said once their audio is confirmed played. Until then they
-read "not confirmed heard yet". Words whose audio an act's hold, a pause, a failure or the session's
-close kept from the room read "not confirmed heard" and do not enter the next session. A late
-answer's words appear under held; after the recording session ends they read "held, not played".
+GPT-Live words appear under what Wispr said once the unit has confirmed their audio played: once
+their answer has gone 2 s with no audio and no text, a median of about 9 s after a word plays and
+longer in a long answer. Until then they read "not confirmed heard yet". Words whose audio an act's
+hold, a pause, a failure or the session's close kept from the room read "not confirmed heard" and
+do not enter the next session. A late answer's words appear under held; after the recording
+session ends they read "held, not played".
 After a reconnect, the page clears its cached voice record before reading it again. Deepgram does
 not yet use this delivery confirmation.
-The GPT-Live timing window is an empirical estimate; `measure gptlive-timeline` can measure it on
-the Pi. A word cut mid-word by the server can still be confirmed. A fragment whose window reaches
-an act hold is not confirmed even if its audio played before the hold. If a window contains loud
-audio from more than one speech, its fragment is unknown rather than assigned to either speech.
-Audio with no transcript has no recorded words. GPT-Live's own stop on a barge-in drops no audio,
-so words up to the stop confirm. A timeline reset makes the rest of that session's words unknown.
-A fragment can remain pending until more audio arrives or the session closes. A deletion of meeting
-words makes every pending row written so far "not confirmed heard", and so does a restart of the
-service; each row keeps the words it already had. An old held row whose
-recording session ended before delivery status was recorded cannot be distinguished from a heard
-row and still reads as said.
+GPT-Live's text and audio drift apart, so the unit places each word's audio from two clocks: its
+answer's first audio and the moment its text arrived, with margins measured on the Pi
+(`measure gptlive-timeline` scores a run against them). A stall of GPT-Live's audio that lasts
+longer than 2 s after the answer's last text can still confirm the stalled words, and so can a word
+the server cuts mid-word. Audio that comes more than 1.86 s after GPT-Live's last text makes every
+word not yet decided unknown. A word whose window reaches an act hold is not confirmed even if its
+audio played before the hold. If a window contains loud audio from more than one speech, its words
+are unknown rather than assigned to either speech. A fragment of text takes the worst outcome of
+the words it holds. Audio with no transcript has no recorded words. GPT-Live's own stop on a
+barge-in drops no audio, so words up to the stop confirm. A timeline reset makes the rest of that
+session's words unknown. A word still undecided 10 minutes after its audio could start is
+unknown, and the session's close makes every undecided word unknown. A deletion of meeting words
+makes every pending row written so far "not confirmed heard", and so does a restart of the
+service; each row keeps the words it already had. An old held row whose recording session ended
+before delivery status was recorded cannot be distinguished from a heard row and still reads as
+said.
 An error during an exchange plays one error sound. Errors and session closes between exchanges
 do not sound in the room.
 If the speaker cannot open or fails before queued speech starts, that playback is dropped;

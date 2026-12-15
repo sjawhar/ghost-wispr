@@ -155,7 +155,9 @@ func TestTranscriptAfterAudioEndStaysWithItsSpeech(t *testing.T) {
 			if said.Text != tc.late || said.Speech != started.Speech || ended.Speech != started.Speech {
 				t.Fatalf("late Said = %+v, start/end = %d/%d", said, started.Speech, ended.Speech)
 			}
-			assertSavedTexts(t, conversation, []string{"user:question?"})
+			// Its window ends 1,860 ms or more after it came, and H2 waits 2 s
+			// past that: it cannot be confirmed yet.
+			assertNotSaved(t, conversation, tc.late)
 			conn.InputTranscript("next question?")
 			waitEvent(t, conversation, voice.Heard)
 			conn.OutputTranscriptAt("Next answer.", 2200, 2300, "next")
@@ -167,7 +169,11 @@ func TestTranscriptAfterAudioEndStaysWithItsSpeech(t *testing.T) {
 			}
 			waitEvent(t, conversation, voice.SpeechEnded)
 			closeConversation(t, conversation)
-			assertSavedTexts(t, conversation, []string{"user:question?", "user:next question?"})
+			assertSavedRoles(t, conversation, "user", []string{"user:question?", "user:next question?"})
+			if tc.prefix == "" {
+				// A run whose audio ended before its first text has no anchor.
+				assertNotSaved(t, conversation, tc.late)
+			}
 		})
 	}
 }
@@ -180,6 +186,30 @@ func assertSavedTexts(t *testing.T, conversation voice.Conversation, want []stri
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Saved = %q, want %q", got, want)
+	}
+}
+
+// assertSavedRoles checks Saved's turns of role.
+func assertSavedRoles(t *testing.T, conversation voice.Conversation, role string, want []string) {
+	t.Helper()
+	got := make([]string, 0)
+	for _, turn := range conversation.Saved() {
+		if turn.Role == role {
+			got = append(got, turn.Role+":"+turn.Text)
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Saved's %s turns = %q, want %q", role, got, want)
+	}
+}
+
+// assertNotSaved fails if any assistant turn of Saved holds text.
+func assertNotSaved(t *testing.T, conversation voice.Conversation, text string) {
+	t.Helper()
+	for _, turn := range conversation.Saved() {
+		if turn.Role == "assistant" && strings.Contains(turn.Text, text) {
+			t.Fatalf("Saved holds %q, not yet confirmed: %+v", text, conversation.Saved())
+		}
 	}
 }
 

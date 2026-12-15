@@ -175,8 +175,12 @@ func TestHeldOutputDoesNotDropMicrophoneFramesOrTranscript(t *testing.T) {
 	for i := range loud {
 		loud[i] = 2000
 	}
-	for range 22 {
+	// 1.5 s of audio, within G-b's 1,860 ms of the text, then quiet for H2.
+	for range 15 {
 		conn.OutputAudio(loud)
+	}
+	for range 35 {
+		conn.OutputAudio(make([]int16, 2400))
 	}
 	if event := waitFragmentDelivery(t, conversation, "held"); event.Outcome != voice.OutcomeHeld || event.Speech != said.Speech {
 		t.Fatalf("held delivery = %+v", event)
@@ -213,8 +217,11 @@ func TestHoldingBeforeAudioKeepsAndReportsThePendingTranscript(t *testing.T) {
 				for i := range loud {
 					loud[i] = 2000
 				}
-				for range 24 {
+				for range 15 {
 					conn.OutputAudio(loud)
+				}
+				for range 35 {
+					conn.OutputAudio(make([]int16, 2400))
 				}
 				for range 2 {
 					event := waitEvent(t, conversation, voice.Delivered)
@@ -281,10 +288,11 @@ func TestConversationSavesWholeHeardAndSaidTurns(t *testing.T) {
 	for i := range loud {
 		loud[i] = 2000
 	}
-	for range 24 {
+	// 1.5 s of audio, within G-b's 1,860 ms of the text, then quiet for H2.
+	for range 15 {
 		conn.OutputAudio(loud)
 	}
-	for range 21 {
+	for range 40 {
 		conn.OutputAudio(make([]int16, 2400))
 	}
 	outcomes := map[string]voice.Outcome{}

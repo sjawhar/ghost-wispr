@@ -264,7 +264,9 @@ func TestAReleaseMidSpeechOpensANewSpeech(t *testing.T) {
 // TestTranscriptDeltasKeepTheirTimeline fails if an output transcript
 // delta's start_ms, end_ms and event_id, or the primary stream's count of
 // samples when it came, are not kept with its text, or if a delta with none
-// gets any, or if fragments older than 30 s of the stream stay.
+// gets any, or if a fragment leaves the session's transcript: its words and
+// runs read the transcript from its start, as the timeline instrument does
+// (D18).
 func TestTranscriptDeltasKeepTheirTimeline(t *testing.T) {
 	out, _ := newWireOutput(t)
 	s, conn := openLifecycleSession(t, out, nil)
@@ -275,15 +277,15 @@ func TestTranscriptDeltasKeepTheirTimeline(t *testing.T) {
 	conn.OutputTranscript("untimed")
 	untilHeard(t, s, conn, "barrier")
 	s.mu.Lock()
-	kept := slices.Clone(s.fragments)
+	kept := slices.Clone(s.frags)
 	s.mu.Unlock()
 	if len(kept) != 2 {
 		t.Fatalf("kept %d fragments, want 2: %+v", len(kept), kept)
 	}
-	if f := kept[0]; f.text != " Paris" || f.startMS == nil || *f.startMS != 200 || f.endMS == nil || *f.endMS != 400 || f.eventID != "event_1" || f.n != 7200 {
+	if f := kept[0]; f.Text != " Paris" || f.StartMS == nil || *f.StartMS != 200 || f.EndMS == nil || *f.EndMS != 400 || f.EventID != "event_1" || f.N != 7200 {
 		t.Errorf("timed fragment %+v, want \" Paris\" 200-400 ms, event_1, at 7200 samples", f)
 	}
-	if f := kept[1]; f.text != "untimed" || f.startMS != nil || f.endMS != nil || f.eventID != "" || f.n != 7200 {
+	if f := kept[1]; f.Text != "untimed" || f.StartMS != nil || f.EndMS != nil || f.EventID != "" || f.N != 7200 {
 		t.Errorf("untimed fragment %+v, want no times and no id, at 7200 samples", f)
 	}
 	for range 301 {
@@ -292,10 +294,10 @@ func TestTranscriptDeltasKeepTheirTimeline(t *testing.T) {
 	conn.OutputTranscriptAt(" later", 30300, 30500, "event_2")
 	untilHeard(t, s, conn, "later barrier")
 	s.mu.Lock()
-	kept = slices.Clone(s.fragments)
+	kept = slices.Clone(s.frags)
 	s.mu.Unlock()
-	if len(kept) != 1 || kept[0].eventID != "event_2" {
-		t.Errorf("after 30.1 s of the stream kept %+v, want only the newest fragment", kept)
+	if len(kept) != 3 || kept[0].EventID != "event_1" || kept[2].EventID != "event_2" || kept[2].N != 7200+301*2400 {
+		t.Errorf("after 30.1 s of the stream kept %+v, want all three fragments", kept)
 	}
 }
 

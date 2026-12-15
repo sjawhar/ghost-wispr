@@ -47,9 +47,17 @@ const (
 	loudPeak    = 1000
 	loudFrame   = 20 * SampleRate / 1000
 	speechQuiet = 2 * SampleRate
-	// fragmentsKept is how much of the primary stream the output transcript
-	// fragments are kept for: 30 s.
-	fragmentsKept = 30 * SampleRate
+	// The session keeps its dispositions and loud frames for at least
+	// deliveryKept of the stream, and back to what every undecided word
+	// reads: its window, its quiet and its run's anchor, which lie within
+	// deliveryReach before its text arrived (D18). A word still undecided
+	// deliveryLongest after its window's start is unknown.
+	deliveryKept    = 30 * SampleRate
+	deliveryReach   = 3 * SampleRate
+	deliveryLongest = 10 * 60 * SampleRate
+	// maxTranscriptMS bounds a fragment's start_ms and end_ms, so its window
+	// stays far inside int64: a larger time is invalid (D15).
+	maxTranscriptMS = int64(1) << 40
 )
 
 var (
@@ -278,8 +286,29 @@ type session struct {
 	// audio shares. D1's close of a speech is not the end of its playback,
 	// which Close still cuts. Its writers hold mu and store a new slice
 	// (setPlayingLocked); Close reads it holding no lock (cutPlayback).
-	playing          atomic.Pointer[[]*speech]
-	fragments        []fragment
+	playing atomic.Pointer[[]*speech]
+	// The session's transcript (D18, D19): every output transcript fragment
+	// from the first, the K1 fragment each is, the words TranscriptWords
+	// rebuilds from them and each word's decision, the words each fragment
+	// holds, the runs and their decided anchors (by first fragment), the
+	// lettered fragments' arrivals, and the index of the timeline's reset
+	// (-1 for none). Runs and words read the transcript from its start, as
+	// the timeline instrument does.
+	frags      []Fragment
+	words      []Word
+	wordStates []wordState
+	fragWords  [][]int
+	runs       []Run
+	runOf      []int
+	anchors    map[int]Anchored
+	arrivals   []int64
+	reset      int
+	// loud is the stream's loud 20 ms frames with their speech, kept with
+	// dispositions back to keptFrom; guardAfter is the end of the last loud
+	// frame G-b has checked.
+	loud             []LoudFrame
+	keptFrom         int64
+	guardAfter       int64
 	delivery         []*deliveryFragment
 	deliveryKeys     map[string]struct{}
 	pendingDelivery  map[*deliveryFragment]struct{}
@@ -288,9 +317,6 @@ type session struct {
 	settleWatches    map[settleWatch]bool
 	pendingOwner     uint64
 	noID             uint64
-	lastStartMS      int64
-	haveStartMS      bool
-	timelineReset    bool
 	missingTimeError bool
 	resetError       bool
 	heardText        strings.Builder
@@ -352,23 +378,6 @@ type recentDelta struct {
 	start int64
 }
 
-// fragment is one output transcript delta as the wire gave it: its text, its
-// place on the session's timeline (nil when the event has none), its
-// event_id, and the primary stream's count of samples when it came.
-type fragment struct {
-	text           string
-	startMS, endMS *int64
-	eventID        string
-	n              int64
-}
-
-// The bounds are provisional until the Pi timeline measurement.
-const (
-	deliveryWindowStartMS = int64(600)
-	deliveryWindowEndMS   = int64(2000)
-	deliveryHistory       = int64(30 * SampleRate)
-)
-
 type deliveryDisposition uint8
 
 const (
@@ -379,24 +388,41 @@ const (
 	deliveryDropped
 )
 
+// deliverySpan is what became of one 20 ms frame of a delta: skipped,
+// submitted to playback at its first index there, held plainly or for an act,
+// or dropped.
 type deliverySpan struct {
 	start, end int64
-	loud       bool
 	kind       deliveryDisposition
 	playback   *audio.Playback
-	speech     uint64
 	first      int64
 }
 
+// deliveryFragment is one output transcript fragment as the voice reported
+// it (Said): its key, text and arrival, the speech it was said under, its
+// index in the session's transcript, and the speech and outcome its words
+// decided.
 type deliveryFragment struct {
 	key         string
 	text        string
 	at          time.Time
 	speech      uint64
+	index       int
 	finalSpeech uint64
 	ambiguous   bool
-	start, end  int64
 	outcome     voice.Outcome
+}
+
+// wordState is one word's decision: its outcome (0 while undecided), its
+// speech (Owner), the count of the transcript's fragments when it was
+// decided (a fragment of the word that came later is unknown), and the
+// primary stream's count then.
+type wordState struct {
+	outcome   voice.Outcome
+	owner     uint64
+	ambiguous bool
+	frags     int
+	at        int64
 }
 
 type settleWatch struct {
@@ -417,19 +443,30 @@ func (s *session) decideFragmentLocked(f *deliveryFragment, outcome voice.Outcom
 	s.emit(&voice.TalkEvent{Kind: voice.Delivered, Speech: owner, Fragments: []string{f.key}, Outcome: outcome, At: time.Now()})
 }
 
+// addDispositionLocked records a delta's 20 ms frames from its start, and
+// its loud frames under speech (0 until submitDispositionLocked or a drop
+// names it).
 func (s *session) addDispositionLocked(start int64, pcm []byte, kind deliveryDisposition, speech uint64) {
 	samples := len(pcm) / 2
 	for off := 0; off < samples; off += loudFrame {
 		end := min(off+loudFrame, samples)
-		loud := false
 		for i := off; i < end; i++ {
-			v := int16(binary.LittleEndian.Uint16(pcm[2*i:]))
-			if v >= loudPeak || v <= -loudPeak {
-				loud = true
+			if v := int16(binary.LittleEndian.Uint16(pcm[2*i:])); v >= loudPeak || v <= -loudPeak {
+				s.loud = append(s.loud, LoudFrame{Span: Span{Start: start + int64(off), End: start + int64(end)}, Speech: speech})
 				break
 			}
 		}
-		s.dispositions = append(s.dispositions, deliverySpan{start: start + int64(off), end: start + int64(end), loud: loud, kind: kind, speech: speech})
+		s.dispositions = append(s.dispositions, deliverySpan{start: start + int64(off), end: start + int64(end), kind: kind})
+	}
+}
+
+// speakLoudLocked names speech as the speech of the loud frames in
+// [start, end).
+func (s *session) speakLoudLocked(start, end int64, speech uint64) {
+	for i := len(s.loud) - 1; i >= 0 && s.loud[i].End > start; i-- {
+		if s.loud[i].Start >= start && s.loud[i].End <= end {
+			s.loud[i].Speech = speech
+		}
 	}
 }
 
@@ -441,9 +478,9 @@ func (s *session) submitDispositionLocked(start, end int64, playback *audio.Play
 		}
 		if span.start >= start && span.end <= end {
 			span.kind, span.playback, span.first = deliverySubmitted, playback, first+span.start-start
-			span.speech = speech
 		}
 	}
+	s.speakLoudLocked(start, end, speech)
 }
 
 func (s *session) enqueueDeliveryLocked(sp *speech, start int64, pcm []byte) bool {
@@ -458,6 +495,7 @@ func (s *session) enqueueDeliveryLocked(sp *speech, start int64, pcm []byte) boo
 				span.kind = deliveryDropped
 			}
 		}
+		s.speakLoudLocked(start, end, sp.id)
 		return false
 	}
 	s.submitDispositionLocked(start, end, sp.playback, first, sp.id)
@@ -590,6 +628,7 @@ func newSession(parent context.Context, start *voice.Start, conn *websocket.Conn
 		closedAck:   make(chan struct{}),
 		ready:       make(chan struct{}),
 		recent:      make([]recentDelta, 0, 2),
+		reset:       -1,
 		speeches:    make(map[uint64]*speech),
 		saved:       saved,
 		resampler:   resampler{to: SampleRate},
@@ -998,7 +1037,7 @@ func (s *session) said(event *serverEvent) {
 	if s.closed || s.ctx.Err() != nil {
 		return
 	}
-	s.keepFragmentLocked(event)
+	fragment := Fragment{Text: event.Delta, StartMS: event.StartMS, EndMS: event.EndMS, EventID: event.EventID, N: s.seg.n}
 	if s.trace != nil {
 		s.trace(TraceEvent{Kind: TraceTranscript, N: s.seg.n, Text: event.Delta, StartMS: event.StartMS, EndMS: event.EndMS, EventID: event.EventID})
 	}
@@ -1019,17 +1058,11 @@ func (s *session) said(event *serverEvent) {
 	key := event.EventID
 	missing := event.StartMS == nil || event.EndMS == nil || key == ""
 	if _, duplicate := s.deliveryKeys[key]; duplicate {
-		missing = true
+		// Its words cannot be told from the first's (D19).
+		missing, fragment.EventID = true, ""
 	}
-	if event.StartMS != nil {
-		if s.haveStartMS && *event.StartMS < s.lastStartMS {
-			s.timelineReset = true
-		}
-		s.lastStartMS, s.haveStartMS = *event.StartMS, true
-	}
-	if !missing && (*event.StartMS < 0 || *event.EndMS < *event.StartMS ||
-		*event.EndMS > (1<<63-1)/24-deliveryWindowEndMS) {
-		missing = true
+	if !missing && (*event.StartMS < 0 || *event.EndMS < *event.StartMS || *event.EndMS > maxTranscriptMS) {
+		missing, fragment.StartMS, fragment.EndMS = true, nil, nil
 	}
 	if s.deliveryKeys == nil {
 		s.deliveryKeys = make(map[string]struct{})
@@ -1045,10 +1078,7 @@ func (s *session) said(event *serverEvent) {
 	}
 	s.deliveryKeys[key] = struct{}{}
 	f := &deliveryFragment{key: key, text: event.Delta, at: now, speech: speechID}
-	if !missing {
-		f.start = (*event.StartMS + deliveryWindowStartMS) * 24
-		f.end = (*event.EndMS + deliveryWindowEndMS) * 24
-	}
+	s.addTranscriptLocked(fragment, f)
 	s.delivery = append(s.delivery, f)
 	if s.pendingDelivery == nil {
 		s.pendingDelivery = make(map[*deliveryFragment]struct{})
@@ -1062,15 +1092,14 @@ func (s *session) said(event *serverEvent) {
 			s.emit(&voice.TalkEvent{Kind: voice.Err, Err: errors.New("gptlive: transcript fragment has no valid timeline"), At: now})
 		}
 		s.decideFragmentLocked(f, voice.OutcomeUnknown)
-	case s.timelineReset:
+	case s.reset >= 0:
 		if !s.resetError {
 			s.resetError = true
 			s.emit(&voice.TalkEvent{Kind: voice.Err, Err: errors.New("gptlive: transcript timeline reset"), At: now})
 		}
 		s.decideFragmentLocked(f, voice.OutcomeUnknown)
-	default:
-		s.decideDeliveryLocked()
 	}
+	s.decideDeliveryLocked()
 }
 
 // heldSpeechLocked is the speech held text belongs to: the one held text or
@@ -1089,16 +1118,38 @@ func (s *session) heldSpeechLocked() uint64 {
 	return s.heldSpeech
 }
 
-// keepFragmentLocked keeps an output transcript delta's text, its place on
-// the session's timeline and its event_id, with the primary stream's count
-// of samples as it came, for the last fragmentsKept of the stream.
-func (s *session) keepFragmentLocked(event *serverEvent) {
-	old := 0
-	for old < len(s.fragments) && s.seg.n-s.fragments[old].n > fragmentsKept {
-		old++
+// addTranscriptLocked adds an output transcript fragment, which the K1
+// fragment f reports, to the session's transcript, and rebuilds its words,
+// their runs, and the words each fragment holds (D18, D19).
+func (s *session) addTranscriptLocked(fragment Fragment, f *deliveryFragment) {
+	f.index = len(s.frags)
+	s.frags = append(s.frags, fragment)
+	if fragment.Lettered() {
+		s.arrivals = append(s.arrivals, fragment.N)
 	}
-	s.fragments = append(s.fragments[:0], s.fragments[old:]...)
-	s.fragments = append(s.fragments, fragment{text: event.Delta, startMS: event.StartMS, endMS: event.EndMS, eventID: event.EventID, n: s.seg.n})
+	s.reset = Reset(s.frags)
+	s.words = TranscriptWords(s.frags)
+	for len(s.wordStates) < len(s.words) {
+		s.wordStates = append(s.wordStates, wordState{})
+	}
+	s.runs = DeliveryRule.Runs(s.frags, s.words)
+	s.runOf = slices.Grow(s.runOf[:0], len(s.words))[:len(s.words)]
+	for r := range s.runs {
+		for _, w := range s.runs[r].Words {
+			s.runOf[w] = r
+		}
+	}
+	for len(s.fragWords) < len(s.frags) {
+		s.fragWords = append(s.fragWords, nil)
+	}
+	for j := range s.fragWords {
+		s.fragWords[j] = s.fragWords[j][:0]
+	}
+	for w := range s.words {
+		for _, j := range s.words[w].Fragments {
+			s.fragWords[j] = append(s.fragWords[j], w)
+		}
+	}
 }
 
 // outputAudio takes one delta of the primary stream. Every delta counts on

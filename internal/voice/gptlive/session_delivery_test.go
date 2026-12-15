@@ -17,6 +17,7 @@ func TestAFragmentWithNoTimesIsUnknown(t *testing.T) {
 	output, _ := newWireOutput(t)
 	s, conn := openLifecycleSession(t, output, nil)
 	log := logEvents(s)
+	conn.Stream(t)
 	conn.OutputTranscript("Unanchored answer.")
 	log.barrier(t, conn, "after unanchored answer")
 	events := log.wait(t, "an unknown delivery", time.Second, func(events []timedEvent) bool {
@@ -49,42 +50,44 @@ func TestAFragmentWithNoTimesIsUnknown(t *testing.T) {
 	}
 }
 
+// TestTextDuringAnActHoldIsDecidedByItsWindow fails unless text that arrives
+// during an act hold is decided by its window, not by the hold in force as
+// it arrived: its window starts at least 320 ms before its arrival, so it
+// holds act-held samples, and it is unknown. Control: the same answer whose
+// text arrives after the release, with its window wholly after it, confirms.
 func TestTextDuringAnActHoldIsDecidedByItsWindow(t *testing.T) {
-	output, _ := newWireOutput(t)
-	s, conn := openLifecycleSession(t, output, nil)
-	log := logEvents(s)
-	s.HoldAudioMode(true, true)
-	conn.OutputTranscriptAt("After release.", 0, 100, "fragment-1")
-	sendQuiet(conn, 500*time.Millisecond)
-	log.barrier(t, conn, "before release")
-	s.HoldAudioMode(false, false)
-	sendQuiet(conn, 100*time.Millisecond)
-	loud := make([]int16, 2400)
-	for i := range loud {
-		loud[i] = 2000
-	}
-	for range 4 {
-		conn.OutputAudio(loud)
-	}
-	sendQuiet(conn, 1300*time.Millisecond)
-	log.barrier(t, conn, "after audio")
-	events := log.wait(t, "the played fragment's decision", 6*time.Second, func(events []timedEvent) bool {
-		for _, e := range events {
-			if e.Kind == voice.TalkEventKind(9) {
-				v := reflect.ValueOf(e.TalkEvent)
-				if field := v.FieldByName("Outcome"); field.IsValid() && field.Int() == 1 {
-					return true
-				}
+	for _, during := range []bool{true, false} {
+		name := "after the release"
+		if during {
+			name = "during the hold"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newRuleRig(t)
+			r.s.HoldAudioMode(true, true)
+			r.audio(300, 0, 0)
+			if during {
+				r.text(" After release.", 100, 400, "fragment-1")
+				r.audio(200, 0, 0)
+				r.s.HoldAudioMode(false, false)
+				r.audio(100, 0, 0)
+				r.audio(400, 600, 1000)
+			} else {
+				r.s.HoldAudioMode(false, false)
+				r.audio(400, 0, 0)
+				r.text(" After release.", 100, 400, "fragment-1")
+				r.audio(200, 0, 0)
+				r.audio(400, 900, 1300)
 			}
-		}
-		return false
-	})
-	for _, e := range events {
-		if e.Kind == voice.Said && e.Text == "After release." {
-			return
-		}
+			r.audio(3500, 0, 0)
+			want := voice.OutcomeConfirmed
+			if during {
+				want = voice.OutcomeUnknown
+			}
+			if got := r.outcome("fragment-1"); got != want {
+				t.Fatalf("outcome %d, want %d", got, want)
+			}
+		})
 	}
-	t.Fatalf("confirmed fragment had no provisional Said: %+v", events)
 }
 
 func TestAWindowWaitsUntilPossiblePreRollIsResolved(t *testing.T) {
@@ -125,6 +128,7 @@ func TestGeneratedFragmentKeysDoNotCollideWithWireIDs(t *testing.T) {
 	output, _ := newWireOutput(t)
 	s, conn := openLifecycleSession(t, output, nil)
 	log := logEvents(s)
+	conn.Stream(t)
 	conn.OutputTranscriptAt("First.", 0, 100, "noid-1")
 	conn.OutputTranscript("Second.")
 	log.barrier(t, conn, "both fragments")
@@ -141,6 +145,11 @@ func TestGeneratedFragmentKeysDoNotCollideWithWireIDs(t *testing.T) {
 	}
 }
 
+// TestDeliveredNamesTheFinalPlaybackOwner fails unless a fragment said under
+// one speech is delivered under the speech whose audio its window holds: its
+// text comes after the first speech, its audio is held a while, then a
+// release opens a new speech that plays it. The plain-held silence in its
+// window makes it held (D8).
 func TestDeliveredNamesTheFinalPlaybackOwner(t *testing.T) {
 	output, _ := newWireOutput(t)
 	s, conn := openLifecycleSession(t, output, nil)
@@ -153,6 +162,9 @@ func TestDeliveredNamesTheFinalPlaybackOwner(t *testing.T) {
 	first := ofKind(events, voice.SpeechStarted)[0].Speech
 	conn.ResponseCompleted("work")
 	log.barrier(t, conn, "bounded first speech")
+	// The first speech's audio ends more than the window's lead before the
+	// text, so the window holds the second speech's loud frames only.
+	sendQuiet(conn, 500*time.Millisecond)
 	conn.OutputTranscriptAt("Later answer.", 100, 200, "later")
 	log.barrier(t, conn, "provisional fragment")
 	said := log.of(voice.Said)
@@ -164,9 +176,9 @@ func TestDeliveredNamesTheFinalPlaybackOwner(t *testing.T) {
 	log.barrier(t, conn, "held silence")
 	s.HoldAudio(false)
 	conn.OutputAudio(toneDelta(2400, 3000))
-	sendQuiet(conn, 1600*time.Millisecond)
+	sendQuiet(conn, 3500*time.Millisecond)
 	log.barrier(t, conn, "later audio")
-	events = log.wait(t, "final owner and outcome", 6*time.Second, func(events []timedEvent) bool {
+	events = log.wait(t, "final owner and outcome", 10*time.Second, func(events []timedEvent) bool {
 		return len(ofKind(events, voice.SpeechStarted)) >= 2 && recordedOutcomes(events)["later"] != 0
 	})
 	starts := ofKind(events, voice.SpeechStarted)
@@ -174,14 +186,14 @@ func TestDeliveredNamesTheFinalPlaybackOwner(t *testing.T) {
 		t.Fatalf("control: release did not open a new speech: %+v", starts)
 	}
 	for _, event := range events {
-		if event.Kind == voice.TalkEventKind(9) && recordedOutcomes([]timedEvent{event})["later"] == 1 {
+		if event.Kind == voice.TalkEventKind(9) && recordedOutcomes([]timedEvent{event})["later"] == 2 {
 			if event.Speech != starts[1].Speech {
 				t.Fatalf("final owner = %d, playback owner = %d", event.Speech, starts[1].Speech)
 			}
 			return
 		}
 	}
-	t.Fatalf("no confirmed delivery for later fragment: %+v", events)
+	t.Fatalf("no held delivery for later fragment: %+v", events)
 }
 
 func TestAmbiguousWindowOwnersAreUnknown(t *testing.T) {
@@ -208,9 +220,9 @@ func TestAmbiguousWindowOwnersAreUnknown(t *testing.T) {
 				s.HoldAudio(false)
 			}
 			conn.OutputAudio(toneDelta(2400, 3000))
-			sendQuiet(conn, 1300*time.Millisecond)
+			sendQuiet(conn, 3500*time.Millisecond)
 			log.barrier(t, conn, "window complete")
-			events = log.wait(t, "word outcome", 6*time.Second, func(events []timedEvent) bool {
+			events = log.wait(t, "word outcome", 10*time.Second, func(events []timedEvent) bool {
 				return recordedOutcomes(events)["word"] != 0
 			})
 			want := int64(2)
@@ -330,6 +342,7 @@ func TestATextInActHoldWithoutTimestampIsUnknown(t *testing.T) {
 	output, _ := newWireOutput(t)
 	s, conn := openLifecycleSession(t, output, nil)
 	log := logEvents(s)
+	conn.Stream(t)
 	s.HoldAudioMode(true, true)
 	conn.OutputTranscript("Unanchored held text.")
 	log.barrier(t, conn, "unanchored held text")
@@ -352,6 +365,7 @@ func TestTimelineResetMakesThisAndLaterFragmentsUnknown(t *testing.T) {
 	output, _ := newWireOutput(t)
 	s, conn := openLifecycleSession(t, output, nil)
 	log := logEvents(s)
+	conn.Stream(t)
 	conn.OutputTranscriptAt("First.", 100, 200, "first")
 	conn.OutputTranscriptAt("Reset.", 99, 199, "reset")
 	conn.OutputTranscriptAt("Later.", 200, 300, "later")
@@ -382,9 +396,11 @@ func TestDeliveredFollowsItsPlaybackStartWithoutOutputCallbacks(t *testing.T) {
 	s.removeSpeech()
 	log := logEvents(s)
 	conn.OutputTranscriptAt("Played words.", 0, 100, "played")
-	for range 22 {
+	// 1.5 s of audio, within G-b's 1,860 ms of the text, then quiet for H2.
+	for range 15 {
 		conn.OutputAudio(toneDelta(2400, 3000))
 	}
+	sendQuiet(conn, 3500*time.Millisecond)
 	log.barrier(t, conn, "all audio queued")
 	select {
 	case <-stream.entered:
@@ -395,7 +411,7 @@ func TestDeliveredFollowsItsPlaybackStartWithoutOutputCallbacks(t *testing.T) {
 		t.Fatal("control: a start was emitted while the write remained blocked")
 	}
 	release()
-	events := log.wait(t, "confirmed delivery", 8*time.Second, func(events []timedEvent) bool {
+	events := log.wait(t, "confirmed delivery", 12*time.Second, func(events []timedEvent) bool {
 		return recordedOutcomes(events)["played"] == 1
 	})
 	var started uint64

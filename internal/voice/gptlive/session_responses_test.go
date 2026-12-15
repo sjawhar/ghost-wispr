@@ -22,8 +22,9 @@ import (
 )
 
 // testWait bounds each wait for an event. A speech ends 2 s after its last
-// loud frame (D1), so an event after a speech's end can take that long.
-const testWait = 5 * time.Second
+// loud frame (D1), and a word is decided 2 s after its answer's audio and
+// text go quiet past its window (D18's H2), so a delivery can take 5 s.
+const testWait = 10 * time.Second
 
 func TestMain(m *testing.M) { audiotest.Main(m) }
 

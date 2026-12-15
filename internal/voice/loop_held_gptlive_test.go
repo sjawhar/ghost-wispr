@@ -161,7 +161,9 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 	// answer, which would otherwise join its speech on the speaker unseen.
 	waitUntil(t, "the speaker to end the first speech", r.voiceQuiet)
 	started := r.voiceStarts()
-	c.timedAnswer(t, "The bridge is ready.", voice.OutcomeHeld)
+	// A later response's text starts with a space, as on the wire, so that
+	// its first word does not join the acknowledgement's last (D19).
+	c.timedAnswer(t, " The bridge is ready.", voice.OutcomeHeld)
 	r.clock.Advance(time.Second)
 	waitUntil(t, "held late answer", func() bool { return rec.has("The bridge is ready.") })
 	if r.voiceStarts() != started {

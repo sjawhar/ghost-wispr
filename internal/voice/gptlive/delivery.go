@@ -1,111 +1,301 @@
 package gptlive
 
 import (
+	"log/slog"
 	"slices"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
+// decideDeliveryLocked applies D18 and D19 (window.go) to what the session
+// holds: G-b against every loud frame not yet checked; then each undecided
+// word, once its run's anchor is known, the stream has passed its window's
+// end, H2's quiet after that end has passed, and every submitted sample in
+// its window has settled or never will; then each fragment whose words are
+// all decided, which takes the worst of their outcomes. The caller holds mu.
 func (s *session) decideDeliveryLocked() {
-	cutoff := max(int64(0), s.seg.n-deliveryHistory)
-	for f := range s.pendingDelivery {
-		if f.start < cutoff {
-			s.decideFragmentLocked(f, voice.OutcomeUnknown)
-			continue
+	n := s.seg.n
+	for {
+		frame, fired := DeliveryRule.Guard(s.loud, s.arrivals, s.guardAfter)
+		if !fired {
+			break
 		}
-		if s.seg.n < f.end {
-			continue
-		}
-		// A skipped delta may still become a later speech's pre-roll.
-		// Do not decide until it is submitted or falls out of that buffer.
-		if slices.ContainsFunc(s.recent, func(d recentDelta) bool {
-			return d.start < f.end && d.start+int64(len(d.pcm)/2) > f.start
-		}) {
-			continue
-		}
-		var loud, held, unknown, ambiguous bool
-		var owner uint64
-		type need struct {
-			pb    *audio.Playback
-			count int64
-		}
-		var local [4]need
-		needs := local[:0]
-		for i := range s.dispositions {
-			span := &s.dispositions[i]
-			if span.end <= f.start || span.start >= f.end {
-				continue
-			}
-			loud = loud || span.loud
-			if span.loud && span.speech != 0 {
-				if owner == 0 {
-					owner = span.speech
-				} else if owner != span.speech {
-					ambiguous = true
-				}
-			}
-			switch span.kind {
-			case deliveryPlainHeld:
-				held = true
-			case deliveryActHeld, deliveryDropped:
-				unknown = true
-			case deliverySubmitted:
-				count := span.first + min(span.end, f.end) - span.start
-				j := slices.IndexFunc(needs, func(n need) bool { return n.pb == span.playback })
-				if j < 0 {
-					needs = append(needs, need{pb: span.playback, count: count})
-				} else {
-					needs[j].count = max(needs[j].count, count)
-				}
-			}
-		}
-		waiting := false
-		for _, n := range needs {
-			settled, gone := n.pb.Settled()
-			if settled >= n.count {
-				continue
-			}
-			switch {
-			case !gone:
-				waiting = true
-				s.watchSettlementLocked(n.pb, n.count)
-			case s.cutCause[n.pb] == deliveryPlainHeld:
-				held = true
-			default:
-				unknown = true
-			}
-		}
-		if waiting {
-			continue
-		}
-		// A settlement waiter can wake before Output dispatches its start
-		// callback. Publish the actual owner before its delivery decision.
-		if owner != 0 && !ambiguous {
-			if speech := s.speeches[owner]; speech != nil {
-				s.startIfTakenLocked(speech)
-			}
-		}
-		f.ambiguous = ambiguous
-		if !ambiguous {
-			f.finalSpeech = owner
-		}
-		switch {
-		case unknown || !loud || ambiguous:
-			s.decideFragmentLocked(f, voice.OutcomeUnknown)
-		case held:
-			s.decideFragmentLocked(f, voice.OutcomeHeld)
-		default:
-			s.decideFragmentLocked(f, voice.OutcomeConfirmed)
+		s.guardAfter = frame.End
+		s.guardLocked(frame)
+	}
+	if len(s.loud) != 0 {
+		s.guardAfter = max(s.guardAfter, s.loud[len(s.loud)-1].End)
+	}
+	keep := n - deliveryKept
+	if len(s.recent) != 0 {
+		keep = min(keep, s.recent[0].start)
+	}
+	for i := range s.words {
+		if s.wordStates[i].outcome == 0 {
+			keep = min(keep, s.decideWordLocked(i, n))
 		}
 	}
+	for f := range s.pendingDelivery {
+		s.decideFragmentWordsLocked(f)
+	}
+	s.trimDeliveryLocked(keep)
+}
+
+// arrivalOf is when word i's text arrived: its first lettered fragment's
+// arrival, or its first fragment's when none is lettered.
+func (s *session) arrivalOf(i int) int64 {
+	w := &s.words[i]
+	if w.First >= 0 {
+		return s.frags[w.First].N
+	}
+	return s.frags[w.Fragments[0]].N
+}
+
+// guardLocked makes every undecided word whose text arrived by frame's end
+// unknown: G-b fired at frame. One log line gives the gap from the latest
+// text and the count of words, and no words.
+func (s *session) guardLocked(frame LoudFrame) {
+	count := 0
+	for i := range s.words {
+		if s.wordStates[i].outcome != 0 || s.arrivalOf(i) > frame.End {
+			continue
+		}
+		s.setWordLocked(i, voice.OutcomeUnknown, 0, false)
+		count++
+	}
+	if count == 0 {
+		return
+	}
+	gap := int64(0)
+	if j := sort.Search(len(s.arrivals), func(k int) bool { return s.arrivals[k] > frame.End }); j > 0 {
+		gap = (frame.End - s.arrivals[j-1]) / perMS
+	}
+	slog.Info("voice delivery guard", "gap_ms", gap, "words", count)
+}
+
+// decideWordLocked decides word i if it can be decided at n, and returns how
+// far back the session must keep its dispositions and loud frames for it.
+func (s *session) decideWordLocked(i int, n int64) (keep int64) {
+	rule := &DeliveryRule
+	w := &s.words[i]
+	keep = s.arrivalOf(i) - deliveryReach
+	if Invalid(s.frags, w, s.reset) != "" || w.First < 0 || !w.Timed {
+		s.setWordLocked(i, voice.OutcomeUnknown, 0, false)
+		return keep
+	}
+	first := s.runs[s.runOf[i]].First
+	keep = min(keep, s.frags[first].N-deliveryReach)
+	anchor, known := s.anchors[first]
+	if !known {
+		// The loud frames its anchor reads are no longer kept.
+		if s.keptFrom > 0 && s.frags[first].N-rule.QuietBeforeMS*perMS < s.keptFrom {
+			s.setWordLocked(i, voice.OutcomeUnknown, 0, false)
+			return keep
+		}
+		var decided bool
+		if anchor, decided = rule.Anchor(&s.frags[first], s.loud, n); !decided {
+			return keep
+		}
+		if s.anchors == nil {
+			s.anchors = make(map[int]Anchored)
+		}
+		s.anchors[first] = anchor
+	}
+	if anchor.Reason != "" {
+		s.setWordLocked(i, voice.OutcomeUnknown, 0, false)
+		return keep
+	}
+	window, _ := rule.WordWindow(s.frags, s.words, i, anchor.A)
+	keep = min(keep, window.Start, window.End-rule.QuietMS*perMS)
+	// Its audio is no longer kept, or it has waited longer than any answer.
+	if s.keptFrom > 0 && window.Start < s.keptFrom || n-window.Start >= deliveryLongest {
+		s.setWordLocked(i, voice.OutcomeUnknown, 0, false)
+		return keep
+	}
+	if n < window.End {
+		return keep
+	}
+	if release, quiet := rule.Quiet(window.End, s.loud, s.arrivals, n); !quiet || release > n {
+		return keep
+	}
+	// A skipped delta may still become a later speech's pre-roll: wait
+	// until it is submitted or falls out of that buffer.
+	if slices.ContainsFunc(s.recent, func(d recentDelta) bool {
+		return d.start < window.End && d.start+int64(len(d.pcm)/2) > window.Start
+	}) {
+		return keep
+	}
+	var held, unknown bool
+	type need struct {
+		pb    *audio.Playback
+		count int64
+	}
+	var local [4]need
+	needs := local[:0]
+	k := sort.Search(len(s.dispositions), func(k int) bool { return s.dispositions[k].end > window.Start })
+	for ; k < len(s.dispositions) && s.dispositions[k].start < window.End; k++ {
+		span := &s.dispositions[k]
+		switch span.kind {
+		case deliveryPlainHeld:
+			held = true
+		case deliveryActHeld, deliveryDropped:
+			unknown = true
+		case deliverySubmitted:
+			count := span.first + min(span.end, window.End) - span.start
+			j := slices.IndexFunc(needs, func(n need) bool { return n.pb == span.playback })
+			if j < 0 {
+				needs = append(needs, need{pb: span.playback, count: count})
+			} else {
+				needs[j].count = max(needs[j].count, count)
+			}
+		}
+	}
+	waiting := false
+	for _, nd := range needs {
+		settled, gone := nd.pb.Settled()
+		if settled >= nd.count {
+			continue
+		}
+		switch {
+		case !gone:
+			waiting = true
+			s.watchSettlementLocked(nd.pb, nd.count)
+		case s.cutCause[nd.pb] == deliveryPlainHeld:
+			held = true
+		default:
+			unknown = true
+		}
+	}
+	if waiting {
+		return keep
+	}
+	owner, ambiguous := Owner(window, s.loud)
+	switch {
+	case unknown || ambiguous || owner == 0:
+		s.setWordLocked(i, voice.OutcomeUnknown, owner, ambiguous)
+	case held:
+		s.setWordLocked(i, voice.OutcomeHeld, owner, false)
+	default:
+		s.setWordLocked(i, voice.OutcomeConfirmed, owner, false)
+	}
+	return keep
+}
+
+// setWordLocked records word i's outcome, its speech, and the transcript and
+// stream counts as it was decided, once.
+func (s *session) setWordLocked(i int, outcome voice.Outcome, owner uint64, ambiguous bool) {
+	if st := &s.wordStates[i]; st.outcome == 0 {
+		*st = wordState{outcome: outcome, owner: owner, ambiguous: ambiguous, frags: len(s.frags), at: s.seg.n}
+	}
+}
+
+// decideFragmentWordsLocked decides fragment f once every word that holds
+// any of its text is decided: the worst of their outcomes (D19), under their
+// one speech. A fragment that holds no word takes the outcome of the word
+// before it, once no later fragment can make it part of a word; with no word
+// before it, it is unknown. A fragment that came after its word was decided
+// is unknown: the decision did not cover its audio.
+func (s *session) decideFragmentWordsLocked(f *deliveryFragment) {
+	j := f.index
+	outcome, owner, ambiguous := voice.Outcome(0), uint64(0), false
+	take := func(w int) {
+		st := &s.wordStates[w]
+		got := st.outcome
+		if j >= st.frags {
+			got = voice.OutcomeUnknown
+		}
+		outcome = max(outcome, got)
+		switch {
+		case st.ambiguous:
+			ambiguous = true
+		case st.owner == 0:
+		case owner == 0:
+			owner = st.owner
+		case owner != st.owner:
+			ambiguous = true
+		}
+	}
+	words := s.fragWords[j]
+	if len(words) == 0 {
+		prev := sort.Search(len(s.words), func(w int) bool { return s.words[w].Fragments[0] >= j }) - 1
+		switch {
+		case prev < 0:
+			outcome = voice.OutcomeUnknown
+		case s.wordStates[prev].outcome == 0 || !s.fragmentClosedLocked(j):
+			return
+		default:
+			take(prev)
+		}
+	} else {
+		for _, w := range words {
+			if s.wordStates[w].outcome == 0 {
+				return
+			}
+		}
+		for _, w := range words {
+			take(w)
+		}
+	}
+	// A settlement waiter can wake before Output dispatches its start
+	// callback. Publish the actual owner before its delivery decision.
+	if owner != 0 && !ambiguous {
+		if speech := s.speeches[owner]; speech != nil {
+			s.startIfTakenLocked(speech)
+		}
+	}
+	f.ambiguous = ambiguous
+	if !ambiguous {
+		f.finalSpeech = owner
+	}
+	s.decideFragmentLocked(f, outcome)
+}
+
+// fragmentClosedLocked says whether fragment j, which holds no word, can no
+// longer become part of one: it ends with a space, or a later fragment
+// starts with one or holds a word, either of which ends the text j is in
+// (TranscriptWords).
+func (s *session) fragmentClosedLocked(j int) bool {
+	text := s.frags[j].Text
+	if last, _ := utf8.DecodeLastRuneInString(text); unicode.IsSpace(last) || strings.TrimSpace(text) == "" {
+		return true
+	}
+	for k := j + 1; k < len(s.frags); k++ {
+		if first, _ := utf8.DecodeRuneInString(s.frags[k].Text); unicode.IsSpace(first) || len(s.fragWords[k]) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// trimDeliveryLocked drops the dispositions and loud frames that end at or
+// before keep: no undecided word's window, quiet or anchor reads them. A word
+// whose window starts before what is kept is unknown (decideWordLocked).
+func (s *session) trimDeliveryLocked(keep int64) {
+	// Before the stream's start there is nothing to drop: keptFrom stays at
+	// 0, which a window starting before the stream does not fall short of.
+	if keep <= s.keptFrom || keep <= 0 {
+		return
+	}
+	s.keptFrom = keep
 	old := 0
-	for old < len(s.dispositions) && s.dispositions[old].end <= cutoff {
+	for old < len(s.dispositions) && s.dispositions[old].end <= keep {
 		old++
 	}
 	if old > 0 {
-		n := copy(s.dispositions, s.dispositions[old:])
-		clear(s.dispositions[n:])
-		s.dispositions = s.dispositions[:n]
+		k := copy(s.dispositions, s.dispositions[old:])
+		clear(s.dispositions[k:])
+		s.dispositions = s.dispositions[:k]
+	}
+	old = 0
+	for old < len(s.loud) && s.loud[old].End <= keep {
+		old++
+	}
+	if old > 0 {
+		s.loud = s.loud[:copy(s.loud, s.loud[old:])]
 	}
 }

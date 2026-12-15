@@ -802,7 +802,9 @@ func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 	started := r.voiceStarts()
 	n := c.obs.count(voice.Said)
 	waitUntil(t, "the primary clock to reach 600 ms", func() bool { return c.PrimarySamples() >= 600*24 })
-	key := c.timedText("It ships on Friday.", 600)
+	// A later response's text starts with a space, as on the wire, so that
+	// its first word does not join the acknowledgement's last (D19).
+	key := c.timedText(" It ships on Friday.", 600)
 	c.QueueAudio(tone(100 * time.Millisecond))
 	c.WaitSent(t)
 	waitUntil(t, "the loop to handle GPT-Live's late words", func() bool { return c.obs.count(voice.Said) > n })
