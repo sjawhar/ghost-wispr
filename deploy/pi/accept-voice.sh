@@ -3052,8 +3052,10 @@ PY
 # write_settled_hold_check FROM_MS: the act-hold record check (write_hold_check), once the rows it
 # reads can exist. The loop writes an exchange's voice rows after the exchange ends, 10 s after the
 # room's last clip; each clip keeps it open. So wait for an exchange_end after FROM, the end of the
-# room's last clip, then give the rows write_settle_ms to be written and decided. Sets hold_rc:
-# 0 or 1 at once, else what the last read found by the bound.
+# room's last clip, then read the record until write_settle_ms after it: the loop writes the rows
+# 250 ms after the end, through its record queue, and decides each once its audio's window has
+# passed. A row of an earlier hold that already reads unknown says nothing of this exchange's rows,
+# so only words recorded as heard (1) end the wait early. Sets hold_rc to what the last read found.
 write_settle_ms=5000
 hold_rc=
 write_settled_hold_check() {
@@ -3064,7 +3066,7 @@ write_settled_hold_check() {
   while :; do
     write_hold_check
     hold_rc=$?
-    ((hold_rc == 0 || hold_rc == 1)) && return 0
+    ((hold_rc == 1)) && return 0
     (($(now_ms) < by)) || return 0
     sleep 0.5
   done

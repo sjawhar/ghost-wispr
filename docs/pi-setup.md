@@ -2174,7 +2174,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    ```
 
    Replace the recipient and project with a real person and a scratch project. The driver checks
-   every act-hold span against voice rows and tries the cancelled clip up to three times. With no
+   every act-hold span against voice rows and tries the cancelled clip up to three times. After each
+   act's exchange ends, it reads the record for 5 s, the time the voice takes to write and decide
+   that exchange's rows; only a said row in an act-hold span ends the wait sooner. With no
    qualifying voice row it reports `UNKNOWN`; a qualifying said row fails.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
