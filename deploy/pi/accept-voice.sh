@@ -3459,6 +3459,10 @@ step_exchange() {
 
 step_late_answer() {
   local round start session end ready ready_count deadline record row id go_end rc wake chime spoken_count
+  local skipped own earlier entry ids
+  # Each round whose deadline passed with speech inside its exchange: "round session held-ids", the
+  # ids its exchange held then. Its answer can still come, during a later round.
+  local outstanding=()
   start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$voice_gptlive"
   start_recording "$speaker_capture" "$work_dir/speaker.wav"
   for round in 1 2 3; do
@@ -3471,21 +3475,58 @@ step_late_answer() {
     [[ -n $session ]] || unknown 'late-answer: exchange has no session'
     wait_for_timing exchange_end "$start" "$deadline" || unknown 'late-answer: no exchange_end'
     end=$timing_at
-    # The round's ready is the first one after its question began: a ready of an earlier round
-    # came, if at all, before that round's deadline. An acknowledgement inside the exchange is
-    # not the answer, which can still come late and be held: wait for this round's ready until
-    # its deadline before taking speech inside the exchange as the answer.
+    # The round's ready is the first after its question began that can be its own. A held row is
+    # stored before its ready, so a ready that came while this exchange held no answer is another's:
+    # it can be an earlier round's answer, still to come when that round's deadline passed (Sol's
+    # second review of #274). An acknowledgement inside the exchange is not the answer, which can
+    # still come late and be held: wait for this round's ready until its deadline before taking
+    # speech inside the exchange as the answer.
+    skipped=0
     while :; do
-      ready=$(ws_after voice_answer_ready "$start" "$never_ms")
-      [[ -n $ready ]] && break
+      ready=$(ws_times voice_answer_ready | awk -v from="$start" -v n="$((skipped + 1))" '$1 >= from && ++i == n { print; exit }')
+      if [[ -n $ready ]]; then
+        record=$(exchange_record "$session" "$round") || unknown 'late-answer: cannot read the voice record'
+        own=$(jq '[.held[]? | select(.held == true and (.text // "") != "")] | length' <<<"$record")
+        # The first earlier round whose exchange holds an answer it did not hold at its deadline.
+        earlier=
+        for entry in "${outstanding[@]}"; do
+          read -r -a ids <<<"$entry"
+          record=$(exchange_record "${ids[1]}" "${ids[0]}") || unknown 'late-answer: cannot read the voice record'
+          if jq -e --arg seen " ${ids[*]:2} " \
+            'any(.held[]?; .held == true and (.text // "") != "" and (.id as $id | $seen | contains(" \($id) ") | not))' \
+            <<<"$record" >/dev/null; then
+            earlier=${ids[0]}
+            break
+          fi
+        done
+        if ((own == 0)); then
+          skipped=$((skipped + 1))
+          if [[ -n $earlier ]]; then
+            note "late-answer: the voice_answer_ready $((ready - end)) ms from round $round's exchange_end is round $earlier's overdue answer"
+            for entry in "${!outstanding[@]}"; do
+              [[ ${outstanding[entry]%% *} == "$earlier" ]] && unset 'outstanding[entry]'
+            done
+          else
+            note "late-answer: the voice_answer_ready $((ready - end)) ms from round $round's exchange_end came before the exchange held an answer"
+          fi
+          continue
+        fi
+        # Both rounds' answers are held: a ready inside the exchange is either's.
+        if [[ -n $earlier ]] && ((ready <= end)); then
+          unknown "late-answer: cannot tell whether the voice_answer_ready inside round $round's exchange is its answer or round $earlier's overdue answer"
+        fi
+        break
+      fi
       (($(now_ms) < deadline)) || break
       sleep 0.1
     done
     if [[ -z $ready ]]; then
-      (($(ws_count voice_answer_ready) == ready_count)) \
+      (($(ws_count voice_answer_ready) == ready_count + skipped)) \
         || unknown 'late-answer: voice_answer_ready has no monotonic time'
       if [[ -n $(ws_after voice_spoken "$start" "$end") ]]; then
         note "late-answer: round $round answered inside the exchange"
+        record=$(exchange_record "$session" "$round") || unknown 'late-answer: cannot read the voice record'
+        outstanding+=("$round $session $(jq -r '[.held[]?.id] | join(" ")' <<<"$record")")
         continue
       fi
       fail 'late-answer: no voice_answer_ready'

@@ -2152,7 +2152,11 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 
    `late-answer` tries the web question up to three times. It checks that the answer is held after
    the exchange ends, plays after the go-ahead, and remains under held with its held flag cleared
-   after pause ends the recording session. Three answers inside the exchange give `UNKNOWN`.
+   after pause ends the recording session. Three answers inside the exchange give `UNKNOWN`. A round
+   that answered inside its exchange can still announce its held answer during a later round. A
+   held row is stored before its `voice_answer_ready`, so a ready that comes while the round's own
+   exchange holds no answer is not that round's answer. If both rounds' answers are already held
+   when a ready inside the later exchange is read, the driver cannot tell whose it is: `UNKNOWN`.
 
    `write-acts` needs a scratch Dispatch project and this JSON fixture, with paths relative to the
    fixture. The clips after `file` refer to the issue that clip creates. The `cancelled` clip must
