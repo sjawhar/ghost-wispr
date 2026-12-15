@@ -2115,24 +2115,67 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 (`ssh ghost-wispr@ghost-wispr "rm -r -- '$d'"`).
 
 1. `sudo modprobe snd-aloop`, as in "Inject speech for acceptance".
-2. Make a WAV of the question, such as "Wispr, what is happening with the issue about the meeting
-   voice?", with any text-to-speech engine.
-3. `bash accept-voice.sh --question question.wav`. It switches `.env` to the
-   loopback (microphone `Loopback`, speaker `plughw:CARD=Loopback,DEV=0,SUBDEV=1`, voice on) and to
-   GPT-Live on the exchange loop (`GHOST_WISPR_VOICE_ENGINE=gptlive`), restarts the service, resumes,
-   plays the question in, and records the speaker's side. It prints one `PASS` or `FAIL` line for
-   each of `voice_wake`, `voice_exchange_started` (once GPT-Live's session opened or unmuted and
-   the exchange had its recording session, timed from `voice_wake`) and `voice_spoken` on `/ws`
-   (session id only, no words), the chime after the wake (at most 400 ms) and the speech after the
-   question (at most 3000 ms). The wake is the timing log's `wake_heard`, and a `NOTE` line says how
-   long after it `voice_wake` came: a build up to 6e44ac48 sent the `voice_wake` of an exchange
-   that starts its recording session only once that session started, a second or more after the
-   chime. On a build that logs no `wake_heard`, the chime is timed from `voice_wake`. The speech is
-   the first separate sound after the chime, which can come before `voice_exchange_started`. A sound
-   longer than the 240 ms wake PCM, or a `first_audio` line no later than the chime's possible end,
-   makes speech timing `UNKNOWN`: the chime may contain speech. If there is no `first_audio` line,
-   a `NOTE` says the recording cannot reveal speech wholly inside the chime.
-   The exchange step does not take `--go-ahead`; use the `ask-agent` step to check held results.
+2. Make WAV clips of a short question, "Wispr, count slowly from one to twenty", a web question
+   such as "Wispr, search the web for today's weather in Reykjavik", and "Wispr, go ahead", using
+   any text-to-speech engine. The counting answer must last more than 5 seconds.
+3. `bash accept-voice.sh --question question.wav --second-question count.wav`. It switches `.env`
+   to the loopback (microphone `Loopback`, speaker `plughw:CARD=Loopback,DEV=0,SUBDEV=1`, voice on)
+   and to GPT-Live on the exchange loop (`GHOST_WISPR_VOICE_ENGINE=gptlive`), restarts the service,
+   resumes, plays the question in, and records the speaker's side. It prints one `PASS` or `FAIL`
+   line for each of `voice_wake`, `voice_exchange_started` (once GPT-Live's session opened or
+   unmuted and the exchange had its recording session, timed from `voice_wake`) and `voice_spoken`
+   on `/ws` (session id only, no words), the chime after the wake (at most 400 ms) and the speech
+   after the question (at most 3000 ms). The wake is the timing log's `wake_heard`, and a `NOTE`
+   line says how long after it `voice_wake` came: a build up to 6e44ac48 sent the `voice_wake` of an
+   exchange that starts its recording session only once that session started, a second or more
+   after the chime. On a build that logs no `wake_heard`, the chime is timed from `voice_wake`. The
+   speech is the first separate sound after the chime, which can come before
+   `voice_exchange_started`. A sound longer than the 240 ms wake PCM, or a `first_audio` line no
+   later than the chime's possible end, makes speech timing `UNKNOWN`: the chime may contain
+   speech. If there is no `first_audio` line, a `NOTE` says the recording cannot reveal speech
+   wholly inside the chime.
+
+   It then polls the first exchange's record for confirmed words, waits for that exchange to end,
+   and pauses at the next answer's onset. The pause must reach the voice within 700 ms of
+   `first_audio`; the cut words must be uncertain, not said. A late pause or no words gives
+   `UNKNOWN`. Before updating to a release with delivery confirmation, run the same command against
+   the installed release: its pause control must fail. If it passes, the control has not
+   demonstrated the fault. The exchange step does not take `--go-ahead`; the `late-answer` and
+   `ask-agent` steps check held results.
+
+   The other record checks each run one step:
+
+   ```bash
+   bash accept-voice.sh --step late-answer --question weather.wav --go-ahead go-ahead.wav
+   bash accept-voice.sh --step write-acts --project SCRATCH --script writes.json
+   ```
+
+   `late-answer` tries the web question up to three times. It checks that the answer is held after
+   the exchange ends, plays after the go-ahead, and remains under held with its held flag cleared
+   after pause ends the recording session. Three answers inside the exchange give `UNKNOWN`.
+
+   `write-acts` needs a scratch Dispatch project and this JSON fixture, with paths relative to the
+   fixture. The clips after `file` refer to the issue that clip creates. The `cancelled` clip must
+   request both a comment containing its marker and speech, for example "Wispr, comment on the
+   scratch issue that the bridge is ready, and tell me a short joke". The `cancel` clip says
+   "cancel"; the driver plays it 6 seconds after the read-back. Use the same scratch issue and
+   distinctive text in the other clips:
+
+   ```json
+   {
+     "file": {"clip": "file.wav", "title": "Voice acceptance bridge", "text": "paper bridge marker"},
+     "notes": {"clip": "notes.wav", "text": "meeting summary marker"},
+     "ask": {"clip": "ask.wav", "text": "ask marker", "asked_of": "reader@example.invalid"},
+     "comment": {"clip": "comment.wav", "text": "comment marker"},
+     "cancelled": {"clip": "cancelled.wav", "text": "bridge is ready"},
+     "cancel": "cancel.wav",
+     "undo": {"clip": "undo.wav"}
+   }
+   ```
+
+   Replace the recipient and project with a real person and a scratch project. The driver checks
+   every act-hold span against voice rows and tries the cancelled clip up to three times. With no
+   qualifying voice row it reports `UNKNOWN`; a qualifying said row fails.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through

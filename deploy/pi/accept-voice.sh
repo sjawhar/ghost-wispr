@@ -169,10 +169,11 @@ no session active, and the ALSA loopback loaded (sudo modprobe snd-aloop; docs/p
 "Inject speech for acceptance").
 
 Steps:
-  exchange (default)  one question to GPT-Live (voice.engine gptlive, on the exchange loop):
-                      voice_wake, voice_exchange_started and voice_spoken on /ws, a chime and speech
-                      from the speaker (on the loopback). Needs --question. To check held results,
-                      use ask-agent with --go-ahead.
+  exchange (default)  question to GPT-Live, its chime, speech and confirmed record, then a second
+                      question whose answer is cut at onset to check the record. Needs --question
+                      and --second-question (a question with an answer longer than 5 s).
+  late-answer         a web question whose answer arrives after the exchange ends, then --go-ahead.
+                      Checks the held record before and after the recording session ends.
   wake-sound          --calls N calls; wake_heard to the wake sound at the Jabra. Needs --question,
                       --rig-mic.
   reach               the Pi reaches Dispatch, the Envoy hub and its NATS port, and its own Envoy
@@ -308,8 +309,9 @@ Options:
                       asked_of (the recipient's email), and cancel is a spoken "cancel" clip.
                       Paths are relative to the JSON file.
                       The first clip files the named issue in the project; later clips refer to
-                      that issue. The undo clip asks to undo the comment. The text values are
-                      distinctive words expected in each resulting entity.
+                      that issue. The cancelled clip requests a comment and speech; cancel is played
+                      6 s after its read-back. The undo clip asks to undo the comment. The text
+                      values are distinctive words expected in each resulting entity.
   --rounds N --sessions N  accepted for the other slices' steps
 
 Each check prints one PASS or FAIL line; the first FAIL ends a step that changes the unit, and a step
@@ -485,7 +487,7 @@ case $step in
   joined | ask-agent | write-acts) changes_unit=true ;;
   room-test) unknown 'room-test: not in this build: measurement 3 runs last, with the people in the room' ;;
   measure-echo) changes_unit=true restarts_unit=false ;;
-  exchange | follow-up | wake-sound | scripted | ask-holder | barge-in | playback-cancel | states | listener-cpu) changes_unit=true ;;
+  exchange | late-answer | follow-up | wake-sound | scripted | ask-holder | barge-in | playback-cancel | states | listener-cpu) changes_unit=true ;;
   reach | holder-cases | tts-first-audio) changes_unit=false ;;
   *) usage_error "unknown step: $step" ;;
 esac
@@ -526,7 +528,14 @@ need_clips() {
 
 readonly rig_need='the USB microphone about 30 cm from the Jabra'
 case $step in
-  exchange) need --question "$question" 'the spoken question' ;;
+  exchange)
+    need --question "$question" 'the spoken question'
+    need --second-question "$second_question" '"Wispr, count slowly from one to twenty"'
+    ;;
+  late-answer)
+    need --question "$question" 'a web question likely to take longer than the exchange'
+    need --go-ahead "$go_ahead" '"Wispr, go ahead"'
+    ;;
   write-acts)
     need --project "$project" 'a scratch Dispatch project'
     need --script "$script" 'the write-acts JSON fixture'
@@ -642,10 +651,12 @@ import collections
 import glob
 import io
 import itertools
+import json
 import math
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 import wave
@@ -1021,6 +1032,65 @@ def loud(path, rate, magnitude, silence_s, start, end):
     runs(samples[start:end], magnitude, round(silence_s * rate), start)
 
 
+def watch_onset(path, rate, anchors, ws, residency, timeout, url):
+    """Find the second wake, skip its sound, and pause at the next onset."""
+    deadline = time.monotonic() + timeout
+    decoder = json.JSONDecoder()
+    wake = None
+    while time.monotonic() < deadline and wake is None:
+        with open(ws) as f:
+            text = f.read()
+        events, pos = [], 0
+        while pos < len(text):
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if pos == len(text):
+                break
+            try:
+                event, pos = decoder.raw_decode(text, pos)
+            except ValueError:
+                break
+            if event.get("type") == "voice_wake":
+                events.append(event)
+        if len(events) >= 2:
+            wake = events[1].get("at_mono_ns")
+        if wake is None:
+            time.sleep(0.01)
+    if type(wake) is not int:
+        return 2
+    offset = 0
+    if residency:
+        with open(anchors) as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) >= 2 and int(fields[0]) <= wake // 1000 - 100000 - int(residency):
+                    offset = max(offset, (int(fields[1]) - HEADER) // 2)
+    quiet, seen, active = 0, False, False
+    threshold = math.ceil(10 ** (-50 / 20) * 32767)
+    while time.monotonic() < deadline:
+        with open(path, "rb") as f:
+            f.seek(HEADER + offset * 2)
+            data = f.read()
+        samples = array.array("h", data[:len(data) // 2 * 2])
+        if sys.byteorder == "big":
+            samples.byteswap()
+        for sample in samples:
+            if abs(sample) >= threshold:
+                if seen and not active and quiet >= rate * 150 // 1000:
+                    return subprocess.run(["curl", "--fail", "--silent", "--show-error",
+                                           "--max-time", "30", "--request", "POST", url]).returncode
+                seen, active, quiet = True, True, 0
+            elif active:
+                quiet += 1
+                if quiet >= rate * 150 // 1000:
+                    active = False
+            elif seen:
+                quiet += 1
+        offset += len(samples)
+        time.sleep(0.01)
+    return 2
+
+
 def peak(path, rate):
     """The loudest sample of the recording at PATH, in dB of full scale, to 0.1 dB, as ffmpeg's
     volumedetect prints max_volume; -91.0 for a file of silence."""
@@ -1072,6 +1142,8 @@ elif mode == "sounds":
     sounds(sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]))
 elif mode == "loud":
     loud(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7]))
+elif mode == "watch-onset":
+    sys.exit(watch_onset(sys.argv[2], int(sys.argv[3]), *sys.argv[4:7], int(sys.argv[7]), sys.argv[8]))
 elif mode == "peak":
     peak(sys.argv[2], int(sys.argv[3]))
 elif mode == "matched":
@@ -1871,6 +1943,7 @@ arecord_pid=
 anchor_pid=
 poller_pid=
 speak_pid=
+watcher_pid=
 step_unknown=false
 step_failed=false
 # measure-echo has begun to change the unit: its exits clean up (echo_cleanup), never restore.
@@ -1932,6 +2005,11 @@ on_exit() {
 # measure-echo's speech while the readers read.
 # shellcheck disable=SC2329 # The EXIT trap calls it.
 stop_background() {
+  if [[ -n $watcher_pid ]]; then
+    kill "$watcher_pid" 2>/dev/null
+    wait "$watcher_pid" 2>/dev/null
+    watcher_pid=
+  fi
   stop_recording
   stop_poller
   stop_ws
@@ -2931,9 +3009,51 @@ raise SystemExit(0 if valid else 1)
 ' "$1" "$2"
 }
 
+write_hold_check() {
+  journal_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
+  write_record
+  python3 - "$work_dir/write-journal" "$write_session" "$write_record_json" <<'PY'
+import datetime, json, sys
+session, records = sys.argv[2], json.loads(sys.argv[3])
+spans, start = [], None
+for line in open(sys.argv[1]):
+    try:
+        item = json.loads(line)
+    except ValueError:
+        continue
+    if item.get("message") != "voice timing" or item.get("event") != "act_hold" or item.get("session_id") != session:
+        continue
+    wall = item.get("at_unix_ns")
+    if type(wall) is not int or type(item.get("on")) is not bool:
+        sys.exit(2)
+    if item["on"]:
+        start = wall
+    elif start is not None:
+        spans.append((start, wall - 3_000_000_000))
+        start = None
+count = 0
+for exchange in records:
+    if exchange.get("session_id") != session:
+        continue
+    for kind in ("said", "uncertain", "held"):
+        for row in exchange.get(kind, []):
+            try:
+                at = datetime.datetime.fromisoformat(row["at"].replace("Z", "+00:00")).timestamp() * 1_000_000_000
+            except (KeyError, ValueError, TypeError):
+                sys.exit(2)
+            if any(lo <= at <= hi for lo, hi in spans):
+                count += 1
+                if kind != "uncertain" or row.get("pending", False):
+                    sys.exit(1 if kind == "said" else 3)
+sys.exit(0 if count else 2)
+PY
+}
+
 step_write_acts() {
   local fixture_dir body key name index clip expected act link id deadline kind start path field created row_at status failure_wait spec comment_link= comment_id= comment_act=
   local -A clips texts
+  local -a queue=(file notes ask comment cancelled undo)
+  local tries=0 hold_rc
   spec=$(api_get /api/openapi.json) || unknown 'write-acts: cannot read test-session support'
   jq -e '.paths["/api/resume"].post.parameters // [] | any(.name == "test_session")' >/dev/null <<<"$spec" \
     || unknown 'write-acts: this unit does not support test sessions'
@@ -2997,10 +3117,12 @@ step_write_acts() {
   stop_ws
   subscribe_ws
   write_event_scope=true
-  for name in file notes ask comment cancelled undo; do
+  while ((${#queue[@]})); do
+    name=${queue[0]}
+    queue=("${queue[@]:1}")
     case $name in file) kind=file_issue; index=1 ;; notes) kind=put_notes; index=1 ;;
       ask) kind=ask_person; index=1 ;; comment) kind=comment; index=1 ;;
-      cancelled) kind=comment; index=2 ;; undo) kind=undo; index=1 ;; esac
+      cancelled) kind=comment; tries=$((tries + 1)); index=$((tries + 1)) ;; undo) kind=undo; index=1 ;; esac
     play_clip "$name" "${clips[$name]}"
     deadline=$(($(now_ms) + answer_timeout * 1000))
     if [[ -z $write_session ]]; then
@@ -3017,8 +3139,9 @@ step_write_acts() {
     if [[ $name == cancelled ]]; then
       write_timing "$act" readback_end "$deadline"
       start=$write_time
-      (($(now_ms) * 1000000 < start + 9000000000)) \
-        || unknown 'write-acts: too late to inject cancel inside the window'
+      (($(now_ms) * 1000000 <= start + 6000000000)) \
+        || unknown 'write-acts: too late to inject cancel 6 s after read-back'
+      sleep_until "$((start / 1000000 + 6000))"
       play_clip cancel "${clips[cancel]}"
       ((clip_ended * 1000000 <= start + 10000000000)) \
         || unknown 'write-acts: the cancel clip may have ended outside the window'
@@ -3039,6 +3162,16 @@ step_write_acts() {
       write_cancelled_absent "$comment_id" "${texts[cancelled]}" <"$http_body" \
         || fail 'write-acts: cancelled comment exists, or the comment list missed the control'
       pass 'write-acts: cancelled write has no link'
+      write_hold_check
+      hold_rc=$?
+      ((hold_rc != 1)) || fail "write-acts: words the act's hold kept from the room are recorded as heard"
+      ((hold_rc != 3)) || fail "write-acts: words during an act's hold are held or still pending"
+      if ((hold_rc == 2)); then
+        ((tries < 3)) || unknown "write-acts: no words of the voice arrived during an act's hold; R8's record rule was not exercised"
+        queue=(cancelled "${queue[@]}")
+      else
+        pass "write-acts: words during act holds were not recorded as heard"
+      fi
       continue
     fi
     if [[ $name == file ]]; then
@@ -3124,8 +3257,50 @@ step_write_acts() {
     write_check_timing "$act" "$deadline"
     pass "write-acts: $kind row $act and $link, read back after its 10 s window"
   done
+  write_hold_check
+  hold_rc=$?
+  ((hold_rc != 1)) || fail "write-acts: words the act's hold kept from the room are recorded as heard"
+  ((hold_rc != 3)) || fail "write-acts: words during an act's hold are held or still pending"
+  ((hold_rc == 0)) || unknown "write-acts: cannot establish the act-hold record outcomes"
 }
 
+
+# Read one exchange of the recording session, excluding rows of merged sessions.
+exchange_record() {
+  local data
+  data=$(api_get "/api/sessions/$1/voice-record") || unknown "$step: cannot read the voice record"
+  jq -ce --arg session "$1" --argjson exchange "$2" \
+    '[.[] | select(.session_id == $session and .exchange == $exchange)] | .[0] // {said:[],held:[],uncertain:[]}' \
+    <<<"$data" || unknown "$step: invalid voice record"
+}
+
+check_exchange_record() {
+  local session=$1 number=$2 mode=$3 deadline record said uncertain pending
+  deadline=$(($(now_ms) + 30000))
+  while :; do
+    record=$(exchange_record "$session" "$number") || unknown 'exchange: cannot read the voice record'
+    said=$(jq '[.said[]? | select((.text // "") != "")] | length' <<<"$record")
+    uncertain=$(jq '[.uncertain[]? | select((.text // "") != "")] | length' <<<"$record")
+    pending=$(jq '[.uncertain[]? | select(.pending == true)] | length' <<<"$record")
+    if [[ $mode == control ]] && ((said > 0)); then
+      fail 'exchange: words the pause cut are recorded as heard'
+    fi
+    if ((said + uncertain > 0 && pending == 0)); then
+      if [[ $mode == normal ]]; then
+        ((said > 0)) || fail 'exchange: the answer was not confirmed heard'
+        pass 'exchange: the record confirms voice audio played'
+      else
+        ((uncertain > 0)) || unknown 'exchange: the record holds no words of the voice'
+      fi
+      return
+    fi
+    if (($(now_ms) >= deadline)); then
+      ((pending == 0)) || fail "exchange: exchange $number still has pending words after 30 s"
+      unknown 'exchange: the record holds no words of the voice'
+    fi
+    sleep 0.5
+  done
+}
 
 # step_exchange: one question on GPT-Live (voice.engine gptlive), the exchange loop's voice. Its
 # events: voice_wake at the wake, voice_exchange_started once GPT-Live's session opened or its kept
@@ -3234,6 +3409,96 @@ step_exchange() {
   ((speech_high <= speech_ms)) || undecided 'speech: its delay after the end of the question' "$speech_low" "$speech_high" "$speech_ms"
   pass "chime $chime_high ms after $from_name (no earlier than $chime_low ms); the sound lasts $((chime_len / 1000)) ms"
   pass "speech $speech_high ms after the end of the question (no earlier than $speech_low ms)"
+  check_exchange_record "$session" 1 normal
+  wait_for_timing exchange_end "$exchange_ms" "$(($(now_ms) + event_timeout * 1000))" \
+    || unknown 'exchange: no exchange_end before the control'
+  start_recording "$speaker_capture" "$work_dir/control.wav"
+  python3 -c "$mono_py" watch-onset "$recording" "$sample_rate" "$anchors_file" "$ws_capture" "${capture_residency_us:-}" "$event_timeout" "$api/api/pause" \
+    >"$work_dir/control-watch.out" 2>"$work_dir/control-watch.err" &
+  watcher_pid=$!
+  local first stop second_wake
+  play_clip control "$second_question"
+  wait_for_event voice_wake 2 "$(($(now_ms) + event_timeout * 1000))" \
+    || unknown 'exchange: no second voice_wake'
+  second_wake=$(mono_ms "$event_json")
+  wait "$watcher_pid" || unknown 'exchange: could not pause at the answer onset'
+  watcher_pid=
+  stop_recording
+  wait_for_timing first_audio "$second_wake" "$(($(now_ms) + event_timeout * 1000))" \
+    || unknown 'exchange: no first_audio for the control'
+  first=$timing_at
+  wait_for_timing stop "$first" "$(($(now_ms) + event_timeout * 1000))" \
+    || unknown 'exchange: no stop for the control'
+  stop=$timing_at
+  ((stop - first <= 700)) \
+    || unknown 'exchange: the pause came too late to cut every word before its window could close'
+  check_exchange_record "$session" 2 control
+  pass 'exchange: the pause control recorded no cut words as heard'
+}
+
+step_late_answer() {
+  local round start session end ready spoken deadline record row id go_end rc wake chime spoken_count
+  start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$voice_gptlive"
+  start_recording "$speaker_capture" "$work_dir/speaker.wav"
+  for round in 1 2 3; do
+    start=$(now_ms)
+    play_clip question "$question"
+    deadline=$(($(now_ms) + answer_timeout * 1000))
+    wait_for_event voice_exchange_started "$round" "$deadline" || fail 'late-answer: no voice exchange'
+    session=$(jq -r '.session_id // empty' <<<"$event_json")
+    [[ -n $session ]] || unknown 'late-answer: exchange has no session'
+    wait_for_timing exchange_end "$start" "$deadline" || unknown 'late-answer: no exchange_end'
+    end=$timing_at
+    spoken=$(ws_after voice_spoken "$start" "$end")
+    if [[ -n $spoken ]]; then
+      note "late-answer: round $round answered inside the exchange"
+      continue
+    fi
+    wait_for_event voice_answer_ready 1 "$deadline" || fail 'late-answer: no voice_answer_ready'
+    ready=$(mono_ms "$event_json")
+    whole_number "$ready" || unknown 'late-answer: voice_answer_ready has no monotonic time'
+    ((ready > end)) || fail 'late-answer: voice_answer_ready did not follow exchange_end'
+    note "late-answer: voice_answer_ready $((ready - end)) ms after exchange_end"
+    while :; do
+      record=$(exchange_record "$session" "$round") || unknown 'late-answer: cannot read the voice record'
+      row=$(jq -c '[.held[]? | select(.held == true and (.text // "") != "")][0] // empty' <<<"$record")
+      [[ -n $row ]] && break
+      (($(now_ms) < deadline)) || fail 'late-answer: no held answer in the record'
+      sleep 0.5
+    done
+    id=$(jq -r '.id' <<<"$row")
+    spoken_count=$(ws_count voice_spoken)
+    play_clip go-ahead "$go_ahead"
+    go_end=$clip_ended
+    wait_for_event voice_wake "$((round + 1))" "$(($(now_ms) + event_timeout * 1000))" \
+      || fail 'late-answer: no wake for go-ahead'
+    wake=$(mono_ms "$event_json")
+    whole_number "$wake" || unknown 'late-answer: go-ahead wake has no monotonic time'
+    wait_for_event voice_spoken "$((spoken_count + 1))" "$(($(now_ms) + event_timeout * 1000))" \
+      || fail 'late-answer: no speech after go-ahead'
+    sleep 0.3
+    stop_recording
+    analyse_recording "$loopback_threshold_db"
+    onset_between "$((wake - lead_ms))" "$((wake - lead_ms))" "$never_ms"
+    (( $? == 0 )) || unknown 'late-answer: cannot identify the go-ahead wake sound'
+    chime=$onset_high
+    onset_between "$((chime + sound_max_ms))" "$((chime + sound_max_ms))" "$never_ms"
+    rc=$?
+    ((rc == 0 && onset_low >= go_end)) || unknown 'late-answer: cannot identify a voice sound after go-ahead'
+    api_post /api/pause >/dev/null || fail 'late-answer: POST /api/pause failed'
+    deadline=$(($(now_ms) + event_timeout * 1000))
+    while :; do
+      record=$(exchange_record "$session" "$round") || unknown 'late-answer: cannot read the voice record'
+      jq -e --argjson id "$id" 'any(.said[]?; .id == $id)' <<<"$record" >/dev/null \
+        && fail 'late-answer: held words were recorded as said after the session ended'
+      jq -e --argjson id "$id" 'any(.held[]?; .id == $id and .held == false)' <<<"$record" >/dev/null && break
+      (($(now_ms) < deadline)) || fail 'late-answer: held row did not clear its held flag after session end'
+      sleep 0.5
+    done
+    pass 'late-answer: the answer was held, spoken after go-ahead, and remains held after session end'
+    return
+  done
+  unknown 'late-answer: the backend answered inside the exchange every time'
 }
 
 # ---- follow-up: the voice's first audio and its exchange's 10 s window ----
@@ -6480,6 +6745,7 @@ fi
 
 case $step in
   exchange) step_exchange ;;
+  late-answer) step_late_answer ;;
   follow-up) step_follow_up ;;
   joined) step_joined ;;
   ask-agent) step_ask_agent ;;
