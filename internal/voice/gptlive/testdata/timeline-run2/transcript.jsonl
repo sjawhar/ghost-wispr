@@ -1,0 +1,1340 @@
+{"text":" Apple,","start_ms":4200,"end_ms":4400,"event_id":"event_EvFEqw6ZI3HdQtkTliB0N","n":115200}
+{"text":" banana,","start_ms":5000,"end_ms":5200,"event_id":"event_EvFErdIwu58b3sQdK5D6C","n":134400}
+{"text":" orange,","start_ms":6000,"end_ms":6200,"event_id":"event_EvFEsuL8KEASEullo8UMd","n":158400}
+{"text":" mango,","start_ms":6800,"end_ms":7000,"event_id":"event_EvFEtL2gmBfpjcadm3nAX","n":177600}
+{"text":" pineapple,","start_ms":7800,"end_ms":8000,"event_id":"event_EvFEuVCbHHRAxlQTsJsN2","n":204000}
+{"text":" strawberry,","start_ms":8600,"end_ms":8800,"event_id":"event_EvFEvIKp1bbs0CGMrNRUX","n":220800}
+{"text":" blueberry,","start_ms":9400,"end_ms":9600,"event_id":"event_EvFEvZL44kGiZF0IFPaGS","n":242400}
+{"text":" raspberry,","start_ms":10200,"end_ms":10400,"event_id":"event_EvFEwCj27Jqi7X1wZHned","n":261600}
+{"text":" grape,","start_ms":11200,"end_ms":11400,"event_id":"event_EvFExOljusmkgZ51eL75C","n":285600}
+{"text":" watermelon,","start_ms":11800,"end_ms":12000,"event_id":"event_EvFEyTinp4IAsNoizjBwm","n":300000}
+{"text":" peach,","start_ms":13000,"end_ms":13200,"event_id":"event_EvFEzn8sHt0i7G4Zv2xPD","n":328800}
+{"text":" pear,","start_ms":13400,"end_ms":13600,"event_id":"event_EvFEz7VBKfsFdeXrVGU4i","n":338400}
+{"text":" plum,","start_ms":14600,"end_ms":14800,"event_id":"event_EvFF1ZayDBZ7j0Ig3dz2h","n":367200}
+{"text":" cherry,","start_ms":15000,"end_ms":15200,"event_id":"event_EvFF1hlL7CMVTA8eU28Bp","n":376800}
+{"text":" kiwi,","start_ms":15800,"end_ms":16000,"event_id":"event_EvFF2nin2ifMMwhPUT0bq","n":396000}
+{"text":" papaya","start_ms":16400,"end_ms":16600,"event_id":"event_EvFF2tN3lA8U7M15nwE1D","n":410400}
+{"text":",","start_ms":16600,"end_ms":16800,"event_id":"event_EvFF3DpXSbRJFCyu3nEzK","n":415200}
+{"text":" guava","start_ms":17000,"end_ms":17200,"event_id":"event_EvFF3tkN39xhuce6bzb0o","n":424800}
+{"text":",","start_ms":17200,"end_ms":17400,"event_id":"event_EvFF3BfyGKbsFu7syjXAX","n":429600}
+{"text":" pomegranate","start_ms":17600,"end_ms":17800,"event_id":"event_EvFF4hrXcJljSYSLLFSXJ","n":439200}
+{"text":",","start_ms":17800,"end_ms":18000,"event_id":"event_EvFF4U6CCWJLBFiHSJB0J","n":441600}
+{"text":" fig,","start_ms":18600,"end_ms":18800,"event_id":"event_EvFF5DGLLYFbFj3FxV8dJ","n":463200}
+{"text":" coconut,","start_ms":19400,"end_ms":19600,"event_id":"event_EvFF5iJqtnEWdm1QJ6idU","n":482400}
+{"text":" apricot","start_ms":20000,"end_ms":20200,"event_id":"event_EvFF6laoZyFDOhejztLPK","n":496800}
+{"text":".","start_ms":20200,"end_ms":20400,"event_id":"event_EvFF6ZsyPwRJYJKlkEEv0","n":501600}
+{"text":" Carrot","start_ms":30200,"end_ms":30400,"event_id":"event_EvFFG17rhR9Ug6xWolWYk","n":741600}
+{"text":",","start_ms":30400,"end_ms":30600,"event_id":"event_EvFFGgBj5WBRk20oB5JqP","n":746400}
+{"text":" potato,","start_ms":30800,"end_ms":31000,"event_id":"event_EvFFHGxv6KA9NZMrM5cjA","n":753600}
+{"text":" onion,","start_ms":31400,"end_ms":31600,"event_id":"event_EvFFHoDiep5FZEzHubXOB","n":770400}
+{"text":" tomato,","start_ms":32200,"end_ms":32400,"event_id":"event_EvFFIIuIqagvohQb1OXmu","n":787200}
+{"text":" cucumber,","start_ms":32800,"end_ms":33000,"event_id":"event_EvFFJJbGab49mzeCg0nYp","n":804000}
+{"text":" lettuce,","start_ms":33600,"end_ms":33800,"event_id":"event_EvFFKEsXhM5rhrRcePusS","n":823200}
+{"text":" spinach,","start_ms":34000,"end_ms":34200,"event_id":"event_EvFFKCvyLwsdam7ERlGg7","n":832800}
+{"text":" broccoli,","start_ms":34800,"end_ms":35000,"event_id":"event_EvFFLgQBwsJAryW1eRq0b","n":852000}
+{"text":" cauliflower,","start_ms":35400,"end_ms":35600,"event_id":"event_EvFFLrREveS957IUE5tYc","n":866400}
+{"text":" cabbage,","start_ms":36200,"end_ms":36400,"event_id":"event_EvFFMTsIYd8pkWOBMPL2p","n":885600}
+{"text":" celery,","start_ms":37000,"end_ms":37200,"event_id":"event_EvFFN3WrHH4V8avSE4xk9","n":904800}
+{"text":" pepper,","start_ms":37800,"end_ms":38000,"event_id":"event_EvFFOhEQYjgFhYVvICCPF","n":921600}
+{"text":" zucchini,","start_ms":38400,"end_ms":38600,"event_id":"event_EvFFO8LCzYzhAPQjzecgz","n":936000}
+{"text":" eggplant","start_ms":39000,"end_ms":39200,"event_id":"event_EvFFPFKCy0FRh16e0CiVM","n":952800}
+{"text":",","start_ms":39200,"end_ms":39400,"event_id":"event_EvFFPTtSzi2Ib5SvrRyPJ","n":957600}
+{"text":" pumpkin,","start_ms":39800,"end_ms":40000,"event_id":"event_EvFFQ9bWVkfF2ugBQwVrz","n":969600}
+{"text":" radish","start_ms":40400,"end_ms":40600,"event_id":"event_EvFFQ77hLKiKVPj0lPqPo","n":986400}
+{"text":",","start_ms":40600,"end_ms":40800,"event_id":"event_EvFFRJtibaAxvYqkk7IJ5","n":991200}
+{"text":" beetroot","start_ms":41000,"end_ms":41200,"event_id":"event_EvFFRsF6QHtRNVTFDvZfh","n":1000800}
+{"text":",","start_ms":41200,"end_ms":41400,"event_id":"event_EvFFRVRAstky3VzIC8pkC","n":1005600}
+{"text":" asparagus,","start_ms":41600,"end_ms":41800,"event_id":"event_EvFFSOxz4UwZfiK0LCqxt","n":1015200}
+{"text":" artich","start_ms":42400,"end_ms":42600,"event_id":"event_EvFFSCsZk1GC0wxx32COf","n":1034400}
+{"text":"oke,","start_ms":42600,"end_ms":42800,"event_id":"event_EvFFTel0DNCsrKyNsoLKh","n":1036800}
+{"text":" okra","start_ms":43000,"end_ms":43200,"event_id":"event_EvFFTQVHDPCYJm7MH5nec","n":1048800}
+{"text":".","start_ms":43200,"end_ms":43400,"event_id":"event_EvFFTRrzMRh5eest1ZU6L","n":1053600}
+{"text":" Nigeria,","start_ms":53000,"end_ms":53200,"event_id":"event_EvFFdyA3hARfiKfWQG0kG","n":1286400}
+{"text":" Ghana,","start_ms":53800,"end_ms":54000,"event_id":"event_EvFFeSLjn7mD9L7L66oaN","n":1308000}
+{"text":" Senegal,","start_ms":54400,"end_ms":54600,"event_id":"event_EvFFeyzesGaHOQLgiem73","n":1320000}
+{"text":" Ivory","start_ms":55000,"end_ms":55200,"event_id":"event_EvFFf56kkIbM1U5pmpWIJ","n":1334400}
+{"text":" Coast,","start_ms":55400,"end_ms":55600,"event_id":"event_EvFFf96jtmu6z60kKUxDn","n":1344000}
+{"text":" Sierra","start_ms":56000,"end_ms":56200,"event_id":"event_EvFFgmGHNpgziLW2UgYV4","n":1358400}
+{"text":" Leone,","start_ms":56400,"end_ms":56600,"event_id":"event_EvFFgx1u5cxgS1LLZfDRW","n":1368000}
+{"text":" Liberia,","start_ms":57000,"end_ms":57200,"event_id":"event_EvFFhZeWwQqkHH7e6FOgJ","n":1382400}
+{"text":" Togo","start_ms":58000,"end_ms":58200,"event_id":"event_EvFFigjB62rAw3hXzMR8o","n":1408800}
+{"text":",","start_ms":58200,"end_ms":58400,"event_id":"event_EvFFi1CZUJbiBefJlcrSH","n":1411200}
+{"text":" Benin","start_ms":58600,"end_ms":58800,"event_id":"event_EvFFjti6k3uCR9hyv6Uzd","n":1423200}
+{"text":",","start_ms":58800,"end_ms":59000,"event_id":"event_EvFFjASMzEJa8WbIQJyvL","n":1428000}
+{"text":" Cameroon,","start_ms":59200,"end_ms":59400,"event_id":"event_EvFFjKH8OmGmdRNr5f8NL","n":1435200}
+{"text":" Gabon","start_ms":60000,"end_ms":60200,"event_id":"event_EvFFkFKN3rDDgb7TQ0KJN","n":1456800}
+{"text":",","start_ms":60200,"end_ms":60400,"event_id":"event_EvFFkUhUvpGqhgj2QnVdV","n":1459200}
+{"text":" Congo,","start_ms":60800,"end_ms":61000,"event_id":"event_EvFFlJy44hZXIM6seFqfi","n":1476000}
+{"text":" Democratic","start_ms":61600,"end_ms":61800,"event_id":"event_EvFFmQ4JcYqLz1CpWm68n","n":1492800}
+{"text":" Republic","start_ms":62000,"end_ms":62200,"event_id":"event_EvFFmxL1fyU6ZkT37ApHw","n":1502400}
+{"text":" of","start_ms":62400,"end_ms":62600,"event_id":"event_EvFFmlU0uAW1phG3Qaf1M","n":1514400}
+{"text":" the Congo","start_ms":62600,"end_ms":62800,"event_id":"event_EvFFnkGnIrdSjLGKQgltw","n":1519200}
+{"text":",","start_ms":62800,"end_ms":63000,"event_id":"event_EvFFnC6F3zEXuUXtJ8OVx","n":1521600}
+{"text":" Angola,","start_ms":63400,"end_ms":63600,"event_id":"event_EvFFnwcnmXmTGzCsDar5p","n":1536000}
+{"text":" Namibia,","start_ms":64000,"end_ms":64200,"event_id":"event_EvFFo9Xcri9Qo23A5NYJG","n":1550400}
+{"text":" Botswana,","start_ms":64800,"end_ms":65000,"event_id":"event_EvFFpYfsc2bPxmrmhOnbl","n":1569600}
+{"text":" South","start_ms":65600,"end_ms":65800,"event_id":"event_EvFFqALx1HZo9QU1WSGwF","n":1591200}
+{"text":" Africa,","start_ms":65800,"end_ms":66000,"event_id":"event_EvFFqLOxaHu2QhmZwNmeC","n":1596000}
+{"text":" Lesotho","start_ms":66400,"end_ms":66600,"event_id":"event_EvFFqBqhKwUKszAhX1tsm","n":1610400}
+{"text":",","start_ms":66600,"end_ms":66800,"event_id":"event_EvFFrH3v3ue6vZJ8TGX2P","n":1612800}
+{"text":" Eswat","start_ms":67200,"end_ms":67400,"event_id":"event_EvFFrD5aq6r1J4FwKLhBc","n":1629600}
+{"text":"ini,","start_ms":67400,"end_ms":67600,"event_id":"event_EvFFrimhNiJ1e45ikYpCp","n":1632000}
+{"text":" Zambia,","start_ms":68000,"end_ms":68200,"event_id":"event_EvFFsDOCVvj68XTEKo6Pu","n":1646400}
+{"text":" Zimbabwe.","start_ms":68800,"end_ms":69000,"event_id":"event_EvFFtPEJUEXYBAtPrvyWZ","n":1665600}
+{"text":" Argentina,","start_ms":80400,"end_ms":80600,"event_id":"event_EvFG4GzIpFqePsZDd8Ybq","n":1941600}
+{"text":" Bolivia,","start_ms":81200,"end_ms":81400,"event_id":"event_EvFG5iLkDIJpx8FtpmiV7","n":1960800}
+{"text":" Brazil,","start_ms":81800,"end_ms":82000,"event_id":"event_EvFG6uybjoob9435FnGRH","n":1975200}
+{"text":" Chile,","start_ms":82600,"end_ms":82800,"event_id":"event_EvFG7Xk4FPYr750x6J98o","n":1994400}
+{"text":" Colombia,","start_ms":83200,"end_ms":83400,"event_id":"event_EvFG7o3edsAsnKf2QjrYI","n":2008800}
+{"text":" Ecuador,","start_ms":84000,"end_ms":84200,"event_id":"event_EvFG8t4LVehOQiZBMfCHZ","n":2028000}
+{"text":" Guyana","start_ms":84600,"end_ms":84800,"event_id":"event_EvFG9QN9WoyujBEhbDWUr","n":2044800}
+{"text":",","start_ms":84800,"end_ms":85000,"event_id":"event_EvFG9ILAYm09TkepUUfZx","n":2047200}
+{"text":" Paraguay,","start_ms":85200,"end_ms":85400,"event_id":"event_EvFG9CKKa2o5Fl7bPUnYD","n":2056800}
+{"text":" Peru,","start_ms":86000,"end_ms":86200,"event_id":"event_EvFGATxqU6mvdmHLy2lr4","n":2076000}
+{"text":" Suriname","start_ms":86600,"end_ms":86800,"event_id":"event_EvFGB1uSOjsq2BGbqhytK","n":2090400}
+{"text":",","start_ms":86800,"end_ms":87000,"event_id":"event_EvFGBeoek19mSK9fDW5W7","n":2095200}
+{"text":" Uruguay,","start_ms":87400,"end_ms":87600,"event_id":"event_EvFGBUw89jauXNuZu6Ahb","n":2109600}
+{"text":" Venezuela.","start_ms":88000,"end_ms":88200,"event_id":"event_EvFGCe1HBtziqVqumu4FR","n":2124000}
+{"text":" London,","start_ms":98800,"end_ms":99000,"event_id":"event_EvFGN71ZF9AhJGbPF3fCo","n":2383200}
+{"text":" Paris,","start_ms":99200,"end_ms":99400,"event_id":"event_EvFGND3gejlaeQZDkuebS","n":2392800}
+{"text":" Berlin,","start_ms":100000,"end_ms":100200,"event_id":"event_EvFGOXkBPHTrR5PGL8s4C","n":2412000}
+{"text":" Rome,","start_ms":100600,"end_ms":100800,"event_id":"event_EvFGPIYkw2agxEKOybSBA","n":2426400}
+{"text":" Madrid,","start_ms":101200,"end_ms":101400,"event_id":"event_EvFGPHCohfTbOllnzZUPG","n":2440800}
+{"text":" Lisbon,","start_ms":101800,"end_ms":102000,"event_id":"event_EvFGQAktIea3WYUMJIWMH","n":2455200}
+{"text":" Dublin,","start_ms":102400,"end_ms":102600,"event_id":"event_EvFGQ5Sx00FOXiUqfntPz","n":2469600}
+{"text":" Vienna,","start_ms":103000,"end_ms":103200,"event_id":"event_EvFGR3GTGeYQwPoLMXLyN","n":2484000}
+{"text":" Prague,","start_ms":103800,"end_ms":104000,"event_id":"event_EvFGSDNDfoJGwkZYIz1xG","n":2503200}
+{"text":" Warsaw,","start_ms":104400,"end_ms":104600,"event_id":"event_EvFGStrBgwd2C3MiN4KXB","n":2517600}
+{"text":" Budapest,","start_ms":105000,"end_ms":105200,"event_id":"event_EvFGTm1a6N9L1FQ4Io9Le","n":2532000}
+{"text":" Athens,","start_ms":105800,"end_ms":106000,"event_id":"event_EvFGUo3mUW7e7DJNUCIRm","n":2551200}
+{"text":" Copenhagen,","start_ms":106600,"end_ms":106800,"event_id":"event_EvFGUJvYk4G63xOuQ6nMr","n":2570400}
+{"text":" Stockholm,","start_ms":107400,"end_ms":107600,"event_id":"event_EvFGV9Cgw7NxlWSm2sIaD","n":2589600}
+{"text":" Oslo,","start_ms":108200,"end_ms":108400,"event_id":"event_EvFGWi6Si4J1G11ppbu2B","n":2604000}
+{"text":" Helsinki,","start_ms":108800,"end_ms":109000,"event_id":"event_EvFGXX3JTNVqfEASDW6RU","n":2618400}
+{"text":" Reykjavik","start_ms":109600,"end_ms":109800,"event_id":"event_EvFGXOWCs2fWqdj4WpX2d","n":2640000}
+{"text":",","start_ms":109800,"end_ms":110000,"event_id":"event_EvFGXiOZtG0qEicEN5LWi","n":2642400}
+{"text":" Brussels,","start_ms":110400,"end_ms":110600,"event_id":"event_EvFGYTyW0WWHwK1JdqDsD","n":2656800}
+{"text":" Amsterdam,","start_ms":111000,"end_ms":111200,"event_id":"event_EvFGZWulCvuEgYJXFFRK3","n":2671200}
+{"text":" Luxembourg.","start_ms":111800,"end_ms":112000,"event_id":"event_EvFGZ4tz9y0pGh3UQqxbz","n":2690400}
+{"text":" Violin","start_ms":123000,"end_ms":123200,"event_id":"event_EvFGlkKFHCtWBNTnNC0QV","n":2961600}
+{"text":",","start_ms":123200,"end_ms":123400,"event_id":"event_EvFGlbbFqQiC2GpQyoX8o","n":2964000}
+{"text":" cello,","start_ms":123600,"end_ms":123800,"event_id":"event_EvFGl6WeNnCHsPaGPDHYw","n":2973600}
+{"text":" double","start_ms":124200,"end_ms":124400,"event_id":"event_EvFGm2m0hWWtOniteTify","n":2988000}
+{"text":" bass,","start_ms":124600,"end_ms":124800,"event_id":"event_EvFGmNh9EqBl0KJOJwEx1","n":2997600}
+{"text":" guitar,","start_ms":125000,"end_ms":125200,"event_id":"event_EvFGnAzS2obge2h3v4X00","n":3007200}
+{"text":" piano,","start_ms":125800,"end_ms":126000,"event_id":"event_EvFGnIJ6HEYu4ohz2hbDd","n":3026400}
+{"text":" harp,","start_ms":126400,"end_ms":126600,"event_id":"event_EvFGouwusIbtwuCuVNZEH","n":3043200}
+{"text":" flute,","start_ms":127000,"end_ms":127200,"event_id":"event_EvFGp7ykn7vxsOl3ZdBIf","n":3055200}
+{"text":" clarinet","start_ms":127600,"end_ms":127800,"event_id":"event_EvFGpfQLyJVrw44DVtO3C","n":3072000}
+{"text":",","start_ms":127800,"end_ms":128000,"event_id":"event_EvFGqGKdRh8HZIfRG36xb","n":3074400}
+{"text":" oboe","start_ms":128400,"end_ms":128600,"event_id":"event_EvFGqAIuea5Fgt5wAoJy3","n":3091200}
+{"text":",","start_ms":128600,"end_ms":128800,"event_id":"event_EvFGqBAlFakBpdxDrHEpF","n":3096000}
+{"text":" bassoon","start_ms":129000,"end_ms":129200,"event_id":"event_EvFGrQrUKfinUDgxdAINs","n":3103200}
+{"text":",","start_ms":129200,"end_ms":129400,"event_id":"event_EvFGrX58VrhVnxNkrPuBX","n":3108000}
+{"text":" trumpet,","start_ms":129800,"end_ms":130000,"event_id":"event_EvFGsZpCTKfhgoHARX5H0","n":3122400}
+{"text":" trombone","start_ms":130400,"end_ms":130600,"event_id":"event_EvFGszdKFiKps5rhNsZ4D","n":3139200}
+{"text":",","start_ms":130600,"end_ms":130800,"event_id":"event_EvFGsQfsZfbE5nwxP5Dvk","n":3141600}
+{"text":" French","start_ms":131200,"end_ms":131400,"event_id":"event_EvFGtE0lOvBgG5zAF79ko","n":3158400}
+{"text":" horn,","start_ms":131600,"end_ms":131800,"event_id":"event_EvFGtteEEkI0p6B3etSPc","n":3168000}
+{"text":" tuba","start_ms":132000,"end_ms":132200,"event_id":"event_EvFGuWBVcFQXeEDSKBT9A","n":3177600}
+{"text":",","start_ms":132200,"end_ms":132400,"event_id":"event_EvFGu0fXPyghZ5Qc9TeXs","n":3180000}
+{"text":" saxophone","start_ms":132800,"end_ms":133000,"event_id":"event_EvFGvccTQDRbwy6i2E7BW","n":3194400}
+{"text":",","start_ms":133000,"end_ms":133200,"event_id":"event_EvFGvNRFVCGn9S3wRulKj","n":3201600}
+{"text":" drums,","start_ms":133600,"end_ms":133800,"event_id":"event_EvFGvhE8qlffEPoBVfzI9","n":3213600}
+{"text":" xyl","start_ms":134400,"end_ms":134600,"event_id":"event_EvFGwTQP8eXoG1G4rJ2Du","n":3235200}
+{"text":"ophone,","start_ms":134600,"end_ms":134800,"event_id":"event_EvFGwo6jHhjDkGdiDw0zb","n":3237600}
+{"text":" accordion,","start_ms":135200,"end_ms":135400,"event_id":"event_EvFGxqYAKnWxvmzwgb2Id","n":3252000}
+{"text":" harmonica","start_ms":136000,"end_ms":136200,"event_id":"event_EvFGyu4C9rM1VeeuUSEGR","n":3271200}
+{"text":",","start_ms":136200,"end_ms":136400,"event_id":"event_EvFGy7nLTP2f90GMcOI6u","n":3276000}
+{"text":" bagpipes","start_ms":136600,"end_ms":136800,"event_id":"event_EvFGyFRnIpySdTl09pBF5","n":3288000}
+{"text":".","start_ms":136800,"end_ms":137000,"event_id":"event_EvFGzMTM4ho9rINXlFy6K","n":3292800}
+{"text":" Eagle,","start_ms":147200,"end_ms":147400,"event_id":"event_EvFH9n8S7KIwrqPxAwMeG","n":3540000}
+{"text":" sparrow","start_ms":147800,"end_ms":148000,"event_id":"event_EvFHA5KI0C0aDR7iQnDFe","n":3556800}
+{"text":",","start_ms":148000,"end_ms":148200,"event_id":"event_EvFHAewuLII58ovec9cLe","n":3559200}
+{"text":" robin,","start_ms":148400,"end_ms":148600,"event_id":"event_EvFHAXIjEAItc8dJckODE","n":3568800}
+{"text":" pigeon,","start_ms":149000,"end_ms":149200,"event_id":"event_EvFHB5Z4IzERWokRBeBVQ","n":3583200}
+{"text":" seag","start_ms":149800,"end_ms":150000,"event_id":"event_EvFHCs5QePKOOWJotvwBx","n":3604800}
+{"text":"ull,","start_ms":150000,"end_ms":150200,"event_id":"event_EvFHCp3mkkK5l0xJqpOG6","n":3607200}
+{"text":" owl,","start_ms":150400,"end_ms":150600,"event_id":"event_EvFHCwbQepNWyzrOWqNWD","n":3616800}
+{"text":" falcon","start_ms":151000,"end_ms":151200,"event_id":"event_EvFHDM2aCQvsrMwpHZru6","n":3633600}
+{"text":",","start_ms":151200,"end_ms":151400,"event_id":"event_EvFHDQVcuS0wEpIiqpH9y","n":3636000}
+{"text":" hawk","start_ms":151600,"end_ms":151800,"event_id":"event_EvFHDXSjkgqpSMmW1egCS","n":3645600}
+{"text":",","start_ms":151800,"end_ms":152000,"event_id":"event_EvFHDimJk0zP2ECr28bso","n":3650400}
+{"text":" woodpe","start_ms":152200,"end_ms":152400,"event_id":"event_EvFHEYqLq2h4SEgLBioIX","n":3662400}
+{"text":"cker,","start_ms":152400,"end_ms":152600,"event_id":"event_EvFHEZBJdl6jQb8T73YmI","n":3664800}
+{"text":" hummingbird","start_ms":152800,"end_ms":153000,"event_id":"event_EvFHF2pIgOO9pJMWsCmHC","n":3676800}
+{"text":",","start_ms":153000,"end_ms":153200,"event_id":"event_EvFHFhKLw5RC3DxY7nbwd","n":3679200}
+{"text":" parrot","start_ms":153600,"end_ms":153800,"event_id":"event_EvFHFnfTIZRAHvxzPs3FP","n":3693600}
+{"text":",","start_ms":153800,"end_ms":154000,"event_id":"event_EvFHGqTMFPO2TVVvxCR5l","n":3698400}
+{"text":" flamingo","start_ms":154400,"end_ms":154600,"event_id":"event_EvFHGcKfUG94VSXddBcz7","n":3715200}
+{"text":",","start_ms":154600,"end_ms":154800,"event_id":"event_EvFHGKjpbbDDP1tZEalxd","n":3717600}
+{"text":" penguin","start_ms":155200,"end_ms":155400,"event_id":"event_EvFHHSJ7oGHrgg6jFffN1","n":3734400}
+{"text":",","start_ms":155400,"end_ms":155600,"event_id":"event_EvFHHIToRyfdwrWOJX0oF","n":3736800}
+{"text":" swan","start_ms":155800,"end_ms":156000,"event_id":"event_EvFHI2Z79xyVuZvFQUIX3","n":3746400}
+{"text":",","start_ms":156000,"end_ms":156200,"event_id":"event_EvFHIIMNoKRLYaIcDEvzN","n":3751200}
+{"text":" duck,","start_ms":156600,"end_ms":156800,"event_id":"event_EvFHIuoyMhzHD8CAeWOqj","n":3765600}
+{"text":" goose,","start_ms":157200,"end_ms":157400,"event_id":"event_EvFHJkMCKd47SRuSPhjOD","n":3780000}
+{"text":" turkey,","start_ms":157800,"end_ms":158000,"event_id":"event_EvFHJqgVVBI0az0M3KDAk","n":3794400}
+{"text":" peacock","start_ms":158400,"end_ms":158600,"event_id":"event_EvFHKIBEkno4zuPmCKWS6","n":3808800}
+{"text":",","start_ms":158600,"end_ms":158800,"event_id":"event_EvFHKyxO8odihO0KfNhZr","n":3813600}
+{"text":" crane,","start_ms":159000,"end_ms":159200,"event_id":"event_EvFHLMoTFP2hR6P3efzYx","n":3823200}
+{"text":" heron","start_ms":159600,"end_ms":159800,"event_id":"event_EvFHLo4Mps4ub3SMTg8Yt","n":3837600}
+{"text":".","start_ms":159800,"end_ms":160000,"event_id":"event_EvFHMcAeI8IEhmiwj2OUQ","n":3842400}
+{"text":" Salmon,","start_ms":171200,"end_ms":171400,"event_id":"event_EvFHXEq9dvi6GXMPnhmi5","n":4116000}
+{"text":" tuna,","start_ms":171600,"end_ms":171800,"event_id":"event_EvFHXmkijbJ3wZi99VpdS","n":4125600}
+{"text":" trout,","start_ms":172200,"end_ms":172400,"event_id":"event_EvFHYhG6b3Hg59B8euppx","n":4140000}
+{"text":" cod,","start_ms":172800,"end_ms":173000,"event_id":"event_EvFHY29rZ6uyQviOLFH77","n":4154400}
+{"text":" haddock","start_ms":173400,"end_ms":173600,"event_id":"event_EvFHZFnjX1FT7iz99xYHf","n":4168800}
+{"text":",","start_ms":173600,"end_ms":173800,"event_id":"event_EvFHZ5zvWT2xo57U69ZsI","n":4173600}
+{"text":" macker","start_ms":174000,"end_ms":174200,"event_id":"event_EvFHaLnCGbX0TWGVRtOLv","n":4183200}
+{"text":"el,","start_ms":174200,"end_ms":174400,"event_id":"event_EvFHasVLzEZGgSHrdOs6s","n":4188000}
+{"text":" sardine","start_ms":174800,"end_ms":175000,"event_id":"event_EvFHb1SHQA89NVN2309eO","n":4202400}
+{"text":",","start_ms":175000,"end_ms":175200,"event_id":"event_EvFHbUIz1iRheFcjXK7AS","n":4207200}
+{"text":" anchovy","start_ms":175600,"end_ms":175800,"event_id":"event_EvFHbra0xX9tMOc8Sy4xv","n":4221600}
+{"text":",","start_ms":175800,"end_ms":176000,"event_id":"event_EvFHbJ0bMl1aVPXfLpjAe","n":4226400}
+{"text":" herring","start_ms":176200,"end_ms":176400,"event_id":"event_EvFHc5flR3l3mhBKnBbxn","n":4236000}
+{"text":",","start_ms":176400,"end_ms":176600,"event_id":"event_EvFHcLYAcZHDmuhS2FNoo","n":4240800}
+{"text":" halib","start_ms":177000,"end_ms":177200,"event_id":"event_EvFHdv3WZFwQKt7xI3etP","n":4255200}
+{"text":"ut,","start_ms":177200,"end_ms":177400,"event_id":"event_EvFHdnAXfiKlWYrJDHDoD","n":4260000}
+{"text":" flound","start_ms":177600,"end_ms":177800,"event_id":"event_EvFHdkcUTEsgYjp6kgI4L","n":4269600}
+{"text":"er,","start_ms":177800,"end_ms":178000,"event_id":"event_EvFHdKsw3spO0nQa0OixI","n":4274400}
+{"text":" sole,","start_ms":178400,"end_ms":178600,"event_id":"event_EvFHeIHED5QpKjLVDhNEy","n":4288800}
+{"text":" catfish","start_ms":179000,"end_ms":179200,"event_id":"event_EvFHfqclXNWLUE7J5aYnd","n":4303200}
+{"text":",","start_ms":179200,"end_ms":179400,"event_id":"event_EvFHfiZzTQyem4IrhVN1h","n":4308000}
+{"text":" carp,","start_ms":179800,"end_ms":180000,"event_id":"event_EvFHfithSxjADtvMyuWwL","n":4322400}
+{"text":" tilapia","start_ms":180400,"end_ms":180600,"event_id":"event_EvFHgdL5jSFTUJV5Urm1A","n":4336800}
+{"text":",","start_ms":180600,"end_ms":180800,"event_id":"event_EvFHgmpac3fsFWaUzFTI1","n":4341600}
+{"text":" swordfish","start_ms":181200,"end_ms":181400,"event_id":"event_EvFHh6BauvfudpIl0Yjc3","n":4358400}
+{"text":",","start_ms":181400,"end_ms":181600,"event_id":"event_EvFHhwqE2uIk0S0uIaMQQ","n":4360800}
+{"text":" grouper","start_ms":182000,"end_ms":182200,"event_id":"event_EvFHihmPxwsRvIWA9zwNG","n":4375200}
+{"text":",","start_ms":182200,"end_ms":182400,"event_id":"event_EvFHiD9SZryRh191MyvDn","n":4380000}
+{"text":" snapper","start_ms":182600,"end_ms":182800,"event_id":"event_EvFHim0D7hCKTWMAqpsIp","n":4389600}
+{"text":",","start_ms":182800,"end_ms":183000,"event_id":"event_EvFHibQV2U5OR5pJmB8yW","n":4394400}
+{"text":" perch,","start_ms":183600,"end_ms":183800,"event_id":"event_EvFHjyDSLNyPSFPSN7IIj","n":4413600}
+{"text":" pike","start_ms":184200,"end_ms":184400,"event_id":"event_EvFHklBwIMqd8QmC5hgbH","n":4428000}
+{"text":".","start_ms":184400,"end_ms":184600,"event_id":"event_EvFHkeZAl29KnqzkDqI62","n":4432800}
+{"text":" Oak,","start_ms":194800,"end_ms":195000,"event_id":"event_EvFHuQJr2Z8D515UT4Oj9","n":4682400}
+{"text":" maple,","start_ms":195400,"end_ms":195600,"event_id":"event_EvFHvwBIU10Aa9DqxeMXz","n":4696800}
+{"text":" birch","start_ms":196000,"end_ms":196200,"event_id":"event_EvFHwn57zwBKVa5sKCYmo","n":4711200}
+{"text":",","start_ms":196200,"end_ms":196400,"event_id":"event_EvFHwMtfypxlVaVNf5NWg","n":4716000}
+{"text":" pine,","start_ms":196600,"end_ms":196800,"event_id":"event_EvFHwTKq4jDLIvMKNP4bJ","n":4725600}
+{"text":" spruce,","start_ms":197200,"end_ms":197400,"event_id":"event_EvFHx47Ifu3uXT8NX2DXE","n":4740000}
+{"text":" fir,","start_ms":197800,"end_ms":198000,"event_id":"event_EvFHxiskD4yEkpP3s8Elh","n":4754400}
+{"text":" cedar,","start_ms":198400,"end_ms":198600,"event_id":"event_EvFHyGIlPBSwhN58lCKaV","n":4768800}
+{"text":" willow,","start_ms":199000,"end_ms":199200,"event_id":"event_EvFHzO7ebTUuXAQS6F7xt","n":4783200}
+{"text":" ash,","start_ms":199600,"end_ms":199800,"event_id":"event_EvFHzZa2qUjbApC1QX4EC","n":4797600}
+{"text":" elm,","start_ms":200200,"end_ms":200400,"event_id":"event_EvFI0q3EKsiv40txJQ2kg","n":4812000}
+{"text":" beech","start_ms":200800,"end_ms":201000,"event_id":"event_EvFI1pKbb9fDutQdPFZhh","n":4826400}
+{"text":",","start_ms":201000,"end_ms":201200,"event_id":"event_EvFI1G6kZgUuGvNWeemoa","n":4831200}
+{"text":" poplar","start_ms":201400,"end_ms":201600,"event_id":"event_EvFI10L8LTwR81n90H9xc","n":4843200}
+{"text":",","start_ms":201600,"end_ms":201800,"event_id":"event_EvFI1XZbf2PhMUFCviwlf","n":4845600}
+{"text":" sycam","start_ms":202200,"end_ms":202400,"event_id":"event_EvFI22j7ExR44c5yeRjYI","n":4862400}
+{"text":"ore,","start_ms":202400,"end_ms":202600,"event_id":"event_EvFI2yKb4OcKGKOprrq5z","n":4864800}
+{"text":" chestnut","start_ms":202800,"end_ms":203000,"event_id":"event_EvFI3C7rmvAtDDIVSC92R","n":4876800}
+{"text":",","start_ms":203000,"end_ms":203200,"event_id":"event_EvFI3ohbHr7m3G49VpXiX","n":4879200}
+{"text":" walnut,","start_ms":203600,"end_ms":203800,"event_id":"event_EvFI3YxYYXsOT41VMTmmL","n":4896000}
+{"text":" cherry,","start_ms":204200,"end_ms":204400,"event_id":"event_EvFI4D7vtnsLnF6YOfOHN","n":4908000}
+{"text":" apple,","start_ms":204800,"end_ms":205000,"event_id":"event_EvFI51n7gk7Wc469mWyZH","n":4922400}
+{"text":" pear,","start_ms":205400,"end_ms":205600,"event_id":"event_EvFI50DAqEZ3svoR7YmtR","n":4936800}
+{"text":" magnolia","start_ms":206200,"end_ms":206400,"event_id":"event_EvFI6o5bCGEviCXPE2Uwv","n":4958400}
+{"text":",","start_ms":206400,"end_ms":206600,"event_id":"event_EvFI63CZ4W8OJbI6eyyN7","n":4960800}
+{"text":" redwood","start_ms":207000,"end_ms":207200,"event_id":"event_EvFI7KLZQWhR5rAghUF14","n":4975200}
+{"text":",","start_ms":207200,"end_ms":207400,"event_id":"event_EvFI7PLtcFGHyjtDOX8jx","n":4980000}
+{"text":" cypress","start_ms":207800,"end_ms":208000,"event_id":"event_EvFI8vaia2WrAYP8cHI3l","n":4994400}
+{"text":".","start_ms":208000,"end_ms":208200,"event_id":"event_EvFI8LL0t4IWjc6kSGWol","n":4999200}
+{"text":" Rose,","start_ms":218200,"end_ms":218400,"event_id":"event_EvFIIZKuQ75zUjuqp6wIG","n":5244000}
+{"text":" tulip","start_ms":218800,"end_ms":219000,"event_id":"event_EvFIJT8fVSLzB45lpZmTk","n":5260800}
+{"text":",","start_ms":219000,"end_ms":219200,"event_id":"event_EvFIJ3KHiQysnO8jxM2Uv","n":5265600}
+{"text":" daisy","start_ms":219400,"end_ms":219600,"event_id":"event_EvFIJZCT4vhmVcaO0yPlh","n":5275200}
+{"text":",","start_ms":219600,"end_ms":219800,"event_id":"event_EvFIJE98jThiio8IW5HUm","n":5277600}
+{"text":" sunflower,","start_ms":220000,"end_ms":220200,"event_id":"event_EvFIKWbibYa6KPs6ZcFii","n":5287200}
+{"text":" lily,","start_ms":220800,"end_ms":221000,"event_id":"event_EvFILgVQgocVp4FSdsgTq","n":5306400}
+{"text":" orchid,","start_ms":221400,"end_ms":221600,"event_id":"event_EvFILtR02G3Fd0bgBFCUL","n":5323200}
+{"text":" daff","start_ms":222000,"end_ms":222200,"event_id":"event_EvFIMyj19LEQcdz0RbP7K","n":5337600}
+{"text":"odil,","start_ms":222200,"end_ms":222400,"event_id":"event_EvFIM270WxxabS11tIi8j","n":5340000}
+{"text":" chrysanthem","start_ms":222800,"end_ms":223000,"event_id":"event_EvFINyQOLofEqu7mhIQIs","n":5356800}
+{"text":"um,","start_ms":223000,"end_ms":223200,"event_id":"event_EvFINL2yzSDVj6t6gGsAF","n":5361600}
+{"text":" carnation","start_ms":223800,"end_ms":224000,"event_id":"event_EvFIOePtplA8LJGstHctQ","n":5380800}
+{"text":",","start_ms":224000,"end_ms":224200,"event_id":"event_EvFIOWIAckWehAhOZ0Vfk","n":5383200}
+{"text":" peony","start_ms":224600,"end_ms":224800,"event_id":"event_EvFIOunGwr1sEdvwNtDTy","n":5400000}
+{"text":",","start_ms":224800,"end_ms":225000,"event_id":"event_EvFIPeCkqqxO2J6NWmw44","n":5402400}
+{"text":" hydrange","start_ms":225200,"end_ms":225400,"event_id":"event_EvFIPD96aHVgLNeK12VKm","n":5414400}
+{"text":"a,","start_ms":225400,"end_ms":225600,"event_id":"event_EvFIPkC21PvkH1psQWLl7","n":5416800}
+{"text":" lavender,","start_ms":226000,"end_ms":226200,"event_id":"event_EvFIQJckyOb2D5WWuJRkZ","n":5431200}
+{"text":" jasmine,","start_ms":226800,"end_ms":227000,"event_id":"event_EvFIR06cM8JhsKSobNRMq","n":5450400}
+{"text":" iris,","start_ms":227400,"end_ms":227600,"event_id":"event_EvFIRTxvu7ayeyYczpBRA","n":5464800}
+{"text":" marig","start_ms":228200,"end_ms":228400,"event_id":"event_EvFISF0Z5mTWC92sUTx4e","n":5486400}
+{"text":"old,","start_ms":228400,"end_ms":228600,"event_id":"event_EvFISVpil88lIUyW9zzDb","n":5488800}
+{"text":" magnolia","start_ms":229000,"end_ms":229200,"event_id":"event_EvFITKvUdfW99Jvv6PkKE","n":5503200}
+{"text":",","start_ms":229200,"end_ms":229400,"event_id":"event_EvFIT26uQ07bZRhoSPPg0","n":5508000}
+{"text":" camell","start_ms":229800,"end_ms":230000,"event_id":"event_EvFIUgnOe1neHEBRkXyGb","n":5524800}
+{"text":"ia,","start_ms":230000,"end_ms":230200,"event_id":"event_EvFIUCa7ysIfRweIHLTCp","n":5529600}
+{"text":" gardenia","start_ms":230600,"end_ms":230800,"event_id":"event_EvFIUTRZ9IGudGU2CgKbY","n":5544000}
+{"text":",","start_ms":230800,"end_ms":231000,"event_id":"event_EvFIV18X785sYrnX9tX2S","n":5546400}
+{"text":" hibiscus","start_ms":231400,"end_ms":231600,"event_id":"event_EvFIV7RWUJm9vYzQg8l72","n":5563200}
+{"text":",","start_ms":231600,"end_ms":231800,"event_id":"event_EvFIVr3v2T92a0eW9Xz6c","n":5565600}
+{"text":" bluebell","start_ms":232200,"end_ms":232400,"event_id":"event_EvFIWdBeHgwX0Pik8VNfy","n":5582400}
+{"text":",","start_ms":232400,"end_ms":232600,"event_id":"event_EvFIWpjUxVkEw7L8bzPJv","n":5584800}
+{"text":" lotus.","start_ms":233000,"end_ms":233200,"event_id":"event_EvFIX9L1JnkA1GUugwr4w","n":5601600}
+{"text":" Hydrogen,","start_ms":244400,"end_ms":244600,"event_id":"event_EvFIiFT5cldvHUKR4H7bE","n":5872800}
+{"text":" helium,","start_ms":245000,"end_ms":245200,"event_id":"event_EvFIjvdjWVnRv3ZgnOItO","n":5889600}
+{"text":" lithium,","start_ms":245800,"end_ms":246000,"event_id":"event_EvFIkgPNfKBB76OzgBosT","n":5906400}
+{"text":" bery","start_ms":246400,"end_ms":246600,"event_id":"event_EvFIksfqkOLYbQeHpz9aV","n":5923200}
+{"text":"llium","start_ms":246600,"end_ms":246800,"event_id":"event_EvFIkj6mZruEkT14ibdIf","n":5925600}
+{"text":",","start_ms":246800,"end_ms":247000,"event_id":"event_EvFIlHsaINPLOHXU9TCv1","n":5930400}
+{"text":" boron","start_ms":247200,"end_ms":247400,"event_id":"event_EvFIlCnXkxDaeUTxvWzrM","n":5942400}
+{"text":",","start_ms":247400,"end_ms":247600,"event_id":"event_EvFIl2ErJlX0NxkX66DkW","n":5944800}
+{"text":" carbon,","start_ms":247800,"end_ms":248000,"event_id":"event_EvFImkBYVQIV26EBviILu","n":5954400}
+{"text":" nitrogen,","start_ms":248600,"end_ms":248800,"event_id":"event_EvFIm2kJq2NSOUuFDjlgk","n":5973600}
+{"text":" oxygen,","start_ms":249400,"end_ms":249600,"event_id":"event_EvFInGThKdKI62bkd9M5q","n":5992800}
+{"text":" fluorine","start_ms":250200,"end_ms":250400,"event_id":"event_EvFIoWwvI6KaF0rKS37Ys","n":6014400}
+{"text":",","start_ms":250400,"end_ms":250600,"event_id":"event_EvFIoGHOBKBDPBlOJUH4l","n":6016800}
+{"text":" neon,","start_ms":251000,"end_ms":251200,"event_id":"event_EvFIpi3PfUlLoEm3zShaH","n":6031200}
+{"text":" sodium,","start_ms":251600,"end_ms":251800,"event_id":"event_EvFIp1FiAOrAzLWc5Bnsr","n":6045600}
+{"text":" magnesium,","start_ms":252400,"end_ms":252600,"event_id":"event_EvFIq4nfsOAJeckNXWxgo","n":6064800}
+{"text":" aluminum,","start_ms":253200,"end_ms":253400,"event_id":"event_EvFIrx7mhRRAWHYETSQpM","n":6084000}
+{"text":" silicon,","start_ms":254000,"end_ms":254200,"event_id":"event_EvFIsegsOShMn7vuMJMGf","n":6103200}
+{"text":" phosphorus,","start_ms":254800,"end_ms":255000,"event_id":"event_EvFItzHpc7KLVnuvW3iHe","n":6122400}
+{"text":" sulfur,","start_ms":255600,"end_ms":255800,"event_id":"event_EvFItKtH8HAtCyhggM7VJ","n":6141600}
+{"text":" chlorine,","start_ms":256400,"end_ms":256600,"event_id":"event_EvFIuQM3Fg1PIssO4bKWZ","n":6160800}
+{"text":" argon","start_ms":257200,"end_ms":257400,"event_id":"event_EvFIvusvH96MTG6jnXvNo","n":6182400}
+{"text":",","start_ms":257400,"end_ms":257600,"event_id":"event_EvFIv2akg2zopkv99rXKp","n":6184800}
+{"text":" potassium,","start_ms":257800,"end_ms":258000,"event_id":"event_EvFIwvIGqpXWTKzn7pOpR","n":6196800}
+{"text":" calcium.","start_ms":258600,"end_ms":258800,"event_id":"event_EvFIwWaCNRksEoXmBgb6O","n":6213600}
+{"text":" Diamond,","start_ms":269400,"end_ms":269600,"event_id":"event_EvFJ73QdRKJdrbEwO5eka","n":6472800}
+{"text":" ruby,","start_ms":269800,"end_ms":270000,"event_id":"event_EvFJ7YYidw7bki0AGJUK3","n":6482400}
+{"text":" sapphire,","start_ms":270400,"end_ms":270600,"event_id":"event_EvFJ8Lf8Vg1gdNhqURjkL","n":6496800}
+{"text":" emerald,","start_ms":271000,"end_ms":271200,"event_id":"event_EvFJ9mVjQjfGjtkB2HwH8","n":6511200}
+{"text":" amethyst","start_ms":271800,"end_ms":272000,"event_id":"event_EvFJAJ1pAnZQLT2eDMeml","n":6532800}
+{"text":",","start_ms":272000,"end_ms":272200,"event_id":"event_EvFJA0OyZG1vG6BdtGRUL","n":6535200}
+{"text":" topaz","start_ms":272600,"end_ms":272800,"event_id":"event_EvFJAAqarXFQ5xTJ6SNAb","n":6549600}
+{"text":",","start_ms":272800,"end_ms":273000,"event_id":"event_EvFJBFwFCvN1luTtdkAra","n":6556800}
+{"text":" garnet","start_ms":273400,"end_ms":273600,"event_id":"event_EvFJBsO1ut11HTQrl5s9a","n":6571200}
+{"text":",","start_ms":273600,"end_ms":273800,"event_id":"event_EvFJBtUiYsaD0IIqeOMKv","n":6573600}
+{"text":" aquamar","start_ms":274000,"end_ms":274200,"event_id":"event_EvFJCa2eS9aD0xOaqhzFl","n":6583200}
+{"text":"ine,","start_ms":274200,"end_ms":274400,"event_id":"event_EvFJCpAzVSaz1Zqo3Dh5y","n":6588000}
+{"text":" peridot","start_ms":274800,"end_ms":275000,"event_id":"event_EvFJDImZ3LAaDfS9vtBPP","n":6604800}
+{"text":",","start_ms":275000,"end_ms":275200,"event_id":"event_EvFJDfgMGlY0IAKFX3LQf","n":6607200}
+{"text":" opal","start_ms":275600,"end_ms":275800,"event_id":"event_EvFJDM3NWCMYkljkP0lQY","n":6624000}
+{"text":",","start_ms":275800,"end_ms":276000,"event_id":"event_EvFJDZVG2BNlusxc4Knb7","n":6626400}
+{"text":" turquoise,","start_ms":276200,"end_ms":276400,"event_id":"event_EvFJEvOIQe86ae9kgYliH","n":6636000}
+{"text":" spinel","start_ms":277000,"end_ms":277200,"event_id":"event_EvFJFwxUQG4n5xFsRmCJo","n":6657600}
+{"text":",","start_ms":277200,"end_ms":277400,"event_id":"event_EvFJFKIuk2yx6hbb752jn","n":6660000}
+{"text":" jade,","start_ms":277800,"end_ms":278000,"event_id":"event_EvFJG2Mjm4I82JiIKinb2","n":6674400}
+{"text":" zircon,","start_ms":278200,"end_ms":278400,"event_id":"event_EvFJGPpNXLJEFT3nsexlW","n":6684000}
+{"text":" tanz","start_ms":279000,"end_ms":279200,"event_id":"event_EvFJH8RwS7rqYaldhSEEs","n":6705600}
+{"text":"anite","start_ms":279200,"end_ms":279400,"event_id":"event_EvFJH6fvP4q3zJWtPCTLv","n":6710400}
+{"text":",","start_ms":279400,"end_ms":279600,"event_id":"event_EvFJHHRtfQEOCMEooXfxO","n":6712800}
+{"text":" citrine","start_ms":280000,"end_ms":280200,"event_id":"event_EvFJIK8ZwvMgkvF2qVcN1","n":6729600}
+{"text":",","start_ms":280200,"end_ms":280400,"event_id":"event_EvFJInQWy98Zt17l4JnRH","n":6732000}
+{"text":" moonstone","start_ms":280800,"end_ms":281000,"event_id":"event_EvFJJhaYMVrPjWzp0z0Z4","n":6748800}
+{"text":",","start_ms":281000,"end_ms":281200,"event_id":"event_EvFJJbUSLCJKOKIKCedt3","n":6753600}
+{"text":" amber,","start_ms":281600,"end_ms":281800,"event_id":"event_EvFJJo0lDEItE5r4nU9aX","n":6765600}
+{"text":" onyx","start_ms":282200,"end_ms":282400,"event_id":"event_EvFJKzdz1X7WCAX5aLh1j","n":6780000}
+{"text":",","start_ms":282400,"end_ms":282600,"event_id":"event_EvFJKV3BAp3BDtctgqYt3","n":6787200}
+{"text":" lapis","start_ms":282600,"end_ms":282800,"event_id":"event_EvFJKFPKsqvmvAk0zY6qa","n":6789600}
+{"text":" lazuli","start_ms":283200,"end_ms":283400,"event_id":"event_EvFJL81pQq09Q1E5BjfZM","n":6806400}
+{"text":".","start_ms":283400,"end_ms":283600,"event_id":"event_EvFJLQIFTmzrqyAfVZcgZ","n":6808800}
+{"text":" Labrador","start_ms":293800,"end_ms":294000,"event_id":"event_EvFJV16s7n4DjsupaA9jR","n":7058400}
+{"text":" Retriever,","start_ms":294200,"end_ms":294400,"event_id":"event_EvFJWxeH6TBTisGomtDII","n":7068000}
+{"text":" German","start_ms":295000,"end_ms":295200,"event_id":"event_EvFJXsGTOeWjYyQ7TSHZW","n":7087200}
+{"text":" Shepherd,","start_ms":295400,"end_ms":295600,"event_id":"event_EvFJXm6PYDU8zxzAyLud6","n":7096800}
+{"text":" Golden","start_ms":296000,"end_ms":296200,"event_id":"event_EvFJYEJ9HTxYLY9XHzhLQ","n":7111200}
+{"text":" Retriever,","start_ms":296400,"end_ms":296600,"event_id":"event_EvFJY7Vy6VjRXATlQOOBU","n":7120800}
+{"text":" French","start_ms":297200,"end_ms":297400,"event_id":"event_EvFJZyZ4hj0thFj7DsPnT","n":7140000}
+{"text":" Bulldog,","start_ms":297600,"end_ms":297800,"event_id":"event_EvFJZYwOj8n2SAZh7kvtV","n":7149600}
+{"text":" Bulldog,","start_ms":298200,"end_ms":298400,"event_id":"event_EvFJaHpted9kmhqFRbuhs","n":7164000}
+{"text":" Poodle","start_ms":298800,"end_ms":299000,"event_id":"event_EvFJbaQicAkQKuYqBlAvx","n":7180800}
+{"text":",","start_ms":299000,"end_ms":299200,"event_id":"event_EvFJb6FWRmgmuzSneakhW","n":7183200}
+{"text":" Beagle","start_ms":299600,"end_ms":299800,"event_id":"event_EvFJby9wtfxxpALlNaU5U","n":7200000}
+{"text":",","start_ms":299800,"end_ms":300000,"event_id":"event_EvFJcckvx3A3539PWVZ9J","n":7202400}
+{"text":" Rott","start_ms":300200,"end_ms":300400,"event_id":"event_EvFJcxXqtzRjSVKlpqoZi","n":7214400}
+{"text":"weiler,","start_ms":300400,"end_ms":300600,"event_id":"event_EvFJcHE57cbcvHN7aMFAQ","n":7216800}
+{"text":" Yorkshire","start_ms":301000,"end_ms":301200,"event_id":"event_EvFJdVF9XtLqqIB69P737","n":7231200}
+{"text":" Terrier,","start_ms":301600,"end_ms":301800,"event_id":"event_EvFJdQuV0vtfXomaBi1l0","n":7245600}
+{"text":" Boxer,","start_ms":302200,"end_ms":302400,"event_id":"event_EvFJeg8FPLGDk9buOSYNZ","n":7260000}
+{"text":" Dachsh","start_ms":302800,"end_ms":303000,"event_id":"event_EvFJfYho6ok5IL5Low3k8","n":7274400}
+{"text":"und,","start_ms":303000,"end_ms":303200,"event_id":"event_EvFJf2ZvH410elOT0jK90","n":7279200}
+{"text":" Siberian","start_ms":303600,"end_ms":303800,"event_id":"event_EvFJfIL7mu9ECUpUDA6Hh","n":7293600}
+{"text":" Husky","start_ms":304200,"end_ms":304400,"event_id":"event_EvFJgU9FMFVAZy9iqrBtt","n":7310400}
+{"text":",","start_ms":304400,"end_ms":304600,"event_id":"event_EvFJgSlVrKA20pQus99HB","n":7312800}
+{"text":" Doberman","start_ms":304800,"end_ms":305000,"event_id":"event_EvFJhQm7zJPYs8stSdCnN","n":7324800}
+{"text":" Pinscher","start_ms":305200,"end_ms":305400,"event_id":"event_EvFJhMrV1oOB6QhZMbiiy","n":7332000}
+{"text":",","start_ms":305400,"end_ms":305600,"event_id":"event_EvFJhxId8OQJacnxM1xM2","n":7339200}
+{"text":" Great","start_ms":306000,"end_ms":306200,"event_id":"event_EvFJia8yWk60xyRi5tQVE","n":7351200}
+{"text":" Dane,","start_ms":306400,"end_ms":306600,"event_id":"event_EvFJid8IqR3ao9XKPGOzc","n":7360800}
+{"text":" Shih","start_ms":306800,"end_ms":307000,"event_id":"event_EvFJjKRyU4qCqwZnv97jb","n":7372800}
+{"text":" Tzu","start_ms":307000,"end_ms":307200,"event_id":"event_EvFJjNbLIgJKx1sBQLoIs","n":7375200}
+{"text":",","start_ms":307200,"end_ms":307400,"event_id":"event_EvFJjiPZ5uccTO6trsgQT","n":7380000}
+{"text":" Chihuahua,","start_ms":307600,"end_ms":307800,"event_id":"event_EvFJjjeZRhPINbmU1wufi","n":7389600}
+{"text":" Border","start_ms":308400,"end_ms":308600,"event_id":"event_EvFJko6wSu50QudLO4oad","n":7408800}
+{"text":" Collie","start_ms":308800,"end_ms":309000,"event_id":"event_EvFJl6w6KZvhSTUJTjT03","n":7420800}
+{"text":",","start_ms":309000,"end_ms":309200,"event_id":"event_EvFJlVNLnn5sJfhnc8jkT","n":7423200}
+{"text":" Australian","start_ms":309400,"end_ms":309600,"event_id":"event_EvFJl1CkVxwIWCFvBqaqZ","n":7432800}
+{"text":" Shepherd,","start_ms":309800,"end_ms":310000,"event_id":"event_EvFJmKvyL4UdeYaCD6Q2R","n":7444800}
+{"text":" Cocker","start_ms":310600,"end_ms":310800,"event_id":"event_EvFJmFPiemG5jWd6CQIJN","n":7461600}
+{"text":" Spaniel","start_ms":311000,"end_ms":311200,"event_id":"event_EvFJnLoi0dED42DVYIR8p","n":7473600}
+{"text":",","start_ms":311200,"end_ms":311400,"event_id":"event_EvFJnGMUgShqJw5HleYSG","n":7476000}
+{"text":" Pembroke","start_ms":311600,"end_ms":311800,"event_id":"event_EvFJn6rJ52vq2Zll7eHHD","n":7485600}
+{"text":" Welsh","start_ms":312200,"end_ms":312400,"event_id":"event_EvFJoK0mhXNP3n1O2U9ig","n":7502400}
+{"text":" Corg","start_ms":312400,"end_ms":312600,"event_id":"event_EvFJo1jsDEsU1TOkvtFpp","n":7507200}
+{"text":"i.","start_ms":312600,"end_ms":312800,"event_id":"event_EvFJoFvJidJ6w5atYTw7l","n":7509600}
+{"text":" Nile,","start_ms":323000,"end_ms":323200,"event_id":"event_EvFJz5Ya8jqtocwWn8a3P","n":7759200}
+{"text":" Amazon","start_ms":323400,"end_ms":323600,"event_id":"event_EvFJzAUoI5nVsethnZg4l","n":7771200}
+{"text":",","start_ms":324000,"end_ms":324200,"event_id":"event_EvFK0GVNfioxs0CQEcGuF","n":7785600}
+{"text":" Yangt","start_ms":324200,"end_ms":324400,"event_id":"event_EvFK01KdHxAv8FKdBfaAh","n":7790400}
+{"text":"ze","start_ms":324400,"end_ms":324600,"event_id":"event_EvFK0u35fv5aowI6YemRg","n":7795200}
+{"text":",","start_ms":324800,"end_ms":325000,"event_id":"event_EvFK13Dp45JWFTkRp0SCr","n":7804800}
+{"text":" Mississippi","start_ms":325000,"end_ms":325200,"event_id":"event_EvFK1f04O6yPeyvduZB5F","n":7809600}
+{"text":",","start_ms":325600,"end_ms":325800,"event_id":"event_EvFK1NqylQwzefDGsmwPu","n":7821600}
+{"text":" Dan","start_ms":326000,"end_ms":326200,"event_id":"event_EvFK2nuxv7ldmnhICBpZb","n":7833600}
+{"text":"ube","start_ms":326200,"end_ms":326400,"event_id":"event_EvFK2bjOmtWkhDDjlGeEe","n":7838400}
+{"text":",","start_ms":326400,"end_ms":326600,"event_id":"event_EvFK2CxydTb4R5OwAUmcN","n":7843200}
+{"text":" Rhine","start_ms":326800,"end_ms":327000,"event_id":"event_EvFK3daQBVIZOKkif99Ut","n":7852800}
+{"text":",","start_ms":327200,"end_ms":327400,"event_id":"event_EvFK3jWPzjdI2lE8tT3ow","n":7864800}
+{"text":" Ganges","start_ms":327400,"end_ms":327600,"event_id":"event_EvFK35T9InNGWdPsSALj6","n":7867200}
+{"text":",","start_ms":327800,"end_ms":328000,"event_id":"event_EvFK4RmwtpslkUtCVSmiO","n":7874400}
+{"text":" Indus","start_ms":328200,"end_ms":328400,"event_id":"event_EvFK4LHBKw2Ps6zbXNaTC","n":7884000}
+{"text":",","start_ms":328600,"end_ms":328800,"event_id":"event_EvFK4Qz1NxX07yIurCXCv","n":7896000}
+{"text":" Mekong","start_ms":328800,"end_ms":329000,"event_id":"event_EvFK5OgGB09RSRmMJf465","n":7898400}
+{"text":",","start_ms":329200,"end_ms":329400,"event_id":"event_EvFK5nxMhnT2pnql5eILr","n":7910400}
+{"text":" Volga","start_ms":329600,"end_ms":329800,"event_id":"event_EvFK5jKwXNaNJvQYBJJ52","n":7920000}
+{"text":",","start_ms":329800,"end_ms":330000,"event_id":"event_EvFK6H3VGemM93R5KaKuP","n":7924800}
+{"text":" Tigr","start_ms":330200,"end_ms":330400,"event_id":"event_EvFK6XEgG2XOX8NVYdaCO","n":7934400}
+{"text":"is","start_ms":330400,"end_ms":330600,"event_id":"event_EvFK6xYBEH8H3Tx5c4F5O","n":7939200}
+{"text":",","start_ms":330600,"end_ms":330800,"event_id":"event_EvFK60LcZEAoCigF27DLx","n":7941600}
+{"text":" Euphr","start_ms":331000,"end_ms":331200,"event_id":"event_EvFK7dSgtdVamQBJNA4x0","n":7953600}
+{"text":"ates","start_ms":331200,"end_ms":331400,"event_id":"event_EvFK7CqGMCTQPEy9rKpe2","n":7958400}
+{"text":",","start_ms":331400,"end_ms":331600,"event_id":"event_EvFK7Wh4he6RgO104CHob","n":7960800}
+{"text":" Congo","start_ms":332000,"end_ms":332200,"event_id":"event_EvFK8srXcCYKUwzz7lNVg","n":7975200}
+{"text":",","start_ms":332400,"end_ms":332600,"event_id":"event_EvFK8Ln6zkYM4tNKNOIuy","n":7987200}
+{"text":" Niger","start_ms":332600,"end_ms":332800,"event_id":"event_EvFK8DzJrsphHqC3rgFJh","n":7989600}
+{"text":",","start_ms":333000,"end_ms":333200,"event_id":"event_EvFK95reiHjo1EUZ5JGDg","n":8001600}
+{"text":" Zambe","start_ms":333600,"end_ms":333800,"event_id":"event_EvFK9dTHaEXKDIAMS9bfF","n":8016000}
+{"text":"zi","start_ms":333800,"end_ms":334000,"event_id":"event_EvFKAEZsSkCtxgWnwruO5","n":8020800}
+{"text":",","start_ms":334200,"end_ms":334400,"event_id":"event_EvFKA434G8PfXI8MYpdkz","n":8030400}
+{"text":" Murray","start_ms":334600,"end_ms":334800,"event_id":"event_EvFKA1MTCPoo9IBtaNp0e","n":8037600}
+{"text":",","start_ms":335000,"end_ms":335200,"event_id":"event_EvFKBEDDMeSRBmjKeLLmF","n":8047200}
+{"text":" Yukon","start_ms":335400,"end_ms":335600,"event_id":"event_EvFKB4QbOvVJHHy3LfpDq","n":8056800}
+{"text":",","start_ms":335800,"end_ms":336000,"event_id":"event_EvFKCVAxeHGAab2Px13Uq","n":8068800}
+{"text":" Thames","start_ms":336000,"end_ms":336200,"event_id":"event_EvFKCDIxNOQNSRfUdL40Y","n":8071200}
+{"text":",","start_ms":336400,"end_ms":336600,"event_id":"event_EvFKCrDGIKWrSaeN9me5F","n":8083200}
+{"text":" Seine","start_ms":336600,"end_ms":336800,"event_id":"event_EvFKC8dIFOfBALtBojMlf","n":8085600}
+{"text":",","start_ms":337000,"end_ms":337200,"event_id":"event_EvFKDKCfsfqb739hxgMt2","n":8097600}
+{"text":" Hudson","start_ms":337200,"end_ms":337400,"event_id":"event_EvFKDer01mg9UVlTvHLij","n":8100000}
+{"text":".","start_ms":337600,"end_ms":337800,"event_id":"event_EvFKDDUs5cwhLfWrrMrUK","n":8109600}
+{"text":" Everest,","start_ms":348400,"end_ms":348600,"event_id":"event_EvFKOccgWciQlgjv4c3KU","n":8368800}
+{"text":" K2","start_ms":348800,"end_ms":349000,"event_id":"event_EvFKPFW60sOpoGXsYEZ2Q","n":8380800}
+{"text":",","start_ms":349000,"end_ms":349200,"event_id":"event_EvFKPbQqGC6BcOFaYVG6b","n":8383200}
+{"text":" Kangchen","start_ms":349400,"end_ms":349600,"event_id":"event_EvFKPUaAxKHNEp8Xgif6y","n":8395200}
+{"text":"junga","start_ms":349600,"end_ms":349800,"event_id":"event_EvFKP6X6sD4WAtJywRY47","n":8400000}
+{"text":",","start_ms":349800,"end_ms":350000,"event_id":"event_EvFKQ97saYberRJRaDpUU","n":8402400}
+{"text":" Lhot","start_ms":350400,"end_ms":350600,"event_id":"event_EvFKQyiMpkmXQVuocLTrw","n":8419200}
+{"text":"se,","start_ms":350600,"end_ms":350800,"event_id":"event_EvFKQQJ6pjBn1cVSdyA37","n":8421600}
+{"text":" Makalu","start_ms":351000,"end_ms":351200,"event_id":"event_EvFKRl71Ggb36JctrnKp0","n":8431200}
+{"text":",","start_ms":351200,"end_ms":351400,"event_id":"event_EvFKRFa8hVvftHnonoj7l","n":8436000}
+{"text":" Cho","start_ms":351800,"end_ms":352000,"event_id":"event_EvFKSjqAEZ4vyBXvYuag6","n":8452800}
+{"text":" Oyu","start_ms":352000,"end_ms":352200,"event_id":"event_EvFKSZ6fqNXcj9yz2TOYb","n":8457600}
+{"text":",","start_ms":352200,"end_ms":352400,"event_id":"event_EvFKSEzA4DHxY5b7YiFMX","n":8460000}
+{"text":" Dhaul","start_ms":352600,"end_ms":352800,"event_id":"event_EvFKSFlfR3LuUqulMrNVS","n":8469600}
+{"text":"agiri","start_ms":352800,"end_ms":353000,"event_id":"event_EvFKT3KdiTnWwW3kHMYKQ","n":8476800}
+{"text":",","start_ms":353000,"end_ms":353200,"event_id":"event_EvFKTXO94g9UjcDDK4ndJ","n":8479200}
+{"text":" Manas","start_ms":353600,"end_ms":353800,"event_id":"event_EvFKTUCSAGdoEiH4HTWGU","n":8496000}
+{"text":"lu,","start_ms":353800,"end_ms":354000,"event_id":"event_EvFKUJjRqZSlpGIUOT5FA","n":8498400}
+{"text":" Nanga","start_ms":354400,"end_ms":354600,"event_id":"event_EvFKUKSvIKGhVcf2v4qS0","n":8512800}
+{"text":" Parbat","start_ms":354800,"end_ms":355000,"event_id":"event_EvFKVoHBk1CjdZBowIu5N","n":8524800}
+{"text":",","start_ms":355000,"end_ms":355200,"event_id":"event_EvFKVPpljKrjoe4XbaEhA","n":8527200}
+{"text":" Annapurna","start_ms":355400,"end_ms":355600,"event_id":"event_EvFKVhViTGXqtHj2I5Nx8","n":8539200}
+{"text":",","start_ms":355600,"end_ms":355800,"event_id":"event_EvFKVITGY74oDHhjIk4Lu","n":8541600}
+{"text":" Gasher","start_ms":356400,"end_ms":356600,"event_id":"event_EvFKW9XM3fevXranZPS8F","n":8563200}
+{"text":"brum","start_ms":356600,"end_ms":356800,"event_id":"event_EvFKWe2KEBukUoJEhZY71","n":8565600}
+{"text":" I,","start_ms":357000,"end_ms":357200,"event_id":"event_EvFKXa5RrnMkXj7XoiADU","n":8577600}
+{"text":" Broad","start_ms":357200,"end_ms":357400,"event_id":"event_EvFKXoTfy6DpadG4w1Tkh","n":8580000}
+{"text":" Peak,","start_ms":357600,"end_ms":357800,"event_id":"event_EvFKXBLaDYRjSq8xBZMlE","n":8589600}
+{"text":" Shish","start_ms":358200,"end_ms":358400,"event_id":"event_EvFKYRwTNXcIjMxJcEJZQ","n":8606400}
+{"text":"apangma","start_ms":358400,"end_ms":358600,"event_id":"event_EvFKY8Em8wNuu7hjlnIvN","n":8611200}
+{"text":",","start_ms":358600,"end_ms":358800,"event_id":"event_EvFKYwAiYRV9JZU998ucq","n":8613600}
+{"text":" Mont","start_ms":359200,"end_ms":359400,"event_id":"event_EvFKZA207lljhG8M94x9T","n":8630400}
+{"text":" Blanc,","start_ms":359400,"end_ms":359600,"event_id":"event_EvFKZuAPfguD50SUXNQfO","n":8632800}
+{"text":" Matterhorn","start_ms":360000,"end_ms":360200,"event_id":"event_EvFKabybSxeHVMdHHbgf2","n":8649600}
+{"text":",","start_ms":360200,"end_ms":360400,"event_id":"event_EvFKaHosMRZWRvaBopGFA","n":8652000}
+{"text":" Denali","start_ms":361000,"end_ms":361200,"event_id":"event_EvFKbDEb8R2NvKHIAjEMU","n":8671200}
+{"text":",","start_ms":361200,"end_ms":361400,"event_id":"event_EvFKbn1UL0AKRQTdbVSVl","n":8676000}
+{"text":" Aconc","start_ms":361800,"end_ms":362000,"event_id":"event_EvFKcK5MrkcWPaMEMhqJc","n":8692800}
+{"text":"agua,","start_ms":362000,"end_ms":362200,"event_id":"event_EvFKcs8dYRjjN64VXGOph","n":8695200}
+{"text":" Kilim","start_ms":362600,"end_ms":362800,"event_id":"event_EvFKc1rIE6O1eVeqQrqsk","n":8712000}
+{"text":"anjaro","start_ms":362800,"end_ms":363000,"event_id":"event_EvFKdxN6pWp2ugEAWtXDU","n":8716800}
+{"text":",","start_ms":363000,"end_ms":363200,"event_id":"event_EvFKdkidH50ZTRoN7uPPS","n":8719200}
+{"text":" Elbr","start_ms":363800,"end_ms":364000,"event_id":"event_EvFKeK3GcfgkyAEKKpyfq","n":8740800}
+{"text":"us,","start_ms":364000,"end_ms":364200,"event_id":"event_EvFKeN3r9ZA0H3Z85TGW1","n":8743200}
+{"text":" Vinson","start_ms":364400,"end_ms":364600,"event_id":"event_EvFKeg5jxvobqYy9MX9uv","n":8752800}
+{"text":" Massif","start_ms":364800,"end_ms":365000,"event_id":"event_EvFKfAS4l6WdAi6VK3ssU","n":8764800}
+{"text":",","start_ms":365000,"end_ms":365200,"event_id":"event_EvFKfliwsaXX0l6Zi4viW","n":8767200}
+{"text":" Punc","start_ms":365600,"end_ms":365800,"event_id":"event_EvFKfHEwIHf6oRlFSXQgS","n":8784000}
+{"text":"ak","start_ms":365800,"end_ms":366000,"event_id":"event_EvFKgASsiu9qzcVC2xuCS","n":8788800}
+{"text":" Jaya","start_ms":366000,"end_ms":366200,"event_id":"event_EvFKgVG4lp8AY6c8MMVRQ","n":8791200}
+{"text":".","start_ms":366200,"end_ms":366400,"event_id":"event_EvFKginN2sBADuvE7Szo0","n":8796000}
+{"text":" Leonardo","start_ms":376800,"end_ms":377000,"event_id":"event_EvFKrySwQNrViOrAglmVU","n":9050400}
+{"text":" da Vinci","start_ms":377200,"end_ms":377400,"event_id":"event_EvFKrWcHU5vBRhD3TXHSR","n":9062400}
+{"text":",","start_ms":377400,"end_ms":377600,"event_id":"event_EvFKrELDdryYayGzoiKxM","n":9064800}
+{"text":" Michelangelo","start_ms":378000,"end_ms":378200,"event_id":"event_EvFKs4aYfTzPARDzANYuA","n":9081600}
+{"text":",","start_ms":378200,"end_ms":378400,"event_id":"event_EvFKscNA29HIYyw4xaEtw","n":9084000}
+{"text":" Raphael,","start_ms":379000,"end_ms":379200,"event_id":"event_EvFKtToJFbXV6F3VrYFVH","n":9103200}
+{"text":" Carav","start_ms":379800,"end_ms":380000,"event_id":"event_EvFKu6xqJfQVy1XHePxir","n":9124800}
+{"text":"aggio,","start_ms":380000,"end_ms":380200,"event_id":"event_EvFKu57bd9P27hMhlmiFU","n":9127200}
+{"text":" Rembrandt","start_ms":380800,"end_ms":381000,"event_id":"event_EvFKvtnmp6t6tnGl92Ghp","n":9148800}
+{"text":",","start_ms":381000,"end_ms":381200,"event_id":"event_EvFKvYV8t9jcqJuLECiq9","n":9151200}
+{"text":" Vermeer","start_ms":381800,"end_ms":382000,"event_id":"event_EvFKwGSfwNG2CKCzQWNzf","n":9170400}
+{"text":",","start_ms":382000,"end_ms":382200,"event_id":"event_EvFKwHjAKTk4qsfJsqla4","n":9177600}
+{"text":" Velázquez","start_ms":382600,"end_ms":382800,"event_id":"event_EvFKwJbeXSACcJ9Hh78hy","n":9192000}
+{"text":",","start_ms":382800,"end_ms":383000,"event_id":"event_EvFKxy9fTTjCLTWepPwnj","n":9196800}
+{"text":" El","start_ms":383600,"end_ms":383800,"event_id":"event_EvFKxCBL6b6bCATmMrpWY","n":9211200}
+{"text":" Greco","start_ms":383800,"end_ms":384000,"event_id":"event_EvFKxQ2qGEAWKJkIm10fZ","n":9218400}
+{"text":",","start_ms":384000,"end_ms":384200,"event_id":"event_EvFKyQfAFjssnEl04oMhg","n":9220800}
+{"text":" Turner,","start_ms":384400,"end_ms":384600,"event_id":"event_EvFKyzuZTrUQ7gILFqCjl","n":9230400}
+{"text":" Monet,","start_ms":385000,"end_ms":385200,"event_id":"event_EvFKzVvULo54CVICbafE1","n":9244800}
+{"text":" Renoir","start_ms":386000,"end_ms":386200,"event_id":"event_EvFL0mrDWjEBEo6MXzmjf","n":9271200}
+{"text":",","start_ms":386200,"end_ms":386400,"event_id":"event_EvFL06W5rjkZPhtgCNlXJ","n":9276000}
+{"text":" Degas","start_ms":386800,"end_ms":387000,"event_id":"event_EvFL0YrQ25rpVObG94ny8","n":9290400}
+{"text":",","start_ms":387000,"end_ms":387200,"event_id":"event_EvFL1T2P7SnKumkf8TRuf","n":9295200}
+{"text":" Céz","start_ms":387400,"end_ms":387600,"event_id":"event_EvFL1bWl3sicBZjdDLB4b","n":9304800}
+{"text":"anne,","start_ms":387600,"end_ms":387800,"event_id":"event_EvFL1UtJC1gh7PmtYzsW5","n":9309600}
+{"text":" Van","start_ms":388200,"end_ms":388400,"event_id":"event_EvFL2CECnq7lkNLSE79ZM","n":9324000}
+{"text":" Gogh,","start_ms":388400,"end_ms":388600,"event_id":"event_EvFL2BK6h3vb02HQH8tx0","n":9326400}
+{"text":" Gaugu","start_ms":389000,"end_ms":389200,"event_id":"event_EvFL3ZUGOjzoUoPrj3g3r","n":9343200}
+{"text":"in,","start_ms":389200,"end_ms":389400,"event_id":"event_EvFL368wZ6OGRBJqTnuzs","n":9345600}
+{"text":" Picasso,","start_ms":389600,"end_ms":389800,"event_id":"event_EvFL3pyLv7L3bGi0xUPT8","n":9355200}
+{"text":" Matis","start_ms":390400,"end_ms":390600,"event_id":"event_EvFL4GkbVNHzhRjMcrylm","n":9374400}
+{"text":"se,","start_ms":390600,"end_ms":390800,"event_id":"event_EvFL4AfcEz3sQyEM0Dt7u","n":9381600}
+{"text":" Kandinsky","start_ms":391400,"end_ms":391600,"event_id":"event_EvFL5cGnUHKUvj8IwXVHO","n":9398400}
+{"text":",","start_ms":391600,"end_ms":391800,"event_id":"event_EvFL5QOak7u1vpjPSKgHN","n":9403200}
+{"text":" Pollock","start_ms":392400,"end_ms":392600,"event_id":"event_EvFL6R8pJ9FV4koHbmn69","n":9424800}
+{"text":",","start_ms":392600,"end_ms":392800,"event_id":"event_EvFL6WuufEFJ81OF78dEP","n":9429600}
+{"text":" O'","start_ms":394000,"end_ms":394200,"event_id":"event_EvFL8EnopNNLQITZd0ll5","n":9463200}
+{"text":"Keeffe","start_ms":394200,"end_ms":394400,"event_id":"event_EvFL8Z2szXVqsEkVz91mp","n":9468000}
+{"text":".","start_ms":394400,"end_ms":394600,"event_id":"event_EvFL8KbaEhngVOVSBypzb","n":9470400}
+{"text":" Bach,","start_ms":407000,"end_ms":407200,"event_id":"event_EvFLLLRHP0dDaP4kuX7k4","n":9772800}
+{"text":" Mozart,","start_ms":407400,"end_ms":407600,"event_id":"event_EvFLLqNRll4Nur7UaNITS","n":9784800}
+{"text":" Beethoven,","start_ms":408200,"end_ms":408400,"event_id":"event_EvFLMHesGUbr9dICPzNOF","n":9804000}
+{"text":" Haydn","start_ms":408800,"end_ms":409000,"event_id":"event_EvFLMw2AmfqQwgMNx8fLq","n":9818400}
+{"text":",","start_ms":409000,"end_ms":409200,"event_id":"event_EvFLNUhIHkTugzPfg9lLJ","n":9820800}
+{"text":" Schubert","start_ms":409400,"end_ms":409600,"event_id":"event_EvFLNREIbSUkHDVtWe0Lm","n":9832800}
+{"text":",","start_ms":409600,"end_ms":409800,"event_id":"event_EvFLN4xK3Wfj4HX3Ta8Sn","n":9835200}
+{"text":" Brahms","start_ms":410000,"end_ms":410200,"event_id":"event_EvFLOwrDcu9UbCkMsamK5","n":9844800}
+{"text":",","start_ms":410200,"end_ms":410400,"event_id":"event_EvFLOt7Htdl3VX93vgFT7","n":9849600}
+{"text":" Wagner,","start_ms":410800,"end_ms":411000,"event_id":"event_EvFLOPDuUunCPICDtHESh","n":9864000}
+{"text":" Tcha","start_ms":411400,"end_ms":411600,"event_id":"event_EvFLPw116niyLG9UgJ15F","n":9880800}
+{"text":"ikovsky","start_ms":411600,"end_ms":411800,"event_id":"event_EvFLPMZ4KgNgnnlpZz0zP","n":9885600}
+{"text":",","start_ms":411800,"end_ms":412000,"event_id":"event_EvFLP9F0AYY6bcE7klzPp","n":9888000}
+{"text":" Chopin","start_ms":412400,"end_ms":412600,"event_id":"event_EvFLQ2HNp2l0Wha5znhRX","n":9902400}
+{"text":",","start_ms":412600,"end_ms":412800,"event_id":"event_EvFLQq31ren78HbdOOdpC","n":9907200}
+{"text":" Liszt","start_ms":413000,"end_ms":413200,"event_id":"event_EvFLRSriwOfYCSdwqKO4N","n":9916800}
+{"text":",","start_ms":413200,"end_ms":413400,"event_id":"event_EvFLRDFYIgYIxTIlfyR76","n":9921600}
+{"text":" Mendels","start_ms":413600,"end_ms":413800,"event_id":"event_EvFLRYHMwmH5G1cKGTrCy","n":9933600}
+{"text":"sohn","start_ms":413800,"end_ms":414000,"event_id":"event_EvFLRsawAq7cpGMWdOnat","n":9938400}
+{"text":",","start_ms":414000,"end_ms":414200,"event_id":"event_EvFLSEzAbxzy4MpKIWKnV","n":9940800}
+{"text":" Vival","start_ms":414400,"end_ms":414600,"event_id":"event_EvFLSJ0s5RS715yPGVmnj","n":9952800}
+{"text":"di,","start_ms":414600,"end_ms":414800,"event_id":"event_EvFLSZj7TKJ3czWZFo9rB","n":9955200}
+{"text":" Handel,","start_ms":415200,"end_ms":415400,"event_id":"event_EvFLTSmC74WV6YgpYrTp4","n":9972000}
+{"text":" Mahler","start_ms":415800,"end_ms":416000,"event_id":"event_EvFLTEnbiUHzqzImcQ5ZK","n":9984000}
+{"text":",","start_ms":416000,"end_ms":416200,"event_id":"event_EvFLUIAXQ8RcvyrDYbGHT","n":9988800}
+{"text":" Bruck","start_ms":416400,"end_ms":416600,"event_id":"event_EvFLUQwg61gOYRodSIdCA","n":10000800}
+{"text":"ner,","start_ms":416600,"end_ms":416800,"event_id":"event_EvFLUvG3UC3q04IGeNAGK","n":10005600}
+{"text":" Debussy","start_ms":417000,"end_ms":417200,"event_id":"event_EvFLVtLsIVY2ZMUSwgH5A","n":10015200}
+{"text":",","start_ms":417200,"end_ms":417400,"event_id":"event_EvFLVi7Zmh8Xe7yzwM3up","n":10017600}
+{"text":" Ravel","start_ms":417800,"end_ms":418000,"event_id":"event_EvFLVEe4mWdc0ZJnjfari","n":10034400}
+{"text":",","start_ms":418000,"end_ms":418200,"event_id":"event_EvFLWxjXLq56rdCsydZmg","n":10036800}
+{"text":" Strav","start_ms":418600,"end_ms":418800,"event_id":"event_EvFLWGYFDouR8fiUmLCOI","n":10053600}
+{"text":"insky,","start_ms":418800,"end_ms":419000,"event_id":"event_EvFLW7S8xL0HFLYqTIGoC","n":10056000}
+{"text":" Shost","start_ms":419400,"end_ms":419600,"event_id":"event_EvFLXOSzBGUPVdK0fztTf","n":10070400}
+{"text":"akovich","start_ms":419600,"end_ms":419800,"event_id":"event_EvFLXgfrnmAmntwnYyjFA","n":10077600}
+{"text":",","start_ms":419800,"end_ms":420000,"event_id":"event_EvFLXC65BnPJRRl8WF6Z1","n":10080000}
+{"text":" Prok","start_ms":420200,"end_ms":420400,"event_id":"event_EvFLYVERvqV48kFA8TiXL","n":10092000}
+{"text":"ofiev","start_ms":420400,"end_ms":420600,"event_id":"event_EvFLYYCKaJFLoHYF9CDNc","n":10096800}
+{"text":",","start_ms":420600,"end_ms":420800,"event_id":"event_EvFLY5gcqID0eJFh8VuIG","n":10099200}
+{"text":" Rimsky","start_ms":421200,"end_ms":421400,"event_id":"event_EvFLZu3vnOtHr0NUR2kzn","n":10116000}
+{"text":"-Kors","start_ms":421400,"end_ms":421600,"event_id":"event_EvFLZVcfgP4pSd3lJzkl3","n":10120800}
+{"text":"akov.","start_ms":421600,"end_ms":421800,"event_id":"event_EvFLZkYeYtVzl8ITSNhGy","n":10123200}
+{"text":" Luna,","start_ms":433600,"end_ms":433800,"event_id":"event_EvFLljVArJRwnbBLeXeC3","n":10413600}
+{"text":" Io,","start_ms":434000,"end_ms":434200,"event_id":"event_EvFLmqvqKsekz69Q0v7S9","n":10420800}
+{"text":" Europa,","start_ms":434600,"end_ms":434800,"event_id":"event_EvFLmleQ8Qk8OwOnDZ2EE","n":10435200}
+{"text":" Gany","start_ms":435400,"end_ms":435600,"event_id":"event_EvFLnNhzCY91ISOh9RmjE","n":10456800}
+{"text":"mede,","start_ms":435600,"end_ms":435800,"event_id":"event_EvFLnMfaTmdUr5vrfiOvf","n":10461600}
+{"text":" Callisto","start_ms":436000,"end_ms":436200,"event_id":"event_EvFLo0AaNezGFPGdbs2El","n":10471200}
+{"text":",","start_ms":436200,"end_ms":436400,"event_id":"event_EvFLopLzrafpKZiMWqZwy","n":10473600}
+{"text":" Titan,","start_ms":436800,"end_ms":437000,"event_id":"event_EvFLoCynpkc6YqTVsG7T4","n":10490400}
+{"text":" Encel","start_ms":437400,"end_ms":437600,"event_id":"event_EvFLpwnxsC7wtFAJkEIkK","n":10504800}
+{"text":"adus","start_ms":437600,"end_ms":437800,"event_id":"event_EvFLpTS0JXtmQuwl0Pcmh","n":10509600}
+{"text":",","start_ms":437800,"end_ms":438000,"event_id":"event_EvFLpoCx0tnZfHRuCob9T","n":10514400}
+{"text":" Rhea","start_ms":438400,"end_ms":438600,"event_id":"event_EvFLqh9AuYXispw0BllbA","n":10528800}
+{"text":",","start_ms":438600,"end_ms":438800,"event_id":"event_EvFLqagsA6FITHCwNqkKO","n":10531200}
+{"text":" Iap","start_ms":439000,"end_ms":439200,"event_id":"event_EvFLrOJyRltcjMaPsRaQq","n":10543200}
+{"text":"etus,","start_ms":439200,"end_ms":439400,"event_id":"event_EvFLrPIihPgBYPI9QDMWh","n":10545600}
+{"text":" Dione","start_ms":439800,"end_ms":440000,"event_id":"event_EvFLrd8dcfbKBF32iywIK","n":10562400}
+{"text":",","start_ms":440000,"end_ms":440200,"event_id":"event_EvFLsd9vKqV9othqux08k","n":10564800}
+{"text":" Teth","start_ms":440600,"end_ms":440800,"event_id":"event_EvFLsKB5lmYQtaCnOjCUe","n":10581600}
+{"text":"ys,","start_ms":440800,"end_ms":441000,"event_id":"event_EvFLsE19hRGOxuoBcffaK","n":10586400}
+{"text":" Mimas","start_ms":441400,"end_ms":441600,"event_id":"event_EvFLtqK0si3CQB91xWoS8","n":10600800}
+{"text":",","start_ms":441600,"end_ms":441800,"event_id":"event_EvFLt63M6CvphaFQIYHBL","n":10605600}
+{"text":" Triton","start_ms":442200,"end_ms":442400,"event_id":"event_EvFLu1Tylo7LY5dB141DO","n":10620000}
+{"text":",","start_ms":442400,"end_ms":442600,"event_id":"event_EvFLuCtvnwjIY1hNeuUo6","n":10622400}
+{"text":" Oberon","start_ms":443000,"end_ms":443200,"event_id":"event_EvFLvbN3cWMmlBhwiM16i","n":10639200}
+{"text":",","start_ms":443200,"end_ms":443400,"event_id":"event_EvFLvVSVrWhSTPXXyh3go","n":10641600}
+{"text":" Titania","start_ms":443800,"end_ms":444000,"event_id":"event_EvFLvKYyMvmnTFuAQg5Cm","n":10658400}
+{"text":",","start_ms":444000,"end_ms":444200,"event_id":"event_EvFLwkPAVjIqC5tciRWkt","n":10663200}
+{"text":" Ariel,","start_ms":444600,"end_ms":444800,"event_id":"event_EvFLw8RxhJw0kaMU9WRjI","n":10675200}
+{"text":" Umbriel","start_ms":445400,"end_ms":445600,"event_id":"event_EvFLx7Gf2I1o09h1QD7zg","n":10696800}
+{"text":",","start_ms":445600,"end_ms":445800,"event_id":"event_EvFLx0CQSvM0sTK1TnAkN","n":10699200}
+{"text":" Miranda,","start_ms":446000,"end_ms":446200,"event_id":"event_EvFLyEXxsLYxGlmDL7vGN","n":10711200}
+{"text":" Phobos","start_ms":446800,"end_ms":447000,"event_id":"event_EvFLyIEsbeshkv75IaeDk","n":10730400}
+{"text":",","start_ms":447000,"end_ms":447200,"event_id":"event_EvFLzvhBo2YUBsdMPd9My","n":10732800}
+{"text":" Deimos","start_ms":447600,"end_ms":447800,"event_id":"event_EvFLzblYMSa8hZTvSIBru","n":10749600}
+{"text":",","start_ms":447800,"end_ms":448000,"event_id":"event_EvFLzVEeQzBOsmxWL5YhZ","n":10752000}
+{"text":" Charon","start_ms":448200,"end_ms":448400,"event_id":"event_EvFM0dYPxxvUE945Am4oP","n":10761600}
+{"text":".","start_ms":448400,"end_ms":448600,"event_id":"event_EvFM0aOubDmFWgY8OufXS","n":10766400}
+{"text":" Soccer,","start_ms":458600,"end_ms":458800,"event_id":"event_EvFMAQkRI8vZRWfyB51mH","n":11011200}
+{"text":" basketball,","start_ms":459000,"end_ms":459200,"event_id":"event_EvFMBJkojjL4AGsueksiP","n":11023200}
+{"text":" baseball,","start_ms":459800,"end_ms":460000,"event_id":"event_EvFMBqgFNZwz6qzyZfYMJ","n":11040000}
+{"text":" cricket,","start_ms":460400,"end_ms":460600,"event_id":"event_EvFMCXU2hCavb10CZ4liR","n":11054400}
+{"text":" tennis,","start_ms":461000,"end_ms":461200,"event_id":"event_EvFMDkbzgJ24UOcH5SV1s","n":11068800}
+{"text":" badminton,","start_ms":461600,"end_ms":461800,"event_id":"event_EvFMDVijqeHhFdqao75OQ","n":11083200}
+{"text":" volleyball,","start_ms":462400,"end_ms":462600,"event_id":"event_EvFME0iJbIVLSN6kvPdeA","n":11104800}
+{"text":" rugby,","start_ms":463000,"end_ms":463200,"event_id":"event_EvFME7L5x177BEk0QqVpP","n":11114400}
+{"text":" hockey,","start_ms":463600,"end_ms":463800,"event_id":"event_EvFMFxROYluyXdKx7Xqyg","n":11126400}
+{"text":" football,","start_ms":464200,"end_ms":464400,"event_id":"event_EvFMGw0L5gTcc6eg3t3eB","n":11140800}
+{"text":" golf,","start_ms":464800,"end_ms":465000,"event_id":"event_EvFMGDyF0hOABVm42S9NU","n":11155200}
+{"text":" swimming,","start_ms":465200,"end_ms":465400,"event_id":"event_EvFMHIEgzKrWfq96VMphk","n":11164800}
+{"text":" gymnastics,","start_ms":465800,"end_ms":466000,"event_id":"event_EvFMHpz0lrkraVheDXRn7","n":11179200}
+{"text":" boxing,","start_ms":466600,"end_ms":466800,"event_id":"event_EvFMIlBoLcM2nlatAPty1","n":11198400}
+{"text":" wrestling,","start_ms":467200,"end_ms":467400,"event_id":"event_EvFMJBXVfR3YSOkj3SXdE","n":11212800}
+{"text":" fencing,","start_ms":468000,"end_ms":468200,"event_id":"event_EvFMJTbA3U59BuVba6xje","n":11232000}
+{"text":" judo","start_ms":468600,"end_ms":468800,"event_id":"event_EvFMKpZE2XSMWwKUHzoT7","n":11246400}
+{"text":",","start_ms":468800,"end_ms":469000,"event_id":"event_EvFMKe3mCN13mljxbePnx","n":11251200}
+{"text":" taekw","start_ms":469200,"end_ms":469400,"event_id":"event_EvFML9yJ1r8oyW4tn0pVC","n":11260800}
+{"text":"ondo,","start_ms":469400,"end_ms":469600,"event_id":"event_EvFMLEeCxoRmSalQHXVpu","n":11265600}
+{"text":" table","start_ms":470000,"end_ms":470200,"event_id":"event_EvFMLPv7ff6ghs9yetRFF","n":11280000}
+{"text":" tennis,","start_ms":470400,"end_ms":470600,"event_id":"event_EvFMMMA2Pys0AMr0KvPm0","n":11289600}
+{"text":" cycling,","start_ms":470800,"end_ms":471000,"event_id":"event_EvFMMb3m1eE0VWUjnBxIW","n":11299200}
+{"text":" skateboarding","start_ms":471600,"end_ms":471800,"event_id":"event_EvFMN9pFqoB7S8P388yaO","n":11318400}
+{"text":".","start_ms":471800,"end_ms":472000,"event_id":"event_EvFMN6fgeOmVRCyiYMWxS","n":11323200}
+{"text":" Chess,","start_ms":483200,"end_ms":483400,"event_id":"event_EvFMY6Ttb6ZGCl2ySmReG","n":11587200}
+{"text":" checkers","start_ms":483600,"end_ms":483800,"event_id":"event_EvFMZ2uGlcs7bnjJmr7z9","n":11596800}
+{"text":",","start_ms":483800,"end_ms":484000,"event_id":"event_EvFMZwW5Qv2kk7Kfl7N49","n":11601600}
+{"text":" backgam","start_ms":484200,"end_ms":484400,"event_id":"event_EvFMZl1GXlhjB5oVbLke2","n":11613600}
+{"text":"mon,","start_ms":484400,"end_ms":484600,"event_id":"event_EvFMZ6ATKrUUUX67EE61G","n":11616000}
+{"text":" Go,","start_ms":485200,"end_ms":485400,"event_id":"event_EvFMa1i09wYMYUy68Wgqh","n":11635200}
+{"text":" Scrabble","start_ms":485600,"end_ms":485800,"event_id":"event_EvFMbM8iU9vMdei5tnI7V","n":11644800}
+{"text":",","start_ms":485800,"end_ms":486000,"event_id":"event_EvFMbYwyTL9PKMWq9Z5B1","n":11649600}
+{"text":" Monopoly,","start_ms":486200,"end_ms":486400,"event_id":"event_EvFMbNtB3ccLoJcitH1Ht","n":11659200}
+{"text":" Clue","start_ms":487000,"end_ms":487200,"event_id":"event_EvFMcjBxgHY2G7LJjCAde","n":11680800}
+{"text":",","start_ms":487200,"end_ms":487400,"event_id":"event_EvFMcxPuk81150DPGFrVT","n":11683200}
+{"text":" Risk,","start_ms":487600,"end_ms":487800,"event_id":"event_EvFMdNxaic6nXJYApKzSI","n":11692800}
+{"text":" Catan","start_ms":488200,"end_ms":488400,"event_id":"event_EvFMdS5G8sbWOr34RN7PH","n":11709600}
+{"text":",","start_ms":488400,"end_ms":488600,"event_id":"event_EvFMdnKaPDM383FDB4HB6","n":11712000}
+{"text":" Ticket","start_ms":488800,"end_ms":489000,"event_id":"event_EvFMegmFm7ZkgvMHnYQIO","n":11721600}
+{"text":" to","start_ms":489200,"end_ms":489400,"event_id":"event_EvFMeFnEVkbC6r5sFG2yL","n":11731200}
+{"text":" Ride,","start_ms":489400,"end_ms":489600,"event_id":"event_EvFMeR51czvyaVIqJ5ttx","n":11736000}
+{"text":" Pandemic,","start_ms":489800,"end_ms":490000,"event_id":"event_EvFMfRz51mIUJHePRRRYz","n":11745600}
+{"text":" Carcass","start_ms":490600,"end_ms":490800,"event_id":"event_EvFMgIM309YRvov0KhqeN","n":11767200}
+{"text":"onne,","start_ms":490800,"end_ms":491000,"event_id":"event_EvFMgGWud4R7MKreP2U5s","n":11769600}
+{"text":" Dominion,","start_ms":491600,"end_ms":491800,"event_id":"event_EvFMhaPB6vA2iHu0gf5K4","n":11788800}
+{"text":" Azul,","start_ms":492200,"end_ms":492400,"event_id":"event_EvFMhoOcovX3UTO7xN9gE","n":11803200}
+{"text":" Coden","start_ms":493000,"end_ms":493200,"event_id":"event_EvFMitzm6yOhxcDZHV3pr","n":11824800}
+{"text":"ames,","start_ms":493200,"end_ms":493400,"event_id":"event_EvFMiMPtyS1POwBIkBy8d","n":11827200}
+{"text":" Battleship","start_ms":494000,"end_ms":494200,"event_id":"event_EvFMj6dZF4zLUOjshzp09","n":11848800}
+{"text":",","start_ms":494200,"end_ms":494400,"event_id":"event_EvFMj8wwtXLyUflGx3PaQ","n":11851200}
+{"text":" Stratego","start_ms":494800,"end_ms":495000,"event_id":"event_EvFMkU9jklIrT2vb0cCgo","n":11868000}
+{"text":",","start_ms":495000,"end_ms":495200,"event_id":"event_EvFMkx0kfib0FYoRP5GZh","n":11870400}
+{"text":" Twister","start_ms":495600,"end_ms":495800,"event_id":"event_EvFMl8ujBfSrIYqwF0Uof","n":11887200}
+{"text":",","start_ms":495800,"end_ms":496000,"event_id":"event_EvFMlOrEMHftfsLCMcy22","n":11889600}
+{"text":" Trivial","start_ms":496400,"end_ms":496600,"event_id":"event_EvFMlDzCQce2uGICgbLgz","n":11904000}
+{"text":" Pursuit","start_ms":496800,"end_ms":497000,"event_id":"event_EvFMm7kjV7haeU5Fm2adL","n":11913600}
+{"text":",","start_ms":497000,"end_ms":497200,"event_id":"event_EvFMm25EoKSrVsrBrYWHD","n":11918400}
+{"text":" Connect","start_ms":497600,"end_ms":497800,"event_id":"event_EvFMnsRwaK1Mr9fhBQ5OG","n":11932800}
+{"text":" Four,","start_ms":498000,"end_ms":498200,"event_id":"event_EvFMnodyeylqoCgl4T7cU","n":11942400}
+{"text":" The","start_ms":498600,"end_ms":498800,"event_id":"event_EvFMoBHEQqsIHo36zxChF","n":11959200}
+{"text":" Game","start_ms":498800,"end_ms":499000,"event_id":"event_EvFMoA8Azl5UhEfNgypad","n":11964000}
+{"text":" of","start_ms":499000,"end_ms":499200,"event_id":"event_EvFMoFrnaRfwuAKLllmrq","n":11968800}
+{"text":" Life.","start_ms":499200,"end_ms":499400,"event_id":"event_EvFMoa2qv1NkrdowWP6qE","n":11971200}
+{"text":" Spoon,","start_ms":509600,"end_ms":509800,"event_id":"event_EvFMz9PomIE4Hd0htjewt","n":12220800}
+{"text":" fork,","start_ms":510200,"end_ms":510400,"event_id":"event_EvFMz6Y8oxuZ4T6BXuEEE","n":12235200}
+{"text":" knife,","start_ms":510800,"end_ms":511000,"event_id":"event_EvFN0Oe4raneKmH9qnDeU","n":12249600}
+{"text":" spatula","start_ms":511400,"end_ms":511600,"event_id":"event_EvFN0wsDmpK3i5olMk4sa","n":12264000}
+{"text":",","start_ms":511600,"end_ms":511800,"event_id":"event_EvFN1zSbfmFgWqSjilyfa","n":12268800}
+{"text":" ladle","start_ms":512400,"end_ms":512600,"event_id":"event_EvFN1cVdUC4z27bRjMtOI","n":12288000}
+{"text":",","start_ms":512600,"end_ms":512800,"event_id":"event_EvFN2vvjbPKdbGRiSB5PN","n":12292800}
+{"text":" whisk,","start_ms":513000,"end_ms":513200,"event_id":"event_EvFN2miIKBOVKMkJ8FLV9","n":12302400}
+{"text":" tongs","start_ms":513600,"end_ms":513800,"event_id":"event_EvFN3RUJva5rpEEoANU8Z","n":12319200}
+{"text":",","start_ms":513800,"end_ms":514000,"event_id":"event_EvFN3ZkCIHp8Mie4KIX58","n":12321600}
+{"text":" peeler","start_ms":514200,"end_ms":514400,"event_id":"event_EvFN3NzH7GfN8x9XX6386","n":12331200}
+{"text":",","start_ms":514400,"end_ms":514600,"event_id":"event_EvFN3oFLrCxQdmK4t8b0Y","n":12336000}
+{"text":" grater","start_ms":515000,"end_ms":515200,"event_id":"event_EvFN45dwuqlqaFQDzsAEc","n":12350400}
+{"text":",","start_ms":515200,"end_ms":515400,"event_id":"event_EvFN4mR5gMtWa2AF3kTMx","n":12355200}
+{"text":" colander","start_ms":515800,"end_ms":516000,"event_id":"event_EvFN5Ub6EPV9t0c57tDyy","n":12372000}
+{"text":",","start_ms":516000,"end_ms":516200,"event_id":"event_EvFN5THmCptFdYzxcisZY","n":12374400}
+{"text":" rolling","start_ms":516600,"end_ms":516800,"event_id":"event_EvFN62LRX3iMdsgspjuM1","n":12388800}
+{"text":" pin,","start_ms":517000,"end_ms":517200,"event_id":"event_EvFN6A2ZXfsnrfEZF7bRS","n":12398400}
+{"text":" measuring","start_ms":517600,"end_ms":517800,"event_id":"event_EvFN7wzqnu2QjXnyigww0","n":12412800}
+{"text":" cup,","start_ms":518000,"end_ms":518200,"event_id":"event_EvFN7XyIrwJLR8owQf2Ox","n":12422400}
+{"text":" measuring","start_ms":518400,"end_ms":518600,"event_id":"event_EvFN7rluksfaclw2oV4Kt","n":12432000}
+{"text":" spoon,","start_ms":519000,"end_ms":519200,"event_id":"event_EvFN8TYdy0xJNAfGR5rix","n":12446400}
+{"text":" can","start_ms":519600,"end_ms":519800,"event_id":"event_EvFN99NrPhaCkvzRMRG5p","n":12460800}
+{"text":" opener,","start_ms":519800,"end_ms":520000,"event_id":"event_EvFN9BgZ7IPfYzfOXuVxk","n":12465600}
+{"text":" bottle","start_ms":520400,"end_ms":520600,"event_id":"event_EvFN9ZTXVuwIX5Ivwi6Uw","n":12480000}
+{"text":" opener,","start_ms":520600,"end_ms":520800,"event_id":"event_EvFNAOTHXTBL7NM61N37c","n":12484800}
+{"text":" corks","start_ms":521200,"end_ms":521400,"event_id":"event_EvFNA4aAPp6bxmYHFv4uC","n":12499200}
+{"text":"crew,","start_ms":521400,"end_ms":521600,"event_id":"event_EvFNAecVZ89Na8NWicFev","n":12504000}
+{"text":" cutting","start_ms":522000,"end_ms":522200,"event_id":"event_EvFNBDX0JVJqFgvUAWwvr","n":12518400}
+{"text":" board,","start_ms":522400,"end_ms":522600,"event_id":"event_EvFNBqrfDuYWtmgJODbDs","n":12528000}
+{"text":" sieve,","start_ms":523000,"end_ms":523200,"event_id":"event_EvFNCZIie1D208ajoO8xq","n":12542400}
+{"text":" garlic","start_ms":523400,"end_ms":523600,"event_id":"event_EvFNCsWutqI35yDZzTLif","n":12552000}
+{"text":" press,","start_ms":523800,"end_ms":524000,"event_id":"event_EvFNDgWdltdqF7vREUQDA","n":12561600}
+{"text":" kitchen","start_ms":524600,"end_ms":524800,"event_id":"event_EvFNEtjOMf0qxvwOoNDIb","n":12583200}
+{"text":" shears","start_ms":525000,"end_ms":525200,"event_id":"event_EvFNE7ha3d1DkEuUg7HFh","n":12590400}
+{"text":",","start_ms":525200,"end_ms":525400,"event_id":"event_EvFNEe3ch8XNjeABtMaiI","n":12595200}
+{"text":" mortar","start_ms":525600,"end_ms":525800,"event_id":"event_EvFNFTrz4kAzthkOUPcjJ","n":12604800}
+{"text":" and pest","start_ms":526000,"end_ms":526200,"event_id":"event_EvFNFXDAaEG0oF3IWAq2z","n":12614400}
+{"text":"le.","start_ms":526200,"end_ms":526400,"event_id":"event_EvFNFQkGNR8uqzZ6eTz5p","n":12619200}
+{"text":" Hammer,","start_ms":537000,"end_ms":537200,"event_id":"event_EvFNQEsqMwhDMFr8fZOEn","n":12878400}
+{"text":" chisel","start_ms":537400,"end_ms":537600,"event_id":"event_EvFNQJy6X12rpQdSqwXX7","n":12888000}
+{"text":",","start_ms":537600,"end_ms":537800,"event_id":"event_EvFNRH8xYkl80CR63f3vS","n":12892800}
+{"text":" hand","start_ms":538200,"end_ms":538400,"event_id":"event_EvFNRWPpMqeDFV4Y0hNML","n":12909600}
+{"text":" saw,","start_ms":538400,"end_ms":538600,"event_id":"event_EvFNRGxutFTEVooP7ba1s","n":12912000}
+{"text":" plane,","start_ms":539000,"end_ms":539200,"event_id":"event_EvFNSJpgNiPnUvyL7MyU2","n":12926400}
+{"text":" mallet","start_ms":539600,"end_ms":539800,"event_id":"event_EvFNTarS1Fz8eqbLImwck","n":12940800}
+{"text":",","start_ms":539800,"end_ms":540000,"event_id":"event_EvFNTGN40n3ApDAGGWcpA","n":12945600}
+{"text":" coping","start_ms":540400,"end_ms":540600,"event_id":"event_EvFNTTzoI4fggHaE5RwRA","n":12960000}
+{"text":" saw,","start_ms":540800,"end_ms":541000,"event_id":"event_EvFNU7sb07eHXrC9U8Yme","n":12972000}
+{"text":" rasp,","start_ms":541400,"end_ms":541600,"event_id":"event_EvFNUCIL2P1lvoEFZUj7t","n":12984000}
+{"text":" file,","start_ms":542000,"end_ms":542200,"event_id":"event_EvFNV0guq733gjNAcHTCt","n":12998400}
+{"text":" spok","start_ms":542800,"end_ms":543000,"event_id":"event_EvFNWMUKTusA7D4hOTPi3","n":13017600}
+{"text":"eshave","start_ms":543000,"end_ms":543200,"event_id":"event_EvFNWdXp3uwZhLpDsl24m","n":13022400}
+{"text":",","start_ms":543200,"end_ms":543400,"event_id":"event_EvFNWue248frqzooJnBwE","n":13027200}
+{"text":" brace,","start_ms":543600,"end_ms":543800,"event_id":"event_EvFNXbirSb6FPBCGUfOjL","n":13036800}
+{"text":" auger","start_ms":544400,"end_ms":544600,"event_id":"event_EvFNX5ApJylvQJontmJHc","n":13056000}
+{"text":",","start_ms":544600,"end_ms":544800,"event_id":"event_EvFNYG2J5Nue3mHpLsVT0","n":13060800}
+{"text":" screwdriver,","start_ms":545000,"end_ms":545200,"event_id":"event_EvFNYlN36JeNNRHol2hJ4","n":13070400}
+{"text":" tape","start_ms":545800,"end_ms":546000,"event_id":"event_EvFNZUh9n3l4TxeC6WalJ","n":13089600}
+{"text":" measure,","start_ms":546000,"end_ms":546200,"event_id":"event_EvFNZFRo0GHI8JqxwiXLR","n":13094400}
+{"text":" marking","start_ms":546600,"end_ms":546800,"event_id":"event_EvFNah4pPhBecwstWbCoG","n":13108800}
+{"text":" gauge,","start_ms":547000,"end_ms":547200,"event_id":"event_EvFNaT9ubpY68jSFg8Nuv","n":13118400}
+{"text":" try","start_ms":547600,"end_ms":547800,"event_id":"event_EvFNbK8JgHO7EjNSvw1xJ","n":13135200}
+{"text":" square,","start_ms":548000,"end_ms":548200,"event_id":"event_EvFNbXTjYUj0DsXV2zB3D","n":13142400}
+{"text":" bevel","start_ms":548600,"end_ms":548800,"event_id":"event_EvFNcxhEvqW0tuyOstkv3","n":13156800}
+{"text":" gauge,","start_ms":549000,"end_ms":549200,"event_id":"event_EvFNcUl3GZzHtr1yP5zLW","n":13166400}
+{"text":" chalk","start_ms":549400,"end_ms":549600,"event_id":"event_EvFNc0YXuja9aUg4VnwE4","n":13176000}
+{"text":" line,","start_ms":549800,"end_ms":550000,"event_id":"event_EvFNdOxCBsIgei80x9o7A","n":13185600}
+{"text":" clamp,","start_ms":550400,"end_ms":550600,"event_id":"event_EvFNd9AaN4BsNfRlS3YqR","n":13200000}
+{"text":" router,","start_ms":551000,"end_ms":551200,"event_id":"event_EvFNe8YvYsdHog46NpZvR","n":13214400}
+{"text":" drawknife","start_ms":551600,"end_ms":551800,"event_id":"event_EvFNfmGYuQqENyI09mzX4","n":13228800}
+{"text":",","start_ms":551800,"end_ms":552000,"event_id":"event_EvFNfstSqKSBsdKhDjNBK","n":13233600}
+{"text":" drill","start_ms":552400,"end_ms":552600,"event_id":"event_EvFNfMbS6DfNIR6ERchhA","n":13250400}
+{"text":".","start_ms":552800,"end_ms":553000,"event_id":"event_EvFNgb9WCjWgYbENN7m6D","n":13257600}
+{"text":" Cotton,","start_ms":562600,"end_ms":562800,"event_id":"event_EvFNqnNJDyL1adIFAhaK9","n":13492800}
+{"text":" linen,","start_ms":563000,"end_ms":563200,"event_id":"event_EvFNqmJczOkJ5QiomWpdJ","n":13502400}
+{"text":" silk,","start_ms":563600,"end_ms":563800,"event_id":"event_EvFNr4NqVY6T0404cFRKN","n":13516800}
+{"text":" wool,","start_ms":564000,"end_ms":564200,"event_id":"event_EvFNrktnAB1rccC9CDtrc","n":13526400}
+{"text":" polyester,","start_ms":564600,"end_ms":564800,"event_id":"event_EvFNsRD8dQoPaVcEQpJ92","n":13540800}
+{"text":" rayon,","start_ms":565400,"end_ms":565600,"event_id":"event_EvFNs78cD1mb6CG5atx0i","n":13560000}
+{"text":" nylon,","start_ms":566000,"end_ms":566200,"event_id":"event_EvFNtFr9blgb7EjVt8pDU","n":13574400}
+{"text":" satin,","start_ms":566600,"end_ms":566800,"event_id":"event_EvFNuxVUI9xBMBN7jg9nE","n":13588800}
+{"text":" velvet,","start_ms":567200,"end_ms":567400,"event_id":"event_EvFNughw8faW0ngrnPxiK","n":13603200}
+{"text":" chiffon,","start_ms":567800,"end_ms":568000,"event_id":"event_EvFNvVJm7BdaWU1QvbuJc","n":13617600}
+{"text":" denim,","start_ms":568400,"end_ms":568600,"event_id":"event_EvFNvy14R6uCbyL7eynH1","n":13632000}
+{"text":" twill","start_ms":569000,"end_ms":569200,"event_id":"event_EvFNwfrG2cO6HjJm6ufbu","n":13648800}
+{"text":",","start_ms":569200,"end_ms":569400,"event_id":"event_EvFNwWLDgS5b8H6XDseoq","n":13651200}
+{"text":" flannel","start_ms":569600,"end_ms":569800,"event_id":"event_EvFNxB1ZrLm2R3KnfQ0MT","n":13660800}
+{"text":",","start_ms":569800,"end_ms":570000,"event_id":"event_EvFNxfPL4yNx5gkZVu83e","n":13665600}
+{"text":" cashmere","start_ms":570200,"end_ms":570400,"event_id":"event_EvFNxjLFxdA42t60l8tms","n":13675200}
+{"text":",","start_ms":570400,"end_ms":570600,"event_id":"event_EvFNxuutgYGvuGEwJx5oM","n":13680000}
+{"text":" fleece,","start_ms":571000,"end_ms":571200,"event_id":"event_EvFNysqRa2eF5SYIQnWfE","n":13694400}
+{"text":" jersey,","start_ms":571800,"end_ms":572000,"event_id":"event_EvFNzw7O5xVHMlSSfVDoa","n":13713600}
+{"text":" lace,","start_ms":572400,"end_ms":572600,"event_id":"event_EvFNziuIqRpYusZSWUAyO","n":13728000}
+{"text":" tulle","start_ms":572800,"end_ms":573000,"event_id":"event_EvFO0d513liI3XUoPX9qQ","n":13737600}
+{"text":",","start_ms":573000,"end_ms":573200,"event_id":"event_EvFO0wZBv7Xvp5jTPiE7P","n":13742400}
+{"text":" canvas,","start_ms":573400,"end_ms":573600,"event_id":"event_EvFO0Cnwt7lxZZXnfczf0","n":13752000}
+{"text":" organza","start_ms":574200,"end_ms":574400,"event_id":"event_EvFO1WrpFXKwe0bID9G6Y","n":13771200}
+{"text":",","start_ms":574400,"end_ms":574600,"event_id":"event_EvFO1QeSfAcgYN6XxAwRQ","n":13776000}
+{"text":" acrylic.","start_ms":575000,"end_ms":575200,"event_id":"event_EvFO2ufJZGt39nJ6Y3RPO","n":13790400}
+{"text":" Cinnamon,","start_ms":585600,"end_ms":585800,"event_id":"event_EvFODfLyx2b7kQwf2kWAE","n":14047200}
+{"text":" cumin,","start_ms":586200,"end_ms":586400,"event_id":"event_EvFODiHmcq7dvTrMiCMgb","n":14059200}
+{"text":" coriander,","start_ms":586800,"end_ms":587000,"event_id":"event_EvFOEy7PJfDbxJrbeDpIC","n":14073600}
+{"text":" turmeric,","start_ms":587600,"end_ms":587800,"event_id":"event_EvFOF33EHPeOE2I7Kua4l","n":14092800}
+{"text":" paprika,","start_ms":588400,"end_ms":588600,"event_id":"event_EvFOFTrE8Vgz2bisbJuDs","n":14112000}
+{"text":" saffron","start_ms":589200,"end_ms":589400,"event_id":"event_EvFOGHdUSDBD6pdvlm98S","n":14133600}
+{"text":",","start_ms":589400,"end_ms":589600,"event_id":"event_EvFOGpcJtXQBfCwES28eg","n":14136000}
+{"text":" cardam","start_ms":589800,"end_ms":590000,"event_id":"event_EvFOHzBFI1n00XCaFUbcw","n":14148000}
+{"text":"om,","start_ms":590000,"end_ms":590200,"event_id":"event_EvFOHs3bMwm57Rc4NCQ5w","n":14150400}
+{"text":" cloves,","start_ms":590600,"end_ms":590800,"event_id":"event_EvFOIZMYPimBAsuQYqP9N","n":14164800}
+{"text":" nutmeg","start_ms":591200,"end_ms":591400,"event_id":"event_EvFOI6uShBuHGAKEH6mVC","n":14181600}
+{"text":",","start_ms":591400,"end_ms":591600,"event_id":"event_EvFOI6sQHiMoukl8f4Czo","n":14184000}
+{"text":" ginger,","start_ms":591800,"end_ms":592000,"event_id":"event_EvFOJYXCjlfhc2emVizVr","n":14193600}
+{"text":" black","start_ms":592400,"end_ms":592600,"event_id":"event_EvFOJvaAPHBWrAp1BWNm1","n":14208000}
+{"text":" pepper,","start_ms":592800,"end_ms":593000,"event_id":"event_EvFOKj3r2EmlHz5qY9BUS","n":14217600}
+{"text":" white","start_ms":593400,"end_ms":593600,"event_id":"event_EvFOKa0MbRvkauobKWscH","n":14234400}
+{"text":" pepper,","start_ms":593600,"end_ms":593800,"event_id":"event_EvFOLSRjqpG18PvhISsey","n":14236800}
+{"text":" chili","start_ms":594200,"end_ms":594400,"event_id":"event_EvFOLEKLH9lKrLaJz5DRe","n":14251200}
+{"text":" powder,","start_ms":594600,"end_ms":594800,"event_id":"event_EvFOMetJCehn926tobxmm","n":14260800}
+{"text":" mustard","start_ms":595200,"end_ms":595400,"event_id":"event_EvFOMD4dte258Jvvnsxgi","n":14275200}
+{"text":" seeds,","start_ms":595600,"end_ms":595800,"event_id":"event_EvFONZxdI9mdC5obzV9Zd","n":14284800}
+{"text":" fennel","start_ms":596200,"end_ms":596400,"event_id":"event_EvFONrMCt9NPPvHrpnFRD","n":14299200}
+{"text":" seeds,","start_ms":596600,"end_ms":596800,"event_id":"event_EvFOOgZmW4yZgYSBqot8K","n":14308800}
+{"text":" fenug","start_ms":597200,"end_ms":597400,"event_id":"event_EvFOOMttajsRNJhZP0nPj","n":14323200}
+{"text":"reek,","start_ms":597400,"end_ms":597600,"event_id":"event_EvFOOvE5gqXgQZiemnfgC","n":14328000}
+{"text":" star","start_ms":598000,"end_ms":598200,"event_id":"event_EvFOPlerPUWIDeqc2uysT","n":14342400}
+{"text":" anise","start_ms":598200,"end_ms":598400,"event_id":"event_EvFOPzpdIkuUGmOxe5cNB","n":14347200}
+{"text":",","start_ms":598400,"end_ms":598600,"event_id":"event_EvFOPuJRGWdkVAYPTbPXP","n":14352000}
+{"text":" mace,","start_ms":599000,"end_ms":599200,"event_id":"event_EvFOQXM5igrXEa4fZiPUt","n":14366400}
+{"text":" allsp","start_ms":599800,"end_ms":600000,"event_id":"event_EvFORNazAj297otBSR81w","n":14388000}
+{"text":"ice,","start_ms":600000,"end_ms":600200,"event_id":"event_EvFORtdC9mew7xS48pOGk","n":14390400}
+{"text":" sumac","start_ms":600800,"end_ms":601000,"event_id":"event_EvFOS8MdX3XL0260UJc33","n":14412000}
+{"text":",","start_ms":601000,"end_ms":601200,"event_id":"event_EvFOSAaZcF8bwwFTsaICe","n":14414400}
+{"text":" caraway","start_ms":601600,"end_ms":601800,"event_id":"event_EvFOTLf6Egvq4Yd2PlO0X","n":14428800}
+{"text":" seeds.","start_ms":602200,"end_ms":602400,"event_id":"event_EvFOTLUkwSzzU6k8zQoaO","n":14443200}
+{"text":" Cheddar","start_ms":613200,"end_ms":613400,"event_id":"event_EvFOedkJPsUUe8bDiJXnV","n":14709600}
+{"text":",","start_ms":613400,"end_ms":613600,"event_id":"event_EvFOeaypbPtNOgVmenXn7","n":14714400}
+{"text":" mozzarella,","start_ms":613600,"end_ms":613800,"event_id":"event_EvFOf1KshoGp2O6Auc5ar","n":14716800}
+{"text":" brie","start_ms":614400,"end_ms":614600,"event_id":"event_EvFOfxMx0KuC4CbMtL1qi","n":14738400}
+{"text":",","start_ms":614600,"end_ms":614800,"event_id":"event_EvFOgDsY5zf9PWUqq3ImB","n":14740800}
+{"text":" camember","start_ms":615000,"end_ms":615200,"event_id":"event_EvFOgMNz8fovCXUkldQPu","n":14750400}
+{"text":"t,","start_ms":615200,"end_ms":615400,"event_id":"event_EvFOgxvqMd4R7nsPa0YTv","n":14755200}
+{"text":" gouda","start_ms":615800,"end_ms":616000,"event_id":"event_EvFOhSButTPnoygBxVIkY","n":14772000}
+{"text":",","start_ms":616000,"end_ms":616200,"event_id":"event_EvFOhwMso49DymprAXMAh","n":14774400}
+{"text":" edam","start_ms":616400,"end_ms":616600,"event_id":"event_EvFOhoEeGUG1nKi3gyuax","n":14784000}
+{"text":",","start_ms":616600,"end_ms":616800,"event_id":"event_EvFOizyS3ZtuVyNeMUOeB","n":14788800}
+{"text":" emmental","start_ms":617000,"end_ms":617200,"event_id":"event_EvFOiXeL8xRmK4SsqfpUB","n":14798400}
+{"text":",","start_ms":617200,"end_ms":617400,"event_id":"event_EvFOixRGDfCqwo9dXgYN5","n":14803200}
+{"text":" gruy","start_ms":617800,"end_ms":618000,"event_id":"event_EvFOjrKla5CoY9WFkpj6G","n":14817600}
+{"text":"ere,","start_ms":618000,"end_ms":618200,"event_id":"event_EvFOjAB2SkN72UpQ4mr1Q","n":14822400}
+{"text":" parmesan,","start_ms":618400,"end_ms":618600,"event_id":"event_EvFOjnaRNTw0u0eUE1Pfk","n":14832000}
+{"text":" pecor","start_ms":619200,"end_ms":619400,"event_id":"event_EvFOk4rSxQoctin9eVYPz","n":14851200}
+{"text":"ino,","start_ms":619400,"end_ms":619600,"event_id":"event_EvFOkaAyaLieMvVVCjLXQ","n":14856000}
+{"text":" roqu","start_ms":620200,"end_ms":620400,"event_id":"event_EvFOlIJ2stPLxT39eujec","n":14877600}
+{"text":"efort","start_ms":620400,"end_ms":620600,"event_id":"event_EvFOlAwiKZpQP8lolw5ix","n":14880000}
+{"text":",","start_ms":620600,"end_ms":620800,"event_id":"event_EvFOmmS2udzjXNswHjB1V","n":14884800}
+{"text":" gorg","start_ms":620800,"end_ms":621000,"event_id":"event_EvFOmVDzgx0yJmSblH51f","n":14892000}
+{"text":"onzola","start_ms":621000,"end_ms":621200,"event_id":"event_EvFOmKHEbil6l7r4PjnHt","n":14894400}
+{"text":",","start_ms":621200,"end_ms":621400,"event_id":"event_EvFOmfAhs6BauhZlv23fo","n":14899200}
+{"text":" stilton","start_ms":621800,"end_ms":622000,"event_id":"event_EvFOnHeRFdABNnci9de6u","n":14913600}
+{"text":",","start_ms":622000,"end_ms":622200,"event_id":"event_EvFOnCe4n80A1GlzjVJLW","n":14918400}
+{"text":" feta,","start_ms":622400,"end_ms":622600,"event_id":"event_EvFOnNhQNQR5pv8JfnMAW","n":14928000}
+{"text":" hallou","start_ms":623000,"end_ms":623200,"event_id":"event_EvFOo46KfRzuQ4liAen5F","n":14942400}
+{"text":"mi,","start_ms":623200,"end_ms":623400,"event_id":"event_EvFOoPlA0dviUEbRc9S0g","n":14947200}
+{"text":" ricotta","start_ms":623800,"end_ms":624000,"event_id":"event_EvFOpbR8RFurV7eEErV2d","n":14961600}
+{"text":",","start_ms":624000,"end_ms":624200,"event_id":"event_EvFOpIMigaepBkyT4yRId","n":14966400}
+{"text":" mascarpone","start_ms":624400,"end_ms":624600,"event_id":"event_EvFOpV2tT5S4sey5Zqyk9","n":14976000}
+{"text":",","start_ms":624600,"end_ms":624800,"event_id":"event_EvFOqJwLHvFfqJQLiXUe1","n":14980800}
+{"text":" manchego","start_ms":625400,"end_ms":625600,"event_id":"event_EvFOq03GVzrsfsJFw8pTe","n":15000000}
+{"text":",","start_ms":625600,"end_ms":625800,"event_id":"event_EvFOrtCnxgdUt2dXhJcZ2","n":15004800}
+{"text":" provolone","start_ms":626200,"end_ms":626400,"event_id":"event_EvFOrVVqGaCIZgLfz68b5","n":15019200}
+{"text":",","start_ms":626400,"end_ms":626600,"event_id":"event_EvFOrrw2qIWFsQBBtKOVh","n":15024000}
+{"text":" jarls","start_ms":626800,"end_ms":627000,"event_id":"event_EvFOs4N1fnPeTFqG29gbY","n":15036000}
+{"text":"berg,","start_ms":627000,"end_ms":627200,"event_id":"event_EvFOsbAXPkBGwbnft2RJd","n":15038400}
+{"text":" havarti","start_ms":627600,"end_ms":627800,"event_id":"event_EvFOt5VqjXZYfO7aQVr3c","n":15055200}
+{"text":".","start_ms":627800,"end_ms":628000,"event_id":"event_EvFOtOFXFZKMkOybDiTTB","n":15057600}
+{"text":" Bagu","start_ms":638600,"end_ms":638800,"event_id":"event_EvFP4maAWEaJlqh9fF2dz","n":15316800}
+{"text":"ette,","start_ms":638800,"end_ms":639000,"event_id":"event_EvFP4ZkmEJFQNVQUyQ3Wh","n":15324000}
+{"text":" sourd","start_ms":639200,"end_ms":639400,"event_id":"event_EvFP41gpmFDXUhxAgy8be","n":15333600}
+{"text":"ough,","start_ms":639400,"end_ms":639600,"event_id":"event_EvFP423iuslGyQNR0WHLP","n":15336000}
+{"text":" ciab","start_ms":639800,"end_ms":640000,"event_id":"event_EvFP5tUgSOokOWa41Dg5E","n":15345600}
+{"text":"atta,","start_ms":640000,"end_ms":640200,"event_id":"event_EvFP5DK058qTyUUyWedo6","n":15350400}
+{"text":" focaccia","start_ms":640600,"end_ms":640800,"event_id":"event_EvFP6JntYI8wd7WGLGmVC","n":15367200}
+{"text":",","start_ms":640800,"end_ms":641000,"event_id":"event_EvFP6KiyhEvthAuecX3yj","n":15372000}
+{"text":" brioche","start_ms":641400,"end_ms":641600,"event_id":"event_EvFP6AQMIMNLbvyucZ6rp","n":15384000}
+{"text":",","start_ms":641600,"end_ms":641800,"event_id":"event_EvFP7daIQokTdhn0EfYUR","n":15391200}
+{"text":" rye","start_ms":642200,"end_ms":642400,"event_id":"event_EvFP7JkRNheetmpF0tp0t","n":15403200}
+{"text":" bread,","start_ms":642400,"end_ms":642600,"event_id":"event_EvFP78RmTrBuUM4mXg57S","n":15408000}
+{"text":" pumper","start_ms":643000,"end_ms":643200,"event_id":"event_EvFP8w44hBi2Ilue2oc7o","n":15422400}
+{"text":"nickel","start_ms":643200,"end_ms":643400,"event_id":"event_EvFP8uW2nNIC4sDSOBcsp","n":15429600}
+{"text":",","start_ms":643400,"end_ms":643600,"event_id":"event_EvFP8vUrxsjbk4EVnEICZ","n":15432000}
+{"text":" challah","start_ms":643800,"end_ms":644000,"event_id":"event_EvFP918fQZolEsWaxxlUM","n":15441600}
+{"text":",","start_ms":644000,"end_ms":644200,"event_id":"event_EvFP9cnLaKq9VTA09lsRm","n":15446400}
+{"text":" naan,","start_ms":644400,"end_ms":644600,"event_id":"event_EvFP9rApTIjVPU4kdNbGC","n":15456000}
+{"text":" pita,","start_ms":645000,"end_ms":645200,"event_id":"event_EvFPA5NWtUzhankyICFBx","n":15470400}
+{"text":" lavash","start_ms":645600,"end_ms":645800,"event_id":"event_EvFPBSyot1uDTaAN1auQT","n":15484800}
+{"text":",","start_ms":645800,"end_ms":646000,"event_id":"event_EvFPBE6sRl5kahlDFUkTj","n":15489600}
+{"text":" tortilla,","start_ms":646200,"end_ms":646400,"event_id":"event_EvFPBTQPCq8U6lDEXzKp0","n":15499200}
+{"text":" arepa","start_ms":647200,"end_ms":647400,"event_id":"event_EvFPCjUompTB2O8KBNeWY","n":15525600}
+{"text":",","start_ms":647400,"end_ms":647600,"event_id":"event_EvFPCefkFCP7nrCxCXtpe","n":15530400}
+{"text":" injera","start_ms":648000,"end_ms":648200,"event_id":"event_EvFPDK47Ck4hCWqIGKLEB","n":15544800}
+{"text":",","start_ms":648200,"end_ms":648400,"event_id":"event_EvFPDemplUcSSjqQr8TSM","n":15547200}
+{"text":" bannock","start_ms":648600,"end_ms":648800,"event_id":"event_EvFPEp9yGK2YdMqzPjewJ","n":15559200}
+{"text":",","start_ms":648800,"end_ms":649000,"event_id":"event_EvFPE3oJRs5bpRPGZkhAz","n":15561600}
+{"text":" soda","start_ms":649200,"end_ms":649400,"event_id":"event_EvFPE7u33yD3BfzXMcTHE","n":15571200}
+{"text":" bread,","start_ms":649600,"end_ms":649800,"event_id":"event_EvFPFR0ATnzsWEsleAIhI","n":15580800}
+{"text":" bagel","start_ms":650200,"end_ms":650400,"event_id":"event_EvFPFop2Axql2oCfuLicl","n":15595200}
+{"text":",","start_ms":650400,"end_ms":650600,"event_id":"event_EvFPFEGDQQ03pT6CGwHEK","n":15600000}
+{"text":" English","start_ms":650800,"end_ms":651000,"event_id":"event_EvFPG2nGIWq1GQ6MznXAO","n":15612000}
+{"text":" muffin,","start_ms":651200,"end_ms":651400,"event_id":"event_EvFPGNjFBvlMEss5xySso","n":15619200}
+{"text":" pan","start_ms":651800,"end_ms":652000,"event_id":"event_EvFPHmGfSLf5lTMm5zjJk","n":15636000}
+{"text":"ettone","start_ms":652000,"end_ms":652200,"event_id":"event_EvFPHNt8SBtq9VJSQzJ9C","n":15640800}
+{"text":",","start_ms":652200,"end_ms":652400,"event_id":"event_EvFPHMbi0Ji7qLPA2OEto","n":15643200}
+{"text":" johnny","start_ms":652600,"end_ms":652800,"event_id":"event_EvFPIeN51zh6l1l18myEE","n":15655200}
+{"text":"cake,","start_ms":652800,"end_ms":653000,"event_id":"event_EvFPIbUpZDSTjG9wuYze5","n":15657600}
+{"text":" matzo","start_ms":653200,"end_ms":653400,"event_id":"event_EvFPIn8P78uKXc0B7tDP0","n":15669600}
+{"text":".","start_ms":653400,"end_ms":653600,"event_id":"event_EvFPI6Doud7MSYzvXY2nm","n":15672000}
+{"text":" Ant,","start_ms":663400,"end_ms":663600,"event_id":"event_EvFPS3ECcJWb7gsHAhH4R","n":15912000}
+{"text":" bee,","start_ms":663800,"end_ms":664000,"event_id":"event_EvFPToPlfkzYDFUTxQ2qh","n":15921600}
+{"text":" wasp","start_ms":664400,"end_ms":664600,"event_id":"event_EvFPTgvDTvoNVuCbM5Oxd","n":15936000}
+{"text":",","start_ms":664600,"end_ms":664800,"event_id":"event_EvFPUXNeVmyfhu8sQUSLW","n":15940800}
+{"text":" butterfly,","start_ms":665000,"end_ms":665200,"event_id":"event_EvFPUCVKOjS0TmElWMiEa","n":15950400}
+{"text":" moth,","start_ms":665600,"end_ms":665800,"event_id":"event_EvFPV7mrcokX5JzuuWIbj","n":15964800}
+{"text":" beetle","start_ms":666200,"end_ms":666400,"event_id":"event_EvFPVJvKj8wiqkvzK5U6X","n":15979200}
+{"text":",","start_ms":666400,"end_ms":666600,"event_id":"event_EvFPV5do4d41Q4s5fihfa","n":15984000}
+{"text":" ladybug","start_ms":666600,"end_ms":666800,"event_id":"event_EvFPWco29MMdDhSSG5ehp","n":15988800}
+{"text":",","start_ms":666800,"end_ms":667000,"event_id":"event_EvFPWWePBJ7qYFqheBOhS","n":15993600}
+{"text":" dragonfly","start_ms":667400,"end_ms":667600,"event_id":"event_EvFPWEJWMw3FzpJBrfAZF","n":16008000}
+{"text":",","start_ms":667600,"end_ms":667800,"event_id":"event_EvFPXgKfxMPcnrtzMVDCk","n":16012800}
+{"text":" damself","start_ms":668200,"end_ms":668400,"event_id":"event_EvFPXz010LAOuExf7rMPf","n":16027200}
+{"text":"ly,","start_ms":668400,"end_ms":668600,"event_id":"event_EvFPXgORqynkSYtQHFDBk","n":16032000}
+{"text":" grasshopper","start_ms":669200,"end_ms":669400,"event_id":"event_EvFPYaFR6Lr8ZEkaAkWgm","n":16051200}
+{"text":",","start_ms":669400,"end_ms":669600,"event_id":"event_EvFPYZLnniDqpgKWydLWA","n":16056000}
+{"text":" cricket,","start_ms":670000,"end_ms":670200,"event_id":"event_EvFPZMAjp5RaG6iIZuhPF","n":16070400}
+{"text":" cockroach","start_ms":670800,"end_ms":671000,"event_id":"event_EvFPaEacluX3C0R9nw5C7","n":16089600}
+{"text":",","start_ms":671000,"end_ms":671200,"event_id":"event_EvFPaHOMG1R3kREIabGV6","n":16094400}
+{"text":" termite,","start_ms":671600,"end_ms":671800,"event_id":"event_EvFPbiZz1oGUMCCqsbPfN","n":16108800}
+{"text":" praying","start_ms":672200,"end_ms":672400,"event_id":"event_EvFPbQ6iHkWG8nhO4TGxX","n":16123200}
+{"text":" mantis","start_ms":672600,"end_ms":672800,"event_id":"event_EvFPcmTQRXt0yxFOh63J9","n":16132800}
+{"text":",","start_ms":672800,"end_ms":673000,"event_id":"event_EvFPcuZWclV4F5TtxuqEI","n":16137600}
+{"text":" earwig","start_ms":673200,"end_ms":673400,"event_id":"event_EvFPc2alZad852sID6byl","n":16147200}
+{"text":",","start_ms":673400,"end_ms":673600,"event_id":"event_EvFPcJSM4gWld3LtV3pRy","n":16152000}
+{"text":" silverfish","start_ms":673800,"end_ms":674000,"event_id":"event_EvFPdXL4OA2fQsWGgawdk","n":16161600}
+{"text":",","start_ms":674000,"end_ms":674200,"event_id":"event_EvFPdBltuWcoIbuYrydbb","n":16166400}
+{"text":" flea,","start_ms":674800,"end_ms":675000,"event_id":"event_EvFPeduH0SpicoLoSl1Uu","n":16185600}
+{"text":" louse","start_ms":675400,"end_ms":675600,"event_id":"event_EvFPexXANoyykOY9wKLYG","n":16200000}
+{"text":",","start_ms":675600,"end_ms":675800,"event_id":"event_EvFPfGr0bW4ZsehycP25o","n":16204800}
+{"text":" aphid","start_ms":676000,"end_ms":676200,"event_id":"event_EvFPf0SHG38OP9BUtcEFb","n":16214400}
+{"text":",","start_ms":676200,"end_ms":676400,"event_id":"event_EvFPfA1RiEC8csIXyELcV","n":16219200}
+{"text":" cicada","start_ms":676600,"end_ms":676800,"event_id":"event_EvFPgQvfYknbFBauQWCAN","n":16228800}
+{"text":",","start_ms":676800,"end_ms":677000,"event_id":"event_EvFPgTGOlQv59bEOgvBwK","n":16233600}
+{"text":" lanternfly","start_ms":677400,"end_ms":677600,"event_id":"event_EvFPgDhi7xmEEmJeKCs2O","n":16248000}
+{"text":",","start_ms":677600,"end_ms":677800,"event_id":"event_EvFPh3VEIBIySDghMI2TF","n":16252800}
+{"text":" firefly","start_ms":678400,"end_ms":678600,"event_id":"event_EvFPhHjZtiLReKWUtapaH","n":16272000}
+{"text":".","start_ms":678600,"end_ms":678800,"event_id":"event_EvFPi1wJjh2UGZp6ABj1O","n":16276800}
+{"text":" Crocod","start_ms":689200,"end_ms":689400,"event_id":"event_EvFPs1eMNdoZoX9yhYNAR","n":16531200}
+{"text":"ile,","start_ms":689400,"end_ms":689600,"event_id":"event_EvFPsRFDiFV0aYiZo5N25","n":16536000}
+{"text":" alligator","start_ms":689800,"end_ms":690000,"event_id":"event_EvFPtZqTB3MQC3nZlH3O2","n":16545600}
+{"text":",","start_ms":690000,"end_ms":690200,"event_id":"event_EvFPtyBr5DLEmdYymGxTV","n":16550400}
+{"text":" caiman","start_ms":690400,"end_ms":690600,"event_id":"event_EvFPt9hdeB5LeJv1yiget","n":16560000}
+{"text":",","start_ms":690600,"end_ms":690800,"event_id":"event_EvFPuXr1Aisk2Vn666jFt","n":16564800}
+{"text":" gharial","start_ms":691000,"end_ms":691200,"event_id":"event_EvFPuY61pK3x776bUUlyP","n":16574400}
+{"text":",","start_ms":691200,"end_ms":691400,"event_id":"event_EvFPuYUAT2Z9fyR2fKNTk","n":16579200}
+{"text":" Komodo","start_ms":691800,"end_ms":692000,"event_id":"event_EvFPv88z4JzRqQsws3R1b","n":16591200}
+{"text":" dragon,","start_ms":692200,"end_ms":692400,"event_id":"event_EvFPvmnELjJdcKBisXNTc","n":16600800}
+{"text":" green","start_ms":692800,"end_ms":693000,"event_id":"event_EvFPwzdpghb9cZzjLPjw5","n":16615200}
+{"text":" igu","start_ms":693200,"end_ms":693400,"event_id":"event_EvFPwTrVlbzTDM00qBmSr","n":16627200}
+{"text":"ana,","start_ms":693400,"end_ms":693600,"event_id":"event_EvFPwFh7DjJbnG5JxLCEK","n":16629600}
+{"text":" chameleon","start_ms":693800,"end_ms":694000,"event_id":"event_EvFPxQGPAR36df15HPIHz","n":16641600}
+{"text":",","start_ms":694000,"end_ms":694200,"event_id":"event_EvFPx7yPWpuPl19s09GrZ","n":16644000}
+{"text":" gecko","start_ms":694600,"end_ms":694800,"event_id":"event_EvFPyirl8OdAW5MRsTiOA","n":16660800}
+{"text":",","start_ms":694800,"end_ms":695000,"event_id":"event_EvFPy77osYPH7T0VX9vLh","n":16663200}
+{"text":" anole","start_ms":695400,"end_ms":695600,"event_id":"event_EvFPyjH5BUm3XAzXqkSFK","n":16680000}
+{"text":",","start_ms":695600,"end_ms":695800,"event_id":"event_EvFPzGoigsiMYZZ1H908X","n":16682400}
+{"text":" monitor","start_ms":696000,"end_ms":696200,"event_id":"event_EvFPz9HgD5eIKqegmp7fz","n":16694400}
+{"text":" lizard","start_ms":696400,"end_ms":696600,"event_id":"event_EvFPzE4UZTwmMianDdUhP","n":16704000}
+{"text":",","start_ms":696600,"end_ms":696800,"event_id":"event_EvFQ0wDM4uhvbGpNV2YrV","n":16708800}
+{"text":" skink","start_ms":697200,"end_ms":697400,"event_id":"event_EvFQ0mwUZATzZyvANmQ2M","n":16723200}
+{"text":",","start_ms":697400,"end_ms":697600,"event_id":"event_EvFQ0kHO04o5lPP2aN91r","n":16728000}
+{"text":" gila","start_ms":697800,"end_ms":698000,"event_id":"event_EvFQ1AzREHBIKnsNamQhe","n":16737600}
+{"text":" monster,","start_ms":698000,"end_ms":698200,"event_id":"event_EvFQ1kQ2x5EuJZqkobW3H","n":16740000}
+{"text":" snapping","start_ms":698800,"end_ms":699000,"event_id":"event_EvFQ2ueLdjYdCgs1Cfaha","n":16759200}
+{"text":" turtle,","start_ms":699200,"end_ms":699400,"event_id":"event_EvFQ2N7IqRPb9gdmvxPXB","n":16768800}
+{"text":" sea","start_ms":699800,"end_ms":700000,"event_id":"event_EvFQ3mEJ8wAGrdPYru1pK","n":16785600}
+{"text":" turtle,","start_ms":700000,"end_ms":700200,"event_id":"event_EvFQ3Zk1DwfLiGiAe38aI","n":16788000}
+{"text":" tortoise","start_ms":700600,"end_ms":700800,"event_id":"event_EvFQ4MeC7P3uIZ8LFvapf","n":16804800}
+{"text":",","start_ms":700800,"end_ms":701000,"event_id":"event_EvFQ49jIe1Bgd2erjAbEP","n":16807200}
+{"text":" terrapin","start_ms":701400,"end_ms":701600,"event_id":"event_EvFQ4hSbyELYTTyM02G7i","n":16824000}
+{"text":",","start_ms":701600,"end_ms":701800,"event_id":"event_EvFQ44qo7HX4l38K4rKYK","n":16826400}
+{"text":" python,","start_ms":702400,"end_ms":702600,"event_id":"event_EvFQ5bJsJ8cfr3dhZCQKn","n":16845600}
+{"text":" boa","start_ms":703200,"end_ms":703400,"event_id":"event_EvFQ6oSEsyrkjqM5rjnYF","n":16867200}
+{"text":" constrict","start_ms":703400,"end_ms":703600,"event_id":"event_EvFQ6G20ugbo8E8LDWI8J","n":16872000}
+{"text":"or,","start_ms":703600,"end_ms":703800,"event_id":"event_EvFQ6qya2IWJQZ7YrKIRS","n":16874400}
+{"text":" king","start_ms":704200,"end_ms":704400,"event_id":"event_EvFQ7Kc0zP08XrAM9byV0","n":16888800}
+{"text":" cobra,","start_ms":704600,"end_ms":704800,"event_id":"event_EvFQ8GKw4geqbKUSViGUF","n":16900800}
+{"text":" rattles","start_ms":705000,"end_ms":705200,"event_id":"event_EvFQ8eq14LAMSymEFTHiZ","n":16910400}
+{"text":"nake,","start_ms":705200,"end_ms":705400,"event_id":"event_EvFQ8cu1eGJYpDXniLDDx","n":16912800}
+{"text":" viper","start_ms":706000,"end_ms":706200,"event_id":"event_EvFQ9VqWqiGMVDwjHFQ1q","n":16934400}
+{"text":",","start_ms":706200,"end_ms":706400,"event_id":"event_EvFQ9aKAPtrpLOLFQYzMj","n":16939200}
+{"text":" sea","start_ms":707600,"end_ms":707800,"event_id":"event_EvFQBRya40OaEd3QPifls","n":16970400}
+{"text":" krait","start_ms":708000,"end_ms":708200,"event_id":"event_EvFQBMaQld2ZXrBEX7oEf","n":16982400}
+{"text":".","start_ms":708200,"end_ms":708400,"event_id":"event_EvFQBvZ0w4ruPDqCsX298","n":16987200}
+{"text":" Lion,","start_ms":719800,"end_ms":720000,"event_id":"event_EvFQN7G6Gb4anCQhb1KVr","n":17263200}
+{"text":" elephant,","start_ms":720400,"end_ms":720600,"event_id":"event_EvFQNAheaHGam74s8hPc1","n":17277600}
+{"text":" leopard,","start_ms":721000,"end_ms":721200,"event_id":"event_EvFQOdIpWpOmnEcBldZfh","n":17294400}
+{"text":" cheet","start_ms":721600,"end_ms":721800,"event_id":"event_EvFQPxkvfQl5m2hopITiX","n":17308800}
+{"text":"ah,","start_ms":721800,"end_ms":722000,"event_id":"event_EvFQPJ8y7xBrK58Rc1Dnr","n":17311200}
+{"text":" giraffe","start_ms":722200,"end_ms":722400,"event_id":"event_EvFQPRZ0IpN9BM5Q102tc","n":17323200}
+{"text":",","start_ms":722400,"end_ms":722600,"event_id":"event_EvFQPeL6VZ95iWDaDiVAR","n":17325600}
+{"text":" zebra,","start_ms":723000,"end_ms":723200,"event_id":"event_EvFQQm7V1PuK3JMM6dV90","n":17342400}
+{"text":" rhinoc","start_ms":723600,"end_ms":723800,"event_id":"event_EvFQRx10bme1vByg7h4fJ","n":17356800}
+{"text":"eros,","start_ms":723800,"end_ms":724000,"event_id":"event_EvFQR80PJgQiFlC8VJE89","n":17359200}
+{"text":" hippopot","start_ms":724600,"end_ms":724800,"event_id":"event_EvFQSQkEKCyVTuQVELTAm","n":17380800}
+{"text":"amus,","start_ms":724800,"end_ms":725000,"event_id":"event_EvFQS7kE0Zuj7uLJvgiiw","n":17385600}
+{"text":" African","start_ms":725400,"end_ms":725600,"event_id":"event_EvFQSW4wuJ2fclbF9ZR6k","n":17397600}
+{"text":" buffalo,","start_ms":726000,"end_ms":726200,"event_id":"event_EvFQTlamDHd0aBphTeS2v","n":17412000}
+{"text":" hyena","start_ms":726600,"end_ms":726800,"event_id":"event_EvFQUZNogq9ShyHp0etmb","n":17428800}
+{"text":",","start_ms":726800,"end_ms":727000,"event_id":"event_EvFQUC5IjmR9hxs4pIfI8","n":17436000}
+{"text":" wildebe","start_ms":727200,"end_ms":727400,"event_id":"event_EvFQUEUhNdvxb7yxCuW1n","n":17443200}
+{"text":"est,","start_ms":727400,"end_ms":727600,"event_id":"event_EvFQUFiYc1LGqnWUmUgAX","n":17445600}
+{"text":" warth","start_ms":728200,"end_ms":728400,"event_id":"event_EvFQVAAi3HpYMjKjDsO37","n":17467200}
+{"text":"og,","start_ms":728400,"end_ms":728600,"event_id":"event_EvFQVn9EZPKL1MIYeIE54","n":17469600}
+{"text":" baboon","start_ms":729000,"end_ms":729200,"event_id":"event_EvFQW5pHuQ96eimr1M6Z3","n":17486400}
+{"text":",","start_ms":729200,"end_ms":729400,"event_id":"event_EvFQWTDlysmQV78YZQvPL","n":17488800}
+{"text":" gorilla","start_ms":729800,"end_ms":730000,"event_id":"event_EvFQXnH79snYSIpB8Q6eF","n":17505600}
+{"text":",","start_ms":730000,"end_ms":730200,"event_id":"event_EvFQX3wTMLPt7rByKCLMs","n":17510400}
+{"text":" chimpanze","start_ms":730400,"end_ms":730600,"event_id":"event_EvFQXZzBoqQnaqjZMpZ9y","n":17520000}
+{"text":"e,","start_ms":730600,"end_ms":730800,"event_id":"event_EvFQYIiRONKhA4MYyYURS","n":17524800}
+{"text":" ostrich","start_ms":731200,"end_ms":731400,"event_id":"event_EvFQYCP2BpnGw4B4lFWNJ","n":17539200}
+{"text":",","start_ms":731400,"end_ms":731600,"event_id":"event_EvFQYF2OsWvPa41W1a7LT","n":17544000}
+{"text":" serval","start_ms":733200,"end_ms":733400,"event_id":"event_EvFQakym758H1r0U51EJY","n":17587200}
+{"text":",","start_ms":733400,"end_ms":733600,"event_id":"event_EvFQa04sXCJAUs8mqAPdJ","n":17589600}
+{"text":" jackal","start_ms":733800,"end_ms":734000,"event_id":"event_EvFQbLqRjeejfLkUhOcqP","n":17601600}
+{"text":",","start_ms":734000,"end_ms":734200,"event_id":"event_EvFQb5tB89r7p2188YlTW","n":17606400}
+{"text":" meerkat","start_ms":734800,"end_ms":735000,"event_id":"event_EvFQcccT3bdRSITr5d6lv","n":17625600}
+{"text":",","start_ms":735000,"end_ms":735200,"event_id":"event_EvFQcQGJAsMpTgPSWP7o9","n":17628000}
+{"text":" okapi","start_ms":735600,"end_ms":735800,"event_id":"event_EvFQdSF6jbuO8p8jqh2ce","n":17644800}
+{"text":",","start_ms":735800,"end_ms":736000,"event_id":"event_EvFQdEwII8EhRP782Cc9b","n":17649600}
+{"text":" pangolin","start_ms":736400,"end_ms":736600,"event_id":"event_EvFQdQEOn11RYPDSlgHz7","n":17664000}
+{"text":".","start_ms":736600,"end_ms":736800,"event_id":"event_EvFQeJfx1EH2ynykaBPSf","n":17668800}
+{"text":" Orion,","start_ms":747800,"end_ms":748000,"event_id":"event_EvFQpXBcRpk4XKSwEGvvk","n":17937600}
+{"text":" Ursa","start_ms":748400,"end_ms":748600,"event_id":"event_EvFQpFOpwSsV4Ogxj6emP","n":17949600}
+{"text":" Major,","start_ms":748800,"end_ms":749000,"event_id":"event_EvFQqmgwho8h5bF6q7pcK","n":17961600}
+{"text":" Ursa","start_ms":749400,"end_ms":749600,"event_id":"event_EvFQqS7l4eiFAlrCLlJv3","n":17976000}
+{"text":" Minor,","start_ms":749600,"end_ms":749800,"event_id":"event_EvFQruUlKCoEgVKuRhevX","n":17980800}
+{"text":" Cassio","start_ms":750200,"end_ms":750400,"event_id":"event_EvFQrj2gheETrHWHf95QE","n":17995200}
+{"text":"peia","start_ms":750400,"end_ms":750600,"event_id":"event_EvFQrTU2y2wTiVdQD6GdH","n":18000000}
+{"text":",","start_ms":750600,"end_ms":750800,"event_id":"event_EvFQsEcBDAxhprra1A2Wo","n":18002400}
+{"text":" Androm","start_ms":751200,"end_ms":751400,"event_id":"event_EvFQs4ByNNk8b9nqmLmfB","n":18019200}
+{"text":"eda,","start_ms":751400,"end_ms":751600,"event_id":"event_EvFQsp64UUX3s5Wnf4uhv","n":18021600}
+{"text":" Pegasus,","start_ms":752000,"end_ms":752200,"event_id":"event_EvFQtIpk1SkmcgkpR4nKr","n":18036000}
+{"text":" Cygn","start_ms":752600,"end_ms":752800,"event_id":"event_EvFQuaKfMZ6cVBcs1DsUR","n":18052800}
+{"text":"us,","start_ms":752800,"end_ms":753000,"event_id":"event_EvFQuhPBnZOUwR0zkZeYI","n":18055200}
+{"text":" Lyra","start_ms":753400,"end_ms":753600,"event_id":"event_EvFQup16sgvqKMy8UV4hQ","n":18072000}
+{"text":",","start_ms":753600,"end_ms":753800,"event_id":"event_EvFQvqco9WnOz1jZZjdCD","n":18076800}
+{"text":" Aquila","start_ms":754000,"end_ms":754200,"event_id":"event_EvFQv8cxmbLMxILGnAB95","n":18086400}
+{"text":",","start_ms":754200,"end_ms":754400,"event_id":"event_EvFQvj8OhBqSyQzv0pZhO","n":18091200}
+{"text":" Taurus,","start_ms":754600,"end_ms":754800,"event_id":"event_EvFQwyKXUuLCqjkoCEXT6","n":18098400}
+{"text":" Gemini,","start_ms":755200,"end_ms":755400,"event_id":"event_EvFQwQIuCIzL7FmaU410T","n":18112800}
+{"text":" Cancer,","start_ms":756000,"end_ms":756200,"event_id":"event_EvFQxC456lSG2k3JOeUVH","n":18134400}
+{"text":" Leo,","start_ms":756600,"end_ms":756800,"event_id":"event_EvFQyxrBWAc0AIMSOsjil","n":18146400}
+{"text":" Virgo,","start_ms":757200,"end_ms":757400,"event_id":"event_EvFQylHA74pShcxq6tisZ","n":18160800}
+{"text":" Libra,","start_ms":757800,"end_ms":758000,"event_id":"event_EvFQz1REjVXlFathIDBvP","n":18177600}
+{"text":" Scor","start_ms":758400,"end_ms":758600,"event_id":"event_EvFQz2mH0XKY48YZ2DfIW","n":18192000}
+{"text":"pius","start_ms":758600,"end_ms":758800,"event_id":"event_EvFR0Utstn0DGcsEhYU9h","n":18196800}
+{"text":",","start_ms":758800,"end_ms":759000,"event_id":"event_EvFR0r03uQ8pFUun3KC1S","n":18201600}
+{"text":" Sagittarius,","start_ms":759200,"end_ms":759400,"event_id":"event_EvFR0n79MGXKezwv4irTn","n":18208800}
+{"text":" Capricornus","start_ms":760000,"end_ms":760200,"event_id":"event_EvFR1efpOKI66HAliXKIz","n":18230400}
+{"text":",","start_ms":760200,"end_ms":760400,"event_id":"event_EvFR1Lb71mQOnef7RwUet","n":18232800}
+{"text":" Aquarius,","start_ms":761000,"end_ms":761200,"event_id":"event_EvFR2hrk6BDfznNaNKAMy","n":18254400}
+{"text":" Pisces,","start_ms":761800,"end_ms":762000,"event_id":"event_EvFR3QNtaC0HK77oEbD3w","n":18271200}
+{"text":" Canis","start_ms":762800,"end_ms":763000,"event_id":"event_EvFR4X4nmRgy3BQr6WXPe","n":18295200}
+{"text":" Major,","start_ms":763200,"end_ms":763400,"event_id":"event_EvFR4wywMXWJarCNrCukZ","n":18304800}
+{"text":" Canis","start_ms":763800,"end_ms":764000,"event_id":"event_EvFR5YehTJWkuXA8OS3vd","n":18321600}
+{"text":" Minor,","start_ms":764200,"end_ms":764400,"event_id":"event_EvFR5JwllUiBLoG1KMrKO","n":18328800}
+{"text":" Centaurus","start_ms":765200,"end_ms":765400,"event_id":"event_EvFR6wYsEYhhjAA3KzB4H","n":18355200}
+{"text":".","start_ms":765400,"end_ms":765600,"event_id":"event_EvFR6zfDaRsHwJLFX3EnU","n":18357600}
+{"text":" English,","start_ms":776400,"end_ms":776600,"event_id":"event_EvFRH5agXIvhdvmPns42Q","n":18621600}
+{"text":" Spanish,","start_ms":777200,"end_ms":777400,"event_id":"event_EvFRIrFbGPV7kxYyeCdz5","n":18640800}
+{"text":" Mandarin,","start_ms":777800,"end_ms":778000,"event_id":"event_EvFRJ9NJOvk5VBnnqku7W","n":18657600}
+{"text":" Hindi,","start_ms":778600,"end_ms":778800,"event_id":"event_EvFRK2JtsricFPUu6l29w","n":18674400}
+{"text":" Arabic,","start_ms":779200,"end_ms":779400,"event_id":"event_EvFRK2sEklmZUUlcuBFcE","n":18688800}
+{"text":" Bengali,","start_ms":779800,"end_ms":780000,"event_id":"event_EvFRLicXuaHyypMXXTezA","n":18705600}
+{"text":" Portuguese,","start_ms":780400,"end_ms":780600,"event_id":"event_EvFRLp0Q5bIkEjMrG4xiO","n":18717600}
+{"text":" Russian,","start_ms":781400,"end_ms":781600,"event_id":"event_EvFRMVl5ovSel04NxOaLG","n":18741600}
+{"text":" Japanese,","start_ms":782000,"end_ms":782200,"event_id":"event_EvFRN3FwYSBe0TFJJgXIx","n":18756000}
+{"text":" Punjabi,","start_ms":782800,"end_ms":783000,"event_id":"event_EvFRO2aPnZP4zyqV7dV0C","n":18775200}
+{"text":" German,","start_ms":783600,"end_ms":783800,"event_id":"event_EvFRPoY31TmpaqNyftjjw","n":18794400}
+{"text":" Javan","start_ms":784200,"end_ms":784400,"event_id":"event_EvFRPifWGIgHML903gjQv","n":18811200}
+{"text":"ese,","start_ms":784400,"end_ms":784600,"event_id":"event_EvFRP7a7O1u8CsRu2VtRf","n":18813600}
+{"text":" Korean,","start_ms":785000,"end_ms":785200,"event_id":"event_EvFRQveEfVJprQHEz8fff","n":18828000}
+{"text":" French,","start_ms":785800,"end_ms":786000,"event_id":"event_EvFRRHndEDPHKQgphi5Ww","n":18847200}
+{"text":" Telugu,","start_ms":786400,"end_ms":786600,"event_id":"event_EvFRRflplz8PdNZUasVHI","n":18861600}
+{"text":" Marathi,","start_ms":787000,"end_ms":787200,"event_id":"event_EvFRSD3GJkUfqYgywFXin","n":18876000}
+{"text":" Tamil,","start_ms":788000,"end_ms":788200,"event_id":"event_EvFRT6vwnCsvQnPKhSiyp","n":18900000}
+{"text":" Urdu,","start_ms":788600,"end_ms":788800,"event_id":"event_EvFRUTN3YFQZSXQk3HjlN","n":18914400}
+{"text":" Italian,","start_ms":789200,"end_ms":789400,"event_id":"event_EvFRUgIReWGRHy8DRBWyW","n":18931200}
+{"text":" Turkish,","start_ms":789800,"end_ms":790000,"event_id":"event_EvFRVtng8UM8J1QTp9Ofa","n":18943200}
+{"text":" Vietnamese.","start_ms":790600,"end_ms":790800,"event_id":"event_EvFRWxojwTJHZycsXWpW2","n":18964800}
+{"text":" California,","start_ms":802000,"end_ms":802200,"event_id":"event_EvFRhYDwN0ahhII7F77Mv","n":19238400}
+{"text":" Texas,","start_ms":802800,"end_ms":803000,"event_id":"event_EvFRimt8uCpeBWZHAa3iD","n":19257600}
+{"text":" Florida,","start_ms":803400,"end_ms":803600,"event_id":"event_EvFRi1X7rJTVhdaT7JTSY","n":19272000}
+{"text":" New","start_ms":804200,"end_ms":804400,"event_id":"event_EvFRjzWmh2j1jeG1Tmped","n":19291200}
+{"text":" York,","start_ms":804400,"end_ms":804600,"event_id":"event_EvFRjVnNVObbOwn7wjhBw","n":19296000}
+{"text":" Illinois,","start_ms":804800,"end_ms":805000,"event_id":"event_EvFRk6JjLhcMIgwM5EjqW","n":19305600}
+{"text":" Pennsylvania,","start_ms":805400,"end_ms":805600,"event_id":"event_EvFRkoxQbPOv799mZajYP","n":19317600}
+{"text":" Ohio,","start_ms":806400,"end_ms":806600,"event_id":"event_EvFRldpl7lM2zrREcv42q","n":19341600}
+{"text":" Georgia,","start_ms":807200,"end_ms":807400,"event_id":"event_EvFRmHDE6v3kmtMrcSOTW","n":19360800}
+{"text":" North","start_ms":808000,"end_ms":808200,"event_id":"event_EvFRn9qlTdMvojVLZGw2K","n":19382400}
+{"text":" Carolina,","start_ms":808200,"end_ms":808400,"event_id":"event_EvFRng1uMnEeRZh9fU9lE","n":19384800}
+{"text":" Michigan,","start_ms":809000,"end_ms":809200,"event_id":"event_EvFRojaAKKIVb0NRqW8E8","n":19404000}
+{"text":" New","start_ms":809800,"end_ms":810000,"event_id":"event_EvFRpsOtM09Y7IDrlJm66","n":19425600}
+{"text":" Jersey,","start_ms":810000,"end_ms":810200,"event_id":"event_EvFRpV0CvR4EKuPv6McYU","n":19428000}
+{"text":" Virginia,","start_ms":810600,"end_ms":810800,"event_id":"event_EvFRqVuX1zrmkP2mLTwOz","n":19442400}
+{"text":" Washington,","start_ms":811400,"end_ms":811600,"event_id":"event_EvFRq3YdmYwn8v6zEymX0","n":19464000}
+{"text":" Arizona,","start_ms":812200,"end_ms":812400,"event_id":"event_EvFRrdBzQrjBiRhG3EGdx","n":19480800}
+{"text":" Massachusetts,","start_ms":812800,"end_ms":813000,"event_id":"event_EvFRsCMvoicBQYESSTOcX","n":19497600}
+{"text":" Tennessee,","start_ms":813800,"end_ms":814000,"event_id":"event_EvFRtvlTW7HFkREqS38BI","n":19519200}
+{"text":" Indiana,","start_ms":814600,"end_ms":814800,"event_id":"event_EvFRuu0nVsGKmsiGjgPjn","n":19540800}
+{"text":" Missouri,","start_ms":815400,"end_ms":815600,"event_id":"event_EvFRuZm6GUj6EORXlz8qT","n":19557600}
+{"text":" Wisconsin,","start_ms":816200,"end_ms":816400,"event_id":"event_EvFRv4P8xVJD66Jv2FPtf","n":19576800}
+{"text":" Colorado,","start_ms":817000,"end_ms":817200,"event_id":"event_EvFRw9QiBp2i6FKxSV9Ss","n":19598400}
+{"text":" Minnesota.","start_ms":817800,"end_ms":818000,"event_id":"event_EvFRxyFSRxYn135GPX5vW","n":19615200}
+{"text":" Zeus,","start_ms":829600,"end_ms":829800,"event_id":"event_EvFS8mEPVsGh1Ysm4OR8Z","n":19891200}
+{"text":" Hera,","start_ms":830000,"end_ms":830200,"event_id":"event_EvFS9xEUyUGQaXb13XeH9","n":19900800}
+{"text":" Poseidon","start_ms":830600,"end_ms":830800,"event_id":"event_EvFS96eBhsYGwlytIb1Rh","n":19917600}
+{"text":",","start_ms":830800,"end_ms":831000,"event_id":"event_EvFS9yMDYQPiM6eNRqzBD","n":19920000}
+{"text":" Demeter","start_ms":831400,"end_ms":831600,"event_id":"event_EvFSAlPcz2qRJsnQPZhN2","n":19936800}
+{"text":",","start_ms":831600,"end_ms":831800,"event_id":"event_EvFSAPv6k6kmKj8hgU6Xu","n":19939200}
+{"text":" Athena,","start_ms":832000,"end_ms":832200,"event_id":"event_EvFSBBpPP4VaDEE91DO8J","n":19948800}
+{"text":" Apollo,","start_ms":832600,"end_ms":832800,"event_id":"event_EvFSB43A08mrSyUfYJtSz","n":19963200}
+{"text":" Artemis,","start_ms":833200,"end_ms":833400,"event_id":"event_EvFSCVw75dqqVBekpjZdI","n":19977600}
+{"text":" Ares","start_ms":834000,"end_ms":834200,"event_id":"event_EvFSDPfUK1OSrEO3rQ1L7","n":19996800}
+{"text":",","start_ms":834200,"end_ms":834400,"event_id":"event_EvFSDV4tPWwo1O8kmPZjl","n":20001600}
+{"text":" Hepha","start_ms":834800,"end_ms":835000,"event_id":"event_EvFSDDji5fKO9PcjhyMON","n":20011200}
+{"text":"estus","start_ms":835000,"end_ms":835200,"event_id":"event_EvFSDXB4t0PG33Vs16V6z","n":20016000}
+{"text":",","start_ms":835200,"end_ms":835400,"event_id":"event_EvFSD7sfK1ceWvzCmRnrL","n":20018400}
+{"text":" Aphrod","start_ms":835800,"end_ms":836000,"event_id":"event_EvFSElryiaMJK8TUxvjZa","n":20028000}
+{"text":"ite,","start_ms":836000,"end_ms":836200,"event_id":"event_EvFSEH9gkPCUtRtObHuwe","n":20032800}
+{"text":" Hermes,","start_ms":836800,"end_ms":837000,"event_id":"event_EvFSFPAwcp20nrr5XfMlZ","n":20052000}
+{"text":" Dionys","start_ms":837400,"end_ms":837600,"event_id":"event_EvFSFiwaGFPFznuF2iLln","n":20066400}
+{"text":"us,","start_ms":837600,"end_ms":837800,"event_id":"event_EvFSGdROrCE8jGTOt7P07","n":20071200}
+{"text":" Hest","start_ms":838400,"end_ms":838600,"event_id":"event_EvFSGNQHdYBWWJnf5TRFF","n":20090400}
+{"text":"ia,","start_ms":838600,"end_ms":838800,"event_id":"event_EvFSHvUToaKxwY9R6Mkon","n":20095200}
+{"text":" Hades","start_ms":839200,"end_ms":839400,"event_id":"event_EvFSHdz1Cr1TpxkZNsHTN","n":20109600}
+{"text":",","start_ms":839400,"end_ms":839600,"event_id":"event_EvFSHWXwiPqloRjTb3wml","n":20114400}
+{"text":" Persephone","start_ms":840000,"end_ms":840200,"event_id":"event_EvFSIURW59E2WTDjQLxgt","n":20128800}
+{"text":",","start_ms":840200,"end_ms":840400,"event_id":"event_EvFSIICe6PHrz6HZFJyF2","n":20133600}
+{"text":" Eros","start_ms":840800,"end_ms":841000,"event_id":"event_EvFSJgQ7IwV551bRdGIiJ","n":20148000}
+{"text":",","start_ms":841000,"end_ms":841200,"event_id":"event_EvFSJh0FEhh9bHX0p19AR","n":20152800}
+{"text":" Nike,","start_ms":841600,"end_ms":841800,"event_id":"event_EvFSKbWOpGENYlDglXfQW","n":20164800}
+{"text":" Nemesis","start_ms":842200,"end_ms":842400,"event_id":"event_EvFSKnygZIX8ABAXNwmeP","n":20181600}
+{"text":",","start_ms":842400,"end_ms":842600,"event_id":"event_EvFSK1AluWbIzON8RYDlf","n":20186400}
+{"text":" Pan,","start_ms":843000,"end_ms":843200,"event_id":"event_EvFSLwoCj7KxTPkhqSQz5","n":20200800}
+{"text":" Helios","start_ms":843400,"end_ms":843600,"event_id":"event_EvFSL7MQcCAzNZQgyyzHF","n":20210400}
+{"text":",","start_ms":843600,"end_ms":843800,"event_id":"event_EvFSMpVyVRG97aYDjjfmz","n":20215200}
+{"text":" Selene","start_ms":844000,"end_ms":844200,"event_id":"event_EvFSMjuSbZlThZVdFXE0C","n":20224800}
+{"text":".","start_ms":844200,"end_ms":844400,"event_id":"event_EvFSMPyO5zve94RnCxsDO","n":20229600}
+{"text":" Python,","start_ms":855400,"end_ms":855600,"event_id":"event_EvFSXbNsRF7Ins6vbP3l5","n":20498400}
+{"text":" Java,","start_ms":855800,"end_ms":856000,"event_id":"event_EvFSYUG785N7Li8oOTIOs","n":20508000}
+{"text":" C,","start_ms":856400,"end_ms":856600,"event_id":"event_EvFSYQ2MJOmQKPc8nBNkL","n":20522400}
+{"text":" C","start_ms":857000,"end_ms":857200,"event_id":"event_EvFSZnDzDpAIfTmTBG7tH","n":20536800}
+{"text":" plus","start_ms":857200,"end_ms":857400,"event_id":"event_EvFSZ1Gx6axLjRVZGE9Vh","n":20541600}
+{"text":" plus,","start_ms":857600,"end_ms":857800,"event_id":"event_EvFSaNY9VdlLkBZK2A4V5","n":20551200}
+{"text":" C","start_ms":858000,"end_ms":858200,"event_id":"event_EvFSanKfwf3w2mGCZJM7k","n":20560800}
+{"text":" sharp,","start_ms":858400,"end_ms":858600,"event_id":"event_EvFSa5Yc6xpyjSpDbxaxa","n":20570400}
+{"text":" JavaScript","start_ms":858800,"end_ms":859000,"event_id":"event_EvFSbprTDaE5wMQUGk9QD","n":20580000}
+{"text":",","start_ms":859000,"end_ms":859200,"event_id":"event_EvFSb0hSWHHmxLHvu8pwS","n":20584800}
+{"text":" TypeScript","start_ms":859800,"end_ms":860000,"event_id":"event_EvFScgutumLOY5DZEzLGS","n":20604000}
+{"text":",","start_ms":860000,"end_ms":860200,"event_id":"event_EvFSc5W0av5jDm8tHx7zk","n":20608800}
+{"text":" Ruby,","start_ms":860600,"end_ms":860800,"event_id":"event_EvFSdZgimlDACnNL9yVwE","n":20623200}
+{"text":" PHP,","start_ms":861200,"end_ms":861400,"event_id":"event_EvFSdxRVZXRHOr38gRHIt","n":20637600}
+{"text":" Swift,","start_ms":862000,"end_ms":862200,"event_id":"event_EvFSeGYBmOU2zYDuEceOJ","n":20656800}
+{"text":" Kotlin,","start_ms":862600,"end_ms":862800,"event_id":"event_EvFSfe73oOsx8KnvoR5ek","n":20671200}
+{"text":" Go,","start_ms":863200,"end_ms":863400,"event_id":"event_EvFSf1rHamy2iW9QVIyYC","n":20685600}
+{"text":" Rust,","start_ms":863800,"end_ms":864000,"event_id":"event_EvFSgHTrv5nCftOz75rB4","n":20700000}
+{"text":" Scala,","start_ms":864400,"end_ms":864600,"event_id":"event_EvFSgTNkR3XcaJ5XpXDez","n":20714400}
+{"text":" Haskell","start_ms":865000,"end_ms":865200,"event_id":"event_EvFShxuFB2ohxJG9UmHEs","n":20728800}
+{"text":",","start_ms":865200,"end_ms":865400,"event_id":"event_EvFShF6qCly6AMdHlYaYP","n":20733600}
+{"text":" Elixir","start_ms":865800,"end_ms":866000,"event_id":"event_EvFSiUZonVVu5qfQQAPDI","n":20748000}
+{"text":",","start_ms":866000,"end_ms":866200,"event_id":"event_EvFSigLNXQAXBKe2mhGjX","n":20752800}
+{"text":" Erlang","start_ms":866600,"end_ms":866800,"event_id":"event_EvFSjlTNLF3g425Fa5ic5","n":20767200}
+{"text":",","start_ms":866800,"end_ms":867000,"event_id":"event_EvFSjsaFtXoAjdUEDzDV7","n":20772000}
+{"text":" Cloj","start_ms":867200,"end_ms":867400,"event_id":"event_EvFSjWO7YknWQrU1WF83v","n":20781600}
+{"text":"ure,","start_ms":867400,"end_ms":867600,"event_id":"event_EvFSjOvDeTvvKHASVw1rr","n":20786400}
+{"text":" Lua,","start_ms":868000,"end_ms":868200,"event_id":"event_EvFSkwsbi5lVeNixuqRmj","n":20800800}
+{"text":" MATLAB,","start_ms":868600,"end_ms":868800,"event_id":"event_EvFSlTRuHWKaMZePb0bUX","n":20815200}
+{"text":" Fortran","start_ms":869400,"end_ms":869600,"event_id":"event_EvFSlNNYvg2IkpypH6LZd","n":20834400}
+{"text":",","start_ms":869600,"end_ms":869800,"event_id":"event_EvFSm8W28VOrbC7g5ni0w","n":20839200}
+{"text":" COBOL","start_ms":870000,"end_ms":870200,"event_id":"event_EvFSmqtYX5SRNIuHKYDtS","n":20848800}
+{"text":".","start_ms":870200,"end_ms":870400,"event_id":"event_EvFSms0sTtP4G6FZL7Jgd","n":20853600}
+{"text":" Toyota,","start_ms":880000,"end_ms":880200,"event_id":"event_EvFSwCSUjTovodFDgsz9v","n":21088800}
+{"text":" Ford,","start_ms":880600,"end_ms":880800,"event_id":"event_EvFSxPstZD5zUMjtcskIE","n":21103200}
+{"text":" Honda,","start_ms":881200,"end_ms":881400,"event_id":"event_EvFSxLsnsep2CTE6hDx6P","n":21117600}
+{"text":" BMW,","start_ms":881800,"end_ms":882000,"event_id":"event_EvFSyA5LR9rfHYxyCB5O8","n":21132000}
+{"text":" Mercedes-Benz","start_ms":882600,"end_ms":882800,"event_id":"event_EvFSzRJzoXIGOC8kh7IQb","n":21151200}
+{"text":",","start_ms":882800,"end_ms":883000,"event_id":"event_EvFSz7mZnbkJ89U4fq1SX","n":21156000}
+{"text":" Volkswagen,","start_ms":883600,"end_ms":883800,"event_id":"event_EvFT0GcJ7TQ1Yim7BWO0u","n":21175200}
+{"text":" Audi,","start_ms":884600,"end_ms":884800,"event_id":"event_EvFT1CVgsfUNlxUb2fb8j","n":21199200}
+{"text":" Hyundai,","start_ms":885200,"end_ms":885400,"event_id":"event_EvFT1Sn3WVz7qfJu1scbU","n":21213600}
+{"text":" Kia,","start_ms":886000,"end_ms":886200,"event_id":"event_EvFT2qTuf1zxdrpdJ2O26","n":21232800}
+{"text":" Nissan,","start_ms":886600,"end_ms":886800,"event_id":"event_EvFT3Fd50ZWFcDAMgaRiL","n":21247200}
+{"text":" Subaru,","start_ms":887400,"end_ms":887600,"event_id":"event_EvFT35zh5XsL1xaFlz9Ee","n":21264000}
+{"text":" Mazda,","start_ms":888200,"end_ms":888400,"event_id":"event_EvFT4G3w9ibPsHr9clDVv","n":21285600}
+{"text":" Chevrolet,","start_ms":888800,"end_ms":889000,"event_id":"event_EvFT5dWNkyeMxuG6HNVKF","n":21300000}
+{"text":" Tesla,","start_ms":889800,"end_ms":890000,"event_id":"event_EvFT6CzHDM9vDtJMUjxnG","n":21324000}
+{"text":" Renault,","start_ms":890400,"end_ms":890600,"event_id":"event_EvFT67hER101S69ObkZtm","n":21338400}
+{"text":" Peugeot,","start_ms":891000,"end_ms":891200,"event_id":"event_EvFT7S8N1igwVGLiXedlZ","n":21352800}
+{"text":" Fiat,","start_ms":891600,"end_ms":891800,"event_id":"event_EvFT8bEwKtMFgRVocGiL8","n":21367200}
+{"text":" Volvo,","start_ms":892200,"end_ms":892400,"event_id":"event_EvFT8X8nhcm4WknFwhlVT","n":21381600}
+{"text":" Jaguar,","start_ms":892800,"end_ms":893000,"event_id":"event_EvFT9bSXhI9NfSt9Tv5QI","n":21396000}
+{"text":" Porsche.","start_ms":893400,"end_ms":893600,"event_id":"event_EvFT9XgEWBDoTH4BAyfqF","n":21410400}
+{"text":" US dollar","start_ms":904000,"end_ms":904200,"event_id":"event_EvFTKjXRpGUfqiw8vU6bb","n":21664800}
+{"text":",","start_ms":904200,"end_ms":904400,"event_id":"event_EvFTKn9LBUODmKENP8Cx5","n":21669600}
+{"text":" euro,","start_ms":904600,"end_ms":904800,"event_id":"event_EvFTLr83GvAWezFSbYr3y","n":21679200}
+{"text":" Japanese","start_ms":905000,"end_ms":905200,"event_id":"event_EvFTL6eFcnBy6LLv5TLCi","n":21688800}
+{"text":" yen,","start_ms":905600,"end_ms":905800,"event_id":"event_EvFTM2W9DrWglFB1JqWuE","n":21703200}
+{"text":" British","start_ms":906000,"end_ms":906200,"event_id":"event_EvFTMQhSBehWhRKpuD6FL","n":21712800}
+{"text":" pound,","start_ms":906200,"end_ms":906400,"event_id":"event_EvFTMRKzFIXe3bbFmBjTb","n":21717600}
+{"text":" Swiss","start_ms":907000,"end_ms":907200,"event_id":"event_EvFTNmNZSPXEquXV6HVpK","n":21736800}
+{"text":" franc,","start_ms":907200,"end_ms":907400,"event_id":"event_EvFTNHqx8WbYPr7TbLeyk","n":21741600}
+{"text":" Canadian","start_ms":907600,"end_ms":907800,"event_id":"event_EvFTO9kLfLZlmiqONkwnP","n":21751200}
+{"text":" dollar,","start_ms":908000,"end_ms":908200,"event_id":"event_EvFTOM7SYtwD4ZfuE5abF","n":21760800}
+{"text":" Australian","start_ms":908600,"end_ms":908800,"event_id":"event_EvFTPRhEYOlT3VcH8rD9v","n":21775200}
+{"text":" dollar,","start_ms":909200,"end_ms":909400,"event_id":"event_EvFTPN2ANuenF36iIU5zS","n":21789600}
+{"text":" New","start_ms":909600,"end_ms":909800,"event_id":"event_EvFTQPjxB09fkHS57XNCF","n":21799200}
+{"text":" Zealand","start_ms":909800,"end_ms":910000,"event_id":"event_EvFTQYB7Fz3xoheHjPoV4","n":21804000}
+{"text":" dollar,","start_ms":910200,"end_ms":910400,"event_id":"event_EvFTQhGT7Td8TnnEzOB1d","n":21813600}
+{"text":" Chinese","start_ms":910600,"end_ms":910800,"event_id":"event_EvFTRsQvFM2TA0jTUh4fS","n":21823200}
+{"text":" yuan,","start_ms":911000,"end_ms":911200,"event_id":"event_EvFTRecm9L2KFSEWk1W8c","n":21830400}
+{"text":" Indian","start_ms":911600,"end_ms":911800,"event_id":"event_EvFTSPfZCicyhvR6tTsbK","n":21847200}
+{"text":" rupee","start_ms":912000,"end_ms":912200,"event_id":"event_EvFTSPxg2gZOjX37XYzNC","n":21856800}
+{"text":",","start_ms":912200,"end_ms":912400,"event_id":"event_EvFTSXLruOzkpbsbLwGWa","n":21861600}
+{"text":" Brazilian","start_ms":912600,"end_ms":912800,"event_id":"event_EvFTTF01zhP3OA27qkXz7","n":21871200}
+{"text":" real,","start_ms":913000,"end_ms":913200,"event_id":"event_EvFTTPgOmT0MQu4T9cBj9","n":21880800}
+{"text":" Mexican","start_ms":913600,"end_ms":913800,"event_id":"event_EvFTUdVYQAlNLgP0pr648","n":21895200}
+{"text":" peso,","start_ms":914000,"end_ms":914200,"event_id":"event_EvFTUo6twiGEuKriGcyES","n":21904800}
+{"text":" South","start_ms":914600,"end_ms":914800,"event_id":"event_EvFTVoVyenUmpyjEPMVRE","n":21919200}
+{"text":" African","start_ms":914800,"end_ms":915000,"event_id":"event_EvFTVWIm1LsdGqb171nY5","n":21924000}
+{"text":" rand,","start_ms":915200,"end_ms":915400,"event_id":"event_EvFTVXbAAnRiUXPDlIQBe","n":21933600}
+{"text":" Russian","start_ms":915800,"end_ms":916000,"event_id":"event_EvFTW2bHix44MZJ7h7Z8s","n":21948000}
+{"text":" ruble","start_ms":916200,"end_ms":916400,"event_id":"event_EvFTWiQpkSAp5neMZlxZL","n":21957600}
+{"text":",","start_ms":916400,"end_ms":916600,"event_id":"event_EvFTWTksUESvkPprXZpmA","n":21962400}
+{"text":" Turkish","start_ms":916800,"end_ms":917000,"event_id":"event_EvFTXeJ5HyG0Cigbgmbyi","n":21972000}
+{"text":" lira","start_ms":917200,"end_ms":917400,"event_id":"event_EvFTXTQxs6OipGsXzrmDl","n":21981600}
+{"text":",","start_ms":917400,"end_ms":917600,"event_id":"event_EvFTXIGquzkFdDf9H2ZQD","n":21984000}
+{"text":" Swedish","start_ms":917800,"end_ms":918000,"event_id":"event_EvFTYAgM0pRkfLUhsffdc","n":21996000}
+{"text":" krona","start_ms":918200,"end_ms":918400,"event_id":"event_EvFTY7uI38UR4Xsexvfv9","n":22005600}
+{"text":",","start_ms":918400,"end_ms":918600,"event_id":"event_EvFTYVOm5keloK7HDy3pi","n":22008000}
+{"text":" Norwegian","start_ms":918800,"end_ms":919000,"event_id":"event_EvFTZG2sOszbYGsqEEsgp","n":22017600}
+{"text":" krone","start_ms":919400,"end_ms":919600,"event_id":"event_EvFTZgDOgBuoFE00Rwi1M","n":22034400}
+{"text":",","start_ms":919600,"end_ms":919800,"event_id":"event_EvFTaIQqdQ4emJTu5akyx","n":22039200}
+{"text":" Danish","start_ms":920000,"end_ms":920200,"event_id":"event_EvFTaqSsiUIuDqxzuK5pC","n":22046400}
+{"text":" krone","start_ms":920400,"end_ms":920600,"event_id":"event_EvFTa7BTm25msctHUebj6","n":22058400}
+{"text":",","start_ms":920600,"end_ms":920800,"event_id":"event_EvFTbzzvuUK99mmP3BI6J","n":22063200}
+{"text":" South","start_ms":921200,"end_ms":921400,"event_id":"event_EvFTbTjHl4vvXezqeYb8m","n":22077600}
+{"text":" Korean","start_ms":921400,"end_ms":921600,"event_id":"event_EvFTbKJxXoUCuaaVvosky","n":22082400}
+{"text":" won,","start_ms":921800,"end_ms":922000,"event_id":"event_EvFTcBuIIIcguJgiTdMc3","n":22092000}
+{"text":" Singapore","start_ms":922400,"end_ms":922600,"event_id":"event_EvFTc8Udt923H7864SbU6","n":22106400}
+{"text":" dollar,","start_ms":923000,"end_ms":923200,"event_id":"event_EvFTdHxL2tkdpUYX4BtOg","n":22120800}
+{"text":" Hong","start_ms":923600,"end_ms":923800,"event_id":"event_EvFTejFCvUvf9QZPm4yF9","n":22135200}
+{"text":" Kong","start_ms":923800,"end_ms":924000,"event_id":"event_EvFTeObx3ShE6Et4lsK5o","n":22140000}
+{"text":" dollar.","start_ms":924000,"end_ms":924200,"event_id":"event_EvFTeNUvDM6Psr1kALxs8","n":22144800}
+{"text":" Waltz","start_ms":934400,"end_ms":934600,"event_id":"event_EvFToJKxTaMHFHmrJ2tJP","n":22394400}
+{"text":",","start_ms":934600,"end_ms":934800,"event_id":"event_EvFTpXXaAwzRGvKtzLpY9","n":22399200}
+{"text":" tango,","start_ms":934800,"end_ms":935000,"event_id":"event_EvFTphHlbOdNXNN959ouK","n":22404000}
+{"text":" foxt","start_ms":935400,"end_ms":935600,"event_id":"event_EvFTpVvZe8dERKJNz0Qzg","n":22418400}
+{"text":"rot,","start_ms":935600,"end_ms":935800,"event_id":"event_EvFTqme3FzcdaPKRZmJRO","n":22423200}
+{"text":" quickstep","start_ms":936200,"end_ms":936400,"event_id":"event_EvFTqV7W3IP3IesF3ChpY","n":22440000}
+{"text":",","start_ms":936400,"end_ms":936600,"event_id":"event_EvFTqGINMJdXc0eBlO7xL","n":22442400}
+{"text":" salsa,","start_ms":936800,"end_ms":937000,"event_id":"event_EvFTramQDZohLGp6tKFVJ","n":22452000}
+{"text":" bachata","start_ms":937600,"end_ms":937800,"event_id":"event_EvFTsq398xUqKJc8YPF9m","n":22471200}
+{"text":",","start_ms":937800,"end_ms":938000,"event_id":"event_EvFTsou9nrucjNUavoiNj","n":22476000}
+{"text":" mereng","start_ms":938200,"end_ms":938400,"event_id":"event_EvFTscieOFruHokqPFZiI","n":22485600}
+{"text":"ue,","start_ms":938400,"end_ms":938600,"event_id":"event_EvFTszIn2YpIICdPsxl5N","n":22490400}
+{"text":" samba,","start_ms":939000,"end_ms":939200,"event_id":"event_EvFTtuO34iLjhl7Sn4S0Q","n":22504800}
+{"text":" rumba","start_ms":939600,"end_ms":939800,"event_id":"event_EvFTu2OBjcs2SOKlxsscC","n":22519200}
+{"text":",","start_ms":939800,"end_ms":940000,"event_id":"event_EvFTujGXaTBsG7tWJxINf","n":22524000}
+{"text":" cha-cha","start_ms":940200,"end_ms":940400,"event_id":"event_EvFTuOJ141oa5y6u2yYVy","n":22533600}
+{"text":",","start_ms":940400,"end_ms":940600,"event_id":"event_EvFTumQuW4Lm4GNXPbm7z","n":22538400}
+{"text":" jive","start_ms":941000,"end_ms":941200,"event_id":"event_EvFTvtbck8mNs0bSrImo7","n":22552800}
+{"text":",","start_ms":941200,"end_ms":941400,"event_id":"event_EvFTvYaXiJMCeUMwC6wjc","n":22557600}
+{"text":" swing,","start_ms":941600,"end_ms":941800,"event_id":"event_EvFTw4I97ia5TmxddDNlF","n":22567200}
+{"text":" lindy","start_ms":942400,"end_ms":942600,"event_id":"event_EvFTwvnloadaoHLPRK4en","n":22586400}
+{"text":" hop,","start_ms":942600,"end_ms":942800,"event_id":"event_EvFTxprV3ZVYSKJzY1AuA","n":22591200}
+{"text":" hip-hop","start_ms":943000,"end_ms":943200,"event_id":"event_EvFTxVEeMV8jzt5os2Ggw","n":22600800}
+{"text":",","start_ms":943200,"end_ms":943400,"event_id":"event_EvFTx93GfbCVc3KEPqhJU","n":22605600}
+{"text":" ballet,","start_ms":943800,"end_ms":944000,"event_id":"event_EvFTyRFu6DkVIQ5qHyKQz","n":22620000}
+{"text":" tap","start_ms":944200,"end_ms":944400,"event_id":"event_EvFTyI5TVnpTVnqH6Kj6J","n":22629600}
+{"text":" dance,","start_ms":944600,"end_ms":944800,"event_id":"event_EvFTzbTTqPamalZbYRqe0","n":22639200}
+{"text":" flamenco","start_ms":945000,"end_ms":945200,"event_id":"event_EvFTzg5drypT58BanitDP","n":22648800}
+{"text":",","start_ms":945200,"end_ms":945400,"event_id":"event_EvFTzYgZq0PkjlqLsB5Do","n":22653600}
+{"text":" polka","start_ms":945800,"end_ms":946000,"event_id":"event_EvFU0lY0o8fZTEjGNPsfV","n":22668000}
+{"text":",","start_ms":946000,"end_ms":946200,"event_id":"event_EvFU0cf7FZJ6dkcJGdcED","n":22672800}
+{"text":" bharatan","start_ms":946600,"end_ms":946800,"event_id":"event_EvFU1YBkqaMMOQcb65LQW","n":22687200}
+{"text":"atyam","start_ms":946800,"end_ms":947000,"event_id":"event_EvFU1p9pFkvZbRETHInQ2","n":22692000}
+{"text":",","start_ms":947000,"end_ms":947200,"event_id":"event_EvFU1aQGmKO9xmEV0nAyY","n":22696800}
+{"text":" kathak","start_ms":947600,"end_ms":947800,"event_id":"event_EvFU2YQwJGIHGVKnBN2oO","n":22711200}
+{"text":",","start_ms":947800,"end_ms":948000,"event_id":"event_EvFU2gMrWFPF5pmaCGsIr","n":22716000}
+{"text":" breakdance","start_ms":948400,"end_ms":948600,"event_id":"event_EvFU2nIzu9fX0wylpkbm1","n":22730400}
+{"text":".","start_ms":948600,"end_ms":948800,"event_id":"event_EvFU3U1Mm1009VvgUDK9X","n":22735200}
+{"text":" Fedora,","start_ms":959200,"end_ms":959400,"event_id":"event_EvFUDi5VHcEJ6Q3Ve4eT8","n":22989600}
+{"text":" trilby","start_ms":959600,"end_ms":959800,"event_id":"event_EvFUE1x9mgg1jkrAyokvO","n":22999200}
+{"text":",","start_ms":959800,"end_ms":960000,"event_id":"event_EvFUEwUHmm5KzoS0NX30A","n":23004000}
+{"text":" bowler","start_ms":960200,"end_ms":960400,"event_id":"event_EvFUEs7lMfOjjgpBVTro6","n":23013600}
+{"text":",","start_ms":960400,"end_ms":960600,"event_id":"event_EvFUEzp5lLva0wT6PGjvP","n":23018400}
+{"text":" top","start_ms":960800,"end_ms":961000,"event_id":"event_EvFUF3hkTYZOc14G8HjHv","n":23028000}
+{"text":" hat,","start_ms":961200,"end_ms":961400,"event_id":"event_EvFUF3vA4BbvKHevcbLPF","n":23037600}
+{"text":" beanie","start_ms":961600,"end_ms":961800,"event_id":"event_EvFUGrbLGTWnHfCuTljsl","n":23047200}
+{"text":",","start_ms":961800,"end_ms":962000,"event_id":"event_EvFUGqnKQzYTp6hPys9PT","n":23052000}
+{"text":" beret","start_ms":962200,"end_ms":962400,"event_id":"event_EvFUGCyC0c3FAGVtmzVEV","n":23061600}
+{"text":",","start_ms":962400,"end_ms":962600,"event_id":"event_EvFUGW5EGRch0rgg8oRGL","n":23066400}
+{"text":" cloche","start_ms":962800,"end_ms":963000,"event_id":"event_EvFUHWnxSxVDbndFIK9G5","n":23076000}
+{"text":",","start_ms":963000,"end_ms":963200,"event_id":"event_EvFUHXpmeFNT0QSV1Nfz3","n":23080800}
+{"text":" boater","start_ms":963600,"end_ms":963800,"event_id":"event_EvFUI99uFln0Psnt8MPkj","n":23095200}
+{"text":",","start_ms":963800,"end_ms":964000,"event_id":"event_EvFUIALU56m2SD6qjeJ1h","n":23100000}
+{"text":" panama","start_ms":964200,"end_ms":964400,"event_id":"event_EvFUId1WzFC2TbrOivD0M","n":23109600}
+{"text":" hat,","start_ms":964600,"end_ms":964800,"event_id":"event_EvFUJSR80qM3S38afJgA0","n":23119200}
+{"text":" bucket","start_ms":965000,"end_ms":965200,"event_id":"event_EvFUJgVUm2X3Pji3OilXa","n":23128800}
+{"text":" hat,","start_ms":965400,"end_ms":965600,"event_id":"event_EvFUJ0T1KAWbRapnkjmAX","n":23136000}
+{"text":" newsboy","start_ms":965800,"end_ms":966000,"event_id":"event_EvFUKleSVGhzKYkSzhUg8","n":23148000}
+{"text":" cap,","start_ms":966400,"end_ms":966600,"event_id":"event_EvFUKWPrdFZPuNtL0tja8","n":23162400}
+{"text":" flat","start_ms":966800,"end_ms":967000,"event_id":"event_EvFULZsHMHwc0HFi1slE8","n":23172000}
+{"text":" cap,","start_ms":967200,"end_ms":967400,"event_id":"event_EvFULbBxruEAyypFxTAwh","n":23181600}
+{"text":" baseball","start_ms":967600,"end_ms":967800,"event_id":"event_EvFUMo1Uzifxr0qFuFyws","n":23191200}
+{"text":" cap,","start_ms":968200,"end_ms":968400,"event_id":"event_EvFUMpQuvf6ztmyhHJWK9","n":23205600}
+{"text":" cowboy","start_ms":968600,"end_ms":968800,"event_id":"event_EvFUNKB032JmiMQf3XzCl","n":23215200}
+{"text":" hat,","start_ms":969200,"end_ms":969400,"event_id":"event_EvFUN3K4GLijWCPPvWuuQ","n":23229600}
+{"text":" sombrero","start_ms":969600,"end_ms":969800,"event_id":"event_EvFUOpVt2rxjJzV89J3O1","n":23239200}
+{"text":",","start_ms":969800,"end_ms":970000,"event_id":"event_EvFUOfgMD9hstIBCZQBN8","n":23244000}
+{"text":" fez,","start_ms":970600,"end_ms":970800,"event_id":"event_EvFUPuGNL0rge1xyZKQsF","n":23263200}
+{"text":" turban","start_ms":971200,"end_ms":971400,"event_id":"event_EvFUPYulVXwBlL7BN7epA","n":23277600}
+{"text":",","start_ms":971400,"end_ms":971600,"event_id":"event_EvFUPozHosaIMd1MML435","n":23282400}
+{"text":" tam","start_ms":972200,"end_ms":972400,"event_id":"event_EvFUQm5tPFsoYTrRuzsdd","n":23301600}
+{"text":" o'","start_ms":972600,"end_ms":972800,"event_id":"event_EvFURg3CpKydrSGF0FN4n","n":23311200}
+{"text":" shanter","start_ms":972800,"end_ms":973000,"event_id":"event_EvFUR7dBLZhrKYbEdE5dE","n":23316000}
+{"text":",","start_ms":973000,"end_ms":973200,"event_id":"event_EvFURuW1vFqyM1NESnu5R","n":23318400}
+{"text":" ushanka","start_ms":973400,"end_ms":973600,"event_id":"event_EvFURm4KWX6SEaZcyQBOW","n":23330400}
+{"text":",","start_ms":973600,"end_ms":973800,"event_id":"event_EvFUSZsVaWJKS6emZmmMR","n":23335200}
+{"text":" pork","start_ms":974200,"end_ms":974400,"event_id":"event_EvFUSWPxRFxeHYSV4jQvi","n":23349600}
+{"text":" pie","start_ms":974400,"end_ms":974600,"event_id":"event_EvFUS5kVLqJcX0UTptwJB","n":23354400}
+{"text":" hat,","start_ms":974600,"end_ms":974800,"event_id":"event_EvFUTLj5qL7M31i3mgTyu","n":23359200}
+{"text":" wide-br","start_ms":975400,"end_ms":975600,"event_id":"event_EvFUTkdChEngFD5V6HQ2W","n":23378400}
+{"text":"im","start_ms":975600,"end_ms":975800,"event_id":"event_EvFUUkSM5Tm2oQlmomSzP","n":23383200}
+{"text":" sun","start_ms":976000,"end_ms":976200,"event_id":"event_EvFUUqAJY8JHljBHNrofK","n":23392800}
+{"text":" hat.","start_ms":976200,"end_ms":976400,"event_id":"event_EvFUUxZ41V4ZaS4neTwXQ","n":23397600}
+{"text":" Sneaker","start_ms":986800,"end_ms":987000,"event_id":"event_EvFUfBiti35MkHf5h6QHR","n":23652000}
+{"text":",","start_ms":987000,"end_ms":987200,"event_id":"event_EvFUfa3BkEW4NsQKgLEHf","n":23654400}
+{"text":" loafer","start_ms":987400,"end_ms":987600,"event_id":"event_EvFUfVna9RX6ywswSJ6zb","n":23666400}
+{"text":",","start_ms":987600,"end_ms":987800,"event_id":"event_EvFUgXRr08FEojcA0ZPhT","n":23671200}
+{"text":" oxford","start_ms":988000,"end_ms":988200,"event_id":"event_EvFUgJ9DvXSTMY4LYbHUY","n":23680800}
+{"text":",","start_ms":988200,"end_ms":988400,"event_id":"event_EvFUgCd4xUzNDKJ6zliZg","n":23685600}
+{"text":" derby,","start_ms":988600,"end_ms":988800,"event_id":"event_EvFUhWOqQrCeiaRJfVcD8","n":23695200}
+{"text":" monk","start_ms":989200,"end_ms":989400,"event_id":"event_EvFUhXOtCqiFhGgYMLxVV","n":23709600}
+{"text":" strap,","start_ms":989600,"end_ms":989800,"event_id":"event_EvFUibLVcOioLzgNExNBU","n":23719200}
+{"text":" brogue","start_ms":990200,"end_ms":990400,"event_id":"event_EvFUiACQi8xSDlwfRYTBP","n":23733600}
+{"text":",","start_ms":990400,"end_ms":990600,"event_id":"event_EvFUi46I2hc7D4L7j1uuj","n":23738400}
+{"text":" Chelsea","start_ms":990600,"end_ms":990800,"event_id":"event_EvFUjl8xUcpgMdu7aQ1mD","n":23743200}
+{"text":" boot,","start_ms":991000,"end_ms":991200,"event_id":"event_EvFUjHMIeCTW9T4o3zI7m","n":23752800}
+{"text":" chukka","start_ms":991600,"end_ms":991800,"event_id":"event_EvFUkaDN3Q4U0anXIqi50","n":23767200}
+{"text":" boot,","start_ms":992000,"end_ms":992200,"event_id":"event_EvFUk45JY6qqnf9PMWZeQ","n":23776800}
+{"text":" hiking","start_ms":992400,"end_ms":992600,"event_id":"event_EvFUk9XMJJ6IAea9CEDls","n":23786400}
+{"text":" boot,","start_ms":992800,"end_ms":993000,"event_id":"event_EvFUlrgW33VsTbaPMJAas","n":23796000}
+{"text":" work","start_ms":993400,"end_ms":993600,"event_id":"event_EvFUl4zpS2peZAtC8ahhJ","n":23808000}
+{"text":" boot,","start_ms":993800,"end_ms":994000,"event_id":"event_EvFUmXe84ySq8ui1M90Su","n":23820000}
+{"text":" sandal,","start_ms":994400,"end_ms":994600,"event_id":"event_EvFUmeiPVVgKOrkPH1oyv","n":23834400}
+{"text":" flip-fl","start_ms":995000,"end_ms":995200,"event_id":"event_EvFUn7OQsmf5yD8ODfo4E","n":23848800}
+{"text":"op,","start_ms":995200,"end_ms":995400,"event_id":"event_EvFUnN3xXHwGIyOTmJJGM","n":23853600}
+{"text":" mule,","start_ms":995800,"end_ms":996000,"event_id":"event_EvFUoILxMyF7XniBARQmR","n":23868000}
+{"text":" clog,","start_ms":996400,"end_ms":996600,"event_id":"event_EvFUoKN3WRwutcKWKxRal","n":23882400}
+{"text":" pump,","start_ms":997000,"end_ms":997200,"event_id":"event_EvFUpRcwN8IhRvEuVsj15","n":23896800}
+{"text":" stilet","start_ms":997600,"end_ms":997800,"event_id":"event_EvFUqJEGj6ijFHPdDc1Vr","n":23911200}
+{"text":"to,","start_ms":997800,"end_ms":998000,"event_id":"event_EvFUqry98lmMXqzdMi0oE","n":23916000}
+{"text":" wedge,","start_ms":998400,"end_ms":998600,"event_id":"event_EvFUq5jcEFOlmmvSXMd7o","n":23930400}
+{"text":" espadr","start_ms":999200,"end_ms":999400,"event_id":"event_EvFUrsM8jE87B9wTUof4P","n":23949600}
+{"text":"ille,","start_ms":999400,"end_ms":999600,"event_id":"event_EvFUrmVOekiv53FumfP6C","n":23952000}
+{"text":" moccas","start_ms":1000000,"end_ms":1000200,"event_id":"event_EvFUsKv9LX2yHNEmEXmy8","n":23968800}
+{"text":"in,","start_ms":1000200,"end_ms":1000400,"event_id":"event_EvFUs8cduABkuHDoWp9oM","n":23973600}
+{"text":" driving","start_ms":1000800,"end_ms":1001000,"event_id":"event_EvFUt0NcutDbMO3YAjiN4","n":23988000}
+{"text":" shoe,","start_ms":1001200,"end_ms":1001400,"event_id":"event_EvFUtyJdKI6jvpz5RN8Z2","n":23997600}
+{"text":" ballet","start_ms":1001800,"end_ms":1002000,"event_id":"event_EvFUuC8MSerHGIIjDPfbO","n":24012000}
+{"text":" flat.","start_ms":1002200,"end_ms":1002400,"event_id":"event_EvFUuO6iazR6AIXdST9Qn","n":24021600}

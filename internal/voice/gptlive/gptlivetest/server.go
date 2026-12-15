@@ -354,6 +354,14 @@ const (
 // meanwhile interleave with its deltas in the order they are sent.
 func (c *Conn) Stream(t testing.TB) {
 	t.Helper()
+	c.StreamEvery(t, StreamDelta)
+}
+
+// StreamEvery is Stream with one delta, still 100 ms of audio, sent every
+// every: a client that counts samples, and not the wall clock, sees the same
+// stream in less time.
+func (c *Conn) StreamEvery(t testing.TB, every time.Duration) {
+	t.Helper()
 	c.streamMu.Lock()
 	if c.streaming {
 		c.streamMu.Unlock()
@@ -366,7 +374,7 @@ func (c *Conn) Stream(t testing.TB) {
 	t.Cleanup(c.StopStream)
 	go func() {
 		defer close(stopped)
-		ticker := time.NewTicker(StreamDelta)
+		ticker := time.NewTicker(every)
 		defer ticker.Stop()
 		for {
 			delta, queued := c.nextDelta()

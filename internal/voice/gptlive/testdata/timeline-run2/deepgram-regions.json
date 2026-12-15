@@ -1,0 +1,5029 @@
+[
+{
+"region": [
+111840,
+526080
+],
+"words": [
+{
+"word": "apple",
+"start": 0.48,
+"end": 1.2
+},
+{
+"word": "banana",
+"start": 1.28,
+"end": 2.08
+},
+{
+"word": "orange",
+"start": 2.32,
+"end": 3.12
+},
+{
+"word": "mango",
+"start": 3.1999998,
+"end": 3.9999998
+},
+{
+"word": "pineapple",
+"start": 4.08,
+"end": 4.88
+},
+{
+"word": "strawberry",
+"start": 4.96,
+"end": 5.7599998
+},
+{
+"word": "blueberry",
+"start": 5.7599998,
+"end": 6.56
+},
+{
+"word": "raspberry",
+"start": 6.56,
+"end": 7.36
+},
+{
+"word": "grape",
+"start": 7.6,
+"end": 8.24
+},
+{
+"word": "watermelon",
+"start": 8.24,
+"end": 9.12
+},
+{
+"word": "peach",
+"start": 9.28,
+"end": 9.679999
+},
+{
+"word": "plum",
+"start": 10.754938,
+"end": 11.3949375
+},
+{
+"word": "cherry",
+"start": 11.3949375,
+"end": 12.034938
+},
+{
+"word": "kiwi",
+"start": 12.114938,
+"end": 12.754938
+},
+{
+"word": "papaya",
+"start": 12.754938,
+"end": 13.474937
+},
+{
+"word": "guava",
+"start": 13.474937,
+"end": 14.114938
+},
+{
+"word": "pomegranate",
+"start": 14.114938,
+"end": 14.994938
+},
+{
+"word": "fig",
+"start": 14.994938,
+"end": 15.634937
+},
+{
+"word": "coconut",
+"start": 15.634937,
+"end": 16.354939
+},
+{
+"word": "apricot",
+"start": 16.354939,
+"end": 16.834938
+}
+]
+},
+{
+"region": [
+739200,
+1078560
+],
+"words": [
+{
+"word": "carrot",
+"start": 0.48,
+"end": 1.04
+},
+{
+"word": "potato",
+"start": 1.04,
+"end": 1.76
+},
+{
+"word": "onion",
+"start": 1.76,
+"end": 2.32
+},
+{
+"word": "tomato",
+"start": 2.32,
+"end": 3.04
+},
+{
+"word": "cucumber",
+"start": 3.04,
+"end": 3.76
+},
+{
+"word": "lettuce",
+"start": 3.76,
+"end": 4.4
+},
+{
+"word": "spinach",
+"start": 4.4,
+"end": 5.04
+},
+{
+"word": "broccoli",
+"start": 5.04,
+"end": 5.68
+},
+{
+"word": "cauliflower",
+"start": 5.68,
+"end": 6.48
+},
+{
+"word": "cabbage",
+"start": 6.48,
+"end": 7.2
+},
+{
+"word": "celery",
+"start": 7.2,
+"end": 8.0
+},
+{
+"word": "pepper",
+"start": 8.0,
+"end": 8.559999
+},
+{
+"word": "zucchini",
+"start": 8.559999,
+"end": 9.28
+},
+{
+"word": "eggplant",
+"start": 9.28,
+"end": 10.0
+},
+{
+"word": "pumpkin",
+"start": 10.0,
+"end": 10.639999
+},
+{
+"word": "radish",
+"start": 10.639999,
+"end": 11.2
+},
+{
+"word": "beetroot",
+"start": 11.2,
+"end": 11.92
+},
+{
+"word": "asparagus",
+"start": 11.92,
+"end": 12.639999
+},
+{
+"word": "artichoke",
+"start": 12.639999,
+"end": 13.28
+},
+{
+"word": "okra",
+"start": 13.28,
+"end": 13.679999
+}
+]
+},
+{
+"region": [
+1280640,
+1700640
+],
+"words": [
+{
+"word": "nigeria",
+"start": 0.56,
+"end": 1.4399999
+},
+{
+"word": "ghana",
+"start": 1.4399999,
+"end": 2.0
+},
+{
+"word": "senegal",
+"start": 2.0,
+"end": 2.72
+},
+{
+"word": "ivory",
+"start": 2.72,
+"end": 3.04
+},
+{
+"word": "coast",
+"start": 3.04,
+"end": 3.6
+},
+{
+"word": "sierra",
+"start": 3.6799998,
+"end": 4.0
+},
+{
+"word": "leone",
+"start": 4.0,
+"end": 4.56
+},
+{
+"word": "liberia",
+"start": 4.56,
+"end": 5.44
+},
+{
+"word": "togo",
+"start": 5.52,
+"end": 6.16
+},
+{
+"word": "benin",
+"start": 6.16,
+"end": 6.8799996
+},
+{
+"word": "cameroon",
+"start": 6.8799996,
+"end": 7.6
+},
+{
+"word": "gabon",
+"start": 7.6,
+"end": 8.4
+},
+{
+"word": "congo",
+"start": 8.4,
+"end": 9.12
+},
+{
+"word": "democratic",
+"start": 9.12,
+"end": 9.679999
+},
+{
+"word": "republic",
+"start": 9.679999,
+"end": 10.0
+},
+{
+"word": "of",
+"start": 10.0,
+"end": 10.24
+},
+{
+"word": "the",
+"start": 10.24,
+"end": 10.32
+},
+{
+"word": "congo",
+"start": 10.32,
+"end": 11.039999
+},
+{
+"word": "angola",
+"start": 11.12,
+"end": 11.759999
+},
+{
+"word": "namibia",
+"start": 11.759999,
+"end": 12.48
+},
+{
+"word": "botswana",
+"start": 12.48,
+"end": 13.28
+},
+{
+"word": "south",
+"start": 13.28,
+"end": 13.44
+},
+{
+"word": "africa",
+"start": 13.44,
+"end": 14.0
+},
+{
+"word": "lesotho",
+"start": 14.0,
+"end": 14.639999
+},
+{
+"word": "eswatini",
+"start": 14.834875,
+"end": 15.794875
+},
+{
+"word": "zambia",
+"start": 15.794875,
+"end": 16.434875
+},
+{
+"word": "zimbabwe",
+"start": 16.434875,
+"end": 16.994875
+}
+]
+},
+{
+"region": [
+1935840,
+2157120
+],
+"words": [
+{
+"word": "argentina",
+"start": 0.48,
+"end": 1.36
+},
+{
+"word": "bolivia",
+"start": 1.36,
+"end": 2.1599998
+},
+{
+"word": "brazil",
+"start": 2.1599998,
+"end": 2.8
+},
+{
+"word": "chile",
+"start": 2.8,
+"end": 3.4399998
+},
+{
+"word": "colombia",
+"start": 3.4399998,
+"end": 4.16
+},
+{
+"word": "ecuador",
+"start": 4.16,
+"end": 4.88
+},
+{
+"word": "guyana",
+"start": 4.88,
+"end": 5.52
+},
+{
+"word": "paraguay",
+"start": 5.52,
+"end": 6.24
+},
+{
+"word": "peru",
+"start": 6.24,
+"end": 6.8799996
+},
+{
+"word": "suriname",
+"start": 6.8799996,
+"end": 7.6
+},
+{
+"word": "uruguay",
+"start": 7.6,
+"end": 8.24
+},
+{
+"word": "venezuela",
+"start": 8.24,
+"end": 8.72
+}
+]
+},
+{
+"region": [
+2375520,
+2730240
+],
+"words": [
+{
+"word": "london",
+"start": 0.48,
+"end": 1.1999999
+},
+{
+"word": "paris",
+"start": 1.1999999,
+"end": 1.8399999
+},
+{
+"word": "berlin",
+"start": 1.8399999,
+"end": 2.48
+},
+{
+"word": "rome",
+"start": 2.48,
+"end": 3.12
+},
+{
+"word": "madrid",
+"start": 3.12,
+"end": 3.7599998
+},
+{
+"word": "lisbon",
+"start": 3.84,
+"end": 4.48
+},
+{
+"word": "dublin",
+"start": 4.48,
+"end": 5.04
+},
+{
+"word": "vienna",
+"start": 5.04,
+"end": 5.68
+},
+{
+"word": "prague",
+"start": 5.68,
+"end": 6.3199997
+},
+{
+"word": "warsaw",
+"start": 6.3199997,
+"end": 6.96
+},
+{
+"word": "budapest",
+"start": 6.96,
+"end": 7.7599998
+},
+{
+"word": "athens",
+"start": 7.7599998,
+"end": 8.48
+},
+{
+"word": "copenhagen",
+"start": 8.48,
+"end": 9.36
+},
+{
+"word": "stockholm",
+"start": 9.36,
+"end": 10.08
+},
+{
+"word": "oslo",
+"start": 10.08,
+"end": 10.639999
+},
+{
+"word": "helsinki",
+"start": 10.639999,
+"end": 11.44
+},
+{
+"word": "reykjavik",
+"start": 11.44,
+"end": 12.32
+},
+{
+"word": "brussels",
+"start": 12.32,
+"end": 13.039999
+},
+{
+"word": "amsterdam",
+"start": 13.04,
+"end": 13.679999
+},
+{
+"word": "luxembourg",
+"start": 13.679999,
+"end": 14.32
+}
+]
+},
+{
+"region": [
+2952960,
+3326400
+],
+"words": [
+{
+"word": "violin",
+"start": 0.48,
+"end": 1.28
+},
+{
+"word": "cello",
+"start": 1.28,
+"end": 1.92
+},
+{
+"word": "double",
+"start": 1.92,
+"end": 2.1599998
+},
+{
+"word": "bass",
+"start": 2.1599998,
+"end": 2.72
+},
+{
+"word": "guitar",
+"start": 2.72,
+"end": 3.4399998
+},
+{
+"word": "piano",
+"start": 3.4399998,
+"end": 4.16
+},
+{
+"word": "harp",
+"start": 4.16,
+"end": 4.72
+},
+{
+"word": "flute",
+"start": 4.72,
+"end": 5.3599997
+},
+{
+"word": "clarinet",
+"start": 5.3599997,
+"end": 6.08
+},
+{
+"word": "oboe",
+"start": 6.08,
+"end": 6.64
+},
+{
+"word": "bassoon",
+"start": 6.64,
+"end": 7.44
+},
+{
+"word": "trumpet",
+"start": 7.44,
+"end": 8.16
+},
+{
+"word": "trombone",
+"start": 8.16,
+"end": 8.96
+},
+{
+"word": "french",
+"start": 8.96,
+"end": 9.2
+},
+{
+"word": "horn",
+"start": 9.2,
+"end": 9.76
+},
+{
+"word": "tuba",
+"start": 9.76,
+"end": 10.48
+},
+{
+"word": "saxophone",
+"start": 10.48,
+"end": 11.44
+},
+{
+"word": "drums",
+"start": 11.44,
+"end": 12.079999
+},
+{
+"word": "xylophone",
+"start": 12.16,
+"end": 12.96
+},
+{
+"word": "accordion",
+"start": 12.96,
+"end": 13.679999
+},
+{
+"word": "harmonica",
+"start": 13.679999,
+"end": 14.4
+},
+{
+"word": "bagpipes",
+"start": 14.4,
+"end": 15.12
+}
+]
+},
+{
+"region": [
+3538080,
+3869760
+],
+"words": [
+{
+"word": "eagle",
+"start": 0.48,
+"end": 1.04
+},
+{
+"word": "sparrow",
+"start": 1.04,
+"end": 1.76
+},
+{
+"word": "robin",
+"start": 1.76,
+"end": 2.3999999
+},
+{
+"word": "pigeon",
+"start": 2.3999999,
+"end": 3.04
+},
+{
+"word": "seagull",
+"start": 3.04,
+"end": 3.6799998
+},
+{
+"word": "owl",
+"start": 3.6799998,
+"end": 4.24
+},
+{
+"word": "falcon",
+"start": 4.24,
+"end": 4.88
+},
+{
+"word": "hawk",
+"start": 4.88,
+"end": 5.52
+},
+{
+"word": "woodpecker",
+"start": 5.52,
+"end": 6.24
+},
+{
+"word": "hummingbird",
+"start": 6.24,
+"end": 6.96
+},
+{
+"word": "parrot",
+"start": 6.96,
+"end": 7.6
+},
+{
+"word": "flamingo",
+"start": 7.6,
+"end": 8.4
+},
+{
+"word": "penguin",
+"start": 8.4,
+"end": 9.12
+},
+{
+"word": "swan",
+"start": 9.12,
+"end": 9.84
+},
+{
+"word": "duck",
+"start": 9.84,
+"end": 10.4
+},
+{
+"word": "goose",
+"start": 10.4,
+"end": 11.04
+},
+{
+"word": "turkey",
+"start": 11.04,
+"end": 11.679999
+},
+{
+"word": "peacock",
+"start": 11.679999,
+"end": 12.32
+},
+{
+"word": "crane",
+"start": 12.32,
+"end": 12.96
+},
+{
+"word": "heron",
+"start": 12.96,
+"end": 13.36
+}
+]
+},
+{
+"region": [
+4107840,
+4455360
+],
+"words": [
+{
+"word": "salmon",
+"start": 0.48,
+"end": 1.1999999
+},
+{
+"word": "tuna",
+"start": 1.1999999,
+"end": 1.76
+},
+{
+"word": "trout",
+"start": 1.76,
+"end": 2.32
+},
+{
+"word": "cod",
+"start": 2.32,
+"end": 2.8799999
+},
+{
+"word": "haddock",
+"start": 2.8799999,
+"end": 3.6
+},
+{
+"word": "mackerel",
+"start": 3.6,
+"end": 4.3199997
+},
+{
+"word": "sardine",
+"start": 4.3199997,
+"end": 5.12
+},
+{
+"word": "anchovy",
+"start": 5.12,
+"end": 5.8399997
+},
+{
+"word": "herring",
+"start": 5.8399997,
+"end": 6.48
+},
+{
+"word": "halibut",
+"start": 6.48,
+"end": 7.2
+},
+{
+"word": "flounder",
+"start": 7.2,
+"end": 7.9199996
+},
+{
+"word": "sole",
+"start": 7.9199996,
+"end": 8.559999
+},
+{
+"word": "catfish",
+"start": 8.559999,
+"end": 9.36
+},
+{
+"word": "carp",
+"start": 9.36,
+"end": 9.92
+},
+{
+"word": "tilapia",
+"start": 9.92,
+"end": 10.8
+},
+{
+"word": "swordfish",
+"start": 10.8,
+"end": 11.599999
+},
+{
+"word": "grouper",
+"start": 11.599999,
+"end": 12.32
+},
+{
+"word": "snapper",
+"start": 12.32,
+"end": 13.039999
+},
+{
+"word": "perch",
+"start": 13.04,
+"end": 13.679999
+},
+{
+"word": "pike",
+"start": 13.679999,
+"end": 14.08
+}
+]
+},
+{
+"region": [
+4682880,
+5028960
+],
+"words": [
+{
+"word": "oak",
+"start": 0.48,
+"end": 1.04
+},
+{
+"word": "maple",
+"start": 1.04,
+"end": 1.5999999
+},
+{
+"word": "birch",
+"start": 1.5999999,
+"end": 2.1599998
+},
+{
+"word": "pine",
+"start": 2.1599998,
+"end": 2.72
+},
+{
+"word": "spruce",
+"start": 2.72,
+"end": 3.4399998
+},
+{
+"word": "fir",
+"start": 3.4399998,
+"end": 4.0
+},
+{
+"word": "cedar",
+"start": 4.0,
+"end": 4.64
+},
+{
+"word": "willow",
+"start": 4.64,
+"end": 5.2
+},
+{
+"word": "ash",
+"start": 5.2,
+"end": 5.7599998
+},
+{
+"word": "elm",
+"start": 5.7599998,
+"end": 6.3999996
+},
+{
+"word": "beech",
+"start": 6.3999996,
+"end": 6.96
+},
+{
+"word": "poplar",
+"start": 6.96,
+"end": 7.68
+},
+{
+"word": "sycamore",
+"start": 7.68,
+"end": 8.4
+},
+{
+"word": "chestnut",
+"start": 8.4,
+"end": 9.2
+},
+{
+"word": "walnut",
+"start": 9.2,
+"end": 9.84
+},
+{
+"word": "cherry",
+"start": 9.84,
+"end": 10.4
+},
+{
+"word": "apple",
+"start": 10.4,
+"end": 10.96
+},
+{
+"word": "pear",
+"start": 10.96,
+"end": 11.679999
+},
+{
+"word": "magnolia",
+"start": 11.679999,
+"end": 12.559999
+},
+{
+"word": "redwood",
+"start": 12.559999,
+"end": 13.36
+},
+{
+"word": "cypress",
+"start": 13.36,
+"end": 13.84
+}
+]
+},
+{
+"region": [
+5236320,
+5632800
+],
+"words": [
+{
+"word": "rose",
+"start": 0.56,
+"end": 1.1999999
+},
+{
+"word": "tulip",
+"start": 1.1999999,
+"end": 1.92
+},
+{
+"word": "daisy",
+"start": 1.92,
+"end": 2.48
+},
+{
+"word": "sunflower",
+"start": 2.48,
+"end": 3.28
+},
+{
+"word": "lily",
+"start": 3.28,
+"end": 3.84
+},
+{
+"word": "orchid",
+"start": 3.84,
+"end": 4.48
+},
+{
+"word": "daffodil",
+"start": 4.48,
+"end": 4.96
+},
+{
+"word": "chrysanthemum",
+"start": 5.294937,
+"end": 6.254937
+},
+{
+"word": "carnation",
+"start": 6.254937,
+"end": 7.0549374
+},
+{
+"word": "peony",
+"start": 7.0549374,
+"end": 7.774937
+},
+{
+"word": "hydrangea",
+"start": 7.774937,
+"end": 8.654938
+},
+{
+"word": "lavender",
+"start": 8.654938,
+"end": 9.294937
+},
+{
+"word": "jasmine",
+"start": 9.294937,
+"end": 10.014936
+},
+{
+"word": "iris",
+"start": 10.014937,
+"end": 10.654938
+},
+{
+"word": "marigold",
+"start": 10.654938,
+"end": 11.534937
+},
+{
+"word": "magnolia",
+"start": 11.534937,
+"end": 12.334937
+},
+{
+"word": "camellia",
+"start": 12.334937,
+"end": 13.134937
+},
+{
+"word": "gardenia",
+"start": 13.134937,
+"end": 13.9349375
+},
+{
+"word": "hibiscus",
+"start": 13.9349375,
+"end": 14.734937
+},
+{
+"word": "bluebell",
+"start": 14.734937,
+"end": 15.534937
+},
+{
+"word": "lotus",
+"start": 15.534937,
+"end": 16.014938
+}
+]
+},
+{
+"region": [
+5865120,
+6249600
+],
+"words": [
+{
+"word": "hydrogen",
+"start": 0.48,
+"end": 1.28
+},
+{
+"word": "helium",
+"start": 1.28,
+"end": 2.0
+},
+{
+"word": "lithium",
+"start": 2.0,
+"end": 2.7199998
+},
+{
+"word": "beryllium",
+"start": 2.72,
+"end": 3.52
+},
+{
+"word": "boron",
+"start": 3.52,
+"end": 4.24
+},
+{
+"word": "carbon",
+"start": 4.24,
+"end": 4.96
+},
+{
+"word": "nitrogen",
+"start": 4.96,
+"end": 5.7599998
+},
+{
+"word": "oxygen",
+"start": 5.7599998,
+"end": 6.48
+},
+{
+"word": "fluorine",
+"start": 6.48,
+"end": 7.2
+},
+{
+"word": "neon",
+"start": 7.2,
+"end": 8.0
+},
+{
+"word": "sodium",
+"start": 8.0,
+"end": 8.719999
+},
+{
+"word": "magnesium",
+"start": 8.72,
+"end": 9.599999
+},
+{
+"word": "aluminum",
+"start": 9.599999,
+"end": 10.32
+},
+{
+"word": "silicon",
+"start": 10.32,
+"end": 11.12
+},
+{
+"word": "phosphorus",
+"start": 11.12,
+"end": 12.079999
+},
+{
+"word": "sulfur",
+"start": 12.08,
+"end": 12.719999
+},
+{
+"word": "chlorine",
+"start": 12.799999,
+"end": 13.5199995
+},
+{
+"word": "argon",
+"start": 13.5199995,
+"end": 14.16
+},
+{
+"word": "potassium",
+"start": 14.16,
+"end": 15.039999
+},
+{
+"word": "calcium",
+"start": 15.04,
+"end": 15.5199995
+}
+]
+},
+{
+"region": [
+6465120,
+6835200
+],
+"words": [
+{
+"word": "diamond",
+"start": 0.48,
+"end": 1.1999999
+},
+{
+"word": "rookie",
+"start": 1.1999999,
+"end": 1.76
+},
+{
+"word": "sapphire",
+"start": 1.76,
+"end": 2.48
+},
+{
+"word": "emerald",
+"start": 2.48,
+"end": 3.04
+},
+{
+"word": "amethyst",
+"start": 3.04,
+"end": 3.84
+},
+{
+"word": "topaz",
+"start": 3.84,
+"end": 4.64
+},
+{
+"word": "garnet",
+"start": 4.64,
+"end": 5.2799997
+},
+{
+"word": "aquamarine",
+"start": 5.2799997,
+"end": 6.16
+},
+{
+"word": "peridot",
+"start": 6.16,
+"end": 6.8799996
+},
+{
+"word": "opal",
+"start": 6.8799996,
+"end": 7.52
+},
+{
+"word": "turquoise",
+"start": 7.52,
+"end": 8.32
+},
+{
+"word": "spinel",
+"start": 8.32,
+"end": 9.04
+},
+{
+"word": "jade",
+"start": 9.04,
+"end": 9.679999
+},
+{
+"word": "zircon",
+"start": 9.679999,
+"end": 10.4
+},
+{
+"word": "tanzanite",
+"start": 10.4,
+"end": 11.28
+},
+{
+"word": "citrine",
+"start": 11.28,
+"end": 12.0
+},
+{
+"word": "moonstone",
+"start": 12.0,
+"end": 12.879999
+},
+{
+"word": "amber",
+"start": 12.88,
+"end": 13.44
+},
+{
+"word": "onyx",
+"start": 13.44,
+"end": 14.08
+},
+{
+"word": "lapis",
+"start": 14.08,
+"end": 14.4
+},
+{
+"word": "lazuli",
+"start": 14.4,
+"end": 15.04
+}
+]
+},
+{
+"region": [
+7053120,
+7535040
+],
+"words": [
+{
+"word": "labrador",
+"start": 0.48,
+"end": 1.04
+},
+{
+"word": "retriever",
+"start": 1.04,
+"end": 1.8399999
+},
+{
+"word": "german",
+"start": 1.8399999,
+"end": 2.1599998
+},
+{
+"word": "shepherd",
+"start": 2.1599998,
+"end": 2.8799999
+},
+{
+"word": "golden",
+"start": 2.8799999,
+"end": 3.1999998
+},
+{
+"word": "retriever",
+"start": 3.1999998,
+"end": 3.9999998
+},
+{
+"word": "french",
+"start": 4.0,
+"end": 4.24
+},
+{
+"word": "bulldog",
+"start": 4.24,
+"end": 5.04
+},
+{
+"word": "bulldog",
+"start": 5.04,
+"end": 5.68
+},
+{
+"word": "poodle",
+"start": 5.68,
+"end": 6.3199997
+},
+{
+"word": "beagle",
+"start": 6.3199997,
+"end": 6.96
+},
+{
+"word": "rottweiler",
+"start": 6.96,
+"end": 7.8399997
+},
+{
+"word": "yorkshire",
+"start": 7.8399997,
+"end": 8.24
+},
+{
+"word": "terrier",
+"start": 8.24,
+"end": 8.96
+},
+{
+"word": "boxer",
+"start": 8.96,
+"end": 9.599999
+},
+{
+"word": "daxhunt",
+"start": 9.599999,
+"end": 10.48
+},
+{
+"word": "siberian",
+"start": 10.48,
+"end": 10.96
+},
+{
+"word": "husky",
+"start": 10.96,
+"end": 11.5199995
+},
+{
+"word": "doberman",
+"start": 11.5199995,
+"end": 12.08
+},
+{
+"word": "pinscher",
+"start": 12.08,
+"end": 12.48
+},
+{
+"word": "great",
+"start": 12.754875,
+"end": 13.074875
+},
+{
+"word": "dane",
+"start": 13.074875,
+"end": 13.634875
+},
+{
+"word": "shih",
+"start": 13.634875,
+"end": 13.954875
+},
+{
+"word": "tzu",
+"start": 13.954875,
+"end": 14.354876
+},
+{
+"word": "chihuahua",
+"start": 14.354876,
+"end": 15.154875
+},
+{
+"word": "border",
+"start": 15.154875,
+"end": 15.474875
+},
+{
+"word": "collie",
+"start": 15.474875,
+"end": 16.194876
+},
+{
+"word": "australian",
+"start": 16.194876,
+"end": 16.674875
+},
+{
+"word": "shepherd",
+"start": 16.674875,
+"end": 17.394875
+},
+{
+"word": "cocker",
+"start": 17.394875,
+"end": 17.794876
+},
+{
+"word": "spaniel",
+"start": 17.794876,
+"end": 18.434875
+},
+{
+"word": "pembroke",
+"start": 18.434875,
+"end": 18.914875
+},
+{
+"word": "welsh",
+"start": 18.914875,
+"end": 19.234875
+},
+{
+"word": "corgi",
+"start": 19.234875,
+"end": 19.634876
+}
+]
+},
+{
+"region": [
+7753440,
+8131680
+],
+"words": [
+{
+"word": "nile",
+"start": 0.48,
+"end": 1.12
+},
+{
+"word": "amazon",
+"start": 1.12,
+"end": 1.76
+},
+{
+"word": "yangtze",
+"start": 1.76,
+"end": 2.6399999
+},
+{
+"word": "mississippi",
+"start": 2.6399999,
+"end": 3.5199997
+},
+{
+"word": "danube",
+"start": 3.6,
+"end": 4.48
+},
+{
+"word": "rhine",
+"start": 4.48,
+"end": 5.04
+},
+{
+"word": "ganges",
+"start": 5.04,
+"end": 5.8399997
+},
+{
+"word": "indus",
+"start": 5.8399997,
+"end": 6.48
+},
+{
+"word": "mekong",
+"start": 6.48,
+"end": 7.12
+},
+{
+"word": "volga",
+"start": 7.12,
+"end": 7.8399997
+},
+{
+"word": "tigris",
+"start": 7.8399997,
+"end": 8.639999
+},
+{
+"word": "euphrates",
+"start": 8.639999,
+"end": 9.5199995
+},
+{
+"word": "congo",
+"start": 9.5199995,
+"end": 10.32
+},
+{
+"word": "niger",
+"start": 10.32,
+"end": 11.039999
+},
+{
+"word": "zambezi",
+"start": 11.2,
+"end": 12.16
+},
+{
+"word": "moray",
+"start": 12.24,
+"end": 12.96
+},
+{
+"word": "yukon",
+"start": 12.96,
+"end": 13.679999
+},
+{
+"word": "thames",
+"start": 13.679999,
+"end": 14.4
+},
+{
+"word": "sen",
+"start": 14.4,
+"end": 14.799999
+},
+{
+"word": "hudson",
+"start": 14.799999,
+"end": 15.28
+}
+]
+},
+{
+"region": [
+8360160,
+8820960
+],
+"words": [
+{
+"word": "everest",
+"start": 0.39999998,
+"end": 1.1999999
+},
+{
+"word": "k2",
+"start": 1.1999999,
+"end": 1.8399999
+},
+{
+"word": "kankenjunga",
+"start": 1.8399999,
+"end": 2.8
+},
+{
+"word": "lhotse",
+"start": 2.8,
+"end": 3.4399998
+},
+{
+"word": "mokilu",
+"start": 3.4399998,
+"end": 4.16
+},
+{
+"word": "cho",
+"start": 4.16,
+"end": 4.4
+},
+{
+"word": "oyu",
+"start": 4.4,
+"end": 4.96
+},
+{
+"word": "dullagiri",
+"start": 4.96,
+"end": 5.92
+},
+{
+"word": "manaslu",
+"start": 5.92,
+"end": 6.7999997
+},
+{
+"word": "nanga",
+"start": 6.7999997,
+"end": 7.12
+},
+{
+"word": "parbat",
+"start": 7.12,
+"end": 7.8399997
+},
+{
+"word": "anapurna",
+"start": 7.8399997,
+"end": 8.639999
+},
+{
+"word": "gashabroom",
+"start": 8.639999,
+"end": 9.28
+},
+{
+"word": "one",
+"start": 9.28,
+"end": 9.76
+},
+{
+"word": "broad",
+"start": 9.76,
+"end": 10.0
+},
+{
+"word": "peak",
+"start": 10.0,
+"end": 10.48
+},
+{
+"word": "shishapongma",
+"start": 10.48,
+"end": 11.5199995
+},
+{
+"word": "mont",
+"start": 11.5199995,
+"end": 11.84
+},
+{
+"word": "blanc",
+"start": 11.84,
+"end": 12.48
+},
+{
+"word": "matterhorn",
+"start": 12.48,
+"end": 13.28
+},
+{
+"word": "denali",
+"start": 13.28,
+"end": 14.0
+},
+{
+"word": "akincagua",
+"start": 14.0,
+"end": 14.96
+},
+{
+"word": "kilimanjaro",
+"start": 14.96,
+"end": 15.839999
+},
+{
+"word": "elbrus",
+"start": 16.054937,
+"end": 16.854937
+},
+{
+"word": "vincent",
+"start": 16.854937,
+"end": 17.174938
+},
+{
+"word": "massef",
+"start": 17.174938,
+"end": 17.894938
+},
+{
+"word": "kuntak",
+"start": 17.894938,
+"end": 18.374937
+},
+{
+"word": "jaya",
+"start": 18.374937,
+"end": 18.774937
+}
+]
+},
+{
+"region": [
+9042240,
+9494880
+],
+"words": [
+{
+"word": "leonardo",
+"start": 0.48,
+"end": 1.04
+},
+{
+"word": "da",
+"start": 1.04,
+"end": 1.28
+},
+{
+"word": "vinci",
+"start": 1.28,
+"end": 1.9199998
+},
+{
+"word": "michelangelo",
+"start": 1.92,
+"end": 2.8799999
+},
+{
+"word": "rafael",
+"start": 2.8799999,
+"end": 3.6799998
+},
+{
+"word": "caravaggio",
+"start": 3.6799998,
+"end": 4.7999997
+},
+{
+"word": "rembrandt",
+"start": 4.7999997,
+"end": 5.68
+},
+{
+"word": "vermeer",
+"start": 5.7599998,
+"end": 6.48
+},
+{
+"word": "velasquez",
+"start": 6.48,
+"end": 7.52
+},
+{
+"word": "el",
+"start": 7.52,
+"end": 7.68
+},
+{
+"word": "greco",
+"start": 7.68,
+"end": 8.4
+},
+{
+"word": "turner",
+"start": 8.4,
+"end": 8.959999
+},
+{
+"word": "monet",
+"start": 9.04,
+"end": 9.44
+},
+{
+"word": "renoir",
+"start": 9.764937,
+"end": 10.6449375
+},
+{
+"word": "degas",
+"start": 10.6449375,
+"end": 11.364938
+},
+{
+"word": "cezanne",
+"start": 11.364938,
+"end": 12.164938
+},
+{
+"word": "van",
+"start": 12.164938,
+"end": 12.404938
+},
+{
+"word": "gogh",
+"start": 12.404938,
+"end": 12.884937
+},
+{
+"word": "goguin",
+"start": 12.884937,
+"end": 13.604938
+},
+{
+"word": "picasso",
+"start": 13.604938,
+"end": 14.484938
+},
+{
+"word": "matisse",
+"start": 14.484938,
+"end": 15.284937
+},
+{
+"word": "kandinsky",
+"start": 15.284937,
+"end": 16.324936
+},
+{
+"word": "pollak",
+"start": 16.404938,
+"end": 17.124937
+},
+{
+"word": "o'keefe",
+"start": 17.844936,
+"end": 18.484938
+}
+]
+},
+{
+"region": [
+9765600,
+10159200
+],
+"words": [
+{
+"word": "bach",
+"start": 0.48,
+"end": 1.12
+},
+{
+"word": "mozart",
+"start": 1.12,
+"end": 1.8399999
+},
+{
+"word": "beethoven",
+"start": 1.8399999,
+"end": 2.6399999
+},
+{
+"word": "haydn",
+"start": 2.6399999,
+"end": 3.1999998
+},
+{
+"word": "schubert",
+"start": 3.1999998,
+"end": 3.84
+},
+{
+"word": "brahms",
+"start": 3.84,
+"end": 4.48
+},
+{
+"word": "wagner",
+"start": 4.48,
+"end": 5.12
+},
+{
+"word": "tchaikovsky",
+"start": 5.12,
+"end": 6.0
+},
+{
+"word": "chopin",
+"start": 6.0,
+"end": 6.72
+},
+{
+"word": "liszt",
+"start": 6.72,
+"end": 7.2799997
+},
+{
+"word": "mendelssohn",
+"start": 7.2799997,
+"end": 8.0
+},
+{
+"word": "vivaldi",
+"start": 8.0,
+"end": 8.559999
+},
+{
+"word": "handel",
+"start": 8.754875,
+"end": 9.474875
+},
+{
+"word": "mahler",
+"start": 9.474875,
+"end": 10.034875
+},
+{
+"word": "bruckner",
+"start": 10.034875,
+"end": 10.754875
+},
+{
+"word": "debussy",
+"start": 10.754875,
+"end": 11.554875
+},
+{
+"word": "ravel",
+"start": 11.554875,
+"end": 12.194876
+},
+{
+"word": "stravinsky",
+"start": 12.194876,
+"end": 13.074875
+},
+{
+"word": "shostakovich",
+"start": 13.074875,
+"end": 14.034875
+},
+{
+"word": "prokofiev",
+"start": 14.034875,
+"end": 14.834875
+},
+{
+"word": "rimsky",
+"start": 14.834875,
+"end": 15.314875
+},
+{
+"word": "korsakoff",
+"start": 15.314875,
+"end": 16.034874
+}
+]
+},
+{
+"region": [
+10403040,
+10794720
+],
+"words": [
+{
+"word": "luna",
+"start": 0.48,
+"end": 1.1999999
+},
+{
+"word": "io",
+"start": 1.1999999,
+"end": 1.76
+},
+{
+"word": "europa",
+"start": 1.76,
+"end": 2.48
+},
+{
+"word": "ganymede",
+"start": 2.48,
+"end": 3.28
+},
+{
+"word": "callisto",
+"start": 3.28,
+"end": 4.0
+},
+{
+"word": "titan",
+"start": 4.0,
+"end": 4.56
+},
+{
+"word": "enceladus",
+"start": 4.56,
+"end": 5.52
+},
+{
+"word": "reya",
+"start": 5.52,
+"end": 6.16
+},
+{
+"word": "iapetus",
+"start": 6.16,
+"end": 7.04
+},
+{
+"word": "dion",
+"start": 7.04,
+"end": 7.68
+},
+{
+"word": "tethys",
+"start": 7.68,
+"end": 8.4
+},
+{
+"word": "mimas",
+"start": 8.4,
+"end": 9.36
+},
+{
+"word": "triton",
+"start": 9.36,
+"end": 10.08
+},
+{
+"word": "oberon",
+"start": 10.08,
+"end": 10.959999
+},
+{
+"word": "titania",
+"start": 10.96,
+"end": 11.5199995
+},
+{
+"word": "ariel",
+"start": 11.734875,
+"end": 12.454875
+},
+{
+"word": "umbriel",
+"start": 12.454875,
+"end": 13.254875
+},
+{
+"word": "miranda",
+"start": 13.254875,
+"end": 13.9748745
+},
+{
+"word": "phobos",
+"start": 14.054874,
+"end": 14.854875
+},
+{
+"word": "deimos",
+"start": 14.854875,
+"end": 15.494875
+},
+{
+"word": "charon",
+"start": 15.494875,
+"end": 15.894875
+}
+]
+},
+{
+"region": [
+11005440,
+11358240
+],
+"words": [
+{
+"word": "soccer",
+"start": 0.48,
+"end": 1.12
+},
+{
+"word": "basketball",
+"start": 1.12,
+"end": 1.8399999
+},
+{
+"word": "baseball",
+"start": 1.8399999,
+"end": 2.56
+},
+{
+"word": "cricket",
+"start": 2.56,
+"end": 3.12
+},
+{
+"word": "tennis",
+"start": 3.12,
+"end": 3.76
+},
+{
+"word": "badminton",
+"start": 3.76,
+"end": 4.56
+},
+{
+"word": "volleyball",
+"start": 4.56,
+"end": 5.2
+},
+{
+"word": "rugby",
+"start": 5.2,
+"end": 5.7599998
+},
+{
+"word": "hockey",
+"start": 5.7599998,
+"end": 6.3199997
+},
+{
+"word": "football",
+"start": 6.3199997,
+"end": 6.96
+},
+{
+"word": "golf",
+"start": 6.96,
+"end": 7.3599997
+},
+{
+"word": "swimming",
+"start": 7.3599997,
+"end": 7.9199996
+},
+{
+"word": "gymnastics",
+"start": 7.9199996,
+"end": 8.8
+},
+{
+"word": "boxing",
+"start": 8.8,
+"end": 9.36
+},
+{
+"word": "wrestling",
+"start": 9.36,
+"end": 10.0
+},
+{
+"word": "fencing",
+"start": 10.0,
+"end": 10.559999
+},
+{
+"word": "judo",
+"start": 10.559999,
+"end": 11.2
+},
+{
+"word": "taekwondo",
+"start": 11.2,
+"end": 12.0
+},
+{
+"word": "table",
+"start": 12.0,
+"end": 12.32
+},
+{
+"word": "tennis",
+"start": 12.32,
+"end": 12.96
+},
+{
+"word": "cycling",
+"start": 12.96,
+"end": 13.599999
+},
+{
+"word": "skateboarding",
+"start": 13.599999,
+"end": 14.16
+}
+]
+},
+{
+"region": [
+11578560,
+12000000
+],
+"words": [
+{
+"word": "chess",
+"start": 0.48,
+"end": 1.1999999
+},
+{
+"word": "checkers",
+"start": 1.1999999,
+"end": 1.8399999
+},
+{
+"word": "backgammon",
+"start": 1.8399999,
+"end": 2.6399999
+},
+{
+"word": "go",
+"start": 2.6399999,
+"end": 3.12
+},
+{
+"word": "scrabble",
+"start": 3.12,
+"end": 3.84
+},
+{
+"word": "monopoly",
+"start": 3.84,
+"end": 4.56
+},
+{
+"word": "clue",
+"start": 4.56,
+"end": 5.12
+},
+{
+"word": "risk",
+"start": 5.12,
+"end": 5.68
+},
+{
+"word": "catan",
+"start": 5.68,
+"end": 6.3999996
+},
+{
+"word": "ticket",
+"start": 6.3999996,
+"end": 6.72
+},
+{
+"word": "to",
+"start": 6.72,
+"end": 6.8799996
+},
+{
+"word": "ride",
+"start": 6.8799996,
+"end": 7.3599997
+},
+{
+"word": "pandemic",
+"start": 7.3599997,
+"end": 8.08
+},
+{
+"word": "carcasson",
+"start": 8.16,
+"end": 9.04
+},
+{
+"word": "dominion",
+"start": 9.04,
+"end": 9.76
+},
+{
+"word": "azul",
+"start": 9.76,
+"end": 10.48
+},
+{
+"word": "codenames",
+"start": 10.48,
+"end": 11.04
+},
+{
+"word": "battleship",
+"start": 11.384937,
+"end": 12.264937
+},
+{
+"word": "stratego",
+"start": 12.264937,
+"end": 13.1449375
+},
+{
+"word": "twister",
+"start": 13.1449375,
+"end": 13.864937
+},
+{
+"word": "trivial",
+"start": 13.864937,
+"end": 14.264937
+},
+{
+"word": "pursuit",
+"start": 14.264937,
+"end": 15.064937
+},
+{
+"word": "connect",
+"start": 15.1449375,
+"end": 15.464937
+},
+{
+"word": "four",
+"start": 15.464937,
+"end": 16.104937
+},
+{
+"word": "the",
+"start": 16.104937,
+"end": 16.264938
+},
+{
+"word": "game",
+"start": 16.264938,
+"end": 16.504936
+},
+{
+"word": "of",
+"start": 16.504936,
+"end": 16.744938
+},
+{
+"word": "life",
+"start": 16.744938,
+"end": 17.064938
+}
+]
+},
+{
+"region": [
+12212160,
+12645600
+],
+"words": [
+{
+"word": "spoon",
+"start": 0.48,
+"end": 1.28
+},
+{
+"word": "fork",
+"start": 1.28,
+"end": 1.92
+},
+{
+"word": "knife",
+"start": 1.92,
+"end": 2.6399999
+},
+{
+"word": "spatula",
+"start": 2.6399999,
+"end": 3.4399998
+},
+{
+"word": "ladle",
+"start": 3.4399998,
+"end": 4.16
+},
+{
+"word": "whisk",
+"start": 4.16,
+"end": 4.72
+},
+{
+"word": "tongs",
+"start": 4.72,
+"end": 5.44
+},
+{
+"word": "peeler",
+"start": 5.44,
+"end": 6.16
+},
+{
+"word": "grater",
+"start": 6.16,
+"end": 6.8799996
+},
+{
+"word": "colander",
+"start": 6.8799996,
+"end": 7.3599997
+},
+{
+"word": "rolling",
+"start": 7.7049375,
+"end": 8.104938
+},
+{
+"word": "pin",
+"start": 8.104938,
+"end": 8.664938
+},
+{
+"word": "measuring",
+"start": 8.664938,
+"end": 9.1449375
+},
+{
+"word": "cup",
+"start": 9.1449375,
+"end": 9.624937
+},
+{
+"word": "measuring",
+"start": 9.624937,
+"end": 10.024938
+},
+{
+"word": "spoon",
+"start": 10.024938,
+"end": 10.664938
+},
+{
+"word": "can",
+"start": 10.664938,
+"end": 10.904938
+},
+{
+"word": "opener",
+"start": 10.904938,
+"end": 11.544937
+},
+{
+"word": "bottle",
+"start": 11.544937,
+"end": 11.864937
+},
+{
+"word": "opener",
+"start": 11.864937,
+"end": 12.424938
+},
+{
+"word": "corkscrew",
+"start": 12.424938,
+"end": 13.224937
+},
+{
+"word": "cutting",
+"start": 13.224937,
+"end": 13.544937
+},
+{
+"word": "board",
+"start": 13.544937,
+"end": 14.104937
+},
+{
+"word": "sieve",
+"start": 14.104938,
+"end": 14.664938
+},
+{
+"word": "garlic",
+"start": 14.664938,
+"end": 14.984938
+},
+{
+"word": "press",
+"start": 14.984938,
+"end": 15.704937
+},
+{
+"word": "kitchen",
+"start": 15.704937,
+"end": 16.024937
+},
+{
+"word": "shears",
+"start": 16.024937,
+"end": 16.744938
+},
+{
+"word": "mortar",
+"start": 16.744938,
+"end": 17.064938
+},
+{
+"word": "and",
+"start": 17.064938,
+"end": 17.304937
+},
+{
+"word": "pestle",
+"start": 17.304937,
+"end": 17.624937
+}
+]
+},
+{
+"region": [
+12874080,
+13278720
+],
+"words": [
+{
+"word": "hammer",
+"start": 0.48,
+"end": 1.12
+},
+{
+"word": "chisel",
+"start": 1.12,
+"end": 1.76
+},
+{
+"word": "handsaw",
+"start": 1.76,
+"end": 2.56
+},
+{
+"word": "plane",
+"start": 2.56,
+"end": 3.1999998
+},
+{
+"word": "mallet",
+"start": 3.1999998,
+"end": 3.9199998
+},
+{
+"word": "coping",
+"start": 3.9199998,
+"end": 4.3199997
+},
+{
+"word": "saw",
+"start": 4.3199997,
+"end": 4.88
+},
+{
+"word": "rasp",
+"start": 4.88,
+"end": 5.68
+},
+{
+"word": "file",
+"start": 5.68,
+"end": 6.3199997
+},
+{
+"word": "spokeshave",
+"start": 6.3199997,
+"end": 7.2
+},
+{
+"word": "brace",
+"start": 7.2,
+"end": 7.52
+},
+{
+"word": "auger",
+"start": 7.8849373,
+"end": 8.524938
+},
+{
+"word": "screwdriver",
+"start": 8.524938,
+"end": 9.324938
+},
+{
+"word": "tape",
+"start": 9.324938,
+"end": 9.6449375
+},
+{
+"word": "measure",
+"start": 9.6449375,
+"end": 10.204937
+},
+{
+"word": "marking",
+"start": 10.204937,
+"end": 10.604938
+},
+{
+"word": "gauge",
+"start": 10.604938,
+"end": 11.244937
+},
+{
+"word": "tri",
+"start": 11.244938,
+"end": 11.564938
+},
+{
+"word": "square",
+"start": 11.564938,
+"end": 12.124937
+},
+{
+"word": "bevel",
+"start": 12.124937,
+"end": 12.524937
+},
+{
+"word": "gauge",
+"start": 12.524937,
+"end": 13.084937
+},
+{
+"word": "chalk",
+"start": 13.084937,
+"end": 13.404938
+},
+{
+"word": "line",
+"start": 13.404938,
+"end": 14.044937
+},
+{
+"word": "clamp",
+"start": 14.044937,
+"end": 14.684937
+},
+{
+"word": "router",
+"start": 14.6849375,
+"end": 15.244938
+},
+{
+"word": "draw",
+"start": 15.244938,
+"end": 15.564938
+},
+{
+"word": "knife",
+"start": 15.564938,
+"end": 16.044937
+},
+{
+"word": "drill",
+"start": 16.044937,
+"end": 16.364937
+}
+]
+},
+{
+"region": [
+13486080,
+13822080
+],
+"words": [
+{
+"word": "cotton",
+"start": 0.56,
+"end": 1.12
+},
+{
+"word": "linen",
+"start": 1.12,
+"end": 1.68
+},
+{
+"word": "silk",
+"start": 1.68,
+"end": 2.24
+},
+{
+"word": "wool",
+"start": 2.24,
+"end": 2.8
+},
+{
+"word": "polyester",
+"start": 2.8,
+"end": 3.52
+},
+{
+"word": "rayon",
+"start": 3.52,
+"end": 4.16
+},
+{
+"word": "nylon",
+"start": 4.16,
+"end": 4.7999997
+},
+{
+"word": "satin",
+"start": 4.7999997,
+"end": 5.3599997
+},
+{
+"word": "velvet",
+"start": 5.3599997,
+"end": 5.92
+},
+{
+"word": "chiffon",
+"start": 5.92,
+"end": 6.56
+},
+{
+"word": "denim",
+"start": 6.56,
+"end": 7.12
+},
+{
+"word": "twill",
+"start": 7.12,
+"end": 7.7599998
+},
+{
+"word": "flannel",
+"start": 7.7599998,
+"end": 8.4
+},
+{
+"word": "cashmere",
+"start": 8.4,
+"end": 9.04
+},
+{
+"word": "fleece",
+"start": 9.04,
+"end": 9.839999
+},
+{
+"word": "jersey",
+"start": 9.84,
+"end": 10.4
+},
+{
+"word": "lace",
+"start": 10.4,
+"end": 11.04
+},
+{
+"word": "tulle",
+"start": 11.04,
+"end": 11.599999
+},
+{
+"word": "canvas",
+"start": 11.599999,
+"end": 12.24
+},
+{
+"word": "organza",
+"start": 12.24,
+"end": 13.04
+},
+{
+"word": "acrylic",
+"start": 13.04,
+"end": 13.5199995
+}
+]
+},
+{
+"region": [
+14038080,
+14472960
+],
+"words": [
+{
+"word": "cinnamon",
+"start": 0.48,
+"end": 1.28
+},
+{
+"word": "cumin",
+"start": 1.28,
+"end": 1.92
+},
+{
+"word": "coriander",
+"start": 1.92,
+"end": 2.8
+},
+{
+"word": "turmeric",
+"start": 2.8,
+"end": 3.4399998
+},
+{
+"word": "paprika",
+"start": 3.4399998,
+"end": 4.24
+},
+{
+"word": "saffron",
+"start": 4.24,
+"end": 4.96
+},
+{
+"word": "cardamom",
+"start": 4.96,
+"end": 5.68
+},
+{
+"word": "cloves",
+"start": 5.68,
+"end": 6.3199997
+},
+{
+"word": "nutmeg",
+"start": 6.3199997,
+"end": 6.96
+},
+{
+"word": "ginger",
+"start": 6.96,
+"end": 7.6
+},
+{
+"word": "black",
+"start": 7.6,
+"end": 7.8399997
+},
+{
+"word": "pepper",
+"start": 7.8399997,
+"end": 8.48
+},
+{
+"word": "white",
+"start": 8.48,
+"end": 8.72
+},
+{
+"word": "pepper",
+"start": 8.72,
+"end": 9.36
+},
+{
+"word": "chili",
+"start": 9.36,
+"end": 9.679999
+},
+{
+"word": "powder",
+"start": 9.679999,
+"end": 10.32
+},
+{
+"word": "mustard",
+"start": 10.32,
+"end": 10.719999
+},
+{
+"word": "seeds",
+"start": 10.719999,
+"end": 11.44
+},
+{
+"word": "fennel",
+"start": 11.44,
+"end": 11.759999
+},
+{
+"word": "seeds",
+"start": 11.759999,
+"end": 12.32
+},
+{
+"word": "fenugreek",
+"start": 12.32,
+"end": 13.12
+},
+{
+"word": "star",
+"start": 13.12,
+"end": 13.44
+},
+{
+"word": "anise",
+"start": 13.44,
+"end": 14.0
+},
+{
+"word": "mace",
+"start": 14.0,
+"end": 14.48
+},
+{
+"word": "allspice",
+"start": 14.964937,
+"end": 15.844937
+},
+{
+"word": "sumac",
+"start": 15.844937,
+"end": 16.644938
+},
+{
+"word": "caraway",
+"start": 16.644938,
+"end": 17.204937
+},
+{
+"word": "seeds",
+"start": 17.204937,
+"end": 17.604937
+}
+]
+},
+{
+"region": [
+14702400,
+15084480
+],
+"words": [
+{
+"word": "cheddar",
+"start": 0.39999998,
+"end": 1.12
+},
+{
+"word": "mozzarella",
+"start": 1.12,
+"end": 1.9199998
+},
+{
+"word": "brie",
+"start": 1.92,
+"end": 2.48
+},
+{
+"word": "camembert",
+"start": 2.48,
+"end": 3.1999998
+},
+{
+"word": "gouda",
+"start": 3.1999998,
+"end": 3.84
+},
+{
+"word": "edam",
+"start": 3.84,
+"end": 4.4
+},
+{
+"word": "emmental",
+"start": 4.4,
+"end": 5.12
+},
+{
+"word": "gruyere",
+"start": 5.12,
+"end": 5.92
+},
+{
+"word": "parmesan",
+"start": 5.92,
+"end": 6.64
+},
+{
+"word": "pecorino",
+"start": 6.64,
+"end": 7.6
+},
+{
+"word": "roquefort",
+"start": 7.6,
+"end": 8.32
+},
+{
+"word": "gorgonzola",
+"start": 8.32,
+"end": 9.2
+},
+{
+"word": "stilton",
+"start": 9.2,
+"end": 9.92
+},
+{
+"word": "feta",
+"start": 9.92,
+"end": 10.48
+},
+{
+"word": "halloumi",
+"start": 10.48,
+"end": 11.2
+},
+{
+"word": "ricotta",
+"start": 11.2,
+"end": 11.92
+},
+{
+"word": "mascarpone",
+"start": 11.92,
+"end": 12.799999
+},
+{
+"word": "manchego",
+"start": 12.799999,
+"end": 13.599999
+},
+{
+"word": "provolone",
+"start": 13.599999,
+"end": 14.32
+},
+{
+"word": "jarlsberg",
+"start": 14.32,
+"end": 15.04
+},
+{
+"word": "havarti",
+"start": 15.04,
+"end": 15.5199995
+}
+]
+},
+{
+"region": [
+15309600,
+15700800
+],
+"words": [
+{
+"word": "baguette",
+"start": 0.39999998,
+"end": 1.1999999
+},
+{
+"word": "sourdough",
+"start": 1.1999999,
+"end": 1.92
+},
+{
+"word": "ciabatta",
+"start": 1.92,
+"end": 2.6399999
+},
+{
+"word": "focaccia",
+"start": 2.6399999,
+"end": 3.52
+},
+{
+"word": "brioche",
+"start": 3.52,
+"end": 4.3199997
+},
+{
+"word": "rye",
+"start": 4.3199997,
+"end": 4.56
+},
+{
+"word": "bread",
+"start": 4.56,
+"end": 5.12
+},
+{
+"word": "pumpernickel",
+"start": 5.12,
+"end": 5.92
+},
+{
+"word": "shala",
+"start": 5.92,
+"end": 6.56
+},
+{
+"word": "naan",
+"start": 6.56,
+"end": 7.12
+},
+{
+"word": "pita",
+"start": 7.12,
+"end": 7.68
+},
+{
+"word": "lavash",
+"start": 7.68,
+"end": 8.4
+},
+{
+"word": "tortilla",
+"start": 8.4,
+"end": 9.2
+},
+{
+"word": "arepa",
+"start": 9.2,
+"end": 10.0
+},
+{
+"word": "injera",
+"start": 10.0,
+"end": 10.719999
+},
+{
+"word": "bannock",
+"start": 10.719999,
+"end": 11.36
+},
+{
+"word": "soda",
+"start": 11.36,
+"end": 11.679999
+},
+{
+"word": "bread",
+"start": 11.679999,
+"end": 12.24
+},
+{
+"word": "bagel",
+"start": 12.24,
+"end": 12.879999
+},
+{
+"word": "english",
+"start": 12.88,
+"end": 13.2
+},
+{
+"word": "muffin",
+"start": 13.2,
+"end": 13.84
+},
+{
+"word": "panettone",
+"start": 13.84,
+"end": 14.639999
+},
+{
+"word": "johnny",
+"start": 14.639999,
+"end": 14.96
+},
+{
+"word": "cake",
+"start": 14.96,
+"end": 15.44
+},
+{
+"word": "mozzo",
+"start": 15.44,
+"end": 15.839999
+}
+]
+},
+{
+"region": [
+15907680,
+16306080
+],
+"words": [
+{
+"word": "ant",
+"start": 0.48,
+"end": 1.04
+},
+{
+"word": "bee",
+"start": 1.04,
+"end": 1.52
+},
+{
+"word": "wasp",
+"start": 1.52,
+"end": 2.1599998
+},
+{
+"word": "butterfly",
+"start": 2.1599998,
+"end": 2.8
+},
+{
+"word": "moth",
+"start": 2.8,
+"end": 3.28
+},
+{
+"word": "beetle",
+"start": 3.28,
+"end": 3.84
+},
+{
+"word": "ladybug",
+"start": 3.84,
+"end": 4.48
+},
+{
+"word": "dragonfly",
+"start": 4.48,
+"end": 5.3599997
+},
+{
+"word": "damselfly",
+"start": 5.3599997,
+"end": 6.08
+},
+{
+"word": "grasshopper",
+"start": 6.3649373,
+"end": 7.2449374
+},
+{
+"word": "cricket",
+"start": 7.2449374,
+"end": 7.964937
+},
+{
+"word": "cockroach",
+"start": 7.964937,
+"end": 8.764937
+},
+{
+"word": "termite",
+"start": 8.764937,
+"end": 9.404938
+},
+{
+"word": "praying",
+"start": 9.404938,
+"end": 9.724937
+},
+{
+"word": "mantis",
+"start": 9.724937,
+"end": 10.444937
+},
+{
+"word": "earwig",
+"start": 10.444937,
+"end": 11.084938
+},
+{
+"word": "silverfish",
+"start": 11.084938,
+"end": 11.964937
+},
+{
+"word": "flea",
+"start": 11.964937,
+"end": 12.604937
+},
+{
+"word": "louse",
+"start": 12.604937,
+"end": 13.244938
+},
+{
+"word": "aphid",
+"start": 13.244938,
+"end": 13.884937
+},
+{
+"word": "cicada",
+"start": 13.884937,
+"end": 14.604937
+},
+{
+"word": "lanternfly",
+"start": 14.604937,
+"end": 15.564938
+},
+{
+"word": "firefly",
+"start": 15.564938,
+"end": 16.124937
+}
+]
+},
+{
+"region": [
+16523520,
+17005920
+],
+"words": [
+{
+"word": "crocodile",
+"start": 0.39999998,
+"end": 1.28
+},
+{
+"word": "alligator",
+"start": 1.28,
+"end": 1.92
+},
+{
+"word": "caiman",
+"start": 1.92,
+"end": 2.56
+},
+{
+"word": "gharial",
+"start": 2.56,
+"end": 3.1999998
+},
+{
+"word": "komodo",
+"start": 3.1999998,
+"end": 3.6799998
+},
+{
+"word": "dragon",
+"start": 3.6799998,
+"end": 4.3199997
+},
+{
+"word": "green",
+"start": 4.3199997,
+"end": 4.7999997
+},
+{
+"word": "iguana",
+"start": 4.7999997,
+"end": 5.2799997
+},
+{
+"word": "chameleon",
+"start": 5.2799997,
+"end": 6.08
+},
+{
+"word": "gecko",
+"start": 6.08,
+"end": 6.8
+},
+{
+"word": "anole",
+"start": 6.8799996,
+"end": 7.52
+},
+{
+"word": "monitor",
+"start": 7.52,
+"end": 7.8399997
+},
+{
+"word": "lizard",
+"start": 7.8399997,
+"end": 8.559999
+},
+{
+"word": "skink",
+"start": 8.559999,
+"end": 9.2
+},
+{
+"word": "gila",
+"start": 9.2,
+"end": 9.599999
+},
+{
+"word": "monster",
+"start": 9.599999,
+"end": 10.24
+},
+{
+"word": "snapping",
+"start": 10.24,
+"end": 10.639999
+},
+{
+"word": "turtle",
+"start": 10.639999,
+"end": 11.2
+},
+{
+"word": "sea",
+"start": 11.2,
+"end": 11.44
+},
+{
+"word": "turtle",
+"start": 11.44,
+"end": 12.08
+},
+{
+"word": "tortoise",
+"start": 12.08,
+"end": 12.799999
+},
+{
+"word": "terrapin",
+"start": 12.799999,
+"end": 13.36
+},
+{
+"word": "python",
+"start": 13.764937,
+"end": 14.564938
+},
+{
+"word": "boa",
+"start": 14.564938,
+"end": 14.964937
+},
+{
+"word": "constrictor",
+"start": 14.964937,
+"end": 15.764937
+},
+{
+"word": "king",
+"start": 15.764937,
+"end": 16.004938
+},
+{
+"word": "cobra",
+"start": 16.004938,
+"end": 16.564938
+},
+{
+"word": "rattlesnake",
+"start": 16.564938,
+"end": 17.444937
+},
+{
+"word": "viper",
+"start": 17.444937,
+"end": 18.244938
+},
+{
+"word": "sea",
+"start": 18.964937,
+"end": 19.364937
+},
+{
+"word": "crate",
+"start": 19.364937,
+"end": 19.764938
+}
+]
+},
+{
+"region": [
+17258880,
+17694720
+],
+"words": [
+{
+"word": "lion",
+"start": 0.56,
+"end": 1.1999999
+},
+{
+"word": "elephant",
+"start": 1.1999999,
+"end": 1.8399999
+},
+{
+"word": "leopard",
+"start": 1.8399999,
+"end": 2.48
+},
+{
+"word": "cheetah",
+"start": 2.48,
+"end": 3.04
+},
+{
+"word": "giraffe",
+"start": 3.04,
+"end": 3.76
+},
+{
+"word": "zebra",
+"start": 3.76,
+"end": 4.4
+},
+{
+"word": "rhinoceros",
+"start": 4.4,
+"end": 5.2799997
+},
+{
+"word": "hippopotamus",
+"start": 5.2799997,
+"end": 6.3199997
+},
+{
+"word": "african",
+"start": 6.3199997,
+"end": 6.64
+},
+{
+"word": "buffalo",
+"start": 6.64,
+"end": 7.3599997
+},
+{
+"word": "hyena",
+"start": 7.3599997,
+"end": 8.08
+},
+{
+"word": "wildebeest",
+"start": 8.08,
+"end": 9.04
+},
+{
+"word": "warthog",
+"start": 9.04,
+"end": 9.76
+},
+{
+"word": "baboon",
+"start": 9.76,
+"end": 10.48
+},
+{
+"word": "gorilla",
+"start": 10.48,
+"end": 11.2
+},
+{
+"word": "chimpanzee",
+"start": 11.2,
+"end": 12.0
+},
+{
+"word": "ostrich",
+"start": 12.0,
+"end": 12.559999
+},
+{
+"word": "serval",
+"start": 13.864876,
+"end": 14.664875
+},
+{
+"word": "jackal",
+"start": 14.664875,
+"end": 15.464875
+},
+{
+"word": "meerkat",
+"start": 15.544875,
+"end": 16.344875
+},
+{
+"word": "okapi",
+"start": 16.344875,
+"end": 17.144875
+},
+{
+"word": "pangolin",
+"start": 17.144875,
+"end": 17.704876
+}
+]
+},
+{
+"region": [
+17930400,
+18391680
+],
+"words": [
+{
+"word": "orion",
+"start": 0.56,
+"end": 1.28
+},
+{
+"word": "ursa",
+"start": 1.28,
+"end": 1.5999999
+},
+{
+"word": "major",
+"start": 1.5999999,
+"end": 2.1599998
+},
+{
+"word": "ursa",
+"start": 2.1599998,
+"end": 2.48
+},
+{
+"word": "minor",
+"start": 2.48,
+"end": 3.04
+},
+{
+"word": "cassiopeia",
+"start": 3.04,
+"end": 3.9199998
+},
+{
+"word": "andromeda",
+"start": 3.9199998,
+"end": 4.72
+},
+{
+"word": "pegasus",
+"start": 4.72,
+"end": 5.52
+},
+{
+"word": "cygnus",
+"start": 5.52,
+"end": 6.24
+},
+{
+"word": "lyra",
+"start": 6.24,
+"end": 6.7999997
+},
+{
+"word": "aquila",
+"start": 6.7999997,
+"end": 7.44
+},
+{
+"word": "taurus",
+"start": 7.44,
+"end": 8.08
+},
+{
+"word": "gemini",
+"start": 8.08,
+"end": 8.8
+},
+{
+"word": "cancer",
+"start": 8.8,
+"end": 9.44
+},
+{
+"word": "leo",
+"start": 9.44,
+"end": 10.0
+},
+{
+"word": "virgo",
+"start": 10.0,
+"end": 10.639999
+},
+{
+"word": "libra",
+"start": 10.639999,
+"end": 11.2
+},
+{
+"word": "scorpius",
+"start": 11.2,
+"end": 12.0
+},
+{
+"word": "sagittarius",
+"start": 12.0,
+"end": 12.96
+},
+{
+"word": "capricornus",
+"start": 12.96,
+"end": 13.92
+},
+{
+"word": "aquarius",
+"start": 13.92,
+"end": 14.719999
+},
+{
+"word": "pisces",
+"start": 14.719999,
+"end": 15.28
+},
+{
+"word": "canis",
+"start": 15.534938,
+"end": 16.014938
+},
+{
+"word": "major",
+"start": 16.014938,
+"end": 16.654938
+},
+{
+"word": "canis",
+"start": 16.654938,
+"end": 17.054937
+},
+{
+"word": "minor",
+"start": 17.054937,
+"end": 17.774937
+},
+{
+"word": "centaurus",
+"start": 17.934938,
+"end": 18.734938
+}
+]
+},
+{
+"region": [
+18618720,
+18999840
+],
+"words": [
+{
+"word": "english",
+"start": 0.56,
+"end": 1.28
+},
+{
+"word": "spanish",
+"start": 1.28,
+"end": 2.0
+},
+{
+"word": "mandarin",
+"start": 2.0,
+"end": 2.72
+},
+{
+"word": "hindi",
+"start": 2.72,
+"end": 3.28
+},
+{
+"word": "arabic",
+"start": 3.28,
+"end": 3.9199998
+},
+{
+"word": "bengali",
+"start": 3.9199998,
+"end": 4.64
+},
+{
+"word": "portuguese",
+"start": 4.64,
+"end": 5.44
+},
+{
+"word": "russian",
+"start": 5.52,
+"end": 6.08
+},
+{
+"word": "japanese",
+"start": 6.08,
+"end": 6.8799996
+},
+{
+"word": "punjabi",
+"start": 6.8799996,
+"end": 7.7599998
+},
+{
+"word": "german",
+"start": 7.7599998,
+"end": 8.4
+},
+{
+"word": "javanese",
+"start": 8.4,
+"end": 9.2
+},
+{
+"word": "korean",
+"start": 9.2,
+"end": 9.919999
+},
+{
+"word": "french",
+"start": 9.92,
+"end": 10.48
+},
+{
+"word": "telugu",
+"start": 10.48,
+"end": 11.2
+},
+{
+"word": "marathi",
+"start": 11.2,
+"end": 12.0
+},
+{
+"word": "tamil",
+"start": 12.0,
+"end": 12.719999
+},
+{
+"word": "urdu",
+"start": 12.719999,
+"end": 13.36
+},
+{
+"word": "italian",
+"start": 13.36,
+"end": 14.0
+},
+{
+"word": "turkish",
+"start": 14.0,
+"end": 14.719999
+},
+{
+"word": "vietnamese",
+"start": 14.719999,
+"end": 15.36
+}
+]
+},
+{
+"region": [
+19230720,
+19652640
+],
+"words": [
+{
+"word": "california",
+"start": 0.48,
+"end": 1.4399999
+},
+{
+"word": "texas",
+"start": 1.4399999,
+"end": 2.08
+},
+{
+"word": "florida",
+"start": 2.08,
+"end": 2.8
+},
+{
+"word": "new",
+"start": 2.8,
+"end": 3.04
+},
+{
+"word": "york",
+"start": 3.04,
+"end": 3.52
+},
+{
+"word": "illinois",
+"start": 3.52,
+"end": 4.16
+},
+{
+"word": "pennsylvania",
+"start": 4.16,
+"end": 5.04
+},
+{
+"word": "ohio",
+"start": 5.04,
+"end": 5.7599998
+},
+{
+"word": "georgia",
+"start": 5.7599998,
+"end": 6.16
+},
+{
+"word": "north",
+"start": 6.5648746,
+"end": 6.884875
+},
+{
+"word": "carolina",
+"start": 6.884875,
+"end": 7.6848745
+},
+{
+"word": "michigan",
+"start": 7.6848745,
+"end": 8.404875
+},
+{
+"word": "new",
+"start": 8.404875,
+"end": 8.644875
+},
+{
+"word": "jersey",
+"start": 8.644875,
+"end": 9.204875
+},
+{
+"word": "virginia",
+"start": 9.204875,
+"end": 9.924874
+},
+{
+"word": "washington",
+"start": 10.004875,
+"end": 10.7248745
+},
+{
+"word": "arizona",
+"start": 10.804874,
+"end": 11.524875
+},
+{
+"word": "massachusetts",
+"start": 11.524875,
+"end": 12.404875
+},
+{
+"word": "tennessee",
+"start": 12.484875,
+"end": 13.284874
+},
+{
+"word": "indiana",
+"start": 13.284874,
+"end": 14.084875
+},
+{
+"word": "missouri",
+"start": 14.084875,
+"end": 14.884874
+},
+{
+"word": "wisconsin",
+"start": 14.884874,
+"end": 15.684875
+},
+{
+"word": "colorado",
+"start": 15.684875,
+"end": 16.484875
+},
+{
+"word": "minnesota",
+"start": 16.484875,
+"end": 17.044874
+}
+]
+},
+{
+"region": [
+19883040,
+20267040
+],
+"words": [
+{
+"word": "zeus",
+"start": 0.39999998,
+"end": 1.1999999
+},
+{
+"word": "hera",
+"start": 1.1999999,
+"end": 1.8399999
+},
+{
+"word": "poseidon",
+"start": 1.8399999,
+"end": 2.56
+},
+{
+"word": "demeter",
+"start": 2.56,
+"end": 3.1999998
+},
+{
+"word": "athena",
+"start": 3.1999998,
+"end": 3.84
+},
+{
+"word": "apollo",
+"start": 3.84,
+"end": 4.48
+},
+{
+"word": "artemis",
+"start": 4.48,
+"end": 5.12
+},
+{
+"word": "ares",
+"start": 5.12,
+"end": 5.84
+},
+{
+"word": "hephaestus",
+"start": 5.92,
+"end": 6.8799996
+},
+{
+"word": "aphrodite",
+"start": 6.8799996,
+"end": 7.68
+},
+{
+"word": "hermes",
+"start": 7.68,
+"end": 8.48
+},
+{
+"word": "dionysus",
+"start": 8.48,
+"end": 9.36
+},
+{
+"word": "hestia",
+"start": 9.36,
+"end": 10.08
+},
+{
+"word": "hades",
+"start": 10.08,
+"end": 10.879999
+},
+{
+"word": "persephone",
+"start": 10.96,
+"end": 11.759999
+},
+{
+"word": "eros",
+"start": 11.759999,
+"end": 12.48
+},
+{
+"word": "nike",
+"start": 12.48,
+"end": 13.2
+},
+{
+"word": "nemesis",
+"start": 13.2,
+"end": 13.999999
+},
+{
+"word": "pan",
+"start": 14.0,
+"end": 14.24
+},
+{
+"word": "helios",
+"start": 14.24,
+"end": 15.04
+},
+{
+"word": "selene",
+"start": 15.04,
+"end": 15.5199995
+}
+]
+},
+{
+"region": [
+20492160,
+20878080
+],
+"words": [
+{
+"word": "python",
+"start": 0.39999998,
+"end": 1.12
+},
+{
+"word": "java",
+"start": 1.12,
+"end": 1.68
+},
+{
+"word": "c",
+"start": 1.68,
+"end": 2.1599998
+},
+{
+"word": "c",
+"start": 2.1599998,
+"end": 2.3999999
+},
+{
+"word": "plus",
+"start": 2.3999999,
+"end": 2.72
+},
+{
+"word": "plus",
+"start": 2.72,
+"end": 3.04
+},
+{
+"word": "c",
+"start": 3.04,
+"end": 3.84
+},
+{
+"word": "javascript",
+"start": 4.0,
+"end": 4.88
+},
+{
+"word": "typescript",
+"start": 4.96,
+"end": 5.7599998
+},
+{
+"word": "ruby",
+"start": 5.7599998,
+"end": 6.3999996
+},
+{
+"word": "php",
+"start": 6.3999996,
+"end": 7.2
+},
+{
+"word": "swift",
+"start": 7.2,
+"end": 7.7599998
+},
+{
+"word": "kotlin",
+"start": 7.7599998,
+"end": 8.48
+},
+{
+"word": "go",
+"start": 8.48,
+"end": 8.96
+},
+{
+"word": "rust",
+"start": 8.96,
+"end": 9.599999
+},
+{
+"word": "scala",
+"start": 9.599999,
+"end": 10.24
+},
+{
+"word": "haskell",
+"start": 10.24,
+"end": 10.96
+},
+{
+"word": "elixir",
+"start": 10.96,
+"end": 11.679999
+},
+{
+"word": "erlang",
+"start": 11.679999,
+"end": 12.4
+},
+{
+"word": "closure",
+"start": 12.4,
+"end": 13.04
+},
+{
+"word": "lua",
+"start": 13.04,
+"end": 13.759999
+},
+{
+"word": "matlab",
+"start": 13.759999,
+"end": 14.559999
+},
+{
+"word": "fortran",
+"start": 14.559999,
+"end": 15.28
+},
+{
+"word": "cobalt",
+"start": 15.28,
+"end": 15.759999
+}
+]
+},
+{
+"region": [
+21082560,
+21442080
+],
+"words": [
+{
+"word": "toyota",
+"start": 0.56,
+"end": 1.28
+},
+{
+"word": "ford",
+"start": 1.28,
+"end": 1.8399999
+},
+{
+"word": "honda",
+"start": 1.8399999,
+"end": 2.3999999
+},
+{
+"word": "bmw",
+"start": 2.3999999,
+"end": 3.1999998
+},
+{
+"word": "mercedes",
+"start": 3.1999998,
+"end": 3.6799998
+},
+{
+"word": "benz",
+"start": 3.6799998,
+"end": 4.24
+},
+{
+"word": "volkswagen",
+"start": 4.24,
+"end": 5.12
+},
+{
+"word": "audi",
+"start": 5.2,
+"end": 5.7599998
+},
+{
+"word": "hyundai",
+"start": 5.7599998,
+"end": 6.56
+},
+{
+"word": "kia",
+"start": 6.56,
+"end": 7.2
+},
+{
+"word": "nissan",
+"start": 7.2,
+"end": 7.9199996
+},
+{
+"word": "subaru",
+"start": 7.9199996,
+"end": 8.72
+},
+{
+"word": "mazda",
+"start": 8.72,
+"end": 9.44
+},
+{
+"word": "chevrolet",
+"start": 9.44,
+"end": 10.24
+},
+{
+"word": "tesla",
+"start": 10.32,
+"end": 10.96
+},
+{
+"word": "renault",
+"start": 10.96,
+"end": 11.5199995
+},
+{
+"word": "peugeot",
+"start": 11.5199995,
+"end": 12.24
+},
+{
+"word": "fiat",
+"start": 12.24,
+"end": 12.799999
+},
+{
+"word": "volvo",
+"start": 12.799999,
+"end": 13.5199995
+},
+{
+"word": "jaguar",
+"start": 13.5199995,
+"end": 14.08
+},
+{
+"word": "porsche",
+"start": 14.08,
+"end": 14.48
+}
+]
+},
+{
+"region": [
+21655200,
+22171680
+],
+"words": [
+{
+"word": "us",
+"start": 0.48,
+"end": 0.79999995
+},
+{
+"word": "dollar",
+"start": 0.79999995,
+"end": 1.28
+},
+{
+"word": "euro",
+"start": 1.28,
+"end": 1.76
+},
+{
+"word": "japanese",
+"start": 1.76,
+"end": 2.1599998
+},
+{
+"word": "yen",
+"start": 2.1599998,
+"end": 2.72
+},
+{
+"word": "british",
+"start": 2.72,
+"end": 3.04
+},
+{
+"word": "pound",
+"start": 3.04,
+"end": 3.6799998
+},
+{
+"word": "swiss",
+"start": 3.6799998,
+"end": 4.0
+},
+{
+"word": "franc",
+"start": 4.0,
+"end": 4.4
+},
+{
+"word": "canadian",
+"start": 4.4,
+"end": 4.7999997
+},
+{
+"word": "dollar",
+"start": 4.7999997,
+"end": 5.3599997
+},
+{
+"word": "australian",
+"start": 5.3599997,
+"end": 5.92
+},
+{
+"word": "dollar",
+"start": 5.92,
+"end": 6.3999996
+},
+{
+"word": "new",
+"start": 6.3999996,
+"end": 6.56
+},
+{
+"word": "zealand",
+"start": 6.56,
+"end": 6.8799996
+},
+{
+"word": "dollar",
+"start": 6.8799996,
+"end": 7.44
+},
+{
+"word": "chinese",
+"start": 7.44,
+"end": 7.7599998
+},
+{
+"word": "yuan",
+"start": 7.7599998,
+"end": 8.4
+},
+{
+"word": "indian",
+"start": 8.4,
+"end": 8.8
+},
+{
+"word": "rupee",
+"start": 8.8,
+"end": 9.36
+},
+{
+"word": "brazilian",
+"start": 9.36,
+"end": 9.76
+},
+{
+"word": "real",
+"start": 9.76,
+"end": 10.24
+},
+{
+"word": "mexican",
+"start": 10.24,
+"end": 10.719999
+},
+{
+"word": "peso",
+"start": 10.719999,
+"end": 11.28
+},
+{
+"word": "south",
+"start": 11.28,
+"end": 11.5199995
+},
+{
+"word": "african",
+"start": 11.5199995,
+"end": 11.92
+},
+{
+"word": "rand",
+"start": 11.92,
+"end": 12.48
+},
+{
+"word": "russian",
+"start": 12.48,
+"end": 12.88
+},
+{
+"word": "ruble",
+"start": 12.88,
+"end": 13.44
+},
+{
+"word": "turkish",
+"start": 13.44,
+"end": 13.759999
+},
+{
+"word": "lira",
+"start": 13.759999,
+"end": 14.24
+},
+{
+"word": "swedish",
+"start": 14.384937,
+"end": 14.944938
+},
+{
+"word": "krona",
+"start": 14.944938,
+"end": 15.584937
+},
+{
+"word": "norwegian",
+"start": 15.584937,
+"end": 16.144938
+},
+{
+"word": "kron",
+"start": 16.144938,
+"end": 16.704937
+},
+{
+"word": "danish",
+"start": 16.704937,
+"end": 17.104937
+},
+{
+"word": "kron",
+"start": 17.104937,
+"end": 17.824936
+},
+{
+"word": "south",
+"start": 17.824938,
+"end": 18.144938
+},
+{
+"word": "korean",
+"start": 18.144938,
+"end": 18.544937
+},
+{
+"word": "won",
+"start": 18.544937,
+"end": 19.184937
+},
+{
+"word": "singapore",
+"start": 19.184937,
+"end": 19.584938
+},
+{
+"word": "dollar",
+"start": 19.584938,
+"end": 20.304937
+},
+{
+"word": "hong",
+"start": 20.304937,
+"end": 20.544937
+},
+{
+"word": "kong",
+"start": 20.544937,
+"end": 20.704937
+},
+{
+"word": "dollar",
+"start": 20.704937,
+"end": 21.104937
+}
+]
+},
+{
+"region": [
+22386720,
+22763040
+],
+"words": [
+{
+"word": "waltz",
+"start": 0.56,
+"end": 1.1999999
+},
+{
+"word": "tango",
+"start": 1.1999999,
+"end": 1.76
+},
+{
+"word": "foxtrot",
+"start": 1.76,
+"end": 2.48
+},
+{
+"word": "quickstep",
+"start": 2.48,
+"end": 3.12
+},
+{
+"word": "salsa",
+"start": 3.12,
+"end": 3.76
+},
+{
+"word": "bachata",
+"start": 3.76,
+"end": 4.48
+},
+{
+"word": "meringue",
+"start": 4.48,
+"end": 5.2
+},
+{
+"word": "samba",
+"start": 5.2,
+"end": 5.8399997
+},
+{
+"word": "rumba",
+"start": 5.8399997,
+"end": 6.48
+},
+{
+"word": "chacha",
+"start": 6.48,
+"end": 7.2799997
+},
+{
+"word": "jive",
+"start": 7.2799997,
+"end": 7.9199996
+},
+{
+"word": "swing",
+"start": 7.9199996,
+"end": 8.48
+},
+{
+"word": "lindy",
+"start": 8.48,
+"end": 8.88
+},
+{
+"word": "hop",
+"start": 8.88,
+"end": 9.28
+},
+{
+"word": "hip",
+"start": 9.28,
+"end": 9.5199995
+},
+{
+"word": "hop",
+"start": 9.5199995,
+"end": 9.999999
+},
+{
+"word": "ballet",
+"start": 10.0,
+"end": 10.559999
+},
+{
+"word": "tap",
+"start": 10.559999,
+"end": 10.8
+},
+{
+"word": "dance",
+"start": 10.8,
+"end": 11.36
+},
+{
+"word": "flamenco",
+"start": 11.36,
+"end": 12.16
+},
+{
+"word": "polka",
+"start": 12.16,
+"end": 12.799999
+},
+{
+"word": "bharatanatyam",
+"start": 12.799999,
+"end": 13.84
+},
+{
+"word": "kathak",
+"start": 13.84,
+"end": 14.559999
+},
+{
+"word": "breakdance",
+"start": 14.559999,
+"end": 15.2
+}
+]
+},
+{
+"region": [
+22980960,
+23426400
+],
+"words": [
+{
+"word": "fedora",
+"start": 0.39999998,
+"end": 1.12
+},
+{
+"word": "trilby",
+"start": 1.12,
+"end": 1.8399999
+},
+{
+"word": "bowler",
+"start": 1.8399999,
+"end": 2.3999999
+},
+{
+"word": "top",
+"start": 2.3999999,
+"end": 2.6399999
+},
+{
+"word": "hat",
+"start": 2.6399999,
+"end": 3.04
+},
+{
+"word": "beanie",
+"start": 3.04,
+"end": 3.6799998
+},
+{
+"word": "beret",
+"start": 3.6799998,
+"end": 4.3199997
+},
+{
+"word": "cloche",
+"start": 4.3199997,
+"end": 5.04
+},
+{
+"word": "boater",
+"start": 5.04,
+"end": 5.6
+},
+{
+"word": "panama",
+"start": 5.6,
+"end": 6.0
+},
+{
+"word": "hat",
+"start": 6.0,
+"end": 6.48
+},
+{
+"word": "bucket",
+"start": 6.48,
+"end": 6.7999997
+},
+{
+"word": "hat",
+"start": 6.7999997,
+"end": 7.2799997
+},
+{
+"word": "newsboy",
+"start": 7.2799997,
+"end": 7.8399997
+},
+{
+"word": "cap",
+"start": 7.8399997,
+"end": 8.4
+},
+{
+"word": "flat",
+"start": 8.4,
+"end": 8.639999
+},
+{
+"word": "cap",
+"start": 8.639999,
+"end": 9.2
+},
+{
+"word": "baseball",
+"start": 9.2,
+"end": 9.599999
+},
+{
+"word": "cap",
+"start": 9.599999,
+"end": 10.16
+},
+{
+"word": "cowboy",
+"start": 10.16,
+"end": 10.559999
+},
+{
+"word": "hat",
+"start": 10.559999,
+"end": 11.2
+},
+{
+"word": "sombrero",
+"start": 11.2,
+"end": 12.08
+},
+{
+"word": "fez",
+"start": 12.08,
+"end": 12.719999
+},
+{
+"word": "turban",
+"start": 12.719999,
+"end": 13.2
+},
+{
+"word": "tamo",
+"start": 13.664937,
+"end": 14.1449375
+},
+{
+"word": "shanter",
+"start": 14.1449375,
+"end": 14.784937
+},
+{
+"word": "ushanka",
+"start": 14.784937,
+"end": 15.584937
+},
+{
+"word": "pork",
+"start": 15.584937,
+"end": 15.904937
+},
+{
+"word": "pie",
+"start": 15.904937,
+"end": 16.144938
+},
+{
+"word": "hat",
+"start": 16.144938,
+"end": 16.704937
+},
+{
+"word": "wide",
+"start": 16.864937,
+"end": 17.184937
+},
+{
+"word": "brim",
+"start": 17.184937,
+"end": 17.504936
+},
+{
+"word": "sun",
+"start": 17.504936,
+"end": 17.744938
+},
+{
+"word": "hat",
+"start": 17.744938,
+"end": 18.064938
+}
+]
+},
+{
+"region": [
+23643360,
+24046560
+],
+"words": [
+{
+"word": "sneaker",
+"start": 0.56,
+"end": 1.28
+},
+{
+"word": "loafer",
+"start": 1.28,
+"end": 1.92
+},
+{
+"word": "oxford",
+"start": 1.92,
+"end": 2.56
+},
+{
+"word": "derby",
+"start": 2.56,
+"end": 3.12
+},
+{
+"word": "monk",
+"start": 3.12,
+"end": 3.4399998
+},
+{
+"word": "strap",
+"start": 3.4399998,
+"end": 4.0
+},
+{
+"word": "brogue",
+"start": 4.0,
+"end": 4.64
+},
+{
+"word": "chelsea",
+"start": 4.64,
+"end": 4.96
+},
+{
+"word": "boot",
+"start": 4.96,
+"end": 5.44
+},
+{
+"word": "chukka",
+"start": 5.44,
+"end": 5.8399997
+},
+{
+"word": "boot",
+"start": 5.8399997,
+"end": 6.3199997
+},
+{
+"word": "hiking",
+"start": 6.3199997,
+"end": 6.64
+},
+{
+"word": "boot",
+"start": 6.64,
+"end": 6.96
+},
+{
+"word": "work",
+"start": 7.234937,
+"end": 7.6349373
+},
+{
+"word": "boot",
+"start": 7.6349373,
+"end": 8.274937
+},
+{
+"word": "sandal",
+"start": 8.354938,
+"end": 8.994937
+},
+{
+"word": "flip",
+"start": 8.994937,
+"end": 9.234938
+},
+{
+"word": "flop",
+"start": 9.234938,
+"end": 9.794937
+},
+{
+"word": "mule",
+"start": 9.794937,
+"end": 10.354937
+},
+{
+"word": "clog",
+"start": 10.354937,
+"end": 10.994937
+},
+{
+"word": "pump",
+"start": 10.994937,
+"end": 11.554937
+},
+{
+"word": "stiletto",
+"start": 11.554937,
+"end": 12.354937
+},
+{
+"word": "wedge",
+"start": 12.354937,
+"end": 13.074937
+},
+{
+"word": "espadrille",
+"start": 13.074938,
+"end": 13.954937
+},
+{
+"word": "moccasin",
+"start": 13.954937,
+"end": 14.754937
+},
+{
+"word": "driving",
+"start": 14.754937,
+"end": 15.074937
+},
+{
+"word": "shoe",
+"start": 15.074937,
+"end": 15.714937
+},
+{
+"word": "ballet",
+"start": 15.714937,
+"end": 16.114937
+},
+{
+"word": "flat",
+"start": 16.114937,
+"end": 16.434937
+}
+]
+}
+]
