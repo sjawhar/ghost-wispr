@@ -3049,6 +3049,27 @@ sys.exit(0 if count else 2)
 PY
 }
 
+# write_settled_hold_check FROM_MS: the act-hold record check (write_hold_check), once the rows it
+# reads can exist. The loop writes an exchange's voice rows after the exchange ends, 10 s after the
+# room's last clip; each clip keeps it open. So wait for an exchange_end after FROM, the end of the
+# room's last clip, then give the rows write_settle_ms to be written and decided. Sets hold_rc:
+# 0 or 1 at once, else what the last read found by the bound.
+write_settle_ms=5000
+hold_rc=
+write_settled_hold_check() {
+  local by
+  wait_for_timing exchange_end "$1" "$(($(now_ms) + answer_timeout * 1000))" \
+    || unknown "write-acts: no exchange_end after the room's last clip; the exchange's voice rows are not written yet"
+  by=$((timing_at + write_settle_ms))
+  while :; do
+    write_hold_check
+    hold_rc=$?
+    ((hold_rc == 0 || hold_rc == 1)) && return 0
+    (($(now_ms) < by)) || return 0
+    sleep 0.5
+  done
+}
+
 step_write_acts() {
   local fixture_dir body key name index clip expected act link id deadline kind start path field created row_at status failure_wait spec comment_link= comment_id= comment_act=
   local -A clips texts
@@ -3162,8 +3183,7 @@ step_write_acts() {
       write_cancelled_absent "$comment_id" "${texts[cancelled]}" <"$http_body" \
         || fail 'write-acts: cancelled comment exists, or the comment list missed the control'
       pass 'write-acts: cancelled write has no link'
-      write_hold_check
-      hold_rc=$?
+      write_settled_hold_check "$clip_ended"
       ((hold_rc != 1)) || fail "write-acts: words the act's hold kept from the room are recorded as heard"
       ((hold_rc != 3)) || fail "write-acts: words during an act's hold are held or still pending"
       if ((hold_rc == 2)); then
@@ -3257,8 +3277,7 @@ step_write_acts() {
     write_check_timing "$act" "$deadline"
     pass "write-acts: $kind row $act and $link, read back after its 10 s window"
   done
-  write_hold_check
-  hold_rc=$?
+  write_settled_hold_check "$clip_ended"
   ((hold_rc != 1)) || fail "write-acts: words the act's hold kept from the room are recorded as heard"
   ((hold_rc != 3)) || fail "write-acts: words during an act's hold are held or still pending"
   ((hold_rc == 0)) || unknown "write-acts: cannot establish the act-hold record outcomes"
@@ -3437,11 +3456,12 @@ step_exchange() {
 }
 
 step_late_answer() {
-  local round start session end ready spoken deadline record row id go_end rc wake chime spoken_count
+  local round start session end ready ready_count deadline record row id go_end rc wake chime spoken_count
   start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$voice_gptlive"
   start_recording "$speaker_capture" "$work_dir/speaker.wav"
   for round in 1 2 3; do
     start=$(now_ms)
+    ready_count=$(ws_count voice_answer_ready)
     play_clip question "$question"
     deadline=$(($(now_ms) + answer_timeout * 1000))
     wait_for_event voice_exchange_started "$round" "$deadline" || fail 'late-answer: no voice exchange'
@@ -3449,14 +3469,25 @@ step_late_answer() {
     [[ -n $session ]] || unknown 'late-answer: exchange has no session'
     wait_for_timing exchange_end "$start" "$deadline" || unknown 'late-answer: no exchange_end'
     end=$timing_at
-    spoken=$(ws_after voice_spoken "$start" "$end")
-    if [[ -n $spoken ]]; then
-      note "late-answer: round $round answered inside the exchange"
-      continue
+    # The round's ready is the first one after its question began: a ready of an earlier round
+    # came, if at all, before that round's deadline. An acknowledgement inside the exchange is
+    # not the answer, which can still come late and be held: wait for this round's ready until
+    # its deadline before taking speech inside the exchange as the answer.
+    while :; do
+      ready=$(ws_after voice_answer_ready "$start" "$never_ms")
+      [[ -n $ready ]] && break
+      (($(now_ms) < deadline)) || break
+      sleep 0.1
+    done
+    if [[ -z $ready ]]; then
+      (($(ws_count voice_answer_ready) == ready_count)) \
+        || unknown 'late-answer: voice_answer_ready has no monotonic time'
+      if [[ -n $(ws_after voice_spoken "$start" "$end") ]]; then
+        note "late-answer: round $round answered inside the exchange"
+        continue
+      fi
+      fail 'late-answer: no voice_answer_ready'
     fi
-    wait_for_event voice_answer_ready 1 "$deadline" || fail 'late-answer: no voice_answer_ready'
-    ready=$(mono_ms "$event_json")
-    whole_number "$ready" || unknown 'late-answer: voice_answer_ready has no monotonic time'
     ((ready > end)) || fail 'late-answer: voice_answer_ready did not follow exchange_end'
     note "late-answer: voice_answer_ready $((ready - end)) ms after exchange_end"
     while :; do
