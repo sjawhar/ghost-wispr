@@ -1610,14 +1610,15 @@ journal_records() {
 }
 
 # timing_events: the voice timing log since the restart: {event, session_id, reason, input, speech,
-# at, at_us, wall, audible_us, lead_us, err_us, disruptions}: at on now_ms's clock (at_mono_ns), -1
-# for a line without one, at_us the same in microseconds, and wall on the wall clock (at_unix_ns), in
-# milliseconds. speech is the number the speaker gives each speech (internal/audio,
-# SpeechEvent.Speech), on its first_audio, speech_end and audible lines, or -1. An "audible" line
-# also gives, in microseconds on now_ms's clock, when its sound's first sample left the speaker's
-# buffer (audible_mono_ns, -1 without), how much earlier the sound can be (audible_lead_ns) and how
-# far off the time can be (audible_err_ns), each rounded outwards, and the disruptions the speaker
-# had had by then.
+# at, at_us, wall, audible_us, lead_us, err_us, disruptions, exchanges, complete}: at on now_ms's
+# clock (at_mono_ns), -1 for a line without one, at_us the same in microseconds, and wall on the
+# wall clock (at_unix_ns), in milliseconds. speech is the number the speaker gives each speech
+# (internal/audio, SpeechEvent.Speech), on its first_audio, speech_end and audible lines, or -1. An
+# "audible" line also gives, in microseconds on now_ms's clock, when its sound's first sample left
+# the speaker's buffer (audible_mono_ns, -1 without), how much earlier the sound can be
+# (audible_lead_ns) and how far off the time can be (audible_err_ns), each rounded outwards, and the
+# disruptions the speaker had had by then. A record_settled line gives the exchanges whose rows it
+# covers, comma-separated, and whether every row was stored (complete, null without).
 timing_events() {
   journal_records 'voice timing' | jq -c '{event: (.event // ""), session_id: (.session_id // ""),
     reason: (.reason // ""), input: (.input // ""),
@@ -1628,7 +1629,21 @@ timing_events() {
     audible_us: ((((.audible_mono_ns | tonumber?) // -1000) / 1000) | floor),
     lead_us: ((((.audible_lead_ns | tonumber?) // 0) / 1000) | ceil),
     err_us: ((((.audible_err_ns | tonumber?) // 0) / 1000) | ceil),
-    disruptions: ((.disruptions | tonumber?) // -1)}' 2>/dev/null
+    disruptions: ((.disruptions | tonumber?) // -1),
+    exchanges: ((.exchanges // "") | tostring),
+    complete: (if (.complete | type) == "boolean" then .complete else null end)}' 2>/dev/null
+}
+
+# record_settled_of SESSION EXCHANGE FROM_MS: "complete", "incomplete" or nothing: the first
+# record_settled line at or after FROM whose recording session is SESSION and whose exchanges hold
+# EXCHANGE, and whether every row of that conversation was stored. Another conversation's line, of
+# an earlier exchange whose reader ended late, covers none of this exchange's rows (Sol's sixth
+# review of #274).
+record_settled_of() {
+  timing_events | jq -r -n --arg s "$1" --arg n "$2" --argjson from "$3" \
+    '[inputs | select(.event == "record_settled" and .session_id == $s and .at >= $from
+       and (.exchanges | split(",") | index($n)) != null)] | min_by(.at) // empty
+     | if .complete == true then "complete" else "incomplete" end'
 }
 
 # audible_of INPUT FROM_MS TO_MS: "AUDIBLE_US LEAD_US ERR_US DISRUPTIONS" of the first "audible"
@@ -3302,14 +3317,16 @@ exchange_record() {
 # read with words of the voice and none pending decides, and one under said passes. control, for
 # the pause control: a row under said fails at any read; the record is judged once complete, on a
 # read begun after the unit's record_settled line after FROM, which it logs once its record queue
-# has written every row of the conversation the pause closed. A read with no pending row is no
+# has written every row of the conversation the pause closed: its own line, naming this session and
+# this exchange (record_settled_of), not an earlier conversation's. A read with no pending row is no
 # such barrier: a later run of the cut answer can still be on its way (Sol's fifth review of #274).
+# A line that says a row could not be stored leaves the record incomplete: UNKNOWN.
 check_exchange_record() {
   local session=$1 number=$2 mode=$3 from=${4:-} deadline record said uncertain pending settled=
   deadline=$(($(now_ms) + 30000))
   while :; do
     if [[ $mode == control ]]; then
-      settled=$(timing_first record_settled "$from" "$never_ms") \
+      settled=$(record_settled_of "$session" "$number" "$from") \
         || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
     fi
     record=$(exchange_record "$session" "$number") || unknown 'exchange: cannot read the voice record'
@@ -3319,12 +3336,14 @@ check_exchange_record() {
     if [[ $mode == control ]]; then
       ((said == 0)) || fail 'exchange: words the pause cut are recorded as heard'
       if [[ -n $settled ]]; then
+        [[ $settled == complete ]] \
+          || unknown "exchange: the unit could not store every row of exchange $number; its record is incomplete"
         ((pending == 0)) || fail "exchange: exchange $number still has pending words once the unit wrote its record"
         ((uncertain > 0)) || unknown 'exchange: the record holds no words of the voice'
         return
       fi
       (($(now_ms) < deadline)) \
-        || unknown 'exchange: no record_settled line within 30 s; the record of the paused conversation may be incomplete'
+        || unknown "exchange: no record_settled line for exchange $number within 30 s; the record of the paused conversation may be incomplete"
     elif ((said + uncertain > 0 && pending == 0)); then
       ((said > 0)) || fail 'exchange: the answer was not confirmed heard'
       pass 'exchange: the record confirms voice audio played'

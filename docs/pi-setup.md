@@ -2138,13 +2138,14 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    It then polls the first exchange's record for confirmed words, waits for that exchange to end,
    and pauses at the next answer's onset. The pause must reach the voice within 700 ms of
    `first_audio`; the cut words must be uncertain, not said. A row under said fails at any read.
-   The record is judged on a read begun after the service's `record_settled` timing line, which it
-   logs once it has written every row of the conversation the pause closed; with no such line
-   within 30 s the step reports `UNKNOWN`, and a row still pending then fails. A late pause or no
-   words gives `UNKNOWN`. Before updating to a release with delivery confirmation, run the same command against
-   the installed release: its pause control must fail. If it passes, the control has not
-   demonstrated the fault. The exchange step does not take `--go-ahead`; the `late-answer` and
-   `ask-agent` steps check held results.
+   The record is judged on a read begun after the service's `record_settled` timing line for that
+   recording session and exchange: the service logs one as each conversation's record is written,
+   naming the conversation's exchanges and whether it stored every row. With no such line within
+   30 s, or one that says a row could not be stored, the step reports `UNKNOWN`; a row still
+   pending then fails. A late pause or no words gives `UNKNOWN`. Before updating to a release with
+   delivery confirmation, run the same command against the installed release: its pause control
+   must fail. If it passes, the control has not demonstrated the fault. The exchange step does not
+   take `--go-ahead`; the `late-answer` and `ask-agent` steps check held results.
 
    The other record checks each run one step:
 
