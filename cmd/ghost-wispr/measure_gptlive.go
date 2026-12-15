@@ -89,6 +89,7 @@ const (
 	timelineRegionsFile   = "deepgram-regions.json"
 	timelineWindowsFile   = "windows.jsonl"
 	timelineClockFile     = "adapter-clock.json"
+	timelineEndFile       = "run-end.json"
 )
 
 // runMeasureGPTLiveTimeline checks D18's delivery window rule (dispatch://INFRA-4592, plan
@@ -413,14 +414,24 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 	guard := startTimelineGuard(ctx, o.statusURL, o.statusEvery)
 	defer func() { _ = guard.stop() }()
 	stopped := playTimeline(guard.ctx, o, b, rec, questions, interrupt, stderr)
-	closeErr := rec.close()
 	// A refusal wins over every other end of the session, its normal end included: settle
 	// waits for a read still in flight, and reads once more, before Deepgram hears anything.
-	if err := guard.settle(); err != nil {
-		kept()
-		return unknown("%v", err)
-	}
+	// The recorder keeps why the session stopped early (run-end.json), so that -score of the
+	// kept run reads it too: the files of a run cut short look like a shorter run.
+	refused := guard.settle()
 	switch {
+	case refused != nil:
+		rec.setStopped(refused.Error())
+	case ctx.Err() != nil:
+		rec.setStopped("interrupted")
+	case stopped.abort != "":
+		rec.setStopped(stopped.abort)
+	}
+	closeErr := rec.close()
+	switch {
+	case refused != nil:
+		kept()
+		return unknown("%v", refused)
 	case ctx.Err() != nil:
 		kept()
 		return unknown("interrupted")
@@ -439,9 +450,6 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 	if ctx.Err() != nil {
 		kept()
 		return unknown("interrupted")
-	}
-	if stopped.short != "" && !strings.HasPrefix(report.verdict, "FAIL: the adapter's clock") {
-		report.verdict = "UNKNOWN: " + stopped.short
 	}
 	return printTimeline(report, stdout, kept)
 }
@@ -555,12 +563,12 @@ func (g *timelineGuard) stop() error {
 	return g.failure()
 }
 
-// timelineStop is why a session stopped before its questions were done: abort when the run
-// must not go on to the analysis (a session that would not open or unmute), short when it
-// may but the verdict cannot rest on it. A refusal of the status and an interrupt are the
-// guard's and the context's, which runTimeline reads first.
+// timelineStop is why a session stopped before its questions were done when the run must not
+// go on to the analysis: a session that would not open or unmute. A short end, which the
+// analysis reads, is the recorder's (timelineRecorder.noteStopped); a refusal of the status and
+// an interrupt are the guard's and the context's, which runTimeline reads first.
 type timelineStop struct {
-	abort, short string
+	abort string
 }
 
 // playTimeline runs the session: it opens GPT-Live, unmutes it and releases its audio, as a
@@ -600,9 +608,7 @@ func playTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, r
 	p.end("")
 	_ = conv.Close()
 	wg.Wait()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return timelineStop{short: p.short}
+	return timelineStop{}
 }
 
 // timelinePlay is one session's driving: the feeder plays clips into in, the asker waits for
@@ -621,7 +627,8 @@ type timelinePlay struct {
 }
 
 // end stops the session's driving. why, when not "", is why the session ended short: the
-// first one given is kept, whether or not the driving had already stopped.
+// first one given is kept, whether or not the driving had already stopped, and goes to the
+// recorder, which keeps it with the run (run-end.json).
 func (p *timelinePlay) end(why string) {
 	if why != "" {
 		p.mu.Lock()
@@ -629,6 +636,7 @@ func (p *timelinePlay) end(why string) {
 			p.short = why
 		}
 		p.mu.Unlock()
+		p.rec.noteStopped(why)
 	}
 	p.stopOnce.Do(func() { close(p.stop) })
 }
@@ -866,11 +874,13 @@ type timelineQuestionLine struct {
 }
 
 // timelineTrace is one run as the analysis reads it: the primary stream's length and deltas,
-// the transcript's fragments, the questions asked, each SpeechEnded's count, and the first count
-// of the adapter's that was not the instrument's, from the live run or its adapter-clock.json.
-// dir holds primary.pcm. noQuestions is set for a kept run with no questions.jsonl, whose
-// answers' starts are not known; clockUnchecked for one with no adapter-clock.json, whose
-// adapter's count nothing checked.
+// the transcript's fragments, the questions asked, each SpeechEnded's count, the first count of
+// the adapter's that was not the instrument's, from the live run or its adapter-clock.json, and
+// why the live run stopped before its questions were done ("" when it did not), from the live
+// run or its run-end.json. dir holds primary.pcm. noQuestions is set for a kept run with no
+// questions.jsonl, whose answers' starts are not known; clockUnchecked for one with no
+// adapter-clock.json, whose adapter's count nothing checked; endUnchecked for one with no
+// run-end.json, whose end nothing recorded.
 type timelineTrace struct {
 	dir            string
 	n              int64
@@ -879,8 +889,10 @@ type timelineTrace struct {
 	questions      []timelineQuestion
 	speechEnds     []int64
 	clockFault     string
+	stopped        string
 	noQuestions    bool
 	clockUnchecked bool
+	endUnchecked   bool
 }
 
 // timelineRecorder keeps what the session's Trace gives: the primary stream, counted by the
@@ -1015,6 +1027,23 @@ func (r *timelineRecorder) answerSince(from int64) (first, last, now int64, hear
 	return first, last, r.n, heard
 }
 
+// noteStopped keeps why the session ended short, the first reason given.
+func (r *timelineRecorder) noteStopped(why string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped == "" {
+		r.stopped = why
+	}
+}
+
+// setStopped keeps why the session stopped, in place of any short end noted before: a refusal of
+// the recorder's status, an interrupt, or a session that would not open.
+func (r *timelineRecorder) setStopped(why string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopped = why
+}
+
 // count is the stream's count now.
 func (r *timelineRecorder) count() int64 {
 	r.mu.Lock()
@@ -1025,12 +1054,14 @@ func (r *timelineRecorder) count() int64 {
 // resumed says whether the answer playing before a question went on after the question's clip
 // started at start and ended at end (D23): a loud frame that starts before end, when no answer to
 // the question can have begun; or a loud frame that starts at or after end whose text came after
-// start and in the predecessor's run. A loud frame's text is the last lettered fragment that
-// arrived at or before its start (text leads its audio), and the predecessor's run is D18's run
-// of the last lettered fragment that arrived before start: a run is one answer. Audio that has no
-// text since start, or whose text starts a new run, counts as the question's own answer: on the
-// wire a new answer's timeline comes 2 s or more after the last one (run 2: 9.8 s or more apart),
-// so it starts a new run.
+// start, has its start_ms and end_ms, and falls in the predecessor's run. A loud frame's text is
+// the last lettered fragment that arrived at or before its start (text leads its audio), and the
+// predecessor's run is D18's run of the last lettered fragment that arrived before start: a run
+// is one answer. A timed fragment's run follows from its own times, so it shows the answer went
+// on; an untimed one stays in the run before it whoever's it is, so it shows nothing. Audio with
+// no such text counts as the question's own answer, and the question stays back, whose unknown
+// words are bounded: on the wire a new answer's timeline comes 2 s or more after the last one
+// (run 2: 9.8 s or more apart), so it starts a new run.
 func (r *timelineRecorder) resumed(start, end int64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1067,7 +1098,7 @@ func (r *timelineRecorder) resumed(start, end int64) bool {
 			if at < end {
 				return true
 			}
-			if text := textAt(at); text >= 0 && r.fragments[text].N >= start && runOf(text) == predecessor {
+			if text := textAt(at); text >= 0 && r.fragments[text].N >= start && r.fragments[text].StartMS != nil && r.fragments[text].EndMS != nil && runOf(text) == predecessor {
 				return true
 			}
 		}
@@ -1076,7 +1107,7 @@ func (r *timelineRecorder) resumed(start, end int64) bool {
 }
 
 // close ends the recording: later Trace calls are dropped, and the files are written out,
-// questions.jsonl and adapter-clock.json among them.
+// questions.jsonl, adapter-clock.json and run-end.json among them.
 func (r *timelineRecorder) close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1090,6 +1121,7 @@ func (r *timelineRecorder) close() error {
 	r.keep(0, r.fragFile.Close())
 	r.keep(0, writeTimelineQuestions(r.dir, r.questions))
 	r.keep(0, writeTimelineClock(r.dir, r.clockFault))
+	r.keep(0, writeTimelineEnd(r.dir, r.stopped))
 	return r.writeErr
 }
 
@@ -1107,6 +1139,23 @@ func writeTimelineClock(dir, fault string) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, timelineClockFile), append(data, '\n'), 0o600)
+}
+
+// timelineEndLine is run-end.json: why the live run stopped before its questions were done ("" when
+// it did not): the recorder leaving pause, an interrupt, a session that would not open, or a short
+// end (the session ending; timelineUnanswered questions in a row with no answer). The kept files
+// cannot show it: a run cut short looks like a shorter run.
+type timelineEndLine struct {
+	Stopped *string `json:"stopped"`
+}
+
+// writeTimelineEnd writes run-end.json with why the live run stopped early, "" for a normal end.
+func writeTimelineEnd(dir, stopped string) error {
+	data, err := json.Marshal(timelineEndLine{Stopped: &stopped})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, timelineEndFile), append(data, '\n'), 0o600)
 }
 
 // writeTimelineQuestions writes questions.jsonl: one line per question asked, in order.
@@ -1137,10 +1186,10 @@ func keptErrorf(format string, args ...any) error {
 
 // loadTimelineTrace reads a kept run's directory for -score: primary.pcm, cut into the 100 ms
 // deltas GPT-Live's primary connection sends; transcript.jsonl; questions.jsonl, or, with none (a
-// run kept before the kinds, as run 2), one list question from the stream's start; and
-// adapter-clock.json, the live run's check of the adapter's count. Each SpeechEnded is placed
-// where D1 closes its speech. An unreadable directory or file is an error; files that disagree
-// are a timelineKeptError.
+// run kept before the kinds, as run 2), one list question from the stream's start;
+// adapter-clock.json, the live run's check of the adapter's count; and run-end.json, why the
+// live run stopped early. Each SpeechEnded is placed where D1 closes its speech. An unreadable
+// directory or file is an error; files that disagree are a timelineKeptError.
 func loadTimelineTrace(dir string) (*timelineTrace, error) {
 	tr := &timelineTrace{dir: dir}
 	pcm, err := os.Open(filepath.Join(dir, "primary.pcm"))
@@ -1220,6 +1269,19 @@ func loadTimelineTrace(dir string) (*timelineTrace, error) {
 			return nil, keptErrorf("%s holds no fault, not even \"\": %s", timelineClockFile, bytes.TrimSpace(data))
 		}
 		tr.clockFault = *clock.Fault
+	}
+	data, err = os.ReadFile(filepath.Join(dir, timelineEndFile))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		tr.endUnchecked = true
+	case err != nil:
+		return nil, err
+	default:
+		var end timelineEndLine
+		if err := json.Unmarshal(data, &end); err != nil || end.Stopped == nil {
+			return nil, keptErrorf("%s holds no stop reason, not even \"\": %s", timelineEndFile, bytes.TrimSpace(data))
+		}
+		tr.stopped = *end.Stopped
 	}
 	for _, sp := range timelineSpeeches(tr.deltas) {
 		tr.speechEnds = append(tr.speechEnds, sp.out.end)
@@ -1627,12 +1689,16 @@ func timelineVerdict(tr *timelineTrace, scored []timelineScored, tallies map[str
 		}
 	}
 	switch outside := timelineOutside(scored, tr); {
+	case tr.stopped != "":
+		return "UNKNOWN: " + tr.stopped
 	case insertRan && !insertOK:
 		return "UNKNOWN: Deepgram's word times do not follow the audio"
 	case controlA != "":
 		return "UNKNOWN: the coverage check cannot fail (" + controlA + ")"
 	case tr.clockUnchecked:
 		return fmt.Sprintf("UNKNOWN: the kept run holds no %s, the live run's check that the adapter counted the primary stream as the instrument did; every window rests on those counts", timelineClockFile)
+	case tr.endUnchecked:
+		return fmt.Sprintf("UNKNOWN: the kept run holds no %s, which says whether the live run stopped before its questions were done", timelineEndFile)
 	case outside != "" && insertRan:
 		return "FAIL: " + outside
 	case len(short) > 0:

@@ -1808,8 +1808,10 @@ the recorder's transcription provider with its key.
      (the voice's speech closed), so the answers come about 4 s apart. Put each after a `list` or
      `explain` question. When the answer before it goes on after the follow-up started (a pause
      inside that answer outlasted 2 s), it is recorded as `barge`: audio while the follow-up
-     plays, or audio after it whose text continues that answer's run of transcript (the rule's
-     runs: one run is one answer).
+     plays, or audio after it whose text has its `start_ms` and `end_ms` and continues that
+     answer's run of transcript (the rule's runs: one run is one answer). Text with no times
+     shows nothing of whose answer it is, so the question stays `back`, whose unknown words are
+     bounded.
    - `barge`: 4 s after its answer's first loud frame, the command plays `interrupt.wav`
      ("Wait, stop.", with no wake word), and the next question waits 5 s with no loud frame
      after that. A directory with a `barge` question and no `interrupt.wav` is refused (exit 2);
@@ -1834,11 +1836,12 @@ the recorder's transcription provider with its key.
    temporary directory unless given, mode 0700) GPT-Live's stream (`primary.pcm`), its
    transcript (`transcript.jsonl`), the questions asked (`questions.jsonl`: each one's name,
    kind, where it started on the stream, and where `interrupt.wav` started in a `barge` answer),
-   Deepgram's answers (`deepgram-regions.json`), each measured word's window (`windows.jsonl`)
-   and the run's check that GPT-Live's adapter counted the stream as the command did
-   (`adapter-clock.json`), and deletes them at the end unless `-keep` is given. Three questions in
-   a row with no answer within 30 s, the last three of `-once` included, or a session that ends,
-   stop it early, UNKNOWN; Ctrl-C stops it too.
+   Deepgram's answers (`deepgram-regions.json`), each measured word's window (`windows.jsonl`),
+   the run's check that GPT-Live's adapter counted the stream as the command did
+   (`adapter-clock.json`) and why the run stopped before its questions were done, if it did
+   (`run-end.json`), and deletes them at the end unless `-keep` is given. Three questions in a row
+   with no answer within 30 s, the last three of `-once` included, a session that ends, or the
+   recorder leaving pause stop it early, UNKNOWN; Ctrl-C stops it too.
 3. Score a kept run again, with the same `systemd-run` line and this command in place of the
    last line:
 
@@ -1849,9 +1852,10 @@ the recorder's transcription provider with its key.
    `-score` opens no session, reads no `/api/status` and needs no paused recorder. It reads the
    kept files, asks Deepgram only for what `deepgram-regions.json` does not hold (it writes the
    file then) and for control (b), prints the same report and verdict, and writes
-   `windows.jsonl` again. It keeps the live run's clock check: a fault in `adapter-clock.json`
-   FAILs the run again, and a kept directory with no `adapter-clock.json` reads UNKNOWN, since
-   every window rests on the adapter's counts and the kept files cannot show them right. A kept
+   `windows.jsonl` again. It keeps what the live run saw that the kept files cannot show: a fault
+   in `adapter-clock.json` FAILs the run again, a reason in `run-end.json` makes it UNKNOWN again,
+   and a kept directory with no `adapter-clock.json` or no `run-end.json` reads UNKNOWN, since
+   every window rests on the adapter's counts and a run cut short looks like a shorter run. A kept
    directory with no `questions.jsonl`, from before the kinds, is one `list` question; its report
    leaves out what needs to know where each answer starts.
 4. Read the report. Each word Deepgram hears is matched to the transcript by its text alone. A

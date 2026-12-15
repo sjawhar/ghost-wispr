@@ -853,9 +853,11 @@ func TestAWordWithAFragmentMissingItsEventIDIsUnknown(t *testing.T) {
 }
 
 // TestOnceKeepsThreeUnansweredQuestionsAtTheEnd fails if -once, whose last three questions get no
-// answer, ends without the short run's reason, which makes the run UNKNOWN; or if two unanswered
-// at the end, which the instrument allows, give one. Sol's reproduction on PR #275, round 1: a run
-// whose earlier answers met the minimum passed.
+// answer, ends without the short run's reason, which makes the run UNKNOWN, live and under -score
+// of its kept directory; if two unanswered at the end, which the instrument allows, give one; or
+// if a kept directory with no run-end.json can PASS. Sol's reproductions on PR #275: round 1, a
+// run whose earlier answers met the minimum passed; round 2, the live run read UNKNOWN and -score
+// of the same directory passed.
 func TestOnceKeepsThreeUnansweredQuestionsAtTheEnd(t *testing.T) {
 	for _, tc := range []struct {
 		unanswered int
@@ -870,7 +872,9 @@ func TestOnceKeepsThreeUnansweredQuestionsAtTheEnd(t *testing.T) {
 			o:   &timelineOptions{once: true, quietAfter: 5 * time.Second, answerTimeout: time.Millisecond},
 			rec: r, clips: make(chan []int16), clipDone: make(chan struct{}), stop: make(chan struct{}),
 		}
+		fed := make(chan struct{})
 		go func() { // a feeder that plays each clip at once, into a GPT-Live that says nothing
+			defer close(fed)
 			for {
 				select {
 				case <-p.clips:
@@ -890,9 +894,30 @@ func TestOnceKeepsThreeUnansweredQuestionsAtTheEnd(t *testing.T) {
 		}
 		p.ask(questions, nil)
 		p.end("")
-		_ = r.close()
+		<-fed
+		if err := r.close(); err != nil {
+			t.Fatal(err)
+		}
 		if !strings.HasPrefix(p.short, tc.short) || tc.short == "" && p.short != "" {
 			t.Fatalf("%d unanswered at the end: the run ended short for %q, want %q", tc.unanswered, p.short, tc.short)
+		}
+		var stdout, stderr strings.Builder
+		code := scoreTimeline(t.Context(), &timelineOptions{score: r.dir}, newFakeListen(t).client(), &stdout, &stderr)
+		switch last := lastLine(stdout.String()); {
+		case tc.short != "" && (code != 1 || !strings.HasPrefix(last, "UNKNOWN: "+tc.short)):
+			t.Fatalf("-score of the kept run that ended short: exit %d, verdict %q; want 1 and UNKNOWN: %s", code, last, tc.short)
+		case tc.short == "" && code != 0:
+			t.Fatalf("control: -score of two unanswered at the end: exit %d, verdict %q; want 0", code, last)
+		}
+		if tc.short == "" {
+			if err := os.Remove(filepath.Join(r.dir, "run-end.json")); err != nil {
+				t.Fatal(err)
+			}
+			stdout.Reset()
+			code := scoreTimeline(t.Context(), &timelineOptions{score: r.dir}, newFakeListen(t).client(), &stdout, &stderr)
+			if last := lastLine(stdout.String()); code != 1 || !strings.HasPrefix(last, "UNKNOWN: ") || !strings.Contains(last, "run-end.json") {
+				t.Fatalf("a kept run with no run-end.json: exit %d, verdict %q; want 1 and UNKNOWN naming the file", code, last)
+			}
 		}
 	}
 }
@@ -929,10 +954,15 @@ func keptRun2(t *testing.T) (dir string, deepgram *fakeListen) {
 			t.Fatal(err)
 		}
 	}
-	// Run 2's live instrument checked the adapter's clock and found no fault: at 57531a6e it gave
-	// its window verdict, as run-keep-20261214-2119/report.txt's last line does, only once every
-	// Trace event's n matched its own count. That release kept no record of the check.
+	// Run 2's live instrument checked the adapter's clock and found no fault, and did not end
+	// short: at 57531a6e it gave its window verdict, as run-keep-20261214-2119/report.txt's last
+	// line does, only once every Trace event's n matched its own count and the run had not ended
+	// short (a short end replaced that verdict with UNKNOWN). That release kept no record of
+	// either.
 	if err := os.WriteFile(filepath.Join(dir, "adapter-clock.json"), []byte(`{"fault":""}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "run-end.json"), []byte(`{"stopped":""}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var regions []timelineRegion
@@ -1609,6 +1639,125 @@ func TestABackQuestionWhosePredecessorResumesAfterItIsBarge(t *testing.T) {
 	}
 }
 
+// TestOnlyTimedTextContinuingTheAnswerMakesABackQuestionBarge fails if audio after a back clip
+// counts as its predecessor going on when the text it follows has no times: D18's runs keep such
+// a fragment in the run before it, so its run shows nothing of whose answer it is, and the
+// question must stay back, whose unknown words are bounded. Sol's reproduction on PR #275, round
+// 2: an untimed first fragment of a new answer made the back question barge. The controls: the
+// same fragment timed as a new answer stays back; timed as the predecessor's next slot it is
+// barge.
+func TestOnlyTimedTextContinuingTheAnswerMakesABackQuestionBarge(t *testing.T) {
+	pcm := make([]int16, synthDelta)
+	for i := range pcm {
+		pcm[i] = 2000
+	}
+	for _, tc := range []struct {
+		name           string
+		startMS, endMS *int64
+		barge          bool
+	}{
+		{"untimed", nil, nil, false},
+		{"timed as a new answer", int64Ptr(5000), int64Ptr(5200), false},
+		{"timed as the predecessor's next slot", int64Ptr(200), int64Ptr(400), true},
+	} {
+		r := &timelineRecorder{timelineTrace: timelineTrace{
+			fragments: []gptlive.Fragment{
+				{Text: " previous", StartMS: int64Ptr(0), EndMS: int64Ptr(200), EventID: "previous", N: 0},
+				{Text: " next", StartMS: tc.startMS, EndMS: tc.endMS, EventID: "next", N: 96000},
+				{Text: " answer", StartMS: int64Ptr(5200), EndMS: int64Ptr(5400), EventID: "answer", N: 98400},
+			},
+			deltas: []timelineDelta{timelineDeltaOf(96000, int16Bytes(pcm))},
+		}}
+		// The back clip is [72000, 81600), 3,000 to 3,400 ms; the audio starts at 4,000 ms.
+		if got := r.resumed(72000, 81600); got != tc.barge {
+			t.Errorf("%s: resumed %v, want %v", tc.name, got, tc.barge)
+		}
+	}
+}
+
+// TestAnUntimedNewAnswerKeepsItsBackQuestionsBound fails if back answers whose first fragments
+// have no times are made barge, which takes their unknown words out of the 2% bound and turns the
+// run's UNKNOWN into a PASS. Sol's reproduction on PR #275, round 2: questions 2, 4, 6 and 8 back,
+// words 30, 90, 150 and 210 with no times; four promotions, and the 116 unknown words passed as
+// barge. The control: with every time kept, no question is promoted and the run passes.
+func TestAnUntimedNewAnswerKeepsItsBackQuestionsBound(t *testing.T) {
+	for _, untimed := range []bool{false, true} {
+		b := synthAnswers()
+		question := 0
+		for i := range b.steps {
+			if b.steps[i].question != "" {
+				if question++; question%2 == 0 {
+					b.steps[i].question = fmt.Sprintf("q%d-back.wav", question)
+				}
+			}
+		}
+		if untimed {
+			for _, id := range []int{30, 90, 150, 210} {
+				e := b.steps[b.transcriptStep(t, id)].trace
+				e.StartMS, e.EndMS = nil, nil
+			}
+		}
+		r := recordSynth(t, b)
+		strict := analyseTimeline(t.Context(), &r.timelineTrace, newFakeListen(t).client(), &timelineOptions{})
+		promoted := 0
+		for _, q := range r.questions {
+			if q.kind == kindBack && r.resumed(q.start, q.start+400*timelinePerMS) {
+				promoted++
+			}
+		}
+		switch {
+		case promoted != 0:
+			t.Errorf("untimed %v: %d back questions promoted to barge, want none", untimed, promoted)
+		case untimed && !strings.HasPrefix(strict.verdict, "UNKNOWN: unknown words by kind: back"):
+			t.Errorf("untimed: verdict %q, want UNKNOWN for back's unknown words", strict.verdict)
+		case !untimed && !strings.HasPrefix(strict.verdict, "PASS"):
+			t.Errorf("control: verdict %q, want PASS", strict.verdict)
+		}
+	}
+}
+
+// TestScoringKeepsTheLiveRunsRefusal fails if a run that stopped because the recorder left pause,
+// kept with -keep, does not read UNKNOWN for that reason under -score: the kept files of a run cut
+// short look like a shorter run.
+func TestScoringKeepsTheLiveRunsRefusal(t *testing.T) {
+	server, deepgram := gptlivetest.NewServer(t), newFakeListen(t)
+	active := new(atomic.Bool)
+	out := filepath.Join(t.TempDir(), "run")
+	o := &timelineOptions{
+		questions: writeQuestions(t, listQuestions(3), 400), minutes: 10, out: out, keep: true, statusURL: statusServer(t, active),
+		quietAfter: 400 * time.Millisecond, answerTimeout: 5 * time.Second, statusEvery: 100 * time.Millisecond,
+	}
+	var stdout, stderr strings.Builder
+	done := make(chan int, 1)
+	go func() { done <- runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram), &stdout, &stderr) }()
+	conn := server.Connection(t)
+	conn.Start(t)
+	conn.Stream(t)
+	heard, closed := make(chan int, 8), make(chan struct{})
+	go speakAnswers(t, conn, func(int) *liveAnswer { return plainAnswer(8) }, heard, closed)
+	<-heard
+	active.Store(true)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session stayed open after the unit left pause")
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run did not end")
+	}
+	live := stdout.String()
+	if !strings.Contains(live, "UNKNOWN: refusing to run while recording") {
+		t.Fatalf("live run: %q, want UNKNOWN for the recorder", live)
+	}
+	stdout.Reset()
+	code := scoreTimeline(t.Context(), &timelineOptions{score: out}, deepgram.client(), &stdout, &stderr)
+	if last := lastLine(stdout.String()); code != 1 || !strings.HasPrefix(last, "UNKNOWN: refusing to run while recording") {
+		t.Fatalf("-score of the kept run: exit %d, verdict %q; want 1 and the live run's refusal", code, last)
+	}
+}
+
 // TestTheTimelinePlaysEachQuestionAndKeepsTheStream fails if the command,
 // against GPT-Live's test server, does not unmute the session, play each
 // question into its input in real time, the next once the answer has had
@@ -1902,11 +2051,13 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"with the unit paused and no session active",
 		"ALSA's `null` PCM",
 		"Deepgram's `nova-3`",
-		"`deepgram-regions.json`", "`windows.jsonl`", "`questions.jsonl`", "`adapter-clock.json`",
-		"a kept directory with no `adapter-clock.json` reads UNKNOWN",
+		"`deepgram-regions.json`", "`windows.jsonl`", "`questions.jsonl`", "`adapter-clock.json`", "`run-end.json`",
+		"a kept directory with no `adapter-clock.json` or no `run-end.json` reads UNKNOWN",
+		"a reason in `run-end.json` makes it UNKNOWN again",
 		"the last three of `-once` included",
 		"whatever window a later anchor gives it",
-		"audio after it whose text continues that answer's run of transcript",
+		"audio after it whose text has its `start_ms` and `end_ms` and continues that answer's run of transcript",
+		"Text with no times shows nothing of whose answer it is, so the question stays `back`",
 		"at least 100 measured words",
 		"at most 2%",
 		"recommended.py --score",
