@@ -70,6 +70,7 @@ func TestABridgeHelloHeardLateIsRefused(t *testing.T) {
 // The late case queues a hello heard at the deadline, which is refused. The
 // control queues nothing, and the deadline ends the link.
 func TestABridgeHelloHeardInTimeButNotYetQueuedIsTaken(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name       string
 		heardAfter time.Duration // after the start; 0 is no hello
@@ -124,6 +125,7 @@ func TestABridgeHelloHeardInTimeButNotYetQueuedIsTaken(t *testing.T) {
 // be held then, and free once the hello is taken. A later control, with the
 // first queued, does not take lc.first.
 func TestTheReaderHoldsTheFirstControlUntilItIsQueued(t *testing.T) {
+	runParallel(t)
 	r := newLinkRigWith(t, linkRigOptions{})
 	bridgeSide := make(chan *websocket.Conn, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

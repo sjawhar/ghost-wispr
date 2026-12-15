@@ -12,6 +12,7 @@ import (
 
 // The real shutdown closes voice before forcing the recorder session to end.
 func TestShutdownClearsHeldAfterTheVoiceLoopCloses(t *testing.T) {
+	runParallel(t)
 	store := openResumeStore(t, t.TempDir()+"/voice.db")
 	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
 	loop := voice.NewLoop(&voice.LoopConfig{Recorder: store})

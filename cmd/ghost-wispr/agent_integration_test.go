@@ -36,6 +36,7 @@ func (s *raceAgentSession) Publish(context.Context, *envoy.PublishRequest) (envo
 }
 
 func TestAReplyBeforeItsMessageRowCommitsIsNakkedThenHeld(t *testing.T) {
+	runParallel(t)
 	for _, role := range []bool{false, true} {
 		name := "session"
 		if role {

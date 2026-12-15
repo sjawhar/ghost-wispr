@@ -193,17 +193,16 @@ const portAudioOpenTook = 110 * time.Millisecond
 // gate opens, before that start, so the controller turns the light off in
 // between. The microphone must never open unless the light last read red.
 func TestAResumedMicrophoneOpensOnlyAfterTheLightReadsRed(t *testing.T) {
+	runParallel(t)
 	device := &opsLight{}
-	originalOpen, originalCheck, originalRetry := openBlink1, lightCheckEvery, lightRetryEvery
-	openBlink1 = func(string, string) (indicator.Light, error) { return device, nil }
-	lightCheckEvery = time.Hour
-	lightRetryEvery = 5 * time.Millisecond
 	capture := newCaptureGate(nil, nil, nil)
 	capture.Pause() // the unit started paused
 	mic := &openMicFake{}
 	warnings := newWarningsRegistry()
 	lightCtx, stopLight := context.WithCancel(context.Background())
-	hardware := startHardware(lightCtx, &config.Config{IndicatorLight: config.IndicatorLightBlink1}, capture, mic, warnings, server.NewHub())
+	open := func(string, string) (indicator.Light, error) { return device, nil }
+	hardware := startHardware(lightCtx, &config.Config{IndicatorLight: config.IndicatorLightBlink1}, capture, mic, warnings, server.NewHub(),
+		lightSetup{open: open, checkEvery: time.Hour, retryEvery: 5 * time.Millisecond})
 	wireLightConsent(capture, hardware, warnings, func(err error) {
 		t.Errorf("a light check refused the resume: %v", err)
 	})
@@ -219,7 +218,6 @@ func TestAResumedMicrophoneOpensOnlyAfterTheLightReadsRed(t *testing.T) {
 		hardware.Stop()
 		stopLight()
 		<-hardware.Done()
-		openBlink1, lightCheckEvery, lightRetryEvery = originalOpen, originalCheck, originalRetry
 	})
 	// start stands in for startMicPipeline: PortAudio opens the device, which
 	// takes portAudioOpenTook, then startOpenedMic confirms red and starts it.

@@ -75,6 +75,7 @@ func TestDispatchCallsAreTimedByRouteOnly(t *testing.T) {
 // Dispatch's full search took 12 to 15 s that day (dispatch://INFRA-6601,
 // dispatch://INFRA-6916).
 func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
+	runParallel(t)
 	release := make(chan struct{})
 	held := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -149,6 +150,7 @@ func TestACallWithNoAnswerSaysWhyItEnded(t *testing.T) {
 // request's context reports its deadline. Sol's review of #216 saw 17 of 400
 // such calls logged why=error. It makes 300 calls with a 4 ms Timeout.
 func TestAClientTimeoutIsLoggedAsItsBound(t *testing.T) {
+	runParallel(t)
 	held := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
 	t.Cleanup(held.Close)
 	var logs bytes.Buffer

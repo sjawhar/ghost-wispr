@@ -63,6 +63,7 @@ func (b *synthRun) transcriptStepForCoverage(id int) int {
 }
 
 func TestPositionalCoverageExposesSystematicSampling(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name             string
 		faulty, repeated bool
@@ -97,6 +98,7 @@ func TestPositionalCoverageExposesSystematicSampling(t *testing.T) {
 }
 
 func TestPositionalCoverageExposesWholeAnswers(t *testing.T) {
+	runParallel(t)
 	b, _ := coverageSample(false, false)
 	rename := map[string]string{}
 	for _, answer := range []int{0, 7} {
@@ -129,6 +131,7 @@ func TestPositionalCoverageExposesWholeAnswers(t *testing.T) {
 // answer. The first and last five words of answers 1 and 8 are repeated;
 // the other answers still cover those positions.
 func TestPositionalCoverageNamesAnEmptyGroupInOneAnswer(t *testing.T) {
+	runParallel(t)
 	b, _ := coverageSample(false, false)
 	rename := map[string]string{}
 	for _, answer := range []int{0, 7} {
@@ -163,6 +166,7 @@ func TestPositionalCoverageNamesAnEmptyGroupInOneAnswer(t *testing.T) {
 // answer 1. Other answers have measured post-pause words. A 0/0 group must
 // not be mistaken for an answer that never had a qualifying pause.
 func TestObservedPauseWithoutReturnedWords(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name                  string
 		pauseFirst, twoPauses bool

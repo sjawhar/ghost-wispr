@@ -37,6 +37,7 @@ func (a *noticeHoldingAgents) Send(ctx context.Context, r *envoy.SendRequest) (e
 // lifetime bounds its stop while sending notices to joined agents. The control
 // has no joined agents.
 func TestAStopTellsTheJoinedAgentsOnlyWithinItsDeadline(t *testing.T) {
+	runParallel(t)
 	members := []string{"agent-1", "agent-2", "agent-3"}
 	for _, joinedCount := range []int{0, len(members)} {
 		name := "control: no agent joined"
@@ -47,9 +48,7 @@ func TestAStopTellsTheJoinedAgentsOnlyWithinItsDeadline(t *testing.T) {
 			agents := &noticeHoldingAgents{notices: map[string]bool{}}
 			session := &fakeEnvoySession{Agents: agents}
 			delivers := make(chan func(context.Context, *envoy.Message) error, 1)
-			original := openEnvoySession
-			t.Cleanup(func() { openEnvoySession = original })
-			openEnvoySession = func(_ context.Context, _ *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
+			open := func(_ context.Context, _ *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
 				delivers <- cfg.Deliver
 				return session, nil
 			}
@@ -61,6 +60,7 @@ func TestAStopTellsTheJoinedAgentsOnlyWithinItsDeadline(t *testing.T) {
 					_, err := roster.Deliver(ctx, message)
 					return err
 				},
+				opener: envoyOpener{open: open},
 			}
 			lifetime.followEnabled(true)
 			var deliver func(context.Context, *envoy.Message) error

@@ -104,6 +104,7 @@ func (l *stepLight) Close() error {
 // (ErrBusy), and its off write landed inside the check's query (review
 // 5956273705 of #79). The check now sends one command per hold of deviceMu.
 func TestTheRecordersCommandsTakeTurnsWithItsPatternCheck(t *testing.T) {
+	runParallel(t)
 	device := &stepLight{reconnectLightFake: &reconnectLightFake{colour: [3]uint8{255, 0, 0}}, steps: 33, each: 3 * time.Millisecond}
 	light := &reconnectingLight{light: device, patternUnchecked: true, warnings: newWarningsRegistry(), retryEvery: time.Hour}
 	checked := make(chan error, 1)
@@ -149,6 +150,7 @@ func TestTheRecordersCommandsTakeTurnsWithItsPatternCheck(t *testing.T) {
 // or another command's device error (failed), now waits for the check's
 // command, and the check stops and fails.
 func TestNoCloseLandsInsideAPatternCheck(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		close func(*reconnectingLight, *stepLight)
@@ -169,10 +171,8 @@ func TestNoCloseLandsInsideAPatternCheck(t *testing.T) {
 			}
 			release := sync.OnceFunc(func() { close(device.release) })
 			t.Cleanup(release)
-			original := openBlink1
-			openBlink1 = func(string, string) (indicator.Light, error) { return nil, indicator.ErrNoBlink1 }
-			t.Cleanup(func() { openBlink1 = original })
-			light := &reconnectingLight{light: device, patternUnchecked: true, warnings: newWarningsRegistry(), retryEvery: time.Hour}
+			noLight := func(string, string) (indicator.Light, error) { return nil, indicator.ErrNoBlink1 }
+			light := &reconnectingLight{light: device, open: noLight, patternUnchecked: true, warnings: newWarningsRegistry(), retryEvery: time.Hour}
 
 			checked := make(chan error, 1)
 			go func() { checked <- light.CheckPattern() }()

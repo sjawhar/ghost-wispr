@@ -337,21 +337,17 @@ func startMicStatesRig(t *testing.T, opts statesOptions) *micStatesRig {
 	if opts.saved != "" {
 		r.store.values = map[string]string{storage.AppStateCapturePaused: opts.saved}
 	}
-	originalOpen, originalCheck, originalRetry := openBlink1, lightCheckEvery, lightRetryEvery
-	openBlink1 = func(string, string) (indicator.Light, error) {
+	open := func(string, string) (indicator.Light, error) {
 		if opts.noLight {
 			return nil, indicator.ErrNoBlink1
 		}
 		return r.light, nil
 	}
-	lightCheckEvery = 20 * time.Millisecond
-	lightRetryEvery = 5 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	// work runs the gate's openings and the paused listener as work the
-	// cleanup waits for: both open the light (openBlink1), which the cleanup
-	// restores. On goroutines of their own they outlived the cleanup and
-	// read openBlink1 as it was restored (Sol's reviews of #205: the
-	// listener with shuffle seed 2879465102281603987, an opening through
+	// cleanup waits for: both open the light. On goroutines of their own they
+	// outlived the cleanup and read a hook it restored (Sol's reviews of #205:
+	// the listener with shuffle seed 2879465102281603987, an opening through
 	// ReleaseLightHold with a delayed light check).
 	work := &joinedWork{ctx: ctx, t: t}
 	if opts.sessions {
@@ -374,9 +370,9 @@ func startMicStatesRig(t *testing.T, opts statesOptions) *micStatesRig {
 		work.stop()
 		r.hardware.Stop()
 		<-r.hardware.Done()
-		openBlink1, lightCheckEvery, lightRetryEvery = originalOpen, originalCheck, originalRetry
 	})
-	r.hardware = startHardware(ctx, &config.Config{IndicatorLight: config.IndicatorLightBlink1}, r.capture, r.mic, r.warnings, server.NewHub())
+	r.hardware = startHardware(ctx, &config.Config{IndicatorLight: config.IndicatorLightBlink1}, r.capture, r.mic, r.warnings, server.NewHub(),
+		lightSetup{open: open, checkEvery: 20 * time.Millisecond, retryEvery: 5 * time.Millisecond})
 	r.hooks = &server.ControlHooks{IsPaused: r.capture.IsPaused}
 	r.controls = newPersistentControls(r.store, func() { pauseCapture(r.capture, r.hardware) }, r.capture, nil)
 	wirePauseControls(r.hooks, r.controls, r.capture, r.hardware, r.warnings)
@@ -782,6 +778,7 @@ func TestJabraDetachInListeningCloses(t *testing.T) {
 // TestCloseFromEveryState fails if POST /api/close leaves any state but
 // closed, or saves any other state.
 func TestCloseFromEveryState(t *testing.T) {
+	runParallel(t)
 	for _, listener := range []bool{true, false} {
 		for _, from := range []micState{micRecording, micListening, micClosed} {
 			if from == micListening && !listener {

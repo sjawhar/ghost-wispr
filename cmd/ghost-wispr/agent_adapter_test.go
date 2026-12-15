@@ -38,12 +38,10 @@ func (*adapterSession) Publish(context.Context, *envoy.PublishRequest) (envoy.Pu
 func (*adapterSession) Close(context.Context) error { return nil }
 
 func TestAskAgentSendsOnTheNewSessionAfterATurnOffAndOn(t *testing.T) {
-	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger}
+	runParallel(t)
 	first, second := &adapterSession{id: "first"}, &adapterSession{id: "second"}
 	opened := make(chan *adapterSession, 2)
-	original := openEnvoySession
-	t.Cleanup(func() { lifetime.Stop(context.Background()); openEnvoySession = original })
-	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+	open := func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 		s := first
 		if len(opened) != 0 {
 			s = second
@@ -51,6 +49,8 @@ func TestAskAgentSendsOnTheNewSessionAfterATurnOffAndOn(t *testing.T) {
 		opened <- s
 		return s, nil
 	}
+	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger, opener: envoyOpener{open: open}}
+	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	store := conciergeStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)
@@ -86,6 +86,7 @@ func TestAskAgentSendsOnTheNewSessionAfterATurnOffAndOn(t *testing.T) {
 }
 
 func TestAskAgentIsUnreachableWhileNoSessionIsOpen(t *testing.T) {
+	runParallel(t)
 	store := conciergeStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)

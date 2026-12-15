@@ -115,6 +115,7 @@ func TestThePiKeepsTheBridgesLastVersions(t *testing.T) {
 // restart after a link that shared a version says down, and a link that
 // shares one after the restart says up.
 func TestAVersionMismatchShowsAfterARestart(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name     string
 		versions []int

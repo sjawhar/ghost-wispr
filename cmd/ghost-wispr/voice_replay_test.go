@@ -13,9 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,32 +58,6 @@ func (c *testClock) Sleep(ctx context.Context, d time.Duration) error {
 		c.now = c.now.Add(d)
 	}
 	return nil
-}
-
-// runReplayInProcess runs the replay in its own process, so its unit config
-// can use environment overrides without changing the parallel tests' process.
-// The parent holds a parallel slot; the child runs the original test body.
-func runReplayInProcess(t *testing.T) bool {
-	t.Helper()
-	const childEnv = "GHOST_WISPR_REPLAY_TEST_CHILD"
-	if os.Getenv(childEnv) == t.Name() {
-		return false
-	}
-	runParallel(t)
-	args := []string{"-test.run=^" + regexp.QuoteMeta(t.Name()) + "$", "-test.count=1", "-test.v"}
-	if deadline, ok := t.Deadline(); ok {
-		args = append(args, "-test.timeout="+time.Until(deadline).String())
-	}
-	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
-	cmd.Env = append(os.Environ(), childEnv+"="+t.Name())
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s in a separate process: %v\n%s", t.Name(), err, out)
-	}
-	if !bytes.Contains(out, []byte("--- PASS: "+t.Name()+" (")) {
-		t.Fatalf("%s did not run in the separate process:\n%s", t.Name(), out)
-	}
-	return true
 }
 
 // heardStage keeps each result the playback hands over, interim or final,
@@ -734,9 +706,12 @@ func withOutcomes(request map[string]any, outcomes ...map[string]any) map[string
 }
 
 // replayTestTail is the tail after a test session's last segment: long
-// enough for the Concierge's answer on a loaded machine, far shorter than
-// a real replay's.
-const replayTestTail = 15 * time.Second
+// enough for the Concierge's answer, its speech and a held reply's delivery
+// on a loaded machine, far shorter than a real replay's. With GOMAXPROCS=2 on
+// two busy CPUs (2026-12-15), TestARecordedReplyLandsOnlyOnTheQuestionItAnswers
+// failed 3 of 3 runs with a 4 s tail, and the four replay tests passed 16 of 16
+// with 8 s.
+const replayTestTail = 10 * time.Second
 
 // replayReport is what the tests read of the report --json prints.
 type replayReport struct {
@@ -832,7 +807,7 @@ func dryRunSession(t *testing.T) (session, corpus string) {
 // also fails if the project list the Concierge reads before the meeting is
 // missing from the Dispatch calls the report keeps.
 func TestDryRunActsSendNothing(t *testing.T) {
-	if runReplayInProcess(t) {
+	if runInOwnProcess(t) {
 		return
 	}
 	hub, hubURL := startReplayHub(t)
@@ -867,7 +842,7 @@ func TestDryRunActsSendNothing(t *testing.T) {
 // exchange with no word for longer than it waits ("no question after the
 // wake phrase"); the interims of the question, while it is said, keep it.
 func TestAWakeAloneThenItsQuestionReachesTheConcierge(t *testing.T) {
-	if runReplayInProcess(t) {
+	if runInOwnProcess(t) {
 		return
 	}
 	hub, hubURL := startReplayHub(t)
@@ -897,7 +872,7 @@ func TestAWakeAloneThenItsQuestionReachesTheConcierge(t *testing.T) {
 // or if a reply with no replayed question is delivered at all, or not
 // reported unused.
 func TestARecordedReplyLandsOnlyOnTheQuestionItAnswers(t *testing.T) {
-	if runReplayInProcess(t) {
+	if runInOwnProcess(t) {
 		return
 	}
 	hub, hubURL := startReplayHub(t)
@@ -1117,6 +1092,7 @@ func (o speakerOutput) Begin() voice.Playback { return o.s.Begin(audio.InputVoic
 // speaker never played counts as spoken, if a text that played whole is not
 // counted, or if one an interrupt cut is not marked cut.
 func TestOnlyAPlayedTextCounts(t *testing.T) {
+	runParallel(t)
 	// speak opens voice A over the silent engine and a tagging speaker on out,
 	// and says text.
 	speak := func(t *testing.T, out *audio.Output, text string) (*replayLog, *taggingSpeaker, voice.SupervisedSession, context.CancelFunc, chan error) {
@@ -1240,6 +1216,7 @@ func routeRig(t *testing.T, at time.Time, tasks []storage.VoiceTask, sends []env
 // session asked about its issue. Two candidates of one rank are ambiguous,
 // and the reply goes nowhere.
 func TestAReplyFindsItsQuestionByIssueAndSender(t *testing.T) {
+	runParallel(t)
 	at := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	task := func(id, issue, holder string) storage.VoiceTask {
 		return storage.VoiceTask{ID: id, IssueKey: issue, Holder: "session:" + holder}
@@ -1290,6 +1267,7 @@ func TestAReplyFindsItsQuestionByIssueAndSender(t *testing.T) {
 // recorder session is the reply's or unknown, or if one another recorder
 // session sent holds the reply's route: its task can never be the reply's.
 func TestAnUnkeyedQuestionHoldsTheRouteUnlessAnotherSessionsSentIt(t *testing.T) {
+	runParallel(t)
 	at := time.Now()
 	for _, c := range []struct {
 		recording string
@@ -1313,6 +1291,7 @@ func TestAnUnkeyedQuestionHoldsTheRouteUnlessAnotherSessionsSentIt(t *testing.T)
 // the rekey lands. The control, a reply with no question in flight, gives up
 // at once.
 func TestAReplyBeforeTheRekeyFindsItsQuestion(t *testing.T) {
+	runParallel(t)
 	at := time.Now()
 	rig := routeRig(t, at, []storage.VoiceTask{{ID: "local-new", IssueKey: "ABC-12", Holder: "session:agent-7"}}, []envoySend{{At: at, Target: "agent-7", EventID: "dry-new"}})
 	reply := &corpusReply{Session: "S1", At: at, Issue: "ABC-12", From: "agent-7", Text: "The tap is ready."}
@@ -1438,7 +1417,7 @@ func TestAnUnreadRequestIsUnknown(t *testing.T) {
 // gives the Concierge agents to ask, as the unit with none gives it none, or
 // if the report does not say Envoy is not configured.
 func TestNoEnvoyURLSetsNoAgents(t *testing.T) {
-	if runReplayInProcess(t) {
+	if runInOwnProcess(t) {
 		return
 	}
 	configPath := replayUnit(t, startReplayDispatch(t), "")
@@ -1552,6 +1531,9 @@ func TestTheRedactorTakesEveryFormOfAPassword(t *testing.T) {
 // refusal would quote it whole; or if the refusal does not name the
 // endpoint's field.
 func TestACredentialInAURLIsPrintedNowhere(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	now := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	session := writeSessionExport(t, "S1", []transcribe.Segment{{Text: "Wispr, check the tap.", StartTime: 1, EndTime: 2, Timestamp: now}})
 	corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
@@ -1665,6 +1647,7 @@ func TestJoinedAgentsJoinAtTheirTime(t *testing.T) {
 // question whose key comes late, gets its reply. Delivery is the real
 // Concierge's, into its ledger.
 func TestAReplyWaitsForItsNewestQuestionsKey(t *testing.T) {
+	runParallel(t)
 	const answer = "The newer question's answer."
 	for _, c := range []struct {
 		name  string
@@ -1821,6 +1804,7 @@ func (w *stallingWriter) Write(ctx context.Context, frame []byte, format audio.A
 // its first frame until the device had played it, and a poll came then. The
 // control, a writer that never pauses, plays it whole.
 func TestATextPlayedToItsEndAfterItsWriterStallsIsWhole(t *testing.T) {
+	runParallel(t)
 	for _, stall := range []bool{false, true} {
 		t.Run(fmt.Sprintf("the writer stalls: %v", stall), func(t *testing.T) {
 			log := &replayLog{}
@@ -1878,6 +1862,9 @@ func startJudgeEndpoint(t *testing.T, answer string) (string, *atomic.Int64) {
 // command and the real provider adapter. The controls, the object alone and
 // with white space after it, are verdicts.
 func TestAJudgeAnswerWithTextAfterItsVerdictFails(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	const object = `{"useful": true, "why": "It stayed silent, as asked."}`
 	for _, c := range []struct {
 		name, answer string
@@ -2235,6 +2222,9 @@ func TestACleanedTitleNamesNothing(t *testing.T) {
 // or changes a number, or if it survives in any string value. The
 // controls, no password and a long one, keep the same document.
 func TestTheJSONReportKeepsItsSyntaxWhateverThePassword(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	now := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 	session := writeSessionExport(t, "S1", []transcribe.Segment{{Text: "The room talks about a tap.", StartTime: 1, EndTime: 2, Timestamp: now}})
 	corpus := writeJSON(t, "corpus.json", map[string]any{"requests": []any{withOutcomes(
@@ -2351,6 +2341,7 @@ func TestAConfigErrorPrintsNoURLUserInformation(t *testing.T) {
 // their order, and two sent at the same instant, where the later appended
 // is the newer.
 func TestTheNewestQuestionIsTheLastSent(t *testing.T) {
+	runParallel(t)
 	at := time.Now()
 	for _, c := range []struct {
 		name     string

@@ -139,14 +139,21 @@ jobs:
       - name: Vet the build without the listener
         run: go vet ./...
 
+      # go test runs as many packages at once, and as many parallel tests in each, as the runner
+      # has CPUs; the first line says how many.
       - name: Test
-        run: go test -race -tags kws ./...
+        run: |
+          echo "$(nproc) CPUs"
+          go test -race -tags kws ./...
 
       # The test pool's bridge: the callfault build, its run spec and its faults; and the Pi's
-      # callfault build, whose /call admits the test pool alone (callfaultAuth) and whose faults a
-      # member runs for a live check.
+      # callfault build as the release workflow builds it (-tags kws,callfault), whose /call admits
+      # the test pool alone (callfaultAuth) and whose faults a member runs for a live check. kws
+      # changes nothing in the bridge, which does not link the listener. The Pi's package runs in
+      # both steps because the two builds differ: the callfault build names another build in its
+      # hello and serves another /call table (fault_callfault.go, fault_release.go).
       - name: Test the callfault builds
-        run: go test -race -tags callfault ./cmd/ghost-wispr-bridge/... ./cmd/ghost-wispr/
+        run: go test -race -tags kws,callfault ./cmd/ghost-wispr-bridge/... ./cmd/ghost-wispr/
 
   # The speaker writes its traces with the unit's Go (speaker_trace_dir), and a Go release that
   # changes the trace format needs a newer golang.org/x/exp to read them (internal/speakertrace).

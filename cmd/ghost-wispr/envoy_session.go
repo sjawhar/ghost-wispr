@@ -18,21 +18,40 @@ type envoySession interface {
 	Close(context.Context) error
 }
 
-// openEnvoySession opens the unit's Envoy session. Tests replace it.
-var openEnvoySession = func(ctx context.Context, listener *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
+// envoyOpener opens the unit's Envoy session: open opens it (nil:
+// envoy.OpenSession), and a failed open, or a failed read of the session's
+// state, is tried again after retryFirst (zero: envoyRetryFirst), then after
+// each wait doubled up to envoyRetryMax. Tests give a fake open and a shorter
+// first wait.
+type envoyOpener struct {
+	open       func(ctx context.Context, listener *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error)
+	retryFirst time.Duration
+}
+
+func (o envoyOpener) openSession(ctx context.Context, listener *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
+	if o.open != nil {
+		return o.open(ctx, listener, cfg)
+	}
 	return envoy.OpenSession(ctx, listener, cfg)
 }
 
-var envoyRetryFirst = time.Second
+func (o envoyOpener) firstRetry() time.Duration {
+	if o.retryFirst > 0 {
+		return o.retryFirst
+	}
+	return envoyRetryFirst
+}
+
+const envoyRetryFirst = time.Second
 
 const envoyRetryMax = time.Minute
 
 func nextEnvoyRetry(wait time.Duration) time.Duration { return min(2*wait, envoyRetryMax) }
 
-// startEnvoySession opens and retries the Pi's Envoy session independently of
-// the Concierge. The callbacks keep compatibility with the Concierge and the
-// joined roster until S6 removes them.
-func startEnvoySession(ctx context.Context, url string, state envoy.EnvoyState, logger *slog.Logger, deliver func(context.Context, *envoy.Message) error, opened func(envoySession), beforeClose func(context.Context)) (func(context.Context), error) {
+// startEnvoySession opens, with opener, and retries the Pi's Envoy session
+// independently of the Concierge. The callbacks keep compatibility with the
+// Concierge and the joined roster until S6 removes them.
+func startEnvoySession(ctx context.Context, url string, state envoy.EnvoyState, logger *slog.Logger, opener envoyOpener, deliver func(context.Context, *envoy.Message) error, opened func(envoySession), beforeClose func(context.Context)) (func(context.Context), error) {
 	if url == "" {
 		logger.Warn("envoy: no concierge.envoy_url; the voice cannot ask an issue's agent")
 		return func(context.Context) {}, nil
@@ -45,9 +64,9 @@ func startEnvoySession(ctx context.Context, url string, state envoy.EnvoyState, 
 	sessionCtx, cancel := context.WithCancel(ctx)
 	go func() {
 		defer close(sessions)
-		wait := envoyRetryFirst
+		wait := opener.firstRetry()
 		for {
-			session, err := openEnvoySession(sessionCtx, listener, &envoy.SessionConfig{
+			session, err := opener.openSession(sessionCtx, listener, &envoy.SessionConfig{
 				SessionID: state.SessionID, Resume: state.Resume, SaveResume: state.SaveResume,
 				Title: "Ghost Wispr", Dir: "ghost-wispr", Host: "ghost-wispr", Plugin: "ghost-wispr", PluginVersion: Version,
 				Deliver: deliver, Logger: logger,

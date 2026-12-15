@@ -22,6 +22,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
 // testWait bounds every wait for the code under test; generous for go test -race on a Pi.
@@ -150,6 +151,50 @@ func (m *scriptedMic) capture(t *testing.T, chunk []byte) {
 	case <-time.After(testWait):
 		t.Fatal("timed out waiting for the mic loop to write a chunk")
 	}
+}
+
+// write sends one chunk through the running mic loop and returns the write's
+// result, failing the test if the loop takes or writes no chunk within
+// testWait.
+func (m *scriptedMic) write(t *testing.T, chunk []byte) error {
+	t.Helper()
+	select {
+	case m.chunks <- chunk:
+	case <-time.After(testWait):
+		t.Fatal("timed out handing a chunk to the mic loop")
+	}
+	select {
+	case err := <-m.written:
+		return err
+	case <-time.After(testWait):
+		t.Fatal("timed out waiting for the mic loop to write a chunk")
+		return nil
+	}
+}
+
+// startScriptedMicLoop starts the mic loop as the recorder does
+// (startMicMonitoring), on a scriptedMic, with downstream as its live
+// transcription and tap as the voice's room audio, either of them nil for
+// none, and waits for the loop's first Stream. Its cleanup stops the loop and
+// waits for it.
+func startScriptedMicLoop(t *testing.T, capture *captureGate, downstream interface {
+	io.Writer
+	Finalize() error
+}, tap io.Writer) (*scriptedMic, *transcribe.AsyncSender) {
+	t.Helper()
+	mic := newScriptedMic()
+	ctx, cancel := context.WithCancel(t.Context())
+	var loops sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		close(mic.chunks)
+		if !joinMicLoops(&loops, testWait) {
+			t.Error("mic loop not joined after the test")
+		}
+	})
+	sender := startMicMonitoring(ctx, &loops, capture, mic, audio.NewRecorder(t.TempDir()), downstream, tap, func(time.Duration) {}, nopLogf, nil)
+	mic.expectEvents(t, "stream")
+	return mic, sender
 }
 
 // lockedBuffer stands in for the Deepgram writer.
@@ -1085,6 +1130,7 @@ func TestCaptureGateControlsDoNotWaitForSettle(t *testing.T) {
 }
 
 func TestCaptureGateStaysClosedWhenBeforeResumeRepause(t *testing.T) {
+	runParallel(t)
 	var capture *captureGate
 	capture = newCaptureGate(nil, nil, func() {
 		capture.mu.Lock()
@@ -1101,6 +1147,7 @@ func TestCaptureGateStaysClosedWhenBeforeResumeRepause(t *testing.T) {
 
 // A Pause before the pause settled cancels a pending Resume.
 func TestCaptureGatePauseCancelsPendingResume(t *testing.T) {
+	runParallel(t)
 	release := make(chan struct{})
 	capture := newCaptureGate(nil, func() { <-release }, nil)
 
@@ -1124,6 +1171,7 @@ func TestCaptureGatePauseCancelsPendingResume(t *testing.T) {
 // holds, and the gate could not open (`gate did not open after Resume`, seen
 // in go test -race ./... for #79).
 func TestCaptureGateStaleResumeDoesNotOpenALaterPause(t *testing.T) {
+	runParallel(t)
 	first, release := make(chan struct{}), make(chan struct{})
 	var settles atomic.Int32
 	capture := newCaptureGate(nil, func() {
@@ -1162,6 +1210,7 @@ func TestCaptureGateStaleResumeDoesNotOpenALaterPause(t *testing.T) {
 // purpose, where TestCaptureGateStaleResumeDoesNotOpenALaterPause needs the
 // second Pause to win control from it.
 func TestCaptureGateStaleOpeningDoesNotOpenALaterPause(t *testing.T) {
+	runParallel(t)
 	first, release := make(chan struct{}), make(chan struct{})
 	var settles atomic.Int32
 	capture := newCaptureGate(nil, func() {
@@ -1220,6 +1269,7 @@ func TestCaptureGateStaleOpeningDoesNotOpenALaterPause(t *testing.T) {
 // A Resume that comes after a Pause still waiting for the gate (the gate busy
 // reopening) is not lost: the last call wins and the gate opens.
 func TestCaptureGateResumeAfterAQueuedPauseIsNotLost(t *testing.T) {
+	runParallel(t)
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var first atomic.Bool
@@ -1573,6 +1623,7 @@ func TestResumeDropsPrerollAndAllowsSessionsBeforeAudioFlows(t *testing.T) {
 // The gate stays closed while Deepgram's Finalize call is still running (the
 // SDK can block while it redials), within the finalize wait.
 func TestResumeWaitsForDeepgramFinalizeCall(t *testing.T) {
+	runParallel(t)
 	log := newCallLog()
 	sessions := &fakeSessions{log: log}
 	release := make(chan struct{})
@@ -1609,6 +1660,7 @@ func TestWedgedDeepgramFinalizeDoesNotKeepTheMicOff(t *testing.T) {
 // The switch on with no audio flowing is reported as it is: resuming at
 // first, then stalled once that lasts past the stall limit, never paused.
 func TestCaptureStateReportsAStalledResume(t *testing.T) {
+	runParallel(t)
 	release := make(chan struct{})
 	capture := newCaptureGate(nil, func() { <-release }, nil)
 	capture.stallAfter = 50 * time.Millisecond
@@ -1693,6 +1745,7 @@ func TestResumingLastsUntilTheResumeStartFinishes(t *testing.T) {
 // finishes keeps reporting resuming past the stall limit, which would hide a
 // microphone or Deepgram that does not come back.
 func TestResumingEndsAtTheStallLimit(t *testing.T) {
+	runParallel(t)
 	capture := newCaptureGate(nil, nil, nil)
 	capture.stallAfter = 50 * time.Millisecond
 	capture.Pause()
@@ -2096,6 +2149,7 @@ func TestPauseEndsASessionWhoseRecordingCannotBeSaved(t *testing.T) {
 // At shutdown a pause stops retrying a session end that keeps failing,
 // instead of calling a closed database until the process exits.
 func TestPauseStopsRetryingTheSessionEndAtShutdown(t *testing.T) {
+	runParallel(t)
 	log := newCallLog()
 	sessions := &fakeSessions{log: log, active: "s1", endErr: errors.New("sql: database is closed")}
 	ctx, cancel := context.WithCancel(context.Background())

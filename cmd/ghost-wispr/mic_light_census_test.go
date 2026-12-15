@@ -69,27 +69,24 @@ type lightRig struct {
 func startLightRig(t *testing.T, paused bool) *lightRig {
 	t.Helper()
 	device := &opsLight{}
-	originalOpen, originalCheck, originalRetry := openBlink1, lightCheckEvery, lightRetryEvery
-	openBlink1 = func(string, string) (indicator.Light, error) { return device, nil }
-	lightCheckEvery = time.Hour
-	lightRetryEvery = 5 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
-	// The gate's openings read openBlink1 in their light check; they run as
-	// work the cleanup waits for before it restores it (joinedWork). The gate
-	// takes the work before anything runs on it: a pause's settling reads it.
+	// The gate's openings run as work the cleanup waits for (joinedWork), so
+	// none outlives the test. The gate takes the work before anything runs on
+	// it: a pause's settling reads it.
 	openings := &joinedWork{ctx: ctx, t: t}
 	r := &lightRig{device: device, capture: newCaptureGate(nil, nil, nil), mic: &openMicFake{}, warnings: newWarningsRegistry()}
 	r.capture.background = openings
 	if paused {
 		r.capture.Pause()
 	}
-	r.hardware = startHardware(ctx, &config.Config{IndicatorLight: config.IndicatorLightBlink1}, r.capture, r.mic, r.warnings, server.NewHub())
+	open := func(string, string) (indicator.Light, error) { return device, nil }
+	r.hardware = startHardware(ctx, &config.Config{IndicatorLight: config.IndicatorLightBlink1}, r.capture, r.mic, r.warnings, server.NewHub(),
+		lightSetup{open: open, checkEvery: time.Hour, retryEvery: 5 * time.Millisecond})
 	t.Cleanup(func() {
 		r.hardware.Stop()
 		cancel()
 		openings.stop()
 		<-r.hardware.Done()
-		openBlink1, lightCheckEvery, lightRetryEvery = originalOpen, originalCheck, originalRetry
 	})
 	wireLightConsent(r.capture, r.hardware, r.warnings, func(err error) {
 		t.Errorf("a light check refused the resume: %v", err)
@@ -178,6 +175,7 @@ func recordingStart(r *lightRig, steps chan<- openSteps) func() error {
 // streams, begins while the blink(1)'s last operation is not a read-back of
 // red, or if the light changes before the open has finished.
 func TestEveryMicrophoneStartOpensOnlyWhileTheLightReadsRed(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name   string
 		paused bool
@@ -292,6 +290,7 @@ func (m *censusMic) Stream(io.Writer) error {
 // red, or if the light changes before the open has finished. Each case first
 // lets the light go off, as it does while nothing records.
 func TestEveryMicLoopOpenOpensOnlyWhileTheLightReadsRed(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name   string
 		paused bool

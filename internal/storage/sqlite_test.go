@@ -198,6 +198,16 @@ func TestSQLitePragmas(t *testing.T) {
 	if timeout < 5000 {
 		t.Fatalf("expected busy_timeout >= 5000, got %d", timeout)
 	}
+
+	// Each commit is on disk once it returns (synchronous=FULL, 2): only a
+	// test binary that asks skips the flush (SkipFlushesForTests).
+	var synchronous int
+	if err := store.DB().QueryRow("PRAGMA synchronous").Scan(&synchronous); err != nil {
+		t.Fatalf("PRAGMA synchronous failed: %v", err)
+	}
+	if synchronous != 2 {
+		t.Fatalf("expected synchronous 2 (FULL), got %d", synchronous)
+	}
 }
 
 func TestSQLiteCRUD(t *testing.T) {

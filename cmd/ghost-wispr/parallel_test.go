@@ -1,6 +1,13 @@
 package main
 
-import "testing"
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"regexp"
+	"testing"
+	"time"
+)
 
 // parallelSlots bounds how many tests run beside each other (runParallel).
 // The tests that call it mostly wait, on timers and fakes: the package used
@@ -12,17 +19,58 @@ var parallelSlots = make(chan struct{}, 4)
 
 // runParallel runs t beside the other tests that call it, at most
 // cap(parallelSlots) at a time, after every test that does not. A test that
-// calls it, and every function of the module it reaches, neither reads nor
-// writes a package-level variable that changes once the program runs (one
-// assigned, whose address is taken, changed in place, or holding a lock,
-// a channel, or state its methods change, such as unitProviders), nor
-// changes process state (environment, working directory, default logger,
-// signals): another test may change or read them meanwhile. Call it first,
-// in a top-level test only: a test that holds a slot while its subtests wait
-// for one would deadlock.
+// calls it changes no process state (environment, working directory, default
+// logger, signals), writes no package-level variable that only tests set (a
+// hook such as openBlink1Command), and touches no package-level variable that
+// the program changes while it runs and whose state another test could see
+// (a cache shared by configs, such as unitProviders), in it or in any function
+// of the module it runs. It may read a hook another test sets: those tests
+// run alone and restore it, and run before it. A lock, an atomic counter
+// that only orders or names things, a cache of values that never differ
+// (applyingSettings, questionsAsked, logging's sdkOfPC), and process state
+// every caller sets to the same value and none reads back (the paused
+// listener's core-dump limit of zero) are shared safely. A test that bounds
+// wall time tightly, or plays to a fake in real time (the gptlive-timeline's
+// live runs), is best left alone: beside others on a busy machine its timing
+// slips. Call it first, in a top-level test only: a test that holds a slot
+// while its subtests wait for one would deadlock.
 func runParallel(t *testing.T) {
 	t.Helper()
 	t.Parallel()
 	parallelSlots <- struct{}{}
 	t.Cleanup(func() { <-parallelSlots })
+}
+
+// ownProcessEnv names, in a child runInOwnProcess starts, the one test the
+// child runs.
+const ownProcessEnv = "GHOST_WISPR_TEST_CHILD"
+
+// runInOwnProcess runs t in a process of its own, beside the other tests
+// that call runParallel or it, so what t changes of its process (the
+// environment, the default logger, a package-level variable such as
+// unitProviders or a test's hook) reaches no other test. The parent holds a
+// parallel slot and runs the test binary again with only t; the child runs
+// t's body. Call it first, in a top-level test: in the parent it returns
+// true, and the test returns. A test that bounds wall time tightly is still
+// best left alone (runParallel).
+func runInOwnProcess(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(ownProcessEnv) == t.Name() {
+		return false
+	}
+	runParallel(t)
+	args := []string{"-test.run=^" + regexp.QuoteMeta(t.Name()) + "$", "-test.count=1", "-test.v"}
+	if deadline, ok := t.Deadline(); ok {
+		args = append(args, "-test.timeout="+time.Until(deadline).String())
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+	cmd.Env = append(os.Environ(), ownProcessEnv+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s in a process of its own: %v\n%s", t.Name(), err, out)
+	}
+	if !bytes.Contains(out, []byte("--- PASS: "+t.Name()+" (")) {
+		t.Fatalf("%s did not run in the process of its own:\n%s", t.Name(), out)
+	}
+	return true
 }

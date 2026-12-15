@@ -1066,6 +1066,9 @@ func TestPiSecretsReadsAtMostTenCertificateVersions(t *testing.T) {
 // for keeping it. TestPiSecretsStagesANewerCertificateThatSignsIn is this
 // test's passing control.
 func TestPiSecretsKeepsTheInstalledCertificate(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	for _, tc := range []struct {
 		name      string
 		candidate func(t *testing.T, f certificateFixture) []byte
@@ -1617,6 +1620,9 @@ func TestPiSecretsCommandRefusesAConfigWithNoCredentialsFile(t *testing.T) {
 // key. In each form, the key's own certificate is staged through the real
 // X.509 sign-in, and another key's certificate is kept.
 func TestPiSecretsWithAP256Key(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	key := newP256Key(t)
 	for _, file := range p256KeyFiles(t, key) {
 		t.Run(file.name, func(t *testing.T) {
@@ -1656,6 +1662,9 @@ func TestPiSecretsWithAP256Key(t *testing.T) {
 // version above the installed one rather than the newest that passes every
 // check; and one that walks up when latest can be read.
 func TestPiSecretsReadsAboveTheInstalledVersion(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	run := func(t *testing.T, f *certificateFixture, flags []string, replies map[string]secretReply) (*fakeSecretReader, string) {
 		t.Helper()
 		reader := &fakeSecretReader{replies: replies}

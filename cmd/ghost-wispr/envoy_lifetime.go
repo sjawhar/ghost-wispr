@@ -19,6 +19,8 @@ type envoyLifetime struct {
 	roster  *joined.Roster
 	deliver func(context.Context, *envoy.Message) error
 	onOpen  func(envoySession)
+	// opener opens the session; its zero value opens it on Envoy.
+	opener envoyOpener
 
 	// State operations serialize across runs, without holding mu while a store
 	// operation is blocked. A canceled run cannot write after a newer run.
@@ -114,7 +116,7 @@ func (l *envoyLifetime) start(ctx context.Context, run *envoyRun) {
 	}
 	stateStore := &lifetimeState{lifetime: l, run: run, ctx: ctx}
 	var state envoy.EnvoyState
-	wait := envoyRetryFirst
+	wait := l.opener.firstRetry()
 	for {
 		var err error
 		state, err = envoy.LoadEnvoyState(stateStore)
@@ -136,7 +138,7 @@ func (l *envoyLifetime) start(ctx context.Context, run *envoyRun) {
 		}
 		wait = nextEnvoyRetry(wait)
 	}
-	stop, err := startEnvoySession(ctx, l.url, state, l.logger, l.deliver, func(session envoySession) {
+	stop, err := startEnvoySession(ctx, l.url, state, l.logger, l.opener, l.deliver, func(session envoySession) {
 		l.mu.Lock()
 		if l.run != run || !l.enabled || l.closed {
 			l.mu.Unlock()

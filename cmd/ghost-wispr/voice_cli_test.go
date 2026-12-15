@@ -7,9 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -329,7 +331,10 @@ func TestTTSFirstAudioGeminiTimesTheFirstFrameAtTheModelsLocation(t *testing.T) 
 				if line.optOut != "null" {
 					t.Errorf("sentence %d: mip_opt_out %s, want null for Gemini", i+1, line.optOut)
 				}
-				if line.ms >= float64(hold/time.Millisecond)/2 {
+				// A timer of the stream reads at least hold, which the fake waits before the rest. A
+				// timer of the first frame reads the request's start: the first sentence's took 380 ms
+				// with -race on two busy CPUs (2026-12-15), past the hold/2 this compared with.
+				if line.ms >= float64(hold/time.Millisecond) {
 					t.Errorf("sentence %d: %.1f ms to the first frame; Vertex AI sent it at once and held the rest %v: it timed the stream, not the first frame", i+1, line.ms, hold)
 				}
 			}
@@ -517,18 +522,80 @@ func startFakeDispatch(t *testing.T, token, own string) *httptest.Server {
 }
 
 // fakeEnvoyRegistry is an Envoy listener whose registry has agent-live live.
-// It keeps every other request: issue-holder must open no Envoy session,
-// which would take the running unit's.
+// It keeps every other request, and counts each connection to port 4222 of
+// its host, where an Envoy session connects to NATS before it registers
+// (envoy.NATSURLFor): issue-holder must open no Envoy session, which would
+// take the running unit's.
 type fakeEnvoyRegistry struct {
-	mu    sync.Mutex
-	other []string
+	mu        sync.Mutex
+	other     []string
+	natsDials atomic.Int64
 }
 
+// registryReadHold is how long the fake holds its answer to a registry read.
+// issue-holder reads the registry last, so an opening it started before has
+// the hold to reach the fake's NATS, before the command returns and a stop it
+// deferred cancels the opening.
+const registryReadHold = 200 * time.Millisecond
+
+// requireNoSession fails the test if the issue-holder it ran opened an Envoy
+// session or began to: any connection to the fake's NATS within 300 ms of the
+// command's return, which an opening started late reaches meanwhile, or any
+// request but the registry read. An opening with the unit's own id, which a
+// test gives through the unit's database, connects; one with no id fails its
+// id check before it does (envoy.ValidSessionID).
+func (f *fakeEnvoyRegistry) requireNoSession(t *testing.T) {
+	t.Helper()
+	time.Sleep(300 * time.Millisecond)
+	if n := f.natsDials.Load(); n != 0 {
+		t.Errorf("issue-holder connected to the Envoy's NATS %d times: it opened an Envoy session", n)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.other) != 0 {
+		t.Errorf("issue-holder made Envoy requests %q besides reading the registry", f.other)
+	}
+}
+
+// startFakeEnvoyRegistry serves the registry on a loopback address of its own,
+// 127.0.0.N (127.0.0.1 where no other one binds), whose port 4222 it holds,
+// and returns its URL.
 func startFakeEnvoyRegistry(t *testing.T) (*fakeEnvoyRegistry, string) {
 	t.Helper()
 	f := &fakeEnvoyRegistry{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var host string
+	var nats net.Listener
+	for i := range 21 {
+		host = fmt.Sprintf("127.0.0.%d", 2+rand.IntN(250))
+		if i == 20 {
+			host = "127.0.0.1"
+		}
+		if l, err := net.Listen("tcp", net.JoinHostPort(host, "4222")); err == nil {
+			nats = l
+			break
+		}
+	}
+	if nats == nil {
+		t.Fatal("control: no loopback address with port 4222 free for the fake Envoy's NATS")
+	}
+	t.Cleanup(func() { _ = nats.Close() })
+	go func() {
+		for {
+			conn, err := nats.Accept()
+			if err != nil {
+				return
+			}
+			f.natsDials.Add(1)
+			_ = conn.Close()
+		}
+	}()
+	web, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/registry/agent-live" {
+			time.Sleep(registryReadHold)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"session_id":"agent-live","state":"live","title":"Spec writer","last_seen":%d}`, time.Now().UnixMilli())
 			return
@@ -538,6 +605,9 @@ func startFakeEnvoyRegistry(t *testing.T) (*fakeEnvoyRegistry, string) {
 		f.mu.Unlock()
 		http.NotFound(w, r)
 	}))
+	_ = srv.Listener.Close()
+	srv.Listener = web
+	srv.Start()
 	t.Cleanup(srv.Close)
 	return f, srv.URL
 }
@@ -555,19 +625,8 @@ func runIssueHolder(t *testing.T, configPath string, args ...string) cliRun {
 // on one line, exactly what the Concierge's issue_holder tool answers with
 // the unit's Dispatch token and Envoy registry (here a live session holder),
 // or if it opens an Envoy session of its own, which would take the running
-// unit's: through the unit's opener, or by any Envoy request but the
-// registry read.
+// unit's (requireNoSession).
 func TestIssueHolderPrintsTheToolsAnswer(t *testing.T) {
-	opened := make(chan struct{}, 1)
-	original := openEnvoySession
-	t.Cleanup(func() { openEnvoySession = original })
-	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
-		select {
-		case opened <- struct{}{}:
-		default:
-		}
-		return nil, errors.New("no Envoy session in this test")
-	}
 	token := strings.Repeat("t", 12)
 	dispatchServer := startFakeDispatch(t, token, "")
 	registry, envoyURL := startFakeEnvoyRegistry(t)
@@ -580,16 +639,7 @@ func TestIssueHolderPrintsTheToolsAnswer(t *testing.T) {
 	if want := `{"holder":"session","live":true,"session":"agent-live","title":"Spec writer"}` + "\n"; run.stdout != want {
 		t.Fatalf("printed %q, want the tool's answer %q", run.stdout, want)
 	}
-	select {
-	case <-opened:
-		t.Fatal("issue-holder opened an Envoy session")
-	case <-time.After(300 * time.Millisecond):
-	}
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	if len(registry.other) != 0 {
-		t.Fatalf("issue-holder made Envoy requests %q besides reading the registry", registry.other)
-	}
+	registry.requireNoSession(t)
 }
 
 // dirState is each file in dir but SQLite's shared-memory index, which a
@@ -625,10 +675,12 @@ func dirState(t *testing.T, dir string) map[string]string {
 // TestIssueHolderReadsTheUnitsSessionAndLeavesItsDatabaseAlone fails if
 // issue-holder, run beside the running unit, does not take the unit's own
 // Envoy session id from the unit's database (an issue nobody claims is held
-// by the newest session that wrote to it other than the unit), or changes
-// anything in the unit's data directory: opening the database as the unit
+// by the newest session that wrote to it other than the unit), changes
+// anything in the unit's data directory (opening the database as the unit
 // does backs it up, restores and erases the unit's files, and would make the
-// unit an Envoy session id if it had none.
+// unit an Envoy session id if it had none), or opens an Envoy session, here
+// with the unit's own id, which would take the running unit's
+// (requireNoSession).
 func TestIssueHolderReadsTheUnitsSessionAndLeavesItsDatabaseAlone(t *testing.T) {
 	configPath := firstAudioUnit(t, "")
 	unit, err := storage.NewSQLiteStore(filepath.Join(filepath.Dir(configPath), "ghost-wispr.db"))
@@ -666,17 +718,13 @@ func TestIssueHolderReadsTheUnitsSessionAndLeavesItsDatabaseAlone(t *testing.T) 
 			t.Errorf("issue-holder left %s (%s) in the unit's data directory", name, now)
 		}
 	}
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	if len(registry.other) != 0 {
-		t.Fatalf("issue-holder made Envoy requests %q besides reading agent-live's liveness", registry.other)
-	}
+	registry.requireNoSession(t)
 }
 
 // TestIssueHolderGivesAUnitWithoutASessionIdNone fails if issue-holder, on a
-// unit whose voice never opened an Envoy session, fails, or makes the unit a
-// session id as the unit's own start does: the unit would then register
-// under an id no one chose.
+// unit whose voice never opened an Envoy session, fails, makes the unit a
+// session id as the unit's own start does (the unit would then register
+// under an id no one chose), or opens an Envoy session (requireNoSession).
 func TestIssueHolderGivesAUnitWithoutASessionIdNone(t *testing.T) {
 	configPath := firstAudioUnit(t, "")
 	unit, err := storage.NewSQLiteStore(filepath.Join(filepath.Dir(configPath), "ghost-wispr.db"))
@@ -686,7 +734,7 @@ func TestIssueHolderGivesAUnitWithoutASessionIdNone(t *testing.T) {
 	t.Cleanup(func() { _ = unit.Close() })
 	token := strings.Repeat("t", 12)
 	dispatchServer := startFakeDispatch(t, token, "")
-	_, envoyURL := startFakeEnvoyRegistry(t)
+	registry, envoyURL := startFakeEnvoyRegistry(t)
 	t.Setenv("GHOST_WISPR_CONCIERGE_DISPATCH_URL", dispatchServer.URL)
 	t.Setenv("GHOST_WISPR_CONCIERGE_ENVOY_URL", envoyURL)
 	t.Setenv("GHOST_WISPR_DISPATCH_TOKEN", token)
@@ -699,6 +747,7 @@ func TestIssueHolderGivesAUnitWithoutASessionIdNone(t *testing.T) {
 	if after := dirState(t, filepath.Dir(configPath)); !maps.Equal(after, before) {
 		t.Fatalf("the unit's data directory was %q; after issue-holder it is %q", before, after)
 	}
+	registry.requireNoSession(t)
 }
 
 // TestIssueHolderRefusedTokenExitsOne fails if a token Dispatch refuses

@@ -50,6 +50,7 @@ func loadDeletionCutFixtures(t *testing.T) []deletionCutFixture {
 // fixture differs from what TestMeasureDeletionAudioPad writes for its data,
 // such as one trimmed by hand.
 func TestDeletionCutFixturesAreWhatTheMeasurementWrites(t *testing.T) {
+	runParallel(t)
 	paths, err := filepath.Glob(filepath.Join("testdata", "deletion_cut", "*.json"))
 	if err != nil || len(paths) != 2 {
 		t.Fatalf("deletion cut fixtures = %v (%v), want the two recordings'", paths, err)
@@ -215,6 +216,7 @@ func TestDeletionCutFixturesBackThePadComment(t *testing.T) {
 // left a deleted word heard next to it is accepted, or if the check does not
 // widen to the next pad and accept that cut when it is clean.
 func TestDeletionCutCheckCatchesALeftoverAndWidens(t *testing.T) {
+	runParallel(t)
 	fixtures := loadDeletionCutFixtures(t)
 	cases := 0
 	for i := range fixtures {
@@ -248,6 +250,9 @@ func TestDeletionCutCheckCatchesALeftoverAndWidens(t *testing.T) {
 // 0.45 s once), so it tries the last two: the recorded segment at 392.735 s
 // was heard at 0.6 s and 0.8 s on both recordings.
 func TestDeletionCutCheckRefuses(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	original := deletionCutPads
 	deletionCutPads = original[1:]
 	t.Cleanup(func() { deletionCutPads = original })
@@ -276,6 +281,7 @@ func TestDeletionCutCheckRefuses(t *testing.T) {
 // TestDeletionCutCheckAcceptsACleanCut fails if a recorded cut that left no
 // deleted word heard is not accepted at once.
 func TestDeletionCutCheckAcceptsACleanCut(t *testing.T) {
+	runParallel(t)
 	fixtures := loadDeletionCutFixtures(t)
 	for i := range fixtures {
 		f := &fixtures[i]

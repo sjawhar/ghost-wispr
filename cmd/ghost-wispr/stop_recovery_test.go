@@ -374,18 +374,48 @@ func (*stoppingManager) StopBackground(context.Context) error { return nil }
 
 // heldSummarizer is a summarizer whose Summarize waits until its context
 // ends, as a model call does, then takes stall more to return, writing
-// nothing: the store's writes come after it.
+// nothing: the store's writes come after it. work records when it saw the
+// cut and when it returned.
 type heldSummarizer struct {
 	entered chan struct{}
 	once    sync.Once
 	stall   time.Duration
+	work    cutWork
 }
 
 func (s *heldSummarizer) Summarize(ctx context.Context, _, _ string) (string, string, string, string, error) {
 	s.once.Do(func() { close(s.entered) })
 	<-ctx.Done()
+	s.work.cut()
 	time.Sleep(s.stall)
+	s.work.returned()
 	return "", "", "", "", ctx.Err()
+}
+
+// cutWork records when a fake call the stop cuts off saw the cut (its
+// context ended) and when it returned, so a test can tell the time the fake's
+// own work took from the time the stop adds (stopWaitedOnlyForItsWork).
+type cutWork struct {
+	mu             sync.Mutex
+	sawCut, didEnd time.Time
+}
+
+func (w *cutWork) cut() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.sawCut = time.Now()
+}
+
+func (w *cutWork) returned() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.didEnd = time.Now()
+}
+
+func (w *cutWork) times() (sawCut, didEnd time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sawCut, w.didEnd
 }
 
 // TestTheStopWaitsForASessionEndsSummary fails if the stop, as main runs it,
@@ -414,13 +444,11 @@ func TestTheStopWaitsForASessionEndsSummary(t *testing.T) {
 		t.Fatal("control: the session's end started no summary")
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), stopTestDeadline)
 	defer cancel()
 	began := time.Now()
 	recovery.stop(shutdownCtx, manager, lifecyclePublishWait)
-	if took := time.Since(began); took < summarizer.stall || took > time.Second {
-		t.Fatalf("the stop took %v, want it to wait the %v its cut-off summary takes, and no longer", took, summarizer.stall)
-	}
+	stopWaitedOnlyForItsWork(t, shutdownCtx, began, time.Now(), &summarizer.work)
 	got := refinementOf(t, store, id)
 	if got.SummaryStatus != storage.SummaryRunning || got.SummaryError != "" {
 		t.Fatalf("summary status %q, error %q after the stop; want it left running, with no error, for the next start", got.SummaryStatus, got.SummaryError)
@@ -475,12 +503,49 @@ func endedSessionWithWords(t *testing.T, store *storage.SQLiteStore, id, summary
 	}
 }
 
+// stopTestDeadline is the shutdown deadline a test of the stop's waits gives
+// it: lifecyclePublishWait, the longest of the bounds the stop puts on them
+// (stopRecovery.stop), so a stop that waits one of them out runs into it.
+// Main's own is shutdownWait.
+const stopTestDeadline = lifecyclePublishWait
+
+// stopLatencyBound is the most time a stop may add to the cut-off work it
+// waits for: its cut reaching the work, the work's own end once the fake call
+// it makes returns, and its join. It takes milliseconds; a 1 s wall-time
+// bound on the whole stop, the fake's stall and the start's store write
+// inside it, failed on a loaded machine.
+const stopLatencyBound = 500 * time.Millisecond
+
+// stopWaitedOnlyForItsWork fails the test unless a stop that began at began
+// and returned at stopped, with shutdownCtx's deadline (stopTestDeadline),
+// cut its work off (the work's fake call saw the cut), waited for it (the
+// call returned before the stop did), returned before its deadline, by the
+// clock, not by shutdownCtx.Err, which its timer sets late, and added at most
+// stopLatencyBound to the time the fake call took once cut.
+func stopWaitedOnlyForItsWork(t *testing.T, shutdownCtx context.Context, began, stopped time.Time, work *cutWork) {
+	t.Helper()
+	deadline, _ := shutdownCtx.Deadline()
+	sawCut, didEnd := work.times()
+	switch {
+	case sawCut.IsZero():
+		t.Fatalf("the stop returned after %v, and its cut never reached the work", stopped.Sub(began))
+	case didEnd.IsZero() || didEnd.After(stopped):
+		t.Fatalf("the stop returned after %v, before the work it cut off ended", stopped.Sub(began))
+	case !stopped.Before(deadline):
+		t.Fatalf("the stop returned after %v, at its %v deadline: it waited out a bound rather than return once its work ended", stopped.Sub(began), stopTestDeadline)
+	}
+	if added := stopped.Sub(began) - didEnd.Sub(sawCut); added > stopLatencyBound {
+		t.Fatalf("the stop took %v, %v more than the %v its cut-off work took once cut; want at most %v more", stopped.Sub(began), added, didEnd.Sub(sawCut), stopLatencyBound)
+	}
+}
+
 // stopDuringSummary runs the stop, as main runs it, once summarizer is inside
-// its call, and fails if the stop does not wait the summarizer's stall, if
-// session id's summary is not left running, with no error, for the next
-// start's backfill, or if anything writes the store once the stop has
-// returned, when main closes the store (storeguard). before runs just before
-// the stop, as main's other shutdown steps do; nil runs nothing.
+// its call, and fails if the stop does not wait the summarizer's stall, or
+// waits longer than the summary (stopWaitedOnlyForItsWork), if session id's
+// summary is not left running, with no error, for the next start's backfill,
+// or if anything writes the store once the stop has returned, when main
+// closes the store (storeguard). before runs just before the stop, as main's
+// other shutdown steps do; nil runs nothing.
 func stopDuringSummary(t *testing.T, store *storage.SQLiteStore, manager *session.Manager, summarizer *heldSummarizer, id string, before func()) {
 	t.Helper()
 	guard := storeguard.New(t, store)
@@ -489,18 +554,19 @@ func stopDuringSummary(t *testing.T, store *storage.SQLiteStore, manager *sessio
 	case <-time.After(5 * time.Second):
 		t.Fatal("control: no summary started")
 	}
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// The start's recovery, a store write main makes at its start, not in the
+	// stop.
+	recovery := recoverAtStart(store)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), stopTestDeadline)
 	defer cancel()
 	began := time.Now()
 	if before != nil {
 		before()
 	}
-	recoverAtStart(store).stop(shutdownCtx, manager, lifecyclePublishWait)
-	took := time.Since(began)
+	recovery.stop(shutdownCtx, manager, lifecyclePublishWait)
+	stopped := time.Now()
 	guard.Close(t)
-	if took < summarizer.stall || took > time.Second {
-		t.Fatalf("the shutdown took %v, want it to wait the %v its cut-off summary takes, and no longer", took, summarizer.stall)
-	}
+	stopWaitedOnlyForItsWork(t, shutdownCtx, began, stopped, &summarizer.work)
 	got := refinementOf(t, store, id)
 	if got.SummaryStatus != storage.SummaryRunning || got.SummaryError != "" {
 		t.Fatalf("summary status %q, error %q after the stop; want it left running, with no error, for the next start", got.SummaryStatus, got.SummaryError)
@@ -545,6 +611,7 @@ func nextStartsBackfill(t *testing.T, store *storage.SQLiteStore) []string {
 // closes after the stop, under it), or if the summary it cut off is recorded
 // failed instead of left for the next start.
 func TestTheStopWaitsForTheStartsSummaryBackfill(t *testing.T) {
+	runParallel(t)
 	store := openResumeStore(t, filepath.Join(t.TempDir(), "backfill.db"))
 	const id = "20261120090000"
 	endedSessionWithWords(t, store, id, storage.SummaryFailed)
@@ -579,6 +646,7 @@ func fixedSummarizerOf(summarizer unitSummarizer) func() unitSummarizer {
 // leaving it running, with no error, for the next start: the backfill runs on
 // the app's context, whose end must say the stop cut it off.
 func TestMainsShutdownLeavesTheBackfillsSummaryForTheNextStart(t *testing.T) {
+	runParallel(t)
 	store := openResumeStore(t, filepath.Join(t.TempDir(), "backfill.db"))
 	const id = "20261120090000"
 	endedSessionWithWords(t, store, id, storage.SummaryFailed)
@@ -671,6 +739,7 @@ func TestTheStopWaitsForTheSummarysEnvoyPublish(t *testing.T) {
 // runs, or if the summary it cut off is recorded failed instead of left for
 // the next start; and if a request after the stop summarizes anything.
 func TestTheStopWaitsForARequestedSummary(t *testing.T) {
+	runParallel(t)
 	store := openResumeStore(t, filepath.Join(t.TempDir(), "resummarize.db"))
 	const id = "20261120090000"
 	endedSessionWithWords(t, store, id, storage.SummaryCompleted)

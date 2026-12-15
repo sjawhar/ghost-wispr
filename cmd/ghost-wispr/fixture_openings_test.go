@@ -9,16 +9,16 @@ import (
 
 // TestTheLightFixturesWaitForTheirGateOpenings fails if a light fixture's
 // cleanup returns while a gate opening the test started is still under way.
-// An opening's light check (hardwareControl.CheckLight) reads openBlink1,
-// which the cleanup restores: Sol's review of #205 found startLightRig,
-// startTestLight and startMicStatesRig restoring it while an opening that
-// ReleaseLightHold started still read it, a data race. Here the opening's
-// light check takes 200 ms and then reads openBlink1, as CheckLight does when
-// it opens the light; the subtest ends while it waits, and a cleanup
-// registered before the fixture's, which runs after it, finds the check still
-// under way. The test then waits for the check to end, so that under -race
-// its late read meets the restore.
+// An opening's light check (hardwareControl.CheckLight) uses the fixture's
+// light, which the cleanup stops: Sol's review of #205 found startLightRig,
+// startTestLight and startMicStatesRig returning while an opening that
+// ReleaseLightHold started still ran its check, which then read a hook the
+// cleanup had restored, a data race. Here the opening's light check takes
+// 200 ms and then runs the fixture's check; the subtest ends while it waits,
+// and a cleanup registered before the fixture's, which runs after it, finds
+// the check still under way. The test then waits for the check to end.
 func TestTheLightFixturesWaitForTheirGateOpenings(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		start func(t *testing.T) *captureGate
@@ -36,7 +36,7 @@ func TestTheLightFixturesWaitForTheirGateOpenings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(func() {
 				if !finished.Load() {
-					t.Errorf("%s's cleanup returned while a gate opening was still in its light check, which reads openBlink1", tc.name)
+					t.Errorf("%s's cleanup returned while a gate opening was still in its light check, which uses the fixture's light", tc.name)
 				}
 			})
 			capture := tc.start(t)
@@ -46,7 +46,6 @@ func TestTheLightFixturesWaitForTheirGateOpenings(t *testing.T) {
 			capture.checkLightPattern = func() error {
 				enter.Do(func() { close(entered) })
 				time.Sleep(200 * time.Millisecond)
-				_ = openBlink1 // as CheckLight reads it when it opens the light
 				finished.Store(true)
 				leave.Do(func() { close(checked) })
 				return check()

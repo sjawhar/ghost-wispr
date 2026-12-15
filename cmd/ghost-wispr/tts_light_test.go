@@ -86,6 +86,7 @@ func playThroughDevice(t *testing.T, device *captureDevice) (out *heldOutput, fi
 // resume land during speech here. The "idle" case is the control: with no
 // playback the same pause and resume write the light.
 func TestNoJabraLightWriteWhileTTSPlaybackIsOpen(t *testing.T) {
+	runParallel(t)
 	for _, playing := range []bool{true, false} {
 		name := "idle"
 		if playing {
@@ -150,6 +151,7 @@ func TestNoJabraLightWriteWhileTTSPlaybackIsOpen(t *testing.T) {
 // switch is on, so a Jabra report it set off would read as a tap and pause the
 // unit; a stream the light never changed under sets off none.
 func TestNoJabraLightWriteDuringTTSOnAnyMicrophonePath(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name   string
 		setup  func(capture *captureGate, mic *scriptedMic)
@@ -239,6 +241,7 @@ func runMicLoopOn(t *testing.T, capture *captureGate, streamer micStreamer, mic 
 // playback stream closes: the write that the open stream held back must come
 // then, not at the next pause or resume.
 func TestJabraLightWaitsForTTSPlaybackToClose(t *testing.T) {
+	runParallel(t)
 	rig := newJabraRig(false)
 	rig.checkEvery = time.Hour // no light check repairs it
 	rig.start(t)

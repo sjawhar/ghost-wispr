@@ -165,6 +165,7 @@ func TestAStoreWriteFailureIsReported(t *testing.T) {
 // TestPauseHTTPPersists fails if the public pause route bypasses the durable
 // controls that the physical button uses.
 func TestPauseHTTPPersists(t *testing.T) {
+	runParallel(t)
 	store, err := storage.NewSQLiteStore(t.TempDir() + "/state.db")
 	if err != nil {
 		t.Fatal(err)
@@ -200,6 +201,7 @@ func TestPauseHTTPPersists(t *testing.T) {
 // listener and with one not ready yet, true once it is ready. A pause before
 // then closes the microphone, and nothing moves it to listening later.
 func TestStatusSaysWhetherAPauseWouldListen(t *testing.T) {
+	runParallel(t)
 	store, err := storage.NewSQLiteStore(t.TempDir() + "/state.db")
 	if err != nil {
 		t.Fatal(err)
@@ -382,6 +384,7 @@ func TestAPauseDuringAStartsOpenCancelsTheStart(t *testing.T) {
 // TestRefusedResumeHTTPReturns500 fails if the public resume route reports
 // success after the pre-resume light confirmation refuses it.
 func TestRefusedResumeHTTPReturns500(t *testing.T) {
+	runParallel(t)
 	store, err := storage.NewSQLiteStore(t.TempDir() + "/state.db")
 	if err != nil {
 		t.Fatal(err)

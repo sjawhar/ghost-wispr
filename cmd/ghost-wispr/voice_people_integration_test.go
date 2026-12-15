@@ -18,6 +18,7 @@ import (
 // ask_person only after the room selects one. The real function set, runner,
 // and Dispatch client carry that selection through to the HTTP boundary.
 func TestVoicePeopleSelectionBeforeAnAsk(t *testing.T) {
+	runParallel(t)
 	var mu sync.Mutex
 	var writes []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -103,6 +104,7 @@ func TestVoicePeopleSelectionBeforeAnAsk(t *testing.T) {
 }
 
 func TestVoiceDoesNotReportSuccessForAnUnconfirmedRecipient(t *testing.T) {
+	runParallel(t)
 	for _, response := range []string{`{"id":"a1"}`, `{"id":"a1","waiting_on_person":"other@example.test"}`} {
 		t.Run(response, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

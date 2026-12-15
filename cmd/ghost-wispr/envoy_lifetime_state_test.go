@@ -43,15 +43,17 @@ func (s *onceFailingEnvoyState) GetAppState(key string) (string, bool, error) {
 }
 
 func TestEnabledEnvoyRecoversFromStateReadFailure(t *testing.T) {
+	runParallel(t)
 	state := &onceFailingEnvoyState{AppState: conciergeStore(t), failed: make(chan struct{})}
 	opened := make(chan struct{}, 1)
-	original := openEnvoySession
-	t.Cleanup(func() { openEnvoySession = original })
-	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+	open := func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 		opened <- struct{}{}
 		return &fakeEnvoySession{}, nil
 	}
-	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: state, logger: discardLogger}
+	// The state read is tried again after a millisecond, not the unit's
+	// second: the test is that it is tried again.
+	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: state, logger: discardLogger,
+		opener: envoyOpener{open: open, retryFirst: time.Millisecond}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	lifetime.followEnabled(true)
 	<-state.failed
@@ -64,6 +66,7 @@ func TestEnabledEnvoyRecoversFromStateReadFailure(t *testing.T) {
 }
 
 func TestEnvoyStateWritesStayOrderedAcrossRestarts(t *testing.T) {
+	runParallel(t)
 	for _, key := range []string{"voice_envoy_session_id", "voice_envoy_resume"} {
 		t.Run(key, func(t *testing.T) {
 			store := conciergeStore(t)
@@ -77,9 +80,7 @@ func TestEnvoyStateWritesStayOrderedAcrossRestarts(t *testing.T) {
 			t.Cleanup(func() { release.Do(func() { close(state.release) }) })
 			opened := make(chan string, 2)
 			var calls atomic.Int32
-			original := openEnvoySession
-			t.Cleanup(func() { openEnvoySession = original })
-			openEnvoySession = func(ctx context.Context, _ *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
+			open := func(ctx context.Context, _ *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
 				n := calls.Add(1)
 				if key == "voice_envoy_resume" {
 					if err := cfg.SaveResume(envoy.ResumePoint{StreamID: "stream", Seq: uint64(n * 10)}); err != nil {
@@ -92,7 +93,7 @@ func TestEnvoyStateWritesStayOrderedAcrossRestarts(t *testing.T) {
 				opened <- cfg.SessionID
 				return &fakeEnvoySession{}, nil
 			}
-			lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: state, logger: discardLogger}
+			lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: state, logger: discardLogger, opener: envoyOpener{open: open}}
 			t.Cleanup(func() {
 				release.Do(func() { close(state.release) })
 				lifetime.Stop(context.Background())

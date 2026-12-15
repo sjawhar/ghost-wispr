@@ -27,6 +27,9 @@ import (
 // recording on disk or the marker saying GC removed it, never a path to a
 // file that is gone.
 func TestGCNeverTouchesTheLiveRecording(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	// This test exercises GC under a fixed, uncompressed 5 MB recording load;
 	// external encoders would make the same zero-valued PCM compress below its
 	// 1 MB budget and turn its pressure assertion into a no-op.
@@ -136,6 +139,7 @@ func TestGCNeverTouchesTheLiveRecording(t *testing.T) {
 // sessions never backed up, and later deleted the synced ones without asking
 // Drive.
 func TestGCStaysDriveGatedWhenSyncIsNotRunning(t *testing.T) {
+	runParallel(t)
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)

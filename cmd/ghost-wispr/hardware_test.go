@@ -295,10 +295,8 @@ func (l *reconnectLightFake) isClosed() bool {
 // the light not red, so the gate drops that audio. The light itself is red.
 func TestABusyLightReadCountsAsNotRed(t *testing.T) {
 	device := &reconnectLightFake{}
-	original := openBlink1
-	openBlink1 = func(string, string) (indicator.Light, error) { return device, nil }
-	t.Cleanup(func() { openBlink1 = original })
-	hardware := &hardwareControl{light: &reconnectingLight{light: device, warnings: newWarningsRegistry()}}
+	open := func(string, string) (indicator.Light, error) { return device, nil }
+	hardware := &hardwareControl{light: &reconnectingLight{light: device, open: open, warnings: newWarningsRegistry()}}
 	if err := hardware.EnsureRed(); err != nil {
 		t.Fatalf("control: red confirmation of a free light: %v", err)
 	}
@@ -336,10 +334,7 @@ func TestAContendedReadKeepsTheLightOpen(t *testing.T) {
 		t.Run(contended.Error(), func(t *testing.T) {
 			device := &reconnectLightFake{colour: [3]uint8{255, 0, 0}, readErr: contended}
 			opens := 0
-			original := openBlink1
-			openBlink1 = func(string, string) (indicator.Light, error) { opens++; return device, nil }
-			t.Cleanup(func() { openBlink1 = original })
-			light := &reconnectingLight{light: device, warnings: newWarningsRegistry()}
+			light := &reconnectingLight{light: device, open: func(string, string) (indicator.Light, error) { opens++; return device, nil }, warnings: newWarningsRegistry()}
 
 			before := light.offs.Load()
 			if _, _, _, err := light.ReadRGB(); !errors.Is(err, contended) {
@@ -369,19 +364,17 @@ func TestAContendedReadKeepsTheLightOpen(t *testing.T) {
 func TestControllerReopensAfterAWriteError(t *testing.T) {
 	first := &reconnectLightFake{setErr: errors.New("device disconnected")}
 	second := &reconnectLightFake{}
-	original := openBlink1
 	var opens int
-	openBlink1 = func(string, string) (indicator.Light, error) {
+	open := func(string, string) (indicator.Light, error) {
 		opens++
 		if opens == 1 {
 			return first, nil
 		}
 		return second, nil
 	}
-	t.Cleanup(func() { openBlink1 = original })
 
 	warnings := newWarningsRegistry()
-	controller := indicator.NewController(&reconnectingLight{warnings: warnings}, func() bool { return true }, time.Millisecond, nil)
+	controller := indicator.NewController(&reconnectingLight{open: open, warnings: warnings}, func() bool { return true }, time.Millisecond, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
@@ -417,11 +410,7 @@ func TestDefaultListenAddressIsLoopback(t *testing.T) {
 
 func TestReconnectingLightRetainsAccessFailureDuringRetry(t *testing.T) {
 	accessErr := errors.New("permission denied")
-	original := openBlink1
-	openBlink1 = func(string, string) (indicator.Light, error) { return nil, accessErr }
-	t.Cleanup(func() { openBlink1 = original })
-
-	light := &reconnectingLight{warnings: newWarningsRegistry()}
+	light := &reconnectingLight{open: func(string, string) (indicator.Light, error) { return nil, accessErr }, warnings: newWarningsRegistry()}
 	if _, err := light.current(); !errors.Is(err, accessErr) {
 		t.Fatalf("first open error = %v, want %v", err, accessErr)
 	}
@@ -484,6 +473,7 @@ func waitForHardware(t *testing.T, description string, predicate func() bool) {
 // TestEnsureRedSerializesControllerUpdate fails if the controller can turn the
 // light off after a successful red confirmation.
 func TestEnsureRedSerializesControllerUpdate(t *testing.T) {
+	runParallel(t)
 	device := &operationLightFake{
 		colour:     [3]uint8{255, 0, 0},
 		offStarted: make(chan struct{}),
@@ -553,6 +543,7 @@ func (l *closeRaceLight) Close() error {
 // TestReconnectingLightDoesNotCloseDuringAnOperation fails if Close can
 // invalidate a feature report still in flight.
 func TestReconnectingLightDoesNotCloseDuringAnOperation(t *testing.T) {
+	runParallel(t)
 	device := &closeRaceLight{setStarted: make(chan struct{}), releaseSet: make(chan struct{})}
 	release := sync.OnceFunc(func() { close(device.releaseSet) })
 	t.Cleanup(release)
@@ -610,6 +601,7 @@ func TestEnsureRedRequiresReadback(t *testing.T) {
 // TestWireLightConsentRequiresRedBeforeStartOrResume fails if recorder wiring
 // bypasses the configured indicator's red confirmation.
 func TestWireLightConsentRequiresRedBeforeStartOrResume(t *testing.T) {
+	runParallel(t)
 	store, err := storage.NewSQLiteStore(t.TempDir() + "/state.db")
 	if err != nil {
 		t.Fatal(err)
@@ -641,17 +633,15 @@ func TestWireLightConsentRequiresRedBeforeStartOrResume(t *testing.T) {
 // which is not known black, and then EnsureRed confirms it red.
 func TestConfirmRedRetriesDiscoveryBeforeRecording(t *testing.T) {
 	device := &operationLightFake{}
-	original := openBlink1
 	var opens int
-	openBlink1 = func(string, string) (indicator.Light, error) {
+	open := func(string, string) (indicator.Light, error) {
 		opens++
 		if opens == 1 {
 			return nil, indicator.ErrNoBlink1
 		}
 		return device, nil
 	}
-	t.Cleanup(func() { openBlink1 = original })
-	light := &reconnectingLight{warnings: newWarningsRegistry()}
+	light := &reconnectingLight{open: open, warnings: newWarningsRegistry()}
 	if _, err := light.current(); !errors.Is(err, indicator.ErrNoBlink1) {
 		t.Fatalf("initial discovery error = %v, want ErrNoBlink1", err)
 	}
@@ -723,6 +713,7 @@ func TestResumeRequiresRedBeforeOpeningCapture(t *testing.T) {
 // TestResumeClearsForcedRedWhenMicUnavailable fails if resuming with no
 // microphone leaves the indicator red while no audio can flow.
 func TestResumeClearsForcedRedWhenMicUnavailable(t *testing.T) {
+	runParallel(t)
 	device := &operationLightFake{}
 	hardware := &hardwareControl{
 		light: &reconnectingLight{light: device, warnings: newWarningsRegistry()},
@@ -783,6 +774,7 @@ func TestResumeClearsForcedRedWhenMicUnavailable(t *testing.T) {
 // decided "off" before a red confirmation, can still turn the light off after
 // EnsureRed has returned.
 func TestEnsureRedOutlastsAStaleOffDecision(t *testing.T) {
+	runParallel(t)
 	device := &operationLightFake{
 		colour:     [3]uint8{255, 0, 0},
 		offStarted: make(chan struct{}),
@@ -841,6 +833,7 @@ func TestEnsureRedOutlastsAStaleOffDecision(t *testing.T) {
 // TestResumeReleasesRedHoldAfterGateOpens fails if a short pause leaves the
 // confirmation hold set after the microphone resumes without restarting.
 func TestResumeReleasesRedHoldAfterGateOpens(t *testing.T) {
+	runParallel(t)
 	device := &operationLightFake{}
 	capture := newCaptureGate(nil, nil, nil)
 	capture.Pause()
@@ -886,6 +879,7 @@ func TestResumeReleasesRedHoldAfterGateOpens(t *testing.T) {
 // TestResumeReleasesOnlyItsOwnRedHold fails if opening the gate consumes a
 // second start attempt's red hold.
 func TestResumeReleasesOnlyItsOwnRedHold(t *testing.T) {
+	runParallel(t)
 	device := &operationLightFake{}
 	hardware := &hardwareControl{
 		light: &reconnectingLight{light: device, warnings: newWarningsRegistry()},
@@ -969,6 +963,7 @@ func TestLightCommandRejectsExtraArgument(t *testing.T) {
 // TestResumeDoesNotLightBeforeGateOpens fails if the request-time confirmation
 // leaves its red hold set while a paused session is still settling.
 func TestResumeDoesNotLightBeforeGateOpens(t *testing.T) {
+	runParallel(t)
 	settled := make(chan struct{})
 	capture := newCaptureGate(nil, func() { <-settled }, nil)
 	device := &operationLightFake{}
@@ -990,7 +985,7 @@ func TestResumeDoesNotLightBeforeGateOpens(t *testing.T) {
 		close(settled)
 		// The resume opens the gate once the pause settles; wait for it, so its
 		// red confirmation does not outlive the test and reopen the light
-		// through openBlink1 while a later test replaces it.
+		// once the test has ended.
 		waitForHardware(t, "the gate to open once the pause settles", func() bool { return !capture.isClosed() })
 		cancel()
 		<-done
@@ -1030,6 +1025,7 @@ func (*redThenOffLight) Close() error                   { return nil }
 // TestResumeKeepsGateClosedWhenLightFailsDuringSettle fails if a later light
 // failure opens the gate onto an active microphone.
 func TestResumeKeepsGateClosedWhenLightFailsDuringSettle(t *testing.T) {
+	runParallel(t)
 	settled := make(chan struct{})
 	capture := newCaptureGate(nil, func() { <-settled }, nil)
 	mic := &openMicFake{}

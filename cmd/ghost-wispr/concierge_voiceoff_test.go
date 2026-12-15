@@ -87,18 +87,17 @@ func TestTheConciergeStopsWhenTheVoiceIsTurnedOff(t *testing.T) {
 }
 
 func TestTurningTheVoiceOnOpensTheEnvoySession(t *testing.T) {
+	runParallel(t)
 	cfg := geminiKeyConfig(strings.Repeat("k", 8))
 	cfg.Concierge.EnvoyURL = "http://127.0.0.1:1"
 	store := conciergeStore(t)
 	session := &fakeEnvoySession{}
 	opened := make(chan struct{})
-	original := openEnvoySession
-	t.Cleanup(func() { openEnvoySession = original })
-	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+	open := func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 		close(opened)
 		return session, nil
 	}
-	sessionLife := &envoyLifetime{ctx: t.Context(), url: cfg.Concierge.EnvoyURL, store: store, logger: discardLogger}
+	sessionLife := &envoyLifetime{ctx: t.Context(), url: cfg.Concierge.EnvoyURL, store: store, logger: discardLogger, opener: envoyOpener{open: open}}
 	t.Cleanup(func() { sessionLife.Stop(context.Background()) })
 	sessionLife.followEnabled(true)
 	select {
@@ -122,9 +121,7 @@ func TestEnvoyStartsWithoutConciergeCredentials(t *testing.T) {
 	cfg.Concierge.EnvoyURL = "http://127.0.0.1:1"
 	store := conciergeStore(t)
 	opened := make(chan struct{}, 1)
-	original := openEnvoySession
-	t.Cleanup(func() { openEnvoySession = original })
-	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+	open := func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 		opened <- struct{}{}
 		return &fakeEnvoySession{}, nil
 	}
@@ -135,7 +132,7 @@ func TestEnvoyStartsWithoutConciergeCredentials(t *testing.T) {
 		}
 		return c, func(context.Context) { c.Stop() }, nil
 	}, nil, discardLogger)
-	session := &envoyLifetime{ctx: t.Context(), url: cfg.Concierge.EnvoyURL, store: store, logger: discardLogger}
+	session := &envoyLifetime{ctx: t.Context(), url: cfg.Concierge.EnvoyURL, store: store, logger: discardLogger, opener: envoyOpener{open: open}}
 	t.Cleanup(func() { lazy.Stop(context.Background()); session.Stop(context.Background()) })
 	var link voiceLink
 	followVoiceEnabled(&link, lazy, session)(&cfg)

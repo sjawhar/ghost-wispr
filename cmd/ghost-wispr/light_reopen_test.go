@@ -121,10 +121,8 @@ func failTheRecordersHandle(t *testing.T, held *atomic.Bool, known bool) (*recon
 	t.Helper()
 	first := &reconnectLightFake{colour: [3]uint8{255, 0, 0}}
 	second := &heldLight{reconnectLightFake: &reconnectLightFake{colour: [3]uint8{255, 0, 0}}, held: held, known: known}
-	original := openBlink1
-	openBlink1 = func(string, string) (indicator.Light, error) { return second, nil }
-	t.Cleanup(func() { openBlink1 = original })
-	light := &reconnectingLight{light: first, warnings: newWarningsRegistry(), retryEvery: hardwareRetry}
+	open := func(string, string) (indicator.Light, error) { return second, nil }
+	light := &reconnectingLight{light: first, open: open, warnings: newWarningsRegistry(), retryEvery: hardwareRetry}
 
 	first.mu.Lock()
 	first.readErr = errors.New("blink(1) feature report: input/output error")
@@ -146,6 +144,7 @@ func failTheRecordersHandle(t *testing.T, held *atomic.Bool, known bool) (*recon
 // 5953011789 and 5954543056 of #79). The lock is held once, for the reopen
 // alone, and for 3.5 s without a break, longer than a tickle's timeout.
 func TestAKnownLightOpenedAgainWhileHeldIsTickled(t *testing.T) {
+	runParallel(t)
 	const tickleTimeout = 3 * time.Second // indicator's serverDownTimeout
 	for _, tc := range []struct {
 		name string
@@ -211,6 +210,7 @@ func TestAKnownLightOpenedAgainWhileHeldIsTickled(t *testing.T) {
 // check finds the unit black, it is tickled and lit red; the unit is checked
 // once. The lock is free, or another open holds it, at the reopen.
 func TestAnotherUnitIsNotArmedUntilItsPatternIsChecked(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name         string
 		heldAtReopen bool
@@ -269,6 +269,7 @@ func TestAnotherUnitIsNotArmedUntilItsPatternIsChecked(t *testing.T) {
 // (red team, review 5956273705 of #79). Controls: a unit known black, whose
 // reopen needs no check, and a check with no other open in its way (363 ms).
 func TestAPauseDuringAReopenTurnsTheLightOffAtOnce(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		known bool
@@ -325,6 +326,7 @@ func TestAPauseDuringAReopenTurnsTheLightOffAtOnce(t *testing.T) {
 // turns the light off; once the check passes, the controller is woken and
 // the next red write lights it.
 func TestARedWriteChecksAnUncheckedLightWithoutWaiting(t *testing.T) {
+	runParallel(t)
 	var held atomic.Bool
 	light, second := failTheRecordersHandle(t, &held, false)
 	second.checkTakes = 1500 * time.Millisecond
@@ -371,6 +373,7 @@ func TestARedWriteChecksAnUncheckedLightWithoutWaiting(t *testing.T) {
 // controller's check before its first update, under deviceMu throughout. It
 // now runs before the red hold, one command per hold of deviceMu.
 func TestAPauseDoesNotWaitForAPatternCheck(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		check func(*hardwareControl) func() error // what runs the check while the pause comes

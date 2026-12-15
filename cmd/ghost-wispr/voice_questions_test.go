@@ -29,6 +29,7 @@ func askedQuestion(sessionID string, at time.Time, outcome voice.QuestionOutcome
 // not reach the unit's database as it was logged, for every outcome the
 // voice gives: the voice's outcomes and the store's are one list.
 func TestTheQuestionLogKeepsEachTurn(t *testing.T) {
+	runParallel(t)
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "unit.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -75,6 +76,7 @@ func TestTheQuestionLogKeepsEachTurn(t *testing.T) {
 // the room's words in the journal: the journal names the session and the
 // outcome only.
 func TestAQuestionTheStoreRefusesIsLoggedWithoutItsWords(t *testing.T) {
+	runParallel(t)
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "unit.db"))
 	if err != nil {
 		t.Fatal(err)

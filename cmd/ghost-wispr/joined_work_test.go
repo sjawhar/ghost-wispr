@@ -13,8 +13,9 @@ import (
 // and Run run it while joinedWork is not stopped, and refuse it once it is.
 // A fixture gives it to what starts work on goroutines of its own, such as a
 // capture gate's openings and the paused listener, and stops it in its
-// cleanup before it restores a hook that work reads (openBlink1). Admitting
-// and refusing share one lock, so no work starts after stop returns.
+// cleanup, so no such work outlives the test or reads what the cleanup
+// restores. Admitting and refusing share one lock, so no work starts after
+// stop returns.
 //
 // stop does not end the work: the work must end once its context does,
 // which the fixture cancels first. A stop called from inside admitted work
@@ -84,6 +85,7 @@ func (w *joinedWork) stop() {
 // it, or hangs when called from inside admitted work instead of failing the
 // test with a message.
 func TestJoinedWorkWaitsForWhatItAdmitted(t *testing.T) {
+	runParallel(t)
 	t.Run("stop waits for Go and Run work", func(t *testing.T) {
 		w := &joinedWork{ctx: t.Context(), t: t}
 		var goEnded, runEnded bool

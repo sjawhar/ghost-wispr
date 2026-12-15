@@ -119,6 +119,7 @@ func requireLitAtClose(t *testing.T, mic *lightMic, what string) {
 // the light off before the mic loop has closed the microphone (R2 asks for
 // close, then light), or does not turn it off once it has.
 func TestAPauseClosesTheMicrophoneBeforeTheLightGoesOff(t *testing.T) {
+	runParallel(t)
 	r := startLightRig(t, false)
 	openMicUnderRed(t, r)
 	// The close takes 200 ms: long enough for the light controller, which the
@@ -138,6 +139,7 @@ func TestAPauseClosesTheMicrophoneBeforeTheLightGoesOff(t *testing.T) {
 // stays open, as it did until audio came back; or if the mic loop does not
 // close the microphone then.
 func TestNoAudioClosesTheMicrophoneBeforeTheLightGoesOff(t *testing.T) {
+	runParallel(t)
 	r := startLightRig(t, false)
 	openMicUnderRed(t, r)
 	// No audio has reached the recording for longer than the stall limit.

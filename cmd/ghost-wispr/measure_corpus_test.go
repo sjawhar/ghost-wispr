@@ -427,6 +427,7 @@ func TestCorpusTranscriptRefusesASentencesFileChangedAfterItsCheck(t *testing.T)
 // background every call's even point is sample 0, and main puts them all there. Only calls that a
 // sentence brings to one sample are refused.
 func TestCorpusTranscriptKeepsCallsWhoseEvenPointsCoincide(t *testing.T) {
+	runParallel(t)
 	d := newCorpusDirs(t)
 	bg, clips := writeTranscriptInputs(t, d.in, []int{1}, callClipLengths(transcriptMinimumCalls, 300))
 
@@ -590,6 +591,9 @@ func makeTranscriptCorpus(t *testing.T, out, background, clips string, args ...s
 // call's clip exactly, sample for sample, when the timeline spans several files and each call
 // crosses from one file into the next.
 func TestCorpusTranscriptCallsHoldTheirClipsAcrossFiles(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	const fileSamples = 30001
 	setCorpusFileSamples(t, fileSamples)
 	d := newCorpusDirs(t)
@@ -627,6 +631,7 @@ func TestCorpusTranscriptCallsHoldTheirClipsAcrossFiles(t *testing.T) {
 // over the background instead of inserting it, leaves out a call's silence before or after it,
 // puts a call inside another, or does not spread the calls evenly through the background.
 func TestCorpusTranscriptInsertsCallsEvenlyBetweenSilences(t *testing.T) {
+	runParallel(t)
 	d := newCorpusDirs(t)
 	background, clipLengths := []int{16000, 24000, 8000}, callClipLengths(transcriptMinimumCalls, 300)
 	bg, clips := writeTranscriptInputs(t, d.in, background, clipLengths)
@@ -691,6 +696,7 @@ func callInsertionPoints(t *testing.T, out string) []int {
 // in two files: a sentence holds the point of every third call nearer its start, and of every
 // third call from the second nearer its end, unless it would cross the files' boundary.
 func TestCorpusTranscriptPutsNoCallInsideASentence(t *testing.T) {
+	runParallel(t)
 	const share = 1600
 	lengths := []int{100 * share, 101 * share}
 	d := newCorpusDirs(t)
@@ -750,6 +756,7 @@ func TestCorpusTranscriptPutsNoCallInsideASentence(t *testing.T) {
 // written and not as rounded to samples, and one sentence long enough to hold the points of two
 // calls. Each is refused before anything is written.
 func TestCorpusTranscriptRefusesWhatHidesTheSentences(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		build func(t *testing.T, in string) (args []string, want string)
@@ -869,6 +876,7 @@ func TestCorpusTranscriptRefusesWhatHidesTheSentences(t *testing.T) {
 // sample 100. Overlapping sentences are one: the second case's sentence, given again as two that
 // overlap, moves the call the same way.
 func TestCorpusTranscriptMovesACallOutOfASentenceThatEndsBetweenSamples(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name      string
 		sentences string
@@ -906,6 +914,7 @@ func TestCorpusTranscriptMovesACallOutOfASentenceThatEndsBetweenSamples(t *testi
 // strictly inside it, so the corpus is the one a file of no sentences gives. The sentences lie on
 // call 0's point (6.25 ms, sample 100), and between two samples (3.1251 ms).
 func TestCorpusTranscriptTakesASentenceOfNoLength(t *testing.T) {
+	runParallel(t)
 	build := func(sentences string) string {
 		d := newCorpusDirs(t)
 		bg, clips := writeTranscriptInputs(t, d.in, []int{20100}, callClipLengths(transcriptMinimumCalls, 300))
@@ -932,6 +941,7 @@ func TestCorpusTranscriptTakesASentenceOfNoLength(t *testing.T) {
 // 32,001. At a later file's start, the second of two 10,050-sample files, after the 100 calls
 // before it and call 100, moved there by a sentence from its start to 12.5 ms.
 func TestCorpusTranscriptManifestStartsEachBackgroundFileAtItsFirstSample(t *testing.T) {
+	runParallel(t)
 	t.Run("the corpus's start", func(t *testing.T) {
 		d := newCorpusDirs(t)
 		lengths := callClipLengths(transcriptMinimumCalls, 300)
@@ -974,6 +984,7 @@ func TestCorpusTranscriptManifestStartsEachBackgroundFileAtItsFirstSample(t *tes
 // reader (readExpectedCalls) refuses the calls.json of a corpus built with the default -calls, the
 // fewest calls the builder takes, or if a call it reads does not hold its clip.
 func TestCorpusTranscriptWritesCallsTheMeasurementReads(t *testing.T) {
+	runParallel(t)
 	d := newCorpusDirs(t)
 	clipLengths := callClipLengths(transcriptMinimumCalls, 80)
 	bg, clips := writeTranscriptInputs(t, d.in, []int{16000, 16000, 16000}, clipLengths)
@@ -997,6 +1008,7 @@ func TestCorpusTranscriptWritesCallsTheMeasurementReads(t *testing.T) {
 // not name, for each call, the clip it holds, its span as calls.json gives it, and the background
 // file and the point in it where it was inserted; or if a clip goes into two calls.
 func TestCorpusTranscriptManifestSaysWhichClipWentWhere(t *testing.T) {
+	runParallel(t)
 	d := newCorpusDirs(t)
 	background := []int{16000, 24000, 8000}
 	bg, clips := writeTranscriptInputs(t, d.in, background, callClipLengths(350, 300))
@@ -1053,6 +1065,7 @@ func TestCorpusTranscriptManifestSaysWhichClipWentWhere(t *testing.T) {
 // TestCorpusTranscriptIsTheSameForTheSameInputs fails if two builds of a transcript corpus from
 // the same inputs differ in any byte.
 func TestCorpusTranscriptIsTheSameForTheSameInputs(t *testing.T) {
+	runParallel(t)
 	d := newCorpusDirs(t)
 	bg, clips := writeTranscriptInputs(t, d.in, []int{16000, 8000}, callClipLengths(transcriptMinimumCalls+1, 300))
 	again := filepath.Join(d.outDir, "again")
@@ -1070,6 +1083,7 @@ func TestCorpusTranscriptIsTheSameForTheSameInputs(t *testing.T) {
 // the clips, an empty clip, a background with no speech at all, or clips inside the background,
 // or if a refusal writes anything.
 func TestCorpusTranscriptRefusesWithoutWriting(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		build func(t *testing.T, in string) (args []string, want string)
@@ -1125,6 +1139,7 @@ func TestCorpusTranscriptRefusesWithoutWriting(t *testing.T) {
 // TestCorpusLeavesItsInputsAsTheyWere fails if building either corpus writes, moves or removes
 // anything among its inputs.
 func TestCorpusLeavesItsInputsAsTheyWere(t *testing.T) {
+	runParallel(t)
 	d := newCorpusDirs(t)
 	speech := filepath.Join(d.in, "speech")
 	writeListenerWAV(t, speech, "1.wav", noisePCM(1, 1600))
@@ -1245,6 +1260,7 @@ func TestCorpusRemovesItsOutputWhenTheRenamesSyncFails(t *testing.T) {
 // TestCorpusReadsInputsGivenThroughASymbolicLink fails if either corpus finds no WAV in an input
 // directory given as a symbolic link to it, which a directory walk does not follow.
 func TestCorpusReadsInputsGivenThroughASymbolicLink(t *testing.T) {
+	runParallel(t)
 	link := func(t *testing.T, target, name string) string {
 		t.Helper()
 		path := filepath.Join(filepath.Dir(target), name)

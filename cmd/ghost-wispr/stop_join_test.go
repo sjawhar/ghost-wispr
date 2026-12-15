@@ -195,6 +195,7 @@ func TestTheDeletionsBackgroundWorkRunsAsWorkTheStopWaitsFor(t *testing.T) {
 // main wires it) still runs, or if the summary it cut off is recorded failed
 // instead of left running for the next start.
 func TestTheStopWaitsForAMergedSessionsSummary(t *testing.T) {
+	runParallel(t)
 	store := openResumeStore(t, filepath.Join(t.TempDir(), "merged.db"))
 	const id = "20261120090000"
 	endedSessionWithWords(t, store, id, storage.SummaryCompleted)
@@ -216,6 +217,7 @@ func TestTheStopWaitsForAMergedSessionsSummary(t *testing.T) {
 // recording and the removal marker, a state no recovery lists. A refinement a
 // stop cut off while it ran is the recovery's control.
 func TestAMergedRefinementTheStopCutOffIsNotRecordedFailed(t *testing.T) {
+	runParallel(t)
 	for _, stopped := range []bool{true, false} {
 		t.Run(map[bool]string{true: "cut off by the stop", false: "the restore failed (control)"}[stopped], func(t *testing.T) {
 			dir := t.TempDir()

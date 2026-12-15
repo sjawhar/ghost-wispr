@@ -133,6 +133,9 @@ func capturedLog(t *testing.T) *cliOutput {
 // restart with no summary made since, the job's result is still its claim's,
 // and is stored.
 func TestAnOldBatchJobLeavesTheSummaryMadeAfterARestart(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	t.Run("provider kept", func(t *testing.T) {
 		logged := capturedLog(t)
 		u := newBatchClaimUnit(t)

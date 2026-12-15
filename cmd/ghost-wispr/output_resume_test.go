@@ -113,6 +113,7 @@ func speakOn(t *testing.T, out *audio.Output, d time.Duration) {
 // cannot change while a stream is open, so the ring would read Muted while
 // the unit records. The resume waits for the stream to close.
 func TestAResumeWhileTheOutputIsOpenWaitsForItsClose(t *testing.T) {
+	runParallel(t)
 	r := newSpeechResumeRig(t)
 	mic := r.startMicLoop(t)
 	out, stream := outputOnDevice(t, r.device)
@@ -149,6 +150,7 @@ func TestAResumeWhileTheOutputIsOpenWaitsForItsClose(t *testing.T) {
 // close read 275 ms (Sol's review of #148 at dd6fe73). The control resumes
 // 25 ms late.
 func TestAnOutputIdle300msClosesAndTheResumeProceeds(t *testing.T) {
+	runParallel(t)
 	for _, late := range []time.Duration{0, 25 * time.Millisecond} {
 		t.Run(fmt.Sprintf("resumed %v after the sound", late), func(t *testing.T) {
 			r := newSpeechResumeRig(t)

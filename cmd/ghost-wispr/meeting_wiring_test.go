@@ -75,6 +75,7 @@ func (v openingVoice) Open(ctx context.Context, _ *voice.Exchange) (voice.Superv
 // Supervisor the recorder's meeting context, so an exchange outlives the
 // recorder's end of its meeting.
 func TestTheVoiceReadsTheRecordersMeeting(t *testing.T) {
+	runParallel(t)
 	meeting, end := recorderMeeting(t)
 	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 	t.Cleanup(func() { _ = output.Close() })

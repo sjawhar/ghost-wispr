@@ -185,6 +185,7 @@ func TestDeepgramSocketCloseSendsCloseStream(t *testing.T) {
 // with the keyterms it answers, or if a list given while one waits goes
 // before that answer (Deepgram refuses it, CONFIGURE_ALREADY_PENDING).
 func TestDeepgramSocketReportsEachConfiguresAnswer(t *testing.T) {
+	runParallel(t)
 	fake, host := startConfigureEndpoint(t)
 	socket := dialDeepgramEndpoint(t, host, nil)
 	type answer struct {

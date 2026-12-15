@@ -52,6 +52,7 @@ func (*readbackStream) Delay() (time.Duration, error) { return 0, nil }
 // Fails if Say waits for the previous owner's speech end, or returns before
 // the sentence's samples have reached the stream.
 func TestReadbackCompletesWithVoiceAlreadyQueued(t *testing.T) {
+	runParallel(t)
 	stream := &readbackStream{started: make(chan struct{}), gate: make(chan struct{})}
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return stream, 24000, nil }})
 	t.Cleanup(func() { _ = out.Close() })
@@ -164,6 +165,10 @@ func (s *bufferedReadbackStream) Drop() (int, error) {
 }
 func (*bufferedReadbackStream) Close() error { return nil }
 
+// It runs alone, as on main: it reads the modeled 150 ms device 95 ms after
+// the sentence reached it, and wants Say's end within 50 ms of the last
+// sample's; beside other tests at load 34 the read came past the 150 ms
+// (2026-12-15).
 func TestReadbackWaitsForA150msDeviceWithQueuedVoice(t *testing.T) {
 	stream := &bufferedReadbackStream{accepted: make(chan struct{}), first: make(chan struct{}), gate: make(chan struct{})}
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return stream, 24000, nil }})
@@ -242,6 +247,7 @@ func TestReadbackWaitsForA150msDeviceWithQueuedVoice(t *testing.T) {
 }
 
 func TestReadbackReturnsWhenItsPlaybackIsCancelled(t *testing.T) {
+	runParallel(t)
 	stream := &bufferedReadbackStream{accepted: make(chan struct{}), first: make(chan struct{}), gate: make(chan struct{})}
 	close(stream.gate)
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return stream, 24000, nil }})
@@ -269,6 +275,7 @@ func TestReadbackReturnsWhenItsPlaybackIsCancelled(t *testing.T) {
 }
 
 func TestReadbackReturnsWhenContextEnds(t *testing.T) {
+	runParallel(t)
 	stream := &bufferedReadbackStream{accepted: make(chan struct{}), first: make(chan struct{}), gate: make(chan struct{})}
 	close(stream.gate)
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return stream, 24000, nil }})
@@ -295,6 +302,7 @@ func TestReadbackReturnsWhenContextEnds(t *testing.T) {
 }
 
 func TestReadbackReturnsWhenOutputCloses(t *testing.T) {
+	runParallel(t)
 	stream := &bufferedReadbackStream{accepted: make(chan struct{}), first: make(chan struct{}), gate: make(chan struct{})}
 	close(stream.gate)
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return stream, 24000, nil }})
@@ -338,6 +346,7 @@ func (s *actReadbackSynth) Synthesize(_ context.Context, req tts.SpeechRequest) 
 // retains the sentence's history. The real runner must use the audible-end
 // timestamp, not the later end-event delivery time.
 func TestCancelAfterAudibleEndBeforeOutputEventCancelsAct(t *testing.T) {
+	runParallel(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	store := conciergeStore(t)
@@ -431,6 +440,7 @@ func (s *unpositionedReadbackStream) Drop() (int, error)    { return s.base.Drop
 func (s *unpositionedReadbackStream) Close() error          { return s.base.Close() }
 
 func TestReadbackRefusesAnUnmeasurableAudibleEnd(t *testing.T) {
+	runParallel(t)
 	base := &readbackStream{started: make(chan struct{}), gate: make(chan struct{})}
 	close(base.gate)
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return &unpositionedReadbackStream{base}, 24000, nil }})
@@ -445,6 +455,7 @@ func TestReadbackRefusesAnUnmeasurableAudibleEnd(t *testing.T) {
 }
 
 func TestAnUnmeasurableRealReadbackDoesNotWrite(t *testing.T) {
+	runParallel(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	store := conciergeStore(t)
