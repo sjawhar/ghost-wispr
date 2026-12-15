@@ -2150,13 +2150,15 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    bash accept-voice.sh --step write-acts --project SCRATCH --script writes.json
    ```
 
-   `late-answer` tries the web question up to three times. It checks that the answer is held after
-   the exchange ends, plays after the go-ahead, and remains under held with its held flag cleared
-   after pause ends the recording session. Three answers inside the exchange give `UNKNOWN`. A round
-   that answered inside its exchange can still announce its held answer during a later round. A
-   held row is stored before its `voice_answer_ready`, so a ready that comes while the round's own
-   exchange holds no answer is not that round's answer. If both rounds' answers are already held
-   when a ready inside the later exchange is read, the driver cannot tell whose it is: `UNKNOWN`.
+   `late-answer` asks the web question once. It checks that the answer is held after the exchange
+   ends, plays after the go-ahead, and remains under held with its held flag cleared after pause
+   ends the recording session. The answer is the held row of the question's exchange in the voice
+   record. Its `voice_answer_ready` names only the recording session, so the step takes every ready
+   of the session as the answer's when the record holds no agent reply and no held words of another
+   exchange; otherwise it reports `UNKNOWN`. An acknowledgement inside the exchange is not the
+   answer. If the backend answered inside the exchange and held no answer within
+   `--answer-timeout`, the step reports `UNKNOWN`: run it again. A second question in the same
+   recording session could meet the first one's answer, arriving after its deadline.
 
    `write-acts` needs a scratch Dispatch project and this JSON fixture, with paths relative to the
    fixture. The clips after `file` refer to the issue that clip creates. The `cancelled` clip must

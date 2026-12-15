@@ -3457,122 +3457,90 @@ step_exchange() {
   pass 'exchange: the pause control recorded no cut words as heard'
 }
 
+# The late answer is the held row of the question's exchange, exchange 1 of the recording session the
+# question begins. Its voice_answer_ready names only that session. Each ready announces a held row
+# or an agent's reply, which the record lists, stored before its ready is sent: when the session's
+# record holds no reply and no held row of another exchange, every ready of the session is the
+# answer's. No ready is matched to a row by when it came or when the record was read (Sol's third
+# review of #274). One question per run: a second question in the same session could meet the
+# first one's answer, still to come after its deadline.
 step_late_answer() {
-  local round start session end ready ready_count deadline record row id go_end rc wake chime spoken_count
-  local skipped own earlier entry ids
-  # Each round whose deadline passed with speech inside its exchange: "round session held-ids", the
-  # ids its exchange held then. Its answer can still come, during a later round.
-  local outstanding=()
+  local start session end ready times deadline by data others record row id go_end rc wake chime spoken_count
   start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$voice_gptlive"
   start_recording "$speaker_capture" "$work_dir/speaker.wav"
-  for round in 1 2 3; do
-    start=$(now_ms)
-    ready_count=$(ws_count voice_answer_ready)
-    play_clip question "$question"
-    deadline=$(($(now_ms) + answer_timeout * 1000))
-    wait_for_event voice_exchange_started "$round" "$deadline" || fail 'late-answer: no voice exchange'
-    session=$(jq -r '.session_id // empty' <<<"$event_json")
-    [[ -n $session ]] || unknown 'late-answer: exchange has no session'
-    wait_for_timing exchange_end "$start" "$deadline" || unknown 'late-answer: no exchange_end'
-    end=$timing_at
-    # The round's ready is the first after its question began that can be its own. A held row is
-    # stored before its ready, so a ready that came while this exchange held no answer is another's:
-    # it can be an earlier round's answer, still to come when that round's deadline passed (Sol's
-    # second review of #274). An acknowledgement inside the exchange is not the answer, which can
-    # still come late and be held: wait for this round's ready until its deadline before taking
-    # speech inside the exchange as the answer.
-    skipped=0
-    while :; do
-      ready=$(ws_times voice_answer_ready | awk -v from="$start" -v n="$((skipped + 1))" '$1 >= from && ++i == n { print; exit }')
-      if [[ -n $ready ]]; then
-        record=$(exchange_record "$session" "$round") || unknown 'late-answer: cannot read the voice record'
-        own=$(jq '[.held[]? | select(.held == true and (.text // "") != "")] | length' <<<"$record")
-        # The first earlier round whose exchange holds an answer it did not hold at its deadline.
-        earlier=
-        for entry in "${outstanding[@]}"; do
-          read -r -a ids <<<"$entry"
-          record=$(exchange_record "${ids[1]}" "${ids[0]}") || unknown 'late-answer: cannot read the voice record'
-          if jq -e --arg seen " ${ids[*]:2} " \
-            'any(.held[]?; .held == true and (.text // "") != "" and (.id as $id | $seen | contains(" \($id) ") | not))' \
-            <<<"$record" >/dev/null; then
-            earlier=${ids[0]}
-            break
-          fi
-        done
-        if ((own == 0)); then
-          skipped=$((skipped + 1))
-          if [[ -n $earlier ]]; then
-            note "late-answer: the voice_answer_ready $((ready - end)) ms from round $round's exchange_end is round $earlier's overdue answer"
-            for entry in "${!outstanding[@]}"; do
-              [[ ${outstanding[entry]%% *} == "$earlier" ]] && unset 'outstanding[entry]'
-            done
-          else
-            note "late-answer: the voice_answer_ready $((ready - end)) ms from round $round's exchange_end came before the exchange held an answer"
-          fi
-          continue
-        fi
-        # Both rounds' answers are held: a ready inside the exchange is either's.
-        if [[ -n $earlier ]] && ((ready <= end)); then
-          unknown "late-answer: cannot tell whether the voice_answer_ready inside round $round's exchange is its answer or round $earlier's overdue answer"
-        fi
-        break
-      fi
-      (($(now_ms) < deadline)) || break
-      sleep 0.1
-    done
-    if [[ -z $ready ]]; then
-      (($(ws_count voice_answer_ready) == ready_count + skipped)) \
-        || unknown 'late-answer: voice_answer_ready has no monotonic time'
-      if [[ -n $(ws_after voice_spoken "$start" "$end") ]]; then
-        note "late-answer: round $round answered inside the exchange"
-        record=$(exchange_record "$session" "$round") || unknown 'late-answer: cannot read the voice record'
-        outstanding+=("$round $session $(jq -r '[.held[]?.id] | join(" ")' <<<"$record")")
-        continue
-      fi
-      fail 'late-answer: no voice_answer_ready'
-    fi
-    ((ready > end)) || fail 'late-answer: voice_answer_ready did not follow exchange_end'
-    note "late-answer: voice_answer_ready $((ready - end)) ms after exchange_end"
-    while :; do
-      record=$(exchange_record "$session" "$round") || unknown 'late-answer: cannot read the voice record'
+  start=$(now_ms)
+  play_clip question "$question"
+  deadline=$(($(now_ms) + answer_timeout * 1000))
+  wait_for_event voice_exchange_started 1 "$deadline" || fail 'late-answer: no voice exchange'
+  session=$(jq -r '.session_id // empty' <<<"$event_json")
+  [[ -n $session ]] || unknown 'late-answer: exchange has no session'
+  wait_for_timing exchange_end "$start" "$deadline" || unknown 'late-answer: no exchange_end'
+  end=$timing_at
+  # An acknowledgement inside the exchange is not the answer, which can still come late and be held.
+  # Once the held row is there, its ready has event_timeout to follow.
+  row= ready= by=$deadline
+  while :; do
+    if [[ -z $row ]]; then
+      record=$(exchange_record "$session" 1) || unknown 'late-answer: cannot read the voice record'
       row=$(jq -c '[.held[]? | select(.held == true and (.text // "") != "")][0] // empty' <<<"$record")
-      [[ -n $row ]] && break
-      (($(now_ms) < deadline)) || fail 'late-answer: no held answer in the record'
-      sleep 0.5
-    done
-    id=$(jq -r '.id' <<<"$row")
-    spoken_count=$(ws_count voice_spoken)
-    play_clip go-ahead "$go_ahead"
-    go_end=$clip_ended
-    wait_for_event voice_wake "$((round + 1))" "$(($(now_ms) + event_timeout * 1000))" \
-      || fail 'late-answer: no wake for go-ahead'
-    wake=$(mono_ms "$event_json")
-    whole_number "$wake" || unknown 'late-answer: go-ahead wake has no monotonic time'
-    wait_for_event voice_spoken "$((spoken_count + 1))" "$(($(now_ms) + event_timeout * 1000))" \
-      || fail 'late-answer: no speech after go-ahead'
-    sleep 0.3
-    stop_recording
-    analyse_recording "$loopback_threshold_db"
-    onset_between "$((wake - lead_ms))" "$((wake - lead_ms))" "$never_ms"
-    (( $? == 0 )) || unknown 'late-answer: cannot identify the go-ahead wake sound'
-    chime=$onset_high
-    onset_between "$((chime + sound_max_ms))" "$((chime + sound_max_ms))" "$never_ms"
-    rc=$?
-    ((rc == 0 && onset_low >= go_end)) || unknown 'late-answer: cannot identify a voice sound after go-ahead'
-    api_post /api/pause >/dev/null || fail 'late-answer: POST /api/pause failed'
-    deadline=$(($(now_ms) + event_timeout * 1000))
-    while :; do
-      record=$(exchange_record "$session" "$round") || unknown 'late-answer: cannot read the voice record'
-      jq -e --argjson id "$id" 'any(.said[]?; .id == $id)' <<<"$record" >/dev/null \
-        && fail 'late-answer: held words were recorded as said after the session ended'
-      jq -e --argjson id "$id" 'any(.held[]?; .id == $id and .held == false)' <<<"$record" >/dev/null && break
-      (($(now_ms) < deadline)) || fail 'late-answer: held row did not clear its held flag after session end'
-      sleep 0.5
-    done
-    pass 'late-answer: the answer was held, spoken after go-ahead, and remains held after session end'
-    return
+      if [[ -n $row ]]; then
+        by=$(($(now_ms) + event_timeout * 1000))
+        ((by > deadline)) || by=$deadline
+      fi
+    fi
+    times=$(ws_session_times voice_answer_ready "$session")
+    [[ $times != *none* ]] || unknown 'late-answer: voice_answer_ready has no monotonic time'
+    ready=$(sort -n <<<"$times" | awk 'NF { print; exit }')
+    [[ -n $row && -n $ready ]] && break
+    (($(now_ms) < by)) || break
+    sleep 0.25
   done
-  unknown 'late-answer: the backend answered inside the exchange every time'
+  if [[ -z $row ]]; then
+    [[ -z $(ws_after voice_spoken "$start" "$end") ]] \
+      || unknown "late-answer: the backend answered inside the exchange and held no answer within $answer_timeout s; run the step again"
+    [[ -n $ready ]] || fail 'late-answer: no voice_answer_ready and no held answer in the record'
+    fail 'late-answer: no held answer in the record'
+  fi
+  [[ -n $ready ]] || fail "late-answer: no voice_answer_ready within $event_timeout s of the held answer"
+  # Read after the first ready came: what it announces is in the record.
+  data=$(api_get "/api/sessions/$session/voice-record") || unknown 'late-answer: cannot read the voice record'
+  others=$(jq --arg session "$session" \
+    '[.[] | select(.session_id == $session) | (select(.exchange != 1) | .held[]?), .replies[]?, (.messages[]? | .replies[]?)] | length' \
+    <<<"$data") || unknown 'late-answer: invalid voice record'
+  ((others == 0)) \
+    || unknown "late-answer: the session holds held results besides the answer (agent replies or another exchange's words: $others); their voice_answer_ready cannot be told from the answer's"
+  ((ready > end)) || fail 'late-answer: voice_answer_ready did not follow exchange_end'
+  note "late-answer: voice_answer_ready $((ready - end)) ms after exchange_end"
+  id=$(jq -r '.id' <<<"$row")
+  spoken_count=$(ws_count voice_spoken)
+  play_clip go-ahead "$go_ahead"
+  go_end=$clip_ended
+  wait_for_event voice_wake 2 "$(($(now_ms) + event_timeout * 1000))" \
+    || fail 'late-answer: no wake for go-ahead'
+  wake=$(mono_ms "$event_json")
+  whole_number "$wake" || unknown 'late-answer: go-ahead wake has no monotonic time'
+  wait_for_event voice_spoken "$((spoken_count + 1))" "$(($(now_ms) + event_timeout * 1000))" \
+    || fail 'late-answer: no speech after go-ahead'
+  sleep 0.3
+  stop_recording
+  analyse_recording "$loopback_threshold_db"
+  onset_between "$((wake - lead_ms))" "$((wake - lead_ms))" "$never_ms"
+  (( $? == 0 )) || unknown 'late-answer: cannot identify the go-ahead wake sound'
+  chime=$onset_high
+  onset_between "$((chime + sound_max_ms))" "$((chime + sound_max_ms))" "$never_ms"
+  rc=$?
+  ((rc == 0 && onset_low >= go_end)) || unknown 'late-answer: cannot identify a voice sound after go-ahead'
+  api_post /api/pause >/dev/null || fail 'late-answer: POST /api/pause failed'
+  deadline=$(($(now_ms) + event_timeout * 1000))
+  while :; do
+    record=$(exchange_record "$session" 1) || unknown 'late-answer: cannot read the voice record'
+    jq -e --argjson id "$id" 'any(.said[]?; .id == $id)' <<<"$record" >/dev/null \
+      && fail 'late-answer: held words were recorded as said after the session ended'
+    jq -e --argjson id "$id" 'any(.held[]?; .id == $id and .held == false)' <<<"$record" >/dev/null && break
+    (($(now_ms) < deadline)) || fail 'late-answer: held row did not clear its held flag after session end'
+    sleep 0.5
+  done
+  pass 'late-answer: the answer was held, spoken after go-ahead, and remains held after session end'
 }
 
 # ---- follow-up: the voice's first audio and its exchange's 10 s window ----
@@ -3619,6 +3587,15 @@ ws_times() {
 # ws_after TYPE FROM_MS TO_MS: the time of the first /ws message of TYPE in [FROM, TO], or nothing.
 ws_after() {
   ws_times "$1" | awk -v from="$2" -v to="$3" '$1 >= from && $1 <= to { print; exit }'
+}
+
+# ws_session_times TYPE SESSION: as ws_times, for the /ws messages of TYPE that name the recording
+# session SESSION; a message without a monotonic time prints "none".
+ws_session_times() {
+  jq -r -n --arg type "$1" --arg session "$2" \
+    'inputs | select(type == "object" and .type == $type and .session_id == $session)
+      | if (.at_mono_ns | type) == "number" then .at_mono_ns / 1000000 | floor else "none" end' \
+    "$ws_capture" 2>/dev/null
 }
 
 # place_before MS: a place in the recording a second or more before the time MS on the driver's clock,
