@@ -309,3 +309,94 @@ func TestIdleCloseDoesNotSettleAudioInsideLongDeviceHistory(t *testing.T) {
 		t.Fatalf("audio never settled after the history passed: %v", err)
 	}
 }
+
+// fullMarks is a playback whose ring of marks is full of frames 1 to
+// sampleMarks, one sample each, none of them settled yet.
+func fullMarks() *Playback {
+	marks := make([]sampleMark, sampleMarks)
+	for i := range marks {
+		marks[i] = sampleMark{frame: uint64(i + 1), end: int64(i + 1)}
+	}
+	return &Playback{out: &Output{}, gen: &playGen{}, marks: marks, markN: len(marks), taken: int64(len(marks))}
+}
+
+// The mixer calls mark under the Output's lock: a ring full of unsettled
+// marks must take the next one without allocating. The control fills a ring
+// whose oldest mark has settled.
+func TestMarkHistoryOverflowDoesNotAllocate(t *testing.T) {
+	for _, settled := range []bool{true, false} {
+		name := "history_has_passed"
+		if !settled {
+			name = "history_still_retained"
+		}
+		t.Run(name, func(t *testing.T) {
+			p := fullMarks()
+			original := p.marks
+			if settled {
+				p.out.safeFrame = sampleMarks + 1
+			}
+			allocs := testing.AllocsPerRun(1, func() {
+				p.marks, p.markHead, p.markN, p.taken, p.markFloor = original, 0, len(original), int64(len(original)), 0
+				for i := range p.marks {
+					p.marks[i] = sampleMark{frame: uint64(i + 1), end: int64(i + 1)}
+				}
+				p.mark(sampleMarks + 1)
+			})
+			if allocs != 0 || len(p.marks) != sampleMarks {
+				t.Fatalf("mark allocated %v times; ring %d marks", allocs, len(p.marks))
+			}
+		})
+	}
+}
+
+// An overflowing ring may make its oldest samples settle later, never
+// sooner: the settled prefix never passes a sample whose frame the stream can
+// still take back, and it reaches every sample once all have passed.
+func TestMarkHistoryOverflowSettlesConservatively(t *testing.T) {
+	p := fullMarks()
+	for frame := uint64(sampleMarks + 1); frame <= sampleMarks+5; frame++ {
+		p.mark(frame) // one sample per frame
+	}
+	for safe := uint64(0); safe <= sampleMarks+5; safe++ {
+		p.out.safeFrame = safe
+		if got := p.settledLocked(); got > int64(safe) {
+			t.Fatalf("safe frame %d: settled %d samples, more than the %d its frames hold", safe, got, safe)
+		}
+	}
+	if got := p.settledLocked(); got != sampleMarks+5 {
+		t.Fatalf("all frames passed: settled %d, want %d", got, sampleMarks+5)
+	}
+}
+
+type veryLongBufferedStream struct{ *fakeStream }
+
+// A history of 2*245760+480 samples at 48 kHz is 1025 frames, more than
+// sampleMarks.
+func (*veryLongBufferedStream) BufferFrames() int { return 245760 }
+
+// Begin and the stream's start reserve the marks the stream's history needs,
+// outside the mixer: a playback begun before the stream opened, one that
+// writes later, and one begun after.
+func TestPlaybacksReserveMarksForTheStreamsHistory(t *testing.T) {
+	stream := &veryLongBufferedStream{newFakeStream(48000)}
+	out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) { return stream, 48000, nil }})
+	t.Cleanup(func() { _ = out.Close() })
+	early := out.Begin(InputVoice, nil)
+	if err := early.Write(testContext(t), constant(48000, 10*time.Millisecond, 1000), mono48k); err != nil {
+		t.Fatal(err)
+	}
+	stream.waitWriting(t)
+	late := out.Begin(InputChime, nil)
+	out.mu.Lock()
+	history := out.historyFrames
+	sizes := []int{len(early.marks), len(late.marks)}
+	out.mu.Unlock()
+	if history <= sampleMarks {
+		t.Fatalf("control: history %d frames fits the default ring", history)
+	}
+	for i, size := range sizes {
+		if uint64(size) < history+markHeadroom {
+			t.Errorf("playback %d holds %d marks for a history of %d frames", i, size, history)
+		}
+	}
+}

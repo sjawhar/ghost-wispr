@@ -4,19 +4,33 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/logtest"
 )
 
-// idleHeldStream holds the mixer in its idle close's query of what the
-// device still holds, and then reports nothing held, so the stream closes.
+// idleHeldStream holds the mixer in its idle close's first query of what the
+// device still holds, and then reports nothing held, so the stream closes. It
+// counts every query: a mixer that asks before the history has passed asks
+// again on each idle frame. Its writes return at once, as a null PCM's, so
+// the pacer lets the mixer write the history's silence ahead of real time:
+// the query comes before the speech's end hold has passed, and the speech
+// ends only with the close.
 type idleHeldStream struct {
 	*fakeStream
 	barrier *probeBarrier
+	queries atomic.Int32
 }
 
+func (*idleHeldStream) Write([]int16) error { return nil }
+
 func (s *idleHeldStream) queuedFrames() int {
-	s.barrier.hold()
+	if s.queries.Add(1) == 1 {
+		s.barrier.hold()
+	}
 	return 0
 }
 
@@ -27,8 +41,9 @@ func (s *idleHeldStream) queuedFrames() int {
 // 4b9830e). The Cancel comes while the mixer is in its idle close, after
 // the input ran out of audio and before its speech ended.
 func TestACancelledDrainReturnsWhenTheStreamClosesIdle(t *testing.T) {
+	logged := logtest.Capture(t)
 	barrier := newProbeBarrier()
-	stream := &idleHeldStream{newFakeStream(48000), barrier}
+	stream := &idleHeldStream{fakeStream: newFakeStream(48000), barrier: barrier}
 	closed := make(chan struct{})
 	out := NewOutput(OutputConfig{
 		IdleClose: time.Millisecond,
@@ -68,6 +83,12 @@ func TestACancelledDrainReturnsWhenTheStreamClosesIdle(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Drain still waits after the idle close ended the cancelled speech")
+	}
+	if n := stream.queries.Load(); n != 1 {
+		t.Errorf("the idle close asked the device what it holds %d times, want once, after the history passed", n)
+	}
+	for _, record := range logged.At(slog.LevelError) {
+		t.Errorf("the mixer failed instead of closing idle: %s %v", record.Message, record.Attrs)
 	}
 }
 

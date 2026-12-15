@@ -628,9 +628,14 @@ type sampleMark struct {
 	end   int64
 }
 
-// sampleMarks is how many frames a playback's ring of marks holds: at least
+// sampleMarks is how many frames a playback's ring of marks holds at least:
 // 10 s of its audio, a frame of 10 ms (outputFrame) apiece.
 const sampleMarks = 1024
+
+// markHeadroom is how many frames past a stream's history a playback can
+// hold unsettled marks for: the frame being mixed, the one before it that the
+// stream has not yet taken, and the frames a resampler's lag reaches into.
+const markHeadroom = 4
 
 // frameStamp is a frame the mixer mixed: its number, the stream position of
 // its first sample, its length, and, once the stream took it, when, on both
@@ -744,7 +749,8 @@ func (o *Output) Begin(input string, owner any) *Playback {
 		o.inputs[input] = in
 		o.order = append(o.order, in)
 	}
-	p := &Playback{out: o, in: in, owner: owner, wake: make(chan struct{}, 1), gen: in.gen, dropped: -1}
+	p := &Playback{out: o, in: in, owner: owner, wake: make(chan struct{}, 1), gen: in.gen, dropped: -1,
+		marks: make([]sampleMark, marksFor(o.historyFrames))}
 	if o.closed {
 		p.gen = &playGen{err: ErrOutputClosed}
 	}
@@ -953,12 +959,10 @@ func (p *Playback) WaitSettled(ctx context.Context, k int64) error {
 }
 
 // mark counts the playback's next sample as landing in frame. The caller
-// holds the Output's mu.
+// holds the Output's mu; it runs in the mixer, so it never allocates: Begin
+// and the stream's start reserve the ring (reserveMarks).
 func (p *Playback) mark(frame uint64) {
 	p.taken++
-	if p.marks == nil {
-		p.marks = make([]sampleMark, sampleMarks)
-	}
 	if p.markN > 0 {
 		if last := &p.marks[(p.markHead+p.markN-1)%len(p.marks)]; last.frame == frame {
 			last.end = p.taken
@@ -968,20 +972,35 @@ func (p *Playback) mark(frame uint64) {
 	if p.markN == len(p.marks) {
 		if p.marks[p.markHead].frame <= p.out.safeFrame {
 			p.markFloor = p.marks[p.markHead].end
-			p.markHead = (p.markHead + 1) % len(p.marks)
-			p.markN--
-		} else {
-			// A device can grant more than ten seconds of history.
-			// Keep the unsettled marks until its writes pass them.
-			marks := make([]sampleMark, 2*len(p.marks))
-			for i := range p.markN {
-				marks[i] = p.marks[(p.markHead+i)%len(p.marks)]
-			}
-			p.marks, p.markHead = marks, 0
 		}
+		// An unsettled oldest mark is dropped without raising markFloor:
+		// its samples then settle with the next mark's frame, later and never
+		// sooner. Only a playback whose ring was reserved for a shorter
+		// history than the stream's comes here.
+		p.markHead = (p.markHead + 1) % len(p.marks)
+		p.markN--
 	}
 	p.marks[(p.markHead+p.markN)%len(p.marks)] = sampleMark{frame: frame, end: p.taken}
 	p.markN++
+}
+
+// marksFor is how many marks a playback needs for a stream history of
+// history frames.
+func marksFor(history uint64) int {
+	return max(sampleMarks, int(history)+markHeadroom)
+}
+
+// reserveMarks grows the playback's ring to n marks, keeping its marks in
+// order. The caller holds the Output's mu, outside the mixer.
+func (p *Playback) reserveMarks(n int) {
+	if len(p.marks) >= n {
+		return
+	}
+	marks := make([]sampleMark, n)
+	for i := range p.markN {
+		marks[i] = p.marks[(p.markHead+i)%len(p.marks)]
+	}
+	p.marks, p.markHead = marks, 0
 }
 
 // changed wakes every Write and Drain that waits. The caller holds mu.
@@ -1917,7 +1936,14 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 		case stepClose:
 			return nil
 		case stepIdle:
-			if q, ok := stream.(interface{ queuedFrames() int }); (!ok || quiet >= q.queuedFrames()) && quiet >= hist {
+			// The stream closes once its quiet has passed the history a Drop
+			// could take back, and then what the device still holds: a close
+			// settles every sample (closeIdle). The device is asked only once
+			// the history has passed.
+			if quiet < hist {
+				break
+			}
+			if q, ok := stream.(interface{ queuedFrames() int }); !ok || quiet >= q.queuedFrames() {
 				o.settleAudibles(position, true)
 				o.closeIdle()
 				return nil
@@ -2119,6 +2145,21 @@ func (o *Output) startStream(hist, frame int) {
 	defer o.mu.Unlock()
 	o.pos, o.streamFrom = 0, o.mixed+1
 	o.historyFrames = uint64((hist + frame - 1) / frame)
+	// The mixer must not allocate: the playbacks this stream can mix now hold
+	// the marks its history needs. One begun before it opened that writes
+	// only later has its oldest marks coalesced if they overflow (mark).
+	need := marksFor(o.historyFrames)
+	for _, in := range o.order {
+		for _, s := range in.segments {
+			s.pb.reserveMarks(need)
+		}
+		for _, t := range in.tails {
+			t.pb.reserveMarks(need)
+		}
+		if in.last != nil {
+			in.last.reserveMarks(need)
+		}
+	}
 	// A speech waiting to be timed counts positions on the stream that closed.
 	for _, in := range o.order {
 		in.audiblePending = false

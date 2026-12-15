@@ -394,7 +394,7 @@ func TestAPlaybacksFrameIsTheLastItsAudioReaches(t *testing.T) {
 		in.setRate(from)
 		in.contrib, in.landed, in.landedBy = make([]float32, to/100), make([]uint32, 2*to/100), make([]owners, 2*to/100)
 		in.frameOwn = make([]posOwners, to/100)
-		a := &Playback{}
+		a := &Playback{marks: make([]sampleMark, sampleMarks)} // Begin's ring
 		signal := make([]int16, m)
 		for i := range signal {
 			signal[i] = 10000
@@ -402,7 +402,7 @@ func TestAPlaybacksFrameIsTheLastItsAudioReaches(t *testing.T) {
 		in.push(a, pcm16Bytes(signal), 1, m)
 		if next {
 			n := from/100 + 100
-			in.push(&Playback{}, make([]byte, 2*n), 1, n)
+			in.push(&Playback{marks: make([]sampleMark, sampleMarks)}, make([]byte, 2*n), 1, n)
 		}
 		var r run
 		for seq := uint64(1); !in.idle(); seq++ {
