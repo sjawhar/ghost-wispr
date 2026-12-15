@@ -2137,8 +2137,11 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 
    It then polls the first exchange's record for confirmed words, waits for that exchange to end,
    and pauses at the next answer's onset. The pause must reach the voice within 700 ms of
-   `first_audio`; the cut words must be uncertain, not said. A late pause or no words gives
-   `UNKNOWN`. Before updating to a release with delivery confirmation, run the same command against
+   `first_audio`; the cut words must be uncertain, not said. A row under said fails at any read.
+   The record is judged on a read begun after the service's `record_settled` timing line, which it
+   logs once it has written every row of the conversation the pause closed; with no such line
+   within 30 s the step reports `UNKNOWN`, and a row still pending then fails. A late pause or no
+   words gives `UNKNOWN`. Before updating to a release with delivery confirmation, run the same command against
    the installed release: its pause control must fail. If it passes, the control has not
    demonstrated the fault. The exchange step does not take `--go-ahead`; the `late-answer` and
    `ask-agent` steps check held results.
@@ -2182,8 +2185,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    Replace the recipient and project with a real person and a scratch project. The driver checks
    every act-hold span against voice rows and tries the cancelled clip up to three times. After each
    act's exchange ends, it reads the record for 5 s, the time the voice takes to write and decide
-   that exchange's rows; only a said row in an act-hold span ends the wait sooner. With no
-   qualifying voice row it reports `UNKNOWN`; a qualifying said row fails.
+   that exchange's rows; only a said row in an act-hold span ends the wait sooner, and the last read
+   begins at or after the 5 s. With no qualifying voice row it reports `UNKNOWN`; a qualifying said
+   row fails.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through

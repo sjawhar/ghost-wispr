@@ -3055,20 +3055,23 @@ PY
 # room's last clip, then read the record until write_settle_ms after it: the loop writes the rows
 # 250 ms after the end, through its record queue, and decides each once its audio's window has
 # passed. A row of an earlier hold that already reads unknown says nothing of this exchange's rows,
-# so only words recorded as heard (1) end the wait early. Sets hold_rc to what the last read found.
+# so only words recorded as heard (1) end the wait early. The last read begins at or after the
+# deadline: a read begun before it, which can take seconds, may come back without a row published
+# meanwhile (Sol's fifth review of #274). Sets hold_rc to what the last read found.
 write_settle_ms=5000
 hold_rc=
 write_settled_hold_check() {
-  local by
+  local by began
   wait_for_timing exchange_end "$1" "$(($(now_ms) + answer_timeout * 1000))" \
     || unknown "write-acts: no exchange_end after the room's last clip; the exchange's voice rows are not written yet"
   by=$((timing_at + write_settle_ms))
   while :; do
+    began=$(now_ms)
     write_hold_check
     hold_rc=$?
     ((hold_rc == 1)) && return 0
-    (($(now_ms) < by)) || return 0
-    sleep 0.5
+    ((began < by)) || return 0
+    (($(now_ms) >= by)) || sleep 0.5
   done
 }
 
@@ -3295,27 +3298,38 @@ exchange_record() {
     <<<"$data" || unknown "$step: invalid voice record"
 }
 
+# check_exchange_record SESSION NUMBER MODE [FROM]: exchange NUMBER's voice rows. normal: the first
+# read with words of the voice and none pending decides, and one under said passes. control, for
+# the pause control: a row under said fails at any read; the record is judged once complete, on a
+# read begun after the unit's record_settled line after FROM, which it logs once its record queue
+# has written every row of the conversation the pause closed. A read with no pending row is no
+# such barrier: a later run of the cut answer can still be on its way (Sol's fifth review of #274).
 check_exchange_record() {
-  local session=$1 number=$2 mode=$3 deadline record said uncertain pending
+  local session=$1 number=$2 mode=$3 from=${4:-} deadline record said uncertain pending settled=
   deadline=$(($(now_ms) + 30000))
   while :; do
+    if [[ $mode == control ]]; then
+      settled=$(timing_first record_settled "$from" "$never_ms") \
+        || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
+    fi
     record=$(exchange_record "$session" "$number") || unknown 'exchange: cannot read the voice record'
     said=$(jq '[.said[]? | select((.text // "") != "")] | length' <<<"$record")
     uncertain=$(jq '[.uncertain[]? | select((.text // "") != "")] | length' <<<"$record")
     pending=$(jq '[.uncertain[]? | select(.pending == true)] | length' <<<"$record")
-    if [[ $mode == control ]] && ((said > 0)); then
-      fail 'exchange: words the pause cut are recorded as heard'
-    fi
-    if ((said + uncertain > 0 && pending == 0)); then
-      if [[ $mode == normal ]]; then
-        ((said > 0)) || fail 'exchange: the answer was not confirmed heard'
-        pass 'exchange: the record confirms voice audio played'
-      else
+    if [[ $mode == control ]]; then
+      ((said == 0)) || fail 'exchange: words the pause cut are recorded as heard'
+      if [[ -n $settled ]]; then
+        ((pending == 0)) || fail "exchange: exchange $number still has pending words once the unit wrote its record"
         ((uncertain > 0)) || unknown 'exchange: the record holds no words of the voice'
+        return
       fi
+      (($(now_ms) < deadline)) \
+        || unknown 'exchange: no record_settled line within 30 s; the record of the paused conversation may be incomplete'
+    elif ((said + uncertain > 0 && pending == 0)); then
+      ((said > 0)) || fail 'exchange: the answer was not confirmed heard'
+      pass 'exchange: the record confirms voice audio played'
       return
-    fi
-    if (($(now_ms) >= deadline)); then
+    elif (($(now_ms) >= deadline)); then
       ((pending == 0)) || fail "exchange: exchange $number still has pending words after 30 s"
       unknown 'exchange: the record holds no words of the voice'
     fi
@@ -3453,7 +3467,7 @@ step_exchange() {
   stop=$timing_at
   ((stop - first <= 700)) \
     || unknown 'exchange: the pause came too late to cut every word before its window could close'
-  check_exchange_record "$session" 2 control
+  check_exchange_record "$session" 2 control "$stop"
   pass 'exchange: the pause control recorded no cut words as heard'
 }
 
