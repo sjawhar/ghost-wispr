@@ -42,13 +42,18 @@ func (s *idleHeldStream) queuedFrames() int {
 // (IdleClose of 1 ms) asks the device after the history's ten silent frames,
 // some twenty reads, while the speech's end hold needs a hundred. However
 // long the mixer takes to reach the query, the speech ends only with the
-// close.
+// close. The clock also runs an hour ahead of real time: the mixer's pacer,
+// which compares the clock with real time, then takes the stream as keeping
+// time itself and never holds a write back (pacer.wrote), so no real delay,
+// before the stream opens or while it plays, can pace the mixer behind a
+// clock that does not move while it sleeps (Sol's third review of #274).
 func TestACancelledDrainReturnsWhenTheStreamClosesIdle(t *testing.T) {
 	logged := logtest.Capture(t)
 	barrier := newProbeBarrier()
 	stream := &idleHeldStream{fakeStream: newFakeStream(48000), barrier: barrier}
 	closed := make(chan struct{})
 	base := monoclock.Now()
+	base.Wall, base.Mono = base.Wall.Add(time.Hour), base.Mono+int64(time.Hour)
 	var reads atomic.Int64
 	out := NewOutput(OutputConfig{
 		IdleClose: time.Millisecond,
