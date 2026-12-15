@@ -1996,10 +1996,35 @@ expect_refused 'a second read of the tailnet status that never ends' \
 # the run died. The fake units here end their sessions as KillMode=control-group ends a control
 # group; deploy/pi/provision_unit_test.sh checks that systemd does.
 begin provision-unit
+# await_hung_unit WHAT waits up to 30 s until the run hangs in WHAT and system-unit has noted the
+# run's unit with its main PID, in either order, and sets main_pid to that PID while it lives, else
+# to nothing. systemd has a unit before its program runs; system-unit notes it only once the program
+# runs, and a stop before that finds no unit. The unit then outlives its step, and once noted after
+# the next new_pi, it makes the next run refuse as busy, with no start of its unit.
+await_hung_unit() {
+  main_pid=''
+  for _ in {1..300}; do
+    main_pid=$(sed -n 's/^MainPID=//p' "$system_units/ghost-wispr-provision.service" 2>/dev/null) || main_pid=
+    [[ ! -s $TEST_LOG.hung-$1 || -z $main_pid ]] || break
+    sleep 0.1
+  done
+  if [[ -z $main_pid ]] || ! kill -0 "$main_pid" 2>/dev/null; then
+    main_pid=''
+  fi
+}
+# last_unit_start WHAT OUT sets unit_line to the last start of the run's unit that the fake sudo
+# logged, and fails, naming WHAT, with the run's output in OUT, when it logged none. The fake sudo
+# logs a start before it holds the start or starts the unit, so the line is there once the run's
+# start is held or its unit hangs; a run refused before its start logs none.
+last_unit_start() {
+  unit_line=$(tail -n 1 -- "$TEST_LOG.provision-units" 2>/dev/null) || unit_line=
+  [[ -n $unit_line ]] || fail "$1 started no unit: $(cat -- "$2" 2>/dev/null)"
+}
 # start_hung_run WHAT [ARGUMENT...] starts provision.sh [ARGUMENT...] in the background, with the
-# caller's TEST_ setting under which WHAT hangs (hang), and waits until WHAT hangs. It sets hung_run,
-# the background job; main_pid, the main PID of the run's unit; and hung_pid, WHAT's PID. The run's
-# output goes to $work_dir/hung-out, and its exit code to $work_dir/hung-rc.
+# caller's TEST_ setting under which WHAT hangs (hang), and waits until WHAT hangs and the run's unit
+# is noted. It sets hung_run, the background job; main_pid, the main PID of the run's unit; and
+# hung_pid, WHAT's PID. The run's output goes to $work_dir/hung-out, and its exit code to
+# $work_dir/hung-rc.
 start_hung_run() {
   local what=$1
   shift
@@ -2009,18 +2034,10 @@ start_hung_run() {
     printf '%s\n' "$rc" >"$work_dir/hung-rc"
   ) &
   hung_run=$!
-  # The run reaches its hang, and system-unit notes its main PID, in either order.
-  main_pid=''
-  for _ in {1..300}; do
-    main_pid=$(sed -n 's/^MainPID=//p' "$system_units/ghost-wispr-provision.service" 2>/dev/null) || main_pid=
-    [[ ! -s $TEST_LOG.hung-$what || -z $main_pid ]] || break
-    sleep 0.1
-  done
+  await_hung_unit "$what"
   [[ -s $TEST_LOG.hung-$what ]] || fail "control: the run never reached its $what: $(cat -- "$work_dir/hung-out" 2>/dev/null)"
   hung_pid=$(<"$TEST_LOG.hung-$what")
-  if [[ -z $main_pid ]] || ! kill -0 "$main_pid" 2>/dev/null; then
-    fail "control: the run's unit has no main process while its $what hangs"
-  fi
+  [[ -n $main_pid ]] || fail "control: the run's unit has no main process while its $what hangs"
 }
 # expect_contender_refused WHAT UNIT MAIN: a run while UNIT is active with the main PID MAIN fails,
 # names UNIT, the time it became active and MAIN, the command that ends a run, says that an SSH
@@ -2216,13 +2233,12 @@ export TEST_MANAGER_ENV_HANG=1
 ) &
 caller_job=$!
 unset TEST_MANAGER_ENV_HANG
-for _ in {1..300}; do
-  [[ ! -s $TEST_LOG.hung-show-environment ]] || break
-  sleep 0.1
-done
+await_hung_unit show-environment
 [[ -s $TEST_LOG.hung-show-environment ]] || fail "control: the caller's run never reached its manager read: $(cat -- "$work_dir/caller-out" 2>/dev/null)"
+[[ -n $main_pid ]] || fail "control: the caller's run's unit has no main process while its manager read hangs"
 # The marker is the file the unit names: the fakes' own temporary files share the caller's TMPDIR.
-marker=$(tail -n 1 "$TEST_LOG.provision-units" | sed -n 's/.* --setenv=GHOST_WISPR_PROVISION_STARTED=\([^ ]*\) .*/\1/p')
+last_unit_start 'control: the caller' "$work_dir/caller-out"
+marker=$(sed -n 's/.* --setenv=GHOST_WISPR_PROVISION_STARTED=\([^ ]*\) .*/\1/p' <<<"$unit_line")
 [[ $marker == "$caller_tmp"/* && -s $marker ]] || fail "control: the caller has no start marker its run marked in $caller_tmp: ${marker:-none}"
 caller_pid=$(ps -eo pid=,ppid=,args= | awk -v p="$caller_job" '$2 == p && /provision\.sh/ { print $1 }')
 [[ $caller_pid =~ ^[0-9]+$ ]] || fail "control: no caller process of the run: ${caller_pid:-none}"
@@ -2251,7 +2267,8 @@ for _ in {1..300}; do
   sleep 0.1
 done
 [[ -f $TEST_LOG.start-held ]] || fail "control: the early caller never reached the held unit start"
-marker=$(tail -n 1 "$TEST_LOG.provision-units" | sed -n 's/.* --setenv=GHOST_WISPR_PROVISION_STARTED=\([^ ]*\) .*/\1/p')
+last_unit_start 'control: the early caller' "$work_dir/early-caller-out"
+marker=$(sed -n 's/.* --setenv=GHOST_WISPR_PROVISION_STARTED=\([^ ]*\) .*/\1/p' <<<"$unit_line")
 [[ $marker == "$caller_tmp"/* && -f $marker && ! -s $marker ]] \
   || fail "control: the early caller has no empty start marker: ${marker:-none}"
 caller_pid=$(ps -eo pid=,ppid=,args= | awk -v p="$caller_job" '$2 == p && /provision\.sh/ { print $1 }')
@@ -2261,16 +2278,14 @@ wait "$caller_job" || true
 [[ $(cat -- "$work_dir/early-caller-rc" 2>/dev/null) == 143 ]] || fail "the early killed caller did not exit 143"
 [[ ! -e $marker ]] || fail "the early killed caller left its empty marker: $marker"
 rm -f -- "$work_dir/start-hold"
-for _ in {1..300}; do
-  [[ ! -s $TEST_LOG.hung-show-environment ]] || break
-  sleep 0.1
-done
+await_hung_unit show-environment
 reached_work=false
 [[ ! -s $TEST_LOG.hung-show-environment ]] || reached_work=true
 recreated=false
 [[ ! -e $marker ]] || recreated=true
 "$bin/systemctl" stop ghost-wispr-provision ghost-wispr-provision-join
 [[ $reached_work == true ]] || fail "control: the orphaned unit never reached its manager read"
+[[ -n $main_pid ]] || fail "control: the orphaned unit has no main process while its manager read hangs"
 [[ $recreated == false && ! -e $marker ]] || fail "the unit recreated the marker removed before its start: $marker"
 # Credentials in the caller's environment stay out of the unit's settings, which any local user can
 # read (systemctl show -p Environment; Sol's round 6): only PATH and the provisioning settings go.
@@ -2282,7 +2297,7 @@ credential_names=(GHOST_WISPR_DISPATCH_TOKEN GHOST_WISPR_DEEPGRAM_API_KEY)
   export "${credential_names[0]}=dummy-dispatch-canary" "${credential_names[1]}=dummy-deepgram-canary"
   run_provision "$stage" --key
 )
-unit_line=$(tail -n 1 "$TEST_LOG.provision-units")
+last_unit_start 'control: the run with credentials in its environment' "$work_dir/out"
 [[ $unit_line != *canary* ]] || fail "the run's unit carries a credential of the caller's environment: $unit_line"
 [[ $unit_line == *"--setenv=GHOST_WISPR_DEPLOY_DIR=$deploy "* ]] || fail "control: the run's unit lost a provisioning setting: $unit_line"
 
