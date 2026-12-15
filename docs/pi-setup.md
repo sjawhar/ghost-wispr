@@ -1874,8 +1874,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    long after it `voice_wake` came: a build up to 6e44ac48 sent the `voice_wake` of an exchange
    that starts its recording session only once that session started, a second or more after the
    chime. On a build that logs no `wake_heard`, the chime is timed from `voice_wake`. The speech is
-   the first sound 400 ms or more after the chime starts, which can come before
-   `voice_exchange_started`. `UNKNOWN` means it read nothing, or that the build refuses `gptlive`.
+   the first separate sound after the chime, which can come before `voice_exchange_started`. A sound
+   longer than the 240 ms wake PCM, or a `first_audio` line no later than the chime's possible end,
+   makes speech timing `UNKNOWN`: the chime may contain speech. If there is no `first_audio` line,
+   a `NOTE` says the recording cannot reveal speech wholly inside the chime.
    The exchange step does not take `--go-ahead`; use the `ask-agent` step to check held results.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
@@ -2452,8 +2454,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     follow-up was not certainly answered, or brought a `voice_wake`, `exchange_end` is a number
     alone: the follow-up's words, heard, move the end (the room's speech re-arms the quiet), from a
     time the step cannot read, so neither a late end nor a missing one there fails. A round with no
-    `first_audio`, or whose chime cannot be identified within 400 ms of the wake, is `UNKNOWN` and
-    has no first-audio lead. A build that logs no `exchange_end`, as before GPT-Live's speech
+    `first_audio`, whose chime cannot be identified within 400 ms of the wake, whose sound lasts
+    more than 240 ms, or whose `first_audio` may overlap the chime, is `UNKNOWN` and has no
+    first-audio lead. A build that logs no `exchange_end`, as before GPT-Live's speech
     boundaries, gets one `NOTE` ("this build logs no exchange_end: the clips decide the window"),
     and its first-audio lead is a number alone. Each round's `NOTE` comes once the voice's rounds
     end, with its verdict. After the rounds, the step prints one `JSON:` line of every voice's rounds

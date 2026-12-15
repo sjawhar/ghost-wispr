@@ -21,7 +21,7 @@
 # verification check's negative control. Cases run in parallel; each records its failures, and the
 # run goes on, so that one run shows every assertion that fails. On 2 CPUs a whole run takes 8 to 11
 # minutes (488 s and 507 s on 2026-11-20; 627 s, 670 s and 662 s on 2026-11-21, on a machine at a
-# load average of about 400), so give it a timeout of 15 minutes or more; the twelve follow-up cases,
+# load average of about 400), so give it a timeout of 15 minutes or more; the follow-up cases,
 # about two to three minutes each (four rounds of a voice), add to that, and start first so that they
 # share the CPUs with the shorter cases. GW_TEST_ONLY=follow-up runs those alone, in about three
 # minutes on 24 CPUs. Killed early, it leaves nothing for long: its fake services end within 5 s of
@@ -76,6 +76,7 @@ cleanup() {
 trap cleanup EXIT
 mkdir -p "$root/bin"
 cp -- "$repo_root/internal/wake/local/testdata/stop-vctk47.wav" "$root/bin/agent-speech.wav"
+cp -- "$repo_root/internal/audio/testdata/sounds/wake.pcm" "$root/bin/wake.pcm"
 readonly fakepi="$root/bin/fakepi.py"
 # The fake journalctl runs journal-records on every read, and the driver reads the journal every
 # 0.2 s while it waits: -race=false keeps a caller's GOFLAGS='-race' off this helper, whose race
@@ -1202,6 +1203,8 @@ def react(kind, key, start, end):
         if "wake-380" in SCENARIO:
             chime = 380
         chime_heard = wake_heard_ms()
+        if "real-wake-pcm" in SCENARIO:
+            chime_heard = 240
         # late-first-wake: the first question's voice_wake and voice_exchange_started as a build up to
         # 6e44ac48 sent them for an exchange that starts a meeting session: once the session starts,
         # at the question's first final transcript, SESSION_START_MS after the question ends
@@ -1280,7 +1283,16 @@ def react(kind, key, start, end):
             asked = voice_state(lambda s: s.__setitem__("questions", s.get("questions", 0) + 1) or s["questions"])
             if asked <= rounds:
                 length = ANSWER_CEILING_MS
-            speech(tag, end + 700, length)
+            if "early-ack" in SCENARIO or "slow-first-answer" in SCENARIO:
+                ack = wake + (200 if "overlay-ack" in SCENARIO else 470 if "real-wake-pcm" in SCENARIO else 500)
+                answer = end + (3500 if "slow-first-answer" in SCENARIO else 700)
+                if "early-ack" in SCENARIO:
+                    emit(kind="timing", due=ack - 100, event="first_audio", session_id="session-1", speech=speech_number(tag))
+                    emit(kind="sound", start=ack, end=ack + (80 if "overlay-ack" in SCENARIO else 500), tag="ack-%d" % n)
+                emit(kind="sound", start=answer, end=answer + length, tag=tag)
+                spoken(tag, answer + length, "session-1")
+            else:
+                speech(tag, end + 700, length)
         if "go-ahead" in SCENARIO:
             emit(kind="ws", due=end + 1500, event={"type": "voice_answer_ready", "session_id": "session-1"})
             voice_state(lambda s: s.__setitem__("ready", True))
@@ -1423,11 +1435,14 @@ def follow_up_react(kind, n, start, end):
         emit(kind="ws", due=sent, event={"type": "voice_wake", "session_id": ""})
         emit(kind="timing", due=wake, event="wake_heard", session_id="session-1")
         chime = 650 if "follow-up-late-chime" in SCENARIO else 120
-        emit(kind="sound", start=wake + chime, end=wake + chime + wake_heard_ms(), tag="chime-%d" % n)
+        chime_length = 240 if "real-wake-pcm" in SCENARIO else wake_heard_ms()
+        emit(kind="sound", start=wake + chime, end=wake + chime + chime_length, tag="chime-%d" % n)
         emit(kind="ws", due=max(wake + 100, sent), event={"type": "voice_exchange_started", "session_id": "session-1"})
         ack = None
         if "follow-up-ack" in SCENARIO:
             ack = sent + FOLLOW_ACK_AFTER_SESSION_MS if sent > wake else wake + FOLLOW_ACK_AFTER_WAKE_MS
+        if "follow-up-early-ack" in SCENARIO:
+            ack = wake + (200 if "overlay-ack" in SCENARIO else 470 if "real-wake-pcm" in SCENARIO else 500)
         follow_up_answer(n, end, True, ack)
     elif kind == "follow-up":
         if "follow-up-wake" in SCENARIO:
@@ -1465,8 +1480,9 @@ def follow_up_answer(n, end, opens, ack=None):
             first_audio = end - 1800  # 550 ms after the wake in question-long
         emit(kind="timing", due=first_audio, tag=tag, event="first_audio", session_id="session-1", speech=speech_number(tag))
     if ack is not None:
-        emit(kind="sound", start=ack, end=ack + FOLLOW_ACK_MS, tag="ack-%d" % n)
-        log_to("follow-ups.log", "ack %s %d %d" % (tag, ack, ack + FOLLOW_ACK_MS))
+        ack_ms = 80 if "overlay-ack" in SCENARIO else FOLLOW_ACK_MS
+        emit(kind="sound", start=ack, end=ack + ack_ms, tag="ack-%d" % n)
+        log_to("follow-ups.log", "ack %s %d %d" % (tag, ack, ack + ack_ms))
     emit(kind="sound", start=onset, end=last, tag=tag)
     emit(kind="sound", start=last + FOLLOW_TAIL_MS[0], end=last + FOLLOW_TAIL_MS[1], tag="quiet-%d" % n, level=FOLLOW_TAIL_LEVEL)
     log_to("follow-ups.log", "answer %s %d %d" % (tag, onset, last))
@@ -1748,6 +1764,16 @@ def rendered(begun, start, stop, items):
         first, last = round(a * 24), min(round(b * 24), stop)
         low = max(first, start)
         if last <= low:
+            continue
+        if "real-wake-pcm" in SCENARIO and tag.startswith("chime-"):
+            with open(os.path.join(os.path.dirname(__file__), "wake.pcm"), "rb") as f:
+                pcm = array.array("h", f.read())
+            if sys.byteorder == "big":
+                pcm.byteswap()
+            for i in range(low, last):
+                index = i - round(origin * 24)
+                if 0 <= index < len(pcm):
+                    samples[i - start] = pcm[index]
             continue
         if tag in ("answer-sound", "tell-sound", "answer-calibration"):
             notes = ((0, 783.99, .48), (.08, 1046.50, .48), (.16, 1318.51, .406),
@@ -3779,7 +3805,7 @@ EOF
 # clips' timing allows; it must never leave out the truth.
 expect_holds() {
   local got low high
-  got=$(sed -n "s/^PASS: $2 \([0-9][0-9]*\) ms.*(no \(earlier\|less\) than \(-\{0,1\}[0-9][0-9]*\) ms).*/\3 \1/p" "$root/$1/out" | head -n 1)
+  got=$(sed -n "s/^PASS: $2 \(-\{0,1\}[0-9][0-9]*\) ms.*(no \(earlier\|less\) than \(-\{0,1\}[0-9][0-9]*\) ms).*/\3 \1/p" "$root/$1/out" | head -n 1)
   read -r low high <<<"$got"
   if [[ -z $low || -z $high || -z $3 ]]; then
     check_failed "$1: no interval in a line \"PASS: $2\", or no true time from the fake (interval '$got', truth '$3'); output: $(tr '\n' '|' <"$root/$1/out")"
@@ -4441,7 +4467,7 @@ done
 # main's build (follow-up-main). The driver reads the speaker's recording while it records, so the
 # fake arecord writes each sound as it plays (live-render). The ack case plays the 2.5 s question, so
 # that the voice's word can come before it ends. Run and checked alone too (GW_TEST_ONLY=follow-up).
-readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent ack late-chime late-chime-early'
+readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent ack late-chime late-chime-early early-ack merged-ack overlay-ack'
 run_follow_up_cases() {
   local name scenario follow_args="--step follow-up --question @question.wav --follow-up @follow-up.wav --event-timeout 10"
   for name in $follow_up_cases; do
@@ -4451,12 +4477,14 @@ run_follow_up_cases() {
       wake-late-answer) scenario=follow-up,live-render,follow-up-wake,follow-up-late-answer ;;
       late-chime-early) scenario=follow-up,live-render,follow-up-late-chime,follow-up-late-chime-early ;;
       ack) scenario=follow-up,live-render,follow-up-ack,follow-up-late-first-wake ;;
+      merged-ack) scenario=follow-up,live-render,follow-up-early-ack,real-wake-pcm ;;
+      overlay-ack) scenario=follow-up,live-render,follow-up-early-ack,real-wake-pcm,overlay-ack ;;
       *) scenario=follow-up,live-render,follow-up-$name ;;
     esac
     if [[ $name == dgagent ]]; then
       # shellcheck disable=SC2086
       launch "follow-up-$name" "$scenario" '' -- $follow_args --engine dgagent
-    elif [[ $name == ack || $name == late-chime || $name == late-chime-early ]]; then
+    elif [[ $name == ack || $name == late-chime || $name == late-chime-early || $name == early-ack || $name == merged-ack || $name == overlay-ack ]]; then
       # shellcheck disable=SC2086
       launch "follow-up-$name" "$scenario" '' -- ${follow_args/@question.wav/@question-long.wav}
     else
@@ -4664,10 +4692,67 @@ check_follow_up_cases() {
   expect_line follow-up-dgagent 'UNKNOWN: follow-up dgagent: this build refuses voice.engine dgagent: voice.engine "dgagent" is not in this build'
   expect_no_line follow-up-dgagent 'NOTE: follow-up dgagent round'
 
+
+  # A separate early acknowledgement is the first speech, not the later answer. Acknowledgement
+  # merged with the real 240 ms wake PCM cannot be separated confidently: UNKNOWN, never a false
+  # lead measured from the later answer.
+  expect_rc follow-up-early-ack 0
+  follow_json follow-up-early-ack 'all(.engines[0].rounds[]; .outcome == "pass" and .first_audio_lead_ms[0] <= -100 and -100 <= .first_audio_lead_ms[1])'
+  expect_rc follow-up-merged-ack 2
+  expect_no_line follow-up-merged-ack 'FAIL'
+  follow_json follow-up-merged-ack 'all(.engines[0].rounds[]; .outcome == "unknown" and .first_audio_lead_ms == null)'
+  expect_rc follow-up-overlay-ack 2
+  expect_no_line follow-up-overlay-ack 'FAIL'
+  follow_json follow-up-overlay-ack 'all(.engines[0].rounds[]; .outcome == "unknown" and .first_audio_lead_ms == null)'
   for name in $follow_up_cases; do
     expect_restored "follow-up-$name"
   done
 }
+
+# Exchange's early acknowledgements, with a late-answer negative control. The separate sound starts
+# 380 ms after the 200 ms chime begins; the real 240 ms PCM and acknowledgement are merged by the
+# 150 ms detector, so their boundary is ambiguous and must not be mistaken for the later answer.
+run_early_ack_cases() {
+  launch early-ack pass,early-ack '' -- --question @question-long.wav --event-timeout 10
+  launch early-ack-slow pass,early-ack,slow-first-answer '' -- --question @question-long.wav --event-timeout 10
+  launch merged-ack pass,early-ack,real-wake-pcm '' -- --question @question-long.wav --event-timeout 10
+  launch merged-ack-slow pass,early-ack,real-wake-pcm,slow-first-answer '' -- --question @question-long.wav --event-timeout 10
+  launch overlay-ack pass,early-ack,real-wake-pcm,overlay-ack '' -- --question @question-long.wav --event-timeout 10
+  launch slow-first-answer pass,slow-first-answer '' -- --question @question-long.wav --event-timeout 10
+  launch early-chime-unsure late-chime,arecord-slow-start,no-capture-params '' -- --question @question.wav --event-timeout 10
+}
+check_early_ack_cases() {
+  local name
+  for name in early-ack early-ack-slow; do
+    expect_rc "$name" 0
+    expect_holds "$name" speech -1850
+    expect_restored "$name"
+  done
+  for name in merged-ack merged-ack-slow overlay-ack; do
+    expect_rc "$name" 2
+    expect_line "$name" 'UNKNOWN: chime and speech cannot be separated'
+    expect_no_line "$name" 'PASS: speech '
+    expect_restored "$name"
+  done
+  expect_rc slow-first-answer 1
+  expect_line slow-first-answer 'more than 3000 ms'
+  expect_restored slow-first-answer
+  expect_rc early-chime-unsure 2
+  expect_line early-chime-unsure 'UNKNOWN: chime: its delay after wake_heard: '
+  expect_restored early-chime-unsure
+}
+
+if [[ ${GW_TEST_ONLY:-} == early-ack ]]; then
+  run_early_ack_cases
+  wait
+  check_early_ack_cases
+  if ((failures > 0)); then
+    printf 'early-ack acceptance test: %d assertions failed\n' "$failures"
+    exit 1
+  fi
+  printf 'early-ack acceptance test: 7 cases checked\n'
+  exit 0
+fi
 
 if [[ ${GW_TEST_ONLY:-} == follow-up ]]; then
   run_follow_up_cases
@@ -4716,6 +4801,7 @@ fi
 # The follow-up cases first: each runs about two minutes, the longest of the run, so they share the
 # CPUs with every shorter case instead of ending the run alone.
 run_follow_up_cases
+run_early_ack_cases
 
 # The exchange step (the default), on GPT-Live and the exchange loop: a full pass and its failures.
 # Held results need slice 3; --go-ahead must refuse before any change, even with --keep.
@@ -5687,6 +5773,7 @@ expect_restored late-first-wake
 # A build that logs no wake_heard: the chime is timed from voice_wake.
 expect_rc exchange-no-timing 0
 expect_line exchange-no-timing 'NOTE: the timing log holds no wake_heard for the question, so the chime is timed from voice_wake'
+expect_line exchange-no-timing 'NOTE: the timing log holds no first_audio for the question; speech wholly inside the chime cannot be seen'
 expect_line exchange-no-timing ' ms after voice_wake (no earlier than '
 expect_between 'exchange-no-timing: wake to chime' "$(measured exchange-no-timing chime)" 60 300
 expect_restored exchange-no-timing
@@ -7369,6 +7456,7 @@ else
 fi
 expect_restored joined-words-slow-read
 check_follow_up_cases
+check_early_ack_cases
 check_agent_cases
 check_write_cases
 ((floor_cases > 0)) \

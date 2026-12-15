@@ -65,15 +65,16 @@ source "${recording_times%/*}/pi-lib.sh" || {
   printf 'REFUSED: cannot read %s, which the driver reads beside itself\n' "${recording_times%/*}/pi-lib.sh"
   exit 1
 }
-# Silence on the loopback is digital zeros. A gap of 150 ms ends a sound, so that the chime and the
-# speech after it are two sounds. The rig microphone hears the room, so its threshold is set from the
-# room's own level (calibrate_rig).
+# Silence on the loopback is digital zeros. A gap of 150 ms ends a sound; closer sounds merge.
+# The rig microphone hears the room, so its threshold is set from the room's own level.
 readonly loopback_threshold_db=-50
 readonly silence_seconds=0.15 silence_ms=150
-# The sound after the wake, the wake sound, lasts at most 400 ms, so speech is a sound that starts
-# at least that long after the chime starts. (The answer sound lasts 660 ms; it plays only once an
-# agent's answer is ready.)
+# A wake sound at the rig can be heard for at most 400 ms (words_heard). The answer sound lasts
+# 660 ms and plays only once an agent's answer is ready.
 readonly sound_max_ms=400
+# The wake PCM lasts 240 ms. A sound longer than it may include speech merged by the silence
+# detector; neither its end nor a later sound identifies where that speech began.
+readonly wake_pcm_us=240000
 # The same sound, played the same way into the same room, is heard for as long each time, give or
 # take this much. The playback-cancel step first plays the wake sound alone (ghost-wispr play-sound)
 # to learn how long the rig hears it there: a louder sound's echo stays above the threshold for
@@ -3077,7 +3078,7 @@ step_write_acts() {
 # a build that logs no wake_heard, it is timed from voice_wake.
 step_exchange() {
   local wake exchange spoken wake_ms exchange_ms spoken_ms session question_started question_ended question_end_early
-  local rc heard_ms from_ms from_name chime_low chime_high chime_len from_low from_high speech_low speech_high
+  local rc heard_ms from_ms from_name chime_low chime_high chime_len from_low from_high speech_low speech_high first_audio_ms
   start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$voice_gptlive"
   start_recording "$speaker_capture" "$work_dir/speaker.wav"
   play_clip question "$question"
@@ -3140,12 +3141,24 @@ step_exchange() {
   ((rc == 0)) && chime_high=$onset_high
   chime_len=${sound_len[${found_sound:-$maybe_sound}]}
   ((chime_low - from_ms <= chime_ms)) || fail "chime: no earlier than $((chime_low - from_ms)) ms after $from_name, more than $chime_ms ms"
-  # The speech starts at least sound_max_ms after the chime's onset; not at or after
-  # voice_exchange_started, which an exchange that starts its recording session sends only once it
-  # has that session, and the voice can speak before then.
-  from_low=$((chime_low + sound_max_ms))
-  from_high=$never_ms
-  ((chime_high < never_ms)) && from_high=$((chime_high + sound_max_ms))
+  chime_low=$((chime_low - from_ms))
+  ((chime_high < never_ms)) && chime_high=$((chime_high - from_ms))
+  ((chime_high <= chime_ms)) || undecided "chime: its delay after $from_name" "$chime_low" "$chime_high" "$chime_ms"
+  [[ $maybe_sound == "$found_sound" ]] || unknown 'chime: the recording cannot identify which sound is the wake'
+  # A detector sound longer than the wake PCM may include speech. Its onset and the onset of
+  # anything merged with it cannot be separated from this recording.
+  ((chime_len <= wake_pcm_us)) || unknown 'chime and speech cannot be separated in the speaker recording'
+  first_audio_ms=$(timing_first first_audio "$question_started" "$never_ms") \
+    || unknown "voice timing log: cannot read the journal of $unit (process $unit_pid)$(journal_error)"
+  if [[ -z $first_audio_ms ]]; then
+    note 'the timing log holds no first_audio for the question; speech wholly inside the chime cannot be seen'
+  elif ((first_audio_ms <= sound_on[${found_sound:-$maybe_sound}] + wake_pcm_us / 1000)); then
+    unknown 'chime and speech cannot be separated: first_audio may overlap the wake sound'
+  fi
+  # Search from the chime sound's end, rather than a fixed 400 ms after its onset: speech can
+  # begin as soon as the chime has ended. The end is bounded on the recording's clock.
+  from_low=${sound_off_early[${found_sound:-$maybe_sound}]}
+  from_high=${sound_off[${found_sound:-$maybe_sound}]}
   onset_between "$from_low" "$from_high" "$never_ms"
   rc=$?
   if ((rc == 1)); then
@@ -3158,10 +3171,7 @@ step_exchange() {
   speech_low=$((onset_low - question_ended))
   speech_high=$never_ms
   ((rc == 0)) && speech_high=$((onset_high - question_end_early))
-  chime_low=$((chime_low - from_ms))
-  ((chime_high < never_ms)) && chime_high=$((chime_high - from_ms))
   ((speech_low <= speech_ms)) || fail "speech: no earlier than $speech_low ms after the end of the question, more than $speech_ms ms"
-  ((chime_high <= chime_ms)) || undecided "chime: its delay after $from_name" "$chime_low" "$chime_high" "$chime_ms"
   ((speech_high <= speech_ms)) || undecided 'speech: its delay after the end of the question' "$speech_low" "$speech_high" "$speech_ms"
   pass "chime $chime_high ms after $from_name (no earlier than $chime_low ms); the sound lasts $((chime_len / 1000)) ms"
   pass "speech $speech_high ms after the end of the question (no earlier than $speech_low ms)"
@@ -3239,9 +3249,9 @@ live_sounds() {
 # answer_from WAKE_MS END_LOW END_HIGH: where an answer to a question can start, from the sounds read:
 # at or after the question's end, a time in [END_LOW, END_HIGH], and, when a sound starts within
 # chime_ms of the wake (WAKE_MS, less lead_ms: the timing log's wake_heard, or voice_wake), which is
-# the chime, at least sound_max_ms after its onset, as the exchange step reads the speech after the
-# chime. answer_low and answer_high bound it. chime_identified is true only when the same first sound
-# is certainly within the chime window; a missing or ambiguous sound cannot identify the chime.
+# the chime, after its end. answer_low and answer_high bound it. chime_identified is true only when
+# the same first sound is certainly within the chime window and no longer than the 240 ms wake PCM;
+# a missing or ambiguous chime, or speech merged into it, cannot identify the voice's first sound.
 answer_low=
 answer_high=
 chime_identified=false
@@ -3251,12 +3261,14 @@ answer_from() {
   chime_identified=false
   onset_between $(($1 - lead_ms)) $(($1 - lead_ms)) $(($1 + chime_ms))
   case $? in
-    0) [[ $maybe_sound != "$found_sound" ]] || chime_identified=true ;;
+    0) [[ $maybe_sound != "$found_sound" ]] || ((sound_len[found_sound] > wake_pcm_us)) || chime_identified=true ;;
     2) onset_high=${sound_on[maybe_sound]} ;;
     *) return 0 ;;
   esac
-  ((onset_low + sound_max_ms > answer_low)) && answer_low=$((onset_low + sound_max_ms))
-  ((onset_high + sound_max_ms > answer_high)) && answer_high=$((onset_high + sound_max_ms))
+  if [[ $chime_identified == true ]]; then
+    ((sound_off_early[found_sound] > answer_low)) && answer_low=${sound_off_early[found_sound]}
+    ((sound_off[found_sound] > answer_high)) && answer_high=${sound_off[found_sound]}
+  fi
   return 0
 }
 
@@ -3507,7 +3519,10 @@ follow_up_round() {
         voice_lo=$onset_lo voice_hi=$onset_hi
         if [[ -n $heard_at || -n $wake_at ]]; then
           answer_from "${heard_at:-$wake_at}" "${heard_at:-$wake_at}" "${heard_at:-$wake_at}"
-          if [[ $chime_identified == true ]]; then
+          if [[ $chime_identified == true ]] && ((first_audio <= sound_on[found_sound] + wake_pcm_us / 1000)); then
+            lead_readable=false
+            follow_unknowns+=("$label: first_audio may overlap the chime, so the voice's first sound cannot be read")
+          elif [[ $chime_identified == true ]]; then
             onset_between "$answer_low" "$answer_high" "$never_ms"
             case $? in
               0) voice_lo=$onset_low voice_hi=$onset_high ;;
