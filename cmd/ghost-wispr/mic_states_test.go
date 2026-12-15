@@ -424,8 +424,12 @@ func startMicStatesRig(t *testing.T, opts statesOptions) *micStatesRig {
 			if r.openFails.Load() {
 				return nil, errors.New("ALSA: open plughw:CARD=J75,DEV=0 for capture: Device or resource busy")
 			}
-			r.listenerOpen.Store(true)
+			// The note checks the state first, as statesMic's open does:
+			// requireState goes on once it reads listenerOpen, and a step
+			// that closed the unit meanwhile would make a check made after
+			// the flag read an open in listening as one in closed.
 			r.note("listener open")
+			r.listenerOpen.Store(true)
 			return statesCapture{r: r}, nil
 		},
 	})

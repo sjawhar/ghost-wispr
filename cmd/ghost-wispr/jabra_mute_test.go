@@ -16,6 +16,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/jabra"
 	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/wake/local"
 )
 
 // Linux input-event-codes.h values the fake decodes and encodes on its own,
@@ -172,7 +173,8 @@ func (r *jabraRig) useListening() {
 // device, as the listener does in listening.
 func (r *jabraRig) openListener(t *testing.T) {
 	t.Helper()
-	if err := r.device.openListener(func() bool { return r.capture.micState() == micListening }, func() error { return nil }); err != nil {
+	open := func() (local.Capture, error) { return flagCapture{new(atomic.Bool)}, nil }
+	if _, err := r.device.openListener(func() bool { return r.capture.micState() == micListening }, open); err != nil {
 		t.Fatal(err)
 	}
 }

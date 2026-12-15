@@ -130,21 +130,16 @@ func runPausedListener(ctx context.Context, u *pausedListenerUnit, started *atom
 	defer detector.Close()
 	listener := local.NewListener(detector, local.ListenerConfig{
 		Open: func(stretch uint64) (local.Capture, error) {
-			var capture local.Capture
 			inStretch := func() bool {
 				current, wanted := u.controls.listenerWanted()
 				return wanted && current == stretch
 			}
-			err := u.device.openListener(inStretch, func() error {
-				var err error
-				capture, err = u.openCapture()
-				return err
-			})
+			capture, err := u.device.openListener(inStretch, u.openCapture)
 			if err != nil {
 				return nil, err
 			}
 			u.warnings.Clear(pausedListenerWarningKey)
-			return listenerStream{capture: capture, device: u.device}, nil
+			return capture, nil
 		},
 		Want: u.controls.listenerWanted,
 		// The phrase resumes as POST /api/resume does, so the light is
@@ -179,14 +174,3 @@ func runPausedListener(ctx context.Context, u *pausedListenerUnit, started *atom
 	changed()
 	listener.Run(ctx)
 }
-
-// listenerStream is the listener's capture, whose close the capture device
-// counts, so a recording microphone waiting in closeListener goes on.
-type listenerStream struct {
-	capture local.Capture
-	device  *captureDevice
-}
-
-func (s listenerStream) Read(pcm []int16) (int, error) { return s.capture.Read(pcm) }
-
-func (s listenerStream) Close() error { return s.device.closeListenerStream(s.capture.Close) }
