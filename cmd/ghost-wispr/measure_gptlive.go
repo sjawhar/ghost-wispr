@@ -195,6 +195,11 @@ type timelineOptions struct {
 	// window is the window rule the words are scored with; nil is D18's (timelineD18Window). A
 	// test gives the rule D18 replaced to show the verdict can fail on it.
 	window timelineWindowFunc
+	// playRate is how many question samples the feeder plays a wall-clock second; 0 is
+	// timelineQuestionRate, real time. A test plays faster, with GPT-Live's test stream sped up
+	// as much: quietAfter, backAfter and interruptAfter count the primary stream's samples, not
+	// the wall clock.
+	playRate int
 }
 
 // timelineBackends are what a run talks to: GPT-Live as voice B, with its Trace; Deepgram at the
@@ -777,9 +782,10 @@ func (p *timelinePlay) play(pcm []int16) bool {
 	}
 }
 
-// feed sends the session 20 ms of input every 20 ms on the wall clock: a clip's audio while one
-// plays, else silence.
+// feed sends the session 20 ms of input every 20 ms on the wall clock (playRate's pace in a
+// test): a clip's audio while one plays, else silence.
 func (p *timelinePlay) feed() {
+	rate := time.Duration(cmp.Or(p.o.playRate, timelineQuestionRate))
 	silence := make([]int16, timelineFeedFrame)
 	var clip []int16
 	playing := false
@@ -812,7 +818,7 @@ func (p *timelinePlay) feed() {
 				return
 			}
 		}
-		next = next.Add(time.Second * time.Duration(len(frame)) / timelineQuestionRate)
+		next = next.Add(time.Second * time.Duration(len(frame)) / rate)
 		timer.Reset(time.Until(next))
 		select {
 		case <-timer.C:
