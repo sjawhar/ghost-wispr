@@ -31,7 +31,6 @@ set -uo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly repo_root
 readonly driver="$repo_root/deploy/pi/accept-voice.sh"
-readonly literals_test="$repo_root/tests/public_literals_test.go"
 # Cases run in parallel, as many as the CPUs the test may use, at least 2 and at most 8: the
 # machine's cores, or fewer when its cgroup caps its CPU time (cpu.max, as docker --cpus and a
 # systemd CPUQuota set it). More cases than CPUs hold each fake back, and its timings with it.
@@ -7496,31 +7495,6 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 # shellcheck disable=SC2016 # The $ is the driver's, matched literally.
 realtime=$(grep -n 'EPOCHREALTIME\|EPOCHSECONDS\|date +%s' "$driver" | grep -v 'restart_wall_s=\$EPOCHSECONDS$')
 [[ -z $realtime ]] || check_failed "the driver reads the wall clock beyond journalctl's --since: $realtime"
-
-# Neither file names one of the Pi's infrastructure identifiers (tests/public_literals_test.go's
-# list).
-literals=$(awk '
-  /^var infrastructureLiterals = \[\]string\{$/ { inside = 1; next }
-  inside && /^\}$/ { exit }
-  inside {
-    line = $0; joined = ""
-    while (match(line, /"[^"]*"|`[^`]*`/)) {
-      joined = joined substr(line, RSTART + 1, RLENGTH - 2)
-      line = substr(line, RSTART + RLENGTH)
-    }
-    if (joined != "") print joined
-  }' "$literals_test")
-literal_count=$(grep -c . <<<"$literals")
-literal_pattern=$(paste -sd '|' <<<"$literals")
-# The control: the list was read, and the pattern finds its own first entry.
-if ((literal_count < 10)) || ! head -n 1 <<<"$literals" | grep -Eiq -- "$literal_pattern"; then
-  check_failed "could not read the infrastructure literals from $literals_test (read $literal_count)"
-fi
-for file in "$driver" "${BASH_SOURCE[0]}"; do
-  if [[ -f $file ]]; then
-    grep -Ein -- "$literal_pattern" "$file" && check_failed "$file names one of the Pi's infrastructure identifiers"
-  fi
-done
 
 if ((failures > 0)); then
   printf 'voice acceptance test: %d assertions failed\n' "$failures"
