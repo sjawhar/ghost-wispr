@@ -79,7 +79,7 @@ func startPausedListener(ctx context.Context, cfgStore *config.Store, u *pausedL
 	var configured, started atomic.Bool
 	configured.Store(listenerOn(&cfg))
 	ready := func() bool { return configured.Load() && started.Load() && u.device.jabraAttached() }
-	u.controls.useListener(u.capture, u.wake, ready, u.device.closeListener)
+	u.controls.useListener(u.capture, u.wake, ready, u.device)
 	if u.restored == micListening && listenerOn(&cfg) {
 		u.controls.armRestoredListening()
 	}
@@ -128,7 +128,18 @@ func runPausedListener(ctx context.Context, u *pausedListenerUnit, started *atom
 		return
 	}
 	defer detector.Close()
-	listener := local.NewListener(detector, local.ListenerConfig{
+	listener := local.NewListener(detector, pausedListenerConfig(u))
+	u.device.setListener(listener.Interrupt)
+	started.Store(true)
+	changed()
+	listener.Run(ctx)
+}
+
+// pausedListenerConfig is the paused listener's link to the unit: it opens its
+// stream through the capture device, listens while the controls want it, and
+// resumes, or closes the microphone, through them.
+func pausedListenerConfig(u *pausedListenerUnit) local.ListenerConfig {
+	return local.ListenerConfig{
 		Open: func(stretch uint64) (local.Capture, error) {
 			inStretch := func() bool {
 				current, wanted := u.controls.listenerWanted()
@@ -168,9 +179,5 @@ func runPausedListener(ctx context.Context, u *pausedListenerUnit, started *atom
 				slog.Warn("paused listener", "error", err)
 			}
 		},
-	})
-	u.device.setListener(listener.Interrupt)
-	started.Store(true)
-	changed()
-	listener.Run(ctx)
+	}
 }

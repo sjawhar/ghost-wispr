@@ -599,7 +599,10 @@ state it came from.
 The listener is an ALSA capture in Ghost Wispr's own process, with no PortAudio and no other
 process, on the card `mic_device` names. It closes before the recording microphone opens, or
 waits to open, and before any PortAudio scan; it opens only once the recording microphone has
-closed, so the two are never open together. The service unit sets `LimitCORE=0` and
+closed, so the two are never open together. A move from listening to closed waits for a read of
+the listener's capture under way, at most one 100 ms period, and closes the capture before it
+returns: the listener never reads the microphone in closed, and a capture that finished opening as
+the unit closed is closed before anything reads it. The service unit sets `LimitCORE=0` and
 `MemorySwapMax=0`, and the process turns its core dumps off as the listener starts, so the ring
 never reaches the disk. The spotter is sherpa-onnx's keyword spotter with its GigaSpeech model,
 linked into the binary: its weights are Apache-2.0, and GigaSpeech, the audio it was trained on, is

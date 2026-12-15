@@ -283,10 +283,12 @@ func TestEveryCaptureOperationClosesTheListenerFirst(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newCaptureDevice(func() bool { return false })
 			var open atomic.Bool
+			var stream local.Capture
 			d.setListener(func() {
-				go func() { _ = d.closeListenerStream(func() error { open.Store(false); return nil }) }()
+				go func() { _ = stream.Close() }()
 			})
-			if _, err := d.openListener(func() bool { return true }, func() (local.Capture, error) { open.Store(true); return flagCapture{&open}, nil }); err != nil {
+			stream, err := d.openListener(func() bool { return true }, func() (local.Capture, error) { open.Store(true); return flagCapture{&open}, nil })
+			if err != nil {
 				t.Fatal(err)
 			}
 			ran := false

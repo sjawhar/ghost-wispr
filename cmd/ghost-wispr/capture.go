@@ -336,8 +336,8 @@ func (g *captureGate) helloState() (micState, int) {
 // Jabra's ring shows Muted then, and only then (ringMuted).
 func (g *captureGate) inClosedState() bool { return g.micState() == micClosed }
 
-// leaveListening moves a listening unit to closed, as when the listener can no
-// longer run; it reports whether it did. The gate is closed already.
+// leaveListening moves a listening unit to closed, as a close does, or as
+// when the listener can no longer run; it reports whether it did.
 func (g *captureGate) leaveListening() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()

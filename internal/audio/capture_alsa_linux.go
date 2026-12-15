@@ -76,7 +76,7 @@ import (
 // ALSACapture is a capture PCM opened through ALSA alone, in Ghost Wispr's
 // own process: no PortAudio, whose initialization opens every capture device,
 // and no outside process. The paused listener reads the microphone with it.
-// Read and Close belong to one goroutine.
+// Read and Close never run at the same time: its caller orders them.
 type ALSACapture struct{ pcm *C.snd_pcm_t }
 
 // ALSACapturePeriod is how much audio one Read waits for.
