@@ -62,7 +62,9 @@
             <p class="voice-line" data-testid="voice-uncertain">
               <span class="voice-who">Wispr</span>
               <span class="voice-text">{words.text}</span>
-              <span class="voice-held">{words.pending ? 'not confirmed heard yet' : 'not confirmed heard'}</span>
+              <span class="voice-held"
+                >{words.pending ? 'not confirmed heard yet' : 'not confirmed heard'}</span
+              >
             </p>
           {/each}
           {#if exchange.calls.length > 0}
