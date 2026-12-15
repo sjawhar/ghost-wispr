@@ -466,13 +466,25 @@ func (c *Conn) OutputTranscriptAt(text string, startMS, endMS int64, eventID str
 	c.send(map[string]any{"type": "session.output_transcript.delta", "delta": text, "start_ms": startMS, "end_ms": endMS, "event_id": eventID})
 }
 
-// SessionClosed confirms the session.close request.
-func (c *Conn) SessionClosed() { c.send(map[string]any{"type": "session.closed"}) }
+// SessionClosed confirms the session.close request. A client whose close
+// outlasted its own deadline has ended the connection already, so a reply it
+// cannot take is no error.
+func (c *Conn) SessionClosed() {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if !c.closed {
+		_ = c.ws.WriteJSON(map[string]any{"type": "session.closed"})
+	}
+}
 
 // Error rejects a start or reports a session error without closing the socket.
 func (c *Conn) Error(code string) {
 	c.send(map[string]any{"type": "error", "error": map[string]any{"code": code}})
 }
+
+// Send gives the client any server event as the wire would, such as one
+// the session does not read (session.usage.updated, info).
+func (c *Conn) Send(event any) { c.send(event) }
 
 // Done closes when the client tears down the connection.
 func (c *Conn) Done() <-chan struct{} { return c.done }

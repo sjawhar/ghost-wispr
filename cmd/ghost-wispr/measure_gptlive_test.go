@@ -861,11 +861,11 @@ func TestAWordWithAFragmentMissingItsEventIDIsUnknown(t *testing.T) {
 }
 
 // TestOnceKeepsThreeUnansweredQuestionsAtTheEnd fails if -once, whose last three questions get no
-// answer, ends without the short run's reason, which makes the run UNKNOWN, live and under -score
-// of its kept directory; if two unanswered at the end, which the instrument allows, give one; or
-// if a kept directory with no run-end.json can PASS. Sol's reproductions on PR #275: round 1, a
-// run whose earlier answers met the minimum passed; round 2, the live run read UNKNOWN and -score
-// of the same directory passed.
+// answer in a session that answered none, ends without the short run's reason, which makes the run
+// UNKNOWN, live and under -score of its kept directory, or goes on in a new session; if two
+// unanswered at the end, which the instrument allows, give one; or if a kept directory with no
+// run-end.json can PASS. Sol's reproductions on PR #275: round 1, a run whose earlier answers met
+// the minimum passed; round 2, the live run read UNKNOWN and -score of the same directory passed.
 func TestOnceKeepsThreeUnansweredQuestionsAtTheEnd(t *testing.T) {
 	for _, tc := range []struct {
 		unanswered int
@@ -900,14 +900,18 @@ func TestOnceKeepsThreeUnansweredQuestionsAtTheEnd(t *testing.T) {
 		for i := range tc.unanswered {
 			questions = append(questions, timelineQuestionClip{name: fmt.Sprintf("q%d.wav", 9+i), kind: kindList, pcm: make([]int16, 320)})
 		}
-		p.ask(questions, nil)
+		p.ask(questions, nil, 0)
 		p.end("")
 		<-fed
+		run := &timelineRun{dir: r.dir, sessions: []*timelineRecorder{r}}
+		if reopen, err := run.settle(t.Context(), p); reopen || err != nil {
+			t.Fatalf("%d unanswered at the end of a session that answered none: reopen %v, %v; want the run to end", tc.unanswered, reopen, err)
+		}
 		if err := r.close(); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.HasPrefix(p.short, tc.short) || tc.short == "" && p.short != "" {
-			t.Fatalf("%d unanswered at the end: the run ended short for %q, want %q", tc.unanswered, p.short, tc.short)
+		if !strings.HasPrefix(r.stopped, tc.short) || tc.short == "" && r.stopped != "" {
+			t.Fatalf("%d unanswered at the end: the run ended short for %q, want %q", tc.unanswered, r.stopped, tc.short)
 		}
 		var stdout, stderr strings.Builder
 		code := scoreTimeline(t.Context(), &timelineOptions{score: r.dir}, newFakeListen(t).client(), &stdout, &stderr)
@@ -1349,14 +1353,31 @@ const liveSpeed = 10
 // its fragment " w<id>" and then, in the stream's next 100 ms delta, 20 ms of
 // a tone whose amplitude names it (fakeListen) and 80 ms of zeros. Each
 // fragment holds the timeline's next slot, 100 ms on, as the audio goes. A
-// late word's audio comes 1,900 ms after its fragment: it lies outside its
-// window. After a word of pause, the answer has that many ms of quiet. From
-// the word reset on, the timeline starts again below the slot before it: a
-// new run, whose first fragment comes while the answer is loud, so its words
-// are unknown.
+// late word's audio comes 2,400 ms after its fragment, 540 ms past its
+// window's end (the fragment's arrival and ArrivalEndMS, 1,860 ms), with a
+// loud frame that is no word halfway, so that the answer stays one D1
+// speech (Z, 2,000 ms) and the late word is not its region's first, which
+// the measurement skips: at 1,900 ms with no such frame, 60 ms past the
+// window and 20 ms short of Z, a delta's delay hid it, 6 runs in 30 on main
+// 7bd85fc2 under load. After a word of pause, the answer has that many ms of
+// quiet. From the word reset on, the timeline starts again below the slot
+// before it: a new run, whose first fragment comes while the answer is loud,
+// so its words are unknown. With ack, the first ack words are an
+// acknowledgement, after which GPT-Live begins a search (a Responses
+// delegation) that ends search ms
+// of stream later, its timeline going on as the stream does, and then says
+// the rest; with search -1 the search never ends and GPT-Live says no more.
+// Before its first word it sends events, server events as they are. With
+// wake, GPT-Live answers the question's wake word as it hears it begin, with
+// one word on a timeline of its own ("Yep."), as it did through the D23 run of
+// 2026-12-15; and its answer begins delay ms after the question's audio ends.
 type liveAnswer struct {
 	words, late, reset int
 	pause              map[int]int
+	ack, search        int
+	events             []map[string]any
+	wake               bool
+	delay              int
 }
 
 // plainAnswer is an answer of n words, none late, no run reset.
@@ -1365,13 +1386,23 @@ func plainAnswer(n int) *liveAnswer { return &liveAnswer{words: n, late: -1, res
 // speakAnswers plays GPT-Live on conn: it streams, and once a question's
 // audio has come and stopped, it answers with answerFor's answer to it (none
 // when nil), as liveAnswer says. It reports each question heard on heard,
-// and closes closed when the client sends session.close, which stops any
+// and closes closed when the client sends session.close, or ends the
+// connection, as the adapter does when its close's write and acknowledgement
+// outlast their 500 ms (closeWait) on a loaded machine; either stops any
 // answer it is speaking.
 func speakAnswers(t *testing.T, conn *gptlivetest.Conn, answerFor func(question int) *liveAnswer, heard chan<- int, closed chan<- struct{}) {
 	inQuestion, questions, id := false, 0, 0
 	slot := int64(1000)
 	stop := make(chan struct{})
-	for event := range conn.Events() {
+	for {
+		var event gptlivetest.ClientEvent
+		select {
+		case event = <-conn.Events():
+		case <-conn.Done():
+			close(stop)
+			close(closed)
+			return
+		}
 		switch event.Type {
 		case gptlivetest.SessionClose:
 			close(stop)
@@ -1384,6 +1415,17 @@ func speakAnswers(t *testing.T, conn *gptlivetest.Conn, answerFor func(question 
 			switch {
 			case sound && !inQuestion:
 				inQuestion = true
+				if a := answerFor(questions + 1); a != nil && a.wake {
+					slot += 5000
+					conn.OutputTranscriptAt(fmt.Sprintf(" w%d", id), slot, slot+200, fmt.Sprintf("event_%d", id))
+					pcm := make([]int16, 2400)
+					for j := range 480 {
+						pcm[j] = int16(3000+10*id) * int16(1-2*(j%2))
+					}
+					conn.QueueAudio(pcm)
+					id++
+					slot += 100
+				}
 			case !sound && inQuestion:
 				inQuestion = false
 				questions++
@@ -1396,7 +1438,7 @@ func speakAnswers(t *testing.T, conn *gptlivetest.Conn, answerFor func(question 
 				id += answer.words
 				slot += 10000
 				from := slot
-				slot += int64(answer.words) * 100
+				slot += int64(answer.words)*100 + int64(max(answer.search, 0)) + int64(answer.delay)
 				go speakAnswer(speakerTB{t}, conn, answer, first, from, stop)
 			}
 		}
@@ -1410,11 +1452,29 @@ type speakerTB struct{ testing.TB }
 func (speakerTB) Fatalf(string, ...any) { runtime.Goexit() }
 
 func speakAnswer(t testing.TB, conn *gptlivetest.Conn, a *liveAnswer, first int, slot int64, stop <-chan struct{}) {
+	for _, e := range a.events {
+		conn.Send(e)
+	}
+	if a.delay > 0 { // the stream's zeros meanwhile, with nothing queued that would hold back audio sent sooner
+		time.Sleep(time.Duration(a.delay) * time.Millisecond / liveSpeed)
+		slot += int64(a.delay)
+	}
 	for i := range a.words {
 		select {
 		case <-stop:
 			return
 		default:
+		}
+		if a.ack > 0 && i == a.ack {
+			id := fmt.Sprintf("deleg_%d", first)
+			conn.DelegationCreated(id, "resp_"+id)
+			if a.search < 0 {
+				return
+			}
+			conn.QueueAudio(make([]int16, a.search*24))
+			conn.WaitSent(t)
+			conn.ResponseCompleted(id)
+			slot += int64(a.search)
 		}
 		id := first + i
 		if i == a.reset {
@@ -1424,7 +1484,10 @@ func speakAnswer(t testing.TB, conn *gptlivetest.Conn, a *liveAnswer, first int,
 		slot += 100
 		var pcm []int16
 		if i == a.late {
-			pcm = make([]int16, 1900*24)
+			pcm = make([]int16, 2400*24)
+			for j := 1200 * 24; j < 1220*24; j++ {
+				pcm[j] = 1500 * int16(1-2*(j%2)) // fakeListen hears "w-150", no word of the transcript
+			}
 		}
 		amp := int16(3000 + 10*id)
 		for j := range 480 {
@@ -1473,7 +1536,7 @@ func liveOptions(t *testing.T, questions string) *timelineOptions {
 	return &timelineOptions{
 		questions: questions, once: true, statusURL: statusServer(t, new(atomic.Bool)),
 		quietAfter: 5 * time.Second, backAfter: 2 * time.Second, interruptAfter: 4 * time.Second,
-		answerTimeout: 10 * time.Second, statusEvery: 100 * time.Millisecond,
+		answerTimeout: 10 * time.Second, statusEvery: 100 * time.Millisecond, searchWait: 90 * time.Second, streamStall: 10 * time.Second,
 	}
 }
 
@@ -1579,13 +1642,17 @@ func TestTheQuestionsArePacedByKind(t *testing.T) {
 	answers := map[int]*liveAnswer{
 		1: plainAnswer(5),
 		2: plainAnswer(5),
-		// A 2.2 s pause inside the answer: the back question after it starts 2 s into it, and the
-		// answer goes on 200 ms into the back question's 1 s clip. The audio the clip spans is
-		// counted on the wall clock while the stream is counted by its ticks: an early resumption
-		// keeps the case inside the clip however the two drift apart.
-		3: {words: 10, late: -1, reset: -1, pause: map[int]int{4: 2200}},
+		// A 2.7 s pause inside the answer: the back question after it starts 2 s into it, and the
+		// answer goes on 700 ms into the back question's 1 s clip. The audio the clip spans is
+		// counted on the wall clock while the stream is counted by its ticks: a resumption well
+		// inside the clip keeps the case there however the two drift apart. At 2.2 s, 200 ms in,
+		// a clip that began 200 ms of stream late (20 ms of the wall clock) missed it: 4-back.wav
+		// was recorded back in 4 of 30 runs on main 7bd85fc2 under load.
+		3: {words: 10, late: -1, reset: -1, pause: map[int]int{4: 2700}},
 		4: plainAnswer(3),
-		5: plainAnswer(60),
+		// The barge answer begins 1,000 ms after its clip, so that its first loud frame is plain
+		// however far the clip's wall-clock audio and the stream's ticks drift apart.
+		5: {words: 60, late: -1, reset: -1, delay: 1000},
 	}
 	_, report, heard := liveRun(t, o, newFakeListen(t), func(q int) *liveAnswer { return answers[q] })
 	if heard != 6 {
@@ -1608,19 +1675,21 @@ func TestTheQuestionsArePacedByKind(t *testing.T) {
 		return loud[sort.Search(len(loud), func(i int) bool { return loud[i] >= at })]
 	}
 	within := func(got, wantMS int64) bool {
-		return got >= wantMS*timelinePerMS && got <= (wantMS+100)*timelinePerMS
+		return got >= wantMS*timelinePerMS && got <= (wantMS+paceSlack)*timelinePerMS
 	}
 	if gap := kept[1].N - lastLoudBefore(kept[1].N); !within(gap, 2000) {
-		t.Errorf("2-back.wav started %.0f ms after the answer before it, want 2000 to 2100", float64(gap)/timelinePerMS)
+		t.Errorf("2-back.wav started %.0f ms after the answer before it, want 2000 to %d", float64(gap)/timelinePerMS, 2000+paceSlack)
 	}
 	if gap := kept[3].N - lastLoudBefore(kept[3].N); !within(gap, 2000) {
-		t.Errorf("4-back.wav started %.0f ms after the answer's last loud frame before it, want 2000 to 2100", float64(gap)/timelinePerMS)
+		t.Errorf("4-back.wav started %.0f ms after the answer's last loud frame before it, want 2000 to %d", float64(gap)/timelinePerMS, 2000+paceSlack)
 	}
 	if kept[4].Interrupt == nil {
 		t.Fatal("questions.jsonl records no interrupt for 5-barge.wav")
 	}
-	if gap := *kept[4].Interrupt - firstLoudAfter(kept[4].N); !within(gap, 4000) {
-		t.Errorf("interrupt.wav started %.0f ms after the barge answer's first loud frame, want 4000 to 4100", float64(gap)/timelinePerMS)
+	// An answer is the audio after its question's 1,000 ms clip (the reply to a wake word is not
+	// one); this one begins 1,000 ms after it.
+	if gap := *kept[4].Interrupt - firstLoudAfter(kept[4].N+1500*timelinePerMS); !within(gap, 4000) {
+		t.Errorf("interrupt.wav started %.0f ms after the barge answer's first loud frame, want 4000 to %d", float64(gap)/timelinePerMS, 4000+paceSlack)
 	}
 	if gap := kept[2].N - lastLoudBefore(kept[2].N); gap < 5000*timelinePerMS {
 		t.Errorf("3-list.wav started %.0f ms after the answer before it, want 5000 or more", float64(gap)/timelinePerMS)
@@ -2212,8 +2281,9 @@ func TestMeasureUsageNamesTheTimeline(t *testing.T) {
 
 // TestRunbookSaysHowToMeasureGPTLiveWordTiming fails if docs/pi-setup.md does
 // not say how to make the questions of each kind, how to run the measurement
-// with the recorder's environment, how to score a kept run, what the verdict
-// asks of each kind, and where its report goes.
+// with the recorder's environment, how a web answer and a stalled session are
+// waited for and kept, how to score a kept run, what the verdict asks of each
+// kind, and where its report goes.
 func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 	section := runbookSection(t, "## Measure GPT-Live's word timing")
 	for _, words := range []string{
@@ -2227,19 +2297,26 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"with the unit paused and no session active",
 		"ALSA's `null` PCM",
 		"Deepgram's `nova-3`",
-		"`deepgram-regions.json`", "`windows.jsonl`", "`questions.jsonl`", "`adapter-clock.json`", "`run-end.json`",
+		"`deepgram-regions.json`", "`windows.jsonl`", "`questions.jsonl`", "`adapter-clock.json`", "`run-end.json`", "`events.jsonl`",
+		"`search_timeout`", "`session-2`",
+		"the next question waits for that answer",
+		"opens a new GPT-Live session and asks again from the first question the old one left unanswered",
+		"Each session is scored on its own stream",
+		"its reply to the wake word while the question plays (\"Yep.\") is not the answer",
+		"a stream that brings nothing for 30 s while an answer waits on it",
 		"a kept directory with no `adapter-clock.json`, no `run-end.json`, or a `run-end.json` not marked final (a run killed before it ended) reads UNKNOWN",
 		"marked final only once its last status read and interrupt check are over",
 		"a reason in `run-end.json` makes it UNKNOWN again",
 		"the last three of `-once` included",
 		"whatever window a later anchor gives it",
-		"audio after it whose text has its `start_ms` and `end_ms` and continues that answer's run of transcript",
+		"audio whose text continues that answer's run of transcript (the rule's runs: one run is one answer), text that came before the follow-up while it plays, or text with its `start_ms` and `end_ms` while it plays or after it",
+		"so does the reply to its own wake word, which comes on a timeline of its own",
 		"Text with no times shows nothing of whose answer it is, so the question stays `back`",
 		"at least 100 measured words",
 		"at most 2%",
 		"recommended.py --score",
 		"dispatch://INFRA-7459",
-		"A word is measured only when its text occurs exactly once in the run's whole transcript and exactly once in all of Deepgram's words for the run",
+		"A word is measured only when its text occurs exactly once in its session's whole transcript and exactly once in all of Deepgram's words for that session",
 		"when two pairs cross, one of them is a misheard word and nothing tells which, so both are dropped",
 	} {
 		if !strings.Contains(section, words) {
