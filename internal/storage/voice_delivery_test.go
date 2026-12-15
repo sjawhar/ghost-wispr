@@ -150,3 +150,76 @@ func TestDeliveryRefusesMoveIntoAnErasedSpan(t *testing.T) {
 		t.Fatalf("refused move changed source row: %+v, err=%v", items, err)
 	}
 }
+
+// No conversation survives a restart, so startup recovery decides every
+// pending row unknown. Confirmed, unknown and held rows keep their status; a
+// stale session's held flag clears as it ends.
+func TestRecoveryFinalizesOrphanedDelivery(t *testing.T) {
+	for _, status := range []string{"", VoiceDeliveryUnknown, VoiceDeliveryHeld, VoiceDeliveryPending} {
+		name := status
+		if name == "" {
+			name = "confirmed_control"
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "voice.db")
+			store, err := NewSQLiteStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			from := time.Now().UTC().Add(-time.Minute)
+			to := from.Add(time.Second)
+			if err := store.CreateSession("s", from.Add(-time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if _, inserted, err := store.AddVoiceItem(VoiceItem{SessionID: "s", Exchange: 1, At: from, HeardFrom: &from, HeardTo: &to,
+				Kind: "said", Text: "Persisted words.", Status: status, Held: status == VoiceDeliveryHeld}); err != nil || !inserted {
+				t.Fatalf("inserted=%t err=%v", inserted, err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			store, err = NewSQLiteStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			if rows, err := store.VoiceItems("s"); err != nil || len(rows) != 1 || rows[0].Status != status {
+				t.Fatalf("control: opening the database changed the row: %+v, %v", rows, err)
+			}
+			if ids, err := store.RecoverStaleSessions(t.TempDir(), ""); err != nil || len(ids) != 1 {
+				t.Fatalf("recovered=%v err=%v", ids, err)
+			}
+			rows, err := store.VoiceItems("s")
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("rows=%v err=%v", rows, err)
+			}
+			want := status
+			if status == VoiceDeliveryPending {
+				want = VoiceDeliveryUnknown
+			}
+			if rows[0].Status != want || rows[0].Held {
+				t.Fatalf("after recovery: status=%q held=%t; want status=%q held=false", rows[0].Status, rows[0].Held, want)
+			}
+		})
+	}
+}
+
+// A session ended before the restart leaves no stale session to recover, but
+// its pending row lost its conversation too.
+func TestRecoveryFinalizesPendingRowOfAnEndedSession(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	recordSessions(t, store, "s")
+	item := spokenItem("s", "said", "pending", recordStarted.Add(time.Second), recordStarted.Add(2*time.Second))
+	item.Status = VoiceDeliveryPending
+	addVoiceItem(t, store, item)
+	if err := store.EndSession("s", recordStarted.Add(time.Minute), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := store.RecoverStaleSessions(t.TempDir(), ""); err != nil || len(ids) != 0 {
+		t.Fatalf("control: recovered=%v err=%v, want none", ids, err)
+	}
+	rows, err := store.VoiceItems("s")
+	if err != nil || len(rows) != 1 || rows[0].Status != VoiceDeliveryUnknown {
+		t.Fatalf("ended session's pending row after recovery: %+v, %v", rows, err)
+	}
+}

@@ -742,7 +742,9 @@ an act hold is not confirmed even if its audio played before the hold. If a wind
 audio from more than one speech, its fragment is unknown rather than assigned to either speech.
 Audio with no transcript has no recorded words. GPT-Live's own stop on a barge-in drops no audio,
 so words up to the stop confirm. A timeline reset makes the rest of that session's words unknown.
-A fragment can remain pending until more audio arrives or the session closes. An old held row whose
+A fragment can remain pending until more audio arrives or the session closes. A deletion of meeting
+words makes every pending row written so far "not confirmed heard", and so does a restart of the
+service; each row keeps the words it already had. An old held row whose
 recording session ended before delivery status was recorded cannot be distinguished from a heard
 row and still reads as said.
 An error during an exchange plays one error sound. Errors and session closes between exchanges

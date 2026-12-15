@@ -336,6 +336,7 @@ type loopSaid struct {
 	row             *loopRow
 	status          string
 	publishedStatus string
+	publishedText   string // the text its row last carried
 	dirty           bool
 }
 
@@ -476,6 +477,7 @@ func (l *Loop) SegmentsDeleted(sessionID string) {
 	}
 	for _, tk := range l.talks {
 		for _, ex := range tk.exchanges {
+			l.abandonSaidLocked(ex)
 			ex.dropHeard()
 		}
 	}
@@ -497,6 +499,7 @@ func (l *Loop) SessionsDeleted(sessionIDs []string) {
 		for _, ex := range tk.exchanges {
 			if ex.bound && slices.Contains(sessionIDs, ex.sessionID) {
 				ex.deleted = true
+				l.abandonSaidLocked(ex)
 				ex.dropHeard()
 			}
 		}
@@ -1344,10 +1347,17 @@ func (l *Loop) deliveredLocked(tk *talk, keys []string, outcome Outcome, speech 
 		if outcome == OutcomeUnknown {
 			l.own = slices.DeleteFunc(l.own, func(words ownWords) bool { return words.speech == f.ownID })
 		}
+		// A run splits in the exchange that holds it now, before the final
+		// owner can move the fragment to another.
 		if f.row != nil {
 			affected[f.row] = f.ex
-			if speech != 0 {
-				f.speech = speech
+		}
+		// The final owner and the held-answer correction do not depend on a
+		// record run: a deletion can leave this conversation's fragments with
+		// none, and the voice must still learn its answer was not heard.
+		if speech != 0 {
+			f.speech = speech
+			if f.ex != nil {
 				if target := tk.speechExchange[speech]; target != nil {
 					f.ex = target
 				} else {
@@ -1357,10 +1367,10 @@ func (l *Loop) deliveredLocked(tk *talk, keys []string, outcome Outcome, speech 
 					tk.speechExchange[speech] = f.ex
 				}
 			}
-			if outcome == OutcomeHeld && !tk.toldHeld[f.speech] {
-				tk.toldHeld[f.speech] = true
-				l.contextLocked(tk, heldAnswerContext)
-			}
+		}
+		if outcome == OutcomeHeld && !tk.toldHeld[f.speech] {
+			tk.toldHeld[f.speech] = true
+			l.contextLocked(tk, heldAnswerContext)
 		}
 	}
 	for said, ex := range affected {
@@ -1427,7 +1437,7 @@ func (l *Loop) finishDeliveryLocked(tk *talk) {
 // flushSaidLocked writes each run, preserving the row of its first fragment.
 func (l *Loop) flushSaidLocked(ex *loopExchange) {
 	if ex.deleted || ex.talk.noRows || ex.heardFrom.IsZero() || ex.heardTo.IsZero() {
-		ex.said = nil
+		l.abandonSaidLocked(ex)
 		return
 	}
 	if !ex.bound {
@@ -1493,8 +1503,42 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 				}
 			})
 		}
-		said.publishedStatus = status
+		said.publishedStatus, said.publishedText = status, text
 	}
+}
+
+// abandonSaidLocked drops ex's runs. A run whose pending row is written, or
+// queued to be, is decided unknown at that row's own exchange and span: no
+// later decision can reach it, and a row left pending reads "not confirmed
+// heard yet" forever. The row keeps the text it was written with: words that
+// came after a deletion are not recorded. A run never written stays
+// unwritten, a deleted session's rows are gone, and an update finds no row
+// that an erasure removed.
+func (l *Loop) abandonSaidLocked(ex *loopExchange) {
+	rec := l.cfg.Recorder
+	for _, said := range ex.said {
+		for _, f := range said.fragments {
+			f.row = nil
+		}
+		if rec == nil || ex.deleted || said.row == nil || said.publishedStatus != storage.VoiceDeliveryPending {
+			continue
+		}
+		text := said.publishedText
+		row, sessionID := said.row, ex.sessionID
+		l.effects.push(func() {
+			if row.id == 0 {
+				return
+			}
+			if _, err := rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
+				row.originExchange, row.originFrom, row.originTo); err != nil {
+				l.logf("voice: mark an abandoned delivery unknown: %v", err)
+			}
+			if notify := l.cfg.Notify; notify != nil {
+				notify(EventRecordUpdated, sessionID)
+			}
+		})
+	}
+	ex.said = nil
 }
 
 func (l *Loop) announceSaid(tk *talk, sessionID string, speech uint64) {
