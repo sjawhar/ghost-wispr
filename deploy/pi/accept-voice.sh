@@ -3465,7 +3465,7 @@ step_exchange() {
 # review of #274). One question per run: a second question in the same session could meet the
 # first one's answer, still to come after its deadline.
 step_late_answer() {
-  local start session end ready times deadline by data others record row id go_end rc wake chime spoken_count
+  local start session end ready times deadline by began data others record row id go_end rc wake chime spoken_count
   start_voice_run "$loopback_mic" "$loopback_speaker" "$voice_on" "$voice_gptlive"
   start_recording "$speaker_capture" "$work_dir/speaker.wav"
   start=$(now_ms)
@@ -3477,9 +3477,13 @@ step_late_answer() {
   wait_for_timing exchange_end "$start" "$deadline" || unknown 'late-answer: no exchange_end'
   end=$timing_at
   # An acknowledgement inside the exchange is not the answer, which can still come late and be held.
-  # Once the held row is there, its ready has event_timeout to follow.
+  # Once the held row is there, its ready has event_timeout to follow. The step decides only on reads
+  # begun at or after the time it waits until: a record response begun before it, which can take
+  # seconds, may come back empty after the answer was stored and announced (Sol's fourth review of
+  # #274).
   row= ready= by=$deadline
   while :; do
+    began=$(now_ms)
     if [[ -z $row ]]; then
       record=$(exchange_record "$session" 1) || unknown 'late-answer: cannot read the voice record'
       row=$(jq -c '[.held[]? | select(.held == true and (.text // "") != "")][0] // empty' <<<"$record")
@@ -3492,8 +3496,8 @@ step_late_answer() {
     [[ $times != *none* ]] || unknown 'late-answer: voice_answer_ready has no monotonic time'
     ready=$(sort -n <<<"$times" | awk 'NF { print; exit }')
     [[ -n $row && -n $ready ]] && break
-    (($(now_ms) < by)) || break
-    sleep 0.25
+    ((began < by)) || break
+    (($(now_ms) >= by)) || sleep 0.25
   done
   if [[ -z $row ]]; then
     [[ -z $(ws_after voice_spoken "$start" "$end") ]] \
