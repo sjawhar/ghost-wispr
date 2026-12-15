@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -962,7 +963,7 @@ func keptRun2(t *testing.T) (dir string, deepgram *fakeListen) {
 	if err := os.WriteFile(filepath.Join(dir, "adapter-clock.json"), []byte(`{"fault":""}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "run-end.json"), []byte(`{"stopped":""}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "run-end.json"), []byte(`{"stopped":"","final":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var regions []timelineRegion
@@ -1758,6 +1759,141 @@ func TestScoringKeepsTheLiveRunsRefusal(t *testing.T) {
 	}
 }
 
+// TestALateRefusalOrInterruptIsKeptWithTheRun fails if a refusal of the recorder's status, or an
+// interrupt, that comes while the analysis asks Deepgram, after the recorder closed, makes the
+// live run UNKNOWN but leaves run-end.json saying the run ended normally, so that -score of the
+// kept run passes. Sol's reproduction on PR #275, round 3 (TestReviewR3LateStopPersists): the
+// recorder takes synthAnswers' trace, and at the analysis's first request to Deepgram the status
+// reads a meeting, or the run is interrupted. The controls: a normal end passes live and under
+// -score; a refusal before the analysis is UNKNOWN in both.
+func TestALateRefusalOrInterruptIsKeptWithTheRun(t *testing.T) {
+	for _, stop := range []string{"normal", "refusal before the analysis", "refusal during the analysis", "interrupt during the analysis"} {
+		t.Run(stop, func(t *testing.T) {
+			server, deepgram := gptlivetest.NewServer(t), newFakeListen(t)
+			status := newStatusRig(t, 0)
+			out := filepath.Join(t.TempDir(), "run")
+			o := liveOptions(t, writeQuestions(t, listQuestions(1), 20))
+			o.out, o.keep, o.statusURL, o.statusEvery = out, true, status.url, 10*time.Millisecond
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			backends := fakeLiveBackends(server, deepgram)
+			live := backends.voice
+			traced := make(chan func(gptlive.TraceEvent), 1)
+			backends.voice = func(trace func(gptlive.TraceEvent)) (voice.Voice, error) {
+				traced <- trace
+				// The recorder takes synthAnswers' trace alone, not the test socket's stream.
+				return live(func(gptlive.TraceEvent) {})
+			}
+			if strings.HasSuffix(stop, "during the analysis") {
+				backends.deepgram.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					data, err := os.ReadFile(filepath.Join(out, "run-end.json"))
+					if err != nil {
+						return nil, fmt.Errorf("the analysis began before run-end.json was written: %w", err)
+					}
+					// While the status reads go on, the record must not claim to be final.
+					if !bytes.Contains(data, []byte(`"final":false`)) {
+						t.Errorf("run-end.json during the analysis is %s, want it provisional", bytes.TrimSpace(data))
+					}
+					if strings.HasPrefix(stop, "refusal") {
+						status.meetingStarts()
+					} else {
+						cancel()
+					}
+					select {
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					case <-time.After(3 * time.Second):
+						return nil, errors.New("the stop never cancelled the analysis")
+					}
+				})}
+			}
+			var stdout, stderr strings.Builder
+			done := make(chan int, 1)
+			go func() { done <- runTimeline(ctx, o, backends, &stdout, &stderr) }()
+			conn := server.Connection(t)
+			conn.Start(t)
+			conn.Expect(t, gptlivetest.SessionUnmute)
+			conn.Stream(t)
+			trace := <-traced
+			fed := make(chan struct{})
+			go func() {
+				defer close(fed)
+				injected := false
+				for event := range conn.Events() {
+					switch event.Type {
+					case gptlivetest.SessionAudioAppend:
+						if !injected {
+							injected = true
+							for _, step := range synthAnswers().steps {
+								if step.trace != nil {
+									trace(*step.trace)
+								}
+							}
+						}
+					case gptlivetest.SessionClose:
+						if stop == "refusal before the analysis" {
+							status.meetingStarts()
+						}
+						conn.SessionClosed()
+						return
+					}
+				}
+			}()
+			var code int
+			select {
+			case code = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the run did not end")
+			}
+			<-fed
+			verdict := lastLine(stdout.String())
+			end, err := os.ReadFile(filepath.Join(out, "run-end.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout.Reset()
+			rescored := scoreTimeline(t.Context(), &timelineOptions{score: out}, deepgram.client(), &stdout, &stderr)
+			again := lastLine(stdout.String())
+			t.Logf("live exit %d: %s; run-end.json %s; -score exit %d: %s", code, verdict, bytes.TrimSpace(end), rescored, again)
+			switch {
+			case stop == "normal" && (code != 0 || rescored != 0):
+				t.Fatalf("control: a normal end: live exit %d, -score exit %d; want 0 and 0", code, rescored)
+			case stop != "normal" && (code != 1 || !strings.HasPrefix(verdict, "UNKNOWN: ")):
+				t.Fatalf("control: the live run that stopped reads %q, exit %d; want UNKNOWN", verdict, code)
+			case stop != "normal" && (rescored != 1 || again != verdict):
+				t.Fatalf("-score of the kept run that stopped: exit %d, %q; want 1 and the live run's %q", rescored, again, verdict)
+			}
+		})
+	}
+}
+
+// TestARunEndNotMarkedFinalIsUnknown fails if -score passes a kept run whose run-end.json is not
+// marked final: the live run wrote it when its recorder closed and stopped before its last status
+// read could rewrite it, so how the run ended is not known. The control: the same record marked
+// final passes.
+func TestARunEndNotMarkedFinalIsUnknown(t *testing.T) {
+	dir := recordSynth(t, synthAnswers()).dir
+	deepgram := newFakeListen(t)
+	for _, tc := range []struct {
+		record string
+		code   int
+		want   string
+	}{
+		{`{"stopped":"","final":true}`, 0, "PASS"},
+		{`{"stopped":"","final":false}`, 1, "UNKNOWN: the kept run's run-end.json is not final"},
+		{`{"stopped":""}`, 1, "UNKNOWN: the kept run's run-end.json is not final"},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "run-end.json"), []byte(tc.record), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr strings.Builder
+		code := scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
+		if last := lastLine(stdout.String()); code != tc.code || !strings.HasPrefix(last, tc.want) {
+			t.Errorf("run-end.json %s: exit %d, %q; want %d and %s", tc.record, code, last, tc.code, tc.want)
+		}
+	}
+}
+
 // TestTheTimelinePlaysEachQuestionAndKeepsTheStream fails if the command,
 // against GPT-Live's test server, does not unmute the session, play each
 // question into its input in real time, the next once the answer has had
@@ -2052,7 +2188,8 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"ALSA's `null` PCM",
 		"Deepgram's `nova-3`",
 		"`deepgram-regions.json`", "`windows.jsonl`", "`questions.jsonl`", "`adapter-clock.json`", "`run-end.json`",
-		"a kept directory with no `adapter-clock.json` or no `run-end.json` reads UNKNOWN",
+		"a kept directory with no `adapter-clock.json`, no `run-end.json`, or a `run-end.json` not marked final (a run killed before it ended) reads UNKNOWN",
+		"marked final only once its last status read and interrupt check are over",
 		"a reason in `run-end.json` makes it UNKNOWN again",
 		"the last three of `-once` included",
 		"whatever window a later anchor gives it",

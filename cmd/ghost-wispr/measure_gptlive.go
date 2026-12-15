@@ -409,6 +409,17 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 		_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: %v\n", err)
 		return 1
 	}
+	// The status reads go on past the recorder's close, through the analysis: its run-end.json
+	// stays provisional until they and the interrupt checks are over, and each end below writes
+	// it final with the reason the run reports.
+	rec.holdEnd()
+	stopUnknown := func(why string) int {
+		if err := rec.finishEnd(why); err != nil {
+			_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: %s: %v\n", timelineEndFile, err)
+		}
+		kept()
+		return unknown("%s", why)
+	}
 	// The guard reads the status from here to the report. The open, the session and
 	// Deepgram's requests run under its context, which a refusal cancels.
 	guard := startTimelineGuard(ctx, o.statusURL, o.statusEvery)
@@ -430,26 +441,25 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 	closeErr := rec.close()
 	switch {
 	case refused != nil:
-		kept()
-		return unknown("%v", refused)
+		return stopUnknown(refused.Error())
 	case ctx.Err() != nil:
-		kept()
-		return unknown("interrupted")
+		return stopUnknown("interrupted")
 	case closeErr != nil:
-		kept()
-		return unknown("the primary stream could not be kept in %s: %v", dir, closeErr)
+		return stopUnknown(fmt.Sprintf("the primary stream could not be kept in %s: %v", dir, closeErr))
 	case stopped.abort != "":
-		kept()
-		return unknown("%s", stopped.abort)
+		return stopUnknown(stopped.abort)
 	}
 	report := analyseTimeline(guard.ctx, &rec.timelineTrace, b.deepgram, o)
+	// A refusal or an interrupt during the analysis decides the run too, and the kept record
+	// says so: -score of it must not pass what the live run did not.
 	if err := guard.stop(); err != nil {
-		kept()
-		return unknown("%v", err)
+		return stopUnknown(err.Error())
 	}
 	if ctx.Err() != nil {
-		kept()
-		return unknown("interrupted")
+		return stopUnknown("interrupted")
+	}
+	if err := rec.finishEnd(rec.stopped); err != nil {
+		report.verdict = fmt.Sprintf("UNKNOWN: %s could not be written final: %v", timelineEndFile, err)
 	}
 	return printTimeline(report, stdout, kept)
 }
@@ -880,7 +890,8 @@ type timelineQuestionLine struct {
 // run or its run-end.json. dir holds primary.pcm. noQuestions is set for a kept run with no
 // questions.jsonl, whose answers' starts are not known; clockUnchecked for one with no
 // adapter-clock.json, whose adapter's count nothing checked; endUnchecked for one with no
-// run-end.json, whose end nothing recorded.
+// run-end.json, whose end nothing recorded; endUnfinished for one whose run-end.json is not
+// final, whose live run stopped before it could record how it ended.
 type timelineTrace struct {
 	dir            string
 	n              int64
@@ -893,18 +904,21 @@ type timelineTrace struct {
 	noQuestions    bool
 	clockUnchecked bool
 	endUnchecked   bool
+	endUnfinished  bool
 }
 
 // timelineRecorder keeps what the session's Trace gives: the primary stream, counted by the
 // instrument itself, in primary.pcm, and the transcript deltas in transcript.jsonl, under its
 // directory; with when each question began and each SpeechEnded came on that count, which it
-// writes to questions.jsonl when it closes.
+// writes to questions.jsonl when it closes. endHeld leaves run-end.json provisional at close,
+// for a run whose status reads go on after it (holdEnd, finishEnd).
 type timelineRecorder struct {
 	timelineTrace
 	changed chan struct{} // signalled at each audio delta
 
 	mu       sync.Mutex
 	closed   bool
+	endHeld  bool
 	pcmFile  *os.File
 	pcm      *bufio.Writer
 	fragFile *os.File
@@ -1044,6 +1058,25 @@ func (r *timelineRecorder) setStopped(why string) {
 	r.stopped = why
 }
 
+// holdEnd makes close write run-end.json provisional (not final): the run's status reads go on
+// past close, through the analysis, and finishEnd writes the record final once they are over.
+// A run that never gets there, killed during its analysis, leaves it provisional, and -score of
+// it reads UNKNOWN.
+func (r *timelineRecorder) holdEnd() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.endHeld = true
+}
+
+// finishEnd writes run-end.json final, with why the run ended as the live run reports it ("" for
+// a normal end).
+func (r *timelineRecorder) finishEnd(why string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopped = why
+	return writeTimelineEnd(r.dir, why, true)
+}
+
 // count is the stream's count now.
 func (r *timelineRecorder) count() int64 {
 	r.mu.Lock()
@@ -1121,7 +1154,7 @@ func (r *timelineRecorder) close() error {
 	r.keep(0, r.fragFile.Close())
 	r.keep(0, writeTimelineQuestions(r.dir, r.questions))
 	r.keep(0, writeTimelineClock(r.dir, r.clockFault))
-	r.keep(0, writeTimelineEnd(r.dir, r.stopped))
+	r.keep(0, writeTimelineEnd(r.dir, r.stopped, !r.endHeld))
 	return r.writeErr
 }
 
@@ -1144,14 +1177,17 @@ func writeTimelineClock(dir, fault string) error {
 // timelineEndLine is run-end.json: why the live run stopped before its questions were done ("" when
 // it did not): the recorder leaving pause, an interrupt, a session that would not open, or a short
 // end (the session ending; timelineUnanswered questions in a row with no answer). The kept files
-// cannot show it: a run cut short looks like a shorter run.
+// cannot show it: a run cut short looks like a shorter run. Final is set once nothing more can
+// change how the run ended: its last status read and interrupt check are over.
 type timelineEndLine struct {
 	Stopped *string `json:"stopped"`
+	Final   bool    `json:"final"`
 }
 
-// writeTimelineEnd writes run-end.json with why the live run stopped early, "" for a normal end.
-func writeTimelineEnd(dir, stopped string) error {
-	data, err := json.Marshal(timelineEndLine{Stopped: &stopped})
+// writeTimelineEnd writes run-end.json with why the live run stopped early, "" for a normal end,
+// final or provisional.
+func writeTimelineEnd(dir, stopped string, final bool) error {
+	data, err := json.Marshal(timelineEndLine{Stopped: &stopped, Final: final})
 	if err != nil {
 		return err
 	}
@@ -1281,7 +1317,7 @@ func loadTimelineTrace(dir string) (*timelineTrace, error) {
 		if err := json.Unmarshal(data, &end); err != nil || end.Stopped == nil {
 			return nil, keptErrorf("%s holds no stop reason, not even \"\": %s", timelineEndFile, bytes.TrimSpace(data))
 		}
-		tr.stopped = *end.Stopped
+		tr.stopped, tr.endUnfinished = *end.Stopped, !end.Final
 	}
 	for _, sp := range timelineSpeeches(tr.deltas) {
 		tr.speechEnds = append(tr.speechEnds, sp.out.end)
@@ -1699,6 +1735,8 @@ func timelineVerdict(tr *timelineTrace, scored []timelineScored, tallies map[str
 		return fmt.Sprintf("UNKNOWN: the kept run holds no %s, the live run's check that the adapter counted the primary stream as the instrument did; every window rests on those counts", timelineClockFile)
 	case tr.endUnchecked:
 		return fmt.Sprintf("UNKNOWN: the kept run holds no %s, which says whether the live run stopped before its questions were done", timelineEndFile)
+	case tr.endUnfinished:
+		return fmt.Sprintf("UNKNOWN: the kept run's %s is not final: the live run stopped before its last status read and interrupt check, so how it ended is not known", timelineEndFile)
 	case outside != "" && insertRan:
 		return "FAIL: " + outside
 	case len(short) > 0:

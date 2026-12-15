@@ -1839,9 +1839,11 @@ the recorder's transcription provider with its key.
    Deepgram's answers (`deepgram-regions.json`), each measured word's window (`windows.jsonl`),
    the run's check that GPT-Live's adapter counted the stream as the command did
    (`adapter-clock.json`) and why the run stopped before its questions were done, if it did
-   (`run-end.json`), and deletes them at the end unless `-keep` is given. Three questions in a row
-   with no answer within 30 s, the last three of `-once` included, a session that ends, or the
-   recorder leaving pause stop it early, UNKNOWN; Ctrl-C stops it too.
+   (`run-end.json`, marked final only once its last status read and interrupt check are over,
+   after the transcription), and deletes them at the end unless `-keep` is given. Three
+   questions in a row with no answer within 30 s, the last three of `-once` included, a session
+   that ends, or the recorder leaving pause, during the session or the transcription, stop it
+   early, UNKNOWN; Ctrl-C stops it too.
 3. Score a kept run again, with the same `systemd-run` line and this command in place of the
    last line:
 
@@ -1854,8 +1856,9 @@ the recorder's transcription provider with its key.
    file then) and for control (b), prints the same report and verdict, and writes
    `windows.jsonl` again. It keeps what the live run saw that the kept files cannot show: a fault
    in `adapter-clock.json` FAILs the run again, a reason in `run-end.json` makes it UNKNOWN again,
-   and a kept directory with no `adapter-clock.json` or no `run-end.json` reads UNKNOWN, since
-   every window rests on the adapter's counts and a run cut short looks like a shorter run. A kept
+   and a kept directory with no `adapter-clock.json`, no `run-end.json`, or a `run-end.json` not
+   marked final (a run killed before it ended) reads UNKNOWN, since every window rests on the
+   adapter's counts and a run cut short looks like a shorter run. A kept
    directory with no `questions.jsonl`, from before the kinds, is one `list` question; its report
    leaves out what needs to know where each answer starts.
 4. Read the report. Each word Deepgram hears is matched to the transcript by its text alone. A
