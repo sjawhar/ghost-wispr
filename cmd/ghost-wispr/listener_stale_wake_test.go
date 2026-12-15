@@ -24,13 +24,17 @@ import (
 
 // staleCapture is the listener's capture. The first stream's first read,
 // when the rig holds it, blocks until release and then returns its frame:
-// the phrase, or failRead's error. Every other read returns 10 ms of silence.
+// the phrase, or failRead's error; with failRead and no hold, it fails at
+// once. Every other read returns 10 ms of silence.
 type staleCapture struct {
 	r     *staleRig
 	first bool
 }
 
 func (c staleCapture) Read(pcm []int16) (int, error) {
+	if c.first && c.r.failRead && !c.r.holdRead {
+		return 0, errors.New("the capture failed")
+	}
 	if c.first && c.r.holdRead {
 		c.r.once.Do(func() {
 			close(c.r.reading)
@@ -59,7 +63,9 @@ func (staleCapture) Close() error { return nil }
 
 // holdSpotter is stage 1 on phraseSample. When the rig holds stage 1, its
 // first hit blocks until release: the listener has read the phrase and is
-// deciding about it.
+// deciding about it. When the rig holds the reset, the first reset blocks
+// until release: the listener has closed its stream and has not yet
+// reported what came of it.
 type holdSpotter struct{ r *staleRig }
 
 func (s holdSpotter) Accept(samples []float32) bool {
@@ -73,7 +79,14 @@ func (s holdSpotter) Accept(samples []float32) bool {
 	return hit
 }
 
-func (holdSpotter) Reset() {}
+func (s holdSpotter) Reset() {
+	if s.r.holdReset {
+		s.r.once.Do(func() {
+			close(s.r.reading)
+			<-s.r.release
+		})
+	}
+}
 func (holdSpotter) Close() {}
 
 type staleRig struct {
@@ -82,13 +95,15 @@ type staleRig struct {
 	store    *lockedPauseStore
 	// holdRead blocks the first read; holdHit blocks stage 1's first hit.
 	holdRead, holdHit bool
-	failRead          bool // the held read fails instead of giving the phrase
+	failRead          bool // the first read fails instead of giving the phrase
 	once              sync.Once
 	reading, release  chan struct{}
 	phraseSent        atomic.Bool
 	opens             atomic.Int32
 	done              chan struct{}
 	cancel            context.CancelFunc
+	// holdReset blocks the listener's first reset (holdSpotter.Reset).
+	holdReset bool
 	// ready is whether the listener can run (the Jabra attached, the setting
 	// on); a test turns it off to end the stretch as a detach does.
 	ready atomic.Bool
@@ -115,7 +130,7 @@ func startStaleRig(t *testing.T, holdRead, holdHit, failRead bool, setup ...func
 	device := newCaptureDevice(r.gate.inClosedState)
 	device.attach(func(bool) error { return nil })
 	r.controls = newPersistentControls(r.store, r.gate.Pause, r.gate, nil)
-	r.controls.useListener(r.gate, func() {}, r.ready.Load, device.closeListener)
+	r.controls.useListener(r.gate, func() {}, r.ready.Load, device)
 	if err := r.controls.Pause(); err != nil {
 		t.Fatal(err)
 	}
@@ -164,13 +179,13 @@ func (r *staleRig) releaseOnce() {
 	}
 }
 
-// held waits for the held read or stage-1 hit.
+// held waits for the held read, stage-1 hit or reset.
 func (r *staleRig) held(t *testing.T) {
 	t.Helper()
 	select {
 	case <-r.reading:
 	case <-time.After(testWait):
-		t.Fatal("the listener did not reach the held read or stage-1 hit")
+		t.Fatal("the listener did not reach the held read, stage-1 hit or reset")
 	}
 }
 
@@ -218,34 +233,50 @@ func (r *staleRig) saved() string {
 
 // TestAPhraseFromAnEndedStretchResumesNothing fails if the start phrase, read
 // or decoded in a stretch of listening, resumes recording once that stretch
-// has ended: closed by POST /api/close while the listener's read blocks
-// (review of #123), closed while stage 1 decides about the phrase, or closed
-// and followed by a new stretch of listening, which a check that the unit is
-// listening cannot tell from the old one. Control: with no change of state,
-// the same phrase resumes, so the rig hears it.
+// has ended: closed by POST /api/close asked for while the listener's read
+// blocks (review of #123), which returns once the read has (a move out of
+// listening waits for a read under way, captureDevice.leaveListening),
+// closed while stage 1 decides about the phrase, or closed and followed by a
+// new stretch of listening, which a check that the unit is listening cannot
+// tell from the old one. Control: with no change of state, the same phrase
+// resumes, so the rig hears it.
 func TestAPhraseFromAnEndedStretchResumesNothing(t *testing.T) {
 	runParallel(t)
+	closeMic := func(t *testing.T, r *staleRig) func() {
+		if err := r.controls.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	}
 	for _, tc := range []struct {
 		name              string
 		holdRead, holdHit bool
-		change            func(t *testing.T, r *staleRig)
-		want              micState
+		// change changes the state while the listener is held; what it
+		// returns, if anything, runs once the listener is let go.
+		change func(t *testing.T, r *staleRig) func()
+		want   micState
 	}{
-		{"a close during the read", true, false, func(t *testing.T, r *staleRig) {
-			if err := r.controls.Close(); err != nil {
-				t.Fatal(err)
+		{"a close asked for during the read", true, false, func(t *testing.T, r *staleRig) func() {
+			pauses := r.gate.pauseCount()
+			closed := make(chan error, 1)
+			go func() { closed <- r.controls.Close() }()
+			waitForStates(t, "the close to be asked for", func() bool { return r.gate.pauseCount() > pauses })
+			return func() {
+				select {
+				case err := <-closed:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(testWait):
+					t.Fatal("the close did not return once the read had")
+				}
 			}
 		}, micClosed},
-		{"a close while stage 1 decides", false, true, func(t *testing.T, r *staleRig) {
-			if err := r.controls.Close(); err != nil {
-				t.Fatal(err)
-			}
-		}, micClosed},
-		{"a close and a new stretch while stage 1 decides", false, true, func(t *testing.T, r *staleRig) {
-			if err := r.controls.Close(); err != nil {
-				t.Fatal(err)
-			}
+		{"a close while stage 1 decides", false, true, closeMic, micClosed},
+		{"a close and a new stretch while stage 1 decides", false, true, func(t *testing.T, r *staleRig) func() {
+			closeMic(t, r)
 			r.newStretch(t)
+			return nil
 		}, micListening},
 		{"control: no change during the read", true, false, nil, micRecording},
 		{"control: no change while stage 1 decides", false, true, nil, micRecording},
@@ -253,11 +284,16 @@ func TestAPhraseFromAnEndedStretchResumesNothing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := startStaleRig(t, tc.holdRead, tc.holdHit, false)
 			r.held(t)
+			var changed func()
 			if tc.change != nil {
-				tc.change(t, r)
+				changed = tc.change(t, r)
 			}
 			before := r.saved()
 			r.releaseOnce()
+			if changed != nil {
+				changed()
+				before = r.saved()
+			}
 			if tc.want == micRecording {
 				r.reaches(t, micRecording, "the phrase with no change of state")
 				if r.checks.Load() == 0 {
@@ -284,12 +320,15 @@ func TestAPhraseFromAnEndedStretchResumesNothing(t *testing.T) {
 
 // TestAFailureFromAnEndedStretchClosesNothing fails if the listener's read
 // failure from a stretch of listening that has ended closes the stretch that
-// followed it. Control: with no change of state, the failure closes the
-// microphone, since nothing listens.
+// followed it. A move out of listening waits for a read under way
+// (captureDevice.leaveListening), so the stretch ends, and the next begins,
+// after the failed read has returned: here as the listener closes the failed
+// stream, before it reports the failure. Control: with no change of state,
+// the failure closes the microphone, since nothing listens.
 func TestAFailureFromAnEndedStretchClosesNothing(t *testing.T) {
 	runParallel(t)
-	t.Run("a close and a new stretch during the read", func(t *testing.T) {
-		r := startStaleRig(t, true, false, true)
+	t.Run("a close and a new stretch before the read's failure is reported", func(t *testing.T) {
+		r := startStaleRig(t, false, false, true, func(r *staleRig) { r.holdReset = true })
 		r.held(t)
 		if err := r.controls.Close(); err != nil {
 			t.Fatal(err)

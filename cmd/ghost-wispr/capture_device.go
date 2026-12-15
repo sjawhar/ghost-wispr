@@ -58,6 +58,15 @@ const jabraLightSettle = 20 * time.Millisecond
 // person's tap (ownOperationAt). The close of a playback stream, and the
 // listener's opens and closes, are among those operations.
 type captureDevice struct {
+	// readMu is held through each read of the paused listener's stream, its
+	// registration and its close, and each move out of listening
+	// (leaveListening): no read of the stream runs while the unit leaves
+	// listening, and none begins once it has left. It comes before mu.
+	readMu sync.Mutex
+	// listener is the paused listener's stream from its open (openListener)
+	// until its close; guarded by readMu.
+	listener *listenerStream
+
 	muted   func() bool
 	op      sync.Mutex    // held through each capture operation and each light write
 	lightMu sync.Mutex    // held through each light write, and while a playback stream counts itself open
@@ -188,7 +197,10 @@ func (d *captureDevice) setListener(stop func()) {
 // and waits until it has. Every recording microphone open, the wait before
 // one (prepareLightForOpen) and every PortAudio scan call it first: an ALSA
 // stream still open would make the scan miss the Jabra, and the recording
-// microphone may open only once the listener's has closed.
+// microphone may open only once the listener's has closed. An open of the
+// listener's still under way does not count as open yet: it holds the
+// operation lock until it ends, and closes its stream itself if the listener
+// is no longer wanted by then (openListener).
 func (d *captureDevice) closeListener() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -202,31 +214,77 @@ func (d *captureDevice) closeListener() {
 
 // openListener runs open, which opens the paused listener's capture stream,
 // as one operation, once want holds and the recording microphone's stream is
-// closed, also one a close could not release (audio.ErrMicStillReading);
-// otherwise it opens nothing and returns local.ErrNotNow. It writes the light
-// first, then waits for it to settle, as openStream does: the ring shows
-// unmuted while the listener listens, and cannot change while its stream is
-// open.
-func (d *captureDevice) openListener(want func() bool, open func() error) error {
+// closed, also one a close could not release (audio.ErrMicStillReading), and
+// returns the stream; otherwise it opens nothing and returns local.ErrNotNow.
+// It writes the light first, then waits for it to settle, as openStream does:
+// the ring shows unmuted while the listener listens, and cannot change while
+// its stream is open.
+//
+// A move out of listening wins over the open (INFRA-1027). want is read again
+// once the light has settled, so a move during the settle opens nothing, and
+// once the stream is open and counted open, under readMu: a stream that opened
+// as the unit left listening is closed at once, before anything reads it, and
+// a closeListener that finds it counted open waits for that close; a stream
+// still wanted is registered, so the next move out of listening closes it
+// (leaveListening). The light is checked again after each refusal and after a
+// failed open: the light was written for listening, and no stream's close
+// writes it now.
+func (d *captureDevice) openListener(want func() bool, open func() (local.Capture, error)) (local.Capture, error) {
 	d.op.Lock()
 	defer d.unlockOp()
 	d.mu.Lock()
 	recording := d.open
 	d.mu.Unlock()
 	if recording || !want() {
-		return local.ErrNotNow
+		return nil, local.ErrNotNow
 	}
 	d.begin()
 	defer d.end()
 	d.writeLight()
 	d.settleLight()
-	if err := open(); err != nil {
-		return err
+	if !want() {
+		d.syncLight() // the light may show listening; unlockOp writes it for the state now
+		return nil, local.ErrNotNow
 	}
+	capture, err := open()
+	if err != nil {
+		d.syncLight()
+		return nil, err
+	}
+	stream := &listenerStream{capture: capture, device: d, want: want}
+	d.readMu.Lock()
+	defer d.readMu.Unlock()
 	d.mu.Lock()
 	d.listening = true
 	d.mu.Unlock()
-	return nil
+	if !want() {
+		if err := stream.closeLocked(); err != nil {
+			slog.Warn("paused listener: close the capture", "error", err)
+		}
+		return nil, local.ErrNotNow
+	}
+	d.listener = stream
+	return stream, nil
+}
+
+// leaveListening runs leave, which moves the unit out of listening and
+// reports whether it did, while no read of the paused listener's stream runs,
+// then closes that stream if the listener no longer wants it, and reports
+// leave's result. A read under way, at most one ALSA period
+// (audio.ALSACapturePeriod), runs to its end first: once leaveListening
+// returns, no read of the stream has run in the state the unit moved to, none
+// can begin, and the stream is closed (INFRA-1027). leave runs under readMu,
+// so it must not wait for a read of the stream, nor for its close.
+func (d *captureDevice) leaveListening(leave func() bool) bool {
+	d.readMu.Lock()
+	defer d.readMu.Unlock()
+	moved := leave()
+	if s := d.listener; s != nil && !s.want() {
+		if err := s.closeLocked(); err != nil {
+			slog.Warn("paused listener: close the capture", "error", err)
+		}
+	}
+	return moved
 }
 
 // closeListenerStream runs closeFn, which closes the paused listener's
@@ -244,6 +302,50 @@ func (d *captureDevice) closeListenerStream(closeFn func() error) error {
 	d.end()
 	d.syncLight()
 	return err
+}
+
+// listenerStream is the paused listener's stream, which reads its capture
+// only while it is open, and whose close the capture device counts, so a
+// recording microphone waiting in closeListener goes on. Its reads and its
+// close hold the device's readMu, so a move out of listening, which closes
+// it, never comes during a read (leaveListening).
+type listenerStream struct {
+	capture local.Capture
+	device  *captureDevice
+	// want reports whether the listener still wants the stream.
+	want func() bool
+	// closed is set once the stream is closed; guarded by device.readMu.
+	closed bool
+}
+
+// Read reads the capture, unless the stream is closed, as by a move out of
+// listening: it then reads nothing and returns local.ErrNotNow.
+func (s *listenerStream) Read(pcm []int16) (int, error) {
+	s.device.readMu.Lock()
+	defer s.device.readMu.Unlock()
+	if s.closed {
+		return 0, local.ErrNotNow
+	}
+	return s.capture.Read(pcm)
+}
+
+// Close closes the stream, unless it is closed already.
+func (s *listenerStream) Close() error {
+	s.device.readMu.Lock()
+	defer s.device.readMu.Unlock()
+	return s.closeLocked()
+}
+
+// closeLocked closes the stream once. The caller holds device.readMu.
+func (s *listenerStream) closeLocked() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.device.listener == s {
+		s.device.listener = nil
+	}
+	return s.device.closeListenerStream(s.capture.Close)
 }
 
 // playbackOpening counts a speaker playback stream as open, once any light

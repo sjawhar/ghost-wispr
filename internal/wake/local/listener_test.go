@@ -24,12 +24,14 @@ const testWait = 5 * time.Second
 // test sends on reads, or a buffer of silence once a period passes. A
 // blocking capture never returns silence, and tells entered each time a Read
 // begins, so a test can change the unit's state while a read is under way.
+// Once a test sets err, each Read returns it.
 type fakeCapture struct {
 	reads    chan []int16
 	closed   chan struct{}
 	once     sync.Once
 	blocking bool
 	entered  chan struct{}
+	err      atomic.Pointer[error]
 }
 
 func newFakeCapture(blocking bool) *fakeCapture {
@@ -37,6 +39,9 @@ func newFakeCapture(blocking bool) *fakeCapture {
 }
 
 func (c *fakeCapture) Read(pcm []int16) (int, error) {
+	if err := c.err.Load(); err != nil {
+		return 0, *err
+	}
 	var period <-chan time.Time
 	if c.blocking {
 		select {
@@ -314,6 +319,44 @@ func TestAFailedCaptureIsReported(t *testing.T) {
 		}
 	case <-time.After(testWait):
 		t.Fatal("a capture that will not open was not reported")
+	}
+}
+
+// TestAStreamTheUnitStoppedEndsWithNoFailure fails if a read that returns
+// ErrNotNow, as the capture device's does once the unit has left listening,
+// is reported as a failure, which closes the microphone of the stretch it is
+// reported in, or if it leaves the stream open. Control: any other read
+// error is reported.
+func TestAStreamTheUnitStoppedEndsWithNoFailure(t *testing.T) {
+	for _, readErr := range []error{ErrNotNow, errors.New("ALSA capture read: No such device")} {
+		t.Run(readErr.Error(), func(t *testing.T) {
+			r := startListenerRig(t, nil)
+			r.want.Store(true)
+			c := r.opened(t)
+			c.err.Store(&readErr)
+			if !errors.Is(readErr, ErrNotNow) {
+				select {
+				case err := <-r.failures:
+					if !errors.Is(err, readErr) {
+						t.Fatalf("reported %v, want the read's error", err)
+					}
+				case <-time.After(testWait):
+					t.Fatal("control: a read that failed was not reported")
+				}
+				return
+			}
+			// The unit still wants the listener here, so it opens again once
+			// the stopped stream has ended.
+			next := r.opened(t)
+			if next == c || !c.isClosed() {
+				t.Fatalf("the stopped stream is still the listener's (%t), or still open (%t)", next == c, !c.isClosed())
+			}
+			select {
+			case err := <-r.failures:
+				t.Fatalf("the stopped stream was reported as a failure: %v", err)
+			default:
+			}
+		})
 	}
 }
 

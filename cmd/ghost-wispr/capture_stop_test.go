@@ -349,7 +349,7 @@ func TestAShutdownKeepsAnAcceptedResumesSavedState(t *testing.T) {
 				hardware := &hardwareControl{light: &reconnectingLight{light: &pluggableLight{present: true}, warnings: newWarningsRegistry()}}
 				controls := newPersistentControls(store, capture.Pause, capture, nil)
 				if from == micListening {
-					controls.useListener(capture, func() {}, func() bool { return true }, func() {})
+					controls.useListener(capture, func() {}, func() bool { return true }, newCaptureDevice(capture.inClosedState))
 				}
 				wirePauseControls(&server.ControlHooks{}, controls, capture, hardware, newWarningsRegistry())
 				var refusals atomic.Int32

@@ -16,6 +16,7 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/jabra"
 	"github.com/sjawhar/ghost-wispr/internal/server"
+	"github.com/sjawhar/ghost-wispr/internal/wake/local"
 )
 
 // Linux input-event-codes.h values the fake decodes and encodes on its own,
@@ -140,6 +141,10 @@ type jabraRig struct {
 	connectErr error
 	// checkEvery is how often the button compares the light with the pause.
 	checkEvery time.Duration
+	// listener is the paused listener's stream openListener opened, and
+	// listenerOpen whether its capture is open.
+	listener     local.Capture
+	listenerOpen atomic.Bool
 }
 
 // newJabraRig builds the Jabra mute button's surroundings: capture, its
@@ -165,23 +170,29 @@ func newJabraRig(paused bool) *jabraRig {
 // useListening gives the rig's controls the three states, with a listener
 // that can always run: a pause goes to listening.
 func (r *jabraRig) useListening() {
-	r.persistent.useListener(r.capture, func() {}, func() bool { return true }, r.device.closeListener)
+	r.persistent.useListener(r.capture, func() {}, func() bool { return true }, r.device)
 }
 
 // openListener opens the paused listener's stream through the rig's capture
 // device, as the listener does in listening.
 func (r *jabraRig) openListener(t *testing.T) {
 	t.Helper()
-	if err := r.device.openListener(func() bool { return r.capture.micState() == micListening }, func() error { return nil }); err != nil {
+	open := func() (local.Capture, error) {
+		r.listenerOpen.Store(true)
+		return flagCapture{&r.listenerOpen}, nil
+	}
+	stream, err := r.device.openListener(func() bool { return r.capture.micState() == micListening }, open)
+	if err != nil {
 		t.Fatal(err)
 	}
+	r.listener = stream
 }
 
 // closeListener closes the listener's stream, as the listener does when the
-// unit leaves listening.
+// unit leaves listening, unless the move out of listening closed it already.
 func (r *jabraRig) closeListener(t *testing.T) {
 	t.Helper()
-	if err := r.device.closeListenerStream(func() error { return nil }); err != nil {
+	if err := r.listener.Close(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -295,7 +306,7 @@ func TestJabraPressTogglesCaptureAndTheLight(t *testing.T) {
 			device.press(t)
 			if from == micListening {
 				wait("the press to close the microphone", rig.capture.inClosedState)
-				if device.shows() {
+				if device.shows() && rig.listenerOpen.Load() {
 					t.Fatal("the ring changed while the listener's stream was open")
 				}
 				rig.closeListener(t) // the listener leaves at once

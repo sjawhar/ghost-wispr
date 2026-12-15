@@ -424,8 +424,12 @@ func startMicStatesRig(t *testing.T, opts statesOptions) *micStatesRig {
 			if r.openFails.Load() {
 				return nil, errors.New("ALSA: open plughw:CARD=J75,DEV=0 for capture: Device or resource busy")
 			}
-			r.listenerOpen.Store(true)
+			// The note checks the state first, as statesMic's open does:
+			// requireState goes on once it reads listenerOpen, and a step
+			// that closed the unit meanwhile would make a check made after
+			// the flag read an open in listening as one in closed.
 			r.note("listener open")
+			r.listenerOpen.Store(true)
 			return statesCapture{r: r}, nil
 		},
 	})
@@ -591,6 +595,22 @@ func (r *micStatesRig) saved() string {
 	return r.store.values[storage.AppStateCapturePaused]
 }
 
+// requireSaved waits up to testWait for the saved state to read want. A
+// press, a detach or a setting moves the unit on its own goroutine, and saves
+// the state once it has moved: a move out of listening closes the listener's
+// stream first (captureDevice.leaveListening), so the state can show before
+// it is saved.
+func (r *micStatesRig) requireSaved(t *testing.T, want, after string) {
+	t.Helper()
+	deadline := time.Now().Add(testWait)
+	for got := r.saved(); got != want; got = r.saved() {
+		if time.Now().After(deadline) {
+			t.Fatalf("saved %q after %s, want %q", got, after, want)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 // moveTo brings a recording rig to state through the page.
 func (r *micStatesRig) moveTo(t *testing.T, state micState) {
 	t.Helper()
@@ -636,8 +656,8 @@ func TestMicStatesFollowEachControl(t *testing.T) {
 				r.moveTo(t, from)
 				control.do(t, r)
 				r.requireState(t, table[from][i], fmt.Sprintf("%s from %v", control.name, from))
-				if got, want := r.saved(), savedValue(table[from][i]); from != table[from][i] && got != want {
-					t.Fatalf("saved state %q after %s from %v, want %q", got, control.name, from, want)
+				if to := table[from][i]; from != to {
+					r.requireSaved(t, savedValue(to), fmt.Sprintf("%s from %v", control.name, from))
 				}
 			})
 		}
@@ -710,9 +730,7 @@ func TestListenerTurnedOffInListeningCloses(t *testing.T) {
 			}
 			set(false)
 			r.requireState(t, micClosed, setting+" turned off while listening")
-			if got := r.saved(); got != savedClosed {
-				t.Fatalf("saved %q after the setting turned off, want %q", got, savedClosed)
-			}
+			r.requireSaved(t, savedClosed, setting+" turned off")
 			set(true)
 			time.Sleep(100 * time.Millisecond)
 			r.requireState(t, micClosed, setting+" turned on again: the unit stays closed")
@@ -752,9 +770,7 @@ func TestJabraDetachInListeningCloses(t *testing.T) {
 	waitForStates(t, "the Jabra to detach", func() bool { return !r.device.jabraAttached() })
 	r.jabra = nil // gone: the ring is what it must show, ringMuted
 	r.requireState(t, micClosed, "the Jabra's detach while listening")
-	if got := r.saved(); got != savedClosed {
-		t.Fatalf("saved %q after the detach, want %q", got, savedClosed)
-	}
+	r.requireSaved(t, savedClosed, "the detach")
 	// It comes back: the unit stays closed, and its ring shows Muted.
 	r.jabra = newJabraFake()
 	r.jabras <- r.jabra

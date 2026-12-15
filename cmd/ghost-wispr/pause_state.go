@@ -178,10 +178,21 @@ type listenerParts struct {
 	// started, and the Jabra's mute button, which closes the microphone, is
 	// attached. A pause goes to listening only while it can.
 	ready func() bool
-	// stop closes the listener's stream, and waits until it has, before a
-	// resume's light check: the recording microphone opens only after the
-	// listener's has closed.
-	stop func()
+	// device holds the listener's stream (captureDevice).
+	device listenerDevice
+}
+
+// listenerDevice is the capture device's side of the three states.
+type listenerDevice interface {
+	// closeListener closes the listener's stream, and waits until it has,
+	// before a resume's light check: the recording microphone opens only
+	// after the listener's has closed.
+	closeListener()
+	// leaveListening runs leave, a move out of listening, while no read of
+	// the listener's stream runs, then closes the stream if the listener no
+	// longer wants it, and reports leave's result: no read of the stream
+	// runs in the state the unit moved to.
+	leaveListening(leave func() bool) bool
 }
 
 // micLevels is the capture gate's side of the three states.
@@ -216,9 +227,9 @@ func newPersistentControls(store pauseStore, pause func(), gate resumeGate, onSt
 
 // useListener gives the controls the three states: levels moves the gate
 // between them, wake wakes the light after each pause or close, ready says
-// whether the listener can run, and stopListener closes its stream.
-func (c *persistentControls) useListener(levels micLevels, wake func(), ready func() bool, stopListener func()) {
-	c.parts.Store(&listenerParts{levels: levels, wake: wake, ready: ready, stop: stopListener})
+// whether the listener can run, and device holds the listener's stream.
+func (c *persistentControls) useListener(levels micLevels, wake func(), ready func() bool, device listenerDevice) {
+	c.parts.Store(&listenerParts{levels: levels, wake: wake, ready: ready, device: device})
 }
 
 // useTestSessions gives the controls the session manager's test spans: a
@@ -267,12 +278,15 @@ func (c *persistentControls) Pause() error {
 
 // Close moves every state to closed: POST /api/close, the page's "Close
 // microphone", and the Jabra's mute button. It counts as a pause, so it
-// overtakes a resume whose light check runs.
+// overtakes a resume whose light check runs. A listening unit leaves
+// listening first, once a read of the listener's stream under way has ended,
+// and with that stream closed (listenerDevice.leaveListening).
 func (c *persistentControls) Close() error {
 	c.gate.pauseRequested()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if p := c.parts.Load(); p != nil {
+		p.device.leaveListening(p.levels.leaveListening)
 		p.levels.CloseMicrophone()
 		p.wake()
 	} else {
@@ -338,7 +352,7 @@ func (c *persistentControls) resume(prepare func() (resumeTicket, error), test b
 	c.resumes.Add(1)
 	defer c.resumes.Add(-1)
 	if p := c.parts.Load(); p != nil {
-		p.stop()
+		p.device.closeListener()
 	}
 	ticket, err := prepare()
 	if errors.Is(err, errStaleListening) {
@@ -450,7 +464,7 @@ func (c *persistentControls) listenerChanged() error {
 	}
 	ready := p.ready()
 	switch {
-	case !ready && p.levels.leaveListening():
+	case !ready && p.device.leaveListening(p.levels.leaveListening):
 		p.wake()
 		return c.savePause("persist the microphone closed for the listener")
 	case ready && c.restoreListening && p.levels.micState() == micClosed:
@@ -472,7 +486,7 @@ func (c *persistentControls) listenerFailed(stretch uint64) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p := c.parts.Load()
-	if p == nil || !p.levels.leaveListeningIn(stretch) {
+	if p == nil || !p.device.leaveListening(func() bool { return p.levels.leaveListeningIn(stretch) }) {
 		return false, nil
 	}
 	p.wake()

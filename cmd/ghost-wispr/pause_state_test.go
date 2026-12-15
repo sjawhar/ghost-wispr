@@ -227,7 +227,7 @@ func TestStatusSaysWhetherAPauseWouldListen(t *testing.T) {
 		t.Fatalf("no listener: listener_ready = %#v, want false", got)
 	}
 	var ready atomic.Bool
-	controls.useListener(capture, func() {}, ready.Load, func() {})
+	controls.useListener(capture, func() {}, ready.Load, newCaptureDevice(capture.inClosedState))
 	if got := listenerReady(); got != false {
 		t.Fatalf("a listener not ready: listener_ready = %#v, want false", got)
 	}

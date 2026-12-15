@@ -13,12 +13,16 @@ import (
 // Ghost Wispr's own process, never PortAudio, at SampleRate, mono.
 type Capture interface {
 	// Read fills pcm with the next samples, blocking for about one period.
+	// It returns ErrNotNow, having read nothing, once the unit has stopped
+	// the stream, as when it left listening: the listener ends the stream,
+	// as when Want turns false.
 	Read(pcm []int16) (int, error)
 	Close() error
 }
 
-// ErrNotNow is an Open's refusal that is no fault: the unit is not listening
-// any more, or the recording microphone is open. The listener looks again.
+// ErrNotNow is an Open's refusal, or a Read's, that is no fault: the unit is
+// not listening any more, or the recording microphone is open. The listener
+// looks again.
 var ErrNotNow = errors.New("the paused listener may not open now")
 
 // ListenerConfig is what the listener needs from the unit. Each entry into the
@@ -150,6 +154,9 @@ func (l *Listener) listen(ctx context.Context, capture Capture, stretch uint64) 
 	l.mu.Unlock()
 	for ctx.Err() == nil && !l.interrupted.Load() && l.inStretch(stretch) {
 		n, err := capture.Read(l.buf)
+		if errors.Is(err, ErrNotNow) {
+			return false, nil
+		}
 		if err != nil {
 			return false, err
 		}

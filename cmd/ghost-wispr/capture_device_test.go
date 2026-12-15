@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/jabra"
+	"github.com/sjawhar/ghost-wispr/internal/wake/local"
 )
 
 // TestALightCheckWhileTheDeviceIsBusyIsNotLost fails if a light check that
@@ -282,10 +283,12 @@ func TestEveryCaptureOperationClosesTheListenerFirst(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newCaptureDevice(func() bool { return false })
 			var open atomic.Bool
+			var stream local.Capture
 			d.setListener(func() {
-				go func() { _ = d.closeListenerStream(func() error { open.Store(false); return nil }) }()
+				go func() { _ = stream.Close() }()
 			})
-			if err := d.openListener(func() bool { return true }, func() error { open.Store(true); return nil }); err != nil {
+			stream, err := d.openListener(func() bool { return true }, func() (local.Capture, error) { open.Store(true); return flagCapture{&open}, nil })
+			if err != nil {
 				t.Fatal(err)
 			}
 			ran := false
@@ -308,16 +311,27 @@ func TestEveryCaptureOperationClosesTheListenerFirst(t *testing.T) {
 		if err := d.openStream(func() (bool, error) { return true, nil }); err != nil {
 			t.Fatal(err)
 		}
-		opened := false
-		err := d.openListener(func() bool { return true }, func() error { opened = true; return nil })
-		if opened || err == nil {
-			t.Fatalf("the listener opened (%t, %v) with the recording microphone's stream open", opened, err)
+		var opened atomic.Bool
+		_, err := d.openListener(func() bool { return true }, func() (local.Capture, error) { opened.Store(true); return flagCapture{&opened}, nil })
+		if opened.Load() || err == nil {
+			t.Fatalf("the listener opened (%t, %v) with the recording microphone's stream open", opened.Load(), err)
 		}
 		if err := d.closeStream(func() error { return nil }); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.openListener(func() bool { return true }, func() error { opened = true; return nil }); err != nil || !opened {
+		if _, err := d.openListener(func() bool { return true }, func() (local.Capture, error) { opened.Store(true); return flagCapture{&opened}, nil }); err != nil || !opened.Load() {
 			t.Fatalf("control: the listener did not open once the recording microphone closed (%v)", err)
 		}
 	})
+}
+
+// flagCapture is a listener capture that clears open when it closes. It
+// reads nothing.
+type flagCapture struct{ open *atomic.Bool }
+
+func (flagCapture) Read([]int16) (int, error) { return 0, io.EOF }
+
+func (c flagCapture) Close() error {
+	c.open.Store(false)
+	return nil
 }

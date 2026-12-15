@@ -79,7 +79,7 @@ func startPausedListener(ctx context.Context, cfgStore *config.Store, u *pausedL
 	var configured, started atomic.Bool
 	configured.Store(listenerOn(&cfg))
 	ready := func() bool { return configured.Load() && started.Load() && u.device.jabraAttached() }
-	u.controls.useListener(u.capture, u.wake, ready, u.device.closeListener)
+	u.controls.useListener(u.capture, u.wake, ready, u.device)
 	if u.restored == micListening && listenerOn(&cfg) {
 		u.controls.armRestoredListening()
 	}
@@ -128,23 +128,29 @@ func runPausedListener(ctx context.Context, u *pausedListenerUnit, started *atom
 		return
 	}
 	defer detector.Close()
-	listener := local.NewListener(detector, local.ListenerConfig{
+	listener := local.NewListener(detector, pausedListenerConfig(u))
+	u.device.setListener(listener.Interrupt)
+	started.Store(true)
+	changed()
+	listener.Run(ctx)
+}
+
+// pausedListenerConfig is the paused listener's link to the unit: it opens its
+// stream through the capture device, listens while the controls want it, and
+// resumes, or closes the microphone, through them.
+func pausedListenerConfig(u *pausedListenerUnit) local.ListenerConfig {
+	return local.ListenerConfig{
 		Open: func(stretch uint64) (local.Capture, error) {
-			var capture local.Capture
 			inStretch := func() bool {
 				current, wanted := u.controls.listenerWanted()
 				return wanted && current == stretch
 			}
-			err := u.device.openListener(inStretch, func() error {
-				var err error
-				capture, err = u.openCapture()
-				return err
-			})
+			capture, err := u.device.openListener(inStretch, u.openCapture)
 			if err != nil {
 				return nil, err
 			}
 			u.warnings.Clear(pausedListenerWarningKey)
-			return listenerStream{capture: capture, device: u.device}, nil
+			return capture, nil
 		},
 		Want: u.controls.listenerWanted,
 		// The phrase resumes as POST /api/resume does, so the light is
@@ -173,20 +179,5 @@ func runPausedListener(ctx context.Context, u *pausedListenerUnit, started *atom
 				slog.Warn("paused listener", "error", err)
 			}
 		},
-	})
-	u.device.setListener(listener.Interrupt)
-	started.Store(true)
-	changed()
-	listener.Run(ctx)
+	}
 }
-
-// listenerStream is the listener's capture, whose close the capture device
-// counts, so a recording microphone waiting in closeListener goes on.
-type listenerStream struct {
-	capture local.Capture
-	device  *captureDevice
-}
-
-func (s listenerStream) Read(pcm []int16) (int, error) { return s.capture.Read(pcm) }
-
-func (s listenerStream) Close() error { return s.device.closeListenerStream(s.capture.Close) }
