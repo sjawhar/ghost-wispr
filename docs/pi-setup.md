@@ -1774,137 +1774,146 @@ steps on the Pi as `ghost-wispr`, outside meetings, with no session active.
 
 ## Measure GPT-Live's word timing
 
-`ghost-wispr measure gptlive-timeline` measures where GPT-Live's words play in the audio stream it
-sends, against the transcript times it gives them (`start_ms`, `end_ms`): the bounds that decide
-when the voice record calls a GPT-Live word heard (dispatch://INFRA-4592, slice S2). Run it on the
-Pi as `ghost-wispr`, outside meetings, with the unit paused and no session active. It refuses
-otherwise. It reads `/api/status` again every 5 s from before it opens the session until it prints
-its report, the session's opening and the transcription included, and stops, closing its session,
-once that changes; a read still under way when the session ends counts, and one more read comes
-before any audio goes to `whisper-1`. It opens one GPT-Live session as voice B does (the provider
-and credential of `voice.gptlive.model`, and `voice.backend_model`), with no functions. Its
-speaker is ALSA's `null` PCM, so nothing plays in the room, and its only input is the questions.
-It sends GPT-Live's own answers, and nothing of the room, to OpenAI's `whisper-1` for their word
-times, with the same credential.
+`ghost-wispr measure gptlive-timeline` checks the rule that decides when the voice record calls a
+GPT-Live word heard (dispatch://INFRA-4592, slice S2, decisions D18 to D23) against where
+GPT-Live's words really play in the audio stream it sends. The rule gives each word a window on
+that stream from two anchors: the answer's first loud audio against the transcript's times
+(`start_ms`, `end_ms`), and when the word's text arrived. The command scores each word with the
+rule's own functions, the ones the voice runs (`internal/voice/gptlive/window.go`).
 
-1. Make the questions: WAV files of synthesized speech, as "Inject speech for acceptance" uses, in
-   16 kHz mono 16-bit (`ffmpeg -i IN -ar 16000 -ac 1 -sample_fmt s16 OUT.wav`). Only a word that
-   occurs once in the whole run is measured (step 3), so ask for answers whose words do not
-   repeat: lists of distinct things, each question a different kind of thing, such as
-   "Wispr, name twenty different fruits, one after another." Each starts with "Wispr," (the voice
-   speaks only when called). The command plays them in name order, and from the first again after
-   the last, and a question played twice repeats its answer's words, which are then not measured:
-   make enough that none plays twice. Start with these forty; answer lengths vary, so check the
-   measured duration and the report's repeated-question notes:
+Run it on the Pi as `ghost-wispr`, outside meetings, with the unit paused and no session active.
+It refuses otherwise. It reads `/api/status` again every 5 s from before it opens the session
+until it prints its report, the session's opening and the transcription included, and stops,
+closing its session, once that changes; a read still under way when the session ends counts, and
+one more read comes before any audio goes to Deepgram. It opens one GPT-Live session as voice B
+does (the provider and credential of `voice.gptlive.model`, and `voice.backend_model`), with no
+functions. Its speaker is ALSA's `null` PCM, so nothing plays in the room, and its only input is
+the questions. It sends GPT-Live's own answers, and nothing of the room, to Deepgram's `nova-3`
+for their word times: prerecorded, unpunctuated, out of Deepgram's Model Improvement Program, at
+the recorder's transcription provider with its key.
 
-   ```text
-   Wispr, name twenty different fruits, one after another.
-   Wispr, name twenty different vegetables, one after another.
-   Wispr, name twenty different countries in Africa, one after another.
-   Wispr, name twelve different countries in South America, one after another.
-   Wispr, name twenty different capital cities in Europe, one after another.
-   Wispr, name twenty different musical instruments, one after another.
-   Wispr, name twenty different birds, one after another.
-   Wispr, name twenty different kinds of fish, one after another.
-   Wispr, name twenty different trees, one after another.
-   Wispr, name twenty different flowers, one after another.
-   Wispr, name twenty different chemical elements, one after another.
-   Wispr, name twenty different gemstones, one after another.
-   Wispr, name twenty different dog breeds, one after another.
-   Wispr, name twenty different rivers of the world, one after another.
-   Wispr, name twenty different mountains of the world, one after another.
-   Wispr, name twenty different painters, one after another.
-   Wispr, name twenty different composers of classical music, one after another.
-   Wispr, name twenty different moons in the solar system, one after another.
-   Wispr, name twenty different sports, one after another.
-   Wispr, name twenty different board games, one after another.
-   Wispr, name twenty different kitchen utensils, one after another.
-   Wispr, name twenty different woodworking tools, one after another.
-   Wispr, name twenty different fabrics, one after another.
-   Wispr, name twenty different spices, one after another.
-   Wispr, name twenty different cheeses, one after another.
-   Wispr, name twenty different kinds of bread, one after another.
-   Wispr, name twenty different insects, one after another.
-   Wispr, name twenty different reptiles, one after another.
-   Wispr, name twenty different wild animals of Africa, one after another.
-   Wispr, name twenty different constellations, one after another.
-   Wispr, name twenty different languages, one after another.
-   Wispr, name twenty different states of the United States, one after another.
-   Wispr, name twenty different gods of Greek myth, one after another.
-   Wispr, name twenty different programming languages, one after another.
-   Wispr, name twenty different car makers, one after another.
-   Wispr, name twenty different currencies, one after another.
-   Wispr, name twenty different dances, one after another.
-   Wispr, name twenty different kinds of hat, one after another.
-   Wispr, name twenty different kinds of shoe, one after another.
-   Wispr, name twenty different famous scientists, one after another.
-   ```
+1. Make the questions: WAV files of synthesized speech, as "Inject speech for acceptance" uses
+   (the wake word, then the question), in 16 kHz mono 16-bit
+   (`ffmpeg -i IN -ar 16000 -ac 1 -sample_fmt s16 OUT.wav`). Name each `NNN-<kind>.wav`: the kind
+   is the part of the name after its first `-`, and a name with no `-` is a `list` question. The
+   command plays them in name order, so the names set the order of the kinds.
+   - `list`: "Wispr, name twelve different fruits, one after another." Short nouns, about 10 s
+     apart. A list question plays once the answer before it has had 5 s with no loud frame (a
+     20 ms frame that peaks at 1000 of 32767 or more).
+   - `explain`: sentence answers with long words, such as "Wispr, explain in four sentences how a
+     heat pump moves heat out of a house." Paced as `list`.
+   - `web`: a question GPT-Live must search the web for: it says "one sec", then answers. Paced
+     as `list`.
+   - `back`: a short follow-up, played once the answer before it has had 2 s with no loud frame
+     (the voice's speech closed), so the answers come about 4 s apart. Put each after a `list` or
+     `explain` question. When the answer before it turns loud again while it plays (a pause
+     inside that answer outlasted 2 s), it is recorded as `barge`.
+   - `barge`: 4 s after its answer's first loud frame, the command plays `interrupt.wav`
+     ("Wait, stop.", with no wake word), and the next question waits 5 s with no loud frame
+     after that. A directory with a `barge` question and no `interrupt.wav` is refused (exit 2);
+     `interrupt.wav` is never asked.
 
+   Only a word that occurs once in the whole run is measured (step 4), so ask for answers whose
+   words do not repeat, each question about a different thing, and never the same question
+   twice.
 2. Run it in the directory and with the environment the recorder has, as the speaker labels'
    measurement does:
 
    ```bash
    XDG_RUNTIME_DIR=/run/user/$(id -u) systemd-run --user --wait --pipe --quiet \
      --property=WorkingDirectory=/opt/ghost-wispr --property=EnvironmentFile=/opt/ghost-wispr/.env \
-     /opt/ghost-wispr/ghost-wispr measure gptlive-timeline -questions "$HOME/gptlive-questions"
+     /opt/ghost-wispr/ghost-wispr measure gptlive-timeline -questions "$HOME/gptlive-questions" -once -keep -out "$HOME/gptlive-run/keep"
    ```
 
-   It plays each question into the session in real time, the next once the answer has had 5 s
-   with no loud frame (a 20 ms frame that peaks at 1000 of 32767 or more), until `-minutes` (10)
-   of answer audio, each answer from its first loud frame to its last, are measured. With short
-   answers that takes about 30 minutes, and the transcription a few more. It keeps GPT-Live's
-   stream and its transcript in `-out` (a new temporary directory unless given, mode 0700) and
-   deletes them at the end unless `-keep` is given. Three questions in a row with no answer
-   within 30 s, or a session that ends, stop it early, UNKNOWN; Ctrl-C stops it too.
-3. Read the report. Each word whisper-1 hears is matched to the transcript by its text alone. A
-   word is measured only when its text occurs exactly once in the run's whole transcript and
-   exactly once in all of whisper-1's words for the run: then the two can be nothing but each
-   other, whatever their times, and a word whose audio lies far from its transcript times is
-   still found. The matched pairs, in the transcript's order, must also be in whisper-1's order;
-   when two pairs cross, one of them is a misheard word and nothing tells which, so both are
-   dropped, and the report counts them. Uniqueness is counted over the whole run, not each
-   answer: counting it per answer would need to know which part of the transcript an answer's
-   audio can cover, which is the timing the command measures. Every other word, "the" and any
-   word two answers share, is not measured, and cannot change the verdict even when its audio
-   lies outside the window: the verdict is about the measured words, as a sample of GPT-Live's
-   timing. A word with no `start_ms` or `end_ms` is not measured either. A word GPT-Live's
-   transcript splits across deltas (" raind", "rops,") is one word, from its first delta's
-   `start_ms` to its last's `end_ms`. A word's end offset is where its audio ends less its
-   `end_ms`, and its start offset where its audio starts less its `start_ms`, both counted on the
-   stream GPT-Live sends, every delta of it, never on what the speaker played. For each answer and
-   speech, and across answers, the report gives measured/available counts for the first five,
-   last five, middle and first word after a pause of at least 1,500 ms with no loud frame. It also
-   counts observed pauses in each answer and speech, even when whisper-1 returned no word after
-   one. Available means words whisper-1 returned, including the excluded first word of each
-   region; it does not count words whisper-1 missed. First and last groups overlap when fewer than
-   ten words are available, and the middle excludes both. A group with no available words reads
-   0/0. Observed pauses distinguish 0/0 after a real pause from 0/0 with no qualifying pause.
-   The report also gives the largest end offset and the smallest start offset with medians and 90th
-   percentiles, each half of the session apart, the longest run with no loud frame inside one
-   answer against Z (2 s), each answer the voice split into two speeches, and each question played
-   more than once. It passes
-   when at least 200 words were measured, every end offset is at most `-window-end-ms` (2000)
-   less 300 ms and every start offset at least `-window-start-ms` (600) plus 50 ms. Before the
-   verdict it runs its controls: the same words moved past each bound must fail the same check
-   that passes the run; a copy of one speech with 1 s of zeros inserted after its third word must
-   move whisper-1's later words by 1 s and the earlier ones not at all, comparing only words that
-   occur once in each of its two transcriptions; and a NOTE gives how far a word's time moves when
-   counted on what the speaker got. A control that does not fail, fewer than 200 measured words
-   (the verdict names the count) or a run that stopped early reads UNKNOWN. A word outside the
-   window, or a voice whose count of the stream differs from the command's own, reads FAIL.
+   With `-once` it plays each question once and ends when the last answer has had 5 s with no
+   loud frame. Without it, it plays them again from the first until `-minutes` (10) of answer
+   audio, each answer from its first loud frame to its last, are measured; a question played
+   twice repeats its answer's words, which are then not measured. It keeps in `-out` (a new
+   temporary directory unless given, mode 0700) GPT-Live's stream (`primary.pcm`), its
+   transcript (`transcript.jsonl`), the questions asked (`questions.jsonl`: each one's name,
+   kind, where it started on the stream, and where `interrupt.wav` started in a `barge` answer),
+   Deepgram's answers (`deepgram-regions.json`) and each measured word's window
+   (`windows.jsonl`), and deletes them at the end unless `-keep` is given. Three questions in a
+   row with no answer within 30 s, or a session that ends, stop it early, UNKNOWN; Ctrl-C stops
+   it too.
+3. Score a kept run again, with the same `systemd-run` line and this command in place of the
+   last line:
 
-Post the report on dispatch://INFRA-7459. A PASS is a result on the measured sample, not evidence
-for an uncovered answer or position when choosing B or the window start. The verdict says
-`PASS (sample; ...)` and lists answers or speeches with zero measured words, aggregate position
-groups with zero measured words, and per-answer or per-speech groups that have available words
-but none measured and are covered elsewhere. It also names each answer and speech with an observed
-pause whose following position has no measured word, even if whisper-1 returned no word there or
-another pause in the same answer was measured. When a group is uncovered overall, its other local
-counts are still in the report. Other 0/0 groups are listed in the counts and, when aggregate, in
-the verdict.
-A word end later than 1,700 ms, a start earlier than 650 ms or a quiet run inside one answer longer
-than 1,700 ms moves the window's bounds (B, its start, or Z) before the delivery
-change merges.
+   ```bash
+   /opt/ghost-wispr/ghost-wispr measure gptlive-timeline -score "$HOME/gptlive-run/keep"
+   ```
+
+   `-score` opens no session, reads no `/api/status` and needs no paused recorder. It reads the
+   kept files, asks Deepgram only for what `deepgram-regions.json` does not hold (it writes the
+   file then) and for control (b), prints the same report and verdict, and writes
+   `windows.jsonl` again. A kept directory with no `questions.jsonl`, from before the kinds, is
+   one `list` question; its report leaves out what needs to know where each answer starts.
+4. Read the report. Each word Deepgram hears is matched to the transcript by its text alone. A
+   word is measured only when its text occurs exactly once in the run's whole transcript and
+   exactly once in all of Deepgram's words for the run: then the two can be nothing but each
+   other, whatever their times, and a word whose audio lies far from its transcript times is
+   still found. The matched pairs, in the transcript's order, must also be in Deepgram's order;
+   when two pairs cross, one of them is a misheard word and nothing tells which, so both are
+   dropped, and the report counts them. Every other word, "the" and any word two answers share,
+   is not measured and decides nothing. A word with no `start_ms` or `end_ms` is not measured
+   either. A word GPT-Live's transcript splits across deltas (" raind", "rops,") is one word.
+   Each measured word belongs to the question whose answer holds its audio.
+
+   The rule gives each measured word its window, and decides it as the voice would: unknown when
+   its answer had loud audio in the 300 ms before its first text arrived or no audio within
+   820 ms after it, when the audio ran more than 1,860 ms past the latest text before the word
+   was decided (G-b), when its window holds audio of two of the voice's speeches, or when nothing
+   in its window is loud; else heard. No word is decided before the stream has had 2 s with no
+   loud frame and no text after its window (H2). The voice's holds and drops do not reach this
+   command. For the run and for each kind, the report gives the measured words, those outside
+   their windows and the unknown ones by reason; how long after each word's audio ends its
+   window ends, and its decision with H2 (median, 90th percentile, max, min); and the largest gap
+   from the latest text to a loud frame's end, against G-b's 1,860 ms. For the run it also gives
+   the stream's length, the runs of transcript and their anchors (each run with none, and why),
+   the questions asked and answered and any asked twice, the longest run with no loud frame
+   inside one answer against Z (2 s), each answer the voice split into two speeches, and how
+   many of Deepgram's words were measured at the first five, the last five, the middle and the
+   first word after a pause of at least 1,500 ms of each answer and speech.
+
+   It passes when every kind asked has at least 100 measured words, no measured word lies
+   outside its window, and, but in `barge`, at most 2% of each kind's measured words are
+   unknown. In a `barge` answer the interrupt is meant to make words unknown, so the report
+   counts them and the verdict does not bound them. Before the verdict it runs its controls: the
+   measured word closest to its window's start, and apart the one closest to its window's end,
+   moved 100 ms past that bound must fail the same check that passes the run; and a copy of one
+   speech with 1 s of zeros inserted after its third word must move Deepgram's later words by
+   1 s and the earlier ones not at all, comparing only words that occur once in each of its two
+   transcriptions. A word outside its window, or a voice whose count of the stream differs from
+   the command's own, reads FAIL and names the kinds. A kind short of words or with too many
+   unknown, a control that does not fail, or a run that stopped early reads UNKNOWN. A PASS is a
+   result on the measured sample: it says `PASS (sample; ...)` and lists the answers, speeches
+   and positions with no measured word.
+
+Post the report on dispatch://INFRA-7459.
+
+### The mixed 60-minute run
+
+The delivery change does not merge before this run passes, on the release that carries this
+command (D23). Outside meetings:
+
+1. Make 180 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 25 `back`
+   (each right after a `list` or `explain` question) and 25 `barge`, interleaved in a fixed order
+   of names, and `interrupt.wav`. At about 26 s a question they take about 4,600 s.
+2. Run step 2's command, with `-once -keep -out "$HOME/gptlive-run/keep"`, as a transient user
+   unit so that it outlives the SSH session.
+3. The run counts only when its stream is at least 3,600 s (`primary.pcm`'s bytes / 48,000),
+   every kind has at least 100 measured words, and no question was asked twice
+   (`questions.jsonl`). Else it is UNKNOWN: run it again with more new questions.
+4. Score it with step 3's `-score`: it must PASS.
+5. Copy the kept directory, which holds only GPT-Live's answers to synthesized questions and the
+   questions, to the workstation that holds the drift analysis, and run its
+   `recommended.py --score DIR`. It scores the same files with its own matching and window code,
+   sharing only Deepgram's answers, and must report 0 words outside their windows in every kind,
+   the same measured and unknown words per kind as `-score`, and every window within 1 ms of
+   `windows.jsonl`.
+6. Post both reports, per kind, with the delays with and without H2 and G-b's largest gap, on
+   dispatch://INFRA-7459. A failure stops the delivery change: the rule's constants change only
+   through a new analysis and the plan owner's decision.
 
 ## Turn on the meeting voice
 
