@@ -1858,7 +1858,8 @@ the recorder's transcription provider with its key.
    in `adapter-clock.json` FAILs the run again, a reason in `run-end.json` makes it UNKNOWN again,
    and a kept directory with no `adapter-clock.json`, no `run-end.json`, or a `run-end.json` not
    marked final (a run killed before it ended) reads UNKNOWN, since every window rests on the
-   adapter's counts and a run cut short looks like a shorter run. A kept
+   adapter's counts and a run cut short looks like a shorter run. A record not marked final comes
+   first: such a run reads UNKNOWN even with a clock fault or a word outside its window. A kept
    directory with no `questions.jsonl`, from before the kinds, is one `list` question; its report
    leaves out what needs to know where each answer starts.
 4. Read the report. Each word Deepgram hears is matched to the transcript by its text alone. A

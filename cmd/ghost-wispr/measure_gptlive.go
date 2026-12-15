@@ -464,7 +464,10 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 	return printTimeline(report, stdout, kept)
 }
 
-// scoreTimeline scores a kept run's directory again (-score): no session, no status read.
+// scoreTimeline scores a kept run's directory again (-score): no session, no status read. A kept
+// run whose run-end.json is not final reads UNKNOWN before every other verdict, the clock's FAIL
+// included: its live run stopped before its last status read and interrupt check, so the run
+// says nothing about its clock or its windows. The report is still printed.
 func scoreTimeline(ctx context.Context, o *timelineOptions, dg *timelineDeepgram, stdout, stderr io.Writer) int {
 	tr, err := loadTimelineTrace(o.score)
 	var kept *timelineKeptError
@@ -480,6 +483,9 @@ func scoreTimeline(ctx context.Context, o *timelineOptions, dg *timelineDeepgram
 	if ctx.Err() != nil {
 		_, _ = fmt.Fprintln(stdout, "UNKNOWN: interrupted")
 		return 1
+	}
+	if tr.endUnfinished {
+		report.verdict = fmt.Sprintf("UNKNOWN: the kept run's %s is not final: the live run stopped before its last status read and interrupt check, so how it ended is not known", timelineEndFile)
 	}
 	return printTimeline(report, stdout, func() {})
 }
@@ -1735,8 +1741,6 @@ func timelineVerdict(tr *timelineTrace, scored []timelineScored, tallies map[str
 		return fmt.Sprintf("UNKNOWN: the kept run holds no %s, the live run's check that the adapter counted the primary stream as the instrument did; every window rests on those counts", timelineClockFile)
 	case tr.endUnchecked:
 		return fmt.Sprintf("UNKNOWN: the kept run holds no %s, which says whether the live run stopped before its questions were done", timelineEndFile)
-	case tr.endUnfinished:
-		return fmt.Sprintf("UNKNOWN: the kept run's %s is not final: the live run stopped before its last status read and interrupt check, so how it ended is not known", timelineEndFile)
 	case outside != "" && insertRan:
 		return "FAIL: " + outside
 	case len(short) > 0:

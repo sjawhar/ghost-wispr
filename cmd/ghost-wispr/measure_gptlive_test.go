@@ -1867,29 +1867,56 @@ func TestALateRefusalOrInterruptIsKeptWithTheRun(t *testing.T) {
 	}
 }
 
-// TestARunEndNotMarkedFinalIsUnknown fails if -score passes a kept run whose run-end.json is not
-// marked final: the live run wrote it when its recorder closed and stopped before its last status
-// read could rewrite it, so how the run ended is not known. The control: the same record marked
-// final passes.
+// TestARunEndNotMarkedFinalIsUnknown fails if -score gives any verdict but UNKNOWN for a kept run
+// whose run-end.json is not marked final: the live run wrote it when its recorder closed and
+// stopped before its last status read could rewrite it, so the run says nothing about its clock
+// or its windows. Sol's reproduction on PR #275, round 4 (TestReviewR4StandaloneAndUnfinished):
+// a run whose adapter left the first 100 ms out of its count FAILed on its clock with the record
+// provisional. The controls: each record marked final keeps its verdict, PASS, the clock's FAIL,
+// and the earlier fixed window's FAIL on run 2.
 func TestARunEndNotMarkedFinalIsUnknown(t *testing.T) {
-	dir := recordSynth(t, synthAnswers()).dir
-	deepgram := newFakeListen(t)
-	for _, tc := range []struct {
-		record string
-		code   int
-		want   string
-	}{
-		{`{"stopped":"","final":true}`, 0, "PASS"},
-		{`{"stopped":"","final":false}`, 1, "UNKNOWN: the kept run's run-end.json is not final"},
-		{`{"stopped":""}`, 1, "UNKNOWN: the kept run's run-end.json is not final"},
-	} {
-		if err := os.WriteFile(filepath.Join(dir, "run-end.json"), []byte(tc.record), 0o600); err != nil {
-			t.Fatal(err)
+	clockFault := synthAnswers()
+	for i := range clockFault.steps {
+		if e := clockFault.steps[i].trace; e != nil {
+			shifted := *e
+			shifted.N = max(0, e.N-synthDelta)
+			clockFault.steps[i].trace = &shifted
 		}
-		var stdout, stderr strings.Builder
-		code := scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
-		if last := lastLine(stdout.String()); code != tc.code || !strings.HasPrefix(last, tc.want) {
-			t.Errorf("run-end.json %s: exit %d, %q; want %d and %s", tc.record, code, last, tc.code, tc.want)
+	}
+	run2, run2Deepgram := keptRun2(t)
+	fixed := func(_ []gptlive.Fragment, words []gptlive.Word, i int, _ gptlive.Anchored) (gptlive.Span, bool) {
+		w := words[i]
+		return gptlive.Span{Start: (w.StartMS + 600) * timelinePerMS, End: (w.EndMS + 2000) * timelinePerMS}, w.Timed
+	}
+	const notFinal = "UNKNOWN: the kept run's run-end.json is not final"
+	for _, run := range []struct {
+		name     string
+		dir      string
+		deepgram *fakeListen
+		window   timelineWindowFunc
+		final    string
+	}{
+		{"a correct adapter", recordSynth(t, synthAnswers()).dir, newFakeListen(t), nil, "PASS"},
+		{"an adapter that left 100 ms out of its count", recordSynth(t, clockFault).dir, newFakeListen(t), nil, "FAIL: the adapter's clock is not the primary stream's"},
+		{"run 2 under the earlier fixed window", run2, run2Deepgram, fixed, "FAIL: 434 of the measured words lie outside their windows"},
+	} {
+		for _, tc := range []struct{ record, want string }{
+			{`{"stopped":"","final":true}`, run.final},
+			{`{"stopped":"","final":false}`, notFinal},
+			{`{"stopped":""}`, notFinal},
+		} {
+			if err := os.WriteFile(filepath.Join(run.dir, "run-end.json"), []byte(tc.record), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr strings.Builder
+			code := scoreTimeline(t.Context(), &timelineOptions{score: run.dir, window: run.window}, run.deepgram.client(), &stdout, &stderr)
+			wantCode := 1
+			if tc.want == "PASS" {
+				wantCode = 0
+			}
+			if last := lastLine(stdout.String()); code != wantCode || !strings.HasPrefix(last, tc.want) {
+				t.Errorf("%s, run-end.json %s: exit %d, %q; want %d and %s", run.name, tc.record, code, last, wantCode, tc.want)
+			}
 		}
 	}
 }
