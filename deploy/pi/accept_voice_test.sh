@@ -7497,9 +7497,10 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 realtime=$(grep -n 'EPOCHREALTIME\|EPOCHSECONDS\|date +%s' "$driver" | grep -v 'restart_wall_s=\$EPOCHSECONDS$')
 [[ -z $realtime ]] || check_failed "the driver reads the wall clock beyond journalctl's --since: $realtime"
 
-# Neither file names the company (tests/public_literals_test.go's list) or holds an issue key.
+# Neither file names one of the Pi's infrastructure identifiers (tests/public_literals_test.go's
+# list).
 literals=$(awk '
-  /^var companyLiterals = \[\]string\{$/ { inside = 1; next }
+  /^var infrastructureLiterals = \[\]string\{$/ { inside = 1; next }
   inside && /^\}$/ { exit }
   inside {
     line = $0; joined = ""
@@ -7513,16 +7514,11 @@ literal_count=$(grep -c . <<<"$literals")
 literal_pattern=$(paste -sd '|' <<<"$literals")
 # The control: the list was read, and the pattern finds its own first entry.
 if ((literal_count < 10)) || ! head -n 1 <<<"$literals" | grep -Eiq -- "$literal_pattern"; then
-  check_failed "could not read the company literals from $literals_test (read $literal_count)"
+  check_failed "could not read the infrastructure literals from $literals_test (read $literal_count)"
 fi
-readonly key_pattern='(^|[^[:alnum:]])[[:upper:]][[:upper:][:digit:]]+-[[:digit:]]+([^[:alnum:]]|$)'
-key_sample=ABC
-key_sample+=-123
-grep -Eq -- "$key_pattern" <<<"see $key_sample here" || check_failed "the issue key pattern does not find $key_sample"
 for file in "$driver" "${BASH_SOURCE[0]}"; do
   if [[ -f $file ]]; then
-    grep -Ein -- "$literal_pattern" "$file" && check_failed "$file names the company"
-    grep -En -- "$key_pattern" "$file" && check_failed "$file holds an issue key"
+    grep -Ein -- "$literal_pattern" "$file" && check_failed "$file names one of the Pi's infrastructure identifiers"
   fi
 done
 

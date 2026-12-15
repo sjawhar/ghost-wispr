@@ -11,16 +11,15 @@ import (
 	"testing"
 )
 
-// companyLiterals are the names that tie this public repository to the company
-// that runs the office Pi: the company itself (its name, its domain and its
-// GitHub organization), its tailnet, its infrastructure repository, its Google
-// project's number, and its cloud resources, the Pi's Secret Manager secrets,
-// its service account's unique ID and its Tailscale client id among them. Each
-// is split so this file does not hold the name it looks for.
-var companyLiterals = []string{
-	"theo" + "rem",
+// infrastructureLiterals are the identifiers of the infrastructure that runs
+// the office Pi: its tailnet, its Google project's number, and its cloud
+// resources, the Pi's Secret Manager secrets, its service account's unique ID
+// and its Tailscale client id among them. The company's name, domain, GitHub
+// organization and repositories are not on the list: this repository may name
+// them. Each entry is split so this file does not hold the identifier it looks
+// for.
+var infrastructureLiterals = []string{
 	"tail12" + "ec1c",
-	"agent" + "-infra",
 	"8052409" + "12354",
 	"envoy-ghostwispr" + "-signing-secret",
 	"ghost-wispr-device" + "-certificate",
@@ -39,36 +38,44 @@ var companyLiterals = []string{
 }
 
 // piDeployment are the files that describe the office Pi itself, and so may
-// name its company: its app config, its deployment settings and its runbook.
+// name its infrastructure: its app config, its deployment settings and its
+// runbook.
 var piDeployment = map[string]bool{
 	"deploy/pi/files/ghost-wispr.yaml": true,
 	"deploy/pi/files/pi.env":           true,
 	"docs/pi-setup.md":                 true,
 }
 
-var companyLiteral = regexp.MustCompile(`(?i)` + strings.Join(companyLiterals, "|"))
+var infrastructureLiteral = regexp.MustCompile(`(?i)` + strings.Join(infrastructureLiterals, "|"))
 
-// companyLiteralHits returns "file:line: text" for each line of data, the
-// content of the tracked file file, that names the company or one of its
-// resources, and nothing for a file of piDeployment.
-func companyLiteralHits(file, data string) []string {
+// infrastructureLiteralHits returns "file:line: text" for each line of data,
+// the content of the tracked file file, that names one of the Pi's
+// infrastructure identifiers, and nothing for a file of piDeployment.
+func infrastructureLiteralHits(file, data string) []string {
 	if piDeployment[file] {
 		return nil
 	}
 	var hits []string
 	for n, line := range strings.Split(data, "\n") {
-		if companyLiteral.MatchString(line) {
+		if infrastructureLiteral.MatchString(line) {
 			hits = append(hits, fmt.Sprintf("%s:%d: %s", file, n+1, strings.TrimSpace(line)))
 		}
 	}
 	return hits
 }
 
-// TestNoCompanyLiteralsOutsideThePiDeployment fails if a tracked file other
-// than the office Pi's config, deployment settings and runbook names the
-// company that runs that Pi or one of its resources: the product code, its
-// docs and its tests use neutral names (example-project and the like).
-func TestNoCompanyLiteralsOutsideThePiDeployment(t *testing.T) {
+// TestNoInfrastructureLiteralsOutsideThePiDeployment fails if a tracked file
+// other than the office Pi's config, deployment settings and runbook names one
+// of that Pi's infrastructure identifiers: the product code, its docs and its
+// tests use neutral names (example-project and the like).
+func TestNoInfrastructureLiteralsOutsideThePiDeployment(t *testing.T) {
+	// The company's name, its organization, its infrastructure repository and
+	// an issue key are not infrastructure identifiers: a line naming them
+	// passes anywhere.
+	named := "Theorem Labs runs the office Pi; its deploy is in theorem-labs/agent-infra (INFRA-4192)."
+	if hits := infrastructureLiteralHits("README.md", "# A file of the repository.\n"+named+"\n"); len(hits) != 0 {
+		t.Errorf("a line naming the company, its repository and an issue key was refused: %q", hits)
+	}
 	// The control, before the tree is read: each of the Pi's settings that
 	// pi.env holds and no other file may, planted in a file outside the Pi's
 	// deployment, is found there, on its line, and passes in each file of it.
@@ -80,11 +87,11 @@ func TestNoCompanyLiteralsOutsideThePiDeployment(t *testing.T) {
 		t.Run(planted.name, func(t *testing.T) {
 			data := "# A file of the repository.\n" + planted.line + "\n"
 			want := "README.md:2: " + planted.line
-			if hits := companyLiteralHits("README.md", data); len(hits) != 1 || hits[0] != want {
+			if hits := infrastructureLiteralHits("README.md", data); len(hits) != 1 || hits[0] != want {
 				t.Errorf("planted in README.md, the check found %q, want [%q]", hits, want)
 			}
 			for file := range piDeployment {
-				if hits := companyLiteralHits(file, data); len(hits) != 0 {
+				if hits := infrastructureLiteralHits(file, data); len(hits) != 0 {
 					t.Errorf("in %s, which may name it, the check found %q", file, hits)
 				}
 			}
@@ -116,10 +123,10 @@ func TestNoCompanyLiteralsOutsideThePiDeployment(t *testing.T) {
 			t.Fatalf("read tracked file %s: %v", file, err)
 		}
 		read++
-		hits = append(hits, companyLiteralHits(file, string(data))...)
+		hits = append(hits, infrastructureLiteralHits(file, string(data))...)
 	}
 	if len(hits) > 0 {
-		t.Errorf("%d lines in %d files read name the office Pi's company outside its config, deployment settings and runbook:\n%s",
+		t.Errorf("%d lines in %d files read name the office Pi's infrastructure outside its config, deployment settings and runbook:\n%s",
 			len(hits), read, strings.Join(hits, "\n"))
 	}
 }
