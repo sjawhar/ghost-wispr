@@ -207,7 +207,9 @@ func checkReopen(t *testing.T, tc *reopenCase) {
 	// which the close then cuts short (1 run in 10 on two busy CPUs). Either way the new session
 	// must ask again from 2-list.wav, the first left unanswered.
 	got := keptNames(t, out)
-	if cut := append(slices.Clone(tc.first), "3-list.wav"); !slices.Equal(got, tc.first) && !(tc.closes && slices.Equal(got, cut)) {
+	cut := append(slices.Clone(tc.first), "3-list.wav")
+	asked := slices.Equal(got, tc.first) || (tc.closes && slices.Equal(got, cut))
+	if !asked {
 		t.Errorf("the first session asked %v, want %v", got, tc.first)
 	}
 	if got := keptNames(t, filepath.Join(out, "session-2")); !slices.Equal(got, tc.reopened) {
