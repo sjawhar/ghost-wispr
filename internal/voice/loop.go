@@ -1167,6 +1167,27 @@ func (l *Loop) read(tk *talk, conv Conversation) {
 		l.logf("voice: the voice's session ended")
 		l.closeTalkLocked(tk, closeHow{reason: "its session ended", keep: true, pending: rowDropped})
 	}
+	// Every row write of this conversation is queued; record_settled says
+	// the queue has done them, the barrier a reader of the record waits for
+	// before it judges a closed conversation's words.
+	sessionID := tk.sessionID
+	l.effects.push(func() {
+		l.mu.Lock()
+		defer l.unlock()
+		l.timingLocked("record_settled", sessionID, monoclock.Now())
+	})
+}
+
+// speechStartedLocked maps a speech that started to the exchange its start
+// lies in: a later Delivered naming it as final owner moves its fragments
+// there.
+func (tk *talk) speechStartedLocked(e *TalkEvent) {
+	if owner := tk.exchangeFor(e.At); owner != nil && e.Speech != 0 {
+		if tk.speechExchange == nil {
+			tk.speechExchange = make(map[uint64]*loopExchange)
+		}
+		tk.speechExchange[e.Speech] = owner
+	}
 }
 
 func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
@@ -1179,6 +1200,10 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 			l.lateCallLocked(tk, e)
 		case Cancelled:
 			l.cancelledLocked(tk, e.CallID)
+		case SpeechStarted:
+			// Only its exchange: a closing talk starts no speech or timer,
+			// but a delivery still to come may name it as final owner.
+			tk.speechStartedLocked(e)
 		case Delivered:
 			l.deliveredLocked(tk, e.Fragments, e.Outcome, e.Speech, l.now())
 		}
@@ -1196,12 +1221,7 @@ func (l *Loop) onTalkLocked(tk *talk, e *TalkEvent) {
 	case Delivered:
 		l.deliveredLocked(tk, e.Fragments, e.Outcome, e.Speech, now)
 	case SpeechStarted:
-		if owner := tk.exchangeFor(e.At); owner != nil && e.Speech != 0 {
-			if tk.speechExchange == nil {
-				tk.speechExchange = make(map[uint64]*loopExchange)
-			}
-			tk.speechExchange[e.Speech] = owner
-		}
+		tk.speechStartedLocked(e)
 		if owner, said := tk.saidFor(e.Speech); owner != nil && said == nil {
 			owner.said = append(owner.said, &loopSaid{speech: e.Speech, at: now, status: storage.VoiceDeliveryPending})
 		}
@@ -1472,18 +1492,31 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 					return
 				}
 				if old == storage.VoiceDeliveryPending && status != storage.VoiceDeliveryPending {
-					l.heldMu.Lock()
-					active := held && l.sessionNow() == sessionID
-					changed, err := rec.SetVoiceDelivery(row.id, text, status, active, exchange, from, to)
-					if err == nil && changed && active {
-						l.announceSaid(tk, sessionID, speech)
+					// A write that fails is tried once more: a row left pending
+					// reads "not confirmed heard yet" forever, and no later
+					// decision reaches it once the conversation is gone.
+					var err error
+					for range 2 {
+						l.heldMu.Lock()
+						active := held && l.sessionNow() == sessionID
+						var changed bool
+						changed, err = rec.SetVoiceDelivery(row.id, text, status, active, exchange, from, to)
+						if err == nil && changed && active {
+							l.announceSaid(tk, sessionID, speech)
+						}
+						l.heldMu.Unlock()
+						if err == nil || errors.Is(err, storage.ErrVoiceItemErased) {
+							break
+						}
+						l.logf("voice: decide speech delivery: %v", err)
 					}
-					l.heldMu.Unlock()
-					if errors.Is(err, storage.ErrVoiceItemErased) {
+					if err != nil {
+						// Erased, or still failing: unknown at the row's own
+						// exchange and span.
 						_, fallbackErr := rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
 							row.originExchange, row.originFrom, row.originTo)
 						if fallbackErr != nil {
-							l.logf("voice: mark erased delivery unknown: %v", fallbackErr)
+							l.logf("voice: mark undecided delivery unknown: %v", fallbackErr)
 						}
 						l.mu.Lock()
 						for _, fragment := range fragments {
@@ -1491,9 +1524,9 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 							l.own = slices.DeleteFunc(l.own, func(words ownWords) bool { return words.speech == fragment.ownID })
 						}
 						l.unlock()
-						l.SegmentsDeleted(sessionID)
-					} else if err != nil {
-						l.logf("voice: decide speech delivery: %v", err)
+						if errors.Is(err, storage.ErrVoiceItemErased) {
+							l.SegmentsDeleted(sessionID)
+						}
 					}
 				} else if err := rec.SetVoiceItemText(row.id, text); err != nil {
 					l.logf("voice: record a said row's transcript: %v", err)

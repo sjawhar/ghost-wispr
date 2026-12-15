@@ -69,13 +69,15 @@ func TestEarlierHeldAnswerSurvivesLateActText(t *testing.T) {
 	waitUntil(t, "post-act delayed text", func() bool { return c.obs.count(voice.Said) > said })
 	r.clock.Advance(time.Second)
 	var rows []storage.VoiceItem
-	waitUntil(t, "late text persisted", func() bool {
+	// The row is written pending and decided in a later write when its
+	// Delivered comes after the record's settle: wait for the decision.
+	waitUntil(t, "late text decided", func() bool {
 		rows, err = store.VoiceItems("sess-1")
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, row := range rows {
-			if strings.Contains(row.Text, "Late unattributable text.") {
+			if strings.Contains(row.Text, "Late unattributable text.") && row.Status != storage.VoiceDeliveryPending {
 				return true
 			}
 		}
