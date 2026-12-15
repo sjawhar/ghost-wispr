@@ -21,8 +21,7 @@ func TestCancelledSpeechEndSurvivesHoldRelease(t *testing.T) {
 				name += "/callback before release"
 			}
 			t.Run(name, func(t *testing.T) {
-				out := audio.NewOutput(audio.OutputConfig{})
-				t.Cleanup(func() { _ = out.Close() })
+				out := discardOutput(t)
 				s, _ := openLifecycleSession(t, out, nil)
 				id := speechOwners.Add(1)
 				s.mu.Lock()

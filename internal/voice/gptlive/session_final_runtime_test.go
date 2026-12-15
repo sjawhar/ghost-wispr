@@ -188,8 +188,7 @@ func TestPreStartSpeakerFailureRetiresPlayback(t *testing.T) {
 // is under way on the Output (cutLocked), as here, where its Playback took no
 // audio, else at the Output's end; repeated delayed callbacks end nothing.
 func TestPlaybackFailurePreservesTheStartedSpeechEnd(t *testing.T) {
-	out := audio.NewOutput(audio.OutputConfig{})
-	t.Cleanup(func() { _ = out.Close() })
+	out := discardOutput(t)
 	s, _ := openLifecycleSession(t, out, nil)
 	id := speechOwners.Add(1)
 	active := &speech{id: id, playback: out.Begin(audio.InputVoice, id), savedIndex: -1, done: make(chan struct{})}

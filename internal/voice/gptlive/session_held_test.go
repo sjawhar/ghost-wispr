@@ -70,8 +70,7 @@ func saidSpeeches(events []voice.TalkEvent) map[string]uint64 {
 // are another's. On main, the 100 ms arrival-gap rule split at the first gap
 // of 120 ms.
 func TestHeldSpeechSplitsOnlyAfterZOfQuiet(t *testing.T) {
-	output := audio.NewOutput(audio.OutputConfig{})
-	t.Cleanup(func() { _ = output.Close() })
+	output := discardOutput(t)
 	s, conn := openLifecycleSession(t, output, nil)
 	s.HoldAudio(true)
 	loud := toneDelta(2400, 3000)
@@ -124,8 +123,7 @@ func speechEdges(events []voice.TalkEvent) []voice.TalkEventKind {
 // whose transcript was bounded joins that speech, or if a held answer with no
 // audio yet changes owner before its audio begins.
 func TestTextOnlyHeldAnswerKeepsAFreshOwner(t *testing.T) {
-	output := audio.NewOutput(audio.OutputConfig{})
-	t.Cleanup(func() { _ = output.Close() })
+	output := discardOutput(t)
 	s, _ := openLifecycleSession(t, output, nil)
 	old := speechOwners.Add(1)
 	s.mu.Lock()
@@ -153,8 +151,7 @@ func TestTextOnlyHeldAnswerKeepsAFreshOwner(t *testing.T) {
 // answer start a speech of its own apart from its text. A separate answer
 // after another 2 s with no loud frame is a new speech.
 func TestHeldTailKeepsItsSpeechUntilZOfQuiet(t *testing.T) {
-	output := audio.NewOutput(audio.OutputConfig{})
-	t.Cleanup(func() { _ = output.Close() })
+	output := discardOutput(t)
 	s, _ := openLifecycleSession(t, output, nil)
 	loud, zeros := delta64(toneDelta(2400, 3000)), delta64(make([]int16, 2400))
 	s.outputAudio(loud)

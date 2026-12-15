@@ -74,8 +74,7 @@ func lifecycleEvent(t *testing.T, s *session, kind voice.TalkEventKind) voice.Ta
 }
 
 func TestFailedContinuationAfterAnAcceptedAnswerEndsPending(t *testing.T) {
-	output := audio.NewOutput(audio.OutputConfig{})
-	t.Cleanup(func() { _ = output.Close() })
+	output := discardOutput(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var armed atomic.Bool
@@ -123,8 +122,7 @@ func (c *cancelAfterWrite) Write(data []byte) (int, error) {
 }
 
 func TestReopenedSessionRejectsAnEarlierSpeechCallback(t *testing.T) {
-	output := audio.NewOutput(audio.OutputConfig{})
-	t.Cleanup(func() { _ = output.Close() })
+	output := discardOutput(t)
 	old, _ := openLifecycleSession(t, output, nil)
 	old.HoldAudio(true)
 	old.outputAudio(encodePCM([]int16{1000, 1000}))
@@ -274,6 +272,18 @@ type lifecycleDiscardStream struct{}
 func (lifecycleDiscardStream) Write([]int16) error { return nil }
 func (lifecycleDiscardStream) Close() error        { return nil }
 func (lifecycleDiscardStream) Drop() (int, error)  { return 0, nil }
+
+// discardOutput is an Output whose every stream, the first and each reopened
+// after an idle close, discards what it plays: a test Output with no Open
+// would reach the default speaker (OpenSpeakerStream).
+func discardOutput(t *testing.T) *audio.Output {
+	t.Helper()
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		return lifecycleDiscardStream{}, SampleRate, nil
+	}})
+	t.Cleanup(func() { _ = out.Close() })
+	return out
+}
 
 func TestCloseReportsActiveTextWhosePlaybackNeverStarted(t *testing.T) {
 	output, entered, release := gatedLifecycleOutput(t)
