@@ -3557,8 +3557,12 @@ step_late_answer() {
 # its last loud frame.
 readonly loud_magnitude=1000
 # The voice's last word ends a loud sound followed by this long with no loud sample: a pause inside one
-# GPT-Live answer lasts at most 1.9 s.
-readonly last_word_quiet_ms=3000
+# GPT-Live answer can outlast 2 s, as run 1's 4,060 ms pause inside answer q18 did
+# (voice-debug/s2-0m/run-20261214-2100/report.txt); D21 keeps the speech's Z at 2 s and raises this.
+readonly last_word_quiet_ms=5000
+# A 7 s round whose follow-up began more than this after the last word's early bound: the step found the
+# voice's last word too late to play the follow-up 7 s after it (D21).
+readonly follow_up_late_ms=8500
 # Each round plays the follow-up this long after the voice's last word: inside the exchange's 10 s
 # window, then after it, twice each.
 readonly follow_up_gaps=(7000 11000 7000 11000)
@@ -3892,6 +3896,9 @@ follow_up_round() {
       word=($((word_low - round_q_ended[r])) $((word_high - round_q_end_early[r])))
       follow=($((round_f_started[r] - word_high)) $((round_f_start_late[r] - word_low)))
       notes+=("the voice's last word ended $(span_text "${word[@]}") after the question" "the follow-up began $(span_text "${follow[@]}") after it")
+      if ((gap < window_min_ms && follow[1] > follow_up_late_ms)); then
+        follow_unknowns+=("$label: the step found the voice's last word too late to play the follow-up 7 s after it: the follow-up began up to ${follow[1]} ms after the last word's early bound, past $follow_up_late_ms ms")
+      fi
       first_audio=$(jq -r -n --argjson from "${round_q_started[r]}" --argjson to "$word_high" \
         '[inputs | select(.event == "first_audio" and .at >= $from and .at <= $to) | .at] | min // empty' <<<"$timing")
       if [[ -n $first_audio ]]; then

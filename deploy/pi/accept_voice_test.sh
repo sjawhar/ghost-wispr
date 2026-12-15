@@ -180,8 +180,9 @@ CLOCK = 1.0002 if "clock-fast" in SCENARIO else 0.9998 if "clock-slow" in SCENAR
 CAPTURE_BUFFER_FRAMES = 240000 if "capture-buffer-5000" in SCENARIO else 12000 if "capture-buffer-250" in SCENARIO else 1920
 FAKE_RESIDENCY_MS = (CAPTURE_BUFFER_FRAMES + 2 * 480) // 48 + 1
 # How far behind the capture the fake arecord keeps its file: 50 ms with arecord-behind, 100 ms with
-# arecord-behind-100, as a loaded machine holds an arecord back.
-BEHIND_MS = 100 if "arecord-behind-100" in SCENARIO else 50 if "arecord-behind" in SCENARIO else 0
+# arecord-behind-100, as a loaded machine holds an arecord back; 2 s with arecord-behind-2000, which
+# needs capture-buffer-5000 not to overrun.
+BEHIND_MS = 2000 if "arecord-behind-2000" in SCENARIO else 100 if "arecord-behind-100" in SCENARIO else 50 if "arecord-behind" in SCENARIO else 0
 # The scenarios whose rig capture loses audio (capture-gap items in the timeline), as an overrun does.
 CAPTURE_GAPS = {"agent-gap-hidden-speech", "capture-gap", "capture-gap-after-stop-100", "capture-gap-after-stop-300"}
 
@@ -1548,6 +1549,12 @@ def follow_up_answer(n, end, opens, ack=None):
         ack_ms = 80 if "overlay-ack" in SCENARIO else FOLLOW_ACK_MS
         emit(kind="sound", start=ack, end=ack + ack_ms, tag="ack-%d" % n)
         log_to("follow-ups.log", "ack %s %d %d" % (tag, ack, ack + ack_ms))
+    if "follow-up-pause" in SCENARIO:
+        # A word, then a 4 s pause inside the answer, as run 1's answer q18 had: its last word is
+        # the answer's end, not the first word's (D21).
+        emit(kind="sound", start=onset, end=onset + 300, tag=tag + "-word")
+        onset += 300 + 4000
+        last = onset + FOLLOW_ANSWER_MS
     emit(kind="sound", start=onset, end=last, tag=tag)
     emit(kind="sound", start=last + FOLLOW_TAIL_MS[0], end=last + FOLLOW_TAIL_MS[1], tag="quiet-%d" % n, level=FOLLOW_TAIL_LEVEL)
     log_to("follow-ups.log", "answer %s %d %d" % (tag, onset, last))
@@ -4610,7 +4617,7 @@ done
 # main's build (follow-up-main). The driver reads the speaker's recording while it records, so the
 # fake arecord writes each sound as it plays (live-render). The ack case plays the 2.5 s question, so
 # that the voice's word can come before it ends. Run and checked alone too (GW_TEST_ONLY=follow-up).
-readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent ack late-chime late-chime-early early-ack merged-ack overlay-ack'
+readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent ack late-chime late-chime-early early-ack merged-ack overlay-ack pause lag'
 run_follow_up_cases() {
   local name scenario follow_args="--step follow-up --question @question.wav --follow-up @follow-up.wav --event-timeout 10"
   for name in $follow_up_cases; do
@@ -4622,6 +4629,7 @@ run_follow_up_cases() {
       ack) scenario=follow-up,live-render,follow-up-ack,follow-up-late-first-wake ;;
       merged-ack) scenario=follow-up,live-render,follow-up-early-ack,real-wake-pcm ;;
       overlay-ack) scenario=follow-up,live-render,follow-up-early-ack,real-wake-pcm,overlay-ack ;;
+      lag) scenario=follow-up,live-render,arecord-behind-2000,capture-buffer-5000 ;;
       *) scenario=follow-up,live-render,follow-up-$name ;;
     esac
     if [[ $name == dgagent ]]; then
@@ -4847,6 +4855,28 @@ check_follow_up_cases() {
   expect_rc follow-up-overlay-ack 2
   expect_no_line follow-up-overlay-ack 'FAIL'
   follow_json follow-up-overlay-ack 'all(.engines[0].rounds[]; .outcome == "unknown" and .first_audio_lead_ms == null)'
+
+  # A 4 s pause after each answer's first word, shorter than the 5 s of quiet that ends the last word
+  # (D21): every round passes, each follow-up its gap after the answer's true end, not its first word.
+  expect_rc follow-up-pause 0
+  expect_no_line follow-up-pause 'FAIL'
+  expect_no_line follow-up-pause 'UNKNOWN'
+  mapfile -t deltas < <(follow_up_starts follow-up-pause)
+  if ((${#deltas[@]} != 4)); then
+    check_failed "follow-up-pause: the fake logged ${#deltas[@]} follow-ups, want 4"
+  else
+    for i in 0 1 2 3; do
+      gap=$((i % 2 == 0 ? 7000 : 11000))
+      ((deltas[i] >= gap && deltas[i] < gap + 2000)) \
+        || check_failed "follow-up-pause: follow-up $((i + 1)) began ${deltas[i]} ms after the answer's true end, want $gap to $((gap + 2000)) ms"
+    done
+  fi
+  # The recording 2 s behind the clock: the step finds each last word 2 s late, so it cannot play a
+  # 7 s round's follow-up 7 s after it: those rounds are UNKNOWN (D21).
+  expect_rc follow-up-lag 2
+  expect_line follow-up-lag "UNKNOWN: follow-up gptlive round 1 (7 s): the step found the voice's last word too late to play the follow-up 7 s after it"
+  expect_line follow-up-lag "UNKNOWN: follow-up gptlive round 3 (7 s): the step found the voice's last word too late to play the follow-up 7 s after it"
+  expect_no_line follow-up-lag 'FAIL'
   for name in $follow_up_cases; do
     expect_restored "follow-up-$name"
   done

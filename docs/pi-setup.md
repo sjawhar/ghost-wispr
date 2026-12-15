@@ -2716,9 +2716,10 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     anchor found. It reads at the voice's loud level: a 20 ms frame is loud when it peaks at 1000 of
     32767 or more (−30.3 dBFS), the level at which a GPT-Live speech opens and from which its 10 s
     window counts. The voice's last word, L, is the end of the first loud sound after the question
-    (and after the chime, when the question brought a `voice_wake`) that 3000 ms with no loud frame
-    follows; a pause inside one answer lasts at most 1.9 s. The other steps' −50 dBFS level would
-    read L late: GPT-Live's quiet frames come up to 1.9 s after its last loud one. The chime is
+    (and after the chime, when the question brought a `voice_wake`) that 5000 ms with no loud frame
+    follows: a pause inside one GPT-Live answer can outlast 2 s, as a 4,060 ms pause inside one
+    answer did on the Pi. The other steps' −50 dBFS level would read L late: GPT-Live's quiet
+    frames come up to 1.9 s after its last loud one. The chime is
     looked for at the timing log's `wake_heard`, not at the `voice_wake` on `/ws`: a build up to
     6e44ac48 sent the `voice_wake` of an exchange that starts a meeting session only once the
     session started, at the question's first final transcript, about a second after the question
@@ -2734,10 +2735,12 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     - a 7 s round passes when a loud sound starts after the follow-up ends, within
       `--event-timeout`: the exchange was still open. With no such sound, or one that may have
       started before the follow-up ended, the round is `UNKNOWN`: without an open window at 7 s, a
-      quiet 11 s round shows no closed one, so the step is `UNKNOWN` unless a check fails;
+      quiet 11 s round shows no closed one, so the step is `UNKNOWN` unless a check fails. A 7 s
+      round whose follow-up began more than 8500 ms after L's early bound is `UNKNOWN` too: the
+      step found the voice's last word too late to play the follow-up 7 s after it;
     - an 11 s round passes when no loud sound starts within 15 s after the follow-up ends, and fails
       when one does: the follow-up was "heard as a follow-up 11 s after the voice's last word";
-    - a round with no loud sound within `--event-timeout` of the question's end, or no 3000 ms of
+    - a round with no loud sound within `--event-timeout` of the question's end, or no 5000 ms of
       quiet after the voice's words within `--answer-timeout`, is `UNKNOWN`, and plays no follow-up.
       A question that brings no `voice_wake` goes on: an exchange still open hears it as the room's
       words, with no wake and no chime, as on a build whose exchange never ends, and its `NOTE` says
