@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,11 +131,11 @@ func TestASearchsLateAnswerIsNotTheNextQuestions(t *testing.T) {
 	}
 }
 
-// lateWebAnswer is a kept session of 1-web.wav answered in 110 words, 2-web.wav answered "one
-// sec" in 3 words, and 3-list.wav, after which comes 2-web.wav's late answer, 110 words that go
-// on its timeline; at, the stream's count 2 s after the 3 words, where the run stopped waiting for
-// 2-web.wav's search when timedOut. It is scored under -score.
-func lateWebAnswer(t *testing.T, timedOut bool) (verdict string, code int) {
+// lateWebAnswer keeps a session of 1-web.wav answered in 110 words, 2-web.wav answered "one sec"
+// in 3 words, and 3-list.wav, after which comes 2-web.wav's late answer, 110 words that go on its
+// timeline; at, the stream's count 2 s after the 3 words, where the run stopped waiting for
+// 2-web.wav's search when timedOut. It returns the kept directory, scored under -score.
+func lateWebAnswer(t *testing.T, timedOut bool) (dir, verdict string, code int) {
 	t.Helper()
 	b := newSynthRun()
 	b.quiet(1000)
@@ -171,9 +172,84 @@ func lateWebAnswer(t *testing.T, timedOut bool) (verdict string, code int) {
 	if err := r.close(); err != nil {
 		t.Fatal(err)
 	}
+	verdict, code = scoreKept(t, r.dir)
+	return r.dir, verdict, code
+}
+
+// scoreKept is -score's verdict and exit code for the kept run in dir.
+func scoreKept(t *testing.T, dir string) (verdict string, code int) {
+	t.Helper()
 	var stdout, stderr strings.Builder
-	code = scoreTimeline(t.Context(), &timelineOptions{score: r.dir}, newFakeListen(t).client(), &stdout, &stderr)
+	code = scoreTimeline(t.Context(), &timelineOptions{score: dir}, newFakeListen(t).client(), &stdout, &stderr)
 	return lastLine(stdout.String()), code
+}
+
+// editJSON rewrites line (from 1; 0 for a whole-file record) of the JSON file at path as edit
+// leaves its fields.
+func editJSON(t *testing.T, path string, line int, edit func(fields map[string]json.RawMessage)) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	if line == 0 {
+		lines, line = [][]byte{bytes.TrimSpace(data)}, 1
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(lines[line-1], &fields); err != nil {
+		t.Fatal(err)
+	}
+	edit(fields)
+	if lines[line-1], err = json.Marshal(fields); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(bytes.Join(lines, []byte("\n")), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAKeptRunOfAnOldFormatReadsUnknown fails if -score reads a kept run of a format d11c3210
+// wrote, which no kept run uses, as anything but UNKNOWN naming the format: a web question whose
+// search_timeout is true, which says the run stopped waiting but not where, so its late answer's
+// words could count for the next question; or a run of more than one session whose run-end.json
+// keeps no `asked`, so a session's lost questions.jsonl could take its kinds out of the verdict
+// (Sol's reproductions on PR #277, round 2: the first could not be read; the second, with the
+// first session's questions.jsonl removed, read PASS, list 462). The controls: a single session
+// with no `asked` still reads PASS, as runs kept before it do; the timeout as a stream position
+// reads UNKNOWN for list's 0 words.
+func TestAKeptRunOfAnOldFormatReadsUnknown(t *testing.T) {
+	noAsked := func(fields map[string]json.RawMessage) { delete(fields, "asked") }
+	t.Run("search_timeout true", func(t *testing.T) {
+		dir, _, _ := lateWebAnswer(t, false)
+		editJSON(t, filepath.Join(dir, timelineEndFile), 0, noAsked)
+		if verdict, code := scoreKept(t, dir); code != 0 {
+			t.Fatalf("control, one session with no asked and no timeout: exit %d, %q; want PASS", code, verdict)
+		}
+		editJSON(t, filepath.Join(dir, timelineQuestionsFile), 2, func(fields map[string]json.RawMessage) {
+			fields["search_timeout"] = json.RawMessage("true")
+		})
+		if verdict, code := scoreKept(t, dir); code != 1 || !strings.HasPrefix(verdict, "UNKNOWN: ") || !strings.Contains(verdict, "search_timeout true is the format of d11c3210") {
+			t.Fatalf("search_timeout true: exit %d, %q; want UNKNOWN naming d11c3210's format", code, verdict)
+		}
+		if _, verdict, code := lateWebAnswer(t, true); code != 1 || !strings.HasPrefix(verdict, "UNKNOWN: measured words by kind: list 0") {
+			t.Fatalf("control, search_timeout a stream position: exit %d, %q; want UNKNOWN for list's 0 words", code, verdict)
+		}
+	})
+	t.Run("sessions with no asked", func(t *testing.T) {
+		dir := twoSessions(t, 1)
+		editJSON(t, filepath.Join(dir, timelineEndFile), 0, noAsked)
+		for _, damage := range []string{"intact", "the first session's questions.jsonl removed"} {
+			if damage != "intact" {
+				if err := os.Remove(filepath.Join(dir, timelineQuestionsFile)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if verdict, code := scoreKept(t, dir); code != 1 || !strings.Contains(verdict, "keeps no asked, the format of d11c3210") {
+				t.Errorf("%s: exit %d, %q; want UNKNOWN naming d11c3210's format", damage, code, verdict)
+			}
+		}
+	})
 }
 
 // TestWordsAfterASearchTimedOutAreUnknown fails if -score of a kept session counts a word whose
@@ -181,12 +257,38 @@ func lateWebAnswer(t *testing.T, timedOut bool) (verdict string, code int) {
 // question's: here 2-web.wav's late answer, which comes in 3-list.wav's answer, must leave list
 // with no measured word. The control, the same session with no timeout, gives list its 109.
 func TestWordsAfterASearchTimedOutAreUnknown(t *testing.T) {
-	if verdict, code := lateWebAnswer(t, false); code != 0 || !strings.Contains(verdict, "list 109 measured, 0 unknown") {
+	if _, verdict, code := lateWebAnswer(t, false); code != 0 || !strings.Contains(verdict, "list 109 measured, 0 unknown") {
 		t.Fatalf("control, no timeout: exit %d, %q; want PASS with list's 109 words", code, verdict)
 	}
-	verdict, code := lateWebAnswer(t, true)
+	_, verdict, code := lateWebAnswer(t, true)
 	if code == 0 || !strings.HasPrefix(verdict, "UNKNOWN: measured words by kind: list 0") {
 		t.Fatalf("2-web.wav's search timed out before its late answer: exit %d, %q; want UNKNOWN, list 0 measured", code, verdict)
+	}
+}
+
+// TestARunsLongAnalysisIsNotAMissingSession fails if liveRun, which serves every session a run
+// opens, takes a run's analysis after its last session, here held up 4 s in Deepgram, for a
+// session that never connected. Sol's reproduction on PR #277, round 2: "no connection reached
+// the GPT-Live test server", where the control, with no hold-up, read PASS.
+func TestARunsLongAnalysisIsNotAMissingSession(t *testing.T) {
+	runParallel(t)
+	for _, delay := range []time.Duration{0, 4 * time.Second} {
+		o := liveOptions(t, writeQuestions(t, []string{"1-list.wav"}, 400))
+		deepgram := newFakeListen(t)
+		var once sync.Once
+		deepgram.edit = func(name string) (string, bool) {
+			once.Do(func() { time.Sleep(delay) })
+			return name, true
+		}
+		code, report, _ := liveRun(t, o, deepgram, func(q int) *liveAnswer {
+			if q == 1 {
+				return plainAnswer(110)
+			}
+			return nil
+		})
+		if code != 0 {
+			t.Fatalf("Deepgram held up %v: exit %d; want PASS\n%s", delay, code, report)
+		}
 	}
 }
 
@@ -342,17 +444,27 @@ func checkReopen(t *testing.T, tc *reopenCase) {
 	t.Helper()
 	out := filepath.Join(t.TempDir(), "run")
 	o := liveOptions(t, writeQuestions(t, []string{"1-list.wav", "2-list.wav", "3-list.wav", "4-list.wav"}, 400))
-	// A second of the wall clock: three unanswered questions end the session in a few seconds,
-	// and an answer that comes, or GPT-Live's close, is seen well within it on a loaded machine.
-	o.out, o.keep, o.answerTimeout, o.playRate = out, true, time.Second, timelineQuestionRate*liveSpeed
+	// Two seconds of the wall clock: three unanswered questions end the session in a few
+	// seconds, and an answer that comes, or GPT-Live's close, is seen well within it on a loaded
+	// machine (at one second, a held-up fake's answer to 3-list.wav came after it in 4 of 30 runs
+	// on two busy CPUs).
+	o.out, o.keep, o.answerTimeout, o.playRate = out, true, 2*time.Second, timelineQuestionRate*liveSpeed
 	server, deepgram := gptlivetest.NewServer(t), newFakeListen(t)
 	var stdout, stderr strings.Builder
 	done := make(chan int, 1)
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		done <- runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, liveSpeed), &stdout, &stderr)
 	}()
+	deadlineAt := time.Now().Add(90 * time.Second)
+	// Each session is waited for within the run's 90 s, as liveRun does: the instrument opens
+	// the second only after closing the first, which a held-up machine can make slow.
 	session := func(answerFor func(int) *liveAnswer) (*gptlivetest.Conn, chan int, chan struct{}) {
-		conn := server.Connection(t)
+		conn := server.ConnectionBefore(t, finished, time.Until(deadlineAt))
+		if conn == nil {
+			t.Fatal("the run ended before its session opened")
+		}
 		conn.Start(t)
 		conn.Expect(t, gptlivetest.SessionUnmute)
 		conn.StreamEvery(t, gptlivetest.StreamDelta/liveSpeed)
@@ -395,7 +507,7 @@ func checkReopen(t *testing.T, tc *reopenCase) {
 		t.Fatalf("exit %d, verdict %q; want %q\n%s", code, last, tc.verdict, report)
 	}
 	// GPT-Live closes the first session once it has heard 2-list.wav; on a loaded machine the run
-	// can see that close only after 2-list.wav's second of waiting is over and 3-list.wav began,
+	// can see that close only after 2-list.wav's wait for an answer is over and 3-list.wav began,
 	// which the close then cuts short (1 run in 10 on two busy CPUs). Either way the new session
 	// must ask again from 2-list.wav, the first left unanswered.
 	got := keptNames(t, out)

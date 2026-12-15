@@ -1892,7 +1892,9 @@ provider with its key.
    `list` question; its report leaves out what needs to know where each answer starts. A later
    session with no `questions.jsonl`, or a session whose `questions.jsonl` holds fewer or more
    questions than `run-end.json`'s `asked` says, reads UNKNOWN: a lost question would take its
-   kind out of the verdict. One with no `events.jsonl`, from before it, reports no GPT-Live
+   kind out of the verdict. So does a run kept by d11c3210, whose format no kept run uses: a
+   `search_timeout` of `true`, which does not say where the run stopped waiting, or more than
+   one session and no `asked`. One with no `events.jsonl`, from before it, reports no GPT-Live
    events.
 4. Read the report. Each session is scored on its own stream: its words, their windows and its
    anchors are its own, since no anchor carries over to a new session (D15), and the verdict

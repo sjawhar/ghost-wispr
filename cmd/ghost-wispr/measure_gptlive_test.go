@@ -1506,7 +1506,9 @@ func speakAnswer(t testing.TB, conn *gptlivetest.Conn, a *liveAnswer, first int,
 // liveRun runs the instrument against GPT-Live's test server, which answers as answerFor says,
 // liveSpeed times as fast as real time, and returns its exit code, its report and the questions
 // the server heard. It serves each session the run opens, a new one after a short end included:
-// answerFor numbers the questions across them, from 1.
+// answerFor numbers the questions across them, from 1. After a session closes it waits, within
+// the run's 90 s, for the next session or the run's end, its analysis included, however long
+// that takes (Sol's review of PR #277, round 2).
 func liveRun(t *testing.T, o *timelineOptions, deepgram *fakeListen, answerFor func(int) *liveAnswer) (code int, report string, heard int) {
 	t.Helper()
 	server := gptlivetest.NewServer(t)
@@ -1518,12 +1520,13 @@ func liveRun(t *testing.T, o *timelineOptions, deepgram *fakeListen, answerFor f
 		code = runTimeline(t.Context(), o, fakeLiveBackends(server, deepgram, liveSpeed), &stdout, &stderr)
 	}()
 	questions := make(chan int, 256)
-	deadline := time.After(90 * time.Second)
+	deadlineAt := time.Now().Add(90 * time.Second)
+	deadline := time.After(time.Until(deadlineAt))
 	for first := true; ; first = false {
 		var conn *gptlivetest.Conn
 		if first {
 			conn = server.Connection(t)
-		} else if conn = server.ConnectionBefore(t, finished); conn == nil {
+		} else if conn = server.ConnectionBefore(t, finished, time.Until(deadlineAt)); conn == nil {
 			break
 		}
 		conn.Start(t)
@@ -2337,6 +2340,7 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"ends the session there, since the late answer could still come in it and would be taken for the next question's",
 		"A later session with no `questions.jsonl`, or a session whose `questions.jsonl` holds fewer or more questions than `run-end.json`'s `asked` says, reads UNKNOWN",
 		"it belongs to the question whose search timed out and is unknown",
+		"So does a run kept by d11c3210, whose format no kept run uses: a `search_timeout` of `true`, which does not say where the run stopped waiting, or more than one session and no `asked`",
 		"the next question waits for that answer",
 		"opens a new GPT-Live session and asks again from the first question the old one left unanswered",
 		"Each session is scored on its own stream",

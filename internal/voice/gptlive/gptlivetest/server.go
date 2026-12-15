@@ -147,9 +147,11 @@ func (s *Server) Connection(t testing.TB) *Conn {
 	}
 }
 
-// ConnectionBefore is Connection, but returns nil, with no failure, when stop
-// closes before a client connects.
-func (s *Server) ConnectionBefore(t testing.TB, stop <-chan struct{}) *Conn {
+// ConnectionBefore is Connection, but waits up to wait, and returns nil, with
+// no failure, when stop closes before a client connects: a test that serves
+// every session a client opens waits for the next one while the client may
+// still be busy, or done.
+func (s *Server) ConnectionBefore(t testing.TB, stop <-chan struct{}, wait time.Duration) *Conn {
 	t.Helper()
 	select {
 	case conn := <-s.conns:
@@ -157,7 +159,7 @@ func (s *Server) ConnectionBefore(t testing.TB, stop <-chan struct{}) *Conn {
 		return conn
 	case <-stop:
 		return nil
-	case <-time.After(defaultWait):
+	case <-time.After(wait):
 		t.Fatal("no connection reached the GPT-Live test server")
 		return nil
 	}

@@ -519,11 +519,16 @@ func scoreTimeline(ctx context.Context, o *timelineOptions, dg *timelineDeepgram
 // being the first's, and may hold no question: a run stopped while it opened keeps one. Each
 // session's questions.jsonl must hold as many questions as run-end.json says it asked (asked), a
 // final record naming every session: a question whose line is lost would take its kind out of
-// the verdict and give its words to another (Sol's reproduction on PR #277).
+// the verdict and give its words to another (Sol's reproduction on PR #277). A run of more than
+// one session whose run-end.json keeps no asked, the format of d11c3210, is a timelineKeptError
+// too: no such kept run exists, and nothing could check its questions.
 func loadTimelineRun(dir string) ([]*timelineTrace, error) {
 	first, err := loadTimelineTrace(dir, false)
 	if err != nil {
 		return nil, err
+	}
+	if len(first.reopened) > 0 && first.asked == nil {
+		return nil, keptErrorf("%s names %d more sessions and keeps no asked, the format of d11c3210: nothing checks that each session's %s holds every question it asked", timelineEndFile, len(first.reopened), timelineQuestionsFile)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -1765,6 +1770,12 @@ func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 			}
 			var q timelineQuestionLine
 			if err := json.Unmarshal(line, &q); err != nil {
+				var old struct {
+					SearchTimeout *bool `json:"search_timeout"`
+				}
+				if json.Unmarshal(line, &old) == nil && old.SearchTimeout != nil {
+					return nil, keptErrorf("%s line %d: search_timeout %t is the format of d11c3210, which says the run stopped waiting for a search but not where on the stream, so the search's late answer cannot be told from a later question's", timelineQuestionsFile, k+1, *old.SearchTimeout)
+				}
 				return nil, keptErrorf("%s line %d: %v", timelineQuestionsFile, k+1, err)
 			}
 			if !slices.Contains(timelineKinds, q.Kind) || q.N < 0 || q.N > tr.n || len(tr.questions) > 0 && q.N < tr.questions[len(tr.questions)-1].start {
