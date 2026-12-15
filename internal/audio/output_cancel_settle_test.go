@@ -10,15 +10,13 @@ import (
 	"time"
 
 	"github.com/sjawhar/ghost-wispr/internal/logtest"
+	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 )
 
 // idleHeldStream holds the mixer in its idle close's first query of what the
 // device still holds, and then reports nothing held, so the stream closes. It
 // counts every query: a mixer that asks before the history has passed asks
-// again on each idle frame. Its writes return at once, as a null PCM's, so
-// the pacer lets the mixer write the history's silence ahead of real time:
-// the query comes before the speech's end hold has passed, and the speech
-// ends only with the close.
+// again on each idle frame. Its writes return at once, as a null PCM's.
 type idleHeldStream struct {
 	*fakeStream
 	barrier *probeBarrier
@@ -39,16 +37,27 @@ func (s *idleHeldStream) queuedFrames() int {
 // the close ends the speech, which settles the Cancel, but woke no Drain,
 // which then waited for audio that never came (Sol's review of #153 at
 // 4b9830e). The Cancel comes while the mixer is in its idle close, after
-// the input ran out of audio and before its speech ended.
+// the input ran out of audio and before its speech ended. The Output's clock
+// moves 1 ms each time the mixer reads it, not with real time: the idle close
+// (IdleClose of 1 ms) asks the device after the history's ten silent frames,
+// some twenty reads, while the speech's end hold needs a hundred. However
+// long the mixer takes to reach the query, the speech ends only with the
+// close.
 func TestACancelledDrainReturnsWhenTheStreamClosesIdle(t *testing.T) {
 	logged := logtest.Capture(t)
 	barrier := newProbeBarrier()
 	stream := &idleHeldStream{fakeStream: newFakeStream(48000), barrier: barrier}
 	closed := make(chan struct{})
+	base := monoclock.Now()
+	var reads atomic.Int64
 	out := NewOutput(OutputConfig{
 		IdleClose: time.Millisecond,
 		Open:      func(string) (PlaybackStream, int, error) { return stream, 48000, nil },
 		Closing:   func(closeStream func() error) { _ = closeStream(); close(closed) },
+		Stamp: func() monoclock.Stamp {
+			k := reads.Add(1)
+			return monoclock.Stamp{Wall: base.Wall.Add(time.Duration(k) * time.Millisecond), Mono: base.Mono + k*int64(time.Millisecond)}
+		},
 	})
 	t.Cleanup(func() {
 		barrier.unblock()
