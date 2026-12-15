@@ -1115,6 +1115,12 @@ func (s *SQLiteStore) init(dbPath string) error {
 	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_record_reply_event ON voice_record(event_id) WHERE kind = 'reply'`); err != nil {
 		return fmt.Errorf("create reply event uniqueness index: %w", err)
 	}
+	if err := s.runOnce("held-said-delivery", `
+		UPDATE voice_record SET status = 'delivery_held'
+		WHERE kind = 'said' AND held != 0 AND COALESCE(status, '') = '';
+	`); err != nil {
+		return fmt.Errorf("migrate held voice delivery: %w", err)
+	}
 	if err := s.runOnce("clear-ended-session-held-results", `
 		UPDATE voice_record SET held = 0 WHERE held != 0
 		  AND session_id IN (SELECT id FROM sessions WHERE status != 'active');

@@ -15,7 +15,8 @@ function exchangeOfEachKind(text = (words: string) => words): VoiceExchange {
     exchange: 2,
     at: '2026-12-02T09:01:04Z',
     heard: [{ id: 4, at: '2026-12-02T09:01:04Z', text: text('File the notes.'), held: false }],
-    said: [{ id: 9, at: '2026-12-02T09:01:10Z', text: text('I filed INFRA-9.'), held: true }],
+    said: [{ id: 9, at: '2026-12-02T09:01:10Z', text: text('I filed INFRA-9.'), held: false }],
+    held: [{ id: 13, at: '2026-12-02T09:01:12Z', text: text('A held answer.'), held: true }],
     uncertain: [{ id: 12, at: '2026-12-02T09:01:11Z', text: text('Unconfirmed.'), held: false }],
     calls: [{ id: 5, at: '2026-12-02T09:01:05Z', name: 'file_issue', status: 'done' }],
     writes: [
@@ -59,6 +60,33 @@ function show(sessionId: string, exchanges: VoiceExchange[], error = '') {
 describe('VoiceRecord', () => {
   afterEach(resetState)
 
+  it('separates held, pending and unknown voice words from confirmed words', () => {
+    const exchange = exchangeOfEachKind()
+    const at = exchange.at
+    Object.assign(exchange, {
+      held: [
+        { id: 21, at, text: 'waiting result', held: true },
+        { id: 22, at, text: 'past result', held: false },
+      ],
+      uncertain: [
+        { id: 23, at, text: 'waiting for playback', held: false, pending: true },
+        { id: 24, at, text: 'not heard', held: false },
+      ],
+    })
+    show('s1', [exchange])
+    render(VoiceRecord, { sessionId: 's1' })
+    const [waiting, past] = screen.getAllByTestId('voice-held')
+    expect(waiting.textContent).toContain('waiting result')
+    expect(waiting.textContent).toContain('held')
+    expect(past.textContent).toContain('past result')
+    expect(past.textContent).toContain('held, not played')
+    const [pending, unknown] = screen.getAllByTestId('voice-uncertain')
+    expect(pending.textContent).toContain('not confirmed heard yet')
+    expect(unknown.textContent).toContain('not confirmed heard')
+    expect(unknown.textContent).not.toContain('yet')
+    expect(screen.getAllByTestId('voice-said')).toHaveLength(1)
+  })
+
   it('shows the reason a write failed without replacing its text', () => {
     const exchange = exchangeOfEachKind()
     exchange.writes[0] = { ...exchange.writes[0], status: 'error', reason: 'DENIED' }
@@ -98,7 +126,7 @@ describe('VoiceRecord', () => {
     expect(within(exchange).getByTestId('voice-heard').textContent).toContain('File the notes.')
     const said = within(exchange).getByTestId('voice-said')
     expect(said.textContent).toContain('I filed INFRA-9.')
-    expect(said.textContent).toContain('held')
+    expect(within(exchange).getByTestId('voice-held').textContent).toContain('held')
     const uncertain = within(exchange).getByTestId('voice-uncertain')
     expect(uncertain.textContent).toContain('Unconfirmed.')
     expect(uncertain.textContent).toContain('not confirmed heard')

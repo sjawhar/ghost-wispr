@@ -208,7 +208,7 @@ var voiceReplySchema = voiceRowFields(map[string]any{
 // /api/sessions/{id}/voice-record (voiceExchangeView).
 var voiceExchangeSchema = map[string]any{
 	"type":     "object",
-	"required": []string{"session_id", "exchange", "at", "heard", "said", "calls", "writes", "messages", "replies"},
+	"required": []string{"session_id", "exchange", "at", "heard", "said", "held", "calls", "writes", "messages", "replies"},
 	"properties": map[string]any{
 		"session_id": map[string]any{"type": "string", "description": "The recording session the exchange happened in: this one, or one merged into it"},
 		"exchange":   map[string]any{"type": "integer", "description": "The exchange's number in its recording session"},
@@ -217,14 +217,19 @@ var voiceExchangeSchema = map[string]any{
 			"text": map[string]any{"type": "string"},
 			"held": map[string]any{"type": "boolean"},
 		})},
-		"said": map[string]any{"type": "array", "description": "What the voice said", "items": voiceRowFields(map[string]any{
-			"text": map[string]any{"type": "string"},
-			"held": map[string]any{"type": "boolean", "description": "The answer waits for the room to ask for it"},
-		})},
-		"uncertain": map[string]any{"type": "array", "description": "Model text whose playback could not be confirmed; it is not a pending answer", "items": voiceRowFields(map[string]any{
+		"said": map[string]any{"type": "array", "description": "Voice words confirmed heard", "items": voiceRowFields(map[string]any{
 			"text": map[string]any{"type": "string"},
 			"held": map[string]any{"type": "boolean"},
 		})},
+		"held": map[string]any{"type": "array", "description": "Voice words held from the room", "items": voiceRowFields(map[string]any{
+			"text": map[string]any{"type": "string"},
+			"held": map[string]any{"type": "boolean", "description": "The result remains held in its recording session"},
+		})},
+		"uncertain": map[string]any{"type": "array", "description": "Voice words not confirmed heard", "items": voiceRowFields(map[string]any{
+			"text":    map[string]any{"type": "string"},
+			"held":    map[string]any{"type": "boolean"},
+			"pending": map[string]any{"type": "boolean", "description": "Playback is still being decided"},
+		}, "pending")},
 		"calls": map[string]any{"type": "array", "description": "Each function the voice called; a write refused after pause includes its arguments", "items": voiceRowFields(map[string]any{
 			"name":      map[string]any{"type": "string", "description": "The function, such as dispatch_read"},
 			"status":    map[string]any{"type": "string", "description": "Where the call stands, such as ok, error, refused or cancelled"},

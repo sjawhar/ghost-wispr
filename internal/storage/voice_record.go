@@ -9,8 +9,12 @@ import (
 	"time"
 )
 
-// VoiceDeliveryUnknown marks generated speech not confirmed heard by the room.
-const VoiceDeliveryUnknown = "delivery_unknown"
+// Voice delivery statuses distinguish provisional, unheard and held words.
+const (
+	VoiceDeliveryPending = "delivery_pending"
+	VoiceDeliveryUnknown = "delivery_unknown"
+	VoiceDeliveryHeld    = "delivery_held"
+)
 
 // VoiceItem is one row of the meeting voice record.
 type VoiceItem struct {
@@ -33,6 +37,11 @@ type VoiceItem struct {
 	ReplyTo     *int64
 	Held        bool
 	AnnouncedAt *time.Time
+}
+
+// HeldResult reports a result still held for this recording session.
+func HeldResult(item *VoiceItem) bool {
+	return item.Held && (item.Kind != "said" || item.Status == VoiceDeliveryHeld)
 }
 
 // VoiceItemUpdate changes only nonempty fields of a record row.
@@ -189,6 +198,51 @@ func (s *SQLiteStore) SetVoiceItemText(id int64, text string) error {
 		return fmt.Errorf("set voice record row %d's text: %w", id, err)
 	}
 	return nil
+}
+
+// SetVoiceDelivery decides a pending said row once and moves it to the
+// final speech's exchange and heard span. An erased target span is refused.
+func (s *SQLiteStore) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, from, to time.Time) (bool, error) {
+	switch status {
+	case "", VoiceDeliveryUnknown, VoiceDeliveryHeld:
+	default:
+		return false, fmt.Errorf("set voice delivery: invalid status %q", status)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, fmt.Errorf("begin voice delivery update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	fromText, toText := questionTime(from), questionTime(to)
+	result, err := tx.Exec(`UPDATE voice_record SET text = ?, status = ?, exchange = ?, heard_from = ?, heard_to = ?,
+		held = CASE WHEN ? AND EXISTS (SELECT 1 FROM sessions WHERE id = voice_record.session_id AND status = 'active') THEN 1 ELSE 0 END
+		WHERE id = ? AND kind = 'said' AND status = ?
+		  AND NOT EXISTS (SELECT 1 FROM voice_question_erasures WHERE session_id = voice_record.session_id AND heard_from <= ? AND heard_to >= ?)`,
+		optionalText(text), optionalText(status), exchange, fromText, toText, held, id, VoiceDeliveryPending, toText, fromText)
+	if err != nil {
+		return false, fmt.Errorf("set voice delivery for row %d: %w", id, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("set voice delivery for row %d: %w", id, err)
+	}
+	if n == 0 {
+		var erased bool
+		err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM voice_record AS r
+			WHERE r.id = ? AND r.kind = 'said' AND r.status = ?
+			  AND EXISTS (SELECT 1 FROM voice_question_erasures AS e WHERE e.session_id = r.session_id AND e.heard_from <= ? AND e.heard_to >= ?))`,
+			id, VoiceDeliveryPending, toText, fromText).Scan(&erased)
+		if err != nil {
+			return false, fmt.Errorf("check erased delivery span for row %d: %w", id, err)
+		}
+		if erased {
+			return false, fmt.Errorf("set voice delivery for row %d: %w", id, ErrVoiceItemErased)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit voice delivery for row %d: %w", id, err)
+	}
+	return n != 0, nil
 }
 
 // VoiceItems lists session sessionID's rows by exchange, then as they came.

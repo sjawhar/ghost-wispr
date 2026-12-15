@@ -242,6 +242,7 @@ describe('SessionList', () => {
       at: '2026-11-11T10:00:01Z',
       heard: [{ id: 1, at: '2026-11-11T10:00:01Z', text: 'Erased record words', held: false }],
       said: [],
+      held: [],
       calls: [],
       writes: [],
       messages: [],

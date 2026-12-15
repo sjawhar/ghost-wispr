@@ -348,7 +348,7 @@ func TestPastMeetingsCallsTheStore(t *testing.T) {
 func TestWisprStateGivesStateLightHeldAndHelp(t *testing.T) {
 	replyTo := int64(2)
 	store := &fakeStore{voiceItems: []storage.VoiceItem{
-		{Kind: "said", Text: "The recording is ready.", Held: true},
+		{Kind: "said", Text: "The recording is ready.", Held: true, Status: storage.VoiceDeliveryHeld},
 		{ID: 1, Kind: "message", Name: "ask_agent", Text: "Ask the release agent.", Target: "INFRA-1", EventID: "message-1", Status: "ok"},
 		{ID: 2, Kind: "message", Name: "ask_agent", Text: "Already answered.", Status: "ok"},
 		{Kind: "reply", ReplyTo: &replyTo},

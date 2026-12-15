@@ -74,7 +74,8 @@ func TestWisprStateTracksOnlyUnansweredAsks(t *testing.T) {
 func TestWisprStateNeverTreatsUncertainSpeechAsPending(t *testing.T) {
 	items := []storage.VoiceItem{
 		{Kind: "said", Text: "unconfirmed", Held: true, Status: "delivery_unknown"},
-		{Kind: "said", Text: "genuine late answer", Held: true},
+		{Kind: "said", Text: "pending", Held: true, Status: "delivery_pending"},
+		{Kind: "said", Text: "genuine late answer", Held: true, Status: "delivery_held"},
 		{Kind: "reply", Text: "agent reply", Held: true},
 	}
 	held, _ := voiceRecordState(items)

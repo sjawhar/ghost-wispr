@@ -72,12 +72,12 @@ func voiceRecordStore(t *testing.T, writeLink string) *storage.SQLiteStore {
 const wantRecordPage = `[
   {"session_id": "20261202090000", "exchange": 1, "at": "2026-12-02T09:00:05Z",
    "heard": [{"id": 1, "at": "2026-12-02T09:00:05Z", "text": "Wispr, what is happening with INFRA-1027?", "held": false}],
-   "said": [{"id": 3, "at": "2026-12-02T09:00:08Z", "text": "INFRA-1027 is in review.", "held": false}],
+   "said": [{"id": 3, "at": "2026-12-02T09:00:08Z", "text": "INFRA-1027 is in review.", "held": false}], "held": [],
    "calls": [{"id": 2, "at": "2026-12-02T09:00:06Z", "name": "dispatch_read", "status": "ok"}],
    "writes": [], "messages": [], "replies": []},
   {"session_id": "20261202090000", "exchange": 2, "at": "2026-12-02T09:01:04Z",
    "heard": [{"id": 4, "at": "2026-12-02T09:01:04Z", "text": "Wispr, file the notes and ask the release agent if it shipped.", "held": false}],
-   "said": [{"id": 9, "at": "2026-12-02T09:01:10Z", "text": "I filed INFRA-9 and asked the release agent.", "held": false}],
+   "said": [{"id": 9, "at": "2026-12-02T09:01:10Z", "text": "I filed INFRA-9 and asked the release agent.", "held": false}], "held": [],
    "calls": [
      {"id": 5, "at": "2026-12-02T09:01:05Z", "name": "file_issue", "status": "done"},
      {"id": 7, "at": "2026-12-02T09:01:07Z", "name": "ask_agent", "status": "ok"}],
@@ -90,7 +90,7 @@ const wantRecordPage = `[
      "replies": [{"id": 10, "at": "2026-12-02T09:02:00Z", "text": "<b>Shipped</b> at noon.", "held": true}]}],
    "replies": []},
   {"session_id": "20261202090000", "exchange": 3, "at": "2026-12-02T09:02:05Z",
-   "heard": [], "said": [], "calls": [], "writes": [], "messages": [],
+   "heard": [], "said": [], "held": [], "calls": [], "writes": [], "messages": [],
    "replies": [{"id": 11, "at": "2026-12-02T09:02:05Z", "text": "Unrelated news.", "held": true}]}
 ]`
 
@@ -461,7 +461,7 @@ func TestOpenAPISpecDocumentsTheVoiceRecord(t *testing.T) {
 		}
 	}
 	exchange, _ := dig(t, responses, "200", "content", "application/json", "schema", "items", "properties").(map[string]any)
-	for _, field := range []string{"session_id", "exchange", "at", "heard", "said", "uncertain", "calls", "writes", "messages", "replies"} {
+	for _, field := range []string{"session_id", "exchange", "at", "heard", "said", "held", "uncertain", "calls", "writes", "messages", "replies"} {
 		if _, found := exchange[field]; !found {
 			t.Errorf("an exchange's properties = %v, want %s", exchange, field)
 		}
@@ -471,7 +471,8 @@ func TestOpenAPISpecDocumentsTheVoiceRecord(t *testing.T) {
 		t.Errorf("exchange required = %v, want uncertain optional", required)
 	}
 	for list, fields := range map[string][]string{
-		"uncertain": {"text", "held"},
+		"held":      {"text", "held"},
+		"uncertain": {"text", "held", "pending"},
 		"writes":    {"act", "status", "reason", "target", "link", "arguments", "left_the_unit"},
 		"messages":  {"act", "status", "reason", "target", "arguments", "left_the_unit", "replies"},
 		"calls":     {"name", "status"},

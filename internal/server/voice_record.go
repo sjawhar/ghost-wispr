@@ -49,6 +49,7 @@ type voiceExchangeView struct {
 	Heard     []voiceWordsView   `json:"heard"`
 	Said      []voiceWordsView   `json:"said"`
 	Uncertain []voiceWordsView   `json:"uncertain,omitempty"`
+	Held      []voiceWordsView   `json:"held"`
 	Calls     []voiceCallView    `json:"calls"`
 	Writes    []voiceWriteView   `json:"writes"`
 	Messages  []voiceMessageView `json:"messages"`
@@ -56,10 +57,11 @@ type voiceExchangeView struct {
 }
 
 type voiceWordsView struct {
-	ID   int64     `json:"id"`
-	At   time.Time `json:"at"`
-	Text string    `json:"text"`
-	Held bool      `json:"held"`
+	ID      int64     `json:"id"`
+	At      time.Time `json:"at"`
+	Text    string    `json:"text"`
+	Held    bool      `json:"held"`
+	Pending bool      `json:"pending,omitempty"`
 }
 
 type voiceCallView struct {
@@ -178,7 +180,7 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 		}
 		exchange := &voiceExchangeView{
 			SessionID: item.SessionID, Exchange: item.Exchange, At: item.At,
-			Heard: []voiceWordsView{}, Said: []voiceWordsView{}, Calls: []voiceCallView{},
+			Heard: []voiceWordsView{}, Said: []voiceWordsView{}, Held: []voiceWordsView{}, Calls: []voiceCallView{},
 			Writes: []voiceWriteView{}, Messages: []voiceMessageView{}, Replies: []voiceReplyView{},
 		}
 		exchanges[k] = exchange
@@ -198,11 +200,15 @@ func voiceExchanges(items []storage.VoiceItem) []*voiceExchangeView {
 		case "said":
 			exchange := of(item)
 			words := voiceWordsView{ID: item.ID, At: item.At, Text: item.Text, Held: item.Held}
-			if item.Status == storage.VoiceDeliveryUnknown {
-				words.Held = false
-				exchange.Uncertain = append(exchange.Uncertain, words)
-			} else {
+			switch item.Status {
+			case "":
 				exchange.Said = append(exchange.Said, words)
+			case storage.VoiceDeliveryHeld:
+				exchange.Held = append(exchange.Held, words)
+			default:
+				words.Held = false
+				words.Pending = item.Status == storage.VoiceDeliveryPending
+				exchange.Uncertain = append(exchange.Uncertain, words)
 			}
 		case "call":
 			exchange := of(item)
