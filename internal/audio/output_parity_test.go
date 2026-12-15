@@ -89,7 +89,7 @@ func TestSpeechMixesAsMainWhoeverOwnsIt(t *testing.T) {
 // stream takes and the input's output before the clip.
 func mixSpeechOwned(pcm []byte, owner func(sample int) int) (out []int16, contrib []float32) {
 	o := &Output{inputs: map[string]*outputInput{}, wake: make(chan struct{}, 1), eventWake: make(chan struct{}, 1)}
-	o.startStream()
+	o.startStream(4800, 480)
 	pbs := map[int]*Playback{}
 	playback := func(k int) *Playback {
 		if pbs[k] == nil {
@@ -132,7 +132,7 @@ func TestTheMixerAllocatesNothingAsOwnersComeAndGo(t *testing.T) {
 	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
 	runtime.MemProfileRate = 1
 	o := &Output{inputs: map[string]*outputInput{}, wake: make(chan struct{}, 1), eventWake: make(chan struct{}, 1)}
-	o.startStream()
+	o.startStream(4800, 480)
 	ps := []*Playback{o.Begin(InputVoice, "p"), o.Begin(InputVoice, "q")}
 	in := ps[0].in
 	in.setRate(24000)
@@ -212,7 +212,7 @@ func BenchmarkMixSpeech(b *testing.B) {
 		for _, turn := range []int{0, 2400, 8} {
 			b.Run(fmt.Sprintf("%dkHz/turns%d", rate/1000, turn), func(b *testing.B) {
 				o := &Output{inputs: map[string]*outputInput{}, wake: make(chan struct{}, 1), eventWake: make(chan struct{}, 1)}
-				o.startStream()
+				o.startStream(4800, 480)
 				ps := []*Playback{o.Begin(InputVoice, 0), o.Begin(InputVoice, 1), o.Begin(InputVoice, 2)}
 				in := ps[0].in
 				in.setRate(rate)

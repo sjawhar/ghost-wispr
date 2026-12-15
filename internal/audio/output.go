@@ -255,6 +255,9 @@ type Output struct {
 	// mixed counts the frames mixed, and written the last of them the
 	// stream has taken: a Drain waits for its playback's last frame.
 	mixed, written uint64
+	// safeFrame is the last complete frame the stream has taken beyond the
+	// history a Drop can return. historyFrames is rounded up to whole frames.
+	safeFrame, historyFrames uint64
 	// pos is how many samples the open stream has been given, the position
 	// of the next frame.
 	pos int64
@@ -568,7 +571,7 @@ type Playback struct {
 	out   *Output
 	in    *outputInput
 	owner any           // whose speech it is (Begin); its events carry it (SpeechEvent.Owner)
-	wake  chan struct{} // signalled when a Write or Drain of it may go on
+	wake  chan struct{} // signalled when its one writer's Write may go on; Drain and WaitSettled wait on their own
 	// Guarded by out.mu:
 	gen     *playGen
 	pending int    // samples queued and not yet taken by the stream
@@ -653,8 +656,9 @@ const frameStamps = 2048
 // it during a speech waits for the mixer to take it in, which takes off what
 // the device gives back unheard (endSpeech): their Drain waits until then.
 type playGen struct {
-	err      error
-	settling bool
+	err       error
+	settling  bool
+	safeFrame uint64
 }
 
 // playedTime adds up audio from its sample count at each rate, exactly.
@@ -839,6 +843,7 @@ func (p *Playback) Drain(ctx context.Context) error {
 	o, in := p.out, p.in
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	var wake chan struct{}
 	for {
 		if err := p.gen.err; err != nil {
 			if !p.gen.settling || p.seq == 0 || p.seq < in.startFrame {
@@ -847,7 +852,10 @@ func (p *Playback) Drain(ctx context.Context) error {
 		} else if p.pending == 0 && (in.last != p || in.idle()) && o.written >= p.seq {
 			return nil
 		}
-		if err := o.waitRoom(ctx, p.wake); err != nil {
+		if wake == nil {
+			wake = make(chan struct{}, 1)
+		}
+		if err := o.waitRoom(ctx, wake); err != nil {
 			return err
 		}
 	}
@@ -909,6 +917,41 @@ func (p *Playback) SampleTaken(k int64) (at time.Time, mono int64, ok bool) {
 	return s.at, s.mono, true
 }
 
+// Settled reports the prefix of input samples that a stream write has taken
+// and that has passed beyond the history a Drop can return. Once gone is
+// true, the playback's generation ended and its prefix will not grow.
+func (p *Playback) Settled() (k int64, gone bool) {
+	p.out.mu.Lock()
+	defer p.out.mu.Unlock()
+	return p.settledLocked(), p.gen.err != nil
+}
+
+// WaitSettled waits for the requested prefix, the end of the generation, or
+// the context. A stream failure closes the receipt as ErrOutputClosed.
+func (p *Playback) WaitSettled(ctx context.Context, k int64) error {
+	o := p.out
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var wake chan struct{}
+	for {
+		if p.settledLocked() >= k {
+			return nil
+		}
+		if p.gen.err != nil {
+			if errors.Is(p.gen.err, ErrCancelled) {
+				return ErrCancelled
+			}
+			return ErrOutputClosed
+		}
+		if wake == nil {
+			wake = make(chan struct{}, 1)
+		}
+		if err := o.waitRoom(ctx, wake); err != nil {
+			return err
+		}
+	}
+}
+
 // mark counts the playback's next sample as landing in frame. The caller
 // holds the Output's mu.
 func (p *Playback) mark(frame uint64) {
@@ -923,32 +966,22 @@ func (p *Playback) mark(frame uint64) {
 		}
 	}
 	if p.markN == len(p.marks) {
-		p.markFloor = p.marks[p.markHead].end
-		p.markHead = (p.markHead + 1) % len(p.marks)
-		p.markN--
+		if p.marks[p.markHead].frame <= p.out.safeFrame {
+			p.markFloor = p.marks[p.markHead].end
+			p.markHead = (p.markHead + 1) % len(p.marks)
+			p.markN--
+		} else {
+			// A device can grant more than ten seconds of history.
+			// Keep the unsettled marks until its writes pass them.
+			marks := make([]sampleMark, 2*len(p.marks))
+			for i := range p.markN {
+				marks[i] = p.marks[(p.markHead+i)%len(p.marks)]
+			}
+			p.marks, p.markHead = marks, 0
+		}
 	}
 	p.marks[(p.markHead+p.markN)%len(p.marks)] = sampleMark{frame: frame, end: p.taken}
 	p.markN++
-}
-
-// waitRoom waits, with mu released, until the stream takes audio or a
-// playback ends, signalled on wake, the waiting playback's. The caller holds
-// mu.
-func (o *Output) waitRoom(ctx context.Context, wake chan struct{}) error {
-	o.waiting = append(o.waiting, wake)
-	o.mu.Unlock()
-	defer o.mu.Lock()
-	select {
-	case <-wake:
-		return nil
-	case <-ctx.Done():
-		o.mu.Lock()
-		if i := slices.Index(o.waiting, wake); i >= 0 {
-			o.waiting = slices.Delete(o.waiting, i, i+1)
-		}
-		o.mu.Unlock()
-		return ctx.Err()
-	}
 }
 
 // changed wakes every Write and Drain that waits. The caller holds mu.
@@ -973,6 +1006,7 @@ func (o *Output) Cancel(input string) {
 	}
 	cut := !in.idle()
 	gen := in.gen
+	gen.safeFrame = o.safeFrame
 	in.end(ErrCancelled)
 	if in.speaking {
 		// A second Cancel before the mixer takes the first in finds nothing
@@ -1001,8 +1035,10 @@ func (o *Output) Cancel(input string) {
 // when it comes can still hold their audio. Other playbacks, on the same
 // input or not, play on. A speech whose audio it took any of ends, cancelled
 // if the room will not hear all of it; a later playback's audio on the input
-// starts a speech of its own. A Write or Drain of a playback it ended returns
-// ErrCancelled. It takes only the Output's mu.
+// starts a speech of its own. A Write, Drain or WaitSettled of a playback it
+// ended returns ErrCancelled, and its Settled prefix stays what had settled
+// when the cut came: what the cut drops never settles. It takes only the
+// Output's mu.
 //
 // It reports which of ps this call ended, read under the Output's mu as it
 // ends them: those still running. One an earlier cut, a Cancel of its input,
@@ -1014,7 +1050,7 @@ func (o *Output) CancelPlaybacks(ps ...*Playback) (ended []*Playback) {
 	for _, p := range ps {
 		p.cut = true
 		if p.gen.err == nil {
-			p.gen = &playGen{err: ErrCancelled}
+			p.gen = &playGen{err: ErrCancelled, safeFrame: o.safeFrame}
 			ended = append(ended, p)
 		}
 	}
@@ -1298,6 +1334,7 @@ func (o *Output) endAll(err error) {
 	now := stamp.Wall
 	o.nowMono = stamp.Mono
 	for _, in := range o.order {
+		in.gen.safeFrame = o.safeFrame
 		in.end(err)
 		o.endSpeech(in, now, true)
 	}
@@ -1858,7 +1895,7 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 	if position == nil {
 		delay, _ = stream.(PlaybackDelayStream)
 	}
-	o.startStream()
+	o.startStream(hist, n)
 	var idleSince time.Time
 	p := pacer{anchor: time.Now()}
 	// quiet is how many frames of silence the stream has been given since
@@ -1880,7 +1917,7 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 		case stepClose:
 			return nil
 		case stepIdle:
-			if q, ok := stream.(interface{ queuedFrames() int }); !ok || quiet >= q.queuedFrames() {
+			if q, ok := stream.(interface{ queuedFrames() int }); (!ok || quiet >= q.queuedFrames()) && quiet >= hist {
 				o.settleAudibles(position, true)
 				o.closeIdle()
 				return nil
@@ -2077,10 +2114,11 @@ func (p *pacer) wrote(took time.Duration, now time.Time) {
 }
 
 // startStream starts the stream positions of a new stream.
-func (o *Output) startStream() {
+func (o *Output) startStream(hist, frame int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.pos, o.streamFrom = 0, o.mixed+1
+	o.historyFrames = uint64((hist + frame - 1) / frame)
 	// A speech waiting to be timed counts positions on the stream that closed.
 	for _, in := range o.order {
 		in.audiblePending = false
@@ -2127,6 +2165,8 @@ func (o *Output) closeIdle() {
 	now := stamp.Wall
 	o.nowMono = stamp.Mono
 	o.endSpeeches(now, false)
+	o.safeFrame = o.written
+	o.changed()
 }
 
 // endStream lets go, once a stream has closed or did not open, or Close has
@@ -2174,6 +2214,9 @@ func (o *Output) wrote(seq uint64, at time.Time, atMono int64) (timing bool) {
 	o.lockForMix()
 	defer o.mu.Unlock()
 	o.written = seq
+	if seq >= o.historyFrames {
+		o.safeFrame = max(o.safeFrame, seq-o.historyFrames)
+	}
 	if s := &o.stamps[seq%uint64(len(o.stamps))]; s.frame == seq {
 		s.taken, s.at, s.mono = true, at, atMono
 	}
