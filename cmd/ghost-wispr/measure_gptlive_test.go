@@ -739,6 +739,164 @@ func TestATraceThatSkipsUnsubmittedDeltasFails(t *testing.T) {
 	}
 }
 
+// TestScoringKeepsTheAdaptersClockFault fails if a kept run whose live run found the adapter's
+// count off the instrument's does not FAIL again under -score, or if a kept run with no record of
+// that check (adapter-clock.json) can PASS: the windows rest on the adapter's counts, and the kept
+// files alone cannot show the adapter counted every delta. Sol's reproduction on PR #275, round 1:
+// an adapter that left the first silent 100 ms out of its count FAILed live and passed -score.
+func TestScoringKeepsTheAdaptersClockFault(t *testing.T) {
+	b := synthAnswers()
+	for i := range b.steps {
+		if e := b.steps[i].trace; e != nil {
+			shifted := *e
+			shifted.N = max(0, e.N-synthDelta)
+			b.steps[i].trace = &shifted
+		}
+	}
+	deepgram := newFakeListen(t)
+	r := recordSynth(t, b)
+	// The control: the live analysis sees the fault in this trace.
+	if live := analyseTimeline(t.Context(), &r.timelineTrace, deepgram.client(), &timelineOptions{}); !strings.HasPrefix(live.verdict, "FAIL: the adapter's clock is not the primary stream's") {
+		t.Fatalf("live verdict %q, want FAIL for the adapter's clock", live.verdict)
+	}
+	var stdout, stderr strings.Builder
+	code := scoreTimeline(t.Context(), &timelineOptions{score: r.dir}, deepgram.client(), &stdout, &stderr)
+	if code != 1 || !strings.HasSuffix(stdout.String(), "\nFAIL: the adapter's clock is not the primary stream's (at an audio delta 0.100 s into the stream the adapter's n is 0, the instrument's count 2400)\n") {
+		t.Fatalf("-score exit %d with\n%s\nwant 1 and the live run's clock FAIL", code, stdout.String())
+	}
+
+	good := recordSynth(t, synthAnswers())
+	stdout.Reset()
+	if code := scoreTimeline(t.Context(), &timelineOptions{score: good.dir}, deepgram.client(), &stdout, &stderr); code != 0 {
+		t.Fatalf("control: a correct adapter's kept run: exit %d with\n%s\nwant 0", code, stdout.String())
+	}
+	if err := os.Remove(filepath.Join(good.dir, "adapter-clock.json")); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if code := scoreTimeline(t.Context(), &timelineOptions{score: good.dir}, deepgram.client(), &stdout, &stderr); code != 1 || !strings.Contains(stdout.String(), "\nUNKNOWN: ") || !strings.Contains(stdout.String(), "adapter-clock.json") {
+		t.Fatalf("a kept run with no adapter-clock.json: exit %d with\n%s\nwant 1 and UNKNOWN naming the file", code, stdout.String())
+	}
+}
+
+// TestATimelineResetMakesEveryLaterWordUnknown fails if, once GPT-Live's transcript timeline
+// resets (a start_ms below the one before it), the words from the reset on are not unknown for
+// it (D15), though a fresh anchor places their windows, or if the run can then pass. Sol's
+// reproduction on PR #275, round 1: answer 5's timeline restarted at 0, and all 231 measured
+// words were confirmed.
+func TestATimelineResetMakesEveryLaterWordUnknown(t *testing.T) {
+	b := synthAnswers()
+	i := b.transcriptStep(t, 120)
+	shift := *b.steps[i].trace.StartMS
+	for _, s := range b.steps[i:] {
+		if e := s.trace; e != nil && e.Kind == gptlive.TraceTranscript {
+			e.StartMS, e.EndMS = int64Ptr(*e.StartMS-shift), int64Ptr(*e.EndMS-shift)
+		}
+	}
+	report := analyseSynth(t, b, newFakeListen(t))
+	after, reset := 0, 0
+	for _, s := range report.scored {
+		switch {
+		case s.word.said < 120 && s.unknown != "":
+			t.Errorf("word %d, before the reset, is unknown: %s", s.word.said, s.unknown)
+		case s.word.said >= 120:
+			after++
+			if s.unknown == gptlive.UnknownReset {
+				reset++
+			}
+		}
+	}
+	if len(report.scored) != 231 || after != 115 || reset != 115 {
+		t.Fatalf("%d measured words, %d from the reset on, %d of them unknown for it; want 231, 115 and 115", len(report.scored), after, reset)
+	}
+	if report.verdict != "UNKNOWN: unknown words by kind: list 115 of 231, more than 2%" {
+		t.Fatalf("verdict %q, want UNKNOWN for the unknown words", report.verdict)
+	}
+}
+
+// TestAWordWithAFragmentMissingItsEventIDIsUnknown fails if a measured word whose fragment has no
+// event_id is confirmed (D19), or if a word whose fragments all have one is made unknown. Sol's
+// reproduction on PR #275, round 1: with every event_id removed, all 231 measured words were
+// confirmed and the run passed.
+func TestAWordWithAFragmentMissingItsEventIDIsUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		without func(id int) bool
+		unknown int
+		verdict string
+	}{
+		{"every event_id removed", func(int) bool { return true }, 231, "UNKNOWN: unknown words by kind: list 231 of 231, more than 2%"},
+		{"w57's event_id removed", func(id int) bool { return id == 57 }, 1, "PASS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := synthAnswers()
+			for id := range b.words {
+				if tc.without(id) {
+					b.steps[b.transcriptStep(t, id)].trace.EventID = ""
+				}
+			}
+			report := analyseSynth(t, b, newFakeListen(t))
+			unknown := 0
+			for _, s := range report.scored {
+				if s.unknown != "" {
+					unknown++
+					if s.unknown != gptlive.UnknownIncomplete {
+						t.Errorf("word %d unknown for %q, want %q", s.word.said, s.unknown, gptlive.UnknownIncomplete)
+					}
+				}
+			}
+			if unknown != tc.unknown || !strings.HasPrefix(report.verdict, tc.verdict) {
+				t.Fatalf("%d unknown, verdict %q; want %d and %s", unknown, report.verdict, tc.unknown, tc.verdict)
+			}
+		})
+	}
+}
+
+// TestOnceKeepsThreeUnansweredQuestionsAtTheEnd fails if -once, whose last three questions get no
+// answer, ends without the short run's reason, which makes the run UNKNOWN; or if two unanswered
+// at the end, which the instrument allows, give one. Sol's reproduction on PR #275, round 1: a run
+// whose earlier answers met the minimum passed.
+func TestOnceKeepsThreeUnansweredQuestionsAtTheEnd(t *testing.T) {
+	for _, tc := range []struct {
+		unanswered int
+		short      string
+	}{{3, "3 questions in a row were not answered"}, {2, ""}} {
+		r, err := newTimelineRecorder(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		synthAnswers().feed(r)
+		p := &timelinePlay{
+			o:   &timelineOptions{once: true, quietAfter: 5 * time.Second, answerTimeout: time.Millisecond},
+			rec: r, clips: make(chan []int16), clipDone: make(chan struct{}), stop: make(chan struct{}),
+		}
+		go func() { // a feeder that plays each clip at once, into a GPT-Live that says nothing
+			for {
+				select {
+				case <-p.clips:
+					select {
+					case p.clipDone <- struct{}{}:
+					case <-p.stop:
+						return
+					}
+				case <-p.stop:
+					return
+				}
+			}
+		}()
+		var questions []timelineQuestionClip
+		for i := range tc.unanswered {
+			questions = append(questions, timelineQuestionClip{name: fmt.Sprintf("q%d.wav", 9+i), kind: kindList, pcm: make([]int16, 320)})
+		}
+		p.ask(questions, nil)
+		p.end("")
+		_ = r.close()
+		if !strings.HasPrefix(p.short, tc.short) || tc.short == "" && p.short != "" {
+			t.Fatalf("%d unanswered at the end: the run ended short for %q, want %q", tc.unanswered, p.short, tc.short)
+		}
+	}
+}
+
 // keptRun2 is the run-2 fixture (internal/voice/gptlive/testdata/timeline-run2) as a kept
 // directory: primary.pcm built from loud.json, a 2,000-peak tone in each loud frame and zeros
 // elsewhere, and transcript.jsonl and deepgram-regions.json as the fixture holds them. Its fake
@@ -770,6 +928,12 @@ func keptRun2(t *testing.T) (dir string, deepgram *fakeListen) {
 		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Run 2's live instrument checked the adapter's clock and found no fault: at 57531a6e it gave
+	// its window verdict, as run-keep-20261214-2119/report.txt's last line does, only once every
+	// Trace event's n matched its own count. That release kept no record of the check.
+	if err := os.WriteFile(filepath.Join(dir, "adapter-clock.json"), []byte(`{"fault":""}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	var regions []timelineRegion
 	readFixture(t, filepath.Join(fixture, timelineRegionsFile), &regions)
@@ -1413,6 +1577,38 @@ func TestTheQuestionsArePacedByKind(t *testing.T) {
 	}
 }
 
+// TestABackQuestionWhosePredecessorResumesAfterItIsBarge fails if a back question whose
+// predecessor's answer goes on after the back question's clip has ended, in the same run of
+// transcript (D18: a run is one answer), is not recorded as barge (D23). Sol's reproduction on PR
+// #275, round 1: the answer paused 3.5 s, the back clip played 2 s into the pause and ended
+// before the answer went on, and the question stayed back.
+func TestABackQuestionWhosePredecessorResumesAfterItIsBarge(t *testing.T) {
+	runParallel(t)
+	out := filepath.Join(t.TempDir(), "run")
+	o := liveOptions(t, writeQuestions(t, []string{"1-list.wav", "2-back.wav"}, 400))
+	o.out, o.keep = out, true
+	resuming := &liveAnswer{words: 10, late: -1, reset: -1, pause: map[int]int{4: 3500}}
+	_, report, _ := liveRun(t, o, newFakeListen(t), func(q int) *liveAnswer {
+		if q == 1 {
+			return resuming
+		}
+		return nil
+	})
+	kept := questionsKept(t, out)
+	if len(kept) != 2 {
+		t.Fatalf("questions.jsonl holds %+v, want two questions\n%s", kept, report)
+	}
+	// The control the case needs: the answer went on only after the 400 ms clip had ended.
+	loud := keptLoud(t, out)
+	resumed := loud[sort.Search(len(loud), func(i int) bool { return loud[i] >= kept[1].N })]
+	if resumed < kept[1].N+600*timelinePerMS {
+		t.Fatalf("the answer went on %.0f ms after the back clip started, within it; the case needs it after the clip", float64(resumed-kept[1].N)/timelinePerMS)
+	}
+	if kept[1].Kind != kindBarge {
+		t.Fatalf("2-back.wav, whose predecessor went on %.0f ms after it started, is recorded as %s, want barge\n%s", float64(resumed-kept[1].N)/timelinePerMS, kept[1].Kind, report)
+	}
+}
+
 // TestTheTimelinePlaysEachQuestionAndKeepsTheStream fails if the command,
 // against GPT-Live's test server, does not unmute the session, play each
 // question into its input in real time, the next once the answer has had
@@ -1706,7 +1902,11 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"with the unit paused and no session active",
 		"ALSA's `null` PCM",
 		"Deepgram's `nova-3`",
-		"`deepgram-regions.json`", "`windows.jsonl`", "`questions.jsonl`",
+		"`deepgram-regions.json`", "`windows.jsonl`", "`questions.jsonl`", "`adapter-clock.json`",
+		"a kept directory with no `adapter-clock.json` reads UNKNOWN",
+		"the last three of `-once` included",
+		"whatever window a later anchor gives it",
+		"audio after it whose text continues that answer's run of transcript",
 		"at least 100 measured words",
 		"at most 2%",
 		"recommended.py --score",

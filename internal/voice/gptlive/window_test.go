@@ -218,11 +218,17 @@ type outcome struct {
 }
 
 // score scores the transcript word said, whose audio is [audioStart, audioEnd] ms, as D18 decides
-// it in the session: unknown when its run has no anchor, when G-b fires between its first
-// lettered text's arrival and its decision, when its window holds two speeches, or when no frame
-// in its window is loud.
-func (tr *trace) score(v variant, said int, audioStart, audioEnd float64) outcome {
-	o := outcome{audioStart: audioStart * perMS, audioEnd: audioEnd * perMS}
+// it in the session: unknown when it holds a fragment at or after the session's timeline reset or
+// one with no times or event_id (D15, D19), when its run has no anchor, when G-b fires between its
+// first lettered text's arrival and its decision, when its window holds two speeches, or when no
+// frame in its window is loud.
+func (tr *trace) score(v variant, said int, audioStart, audioEnd float64) (o outcome) {
+	o = outcome{audioStart: audioStart * perMS, audioEnd: audioEnd * perMS}
+	defer func() {
+		if why := gptlive.Invalid(tr.fragments, &tr.words[said], gptlive.Reset(tr.fragments)); why != "" {
+			o.unknown = why
+		}
+	}()
 	run := tr.runOf[said]
 	a := gptlive.Anchored{Reason: "no run"}
 	if run >= 0 {
@@ -335,6 +341,9 @@ func TestTheWindowRuleReproducesTheAnalysis(t *testing.T) {
 		if w.Norm != m.Word || w.First != m.FirstFrag || w.Last != m.LastFrag {
 			t.Fatalf("transcript word %d is %q over fragments %d..%d; the analysis has %q over %d..%d", m.SaidIndex, w.Norm, w.First, w.Last, m.Word, m.FirstFrag, m.LastFrag)
 		}
+	}
+	if reset := gptlive.Reset(r.fragments); reset != -1 {
+		t.Fatalf("run 2's timeline reset at fragment %d; the analysis saw none", reset)
 	}
 	if fails := reproduce(t, r, d18); len(fails) > 0 {
 		t.Fatalf("D18 does not reproduce the analysis:\n%s", strings.Join(fails, "\n"))
@@ -660,6 +669,66 @@ func TestARunStartsAtAGapOrAReset(t *testing.T) {
 	want := []gptlive.Run{{First: 0, Words: []int{0, 1}}, {First: 3, Words: []int{2}}, {First: 4, Words: []int{3}}}
 	if fmt.Sprint(runs) != fmt.Sprint(want) {
 		t.Fatalf("runs %v, want %v", runs, want)
+	}
+}
+
+// TestATimelineResetMakesItsFragmentAndEveryLaterOneUnknown fails if a fragment whose start_ms is
+// below the start_ms of the fragment before it that has one, punctuation included, is not the
+// session's timeline reset (D15); if a fragment with no start_ms takes part in the comparison; or
+// if a word that holds a fragment at or after the reset is not unknown, or one before it is.
+func TestATimelineResetMakesItsFragmentAndEveryLaterOneUnknown(t *testing.T) {
+	fragments := []gptlive.Fragment{
+		timed(" a", 1000, 0),
+		timed(".", 1200, 2400),                    // continues a; its start_ms counts
+		{Text: " b", EventID: "event_b", N: 4800}, // no times: compared with nothing
+		timed(" c", 1100, 7200),                   // below "."'s 1200: the reset
+		timed(" d", 5000, 9600),                   // after the reset, though its start_ms rises
+	}
+	if got := gptlive.Reset(fragments); got != 3 {
+		t.Fatalf("reset at fragment %d, want 3", got)
+	}
+	if got := gptlive.Reset(fragments[:3]); got != -1 {
+		t.Fatalf("the stream before the reset reset at fragment %d, want none", got)
+	}
+	words := gptlive.TranscriptWords(fragments)
+	var got []string
+	for i := range words {
+		got = append(got, gptlive.Invalid(fragments, &words[i], gptlive.Reset(fragments)))
+	}
+	want := []string{"", gptlive.UnknownIncomplete, gptlive.UnknownReset, gptlive.UnknownReset}
+	if !slices.Equal(got, want) {
+		t.Fatalf("words %v unknown for %q, want %q", words, got, want)
+	}
+	rising := slices.Clone(fragments)
+	rising[3] = timed(" c", 1300, 7200)
+	if got := gptlive.Reset(rising); got != -1 {
+		t.Fatalf("control: a timeline that only rises reset at fragment %d", got)
+	}
+}
+
+// TestAWordHoldingAFragmentWithNoTimesOrEventIDIsUnknown fails if a word that holds a fragment
+// with no start_ms, no end_ms or no event_id, its punctuation included, is not unknown (D19), or
+// if a word that holds none is.
+func TestAWordHoldingAFragmentWithNoTimesOrEventIDIsUnknown(t *testing.T) {
+	noID := timed("drops", 200, 2400)
+	noID.EventID = ""
+	noEnd := timed(",", 600, 7200)
+	noEnd.EndMS = nil
+	fragments := []gptlive.Fragment{
+		timed(" rain", 0, 0),
+		noID,                     // continues rain
+		timed(" sun", 400, 4800), // its "," has no end_ms
+		noEnd,
+		timed(" sky", 800, 9600),
+	}
+	words := gptlive.TranscriptWords(fragments)
+	var got []string
+	for i := range words {
+		got = append(got, gptlive.Invalid(fragments, &words[i], gptlive.Reset(fragments)))
+	}
+	want := []string{gptlive.UnknownIncomplete, gptlive.UnknownIncomplete, ""}
+	if !slices.Equal(got, want) {
+		t.Fatalf("words %v unknown for %q, want %q", words, got, want)
 	}
 }
 

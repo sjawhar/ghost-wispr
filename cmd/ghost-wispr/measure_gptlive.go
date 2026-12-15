@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -87,6 +88,7 @@ const (
 	timelineQuestionsFile = "questions.jsonl"
 	timelineRegionsFile   = "deepgram-regions.json"
 	timelineWindowsFile   = "windows.jsonl"
+	timelineClockFile     = "adapter-clock.json"
 )
 
 // runMeasureGPTLiveTimeline checks D18's delivery window rule (dispatch://INFRA-4592, plan
@@ -649,13 +651,18 @@ func samplesOf(d time.Duration) int64 { return int64(d.Seconds() * timelineRate)
 // ask plays the questions in name order, each once the answer before it has had quietAfter with
 // no loud frame, or backAfter before a back question; with -once each once, and else from the
 // first again after the last until enough answer audio is measured. A back question whose
-// predecessor's answer is loud while it plays is recorded as barge. A barge question's answer
-// gets interrupt (answer). It stops too when timelineUnanswered questions in a row go
-// unanswered, and at a stop.
+// predecessor's answer went on after the question started (timelineRecorder.resumed) is recorded
+// as barge. A barge question's answer gets interrupt (answer). It stops too when
+// timelineUnanswered questions in a row go unanswered, the last ones of -once included, and at a
+// stop.
 func (p *timelinePlay) ask(questions []timelineQuestionClip, interrupt []int16) {
 	wanted := int64(math.Ceil(p.o.minutes * 60 * timelineRate))
 	unanswered := 0
 	for k := 0; ; k++ {
+		if unanswered == timelineUnanswered {
+			p.end(p.shortOf(fmt.Sprintf("%d questions in a row were not answered", unanswered)))
+			return
+		}
 		if p.o.once && k == len(questions) {
 			return
 		}
@@ -665,18 +672,12 @@ func (p *timelinePlay) ask(questions []timelineQuestionClip, interrupt []int16) 
 		if done {
 			return
 		}
-		if unanswered == timelineUnanswered {
-			p.end(p.shortOf(fmt.Sprintf("%d questions in a row were not answered", unanswered)))
-			return
-		}
 		q := questions[k%len(questions)]
 		i, start := p.rec.questionStarted(q.name, q.kind)
 		if !p.play(q.pcm) {
 			return
 		}
-		if _, _, _, loud := p.rec.answerSince(start); loud && q.kind == kindBack {
-			p.rec.recordKind(i, kindBarge)
-		}
+		end := p.rec.count()
 		quiet, cut := p.o.quietAfter, []int16(nil)
 		switch next := (k + 1) % len(questions); {
 		case q.kind == kindBarge:
@@ -685,6 +686,9 @@ func (p *timelinePlay) ask(questions []timelineQuestionClip, interrupt []int16) 
 			quiet = p.o.backAfter
 		}
 		heard, ok := p.answer(i, start, samplesOf(quiet), cut)
+		if q.kind == kindBack && p.rec.resumed(start, end) {
+			p.rec.recordKind(i, kindBarge)
+		}
 		if !ok {
 			return
 		}
@@ -862,18 +866,21 @@ type timelineQuestionLine struct {
 }
 
 // timelineTrace is one run as the analysis reads it: the primary stream's length and deltas,
-// the transcript's fragments, the questions asked, each SpeechEnded's count, and, from a live
-// run, the first count of the adapter's that was not the instrument's. dir holds primary.pcm.
-// noQuestions is set for a kept run with no questions.jsonl, whose answers' starts are not known.
+// the transcript's fragments, the questions asked, each SpeechEnded's count, and the first count
+// of the adapter's that was not the instrument's, from the live run or its adapter-clock.json.
+// dir holds primary.pcm. noQuestions is set for a kept run with no questions.jsonl, whose
+// answers' starts are not known; clockUnchecked for one with no adapter-clock.json, whose
+// adapter's count nothing checked.
 type timelineTrace struct {
-	dir         string
-	n           int64
-	deltas      []timelineDelta
-	fragments   []gptlive.Fragment
-	questions   []timelineQuestion
-	speechEnds  []int64
-	clockFault  string
-	noQuestions bool
+	dir            string
+	n              int64
+	deltas         []timelineDelta
+	fragments      []gptlive.Fragment
+	questions      []timelineQuestion
+	speechEnds     []int64
+	clockFault     string
+	noQuestions    bool
+	clockUnchecked bool
 }
 
 // timelineRecorder keeps what the session's Trace gives: the primary stream, counted by the
@@ -1008,8 +1015,68 @@ func (r *timelineRecorder) answerSince(from int64) (first, last, now int64, hear
 	return first, last, r.n, heard
 }
 
+// count is the stream's count now.
+func (r *timelineRecorder) count() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.n
+}
+
+// resumed says whether the answer playing before a question went on after the question's clip
+// started at start and ended at end (D23): a loud frame that starts before end, when no answer to
+// the question can have begun; or a loud frame that starts at or after end whose text came after
+// start and in the predecessor's run. A loud frame's text is the last lettered fragment that
+// arrived at or before its start (text leads its audio), and the predecessor's run is D18's run
+// of the last lettered fragment that arrived before start: a run is one answer. Audio that has no
+// text since start, or whose text starts a new run, counts as the question's own answer: on the
+// wire a new answer's timeline comes 2 s or more after the last one (run 2: 9.8 s or more apart),
+// so it starts a new run.
+func (r *timelineRecorder) resumed(start, end int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	words := gptlive.TranscriptWords(r.fragments)
+	runs := gptlive.DeliveryRule.Runs(r.fragments, words)
+	runOf := func(fragment int) int {
+		return sort.Search(len(runs), func(k int) bool { return runs[k].First > fragment }) - 1
+	}
+	var lettered []int // the lettered fragments, in arrival order
+	for i := range r.fragments {
+		if r.fragments[i].Lettered() {
+			lettered = append(lettered, i)
+		}
+	}
+	textAt := func(at int64) int { // the last lettered fragment that arrived at or before at; -1 for none
+		k := sort.Search(len(lettered), func(k int) bool { return r.fragments[lettered[k]].N > at }) - 1
+		if k < 0 {
+			return -1
+		}
+		return lettered[k]
+	}
+	before := sort.Search(len(lettered), func(k int) bool { return r.fragments[lettered[k]].N >= start }) - 1
+	if before < 0 {
+		return false
+	}
+	predecessor := runOf(lettered[before])
+	i := sort.Search(len(r.deltas), func(i int) bool { return r.deltas[i].start >= start })
+	for _, d := range r.deltas[i:] {
+		for f, loud := range d.loud {
+			if !loud {
+				continue
+			}
+			at := d.start + int64(f*timelineFrame)
+			if at < end {
+				return true
+			}
+			if text := textAt(at); text >= 0 && r.fragments[text].N >= start && runOf(text) == predecessor {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // close ends the recording: later Trace calls are dropped, and the files are written out,
-// questions.jsonl among them.
+// questions.jsonl and adapter-clock.json among them.
 func (r *timelineRecorder) close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1022,7 +1089,24 @@ func (r *timelineRecorder) close() error {
 	r.keep(0, r.frag.Flush())
 	r.keep(0, r.fragFile.Close())
 	r.keep(0, writeTimelineQuestions(r.dir, r.questions))
+	r.keep(0, writeTimelineClock(r.dir, r.clockFault))
 	return r.writeErr
+}
+
+// timelineClockLine is adapter-clock.json: the live run's check that every Trace event's n was
+// the instrument's own count of the primary stream, and its first fault ("" when none). The kept
+// files cannot show it again: a count the adapter skipped leaves them consistent with each other.
+type timelineClockLine struct {
+	Fault *string `json:"fault"`
+}
+
+// writeTimelineClock writes adapter-clock.json with the live run's clock fault, "" for none.
+func writeTimelineClock(dir, fault string) error {
+	data, err := json.Marshal(timelineClockLine{Fault: &fault})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, timelineClockFile), append(data, '\n'), 0o600)
 }
 
 // writeTimelineQuestions writes questions.jsonl: one line per question asked, in order.
@@ -1052,10 +1136,11 @@ func keptErrorf(format string, args ...any) error {
 }
 
 // loadTimelineTrace reads a kept run's directory for -score: primary.pcm, cut into the 100 ms
-// deltas GPT-Live's primary connection sends; transcript.jsonl; and questions.jsonl, or, with
-// none (a run kept before the kinds, as run 2), one list question from the stream's start. Each
-// SpeechEnded is placed where D1 closes its speech. An unreadable directory or file is an error;
-// files that disagree are a timelineKeptError.
+// deltas GPT-Live's primary connection sends; transcript.jsonl; questions.jsonl, or, with none (a
+// run kept before the kinds, as run 2), one list question from the stream's start; and
+// adapter-clock.json, the live run's check of the adapter's count. Each SpeechEnded is placed
+// where D1 closes its speech. An unreadable directory or file is an error; files that disagree
+// are a timelineKeptError.
 func loadTimelineTrace(dir string) (*timelineTrace, error) {
 	tr := &timelineTrace{dir: dir}
 	pcm, err := os.Open(filepath.Join(dir, "primary.pcm"))
@@ -1122,6 +1207,19 @@ func loadTimelineTrace(dir string) (*timelineTrace, error) {
 		if len(tr.questions) == 0 {
 			return nil, keptErrorf("%s names no question", timelineQuestionsFile)
 		}
+	}
+	data, err = os.ReadFile(filepath.Join(dir, timelineClockFile))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		tr.clockUnchecked = true
+	case err != nil:
+		return nil, err
+	default:
+		var clock timelineClockLine
+		if err := json.Unmarshal(data, &clock); err != nil || clock.Fault == nil {
+			return nil, keptErrorf("%s holds no fault, not even \"\": %s", timelineClockFile, bytes.TrimSpace(data))
+		}
+		tr.clockFault = *clock.Fault
 	}
 	for _, sp := range timelineSpeeches(tr.deltas) {
 		tr.speechEnds = append(tr.speechEnds, sp.out.end)
@@ -1478,7 +1576,7 @@ func analyseTimeline(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 	}
 	rep.printf("NOTE: on the Output's clock (submitted samples only) a word's time moves by up to %d ms: the Output never gets the deltas between speeches, which the primary clock counts", int64(math.Round(samplesMS(unsubmitted))))
 	for _, rg := range tr.fragmentResets() {
-		rep.printf("NOTE: a fragment's start_ms (%d) is below the one before it: the session's timeline reset", rg)
+		rep.printf("NOTE: a fragment's start_ms (%d) is below the one before it: the session's timeline reset, and every word from the first such fragment on is unknown (D15)", rg)
 	}
 	if err := writeTimelineWindows(tr, said, scored); err != nil {
 		rep.verdict = fmt.Sprintf("UNKNOWN: %s could not be written: %v", timelineWindowsFile, err)
@@ -1513,8 +1611,8 @@ func analyseTimeline(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 
 // timelineVerdict is a run's verdict (D22), per kind of question asked, once its controls ran.
 // A word outside its window FAILs the run only on word times control (b) showed follow the
-// audio, and only once control (a) showed the check can fail; a kind short of words, or of
-// known words, then makes it UNKNOWN.
+// audio, only once control (a) showed the check can fail, and only on arrival counts the live
+// run checked; a kind short of words, or of known words, then makes it UNKNOWN.
 func timelineVerdict(tr *timelineTrace, scored []timelineScored, tallies map[string]*timelineTally, kinds []string, controlA string, insertOK, insertRan bool, sample string) string {
 	windowed := slices.ContainsFunc(scored, func(s timelineScored) bool { return s.windowed })
 	var short, unknown, counts []string
@@ -1533,6 +1631,8 @@ func timelineVerdict(tr *timelineTrace, scored []timelineScored, tallies map[str
 		return "UNKNOWN: Deepgram's word times do not follow the audio"
 	case controlA != "":
 		return "UNKNOWN: the coverage check cannot fail (" + controlA + ")"
+	case tr.clockUnchecked:
+		return fmt.Sprintf("UNKNOWN: the kept run holds no %s, the live run's check that the adapter counted the primary stream as the instrument did; every window rests on those counts", timelineClockFile)
 	case outside != "" && insertRan:
 		return "FAIL: " + outside
 	case len(short) > 0:
@@ -1625,10 +1725,11 @@ const (
 )
 
 // timelineReasons are the reasons the report counts, in its order.
-var timelineReasons = []string{gptlive.NoAnchorLoudBefore, gptlive.NoAnchorTooLate, unknownGuard, unknownTwoSpeeches, unknownNoLoud}
+var timelineReasons = []string{gptlive.UnknownReset, gptlive.UnknownIncomplete, gptlive.NoAnchorLoudBefore, gptlive.NoAnchorTooLate, unknownGuard, unknownTwoSpeeches, unknownNoLoud}
 
 // timelineRuled is D18's rule over a whole run: its runs, each run's anchor, each transcript
-// word's run (-1 in none), the lettered fragments' arrivals, and each time G-b fires.
+// word's run (-1 in none), the lettered fragments' arrivals, each time G-b fires, and the
+// session's timeline reset (-1 for none).
 type timelineRuled struct {
 	runs     []gptlive.Run
 	anchors  []gptlive.Anchored
@@ -1636,11 +1737,12 @@ type timelineRuled struct {
 	arrivals []int64
 	firings  []int64
 	loud     []gptlive.LoudFrame
+	reset    int
 }
 
 func timelineRule(tr *timelineTrace, said []gptlive.Word, loud []gptlive.LoudFrame) *timelineRuled {
 	rule := gptlive.DeliveryRule
-	r := &timelineRuled{runs: rule.Runs(tr.fragments, said), runOf: slices.Repeat([]int{-1}, len(said)), loud: loud}
+	r := &timelineRuled{runs: rule.Runs(tr.fragments, said), runOf: slices.Repeat([]int{-1}, len(said)), loud: loud, reset: gptlive.Reset(tr.fragments)}
 	for i := range tr.fragments {
 		if tr.fragments[i].Lettered() {
 			r.arrivals = append(r.arrivals, tr.fragments[i].N)
@@ -1688,10 +1790,12 @@ func (s *timelineScored) outside() bool {
 	return s.windowed && (float64(s.window.Start) > s.audioStart || float64(s.window.End) < s.audioEnd)
 }
 
-// score decides each measured word as the session would: unknown when its run has no anchor,
-// when G-b fires between its first lettered text's arrival and its decision, when loud frames
-// of two speeches lie in its window, or when no frame in its window is loud; else confirmed.
-// The instrument holds and drops nothing it can see, so no word is held.
+// score decides each measured word as the session would: unknown when it holds a fragment at or
+// after the session's timeline reset or one with no times or event_id (D15, D19), when its run
+// has no anchor, when G-b fires between its first lettered text's arrival and its decision, when
+// loud frames of two speeches lie in its window, or when no frame in its window is loud; else
+// confirmed. The instrument holds and drops nothing it can see, so no word is held. A word
+// unknown under D15 or D19 keeps its window, which the coverage check still reads.
 func (r *timelineRuled) score(tr *timelineTrace, said []gptlive.Word, words []timelineWord, window timelineWindowFunc) []timelineScored {
 	out := make([]timelineScored, len(words))
 	for i, w := range words {
@@ -1702,8 +1806,9 @@ func (r *timelineRuled) score(tr *timelineTrace, said []gptlive.Word, words []ti
 			s.anchor = r.anchors[s.run]
 		}
 		s.window, s.windowed = window(tr.fragments, said, w.said, s.anchor)
+		invalid := gptlive.Invalid(tr.fragments, &said[w.said], r.reset)
 		if !s.windowed {
-			s.unknown = s.anchor.Reason
+			s.unknown = cmp.Or(invalid, s.anchor.Reason)
 			out[i] = s
 			continue
 		}
@@ -1714,6 +1819,8 @@ func (r *timelineRuled) score(tr *timelineTrace, said []gptlive.Word, words []ti
 		arrived := tr.fragments[said[w.said].First].N
 		s.owner, s.ambiguous = gptlive.Owner(s.window, r.loud)
 		switch {
+		case invalid != "":
+			s.unknown = invalid
 		case slices.ContainsFunc(r.firings, func(at int64) bool { return arrived <= at && (!ok || at <= decided) }):
 			s.unknown = unknownGuard
 		case s.ambiguous:

@@ -1806,8 +1806,10 @@ the recorder's transcription provider with its key.
      as `list`.
    - `back`: a short follow-up, played once the answer before it has had 2 s with no loud frame
      (the voice's speech closed), so the answers come about 4 s apart. Put each after a `list` or
-     `explain` question. When the answer before it turns loud again while it plays (a pause
-     inside that answer outlasted 2 s), it is recorded as `barge`.
+     `explain` question. When the answer before it goes on after the follow-up started (a pause
+     inside that answer outlasted 2 s), it is recorded as `barge`: audio while the follow-up
+     plays, or audio after it whose text continues that answer's run of transcript (the rule's
+     runs: one run is one answer).
    - `barge`: 4 s after its answer's first loud frame, the command plays `interrupt.wav`
      ("Wait, stop.", with no wake word), and the next question waits 5 s with no loud frame
      after that. A directory with a `barge` question and no `interrupt.wav` is refused (exit 2);
@@ -1832,10 +1834,11 @@ the recorder's transcription provider with its key.
    temporary directory unless given, mode 0700) GPT-Live's stream (`primary.pcm`), its
    transcript (`transcript.jsonl`), the questions asked (`questions.jsonl`: each one's name,
    kind, where it started on the stream, and where `interrupt.wav` started in a `barge` answer),
-   Deepgram's answers (`deepgram-regions.json`) and each measured word's window
-   (`windows.jsonl`), and deletes them at the end unless `-keep` is given. Three questions in a
-   row with no answer within 30 s, or a session that ends, stop it early, UNKNOWN; Ctrl-C stops
-   it too.
+   Deepgram's answers (`deepgram-regions.json`), each measured word's window (`windows.jsonl`)
+   and the run's check that GPT-Live's adapter counted the stream as the command did
+   (`adapter-clock.json`), and deletes them at the end unless `-keep` is given. Three questions in
+   a row with no answer within 30 s, the last three of `-once` included, or a session that ends,
+   stop it early, UNKNOWN; Ctrl-C stops it too.
 3. Score a kept run again, with the same `systemd-run` line and this command in place of the
    last line:
 
@@ -1846,8 +1849,11 @@ the recorder's transcription provider with its key.
    `-score` opens no session, reads no `/api/status` and needs no paused recorder. It reads the
    kept files, asks Deepgram only for what `deepgram-regions.json` does not hold (it writes the
    file then) and for control (b), prints the same report and verdict, and writes
-   `windows.jsonl` again. A kept directory with no `questions.jsonl`, from before the kinds, is
-   one `list` question; its report leaves out what needs to know where each answer starts.
+   `windows.jsonl` again. It keeps the live run's clock check: a fault in `adapter-clock.json`
+   FAILs the run again, and a kept directory with no `adapter-clock.json` reads UNKNOWN, since
+   every window rests on the adapter's counts and the kept files cannot show them right. A kept
+   directory with no `questions.jsonl`, from before the kinds, is one `list` question; its report
+   leaves out what needs to know where each answer starts.
 4. Read the report. Each word Deepgram hears is matched to the transcript by its text alone. A
    word is measured only when its text occurs exactly once in the run's whole transcript and
    exactly once in all of Deepgram's words for the run: then the two can be nothing but each
@@ -1860,11 +1866,14 @@ the recorder's transcription provider with its key.
    Each measured word belongs to the question whose answer holds its audio.
 
    The rule gives each measured word its window, and decides it as the voice would: unknown when
-   its answer had loud audio in the 300 ms before its first text arrived or no audio within
-   820 ms after it, when the audio ran more than 1,860 ms past the latest text before the word
-   was decided (G-b), when its window holds audio of two of the voice's speeches, or when nothing
-   in its window is loud; else heard. No word is decided before the stream has had 2 s with no
-   loud frame and no text after its window (H2). The voice's holds and drops do not reach this
+   it holds text at or after a reset of GPT-Live's transcript timeline (a `start_ms` below the
+   one before it: every later word of the session is unknown, whatever window a later anchor
+   gives it), or text with no `start_ms`, `end_ms` or `event_id`; when its answer had loud audio
+   in the 300 ms before its first text arrived or no audio within 820 ms after it; when the audio
+   ran more than 1,860 ms past the latest text before the word was decided (G-b); when its window
+   holds audio of two of the voice's speeches; or when nothing in its window is loud; else heard.
+   No word is decided before the stream has had 2 s with no loud frame and no text after its
+   window (H2). The voice's holds and drops do not reach this
    command. For the run and for each kind, the report gives the measured words, those outside
    their windows and the unknown ones by reason; how long after each word's audio ends its
    window ends, and its decision with H2 (median, 90th percentile, max, min); and the largest gap

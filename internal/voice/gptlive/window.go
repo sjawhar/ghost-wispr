@@ -334,3 +334,47 @@ func Owner(window Span, loud []LoudFrame) (speech uint64, ambiguous bool) {
 	}
 	return speech, false
 }
+
+// Why a word is unknown whatever its window: it holds a fragment at or after the session's
+// timeline reset (D15), or a fragment with no start_ms, end_ms or event_id (D15, D19).
+const (
+	UnknownReset      = "timeline reset"
+	UnknownIncomplete = "fragment with no start_ms, end_ms or event_id"
+)
+
+// Reset is the index of the session's timeline reset (D15): the first fragment whose start_ms is
+// below the start_ms of the last fragment before it that has one, punctuation included. -1 when
+// the timeline never goes back. A prefix of the transcript gives the same answer once it holds
+// the reset, so a session can ask it as fragments come.
+func Reset(fragments []Fragment) int {
+	var last int64
+	seen := false
+	for i := range fragments {
+		f := &fragments[i]
+		if f.StartMS == nil {
+			continue
+		}
+		if seen && *f.StartMS < last {
+			return i
+		}
+		last, seen = *f.StartMS, true
+	}
+	return -1
+}
+
+// Invalid says why word w is unknown whatever its window: it holds a fragment at or after reset,
+// the session's timeline reset (Reset; -1 for none), which makes that and every later fragment
+// of the session unknown (D15); or a fragment, its punctuation included, with no start_ms, no
+// end_ms or no event_id (D19). "" when neither: the word is decided by its window. No anchor a
+// later run finds restores a word after a reset.
+func Invalid(fragments []Fragment, w *Word, reset int) string {
+	if reset >= 0 && len(w.Fragments) > 0 && w.Fragments[len(w.Fragments)-1] >= reset {
+		return UnknownReset
+	}
+	for _, i := range w.Fragments {
+		if f := &fragments[i]; f.StartMS == nil || f.EndMS == nil || f.EventID == "" {
+			return UnknownIncomplete
+		}
+	}
+	return ""
+}
