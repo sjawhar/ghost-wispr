@@ -21,7 +21,7 @@
 # verification check's negative control. Cases run in parallel; each records its failures, and the
 # run goes on, so that one run shows every assertion that fails. On 2 CPUs a whole run takes 8 to 11
 # minutes (488 s and 507 s on 2026-11-20; 627 s, 670 s and 662 s on 2026-11-21, on a machine at a
-# load average of about 400), so give it a timeout of 15 minutes or more; the ten follow-up cases,
+# load average of about 400), so give it a timeout of 15 minutes or more; the follow-up cases,
 # about two to three minutes each (four rounds of a voice), add to that, and start first so that they
 # share the CPUs with the shorter cases. GW_TEST_ONLY=follow-up runs those alone, in about three
 # minutes on 24 CPUs. Killed early, it leaves nothing for long: its fake services end within 5 s of
@@ -76,6 +76,7 @@ cleanup() {
 trap cleanup EXIT
 mkdir -p "$root/bin"
 cp -- "$repo_root/internal/wake/local/testdata/stop-vctk47.wav" "$root/bin/agent-speech.wav"
+cp -- "$repo_root/internal/audio/testdata/sounds/wake.pcm" "$root/bin/wake.pcm"
 readonly fakepi="$root/bin/fakepi.py"
 # The fake journalctl runs journal-records on every read, and the driver reads the journal every
 # 0.2 s while it waits: -race=false keeps a caller's GOFLAGS='-race' off this helper, whose race
@@ -1138,6 +1139,10 @@ def write_rows():
     return list(rows.values())
 
 
+# How long after a question ends its meeting session starts, at its first final transcript, when the
+# question's exchange is the session's first: late-first-wake and follow-up-late-first-wake send the
+# exchange's voice_wake then, as a build up to 6e44ac48 did.
+SESSION_START_MS = 1100
 
 
 def react(kind, key, start, end):
@@ -1198,7 +1203,18 @@ def react(kind, key, start, end):
         if "wake-380" in SCENARIO:
             chime = 380
         chime_heard = wake_heard_ms()
-        emit(kind="ws", due=wake, event={"type": "voice_wake", "session_id": ""})
+        if "real-wake-pcm" in SCENARIO:
+            chime_heard = 240
+        # late-first-wake: the first question's voice_wake and voice_exchange_started as a build up to
+        # 6e44ac48 sent them for an exchange that starts a meeting session: once the session starts,
+        # at the question's first final transcript, SESSION_START_MS after the question ends
+        # (internal/voice/loop.go, noteLocked held them until the exchange had its session), while its
+        # wake_heard line and its chime keep the wake's time, and the voice speaks before them.
+        sent = wake
+        if "late-first-wake" in SCENARIO and not voice_state(lambda s: s.get("session")):
+            voice_state(lambda s: s.__setitem__("session", True))
+            sent = end + SESSION_START_MS
+        emit(kind="ws", due=sent, event={"type": "voice_wake", "session_id": ""})
         if not ("no-wake-after-stop" in SCENARIO and read("stop-count")):
             emit(kind="timing", due=wake, event="wake_heard", session_id="session-1")
         emit(kind="timing", due=wake + 5, event="wake_chime_queued", session_id="session-1")
@@ -1209,7 +1225,7 @@ def react(kind, key, start, end):
         if service.get("engine") == "gptlive":
             # The exchange loop: GPT-Live's session opens, or its kept one unmutes, soon after the
             # wake, while the question still plays; the loop logs no turn_end.
-            emit(kind="ws", due=wake + 100, event={"type": "voice_exchange_started", "session_id": "session-1"})
+            emit(kind="ws", due=max(wake + 100, sent), event={"type": "voice_exchange_started", "session_id": "session-1"})
         else:
             emit(kind="ws", due=end + 200, event={"type": "voice_exchange_started", "session_id": "session-1"})
             emit(kind="timing", due=end + 200, event="turn_end", session_id="session-1")
@@ -1267,7 +1283,16 @@ def react(kind, key, start, end):
             asked = voice_state(lambda s: s.__setitem__("questions", s.get("questions", 0) + 1) or s["questions"])
             if asked <= rounds:
                 length = ANSWER_CEILING_MS
-            speech(tag, end + 700, length)
+            if "early-ack" in SCENARIO or "slow-first-answer" in SCENARIO:
+                ack = wake + (200 if "overlay-ack" in SCENARIO else 470 if "real-wake-pcm" in SCENARIO else 500)
+                answer = end + (3500 if "slow-first-answer" in SCENARIO else 700)
+                if "early-ack" in SCENARIO:
+                    emit(kind="timing", due=ack - 100, event="first_audio", session_id="session-1", speech=speech_number(tag))
+                    emit(kind="sound", start=ack, end=ack + (80 if "overlay-ack" in SCENARIO else 500), tag="ack-%d" % n)
+                emit(kind="sound", start=answer, end=answer + length, tag=tag)
+                spoken(tag, answer + length, "session-1")
+            else:
+                speech(tag, end + 700, length)
         if "go-ahead" in SCENARIO:
             emit(kind="ws", due=end + 1500, event={"type": "voice_answer_ready", "session_id": "session-1"})
             voice_state(lambda s: s.__setitem__("ready", True))
@@ -1365,11 +1390,25 @@ def react(kind, key, start, end):
 # the follow-up's words still continue it (internal/voice/loop.go, OnTranscript: room speech moves
 # lastRoom and re-arms the quiet), so its end moves to 10 s after their transcript, which comes
 # FOLLOW_HEARD_MS after the clip ends; follow-up-wake hears a wake in each follow-up (voice_wake).
-# follow-ups.log keeps each follow-up's times and whether it came inside the exchange, and each
-# answer's true sound, which the checks compare with what the driver read.
+# follow-up-late-first-wake sends the first question's voice_wake and voice_exchange_started as a
+# build up to 6e44ac48 did for an exchange that starts a meeting session: once the session starts, at
+# the question's first final transcript, SESSION_START_MS after the question ends
+# (internal/voice/loop.go, noteLocked held them until the exchange had its session), while its
+# wake_heard line and its chime keep the wake's time. follow-up-ack says a FOLLOW_ACK_MS word before
+# each answer, in the speech that then carries the answer, as GPT-Live answered the bare wake word
+# ("Go ahead. Paris.") on the Pi on 2026-12-14: in the session's first exchange
+# FOLLOW_ACK_AFTER_SESSION_MS after its voice_wake reached /ws, and in each later one
+# FOLLOW_ACK_AFTER_WAKE_MS after the wake, while the question goes on. first_audio is then the word's,
+# 100 ms before it, and the answer comes FOLLOW_ACK_ANSWER_MS after the question ends. follow-ups.log
+# keeps each follow-up's times and whether it came inside the exchange, and each answer's and word's
+# true sound, which the checks compare with what the driver read.
 FOLLOW_ONSET_MS = 800
 FOLLOW_ANSWER_MS = 1500
 FOLLOW_HEARD_MS = 500
+FOLLOW_ACK_MS = 500
+FOLLOW_ACK_AFTER_SESSION_MS = 100
+FOLLOW_ACK_AFTER_WAKE_MS = 900
+FOLLOW_ACK_ANSWER_MS = 2300
 # After its last loud frame each answer has quiet frames, peaks of 120 (below the loud level, over
 # -50 dBFS), from FOLLOW_TAIL_MS[0] to FOLLOW_TAIL_MS[1] ms after it, as GPT-Live's stream had them up
 # to 1.9 s after its last loud frame: a driver that read the last word at -50 dBFS would read it
@@ -1390,11 +1429,21 @@ def follow_up_react(kind, n, start, end):
             follow_up_answer(n, end, False)
             return
         wake = start + 150
-        emit(kind="ws", due=wake, event={"type": "voice_wake", "session_id": ""})
+        session = voice_state(lambda s: s.get("session", False))
+        voice_state(lambda s: s.__setitem__("session", True))
+        sent = end + SESSION_START_MS if "follow-up-late-first-wake" in SCENARIO and not session else wake
+        emit(kind="ws", due=sent, event={"type": "voice_wake", "session_id": ""})
         emit(kind="timing", due=wake, event="wake_heard", session_id="session-1")
-        emit(kind="sound", start=wake + 120, end=wake + 120 + wake_heard_ms(), tag="chime-%d" % n)
-        emit(kind="ws", due=wake + 100, event={"type": "voice_exchange_started", "session_id": "session-1"})
-        follow_up_answer(n, end, True)
+        chime = 650 if "follow-up-late-chime" in SCENARIO else 120
+        chime_length = 240 if "real-wake-pcm" in SCENARIO else wake_heard_ms()
+        emit(kind="sound", start=wake + chime, end=wake + chime + chime_length, tag="chime-%d" % n)
+        emit(kind="ws", due=max(wake + 100, sent), event={"type": "voice_exchange_started", "session_id": "session-1"})
+        ack = None
+        if "follow-up-ack" in SCENARIO:
+            ack = sent + FOLLOW_ACK_AFTER_SESSION_MS if sent > wake else wake + FOLLOW_ACK_AFTER_WAKE_MS
+        if "follow-up-early-ack" in SCENARIO:
+            ack = wake + (200 if "overlay-ack" in SCENARIO else 470 if "real-wake-pcm" in SCENARIO else 500)
+        follow_up_answer(n, end, True, ack)
     elif kind == "follow-up":
         if "follow-up-wake" in SCENARIO:
             emit(kind="ws", due=start + 150, event={"type": "voice_wake", "session_id": ""})
@@ -1416,17 +1465,24 @@ def follow_up_react(kind, n, start, end):
         follow_up_answer(n, end, False)
 
 
-def follow_up_answer(n, end, opens):
+def follow_up_answer(n, end, opens, ack=None):
     """The answer to a clip that ended at END; OPENS when it is the exchange's first speech, whose
-    first_audio the loop logs once an exchange."""
+    first_audio the loop logs once an exchange. ACK is when the word before it starts (follow-up-ack),
+    or None."""
     main = "follow-up-main" in SCENARIO
     tag = "speech-%d" % n
     early = main or "follow-up-early-first-audio" in SCENARIO
-    onset = end + (2300 if early else FOLLOW_ONSET_MS)
+    onset = end + (2300 if early else FOLLOW_ACK_ANSWER_MS if ack is not None else FOLLOW_ONSET_MS)
     last = onset + FOLLOW_ANSWER_MS
     if opens:
-        first_audio = end + 300 if early else onset - 100
+        first_audio = end + 300 if early else (onset if ack is None else ack) - 100
+        if "follow-up-late-chime-early" in SCENARIO:
+            first_audio = end - 1800  # 550 ms after the wake in question-long
         emit(kind="timing", due=first_audio, tag=tag, event="first_audio", session_id="session-1", speech=speech_number(tag))
+    if ack is not None:
+        ack_ms = 80 if "overlay-ack" in SCENARIO else FOLLOW_ACK_MS
+        emit(kind="sound", start=ack, end=ack + ack_ms, tag="ack-%d" % n)
+        log_to("follow-ups.log", "ack %s %d %d" % (tag, ack, ack + ack_ms))
     emit(kind="sound", start=onset, end=last, tag=tag)
     emit(kind="sound", start=last + FOLLOW_TAIL_MS[0], end=last + FOLLOW_TAIL_MS[1], tag="quiet-%d" % n, level=FOLLOW_TAIL_LEVEL)
     log_to("follow-ups.log", "answer %s %d %d" % (tag, onset, last))
@@ -1708,6 +1764,16 @@ def rendered(begun, start, stop, items):
         first, last = round(a * 24), min(round(b * 24), stop)
         low = max(first, start)
         if last <= low:
+            continue
+        if "real-wake-pcm" in SCENARIO and tag.startswith("chime-"):
+            with open(os.path.join(os.path.dirname(__file__), "wake.pcm"), "rb") as f:
+                pcm = array.array("h", f.read())
+            if sys.byteorder == "big":
+                pcm.byteswap()
+            for i in range(low, last):
+                index = i - round(origin * 24)
+                if 0 <= index < len(pcm):
+                    samples[i - start] = pcm[index]
             continue
         if tag in ("answer-sound", "tell-sound", "answer-calibration"):
             notes = ((0, 783.99, .48), (.08, 1046.50, .48), (.16, 1318.51, .406),
@@ -3287,12 +3353,24 @@ chmod +x "$root/sigint-bin/sleep"
 
 # The clips the cases play: WAV files of 300 ms of silence at 16 kHz, mono, each with a "gwfk" chunk
 # of the words that name it for the fake aplay, which plays it for its WAV length; the driver reads
-# that length too (play_clip).
+# that length too (play_clip). question-long is the question as long as a spoken one, 2.5 s, so that
+# the follow-up step's fake voice can speak before it ends (follow-up-ack).
 mkdir -p "$root/clips"
 python3 - "$root/clips" <<'EOF'
 import os
 import struct
 import sys
+
+
+def write(name, words, ms=300):
+    tag = words.encode()
+    data = bytes(2 * 16000 * ms // 1000)
+    body = (b"WAVE" + b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16)
+            + b"gwfk" + struct.pack("<I", len(tag)) + tag + (b"\0" if len(tag) % 2 else b"")
+            + b"data" + struct.pack("<I", len(data)) + data)
+    with open(os.path.join(sys.argv[1], name + ".wav"), "wb") as f:
+        f.write(b"RIFF" + struct.pack("<I", len(body)) + body)
+
 
 for name, words in (("question", "question"), ("go-ahead", "go-ahead"), ("mention", "mention join-5"),
                     ("ask", "ask live-1"), ("second", "second live-1"), ("never-mind", "never-mind"),
@@ -3300,13 +3378,8 @@ for name, words in (("question", "question"), ("go-ahead", "go-ahead"), ("mentio
                     ("write-file", "write-file"), ("write-notes", "write-notes"), ("write-ask", "write-ask"),
                     ("write-comment", "write-comment"), ("write-cancelled", "write-cancelled"),
                     ("write-cancel", "write-cancel"), ("write-undo", "write-undo"), ("follow-up", "follow-up")):
-    tag = words.encode()
-    data = bytes(2 * 16000 * 300 // 1000)
-    body = (b"WAVE" + b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16)
-            + b"gwfk" + struct.pack("<I", len(tag)) + tag + (b"\0" if len(tag) % 2 else b"")
-            + b"data" + struct.pack("<I", len(data)) + data)
-    with open(os.path.join(sys.argv[1], name + ".wav"), "wb") as f:
-        f.write(b"RIFF" + struct.pack("<I", len(body)) + body)
+    write(name, words)
+write("question-long", "question", 2500)
 EOF
 
 # measure-echo's known texts: the speech the Jabra and the laptop play, and the text the two readers
@@ -3381,7 +3454,7 @@ new_case() {
   printf 'access: RW_INTERLEAVED\nformat: S16_LE\nchannels: 2\nrate: 48000 (48000/1)\nperiod_size: 480\nbuffer_size: 1920\n' \
     >"$dir/asound/card3/pcm0p/sub0/hw_params"
   printf 'closed\n' >"$dir/asound/card3/pcm0p/sub0/status"
-  for name in question go-ahead mention ask second never-mind phrase speech follow-up; do
+  for name in question question-long go-ahead mention ask second never-mind phrase speech follow-up; do
     cp -- "$root/clips/$name.wav" "$dir/$name.wav"
   done
   cp -- "$root/clips/echo.txt" "$root/clips/read.txt" "$root/clips/read-overlap.txt" "$dir/"
@@ -3690,6 +3763,12 @@ measured() {
   sed -n "s/^\(PASS\|FAIL\): $2 \(-\{0,1\}[0-9][0-9]*\) ms.*/\2/p" "$root/$1/out" | head -n 1
 }
 
+# wake_lag NAME: the milliseconds after the timing log's wake_heard that the exchange step read
+# voice_wake, from its NOTE line.
+wake_lag() {
+  sed -n "s/^NOTE: voice_wake came \(-\{0,1\}[0-9][0-9]*\) ms after the timing log's wake_heard.*/\1/p" "$root/$1/out" | head -n 1
+}
+
 # true_fact_median NAME: by the fake's own clock, the nearest-rank median, over the questions the
 # fake answered (questions.log), of the time from each question clip's true end to when its first
 # fact truly reached the microphone: the fact_audio time, plus the speaker's queue that the fake's
@@ -3726,7 +3805,7 @@ EOF
 # clips' timing allows; it must never leave out the truth.
 expect_holds() {
   local got low high
-  got=$(sed -n "s/^PASS: $2 \([0-9][0-9]*\) ms.*(no \(earlier\|less\) than \(-\{0,1\}[0-9][0-9]*\) ms).*/\3 \1/p" "$root/$1/out" | head -n 1)
+  got=$(sed -n "s/^PASS: $2 \(-\{0,1\}[0-9][0-9]*\) ms.*(no \(earlier\|less\) than \(-\{0,1\}[0-9][0-9]*\) ms).*/\3 \1/p" "$root/$1/out" | head -n 1)
   read -r low high <<<"$got"
   if [[ -z $low || -z $high || -z $3 ]]; then
     check_failed "$1: no interval in a line \"PASS: $2\", or no true time from the fake (interval '$got', truth '$3'); output: $(tr '\n' '|' <"$root/$1/out")"
@@ -4386,9 +4465,9 @@ done
 # The follow-up step: R5's 10 s window and GPT-Live's first audio, four rounds a voice (7 s, 11 s, 7 s,
 # 11 s), against the fake voice of the build after GPT-Live's speech boundaries (follow-up) and of
 # main's build (follow-up-main). The driver reads the speaker's recording while it records, so the
-# fake arecord writes each sound as it plays (live-render). Run and checked alone too
-# (GW_TEST_ONLY=follow-up).
-readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent'
+# fake arecord writes each sound as it plays (live-render). The ack case plays the 2.5 s question, so
+# that the voice's word can come before it ends. Run and checked alone too (GW_TEST_ONLY=follow-up).
+readonly follow_up_cases='pass main late-answer no-answer end-12000 end-9000 early-first-audio wake wake-late-answer silent dgagent ack late-chime late-chime-early early-ack merged-ack overlay-ack'
 run_follow_up_cases() {
   local name scenario follow_args="--step follow-up --question @question.wav --follow-up @follow-up.wav --event-timeout 10"
   for name in $follow_up_cases; do
@@ -4396,11 +4475,18 @@ run_follow_up_cases() {
       pass | dgagent) scenario=follow-up,live-render ;;
       silent) scenario=follow-up,live-render,silent ;;
       wake-late-answer) scenario=follow-up,live-render,follow-up-wake,follow-up-late-answer ;;
+      late-chime-early) scenario=follow-up,live-render,follow-up-late-chime,follow-up-late-chime-early ;;
+      ack) scenario=follow-up,live-render,follow-up-ack,follow-up-late-first-wake ;;
+      merged-ack) scenario=follow-up,live-render,follow-up-early-ack,real-wake-pcm ;;
+      overlay-ack) scenario=follow-up,live-render,follow-up-early-ack,real-wake-pcm,overlay-ack ;;
       *) scenario=follow-up,live-render,follow-up-$name ;;
     esac
     if [[ $name == dgagent ]]; then
       # shellcheck disable=SC2086
       launch "follow-up-$name" "$scenario" '' -- $follow_args --engine dgagent
+    elif [[ $name == ack || $name == late-chime || $name == late-chime-early || $name == early-ack || $name == merged-ack || $name == overlay-ack ]]; then
+      # shellcheck disable=SC2086
+      launch "follow-up-$name" "$scenario" '' -- ${follow_args/@question.wav/@question-long.wav}
     else
       # shellcheck disable=SC2086
       launch "follow-up-$name" "$scenario" '' -- $follow_args
@@ -4437,7 +4523,7 @@ check_follow_up_cases() {
   local -r last_word="the voice's last word"
   # The pass: each round's verdict and numbers, the restore as the exchange step's, and every number an
   # interval that holds the fake's true one: exchange_end 10 s after the last word, the first audio
-  # 100 ms before the answer's onset, voice_spoken 2 s after the last word.
+  # 100 ms before the voice's first sound, voice_spoken 2 s after the last word.
   expect_rc follow-up-pass 0
   for line in 'PASS: precondition: the unit is paused with no active session' \
     'PASS: loopback: ghost-wispr.service runs with GHOST_WISPR_MIC_DEVICE=Loopback GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1 GHOST_WISPR_VOICE_ENABLED=true GHOST_WISPR_VOICE_ENGINE=gptlive' \
@@ -4446,7 +4532,7 @@ check_follow_up_cases() {
     'NOTE: follow-up gptlive round 3 (7 s): ' 'NOTE: follow-up gptlive round 4 (11 s): ' \
     "PASS: follow-up gptlive: the voice answered both follow-ups 7 s after its last word, and neither 11 s after it" \
     "PASS: follow-up gptlive: exchange_end " "after $last_word in every round, within 9500 to 10500 ms" \
-    "PASS: follow-up gptlive: first_audio " "after the answer's onset in every round, within -500 to 100 ms" \
+    "PASS: follow-up gptlive: first_audio " "after the voice's first sound in every round, within -500 to 100 ms" \
     'PASS: restore: capture paused' 'PASS: restore: ghost-wispr.service stopped' \
     'PASS: restore: .env is byte for byte as before (cmp)' 'PASS: restore: the saved capture state is 1 again' \
     'PASS: restore: /api/status reads paused'; do
@@ -4549,13 +4635,39 @@ check_follow_up_cases() {
   expect_no_line follow-up-end-9000 'heard as a follow-up'
   expect_line follow-up-end-12000 "FAIL: follow-up gptlive round 2 (11 s): heard as a follow-up 11 s after $last_word"
 
-  # first_audio 2 s before the answer's sound, on a build that logs exchange_end: FAIL.
+  # first_audio 2 s before the answer's sound, the voice's first, on a build that logs exchange_end:
+  # FAIL.
   expect_rc follow-up-early-first-audio 1
   expect_line follow-up-early-first-audio "FAIL: follow-up gptlive round 1 (7 s): first_audio came "
-  expect_line follow-up-early-first-audio "after the answer's onset on the loopback, outside -500 to 100 ms"
+  expect_line follow-up-early-first-audio "after the voice's first sound on the loopback, outside -500 to 100 ms"
   ! grep -Eq '^FAIL: .*(exchange_end|heard as a follow-up)' "$root/follow-up-early-first-audio/out" \
     || check_failed "follow-up-early-first-audio: a FAIL names exchange_end or the window, which were in bounds"
   follow_json follow-up-early-first-audio 'all(.engines[0].rounds[]; .first_audio_lead_ms[0] <= -2000 and -2000 <= .first_audio_lead_ms[1])'
+
+  # A word before each answer, in the speech that carries it, as GPT-Live said "Go ahead. Paris." on
+  # the Pi: in round 1 after the question ended, within 400 ms after a voice_wake that came 1.1 s
+  # after the question, as a build up to 6e44ac48 sent it for the first exchange of a meeting
+  # session; in rounds 2 to 4 while the question went on. first_audio is the word's, 100 ms before
+  # it: PASS, timed from the word, not from the answer, which comes 1.1 s or more after it. A driver
+  # that took round 1's chime from /ws, or the voice's first sound from the question's end, reads
+  # leads of -1200 ms and less.
+  expect_rc follow-up-ack 0
+  expect_line follow-up-ack "PASS: follow-up gptlive: first_audio "
+  expect_line follow-up-ack "after the voice's first sound in every round, within -500 to 100 ms"
+  expect_no_line follow-up-ack 'FAIL'
+  expect_no_line follow-up-ack 'UNKNOWN'
+  follow_json follow-up-ack 'all(.engines[0].rounds[]; .outcome == "pass" and .question_wake == true and .first_audio_lead_ms[0] <= -100 and -100 <= .first_audio_lead_ms[1])'
+  [[ $(awk '$1 == "ack" { ack = $3 } $1 == "answer" && ack { printf "%d ", ($3 - ack >= 1100); ack = 0 }' "$root/follow-up-ack/state/follow-ups.log" 2>/dev/null) == '1 1 1 1 ' ]] \
+    || check_failed "follow-up-ack: the fake's words did not each come 1.1 s or more before their answers: $(tr '\n' '|' <"$root/follow-up-ack/state/follow-ups.log" 2>/dev/null)"
+
+  # The chime is 650 ms after the wake, beyond its 400 ms identification window. Neither a correct
+  # first_audio nor the early one 100 ms before that chime may use it as the voice's first sound.
+  for name in late-chime late-chime-early; do
+    expect_rc "follow-up-$name" 2
+    expect_no_line "follow-up-$name" 'FAIL'
+    expect_line "follow-up-$name" 'UNKNOWN: follow-up gptlive round 1 (7 s): cannot identify the chime'
+    follow_json "follow-up-$name" 'all(.engines[0].rounds[]; .outcome == "unknown" and .first_audio_lead_ms == null)'
+  done
 
   # A voice_wake for the follow-up, which holds no wake word: its answer shows no open window.
   expect_rc follow-up-wake 2
@@ -4580,10 +4692,67 @@ check_follow_up_cases() {
   expect_line follow-up-dgagent 'UNKNOWN: follow-up dgagent: this build refuses voice.engine dgagent: voice.engine "dgagent" is not in this build'
   expect_no_line follow-up-dgagent 'NOTE: follow-up dgagent round'
 
+
+  # A separate early acknowledgement is the first speech, not the later answer. Acknowledgement
+  # merged with the real 240 ms wake PCM cannot be separated confidently: UNKNOWN, never a false
+  # lead measured from the later answer.
+  expect_rc follow-up-early-ack 0
+  follow_json follow-up-early-ack 'all(.engines[0].rounds[]; .outcome == "pass" and .first_audio_lead_ms[0] <= -100 and -100 <= .first_audio_lead_ms[1])'
+  expect_rc follow-up-merged-ack 2
+  expect_no_line follow-up-merged-ack 'FAIL'
+  follow_json follow-up-merged-ack 'all(.engines[0].rounds[]; .outcome == "unknown" and .first_audio_lead_ms == null)'
+  expect_rc follow-up-overlay-ack 2
+  expect_no_line follow-up-overlay-ack 'FAIL'
+  follow_json follow-up-overlay-ack 'all(.engines[0].rounds[]; .outcome == "unknown" and .first_audio_lead_ms == null)'
   for name in $follow_up_cases; do
     expect_restored "follow-up-$name"
   done
 }
+
+# Exchange's early acknowledgements, with a late-answer negative control. The separate sound starts
+# 380 ms after the 200 ms chime begins; the real 240 ms PCM and acknowledgement are merged by the
+# 150 ms detector, so their boundary is ambiguous and must not be mistaken for the later answer.
+run_early_ack_cases() {
+  launch early-ack pass,early-ack '' -- --question @question-long.wav --event-timeout 10
+  launch early-ack-slow pass,early-ack,slow-first-answer '' -- --question @question-long.wav --event-timeout 10
+  launch merged-ack pass,early-ack,real-wake-pcm '' -- --question @question-long.wav --event-timeout 10
+  launch merged-ack-slow pass,early-ack,real-wake-pcm,slow-first-answer '' -- --question @question-long.wav --event-timeout 10
+  launch overlay-ack pass,early-ack,real-wake-pcm,overlay-ack '' -- --question @question-long.wav --event-timeout 10
+  launch slow-first-answer pass,slow-first-answer '' -- --question @question-long.wav --event-timeout 10
+  launch early-chime-unsure late-chime,arecord-slow-start,no-capture-params '' -- --question @question.wav --event-timeout 10
+}
+check_early_ack_cases() {
+  local name
+  for name in early-ack early-ack-slow; do
+    expect_rc "$name" 0
+    expect_holds "$name" speech -1850
+    expect_restored "$name"
+  done
+  for name in merged-ack merged-ack-slow overlay-ack; do
+    expect_rc "$name" 2
+    expect_line "$name" 'UNKNOWN: chime and speech cannot be separated'
+    expect_no_line "$name" 'PASS: speech '
+    expect_restored "$name"
+  done
+  expect_rc slow-first-answer 1
+  expect_line slow-first-answer 'more than 3000 ms'
+  expect_restored slow-first-answer
+  expect_rc early-chime-unsure 2
+  expect_line early-chime-unsure 'UNKNOWN: chime: its delay after wake_heard: '
+  expect_restored early-chime-unsure
+}
+
+if [[ ${GW_TEST_ONLY:-} == early-ack ]]; then
+  run_early_ack_cases
+  wait
+  check_early_ack_cases
+  if ((failures > 0)); then
+    printf 'early-ack acceptance test: %d assertions failed\n' "$failures"
+    exit 1
+  fi
+  printf 'early-ack acceptance test: 7 cases checked\n'
+  exit 0
+fi
 
 if [[ ${GW_TEST_ONLY:-} == follow-up ]]; then
   run_follow_up_cases
@@ -4632,6 +4801,7 @@ fi
 # The follow-up cases first: each runs about two minutes, the longest of the run, so they share the
 # CPUs with every shorter case instead of ending the run alone.
 run_follow_up_cases
+run_early_ack_cases
 
 # The exchange step (the default), on GPT-Live and the exchange loop: a full pass and its failures.
 # Held results need slice 3; --go-ahead must refuse before any change, even with --keep.
@@ -4641,6 +4811,11 @@ launch exchange-no-gptlive pass,no-gptlive '' -- --question @question.wav --even
 # (aplay-late-question): the delay's interval is at least that much wider, and still holds the
 # fake's true delay, under the 3 s bound: PASS.
 launch pass-aplay-late pass,aplay-late-question '' -- --question @question.wav --event-timeout 10
+# The first exchange of a meeting session on a build up to 6e44ac48 (late-first-wake), whose
+# voice_wake and voice_exchange_started came only once that session started, after the chime and the
+# speech; and a build that logs no voice timing line (no-timing), so no wake_heard.
+launch late-first-wake pass,late-first-wake '' -- --question @question.wav --event-timeout 10
+launch exchange-no-timing pass,no-timing '' -- --question @question.wav --event-timeout 10
 # The restore's stop finds a service whose shutdown hangs: it takes SIGTERM (and SIGCONT) but goes
 # on running, as does a process the kernel holds in uninterruptible sleep. systemd sends SIGKILL
 # after its stop timeout (90 s, the unit's default) and the stop succeeds: the run must pass.
@@ -4664,7 +4839,7 @@ launch slow-speech pass '' -- --question @question.wav --event-timeout 10 --spee
 # return alone.
 launch slow-start-speech pass,slow-aplay-question '' -- --question @question.wav --event-timeout 10 --speech-ms 1000
 # The late chime with an arecord that reads 1.5 s after its header (arecord-slow-start): every early
-# bound is 1.5 s early, so the recording cannot show that the chime came over 400 ms after voice_wake,
+# bound is 1.5 s early, so the recording cannot show that the chime came over 400 ms after wake_heard,
 # nor which sound it is: UNKNOWN, never the FAIL of the late bound alone.
 # With no capture substream that names arecord (no-capture-params), so the early bounds come from the
 # start alone.
@@ -5551,12 +5726,14 @@ done
 # ---- the checks ----
 
 # exchange: every voice event, the chime and the speech, then the restore; on GPT-Live, whose
-# voice_exchange_started (the session opened) comes after voice_wake, timed from it.
+# voice_exchange_started (the session opened) comes after voice_wake, timed from it. The chime is
+# timed from the timing log's wake_heard, which the fake logs as it sends voice_wake.
 expect_rc pass 0
 for line in 'PASS: precondition: the unit is paused with no active session' \
   'PASS: loopback: ghost-wispr.service runs with GHOST_WISPR_MIC_DEVICE=Loopback GHOST_WISPR_SPEAKER_DEVICE=plughw:CARD=Loopback,DEV=0,SUBDEV=1 GHOST_WISPR_VOICE_ENABLED=true GHOST_WISPR_VOICE_ENGINE=gptlive' \
   'PASS: /ws: subscribed' 'PASS: capture: resumed on the loopback' 'PASS: deepgram: connected' \
-  'PASS: voice_wake ' 'PASS: voice_exchange_started ' ' ms after voice_wake, as GPT-Live'\''s session opened or unmuted;' \
+  'PASS: voice_wake ' 'PASS: voice_exchange_started ' ' ms after voice_wake, once GPT-Live'\''s session opened or unmuted and the exchange had its recording session;' \
+  "NOTE: voice_wake came " " ms after the timing log's wake_heard, from which the chime is timed" \
   'PASS: voice_spoken ' 'PASS: chime ' 'PASS: speech ' \
   'PASS: restore: capture paused' 'PASS: restore: ghost-wispr.service stopped' \
   'PASS: restore: .env is byte for byte as before (cmp)' 'PASS: restore: the saved capture state is 1 again' \
@@ -5564,10 +5741,12 @@ for line in 'PASS: precondition: the unit is paused with no active session' \
   expect_line pass "$line"
 done
 expect_no_line pass 'FAIL'
-# The chime is timed from voice_wake, which the fake stamps 120 ms before it; no clip's timing comes
+# The chime is timed from wake_heard, which the fake stamps 120 ms before it; no clip's timing comes
 # into it. The speech's delay is an interval as wide as the question clip's timing allows, which
 # grows with aplay's start and exit under load: it must hold the fake's true delay.
 expect_between 'pass: wake to chime' "$(measured pass chime)" 60 300
+expect_line pass ' ms after wake_heard (no earlier than '
+expect_between 'pass: voice_wake after wake_heard' "$(wake_lag pass)" 0 100
 expect_holds pass speech "$(true_fact_median pass)"
 expect_restored pass
 expect_rc pass-aplay-late 0
@@ -5579,6 +5758,25 @@ if [[ -z $late_low || -z $late_high ]] || ((late_high - late_low < 700)); then
   check_failed "pass-aplay-late: the speech's interval, '$late_interval', is not at least the 700 ms aplay waited before the clip: the case did not delay it"
 fi
 expect_restored pass-aplay-late
+# The first exchange of a meeting session on a build up to 6e44ac48: its voice_wake and
+# voice_exchange_started came once the session started, 1.1 s after the question, after the chime and
+# the speech. The chime is timed from wake_heard, and the speech from the chime alone, so both hold the
+# fake's true delays: PASS. The driver at 6e44ac48 timed the chime from that voice_wake, after which
+# no sound started, and the speech from voice_exchange_started.
+expect_rc late-first-wake 0
+expect_no_line late-first-wake 'FAIL'
+expect_line late-first-wake ' ms after wake_heard (no earlier than '
+expect_between 'late-first-wake: wake to chime' "$(measured late-first-wake chime)" 60 300
+expect_holds late-first-wake speech "$(true_fact_median late-first-wake)"
+expect_between 'late-first-wake: voice_wake after wake_heard' "$(wake_lag late-first-wake)" 1100 60000
+expect_restored late-first-wake
+# A build that logs no wake_heard: the chime is timed from voice_wake.
+expect_rc exchange-no-timing 0
+expect_line exchange-no-timing 'NOTE: the timing log holds no wake_heard for the question, so the chime is timed from voice_wake'
+expect_line exchange-no-timing 'NOTE: the timing log holds no first_audio for the question; speech wholly inside the chime cannot be seen'
+expect_line exchange-no-timing ' ms after voice_wake (no earlier than '
+expect_between 'exchange-no-timing: wake to chime' "$(measured exchange-no-timing chime)" 60 300
+expect_restored exchange-no-timing
 expect_rc pass-slow-exit 0
 expect_restored pass-slow-exit
 [[ -s $root/pass-slow-exit/state/stop-killed ]] \
@@ -5641,7 +5839,7 @@ expect_restored silent
 # A chime later than --chime-ms, or speech later than --speech-ms, fails.
 expect_rc late-chime 1
 expect_line late-chime 'FAIL: chime: '
-expect_line late-chime 'ms after voice_wake, more than 400 ms'
+expect_line late-chime 'ms after wake_heard, more than 400 ms'
 expect_restored late-chime
 expect_rc slow-speech 1
 expect_line slow-speech 'ms after the end of the question, more than 300 ms'
@@ -5651,7 +5849,7 @@ expect_line slow-start-speech 'UNKNOWN: speech: its delay after the end of the q
 expect_no_line slow-start-speech 'PASS: speech '
 expect_restored slow-start-speech
 expect_rc late-chime-unsure 2
-expect_line late-chime-unsure 'UNKNOWN: chime: its delay after voice_wake: '
+expect_line late-chime-unsure 'UNKNOWN: chime: its delay after wake_heard: '
 expect_no_line late-chime-unsure 'FAIL: chime: '
 expect_restored late-chime-unsure
 
@@ -7258,6 +7456,7 @@ else
 fi
 expect_restored joined-words-slow-read
 check_follow_up_cases
+check_early_ack_cases
 check_agent_cases
 check_write_cases
 ((floor_cases > 0)) \

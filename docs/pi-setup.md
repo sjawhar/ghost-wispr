@@ -2001,11 +2001,18 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    loopback (microphone `Loopback`, speaker `plughw:CARD=Loopback,DEV=0,SUBDEV=1`, voice on) and to
    GPT-Live on the exchange loop (`GHOST_WISPR_VOICE_ENGINE=gptlive`), restarts the service, resumes,
    plays the question in, and records the speaker's side. It prints one `PASS` or `FAIL` line for
-   each of `voice_wake`, `voice_exchange_started` (GPT-Live's session opened or unmuted, timed from
-   `voice_wake`) and `voice_spoken` on `/ws` (session id only, no words), the chime after the wake
-   (at most 400 ms) and the speech after the question (at most 3000 ms). `UNKNOWN` means it read
-   nothing, or that the build refuses `gptlive`. The exchange step does not take `--go-ahead`;
-   use the `ask-agent` step to check held results.
+   each of `voice_wake`, `voice_exchange_started` (once GPT-Live's session opened or unmuted and
+   the exchange had its recording session, timed from `voice_wake`) and `voice_spoken` on `/ws`
+   (session id only, no words), the chime after the wake (at most 400 ms) and the speech after the
+   question (at most 3000 ms). The wake is the timing log's `wake_heard`, and a `NOTE` line says how
+   long after it `voice_wake` came: a build up to 6e44ac48 sent the `voice_wake` of an exchange
+   that starts its recording session only once that session started, a second or more after the
+   chime. On a build that logs no `wake_heard`, the chime is timed from `voice_wake`. The speech is
+   the first separate sound after the chime, which can come before `voice_exchange_started`. A sound
+   longer than the 240 ms wake PCM, or a `first_audio` line no later than the chime's possible end,
+   makes speech timing `UNKNOWN`: the chime may contain speech. If there is no `first_audio` line,
+   a `NOTE` says the recording cannot reveal speech wholly inside the chime.
+   The exchange step does not take `--go-ahead`; use the `ask-agent` step to check held results.
 4. Whatever the result, and on Ctrl-C, it pauses capture, stops the service, writes `.env` back
    byte for byte and the saved capture state it read, starts the service and checks it reads paused.
    With `--unit` ("Run a pull request's build") it does none of that: it puts capture back through
@@ -2540,12 +2547,16 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     window counts. The voice's last word, L, is the end of the first loud sound after the question
     (and after the chime, when the question brought a `voice_wake`) that 3000 ms with no loud frame
     follows; a pause inside one answer lasts at most 1.9 s. The other steps' −50 dBFS level would
-    read L late: GPT-Live's quiet frames come up to 1.9 s after its last loud one. The step plays
-    the follow-up its 7 s or 11 s after L's late bound, so at least that long after the true last
-    word, and, before the next question, waits for an `exchange_end` line in the voice timing log,
-    at most 15 s after the later of the voice's last word and the follow-up's end: a follow-up the
-    exchange hears moves its end, answered or not. Once a voice's rounds end, the step reads the
-    whole recording and judges each round, with L between its two bounds:
+    read L late: GPT-Live's quiet frames come up to 1.9 s after its last loud one. The chime is
+    looked for at the timing log's `wake_heard`, not at the `voice_wake` on `/ws`: a build up to
+    6e44ac48 sent the `voice_wake` of an exchange that starts a meeting session only once the
+    session started, at the question's first final transcript, about a second after the question
+    ended, while the chime plays at the wake. The step plays the follow-up its 7 s or 11 s after
+    L's late bound, so at least that long after the true last word, and, before the next question,
+    waits for an `exchange_end` line in the voice timing log, at most 15 s after the later of the
+    voice's last word and the follow-up's end: a follow-up the exchange hears moves its end,
+    answered or not. Once a voice's rounds end, the step reads the whole recording and judges each
+    round, with L between its two bounds:
     - a round whose follow-up brings a `voice_wake` is `UNKNOWN`, whatever follows it: the
       follow-up holds no wake word, and a wake can open an exchange of its own, so an answer after
       it shows neither an open window at 7 s nor one that did not close by 11 s;
@@ -2563,9 +2574,11 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
 
     Each round prints a `NOTE` line of its numbers, each an interval that holds the true one: when L
     came after the question; when the follow-up began after L; the first-audio lead, the exchange's
-    `first_audio` line less the answer's onset at the loud level; `voice_spoken` less L (`none`
-    when none came before the follow-up); `exchange_end` less the voice's last word before it, with
-    its reason; and the answer to the follow-up. A 7 s follow-up continues the exchange, so its
+    `first_audio` line less the onset of the voice's first sound, the first loud sound after the
+    chime, from the wake on (GPT-Live can answer the bare wake word, "Go ahead.", while the question
+    goes on, in the speech that then carries the answer); `voice_spoken` less L (`none` when none
+    came before the follow-up); `exchange_end` less the voice's last word before it, with its
+    reason; and the answer to the follow-up. A 7 s follow-up continues the exchange, so its
     `exchange_end` counts from the end of the answer to the follow-up. On a build that logs
     `exchange_end`, it must come 9500 to 10500 ms after that last word, and the first-audio lead
     must lie from −500 to 100 ms: the speech's pre-roll before its first loud frame, the 80 ms device
@@ -2575,7 +2588,9 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
     follow-up was not certainly answered, or brought a `voice_wake`, `exchange_end` is a number
     alone: the follow-up's words, heard, move the end (the room's speech re-arms the quiet), from a
     time the step cannot read, so neither a late end nor a missing one there fails. A round with no
-    `first_audio` is `UNKNOWN`. A build that logs no `exchange_end`, as before GPT-Live's speech
+    `first_audio`, whose chime cannot be identified within 400 ms of the wake, whose sound lasts
+    more than 240 ms, or whose `first_audio` may overlap the chime, is `UNKNOWN` and has no
+    first-audio lead. A build that logs no `exchange_end`, as before GPT-Live's speech
     boundaries, gets one `NOTE` ("this build logs no exchange_end: the clips decide the window"),
     and its first-audio lead is a number alone. Each round's `NOTE` comes once the voice's rounds
     end, with its verdict. After the rounds, the step prints one `JSON:` line of every voice's rounds

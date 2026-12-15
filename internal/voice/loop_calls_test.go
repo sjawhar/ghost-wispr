@@ -67,8 +67,53 @@ func TestEveryTimingEventOfTheFirstExchangeNamesItsSession(t *testing.T) {
 			if wakeAt.IsZero() || firstAt.IsZero() {
 				t.Fatalf("wake_heard at %v, first_audio at %v", wakeAt, firstAt)
 			}
-			if !slices.Contains(r.notesNow(), EventWakeHeard+":sess-2") {
-				t.Errorf("/ws events %v, want voice_wake for sess-2", r.notesNow())
+			if !slices.Contains(r.notesNow(), EventExchangeStarted+":sess-2") {
+				t.Errorf("/ws events %v, want voice_exchange_started for sess-2", r.notesNow())
+			}
+		})
+	}
+}
+
+// TestTheWakeReachesTheWebSocketAsItIsHeard fails if the voice_wake of an
+// exchange that opened before its recording session waits for that session to
+// start, as it did until the question's first final transcript, a second or
+// more after the wake (INFRA-4592 S2-0a): the page and the acceptance driver
+// read the event as the wake. Before its session it names none; the
+// exchange's other events still wait for the session and name it. In a
+// recording session it names that session.
+func TestTheWakeReachesTheWebSocketAsItIsHeard(t *testing.T) {
+	for _, lc := range lifecycles {
+		t.Run(lc.name+", in a recording session", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.hear("Wispr,", false)
+			r.waitOpen()
+			eventually(t, "voice_wake for sess-1", func() bool {
+				return slices.Contains(r.notesNow(), EventWakeHeard+":sess-1")
+			})
+		})
+		t.Run(lc.name+", before its recording session", func(t *testing.T) {
+			r := newLoopRig(t, lc.keeps, nil)
+			r.setSession("")
+			r.hear("Wispr,", false) // an interim result, before any session
+			r.waitOpen()
+			eventually(t, "voice_wake on /ws before the session starts", func() bool {
+				return slices.Contains(r.notesNow(), EventWakeHeard+":")
+			})
+			if !r.unsentHas("wake_heard") {
+				t.Fatal("control: the exchange already has its session, so the wake did not come before it")
+			}
+			r.startSession("sess-2")
+			eventually(t, "voice_exchange_started for sess-2", func() bool {
+				return slices.Contains(r.notesNow(), EventExchangeStarted+":sess-2")
+			})
+			wakes := 0
+			for _, n := range r.notesNow() {
+				if strings.HasPrefix(n, EventWakeHeard+":") {
+					wakes++
+				}
+			}
+			if wakes != 1 {
+				t.Errorf("/ws events %v, want one voice_wake", r.notesNow())
 			}
 		})
 	}

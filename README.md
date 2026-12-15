@@ -943,7 +943,9 @@ What the voice hears, and where the room's words go:
   voice speaks after its issue key, and the unit keeps them only until they are spoken or dropped.
 - The voice's `/ws` events (`voice_wake`, `voice_exchange_started`, `voice_answer_ready`,
   `voice_spoken`, `voice_tasks_changed`, `voice_record_updated`, `voice_record_erased`, `agent_joined` and `agent_left`)
-  carry the recording session's id and no words, and none is stored. The exchange loop sends
+  carry the recording session's id and no words, and none is stored. `voice_wake` comes as the
+  wake is heard, so the exchange that starts a recording session sends it with an empty id: that
+  session starts only at the question's first final transcript. The exchange loop sends
   `voice_record_updated` after each record write, including exchange-end room and Wispr words,
   late transcript fragments and call status changes, so an open session page reads the record again.
   A held answer's late fragments are written together once 250 ms pass with no new fragment, so

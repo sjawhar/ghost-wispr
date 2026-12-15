@@ -889,7 +889,10 @@ func (l *Loop) wakeLocked(t *Transcript, m transcript.Match, now time.Time) {
 		l.settleLocked(ex, sessionID)
 	}
 	l.exTimingLocked(ex, "wake_heard", monoclock.Stamp{Wall: t.At, Mono: t.Mono})
-	l.noteLocked(ex, EventWakeHeard)
+	// The wake goes to /ws now, naming ex's session, or none before it has
+	// one: an exchange that starts its recording session gets it only at the
+	// question's first final transcript, a second or more after the wake.
+	l.notifyLocked(EventWakeHeard, ex.sessionID)
 	l.playLocked(WakeChime(), func(at monoclock.Stamp) {
 		l.mu.Lock()
 		defer l.unlock()
