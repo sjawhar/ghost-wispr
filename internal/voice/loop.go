@@ -7,6 +7,7 @@ import (
 	"log"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -196,13 +197,17 @@ type Loop struct {
 
 // talk is one conversation of the voice.
 type talk struct {
-	conv           Conversation // nil while it opens
-	source         Voice        // the exact configuration that opened conv
-	keeps          bool
-	openSeq        uint64 // SessionMark's count at its open
-	sessionID      string // its recorder session, "" until one binds
-	ops            *loopQueue
-	exchanges      []*loopExchange
+	conv      Conversation // nil while it opens
+	source    Voice        // the exact configuration that opened conv
+	keeps     bool
+	openSeq   uint64 // SessionMark's count at its open
+	sessionID string // its recorder session, "" until one binds
+	ops       *loopQueue
+	exchanges []*loopExchange
+	// lostRows counts its record writes that could not be stored; only the
+	// effects queue changes it, under the loop's lock. record_settled says
+	// the record is complete only with none.
+	lostRows       int
 	functions      []tools.Function     // declarations given to this conversation
 	calls          map[string]*loopCall // its calls not yet settled
 	keptBack       []*loopCall          // answers kept back while a newer exchange is open
@@ -1169,12 +1174,22 @@ func (l *Loop) read(tk *talk, conv Conversation) {
 	}
 	// Every row write of this conversation is queued; record_settled says
 	// the queue has done them, the barrier a reader of the record waits for
-	// before it judges a closed conversation's words.
+	// before it judges a closed conversation's words. It names the
+	// exchanges whose rows it covers, so that a reader cannot take another
+	// conversation's line for its own, and says whether every row was
+	// stored.
 	sessionID := tk.sessionID
+	var numbers []string
+	for _, ex := range tk.exchanges {
+		if ex.bound && ex.sessionID == sessionID && ex.n > 0 {
+			numbers = append(numbers, strconv.Itoa(ex.n))
+		}
+	}
+	exchanges := strings.Join(numbers, ",")
 	l.effects.push(func() {
 		l.mu.Lock()
 		defer l.unlock()
-		l.timingLocked("record_settled", sessionID, monoclock.Now())
+		l.timingLocked("record_settled", sessionID, monoclock.Now(), "exchanges", exchanges, "complete", tk.lostRows == 0)
 	})
 }
 
@@ -1517,6 +1532,7 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 							row.originExchange, row.originFrom, row.originTo)
 						if fallbackErr != nil {
 							l.logf("voice: mark undecided delivery unknown: %v", fallbackErr)
+							l.lostRow(tk)
 						}
 						l.mu.Lock()
 						for _, fragment := range fragments {
@@ -1530,6 +1546,7 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 					}
 				} else if err := rec.SetVoiceItemText(row.id, text); err != nil {
 					l.logf("voice: record a said row's transcript: %v", err)
+					l.lostRow(tk)
 				}
 				if notify := l.cfg.Notify; notify != nil {
 					notify(EventRecordUpdated, sessionID)
@@ -2477,31 +2494,64 @@ func (l *Loop) rowLocked(ex *loopExchange, item *storage.VoiceItem, row *loopRow
 	}
 	add := *item
 	add.SessionID, add.Exchange = ex.sessionID, ex.n
+	tk := ex.talk
 	l.effects.push(func() {
-		if add.Held {
-			l.heldMu.Lock()
-			defer l.heldMu.Unlock()
-			add.Held = l.sessionNow() == add.SessionID
-		}
-		id, inserted, err := rec.AddVoiceItem(add)
-		if err != nil {
-			l.logf("voice: record a %s row: %v", add.Kind, err)
+		if !l.addRow(rec, &add, row) {
+			l.lostRow(tk)
 			return
-		}
-		if row != nil {
-			row.id = id
-		}
-		if inserted && add.Held {
-			if add.Kind == "said" && row != nil && row.announceTalk != nil {
-				l.announceSaid(row.announceTalk, add.SessionID, row.announceSpeech)
-			} else if add.Kind != "said" {
-				l.announceHeld(add.SessionID)
-			}
 		}
 		if notify := l.cfg.Notify; notify != nil {
 			notify(EventRecordUpdated, add.SessionID)
 		}
 	})
+}
+
+// addRow stores add, tried once more if the first insert fails, sets row's
+// id and announces a held row once stored. It says whether the row is stored.
+// Only the effects queue calls it.
+func (l *Loop) addRow(rec Recorder, add *storage.VoiceItem, row *loopRow) bool {
+	if add.Held {
+		l.heldMu.Lock()
+		defer l.heldMu.Unlock()
+		add.Held = l.sessionNow() == add.SessionID
+	}
+	var (
+		id       int64
+		inserted bool
+		err      error
+	)
+	for range 2 {
+		if id, inserted, err = rec.AddVoiceItem(*add); err == nil {
+			break
+		}
+		l.logf("voice: record a %s row: %v", add.Kind, err)
+	}
+	if err != nil {
+		return false
+	}
+	if row != nil {
+		row.id = id
+	}
+	if inserted && add.Held {
+		if add.Kind == "said" && row != nil && row.announceTalk != nil {
+			l.announceSaid(row.announceTalk, add.SessionID, row.announceSpeech)
+		} else if add.Kind != "said" {
+			l.announceHeld(add.SessionID)
+		}
+	}
+	return true
+}
+
+// lostRow counts a record write of tk that could not be stored: its
+// record_settled says the record is incomplete. Only the effects queue calls
+// it, holding no other lock.
+func (l *Loop) lostRow(tk *talk) {
+	if tk == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.unlock()
+	tk.lostRows++
 }
 
 // setRowLocked sets the status of c's row.
@@ -2510,13 +2560,14 @@ func (l *Loop) setRowLocked(c *loopCall, status string) {
 	if rec == nil || row == nil || c.ex.deleted {
 		return
 	}
-	sessionID := c.ex.sessionID
+	sessionID, tk := c.ex.sessionID, c.ex.talk
 	l.effects.push(func() {
 		if row.id == 0 {
 			return
 		}
 		if err := rec.SetVoiceItem(row.id, &storage.VoiceItemUpdate{Status: status}); err != nil {
 			l.logf("voice: record a call's status: %v", err)
+			l.lostRow(tk)
 			return
 		}
 		if notify := l.cfg.Notify; notify != nil {
