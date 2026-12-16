@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Runs every step of deploy/pi/accept-voice.sh against a fake Pi, with no root, no sound card and no
-# network. One Python module, fakepi.py, is every fake command on PATH (systemctl, curl, aplay,
-# arecord, journalctl) and the unit's binary; a fake sudo runs a command as root; a real
-# SQLite database holds the saved capture state; and a fake service process holds that database open
-# with the .env's variables in its environment, as ghost-wispr.service does. For a case of --unit, the
-# fake service is ghost-wispr-branch.service, the unit branch-run.sh starts in the release's place,
-# whose environment is the .env and then the run's own settings (branch-run.sh --env).
+# network. One Python module, fakepi_lib.py, run through fakepi.py, is every fake command on PATH
+# (systemctl, curl, aplay, arecord, journalctl) and the unit's binary; a fake sudo runs a command as
+# root; a real SQLite database holds the saved capture state; and a fake service process holds that
+# database open with the .env's variables in its environment, as ghost-wispr.service does. For a case
+# of --unit, the fake service is ghost-wispr-branch.service, the unit branch-run.sh starts in the
+# release's place, whose environment is the .env and then the run's own settings (branch-run.sh
+# --env).
 #
 # The fake voice reacts to each injected clip by writing a timeline: /ws events, voice timing lines,
 # log lines, the sounds the speaker plays, and the questions to agents. A stop cuts a sound and the
@@ -19,13 +20,12 @@
 # (deploy/pi/journalrecords), so a driver that reads another journal, another process's lines or
 # another key reads nothing. Each step runs once as it should pass and once against its
 # verification check's negative control. Cases run in parallel; each records its failures, and the
-# run goes on, so that one run shows every assertion that fails. On 2 CPUs a whole run takes 8 to 11
-# minutes (488 s and 507 s on 2026-11-20; 627 s, 670 s and 662 s on 2026-11-21, on a machine at a
-# load average of about 400), so give it a timeout of 15 minutes or more; the follow-up cases,
-# about two to three minutes each (four rounds of a voice), add to that, and start first so that they
-# share the CPUs with the shorter cases. GW_TEST_ONLY=follow-up runs those alone, in about three
-# minutes on 24 CPUs. Killed early, it leaves nothing for long: its fake services end within 5 s of
-# it, and a driver still restoring its case within 150 s.
+# run goes on, so that one run shows every assertion that fails. Most cases run at a time scale of
+# 0.25 (time_scale): a whole run took 463 s on a loaded 24-CPU machine, 8 cases at a time, and about
+# 2,500 CPU-seconds, against 2,117 s and 4,953 CPU-seconds at the Pi's pace, 4 at a time
+# (2026-12-16). CI runs it in parts (GW_TEST_PART, "the run" below); GW_TEST_ONLY=SECTION runs one
+# section, such as follow-up. Killed early, it leaves nothing for long: its fake services end within
+# 5 s of it, and a driver still restoring its case within 150 s.
 set -uo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -61,6 +61,34 @@ record_time() {
   [[ -z $case_times ]] || printf '%s %s %s %s\n' "$1" "$2" "$(date +%s%3N)" "$3" >>"$case_times"
 }
 
+# GW_TEST_LIST=1: print the name of each case the run would run, one a line, and run none ("the run"
+# below). launched counts the cases the run starts, or lists.
+readonly list_cases=${GW_TEST_LIST:-}
+launched=0
+
+# The time scale each case runs at, its driver and its fake Pi alike (GHOST_WISPR_TIME_SCALE, which
+# accept-voice.sh describes): time_scale, GW_TEST_TIME_SCALE or 0.25, so that a case's timeline runs in
+# a quarter of its time; or case_scale[NAME], where that is slower, for a case whose checks need more
+# real time than that leaves them. Each wait a case times keeps its ratio to the others at any scale,
+# but the fakes' and the driver's own process starts and stalls do not shrink with it: at 0.1 the
+# follow-up cases played each follow-up 12 s and more late, past their 10 s window, where at 0.25
+# every case of the step passed with 17 run at once (2026-12-16).
+readonly time_scale=${GW_TEST_TIME_SCALE:-0.25}
+declare -A case_scale=()
+# milli SCALE: SCALE, a decimal of up to three places, in thousandths.
+milli() {
+  local scale=$1. frac
+  frac=${1#*.}
+  [[ $1 == *.* ]] || frac=
+  frac=${frac}000
+  printf '%d' $((${scale%%.*} * 1000 + 10#${frac:0:3}))
+}
+# scale_of NAME: the time scale of case NAME, the slower of time_scale and case_scale[NAME].
+scale_of() {
+  local floor=${case_scale[$1]:-$time_scale}
+  if (($(milli "$floor") > $(milli "$time_scale"))); then printf '%s' "$floor"; else printf '%s' "$time_scale"; fi
+}
+
 # Every file of the run, the fakes' and the driver's, lives in memory, in /dev/shm. The fakes keep
 # the hardware's pace with file writes and renames, and a busy disk stalls those: on the near-full
 # XFS of a 288-CPU development machine a rename took 41 ms at the median and 168 ms at the most
@@ -85,16 +113,21 @@ trap cleanup EXIT
 mkdir -p "$root/bin"
 cp -- "$repo_root/internal/wake/local/testdata/stop-vctk47.wav" "$root/bin/agent-speech.wav"
 cp -- "$repo_root/internal/audio/testdata/sounds/wake.pcm" "$root/bin/wake.pcm"
-readonly fakepi="$root/bin/fakepi.py"
+# fakepi.py runs the fake command its first argument names from fakepi_lib.py, which it imports, so
+# that Python compiles the 180 KB module once (below) and each fake command, of the thousands a run
+# starts, reads its bytecode: about 20 ms less a start on a loaded machine.
+readonly fakepi="$root/bin/fakepi.py" fakepi_lib="$root/bin/fakepi_lib.py"
 # The fake journalctl runs journal-records on every read, and the driver reads the journal every
 # 0.2 s while it waits: -race=false keeps a caller's GOFLAGS='-race' off this helper, whose race
 # build ran about 1 s a read, against about 20 ms, on two loaded cores of sami-devbox, and stretched
 # every step (Sol's run of #149 at 44738566 took 3398 s).
-(cd -- "$repo_root" && go build -race=false -o "$root/bin/journal-records" ./deploy/pi/journalrecords) \
-  || { printf 'voice acceptance test: cannot build deploy/pi/journalrecords, which needs Go\n'; exit 1; }
-if go version -m "$root/bin/journal-records" | grep -Fq -- '-race=true'; then
-  printf 'voice acceptance test: deploy/pi/journalrecords was built with -race, which slows every fake journal read\n'
-  exit 1
+if [[ -z $list_cases ]]; then
+  (cd -- "$repo_root" && go build -race=false -o "$root/bin/journal-records" ./deploy/pi/journalrecords) \
+    || { printf 'voice acceptance test: cannot build deploy/pi/journalrecords, which needs Go\n'; exit 1; }
+  if go version -m "$root/bin/journal-records" | grep -Fq -- '-race=true'; then
+    printf 'voice acceptance test: deploy/pi/journalrecords was built with -race, which slows every fake journal read\n'
+    exit 1
+  fi
 fi
 
 # The .env each case starts with: a comment, two secrets (one quoted), a voice setting the run
@@ -106,8 +139,10 @@ readonly original_env=$'# Ghost Wispr settings\nGHOST_WISPR_DEEPGRAM_API_KEY=exa
 # reads a provider's api reads it at the provider's own level.
 readonly config_yaml=$'db_path: data/ghost-wispr.db\nspeaker_device: J75\nmic_device: J75\nproviders:\n  vertex:\n    api: vertex\n    project: example-project\n    auth:\n      kind: google\n  vertex-us:\n    api: vertex\n    project: example-project\n    location: us\n    auth: {kind: google}\n  deepgram:\n    auth:\n      kind: api_key\n      env: GHOST_WISPR_DEEPGRAM_API_KEY\n    api: deepgram\ntts:\n  model: vertex-us/gemini-3.8-flash-tts\n  voice: Kore\nvoice:\n  enabled: false\nconcierge:\n  dispatch_url: https://dispatch.example\n  envoy_url: http://envoy.example:9020\n'
 
-cat >"$fakepi" <<'EOF'
-"""The fake Pi of accept_voice_test.sh: every fake command, chosen by its first argument."""
+cat >"$fakepi_lib" <<'EOF'
+"""The fake Pi of accept_voice_test.sh: every fake command, chosen by its first argument (main).
+sqlite3 and subprocess, which most commands never use, are imported where they are: each takes a
+fake command's start about 4 ms."""
 import array
 import errno
 import fcntl
@@ -116,9 +151,7 @@ import math
 import os
 import signal
 import re
-import sqlite3
 import struct
-import subprocess
 import sys
 import time
 import wave
@@ -128,6 +161,14 @@ STATE = os.environ.get("GW_FAKE_STATE", "")
 SCENARIO = set(filter(None, os.environ.get("GW_FAKE_SCENARIO", "").split(",")))
 ASOUND = os.environ.get("GW_FAKE_ASOUND", "")
 TEST_PID = int(os.environ.get("GW_FAKE_TEST_PID", "0") or 0)
+# The time scale, GHOST_WISPR_TIME_SCALE as accept-voice.sh reads it, in thousandths (250 for 0.25):
+# the Pi's clock runs 1000/SCALE_MILLI times as fast as the real one, so that a case's timeline plays
+# out in SCALE_MILLI/1000 of its time. Every time the fake Pi gives (now_ms, and with it the timeline,
+# the journal's and /ws's at_mono_ns and the recordings' samples) is on that clock, and every wait
+# that stands for one on the Pi is that share of its length (nap). A guard against a fake or a driver
+# that hangs, and a poll that only notices a file or a process, wait in real time. 1 when unset: the
+# Pi's own pace.
+SCALE_MILLI = round(float(os.environ.get("GHOST_WISPR_TIME_SCALE") or 1) * 1000)
 FAR = 10**15
 # The rig's sound card clock against the Pi's: with clock-fast or clock-slow, it records 200 ppm more
 # or fewer samples a second, so that a place in the file is that much off the Pi's clock.
@@ -148,16 +189,29 @@ BEHIND_MS = 100 if "arecord-behind-100" in SCENARIO else 50 if "arecord-behind" 
 CAPTURE_GAPS = {"agent-gap-hidden-speech", "capture-gap", "capture-gap-after-stop-100", "capture-gap-after-stop-300"}
 
 
+def mono_ns():
+    """CLOCK_MONOTONIC as the Pi's clock runs at the time scale (SCALE_MILLI)."""
+    return time.monotonic_ns() * 1000 // SCALE_MILLI
+
+
+def nap(seconds):
+    """Wait SECONDS on the Pi's clock: SECONDS at the time scale in real time."""
+    time.sleep(seconds * SCALE_MILLI / 1000)
+
+
 def now_ms():
-    """The Pi's CLOCK_MONOTONIC in milliseconds, which the driver times its recordings and the
-    voice's events on: every time in the timeline is on it."""
-    return time.monotonic_ns() // 1_000_000
+    """The Pi's CLOCK_MONOTONIC in milliseconds, at the time scale, which the driver times its
+    recordings and the voice's events on: every time in the timeline is on it."""
+    return mono_ns() // 1_000_000
 
 
 def wall_ms(ms):
-    """MS, a time on now_ms's clock, on the wall clock, as the service also writes its times. With
-    realtime-step the wall clock steps 1 s forward once the case's first clip has begun, as an NTP
-    step does: the service's wall times from then on are 1 s later, its CLOCK_MONOTONIC times not."""
+    """MS, a time on now_ms's clock, on the wall clock, as the service also writes its times. The
+    wall clock runs at the time scale too, CLOCK_MONOTONIC's offset from it added to now_ms's clock,
+    so that a span between two wall times is as long as on now_ms's clock, as on a Pi; the driver
+    reads its own wall clock the same way (restart_wall_s). With realtime-step the wall clock steps
+    1 s forward once the case's first clip has begun, as an NTP step does: the service's wall times
+    from then on are 1 s later, its CLOCK_MONOTONIC times not."""
     offset = (time.time_ns() - time.monotonic_ns()) // 1_000_000
     if "realtime-step" in SCENARIO:
         step = read("realtime-step-at")
@@ -224,7 +278,7 @@ def process_start_ms():
         placed = time.monotonic_ns() - since_boot
         boot = placed if boot is None else min(boot, placed)
     start = boot + (ticks + 1) * 1_000_000_000 // os.sysconf("SC_CLK_TCK")
-    return (start + 999_999) // 1_000_000
+    return -(-start * 1000 // SCALE_MILLI // 1_000_000)
 
 
 def test_running():
@@ -331,6 +385,7 @@ def env_file():
 
 
 def db_row(key):
+    import sqlite3
     connection = sqlite3.connect(os.environ["GW_FAKE_DB"], timeout=10)
     row = connection.execute("SELECT value FROM app_state WHERE key = ?", (key,)).fetchone()
     connection.close()
@@ -338,6 +393,7 @@ def db_row(key):
 
 
 def set_row(key, value):
+    import sqlite3
     connection = sqlite3.connect(os.environ["GW_FAKE_DB"], timeout=10)
     with connection:
         connection.execute(
@@ -571,7 +627,7 @@ def start(unit=RELEASE_UNIT):
         # whose settings win.
         variables.update(env_variables(read("branch.env")))
     write("unit", unit + "\n")
-    write("started-s", "%d\n" % int(time.time()))
+    write("started-s", "%d\n" % (wall_ms(now_ms()) // 1000))
     # This build runs tts on the Supervisor and gptlive on the exchange loop; no-gptlive is a build
     # from before the loop, which refuses it.
     engine = variables.get("GHOST_WISPR_VOICE_ENGINE", "tts")
@@ -603,14 +659,15 @@ def start(unit=RELEASE_UNIT):
     write("mic", "loopback\n" if "Loopback" in variables.get("GHOST_WISPR_MIC_DEVICE", "") else "jabra\n")
     write_mic(level())
     write("voice.json", "{}")
-    environment = {k: v for k, v in os.environ.items() if k == "PATH" or k.startswith("GW_FAKE_") or k == "GHOST_WISPR_DEPLOY_DIR"}
+    environment = {k: v for k, v in os.environ.items() if k == "PATH" or k.startswith("GW_FAKE_") or k in ("GHOST_WISPR_DEPLOY_DIR", "GHOST_WISPR_TIME_SCALE")}
     environment.update(variables)
     # The service's stderr goes to service.err, which the self-test reports: a fake service that
     # dies of an exception would otherwise end silently, and every later wait on it would read as
     # a timeout of the driver's.
+    import subprocess
     with open(spath("service.err"), "ab") as err:
         process = subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "service"],
+            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fakepi.py"), "service"],
             env=environment,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -641,8 +698,10 @@ def start(unit=RELEASE_UNIT):
     return 1
 
 
-# systemd's stop timeout for the unit, which sets none: the user manager's default.
-STOP_TIMEOUT = 90
+# systemd's stop timeout for the unit, which sets none: the user manager's default, 90 s
+# (DefaultTimeoutStopSec), which the self-test checks the unit leaves in place. stop-timeout-N makes it
+# N s, so that a case shows the same SIGKILL without waiting 90 s for it.
+STOP_TIMEOUT = next((int(s[len("stop-timeout-"):]) for s in SCENARIO if s.startswith("stop-timeout-")), 90)
 
 
 def signal_mask(pid, field):
@@ -701,8 +760,8 @@ def stop():
             os.kill(pid, signal.SIGCONT)
         except ProcessLookupError:
             pass  # it ended, and a reaping PID 1 took it, after the check
-        deadline = time.time() + STOP_TIMEOUT
-        while alive(pid) and time.time() < deadline:
+        deadline = now_ms() + STOP_TIMEOUT * 1000
+        while alive(pid) and now_ms() < deadline:
             time.sleep(0.01)
         if alive(pid):
             log_to("stop-killed", "%d %s, %d s after SIGTERM" % (pid, process_state(pid), STOP_TIMEOUT))
@@ -741,26 +800,27 @@ def service():
     signal.pthread_sigmask(signal.SIG_SETMASK, [])
     if "slow-exit" in SCENARIO:
         signal.signal(signal.SIGTERM, hold_exit)
+    import sqlite3
     connection = sqlite3.connect(os.environ["GW_FAKE_DB"])
     connection.execute("SELECT count(*) FROM app_state").fetchall()
     if not ASOUND:
         while test_running():
             if "listener-hot" in SCENARIO and level() == "listening":
                 # A listener that takes 60 % of a core.
-                end = time.time() + 0.6
+                end = time.time() + 0.6 * SCALE_MILLI / 1000
                 while time.time() < end:
                     pass
-                time.sleep(0.4)
+                nap(0.4)
             else:
                 time.sleep(0.5)
         return
     # The speaker's /proc status, which this loop rewrites from the timeline when it changes. The
     # voice's stops and the XRUNs are this process's own to apply (drop, show_xrun): each waits on
     # what the status has shown, not on how soon this loop or a reader of the status runs. The loop
-    # sleeps until the status can next change or a request comes due (next_change), and looks for
-    # new timeline items every 20 ms in between: the voice appends its items as a clip begins,
-    # ahead of the sounds and requests they hold. So a service whose case has ended neither
-    # rewrites its status nor spins.
+    # sleeps until the status can next change or a request comes due (next_change), on the Pi's clock,
+    # and looks for new timeline items every 20 ms of real time in between: the voice appends its
+    # items as a clip begins, ahead of the sounds and requests they hold. So a service whose case has
+    # ended neither rewrites its status nor spins.
     status = os.path.join(ASOUND, "card3", "pcm0p", "sub0", "status")
     # late-apply: the service gets to each stop request 7 s after it is due, as a service its
     # machine's load holds up would.
@@ -787,7 +847,7 @@ def service():
                 replace_status(status, text)
                 shown = text
             wake = next_change(items, t, done, held)
-        time.sleep(max(1, min(wake - now_ms(), 20)) / 1000)
+        time.sleep(min(max(1, wake - now_ms()) * SCALE_MILLI / 1000, 20) / 1000)
 
 
 def next_change(items, t, done, held):
@@ -1578,11 +1638,11 @@ def aplay(args):
     # aplay's start and exit on a loaded machine: the driver knows only that the clip began after it
     # started aplay and ended before aplay returned.
     if "slow-aplay-" + words[0] in SCENARIO:
-        time.sleep(2.0)
+        nap(2.0)
     if "held-aplay-" + words[0] in SCENARIO:
-        time.sleep(5.0)
+        nap(5.0)
     if "aplay-late-" + words[0] in SCENARIO:
-        time.sleep(0.7)
+        nap(0.7)
     start = now_ms()
     write("aplay-start.%d" % n, "%d\n" % start)
     # The voice's reaction is worked out while the clip plays (for its WAV length, 300 ms), so that
@@ -1597,9 +1657,9 @@ def aplay(args):
             set_level("recording")
     else:
         react(words[0], words[1] if len(words) > 1 else "", start, end)
-    time.sleep(max(0, end - now_ms()) / 1000)
+    nap(max(0, end - now_ms()) / 1000)
     if "slow-exit-" + words[0] in SCENARIO:
-        time.sleep(1.8)
+        nap(1.8)
     write("aplay-end.%d" % n, "%d\n" % now_ms())
     return 0
 
@@ -1964,7 +2024,7 @@ def arecord(args):
     # arecord-start-3s opens its device 3 s after the process began, before it creates the file, as
     # an arecord slow to open its device does (aplay.c opens the device, then the file).
     if "arecord-start-3s" in SCENARIO:
-        time.sleep(max(0, process_start_ms() + 3000 - now_ms()) / 1000)
+        nap(max(0, process_start_ms() + 3000 - now_ms()) / 1000)
     # arecord-reopen opens the file for each write and closes it again, so that /proc seldom shows
     # the driver an open fd and it reads the size with a stat of the file.
     reopen = "arecord-reopen" in SCENARIO
@@ -2001,7 +2061,7 @@ def arecord(args):
         os.kill(pid, signal.SIGSTOP)
     while any(process_state(pid)[:7] in ("state R", "state S", "state D") for pid in late_samplers):
         time.sleep(0.001)
-    time.sleep(late_ms / 1000)
+    nap(late_ms / 1000)
     put(wav_header(0x7FFFFFFF), "wb")
     # The file's first sample is captured once its whole header is written, as arecord's first
     # read starts its capture only then, and stamped in whole milliseconds rounded up, so never
@@ -2026,14 +2086,14 @@ def arecord(args):
     unlock = None
     try:
         if "arecord-slow-start" in SCENARIO:
-            time.sleep(1.5)
+            nap(1.5)
         if "arecord-freeze-8s" in SCENARIO:
             frozen = [os.getppid()] + samplers_of(path)
             for pid in frozen:
                 os.kill(pid, signal.SIGSTOP)
             log_to("arecord-froze", " ".join(map(str, frozen)))
-            time.sleep(8)
-        begun = -(-time.monotonic_ns() // 1_000_000)
+            nap(8)
+        begun = -(-mono_ns() // 1_000_000)
         for pid in late_samplers:
             os.kill(pid, signal.SIGCONT)
         log_to("recordings", "%s %d" % (path, begun))
@@ -2050,7 +2110,7 @@ def arecord(args):
                 os.chmod(folder, mode & ~0o111)
                 log_to("arecord-locked", folder)
             try:
-                time.sleep(0.2)
+                nap(0.2)
             finally:
                 if folder is not None:
                     os.chmod(folder, mode)
@@ -2088,7 +2148,7 @@ def arecord(args):
         # it records hears them; every other case writes zeros, and render fills the file at its end.
         live, items, items_size = "live-render" in SCENARIO, [], -1
         while True:
-            time.sleep(0.005)
+            nap(0.005)
             t = now_ms()
             # arecord-start-at-sampler: once the driver's sampler prints its start ("started US",
             # the time of its last read before the header), the capture is dated from it, the
@@ -2120,7 +2180,7 @@ def arecord(args):
             # sampler-says-unwatched-wrongly adds the same line where the pid was not late.
             if SCENARIO & {"sampler-says-unwatched", "sampler-says-unwatched-wrongly"} and not said_unwatched and t >= begun + 1000:
                 with open(path + ".sampler", "a") as g:
-                    g.write("discontinuous %d UNWATCHED\n" % (time.monotonic_ns() // 1000))
+                    g.write("discontinuous %d UNWATCHED\n" % (mono_ns() // 1000))
                 said_unwatched = True
             if lag_until is None and SCENARIO & {"arecord-lag", "arecord-overrun", "arecord-dies"} and read("aplays", "0") != aplays:
                 lag_until = t + 2000 if "arecord-lag" in SCENARIO else t
@@ -2173,7 +2233,7 @@ def arecord(args):
                 stalled["sampler"], stalled["until"] = samplers[0], cut["sound_end"] + 5
                 os.kill(stalled["sampler"], signal.SIGSTOP)
                 log_to("terminal-stall", "the write stalls at %d, before the stopped speech's end at %d; the sampler %d is held" % (t, cut["sound_end"], stalled["sampler"]))
-                time.sleep(0.05)
+                nap(0.05)
                 set_state("XRUN")
                 while True:  # no read comes that would report the overrun; SIGTERM ends it
                     time.sleep(1)
@@ -2215,7 +2275,7 @@ def arecord(args):
                 # adds to the clock reads' spacing.
                 if write_stalls and written:
                     write_stalls -= 1
-                    time.sleep(0.033)
+                    nap(0.033)
                 if live:
                     try:
                         size_now = os.path.getsize(spath("timeline.jsonl"))
@@ -2248,7 +2308,7 @@ def arecord(args):
             f.seek(40)
             f.write(max(data, 0).to_bytes(4, "little"))
             f.flush()
-            time.sleep(0.8)
+            nap(0.8)
         for pid in frozen:
             os.kill(pid, signal.SIGCONT)
         close_substream()
@@ -2304,7 +2364,7 @@ def journalctl(args):
                 emit(kind="log", due=due, tag="write-failure", level="INFO", msg="voice act timing",
                      fields={"event": event, "session_id": "session-1", "act": "file", "at_mono_ns": due * 1_000_000})
             emit(kind="sound", start=t, end=deadline + max(offsets), tag="write-failure")
-            time.sleep(max(0, deadline + 500 - now_ms()) / 1000)
+            nap(max(0, deadline + 500 - now_ms()) / 1000)
             write("write-deadline-read", "%d %d\n" % (t, now_ms()))
     t = now_ms()
     for event in ("stop", "answer_ready"):
@@ -2350,8 +2410,9 @@ def journalctl(args):
             for item_id in new:
                 log_to("late-clip-seen", item_id)
             log_to("late-clip.log", "%d: held a read with first_audio for 7 s" % t)
-            time.sleep(7)
+            nap(7)
     sys.stdout.flush()
+    import subprocess
     helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "journal-records")
     return subprocess.run([helper], input="".join(json.dumps(record) + "\n" for record in records), text=True).returncode
 
@@ -2668,10 +2729,10 @@ def curl(args):
         if resumed and reads - int(resumed) >= 3 and listener_on() and not listener_ready() and "status-slow" in SCENARIO:
             write("slow-reads", "%d\n" % (int(read("slow-reads", "0").strip() or 0) + 1))
             if max_time is not None and max_time < 4:
-                time.sleep(max_time)
+                nap(max_time)
                 sys.stderr.write("curl: (28) Operation timed out after %d milliseconds with 0 bytes received\n" % (max_time * 1000))
                 return 28
-            time.sleep(4)
+            nap(4)
             status["listener_ready"] = True
             return answer(200, status)
         return answer(200, status)
@@ -2919,7 +2980,7 @@ def binary(args):
                     tag = "unstable-calibration"
             emit(kind="sound", start=start, end=start + duration, tag=tag)
         played_ms = 660 if args[1] == "answer" else 240
-        time.sleep(max(0, start + played_ms + 300 - now_ms()) / 1000)
+        nap(max(0, start + played_ms + 300 - now_ms()) / 1000)
         print(json.dumps({"sound": args[1], "ms": played_ms, "device": "J75"}))
         return 0
     sys.stderr.write("usage: ghost-wispr <light-off|light-state>\n")
@@ -3229,7 +3290,7 @@ def clock_replace(args):
         if read("clock-armed", "").strip() and not read("clock-replaced", "").strip():
             write("clock-replaced", "1\n")
             replace_unit(RELEASE_UNIT if "clock-replace-release" in SCENARIO else BRANCH_UNIT)
-        stamp = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000
+        stamp = mono_ns() // 1000
         if any(s.startswith("write-deadline-") for s in SCENARIO) and read("aplay-end.1"):
             clip_reads += 1
             if clip_reads == 2:
@@ -3240,7 +3301,7 @@ def clock_replace(args):
         sys.stdout.flush()
 
 
-if __name__ == "__main__":
+def main():
     tool = sys.argv[1]
     handlers = {"systemctl": systemctl, "curl": curl, "aplay": aplay, "arecord": arecord, "journalctl": journalctl, "binary": binary,
                 "ss": ss, "getent": getent, "person": person, "clock": clock_replace}
@@ -3249,6 +3310,8 @@ if __name__ == "__main__":
         sys.exit(0)
     sys.exit(handlers[tool](sys.argv[2:]) or 0)
 EOF
+printf '%s\n' 'import fakepi_lib' 'fakepi_lib.main()' >"$fakepi"
+python3 -m py_compile "$fakepi_lib" || { printf 'voice acceptance test: python3 cannot compile the fake Pi\n'; exit 1; }
 
 for tool in systemctl curl aplay arecord journalctl ss getent; do
   if [[ $tool == systemctl ]]; then
@@ -3313,12 +3376,12 @@ exec $(printf '%q' "$real_python3") "\$@"
 EOF
 # wc as a loaded machine runs it: with slow-wc, the size it prints is 200 ms old by the time it
 # exits, as a fork that waits for a CPU leaves it. The recording's anchors must not read their size
-# with it, or each would be 200 ms late.
+# with it, or each would be 200 ms late. The 200 ms are on the Pi's clock, at the time scale.
 real_wc=$(type -P wc)
 cat >"$root/bin/wc" <<EOF
 #!/usr/bin/env bash
 out=\$($(printf '%q' "$real_wc") "\$@") || exit
-[[ \${GW_FAKE_SCENARIO:-} == *slow-wc* ]] && sleep 0.2
+[[ \${GW_FAKE_SCENARIO:-} == *slow-wc* ]] && sleep "\$(awk -v s="\${GHOST_WISPR_TIME_SCALE:-1}" 'BEGIN { print 0.2 * s }')"
 printf '%s\n' "\$out"
 EOF
 # sudo as the Pi's ghost-wispr user has it: -n runs the command as root with no password. Unlike
@@ -3407,7 +3470,8 @@ printf '%s\n' 'Seven purple gardeners planted tulips beside the crooked stone fe
 # write_fake_binary FILE BUILD: the unit's binary at FILE, the release's (BUILD release) or the pull
 # request's build (BUILD branch), the one fake that knows which it is (GW_FAKE_BUILD). It reads LED 2
 # without starting Python: the driver must see both 500 ms phases even when process starts are slow
-# on a loaded test machine.
+# on a loaded test machine. The phases are on the Pi's clock, at the time scale, in thousandths here
+# (milli: 250 for 0.25).
 write_fake_binary() {
   cat >"$1" <<EOF
 #!/usr/bin/env bash
@@ -3416,13 +3480,17 @@ if [[ \${1:-} == light-state && \${2:-} == --led && \${3:-} == 2 ]]; then
   printf '%s\n' "\$*" >>"\$GW_FAKE_STATE/binary.log"
   case \${GW_FAKE_SCENARIO:-} in
     *agent-light-unknown*) printf 'unknown\n'; exit 1 ;;
-    *agent-light-slow*) sleep 0.75; printf 'red\n'; exit 0 ;;
+    *agent-light-slow*) sleep "\$(awk -v s="\${GHOST_WISPR_TIME_SCALE:-1}" 'BEGIN { print 0.75 * s }')"; printf 'red\n'; exit 0 ;;
     *agent-light-still*) printf 'red\n'; exit 0 ;;
   esac
   read -r uptime _ </proc/uptime
   seconds=\${uptime%%.*}
   centiseconds=\${uptime#*.}
-  if (( (10#\$seconds * 100 + 10#\$centiseconds) % 100 < 50 )); then
+  scale=\${GHOST_WISPR_TIME_SCALE:-1}.
+  frac=\${scale#*.}
+  frac=\${frac%.}000
+  milli=\$((\${scale%%.*} * 1000 + 10#\${frac:0:3}))
+  if (( (10#\$seconds * 100 + 10#\$centiseconds) * 1000 / milli % 100 < 50 )); then
     printf 'green\n'
   else
     printf 'off\n'
@@ -3496,7 +3564,7 @@ connection.commit()' "$dir/ghost-wispr.db" "${initial_saved[$1]:-1}"
     unit=ghost-wispr-branch.service scenario=${3:-}
   fi
   GW_FAKE_STATE="$dir/state" GW_FAKE_DB="$dir/ghost-wispr.db" GW_FAKE_TEST_PID=$$ GW_FAKE_SCENARIO="$scenario" GHOST_WISPR_DEPLOY_DIR="$dir/deploy" PATH="$root/bin:$PATH" \
-    "$root/bin/systemctl" --user start "$unit" || printf 'the fake service did not start\n' >"$dir/setup-error"
+    GHOST_WISPR_TIME_SCALE="$(scale_of "$1")" "$root/bin/systemctl" --user start "$unit" || printf 'the fake service did not start\n' >"$dir/setup-error"
   printf '%s\n' "$dir"
 }
 
@@ -3509,7 +3577,8 @@ printf '\n' >"$root/empty-line-uuid"
 driver_env() {
   local path="$root/bin:$PATH"
   printf '%s\n' "PATH=$path" "GW_FAKE_STATE=$1/state" "GW_FAKE_DB=$1/ghost-wispr.db" "GW_FAKE_TEST_PID=$$" \
-    "GW_FAKE_SCENARIO=$2" "GHOST_WISPR_DEPLOY_DIR=$1/deploy" "GHOST_WISPR_ASOUND_ROOT=$1/asound" "TMPDIR=$1/tmp"
+    "GW_FAKE_SCENARIO=$2" "GHOST_WISPR_DEPLOY_DIR=$1/deploy" "GHOST_WISPR_ASOUND_ROOT=$1/asound" "TMPDIR=$1/tmp" \
+    "GHOST_WISPR_TIME_SCALE=$(scale_of "${1##*/}")"
   [[ $2 != *asound* ]] || printf '%s\n' "GW_FAKE_ASOUND=$1/asound"
   # locale-de: the driver runs in a German locale, whose arecord prints its overrun in German.
   [[ $2 != *locale-de* ]] || printf '%s\n' "LC_ALL=" "LC_MESSAGES=" "LANG=de_DE.utf8" "LANGUAGE=de"
@@ -3532,7 +3601,11 @@ driver_env() {
 
 # launch NAME SCENARIO STDIN [ENV] -- ARGS...: make the case and run the driver in the background, or
 # the case's own copy of it (case_driver); an argument @FILE names FILE in the case's directory. Its
-# output goes to DIR/out and its exit status to DIR/rc.
+# output goes to DIR/out and its exit status to DIR/rc. A playback-cancel case runs at the Pi's pace
+# (case_scale): its stops are timed at the rig against the capture's 61 ms bound on how long a sample
+# waits unwritten, which a stall of the fake arecord past 15 ms of real time overruns at 0.25. In a
+# run at 0.25, 16 of its cases overran and fell back to first_audio, and 12 were decided by the chime
+# path, where at 1 on CI none overran but the 4 built to and 20 were (2026-12-16).
 declare -A case_driver=()
 launch() {
   local name=$1 scenario=$2 input=$3 env=$original_env arg args=() vars=()
@@ -3542,9 +3615,15 @@ launch() {
     shift
   fi
   shift
+  launched=$((launched + 1))
+  if [[ -n $list_cases ]]; then
+    printf '%s\n' "$name"
+    return
+  fi
   while (($(jobs -rp | wc -l) >= max_jobs)); do wait -n; done
   (
     started=$(date +%s%3N)
+    [[ " $* " != *" --step playback-cancel "* ]] || case_scale[$name]=1
     dir=$(new_case "$name" "$env" "$scenario")
     for arg in "$@"; do
       if [[ $arg == @* ]]; then args+=("$dir/${arg#@}"); else args+=("$arg"); fi
@@ -3573,6 +3652,11 @@ launch_person() {
     shift
   fi
   shift
+  launched=$((launched + 1))
+  if [[ -n $list_cases ]]; then
+    printf '%s\n' "$name"
+    return
+  fi
   while (($(jobs -rp | wc -l) >= max_jobs)); do wait -n; done
   (
     started=$(date +%s%3N)
@@ -3588,7 +3672,7 @@ launch_person() {
     ) &
     driver_pid=$!
     exec 9>"$dir/person"
-    fake=(env GW_FAKE_STATE="$dir/state" GW_FAKE_DB="$dir/ghost-wispr.db" GW_FAKE_SCENARIO="$scenario" GW_FAKE_TEST_PID=$$ GHOST_WISPR_DEPLOY_DIR="$dir/deploy" PATH="$root/bin:$PATH" python3 "$fakepi" person)
+    fake=(env GW_FAKE_STATE="$dir/state" GW_FAKE_DB="$dir/ghost-wispr.db" GW_FAKE_SCENARIO="$scenario" GW_FAKE_TEST_PID=$$ GHOST_WISPR_DEPLOY_DIR="$dir/deploy" PATH="$root/bin:$PATH" GHOST_WISPR_TIME_SCALE="$(scale_of "$name")" python3 "$fakepi" person)
     tail -n +1 -F --pid="$driver_pid" "$dir/out" 2>/dev/null | while IFS= read -r line; do
       case $line in
         'PERSON: Press the Jabra mute button'*) "${fake[@]}" press-jabra && printf 'done\n' >&9 ;;
@@ -3834,8 +3918,9 @@ expect_holds() {
 # it (fake_overran), as a driver naming an overrun the fake never had would turn a floor case into a
 # fallback. floor_cases counts the cases the bound did time: a run in which it timed none tested none
 # of it, and fails at the end.
-floor_cases=0
+floor_cases=0 floor_seen=0
 floor_decided() {
+  floor_seen=$((floor_seen + 1))
   if fake_overran "$1"; then
     printf 'NOTE: %s: the fake arecord was held back past its buffer and reported an overrun, so the case read the start-only bounds\n' "$1"
     return 1
@@ -4076,7 +4161,7 @@ expect_kept() {
 }
 
 # Run and check the ask-agent fixtures independently as well as in the full driver test.
-run_agent_cases() {
+run_ask_agent_cases() {
   local agent_args="--step ask-agent --question @question.wav --request-words bridge --go-ahead @go-ahead.wav --rig-mic $rig --event-timeout 10 --answer-timeout 10"
   # These cases test held-answer detection, not the capture buffer size. The
   # 5 s fake buffer keeps scheduler stalls from hiding the faults under test.
@@ -4092,7 +4177,7 @@ run_agent_cases() {
   launch agent-pass 'ask-agent,capture-buffer-5000' yes -- $agent_args
 }
 
-check_agent_cases() {
+check_ask_agent_cases() {
   local scenario
   for scenario in speech-tail hidden-speech no-sound no-words pass; do
     [[ -s $root/agent-$scenario/state/recordings ]] || check_failed "agent-$scenario: no rig recording was made"
@@ -4143,7 +4228,7 @@ check_agent_cases() {
   expect_restored agent-pass
 }
 
-run_write_cases() {
+run_write_acts_cases() {
   local scenario
   local -a write_args
 # The write driver must exercise its own reads and refuse a blind or early result.
@@ -4181,7 +4266,7 @@ launch write-deadline-late-chime 'write-acts,write-deadline-late-chime' '' -- "$
 launch write-deadline-late-sentence 'write-acts,write-deadline-late-sentence' '' -- "${write_args[@]}"
 }
 
-check_write_cases() {
+check_write_acts_cases() {
   local line name request write_probe_key write_issue_key
 write_probe_key=ABC
 write_probe_key+=-1
@@ -4755,68 +4840,12 @@ check_early_ack_cases() {
   expect_restored early-chime-unsure
 }
 
-if [[ ${GW_TEST_ONLY:-} == early-ack ]]; then
-  run_early_ack_cases
-  wait
-  check_early_ack_cases
-  if ((failures > 0)); then
-    printf 'early-ack acceptance test: %d assertions failed\n' "$failures"
-    exit 1
-  fi
-  printf 'early-ack acceptance test: 7 cases checked\n'
-  exit 0
-fi
-
-if [[ ${GW_TEST_ONLY:-} == follow-up ]]; then
-  run_follow_up_cases
-  wait
-  check_follow_up_cases
-  for name in $follow_up_cases; do
-    [[ ! -e $root/follow-up-$name/setup-error ]] || check_failed "follow-up-$name: $(<"$root/follow-up-$name/setup-error")"
-    [[ ! -e $root/follow-up-$name/state/fake-error ]] || check_failed "follow-up-$name: the fake Pi: $(<"$root/follow-up-$name/state/fake-error")"
-    [[ ! -s $root/follow-up-$name/state/service.err ]] \
-      || check_failed "follow-up-$name: the fake service wrote to stderr: $(head -c 1500 "$root/follow-up-$name/state/service.err" | tr '\n' '|')"
-  done
-  if ((failures > 0)); then
-    printf 'follow-up acceptance test: %d assertions failed\n' "$failures"
-    exit 1
-  fi
-  printf 'follow-up acceptance test: %d cases checked\n' "$(wc -w <<<"$follow_up_cases")"
-  exit 0
-fi
-
-if [[ ${GW_TEST_ONLY:-} == write-acts ]]; then
-  run_write_cases
-  wait
-  check_write_cases
-  if ((failures > 0)); then
-    printf 'write-acts acceptance test: %d assertions failed\n' "$failures"
-    exit 1
-  fi
-  printf 'write-acts acceptance test: 50 cases checked\n'
-  exit 0
-fi
-
-if [[ ${GW_TEST_ONLY:-} == ask-agent ]]; then
-  run_agent_cases
-  wait
-  check_agent_cases
-  if ((failures > 0)); then
-    printf 'ask-agent acceptance test: %d assertions failed\n' "$failures"
-    exit 1
-  fi
-  printf 'ask-agent acceptance test: 17 cases checked\n'
-  exit 0
-fi
-
 # ---- the runs ----
 
-# The follow-up cases first: each runs about two minutes, the longest of the run, so they share the
-# CPUs with every shorter case instead of ending the run alone.
-parallel_started=$(date +%s%3N)
-run_follow_up_cases
-run_early_ack_cases
+# Each section's cases (run_SECTION_cases) and their checks (check_SECTION_cases), which "the run"
+# below calls.
 
+run_steps_cases() {
 # The exchange step (the default), on GPT-Live and the exchange loop: a full pass and its failures.
 # Held results need slice 3; --go-ahead must refuse before any change, even with --keep.
 launch pass pass '' -- --question @question.wav --event-timeout 10
@@ -4832,8 +4861,10 @@ launch late-first-wake pass,late-first-wake '' -- --question @question.wav --eve
 launch exchange-no-timing pass,no-timing '' -- --question @question.wav --event-timeout 10
 # The restore's stop finds a service whose shutdown hangs: it takes SIGTERM (and SIGCONT) but goes
 # on running, as does a process the kernel holds in uninterruptible sleep. systemd sends SIGKILL
-# after its stop timeout (90 s, the unit's default) and the stop succeeds: the run must pass.
-launch pass-slow-exit pass,slow-exit '' -- --question @question.wav --event-timeout 10
+# after its stop timeout and the stop succeeds: the run must pass. The unit's stop timeout is the
+# user manager's 90 s default, which the checks hold the fake to; this case shortens the fake's to
+# 2 s (stop-timeout-2), since the driver waits for the stop whatever its length.
+launch pass-slow-exit pass,slow-exit,stop-timeout-2 '' -- --question @question.wav --event-timeout 10
 # The restore's stop finds the service stopped (SIGSTOP): the SIGCONT systemd sends right after
 # SIGTERM lets it end at once, with no SIGKILL.
 launch pass-stopped-at-stop pass,stopped-at-stop '' -- --question @question.wav --event-timeout 10
@@ -5247,7 +5278,9 @@ branch_env[first-audio-unit-config-empty]=$'GHOST_WISPR_CONFIG=alt.yaml\nGHOST_W
 alt_config[first-audio-unit-config-empty]=${alt_config[first-audio-unit-config]}
 # shellcheck disable=SC2086
 launch first-audio-unit-config-empty pass '' -- --step tts-first-audio --sentences 3 $unit_flag
+}
 
+run_barge_cases() {
 # barge-in: a pass; the stop rule off (the negative control); answers too short to count; a
 # backchannel that stops speech. Each answer but barge-short's ends from the step's clips
 # (answer-until-clip), so a driver that plays a clip late still plays it into speech.
@@ -5316,7 +5349,9 @@ launch barge-pause-unwatched answer-until-clip,backchannel-pause-500,arecord-slo
 # closes with no read that would report the overrun (arecord-terminal-stall, Sol's review of #149 at
 # b7edd969, where it read a false "PASS: barge-in: 0 of 1"). FAIL or UNKNOWN, never PASS.
 launch barge-backchannel-terminal-stall answer-until-clip,backchannel-stops,arecord-terminal-stall yes -- --step barge-in --talkovers 0 --backchannels 1 --question @question.wav --talkover-dir @talkovers --backchannel-dir @backchannels --rig-mic "$rig" --event-timeout 15
+}
 
+run_cancel_cases() {
 # playback-cancel, timed by the end of the cancelled speech at the rig microphone: a pass; a correct
 # cancel that keeps the stream running with 80 ms of silence queued, which must pass; a status that
 # shows the stream running only 3 s after it starts; today's draining path, heard 800 ms on (the
@@ -5578,7 +5613,9 @@ launch cancel-journal-error long,asound,stop-rounds-2,late-journal-error yes -- 
 # natural end. A good cancel still passes, since an answer with a stop waiting does not end by itself.
 # shellcheck disable=SC2086
 launch cancel-late-apply long,asound,stop-rounds-2,late-apply yes -- $cancel_args
+}
 
+run_first_audio_cases() {
 # tts-first-audio: a pass on one model at Vertex AI's us and global locations and on Aura, with the
 # whole-clip control; the unit's tts.model alone, its control too close to tell (the negative
 # control); Aura with one request and with every request lacking mip_opt_out; the unit's model past
@@ -5599,6 +5636,9 @@ launch first-audio-missing tts-missing '' -- --step tts-first-audio --sentences 
 mkdir -p "$root/first-audio-local/deploy"
 printf 'tts:\n    model: vertex/gemini-3.8-flash-tts\n' >"$root/first-audio-local/deploy/ghost-wispr.local.yaml"
 launch first-audio-local pass '' -- --step tts-first-audio --sentences 3
+}
+
+run_joined_cases() {
 # joined (c-joined-live): a pass; a pointer that names another meeting; the agent told its words
 # were spoken before the go-ahead; voice_spoken with another session's id; the meeting's only
 # voice_spoken while the go-ahead still plays; and the go-ahead followed by the wake sound alone, no
@@ -5633,11 +5673,7 @@ launch joined-slow-exit joined,slow-exit-mention yes -- $joined_args
 launch joined-spoken-slow-start joined,joined-spoken-during-clip,slow-aplay-go-ahead yes -- $joined_args
 # shellcheck disable=SC2086
 launch joined-told-slow-start joined,joined-told-during-clip,slow-aplay-go-ahead yes -- $joined_args
-run_write_cases
-run_agent_cases
-wait
-record_time phase:parallel "$parallel_started" -
-serial_started=$(date +%s%3N)
+}
 
 # Every case's fake service lives until the test ends. One whose case has ended must neither
 # rewrite the speaker's status nor spin, or the cases that ended load the cases still running: about
@@ -5661,8 +5697,15 @@ expect_idle_service() {
     check_failed "$1: its ended case's fake service took $(((${cpu_after:-0} - cpu) / 1000000)) ms of CPU in a second, want under 10"
   fi
 }
-expect_idle_service cancel
 
+# run_steps_serial_cases: the steps section's cases that run one at a time, after every other; with
+# GW_TEST_LIST, their names.
+run_steps_serial_cases() {
+launched=$((launched + 3))
+if [[ -n $list_cases ]]; then
+  printf '%s\n' sigint not-paused unsaved-pause
+  return
+fi
 # Ctrl-C while the driver waits for voice_wake, then Ctrl-C again while the restore stops the
 # service: each goes to the driver's whole process group, as a terminal sends it. The restore still
 # runs to the end, byte for byte. Each step waits on what the case shows, never on a guess of time:
@@ -5674,6 +5717,8 @@ expect_idle_service cancel
 # that cannot trap Ctrl-C at all. python3 resets it and the two it ignores itself (SIGPIPE, SIGXFSZ),
 # then runs the driver. A refusal on a unit that is not paused, and on a saved state that would
 # resume ("Pause not saved"), run here too, as each changes its case before the driver starts.
+# It runs at the Pi's pace: its sleep holds on the driver's own sleep 0.1, as it calls it at 1.
+case_scale[sigint]=1
 dir=$(new_case sigint)
 mapfile -t vars < <(driver_env "$dir" sigint)
 vars=("PATH=$root/sigint-bin:${vars[0]#PATH=}" "${vars[@]:1}")
@@ -5724,25 +5769,11 @@ connection.commit()' "$dir/ghost-wispr.db"
 mapfile -t vars < <(driver_env "$dir" pass)
 env "${vars[@]}" bash "$driver" --question "$dir/question.wav" </dev/null >"$dir/out" 2>&1
 printf '%s\n' "$?" >"$dir/rc"
-record_time phase:serial "$serial_started" -
-checks_started=$(date +%s%3N)
-
-for setup in "$root"/*/setup-error; do
-  [[ -e $setup ]] && check_failed "${setup%/setup-error}: $(<"$setup")"
-done
-for error in "$root"/*/state/fake-error; do
-  [[ -e $error ]] && check_failed "${error%/state/fake-error}: the fake Pi: $(<"$error")"
-done
-for error in "$root"/*/state/service.err; do
-  [[ -s $error ]] && check_failed "${error%/state/service.err}: the fake service wrote to stderr: $(head -c 1500 "$error" | tr '\n' '|')"
-done
-for killed in "$root"/*/state/stop-killed; do
-  [[ -e $killed ]] && printf 'NOTE: %s: the fake systemctl sent SIGKILL after its stop timeout: %s\n' \
-    "${killed%/state/stop-killed}" "$(tr '\n' ' ' <"$killed")"
-done
+}
 
 # ---- the checks ----
 
+check_steps_cases() {
 # exchange: every voice event, the chime and the speech, then the restore; on GPT-Live, whose
 # voice_exchange_started (the session opened) comes after voice_wake, timed from it. The chime is
 # timed from the timing log's wake_heard, which the fake logs as it sends voice_wake.
@@ -5799,6 +5830,15 @@ expect_rc pass-slow-exit 0
 expect_restored pass-slow-exit
 [[ -s $root/pass-slow-exit/state/stop-killed ]] \
   || check_failed 'pass-slow-exit: the fake systemctl did not send SIGKILL after its stop timeout'
+# The fake systemctl's own stop timeout is the unit's: systemd's 90 s default (DefaultTimeoutStopSec),
+# which neither unit the driver stops overrides, the release's nor branch-run.sh's.
+fake_stop_timeout=$(cd -- "$root/bin" && env -u GW_FAKE_SCENARIO python3 -c 'import fakepi_lib; print(fakepi_lib.STOP_TIMEOUT)' 2>&1)
+[[ $fake_stop_timeout == 90 ]] \
+  || check_failed "the fake systemctl's stop timeout is ${fake_stop_timeout:-nothing}, not the 90 s the unit runs with"
+for unit_file in deploy/pi/files/ghost-wispr.service deploy/pi/branch-run.sh; do
+  ! grep -Eq 'Timeout(Stop)?Sec=' "$repo_root/$unit_file" \
+    || check_failed "$unit_file sets a stop timeout, so the unit's is no longer the 90 s the fake systemctl gives it: $(grep -E 'Timeout(Stop)?Sec=' "$repo_root/$unit_file")"
+done
 expect_rc pass-stopped-at-stop 0
 expect_restored pass-stopped-at-stop
 [[ -e $root/pass-stopped-at-stop/state/stop-killed ]] \
@@ -6749,7 +6789,9 @@ expect_rc ask-never-mind-ignored 1
 expect_line ask-never-mind-ignored 'FAIL: ask-holder: question event-3 was answered '
 expect_line ask-never-mind-ignored 'after "never mind" began and not cancelled, though a spoken command has 4000 ms'
 expect_restored ask-never-mind-ignored
+}
 
+check_barge_cases() {
 # barge-in.
 expect_rc barge 0
 expect_line barge 'PASS: barge-in: 0 of 2 backchannels stopped the speech, at most 0'
@@ -6880,7 +6922,9 @@ expect_discontinuity barge-backchannel-terminal-stall 'NOTE: recording: the capt
 expect_line barge-backchannel-terminal-stall 'barge-in:'
 expect_no_line barge-backchannel-terminal-stall 'PASS: barge-in: 0 of 1'
 expect_restored barge-backchannel-terminal-stall
+}
 
+check_cancel_cases() {
 # playback-cancel. Each good cancel is a load case (expect_load_case): decided by its chime where
 # its capture ran unbroken, and after an overrun a pass or UNKNOWN, never FAIL. The lines a pass
 # alone prints are due only after a pass: after an overrun with the sampler held back before
@@ -7354,7 +7398,38 @@ if passed cancel-late-apply; then
 fi
 expect_applied_late cancel-late-apply 2
 expect_restored cancel-late-apply
+# Only the chime cases count, each in its own assertions after its chime-relative checks
+# (chime_counted), never a scan of every case's output: cancel-underrun prints the NOTE, but its
+# assertions check its underrun FAIL, not a chime verdict (Sol's review of #156 at 428ab1a8). The
+# cases that fall back by design, and a chime case whose capture overran (cancel-capture-gap), must
+# not time an answer against its chime at all.
+for name in cancel-capture-gap cancel-no-audible cancel-leak-in-queue-no-audible cancel-leak-in-queue-disrupted; do
+  ! grep -Eq -- "$chime_note_re" "$root/$name/out" 2>/dev/null \
+    || check_failed "$name: its output shows a next answer timed against its chime, though the case falls back to first_audio"
+done
+# A run that counts no chime case tested none of the chime path, and never passes. When every chime
+# case overran, that is the machine's load (a devbox at a load average near 2000 does it), and the
+# run says so; when one ran with no overrun and still did not count, that is a defect, and it says so.
+if ((chime_cases == 0)); then
+  if ((${#chime_uncounted[@]} > 0)); then
+    check_failed "0 cases decided by the chime path: ${#chime_uncounted[@]} chime cases ran with no overrun and did not count (${chime_uncounted[*]}), a defect in the chime path or its checks"
+  else
+    chime_overruns=0
+    for name in "${chime_overran[@]}"; do
+      chime_overruns=$((chime_overruns + $(cat "$root/$name/state/overruns" 2>/dev/null | grep -c .)))
+    done
+    check_failed "0 cases decided by the chime path: all ${#chime_overran[@]} chime cases overran (load: $chime_overruns overruns the fake logged); the chime path was not tested"
+  fi
+fi
+printf 'NOTE: %d cases decided by the chime path\n' "$chime_cases"
+# cancel-no-audible-exact-start passes against first_audio in every run of a sound driver, so a run
+# that counts no such pass has a driver that reads UNKNOWN on that path, or a fixture that broke.
+((first_audio_cases > 0)) \
+  || check_failed "0 good cancels decided against the answer's first_audio, not even cancel-no-audible-exact-start, whose answers its fake places after their first_audio: the first_audio path was not tested"
+printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_audio_cases"
+}
 
+check_first_audio_cases() {
 # tts-first-audio.
 expect_rc first-audio 0
 for line in "PASS: tts-first-audio vertex-us/gemini-3.8-flash-tts (the unit's tts.model): median 301 ms to the first frame, at most 700 ms" \
@@ -7394,7 +7469,9 @@ grep -Fqx 'tts-first-audio --model vertex/gemini-3.8-flash-tts' "$root/first-aud
   || check_failed "first-audio-local: the step did not time the tts.model of ghost-wispr.local.yaml"
 expect_no_line first-audio-local 'vertex-us/gemini-3.8-flash-tts'
 expect_untouched first-audio-local
+}
 
+check_joined_cases() {
 # joined.
 # joined_onset NAME: the early and late bounds of the words' onset, in ms from the end of the
 # go-ahead, as the joined step's PASS or UNKNOWN line for the words gives them.
@@ -7473,51 +7550,148 @@ else
   expect_no_line joined-words-slow-read "PASS: joined: the agent's words reached the Jabra"
 fi
 expect_restored joined-words-slow-read
-check_follow_up_cases
-check_early_ack_cases
-check_agent_cases
-check_write_cases
-((floor_cases > 0)) \
-  || check_failed "no case was timed by the anchors' bound: in every floor case the fake arecord reported an overrun, so the run tested none of it"
-# Only the chime cases count, each in its own assertions after its chime-relative checks
-# (chime_counted), never a scan of every case's output: cancel-underrun prints the NOTE, but its
-# assertions check its underrun FAIL, not a chime verdict (Sol's review of #156 at 428ab1a8). The
-# cases that fall back by design, and a chime case whose capture overran (cancel-capture-gap), must
-# not time an answer against its chime at all.
-for name in cancel-capture-gap cancel-no-audible cancel-leak-in-queue-no-audible cancel-leak-in-queue-disrupted; do
-  ! grep -Eq -- "$chime_note_re" "$root/$name/out" 2>/dev/null \
-    || check_failed "$name: its output shows a next answer timed against its chime, though the case falls back to first_audio"
-done
-# A run that counts no chime case tested none of the chime path, and never passes. When every chime
-# case overran, that is the machine's load (a devbox at a load average near 2000 does it), and the
-# run says so; when one ran with no overrun and still did not count, that is a defect, and it says so.
-if ((chime_cases == 0)); then
-  if ((${#chime_uncounted[@]} > 0)); then
-    check_failed "0 cases decided by the chime path: ${#chime_uncounted[@]} chime cases ran with no overrun and did not count (${chime_uncounted[*]}), a defect in the chime path or its checks"
-  else
-    chime_overruns=0
-    for name in "${chime_overran[@]}"; do
-      chime_overruns=$((chime_overruns + $(cat "$root/$name/state/overruns" 2>/dev/null | grep -c .)))
-    done
-    check_failed "0 cases decided by the chime path: all ${#chime_overran[@]} chime cases overran (load: $chime_overruns overruns the fake logged); the chime path was not tested"
-  fi
-fi
-printf 'NOTE: %d cases decided by the chime path\n' "$chime_cases"
-# cancel-no-audible-exact-start passes against first_audio in every run of a sound driver, so a run
-# that counts no such pass has a driver that reads UNKNOWN on that path, or a fixture that broke.
-((first_audio_cases > 0)) \
-  || check_failed "0 good cancels decided against the answer's first_audio, not even cancel-no-audible-exact-start, whose answers its fake places after their first_audio: the first_audio path was not tested"
-printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_audio_cases"
+}
 
-# The driver compares times on the monotonic clock only: bash's wall clock serves journalctl's
-# --since alone, so a step of the wall clock can move no time it compares.
-# shellcheck disable=SC2016 # The $ is the driver's, matched literally.
-realtime=$(grep -n 'EPOCHREALTIME\|EPOCHSECONDS\|date +%s' "$driver" | grep -v 'restart_wall_s=\$EPOCHSECONDS$')
-[[ -z $realtime ]] || check_failed "the driver reads the wall clock beyond journalctl's --since: $realtime"
+# ---- the run ----
+
+# The sections, in the order they start: the follow-up cases first, the longest of the run, so that
+# they share the CPUs with the shorter cases instead of ending the run alone. GW_TEST_ONLY=SECTION
+# runs one section, its cases and their checks. GW_TEST_PART=N runs voice_parts[N-1], as CI's "Deploy
+# script tests (voice N)" job does: the parts hold every section once between them, and
+# ci_deploy_tests_test.sh checks, case by case, that the parts ci.yml runs hold every case once. With
+# neither, every section runs. GW_TEST_LIST=1 prints the chosen sections' cases, one a line, and runs
+# none.
+readonly sections=(follow-up early-ack steps barge cancel first-audio joined write-acts ask-agent)
+readonly voice_parts=('cancel' 'follow-up early-ack steps first-audio' 'barge joined write-acts ask-agent')
+if [[ -n ${GW_TEST_ONLY:-} ]]; then
+  [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \
+    || { printf 'voice acceptance test: GW_TEST_ONLY=%s names none of the sections: %s\n' "$GW_TEST_ONLY" "${sections[*]}"; exit 1; }
+  chosen=("$GW_TEST_ONLY")
+elif [[ -n ${GW_TEST_PART:-} ]]; then
+  [[ $GW_TEST_PART =~ ^[1-9][0-9]*$ ]] && ((GW_TEST_PART <= ${#voice_parts[@]})) \
+    || { printf 'voice acceptance test: GW_TEST_PART=%s is not a part from 1 to %d\n' "$GW_TEST_PART" "${#voice_parts[@]}"; exit 1; }
+  read -ra chosen <<<"${voice_parts[GW_TEST_PART - 1]}"
+else
+  chosen=("${sections[@]}")
+fi
+readonly chosen
+# chose SECTION: SECTION runs in this run.
+chose() { [[ " ${chosen[*]} " == *" $1 "* ]]; }
+
+parallel_started=$(date +%s%3N)
+for section in "${chosen[@]}"; do
+  "run_${section//-/_}_cases"
+done
+if [[ -n $list_cases ]]; then
+  ! chose steps || run_steps_serial_cases
+  exit 0
+fi
+wait
+record_time phase:parallel "$parallel_started" -
+serial_started=$(date +%s%3N)
+! chose cancel || expect_idle_service cancel
+! chose steps || run_steps_serial_cases
+record_time phase:serial "$serial_started" -
+checks_started=$(date +%s%3N)
+
+# A part, or a section, that ran no case checked nothing.
+((launched > 0)) || check_failed "${GW_TEST_PART:+part $GW_TEST_PART: }the sections ${chosen[*]} ran no case"
+for setup in "$root"/*/setup-error; do
+  [[ -e $setup ]] && check_failed "${setup%/setup-error}: $(<"$setup")"
+done
+for error in "$root"/*/state/fake-error; do
+  [[ -e $error ]] && check_failed "${error%/state/fake-error}: the fake Pi: $(<"$error")"
+done
+for error in "$root"/*/state/service.err; do
+  [[ -s $error ]] && check_failed "${error%/state/service.err}: the fake service wrote to stderr: $(head -c 1500 "$error" | tr '\n' '|')"
+done
+for killed in "$root"/*/state/stop-killed; do
+  [[ -e $killed ]] && printf 'NOTE: %s: the fake systemctl sent SIGKILL after its stop timeout: %s\n' \
+    "${killed%/state/stop-killed}" "$(tr '\n' ' ' <"$killed")"
+done
+for section in "${chosen[@]}"; do
+  "check_${section//-/_}_cases"
+done
+# A run whose floor cases (floor_decided) all overran tested none of the anchors' bound.
+((floor_seen == 0 || floor_cases > 0)) \
+  || check_failed "no case was timed by the anchors' bound: in every floor case the fake arecord reported an overrun, so the run tested none of it"
+
+# The time scale is the Pi's own pace, 1, when GHOST_WISPR_TIME_SCALE is unset, as it is on a Pi; set,
+# it is that scale. Each reading runs both ways, so that the unset one is shown able to fail: the
+# driver's clock (mono_py's), the real length of its sleep 1 and its wall clock (wall_s), from the
+# lines between its time-scale markers, and the fake Pi's clock (now_ms).
+time_scale_lines=$(sed -n '/^# time-scale:start$/,/^# time-scale:end$/p' "$driver")
+driver_clock=$(awk '/^read -r -d .. mono_py <<.EOF.$/ { on = 1; next } on && /^EOF$/ { exit } on' "$driver")
+# time_scale_readings SCALE: "driver-clock BEFORE READ AFTER" (µs), "driver-sleep LENGTH" (µs),
+# "driver-wall BEFORE READ AFTER" (s, between two reads of the wall clock) and "fake-clock BEFORE READ
+# AFTER" (ms), the readings with GHOST_WISPR_TIME_SCALE=SCALE, or unset for -, each clock's between two
+# reads of CLOCK_MONOTONIC but for the wall clock's. wall_s reads the driver's clock through now_ms,
+# which here reads mono_py's once.
+time_scale_readings() {
+  python3 - "$1" "$driver_clock" "$time_scale_lines" "$root/bin" <<'PY'
+import os, subprocess, sys, time
+scale, clock_code, lines, bin_dir = sys.argv[1:]
+env = {k: v for k, v in os.environ.items() if k != "GHOST_WISPR_TIME_SCALE"}
+if scale != "-":
+    env["GHOST_WISPR_TIME_SCALE"] = scale
+def bracket(command, **kw):
+    before = time.monotonic_ns() // 1000
+    out = subprocess.run(command, env=env, capture_output=True, text=True, **kw).stdout.split() or ["none"]
+    return before, out[0], time.monotonic_ns() // 1000
+before, read, after = bracket([sys.executable, "-c", clock_code, "clock"], input="\n")
+print("driver-clock", before, read, after)
+before, read, after = bracket(["bash", "-c", "refuse() { printf 'REFUSED: %s\\n' \"$*\"; exit 1; }\n" + lines + "\nsleep 1"])
+print("driver-sleep", after - before)
+env["DRIVER_CLOCK"] = clock_code
+before = int(time.time())
+read = bracket(["bash", "-c", "refuse() { printf 'REFUSED: %s\\n' \"$*\"; exit 1; }\n" + lines +
+                '\nnow_ms() { local now; now=$(python3 -c "$DRIVER_CLOCK" clock <<<""); printf "%s\\n" $((now / 1000)); }'
+                '\nwall_s\nprintf "%s\\n" "$wall_now"'])[1]
+print("driver-wall", before, read, int(time.time()) + 1)
+before, read, after = bracket([sys.executable, "-c", "import fakepi_lib; print(fakepi_lib.now_ms())"], cwd=bin_dir)
+print("fake-clock", before // 1000, read, after // 1000)
+PY
+}
+[[ -n $time_scale_lines && -n $driver_clock ]] || check_failed "the driver's time-scale lines or mono_py could not be read from $driver"
+for scale in - 0.25; do
+  readings=0
+  while read -r what before read after; do
+    readings=$((readings + 1))
+    if [[ $scale == - ]]; then
+      case $what in
+        *-clock | driver-wall) [[ $read =~ ^[0-9]+$ ]] && ((before <= read && read <= after)) \
+          || check_failed "time scale unset: the $what read $read, not the real clock, which read $before before it and $after after" ;;
+        driver-sleep) ((before >= 1000000)) || check_failed "time scale unset: the driver's sleep 1 took $before us, not 1 s" ;;
+      esac
+    else
+      case $what in
+        *-clock | driver-wall) [[ $read =~ ^[0-9]+$ ]] && ((read > after)) \
+          || check_failed "time scale 0.25: the $what read $read, not ahead of the real clock, which read $after just after" ;;
+        driver-sleep) ((before < 1000000)) || check_failed "time scale 0.25: the driver's sleep 1 took $before us, not a quarter of 1 s" ;;
+      esac
+    fi
+  done < <(time_scale_readings "$scale")
+  ((readings == 4)) || check_failed "time scale $scale: $readings of the 4 readings came"
+done
+
+# The driver compares times on the monotonic clock only: it reads the wall clock in wall_s alone, for
+# journalctl's --since and the day of the unit's session listing, so a step of the wall clock can
+# move no time it compares, and at a time scale the wall clock runs at it as the fake Pi's does. Any
+# other read of bash's EPOCHSECONDS or EPOCHREALTIME, or a date that prints the time now, fails; and
+# wall_s must read EPOCHSECONDS itself, or the check would have nothing to find.
+realtime=$(awk '/^wall_s\(\) \{$/ { inside = 1 } inside { if (/^\}$/) inside = 0; next }
+  /EPOCHREALTIME|EPOCHSECONDS|(^|[^[:alnum:]_])date( -[[:alpha:]]+)* \+/ { print NR ": " $0 }' "$driver")
+[[ -z $realtime ]] || check_failed "the driver reads the wall clock outside wall_s: $realtime"
+awk '/^wall_s\(\) \{$/,/^\}$/' "$driver" | grep -q EPOCHSECONDS \
+  || check_failed "the driver's wall_s does not read EPOCHSECONDS, so the wall clock check found nothing to check"
 
 record_time phase:checks "$checks_started" -
 if ((failures > 0)); then
-  printf 'voice acceptance test: %d assertions failed\n' "$failures"
+  printf 'voice acceptance test%s: %d assertions failed\n' "${GW_TEST_PART:+ (part $GW_TEST_PART)}" "$failures"
   exit 1
 fi
-printf "voice acceptance test passed; the exchange step's driver output:\n%s\n" "$(<"$root/pass/out")"
+if chose steps; then
+  printf "voice acceptance test passed (%d cases); the exchange step's driver output:\n%s\n" "$launched" "$(<"$root/pass/out")"
+else
+  printf 'voice acceptance test passed: %d cases of %s\n' "$launched" "${chosen[*]}"
+fi

@@ -238,9 +238,12 @@ jobs:
         timeout-minutes: 15
         run: bash deploy/pi/accept_slice3_test.sh
 
-  # The deploy scripts' tests, in three jobs side by side. One after the other they took 29 to 34 of
-  # their step's 40 minutes on a GitHub runner (2026-12-05): update_test.sh 10, accept_voice_test.sh
-  # 13.5, and the other seventeen 5.5 together. Each part keeps its scripts in their order.
+  # The deploy scripts' tests, in jobs side by side. One after the other they took 29 to 34 of their
+  # step's 40 minutes on a GitHub runner (2026-12-05): update_test.sh 10, accept_voice_test.sh 13.5,
+  # and the other seventeen 5.5 together. Each part keeps its scripts in their order.
+  # accept_voice_test.sh runs in parts (voice_part, its GW_TEST_PART), each a set of its sections: at
+  # its time scale its cases need about 2,500 CPU-seconds, more than one 4-CPU runner gives in 10
+  # minutes. ci_deploy_tests_test.sh checks that the parts here run each of its cases once.
   deploy-tests:
     name: Deploy script tests (${{ matrix.part }})
     runs-on: ubuntu-latest
@@ -250,8 +253,15 @@ jobs:
         include:
           - part: update
             tests: deploy/pi/update_test.sh
-          - part: voice
+          - part: voice 1
             tests: deploy/pi/accept_voice_test.sh
+            voice_part: 1
+          - part: voice 2
+            tests: deploy/pi/accept_voice_test.sh
+            voice_part: 2
+          - part: voice 3
+            tests: deploy/pi/accept_voice_test.sh
+            voice_part: 3
           - part: others
             tests: >-
               deploy/pi/provision_run_test.sh deploy/pi/provision_unit_test.sh deploy/pi/provision_models_test.sh
@@ -286,6 +296,7 @@ jobs:
         env:
           PART: ${{ matrix.part }}
           TESTS: ${{ matrix.tests }}
+          GW_TEST_PART: ${{ matrix.voice_part }}
         # deploy/pi/ci_deploy_tests_test.sh runs the command between the two markers.
         run: |
           # deploy-tests-command:start

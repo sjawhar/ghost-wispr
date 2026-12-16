@@ -349,6 +349,53 @@ refuse() {
 
 whole_number() { [[ $1 =~ ^[0-9]+$ ]]; }
 
+# The time scale, for accept_voice_test.sh's fake Pi alone: with GHOST_WISPR_TIME_SCALE=S, the
+# driver's clock (now_ms, the sampler's and the poller's: mono_py) runs 1/S times as fast as
+# CLOCK_MONOTONIC, each of its sleeps takes S of its length, and its wall clock (wall_s) runs at its
+# clock's pace, so that every wait, window and timeout it times takes S of the real time and keeps
+# its ratio to every other. The fake Pi's clocks run at the same scale. A Pi's clocks run at the real
+# pace: 1, the default. S is a decimal above 0 and at most 1, with up to three places;
+# time_scale_milli is S in thousandths, 250 for 0.25. accept_voice_test.sh runs the lines between the
+# two markers, unset and set, and reads mono_py's clock the same ways.
+# time-scale:start
+readonly time_scale=${GHOST_WISPR_TIME_SCALE:-1}
+[[ $time_scale =~ ^(0\.[0-9]{1,3}|1(\.0{1,3})?)$ && ! $time_scale =~ ^0\.0+$ ]] \
+  || refuse "GHOST_WISPR_TIME_SCALE is \"$time_scale\": the time scale is a decimal above 0 and at most 1, with up to three places"
+time_scale_milli=$((${time_scale%%.*} * 1000))
+if [[ $time_scale == *.* ]]; then
+  time_scale_milli=${time_scale#*.}000
+  time_scale_milli=$((${time_scale%%.*} * 1000 + 10#${time_scale_milli:0:3}))
+fi
+readonly time_scale_milli
+
+# sleep SECONDS: every sleep of the driver, on its clock: SECONDS, a decimal with up to six places,
+# times the time scale in real time.
+sleep() {
+  if ((time_scale_milli == 1000)); then
+    command sleep "$@"
+    return
+  fi
+  local whole=${1%%.*} frac=000000 us
+  [[ $1 == *.* ]] && frac=${1#*.}000000
+  us=$(((10#${whole:-0} * 1000000 + 10#${frac:0:6}) * time_scale_milli / 1000))
+  command sleep "$((us / 1000000)).$(printf '%06d' $((us % 1000000)))"
+}
+
+# wall_s: set wall_now to the wall clock, in Unix seconds, the driver's one read of it: at a time
+# scale other than 1, CLOCK_MONOTONIC's offset from it added to the driver's clock, as the fake Pi's
+# wall clock runs. It runs in the driver's own shell: called inside a process substitution's $(...),
+# its now_ms read no time from the clock's coprocess (measure-echo's session listing, 2026-12-16).
+wall_now=
+wall_s() {
+  if ((time_scale_milli == 1000)); then
+    wall_now=$EPOCHSECONDS
+  else
+    wall_now=$(now_ms)
+    wall_now=$((EPOCHSECONDS + wall_now * (1000 - time_scale_milli) / 1000000))
+  fi
+}
+# time-scale:end
+
 while (($#)); do
   case $1 in
     --step | --question | --follow-up | --request-words | --go-ahead | --second-question | --never-mind | --question-dir | \
@@ -586,8 +633,9 @@ api_post() {
 # driver compares its times with the voice's across one. Bash reads only the wall clock, so mono_py
 # reads the monotonic one: as the coprocess mono_clock, which answers each line with the time
 # (start_mono_clock), as the recording's sampler (start_recording) and as the playback poller
-# (start_poller). Every time the driver compares is on this clock; the wall clock serves only
-# journalctl's --since, which takes a wall time.
+# (start_poller), at the time scale (GHOST_WISPR_TIME_SCALE), as its waits are (nap). Every time the
+# driver compares is on this clock; the wall clock serves only journalctl's --since, which takes a
+# wall time.
 read -r -d '' mono_py <<'EOF'
 import array
 import collections
@@ -603,10 +651,18 @@ import time
 import wave
 
 HEADER = 44
+# The time scale in thousandths, as the driver checked it (time_scale_milli): this clock runs
+# 1000/SCALE_MILLI times as fast as CLOCK_MONOTONIC.
+SCALE_MILLI = round(float(os.environ.get("GHOST_WISPR_TIME_SCALE") or 1) * 1000)
 
 
 def us():
-    return time.monotonic_ns() // 1000
+    return time.monotonic_ns() * 1000 // SCALE_MILLI // 1000
+
+
+def nap(seconds):
+    """Wait SECONDS on this clock: SECONDS at the time scale in real time."""
+    time.sleep(seconds * SCALE_MILLI / 1000)
 
 
 def alive(pid):
@@ -852,14 +908,14 @@ def record(path, anchors, pidfile, root):
             if deadline is not None and seen >= deadline:
                 print("timeout", flush=True)
                 return
-            time.sleep(0.01)
+            nap(0.01)
         if started is None:
             print("no read came before the capture", flush=True)
             return
         print("started %d" % started, flush=True)
         report()
         while alive(pid):
-            time.sleep(0.5)
+            nap(0.5)
             before = us()
             size = read(pid)
             seen = us()
@@ -895,7 +951,7 @@ def poll(status, log):
         now = us() // 1000
         match = re.search(r"state: ([A-Z_]+)", content)
         out.write("%d %s\n" % (now, match.group(1) if match else "CLOSED"))
-        time.sleep(0.005)
+        nap(0.005)
 
 
 def duration(path):
@@ -1464,7 +1520,8 @@ check_voice_event() {
 # journal_lines: what the service's running process wrote to the journal. The Pi keeps no user
 # journal, so this reads the system journal as root, the user unit's lines from its main process,
 # in this boot and since this unit run's restart: a process ID recurs, within a boot and across
-# boots of a persistent journal. --since takes a wall time, the one use of the wall clock here.
+# boots of a persistent journal. --since takes a wall time (restart_wall_s, from wall_s), the one use
+# of the wall clock here.
 journal_lines() {
   sudo -n journalctl _SYSTEMD_USER_UNIT="$unit" _PID="$unit_pid" -o cat --boot=0 --since "@$((restart_wall_s - 1))" 2>"$work_dir/journal.err"
 }
@@ -1980,7 +2037,8 @@ start_unit_run() {
       awk -v pattern="^[[:space:]]*(export[[:space:]]+)?($pattern)=" '$0 !~ pattern' "$saved_env"
       printf '%s\n' "$@"
     } | replace_env || fail "loopback: could not write $env_file"
-    restart_wall_s=$EPOCHSECONDS
+    wall_s
+    restart_wall_s=$wall_now
     service restart || fail "loopback: could not restart $unit"
     wait_for_status "$restart_seconds" || fail "loopback: $unit did not answer within $restart_seconds s of its restart"
     unit_pid=$(service show --property=MainPID --value 2>/dev/null)
@@ -2925,7 +2983,8 @@ step_write_acts() {
   jq -e --arg key "$key" '.key == $key and .status == "done"' "$http_body" >/dev/null \
     || fail 'write-acts: scratch issue was not closed'
   pass 'write-acts: scratch issue created and closed with the Pi token'
-  echo_day=$(date -u +%F)
+  wall_s
+  echo_day=$(date -u -d "@$wall_now" +%F)
   sessions_listed || unknown 'write-acts: cannot list sessions before capture'
   for id in "${listed_ids[@]}"; do
     known_session[$id]=1
@@ -5758,7 +5817,8 @@ cpu_window() {
   fi
   while (($(now_ms) < deadline)); do sleep 0.5; done
   after=$(process_ticks) || unknown "$step: cannot read /proc/$unit_pid/stat"
-  cpu_share=$(awk -v t="$((after - before))" -v hz="$hz" -v s="$cpu_seconds" 'BEGIN { printf "%.1f", 100 * t / hz / s }')
+  # CPU time against the real time the window took: --cpu-seconds at the time scale.
+  cpu_share=$(awk -v t="$((after - before))" -v hz="$hz" -v s="$cpu_seconds" -v scale="$time_scale" 'BEGIN { printf "%.1f", 100 * t / hz / (s * scale) }')
 }
 
 # step_listener_cpu: the listener's CPU, as the whole process's in listening less its own in closed,
@@ -5840,7 +5900,9 @@ share() {
 listed_ids=()
 declare -A listed_test=()
 sessions_listed() {
-  local day listing rows id test
+  local day today listing rows id test
+  wall_s
+  today=$(date -u -d "@$wall_now" +%F)
   listed_ids=()
   listed_test=()
   while IFS= read -r day; do
@@ -5852,7 +5914,7 @@ sessions_listed() {
       listed_ids+=("$id")
       listed_test[$id]=$test
     done <<<"$rows"
-  done < <(printf '%s\n' "$echo_day" "$(date -u +%F)" | sort -u)
+  done < <(printf '%s\n' "$echo_day" "$today" | sort -u)
 }
 
 # new_sessions: set new_ids to the step's test sessions, those the unit lists that it did not list
@@ -5909,7 +5971,8 @@ echo_precondition() {
     || refuse "/api/status reads capture_state ${found_capture:-nothing}, not paused or listening"
   found_pid=$(service show --property=MainPID --value 2>/dev/null)
   env_sum=$(sha256sum <"$env_file") || refuse "cannot read $env_file"
-  echo_day=$(date -u +%F)
+  wall_s
+  echo_day=$(date -u -d "@$wall_now" +%F)
   sessions_listed || refuse "cannot list the unit's sessions (GET /api/sessions?date=$echo_day)"
   for id in "${listed_ids[@]}"; do
     known_session[$id]=1
