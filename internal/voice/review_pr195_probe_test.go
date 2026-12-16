@@ -16,6 +16,7 @@ import (
 // TestReview195UncanceledQuestionControl is the control of the never mind
 // probe below: a question answered to its end keeps its words.
 func TestReview195UncanceledQuestionControl(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("A normal answer.")
 	c.outcome = OutcomeAnswered
 	r, log := newQuestionRig(t, c, false)
@@ -32,6 +33,7 @@ func TestReview195UncanceledQuestionControl(t *testing.T) {
 // room takes back are used and sent nowhere, and never stored (#191's rule).
 // It is logged, as never_mind, with its times alone.
 func TestReview195NeverMindDoesNotKeepCanceledWords(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.hold = true
 	r, log := newQuestionRig(t, c, false)
@@ -54,6 +56,7 @@ func TestReview195NeverMindDoesNotKeepCanceledWords(t *testing.T) {
 // capture gate is closed, the light is off, or from before the gate's latest
 // closing opens a voice or logs a question.
 func TestReview195QuestionLogCaptureBoundary(t *testing.T) {
+	runParallel(t)
 	for _, name := range []string{"paused", "light off", "stale before pause"} {
 		t.Run(name, func(t *testing.T) {
 			r, log := newQuestionRig(t, newFakeConcierge("No."), false)
@@ -79,6 +82,7 @@ func TestReview195QuestionLogCaptureBoundary(t *testing.T) {
 // a pause or a light hold, over an answer still being made logs the
 // question other than once, as stopped.
 func TestReview195ClosingGateLogsOneStoppedQuestion(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("A pending answer.")
 	c.hold, c.outcome = true, OutcomeAnswered
 	r, log := newQuestionRig(t, c, false)

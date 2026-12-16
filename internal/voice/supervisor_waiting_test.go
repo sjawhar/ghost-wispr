@@ -60,6 +60,7 @@ func holdAnswer(t *testing.T, r *rig, light *fakeWaitingLight, taskID, text stri
 // "Wispr, go ahead" speaks it; or if it is told On or Off more than once for
 // one change.
 func TestTheWaitingLightShowsAHeldAnswerUntilItIsSpoken(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r, light := newWaitingRig(t, c)
 	holdAnswer(t, r, light, "t1", "It ships tomorrow.")
@@ -81,6 +82,7 @@ func TestTheWaitingLightShowsAHeldAnswerUntilItIsSpoken(t *testing.T) {
 // answer that a stop cuts within the replay window, which waits again for
 // "Wispr, go ahead", does not light the waiting light again.
 func TestTheWaitingLightComesBackWhenASpokenAnswerIsCutEarly(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r, light := newWaitingRig(t, c)
 	holdAnswer(t, r, light, "t1", "It ships tomorrow.")
@@ -97,6 +99,7 @@ func TestTheWaitingLightComesBackWhenASpokenAnswerIsCutEarly(t *testing.T) {
 // ends it) or was deleted, another session records, the voice was turned off,
 // or the Supervisor closed.
 func TestTheWaitingLightGoesOffWhenNothingWaits(t *testing.T) {
+	runParallel(t)
 	for name, end := range map[string]func(r *rig){
 		"a pause, which ends the session": func(r *rig) { r.closeGate(); r.s.SessionEnded("sess-1") },
 		"the session ended":               func(r *rig) { r.s.SessionEnded("sess-1") },
@@ -122,6 +125,7 @@ func TestTheWaitingLightGoesOffWhenNothingWaits(t *testing.T) {
 // waiting or the waiting light on, or if that answer sounds or speaks
 // afterwards, also on "Wispr, go ahead".
 func TestNeverMindDropsTheNewestHeldAnswer(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r, light := newWaitingRig(t, c)
 	holdAnswer(t, r, light, "t1", "It ships tomorrow.")
@@ -146,6 +150,7 @@ func TestNeverMindDropsTheNewestHeldAnswer(t *testing.T) {
 // held answer or turns the waiting light off: that answer still waits, and
 // "Wispr, go ahead" speaks it.
 func TestNeverMindWithAWorkingQuestionKeepsTheHeldAnswer(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.working = 1
 	r, light := newWaitingRig(t, c)
@@ -172,6 +177,7 @@ func pendingCount(r *rig) int {
 // row, the second said while the Concierge still answers the first, drop
 // only one of two held answers: each drops its own, in order.
 func TestNeverMindTwiceDropsTwoAnswers(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.neverMindHold = make(chan struct{})
 	r, light := newWaitingRig(t, c)
@@ -196,6 +202,7 @@ func TestNeverMindTwiceDropsTwoAnswers(t *testing.T) {
 // mind" in a row do anything but cancel that question and then drop the
 // newest answer: the older one still waits.
 func TestTwoNeverMindsCancelTheWorkingQuestionThenDropTheNewestAnswer(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.working = 1
 	c.neverMindHold = make(chan struct{})
@@ -221,6 +228,7 @@ func TestTwoNeverMindsCancelTheWorkingQuestionThenDropTheNewestAnswer(t *testing
 // ahead" that could not speak, for want of a voice, leaves its answer to an
 // older never mind still running: the later word keeps it waiting.
 func TestAGoAheadWithNoVoiceOutlivesAnOlderNeverMind(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.neverMindHold = make(chan struct{})
 	r, light := newWaitingRig(t, c)
@@ -247,6 +255,7 @@ func TestAGoAheadWithNoVoiceOutlivesAnOlderNeverMind(t *testing.T) {
 // queued in full on the speaker but still playing, goes on after "Wispr,
 // never mind" drops the last answer.
 func TestNeverMindCutsAnAnswerSoundStillPlaying(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r, light := newWaitingRig(t, c)
 	r.speaker.holdDrain(audio.InputChime)
@@ -270,6 +279,7 @@ func TestNeverMindCutsAnAnswerSoundStillPlaying(t *testing.T) {
 // took long to open: its last frames were queued long after it was
 // scheduled, and still play.
 func TestNeverMindCutsAnAnswerSoundThatStartedLate(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r, light := newWaitingRig(t, c)
 	r.speaker.holdDrain(audio.InputChime)
@@ -301,6 +311,7 @@ func TestNeverMindCutsAnAnswerSoundThatStartedLate(t *testing.T) {
 // wait before the Concierge answered: it drops the newest answer held when
 // it was said.
 func TestNeverMindDropsOnlyAnAnswerHeldWhenItWasSaid(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.neverMindHold = make(chan struct{})
 	r, light := newWaitingRig(t, c)
@@ -329,6 +340,7 @@ func TestNeverMindDropsOnlyAnAnswerHeldWhenItWasSaid(t *testing.T) {
 // TestNoNeverMindStartsAfterClose fails if a never mind still queued behind
 // another when the Supervisor closes asks the Concierge anything afterwards.
 func TestNoNeverMindStartsAfterClose(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.neverMindHold = make(chan struct{})
 	r, light := newWaitingRig(t, c)
@@ -345,6 +357,7 @@ func TestNoNeverMindStartsAfterClose(t *testing.T) {
 // go-ahead's exchange took the floor: the error sound of that exchange's
 // failed open plays on.
 func TestNeverMindLeavesASoundAfterTheAnswerSoundAlone(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r, light := newWaitingRig(t, c)
 	holdAnswer(t, r, light, "t1", "It ships tomorrow.")
@@ -368,6 +381,7 @@ func TestNeverMindLeavesASoundAfterTheAnswerSoundAlone(t *testing.T) {
 // whose Concierge call is still running drops an answer that a later "Wispr,
 // go ahead" spoke and a stop then put back to wait: the later word wins.
 func TestALaterGoAheadOutlivesAnOlderNeverMind(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.neverMindHold = make(chan struct{})
 	r, light := newWaitingRig(t, c)
@@ -392,6 +406,7 @@ func TestALaterGoAheadOutlivesAnOlderNeverMind(t *testing.T) {
 // answer other than the session's newest by arrival: an answer cut early goes
 // back to the front of the queue, and stays the newest.
 func TestNeverMindDropsTheNewestArrival(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r, light := newWaitingRig(t, c)
 	c.answers <- PendingAnswer{TaskID: "t1", SessionID: "sess-1", IssueKey: "ABC-1", Text: "About ABC-1."}
@@ -418,6 +433,7 @@ func TestNeverMindDropsTheNewestArrival(t *testing.T) {
 // answer that "Wispr, never mind" meant to drop, whose Concierge call failed,
 // speaks by itself: it waits for "Wispr, go ahead" instead.
 func TestAFailedNeverMindLeavesTheAnswerWaitingForAnInvitation(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.neverMindErr = errors.New("database is locked")
 	r, light := newWaitingRig(t, c)
@@ -439,6 +455,7 @@ func TestAFailedNeverMindLeavesTheAnswerWaitingForAnInvitation(t *testing.T) {
 // that "Wispr, never mind" dropped plays after the drop, when it was queued
 // before.
 func TestNeverMindStopsAQueuedAnswerSound(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r, light := newWaitingRig(t, c)
 	release := r.speaker.holdBegins(audio.InputChime)
@@ -459,6 +476,7 @@ func TestNeverMindStopsAQueuedAnswerSound(t *testing.T) {
 // answer that lands after the voice was turned off lights the waiting light,
 // or speaks once the voice is on again.
 func TestAnAnswerArrivingWhileTheVoiceIsOffNeitherFlashesNorSpeaks(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r, light := newWaitingRig(t, c)
 	r.setEnabled(false)

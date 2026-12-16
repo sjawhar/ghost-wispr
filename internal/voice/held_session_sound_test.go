@@ -32,6 +32,7 @@ func (*heldSoundDevice) Drop() (int, error) { return 0, nil }
 func (*heldSoundDevice) Close() error       { return nil }
 
 func TestSessionEndOrDeleteCancelsQueuedHeldSound(t *testing.T) {
+	runParallel(t)
 	for _, mode := range []string{"end", "delete"} {
 		t.Run(mode, func(t *testing.T) {
 			r, rec, light := heldRig(t)

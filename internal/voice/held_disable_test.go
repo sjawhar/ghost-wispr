@@ -45,6 +45,7 @@ func (r *endedReplyRecorder) AddVoiceItem(item storage.VoiceItem) (int64, bool, 
 }
 
 func TestReplyInsertedAfterSessionEndsIsNotAnnouncedOrSentToVoice(t *testing.T) {
+	runParallel(t)
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "voice.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -98,6 +99,7 @@ func TestReplyInsertedAfterSessionEndsIsNotAnnouncedOrSentToVoice(t *testing.T) 
 }
 
 func TestReplyWithoutEventIDIsAnnouncedFromItsStoredRow(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	conversation := r.wake("check the bridge")
 	m := message()
@@ -130,6 +132,7 @@ func (r *failStoredReplyRead) VoiceReplyByEvent(id string) (storage.VoiceItem, b
 }
 
 func TestDeliveryDoesNotAnnounceWhenStoredHeldStateCannotBeRead(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	conversation := r.wake("check the bridge")
 	r.l.cfg.Recorder = &failStoredReplyRead{heldRecorder: rec}
@@ -217,6 +220,7 @@ func TestBlockedAnnouncementMarkerDoesNotBlockVoiceOff(t *testing.T) {
 }
 
 func TestRedGateClosesDuringReplyInsert(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	var red atomic.Bool
 	red.Store(true)
@@ -271,6 +275,7 @@ func (r *blockedStoredReplyRead) VoiceReplyByEvent(id string) (storage.VoiceItem
 }
 
 func TestSessionEndOrDeleteDuringStoredReplyReadDoesNotAnnounce(t *testing.T) {
+	runParallel(t)
 	for _, mode := range []string{"end", "delete"} {
 		t.Run(mode, func(t *testing.T) {
 			r, rec, light := heldRig(t)
@@ -308,6 +313,7 @@ func TestSessionEndOrDeleteDuringStoredReplyReadDoesNotAnnounce(t *testing.T) {
 }
 
 func TestUnannouncedReplyRedeliveryRequiresConsent(t *testing.T) {
+	runParallel(t)
 	for _, gate := range []string{"voice-off", "red-off"} {
 		t.Run(gate, func(t *testing.T) {
 			r, rec, light := heldRig(t)
@@ -339,6 +345,7 @@ func TestUnannouncedReplyRedeliveryRequiresConsent(t *testing.T) {
 }
 
 func TestUnannouncedReplyFromEndedOrDeletedSessionIsNotAnnounced(t *testing.T) {
+	runParallel(t)
 	for _, deleted := range []bool{false, true} {
 		name := "ended"
 		if deleted {
@@ -378,6 +385,7 @@ func TestUnannouncedReplyFromEndedOrDeletedSessionIsNotAnnounced(t *testing.T) {
 }
 
 func TestDeliveryCannotAnnounceAfterVoiceIsDisabled(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	var enabled atomic.Bool
 	enabled.Store(true)
@@ -418,6 +426,7 @@ func TestDeliveryCannotAnnounceAfterVoiceIsDisabled(t *testing.T) {
 }
 
 func TestTurningVoiceOffExtinguishesHeldResult(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	var enabled atomic.Bool
 	enabled.Store(true)

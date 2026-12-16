@@ -25,6 +25,7 @@ import (
 // no answer played. The control ends the acknowledgement's speech before the
 // answer's begins.
 func TestSol195ContinuousPlayback(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name          string
 		ackEnds, same bool
@@ -71,6 +72,7 @@ func TestSol195ContinuousPlayback(t *testing.T) {
 // exchange, and no turn of it is answered after. The control stops a call
 // that is running, which is logged once, as stopped.
 func TestSol195ToolAfterStop(t *testing.T) {
+	runParallel(t)
 	for _, late := range []bool{false, true} {
 		name := "stop while the call runs control"
 		if late {
@@ -131,6 +133,7 @@ func TestSol195ToolAfterStop(t *testing.T) {
 // TestSol195ToolAfterNeverMind fails if an answer tool call a driving voice
 // makes after "Wispr, never mind" logs any of the words the room cancelled.
 func TestSol195ToolAfterNeverMind(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.hold = true
 	r, sess, log := review195Driver(t, c)
@@ -187,6 +190,7 @@ func (c *sol195Concierge) Answer(ctx context.Context, x *Exchange, turn string, 
 // a later answer tool call still runs is logged as answered before the voice
 // played any of it: a stop before either plays logs both as stopped.
 func TestSol195OverlappingUnplayedAnswer(t *testing.T) {
+	runParallel(t)
 	base := newFakeConcierge()
 	c := &sol195Concierge{fakeConcierge: base, first: make(chan struct{}), entered: make(chan string, 2)}
 	log := &questionLog{ch: make(chan Question, 16)}

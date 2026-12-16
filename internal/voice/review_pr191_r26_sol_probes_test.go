@@ -15,6 +15,7 @@ import (
 )
 
 func TestSolR26QuestionReleasesWithdrawnHold(t *testing.T) {
+	runParallel(t)
 	for _, speaker := range []int{4, 9} {
 		for _, endpoint := range []string{"speech_final", "utterance_end", "turn_timer"} {
 			t.Run(fmt.Sprintf("speaker%d/%s", speaker, endpoint), func(t *testing.T) {
@@ -56,6 +57,7 @@ func TestSolR26QuestionReleasesWithdrawnHold(t *testing.T) {
 }
 
 func TestSolR26ExpiryQuestionLinearization(t *testing.T) {
+	runParallel(t)
 	for _, order := range []string{"question_first", "expiry_first", "concurrent"} {
 		t.Run(order, func(t *testing.T) {
 			for range 32 {
@@ -123,6 +125,7 @@ func TestSolR26ExpiryQuestionLinearization(t *testing.T) {
 }
 
 func TestSolR26WithdrawalSpeakerAndAsker(t *testing.T) {
+	runParallel(t)
 	for _, speaker := range []int{4, 9} {
 		t.Run(fmt.Sprintf("corrected_final_speaker%d", speaker), func(t *testing.T) {
 			c := newFakeConcierge()
@@ -168,6 +171,7 @@ func TestSolR26WithdrawalSpeakerAndAsker(t *testing.T) {
 }
 
 func TestSolR26WithdrawalRetainsFinalizedAsker(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.hold = true
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.TurnWait = time.Hour })
@@ -199,6 +203,7 @@ func TestSolR26WithdrawalRetainsFinalizedAsker(t *testing.T) {
 }
 
 func TestSolR26StopDuringWithdrawnHold(t *testing.T) {
+	runParallel(t)
 	for _, kind := range []string{"interim_stop", "final_stop", "button", "gate"} {
 		t.Run(kind, func(t *testing.T) {
 			r, c, sess, ex := r25WithdrawnHold(t)

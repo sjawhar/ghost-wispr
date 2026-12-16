@@ -32,6 +32,7 @@ func reviewWait(t *testing.T, ch <-chan struct{}, what string) {
 }
 
 func TestReviewDelayedSpeakerEnd(t *testing.T) {
+	runParallel(t)
 	for _, delayed := range []bool{false, true} {
 		for _, end := range []string{"stop", "never mind", "voice off", "vendor error", "vendor end", "delete session", "barge-in"} {
 			t.Run(fmt.Sprintf("delayed=%v/%s", delayed, end), func(t *testing.T) {
@@ -84,6 +85,7 @@ func TestReviewDelayedSpeakerEnd(t *testing.T) {
 }
 
 func TestReviewPreviousSpeechIsNotNewExchangeSpoken(t *testing.T) {
+	runParallel(t)
 	var g *heldReports
 	var release func()
 	r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) { g, release = reviewGate(t, cfg, r) })

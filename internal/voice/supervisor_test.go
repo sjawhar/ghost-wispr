@@ -17,6 +17,7 @@ const stopBound = 100 * time.Millisecond
 // session open, the chime playing or the Concierge's calls running for more
 // than 100 ms.
 func TestSupervisorClosesOnEveryStopEvent(t *testing.T) {
+	runParallel(t)
 	stops := map[string]func(r *rig){
 		// A pause and a light hold both close the capture gate; the cmd tests
 		// prove each reaches GateClosed (TestAPauseStopsTheVoiceThroughTheGate).
@@ -64,6 +65,7 @@ func TestSupervisorClosesOnEveryStopEvent(t *testing.T) {
 // TestAStopEndsTheTapStream fails if the room audio of a voice that hears the
 // room keeps flowing after a stop.
 func TestAStopEndsTheTapStream(t *testing.T) {
+	runParallel(t)
 	r := newDrivingRig(t, time.Minute)
 	r.tap.SetRate(16000)
 	r.heard("Wispr, what is happening?", true, true)
@@ -82,6 +84,7 @@ func TestAStopEndsTheTapStream(t *testing.T) {
 // TestSupervisorWakeDroppedFromFinalize fails if a transcript that is a
 // Finalize reply, the words a pause flushed, opens an exchange.
 func TestSupervisorWakeDroppedFromFinalize(t *testing.T) {
+	runParallel(t)
 	assertWakeDropped(t, func(tr *Transcript) { tr.FromFinalize = true })
 }
 
@@ -89,6 +92,7 @@ func TestSupervisorWakeDroppedFromFinalize(t *testing.T) {
 // while the gate was closed, or carries the gate's closings count from before
 // the latest closing, opens an exchange.
 func TestSupervisorWakeDroppedAfterAClosing(t *testing.T) {
+	runParallel(t)
 	cases := map[string]func(tr *Transcript){
 		"gate closed":    func(tr *Transcript) { tr.GateOpen = false },
 		"older closings": func(tr *Transcript) { tr.Closings = 0 },
@@ -115,6 +119,7 @@ func assertWakeDropped(t *testing.T, change func(tr *Transcript)) {
 // voice, or the asker's words after the wake phrase reach the Concierge
 // before Deepgram marks the turn final, or its answer is not spoken.
 func TestAnswersStartAtEndOfTurn(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("INFRA-1 is in review since this morning.")
 	r := newRig(t, c)
 
@@ -151,6 +156,7 @@ func TestAnswersStartAtEndOfTurn(t *testing.T) {
 // TestSupervisorExchangeEndsWithNoWordAfterWake fails if an exchange opened on
 // "Wispr." alone stays open with nobody asking anything.
 func TestSupervisorExchangeEndsWithNoWordAfterWake(t *testing.T) {
+	runParallel(t)
 	r := newRig(t, newFakeConcierge("fact"))
 	r.heard("Wispr.", true, true)
 	sess := r.waitSession()
@@ -163,6 +169,7 @@ func TestSupervisorExchangeEndsWithNoWordAfterWake(t *testing.T) {
 // TestAWakeWaitsForTheQuestionInTheNextUtterance fails if "Wispr." followed
 // by the question as its own utterance does not reach the Concierge.
 func TestAWakeWaitsForTheQuestionInTheNextUtterance(t *testing.T) {
+	runParallel(t)
 	r := newRig(t, newFakeConcierge("fact"))
 	r.heard("Wispr.", true, true)
 	r.waitSession()
@@ -176,6 +183,7 @@ func TestAWakeWaitsForTheQuestionInTheNextUtterance(t *testing.T) {
 // other while the voice speaks do not stop it, or if a backchannel alone, or
 // one word, does.
 func TestBargeIn(t *testing.T) {
+	runParallel(t)
 	cases := []struct {
 		heard string
 		stops bool
@@ -210,6 +218,7 @@ func TestBargeIn(t *testing.T) {
 // TestWordsFarApartAreNotABargeIn fails if two words more than 0.5 s apart
 // stop the voice.
 func TestWordsFarApartAreNotABargeIn(t *testing.T) {
+	runParallel(t)
 	fc := newFakeConcierge("INFRA-1 is in review.")
 	fc.hold = true
 	r := newRig(t, fc)
@@ -225,6 +234,7 @@ func TestWordsFarApartAreNotABargeIn(t *testing.T) {
 // TestOwnWordsDoNotStop fails if Wispr's own words, heard back while it
 // speaks, stop it or open an exchange; "Wispr, stop" still stops it.
 func TestOwnWordsDoNotStop(t *testing.T) {
+	runParallel(t)
 	fc := newFakeConcierge("Wispr here: the voice issue is in review since this morning.")
 	fc.hold = true
 	r := newRig(t, fc)
@@ -247,6 +257,7 @@ func TestOwnWordsDoNotStop(t *testing.T) {
 // lands with no stop since its question does not chime, then speak once the
 // room has been silent, or speaks while the light is not red.
 func TestHeldAnswerSpeaksAfterSilenceWhileRed(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("I asked the holder.")
 	r := newRig(t, c)
 	sess := r.ask("what is happening?")
@@ -279,6 +290,7 @@ func TestHeldAnswerSpeaksAfterSilenceWhileRed(t *testing.T) {
 // question a stop came after speaks by itself, or does not speak on "Wispr,
 // go ahead" while red.
 func TestAnswerAfterAStopWaitsForAnInvitation(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("I asked the holder.")
 	c.hold = true
 	r := newRig(t, c)
@@ -305,6 +317,7 @@ func TestAnswerAfterAStopWaitsForAnInvitation(t *testing.T) {
 // TestGoAheadWhileNotRedSpeaksNothing fails if an invitation heard while the
 // light is not red speaks a held answer.
 func TestGoAheadWhileNotRedSpeaksNothing(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.hold = true
 	r := newRig(t, c)
@@ -320,6 +333,7 @@ func TestGoAheadWhileNotRedSpeaksNothing(t *testing.T) {
 // TestTheFloorQueuesOtherSpeech fails if WithFloor does not hold other speech
 // while an exchange holds the floor, or does not let it go after.
 func TestTheFloorQueuesOtherSpeech(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("fact")
 	r := newRig(t, c)
 	if err := r.s.WithFloor(t.Context(), func() {}); err != nil {
@@ -348,6 +362,7 @@ func TestTheFloorQueuesOtherSpeech(t *testing.T) {
 // TestAWakePreemptsOtherSpeech fails if a wake leaves other speech (POST
 // /api/tts/speak) playing on the voice input.
 func TestAWakePreemptsOtherSpeech(t *testing.T) {
+	runParallel(t)
 	r := newRig(t, newFakeConcierge("fact"))
 	pb := r.speaker.Begin(audio.InputVoice, nil)
 	if err := pb.Write(t.Context(), make([]byte, 960), audio.AudioFormat{SampleRate: 24000, Channels: 1}); err != nil {

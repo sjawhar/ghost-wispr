@@ -18,6 +18,7 @@ import (
 // exchange stays open once its exchange ended with nothing pending, or closes
 // while something is.
 func TestAPerExchangeSessionClosesWhenNothingIsPending(t *testing.T) {
+	runParallel(t)
 	t.Run("nothing pending", func(t *testing.T) {
 		r := newLoopRig(t, false, nil)
 		c := r.wake("what is happening?")
@@ -42,6 +43,7 @@ func TestAPerExchangeSessionClosesWhenNothingIsPending(t *testing.T) {
 // TestAnAnswerAfterACallPastTheExchangeIsHeld fails if an answer the voice
 // gives after a call that was answered past its exchange's end plays.
 func TestAnAnswerAfterACallPastTheExchangeIsHeld(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, false, nil)
 	r.tools.hold = true
 	c := r.wake("what is happening with INFRA-1027?")
@@ -69,6 +71,7 @@ func TestAnAnswerAfterACallPastTheExchangeIsHeld(t *testing.T) {
 // TestAWakeInsideAnExchangeOpensNoSecondSession fails if a wake heard while an
 // exchange is open opens another session rather than continuing it.
 func TestAWakeInsideAnExchangeOpensNoSecondSession(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -90,6 +93,7 @@ func TestAWakeInsideAnExchangeOpensNoSecondSession(t *testing.T) {
 // exchange whose exchange ended plays its late answer while a newer exchange,
 // on a session of its own, is open.
 func TestAnEndedExchangesLateAnswerNeverPlaysOverANewerOne(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, false, nil)
 	first := r.wake("what is happening?")
 	first.setPending(1)
@@ -117,6 +121,7 @@ func TestAnEndedExchangesLateAnswerNeverPlaysOverANewerOne(t *testing.T) {
 // if a kept session's answer to a call of an ended exchange is sent while a
 // newer exchange is open, or not sent once it ended, or plays then.
 func TestAKeptSessionHoldsBackAnEndedExchangesAnswerWhileANewerOneIsOpen(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	r.tools.hold = true
 	c := r.wake("what is happening with INFRA-1027?")
@@ -154,6 +159,7 @@ func TestAKeptSessionHoldsBackAnEndedExchangesAnswerWhileANewerOneIsOpen(t *test
 // open more than 2 minutes after its exchange ended, or its pending call's row
 // reads anything but dropped there, or a cancelled row changes.
 func TestAPendingCallAtTheCapReadsDropped(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, false, nil)
 	r.tools.hold = true
 	c := r.wake("what is happening?")
@@ -297,6 +303,7 @@ func deleteRows(t *testing.T, del func(r *loopRig)) {
 // any of the deleted meeting's words in the saved conversation, the recent
 // text or a session that holds them.
 func TestASegmentDeleteDropsTheSavedConversation(t *testing.T) {
+	runParallel(t)
 	deleteRows(t, func(r *loopRig) { r.l.SegmentsDeleted("sess-1") })
 	// A call still pending when a delete closes its session is refused,
 	// and its row says so.
@@ -323,6 +330,7 @@ func TestASegmentDeleteDropsTheSavedConversation(t *testing.T) {
 // TestASessionDeleteDropsWhatTheLoopHoldsOfIt fails if a session delete leaves
 // any of its words in the loop, or a later call of it runs or is recorded.
 func TestASessionDeleteDropsWhatTheLoopHoldsOfIt(t *testing.T) {
+	runParallel(t)
 	deleteRows(t, func(r *loopRig) { r.l.SessionsDeleted([]string{"sess-1"}) })
 	t.Run("a later call of a deleted session's exchange", func(t *testing.T) {
 		r := newLoopRig(t, false, nil)
@@ -351,6 +359,7 @@ func TestASessionDeleteDropsWhatTheLoopHoldsOfIt(t *testing.T) {
 // record refuses it, as no segment delete could find it. The voice's speech
 // plays either way.
 func TestASaidRowCarriesItsExchangesHeardSpan(t *testing.T) {
+	runParallel(t)
 	t.Run("the exchange's span", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		tr := r.result("Wispr, what is happening?", true)
@@ -385,6 +394,7 @@ func TestASaidRowCarriesItsExchangesHeardSpan(t *testing.T) {
 // turned off leaves the session open or the voice playing, or a wake opens
 // one, or the voice turned on again does not open one at the next wake.
 func TestTurningTheVoiceOffClosesTheSessionAndHearsNoWake(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		for _, hook := range []bool{true, false} {
 			name := lc.name + ", the settings hook"
@@ -422,6 +432,7 @@ func TestTurningTheVoiceOffClosesTheSessionAndHearsNoWake(t *testing.T) {
 }
 
 func TestSaidFragmentsMakeOneRowPerSpeech(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -449,6 +460,7 @@ func TestSaidFragmentsMakeOneRowPerSpeech(t *testing.T) {
 }
 
 func TestPendingSaidFlushesAtCloseBoundaries(t *testing.T) {
+	runParallel(t)
 	for _, boundary := range []struct {
 		name string
 		end  func(*loopRig, *fakeTalk)
@@ -478,6 +490,7 @@ func TestPendingSaidFlushesAtCloseBoundaries(t *testing.T) {
 }
 
 func TestDeletesClearPendingSaid(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		for _, del := range []struct {
 			name string
@@ -517,6 +530,7 @@ func drainRecord(t *testing.T, r *loopRig) {
 }
 
 func TestPendingSaidKeepsSpeechOwnersAndExchangesSeparate(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	c := r.wake("what is happening?")
 	c.send(TalkEvent{Kind: Said, Speech: 0, Text: "First "})
@@ -549,6 +563,7 @@ func TestPendingSaidKeepsSpeechOwnersAndExchangesSeparate(t *testing.T) {
 // An audio end is not a transcript end: holds cut playback before the vendor
 // finishes Said, and the same owner can receive text even after the exchange.
 func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -614,6 +629,7 @@ func TestHeldAndLateSaidKeepsOneRowPerOwner(t *testing.T) {
 // shutdown inside that wait loses them, or if a session deleted inside it
 // still has them written.
 func TestLateSaidStillSettlingIsWrittenOrDropped(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name string
 		end  func(*testing.T, *loopRig)
@@ -652,6 +668,7 @@ func TestLateSaidStillSettlingIsWrittenOrDropped(t *testing.T) {
 }
 
 func TestWhitespaceOnlySaidWritesNoRow(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	c := r.wake("what is happening?")
 	c.send(TalkEvent{Kind: Said, Speech: 11, Text: " \t"})

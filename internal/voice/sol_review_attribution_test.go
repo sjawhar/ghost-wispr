@@ -10,6 +10,7 @@ import (
 // its echo can still be heard, so a matching call or command can be ignored
 // too. This is the measured, documented limit; unrelated commands still run.
 func TestSolReviewAcceptedAttributionAffectsWakeCommands(t *testing.T) {
+	runParallel(t)
 	for _, collision := range []bool{false, true} {
 		name := "unrelated own words control"
 		if collision {

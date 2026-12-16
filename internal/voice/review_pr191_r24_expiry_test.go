@@ -11,6 +11,7 @@ import (
 )
 
 func TestSol191R24ExactVoiceAskExpiry(t *testing.T) {
+	runParallel(t)
 	for _, age := range []time.Duration{2*time.Minute - time.Nanosecond, 2 * time.Minute, 2*time.Minute + time.Nanosecond} {
 		t.Run(age.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -37,6 +38,7 @@ func TestSol191R24ExactVoiceAskExpiry(t *testing.T) {
 }
 
 func TestSol191R24ConciergeAskIsNotVoiceExpiry(t *testing.T) {
+	runParallel(t)
 	synctest.Test(t, func(t *testing.T) {
 		s := &Supervisor{}
 		ex := &exchange{askedBack: true, voiceAsked: false}

@@ -10,6 +10,7 @@ import (
 )
 
 func TestQueuedFunctionAnswerRemainsCancellable(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)

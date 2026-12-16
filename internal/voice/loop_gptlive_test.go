@@ -585,6 +585,7 @@ func hasMarker(samples []int16, base int16) bool {
 // session.input, or if a later wake opens another session instead of
 // unmuting the one it has.
 func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
+	voice.RunParallel(t)
 	r := newLiveRig(t, nil)
 	r.hear("RECENT-MARK the budget is due.")
 	r.clock.Advance(30 * time.Second)
@@ -625,6 +626,7 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 // (session.input_audio.mute) 10 s after its last word with no room speech,
 // or is muted sooner.
 func TestQuietMutesInput(t *testing.T) {
+	voice.RunParallel(t)
 	r := newLiveRig(t, nil)
 	c := r.wake("what is happening?")
 	c.answer(t, "It is in review.")
@@ -638,6 +640,7 @@ func TestQuietMutesInput(t *testing.T) {
 // wake and the words after it, said before their transcript came, does not
 // reach GPT-Live's server, or if audio from before the wake word does.
 func TestTheFirstWordsAfterTheWakeReachTheSession(t *testing.T) {
+	voice.RunParallel(t)
 	r := newLiveRig(t, nil)
 	r.writeTap(voice.TapRate, 10000) // before the wake word
 	r.writeTap(voice.TapRate, 20000) // the wake and the question, before their transcript
@@ -656,6 +659,7 @@ func TestTheFirstWordsAfterTheWakeReachTheSession(t *testing.T) {
 // 7.4 s after GPT-Live's last word, does not reach its server, or a call's
 // heard text, or if the input mutes 9 s after it.
 func TestAFollowUp7sAfterWisprIsHeard(t *testing.T) {
+	voice.RunParallel(t)
 	r := newLiveRig(t, nil)
 	c := r.wake("what is happening?")
 	c.answer(t, "It is in review.")
@@ -696,6 +700,7 @@ func inputStaysOpen(t *testing.T, r *liveRig) string {
 // it speaks, however long. Its control mutes the input as each speech starts:
 // the check must name that mute.
 func TestInputStaysOpenWhileWisprSpeaks(t *testing.T) {
+	voice.RunParallel(t)
 	if got := inputStaysOpen(t, newLiveRig(t, nil)); got != "" {
 		t.Fatal(got)
 	}
@@ -741,6 +746,7 @@ func droppedOutsideTheExchange(t *testing.T, r *liveRig) string {
 // TestSpeechOutsideAnExchangeIsDroppedAndHeld checks the held record as well
 // as the audio gate. The control ignores HoldAudio and must name the leak.
 func TestSpeechOutsideAnExchangeIsDroppedAndHeld(t *testing.T) {
+	voice.RunParallel(t)
 	rec := &liveHeldRecord{}
 	r := newLiveRig(t, func(r *liveRig) { r.rec = rec })
 	if got := droppedOutsideTheExchange(t, r); got != "" {
@@ -760,6 +766,7 @@ func TestSpeechOutsideAnExchangeIsDroppedAndHeld(t *testing.T) {
 // session, muted for 2 minutes with nothing pending or playing, stays open,
 // closes sooner, or loses its conversation.
 func TestAnIdleSessionClosesAndItsConversationIsSaved(t *testing.T) {
+	voice.RunParallel(t)
 	r := newLiveRig(t, nil)
 	c := r.wake("what is happening?")
 	c.InputTranscript("SAVED-1 what is happening?")
@@ -781,6 +788,7 @@ func TestAnIdleSessionClosesAndItsConversationIsSaved(t *testing.T) {
 // session, or if a turn or recent word of an ended recorder session reaches a
 // later one.
 func TestTheNextSessionStartsFromTheSavedConversation(t *testing.T) {
+	voice.RunParallel(t)
 	t.Run("the same recorder session", func(t *testing.T) {
 		r := newLiveRig(t, nil)
 		r.hear("RECENT-MARK the budget is due.")
@@ -817,6 +825,7 @@ func TestTheNextSessionStartsFromTheSavedConversation(t *testing.T) {
 // OpenAI ended (session.closed, or a lost connection) is not opened again at
 // the next wake, seeded from its saved conversation.
 func TestAnExpiredSessionIsReopenedFromTheSave(t *testing.T) {
+	voice.RunParallel(t)
 	for _, during := range []bool{false, true} {
 		for _, end := range []struct {
 			name string
@@ -853,6 +862,7 @@ func TestAnExpiredSessionIsReopenedFromTheSave(t *testing.T) {
 // was answered while GPT-Live's acknowledgement still played, and its answer
 // has not come.
 func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
+	voice.RunParallel(t)
 	r := newLiveRig(t, nil)
 	c := r.wake("what is happening with INFRA-1027?")
 	c.DelegationCreated("d1", "r1")
@@ -887,6 +897,7 @@ func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
 // speech playing, its running call's context alive, or a call answered after
 // it, or writes no stop line.
 func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
+	voice.RunParallel(t)
 	for _, ev := range []struct {
 		name string
 		do   func(*liveRig)
@@ -927,14 +938,17 @@ func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 }
 
 func TestGPTLiveBackendErrorPlaysExactlyOneChime(t *testing.T) {
+	voice.RunParallel(t)
 	backendErrorChimes(t, false)
 }
 
 func TestGPTLiveTerminalErrorBetweenExchangesStaysSilent(t *testing.T) {
+	voice.RunParallel(t)
 	backendErrorChimes(t, true)
 }
 
 func TestGPTLiveCloseBetweenExchangesStaysSilent(t *testing.T) {
+	voice.RunParallel(t)
 	for _, tc := range []struct {
 		name string
 		end  func(*liveConn)

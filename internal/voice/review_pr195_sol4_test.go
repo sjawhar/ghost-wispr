@@ -24,6 +24,7 @@ import (
 // or only its end after it; the policy case's audio goes on past the
 // answer, which may have been the answer, and gets no sound.
 func TestSolRecheck195AudioBeforeAnswerReportedLate(t *testing.T) {
+	runParallel(t)
 	for _, phase := range []string{"all reported before the answer control", "only the end reported late control", "start and end reported late", "the acknowledgement goes on past the answer"} {
 		t.Run(phase, func(t *testing.T) {
 			r, sess, log := review195Driver(t, newFakeConcierge("ABC-12 is in review."))

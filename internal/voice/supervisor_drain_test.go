@@ -23,6 +23,7 @@ func chimeFrames(pcm []byte) int { return (len(pcm) + 959) / 960 }
 // past any fixed allowance), is forgotten as played: the last hand coming
 // down must cut it. A hand still up keeps it: the control.
 func TestANotificationKeepsItsOwnersUntilItDrains(t *testing.T) {
+	runParallel(t)
 	for _, lowered := range []bool{false, true} {
 		t.Run(map[bool]string{false: "the hand still up", true: "the last hand lowered"}[lowered], func(t *testing.T) {
 			r, _, _ := newHandsWaitingRig(t)
@@ -59,6 +60,7 @@ func TestANotificationKeepsItsOwnersUntilItDrains(t *testing.T) {
 // gets a sound of its own begun on top of it. Its own sound plays once the
 // first has played out.
 func TestASoundWaitsForTheOneStillPlaying(t *testing.T) {
+	runParallel(t)
 	r, _, _ := newHandsWaitingRig(t)
 	r.speaker.holdDrain(audio.InputChime)
 	if err := r.s.RaiseHand(testHand("h1", "ABC-12", time.Minute)); err != nil {
@@ -93,6 +95,7 @@ func TestASoundWaitsForTheOneStillPlaying(t *testing.T) {
 // meeting, held up before its first frame, plays once the recorder ended
 // that meeting. A live meeting's error sound plays: the control.
 func TestAMeetingErrorSoundReadsItsMeeting(t *testing.T) {
+	runParallel(t)
 	for _, ended := range []bool{false, true} {
 		t.Run(map[bool]string{false: "the meeting records on", true: "the recorder ended the meeting"}[ended], func(t *testing.T) {
 			meeting, end := context.WithCancel(context.Background())
@@ -134,6 +137,7 @@ func chimeGen(r *rig) int {
 // played out and cuts what is still queued of it when the meeting ends. A
 // live meeting's error sound plays out: the control.
 func TestAQueuedErrorSoundEndsWithItsMeeting(t *testing.T) {
+	runParallel(t)
 	for _, ended := range []bool{false, true} {
 		t.Run(map[bool]string{false: "the meeting records on", true: "the recorder ended the meeting"}[ended], func(t *testing.T) {
 			meeting, end := context.WithCancel(context.Background())
@@ -165,6 +169,7 @@ func TestAQueuedErrorSoundEndsWithItsMeeting(t *testing.T) {
 // input again once its producer learns the meeting ended: a sound begun after
 // the first cut is a newer one, and plays on.
 func TestAnErrorSoundsCutSparesANewerSound(t *testing.T) {
+	runParallel(t)
 	old, endOld := context.WithCancel(context.Background())
 	defer endOld()
 	recording, endRecording := context.WithCancel(context.Background())
@@ -227,6 +232,7 @@ func (g *beginGate) Begin(input string, owner any) Playback {
 // its meeting's end. With no stop before it, the sound is cut at the meeting's
 // end: the control.
 func TestAnErrorSoundBegunAfterACutEndsWithItsMeeting(t *testing.T) {
+	runParallel(t)
 	for _, stopFirst := range []bool{false, true} {
 		t.Run(map[bool]string{false: "no stop before it begins", true: "a stop before it begins"}[stopFirst], func(t *testing.T) {
 			meeting, end := context.WithCancel(context.Background())

@@ -1137,6 +1137,7 @@ func never(t *testing.T, what string, d time.Duration, cond func() bool) {
 // that let a late delivery pass); a FlushSpeech still delivers the held
 // event.
 func TestHoldEventsStopsTheFakeSpeakersOwnDelivery(t *testing.T) {
+	runParallel(t)
 	s := newFakeSpeaker()
 	var mu sync.Mutex
 	var got []string
@@ -1187,7 +1188,9 @@ func TestHoldEventsStopsTheFakeSpeakersOwnDelivery(t *testing.T) {
 // stale answer (Sol's review of #133 at 4238ad3 found the barrier test alone
 // blind to that order). The test waits until the delivery's goroutine is
 // seen blocked in deliver on a mutex; a stack that never shows it is a
-// failed control, not a pass.
+// failed control, not a pass. It reads the whole dump of every goroutine
+// (allStacks): the dump passed a 1 MiB buffer in a -count=20 run of the
+// package, and the test failed as cut short.
 func TestAHoldAfterTheDeliveryWaitsOnItsLockHoldsTheEvent(t *testing.T) {
 	s := newFakeSpeaker()
 	var mu sync.Mutex
@@ -1217,12 +1220,7 @@ func TestAHoldAfterTheDeliveryWaitsOnItsLockHoldsTheEvent(t *testing.T) {
 	}
 	letGo()
 	eventually(t, "the speaker's own delivery to wait on deliverMu", func() bool {
-		buf := make([]byte, 1<<20)
-		n := runtime.Stack(buf, true)
-		if n == len(buf) {
-			t.Fatal("control: the goroutine stacks were cut short")
-		}
-		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		for _, g := range strings.Split(allStacks(), "\n\n") {
 			if strings.Contains(g, "(*fakeSpeaker).deliver(") && strings.Contains(g, "SemacquireMutex") {
 				return true
 			}
@@ -1244,5 +1242,18 @@ func TestAHoldAfterTheDeliveryWaitsOnItsLockHoldsTheEvent(t *testing.T) {
 	s.FlushSpeech()
 	if !delivered() {
 		t.Fatal("control: FlushSpeech did not deliver the held event")
+	}
+}
+
+// allStacks is the stack of every goroutine, whole: runtime.Stack cuts the
+// dump at its buffer's end, so a dump that fills it is read again into one
+// twice as large.
+func allStacks() string {
+	buf := make([]byte, 1<<20)
+	for {
+		if n := runtime.Stack(buf, true); n < len(buf) {
+			return string(buf[:n])
+		}
+		buf = make([]byte, 2*len(buf))
 	}
 }

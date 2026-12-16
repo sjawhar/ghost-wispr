@@ -425,6 +425,7 @@ func TestEveryEndAfterADrivingVoiceSpokeReportsItSpokenOnce(t *testing.T) {
 // a speech that played to its end before a barge-in came, with the speaker's
 // report of that end held past the barge-in (review 6005017841 of #143).
 func TestADrivingVoiceThatDidNotFinishIsNotReportedSpoken(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		speak func(t *testing.T, r *rig, sess *fakeSession, reports *heldReports)
@@ -488,6 +489,7 @@ func TestADrivingVoiceThatDidNotFinishIsNotReportedSpoken(t *testing.T) {
 // whose playback started it (audio.SpeechEvent.Owner), and this one's no
 // exchange's. From review 6005017841 of #143.
 func TestASpeechFromBeforeAnExchangeIsNotItsSpoken(t *testing.T) {
+	runParallel(t)
 	var reports *heldReports
 	r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 		reports = holdReports(t, cfg, r)
@@ -520,6 +522,7 @@ func TestASpeechFromBeforeAnExchangeIsNotItsSpoken(t *testing.T) {
 // playback is no exchange's (audio.SpeechEvent.Owner). From review
 // 6005654289 of #143.
 func TestASpeechAfterAnExchangeEndedIsNotItsSpoken(t *testing.T) {
+	runParallel(t)
 	var reports *heldReports
 	r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 		reports = holdReports(t, cfg, r)
@@ -556,6 +559,7 @@ func TestASpeechAfterAnExchangeEndedIsNotItsSpoken(t *testing.T) {
 // speech (audio.SpeechEvent.Owner). The control delivers the reports while
 // the next exchange still holds the floor. From review 6006375691 of #143.
 func TestASpeechIsItsExchangesThoughLaterExchangesEnded(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		later int  // exchanges opened after the first was stopped

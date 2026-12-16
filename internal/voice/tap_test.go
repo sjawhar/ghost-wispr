@@ -22,6 +22,7 @@ func pcmBytes(n int, base int16) []byte {
 // TestTapPassesNothingWithoutAnExchange fails if the tap delivers audio
 // while no exchange has it open.
 func TestTapPassesNothingWithoutAnExchange(t *testing.T) {
+	runParallel(t)
 	tap := NewTap()
 	tap.SetRate(16000)
 	if _, err := tap.Write(pcmBytes(4000, 0)); err != nil {
@@ -52,6 +53,7 @@ func TestTapPassesNothingWithoutAnExchange(t *testing.T) {
 // TestTapNeverBlocksTheGate fails if a full tap blocks the capture gate's
 // writer, or drops without counting.
 func TestTapNeverBlocksTheGate(t *testing.T) {
+	runParallel(t)
 	tap := NewTap()
 	tap.SetRate(16000)
 	tap.Open(0) // nobody reads
@@ -79,6 +81,7 @@ func TestTapNeverBlocksTheGate(t *testing.T) {
 // mono PCM16 in the microphone's 250 ms buffers, from a microphone at a
 // fallback rate too.
 func TestTapFormat(t *testing.T) {
+	runParallel(t)
 	tap := NewTap()
 	tap.SetRate(48000)
 	frames := tap.Open(0)
@@ -94,6 +97,7 @@ func TestTapFormat(t *testing.T) {
 // TestTapReplayStartsNoEarlierThanAsked fails if Open replays more of the
 // ring than asked, or more than 2 s.
 func TestTapReplayStartsNoEarlierThanAsked(t *testing.T) {
+	runParallel(t)
 	tap := NewTap()
 	tap.SetRate(16000)
 	for i := range 12 { // 3 s, each buffer marked by its first sample
@@ -134,6 +138,7 @@ func TestTapReplayStartsNoEarlierThanAsked(t *testing.T) {
 // TestTapResetEmptiesTheRing fails if audio from before a gate closing can
 // be replayed after it.
 func TestTapResetEmptiesTheRing(t *testing.T) {
+	runParallel(t)
 	tap := NewTap()
 	tap.SetRate(16000)
 	if _, err := tap.Write(pcmBytes(16000, 0)); err != nil {

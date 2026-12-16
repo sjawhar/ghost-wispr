@@ -41,6 +41,7 @@ func reviewQueueEndedOwner(t *testing.T, out *audio.Output) weak.Pointer[exchang
 // held (heldBy), which a Cancel does not clear, so the idle close must clear
 // them in both cases.
 func TestReviewRound8OwnerLifetimeAfterIdle(t *testing.T) {
+	runParallel(t)
 	for _, cancel := range []bool{true, false} {
 		t.Run(fmt.Sprintf("cancel_after_idle=%v", cancel), func(t *testing.T) {
 			closed := make(chan struct{})

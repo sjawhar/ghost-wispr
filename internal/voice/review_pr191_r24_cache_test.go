@@ -117,6 +117,7 @@ func solR24WantChanged(t *testing.T, room *RoomView) {
 }
 
 func TestSolR24CacheInstrumentControls(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		input, rest string
 		taken       bool
@@ -133,6 +134,7 @@ func TestSolR24CacheInstrumentControls(t *testing.T) {
 }
 
 func TestSolR24CacheFinalAndInterimReplacement(t *testing.T) {
+	runParallel(t)
 	r, sess, p := solR24OpenCache(t, "quote \"alpha", false, nil)
 	initial := solR24StableRoom(t, sess, p, "quote \"alpha", "quote \"alpha", []string{"Wispr, quote \"alpha"})
 	for _, tc := range []struct {
@@ -173,6 +175,7 @@ func TestSolR24CacheFinalAndInterimReplacement(t *testing.T) {
 }
 
 func TestSolR24CacheClaimAnsweredAndLateQuote(t *testing.T) {
+	runParallel(t)
 	for _, mode := range []string{"unsent", "claim", "answered"} {
 		t.Run(mode, func(t *testing.T) {
 			r, sess, p := solR24OpenCache(t, "quote \"alpha", true, nil)
@@ -244,6 +247,7 @@ func TestSolR24CacheClaimAnsweredAndLateQuote(t *testing.T) {
 }
 
 func TestSolR24CacheLateFinalBornAnswered(t *testing.T) {
+	runParallel(t)
 	r, sess, p := solR24OpenCache(t, "original request", false, nil)
 	solR24StableRoom(t, sess, p, "original request", "original request", []string{"Wispr, original request"})
 	answered := time.Now()
@@ -265,6 +269,7 @@ func TestSolR24CacheLateFinalBornAnswered(t *testing.T) {
 }
 
 func TestSolR24CacheRecentExpiryAndDeletion(t *testing.T) {
+	runParallel(t)
 	r, sess, p := solR24OpenCache(t, "old retained request", false, nil)
 	r.heard("fresh retained request", true, false)
 	beforeAge := solR24StableRoom(t, sess, p, "old retained request fresh retained request", "old retained request fresh retained request", []string{"Wispr, old retained request", "fresh retained request"})
@@ -291,6 +296,7 @@ func TestSolR24CacheRecentExpiryAndDeletion(t *testing.T) {
 }
 
 func TestSolR24CacheProjectKeysAndNameMode(t *testing.T) {
+	runParallel(t)
 	var keysMu sync.Mutex
 	keys := []string{"OPS"}
 	r, sess, p := solR24OpenCache(t, "status of infra forty five ninety two?", false, func(cfg *SupervisorConfig) {
@@ -339,6 +345,7 @@ func TestSolR24CacheProjectKeysAndNameMode(t *testing.T) {
 }
 
 func TestSolR24CacheEndAndFreshExchange(t *testing.T) {
+	runParallel(t)
 	for _, end := range []string{"stop", "gate"} {
 		t.Run(end, func(t *testing.T) {
 			r, old, p := solR24OpenCache(t, "quote \"alpha", false, nil)
@@ -378,6 +385,7 @@ func TestSolR24CacheEndAndFreshExchange(t *testing.T) {
 }
 
 func TestSolR24CacheOneFullParseForEachNewFinal(t *testing.T) {
+	runParallel(t)
 	r, sess, p := solR24OpenCache(t, "prefix 0", true, nil)
 	finals := []string{"prefix 0"}
 	recent := []string{"Wispr, prefix 0"}
@@ -400,6 +408,7 @@ func TestSolR24CacheOneFullParseForEachNewFinal(t *testing.T) {
 }
 
 func TestSolR24CacheNameModeAcrossCallsAndEndpoints(t *testing.T) {
+	runParallel(t)
 	r, sess, p := solR24OpenCache(t, "in for 10/27?", true, func(cfg *SupervisorConfig) {
 		cfg.ProjectKeys = func() []string { return []string{"INFRA"} }
 	})
@@ -423,6 +432,7 @@ func TestSolR24CacheNameModeAcrossCallsAndEndpoints(t *testing.T) {
 }
 
 func TestSolR24CacheNewInterimChangesPendingBackchannel(t *testing.T) {
+	runParallel(t)
 	r, sess, p := solR24OpenCache(t, "okay", true, nil)
 	first := solR24StableRoom(t, sess, p, "okay", "okay", []string{"Wispr, okay"})
 	before := p.total()

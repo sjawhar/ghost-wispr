@@ -84,6 +84,7 @@ func (q *reviewOutputReports) next(t *testing.T) audio.SpeechEvent {
 }
 
 func TestReviewDeviceStampedStartAfterLaterExchangeEnds(t *testing.T) {
+	runParallel(t)
 	for _, laterCount := range []int{0, 1, 2} {
 		laterEnd := laterCount > 0
 		t.Run(fmt.Sprintf("ended_successors=%d", laterCount), func(t *testing.T) {

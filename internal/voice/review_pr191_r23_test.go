@@ -49,6 +49,7 @@ func closedNow(sess *fakeSession) bool { _, _, closed := sess.state(); return cl
 // next finals, from other speaker numbers, within TurnWait, is the asker's
 // turn, and the Concierge gets all of it.
 func TestAPauseAfterTheNameKeepsTheCall(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("fact")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.TurnWait = time.Second })
 	sess := officeWake(t, r)
@@ -81,6 +82,7 @@ func TestAPauseAfterTheNameKeepsTheCall(t *testing.T) {
 // been is over. "Whisper networks are a problem." ends as it did
 // (TestAWakeTheFinalWithdrawsEndsTheExchange, TestAMisheardWakeReadsNothing).
 func TestAMisheardWakeStillEndsWhenNobodyAddressesWispr(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		after func(r *rig)
@@ -111,6 +113,7 @@ func TestAMisheardWakeStillEndsWhenNobodyAddressesWispr(t *testing.T) {
 // gate in the unit, not by a question mark alone. A gate that accepts an
 // imperative with none makes it the asker's turn.
 func TestTheHoldAsksTheConciergesGate(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("fact")
 	const request = "Make a dispatch issue and assign it to Raj."
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) {

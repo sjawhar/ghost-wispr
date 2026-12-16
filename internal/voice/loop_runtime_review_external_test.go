@@ -15,6 +15,7 @@ import (
 )
 
 func TestClosingDuringOpenInstallsLocalAudioHold(t *testing.T) {
+	voice.RunParallel(t)
 	for _, action := range []string{"delete", "consent", "off"} {
 		t.Run(action, func(t *testing.T) {
 			server := gptlivetest.NewServer(t)

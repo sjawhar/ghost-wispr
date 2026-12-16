@@ -33,6 +33,7 @@ func stopTimers(exs ...*exchange) {
 }
 
 func TestReviewFloorSpanBoundaries(t *testing.T) {
+	runParallel(t)
 	now := time.Now()
 	makeEx := func(id string, ended bool) *exchange {
 		return &exchange{x: Exchange{SessionID: id}, drives: true, ended: ended, notified: map[string]bool{}}
@@ -78,6 +79,7 @@ func TestReviewFloorSpanBoundaries(t *testing.T) {
 }
 
 func TestReviewFloorThirtySecondRetention(t *testing.T) {
+	runParallel(t)
 	now := time.Now()
 	for _, age := range []time.Duration{ownWordsKept - time.Nanosecond, ownWordsKept, ownWordsKept + time.Nanosecond, 10 * time.Minute} {
 		t.Run(age.String(), func(t *testing.T) {
@@ -96,6 +98,7 @@ func TestReviewFloorThirtySecondRetention(t *testing.T) {
 }
 
 func TestReviewOldStartOnOpenOrRecentlyClosedSpan(t *testing.T) {
+	runParallel(t)
 	for _, open := range []bool{false, true} {
 		t.Run(map[bool]string{false: "recently closed", true: "still open"}[open], func(t *testing.T) {
 			now := time.Now()
@@ -122,6 +125,7 @@ func TestReviewOldStartOnOpenOrRecentlyClosedSpan(t *testing.T) {
 // TestADeleteForgetsTheRecentTranscript). The control's exchange still runs,
 // and its first audio is logged.
 func TestALateStartOfAnEndedExchangeTimesNothing(t *testing.T) {
+	runParallel(t)
 	for _, ended := range []bool{false, true} {
 		t.Run(map[bool]string{false: "control: the exchange runs", true: "the exchange ended"}[ended], func(t *testing.T) {
 			var logged []string

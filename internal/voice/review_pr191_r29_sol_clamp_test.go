@@ -20,6 +20,7 @@ import (
 )
 
 func TestSolR29ClampedResultIdentityDoesNotLoseNewerQuestion(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name                string
 		chunks              int     // 250 ms capture buffers buffered

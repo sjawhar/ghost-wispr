@@ -1,4 +1,4 @@
-package main
+package tempdirtest
 
 import (
 	"errors"
@@ -60,7 +60,7 @@ func madeIn(t *testing.T, root string) []string {
 // to memory (Sol's review of #278 at bfcceebf). In the second case TMPDIR is
 // already in memory, and GOTMPDIR still on disk.
 func TestTheTestsTempDirsGoToAUsableMemoryFS(t *testing.T) {
-	runParallel(t)
+	t.Parallel()
 	for name, start := range map[string]fakeEnv{
 		"GOTMPDIR on disk":                   {"TMPDIR": "/disk/tmp", "GOTMPDIR": "/disk/gotmp"},
 		"TMPDIR in memory, GOTMPDIR on disk": {"TMPDIR": "/memory/tmp", "GOTMPDIR": "/disk/gotmp"},
@@ -93,7 +93,7 @@ func TestTheTestsTempDirsGoToAUsableMemoryFS(t *testing.T) {
 // the memory root, small and noexec, is Sol's case in the review of #278 at
 // 3449d7ef, where the removed namespace test assumed such a base was disk.
 func TestATempDirAlreadyInMemoryIsKept(t *testing.T) {
-	runParallel(t)
+	t.Parallel()
 	smallNoexec := memoryFS{tmpfs: true, free: 64 << 20}
 	for name, tc := range map[string]struct {
 		env  fakeEnv
@@ -141,7 +141,7 @@ func TestATempDirAlreadyInMemoryIsKept(t *testing.T) {
 // directory can be made: the guard then failed the package although the
 // fallback was right (Sol's review of #278 at bfcceebf).
 func TestAnUnusableMemoryFSKeepsTheDisk(t *testing.T) {
-	runParallel(t)
+	t.Parallel()
 	cases := map[string]struct {
 		fs       memoryFS
 		readOnly bool
@@ -222,7 +222,7 @@ func TestAnUnusableMemoryFSKeepsTheDisk(t *testing.T) {
 // removed the directory of a running binary in another process-id namespace
 // sharing the memory file system (Sol's review of #278 at bfcceebf).
 func TestStaleTempDirsAreRemovedByAgeAndOwnerOnly(t *testing.T) {
-	runParallel(t)
+	t.Parallel()
 	root := t.TempDir()
 	now := time.Now()
 	dirs := map[string]time.Duration{ // each directory, by how long ago it changed
@@ -258,7 +258,7 @@ func TestStaleTempDirsAreRemovedByAgeAndOwnerOnly(t *testing.T) {
 // review of #278 at e17e20d6: the guard refused /dev/shm/inherited/Test…/001
 // as not in /dev/shm/inherited/).
 func TestTheGuardChecksTheChoice(t *testing.T) {
-	runParallel(t)
+	t.Parallel()
 	probe := fakeProbe(map[string]memoryFS{"/memory": usableMemory})
 	for name, tc := range map[string]struct {
 		choice tempDirChoice
@@ -289,7 +289,7 @@ func TestTheGuardChecksTheChoice(t *testing.T) {
 // base is already in memory (kept as it is) or chosen against a disk one:
 // Sol's reproduction of #278 at e17e20d6, with the real os.MkdirTemp.
 func TestTheGuardTakesWhatMkdirTempMakesUnderABaseEndingInASeparator(t *testing.T) {
-	runParallel(t)
+	t.Parallel()
 	for name, memory := range map[string]bool{"a base in memory, kept": true, "a disk base, kept as the fallback": false} {
 		t.Run(name, func(t *testing.T) {
 			base := t.TempDir() + string(filepath.Separator)
@@ -325,7 +325,7 @@ func TestTheGuardTakesWhatMkdirTempMakesUnderABaseEndingInASeparator(t *testing.
 // keeping the disk was right (Sol's review of #278 at e17e20d6). It logs
 // which case the machine is.
 func TestTheRealMemoryFSIsChosenOnlyWhereUsable(t *testing.T) {
-	runParallel(t)
+	t.Parallel()
 	fs, err := probeMemoryFS(memoryTempRoot)
 	usable := err == nil && fs.tmpfs && fs.exec && fs.free >= memoryTempFree
 	why := fmt.Sprintf("probe: %+v, %v", fs, err)

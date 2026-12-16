@@ -55,6 +55,7 @@ func TestSolR28ShorterCorrectionWithStartDrift(t *testing.T) {
 }
 
 func TestSolR28PlainFinalWithStartDrift(t *testing.T) {
+	runParallel(t)
 	for _, delta := range []time.Duration{0, 1414020 * time.Nanosecond} {
 		t.Run(delta.String(), func(t *testing.T) {
 			r, _, _, capture := r27Open(t)
@@ -77,6 +78,7 @@ func TestSolR28PlainFinalWithStartDrift(t *testing.T) {
 }
 
 func TestSolR28TwoExplicitCalls(t *testing.T) {
+	runParallel(t)
 	for _, late := range []bool{false, true} {
 		for _, speaker := range []int{4, 9} {
 			t.Run(fmt.Sprintf("late_%v/speaker_%d", late, speaker), func(t *testing.T) {
@@ -109,6 +111,7 @@ func TestSolR28TwoExplicitCalls(t *testing.T) {
 }
 
 func TestSolR28OlderCallDuringHold(t *testing.T) {
+	runParallel(t)
 	for _, callStart := range []float64{10} {
 		t.Run(fmt.Sprint(callStart), func(t *testing.T) {
 			c := newFakeConcierge()

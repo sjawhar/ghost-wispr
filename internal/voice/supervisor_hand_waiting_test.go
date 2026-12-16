@@ -28,6 +28,7 @@ func newHandsWaitingRig(t *testing.T) (*rig, *fakeWaitingLight, *handOutcomes) {
 // its membership's end, by its expiry, or by being withdrawn; or stays off
 // while another hand is still up.
 func TestARaisedHandLightsTheWaitingLight(t *testing.T) {
+	runParallel(t)
 	t.Run("lowered", func(t *testing.T) {
 		r, light, _ := newHandsWaitingRig(t)
 		first, second := testHand("h1", "ABC-12", time.Minute), testHand("h2", "XYZ-9", time.Minute)
@@ -74,6 +75,7 @@ func TestARaisedHandLightsTheWaitingLight(t *testing.T) {
 // sound; with a held answer and a hand both waiting, it drops the answer and
 // the hand is still spoken on "Wispr, go ahead".
 func TestNeverMindLeavesHandsUp(t *testing.T) {
+	runParallel(t)
 	t.Run("a hand alone", func(t *testing.T) {
 		c := newFakeConcierge()
 		light := &fakeWaitingLight{}

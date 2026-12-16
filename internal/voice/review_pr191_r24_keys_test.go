@@ -7,6 +7,7 @@ package voice
 import "testing"
 
 func TestSol191R24KeyMemoUsesOneProjectSnapshot(t *testing.T) {
+	runParallel(t)
 	for _, change := range []bool{false, true} {
 		name := "stable_control"
 		if change {

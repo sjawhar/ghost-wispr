@@ -38,6 +38,7 @@ func (r *failedAnnouncementRecorder) MarkVoiceReplyAnnounced(id int64, at time.T
 }
 
 func TestReplyRedeliveryAfterAnnouncementClaimError(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	r.l.cfg.Recorder = &failedAnnouncementRecorder{heldRecorder: rec}
 	m := message()
@@ -61,6 +62,7 @@ func TestReplyRedeliveryAfterAnnouncementClaimError(t *testing.T) {
 }
 
 func TestReplyRedeliveryAfterRecorderErrorFollowingCommit(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
 	r.l.cfg.Recorder = &committedReplyErrorRecorder{heldRecorder: rec}

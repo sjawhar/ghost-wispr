@@ -13,6 +13,7 @@ import (
 // own turn opens with no AskerTurn, or its answer tool asks the Concierge an
 // empty question when the vendor delegates before its own transcript lands.
 func TestADriverVoiceGetsTheAskerTurnAtTheWake(t *testing.T) {
+	runParallel(t)
 	r := newDrivingRig(t, time.Minute)
 	r.heard("Wispr, what is happening with the voice issue?", true, true)
 	sess := r.waitSession()
@@ -30,6 +31,7 @@ func TestADriverVoiceGetsTheAskerTurnAtTheWake(t *testing.T) {
 // TestAHeldAnswerWhoseSpeechFailsStaysPending fails if a holder's answer that
 // the voice could not speak is dropped instead of waiting for an invitation.
 func TestAHeldAnswerWhoseSpeechFailsStaysPending(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	r.voice.failSays(errors.New("the vendor stayed silent"))
@@ -54,6 +56,7 @@ func TestAHeldAnswerWhoseSpeechFailsStaysPending(t *testing.T) {
 // A held answer has no wake turn. Its canonical pending key must reach the
 // exchange that opens to speak it, so voice B's fact audit can require it.
 func TestHeldAnswerExchangeCarriesItsCanonicalIssueKey(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	c.answers <- PendingAnswer{

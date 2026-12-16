@@ -78,6 +78,7 @@ func newLongFollowUpDrivingRig(t *testing.T) *rig {
 // was said before the voice began; none is a person talking over it. It
 // fails if any of them stops the voice.
 func TestTheQuestionsOwnWordsDoNotStopADrivingVoice(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name string
 		wake string
@@ -135,6 +136,7 @@ func TestTheQuestionsOwnWordsDoNotStopADrivingVoice(t *testing.T) {
 // their own ("Wispr." then "Wispr, what's …"). The control, words said after
 // the answer, keeps the exchange open for the vendor.
 func TestTheQuestionsLateFinalIsNoFollowUp(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name     string
 		text     string
@@ -183,6 +185,7 @@ func TestTheQuestionsLateFinalIsNoFollowUp(t *testing.T) {
 // without (Sol's review of #133 at f398ca8). The control, a follow-up said
 // after the answer, is the next turn.
 func TestTheQuestionsLateFinalAfterATextToSpeechAnswerAsksNothing(t *testing.T) {
+	runParallel(t)
 	for _, kind := range []string{"control: a new follow-up", "the late final with its wake phrase", "the late final without it"} {
 		t.Run(kind, func(t *testing.T) {
 			c := newFakeConcierge("The issue is ready.")
@@ -226,6 +229,7 @@ func TestTheQuestionsLateFinalAfterATextToSpeechAnswerAsksNothing(t *testing.T) 
 // says the same words one nanosecond later, and they stop the voice (Sol's
 // review of #133 at f398ca8 found the edge untested).
 func TestAWordAtTheVoicesFirstAudioIsNoTalkOver(t *testing.T) {
+	runParallel(t)
 	for _, delta := range []time.Duration{0, time.Nanosecond} {
 		t.Run(delta.String(), func(t *testing.T) {
 			r := newLongFollowUpDrivingRig(t)
@@ -249,6 +253,7 @@ func TestAWordAtTheVoicesFirstAudioIsNoTalkOver(t *testing.T) {
 // answered: the answer tool and the side-talk check read the turn, which must
 // be the follow-up.
 func TestALateFinalDoesNotOverwriteAFollowUp(t *testing.T) {
+	runParallel(t)
 	const followUpWords = "And who holds it?"
 	r := newLongFollowUpDrivingRig(t)
 	woke := time.Now().Add(-4 * time.Second)
@@ -280,6 +285,7 @@ func TestALateFinalDoesNotOverwriteAFollowUp(t *testing.T) {
 // its final came while the answer played. It fails if that final stops the
 // answer.
 func TestTheQuestionsOwnWordsDoNotStopTextToSpeech(t *testing.T) {
+	runParallel(t)
 	r := newRig(t, newFakeConcierge("INFRA-1027 is in review."))
 	woke := time.Now().Add(-4 * time.Second)
 	r.s.OnTranscript(timedResult("Wispr.", 192.93, true, from(woke)))
@@ -305,6 +311,7 @@ func TestTheQuestionsOwnWordsDoNotStopTextToSpeech(t *testing.T) {
 // wake word past the voice's start, and fails if that edge is not included
 // (Sol's review of #133 at ab139c8).
 func TestALateResultOfTheCallIsNoNewCall(t *testing.T) {
+	runParallel(t)
 	const call = "Wispr, what's the status of INFRA ten twenty seven?"
 	for _, voice := range []struct {
 		name string
@@ -338,6 +345,7 @@ func TestALateResultOfTheCallIsNoNewCall(t *testing.T) {
 // than a second later, stops that answer when Deepgram sends the question
 // late: it was said while the voice was silent.
 func TestAFollowUpTheVoiceAnswersAtOnceIsNoTalkOver(t *testing.T) {
+	runParallel(t)
 	r := newLongFollowUpDrivingRig(t)
 	r.heard("Wispr, what's the status of INFRA-1027?", true, true)
 	sess := r.waitSession()
@@ -367,6 +375,7 @@ func TestAFollowUpTheVoiceAnswersAtOnceIsNoTalkOver(t *testing.T) {
 // fails if the interruption's words are not the turn once it cut the voice
 // (Sol's review of #133 at aaa8e0f found the window alone checked).
 func TestTheCallsInterruptionStartsANewTurn(t *testing.T) {
+	runParallel(t)
 	const call = "Wispr, what's the status of INFRA-1027?"
 	r := newDrivingRig(t, time.Minute) // FollowUpWait 200 ms
 	said := time.Now().Add(-2 * time.Second)
@@ -418,6 +427,7 @@ func TestTheCallsInterruptionStartsANewTurn(t *testing.T) {
 //     number, and its read-ahead refused (Sol's third review);
 //   - words said once the voice spoke again begin the turn after that.
 func TestABargeInsTurnEndsWithItsUtterance(t *testing.T) {
+	runParallel(t)
 	const question = "what about the realtime voice budget"
 	for _, tc := range []struct {
 		name         string
@@ -499,6 +509,7 @@ func TestABargeInsTurnEndsWithItsUtterance(t *testing.T) {
 // window before the voice had said anything, and the exchange ended while
 // the room waited for its answer.
 func TestTheEndOfSpeechTheCallCutIsNotTheNewVoices(t *testing.T) {
+	runParallel(t)
 	r := newDrivingRig(t, time.Minute) // FollowUpWait 200 ms
 	if err := r.s.WithFloor(t.Context(), func() {
 		go func() { _ = r.speaker.Begin(audio.InputVoice, nil).Write(t.Context(), make([]byte, 960), ChimeFormat) }()
@@ -517,6 +528,7 @@ func TestTheEndOfSpeechTheCallCutIsNotTheNewVoices(t *testing.T) {
 // voice's: its end, the cut the call made, opened the follow-up window before
 // the voice had said anything, and the exchange ended.
 func TestASpeechThatStartedBeforeTheCallIsNotItsVoices(t *testing.T) {
+	runParallel(t)
 	r := newDrivingRig(t, time.Minute) // FollowUpWait 200 ms
 	earlier := time.Now()              // the other speech's first audio went to the speaker
 	time.Sleep(20 * time.Millisecond)
@@ -537,6 +549,7 @@ func TestASpeechThatStartedBeforeTheCallIsNotItsVoices(t *testing.T) {
 // review of #133 at ab139c8). The control reads the same words while the
 // voice plays, and they stop it both ways.
 func TestATalkOverReadInAPauseDoesNotStopTheVoice(t *testing.T) {
+	runParallel(t)
 	for _, pause := range []bool{false, true} {
 		t.Run(fmt.Sprintf("read in a pause %v", pause), func(t *testing.T) {
 			r := newDrivingRig(t, time.Minute) // FollowUpWait 200 ms
@@ -580,6 +593,7 @@ func TestATalkOverReadInAPauseDoesNotStopTheVoice(t *testing.T) {
 // as the voice is already quiet. The control reads it while the voice plays,
 // and it stops the voice, a barge-in with a call.
 func TestANewCallSaidOverTheVoiceIsACallWhenReadInAPause(t *testing.T) {
+	runParallel(t)
 	for _, pause := range []bool{false, true} {
 		t.Run(fmt.Sprintf("read in a pause %v", pause), func(t *testing.T) {
 			r := newLongFollowUpDrivingRig(t)
@@ -657,6 +671,7 @@ func TestAnOldEchoDoesNotStopTheVoicesNextSpeech(t *testing.T) {
 // the voice did not say, captured while it played and read in the same
 // pause: they are the asker's next turn, and close the follow-up window.
 func TestALateEchoInAPauseIsNotTheAskersTurn(t *testing.T) {
+	runParallel(t)
 	for _, own := range []bool{false, true} {
 		t.Run(fmt.Sprintf("its own words %v", own), func(t *testing.T) {
 			r := newLongFollowUpDrivingRig(t)
@@ -701,6 +716,7 @@ func TestALateEchoInAPauseIsNotTheAskersTurn(t *testing.T) {
 // delivered, and the Supervisor saw no speech (Sol's review of #133 at
 // b6eef5c). The Supervisor reads the speaker's queued events first.
 func TestATalkOverBeforeItsStartEventIsDeliveredStopsTheVoice(t *testing.T) {
+	runParallel(t)
 	r := newLongFollowUpDrivingRig(t)
 	r.heard("Wispr, what's the status of INFRA-1027?", true, true)
 	sess := r.waitSession()
@@ -722,6 +738,7 @@ func TestATalkOverBeforeItsStartEventIsDeliveredStopsTheVoice(t *testing.T) {
 // voice answered it in one speech or two (Sol's reviews of #133 at 2044b4c
 // and 51143e4: "what's the status of INFRA-1027? Who signed off?").
 func TestAFollowUpAnsweredBeforeItsTranscriptIsNoNewTurn(t *testing.T) {
+	runParallel(t)
 	for _, answer := range [][]string{{"Ada did."}, {"I will check.", "Ada did."}} {
 		t.Run(fmt.Sprintf("in %d speeches", len(answer)), func(t *testing.T) {
 			// FollowUpWait outlasts the follow-up said in it, and is shorter
@@ -770,6 +787,7 @@ func TestAFollowUpAnsweredBeforeItsTranscriptIsNoNewTurn(t *testing.T) {
 // follow-up's turn (Sol's review of #133 at 2044b4c; main joins them too).
 // The follow-up is asked without and with the wake phrase.
 func TestAnOlderFinalDoesNotJoinAFollowUpAnsweredBeforeItsTranscript(t *testing.T) {
+	runParallel(t)
 	for _, follow := range []string{"And who holds it?", "Wispr, who holds it?"} {
 		t.Run(follow, func(t *testing.T) {
 			r := newLongFollowUpDrivingRig(t)
@@ -810,6 +828,7 @@ func TestAnOlderFinalDoesNotJoinAFollowUpAnsweredBeforeItsTranscript(t *testing.
 // cuts it: its words, moved later, fall after the voice began. The move is
 // the same on the capture clock as on the socket's.
 func TestAWakeWordAFinalMovedAtTheEdgeIsNoNewCall(t *testing.T) {
+	runParallel(t)
 	r := newLongFollowUpDrivingRig(t)
 	said := time.Now()
 	r.s.OnTranscript(timedResult("Wispr.", 10, false, from(said)))
@@ -832,6 +851,7 @@ func TestAWakeWordAFinalMovedAtTheEdgeIsNoNewCall(t *testing.T) {
 // with a call. The control, the same call at another place in the stream,
 // cuts it either way.
 func TestANewCallOnANewSocketIsANewCall(t *testing.T) {
+	runParallel(t)
 	for _, at := range []float64{10, 200} {
 		t.Run(fmt.Sprintf("the new call at %v s", at), func(t *testing.T) {
 			r := newLongFollowUpDrivingRig(t)
@@ -853,6 +873,7 @@ func TestANewCallOnANewSocketIsANewCall(t *testing.T) {
 // can send the talk-over in one result with the call the voice answers, which
 // repeats the call's wake phrase.
 func TestTalkOverStillStopsTheVoice(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		tts   bool // text to speech, else a driving voice
@@ -905,6 +926,7 @@ func TestTalkOverStillStopsTheVoice(t *testing.T) {
 // when the send queue dropped audio between them (Sol's review of #133 at
 // 55bdf53). The control, the same words said 0.2 s apart, stops it.
 func TestTalkOverIsSpacedByWhenItWasSaid(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		apart time.Duration
@@ -935,6 +957,7 @@ func TestTalkOverIsSpacedByWhenItWasSaid(t *testing.T) {
 // its own (Sol's review of #133 at 55bdf53), or if an interim and the final
 // of the same one word count as two.
 func TestTalkOverSplitAcrossFinalsStopsTheVoice(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		stops bool
@@ -970,6 +993,7 @@ func TestTalkOverSplitAcrossFinalsStopsTheVoice(t *testing.T) {
 // two words 0.2 s apart did not pair when a new socket restarted Deepgram's
 // stream between their results.
 func TestTalkOverPairsByCaptureTimeAcrossResults(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		stops bool
@@ -1011,6 +1035,7 @@ func TestTalkOverPairsByCaptureTimeAcrossResults(t *testing.T) {
 // next word said over its next speech within 0.5 s (Sol's review of #133 at
 // 2f101fa): both were said while it played.
 func TestATalkOverWordWhoseFinalCameInAPausePairs(t *testing.T) {
+	runParallel(t)
 	r := newLongFollowUpDrivingRig(t)
 	r.heard("Wispr, what's the status of INFRA-1027?", true, true)
 	sess := r.waitSession()
@@ -1043,6 +1068,7 @@ func TestATalkOverWordWhoseFinalCameInAPausePairs(t *testing.T) {
 // control fails if the words of an interruption that cut the voice then cut
 // the voice's next speech, which answers them.
 func TestTalkOverCountsAcrossAPauseInTheVoice(t *testing.T) {
+	runParallel(t)
 	t.Run("a pause in the voice's audio", func(t *testing.T) {
 		r := newLongFollowUpDrivingRig(t)
 		r.heard("Wispr, what's the status of INFRA-1027?", true, true)
@@ -1089,6 +1115,7 @@ func TestTalkOverCountsAcrossAPauseInTheVoice(t *testing.T) {
 // words the voice did not say heard at the same time, stops it, so the check
 // can fail.
 func TestTheVoicesOwnEchoDoesNotStopIt(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		said  string
@@ -1135,6 +1162,7 @@ func TestTheVoicesOwnEchoDoesNotStopIt(t *testing.T) {
 // apart and pair; "on" is 0.6 s from "Wait". The control's final is the one
 // word "Please" at +500 ms.
 func TestAFinalReadInAPauseCarriesItsLastWord(t *testing.T) {
+	runParallel(t)
 	for _, multi := range []bool{false, true} {
 		t.Run(fmt.Sprintf("several words %v", multi), func(t *testing.T) {
 			base := time.Now().Add(-2 * time.Second)
@@ -1163,6 +1191,7 @@ func TestAFinalReadInAPauseCarriesItsLastWord(t *testing.T) {
 // (Sol's review of #133 at 0dfeaad). TestALateFinalDoesNotOverwriteAFollowUp
 // reads the final before the second answer starts.
 func TestTheQuestionsFinalDoesNotReplaceAFollowUpTheVoiceAnswers(t *testing.T) {
+	runParallel(t)
 	const follow = "And who holds it?"
 	r := newLongFollowUpDrivingRig(t)
 	woke := time.Now().Add(-4 * time.Second)
@@ -1199,6 +1228,7 @@ func TestTheQuestionsFinalDoesNotReplaceAFollowUpTheVoiceAnswers(t *testing.T) {
 // 0dfeaad). TestANewCallSaidOverTheVoiceIsACallWhenReadInAPause has no such
 // interim. A call closes the window (R10).
 func TestANewCallSaidOverTheVoiceClosesTheWindowAfterAnInterim(t *testing.T) {
+	runParallel(t)
 	r := newLongFollowUpDrivingRig(t)
 	r.s.OnTranscript(timedResult("Wispr, what's the status of INFRA-1027?", 10, true, from(time.Now().Add(-3*time.Second))))
 	sess := r.waitSession()
@@ -1233,6 +1263,7 @@ func TestANewCallSaidOverTheVoiceClosesTheWindowAfterAnInterim(t *testing.T) {
 // times its words, so it reads only the capture clock's edge (Sol's review of
 // #133 at 0dfeaad found a strict socket comparison passing it).
 func TestAnUntimedWakeWordAFinalMovedAtTheEdgeIsNoNewCall(t *testing.T) {
+	runParallel(t)
 	r := newLongFollowUpDrivingRig(t)
 	untimed := func(int) time.Time { return time.Time{} }
 	r.s.OnTranscript(timedResult("Wispr.", 10, false, untimed))
@@ -1252,6 +1283,7 @@ func TestAnUntimedWakeWordAFinalMovedAtTheEdgeIsNoNewCall(t *testing.T) {
 // word has the same time, which must not pair them over the voice. The
 // control's words, timed while the voice speaks, stop it.
 func TestAQuestionOlderThanTheClocksHistoryDoesNotStopItsAnswer(t *testing.T) {
+	runParallel(t)
 	for _, over := range []bool{false, true} {
 		t.Run(fmt.Sprintf("said over the voice %v", over), func(t *testing.T) {
 			r := newLongFollowUpDrivingRig(t)

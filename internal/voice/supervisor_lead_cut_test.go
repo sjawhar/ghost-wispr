@@ -22,6 +22,7 @@ import (
 // speaker state each review round found another hole in (rounds 10 to 12 of
 // #133).
 func TestALeadCutBeforeTheFactIsReadyLeadsTheAnswer(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name string
 		// cut: the Supervisor cuts the voice before the fact is ready, as a
@@ -164,6 +165,7 @@ func (*heldSecondWriteStream) Close() error       { return nil }
 // the real speaker output, whose second write of the earlier speech is held
 // across the cut. The control's earlier end is delivered before the call.
 func TestAnEarlierCutIsNotANewLeadsCut(t *testing.T) {
+	runParallel(t)
 	for _, late := range []bool{false, true} {
 		t.Run(fmt.Sprintf("the earlier end comes after the call %v", late), func(t *testing.T) {
 			stream := &heldSecondWriteStream{entered: make(chan struct{}), release: make(chan struct{})}

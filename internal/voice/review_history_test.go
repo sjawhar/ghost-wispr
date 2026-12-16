@@ -20,6 +20,7 @@ import (
 // them must be collectable once it ended (review 6007806985 asked that the
 // retention check stay a retention check).
 func TestReviewDeviceUnavailableHistory(t *testing.T) {
+	runParallel(t)
 	for _, queued := range []bool{false, true} {
 		name := "control_no_audio_queued"
 		if queued {

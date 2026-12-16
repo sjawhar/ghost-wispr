@@ -47,6 +47,7 @@ func speakAs(t *testing.T, sess *fakeSession, text string) {
 // own turn reports a failure (its connection dropped) and the exchange stays
 // open, holding the floor.
 func TestADriverVoiceThatFailsEndsTheExchange(t *testing.T) {
+	runParallel(t)
 	r := newDrivingRig(t, time.Minute)
 	r.heard("Wispr, what is happening?", true, true)
 	sess := r.waitSession()
@@ -62,6 +63,7 @@ func TestADriverVoiceThatFailsEndsTheExchange(t *testing.T) {
 // end (R10): the exchange's cut cancels the chime input, so the sound must
 // begin after it.
 func TestADriverVoiceThatFailsPlaysTheWholeErrorSound(t *testing.T) {
+	runParallel(t)
 	r := newDrivingRig(t, time.Minute)
 	r.heard("Wispr, what is happening?", true, true)
 	sess := r.waitSession()
@@ -92,6 +94,7 @@ func TestADriverVoiceThatFailsPlaysTheWholeErrorSound(t *testing.T) {
 // session (the exchange's start event), as a vendor calls it over the open
 // session.
 func TestAnAnswerReturningAsTheFollowUpWindowCloses(t *testing.T) {
+	runParallel(t)
 	for _, late := range []time.Duration{0, 350 * time.Millisecond} {
 		t.Run(fmt.Sprintf("the test %v late", late), func(t *testing.T) {
 			c := newFakeConcierge("The issue is in review.")
@@ -170,6 +173,7 @@ func TestAnExchangeAtItsCapSaysSo(t *testing.T) {
 // TestAVoiceThatEndsByItselfEndsTheExchange fails if a session whose events
 // end without a Close leaves its exchange holding the floor.
 func TestAVoiceThatEndsByItselfEndsTheExchange(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.hold = true
 	r := newRig(t, c)
@@ -199,6 +203,7 @@ func TestAVoiceThatEndsByItselfEndsTheExchange(t *testing.T) {
 // a voice that drives its own turn does not stop its speech at once, or ends
 // its session, which must stay open to hear and answer the interruption.
 func TestADriverBargeInStopsTheSpeechAndKeepsTheSession(t *testing.T) {
+	runParallel(t)
 	r := newDrivingRig(t, time.Minute)
 	r.heard("Wispr, what is happening?", true, true)
 	sess := r.waitSession()
@@ -216,6 +221,7 @@ func TestADriverBargeInStopsTheSpeechAndKeepsTheSession(t *testing.T) {
 // its own turn stays open when nobody and nothing has spoken for IdleWait, or
 // ends while its voice still speaks.
 func TestAnIdleDriverExchangeEnds(t *testing.T) {
+	runParallel(t)
 	r := newDrivingRig(t, 300*time.Millisecond)
 	r.heard("Wispr, what is happening?", true, true)
 	sess := r.waitSession()
@@ -232,6 +238,7 @@ func TestAnIdleDriverExchangeEnds(t *testing.T) {
 // after the voice's last word when nobody speaks (R10): the room's side talk
 // after it must not reach the vendor as a turn.
 func TestADriverExchangeEndsAFollowUpWaitAfterItsSpeech(t *testing.T) {
+	runParallel(t)
 	r := newDrivingRig(t, time.Minute)
 	r.heard("Wispr, what is happening?", true, true)
 	sess := r.waitSession()
@@ -245,6 +252,7 @@ func TestADriverExchangeEndsAFollowUpWaitAfterItsSpeech(t *testing.T) {
 // the follow-up window does not keep a driving voice's exchange open for the
 // vendor's answer.
 func TestADriverFollowUpKeepsTheExchangeForATurn(t *testing.T) {
+	runParallel(t)
 	r := newDrivingRig(t, time.Minute)
 	r.heard("Wispr, what is happening?", true, true)
 	sess := r.waitSession()
@@ -259,6 +267,7 @@ func TestADriverFollowUpKeepsTheExchangeForATurn(t *testing.T) {
 // that drives its own turn speaks does not stop its speech and interrupt its
 // vendor, or ends its session, or does not make the new words the turn.
 func TestAWakeOverADrivingVoiceBargesIn(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The holder is the agent on the issue.")
 	r := newDrivingRigWith(t, time.Minute, c)
 	r.heard("Wispr, what is happening?", true, true)
@@ -284,6 +293,7 @@ func TestAWakeOverADrivingVoiceBargesIn(t *testing.T) {
 // TestADriverAskerTurnFollowsTheLatestTurn fails if the answer tool, called
 // with no question, gets a driving voice's first turn after a later one.
 func TestADriverAskerTurnFollowsTheLatestTurn(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The holder is the agent on the issue.")
 	r := newDrivingRigWith(t, time.Minute, c)
 	r.heard("Wispr, what is happening?", true, true)
@@ -303,6 +313,7 @@ func TestADriverAskerTurnFollowsTheLatestTurn(t *testing.T) {
 // TestAToolCallKeepsTheDriverExchangeOpen fails if a driving voice's exchange
 // ends for idleness while the Concierge still works on its answer tool.
 func TestAToolCallKeepsTheDriverExchangeOpen(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.hold = true
 	r := newDrivingRigWith(t, 200*time.Millisecond, c)
@@ -319,6 +330,7 @@ func TestAToolCallKeepsTheDriverExchangeOpen(t *testing.T) {
 // line said before any fact waits for the tool's result instead of being
 // spoken at once, or if a fact is spoken rather than returned.
 func TestTheAnswerToolSpeaksTheRoutingLineAtOnce(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The issue is in review.")
 	c.acks = []string{"Reading ABC-12."}
 	c.afterAcks = make(chan struct{})
@@ -349,6 +361,7 @@ func TestTheAnswerToolSpeaksTheRoutingLineAtOnce(t *testing.T) {
 // TestAFailedAnswerToolSpeaksTheConciergesLine fails if a failed answer tool
 // drops the Concierge's own line for the failure, or plays no error sound.
 func TestAFailedAnswerToolSpeaksTheConciergesLine(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.acks = []string{"I cannot reach Dispatch yet."}
 	c.answerErr = ErrUnreachable
@@ -369,6 +382,7 @@ func TestAFailedAnswerToolSpeaksTheConciergesLine(t *testing.T) {
 // TestAFailedAnswerToolWithNoLineSaysSorry fails if a failed answer tool for
 // which the Concierge said nothing leaves the room with no word.
 func TestAFailedAnswerToolWithNoLineSaysSorry(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.answerErr = errors.New("the model failed")
 	r := newDrivingRigWith(t, time.Minute, c)
@@ -387,6 +401,7 @@ func TestAFailedAnswerToolWithNoLineSaysSorry(t *testing.T) {
 // sound (R10), or keeps the Concierge's result from the vendor, which must
 // say it.
 func TestAToolThatCannotReachDispatchPlaysTheErrorSound(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.toolsUnreachable = true
 	r := newDrivingRigWith(t, time.Minute, c)
@@ -407,6 +422,7 @@ func TestAToolThatCannotReachDispatchPlaysTheErrorSound(t *testing.T) {
 // returned and never began to speak it, and the room hears nothing (R10: a
 // voice that fails plays the error sound; GWDgAgent's model_speaks_with_call-2).
 func TestAnIdleEndWithAnUnspokenAnswerSoundsTheError(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The issue is in review.")
 	r := newDrivingRigWith(t, 300*time.Millisecond, c)
 	r.heard("Wispr, what is happening with ABC-12?", true, true)

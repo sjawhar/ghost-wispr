@@ -46,6 +46,7 @@ func (s *textGateSession) Events() <-chan Event {
 // review of #133 at e6484db). The controls read the text in time, and read
 // other words said at the same moment, which stop the voice.
 func TestALineReadAfterItsSpeechStillMatchesItsEcho(t *testing.T) {
+	runParallel(t)
 	for _, late := range []bool{false, true} {
 		for _, own := range []bool{false, true} {
 			t.Run(fmt.Sprintf("read after the speech %v, its own words %v", late, own), func(t *testing.T) {
@@ -231,6 +232,7 @@ func queuedStart(t *testing.T, r *rig, after time.Time) time.Time {
 // 4238ad3 found only an identical start tested). The controls start at the
 // carried word's end and 200 ms later, and pair.
 func TestAWordRetimedInsideTheCarriedWordIsNotASecondWord(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		after   time.Duration
 		text    string

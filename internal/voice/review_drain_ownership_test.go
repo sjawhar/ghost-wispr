@@ -32,6 +32,7 @@ func (d *reviewLosingDevice) Close() error     { d.closeOnce.Do(func() { close(d
 // Real Output supplies both reports. Only their delivery to Supervisor is
 // delayed. The device completes the speech before any drain or injected loss.
 func TestReviewDrainOwnership(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct{ name, drain, delivery string }{
 		{"successful_drain_both_reports_held", "success", "held"},
 		{"failed_drain_reports_delivered_early", "fail", "early"},

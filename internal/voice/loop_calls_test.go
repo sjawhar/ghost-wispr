@@ -41,6 +41,7 @@ func (r *loopRig) allName(t *testing.T, want string) {
 // speech_final or UtteranceEnd flushes its finals, after the wake was heard
 // on an interim result.
 func TestEveryTimingEventOfTheFirstExchangeNamesItsSession(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -82,6 +83,7 @@ func TestEveryTimingEventOfTheFirstExchangeNamesItsSession(t *testing.T) {
 // exchange's other events still wait for the session and name it. In a
 // recording session it names that session.
 func TestTheWakeReachesTheWebSocketAsItIsHeard(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name+", in a recording session", func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -124,6 +126,7 @@ func TestTheWakeReachesTheWebSocketAsItIsHeard(t *testing.T) {
 // next transcript, speech event or the exchange's end: the acceptance driver
 // acts on first_audio as it comes.
 func TestHeldTimingLinesAreWrittenAsTheSessionStarts(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -157,6 +160,7 @@ func TestHeldTimingLinesAreWrittenAsTheSessionStarts(t *testing.T) {
 // that ends before any start settles names no session, and the log says its
 // session is unknown; never a later one.
 func TestTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
+	runParallel(t)
 	open := func(t *testing.T) (*loopRig, *fakeTalk) {
 		r := newLoopRig(t, true, nil)
 		r.setSession("")
@@ -217,6 +221,7 @@ func TestTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
 // if, once the exchange ended unbound, it or a later call runs or is recorded
 // instead of being refused.
 func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -270,6 +275,7 @@ func TestACallBeforeTheBindWaitsForIt(t *testing.T) {
 // does not reach the function set's Cancel, or its row does not read
 // cancelled.
 func TestACancelledCallReachesToolsCancel(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -291,6 +297,7 @@ func TestACancelledCallReachesToolsCancel(t *testing.T) {
 // timed as answered, or its row changes from cancelled, or a session an
 // exchange whose only call was withdrawn stays open once its exchange ended.
 func TestACancelledCallIsNotAnswered(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -323,6 +330,7 @@ func TestACancelledCallIsNotAnswered(t *testing.T) {
 // the room said in its exchange, from the wake word on, by the call's
 // arrival, with its capture times, and nothing else.
 func TestACallCarriesItsExchangesHeardText(t *testing.T) {
+	runParallel(t)
 	t.Run("the wake's words arrive 1.5 s after they were said", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		tr := r.result("Okay. Wispr, what is happening?", true)
@@ -457,6 +465,7 @@ func TestACallCarriesItsExchangesHeardText(t *testing.T) {
 // TestALateCallTakesTheExchangeOfItsHandover fails if a call is given the
 // exchange open when it arrives rather than the one it was handed over in.
 func TestALateCallTakesTheExchangeOfItsHandover(t *testing.T) {
+	runParallel(t)
 	kept := func(t *testing.T, handedBetween bool) {
 		r := newLoopRig(t, true, nil)
 		c := r.wake("what is happening?")

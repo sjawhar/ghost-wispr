@@ -9,6 +9,7 @@ import (
 )
 
 func TestCloseTriggersDrainAcceptedFunctionAnswers(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		keeps bool
@@ -51,6 +52,7 @@ func TestCloseTriggersDrainAcceptedFunctionAnswers(t *testing.T) {
 }
 
 func TestClosingQueueStillSuppressesWithdrawnFunctionAnswers(t *testing.T) {
+	runParallel(t)
 	for _, action := range []struct {
 		name   string
 		status string
@@ -92,6 +94,7 @@ func TestClosingQueueStillSuppressesWithdrawnFunctionAnswers(t *testing.T) {
 }
 
 func TestDeletionCloseRefusesQueuedFunctionAnswers(t *testing.T) {
+	runParallel(t)
 	for _, immediate := range []bool{false, true} {
 		name := "drained"
 		if immediate {
@@ -130,6 +133,7 @@ func TestDeletionCloseRefusesQueuedFunctionAnswers(t *testing.T) {
 }
 
 func TestDeferredDeletionBeforeSessionEndedRefusesFunctionAnswers(t *testing.T) {
+	runParallel(t)
 	for _, deletion := range []struct {
 		name   string
 		output string
@@ -172,6 +176,7 @@ func TestDeferredDeletionBeforeSessionEndedRefusesFunctionAnswers(t *testing.T) 
 // A deferred deletion must not turn a later immediate close into a refusal
 // drain: no Answer starts after the event, even while delivery is blocked.
 func TestDeferredDeletionBeforeImmediateCloseSendsNoAnswers(t *testing.T) {
+	runParallel(t)
 	for _, deletion := range []struct {
 		name string
 		run  func(*Loop)

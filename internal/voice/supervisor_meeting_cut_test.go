@@ -30,6 +30,7 @@ func endedExchange(r *rig) (*exchange, context.CancelFunc) {
 // samples the speaker holds would play on after the meeting ended. The same
 // holds for every other way an exchange is retired once its context ended.
 func TestAnExchangeEndedByItsContextCutsTheVoice(t *testing.T) {
+	runParallel(t)
 	for name, tc := range map[string]struct {
 		// speaks: the exchange's voice has speech queued; an idle wait ends
 		// only an exchange whose voice is quiet.
@@ -125,6 +126,7 @@ func (s *countingStream) played() int {
 // a meeting's end cancelled; the control, retired with its context live,
 // plays its queue out.
 func TestAMeetingEndDiscardsTheSpeechTheSpeakerHolds(t *testing.T) {
+	runParallel(t)
 	const rate = 24000
 	for _, ended := range []bool{false, true} {
 		t.Run(map[bool]string{false: "control: the context is live", true: "the meeting ended"}[ended], func(t *testing.T) {
