@@ -32,6 +32,12 @@ jobs:
       # mirror 1, and each wait for a server up to 15 s, so one try of a file can take longer
       # (49 s in that run). The step keeps that, and instead runs update and the install again,
       # from the first mirror: 3 tries in all.
+      # A source the image adds beside the Ubuntu archive can fail the update too: on 2026-12-16
+      # packages.microsoft.com answered 403 to two runners (runs 49690061324 and 49701002414), and
+      # apt-get update exited 100 on the image's lists for it, "no longer signed". Every package
+      # this workflow installs comes from the Ubuntu archive, so apt-get update reads only the
+      # archive's sources (ubuntu.sources, which names the image's mirror list), and keeps the
+      # other sources' lists as the image has them.
       - name: Name the apt package cache
         id: apt-key
         run: |
@@ -59,13 +65,15 @@ jobs:
           # apt would download as root, outside its sandbox.
           sudo chmod o+x "$HOME"
           apt_get=(sudo DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::Archives="$archives")
+          ubuntu_only=(-o Dir::Etc::SourceList=/etc/apt/sources.list.d/ubuntu.sources
+            -o Dir::Etc::SourceParts=/dev/null -o APT::Get::List-Cleanup=0)
           # Each try runs apt-get update, then the install; a failed try runs again 25 s later, up
           # to 3 tries, and no new try starts once the step has run 360 s (so the last starts by
           # 385 s). The first try is what the step ran before: an update that cannot fetch an index
           # only warns, and the install from the lists it kept passes if the cache holds what they
           # name.
           for try in 1 2 3; do
-            "${apt_get[@]}" update &&
+            "${apt_get[@]}" "${ubuntu_only[@]}" update &&
               "${apt_get[@]}" install -y --no-install-recommends ffmpeg portaudio19-dev &&
               break
             if ((try == 3 || SECONDS > 360)); then
@@ -205,11 +213,18 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # accept-slice3.sh reads the Pi's JSON answers with jq; neither it nor its test needs Go.
+      # accept-slice3.sh reads the Pi's JSON answers with jq; neither it nor its test needs Go. The
+      # runner image installs jq itself (jq 1.8.1 on ubuntu-26.04), so apt runs only on an image
+      # without it, and its update reads only the Ubuntu archive's sources, as the Go job's does.
       - name: Install jq
         timeout-minutes: 10
         run: |
-          sudo apt-get update
+          if command -v jq >/dev/null; then
+            jq --version
+            exit 0
+          fi
+          sudo apt-get -o Dir::Etc::SourceList=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::SourceParts=/dev/null -o APT::Get::List-Cleanup=0 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends jq
 
       - name: Test
@@ -247,10 +262,16 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # The scripts read JSON with jq, which the runner image installs; see the Slice 3 job's step.
       - name: Install jq
         timeout-minutes: 10
         run: |
-          sudo apt-get update
+          if command -v jq >/dev/null; then
+            jq --version
+            exit 0
+          fi
+          sudo apt-get -o Dir::Etc::SourceList=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::SourceParts=/dev/null -o APT::Get::List-Cleanup=0 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends jq
 
       - name: Deploy script tests
