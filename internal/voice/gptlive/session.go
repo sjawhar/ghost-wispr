@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -1631,7 +1633,7 @@ func (s *session) sendContext(parent context.Context, event any) error {
 	}
 	if err != nil {
 		if s.ctx.Err() == nil {
-			if ctx.Err() == nil {
+			if refusedByItself(ctx, err, deadline) {
 				// The socket refused the write by itself: the Live
 				// connection is lost, as when the reader finds it so.
 				s.finish(fmt.Errorf("%w: %w", ErrDisconnected, err))
@@ -1644,6 +1646,19 @@ func (s *session) sendContext(parent context.Context, event any) error {
 		}
 	}
 	return err
+}
+
+// refusedByItself reports whether the socket refused a write by itself, as a
+// lost connection does, with neither its deadline nor ctx at an end. The
+// socket's deadline and ctx's timer fall due at once, deadline, and either
+// can come first: a transport timeout, or any error once deadline has
+// passed, is the deadline's, however ctx reads.
+func refusedByItself(ctx context.Context, err error, deadline time.Time) bool {
+	if ctx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded) || !time.Now().Before(deadline) {
+		return false
+	}
+	var timeout net.Error
+	return !errors.As(err, &timeout) || !timeout.Timeout()
 }
 
 //nolint:gocritic // voice.Conversation fixes Result as a value argument.
