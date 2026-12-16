@@ -978,6 +978,64 @@ func TestPendingSaysWhetherAPlaybacksAudioWaitsForTheStream(t *testing.T) {
 	}
 }
 
+// TestPendingCountsAudioTheResamplerHolds fails if Pending reports nothing
+// left once the mixer has pulled a playback's last queued sample, while the
+// resampler's filter still holds some of it for a later frame: gptlive's
+// Close then left that tail to play after it returned (Sol's review of #285,
+// round 4: 57 samples past the frame the stream was writing). 20 ms of 24 kHz
+// audio goes to a 48 kHz stream, whose second 10 ms frame the test holds
+// while the stream writes it: the mixer has pulled every queued sample, and
+// the filter's tail lands in the third frame.
+func TestPendingCountsAudioTheResamplerHolds(t *testing.T) {
+	stream := &holdingStream{fakeStream: newFakeStream(48000), nth: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(stream.release) })
+	out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) { return stream, 48000, nil }})
+	t.Cleanup(func() { release(); _ = out.Close() })
+	ctx := testContext(t)
+	pb := out.Begin(InputVoice, nil)
+	if err := pb.WriteAll(ctx, constant(24000, 20*time.Millisecond, 1000), AudioFormat{SampleRate: 24000, Channels: 1, Encoding: EncodingPCM16}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stream.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("control: the stream did not begin its second write")
+	}
+	out.mu.Lock()
+	queued, last, written := pb.pending, pb.seq, out.written
+	out.mu.Unlock()
+	if queued != 0 || last <= written+1 {
+		t.Fatalf("control: %d samples queued, the last sample's frame %d, the stream's last frame %d; want none queued and the filter's tail past the frame being written", queued, last, written)
+	}
+	if !pb.Pending() {
+		t.Error("a playback whose tail the resampler holds for a later frame is not pending")
+	}
+	release()
+	if err := pb.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pb.Pending() {
+		t.Error("a playback whose audio the stream took is pending")
+	}
+}
+
+// holdingStream is a fakeStream whose nth write signals entered and waits
+// until release closes.
+type holdingStream struct {
+	*fakeStream
+	nth, writes int
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (s *holdingStream) Write(frame []int16) error {
+	if s.writes++; s.writes == s.nth {
+		close(s.entered)
+		<-s.release
+	}
+	return s.fakeStream.Write(frame)
+}
+
 // TestAShortSpeechEndsNoEarlierThanItStarts fails if a speech whose first
 // write the device held reports an end before its start: its last audio was
 // mixed before the write returned (Sol's review of #133 at 55bdf53).

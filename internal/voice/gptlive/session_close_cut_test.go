@@ -105,6 +105,60 @@ func discardHeldSpeech(s *session, done chan<- struct{}) {
 	s.HoldAudioMode(true, true)
 }
 
+// TestCloseCutsTheResampledTail fails if Close leaves to play the part of a
+// speech the speaker's resampler still holds once the mixer has pulled its
+// last queued sample (Sol's review of #285, round 4: 57 samples past the frame
+// the stream was writing). 20 ms of 24 kHz speech goes to a 48 kHz stream,
+// whose second 10 ms write the test holds: by then the mixer has pulled every
+// sample, and the resampler's filter holds the speech's tail for the third
+// frame. The test holds the session's lock, so the teardown cannot cut it.
+// Close must return within 500 ms with the speech's playback ended, and the
+// stream may then take no more of it than the frame it was writing.
+func TestCloseCutsTheResampledTail(t *testing.T) {
+	const streamRate = 48000
+	stream := &pausedStream{gate: make(chan struct{}), paused: make(chan struct{}), written: make(chan struct{}, 64)}
+	release := sync.OnceFunc(func() { close(stream.gate) })
+	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		return stream, streamRate, nil
+	}})
+	t.Cleanup(func() { release(); _ = output.Close() })
+	s, conn := openLifecycleSession(t, output, nil)
+	pcm := make([]int16, SampleRate/50)
+	for i := range pcm {
+		pcm[i] = 1000
+	}
+	conn.OutputAudio(pcm)
+	lifecycleEvent(t, s, voice.SpeechStarted)
+	select {
+	case <-stream.paused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("control: the stream did not reach its second write")
+	}
+	s.mu.Lock()
+	letGo := sync.OnceFunc(s.mu.Unlock)
+	t.Cleanup(letGo)
+	active := s.current
+	if active == nil {
+		t.Fatal("control: no speech under way")
+	}
+	closeWithinBound(t, s, "the test held the session's lock")
+	if _, _, ended := active.playback.SpeechProgress(); !ended {
+		t.Error("Close returned with the speech's playback not cancelled")
+	}
+	before := stream.voicedSamples()
+	release()
+	for range 8 {
+		select {
+		case <-stream.written:
+		case <-time.After(10 * time.Second):
+			t.Fatal("control: the stream stopped taking frames")
+		}
+	}
+	if n, frame := stream.voicedSamples()-before, streamRate/100; n > frame {
+		t.Errorf("the stream took %d samples of the speech after Close returned, more than the %d of the frame it was writing", n, frame)
+	}
+}
+
 // TestCloseCutsWhatTheTeardownHasNotYetCancelled fails if the teardown stops
 // listing a speech whose audio the Output still holds before it cancels that
 // audio: a Close in between finds nothing to cut, and the audio plays after it

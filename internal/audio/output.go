@@ -706,14 +706,20 @@ func (p *Playback) Played() time.Duration {
 	return p.played.total()
 }
 
-// Pending reports whether some of the playback's audio waits in the Output
-// for the stream to take it, and no Cancel, stream failure or Close ended the
-// playback: a Cancel of its input now would drop that audio. It takes only
-// the Output's mu.
+// Pending reports whether the stream has yet to take some of the playback's
+// audio, and no Cancel, stream failure or Close ended the playback: a Cancel
+// of its input now would drop that audio. The audio may be queued, or pulled
+// into the resampler, whose filter holds it for a frame the stream has not
+// taken (render marks the playback for that frame: seq), as the last 57
+// samples of 20 ms at 24 kHz on a 48 kHz stream were (Sol's review of #285,
+// round 4). A playback whose last frame the stream took is not pending, even
+// when no other playback has been pulled since: another owner's playback,
+// queued after it, plays on. It takes only the Output's mu.
 func (p *Playback) Pending() bool {
-	p.out.mu.Lock()
-	defer p.out.mu.Unlock()
-	return p.pending > 0 && p.gen.err == nil
+	o := p.out
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return p.gen.err == nil && (p.pending > 0 || o.written < p.seq)
 }
 
 // SpeechProgress snapshots the latest Output speech that has taken this
