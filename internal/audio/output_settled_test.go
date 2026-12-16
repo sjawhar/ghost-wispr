@@ -251,6 +251,52 @@ func TestTakeBackIsChargedToItsOwnPlayback(t *testing.T) {
 	}
 }
 
+// TestACutKeepsWhatHadSettledAndSettlesNoMore fails unless CancelPlaybacks
+// (#285) leaves the Settled prefix of a playback it cuts where it was when
+// the cut came, and lets it grow no more, while another playback on the same
+// input keeps its own: what the cut takes back never left the device, and
+// what had passed the history a Drop can return had. first's 20 ms and
+// second's 120 ms are queued; after 16 writes, 6 frames lie beyond the 100 ms
+// history, first's 960 samples and 1,920 of second's. The cut of second keeps
+// those 1,920, ends it, and wakes its settlement waiter with ErrCancelled;
+// 12 more writes, the take-back's replay included, settle no more of it.
+func TestACutKeepsWhatHadSettledAndSettlesNoMore(t *testing.T) {
+	out, stream := newStepOutput(t)
+	first := out.Begin(InputVoice, "first")
+	second := out.Begin(InputVoice, "second")
+	a, b := receiptFor(t, first), receiptFor(t, second)
+	if err := first.Write(testContext(t), constant(48000, 20*time.Millisecond, 1000), mono48k); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.WriteAll(testContext(t), constant(48000, 120*time.Millisecond, 1000), mono48k); err != nil {
+		t.Fatal(err)
+	}
+	advanceWrites(t, stream, 16)
+	waitFor(t, "six frames beyond drop history", func() bool {
+		n, _ := b.Settled()
+		return n >= 1920
+	})
+	if n, gone := b.Settled(); n != 1920 || gone {
+		t.Fatalf("control: before the cut, second settled = %d, gone = %t; want 1920, false", n, gone)
+	}
+	if ended := out.CancelPlaybacks(second); len(ended) != 1 || ended[0] != second {
+		t.Fatalf("control: the cut ended %v, want second", ended)
+	}
+	if n, gone := b.Settled(); n != 1920 || !gone {
+		t.Errorf("after the cut: second settled = %d, gone = %t; want 1920, true", n, gone)
+	}
+	if err := b.WaitSettled(testContext(t), 1921); !errors.Is(err, ErrCancelled) {
+		t.Errorf("waiting past the cut playback's prefix: %v, want ErrCancelled", err)
+	}
+	advanceWrites(t, stream, 12)
+	if n, gone := b.Settled(); n != 1920 || !gone {
+		t.Errorf("12 writes after the cut: second settled = %d, gone = %t; want 1920, true", n, gone)
+	}
+	if n, gone := a.Settled(); n != 960 || gone {
+		t.Errorf("first playback: settled = %d, gone = %t; want 960, false", n, gone)
+	}
+}
+
 func TestSettledCountsInputSamplesAcrossTheResampler(t *testing.T) {
 	stream := newFakeStream(48000)
 	out := newTestOutput(t, OutputConfig{}, &fakeOpener{streams: []*fakeStream{stream}})

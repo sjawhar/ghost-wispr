@@ -2030,7 +2030,8 @@ func (s *session) Close() error {
 // since the list was read. It takes no lock of the session's or its
 // speeches', only the Output's: whatever holds those locks, as a teardown or
 // a hold does while it waits on the event queue, cannot keep Close past its
-// bound. The words the speeches held stay, for finishLocked to report.
+// bound. Fragments not yet decided are left to finishLocked, which decides
+// them unknown: what the cut drops never settles (Playback.Settled).
 func (s *session) cutPlayback() {
 	s.start.Out.CancelPlaybacks(playbacksOf(s.playingNow())...)
 }
