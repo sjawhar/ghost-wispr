@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -255,7 +256,17 @@ func TestCallerCancellationInterruptsSocketWrite(t *testing.T) {
 	}
 }
 
+// TestModelAudioBacklogHasFiniteNonblockingFailure fails if the socket reader
+// waits while a speech's queue fills with play blocked, below the 120 s limit
+// or past it, or if past it the conversation does not retire with an audio
+// error. It tells a blocked reader from a slow one by progress: the reader is
+// blocked once it has handed in no delta for readerStall. The test used to
+// give all the deltas one second, and on a loaded two-CPU host under the race
+// detector 119 deltas took 1.42 s, though none of them waited. The control
+// holds the session's lock, which outputAudio takes, and must be found
+// blocked.
 func TestModelAudioBacklogHasFiniteNonblockingFailure(t *testing.T) {
+	frame := encodePCM(loudSecond())
 	for _, seconds := range []int{119, 121} {
 		t.Run((time.Duration(seconds) * time.Second).String(), func(t *testing.T) {
 			out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, os.ErrClosed }})
@@ -265,18 +276,8 @@ func TestModelAudioBacklogHasFiniteNonblockingFailure(t *testing.T) {
 			// the socket reader fills while Output.WriteAll waits on a device.
 			// Loud throughout, the audio is one speech (D1) whose every delta
 			// is queued.
-			frame := encodePCM(loudSecond())
-			done := make(chan struct{})
-			go func() {
-				for range seconds {
-					s.outputAudio(frame)
-				}
-				close(done)
-			}()
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				t.Fatal("audio reader blocked on backlog")
+			if n, stalled, _ := feedAudio(s, frame, seconds, readerStall); stalled {
+				t.Fatalf("audio reader blocked on backlog after %d of %d deltas", n, seconds)
 			}
 			if seconds < 120 {
 				s.mu.Lock()
@@ -285,28 +286,77 @@ func TestModelAudioBacklogHasFiniteNonblockingFailure(t *testing.T) {
 				if active == nil || closed {
 					t.Fatal("in-limit audio was rejected")
 				}
-			} else {
-				deadline := time.Now().Add(time.Second)
-				for {
-					s.mu.Lock()
-					closed := s.closed
-					s.mu.Unlock()
-					if closed || time.Now().After(deadline) {
-						break
-					}
-					time.Sleep(time.Millisecond)
-				}
+				return
+			}
+			// The session retires on a goroutine of its own (backlogLocked).
+			deadline := time.Now().Add(readerStall)
+			for {
 				s.mu.Lock()
-				active, closed := s.current, s.closed
+				closed := s.closed
 				s.mu.Unlock()
-				if !closed || active != nil {
-					t.Fatal("121 seconds of model audio retained without retiring conversation")
+				if closed || time.Now().After(deadline) {
+					break
 				}
-				if event := lifecycleEvent(t, s, voice.Err); !strings.Contains(event.Err.Error(), "audio") {
-					t.Fatalf("overflow error = %v", event.Err)
-				}
+				time.Sleep(time.Millisecond)
+			}
+			s.mu.Lock()
+			active, closed := s.current, s.closed
+			s.mu.Unlock()
+			if !closed || active != nil {
+				t.Fatal("121 seconds of model audio retained without retiring conversation")
+			}
+			if event := lifecycleEvent(t, s, voice.Err); !strings.Contains(event.Err.Error(), "audio") {
+				t.Fatalf("overflow error = %v", event.Err)
 			}
 		})
+	}
+	t.Run("control: a reader held on the session's lock", func(t *testing.T) {
+		out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, os.ErrClosed }})
+		t.Cleanup(func() { _ = out.Close() })
+		s, _ := openGatedReviewSession(t, out)
+		s.mu.Lock()
+		n, stalled, finished := feedAudio(s, frame, 3, 200*time.Millisecond)
+		s.mu.Unlock()
+		<-finished
+		if !stalled || n != 0 {
+			t.Fatalf("control: a reader held on the session's lock was found stalled=%v after %d deltas, want stalled after 0", stalled, n)
+		}
+	})
+}
+
+// readerStall is how long the socket reader may hand in no delta before the
+// backlog test calls it blocked: far longer than one delta takes on a loaded
+// host, and still a failure a run reports, where a blocked reader waits for
+// good.
+const readerStall = 5 * time.Second
+
+// feedAudio hands s n deltas of frame from a goroutine of its own, as the
+// socket reader does, and waits until it has handed in all of them, or none
+// for stall. It reports how many it had handed in, whether it stalled, and a
+// channel closed once the goroutine is done, which a stalled one is not until
+// what holds it lets go.
+func feedAudio(s *session, frame string, n int, stall time.Duration) (handed int, stalled bool, finished <-chan struct{}) {
+	var count atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range n {
+			s.outputAudio(frame)
+			count.Add(1)
+		}
+	}()
+	last, since := int32(-1), time.Now()
+	for {
+		select {
+		case <-done:
+			return n, false, done
+		case <-time.After(10 * time.Millisecond):
+		}
+		if c := count.Load(); c != last {
+			last, since = c, time.Now()
+		} else if time.Since(since) >= stall {
+			return int(c), true, done
+		}
 	}
 }
 
