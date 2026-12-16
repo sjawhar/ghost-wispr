@@ -1648,6 +1648,27 @@ func keptLoud(t *testing.T, dir string) []int64 {
 	return starts
 }
 
+// keptAnswerAudio is each kept question's answer audio, in samples, as the report counts it:
+// from the first loud frame at or after the question's start to the end of the last before the
+// next question's.
+func keptAnswerAudio(t *testing.T, dir string) []int64 {
+	t.Helper()
+	loud, questions := keptLoud(t, dir), questionsKept(t, dir)
+	out := make([]int64, len(questions))
+	for i, q := range questions {
+		end := int64(math.MaxInt64)
+		if i+1 < len(questions) {
+			end = questions[i+1].N
+		}
+		from := sort.Search(len(loud), func(k int) bool { return loud[k] >= q.N })
+		to := sort.Search(len(loud), func(k int) bool { return loud[k] >= end })
+		if to > from {
+			out[i] = loud[to-1] + timelineFrame - loud[from]
+		}
+	}
+	return out
+}
+
 // keptAmp is the amplitude of the kept primary.pcm's frame that starts at sample at: the largest
 // magnitude in it, which names a fake answer's word (3000 + 10*id).
 func keptAmp(t *testing.T, dir string, at int64) int {
@@ -2049,16 +2070,32 @@ func TestARunEndNotMarkedFinalIsUnknown(t *testing.T) {
 // deltas, the questions asked, Deepgram's answers and windows.jsonl under
 // -out with -keep; or if a correct adapter's clock FAILs it. Its few words
 // make it UNKNOWN. quietAfter is 2.1 s, past Z, so each answer is a speech of
-// its own.
+// its own. The answer audio it expects is the kept stream's, as the report's
+// is, and so are how many questions the -minutes stop asks: a fake held up
+// between two words sends a delta of zeros between them (on d1c32278 on two
+// busy CPUs, in 18 of 430 runs: 1.5 s or 1.6 s, not 1.4 s, the longest quiet
+// run inside an answer 180 ms, not 80; and once one question, not two). Each
+// answer is 8 words in one region, 7 of them measured; with no hold-up, the
+// answers are 0.72 s and two of them hold the 1.2 s asked for.
 func TestTheTimelinePlaysEachQuestionAndKeepsTheStream(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "run")
 	o := liveOptions(t, writeQuestions(t, listQuestions(3), 400))
 	o.once, o.minutes, o.out, o.keep, o.quietAfter = false, 1.2/60, out, true, 2100*time.Millisecond
 	code, report, heard := liveRun(t, o, newFakeListen(t), func(int) *liveAnswer { return plainAnswer(8) })
-	if heard != 2 {
-		t.Fatalf("the server heard %d questions, want 2: two answers of 0.72 s hold the 1.2 s asked for", heard)
+	audio := keptAnswerAudio(t, out)
+	k, total := len(audio), int64(0)
+	for _, a := range audio {
+		total += a
 	}
-	for _, want := range []string{"2 questions, 1.4 s of answer audio", "14 words measured in 2 regions", "UNKNOWN: measured words by kind: list 14; each kind needs 100", "kept in " + out} {
+	if wanted := int64(1.2 * timelineRate); k == 0 || heard != k || total-audio[k-1] >= wanted || total < wanted {
+		t.Fatalf("the server heard %d questions and the kept answers hold %v samples: the run stopped before or after the 1.2 s asked for", heard, audio)
+	}
+	for _, want := range []string{
+		fmt.Sprintf("%d questions, %.1f s of answer audio", k, float64(total)/timelineRate),
+		fmt.Sprintf("%d words measured in %d regions", 7*k, k),
+		fmt.Sprintf("UNKNOWN: measured words by kind: list %d; each kind needs 100", 7*k),
+		"kept in " + out,
+	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("the report lacks %q:\n%s", want, report)
 		}
@@ -2092,14 +2129,14 @@ func TestTheTimelinePlaysEachQuestionAndKeepsTheStream(t *testing.T) {
 			t.Fatalf("transcript.jsonl line %d = %s (%v), want fragment w%d with its times, event_id and n", lines+1, scan.Text(), err, lines)
 		}
 	}
-	if lines != 16 {
-		t.Fatalf("transcript.jsonl holds %d fragments, want 16", lines)
+	if lines != 8*k {
+		t.Fatalf("transcript.jsonl holds %d fragments, want %d", lines, 8*k)
 	}
-	if kept := questionsKept(t, out); len(kept) != 2 || kept[0].Name != "q1.wav" || kept[1].Kind != kindList {
-		t.Fatalf("questions.jsonl holds %+v, want q1.wav and q2.wav, list", kept)
+	if kept := questionsKept(t, out); kept[0].Name != "q1.wav" || kept[k-1].Kind != kindList {
+		t.Fatalf("questions.jsonl holds %+v, want q1.wav on, list", kept)
 	}
-	if windows := readWindows(t, out); len(windows) != 14 {
-		t.Fatalf("windows.jsonl holds %d lines, want one per measured word, 14", len(windows))
+	if windows := readWindows(t, out); len(windows) != 7*k {
+		t.Fatalf("windows.jsonl holds %d lines, want one per measured word, %d", len(windows), 7*k)
 	}
 	if _, err := os.Stat(filepath.Join(out, timelineRegionsFile)); err != nil {
 		t.Fatalf("%s: %v", timelineRegionsFile, err)
