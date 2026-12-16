@@ -7611,10 +7611,12 @@ expect_restored joined-words-slow-read
 # test's running (2026-12-16), main's own run of these cases, 4 at a time, took 590 s and 588 s, and
 # this part at 9 took 274 s and 271 s, all green; the latest a follow-up began after the voice's last
 # word, against the 11 s rounds' 13 s bound, was 11127 ms at 4 and 11157 ms at 9.
-# GW_TEST_JOBS overrides it.
+# Part 3, write-acts at the Pi's pace, runs voice_part_jobs[2] at once: 4 at a time took 497 s under
+# the quota (2.7 CPUs) and 7 min 49 s on CI, and 5 at a time 386 s (2.8 CPUs), green.
+# GW_TEST_JOBS overrides either.
 readonly sections=(follow-up early-ack steps barge cancel first-audio joined write-acts ask-agent)
 readonly voice_parts=('cancel' 'follow-up barge' 'write-acts' 'steps ask-agent joined early-ack first-audio')
-readonly voice_part_jobs=('' 9 '' '')
+readonly voice_part_jobs=('' 9 5 '')
 if [[ -n ${GW_TEST_ONLY:-} ]]; then
   [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \
     || { printf 'voice acceptance test: GW_TEST_ONLY=%s names none of the sections: %s\n' "$GW_TEST_ONLY" "${sections[*]}"; exit 1; }
