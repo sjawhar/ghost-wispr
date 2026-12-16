@@ -2931,7 +2931,11 @@ func (q *loopQueue) run() {
 			<-q.wake
 			q.mu.Lock()
 		}
+		// Clear the slot: the backing array outlives the slice's start, and
+		// an effect it kept would keep what it captured (a talk, an exchange)
+		// reachable after it ran.
 		f := q.fs[0]
+		q.fs[0] = nil
 		q.fs = q.fs[1:]
 		q.mu.Unlock()
 		f()
