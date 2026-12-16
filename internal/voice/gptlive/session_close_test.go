@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
@@ -31,8 +30,7 @@ func TestCloseSharesOneBudgetAcrossWriteAcknowledgementAndTeardown(t *testing.T)
 		}
 		return &delayedCloseWrite{Conn: conn, slow: &slowWrite}, nil
 	}
-	output := audio.NewOutput(audio.OutputConfig{})
-	t.Cleanup(func() { _ = output.Close() })
+	output := discardOutput(t)
 	opened := make(chan voice.Conversation, 1)
 	go func() {
 		conversation, openErr := v.Open(context.Background(), &voice.Start{SessionID: "recording", Out: output})
@@ -102,8 +100,7 @@ func TestCloseWaitsForInFlightResponseWrite(t *testing.T) {
 		socket = &closeAfterWrite{Conn: conn, written: make(chan struct{}), release: make(chan struct{})}
 		return socket, nil
 	}
-	output := audio.NewOutput(audio.OutputConfig{})
-	t.Cleanup(func() { _ = output.Close() })
+	output := discardOutput(t)
 	opened := make(chan voice.Conversation, 1)
 	go func() {
 		conversation, openErr := v.Open(context.Background(), &voice.Start{Out: output, Functions: []tools.Function{{Name: "dispatch_read"}}})
