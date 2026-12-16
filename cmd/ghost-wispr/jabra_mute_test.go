@@ -44,6 +44,8 @@ type jabraFake struct {
 	closed      bool
 	// writeErr, when set, fails each light write, as a device being removed.
 	writeErr error
+	// watch, when set (watchLight), runs at each light write, as it is made.
+	watch func(on bool)
 }
 
 func newJabraFake() *jabraFake {
@@ -67,6 +69,9 @@ func (d *jabraFake) Write(p []byte) (int, error) {
 			continue
 		}
 		on := binary.LittleEndian.Uint32(record[20:24]) != 0
+		if d.watch != nil {
+			d.watch(on)
+		}
 		if on != d.kernelLight {
 			d.kernelLight, d.deviceLight = on, on
 			d.reports++
@@ -128,6 +133,14 @@ func (d *jabraFake) lightsItself(on bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.deviceLight = on
+}
+
+// watchLight makes watch run at each light write from now on, as it is made,
+// with the light the write asks for.
+func (d *jabraFake) watchLight(watch func(on bool)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.watch = watch
 }
 
 type jabraRig struct {
@@ -280,9 +293,13 @@ func (r *jabraRig) warning() string {
 // TestJabraPressTogglesCaptureAndTheLight fails if a press of the Jabra's
 // mute button does not close the microphone, from recording and from
 // listening, and resume a closed unit, or the ring written after a press is
-// not ringMuted, true in closed only. The light check runs too seldom here to
-// repair it: the light must come from the press and the listener's close
-// themselves. Each wait is on the state it names, bounded only by testWait.
+// not ringMuted, true in closed only, or the ring is written while the
+// listener's capture is open. Each light write is checked as it is made: a
+// write made before the capture closes, then the close, can both come before
+// any look at the ring and the capture afterwards (Sol's review of #279). The
+// light check runs too seldom here to repair the ring: the light must come
+// from the press and the listener's close themselves. Each wait is on the
+// state it names, bounded only by testWait.
 func TestJabraPressTogglesCaptureAndTheLight(t *testing.T) {
 	for _, from := range []micState{micRecording, micListening} {
 		t.Run(from.String(), func(t *testing.T) {
@@ -292,26 +309,39 @@ func TestJabraPressTogglesCaptureAndTheLight(t *testing.T) {
 			rig.start(t)
 			device := rig.plugIn()
 			wait("the Jabra connection to clear its warning", func() bool { return rig.warning() == "" && device.reportsSent() > 0 })
+			var writes, writesWhileOpen atomic.Int32
 			if from == micListening {
 				rig.useListening()
 				if err := rig.controls.Pause(); err != nil {
 					t.Fatal(err)
 				}
+				device.watchLight(func(bool) {
+					writes.Add(1)
+					if rig.listenerOpen.Load() {
+						writesWhileOpen.Add(1)
+					}
+				})
 				rig.openListener(t)
 			}
 			if device.shows() || rig.capture.micState() != from {
 				t.Fatalf("control: in %v, the ring shows Muted %t", rig.capture.micState(), device.shows())
 			}
 
+			before := writes.Load()
 			device.press(t)
 			if from == micListening {
 				wait("the press to close the microphone", rig.capture.inClosedState)
-				if device.shows() && rig.listenerOpen.Load() {
-					t.Fatal("the ring changed while the listener's stream was open")
-				}
 				rig.closeListener(t) // the listener leaves at once
 			}
 			wait("the first press to close the microphone and light the Jabra", func() bool { return rig.capture.inClosedState() && device.shows() })
+			if from == micListening {
+				if n := writesWhileOpen.Load(); n != 0 {
+					t.Fatalf("the ring was written %d times while the listener's capture was open", n)
+				}
+				if writes.Load() == before {
+					t.Fatal("control: the light watch saw no write from the press")
+				}
+			}
 			// A person's second press, outside the listener close's cover: the
 			// Jabra's own report would come within jabraOwnMuteWindow of it.
 			wait("the listener close's cover to end", func() bool { return !rig.device.ownOperationAt(jabra.MonotonicNow()) })
