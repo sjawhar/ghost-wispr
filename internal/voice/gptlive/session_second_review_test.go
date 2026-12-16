@@ -19,11 +19,15 @@ import (
 
 var errSecondReviewWrite = errors.New("controlled socket write failure")
 
-// Only writes are faulted: the real WebSocket read side stays live.
+// Only writes are faulted: the real WebSocket read side stays live. With
+// late, a write waits until the installed deadline has passed and then ends
+// with lateErr, as a socket whose deadline came first.
 type secondReviewConn struct {
 	net.Conn
 	mu        sync.Mutex
 	fail      bool
+	late      bool
+	lateErr   error
 	gate      <-chan struct{}
 	entered   chan struct{}
 	deadline  time.Time
@@ -45,6 +49,7 @@ func (c *secondReviewConn) Close() error {
 func (c *secondReviewConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	fail, gate, entered := c.fail, c.gate, c.entered
+	late, lateErr, deadline := c.late, c.lateErr, c.deadline
 	c.mu.Unlock()
 	if entered != nil {
 		select {
@@ -58,6 +63,14 @@ func (c *secondReviewConn) Write(p []byte) (int, error) {
 		case <-c.closed:
 			return 0, net.ErrClosed
 		}
+	}
+	if late {
+		select {
+		case <-time.After(time.Until(deadline)):
+		case <-c.closed:
+			return 0, net.ErrClosed
+		}
+		return 0, lateErr
 	}
 	if fail {
 		return 0, errSecondReviewWrite
@@ -110,6 +123,12 @@ func openSecondReviewSocket(t *testing.T) (*session, *gptlivetest.Conn, *secondR
 	return s, conn, socket
 }
 
+// TestFunctionResultWriteFailureRetiresOnlyBrokenSocket fails if a write the
+// socket refuses by itself does not retire the session, or its Err event
+// does not say the Live connection was lost (ErrDisconnected) and how: a
+// lost connection the writer notices first is one too, and a run must tell
+// it from any other end (in #285's CI run, a measure run's lost connection
+// read "the session ended (write tcp ...: connection reset by peer)").
 func TestFunctionResultWriteFailureRetiresOnlyBrokenSocket(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(answerSocketPhase(fail), func(t *testing.T) {
@@ -128,6 +147,9 @@ func TestFunctionResultWriteFailureRetiresOnlyBrokenSocket(t *testing.T) {
 				if !closed || s.Pending() != 0 {
 					t.Errorf("broken socket closed=%v Pending=%d", closed, s.Pending())
 				}
+				if event := lifecycleEvent(t, s, voice.Err); !errors.Is(event.Err, ErrDisconnected) || !errors.Is(event.Err, errSecondReviewWrite) {
+					t.Errorf("Err event = %v; want ErrDisconnected with the write's error", event.Err)
+				}
 			} else {
 				if err != nil {
 					t.Fatal(err)
@@ -139,6 +161,64 @@ func TestFunctionResultWriteFailureRetiresOnlyBrokenSocket(t *testing.T) {
 		})
 	}
 }
+
+// TestAWriteDeadlineIsNoLostConnection fails if a write that ended at the
+// socket's deadline is reported as a lost connection (ErrDisconnected). The
+// socket's deadline and the write context's timer fall due together, and the
+// socket can report first, its context not yet ended: Sol's review of #295
+// saw "gptlive: Live connection ended: write tcp: i/o timeout" so. Here the
+// write's context has the deadline the socket is given, and its timer never
+// runs (heldTimerContext); the socket waits until that deadline has passed,
+// then reports the transport's timeout, or another error. gorilla/websocket
+// hands a timeout on as an error of its own that says it is one (Timeout)
+// and does not wrap the socket's. The control, a socket that refuses the
+// write at once under the same context, is a lost connection.
+func TestAWriteDeadlineIsNoLostConnection(t *testing.T) {
+	timeout := &net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	isTimeout := func(err error) bool {
+		var ne net.Error
+		return errors.As(err, &ne) && ne.Timeout()
+	}
+	isRefusal := func(err error) bool { return errors.Is(err, errSecondReviewWrite) }
+	for _, tc := range []struct {
+		name string
+		late bool
+		err  error
+		is   func(error) bool
+		lost bool
+	}{
+		{"the transport's timeout at the deadline", true, timeout, isTimeout, false},
+		{"another error once the deadline passed", true, errSecondReviewWrite, isRefusal, false},
+		{"control: a refusal before the deadline", false, errSecondReviewWrite, isRefusal, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, socket := openSecondReviewSocket(t)
+			socket.mu.Lock()
+			socket.late, socket.lateErr, socket.fail = tc.late, tc.err, !tc.late
+			socket.mu.Unlock()
+			ctx := heldTimerContext{Context: context.Background(), deadline: time.Now().Add(100 * time.Millisecond)}
+			if err := s.Answer(ctx, "call", tools.Result{Output: `{"ok":true}`}); !tc.is(err) {
+				t.Fatalf("Answer error = %v, want the socket's %v", err, tc.err)
+			}
+			event := lifecycleEvent(t, s, voice.Err)
+			if lost := errors.Is(event.Err, ErrDisconnected); lost != tc.lost || !tc.is(event.Err) {
+				t.Errorf("Err event = %v; want the socket's error, a lost connection: %v", event.Err, tc.lost)
+			}
+		})
+	}
+}
+
+// heldTimerContext has a deadline but never ends by itself: a write's
+// context derived from it (sendContext) has that deadline and gives the
+// socket the same, and it has not ended when the socket reports, as when
+// the socket's deadline comes before the context's timer runs.
+type heldTimerContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c heldTimerContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
 func answerSocketPhase(fail bool) string {
 	if fail {
 		return "write_failure"

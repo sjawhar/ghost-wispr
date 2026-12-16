@@ -412,12 +412,16 @@ func TestASessionGPTLiveClosesIsReopened(t *testing.T) {
 // TestALostConnectionIsReopenedAndSaysHow fails if a GPT-Live connection lost with no
 // session.closed, as the D23c run of 2026-12-16 lost two, is not followed by a new session, or if
 // run-end.json and the report do not say how it ended: that run's said "the session ended", and
-// its stderr only "gptlive: Live connection ended".
+// its stderr only "gptlive: Live connection ended". The test server drops the connection while
+// the run streams audio to it, and how the network reports that varies from run to run: the
+// reader can find a close 1006 or a reset, the writer a reset or a broken pipe (on two busy CPUs,
+// 10 runs in 100 found other than the close 1006 this test once required). Each is a lost
+// connection, and must be named as one, with its cause, whatever its words.
 func TestALostConnectionIsReopenedAndSaysHow(t *testing.T) {
 	runParallel(t)
 	checkReopen(t, &reopenCase{
 		drops: true, newAnswers: true, first: []string{"1-list.wav", "2-list.wav"}, reopened: []string{"2-list.wav", "3-list.wav", "4-list.wav"},
-		ended:   "the session ended (gptlive: Live connection ended: websocket: close 1006 (abnormal closure)) after ",
+		ended: "the session ended (gptlive: Live connection ended: ", cause: true,
 		verdict: "PASS: every measured word lies inside its window; list 112 measured, 0 unknown",
 	})
 }
@@ -435,11 +439,12 @@ func TestANewSessionThatAnswersNothingEndsTheRun(t *testing.T) {
 // reopenCase is one run of checkReopen: whether GPT-Live closes the first session itself once
 // the second question has played (closes), or its connection is lost then (drops), else it
 // answers none after the first; whether the new session answers, the questions each session must
-// ask, why the first must have ended and the run stopped, and its verdict.
+// ask, why the first must have ended and the run stopped, and its verdict. With cause, the
+// reason why the first ended must go on past ended with a cause, before its closing parenthesis.
 type reopenCase struct {
-	closes, drops, newAnswers bool
-	first, reopened           []string
-	ended, stop, verdict      string
+	closes, drops, newAnswers, cause bool
+	first, reopened                  []string
+	ended, stop, verdict             string
 }
 
 // verdictIs says whether last is the verdict want names: a PASS by what follows its colon, with
@@ -452,7 +457,8 @@ func verdictIs(last, want string) bool {
 }
 
 // checkReopen runs four list questions over GPT-Live's test server as tc says, and checks the
-// run's verdict live and under -score, each session's questions.jsonl and run-end.json.
+// run's verdict live and under -score, each session's questions.jsonl and run-end.json, and that
+// both reports say why the first session ended, as run-end.json keeps it.
 func checkReopen(t *testing.T, tc *reopenCase) {
 	t.Helper()
 	out := filepath.Join(t.TempDir(), "run")
@@ -544,13 +550,42 @@ func checkReopen(t *testing.T, tc *reopenCase) {
 	var end timelineEndLine
 	if err := json.Unmarshal(data, &end); err != nil || end.Stopped == nil || !end.Final || len(end.Reopened) != 1 || !strings.HasPrefix(end.Reopened[0], tc.ended) ||
 		!strings.HasPrefix(*end.Stopped, tc.stop) || tc.stop == "" && *end.Stopped != "" {
-		t.Errorf("%s holds %s; want final, reopened once for %q, stopped %q", timelineEndFile, data, tc.ended, tc.stop)
+		t.Fatalf("%s holds %s; want final, reopened once for %q, stopped %q", timelineEndFile, data, tc.ended, tc.stop)
+	}
+	if cause := strings.TrimSpace(parenthesised(strings.TrimPrefix(end.Reopened[0], tc.ended))); tc.cause && cause == "" {
+		t.Errorf("%s says the first session ended %q, with no cause after %q", timelineEndFile, end.Reopened[0], tc.ended)
+	}
+	// analyseRun's line for the session that ended short, live and under -score.
+	said := ": " + end.Reopened[0] + "; the run went on in session 2 "
+	if !strings.Contains(stdout.String(), said) {
+		t.Errorf("the live report does not say why the first session ended (%q)\n%s", end.Reopened[0], report)
 	}
 	var scored strings.Builder
 	scoreTimeline(t.Context(), &timelineOptions{score: out}, deepgram.client(), &scored, &stderr)
 	if last := lastLine(scored.String()); !verdictIs(last, tc.verdict) {
 		t.Errorf("-score of the kept run: %q, want %q\n%s", last, tc.verdict, scored.String())
 	}
+	if !strings.Contains(scored.String(), said) {
+		t.Errorf("-score of the kept run does not say why the first session ended (%q)\n%s", end.Reopened[0], scored.String())
+	}
+}
+
+// parenthesised is s up to the parenthesis that closes one opened before it, nested ones kept:
+// "close 1006 (abnormal closure)" of "close 1006 (abnormal closure)) after 5.4 s". It is ""
+// when none closes it.
+func parenthesised(s string) string {
+	depth := 1
+	for i, r := range s {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			if depth--; depth == 0 {
+				return s[:i]
+			}
+		}
+	}
+	return ""
 }
 
 // TestTheRunKeepsGPTLivesOtherEvents fails if a live run over GPT-Live's test server does not
