@@ -1,6 +1,8 @@
 package gptlive
 
 import (
+	"bytes"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +22,66 @@ import (
 // let go, the speech's words come as Said before Closed, and no SpeechStarted
 // comes at all.
 func TestCloseCutsQueuedSpeechBeforeItReturns(t *testing.T) {
+	q := queueUnstartedSpeech(t)
+	q.holdEvents()
+	closed := make(chan error, 1)
+	go func() { closed <- q.s.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return")
+	}
+	q.nothingPlaysAfterClose(t)
+}
+
+// TestCloseKeepsItsBoundWhileTheTeardownHoldsTheSession fails if Close waits
+// on the session's lock to cut its playback. The server confirms the close
+// first, so the teardown (finishLocked) begins on the socket's reader and
+// holds the session's lock while it reports the queued speech's words; the
+// test holds the event queue's lock, so that report waits, the lock held all
+// the while. Close must still return within K1's 500 ms, and nothing of the
+// session may play once it has (TestCloseCutsQueuedSpeechBeforeItReturns'
+// checks): the teardown, which waits, has cut nothing yet.
+func TestCloseKeepsItsBoundWhileTheTeardownHoldsTheSession(t *testing.T) {
+	q := queueUnstartedSpeech(t)
+	q.holdEvents()
+	q.conn.SessionClosed()
+	waitTeardownReporting(t, q.s)
+	started := time.Now()
+	closed := make(chan error, 1)
+	go func() { closed <- q.s.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(started); took > 500*time.Millisecond {
+			t.Fatalf("Close took %v while the teardown held the session's lock; K1 gives it 500ms", took)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close exceeded its 500ms bound while the teardown held the session's lock")
+	}
+	q.nothingPlaysAfterClose(t)
+}
+
+// queuedSpeech is a session whose one speech holds its words and has its
+// audio queued on an Output that has not yet opened its stream: the speech
+// has not started. release lets the stream open; letEventsGo lets go of the
+// event queue's lock, once holdEvents took it.
+type queuedSpeech struct {
+	s           *session
+	conn        interface{ SessionClosed() }
+	id          uint64
+	stream      *closeCutStream
+	release     func()
+	letEventsGo func()
+}
+
+func queueUnstartedSpeech(t *testing.T) *queuedSpeech {
+	t.Helper()
 	gate, entered := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(gate) })
 	enter := sync.OnceFunc(func() { close(entered) })
@@ -54,44 +116,47 @@ func TestCloseCutsQueuedSpeechBeforeItReturns(t *testing.T) {
 	if active == nil || started || queued != 1 {
 		t.Fatalf("control: speech %v started=%t with %d words held; want an unstarted speech holding its words", active != nil, started, queued)
 	}
+	q := &queuedSpeech{s: s, conn: conn, id: id, stream: stream, release: release, letEventsGo: func() {}}
+	t.Cleanup(func() { q.letEventsGo() })
+	return q
+}
 
-	s.eventMu.Lock()
-	letEventsGo := sync.OnceFunc(s.eventMu.Unlock)
-	t.Cleanup(letEventsGo)
-	closed := make(chan error, 1)
-	go func() { closed <- s.Close() }()
-	select {
-	case err := <-closed:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close did not return")
-	}
+// holdEvents takes the event queue's lock, so that the teardown's report of
+// the queued speech's words waits until letEventsGo.
+func (q *queuedSpeech) holdEvents() {
+	q.s.eventMu.Lock()
+	q.letEventsGo = sync.OnceFunc(q.s.eventMu.Unlock)
+}
 
-	release()
+// nothingPlaysAfterClose, once Close has returned, lets the stream open and
+// checks that its first writes hold none of the speech's samples; then lets
+// the events go and checks that the speech's words come once as Said, and no
+// SpeechStarted comes, before the events close.
+func (q *queuedSpeech) nothingPlaysAfterClose(t *testing.T) {
+	t.Helper()
+	q.release()
 	// Once its stream is open the mixer writes a frame every period: silence,
 	// or what the Output still holds.
 	for range 5 {
 		select {
-		case <-stream.written:
+		case <-q.stream.written:
 		case <-time.After(10 * time.Second):
 			t.Fatal("control: the Output wrote no frame to its opened stream")
 		}
 	}
-	if n := stream.voicedSamples(); n != 0 {
+	if n := q.stream.voicedSamples(); n != 0 {
 		t.Errorf("%d samples of the session's speech played after Close returned", n)
 	}
 
-	letEventsGo()
+	q.letEventsGo()
 	var said []voice.TalkEvent
 	deadline := time.After(10 * time.Second)
 	for {
 		select {
-		case event, ok := <-s.Events():
+		case event, ok := <-q.s.Events():
 			if !ok {
-				if len(said) != 1 || said[0].Text != "The queued answer." || said[0].Speech != id {
-					t.Errorf("Said = %+v before the events closed, want the queued speech's words once, under speech %d", said, id)
+				if len(said) != 1 || said[0].Text != "The queued answer." || said[0].Speech != q.id {
+					t.Errorf("Said = %+v before the events closed, want the queued speech's words once, under speech %d", said, q.id)
 				}
 				return
 			}
@@ -106,6 +171,36 @@ func TestCloseCutsQueuedSpeechBeforeItReturns(t *testing.T) {
 		case <-deadline:
 			t.Fatal("the events did not end after Close")
 		}
+	}
+}
+
+// waitTeardownReporting waits until the session's teardown waits, holding
+// the session's lock, to report the queued speech's words: a goroutine is in
+// finishLocked's emit, and the session's lock is held.
+func waitTeardownReporting(t *testing.T, s *session) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	stacks := make([]byte, 64*1024)
+	for {
+		n := runtime.Stack(stacks, true)
+		if n == len(stacks) {
+			stacks = make([]byte, 2*len(stacks))
+			continue
+		}
+		for _, stack := range bytes.Split(stacks[:n], []byte("\n\n")) {
+			if !bytes.Contains(stack, []byte("gptlive.(*session).finishLocked(")) || !bytes.Contains(stack, []byte("gptlive.(*session).emit(")) {
+				continue
+			}
+			if s.mu.TryLock() {
+				s.mu.Unlock()
+				break
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the teardown never waited, holding the session's lock, to report the queued speech's words\n%s", stacks[:n])
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

@@ -265,11 +265,16 @@ type session struct {
 	recent []recentDelta
 	// speeches are those whose SpeechEnded is still to come, by id;
 	// lastPlay is closed once the newest speech's play loop returns, which
-	// the next one waits for. playing are the speeches some of whose audio
-	// may still wait on the speaker (mayPlay), oldest first: D1's close of a
-	// speech is not the end of its playback, which Close still cuts.
-	speeches         map[uint64]*speech
-	lastPlay         chan struct{}
+	// the next one waits for.
+	speeches map[uint64]*speech
+	lastPlay chan struct{}
+	// playing are the speeches some of whose audio may still wait on the
+	// speaker (mayPlay), oldest first: D1's close of a speech is not the end
+	// of its playback, which Close still cuts. playMu guards it, not mu, so
+	// that Close can cut the session's playback while the teardown holds mu
+	// (cutPlayback). playMu is taken after mu, and nothing waits while
+	// holding it but a speech's lock and the Output's.
+	playMu           sync.Mutex
 	playing          []*speech
 	fragments        []fragment
 	pendingUncertain bool
@@ -1032,7 +1037,9 @@ func (s *session) outputAudio(delta string) {
 		s.startIfTakenLocked(sp)
 		s.endIfDueLocked(sp)
 	}
+	s.playMu.Lock()
 	s.playing = slices.DeleteFunc(s.playing, func(sp *speech) bool { return !sp.mayPlay() })
+	s.playMu.Unlock()
 	start := s.seg.n
 	if s.trace != nil {
 		s.trace(TraceEvent{Kind: TraceAudio, N: start, Audio: slices.Clone(pcm)})
@@ -1140,7 +1147,9 @@ func (s *session) openSpeechLocked(start int64) *speech {
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
 	}
 	s.lastPlay = active.played
+	s.playMu.Lock()
 	s.playing = append(s.playing, active)
+	s.playMu.Unlock()
 	// The deltas that end where the next begins, back from the opening one.
 	from, next := len(s.recent), start
 	for from > 0 && s.recent[from-1].start+int64(len(s.recent[from-1].pcm)/2) == next {
@@ -1902,9 +1911,10 @@ func (s *session) Saved() []voice.SeedTurn {
 }
 
 // Close ends the session within K1's 500 ms bound. Nothing of it plays once
-// Close returns: it cuts the session's playback first (cutPlayback), before it
-// asks the server to close, and returns at its deadline even if the rest of
-// the teardown (finishLocked) is still under way.
+// Close returns: it cuts the session's playback first (cutPlayback), which
+// waits on no lock the teardown holds, before it asks the server to close,
+// and returns at its deadline even if the rest of the teardown (finishLocked)
+// is still under way.
 func (s *session) Close() error {
 	// The write, acknowledgement and teardown share this deadline. The
 	// remaining 100 ms of K1's 500 ms bound is for scheduling and return.
@@ -1942,20 +1952,20 @@ func (s *session) Close() error {
 // cutPlayback stops what the session's speeches still have to play: each
 // speech's play loop stops, and the Output drops what of them it holds
 // (Cancel). The session's context is cancelled first, so no later delta opens
-// a speech, and a play loop's write after the Cancel fails: no speech of the
-// session can start once this returns. The words the speeches held stay, for
-// finishLocked to report.
+// a speech, and a play loop's write after the Cancel fails, as does one of a
+// speech begun since the speeches were read: no speech of the session can
+// start once this returns. It takes only playMu, a speech's lock and the
+// Output's, never mu, which the teardown holds while it waits on the event
+// queue. The words the speeches held stay, for finishLocked to report.
 func (s *session) cutPlayback() {
-	s.mu.Lock()
-	cut := s.current != nil
-	for _, sp := range s.playing {
+	s.playMu.Lock()
+	playing := slices.Clone(s.playing)
+	s.playMu.Unlock()
+	cut := false
+	for _, sp := range playing {
 		cut = cut || sp.mayPlay()
 		sp.stop()
 	}
-	for _, sp := range s.speeches {
-		sp.stop()
-	}
-	s.mu.Unlock()
 	if cut {
 		s.start.Out.Cancel(audio.InputVoice)
 	}
@@ -2082,11 +2092,13 @@ func (s *session) finishLocked(err error) {
 	// The close cuts the session's audio still to play: the open speech's,
 	// and any a speech D1 closed left waiting on the speaker.
 	cut := active != nil
+	s.playMu.Lock()
 	for _, sp := range s.playing {
 		cut = cut || sp.mayPlay()
 		sp.stop()
 	}
 	s.playing = nil
+	s.playMu.Unlock()
 	// It ends every speech still to end: its Output end, past the listener's
 	// removal, will not come.
 	now := time.Now()
