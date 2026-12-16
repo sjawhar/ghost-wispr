@@ -16,8 +16,9 @@ import (
 var errRowInsert = errors.New("injected row insert failure")
 
 // insertFailingRecorder fails the first failures inserts of a said row with
-// text, and holds that row's inserts while block is set. Every other call
-// reaches the fake recorder unchanged.
+// text, and holds that row's inserts while block is set; and fails the first
+// unknownFailures decisions to delivery_unknown. Every other call reaches the
+// fake recorder unchanged.
 type insertFailingRecorder struct {
 	*fakeLoopRecorder
 
@@ -28,6 +29,36 @@ type insertFailingRecorder struct {
 	attempts int
 	release  chan struct{}
 	entered  chan struct{}
+
+	unknownFailures int
+	unknownCalls    int
+}
+
+// failUnknown fails the next failures decisions to delivery_unknown.
+func (r *insertFailingRecorder) failUnknown(failures int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.unknownFailures, r.unknownCalls = failures, 0
+}
+
+func (r *insertFailingRecorder) SetVoiceDelivery(id int64, text, status string, held bool, exchange int, from, to time.Time) (bool, error) {
+	r.mu.Lock()
+	fail := false
+	if status == storage.VoiceDeliveryUnknown {
+		r.unknownCalls++
+		fail = r.unknownCalls <= r.unknownFailures
+	}
+	r.mu.Unlock()
+	if fail {
+		return false, errRowInsert
+	}
+	return r.fakeLoopRecorder.SetVoiceDelivery(id, text, status, held, exchange, from, to)
+}
+
+func (r *insertFailingRecorder) unknownTries() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.unknownCalls
 }
 
 func (r *insertFailingRecorder) configure(text string, failures int, block bool) (entered <-chan struct{}, release func()) {
@@ -292,5 +323,68 @@ func TestRecordSettledNamesTheExchangesItCovers(t *testing.T) {
 	own := nextSettled(t, lines)
 	if own.sessionID != session || own.exchanges != "2" || own.at < early.at {
 		t.Fatalf("the second conversation's line: session %q exchanges %q at %d (first at %d), want %q and \"2\"", own.sessionID, own.exchanges, own.at, early.at, session)
+	}
+}
+
+// TestAnAbandonedDeliveryThatCannotBeStoredMakesTheRecordIncomplete fails
+// unless the write that decides an abandoned pending row unknown counts
+// toward record_settled's complete (Sol's seventh review of #274). A segment
+// deletion in another recording session drops every exchange's heard words,
+// which abandons the pending answer of a conversation in sess-1. One failed
+// write is tried again and the row is unknown, the record complete; two leave
+// it pending, and the record incomplete. Control: with no failure the row is
+// unknown and the record complete.
+func TestAnAbandonedDeliveryThatCannotBeStoredMakesTheRecordIncomplete(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int
+		status   string
+		complete bool
+	}{
+		{name: "control: no failure", status: storage.VoiceDeliveryUnknown, complete: true},
+		{name: "one failed write", failures: 1, status: storage.VoiceDeliveryUnknown, complete: true},
+		{name: "two failed writes", failures: 2, status: storage.VoiceDeliveryPending, complete: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, rec, lines := newSettledRig(t)
+			r.voice.lingers = true
+			c := r.wake("first question")
+			t.Cleanup(c.endEvents)
+			c.setPending(1)
+			r.l.mu.Lock()
+			tk := r.l.ex.talk
+			r.l.mu.Unlock()
+			if !c.send(TalkEvent{Kind: Said, Speech: 11, Fragment: "answer", Text: "The answer."}) ||
+				!c.send(TalkEvent{Kind: SpeechEnded, Speech: 11}) {
+				t.Fatal("control: the loop did not take the provisional answer")
+			}
+			r.quiet()
+			drainRecord(t, r)
+			original := onlySaidRow(t, r.rec)
+			if original.Status != storage.VoiceDeliveryPending || original.SessionID != "sess-1" {
+				t.Fatalf("control: row = %+v, want pending in sess-1", original)
+			}
+			rec.failUnknown(tc.failures)
+			r.l.SegmentsDeleted("sess-0")
+			c.endEvents()
+			waitClosed(t, "the talk's event reader", tk.eventsDone)
+			line := nextSettled(t, lines)
+			waitClosed(t, "the talk", tk.gone)
+			var got storage.VoiceItem
+			for _, row := range line.rows {
+				if row.ID == original.ID {
+					got = row
+				}
+			}
+			if got.ID == 0 || got.Status != tc.status || got.Exchange != original.Exchange {
+				t.Fatalf("row at record_settled = %+v, want row %d %q in exchange %d", got, original.ID, tc.status, original.Exchange)
+			}
+			if line.complete != tc.complete || line.exchanges != "1" {
+				t.Fatalf("record_settled complete %v exchanges %q, want %v and \"1\"", line.complete, line.exchanges, tc.complete)
+			}
+			if want := min(tc.failures+1, 2); rec.unknownTries() != want {
+				t.Fatalf("decisions to unknown: %d, want %d", rec.unknownTries(), want)
+			}
+		})
 	}
 }

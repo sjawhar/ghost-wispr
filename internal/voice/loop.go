@@ -1530,7 +1530,9 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 						// exchange and span.
 						_, fallbackErr := rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
 							row.originExchange, row.originFrom, row.originTo)
-						if fallbackErr != nil {
+						// A row an erasure removed at its own span is gone,
+						// not lost.
+						if fallbackErr != nil && !errors.Is(fallbackErr, storage.ErrVoiceItemErased) {
 							l.logf("voice: mark undecided delivery unknown: %v", fallbackErr)
 							l.lostRow(tk)
 						}
@@ -1574,14 +1576,24 @@ func (l *Loop) abandonSaidLocked(ex *loopExchange) {
 			continue
 		}
 		text := said.publishedText
-		row, sessionID := said.row, ex.sessionID
+		row, sessionID, tk := said.row, ex.sessionID, ex.talk
 		l.effects.push(func() {
 			if row.id == 0 {
 				return
 			}
-			if _, err := rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
-				row.originExchange, row.originFrom, row.originTo); err != nil {
+			// Tried once more, as a decision is; a row an erasure removed is
+			// gone, not lost. A row still pending leaves the record
+			// incomplete (record_settled).
+			var err error
+			for range 2 {
+				if _, err = rec.SetVoiceDelivery(row.id, text, storage.VoiceDeliveryUnknown, false,
+					row.originExchange, row.originFrom, row.originTo); err == nil || errors.Is(err, storage.ErrVoiceItemErased) {
+					break
+				}
 				l.logf("voice: mark an abandoned delivery unknown: %v", err)
+			}
+			if err != nil && !errors.Is(err, storage.ErrVoiceItemErased) {
+				l.lostRow(tk)
 			}
 			if notify := l.cfg.Notify; notify != nil {
 				notify(EventRecordUpdated, sessionID)
