@@ -32,6 +32,10 @@ type fakeLoopClock struct {
 	mu     sync.Mutex
 	now    time.Time
 	timers []*fakeLoopTimer
+	// keeps, when set, keeps each timer stopped before it ran, its function
+	// with it, as Go's runtime may keep a stopped timer in its heap.
+	keeps   bool
+	stopped []*fakeLoopTimer
 }
 
 type fakeLoopTimer struct {
@@ -62,6 +66,9 @@ func (t *fakeLoopTimer) Stop() bool {
 	defer t.c.mu.Unlock()
 	active := !t.done
 	t.done = true
+	if active && t.c.keeps {
+		t.c.stopped = append(t.c.stopped, t)
+	}
 	return active
 }
 

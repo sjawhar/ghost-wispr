@@ -51,12 +51,18 @@ func (l *questionLog) none(t *testing.T, what string, d time.Duration) {
 }
 
 // newQuestionRig is newRig over c, or newDrivingRig's voice when driving,
-// with its questions logged.
+// with its questions logged. Its follow-up window closes only when a test
+// says, and none here does: each test speaks a follow-up after it read the
+// log, and on a busy machine that came after the window's 200 ms of real
+// time, which ended the exchange first (INFRA-1027). FollowUpWait is a
+// nanosecond: a window the clock closed would close before the follow-up.
 func newQuestionRig(t *testing.T, c *fakeConcierge, driving bool) (*rig, *questionLog) {
 	t.Helper()
 	log := &questionLog{ch: make(chan Question, 16)}
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
 		cfg.Question = log.add
+		cfg.FollowUpWait = time.Nanosecond
+		cfg.followUpAfter = func(time.Duration, func()) *time.Timer { return time.AfterFunc(time.Hour, func() {}) }
 		if driving {
 			v := drivingVoice{r.voice}
 			cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
@@ -230,6 +236,9 @@ func TestEachTurnOfAnExchangeIsLoggedAndNothingElse(t *testing.T) {
 	if q := log.next(t); q.Heard != "what is happening with ABC-12?" {
 		t.Fatalf("the first turn logged %+v", q)
 	}
+	// Late, past the window's FollowUpWait, as on a busy machine: the window
+	// is the test's, so the follow-up still reaches the exchange.
+	time.Sleep(50 * time.Millisecond)
 	r.heard("And who holds it?", true, true)
 	r.waitTurn()
 	waitSaid(t, sess) // its frame is written: the speaker has it to play
