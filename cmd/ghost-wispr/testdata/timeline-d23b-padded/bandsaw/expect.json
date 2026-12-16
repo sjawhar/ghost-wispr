@@ -1,0 +1,23 @@
+{
+ "text": "bandsaw",
+ "window": [
+  106080,
+  159840
+ ],
+ "deepgram": [
+  124320,
+  185760
+ ],
+ "trimmed": [
+  124320,
+  150240
+ ],
+ "source": {
+  "run": "run-d23b-20261215-2020/keep",
+  "release": "c3a9809e",
+  "word": 2597,
+  "question": "102-back.wav",
+  "from": 62781600,
+  "to": 63040800
+ }
+}

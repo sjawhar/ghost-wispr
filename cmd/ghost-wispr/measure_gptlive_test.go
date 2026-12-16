@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -196,10 +197,14 @@ type fakeListen struct {
 	stored       []storedRegion
 	// edit, when set, renames each word it is given, or drops it (keep false),
 	// in every answer, the insert control's included.
-	edit     func(name string) (renamed string, keep bool)
-	mu       sync.Mutex
-	asked    []*http.Request
-	answered map[string]json.RawMessage
+	edit func(name string) (renamed string, keep bool)
+	// insertPad, when set, pads the end of each word it names by that many seconds in the
+	// answer to a stored region with zeros inserted, control (b)'s, as a transcriber may pad a
+	// word's end over silence in one transcription and not in another.
+	insertPad map[string]float64
+	mu        sync.Mutex
+	asked     []*http.Request
+	answered  map[string]json.RawMessage
 }
 
 // storedRegion is one region's audio and Deepgram's words for it.
@@ -314,6 +319,7 @@ func (f *fakeListen) storedWords(pcm []int16) []deepgramWord {
 				if w.End >= at {
 					w.End++
 				}
+				w.End += f.insertPad[w.Word]
 				moved[i] = w
 			}
 			return moved
@@ -666,7 +672,11 @@ func TestTheInsertControlComparesOnlyWordsOnceInEach(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"results": map[string]any{"channels": []any{map[string]any{"alternatives": []any{map[string]any{"words": after}}}}}})
 			}))
 			t.Cleanup(srv.Close)
-			line, ok := insertControl(t.Context(), &timelineDeepgram{url: srv.URL, client: srv.Client()}, make([]byte, 12*timelineRate), before)
+			var tones [][2]float64
+			for i := range names {
+				tones = append(tones, [2]float64{float64(i), float64(i) + 0.2})
+			}
+			line, ok := insertControl(t.Context(), &timelineDeepgram{url: srv.URL, client: srv.Client()}, toneAt(tones...), before)
 			if !ok {
 				t.Fatalf("control (b) = %q, false; want true: every word once in each moved as the audio did", line)
 			}
@@ -935,46 +945,66 @@ func TestOnceKeepsThreeUnansweredQuestionsAtTheEnd(t *testing.T) {
 }
 
 // keptRun2 is the run-2 fixture (internal/voice/gptlive/testdata/timeline-run2) as a kept
-// directory: primary.pcm built from loud.json, a 2,000-peak tone in each loud frame and zeros
-// elsewhere, and transcript.jsonl and deepgram-regions.json as the fixture holds them. Its fake
-// Deepgram answers each region's audio with the fixture's words, and control (b)'s with them
-// moved past the zeros.
+// directory (keptFixture). Run 2's live instrument checked the adapter's clock and found no
+// fault, and did not end short: at 57531a6e it gave its window verdict, as
+// run-keep-20261214-2119/report.txt's last line does, only once every Trace event's n matched its
+// own count and the run had not ended short (a short end replaced that verdict with UNKNOWN).
+// That release kept no record of either.
 func keptRun2(t *testing.T) (dir string, deepgram *fakeListen) {
 	t.Helper()
-	fixture := filepath.Join("..", "..", "internal", "voice", "gptlive", "testdata", "timeline-run2")
+	return keptFixture(t, filepath.Join("..", "..", "internal", "voice", "gptlive", "testdata", "timeline-run2"))
+}
+
+// keptFixture is a fixture of kept-run files as a kept directory: primary.pcm built from
+// loud.json, each frame a square wave at its peak when it gives each frame's peak (peaks), else
+// a 2,000-peak tone in each loud frame and zeros elsewhere; transcript.jsonl,
+// deepgram-regions.json and, when the fixture has one, questions.jsonl as it holds them; an
+// adapter-clock.json with no fault and a final run-end.json with no stop. Its fake Deepgram
+// answers each region's audio with the fixture's words, and control (b)'s with them moved past
+// the zeros.
+func keptFixture(t *testing.T, fixture string) (dir string, deepgram *fakeListen) {
+	t.Helper()
 	var loud struct {
-		Samples   int64      `json:"samples"`
-		Intervals [][3]int64 `json:"intervals"`
+		Samples   int64     `json:"samples"`
+		Intervals [][]int64 `json:"intervals"`
+		Peaks     []int16   `json:"peaks"`
 	}
 	readFixture(t, filepath.Join(fixture, "loud.json"), &loud)
 	pcm := make([]int16, loud.Samples)
 	for _, iv := range loud.Intervals {
-		for i := iv[0] * timelineFrame; i < min(iv[1]*timelineFrame, loud.Samples); i++ {
+		for i := iv[0] * timelineFrame; i < min(iv[1]*timelineFrame, loud.Samples) && loud.Peaks == nil; i++ {
 			pcm[i] = int16(2000 * (1 - 2*(i%2)))
+		}
+	}
+	for f, peak := range loud.Peaks {
+		for i := int64(f) * timelineFrame; i < min(int64(f+1)*timelineFrame, loud.Samples); i++ {
+			pcm[i] = peak * int16(1-2*(i%2))
 		}
 	}
 	dir = t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "primary.pcm"), int16Bytes(pcm), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"transcript.jsonl", timelineRegionsFile} {
+	end := `{"stopped":"","final":true}`
+	for _, name := range []string{"transcript.jsonl", timelineRegionsFile, timelineQuestionsFile} {
 		data, err := os.ReadFile(filepath.Join(fixture, name))
+		if name == timelineQuestionsFile && errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			t.Fatal(err)
+		}
+		if name == timelineQuestionsFile {
+			end = fmt.Sprintf(`{"stopped":"","final":true,"asked":[%d]}`, bytes.Count(bytes.TrimSpace(data), []byte("\n"))+1)
 		}
 		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// Run 2's live instrument checked the adapter's clock and found no fault, and did not end
-	// short: at 57531a6e it gave its window verdict, as run-keep-20261214-2119/report.txt's last
-	// line does, only once every Trace event's n matched its own count and the run had not ended
-	// short (a short end replaced that verdict with UNKNOWN). That release kept no record of
-	// either.
 	if err := os.WriteFile(filepath.Join(dir, "adapter-clock.json"), []byte(`{"fault":""}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "run-end.json"), []byte(`{"stopped":"","final":true}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "run-end.json"), []byte(end), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var regions []timelineRegion
@@ -1018,11 +1048,14 @@ func readWindows(t *testing.T, dir string) []timelineWindowLine {
 
 // TestScoringTheKeptRun2ReproducesTheAnalysis fails if -score, on run 2's fixture as a kept
 // directory with no questions.jsonl, does not rebuild the analysis's 742 measured words (each
-// at its audio within 1 ms of words.json), score them as one list kind with 0 outside their
-// windows and 0 unknown, give the delays the analysis published (window alone: median 795, 90th
-// percentile 1,040, max 1,245, min 375 ms, within 1 ms; with H2: median 9,158, 90th percentile
-// 15,260, max 21,260 ms, within 20 ms), write one windows.jsonl line per measured word, run
-// control (a) with each move FAILing, and PASS.
+// over words.json's Deepgram span less the silent frames at its ends; the fixture holds sound in
+// its loud frames only, so within that span, from a loud frame's start to a loud frame's end),
+// score them as one list kind with 0 outside their windows and 0 unknown, give the delays the
+// second scorer gives on the same kept files with the
+// same trim (recommended.py --score, 2026-12-15: window alone median 840, 90th percentile 1,120,
+// max 1,440, min 415 ms; with H2 median 9,250, 90th percentile 15,296, max 21,260 ms; the
+// analysis published 795, 1,040, 1,245, 375 and 9,158, 15,260, 21,260 on untrimmed spans), write
+// one windows.jsonl line per measured word, run control (a) with each move FAILing, and PASS.
 func TestScoringTheKeptRun2ReproducesTheAnalysis(t *testing.T) {
 	dir, deepgram := keptRun2(t)
 	var stdout, stderr strings.Builder
@@ -1033,6 +1066,7 @@ func TestScoringTheKeptRun2ReproducesTheAnalysis(t *testing.T) {
 		"primary stream: 1006.5 s",
 		"runs: 39; anchors: 39",
 		"words list: 742 measured, 0 outside their windows, 0 unknown",
+		"0 with only digital silence inside Deepgram's span in its region, not measured",
 		"G-b list: largest gap from the latest text to a loud frame's end 1260 ms; G-b fires past 1860 ms",
 		`with its audio start before its window's start by 100 ms: FAIL: 1 of the measured words lie outside their windows (list 1)`,
 		`with its audio end past its window's end by 100 ms: FAIL: 1 of the measured words lie outside their windows (list 1)`,
@@ -1056,11 +1090,26 @@ func TestScoringTheKeptRun2ReproducesTheAnalysis(t *testing.T) {
 	if len(lines) != 742 || len(analysed) != 742 {
 		t.Fatalf("windows.jsonl holds %d lines, the analysis %d words; want 742 and 742", len(lines), len(analysed))
 	}
+	pcm, err := os.ReadFile(filepath.Join(dir, "primary.pcm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	loudAt := func(sample int64) bool { // the 20 ms frame that holds sample is loud
+		f := sample / timelineFrame * timelineFrame
+		for i := f; i < f+timelineFrame && 2*i+2 <= int64(len(pcm)); i++ {
+			if v := int16(binary.LittleEndian.Uint16(pcm[2*i:])); v >= timelineLoudPeak || v <= -timelineLoudPeak {
+				return true
+			}
+		}
+		return false
+	}
 	var delays, h2 []float64
 	for i, line := range lines {
 		want := analysed[i]
-		if line.Word != want.SaidIndex || math.Abs(line.AudioStart/timelinePerMS-want.AudioStart) > 1 || math.Abs(line.AudioEnd/timelinePerMS-want.AudioEnd) > 1 {
-			t.Fatalf("measured word %d is transcript word %d over [%.1f, %.1f] ms; the analysis has %d over [%.1f, %.1f] ms", i, line.Word, line.AudioStart/timelinePerMS, line.AudioEnd/timelinePerMS, want.SaidIndex, want.AudioStart, want.AudioEnd)
+		start, end := line.AudioStart/timelinePerMS, line.AudioEnd/timelinePerMS
+		if line.Word != want.SaidIndex || start < want.AudioStart-1e-6 || end > want.AudioEnd+1e-6 || start >= end ||
+			!loudAt(int64(math.Floor(line.AudioStart))) || !loudAt(int64(math.Ceil(line.AudioEnd))-1) {
+			t.Fatalf("measured word %d is transcript word %d over [%.1f, %.1f] ms; the analysis has %d over [%.1f, %.1f] ms, which it must lie in, from a loud frame to a loud frame", i, line.Word, start, end, want.SaidIndex, want.AudioStart, want.AudioEnd)
 		}
 		if line.Kind != kindList || line.Outcome != "confirmed" || line.Covered == nil || !*line.Covered || line.DelayMS == nil || line.H2DelayMS == nil {
 			t.Fatalf("windows.jsonl line %d = %+v, want a covered, confirmed list word with its delays", i+1, line)
@@ -1070,17 +1119,19 @@ func TestScoringTheKeptRun2ReproducesTheAnalysis(t *testing.T) {
 	slices.Sort(delays)
 	slices.Sort(h2)
 	near := func(got, want, within float64) bool { return math.Abs(got-want) <= within }
-	if md, p90 := timelinePercentile(delays, 50), timelinePercentile(delays, 90); !near(md, 795, 1) || !near(p90, 1040, 1) || !near(delays[741], 1245, 1) || !near(delays[0], 375, 1) {
-		t.Errorf("delay median %.1f, p90 %.1f, max %.1f, min %.1f ms; want 795, 1040, 1245, 375 within 1 ms", md, p90, delays[741], delays[0])
+	if md, p90 := timelinePercentile(delays, 50), timelinePercentile(delays, 90); !near(md, 840, 1) || !near(p90, 1120, 1) || !near(delays[741], 1440, 1) || !near(delays[0], 415, 1) {
+		t.Errorf("delay median %.1f, p90 %.1f, max %.1f, min %.1f ms; want 840, 1120, 1440, 415 within 1 ms", md, p90, delays[741], delays[0])
 	}
-	if md, p90 := timelinePercentile(h2, 50), timelinePercentile(h2, 90); !near(md, 9158, 20) || !near(p90, 15260, 20) || !near(h2[741], 21260, 20) {
-		t.Errorf("with H2: delay median %.1f, p90 %.1f, max %.1f ms; want 9158, 15260, 21260 within 20 ms", md, p90, h2[741])
+	if md, p90 := timelinePercentile(h2, 50), timelinePercentile(h2, 90); !near(md, 9250, 20) || !near(p90, 15296, 20) || !near(h2[741], 21260, 20) {
+		t.Errorf("with H2: delay median %.1f, p90 %.1f, max %.1f ms; want 9250, 15296, 21260 within 20 ms", md, p90, h2[741])
 	}
 }
 
 // TestTheEarlierFixedWindowFailsTheKeptRun2 fails if the same kept directory, scored with the
 // fixed window D18 replaced ([start_ms + 600, end_ms + 2000]) as a test-only rule, does not
-// FAIL with 434 words outside their windows: the coverage check that passes run 2 can fail.
+// FAIL with 426 words outside their windows (434 on Deepgram's untrimmed spans; 426 by
+// recommended.py's trimmed spans too, 2026-12-15): the coverage check that passes run 2 can
+// fail.
 func TestTheEarlierFixedWindowFailsTheKeptRun2(t *testing.T) {
 	dir, deepgram := keptRun2(t)
 	fixed := func(_ []gptlive.Fragment, words []gptlive.Word, i int, _ gptlive.Anchored) (gptlive.Span, bool) {
@@ -1089,8 +1140,8 @@ func TestTheEarlierFixedWindowFailsTheKeptRun2(t *testing.T) {
 	}
 	var stdout, stderr strings.Builder
 	code := scoreTimeline(t.Context(), &timelineOptions{score: dir, window: fixed}, deepgram.client(), &stdout, &stderr)
-	if code != 1 || !strings.HasSuffix(stdout.String(), "\nFAIL: 434 of the measured words lie outside their windows (list 434)\n") {
-		t.Fatalf("exit %d with\n%s\nwant 1 and FAIL with 434 words outside their windows", code, stdout.String())
+	if code != 1 || !strings.HasSuffix(stdout.String(), "\nFAIL: 426 of the measured words lie outside their windows (list 426)\n") {
+		t.Fatalf("exit %d with\n%s\nwant 1 and FAIL with 426 words outside their windows", code, stdout.String())
 	}
 }
 
@@ -2378,6 +2429,16 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"A later session with no `questions.jsonl`, or a session whose `questions.jsonl` holds fewer or more questions than `run-end.json`'s `asked` says, reads UNKNOWN",
 		"it belongs to the question whose search timed out and is unknown",
 		"So does a run kept by d11c3210, whose format no kept run uses: a `search_timeout` of `true`, which does not say where the run stopped waiting, or more than one session and no `asked`",
+		"A measured word's audio is Deepgram's span for it less the silent frames at its ends, inside the speech Deepgram was given, never past Deepgram's span. A 20 ms frame is silent only when every sample in it is zero",
+		"so every frame that holds a nonzero sample stays in the word, loud or not",
+		"A matched word with only silence inside its span is not measured, and the report's matching line counts it",
+		"it is unknown (\"only a neighbouring word's audio\"), keeps its window but has no coverage, and does not count toward its kind's 100 words. The rule never takes a word whose own audio lies outside its window",
+		"comparing only words that occur once in each of its two transcriptions and whose loud frames the zeros do not split, in either transcription",
+		`Put each right after a ` + "`list`" + ` question, and ask for new, different items of its kind: "Wispr, name six more different fruits, none you named already."`,
+		"Make 195 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 40 `back`",
+		"40 of them about 190, and at least 100 even at half that rate",
+		"how low and how many of the questions asked after the highest the session answered",
+		"where on its stream and why each session it went on from ended",
 		"the next question waits for that answer",
 		"opens a new GPT-Live session and asks again from the first question the old one left unanswered",
 		"Each session is scored on its own stream",

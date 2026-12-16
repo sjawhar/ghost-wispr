@@ -1816,14 +1816,19 @@ provider with its key.
      would be taken for the next question's; the run goes on in a new session from the question
      after it (step 2).
    - `back`: a short follow-up, played once the answer before it has had 2 s with no loud frame
-     (the voice's speech closed), so the answers come about 4 s apart. Put each after a `list` or
-     `explain` question. When the answer before it goes on after the follow-up started (a pause
-     inside that answer outlasted 2 s), it is recorded as `barge`: audio whose text continues
-     that answer's run of transcript (the rule's runs: one run is one answer), text that came
-     before the follow-up while it plays, or text with its `start_ms` and `end_ms` while it plays
-     or after it. Text with no times shows nothing of whose answer it is, so the question stays
-     `back`, whose unknown words are bounded; so does the reply to its own wake word, which comes
-     on a timeline of its own.
+     (the voice's speech closed), so the answers come about 4 s apart. Put each right after a
+     `list` question, and ask for new, different items of its kind: "Wispr, name six more
+     different fruits, none you named already." Only new items are measured: in the run of
+     2026-12-15, 25 `back` questions that asked to say the list again, to pick one, for a
+     favourite or for one more example gave 38 measured words, since their answers repeated the
+     list, gave one word, or opened with the same phrase ("I don't have personal favorites").
+     When the answer before it goes on after the follow-up started (a pause inside that answer
+     outlasted 2 s), it is recorded as `barge`: audio whose text continues that answer's run of
+     transcript (the rule's runs: one run is one answer), text that came before the follow-up
+     while it plays, or text with its `start_ms` and `end_ms` while it plays or after it. Text
+     with no times shows nothing of whose answer it is, so the question stays `back`, whose
+     unknown words are bounded; so does the reply to its own wake word, which comes on a
+     timeline of its own.
    - `barge`: 4 s after its answer's first loud frame, the command plays `interrupt.wav`
      ("Wait, stop.", with no wake word), and the next question waits 5 s with no loud frame
      after that. A directory with a `barge` question and no `interrupt.wav` is refused (exit 2);
@@ -1907,10 +1912,26 @@ provider with its key.
    which, so both are dropped, and the report counts them. Every other word, "the" and any word
    two answers share, is not measured and decides nothing. A word with no `start_ms` or `end_ms`
    is not measured either. A word GPT-Live's transcript splits across deltas (" raind", "rops,")
-   is one word. Each measured word belongs to the question whose answer holds its audio, but for
-   a word whose audio comes after a search timed out in its session: it belongs to the question
-   whose search timed out and is unknown ("after a search timed out"), since nothing tells a late
-   search's answer from a later question's own.
+   is one word. A measured word's audio is Deepgram's span for it less the silent frames at its
+   ends, inside the speech Deepgram was given, never past Deepgram's span. A 20 ms frame is
+   silent only when every sample in it is zero: GPT-Live pads with exact zeros, but its pauses
+   inside a speech are not silent (in the run of 2026-12-15 the middle of its gaps of 100 ms to
+   2 s peaked at 55, median, 195 at the 90th percentile and 852 at the 99th), as high as the quiet
+   last sound of a word, so every frame that holds a nonzero sample stays in the word, loud or
+   not. Deepgram pads a word over the silence beside it, even past the end of the audio it was
+   given: in that run "cup" ran 2.44 s and "bandsaw" 1.94 s past their last loud frame, over a
+   faint tail and then exact zeros, 1.94 s and 1.44 s past the end of the audio Deepgram was
+   given, and past their windows; less the zeros, each lies inside its window. A matched word
+   with only silence inside its span is not measured, and the report's matching line counts it.
+   A word that would be covered, but whose remaining audio lies within one frame of the span of
+   the Deepgram word before or after it (compared in samples), may hold only the edge of that
+   neighbour's audio, where Deepgram's span missed the word's own: it is unknown ("only a
+   neighbouring word's audio"), keeps its window but has no coverage, and does not count toward
+   its kind's 100 words. The rule never takes a word whose own audio lies outside its window:
+   that word FAILs, its neighbour's span over it or not. Each measured word belongs to the
+   question whose answer holds its audio, but for a word whose audio comes after a search timed
+   out in its session: it belongs to the question whose search timed out and is unknown ("after
+   a search timed out"), since nothing tells a late search's answer from a later question's own.
 
    The rule gives each measured word its window, and decides it as the voice would: unknown when
    it holds text at or after a reset of GPT-Live's transcript timeline (a `start_ms` below the
@@ -1932,9 +1953,12 @@ provider with its key.
    of Deepgram's words were measured at the first five, the last five, the middle and the first
    word after a pause of at least 1,500 ms of each answer and speech. From `events.jsonl` it
    gives GPT-Live's events by type, when the session expires, its searches (created, ended,
-   failed, never ended), the context window's last and highest `usage_ratio`, each notice and
-   error, and its close and why. With more than one session it gives each session's lines after
-   its number, why each session it went on from ended, and the words of all of them per kind.
+   failed, never ended), the context window's last and highest `usage_ratio` and, when it fell
+   after its highest (GPT-Live starts a replacement voice engine within the session past 0.90 of
+   the window), how low and how many of the questions asked after the highest the session
+   answered, each notice and error, and its close and why. With more than one session it gives
+   each session's lines after its number, where on its stream and why each session it went on
+   from ended, and the words of all of them per kind.
 
    It passes when every kind asked has at least 100 measured words, no measured word lies
    outside its window, and, but in `barge`, at most 2% of each kind's measured words are
@@ -1943,9 +1967,13 @@ provider with its key.
    measured word closest to its window's start, and apart the one closest to its window's end,
    moved 100 ms past that bound must fail the same check that passes the run; and a copy of one
    speech with 1 s of zeros inserted after its third word must move Deepgram's later words by
-   1 s and the earlier ones not at all, comparing only words that occur once in each of its two
-   transcriptions. A word outside its window, or a voice whose count of the stream differs from
-   the command's own, reads FAIL and names the kinds. A kind short of words or with too many
+   1 s and the earlier ones not at all, a word being where the loud frames inside its span lie,
+   comparing only words that occur once in each of its two transcriptions and whose loud frames
+   the zeros do not split, in either transcription. A trimmed edge moves by the whole silence
+   between two words when Deepgram's boundary falls a frame into the next word in one
+   transcription and not in the other: in the run of 2026-12-15 "arabic" moved 1,320 ms so. A
+   word outside its window, or a voice whose count of the stream differs from the command's own,
+   reads FAIL and names the kinds. A kind short of words or with too many
    unknown, a control that does not fail, or a run that stopped early reads UNKNOWN. A PASS is a
    result on the measured sample: it says `PASS (sample; ...)` and lists the answers, speeches
    and positions with no measured word.
@@ -1957,11 +1985,14 @@ Post the report on dispatch://INFRA-7459.
 The delivery change does not merge before this run passes, on the release that carries this
 command (D23). Outside meetings:
 
-1. Make 180 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 25 `back`
-   (each right after a `list` or `explain` question) and 25 `barge`, interleaved in a fixed order
-   of names, and `interrupt.wav`. At about 26 s a question they take about 4,600 s; each `web`
-   question adds the time its search takes (in the run of 2026-12-15, 10 of the 18 search
-   answers that came began 8 to 37 s after their question).
+1. Make 195 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 40 `back`
+   (each right after a `list` question, asking for six more different items of its kind) and 25
+   `barge`, interleaved in a fixed order of names, and `interrupt.wav`. A `back` answer of six
+   new items gives about 5 measured words (the run of 2026-12-15 measured 480 words in its 50
+   `list` answers of twelve items): 40 of them about 190, and at least 100 even at half that
+   rate. At about 26 s a question they take about 5,000 s; each `web` question adds the time its
+   search takes (in the run of 2026-12-15, 10 of the 18 search answers that came began 8 to 37 s
+   after their question).
 2. Run step 2's command, with `-once -keep -out "$HOME/gptlive-run/keep"`, as a transient user
    unit so that it outlives the SSH session.
 3. The run counts only when its stream is at least 3,600 s (`primary.pcm`'s bytes / 48,000, of
