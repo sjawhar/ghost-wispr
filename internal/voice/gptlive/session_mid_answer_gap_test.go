@@ -20,6 +20,20 @@ func closeAndGaps(t *testing.T, r *ruleRig) []timedEvent {
 	return ofKind(events, voice.MidAnswerGap)
 }
 
+// waitOutcome waits until fragment key's outcome is want.
+func (r *ruleRig) waitOutcome(key string, want voice.Outcome) {
+	r.t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		got := r.outcome(key)
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			r.t.Fatalf("control: %q is %d, want %d", key, got, want)
+		}
+	}
+}
+
 // TestAMidAnswerGapAfterAllTextIsReported fails unless a quiet of 2.5 s in
 // the middle of an answer, after all of its text came, is reported once as
 // a MidAnswerGap when the resumed audio has gone quiet (Sami's answer to the
@@ -53,6 +67,92 @@ func TestAMidAnswerGapAfterAllTextIsReported(t *testing.T) {
 	}
 	if more := closeAndGaps(t, r); len(more) != 1 {
 		t.Fatalf("%d MidAnswerGap events after the close, want the one", len(more))
+	}
+}
+
+// TestAMidAnswerGapAfterTextInTheSilentTailIsReported fails unless a quiet is
+// measured from the later of the last loud frame and the latest text: "two"
+// arrives at 600 ms, in the silent tail of the delta whose loud frames end at
+// 540 ms, and its audio resumes at 3100 ms, 2.5 s later, with "two" confirmed
+// during the quiet (Sol's review of #274 at 998b944b). One gap of 2.5 s to
+// 2.6 s is reported. Control: the same with all text before the loud frames,
+// TestAMidAnswerGapAfterAllTextIsReported.
+func TestAMidAnswerGapAfterTextInTheSilentTailIsReported(t *testing.T) {
+	r := newRuleRig(t)
+	r.audio(300, 0, 0)
+	r.text(" one", 100, 340, "one")
+	at := r.ms()
+	r.audio(300, at, at+240) // "one" plays, loud to 540 ms
+	r.text(" two", 400, 640, "two")
+	r.audio(2500, 0, 0) // the stall: from 600 ms, no text, no loud frame
+	// H2 decides "two" once the speech that closes in the stall's sixth delta
+	// has settled; the rig moves the stream faster than the Output plays, so
+	// wait for it as the 2.5 s stall would in real time.
+	r.waitOutcome("two", voice.OutcomeConfirmed)
+	resumed := r.ms()
+	r.audio(300, resumed, resumed+240) // "two" plays
+	r.audio(2500, 0, 0)
+	gaps := closeAndGaps(t, r)
+	if len(gaps) != 1 {
+		t.Fatalf("%d MidAnswerGap events, want 1: %+v", len(gaps), gaps)
+	}
+	if g := gaps[0]; g.Gap < 2500*time.Millisecond || g.Gap > 2600*time.Millisecond || g.Fragment != "two" {
+		t.Fatalf("MidAnswerGap = gap %v, fragment %q; want 2.5 to 2.6 s from the last text, \"two\"", g.Gap, g.Fragment)
+	}
+}
+
+// TestALaterAnswersTextReportsAWatchedGap fails unless a later answer's text,
+// a fragment that starts a separate transcript run, keeps a gap whose resumed
+// audio was the earlier answer's (Sol's review of #274 at 998b944b): "two" is
+// confirmed during a 2.5 s quiet and its audio resumes at 3100 ms; 400 ms
+// later, more than QuietBeforeMS after the resumption, so the resumed audio
+// is not the new answer's, a fragment with transcript times 4100 to 4340 ms
+// arrives. The gap is reported at once, with no 2 s quiet after it, and once.
+// The earlier answer's own late text, in its run, cancels the watch: that
+// answer's text had not all come before the quiet.
+func TestALaterAnswersTextReportsAWatchedGap(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		startMS, endMS int64
+		want           int
+	}{
+		{name: "a separate run", startMS: 4100, endMS: 4340, want: 1},
+		{name: "the same run", startMS: 700, endMS: 900, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRuleRig(t)
+			r.audio(300, 0, 0)
+			r.text(" one", 100, 340, "one")
+			r.text(" two", 400, 640, "two")
+			at := r.ms()
+			r.audio(300, at, at+240)
+			r.audio(2500, 0, 0)
+			resumed := r.ms()
+			r.audio(400, resumed, resumed+240)
+			r.s.mu.Lock()
+			watched := r.s.gapWatch != nil
+			r.s.mu.Unlock()
+			if !watched {
+				t.Fatal("control: no gap is watched after the resumed audio")
+			}
+			r.text(" later", tc.startMS, tc.endMS, "later")
+			r.s.mu.Lock()
+			watched = r.s.gapWatch != nil
+			r.s.mu.Unlock()
+			if watched {
+				t.Fatal("the gap is still watched after the fragment came")
+			}
+			// No audio comes after the fragment, so the stream does not move:
+			// only the fragment can have reported the gap.
+			if tc.want > 0 {
+				r.log.wait(t, "the gap reported as the fragment came", 2*time.Second, func(events []timedEvent) bool {
+					return len(ofKind(events, voice.MidAnswerGap)) == tc.want
+				})
+			}
+			if gaps := closeAndGaps(t, r); len(gaps) != tc.want {
+				t.Fatalf("%d MidAnswerGap events after the close, want %d", len(gaps), tc.want)
+			}
+		})
 	}
 }
 

@@ -52,8 +52,9 @@ func (s *session) decideDeliveryLocked() {
 	s.trimDeliveryLocked(keep)
 }
 
-// midAnswerGap is a quiet of the stream, from the end of one loud frame to
-// the start of the next, and the answer's last text fragment before it.
+// midAnswerGap is a quiet of the stream, from the later of the end of one
+// loud frame and the latest text to the start of the next loud frame, and
+// the answer's last text fragment before it.
 type midAnswerGap struct {
 	from, to int64
 	fragment string
@@ -62,18 +63,21 @@ type midAnswerGap struct {
 // watchGapLocked watches the quiet that ends at start, where loud audio
 // resumes, when it may have recorded words as heard before they played
 // (Sami's answer to the D18 residuals, dispatch://INFRA-7459/ask/4b03cb5c-8786-425e-ae1c-ae95def6b396):
-// it lasted H2's 2 s or more, so H2 released the words whose windows had
-// ended; all text so far came before it, so the audio after it can be
-// text already decided; and a word was confirmed during it. Whether the
-// resumed audio is that answer's own is known only once it has played:
-// text that comes with it ends the watch (a new answer, or an answer
-// after a search, whose text comes with its audio), and a quiet of 2 s
-// after it with none reports it (decideDeliveryLocked), as does the
-// session's end. The caller holds mu.
+// it lasted H2's 2 s or more with no loud frame and no text, so H2
+// released the words whose windows had ended, and the audio after it can
+// be text already decided; and a word was confirmed during it. The quiet
+// starts at the later of the last loud frame and the latest text, which
+// can come in a delta's silent tail (Sol's review of #274 at 998b944b).
+// Whether the resumed audio is that answer's own is known only once it has
+// played or other text comes (gapTextLocked): a quiet of 2 s after it with
+// no text reports it (decideDeliveryLocked), as does the session's end.
+// The caller holds mu.
 func (s *session) watchGapLocked(start int64) {
-	from := s.lastLoudEnd
-	if from == 0 || s.gapWatch != nil || start-from < DeliveryRule.QuietMS*perMS ||
-		len(s.arrivals) == 0 || s.arrivals[len(s.arrivals)-1] > from {
+	if s.lastLoudEnd == 0 || s.gapWatch != nil || len(s.arrivals) == 0 {
+		return
+	}
+	from := max(s.lastLoudEnd, s.arrivals[len(s.arrivals)-1])
+	if start-from < DeliveryRule.QuietMS*perMS {
 		return
 	}
 	if !slices.ContainsFunc(s.wordStates, func(st wordState) bool {
@@ -89,6 +93,28 @@ func (s *session) watchGapLocked(start int64) {
 		}
 	}
 	s.gapWatch = g
+}
+
+// gapTextLocked weighs lettered fragment j, just added to the transcript,
+// against a watched gap. Text of the resumed answer ends the watch: a
+// fragment in the same transcript run as the gap's text (that answer's text
+// had not all come before the quiet), or one that starts a run within
+// QuietBeforeMS of the resumed audio (that audio can be the new answer's,
+// whose text comes with it, as after a search). A fragment that starts a
+// run later than that is a later answer's, and the resumed audio played
+// with no text of its own: the gap is reported at once (Sol's review of
+// #274 at 998b944b). The caller holds mu, after the runs were rebuilt.
+func (s *session) gapTextLocked(j int) {
+	g := s.gapWatch
+	if g == nil {
+		return
+	}
+	startsRun := slices.ContainsFunc(s.runs, func(run Run) bool { return run.First == j })
+	if startsRun && s.frags[j].N-g.to > DeliveryRule.QuietBeforeMS*perMS {
+		s.reportGapLocked(g)
+		return
+	}
+	s.gapWatch = nil
 }
 
 // reportGapLocked emits g as a MidAnswerGap, with the speech its resumed

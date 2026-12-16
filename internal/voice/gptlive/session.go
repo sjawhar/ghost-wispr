@@ -1134,9 +1134,6 @@ func (s *session) addTranscriptLocked(fragment Fragment, f *deliveryFragment) {
 	s.frags = append(s.frags, fragment)
 	if fragment.Lettered() {
 		s.arrivals = append(s.arrivals, fragment.N)
-		// Text came with the resumed audio: it is a new answer's, or the
-		// answer's text had not all come before the quiet.
-		s.gapWatch = nil
 	}
 	s.reset = Reset(s.frags)
 	s.words = TranscriptWords(s.frags)
@@ -1160,6 +1157,9 @@ func (s *session) addTranscriptLocked(fragment Fragment, f *deliveryFragment) {
 		for _, j := range s.words[w].Fragments {
 			s.fragWords[j] = append(s.fragWords[j], w)
 		}
+	}
+	if fragment.Lettered() {
+		s.gapTextLocked(f.index)
 	}
 }
 

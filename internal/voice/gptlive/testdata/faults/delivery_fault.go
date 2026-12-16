@@ -76,17 +76,19 @@ func (s *session) decideDeliveryLocked() {
 	s.trimDeliveryLocked(keep)
 }
 
-// midAnswerGap, watchGapLocked and reportGapLocked are delivery.go's,
-// unchanged: no fault touches them.
+// midAnswerGap, watchGapLocked, gapTextLocked and reportGapLocked are
+// delivery.go's, unchanged: no fault touches them.
 type midAnswerGap struct {
 	from, to int64
 	fragment string
 }
 
 func (s *session) watchGapLocked(start int64) {
-	from := s.lastLoudEnd
-	if from == 0 || s.gapWatch != nil || start-from < DeliveryRule.QuietMS*perMS ||
-		len(s.arrivals) == 0 || s.arrivals[len(s.arrivals)-1] > from {
+	if s.lastLoudEnd == 0 || s.gapWatch != nil || len(s.arrivals) == 0 {
+		return
+	}
+	from := max(s.lastLoudEnd, s.arrivals[len(s.arrivals)-1])
+	if start-from < DeliveryRule.QuietMS*perMS {
 		return
 	}
 	if !slices.ContainsFunc(s.wordStates, func(st wordState) bool {
@@ -102,6 +104,19 @@ func (s *session) watchGapLocked(start int64) {
 		}
 	}
 	s.gapWatch = g
+}
+
+func (s *session) gapTextLocked(j int) {
+	g := s.gapWatch
+	if g == nil {
+		return
+	}
+	startsRun := slices.ContainsFunc(s.runs, func(run Run) bool { return run.First == j })
+	if startsRun && s.frags[j].N-g.to > DeliveryRule.QuietBeforeMS*perMS {
+		s.reportGapLocked(g)
+		return
+	}
+	s.gapWatch = nil
 }
 
 func (s *session) reportGapLocked(g *midAnswerGap) {

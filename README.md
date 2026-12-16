@@ -745,8 +745,8 @@ answer's first audio and the moment its text arrived, with margins measured on t
 
 - Case 1: when GPT-Live's audio stops for more than 2 s in the middle of an answer, after all of
   the answer's text has come, the words after the gap are recorded as heard before they play. The
-  unit counts each such gap it can detect, a quiet of 2 s or more after the answer's last text,
-  during which words were confirmed, whose audio resumes with no new text: GET /api/status gives
+  unit counts each such gap it can detect, a quiet of 2 s or more with no audio and no text, during
+  which words were confirmed, whose resumed audio has no text of its own: GET /api/status gives
   the count since the service started as `voice.mid_answer_gaps`, and each gap writes a
   `mid_answer_gap` "voice timing" line to the journal, with `gap_ms`, `speech` and the answer's
   last text `fragment` (on the Pi:
