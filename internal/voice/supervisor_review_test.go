@@ -14,6 +14,7 @@ import (
 // whose first interim result "Wispr," opened a wake exchange, does not speak
 // the held answer, or sends "go" to the Concierge as a question.
 func TestGoAheadAfterItsOwnInterimSpeaksTheAnswer(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	c.answers <- PendingAnswer{TaskID: "t1", SessionID: "sess-1", Text: "It ships tomorrow."} // needs an invitation
@@ -39,6 +40,7 @@ func TestGoAheadAfterItsOwnInterimSpeaksTheAnswer(t *testing.T) {
 // interim wake opened goes on, and hands the sentence to the Concierge, once
 // the final result of the same words holds no wake.
 func TestAWakeTheFinalWithdrawsEndsTheExchange(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("fact")
 	r := newRig(t, c)
 	r.heard("Whisper", false, false)
@@ -71,6 +73,7 @@ func (b *blockingHeard) Heard(ctx context.Context, x *Exchange, words string) {
 // TestAStopDoesNotWaitForTheConciergesHeard fails if a gate closing waits
 // while the Concierge's Heard is slow: the pause path must never wait on it.
 func TestAStopDoesNotWaitForTheConciergesHeard(t *testing.T) {
+	runParallel(t)
 	b := &blockingHeard{fakeConcierge: newFakeConcierge(), entered: make(chan struct{}, 1), release: make(chan struct{})}
 	t.Cleanup(func() { close(b.release) })
 	r := newRigWith(t, b.fakeConcierge, func(cfg *SupervisorConfig, _ *rig) { cfg.Concierge = b })
@@ -92,6 +95,7 @@ func TestAStopDoesNotWaitForTheConciergesHeard(t *testing.T) {
 // TestAGateClosingForgetsTheRecentTranscript fails if words heard before a
 // pause reach the next exchange as its recent transcript.
 func TestAGateClosingForgetsTheRecentTranscript(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("fact")
 	r := newRig(t, c)
 	r.heard("words before the pause", true, true)
@@ -108,6 +112,7 @@ func TestAGateClosingForgetsTheRecentTranscript(t *testing.T) {
 // that waits for "Wispr, go ahead" keeps a later answer, asked with no stop
 // since, from chiming and speaking by itself.
 func TestAnAnswerNeedingAnInvitationDoesNotHoldBackTheNext(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	c.answers <- PendingAnswer{TaskID: "t1", SessionID: "sess-1", Text: "The first answer."} // needs an invitation
@@ -122,6 +127,7 @@ func TestAnAnswerNeedingAnInvitationDoesNotHoldBackTheNext(t *testing.T) {
 // TestAHeldAnswerWhoseVoiceFailsToOpenStaysPending fails if an answer whose
 // voice could not open is lost instead of waiting for an invitation.
 func TestAHeldAnswerWhoseVoiceFailsToOpenStaysPending(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	r.voice.failOpens(errors.New("the vendor refused the connection"))
@@ -140,6 +146,7 @@ func TestAHeldAnswerWhoseVoiceFailsToOpenStaysPending(t *testing.T) {
 // TestANewCallKeepsItsWakeChime fails if the cut of the exchange a new call
 // replaces can land after the new wake chime began, and end it.
 func TestANewCallKeepsItsWakeChime(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("A long answer about the voice issue.")
 	c.hold = true
 	r := newRig(t, c)
@@ -158,6 +165,7 @@ func TestANewCallKeepsItsWakeChime(t *testing.T) {
 // reads room audio, is given a tap (each buffer copied, then dropped and
 // logged as read too slowly), or a voice that drives its own turn is not.
 func TestOnlyAVoiceThatDrivesItsTurnGetsRoomAudio(t *testing.T) {
+	runParallel(t)
 	a := newRig(t, newFakeConcierge("fact"))
 	if sess := a.ask("what is happening?"); sess.x.Tap != nil {
 		t.Error("voice A got a tap of room audio it never reads")
@@ -174,6 +182,7 @@ func TestOnlyAVoiceThatDrivesItsTurnGetsRoomAudio(t *testing.T) {
 // drop it ("Wispr, tell me everything …" finalised as "Tell me everything …"),
 // ends the exchange instead of handing the question over.
 func TestAFinalThatDropsTheNameKeepsTheCall(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("fact")
 	r := newRig(t, c)
 	r.heard("Wispr, tell me", false, false)
@@ -189,6 +198,7 @@ func TestAFinalThatDropsTheNameKeepsTheCall(t *testing.T) {
 // heard, or the answer arrived after the end) chimes or speaks, by itself or
 // on "Wispr, go ahead", or is recorded as spoken.
 func TestAnAnswerOfASessionNoLongerRecordingIsNeverSpoken(t *testing.T) {
+	runParallel(t)
 	for name, invite := range map[string]bool{"by itself": false, "on go ahead": true} {
 		t.Run(name, func(t *testing.T) {
 			c := newFakeConcierge()

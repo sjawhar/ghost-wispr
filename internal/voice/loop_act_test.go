@@ -31,6 +31,7 @@ func loopActHooks(t *testing.T, r *loopRig) tools.ActHooks {
 
 // This fails if the quiet timer ignores the function set's outstanding act.
 func TestAWriteWindowKeepsTheExchangeOpen(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -52,6 +53,7 @@ func TestAWriteWindowKeepsTheExchangeOpen(t *testing.T) {
 }
 
 func TestActHooksHoldAudioAndCancelOnConsent(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	c := r.wake("write a comment")
 	h := loopActHooks(t, r)
@@ -75,6 +77,7 @@ func TestActHooksHoldAudioAndCancelOnConsent(t *testing.T) {
 }
 
 func TestActHoldBeforeVoiceOpenIsApplied(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	gate := make(chan struct{})
 	release := sync.OnceFunc(func() { close(gate) })
@@ -104,6 +107,7 @@ func TestActHoldBeforeVoiceOpenIsApplied(t *testing.T) {
 // A sentence-only hold releases audio after the sentence ends.
 // The write runner separately holds the cancellation window.
 func TestTheVoiceIsHeardAfterASentenceOnlyHold(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	c := r.wake("write a comment")
 	h := loopActHooks(t, r)
@@ -119,6 +123,7 @@ func TestTheVoiceIsHeardAfterASentenceOnlyHold(t *testing.T) {
 }
 
 func TestQueuedTextKeepsBackendDropAttributionAcrossTheWindow(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	c := r.wake("write a comment")
 	h := loopActHooks(t, r)
@@ -157,6 +162,7 @@ func TestQueuedTextKeepsBackendDropAttributionAcrossTheWindow(t *testing.T) {
 }
 
 func TestInterruptedSpeechUpdatesAnAlreadyStoredRow(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	c := r.wake("write an issue")
 	c.setPending(1)
@@ -182,6 +188,7 @@ func TestInterruptedSpeechUpdatesAnAlreadyStoredRow(t *testing.T) {
 }
 
 func TestAWakeDuringTheWindowKeepsTheAct(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	r.wake("write a comment")
 	h := loopActHooks(t, r)
@@ -196,6 +203,7 @@ func TestAWakeDuringTheWindowKeepsTheAct(t *testing.T) {
 }
 
 func TestActAndBetweenExchangeHoldsCompose(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	c := r.wake("write a comment")
 	h := loopActHooks(t, r)
@@ -219,6 +227,7 @@ func TestActAndBetweenExchangeHoldsCompose(t *testing.T) {
 }
 
 func TestActErrorSoundStopsAtConsent(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, func(c *LoopConfig, _ *loopRig) { c.Red = func() bool { return true } })
 	r.wake("write a comment")
 	h := loopActHooks(t, r)

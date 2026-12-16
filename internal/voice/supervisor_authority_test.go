@@ -29,6 +29,7 @@ func endedContext() context.Context {
 // meeting's first words would; or if the exchange, once it takes the session
 // the final opened, does not end the moment the recorder ends that meeting.
 func TestAWakeBeforeTheFirstFinalWaitsForItsMeeting(t *testing.T) {
+	runParallel(t)
 	meeting, end := context.WithCancel(context.Background())
 	defer end()
 	c := newFakeConcierge("It is in review.")
@@ -72,6 +73,7 @@ func TestAWakeBeforeTheFirstFinalWaitsForItsMeeting(t *testing.T) {
 // Supervisor's lock is held (so no callback that needs it can run); a live
 // meeting's frame is the control.
 func TestTheRecorderEndStopsAVoiceFrameWaitingForRoom(t *testing.T) {
+	runParallel(t)
 	for _, ended := range []bool{false, true} {
 		t.Run(map[bool]string{false: "the meeting records on", true: "the recorder ends the meeting"}[ended], func(t *testing.T) {
 			meeting, end := context.WithCancel(context.Background())
@@ -122,6 +124,7 @@ func (s *voiceBlockingSpeaker) Begin(input string, owner any) Playback {
 // ended, before anything lowered the hand (the Supervisor's lock is held, so
 // no cleanup can run); a live membership's sound is the control.
 func TestAHandSoundEndsWithItsLastMembership(t *testing.T) {
+	runParallel(t)
 	for _, ended := range []bool{false, true} {
 		t.Run(map[bool]string{false: "the membership lives", true: "the membership ended"}[ended], func(t *testing.T) {
 			r, _, _ := newHandsWaitingRig(t)
@@ -165,6 +168,7 @@ func TestAHandSoundEndsWithItsLastMembership(t *testing.T) {
 // TestASessionsEndCutsItsAnswerSound fails if an answer sound, chosen and
 // waiting to begin, plays once SessionEnded dropped the answer it was for.
 func TestASessionsEndCutsItsAnswerSound(t *testing.T) {
+	runParallel(t)
 	r, light := newWaitingRig(t, newFakeConcierge())
 	release := r.speaker.holdBegins(audio.InputChime)
 	var once sync.Once
@@ -187,6 +191,7 @@ func TestASessionsEndCutsItsAnswerSound(t *testing.T) {
 // all queued, still playing from the speaker, stays in the speaker's queue
 // once its last hand came down; a hand still up keeps it.
 func TestTheLastHandsEndCutsItsQueuedSound(t *testing.T) {
+	runParallel(t)
 	for _, lowered := range []bool{false, true} {
 		t.Run(map[bool]string{false: "the hand still up", true: "the last hand lowered"}[lowered], func(t *testing.T) {
 			r, _, _ := newHandsWaitingRig(t)
@@ -224,6 +229,7 @@ func TestTheLastHandsEndCutsItsQueuedSound(t *testing.T) {
 // mind still waits for the Concierge; the answer it may drop must not sound
 // first. A hand raised meanwhile still sounds.
 func TestNeverMindHoldsAnAnswerSoundAlreadyChosen(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.working = 1
 	c.neverMindHold = make(chan struct{})
@@ -266,6 +272,7 @@ func TestNeverMindHoldsAnAnswerSoundAlreadyChosen(t *testing.T) {
 // or had queued its last frame) is taken as heard: its hand, still up, must
 // sound again at the next gap.
 func TestACutNotificationSoundsAgain(t *testing.T) {
+	runParallel(t)
 	for _, queued := range []bool{false, true} {
 		t.Run(map[bool]string{false: "cut before its first frame", true: "cut once queued"}[queued], func(t *testing.T) {
 			r, _, _ := newHandsWaitingRig(t)
@@ -334,6 +341,7 @@ func (m *flagMembership) Err() error {
 // sound, because the completion read only its exchange: an ended membership's
 // hand is withdrawn, whether the speech then drained or failed.
 func TestAHandsCompletionReadsItsMembership(t *testing.T) {
+	runParallel(t)
 	for _, drained := range []bool{true, false} {
 		t.Run(map[bool]string{true: "the speech drained", false: "the speech was cut"}[drained], func(t *testing.T) {
 			r, outcomes := newHandsRig(t)

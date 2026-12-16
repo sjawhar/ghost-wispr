@@ -9,6 +9,7 @@ import (
 )
 
 func TestReviewRealLongSpeechDelayedReports(t *testing.T) {
+	runParallel(t)
 	d := &reviewPacedDevice{}
 	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return d, 48000, nil }})
 	t.Cleanup(func() { _ = out.Close() })

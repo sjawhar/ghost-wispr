@@ -15,6 +15,7 @@ import (
 // included. The answer tool now hands the words kept as they are. Control:
 // words within the two minutes reach the answer.
 func TestADrivingVoicesAnswerGetsTheRoomsRecentWordsAsTheyAreNow(t *testing.T) {
+	runParallel(t)
 	const note = "the old note from before"
 	for _, aged := range []bool{false, true} {
 		name := "control: within the two minutes"

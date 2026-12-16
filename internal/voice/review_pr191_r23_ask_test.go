@@ -77,6 +77,7 @@ func voiceAsked(r *rig) (askedBack, voiceAsked bool) {
 // statement in another speech did not take it away either; and a question cut
 // off before its speech ended, which the room never heard whole, still set it.
 func TestTheVoicesQuestionIsJudgedOnTheCompletedSpeech(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name     string
 		speeches [][]string

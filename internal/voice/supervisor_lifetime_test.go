@@ -22,6 +22,7 @@ import (
 // session), with no session-ended hook; a live meeting's exchange is the
 // control.
 func TestAnExchangeEndsWithItsMeeting(t *testing.T) {
+	runParallel(t)
 	meeting, end := context.WithCancel(context.Background())
 	defer end()
 	c := newFakeConcierge("It is in review.")
@@ -83,6 +84,7 @@ func (p *waitingPlayback) Drain(ctx context.Context) error { return ctx.Err() }
 // once the membership ended during the wait; or if the writer's own
 // cancellation no longer stops it, or a live frame is refused.
 func TestAHandsFrameWaitingForRoomEndsWithItsMembership(t *testing.T) {
+	runParallel(t)
 	for _, end := range []string{"nothing", "the membership", "the writer"} {
 		t.Run(end, func(t *testing.T) {
 			membership, endMembership := context.WithCancel(context.Background())
@@ -116,6 +118,7 @@ func TestAHandsFrameWaitingForRoomEndsWithItsMembership(t *testing.T) {
 // whose membership already ended, or turns the waiting light on for it; a
 // live hand is the control.
 func TestAnEndedHandIsRefusedBeforeTheLight(t *testing.T) {
+	runParallel(t)
 	for _, ended := range []bool{false, true} {
 		t.Run(map[bool]string{false: "a live hand", true: "an ended hand"}[ended], func(t *testing.T) {
 			r, light, _ := newHandsWaitingRig(t)
@@ -142,6 +145,7 @@ func TestAnEndedHandIsRefusedBeforeTheLight(t *testing.T) {
 // plays once the last hand it was for came down; a hand still up is the
 // control.
 func TestTheLastHandsEndCancelsItsSound(t *testing.T) {
+	runParallel(t)
 	for _, lowered := range []bool{false, true} {
 		t.Run(map[bool]string{false: "the hand still up", true: "the last hand lowered"}[lowered], func(t *testing.T) {
 			r, light, _ := newHandsWaitingRig(t)
@@ -186,6 +190,7 @@ func TestTheLastHandsEndCancelsItsSound(t *testing.T) {
 // playing from the speaker, in its queue because a hand waits to sound after
 // it; the hand's sound and its waiting light must survive.
 func TestNeverMindCutsTheQueuedAnswerSoundBehindAPlannedHandSound(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r, light := newWaitingRig(t, c)
 	r.speaker.holdDrain(audio.InputChime)
@@ -224,6 +229,7 @@ func TestNeverMindCutsTheQueuedAnswerSoundBehindAPlannedHandSound(t *testing.T) 
 // mind waits for the Concierge gets no sound until the Concierge answers, or
 // if letting it sound also lets a held answer sound.
 func TestAPendingNeverMindLetsAHandSound(t *testing.T) {
+	runParallel(t)
 	for _, answerToo := range []bool{false, true} {
 		t.Run(map[bool]string{false: "a hand", true: "a hand and a held answer"}[answerToo], func(t *testing.T) {
 			c := newFakeConcierge()

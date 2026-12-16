@@ -18,6 +18,7 @@ import (
 // speech_final or UtteranceEnd flushes its finals, after the wake was heard
 // on an interim result.
 func TestSupervisorEveryTimingEventOfTheFirstExchangeNamesItsSession(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.TurnWait = 5 * time.Second })
 	r.setSession("")
@@ -56,6 +57,7 @@ func TestSupervisorEveryTimingEventOfTheFirstExchangeNamesItsSession(t *testing.
 // speech ends after the answer's exchange did, as audio.Output reports a
 // speech's end speechEndHold after its last audio.
 func TestAHeldAnswerSpokenOnGoAheadReportsItsAudioWithItsSession(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	c.answers <- PendingAnswer{TaskID: "t1", SessionID: "sess-1", Text: "It ships tomorrow."}
@@ -88,6 +90,7 @@ func TestAHeldAnswerSpokenOnGoAheadReportsItsAudioWithItsSession(t *testing.T) {
 // the time the signal reached the unit. The signal is Deepgram's speech_final
 // on a final result, its UtteranceEnd, or the turn wait running out.
 func TestTurnEndNamesTheSignalItActedOn(t *testing.T) {
+	runParallel(t)
 	const turnWait = 300 * time.Millisecond // the rig's
 	for _, tc := range []struct {
 		kind string
@@ -154,6 +157,7 @@ func TestTurnEndNamesTheSignalItActedOn(t *testing.T) {
 // event reported after its end, as a wake sound's first frame can be: that
 // session's words are not its.
 func TestATimingEventAfterItsExchangeEndedNamesNoLaterSession(t *testing.T) {
+	runParallel(t)
 	r := newRig(t, newFakeConcierge())
 	r.setSession("")
 	r.heard("Wispr,", false, false)
@@ -181,6 +185,7 @@ func TestATimingEventAfterItsExchangeEndedNamesNoLaterSession(t *testing.T) {
 // that began with no session names none, even once a later session began.
 // Speech of no exchange that began in a session keeps it.
 func TestTheEndOfSpeechNamesTheSessionItsSpeechWasIn(t *testing.T) {
+	runParallel(t)
 	t.Run("an exchange's speech before its session", func(t *testing.T) {
 		c := newFakeConcierge("First fact.", "Second fact.")
 		r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.FollowUpWait = 5 * time.Second })
@@ -234,6 +239,7 @@ func TestTheEndOfSpeechNamesTheSessionItsSpeechWasIn(t *testing.T) {
 // out: the time it waited for the lock is the unit's own, and belongs between
 // turn_signal and turn_end.
 func TestTheTurnWaitIsStampedWhenItRanOut(t *testing.T) {
+	runParallel(t)
 	r := newRigWith(t, newFakeConcierge("The voice issue is in review."), func(cfg *SupervisorConfig, _ *rig) { cfg.TurnWait = time.Hour })
 	r.heard("Wispr, what is happening?", true, false)
 	r.waitSession()
@@ -258,6 +264,7 @@ func TestTheTurnWaitIsStampedWhenItRanOut(t *testing.T) {
 // driver acts on first_audio as it comes. Here the turn ends on the turn wait
 // before any session, and the session starts while the voice speaks.
 func TestSupervisorHeldTimingLinesAreWrittenAsTheSessionStarts(t *testing.T) {
+	runParallel(t)
 	r := newRig(t, newFakeConcierge("The voice issue is in review."))
 	r.setSession("")
 	r.heard("Wispr, what is happening?", true, false) // answered on the turn wait
@@ -296,6 +303,7 @@ func TestSupervisorHeldTimingLinesAreWrittenAsTheSessionStarts(t *testing.T) {
 // is current. An exchange that ends before any start settles names no
 // session, and the log says its session is unknown; never a later one.
 func TestSupervisorTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing.T) {
+	runParallel(t)
 	// open opens an exchange with no session, after the rig's first session
 	// (sequence 1) ended, and waits for its held lines: it waits for start 2.
 	open := func(t *testing.T) (*rig, func() []string) {

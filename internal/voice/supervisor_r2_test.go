@@ -12,6 +12,7 @@ import (
 // that only starts with the name, not as a call, reach the Concierge's
 // read-ahead (a Dispatch search) before the final result ends the exchange.
 func TestAMisheardWakeReadsNothing(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("fact")
 	r := newRig(t, c)
 	r.heard("Whisper", false, false)
@@ -29,6 +30,7 @@ func TestAMisheardWakeReadsNothing(t *testing.T) {
 // TestAnswersThatLandTogetherGetOneChime fails if two held answers that land
 // together get two answer chimes, which would overlap on one input.
 func TestAnswersThatLandTogetherGetOneChime(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	r.setRed(false)
@@ -49,6 +51,7 @@ func TestAnswersThatLandTogetherGetOneChime(t *testing.T) {
 // speaking when its session ends goes on: an ended meeting's answers are never
 // spoken.
 func TestAnEndedSessionsAnswerStopsWhileSpeaking(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	c.answers <- PendingAnswer{TaskID: "t1", SessionID: "sess-1", Text: "It ships tomorrow.", AskedAt: time.Now()}
@@ -65,6 +68,7 @@ func TestAnEndedSessionsAnswerStopsWhileSpeaking(t *testing.T) {
 // begun through WithFloor can begin while an exchange holds the floor, or
 // survives an exchange that takes the floor after it began.
 func TestExchangePreemptsTTSSpeak(t *testing.T) {
+	runParallel(t)
 	r := newRig(t, newFakeConcierge("fact"))
 	var pb Playback
 	if err := r.s.WithFloor(t.Context(), func() { pb = r.speaker.Begin(audio.InputVoice, nil) }); err != nil {

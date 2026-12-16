@@ -115,6 +115,7 @@ func (s *observedActTools) Run(ctx context.Context, call tools.Call) tools.Resul
 // The real GPT-Live session delegates into the real function set and its act
 // runner. If Busy is ignored, the loop mutes during the read-back window.
 func TestAWriteWindowKeepsTheExchangeOpen(t *testing.T) {
+	voice.RunParallel(t)
 	store := &liveActStore{}
 	writer := &liveActWriter{writes: make(chan struct{}, 1)}
 	speaker := &liveActSpeaker{said: make(chan string, 2)}
@@ -149,6 +150,7 @@ func TestAWriteWindowKeepsTheExchangeOpen(t *testing.T) {
 }
 
 func TestTheReadbackEchoIsNotHeardByARealGPTLiveCall(t *testing.T) {
+	voice.RunParallel(t)
 	store := &liveActStore{}
 	writer := &liveActWriter{writes: make(chan struct{}, 2)}
 	gate := make(chan struct{})
@@ -187,6 +189,7 @@ func TestTheReadbackEchoIsNotHeardByARealGPTLiveCall(t *testing.T) {
 // A real session and act runner must keep model audio held until the room
 // cancels, without holding the incoming transcript that supplies the cancel.
 func TestWriteWindowDropsModelAudioAndStillHearsCancel(t *testing.T) {
+	voice.RunParallel(t)
 	store := &liveActStore{}
 	recorder := &liveHeldRecord{}
 	writer := &liveActWriter{writes: make(chan struct{}, 1)}

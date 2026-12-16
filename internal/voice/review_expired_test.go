@@ -13,6 +13,7 @@ import (
 // delivery. Use a holder answer so no transcript-triggered FlushSpeech can
 // deliver the callbacks before the later exchange ends on the #133 merge.
 func TestReviewExpiredOwnerCallbacks(t *testing.T) {
+	runParallel(t)
 	for _, afterLaterEnd := range []bool{false, true} {
 		t.Run(fmt.Sprintf("deliver_after_later_end=%v", afterLaterEnd), func(t *testing.T) {
 			var q *reviewSpeechQueue

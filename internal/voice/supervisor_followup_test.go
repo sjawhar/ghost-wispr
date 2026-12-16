@@ -26,6 +26,7 @@ const (
 // voice A's answer goes to the Concierge, or to Dispatch as a read-ahead, or
 // keeps the exchange open.
 func TestSideTalkInTheFollowUpWindowIsNotAnswered(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.FollowUpWait = time.Minute })
 	sess := r.ask("what is happening?")
@@ -50,6 +51,7 @@ func TestSideTalkInTheFollowUpWindowIsNotAnswered(t *testing.T) {
 // TestAQuestionInTheFollowUpWindowContinuesTheExchange fails if a follow-up
 // punctuated as a question, with no wake phrase, is not voice A's next turn.
 func TestAQuestionInTheFollowUpWindowContinuesTheExchange(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.FollowUpWait = time.Minute })
 	sess := r.ask("what is happening?")
@@ -67,6 +69,7 @@ func TestAQuestionInTheFollowUpWindowContinuesTheExchange(t *testing.T) {
 // or returns words, or the window stays open; or if a follow-up question
 // gets no answer.
 func TestSideTalkToADrivingVoiceGetsNoWords(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		said     string
 		answered bool
@@ -122,6 +125,7 @@ func TestSideTalkToADrivingVoiceGetsNoWords(t *testing.T) {
 // run starts, as Deepgram's cancel can reach dgagent before the run's
 // goroutine does, and while it waits for the turn's final.
 func TestACancelledCallDecidesNothingOfAFollowUp(t *testing.T) {
+	runParallel(t)
 	for _, whileWaiting := range []bool{false, true} {
 		name := "cancelled before its run starts"
 		if whileWaiting {
@@ -198,6 +202,7 @@ const didYouMean = "Did you mean ABC-12, Realtime voice, or ABC-13, Wake word?"
 // wake phrase to a question Wispr itself asked ("Did you mean A or B?") is
 // taken for side talk because it is no question.
 func TestAnAnswerToWisprsQuestionContinuesTheExchange(t *testing.T) {
+	runParallel(t)
 	t.Run("tts", func(t *testing.T) {
 		c := newFakeConcierge()
 		c.acks = []string{didYouMean}
@@ -249,6 +254,7 @@ func TestAnAnswerToWisprsQuestionContinuesTheExchange(t *testing.T) {
 // it picks nothing offered and asks nothing) gets a word, a sorry or the
 // error sound, or leaves the exchange open, for voice A or a driving voice.
 func TestSideTalkAfterWisprsQuestionClosesTheExchange(t *testing.T) {
+	runParallel(t)
 	const reply = "Okay, let's move on to the budget."
 	sideTalk := map[string]error{reply: fmt.Errorf("concierge: %w", ErrSideTalk)}
 	t.Run("tts", func(t *testing.T) {
@@ -319,6 +325,7 @@ func TestSideTalkAfterWisprsQuestionClosesTheExchange(t *testing.T) {
 // result within followUpTurnWait reaches the Concierge, gets words, or
 // leaves the exchange open: it is side talk.
 func TestAReplyToWisprsQuestionGoesInTheRoomsWords(t *testing.T) {
+	runParallel(t)
 	const said, rewritten = "Okay, let's move on to the budget.", `{"question":"What about the budget?"}`
 	askBack := func(t *testing.T, c *fakeConcierge) (*rig, *fakeSession) {
 		t.Helper()
@@ -390,6 +397,7 @@ func TestAReplyToWisprsQuestionGoesInTheRoomsWords(t *testing.T) {
 // after the answer started, and still reads ahead for the next turn (Sol's
 // review of #191 at 1cbcb494).
 func TestATurnsHeardAndAnswerCarryItsNumber(t *testing.T) {
+	runParallel(t)
 	const reply = "The first one."
 	check := func(t *testing.T, c *fakeConcierge) {
 		t.Helper()
@@ -457,6 +465,7 @@ func TestATurnsHeardAndAnswerCarryItsNumber(t *testing.T) {
 // two", end-to-end run 8c), reaches the Concierge as words it cannot read as
 // a key (R4).
 func TestASpokenKeyReachesTheConciergeWritten(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) {
 		cfg.ProjectKeys = func() []string { return []string{"INFRA", "ABC"} }
@@ -474,6 +483,7 @@ func TestASpokenKeyReachesTheConciergeWritten(t *testing.T) {
 // whose words came in two of Deepgram's results ("…agent on in" then "For
 // 4,592 when…", end-to-end run 8e) is not written as the key in the turn.
 func TestASpokenKeySplitAcrossResultsReachesTheConciergeWritten(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) {
 		cfg.ProjectKeys = func() []string { return []string{"INFRA"} }
@@ -493,6 +503,7 @@ func TestASpokenKeySplitAcrossResultsReachesTheConciergeWritten(t *testing.T) {
 // 21bbef7). The control is a reply to Wispr's own question with no name,
 // "In for five thousand dollars?", which stays an amount, as on main.
 func TestAKeyRightAfterTheNameReachesTheConciergeWritten(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.acks = []string{didYouMean}
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) {
@@ -522,6 +533,7 @@ func TestAKeyRightAfterTheNameReachesTheConciergeWritten(t *testing.T) {
 // holder's answer must speak by itself (end-to-end run 8d needed "Wispr, go
 // ahead").
 func TestAReplyToWisprsQuestionKeepsTheFloorFree(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.acks = []string{didYouMean}
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.FollowUpWait = time.Minute })
@@ -544,6 +556,7 @@ func TestAReplyToWisprsQuestionKeepsTheFloorFree(t *testing.T) {
 // nobody speaking, waits for that window to run out before its sound plays
 // and it speaks (run 8d: the answer sound came 13.5 s after the answer).
 func TestAnAnswerInTheFollowUpWindowNeedNotWaitForItsEnd(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("I asked the agent on ABC-12.")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.FollowUpWait = time.Minute })
 	sess := r.ask("please ask the agent on ABC-12 when it ships?")
@@ -562,6 +575,7 @@ func TestAnAnswerInTheFollowUpWindowNeedNotWaitForItsEnd(t *testing.T) {
 // while the answer tool waited for it (GWDgAgent's follow_up_after_answer-2:
 // "And who").
 func TestAFollowUpGetsItsWholeTurn(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The holder is the agent on the issue.")
 	r := newDrivingRigWith(t, time.Minute, c)
 	r.s.cfg.FollowUpWait = time.Minute
@@ -668,6 +682,7 @@ func TestARoutingLineDoesNotHoldTheAnswerTool(t *testing.T) {
 // chose waits for the answer tool's result instead of being spoken at once,
 // as the routing line is, or is spoken twice once it played to its end.
 func TestTheLeadLineIsSpokenAtOnce(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The issue is in review.")
 	c.acks, c.ackMode = []string{"I took ABC-12."}, Lead
 	c.afterAcks = make(chan struct{})
@@ -814,6 +829,7 @@ func TestARoutingLineThatBeganDoesNotLeadTheAnswer(t *testing.T) {
 // returned as it began, as the Voice Agent's could, played whole (Sol's review
 // of #133 at 2f101fa).
 func TestALeadThatPlaysWholeIsNotSaidAgain(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The issue is in review.")
 	c.acks, c.ackMode = []string{"I took ABC-12."}, Lead
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
@@ -854,6 +870,7 @@ func TestALeadThatPlaysWholeIsNotSaidAgain(t *testing.T) {
 // still plays, or if a cut of it then does not make the line lead the answer
 // (Sol's review of #133 at f398ca8 found the line accepted at once).
 func TestALeadThatContinuesAnEarlierSpeechIsNotSaidAgain(t *testing.T) {
+	runParallel(t)
 	for _, cut := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cut %v", cut), func(t *testing.T) {
 			c := newFakeConcierge("The issue is in review.")
@@ -909,6 +926,7 @@ func TestALeadThatContinuesAnEarlierSpeechIsNotSaidAgain(t *testing.T) {
 // review of #133 at f398ca8 found the check blind to that). The control,
 // uncut and played to its end, does not lead the answer.
 func TestALeadStoppedBeforeItsEventsAreDeliveredLeadsTheAnswer(t *testing.T) {
+	runParallel(t)
 	for _, stopped := range []bool{true, false} {
 		t.Run(fmt.Sprintf("stopped %v", stopped), func(t *testing.T) {
 			c := newFakeConcierge("The issue is in review.")
@@ -1003,6 +1021,7 @@ func (p cutLineSession) Say(ctx context.Context, text string, mode SayMode) erro
 // the follow-up window with no wake phrase from a call, which it must not
 // ask an agent about unless the turn says "ask" (ReviewPR89's round 2).
 func TestAFollowUpTurnIsMarked(t *testing.T) {
+	runParallel(t)
 	t.Run("tts", func(t *testing.T) {
 		c := newFakeConcierge("The voice issue is in review.")
 		r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.FollowUpWait = time.Minute })

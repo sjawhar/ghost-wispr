@@ -18,6 +18,7 @@ import (
 // TestTurningTheVoiceOffDropsAHeldAnswer fails if an answer held while
 // people talk still speaks once the voice is turned off.
 func TestTurningTheVoiceOffDropsAHeldAnswer(t *testing.T) {
+	runParallel(t)
 	for _, turnOff := range []bool{false, true} {
 		name := "voice stays on"
 		if turnOff {
@@ -62,6 +63,7 @@ func TestTurningTheVoiceOffDropsAHeldAnswer(t *testing.T) {
 // TestTurningTheVoiceOffHandsNoTurn fails if a call heard just before the
 // voice is turned off still reaches the Concierge.
 func TestTurningTheVoiceOffHandsNoTurn(t *testing.T) {
+	runParallel(t)
 	for _, turnOff := range []bool{false, true} {
 		name := "voice stays on"
 		if turnOff {
@@ -91,6 +93,7 @@ func TestTurningTheVoiceOffHandsNoTurn(t *testing.T) {
 // TestTurningTheVoiceOffCutsSpeech fails if speech already playing goes on
 // once the settings turn the voice off, with nobody speaking.
 func TestTurningTheVoiceOffCutsSpeech(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRig(t, c)
 	sess := r.ask("what is happening?")
@@ -112,6 +115,7 @@ func TestTurningTheVoiceOffCutsSpeech(t *testing.T) {
 // ends only the playbacks begun before it, and the voice's own Interrupt
 // comes later, on a goroutine of its own (ReviewPR89's round 3, finding 3).
 func TestAStopRefusesAPlaybackBegunAfterIt(t *testing.T) {
+	runParallel(t)
 	for _, stop := range []bool{false, true} {
 		name := "control: no stop"
 		if stop {
@@ -148,6 +152,7 @@ func TestAStopRefusesAPlaybackBegunAfterIt(t *testing.T) {
 // while the voice was on reaches an exchange after the voice was turned off
 // and on again (ReviewPR89's round 3: offLocked kept s.recent).
 func TestTurningTheVoiceOffForgetsTheRoomsWords(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("fact")
 	r := newRig(t, c)
 	r.heard("the budget review moved to Thursday", true, true)

@@ -63,6 +63,7 @@ func (q *reviewSpeechQueue) wait(t *testing.T, started bool) {
 }
 
 func TestReviewBothSpeechReportsAfterStop(t *testing.T) {
+	runParallel(t)
 	for _, late := range []bool{false, true} {
 		t.Run(fmt.Sprintf("held=%v", late), func(t *testing.T) {
 			var q *reviewSpeechQueue
@@ -98,6 +99,7 @@ func TestReviewBothSpeechReportsAfterStop(t *testing.T) {
 }
 
 func TestReviewSpeechInGapIsNotNextExchange(t *testing.T) {
+	runParallel(t)
 	for _, heldStart := range []bool{false, true} {
 		t.Run(fmt.Sprintf("held_start=%v", heldStart), func(t *testing.T) {
 			var q *reviewSpeechQueue
@@ -154,6 +156,7 @@ func TestReviewSpeechInGapIsNotNextExchange(t *testing.T) {
 }
 
 func TestReviewHeldEndAcrossTwoExchanges(t *testing.T) {
+	runParallel(t)
 	var reports *heldReports
 	r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
 		reports = holdReports(t, cfg, r)

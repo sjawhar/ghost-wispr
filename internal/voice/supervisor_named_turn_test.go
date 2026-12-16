@@ -69,6 +69,7 @@ func drivingTurnAfterYes(t *testing.T, text string, repeated bool) string {
 // control has no repeated wake; a fresh "Wispr, in for 10/27?" still reads
 // as INFRA-1027.
 func TestARepeatedOldWakeDoesNotNameTheNextTurn(t *testing.T) {
+	runParallel(t)
 	for _, repeated := range []bool{false, true} {
 		if got := drivingTurnAfterYes(t, "In for five thousand dollars?", repeated); got != "In for five thousand dollars?" {
 			t.Errorf("the next turn, its old wake repeated %v, reached the Concierge as %q, want the amount as said", repeated, got)

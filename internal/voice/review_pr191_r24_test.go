@@ -22,6 +22,7 @@ func (s *Supervisor) misheardWaited(ex *exchange) {
 // second hold's own expiry still ends the exchange (Sol's twenty-fourth review
 // of #191, the queued expiry).
 func TestAnOldHoldsExpiryEndsNoLaterHold(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.hold = true
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.TurnWait = time.Hour })

@@ -37,6 +37,7 @@ func advanceTo(r *loopRig, at time.Time) {
 // The control, an utterance at t0 + 9 s, continues the exchange. On main the
 // exchange ran to t0 + 12 s.
 func TestTheQuietWindowCountsFromTheLastVoicedSample(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -90,6 +91,7 @@ func TestTheQuietWindowCountsFromTheLastVoicedSample(t *testing.T) {
 // voice's last speech before its SpeechStarted arrived or past now, or if a
 // zero At does not count from its arrival.
 func TestASpeechEndIsKeptWithinItsSpeech(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name string
 		at   func(started, now time.Time) time.Time
@@ -129,6 +131,7 @@ func TestASpeechEndIsKeptWithinItsSpeech(t *testing.T) {
 // control, the same words captured at t0 + 1 s, inside the window, are the
 // voice's own and do not. On main the window ran to t0 + 3.5 s.
 func TestTheEchoWindowCountsFromTheLastVoicedSample(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name     string
 		captured time.Duration // when the last of the room's words was captured, after t0

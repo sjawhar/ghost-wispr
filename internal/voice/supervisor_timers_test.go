@@ -15,6 +15,7 @@ import (
 // callbacks are called, as their timers would. The control is a voice that
 // stays quiet, whose exchange ends.
 func TestATimerSeesASpeechWhoseStartIsQueued(t *testing.T) {
+	runParallel(t)
 	for _, timer := range []string{"idle", "follow-up"} {
 		for _, speaks := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, a speech begun %v", timer, speaks), func(t *testing.T) {
@@ -66,6 +67,7 @@ func TestATimerSeesASpeechWhoseStartIsQueued(t *testing.T) {
 // test holds while it touches the exchange. The control does not touch it,
 // and the exchange ends.
 func TestASupersededIdleWaitDoesNotEndTheExchange(t *testing.T) {
+	runParallel(t)
 	for _, touched := range []bool{false, true} {
 		t.Run(fmt.Sprintf("touched %v", touched), func(t *testing.T) {
 			r := newLongFollowUpDrivingRig(t)

@@ -42,6 +42,7 @@ func r24SameExchange(r *rig, ex *exchange) bool {
 // a gate is incorrectly consulted after an explicit wake; it does not model
 // the production gate's language recognition.
 func TestSolR24HoldSecondWakeContinuation(t *testing.T) {
+	runParallel(t)
 	for _, held := range []bool{false, true} {
 		name := "control_without_hold"
 		if held {
@@ -88,6 +89,7 @@ func TestSolR24HoldSecondWakeContinuation(t *testing.T) {
 // not by itself proof that a queued callback is harmless; that case is tested
 // separately below. Keep Answer pending so completion cannot end the exchange.
 func TestSolR24HoldSecondWakeCrossesOldExpiry(t *testing.T) {
+	runParallel(t)
 	const wait = 350 * time.Millisecond
 	c := newFakeConcierge()
 	c.hold = true
@@ -110,6 +112,7 @@ func TestSolR24HoldSecondWakeCrossesOldExpiry(t *testing.T) {
 // the frequency of this scheduler interleaving. The still-held control proves
 // the injected callback really can end this exact exchange.
 func TestSolR24HoldQueuedExpiryAfterExplicitWake(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name, request string
 		wantLive      bool
@@ -143,6 +146,7 @@ func TestSolR24HoldQueuedExpiryAfterExplicitWake(t *testing.T) {
 }
 
 func TestSolR24HoldStopAndGate(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name string
 		stop func(*rig)
@@ -209,6 +213,7 @@ func TestSolR24HoldStopAndGate(t *testing.T) {
 // after checking timer identity, so scheduler delays cannot make this test pass
 // merely because a short real timer happened to win the race first.
 func TestSolR24HoldBoundAndWhisperNetworks(t *testing.T) {
+	runParallel(t)
 	for _, final := range []string{"Whisper. No. Oh, yeah,", "Whisper networks are a problem."} {
 		t.Run(final, func(t *testing.T) {
 			c := newFakeConcierge()

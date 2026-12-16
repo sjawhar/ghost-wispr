@@ -14,6 +14,7 @@ import (
 // before it, must be reported spoken. The probe held the speaker's reports
 // with #133's holdEvents and FlushSpeech; heldReports holds them here.
 func TestReviewMergedCompletedSpeechBeforeStop(t *testing.T) {
+	runParallel(t)
 	for _, delayed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("delayed=%v", delayed), func(t *testing.T) {
 			var reports *heldReports

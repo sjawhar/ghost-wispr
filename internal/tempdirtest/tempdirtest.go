@@ -1,4 +1,9 @@
-package main
+// Package tempdirtest puts a test binary's temporary directories on a memory
+// file system where the machine allows: a package's TestMain wraps its
+// testing.M in InMemory, and a test of the package calls CheckTempDirs. The
+// tests keep nothing, and on a busy disk their writes made a package pass go
+// test's 10 minutes.
+package tempdirtest
 
 import (
 	"fmt"
@@ -36,7 +41,7 @@ type memoryFS struct {
 	free  uint64 // bytes free
 }
 
-// tempDirChoice is where TestMain put the tests' temporary directories
+// tempDirChoice is where InMemory put the tests' temporary directories
 // (chooseTempDir).
 type tempDirChoice struct {
 	dir    string // the directory t.TempDir makes its directories in
@@ -44,19 +49,42 @@ type tempDirChoice struct {
 	why    string // why dir is on disk, when it is
 }
 
-// tempDirs is TestMain's choice, which TestTheTestsTempDirsAreWhereTestMainChose checks.
-var tempDirs tempDirChoice
+// chosen is InMemory's choice, which CheckTempDirs checks.
+var chosen tempDirChoice
 
-// inMemoryTempDirs runs m's tests with their temporary directories on a
-// memory file system where it is usable (chooseTempDir), and removes the
-// directory it made for them once they end.
-type inMemoryTempDirs struct{ m *testing.M }
+// Runner is what a TestMain runs: a testing.M, or a wrapper of one, such as
+// InMemory's.
+type Runner interface{ Run() int }
 
-func (r inMemoryTempDirs) Run() int {
+// InMemory is m with its tests' temporary directories on a memory file system
+// where it is usable (chooseTempDir): its Run chooses where they go, runs m,
+// and removes the directory it made for them once they end.
+func InMemory(m Runner) Runner { return inMemory{m} }
+
+type inMemory struct{ m Runner }
+
+func (r inMemory) Run() int {
 	choice, remove := chooseTempDir(memoryTempRoot, probeMemoryFS, os.Getenv, os.Setenv, time.Now())
-	tempDirs = choice
+	chosen = choice
 	defer remove()
 	return r.m.Run()
+}
+
+// CheckTempDirs fails t if a temporary directory it makes is not where
+// InMemory put the tests' (chooseTempDir), or not on a memory file system
+// when InMemory put them on one, as when the package's TestMain does not use
+// InMemory. It logs where they are, and, where InMemory kept them on disk, as
+// on a memory file system it could not use, why.
+func CheckTempDirs(t testing.TB) {
+	t.Helper()
+	if err := checkTempDir(chosen, t.TempDir(), probeMemoryFS); err != nil {
+		t.Fatal(err)
+	}
+	if chosen.memory {
+		t.Logf("the tests' temporary directories are in memory, in %s", chosen.dir)
+	} else {
+		t.Logf("the tests keep their temporary directories on disk, in %s: %s", chosen.dir, chosen.why)
+	}
 }
 
 // testTempBase is the directory t.TempDir makes its directories in, as
@@ -73,18 +101,18 @@ func testTempBase(getenv func(string) string) string {
 }
 
 // chooseTempDir puts the tests' temporary directories on a memory file system:
-// the tests keep nothing, and on a busy disk their writes made the package
-// pass go test's 10 minutes (190 s with its temporary directories on tmpfs
-// against over 600 s on the disk, on 4 CPUs beside a 2 GB write after
-// another, 2026-12-15). When the directory t.TempDir uses (testTempBase) is
-// on one already, as in a test's child process (runInOwnProcess), it keeps
-// it. Else, when root is usable (a memory file system on which a program may
-// run, with memoryTempFree free, in which it can make a directory), it makes
-// a directory of its own there and points both TMPDIR and GOTMPDIR at it, so
-// t.TempDir and the test's child processes use it; else the tests keep the
-// directory they had, and the choice says why. It returns what removes the
-// directory it made, and first removes the stale ones in root
-// (removeStaleTempDirs).
+// the tests keep nothing, and on a busy disk their writes made a package pass
+// go test's 10 minutes (cmd/ghost-wispr took 190 s with its temporary
+// directories on tmpfs against over 600 s on the disk, on 4 CPUs beside a 2
+// GB write after another, 2026-12-15). When the directory t.TempDir uses
+// (testTempBase) is on one already, as in a test's child process
+// (cmd/ghost-wispr's runInOwnProcess), it keeps it. Else, when root is usable
+// (a memory file system on which a program may run, with memoryTempFree
+// free, in which it can make a directory), it makes a directory of its own
+// there and points both TMPDIR and GOTMPDIR at it, so t.TempDir and the
+// test's child processes use it; else the tests keep the directory they had,
+// and the choice says why. It returns what removes the directory it made,
+// and first removes the stale ones in root (removeStaleTempDirs).
 func chooseTempDir(root string, probe func(string) (memoryFS, error), getenv func(string) string, setenv func(string, string) error, now time.Time) (tempDirChoice, func()) {
 	base := testTempBase(getenv)
 	keep := func(why string) (tempDirChoice, func()) {
@@ -151,7 +179,7 @@ func removeStaleTempDirs(root string, now time.Time, owned func(fs.FileInfo) boo
 // and on a memory file system (probe) when choice put them on one.
 func checkTempDir(choice tempDirChoice, dir string, probe func(string) (memoryFS, error)) error {
 	if choice.dir == "" {
-		return fmt.Errorf("TestMain chose no directory for the tests' temporary directories")
+		return fmt.Errorf("TestMain chose no directory for the tests' temporary directories: it does not run them through InMemory")
 	}
 	if !withinDir(choice.dir, dir) {
 		return fmt.Errorf("a test's temporary directory %s is not in %s, where TestMain put them", dir, choice.dir)

@@ -7,17 +7,18 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/tempdirtest"
 )
 
 // TestMain runs the tests with every real audio device refused (a test of
 // this package may not open a microphone or a speaker: audiotest), with the
 // stores they open flushing nothing to disk (storage.SkipFlushesForTests),
 // and with their temporary directories in memory where the machine allows
-// (inMemoryTempDirs): they keep nothing, and their disk writes made the
+// (tempdirtest.InMemory): they keep nothing, and their disk writes made the
 // package slow on a busy disk.
 func TestMain(m *testing.M) {
 	storage.SkipFlushesForTests()
-	os.Exit(audio.RunWithoutRealDevices(inMemoryTempDirs{m}))
+	os.Exit(audio.RunWithoutRealDevices(tempdirtest.InMemory(m)))
 }
 
 // TestThePackagesStoresSkipFlushes fails if a store this package's tests open
@@ -41,18 +42,8 @@ func TestThePackagesStoresSkipFlushes(t *testing.T) {
 }
 
 // TestTheTestsTempDirsAreWhereTestMainChose fails if a test's temporary
-// directory is not where TestMain put them (chooseTempDir), or not on a
-// memory file system when TestMain put them on one. It logs where they are,
-// and, where TestMain kept them on disk, as on a memory file system it could
-// not use, why.
+// directory is not where TestMain put them (tempdirtest.CheckTempDirs).
 func TestTheTestsTempDirsAreWhereTestMainChose(t *testing.T) {
 	runParallel(t)
-	if err := checkTempDir(tempDirs, t.TempDir(), probeMemoryFS); err != nil {
-		t.Fatal(err)
-	}
-	if tempDirs.memory {
-		t.Logf("the tests' temporary directories are in memory, in %s", tempDirs.dir)
-	} else {
-		t.Logf("the tests keep their temporary directories on disk, in %s: %s", tempDirs.dir, tempDirs.why)
-	}
+	tempdirtest.CheckTempDirs(t)
 }

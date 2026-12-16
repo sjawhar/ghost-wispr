@@ -48,6 +48,7 @@ func review195WaitCall(t *testing.T, c *fakeConcierge) {
 // came before the answer tool ran: the row's words are the claim's, and so
 // must be its times. The control has no later final.
 func TestReview195ClaimKeepsItsCaptureSpan(t *testing.T) {
+	runParallel(t)
 	for _, later := range []bool{false, true} {
 		name := "no later final control"
 		if later {
@@ -88,6 +89,7 @@ func TestReview195ClaimKeepsItsCaptureSpan(t *testing.T) {
 // review at 48ca91a1 first required answered for both; the review at
 // 451690d6 showed the acknowledgement's tail would then pass for an answer.
 func TestReview195AnAnswerInItsAcknowledgementsSpeechIsUnproven(t *testing.T) {
+	runParallel(t)
 	for _, early := range []bool{false, true} {
 		name := "a speech of its own control"
 		want := OutcomeAnswered
@@ -119,6 +121,7 @@ func TestReview195AnAnswerInItsAcknowledgementsSpeechIsUnproven(t *testing.T) {
 // stopped, one row each, when one or two run: a stop ends the Concierge's
 // calls at once, whatever context the vendor's call came with.
 func TestReview195EveryInflightQuestionGetsTheStop(t *testing.T) {
+	runParallel(t)
 	for _, two := range []bool{false, true} {
 		name := "one in flight control"
 		if two {

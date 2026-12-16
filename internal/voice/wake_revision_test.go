@@ -7,6 +7,7 @@ import "testing"
 // after the wake phrase ("Wispr, Miss Burr fixed the realtime voice"). It
 // fails if the turn the Concierge is told loses the name.
 func TestANameSaidAfterTheWakeStaysInTheTurn(t *testing.T) {
+	runParallel(t)
 	for _, question := range []string{
 		"Miss Burr fixed the realtime voice. What changed?",
 		"Mister Lopez fixed the realtime voice. What changed?",

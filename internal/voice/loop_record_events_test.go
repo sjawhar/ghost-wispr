@@ -50,6 +50,7 @@ func waitRecordUpdate(t *testing.T, updates <-chan []storage.VoiceItem, want str
 // written with no event after them. The earlier voice_spoken event has no
 // speech rows yet.
 func TestRecordUpdatesExposeExchangeEndAndLateWords(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r, updates := recordEventRig(t, lc.keeps)
@@ -89,6 +90,7 @@ func TestRecordUpdatesExposeExchangeEndAndLateWords(t *testing.T) {
 // comes more than a second after it. The second burst is the control: a later
 // burst gets a notice of its own.
 func TestRecordUpdatesCoalesceAHeldAnswersFragments(t *testing.T) {
+	runParallel(t)
 	for _, speech := range []struct {
 		name string
 		id   uint64
@@ -140,6 +142,7 @@ func TestRecordUpdatesCoalesceAHeldAnswersFragments(t *testing.T) {
 // Fails if only the first status, only successful results, or only statuses
 // changed inside an open exchange notify the page.
 func TestRecordUpdatesExposeEveryCallStatus(t *testing.T) {
+	runParallel(t)
 	for _, status := range []tools.Status{tools.StatusOK, tools.StatusError, tools.StatusRefused, tools.StatusHeld, tools.StatusUnreachable, tools.StatusCancelled} {
 		t.Run(string(status), func(t *testing.T) {
 			r, updates := recordEventRig(t, true)

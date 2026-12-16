@@ -6,6 +6,7 @@ import (
 )
 
 func TestQueuedOldAnswerWaitsForNewerExchange(t *testing.T) {
+	runParallel(t)
 	for _, newer := range []bool{false, true} {
 		t.Run(answerPhase(newer), func(t *testing.T) {
 			r := newLoopRig(t, true, nil)
@@ -44,6 +45,7 @@ func TestQueuedOldAnswerWaitsForNewerExchange(t *testing.T) {
 }
 
 func TestPerExchangeCapClosesBlockedAnswerQueue(t *testing.T) {
+	runParallel(t)
 	for _, inFlight := range []bool{false, true} {
 		t.Run(answerPhase(inFlight), func(t *testing.T) {
 			r := newLoopRig(t, false, nil)
@@ -79,6 +81,7 @@ func TestPerExchangeCapClosesBlockedAnswerQueue(t *testing.T) {
 }
 
 func TestPerExchangeCapInterruptsGracefulClose(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, false, nil)
 	c, tk, release := queueCloseAnswers(t, r, false)
 	r.quiet()

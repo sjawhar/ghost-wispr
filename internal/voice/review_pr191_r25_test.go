@@ -65,6 +65,7 @@ func r25NoAnswer(t *testing.T, c *fakeConcierge, what string) {
 // TestAWithdrawnInterimIsNoTurn: the final that withdraws an interim takes its
 // words out of the turn, the exchange's record of it and the room's asker.
 func TestAWithdrawnInterimIsNoTurn(t *testing.T) {
+	runParallel(t)
 	r, _, sess, ex := r25WithdrawnHold(t)
 	r.s.mu.Lock()
 	turn, asker := r.s.turnOf(ex), ex.x.AskerTurn
@@ -81,6 +82,7 @@ func TestAWithdrawnInterimIsNoTurn(t *testing.T) {
 // the hold holds, whatever called it; once a call or a question ended the
 // hold, the same turn is handed.
 func TestTheHoldHandsNoTurnOver(t *testing.T) {
+	runParallel(t)
 	for _, released := range []bool{false, true} {
 		name := "held"
 		if released {
@@ -118,6 +120,7 @@ func TestTheHoldHandsNoTurnOver(t *testing.T) {
 // hold began neither answers nor ends the held exchange as "no question"; the
 // hold's question gate still takes a question that comes within its bound.
 func TestATurnTimerDuringTheHoldEndsNothing(t *testing.T) {
+	runParallel(t)
 	r, c, sess, ex := r25WithdrawnHold(t)
 	r.s.turnWaited(ex)
 	if closedNow(sess) || !r24SameExchange(r, ex) {

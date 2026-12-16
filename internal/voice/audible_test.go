@@ -53,6 +53,7 @@ func (s *hearingSpeaker) hear(e *audio.AudibleEvent) {
 // against the chime; or if the Supervisor still hears the speaker once it is
 // closed.
 func TestTheSpeakersAudibleTimesReachTheTimingLog(t *testing.T) {
+	runParallel(t)
 	var mu sync.Mutex
 	var lines [][]any
 	var stamps []monoclock.Stamp
@@ -116,6 +117,7 @@ func TestTheSpeakersAudibleTimesReachTheTimingLog(t *testing.T) {
 // session that started after the exchange opened, and keeps its own time. The
 // control, a sound of no exchange, names the session now.
 func TestAnAudibleLineNamesItsExchangesSession(t *testing.T) {
+	runParallel(t)
 	var speaker *hearingSpeaker
 	r := newRigWith(t, newFakeConcierge("The voice issue is in review."), func(cfg *SupervisorConfig, r *rig) {
 		speaker = &hearingSpeaker{fakeSpeaker: r.speaker}

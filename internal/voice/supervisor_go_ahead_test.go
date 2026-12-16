@@ -49,6 +49,7 @@ func holdAgentAnswer(t *testing.T, r *rig, c *fakeConcierge) {
 // fix, the go-ahead left that exchange open and so spoke nothing, and the
 // vendor took the call for a question.
 func TestGoAheadAfterItsOwnInterimSpeaksTheAnswerOnADrivingVoice(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newDrivingRigWith(t, time.Minute, c)
 	holdAgentAnswer(t, r, c)
@@ -71,6 +72,7 @@ func TestGoAheadAfterItsOwnInterimSpeaksTheAnswerOnADrivingVoice(t *testing.T) {
 // "go ahead" (dispatch://INFRA-6916). The delegation's Concierge call must end
 // with its exchange, and the held answer speak.
 func TestGoAheadCutsTheDelegationItsOwnInterimStarted(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.hold = true // the Concierge works on the delegation until its exchange ends
 	r := newDrivingRigWith(t, time.Minute, c)
@@ -111,6 +113,7 @@ func TestGoAheadCutsTheDelegationItsOwnInterimStarted(t *testing.T) {
 // question, does not speak the answer that waits: the README promises it
 // speaks the held answer, and no exchange of a driving voice may hold it back.
 func TestGoAheadInADrivingVoicesFollowUpSpeaksTheAnswer(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
 		v := drivingVoice{r.voice}
@@ -143,6 +146,7 @@ func TestGoAheadInADrivingVoicesFollowUpSpeaksTheAnswer(t *testing.T) {
 // on ABC-12" is a request to it. The control is the same words with an answer
 // waiting, which end the exchange.
 func TestGoAheadWithNothingWaitingLeavesADrivingVoicesExchange(t *testing.T) {
+	runParallel(t)
 	for _, waiting := range []bool{false, true} {
 		name := "nothing waits"
 		if waiting {
@@ -175,6 +179,7 @@ func TestGoAheadWithNothingWaitingLeavesADrivingVoicesExchange(t *testing.T) {
 // office at 18:51Z on 2026-11-30, where the Concierge searched Dispatch for
 // "ahead" (dispatch://INFRA-6916). It runs on voice A and on a driving voice.
 func TestGoAheadInItsOwnResultSpeaksTheAnswer(t *testing.T) {
+	runParallel(t)
 	for _, drives := range []bool{false, true} {
 		t.Run(map[bool]string{false: "voice A", true: "a driving voice"}[drives], func(t *testing.T) {
 			c := newFakeConcierge()
@@ -206,6 +211,7 @@ func TestGoAheadInItsOwnResultSpeaksTheAnswer(t *testing.T) {
 // 2026-11-30, does not speak the held answer: the name is the sentence's
 // second word, not its first (dispatch://INFRA-6916).
 func TestGoAheadAfterANameInsideASentenceSpeaksTheAnswer(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	holdAgentAnswer(t, r, c)
@@ -225,6 +231,7 @@ func TestGoAheadAfterANameInsideASentenceSpeaksTheAnswer(t *testing.T) {
 // bare "Wispr, go ahead." with nothing waiting, which opens no exchange and
 // asks the Concierge nothing, as on main.
 func TestAGoAheadThatAsksWithNothingWaitingReachesTheConcierge(t *testing.T) {
+	runParallel(t)
 	const said = "Wispr, go ahead and summarize ABC-12?"
 	t.Run("with its interims", func(t *testing.T) {
 		c := newFakeConcierge("ABC-12 ships tomorrow.")
@@ -268,6 +275,7 @@ func TestAGoAheadThatAsksWithNothingWaitingReachesTheConcierge(t *testing.T) {
 // the Concierge, which the bare final then cannot stop (Sol's review of
 // #217). The control is the request it may become, which the Concierge gets.
 func TestABareGoAheadInterimStartsNothing(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	r.heard("Wispr,", false, false)
@@ -297,6 +305,7 @@ func TestABareGoAheadInterimStartsNothing(t *testing.T) {
 // of #217). The real request, when its final comes, reaches the Concierge,
 // and a bare final asks nothing.
 func TestAnInterimTheGoAheadReplacedIsNotAnswered(t *testing.T) {
+	runParallel(t)
 	t.Run("a partial go-ahead", func(t *testing.T) {
 		c := newFakeConcierge("ABC-12 ships tomorrow.")
 		r := newRig(t, c)
@@ -333,6 +342,7 @@ func TestAnInterimTheGoAheadReplacedIsNotAnswered(t *testing.T) {
 // #217). A request with a number that names no project ("summarize 217") is
 // one, and reaches the Concierge.
 func TestAGoAheadWithPolitenessOrKeysIsNoRequest(t *testing.T) {
+	runParallel(t)
 	projects := func(cfg *SupervisorConfig, _ *rig) {
 		cfg.ProjectKeys = func() []string { return []string{"ABC", "XYZ"} }
 	}
@@ -367,6 +377,7 @@ func TestAGoAheadWithPolitenessOrKeysIsNoRequest(t *testing.T) {
 // waiting, ends the call instead of handing the request to the Concierge
 // (Sol's second review of #216), on voice A or a driving voice.
 func TestASplitGoAheadWithNothingWaitingKeepsTheRequest(t *testing.T) {
+	runParallel(t)
 	t.Run("voice A", func(t *testing.T) {
 		c := newFakeConcierge("ABC-12 ships tomorrow.")
 		r := newRig(t, c)
@@ -398,6 +409,7 @@ func TestASplitGoAheadWithNothingWaitingKeepsTheRequest(t *testing.T) {
 // (Sol's second review of #216). The control is the hold itself, and the
 // exchange ending as misheard once TurnWait passes.
 func TestAGoAheadAfterAMisheardNameIsNoInvitation(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	holdAgentAnswer(t, r, c)
@@ -422,6 +434,7 @@ func TestAGoAheadAfterAMisheardNameIsNoInvitation(t *testing.T) {
 // Wispr, stops an exchange that is answering (Sol's second review of #216).
 // The control, "Whisper, stop.", stops it.
 func TestReportedSpeechStopsNothing(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.hold = true
 	r := newRig(t, c)
@@ -459,6 +472,7 @@ func (r *rig) heardSaidAt(text string, final bool, at time.Time) {
 // follow-up instead of answering it (Sol's third review of #217). The control
 // is the same late result with words that ask, which the follow-up survives.
 func TestALateBareInterimKeepsTheFollowUp(t *testing.T) {
+	runParallel(t)
 	const followUpQuestion = "And when will it ship?"
 	for _, late := range []string{"Wispr, go ahead", "control: Wispr, go ahead and summarize ABC-12"} {
 		t.Run(late, func(t *testing.T) {
@@ -488,6 +502,7 @@ func TestALateBareInterimKeepsTheFollowUp(t *testing.T) {
 // mark: quoted words are a report, not a call (Sol's third and fourth reviews
 // of #216).
 func TestAQuotedSplitGoAheadIsNoInvitation(t *testing.T) {
+	runParallel(t)
 	for _, said := range []string{
 		"“Go ahead.” is what she said.",
 		"('Go ahead.') is what she said.",
@@ -515,6 +530,7 @@ func TestAQuotedSplitGoAheadIsNoInvitation(t *testing.T) {
 // third review of #216). The control is the same result captured after the
 // name, which speaks it.
 func TestAnOlderSplitResultIsNoInvitation(t *testing.T) {
+	runParallel(t)
 	for _, drives := range []bool{false, true} {
 		for _, after := range []bool{false, true} {
 			name := map[bool]string{false: "voice A", true: "a driving voice"}[drives] + map[bool]string{false: "/said before the name", true: "/control: said after the name"}[after]
@@ -552,6 +568,7 @@ func TestAnOlderSplitResultIsNoInvitation(t *testing.T) {
 // on a "Wispr, go ahead" said after it dropped. The control holds the light
 // on before AnswerWait has passed.
 func TestAHeldAnswerStopsWaitingAfterAnswerWait(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	light := &fakeWaitingLight{}
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) {

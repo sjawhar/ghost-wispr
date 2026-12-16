@@ -51,6 +51,7 @@ func r27Open(t *testing.T) (*rig, *fakeConcierge, *fakeSession, time.Time) {
 }
 
 func TestSolR27MisheardSpanEdges(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name                string
 		question            string
@@ -99,6 +100,7 @@ func TestSolR27MisheardSpanEdges(t *testing.T) {
 }
 
 func TestSolR27LateRealCall(t *testing.T) {
+	runParallel(t)
 	for _, sameSpeaker := range []bool{true, false} {
 		t.Run(fmt.Sprint(sameSpeaker), func(t *testing.T) {
 			r, _, _, captured := r27Open(t)
@@ -127,6 +129,7 @@ func TestSolR27LateRealCall(t *testing.T) {
 }
 
 func TestSolR27WithdrawalOrders(t *testing.T) {
+	runParallel(t)
 	for _, endpoint := range []string{"utterance_end", "turn_timer"} {
 		for _, order := range []string{"final_then_endpoint", "endpoint_then_final", "final_then_newer_interim_then_endpoint", "newer_interim_then_final_then_endpoint", "newer_interim_then_endpoint_then_final", "final_then_newer_final", "newer_final_then_final"} {
 			t.Run(endpoint+"/"+order, func(t *testing.T) {

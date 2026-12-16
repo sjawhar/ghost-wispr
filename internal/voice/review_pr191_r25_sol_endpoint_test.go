@@ -12,6 +12,7 @@ import (
 )
 
 func TestSolR25WithdrawnInterimUtteranceEnd(t *testing.T) {
+	runParallel(t)
 	for _, withdraw := range []bool{false, true} {
 		name := "control_unwithdrawn_interim"
 		if withdraw {

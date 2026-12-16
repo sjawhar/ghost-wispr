@@ -112,6 +112,7 @@ func (l *liveHeldLight) Off()      { l.mu.Lock(); defer l.mu.Unlock(); l.on = fa
 func (l *liveHeldLight) lit() bool { l.mu.Lock(); defer l.mu.Unlock(); return l.on }
 
 func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
+	voice.RunParallel(t)
 	rec, light := &liveHeldRecord{}, &liveHeldLight{}
 	r := newLiveRig(t, func(r *liveRig) { r.rec = rec; r.waiting = light })
 	c := r.wake("check the bridge")
@@ -135,6 +136,7 @@ func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 }
 
 func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
+	voice.RunParallel(t)
 	rec := &liveHeldRecord{}
 	r := newLiveRig(t, func(r *liveRig) { r.rec = rec })
 	c := r.wake("check the bridge")

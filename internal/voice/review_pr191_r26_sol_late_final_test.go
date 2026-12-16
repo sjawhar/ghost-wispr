@@ -13,6 +13,7 @@ import (
 )
 
 func TestSolR26OlderMisheardFinalDoesNotWithdrawNewerQuestion(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.hold = true
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.TurnWait = time.Hour })

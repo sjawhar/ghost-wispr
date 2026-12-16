@@ -10,6 +10,7 @@ import (
 )
 
 func TestQuietDuringOpenCannotPlayBeforeInstallation(t *testing.T) {
+	voice.RunParallel(t)
 	r := newLiveRig(t, func(r *liveRig) {
 		r.installing = make(chan voice.Conversation, 1)
 		r.installGate = make(chan struct{})

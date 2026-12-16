@@ -52,6 +52,7 @@ func testHand(id, key string, expires time.Duration) *Hand {
 // hands takes down a hand of another membership of the same agent session,
 // as a late leave of the agent's earlier membership would.
 func TestALowerTakesOnlyItsMembershipsHands(t *testing.T) {
+	runParallel(t)
 	r, outcomes := newHandsRig(t)
 	earlier, later := testHand("h1", "ABC-12", time.Minute), testHand("h2", "ABC-12", time.Minute)
 	later.Agent = earlier.Agent // one Envoy session, two memberships
@@ -74,6 +75,7 @@ func TestALowerTakesOnlyItsMembershipsHands(t *testing.T) {
 // and the words; or if its agent is not told it was withdrawn. The Supervisor
 // asks the hand (Current) at the moment of each effect.
 func TestAHandWhoseMembershipEndedIsWithdrawn(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name string
 		// endAt is when the membership ends: before the go-ahead, or as the
@@ -129,6 +131,7 @@ func TestAHandWhoseMembershipEndedIsWithdrawn(t *testing.T) {
 // still current: a hand whose membership ended just before is withdrawn,
 // and the next hand is the one spoken.
 func TestAGoAheadSkipsAWithdrawnHand(t *testing.T) {
+	runParallel(t)
 	r, outcomes := newHandsRig(t)
 	var ended atomic.Bool
 	first, second := testHand("h1", "ABC-12", time.Minute), testHand("h2", "XYZ-9", time.Minute)
@@ -153,6 +156,7 @@ func TestAGoAheadSkipsAWithdrawnHand(t *testing.T) {
 // failed Say of a held answer would. The Supervisor says a hand's words under
 // a context derived from its membership's (Hand.Context).
 func TestAHandsWordsStopWithItsMembership(t *testing.T) {
+	runParallel(t)
 	r, outcomes := newHandsRig(t)
 	membership, end := context.WithCancel(context.Background())
 	defer end()
@@ -187,6 +191,7 @@ func TestAHandsWordsStopWithItsMembership(t *testing.T) {
 // sound, speaks by itself on a free floor, or is not spoken, as its agent's
 // words, on "Wispr, go ahead".
 func TestRaisedHandWaitsForAnInvitation(t *testing.T) {
+	runParallel(t)
 	r, outcomes := newHandsRig(t)
 	hand := testHand("h1", "ABC-12", time.Minute)
 	if err := r.s.RaiseHand(hand); err != nil {
@@ -205,6 +210,7 @@ func TestRaisedHandWaitsForAnInvitation(t *testing.T) {
 // TestRaisedHandExpires fails if a hand nobody invited before it expired is
 // still spoken on "Wispr, go ahead", or its agent is not told that it expired.
 func TestRaisedHandExpires(t *testing.T) {
+	runParallel(t)
 	r, outcomes := newHandsRig(t)
 	if err := r.s.RaiseHand(testHand("h1", "ABC-12", 150*time.Millisecond)); err != nil {
 		t.Fatalf("RaiseHand: %v", err)
@@ -220,6 +226,7 @@ func TestRaisedHandExpires(t *testing.T) {
 // TestGoAheadPicksAHandByItsKey fails if "Wispr, go ahead, KEY" does not
 // speak the hand of the agent on KEY when another came first.
 func TestGoAheadPicksAHandByItsKey(t *testing.T) {
+	runParallel(t)
 	r, _ := newHandsRig(t)
 	first, second := testHand("h1", "ABC-12", time.Minute), testHand("h2", "XYZ-9", time.Minute)
 	for _, h := range []*Hand{first, second} {
@@ -236,6 +243,7 @@ func TestGoAheadPicksAHandByItsKey(t *testing.T) {
 // TestWhoHasAHandUp fails if "Wispr, who has a hand up?" does not say the
 // keys of the agents whose hands are up, or says a lowered or expired one.
 func TestWhoHasAHandUp(t *testing.T) {
+	runParallel(t)
 	t.Run("two hands", func(t *testing.T) {
 		r, _ := newHandsRig(t)
 		for _, h := range []*Hand{testHand("h1", "ABC-12", time.Minute), testHand("h2", "XYZ-9", time.Minute), testHand("h3", "OLD-1", 100*time.Millisecond)} {
@@ -275,6 +283,7 @@ func TestWhoHasAHandUp(t *testing.T) {
 // TestHandsComeDownWithTheirMeeting fails if a hand stays up after its agent
 // left or its meeting ended, or its agent is told it was spoken or expired.
 func TestHandsComeDownWithTheirMeeting(t *testing.T) {
+	runParallel(t)
 	r, outcomes := newHandsRig(t)
 	for _, h := range []*Hand{testHand("h1", "ABC-12", time.Minute), testHand("h2", "XYZ-9", time.Minute)} {
 		if err := r.s.RaiseHand(h); err != nil {
@@ -295,6 +304,7 @@ func TestHandsComeDownWithTheirMeeting(t *testing.T) {
 // TestHandRefusedOffTheMeeting fails if a hand is taken for a meeting that is
 // not the one recording, or while the voice is off.
 func TestHandRefusedOffTheMeeting(t *testing.T) {
+	runParallel(t)
 	r, _ := newHandsRig(t)
 	other := testHand("h1", "ABC-12", time.Minute)
 	other.SessionID = "sess-0"
@@ -312,6 +322,7 @@ func TestHandRefusedOffTheMeeting(t *testing.T) {
 // to Wispr is not marked as one, or if an interim result or Wispr's own words
 // reach it.
 func TestSegmentsReachTheRoster(t *testing.T) {
+	runParallel(t)
 	var mu sync.Mutex
 	var got []Segment
 	c := newFakeConcierge("The voice issue is in review.")

@@ -27,6 +27,7 @@ func (s solFinal195CounterSession) EventsQueued() uint64 { return s.queued }
 // event never comes, logs the turn other than once, or leaves the next
 // exchange the old counters or judgment. The control's events are all read.
 func TestSolFinal195DeferredEndDoesNotWait(t *testing.T) {
+	runParallel(t)
 	for _, deferred := range []bool{false, true} {
 		for _, end := range []string{"stop", "follow-up end", "voice close"} {
 			name := end + "/read control"
@@ -129,6 +130,7 @@ func (c *solFinal195OrderConcierge) Answer(ctx context.Context, x *Exchange, tur
 // rather than the answer that came first. The control's answers come in the
 // order their questions were asked.
 func TestSolFinal195OldestReturnedAnswerFirst(t *testing.T) {
+	runParallel(t)
 	const first, second = "what about ABC-12?", "what about ABC-13?"
 	for _, reverse := range []bool{false, true} {
 		name := "answers in question order control"

@@ -72,6 +72,7 @@ func newQuestionRig(t *testing.T, c *fakeConcierge, driving bool) (*rig, *questi
 // outcome, the lines spoken, and the times of its words, of its first audio
 // and of its end.
 func TestATurnTheConciergeAnsweredIsLogged(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("ABC-12 is in review.")
 	c.acks = []string{"Reading ABC-12."}
 	c.outcome, c.issueKey = OutcomeAnswered, "ABC-12"
@@ -103,6 +104,7 @@ func TestATurnTheConciergeAnsweredIsLogged(t *testing.T) {
 // first word's capture time to its last word's end across the results that
 // hold the turn, or if a new turn keeps the span of the one before.
 func TestATurnsWordsAreTimedByTheirCapture(t *testing.T) {
+	runParallel(t)
 	captured := time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC)
 	result := func(at time.Duration, words ...string) *Transcript {
 		tr := &Transcript{At: captured.Add(at + 3*time.Second)} // the result came 3 s after
@@ -132,6 +134,7 @@ func TestATurnsWordsAreTimedByTheirCapture(t *testing.T) {
 // never mind" that cut the answer; or if a turn "Wispr, never mind"
 // cancelled keeps any word, the room's, its answer's or its issue's.
 func TestEachOutcomeIsLogged(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name    string
 		setup   func(c *fakeConcierge, r *rig)
@@ -193,6 +196,7 @@ func TestEachOutcomeIsLogged(t *testing.T) {
 // question that the Concierge took for side talk is not logged as side talk,
 // with nothing said, after the turn that asked it.
 func TestSideTalkAfterWisprsQuestionIsLogged(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("Did you mean A B C twelve, or A B C thirteen?")
 	c.outcome = OutcomeAskedBack
 	c.turnErrs = map[string]error{"okay, let's move on to the budget": fmt.Errorf("concierge: %w", ErrSideTalk)}
@@ -216,6 +220,7 @@ func TestSideTalkAfterWisprsQuestionIsLogged(t *testing.T) {
 // each, or if what never reached the Concierge is logged: a wake with no
 // question, and side talk in the follow-up window.
 func TestEachTurnOfAnExchangeIsLoggedAndNothingElse(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("PR 80 is in review.")
 	c.outcome = OutcomeAnswered
 	r, log := newQuestionRig(t, c, false)
@@ -245,6 +250,7 @@ func TestEachTurnOfAnExchangeIsLoggedAndNothingElse(t *testing.T) {
 // audio, is logged with no first audio: the proof run of the question log
 // logged "And who is working on it?" so.
 func TestAFollowUpAnsweredInTheSameSpeechHasItsFirstAudio(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("PR 80 is in review.")
 	c.outcome = OutcomeAnswered
 	r, log := newQuestionRig(t, c, false)
@@ -269,6 +275,7 @@ func TestAFollowUpAnsweredInTheSameSpeechHasItsFirstAudio(t *testing.T) {
 // turn's question is open, is taken for that turn's first audio: the proof
 // run of the question log logged a follow-up's first audio as 0 ms so.
 func TestASpeechStartReportedLateIsNoFirstAudio(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("PR 80 is in review.")
 	c.outcome = OutcomeAnswered
 	r, log := newQuestionRig(t, c, false)
@@ -303,6 +310,7 @@ func TestASpeechStartReportedLateIsNoFirstAudio(t *testing.T) {
 // returns, as a write to a locked database, holds up an answer: the next
 // turn is answered and spoken as with no log.
 func TestALogThatHangsChangesNoAnswer(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("PR 80 is in review.")
 	c.outcome = OutcomeAnswered
 	hung, release := make(chan struct{}, 4), make(chan struct{})
@@ -333,6 +341,7 @@ func TestALogThatHangsChangesNoAnswer(t *testing.T) {
 // answer, with the turn as Deepgram heard it, the vendor's own wording, and
 // the answer the voice was given.
 func TestADrivingVoicesTurnIsLoggedWithItsVendorsWording(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("ABC-12 is in review.")
 	c.outcome, c.issueKey = OutcomeAnswered, "ABC-12"
 	r, log := newQuestionRig(t, c, true)
@@ -354,6 +363,7 @@ func TestADrivingVoicesTurnIsLoggedWithItsVendorsWording(t *testing.T) {
 // talks over the answer a driving voice speaks leaves its turn logged as
 // answered.
 func TestABargeInOverADrivingVoicesAnswerIsLoggedStopped(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("ABC-12 is in review since this morning.")
 	c.outcome = OutcomeAnswered
 	r, log := newQuestionRig(t, c, true)

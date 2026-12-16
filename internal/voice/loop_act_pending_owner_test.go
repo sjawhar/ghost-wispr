@@ -13,6 +13,7 @@ import (
 )
 
 func TestEarlierHeldAnswerSurvivesLateActText(t *testing.T) {
+	voice.RunParallel(t)
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "record.db"))
 	if err != nil {
 		t.Fatal(err)

@@ -26,6 +26,7 @@ import (
 // while the capture gate is closed, or before the closing, reaches an exchange
 // after it.
 func TestSupervisorTapPassesNothingWhileGateClosed(t *testing.T) {
+	runParallel(t)
 	r := newDrivingRig(t, time.Minute)
 	r.tap.SetRate(16000)
 	if _, err := r.tap.Write(pcmBytes(16000, 0)); err != nil { // 1 s before the closing
@@ -44,6 +45,7 @@ func TestSupervisorTapPassesNothingWhileGateClosed(t *testing.T) {
 // TestSupervisorDropsQueuedTapFrames fails if frames still queued for a voice
 // when a stop comes can be read after it.
 func TestSupervisorDropsQueuedTapFrames(t *testing.T) {
+	runParallel(t)
 	r := newDrivingRig(t, time.Minute)
 	r.tap.SetRate(16000)
 	r.heard("Wispr, what is happening?", true, true)
@@ -64,6 +66,7 @@ func TestSupervisorDropsQueuedTapFrames(t *testing.T) {
 // TestSupervisorOwnSpeechWakesNothing fails if Wispr's own words, heard back
 // while it speaks, open an exchange, even when they hold its name.
 func TestSupervisorOwnSpeechWakesNothing(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("Wispr here: the voice issue is in review.")
 	c.hold = true
 	r := newRig(t, c)
@@ -82,6 +85,7 @@ func TestSupervisorOwnSpeechWakesNothing(t *testing.T) {
 // TestOneVoiceAtATime fails if a held answer opens a voice while an exchange
 // still holds the floor.
 func TestOneVoiceAtATime(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRig(t, c)
 	first := r.ask("what is happening?")
@@ -103,6 +107,7 @@ func TestOneVoiceAtATime(t *testing.T) {
 // followed speaks by itself, or one whose question no room word followed
 // does not (R7: the floor stayed free since the question).
 func TestPendingWaitsForFreeFloor(t *testing.T) {
+	runParallel(t)
 	t.Run("free floor", func(t *testing.T) {
 		c := newFakeConcierge()
 		r := newRig(t, c)
@@ -136,6 +141,7 @@ func TestPendingWaitsForFreeFloor(t *testing.T) {
 // is 2.5 times the gap, so a sound that waited the gap from the answer, not
 // from the last word, is still caught.
 func TestSoundsWaitForAGap(t *testing.T) {
+	runParallel(t)
 	const gap = time.Second
 	c := newFakeConcierge()
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.SoundGap = gap })
@@ -170,6 +176,7 @@ func TestSoundsWaitForAGap(t *testing.T) {
 // shares both its note count and a starting pitch within 4 semitones with
 // another sound (R10). TestChimesAreShortAndDistinct bounds their lengths.
 func TestSoundTriggersAndPitch(t *testing.T) {
+	runParallel(t)
 	triggers := map[string]func(r *rig){
 		"wake":   func(r *rig) { r.heard("Wispr,", false, false) },
 		"answer": func(r *rig) { r.concierge.answers <- PendingAnswer{TaskID: "t1", SessionID: "sess-1", Text: "x"} },
@@ -235,6 +242,7 @@ func answerSoundStops(t *testing.T, r *rig, settle time.Duration) {
 // 60 ms, which a loaded machine took: on main, 2 runs in 40 failed under
 // -race, and 6 in 20 without it.)
 func TestAWakeCutsTheAnswerChime(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.TurnWait = DefaultTurnWait })
 	r.speaker.paceWrites(audio.InputChime, 20*time.Millisecond)
@@ -257,6 +265,7 @@ func TestAWakeCutsTheAnswerChime(t *testing.T) {
 // light stops being red. From review 6004985046 of #144: the answer sound
 // played all its frames over the error sound.
 func TestAWakeThatStartsNoExchangeStillCutsTheAnswerChime(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		fail  func(r *rig)
@@ -327,6 +336,7 @@ func everyVoice() []voiceUnderTest {
 // closing or two real words in 0.5 s over its speech does not interrupt it
 // and cancel the voice input, or one word ("wait") does.
 func TestStopRuleForEveryVoice(t *testing.T) {
+	runParallel(t)
 	stops := map[string]struct {
 		do    func(r *rig)
 		stops bool
@@ -364,6 +374,7 @@ func TestStopRuleForEveryVoice(t *testing.T) {
 // both ways. A driving voice is stopped by another path than text to speech
 // (Sol's review of #133 at aaa8e0f found only text to speech tested).
 func TestBackchannelsDoNotStop(t *testing.T) {
+	runParallel(t)
 	cases := map[string]bool{
 		"mm-hm okay": false, "uh-huh yeah": false, "yeah right": false, "okay okay": false,
 		"yes sure": true,
@@ -391,6 +402,7 @@ func TestBackchannelsDoNotStop(t *testing.T) {
 // TestReplayWindow fails if a held answer cut in its first ReplayWindow does
 // not stay pending, or one cut later is not dropped and recorded as spoken.
 func TestReplayWindow(t *testing.T) {
+	runParallel(t)
 	t.Run("cut early stays pending", func(t *testing.T) {
 		c := newFakeConcierge()
 		r := newRig(t, c)
@@ -420,6 +432,7 @@ func TestReplayWindow(t *testing.T) {
 // also a key said as "in for forty five hundred and two", which main picked
 // (Sol's review of #133 at 2949b83: the oldest answer spoke instead).
 func TestGoAheadOrder(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	for i, key := range []string{"ABC-1", "ABC-2", "ABC-3", "INFRA-4502"} {
@@ -446,6 +459,7 @@ func TestGoAheadOrder(t *testing.T) {
 // right after Wispr's answer is not a new turn of the same exchange, or the
 // exchange stays open with no follow-up.
 func TestAFollowUpContinuesTheExchange(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRig(t, c)
 	sess := r.ask("what is happening with the voice issue?")
@@ -467,6 +481,7 @@ func TestAFollowUpContinuesTheExchange(t *testing.T) {
 // TestThanksEndsTheExchange fails if "Thanks, Wispr." in the follow-up window
 // does not end the exchange, or goes to the Concierge as a question.
 func TestThanksEndsTheExchange(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.FollowUpWait = time.Minute })
 	sess := r.ask("what is happening?")
@@ -484,6 +499,7 @@ func TestThanksEndsTheExchange(t *testing.T) {
 // ask the Concierge to cancel the session's newest question, or is asked as a
 // question.
 func TestNeverMindCancelsTheNewestQuestion(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	r.heard("Wispr, never mind.", true, true)
@@ -496,6 +512,7 @@ func TestNeverMindCancelsTheNewestQuestion(t *testing.T) {
 // TestASessionEndForgetsTheRecentTranscript fails if words of a meeting that
 // ended reach the next meeting's exchange.
 func TestASessionEndForgetsTheRecentTranscript(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("fact")
 	r := newRig(t, c)
 	r.heard("words of the last meeting", true, true)
@@ -511,6 +528,7 @@ func TestASessionEndForgetsTheRecentTranscript(t *testing.T) {
 // TestTimingEvents fails if an exchange and a held answer do not report the
 // timing events the acceptance driver reads.
 func TestTimingEvents(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRig(t, c)
 	sess := r.ask("what is happening?")
@@ -535,6 +553,7 @@ func TestTimingEvents(t *testing.T) {
 // readings with its own; a conversion calibrated once at startup put them off
 // by as long as the calibration was held up.
 func TestTimingEventsCarryTheMonotonicClockReadWithTheirTime(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRig(t, c)
 	before := monoclock.Read()
@@ -579,6 +598,7 @@ func TestTimingEventsCarryTheMonotonicClockReadWithTheirTime(t *testing.T) {
 // audio goes unreported when its speech started and ended before Say
 // returned, as a vendor voice's Say may.
 func TestFactAudioOfASayThatPlayedBeforeItReturned(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
 		cfg.Voice = func() (SupervisedVoice, error) { return playedVoice{r: r}, nil }
@@ -592,6 +612,7 @@ func TestFactAudioOfASayThatPlayedBeforeItReturned(t *testing.T) {
 // returns once the last of its audio is queued, about as long as it plays
 // (end-to-end run 8 reported a fact 7 s late).
 func TestFactAudioIsTheSpeechStart(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
 		cfg.Voice = func() (SupervisedVoice, error) { return slowSayVoice{r: r}, nil }
@@ -610,6 +631,7 @@ func TestFactAudioIsTheSpeechStart(t *testing.T) {
 // cancelled word's, never times the answer (Sol's review of #156 at
 // 053df77c).
 func TestTheAnswersTimingLinesNameItsSpeech(t *testing.T) {
+	runParallel(t)
 	r := newRig(t, newFakeConcierge("The voice issue is in review."))
 	var mu sync.Mutex
 	var voice []uint64
@@ -740,6 +762,7 @@ func waitTimings(t *testing.T, r *rig, want ...string) {
 // a stop, a pause in the middle of an answer, and a holder's answer on
 // invitation.
 func TestEachVoicePassesTheScriptedExchange(t *testing.T) {
+	runParallel(t)
 	t.Run("tts", func(t *testing.T) {
 		c := newFakeConcierge("The voice issue is in review.")
 		r := newRig(t, c)
@@ -818,6 +841,7 @@ func TestEachVoicePassesTheScriptedExchange(t *testing.T) {
 // TestEngineChangesAtNextExchange fails if a change of voice during an
 // exchange changes that exchange's voice, or the next exchange keeps the old.
 func TestEngineChangesAtNextExchange(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The voice issue is in review.")
 	second := newFakeVoice()
 	var mu sync.Mutex
@@ -859,6 +883,7 @@ func TestEngineChangesAtNextExchange(t *testing.T) {
 // sends a /ws event, plays the wake sound or reaches the Concierge, or if the
 // start sound and a failed red check's error sound do not play.
 func TestVoiceDisabled(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("fact")
 	r := newRig(t, c)
 	r.setEnabled(false)
@@ -881,6 +906,7 @@ func TestVoiceDisabled(t *testing.T) {
 // Say before the text plays, the first fact's audio is timed at its Say rather
 // than when the voice reports the fact's text begins to play (EventTextAudio).
 func TestFactAudioFollowsTheVoicesTextAudio(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("The issue is in review.")
 	c.acks, c.ackMode = []string{"I took ABC-12."}, Lead
 	var v *pipelinedVoice

@@ -11,6 +11,7 @@ import (
 // said, not the written or spoken fact. The Supervisor logs that count and
 // leaves the words out of the journal.
 func TestSupervisorLogsSpokenFactErrorCountWithoutWords(t *testing.T) {
+	runParallel(t)
 	var mu sync.Mutex
 	var logs []string
 	r := newRigWith(t, newFakeConcierge("ABC-123 is in review."), func(cfg *SupervisorConfig, _ *rig) {

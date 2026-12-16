@@ -48,6 +48,7 @@ func deliver(s *Supervisor, tr *Transcript) {
 // words were said seconds before their results come, within the rig's turn
 // wait of each other.
 func TestALateUtteranceEndLeavesTheQuestionWhole(t *testing.T) {
+	runParallel(t)
 	t.Run("late, mid-sentence", func(t *testing.T) {
 		c := newFakeConcierge("It ships tomorrow.")
 		r := newRig(t, c)
@@ -96,6 +97,7 @@ func (r *rig) signals() []string {
 // be for an earlier utterance. The turn ends by its own speech_final or the
 // turn wait instead.
 func TestAnUtteranceEndThatCannotBePlacedEndsNoTurn(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("It ships tomorrow.")
 	r := newRig(t, c)
 	deliver(r.s, spoken("Wispr, what is happening with the budget", true, false, time.Now().Add(-2*time.Second)))
@@ -154,6 +156,7 @@ func heardTurns(c *fakeConcierge, words string) []uint64 {
 // own after Wispr's question, read as a question and sent to the holder
 // (Sol's fourth review of #191).
 func TestADrivingTurnEndsOnlyAtItsOwnEndpoint(t *testing.T) {
+	runParallel(t)
 	t.Run("a late UtteranceEnd, mid-sentence", func(t *testing.T) {
 		c := newFakeConcierge()
 		r, _ := askedBack(t, c)
@@ -210,6 +213,7 @@ func TestADrivingTurnEndsOnlyAtItsOwnEndpoint(t *testing.T) {
 // the budget can wait" left the Concierge "can wait" alone (Main's rule
 // after Sol's fifth review of #191).
 func TestTheAnswerToolHandsTheRoomsWholeReply(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name        string
 		finals      []string

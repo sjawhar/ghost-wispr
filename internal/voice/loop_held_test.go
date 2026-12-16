@@ -134,6 +134,7 @@ func heldRows(rec *heldRecorder) []storage.VoiceItem {
 	return out
 }
 func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
 	id, _, _ := rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", EventID: "ask-1", Exchange: 1, At: loopBase})
@@ -159,6 +160,7 @@ func TestAReplyGoesInAsThinkingWithTheSoundAndLED2(t *testing.T) {
 	}
 }
 func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("check the bridge")
 	m := message()
@@ -195,6 +197,7 @@ func TestTheSameMessageDeliveredTwiceIsHeldOnce(t *testing.T) {
 	}
 }
 func TestUncertainSpeechNeverSeedsHeldResults(t *testing.T) {
+	runParallel(t)
 	r, rec, _ := heldRig(t)
 	for _, item := range []storage.VoiceItem{
 		{SessionID: "sess-1", Kind: "said", Text: "late answer", Held: true},
@@ -211,6 +214,7 @@ func TestUncertainSpeechNeverSeedsHeldResults(t *testing.T) {
 }
 
 func TestHeldResultsEndWithTheRecorderSession(t *testing.T) {
+	runParallel(t)
 	r, rec, _ := heldRig(t)
 	if err := r.l.Deliver(context.Background(), message()); err != nil {
 		t.Fatal(err)
@@ -226,6 +230,7 @@ func TestHeldResultsEndWithTheRecorderSession(t *testing.T) {
 	}
 }
 func TestOldSessionEndDoesNotExtinguishNewSessionResult(t *testing.T) {
+	runParallel(t)
 	r, _, light := heldRig(t)
 	r.startSession("sess-2")
 	if err := r.l.Deliver(context.Background(), message()); err != nil {
@@ -237,6 +242,7 @@ func TestOldSessionEndDoesNotExtinguishNewSessionResult(t *testing.T) {
 	}
 }
 func TestAReplyAfterTheSessionEndedIsNotHeld(t *testing.T) {
+	runParallel(t)
 	r, rec, _ := heldRig(t)
 	id, _, _ := rec.AddVoiceItem(storage.VoiceItem{SessionID: "sess-1", Kind: "message", EventID: "ask-1", Exchange: 2, At: loopBase})
 	r.endSession()
@@ -251,6 +257,7 @@ func TestAReplyAfterTheSessionEndedIsNotHeld(t *testing.T) {
 	}
 }
 func TestAMessageWithNoMeetingIsAnsweredAndNotStored(t *testing.T) {
+	runParallel(t)
 	var notice string
 	r, rec, _ := heldRig(t)
 	r.l.cfg.Notice = func(_ context.Context, to, reply, text string) error {
@@ -267,6 +274,7 @@ func TestAMessageWithNoMeetingIsAnsweredAndNotStored(t *testing.T) {
 	}
 }
 func TestFailedNoticeIsNotAcked(t *testing.T) {
+	runParallel(t)
 	r, _, _ := heldRig(t)
 	r.l.cfg.Notice = func(context.Context, string, string, string) error { return errors.New("notice unavailable") }
 	r.endSession()
@@ -275,6 +283,7 @@ func TestFailedNoticeIsNotAcked(t *testing.T) {
 	}
 }
 func TestAMessageTheStoreCannotWriteIsNotAcked(t *testing.T) {
+	runParallel(t)
 	r, rec, _ := heldRig(t)
 	rec.fail = true
 	if err := r.l.Deliver(context.Background(), message()); err == nil {
@@ -282,6 +291,7 @@ func TestAMessageTheStoreCannotWriteIsNotAcked(t *testing.T) {
 	}
 }
 func TestAReplyToAnUnknownMessageIsNotHeldAndTheSenderIsTold(t *testing.T) {
+	runParallel(t)
 	r, rec, _ := heldRig(t)
 	var notice string
 	r.l.cfg.Notice = func(_ context.Context, _, _, text string) error { notice = text; return nil }
@@ -295,6 +305,7 @@ func TestAReplyToAnUnknownMessageIsNotHeldAndTheSenderIsTold(t *testing.T) {
 	}
 }
 func TestAReplyBeforeItsSendEndedIsNakked(t *testing.T) {
+	runParallel(t)
 	r, rec, _ := heldRig(t)
 	r.l.cfg.Tools = &sendingTools{fakeLoopTools: r.tools, sending: true}
 	m := message()
@@ -307,6 +318,7 @@ func TestAReplyBeforeItsSendEndedIsNakked(t *testing.T) {
 	}
 }
 func TestARowCommittedBetweenTheTwoReadsIsNotLost(t *testing.T) {
+	runParallel(t)
 	r, rec, _ := heldRig(t)
 	r.l.cfg.Tools = &sendingTools{fakeLoopTools: r.tools, sending: true}
 	rec.beforeLookup = func() {
@@ -323,6 +335,7 @@ func TestARowCommittedBetweenTheTwoReadsIsNotLost(t *testing.T) {
 	}
 }
 func TestGenuineLateAnswerSeedsReplacementConversation(t *testing.T) {
+	runParallel(t)
 	r, rec, _ := heldRig(t)
 	c := r.wake("what happened")
 	c.setPending(1)
@@ -348,6 +361,7 @@ func TestGenuineLateAnswerSeedsReplacementConversation(t *testing.T) {
 }
 
 func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("what happened")
 	c.setPending(1)
@@ -380,6 +394,7 @@ func TestALateAnswerIsHeldAndPlaysOnGoAhead(t *testing.T) {
 }
 
 func TestHeldAnswerSoundRequiresRedLight(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name string
 		red  func() bool
@@ -405,6 +420,7 @@ func TestHeldAnswerSoundRequiresRedLight(t *testing.T) {
 }
 
 func TestRedeliveryAfterMeetingChangeDoesNotReachTheNewMeeting(t *testing.T) {
+	runParallel(t)
 	r, rec, _ := heldRig(t)
 	m := message()
 	if err := r.l.Deliver(context.Background(), m); err != nil {
@@ -426,6 +442,7 @@ func TestRedeliveryAfterMeetingChangeDoesNotReachTheNewMeeting(t *testing.T) {
 }
 
 func TestDeletedReplyRedeliveryIsDropped(t *testing.T) {
+	runParallel(t)
 	r, rec, _ := heldRig(t)
 	m := message()
 	if err := r.l.Deliver(context.Background(), m); err != nil {
@@ -442,6 +459,7 @@ func TestDeletedReplyRedeliveryIsDropped(t *testing.T) {
 }
 
 func TestDeletedReplyWithNoMeetingIsNotNoticed(t *testing.T) {
+	runParallel(t)
 	r, rec, _ := heldRig(t)
 	m := message()
 	notices := 0
@@ -461,6 +479,7 @@ func TestDeletedReplyWithNoMeetingIsNotNoticed(t *testing.T) {
 }
 
 func TestReplyErasedBetweenLookupAndInsertIsDropped(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	c := r.wake("what happened")
 	rec.eraseOnAdd = true
@@ -473,6 +492,7 @@ func TestReplyErasedBetweenLookupAndInsertIsDropped(t *testing.T) {
 }
 
 func TestSegmentDeletionDoesNotDuplicateRetainedReply(t *testing.T) {
+	runParallel(t)
 	r, rec, _ := heldRig(t)
 	m := message()
 	c := r.wake("check the bridge")

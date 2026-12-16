@@ -55,6 +55,7 @@ func (s cutSpeechSession) WaitSpoken(context.Context) error {
 // if an answer that played to its end gets the error sound or loses its
 // follow-up window.
 func TestAnAnswerCutWithNoStopIsMetWithTheErrorSound(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name      string
 		spokenErr error

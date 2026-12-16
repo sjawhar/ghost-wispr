@@ -17,6 +17,7 @@ import (
 )
 
 func TestSolR25HoldGenerations(t *testing.T) {
+	runParallel(t)
 	for _, wrapping := range []bool{false, true} {
 		t.Run(fmt.Sprintf("counter_wrap_%v", wrapping), func(t *testing.T) {
 			c := newFakeConcierge()
@@ -74,6 +75,7 @@ func TestSolR25HoldGenerations(t *testing.T) {
 }
 
 func TestSolR25HoldGenerationAcrossExchanges(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.hold = true
 	r := newRigWith(t, c, func(cfg *SupervisorConfig, _ *rig) { cfg.TurnWait = time.Hour })
@@ -100,6 +102,7 @@ func TestSolR25HoldGenerationAcrossExchanges(t *testing.T) {
 }
 
 func TestSolR25InterimWithdrawal(t *testing.T) {
+	runParallel(t)
 	for _, final := range []string{"Whisper. No. Wait,", "Whisper networks are a problem."} {
 		t.Run(final, func(t *testing.T) {
 			c := newFakeConcierge()
@@ -146,6 +149,7 @@ func TestSolR25InterimWithdrawal(t *testing.T) {
 }
 
 func TestSolR25KeysConcurrentRefresh(t *testing.T) {
+	runParallel(t)
 	type snapshot struct{ keys []string }
 	var current atomic.Pointer[snapshot]
 	current.Store(&snapshot{[]string{"OPS"}})

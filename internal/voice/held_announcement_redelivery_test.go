@@ -9,6 +9,7 @@ import (
 )
 
 func TestFailedStoredReplyReadRedeliveryAnnouncesOnce(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	r.l.cfg.Recorder = &failStoredReplyRead{heldRecorder: rec}
 	m := message()
@@ -30,6 +31,7 @@ func TestFailedStoredReplyReadRedeliveryAnnouncesOnce(t *testing.T) {
 }
 
 func TestConcurrentRedeliveriesAnnounceStoredReplyOnce(t *testing.T) {
+	runParallel(t)
 	r, rec, light := heldRig(t)
 	r.l.cfg.Recorder = &failStoredReplyRead{heldRecorder: rec}
 	m := message()
@@ -58,6 +60,7 @@ func TestConcurrentRedeliveriesAnnounceStoredReplyOnce(t *testing.T) {
 }
 
 func TestStoredReplyAnnouncesAfterStoreRestart(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
 	store, err := storage.NewSQLiteStore(path)
 	if err != nil {

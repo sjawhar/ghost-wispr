@@ -32,6 +32,7 @@ func solFollowupFrame(t *testing.T, p Playback) {
 // is taken for the answer: a stop then logs the answer as stopped. The
 // control plays the answer in a speech begun after it came.
 func TestSolFollowup195AckTailIsNotAnswer(t *testing.T) {
+	runParallel(t)
 	for _, tail := range []bool{false, true} {
 		name := "completed answer control"
 		if tail {
@@ -76,6 +77,7 @@ func TestSolFollowup195AckTailIsNotAnswer(t *testing.T) {
 // not (Sol's review there). The control speaks the answer in a speech of its
 // own.
 func TestAnAnswerWithNoSpeechOfItsOwnEndsUnconfirmed(t *testing.T) {
+	runParallel(t)
 	for _, ownSpeech := range []bool{false, true} {
 		name := "the answer continues the acknowledgement"
 		want := OutcomeUnconfirmed
@@ -129,6 +131,7 @@ func (c *solFollowupConcierge) Answer(ctx context.Context, x *Exchange, turn str
 // older is answered, and a stop logs the other as stopped. The control plays
 // the first answer before the second comes.
 func TestSolFollowup195EachResultNeedsOwnAudio(t *testing.T) {
+	runParallel(t)
 	for _, bothReady := range []bool{false, true} {
 		name := "separate answers control"
 		if bothReady {

@@ -6,6 +6,7 @@ import (
 )
 
 func TestReplacementVoiceTakesTheNextWake(t *testing.T) {
+	runParallel(t)
 	for _, replace := range []bool{false, true} {
 		name := "unchanged voice control"
 		if replace {
@@ -52,6 +53,7 @@ func TestReplacementVoiceTakesTheNextWake(t *testing.T) {
 }
 
 func TestFirstLateSpeechWordsKeepTheStartingExchange(t *testing.T) {
+	runParallel(t)
 	for _, nextWake := range []bool{false, true} {
 		name := "no next wake control"
 		if nextWake {
@@ -94,6 +96,7 @@ func TestFirstLateSpeechWordsKeepTheStartingExchange(t *testing.T) {
 }
 
 func TestLocalHoldDoesNotWaitForNetworkQueue(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	c := r.wake("first question?")
 	c.say(t, "First answer.")

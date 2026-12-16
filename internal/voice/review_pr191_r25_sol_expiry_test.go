@@ -13,6 +13,7 @@ import (
 // interim's final acquires the Supervisor lock. Stopping that timer cannot
 // remove a callback which already waits for the lock.
 func TestSolR25WithdrawnInterimQueuedTurnExpiry(t *testing.T) {
+	runParallel(t)
 	for _, withdraw := range []bool{false, true} {
 		name := "control_unwithdrawn_interim"
 		if withdraw {

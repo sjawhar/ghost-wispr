@@ -12,6 +12,7 @@ import (
 // Compare release while the second exchange holds the floor with release
 // immediately after the same silent second exchange has ended.
 func TestReviewDelayedStartAcrossTwoEndedExchanges(t *testing.T) {
+	runParallel(t)
 	for _, endSecond := range []bool{false, true} {
 		t.Run(fmt.Sprintf("second_ended=%v", endSecond), func(t *testing.T) {
 			var q *reviewSpeechQueue

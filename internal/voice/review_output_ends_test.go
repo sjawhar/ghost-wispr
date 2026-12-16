@@ -50,6 +50,7 @@ func (*reviewStoppedDevice) Close() error       { return nil }
 // taken the speech's first audio: the device takes the write with audio,
 // and blocks or fails the next one, so the speech has started first.
 func TestReviewStartedOutputAlwaysEnds(t *testing.T) {
+	runParallel(t)
 	for _, lost := range []bool{false, true} {
 		name := "close_with_device_write_blocked"
 		if lost {

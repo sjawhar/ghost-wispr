@@ -34,6 +34,7 @@ func (r *loopRig) quiet() {
 // voice that keeps its session, if a later wake opens another instead of
 // unmuting the one it has.
 func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
+	runParallel(t)
 	t.Run("kept session", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		r.hear("We ship the voice on Friday.", true)
@@ -87,6 +88,7 @@ func TestAWakeOpensOrUnmutesTheSession(t *testing.T) {
 // wake and the words after it, said before their transcript came, does not
 // reach the voice, or if audio from before the wake word does.
 func TestTheFirstWordsAfterTheWakeReachTheSession(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -109,6 +111,7 @@ func TestTheFirstWordsAfterTheWakeReachTheSession(t *testing.T) {
 // last word with no room speech, or closes sooner, or closes while the room
 // still talks after the voice.
 func TestQuietMutesInput(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -146,6 +149,7 @@ func TestQuietMutesInput(t *testing.T) {
 // muted for 2 minutes with nothing pending or playing stays open, closes
 // sooner, or loses its conversation.
 func TestAnIdleSessionClosesAndItsConversationIsSaved(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	c := r.wake("what is happening?")
 	c.say(t, "It is in review.")
@@ -167,6 +171,7 @@ func TestAnIdleSessionClosesAndItsConversationIsSaved(t *testing.T) {
 // or if any turn or recent word of an ended recorder session reaches a later
 // session's seed.
 func TestTheNextSessionStartsFromTheSavedConversation(t *testing.T) {
+	runParallel(t)
 	// closeTalk closes c as its lifecycle does once its exchange is quiet: a
 	// session an exchange at once, a kept one when its vendor ends it.
 	closeTalk := func(t *testing.T, r *loopRig, c *fakeTalk, keeps bool) {
@@ -230,6 +235,7 @@ func TestTheNextSessionStartsFromTheSavedConversation(t *testing.T) {
 // TestSpeechOutsideAnExchangeIsDroppedAndHeld checks the audio gate,
 // context and held record on both voice lifecycles.
 func TestSpeechOutsideAnExchangeIsDroppedAndHeld(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -274,6 +280,7 @@ func TestSpeechOutsideAnExchangeIsDroppedAndHeld(t *testing.T) {
 // TestNoSessionClosesWhileWorkIsPending fails if a session closes while its
 // voice has work pending or speech playing.
 func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
+	runParallel(t)
 	t.Run("kept session", func(t *testing.T) {
 		r := newLoopRig(t, true, nil)
 		c := r.wake("what is happening?")
@@ -308,6 +315,7 @@ func TestNoSessionClosesWhileWorkIsPending(t *testing.T) {
 // TestInputStaysOpenWhileWisprSpeaks fails if the input closes while the
 // voice speaks, however long.
 func TestInputStaysOpenWhileWisprSpeaks(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -329,6 +337,7 @@ func TestInputStaysOpenWhileWisprSpeaks(t *testing.T) {
 // 7.4 s after the voice's last word, does not reach the voice or the
 // exchange's heard text.
 func TestAFollowUp7sAfterWisprIsHeard(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -355,6 +364,7 @@ func TestAFollowUp7sAfterWisprIsHeard(t *testing.T) {
 // /api/tts/speak) begins while an exchange is open, or does not begin once it
 // ended.
 func TestOtherSpeechWaitsForTheExchange(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	ran := false
 	if err := r.l.WithFloor(context.Background(), func() { ran = true }); err != nil || !ran {
@@ -381,6 +391,7 @@ func TestOtherSpeechWaitsForTheExchange(t *testing.T) {
 // vendor ended is not opened again at the next wake, seeded from its saved
 // conversation.
 func TestAnExpiredSessionIsReopenedFromTheSave(t *testing.T) {
+	runParallel(t)
 	for _, during := range []bool{false, true} {
 		name := "between exchanges"
 		if during {

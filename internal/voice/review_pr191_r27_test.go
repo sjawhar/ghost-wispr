@@ -16,6 +16,7 @@ import (
 // twenty-eighth reviews of #191). Sol's TestSolR27LateRealCall sends the
 // exchange's own call's final, which never reaches the reset; this one does.
 func TestAnOlderCallKeepsTheNewerQuestion(t *testing.T) {
+	runParallel(t)
 	r, _, _, captured := r27Open(t) // the office hold, then the call "Wispr." at 5 s
 	q := r27Hear(r, captured, "Can you send these notes?", 10, false, false, 4)
 	r.s.mu.Lock()

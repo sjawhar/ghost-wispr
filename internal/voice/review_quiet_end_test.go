@@ -10,6 +10,7 @@ import (
 )
 
 func TestReviewQuietEndAfterCompletedDriverSpeech(t *testing.T) {
+	runParallel(t)
 	for _, ending := range []string{"side talk", "holder takes floor"} {
 		t.Run(ending, func(t *testing.T) {
 			c := newFakeConcierge("It ships tomorrow.")
@@ -54,6 +55,7 @@ func TestReviewQuietEndAfterCompletedDriverSpeech(t *testing.T) {
 }
 
 func TestReviewQuietEndHasNoDuplicateOrUnheardSpoken(t *testing.T) {
+	runParallel(t)
 	for _, speak := range []bool{false, true} {
 		t.Run(map[bool]string{false: "never spoke", true: "vendor reported first"}[speak], func(t *testing.T) {
 			r := newDrivingRig(t, 300*time.Millisecond)

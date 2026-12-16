@@ -9,6 +9,7 @@ import (
 // exchange keyed differently (session id, wake time) from the one it later
 // answers: its read of the record while the asker speaks would go unused.
 func TestTheConciergeHearsTheTurnAsItIsSpoken(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("fact")
 	r := newRig(t, c)
 	r.heard("Wispr, what is happening with", false, false)
@@ -38,6 +39,7 @@ func TestTheConciergeHearsTheTurnAsItIsSpoken(t *testing.T) {
 // recording session started keeps an empty session id after it starts: the
 // Concierge's questions and reads need it.
 func TestTheTurnTakesTheSessionOnceItStarts(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("fact")
 	r := newRig(t, c)
 	r.setSession("") // no session yet

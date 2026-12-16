@@ -34,6 +34,7 @@ func playedSounds() map[string][]byte {
 // has another number of notes than its design, or has no bounds here.
 // TestChimesAreAsLoudAsSpeech checks that each can be heard.
 func TestChimesAreShortAndDistinct(t *testing.T) {
+	runParallel(t)
 	bounds := map[string]struct {
 		notes    int
 		shortest time.Duration
@@ -85,6 +86,7 @@ func TestChimesAreShortAndDistinct(t *testing.T) {
 // Short-term loudness would misread it: its 3 s window averages a sound of
 // 300 ms with 2.7 s of silence, about 10 LU under what the room hears.
 func TestChimesAreAsLoudAsSpeech(t *testing.T) {
+	runParallel(t)
 	rate := ChimeFormat.SampleRate
 	played := playedSounds()
 	for name := range chimeNotes {
@@ -113,6 +115,7 @@ var updateSounds = flag.Bool("update-sounds", false, "rewrite internal/audio/tes
 // sounds Wispr plays, one file for each. After a change to the sounds, run
 // go test ./internal/voice -run TestMixerTestsHaveTheSounds -update-sounds.
 func TestMixerTestsHaveTheSounds(t *testing.T) {
+	runParallel(t)
 	dir := filepath.Join("..", "audio", "testdata", "sounds")
 	played := playedSounds()
 	if *updateSounds {

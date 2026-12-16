@@ -13,6 +13,7 @@ import (
 // still runs, and logs, after Close returns: a test's log after it ended is a
 // data race, and shutdown must leave nothing behind.
 func TestCloseWaitsForItsGoroutines(t *testing.T) {
+	runParallel(t)
 	var closed atomic.Bool
 	var late atomic.Int32
 	var mu sync.Mutex

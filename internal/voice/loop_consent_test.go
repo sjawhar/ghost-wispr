@@ -34,6 +34,7 @@ var consentEvents = []struct {
 // audio flowing, the tap's ring holding audio from before it, or a function
 // call running.
 func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
+	runParallel(t)
 	for _, ev := range consentEvents {
 		for _, lc := range lifecycles {
 			t.Run(ev.name+", "+lc.name, func(t *testing.T) {
@@ -82,6 +83,7 @@ func TestExchangeClosesOnEveryConsentEvent(t *testing.T) {
 // closing, its close waiting behind a slow call to its voice, is not closed
 // within 500 ms of a consent event.
 func TestAConsentEventClosesASessionAlreadyClosing(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, false, nil)
 	c := r.wake("what is happening?")
 	release := c.blockAnswers()
@@ -105,6 +107,7 @@ func TestAConsentEventClosesASessionAlreadyClosing(t *testing.T) {
 // TestExchangeDropsQueuedTapFrames fails if room audio still queued for the
 // voice when a consent event comes can be read after it.
 func TestExchangeDropsQueuedTapFrames(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -130,6 +133,7 @@ func TestExchangeDropsQueuedTapFrames(t *testing.T) {
 // TestNoFunctionRunsAfterAPause fails if a function call the voice sends after
 // a pause runs, is answered, or is recorded as anything but refused.
 func TestNoFunctionRunsAfterAPause(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -153,6 +157,7 @@ func TestNoFunctionRunsAfterAPause(t *testing.T) {
 }
 
 func TestLateWriteCallsKeepArgumentsWithoutRunning(t *testing.T) {
+	runParallel(t)
 	cases := []struct {
 		name, arguments string
 		write           bool
@@ -213,6 +218,7 @@ func TestLateWriteCallsKeepArgumentsWithoutRunning(t *testing.T) {
 // alone stays open 4 s with nobody saying anything, or ends while the asker
 // speaks.
 func TestExchangeEndsWithNoWordAfterWake(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -283,6 +289,7 @@ func TestExchangeEndsWithNoWordAfterWake(t *testing.T) {
 // exchange to finish), that comes while the voice's session is opening leaves
 // the open running for more than 500 ms, or a session opens after it.
 func TestAnEventDuringOpenOpensNoSession(t *testing.T) {
+	runParallel(t)
 	type row struct {
 		name  string
 		keeps bool
@@ -327,6 +334,7 @@ func TestAnEventDuringOpenOpensNoSession(t *testing.T) {
 // that comes while a new session waits for a closing one to save its turns
 // lets the new session open, with its seed, after it.
 func TestAConsentEventWhileTheSeedWaitsOpensNoSession(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, false, nil)
 	first := r.wake("what is happening?")
 	release := first.gate(func(g chan struct{}) { first.closeGate = g })
@@ -347,6 +355,7 @@ func TestAConsentEventWhileTheSeedWaitsOpensNoSession(t *testing.T) {
 // wake, its replay included, reaches a kept session before its unmute
 // completed: a muted session drops what it is sent.
 func TestTheRoomReachesAKeptSessionOnlyOnceUnmuted(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	c := r.wake("what is happening?")
 	c.say(t, "It is in review.")
@@ -370,6 +379,7 @@ func TestTheRoomReachesAKeptSessionOnlyOnceUnmuted(t *testing.T) {
 // heard, held outside an exchange, makes the room's next words count as
 // Wispr's own echo: here they are a wake, and must open an exchange.
 func TestAHeldSpeechLeavesNoEchoWindow(t *testing.T) {
+	runParallel(t)
 	r := newLoopRig(t, true, nil)
 	c := r.wake("what is happening?")
 	c.say(t, "It is in review.")
@@ -409,6 +419,7 @@ func assertNoWake(t *testing.T, change func(r *loopRig, tr *Transcript)) {
 // TestWakeDroppedFromFinalize fails if a Finalize reply, the words a pause
 // flushed, opens an exchange.
 func TestWakeDroppedFromFinalize(t *testing.T) {
+	runParallel(t)
 	assertNoWake(t, func(_ *loopRig, tr *Transcript) { tr.FromFinalize = true })
 }
 
@@ -416,6 +427,7 @@ func TestWakeDroppedFromFinalize(t *testing.T) {
 // was closed, or carries the gate's closings count from before the latest
 // closing, opens an exchange.
 func TestWakeDroppedAfterAClosing(t *testing.T) {
+	runParallel(t)
 	t.Run("gate closed", func(t *testing.T) {
 		assertNoWake(t, func(_ *loopRig, tr *Transcript) { tr.GateOpen = false })
 	})
@@ -431,6 +443,7 @@ func TestWakeDroppedAfterAClosing(t *testing.T) {
 // the room's: as a wake, in the exchange's heard text, or as room speech that
 // keeps the input open. They still reach the function set (no filter there).
 func TestOwnSpeechWakesNothing(t *testing.T) {
+	runParallel(t)
 	const line = "Wispr here: the voice issue is in review."
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
@@ -462,6 +475,7 @@ func TestOwnSpeechWakesNothing(t *testing.T) {
 // Remembering a Supervisor transcript must still reject the loop's own echo,
 // including a conversation that is closing and a speech that just ended.
 func TestRememberTranscriptKeepsTheLoopsOwnEchoOutOfRoomHistory(t *testing.T) {
+	runParallel(t)
 	const answer = "The release budget is fifty dollars."
 	for _, phase := range []string{"closing-speech", "just-ended", "after-echo-window"} {
 		t.Run(phase, func(t *testing.T) {
@@ -512,6 +526,7 @@ func TestRememberTranscriptKeepsTheLoopsOwnEchoOutOfRoomHistory(t *testing.T) {
 // TestTapPassesNothingWhileGateClosed fails if room audio from before a
 // closing reaches an exchange after it.
 func TestTapPassesNothingWhileGateClosed(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)
@@ -532,6 +547,7 @@ func TestTapPassesNothingWhileGateClosed(t *testing.T) {
 // TestNoAudioFromBeforeAPauseReachesTheNextWake fails if room audio captured
 // before a gate closing reaches the voice of a wake right after the resume.
 func TestNoAudioFromBeforeAPauseReachesTheNextWake(t *testing.T) {
+	runParallel(t)
 	for _, lc := range lifecycles {
 		t.Run(lc.name, func(t *testing.T) {
 			r := newLoopRig(t, lc.keeps, nil)

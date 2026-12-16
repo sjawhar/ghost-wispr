@@ -10,6 +10,7 @@ import (
 // before Close began or one started while Close waited for another; or if a
 // goroutine started once Close found none running does not run.
 func TestCloseWaitsForTheGoroutinesStartedBeforeItFoundNone(t *testing.T) {
+	runParallel(t)
 	r := newRig(t, newFakeConcierge())
 	first, second := make(chan struct{}), make(chan struct{})
 	r.s.spawn(func() { <-first })

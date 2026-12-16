@@ -27,6 +27,7 @@ func r28HearDrift(r *rig, captured time.Time, text string, resultStart, wordStar
 // final whose first word starts later, of another result, does not, and
 // leaves the interim pending (Sol's twenty-eighth review of #191).
 func TestAFirstWordStandsInForAMissingResultStart(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		drift    time.Duration
 		replaces bool

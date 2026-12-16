@@ -14,6 +14,7 @@ import (
 // speaks by itself when a stop came after its question, even though a later
 // question, asked with no stop since, would speak by itself.
 func TestAnAnswerWaitsWhenAStopCameAfterItsQuestion(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge("I asked the holder.")
 	r := newRig(t, c)
 	first := r.ask("ask the holder about the voice issue")
@@ -36,6 +37,7 @@ func TestAnAnswerWaitsWhenAStopCameAfterItsQuestion(t *testing.T) {
 // TestAnAnswerWithNoAskedTimeWaitsForAnInvitation fails if an answer that
 // does not say when its question was sent speaks by itself.
 func TestAnAnswerWithNoAskedTimeWaitsForAnInvitation(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	c.answers <- PendingAnswer{TaskID: "t1", SessionID: "sess-1", Text: "It ships tomorrow."}
@@ -46,6 +48,7 @@ func TestAnAnswerWithNoAskedTimeWaitsForAnInvitation(t *testing.T) {
 // TestAnEndedOrDeletedSessionsAnswersAreDropped fails if a held answer of a
 // session that ended or was deleted can still be spoken.
 func TestAnEndedOrDeletedSessionsAnswersAreDropped(t *testing.T) {
+	runParallel(t)
 	for name, forget := range map[string]func(s *Supervisor){
 		"ended":   func(s *Supervisor) { s.SessionEnded("sess-1") },
 		"deleted": func(s *Supervisor) { s.SessionsDeleted([]string{"sess-1"}) },
@@ -65,6 +68,7 @@ func TestAnEndedOrDeletedSessionsAnswersAreDropped(t *testing.T) {
 // TestADeleteForgetsTheRecentTranscript fails if words of a deleted segment
 // or session still reach the next exchange as its recent transcript.
 func TestADeleteForgetsTheRecentTranscript(t *testing.T) {
+	runParallel(t)
 	for name, forget := range map[string]func(s *Supervisor){
 		"segment": func(s *Supervisor) { s.SegmentsDeleted("sess-1") },
 		"session": func(s *Supervisor) { s.SessionsDeleted([]string{"sess-1"}) },
@@ -87,6 +91,7 @@ func TestADeleteForgetsTheRecentTranscript(t *testing.T) {
 // TestAStopEndsTheAnswerChimeThatBeginsAfterIt fails if the answer chime can
 // still play when a stop lands as its playback begins.
 func TestAStopEndsTheAnswerChimeThatBeginsAfterIt(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	r := newRig(t, c)
 	release := r.speaker.holdBegins(audio.InputChime)
@@ -102,6 +107,7 @@ func TestAStopEndsTheAnswerChimeThatBeginsAfterIt(t *testing.T) {
 // TestAWakePreemptsSpeechThatHasNotStartedYet fails if a wake leaves other
 // speech that began but has not sounded yet free to play over the exchange.
 func TestAWakePreemptsSpeechThatHasNotStartedYet(t *testing.T) {
+	runParallel(t)
 	r := newRig(t, newFakeConcierge("fact"))
 	pb := r.speaker.Begin(audio.InputVoice, nil) // POST /api/tts/speak, its first frame not written
 	r.heard("Wispr,", false, false)
@@ -115,6 +121,7 @@ func TestAWakePreemptsSpeechThatHasNotStartedYet(t *testing.T) {
 // TestTheConciergeReadEndsWithTheExchange fails if the context Heard gets
 // outlives the exchange: a stop must end the Concierge's read too.
 func TestTheConciergeReadEndsWithTheExchange(t *testing.T) {
+	runParallel(t)
 	c := newFakeConcierge()
 	c.hold = true
 	r := newRig(t, c)
@@ -131,6 +138,7 @@ func TestTheConciergeReadEndsWithTheExchange(t *testing.T) {
 // TestTheTapsDropsAreLogged fails if frames the tap dropped during an exchange
 // go unreported.
 func TestTheTapsDropsAreLogged(t *testing.T) {
+	runParallel(t)
 	var mu sync.Mutex
 	var logs []string
 	c := newFakeConcierge()

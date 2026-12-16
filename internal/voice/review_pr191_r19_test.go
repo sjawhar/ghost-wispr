@@ -21,6 +21,7 @@ import (
 // that calls the tool on the interim before the final, as voice C may, still
 // meets it, and voice A never calls the tool.
 func TestAWaitingDelegationOutlastsTheFollowUpTurnRule(t *testing.T) {
+	runParallel(t)
 	const follow = "when will ABC-12 ship"
 	for _, owned := range []bool{true, false} {
 		name := "a delegation that waits for its owned final"

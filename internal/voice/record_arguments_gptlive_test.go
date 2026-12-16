@@ -15,6 +15,7 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/envoy"
 	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/storage"
+	"github.com/sjawhar/ghost-wispr/internal/voice"
 	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive/gptlivetest"
 	"github.com/sjawhar/ghost-wispr/internal/voice/tools"
 )
@@ -22,6 +23,7 @@ import (
 // The raw model argument string, including malformed JSON, reaches SQLite and
 // the API through the real GPT-Live session and voice loop.
 func TestMalformedModelArgumentsSurviveTheLiveRecord(t *testing.T) {
+	voice.RunParallel(t)
 	const session = "20261202090000"
 	const malformed = ` {"issue":"TEST-1","body":"safe malformed fragment with \u0065scapes`
 	path := filepath.Join(t.TempDir(), "voice.db")
@@ -107,6 +109,7 @@ func (recordIdentityAgents) Publish(context.Context, *envoy.PublishRequest) (env
 }
 
 func TestMessageReplyUsesExactRecordedEventIdentity(t *testing.T) {
+	voice.RunParallel(t)
 	const session = "20261202090000"
 	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "voice.db"))
 	if err != nil {

@@ -27,6 +27,7 @@ func testTakeBack(finals string) (string, bool) {
 // the Supervisor's own probe does, so the driving-turn reset does not hide the
 // duplicate. At 377b117 the counter went from 1 to 2. Control: no interim.
 func TestATakeBackCountsOnceDespiteADuplicateInterim(t *testing.T) {
+	runParallel(t)
 	for _, interim := range []bool{true, false} {
 		name := "no interim"
 		if interim {

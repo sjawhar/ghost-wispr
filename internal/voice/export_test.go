@@ -1,10 +1,19 @@
 package voice
 
-import "time"
+import (
+	"testing"
+	"time"
+)
 
 // What package voice_test's rows over the real voice sessions read of the
 // loop: its test clock, its waits, what it tells a voice, and a speaker
-// device that plays in real time.
+// device that plays in real time; and the package's runParallel.
+
+// RunParallel is runParallel, for package voice_test's tests.
+func RunParallel(t *testing.T) {
+	t.Helper()
+	runParallel(t)
+}
 
 // LoopClock is the loop tests' clock: Now moves only on Advance, which runs
 // each timer due by then, in order, on the caller's goroutine.
