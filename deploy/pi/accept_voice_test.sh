@@ -20,12 +20,11 @@
 # (deploy/pi/journalrecords), so a driver that reads another journal, another process's lines or
 # another key reads nothing. Each step runs once as it should pass and once against its
 # verification check's negative control. Cases run in parallel; each records its failures, and the
-# run goes on, so that one run shows every assertion that fails. Most cases run at a time scale of
-# 0.25 (time_scale), and those whose checks need the real gaps at the Pi's pace (pi_pace): about
-# 2,900 CPU-seconds in all, against 4,953 at the Pi's pace (2026-12-16). CI runs it in three parts
-# (GW_TEST_PART, "the run" below); GW_TEST_ONLY=SECTION runs one section, such as follow-up. Killed
-# early, it leaves nothing for long: its fake services end within 5 s of it, and a driver still
-# restoring its case within 150 s.
+# run goes on, so that one run shows every assertion that fails. The cases of the steps whose checks
+# keep 1 s or more of real margin run at a time scale of 0.25 (time_scale); the rest run at the Pi's
+# pace (pi_pace). CI runs it in four parts (GW_TEST_PART, "the run" below); GW_TEST_ONLY=SECTION runs
+# one section, such as follow-up. Killed early, it leaves nothing for long: its fake services end
+# within 5 s of it, and a driver still restoring its case within 150 s.
 set -uo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -3597,44 +3596,53 @@ driver_env() {
     'NO_PROXY=' 'no_proxy='
 }
 
-# pi_pace NAME SCENARIO ARGS...: set case_scale[NAME] to 1, the Pi's pace, for a case whose checks
-# need a fixed gap of the fake's, or of the capture, to outlast what a loaded machine adds in real
-# time: a process's start or exit, or a stall of a fake. At 0.25 a gap shrinks to a quarter of its
-# real time, and those additions do not. The cases, by what they need:
-# - playback-cancel (--step playback-cancel): the capture's 61 ms bound on how long a sample waits
-#   unwritten, 15 ms of real time at 0.25. At 0.25, 16 of its cases overran and fell back to
-#   first_audio and 12 were decided by the chime path; at 1 on CI only the 4 built to fell back and
-#   20 were decided by it (2026-12-16).
-# - follow-up (--step follow-up): each answer begins 800 ms after the clip it answers ends
-#   (FOLLOW_ONSET_MS), and the driver must place it after aplay's return: 200 real ms at 0.25. A
-#   4-CPU run of #296 read UNKNOWN in follow-up-pass, -ack and -early-ack (Sol's review).
-# - barge-in (--step barge-in): a talk-over stops the speech 700 ms after its clip starts, which the
-#   driver times from before aplay starts against a 600 to 1500 ms window: 200 real ms of margin
-#   at 0.25.
-# - slow-session-end: a session ends 1.5 s after the pause, and the step must read it still ending
-#   (echo-listening), or keep its final state only after a wait (audit-keep-slow): 375 real ms at
-#   0.25, which a slow read outlasts, so the wait goes untested. Sol's 4-CPU run of #296 failed
-#   echo-listening's check.
-# - slow-first-answer: the answer begins 3500 ms after the question ends, which must read over the
-#   3000 ms bound: 500 ms of margin, 125 real ms at 0.25.
-# - slow-speech: the speech begins 700 ms after the question ends, which must read over its 300 ms
-#   bound: 400 ms of margin, 100 real ms at 0.25.
-# - scripted-joined-aplay-late: the fact sentence comes 1.2 s after the question and aplay waits
-#   700 ms before the clip, which must still read under the 2.5 s bound: 600 ms of margin, 150 real
-#   ms at 0.25.
-# Every other gap the fake gives against a bound leaves 1.3 s or more (joined's and ask-agent's
-# words, 1.3 s after the go-ahead; scripted-joined's fact, 1.3 s under its bound), or is timed on the
-# recording, whose overruns the checks already allow for (floor_decided, chime_case).
+# pi_pace NAME SCENARIO ARGS...: set case_scale[NAME] to 1, the Pi's pace, unless every check of the
+# case keeps 1 s or more of REAL margin at 0.25. A gap the fake or the driver sets is virtual: at 0.25
+# it lasts a quarter of its virtual length in real time, while what a loaded machine adds is real and
+# does not shrink: a process's start or exit (aplay's, around the clip a check is timed from), the
+# driver's own polling work inside a window, and a fake that is held back (the capture's write, the
+# sampler's first read). So a margin of M virtual ms leaves M/4 real ms at 0.25. The steps whose
+# checks leave less, with the gaps that set it (virtual, then real at 0.25):
+# - exchange (no --step) and its early-ack cases: the speech 700 ms after the question against the
+#   3000 ms bound, 2300 ms (575 real); slow-speech's against 300 ms, 400 ms (100 real);
+#   slow-first-answer's 3500 ms against 3000 ms, 500 ms (125 real).
+# - wake-sound: the wake sound about 120 ms after wake_heard against the 300 ms median, 180 ms
+#   (45 real) of a fake arecord held back before the sampler reads it.
+# - scripted: the fact 1230 ms after the question against the 2500 ms bound, 1270 ms (318 real);
+#   600 ms (150 real) with aplay 700 ms late.
+# - ask-holder: the agent's answer 2.5 s after the question against the 3 s answer timeout, 500 ms
+#   (125 real).
+# - joined and ask-agent: the words 1.3 s after the go-ahead, which must read after its end, 1300 ms
+#   (325 real); and ask-agent's rig recording must not start before the sampler knows arecord's
+#   process, a race of the fake's first write against the driver's pid file: Sol's 4-CPU run of #296
+#   at d13350a5 read agent-speech-tail's "recording continuity was not established".
+# - write-acts: the cancel must play within 9 s of the cancelled act's read-back, after the driver
+#   reads the session page and the journal every 0.2 s (2.25 s real for that work): Sol's run of
+#   d13350a5 read audit-null's "too late to inject cancel inside the window".
+# - follow-up: each answer 800 ms after the clip it answers ends (FOLLOW_ONSET_MS), placed after
+#   aplay's return, 800 ms (200 real): Sol's 4-CPU run of #296 at f4357229 read UNKNOWN in
+#   follow-up-pass, -ack and -early-ack.
+# - barge-in: a talk-over stops the speech 700 ms after its clip starts, timed from before aplay
+#   starts against a 600 to 1500 ms window, 800 ms (200 real).
+# - playback-cancel: the capture's 61 ms bound on how long a sample waits unwritten (15 real). At
+#   0.25, 16 of its cases overran and fell back to first_audio and 12 were decided by the chime path;
+#   at 1 on CI only the 4 built to fell back and 20 were decided by it (2026-12-16).
+# The steps left at 0.25 check states, CPU shares, transcripts, reads and refusals, with no gap of the
+# fake's against a bound under 4 s virtual: states waits 10 s for each state (2.5 s real) and polls
+# every 0.2 s; listener-cpu compares CPU time with the real time of its window; measure-echo,
+# holder-cases, reach and tts-first-audio time nothing against the fake's clock. In measure-echo, a
+# session that ends 1.5 s after the pause (slow-session-end, echo-listening) must be read while it
+# still ends, 375 real ms at 0.25, which a slow read outlasts: Sol's run at f4357229 failed it, so it
+# runs at 1 too.
 pi_pace() {
   local name=$1 scenario=",$2,"
   shift 2
   case " $* " in
-    *" --step playback-cancel "* | *" --step follow-up "* | *" --step barge-in "*) case_scale[$name]=1 ;;
+    *" --step states "* | *" --step listener-cpu "* | *" --step measure-echo "* | *" --step holder-cases "* | \
+      *" --step reach "* | *" --step tts-first-audio "*) ;;
+    *) case_scale[$name]=1 ;;
   esac
-  case $scenario in
-    *,slow-session-end,* | *,slow-first-answer,*) case_scale[$name]=1 ;;
-  esac
-  case $name in slow-speech | scripted-joined-aplay-late) case_scale[$name]=1 ;; esac
+  [[ $scenario != *,slow-session-end,* ]] || case_scale[$name]=1
 }
 
 # launch NAME SCENARIO STDIN [ENV] -- ARGS...: make the case and run the driver in the background, or
@@ -7597,15 +7605,16 @@ expect_restored joined-words-slow-read
 # every case once. With neither, every section runs. GW_TEST_LIST=1 prints the chosen sections'
 # cases, one a line, and runs none.
 #
-# Part 2 holds the sections that run at the Pi's pace (pi_pace), whose cases wait more than they
-# compute, and runs voice_part_jobs[1] of them at once, more than the CPUs: each follow-up case waits
-# through four rounds of about 30 s and takes about 0.4 of a CPU (822 CPU-seconds for its 17 cases
-# over 152 s, 2026-12-16), so 4 at a time would take about 9 minutes. Under a 4-CPU quota on a loaded
-# machine the follow-up section alone took 255 s at 9 at a time, twice green (2026-12-16).
+# Part 2 holds the follow-up and barge-in sections, whose cases wait more than they compute, and runs
+# voice_part_jobs[1] of them at once, more than the CPUs: each follow-up case waits through four
+# rounds of about 30 s and takes about 0.4 of a CPU. Under a 4-CPU quota with nothing else of the
+# test's running (2026-12-16), main's own run of these cases, 4 at a time, took 590 s and 588 s, and
+# this part at 9 took 274 s and 271 s, all green; the latest a follow-up began after the voice's last
+# word, against the 11 s rounds' 13 s bound, was 11127 ms at 4 and 11157 ms at 9.
 # GW_TEST_JOBS overrides it.
 readonly sections=(follow-up early-ack steps barge cancel first-audio joined write-acts ask-agent)
-readonly voice_parts=('cancel' 'follow-up barge' 'write-acts steps early-ack first-audio joined ask-agent')
-readonly voice_part_jobs=('' 9 '')
+readonly voice_parts=('cancel' 'follow-up barge' 'write-acts' 'steps ask-agent joined early-ack first-audio')
+readonly voice_part_jobs=('' 9 '' '')
 if [[ -n ${GW_TEST_ONLY:-} ]]; then
   [[ " ${sections[*]} " == *" $GW_TEST_ONLY "* ]] \
     || { printf 'voice acceptance test: GW_TEST_ONLY=%s names none of the sections: %s\n' "$GW_TEST_ONLY" "${sections[*]}"; exit 1; }

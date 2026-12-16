@@ -241,10 +241,10 @@ jobs:
   # The deploy scripts' tests, in jobs side by side. One after the other they took 29 to 34 of their
   # step's 40 minutes on a GitHub runner (2026-12-05): update_test.sh 10, accept_voice_test.sh 13.5,
   # and the other seventeen 5.5 together. Each part keeps its scripts in their order.
-  # accept_voice_test.sh runs in three parts (voice_part, its GW_TEST_PART), each a set of its
-  # sections, as its voice_parts sets them: its cases need about 2,900 CPU-seconds, more than one
-  # 4-CPU runner gives in 10 minutes. ci_deploy_tests_test.sh checks that the parts here run each of
-  # its cases once.
+  # accept_voice_test.sh runs in four parts (voice_part, its GW_TEST_PART), each a set of its
+  # sections, as its voice_parts sets them: most of its cases run at the Pi's pace, about 25 minutes
+  # on one 4-CPU runner. ci_deploy_tests_test.sh checks that the parts here run each of its cases
+  # once.
   deploy-tests:
     name: Deploy script tests (${{ matrix.part }})
     runs-on: ubuntu-latest
@@ -263,6 +263,9 @@ jobs:
           - part: voice 3
             tests: deploy/pi/accept_voice_test.sh
             voice_part: 3
+          - part: voice 4
+            tests: deploy/pi/accept_voice_test.sh
+            voice_part: 4
           - part: others
             tests: >-
               deploy/pi/provision_run_test.sh deploy/pi/provision_unit_test.sh deploy/pi/provision_models_test.sh
