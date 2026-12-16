@@ -1347,7 +1347,9 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 }
 
 // settleSaidLocked writes ex's late transcript once loopSaidSettle passed with
-// no fragment, so the record holds the burst's last fragment.
+// no fragment, so the record holds the burst's last fragment. Its timer holds
+// ex, unlike the loop's others (weakly): saidSettled writes the transcript of
+// an exchange that may have ended, its talk gone, when nothing else holds it.
 func (l *Loop) settleSaidLocked(ex *loopExchange, now time.Time) {
 	ex.saidQuiet = now.Add(loopSaidSettle)
 	if ex.saidTimer == nil {
@@ -1580,7 +1582,7 @@ func (l *Loop) armQuietLocked(ex *loopExchange) {
 	if ex.ended || ex.talk != nil && ex.talk.speaking {
 		return
 	}
-	ex.timer = l.after(max(ex.deadline().Sub(l.now()), 0), func() { l.quietWaited(ex) })
+	ex.timer = l.after(max(ex.deadline().Sub(l.now()), 0), weakly(ex, l.quietWaited))
 }
 
 // deadline is when ex ends unless someone speaks: 4 s after the wake with no
@@ -1606,11 +1608,11 @@ func (l *Loop) quietWaited(ex *loopExchange) {
 		return
 	}
 	if busy {
-		ex.timer = l.after(loopCheckEvery, func() { l.quietWaited(ex) })
+		ex.timer = l.after(loopCheckEvery, weakly(ex, l.quietWaited))
 		return
 	}
 	if d := ex.deadline().Sub(l.now()); d > 0 {
-		ex.timer = l.after(d, func() { l.quietWaited(ex) })
+		ex.timer = l.after(d, weakly(ex, l.quietWaited))
 		return
 	}
 	reason := "quiet"
@@ -1690,7 +1692,7 @@ func (l *Loop) armTalkLocked(tk *talk) {
 	} else if left := tk.idleSince.Add(loopExchangeCap).Sub(l.now()); left < d {
 		d = max(left, 0)
 	}
-	tk.timer = l.after(d, func() { l.checkTalk(tk) })
+	tk.timer = l.after(d, weakly(tk, l.checkTalk))
 }
 
 // checkSoonLocked checks tk once mu is released.
@@ -1834,13 +1836,15 @@ func (l *Loop) closeTalkLocked(tk *talk, how closeHow) {
 		if ex := tk.current(); ex != nil && !ex.endedAt.IsZero() {
 			endedAt = ex.endedAt
 		}
-		tk.timer = l.after(max(endedAt.Add(loopExchangeCap).Sub(l.now()), 0), func() {
+		// The loop holds tk in l.talks until it is gone, and the cap acts
+		// only before that.
+		tk.timer = l.after(max(endedAt.Add(loopExchangeCap).Sub(l.now()), 0), weakly(tk, func(tk *talk) {
 			l.mu.Lock()
 			defer l.unlock()
 			if !tk.isGone {
 				l.closeNowLocked(tk, false, rowDropped)
 			}
-		})
+		}))
 	}
 	drain := func() {
 		defer refuseCancel()

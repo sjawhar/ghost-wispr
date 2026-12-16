@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
@@ -282,9 +283,9 @@ type SupervisorConfig struct {
 	// the Supervisor.
 	Meeting func(sessionID string) context.Context
 	Logf    func(string, ...any)
-	// followUpAfter starts a driving voice's follow-up window timer:
-	// time.AfterFunc, unless a test of this package sets it to run the
-	// window's expiry when the test says.
+	// followUpAfter starts an exchange's follow-up window timer, a driving
+	// voice's or not: time.AfterFunc, unless a test of this package sets it
+	// to run the window's expiry when the test says.
 	followUpAfter func(d time.Duration, f func()) *time.Timer
 }
 
@@ -1557,7 +1558,7 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 				ex.timer.Stop()
 			}
 			gen := ex.holdGen
-			ex.timer = time.AfterFunc(s.cfg.TurnWait, func() { s.holdExpired(ex, gen) })
+			ex.timer = time.AfterFunc(s.cfg.TurnWait, weakly(ex, func(ex *exchange) { s.holdExpired(ex, gen) }))
 		}
 		return
 	}
@@ -2093,7 +2094,25 @@ func (s *Supervisor) touchLocked(ex *exchange) {
 	}
 	ex.idleGen++
 	gen := ex.idleGen
-	ex.idle = time.AfterFunc(s.cfg.IdleWait, func() { s.idleWaited(ex, gen) })
+	ex.idle = time.AfterFunc(s.cfg.IdleWait, weakly(ex, func(ex *exchange) { s.idleWaited(ex, gen) }))
+}
+
+// weakly is a timer's function that runs f on p and holds p only weakly:
+// once nothing else holds p, it does not run. A stopped timer stays in the
+// runtime's timer heap, its function with it, until its own time comes or
+// enough timers beside it were stopped: a function that held p kept an
+// ended exchange reachable for up to IdleWait or FollowUpWait after it ended
+// (TestReviewDeviceUnavailableHistory, INFRA-1027). A timer uses weakly only
+// where f acts on p only while the Supervisor or the loop still holds p, as
+// the current exchange (s.ex, l.ex) or a talk in l.talks: f has nothing to do
+// once nothing else holds p.
+func weakly[T any](p *T, f func(*T)) func() {
+	w := weak.Make(p)
+	return func() {
+		if p := w.Value(); p != nil {
+			f(p)
+		}
+	}
 }
 
 // idleWaited ends an exchange nobody and nothing spoke in for IdleWait, if
@@ -2181,7 +2200,7 @@ func (s *Supervisor) driverSpeechLocked(ex *exchange, started, cancelled bool, a
 		return
 	}
 	gen := ex.followUpGen
-	ex.followUpTimer = s.cfg.followUpAfter(s.cfg.FollowUpWait, func() { s.driverFollowUpWaited(ex, gen) })
+	ex.followUpTimer = s.cfg.followUpAfter(s.cfg.FollowUpWait, weakly(ex, func(ex *exchange) { s.driverFollowUpWaited(ex, gen) }))
 }
 
 // disarmFollowUpLocked closes ex's follow-up window without ending ex.
@@ -2303,7 +2322,7 @@ func (s *Supervisor) turnLocked(ex *exchange, t *Transcript, words string) {
 	if ex.timer != nil {
 		ex.timer.Stop()
 	}
-	ex.timer = time.AfterFunc(s.cfg.TurnWait, func() { s.turnWaited(ex) })
+	ex.timer = time.AfterFunc(s.cfg.TurnWait, weakly(ex, s.turnWaited))
 }
 
 // turnOf is the asker's turn so far. A key of Dispatch's projects said in a
@@ -2835,7 +2854,7 @@ func (s *Supervisor) followUpLocked(ex *exchange) {
 	if ex.timer != nil {
 		ex.timer.Stop()
 	}
-	ex.timer = time.AfterFunc(s.cfg.FollowUpWait, func() { s.turnWaited(ex) })
+	ex.timer = s.cfg.followUpAfter(s.cfg.FollowUpWait, weakly(ex, s.turnWaited))
 }
 
 // goAheadCommandLocked runs "Wispr, go ahead", heard at at and naming keys,

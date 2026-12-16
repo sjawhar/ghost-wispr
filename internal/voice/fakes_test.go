@@ -924,7 +924,7 @@ func (r *rig) timing(event, sessionID string, at monoclock.Stamp, kv ...any) {
 // timingLines is every timing event reported so far, in order, once the
 // Supervisor's journal has written them.
 func (r *rig) timingLines() []timingLine {
-	r.s.journal.flush(r.t)
+	flushJournal(r.t)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]timingLine(nil), r.lines...)
@@ -957,7 +957,7 @@ func (r *rig) startSession(id string) uint64 {
 // timingMonoOf is timing event's first CLOCK_MONOTONIC reading, 0 if it did
 // not come.
 func (r *rig) timingMonoOf(event string) int64 {
-	r.s.journal.flush(r.t)
+	flushJournal(r.t)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.timingMono[event]
@@ -965,14 +965,14 @@ func (r *rig) timingMonoOf(event string) int64 {
 
 // timingOf is when timing event first said it was, zero if it did not come.
 func (r *rig) timingOf(event string) time.Time {
-	r.s.journal.flush(r.t)
+	flushJournal(r.t)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.timingAt[event]
 }
 
 func (r *rig) timingEvents() []string {
-	r.s.journal.flush(r.t)
+	flushJournal(r.t)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.timings...)

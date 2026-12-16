@@ -33,7 +33,7 @@ const journalCap = 1024
 type journalQueue struct {
 	once    sync.Once
 	mu      sync.Mutex
-	entries []journalEntry // at most journalCap
+	entries []journalEntry // at most journalCap writes, and the marks of FlushJournal calls
 	refused atomic.Int64   // writes refused, of every owner, not yet reported
 	wake    chan struct{}
 }
@@ -63,11 +63,38 @@ type journal struct {
 // newJournal is a journal whose log lines go to logf, on the process's
 // journal, whose worker it starts if none runs.
 func newJournal(logf func(string, ...any)) *journal {
-	theJournal.once.Do(func() {
-		theJournal.wake = make(chan struct{}, 1)
-		go theJournal.run()
-	})
+	theJournal.start()
 	return &journal{q: &theJournal, logf: logf}
+}
+
+// start starts q's worker if none runs.
+func (q *journalQueue) start() {
+	q.once.Do(func() {
+		q.wake = make(chan struct{}, 1)
+		go q.run()
+	})
+}
+
+// FlushJournal waits, up to d, until the process's journal has made every
+// write queued before the call, of every Supervisor and loop, and reports
+// whether it has. Their log lines and timing lines reach their Logf and
+// Timing from the journal's worker, after the call that made them returned:
+// a test that reads them calls FlushJournal first. Its mark is no write: it
+// is queued even when the journal is full, and counts as no dropped line.
+func FlushJournal(d time.Duration) bool {
+	q := &theJournal
+	q.start()
+	done := make(chan struct{})
+	q.mu.Lock()
+	q.entries = append(q.entries, journalEntry{w: func() { close(done) }})
+	q.mu.Unlock()
+	q.signal()
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
 }
 
 // run makes the queued writes, one at a time, in order, for the life of the
