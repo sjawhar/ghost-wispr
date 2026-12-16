@@ -62,9 +62,17 @@ func (r *ruleRig) settle() { r.settleBack(2 * genDelta) }
 // samples of the open speech's audio.
 func (r *ruleRig) settleBack(back int64) {
 	r.t.Helper()
-	r.s.mu.Lock()
-	sp := r.s.current
-	r.s.mu.Unlock()
+	settleSpeech(r.t, r.s, back)
+}
+
+// settleSpeech waits until the Output has settled all but the last back
+// samples of s's open speech's audio: the speaker keeps up with GPT-Live's
+// real-time stream, so the session never runs further ahead of it than that.
+func settleSpeech(t *testing.T, s *session, back int64) {
+	t.Helper()
+	s.mu.Lock()
+	sp := s.current
+	s.mu.Unlock()
 	if sp == nil {
 		return
 	}
@@ -76,7 +84,7 @@ func (r *ruleRig) settleBack(back int64) {
 			return
 		}
 		if time.Now().After(deadline) {
-			r.t.Fatalf("control: the Output did not settle the speech through %d", target)
+			t.Fatalf("control: the Output did not settle the speech through %d", target)
 		}
 	}
 }

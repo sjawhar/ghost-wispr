@@ -269,11 +269,14 @@ func TestClosedStateIgnoresAlreadyDispatchedServerEvents(t *testing.T) {
 	}
 }
 
+// lifecycleDiscardStream discards what it is given: it holds nothing once a
+// write returns, and says so (Delay), so what it took settles.
 type lifecycleDiscardStream struct{}
 
-func (lifecycleDiscardStream) Write([]int16) error { return nil }
-func (lifecycleDiscardStream) Close() error        { return nil }
-func (lifecycleDiscardStream) Drop() (int, error)  { return 0, nil }
+func (lifecycleDiscardStream) Write([]int16) error           { return nil }
+func (lifecycleDiscardStream) Close() error                  { return nil }
+func (lifecycleDiscardStream) Drop() (int, error)            { return 0, nil }
+func (lifecycleDiscardStream) Delay() (time.Duration, error) { return 0, nil }
 
 // discardOutput is an Output whose every stream, the first and each reopened
 // after an idle close, discards what it plays: a test Output with no Open

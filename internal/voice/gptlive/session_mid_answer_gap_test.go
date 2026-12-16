@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -714,10 +715,17 @@ type gapRun struct {
 }
 
 // runGapTrace drives g through a session, with the gap count or without it
-// (off), and returns what it decided. After each fragment and each delta it
-// waits until no decision waits on the Output: the session then has made
-// every decision it would make with all its audio settled, at the count it
-// would make it at, so two runs of one trace decide alike.
+// (off), and returns what it decided. Each delta waits until the Output has
+// settled all but the last 200 ms of the open speech's audio, as a speaker
+// that keeps up with GPT-Live's real-time stream has. A session fed faster
+// than its Output plays leaves its decisions waiting on audio queued far
+// back: on a stream that plays in real time, trace 4's 40 s run left three
+// waits behind 148,800 bytes the speech had not yet given the Output, past
+// the 10 s settle allows (Sol's review of #274 at ab91167f saw that timeout
+// under the race detector). After each fragment and each delta it waits
+// until no decision waits on the Output: the session then has made every
+// decision it would make with all its audio settled, at the count it would
+// make it at, so two runs of one trace decide alike.
 func runGapTrace(t *testing.T, g *gapTrace, off bool) gapRun {
 	t.Helper()
 	s, _ := openLifecycleSession(t, fastOutput(t, &propertyStream{}), nil)
@@ -735,7 +743,7 @@ func runGapTrace(t *testing.T, g *gapTrace, off bool) gapRun {
 				return
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("control: %d settlement waits never ended", waits)
+				t.Fatalf("control: %d settlement waits never ended:%s", waits, settleWaitsOf(s))
 			}
 		}
 	}
@@ -796,6 +804,7 @@ func runGapTrace(t *testing.T, g *gapTrace, off bool) gapRun {
 			}
 		}
 		s.outputAudio(encodePCM(pcm))
+		settleSpeech(t, s, 2*genDelta)
 		settle()
 		s.mu.Lock()
 		observe()
@@ -838,6 +847,35 @@ func runGapTrace(t *testing.T, g *gapTrace, off bool) gapRun {
 		})
 	}
 	return run
+}
+
+// settleWaitsOf describes each settlement wait s has, with what its playback
+// has settled and the state of the speech that plays it, for a wait that
+// never ends.
+func settleWaitsOf(s *session) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	speeches := slices.Clone(s.playingNow())
+	for _, sp := range s.speeches {
+		if !slices.Contains(speeches, sp) {
+			speeches = append(speeches, sp)
+		}
+	}
+	var b strings.Builder
+	for w := range s.settleWatches {
+		settled, gone := w.playback.Settled()
+		fmt.Fprintf(&b, "\n\twait for %d samples: settled %d, gone %v, held by the Output %v", w.count, settled, gone, w.playback.Holds())
+		for _, sp := range speeches {
+			if sp.playback != w.playback {
+				continue
+			}
+			sp.mu.Lock()
+			fmt.Fprintf(&b, "; speech %d: %d samples, %d writes, %d bytes queued, finished %v, stopped %v, closed %v, cut %v, current %v",
+				sp.id, sp.samples, sp.writes, sp.queuedBytes, sp.finished, sp.stopped, sp.closed, sp.cut, sp == s.current)
+			sp.mu.Unlock()
+		}
+	}
+	return b.String()
 }
 
 // TestTheGapCountChangesNoDeliveryDecision fails if the gap count changes

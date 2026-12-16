@@ -14,7 +14,10 @@ import (
 )
 
 // propertyStream takes each write after a short varying delay, so that a
-// Playback's samples settle some time after the session submits them.
+// Playback's samples settle some time after the session submits them. It
+// holds nothing once a write returns: its account (Delay) says it has played
+// all it took, so its samples settle once the stream has moved past the
+// history a Drop can return.
 type propertyStream struct{ writes int }
 
 func (s *propertyStream) Write([]int16) error {
@@ -22,8 +25,9 @@ func (s *propertyStream) Write([]int16) error {
 	time.Sleep(time.Duration([]int{0, 1, 3}[s.writes%3]) * time.Millisecond)
 	return nil
 }
-func (*propertyStream) Drop() (int, error) { return 0, nil }
-func (*propertyStream) Close() error       { return nil }
+func (*propertyStream) Drop() (int, error)            { return 0, nil }
+func (*propertyStream) Close() error                  { return nil }
+func (*propertyStream) Delay() (time.Duration, error) { return 0, nil }
 
 // fastOutput is an Output on stream whose clock runs an hour ahead of real
 // time: its pacer, which compares that clock with real time, never holds a

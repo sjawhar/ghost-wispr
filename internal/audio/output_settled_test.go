@@ -167,10 +167,13 @@ func TestCancelSettlementWakesEveryDrain(t *testing.T) {
 	}
 }
 
-// stepStream lets the test choose exactly which writes have returned.
+// stepStream lets the test choose exactly which writes have returned. Its
+// device holds the last 100 ms it took unplayed: its Drop gives back 4800
+// frames, and its Delay says 100 ms, unless delayErr makes it fail.
 type stepStream struct {
 	permits  chan struct{}
 	returned chan struct{}
+	delayErr error
 }
 
 func (s *stepStream) Write([]int16) error {
@@ -181,16 +184,33 @@ func (s *stepStream) Write([]int16) error {
 
 func (*stepStream) Drop() (int, error) { return 4800, nil }
 func (*stepStream) Close() error       { return nil }
+func (s *stepStream) Delay() (time.Duration, error) {
+	return 100 * time.Millisecond, s.delayErr
+}
+
+// unaccountedStream is a stepStream that gives no account of what it has
+// played: it has no Delay.
+type unaccountedStream struct{ s *stepStream }
+
+func (u unaccountedStream) Write(frame []int16) error { return u.s.Write(frame) }
+func (u unaccountedStream) Drop() (int, error)        { return u.s.Drop() }
+func (u unaccountedStream) Close() error              { return u.s.Close() }
 
 func newStepOutput(t *testing.T) (*Output, *stepStream) {
 	t.Helper()
 	s := &stepStream{permits: make(chan struct{}, 64), returned: make(chan struct{}, 64)}
-	out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) { return s, 48000, nil }})
+	return newStepOutputOn(t, s, s), s
+}
+
+// newStepOutputOn is an Output on stream, whose writes s's permits step.
+func newStepOutputOn(t *testing.T, stream PlaybackStream, s *stepStream) *Output {
+	t.Helper()
+	out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) { return stream, 48000, nil }})
 	t.Cleanup(func() {
 		close(s.permits)
 		_ = out.Close()
 	})
-	return out, s
+	return out
 }
 
 func advanceWrites(t *testing.T, s *stepStream, n int) {
@@ -294,6 +314,52 @@ func TestACutKeepsWhatHadSettledAndSettlesNoMore(t *testing.T) {
 	}
 	if n, gone := a.Settled(); n != 960 || gone {
 		t.Errorf("first playback: settled = %d, gone = %t; want 960, false", n, gone)
+	}
+}
+
+// TestNothingSettlesWithoutADeviceAccount fails unless a write settles only
+// what the device's own account says it played: a stream with no account,
+// and one whose account fails, settle nothing while they play, however far
+// the stream moves past the history a Drop can return (Main's decision on
+// Sol's review of #274 at ab91167f: unknown never counts as played). The
+// control is the same stream with an account of 100 ms unplayed, which
+// settles the playback's first six frames of 120 ms after 16 writes.
+func TestNothingSettlesWithoutADeviceAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func(s *stepStream) PlaybackStream
+		want int64
+	}{
+		{name: "control: an account of 100 ms unplayed", open: func(s *stepStream) PlaybackStream { return s }, want: 2880},
+		{name: "no account", open: func(s *stepStream) PlaybackStream { return unaccountedStream{s} }},
+		{name: "an account that fails", open: func(s *stepStream) PlaybackStream {
+			s.delayErr = errors.New("the device's delay cannot be read")
+			return s
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &stepStream{permits: make(chan struct{}, 64), returned: make(chan struct{}, 64)}
+			out := newStepOutputOn(t, tc.open(s), s)
+			p := out.Begin(InputVoice, nil)
+			if err := p.WriteAll(testContext(t), constant(48000, 120*time.Millisecond, 1000), mono48k); err != nil {
+				t.Fatal(err)
+			}
+			advanceWrites(t, s, 16)
+			if tc.want > 0 {
+				waitFor(t, "the accounted frames to settle", func() bool {
+					n, _ := p.Settled()
+					return n >= tc.want
+				})
+			} else {
+				// The write's account is read after it returns: let the
+				// mixer reach its next write before reading the receipt.
+				s.permits <- struct{}{}
+				<-s.returned
+			}
+			if n, gone := p.Settled(); n != tc.want || gone {
+				t.Errorf("after 16 writes: settled = %d, gone = %t; want %d, false", n, gone, tc.want)
+			}
+		})
 	}
 }
 

@@ -102,6 +102,8 @@ type BufferedPlaybackStream interface {
 
 // PlaybackDelayStream reports audio accepted by the stream but not yet played.
 // Delay must fail when its playback position cannot be measured reliably.
+// With playPosition, it is the device's account of what it played, which
+// alone settles a playback's samples (Settled).
 type PlaybackDelayStream interface {
 	Delay() (time.Duration, error)
 }
@@ -255,9 +257,14 @@ type Output struct {
 	// mixed counts the frames mixed, and written the last of them the
 	// stream has taken: a Drain waits for its playback's last frame.
 	mixed, written uint64
-	// safeFrame is the last complete frame the stream has taken beyond the
-	// history a Drop can return. historyFrames is rounded up to whole frames.
+	// safeFrame is the last frame the device has played, by its own account
+	// read after a write (deviceAccount), and that is beyond the history a
+	// Drop can return; a stream that closed idle played every frame. A
+	// playback's samples up to it have settled (Settled). historyFrames is
+	// the stream's history in whole frames, rounded up, and frameSamples a
+	// frame's samples.
 	safeFrame, historyFrames uint64
+	frameSamples             int
 	// pos is how many samples the open stream has been given, the position
 	// of the next frame.
 	pos int64
@@ -923,9 +930,11 @@ func (p *Playback) SampleTaken(k int64) (at time.Time, mono int64, ok bool) {
 	return s.at, s.mono, true
 }
 
-// Settled reports the prefix of input samples that a stream write has taken
-// and that has passed beyond the history a Drop can return. Once gone is
-// true, the playback's generation ended and its prefix will not grow.
+// Settled reports the prefix of input samples that the device has played, by
+// its own account read after each write (settlePlayed), and that has passed
+// beyond the history a Drop can return; a stream with no account settles
+// nothing until it closes idle. Once gone is true, the playback's generation
+// ended and its prefix will not grow.
 func (p *Playback) Settled() (k int64, gone bool) {
 	p.out.mu.Lock()
 	defer p.out.mu.Unlock()
@@ -2011,7 +2020,12 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 		if o.wrote(seq, took, tookMono) {
 			o.timeAudible(position, rate)
 		}
-		o.timeSpeechEnds(position, delay, rate)
+		// One account of what the device has yet to play, read once the
+		// write returned: what it says played settles, and it times the
+		// speeches' ends.
+		account := readAccount(position, delay, rate)
+		o.settlePlayed(seq, account)
+		o.timeSpeechEnds(account, rate)
 		o.settleAudibles(position, false)
 		p.wrote(took.Sub(began), took)
 		if active {
@@ -2144,7 +2158,7 @@ func (o *Output) startStream(hist, frame int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.pos, o.streamFrom = 0, o.mixed+1
-	o.historyFrames = uint64((hist + frame - 1) / frame)
+	o.historyFrames, o.frameSamples = uint64((hist+frame-1)/frame), frame
 	// The mixer must not allocate: the playbacks this stream can mix now hold
 	// the marks its history needs. One begun before it opened that writes
 	// only later has its oldest marks coalesced if they overflow (mark).
@@ -2250,14 +2264,13 @@ func (o *Output) takeDrop() bool {
 
 // wrote records that the stream has taken frame seq, at at (atMono on
 // CLOCK_MONOTONIC), and wakes every Write and Drain that waits. It reports
-// whether a speech that has started waits to be timed (timeAudible).
+// whether a speech that has started waits to be timed (timeAudible). What of
+// it the device has played settles only by the device's account, read after
+// (settlePlayed).
 func (o *Output) wrote(seq uint64, at time.Time, atMono int64) (timing bool) {
 	o.lockForMix()
 	defer o.mu.Unlock()
 	o.written = seq
-	if seq >= o.historyFrames {
-		o.safeFrame = max(o.safeFrame, seq-o.historyFrames)
-	}
 	if s := &o.stamps[seq%uint64(len(o.stamps))]; s.frame == seq {
 		s.taken, s.at, s.mono = true, at, atMono
 	}
@@ -2288,6 +2301,79 @@ func (o *Output) wrote(seq uint64, at time.Time, atMono int64) (timing bool) {
 	}
 	o.changed()
 	return timing
+}
+
+// settlePlayed settles the frames through seq, the frame the stream took
+// last, that a, the device's account read after that write, says it has
+// played, and that lie beyond the history a Drop can return: a frame settles
+// once its last sample is past the device's delay, rounded to whole frames
+// toward fewer, and the stream has moved past it by the history. A frame
+// within the delay may still be on the device, where a Drop takes it back
+// unheard; the history alone proves nothing, since what is in flight past
+// the device's buffer has no bound (Sol's review of #274 at ab91167f: with
+// 100 ms in flight past an 80 ms buffer, 480 samples settled while the device
+// had played none, and a Drop gave back all 8,640). An account the stream
+// does not give, or one that does not hold, settles nothing: unknown never
+// counts as played. A stream that closes idle has played all it was given
+// (closeIdle).
+func (o *Output) settlePlayed(seq uint64, a deviceAccount) {
+	if !a.ok {
+		return
+	}
+	o.lockForMix()
+	defer o.mu.Unlock()
+	frame := int64(max(o.frameSamples, 1))
+	back := max(o.historyFrames, uint64((a.delay+frame-1)/frame))
+	if seq < back || seq-back <= o.safeFrame {
+		return
+	}
+	o.safeFrame = seq - back
+	o.changed()
+}
+
+// deviceAccount is a stream's account of its playback, read once after a
+// write (readAccount). read says the stream gives one; ok says the one read
+// holds: the stream runs, and its delay was measured. delay is how many of
+// the positions written the device has yet to play, rounded up; at and
+// atMono are the upper end of the read on the wall clock and on
+// CLOCK_MONOTONIC (0 when that could not be read); trigger is the stream's
+// trigger timestamp (playPosition), 0 from Delay.
+type deviceAccount struct {
+	read, ok bool
+	delay    int64
+	at       time.Time
+	atMono   int64
+	trigger  int64
+}
+
+// readAccount reads the stream's account of its playback on the mixer
+// goroutine, where Delay is safe to call: its playPosition, else its Delay at
+// rate, else none. A stream that does not run, as before its start
+// threshold, gives none that holds: its delay says nothing of what played.
+func readAccount(position playPositionStream, delayStream PlaybackDelayStream, rate int) deviceAccount {
+	switch {
+	case position != nil:
+		pos, valid := position.playPosition()
+		if !valid || !pos.running {
+			return deviceAccount{read: true}
+		}
+		return deviceAccount{read: true, ok: true, delay: int64(pos.delay),
+			at: pos.wall.Add(time.Duration(pos.after - pos.before)), atMono: pos.after, trigger: pos.trigger}
+	case delayStream != nil:
+		before := monoclock.Read()
+		d, err := delayStream.Delay()
+		stamp := monoclock.Now()
+		if err != nil || d < 0 {
+			return deviceAccount{read: true}
+		}
+		a := deviceAccount{read: true, ok: true, at: stamp.Wall,
+			delay: (int64(d)*int64(rate) + int64(time.Second) - 1) / int64(time.Second)}
+		if before != 0 {
+			a.atMono = stamp.Mono
+		}
+		return a
+	}
+	return deviceAccount{}
 }
 
 // emitEndLocked reports in's pending speech end as at (atMono on
@@ -2792,9 +2878,11 @@ func (o *Output) loseSpeechEndAccounts() {
 	}
 }
 
-// timeSpeechEnds reads the stream on its mixer goroutine, where Delay is safe
-// to call. The stored time is the upper end of the account's read interval.
-func (o *Output) timeSpeechEnds(position playPositionStream, delayStream PlaybackDelayStream, rate int) {
+// timeSpeechEnds times the end of each speech under way from a, the
+// stream's account read on its mixer goroutine after a write (readAccount).
+// The stored time is the upper end of the account's read interval. An
+// account that does not hold loses the ends it would have confirmed.
+func (o *Output) timeSpeechEnds(a deviceAccount, rate int) {
 	o.mu.Lock()
 	needed := false
 	for _, in := range o.order {
@@ -2806,45 +2894,18 @@ func (o *Output) timeSpeechEnds(position playPositionStream, delayStream Playbac
 		}
 	}
 	o.mu.Unlock()
-	if !needed {
+	if !needed || !a.read {
 		return
 	}
-
-	var at time.Time
-	var atMono int64
-	var delay int64
-	var trigger int64
-	switch {
-	case position != nil:
-		pos, valid := position.playPosition()
-		if !valid || !pos.running {
-			o.loseSpeechEndAccounts()
-			return
-		}
-		at = pos.wall.Add(time.Duration(pos.after - pos.before))
-		atMono = pos.after
-		delay = int64(pos.delay)
-		trigger = pos.trigger
-	case delayStream != nil:
-		before := monoclock.Read()
-		d, err := delayStream.Delay()
-		stamp := monoclock.Now()
-		at = stamp.Wall
-		if before != 0 {
-			atMono = stamp.Mono
-		}
-		if err != nil || d < 0 {
-			o.loseSpeechEndAccounts()
-			return
-		}
-		delay = (int64(d)*int64(rate) + int64(time.Second) - 1) / int64(time.Second)
-	default:
+	if !a.ok {
+		o.loseSpeechEndAccounts()
 		return
 	}
+	at, atMono, trigger := a.at, a.atMono, a.trigger
 
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	played := o.pos - delay
+	played := o.pos - a.delay
 	for _, in := range o.order {
 		if !in.speaking || in.startPending || in.cancelled || in.audioTo <= 0 {
 			continue
