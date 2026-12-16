@@ -233,9 +233,10 @@ type underrunCause struct {
 	err         error
 }
 
-// mixers says the underrun is the mixer's: its waits are known, and the
-// threads waited less, in all, than the device ran dry, so a host that ran
-// the process whenever it was ready would not have spared it.
+// mixers says the waits leave the underrun unexplained: they are known, and
+// the threads waited less, in all, than the device ran dry. It is evidence,
+// not proof (attribute): TestALSAOutputKeepsUpUnderLoad blames the mixer only
+// for an unexplained underrun that repeats.
 func (c underrunCause) mixers() bool {
 	return c.err == nil && c.waited < c.dry
 }
@@ -244,8 +245,11 @@ func (c underrunCause) mixers() bool {
 // a processor from the read before the device was last left full to end, a
 // read taken after the clock that found the device dry. Every thread in end
 // was read after that clock, and a thread's wait counts once it runs again,
-// so every wait that held the mixer back counts in end: the mixer runs, and
-// so did each thread it waited on. The caller holds mu.
+// so the waits of every thread in end count, one begun since in full: the
+// mixer runs, and so did each thread it waited on. A thread begun after the
+// first read and gone before the end read is in neither, and its waits are
+// lost (Sol's review of #282, round 3), as is a delay that is no wait for a
+// processor, such as a hypervisor's steal. The caller holds mu.
 func (p *fakePCM) attribute(dry time.Duration, end threadWaits) {
 	cause := underrunCause{dry: dry, err: errors.Join(p.lastFull.err, end.err)}
 	if p.lastFull.byThread == nil && cause.err == nil {
@@ -782,17 +786,24 @@ func TestALSAStreamLogsTheWayEachCancelTookBack(t *testing.T) {
 // each underrun (fakePCM.attribute) against how long all the process's
 // threads waited on a run queue, in all, since the device was last full
 // (/proc/self/task/*/schedstat). Since then the mixer has been late by the
-// buffer's slack and by the time the device ran dry, and the host can have
-// added no more than those waits: the mixer thread's own, or those of a
-// thread the mixer waited on for a lock, a Go processor or a timer. The
-// mixer thread's own waits are not enough: on two processors shared with ten
-// busy loops, 11 of 104 underruns came with it waiting less than a period and
-// the other threads far longer than the device ran dry (INFRA-1027). An
-// underrun fails the test only when the threads waited less, in all, than
-// the time the device ran dry: on a host that ran the process whenever it was
-// ready, the mixer would still have run the device dry. Any other underrun,
-// or one whose waits could not be read, skips as UNKNOWN. A run with no
-// underrun passes however loaded the host was.
+// buffer's slack and by the time the device ran dry; when the threads waited
+// at least that long, the host can have made the underrun, which is UNKNOWN.
+// The mixer thread's own waits are not enough: on two processors shared with
+// ten busy loops, 11 of 104 underruns came with it waiting less than a period
+// and the other threads far longer than the device ran dry (INFRA-1027).
+//
+// The waits are evidence, not proof: they miss a thread begun and gone
+// between the two reads, and any delay that is no wait for a processor. So
+// an underrun they leave unexplained fails the test only if it repeats: the
+// same audio plays again under the same load, and the test fails only when
+// that run too has an underrun the waits leave unexplained. One run's alone
+// skips as UNKNOWN, with its numbers, as does any underrun the waits explain
+// or whose waits could not be read. A mixer that cannot keep up fails both
+// runs; a host transient that the waits miss fails the test only if it comes
+// again in the second run. A run with no underrun passes however loaded the
+// host was. The authority for "no clicks" is the Pi's own playback check
+// (deploy/pi/accept-voice.sh playback-cancel), which fails on any underrun
+// the speaker logs.
 func TestALSAOutputKeepsUpUnderLoad(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 	var stop atomic.Bool
@@ -812,6 +823,45 @@ func TestALSAOutputKeepsUpUnderLoad(t *testing.T) {
 	}
 	defer func() { stop.Store(true); busy.Wait() }()
 
+	first := playKeepingUp(t, 1)
+	if first.xruns == 0 {
+		return
+	}
+	if first.unexplained() == 0 {
+		t.Skipf("UNKNOWN: %d underruns, each while the host kept this process's threads waiting for a processor, in all, at least as long as the device ran dry, or with its waits unread: the host can have made them", first.xruns)
+	}
+	second := playKeepingUp(t, 2)
+	if second.unexplained() == 0 {
+		t.Skipf("UNKNOWN: run 1 had %d underruns the waits leave unexplained; the same audio played again under the same load had %d underruns, none of them unexplained: a host delay the waits miss can have made run 1's", first.unexplained(), second.xruns)
+	}
+	t.Errorf("the mixer did not keep up: run 1 had %d underruns and run 2 %d that the threads' waits for a processor leave unexplained (above)", first.unexplained(), second.unexplained())
+}
+
+// keepUpRun is one play of TestALSAOutputKeepsUpUnderLoad's audio: the
+// underruns the device counted and what each found (fakePCM.attribute).
+type keepUpRun struct {
+	xruns  int
+	causes []underrunCause
+}
+
+// unexplained counts the run's underruns whose waits are known and shorter,
+// in all, than the device ran dry (underrunCause.mixers).
+func (r keepUpRun) unexplained() int {
+	n := 0
+	for _, c := range r.causes {
+		if c.mixers() {
+			n++
+		}
+	}
+	return n
+}
+
+// playKeepingUp plays three seconds of a 24 kHz voice and a 48 kHz chime
+// through an Output on a fake ALSA device with the speaker's period and
+// buffer, until the Output closes the idle stream, and logs each underrun as
+// run n's.
+func playKeepingUp(t *testing.T, n int) keepUpRun {
+	t.Helper()
 	pcm := newFakePCM(48000, 48000*int(alsaBuffer/time.Millisecond)/1000)
 	pcm.attributing = true
 	out := outputOnPCM(t, pcm, 100*time.Millisecond)
@@ -838,31 +888,27 @@ func TestALSAOutputKeepsUpUnderLoad(t *testing.T) {
 	frames := 0
 	pcm.heard(func(int16, time.Time) { frames++ })
 	if frames < 3*48000-pcm.buffer {
-		t.Fatalf("control: the device played %d frames, want the three seconds of audio", frames)
+		t.Fatalf("control: run %d: the device played %d frames, want the three seconds of audio", n, frames)
 	}
 	pcm.mu.Lock()
-	xruns, headroom, causes := pcm.xruns, time.Duration(pcm.minHeld)*time.Second/time.Duration(pcm.rate), slices.Clone(pcm.causes)
+	run := keepUpRun{xruns: pcm.xruns, causes: slices.Clone(pcm.causes)}
+	headroom := time.Duration(pcm.minHeld) * time.Second / time.Duration(pcm.rate)
 	pcm.mu.Unlock()
-	t.Logf("underruns: %d; least audio the device held at a write: %v of %v", xruns, headroom, alsaBuffer)
-	if len(causes) != xruns {
-		t.Fatalf("control: %d underruns, %d of them weighed", xruns, len(causes))
+	t.Logf("run %d: underruns: %d; least audio the device held at a write: %v of %v", n, run.xruns, headroom, alsaBuffer)
+	if len(run.causes) != run.xruns {
+		t.Fatalf("control: run %d: %d underruns, %d of them weighed", n, run.xruns, len(run.causes))
 	}
-	unknown := 0
-	for i, c := range causes {
-		t.Logf("underrun %d: the device ran dry for %v; since it was last full this process's threads waited %v in all for a processor", i+1, c.dry, c.waited)
+	for i, c := range run.causes {
 		switch {
 		case c.err != nil:
-			t.Logf("underrun %d: the waits are not known: %v", i+1, c.err)
-			unknown++
-		case !c.mixers():
-			unknown++
+			t.Logf("run %d, underrun %d: the device ran dry for %v; the waits are not known: %v", n, i+1, c.dry, c.err)
+		case c.mixers():
+			t.Logf("run %d, underrun %d: the device ran dry for %v, longer than the %v this process's threads waited in all for a processor since it was last full: unexplained", n, i+1, c.dry, c.waited)
 		default:
-			t.Errorf("underrun %d is the mixer's: the device ran dry for %v, longer than the %v this process's threads waited in all for a processor since it was last full", i+1, c.dry, c.waited)
+			t.Logf("run %d, underrun %d: the device ran dry for %v; since it was last full this process's threads waited %v in all for a processor", n, i+1, c.dry, c.waited)
 		}
 	}
-	if unknown > 0 && !t.Failed() {
-		t.Skipf("UNKNOWN: %d of %d underruns came while the host kept this process's threads waiting for a processor, in all, at least as long as the device ran dry, so the host can have made them", unknown, xruns)
-	}
+	return run
 }
 
 // TestAnUnderrunCountsEveryWaitBeforeItsClock fails if the waits an underrun
