@@ -735,8 +735,20 @@ longer in a long answer. Until then they read "not confirmed heard yet". Words w
 hold, a pause, a failure or the session's close kept from the room read "not confirmed heard" and
 do not enter the next session. A late answer's words appear under held; after the recording
 session ends they read "held, not played".
-After a reconnect, the page clears its cached voice record before reading it again. Deepgram does
-not yet use this delivery confirmation.
+After a reconnect, the page clears its cached voice record before reading it again.
+With Deepgram (voice C), a reply's words appear under what Wispr said once Deepgram has sent all
+of the reply's audio (its AgentAudioDone) and all of that audio has played; until then they read
+"not confirmed heard yet". Words whose audio an act's hold, a pause, a failure or the session's
+close kept from the room read "not confirmed heard" and do not enter the next session; so do the
+words of a reply that an act's hold meets before its audio has all played, and of a reply that
+begins during that hold. A reply that the room speaks over before Deepgram has sent all of its
+audio reads "not confirmed heard" as a whole, and the part the room heard does not enter the next
+session either: Deepgram's text is not aligned to its audio. A reply that never gets its
+AgentAudioDone is never confirmed. A late answer's words, which a hold kept from the room in full or
+in part, appear under held; after the recording session ends they read "held, not played".
+Deepgram names no reply in its text, so text that can belong to more than one reply since the
+room's last turn takes the worst outcome of those replies: after a reply that never gets its
+AgentAudioDone, the voice's later words read "not confirmed heard" until the room's next turn.
 GPT-Live's text and audio drift apart, so the unit places each word's audio from two clocks: its
 answer's first audio and the moment its text arrived, with margins measured on the Pi
 (`measure gptlive-timeline` scores a run against them). Two exceptions are accepted

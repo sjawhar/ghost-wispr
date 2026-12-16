@@ -600,51 +600,75 @@ func (r *integrationRig) saidRow(text string) *storage.VoiceItem {
 }
 
 // TestUnheardAnswerWordsAreHeld fails if the words of an answer the room did
-// not hear, which come once its exchange ended, are recorded as heard: they
-// must be a held result, while the reply the room heard is not. The
-// session's first reply stops with no AgentAudioDone, then the call's
-// response goes, with no sentence after it in the exchange, or with one
-// (Sol's re-review at 48bd222a: the late words joined that sentence's row,
-// recorded heard).
+// not hear, which come once its exchange ended, are recorded as heard. After
+// a first reply that ended with its AgentAudioDone, the late answer is a
+// held result, with or without a sentence after the call's response in the
+// exchange, while the reply the room heard is recorded heard. A first reply
+// that stops with no AgentAudioDone never confirms (decision 8), and the
+// late words, which may be its own late words, are unknown: never heard and
+// never held (Sol's re-review at 48bd222a: the late words joined that
+// sentence's row, recorded heard).
 func TestUnheardAnswerWordsAreHeld(t *testing.T) {
-	for _, sentence := range []bool{false, true} {
-		name := "no sentence after the response"
-		if sentence {
-			name = "a sentence after the response"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		done, sentence bool
+	}{
+		{"no sentence after the response", true, false},
+		{"a sentence after the response", true, true},
+		{"the first reply has no AgentAudioDone", false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			r := newIntegrationRig(t, nil)
-			c := r.wake("check the bridge")
-			c.call("first")
+			conn := r.wake("check the bridge")
+			conn.call("first")
 			r.call()
-			ended := c.observed.count(voice.SpeechEnded)
-			c.ConversationText("assistant", "Let me check.")
-			c.Audio(integrationTone()) // and no AgentAudioDone
-			integrationEventually(t, "the first reply to end at the speaker", func() bool { return c.observed.count(voice.SpeechEnded) > ended })
+			ended := conn.observed.count(voice.SpeechEnded)
+			conn.ConversationText("assistant", "Let me check.")
+			conn.Audio(integrationTone())
+			if c.done {
+				conn.AgentAudioDone()
+			}
+			integrationEventually(t, "the first reply to end at the speaker", func() bool { return conn.observed.count(voice.SpeechEnded) > ended })
 			r.tools.result("first") <- tools.Result{Output: `{"status":"ready"}`, Status: tools.StatusOK}
-			integrationEventually(t, "the function response", func() bool { return c.has(dgagenttest.FunctionCallResponse, "first") })
-			if sentence {
-				n := c.observed.count(voice.Said)
-				c.ConversationText("assistant", "One more check.")
-				integrationEventually(t, "the sentence after the response", func() bool { return c.observed.count(voice.Said) > n })
+			integrationEventually(t, "the function response", func() bool { return conn.has(dgagenttest.FunctionCallResponse, "first") })
+			if c.sentence {
+				n := conn.observed.count(voice.Said)
+				conn.ConversationText("assistant", "One more check.")
+				integrationEventually(t, "the sentence after the response", func() bool { return conn.observed.count(voice.Said) > n })
 			}
 			r.clock.advance(11 * time.Second)
-			integrationEventually(t, "the exchange to hold the session's audio", c.observed.isHeld)
-			n := c.observed.count(voice.Said)
-			c.ConversationText("assistant", "The bridge is ready.")
-			c.Audio(integrationTone())
-			c.AgentAudioDone()
-			integrationEventually(t, "the late words", func() bool { return c.observed.count(voice.Said) > n })
+			integrationEventually(t, "the exchange to hold the session's audio", conn.observed.isHeld)
+			n := conn.observed.count(voice.Said)
+			conn.ConversationText("assistant", "The bridge is ready.")
+			conn.Audio(integrationTone())
+			conn.AgentAudioDone()
+			integrationEventually(t, "the late words", func() bool { return conn.observed.count(voice.Said) > n })
+			if !c.done {
+				// The late words wait on the first reply, which no
+				// AgentAudioDone seals: the session's close decides them.
+				r.endExchange(t, conn)
+				integrationEventually(t, "the late words recorded unknown", func() bool {
+					late := r.saidRow("The bridge is ready.")
+					return late != nil && late.Status == storage.VoiceDeliveryUnknown
+				})
+				if late := r.saidRow("The bridge is ready."); late.Held {
+					t.Fatalf("the late words are a held result: %+v", late)
+				}
+				if first := r.saidRow("Let me check."); first == nil || first.Status == "" {
+					t.Fatalf("the reply with no AgentAudioDone is recorded %+v, want it not confirmed heard", first)
+				}
+				return
+			}
 			integrationEventually(t, "the loop to hold the late words", func() bool {
-				return c.has(dgagenttest.UpdatePrompt, "The room has not heard this answer")
+				return conn.has(dgagenttest.UpdatePrompt, "The room has not heard this answer")
 			})
 			r.clock.advance(time.Second)
 			integrationEventually(t, "the late words recorded", func() bool { return r.saidRow("The bridge is ready.") != nil })
-			if heard := r.saidRow("Let me check."); heard == nil || heard.Held {
+			if heard := r.saidRow("Let me check."); heard == nil || heard.Held || heard.Status != "" {
 				t.Fatalf("the reply the room heard is recorded %+v, want it heard", heard)
 			}
-			if late := r.saidRow("The bridge is ready."); !late.Held {
-				t.Fatalf("the unheard answer is recorded heard: %q", late.Text)
+			if late := r.saidRow("The bridge is ready."); !late.Held || late.Status != storage.VoiceDeliveryHeld {
+				t.Fatalf("the unheard answer is recorded %+v, want a held result", late)
 			}
 		})
 	}

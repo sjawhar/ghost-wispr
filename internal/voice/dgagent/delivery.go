@@ -1,0 +1,257 @@
+package dgagent
+
+import (
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/voice"
+)
+
+// Delivery (K1): what the room heard of the agent's words. Every word of a
+// reply is provisional; one rule decides a reply (outcomeLocked), and each
+// fragment takes the worst outcome of the replies it may belong to
+// (deliverLocked). Saved gives the confirmed words alone.
+
+// fragment is one ConversationText of the agent's, as Said reported it. Its
+// owner is the reply the session named it under; owners is every reply its
+// words may belong to, owner last, since Deepgram's messages name no reply
+// (possibleOwnersLocked). It takes the worst outcome of its owners.
+type fragment struct {
+	key     string
+	words   string
+	at      time.Time
+	owner   *speech
+	owners  []*speech
+	outcome voice.Outcome
+}
+
+// actHoldLocked is an act's hold beginning: each reply not yet confirmed is
+// unknown, before the hold stops a write. s.mu is held.
+func (s *session) actHoldLocked() { s.unknownLocked(func(*speech) bool { return true }) }
+
+// roomCutLocked is the room speaking over the agent: each reply not yet
+// decided that its AgentAudioDone has not sealed is unknown, since Deepgram
+// stops it; a sealed one is decided by its samples. s.mu is held.
+func (s *session) roomCutLocked() { s.unknownLocked(func(sp *speech) bool { return !sp.sealed }) }
+
+// closeLocked is the session's end: each reply not decided yet is unknown.
+// s.mu is held.
+func (s *session) closeLocked() { s.unknownLocked(func(*speech) bool { return true }) }
+
+// unknownLocked makes each reply not decided yet for which cut says so
+// unknown, after deciding each that can be, so a reply whose audio has all
+// settled is confirmed from the Output's own account rather than from a
+// watch still to wake. s.mu is held.
+func (s *session) unknownLocked(cut func(*speech) bool) {
+	s.decideAllLocked()
+	for _, sp := range s.speeches {
+		if sp.outcome == 0 && cut(sp) {
+			sp.unknown = true
+		}
+	}
+	s.decideAllLocked()
+}
+
+// decideAllLocked decides each reply that can be decided now, then each
+// fragment whose owners are all decided (deliverLocked). s.mu is held.
+func (s *session) decideAllLocked() {
+	for _, sp := range s.speeches {
+		if sp.outcome == 0 {
+			sp.outcome = s.outcomeLocked(sp)
+		}
+	}
+	s.deliverLocked()
+}
+
+// outcomeLocked is the one rule that decides a reply, or 0 while it cannot
+// yet be: unknown at once when something unknown touched it (unknown); else
+// it waits until it is sealed and each received sample is taken by its
+// Playback and settled, or has a disposition: unknown with no sample, or
+// with any sample the room did not hear for a reason other than a plain
+// hold; held when a plain hold kept any from the room; else confirmed. A
+// submitted sample neither settled nor cut is watched (watchLocked). s.mu is
+// held.
+func (s *session) outcomeLocked(sp *speech) voice.Outcome {
+	if sp.unknown {
+		return voice.OutcomeUnknown
+	}
+	if !sp.sealed {
+		return 0
+	}
+	total := int64(sp.received / 2)
+	if total == 0 {
+		return voice.OutcomeUnknown
+	}
+	k := sp.written.Load()
+	if k < total && !sp.dropped {
+		return 0 // queued, or in the player's hands
+	}
+	var settled int64
+	gone := false
+	if sp.pb != nil {
+		settled, gone = sp.pb.Settled()
+	}
+	if settled < k && !gone {
+		s.watchLocked(sp, k)
+		return 0
+	}
+	switch {
+	case settled >= k && k >= total:
+		return voice.OutcomeConfirmed
+	case sp.dropped && sp.heldOnly:
+		return voice.OutcomeHeld
+	default:
+		return voice.OutcomeUnknown
+	}
+}
+
+// watchLocked decides again once sp's Playback has settled k samples, or its
+// generation ended first. s.mu is held.
+func (s *session) watchLocked(sp *speech, k int64) {
+	if k <= sp.watching {
+		return
+	}
+	sp.watching = k
+	pb := sp.pb
+	s.workers.Add(1)
+	go func() {
+		defer s.workers.Done()
+		_ = pb.WaitSettled(s.ctx, k)
+		s.pauseAt(pauseSettled, sp)
+		s.mu.Lock()
+		if !s.ended {
+			s.decideAllLocked()
+		}
+		s.mu.Unlock()
+	}()
+}
+
+// deliverLocked gives each fragment whose possible owners are all decided
+// the worst of their outcomes: unknown if any is unknown, else held if any
+// is held, else confirmed. One Delivered decides the fragments that come out
+// the same and share one owner; a fragment of several possible owners is
+// decided under none (Speech 0). s.mu is held.
+func (s *session) deliverLocked() {
+	type decision struct {
+		speech  uint64
+		outcome voice.Outcome
+		keys    []string
+	}
+	var decided []decision
+	kept := s.undecided[:0]
+	for _, f := range s.undecided {
+		outcome := voice.Outcome(0)
+		for _, sp := range f.owners {
+			if sp.outcome == 0 {
+				outcome = 0
+				break
+			}
+			outcome = max(outcome, sp.outcome)
+		}
+		if outcome == 0 {
+			kept = append(kept, f)
+			continue
+		}
+		f.outcome = outcome
+		speech := f.owner.id
+		if len(f.owners) > 1 {
+			speech = 0
+		}
+		if n := len(decided); n > 0 && decided[n-1].speech == speech && decided[n-1].outcome == outcome {
+			decided[n-1].keys = append(decided[n-1].keys, f.key)
+			continue
+		}
+		decided = append(decided, decision{speech: speech, outcome: outcome, keys: []string{f.key}})
+	}
+	clear(s.undecided[len(kept):])
+	s.undecided = kept
+	now := time.Now()
+	for _, d := range decided {
+		s.emit(&voice.TalkEvent{Kind: voice.Delivered, Speech: d.speech, Fragments: d.keys, Outcome: d.outcome, At: now})
+	}
+}
+
+// addFragmentLocked records words of the agent's under owner, the reply
+// that takes words now, and reports them (Said) with their key: owner's id
+// and the fragment's place in it. s.mu is held.
+func (s *session) addFragmentLocked(owner *speech, words string, at time.Time) {
+	f := &fragment{
+		key: fmt.Sprintf("%d.%d", owner.id, owner.frags), words: words, at: at,
+		owner: owner, owners: s.possibleOwnersLocked(),
+	}
+	// Deepgram reports a reply a sentence at a time, with no space between
+	// them, and the loop joins a speech's Said events as they come.
+	said := words
+	if owner.frags > 0 {
+		said = " " + words
+	}
+	owner.frags++
+	s.undecided = append(s.undecided, f)
+	s.saved = append(s.saved, savedTurn{frag: f})
+	s.emit(&voice.TalkEvent{Kind: voice.Said, Text: said, Speech: owner.id, Fragment: f.key, At: at})
+	s.decideAllLocked()
+}
+
+// possibleOwnersLocked is every reply the words that come now may belong
+// to: the reply that takes words now (the session's last), and each reply
+// before it back to textFloor. ConversationText names no reply, and an
+// earlier reply's words can trail into a later reply's audio, or follow a
+// call's answer while that reply is under way. Words keep the replies'
+// order, and none is due of a reply before the room's last turn, or of one
+// sealed before a call's answer, whose words come with its audio (Deepgram
+// sends a sentence's words within 24 ms of its first audio, agent.go's
+// textSettle). s.mu is held.
+func (s *session) possibleOwnersLocked() []*speech {
+	last := len(s.speeches) - 1
+	return slices.Clone(s.speeches[min(s.textFloor, last):])
+}
+
+// Saved is the conversation so far: the seed's turns, then what Deepgram
+// heard the room say, a turn for each run of the room's words, the agent's
+// confirmed words, a turn for each run of one reply's consecutive confirmed
+// fragments, and a note (noteRole) of each update the session could not send
+// (Context). Words not confirmed heard, held or unknown or still to be
+// decided, are never in it (K1, D10): a held reply reaches the next session
+// through the meeting's record (voice.Seed.Held).
+func (s *session) Saved() []voice.SeedTurn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]voice.SeedTurn, 0, len(s.saved))
+	for i := range s.saved[:s.seedTurns] {
+		out = append(out, s.saved[i].SeedTurn)
+	}
+	var run *speech // the reply whose confirmed words the last turn holds
+	room := false   // the last turn holds the room's words
+	for _, t := range s.saved[s.seedTurns:] {
+		if f := t.frag; f != nil {
+			if f.outcome != voice.OutcomeConfirmed {
+				run = nil
+				continue
+			}
+			if run == f.owner {
+				out[len(out)-1].Text += " " + f.words
+				continue
+			}
+			out = append(out, voice.SeedTurn{Role: "assistant", Text: f.words, At: f.at})
+			run, room = f.owner, false
+			continue
+		}
+		run = nil
+		if t.Role == "user" && room {
+			out[len(out)-1].Text += " " + t.Text
+			continue
+		}
+		out = append(out, t.SeedTurn)
+		room = t.Role == "user"
+	}
+	return out
+}
+
+// savedTurn is an entry of the saved conversation: a seed's turn, the room's
+// words or a note, or a fragment of the agent's words, which Saved gives
+// once it is confirmed.
+type savedTurn struct {
+	voice.SeedTurn
+	frag *fragment
+}

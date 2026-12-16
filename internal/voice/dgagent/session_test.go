@@ -397,7 +397,8 @@ func TestIdleSessionSendsKeepAlive(t *testing.T) {
 // counting as pending before its answer has ended: Deepgram's AgentAudioDone
 // after the FunctionCallResponse, and the answer's words, which Deepgram may
 // send after it, a sentence at a time. A session closed at the first
-// sentence would lose the second from the held answer.
+// sentence would lose the second from the held answer, which both sentences
+// must reach as one held reply, and not Saved (D10).
 func TestPendingCountsACallUntilItsAnswerAudioEnds(t *testing.T) {
 	o := openWith(t, Config{textSettle: 300 * time.Millisecond}, voice.Start{SessionID: "sess-1", Functions: s1Set})
 	o.conv.HoldAudio(true) // past the exchange's end
@@ -424,11 +425,13 @@ func TestPendingCountsACallUntilItsAnswerAudioEnds(t *testing.T) {
 	o.conn.FunctionCallCancelled("fc_barrier")
 	waitEvent(t, o.conv, voice.Cancelled)
 	pending("after AgentAudioDone, before the answer's words", 1)
+	l := newTalkLog(t, o)
 	o.conn.ConversationText("assistant", "It is in review.")
-	first := waitEvent(t, o.conv, voice.Said)
+	l.until("the answer's first sentence", func() bool { return len(l.said) == 1 })
 	pending("after the answer's first sentence", 1)
 	o.conn.ConversationText("assistant", "PR 84 holds it.")
-	second := waitEvent(t, o.conv, voice.Said)
+	l.until("the answer's second sentence", func() bool { return len(l.said) == 2 })
+	first, second := l.said[0], l.said[1]
 	if first.Speech == 0 || second.Speech != first.Speech {
 		t.Errorf("the answer's sentences are speeches %d and %d, want one", first.Speech, second.Speech)
 	}
@@ -436,10 +439,13 @@ func TestPendingCountsACallUntilItsAnswerAudioEnds(t *testing.T) {
 	if starts := o.speaker.starts(); len(starts) != 0 {
 		t.Errorf("the held answer played: %v", starts)
 	}
-	if !slices.ContainsFunc(o.conv.Saved(), func(turn voice.SeedTurn) bool {
-		return turn.Role == "assistant" && strings.Contains(turn.Text, "It is in review.") && strings.Contains(turn.Text, "PR 84 holds it.")
-	}) {
-		t.Errorf("Saved() = %+v, want the whole held answer", o.conv.Saved())
+	for _, words := range []string{"It is in review.", "PR 84 holds it."} {
+		if got := l.decided(words); got != voice.OutcomeHeld {
+			t.Errorf("the held answer's %q is %s, want held", words, outcomeName(got))
+		}
+	}
+	if savedHolds(o.conv, "It is in review.") {
+		t.Errorf("Saved() = %+v, want no held words", o.conv.Saved())
 	}
 	t.Run("words before AgentAudioDone", func(t *testing.T) {
 		o := openWith(t, Config{textSettle: 100 * time.Millisecond}, voice.Start{SessionID: "sess-1", Functions: s1Set})
@@ -477,22 +483,35 @@ func TestContextGoesInWithUpdatePrompt(t *testing.T) {
 
 // TestHeldAudioIsDroppedAndItsWordsReported fails if the agent's speech
 // plays while its audio is held, or is not reported said, with a speech id,
-// so the loop can hold its words as a result.
+// and decided held, so the loop can hold its words as a result; or if the
+// held words are in Saved, which gives words the room heard alone (D10).
 func TestHeldAudioIsDroppedAndItsWordsReported(t *testing.T) {
 	o := open(t, s1Set...)
+	l := newTalkLog(t, o)
 	o.conv.HoldAudio(true)
 	speak(o.conn, "It ships on Friday.", 100*time.Millisecond, 3000)
-	said := waitEvent(t, o.conv, voice.Said)
-	if said.Speech == 0 || said.Text != "It ships on Friday." {
+	if got := l.decided("It ships on Friday."); got != voice.OutcomeHeld {
+		t.Fatalf("the held words are %s, want held", outcomeName(got))
+	}
+	if said, _ := l.fragment("It ships on Friday."); said.Speech == 0 {
 		t.Fatalf("Said = %+v, want the held words with a speech id", said)
 	}
 	time.Sleep(300 * time.Millisecond)
 	if starts := o.speaker.starts(); len(starts) != 0 {
 		t.Fatalf("held speech played: %v", starts)
 	}
+	if savedHolds(o.conv, "It ships on Friday.") {
+		t.Fatalf("Saved() keeps the held words: %+v", o.conv.Saved())
+	}
 	o.conv.HoldAudio(false)
+	l.through("And now?")
 	speak(o.conn, "Released.", 60*time.Millisecond, 3000)
-	waitEvent(t, o.conv, voice.SpeechStarted)
+	if got := l.decided("Released."); got != voice.OutcomeConfirmed {
+		t.Fatalf("the reply after the hold is %s, want confirmed", outcomeName(got))
+	}
+	if !savedHolds(o.conv, "Released.") {
+		t.Fatalf("Saved() lost the reply the room heard: %+v", o.conv.Saved())
+	}
 }
 
 // TestHoldingCutsTheSpeechPlaying fails if HoldAudio(true) leaves the
@@ -513,106 +532,63 @@ func TestHoldingCutsTheSpeechPlaying(t *testing.T) {
 	}
 }
 
-// TestAnActsHoldDropsTheAgentsWords fails if, while an act's hold lasts
-// (HoldAudioMode with discard), the agent's words are reported or saved; if
-// the reply the hold cut is not reported uncertain, nor the words that go on
-// with it after the hold; or if the answer to a call after the hold is
-// uncertain. A plain hold still reports the words
-// (TestHeldAudioIsDroppedAndItsWordsReported).
-func TestAnActsHoldDropsTheAgentsWords(t *testing.T) {
+// TestAnActsHoldMakesEveryReplyItMeetsUnknown fails if, once an act's hold
+// begins (HoldAudioMode with discard), the reply it cut, the words that reply
+// sends during the hold and after it, or a reply that begins while the hold
+// lasts are anything but unknown, or are in Saved; or if a reply after the
+// call's answer, which the room hears whole, is not confirmed. A plain hold
+// holds the words instead (TestHeldAudioIsDroppedAndItsWordsReported).
+func TestAnActsHoldMakesEveryReplyItMeetsUnknown(t *testing.T) {
 	o := open(t, s1Set...)
+	l := newTalkLog(t, o)
 	mode, ok := o.conv.(voice.AudioHoldMode)
 	if !ok {
 		t.Fatal("the session has no hold mode for an act's hold")
 	}
 	o.conn.ConversationText("assistant", "Here is a long answer.")
 	o.conn.Audio(tone(2*time.Second, 3000))
-	started := waitEvent(t, o.conv, voice.SpeechStarted)
+	l.until("the reply to start", func() bool { return l.count(voice.SpeechStarted) > 0 })
 	mode.HoldAudioMode(true, true)
-	if e := waitEvent(t, o.conv, voice.SpeechUncertain); e.Speech != started.Speech {
-		t.Fatalf("SpeechUncertain = %+v, want the cut reply %d", e, started.Speech)
+	started, _ := l.fragment("Here is a long answer.")
+	if got := replyOutcome(o, started.Speech); got != voice.OutcomeUnknown {
+		t.Fatalf("the cut reply is %s once HoldAudioMode returned, want unknown", outcomeName(got))
+	}
+	if got := l.decided("Here is a long answer."); got != voice.OutcomeUnknown {
+		t.Fatalf("the cut reply's words are %s, want unknown", outcomeName(got))
 	}
 	o.conn.ConversationText("assistant", "I will write that.")
 	o.conn.Audio(tone(200*time.Millisecond, 3000))
-	// The session answers a function it was not given at once, after what
-	// came before it.
-	o.conn.FunctionCallRequest(dgagenttest.Call{ID: "fc_barrier", Name: "not_declared", Arguments: `{}`, ClientSide: true})
-	o.conn.ExpectResponse(t)
-	noEvent(t, o.conv, voice.Said, 200*time.Millisecond)
-
+	o.conn.AgentAudioDone()
+	l.barrier()
+	if got := l.outcomeOf("I will write that."); got != voice.OutcomeUnknown {
+		t.Fatalf("the cut reply's words during the hold are %s, want unknown", outcomeName(got))
+	}
+	l.through("Another question?")
+	n := len(o.speaker.starts())
+	speak(o.conn, "A reply begun in the hold.", 100*time.Millisecond, 2500)
+	if got := l.decided("A reply begun in the hold."); got != voice.OutcomeUnknown {
+		t.Fatalf("a reply begun in the hold is %s, want unknown", outcomeName(got))
+	}
 	mode.HoldAudioMode(false, false)
 	o.conn.ConversationText("assistant", "It is done.")
-	if e := waitEvent(t, o.conv, voice.Said); !e.Uncertain || e.Speech == started.Speech || e.Text != "It is done." {
-		t.Fatalf("Said after the hold = %+v, want the held reply's rest, uncertain, on a speech of its own", e)
+	if got := l.decided("It is done."); got != voice.OutcomeUnknown {
+		t.Fatalf("the words of the reply begun in the hold, after it, are %s, want unknown", outcomeName(got))
 	}
-	o.conn.FunctionCallRequest(dgagenttest.Call{ID: "fc_1", Name: "dispatch_read", Arguments: `{}`, ClientSide: true})
-	waitEvent(t, o.conv, voice.Call)
-	if err := o.conv.Answer(t.Context(), "fc_1", tools.Result{Output: `{}`}); err != nil {
-		t.Fatal(err)
+	if got := len(o.speaker.starts()); got != n {
+		t.Fatalf("the reply begun in the hold began %d speeches", got-n)
 	}
-	o.conn.ExpectResponse(t)
+	answerCall(t, o, "fc_1")
 	speak(o.conn, "It ships on Friday.", 60*time.Millisecond, 2000)
-	if e := waitEvent(t, o.conv, voice.Said); e.Uncertain || e.Text != "It ships on Friday." {
-		t.Fatalf("the answer's Said = %+v, want it certain", e)
+	if got := l.decided("It ships on Friday."); got != voice.OutcomeConfirmed {
+		t.Fatalf("the answer after the hold is %s, want confirmed", outcomeName(got))
 	}
-	for _, turn := range o.conv.Saved() {
-		if strings.Contains(turn.Text, "I will write that.") || strings.Contains(turn.Text, "It is done.") {
-			t.Fatalf("Saved() keeps words the room did not hear: %+v", o.conv.Saved())
+	for _, words := range []string{"Here is a long answer.", "I will write that.", "A reply begun in the hold.", "It is done."} {
+		if savedHolds(o.conv, words) {
+			t.Fatalf("Saved() keeps %q, which the room did not hear: %+v", words, o.conv.Saved())
 		}
 	}
-}
-
-// TestAnActsCutStaysUncertainAfterItsAudioDone fails if the words of a reply
-// an act's hold cut, which come once the hold has ended, are reported
-// certain or saved, when they come after the reply's AgentAudioDone as when
-// they come before it; or if the room's next reply, after its turn, is not
-// a certain reply of its own. The words before AgentAudioDone are the
-// control, which passed at 2dc8d02b (Sol's review of PR #270, finding 1).
-func TestAnActsCutStaysUncertainAfterItsAudioDone(t *testing.T) {
-	for _, done := range []bool{false, true} {
-		name := "words before AgentAudioDone"
-		if done {
-			name = "AgentAudioDone before the words"
-		}
-		t.Run(name, func(t *testing.T) {
-			o := open(t, s1Set...)
-			mode := o.conv.(voice.AudioHoldMode)
-			o.conn.ConversationText("assistant", "The answer begins.")
-			waitEvent(t, o.conv, voice.Said)
-			o.conn.Audio(tone(2*time.Second, 3000))
-			waitEvent(t, o.conv, voice.SpeechStarted)
-			mode.HoldAudioMode(true, true)
-			waitEvent(t, o.conv, voice.SpeechUncertain)
-			if done {
-				o.conn.AgentAudioDone()
-			}
-			wireBarrier(t, o)
-			mode.HoldAudioMode(false, false)
-			o.conn.ConversationText("assistant", "The withheld remainder.")
-			rest := waitEvent(t, o.conv, voice.Said)
-			if !rest.Uncertain {
-				t.Fatalf("the cut reply's rest = %+v, want it uncertain", rest)
-			}
-			if !done {
-				o.conn.AgentAudioDone()
-			}
-			for _, turn := range o.conv.Saved() {
-				if strings.Contains(turn.Text, "The withheld remainder.") {
-					t.Fatalf("Saved() keeps the cut reply's rest: %+v", o.conv.Saved())
-				}
-			}
-			o.conn.ConversationText("user", "And next?")
-			waitEvent(t, o.conv, voice.Heard)
-			o.conn.ConversationText("assistant", "The next reply.")
-			next := waitEvent(t, o.conv, voice.Said)
-			if next.Uncertain || next.Speech == rest.Speech || next.Text != "The next reply." {
-				t.Fatalf("the next reply's Said = %+v, want it certain on a speech of its own", next)
-			}
-			o.conn.Audio(tone(60*time.Millisecond, 2000))
-			if e := waitEvent(t, o.conv, voice.SpeechStarted); e.Speech != next.Speech {
-				t.Fatalf("SpeechStarted = %+v, want the next reply %d", e, next.Speech)
-			}
-		})
+	if !savedHolds(o.conv, "It ships on Friday.") {
+		t.Fatalf("Saved() lost the answer the room heard: %+v", o.conv.Saved())
 	}
 }
 
@@ -625,67 +601,6 @@ func answerCall(t *testing.T, o *opened, id string) {
 		t.Fatal(err)
 	}
 	o.conn.ExpectResponse(t)
-}
-
-// TestAnActsCutLeavesTheNextSessionsSeed fails if the words of a reply an
-// act's hold cut stay in Saved, and so in the next session's History as
-// words the room heard; or if the cut takes out words the room heard, or a
-// result the loop held, which Saved joins with the cut reply's words in one
-// turn of the agent's. The reply played whole is the control: its words
-// stay (Sol's review of PR #270, finding 2; GPT-Live's
-// TestActHoldMarksInterruptedSpeechUncertainAndForgetsItsHistory).
-func TestAnActsCutLeavesTheNextSessionsSeed(t *testing.T) {
-	const heard, held, cut = "Let me check.", "It is in review.", "The requested deployment has definitely completed."
-	for _, cutting := range []bool{false, true} {
-		name := "played whole"
-		if cutting {
-			name = "cut by an act"
-		}
-		t.Run(name, func(t *testing.T) {
-			o := open(t, s1Set...)
-			speak(o.conn, heard, 60*time.Millisecond, 2000)
-			waitEvent(t, o.conv, voice.SpeechEnded)
-			// An answer the loop holds: a result the room has not heard.
-			o.conv.HoldAudio(true)
-			answerCall(t, o, "fc_held")
-			speak(o.conn, held, 60*time.Millisecond, 2000)
-			waitEvent(t, o.conv, voice.Said)
-			o.conv.HoldAudio(false)
-			answerCall(t, o, "fc_cut")
-			o.conn.ConversationText("assistant", cut)
-			said := waitEvent(t, o.conv, voice.Said)
-			d := 60 * time.Millisecond
-			if cutting {
-				d = 2 * time.Second
-			}
-			o.conn.Audio(tone(d, 3000))
-			if e := waitEvent(t, o.conv, voice.SpeechStarted); e.Speech != said.Speech {
-				t.Fatalf("SpeechStarted = %+v, want the reply %d", e, said.Speech)
-			}
-			if cutting {
-				o.conv.(voice.AudioHoldMode).HoldAudioMode(true, true)
-				if e := waitEvent(t, o.conv, voice.SpeechUncertain); e.Speech != said.Speech {
-					t.Fatalf("SpeechUncertain = %+v, want the cut reply %d", e, said.Speech)
-				}
-			} else {
-				waitEvent(t, o.conv, voice.SpeechEnded)
-				o.conn.AgentAudioDone()
-				wireBarrier(t, o)
-			}
-			saved := o.conv.Saved()
-			next := openWith(t, Config{}, voice.Start{SessionID: "next-seed", Seed: voice.Seed{Turns: saved}})
-			var history strings.Builder
-			for _, m := range next.settings.Agent.Context.Messages {
-				history.WriteString(m.Content + "\n")
-			}
-			if !strings.Contains(history.String(), heard) || !strings.Contains(history.String(), held) {
-				t.Fatalf("the next session's History lost words the room heard or a held result: %+v", saved)
-			}
-			if strings.Contains(history.String(), cut) == cutting {
-				t.Fatalf("cut=%v, and the next session's History holds the reply: %v; Saved() = %+v", cutting, !cutting, saved)
-			}
-		})
-	}
 }
 
 // TestRepliesPlayInWireOrder fails if the agent's replies, each after a turn
@@ -771,17 +686,18 @@ func TestUserTurnIsHeard(t *testing.T) {
 }
 
 // TestSavedHoldsTheConversation fails if Saved does not give the next
-// session the seed's turns and what this one heard and said, a turn of each
-// role at a time.
+// session the seed's turns and what this one heard and said, a turn for each
+// run of the room's words and of one reply's confirmed words.
 func TestSavedHoldsTheConversation(t *testing.T) {
 	at := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
 	o := openWith(t, Config{}, voice.Start{SessionID: "sess-1", Seed: voice.Seed{Turns: []voice.SeedTurn{{Role: "user", Text: "SEED turn.", At: at}}}})
-	o.conn.ConversationText("user", "What is happening?")
-	waitEvent(t, o.conv, voice.Heard)
+	l := newTalkLog(t, o)
+	l.through("What is happening?")
 	speak(o.conn, "It is in review.", 60*time.Millisecond, 3000)
 	o.conn.ConversationText("assistant", "PR 84 holds it.")
-	waitEvent(t, o.conv, voice.Said)
-	waitEvent(t, o.conv, voice.Said)
+	if got := l.decided("PR 84 holds it."); got != voice.OutcomeConfirmed {
+		t.Fatalf("the reply's late words are %s, want confirmed", outcomeName(got))
+	}
 	var got []string
 	for _, turn := range o.conv.Saved() {
 		got = append(got, turn.Role+": "+turn.Text)
