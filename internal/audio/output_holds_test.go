@@ -64,7 +64,7 @@ func TestHoldsEndsWhenACancelOfItsInputDropsItsQueue(t *testing.T) {
 			}
 			if p.Holds() {
 				o.mu.Lock()
-				pending, runs := p.pending, len(p.runs)
+				pending, runs := p.pending, p.nruns
 				o.mu.Unlock()
 				t.Errorf("the playback is held after its queue was dropped and the stream moved past the history (pending %d, %d runs)", pending, runs)
 			}
@@ -143,7 +143,7 @@ func TestHoldsEndsWithTheStream(t *testing.T) {
 					t.Fatal("control: the stream reached no first write")
 				}
 				out.mu.Lock()
-				pending, runs := p.pending, len(p.runs)
+				pending, runs := p.pending, p.nruns
 				out.mu.Unlock()
 				if holds := p.Holds(); !holds || runs == 0 || (tc.samples > 240) != (pending > 0) {
 					t.Fatalf("control: before the end, Holds %v, pending %d, %d runs", holds, pending, runs)

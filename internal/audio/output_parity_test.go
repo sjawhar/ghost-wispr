@@ -8,6 +8,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -113,6 +115,87 @@ func mixSpeechOwned(pcm []byte, owner func(sample int) int) (out []int16, contri
 		contrib = append(contrib, in.contrib...)
 	}
 	return out, contrib
+}
+
+// TestTheMixerAllocatesNothingAsOwnersComeAndGo fails if mixing a frame
+// allocates once a playback's audio has gaps, or two playbacks' samples take
+// turns faster in the resampler's filter than before: the room #285 added
+// for whose audio is where (a playback's runs, the filter's record) must not
+// grow on the mixer's goroutine. TestCallInputMixesWithoutAllocating found
+// a playback's runs growing when, on a loaded host, a gap opened in the
+// voice's audio. Until the mixer is warm, p and q take turns every 2
+// samples, with no gap, which sizes the queue's and the filter tail's room
+// (segments, tails); then each frame starts with 64 samples that take turns
+// every sample, as many as the filter holds, and every other frame is
+// silent.
+func TestTheMixerAllocatesNothingAsOwnersComeAndGo(t *testing.T) {
+	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
+	runtime.MemProfileRate = 1
+	o := &Output{inputs: map[string]*outputInput{}, wake: make(chan struct{}, 1), eventWake: make(chan struct{}, 1)}
+	o.startStream()
+	ps := []*Playback{o.Begin(InputVoice, "p"), o.Begin(InputVoice, "q")}
+	in := ps[0].in
+	in.setRate(24000)
+	tone := pcm16Bytes(ovfSpeech(240, 1, 6000, 24000))
+	frame, sum := make([]int16, 480), make([]float32, 480)
+	// mix pushes 10 ms of the tone, the first turns samples taking turns
+	// every turn samples between p and q, the rest p's, unless gap, and
+	// mixes one frame.
+	mix := func(turns, turn int, gap bool) {
+		for k := 0; !gap && k < 240; k += turn {
+			if k >= turns {
+				in.push(ps[0], tone[2*k:], 1, 240-k)
+				break
+			}
+			in.push(ps[k/turn%2], tone[2*k:2*(k+turn)], 1, turn)
+		}
+		o.mixFrame(frame, sum, 48000, 4800, time.Time{})
+	}
+	for range 50 {
+		mix(240, 2, false)
+	}
+	before := mixerAllocations()
+	for i := range 100 {
+		mix(in.rs.taps, 1, i%2 == 1)
+	}
+	var sites []string
+	for site, n := range mixerAllocations() {
+		if d := n - before[site]; d > 0 {
+			sites = append(sites, fmt.Sprintf("%d at %s", d, site))
+		}
+	}
+	if len(sites) > 0 {
+		t.Errorf("mixing 100 frames allocated: %q", sites)
+	}
+	if ps[0].nruns < 2 {
+		t.Errorf("control: p has %d runs in the history, want the gaps to have split it", ps[0].nruns)
+	}
+}
+
+// mixerAllocations counts, by the memory profile, the objects allocated so
+// far in a call of Output.mixFrame, by the line that allocated them and the
+// lines that called it, up to mixFrame.
+func mixerAllocations() map[string]int64 {
+	runtime.GC()
+	runtime.GC() // the profile can be two collections old
+	n, _ := runtime.MemProfile(nil, true)
+	recs := make([]runtime.MemProfileRecord, n+64)
+	n, _ = runtime.MemProfile(recs, true)
+	counts := map[string]int64{}
+	for i := range recs[:n] {
+		var site []string
+		frames := runtime.CallersFrames(recs[i].Stack())
+		for more := true; more; {
+			var f runtime.Frame
+			f, more = frames.Next()
+			site = append(site, fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line))
+			if strings.HasSuffix(f.Function, ".(*Output).mixFrame") {
+				counts[strings.Join(site, " < ")] += recs[i].AllocObjects
+				break
+			}
+		}
+	}
+	return counts
 }
 
 // BenchmarkMixSpeech is the mixer's cost for one 10 ms frame of Wispr's

@@ -586,14 +586,22 @@ type Playback struct {
 	markFloor       int64
 	dropped         int64
 	unlanding       int64 // scratch of dropLanded
-	// cut says CancelPlaybacks ended it. runs are the stream positions its
-	// audio reached on the stream that began at frame runStream
-	// (streamFrom), its filter's response included, oldest first, those the
-	// history has let go of dropped (reach).
+	// cut says CancelPlaybacks ended it. runs[:nruns] are the stream
+	// positions its audio reached on the stream that began at frame
+	// runStream (streamFrom), its filter's response included, oldest first,
+	// those the history has let go of dropped (reach). They have a fixed
+	// room, so that the mixer allocates none: past it, a new run joins the
+	// last one, the gap between them included, which only has a reader look
+	// at a few positions that do not name the playback.
 	cut       bool
 	runStream uint64
-	runs      []posRun
+	runs      [playbackRuns]posRun
+	nruns     int
 }
+
+// playbackRuns is the room for a playback's runs: a gap in its audio within
+// the history starts a run, and its audio meets few in 100 ms.
+const playbackRuns = 8
 
 // posRun is the stream positions [from, to).
 type posRun struct {
@@ -1068,7 +1076,7 @@ func (o *Output) eachHistoryPosition(in *outputInput, p *Playback, fn func(i int
 	if h == 0 || p.in != in || p.runStream != o.streamFrom {
 		return
 	}
-	for _, r := range p.runs {
+	for _, r := range p.runs[:p.nruns] {
 		for x := max(r.from, o.pos-h); x < min(r.to, o.pos); x++ {
 			i := (int64(in.histPos) - (o.pos - x)) % h
 			if i < 0 {
@@ -1505,12 +1513,18 @@ func (in *outputInput) render(rate int, pos int64, stream uint64, keep int64) {
 }
 
 // resetFilter returns the resampler to silence, with its record of whose
-// samples it holds (window). The caller holds the Output's mu.
+// samples it holds (window). That record has room for every run the filter
+// can hold, one a sample, and the one filled adds before the oldest leaves,
+// so that the mixer allocates none for it once the rate is set. The caller
+// holds the Output's mu.
 func (in *outputInput) resetFilter() {
 	in.rs.reset()
 	clear(in.window)
 	in.window = in.window[:0]
 	if !in.rs.bypass() {
+		if cap(in.window) < in.rs.taps+1 {
+			in.window = make([]windowRun, 0, in.rs.taps+1)
+		}
 		in.window = append(in.window, windowRun{n: in.rs.taps})
 	}
 }
@@ -1581,18 +1595,23 @@ func (in *outputInput) ownParts(own *posOwners, y float32, stream uint64, x, kee
 // the first position the history holds. The caller holds the Output's mu.
 func (p *Playback) reach(stream uint64, x, keep int64) {
 	if p.runStream != stream {
-		p.runStream = stream
-		p.runs = p.runs[:0]
+		p.runStream, p.nruns = stream, 0
 	}
-	if k := len(p.runs); k > 0 && x <= p.runs[k-1].to {
-		p.runs[k-1].to = max(p.runs[k-1].to, x+1)
+	runs := p.runs[:p.nruns]
+	if k := len(runs); k > 0 && x <= runs[k-1].to {
+		runs[k-1].to = max(runs[k-1].to, x+1)
 		return
 	}
 	gone := 0
-	for gone < len(p.runs) && p.runs[gone].to <= keep {
+	for gone < len(runs) && runs[gone].to <= keep {
 		gone++
 	}
-	p.runs = append(p.runs[:copy(p.runs, p.runs[gone:])], posRun{from: x, to: x + 1})
+	k := copy(p.runs[:], runs[gone:])
+	if k == len(p.runs) {
+		p.runs[k-1].to, p.nruns = x+1, k
+		return
+	}
+	p.runs[k], p.nruns = posRun{from: x, to: x + 1}, k+1
 }
 
 // land counts one queued sample of pb, at the input's rate, at landed[j],
