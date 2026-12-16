@@ -329,6 +329,7 @@ func TestSupervisorTheExchangeTakesTheSessionThatStartedAfterItOpened(t *testing
 			return r.s.ex != nil && slices.ContainsFunc(r.s.ex.unsent, func(e timingEvent) bool { return e.event == "wake_chime_queued" })
 		})
 		return r, func() []string {
+			r.s.journal.flush(t)
 			mu.Lock()
 			defer mu.Unlock()
 			return slices.Clone(logs)

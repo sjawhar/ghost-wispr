@@ -848,6 +848,7 @@ type loopRig struct {
 	lines    []timingLine
 	notes    []string
 	logs     []string
+	holdLog  func(line string) // set by change: called with each log line as it is written
 	speechMu sync.Mutex
 	speeches []audio.SpeechEvent
 }
@@ -907,12 +908,19 @@ func (r *loopRig) timing(event, sessionID string, at monoclock.Stamp, kv ...any)
 }
 
 func (r *loopRig) logf(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	if r.holdLog != nil {
+		r.holdLog(line)
+	}
 	r.mu.Lock()
-	r.logs = append(r.logs, fmt.Sprintf(format, args...))
+	r.logs = append(r.logs, line)
 	r.mu.Unlock()
 }
 
+// timingLines is every timing line so far, once the loop's journal has
+// written them.
 func (r *loopRig) timingLines() []timingLine {
+	r.l.journal.flush(r.t)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.lines)
@@ -956,7 +964,9 @@ func (r *loopRig) notesNow() []string {
 	return slices.Clone(r.notes)
 }
 
+// logsNow is every log line so far, once the loop's journal has written them.
 func (r *loopRig) logsNow() []string {
+	r.l.journal.flush(r.t)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.logs)

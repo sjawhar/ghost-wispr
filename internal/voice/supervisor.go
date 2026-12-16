@@ -295,15 +295,17 @@ type SupervisorConfig struct {
 // for it (WithFloor). Holders' answers wait for a red light and a free floor,
 // or for a person's "Wispr, go ahead" (R7).
 //
-// Its methods never block on a voice, the Concierge or the speaker: those run
-// in goroutines, so a capture pause and the transcript reader are never held.
+// Its methods never block on a voice, the Concierge, the speaker or the
+// journal: those run in goroutines, so a capture pause and the transcript
+// reader are never held.
 type Supervisor struct {
-	cfg    SupervisorConfig
-	wake   *transcript.Detector
-	ctx    context.Context
-	cancel context.CancelFunc
-	notes  chan [2]string
-	logf   func(string, ...any)
+	cfg     SupervisorConfig
+	wake    *transcript.Detector
+	ctx     context.Context
+	cancel  context.CancelFunc
+	notes   chan [2]string
+	logf    func(string, ...any) // queues on journal
+	journal *journal             // writes logf's lines and the timing lines
 
 	unlisten func()
 	unhear   func() // stops onAudible
@@ -700,15 +702,17 @@ func NewSupervisor(c *SupervisorConfig) *Supervisor {
 	ctx, cancel := context.WithCancel(context.Background())
 	floor := make(chan struct{})
 	close(floor)
+	j := newJournal(logf)
 	s := &Supervisor{
-		cfg:    cfg,
-		wake:   transcript.New(cfg.WakePhrases),
-		ctx:    ctx,
-		cancel: cancel,
-		notes:  make(chan [2]string, 64),
-		logf:   logf,
-		floor:  floor,
-		idle:   make(chan struct{}),
+		cfg:     cfg,
+		wake:    transcript.New(cfg.WakePhrases),
+		ctx:     ctx,
+		cancel:  cancel,
+		notes:   make(chan [2]string, 64),
+		logf:    j.printf,
+		journal: j,
+		floor:   floor,
+		idle:    make(chan struct{}),
 	}
 	s.unlisten = cfg.Speaker.OnSpeech(func(e audio.SpeechEvent) { s.onSpeech(&e) })
 	s.unhear = func() {}
@@ -720,11 +724,13 @@ func NewSupervisor(c *SupervisorConfig) *Supervisor {
 	return s
 }
 
-// closeWait bounds how long Close waits for the Supervisor's goroutines.
+// closeWait bounds how long Close waits for the Supervisor's goroutines and
+// its journal, together.
 const closeWait = 2 * time.Second
 
 // Close stops every exchange, as shutdown does, and the Supervisor with it.
-// It waits, up to closeWait, for every goroutine it started to return.
+// It waits, up to closeWait in all, for every goroutine it started to return
+// and then for its journal to write what it holds.
 func (s *Supervisor) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -742,11 +748,14 @@ func (s *Supervisor) Close() {
 	s.closing = true
 	s.idleIfDoneLocked()
 	s.spawnMu.Unlock()
+	deadline := time.Now().Add(closeWait)
 	select {
 	case <-s.idle:
 	case <-time.After(closeWait):
-		s.logf("voice: a goroutine of the voice did not return within %v of shutdown", closeWait)
+		// Posted, not written: Close calls no log, and waits for nothing more.
+		s.journal.post("voice: a goroutine of the voice did not return within %v of shutdown", closeWait)
 	}
+	s.journal.close(time.Until(deadline))
 }
 
 // spawn runs f on a goroutine that Close waits for, unless Close already
@@ -877,10 +886,12 @@ func (s *Supervisor) soundLocked(pcm []byte, event, sessionID, timingSession str
 }
 
 // timing reports a timing event, for the acceptance driver. Each names the
-// recording session it belongs to; "" only while none has started.
+// recording session it belongs to; "" only while none has started. Its line
+// holds its own times, so the journal may write it later.
 func (s *Supervisor) timing(event, sessionID string, at monoclock.Stamp, kv ...any) {
-	if s.cfg.Timing != nil {
-		s.cfg.Timing(event, sessionID, at, kv...)
+	if timing := s.cfg.Timing; timing != nil {
+		kv = slices.Clone(kv)
+		s.journal.write(func() { timing(event, sessionID, at, kv...) })
 	}
 }
 

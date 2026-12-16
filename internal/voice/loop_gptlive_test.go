@@ -552,6 +552,7 @@ func (r *liveRig) cancelledSpeech() bool {
 }
 
 func (r *liveRig) timing() []string {
+	r.l.FlushJournal(r.t)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.lines)
