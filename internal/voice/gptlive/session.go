@@ -230,7 +230,7 @@ type session struct {
 	discardHeld   bool
 	uncertain     bool          // act-suppressed output may arrive until the next wake
 	playbackReady bool          // first HoldAudio installs the loop's playback state
-	ready         chan struct{} // closed once playbackReady: a speech's play loop waits for it
+	ready         chan struct{} // closed once the first HoldAudio's state is in force: a speech's play loop waits for it
 	resampler     resampler
 	// seg is the primary stream and its speeches (D1); segID is the id of
 	// the speech it has open, held or not. While audio plays, the open
@@ -1699,7 +1699,10 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 	}
 	if !wasReady {
 		s.playbackReady = true
-		close(s.ready)
+		// Playback is ready once the hold or release is in force, still under
+		// mu: a play loop the startup gate kept waiting wakes to find a speech
+		// the hold cut already stopped, and writes none of it.
+		defer close(s.ready)
 	}
 	s.holdAudio = hold
 	active := s.current
