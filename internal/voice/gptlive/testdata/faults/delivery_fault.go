@@ -28,6 +28,7 @@ import (
 //	all_unknown      makes every word unknown
 //	best_of_words    gives a fragment the best outcome of its words, not the worst (D19)
 //	fixed_window     #274's rule before D18: [start_ms + 600, end_ms + 2000], no anchor, G-b or H2
+//	gap_keeps_anchor places a watched gap's new run by anchorLocked, which keeps the anchor for the run's words (#274 at 45645ae6)
 var deliveryFault = os.Getenv("GPTLIVE_DELIVERY_FAULT")
 
 // arrivalHolds is the hold in force when each word's text arrived
@@ -79,8 +80,9 @@ func (s *session) decideDeliveryLocked() {
 	s.trimDeliveryLocked(keep)
 }
 
-// midAnswerGap, watchGapLocked, gapTextLocked, placeRunLocked, anchorLocked
-// and reportGapLocked are delivery.go's, unchanged: no fault touches them.
+// midAnswerGap, watchGapLocked, gapTextLocked, placeRunLocked, anchorLocked,
+// readAnchorLocked and reportGapLocked are delivery.go's, unchanged but for
+// gap_keeps_anchor.
 type midAnswerGap struct {
 	from, to   int64
 	fragment   string
@@ -90,7 +92,7 @@ type midAnswerGap struct {
 }
 
 func (s *session) watchGapLocked(start int64) {
-	if s.lastLoudEnd == 0 || s.gapWatch != nil || len(s.arrivals) == 0 {
+	if s.noGapCount || s.lastLoudEnd == 0 || s.gapWatch != nil || len(s.arrivals) == 0 {
 		return
 	}
 	from := max(s.lastLoudEnd, s.arrivals[len(s.arrivals)-1])
@@ -112,9 +114,12 @@ func (s *session) watchGapLocked(start int64) {
 	s.gapWatch = g
 }
 
-func (s *session) gapTextLocked() {
+func (s *session) gapTextLocked(j int) {
 	g := s.gapWatch
 	if g == nil || g.run >= 0 {
+		return
+	}
+	if f := &s.frags[j]; f.StartMS == nil || f.EndMS == nil {
 		return
 	}
 	r := len(s.runs) - 1
@@ -122,15 +127,16 @@ func (s *session) gapTextLocked() {
 		s.gapWatch = nil
 		return
 	}
-	if s.frags[s.runs[r].First].StartMS == nil {
-		return
-	}
 	g.run, g.resumedEnd = s.runs[r].First, s.lastLoudEnd
 	s.placeRunLocked(g, s.seg.n)
 }
 
 func (s *session) placeRunLocked(g *midAnswerGap, n int64) {
-	anchor, decided, lost := s.anchorLocked(g.run, n)
+	read := s.readAnchorLocked
+	if deliveryFault == "gap_keeps_anchor" {
+		read = s.anchorLocked
+	}
+	anchor, decided, lost := read(g.run, n)
 	if !decided && !lost {
 		return
 	}
@@ -147,18 +153,25 @@ func (s *session) anchorLocked(first int, n int64) (anchor Anchored, decided, lo
 	if anchor, known := s.anchors[first]; known {
 		return anchor, true, false
 	}
+	if anchor, decided, lost = s.readAnchorLocked(first, n); decided {
+		if s.anchors == nil {
+			s.anchors = make(map[int]Anchored)
+		}
+		s.anchors[first] = anchor
+	}
+	return anchor, decided, lost
+}
+
+func (s *session) readAnchorLocked(first int, n int64) (anchor Anchored, decided, lost bool) {
+	if anchor, known := s.anchors[first]; known {
+		return anchor, true, false
+	}
 	rule := &DeliveryRule
 	if s.keptFrom > 0 && s.frags[first].N-rule.QuietBeforeMS*perMS < s.keptFrom {
 		return Anchored{}, false, true
 	}
-	if anchor, decided = rule.Anchor(&s.frags[first], s.loud, n); !decided {
-		return Anchored{}, false, false
-	}
-	if s.anchors == nil {
-		s.anchors = make(map[int]Anchored)
-	}
-	s.anchors[first] = anchor
-	return anchor, true, false
+	anchor, decided = rule.Anchor(&s.frags[first], s.loud, n)
+	return anchor, decided, false
 }
 
 func (s *session) reportGapLocked(g *midAnswerGap) {

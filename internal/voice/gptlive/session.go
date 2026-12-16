@@ -290,10 +290,10 @@ type session struct {
 	// The session's transcript (D18, D19): every output transcript fragment
 	// from the first, the K1 fragment each is, the words TranscriptWords
 	// rebuilds from them and each word's decision, the words each fragment
-	// holds, the runs and their decided anchors (by first fragment), the
-	// lettered fragments' arrivals, and the index of the timeline's reset
-	// (-1 for none). Runs and words read the transcript from its start, as
-	// the timeline instrument does.
+	// holds, the runs and the anchors their words decided (by first
+	// fragment), the lettered fragments' arrivals, and the index of the
+	// timeline's reset (-1 for none). Runs and words read the transcript
+	// from its start, as the timeline instrument does.
 	frags      []Fragment
 	words      []Word
 	wordStates []wordState
@@ -311,9 +311,12 @@ type session struct {
 	guardAfter int64
 	// lastLoudEnd is the end of the stream's last loud frame (0 before
 	// any); gapWatch is a mid-answer gap whose resumed audio is under
-	// watch (watchGapLocked), nil for none.
+	// watch (watchGapLocked), nil for none. noGapCount removes the count of
+	// mid-answer gaps: no gap is watched, so none of its code runs (a test
+	// compares the words' outcomes with and without it).
 	lastLoudEnd      int64
 	gapWatch         *midAnswerGap
+	noGapCount       bool
 	delivery         []*deliveryFragment
 	deliveryKeys     map[string]struct{}
 	pendingDelivery  map[*deliveryFragment]struct{}
@@ -1159,7 +1162,7 @@ func (s *session) addTranscriptLocked(fragment Fragment, f *deliveryFragment) {
 		}
 	}
 	if fragment.Lettered() {
-		s.gapTextLocked()
+		s.gapTextLocked(f.index)
 	}
 }
 
