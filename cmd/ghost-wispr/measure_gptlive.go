@@ -45,6 +45,14 @@ const (
 	timelineLoudPeak = 1000
 	timelineFrame    = 20 * timelineRate / 1000
 	timelineZ        = 2 * timelineRate
+	// timelineSilentPeak is the most a sample of a silent frame reaches: a measured word's audio
+	// is Deepgram's span less the silent frames at its ends (timelineTrimmed). GPT-Live's padding
+	// is digital silence: the D23b rerun of 2026-12-15 gave exact zeros after its answers and at
+	// the end of "cup"'s and "bandsaw"'s padded spans. Its pauses inside a speech are not: the
+	// frames in the middle of its gaps of 100 ms to 2 s peaked at 55 (median), 195 (90th
+	// percentile) and 852 (99th), as high as a quiet last sound of a word, so nothing but exact
+	// zero tells silence from speech.
+	timelineSilentPeak = 0
 	// timelineDeltaSamples is every audio delta of GPT-Live's primary connection: 100 ms.
 	// -score cuts a kept primary.pcm into deltas of it.
 	timelineDeltaSamples = timelineRate / 10
@@ -127,8 +135,9 @@ const (
 // recorder's Deepgram host and key, for its word times (deepgram-regions.json). A word is
 // measured only when its text occurs once in its session's transcript, rebuilt across its
 // deltas, and once in Deepgram's words for the session (timelineUniquePairs); no other word
-// decides anything. A measured word's audio is Deepgram's span trimmed to the loud frames inside
-// it (timelineTrimmed), and a word with none is not measured. Each measured word gets its window
+// decides anything. A measured word's audio is Deepgram's span less the silent frames at its ends
+// (timelineTrimmed), a span of silence is not measured, and a word whose audio is only the edge
+// of a neighbouring word's is unknown (timelineOnlyNeighbours). Each measured word gets its window
 // and its outcome from the rule's own functions (internal/voice/gptlive/window.go), the ones the
 // session runs, on its session's own stream, and windows.jsonl holds them. -score scores a kept
 // directory again, with no session, no status read and no paused recorder: it asks Deepgram only
@@ -1005,12 +1014,14 @@ func (p *timelinePlay) events(ctx context.Context, conv voice.Conversation, stde
 }
 
 // timelineDelta is one output audio delta: its first sample's index on the primary stream, its
-// length, which of its 20 ms frames (from its start) are loud, and the offset of its first frame
-// that holds a nonzero sample (-1 for none).
+// length, which of its 20 ms frames (from its start) are loud and which hold sound (any sample
+// past timelineSilentPeak), and the offset of its first frame that holds a nonzero sample (-1 for
+// none).
 type timelineDelta struct {
 	start   int64
 	samples int
 	loud    []bool
+	sound   []bool
 	voiced  int
 }
 
@@ -1019,15 +1030,16 @@ func timelineDeltaOf(start int64, pcm []byte) timelineDelta {
 	d := timelineDelta{start: start, samples: len(pcm) / 2, voiced: -1}
 	for off := 0; off < d.samples; off += timelineFrame {
 		end := min(off+timelineFrame, d.samples)
-		loud := false
+		loud, sound := false, false
 		for i := off; i < end; i++ {
 			v := int16(binary.LittleEndian.Uint16(pcm[2*i:]))
 			if v != 0 && d.voiced < 0 {
 				d.voiced = off
 			}
 			loud = loud || v >= timelineLoudPeak || v <= -timelineLoudPeak
+			sound = sound || v > timelineSilentPeak || v < -timelineSilentPeak
 		}
-		d.loud = append(d.loud, loud)
+		d.loud, d.sound = append(d.loud, loud), append(d.sound, sound)
 	}
 	return d
 }
@@ -2060,19 +2072,53 @@ func timelineLoudFrames(deltas []timelineDelta, speeches []timelineSpeech) []gpt
 	return out
 }
 
-// timelineTrimmed is Deepgram's span for a word, [startMS, endMS) in ms, trimmed to the loud
-// frames (loud, in samples, in order) inside it and inside [from, to), the audio Deepgram was
-// given: from the first such frame's start to the last one's end, never past the span; ok is
-// false when no loud frame lies there. Deepgram may pad a word over the silence beside it, even
+// timelineSoundFrames is the primary stream's 20 ms frames that hold sound (timelineDelta.sound),
+// in samples, in order.
+func timelineSoundFrames(deltas []timelineDelta) []timelineSpan {
+	var out []timelineSpan
+	for _, d := range deltas {
+		for f, sound := range d.sound {
+			if sound {
+				from := d.start + int64(f*timelineFrame)
+				out = append(out, timelineSpan{from, min(from+timelineFrame, d.start+int64(d.samples))})
+			}
+		}
+	}
+	return out
+}
+
+// timelineTrimmed is Deepgram's span for a word, [startMS, endMS) in ms, less the silent frames at
+// its ends: from the first frame that holds sound (sound, in samples, in order) inside it and
+// inside [from, to), the audio Deepgram was given, to the last one's end, never past the span; ok
+// is false when only silence lies there. Deepgram may pad a word over the silence beside it, even
 // past the end of the audio it was given (the D23b rerun of 2026-12-15: "cup" ran 2.44 s past its
-// last loud frame and 1.94 s past its region's end, "bandsaw" 1.94 s and 1.44 s), and nothing is
-// said in exact-zero silence.
-func timelineTrimmed(startMS, endMS float64, loud []timelineSpan, from, to int64) (start, end float64, ok bool) {
-	first, last := timelineLoudInside(startMS, endMS, loud, from, to)
+// last loud frame and 1.94 s past its region's end, "bandsaw" 1.94 s and 1.44 s, ending in exact
+// zeros). Every frame that holds sound stays in the word, loud or not (timelineSilentPeak).
+func timelineTrimmed(startMS, endMS float64, sound []timelineSpan, from, to int64) (start, end float64, ok bool) {
+	first, last := timelineLoudInside(startMS, endMS, sound, from, to)
 	if last < first {
 		return 0, 0, false
 	}
-	return max(startMS, samplesMS(loud[first].start)), min(endMS, samplesMS(loud[last].end)), true
+	return max(startMS, samplesMS(sound[first].start)), min(endMS, samplesMS(sound[last].end)), true
+}
+
+// timelineOnlyNeighbours says whether a word's trimmed audio, [startMS, endMS) in ms, lies within
+// one frame of the span of the Deepgram word before it or after it (words, with i the word's
+// index, their times from baseMS): then it holds the edge of a neighbour's audio, where
+// Deepgram's span missed the word's own, and says nothing of where the word was (Sol's probes on
+// PR #288, round 1: a span that missed the word's late audio held the previous word's last
+// frame, and the word was scored inside its window on it).
+func timelineOnlyNeighbours(startMS, endMS float64, words []deepgramWord, i int, baseMS float64) bool {
+	frame := samplesMS(timelineFrame)
+	for _, k := range []int{i - 1, i + 1} {
+		if k < 0 || k >= len(words) {
+			continue
+		}
+		if ns, ne := baseMS+words[k].Start*1000, baseMS+words[k].End*1000; startMS >= ns-frame && endMS <= ne+frame {
+			return true
+		}
+	}
+	return false
 }
 
 // timelineLoudInside is the first and last index of the loud frames (loud, in samples, in order)
@@ -2120,13 +2166,15 @@ func timelineLoudSpans(pcm []byte) []timelineSpan {
 }
 
 // timelineWord is one Deepgram word matched to the transcript word it is: that word's index
-// among the transcript's words, its audio on the primary stream, in ms, and its offsets from
-// its transcript times, in ms.
+// among the transcript's words, its audio on the primary stream, in ms, its offsets from its
+// transcript times, in ms, and whether that audio is only the edge of a neighbouring word's
+// (timelineOnlyNeighbours).
 type timelineWord struct {
 	said                     int
 	text                     string
 	audioStartMS, audioEndMS float64
 	endOff, startOff         int64
+	neighbour                bool
 }
 
 // coverageWord is a word returned by Deepgram, including those excluded from the
@@ -2294,6 +2342,7 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	for i, f := range loud {
 		spans[i] = timelineSpan{f.Start, f.End}
 	}
+	sound := timelineSoundFrames(tr.deltas)
 	answers := timelineAnswers(tr, spans)
 	rep.longestPauseMS = int64(math.Round(samplesMS(answers.longest)))
 	for _, s := range answers.splits {
@@ -2351,17 +2400,19 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 				untimed++
 				continue
 			}
-			// The word's audio is the loud frames inside Deepgram's span, in the audio Deepgram
-			// was given (timelineTrimmed); a span with none holds no word of GPT-Live's.
-			start, end, loud := timelineTrimmed(baseMS+hw.Start*1000, baseMS+hw.End*1000, spans, rg.Region[0], rg.Region[1])
-			if !loud {
+			// The word's audio is Deepgram's span less the silent frames at its ends, in the
+			// audio Deepgram was given (timelineTrimmed); a span of silence holds no word of
+			// GPT-Live's.
+			start, end, sounded := timelineTrimmed(baseMS+hw.Start*1000, baseMS+hw.End*1000, sound, rg.Region[0], rg.Region[1])
+			if !sounded {
 				silent++
 				continue
 			}
 			words = append(words, timelineWord{
 				said: m, text: said[m].Norm, audioStartMS: start, audioEndMS: end,
-				endOff:   int64(math.Round(end - float64(said[m].EndMS))),
-				startOff: int64(math.Round(start - float64(said[m].StartMS))),
+				endOff:    int64(math.Round(end - float64(said[m].EndMS))),
+				startOff:  int64(math.Round(start - float64(said[m].StartMS))),
+				neighbour: timelineOnlyNeighbours(start, end, rg.Words, i, baseMS),
 			})
 			matched[k]++
 			coverage[len(coverage)-1].measured = true
@@ -2413,7 +2464,7 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	} else {
 		uncovered = reportTimelineCoverage(rep, tr.questions, coverage, spans, speeches)
 	}
-	rep.printf("matching: %d transcript words and %d Deepgram words; %d occur once in each, %d of them dropped as out of order; %d with no loud frame inside Deepgram's span in its region, not measured; no other word is measured", len(said), len(heardNorms), len(pairs)+crossed, crossed, silent)
+	rep.printf("matching: %d transcript words and %d Deepgram words; %d occur once in each, %d of them dropped as out of order; %d with only digital silence inside Deepgram's span in its region, not measured; no other word is measured", len(said), len(heardNorms), len(pairs)+crossed, crossed, silent)
 	if untimed > 0 {
 		rep.printf("NOTE: %d words that occur once in each have a delta with no start_ms or end_ms, and are not measured", untimed)
 	}
@@ -2530,8 +2581,9 @@ func timelineVerdict(run *timelineTrace, sessions []*timelineSessionResult) stri
 	for _, kind := range kinds {
 		t := tallies[kind]
 		counts = append(counts, fmt.Sprintf("%s %d measured, %d unknown", kind, t.measured, t.unknown))
-		if t.measured < timelineKindWords {
-			short = append(short, fmt.Sprintf("%s %d", kind, t.measured))
+		// A word whose audio is only a neighbour's edge counts as unknown, not toward the minimum.
+		if counted := t.measured - t.reasons[unknownNeighbour]; counted < timelineKindWords {
+			short = append(short, fmt.Sprintf("%s %d", kind, counted))
 		}
 		if kind != kindBarge && t.unknown*100 > timelineUnknownPercent*t.measured {
 			unknown = append(unknown, fmt.Sprintf("%s %d of %d", kind, t.unknown, t.measured))
@@ -2670,13 +2722,16 @@ func timelineD18Window(fragments []gptlive.Fragment, words []gptlive.Word, i int
 // Why a measured word with a window is unknown (D18's outcome); a word whose run has no anchor
 // is unknown for its anchor's reason. unknownSearchTimeout is not D18's: the word's audio comes
 // after the run stopped waiting for a web question's search in its session, when its question is
-// not known.
+// not known. Nor is unknownNeighbour: the word's trimmed audio is the edge of a neighbouring
+// word's (timelineOnlyNeighbours); such a word has no window, and does not count toward a kind's
+// minimum of measured words.
 const (
 	unknownGuard         = "G-b"
 	unknownTwoSpeeches   = "two speeches"
 	unknownNoLoud        = "no loud frame"
 	unknownUndecided     = "undecided at the stream's end"
 	unknownSearchTimeout = "after a search timed out"
+	unknownNeighbour     = "only a neighbouring word's audio"
 )
 
 // timelineReasons are the reasons the report counts, in its order.
@@ -2754,7 +2809,8 @@ func (s *timelineScored) outside() bool {
 // audio begins at or after the session's first search timeout is unknown too, and belongs to the
 // question whose search timed out, never to a later one: the timed-out search's answer can still
 // come, and nothing tells it from a later question's own (Sol's reproduction on PR #277: a late
-// web answer made an unanswered list question PASS).
+// web answer made an unanswered list question PASS). A word whose audio is only the edge of a
+// neighbouring word's has no window and is unknown (unknownNeighbour).
 func (r *timelineRuled) score(tr *timelineTrace, said []gptlive.Word, words []timelineWord, window timelineWindowFunc) []timelineScored {
 	timedOut, timeoutAt := tr.firstSearchTimeout()
 	afterTimeout := func(s *timelineScored) {
@@ -2769,6 +2825,11 @@ func (r *timelineRuled) score(tr *timelineTrace, said []gptlive.Word, words []ti
 		s.anchor = gptlive.Anchored{Reason: gptlive.NoAnchorNoTimes}
 		if s.run >= 0 {
 			s.anchor = r.anchors[s.run]
+		}
+		if w.neighbour { // its audio says nothing of where the word was: no window, never covered
+			s.unknown = unknownNeighbour
+			out[i] = s
+			continue
 		}
 		s.window, s.windowed = window(tr.fragments, said, w.said, s.anchor)
 		invalid := gptlive.Invalid(tr.fragments, &said[w.said], r.reset)
@@ -2872,6 +2933,9 @@ func reportTimelineTally(rep *timelineReport, kind string, t *timelineTally) {
 	}
 	if n := t.reasons[unknownSearchTimeout]; n > 0 {
 		reasons = append(reasons, fmt.Sprintf("%s %d", unknownSearchTimeout, n))
+	}
+	if n := t.reasons[unknownNeighbour]; n > 0 {
+		reasons = append(reasons, fmt.Sprintf("%s %d, not counted toward the minimum", unknownNeighbour, n))
 	}
 	rep.printf("words %s: %d measured, %d outside their windows, %d unknown (%s; holds and drops are not seen here)", kind, t.measured, t.outside, t.unknown, strings.Join(reasons, ", "))
 	rep.printf("delay %s, from the word's audio end: window alone %s; with H2 %s", kind, delayStats(t.delays), delayStats(t.h2))
@@ -3211,13 +3275,13 @@ func offsetStats(offsets []int64, high bool) string {
 // insertControl is control (b): a copy of a region's audio with 1,000 ms of zeros inserted
 // between its third and fourth words, transcribed again. Each word that occurs once in each
 // transcription (timelineUniquePairs) must move as the audio did: by at most 120 ms before the
-// insert, by 1,000 +- 120 ms after it. A word is where the loud frames inside its span lie, the
-// audio the scoring trims it to (timelineLoudCentre), in the audio each transcription was given;
-// a word with none, or one whose loud frames the zeros split, is not compared. Its trimmed edges
-// are not compared: Deepgram's boundary that falls in the silence before the next word in one
-// transcription and a frame into it in the other moves an edge by the whole silence between them
-// (control (b) of the D23b rerun, 2026-12-15: "arabic", 1,320 ms), and a word padded over
-// silence pads its span only.
+// insert, by 1,000 +- 120 ms after it. A word is where the loud frames inside its span lie
+// (timelineLoudCentre), in the audio each transcription was given; a word with none, or one whose
+// loud frames the zeros split in either transcription (around their place in the first, across
+// them in the second), is not compared. Its trimmed edges are not compared: Deepgram's boundary
+// that falls in the silence before the next word in one transcription and a frame into it in the
+// other moves an edge by the whole silence between them (control (b) of the D23b rerun,
+// 2026-12-15: "arabic", 1,320 ms), and a word padded over silence pads its span only.
 func insertControl(ctx context.Context, dg *timelineDeepgram, audio []byte, before []deepgramWord) (string, bool) {
 	// The zeros go in on a 20 ms frame's boundary, so that every loud frame of the copy is one of
 	// the region's, moved or not: a word is where its loud frames lie.
@@ -3247,12 +3311,17 @@ func insertControl(ctx context.Context, dg *timelineDeepgram, audio []byte, befo
 	pairs, _ := timelineUniquePairs(beforeNorms, afterNorms)
 	beforeLoud, afterLoud := timelineLoudSpans(audio), timelineLoudSpans(inserted)
 	cutMS := samplesMS(cut)
+	// split says whether the loud frames inside a span lie both before from and after to: in the
+	// first transcription the zeros' place, in the second the zeros themselves.
+	split := func(w deepgramWord, loud []timelineSpan, from, to float64) bool {
+		first, last := timelineLoudInside(w.Start*1000, w.End*1000, loud, 0, math.MaxInt64)
+		return first <= last && samplesMS(loud[first].start) < from && samplesMS(loud[last].end) > to
+	}
 	for _, p := range pairs {
 		i, j := p.said, p.heard
 		b, okBefore := timelineLoudCentre(before[i].Start*1000, before[i].End*1000, beforeLoud)
 		a, okAfter := timelineLoudCentre(after[j].Start*1000, after[j].End*1000, afterLoud)
-		if first, last := timelineLoudInside(before[i].Start*1000, before[i].End*1000, beforeLoud, 0, math.MaxInt64); !okBefore || !okAfter ||
-			samplesMS(beforeLoud[first].start) < cutMS && cutMS < samplesMS(beforeLoud[last].end) {
+		if !okBefore || !okAfter || split(before[i], beforeLoud, cutMS, cutMS) || split(after[j], afterLoud, cutMS, cutMS+moved) {
 			continue
 		}
 		if i <= 2 {

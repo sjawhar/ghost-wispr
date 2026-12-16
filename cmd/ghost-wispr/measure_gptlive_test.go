@@ -956,7 +956,8 @@ func keptRun2(t *testing.T) (dir string, deepgram *fakeListen) {
 }
 
 // keptFixture is a fixture of kept-run files as a kept directory: primary.pcm built from
-// loud.json, a 2,000-peak tone in each loud frame and zeros elsewhere; transcript.jsonl,
+// loud.json, each frame a square wave at its peak when it gives each frame's peak (peaks), else
+// a 2,000-peak tone in each loud frame and zeros elsewhere; transcript.jsonl,
 // deepgram-regions.json and, when the fixture has one, questions.jsonl as it holds them; an
 // adapter-clock.json with no fault and a final run-end.json with no stop. Its fake Deepgram
 // answers each region's audio with the fixture's words, and control (b)'s with them moved past
@@ -966,12 +967,18 @@ func keptFixture(t *testing.T, fixture string) (dir string, deepgram *fakeListen
 	var loud struct {
 		Samples   int64     `json:"samples"`
 		Intervals [][]int64 `json:"intervals"`
+		Peaks     []int16   `json:"peaks"`
 	}
 	readFixture(t, filepath.Join(fixture, "loud.json"), &loud)
 	pcm := make([]int16, loud.Samples)
 	for _, iv := range loud.Intervals {
-		for i := iv[0] * timelineFrame; i < min(iv[1]*timelineFrame, loud.Samples); i++ {
+		for i := iv[0] * timelineFrame; i < min(iv[1]*timelineFrame, loud.Samples) && loud.Peaks == nil; i++ {
 			pcm[i] = int16(2000 * (1 - 2*(i%2)))
+		}
+	}
+	for f, peak := range loud.Peaks {
+		for i := int64(f) * timelineFrame; i < min(int64(f+1)*timelineFrame, loud.Samples); i++ {
+			pcm[i] = peak * int16(1-2*(i%2))
 		}
 	}
 	dir = t.TempDir()
@@ -1041,9 +1048,10 @@ func readWindows(t *testing.T, dir string) []timelineWindowLine {
 
 // TestScoringTheKeptRun2ReproducesTheAnalysis fails if -score, on run 2's fixture as a kept
 // directory with no questions.jsonl, does not rebuild the analysis's 742 measured words (each
-// over words.json's Deepgram span trimmed to the loud frames inside it: within that span, from a
-// loud frame's start to a loud frame's end), score them as one list kind with 0 outside their
-// windows and 0 unknown, give the delays the second scorer gives on the same kept files with the
+// over words.json's Deepgram span less the silent frames at its ends; the fixture holds sound in
+// its loud frames only, so within that span, from a loud frame's start to a loud frame's end),
+// score them as one list kind with 0 outside their windows and 0 unknown, give the delays the
+// second scorer gives on the same kept files with the
 // same trim (recommended.py --score, 2026-12-15: window alone median 840, 90th percentile 1,120,
 // max 1,440, min 415 ms; with H2 median 9,250, 90th percentile 15,296, max 21,260 ms; the
 // analysis published 795, 1,040, 1,245, 375 and 9,158, 15,260, 21,260 on untrimmed spans), write
@@ -1058,7 +1066,7 @@ func TestScoringTheKeptRun2ReproducesTheAnalysis(t *testing.T) {
 		"primary stream: 1006.5 s",
 		"runs: 39; anchors: 39",
 		"words list: 742 measured, 0 outside their windows, 0 unknown",
-		"0 with no loud frame inside Deepgram's span in its region, not measured",
+		"0 with only digital silence inside Deepgram's span in its region, not measured",
 		"G-b list: largest gap from the latest text to a loud frame's end 1260 ms; G-b fires past 1860 ms",
 		`with its audio start before its window's start by 100 ms: FAIL: 1 of the measured words lie outside their windows (list 1)`,
 		`with its audio end past its window's end by 100 ms: FAIL: 1 of the measured words lie outside their windows (list 1)`,
@@ -2421,9 +2429,11 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"A later session with no `questions.jsonl`, or a session whose `questions.jsonl` holds fewer or more questions than `run-end.json`'s `asked` says, reads UNKNOWN",
 		"it belongs to the question whose search timed out and is unknown",
 		"So does a run kept by d11c3210, whose format no kept run uses: a `search_timeout` of `true`, which does not say where the run stopped waiting, or more than one session and no `asked`",
-		"A measured word's audio is Deepgram's span for it trimmed to the loud frames inside that span and inside the speech Deepgram was given: from the first such frame's start to the last one's end, never past Deepgram's span",
-		"A matched word with no loud frame inside its span is not measured, and the report's matching line counts it",
-		"a word being where the loud frames inside its span lie (the audio the scoring trims it to), comparing only words that occur once in each of its two transcriptions and that the zeros do not split",
+		"A measured word's audio is Deepgram's span for it less the silent frames at its ends, inside the speech Deepgram was given, never past Deepgram's span. A 20 ms frame is silent only when every sample in it is zero",
+		"so every frame that holds a nonzero sample stays in the word, loud or not",
+		"A matched word with only silence inside its span is not measured, and the report's matching line counts it",
+		"it is unknown (\"only a neighbouring word's audio\"), has no window, is never covered, and does not count toward its kind's 100 words",
+		"comparing only words that occur once in each of its two transcriptions and whose loud frames the zeros do not split, in either transcription",
 		`Put each right after a ` + "`list`" + ` question, and ask for new, different items of its kind: "Wispr, name six more different fruits, none you named already."`,
 		"Make 195 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 40 `back`",
 		"40 of them about 190, and at least 100 even at half that rate",

@@ -1912,14 +1912,21 @@ provider with its key.
    which, so both are dropped, and the report counts them. Every other word, "the" and any word
    two answers share, is not measured and decides nothing. A word with no `start_ms` or `end_ms`
    is not measured either. A word GPT-Live's transcript splits across deltas (" raind", "rops,")
-   is one word. A measured word's audio is Deepgram's span for it trimmed to the loud frames
-   inside that span and inside the speech Deepgram was given: from the first such frame's start
-   to the last one's end, never past Deepgram's span. Deepgram pads a word over the silence
-   beside it, even past the end of the audio it was given: in the run of 2026-12-15 "cup" ran
-   2.44 s and "bandsaw" 1.94 s past their last loud frame, into exact zeros, 1.94 s and 1.44 s
-   past the end of the audio Deepgram was given, and past their windows, whose ends lay 1.28 s
-   and 0.86 s after the last loud frame. A matched word with no loud frame inside its span is not
-   measured, and the report's matching line counts it. Each measured word belongs to the
+   is one word. A measured word's audio is Deepgram's span for it less the silent frames at its
+   ends, inside the speech Deepgram was given, never past Deepgram's span. A 20 ms frame is
+   silent only when every sample in it is zero: GPT-Live pads with exact zeros, but its pauses
+   inside a speech are not silent (in the run of 2026-12-15 the middle of its gaps of 100 ms to
+   2 s peaked at 55, median, 195 at the 90th percentile and 852 at the 99th), as high as the quiet
+   last sound of a word, so every frame that holds a nonzero sample stays in the word, loud or
+   not. Deepgram pads a word over the silence beside it, even past the end of the audio it was
+   given: in that run "cup" ran 2.44 s and "bandsaw" 1.94 s past their last loud frame, over a
+   faint tail and then exact zeros, 1.94 s and 1.44 s past the end of the audio Deepgram was
+   given, and past their windows; less the zeros, each lies inside its window. A matched word
+   with only silence inside its span is not measured, and the report's matching line counts it.
+   A word whose remaining audio lies within one frame of the span of the Deepgram word before or
+   after it holds only the edge of that neighbour's audio, where Deepgram's span missed the
+   word's own: it is unknown ("only a neighbouring word's audio"), has no window, is never
+   covered, and does not count toward its kind's 100 words. Each measured word belongs to the
    question whose answer holds its audio, but for a word whose audio comes after a search timed
    out in its session: it belongs to the question whose search timed out and is unknown ("after
    a search timed out"), since nothing tells a late search's answer from a later question's own.
@@ -1958,9 +1965,9 @@ provider with its key.
    measured word closest to its window's start, and apart the one closest to its window's end,
    moved 100 ms past that bound must fail the same check that passes the run; and a copy of one
    speech with 1 s of zeros inserted after its third word must move Deepgram's later words by
-   1 s and the earlier ones not at all, a word being where the loud frames inside its span lie
-   (the audio the scoring trims it to), comparing only words that occur once in each of its two
-   transcriptions and that the zeros do not split. A trimmed edge moves by the whole silence
+   1 s and the earlier ones not at all, a word being where the loud frames inside its span lie,
+   comparing only words that occur once in each of its two transcriptions and whose loud frames
+   the zeros do not split, in either transcription. A trimmed edge moves by the whole silence
    between two words when Deepgram's boundary falls a frame into the next word in one
    transcription and not in the other: in the run of 2026-12-15 "arabic" moved 1,320 ms so. A
    word outside its window, or a voice whose count of the stream differs from the command's own,

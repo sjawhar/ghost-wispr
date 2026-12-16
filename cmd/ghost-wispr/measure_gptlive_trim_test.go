@@ -11,13 +11,15 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/sjawhar/ghost-wispr/internal/voice/gptlive"
 )
 
 // paddedFixture is the directory of one excerpt of the D23b rerun's session 1 (release c3a9809e,
 // 2026-12-15, run-d23b-20261215-2020/keep): from the word's question's start to the next
-// question's, its loudness (loud.json, no audio), fragments, Deepgram region and question, moved
-// back by the question's start; expect.json holds the word's window and Deepgram span there,
-// and its span trimmed to the loud frames inside it.
+// question's, its loudness and each 20 ms frame's peak (loud.json, no audio), fragments, Deepgram
+// region and question, moved back by the question's start; expect.json holds the word's window
+// and Deepgram span there, and its span less the silent frames at its ends.
 func paddedFixture(name string) string {
 	return filepath.Join("testdata", "timeline-d23b-padded", name)
 }
@@ -32,11 +34,11 @@ type paddedExpect struct {
 
 // TestDeepgramPaddingOverSilenceIsTrimmed fails if -score of either D23b word that FAILed the
 // rerun, "cup" (096-list.wav) and "bandsaw" (102-back.wav), takes Deepgram's span as the word's
-// audio: Deepgram padded each word's end over exact-zero silence 2,440 and 1,940 ms past the last
-// loud frame inside its span, 1,940 and 1,440 ms past the end of the region it was given, and
-// 1,160 and 1,080 ms past its window's end (the last loud frame 1,280 and 860 ms before it). The
-// word's audio is its span trimmed to the loud frames inside it: then each lies inside its
-// window. The excerpt must give the word the window the whole run gave it.
+// audio: Deepgram padded each word's end 2,440 and 1,940 ms past its last loud frame, over a
+// faint tail (a peak near 400 falling to 20 or less) and then exact zeros, 1,940 and 1,440 ms past the end of the region
+// it was given, and 1,160 and 1,080 ms past its window's end. The word's audio is its span less
+// the silent frames at its ends, within its region: then each lies inside its window, the faint
+// tail included. The excerpt must give the word the window the whole run gave it.
 func TestDeepgramPaddingOverSilenceIsTrimmed(t *testing.T) {
 	for _, name := range []string{"cup", "bandsaw"} {
 		t.Run(name, func(t *testing.T) {
@@ -45,20 +47,12 @@ func TestDeepgramPaddingOverSilenceIsTrimmed(t *testing.T) {
 			dir, deepgram := keptFixture(t, paddedFixture(name))
 			var stdout, stderr strings.Builder
 			scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
-			var line *timelineWindowLine
-			for _, l := range readWindows(t, dir) {
-				if l.Text == want.Text {
-					line = &l
-				}
-			}
-			if line == nil {
-				t.Fatalf("windows.jsonl holds no %q\n%s", want.Text, stdout.String())
-			}
+			line := windowLine(t, dir, want.Text)
 			if line.WindowStart == nil || line.WindowEnd == nil || *line.WindowStart != want.Window[0] || *line.WindowEnd != want.Window[1] {
 				t.Fatalf("%q's window is %v to %v, want %v as the whole run gave it", want.Text, line.WindowStart, line.WindowEnd, want.Window)
 			}
 			if covered := line.Covered != nil && *line.Covered; math.Abs(line.AudioStart-want.Trimmed[0]) > 1e-6 || math.Abs(line.AudioEnd-want.Trimmed[1]) > 1e-6 || !covered {
-				t.Fatalf("%q's audio is %.3f to %.3f samples, covered %v; want %.0f to %.0f, Deepgram's %.0f to %.0f trimmed to its loud frames, inside the window %v",
+				t.Fatalf("%q's audio is %.3f to %.3f samples, covered %v; want %.0f to %.0f, Deepgram's %.0f to %.0f less the silent frames at its ends, inside the window %v",
 					want.Text, line.AudioStart, line.AudioEnd, covered, want.Trimmed[0], want.Trimmed[1], want.Deepgram[0], want.Deepgram[1], want.Window)
 			}
 			if strings.Contains(stdout.String(), "\nFAIL") {
@@ -149,7 +143,7 @@ func TestOnlyLoudAudioInsideDeepgramsSpanIsTheWord(t *testing.T) {
 				t.Fatalf("verdict %q, want %s\n%s", last, tc.verdict, report)
 			}
 			want := fmt.Sprintf("%d words measured in", len(b.matched())-1)
-			for _, s := range []string{want, "; 1 with no loud frame inside Deepgram's span in its region, not measured;"} {
+			for _, s := range []string{want, "; 1 with only digital silence inside Deepgram's span in its region, not measured;"} {
 				if !strings.Contains(report, s) {
 					t.Errorf("the report lacks %q:\n%s", s, report)
 				}
@@ -244,5 +238,165 @@ func TestControlBPlacesEachWordAtItsLoudAudio(t *testing.T) {
 		if ok != tc.ok {
 			t.Errorf("%s: control (b) = %q, %v; want %v", tc.name, line, ok, tc.ok)
 		}
+	}
+}
+
+// wordTail is word, but its 200 ms of audio is its tone for headMS and then a square wave whose
+// peak is tail: a quiet last sound below D1's loudness, which is still the word's audio.
+func (b *synthRun) wordTail(lateMS, headMS int, tail int16, pauseAfterMS int) {
+	id := b.nextID
+	b.nextID++
+	startMS := b.total()/24 - b.offset
+	b.steps = append(b.steps, synthStep{trace: &gptlive.TraceEvent{
+		Kind: gptlive.TraceTranscript, N: b.sent, Text: fmt.Sprintf(" w%d", id),
+		StartMS: int64Ptr(startMS), EndMS: int64Ptr(startMS + 200), EventID: fmt.Sprintf("event_%d", id),
+	}})
+	b.pending = append(b.pending, make([]int16, lateMS*24)...)
+	s := b.total()
+	amp := int16(3000 + 10*id)
+	for i := range 4800 {
+		if i >= headMS*24 {
+			amp = tail
+		}
+		b.pending = append(b.pending, amp*int16(1-2*(i%2)))
+	}
+	loudEnd := s + 4800
+	if tail < timelineLoudPeak {
+		loudEnd = s + int64(headMS*24)
+	}
+	b.words = append(b.words, synthWord{audioStart: s, audioEnd: s + 4800, first: b.lastLoud < 0 || s-b.lastLoud >= 2*gptlive.SampleRate})
+	b.lastLoud, b.endAt = loudEnd, loudEnd+2*gptlive.SampleRate
+	b.pending = append(b.pending, make([]int16, pauseAfterMS*24)...)
+	b.flush()
+}
+
+// windowLine is windows.jsonl's line in dir for text.
+func windowLine(t *testing.T, dir, text string) *timelineWindowLine {
+	t.Helper()
+	lines := readWindows(t, dir)
+	for i := range lines {
+		if lines[i].Text == text {
+			return &lines[i]
+		}
+	}
+	t.Fatalf("windows.jsonl holds no %q", text)
+	return nil
+}
+
+// TestANeighboursAudioIsNotTheWords fails if a word whose Deepgram span misses its own audio but
+// holds the last frame of the word before it is scored on that frame, and certified inside its
+// window: it is unknown, never covered. w119's audio comes 1,880 ms late, past its window, and
+// the control, with Deepgram's spans as the fake gives them, FAILs; then w118's span ends 20 ms
+// short of its audio and w119's runs from there to 10 ms before its own audio. Sol's probe on
+// PR #288, round 1: the run read PASS with w119 covered.
+func TestANeighboursAudioIsNotTheWords(t *testing.T) {
+	r := recordSynth(t, paddedRun(1880))
+	var stdout, stderr strings.Builder
+	scoreTimeline(t.Context(), &timelineOptions{score: r.dir}, newFakeListen(t).client(), &stdout, &stderr)
+	if last := lastLine(stdout.String()); last != "FAIL: 1 of the measured words lie outside their windows (list 1)" {
+		t.Fatalf("control, Deepgram's spans as the fake gives them: %q, want w119 outside its window", last)
+	}
+	var prevEnd float64
+	report := rescoreWith(t, r.dir, newFakeListen(t), func(w *deepgramWord) {
+		switch w.Word {
+		case "w118":
+			w.End -= 0.02
+			prevEnd = w.End
+		case "w119":
+			w.Start, w.End = prevEnd, w.Start-0.01
+		}
+	})
+	line := windowLine(t, r.dir, "w119")
+	if line.Outcome != "unknown" || line.UnknownReason != unknownNeighbour || line.Covered != nil {
+		covered := "none"
+		if line.Covered != nil {
+			covered = fmt.Sprint(*line.Covered)
+		}
+		t.Fatalf("w119, whose span holds only w118's last frame: outcome %q (%q), covered %s; want unknown, %q, never covered\n%s",
+			line.Outcome, line.UnknownReason, covered, unknownNeighbour, report)
+	}
+}
+
+// TestOnlyANeighboursEdgeIsUnattributed fails if the audio a word keeps is not unknown when it
+// lies within one frame of the span of the word before it or after it, on either side, or is
+// unknown when it holds more than that. Sol's next-word case on PR #288, round 1: own audio 900
+// to 1,000 ms, Deepgram's span 1,000 to 2,020 ms, the next word's audio from 2,000 ms.
+func TestOnlyANeighboursEdgeIsUnattributed(t *testing.T) {
+	words := []deepgramWord{{Word: "a", Start: 0.6, End: 1.0}, {Word: "b", Start: 1.0, End: 2.02}, {Word: "c", Start: 2.02, End: 2.4}}
+	for _, tc := range []struct {
+		name       string
+		start, end float64
+		only       bool
+	}{
+		{"the next word's first frame", 2000, 2020, true},
+		{"the previous word's last frame", 980, 1000, true},
+		{"control: its own audio, between its neighbours", 1000, 1400, false},
+		{"control: its own audio up to the next word", 1500, 2020, false},
+	} {
+		if got := timelineOnlyNeighbours(tc.start, tc.end, words, 1, 0); got != tc.only {
+			t.Errorf("%s: audio [%.0f, %.0f] ms of b between a %v and c %v: only a neighbour's %v, want %v", tc.name, tc.start, tc.end, words[0], words[2], got, tc.only)
+		}
+	}
+}
+
+// TestAQuietTailStaysInTheWord fails if a word's audio below D1's loudness is trimmed away: w119's
+// last 160 ms at peak 900, past its window's end, must FAIL the run as at peak 1000 (the
+// control); only exact zeros are silence. Sol's probe on PR #288, round 1: at 900 the run read
+// PASS, 140 ms of the word's audio past its window gone.
+func TestAQuietTailStaysInTheWord(t *testing.T) {
+	for _, tail := range []int16{1000, 900} {
+		b := newSynthRun()
+		b.quiet(1000)
+		for a := range 8 {
+			b.question(fmt.Sprintf("q%d.wav", a+1))
+			b.offset = int64(700 + 100*a)
+			b.quiet(500)
+			for w := range 30 {
+				switch {
+				case w == 29 && a == 3:
+					b.wordTail(1800, 40, tail, 0)
+				case w == 29:
+					b.word(0, 0)
+				default:
+					b.word(0, 100)
+				}
+			}
+			b.quiet(5000)
+		}
+		r := recordSynth(t, b)
+		report := rescoreWith(t, r.dir, newFakeListen(t), func(w *deepgramWord) {
+			if w.Word == "w119" {
+				w.End = w.Start + 0.2 // Deepgram's span holds the whole word
+			}
+		})
+		if last := lastLine(report); last != "FAIL: 1 of the measured words lie outside their windows (list 1)" {
+			t.Errorf("w119's last 160 ms at peak %d past its window: %q, want FAIL", tail, last)
+		}
+	}
+}
+
+// TestControlBSkipsAWordTheZerosSplitInEitherTranscription fails if control (b) compares a word
+// whose span in the second transcription runs across the inserted zeros into the next word's
+// first frame. Sol's probe on PR #288, round 1: c's end at 4.02 s read "3 words before moved at
+// most 174 ms", false, though no word's audio moved wrongly.
+func TestControlBSkipsAWordTheZerosSplitInEitherTranscription(t *testing.T) {
+	names := []string{"a", "b", "c", "d", "e", "f"}
+	var before, after []deepgramWord
+	var tones [][2]float64
+	for i, name := range names {
+		before = append(before, deepgramWord{Word: name, Start: float64(i), End: float64(i) + 0.98})
+		tones = append(tones, [2]float64{float64(i), float64(i) + 0.2})
+		w := before[i]
+		if i >= 3 {
+			w.Start++
+			w.End++
+		}
+		if i == 2 {
+			w.End = 4.02
+		}
+		after = append(after, w)
+	}
+	if line, ok := insertControl(t.Context(), insertAnswer(t, after), toneAt(tones...), before); !ok {
+		t.Fatalf("control (b) with c's second span across the zeros = %q, false; want true", line)
 	}
 }
