@@ -81,10 +81,11 @@ type fakePCM struct {
 	// attributing makes a device that plays in real time weigh each underrun
 	// against the host's delays: each look at the device first reads how
 	// long each of the process's threads has waited on a run queue for a
-	// processor (readThreadWaits). lastFull is the read before the device was
-	// last left full, within a period, and causes holds what each underrun
-	// found (attribute).
+	// processor (readWaits, readThreadWaits when nil). lastFull is the read
+	// before the device was last left full, within a period, and causes holds
+	// what each underrun found (attribute).
 	attributing bool
+	readWaits   func() (map[string]time.Duration, error)
 	lastFull    threadWaits
 	causes      []underrunCause
 }
@@ -149,15 +150,18 @@ func (p *fakePCM) writei(interleaved []int16, frames int) int {
 		run := p.runs[len(p.runs)-1]
 		var waits threadWaits
 		if p.attributing {
-			// Read before the clock, so that a wait between the two lies in
-			// the window an underrun weighs, not before it.
-			waits.byThread, waits.err = readThreadWaits()
+			// The window's start: read before the clock that finds the
+			// device full, so that a wait between the two lies in the window
+			// an underrun weighs, not before it.
+			waits = p.sampleWaits()
 		}
 		now := time.Now()
 		held := len(run.samples) - p.consumed(run, now)
 		if run.started && held == 0 && !p.lockstep {
 			if p.attributing {
-				p.attribute(now.Sub(run.start.Add(time.Duration(len(run.samples))*time.Second/time.Duration(p.rate))), waits)
+				// The window's end: read after the clock that times how long
+				// the device ran dry, so that every wait before it counts.
+				p.attribute(now.Sub(run.start.Add(time.Duration(len(run.samples))*time.Second/time.Duration(p.rate))), p.sampleWaits())
 			}
 			run.heard, run.stopped = len(run.samples), true // what was in flight plays out
 			p.xrun = true
@@ -209,6 +213,17 @@ type threadWaits struct {
 	err      error
 }
 
+// sampleWaits reads threadWaits with readWaits, or readThreadWaits when it
+// is nil.
+func (p *fakePCM) sampleWaits() threadWaits {
+	read := p.readWaits
+	if read == nil {
+		read = readThreadWaits
+	}
+	byThread, err := read()
+	return threadWaits{byThread: byThread, err: err}
+}
+
 // underrunCause is what an underrun found: how long the device had run dry
 // when a write found it so, and how long the process's threads had waited in
 // all on a run queue for a processor since the read before the device was
@@ -218,21 +233,29 @@ type underrunCause struct {
 	err         error
 }
 
+// mixers says the underrun is the mixer's: its waits are known, and the
+// threads waited less, in all, than the device ran dry, so a host that ran
+// the process whenever it was ready would not have spared it.
+func (c underrunCause) mixers() bool {
+	return c.err == nil && c.waited < c.dry
+}
+
 // attribute records an underrun, the device dry for dry, with the waits for
-// a processor from the read before the device was last left full to now, a
-// read taken as the mixer found the device dry. A thread's wait counts once
-// it runs again, so every wait that held the mixer back counts by now: the
-// mixer runs, and so did each thread it waited on. The caller holds mu.
-func (p *fakePCM) attribute(dry time.Duration, now threadWaits) {
-	cause := underrunCause{dry: dry, err: errors.Join(p.lastFull.err, now.err)}
+// a processor from the read before the device was last left full to end, a
+// read taken after the clock that found the device dry. Every thread in end
+// was read after that clock, and a thread's wait counts once it runs again,
+// so every wait that held the mixer back counts in end: the mixer runs, and
+// so did each thread it waited on. The caller holds mu.
+func (p *fakePCM) attribute(dry time.Duration, end threadWaits) {
+	cause := underrunCause{dry: dry, err: errors.Join(p.lastFull.err, end.err)}
 	if p.lastFull.byThread == nil && cause.err == nil {
 		cause.err = errors.New("no read of the waits before the device was last full")
 	}
-	for tid, w := range now.byThread {
+	for tid, w := range end.byThread {
 		cause.waited += w - p.lastFull.byThread[tid] // a thread begun since counts from zero
 	}
 	for tid := range p.lastFull.byThread {
-		if _, ok := now.byThread[tid]; !ok && cause.err == nil {
+		if _, ok := end.byThread[tid]; !ok && cause.err == nil {
 			cause.err = fmt.Errorf("thread %s exited before the underrun, so what it waited is not known", tid)
 		}
 	}
@@ -831,7 +854,7 @@ func TestALSAOutputKeepsUpUnderLoad(t *testing.T) {
 		case c.err != nil:
 			t.Logf("underrun %d: the waits are not known: %v", i+1, c.err)
 			unknown++
-		case c.waited >= c.dry:
+		case !c.mixers():
 			unknown++
 		default:
 			t.Errorf("underrun %d is the mixer's: the device ran dry for %v, longer than the %v this process's threads waited in all for a processor since it was last full", i+1, c.dry, c.waited)
@@ -840,6 +863,90 @@ func TestALSAOutputKeepsUpUnderLoad(t *testing.T) {
 	if unknown > 0 && !t.Failed() {
 		t.Skipf("UNKNOWN: %d of %d underruns came while the host kept this process's threads waiting for a processor, in all, at least as long as the device ran dry, so the host can have made them", unknown, xruns)
 	}
+}
+
+// TestAnUnderrunCountsEveryWaitBeforeItsClock fails if the waits an underrun
+// is weighed against stop at a read taken before the clock that times how
+// long the device ran dry. A mixer thread preempted between that read and the
+// clock waits for a processor all the while the device runs dry: the host
+// made the underrun, which must not read as the mixer's (Sol's review of
+// #282, round 2, measured 1.19 s of such a wait left out of a 1.14 s dry
+// spell). The thread's waits come from scriptedWaits, as a schedstat that
+// counts the wait once the thread runs again. The control puts the same delay
+// in the same place with no wait counted, as a mixer slow on its own
+// processor: that underrun is the mixer's. The device's 200 ms buffer leaves
+// the test's own scheduling that much room before the dry spell's start.
+func TestAnUnderrunCountsEveryWaitBeforeItsClock(t *testing.T) {
+	const buffer, stall = 200 * time.Millisecond, 500 * time.Millisecond
+	for _, tc := range []struct {
+		name      string
+		preempted bool
+	}{
+		{name: "a wait between the read and the clock", preempted: true},
+		{name: "control: the same delay on the mixer's own processor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			waits := &scriptedWaits{}
+			pcm := newFakePCM(48000, 48000*int(buffer/time.Millisecond)/1000)
+			pcm.attributing, pcm.readWaits = true, waits.read
+			fill := make([]int16, pcm.buffer)
+			if n := pcm.writei(fill, len(fill)); n != len(fill) {
+				t.Fatalf("control: the fill wrote %d of %d frames", n, len(fill))
+			}
+			waits.after(stall, tc.preempted)
+			frame := make([]int16, 480)
+			if n := pcm.writei(frame, len(frame)); n != -int(syscall.EPIPE) {
+				t.Fatalf("the write after the %v delay = %d, want an underrun (-EPIPE)", stall, n)
+			}
+			pcm.mu.Lock()
+			causes := slices.Clone(pcm.causes)
+			pcm.mu.Unlock()
+			if len(causes) != 1 || causes[0].err != nil {
+				t.Fatalf("causes %+v, want one underrun whose waits were read", causes)
+			}
+			c := causes[0]
+			if c.dry < stall-buffer {
+				t.Fatalf("control: the device ran dry for %v, want at least the %v the delay outlasted its buffer", c.dry, stall-buffer)
+			}
+			switch {
+			case tc.preempted && (c.waited < stall || c.mixers()):
+				t.Errorf("an underrun the host made: the device ran dry for %v, the threads waited %v (mixer's: %t); want the %v wait counted, and not the mixer's", c.dry, c.waited, c.mixers(), stall)
+			case !tc.preempted && !c.mixers():
+				t.Errorf("control: the mixer's own delay ran the device dry for %v with %v of waits, and did not read as the mixer's", c.dry, c.waited)
+			}
+		})
+	}
+}
+
+// scriptedWaits reads one thread's wait for a processor as the test sets it
+// (fakePCM.readWaits). after(d, preempted) makes the next read return the
+// count it has, and then take d before it returns, as a thread does that
+// loses its processor just after the read: preempted counts d into the wait
+// that later reads return, as schedstat does once the thread runs again; else
+// the thread spent d on its own processor, and no wait counts.
+type scriptedWaits struct {
+	mu        sync.Mutex
+	waited    time.Duration
+	delay     time.Duration
+	preempted bool
+}
+
+func (s *scriptedWaits) after(d time.Duration, preempted bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.delay, s.preempted = d, preempted
+}
+
+func (s *scriptedWaits) read() (map[string]time.Duration, error) {
+	s.mu.Lock()
+	got, delay := s.waited, s.delay
+	if s.preempted {
+		s.waited += delay
+	}
+	s.delay, s.preempted = 0, false
+	s.mu.Unlock()
+	time.Sleep(delay)
+	return map[string]time.Duration{"1": got}, nil
 }
 
 // readThreadWait reads how long the thread whose schedstat is at path has
