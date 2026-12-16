@@ -3,7 +3,6 @@ package dgagent
 import (
 	"context"
 	"errors"
-	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -94,6 +93,7 @@ const (
 	pauseBegun                         // its Playback is begun, before the item's first write
 	pauseWrote                         // a write of the item returned, before the next one
 	pauseSettled                       // a settle watch woke, before it decides
+	pauseCutting                       // a stop judged its speeches, before it takes s.mu to Cancel
 )
 
 // pauseFunc is a test's hold of the player at a pausePoint.
@@ -213,9 +213,11 @@ func (s *session) dropAllLocked(heldOnly bool) []*speech {
 // Output still holds, with one Cancel, which cuts every speech of the voice
 // input at once: each is judged before it. Speeches the Output has all taken
 // are left alone: another conversation's speech may play on the voice input
-// now. With plain, a plain hold stopped them: each Playback the hold's Cancel
-// ended (heldCut) is held for what of it did not settle; one a failure or
-// another Cancel ended first is not. Then each reply is decided that can be.
+// now. With plain, a plain hold stopped them: a Playback is held for what of
+// it did not settle (heldCut) only if the Output reports that this hold's
+// own Cancel ended it, which it reads under its lock as it ends it; one a
+// failure, Close or another Cancel ended, before or after the speeches were
+// judged, is not. Then each reply is decided that can be.
 func (s *session) stopSpeeches(stopped []*speech, plain bool) {
 	if len(stopped) == 0 {
 		return
@@ -224,7 +226,7 @@ func (s *session) stopSpeeches(stopped []*speech, plain bool) {
 		sp.stop()
 	}
 	cancel := false
-	live := make([]*audio.Playback, 0, len(stopped))
+	pbs := make([]*audio.Playback, 0, len(stopped))
 	for _, sp := range stopped {
 		s.mu.Lock()
 		pb := sp.pb
@@ -232,24 +234,23 @@ func (s *session) stopSpeeches(stopped []*speech, plain bool) {
 		if pb == nil {
 			continue
 		}
+		pbs = append(pbs, pb)
 		// The write under way, which the stop ended, has returned.
 		sp.writeMu.Lock()
 		written := sp.written.Load()
 		sp.writeMu.Unlock()
 		_, played, ended := pb.SpeechProgress()
-		if !ended {
-			live = append(live, pb)
-		}
 		cancel = cancel || !ended && time.Duration(written)*time.Second/OutputRate > played
 	}
+	s.pauseAt(pauseCutting, stopped[0])
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cancel {
 		// Under s.mu, as GPT-Live's hold cuts: no decision reads a
 		// Playback the Cancel ended before heldCut says whose end it was.
-		s.out.Cancel(audio.InputVoice)
+		ended := s.out.Cancel(audio.InputVoice, pbs...)
 		for _, sp := range stopped {
-			if plain && slices.Contains(live, sp.pb) && cancelledEnd(sp.pb) {
+			if plain && sp.pb != nil && slices.Contains(ended, sp.pb) {
 				sp.heldCut = true
 			}
 		}
@@ -257,14 +258,6 @@ func (s *session) stopSpeeches(stopped []*speech, plain bool) {
 	if !s.ended {
 		s.decideAllLocked()
 	}
-}
-
-// cancelledEnd says pb's generation ended with a Cancel, not with a failure
-// or Close.
-func cancelledEnd(pb *audio.Playback) bool {
-	done, stop := context.WithCancel(context.Background())
-	stop()
-	return errors.Is(pb.WaitSettled(done, math.MaxInt64), audio.ErrCancelled)
 }
 
 // HoldAudio is HoldAudioMode for a hold that keeps the agent's words: the

@@ -1120,15 +1120,25 @@ func (o *Output) changed() {
 // playbacks with ErrCancelled, and has the mixer take back what the device
 // holds and play the other inputs' part of it again, before its next frame
 // (PlaybackStream.Drop). A playback begun after Cancel plays.
-func (o *Output) Cancel(input string) {
+//
+// It reports which of ps this call ended, read under the Output's mu as it
+// ends them: those of input whose generation was still running. One an
+// earlier Cancel, a stream failure or Close had ended is not among them, so
+// a caller can tell its own cut from another's.
+func (o *Output) Cancel(input string, ps ...*Playback) (ended []*Playback) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	in := o.inputs[input]
 	if in == nil {
-		return
+		return nil
 	}
 	cut := !in.idle()
 	gen := in.gen
+	for _, p := range ps {
+		if p.in == in && p.gen == gen && gen.err == nil {
+			ended = append(ended, p)
+		}
+	}
 	gen.safeFrame = o.safeFrame
 	in.end(ErrCancelled)
 	if in.speaking {
@@ -1144,6 +1154,7 @@ func (o *Output) Cancel(input string) {
 		o.dropNow = true
 	}
 	o.changed()
+	return ended
 }
 
 // CancelPlaybacks ends each of ps with ErrCancelled and drops every sample of

@@ -234,8 +234,8 @@ func answerLegal(prefix []step) bool {
 // 182 of one, two and three replies): one reply with every pattern, more
 // with the control and two patterns its seed picks.
 //
-// It is checked before and after every step; each step ends with an event
-// fence through the session's own queue (talkLog.fence), so a decision the
+// It is checked before and after every step, each check after an event
+// fence through the session's own queue (talkLog.fence), so a decision a
 // step caused is checked at that step:
 //
 //   - words decided confirmed, or in Saved, only when the reply they belong
@@ -245,9 +245,10 @@ func answerLegal(prefix []step) bool {
 //     by Closed: unknown never changes;
 //   - words of a reply an act's hold met before its AgentAudioDone, or that
 //     began during an act's hold, or that the room cut before its
-//     AgentAudioDone, unknown, and never in Saved, whatever later played; so
-//     too, while the blocked device has taken no voiced frame, every begun
-//     reply an act's hold or a cut meets that no plain hold met first;
+//     AgentAudioDone, unknown already at the step that rules it, and never
+//     in Saved, whatever later played; so too, while the blocked device has
+//     taken no voiced frame, every begun reply an act's hold or a cut meets
+//     that no plain hold met first;
 //   - with plain holds alone, no words unknown: what a plain hold kept from
 //     the room is held, which the loop gives the next session as Seed.Held
 //     (TestALateAnswerIsHeldAndPlaysOnGoAhead), never Saved;
@@ -255,8 +256,8 @@ func answerLegal(prefix []step) bool {
 //     every reply played whole, so every fragment confirmed and in Saved.
 //
 // Its device never fails and the trace has no Cancel but the session's own:
-// a failure or an outside Cancel, and a plain hold after it, are the
-// deterministic TestReviewR4 tests'.
+// a failure or an outside Cancel, and a plain hold before or after it, are
+// the deterministic TestReviewR4 and TestReviewR5 tests'.
 func TestEveryInterleavingKeepsTheDeliveryContract(t *testing.T) {
 	for replies := 1; replies <= 3; replies++ {
 		t.Run(fmt.Sprintf("%d replies", replies), func(t *testing.T) {
@@ -414,9 +415,18 @@ func replyOf(text string) int {
 	return r - 1
 }
 
-// check holds the contract over what was observed so far.
+// check holds the contract over what was observed so far. Every check comes
+// after a fence (talkLog.fence), so the events the steps before it caused
+// are all in: a fragment of a reply the model rules unknown has been decided
+// unknown by then, since the session decides it at once (deliverLocked).
 func (m *deliveryModel) check(t *testing.T, l *talkLog, d *sampleDevice, conv voice.Conversation, where string) {
 	t.Helper()
+	for i := range l.said {
+		e := &l.said[i]
+		if r := replyOf(e.Text); r >= 0 && m.unknown[r] != "" && l.outcome[e.Fragment] == 0 {
+			t.Fatalf("%s: reply %d's words are undecided, want unknown already: %s", where, r+1, m.unknown[r])
+		}
+	}
 	for key, outcome := range l.outcome {
 		r := replyOf(l.byKey[key].Text)
 		if r < 0 {
@@ -459,7 +469,7 @@ func runDeliveryTrace(t *testing.T, replies int, trace []step, block bool, p pat
 	mode := o.conv.(voice.AudioHoldMode)
 	calls := 0
 	for i, s := range trace {
-		l.drain()
+		l.fence()
 		m.check(t, l, d, o.conv, fmt.Sprintf("before step %d (%s)", i, s))
 		m.apply(i, s)
 		switch s.kind {
@@ -512,7 +522,9 @@ func runDeliveryTrace(t *testing.T, replies int, trace []step, block bool, p pat
 				return true
 			})
 		}
-		l.drain()
+		// Every step ends with a fence, whatever it did: a decision it
+		// caused is checked at it.
+		l.fence()
 		m.check(t, l, d, o.conv, fmt.Sprintf("after step %d (%s)", i, s))
 	}
 	d.openGate()

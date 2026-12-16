@@ -1,11 +1,16 @@
 package dgagent
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
+	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
 
@@ -26,6 +31,8 @@ import (
 //	close_keeps_undecided  Close decides nothing: words undecided at Close stay undecided past Closed
 //	held_any_loss          a reply a plain hold dropped is held whatever lost its audio, a failure or another Cancel first (Sol's round 4 at 68d4705d)
 //	saved_unknown          Saved gives unknown words once every possible owner's last sample reached a returned device write (Sol's round 4)
+//	any_cancel_held        a plain hold holds written samples whatever Cancel ended their Playback, an outside one too (Sol's round 5 at 62633786)
+//	defer_delivered        each Delivered is sent at the next decision, one step late
 var deliveryFault = os.Getenv("DGAGENT_DELIVERY_FAULT")
 
 // Delivery (K1): what the room heard of the agent's words. Every word of a
@@ -144,6 +151,8 @@ func (s *session) outcomeLocked(sp *speech) voice.Outcome {
 		return voice.OutcomeConfirmed
 	case deliveryFault == "held_any_loss" && sp.dropped && s.hold && !s.discard:
 		return voice.OutcomeHeld
+	case deliveryFault == "any_cancel_held" && settled < k && sp.heldOnly && cancelledEnd(sp.pb):
+		return voice.OutcomeHeld
 	case settled < k && !sp.heldCut, k < total && !sp.heldOnly:
 		return voice.OutcomeUnknown
 	default:
@@ -172,11 +181,12 @@ func (s *session) watchLocked(sp *speech, k int64) {
 	}()
 }
 
-// deliverLocked gives each fragment whose possible owners are all decided
-// the worst of their outcomes: unknown if any is unknown, else held if any
-// is held, else confirmed. One Delivered decides the fragments that come out
-// the same and share one owner; a fragment of several possible owners is
-// decided under none (Speech 0). s.mu is held.
+// deliverLocked gives each fragment the worst outcome of its possible
+// owners: unknown as soon as any is unknown, whatever the others will be;
+// else, once all are decided, held if any is held, else confirmed. One
+// Delivered decides the fragments that come out the same and share one
+// owner; a fragment of several possible owners is decided under none
+// (Speech 0). s.mu is held.
 func (s *session) deliverLocked() {
 	type decision struct {
 		speech  uint64
@@ -186,15 +196,12 @@ func (s *session) deliverLocked() {
 	var decided []decision
 	kept := s.undecided[:0]
 	for _, f := range s.undecided {
-		outcome := voice.Outcome(0)
+		outcome, waiting := voice.Outcome(0), false
 		for _, sp := range f.owners {
-			if sp.outcome == 0 {
-				outcome = 0
-				break
-			}
+			waiting = waiting || sp.outcome == 0
 			outcome = max(outcome, sp.outcome)
 		}
-		if outcome == 0 {
+		if outcome != voice.OutcomeUnknown && waiting {
 			kept = append(kept, f)
 			continue
 		}
@@ -212,9 +219,29 @@ func (s *session) deliverLocked() {
 	clear(s.undecided[len(kept):])
 	s.undecided = kept
 	now := time.Now()
+	var events []voice.TalkEvent
 	for _, d := range decided {
-		s.emit(&voice.TalkEvent{Kind: voice.Delivered, Speech: d.speech, Fragments: d.keys, Outcome: d.outcome, At: now})
+		events = append(events, voice.TalkEvent{Kind: voice.Delivered, Speech: d.speech, Fragments: d.keys, Outcome: d.outcome, At: now})
 	}
+	if deliveryFault == "defer_delivered" {
+		late, _ := deferredDelivered.Swap(s, events)
+		events, _ = late.([]voice.TalkEvent)
+	}
+	for i := range events {
+		s.emit(&events[i])
+	}
+}
+
+// deferredDelivered is defer_delivered's Delivered events held back, by
+// session, until its next decision.
+var deferredDelivered sync.Map
+
+// cancelledEnd is any_cancel_held's test (round 5's cancelledEnd): pb's
+// generation ended with a Cancel, whoever's.
+func cancelledEnd(pb *audio.Playback) bool {
+	done, stop := context.WithCancel(context.Background())
+	stop()
+	return errors.Is(pb.WaitSettled(done, math.MaxInt64), audio.ErrCancelled)
 }
 
 // addFragmentLocked records words of the agent's under owner, the reply

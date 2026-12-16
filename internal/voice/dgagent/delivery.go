@@ -128,11 +128,12 @@ func (s *session) watchLocked(sp *speech, k int64) {
 	}()
 }
 
-// deliverLocked gives each fragment whose possible owners are all decided
-// the worst of their outcomes: unknown if any is unknown, else held if any
-// is held, else confirmed. One Delivered decides the fragments that come out
-// the same and share one owner; a fragment of several possible owners is
-// decided under none (Speech 0). s.mu is held.
+// deliverLocked gives each fragment the worst outcome of its possible
+// owners: unknown as soon as any is unknown, whatever the others will be;
+// else, once all are decided, held if any is held, else confirmed. One
+// Delivered decides the fragments that come out the same and share one
+// owner; a fragment of several possible owners is decided under none
+// (Speech 0). s.mu is held.
 func (s *session) deliverLocked() {
 	type decision struct {
 		speech  uint64
@@ -142,15 +143,12 @@ func (s *session) deliverLocked() {
 	var decided []decision
 	kept := s.undecided[:0]
 	for _, f := range s.undecided {
-		outcome := voice.Outcome(0)
+		outcome, waiting := voice.Outcome(0), false
 		for _, sp := range f.owners {
-			if sp.outcome == 0 {
-				outcome = 0
-				break
-			}
+			waiting = waiting || sp.outcome == 0
 			outcome = max(outcome, sp.outcome)
 		}
-		if outcome == 0 {
+		if outcome != voice.OutcomeUnknown && waiting {
 			kept = append(kept, f)
 			continue
 		}
