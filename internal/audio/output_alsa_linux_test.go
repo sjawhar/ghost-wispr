@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,6 +78,15 @@ type fakePCM struct {
 	// status a counted drop reads and the drop.
 	delayFails, statusFails bool
 	dropProgress            int
+	// attributing makes a device that plays in real time weigh each underrun
+	// against the host's delays: each look at the device first reads how
+	// long each of the process's threads has waited on a run queue for a
+	// processor (readThreadWaits). lastFull is the read before the device was
+	// last left full, within a period, and causes holds what each underrun
+	// found (attribute).
+	attributing bool
+	lastFull    threadWaits
+	causes      []underrunCause
 }
 
 func newFakePCM(rate, buffer int) *fakePCM {
@@ -137,9 +147,18 @@ func (p *fakePCM) writei(interleaved []int16, frames int) int {
 			return -int(syscall.EPIPE)
 		}
 		run := p.runs[len(p.runs)-1]
+		var waits threadWaits
+		if p.attributing {
+			// Read before the clock, so that a wait between the two lies in
+			// the window an underrun weighs, not before it.
+			waits.byThread, waits.err = readThreadWaits()
+		}
 		now := time.Now()
 		held := len(run.samples) - p.consumed(run, now)
 		if run.started && held == 0 && !p.lockstep {
+			if p.attributing {
+				p.attribute(now.Sub(run.start.Add(time.Duration(len(run.samples))*time.Second/time.Duration(p.rate))), waits)
+			}
 			run.heard, run.stopped = len(run.samples), true // what was in flight plays out
 			p.xrun = true
 			p.xruns++
@@ -153,6 +172,11 @@ func (p *fakePCM) writei(interleaved []int16, frames int) int {
 			written += fit
 			if !run.started && len(run.samples) >= p.buffer {
 				run.start, run.started, run.startClock = now, true, p.clock
+			}
+			if p.attributing && held+fit >= p.buffer-p.rate*int(alsaPeriod/time.Millisecond)/1000 {
+				// From here the mixer has the whole buffer's slack: an
+				// underrun later is late by all of it.
+				p.lastFull = waits
 			}
 		}
 		if written == frames {
@@ -175,6 +199,44 @@ func (p *fakePCM) writei(interleaved []int16, frames int) int {
 		time.Sleep(wait)
 		p.mu.Lock()
 	}
+}
+
+// threadWaits is how long each of the process's threads, by thread id, had
+// waited on a run queue for a processor when read (readThreadWaits); err
+// says why they could not be read.
+type threadWaits struct {
+	byThread map[string]time.Duration
+	err      error
+}
+
+// underrunCause is what an underrun found: how long the device had run dry
+// when a write found it so, and how long the process's threads had waited in
+// all on a run queue for a processor since the read before the device was
+// last left full; err says that wait is not known.
+type underrunCause struct {
+	dry, waited time.Duration
+	err         error
+}
+
+// attribute records an underrun, the device dry for dry, with the waits for
+// a processor from the read before the device was last left full to now, a
+// read taken as the mixer found the device dry. A thread's wait counts once
+// it runs again, so every wait that held the mixer back counts by now: the
+// mixer runs, and so did each thread it waited on. The caller holds mu.
+func (p *fakePCM) attribute(dry time.Duration, now threadWaits) {
+	cause := underrunCause{dry: dry, err: errors.Join(p.lastFull.err, now.err)}
+	if p.lastFull.byThread == nil && cause.err == nil {
+		cause.err = errors.New("no read of the waits before the device was last full")
+	}
+	for tid, w := range now.byThread {
+		cause.waited += w - p.lastFull.byThread[tid] // a thread begun since counts from zero
+	}
+	for tid := range p.lastFull.byThread {
+		if _, ok := now.byThread[tid]; !ok && cause.err == nil {
+			cause.err = fmt.Errorf("thread %s exited before the underrun, so what it waited is not known", tid)
+		}
+	}
+	p.causes = append(p.causes, cause)
 }
 
 // recover recovers as snd_pcm_recover does: an underrun by a prepare; a
@@ -691,13 +753,23 @@ func TestALSAStreamLogsTheWayEachCancelTookBack(t *testing.T) {
 // room.
 //
 // The model holds only on a host that runs the process's threads when they
-// are ready, as the Pi's four processors do. A host that holds them back (two
-// processors shared with busy loops, or with other packages' tests) can make
-// the mixer late by itself, so the test reads how long the threads ran and
-// how long they waited on a run queue (/proc/self/task/*/schedstat). An
-// underrun fails the test when the host ran them for at least keepUpShare of
-// the time they were ready; else the run cannot judge the mixer, and skips as
-// UNKNOWN. A run with no underrun passes however loaded the host was.
+// are ready, as the Pi's four processors do. A host that keeps them waiting
+// for a processor (two processors shared with busy loops, or with other
+// packages' tests) can make the mixer late by itself. So the device weighs
+// each underrun (fakePCM.attribute) against how long all the process's
+// threads waited on a run queue, in all, since the device was last full
+// (/proc/self/task/*/schedstat). Since then the mixer has been late by the
+// buffer's slack and by the time the device ran dry, and the host can have
+// added no more than those waits: the mixer thread's own, or those of a
+// thread the mixer waited on for a lock, a Go processor or a timer. The
+// mixer thread's own waits are not enough: on two processors shared with ten
+// busy loops, 11 of 104 underruns came with it waiting less than a period and
+// the other threads far longer than the device ran dry (INFRA-1027). An
+// underrun fails the test only when the threads waited less, in all, than
+// the time the device ran dry: on a host that ran the process whenever it was
+// ready, the mixer would still have run the device dry. Any other underrun,
+// or one whose waits could not be read, skips as UNKNOWN. A run with no
+// underrun passes however loaded the host was.
 func TestALSAOutputKeepsUpUnderLoad(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 	var stop atomic.Bool
@@ -718,9 +790,9 @@ func TestALSAOutputKeepsUpUnderLoad(t *testing.T) {
 	defer func() { stop.Store(true); busy.Wait() }()
 
 	pcm := newFakePCM(48000, 48000*int(alsaBuffer/time.Millisecond)/1000)
+	pcm.attributing = true
 	out := outputOnPCM(t, pcm, 100*time.Millisecond)
 	ctx := testContext(t)
-	before, beforeErr := readThreadsSched()
 	voice, chime := out.Begin(InputVoice, nil), out.Begin(InputChime, nil)
 	done := make(chan error, 2)
 	go func() {
@@ -740,93 +812,76 @@ func TestALSAOutputKeepsUpUnderLoad(t *testing.T) {
 	// The stream closes once it has played only silence for the idle time:
 	// every write the mixer made to it is in.
 	waitFor(t, "the speaker's stream to close", pcm.isClosed)
-	after, afterErr := readThreadsSched()
 	frames := 0
 	pcm.heard(func(int16, time.Time) { frames++ })
 	if frames < 3*48000-pcm.buffer {
 		t.Fatalf("control: the device played %d frames, want the three seconds of audio", frames)
 	}
 	pcm.mu.Lock()
-	xruns, headroom := pcm.xruns, time.Duration(pcm.minHeld)*time.Second/time.Duration(pcm.rate)
+	xruns, headroom, causes := pcm.xruns, time.Duration(pcm.minHeld)*time.Second/time.Duration(pcm.rate), slices.Clone(pcm.causes)
 	pcm.mu.Unlock()
-	ran, waited, complete := schedSince(before, after)
-	share := float64(ran) / float64(ran+waited)
-	t.Logf("underruns: %d; least audio the device held at a write: %v of %v; the host ran this process's threads for %v and kept them waiting for %v (share %.2f)", xruns, headroom, alsaBuffer, ran, waited, share)
-	switch {
-	case xruns == 0:
-	case beforeErr != nil || afterErr != nil || !complete:
-		t.Skipf("UNKNOWN: %d underruns, and this process's threads' run times could not be read whole (%v; %v; each thread read twice: %t), so the host's part in them is not known", xruns, beforeErr, afterErr, complete)
-	case share < keepUpShare:
-		t.Skipf("UNKNOWN: %d underruns, but the host ran this process's threads only %.0f%% of the time they were ready, under the %.0f%% a host must give for an underrun to be the mixer's", xruns, 100*share, 100*keepUpShare)
-	default:
-		t.Fatalf("%d underruns in three seconds under load, with the host running this process's threads %.0f%% of the time they were ready", xruns, 100*share)
+	t.Logf("underruns: %d; least audio the device held at a write: %v of %v", xruns, headroom, alsaBuffer)
+	if len(causes) != xruns {
+		t.Fatalf("control: %d underruns, %d of them weighed", xruns, len(causes))
+	}
+	unknown := 0
+	for i, c := range causes {
+		t.Logf("underrun %d: the device ran dry for %v; since it was last full this process's threads waited %v in all for a processor", i+1, c.dry, c.waited)
+		switch {
+		case c.err != nil:
+			t.Logf("underrun %d: the waits are not known: %v", i+1, c.err)
+			unknown++
+		case c.waited >= c.dry:
+			unknown++
+		default:
+			t.Errorf("underrun %d is the mixer's: the device ran dry for %v, longer than the %v this process's threads waited in all for a processor since it was last full", i+1, c.dry, c.waited)
+		}
+	}
+	if unknown > 0 && !t.Failed() {
+		t.Skipf("UNKNOWN: %d of %d underruns came while the host kept this process's threads waiting for a processor, in all, at least as long as the device ran dry, so the host can have made them", unknown, xruns)
 	}
 }
 
-// keepUpShare is the least share of the time this process's threads are
-// ready to run that a host must run them for, for an underrun in
-// TestALSAOutputKeepsUpUnderLoad to be the mixer's (INFRA-1027). On two
-// processors shared with ten or twenty busy loops the threads ran 6 to 13%
-// of it, and the test without this rule failed in up to 28 of 30 runs; on
-// twelve processors shared with other work they ran 80 to 100% of it, the
-// device never held less than 63 ms of its 80, and a mixer held up once for
-// 200 ms underran and failed the test in each of 3 runs.
-const keepUpShare = 0.5
+// readThreadWait reads how long the thread whose schedstat is at path has
+// waited on a run queue for a processor: the file's second field, in
+// nanoseconds.
+func readThreadWait(path string) (time.Duration, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) != 3 {
+		return 0, fmt.Errorf("%s holds %q, not a run time, a run delay and a count", path, data)
+	}
+	ns, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", path, err)
+	}
+	return time.Duration(ns), nil
+}
 
-// threadSched is how long a thread has run on a processor and how long it
-// has waited on a run queue for one: the first two fields of its
-// /proc/self/task/<tid>/schedstat, in nanoseconds.
-type threadSched struct{ ran, waited time.Duration }
-
-// readThreadsSched reads threadSched for each thread of this process.
-func readThreadsSched() (map[string]threadSched, error) {
+// readThreadWaits reads readThreadWait for each thread of this process.
+func readThreadWaits() (map[string]time.Duration, error) {
 	tasks, err := os.ReadDir("/proc/self/task")
 	if err != nil {
 		return nil, err
 	}
-	threads := make(map[string]threadSched, len(tasks))
+	waits := make(map[string]time.Duration, len(tasks))
 	for _, task := range tasks {
-		path := "/proc/self/task/" + task.Name() + "/schedstat"
-		data, err := os.ReadFile(path)
+		w, err := readThreadWait("/proc/self/task/" + task.Name() + "/schedstat")
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // the thread has exited
 		}
 		if err != nil {
 			return nil, err
 		}
-		fields := strings.Fields(string(data))
-		if len(fields) != 3 {
-			return nil, fmt.Errorf("%s holds %q, not a run time, a run delay and a count", path, data)
-		}
-		var ns [2]int64
-		for i := range ns {
-			if ns[i], err = strconv.ParseInt(fields[i], 10, 64); err != nil {
-				return nil, fmt.Errorf("%s: %w", path, err)
-			}
-		}
-		threads[task.Name()] = threadSched{ran: time.Duration(ns[0]), waited: time.Duration(ns[1])}
+		waits[task.Name()] = w
 	}
-	if len(threads) == 0 {
+	if len(waits) == 0 {
 		return nil, errors.New("/proc/self/task lists no thread with a schedstat")
 	}
-	return threads, nil
-}
-
-// schedSince is how long, in all, the threads read after ran and waited
-// since before, a thread begun since counting from zero. complete says every
-// thread read before was read again, and some ran: what one that exited in
-// between did is not known.
-func schedSince(before, after map[string]threadSched) (ran, waited time.Duration, complete bool) {
-	for tid, now := range after {
-		ran += now.ran - before[tid].ran
-		waited += now.waited - before[tid].waited
-	}
-	for tid := range before {
-		if _, ok := after[tid]; !ok {
-			return ran, waited, false
-		}
-	}
-	return ran, waited, ran > 0
+	return waits, nil
 }
 
 // TestALSAStreamLogsEveryUnderrunItRecoversFrom fails if a write after an
