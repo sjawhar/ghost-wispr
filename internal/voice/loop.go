@@ -151,13 +151,14 @@ type loopTiming struct {
 // the function set and are answered; their record and timing lines name the
 // exchange's recorder session. Every consent event closes the voice at once.
 //
-// Its methods never wait on a voice, the function set or the record: those
-// run on goroutines of their own, so the capture gate and the transcript
-// reader are never held.
+// Its methods never wait on a voice, the function set, the record or the
+// journal: those run on goroutines of their own, so the capture gate and the
+// transcript reader are never held.
 type Loop struct {
 	cfg     LoopConfig
 	after   func(time.Duration, func()) loopTimer
-	logf    func(string, ...any)
+	logf    func(string, ...any) // queues on journal
+	journal *journal             // writes logf's lines and the timing lines
 	ctx     context.Context
 	cancel  context.CancelFunc
 	effects *loopQueue // record rows and /ws events, in order
@@ -356,8 +357,9 @@ func newLoop(c *LoopConfig, o loopOptions) *Loop {
 	ctx, cancel := context.WithCancel(context.Background())
 	floor := make(chan struct{})
 	close(floor)
+	j := newJournal(o.logf)
 	l := &Loop{
-		cfg: cfg, after: o.after, logf: o.logf, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
+		cfg: cfg, after: o.after, logf: j.printf, journal: j, ctx: ctx, cancel: cancel, effects: newLoopQueue(),
 		floor: floor, numbers: map[string]int{}, speeches: map[uint64]*loopExchange{}, sounds: map[*loopSound]struct{}{},
 	}
 	l.gs.idle = make(chan struct{})
@@ -532,7 +534,8 @@ func (l *Loop) Stop(reason string) {
 }
 
 // Close closes the voice, as shutdown does, and the loop with it. It waits,
-// up to loopCloseWait, for every goroutine it started.
+// up to loopCloseWait in all, for every goroutine it started and then for its
+// journal to write what it holds.
 func (l *Loop) Close() {
 	l.cfg.Tap.Reset()
 	l.mu.Lock()
@@ -549,9 +552,12 @@ func (l *Loop) Close() {
 	}
 	l.cancel()
 	l.effects.close()
+	deadline := time.Now().Add(loopCloseWait)
 	if !l.gs.wait(loopCloseWait) {
-		l.logf("voice: a goroutine of the loop did not return within %v of shutdown", loopCloseWait)
+		// Posted, not written: Close calls no log, and waits for nothing more.
+		l.journal.post("voice: a goroutine of the loop did not return within %v of shutdown", loopCloseWait)
 	}
+	l.journal.close(time.Until(deadline))
 }
 
 // consentLocked closes every conversation at once (R3), cancels the speaker
@@ -2256,9 +2262,12 @@ func (l *Loop) setRowLocked(c *loopCall, status string) {
 	})
 }
 
+// timingLocked writes a timing line, through the journal: the line holds its
+// own times, so its write may come later.
 func (l *Loop) timingLocked(event, sessionID string, at monoclock.Stamp, kv ...any) {
-	if l.cfg.Timing != nil {
-		l.cfg.Timing(event, sessionID, at, kv...)
+	if timing := l.cfg.Timing; timing != nil {
+		kv = slices.Clone(kv)
+		l.journal.write(func() { timing(event, sessionID, at, kv...) })
 	}
 }
 

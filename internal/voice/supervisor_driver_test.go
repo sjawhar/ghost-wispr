@@ -160,6 +160,7 @@ func TestAnExchangeAtItsCapSaysSo(t *testing.T) {
 	r.heard("Wispr, what is happening?", true, true)
 	sess := r.waitSession()
 	eventually(t, "the exchange ended at its cap", func() bool { _, _, closed := sess.state(); return closed })
+	r.s.journal.flush(t)
 	mu.Lock()
 	defer mu.Unlock()
 	for _, line := range logs {

@@ -15,12 +15,15 @@ var parallelSlots = make(chan struct{}, 4)
 // cap(parallelSlots) at a time, after every test that does not. A test that
 // calls it writes no package-level variable that a test shortens
 // (ownWordsKept, recentKept, exchangeMax, leadLineDropWithin), changes no
-// process state (slog's default logger, GOMAXPROCS), and reads nothing of
-// the whole process that other tests change (testing.AllocsPerRun counts
-// the process's allocations, runtime.Stack with all set reads every
-// goroutine's stack). The tests that do run alone, before it, and restore
+// process state (slog's default logger, GOMAXPROCS), reads nothing of the
+// whole process that other tests change (testing.AllocsPerRun counts the
+// process's allocations, runtime.Stack with all set reads every goroutine's
+// stack, runtime.NumGoroutine counts them), and holds no write of the
+// process's one journal worker (a log or timing write that does not return
+// holds every test's). The tests that do run alone, before it, and restore
 // what they change, so it may read it. The package's code writes none of its
-// package-level variables while it runs. A test that bounds wall time
+// package-level variables while it runs but the journal (theJournal), which
+// the tests share as the process's loops do. A test that bounds wall time
 // tightly is best left alone: beside others on a busy machine its timing
 // slips. Call it first, in a top-level test only: a test that holds a slot
 // while its subtests wait for one would deadlock.

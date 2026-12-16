@@ -79,6 +79,7 @@ func TestTheSpeakersAudibleTimesReachTheTimingLog(t *testing.T) {
 	for i := range sent {
 		speaker.hear(&sent[i])
 	}
+	r.s.journal.flush(t)
 	mu.Lock()
 	got, gotAt := append([][]any(nil), lines...), append([]monoclock.Stamp(nil), stamps...)
 	mu.Unlock()
