@@ -2090,12 +2090,20 @@ func (s *session) finishLocked(err error) {
 		}
 	}
 	// The close cuts the session's audio still to play: the open speech's,
-	// and any a speech D1 closed left waiting on the speaker.
+	// and any a speech D1 closed left waiting on the speaker. It cancels that
+	// audio before it stops listing the speeches, both under playMu, so a
+	// Close that reads the list (cutPlayback) finds the speeches or finds
+	// their audio cancelled. The context ends first: a play loop whose write
+	// the Cancel fails then reports nothing (playbackFailed).
 	cut := active != nil
+	s.cancel()
 	s.playMu.Lock()
 	for _, sp := range s.playing {
 		cut = cut || sp.mayPlay()
 		sp.stop()
+	}
+	if cut {
+		s.start.Out.Cancel(audio.InputVoice)
 	}
 	s.playing = nil
 	s.playMu.Unlock()
@@ -2120,11 +2128,7 @@ func (s *session) finishLocked(err error) {
 	s.flushPendingLocked()
 	s.flushHeardLocked()
 	s.mu.Unlock()
-	s.cancel()
 	_ = s.conn.Close()
-	if cut {
-		s.start.Out.Cancel(audio.InputVoice)
-	}
 	if s.removeSpeech != nil {
 		s.removeSpeech()
 	}

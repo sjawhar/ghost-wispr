@@ -67,6 +67,127 @@ func TestCloseKeepsItsBoundWhileTheTeardownHoldsTheSession(t *testing.T) {
 	q.nothingPlaysAfterClose(t)
 }
 
+// TestCloseCutsWhatTheTeardownHasNotYetCancelled fails if the teardown stops
+// listing a speech whose audio the Output still holds before it cancels that
+// audio: a Close in between finds nothing to cut, and the audio plays after it
+// returns (Sol's review of #285, round 2). A speech of 100 ms has started on
+// an open stream, whose second write the test holds. The server confirms the
+// close, and the teardown waits, holding the session's lock, to report the
+// speech's end on the event queue the test holds. Close must return within
+// 500 ms with the speech's playback ended, and once the stream goes on it
+// may take no more of the speech than the frame it was writing.
+func TestCloseCutsWhatTheTeardownHasNotYetCancelled(t *testing.T) {
+	stream := &pausedStream{gate: make(chan struct{}), paused: make(chan struct{}), written: make(chan struct{}, 64)}
+	release := sync.OnceFunc(func() { close(stream.gate) })
+	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		return stream, SampleRate, nil
+	}})
+	t.Cleanup(func() { release(); _ = output.Close() })
+	s, conn := openLifecycleSession(t, output, nil)
+	conn.OutputTranscript("The answer under way.")
+	pcm := make([]int16, SampleRate/10)
+	for i := range pcm {
+		pcm[i] = 1000
+	}
+	conn.OutputAudio(pcm)
+	lifecycleEvent(t, s, voice.SpeechStarted)
+	lifecycleEvent(t, s, voice.Said)
+	select {
+	case <-stream.paused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("control: the stream did not reach its second write")
+	}
+	s.mu.Lock()
+	active := s.current
+	s.mu.Unlock()
+	if active == nil {
+		t.Fatal("control: no speech under way")
+	}
+
+	s.eventMu.Lock()
+	letEventsGo := sync.OnceFunc(s.eventMu.Unlock)
+	t.Cleanup(letEventsGo)
+	conn.SessionClosed()
+	waitTeardownReporting(t, s)
+	started := time.Now()
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(started); took > 500*time.Millisecond {
+			t.Fatalf("Close took %v while the teardown held the session's lock; K1 gives it 500ms", took)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close exceeded its 500ms bound while the teardown held the session's lock")
+	}
+	if _, _, ended := active.playback.SpeechProgress(); !ended {
+		t.Error("Close returned with the speech's playback not cancelled")
+	}
+	before := stream.voicedSamples()
+	release()
+	for range 8 {
+		select {
+		case <-stream.written:
+		case <-time.After(10 * time.Second):
+			t.Fatal("control: the stream stopped taking frames")
+		}
+	}
+	// The write the stream held was under way when Close began: one frame.
+	if n, frame := stream.voicedSamples()-before, SampleRate/100; n > frame {
+		t.Errorf("the stream took %d samples of the speech after Close returned, more than the %d of the frame it was writing", n, frame)
+	}
+}
+
+// pausedStream holds its second write until gate closes, signalling paused
+// when that write begins, counts the voiced samples written to it, and
+// signals each write.
+type pausedStream struct {
+	gate, paused chan struct{}
+	pause        sync.Once
+	written      chan struct{}
+
+	mu     sync.Mutex
+	writes int
+	voiced int
+}
+
+func (s *pausedStream) Write(frame []int16) error {
+	s.mu.Lock()
+	index := s.writes
+	s.writes++
+	s.mu.Unlock()
+	if index == 1 {
+		s.pause.Do(func() { close(s.paused) })
+		<-s.gate
+	}
+	n := 0
+	for _, sample := range frame {
+		if sample != 0 {
+			n++
+		}
+	}
+	s.mu.Lock()
+	s.voiced += n
+	s.mu.Unlock()
+	select {
+	case s.written <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (s *pausedStream) voicedSamples() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.voiced
+}
+
+func (*pausedStream) Close() error       { return nil }
+func (*pausedStream) Drop() (int, error) { return 0, nil }
+
 // queuedSpeech is a session whose one speech holds its words and has its
 // audio queued on an Output that has not yet opened its stream: the speech
 // has not started. release lets the stream open; letEventsGo lets go of the
