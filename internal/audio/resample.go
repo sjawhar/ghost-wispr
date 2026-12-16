@@ -80,10 +80,22 @@ func (r *resampler) reset() {
 // bypass reports whether the resampler passes samples through unchanged.
 func (r *resampler) bypass() bool { return r.from == r.to }
 
+// output is the output sample at the current position.
+func (r *resampler) output() float32 {
+	phase := r.frac * r.phases / r.to
+	row := r.coefs[phase*r.taps : (phase+1)*r.taps]
+	in := r.window[r.pos : r.pos+r.taps]
+	var y float32
+	for j, c := range row {
+		y += c * in[j]
+	}
+	return y
+}
+
 // filterInputs is the filter's coefficients for the output sample at the
-// current position and the input samples they weigh, oldest first: the
-// output is the sum of their products, taken in order. outputInput's
-// ownParts sums them by whose samples they are.
+// current position and the input samples they weigh, oldest first: output
+// sums their products, in order. outputInput's ownParts sums them by whose
+// samples they are, where the filter holds more than one playback's.
 func (r *resampler) filterInputs() (row, window []float32) {
 	phase := r.frac * r.phases / r.to
 	return r.coefs[phase*r.taps : (phase+1)*r.taps], r.window[r.pos : r.pos+r.taps]

@@ -73,9 +73,9 @@ func TestCancelPlaybacksDropsAPlaybackBetweenTwoOthers(t *testing.T) {
 
 // TestCancelPlaybacksDropsWhatTheResamplerHolds fails if a cut playback's
 // samples in the resampler's filter, or in the frames the device gives back,
-// still reach the stream, or if the cut changes any sample of another
-// playback's audio that shares positions with them: what the stream takes
-// after the frame in flight must equal, bit for bit, what a run takes that
+// still reach the stream, or if the cut changes another playback's audio
+// that shares positions with them: what the stream takes after the frame in
+// flight must equal, to within cutRounding, what a run takes that
 // gave back the same frames with the cut playback's samples silent and no
 // cut. p queues 20 ms of 24 kHz audio at 20000, and q 30 ms at 1000 after
 // it, for a 48 kHz stream. Held at its second write, the stream has the
@@ -95,8 +95,8 @@ func TestCancelPlaybacksDropsWhatTheResamplerHolds(t *testing.T) {
 			if n := countAbove(got, 500); n < 1000 {
 				t.Errorf("after the cut the stream took %d samples of the other playback above 500, want most of its 1,440", n)
 			}
-			if changed := changedSamples(got, want); changed != 0 {
-				t.Errorf("the cut changed %d samples of the other playback, against the run with the cut playback's samples silent", changed)
+			if off := samplesOff(got, want, cutRounding); off != 0 {
+				t.Errorf("the cut moved %d samples of the other playback by more than %d, against the run with the cut playback's samples silent", off, cutRounding)
 			}
 		})
 	}
@@ -139,16 +139,27 @@ func resamplerHoldRun(t *testing.T, cut bool, held int) []int16 {
 	return s.samplesFrom(held + 1)[:6*480]
 }
 
+// cutRounding is how far a cut may move a sample of the others' audio from a
+// run with the cut playback's samples silent. Where playbacks' audio meets in
+// the resampler's filter, the others' parts add in another order than the
+// filter's one sum (outputInput.ownParts), and that rounding can move a PCM16
+// sample by 1.
+const cutRounding = 1
+
 // changedSamples counts the samples where got differs from want, a longer
 // slice's extra samples included.
-func changedSamples(got, want []int16) int {
-	changed := max(len(got), len(want)) - min(len(got), len(want))
+func changedSamples(got, want []int16) int { return samplesOff(got, want, 0) }
+
+// samplesOff counts the samples where got differs from want by more than by,
+// a longer slice's extra samples included.
+func samplesOff(got, want []int16, by int) int {
+	off := max(len(got), len(want)) - min(len(got), len(want))
 	for i := range min(len(got), len(want)) {
-		if got[i] != want[i] {
-			changed++
+		if abs(int(got[i])-int(want[i])) > by {
+			off++
 		}
 	}
-	return changed
+	return off
 }
 
 // TestCancelPlaybacksTakesBackWhatTheDeviceHolds fails if the mixer does not
@@ -241,8 +252,8 @@ func replayFixture(t *testing.T, s *cutStream, out *Output) *Playback {
 // TestCancelPlaybacksSilencesAShortPlaybackBetweenTwoOthers fails if a cut
 // playback shorter than one stream position, between two others in the
 // positions its sample reaches, plays again when the device's audio is
-// taken back, or if the cut changes any sample of the others: the replay
-// must equal, bit for bit, the replay of a run that took the same audio back
+// taken back, or if the cut changes the others: the replay must equal, to
+// within cutRounding, the replay of a run that took the same audio back
 // with p's sample silent and no cut (Sol's review of #285, round 7: 32
 // samples of the others went silent). q1 queues 10 ms at 96 kHz of 1000, p
 // one sample of 30000, and q2 10 ms of 2000, for a 48 kHz stream; the stream
@@ -254,8 +265,8 @@ func TestCancelPlaybacksSilencesAShortPlaybackBetweenTwoOthers(t *testing.T) {
 	if m := maxAbs(got); m > 3000 {
 		t.Errorf("the replay wrote a sample of %d: the cut playback's spike, mixed with the others'", m)
 	}
-	if changed := changedSamples(got, want); changed != 0 {
-		t.Errorf("the cut changed %d samples of the other playbacks in the replay, against the replay with the cut playback's sample silent", changed)
+	if off := samplesOff(got, want, cutRounding); off != 0 {
+		t.Errorf("the cut moved %d samples of the other playbacks in the replay by more than %d, against the replay with the cut playback's sample silent", off, cutRounding)
 	}
 }
 
@@ -373,6 +384,37 @@ func TestCancelPlaybacksEndsItsSpeechCancelled(t *testing.T) {
 		case <-deadline:
 			t.Fatalf("no speech of q started after p's (p's end: %+v)", ended)
 		}
+	}
+}
+
+// TestCancelPlaybacksReportsOnlyThePlaybacksItEnded fails if CancelPlaybacks
+// reports a playback it did not end: one an earlier cut ended, one a Cancel
+// of its input ended, or one Begin made after the Output closed. A caller
+// tells its own cut from another's by it, as Output.Cancel's report does on
+// #270's branch. The running playbacks, on two inputs, are reported, so the
+// check sees a report at all.
+func TestCancelPlaybacksReportsOnlyThePlaybacksItEnded(t *testing.T) {
+	o := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) { return nil, 0, ErrOutputClosed }})
+	t.Cleanup(func() { _ = o.Close() })
+	first, second := o.Begin(InputVoice, 1), o.Begin(InputVoice, 2)
+	chime := o.Begin(InputChime, 3)
+	if got := o.CancelPlaybacks(first, chime); !slices.Equal(got, []*Playback{first, chime}) {
+		t.Fatalf("the first cut reports %v, want the two playbacks it cut", got)
+	}
+	if got := o.CancelPlaybacks(first, second); !slices.Equal(got, []*Playback{second}) {
+		t.Fatalf("a second cut reports %v, want only the playback the first left running", got)
+	}
+	third := o.Begin(InputVoice, 4)
+	o.Cancel(InputVoice)
+	if got := o.CancelPlaybacks(third); len(got) != 0 {
+		t.Fatalf("a cut of a playback a Cancel of its input ended reports %v, want none", got)
+	}
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closed := o.Begin(InputVoice, 5)
+	if got := o.CancelPlaybacks(closed); len(got) != 0 {
+		t.Fatalf("a cut after Close reports %v, want none: Close ended it", got)
 	}
 }
 

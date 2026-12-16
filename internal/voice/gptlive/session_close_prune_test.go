@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -22,12 +23,16 @@ import (
 // s at 900, share one Output speech on a 24 kHz stream. The stream holds the
 // first write after it has taken all the session's audio, whose last frames
 // are then in the history a take-back gives back; p's audio is far older.
-// The test cuts p, has the Output deliver what that cut emitted
-// (FlushSpeech), and hands the session more audio, which prunes its list.
-// Then Close; then the stream goes on, holding its next write while the
-// trigger's Cancel comes, and gives back 8 frames at its Drop: the replay may
-// hold none of the session's 900s. The control cuts the session's playback
-// directly before Close.
+// p writes 10 ms more, queued behind the session's speech, and the test cuts
+// p: the cut drops that queued audio, so it ends the shared Output speech at
+// once (a control checks the end is delivered), as the session's own audio
+// sits in the history. The session then gets more audio, which prunes its
+// list (Sol's review of #285, round 7: a pruning by the Output speech's end
+// let 1,440 of the session's samples play after Close here). Then Close;
+// then the stream goes on, holding its next write while the trigger's Cancel
+// comes, and gives back 8 frames at its Drop: the replay may hold none of the
+// session's 900s. The control cuts the session's playback directly before
+// Close.
 func TestCloseCutsASpeechAnotherOwnersCutLeftInTheHistory(t *testing.T) {
 	for _, direct := range []bool{false, true} {
 		name := "Close after another owner's cut"
@@ -90,9 +95,43 @@ func TestCloseCutsASpeechAnotherOwnersCutLeftInTheHistory(t *testing.T) {
 				t.Fatal("control: the session counts its speech out of the Output before any cut, with its audio in the history")
 			}
 
+			ends := map[uint64]bool{}
+			var endsMu sync.Mutex
+			t.Cleanup(out.OnSpeech(func(e audio.SpeechEvent) {
+				if !e.Started && e.Input == audio.InputVoice {
+					endsMu.Lock()
+					ends[e.Speech] = true
+					endsMu.Unlock()
+				}
+			}))
+			ended := func() bool {
+				out.FlushSpeech()
+				endsMu.Lock()
+				defer endsMu.Unlock()
+				return ends[gq]
+			}
+			if ended() {
+				t.Fatal("control: the shared Output speech ended before the cut")
+			}
+			if err := p.WriteAll(context.Background(), other, format); err != nil {
+				t.Fatal(err)
+			}
+			if !p.Holds() {
+				t.Fatal("control: the other owner's second write is not queued")
+			}
 			out.CancelPlaybacks(p)
-			out.FlushSpeech()
+			if !ended() {
+				t.Fatal("control: the cut of the other owner's queued audio did not end the Output speech it shared with the session's")
+			}
 			s.outputAudio(base64.StdEncoding.EncodeToString(make([]byte, 480*2)))
+			s.mu.Lock()
+			listed := slices.Contains(s.playingNow(), sp)
+			s.mu.Unlock()
+			// The control shows the replay count can pass: it does not ask
+			// the list.
+			if !listed && !direct {
+				t.Error("the session stopped listing its speech while its audio is in the history a take-back gives back")
+			}
 			trigger := out.Begin("trigger", nil)
 			if err := trigger.WriteAll(context.Background(), other, format); err != nil {
 				t.Fatal(err)
