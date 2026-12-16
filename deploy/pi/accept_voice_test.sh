@@ -52,6 +52,15 @@ check_failed() {
   failures=$((failures + 1))
 }
 
+# GW_TEST_TIMES=FILE: each case's wall time, appended as "NAME START_MS END_MS RC" when its driver
+# ends, and each phase's as "phase:NAME START_MS END_MS -", for finding the slow cases. Unset,
+# nothing is written.
+readonly case_times=${GW_TEST_TIMES:-}
+# record_time NAME START_MS RC: append NAME's line to GW_TEST_TIMES.
+record_time() {
+  [[ -z $case_times ]] || printf '%s %s %s %s\n' "$1" "$2" "$(date +%s%3N)" "$3" >>"$case_times"
+}
+
 # Every file of the run, the fakes' and the driver's, lives in memory, in /dev/shm. The fakes keep
 # the hardware's pace with file writes and renames, and a busy disk stalls those: on the near-full
 # XFS of a 288-CPU development machine a rename took 41 ms at the median and 168 ms at the most
@@ -3535,6 +3544,7 @@ launch() {
   shift
   while (($(jobs -rp | wc -l) >= max_jobs)); do wait -n; done
   (
+    started=$(date +%s%3N)
     dir=$(new_case "$name" "$env" "$scenario")
     for arg in "$@"; do
       if [[ $arg == @* ]]; then args+=("$dir/${arg#@}"); else args+=("$arg"); fi
@@ -3545,7 +3555,9 @@ launch() {
     else
       env "${vars[@]}" bash "${case_driver[$name]:-$driver}" "${args[@]}" </dev/null >"$dir/out" 2>&1
     fi
-    printf '%s\n' "$?" >"$dir/rc"
+    rc=$?
+    printf '%s\n' "$rc" >"$dir/rc"
+    record_time "$name" "$started" "$rc"
   ) &
 }
 
@@ -3563,6 +3575,7 @@ launch_person() {
   shift
   while (($(jobs -rp | wc -l) >= max_jobs)); do wait -n; done
   (
+    started=$(date +%s%3N)
     dir=$(new_case "$name" "$env" "$scenario")
     for arg in "$@"; do
       if [[ $arg == @* ]]; then args+=("$dir/${arg#@}"); else args+=("$arg"); fi
@@ -3613,6 +3626,7 @@ launch_person() {
     done
     exec 9>&-
     wait "$driver_pid"
+    record_time "$name" "$started" "$(cat "$dir/rc" 2>/dev/null)"
   ) &
 }
 
@@ -4799,6 +4813,7 @@ fi
 
 # The follow-up cases first: each runs about two minutes, the longest of the run, so they share the
 # CPUs with every shorter case instead of ending the run alone.
+parallel_started=$(date +%s%3N)
 run_follow_up_cases
 run_early_ack_cases
 
@@ -5621,6 +5636,8 @@ launch joined-told-slow-start joined,joined-told-during-clip,slow-aplay-go-ahead
 run_write_cases
 run_agent_cases
 wait
+record_time phase:parallel "$parallel_started" -
+serial_started=$(date +%s%3N)
 
 # Every case's fake service lives until the test ends. One whose case has ended must neither
 # rewrite the speaker's status nor spin, or the cases that ended load the cases still running: about
@@ -5707,6 +5724,8 @@ connection.commit()' "$dir/ghost-wispr.db"
 mapfile -t vars < <(driver_env "$dir" pass)
 env "${vars[@]}" bash "$driver" --question "$dir/question.wav" </dev/null >"$dir/out" 2>&1
 printf '%s\n' "$?" >"$dir/rc"
+record_time phase:serial "$serial_started" -
+checks_started=$(date +%s%3N)
 
 for setup in "$root"/*/setup-error; do
   [[ -e $setup ]] && check_failed "${setup%/setup-error}: $(<"$setup")"
@@ -7496,6 +7515,7 @@ printf 'NOTE: %d cases decided against the answer'"'"'s first_audio\n' "$first_a
 realtime=$(grep -n 'EPOCHREALTIME\|EPOCHSECONDS\|date +%s' "$driver" | grep -v 'restart_wall_s=\$EPOCHSECONDS$')
 [[ -z $realtime ]] || check_failed "the driver reads the wall clock beyond journalctl's --since: $realtime"
 
+record_time phase:checks "$checks_started" -
 if ((failures > 0)); then
   printf 'voice acceptance test: %d assertions failed\n' "$failures"
   exit 1
