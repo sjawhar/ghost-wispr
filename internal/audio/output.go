@@ -1274,9 +1274,10 @@ func (o *Output) abandonStream() {
 }
 
 // gone reports whether Close has given the stream up (abandonStream): the
-// mixer checks it before each write to the stream.
+// mixer checks it before each write to the stream, taking the lock as it
+// takes it for a frame (lockForMix), so a trace shows a wait for it as one.
 func (o *Output) gone() bool {
-	o.mu.Lock()
+	o.lockForMix()
 	defer o.mu.Unlock()
 	return o.abandoned
 }
