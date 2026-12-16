@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 )
 
 // The tests of Playback.Holds check that it goes false once nothing of the
@@ -73,9 +75,10 @@ func TestHoldsEndsWhenACancelOfItsInputDropsItsQueue(t *testing.T) {
 // TestHoldsEndsWithTheStream fails if a playback is still held once its
 // stream has closed: when the stream's Drop fails and the device does not
 // open again, when a write fails, or when the Output closes (Sol's review:
-// 240 history positions still named it). Each case checks, before the end,
-// that Holds sees the playback, queued or in the history. The stream closing
-// idle is the control.
+// 240 history positions still named it). The test reads Holds once the
+// Closing hook's closeStream has returned. Each case checks, before the
+// end, that Holds sees the playback, queued or in the history. The stream
+// closing idle is the control.
 func TestHoldsEndsWithTheStream(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -89,7 +92,8 @@ func TestHoldsEndsWithTheStream(t *testing.T) {
 		{"the Output closes, all of it in the history", 240, "close"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			st := &goneStream{held: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{}, 8)}
+			st := &goneStream{held: make(chan struct{}), release: make(chan struct{})}
+			closed := make(chan struct{}, 8)
 			if tc.end != "idle" {
 				st.holdAt = 1
 			}
@@ -97,18 +101,22 @@ func TestHoldsEndsWithTheStream(t *testing.T) {
 			openGate := sync.OnceFunc(func() { close(gate) })
 			release := sync.OnceFunc(func() { close(st.release) })
 			var opens atomic.Int32
-			out := NewOutput(OutputConfig{IdleClose: 50 * time.Millisecond, Open: func(string) (PlaybackStream, int, error) {
-				if opens.Add(1) > 1 {
-					return nil, 0, errors.New("the device does not open again")
-				}
-				<-gate
-				return st, 24000, nil
-			}})
+			out := NewOutput(OutputConfig{
+				IdleClose: 50 * time.Millisecond,
+				Open: func(string) (PlaybackStream, int, error) {
+					if opens.Add(1) > 1 {
+						return nil, 0, errors.New("the device does not open again")
+					}
+					<-gate
+					return st, 24000, nil
+				},
+				Closing: func(closeStream func() error) { _ = closeStream(); signal(closed) },
+			})
 			t.Cleanup(func() { openGate(); release(); _ = out.Close() })
 			waitClosed := func(after string) {
 				t.Helper()
 				select {
-				case <-st.closed:
+				case <-closed:
 				case <-time.After(5 * time.Second):
 					t.Fatal("control: the stream did not close after " + after)
 				}
@@ -169,8 +177,8 @@ func TestHoldsEndsWithTheStream(t *testing.T) {
 				release()
 				waitClosed("the write failed")
 			case "close":
-				closed := make(chan error, 1)
-				go func() { closed <- out.Close() }()
+				closeErr := make(chan error, 1)
+				go func() { closeErr <- out.Close() }()
 				waitFor(t, "Close to mark the Output closed", func() bool {
 					out.mu.Lock()
 					defer out.mu.Unlock()
@@ -178,7 +186,7 @@ func TestHoldsEndsWithTheStream(t *testing.T) {
 				})
 				release()
 				select {
-				case err := <-closed:
+				case err := <-closeErr:
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -245,10 +253,166 @@ func TestHoldsWhileOnlyTheFilterHasIt(t *testing.T) {
 	st.holds[1].release()
 }
 
+// TestHoldsUntilTheStreamsCloseDropsItsBuffer fails if a playback whose
+// audio the device still buffers is not held while its stream closes after a
+// failed write, before the close has dropped that audio (Sol's review of
+// #285, round 8: Holds was false with 240 of its samples in the device's
+// buffer); or if it is still held once the close is done. The stream takes
+// the first 10 ms of p's 20 ms and fails the second write; its Close waits
+// for the test before it drops its buffer.
+func TestHoldsUntilTheStreamsCloseDropsItsBuffer(t *testing.T) {
+	st := &closeGateStream{failAt: 2, closeEntered: make(chan struct{}), closeRelease: make(chan struct{}), closed: make(chan struct{})}
+	gate := make(chan struct{})
+	open := sync.OnceFunc(func() { close(gate) })
+	release := sync.OnceFunc(func() { close(st.closeRelease) })
+	out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) { <-gate; return st, 24000, nil }})
+	t.Cleanup(func() { open(); release(); _ = out.Close() })
+	p := out.Begin(InputVoice, "p")
+	if err := p.WriteAll(context.Background(), holdsTone(480, 1700), AudioFormat{SampleRate: 24000, Channels: 1, Encoding: EncodingPCM16}); err != nil {
+		t.Fatal(err)
+	}
+	if !p.Holds() {
+		t.Fatal("control: the queued playback is not held")
+	}
+	open()
+	st.reach(t, st.closeEntered, "its Close, before it drops its buffer")
+	st.mu.Lock()
+	buffered := count(st.buffered, 1700)
+	st.mu.Unlock()
+	if buffered != 240 {
+		t.Fatalf("control: the device buffers %d of the playback's samples, want 240", buffered)
+	}
+	if !p.Holds() {
+		t.Error("the playback is not held while the device buffers its audio and the stream's Close has not dropped it")
+	}
+	release()
+	st.reach(t, st.closed, "the end of its Close")
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if p.Holds() {
+		t.Error("the playback is held after its stream's Close dropped the device's buffer")
+	}
+}
+
+// TestAFailedStreamLetsGoOfItsPlaybacks fails if the Output keeps a playback
+// reachable once its stream failed and closed: four playbacks of one 192 kHz
+// sample each meet in one 48 kHz position, and the stream fails its first
+// write. Sol's review of #285, round 8, found the last frame's owners kept
+// all four (frameOwn); main kept the first and the last, through the record
+// of whose queued samples each position held (heldBy).
+func TestAFailedStreamLetsGoOfItsPlaybacks(t *testing.T) {
+	out, refs := failedStreamPlaybacks(t)
+	for range 5 {
+		runtime.GC()
+	}
+	var kept []int
+	for i, r := range refs {
+		if r.Value() != nil {
+			kept = append(kept, i)
+		}
+	}
+	if len(kept) != 0 {
+		t.Errorf("after the failed stream closed, the Output keeps playbacks %v of 0 to 3 reachable", kept)
+	}
+	runtime.KeepAlive(out)
+}
+
+// failedStreamPlaybacks plays TestAFailedStreamLetsGoOfItsPlaybacks' audio
+// until the failed stream has closed and the Output with it, checks each
+// playback ended and is not held, and returns weak references only, from a
+// stack frame of its own.
+func failedStreamPlaybacks(t *testing.T) (*Output, []weak.Pointer[Playback]) {
+	t.Helper()
+	gate := make(chan struct{})
+	open := sync.OnceFunc(func() { close(gate) })
+	st := &closeGateStream{failAt: 1, closeEntered: make(chan struct{}), closeRelease: make(chan struct{}), closed: make(chan struct{})}
+	close(st.closeRelease)
+	closed := make(chan struct{})
+	out := NewOutput(OutputConfig{
+		Open:    func(string) (PlaybackStream, int, error) { <-gate; return st, 48000, nil },
+		Closing: func(closeStream func() error) { _ = closeStream(); close(closed) },
+	})
+	t.Cleanup(func() { open(); _ = out.Close() })
+	ps := make([]*Playback, 4)
+	refs := make([]weak.Pointer[Playback], 4)
+	f := AudioFormat{SampleRate: 192000, Channels: 1, Encoding: EncodingPCM16}
+	for i := range ps {
+		ps[i] = out.Begin(InputVoice, i)
+		if err := ps[i].WriteAll(context.Background(), holdsTone(1, int16(1000+i*1000)), f); err != nil {
+			t.Fatal(err)
+		}
+		refs[i] = weak.Make(ps[i])
+	}
+	open()
+	st.reach(t, closed, "the failed write and the stream's close")
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range ps {
+		if _, _, ended := p.SpeechProgress(); !ended {
+			t.Fatalf("control: playback %d did not end", i)
+		}
+		if p.Holds() {
+			t.Fatalf("control: playback %d is held", i)
+		}
+	}
+	runtime.KeepAlive(ps)
+	return out, refs
+}
+
+// closeGateStream is a speaker stream that buffers what it is written, as a
+// device does, and fails its failAt-th write, from 1. Its Drop gives back
+// all it buffers. Its Close closes closeEntered, waits for closeRelease,
+// drops its buffer, and closes closed.
+type closeGateStream struct {
+	mu                                 sync.Mutex
+	writes, failAt                     int
+	buffered                           []int16
+	closeEntered, closeRelease, closed chan struct{}
+}
+
+func (s *closeGateStream) Write(frame []int16) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.writes++; s.writes == s.failAt {
+		return errors.New("write failed")
+	}
+	s.buffered = append(s.buffered, frame...)
+	return nil
+}
+
+func (s *closeGateStream) Drop() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.buffered)
+	s.buffered = nil
+	return n, nil
+}
+
+func (s *closeGateStream) Close() error {
+	close(s.closeEntered)
+	<-s.closeRelease
+	s.mu.Lock()
+	s.buffered = nil
+	s.mu.Unlock()
+	close(s.closed)
+	return nil
+}
+
+// reach fails the test unless ch closes within five seconds.
+func (*closeGateStream) reach(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("control: the stream did not reach " + what)
+	}
+}
+
 // goneStream is a speaker stream that takes each write at once but the
 // holdAt-th, from 1, which it holds until release and then fails with
-// writeErr. Its Drop gives nothing back and fails with dropErr. Each Close
-// sends on closed.
+// writeErr. Its Drop gives nothing back and fails with dropErr.
 type goneStream struct {
 	mu       sync.Mutex
 	writes   int
@@ -257,7 +421,6 @@ type goneStream struct {
 	release  chan struct{}
 	writeErr error
 	dropErr  error
-	closed   chan struct{}
 }
 
 func (s *goneStream) Write([]int16) error {
@@ -281,13 +444,7 @@ func (s *goneStream) Drop() (int, error) {
 	return 0, s.dropErr
 }
 
-func (s *goneStream) Close() error {
-	select {
-	case s.closed <- struct{}{}:
-	default:
-	}
-	return nil
-}
+func (*goneStream) Close() error { return nil }
 
 // holdsTone is n samples of v, PCM16 LE.
 func holdsTone(n int, v int16) []byte {

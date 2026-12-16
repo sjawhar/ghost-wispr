@@ -1689,18 +1689,19 @@ func (o *Output) play() (failed error) {
 	}()
 	var stream PlaybackStream
 	// The output hooks bracket the stream, from before it opens until after
-	// it closes, on every path out of play.
+	// it closes, on every path out of play. Once the stream has closed, which
+	// drops what the device held, or did not open, nothing it was given can
+	// play again: the mixer lets go of whose audio it held (endStream) before
+	// the hook goes on, on every path out (a failure, a stream that did not
+	// open, a teardown, Close, idle).
 	o.cfg.Opening()
 	defer o.cfg.Closing(func() error {
+		defer o.endStream()
 		if stream == nil {
 			return nil
 		}
 		return stream.Close()
 	})
-	// The stream's history goes before it closes, on every path out of play
-	// (a failure, a stream that did not open, a teardown, Close, idle): once
-	// the mixer leaves, no take-back can play any of it again.
-	defer o.endStream()
 	// A panic while the stream is in use ends every playback before the
 	// stream closes (deferred last but one, so it runs after dropTimed).
 	defer func() {
@@ -2029,14 +2030,8 @@ func (o *Output) next(frame []int16, sum []float32, rate, hist int, idleSince *t
 	return stepWrite, o.mixed, active
 }
 
-// closeIdle ends every speech as the stream closes for being idle, and lets
-// go of each idle input's playbacks: nothing queued, resampled or held by
-// the device needs them now, and a playback's owner (Begin), such as a
-// voice's exchange, would otherwise stay reachable through it for as long as
-// the Output lives. That is the last playback, the ones the resampler held,
-// and the record of whose queued samples each recent stream position held
-// (held, heldBy, landed, landedBy): a closed stream gives no audio back, so
-// no take-back reads them.
+// closeIdle ends every speech as the stream closes for being idle. Once the
+// stream has closed, endStream lets go of the inputs' playbacks.
 func (o *Output) closeIdle() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -2044,7 +2039,24 @@ func (o *Output) closeIdle() {
 	now := stamp.Wall
 	o.nowMono = stamp.Mono
 	o.endSpeeches(now, false)
+}
+
+// endStream lets go, once a stream has closed or did not open, of whose
+// audio its positions held: each input's history owners (histOwn) and the
+// last frame's (frameOwn); and, of an input with nothing left to play, its
+// last playback, the ones the resampler held, and the record of whose queued
+// samples each recent position held (held, heldBy, landed, landedBy). A
+// closed stream gives no audio back, so no take-back reads them, and Holds
+// says nothing of it can play again; and a playback's owner (Begin), such as
+// a voice's exchange, would otherwise stay reachable through them for as
+// long as the Output lives. The next stream counts its positions afresh
+// (startStream).
+func (o *Output) endStream() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	for _, in := range o.order {
+		resetOwners(in.histOwn)
+		resetOwners(in.frameOwn)
 		if in.idle() {
 			in.last = nil
 			clear(in.tails)
@@ -2054,18 +2066,6 @@ func (o *Output) closeIdle() {
 			clear(in.landed)
 			clear(in.landedBy)
 		}
-	}
-}
-
-// endStream forgets, as a stream closes or fails to open, whose audio each
-// input's history holds (histOwn): no take-back reads a closed stream's
-// history, so none of that audio can play again, and Holds says so. The
-// next stream counts its positions afresh (startStream).
-func (o *Output) endStream() {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	for _, in := range o.order {
-		resetOwners(in.histOwn)
 	}
 }
 
