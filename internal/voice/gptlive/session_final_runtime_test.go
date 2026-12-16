@@ -1,8 +1,10 @@
 package gptlive
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -109,6 +111,119 @@ func TestStartupAudioWaitsForLoopInstallation(t *testing.T) {
 	case <-frames:
 	case <-time.After(time.Second):
 		t.Fatal("released startup gate did not allow playback")
+	}
+}
+
+// TestStartupHoldStopsItsSpeechesBeforePlaybackIsReady fails if the first
+// HoldAudio, the loop installing an ended exchange's hold, makes playback
+// ready before it has stopped the speeches the startup gate kept back: the
+// play loop that readiness wakes then writes a startup speech to the Output,
+// and the room hears it under the hold. The startup speech here is closed (D1)
+// and holds words for its start, which the hold reports before it stops the
+// speech; the test holds that report up, so the hold waits inside its locked
+// section, and only then looks at readiness.
+func TestStartupHoldStopsItsSpeechesBeforePlaybackIsReady(t *testing.T) {
+	server := gptlivetest.NewServer(t)
+	v, err := New(Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := make(chan struct{}, 32)
+	out := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		return &startupStream{frames: frames}, SampleRate, nil
+	}})
+	t.Cleanup(func() { _ = out.Close() })
+	opened := make(chan voice.Conversation, 1)
+	go func() {
+		c, openErr := v.Open(context.Background(), &voice.Start{Out: out})
+		if openErr != nil {
+			t.Error(openErr)
+		}
+		opened <- c
+	}()
+	conn := server.Connection(t)
+	conn.OutputAudio([]int16{1000, 1000})
+	conn.OutputTranscript("startup words")
+	sendQuiet(conn, speechQuiet*time.Second/SampleRate)
+	conn.Start(t)
+	c := <-opened
+	if c == nil {
+		t.Fatal("Open returned no conversation")
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	s := c.(*session)
+	conn.InputTranscript("startup barrier")
+	lifecycleEvent(t, s, voice.Heard)
+	s.mu.Lock()
+	var startup *speech
+	for _, sp := range s.speeches {
+		startup = sp
+	}
+	speeches, current := len(s.speeches), s.current
+	s.mu.Unlock()
+	if speeches != 1 || current != nil {
+		t.Fatalf("control: %d speeches, current %v; want only the closed startup speech", speeches, current)
+	}
+	s.eventMu.Lock()
+	reported := sync.OnceFunc(s.eventMu.Unlock)
+	t.Cleanup(reported)
+	held := make(chan struct{})
+	go holdStartup(s, held)
+	waitHoldReporting(t)
+	select {
+	case <-s.ready:
+		select {
+		case <-frames:
+			t.Fatal("startup audio played while the hold was being installed")
+		case <-time.After(10 * time.Second):
+			t.Fatal("playback was ready before the hold stopped the startup speech")
+		}
+	default:
+	}
+	reported()
+	for _, done := range []chan struct{}{held, startup.played} {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the hold or the startup speech's play loop did not return")
+		}
+	}
+	select {
+	case <-frames:
+		t.Fatal("startup audio played after the hold was installed")
+	default:
+	}
+}
+
+// holdStartup is the loop installing an ended exchange's hold. Its named frame
+// identifies this test's HoldAudio among the goroutines.
+func holdStartup(s *session, done chan<- struct{}) {
+	defer close(done)
+	s.HoldAudio(true)
+}
+
+// waitHoldReporting waits until holdStartup's HoldAudio waits to report the
+// startup speech's words: inside its locked section, before it stops the
+// speech.
+func waitHoldReporting(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	stacks := make([]byte, 64*1024)
+	for {
+		n := runtime.Stack(stacks, true)
+		if n == len(stacks) {
+			stacks = make([]byte, 2*len(stacks))
+			continue
+		}
+		for _, stack := range bytes.Split(stacks[:n], []byte("\n\n")) {
+			if bytes.Contains(stack, []byte("gptlive.holdStartup(")) && bytes.Contains(stack, []byte("gptlive.(*session).emit(")) {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the hold never waited to report the startup speech's words\n%s", stacks[:n])
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
