@@ -1808,6 +1808,22 @@ func (ex *exchange) playLocked(e *audio.SpeechEvent) {
 	}
 }
 
+// playedAt reports whether the voice input's latest speech, the one the
+// speaker started at latest as reported so far, is ex's and was playing at
+// at: it began before at and had not ended by then. Once a Say called at at
+// has returned and the speaker's reports so far are in, a text the Say
+// queued played in that speech, whether it still plays or has ended since:
+// had none played when the text was queued, the text would have started a
+// speech of its own, after at, and that start would be the latest.
+func (ex *exchange) playedAt(latest, at time.Time) bool {
+	n := len(ex.played)
+	if n == 0 || !latest.Before(at) || !ex.played[n-1].from.Equal(latest) {
+		return false
+	}
+	end := ex.played[n-1].to
+	return end.IsZero() || !end.Before(at)
+}
+
 // cutLocked marks at as a cut of ex's voice: its spans up to then are over.
 func (ex *exchange) cutLocked(at time.Time) {
 	if at.After(ex.cutAt) {
@@ -2717,16 +2733,21 @@ func (s *Supervisor) answer(ex *exchange, x *Exchange, turn string) {
 		if err := sess.Say(ctx, text, mode); err != nil {
 			return err
 		}
+		// The speaker's reports so far first: the speech the text played in,
+		// or started, is reported by now, whether it still plays or, as when
+		// a vendor voice returns once its text has played, or this goroutine
+		// runs late, has since ended (exchange.playedAt).
+		s.cfg.Speaker.FlushSpeech()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		ex.said = true
 		ex.askedBack, ex.voiceAsked = isQuestion(text), false
 		if q != nil {
 			q.said = append(q.said, text)
-			if q.firstAudio.IsZero() && s.voiceSpeaking && s.speechEx == ex && s.voiceStarted.Before(called.Wall) {
-				// The speech of the answer before still plays, as the
+			if q.firstAudio.IsZero() && ex.playedAt(s.voiceStarted, called.Wall) {
+				// The speech of the answer before still played, as the
 				// speaker holds it a moment past its last audio: this text
-				// plays in it, with no start of its own, as soon as queued.
+				// played in it, with no start of its own, as soon as queued.
 				q.firstAudio = called.Wall
 			}
 		}
@@ -2740,7 +2761,7 @@ func (s *Supervisor) answer(ex *exchange, x *Exchange, turn string) {
 			case !s.voiceStarted.Before(called.Wall):
 				ex.factDone = true
 				s.exTimingLocked(ex, "fact_audio", monoclock.Stamp{Wall: s.voiceStarted, Mono: s.voiceMono})
-			case s.voiceSpeaking:
+			case s.voiceSpeaking || ex.playedAt(s.voiceStarted, called.Wall):
 				ex.factDone = true
 				s.exTimingLocked(ex, "fact_audio", called)
 			default:

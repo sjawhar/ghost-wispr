@@ -1,12 +1,14 @@
 package voice
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,16 +60,25 @@ func (l *questionLog) none(t *testing.T, what string, d time.Duration) {
 // nanosecond: a window the clock closed would close before the follow-up.
 func newQuestionRig(t *testing.T, c *fakeConcierge, driving bool) (*rig, *questionLog) {
 	t.Helper()
-	log := &questionLog{ch: make(chan Question, 16)}
-	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
-		cfg.Question = log.add
-		cfg.FollowUpWait = time.Nanosecond
-		cfg.followUpAfter = func(time.Duration, func()) *time.Timer { return time.AfterFunc(time.Hour, func() {}) }
+	return newQuestionRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
 		if driving {
 			v := drivingVoice{r.voice}
 			cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
 			cfg.IdleWait = time.Minute
 		}
+	})
+}
+
+// newQuestionRigWith is newQuestionRig with change applied to the
+// Supervisor's config.
+func newQuestionRigWith(t *testing.T, c *fakeConcierge, change func(*SupervisorConfig, *rig)) (*rig, *questionLog) {
+	t.Helper()
+	log := &questionLog{ch: make(chan Question, 16)}
+	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
+		cfg.Question = log.add
+		cfg.FollowUpWait = time.Nanosecond
+		cfg.followUpAfter = func(time.Duration, func()) *time.Timer { return time.AfterFunc(time.Hour, func() {}) }
+		change(cfg, r)
 	})
 	return r, log
 }
@@ -277,6 +288,143 @@ func TestAFollowUpAnsweredInTheSameSpeechHasItsFirstAudio(t *testing.T) {
 	if q.Heard != "And who holds it?" || q.FirstAudio == nil || *q.FirstAudio < 0 || q.Took < *q.FirstAudio {
 		t.Errorf("the follow-up logged %+v, want its first audio within the speech already playing", q)
 	}
+}
+
+// TestAFollowUpWhoseSpeechEndedBeforeSayReturnedHasItsFirstAudio fails if a
+// follow-up whose answer plays in the speech of the answer before it, still
+// held, is logged with no first audio because that speech had ended by the
+// time the Supervisor got back from the answer's Say: as when a vendor voice
+// returns once its text has played (SupervisedSession.Say), or the
+// Supervisor's goroutine runs late after the Say. The Supervisor read only
+// whether the speech still played then; TestAFollowUpAnsweredInTheSameSpeech-
+// HasItsFirstAudio failed so in 1 of 12 whole-package race runs on two busy
+// CPUs, its speaker ending the speech as the answer's Say returned.
+func TestAFollowUpWhoseSpeechEndedBeforeSayReturnedHasItsFirstAudio(t *testing.T) {
+	runParallel(t)
+	c := newFakeConcierge("PR 80 is in review.")
+	c.outcome = OutcomeAnswered
+	r, log := newQuestionRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
+		v := endsItsSpeechVoice{r: r, from: 2, says: new(atomic.Int32)}
+		cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
+	})
+	sess := r.ask("what is happening with ABC-12?")
+	waitSaid(t, sess)
+	r.speaker.drain(audio.InputVoice) // played; the speech has not ended
+	if q := log.next(t); q.FirstAudio == nil {
+		t.Fatalf("the first turn logged %+v, want its first audio", q)
+	}
+	r.heard("And who holds it?", true, true)
+	r.waitTurn()
+	q := log.next(t) // the follow-up's Say ended the speech its text played in
+	if q.Heard != "And who holds it?" || q.FirstAudio == nil || *q.FirstAudio < 0 || q.Took < *q.FirstAudio {
+		t.Errorf("the follow-up logged %+v, want its first audio within the speech already playing", q)
+	}
+}
+
+// TestAFactWhoseSpeechEndedBeforeSayReturnedHasItsAudio fails if the first
+// fact, which plays in the speech of the ack before it, gets no fact_audio
+// because that speech had ended by the time the Supervisor got back from
+// the fact's Say (TestAFollowUpWhoseSpeechEndedBeforeSayReturnedHasItsFirst-
+// Audio): the Supervisor then waited for a speech start that never came.
+func TestAFactWhoseSpeechEndedBeforeSayReturnedHasItsAudio(t *testing.T) {
+	runParallel(t)
+	c := newFakeConcierge("ABC-12 is in review.")
+	c.acks = []string{"Reading ABC-12."}
+	r := newRigWith(t, c, func(cfg *SupervisorConfig, r *rig) {
+		v := endsItsSpeechVoice{r: r, from: 2, says: new(atomic.Int32)}
+		cfg.Voice = func() (SupervisedVoice, error) { return v, nil }
+	})
+	r.ask("what is happening with ABC-12?")
+	waitTimings(t, r, "first_audio", "speech_end", "fact_audio")
+	if fact, end := r.timingOf("fact_audio"), r.timingOf("speech_end"); fact.Before(r.timingOf("first_audio")) || fact.After(end) {
+		t.Errorf("fact_audio at %v, want within the speech, from %v to %v", fact, r.timingOf("first_audio"), end)
+	}
+}
+
+// TestAFollowUpThatStartsItsOwnSpeechIsNotDatedByTheOneBefore fails if a
+// follow-up whose answer starts a speech of its own is logged with its first
+// audio when its Say was called, as if it had played in the speech before
+// it: the speaker ended that speech before the Say, but its report, and that
+// of the answer's own start, were still on their way when the Supervisor got
+// back from the Say, as on a busy machine. The answer's first audio is the
+// start of its own speech.
+func TestAFollowUpThatStartsItsOwnSpeechIsNotDatedByTheOneBefore(t *testing.T) {
+	runParallel(t)
+	c := newFakeConcierge("PR 80 is in review.")
+	c.outcome = OutcomeAnswered
+	r, log := newQuestionRig(t, c, false)
+	var started []time.Time
+	var mu sync.Mutex
+	t.Cleanup(r.speaker.OnSpeech(func(e audio.SpeechEvent) {
+		if e.Input == audio.InputVoice && e.Started {
+			mu.Lock()
+			started = append(started, e.At)
+			mu.Unlock()
+		}
+	}))
+	sess := r.ask("what is happening with ABC-12?")
+	waitSaid(t, sess)
+	r.speaker.drain(audio.InputVoice) // played; the speech has not ended
+	log.next(t)
+	gate := make(chan struct{})
+	c.mu.Lock()
+	c.afterAcks = gate // the follow-up's answer waits, its question open
+	c.mu.Unlock()
+	r.heard("And who holds it?", true, true)
+	r.waitTurn()
+	release := r.speaker.holdEvents()
+	r.speaker.endSpeech(audio.InputVoice) // ended; its report waits
+	close(gate)
+	waitSaid(t, sess) // its frame starts a speech of its own, whose report waits too
+	release()
+	r.speaker.finish(audio.InputVoice)
+	q := log.next(t)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(started) != 2 {
+		t.Fatalf("control: %d speech starts, want the first answer's and the follow-up's own", len(started))
+	}
+	if own := started[1].Sub(q.AskedAt); q.Heard != "And who holds it?" || q.FirstAudio == nil || *q.FirstAudio < own {
+		t.Errorf("the follow-up logged %+v, want its first audio at the start of its own speech, %v after it was asked", q, own)
+	}
+}
+
+// endsItsSpeechVoice opens the rig's fake sessions. From its from-th Say on,
+// counted across its sessions in says, a Say returns only once the speaker
+// has ended the speech its text played in and delivered its reports, the
+// start and the end, to the Supervisor: as a vendor voice may return once
+// its text has played (SupervisedSession.Say), or as a Supervisor run late
+// after the Say finds.
+type endsItsSpeechVoice struct {
+	r    *rig
+	from int32
+	says *atomic.Int32
+}
+
+func (v endsItsSpeechVoice) Open(ctx context.Context, x *Exchange) (SupervisedSession, error) {
+	s, err := v.r.voice.Open(ctx, x)
+	if err != nil {
+		return nil, err
+	}
+	return endsItsSpeechSession{SupervisedSession: s, v: v}, nil
+}
+
+type endsItsSpeechSession struct {
+	SupervisedSession
+	v endsItsSpeechVoice
+}
+
+func (p endsItsSpeechSession) Say(ctx context.Context, text string, mode SayMode) error {
+	if err := p.SupervisedSession.Say(ctx, text, mode); err != nil {
+		return err
+	}
+	if p.v.says.Add(1) < p.v.from {
+		return nil
+	}
+	r := p.v.r
+	r.speaker.finish(audio.InputVoice)
+	r.speaker.FlushSpeech()
+	return nil
 }
 
 // TestASpeechStartReportedLateIsNoFirstAudio fails if the report of a speech
