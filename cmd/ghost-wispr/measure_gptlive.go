@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -1086,7 +1087,9 @@ type timelineQuestionLine struct {
 // noQuestions is set for a kept run with no questions.jsonl, whose answers' starts are not known;
 // clockUnchecked for one with no adapter-clock.json, whose adapter's count nothing checked;
 // endUnchecked for one with no run-end.json, whose end nothing recorded; endUnfinished for one
-// whose run-end.json is not final, whose live run stopped before it could record how it ended.
+// whose run-end.json is not final, whose live run stopped before it could record how it ended;
+// deltasCut for one with no deltas.json, whose primary.pcm -score cut into 100 ms deltas, so its
+// deltas' lengths are not known.
 // The run's end, reopened, why each session the run went on from ended, and asked, how many
 // questions each session asked (nil for a run kept before it), are the first session's: a later
 // session has none of its own.
@@ -1106,6 +1109,7 @@ type timelineTrace struct {
 	clockUnchecked bool
 	endUnchecked   bool
 	endUnfinished  bool
+	deltasCut      bool
 }
 
 // timelineEvents is what one session's other server events say (events.jsonl): GPT-Live's own
@@ -1777,10 +1781,11 @@ func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 	if err != nil {
 		return nil, err
 	}
-	sizes, kept, err := loadTimelineDeltas(dir, info.Size()/2)
+	sizes, kept, err := loadTimelineDeltas(dir, info.Size())
 	if err != nil {
 		return nil, err
 	}
+	tr.deltasCut = !kept
 	read := bufio.NewReaderSize(pcm, 1<<16)
 	var buf []byte
 	for _, samples := range sizes {
@@ -1792,11 +1797,17 @@ func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 		tr.deltas = append(tr.deltas, d)
 		tr.n += samples
 	}
-	starts := make(map[int64]bool, len(tr.deltas)+1)
-	for _, d := range tr.deltas {
-		starts[d.start] = true
+	// A fragment arrives between two deltas: at a delta's start, or after the last one. With no
+	// deltas.json the cut does not know where the deltas began, and only the 100 ms grid is
+	// checked, as before deltas.json: a short last delta's end is not known to be a delta's start.
+	var starts map[int64]bool
+	if kept {
+		starts = make(map[int64]bool, len(tr.deltas)+1)
+		for _, d := range tr.deltas {
+			starts[d.start] = true
+		}
+		starts[tr.n] = true
 	}
-	starts[tr.n] = true
 	data, err := os.ReadFile(filepath.Join(dir, "transcript.jsonl"))
 	if err != nil {
 		return nil, err
@@ -1812,10 +1823,10 @@ func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 		switch {
 		case f.N < 0 || f.N > tr.n:
 			return nil, keptErrorf("transcript.jsonl line %d arrived at sample %d, outside primary.pcm's %d", k+1, f.N, tr.n)
-		case !starts[f.N] && kept:
+		case kept && !starts[f.N]:
 			return nil, keptErrorf("transcript.jsonl line %d arrived at sample %d, inside a delta %s gives", k+1, f.N, timelineDeltasFile)
-		case !starts[f.N]:
-			return nil, keptErrorf("transcript.jsonl line %d arrived at sample %d, inside a 100 ms delta: the kept stream's deltas were not all 100 ms, and it holds no %s", k+1, f.N, timelineDeltasFile)
+		case !kept && f.N%timelineDeltaSamples != 0:
+			return nil, keptErrorf("transcript.jsonl line %d arrived at sample %d, inside a 100 ms delta: the kept stream's deltas were not all 100 ms", k+1, f.N)
 		case len(tr.fragments) > 0 && f.N < tr.fragments[len(tr.fragments)-1].N:
 			return nil, keptErrorf("transcript.jsonl line %d arrived before the line above it", k+1)
 		}
@@ -1920,33 +1931,65 @@ func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 	return tr, nil
 }
 
-// loadTimelineDeltas is each delta's samples in a kept primary stream of samples, and whether the
+// loadTimelineDeltas is each delta's samples in a kept primary.pcm of size bytes, and whether the
 // run kept deltas.json: as it gives them, or, in a run kept with none, 100 ms each and a shorter
-// last one. A deltas.json that does not hold the stream is a timelineKeptError.
-func loadTimelineDeltas(dir string, samples int64) (sizes []int64, kept bool, err error) {
+// last one, as before deltas.json. Every deltas.json that is not one object holding runs of two
+// whole numbers above 0, [samples, count], that add up to primary.pcm's samples exactly, and a
+// primary.pcm of an odd byte count beside it, is a timelineKeptError: no run is expanded, and no
+// product taken, before it is known to fit in what primary.pcm holds.
+func loadTimelineDeltas(dir string, size int64) (sizes []int64, kept bool, err error) {
 	data, err := os.ReadFile(filepath.Join(dir, timelineDeltasFile))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		for left := samples; left > 0; left -= timelineDeltaSamples {
+		for left := size / 2; left > 0; left -= timelineDeltaSamples {
 			sizes = append(sizes, min(left, timelineDeltaSamples))
 		}
 		return sizes, false, nil
 	case err != nil:
 		return nil, false, err
 	}
-	var line timelineDeltasLine
-	if err := json.Unmarshal(data, &line); err != nil {
+	if size%2 != 0 {
+		return nil, true, keptErrorf("primary.pcm holds %d bytes, not whole 16-bit samples, beside %s", size, timelineDeltasFile)
+	}
+	samples := size / 2
+	var file struct {
+		Runs []json.RawMessage `json:"runs"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&file); err != nil {
 		return nil, true, keptErrorf("%s: %v", timelineDeltasFile, err)
 	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, true, keptErrorf("%s holds more than one JSON value", timelineDeltasFile)
+	}
+	if file.Runs == nil {
+		return nil, true, keptErrorf("%s holds no runs", timelineDeltasFile)
+	}
 	var total int64
-	for _, run := range line.Runs {
-		if run[0] <= 0 || run[1] <= 0 {
-			return nil, true, keptErrorf("%s holds a run of %d deltas of %d samples", timelineDeltasFile, run[1], run[0])
+	for i, raw := range file.Runs {
+		shown := string(raw)
+		if len(shown) > 64 {
+			shown = shown[:64] + "..."
 		}
-		for range run[1] {
-			sizes = append(sizes, run[0])
+		var pair []json.RawMessage
+		if err := json.Unmarshal(raw, &pair); err != nil || len(pair) != 2 {
+			return nil, true, keptErrorf("%s run %d is %s, not [samples, count]", timelineDeltasFile, i+1, shown)
 		}
-		total += run[0] * run[1]
+		d, errD := strconv.ParseInt(string(pair[0]), 10, 64)
+		count, errC := strconv.ParseInt(string(pair[1]), 10, 64)
+		if errD != nil || errC != nil || d <= 0 || count <= 0 {
+			return nil, true, keptErrorf("%s run %d is %s, not two whole numbers above 0", timelineDeltasFile, i+1, shown)
+		}
+		// left is what primary.pcm holds past the runs before; d*count cannot overflow once
+		// count <= left/d.
+		if left := samples - total; d > left || count > left/d {
+			return nil, true, keptErrorf("%s run %d, %d deltas of %d samples, runs past primary.pcm's %d samples", timelineDeltasFile, i+1, count, d, samples)
+		}
+		total += d * count
+		for range count {
+			sizes = append(sizes, d)
+		}
 	}
 	if total != samples {
 		return nil, true, keptErrorf("%s holds %d samples, and primary.pcm %d", timelineDeltasFile, total, samples)
@@ -2542,7 +2585,11 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	} else {
 		rep.printf("gptlive-timeline: %d questions, %.1f s of answer audio; %d words measured in %d regions", len(tr.questions), float64(answers.audio)/timelineRate, len(words), len(regions))
 	}
-	rep.printf("primary stream: %.1f s%s", samplesMS(tr.n)/1000, timelineOddDeltas(tr.deltas))
+	odd := "" // -score's 100 ms cut of a run with no deltas.json names no delta
+	if !tr.deltasCut {
+		odd = timelineOddDeltas(tr.deltas)
+	}
+	rep.printf("primary stream: %.1f s%s", samplesMS(tr.n)/1000, odd)
 	if !tr.noQuestions {
 		reportTimelineQuestions(rep, tr, spans)
 		reportTimelineWeb(rep, tr)
