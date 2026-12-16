@@ -41,15 +41,14 @@ func TestEnvoyMessageReachesTheExchangeLoop(t *testing.T) {
 }
 
 func TestTurningTheVoiceOffClosesItWithinTheDeadline(t *testing.T) {
+	runParallel(t)
 	opened := make(chan *fakeEnvoySession, 2)
-	original := openEnvoySession
-	t.Cleanup(func() { openEnvoySession = original })
-	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+	open := func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 		session := &fakeEnvoySession{}
 		opened <- session
 		return session, nil
 	}
-	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger}
+	lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger, opener: envoyOpener{open: open}}
 	t.Cleanup(func() { lifetime.Stop(context.Background()) })
 	lifetime.followEnabled(true)
 	var first *fakeEnvoySession
@@ -99,6 +98,7 @@ func (s *heldEnvoyClose) Close(ctx context.Context) error {
 }
 
 func TestShutdownWaitsForEnvoyTurnOffWithinItsDeadline(t *testing.T) {
+	runParallel(t)
 	for _, held := range []bool{false, true} {
 		name := "close finishes before shutdown"
 		if held {
@@ -106,12 +106,10 @@ func TestShutdownWaitsForEnvoyTurnOffWithinItsDeadline(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			session := &heldEnvoyClose{entered: make(chan struct{}), release: make(chan struct{})}
-			original := openEnvoySession
-			t.Cleanup(func() { openEnvoySession = original })
-			openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+			open := func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 				return session, nil
 			}
-			lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger}
+			lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger, opener: envoyOpener{open: open}}
 			lifetime.followEnabled(true)
 			waitUntil(t, "Envoy session installed", func() bool { return lifetime.current() == session })
 			offDone := make(chan struct{})
@@ -146,6 +144,7 @@ func TestShutdownWaitsForEnvoyTurnOffWithinItsDeadline(t *testing.T) {
 }
 
 func TestEnvoyTurnOffHeldInStoreDoesNotBlockShutdown(t *testing.T) {
+	runParallel(t)
 	for _, held := range []bool{false, true} {
 		name := "control: store is available"
 		if held {
@@ -167,10 +166,8 @@ func TestEnvoyTurnOffHeldInStoreDoesNotBlockShutdown(t *testing.T) {
 				release = func() {}
 			}
 			defer release()
-			original := openEnvoySession
-			t.Cleanup(func() { openEnvoySession = original })
 			opened := make(chan struct{}, 1)
-			openEnvoySession = func(ctx context.Context, _ *envoy.Listener, _ *envoy.SessionConfig) (envoySession, error) {
+			open := func(ctx context.Context, _ *envoy.Listener, _ *envoy.SessionConfig) (envoySession, error) {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
@@ -178,7 +175,7 @@ func TestEnvoyTurnOffHeldInStoreDoesNotBlockShutdown(t *testing.T) {
 				return &fakeEnvoySession{}, nil
 			}
 			waitCount := store.DB().Stats().WaitCount
-			lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: store, logger: discardLogger}
+			lifetime := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: store, logger: discardLogger, opener: envoyOpener{open: open}}
 			lifetime.followEnabled(true)
 			if held {
 				waitUntil(t, "Envoy state load waiting for the store", func() bool {

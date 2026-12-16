@@ -163,6 +163,7 @@ func TestTheVoiceControlHandsConsentAndSessionEventsToBoth(t *testing.T) {
 // /api/tts/speak) begins while an exchange holds the floor on either side,
 // or does not begin once neither does.
 func TestOtherSpeechWaitsForTheLoopAndTheSupervisor(t *testing.T) {
+	runParallel(t)
 	for _, held := range []string{"the loop", "the Supervisor"} {
 		t.Run(held, func(t *testing.T) {
 			loop, sup := &sideCalls{}, &sideCalls{}
@@ -216,6 +217,7 @@ func roomResult(text string) *voice.Transcript {
 // Supervisor), or if a change of voice.engine moves an exchange already open
 // rather than the next wake.
 func TestTheEngineSwitchCrossesLoopAndSupervisorAtTheNextWake(t *testing.T) {
+	runParallel(t)
 	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) { return nil, 0, context.Canceled }})
 	t.Cleanup(func() { _ = output.Close() })
 	supOpened, loopOpened := make(chan context.Context, 4), make(chan *voice.Start, 4)
@@ -304,6 +306,7 @@ func TestTheEngineSwitchCrossesLoopAndSupervisorAtTheNextWake(t *testing.T) {
 
 // The declaration follows the two independent Dispatch and Envoy settings.
 func TestTheUnitDeclaresEveryFunctionForEachVoice(t *testing.T) {
+	runParallel(t)
 	all := []string{"agents", "ask_agent", "ask_person", "comment", "dispatch_read", "dispatch_search", "file_issue", "past_meetings", "people", "put_notes", "tell_agent", "transcript", "undo", "wispr_state"}
 	agentReads := []string{"agents", "ask_agent", "past_meetings", "tell_agent", "transcript", "undo", "wispr_state"}
 	dispatchOnly := []string{"ask_person", "comment", "dispatch_read", "dispatch_search", "file_issue", "past_meetings", "people", "put_notes", "transcript", "undo", "wispr_state"}

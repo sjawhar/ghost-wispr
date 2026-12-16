@@ -64,6 +64,7 @@ func flakyDeepgram(t *testing.T) (host string, handshakes, frames *atomic.Int64)
 // then saved nothing until a restart. Audio written meanwhile must reach the
 // socket, and the status warning must go once it connects.
 func TestLiveTranscriptionConnectsAfterATransientFirstDialFailure(t *testing.T) {
+	runParallel(t)
 	host, handshakes, frames := flakyDeepgram(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -188,6 +189,7 @@ func notConnectedWarning(warnings *warningsRegistry) bool {
 // Deepgram drops later, or that dies right after a reconnect opens it, must
 // show it until a socket is connected again, and then clear it.
 func TestDeepgramWarningFollowsLaterDisconnects(t *testing.T) {
+	runParallel(t)
 	peer, host := startSwitchableDeepgram(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -264,6 +266,7 @@ func hubDeepgramSeq(hub *server.Hub) uint64 {
 // 2026-11-20 the hub sent connected and then draining, so the page and the
 // acceptance driver read "draining" for as long as Deepgram stayed connected.
 func TestTheHubsDeepgramStatusEndsAtTheClientsState(t *testing.T) {
+	runParallel(t)
 	peer, host := startSwitchableDeepgram(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -455,6 +458,7 @@ func (s firstStoreSignals) StoreEvent(ctx context.Context, eventType, payload st
 // (stateCallbackStopWait), and the store ends, stored or failed, within
 // busy_timeout (5 s) of its start, with the lock held throughout.
 func TestCloseIsBoundedWhileAStoreWaitsOnAnotherConnectionsWriteLock(t *testing.T) {
+	runParallel(t)
 	var storeStart time.Time
 	_, host := startSwitchableDeepgram(t)
 	path := filepath.Join(t.TempDir(), "busy.db")
@@ -690,6 +694,7 @@ func (liveSocket) Close() error                { return nil }
 // sockets is then never closed. It drives the Open callback newLiveTranscription
 // gives its sockets, with the microphone's write in that window.
 func TestDeepgramOpenDuringAReconnectStartsNoSecondReconnect(t *testing.T) {
+	runParallel(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var dials atomic.Int32

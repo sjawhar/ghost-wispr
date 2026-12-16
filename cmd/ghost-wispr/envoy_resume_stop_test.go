@@ -83,6 +83,7 @@ func (s *closeTracked) Close(ctx context.Context) error {
 // session. The control lets the write land first. From review 6006047326 of
 // #132.
 func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) {
+	runParallel(t)
 	for _, held := range []bool{false, true} {
 		name := "control: the resume write lands first"
 		if held {
@@ -111,11 +112,9 @@ func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) 
 				_, _ = fmt.Fprintf(w, `{"delivery":{"stream_id":"stream-%d","consumer_start":%d}}`, n, n*10)
 			}))
 			defer listener.Close()
-			original := openEnvoySession
-			t.Cleanup(func() { openEnvoySession = original })
 			opened := make(chan struct{})
 			tracked := &closeTracked{closed: make(chan struct{})}
-			openEnvoySession = func(ctx context.Context, l *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
+			open := func(ctx context.Context, l *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
 				local := *cfg
 				local.NATSURL = natsURL
 				session, err := envoy.OpenSession(ctx, l, &local)
@@ -126,7 +125,7 @@ func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) 
 				close(opened)
 				return tracked, nil
 			}
-			lifetime := &envoyLifetime{ctx: t.Context(), url: listener.URL, store: store, logger: discardLogger}
+			lifetime := &envoyLifetime{ctx: t.Context(), url: listener.URL, store: store, logger: discardLogger, opener: envoyOpener{open: open}}
 			lifetime.followEnabled(true)
 			select {
 			case <-opened:
@@ -182,6 +181,7 @@ func TestARunningConciergesEnvoyResumeWriteDoesNotHoldTheShutdown(t *testing.T) 
 }
 
 func TestEnvoyStopClosesSessionWhenBeforeCloseIsBlocked(t *testing.T) {
+	runParallel(t)
 	natsURL, _ := localNATS(t)
 	deleted := make(chan string, 1)
 	listener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -191,9 +191,7 @@ func TestEnvoyStopClosesSessionWhenBeforeCloseIsBlocked(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{}`)
 	}))
 	defer listener.Close()
-	original := openEnvoySession
-	t.Cleanup(func() { openEnvoySession = original })
-	openEnvoySession = func(ctx context.Context, l *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
+	open := func(ctx context.Context, l *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
 		local := *cfg
 		local.NATSURL = natsURL
 		return envoy.OpenSession(ctx, l, &local)
@@ -201,7 +199,7 @@ func TestEnvoyStopClosesSessionWhenBeforeCloseIsBlocked(t *testing.T) {
 	opened := make(chan struct{})
 	entered, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
-	stop, err := startEnvoySession(context.Background(), listener.URL, envoy.EnvoyState{SessionID: "close-test"}, discardLogger, nil,
+	stop, err := startEnvoySession(context.Background(), listener.URL, envoy.EnvoyState{SessionID: "close-test"}, discardLogger, envoyOpener{open: open}, nil,
 		func(envoySession) { close(opened) },
 		func(context.Context) { close(entered); <-release })
 	if err != nil {

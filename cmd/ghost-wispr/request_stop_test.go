@@ -147,6 +147,9 @@ type routeRequest struct {
 // it stopped serving, or if a registered route's handler was never reached,
 // so a new route is driven too.
 func TestNoRequestWritesTheStoreAfterTheStop(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	dir := t.TempDir()
 	store := openResumeStore(t, filepath.Join(dir, "requests.db"))
 	held := &heldUntilStop{store: store, release: make(chan struct{}), entered: map[string]int{}}
@@ -360,6 +363,7 @@ func mustRequest(t *testing.T, method, url, body string) *http.Request {
 // would use the time the store's work has to end in, or leaves the server
 // taking requests.
 func TestStopServingClosesARequestThatOutlastsItsWait(t *testing.T) {
+	runParallel(t)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -421,6 +425,7 @@ func (s *heldTitleStore) UpdateTitle(id, title string) error {
 // handler is the PATCH of a title, which writes the store itself. From review
 // 6004725672 of #132; the control is a handler that ends within the wait.
 func TestTheStopWaitsForAHandlerThatOutlastsTheHTTPWait(t *testing.T) {
+	runParallel(t)
 	for _, past := range []bool{false, true} {
 		name := "control: the handler ends within the HTTP wait"
 		if past {
@@ -502,6 +507,7 @@ func TestTheStopWaitsForAHandlerThatOutlastsTheHTTPWait(t *testing.T) {
 // late write itself (stopping.ErrStopped), so the title stays as it was. From
 // review 6004998055 of #132.
 func TestAHandlerPastTheShutdownsDeadlineNeverWritesTheClosedStore(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "deadline.db")
 	db := openResumeStore(t, path)
 	const id = "20261120090000"

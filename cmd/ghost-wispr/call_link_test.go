@@ -337,6 +337,7 @@ func TestAPongWithItsPauseStateEndsTheHold(t *testing.T) {
 // recording for ever; or if it ends the call before the bridge has left, or
 // one whose link came back.
 func TestACallWhoseBridgeNeverComesBackEndsAfterItsLeave(t *testing.T) {
+	runParallel(t)
 	t.Run("the bridge never comes back", func(t *testing.T) {
 		r := newLinkRig(t)
 		b := r.liveCall()
@@ -422,6 +423,7 @@ func TestACallMixFrameOnTheLinkReachesTheCallInput(t *testing.T) {
 // 2) does not reach CallLink's Frames as it came, or if a frame of the call
 // mix does.
 func TestAParticipantFrameReachesFrames(t *testing.T) {
+	runParallel(t)
 	r := newLinkRig(t)
 	b := r.liveCall()
 	b.frame(call.StreamCallMix, 0, 1, mixPCM(1))
@@ -467,6 +469,7 @@ func TestCallLinkSendNeedsAnOpenLink(t *testing.T) {
 // write waits out its bound. The messages are chat lines, which the Pi
 // never sends: the one control message of any length its queue takes.
 func TestAFailedLinkWriteIsLoggedByItsClass(t *testing.T) {
+	runParallel(t)
 	logs := &linkLog{}
 	r := newLinkRigWith(t, linkRigOptions{log: logs.logger()})
 	b := r.linkUp(linkCallAccount, []int{1}, "")
@@ -491,6 +494,7 @@ func TestAFailedLinkWriteIsLoggedByItsClass(t *testing.T) {
 // open /call socket, as it waits for each request it admitted; or if the
 // socket outlives the app's stop.
 func TestCallSocketDoesNotHoldTheStop(t *testing.T) {
+	runParallel(t)
 	db := openResumeStore(t, filepath.Join(t.TempDir(), "call.db"))
 	manager := session.NewManager(db, nil, nil, nil, session.NewDetector(time.Hour), 0)
 	r := newLinkRigWith(t, linkRigOptions{hooks: func(h *server.ControlHooks) { h.AdmitRequest = admitRequestsThrough(manager) }})
@@ -570,6 +574,7 @@ func TestTheLinkCountsEachMessageItDrops(t *testing.T) {
 // bridge's pong brings the link back; the gate holds and releases once its
 // control is free, and ends open.
 func TestTheLinkPingsWhileAnotherHolderHasTheGate(t *testing.T) {
+	runParallel(t)
 	r := newLinkRig(t)
 	b := r.liveCall()
 	r.gate.control.Lock() // another holder, for 1 s
@@ -765,6 +770,7 @@ func (r *linkRig) heardAfter(b *linkBridge, seq uint32) {
 // where the call mix comes every 20 ms, else 750 ms, where the bridge sends
 // only a pong each 250 ms and is silent for nearly that long before each.
 func TestASecondConnectionOfOneAccountTakesCallOnlyFromASilentLink(t *testing.T) {
+	runParallel(t)
 	t.Run("outside a call: 750 ms", func(t *testing.T) {
 		r := newLinkRig(t)
 		b := r.linkUp(linkCallAccount, []int{1}, "")

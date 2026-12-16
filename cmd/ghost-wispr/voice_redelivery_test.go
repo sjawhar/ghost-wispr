@@ -47,6 +47,7 @@ func (l *countingWaitingLight) On() { l.on.Add(1) }
 func (*countingWaitingLight) Off()  {}
 
 func TestCommittedRecorderErrorRedeliveryAnnouncesOneReply(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name       string
 		failReread bool

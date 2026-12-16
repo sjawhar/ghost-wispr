@@ -626,11 +626,6 @@ func (c transcriptCallback) Error(er *api.ErrorResponse) error {
 
 func (c transcriptCallback) UnhandledEvent([]byte) error { return nil }
 
-// streamMicLoopStarter runs a mic loop in loops, the group shutdown waits for.
-var streamMicLoopStarter = func(ctx context.Context, loops *sync.WaitGroup, capture *captureGate, streamer micStreamer, writer io.Writer, wait func(time.Duration), logf func(string, ...any), hub *server.Hub) {
-	loops.Go(func() { streamMicWithRetry(ctx, capture, streamer, writer, wait, logf, hub) })
-}
-
 // deepgramSendChunks is how many microphone buffers (250 ms each) the
 // Deepgram send queues while a write waits: more than deepgramWriteTimeout.
 const deepgramSendChunks = 64
@@ -644,13 +639,13 @@ func newSessionRecorder(audioDir string, store audio.SessionRates) *audio.Record
 	return recorder
 }
 
-// startMicMonitoring starts the mic loop. Live transcription, downstream,
-// gets each buffer just before the recorder, through a bounded queue
-// that never blocks the loop (transcribe.AsyncSender), so no Deepgram
-// trouble stops the recording. tap, the voice's room audio (voice.Tap), gets
-// each buffer after them, behind the capture gate like them; it must never
-// block. It returns the Deepgram queue, whose Finalize the capture pause
-// uses, or nil without downstream.
+// startMicMonitoring starts the mic loop, in loops, the group shutdown waits
+// for. Live transcription, downstream, gets each buffer just before the
+// recorder, through a bounded queue that never blocks the loop
+// (transcribe.AsyncSender), so no Deepgram trouble stops the recording. tap,
+// the voice's room audio (voice.Tap), gets each buffer after them, behind the
+// capture gate like them; it must never block. It returns the Deepgram queue,
+// whose Finalize the capture pause uses, or nil without downstream.
 func startMicMonitoring(ctx context.Context, loops *sync.WaitGroup, capture *captureGate, streamer micStreamer, recorder *audio.Recorder, downstream interface {
 	io.Writer
 	Finalize() error
@@ -671,7 +666,7 @@ func startMicMonitoring(ctx context.Context, loops *sync.WaitGroup, capture *cap
 	if sender != nil {
 		writer = readTimedWriter{dst: writer, sender: sender}
 	}
-	streamMicLoopStarter(ctx, loops, capture, streamer, writer, wait, logf, hub)
+	loops.Go(func() { streamMicWithRetry(ctx, capture, streamer, writer, wait, logf, hub) })
 	return sender
 }
 
@@ -1521,7 +1516,7 @@ User feedback: %s`, current.Description, current.SystemPrompt, current.UserTempl
 	// one is open.
 	lightCtx, stopLight := context.WithCancel(context.Background())
 	defer stopLight()
-	hardware := startHardware(lightCtx, &cfg, capture, micStatus, warningRegistry, hub)
+	hardware := startHardware(lightCtx, &cfg, capture, micStatus, warningRegistry, hub, recorderLight())
 	pauseControls := newPersistentControls(
 		store,
 		func() { pauseCapture(capture, hardware) },

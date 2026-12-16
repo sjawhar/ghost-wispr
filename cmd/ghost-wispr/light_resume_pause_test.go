@@ -121,6 +121,7 @@ func TestAPersonsPauseDuringAResumesPatternCheckWins(t *testing.T) {
 // capture paused and tell the clients paused while capture stayed on (red
 // team, review 5961636823 of #79).
 func TestAResumeRunsTheLightCheckOnlyForAPausedUnit(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name      string
 		setup     func(*captureGate) (release func())
@@ -175,11 +176,8 @@ func TestAResumeOfAnUnpausedUnitPersistsNoPause(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			original := openBlink1
-			openBlink1 = tc.open
-			t.Cleanup(func() { openBlink1 = original })
 			warnings := newWarningsRegistry()
-			light := &reconnectingLight{warnings: warnings, retryEvery: time.Hour}
+			light := &reconnectingLight{open: tc.open, warnings: warnings, retryEvery: time.Hour}
 			hardware := &hardwareControl{light: light}
 			light.holdRed = hardware.holdsRed
 			capture := newCaptureGate(nil, nil, nil)
@@ -206,6 +204,7 @@ func TestAResumeOfAnUnpausedUnitPersistsNoPause(t *testing.T) {
 // (review 5961636823 of #79: 1.65 s after it). Control: a unit known black
 // needs no check, and its open is not cancelled.
 func TestAPauseDuringAMicOpensPatternCheckOpensNothing(t *testing.T) {
+	runParallel(t)
 	for _, tc := range gateChecks[:2] {
 		t.Run(tc.name, func(t *testing.T) {
 			capture, second := gateOnReopenedLight(t, tc.known, tc.check)

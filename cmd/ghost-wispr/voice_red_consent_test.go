@@ -95,6 +95,7 @@ func TestVoiceRedRefusesNonRedReadback(t *testing.T) {
 }
 
 func TestHeldAnswerSoundUsesConfirmedPhysicalLight(t *testing.T) {
+	runParallel(t)
 	for _, state := range []string{"missing", "unconfirmed", "read-error", "red"} {
 		t.Run(state, func(t *testing.T) {
 			gate := newCaptureGate(nil, nil, nil)

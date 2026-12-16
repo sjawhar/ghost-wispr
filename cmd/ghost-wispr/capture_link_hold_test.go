@@ -37,6 +37,7 @@ func TestMicRowNamesTheLinkHold(t *testing.T) {
 // or if its release leaves the gate closed. A light hold beside it keeps the
 // gate closed until both are released, in either order.
 func TestALinkHoldShowsLinkLost(t *testing.T) {
+	runParallel(t)
 	capture := newCaptureGate(nil, nil, nil)
 	capture.stallAfter = 10 * time.Millisecond
 	capture.HoldForLink()

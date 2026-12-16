@@ -19,6 +19,7 @@ import (
 // overtook the resume (red team, review 5963682292 of #79). Control: the
 // pause has returned when the resume comes.
 func TestAResumeAfterAQueuedPauseIsNotLost(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name   string
 		queued bool
@@ -376,6 +377,7 @@ func checkPressPaused(t *testing.T, capture *captureGate, second *heldLight, pre
 // button or from the web page, resumes, and the unit then records with its
 // light red.
 func TestAButtonPressReadsWhatThePersonLastAskedFor(t *testing.T) {
+	runParallel(t)
 	check := 33 * 53 * time.Millisecond
 	for _, tc := range []struct {
 		name  string
@@ -413,6 +415,7 @@ func TestAButtonPressReadsWhatThePersonLastAskedFor(t *testing.T) {
 // up the button until its light check ends: the power button's loop and the
 // Jabra's serve loop take the next press only once press has returned.
 func TestAButtonPressThatResumesReturnsAtOnce(t *testing.T) {
+	runParallel(t)
 	r := newPressRig(t, false, 33*53*time.Millisecond)
 	started := time.Now()
 	r.toggle.press(nil, nil)
@@ -428,6 +431,7 @@ func TestAButtonPressThatResumesReturnsAtOnce(t *testing.T) {
 // true]). Control: alone on a paused unit, the failed check returns its error
 // and the clients are told paused.
 func TestAFailedResumeCheckDoesNotSayPausedWhileRecording(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name    string
 		overlap bool
@@ -788,6 +792,7 @@ func TestAJabraPressActsOnTheRingItIsPressedOn(t *testing.T) {
 // then still paused. Control: a resume that is not refused leaves the ring
 // unmuted.
 func TestAJabraRingShowsMutedAgainOnceItsResumeIsRefused(t *testing.T) {
+	runParallel(t)
 	for _, refused := range []bool{false, true} {
 		name := "control: the resume is not refused"
 		if refused {

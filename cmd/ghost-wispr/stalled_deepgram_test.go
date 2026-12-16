@@ -30,7 +30,6 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/config"
 	"github.com/sjawhar/ghost-wispr/internal/indicator"
-	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
@@ -66,11 +65,12 @@ func (m *deliveringMic) Stream(w io.Writer) error {
 	}
 }
 
-// recordedBytes counts what reaches the recording: the recorder's writer
-// wrapped by the test. With dark set, it also counts the writes that reach
-// the recording while dark reports the light is not red.
+// recordedBytes counts what reaches the recording. It is the voice's tap the
+// rig gives the mic loop (startMicMonitoring), which writes it each buffer
+// the recorder took, unless the gate closed during the write
+// (captureGate.writeTapIfCurrent). With dark set, it also counts the writes
+// that reach the recording while dark reports the light is not red.
 type recordedBytes struct {
-	dst        io.Writer
 	bytes      atomic.Int64
 	dark       func() bool
 	darkWrites atomic.Int64
@@ -80,9 +80,8 @@ func (r *recordedBytes) Write(p []byte) (int, error) {
 	if r.dark != nil && r.dark() {
 		r.darkWrites.Add(1)
 	}
-	n, err := r.dst.Write(p)
-	r.bytes.Add(int64(n))
-	return n, err
+	r.bytes.Add(int64(len(p)))
+	return len(p), nil
 }
 
 type micRig struct {
@@ -205,19 +204,13 @@ func startMicRigAtInterval(t *testing.T, peerReads bool, writeLimit, interval ti
 	rig.recorded = &recordedBytes{dark: func() bool { return !rig.device.isRed() }}
 	startTestLight(t, rig.device, 100*time.Millisecond, rig.capture, rig.mic, rig.warnings)
 	recorder := audio.NewRecorder(t.TempDir())
-	originalStarter := streamMicLoopStarter
-	streamMicLoopStarter = func(ctx context.Context, loops *sync.WaitGroup, capture *captureGate, streamer micStreamer, writer io.Writer, wait func(time.Duration), logf func(string, ...any), hub *server.Hub) {
-		rig.recorded.dst = writer
-		originalStarter(ctx, loops, capture, streamer, rig.recorded, wait, logf, hub)
-	}
-	t.Cleanup(func() { streamMicLoopStarter = originalStarter })
 	if err := startMicIfUnpaused(rig.capture, rig.mic.Start); err != nil {
 		t.Fatalf("start the microphone: %v", err)
 	}
-	startMicMonitoring(ctx, &loops, rig.capture, rig.mic, recorder, resilient, nil, func(d time.Duration) { time.Sleep(d) }, log.Printf, nil)
+	startMicMonitoring(ctx, &loops, rig.capture, rig.mic, recorder, resilient, rig.recorded, func(d time.Duration) { time.Sleep(d) }, log.Printf, nil)
 	// Cleanups run last first: this one, registered after startTestLight's,
-	// stops the mic loop before the light's cleanup closes the light and
-	// restores openBlink1, which the loop's writer reads back for each buffer.
+	// stops the mic loop before the light's cleanup closes the light, which
+	// the loop's writer reads back for each buffer.
 	t.Cleanup(func() {
 		cancel()
 		_ = mic.Stop()
@@ -231,6 +224,7 @@ func startMicRigAtInterval(t *testing.T, peerReads bool, writeLimit, interval ti
 // reading stops the recording, while the control, a peer that reads, keeps it
 // going; or if the stalled socket is never replaced.
 func TestStalledDeepgramKeepsRecording(t *testing.T) {
+	runParallel(t)
 	for _, peerReads := range []bool{true, false} {
 		name := "control: the peer reads"
 		if !peerReads {
@@ -260,6 +254,7 @@ func TestStalledDeepgramKeepsRecording(t *testing.T) {
 // the write limit longer than the window watched, a stalled socket then holds
 // the loop, and the recording, for the whole limit.
 func TestSendQueueKeepsRecordingUnderALongWriteLimit(t *testing.T) {
+	runParallel(t)
 	rig := startMicRig(t, false, 30*time.Second)
 	time.Sleep(time.Second) // fill the socket buffers
 	before := rig.recorded.bytes.Load()
@@ -295,7 +290,9 @@ func TestStalledDeepgramSocketsDoNotPileUp(t *testing.T) {
 				// Exercise the reading control with at least as much audio as
 				// 4 s of 64 KiB buffers delivered every 2 ms.
 				before := rig.peerRead.Load()
-				waitForHardwareWithin(t, 30*time.Second, "the reading peer to receive 125 MiB of audio", func() bool {
+				// A bound, not a measure: with -race on two busy CPUs the 125 MiB took over 30 s
+				// (2026-12-15).
+				waitForHardwareWithin(t, 90*time.Second, "the reading peer to receive 125 MiB of audio", func() bool {
 					return rig.peerRead.Load()-before >= 2000*(64<<10)
 				})
 			} else {
@@ -375,6 +372,7 @@ func TestEstablishedToCountsOnlyTheLoopbackPeer(t *testing.T) {
 // status says capturing, while no audio reaches the recording, or if both do
 // not come back when audio does.
 func TestLightGoesOffWhenNoAudioIsRecorded(t *testing.T) {
+	runParallel(t)
 	rig := startMicRig(t, true, 300*time.Millisecond)
 	rig.mic.held.Store(true)
 	waitForHardwareWithin(t, 5*time.Second, "the light off while no audio is recorded", func() bool {
@@ -394,6 +392,7 @@ func TestLightGoesOffWhenNoAudioIsRecorded(t *testing.T) {
 // confirmation finds it broken. Nothing may be recorded meanwhile, and
 // capture comes back once the light reads back red.
 func TestFailedLightConfirmAfterAStallHoldsCaptureForTheLight(t *testing.T) {
+	runParallel(t)
 	rig := startMicRig(t, true, 300*time.Millisecond)
 	rig.mic.held.Store(true)
 	waitForHardwareWithin(t, 5*time.Second, "the light off while no audio is recorded", func() bool {
@@ -422,6 +421,7 @@ func TestFailedLightConfirmAfterAStallHoldsCaptureForTheLight(t *testing.T) {
 // the light is red again: up to a light check's interval of it was recorded
 // with the light off.
 func TestAudioAfterAStallIsRecordedOnlyWithTheLightRed(t *testing.T) {
+	runParallel(t)
 	rig := startMicRig(t, true, 300*time.Millisecond)
 	rig.mic.held.Store(true)
 	waitForHardwareWithin(t, 5*time.Second, "the light off while no audio is recorded", func() bool {

@@ -80,9 +80,7 @@ func TestTheEnvoySessionCarriesJoinsToTheRoster(t *testing.T) {
 	agents := &recordingAgents{}
 	session := &fakeEnvoySession{Agents: agents}
 	delivers := make(chan func(context.Context, *envoy.Message) error, 1)
-	original := openEnvoySession
-	t.Cleanup(func() { openEnvoySession = original })
-	openEnvoySession = func(_ context.Context, _ *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
+	open := func(_ context.Context, _ *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
 		delivers <- cfg.Deliver
 		return session, nil
 	}
@@ -98,7 +96,7 @@ func TestTheEnvoySessionCarriesJoinsToTheRoster(t *testing.T) {
 	defer stopConcierge(context.Background())
 	lifetime := &envoyLifetime{
 		ctx: t.Context(), url: cfg.Concierge.EnvoyURL, store: store, logger: discardLogger, roster: roster,
-		deliver: deliverTo(roster, c), onOpen: func(session envoySession) { c.SetAgents(session) },
+		deliver: deliverTo(roster, c), onOpen: func(session envoySession) { c.SetAgents(session) }, opener: envoyOpener{open: open},
 	}
 	lifetime.followEnabled(true)
 	var deliver func(context.Context, *envoy.Message) error

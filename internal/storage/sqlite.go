@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"testing"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -193,6 +195,25 @@ func syncStatusFromState(syncState string) string {
 	return SyncFailed
 }
 
+// skipFlushes is set in a test binary (SkipFlushesForTests).
+var skipFlushes atomic.Bool
+
+// SkipFlushesForTests makes the stores opened after it commit, and write
+// their files, without flushing them to disk: SQLite's synchronous=OFF, and
+// no fsync of a backup or a directory. What they write then outlives the
+// process, not the machine. Only a test binary calls it, in its TestMain
+// before its tests open any store: its stores keep nothing past the test,
+// and opening one flushes about 80 times, which a busy disk can make seconds
+// (a 4 KiB fsync took 1.1 s beside a 4 GB write, 2026-12-15). Anywhere else
+// it panics (testing.Testing): a program's stores flush each commit, or a
+// power cut loses what the program said it saved.
+func SkipFlushesForTests() {
+	if !testing.Testing() {
+		panic("storage.SkipFlushesForTests called outside a test binary: a program's stores must flush each commit to disk")
+	}
+	skipFlushes.Store(true)
+}
+
 func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		dbPath = filepath.Join("data", "ghost-wispr.db")
@@ -210,9 +231,14 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	// index SQLite spills to a temporary file would leave transcript text in
 	// the blocks it frees), foreign keys (the cascades that remove a session's
 	// rows) and the busy timeout. Set with PRAGMA once, they held for the first
-	// connection only.
+	// connection only. A test binary's stores also skip the flush of each
+	// commit (SkipFlushesForTests).
+	dsn := fmt.Sprintf("%s?_pragma=secure_delete(1)&_pragma=temp_store(2)&_pragma=foreign_keys(1)&_pragma=busy_timeout(%d)", dbPath, busyTimeoutMillis)
+	if skipFlushes.Load() {
+		dsn += "&_pragma=synchronous(OFF)"
+	}
 	gate := &storeGate{}
-	db := sql.OpenDB(&gatedConnector{dsn: fmt.Sprintf("%s?_pragma=secure_delete(1)&_pragma=temp_store(2)&_pragma=foreign_keys(1)&_pragma=busy_timeout(%d)", dbPath, busyTimeoutMillis), gate: gate})
+	db := sql.OpenDB(&gatedConnector{dsn: dsn, gate: gate})
 
 	// One connection keeps refined deletion out of Canonicalize's transaction.
 	// TestR7OpenTransactionExcludesRefinedDelete guards this invariant.
@@ -296,8 +322,12 @@ var vacuumInto = func(db *sql.DB, path string) error {
 	return err
 }
 
-// syncFile flushes the file at path to disk.
+// syncFile flushes the file at path to disk, except in a test binary
+// (SkipFlushesForTests).
 func syncFile(path string) error {
+	if skipFlushes.Load() {
+		return nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err

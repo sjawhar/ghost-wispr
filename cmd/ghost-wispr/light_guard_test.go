@@ -60,6 +60,7 @@ func TestAPassingCheckDoesNotEraseAFailedConfirmation(t *testing.T) {
 // (review 5958478401 of #79). A real failure keeps its warning until a red
 // confirmation passes.
 func TestABusyLightCheckLeavesNoWarningOnceItPasses(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name      string
 		fault     error
@@ -112,6 +113,7 @@ func TestABusyLightCheckLeavesNoWarningOnceItPasses(t *testing.T) {
 // 5956273705 of #79). The busy warning now ends with the hold. Control: the
 // warning of a light that failed stays, as before.
 func TestCaptureHeldForTheLightKeepsItsWarning(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name  string
 		fault error

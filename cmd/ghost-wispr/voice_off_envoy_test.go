@@ -28,14 +28,12 @@ func TestVoiceOffClosesEnvoyWhenConciergeStoreIsBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	opened := make(chan *fakeEnvoySession, 2)
-	original := openEnvoySession
-	t.Cleanup(func() { openEnvoySession = original })
-	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+	open := func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 		s := &fakeEnvoySession{}
 		opened <- s
 		return s, nil
 	}
-	life := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger}
+	life := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger, opener: envoyOpener{open: open}}
 	t.Cleanup(func() { lazy.Stop(context.Background()); life.Stop(context.Background()) })
 	life.followEnabled(true)
 	var first *fakeEnvoySession
@@ -161,12 +159,10 @@ func TestVoiceOffNotifiesHolderBeforeEnvoyClosesWhenStoreIsFree(t *testing.T) {
 	}
 	session := &noticeEnvoySession{notices: make(chan envoy.SendRequest, 1)}
 	c.SetAgents(session)
-	original := openEnvoySession
-	t.Cleanup(func() { openEnvoySession = original })
-	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+	open := func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 		return session, nil
 	}
-	life := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger}
+	life := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger, opener: envoyOpener{open: open}}
 	t.Cleanup(func() { lazy.Stop(context.Background()); life.Stop(context.Background()) })
 	life.followEnabled(true)
 	waitUntil(t, "Envoy session installed", func() bool { return life.current() == session })
@@ -204,12 +200,10 @@ func TestVoiceOffWaitsForSlowCancellationNoticeBeforeClosingEnvoy(t *testing.T) 
 	t.Cleanup(unblock)
 	session := &noticeEnvoySession{notices: make(chan envoy.SendRequest, 1), entered: make(chan struct{}), release: release}
 	c.SetAgents(session)
-	original := openEnvoySession
-	t.Cleanup(func() { openEnvoySession = original })
-	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+	open := func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 		return session, nil
 	}
-	life := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger}
+	life := &envoyLifetime{ctx: t.Context(), url: "http://127.0.0.1:1", store: conciergeStore(t), logger: discardLogger, opener: envoyOpener{open: open}}
 	t.Cleanup(func() { unblock(); lazy.Stop(context.Background()); life.Stop(context.Background()) })
 	life.followEnabled(true)
 	waitUntil(t, "Envoy session installed", func() bool { return life.current() == session })

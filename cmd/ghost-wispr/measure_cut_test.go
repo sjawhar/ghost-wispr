@@ -170,6 +170,7 @@ func TestCutPhrasesRefusesAnotherCount(t *testing.T) {
 // from before test sessions were kept as WAV saves them). It breaks if the
 // cutter reads its audio with a reader that takes any rate or channel count.
 func TestCutPhrasesRefusesAnotherFormat(t *testing.T) {
+	runParallel(t)
 	dir := t.TempDir()
 	at48k, _ := phraseTake(48000)
 	at16k, _ := phraseTake(local.SampleRate)

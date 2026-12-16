@@ -122,6 +122,7 @@ func awaitClosedWithin(t *testing.T, ch <-chan struct{}, what string) {
 // 3200, so its word at 10 ms was captured at 110 ms; the next socket's began
 // at 11392, so its word at 10 ms at 366 ms.
 func TestARetiredSocketsFinalIsKeptAndTimedInItsOwnStream(t *testing.T) {
+	runParallel(t)
 	var handshakes atomic.Int32
 	afterSent := make(chan struct{})
 	firstPeerDone := make(chan struct{})
@@ -231,6 +232,7 @@ collect:
 // peer, which never answers CloseStream; or if the first socket stays open
 // past its 1 s wait, so stalled sockets would pile up.
 func TestARetiredSocketWhosePeerNeverAnswersDoesNotHoldUpItsSuccessor(t *testing.T) {
+	runParallel(t)
 	var handshakes atomic.Int32
 	var closeStreamAt atomic.Int64
 	firstEnded := make(chan struct{})
@@ -318,6 +320,7 @@ func (m *slowOldManager) heard() ([]string, time.Time) {
 // socket answers CloseStream with "old", which the session holds, and "late";
 // the next socket's peer answers its audio with "next".
 func TestASlowRetiredResultHoldsTheNextSocketsAtMostItsWait(t *testing.T) {
+	runParallel(t)
 	manager := &slowOldManager{entered: make(chan struct{}), release: make(chan struct{})}
 	release := sync.OnceFunc(func() { close(manager.release) })
 	var handshakes atomic.Int32

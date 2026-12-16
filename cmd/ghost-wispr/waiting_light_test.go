@@ -21,6 +21,7 @@ var (
 // the consent check passes once LED 1 is not red during the flash; or if LED 2
 // does not go back to red once nothing waits.
 func TestTheWaitingLightFlashesLED2WhileTheUnitRecords(t *testing.T) {
+	runParallel(t)
 	r := startLightRig(t, false)
 	openMicUnderRed(t, r)
 	recorded := &lockedBuffer{}
@@ -67,6 +68,7 @@ func TestTheWaitingLightFlashesLED2WhileTheUnitRecords(t *testing.T) {
 // TestTheWaitingLightNeverFlashesWhilePaused fails if the waiting light writes
 // the blink(1)'s LED 2 while the unit is paused.
 func TestTheWaitingLightNeverFlashesWhilePaused(t *testing.T) {
+	runParallel(t)
 	r := startLightRig(t, true)
 	waitingLED{r.hardware}.On()
 	for range 3 {
@@ -84,6 +86,7 @@ func TestTheWaitingLightNeverFlashesWhilePaused(t *testing.T) {
 // loop has closed the microphone, and while a red hold keeps LED 1 red for a
 // microphone that reopens. LED 2 shows red then.
 func TestTheWaitingLightStopsWhileNoAudioRecords(t *testing.T) {
+	runParallel(t)
 	for name, stop := range map[string]func(t *testing.T, r *lightRig){
 		"a pause, before the microphone closes": func(_ *testing.T, r *lightRig) { r.capture.Pause() },
 		"a red hold while the microphone reopens": func(t *testing.T, r *lightRig) {

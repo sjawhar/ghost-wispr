@@ -60,6 +60,7 @@ func TestASettingsChangeKeepsTheLogSink(t *testing.T) {
 // default: startAppLogger builds the app's only logger, and a callback that
 // replaced it would leave the lines logged after a change out of /api/logs.
 func TestNoSettingsChangeCallbackReplacesTheLogger(t *testing.T) {
+	runParallel(t)
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)

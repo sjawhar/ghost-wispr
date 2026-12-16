@@ -35,6 +35,7 @@ func stopTestManager(t *testing.T, store *storage.SQLiteStore) *session.Manager 
 // after the stop, under it. It also fails if the summary it cut off is
 // recorded failed instead of left running for the next start's backlog.
 func TestTheStopWaitsForTheAPIsSummaryBacklog(t *testing.T) {
+	runParallel(t)
 	store := openResumeStore(t, filepath.Join(t.TempDir(), "backlog.db"))
 	const id = "20261120090000"
 	endedSessionWithWords(t, store, id, storage.SummaryFailed)
@@ -47,32 +48,37 @@ func TestTheStopWaitsForTheAPIsSummaryBacklog(t *testing.T) {
 
 // heldEmbeddings is an embedding provider whose answer comes once the call's
 // context has ended and stall has passed, as an answer to a call the stop cut
-// off can: the index then stores it.
+// off can: the index then stores it. work records when it saw the cut and
+// when it returned.
 type heldEmbeddings struct {
 	entered chan struct{}
 	once    sync.Once
 	stall   time.Duration
+	work    cutWork
 }
 
 func (h *heldEmbeddings) Embed(ctx context.Context, texts []string, _ embedding.TaskType) ([][]float32, error) {
 	h.once.Do(func() { close(h.entered) })
 	<-ctx.Done()
+	h.work.cut()
 	time.Sleep(h.stall)
 	vectors := make([][]float32, len(texts))
 	for i := range texts {
 		vectors[i] = []float32{1, 0}
 	}
+	h.work.returned()
 	return vectors, nil
 }
 
 // TestTheStopWaitsForTheSearchBackfill fails if the stop returns while a
 // search backfill (searchIndexer.requestBackfill: the start's, a settings
 // save's, or one a good index asks for), wired as main wires it, still runs,
-// or if it stores a vector once the stop has returned, when main closes the
-// store (storeguard). The backfill runs on the app's context, as main runs
-// it, which the stop does not end: only the session manager's stop cuts it
-// off.
+// or waits longer than it (stopWaitedOnlyForItsWork), or if the backfill
+// stores a vector once the stop has returned, when main closes the store
+// (storeguard). The backfill runs on the app's context, as main runs it,
+// which the stop does not end: only the session manager's stop cuts it off.
 func TestTheStopWaitsForTheSearchBackfill(t *testing.T) {
+	runParallel(t)
 	store := openResumeStore(t, filepath.Join(t.TempDir(), "search.db"))
 	const id = "20261120090000"
 	endedSessionWithWords(t, store, id, storage.SummaryCompleted)
@@ -80,6 +86,7 @@ func TestTheStopWaitsForTheSearchBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager := session.NewManager(store, nil, nil, nil, session.NewDetector(time.Hour), 0)
+	recovery := recoverAtStart(store) // as main does at its start, before any work
 	appCtx, stopApp := newAppContext()
 	t.Cleanup(stopApp)
 	client := &heldEmbeddings{entered: make(chan struct{}), stall: 100 * time.Millisecond}
@@ -92,15 +99,13 @@ func TestTheStopWaitsForTheSearchBackfill(t *testing.T) {
 		t.Fatal("control: the backfill asked the provider for nothing")
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), stopTestDeadline)
 	defer cancel()
 	began := time.Now()
-	recoverAtStart(store).stop(shutdownCtx, manager, lifecyclePublishWait)
-	took := time.Since(began)
+	recovery.stop(shutdownCtx, manager, lifecyclePublishWait)
+	stopped := time.Now()
 	guard.Close(t)
-	if took < client.stall || took > time.Second {
-		t.Fatalf("the stop took %v, want it to wait the %v its cut-off backfill takes, and no longer", took, client.stall)
-	}
+	stopWaitedOnlyForItsWork(t, shutdownCtx, began, stopped, &client.work)
 	time.Sleep(2 * client.stall) // a backfill the stop left would store now
 	guard.Check(t)
 }

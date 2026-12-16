@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -198,7 +199,7 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 		defer func() { _ = c.Close() }()
 		reset := func() {
 			// Deepgram's results reach the client before its reset, as they reached the Pi's.
-			time.Sleep(200 * time.Millisecond)
+			waitPeerHasRead(c.UnderlyingConn())
 			if tcp, ok := c.UnderlyingConn().(*net.TCPConn); ok {
 				_ = tcp.SetLinger(0)
 			}
@@ -291,6 +292,61 @@ func startResettingDeepgram(t *testing.T, drops map[string][]float64) (*resettin
 	return fake, "ws://" + srv.Listener.Addr().String()
 }
 
+// waitPeerHasRead waits until the peer of conn, a TCP connection on this host, has read every byte
+// this side sent it: this side's send queue and the peer's receive queue in /proc/net/tcp are both
+// empty. A reset discards what the peer has not read, so a fake resets only then: a fixed wait of
+// 200 ms lost the results to a client a loaded machine had not run in time, and the test read a
+// stream that dropped where the results said it did not. Where /proc/net/tcp does not show the
+// sockets it waits 200 ms; past testWait it returns.
+func waitPeerHasRead(conn net.Conn) {
+	self, okSelf := conn.LocalAddr().(*net.TCPAddr)
+	peer, okPeer := conn.RemoteAddr().(*net.TCPAddr)
+	if !okSelf || !okPeer || self.IP.To4() == nil || peer.IP.To4() == nil {
+		time.Sleep(200 * time.Millisecond)
+		return
+	}
+	for deadline := time.Now().Add(testWait); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		sending, okSending := tcpQueue(self, peer, 0)
+		unread, okUnread := tcpQueue(peer, self, 1)
+		if !okSending || !okUnread {
+			time.Sleep(200 * time.Millisecond)
+			return
+		}
+		if sending == 0 && unread == 0 {
+			return
+		}
+	}
+}
+
+// tcpQueue is the send (which 0) or receive (which 1) queue, in bytes, of the IPv4 socket from
+// local to remote in /proc/net/tcp, and whether that socket is there.
+func tcpQueue(local, remote *net.TCPAddr, which int) (int64, bool) {
+	data, err := os.ReadFile("/proc/net/tcp")
+	if err != nil {
+		return 0, false
+	}
+	// /proc/net/tcp writes an address as its four bytes in the host's (little-endian) order and its
+	// port, in hex; each line is sl local_address rem_address st tx_queue:rx_queue ...
+	addr := func(a *net.TCPAddr) string {
+		ip := a.IP.To4()
+		return fmt.Sprintf("%02X%02X%02X%02X:%04X", ip[3], ip[2], ip[1], ip[0], a.Port)
+	}
+	from, to := addr(local), addr(remote)
+	for _, line := range strings.Split(string(data), "\n")[1:] {
+		fields := strings.Fields(line)
+		if len(fields) < 5 || fields[1] != from || fields[2] != to {
+			continue
+		}
+		queues := strings.Split(fields[4], ":")
+		if len(queues) != 2 {
+			return 0, false
+		}
+		n, err := strconv.ParseInt(queues[which], 16, 64)
+		return n, err == nil
+	}
+	return 0, false
+}
+
 // fakeDeepgramResult is result as Deepgram sends it on a connection whose audio started at start.
 func fakeDeepgramResult(result timedText, start float64) []byte {
 	words := make([]map[string]any, 0, len(result.Words))
@@ -375,6 +431,7 @@ func reconnectLines(out string) []string {
 // last final is call 99's, which ends at 4.0 s, so its seam is the pause before call 99, 3.970 s
 // (sample 63520), and its new connection hears calls 99 and 100 whole.
 func TestMeasureTranscriptScoresADroppedStreamAsOneThatNeverDropped(t *testing.T) {
+	runParallel(t)
 	_, steady := startResettingDeepgram(t, nil)
 	want, wantCode := runReconnect(t, safeMeasureStatus(t), steady)
 	if !strings.Contains(want, "keyterms=on position=on audio_files=4 ") || len(reconnectLines(want)) != 0 {
@@ -412,6 +469,7 @@ func TestMeasureTranscriptScoresADroppedStreamAsOneThatNeverDropped(t *testing.T
 // too. The keyterms-on stream drops at 5.0 s: call 125 (5.020 to 5.040 s) is then only in an
 // interim, and call 126 (5.060 s) has reached no result.
 func TestMeasureTranscriptHearsTheCallsAtTheCut(t *testing.T) {
+	runParallel(t)
 	_, host := startResettingDeepgram(t, map[string][]float64{"on": {5.0}})
 	saved := filepath.Join(t.TempDir(), "saved")
 	out, _ := runReconnect(t, safeMeasureStatus(t), host, "-save", saved)
@@ -542,6 +600,7 @@ func TestAScoreCountsEachResultForOneConnection(t *testing.T) {
 // TestMeasureTranscriptEndsUnknownAfterTooManyReconnects fails if a stream reconnects without
 // bound: one that drops a fourth time, after three reconnects, ends UNKNOWN.
 func TestMeasureTranscriptEndsUnknownAfterTooManyReconnects(t *testing.T) {
+	runParallel(t)
 	_, host := startResettingDeepgram(t, map[string][]float64{"on": {1.0, 3.0, 5.0, 7.0}})
 	out, code := runReconnect(t, safeMeasureStatus(t), host)
 	if code != 1 || len(reconnectLines(out)) != transcriptMaxReconnects ||
@@ -553,6 +612,7 @@ func TestMeasureTranscriptEndsUnknownAfterTooManyReconnects(t *testing.T) {
 // TestMeasureTranscriptEndsUnknownWhenAFileFailsTwice fails if a stream keeps resuming a file that
 // drops every connection: a second drop in the same file ends UNKNOWN.
 func TestMeasureTranscriptEndsUnknownWhenAFileFailsTwice(t *testing.T) {
+	runParallel(t)
 	_, host := startResettingDeepgram(t, map[string][]float64{"on": {5.0, 4.5}})
 	out, code := runReconnect(t, safeMeasureStatus(t), host)
 	if code != 1 || len(reconnectLines(out)) != 1 || !strings.Contains(out, "UNKNOWN: deepgram dropped the stream twice in 2.wav: ") {
@@ -564,6 +624,7 @@ func TestMeasureTranscriptEndsUnknownWhenAFileFailsTwice(t *testing.T) {
 // the dropped connection heard, or replay to other lines: -save keeps both connections' results
 // and the reconnect, and -saved prints the same, reconnect line included.
 func TestMeasureTranscriptSavesAReconnectedRun(t *testing.T) {
+	runParallel(t)
 	_, host := startResettingDeepgram(t, map[string][]float64{"on": {5.0}})
 	saved := filepath.Join(t.TempDir(), "saved")
 	first, firstCode := runReconnect(t, safeMeasureStatus(t), host, "-save", saved)
@@ -622,6 +683,7 @@ func TestMeasureTranscriptDoesNotReconnectAfterAStatusFailure(t *testing.T) {
 // the corpus's end; after a reply with no times, so that its last final, call 199's, ends at 8.0 s;
 // and at the corpus's end with no reply to Finalize, after a final result that ends there.
 func TestMeasureTranscriptCompletesAStreamDroppedAfterItsFinalResults(t *testing.T) {
+	runParallel(t)
 	_, steady := startResettingDeepgram(t, nil)
 	want, wantCode := runReconnect(t, safeMeasureStatus(t), steady)
 	end := reconnectFileStart(reconnectFiles)
@@ -680,6 +742,7 @@ func TestMeasureTranscriptCompletesAStreamDroppedAfterItsFinalResults(t *testing
 // keyterms-off stream met the recorder here; a comparison stream's UNKNOWN no longer ends the run,
 // so the verdict's stream meets it.)
 func TestMeasureTranscriptReadsTheStatusBeforeAFinalDrop(t *testing.T) {
+	runParallel(t)
 	for _, reset := range []bool{false, true} {
 		var recording atomic.Bool
 		status := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -718,6 +781,7 @@ func TestMeasureTranscriptReadsTheStatusBeforeAFinalDrop(t *testing.T) {
 // during completeMeasurementStream's read after the close leaves the stream incomplete, with the
 // cancellation as its error, as on main. Both end so, with no final drop and no reconnect.
 func TestMeasureTranscriptDoesNotCompleteAStreamCancelledAtItsLastStatusRead(t *testing.T) {
+	runParallel(t)
 	audio, _ := reconnectInputs(t)
 	files, err := filepath.Glob(filepath.Join(audio, "*.wav"))
 	if err != nil || len(files) != reconnectFiles {
@@ -756,6 +820,9 @@ func TestMeasureTranscriptDoesNotCompleteAStreamCancelledAtItsLastStatusRead(t *
 // aborts it, and only then does the reader return the close (closeHold). Each with and without a
 // final reaching the corpus's end.
 func TestMeasureTranscriptEndsUnknownWhenDeepgramClosesWithoutFinalizing(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	for _, order := range []string{"after CloseStream", "before Finalize", "answered before Finalize, read after it"} {
 		for _, atEnd := range []bool{true, false} {
 			early := order != "after CloseStream"
@@ -908,6 +975,7 @@ func wrapFirstOnSocket(streamer *liveTranscriptStreamer, wrap func(*deepgramSock
 // reply to Finalize and no answer to CloseStream until the graceful close's 10 s deadline aborts
 // it. Each prints the same lines and exit code as with no failure but for one final_drop line.
 func TestMeasureTranscriptCompletesAStreamLocallyAbortedAfterItsFinalResults(t *testing.T) {
+	runParallel(t)
 	_, steady := startResettingDeepgram(t, nil)
 	want, wantCode := runReconnect(t, safeMeasureStatus(t), steady)
 	for _, tc := range []struct {

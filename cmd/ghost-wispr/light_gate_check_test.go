@@ -54,6 +54,7 @@ var gateChecks = []struct {
 // 5958478401 of #79: 1.65 s with another open in the way). Control: with no
 // pause, the resume lights the unit once it is checked.
 func TestAPauseDuringAResumesPatternCheckCancelsTheResume(t *testing.T) {
+	runParallel(t)
 	for _, tc := range gateChecks {
 		t.Run(tc.name, func(t *testing.T) {
 			capture, second := gateOnReopenedLight(t, tc.known, tc.check)
@@ -101,6 +102,7 @@ func TestAPauseDuringAResumesPatternCheckCancelsTheResume(t *testing.T) {
 // capture.control held (review 5958478401 of #79). Control: with no pause,
 // the gate opens and the light is red.
 func TestAPauseDuringALightReleasesPatternCheckKeepsTheLightOff(t *testing.T) {
+	runParallel(t)
 	for _, tc := range gateChecks {
 		t.Run(tc.name, func(t *testing.T) {
 			capture, second := gateOnReopenedLight(t, tc.known, tc.check)
@@ -183,6 +185,7 @@ func TestACheckStepOfAReplacedLightSendsNothing(t *testing.T) {
 // The tickle is refused at once; once the check passes, the next tickle
 // reaches the unit.
 func TestARefusedTickleChecksAnUncheckedLight(t *testing.T) {
+	runParallel(t)
 	var held atomic.Bool
 	light, second := failTheRecordersHandle(t, &held, false)
 	second.checkTakes = 300 * time.Millisecond

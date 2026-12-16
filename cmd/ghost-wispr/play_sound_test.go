@@ -138,6 +138,9 @@ func runPlaySound(t *testing.T, configPath string, stream *soundStream, args ...
 // fails if the line it prints does not name the sound, its length and the
 // device.
 func TestPlaySoundPlaysTheWholeSoundAndWaitsForTheStreamToClose(t *testing.T) {
+	if runInOwnProcess(t) {
+		return
+	}
 	configPath := playSoundUnit(t, "speaker_enabled: true\nspeaker_device: J75\n")
 	sounds := map[string][]byte{"wake": voice.WakeChime(), "answer": voice.AnswerChime(), "start": voice.StartChime(), "error": voice.ErrorChime()}
 	for name, pcm := range sounds {

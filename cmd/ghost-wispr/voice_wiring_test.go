@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"slices"
 	"sync"
@@ -13,7 +14,6 @@ import (
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
-	"github.com/sjawhar/ghost-wispr/internal/server"
 	"github.com/sjawhar/ghost-wispr/internal/session"
 	"github.com/sjawhar/ghost-wispr/internal/voice"
 )
@@ -224,35 +224,32 @@ func (p *tapProbe) Write(b []byte) (int, error) {
 }
 
 // TestVoiceAudioOnlyAfterTheGate fails if the voice's tap is not behind the
-// capture gate: it must get the microphone's audio while the gate is open,
-// and nothing while it is closed.
+// capture gate: through the mic loop startMicMonitoring starts, it must get
+// the microphone's audio while the gate is open, and nothing once the app's
+// capture gate is paused.
 func TestVoiceAudioOnlyAfterTheGate(t *testing.T) {
-	original := streamMicLoopStarter
-	t.Cleanup(func() { streamMicLoopStarter = original })
-	var passed io.Writer
-	streamMicLoopStarter = func(_ context.Context, _ *sync.WaitGroup, _ *captureGate, _ micStreamer, writer io.Writer, _ func(time.Duration), _ func(string, ...any), _ *server.Hub) {
-		passed = writer
-	}
 	capture := newCaptureGate(nil, nil, nil)
 	probe := &tapProbe{}
-	recorder := audio.NewRecorder(t.TempDir())
-	var loops sync.WaitGroup
-	startMicMonitoring(t.Context(), &loops, capture, newScriptedMic(), recorder, nil, probe, func(time.Duration) {}, nopLogf, nil)
-	if passed == nil {
-		t.Fatal("no mic loop started")
-	}
-	gated := capture.Writer(passed)
+	mic, _ := startScriptedMicLoop(t, capture, nil, probe)
 	buf := make([]byte, 8000)
-	if _, err := gated.Write(buf); err != nil {
+	if err := mic.write(t, buf); err != nil {
 		t.Fatalf("write through the open gate: %v", err)
 	}
-	if probe.n != len(buf) {
-		t.Fatalf("the tap got %d bytes through the open gate, want %d", probe.n, len(buf))
+	probe.mu.Lock()
+	got := probe.n
+	probe.mu.Unlock()
+	if got != len(buf) {
+		t.Fatalf("the tap got %d bytes through the open gate, want %d", got, len(buf))
 	}
 	capture.Pause()
-	_, _ = gated.Write(buf)
-	if probe.n != len(buf) {
-		t.Fatalf("the tap got %d bytes, want none more while the gate is closed", probe.n-len(buf))
+	if err := mic.write(t, buf); !errors.Is(err, errGateClosed) {
+		t.Fatalf("a write through the paused gate = %v, want %v", err, errGateClosed)
+	}
+	probe.mu.Lock()
+	got = probe.n
+	probe.mu.Unlock()
+	if got != len(buf) {
+		t.Fatalf("the tap got %d bytes, want none more while the gate is closed", got-len(buf))
 	}
 }
 

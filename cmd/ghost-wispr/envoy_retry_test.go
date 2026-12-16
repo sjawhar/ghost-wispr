@@ -35,14 +35,12 @@ func (*fakeEnvoySession) Publish(context.Context, *envoy.PublishRequest) (envoy.
 // applies, and a restart can race a network blip), or if the session it then
 // opens is not used and closed at stop.
 func TestTheEnvoySessionIsRetriedUntilItOpens(t *testing.T) {
+	runParallel(t)
 	session := &fakeEnvoySession{}
 	var mu sync.Mutex
 	attempts := 0
 	opened := make(chan struct{})
-	original, originalFirst := openEnvoySession, envoyRetryFirst
-	t.Cleanup(func() { openEnvoySession, envoyRetryFirst = original, originalFirst })
-	envoyRetryFirst = time.Millisecond
-	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+	opener := envoyOpener{retryFirst: time.Millisecond, open: func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		attempts++
@@ -51,13 +49,13 @@ func TestTheEnvoySessionIsRetriedUntilItOpens(t *testing.T) {
 		}
 		close(opened)
 		return session, nil
-	}
+	}}
 
 	state, err := envoy.LoadEnvoyState(conciergeStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	stop, err := startEnvoySession(t.Context(), "http://127.0.0.1:1", state, discardLogger, nil, func(envoySession) {}, func(context.Context) {})
+	stop, err := startEnvoySession(t.Context(), "http://127.0.0.1:1", state, discardLogger, opener, nil, func(envoySession) {}, func(context.Context) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,20 +84,19 @@ func TestTheEnvoySessionIsRetriedUntilItOpens(t *testing.T) {
 // TestTheEnvoySessionIsRetriedUntilItOpens, where the opening ends before the
 // stop and the stop closes the session it opened.
 func TestAStopWaitsForTheEnvoySessionsOpeningOnlyWithinItsDeadline(t *testing.T) {
+	runParallel(t)
 	opening, release := make(chan struct{}), make(chan struct{})
 	late := &fakeEnvoySession{}
-	original := openEnvoySession
-	t.Cleanup(func() { openEnvoySession = original })
-	openEnvoySession = func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
+	opener := envoyOpener{open: func(context.Context, *envoy.Listener, *envoy.SessionConfig) (envoySession, error) {
 		close(opening)
 		<-release // it does not see the cancel, and then opens the session
 		return late, nil
-	}
+	}}
 	state, err := envoy.LoadEnvoyState(conciergeStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	stop, err := startEnvoySession(t.Context(), "http://127.0.0.1:1", state, discardLogger, nil, func(envoySession) {}, func(context.Context) {})
+	stop, err := startEnvoySession(t.Context(), "http://127.0.0.1:1", state, discardLogger, opener, nil, func(envoySession) {}, func(context.Context) {})
 	if err != nil {
 		t.Fatal(err)
 	}

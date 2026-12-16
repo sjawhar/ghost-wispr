@@ -284,6 +284,7 @@ func (r *jabraRig) warning() string {
 // repair it: the light must come from the press and the listener's close
 // themselves. Each wait is on the state it names, bounded only by testWait.
 func TestJabraPressTogglesCaptureAndTheLight(t *testing.T) {
+	runParallel(t)
 	for _, from := range []micState{micRecording, micListening} {
 		t.Run(from.String(), func(t *testing.T) {
 			wait := func(what string, cond func() bool) { t.Helper(); waitForHardwareWithin(t, testWait, what, cond) }
@@ -361,6 +362,7 @@ func TestJabraLostDeviceEndsItsReader(t *testing.T) {
 // nothing would then wait for it or for the light written after it, as
 // runPowerButton waits for its own (review 5967147417 of #79).
 func TestTheJabraButtonEndsOnlyOnceItsPressesHave(t *testing.T) {
+	runParallel(t)
 	rig := newJabraRig(true)
 	rig.checkEvery = time.Hour
 	resuming, release := make(chan struct{}), make(chan struct{})
@@ -489,6 +491,7 @@ func TestJabraRefusedResumeRelightsTheJabra(t *testing.T) {
 // The pause here comes from the web page; the power button's goes through the
 // same controls.
 func TestJabraLightChangesOnlyWhileTheMicrophoneIsClosed(t *testing.T) {
+	runParallel(t)
 	rig := startJabraRig(t, false)
 	device := rig.plugIn()
 	waitForHardware(t, "the Jabra to connect", func() bool { return device.reportsSent() > 0 })

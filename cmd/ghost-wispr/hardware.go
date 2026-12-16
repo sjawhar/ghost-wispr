@@ -65,18 +65,28 @@ func listenAddress(address string) string {
 }
 
 var (
-	openBlink1 = indicator.OpenBlink1
 	// openBlink1Command opens the light for `light-off` and `light-state`:
 	// their commands wait for the light longer than the recorder's, and let a
 	// waiting recorder go first.
 	openBlink1Command = indicator.OpenBlink1ForCommand
 	errLightOther     = errors.New("recording light is neither red nor off")
-	// lightCheckEvery is how often the controller checks the recording light;
-	// lightRetryEvery is how long it waits before it looks again for a light
-	// it lost. Tests shorten both.
-	lightCheckEvery = time.Second
-	lightRetryEvery = hardwareRetry
 )
+
+// lightSetup is how the recorder finds and watches its recording light: open
+// finds the blink(1), the light controller checks it every checkEvery, and a
+// light it lost is looked for again after retryEvery. Tests give a fake light
+// and shorter times.
+type lightSetup struct {
+	open       func(sysfsRoot, devRoot string) (indicator.Light, error)
+	checkEvery time.Duration
+	retryEvery time.Duration
+}
+
+// recorderLight is the recorder's own setup: the blink(1) it finds, checked
+// each second, and looked for again hardwareRetry after it is lost.
+func recorderLight() lightSetup {
+	return lightSetup{open: indicator.OpenBlink1, checkEvery: time.Second, retryEvery: hardwareRetry}
+}
 
 func runLightOff(stderr io.Writer) error {
 	light, err := openBlink1Command(blinkSysfsRoot, blinkDevRoot)
@@ -615,13 +625,14 @@ func pauseCapture(capture *captureGate, hardware *hardwareControl) {
 	hardware.Wake()
 }
 
-// startHardware starts the configured recording light, and the guard that
-// keeps capture closed while the light cannot be confirmed red. The light is
-// red while a red confirmation holds it, and while a microphone is open, so
-// it is never off while the microphone is open: a pause, no audio or a stream
-// error turns it off only once the mic loop has closed the microphone. The
-// button starts only after its durable controls are completely wired.
-func startHardware(ctx context.Context, cfg *config.Config, capture *captureGate, mic interface{ IsOpen() bool }, warnings *warningsRegistry, hub *server.Hub) *hardwareControl {
+// startHardware starts the configured recording light, as setup finds and
+// watches it, and the guard that keeps capture closed while the light cannot
+// be confirmed red. The light is red while a red confirmation holds it, and
+// while a microphone is open, so it is never off while the microphone is
+// open: a pause, no audio or a stream error turns it off only once the mic
+// loop has closed the microphone. The button starts only after its durable
+// controls are completely wired.
+func startHardware(ctx context.Context, cfg *config.Config, capture *captureGate, mic interface{ IsOpen() bool }, warnings *warningsRegistry, hub *server.Hub, setup lightSetup) *hardwareControl {
 	done := make(chan struct{})
 	hardware := &hardwareControl{done: done}
 	if cfg.IndicatorLight == config.IndicatorLightBlink1 {
@@ -629,14 +640,15 @@ func startHardware(ctx context.Context, cfg *config.Config, capture *captureGate
 			return hardware.holdsRed() || mic.IsOpen()
 		}
 		hardware.light = &reconnectingLight{
+			open:       setup.open,
 			warnings:   warnings,
 			holdRed:    func() bool { return !hardware.stopped.Load() && wantRed() },
-			retryEvery: lightRetryEvery,
+			retryEvery: setup.retryEvery,
 			checked:    hardware.Wake,
 		}
-		guard := newLightGuard(capture, warnings, lightRetryEvery)
+		guard := newLightGuard(capture, warnings, setup.retryEvery)
 		hardware.reportLight = guard.report
-		hardware.controller = indicator.NewController(hardware.light, wantRed, lightCheckEvery, guard.report)
+		hardware.controller = indicator.NewController(hardware.light, wantRed, setup.checkEvery, guard.report)
 		// LED 2 flashes only while room audio reaches the recording: not while
 		// the microphone closes after a pause, nor while a red hold keeps the
 		// light red for a microphone that reopens.
@@ -711,6 +723,8 @@ type reconnectingLight struct {
 	nextAttempt time.Time
 	lastErr     error
 	warnings    *warningsRegistry
+	// open finds the blink(1) when there is none; nil is indicator.OpenBlink1.
+	open func(sysfsRoot, devRoot string) (indicator.Light, error)
 	// holdRed reports that the light must stay red. SetRGB checks it under
 	// deviceMu, so an off write decided before a red confirmation cannot land
 	// after it.
@@ -752,7 +766,11 @@ func (l *reconnectingLight) currentWithRetry(force bool) (indicator.Light, error
 	if !force && time.Now().Before(l.nextAttempt) {
 		return nil, l.lastErr
 	}
-	light, err := openBlink1(blinkSysfsRoot, blinkDevRoot)
+	open := l.open
+	if open == nil {
+		open = indicator.OpenBlink1
+	}
+	light, err := open(blinkSysfsRoot, blinkDevRoot)
 	if err != nil {
 		l.lastErr = err
 		l.nextAttempt = time.Now().Add(l.retryDelay())

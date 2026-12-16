@@ -140,6 +140,7 @@ func lateQuoteHasOwnExchange(body string, from, to time.Time) bool {
 }
 
 func TestALateCallNamesItsOwnExchangesSpan(t *testing.T) {
+	runParallel(t)
 	t.Run("quote-containing-exchange-2", func(t *testing.T) {
 		from := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 		to := from.Add(550 * time.Millisecond)

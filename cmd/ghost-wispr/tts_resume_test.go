@@ -77,6 +77,7 @@ func opensDuring(t *testing.T, mic *scriptedMic, d time.Duration, what string) [
 // and a ring that reads Muted while the unit records tells the people at the
 // table they are not recorded.
 func TestTheJabraRingNeverShowsMutedWhileTheMicrophoneIsOpen(t *testing.T) {
+	runParallel(t)
 	r := newSpeechResumeRig(t)
 	mic := r.startMicLoop(t)
 	r.speak(t)
@@ -108,6 +109,7 @@ speech:
 // resume and the first resume after a paused start, which starts the
 // microphone through startMicrophone.
 func TestAResumeDuringSpeechWaitsForPlaybackToClose(t *testing.T) {
+	runParallel(t)
 	t.Run("mic loop", func(t *testing.T) {
 		r := newSpeechResumeRig(t)
 		mic := r.startMicLoop(t)
@@ -170,6 +172,7 @@ func TestAResumeDuringSpeechWaitsForPlaybackToClose(t *testing.T) {
 // ringMuted: Muted for a pause to closed, and not for a pause to listening,
 // where the paused listener holds the microphone.
 func TestAPauseDuringTheSpeechWaitCancelsTheResume(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name      string
 		pause     func(*captureGate)
@@ -233,6 +236,7 @@ func TestAPauseDuringTheSpeechWaitCancelsTheResume(t *testing.T) {
 // playbackOpening does, so the order is the same on every run. The control
 // lets the resume write the light first.
 func TestAResumeLightsTheJabraWhenSpeechStartsDuringItsWrite(t *testing.T) {
+	runParallel(t)
 	for _, speechFirst := range []bool{false, true} {
 		name := "control, the resume writes the light first"
 		if speechFirst {
@@ -272,6 +276,7 @@ func TestAResumeLightsTheJabraWhenSpeechStartsDuringItsWrite(t *testing.T) {
 // that error would open it during the speech with the ring showing Muted. The
 // test holds the loop for that moment after the cancel.
 func TestACancelledSpeechWaitThenAQuickResumeStillWaits(t *testing.T) {
+	runParallel(t)
 	r := newSpeechResumeRig(t)
 	cancelled := make(chan struct{})
 	proceed := make(chan struct{})
@@ -494,6 +499,7 @@ func TestAJabraThatConnectsWhileRecordingIsLitBeforeAudioPasses(t *testing.T) {
 // meanwhile, and the blink(1) is off; readiness treats mic_unavailable as a
 // fault, and the wait is not one.
 func TestTheRingWaitForSpeechReportsResuming(t *testing.T) {
+	runParallel(t)
 	capture := newCaptureGate(nil, nil, nil)
 	device := newCaptureDevice(capture.IsPaused)
 	capture.beforeMicOpen = device.prepareLightForOpen

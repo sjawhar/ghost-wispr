@@ -29,6 +29,7 @@ func (s pastReadback) Say(_ context.Context, text string) (monoclock.Stamp, erro
 }
 
 func TestAMessageIsUndoneOnAUnitWithNoToken(t *testing.T) {
+	runParallel(t)
 	store := conciergeStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)
@@ -90,6 +91,7 @@ func TestAMessageIsUndoneOnAUnitWithNoToken(t *testing.T) {
 }
 
 func TestVoiceDispatchWritesFollowCurrentEnvoySession(t *testing.T) {
+	runParallel(t)
 	actors := make(chan string, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/issues/ABC-1/comments" {
@@ -131,6 +133,7 @@ func TestVoiceDispatchWritesFollowCurrentEnvoySession(t *testing.T) {
 }
 
 func TestVoiceWriteKeepsSuppliedProjectWhenTargetIsCanonicalized(t *testing.T) {
+	runParallel(t)
 	store := conciergeStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
 		t.Fatal(err)

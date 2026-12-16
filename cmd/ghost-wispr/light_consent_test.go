@@ -85,13 +85,12 @@ func (l *pluggableLight) isRed() bool {
 // startTestLight starts the recording light as the recorder does, on device,
 // checking it every checkEvery and retrying a lost device every few
 // milliseconds. Unless the test gave capture work to run its openings on, it
-// runs them as work the cleanup waits for (joinedWork): their light check
-// reads openBlink1, which the cleanup restores. capture must have nothing
-// running on it yet, no pause or resume: a pause's settling reads the work.
+// runs them as work the cleanup waits for (joinedWork), so none outlives the
+// test. capture must have nothing running on it yet, no pause or resume: a
+// pause's settling reads the work.
 func startTestLight(t *testing.T, device *pluggableLight, checkEvery time.Duration, capture *captureGate, mic interface{ IsOpen() bool }, warnings *warningsRegistry) *hardwareControl {
 	t.Helper()
-	originalOpen, originalCheck, originalRetry := openBlink1, lightCheckEvery, lightRetryEvery
-	openBlink1 = func(string, string) (indicator.Light, error) {
+	open := func(string, string) (indicator.Light, error) {
 		device.mu.Lock()
 		defer device.mu.Unlock()
 		if !device.present {
@@ -99,22 +98,20 @@ func startTestLight(t *testing.T, device *pluggableLight, checkEvery time.Durati
 		}
 		return device, nil
 	}
-	lightCheckEvery = checkEvery
-	lightRetryEvery = 5 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	openings := &joinedWork{ctx: ctx, t: t}
 	if capture.background == nil {
 		capture.background = openings
 	}
-	hardware := startHardware(ctx, &config.Config{IndicatorLight: config.IndicatorLightBlink1}, capture, mic, warnings, server.NewHub())
+	hardware := startHardware(ctx, &config.Config{IndicatorLight: config.IndicatorLightBlink1}, capture, mic, warnings, server.NewHub(),
+		lightSetup{open: open, checkEvery: checkEvery, retryEvery: 5 * time.Millisecond})
 	t.Cleanup(func() {
-		// Stop first, so a reopening still settling cannot reach openBlink1
-		// once the controller has closed the device.
+		// Stop first, so a reopening still settling cannot reach the device
+		// once the controller has closed it.
 		hardware.Stop()
 		cancel()
 		openings.stop()
 		<-hardware.Done()
-		openBlink1, lightCheckEvery, lightRetryEvery = originalOpen, originalCheck, originalRetry
 	})
 	wireLightConsent(capture, hardware, warnings, func(err error) {
 		t.Errorf("an automatic light check refused a resume as a person's: %v", err)
@@ -138,6 +135,7 @@ func warningAbout(warnings *warningsRegistry, words ...string) bool {
 // paused listener alone may hold the microphone with the light off, in
 // listening, and its phrase still opens no recording microphone.
 func TestNoLightStartsNoMicrophone(t *testing.T) {
+	runParallel(t)
 	t.Run("the recording microphone", func(t *testing.T) {
 		device := &pluggableLight{}
 		capture := newCaptureGate(nil, nil, nil)

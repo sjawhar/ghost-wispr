@@ -66,6 +66,7 @@ func TestAPauseReleasesTheCaptureDevice(t *testing.T) {
 // frames, which carry audio. The socket itself may stay connected: its
 // KeepAlive and Finalize are text frames.
 func TestAPauseSendsNoAudioFrameToDeepgramOrTheRecording(t *testing.T) {
+	runParallel(t)
 	fake, host := startDeepgramEndpoint(t)
 	socket := dialDeepgramEndpoint(t, host, nil)
 	ctx, cancel := context.WithCancel(context.Background())

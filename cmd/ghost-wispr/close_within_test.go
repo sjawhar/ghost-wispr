@@ -12,6 +12,7 @@ import (
 // peer, or reports a close that ended as not ended. The control's close
 // ends at once.
 func TestANetworkCloseHoldsTheShutdownOnlyUntilItsDeadline(t *testing.T) {
+	runParallel(t)
 	for _, stuck := range []bool{false, true} {
 		name := "control: the close ends at once"
 		if stuck {

@@ -18,6 +18,7 @@ import (
 // the old opening completes, and the old stop ends, before the new start.
 // From review 6006965341 of #138 (Sol's TestReview138RapidVoiceRestart).
 func TestARestartedVoiceKeepsItsRoster(t *testing.T) {
+	runParallel(t)
 	for _, overlap := range []bool{false, true} {
 		name := "control: the old start stops before the new one"
 		if overlap {
@@ -28,10 +29,8 @@ func TestARestartedVoiceKeepsItsRoster(t *testing.T) {
 			secondDeliver := make(chan func(context.Context, *envoy.Message) error, 1)
 			first := &fakeEnvoySession{Agents: &recordingAgents{}}
 			second := &fakeEnvoySession{Agents: &recordingAgents{}}
-			original := openEnvoySession
-			t.Cleanup(func() { openEnvoySession = original })
 			calls := 0
-			openEnvoySession = func(ctx context.Context, _ *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
+			open := func(ctx context.Context, _ *envoy.Listener, cfg *envoy.SessionConfig) (envoySession, error) {
 				calls++
 				if calls == 1 {
 					close(firstOpening)
@@ -52,6 +51,7 @@ func TestARestartedVoiceKeepsItsRoster(t *testing.T) {
 					_, err := roster.Deliver(ctx, message)
 					return err
 				},
+				opener: envoyOpener{open: open},
 			}
 			defer lifetime.Stop(context.Background())
 			lifetime.followEnabled(true)

@@ -478,6 +478,7 @@ func TestUnpausedStartOpensTheInputDeviceAtOnce(t *testing.T) {
 // statuses sent after it (paused) would then stand for every page that
 // connects later, while the unit records.
 func TestDeferredMicStartWaitsForTheStartUpStatus(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name     string
 		paused   bool
@@ -752,36 +753,22 @@ func TestRetryMicStartupDoesNotStartTheMicAfterShutdown(t *testing.T) {
 	}
 }
 
+// TestStartMicMonitoringUsesRecorderWhenDownstreamMissing fails if the mic
+// loop startMicMonitoring starts with no live transcription takes no audio,
+// comes with a Deepgram queue, or does not write through the app's capture
+// gate, so a pause would not reach it.
 func TestStartMicMonitoringUsesRecorderWhenDownstreamMissing(t *testing.T) {
-	recorder := audio.NewRecorder(t.TempDir())
-	streamer := &fakeStreamer{}
-
-	original := streamMicLoopStarter
-	t.Cleanup(func() {
-		streamMicLoopStarter = original
-	})
-
-	var capturedWriter io.Writer
-	var capturedGate *captureGate
-	streamMicLoopStarter = func(_ context.Context, _ *sync.WaitGroup, gotCapture *captureGate, gotStreamer micStreamer, writer io.Writer, _ func(time.Duration), _ func(string, ...any), _ *server.Hub) {
-		if gotStreamer != streamer {
-			t.Fatalf("expected streamer %p, got %p", streamer, gotStreamer)
-		}
-		capturedGate = gotCapture
-		capturedWriter = writer
-	}
-
 	capture := newCaptureGate(nil, nil, nil)
-	startMicMonitoring(context.Background(), &sync.WaitGroup{}, capture, streamer, recorder, nil, nil, func(time.Duration) {}, func(string, ...any) {}, nil)
-
-	if capturedGate != capture {
-		t.Fatal("mic loop did not get the app's capture gate, so pausing would not reach it")
+	mic, sender := startScriptedMicLoop(t, capture, nil, nil)
+	if sender != nil {
+		t.Fatal("a mic loop with no live transcription has a Deepgram queue")
 	}
-	if capturedWriter == nil {
-		t.Fatal("expected monitoring writer to be created")
+	if err := mic.write(t, []byte{1, 2, 3, 4}); err != nil {
+		t.Fatalf("expected the mic loop to take audio bytes, got %v", err)
 	}
-	if _, err := capturedWriter.Write([]byte{1, 2, 3, 4}); err != nil {
-		t.Fatalf("expected writer to accept audio bytes, got %v", err)
+	capture.Pause()
+	if err := mic.write(t, []byte{1, 2, 3, 4}); !errors.Is(err, errGateClosed) {
+		t.Fatalf("a write with the app's capture gate paused = %v, want %v: the mic loop does not write through it", err, errGateClosed)
 	}
 }
 
