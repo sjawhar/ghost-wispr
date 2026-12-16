@@ -1,6 +1,7 @@
 package gptlive
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -101,23 +102,30 @@ func TestAMidAnswerGapAfterTextInTheSilentTailIsReported(t *testing.T) {
 	}
 }
 
-// TestALaterAnswersTextReportsAWatchedGap fails unless a later answer's text,
-// a fragment that starts a separate transcript run, keeps a gap whose resumed
-// audio was the earlier answer's (Sol's review of #274 at 998b944b): "two" is
-// confirmed during a 2.5 s quiet and its audio resumes at 3100 ms; 400 ms
-// later, more than QuietBeforeMS after the resumption, so the resumed audio
-// is not the new answer's, a fragment with transcript times 4100 to 4340 ms
-// arrives. The gap is reported at once, with no 2 s quiet after it, and once.
-// The earlier answer's own late text, in its run, cancels the watch: that
-// answer's text had not all come before the quiet.
+// TestALaterAnswersTextReportsAWatchedGap fails unless a fragment that comes
+// while a gap is watched is attributed by its own transcript times, never by
+// when it arrived (Sol's reviews of #274 at 998b944b and 22aeebca). "two" is
+// confirmed during a 2.5 s quiet and its audio resumes at 3100 ms, loud to
+// 3340 ms. A later answer's fragment, in a new transcript run with
+// transcript times 4100 to 4340 ms, after the resumed audio, arrives 100,
+// 300 or 400 ms after the resumption: the resumed audio was the earlier
+// answer's, and the gap is reported at once, with no 2 s quiet after it, and
+// once; the later answer's own audio plays from 3900 ms. A fragment of the
+// earlier answer's run, or of a new run whose transcript start comes before
+// the resumption, is the earlier answer's own late text and cancels the
+// watch: that answer's text had not all come before the quiet.
 func TestALaterAnswersTextReportsAWatchedGap(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
+		arrivalMS      int64 // after the resumption
 		startMS, endMS int64
 		want           int
 	}{
-		{name: "a separate run", startMS: 4100, endMS: 4340, want: 1},
-		{name: "the same run", startMS: 700, endMS: 900, want: 0},
+		{name: "a new run after the resumed audio, 100 ms in", arrivalMS: 100, startMS: 4100, endMS: 4340, want: 1},
+		{name: "a new run after the resumed audio, 300 ms in", arrivalMS: 300, startMS: 4100, endMS: 4340, want: 1},
+		{name: "a new run after the resumed audio, 400 ms in", arrivalMS: 400, startMS: 4100, endMS: 4340, want: 1},
+		{name: "the same run", arrivalMS: 400, startMS: 700, endMS: 900, want: 0},
+		{name: "a new run before the resumption", arrivalMS: 400, startMS: 2800, endMS: 3000, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRuleRig(t)
@@ -127,8 +135,9 @@ func TestALaterAnswersTextReportsAWatchedGap(t *testing.T) {
 			at := r.ms()
 			r.audio(300, at, at+240)
 			r.audio(2500, 0, 0)
+			r.waitOutcome("two", voice.OutcomeConfirmed)
 			resumed := r.ms()
-			r.audio(400, resumed, resumed+240)
+			r.audio(tc.arrivalMS, resumed, resumed+240)
 			r.s.mu.Lock()
 			watched := r.s.gapWatch != nil
 			r.s.mu.Unlock()
@@ -138,17 +147,27 @@ func TestALaterAnswersTextReportsAWatchedGap(t *testing.T) {
 			r.text(" later", tc.startMS, tc.endMS, "later")
 			r.s.mu.Lock()
 			watched = r.s.gapWatch != nil
+			newRun := slices.ContainsFunc(r.s.runs, func(run Run) bool { return run.First == len(r.s.frags)-1 })
 			r.s.mu.Unlock()
+			if want := tc.name != "the same run"; newRun != want {
+				t.Fatalf("control: the fragment starts a new run: %v, want %v", newRun, want)
+			}
 			if watched {
 				t.Fatal("the gap is still watched after the fragment came")
 			}
-			// No audio comes after the fragment, so the stream does not move:
+			// No audio has come since the fragment, so the stream has not moved:
 			// only the fragment can have reported the gap.
 			if tc.want > 0 {
 				r.log.wait(t, "the gap reported as the fragment came", 2*time.Second, func(events []timedEvent) bool {
 					return len(ofKind(events, voice.MidAnswerGap)) == tc.want
 				})
 			}
+			// The rest of the resumed audio, then the later answer's own from
+			// 3900 ms, then quiet.
+			r.audio(3900-r.ms(), resumed, resumed+240)
+			at = r.ms()
+			r.audio(300, at, at+240)
+			r.audio(2500, 0, 0)
 			if gaps := closeAndGaps(t, r); len(gaps) != tc.want {
 				t.Fatalf("%d MidAnswerGap events after the close, want %d", len(gaps), tc.want)
 			}
@@ -160,7 +179,8 @@ func TestALaterAnswersTextReportsAWatchedGap(t *testing.T) {
 // s or more is reported as a MidAnswerGap when the audio that resumes has
 // text of its own: the next answer, its text before its audio; or an answer
 // after a search, whose text comes 200 ms before its audio or 100 ms after
-// it. Each quiet confirms the words before it, as a mid-answer gap does.
+// it. Each answer's transcript times start at its audio. Each quiet confirms
+// the words before it, as a mid-answer gap does.
 func TestGapsBetweenAnswersAndSearchWaitsAreNotReported(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -181,8 +201,8 @@ func TestGapsBetweenAnswersAndSearchWaitsAreNotReported(t *testing.T) {
 			if got := r.outcome("first"); got != voice.OutcomeConfirmed {
 				t.Fatalf("control: the first answer is %d during the quiet, want confirmed", got)
 			}
-			startMS := 400 + tc.quiet
 			if tc.leadMS > 0 {
+				startMS := r.ms() + tc.leadMS
 				r.text(" answer", startMS, startMS+240, "second")
 				r.audio(tc.leadMS, 0, 0)
 				at = r.ms()
@@ -190,7 +210,7 @@ func TestGapsBetweenAnswersAndSearchWaitsAreNotReported(t *testing.T) {
 			} else {
 				at = r.ms()
 				r.audio(-tc.leadMS, at, at+240)
-				r.text(" answer", startMS, startMS+240, "second")
+				r.text(" answer", at, at+240, "second")
 				r.audio(300+tc.leadMS, at, at+240)
 			}
 			r.audio(2500, 0, 0)

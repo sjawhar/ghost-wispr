@@ -111,8 +111,15 @@ func (s *session) gapTextLocked(j int) {
 	if g == nil {
 		return
 	}
-	startsRun := slices.ContainsFunc(s.runs, func(run Run) bool { return run.First == j })
-	if startsRun && s.frags[j].N-g.to > DeliveryRule.QuietBeforeMS*perMS {
+	f := &s.frags[j]
+	if !slices.ContainsFunc(s.runs, func(run Run) bool { return run.First == j }) {
+		s.gapWatch = nil
+		return
+	}
+	if f.StartMS == nil {
+		return
+	}
+	if *f.StartMS*perMS > s.lastLoudEnd+loudFrame {
 		s.reportGapLocked(g)
 		return
 	}

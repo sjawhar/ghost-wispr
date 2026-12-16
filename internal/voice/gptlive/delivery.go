@@ -96,21 +96,33 @@ func (s *session) watchGapLocked(start int64) {
 }
 
 // gapTextLocked weighs lettered fragment j, just added to the transcript,
-// against a watched gap. Text of the resumed answer ends the watch: a
-// fragment in the same transcript run as the gap's text (that answer's text
-// had not all come before the quiet), or one that starts a run within
-// QuietBeforeMS of the resumed audio (that audio can be the new answer's,
-// whose text comes with it, as after a search). A fragment that starts a
-// run later than that is a later answer's, and the resumed audio played
-// with no text of its own: the gap is reported at once (Sol's review of
-// #274 at 998b944b). The caller holds mu, after the runs were rebuilt.
+// against a watched gap, by the fragment's own transcript times, never by
+// when it arrived (Sol's reviews of #274 at 998b944b and 22aeebca). A
+// fragment in the gap's transcript run is that answer's own late text: its
+// text had not all come before the quiet, so the watch ends. A fragment that
+// starts a new run is placed by its start_ms, on the primary stream's clock:
+// before the resumption it is not the resumed audio's text, so it is the
+// earlier answer's own late text, and the watch ends; inside the resumed
+// audio's span, from the resumption to the end of its last loud frame so far
+// and one 20 ms frame more, the resumed audio is that new answer's (as after
+// a search wait), and the watch ends; after that span, the resumed audio was
+// the earlier answer's, and the gap is reported at once. A fragment with no
+// start_ms cannot be placed: the watch goes on. The caller holds mu, after
+// the runs were rebuilt.
 func (s *session) gapTextLocked(j int) {
 	g := s.gapWatch
 	if g == nil {
 		return
 	}
-	startsRun := slices.ContainsFunc(s.runs, func(run Run) bool { return run.First == j })
-	if startsRun && s.frags[j].N-g.to > DeliveryRule.QuietBeforeMS*perMS {
+	f := &s.frags[j]
+	if !slices.ContainsFunc(s.runs, func(run Run) bool { return run.First == j }) {
+		s.gapWatch = nil
+		return
+	}
+	if f.StartMS == nil {
+		return
+	}
+	if *f.StartMS*perMS > s.lastLoudEnd+loudFrame {
 		s.reportGapLocked(g)
 		return
 	}
