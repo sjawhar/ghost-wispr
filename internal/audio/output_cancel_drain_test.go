@@ -393,6 +393,7 @@ func TestAPlaybacksFrameIsTheLastItsAudioReaches(t *testing.T) {
 		in := &outputInput{gen: &playGen{}, tails: make([]tail, 0, 4)}
 		in.setRate(from)
 		in.contrib, in.landed, in.landedBy = make([]float32, to/100), make([]uint32, 2*to/100), make([]owners, 2*to/100)
+		in.frameOwn = make([]posOwners, to/100)
 		a := &Playback{}
 		signal := make([]int16, m)
 		for i := range signal {
@@ -409,7 +410,7 @@ func TestAPlaybacksFrameIsTheLastItsAudioReaches(t *testing.T) {
 				t.Fatal("fixture: the input never ran out")
 			}
 			in.seq = seq
-			in.render(to, int64(seq-1)*int64(len(in.contrib)), 1)
+			in.render(to, int64(seq-1)*int64(len(in.contrib)), 1, 0)
 			clear(in.landed) // the mixer moves these on
 			for _, v := range in.contrib {
 				r.pcm = append(r.pcm, clip(v))

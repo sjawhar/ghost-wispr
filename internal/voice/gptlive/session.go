@@ -271,16 +271,14 @@ type session struct {
 	// playing are the speeches some of whose audio the Output may still
 	// hold, oldest first: queued, in its filter, on the device or in the
 	// history a take-back plays again. One leaves once it can play nothing
-	// more (mayPlay) and the Output speech that last took its samples has
-	// ended (endedVoice), which it does only once the stream has moved past
-	// its audio by all a take-back can give back, or took it back. D1's
-	// close of a speech is not the end of its playback, which Close still
-	// cuts. Its writers hold mu and store a new slice (setPlayingLocked);
-	// Close reads it holding no lock (cutPlayback).
-	playing atomic.Pointer[[]*speech]
-	// endedVoice is the latest Output speech on the voice input that ended
-	// (onSpeech): the voice input's speeches end in turn.
-	endedVoice       atomic.Uint64
+	// more (mayPlay) and the Output holds none of its audio (Playback.Holds),
+	// which it does only once the stream has moved past that audio by all a
+	// take-back can give back, or a cut took it off. An Output speech's end is
+	// no such proof: another owner's cut can end the speech the session's
+	// audio shares. D1's close of a speech is not the end of its playback,
+	// which Close still cuts. Its writers hold mu and store a new slice
+	// (setPlayingLocked); Close reads it holding no lock (cutPlayback).
+	playing          atomic.Pointer[[]*speech]
 	fragments        []fragment
 	pendingUncertain bool
 	pendingSaid      []string
@@ -1485,17 +1483,6 @@ func (speech *speech) mayPlay() bool {
 //
 //nolint:gocritic // audio.Output's callback contract passes SpeechEvent by value.
 func (s *session) onSpeech(event audio.SpeechEvent) {
-	if !event.Started && event.Input == audio.InputVoice {
-		// Whoever's it was: the voice input's speeches end in turn
-		// (endedVoice). Taken without mu, which the Output's deliveries to
-		// other owners do not wait on.
-		for {
-			ended := s.endedVoice.Load()
-			if event.Speech <= ended || s.endedVoice.CompareAndSwap(ended, event.Speech) {
-				break
-			}
-		}
-	}
 	id, ok := event.Owner.(uint64)
 	if !ok {
 		return
@@ -1985,14 +1972,10 @@ func playbacksOf(speeches []*speech) []*audio.Playback {
 }
 
 // outOfOutput reports whether none of sp's audio can be left on the Output:
-// it can play nothing more (mayPlay), and the Output speech that last took
-// its samples, if one did, has ended (endedVoice).
+// it can play nothing more (mayPlay), and the Output holds none of it
+// (Playback.Holds).
 func (s *session) outOfOutput(sp *speech) bool {
-	if sp.mayPlay() {
-		return false
-	}
-	generation, _, _ := sp.playback.SpeechProgress()
-	return generation <= s.endedVoice.Load()
+	return !sp.mayPlay() && !sp.playback.Holds()
 }
 
 // playingNow is the speeches playing lists.

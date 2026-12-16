@@ -405,6 +405,106 @@ type outputInput struct {
 	held, landed     []uint32
 	heldBy, landedBy []owners
 	unlanded         playedTime
+	// histOwn is, along history, each playback's part in the input's output
+	// at the position, before the duck, in the order its samples entered the
+	// resampler's filter; the output there is their sum (posOwners.sum) times
+	// histGain, the duck. frameOwn and gain are the same for the frame being
+	// mixed. CancelPlaybacks takes a playback's part off (cutHistory): what
+	// is left is what the others played, to the last bit.
+	histOwn, frameOwn []posOwners
+	histGain, gain    []float32
+}
+
+// posOwners is the playbacks whose audio an input's output at one stream
+// position holds, each with its part (ownerShare), in the order their samples
+// entered the filter: one for most positions, a few where a playback's audio
+// meets another's in the resampler's filter, the first two in own and the
+// rest in more.
+type posOwners struct {
+	n    int
+	own  [2]ownerShare
+	more []ownerShare
+}
+
+// ownerShare is a playback's part in an input's output at a position.
+type ownerShare struct {
+	pb *Playback
+	c  float32
+}
+
+// reset forgets every owner, keeping more's room.
+func (o *posOwners) reset() {
+	o.n, o.own = 0, [2]ownerShare{}
+	clear(o.more)
+	o.more = o.more[:0]
+}
+
+// at is the kth owner's share, in order.
+func (o *posOwners) at(k int) *ownerShare {
+	if k < len(o.own) {
+		return &o.own[k]
+	}
+	return &o.more[k-len(o.own)]
+}
+
+// share is pb's share, added last, at zero, if pb had none.
+func (o *posOwners) share(pb *Playback) *ownerShare {
+	for k := range o.n {
+		if s := o.at(k); s.pb == pb {
+			return s
+		}
+	}
+	if o.n >= len(o.own) {
+		o.more = append(o.more, ownerShare{})
+	}
+	o.n++
+	s := o.at(o.n - 1)
+	*s = ownerShare{pb: pb}
+	return s
+}
+
+// has reports whether pb has a share.
+func (o *posOwners) has(pb *Playback) bool {
+	for k := range o.n {
+		if o.at(k).pb == pb {
+			return true
+		}
+	}
+	return false
+}
+
+// remove takes pb's share off, keeping the others' order, and reports
+// whether it had one.
+func (o *posOwners) remove(pb *Playback) bool {
+	for k := range o.n {
+		if o.at(k).pb != pb {
+			continue
+		}
+		for j := k; j+1 < o.n; j++ {
+			*o.at(j) = *o.at(j + 1)
+		}
+		*o.at(o.n - 1) = ownerShare{}
+		if o.n--; o.n >= len(o.own) {
+			o.more = o.more[:o.n-len(o.own)]
+		}
+		return true
+	}
+	return false
+}
+
+// sum is the output the shares make, added in order.
+func (o *posOwners) sum() float32 {
+	var s float32
+	for k := range o.n {
+		s += o.at(k).c
+	}
+	return s
+}
+
+// copyFrom makes o hold src's shares, in o's own room.
+func (o *posOwners) copyFrom(src *posOwners) {
+	o.n, o.own = src.n, src.own
+	o.more = append(o.more[:0], src.more...)
 }
 
 // owners is who the queued samples a stream position holds came from, as
@@ -473,12 +573,18 @@ type Playback struct {
 	markFloor       int64
 	dropped         int64
 	unlanding       int64 // scratch of dropLanded
-	// cut says CancelPlaybacks ended it. Its audio reached positions
-	// [posFrom, posTo) of the stream that began at frame posStream
-	// (streamFrom), its filter's response included (reach).
-	cut            bool
-	posStream      uint64
-	posFrom, posTo int64
+	// cut says CancelPlaybacks ended it. runs are the stream positions its
+	// audio reached on the stream that began at frame runStream
+	// (streamFrom), its filter's response included, oldest first, those the
+	// history has let go of dropped (reach).
+	cut       bool
+	runStream uint64
+	runs      []posRun
+}
+
+// posRun is the stream positions [from, to).
+type posRun struct {
+	from, to int64
 }
 
 // windowRun is n samples in a row in the resampler's filter from pb, nil for
@@ -858,16 +964,17 @@ func (o *Output) Cancel(input string) {
 
 // CancelPlaybacks ends each of ps with ErrCancelled and drops every sample of
 // theirs the Output holds, wherever it is: queued on their input, in its
-// resampler's filter (the other playbacks' samples there play on alone), and
-// on the device, which the mixer takes back before its next frame
-// (PlaybackStream.Drop) and plays again without them, as it plays again what
-// a replay under way, or a take-back, has yet to write. A stream position
-// their audio shares with another playback's plays again silent. Only the
-// frame the stream is writing when it comes can still hold their audio.
-// Other playbacks, on the same input or not, play on. A speech that played
-// their audio ends, cancelled if the room will not hear all of it; a later
-// playback's audio on the input starts a speech of its own. A Write or Drain
-// of a playback it ended returns ErrCancelled. It takes only the Output's mu.
+// resampler's filter, and on the device, which the mixer takes back before
+// its next frame (PlaybackStream.Drop) and plays again without them, as it
+// plays again what a replay under way, or a take-back, has yet to write.
+// Where their audio meets another playback's, at a resampled position, only
+// their part comes off: the others play on, to the last bit, as if the cut
+// playbacks' samples had been silence. Only the frame the stream is writing
+// when it comes can still hold their audio. Other playbacks, on the same
+// input or not, play on. A speech whose audio it took any of ends, cancelled
+// if the room will not hear all of it; a later playback's audio on the input
+// starts a speech of its own. A Write or Drain of a playback it ended returns
+// ErrCancelled. It takes only the Output's mu.
 func (o *Output) CancelPlaybacks(ps ...*Playback) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -883,14 +990,16 @@ func (o *Output) CancelPlaybacks(ps ...*Playback) {
 			continue
 		}
 		dropped := in.dropCut()
-		takeBack := o.silenceCut(in, ps)
+		takeBack := o.cutHistory(in, ps)
 		o.dropNow = o.dropNow || takeBack
-		if !in.speaking || !slices.ContainsFunc(ps, func(p *Playback) bool { return p.in == in && p.speech == in.speech }) {
+		// A speech under way ends only if the cut took audio of it: one of
+		// theirs whose audio has all played, past what a take-back gives
+		// back, leaves it to the others.
+		if (!dropped && !takeBack) || !in.speaking || !slices.ContainsFunc(ps, func(p *Playback) bool { return p.in == in && p.speech == in.speech }) {
 			continue
 		}
-		// The speech under way played their audio: it ends, cancelled if
-		// queued audio of theirs was dropped, or once the take-back says
-		// what of it the room will not hear.
+		// It ends, cancelled if queued audio of theirs was dropped, or once
+		// the take-back says what of it the room will not hear.
 		in.cut = in.cut || dropped
 		if takeBack {
 			in.cutSpeech = true
@@ -903,6 +1012,48 @@ func (o *Output) CancelPlaybacks(ps ...*Playback) {
 		o.endSpeech(in, now, in.cut)
 	}
 	o.changed()
+}
+
+// Holds reports whether the Output may still play some of the playback's
+// audio: queued, in its input's resampler's filter, or at a stream position
+// that the device may hold or a take-back play again (the input's history).
+// It goes false once the stream has moved past all of it by the history a
+// take-back can give back, or a cut took it off. It takes only the Output's
+// mu.
+func (p *Playback) Holds() bool {
+	o, in := p.out, p.in
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if p.pending > 0 || slices.ContainsFunc(in.window, func(r windowRun) bool { return r.pb == p }) {
+		return true
+	}
+	found := false
+	o.eachHistoryPosition(in, p, func(i int) bool {
+		found = in.histOwn[i].has(p)
+		return !found
+	})
+	return found
+}
+
+// eachHistoryPosition calls fn with the index in the input's history of each
+// stream position p's audio reached that the history still holds, until fn
+// returns false. The caller holds mu.
+func (o *Output) eachHistoryPosition(in *outputInput, p *Playback, fn func(i int) bool) {
+	h := int64(len(in.histOwn))
+	if h == 0 || p.in != in || p.runStream != o.streamFrom {
+		return
+	}
+	for _, r := range p.runs {
+		for x := max(r.from, o.pos-h); x < min(r.to, o.pos); x++ {
+			i := (int64(in.histPos) - (o.pos - x)) % h
+			if i < 0 {
+				i += h
+			}
+			if !fn(int(i)) {
+				return
+			}
+		}
+	}
 }
 
 // dropCut drops what the input holds of the playbacks CancelPlaybacks cut:
@@ -951,30 +1102,22 @@ func (in *outputInput) dropCut() (dropped bool) {
 	return dropped
 }
 
-// silenceCut silences, in the input's history, the stream positions the
-// cut playbacks' audio reached that the device may still hold, and so a
-// take-back would play again: a position their audio shares with another
-// playback's plays again silent. It reports whether there were any. The
-// caller holds mu.
-func (o *Output) silenceCut(in *outputInput, ps []*Playback) bool {
-	h := int64(len(in.history))
-	if h == 0 {
-		return false
-	}
-	silenced := false
+// cutHistory takes the cut playbacks' parts off the input's history at each
+// stream position their audio reached that the device may still hold, and so
+// a take-back would play again: what is left at a position is the sum of the
+// others' parts, the duck applied as before, bit for bit what the others
+// played. It reports whether it took any off. The caller holds mu.
+func (o *Output) cutHistory(in *outputInput, ps []*Playback) bool {
+	cut := false
 	for _, p := range ps {
-		if p.in != in || p.posStream != o.streamFrom {
-			continue
-		}
-		for x := max(p.posFrom, o.pos-h); x < min(p.posTo, o.pos); x++ {
-			i := (int64(in.histPos) - (o.pos - x)) % h
-			if i < 0 {
-				i += h
+		o.eachHistoryPosition(in, p, func(i int) bool {
+			if own := &in.histOwn[i]; own.remove(p) {
+				in.history[i], cut = own.sum()*in.histGain[i], true
 			}
-			in.history[i], silenced = 0, true
-		}
+			return true
+		})
 	}
-	return silenced
+	return cut
 }
 
 // stripCut takes off held, the queued samples whose output each position
@@ -1251,9 +1394,11 @@ func (in *outputInput) pull() (float32, *Playback) {
 // marked for that frame now, before the stream takes this one and Drain can
 // wake (tails). The frame starts at position pos of the stream that began
 // at frame stream: each playback whose audio reaches a position of it is
-// marked for it (reach), every one with a sample in the filter for a
-// resampled position.
-func (in *outputInput) render(rate int, pos int64, stream uint64) {
+// recorded there (frameOwn), with its part in the output, and the position
+// in its runs (reach); for a resampled position that is every playback with
+// a sample in the filter. The output is the sum of the parts, in order
+// (ownParts). keep is the first position the history holds.
+func (in *outputInput) render(rate int, pos int64, stream uint64, keep int64) {
 	if in.rs.from != in.rate || in.rs.to != rate {
 		in.rs.configure(in.rate, rate)
 		in.resetFilter()
@@ -1262,12 +1407,15 @@ func (in *outputInput) render(rate int, pos int64, stream uint64) {
 	if in.rs.bypass() {
 		for i := range in.contrib {
 			s, pb := in.pull()
+			own := &in.frameOwn[i]
+			own.reset()
 			if pb != nil {
 				in.land(i, pb)
 				pb.seq = max(pb.seq, in.seq)
-				pb.reach(stream, pos+int64(i))
+				pb.reach(stream, pos+int64(i), keep)
+				own.share(pb).c = s
 			}
-			in.contrib[i] = s
+			in.contrib[i] = own.sum()
 		}
 		return
 	}
@@ -1279,10 +1427,10 @@ func (in *outputInput) render(rate int, pos int64, stream uint64) {
 		in.landed, in.landedBy = grown, grownBy
 	}
 	for i := range in.contrib {
-		in.contrib[i] = in.rs.output()
+		in.contrib[i] = in.ownParts(&in.frameOwn[i])
 		for _, run := range in.window {
 			if run.pb != nil {
-				run.pb.reach(stream, pos+int64(i))
+				run.pb.reach(stream, pos+int64(i), keep)
 			}
 		}
 		for range in.rs.step() {
@@ -1348,14 +1496,45 @@ func (in *outputInput) filled(pb *Playback) {
 	}
 }
 
-// reach records that the playback's audio reaches position x of the stream
-// that began at frame stream (posFrom, posTo). The caller holds the Output's
-// mu.
-func (p *Playback) reach(stream uint64, x int64) {
-	if p.posStream != stream {
-		p.posStream, p.posFrom = stream, x
+// ownParts fills own with each playback's part in the resampler's next
+// output, in the order its samples entered the filter, and returns their
+// sum, the output. A part adds its playback's taps in the filter's order, as
+// the whole output does: one playback's part, with silence beside it, is
+// the output, to the last bit, and the sum without a playback's part is the
+// output with its samples silent. The caller holds the Output's mu.
+func (in *outputInput) ownParts(own *posOwners) float32 {
+	own.reset()
+	row, win := in.rs.filterInputs()
+	k := 0
+	for _, run := range in.window {
+		if run.pb != nil {
+			s := own.share(run.pb)
+			for j := k; j < k+run.n; j++ {
+				s.c += row[j] * win[j]
+			}
+		}
+		k += run.n
 	}
-	p.posTo = x + 1
+	return own.sum()
+}
+
+// reach records that the playback's audio reaches position x of the stream
+// that began at frame stream (runs), dropping the runs that end before keep,
+// the first position the history holds. The caller holds the Output's mu.
+func (p *Playback) reach(stream uint64, x, keep int64) {
+	if p.runStream != stream {
+		p.runStream = stream
+		p.runs = p.runs[:0]
+	}
+	if k := len(p.runs); k > 0 && x <= p.runs[k-1].to {
+		p.runs[k-1].to = max(p.runs[k-1].to, x+1)
+		return
+	}
+	gone := 0
+	for gone < len(p.runs) && p.runs[gone].to <= keep {
+		gone++
+	}
+	p.runs = append(p.runs[:copy(p.runs, p.runs[gone:])], posRun{from: x, to: x + 1})
 }
 
 // land counts one queued sample of pb, at the input's rate, at landed[j],
@@ -1824,6 +2003,7 @@ func (o *Output) closeIdle() {
 			in.tails = in.tails[:0]
 			clear(in.held)
 			clear(in.heldBy)
+			resetOwners(in.histOwn)
 			clear(in.landed)
 			clear(in.landedBy)
 		}
@@ -1908,13 +2088,20 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 			in.contrib, in.history, in.held, in.histPos = make([]float32, len(frame)), make([]float32, hist), make([]uint32, hist), 0
 			in.heldBy = make([]owners, hist)
 			in.landed, in.landedBy = make([]uint32, 2*len(frame)), make([]owners, 2*len(frame))
+			in.histOwn, in.histGain = make([]posOwners, hist), make([]float32, hist)
+			in.frameOwn, in.gain = make([]posOwners, len(frame)), make([]float32, len(frame))
+		}
+		for i := range in.gain {
+			in.gain[i] = 1
 		}
 		switch {
 		case in == chime && hold:
 			// The voice goes down over this frame; the sound starts on the next.
 			clear(in.contrib)
+			resetOwners(in.frameOwn)
 		case in.idle():
 			clear(in.contrib)
+			resetOwners(in.frameOwn)
 			// A speech ends once its input has had nothing to play for
 			// speechEndHold, and the stream has moved past its last audio by
 			// the history a Drop can give back (hist): until then a Cancel of
@@ -1938,9 +2125,9 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 				in.speech = o.speeches
 			}
 			in.seq = o.mixed
-			in.render(rate, o.pos, o.streamFrom)
+			in.render(rate, o.pos, o.streamFrom, o.pos-int64(hist))
 			if in == voice {
-				duckVoice(in.contrib, from, to)
+				duckVoice(in.contrib, in.gain, from, to)
 			}
 			for i, c := range in.contrib {
 				sum[i] += c
@@ -1981,6 +2168,8 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 		}
 		for i, c := range in.contrib {
 			in.history[in.histPos], in.held[in.histPos], in.heldBy[in.histPos] = c, in.landed[i], in.landedBy[i]
+			in.histOwn[in.histPos].copyFrom(&in.frameOwn[i])
+			in.histGain[in.histPos] = in.gain[i]
 			if in.histPos++; in.histPos == hist {
 				in.histPos = 0
 			}
@@ -2026,15 +2215,24 @@ func (o *Output) duck(voice, chime *outputInput) (from, to float32, hold bool) {
 
 // duckVoice scales the voice's part of a frame from how far down it is at
 // the frame's start to how far at its end, linearly over the frame, so that
-// a change of gain does not click.
-func duckVoice(contrib []float32, from, to float32) {
+// a change of gain does not click. gain gets each position's factor, which a
+// cut applies again to what is left there (cutHistory).
+func duckVoice(contrib, gain []float32, from, to float32) {
 	if from == 0 && to == 0 {
 		return
 	}
 	n := float32(len(contrib))
 	for i := range contrib {
 		down := from + (to-from)*float32(i+1)/n
-		contrib[i] *= 1 - down*(1-duckGain)
+		gain[i] = 1 - down*(1-duckGain)
+		contrib[i] *= gain[i]
+	}
+}
+
+// resetOwners forgets every owner of each position.
+func resetOwners(owners []posOwners) {
+	for i := range owners {
+		owners[i].reset()
 	}
 }
 
@@ -2075,6 +2273,7 @@ func (o *Output) retake(redo []int16, sum []float32) {
 		clear(in.history)
 		clear(in.held)
 		clear(in.heldBy)
+		resetOwners(in.histOwn)
 		unheard := lost.total()
 		in.spoken.sub(unheard)
 		o.endSpeech(in, now, in.cut || unheard > 0)

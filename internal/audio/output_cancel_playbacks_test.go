@@ -72,33 +72,83 @@ func TestCancelPlaybacksDropsAPlaybackBetweenTwoOthers(t *testing.T) {
 }
 
 // TestCancelPlaybacksDropsWhatTheResamplerHolds fails if a cut playback's
-// samples in the resampler's filter still reach the stream, or if the cut
-// takes away the part of another playback's audio that shares positions with
-// them. p queues 20 ms of 24 kHz audio at 20000, and q 30 ms at 1000 after
-// it, for a 48 kHz stream that holds its second write: by then the filter
-// holds p's last samples and q's first, and p's tail would reach the third
-// frame.
+// samples in the resampler's filter, or in the frames the device gives back,
+// still reach the stream, or if the cut changes any sample of another
+// playback's audio that shares positions with them: what the stream takes
+// after the frame in flight must equal, bit for bit, what a run takes that
+// gave back the same frames with the cut playback's samples silent and no
+// cut. p queues 20 ms of 24 kHz audio at 20000, and q 30 ms at 1000 after
+// it, for a 48 kHz stream. Held at its second write, the stream has the
+// filter holding p's last samples and q's first, and p's tail would reach the
+// third frame; held at its third, that frame, where p's tail and q's head
+// share positions, is in the history the stream gives back. The stream gives
+// back the frames it took, the one in flight included.
 func TestCancelPlaybacksDropsWhatTheResamplerHolds(t *testing.T) {
-	s, out := newCutOutput(t, map[int]*hold{2: newHold()}, nil, nil)
+	for _, held := range []int{2, 3} {
+		where := map[int]string{2: "the overlap in the filter", 3: "the overlap in the history"}[held]
+		t.Run(where, func(t *testing.T) {
+			want := resamplerHoldRun(t, false, held)
+			got := resamplerHoldRun(t, true, held)
+			if m := maxAbs(got); m > 1500 {
+				t.Errorf("after the frame in flight the stream took a sample of %d, more than the other playback's 1000 through the filter: the cut playback's tail", m)
+			}
+			if n := countAbove(got, 500); n < 1000 {
+				t.Errorf("after the cut the stream took %d samples of the other playback above 500, want most of its 1,440", n)
+			}
+			if changed := changedSamples(got, want); changed != 0 {
+				t.Errorf("the cut changed %d samples of the other playback, against the run with the cut playback's samples silent", changed)
+			}
+		})
+	}
+}
+
+// resamplerHoldRun plays TestCancelPlaybacksDropsWhatTheResamplerHolds' audio
+// with the stream holding its write held, and returns the 6 frames the stream
+// takes after it: the replay of the held frames it gives back, and the next.
+// With cut, p is cut while the stream holds the write; else p's samples are
+// silent, and the stream gives the frames back with no cut.
+func resamplerHoldRun(t *testing.T, cut bool, held int) []int16 {
+	t.Helper()
+	s, out := newCutOutput(t, map[int]*hold{held: newHold()}, nil, []int{held * 480})
 	ctx := testContext(t)
 	mono24k := AudioFormat{SampleRate: 24000, Channels: 1, Encoding: EncodingPCM16}
 	p, q := out.Begin(InputVoice, "p"), out.Begin(InputVoice, "q")
-	writeAll(t, p, constant(24000, 20*time.Millisecond, 20000), mono24k)
+	level := int16(0)
+	if cut {
+		level = 20000
+	}
+	writeAll(t, p, constant(24000, 20*time.Millisecond, level), mono24k)
 	writeAll(t, q, constant(24000, 30*time.Millisecond, 1000), mono24k)
 	s.open()
-	s.reach(t, s.holds[2].reached, "its second write")
-	out.CancelPlaybacks(p)
-	s.holds[2].release()
+	s.reach(t, s.holds[held].reached, "the held write")
+	if cut {
+		out.CancelPlaybacks(p)
+	} else {
+		out.mu.Lock()
+		out.dropNow = true
+		out.mu.Unlock()
+	}
+	s.holds[held].release()
 	if err := q.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	after := s.samplesFrom(3)
-	if m := maxAbs(after); m > 1500 {
-		t.Errorf("after the frame in flight the stream took a sample of %d, more than the other playback's 1000 through the filter: the cut playback's tail", m)
+	s.waitWrites(t, held+6)
+	if s.dropCount() == 0 {
+		t.Fatal("control: the mixer did not take back the device's audio")
 	}
-	if n := countAbove(after, 500); n < 1000 {
-		t.Errorf("after the cut the stream took %d samples of the other playback above 500, want most of its 1,440", n)
+	return s.samplesFrom(held + 1)[:6*480]
+}
+
+// changedSamples counts the samples where got differs from want, a longer
+// slice's extra samples included.
+func changedSamples(got, want []int16) int {
+	changed := max(len(got), len(want)) - min(len(got), len(want))
+	for i := range min(len(got), len(want)) {
+		if got[i] != want[i] {
+			changed++
+		}
 	}
+	return changed
 }
 
 // TestCancelPlaybacksTakesBackWhatTheDeviceHolds fails if the mixer does not
@@ -191,30 +241,95 @@ func replayFixture(t *testing.T, s *cutStream, out *Output) *Playback {
 // TestCancelPlaybacksSilencesAShortPlaybackBetweenTwoOthers fails if a cut
 // playback shorter than one stream position, between two others in the
 // positions its sample reaches, plays again when the device's audio is
-// taken back: the record of which playbacks a position holds names only
-// the first and the last. q1 queues 10 ms at 96 kHz of 1000, p one sample of
-// 30000, and q2 10 ms of 1000, for a 48 kHz stream; the stream holds its 4th
-// write, when it has taken all three, and gives back 4 frames at its Drop.
+// taken back, or if the cut changes any sample of the others: the replay
+// must equal, bit for bit, the replay of a run that took the same audio back
+// with p's sample silent and no cut (Sol's review of #285, round 7: 32
+// samples of the others went silent). q1 queues 10 ms at 96 kHz of 1000, p
+// one sample of 30000, and q2 10 ms of 2000, for a 48 kHz stream; the stream
+// holds its 4th write, when it has taken all three, and gives back 4 frames
+// at its Drop.
 func TestCancelPlaybacksSilencesAShortPlaybackBetweenTwoOthers(t *testing.T) {
+	want := shortPlaybackReplay(t, false)
+	got := shortPlaybackReplay(t, true)
+	if m := maxAbs(got); m > 3000 {
+		t.Errorf("the replay wrote a sample of %d: the cut playback's spike, mixed with the others'", m)
+	}
+	if changed := changedSamples(got, want); changed != 0 {
+		t.Errorf("the cut changed %d samples of the other playbacks in the replay, against the replay with the cut playback's sample silent", changed)
+	}
+}
+
+// shortPlaybackReplay plays TestCancelPlaybacksSilencesAShortPlaybackBetweenTwoOthers'
+// audio and returns the 4 frames the stream replays: with cut, after a cut
+// of p; else with p's sample silent, after a take-back with no cut, whose
+// replay must equal what the stream took the first time.
+func shortPlaybackReplay(t *testing.T, cut bool) []int16 {
+	t.Helper()
 	s, out := newCutOutput(t, map[int]*hold{4: newHold()}, nil, []int{4 * 480})
 	mono96k := AudioFormat{SampleRate: 96000, Channels: 1, Encoding: EncodingPCM16}
 	q1, p, q2 := out.Begin(InputVoice, "q1"), out.Begin(InputVoice, "p"), out.Begin(InputVoice, "q2")
+	spike := int16(0)
+	if cut {
+		spike = 30000
+	}
 	writeAll(t, q1, constant(96000, 10*time.Millisecond, 1000), mono96k)
-	writeAll(t, p, pcm16Bytes([]int16{30000}), mono96k)
-	writeAll(t, q2, constant(96000, 10*time.Millisecond, 1000), mono96k)
+	writeAll(t, p, pcm16Bytes([]int16{spike}), mono96k)
+	writeAll(t, q2, constant(96000, 10*time.Millisecond, 2000), mono96k)
 	s.open()
 	s.reach(t, s.holds[4].reached, "its 4th write")
-	if m := maxAbs(s.samplesFrom(1)); m < 3000 {
+	original := s.samplesFrom(1)
+	if m := maxAbs(original); cut && m < 3000 {
 		t.Fatalf("control: the stream's loudest sample before the cut is %d; want the short playback's spike", m)
+	}
+	if cut {
+		out.CancelPlaybacks(p)
+	} else {
+		out.mu.Lock()
+		out.dropNow = true
+		out.mu.Unlock()
+	}
+	s.holds[4].release()
+	s.waitWrites(t, 4+4)
+	if s.dropCount() == 0 {
+		t.Fatal("control: the mixer did not take back the device's audio")
+	}
+	replay := s.samplesFrom(5)[:4*480]
+	if !cut && !slices.Equal(replay, original[:4*480]) {
+		t.Fatal("control: a take-back with no cut changed what the stream replays")
+	}
+	return replay
+}
+
+// TestCancelPlaybacksKeepsAPlaybackBetweenTwoWritesOfTheCutOne fails if a
+// cut takes back another playback's audio that lies between two writes of
+// the cut one (Sol's review of #285, round 7: all 480 of q's samples went
+// silent), or replays any of the cut one's. p queues 10 ms of 1000, q 10 ms
+// of 2000, p 10 ms more, and r 10 ms of 3000; the stream holds its 4th
+// write, when it has taken all four, and gives back 4 frames at its Drop.
+func TestCancelPlaybacksKeepsAPlaybackBetweenTwoWritesOfTheCutOne(t *testing.T) {
+	s, out := newCutOutput(t, map[int]*hold{4: newHold()}, nil, []int{4 * 480})
+	p, q, r := out.Begin(InputVoice, "p"), out.Begin(InputVoice, "q"), out.Begin(InputVoice, "r")
+	writeAll(t, p, constant(48000, 10*time.Millisecond, 1000), mono48k)
+	writeAll(t, q, constant(48000, 10*time.Millisecond, 2000), mono48k)
+	writeAll(t, p, constant(48000, 10*time.Millisecond, 1000), mono48k)
+	writeAll(t, r, constant(48000, 10*time.Millisecond, 3000), mono48k)
+	s.open()
+	s.reach(t, s.holds[4].reached, "its 4th write")
+	if n := count(s.samplesFrom(1), 2000); n != 480 {
+		t.Fatalf("control: the stream took %d of q's samples before the cut, want 480", n)
 	}
 	out.CancelPlaybacks(p)
 	s.holds[4].release()
 	s.waitWrites(t, 4+4)
-	if s.dropCount() == 0 {
-		t.Fatal("the mixer did not take back the device's audio, which held the cut playback's")
+	replay := s.samplesFrom(5)[:4*480]
+	if n := count(replay, 2000); n != 480 {
+		t.Errorf("the replay holds %d of q's 480 samples, which lie between p's two writes", n)
 	}
-	if m := maxAbs(s.samplesFrom(5)); m > 3000 {
-		t.Errorf("the replay wrote a sample of %d: the cut playback's spike, mixed with the others'", m)
+	if n := count(replay, 3000); n != 480 {
+		t.Errorf("the replay holds %d of r's 480 samples", n)
+	}
+	if n := count(replay, 1000); n != 0 {
+		t.Errorf("the replay holds %d of the cut playback's samples", n)
 	}
 }
 
