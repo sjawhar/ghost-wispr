@@ -110,6 +110,12 @@ func openSecondReviewSocket(t *testing.T) (*session, *gptlivetest.Conn, *secondR
 	return s, conn, socket
 }
 
+// TestFunctionResultWriteFailureRetiresOnlyBrokenSocket fails if a write the
+// socket refuses by itself does not retire the session, or its Err event
+// does not say the Live connection was lost (ErrDisconnected) and how: a
+// lost connection the writer notices first is one too, and a run must tell
+// it from any other end (in #285's CI run, a measure run's lost connection
+// read "the session ended (write tcp ...: connection reset by peer)").
 func TestFunctionResultWriteFailureRetiresOnlyBrokenSocket(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(answerSocketPhase(fail), func(t *testing.T) {
@@ -127,6 +133,9 @@ func TestFunctionResultWriteFailureRetiresOnlyBrokenSocket(t *testing.T) {
 				s.mu.Unlock()
 				if !closed || s.Pending() != 0 {
 					t.Errorf("broken socket closed=%v Pending=%d", closed, s.Pending())
+				}
+				if event := lifecycleEvent(t, s, voice.Err); !errors.Is(event.Err, ErrDisconnected) || !errors.Is(event.Err, errSecondReviewWrite) {
+					t.Errorf("Err event = %v; want ErrDisconnected with the write's error", event.Err)
 				}
 			} else {
 				if err != nil {

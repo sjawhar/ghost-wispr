@@ -412,12 +412,16 @@ func TestASessionGPTLiveClosesIsReopened(t *testing.T) {
 // TestALostConnectionIsReopenedAndSaysHow fails if a GPT-Live connection lost with no
 // session.closed, as the D23c run of 2026-12-16 lost two, is not followed by a new session, or if
 // run-end.json and the report do not say how it ended: that run's said "the session ended", and
-// its stderr only "gptlive: Live connection ended".
+// its stderr only "gptlive: Live connection ended". The test server drops the connection while
+// the run streams audio to it, and how the network reports that varies from run to run: the
+// reader can find a close 1006 or a reset, the writer a reset or a broken pipe (on two busy CPUs,
+// 10 runs in 100 found other than the close 1006 this test once required). Each is a lost
+// connection, and must be named as one, with its cause.
 func TestALostConnectionIsReopenedAndSaysHow(t *testing.T) {
 	runParallel(t)
 	checkReopen(t, &reopenCase{
 		drops: true, newAnswers: true, first: []string{"1-list.wav", "2-list.wav"}, reopened: []string{"2-list.wav", "3-list.wav", "4-list.wav"},
-		ended:   "the session ended (gptlive: Live connection ended: websocket: close 1006 (abnormal closure)) after ",
+		ended:   "the session ended (gptlive: Live connection ended: ",
 		verdict: "PASS: every measured word lies inside its window; list 112 measured, 0 unknown",
 	})
 }

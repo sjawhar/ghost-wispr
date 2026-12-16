@@ -53,8 +53,11 @@ var (
 	ErrUnknownCall = errors.New("gptlive: no such function call")
 	ErrClosed      = errors.New("gptlive: conversation closed")
 	// ErrDisconnected is the Err event of a session whose Live connection
-	// ended before Close; it wraps the read's error, with a WebSocket close
-	// frame's code and not its text (withoutCloseText).
+	// ended before Close; it wraps the error the connection ended with: the
+	// read's, with a WebSocket close frame's code and not its text
+	// (withoutCloseText), or a write's the socket refused by itself. Which
+	// one notices a lost connection first, and how (a close code, a reset, a
+	// broken pipe), depends on how the network ends it.
 	ErrDisconnected = errors.New("gptlive: Live connection ended")
 )
 
@@ -1628,7 +1631,13 @@ func (s *session) sendContext(parent context.Context, event any) error {
 	}
 	if err != nil {
 		if s.ctx.Err() == nil {
-			s.finish(err)
+			if ctx.Err() == nil {
+				// The socket refused the write by itself: the Live
+				// connection is lost, as when the reader finds it so.
+				s.finish(fmt.Errorf("%w: %w", ErrDisconnected, err))
+			} else {
+				s.finish(err)
+			}
 		}
 		if ctx.Err() != nil {
 			return errors.Join(ctx.Err(), err)
