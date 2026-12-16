@@ -44,8 +44,13 @@ func (s *session) decideDeliveryLocked() {
 	for f := range s.pendingDelivery {
 		s.decideFragmentWordsLocked(f)
 	}
+	// A watch waiting on a new run is decided once that run's anchor is.
+	if g := s.gapWatch; g != nil && g.run >= 0 {
+		s.placeRunLocked(g, n)
+	}
 	// The resumed audio of a watched gap went quiet for H2's 2 s with no
-	// new text: it was the answer's own, its text all come before the gap.
+	// new run placed: it was the answer's own, its text all come before the
+	// gap, or a new run's whose anchor is still undecided.
 	if g := s.gapWatch; g != nil && n-s.lastLoudEnd >= DeliveryRule.QuietMS*perMS {
 		s.reportGapLocked(g)
 	}
@@ -54,12 +59,15 @@ func (s *session) decideDeliveryLocked() {
 
 // midAnswerGap is a quiet of the stream, from the later of the end of one
 // loud frame and the latest text to the start of the next loud frame, the
-// answer's last text fragment before it, and the anchor A of the run of the
-// last word confirmed during it, in samples.
+// answer's last text fragment before it and the index of that fragment's
+// run; and, once a new run's text came, that run's first fragment (-1
+// before) and the end of the stream's last loud frame when it came.
 type midAnswerGap struct {
-	from, to int64
-	fragment string
-	anchor   int64
+	from, to   int64
+	fragment   string
+	gapRun     int
+	run        int
+	resumedEnd int64
 }
 
 // watchGapLocked watches the quiet that ends at start, where loud audio
@@ -82,18 +90,12 @@ func (s *session) watchGapLocked(start int64) {
 	if start-from < DeliveryRule.QuietMS*perMS {
 		return
 	}
-	confirmed := -1
-	for i := len(s.wordStates) - 1; i >= 0; i-- {
-		if st := s.wordStates[i]; st.outcome == voice.OutcomeConfirmed && st.at > from && st.at <= start {
-			confirmed = i
-			break
-		}
-	}
-	if confirmed < 0 {
+	if !slices.ContainsFunc(s.wordStates, func(st wordState) bool {
+		return st.outcome == voice.OutcomeConfirmed && st.at > from && st.at <= start
+	}) {
 		return
 	}
-	// A confirmed word's run holds its anchor (decideWordLocked).
-	g := &midAnswerGap{from: from, to: start, anchor: s.anchors[s.runs[s.runOf[confirmed]].First].A}
+	g := &midAnswerGap{from: from, to: start, gapRun: len(s.runs) - 1, run: -1}
 	for j := len(s.frags) - 1; j >= 0; j-- {
 		if s.frags[j].Lettered() {
 			g.fragment = s.frags[j].EventID
@@ -103,41 +105,77 @@ func (s *session) watchGapLocked(start int64) {
 	s.gapWatch = g
 }
 
-// gapTextLocked weighs lettered fragment j, just added to the transcript,
-// against a watched gap, by the fragment's own transcript times, never by
-// when it arrived (Sol's reviews of #274 at 998b944b and 22aeebca). A
-// fragment in the gap's transcript run is that answer's own late text: its
-// text had not all come before the quiet, so the watch ends. A fragment that
-// starts a new run is placed by its start_ms, mapped onto the stream through
-// the anchor of the earlier answer's run, as D18 maps a word's times
-// (OnStream): GPT-Live's transcript drifts from the stream, by about 2 s in
-// 16 minutes, and that anchor has the drift up to the gap. Before the
-// resumption it is not the resumed audio's text, so it is the earlier
-// answer's own late text, and the watch ends; inside the resumed audio's
-// span, from the resumption to the end of its last loud frame so far and one
-// 20 ms frame more, the resumed audio is that new answer's (as after a
-// search wait), and the watch ends; after that span, the resumed audio was
-// the earlier answer's, and the gap is reported at once. A fragment with no
-// start_ms cannot be placed: the watch goes on. The caller holds mu, after
-// the runs were rebuilt.
-func (s *session) gapTextLocked(j int) {
+// gapTextLocked weighs the lettered fragment just added to the transcript
+// against a watched gap, never by when it arrived (Sol's reviews of #274 at
+// 998b944b and 22aeebca). A fragment of the gap's transcript run is that
+// answer's own late text: its text had not all come before the quiet, so the
+// watch ends. The first fragment of a new run, R, makes the watch wait on
+// R's own anchor (placeRunLocked); later fragments change nothing. A new run
+// whose first fragment has no start_ms cannot be placed: the watch goes on.
+// The caller holds mu, after the runs were rebuilt.
+func (s *session) gapTextLocked() {
 	g := s.gapWatch
-	if g == nil {
+	if g == nil || g.run >= 0 {
 		return
 	}
-	f := &s.frags[j]
-	if !slices.ContainsFunc(s.runs, func(run Run) bool { return run.First == j }) {
+	r := len(s.runs) - 1
+	if r <= g.gapRun {
 		s.gapWatch = nil
 		return
 	}
-	if f.StartMS == nil {
+	if s.frags[s.runs[r].First].StartMS == nil {
 		return
 	}
-	if OnStream(*f.StartMS, g.anchor) > s.lastLoudEnd+loudFrame {
-		s.reportGapLocked(g)
+	g.run, g.resumedEnd = s.runs[r].First, s.lastLoudEnd
+	s.placeRunLocked(g, s.seg.n)
+}
+
+// placeRunLocked decides a watch that waits on new run R (g.run, its first
+// fragment) by R's own anchor, which D18 decides as it does for R's words
+// (anchorLocked), never by an earlier run's: GPT-Live's transcript times
+// jump between answers (720 ms between two answers of run 2), so each run
+// is placed by its own anchor. Through it, R's onset (OnStream) inside the
+// resumed audio, from the resumption to the end of the last loud frame when
+// R's text came and one 20 ms frame more, makes the resumed audio R's, and
+// the watch ends; elsewhere, the resumed audio was the earlier answer's, and
+// the gap is reported. A run with no anchor (loud audio within 300 ms before
+// its text, no audio within 820 ms after it, or its loud frames no longer
+// kept) cannot be placed, and is reported: the count's permitted error is
+// an over-count. Undecided, the watch waits. The caller holds mu.
+func (s *session) placeRunLocked(g *midAnswerGap, n int64) {
+	anchor, decided, lost := s.anchorLocked(g.run, n)
+	if !decided && !lost {
 		return
 	}
-	s.gapWatch = nil
+	if !lost && anchor.Reason == "" {
+		if at := OnStream(*s.frags[g.run].StartMS, anchor.A); at >= g.to && at <= g.resumedEnd+loudFrame {
+			s.gapWatch = nil
+			return
+		}
+	}
+	s.reportGapLocked(g)
+}
+
+// anchorLocked is the anchor of the run whose first lettered fragment is
+// first (D18's Anchor), decided once from the loud frames through n and
+// kept. decided is false while it is undecided; lost is true when the loud
+// frames it reads are no longer kept.
+func (s *session) anchorLocked(first int, n int64) (anchor Anchored, decided, lost bool) {
+	if anchor, known := s.anchors[first]; known {
+		return anchor, true, false
+	}
+	rule := &DeliveryRule
+	if s.keptFrom > 0 && s.frags[first].N-rule.QuietBeforeMS*perMS < s.keptFrom {
+		return Anchored{}, false, true
+	}
+	if anchor, decided = rule.Anchor(&s.frags[first], s.loud, n); !decided {
+		return Anchored{}, false, false
+	}
+	if s.anchors == nil {
+		s.anchors = make(map[int]Anchored)
+	}
+	s.anchors[first] = anchor
+	return anchor, true, false
 }
 
 // reportGapLocked emits g as a MidAnswerGap, with the speech its resumed
@@ -196,21 +234,14 @@ func (s *session) decideWordLocked(i int, n int64) (keep int64) {
 	}
 	first := s.runs[s.runOf[i]].First
 	keep = min(keep, s.frags[first].N-deliveryReach)
-	anchor, known := s.anchors[first]
-	if !known {
+	anchor, decided, lost := s.anchorLocked(first, n)
+	if lost {
 		// The loud frames its anchor reads are no longer kept.
-		if s.keptFrom > 0 && s.frags[first].N-rule.QuietBeforeMS*perMS < s.keptFrom {
-			s.setWordLocked(i, voice.OutcomeUnknown, 0, false)
-			return keep
-		}
-		var decided bool
-		if anchor, decided = rule.Anchor(&s.frags[first], s.loud, n); !decided {
-			return keep
-		}
-		if s.anchors == nil {
-			s.anchors = make(map[int]Anchored)
-		}
-		s.anchors[first] = anchor
+		s.setWordLocked(i, voice.OutcomeUnknown, 0, false)
+		return keep
+	}
+	if !decided {
+		return keep
 	}
 	if anchor.Reason != "" {
 		s.setWordLocked(i, voice.OutcomeUnknown, 0, false)

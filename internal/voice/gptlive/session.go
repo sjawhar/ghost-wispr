@@ -1159,7 +1159,7 @@ func (s *session) addTranscriptLocked(fragment Fragment, f *deliveryFragment) {
 		}
 	}
 	if fragment.Lettered() {
-		s.gapTextLocked(f.index)
+		s.gapTextLocked()
 	}
 }
 

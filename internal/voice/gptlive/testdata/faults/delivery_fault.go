@@ -70,18 +70,23 @@ func (s *session) decideDeliveryLocked() {
 	for f := range s.pendingDelivery {
 		s.decideFragmentWordsLocked(f)
 	}
+	if g := s.gapWatch; g != nil && g.run >= 0 {
+		s.placeRunLocked(g, n)
+	}
 	if g := s.gapWatch; g != nil && n-s.lastLoudEnd >= DeliveryRule.QuietMS*perMS {
 		s.reportGapLocked(g)
 	}
 	s.trimDeliveryLocked(keep)
 }
 
-// midAnswerGap, watchGapLocked, gapTextLocked and reportGapLocked are
-// delivery.go's, unchanged: no fault touches them.
+// midAnswerGap, watchGapLocked, gapTextLocked, placeRunLocked, anchorLocked
+// and reportGapLocked are delivery.go's, unchanged: no fault touches them.
 type midAnswerGap struct {
-	from, to int64
-	fragment string
-	anchor   int64
+	from, to   int64
+	fragment   string
+	gapRun     int
+	run        int
+	resumedEnd int64
 }
 
 func (s *session) watchGapLocked(start int64) {
@@ -92,17 +97,12 @@ func (s *session) watchGapLocked(start int64) {
 	if start-from < DeliveryRule.QuietMS*perMS {
 		return
 	}
-	confirmed := -1
-	for i := len(s.wordStates) - 1; i >= 0; i-- {
-		if st := s.wordStates[i]; st.outcome == voice.OutcomeConfirmed && st.at > from && st.at <= start {
-			confirmed = i
-			break
-		}
-	}
-	if confirmed < 0 {
+	if !slices.ContainsFunc(s.wordStates, func(st wordState) bool {
+		return st.outcome == voice.OutcomeConfirmed && st.at > from && st.at <= start
+	}) {
 		return
 	}
-	g := &midAnswerGap{from: from, to: start, anchor: s.anchors[s.runs[s.runOf[confirmed]].First].A}
+	g := &midAnswerGap{from: from, to: start, gapRun: len(s.runs) - 1, run: -1}
 	for j := len(s.frags) - 1; j >= 0; j-- {
 		if s.frags[j].Lettered() {
 			g.fragment = s.frags[j].EventID
@@ -112,24 +112,53 @@ func (s *session) watchGapLocked(start int64) {
 	s.gapWatch = g
 }
 
-func (s *session) gapTextLocked(j int) {
+func (s *session) gapTextLocked() {
 	g := s.gapWatch
-	if g == nil {
+	if g == nil || g.run >= 0 {
 		return
 	}
-	f := &s.frags[j]
-	if !slices.ContainsFunc(s.runs, func(run Run) bool { return run.First == j }) {
+	r := len(s.runs) - 1
+	if r <= g.gapRun {
 		s.gapWatch = nil
 		return
 	}
-	if f.StartMS == nil {
+	if s.frags[s.runs[r].First].StartMS == nil {
 		return
 	}
-	if OnStream(*f.StartMS, g.anchor) > s.lastLoudEnd+loudFrame {
-		s.reportGapLocked(g)
+	g.run, g.resumedEnd = s.runs[r].First, s.lastLoudEnd
+	s.placeRunLocked(g, s.seg.n)
+}
+
+func (s *session) placeRunLocked(g *midAnswerGap, n int64) {
+	anchor, decided, lost := s.anchorLocked(g.run, n)
+	if !decided && !lost {
 		return
 	}
-	s.gapWatch = nil
+	if !lost && anchor.Reason == "" {
+		if at := OnStream(*s.frags[g.run].StartMS, anchor.A); at >= g.to && at <= g.resumedEnd+loudFrame {
+			s.gapWatch = nil
+			return
+		}
+	}
+	s.reportGapLocked(g)
+}
+
+func (s *session) anchorLocked(first int, n int64) (anchor Anchored, decided, lost bool) {
+	if anchor, known := s.anchors[first]; known {
+		return anchor, true, false
+	}
+	rule := &DeliveryRule
+	if s.keptFrom > 0 && s.frags[first].N-rule.QuietBeforeMS*perMS < s.keptFrom {
+		return Anchored{}, false, true
+	}
+	if anchor, decided = rule.Anchor(&s.frags[first], s.loud, n); !decided {
+		return Anchored{}, false, false
+	}
+	if s.anchors == nil {
+		s.anchors = make(map[int]Anchored)
+	}
+	s.anchors[first] = anchor
+	return anchor, true, false
 }
 
 func (s *session) reportGapLocked(g *midAnswerGap) {
@@ -201,21 +230,14 @@ func (s *session) decideWordLocked(i int, n int64) (keep int64) {
 	} else {
 		first := s.runs[s.runOf[i]].First
 		keep = min(keep, s.frags[first].N-deliveryReach)
-		anchor, known := s.anchors[first]
-		if !known {
+		anchor, decided, lost := s.anchorLocked(first, n)
+		if lost {
 			// The loud frames its anchor reads are no longer kept.
-			if s.keptFrom > 0 && s.frags[first].N-rule.QuietBeforeMS*perMS < s.keptFrom {
-				s.setWordLocked(i, voice.OutcomeUnknown, 0, false)
-				return keep
-			}
-			var decided bool
-			if anchor, decided = rule.Anchor(&s.frags[first], s.loud, n); !decided {
-				return keep
-			}
-			if s.anchors == nil {
-				s.anchors = make(map[int]Anchored)
-			}
-			s.anchors[first] = anchor
+			s.setWordLocked(i, voice.OutcomeUnknown, 0, false)
+			return keep
+		}
+		if !decided {
+			return keep
 		}
 		if anchor.Reason != "" {
 			s.setWordLocked(i, voice.OutcomeUnknown, 0, false)
