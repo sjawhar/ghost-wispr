@@ -268,12 +268,19 @@ type session struct {
 	// the next one waits for.
 	speeches map[uint64]*speech
 	lastPlay chan struct{}
-	// playing are the speeches some of whose audio may still wait on the
-	// speaker (mayPlay), oldest first: D1's close of a speech is not the end
-	// of its playback, which Close still cuts. Its writers hold mu and store
-	// a new slice (setPlayingLocked); Close reads it holding no lock
-	// (cutPlayback).
-	playing          atomic.Pointer[[]*speech]
+	// playing are the speeches some of whose audio the Output may still
+	// hold, oldest first: queued, in its filter, on the device or in the
+	// history a take-back plays again. One leaves once it can play nothing
+	// more (mayPlay) and the Output speech that last took its samples has
+	// ended (endedVoice), which it does only once the stream has moved past
+	// its audio by all a take-back can give back, or took it back. D1's
+	// close of a speech is not the end of its playback, which Close still
+	// cuts. Its writers hold mu and store a new slice (setPlayingLocked);
+	// Close reads it holding no lock (cutPlayback).
+	playing atomic.Pointer[[]*speech]
+	// endedVoice is the latest Output speech on the voice input that ended
+	// (onSpeech): the voice input's speeches end in turn.
+	endedVoice       atomic.Uint64
 	fragments        []fragment
 	pendingUncertain bool
 	pendingSaid      []string
@@ -1035,7 +1042,7 @@ func (s *session) outputAudio(delta string) {
 		s.startIfTakenLocked(sp)
 		s.endIfDueLocked(sp)
 	}
-	s.setPlayingLocked(slices.DeleteFunc(slices.Clone(s.playingNow()), func(sp *speech) bool { return !sp.mayPlay() }))
+	s.setPlayingLocked(slices.DeleteFunc(slices.Clone(s.playingNow()), s.outOfOutput))
 	start := s.seg.n
 	if s.trace != nil {
 		s.trace(TraceEvent{Kind: TraceAudio, N: start, Audio: slices.Clone(pcm)})
@@ -1478,6 +1485,17 @@ func (speech *speech) mayPlay() bool {
 //
 //nolint:gocritic // audio.Output's callback contract passes SpeechEvent by value.
 func (s *session) onSpeech(event audio.SpeechEvent) {
+	if !event.Started && event.Input == audio.InputVoice {
+		// Whoever's it was: the voice input's speeches end in turn
+		// (endedVoice). Taken without mu, which the Output's deliveries to
+		// other owners do not wait on.
+		for {
+			ended := s.endedVoice.Load()
+			if event.Speech <= ended || s.endedVoice.CompareAndSwap(ended, event.Speech) {
+				break
+			}
+		}
+	}
 	id, ok := event.Owner.(uint64)
 	if !ok {
 		return
@@ -1943,24 +1961,38 @@ func (s *session) Close() error {
 	}
 }
 
-// cutPlayback drops what the Output still holds of the session's speeches
-// (Cancel). Their play loops stop by themselves: the session's context,
-// cancelled first, ends their waits and fails their writes, as it does those
-// of a speech begun since the list was read, so no speech of the session can
-// start once this returns. It takes no lock of the session's or its
-// speeches', only the Output's, to ask whether a speech's audio is pending
-// and to cancel it: whatever holds those locks, as a teardown or a hold does
-// while it waits on the event queue, cannot keep Close past its bound. The
-// words the speeches held stay, for finishLocked to report. When the stream
-// has taken all of the session's audio, the voice input, which another
-// owner's playback may use since, is left alone.
+// cutPlayback drops every sample of the session's speeches the Output still
+// holds, wherever it is, and ends their playbacks (CancelPlaybacks): no
+// speech of the session plays once it returns, but the frame the stream is
+// writing, and another owner's playback on the speaker plays on. Their play
+// loops stop by themselves: the session's context, cancelled first, ends
+// their waits and fails their writes, as it does those of a speech begun
+// since the list was read. It takes no lock of the session's or its
+// speeches', only the Output's: whatever holds those locks, as a teardown or
+// a hold does while it waits on the event queue, cannot keep Close past its
+// bound. The words the speeches held stay, for finishLocked to report.
 func (s *session) cutPlayback() {
-	for _, sp := range s.playingNow() {
-		if sp.playback.Pending() {
-			s.start.Out.Cancel(audio.InputVoice)
-			return
-		}
+	s.start.Out.CancelPlaybacks(playbacksOf(s.playingNow())...)
+}
+
+// playbacksOf is the playbacks of speeches.
+func playbacksOf(speeches []*speech) []*audio.Playback {
+	playbacks := make([]*audio.Playback, len(speeches))
+	for i, sp := range speeches {
+		playbacks[i] = sp.playback
 	}
+	return playbacks
+}
+
+// outOfOutput reports whether none of sp's audio can be left on the Output:
+// it can play nothing more (mayPlay), and the Output speech that last took
+// its samples, if one did, has ended (endedVoice).
+func (s *session) outOfOutput(sp *speech) bool {
+	if sp.mayPlay() {
+		return false
+	}
+	generation, _, _ := sp.playback.SpeechProgress()
+	return generation <= s.endedVoice.Load()
 }
 
 // playingNow is the speeches playing lists.
@@ -2095,21 +2127,19 @@ func (s *session) finishLocked(err error) {
 			s.emit(&voice.TalkEvent{Kind: voice.Said, Text: text, Speech: active.id, Uncertain: active.uncertain, At: at})
 		}
 	}
-	// The close cuts the session's audio still to play: the open speech's,
-	// and any a speech D1 closed left waiting on the speaker. It cancels that
-	// audio before it stops listing the speeches, so a Close that reads the
-	// list (cutPlayback) finds the speeches or finds their audio cancelled.
-	// The context ends first: a play loop whose write the Cancel fails then
-	// reports nothing (playbackFailed).
-	cut := active != nil
+	// The close cuts the session's audio still to play, wherever the Output
+	// holds it (CancelPlaybacks): the open speech's, and any a speech D1
+	// closed left on the speaker. Another owner's playback plays on. It cuts
+	// before it stops listing the speeches, so a Close that reads the list
+	// (cutPlayback) finds the speeches or finds their audio cut. The context
+	// ends first: a play loop whose write the cut fails then reports nothing
+	// (playbackFailed).
 	s.cancel()
-	for _, sp := range s.playingNow() {
-		cut = cut || sp.mayPlay()
+	playing := s.playingNow()
+	for _, sp := range playing {
 		sp.stop()
 	}
-	if cut {
-		s.start.Out.Cancel(audio.InputVoice)
-	}
+	s.start.Out.CancelPlaybacks(playbacksOf(playing)...)
 	s.setPlayingLocked(nil)
 	// It ends every speech still to end: its Output end, past the listener's
 	// removal, will not come.

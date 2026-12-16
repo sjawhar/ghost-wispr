@@ -239,16 +239,9 @@ type Output struct {
 	// a PortAudio teardown (stopForTeardown) or Close.
 	closeNow bool
 	// dropNow asks the mixer to take back what the device holds and play it
-	// again without the inputs Cancel silenced.
+	// again without the inputs Cancel silenced, or the playbacks
+	// CancelPlaybacks ended.
 	dropNow bool
-	// takingBack says the mixer took a request to take back what the device
-	// holds (dropNow) or learned that the stream discarded frames by itself
-	// (again), and has yet to build their replay (retake): any position of an
-	// input's history may be written again. replayLeft is how many stream
-	// positions, at the end of the history, the replay under way has yet to
-	// write again (replayed). A playback with audio there is pending.
-	takingBack bool
-	replayLeft int
 	// waiting holds the wake channel of each Write and Drain that waits for
 	// the stream to take audio or a playback to end.
 	waiting []chan struct{}
@@ -340,13 +333,21 @@ type outputInput struct {
 	// for every frame its filter response reaches (render).
 	tails  []tail
 	pushes uint64
+	// window is whose samples the resampler's filter holds, oldest first, in
+	// runs (pb nil for silence): rs.taps samples in all, the oldest at
+	// window[rs.pos] (filled). A cut drops a playback's there (dropCut).
+	window []windowRun
 
 	speaking  bool
 	owner     any       // the owner of the playback that started the speech under way (SpeechEvent.Owner)
 	cancelled bool      // Cancel silenced its speech: the mixer takes it back and ends it
 	unsettled *playGen  // the generation the first Cancel ended in that speech, settling until it ends (endSpeech)
 	cancelAt  time.Time // when the first Cancel of the speech came
-	cut       bool      // Cancel dropped audio of the speech still queued
+	cut       bool      // Cancel dropped audio of the speech still queued, or CancelPlaybacks did
+	// cutSpeech says CancelPlaybacks ended playbacks the speech played and
+	// had the mixer take back the device's audio: the take-back ends the
+	// speech (retake).
+	cutSpeech bool
 	// startFrame is the frame that holds its speech's first audio, which the
 	// speech starts with once the stream has taken it (wrote); startPending
 	// says it has not yet, and startedAt is when it did.
@@ -444,9 +445,9 @@ type segment struct {
 }
 
 // Playback is one writer's audio on an input, such as one spoken answer. Its
-// writes play in order until Cancel ends it. An input plays the audio of its
-// playbacks in the order it was queued, so give an input one writer at a
-// time.
+// writes play in order until Cancel or CancelPlaybacks ends it. An input
+// plays the audio of its playbacks in the order it was queued, so give an
+// input one writer at a time.
 type Playback struct {
 	out   *Output
 	in    *outputInput
@@ -472,6 +473,19 @@ type Playback struct {
 	markFloor       int64
 	dropped         int64
 	unlanding       int64 // scratch of dropLanded
+	// cut says CancelPlaybacks ended it. Its audio reached positions
+	// [posFrom, posTo) of the stream that began at frame posStream
+	// (streamFrom), its filter's response included (reach).
+	cut            bool
+	posStream      uint64
+	posFrom, posTo int64
+}
+
+// windowRun is n samples in a row in the resampler's filter from pb, nil for
+// silence (outputInput.window).
+type windowRun struct {
+	pb *Playback
+	n  int
 }
 
 // sampleMark is a frame that holds a playback's samples: its number, and
@@ -714,46 +728,6 @@ func (p *Playback) Played() time.Duration {
 	return p.played.total()
 }
 
-// Pending reports whether the stream has yet to take some of the playback's
-// audio, and no Cancel, stream failure or Close ended the playback: a Cancel
-// of its input now would drop that audio. The audio may be queued; pulled
-// into the resampler, whose filter holds it for a frame the stream has not
-// taken (render marks the playback for that frame: seq), as the last 57
-// samples of 20 ms at 24 kHz on a 48 kHz stream were (Sol's review of #285,
-// round 4); or given back by the stream and waiting to be written again
-// (replayHolds), as audio a Cancel of another input takes back is (round 5).
-// A playback whose audio the stream has taken, and holds no more to give
-// back, is not pending, even when no other playback has been pulled since:
-// another owner's playback, queued after it, plays on. It takes only the
-// Output's mu.
-func (p *Playback) Pending() bool {
-	o := p.out
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return p.gen.err == nil && (p.pending > 0 || o.written < p.seq || o.replayHolds(p))
-}
-
-// replayHolds reports whether audio of p may yet be written again: the
-// mixer is taking back what the stream holds, so any position of p's input's
-// history may be (takingBack), or the replay under way has yet to write the
-// positions holding it (replayLeft). A position names the playbacks of its
-// first and last samples (owners): one shorter than a resampling step,
-// between two others in one position, is not seen. The caller holds mu.
-func (o *Output) replayHolds(p *Playback) bool {
-	in := p.in
-	h := len(in.heldBy)
-	n := o.replayLeft
-	if o.takingBack {
-		n = h
-	}
-	for i := range min(n, h) {
-		if w := in.heldBy[(in.histPos-1-i+h)%h]; w.first == p || w.last == p {
-			return true
-		}
-	}
-	return false
-}
-
 // SpeechProgress snapshots the latest Output speech that has taken this
 // playback's audio, its total played duration, and whether Cancel, a stream
 // failure or Close ended the playback, under the same lock. Unlike callback
@@ -882,6 +856,166 @@ func (o *Output) Cancel(input string) {
 	o.changed()
 }
 
+// CancelPlaybacks ends each of ps with ErrCancelled and drops every sample of
+// theirs the Output holds, wherever it is: queued on their input, in its
+// resampler's filter (the other playbacks' samples there play on alone), and
+// on the device, which the mixer takes back before its next frame
+// (PlaybackStream.Drop) and plays again without them, as it plays again what
+// a replay under way, or a take-back, has yet to write. A stream position
+// their audio shares with another playback's plays again silent. Only the
+// frame the stream is writing when it comes can still hold their audio.
+// Other playbacks, on the same input or not, play on. A speech that played
+// their audio ends, cancelled if the room will not hear all of it; a later
+// playback's audio on the input starts a speech of its own. A Write or Drain
+// of a playback it ended returns ErrCancelled. It takes only the Output's mu.
+func (o *Output) CancelPlaybacks(ps ...*Playback) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, p := range ps {
+		p.cut = true
+		if p.gen.err == nil {
+			p.gen = &playGen{err: ErrCancelled}
+		}
+	}
+	var now time.Time
+	for _, in := range o.order {
+		if !slices.ContainsFunc(ps, func(p *Playback) bool { return p.in == in }) {
+			continue
+		}
+		dropped := in.dropCut()
+		takeBack := o.silenceCut(in, ps)
+		o.dropNow = o.dropNow || takeBack
+		if !in.speaking || !slices.ContainsFunc(ps, func(p *Playback) bool { return p.in == in && p.speech == in.speech }) {
+			continue
+		}
+		// The speech under way played their audio: it ends, cancelled if
+		// queued audio of theirs was dropped, or once the take-back says
+		// what of it the room will not hear.
+		in.cut = in.cut || dropped
+		if takeBack {
+			in.cutSpeech = true
+			continue
+		}
+		if now.IsZero() {
+			stamp := o.stamp()
+			now, o.nowMono = stamp.Wall, stamp.Mono
+		}
+		o.endSpeech(in, now, in.cut)
+	}
+	o.changed()
+}
+
+// dropCut drops what the input holds of the playbacks CancelPlaybacks cut:
+// their queued samples, the others kept in order, and their samples in the
+// resampler's filter, whose output then holds the others' alone. The
+// samples the filter held, which no stream will take now, come off what
+// their playbacks and the speech played (stripCut). It reports whether it
+// dropped any. The caller holds the Output's mu.
+func (in *outputInput) dropCut() (dropped bool) {
+	l, r, w := len(in.ring), in.head, in.head
+	kept := in.segments[:0]
+	for _, sg := range in.segments {
+		if sg.pb.cut {
+			r = (r + sg.n) % l
+			in.n -= sg.n
+			sg.pb.pending -= sg.n
+			dropped = true
+			continue
+		}
+		if r != w {
+			for j := range sg.n {
+				in.ring[(w+j)%l] = in.ring[(r+j)%l]
+			}
+		}
+		r, w = (r+sg.n)%l, (w+sg.n)%l
+		kept = append(kept, sg)
+	}
+	clear(in.segments[len(kept):])
+	in.segments = kept
+	k := 0
+	for i := range in.window {
+		run := &in.window[i]
+		if run.pb != nil && run.pb.cut {
+			for j := range run.n {
+				x := (in.rs.pos + k + j) % in.rs.taps
+				in.rs.window[x], in.rs.window[x+in.rs.taps] = 0, 0
+			}
+			run.pb, dropped = nil, true
+		}
+		k += run.n
+	}
+	in.tails = slices.DeleteFunc(in.tails, func(t tail) bool { return t.pb.cut })
+	var lost playedTime
+	stripCut(in.landed, in.landedBy, &lost)
+	in.spoken.sub(lost.total())
+	return dropped
+}
+
+// silenceCut silences, in the input's history, the stream positions the
+// cut playbacks' audio reached that the device may still hold, and so a
+// take-back would play again: a position their audio shares with another
+// playback's plays again silent. It reports whether there were any. The
+// caller holds mu.
+func (o *Output) silenceCut(in *outputInput, ps []*Playback) bool {
+	h := int64(len(in.history))
+	if h == 0 {
+		return false
+	}
+	silenced := false
+	for _, p := range ps {
+		if p.in != in || p.posStream != o.streamFrom {
+			continue
+		}
+		for x := max(p.posFrom, o.pos-h); x < min(p.posTo, o.pos); x++ {
+			i := (int64(in.histPos) - (o.pos - x)) % h
+			if i < 0 {
+				i += h
+			}
+			in.history[i], silenced = 0, true
+		}
+	}
+	return silenced
+}
+
+// stripCut takes off held, the queued samples whose output each position
+// holds (heldCount), and off heldBy, whose they are (owners), the samples of
+// playbacks CancelPlaybacks cut, adding them to lost and taking them off
+// what those playbacks played. The caller holds the Output's mu.
+func stripCut(held []uint32, heldBy []owners, lost *playedTime) {
+	for i, v := range held {
+		if v == 0 {
+			continue
+		}
+		rate, n, o := int(v&(1<<24-1)), int(v>>24), heldBy[i]
+		first := 0
+		if o.first != nil {
+			first = min(o.firstN, n)
+		}
+		last := min(o.lastN, n-first)
+		strip := func(pb *Playback, k int) int {
+			if pb == nil || !pb.cut || k <= 0 {
+				return 0
+			}
+			var t playedTime
+			t.add(rate, k)
+			pb.played.sub(t.total())
+			lost.add(rate, k)
+			return k
+		}
+		if k := strip(o.first, first); k > 0 {
+			n, o.first, o.firstN = n-k, nil, 0
+		}
+		if k := strip(o.last, last); k > 0 {
+			n, o.last, o.lastN = n-k, nil, 0
+		}
+		heldBy[i] = o
+		held[i] = 0
+		if n > 0 {
+			held[i] = heldCount(n, rate)
+		}
+	}
+}
+
 // OnAudible calls fn with each audible event, in order, on a goroutine of the
 // Output's; remove stops it. fn must not wait on the Output.
 func (o *Output) OnAudible(fn func(AudibleEvent)) (remove func()) {
@@ -972,7 +1106,7 @@ func (in *outputInput) end(err error) {
 	clear(in.segments)
 	in.segments = in.segments[:0]
 	in.last = nil
-	in.rs.reset()
+	in.resetFilter()
 	clear(in.tails)
 	in.tails = in.tails[:0]
 	in.dropLanded()
@@ -1115,10 +1249,14 @@ func (in *outputInput) pull() (float32, *Playback) {
 // playback keeps it running, has audio in the next frame too, which this
 // input renders, as it flushes the filter until they leave (reach): it is
 // marked for that frame now, before the stream takes this one and Drain can
-// wake (tails).
-func (in *outputInput) render(rate int) {
+// wake (tails). The frame starts at position pos of the stream that began
+// at frame stream: each playback whose audio reaches a position of it is
+// marked for it (reach), every one with a sample in the filter for a
+// resampled position.
+func (in *outputInput) render(rate int, pos int64, stream uint64) {
 	if in.rs.from != in.rate || in.rs.to != rate {
 		in.rs.configure(in.rate, rate)
+		in.resetFilter()
 	}
 	in.landedTo = 0
 	if in.rs.bypass() {
@@ -1127,6 +1265,7 @@ func (in *outputInput) render(rate int) {
 			if pb != nil {
 				in.land(i, pb)
 				pb.seq = max(pb.seq, in.seq)
+				pb.reach(stream, pos+int64(i))
 			}
 			in.contrib[i] = s
 		}
@@ -1141,10 +1280,16 @@ func (in *outputInput) render(rate int) {
 	}
 	for i := range in.contrib {
 		in.contrib[i] = in.rs.output()
+		for _, run := range in.window {
+			if run.pb != nil {
+				run.pb.reach(stream, pos+int64(i))
+			}
+		}
 		for range in.rs.step() {
 			s, pb := in.pull()
 			in.rs.push(s)
 			in.pushes++
+			in.filled(pb)
 			if pb == nil {
 				continue
 			}
@@ -1170,10 +1315,47 @@ func (in *outputInput) render(rate int) {
 	clear(in.tails[len(kept):])
 	in.tails = kept
 	if in.idle() {
-		in.rs.reset()
+		in.resetFilter()
 		clear(in.tails)
 		in.tails = in.tails[:0]
 	}
+}
+
+// resetFilter returns the resampler to silence, with its record of whose
+// samples it holds (window). The caller holds the Output's mu.
+func (in *outputInput) resetFilter() {
+	in.rs.reset()
+	clear(in.window)
+	in.window = in.window[:0]
+	if !in.rs.bypass() {
+		in.window = append(in.window, windowRun{n: in.rs.taps})
+	}
+}
+
+// filled records that the sample just pushed into the resampler's filter
+// came from pb, nil for silence, and that the oldest one left it (window).
+// The caller holds the Output's mu.
+func (in *outputInput) filled(pb *Playback) {
+	if k := len(in.window); k > 0 && in.window[k-1].pb == pb {
+		in.window[k-1].n++
+	} else {
+		in.window = append(in.window, windowRun{pb: pb, n: 1})
+	}
+	if in.window[0].n--; in.window[0].n == 0 {
+		k := copy(in.window, in.window[1:])
+		in.window[k] = windowRun{}
+		in.window = in.window[:k]
+	}
+}
+
+// reach records that the playback's audio reaches position x of the stream
+// that began at frame stream (posFrom, posTo). The caller holds the Output's
+// mu.
+func (p *Playback) reach(stream uint64, x int64) {
+	if p.posStream != stream {
+		p.posStream, p.posFrom = stream, x
+	}
+	p.posTo = x + 1
 }
 
 // land counts one queued sample of pb, at the input's rate, at landed[j],
@@ -1430,7 +1612,6 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 			// The frame and some before it the device discarded: they play
 			// again before the frame counts as taken, and the stream took
 			// it when the replay's last write returned.
-			o.beginTakeBack()
 			at, err := o.replay(stream, redo, sum, n, lost, again)
 			if err != nil {
 				return err
@@ -1500,9 +1681,6 @@ func (o *Output) replay(stream PlaybackStream, redo []int16, sum []float32, n, b
 			last = o.stamp()
 			o.replayed(back, off, end, last.Wall, last.Mono)
 			off, lost = end, again()
-			if lost > 0 {
-				o.beginTakeBack()
-			}
 			drop = lost == 0 && end < back && o.takeDrop()
 		}
 		unwritten := back - off
@@ -1531,7 +1709,6 @@ func (o *Output) replayed(back, off, end int, now time.Time, nowMono int64) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	from := o.pos - int64(back)
-	o.replayLeft = back - end
 	for _, in := range o.order {
 		if in.speaking && in.takenFrame >= in.lastFrame && in.audioTo > from+int64(off) && in.audioTo <= from+int64(end) {
 			in.takenAt, in.takenMono = now, nowMono
@@ -1588,7 +1765,6 @@ func (o *Output) startStream() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.pos, o.streamFrom = 0, o.mixed+1
-	o.takingBack, o.replayLeft = false, 0
 	// A speech waiting to be timed counts positions on the stream that closed.
 	for _, in := range o.order {
 		in.audiblePending = false
@@ -1611,7 +1787,7 @@ func (o *Output) next(frame []int16, sum []float32, rate, hist int, idleSince *t
 		return stepClose, 0, false
 	}
 	if o.dropNow {
-		o.dropNow, o.takingBack = false, true
+		o.dropNow = false
 		return stepDrop, 0, false
 	}
 	active = o.mixFrame(frame, sum, rate, hist, now)
@@ -1661,16 +1837,7 @@ func (o *Output) takeDrop() bool {
 	defer o.mu.Unlock()
 	drop := o.dropNow
 	o.dropNow = false
-	o.takingBack = o.takingBack || drop
 	return drop
-}
-
-// beginTakeBack records that the stream discarded frames by itself (again):
-// any position of an input's history may be written again (takingBack).
-func (o *Output) beginTakeBack() {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.takingBack = true
 }
 
 // wrote records that the stream has taken frame seq, at at (atMono on
@@ -1771,7 +1938,7 @@ func (o *Output) mixFrame(frame []int16, sum []float32, rate, hist int, now time
 				in.speech = o.speeches
 			}
 			in.seq = o.mixed
-			in.render(rate)
+			in.render(rate, o.pos, o.streamFrom)
 			if in == voice {
 				duckVoice(in.contrib, from, to)
 			}
@@ -1879,12 +2046,14 @@ func (o *Output) retake(redo []int16, sum []float32) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	back := len(redo)
-	o.takingBack, o.replayLeft = false, back
 	stamp := o.stamp()
 	now := stamp.Wall
 	o.nowMono = stamp.Mono
 	for _, in := range o.order {
 		if !in.cancelled {
+			if in.cutSpeech {
+				o.endCutSpeech(in, back, now)
+			}
 			continue
 		}
 		// The stream took back [pos-back, pos); of the speech's audio, the
@@ -1924,6 +2093,29 @@ func (o *Output) retake(redo []int16, sum []float32) {
 		}
 	}
 	o.changed()
+}
+
+// endCutSpeech ends the input's speech, whose cut playbacks' audio the
+// stream took back [pos-back, pos) of: of their samples whose output lies
+// there, the room hears none, and they come off what the speech and they
+// played (stripCut). The other playbacks' audio there plays again. The
+// caller holds mu.
+func (o *Output) endCutSpeech(in *outputInput, back int, now time.Time) {
+	var lost playedTime
+	if h := len(in.held); h > 0 {
+		if n := min(back, h); n > 0 {
+			from := (in.histPos - n + h) % h
+			if from+n <= h {
+				stripCut(in.held[from:from+n], in.heldBy[from:from+n], &lost)
+			} else {
+				stripCut(in.held[from:], in.heldBy[from:], &lost)
+				stripCut(in.held[:from+n-h], in.heldBy[:from+n-h], &lost)
+			}
+		}
+	}
+	unheard := lost.total()
+	in.spoken.sub(unheard)
+	o.endSpeech(in, now, in.cut || unheard > 0)
 }
 
 // addHistory adds to sum an input's part in the stream from back positions
@@ -1975,6 +2167,7 @@ func (o *Output) endSpeech(in *outputInput, now time.Time, cancelled bool) {
 		}
 	}
 	in.speaking, in.startPending, in.cancelled, in.cancelAt, in.cut, in.spoken, in.quietAt, in.owner = false, false, false, time.Time{}, false, playedTime{}, time.Time{}, nil
+	in.cutSpeech = false
 	in.endClock = speechEndClock{}
 	in.audiblePending = false
 	if in.unsettled != nil {

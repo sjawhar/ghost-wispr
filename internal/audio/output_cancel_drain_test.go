@@ -409,7 +409,7 @@ func TestAPlaybacksFrameIsTheLastItsAudioReaches(t *testing.T) {
 				t.Fatal("fixture: the input never ran out")
 			}
 			in.seq = seq
-			in.render(to)
+			in.render(to, int64(seq-1)*int64(len(in.contrib)), 1)
 			clear(in.landed) // the mixer moves these on
 			for _, v := range in.contrib {
 				r.pcm = append(r.pcm, clip(v))
