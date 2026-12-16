@@ -117,3 +117,81 @@ func TestReviewDeviceUnavailableHistory(t *testing.T) {
 		})
 	}
 }
+
+// TestEndedExchangesAreNotKeptByTheirStoppedTimers fails if a timer an
+// exchange stopped, its idle wait of a minute here, keeps the exchange
+// reachable after it ended. The runtime keeps a stopped timer in its P's
+// heap, its function with it, until the timer reaches the heap's head, a
+// quarter of the heap's timers are stopped ones, or a timer's change makes
+// it scan the heap: with the package's parallel tests' timers beside them,
+// TestReviewDeviceUnavailableHistory found 1 of 8 ended exchanges kept (CI
+// run 49788352667, and at d0598b21 before #290). The test holds each
+// exchange's timers itself once the exchange ended, as the runtime may, so
+// that the check does not hang on when the runtime clears them.
+func TestEndedExchangesAreNotKeptByTheirStoppedTimers(t *testing.T) {
+	runParallel(t)
+	r := newRigWith(t, newFakeConcierge(), func(cfg *SupervisorConfig, r *rig) {
+		cfg.Voice = func() (SupervisedVoice, error) { return drivingVoice{r.voice}, nil }
+		cfg.IdleWait, cfg.FollowUpWait = time.Minute, time.Minute
+	})
+	const exchanges = 8
+	var ended []weak.Pointer[exchange]
+	var stopped []*time.Timer // what the runtime may still hold of each ended exchange
+	for range exchanges {
+		r.heard("Wispr, what is happening?", true, true)
+		sess := r.waitSession()
+		r.waitEvent("voice_exchange_started:sess-1")
+		r.s.mu.Lock()
+		ex := r.s.ex
+		ended = append(ended, weak.Make(ex))
+		r.s.mu.Unlock()
+		r.s.Stop("review: exchange ended")
+		eventually(t, "the exchange closed", func() bool { _, _, closed := sess.state(); return closed })
+		r.s.mu.Lock()
+		idle, turn := ex.idle, ex.timer
+		r.s.mu.Unlock()
+		if idle == nil {
+			t.Fatal("control: the exchange has no idle wait")
+		}
+		if idle.Stop() {
+			t.Fatal("control: the exchange's end left its idle wait running")
+		}
+		stopped = append(stopped, idle)
+		if turn != nil {
+			stopped = append(stopped, turn)
+		}
+	}
+	r.heard("Wispr, what happens next?", true, true)
+	silent := r.waitSession()
+	r.waitEvent("voice_exchange_started:sess-1")
+	r.s.Stop("review: silent successor ends")
+	eventually(t, "silent successor closed", func() bool { _, _, closed := silent.state(); return closed })
+	alive := func() int {
+		runtime.GC()
+		n := 0
+		for _, w := range ended {
+			if w.Value() != nil {
+				n++
+			}
+		}
+		return n
+	}
+	if n := alive(); n != exchanges {
+		t.Fatalf("control: %d of %d exchanges alive while the test's fakes still hold them, want all", n, exchanges)
+	}
+	r.voice.mu.Lock()
+	r.voice.sessions = nil
+	r.voice.mu.Unlock()
+	r.concierge.mu.Lock()
+	r.concierge.heard, r.concierge.exchanges = nil, nil
+	r.concierge.mu.Unlock()
+	n := alive()
+	for deadline := time.Now().Add(2 * time.Second); n != 0 && time.Now().Before(deadline); n = alive() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	runtime.KeepAlive(r)
+	runtime.KeepAlive(stopped)
+	if n != 0 {
+		t.Errorf("%d of %d ended exchanges still reachable through their stopped timers two seconds after they ended", n, exchanges)
+	}
+}

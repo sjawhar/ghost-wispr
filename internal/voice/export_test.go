@@ -29,13 +29,6 @@ func NewLoopOn(c *LoopConfig, clock *LoopClock) *Loop {
 	return newLoop(&cfg, loopOptions{after: clock.AfterFunc})
 }
 
-// FlushJournal waits until the loop's journal has written its log and
-// timing lines.
-func (l *Loop) FlushJournal(t testing.TB) {
-	t.Helper()
-	l.journal.flush(t)
-}
-
 // PacedDevice takes each frame as fast as a 48 kHz device plays it.
 type PacedDevice = reviewPacedDevice
 

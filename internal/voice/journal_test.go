@@ -14,16 +14,12 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
 )
 
-// flush waits until j has written everything queued on it before the call,
-// and fails t if that takes testWait: a test reads the log and timing lines
-// it captured only once the journal has written them.
-func (j *journal) flush(t testing.TB) {
+// flushJournal waits until the process's journal has made every write queued
+// before the call, and fails t if that takes testWait: a test reads the log
+// and timing lines it captured only once the journal has written them.
+func flushJournal(t testing.TB) {
 	t.Helper()
-	done := make(chan struct{})
-	j.write(func() { close(done) })
-	select {
-	case <-done:
-	case <-time.After(testWait):
+	if !FlushJournal(testWait) {
 		t.Fatal("the journal did not write what it held within testWait")
 	}
 }
@@ -255,7 +251,7 @@ func TestAJournalStalledAtItsCloseDropsWhatItHolds(t *testing.T) {
 		t.Fatalf("close waited %v on a stalled write, past its bound of 100ms", waited)
 	}
 	log.hold.letGo()
-	newJournal(func(string, ...any) {}).flush(t) // the worker has made every write queued before
+	flushJournal(t) // the worker has made every write queued before
 	if got := log.written(); len(got) != 1 || got[0] != "first" {
 		t.Fatalf("the released worker wrote %q, want only the line it was writing", got)
 	}
@@ -398,7 +394,7 @@ func TestAStalledJournalHoldsAtMostItsBoundAndSaysWhatItDropped(t *testing.T) {
 	log.hold.letGo()
 	eventually(t, "the journal to make the writes it held", func() bool { return queued() == 0 })
 	j.printf("after")
-	j.flush(t)
+	flushJournal(t)
 	want := []string{"held"}
 	for i := range journalCap {
 		want = append(want, fmt.Sprintf("line %d", i))
@@ -592,4 +588,38 @@ func TestTheDropNoticeIsWrittenOnceTheWriteReturns(t *testing.T) {
 		a.close(testWait)
 		b.close(testWait)
 	})
+}
+
+// TestFlushJournalWaitsForTheWritesQueuedBeforeIt fails if FlushJournal
+// returns before the journal has made every write queued before it, or
+// reports them made while a write hangs, or counts its own mark as a dropped
+// line when the journal is full. A test reads the lines a Supervisor or loop
+// logged only after it: read before, a count of a timing line came up 0 in
+// cmd/ghost-wispr's TestCommittedRecorderErrorRedeliveryAnnouncesOneReply
+// (INFRA-1027, CI run 49788352667).
+func TestFlushJournalWaitsForTheWritesQueuedBeforeIt(t *testing.T) {
+	// Not runParallel: it holds the process's journal worker.
+	settledJournal(t)
+	log := &capturedLog{hold: newHeldWrites("held")}
+	j := newJournal(log.logf)
+	defer j.close(testWait)
+	defer log.hold.letGo() // before the close
+	j.printf("held")
+	waitFor(t, log.hold.began, "control: the held write to begin")
+	for range journalCap {
+		j.printf("queued")
+	}
+	if FlushJournal(50 * time.Millisecond) {
+		t.Fatal("FlushJournal reported the journal's writes made while a write hung")
+	}
+	if n := theJournal.refused.Load(); n != 0 {
+		t.Fatalf("FlushJournal's mark on a full journal counted %d dropped lines, want 0", n)
+	}
+	log.hold.letGo()
+	if !FlushJournal(testWait) {
+		t.Fatal("FlushJournal did not return within testWait once the held write returned")
+	}
+	if got := len(log.written()); got != journalCap+1 {
+		t.Fatalf("FlushJournal returned with %d of the %d writes queued before it made", got, journalCap+1)
+	}
 }

@@ -920,7 +920,7 @@ func (r *loopRig) logf(format string, args ...any) {
 // timingLines is every timing line so far, once the loop's journal has
 // written them.
 func (r *loopRig) timingLines() []timingLine {
-	r.l.journal.flush(r.t)
+	flushJournal(r.t)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.lines)
@@ -966,7 +966,7 @@ func (r *loopRig) notesNow() []string {
 
 // logsNow is every log line so far, once the loop's journal has written them.
 func (r *loopRig) logsNow() []string {
-	r.l.journal.flush(r.t)
+	flushJournal(r.t)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.logs)

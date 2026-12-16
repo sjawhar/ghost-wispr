@@ -71,8 +71,14 @@ func TestCommittedRecorderErrorRedeliveryAnnouncesOneReply(t *testing.T) {
 					redChecks.Add(1)
 					return true
 				},
+				// The voice's journal writes the timing lines from its own
+				// goroutine, after Deliver returns; the sleep makes each one
+				// late every time, as a busy machine can, so a check that
+				// read the count before the journal wrote it fails every
+				// run, not 5 runs in 500 (INFRA-1027).
 				Timing: func(event, _ string, _ monoclock.Stamp, _ ...any) {
 					if event == "answer_ready" {
+						time.Sleep(50 * time.Millisecond)
 						announcements.Add(1)
 					}
 				},
@@ -88,6 +94,9 @@ func TestCommittedRecorderErrorRedeliveryAnnouncesOneReply(t *testing.T) {
 			}
 			check := func(stage string, announced bool) {
 				t.Helper()
+				if !voice.FlushJournal(testWait) {
+					t.Fatalf("%s: the voice's journal did not write its lines within testWait", stage)
+				}
 				rows, err := db.VoiceItems("meeting")
 				if err != nil || len(rows) != 1 || !rows[0].Held || rows[0].EventID != message.EventID || rows[0].Text != message.Text || (rows[0].AnnouncedAt != nil) != announced {
 					t.Fatalf("%s: reply record = %+v, error %v; want one held reply with announced=%t", stage, rows, err, announced)

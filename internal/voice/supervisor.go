@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/sjawhar/ghost-wispr/internal/audio"
 	"github.com/sjawhar/ghost-wispr/internal/monoclock"
@@ -1557,7 +1558,7 @@ func (s *Supervisor) onTranscriptLocked(t *Transcript) {
 				ex.timer.Stop()
 			}
 			gen := ex.holdGen
-			ex.timer = time.AfterFunc(s.cfg.TurnWait, func() { s.holdExpired(ex, gen) })
+			ex.timer = exTimer(s.cfg.TurnWait, ex, func(ex *exchange) { s.holdExpired(ex, gen) })
 		}
 		return
 	}
@@ -2093,7 +2094,24 @@ func (s *Supervisor) touchLocked(ex *exchange) {
 	}
 	ex.idleGen++
 	gen := ex.idleGen
-	ex.idle = time.AfterFunc(s.cfg.IdleWait, func() { s.idleWaited(ex, gen) })
+	ex.idle = exTimer(s.cfg.IdleWait, ex, func(ex *exchange) { s.idleWaited(ex, gen) })
+}
+
+// exTimer runs f on ex once d has passed, as time.AfterFunc does, and holds
+// ex only weakly until then. A stopped timer stays in the runtime's timer
+// heap, its function with it, until its own time comes or enough timers
+// beside it were stopped: a function that held ex kept an ended exchange
+// reachable for up to IdleWait or FollowUpWait after it ended
+// (TestReviewDeviceUnavailableHistory, INFRA-1027). f acts only on the
+// current exchange, which s.ex holds: once nothing holds ex, f would do
+// nothing, and it does not run.
+func exTimer(d time.Duration, ex *exchange, f func(*exchange)) *time.Timer {
+	w := weak.Make(ex)
+	return time.AfterFunc(d, func() {
+		if ex := w.Value(); ex != nil {
+			f(ex)
+		}
+	})
 }
 
 // idleWaited ends an exchange nobody and nothing spoke in for IdleWait, if
@@ -2303,7 +2321,7 @@ func (s *Supervisor) turnLocked(ex *exchange, t *Transcript, words string) {
 	if ex.timer != nil {
 		ex.timer.Stop()
 	}
-	ex.timer = time.AfterFunc(s.cfg.TurnWait, func() { s.turnWaited(ex) })
+	ex.timer = exTimer(s.cfg.TurnWait, ex, s.turnWaited)
 }
 
 // turnOf is the asker's turn so far. A key of Dispatch's projects said in a
@@ -2835,7 +2853,7 @@ func (s *Supervisor) followUpLocked(ex *exchange) {
 	if ex.timer != nil {
 		ex.timer.Stop()
 	}
-	ex.timer = time.AfterFunc(s.cfg.FollowUpWait, func() { s.turnWaited(ex) })
+	ex.timer = exTimer(s.cfg.FollowUpWait, ex, s.turnWaited)
 }
 
 // goAheadCommandLocked runs "Wispr, go ahead", heard at at and naming keys,
