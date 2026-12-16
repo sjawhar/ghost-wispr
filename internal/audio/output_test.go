@@ -936,6 +936,48 @@ func TestASpeechEndsNoLaterThanTheStreamTookItsLastAudio(t *testing.T) {
 	}
 }
 
+// TestPendingSaysWhetherAPlaybacksAudioWaitsForTheStream fails if Pending
+// does not report audio queued and not yet taken by the stream, or reports
+// it once the stream has taken it all, or once a Cancel ended the playback.
+// gptlive's Close cancels the voice input only while its playbacks are
+// pending, so that it leaves another owner's later playback alone.
+func TestPendingSaysWhetherAPlaybacksAudioWaitsForTheStream(t *testing.T) {
+	stream := newFakeStream(48000)
+	gate := make(chan struct{})
+	out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) {
+		<-gate
+		return stream, 48000, nil
+	}})
+	open := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(func() { open(); _ = out.Close() })
+	ctx := testContext(t)
+	pb := out.Begin(InputVoice, nil)
+	if pb.Pending() {
+		t.Fatal("a playback with nothing written is pending")
+	}
+	if err := pb.WriteAll(ctx, constant(48000, 20*time.Millisecond, 1000), mono48k); err != nil {
+		t.Fatal(err)
+	}
+	if !pb.Pending() {
+		t.Fatal("a playback whose audio waits for the stream to open is not pending")
+	}
+	open()
+	if err := pb.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pb.Pending() {
+		t.Fatal("a playback whose audio the stream took is pending")
+	}
+	cancelled := out.Begin(InputVoice, nil)
+	if err := cancelled.WriteAll(ctx, constant(48000, 500*time.Millisecond, 1000), mono48k); err != nil {
+		t.Fatal(err)
+	}
+	out.Cancel(InputVoice)
+	if cancelled.Pending() {
+		t.Fatal("a playback a Cancel ended is pending")
+	}
+}
+
 // TestAShortSpeechEndsNoEarlierThanItStarts fails if a speech whose first
 // write the device held reports an end before its start: its last audio was
 // mixed before the write returned (Sol's review of #133 at 55bdf53).

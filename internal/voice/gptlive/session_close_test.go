@@ -15,7 +15,11 @@ import (
 )
 
 // A slow successful close write and local teardown must share the same budget
-// with the server acknowledgement wait, not add three independent waits.
+// with the server acknowledgement wait, not add three independent waits. The
+// write takes 50 ms of the 100 ms Close gives it: a write of 90 ms left 10 ms
+// for the goroutine to be scheduled, and on a loaded host the write missed its
+// deadline, so the client sent no session.close (Sol's review of #285, round
+// 3).
 func TestCloseSharesOneBudgetAcrossWriteAcknowledgementAndTeardown(t *testing.T) {
 	server := gptlivetest.NewServer(t)
 	v, err := New(Config{URL: server.URL(), BackendModel: "backend", Token: func(context.Context) (string, error) { return "access-token", nil }})
@@ -78,7 +82,7 @@ type delayedCloseWrite struct {
 
 func (c *delayedCloseWrite) Write(data []byte) (int, error) {
 	if c.slow.Load() {
-		time.Sleep(90 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
 	return c.Conn.Write(data)
 }

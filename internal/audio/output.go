@@ -706,6 +706,16 @@ func (p *Playback) Played() time.Duration {
 	return p.played.total()
 }
 
+// Pending reports whether some of the playback's audio waits in the Output
+// for the stream to take it, and no Cancel, stream failure or Close ended the
+// playback: a Cancel of its input now would drop that audio. It takes only
+// the Output's mu.
+func (p *Playback) Pending() bool {
+	p.out.mu.Lock()
+	defer p.out.mu.Unlock()
+	return p.pending > 0 && p.gen.err == nil
+}
+
 // SpeechProgress snapshots the latest Output speech that has taken this
 // playback's audio, its total played duration, and whether Cancel, a stream
 // failure or Close ended the playback, under the same lock. Unlike callback
