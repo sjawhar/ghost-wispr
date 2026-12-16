@@ -215,6 +215,13 @@ type Anchored struct {
 	Reason string
 }
 
+// OnStream is where a transcript time of ms falls on the primary stream, in samples, in a run
+// whose anchor is a: D18's mapping of the transcript's times onto the stream, which WordWindow
+// places each word's onset and end with.
+func OnStream(ms, a int64) int64 {
+	return ms*perMS + a
+}
+
 // Why a run has no anchor.
 const (
 	NoAnchorLoudBefore = "loud before the text"
@@ -255,7 +262,7 @@ func (r *WindowRule) WordWindow(fragments []Fragment, words []Word, i int, a int
 	if !w.Timed || w.First < 0 {
 		return Span{}, false
 	}
-	start := min(w.StartMS*perMS+a+r.OnsetStartMS*perMS, fragments[w.First].N+r.ArrivalStartMS*perMS)
+	start := min(OnStream(w.StartMS, a)+r.OnsetStartMS*perMS, fragments[w.First].N+r.ArrivalStartMS*perMS)
 	byArrival := fragments[w.Last].N + r.ArrivalEndMS*perMS
 	for g := i + 1; g < len(words); g++ {
 		if words[g].First >= 0 {
@@ -263,7 +270,7 @@ func (r *WindowRule) WordWindow(fragments []Fragment, words []Word, i int, a int
 			break
 		}
 	}
-	return Span{Start: start, End: max(w.EndMS*perMS+a+r.OnsetEndMS*perMS, byArrival)}, true
+	return Span{Start: start, End: max(OnStream(w.EndMS, a)+r.OnsetEndMS*perMS, byArrival)}, true
 }
 
 // Quiet is H2's release for a word whose window ends at at: the first 20 ms frame boundary (a

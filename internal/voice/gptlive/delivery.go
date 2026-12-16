@@ -53,11 +53,13 @@ func (s *session) decideDeliveryLocked() {
 }
 
 // midAnswerGap is a quiet of the stream, from the later of the end of one
-// loud frame and the latest text to the start of the next loud frame, and
-// the answer's last text fragment before it.
+// loud frame and the latest text to the start of the next loud frame, the
+// answer's last text fragment before it, and the anchor A of the run of the
+// last word confirmed during it, in samples.
 type midAnswerGap struct {
 	from, to int64
 	fragment string
+	anchor   int64
 }
 
 // watchGapLocked watches the quiet that ends at start, where loud audio
@@ -80,12 +82,18 @@ func (s *session) watchGapLocked(start int64) {
 	if start-from < DeliveryRule.QuietMS*perMS {
 		return
 	}
-	if !slices.ContainsFunc(s.wordStates, func(st wordState) bool {
-		return st.outcome == voice.OutcomeConfirmed && st.at > from && st.at <= start
-	}) {
+	confirmed := -1
+	for i := len(s.wordStates) - 1; i >= 0; i-- {
+		if st := s.wordStates[i]; st.outcome == voice.OutcomeConfirmed && st.at > from && st.at <= start {
+			confirmed = i
+			break
+		}
+	}
+	if confirmed < 0 {
 		return
 	}
-	g := &midAnswerGap{from: from, to: start}
+	// A confirmed word's run holds its anchor (decideWordLocked).
+	g := &midAnswerGap{from: from, to: start, anchor: s.anchors[s.runs[s.runOf[confirmed]].First].A}
 	for j := len(s.frags) - 1; j >= 0; j-- {
 		if s.frags[j].Lettered() {
 			g.fragment = s.frags[j].EventID
@@ -100,12 +108,15 @@ func (s *session) watchGapLocked(start int64) {
 // when it arrived (Sol's reviews of #274 at 998b944b and 22aeebca). A
 // fragment in the gap's transcript run is that answer's own late text: its
 // text had not all come before the quiet, so the watch ends. A fragment that
-// starts a new run is placed by its start_ms, on the primary stream's clock:
-// before the resumption it is not the resumed audio's text, so it is the
-// earlier answer's own late text, and the watch ends; inside the resumed
-// audio's span, from the resumption to the end of its last loud frame so far
-// and one 20 ms frame more, the resumed audio is that new answer's (as after
-// a search wait), and the watch ends; after that span, the resumed audio was
+// starts a new run is placed by its start_ms, mapped onto the stream through
+// the anchor of the earlier answer's run, as D18 maps a word's times
+// (OnStream): GPT-Live's transcript drifts from the stream, by about 2 s in
+// 16 minutes, and that anchor has the drift up to the gap. Before the
+// resumption it is not the resumed audio's text, so it is the earlier
+// answer's own late text, and the watch ends; inside the resumed audio's
+// span, from the resumption to the end of its last loud frame so far and one
+// 20 ms frame more, the resumed audio is that new answer's (as after a
+// search wait), and the watch ends; after that span, the resumed audio was
 // the earlier answer's, and the gap is reported at once. A fragment with no
 // start_ms cannot be placed: the watch goes on. The caller holds mu, after
 // the runs were rebuilt.
@@ -122,7 +133,7 @@ func (s *session) gapTextLocked(j int) {
 	if f.StartMS == nil {
 		return
 	}
-	if *f.StartMS*perMS > s.lastLoudEnd+loudFrame {
+	if OnStream(*f.StartMS, g.anchor) > s.lastLoudEnd+loudFrame {
 		s.reportGapLocked(g)
 		return
 	}

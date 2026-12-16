@@ -81,6 +81,7 @@ func (s *session) decideDeliveryLocked() {
 type midAnswerGap struct {
 	from, to int64
 	fragment string
+	anchor   int64
 }
 
 func (s *session) watchGapLocked(start int64) {
@@ -91,12 +92,17 @@ func (s *session) watchGapLocked(start int64) {
 	if start-from < DeliveryRule.QuietMS*perMS {
 		return
 	}
-	if !slices.ContainsFunc(s.wordStates, func(st wordState) bool {
-		return st.outcome == voice.OutcomeConfirmed && st.at > from && st.at <= start
-	}) {
+	confirmed := -1
+	for i := len(s.wordStates) - 1; i >= 0; i-- {
+		if st := s.wordStates[i]; st.outcome == voice.OutcomeConfirmed && st.at > from && st.at <= start {
+			confirmed = i
+			break
+		}
+	}
+	if confirmed < 0 {
 		return
 	}
-	g := &midAnswerGap{from: from, to: start}
+	g := &midAnswerGap{from: from, to: start, anchor: s.anchors[s.runs[s.runOf[confirmed]].First].A}
 	for j := len(s.frags) - 1; j >= 0; j-- {
 		if s.frags[j].Lettered() {
 			g.fragment = s.frags[j].EventID
@@ -119,7 +125,7 @@ func (s *session) gapTextLocked(j int) {
 	if f.StartMS == nil {
 		return
 	}
-	if *f.StartMS*perMS > s.lastLoudEnd+loudFrame {
+	if OnStream(*f.StartMS, g.anchor) > s.lastLoudEnd+loudFrame {
 		s.reportGapLocked(g)
 		return
 	}
