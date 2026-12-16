@@ -260,6 +260,69 @@ func TestTheMixersRegionsAllocateNothing(t *testing.T) {
 	}
 }
 
+// TestTheMixersStreamCheckWaitsInsideTheLockRegion fails if the mixer's check
+// that Close has not given its stream up (Output.gone), which it makes before
+// every write, waits for the Output's lock outside regionLock: a trace then
+// reads a writer that held the lock between two writes as "a lock outside the
+// speaker's regions", not as the Output's lock and who held it (Sol's review
+// of #285, round 11). Between two writes another goroutine holds the lock for
+// 150 ms. The control is the mixer's other take of the lock (lockForMix).
+func TestTheMixersStreamCheckWaitsInsideTheLockRegion(t *testing.T) {
+	for _, control := range []bool{true, false} {
+		name := "the check"
+		if control {
+			name = "control: the mixer's take of the lock"
+		}
+		t.Run(name, func(t *testing.T) {
+			var capture bytes.Buffer
+			if err := trace.Start(&capture); err != nil {
+				t.Fatal(err)
+			}
+			stopped := false
+			defer func() {
+				if !stopped {
+					trace.Stop()
+				}
+			}()
+			out := &Output{}
+			frame := make([]int16, 240)
+			_ = writeFrame(nopStream{}, frame)
+			locked := make(chan struct{})
+			go holdTheLock(out, 150*time.Millisecond, locked)
+			<-locked
+			if control {
+				out.lockForMix()
+				out.mu.Unlock()
+			} else {
+				_ = out.gone()
+			}
+			_ = writeFrame(nopStream{}, frame)
+			trace.Stop()
+			stopped = true
+			cycles, err := speakertrace.Read(bytes.NewReader(capture.Bytes()), 40*time.Millisecond)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen := false
+			for i := range cycles {
+				c := &cycles[i]
+				if c.Length() < 120*time.Millisecond {
+					continue
+				}
+				seen = true
+				got := c.Classify()
+				t.Logf("%v: %s; %v", c.Length(), got, c.Spent)
+				if !containsAll(got, []string{"the Output's lock", "holdTheLock"}) {
+					t.Errorf("the %v cycle with the lock held does not name the Output's lock and its holder: %s", c.Length(), got)
+				}
+			}
+			if !seen {
+				t.Fatal("control: the trace has no cycle of 120 ms or more, the lock's hold")
+			}
+		})
+	}
+}
+
 // regionFault marks an injected fault in the trace, so the test finds the
 // fault's cycle among the slow ones a loaded machine makes on its own. Its
 // name starts with "speaker.", so the reader counts time in it as time in it.
