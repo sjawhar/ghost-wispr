@@ -350,6 +350,123 @@ func TestHoldsEndsWhenCloseGivesUpAStalledStream(t *testing.T) {
 	}
 }
 
+// TestAnAbandonedStreamGetsNoMoreWrites fails if the mixer writes anything to
+// a stream after the Output's Close has given it up, once the write it was
+// stalled in returns: the stream then reports that it discarded the samples
+// it held, as an ALSA prepare after a failed suspend recovery does, which
+// asks for a replay. Sol's review of #285, round 10: with ownership already
+// released, the mixer wrote 480 nonzero samples in two replay writes, which
+// a cut of the playback after the timeout could not silence. The stream
+// stalls in an ordinary write, or in a replay already under way; p is cut
+// after the timeout, or, the control, before it.
+func TestAnAbandonedStreamGetsNoMoreWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		samples, recoverAt, blockAt int
+	}{
+		{"an ordinary write", 480, 2, 2},
+		{"a replay write", 720, 3, 4},
+	} {
+		for _, cutBefore := range []bool{false, true} {
+			name := tc.name + ", p cut after the timeout"
+			if cutBefore {
+				name = tc.name + ", control: p cut before the timeout"
+			}
+			t.Run(name, func(t *testing.T) {
+				st := &lateRecoveryStream{recoverAt: tc.recoverAt, blockAt: tc.blockAt, discarded: tc.samples, blocked: make(chan struct{}), release: make(chan struct{})}
+				gate := make(chan struct{})
+				open := sync.OnceFunc(func() { close(gate) })
+				release := sync.OnceFunc(func() { close(st.release) })
+				out := NewOutput(OutputConfig{CloseWait: 20 * time.Millisecond, Open: func(string) (PlaybackStream, int, error) { <-gate; return st, 24000, nil }})
+				t.Cleanup(func() { open(); release(); _ = out.Close() })
+				p := out.Begin(InputVoice, "p")
+				if err := p.WriteAll(context.Background(), holdsTone(tc.samples, 1700), AudioFormat{SampleRate: 24000, Channels: 1, Encoding: EncodingPCM16}); err != nil {
+					t.Fatal(err)
+				}
+				open()
+				st.reach(t, st.blocked, "the stalled write")
+				if !p.Holds() {
+					t.Fatal("control: the playback is not held before the Output closes")
+				}
+				if cutBefore {
+					out.CancelPlaybacks(p)
+				}
+				if err := out.Close(); err == nil {
+					t.Fatal("control: the Output's Close did not report the stream it gave up")
+				}
+				out.CancelPlaybacks(p)
+				release()
+				st.reach(t, out.done, "the end of the mixer, once the stalled write returned")
+				st.mu.Lock()
+				after, nonzero := 0, 0
+				for _, f := range st.frames[min(tc.blockAt, len(st.frames)):] {
+					for _, v := range f {
+						after++
+						if v != 0 {
+							nonzero++
+						}
+					}
+				}
+				st.mu.Unlock()
+				if after != 0 {
+					t.Errorf("the mixer wrote %d samples (%d of them not silence) to the stream after the Output's Close gave it up", after, nonzero)
+				}
+			})
+		}
+	}
+}
+
+// lateRecoveryStream is a speaker stream that keeps every frame it is
+// written. It holds its blockAt-th write, from 1, until release, and at its
+// recoverAt-th reports that it discarded the last discarded samples
+// (takeAgain), which the mixer writes again.
+type lateRecoveryStream struct {
+	mu                            sync.Mutex
+	writes, again                 int
+	recoverAt, blockAt, discarded int
+	frames                        [][]int16
+	blocked, release              chan struct{}
+}
+
+func (s *lateRecoveryStream) Write(frame []int16) error {
+	s.mu.Lock()
+	s.writes++
+	k := s.writes
+	s.frames = append(s.frames, append([]int16(nil), frame...))
+	s.mu.Unlock()
+	if k == s.blockAt {
+		close(s.blocked)
+		<-s.release
+	}
+	if k == s.recoverAt {
+		s.mu.Lock()
+		s.again = s.discarded
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+func (s *lateRecoveryStream) takeAgain() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.again
+	s.again = 0
+	return n
+}
+
+func (*lateRecoveryStream) Drop() (int, error) { return 0, nil }
+func (*lateRecoveryStream) Close() error       { return nil }
+
+// reach fails the test unless ch closes within five seconds.
+func (*lateRecoveryStream) reach(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("control: the stream did not reach " + what)
+	}
+}
+
 // TestAFailedStreamLetsGoOfItsPlaybacks fails if the Output keeps a playback
 // reachable once its stream failed and closed: four playbacks of one 192 kHz
 // sample each meet in one 48 kHz position, and the stream fails its first

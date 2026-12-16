@@ -242,6 +242,9 @@ type Output struct {
 	// closeNow asks the mixer to close its stream before its next frame, for
 	// a PortAudio teardown (stopForTeardown) or Close.
 	closeNow bool
+	// abandoned says Close gave the open stream up (abandonStream): the
+	// mixer writes nothing more to it (gone).
+	abandoned bool
 	// dropNow asks the mixer to take back what the device holds and play it
 	// again without the inputs Cancel silenced, or the playbacks
 	// CancelPlaybacks ended.
@@ -1226,10 +1229,7 @@ func (o *Output) OnSpeech(fn func(SpeechEvent)) (remove func()) {
 // Close ends every playback with ErrOutputClosed and closes the stream. It
 // waits up to CloseWait for the mixer to finish with the stream: for a write
 // under way, and the stream's own Close, to return. Past that it gives the
-// stream up, and with it whose audio the stream's positions held
-// (endStream): nothing can cut what the device still has once the Output no
-// longer waits for it, so no playback is held by it, and those owners go now
-// rather than when, if ever, the stalled call returns.
+// stream up for good (abandonStream).
 func (o *Output) Close() error {
 	o.mu.Lock()
 	if !o.closed {
@@ -1243,9 +1243,42 @@ func (o *Output) Close() error {
 	case <-o.done:
 		return nil
 	case <-time.After(o.cfg.CloseWait):
-		o.endStream()
+		o.abandonStream()
 		return fmt.Errorf("speaker output: the stream did not finish within %v", o.cfg.CloseWait)
 	}
+}
+
+// errStreamAbandoned ends a replay once Close has given its stream up.
+var errStreamAbandoned = errors.New("speaker stream abandoned")
+
+// abandonStream gives the open stream up, as Close does once its wait ends
+// with the mixer still in the stream's write or Close: when that call
+// returns, the mixer writes nothing more to the stream, no frame and no
+// replay (gone), and closes it. What the Output kept to play the stream's
+// audio again goes now, each input's history and the call inputs'; and with
+// it whose audio the stream's positions held (endStream): nothing can cut
+// what the device still has once the Output no longer waits for it, so no
+// playback is held by it, and those owners go now rather than when, if
+// ever, the stalled call returns.
+func (o *Output) abandonStream() {
+	o.mu.Lock()
+	o.abandoned = true
+	for _, in := range o.order {
+		clear(in.history)
+	}
+	for _, c := range o.calls {
+		clear(c.history)
+	}
+	o.mu.Unlock()
+	o.endStream()
+}
+
+// gone reports whether Close has given the stream up (abandonStream): the
+// mixer checks it before each write to the stream.
+func (o *Output) gone() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.abandoned
 }
 
 // stopForTeardown ends every playback with ErrCancelled and has the mixer
@@ -1794,9 +1827,10 @@ const (
 )
 
 // mix writes frames of the mix to stream, at rate, until the inputs have been
-// idle for IdleClose or it is asked to close. Each step that touches the
-// inputs runs under mu in a method of its own that unlocks on every path, a
-// panic's included.
+// idle for IdleClose, it is asked to close, or Close has given the stream up
+// (abandonStream), after which it writes nothing more to it. Each step that
+// touches the inputs runs under mu in a method of its own that unlocks on
+// every path, a panic's included.
 func (o *Output) mix(stream PlaybackStream, rate int) error {
 	n := rate * int(outputFrame/time.Millisecond) / 1000
 	frame := make([]int16, n)
@@ -1855,10 +1889,19 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 			if err != nil {
 				return fmt.Errorf("take back speaker stream: %w", err)
 			}
-			if _, err := o.replay(stream, redo, sum, n, max(got, 0), again); err != nil {
+			_, err = o.replay(stream, redo, sum, n, max(got, 0), again)
+			if errors.Is(err, errStreamAbandoned) {
+				return nil
+			}
+			if err != nil {
 				return err
 			}
 			continue
+		}
+		// Once Close has given the stream up, the mixer writes nothing more
+		// to it (abandonStream).
+		if o.gone() {
+			return nil
 		}
 		began := time.Now()
 		err := writeFrame(stream, frame)
@@ -1874,6 +1917,9 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 			// again before the frame counts as taken, and the stream took
 			// it when the replay's last write returned.
 			at, err := o.replay(stream, redo, sum, n, lost, again)
+			if errors.Is(err, errStreamAbandoned) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}
@@ -1919,7 +1965,9 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 // device's audio again, and a discard during it is written again too, with
 // what of the replay was left unwritten. A speech whose last audio is
 // replayed was taken, last, at that write (replayed). It returns when its
-// last write returned, on both clocks, read before anything that can wait.
+// last write returned, on both clocks, read before anything that can wait;
+// or, before any write or take-back, errStreamAbandoned once Close has given
+// the stream up (abandonStream).
 func (o *Output) replay(stream PlaybackStream, redo []int16, sum []float32, n, back int, again func() int) (monoclock.Stamp, error) {
 	var last monoclock.Stamp
 	for {
@@ -1936,6 +1984,9 @@ func (o *Output) replay(stream PlaybackStream, redo []int16, sum []float32, n, b
 		off, drop, lost := 0, false, 0
 		for off < back && !drop && lost == 0 {
 			end := min(off+n, back)
+			if o.gone() {
+				return last, errStreamAbandoned
+			}
 			if err := stream.Write(redo[off:end]); err != nil {
 				return last, fmt.Errorf("write speaker stream: %w", err)
 			}
@@ -1949,6 +2000,9 @@ func (o *Output) replay(stream PlaybackStream, redo []int16, sum []float32, n, b
 		case lost > 0:
 			back = lost + unwritten
 		case drop:
+			if o.gone() {
+				return last, errStreamAbandoned
+			}
 			got, err := stream.Drop()
 			if err != nil {
 				return last, fmt.Errorf("take back speaker stream: %w", err)
