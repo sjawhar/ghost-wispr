@@ -1995,11 +1995,8 @@ func timelineDeltaRuns(data []byte) ([]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	token := func() (json.Token, error) {
 		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			err = io.ErrUnexpectedEOF
-		}
 		if err != nil {
-			return nil, keptErrorf("%s: %v", timelineDeltasFile, err)
+			return nil, deltasJSONError(err)
 		}
 		return tok, nil
 	}
@@ -2024,7 +2021,7 @@ func timelineDeltaRuns(data []byte) ([]json.RawMessage, error) {
 		}
 		seen = true
 		if err := dec.Decode(&runs); err != nil {
-			return nil, keptErrorf("%s: %v", timelineDeltasFile, err)
+			return nil, deltasJSONError(err)
 		}
 	}
 	if _, err := token(); err != nil { // the object's '}'
@@ -2037,6 +2034,20 @@ func timelineDeltaRuns(data []byte) ([]json.RawMessage, error) {
 		return nil, keptErrorf("%s holds no runs", timelineDeltasFile)
 	}
 	return runs, nil
+}
+
+// deltasJSONError is the timelineKeptError for err, the decoder's on deltas.json, in the
+// instrument's own words, as Go's versions word the decoder's errors differently: a file cut
+// short is io.EOF, io.ErrUnexpectedEOF or a syntax error at the input's end, by version and by
+// where it ends, and a syntax error's offset differs too. So a file that ends inside its object,
+// or holds a syntax error, is "cut short or not valid JSON"; a "runs" that will not decode is not
+// a list.
+func deltasJSONError(err error) error {
+	var syntax *json.SyntaxError
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &syntax) {
+		return keptErrorf("%s is cut short or not valid JSON", timelineDeltasFile)
+	}
+	return keptErrorf("%s: its \"runs\" is not a list", timelineDeltasFile)
 }
 
 // timelineOddDeltas is the report's words for the stream's deltas that are not 100 ms, at most

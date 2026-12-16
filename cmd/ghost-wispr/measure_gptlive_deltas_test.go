@@ -181,8 +181,14 @@ func TestAMalformedDeltasJSONIsUnknown(t *testing.T) {
 		{"null runs", `{"runs":null}`, bad + " holds no runs"},
 		{"another field", `{"runs":[[2400,1199]],"extra":1}`, bad + ` holds the key "extra"; its one key is "runs"`},
 		{"a second value", `{"runs":[[2400,1199]]} {}`, bad + " holds more than one JSON value"},
-		{"cut short", `{"runs":[[2400,1199]`, bad + ": unexpected EOF"},
-		{"the object cut short", `{"runs":[[2400,1199]]`, bad + ": unexpected end of JSON input"},
+		// Go's versions word a decoder's errors differently (1.25.0 "unexpected EOF" where 1.27.0
+		// says "unexpected end of JSON input"), so these assert the instrument's own words.
+		{"empty", ``, bad + " is cut short or not valid JSON"},
+		{"cut short", `{"runs":[[2400,1199]`, bad + " is cut short or not valid JSON"},
+		{"the object cut short", `{"runs":[[2400,1199]]`, bad + " is cut short or not valid JSON"},
+		{"a syntax error", `{"runs":[[2400,,1199]]}`, bad + " is cut short or not valid JSON"},
+		{"a syntax error at the end", `{"runs":[[2400,1199]]x`, bad + " is cut short or not valid JSON"},
+		{"runs not a list", `{"runs":5}`, bad + `: its "runs" is not a list`},
 		{"not an object", `[[2400,1199]]`, bad + " is not a JSON object"},
 		// Sol's probes on PR #291, round 2: encoding/json keeps the last of two keys and takes
 		// any case, so each of these read PASS on 330cce2a.
