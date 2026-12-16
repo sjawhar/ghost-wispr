@@ -1832,7 +1832,12 @@ provider with its key.
    - `barge`: 4 s after its answer's first loud frame, the command plays `interrupt.wav`
      ("Wait, stop.", with no wake word), and the next question waits 5 s with no loud frame
      after that. A directory with a `barge` question and no `interrupt.wav` is refused (exit 2);
-     `interrupt.wav` is never asked.
+     `interrupt.wav` is never asked. Ask for a list GPT-Live speaks itself: "Wispr, name fifteen
+     different kinds of tea, one after another." Only the words before the interrupt are its
+     answer's. In the run of 2026-12-16, 23 of 25 `barge` questions that asked for a long
+     account ("Tell me the history of jazz music.") got an acknowledgement ("Sure, I'll keep it
+     concise.") and a search; `interrupt.wav` came in the silence after the acknowledgement,
+     before the answer, and the 25 gave 99 measured words, 0 to 2 in most.
 
    Only a word that occurs once in its session is measured (step 4), so ask for answers whose
    words do not repeat, each question about a different thing, and never the same question
@@ -1859,23 +1864,27 @@ provider with its key.
    expires, and its close, with why; each search's start and end; the context window's
    `usage_ratio`; and each notice and error), Deepgram's answers (`deepgram-regions.json`), each
    measured word's window (`windows.jsonl`), the run's check that GPT-Live's adapter counted the
-   stream as the command did (`adapter-clock.json`) and why the run stopped before its questions
-   were done, if it did (`run-end.json`, marked final only once its last status read and
-   interrupt check are over, after the transcription), and deletes them at the end unless
-   `-keep` is given.
+   stream as the command did (`adapter-clock.json`), how many samples each delta of the stream
+   held (`deltas.json`: GPT-Live's deltas are 100 ms, but at times one is not, as three in the
+   run of 2026-12-16) and why the run stopped before its questions were done, if it did
+   (`run-end.json`, marked final only once its last status read and interrupt check are over,
+   after the transcription), and deletes them at the end unless `-keep` is given. The report's
+   `primary stream` line names the deltas that were not 100 ms.
 
    GPT-Live can stop answering a session without closing it: the D23 run of 2026-12-15 went
-   silent 3,305 s into its stream, with no error and no close. When three questions in a row get
-   no answer within 30 s, the last three of `-once` included, GPT-Live closes the session, or its
-   primary stream stops (a stream that brings nothing for 30 s while an answer waits on it), the
-   session ends. If it answered a question, the command closes it, opens a new GPT-Live session
-   and asks again from the first question the old one left unanswered. A web question whose
-   search timed out ends its session too, and the new one asks from the question after it. It
-   keeps each new session's files, all but `run-end.json`, in `session-2`, `session-3` and on
-   under `-out`, and in `run-end.json` why each session ended (`reopened`) and how many
-   questions each asked (`asked`). A session that answered no question stops the run early,
-   UNKNOWN, as the recorder leaving pause does, during a session or the transcription; Ctrl-C
-   stops it too.
+   silent 3,305 s into its stream, with no error and no close. When three questions in a row
+   get no answer within 30 s, the last three of `-once` included, GPT-Live closes the session,
+   its connection is lost (twice in the run of 2026-12-16, 23 and 32 minutes into a session,
+   with no `session.closed`), or its primary stream stops (a stream that brings nothing for
+   30 s while an answer waits on it), the session ends. If it answered a question, the command
+   closes it, opens a new GPT-Live session and asks again from the first question the old one
+   left unanswered. A web question whose search timed out ends its session too, and the new one
+   asks from the question after it. It keeps each new session's files, all but `run-end.json`,
+   in `session-2`, `session-3` and on under `-out`, and in `run-end.json` why each session ended
+   (`reopened`, with how a lost connection closed: "the session ended (gptlive: Live connection
+   ended: websocket: close 1006 (abnormal closure))") and how many questions each asked
+   (`asked`). A session that answered no question stops the run early, UNKNOWN, as the recorder
+   leaving pause does, during a session or the transcription; Ctrl-C stops it too.
 3. Score a kept run again, with the same `systemd-run` line and this command in place of the
    last line:
 
@@ -1883,8 +1892,10 @@ provider with its key.
    /opt/ghost-wispr/ghost-wispr measure gptlive-timeline -score "$HOME/gptlive-run/keep"
    ```
 
-   `-score` opens no session, reads no `/api/status` and needs no paused recorder. It reads the
-   kept files, of the run's directory and of each `session-2` and on under it, as many as
+   `-score` opens no session, reads no `/api/status` and needs no paused recorder. It cuts each
+   `primary.pcm` into the deltas `deltas.json` gives (100 ms each in a run kept before it), and a
+   fragment that did not arrive at a delta's start makes the run UNKNOWN. It reads the kept
+   files, of the run's directory and of each `session-2` and on under it, as many as
    `run-end.json` names; asks Deepgram only for what each `deepgram-regions.json` does not hold
    (it writes the file then) and for control (b); prints the same report and verdict; and writes
    each `windows.jsonl` again. It keeps what the live run saw that the kept files cannot show: a
@@ -1985,14 +1996,17 @@ Post the report on dispatch://INFRA-7459.
 The delivery change does not merge before this run passes, on the release that carries this
 command (D23). Outside meetings:
 
-1. Make 195 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 40 `back`
-   (each right after a `list` question, asking for six more different items of its kind) and 25
-   `barge`, interleaved in a fixed order of names, and `interrupt.wav`. A `back` answer of six
-   new items gives about 5 measured words (the run of 2026-12-15 measured 480 words in its 50
-   `list` answers of twelve items): 40 of them about 190, and at least 100 even at half that
-   rate. At about 26 s a question they take about 5,000 s; each `web` question adds the time its
-   search takes (in the run of 2026-12-15, 10 of the 18 search answers that came began 8 to 37 s
-   after their question).
+1. Make 220 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 40 `back`
+   (each right after a `list` question, asking for six more different items of its kind) and 50
+   `barge` (each a list of a kind no other question names), interleaved in a fixed order of
+   names, and `interrupt.wav`. A `back` answer of six new items gives about 5 measured words
+   (the run of 2026-12-15 measured 480 words in its 50 `list` answers of twelve items): 40 of
+   them about 190, and at least 100 even at half that rate. A `barge` answer gives the words of
+   its first 4 s: the `list` answers of the runs of 2026-12-15 and 2026-12-16 held 2.3 to 4.4
+   measured words there (3.1 on the mean, per session): 50 of them about 155, and at least 114 at
+   the lowest session's rate. At about 26 s a question they take about 5,700 s; each `web`
+   question adds the time its search takes (in the run of 2026-12-15, 10 of the 18 search
+   answers that came began 8 to 37 s after their question).
 2. Run step 2's command, with `-once -keep -out "$HOME/gptlive-run/keep"`, as a transient user
    unit so that it outlives the SSH session.
 3. The run counts only when its stream is at least 3,600 s (`primary.pcm`'s bytes / 48,000, of
