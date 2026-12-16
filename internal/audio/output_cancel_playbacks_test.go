@@ -197,10 +197,10 @@ func TestCancelPlaybacksTakesBackWhatTheDeviceHolds(t *testing.T) {
 // TestCancelPlaybacksDropsAudioWaitingForReplay fails if a cut playback's
 // audio in a replay under way is written again: a Cancel of the chime took
 // back 8 frames, and the stream holds the replay's first write, so the
-// voice's part of the other 7 waits to be written. 100 ms of voice and 10
-// ms of chime are queued before the stream opens; the stream holds its 12th
-// write, when it has taken all the voice's frames, and gives back 8 frames
-// at its first Drop.
+// voice's part of the other 7 waits to be written. 100 ms of voice and of
+// chime are queued before the stream opens (replayFixture); the stream
+// holds its 12th write, when it has taken all the voice's frames, and gives
+// back 8 frames at its first Drop.
 func TestCancelPlaybacksDropsAudioWaitingForReplay(t *testing.T) {
 	holds := map[int]*hold{12: newHold(), 13: newHold()}
 	s, out := newCutOutput(t, holds, nil, []int{8 * 480})
@@ -208,6 +208,9 @@ func TestCancelPlaybacksDropsAudioWaitingForReplay(t *testing.T) {
 	out.Cancel(InputChime)
 	holds[12].release()
 	s.reach(t, holds[13].reached, "the replay's first write")
+	if s.dropCount() == 0 {
+		t.Fatal("control: the chime's Cancel took nothing back: write 13 is no replay")
+	}
 	out.CancelPlaybacks(voice)
 	holds[13].release()
 	s.waitWrites(t, 20)
@@ -236,14 +239,19 @@ func TestCancelPlaybacksDropsAudioATakeBackGivesBack(t *testing.T) {
 	}
 }
 
-// replayFixture queues 100 ms of voice at 1000 and 10 ms of chime before
+// replayFixture queues 100 ms of voice at 1000 and 100 ms of chime before
 // the stream opens, opens it, and waits until the stream holds its 12th
 // write, when it has taken all the voice's frames. It returns the voice.
+// The chime's audio reaches into the history the held write's frame keeps,
+// so its speech cannot end before the test's Cancel of the chime, which
+// takes the device's audio back, however late the mixer reaches that frame:
+// with 10 ms of chime, a mixer that reached it 100 ms after the chime went
+// quiet ended the speech, and the Cancel took nothing back.
 func replayFixture(t *testing.T, s *cutStream, out *Output) *Playback {
 	t.Helper()
 	voice, chime := out.Begin(InputVoice, "voice"), out.Begin(InputChime, "chime")
 	writeAll(t, voice, constant(48000, 100*time.Millisecond, 1000), mono48k)
-	writeAll(t, chime, constant(48000, 10*time.Millisecond, 1000), mono48k)
+	writeAll(t, chime, constant(48000, 100*time.Millisecond, 1000), mono48k)
 	s.open()
 	s.reach(t, s.holds[12].reached, "its 12th write")
 	return voice
