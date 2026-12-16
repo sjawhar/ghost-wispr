@@ -1925,7 +1925,7 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 	}
 	o.startStream(hist, n)
 	var idleSince time.Time
-	p := pacer{anchor: time.Now()}
+	var p pacer
 	// quiet is how many frames of silence the stream has been given since
 	// the last audio: once it holds no more than that, it plays only silence.
 	quiet := 0
@@ -1977,6 +1977,7 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 			return nil
 		}
 		began := time.Now()
+		p.begin(began)
 		err := writeFrame(stream, frame)
 		if err != nil {
 			return fmt.Errorf("write speaker stream: %w", err)
@@ -2122,7 +2123,9 @@ func (o *Output) replayed(back, off, end int, now time.Time, nowMono int64) {
 
 // pacer keeps the mixer to real time on a stream that never makes a write
 // wait, as ALSA's null PCM: it holds a write back once the stream time
-// written since anchor runs more than outputAhead ahead of the time passed.
+// written since anchor, the start of the stream's first write (begin), runs
+// more than outputAhead ahead of the time passed: the stream's time starts
+// with its first write, not with its open and the first frame's mixing.
 // A stream that makes writes wait keeps time itself: after a run of such
 // writes the pacer takes its clock as the anchor, so that a device whose
 // clock runs a little fast is never held back. One slow write, as when the
@@ -2131,6 +2134,13 @@ type pacer struct {
 	anchor  time.Time
 	written time.Duration
 	waited  int // writes in a row the stream made wait
+}
+
+// begin anchors the pacer at the start of the stream's first write, at.
+func (p *pacer) begin(at time.Time) {
+	if p.anchor.IsZero() {
+		p.anchor = at
+	}
 }
 
 // pacerWaits is how many writes in a row a stream must make wait, by half a
