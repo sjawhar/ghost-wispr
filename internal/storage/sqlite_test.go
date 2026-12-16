@@ -697,7 +697,7 @@ func TestRecoverStaleSessionsMarksRefinementNoAudio(t *testing.T) {
 // with the clock ahead). A session with no raw recording ends at the restart.
 func TestRecoverStaleSessionsEndsASessionAtItsLastAudio(t *testing.T) {
 	runParallel(t)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	audioDir := t.TempDir()
 	started := time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)
 	lastAudio := started.Add(80*time.Minute + 30*time.Second + 123456789)
@@ -759,7 +759,7 @@ func TestRecoverStaleSessionsEndsASessionAtItsLastAudio(t *testing.T) {
 // restart too. A session that has ended is not changed by a later record.
 func TestRecoverStaleSessionsEndsASessionWhenItsEndClosedTheRecording(t *testing.T) {
 	runParallel(t)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	audioDir := t.TempDir()
 	started := time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)
 	closed := started.Add(42*time.Minute + 123456789)

@@ -127,7 +127,7 @@ func TestADeleteWorksOnADatabaseAnEarlierHeadOpened(t *testing.T) {
 // deleted as before.
 func TestTheAgeDeleteKeepsASessionWhoseOnlyAudioIsItsRawCapture(t *testing.T) {
 	runParallel(t)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	audioDir := t.TempDir()
 	const rawOnly, saved = "20261001100000", "20261001110000"
 	for _, id := range []string{rawOnly, saved} {

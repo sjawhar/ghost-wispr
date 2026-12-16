@@ -15,7 +15,7 @@ func TestOpeningStoreRestoresReservedRawEraseBeforeDeletingLeftovers(t *testing.
 	runParallel(t)
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "ghost-wispr.db")
-	store, err := openTestStore(dbPath)
+	store, err := NewSQLiteStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestOpeningStoreRestoresReservedRawEraseBeforeDeletingLeftovers(t *testing.
 		t.Fatal(err)
 	}
 
-	reopened, err := openTestStore(dbPath)
+	reopened, err := NewSQLiteStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestOpeningStoreFinishesReservedRawEraseAfterDeleteCommits(t *testing.T) {
 	runParallel(t)
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "ghost-wispr.db")
-	store, err := openTestStore(dbPath)
+	store, err := NewSQLiteStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestOpeningStoreFinishesReservedRawEraseAfterDeleteCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopened, err := openTestStore(dbPath)
+	reopened, err := NewSQLiteStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}

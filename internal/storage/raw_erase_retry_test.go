@@ -16,7 +16,7 @@ func TestOpeningStoreKeepsAReservationWhenRawRestoreFails(t *testing.T) {
 	runParallel(t)
 	audioDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "ghost-wispr.db")
-	store, err := openTestStore(dbPath)
+	store, err := NewSQLiteStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestOpeningStoreKeepsAReservationWhenRawRestoreFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopened, err := openTestStore(dbPath)
+	reopened, err := NewSQLiteStore(dbPath)
 	if err != nil {
 		t.Fatalf("opening after a failed raw restore = %v, want the app to start", err)
 	}
@@ -97,7 +97,7 @@ func TestDeleteSessionAllowsASourceWhoseMergeParentIsGone(t *testing.T) {
 func TestRuntimeOrphansSkipsReservedRawErase(t *testing.T) {
 	runParallel(t)
 	dir := t.TempDir()
-	store, err := openTestStore(filepath.Join(dir, "ghost-wispr.db"))
+	store, err := NewSQLiteStore(filepath.Join(dir, "ghost-wispr.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

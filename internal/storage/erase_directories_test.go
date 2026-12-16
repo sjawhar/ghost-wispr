@@ -38,7 +38,7 @@ func TestDeleteSessionReturnsTheAudioPathItDeleted(t *testing.T) {
 // went would then never be finished as the app starts.
 func TestDeleteSessionRecordsWhereItsRecordingsAreErasedFirst(t *testing.T) {
 	runParallel(t)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	started := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
 	end := func(id, audioPath string) {
 		t.Helper()
@@ -83,7 +83,7 @@ func TestDeleteSessionRecordsWhereItsRecordingsAreErasedFirst(t *testing.T) {
 // after a stop cuts off its erase, startup must find the hidden raw file.
 func TestDeleteSessionRecordsTheRawPCMsDirectoryFirst(t *testing.T) {
 	runParallel(t)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	started := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
 	audioDir, savedDir := t.TempDir(), t.TempDir()
 	raw := filepath.Join(audioDir, "raw.pcm")
@@ -117,7 +117,7 @@ func TestDeleteSessionRecordsTheRawPCMsDirectoryFirst(t *testing.T) {
 func TestRecordingDirectoriesListsWhereARelativeEntryPoints(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	started := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("left", started); err != nil {
 		t.Fatal(err)
@@ -143,7 +143,7 @@ func TestRecordingDirectoriesListsWhereARelativeEntryPoints(t *testing.T) {
 // recorded at all.
 func TestEraseDirectoriesAreForgottenOnlyWhereTheyWereCleaned(t *testing.T) {
 	runParallel(t)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	listed := func(dir string) bool {
 		t.Helper()
 		dirs, err := store.RecordingDirectories()
@@ -225,7 +225,7 @@ func eraseDirectoryRows(t *testing.T, store *SQLiteStore, dir string) int {
 // never finished once the disk is back.
 func TestAnEraseDirectoryOwedOnAnotherFileSystemIsKept(t *testing.T) {
 	runParallel(t)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	dir := t.TempDir()
 	if err := store.RecordEraseDirectory(dir); err != nil {
 		t.Fatal(err)
@@ -256,7 +256,7 @@ func TestAnEraseDirectoryOwedOnAnotherFileSystemIsKept(t *testing.T) {
 func TestEraseDirectoriesOfAnEarlierSchemaAreKeptAndKeyedByFileSystem(t *testing.T) {
 	runParallel(t)
 	path := filepath.Join(t.TempDir(), "erase.db")
-	store, err := openTestStore(path)
+	store, err := NewSQLiteStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestEraseDirectoriesOfAnEarlierSchemaAreKeptAndKeyedByFileSystem(t *testing
 		t.Fatal(err)
 	}
 
-	store, err = openTestStore(path)
+	store, err = NewSQLiteStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +300,7 @@ func TestEraseDirectoriesOfAnEarlierSchemaAreKeptAndKeyedByFileSystem(t *testing
 func TestEraseDirectoriesAreRecordedAsAbsolutePaths(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	if err := os.Mkdir("audio", 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func TestAnEarlierBuildsRelativeEraseDirectoryIsMadeAbsolute(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "erase.db")
-	store, err := openTestStore(path)
+	store, err := NewSQLiteStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +350,7 @@ func TestAnEarlierBuildsRelativeEraseDirectoryIsMadeAbsolute(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = openTestStore(path)
+	store, err = NewSQLiteStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}

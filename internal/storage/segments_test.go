@@ -304,7 +304,7 @@ func TestOpeningStoreDiscardsUnattributableLegacyLiveEvents(t *testing.T) {
 
 func TestPendingSplicesReturnsOnlyRecordingsAtTheirBeforeHash(t *testing.T) {
 	runParallel(t)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "pending-splice")
 	path := filepath.Join(t.TempDir(), "recording.mp3")
 	original := []byte("before splice")
@@ -349,7 +349,7 @@ func TestPendingSplicesReturnsOnlyRecordingsAtTheirBeforeHash(t *testing.T) {
 // hashes only the path recorded before the directory changed.
 func TestPendingSplicesChecksTheRecordingWhereReadersResolveIt(t *testing.T) {
 	runParallel(t)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "moved-splice")
 	oldPath := filepath.Join(t.TempDir(), "old", "recording.mp3")
 	audioDir := t.TempDir()
