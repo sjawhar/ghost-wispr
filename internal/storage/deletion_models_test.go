@@ -6,6 +6,7 @@ import "testing"
 // provenance-carrying occurrence clears the model that produced the retained
 // refined words. The summary is cleared because it may repeat the deletion.
 func TestDeleteRefinedSegmentKeepsTheRefinementModel(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	segment := nestedMerge(t, store)
 	for _, id := range []string{"m2", "m1"} {
@@ -34,6 +35,7 @@ func TestDeleteRefinedSegmentKeepsTheRefinementModel(t *testing.T) {
 // merged into it: the summary that named the speakers is cleared, and the
 // names it read from the transcript can come from the deleted words.
 func TestDeleteSegmentClearsTheSpeakerNames(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	segmentID := nestedMerge(t, store)
 	for _, id := range []string{"m2", "m1"} {

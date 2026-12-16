@@ -7,7 +7,8 @@ import (
 )
 
 func TestDeleteRefinedBatchOnlyFiller(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "filler.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "filler.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +44,8 @@ func TestDeleteRefinedBatchOnlyFiller(t *testing.T) {
 }
 
 func TestDeleteRefinedRepeatedFillerKeepsOtherOccurrence(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "repeat.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "repeat.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

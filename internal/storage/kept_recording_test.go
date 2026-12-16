@@ -11,6 +11,7 @@ import (
 // session goes back to sync in its folder so Drive gets the recording. A
 // sync state other than synced is left as it is.
 func TestRecordKeptRecording(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const synced, remoteDeleted = "20261106140930", "20261106140931"
 	for _, id := range []string{synced, remoteDeleted} {
@@ -53,6 +54,7 @@ func TestRecordKeptRecording(t *testing.T) {
 // without a recording: one under way, one that has a recording, one merged,
 // one whose audio GC removed to free space, or one that is gone.
 func TestRecordKeptRecordingRefusesOtherSessions(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)
 	const active, saved, removed, merged = "20261106100000", "20261106110000", "20261106120000", "20261106130000"
@@ -86,6 +88,7 @@ func TestRecordKeptRecordingRefusesOtherSessions(t *testing.T) {
 // A recording that cannot be put in place is not recorded: the session keeps
 // no recording, for the next pass to try again.
 func TestRecordKeptRecordingRecordsNothingWhenThePlaceFails(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106140930"
 	if err := store.CreateSession(id, time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)); err != nil {

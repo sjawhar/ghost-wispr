@@ -10,6 +10,7 @@ import (
 // model that timed it, falling back to the session's when it names none, or if
 // a "Delete text" records another model than its deleted words' own.
 func TestRefinedWordsKeepTheirModel(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("s", started); err != nil {
@@ -56,8 +57,9 @@ func TestRefinedWordsKeepTheirModel(t *testing.T) {
 // "Delete text" of it would then record no model, and its session could not
 // be refined again.
 func TestRefinedWordsFromBeforeModelsTakeTheirSessionsModel(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "upgrade.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +83,7 @@ func TestRefinedWordsFromBeforeModelsTakeTheirSessionsModel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}

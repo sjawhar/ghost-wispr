@@ -27,6 +27,7 @@ func syncedSessionInFolder(t *testing.T, store *SQLiteStore, id string) {
 // Drive about, so a change or a sync since is left as it is, and it reports
 // whether it marked.
 func TestMarkRemoteDeletedOnlyMarksASessionStillSyncedInThatFolder(t *testing.T) {
+	runParallel(t)
 	const id = "20261106090000"
 	t.Run("synced in that folder", func(t *testing.T) {
 		store := newTestSQLiteStore(t)
@@ -73,6 +74,7 @@ func TestMarkRemoteDeletedOnlyMarksASessionStillSyncedInThatFolder(t *testing.T)
 
 // The age policy lists no session whose Drive folder is in the trash or gone.
 func TestGetGCEligibleSessionsSkipsARemoteDeletedSession(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106090000"
 	syncedSessionInFolder(t, store, id)
@@ -94,6 +96,7 @@ func TestGetGCEligibleSessionsSkipsARemoteDeletedSession(t *testing.T) {
 }
 
 func TestCountUnverifiedSessionsSkipsARemoteDeletedSession(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106090100"
 	syncedSessionInFolder(t, store, id)
@@ -115,6 +118,7 @@ func TestCountUnverifiedSessionsSkipsARemoteDeletedSession(t *testing.T) {
 // audio here: one whose audio is gone holds no copy GC could free, so it is
 // not counted. A synced session is never counted.
 func TestCountUnitOnlySessionsCountsOnlyRemoteDeletedSessionsWithAudio(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const noAudio, withAudio, synced = "20261106090200", "20261106090300", "20261106090400"
 	syncedSessionInFolder(t, store, noAudio)
@@ -144,6 +148,7 @@ func TestCountUnitOnlySessionsCountsOnlyRemoteDeletedSessionsWithAudio(t *testin
 // only, and with sync off it stays uncounted. It also fails if the sweep no
 // longer lists the session, so the Drive replacement would not reach it.
 func TestDeleteSegmentKeepsARemoteDeletedSessionRemoteDeleted(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106090500"
 	segmentTestSession(t, store, id)

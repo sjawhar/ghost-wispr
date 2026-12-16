@@ -12,6 +12,7 @@ import (
 // so a long one stores its first words many seconds late. The control is a
 // segment stored a second after its words.
 func TestReview195UntimedBufferedQuestionIsErased(t *testing.T) {
+	runParallel(t)
 	for _, delay := range []time.Duration{time.Second, 11 * time.Second} {
 		t.Run(delay.String(), func(t *testing.T) {
 			store := newTestSQLiteStore(t)

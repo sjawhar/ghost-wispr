@@ -110,6 +110,7 @@ func assertSecretErased(t *testing.T, path string) {
 // takes again. The delete rebuilds the index in its transaction, as a segment
 // deletion does.
 func TestDeleteSessionErasesItsWordsFromTheSearchIndex(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store := openWithIndexedSecret(t, path, nil)
 	if _, err := store.DeleteSession("gone", t.TempDir()); err != nil {
@@ -123,6 +124,7 @@ func TestDeleteSessionErasesItsWordsFromTheSearchIndex(t *testing.T) {
 // the search index, the write-ahead log and the pre-migration backup, as
 // they do for a person's delete.
 func TestAgeDeleteErasesTheSessionFromTheIndexTheLogAndTheBackup(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store := openWithIndexedSecret(t, path, func(store *SQLiteStore, id string) {
 		syncTo(t, store, id, SyncStateSynced, "folder-"+id, 0, "")
@@ -141,6 +143,7 @@ func TestAgeDeleteErasesTheSessionFromTheIndexTheLogAndTheBackup(t *testing.T) {
 // it takes the pre-migration backup, so neither the database nor the backup
 // keeps them.
 func TestEveryStartErasesDeletedSessionsFromTheSearchIndex(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store := openWithIndexedSecret(t, path, func(store *SQLiteStore, id string) {
 		if err := store.StoreEvent(t.Context(), "summary_ready", `{"type":"summary_ready","session_id":"`+id+`","summary":"summary of `+id+`"}`); err != nil {

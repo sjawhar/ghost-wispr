@@ -6,6 +6,7 @@ import (
 )
 
 func TestSessionListsCarryRefinedRevision(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "list-session")
 	revision, _ := publishRefinedSegmentTestSession(t, store, "list-session", "recording.mp3", "recording-sha")
@@ -36,6 +37,7 @@ func TestSessionListsCarryRefinedRevision(t *testing.T) {
 }
 
 func TestSessionListsCarryRestoredAt(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
 	ended := started.Add(time.Minute)

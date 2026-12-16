@@ -662,7 +662,7 @@ func (s *SQLiteStore) PendingSplices(audioDir string) ([]DeletedSpan, error) {
 		return nil, fmt.Errorf("close deleted spans: %w", err)
 	}
 	for i := range complete {
-		if err := flushRecordingDirectory(complete[i].recording); err != nil {
+		if err := flushRecordingDirectory(s, complete[i].recording); err != nil {
 			return nil, err
 		}
 		if err := s.MarkSpliceComplete(&complete[i].span); err != nil {
@@ -676,9 +676,10 @@ func (s *SQLiteStore) PendingSplices(audioDir string) ([]DeletedSpan, error) {
 // rename that put the spliced recording there is on disk before the splice is
 // marked complete: after a power loss the mark must not stand beside the
 // unspliced recording, which the Drive replacement would upload as the clean
-// copy.
-var flushRecordingDirectory = func(recording string) error {
-	if err := syncFile(filepath.Dir(recording)); err != nil {
+// copy. It flushes nothing for a store that skips its flushes
+// (openSQLiteStore).
+var flushRecordingDirectory = func(s *SQLiteStore, recording string) error {
+	if err := s.syncFile(filepath.Dir(recording)); err != nil {
 		return fmt.Errorf("flush recording directory of %s: %w", recording, err)
 	}
 	return nil

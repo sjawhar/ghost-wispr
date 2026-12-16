@@ -10,7 +10,8 @@ import (
 )
 
 func TestPublishRefinementReplacesLiveSegmentsWithTimedWords(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +70,8 @@ func TestPublishRefinementReplacesLiveSegmentsWithTimedWords(t *testing.T) {
 }
 
 func TestDeleteRefinedSegmentTextDeletesOnlyTheSelectedRepeatedWords(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +143,8 @@ func TestDeleteRefinedSegmentTextDeletesOnlyTheSelectedRepeatedWords(t *testing.
 }
 
 func TestAudioCutShiftsLaterRefinedWords(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +197,8 @@ func TestAudioCutShiftsLaterRefinedWords(t *testing.T) {
 }
 
 func TestDeleteRefinedSegmentRefusesStaleRevision(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

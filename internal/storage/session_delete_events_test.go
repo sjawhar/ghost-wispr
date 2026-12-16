@@ -15,6 +15,7 @@ import (
 // pre-migration backup still held its summary. Slice 3's precheck then refused a new run with
 // "a copy of a phrase is already on the unit", whose own remedy is to delete that conversation.
 func TestDeleteSessionRemovesItsStoredEvents(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 16, 7, 50, 0, 0, time.UTC)
 	for _, id := range []string{"gone", "kept"} {
@@ -113,6 +114,7 @@ func storeSessionEvents(t *testing.T, store *SQLiteStore, ids ...string) {
 // TestDeleteSessionRemovesItsMergedSourcesStoredEvents: deleting a merged
 // conversation deletes the sessions merged into it, so their events go too.
 func TestDeleteSessionRemovesItsMergedSourcesStoredEvents(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 16, 7, 50, 0, 0, time.UTC)
 	recordedSession(t, store, "source", started, started.Add(time.Minute), map[float64]string{1: "source text"})
@@ -133,6 +135,7 @@ func TestDeleteSessionRemovesItsMergedSourcesStoredEvents(t *testing.T) {
 // age policy removes a session's rows; it removes the session's events with
 // them.
 func TestAgeDeleteRemovesTheDeletedSessionsStoredEvents(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedAndSynced(t, store, "20261106140000", "/audio/a.mp3", RefinementCompleted)
 	endedAndSynced(t, store, "20261106150000", "/audio/b.mp3", RefinementCompleted)
@@ -148,6 +151,7 @@ func TestAgeDeleteRemovesTheDeletedSessionsStoredEvents(t *testing.T) {
 // does, deleting a conversation overwrites the write-ahead log, whose older
 // frames still hold the rows and events it deleted.
 func TestDeleteSessionErasesItsTextFromTheWriteAheadLog(t *testing.T) {
+	runParallel(t)
 	const secret = "whole-conversation-delete-phrase-3b7f"
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store, err := NewSQLiteStore(path)
@@ -173,6 +177,7 @@ func TestDeleteSessionErasesItsTextFromTheWriteAheadLog(t *testing.T) {
 // deletion does: the backup is taken again when it has the database's
 // schema, and is scrubbed in place, keeping its schema, when it is older.
 func TestDeleteSessionErasesItFromThePreMigrationBackup(t *testing.T) {
+	runParallel(t)
 	const kept = "kept-conversation-event-5e21"
 	for _, olderSchema := range []bool{false, true} {
 		name := "same schema"
@@ -251,6 +256,7 @@ func TestDeleteSessionErasesItFromThePreMigrationBackup(t *testing.T) {
 // write-ahead log. Events of a session that exists, and events that name no
 // session, stay.
 func TestEveryStartRemovesEventsOfSessionsThatNoLongerExist(t *testing.T) {
+	runParallel(t)
 	const secret = "orphaned-event-phrase-0c4d"
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store, err := NewSQLiteStore(path)
@@ -317,6 +323,7 @@ func TestEveryStartRemovesEventsOfSessionsThatNoLongerExist(t *testing.T) {
 // summary in it. An event of a session that exists, and an event that names
 // no session (or that is not JSON), are stored.
 func TestStoreEventKeepsNoEventOfASessionThatIsGone(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedWith(t, store, "kept", "/audio/kept.mp3", RefinementCompleted)
 	for _, payload := range []string{

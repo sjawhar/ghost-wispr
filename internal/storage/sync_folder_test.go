@@ -9,6 +9,7 @@ import (
 // after a segment deletion started and records it without adding it to the
 // deletion's replacement ledger.
 func TestRecordSyncFolderOwesAPendingDeletion(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "folder-after-delete")
 	segments, err := store.GetSegments("folder-after-delete")

@@ -14,6 +14,7 @@ import (
 // not exist, so a database that held an earlier body of it kept that body for
 // good. Opening the store makes it again.
 func TestOpeningTheStoreReplacesAnEarlierDocumentsTrigger(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store := newStoreAt(t, path)
 	for _, stmt := range []string{
@@ -44,6 +45,7 @@ func TestOpeningTheStoreReplacesAnEarlierDocumentsTrigger(t *testing.T) {
 // that completes verifies it, and the store counts the sessions still
 // unverified.
 func TestUnverifiedDocumentsHoldOffTheAgePolicy(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id, audio = "20261001100000", "/audio/20261001100000.mp3"
 	started := time.Now().UTC().AddDate(0, 0, -40)

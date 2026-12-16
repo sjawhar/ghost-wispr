@@ -45,6 +45,7 @@ func voiceQuestionHeard(t *testing.T, store *SQLiteStore) []string {
 // does not read back as it was recorded, its absent first audio included, or
 // if --since's time does not keep only the questions asked at or after it.
 func TestAVoiceQuestionKeepsWhatWasAskedAndAnswered(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("s1", started); err != nil {
@@ -108,6 +109,7 @@ func TestAVoiceQuestionKeepsWhatWasAskedAndAnswered(t *testing.T) {
 // session the database holds, so no question outlives the session a delete
 // removed, and one of the outcomes the log knows.
 func TestAVoiceQuestionNeedsItsSessionAndAKnownOutcome(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	at := time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC)
 	if err := store.RecordVoiceQuestion(&VoiceQuestion{SessionID: "no-such-session", AskedAt: at, HeardFrom: at, HeardTo: at, Outcome: VoiceQuestionAnswered}); err == nil {
@@ -129,6 +131,7 @@ func TestAVoiceQuestionNeedsItsSessionAndAKnownOutcome(t *testing.T) {
 // TestReadingQuestionsOfADatabaseWithoutTheLogSaysSo fails if a database
 // from a build before the question log reads as one with no questions.
 func TestReadingQuestionsOfADatabaseWithoutTheLogSaysSo(t *testing.T) {
+	runParallel(t)
 	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "old.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -146,6 +149,7 @@ func TestReadingQuestionsOfADatabaseWithoutTheLogSaysSo(t *testing.T) {
 // session removes the questions of it and of the sessions merged into it,
 // and keeps another session's.
 func TestSessionDeleteRemovesVoiceQuestions(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC)
 	for i, id := range []string{"a", "b", "kept"} {
@@ -172,6 +176,7 @@ func TestSessionDeleteRemovesVoiceQuestions(t *testing.T) {
 // TestAgeDeleteRemovesItsVoiceQuestions: GC's age delete removes the deleted
 // session's questions with it.
 func TestAgeDeleteRemovesItsVoiceQuestions(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	audioDir := t.TempDir()
 	endedAndSynced(t, store, "old", filepath.Join(audioDir, "old.mp3"), RefinementCompleted)
@@ -193,6 +198,7 @@ func TestAgeDeleteRemovesItsVoiceQuestions(t *testing.T) {
 // the delete returns, the write-ahead log included, while a kept session's
 // question still is.
 func TestWALEraseCoversVoiceQuestions(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {
@@ -234,6 +240,7 @@ func TestWALEraseCoversVoiceQuestions(t *testing.T) {
 // segment's span on the wall clock, and keep a question heard in another
 // segment of the session.
 func TestSegmentDeleteErasesTheQuestionsHeardInIt(t *testing.T) {
+	runParallel(t)
 	for _, deletion := range []string{"text", "text and audio"} {
 		t.Run(deletion, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "voice.db")
@@ -273,6 +280,7 @@ func TestSegmentDeleteErasesTheQuestionsHeardInIt(t *testing.T) {
 // recording is erased, and one heard at the same offset into the merged
 // session's start is kept.
 func TestSegmentDeleteInAMergedSessionErasesByItsRecordingsTime(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("first", started); err != nil {
@@ -314,6 +322,7 @@ func TestSegmentDeleteInAMergedSessionErasesByItsRecordingsTime(t *testing.T) {
 // its words: a question heard in it is erased, and one heard a minute later
 // is kept.
 func TestUntimedSegmentDeleteErasesTheQuestionsHeardInIt(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("without-recording", started); err != nil {
@@ -355,8 +364,9 @@ func TestUntimedSegmentDeleteErasesTheQuestionsHeardInIt(t *testing.T) {
 // questions and its questions to agents behind; the next start deletes them
 // with what else it left.
 func TestADeleteMadeOutsideTheAppLeavesNoQuestion(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +401,7 @@ func TestADeleteMadeOutsideTheAppLeavesNoQuestion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}

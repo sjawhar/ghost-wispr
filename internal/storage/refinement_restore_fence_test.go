@@ -3,6 +3,7 @@ package storage
 import "testing"
 
 func TestRestoreAudioForRefinementFencesTheAudioPath(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedWith(t, store, "session", "before.mp3", RefinementNoAudio)
 

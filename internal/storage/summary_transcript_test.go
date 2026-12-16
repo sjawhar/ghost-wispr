@@ -14,6 +14,7 @@ import (
 // segments that are not the refined text: it is summarized from the refined
 // text, unlabelled, not from those segments.
 func TestASummaryReadsEachSegmentUnderItsSpeaker(t *testing.T) {
+	runParallel(t)
 	const labeled = "Speaker 0: before bridge\nSpeaker 1: private deletion token\nSpeaker 0: after bridge\n"
 	for _, tc := range []struct {
 		name          string

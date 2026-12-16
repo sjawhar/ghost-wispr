@@ -13,6 +13,7 @@ import (
 // a merged session leaves a source row with transcript text or leaves the
 // source raw recording out of the whole-file erase list.
 func TestDeleteSessionDeletesMergedSourcesAndReturnsTheirRawPCM(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
 	recordedSession(t, store, "source", started, started.Add(time.Minute), map[float64]string{1: "source text"})

@@ -120,6 +120,7 @@ func assertBackupOmits(t *testing.T, path, text string) {
 // words in the pre-migration backup when no migration ran at this start (the
 // backup then has the database's schema and is taken again).
 func TestADeletionRefreshesABackupOfTheSameSchema(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	openWithSecret(t, path)
 	deleteSecretFrom(t, path)
@@ -131,6 +132,7 @@ func TestADeletionRefreshesABackupOfTheSameSchema(t *testing.T) {
 // start, or if it replaces that backup (the only copy in the old schema, which
 // the previous build needs to start again) with the current database.
 func TestADeletionScrubsABackupOfAnOlderSchemaInPlace(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	openWithSecret(t, path)
 	// The previous build's schema lacks a column this version adds.
@@ -173,6 +175,7 @@ func TestADeletionScrubsABackupOfAnOlderSchemaInPlace(t *testing.T) {
 // scrubs in place: the database clears them with the summary that named the
 // speakers, and the names can come from the deleted words.
 func TestADeletionScrubsTheSpeakerNamesFromABackupOfAnOlderSchema(t *testing.T) {
+	runParallel(t)
 	const speaker = "speaker-named-in-deleted-words-41d9"
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	openWithSecret(t, path)
@@ -198,6 +201,7 @@ func TestADeletionScrubsTheSpeakerNamesFromABackupOfAnOlderSchema(t *testing.T) 
 }
 
 func TestARefinedFillerDeletionErasesAnOlderSchemaBackup(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	openWithSecret(t, path)
 	old, err := sql.Open("sqlite", path)
@@ -241,6 +245,7 @@ func TestARefinedFillerDeletionErasesAnOlderSchemaBackup(t *testing.T) {
 }
 
 func TestOlderSchemaBackupScrubsRefinedWords(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {

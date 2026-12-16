@@ -7,7 +7,8 @@ import (
 )
 
 func TestUntimedDeleteDoesNotLeaveFencedRefinementRunning(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "untimed-running.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "untimed-running.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -41,6 +41,7 @@ func claimTestSession(t *testing.T, store *SQLiteStore, id string) int {
 // store its result or its failure, or if a later claim reads the same
 // attempt as an earlier one.
 func TestABatchClaimAppliesOnlyWhileItIsTheSummaryAttempt(t *testing.T) {
+	runParallel(t)
 	newer := map[string]func(*SQLiteStore, string, int) error{
 		"an online summary": func(s *SQLiteStore, id string, _ int) error {
 			if _, err := s.RecoverInterruptedSummaries(); err != nil {
@@ -123,6 +124,7 @@ func TestABatchClaimAppliesOnlyWhileItIsTheSummaryAttempt(t *testing.T) {
 // SummaryBatchSessions), or if a job this unit has no record of is not
 // ErrUnknownSummaryBatch.
 func TestABatchKeepsTheAttemptItClaimed(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	generation := claimTestSession(t, store, "s")
 	attempt, err := store.StartBatchSummary("s")
@@ -150,8 +152,9 @@ func TestABatchKeepsTheAttemptItClaimed(t *testing.T) {
 // does not apply while no summary started since, or still applies once one
 // did.
 func TestAClaimRecordedBeforeAttemptsWereKeptAppliesUntilTheNextStart(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "claims.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +177,7 @@ func TestAClaimRecordedBeforeAttemptsWereKeptAppliesUntilTheNextStart(t *testing
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}

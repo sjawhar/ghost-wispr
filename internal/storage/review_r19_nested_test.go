@@ -11,7 +11,8 @@ import (
 const reviewR19Secret = "november deletion target"
 
 func TestReviewR19NestedUntimedDeleteKeepsRepeatedPhrase(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "d.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "d.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +59,8 @@ func TestReviewR19NestedUntimedDeleteKeepsRepeatedPhrase(t *testing.T) {
 }
 
 func TestReviewR19NestedUntimedDeleteKeepsAllOtherText(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "n.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "n.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +119,7 @@ func TestReviewR19NestedUntimedDeleteKeepsAllOtherText(t *testing.T) {
 // no recording, or a source outside the merge, refuses the deletion rather
 // than rebuilding the holder without that row.
 func TestReviewR19NestedUntimedDeleteRefusesUncreditableHolderRow(t *testing.T) {
+	runParallel(t)
 	for name, provenance := range map[string]string{
 		"no source":      `source_session_id = '', recording_path = ''`,
 		"unknown source": `source_session_id = 'gone', recording_path = ''`,
@@ -189,7 +192,8 @@ func reviewR19RefusesUncreditableHolderRow(t *testing.T, provenance string) {
 // merging m1 into m2 marks n's rows untimed a second time. They keep n as
 // their source: deleting one scrubs n itself, not only m1.
 func TestNestedUntimedDeleteScrubsTheInnerSourceItself(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "inner-untimed.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "inner-untimed.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

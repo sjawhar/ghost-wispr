@@ -58,7 +58,7 @@ func (s *SQLiteStore) eraseFromBackup(scrub func(backup *sql.DB) error) error {
 		if err := backup.Close(); err != nil {
 			return fmt.Errorf("close backup: %w", err)
 		}
-		return createPreMigrationBackup(s.db, s.path)
+		return s.createPreMigrationBackup()
 	}
 	scrubErr := scrub(backup)
 	if err := backup.Close(); err != nil && scrubErr == nil {

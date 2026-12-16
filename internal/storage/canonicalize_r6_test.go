@@ -6,6 +6,7 @@ import (
 )
 
 func TestR6CanonicalizePairsItsTranscriptWithItsGeneration(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "s")
 	revision, segs := publishRefinedSegmentTestSession(t, store, "s", "recording.mp3", "b")

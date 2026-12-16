@@ -7,8 +7,9 @@ import (
 )
 
 func TestReplyAnnouncementClaimIsDurableAndAtomic(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +46,7 @@ func TestReplyAnnouncementClaimIsDurableAndAtomic(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,6 +61,7 @@ func TestReplyAnnouncementClaimIsDurableAndAtomic(t *testing.T) {
 }
 
 func TestReplyAnnouncementClaimRefusesEndedOrErasedSessions(t *testing.T) {
+	runParallel(t)
 	for _, deleted := range []bool{false, true} {
 		name := "ended"
 		if deleted {
@@ -84,8 +86,9 @@ func TestReplyAnnouncementClaimRefusesEndedOrErasedSessions(t *testing.T) {
 }
 
 func TestAnnouncementColumnMigratesLegacyRows(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +100,7 @@ func TestAnnouncementColumnMigratesLegacyRows(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,6 +115,7 @@ func TestAnnouncementColumnMigratesLegacyRows(t *testing.T) {
 }
 
 func TestAnnouncementClaimRespectsErasureOfLegacyDuplicate(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	recordSessions(t, store, "old", "new")
 	id := addVoiceItem(t, store, VoiceItem{SessionID: "old", At: recordStarted, Kind: "reply", EventID: "event", Held: true})

@@ -53,6 +53,7 @@ func claimResume(t *testing.T, store *SQLiteStore, id string) bool {
 // exhausted, and offers it to nothing but a person's Retry; a Retry, which
 // claims the refinement, ends that.
 func TestAnAutomaticRefinementRetryIsClaimedOnceAcrossRestarts(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "restart.db")
 	store := newStoreAt(t, path)
 	endedWith(t, store, "20261120080131", "/audio/a.mp3", RefinementRunning)
@@ -94,6 +95,7 @@ func TestAnAutomaticRefinementRetryIsClaimedOnceAcrossRestarts(t *testing.T) {
 // start reaches a refinement's automatic retry loses it: recovery marks the
 // refinement failed, and only what the store keeps says it is owed a retry.
 func TestAnUnstartedAutomaticRetrySurvivesAnotherStop(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "queue.db")
 	store := newStoreAt(t, path)
 	endedWith(t, store, "20261120080131", "/audio/a.mp3", RefinementRunning)
@@ -117,6 +119,7 @@ func TestAnUnstartedAutomaticRetrySurvivesAnotherStop(t *testing.T) {
 // is retried again or reported exhausted: neither once its end is recorded,
 // nor when the process stopped after the refinement completed and before that.
 func TestAFinishedAutomaticRetryOwesNothing(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedWith(t, store, "20261120080131", "/audio/a.mp3", RefinementRunning)
 	endedWith(t, store, "20261120081500", "/audio/b.mp3", RefinementRunning)
@@ -143,6 +146,7 @@ func TestAFinishedAutomaticRetryOwesNothing(t *testing.T) {
 // automatic retry runs a refinement a person's Retry has run since the stop,
 // or keeps owing it once it cannot run it.
 func TestAnAutomaticRetryIsNotClaimedOverAPersonsRetry(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedWith(t, store, "20261120080131", "/audio/a.mp3", RefinementRunning)
 	recoverRefinements(t, store)
@@ -163,6 +167,7 @@ func TestAnAutomaticRetryIsNotClaimedOverAPersonsRetry(t *testing.T) {
 // made while its retry is owed must end the retry the same way. The control
 // session, not deleted from, keeps its retry.
 func TestADeletionWhileARetryIsOwedCancelsIt(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedWith(t, store, "20261120080131", "/audio/a.mp3", RefinementRunning)
 	endedWith(t, store, "20261120081500", "/audio/b.mp3", RefinementRunning)
@@ -194,6 +199,7 @@ func TestADeletionWhileARetryIsOwedCancelsIt(t *testing.T) {
 // refinement becomes no_audio, and the Retry action restores the recording
 // from Drive and runs it.
 func TestAnOwedRetrySurvivesGC(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedAndSynced(t, store, "20261120080131", "/audio/a.mp3", RefinementRunning)
 	recoverRefinements(t, store)

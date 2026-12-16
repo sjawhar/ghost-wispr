@@ -9,6 +9,7 @@ import (
 )
 
 func TestDeleteRefinedSegmentClearsEveryTextStore(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "cross-store.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {

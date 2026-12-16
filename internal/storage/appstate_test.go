@@ -8,6 +8,7 @@ import (
 // TestAppStateRoundTrip fails if a pause value cannot be stored, overwritten,
 // or distinguished from an unset state.
 func TestAppStateRoundTrip(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	if value, ok, err := store.GetAppState(AppStateCapturePaused); err != nil || ok || value != "" {
@@ -29,8 +30,9 @@ func TestAppStateRoundTrip(t *testing.T) {
 
 // TestAppStateSurvivesReopen fails if the pause switch is kept only in memory.
 func TestAppStateSurvivesReopen(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "state.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -41,7 +43,7 @@ func TestAppStateSurvivesReopen(t *testing.T) {
 		t.Fatalf("close store: %v", err)
 	}
 
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatalf("reopen store: %v", err)
 	}

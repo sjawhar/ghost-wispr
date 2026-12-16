@@ -15,6 +15,7 @@ import (
 // capture time, so its erasure has no lower bound. The control's question was
 // heard after the session began. (Sol's review of #195 at 451690d6.)
 func TestSolFollowup195CapturedBeforeRecording(t *testing.T) {
+	runParallel(t)
 	for _, before := range []bool{false, true} {
 		name := "heard within the session control"
 		if before {

@@ -8,7 +8,8 @@ import (
 )
 
 func TestRevisionZeroDeleteTextRefusesTimedSegment(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "revision-zero.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "revision-zero.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

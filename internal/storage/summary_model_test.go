@@ -10,6 +10,7 @@ import (
 // puts the new model's name on the kept summary nor gives it a new summary
 // version that queues it for Envoy again.
 func TestAnEmptySummaryKeepsTheModelOfTheKeptSummary(t *testing.T) {
+	runParallel(t)
 	for _, run := range []struct {
 		name  string
 		start bool

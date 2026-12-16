@@ -10,6 +10,7 @@ import (
 // deleted segment Drive still holds can be merged: the merge would hide it
 // from the sync sweep before its Drive files are replaced.
 func TestMergeRefusesASourceThatOwesADriveReplacement(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
 	for i, id := range []string{"a", "b"} {
@@ -46,6 +47,7 @@ func TestMergeRefusesASourceThatOwesADriveReplacement(t *testing.T) {
 // while it owed a replacement (by an earlier version, before merges were
 // refused) is left out of the sync sweep, which reads ended sessions only.
 func TestAMergedSourceOwingADriveReplacementIsSwept(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("source", started); err != nil {
@@ -71,6 +73,7 @@ func TestAMergedSourceOwingADriveReplacementIsSwept(t *testing.T) {
 // (consent to delete covers discarded sessions too), or if the sweep reads a
 // session still recording.
 func TestEveryOwedSessionThatIsNotRecordingIsSwept(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
 	for i, id := range []string{"discarded", "recording"} {

@@ -13,8 +13,9 @@ import (
 // embed every such chunk again at the session's next index. A name in any
 // other form is left as it is.
 func TestAStoredEmbeddingsModelLosesItsOldVendorPrefix(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +34,7 @@ func TestAStoredEmbeddingsModelLosesItsOldVendorPrefix(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := NewSQLiteStore(path)
+	reopened, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}

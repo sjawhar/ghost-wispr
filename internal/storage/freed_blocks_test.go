@@ -87,6 +87,7 @@ func TestTheWriteAheadLogIsOverwrittenBeforeItIsTruncated(t *testing.T) {
 // backup again without overwriting the backup it replaces, which held the
 // deleted words, before the file system frees it.
 func TestARefreshedBackupZeroesTheBackupItReplaces(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	openWithSecret(t, path)
 	store := openStoreWithBackup(t, path)
@@ -100,6 +101,7 @@ func TestARefreshedBackupZeroesTheBackupItReplaces(t *testing.T) {
 // older-schema backup keeps a canonical transcript after every segment of
 // the affected session is removed.
 func TestABackupScrubRebuildsAFormattedCanonicalTranscript(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	openWithSecret(t, path)
 	old, err := sql.Open("sqlite", path)
@@ -188,6 +190,7 @@ func TestABackupScrubLeavesNoJournalHoldingTheWords(t *testing.T) {
 // stopped part way through erasing (.erasing-* beside the database) is left,
 // or removed without its bytes overwritten.
 func TestOpeningTheStoreFinishesALeftoverErasure(t *testing.T) {
+	runParallel(t)
 	dir := t.TempDir()
 	leftover := filepath.Join(dir, ".erasing-cut-off")
 	if err := os.WriteFile(leftover, []byte(backupSecret), 0o600); err != nil {

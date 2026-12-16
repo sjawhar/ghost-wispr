@@ -10,7 +10,8 @@ import (
 )
 
 func TestMergeRefinementKeepsAndDeletesAnUntimedSourceSegment(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "merge-untimed.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "merge-untimed.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +100,8 @@ func TestMergeRefinementKeepsAndDeletesAnUntimedSourceSegment(t *testing.T) {
 }
 
 func TestMergeFencesSourcesAndKeepsTheirSegmentsHidden(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "merge-fence.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "merge-fence.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,6 +161,7 @@ func TestMergeFencesSourcesAndKeepsTheirSegmentsHidden(t *testing.T) {
 }
 
 func TestMergeWithoutRecordingsIsNoAudio(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("source", started); err != nil {
@@ -180,6 +183,7 @@ func TestMergeWithoutRecordingsIsNoAudio(t *testing.T) {
 }
 
 func TestMergeCarriesAudioRemovalFromAGarbageCollectedSource(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("gc-removed", started); err != nil {
@@ -204,6 +208,7 @@ func TestMergeCarriesAudioRemovalFromAGarbageCollectedSource(t *testing.T) {
 }
 
 func TestLateRefinementPublicationAfterRemergeIsRefused(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
 	for i, id := range []string{"a", "b", "c"} {

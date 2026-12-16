@@ -13,6 +13,7 @@ import (
 // before the rate was kept reads as anything but 0, the rate its reader takes
 // as 16000 Hz; or if an unknown session is not refused.
 func TestASessionKeepsTheSampleRateOfItsRawRecording(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261118100000"
 	if err := store.CreateSession(id, time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)); err != nil {

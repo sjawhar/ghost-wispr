@@ -12,9 +12,10 @@ import (
 // if PendingSplices marks complete a splice whose spliced recording is in
 // place before the directory holding it is flushed: after a power loss the
 // mark could stand beside the unspliced recording, which the Drive
-// replacement would then upload as the clean copy.
+// replacement would then upload as the clean copy. Its store flushes, as the
+// app's does. It replaces flushRecordingDirectory, so it runs alone.
 func TestPendingSplicesFlushesTheDirectoryBeforeMarkingASpliceComplete(t *testing.T) {
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "spliced")
 	segments, err := store.GetSegments("spliced")
 	if err != nil {
@@ -34,7 +35,7 @@ func TestPendingSplicesFlushesTheDirectoryBeforeMarkingASpliceComplete(t *testin
 	original := flushRecordingDirectory
 	t.Cleanup(func() { flushRecordingDirectory = original })
 	flushed := 0
-	flushRecordingDirectory = func(path string) error {
+	flushRecordingDirectory = func(s *SQLiteStore, path string) error {
 		flushed++
 		if path != recording {
 			t.Errorf("flushed the directory of %s, want %s", path, recording)
@@ -42,7 +43,7 @@ func TestPendingSplicesFlushesTheDirectoryBeforeMarkingASpliceComplete(t *testin
 		if pending, err := store.HasPendingSplice("spliced"); err != nil || !pending {
 			t.Errorf("flushed the directory after the splice was marked complete (pending %v, %v)", pending, err)
 		}
-		return original(path)
+		return original(s, path)
 	}
 
 	pending, err := store.PendingSplices("")

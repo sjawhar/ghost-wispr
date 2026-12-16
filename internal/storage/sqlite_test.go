@@ -15,19 +15,39 @@ import (
 	"github.com/sjawhar/ghost-wispr/internal/transcribe"
 )
 
+// newTestSQLiteStore opens a store at a fresh path for a test of queries,
+// migrations or logic: it skips its flushes (openTestStore). A test of what
+// reaches the disk uses newFlushingTestSQLiteStore.
 func newTestSQLiteStore(t *testing.T) *SQLiteStore {
 	t.Helper()
+	return newStoreSkipping(t, filepath.Join(t.TempDir(), "test.db"), true)
+}
 
-	path := filepath.Join(t.TempDir(), "test.db")
-	store, err := NewSQLiteStore(path)
+// newFlushingTestSQLiteStore opens a store at a fresh path that flushes each
+// commit, and each file it writes, as the app's does: for a test of the
+// pragmas, durability, the backup, the write-ahead log or a flush.
+func newFlushingTestSQLiteStore(t *testing.T) *SQLiteStore {
+	t.Helper()
+	return newStoreSkipping(t, filepath.Join(t.TempDir(), "test.db"), false)
+}
+
+func newStoreSkipping(t *testing.T, path string, skip bool) *SQLiteStore {
+	t.Helper()
+	store, err := openSQLiteStore(path, skip)
 	if err != nil {
-		t.Fatalf("NewSQLiteStore failed: %v", err)
+		t.Fatalf("open the store: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = store.Close()
-	})
-
+	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+// openTestStore opens the store at path skipping its flushes, for a test of
+// queries, migrations or logic: a flush changes nothing the process reads
+// back, and opening a store flushes about 80 times, which a busy disk makes
+// take seconds. A test of what reaches the disk opens its store with
+// NewSQLiteStore, which flushes as the app's does.
+func openTestStore(path string) (*SQLiteStore, error) {
+	return openSQLiteStore(path, true)
 }
 
 func deleteAgeEligibleForTest(store *SQLiteStore, id, audioPath string) (bool, error) {
@@ -51,6 +71,7 @@ func setEnvoyPublishStatus(store *SQLiteStore, sessionID, status string) error {
 }
 
 func TestPreMigrationBackupCreated(t *testing.T) {
+	runParallel(t)
 	t.Helper()
 
 	tempDir := t.TempDir()
@@ -94,6 +115,7 @@ func TestPreMigrationBackupCreated(t *testing.T) {
 }
 
 func TestPreMigrationBackupCreatedEvenForFreshInstall(t *testing.T) {
+	runParallel(t)
 	t.Helper()
 
 	tempDir := t.TempDir()
@@ -129,6 +151,7 @@ func TestPreMigrationBackupCreatedEvenForFreshInstall(t *testing.T) {
 }
 
 func TestPreMigrationBackupOverwritesPrevious(t *testing.T) {
+	runParallel(t)
 	t.Helper()
 
 	tempDir := t.TempDir()
@@ -180,8 +203,12 @@ func TestPreMigrationBackupOverwritesPrevious(t *testing.T) {
 	_ = backupStore.Close()
 }
 
+// TestSQLitePragmas fails if a store the app opens is not in write-ahead log
+// mode, waits less than 5 s for a lock, or does not flush each commit to
+// disk (synchronous FULL, 2). Its store flushes, as the app's does.
 func TestSQLitePragmas(t *testing.T) {
-	store := newTestSQLiteStore(t)
+	runParallel(t)
+	store := newFlushingTestSQLiteStore(t)
 
 	var mode string
 	if err := store.DB().QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
@@ -200,7 +227,7 @@ func TestSQLitePragmas(t *testing.T) {
 	}
 
 	// Each commit is on disk once it returns (synchronous=FULL, 2): only a
-	// test binary that asks skips the flush (SkipFlushesForTests).
+	// test binary that asks skips the flush (openSQLiteStore).
 	var synchronous int
 	if err := store.DB().QueryRow("PRAGMA synchronous").Scan(&synchronous); err != nil {
 		t.Fatalf("PRAGMA synchronous failed: %v", err)
@@ -210,7 +237,31 @@ func TestSQLitePragmas(t *testing.T) {
 	}
 }
 
+// TestALogicTestsStoreSkipsItsFlushes fails if a store newTestSQLiteStore or
+// openTestStore opens flushes each commit (synchronous, 0 when off), or the
+// backup and the directories it writes: each test of queries, migrations or
+// logic would then flush about 80 times for each store it opens, which a
+// busy disk makes take seconds.
+func TestALogicTestsStoreSkipsItsFlushes(t *testing.T) {
+	runParallel(t)
+	opened, err := openTestStore(filepath.Join(t.TempDir(), "open.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+	for name, store := range map[string]*SQLiteStore{"newTestSQLiteStore": newTestSQLiteStore(t), "openTestStore": opened} {
+		var synchronous int
+		if err := store.DB().QueryRow("PRAGMA synchronous").Scan(&synchronous); err != nil {
+			t.Fatal(err)
+		}
+		if synchronous != 0 || !store.skipFlushes {
+			t.Errorf("%s's store: synchronous %d, skips its flushes: %t; want 0 and true", name, synchronous, store.skipFlushes)
+		}
+	}
+}
+
 func TestSQLiteCRUD(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	startedAt := time.Date(2026, 2, 26, 10, 0, 0, 0, time.UTC)
@@ -281,6 +332,7 @@ func TestSQLiteCRUD(t *testing.T) {
 }
 
 func TestUpdateSummaryWithPreset(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	startedAt := time.Date(2026, 2, 26, 10, 0, 0, 0, time.UTC)
@@ -304,6 +356,7 @@ func TestUpdateSummaryWithPreset(t *testing.T) {
 }
 
 func TestSummaryVersionIncrements(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "summary-version"
 	if err := store.CreateSession(sessionID, time.Date(2026, 11, 10, 12, 30, 45, 0, time.UTC)); err != nil {
@@ -425,8 +478,9 @@ func TestSummaryVersionIncrements(t *testing.T) {
 }
 
 func TestSummaryVersionMigratesExistingSessions(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "summary-version.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
@@ -456,7 +510,7 @@ func TestSummaryVersionMigratesExistingSessions(t *testing.T) {
 		t.Fatalf("close legacy database: %v", err)
 	}
 
-	migrated, err := NewSQLiteStore(path)
+	migrated, err := openTestStore(path)
 	if err != nil {
 		t.Fatalf("migrate legacy database: %v", err)
 	}
@@ -479,8 +533,9 @@ func TestSummaryVersionMigratesExistingSessions(t *testing.T) {
 }
 
 func TestOpeningStoreMovesRejectedEnvoyPublishToPending(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
@@ -494,7 +549,7 @@ func TestOpeningStoreMovesRejectedEnvoyPublishToPending(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	reopened, err := NewSQLiteStore(path)
+	reopened, err := openTestStore(path)
 	if err != nil {
 		t.Fatalf("reopen store: %v", err)
 	}
@@ -509,6 +564,7 @@ func TestOpeningStoreMovesRejectedEnvoyPublishToPending(t *testing.T) {
 }
 
 func TestSpeakerNames(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	startedAt := time.Date(2026, 3, 25, 10, 0, 0, 0, time.UTC)
@@ -549,6 +605,7 @@ func TestSpeakerNames(t *testing.T) {
 }
 
 func TestBatchRefinement_StoreStatusAndTranscript(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	startedAt := time.Date(2026, 3, 23, 9, 0, 0, 0, time.UTC)
@@ -589,6 +646,7 @@ func TestBatchRefinement_StoreStatusAndTranscript(t *testing.T) {
 // ends with the terminal refinement status no_audio instead of staying pending.
 // One that ends with its recording stays pending for batch refinement.
 func TestEndSessionWithoutRecordingMarksRefinementNoAudio(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)
 	for id, audioPath := range map[string]string{"20261106140930": "", "20261106140931": "/audio/20261106140931.wav"} {
@@ -615,6 +673,7 @@ func TestEndSessionWithoutRecordingMarksRefinementNoAudio(t *testing.T) {
 // A session left active by a restart is ended with no recording, so it is
 // marked no_audio too.
 func TestRecoverStaleSessionsMarksRefinementNoAudio(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	if err := store.CreateSession("20261106140930", time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)); err != nil {
 		t.Fatalf("CreateSession: %v", err)
@@ -637,6 +696,7 @@ func TestRecoverStaleSessionsMarksRefinementNoAudio(t *testing.T) {
 // written with the clock set back) and never after the restart (one written
 // with the clock ahead). A session with no raw recording ends at the restart.
 func TestRecoverStaleSessionsEndsASessionAtItsLastAudio(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	audioDir := t.TempDir()
 	started := time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)
@@ -698,6 +758,7 @@ func TestRecoverStaleSessionsEndsASessionAtItsLastAudio(t *testing.T) {
 // saved the raw recording away. The close is kept between the start and the
 // restart too. A session that has ended is not changed by a later record.
 func TestRecoverStaleSessionsEndsASessionWhenItsEndClosedTheRecording(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	audioDir := t.TempDir()
 	started := time.Date(2026, 11, 6, 14, 9, 30, 0, time.UTC)
@@ -746,8 +807,9 @@ func TestRecoverStaleSessionsEndsASessionWhenItsEndClosedTheRecording(t *testing
 // off pending when the store opens; sessions with a recording, still active,
 // or past pending are left alone.
 func TestOpeningTheStoreMarksEarlierSessionsWithoutRecordingNoAudio(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
@@ -805,6 +867,7 @@ func newStoreAt(t *testing.T, path string) *SQLiteStore {
 // whether disk pressure may remove its recording: ended, synced, and not
 // being refined. Any other sync state keeps the recording.
 func TestRecordings(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 6, 14, 0, 0, 0, time.UTC)
 	end := func(id string, at time.Duration, audioPath, syncState string) {
@@ -901,6 +964,7 @@ func expectAudio(t *testing.T, store *SQLiteStore, id, audioPath, removedAt, ref
 // left. A completed refinement stays completed. It returns the row as it was,
 // for RestoreAudio.
 func TestMarkAudioRemoved(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	removedAt := time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC)
 	marker := removedAt.Format(time.RFC3339Nano)
@@ -942,6 +1006,7 @@ func TestMarkAudioRemoved(t *testing.T) {
 // have this audio removed: its audio path is still the one GC listed, it is
 // ended, synced, and no refinement is reading it.
 func TestMarkAudioRemovedRefusesASessionThatChanged(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	removedAt := time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC)
 
@@ -980,6 +1045,7 @@ func TestMarkAudioRemovedRefusesASessionThatChanged(t *testing.T) {
 // marker and refinement included; with part of it, the session names what
 // is left, keeps the marker, and a refinement moved to no_audio goes back.
 func TestRestoreAudio(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	earlier := time.Date(2026, 11, 7, 8, 0, 0, 0, time.UTC)
 	removedAt := time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC)
@@ -1032,6 +1098,7 @@ func TestRestoreAudio(t *testing.T) {
 // refinement does not start. And GC takes nothing from a session whose
 // refinement is running.
 func TestClaimRefinement(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	removedAt := time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC)
 
@@ -1069,6 +1136,7 @@ func TestClaimRefinement(t *testing.T) {
 // so a running, failed or refused refinement never carries the name of a
 // model whose text is gone.
 func TestClaimRefinementClearsTheRefinementModel(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106140000"
 	endedWith(t, store, id, "/audio/a.mp3", RefinementPending)
@@ -1091,6 +1159,7 @@ func TestClaimRefinementClearsTheRefinementModel(t *testing.T) {
 // names the recording GC checked. A merged source is held because the merged
 // session owns its recording.
 func TestAgeDelete(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedAndSynced(t, store, "20261106140000", "/audio/a.mp3", RefinementCompleted)
 	if deleted, err := deleteAgeEligibleForTest(store, "20261106140000", "/audio/other.mp3"); err != nil || deleted {
@@ -1124,6 +1193,7 @@ func TestAgeDelete(t *testing.T) {
 // (its audio path, its summary, its transcript) leaves it as it was, for the
 // next sync.
 func TestMarkSynced(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedWith(t, store, "20261106140000", "/audio/a.mp3,/mnt/b.mp3", RefinementPending)
 	if err := store.UpdateSummaryAtGeneration("20261106140000", "", "The current summary.", SummaryCompleted, "default", "{}", "", 0); err != nil {
@@ -1168,6 +1238,7 @@ func TestMarkSynced(t *testing.T) {
 // RestoreAudio reopens a synced session whose recording returns to the row.
 // If the session changed after the mark, its pending sync state stays pending.
 func TestRestoreAudioReopensSyncedSessionAndLeavesPendingSessionPending(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	removedAt := time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC)
 	mark := func(id string) *AudioRemoval {
@@ -1206,6 +1277,7 @@ func TestRestoreAudioReopensSyncedSessionAndLeavesPendingSessionPending(t *testi
 // RestoreAudio refuses a session merged since the mark: a merged source names
 // no audio, its merged session has it.
 func TestRestoreAudioRefusesAMergedSource(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedAndSynced(t, store, "20261106140000", "/audio/a.mp3", RefinementPending)
 	removal, ok, err := store.MarkAudioRemoved("20261106140000", "/audio/a.mp3", "", false, time.Date(2026, 11, 7, 9, 30, 0, 0, time.UTC))
@@ -1230,6 +1302,7 @@ func TestRestoreAudioRefusesAMergedSource(t *testing.T) {
 // (RefinementResumes). A refinement in any other state is left as it is, and
 // owed nothing; a second recovery owes the same retries, not more.
 func TestRecoverStaleRefinements(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedWith(t, store, "20261106140200", "/audio/c.mp3", RefinementRunning)
 	endedWith(t, store, "20261106140000", "/audio/a.mp3", RefinementRunning)
@@ -1253,6 +1326,7 @@ func TestRecoverStaleRefinements(t *testing.T) {
 // cut down to one, which never reached Drive either. A session with one
 // recording of its own is untouched, and later opens change nothing.
 func TestOpeningTheStoreResyncsMergedSessionsOnce(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store := newStoreAt(t, path)
 	endedWith(t, store, "20261106140000-merged", "/audio/a.mp3,/audio/b.mp3", RefinementCompleted)
@@ -1314,6 +1388,7 @@ func TestOpeningTheStoreResyncsMergedSessionsOnce(t *testing.T) {
 }
 
 func TestSQLiteSummaryClaimIsIdempotent(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	claimed, err := store.ClaimSummaryRequest("s1", "hash-1")
@@ -1334,6 +1409,7 @@ func TestSQLiteSummaryClaimIsIdempotent(t *testing.T) {
 }
 
 func TestSyncStatusTracking(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "sync-test-1"
 	started := time.Date(2026, 3, 21, 10, 0, 0, 0, time.UTC)
@@ -1379,6 +1455,7 @@ func TestSyncStatusTracking(t *testing.T) {
 }
 
 func TestEnvoyPublishStatusTracking(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "envoy-test-1"
 	started := time.Date(2026, 3, 21, 10, 0, 0, 0, time.UTC)
@@ -1434,6 +1511,7 @@ func TestEnvoyPublishStatusTracking(t *testing.T) {
 }
 
 func TestEnvoyPublishStatusIsVersionAware(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "envoy-version"
 	started := time.Date(2026, 11, 10, 12, 30, 45, 0, time.UTC)
@@ -1464,6 +1542,7 @@ func TestEnvoyPublishStatusIsVersionAware(t *testing.T) {
 }
 
 func TestStartSummaryResetsEnvoyPublishStatus(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "envoy-reset-1"
 	started := time.Date(2026, 3, 21, 10, 0, 0, 0, time.UTC)
@@ -1495,6 +1574,7 @@ func TestStartSummaryResetsEnvoyPublishStatus(t *testing.T) {
 }
 
 func TestGetGCEligibleSessions(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	now := time.Now().UTC()
 	old := now.Add(-45 * 24 * time.Hour)
@@ -1565,6 +1645,7 @@ func summarizedSession(t *testing.T, store *SQLiteStore, id string, startedAt ti
 // older than the limit, so the age policy deleted every summarized session.
 // A limit longer than any session has existed returns none.
 func TestGetGCEligibleSessionsNeverWrapsTheAgeLimit(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	now := time.Now().UTC()
 	summarizedSession(t, store, "hour-old", now.Add(-time.Hour))
@@ -1588,6 +1669,7 @@ func TestGetGCEligibleSessionsNeverWrapsTheAgeLimit(t *testing.T) {
 // turns a negative limit into the default before it gets here; the store
 // treats one as no limit too.)
 func TestGetGCEligibleSessionsWithNoAgeLimitReturnsNone(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	summarizedSession(t, store, "20160101120000", time.Now().UTC().Add(-3650*24*time.Hour))
 
@@ -1606,6 +1688,7 @@ func TestGetGCEligibleSessionsWithNoAgeLimitReturnsNone(t *testing.T) {
 // retention runs from the restore: the GC pass after a restore must not
 // delete it again. It becomes old once the restore is.
 func TestGetGCEligibleSessionsMeasuresARestoredSessionFromItsRestore(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Now().UTC().Add(-400 * 24 * time.Hour).Truncate(time.Second)
 	ended := started.Add(time.Hour)
@@ -1650,6 +1733,7 @@ func TestGetGCEligibleSessionsMeasuresARestoredSessionFromItsRestore(t *testing.
 // each file has one session naming it: removing the merged session's audio
 // cannot leave a source naming a file that is gone.
 func TestMergeSessionsMovesTheRecordingsToTheMergedSession(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
 	for i, id := range []string{"20261106100000", "20261106101000"} {
@@ -1687,6 +1771,7 @@ func TestMergeSessionsMovesTheRecordingsToTheMergedSession(t *testing.T) {
 // the store opens, they give them up to the merged session, which names them
 // too.
 func TestOpeningTheStoreMovesRecordingsOffMergedSources(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store := newStoreAt(t, path)
 	started := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
@@ -1725,6 +1810,7 @@ func TestOpeningTheStoreMovesRecordingsOffMergedSources(t *testing.T) {
 }
 
 func TestDeleteSession(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "delete-test-1"
 	started := time.Now().UTC()
@@ -1765,6 +1851,7 @@ func TestDeleteSession(t *testing.T) {
 }
 
 func TestSQLiteConcurrentAccess(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	startedAt := time.Now().UTC()
@@ -1800,6 +1887,7 @@ func TestSQLiteConcurrentAccess(t *testing.T) {
 }
 
 func TestMergeSessions(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	startA := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
@@ -1875,6 +1963,7 @@ func TestMergeSessions(t *testing.T) {
 }
 
 func TestGetSessionsByDate_ExcludesMerged(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	base := time.Date(2026, 3, 5, 9, 0, 0, 0, time.UTC)
@@ -1907,6 +1996,7 @@ func TestGetSessionsByDate_ExcludesMerged(t *testing.T) {
 }
 
 func TestSyncStateMetadataAndRetryQuery(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "sync-state-retry-1"
 	started := time.Date(2026, 3, 23, 10, 0, 0, 0, time.UTC)
@@ -1948,6 +2038,7 @@ func TestSyncStateMetadataAndRetryQuery(t *testing.T) {
 }
 
 func TestRemoteDeletedIsSoftDelete(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "sync-state-remote-deleted-1"
 	started := time.Date(2026, 3, 23, 11, 0, 0, 0, time.UTC)
@@ -1978,6 +2069,7 @@ func TestRemoteDeletedIsSoftDelete(t *testing.T) {
 }
 
 func TestCanonicalize_FromRefinedTranscript(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "canon-refined-1"
 	started := time.Date(2026, 3, 23, 12, 0, 0, 0, time.UTC)
@@ -2031,6 +2123,7 @@ func TestCanonicalize_FromRefinedTranscript(t *testing.T) {
 }
 
 func TestCanonicalize_FallbackToStreaming(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "canon-streaming-1"
 	started := time.Date(2026, 3, 23, 13, 0, 0, 0, time.UTC)
@@ -2067,6 +2160,7 @@ func TestCanonicalize_FallbackToStreaming(t *testing.T) {
 }
 
 func TestCanonicalize_RefinementFailed_FallsBackToStreaming(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "canon-failed-1"
 	started := time.Date(2026, 3, 23, 14, 0, 0, 0, time.UTC)
@@ -2101,6 +2195,7 @@ func TestCanonicalize_RefinementFailed_FallsBackToStreaming(t *testing.T) {
 }
 
 func TestCanonicalize_RecanonicalizeAfterLateRefinement(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "canon-recanon-1"
 	started := time.Date(2026, 3, 23, 15, 0, 0, 0, time.UTC)
@@ -2148,6 +2243,7 @@ func TestCanonicalize_RecanonicalizeAfterLateRefinement(t *testing.T) {
 }
 
 func TestFTS5IndexAndTriggersAreCreated(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	var ftsSQL string
@@ -2175,6 +2271,7 @@ func TestFTS5IndexAndTriggersAreCreated(t *testing.T) {
 }
 
 func TestFTS5SearchReturnsRankedHighlightedResults(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	started := time.Date(2026, 3, 23, 16, 0, 0, 0, time.UTC)
@@ -2219,6 +2316,7 @@ func TestFTS5SearchReturnsRankedHighlightedResults(t *testing.T) {
 }
 
 func TestFTS5TriggersStayInSyncOnUpdateAndDelete(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	started := time.Date(2026, 3, 23, 17, 0, 0, 0, time.UTC)
@@ -2266,6 +2364,7 @@ func TestFTS5TriggersStayInSyncOnUpdateAndDelete(t *testing.T) {
 }
 
 func TestFTS5SearchEmptyQueryReturnsEmptyResults(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	results, err := store.Search("   ", SearchOptions{})
@@ -2278,6 +2377,7 @@ func TestFTS5SearchEmptyQueryReturnsEmptyResults(t *testing.T) {
 }
 
 func TestFTS5SearchEscapesSpecialCharacters(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	started := time.Date(2026, 3, 23, 18, 0, 0, 0, time.UTC)
@@ -2298,6 +2398,7 @@ func TestFTS5SearchEscapesSpecialCharacters(t *testing.T) {
 }
 
 func TestSearchWithDateFromFilter(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	// Create sessions with different dates
@@ -2328,6 +2429,7 @@ func TestSearchWithDateFromFilter(t *testing.T) {
 }
 
 func TestSearchWithDateToFilter(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	// Create sessions with different dates
@@ -2358,6 +2460,7 @@ func TestSearchWithDateToFilter(t *testing.T) {
 }
 
 func TestSearchWithPresetFilter(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	// Create sessions with different presets
@@ -2386,6 +2489,7 @@ func TestSearchWithPresetFilter(t *testing.T) {
 }
 
 func TestSearchWithMultipleFilters(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	// Create sessions with different dates and presets
@@ -2422,6 +2526,7 @@ func TestSearchWithMultipleFilters(t *testing.T) {
 }
 
 func TestSegmentsInTimeRange(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	startedAt := time.Date(2026, 3, 25, 10, 0, 0, 0, time.UTC)
@@ -2488,6 +2593,7 @@ func TestSegmentsInTimeRange(t *testing.T) {
 }
 
 func TestAggregateSessions(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	// Create sessions across different dates and presets
@@ -2613,6 +2719,7 @@ func TestAggregateSessions(t *testing.T) {
 }
 
 func TestStoreEmbedding(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "embed-test-1"
 	startedAt := time.Date(2026, 3, 25, 10, 0, 0, 0, time.UTC)
@@ -2667,6 +2774,7 @@ func TestStoreEmbedding(t *testing.T) {
 }
 
 func TestDeleteEmbeddings(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	sessionID := "embed-delete-1"
 	startedAt := time.Date(2026, 3, 25, 11, 0, 0, 0, time.UTC)
@@ -2708,6 +2816,7 @@ func TestDeleteEmbeddings(t *testing.T) {
 }
 
 func TestGetAllEmbeddings(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	// Create two sessions with embeddings
@@ -2748,6 +2857,7 @@ func TestGetAllEmbeddings(t *testing.T) {
 }
 
 func TestStoreEvent(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	// A session's event is stored only while the session exists.
 	if err := store.CreateSession("s1", time.Now()); err != nil {
@@ -2795,6 +2905,7 @@ func TestStoreEvent(t *testing.T) {
 }
 
 func TestPurgeOldEvents(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	// A session's event is stored only while the session exists.
 	for _, id := range []string{"s1", "s2"} {
@@ -2838,6 +2949,7 @@ func TestPurgeOldEvents(t *testing.T) {
 }
 
 func TestGetEventsSince_Pagination(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 
 	// Store 5 events
@@ -2891,6 +3003,7 @@ func TestGetEventsSince_Pagination(t *testing.T) {
 }
 
 func TestProviderModelsPersistWithSummaryAndRefinement(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "provider-models"
 	if err := store.CreateSession(id, time.Now().UTC()); err != nil {

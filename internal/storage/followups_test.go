@@ -11,6 +11,7 @@ import (
 // copy on disk until the next start. It is removed when the backup fails, and
 // the last backup stays as it was.
 func TestAFailedBackupLeavesNoUnfinishedCopy(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	first, err := NewSQLiteStore(path)
 	if err != nil {
@@ -48,8 +49,9 @@ func TestAFailedBackupLeavesNoUnfinishedCopy(t *testing.T) {
 // has since completed (then it goes), or summary_error already says why a
 // later attempt failed (then that stays); a sync's error stays where it is.
 func TestOldSummaryFailuresMoveOutOfTheSyncError(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -82,7 +84,7 @@ func TestOldSummaryFailuresMoveOutOfTheSyncError(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatalf("reopen store: %v", err)
 	}
@@ -115,6 +117,7 @@ func TestOldSummaryFailuresMoveOutOfTheSyncError(t *testing.T) {
 // retry count, and its next retry asks Drive again. Any other cut-off sync
 // still goes to a retry.
 func TestRecoveryPutsASyncClaimedFromRemoteDeletedBack(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const deleted, other = "20261106090000", "20261106100000"
 	syncedSessionInFolder(t, store, deleted)
@@ -166,8 +169,9 @@ func TestRecoveryPutsASyncClaimedFromRemoteDeletedBack(t *testing.T) {
 // synced with no sync state. It is stored SYNCED, and one an earlier version
 // restored gets SYNCED the first time this version opens the database.
 func TestARestoredSessionIsStoredSynced(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -192,7 +196,7 @@ func TestARestoredSessionIsStoredSynced(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	if store, err = NewSQLiteStore(path); err != nil {
+	if store, err = openTestStore(path); err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })

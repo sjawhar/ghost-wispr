@@ -28,6 +28,7 @@ func textSpan() TextDeletionSpan {
 // leaves a selected refined occurrence in a text store, or starts the audio
 // action's Drive replacement or splice work.
 func TestDeleteRefinedSegmentTextRemovesTextEverywhere(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "text-everywhere")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "text-everywhere", "recording.mp3", "recording-sha")
@@ -123,6 +124,7 @@ func TestDeleteRefinedSegmentTextRemovesTextEverywhere(t *testing.T) {
 // TestDeleteSegmentTextKeepsNoTextInTheSpanTable fails if the span a
 // "Delete text" deletion records holds any of the deleted words.
 func TestDeleteSegmentTextKeepsNoTextInTheSpanTable(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "span-columns")
 	segments, err := store.GetSegments("span-columns")
@@ -170,6 +172,7 @@ func TestDeleteSegmentTextKeepsNoTextInTheSpanTable(t *testing.T) {
 // open, or in the pre-migration backup, of either schema: the text-side
 // erasure is the audio action's.
 func TestDeleteSegmentTextErasesTheDatabaseFilesAndTheBackup(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name    string
 		migrate bool
@@ -210,6 +213,7 @@ func TestDeleteSegmentTextErasesTheDatabaseFilesAndTheBackup(t *testing.T) {
 // a merged refined session leaves the words in a merged source's row, search
 // index, embeddings or database files.
 func TestDeleteRefinedSegmentTextScrubsMergedSources(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "merged.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {
@@ -334,6 +338,7 @@ func mergedSessionWithSecretAfter(t *testing.T, store *SQLiteStore, beforeMerge 
 // refinement or summary started before "Delete text" can still store text
 // read before it.
 func TestDeleteRefinedSegmentTextFencesStaleRefinementAndSummary(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "text-fence")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "text-fence", "recording.mp3", "recording-sha")
@@ -360,6 +365,7 @@ func TestDeleteRefinedSegmentTextFencesStaleRefinementAndSummary(t *testing.T) {
 // deletions in that recording at their old times: a later refinement of the
 // cut recording would drop the wrong words and bring the deleted ones back.
 func TestASpliceMovesTheTextDeletionSpansAfterIt(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "text-then-audio")
 	segments, err := store.GetSegments("text-then-audio")
@@ -423,6 +429,7 @@ func TestASpliceMovesTheTextDeletionSpansAfterIt(t *testing.T) {
 // into, can still store the words it read: the scrub must move the source's
 // deletion generation as it moves the session's.
 func TestDeleteTextFencesMergedSourcesToo(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	claimedAt, claimed, err := 0, false, error(nil)
 	target := mergedSessionWithSecretAfter(t, store, func() {
@@ -450,6 +457,7 @@ func TestDeleteTextFencesMergedSourcesToo(t *testing.T) {
 // updated its Drive documents, is owed no update: nothing else syncs a merged
 // source, and its folder would keep the words.
 func TestASessionMergedBeforeItsDocumentsSyncedStillOwesThem(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "text-then-merge")
 	if _, err := store.DB().Exec(`UPDATE sessions SET gdrive_folder_id = 'folder', sync_status = ?, sync_state = ? WHERE id = 'text-then-merge'`, SyncSynced, SyncStateSynced); err != nil {
@@ -480,6 +488,7 @@ func TestASessionMergedBeforeItsDocumentsSyncedStillOwesThem(t *testing.T) {
 // lives on in the session it was merged into: a refinement there would bring
 // the words back.
 func TestDeletingTheSessionADeletionWasMadeInKeepsItsSpans(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "text-then-gone")
 	segments, err := store.GetSegments("text-then-gone")
@@ -507,6 +516,7 @@ func TestDeletingTheSessionADeletionWasMadeInKeepsItsSpans(t *testing.T) {
 // uploaded after a newer one, and only another refresh puts the current
 // documents back.
 func TestARefreshThatLostARaceIsOwedAgain(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "raced")
 	if cleared, err := store.ClearDriveDocumentsPending("raced", func(Session) bool { return false }); err != nil || cleared {
@@ -525,6 +535,7 @@ func TestARefreshThatLostARaceIsOwedAgain(t *testing.T) {
 // fails if a source whose Drive folder is recorded after a refined deletion
 // never has its changed documents refreshed.
 func TestDeleteRefinedTextKeepsAMergedSourcesDocumentsOwedBeforeItsFolderArrives(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
 	recordedSession(t, store, "source", started, started.Add(time.Minute), map[float64]string{1: "deleted"})

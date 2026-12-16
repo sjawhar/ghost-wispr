@@ -9,6 +9,7 @@ import (
 // An end must clear held results in its own transaction, even when the voice
 // loop has already closed or no loop exists during crash recovery.
 func TestSessionEndAndRecoveryClearHeldAtomically(t *testing.T) {
+	runParallel(t)
 	for _, mode := range []string{"end", "recovery"} {
 		t.Run(mode, func(t *testing.T) {
 			store := newTestSQLiteStore(t)
@@ -67,8 +68,9 @@ func TestSessionEndAndRecoveryClearHeldAtomically(t *testing.T) {
 }
 
 func TestUpgradeClearsHeldResultsOfAlreadyEndedSessions(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +84,7 @@ func TestUpgradeClearsHeldResultsOfAlreadyEndedSessions(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}

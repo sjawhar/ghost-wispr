@@ -51,6 +51,7 @@ func meetingIDs(t *testing.T, store *SQLiteStore, query string, limit int) []str
 }
 
 func TestPastMeetingsSearchesEndedSessions(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	day := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
 	for i, meeting := range []struct {
@@ -110,6 +111,7 @@ func TestPastMeetingsSearchesEndedSessions(t *testing.T) {
 }
 
 func TestAMeetingQueryMatchesEveryWordLiterally(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	day := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
 	endedMeeting(t, store, "near", "Office planning", "The new desk is near reception.", day)
@@ -135,6 +137,7 @@ func TestAMeetingQueryMatchesEveryWordLiterally(t *testing.T) {
 }
 
 func TestPastMeetingsAreNewestFirstByTime(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	day := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
 	for _, meeting := range []struct {
@@ -160,6 +163,7 @@ func TestPastMeetingsAreNewestFirstByTime(t *testing.T) {
 }
 
 func TestTranscriptKeepsTheLastTenMinutesAcrossASocketRotation(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	now := time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("meeting", now.Add(-20*time.Minute)); err != nil {

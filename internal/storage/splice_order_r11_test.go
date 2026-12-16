@@ -9,7 +9,8 @@ import (
 // TestR11SpliceQueriesUseInsertionOrder fails if optional fractional seconds
 // in RFC3339Nano reorder pending or completed splice rows.
 func TestR11SpliceQueriesUseInsertionOrder(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "splice-order.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "splice-order.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +56,8 @@ func TestR11SpliceQueriesUseInsertionOrder(t *testing.T) {
 // TestR12DriveReplacementInputUsesInsertionOrder fails if optional fractional
 // seconds make the replacement pick an older recording.
 func TestR12DriveReplacementInputUsesInsertionOrder(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "replacement-order.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "replacement-order.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +92,8 @@ func TestR12DriveReplacementInputUsesInsertionOrder(t *testing.T) {
 // TestR12OldestPendingSpliceUsesInsertionOrder fails if a text ordering picks
 // a later insertion as the oldest pending splice.
 func TestR12OldestPendingSpliceUsesInsertionOrder(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "oldest-order.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "oldest-order.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

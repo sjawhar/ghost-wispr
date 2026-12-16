@@ -9,6 +9,7 @@ import (
 )
 
 func TestUntimedDeleteOwesMergedSourceDriveDocuments(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "untimed-drive.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {

@@ -10,7 +10,8 @@ import (
 const nestedUntimedSecret = "nesteduntimedsecret"
 
 func TestNestedUntimedDeleteKeepsUnattributedSiblingText(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "nested-untimed-r19.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "nested-untimed-r19.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

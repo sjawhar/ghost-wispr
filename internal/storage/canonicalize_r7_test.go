@@ -12,6 +12,7 @@ import (
 // connection. The transaction must write before the delete can commit;
 // otherwise the stale canonical text would land after the delete.
 func TestR7CanonicalizeKeepsTheDeleteOutUntilItWrites(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "s")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "s", "recording.mp3", "b")

@@ -40,6 +40,7 @@ func syncedWith(t *testing.T, store *SQLiteStore, id, summary, folder string) {
 // statement, keeping its Drive folder, so the sweep updates its documents in
 // place. A write that changes none of that leaves it synced.
 func TestADocumentChangeSendsASyncedSessionBackToSync(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name   string
 		change func(t *testing.T, store *SQLiteStore, id string) error
@@ -126,6 +127,7 @@ func TestADocumentChangeSendsASyncedSessionBackToSync(t *testing.T) {
 // of its own; a change to its documents sends it to sync into the folder it
 // was restored from.
 func TestADocumentChangeSendsARestoredSessionBackToSync(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
 	ended := started.Add(time.Hour)
@@ -154,6 +156,7 @@ func TestADocumentChangeSendsARestoredSessionBackToSync(t *testing.T) {
 // failed or pending sync uploads them as they are when it runs, and one whose
 // Drive folder was deleted by hand is not synced again.
 func TestADocumentChangeLeavesASessionNotSyncedAsItIs(t *testing.T) {
+	runParallel(t)
 	for _, state := range []string{SyncStatePending, SyncStateRetryScheduled, SyncStateFailed, SyncStateRemoteDeleted} {
 		t.Run(state, func(t *testing.T) {
 			store := newTestSQLiteStore(t)

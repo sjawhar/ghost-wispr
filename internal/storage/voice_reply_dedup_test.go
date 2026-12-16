@@ -8,6 +8,7 @@ import (
 )
 
 func TestReplyEventIsUniqueAcrossRecordingSessions(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	recordSessions(t, store, "old", "new")
 	original := VoiceItem{SessionID: "old", At: recordStarted, Kind: "reply", EventID: "evt-one", Text: "first reply", Held: true}
@@ -28,6 +29,7 @@ func TestReplyEventIsUniqueAcrossRecordingSessions(t *testing.T) {
 }
 
 func TestConcurrentReplyEventsAreStoredOnce(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	recordSessions(t, store, "old", "new")
 	type result struct {
@@ -52,6 +54,7 @@ func TestConcurrentReplyEventsAreStoredOnce(t *testing.T) {
 }
 
 func TestDeletedReplyEventCannotBeStoredAgain(t *testing.T) {
+	runParallel(t)
 	for _, deletion := range []string{"session", "reply row"} {
 		t.Run(deletion, func(t *testing.T) {
 			store := newTestSQLiteStore(t)
@@ -86,8 +89,9 @@ func TestDeletedReplyEventCannotBeStoredAgain(t *testing.T) {
 }
 
 func TestReplyEventIndexMigratesFromSessionScopedIndex(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +108,7 @@ func TestReplyEventIndexMigratesFromSessionScopedIndex(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,8 +120,9 @@ func TestReplyEventIndexMigratesFromSessionScopedIndex(t *testing.T) {
 }
 
 func TestDeletedReplyEventStaysErasedAfterRestart(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +135,7 @@ func TestDeletedReplyEventStaysErasedAfterRestart(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +150,7 @@ func TestDeletedReplyEventStaysErasedAfterRestart(t *testing.T) {
 // Migration must retain both rows and their event IDs, but route a redelivery
 // to the first row. Deleting either row must tombstone the event.
 func TestReplyMigrationPreservesCrossSessionDuplicates(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		deleted string
 		session bool
@@ -155,7 +161,7 @@ func TestReplyMigrationPreservesCrossSessionDuplicates(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "voice.db")
-			store, err := NewSQLiteStore(path)
+			store, err := openTestStore(path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -186,7 +192,7 @@ func TestReplyMigrationPreservesCrossSessionDuplicates(t *testing.T) {
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
 			}
-			store, err = NewSQLiteStore(path)
+			store, err = openTestStore(path)
 			if err != nil {
 				t.Fatalf("open old database with legal duplicates: %v", err)
 			}
@@ -216,7 +222,7 @@ func TestReplyMigrationPreservesCrossSessionDuplicates(t *testing.T) {
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
 			}
-			store, err = NewSQLiteStore(path)
+			store, err = openTestStore(path)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -9,6 +9,7 @@ import (
 // connection, so refined deletion cannot commit until it ends. Canonicalize's
 // read and write sit inside one such transaction.
 func TestR7OpenTransactionExcludesRefinedDelete(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "s")
 	revision, segs := publishRefinedSegmentTestSession(t, store, "s", "recording.mp3", "b")

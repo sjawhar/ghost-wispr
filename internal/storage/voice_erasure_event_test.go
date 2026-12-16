@@ -6,6 +6,7 @@ import (
 )
 
 func TestSegmentErasureNotifiesAfterCommit(t *testing.T) {
+	runParallel(t)
 	for _, audio := range []bool{false, true} {
 		name := "text"
 		if audio {
@@ -49,6 +50,7 @@ func TestSegmentErasureNotifiesAfterCommit(t *testing.T) {
 }
 
 func TestUntimedErasureNotifiesMergedAndSourcePages(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	for _, id := range []string{"source", "other"} {
 		if err := store.CreateSession(id, recordStarted); err != nil {

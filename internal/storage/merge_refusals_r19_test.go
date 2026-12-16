@@ -55,6 +55,7 @@ func assertMergeRefusedUnchanged(t *testing.T, store *SQLiteStore, newID string,
 }
 
 func TestMergeSessionsRefusesASourceAlreadyMerged(t *testing.T) {
+	runParallel(t)
 	store, started := mergeRefusalStore(t, "a", "b", "c")
 	if err := store.MergeSessions("m", []string{"a", "b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
@@ -64,6 +65,7 @@ func TestMergeSessionsRefusesASourceAlreadyMerged(t *testing.T) {
 }
 
 func TestMergeSessionsRefusesADiscardedSource(t *testing.T) {
+	runParallel(t)
 	store, started := mergeRefusalStore(t, "a", "c")
 	if err := store.DiscardSession("a"); err != nil {
 		t.Fatal(err)
@@ -73,6 +75,7 @@ func TestMergeSessionsRefusesADiscardedSource(t *testing.T) {
 }
 
 func TestMergeSessionsRefusesARecordingSourceByName(t *testing.T) {
+	runParallel(t)
 	store, started := mergeRefusalStore(t, "c")
 	if err := store.CreateSession("live", started.Add(time.Hour)); err != nil {
 		t.Fatal(err)
@@ -82,6 +85,7 @@ func TestMergeSessionsRefusesARecordingSourceByName(t *testing.T) {
 }
 
 func TestMergeSessionsRefusesANewIDThatAlreadyExists(t *testing.T) {
+	runParallel(t)
 	store, started := mergeRefusalStore(t, "a", "b", "c")
 	if err := store.MergeSessions("a-merged", []string{"a", "b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)
@@ -98,6 +102,7 @@ func TestMergeSessionsRefusesANewIDThatAlreadyExists(t *testing.T) {
 }
 
 func TestEndSessionOfAMergedSessionNamesItsMerge(t *testing.T) {
+	runParallel(t)
 	store, started := mergeRefusalStore(t, "a", "b")
 	if err := store.MergeSessions("m", []string{"a", "b"}, started, started.Add(2*time.Hour)); err != nil {
 		t.Fatal(err)

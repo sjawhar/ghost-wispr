@@ -118,6 +118,7 @@ func deleteRefinedTextTestSegment(t *testing.T, store *SQLiteStore, id string, l
 }
 
 func TestStoredSegmentsCarryIDs(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started, _ := segmentTestSession(t, store, "segment-ids")
 
@@ -147,6 +148,7 @@ func TestStoredSegmentsCarryIDs(t *testing.T) {
 }
 
 func TestDeleteRefinedSegmentRemovesTextEverywhere(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "delete-everywhere")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "delete-everywhere", "recording.mp3", "before")
@@ -230,6 +232,7 @@ func TestDeleteRefinedSegmentRemovesTextEverywhere(t *testing.T) {
 }
 
 func TestDeleteRefinedSegmentClearsOverlappingLiveEvents(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "event-clear")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "event-clear", "recording.mp3", "before")
@@ -266,6 +269,7 @@ func TestDeleteRefinedSegmentClearsOverlappingLiveEvents(t *testing.T) {
 }
 
 func TestOpeningStoreDiscardsUnattributableLegacyLiveEvents(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	legacy, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -284,7 +288,7 @@ func TestOpeningStoreDiscardsUnattributableLegacyLiveEvents(t *testing.T) {
 		t.Fatalf("close legacy database: %v", err)
 	}
 
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatalf("open migrated store: %v", err)
 	}
@@ -299,6 +303,7 @@ func TestOpeningStoreDiscardsUnattributableLegacyLiveEvents(t *testing.T) {
 }
 
 func TestPendingSplicesReturnsOnlyRecordingsAtTheirBeforeHash(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "pending-splice")
 	path := filepath.Join(t.TempDir(), "recording.mp3")
@@ -343,6 +348,7 @@ func TestPendingSplicesReturnsOnlyRecordingsAtTheirBeforeHash(t *testing.T) {
 // completed splice moved with audio_dir stays pending because PendingSplices
 // hashes only the path recorded before the directory changed.
 func TestPendingSplicesChecksTheRecordingWhereReadersResolveIt(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "moved-splice")
 	oldPath := filepath.Join(t.TempDir(), "old", "recording.mp3")
@@ -367,6 +373,7 @@ func TestPendingSplicesChecksTheRecordingWhereReadersResolveIt(t *testing.T) {
 }
 
 func TestDeleteRefinedSegmentClearsPriorDriveReplacementCycle(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "replacement-cycle")
 	if _, err := store.DB().Exec(`INSERT INTO drive_replacements(session_id, generation, name, old_id, new_id, state) VALUES('replacement-cycle', 0, 'transcript.md', 'old', 'new', 'deleted')`); err != nil {
@@ -396,6 +403,7 @@ func syncedWithoutOwedReplacement(t *testing.T, store *SQLiteStore, id string) {
 }
 
 func TestRecordingsStayRemovableWithoutPendingSplice(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "gc-baseline")
 	syncedWithoutOwedReplacement(t, store, "gc-baseline")
@@ -409,6 +417,7 @@ func TestRecordingsStayRemovableWithoutPendingSplice(t *testing.T) {
 }
 
 func TestRecordingsSkipPendingRefinedSegmentSplice(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "pending-gc")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "pending-gc", "recording.mp3", "before")
@@ -427,6 +436,7 @@ func TestRecordingsSkipPendingRefinedSegmentSplice(t *testing.T) {
 }
 
 func TestDeleteRefinedSegmentRestoresTheFullAudioPath(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "restored-audio")
 	const first = "/audio/20261111120000.mp3"
@@ -453,6 +463,7 @@ func TestDeleteRefinedSegmentRestoresTheFullAudioPath(t *testing.T) {
 }
 
 func TestDeleteRefinedSegmentRejectsStaleRefinementAndSummaryWrites(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "generation-fence")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "generation-fence", "recording.mp3", "before")
@@ -476,6 +487,7 @@ func TestDeleteRefinedSegmentRejectsStaleRefinementAndSummaryWrites(t *testing.T
 	}
 }
 func TestDeleteRefinedSegmentSecurelyErasesDeletedText(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "delete.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {
@@ -503,6 +515,7 @@ func TestDeleteRefinedSegmentSecurelyErasesDeletedText(t *testing.T) {
 // connection that commits it is what zeroes the deleted words in the pages it
 // frees.
 func TestEveryConnectionErasesDeletedText(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "reconnect.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {
