@@ -2246,7 +2246,11 @@ on the Pi, and refuses when one is missing. Remove the directory afterwards
    underrun lines, the Concierge's cancel line) read the system journal with
    `sudo -n journalctl _SYSTEMD_USER_UNIT=ghost-wispr.service _PID=<MainPID> --boot=0`, the
    running process's lines in the current boot: the Pi keeps no user journal, and a process ID can
-   recur after a reboot. The underrun check reports UNKNOWN if its journal read fails. The windows
+   recur after a reboot. The underrun check reports UNKNOWN if its journal read fails. The voice
+   writes its timing lines through a queue that drops lines when it holds 1,024 and then logs
+   `voice: journal dropped N lines`; with that line in the run's journal, every check of the voice
+   timing lines (`act_hold`, `delivery_settled`, the exchange and talk timings) reports UNKNOWN,
+   naming the count, rather than judge a partial set. The windows
    and thresholds of the rig steps are not yet calibrated: the first run on the Pi calibrates them.
    The driver reads each recording itself, with Python's `wave` module, in exact sample indices at
    any length; it needs no ffmpeg, whose printed times are good only to 10 ms past 1000 s.

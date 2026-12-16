@@ -1609,6 +1609,30 @@ journal_records() {
   journal_lines | jq -R -c --arg message "$1" 'fromjson? | select(type == "object" and .message == $message)' 2>/dev/null
 }
 
+# timing_lines: journal_lines for a check that reads the voice's timing lines ("voice timing", "voice
+# act timing"): every such check reads through it. The voice's journal (internal/voice, journal.go)
+# drops a line when it holds 1,024 unwritten, and its worker then logs "voice: journal dropped N
+# lines" before its next write. A check on the lines that remain can pass on a partial set: an act
+# hold whose on or off line was dropped forms no interval, and a said row inside it goes unseen
+# (Sol's rebase check of #274). So with a drop notice in the run's window the read fails, and
+# journal_error names the count: each caller reports UNKNOWN. With no notice no line was dropped.
+timing_lines() {
+  local lines dropped
+  lines=$(journal_lines) || return 1
+  dropped=$(grep -oE 'voice: journal dropped [0-9]+ lines' <<<"$lines" | awk '{ n += $4 } END { print n + 0 }')
+  if ((dropped > 0)); then
+    printf "the service's voice journal dropped %d lines since the restart (\"voice: journal dropped\"), so its timing lines are incomplete\n" \
+      "$dropped" >"$work_dir/journal.err"
+    return 3
+  fi
+  printf '%s\n' "$lines"
+}
+
+# timing_records MESSAGE: journal_records of the voice's timing lines, read through timing_lines.
+timing_records() {
+  timing_lines | jq -R -c --arg message "$1" 'fromjson? | select(type == "object" and .message == $message)' 2>/dev/null
+}
+
 # timing_events: the voice timing log since the restart: {event, session_id, reason, input, speech,
 # at, at_us, wall, audible_us, lead_us, err_us, disruptions, exchanges, complete}: at on now_ms's
 # clock (at_mono_ns), -1 for a line without one, at_us the same in microseconds, and wall on the
@@ -1618,9 +1642,11 @@ journal_records() {
 # the speaker's buffer (audible_mono_ns, -1 without), how much earlier the sound can be
 # (audible_lead_ns) and how far off the time can be (audible_err_ns), each rounded outwards, and the
 # disruptions the speaker had had by then. A delivery_settled line gives the exchanges whose delivery
-# rows it covers, comma-separated, and whether every delivery write was stored (complete, null without).
+# rows it covers, comma-separated, and whether every delivery write was stored (complete, null
+# without). A mid_answer_gap line (GPT-Live's audio resumed after 2 s or more in the middle of an
+# answer whose text had all come) gives the quiet in milliseconds (gap_ms, -1 without).
 timing_events() {
-  journal_records 'voice timing' | jq -c '{event: (.event // ""), session_id: (.session_id // ""),
+  timing_records 'voice timing' | jq -c '{event: (.event // ""), session_id: (.session_id // ""),
     reason: (.reason // ""), input: (.input // ""),
     speech: ((.speech | tonumber?) // -1),
     at: ((((.at_mono_ns | tonumber?) // -1000000) / 1000000) | floor),
@@ -1631,7 +1657,8 @@ timing_events() {
     err_us: ((((.audible_err_ns | tonumber?) // 0) / 1000) | ceil),
     disruptions: ((.disruptions | tonumber?) // -1),
     exchanges: ((.exchanges // "") | tostring),
-    complete: (if (.complete | type) == "boolean" then .complete else null end)}' 2>/dev/null
+    complete: (if (.complete | type) == "boolean" then .complete else null end),
+    gap_ms: ((.gap_ms | tonumber?) // -1)}' 2>/dev/null
 }
 
 # delivery_settled_of SESSION EXCHANGE FROM_MS: "complete", "incomplete" or nothing: the first
@@ -2901,9 +2928,9 @@ write_row() {
 write_wait_failure() {
   local act=$1 deadline=$2 times chime sentence now
   while :; do
-    if ! journal_lines >"$work_dir/write-journal"; then
-      printf 'FAIL: write-acts: cannot read failure timing journal%s\n' "$(journal_error)"
-      return 1
+    if ! timing_lines >"$work_dir/write-journal"; then
+      printf 'UNKNOWN: write-acts: cannot read failure timing journal%s\n' "$(journal_error)"
+      return 2
     fi
     times=$(python3 - "$work_dir/write-journal" "$write_session" "$act" <<'PY'
 import json, sys
@@ -2952,7 +2979,7 @@ write_status() {
     status=$(jq -r '.status // empty' <<<"$write_row_json")
     [[ $status == "$wanted" || ($wanted == settled && -n $status && $status != held) ]] && return 0
     if [[ $status == error ]]; then
-      write_wait_failure "$(jq -r '.act // empty' <<<"$write_row_json")" "$deadline" || exit 1
+      write_wait_failure "$(jq -r '.act // empty' <<<"$write_row_json")" "$deadline" || exit $?
     fi
     [[ $status == held ]] || fail "write-acts: $name status $status, want $wanted"
     (($(now_ms) < deadline)) || unknown "write-acts: $name stayed held"
@@ -2965,7 +2992,7 @@ write_status() {
 write_timing() {
   local act=$1 event=$2 deadline=$3 found
   while :; do
-    journal_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
+    timing_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
     found=$(python3 - "$work_dir/write-journal" "$write_session" "$act" "$event" <<'PY'
 import json, sys
 found = set()
@@ -3026,7 +3053,7 @@ raise SystemExit(0 if valid else 1)
 }
 
 write_hold_check() {
-  journal_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
+  timing_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
   write_record
   python3 - "$work_dir/write-journal" "$write_session" "$write_record_json" <<'PY'
 import datetime, json, sys
@@ -3194,7 +3221,7 @@ step_write_acts() {
       jq -er '.text | strings' <<<"$write_row_json" | write_has_text "${texts[cancelled]}" \
         || fail 'write-acts: cancelled row has the wrong text'
       while (($(now_ms) * 1000000 < start + 11000000000)); do sleep 0.2; done
-      journal_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
+      timing_lines >"$work_dir/write-journal" || unknown "write-acts: cannot read the timing journal$(journal_error)"
       if jq -e -R --arg session "$write_session" --arg act "$act" \
         'fromjson? | select(.message == "voice act timing" and .event == "write_start" and .session_id == $session and .act == $act)' \
         "$work_dir/write-journal" >/dev/null; then
@@ -3223,9 +3250,9 @@ step_write_acts() {
       link=$(jq -r '.link // empty' <<<"$write_row_json")
       failure_wait=0
       if [[ $status == error ]]; then
-        write_wait_failure "$act" "$deadline" || failure_wait=1
+        write_wait_failure "$act" "$deadline" || failure_wait=$?
         if [[ -z $link ]]; then
-          ((failure_wait == 0)) || exit 1
+          ((failure_wait == 0)) || exit "$failure_wait"
           fail "write-acts: $kind status $status, want ok"
         fi
       fi
@@ -3247,7 +3274,7 @@ step_write_acts() {
       whole_number "$created" || unknown "write-acts: cannot identify the creation of $key by the Pi"
       ((created >= row_at)) || unknown "write-acts: $key predates this run's file request"
       write_issue=$key
-      ((failure_wait == 0)) || exit 1
+      ((failure_wait == 0)) || exit "$failure_wait"
       [[ $status == ok ]] \
         || fail "write-acts: file_issue status error ($(jq -r '.reason // "no reason"' <<<"$write_row_json")): Dispatch created $key but the write was not confirmed"
       [[ $(jq -r '.target // empty' <<<"$write_row_json") == "$project" ]] \
