@@ -147,6 +147,24 @@ func (s *Server) Connection(t testing.TB) *Conn {
 	}
 }
 
+// ConnectionBefore is Connection, but waits up to wait, and returns nil, with
+// no failure, when stop closes before a client connects: a test that serves
+// every session a client opens waits for the next one while the client may
+// still be busy, or done.
+func (s *Server) ConnectionBefore(t testing.TB, stop <-chan struct{}, wait time.Duration) *Conn {
+	t.Helper()
+	select {
+	case conn := <-s.conns:
+		t.Cleanup(conn.closeServerSide)
+		return conn
+	case <-stop:
+		return nil
+	case <-time.After(wait):
+		t.Fatal("no connection reached the GPT-Live test server")
+		return nil
+	}
+}
+
 // RequireNoConnection fails if a client connects within wait.
 func (s *Server) RequireNoConnection(t testing.TB, wait time.Duration) {
 	t.Helper()
@@ -412,15 +430,27 @@ func (c *Conn) QueueAudio(samples []int16) {
 // the socket, so that an event sent after it reaches the client after them.
 func (c *Conn) WaitSent(t testing.TB) {
 	t.Helper()
+	c.WaitSentBefore(t, nil)
+}
+
+// WaitSentBefore is WaitSent, but returns false, with no failure, when stop
+// closes first: a client that ended its session takes no more of the stream.
+func (c *Conn) WaitSentBefore(t testing.TB, stop <-chan struct{}) bool {
+	t.Helper()
 	c.streamMu.Lock()
 	deadline := time.Now().Add(defaultWait + time.Duration(c.unsent/streamDeltaSamples+1)*StreamDelta)
 	c.streamMu.Unlock()
 	for {
+		select {
+		case <-stop:
+			return false
+		default:
+		}
 		c.streamMu.Lock()
 		unsent, streaming := c.unsent, c.streaming
 		c.streamMu.Unlock()
 		if unsent <= 0 {
-			return
+			return true
 		}
 		if !streaming || time.Now().After(deadline) {
 			t.Fatalf("the GPT-Live test stream did not send %d queued samples", unsent)
@@ -466,13 +496,25 @@ func (c *Conn) OutputTranscriptAt(text string, startMS, endMS int64, eventID str
 	c.send(map[string]any{"type": "session.output_transcript.delta", "delta": text, "start_ms": startMS, "end_ms": endMS, "event_id": eventID})
 }
 
-// SessionClosed confirms the session.close request.
-func (c *Conn) SessionClosed() { c.send(map[string]any{"type": "session.closed"}) }
+// SessionClosed confirms the session.close request. A client whose close
+// outlasted its own deadline has ended the connection already, so a reply it
+// cannot take is no error.
+func (c *Conn) SessionClosed() {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if !c.closed {
+		_ = c.ws.WriteJSON(map[string]any{"type": "session.closed"})
+	}
+}
 
 // Error rejects a start or reports a session error without closing the socket.
 func (c *Conn) Error(code string) {
 	c.send(map[string]any{"type": "error", "error": map[string]any{"code": code}})
 }
+
+// Send gives the client any server event as the wire would, such as one
+// the session does not read (session.usage.updated, info).
+func (c *Conn) Send(event any) { c.send(event) }
 
 // Done closes when the client tears down the connection.
 func (c *Conn) Done() <-chan struct{} { return c.done }

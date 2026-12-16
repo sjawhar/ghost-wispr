@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -90,6 +91,7 @@ const (
 	timelineWindowsFile   = "windows.jsonl"
 	timelineClockFile     = "adapter-clock.json"
 	timelineEndFile       = "run-end.json"
+	timelineEventsFile    = "events.jsonl"
 )
 
 // runMeasureGPTLiveTimeline checks D18's delivery window rule (dispatch://INFRA-4592, plan
@@ -103,36 +105,45 @@ const (
 // reads it again every 5 s from before it opens the session until it prints its report, and
 // stops, closing its session, when that changes. Its Output plays on ALSA's null PCM, so nothing
 // plays in the room, and its only input is the questions: each 16 kHz mono 16-bit WAV of
-// -questions, NN-<kind>.wav, in name order, played into the session in real time. A list,
-// explain or web question plays once the answer before it has had 5 s with no loud frame; a back
-// question once it has had 2 s (its speech closed), and is recorded as barge when that answer is
-// loud again while it plays; a barge question's answer gets interrupt.wav 4 s after its first
-// loud frame, and the next question waits 5 s with no loud frame after it. With -once each
-// question plays once and the run ends 5 s after the last answer; without it they play again
-// from the first until -minutes of answer audio (each answer's first to last loud frame) were
-// measured. The primary stream, the transcript deltas and the questions asked are kept in -out
-// (mode 0700), deleted at the end unless -keep.
+// -questions, NN-<kind>.wav, in name order, played into the session in real time. An answer is
+// the loud audio after its question's audio ends, not GPT-Live's reply to the wake word while the
+// question plays. A list, explain or web question plays once the answer before it has had 5 s
+// with no loud frame, a web answer's search answered first (up to 90 s after the question); a
+// back question once it has had 2 s (its speech closed), and is recorded as barge when that
+// answer goes on (timelineRecorder.resumed); a barge question's answer gets interrupt.wav 4 s
+// after its first loud frame, and the next question waits 5 s with no loud frame after it. With
+// -once each question plays once and the run ends 5 s after the last answer; without it they
+// play again from the first until -minutes of answer audio (each answer's first to last loud
+// frame) were measured. A session that answered a question and then ends, answers none of three
+// questions in a row within 30 s, or whose stream brings nothing for 30 s while an answer waits
+// on it, is followed by a new one, which asks again from the first left unanswered; one in which
+// a web question's search did not answer within 90 s, by a new one that asks from the question
+// after it. Each
+// session's primary stream, transcript deltas, other server events and questions asked are kept
+// in -out (mode 0700), the first's in -out itself and each later one's in session-N, deleted at
+// the end unless -keep.
 //
 // Then each D1 speech of GPT-Live's own primary audio goes to Deepgram's nova-3, with the
 // recorder's Deepgram host and key, for its word times (deepgram-regions.json). A word is
-// measured only when its text occurs once in the run's transcript, rebuilt across its deltas,
-// and once in Deepgram's words (timelineUniquePairs); no other word decides anything. Each
-// measured word gets its window and its outcome from the rule's own functions
-// (internal/voice/gptlive/window.go), the ones the session runs, and windows.jsonl holds them.
-// -score scores a kept directory again, with no session, no status read and no paused recorder:
-// it asks Deepgram only for what the directory does not hold.
+// measured only when its text occurs once in its session's transcript, rebuilt across its
+// deltas, and once in Deepgram's words for the session (timelineUniquePairs); no other word
+// decides anything. Each measured word gets its window and its outcome from the rule's own
+// functions (internal/voice/gptlive/window.go), the ones the session runs, on its session's own
+// stream, and windows.jsonl holds them. -score scores a kept directory again, with no session, no
+// status read and no paused recorder: it asks Deepgram only for what the directory does not hold.
 //
-// The verdict, per kind of question asked (D22): PASS when every kind has at least 100 measured
-// words, every measured word's audio lies inside its window, and, but in barge, at most 2% of
-// the measured words are unknown. FAIL: a measured word outside its window, or an adapter whose
-// primary count is not the instrument's. UNKNOWN: a kind short of words or over 2% unknown, a
-// control that does not fail, Deepgram's times not following the audio, the recorder leaving
-// pause, or a run that ends short: the session ending, or three questions in a row with no
-// answer within 30 s. A wrong argument exits 2; anything but PASS exits 1.
+// The verdict, per kind of question asked over every session (D22): PASS when every kind has at
+// least 100 measured words, every measured word's audio lies inside its window, and, but in
+// barge, at most 2% of the measured words are unknown. FAIL: a measured word outside its window,
+// or an adapter whose primary count is not the instrument's. UNKNOWN: a kind short of words or
+// over 2% unknown, a control that does not fail, Deepgram's times not following the audio, the
+// recorder leaving pause, or a run that ends short: a session that answered no question ending,
+// or answering none of three in a row within 30 s. A wrong argument exits 2; anything but PASS
+// exits 1.
 func runMeasureGPTLiveTimeline(args []string, stdout, stderr io.Writer) int {
 	o := timelineOptions{
 		quietAfter: 5 * time.Second, backAfter: 2 * time.Second, interruptAfter: 4 * time.Second,
-		answerTimeout: 30 * time.Second, statusEvery: 5 * time.Second,
+		answerTimeout: 30 * time.Second, searchWait: 90 * time.Second, streamStall: 30 * time.Second, statusEvery: 5 * time.Second,
 	}
 	flags := flag.NewFlagSet("measure gptlive-timeline", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -180,7 +191,10 @@ func runMeasureGPTLiveTimeline(args []string, stdout, stderr io.Writer) int {
 // timelineOptions are a run's flags, and its pacing: quietAfter of primary stream with no loud
 // frame ends an answer, backAfter one before a back question, interruptAfter after a barge
 // answer's first loud frame interrupt.wav plays, a question with no loud frame answerTimeout
-// after its audio has none, and the recorder's status is read every statusEvery.
+// after its audio has none, a web question's answer waits at most searchWait after its audio for
+// its search's answer, a primary stream that brings nothing for streamStall while an answer waits
+// on it ends the session (answerTimeout when 0), and the recorder's status is read every
+// statusEvery.
 type timelineOptions struct {
 	questions string
 	minutes   float64
@@ -190,7 +204,7 @@ type timelineOptions struct {
 	score     string
 	statusURL string
 
-	quietAfter, backAfter, interruptAfter, answerTimeout, statusEvery time.Duration
+	quietAfter, backAfter, interruptAfter, answerTimeout, searchWait, streamStall, statusEvery time.Duration
 
 	// window is the window rule the words are scored with; nil is D18's (timelineD18Window). A
 	// test gives the rule D18 replaced to show the verdict can fail on it.
@@ -409,11 +423,12 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 			_ = os.RemoveAll(dir)
 		}
 	}()
-	rec, err := newTimelineRecorder(dir)
+	run, err := newTimelineRun(dir)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: %v\n", err)
 		return 1
 	}
+	rec := run.first()
 	// The status reads go on past the recorder's close, through the analysis: its run-end.json
 	// stays provisional until they and the interrupt checks are over, and each end below writes
 	// it final with the reason the run reports.
@@ -429,7 +444,7 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 	// Deepgram's requests run under its context, which a refusal cancels.
 	guard := startTimelineGuard(ctx, o.statusURL, o.statusEvery)
 	defer func() { _ = guard.stop() }()
-	stopped := playTimeline(guard.ctx, o, b, rec, questions, interrupt, stderr)
+	stopped := playTimeline(guard.ctx, o, b, run, questions, interrupt, stderr)
 	// A refusal wins over every other end of the session, its normal end included: settle
 	// waits for a read still in flight, and reads once more, before Deepgram hears anything.
 	// The recorder keeps why the session stopped early (run-end.json), so that -score of the
@@ -443,7 +458,7 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 	case stopped.abort != "":
 		rec.setStopped(stopped.abort)
 	}
-	closeErr := rec.close()
+	closeErr := run.close()
 	switch {
 	case refused != nil:
 		return stopUnknown(refused.Error())
@@ -454,7 +469,7 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 	case stopped.abort != "":
 		return stopUnknown(stopped.abort)
 	}
-	report := analyseTimeline(guard.ctx, &rec.timelineTrace, b.deepgram, o)
+	report := analyseRun(guard.ctx, run.traces(), b.deepgram, o)
 	// A refusal or an interrupt during the analysis decides the run too, and the kept record
 	// says so: -score of it must not pass what the live run did not.
 	if err := guard.stop(); err != nil {
@@ -469,12 +484,13 @@ func runTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, st
 	return printTimeline(report, stdout, kept)
 }
 
-// scoreTimeline scores a kept run's directory again (-score): no session, no status read. A kept
-// run whose run-end.json is not final reads UNKNOWN before every other verdict, the clock's FAIL
-// included: its live run stopped before its last status read and interrupt check, so the run
-// says nothing about its clock or its windows. The report is still printed.
+// scoreTimeline scores a kept run's directory again (-score), each of its sessions
+// (loadTimelineRun): no session, no status read. A kept run whose run-end.json is not final reads
+// UNKNOWN before every other verdict, the clock's FAIL included: its live run stopped before its
+// last status read and interrupt check, so the run says nothing about its clock or its windows.
+// The report is still printed.
 func scoreTimeline(ctx context.Context, o *timelineOptions, dg *timelineDeepgram, stdout, stderr io.Writer) int {
-	tr, err := loadTimelineTrace(o.score)
+	trs, err := loadTimelineRun(o.score)
 	var kept *timelineKeptError
 	switch {
 	case errors.As(err, &kept):
@@ -484,15 +500,77 @@ func scoreTimeline(ctx context.Context, o *timelineOptions, dg *timelineDeepgram
 		_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: -score: %v\n", err)
 		return 2
 	}
-	report := analyseTimeline(ctx, tr, dg, o)
+	report := analyseRun(ctx, trs, dg, o)
 	if ctx.Err() != nil {
 		_, _ = fmt.Fprintln(stdout, "UNKNOWN: interrupted")
 		return 1
 	}
-	if tr.endUnfinished {
+	if trs[0].endUnfinished {
 		report.verdict = fmt.Sprintf("UNKNOWN: the kept run's %s is not final: the live run stopped before its last status read and interrupt check, so how it ended is not known", timelineEndFile)
 	}
 	return printTimeline(report, stdout, func() {})
+}
+
+// loadTimelineRun reads a kept run's directory for -score: its first session in the directory
+// itself, and each later one in session-2, session-3 and on, as many as run-end.json says the run
+// went on in (reopened). A kept directory whose session directories are not exactly those, one
+// after a gap or one run-end.json does not name included, is a timelineKeptError: every session
+// the run kept is scored, or none. A later session's directory holds no run-end.json, the run's
+// being the first's, and may hold no question: a run stopped while it opened keeps one. Each
+// session's questions.jsonl must hold as many questions as run-end.json says it asked (asked), a
+// final record naming every session: a question whose line is lost would take its kind out of
+// the verdict and give its words to another (Sol's reproduction on PR #277). A run of more than
+// one session whose run-end.json keeps no asked, the format of d11c3210, is a timelineKeptError
+// too: no such kept run exists, and nothing could check its questions.
+func loadTimelineRun(dir string) ([]*timelineTrace, error) {
+	first, err := loadTimelineTrace(dir, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(first.reopened) > 0 && first.asked == nil {
+		return nil, keptErrorf("%s names %d more sessions and keeps no asked, the format of d11c3210: nothing checks that each session's %s holds every question it asked", timelineEndFile, len(first.reopened), timelineQuestionsFile)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var held []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "session-") {
+			held = append(held, e.Name())
+		}
+	}
+	var named []string
+	for n := range first.reopened {
+		named = append(named, filepath.Base(timelineSessionDir(dir, n+2)))
+	}
+	slices.Sort(held)
+	if slices.Sort(named); !slices.Equal(held, named) {
+		return nil, keptErrorf("%s says the run went on in %d more sessions (%s), and %s holds %s", timelineEndFile, len(named), strings.Join(named, ", "), dir, cmp.Or(strings.Join(held, ", "), "none"))
+	}
+	trs := []*timelineTrace{first}
+	for n := 2; n <= len(named)+1; n++ {
+		tr, err := loadTimelineTrace(timelineSessionDir(dir, n), true)
+		if err != nil {
+			return nil, fmt.Errorf("session %d: %w", n, err)
+		}
+		tr.endUnchecked = false
+		trs = append(trs, tr)
+	}
+	if first.asked != nil {
+		if !first.endUnfinished && len(first.asked) != len(trs) {
+			return nil, keptErrorf("%s says the run's sessions asked %v questions, and the run holds %d sessions", timelineEndFile, first.asked, len(trs))
+		}
+		for k := range min(len(first.asked), len(trs)) {
+			if held := len(trs[k].questions); trs[k].noQuestions || held != first.asked[k] {
+				if trs[k].noQuestions {
+					held = 0
+				}
+				return nil, keptErrorf("session %d's %s holds %d questions, and %s says it asked %d", k+1, timelineQuestionsFile, held, timelineEndFile, first.asked[k])
+			}
+		}
+	}
+	return trs, nil
 }
 
 // printTimeline prints a report and its verdict, and returns the exit code: 0 for PASS.
@@ -585,29 +663,55 @@ func (g *timelineGuard) stop() error {
 }
 
 // timelineStop is why a session stopped before its questions were done when the run must not
-// go on to the analysis: a session that would not open or unmute. A short end, which the
-// analysis reads, is the recorder's (timelineRecorder.noteStopped); a refusal of the status and
-// an interrupt are the guard's and the context's, which runTimeline reads first.
+// go on to the analysis: a session that would not open or unmute, or a new session that could
+// not be kept. A short end, which the analysis reads, is the run's (timelineRun.settle); a
+// refusal of the status and an interrupt are the guard's and the context's, which runTimeline
+// reads first.
 type timelineStop struct {
 	abort string
 }
 
-// playTimeline runs the session: it opens GPT-Live, unmutes it and releases its audio, as a
-// wake does, plays the questions into it in real time, and closes it. ctx's end, a refusal of
-// the status or an interrupt, stops it at any point, the open included.
-func playTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, rec *timelineRecorder, questions []timelineQuestionClip, interrupt []int16, stderr io.Writer) timelineStop {
+// playTimeline runs the questions over GPT-Live, one session at a time (playTimelineSession). A
+// session that ends short, closed by GPT-Live or with timelineUnanswered questions in a row
+// unanswered, after it answered a question, is followed by a new one, kept in session-N, which
+// asks again from the first question the old one left unanswered: GPT-Live can stop answering
+// a session without closing it (the D23 run of 2026-12-15, 3,305 s into its stream). A session
+// that answered none ends the run short (timelineRun.settle). ctx's end, a refusal of the status
+// or an interrupt, stops it at any point, an open included.
+func playTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, run *timelineRun, questions []timelineQuestionClip, interrupt []int16, stderr io.Writer) timelineStop {
 	out := b.output()
 	defer func() { _ = out.Close() }()
+	var answered int64
+	for from := 0; ; {
+		p, stop := playTimelineSession(ctx, o, b, run.current(), out, questions, interrupt, from, answered, stderr)
+		if stop.abort != "" {
+			return stop
+		}
+		reopen, err := run.settle(ctx, p)
+		switch {
+		case err != nil:
+			return timelineStop{abort: fmt.Sprintf("a new GPT-Live session could not be kept in %s: %v", run.dir, err)}
+		case !reopen:
+			return timelineStop{}
+		}
+		from, answered = p.next, p.answered
+	}
+}
+
+// playTimelineSession runs one session on out: it opens GPT-Live, traced by rec, unmutes it and
+// releases its audio, as a wake does, plays the questions into it in real time from question
+// from on, answered samples of answer audio measured before it, and closes it.
+func playTimelineSession(ctx context.Context, o *timelineOptions, b timelineBackends, rec *timelineRecorder, out *audio.Output, questions []timelineQuestionClip, interrupt []int16, from int, answered int64, stderr io.Writer) (*timelinePlay, timelineStop) {
 	v, err := b.voice(rec.trace)
 	if err != nil {
-		return timelineStop{abort: fmt.Sprintf("GPT-Live: %v", err)}
+		return nil, timelineStop{abort: fmt.Sprintf("GPT-Live: %v", err)}
 	}
 	in := make(chan audio.Frame, 16)
 	conv, err := v.Open(ctx, &voice.Start{SessionID: "gptlive-timeline", Audio: in, Out: out})
 	if err != nil {
-		return timelineStop{abort: fmt.Sprintf("GPT-Live did not open: %v", err)}
+		return nil, timelineStop{abort: fmt.Sprintf("GPT-Live did not open: %v", err)}
 	}
-	p := &timelinePlay{o: o, rec: rec, in: in, clips: make(chan []int16), clipDone: make(chan struct{}), stop: make(chan struct{})}
+	p := &timelinePlay{o: o, rec: rec, in: in, clips: make(chan []int16), clipDone: make(chan struct{}), stop: make(chan struct{}), answered: answered}
 	var wg sync.WaitGroup
 	wg.Go(func() { p.events(ctx, conv, stderr) })
 	wg.Go(func() {
@@ -621,19 +725,21 @@ func playTimeline(ctx context.Context, o *timelineOptions, b timelineBackends, r
 		_ = conv.Close()
 		p.end("")
 		wg.Wait()
-		return timelineStop{abort: fmt.Sprintf("GPT-Live did not unmute: %v", err)}
+		return nil, timelineStop{abort: fmt.Sprintf("GPT-Live did not unmute: %v", err)}
 	}
 	conv.HoldAudio(false)
 	wg.Go(p.feed)
-	p.ask(questions, interrupt)
+	p.next = p.ask(questions, interrupt, from)
 	p.end("")
 	_ = conv.Close()
 	wg.Wait()
-	return timelineStop{}
+	return p, timelineStop{}
 }
 
 // timelinePlay is one session's driving: the feeder plays clips into in, the asker waits for
-// each answer on the recorder, and end stops every part.
+// each answer on the recorder, and end stops every part. heard is whether a question of the
+// session was answered; done, whether the asker ended it with the questions done; next is the
+// question to ask first in the session after it.
 type timelinePlay struct {
 	o        *timelineOptions
 	rec      *timelineRecorder
@@ -644,12 +750,14 @@ type timelinePlay struct {
 	stopOnce sync.Once
 	mu       sync.Mutex
 	short    string // why the session ended short, the first reason given
-	answered int64  // samples of answer audio measured
+	answered int64  // samples of answer audio measured in the run
+	heard    bool
+	done     bool
+	next     int
 }
 
-// end stops the session's driving. why, when not "", is why the session ended short: the
-// first one given is kept, whether or not the driving had already stopped, and goes to the
-// recorder, which keeps it with the run (run-end.json).
+// end stops the session's driving. why, when not "", is why the session ended short: the first
+// one given is kept, whether or not the driving had already stopped (shortReason).
 func (p *timelinePlay) end(why string) {
 	if why != "" {
 		p.mu.Lock()
@@ -657,12 +765,18 @@ func (p *timelinePlay) end(why string) {
 			p.short = why
 		}
 		p.mu.Unlock()
-		p.rec.noteStopped(why)
 	}
 	p.stopOnce.Do(func() { close(p.stop) })
 }
 
-// shortOf is why a session ended short, with how much answer audio was measured.
+// shortReason is why the session ended short; "" when it did not.
+func (p *timelinePlay) shortReason() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.short
+}
+
+// shortOf is why a session ended short, with how much answer audio the run measured.
 func (p *timelinePlay) shortOf(why string) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -672,39 +786,40 @@ func (p *timelinePlay) shortOf(why string) string {
 	return fmt.Sprintf("%s after %.1f of the %.1f s of answer audio asked for", why, float64(p.answered)/timelineRate, p.o.minutes*60)
 }
 
-// timelineUnanswered is how many questions in a row may go unanswered before a run stops.
+// timelineUnanswered is how many questions in a row may go unanswered before a session ends.
 const timelineUnanswered = 3
 
 func samplesOf(d time.Duration) int64 { return int64(d.Seconds() * timelineRate) }
 
-// ask plays the questions in name order, each once the answer before it has had quietAfter with
-// no loud frame, or backAfter before a back question; with -once each once, and else from the
-// first again after the last until enough answer audio is measured. A back question whose
-// predecessor's answer went on after the question started (timelineRecorder.resumed) is recorded
-// as barge. A barge question's answer gets interrupt (answer). It stops too when
-// timelineUnanswered questions in a row go unanswered, the last ones of -once included, and at a
-// stop.
-func (p *timelinePlay) ask(questions []timelineQuestionClip, interrupt []int16) {
+// ask plays the questions in name order from question from, each once the answer before it has
+// had quietAfter with no loud frame, or backAfter before a back question; with -once each once,
+// and else from the first again after the last until enough answer audio is measured (done). A
+// back question whose predecessor's answer went on after the question started
+// (timelineRecorder.resumed) is recorded as barge. A barge question's answer gets interrupt, and
+// a web question's answer waits for its search's (answer). It ends the session short when
+// timelineUnanswered questions in a row go unanswered, the last ones of -once included, or when
+// a web question's search times out, and stops at a stop. It returns the question to ask first
+// in a session after it: the first of the unanswered ones before the end, the one a stop cut
+// short when its answer was loud, or the one after a question whose search timed out.
+func (p *timelinePlay) ask(questions []timelineQuestionClip, interrupt []int16, from int) int {
 	wanted := int64(math.Ceil(p.o.minutes * 60 * timelineRate))
 	unanswered := 0
-	for k := 0; ; k++ {
+	for k := from; ; k++ {
 		if unanswered == timelineUnanswered {
-			p.end(p.shortOf(fmt.Sprintf("%d questions in a row were not answered", unanswered)))
-			return
-		}
-		if p.o.once && k == len(questions) {
-			return
+			p.end(fmt.Sprintf("%d questions in a row were not answered", unanswered))
+			return k - unanswered
 		}
 		p.mu.Lock()
-		done := !p.o.once && p.answered >= wanted
+		p.done = p.o.once && k == len(questions) || !p.o.once && p.answered >= wanted
+		done := p.done
 		p.mu.Unlock()
 		if done {
-			return
+			return k
 		}
 		q := questions[k%len(questions)]
 		i, start := p.rec.questionStarted(q.name, q.kind)
 		if !p.play(q.pcm) {
-			return
+			return k - unanswered
 		}
 		end := p.rec.count()
 		quiet, cut := p.o.quietAfter, []int16(nil)
@@ -714,33 +829,66 @@ func (p *timelinePlay) ask(questions []timelineQuestionClip, interrupt []int16) 
 		case (!p.o.once || k+1 < len(questions)) && questions[next].kind == kindBack:
 			quiet = p.o.backAfter
 		}
-		heard, ok := p.answer(i, start, samplesOf(quiet), cut)
+		heard, ok := p.answer(i, start, end, samplesOf(quiet), cut, q.kind == kindWeb)
 		if q.kind == kindBack && p.rec.resumed(start, end) {
 			p.rec.recordKind(i, kindBarge)
 		}
-		if !ok {
-			return
-		}
-		if heard {
-			unanswered = 0
-		} else {
+		switch {
+		case heard:
+			unanswered, p.heard = 0, true
+		case ok:
 			unanswered++
+		}
+		if !ok && p.rec.timedOut(i) {
+			// Its answer can still come: the session it would come in asks nothing more, and
+			// the next asks from the question after it, which is not asked again.
+			p.mu.Lock()
+			p.done = p.o.once && k+1 == len(questions)
+			p.mu.Unlock()
+			return k + 1
+		}
+		if !ok {
+			return k - unanswered
 		}
 	}
 }
 
-// answer waits for question i's answer, the stream from start: until it has had quiet with no
-// loud frame, or, with none loud, answerTimeout. With cut, it plays cut once the answer's first
-// loud frame is interruptAfter old, and then waits until quiet with no loud frame after cut
-// began. heard is whether the answer had a loud frame; ok is false at a stop.
-func (p *timelinePlay) answer(i int, start, quiet int64, cut []int16) (heard, ok bool) {
+// answer waits for question i's answer, the question having started at start: the stream's loud
+// frames from end, where the question's audio ended. GPT-Live's reply to the question's wake
+// word, which it speaks while the question plays ("Yep.", "Go ahead."), is not the answer: in the
+// D23 run of 2026-12-15 one opened nearly every question, and an answer counted from the
+// question's start made a back question play before the answer before it, and a barge answer's
+// interrupt.wav play into that reply. It waits until the answer has had quiet with no loud
+// frame, or, with none loud, answerTimeout. With cut, it plays cut once the answer's first loud
+// frame is interruptAfter old, and then waits until quiet with no loud frame after cut began.
+// With web, while a search GPT-Live began since the question started is unanswered (its
+// delegation's response runs on, or no loud frame has ended after it ended), the answer is not
+// over: D23's web answer is "one sec", then, once the search is done, the answer. When the search
+// is still unanswered searchWait after the question's audio, it notes the timeout and ends the
+// session short: the late answer could still come in the session, where it would be taken for
+// the next question's (Sol's reproduction on PR #277). A primary stream that brings nothing for
+// streamStall while the answer waits on it ends the session short too: every wait but
+// answerTimeout counts the stream's samples. heard is whether the answer had a loud frame; ok is
+// false at a stop.
+func (p *timelinePlay) answer(i int, start, end, quiet int64, cut []int16, web bool) (heard, ok bool) {
+	stall := cmp.Or(p.o.streamStall, p.o.answerTimeout)
 	interruptAfter := samplesOf(p.o.interruptAfter)
-	quietFrom := start
+	quietFrom := end
 	asked := time.Now()
+	searchEnd := end + samplesOf(p.o.searchWait)
+	seen, seenAt := int64(-1), asked
 	poll := time.NewTimer(0)
 	defer poll.Stop()
 	for {
-		first, last, now, loud := p.rec.answerSince(start)
+		first, last, now, loud := p.rec.answerSince(end)
+		if now != seen {
+			seen, seenAt = now, time.Now()
+		}
+		searching := web && p.rec.searchUnanswered(start, last)
+		if searching && now >= searchEnd {
+			p.end(fmt.Sprintf("the search of %s did not answer within %v", p.rec.searchTimedOut(i), p.o.searchWait))
+			return loud, false
+		}
 		switch {
 		case loud && cut != nil && now-first >= interruptAfter:
 			quietFrom = p.rec.interruptStarted(i)
@@ -749,19 +897,23 @@ func (p *timelinePlay) answer(i int, start, quiet int64, cut []int16) (heard, ok
 			}
 			cut = nil
 			continue
-		case loud && cut == nil && now-max(last, quietFrom) >= quiet:
+		case loud && cut == nil && !searching && now-max(last, quietFrom) >= quiet:
 			p.mu.Lock()
 			p.answered += last - first
 			p.mu.Unlock()
 			return true, true
-		case !loud && time.Since(asked) > p.o.answerTimeout:
+		case !loud && !searching && time.Since(asked) > p.o.answerTimeout:
 			return false, true
+		case time.Since(seenAt) > stall:
+			p.end(fmt.Sprintf("GPT-Live's primary stream stopped for %v", stall))
+			return loud, false
 		}
 		poll.Reset(50 * time.Millisecond)
 		select {
 		case <-p.rec.changed:
 		case <-poll.C:
 		case <-p.stop:
+			_, _, _, loud = p.rec.answerSince(end)
 			return loud, false
 		}
 	}
@@ -843,7 +995,7 @@ func (p *timelinePlay) events(ctx context.Context, conv voice.Conversation, stde
 			case <-p.stop:
 			default:
 				if ctx.Err() == nil {
-					p.end(p.shortOf("the session ended"))
+					p.end("the session ended")
 				}
 			}
 		}
@@ -879,31 +1031,39 @@ func timelineDeltaOf(start int64, pcm []byte) timelineDelta {
 }
 
 // timelineQuestion is one question asked: its name and kind (a back question recorded as
-// barge), the primary stream's count when its audio began, and when interrupt.wav began in its
-// answer (-1 when it did not play).
+// barge), the primary stream's count when its audio began, when interrupt.wav began in its
+// answer (-1 when it did not play), and, for web, where on the stream the run stopped waiting
+// for its search's answer (searchWait; -1 when it did not).
 type timelineQuestion struct {
-	name, kind string
-	start      int64
-	interrupt  int64
+	name, kind    string
+	start         int64
+	interrupt     int64
+	searchTimeout int64
 }
 
-// timelineQuestionLine is one line of questions.jsonl.
+// timelineQuestionLine is one line of questions.jsonl. SearchTimeout is where on the stream the
+// run stopped waiting for a web question's search, searchWait after its audio, with the search
+// unanswered.
 type timelineQuestionLine struct {
-	Name      string `json:"name"`
-	Kind      string `json:"kind"`
-	N         int64  `json:"n"`
-	Interrupt *int64 `json:"interrupt_n,omitempty"`
+	Name          string `json:"name"`
+	Kind          string `json:"kind"`
+	N             int64  `json:"n"`
+	Interrupt     *int64 `json:"interrupt_n,omitempty"`
+	SearchTimeout *int64 `json:"search_timeout,omitempty"`
 }
 
-// timelineTrace is one run as the analysis reads it: the primary stream's length and deltas,
-// the transcript's fragments, the questions asked, each SpeechEnded's count, the first count of
-// the adapter's that was not the instrument's, from the live run or its adapter-clock.json, and
-// why the live run stopped before its questions were done ("" when it did not), from the live
-// run or its run-end.json. dir holds primary.pcm. noQuestions is set for a kept run with no
-// questions.jsonl, whose answers' starts are not known; clockUnchecked for one with no
-// adapter-clock.json, whose adapter's count nothing checked; endUnchecked for one with no
-// run-end.json, whose end nothing recorded; endUnfinished for one whose run-end.json is not
-// final, whose live run stopped before it could record how it ended.
+// timelineTrace is one session as the analysis reads it: the primary stream's length and deltas,
+// the transcript's fragments, the questions asked, each SpeechEnded's count, GPT-Live's other
+// server events (events.jsonl), the first count of the adapter's that was not the instrument's,
+// from the live run or its adapter-clock.json, and why the live run stopped before its questions
+// were done ("" when it did not), from the live run or its run-end.json. dir holds primary.pcm.
+// noQuestions is set for a kept run with no questions.jsonl, whose answers' starts are not known;
+// clockUnchecked for one with no adapter-clock.json, whose adapter's count nothing checked;
+// endUnchecked for one with no run-end.json, whose end nothing recorded; endUnfinished for one
+// whose run-end.json is not final, whose live run stopped before it could record how it ended.
+// The run's end, reopened, why each session the run went on from ended, and asked, how many
+// questions each session asked (nil for a run kept before it), are the first session's: a later
+// session has none of its own.
 type timelineTrace struct {
 	dir            string
 	n              int64
@@ -911,19 +1071,151 @@ type timelineTrace struct {
 	fragments      []gptlive.Fragment
 	questions      []timelineQuestion
 	speechEnds     []int64
+	events         timelineEvents
 	clockFault     string
 	stopped        string
+	reopened       []string
+	asked          []int
 	noQuestions    bool
 	clockUnchecked bool
 	endUnchecked   bool
 	endUnfinished  bool
 }
 
+// timelineEvents is what one session's other server events say (events.jsonl): GPT-Live's own
+// account of its session, which its audio and transcript deltas do not give. kept is false for a
+// kept run from before events.jsonl.
+type timelineEvents struct {
+	kept        bool
+	count       int
+	types       map[string]int
+	delegations map[string]*timelineDelegation
+	// expiresAt is session.started's session.expires_at, Unix seconds; 0 when none came.
+	expiresAt int64
+	// closed is session.closed's reason, and closedAt when it came; "" when none came.
+	closed   string
+	closedAt int64
+	// usage is the last session.usage.updated's usage.seconds; ratios are its
+	// context_window.usage_ratio values, each with when it came.
+	usage  float64
+	ratios []timelineRatio
+	// notes are each info and error event, as the report gives it.
+	notes []string
+}
+
+// timelineRatio is one context-window usage ratio, and when it came.
+type timelineRatio struct {
+	at    int64
+	ratio float64
+}
+
+// timelineDelegation is one Responses delegation: when it was created and when its response last
+// ended, -1 while one runs, and how, "" for response.completed.
+type timelineDelegation struct {
+	created, ended int64
+	failed         string
+}
+
+// timelineEventLine is one line of events.jsonl: a server event other than the output audio and
+// transcript deltas, as it came, or, when it is not JSON, as text; and the primary stream's
+// count when it came.
+type timelineEventLine struct {
+	N       int64           `json:"n"`
+	Event   json.RawMessage `json:"event,omitempty"`
+	Invalid string          `json:"invalid,omitempty"`
+}
+
+// add takes one server event that came at n.
+func (ev *timelineEvents) add(n int64, raw []byte) {
+	if ev.types == nil {
+		ev.types, ev.delegations = map[string]int{}, map[string]*timelineDelegation{}
+	}
+	ev.count++
+	var e struct {
+		Type       string `json:"type"`
+		Delegation struct {
+			ID string `json:"id"`
+		} `json:"delegation"`
+		DelegationID string `json:"delegation_id"`
+		Event        struct {
+			Type string `json:"type"`
+		} `json:"event"`
+		Session struct {
+			ExpiresAt int64 `json:"expires_at"`
+		} `json:"session"`
+		Reason string `json:"reason"`
+		Usage  struct {
+			Seconds float64 `json:"seconds"`
+		} `json:"usage"`
+		ContextWindow *struct {
+			UsageRatio float64 `json:"usage_ratio"`
+		} `json:"context_window"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Error   struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &e) != nil {
+		ev.types["(not JSON)"]++
+		return
+	}
+	ev.types[e.Type]++
+	at := float64(n) / timelineRate
+	switch e.Type {
+	case "session.started":
+		ev.expiresAt = e.Session.ExpiresAt
+	case "session.closed":
+		ev.closed, ev.closedAt, ev.usage = cmp.Or(e.Reason, "none given"), n, e.Usage.Seconds
+	case "session.usage.updated":
+		ev.usage = e.Usage.Seconds
+		if e.ContextWindow != nil {
+			ev.ratios = append(ev.ratios, timelineRatio{at: n, ratio: e.ContextWindow.UsageRatio})
+		}
+	case "session.delegation.created":
+		if _, seen := ev.delegations[e.Delegation.ID]; e.Delegation.ID != "" && !seen {
+			ev.delegations[e.Delegation.ID] = &timelineDelegation{created: n, ended: -1}
+		}
+	case "response.event":
+		d := ev.delegations[e.DelegationID]
+		if d == nil {
+			break
+		}
+		switch e.Event.Type {
+		case "response.created":
+			d.ended, d.failed = -1, ""
+		case "response.completed":
+			d.ended, d.failed = n, ""
+		case "response.failed", "response.incomplete":
+			d.ended, d.failed = n, strings.TrimPrefix(e.Event.Type, "response.")
+		}
+	case "info":
+		ev.notes = append(ev.notes, fmt.Sprintf("info %q (%s) at %.1f s", e.Code, e.Message, at))
+	case "error":
+		ev.notes = append(ev.notes, fmt.Sprintf("error %q (%s) at %.1f s", e.Error.Code, e.Error.Message, at))
+	}
+}
+
+// searchUnanswered says whether a search GPT-Live began at or after start is not yet answered: a
+// delegation created then whose response runs on, or after whose response's end no loud frame
+// has ended; last is the answer's last loud frame's end.
+func (ev *timelineEvents) searchUnanswered(start, last int64) bool {
+	for _, d := range ev.delegations {
+		if d.created >= start && (d.ended < 0 || last <= d.ended) {
+			return true
+		}
+	}
+	return false
+}
+
 // timelineRecorder keeps what the session's Trace gives: the primary stream, counted by the
-// instrument itself, in primary.pcm, and the transcript deltas in transcript.jsonl, under its
-// directory; with when each question began and each SpeechEnded came on that count, which it
-// writes to questions.jsonl when it closes. endHeld leaves run-end.json provisional at close,
-// for a run whose status reads go on after it (holdEnd, finishEnd).
+// instrument itself, in primary.pcm, the transcript deltas in transcript.jsonl, and GPT-Live's
+// other server events in events.jsonl, under its directory; with when each question began and
+// each SpeechEnded came on that count, which it writes to questions.jsonl when it closes. A
+// run's first recorder keeps its end, run-end.json; endHeld leaves that provisional at close, for
+// a run whose status reads go on after it (holdEnd, finishEnd). A later session's (later) keeps
+// none.
 type timelineRecorder struct {
 	timelineTrace
 	changed chan struct{} // signalled at each audio delta
@@ -931,26 +1223,32 @@ type timelineRecorder struct {
 	mu       sync.Mutex
 	closed   bool
 	endHeld  bool
+	later    bool
 	pcmFile  *os.File
 	pcm      *bufio.Writer
 	fragFile *os.File
 	frag     *bufio.Writer
+	evFile   *os.File
+	ev       *bufio.Writer
 	writeErr error
 }
 
 func newTimelineRecorder(dir string) (*timelineRecorder, error) {
-	pcmFile, err := os.OpenFile(filepath.Join(dir, "primary.pcm"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	fragFile, err := os.OpenFile(filepath.Join(dir, "transcript.jsonl"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		_ = pcmFile.Close()
-		return nil, err
+	var files [3]*os.File
+	for k, name := range []string{"primary.pcm", "transcript.jsonl", timelineEventsFile} {
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			for _, open := range files[:k] {
+				_ = open.Close()
+			}
+			return nil, err
+		}
+		files[k] = f
 	}
 	return &timelineRecorder{
-		timelineTrace: timelineTrace{dir: dir}, changed: make(chan struct{}, 1),
-		pcmFile: pcmFile, pcm: bufio.NewWriter(pcmFile), fragFile: fragFile, frag: bufio.NewWriter(fragFile),
+		timelineTrace: timelineTrace{dir: dir, events: timelineEvents{kept: true}}, changed: make(chan struct{}, 1),
+		pcmFile: files[0], pcm: bufio.NewWriter(files[0]), fragFile: files[1], frag: bufio.NewWriter(files[1]),
+		evFile: files[2], ev: bufio.NewWriter(files[2]),
 	}, nil
 }
 
@@ -965,11 +1263,14 @@ func (r *timelineRecorder) trace(e gptlive.TraceEvent) {
 		return
 	}
 	if e.N != r.n && r.clockFault == "" {
-		kind := "an audio"
-		if e.Kind == gptlive.TraceTranscript {
-			kind = "a transcript"
+		kind := "an audio delta"
+		switch e.Kind {
+		case gptlive.TraceTranscript:
+			kind = "a transcript delta"
+		case gptlive.TraceServer:
+			kind = "a server event"
 		}
-		r.clockFault = fmt.Sprintf("at %s delta %.3f s into the stream the adapter's n is %d, the instrument's count %d", kind, float64(r.n)/timelineRate, e.N, r.n)
+		r.clockFault = fmt.Sprintf("at %s %.3f s into the stream the adapter's n is %d, the instrument's count %d", kind, float64(r.n)/timelineRate, e.N, r.n)
 	}
 	switch e.Kind {
 	case gptlive.TraceAudio:
@@ -989,6 +1290,17 @@ func (r *timelineRecorder) trace(e gptlive.TraceEvent) {
 			_, err = r.frag.Write(append(line, '\n'))
 		}
 		r.keep(0, err)
+	case gptlive.TraceServer:
+		r.events.add(e.N, e.Event)
+		line := timelineEventLine{N: e.N, Event: e.Event}
+		data, err := json.Marshal(line)
+		if err != nil {
+			data, err = json.Marshal(timelineEventLine{N: e.N, Invalid: string(e.Event)})
+		}
+		if err == nil {
+			_, err = r.ev.Write(append(data, '\n'))
+		}
+		r.keep(0, err)
 	}
 }
 
@@ -998,12 +1310,11 @@ func (r *timelineRecorder) keep(_ int, err error) {
 	}
 }
 
-// questionStarted notes that a question's audio begins now, and returns its index and the
-// stream's count.
+// questionStarted notes that a question begins now, and returns its index and the stream's count.
 func (r *timelineRecorder) questionStarted(name, kind string) (int, int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.questions = append(r.questions, timelineQuestion{name: name, kind: kind, start: r.n, interrupt: -1})
+	r.questions = append(r.questions, timelineQuestion{name: name, kind: kind, start: r.n, interrupt: -1, searchTimeout: -1})
 	return len(r.questions) - 1, r.n
 }
 
@@ -1021,6 +1332,30 @@ func (r *timelineRecorder) interruptStarted(i int) int64 {
 	defer r.mu.Unlock()
 	r.questions[i].interrupt = r.n
 	return r.n
+}
+
+// searchUnanswered says whether a search GPT-Live began at or after start is not yet answered
+// (timelineEvents.searchUnanswered); last is the answer's last loud frame's end.
+func (r *timelineRecorder) searchUnanswered(start, last int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.events.searchUnanswered(start, last)
+}
+
+// searchTimedOut notes that the run stopped waiting for question i's search's answer at the
+// stream's count now, and returns the question's name.
+func (r *timelineRecorder) searchTimedOut(i int) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.questions[i].searchTimeout = r.n
+	return r.questions[i].name
+}
+
+// timedOut says whether the run stopped waiting for question i's search's answer.
+func (r *timelineRecorder) timedOut(i int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.questions[i].searchTimeout >= 0
 }
 
 // speechEnded notes that a SpeechEnded came now.
@@ -1053,7 +1388,7 @@ func (r *timelineRecorder) answerSince(from int64) (first, last, now int64, hear
 	return first, last, r.n, heard
 }
 
-// noteStopped keeps why the session ended short, the first reason given.
+// noteStopped keeps why the run ended short, the first reason given.
 func (r *timelineRecorder) noteStopped(why string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1062,8 +1397,28 @@ func (r *timelineRecorder) noteStopped(why string) {
 	}
 }
 
-// setStopped keeps why the session stopped, in place of any short end noted before: a refusal of
-// the recorder's status, an interrupt, or a session that would not open.
+// noteReopened keeps why a session ended short, after which the run went on in a new one, and how
+// many questions each session so far asked, and writes run-end.json with them, provisional while
+// the run holds its end: a run killed in a later session leaves a record that names each session
+// it kept.
+func (r *timelineRecorder) noteReopened(why string, asked []int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reopened, r.asked = append(r.reopened, why), asked
+	return writeTimelineEnd(r.dir, r.stopped, !r.endHeld, r.reopened, r.asked)
+}
+
+// writeEnd writes run-end.json as the run stands, with how many questions each session asked,
+// provisional while the run holds its end.
+func (r *timelineRecorder) writeEnd(asked []int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.asked = asked
+	return writeTimelineEnd(r.dir, r.stopped, !r.endHeld, r.reopened, r.asked)
+}
+
+// setStopped keeps why the run stopped, in place of any short end noted before: a refusal of the
+// recorder's status, an interrupt, or a session that would not open.
 func (r *timelineRecorder) setStopped(why string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1086,7 +1441,100 @@ func (r *timelineRecorder) finishEnd(why string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.stopped = why
-	return writeTimelineEnd(r.dir, why, true)
+	return writeTimelineEnd(r.dir, why, true, r.reopened, r.asked)
+}
+
+// timelineRun is a live run's record: a recorder per GPT-Live session, the first in the run's
+// directory, which keeps the run's end (run-end.json), and each later one in session-N under it.
+type timelineRun struct {
+	dir      string
+	sessions []*timelineRecorder
+}
+
+func newTimelineRun(dir string) (*timelineRun, error) {
+	rec, err := newTimelineRecorder(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &timelineRun{dir: dir, sessions: []*timelineRecorder{rec}}, nil
+}
+
+// timelineSessionDir is where a run in dir keeps its nth session, from 2: the first is dir.
+func timelineSessionDir(dir string, n int) string {
+	return filepath.Join(dir, fmt.Sprintf("session-%d", n))
+}
+
+func (run *timelineRun) first() *timelineRecorder   { return run.sessions[0] }
+func (run *timelineRun) current() *timelineRecorder { return run.sessions[len(run.sessions)-1] }
+
+// settle decides what session p's end means for the run. When it ended short (shortReason) and
+// ctx goes on, after it answered a question, the run keeps why in run-end.json and goes on in a
+// new session (reopen true); having answered none, the run ended short, and run-end.json says
+// why. A session that ended with its questions done, a close GPT-Live sent after them included,
+// or ctx's end leaves the run as it is.
+func (run *timelineRun) settle(ctx context.Context, p *timelinePlay) (reopen bool, err error) {
+	why := p.shortReason()
+	switch {
+	case why == "" || p.done || ctx.Err() != nil:
+		return false, nil
+	case !p.heard:
+		run.first().noteStopped(p.shortOf(why))
+		return false, nil
+	}
+	return true, run.reopen(p.shortOf(why))
+}
+
+// reopen closes the current session's recorder, keeps why that session ended, and how many
+// questions each session so far asked, in run-end.json, and starts the next session's recorder
+// in session-N.
+func (run *timelineRun) reopen(why string) error {
+	if err := run.current().close(); err != nil {
+		return err
+	}
+	if err := run.first().noteReopened(why, run.asked()); err != nil {
+		return err
+	}
+	dir := timelineSessionDir(run.dir, len(run.sessions)+1)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return err
+	}
+	rec, err := newTimelineRecorder(dir)
+	if err != nil {
+		return err
+	}
+	rec.later = true
+	run.sessions = append(run.sessions, rec)
+	return nil
+}
+
+// close ends the recording of the run's last session, and writes run-end.json, provisional
+// while the run holds its end (holdEnd).
+func (run *timelineRun) close() error {
+	err := run.current().close()
+	if len(run.sessions) > 1 {
+		err = errors.Join(err, run.first().writeEnd(run.asked()))
+	}
+	return err
+}
+
+// asked is how many questions each session asked, in order.
+func (run *timelineRun) asked() []int {
+	out := make([]int, len(run.sessions))
+	for k, rec := range run.sessions {
+		rec.mu.Lock()
+		out[k] = len(rec.questions)
+		rec.mu.Unlock()
+	}
+	return out
+}
+
+// traces is each session's trace, in order.
+func (run *timelineRun) traces() []*timelineTrace {
+	out := make([]*timelineTrace, len(run.sessions))
+	for k, rec := range run.sessions {
+		out[k] = &rec.timelineTrace
+	}
+	return out
 }
 
 // count is the stream's count now.
@@ -1097,16 +1545,18 @@ func (r *timelineRecorder) count() int64 {
 }
 
 // resumed says whether the answer playing before a question went on after the question's clip
-// started at start and ended at end (D23): a loud frame that starts before end, when no answer to
-// the question can have begun; or a loud frame that starts at or after end whose text came after
-// start, has its start_ms and end_ms, and falls in the predecessor's run. A loud frame's text is
-// the last lettered fragment that arrived at or before its start (text leads its audio), and the
-// predecessor's run is D18's run of the last lettered fragment that arrived before start: a run
-// is one answer. A timed fragment's run follows from its own times, so it shows the answer went
-// on; an untimed one stays in the run before it whoever's it is, so it shows nothing. Audio with
-// no such text counts as the question's own answer, and the question stays back, whose unknown
-// words are bounded: on the wire a new answer's timeline comes 2 s or more after the last one
-// (run 2: 9.8 s or more apart), so it starts a new run.
+// started at start and ended at end (D23): a loud frame whose text falls in the predecessor's
+// run, and which is the predecessor's: while the clip plays, text that came before start, or
+// text with its start_ms and end_ms; after it, only text that came after start with its start_ms
+// and end_ms. A loud frame's text is the last lettered fragment that arrived at or before its
+// start (text leads its audio), and the predecessor's run is D18's run of the last lettered
+// fragment that arrived before start: a run is one answer. A timed fragment's run follows from
+// its own times, so it shows the answer went on; an untimed one stays in the run before it
+// whoever's it is, so it shows nothing. Audio with no such text counts as the question's own,
+// and the question stays back, whose unknown words are bounded: GPT-Live's reply to the
+// question's wake word, which it speaks while the clip plays ("Yep."), and its answer each come
+// on the wire 2 s or more after the answer before them (run 2: 9.8 s or more apart), so each
+// starts a new run.
 func (r *timelineRecorder) resumed(start, end int64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1140,10 +1590,12 @@ func (r *timelineRecorder) resumed(start, end int64) bool {
 				continue
 			}
 			at := d.start + int64(f*timelineFrame)
-			if at < end {
-				return true
+			text := textAt(at)
+			if text < 0 || runOf(text) != predecessor {
+				continue
 			}
-			if text := textAt(at); text >= 0 && r.fragments[text].N >= start && r.fragments[text].StartMS != nil && r.fragments[text].EndMS != nil && runOf(text) == predecessor {
+			timed := r.fragments[text].StartMS != nil && r.fragments[text].EndMS != nil
+			if r.fragments[text].N < start && at < end || timed && r.fragments[text].N >= start {
 				return true
 			}
 		}
@@ -1152,7 +1604,7 @@ func (r *timelineRecorder) resumed(start, end int64) bool {
 }
 
 // close ends the recording: later Trace calls are dropped, and the files are written out,
-// questions.jsonl, adapter-clock.json and run-end.json among them.
+// questions.jsonl, adapter-clock.json and, for a run's first recorder, run-end.json among them.
 func (r *timelineRecorder) close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1164,9 +1616,16 @@ func (r *timelineRecorder) close() error {
 	r.keep(0, r.pcmFile.Close())
 	r.keep(0, r.frag.Flush())
 	r.keep(0, r.fragFile.Close())
+	r.keep(0, r.ev.Flush())
+	r.keep(0, r.evFile.Close())
 	r.keep(0, writeTimelineQuestions(r.dir, r.questions))
 	r.keep(0, writeTimelineClock(r.dir, r.clockFault))
-	r.keep(0, writeTimelineEnd(r.dir, r.stopped, !r.endHeld))
+	if !r.later {
+		if r.asked == nil {
+			r.asked = []int{len(r.questions)}
+		}
+		r.keep(0, writeTimelineEnd(r.dir, r.stopped, !r.endHeld, r.reopened, r.asked))
+	}
 	return r.writeErr
 }
 
@@ -1188,18 +1647,26 @@ func writeTimelineClock(dir, fault string) error {
 
 // timelineEndLine is run-end.json: why the live run stopped before its questions were done ("" when
 // it did not): the recorder leaving pause, an interrupt, a session that would not open, or a short
-// end (the session ending; timelineUnanswered questions in a row with no answer). The kept files
-// cannot show it: a run cut short looks like a shorter run. Final is set once nothing more can
-// change how the run ended: its last status read and interrupt check are over.
+// end (the session ending; timelineUnanswered questions in a row with no answer) of a session that
+// answered no question. The kept files cannot show it: a run cut short looks like a shorter run.
+// Final is set once nothing more can change how the run ended: its last status read and
+// interrupt check are over. Reopened is why each session that ended short after it answered a
+// question ended, in order: the run went on in a new session, session-N, after each. Asked is
+// how many questions each session asked, in order, those of a session still open when the record
+// was written left out: -score checks each questions.jsonl against it, so that a question whose
+// line is lost cannot take its kind out of the verdict.
 type timelineEndLine struct {
-	Stopped *string `json:"stopped"`
-	Final   bool    `json:"final"`
+	Stopped  *string  `json:"stopped"`
+	Final    bool     `json:"final"`
+	Reopened []string `json:"reopened,omitempty"`
+	Asked    []int    `json:"asked,omitempty"`
 }
 
 // writeTimelineEnd writes run-end.json with why the live run stopped early, "" for a normal end,
-// final or provisional.
-func writeTimelineEnd(dir, stopped string, final bool) error {
-	data, err := json.Marshal(timelineEndLine{Stopped: &stopped, Final: final})
+// final or provisional, why each session it went on from ended, and how many questions each
+// session asked.
+func writeTimelineEnd(dir, stopped string, final bool, reopened []string, asked []int) error {
+	data, err := json.Marshal(timelineEndLine{Stopped: &stopped, Final: final, Reopened: reopened, Asked: asked})
 	if err != nil {
 		return err
 	}
@@ -1211,6 +1678,9 @@ func writeTimelineQuestions(dir string, questions []timelineQuestion) error {
 	var buf bytes.Buffer
 	for _, q := range questions {
 		line := timelineQuestionLine{Name: q.name, Kind: q.kind, N: q.start}
+		if q.searchTimeout >= 0 {
+			line.SearchTimeout = &q.searchTimeout
+		}
 		if q.interrupt >= 0 {
 			line.Interrupt = &q.interrupt
 		}
@@ -1232,13 +1702,15 @@ func keptErrorf(format string, args ...any) error {
 	return &timelineKeptError{err: fmt.Errorf(format, args...)}
 }
 
-// loadTimelineTrace reads a kept run's directory for -score: primary.pcm, cut into the 100 ms
+// loadTimelineTrace reads a kept session's directory for -score: primary.pcm, cut into the 100 ms
 // deltas GPT-Live's primary connection sends; transcript.jsonl; questions.jsonl, or, with none (a
-// run kept before the kinds, as run 2), one list question from the stream's start;
-// adapter-clock.json, the live run's check of the adapter's count; and run-end.json, why the
-// live run stopped early. Each SpeechEnded is placed where D1 closes its speech. An unreadable
-// directory or file is an error; files that disagree are a timelineKeptError.
-func loadTimelineTrace(dir string) (*timelineTrace, error) {
+// run kept before the kinds, as run 2), one list question from the stream's start; events.jsonl,
+// GPT-Live's other server events, when the run kept them; adapter-clock.json, the live run's
+// check of the adapter's count; and run-end.json, why the live run stopped early and why each
+// session it went on from ended. Each SpeechEnded is placed where D1 closes its speech. A later
+// session (later) may have asked no question. An unreadable directory or file is an error; files
+// that disagree are a timelineKeptError.
+func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 	tr := &timelineTrace{dir: dir}
 	pcm, err := os.Open(filepath.Join(dir, "primary.pcm"))
 	if err != nil {
@@ -1266,6 +1738,9 @@ func loadTimelineTrace(dir string) (*timelineTrace, error) {
 		return nil, err
 	}
 	for k, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+		if len(line) == 0 { // GPT-Live said nothing in the session
+			continue
+		}
 		var f gptlive.Fragment
 		if err := json.Unmarshal(line, &f); err != nil {
 			return nil, keptErrorf("transcript.jsonl line %d: %v", k+1, err)
@@ -1282,27 +1757,69 @@ func loadTimelineTrace(dir string) (*timelineTrace, error) {
 	}
 	data, err = os.ReadFile(filepath.Join(dir, timelineQuestionsFile))
 	switch {
+	case errors.Is(err, fs.ErrNotExist) && later:
+		return nil, keptErrorf("the session holds no %s: a later session's questions are always kept, and its kinds would leave the verdict", timelineQuestionsFile)
 	case errors.Is(err, fs.ErrNotExist):
-		tr.questions, tr.noQuestions = []timelineQuestion{{name: "the whole run", kind: kindList, interrupt: -1}}, true
+		tr.questions, tr.noQuestions = []timelineQuestion{{name: "the whole run", kind: kindList, interrupt: -1, searchTimeout: -1}}, true
 	case err != nil:
 		return nil, err
 	default:
 		for k, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+			if len(line) == 0 { // a later session that asked nothing
+				continue
+			}
 			var q timelineQuestionLine
 			if err := json.Unmarshal(line, &q); err != nil {
+				var old struct {
+					SearchTimeout *bool `json:"search_timeout"`
+				}
+				if json.Unmarshal(line, &old) == nil && old.SearchTimeout != nil {
+					return nil, keptErrorf("%s line %d: search_timeout %t is the format of d11c3210, which says the run stopped waiting for a search but not where on the stream, so the search's late answer cannot be told from a later question's", timelineQuestionsFile, k+1, *old.SearchTimeout)
+				}
 				return nil, keptErrorf("%s line %d: %v", timelineQuestionsFile, k+1, err)
 			}
 			if !slices.Contains(timelineKinds, q.Kind) || q.N < 0 || q.N > tr.n || len(tr.questions) > 0 && q.N < tr.questions[len(tr.questions)-1].start {
 				return nil, keptErrorf("%s line %d: kind %q at sample %d is no question of this run", timelineQuestionsFile, k+1, q.Kind, q.N)
 			}
-			question := timelineQuestion{name: q.Name, kind: q.Kind, start: q.N, interrupt: -1}
+			question := timelineQuestion{name: q.Name, kind: q.Kind, start: q.N, interrupt: -1, searchTimeout: -1}
+			if q.SearchTimeout != nil {
+				if *q.SearchTimeout < q.N || *q.SearchTimeout > tr.n {
+					return nil, keptErrorf("%s line %d: search_timeout at sample %d, outside the question's %d to the stream's %d", timelineQuestionsFile, k+1, *q.SearchTimeout, q.N, tr.n)
+				}
+				question.searchTimeout = *q.SearchTimeout
+			}
 			if q.Interrupt != nil {
 				question.interrupt = *q.Interrupt
 			}
 			tr.questions = append(tr.questions, question)
 		}
-		if len(tr.questions) == 0 {
+		if len(tr.questions) == 0 && !later {
 			return nil, keptErrorf("%s names no question", timelineQuestionsFile)
+		}
+	}
+	data, err = os.ReadFile(filepath.Join(dir, timelineEventsFile))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return nil, err
+	default:
+		tr.events.kept = true
+		for k, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+			if len(line) == 0 {
+				continue
+			}
+			var e timelineEventLine
+			if err := json.Unmarshal(line, &e); err != nil {
+				return nil, keptErrorf("%s line %d: %v", timelineEventsFile, k+1, err)
+			}
+			if e.N < 0 || e.N > tr.n {
+				return nil, keptErrorf("%s line %d came at sample %d, outside primary.pcm's %d", timelineEventsFile, k+1, e.N, tr.n)
+			}
+			raw := []byte(e.Event)
+			if e.Event == nil {
+				raw = []byte(e.Invalid)
+			}
+			tr.events.add(e.N, raw)
 		}
 	}
 	data, err = os.ReadFile(filepath.Join(dir, timelineClockFile))
@@ -1329,12 +1846,94 @@ func loadTimelineTrace(dir string) (*timelineTrace, error) {
 		if err := json.Unmarshal(data, &end); err != nil || end.Stopped == nil {
 			return nil, keptErrorf("%s holds no stop reason, not even \"\": %s", timelineEndFile, bytes.TrimSpace(data))
 		}
-		tr.stopped, tr.endUnfinished = *end.Stopped, !end.Final
+		tr.stopped, tr.endUnfinished, tr.reopened, tr.asked = *end.Stopped, !end.Final, end.Reopened, end.Asked
 	}
 	for _, sp := range timelineSpeeches(tr.deltas) {
 		tr.speechEnds = append(tr.speechEnds, sp.out.end)
 	}
 	return tr, nil
+}
+
+// reportTimelineEvents reports what GPT-Live's other server events say (events.jsonl): how many
+// of each type came, when the session expires, its searches (delegations), its context window,
+// each info and error, and its close.
+func reportTimelineEvents(rep *timelineReport, ev *timelineEvents) {
+	if !ev.kept {
+		rep.printf("GPT-Live events: none kept (no %s)", timelineEventsFile)
+		return
+	}
+	var types []string
+	for _, t := range slices.Sorted(maps.Keys(ev.types)) {
+		types = append(types, fmt.Sprintf("%s %d", t, ev.types[t]))
+	}
+	rep.printf("GPT-Live events: %d kept in %s (%s)", ev.count, timelineEventsFile, strings.Join(types, ", "))
+	if ev.expiresAt != 0 {
+		rep.printf("GPT-Live session: expires at %s (session.started's expires_at)", time.Unix(ev.expiresAt, 0).UTC().Format(time.RFC3339))
+	}
+	ended, failed := 0, 0
+	for _, d := range ev.delegations {
+		if d.ended >= 0 {
+			ended++
+		}
+		if d.failed != "" {
+			failed++
+		}
+	}
+	rep.printf("GPT-Live searches: %d created, %d ended (%d failed or incomplete), %d never ended", len(ev.delegations), ended, failed, len(ev.delegations)-ended)
+	if len(ev.ratios) == 0 {
+		rep.printf("GPT-Live context window: no usage_ratio came; audio usage %.1f s", ev.usage)
+	} else {
+		last, top := ev.ratios[len(ev.ratios)-1], slices.MaxFunc(ev.ratios, func(a, b timelineRatio) int { return cmp.Compare(a.ratio, b.ratio) })
+		rep.printf("GPT-Live context window: usage_ratio last %.2f at %.1f s, highest %.2f at %.1f s; audio usage %.1f s", last.ratio, float64(last.at)/timelineRate, top.ratio, float64(top.at)/timelineRate, ev.usage)
+	}
+	for _, note := range ev.notes {
+		rep.printf("GPT-Live %s", note)
+	}
+	if ev.closed == "" {
+		rep.printf("GPT-Live session.closed: none came while the run recorded")
+	} else {
+		rep.printf("GPT-Live session.closed: reason %s at %.1f s", ev.closed, float64(ev.closedAt)/timelineRate)
+	}
+}
+
+// reportTimelineWeb reports the web questions: how many, in how many answers GPT-Live began a
+// search (a delegation created from the question's start to the next one's), and each whose
+// answer the run stopped waiting for (searchWait).
+func reportTimelineWeb(rep *timelineReport, tr *timelineTrace) {
+	var created []int64 // when each delegation was created, in order
+	for _, d := range tr.events.delegations {
+		created = append(created, d.created)
+	}
+	slices.Sort(created)
+	asked, searched := 0, 0
+	var timedOut []string
+	for i, q := range tr.questions {
+		if q.kind != kindWeb {
+			continue
+		}
+		asked++
+		end := int64(math.MaxInt64)
+		if i+1 < len(tr.questions) {
+			end = tr.questions[i+1].start
+		}
+		if k, _ := slices.BinarySearch(created, q.start); k < len(created) && created[k] < end {
+			searched++
+		}
+		if q.searchTimeout >= 0 {
+			timedOut = append(timedOut, q.name)
+		}
+	}
+	if asked == 0 {
+		return
+	}
+	line := fmt.Sprintf("web: %d asked; GPT-Live began a search in %d of their answers", asked, searched)
+	if !tr.events.kept {
+		line = fmt.Sprintf("web: %d asked; with no %s their searches are not known", asked, timelineEventsFile)
+	}
+	if len(timedOut) > 0 {
+		line += fmt.Sprintf("; the run stopped waiting for the search's answer of %d: %s", len(timedOut), strings.Join(timedOut, ", "))
+	}
+	rep.printf("%s", line)
 }
 
 // timelineSpan is [start, end) on the primary stream, in samples.
@@ -1515,15 +2114,82 @@ func timelineRegions(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 	return regions, nil
 }
 
-// analyseTimeline reads a run: the answers and their quiet runs; each speech's word times from
-// Deepgram, matched to the transcript's words; each measured word's window and outcome by D18's
-// rule; the report per kind of question, windows.jsonl, the controls, and the verdict.
+// analyseTimeline reads a run of one session (analyseRun).
 func analyseTimeline(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram, o *timelineOptions) *timelineReport {
+	return analyseRun(ctx, []*timelineTrace{tr}, dg, o)
+}
+
+// analyseRun reads a run's sessions, each on its own primary stream (analyseSession), and gives
+// the run's verdict over all of them (timelineVerdict). A session that cannot be read, or whose
+// adapter's clock was not the stream's, decides the run alone. With more than one session the
+// report gives each session's lines after its number, why each session the run went on from
+// ended, and the words of all of them per kind.
+func analyseRun(ctx context.Context, trs []*timelineTrace, dg *timelineDeepgram, o *timelineOptions) *timelineReport {
+	if len(trs) == 1 {
+		rep, s := analyseSession(ctx, trs[0], dg, o)
+		if s != nil {
+			rep.verdict = timelineVerdict(trs[0], []*timelineSessionResult{s})
+		}
+		return rep
+	}
+	rep := &timelineReport{}
+	var stream int64
+	for _, tr := range trs {
+		stream += tr.n
+	}
+	rep.printf("gptlive-timeline: %d GPT-Live sessions, %.1f s of primary stream in all", len(trs), samplesMS(stream)/1000)
+	for k, why := range trs[0].reopened {
+		rep.printf("session %d ended short: %s; the run went on in session %d (%s)", k+1, why, k+2, filepath.Base(trs[k+1].dir))
+	}
+	var sessions []*timelineSessionResult
+	for k, tr := range trs {
+		srep, s := analyseSession(ctx, tr, dg, o)
+		for _, line := range srep.lines {
+			rep.printf("session %d: %s", k+1, line)
+		}
+		rep.words, rep.regions, rep.scored = rep.words+srep.words, rep.regions+srep.regions, append(rep.scored, srep.scored...)
+		if s == nil {
+			head, rest, _ := strings.Cut(srep.verdict, ": ")
+			rep.verdict = fmt.Sprintf("%s: session %d: %s", head, k+1, rest)
+			return rep
+		}
+		sessions = append(sessions, s)
+	}
+	tallies, kinds := mergeTimelineTallies(sessions)
+	for _, kind := range append([]string{"overall"}, kinds...) {
+		all := &timelineReport{}
+		reportTimelineTally(all, kind, tallies[kind])
+		for _, line := range all.lines {
+			rep.printf("all sessions: %s", line)
+		}
+	}
+	rep.verdict = timelineVerdict(trs[0], sessions)
+	return rep
+}
+
+// timelineSessionResult is what the run's verdict takes of one session: its measured words as
+// D18 decides them, their tallies per kind, control (a)'s and control (b)'s results, and the
+// answers, speeches and positions with no measured word (sample).
+type timelineSessionResult struct {
+	tr                  *timelineTrace
+	scored              []timelineScored
+	tallies             map[string]*timelineTally
+	controlA            string
+	insertOK, insertRan bool
+	sample              string
+}
+
+// analyseSession reads one session: the answers and their quiet runs; each speech's word times
+// from Deepgram, matched to the transcript's words; each measured word's window and outcome by
+// D18's rule; the report per kind of question, windows.jsonl and the controls. A session that
+// cannot be read, or whose adapter's clock was not the stream's, gives the report's verdict and
+// no result.
+func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram, o *timelineOptions) (*timelineReport, *timelineSessionResult) {
 	rep := &timelineReport{}
 	// Deepgram hears every run, the scoring of a kept one included: control (b) asks it again.
 	if dg.unready != nil {
 		rep.verdict = fmt.Sprintf("UNKNOWN: deepgram: %v", dg.unready)
-		return rep
+		return rep, nil
 	}
 	speeches := timelineSpeeches(tr.deltas)
 	loud := timelineLoudFrames(tr.deltas, speeches)
@@ -1539,16 +2205,16 @@ func analyseTimeline(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 	pcm, err := os.Open(filepath.Join(tr.dir, "primary.pcm"))
 	if err != nil {
 		rep.verdict = fmt.Sprintf("UNKNOWN: the primary stream cannot be read: %v", err)
-		return rep
+		return rep, nil
 	}
 	defer func() { _ = pcm.Close() }()
 	regions, err := timelineRegions(ctx, tr, dg, speeches, pcm)
 	if err != nil {
 		rep.verdict = "UNKNOWN: " + err.Error()
-		return rep
+		return rep, nil
 	}
-	// A word is measured only when its text occurs once in the whole transcript and once in
-	// Deepgram's words for the run: then the two can be nothing but each other, whatever
+	// A word is measured only when its text occurs once in the session's whole transcript and
+	// once in Deepgram's words for the session: then the two can be nothing but each other, whatever
 	// their times, and a word whose audio lies far from its transcript times is still found.
 	// Every other word, "the" and every repeat, is not measured and decides nothing.
 	said := gptlive.TranscriptWords(tr.fragments)
@@ -1614,7 +2280,9 @@ func analyseTimeline(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 	rep.printf("primary stream: %.1f s", samplesMS(tr.n)/1000)
 	if !tr.noQuestions {
 		reportTimelineQuestions(rep, tr, spans)
+		reportTimelineWeb(rep, tr)
 	}
+	reportTimelineEvents(rep, &tr.events)
 	anchored := 0
 	for _, a := range ruled.anchors {
 		if a.Reason == "" {
@@ -1690,17 +2358,16 @@ func analyseTimeline(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 	}
 	if err := writeTimelineWindows(tr, said, scored); err != nil {
 		rep.verdict = fmt.Sprintf("UNKNOWN: %s could not be written: %v", timelineWindowsFile, err)
-		return rep
+		return rep, nil
 	}
 
 	if tr.clockFault != "" {
 		rep.verdict = "FAIL: the adapter's clock is not the primary stream's (" + tr.clockFault + ")"
-		return rep
+		return rep, nil
 	}
 	// Control (a) and the verdict take the one decision, timelineOutside: a control that the
 	// decision lets through means the decision that passes the run cannot fail.
-	controlA := controlTimelineCoverage(rep, scored, tr)
-	insertOK, insertRan := false, false
+	s := &timelineSessionResult{tr: tr, scored: scored, tallies: tallies, controlA: controlTimelineCoverage(rep, scored, tr), sample: uncovered}
 	for k, rg := range regions {
 		if matched[k] < timelineInsertWords || len(rg.Words) < 4 {
 			continue
@@ -1712,19 +2379,50 @@ func analyseTimeline(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 		}
 		line, ok := insertControl(ctx, dg, audio, rg.Words)
 		rep.printf("control (b): 1000 ms of zeros after word 3 of the speech at %.2f s: %s", samplesMS(rg.Region[0])/1000, line)
-		insertOK, insertRan = ok, true
+		s.insertOK, s.insertRan = ok, true
 		break
 	}
-	rep.verdict = timelineVerdict(tr, scored, tallies, kinds, controlA, insertOK, insertRan, uncovered)
-	return rep
+	return rep, s
 }
 
-// timelineVerdict is a run's verdict (D22), per kind of question asked, once its controls ran.
-// A word outside its window FAILs the run only on word times control (b) showed follow the
-// audio, only once control (a) showed the check can fail, and only on arrival counts the live
-// run checked; a kind short of words, or of known words, then makes it UNKNOWN.
-func timelineVerdict(tr *timelineTrace, scored []timelineScored, tallies map[string]*timelineTally, kinds []string, controlA string, insertOK, insertRan bool, sample string) string {
-	windowed := slices.ContainsFunc(scored, func(s timelineScored) bool { return s.windowed })
+// mergeTimelineTallies is the sessions' tallies added up per kind, and the kinds asked in any of
+// them, in the report's order.
+func mergeTimelineTallies(sessions []*timelineSessionResult) (map[string]*timelineTally, []string) {
+	tallies := map[string]*timelineTally{}
+	asked := map[string]bool{}
+	for _, s := range sessions {
+		for _, kind := range s.tr.kinds() {
+			asked[kind] = true
+		}
+		for kind, t := range s.tallies {
+			all := tallies[kind]
+			if all == nil {
+				all = &timelineTally{reasons: map[string]int{}, gap: -1}
+				tallies[kind] = all
+			}
+			all.measured, all.outside, all.unknown = all.measured+t.measured, all.outside+t.outside, all.unknown+t.unknown
+			for reason, n := range t.reasons {
+				all.reasons[reason] += n
+			}
+			all.delays, all.h2, all.gap = append(all.delays, t.delays...), append(all.h2, t.h2...), max(all.gap, t.gap)
+		}
+	}
+	var kinds []string
+	for _, kind := range timelineKinds {
+		if asked[kind] {
+			kinds = append(kinds, kind)
+		}
+	}
+	return tallies, kinds
+}
+
+// timelineVerdict is a run's verdict (D22), per kind of question asked, once each session's
+// controls ran, over every session's words; run is the first session's trace, which holds how
+// the run ended. A word outside its window FAILs the run only on word times control (b) showed
+// follow the audio, only once control (a) showed the check can fail, and only on arrival counts
+// the live run checked; a kind short of words, or of known words, then makes it UNKNOWN.
+func timelineVerdict(run *timelineTrace, sessions []*timelineSessionResult) string {
+	tallies, kinds := mergeTimelineTallies(sessions)
 	var short, unknown, counts []string
 	for _, kind := range kinds {
 		t := tallies[kind]
@@ -1736,16 +2434,41 @@ func timelineVerdict(tr *timelineTrace, scored []timelineScored, tallies map[str
 			unknown = append(unknown, fmt.Sprintf("%s %d of %d", kind, t.unknown, t.measured))
 		}
 	}
-	switch outside := timelineOutside(scored, tr); {
-	case tr.stopped != "":
-		return "UNKNOWN: " + tr.stopped
-	case insertRan && !insertOK:
+	named := func(k int, s string) string {
+		if len(sessions) > 1 {
+			return fmt.Sprintf("session %d: %s", k+1, s)
+		}
+		return s
+	}
+	outside, total := map[string]int{}, 0
+	var controlA, samples []string
+	insertRan, insertFailed, windowed, clockUnchecked := false, false, false, false
+	for k, s := range sessions {
+		byKind, n := timelineOutsideCounts(s.scored, s.tr)
+		for kind, m := range byKind {
+			outside[kind] += m
+		}
+		total += n
+		if s.controlA != "" {
+			controlA = append(controlA, named(k, s.controlA))
+		}
+		insertRan, insertFailed = insertRan || s.insertRan, insertFailed || s.insertRan && !s.insertOK
+		windowed = windowed || slices.ContainsFunc(s.scored, func(w timelineScored) bool { return w.windowed })
+		clockUnchecked = clockUnchecked || s.tr.clockUnchecked
+		if s.sample != "" {
+			samples = append(samples, named(k, s.sample))
+		}
+	}
+	switch outside := timelineOutsideText(outside, total); {
+	case run.stopped != "":
+		return "UNKNOWN: " + run.stopped
+	case insertFailed:
 		return "UNKNOWN: Deepgram's word times do not follow the audio"
-	case controlA != "":
-		return "UNKNOWN: the coverage check cannot fail (" + controlA + ")"
-	case tr.clockUnchecked:
+	case len(controlA) > 0:
+		return "UNKNOWN: the coverage check cannot fail (" + strings.Join(controlA, "; ") + ")"
+	case clockUnchecked:
 		return fmt.Sprintf("UNKNOWN: the kept run holds no %s, the live run's check that the adapter counted the primary stream as the instrument did; every window rests on those counts", timelineClockFile)
-	case tr.endUnchecked:
+	case run.endUnchecked:
 		return fmt.Sprintf("UNKNOWN: the kept run holds no %s, which says whether the live run stopped before its questions were done", timelineEndFile)
 	case outside != "" && insertRan:
 		return "FAIL: " + outside
@@ -1757,8 +2480,8 @@ func timelineVerdict(tr *timelineTrace, scored []timelineScored, tallies map[str
 		return "UNKNOWN: the coverage check cannot fail: no measured word has a window"
 	case len(unknown) > 0:
 		return fmt.Sprintf("UNKNOWN: unknown words by kind: %s, more than %d%%", strings.Join(unknown, ", "), timelineUnknownPercent)
-	case sample != "":
-		return fmt.Sprintf("PASS (sample; %s): every measured word lies inside its window; %s", sample, strings.Join(counts, "; "))
+	case len(samples) > 0:
+		return fmt.Sprintf("PASS (sample; %s): every measured word lies inside its window; %s", strings.Join(samples, "; "), strings.Join(counts, "; "))
 	}
 	return "PASS: every measured word lies inside its window; " + strings.Join(counts, "; ")
 }
@@ -1778,6 +2501,18 @@ func (tr *timelineTrace) kinds() []string {
 // before the first.
 func (tr *timelineTrace) questionAt(at float64) int {
 	return sort.Search(len(tr.questions), func(i int) bool { return float64(tr.questions[i].start) > at }) - 1
+}
+
+// firstSearchTimeout is the question whose search the run first stopped waiting for in the
+// session, and where on the stream; -1 and 0 when none timed out.
+func (tr *timelineTrace) firstSearchTimeout() (question int, at int64) {
+	question = -1
+	for i, q := range tr.questions {
+		if q.searchTimeout >= 0 && (question < 0 || q.searchTimeout < at) {
+			question, at = i, q.searchTimeout
+		}
+	}
+	return question, at
 }
 
 // kindAt is the kind of the question whose answer holds sample at; "" before the first.
@@ -1830,12 +2565,15 @@ func timelineD18Window(fragments []gptlive.Fragment, words []gptlive.Word, i int
 }
 
 // Why a measured word with a window is unknown (D18's outcome); a word whose run has no anchor
-// is unknown for its anchor's reason.
+// is unknown for its anchor's reason. unknownSearchTimeout is not D18's: the word's audio comes
+// after the run stopped waiting for a web question's search in its session, when its question is
+// not known.
 const (
-	unknownGuard       = "G-b"
-	unknownTwoSpeeches = "two speeches"
-	unknownNoLoud      = "no loud frame"
-	unknownUndecided   = "undecided at the stream's end"
+	unknownGuard         = "G-b"
+	unknownTwoSpeeches   = "two speeches"
+	unknownNoLoud        = "no loud frame"
+	unknownUndecided     = "undecided at the stream's end"
+	unknownSearchTimeout = "after a search timed out"
 )
 
 // timelineReasons are the reasons the report counts, in its order.
@@ -1909,8 +2647,18 @@ func (s *timelineScored) outside() bool {
 // has no anchor, when G-b fires between its first lettered text's arrival and its decision, when
 // loud frames of two speeches lie in its window, or when no frame in its window is loud; else
 // confirmed. The instrument holds and drops nothing it can see, so no word is held. A word
-// unknown under D15 or D19 keeps its window, which the coverage check still reads.
+// unknown under D15 or D19 keeps its window, which the coverage check still reads. A word whose
+// audio begins at or after the session's first search timeout is unknown too, and belongs to the
+// question whose search timed out, never to a later one: the timed-out search's answer can still
+// come, and nothing tells it from a later question's own (Sol's reproduction on PR #277: a late
+// web answer made an unanswered list question PASS).
 func (r *timelineRuled) score(tr *timelineTrace, said []gptlive.Word, words []timelineWord, window timelineWindowFunc) []timelineScored {
+	timedOut, timeoutAt := tr.firstSearchTimeout()
+	afterTimeout := func(s *timelineScored) {
+		if timedOut >= 0 && s.audioStart >= float64(timeoutAt) {
+			s.question, s.unknown = timedOut, cmp.Or(s.unknown, unknownSearchTimeout)
+		}
+	}
 	out := make([]timelineScored, len(words))
 	for i, w := range words {
 		s := timelineScored{word: w, run: r.runOf[w.said], decided: -1, audioStart: w.audioStartMS * timelinePerMS, audioEnd: w.audioEndMS * timelinePerMS}
@@ -1923,6 +2671,7 @@ func (r *timelineRuled) score(tr *timelineTrace, said []gptlive.Word, words []ti
 		invalid := gptlive.Invalid(tr.fragments, &said[w.said], r.reset)
 		if !s.windowed {
 			s.unknown = cmp.Or(invalid, s.anchor.Reason)
+			afterTimeout(&s)
 			out[i] = s
 			continue
 		}
@@ -1944,6 +2693,7 @@ func (r *timelineRuled) score(tr *timelineTrace, said []gptlive.Word, words []ti
 		case !ok:
 			s.unknown = unknownUndecided
 		}
+		afterTimeout(&s)
 		out[i] = s
 	}
 	return out
@@ -2017,6 +2767,9 @@ func reportTimelineTally(rep *timelineReport, kind string, t *timelineTally) {
 	if n := t.reasons[gptlive.NoAnchorNoTimes]; n > 0 {
 		reasons = append(reasons, fmt.Sprintf("%s %d", gptlive.NoAnchorNoTimes, n))
 	}
+	if n := t.reasons[unknownSearchTimeout]; n > 0 {
+		reasons = append(reasons, fmt.Sprintf("%s %d", unknownSearchTimeout, n))
+	}
 	rep.printf("words %s: %d measured, %d outside their windows, %d unknown (%s; holds and drops are not seen here)", kind, t.measured, t.outside, t.unknown, strings.Join(reasons, ", "))
 	rep.printf("delay %s, from the word's audio end: window alone %s; with H2 %s", kind, delayStats(t.delays), delayStats(t.h2))
 	if t.gap < 0 {
@@ -2047,8 +2800,13 @@ func timelinePercentile(sorted []float64, p float64) float64 {
 // timelineOutside is the coverage check, the one the verdict and control (a) take: the measured
 // words whose audio lies outside their windows, by kind; "" when none does.
 func timelineOutside(scored []timelineScored, tr *timelineTrace) string {
-	byKind := map[string]int{}
-	total := 0
+	return timelineOutsideText(timelineOutsideCounts(scored, tr))
+}
+
+// timelineOutsideCounts is how many measured words lie outside their windows, by kind ("" for
+// those before the first question), and in all.
+func timelineOutsideCounts(scored []timelineScored, tr *timelineTrace) (byKind map[string]int, total int) {
+	byKind = map[string]int{}
 	for i := range scored {
 		if scored[i].outside() {
 			total++
@@ -2059,6 +2817,11 @@ func timelineOutside(scored []timelineScored, tr *timelineTrace) string {
 			byKind[kind]++
 		}
 	}
+	return byKind, total
+}
+
+// timelineOutsideText is the coverage check's finding from its counts; "" when none lies outside.
+func timelineOutsideText(byKind map[string]int, total int) string {
 	if total == 0 {
 		return ""
 	}

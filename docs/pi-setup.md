@@ -1785,39 +1785,51 @@ Run it on the Pi as `ghost-wispr`, outside meetings, with the unit paused and no
 It refuses otherwise. It reads `/api/status` again every 5 s from before it opens the session
 until it prints its report, the session's opening and the transcription included, and stops,
 closing its session, once that changes; a read still under way when the session ends counts, and
-one more read comes before any audio goes to Deepgram. It opens one GPT-Live session as voice B
+one more read comes before any audio goes to Deepgram. It opens a GPT-Live session as voice B
 does (the provider and credential of `voice.gptlive.model`, and `voice.backend_model`), with no
-functions. Its speaker is ALSA's `null` PCM, so nothing plays in the room, and its only input is
-the questions. It sends GPT-Live's own answers, and nothing of the room, to Deepgram's `nova-3`
-for their word times: prerecorded, unpunctuated, out of Deepgram's Model Improvement Program, at
-the recorder's transcription provider with its key.
+functions, and a new one when a session stops answering (step 2). Its speaker is ALSA's `null`
+PCM, so nothing plays in the room, and its only input is the questions. It sends GPT-Live's own
+answers, and nothing of the room, to Deepgram's `nova-3` for their word times: prerecorded,
+unpunctuated, out of Deepgram's Model Improvement Program, at the recorder's transcription
+provider with its key.
 
 1. Make the questions: WAV files of synthesized speech, as "Inject speech for acceptance" uses
    (the wake word, then the question), in 16 kHz mono 16-bit
    (`ffmpeg -i IN -ar 16000 -ac 1 -sample_fmt s16 OUT.wav`). Name each `NNN-<kind>.wav`: the kind
    is the part of the name after its first `-`, and a name with no `-` is a `list` question. The
-   command plays them in name order, so the names set the order of the kinds.
+   command plays them in name order, so the names set the order of the kinds. A question's answer
+   is GPT-Live's loud audio after the question's audio ends: its reply to the wake word while the
+   question plays ("Yep.") is not the answer. In the run of 2026-12-15 such a reply opened nearly
+   every question.
    - `list`: "Wispr, name twelve different fruits, one after another." Short nouns, about 10 s
      apart. A list question plays once the answer before it has had 5 s with no loud frame (a
      20 ms frame that peaks at 1000 of 32767 or more).
    - `explain`: sentence answers with long words, such as "Wispr, explain in four sentences how a
      heat pump moves heat out of a house." Paced as `list`.
-   - `web`: a question GPT-Live must search the web for: it says "one sec", then answers. Paced
-     as `list`.
+   - `web`: a question GPT-Live must search the web for: it says "one sec", then answers once the
+     search is done, and the next question waits for that answer. While a search GPT-Live began
+     after the question started (a Responses delegation, in `events.jsonl`) runs on, or no loud
+     frame has ended since it ended, the answer is not over; after that it waits 5 s with no loud
+     frame, as `list`. When a question's search has not answered 90 s after its audio, the
+     command marks `search_timeout` in `questions.jsonl` (where on the stream it stopped
+     waiting) and ends the session there, since the late answer could still come in it and
+     would be taken for the next question's; the run goes on in a new session from the question
+     after it (step 2).
    - `back`: a short follow-up, played once the answer before it has had 2 s with no loud frame
      (the voice's speech closed), so the answers come about 4 s apart. Put each after a `list` or
      `explain` question. When the answer before it goes on after the follow-up started (a pause
-     inside that answer outlasted 2 s), it is recorded as `barge`: audio while the follow-up
-     plays, or audio after it whose text has its `start_ms` and `end_ms` and continues that
-     answer's run of transcript (the rule's runs: one run is one answer). Text with no times
-     shows nothing of whose answer it is, so the question stays `back`, whose unknown words are
-     bounded.
+     inside that answer outlasted 2 s), it is recorded as `barge`: audio whose text continues
+     that answer's run of transcript (the rule's runs: one run is one answer), text that came
+     before the follow-up while it plays, or text with its `start_ms` and `end_ms` while it plays
+     or after it. Text with no times shows nothing of whose answer it is, so the question stays
+     `back`, whose unknown words are bounded; so does the reply to its own wake word, which comes
+     on a timeline of its own.
    - `barge`: 4 s after its answer's first loud frame, the command plays `interrupt.wav`
      ("Wait, stop.", with no wake word), and the next question waits 5 s with no loud frame
      after that. A directory with a `barge` question and no `interrupt.wav` is refused (exit 2);
      `interrupt.wav` is never asked.
 
-   Only a word that occurs once in the whole run is measured (step 4), so ask for answers whose
+   Only a word that occurs once in its session is measured (step 4), so ask for answers whose
    words do not repeat, each question about a different thing, and never the same question
    twice.
 2. Run it in the directory and with the environment the recorder has, as the speaker labels'
@@ -1835,15 +1847,30 @@ the recorder's transcription provider with its key.
    twice repeats its answer's words, which are then not measured. It keeps in `-out` (a new
    temporary directory unless given, mode 0700) GPT-Live's stream (`primary.pcm`), its
    transcript (`transcript.jsonl`), the questions asked (`questions.jsonl`: each one's name,
-   kind, where it started on the stream, and where `interrupt.wav` started in a `barge` answer),
-   Deepgram's answers (`deepgram-regions.json`), each measured word's window (`windows.jsonl`),
-   the run's check that GPT-Live's adapter counted the stream as the command did
-   (`adapter-clock.json`) and why the run stopped before its questions were done, if it did
-   (`run-end.json`, marked final only once its last status read and interrupt check are over,
-   after the transcription), and deletes them at the end unless `-keep` is given. Three
-   questions in a row with no answer within 30 s, the last three of `-once` included, a session
-   that ends, or the recorder leaving pause, during the session or the transcription, stop it
-   early, UNKNOWN; Ctrl-C stops it too.
+   kind, where it started on the stream, where `interrupt.wav` started in a `barge` answer, and
+   `search_timeout` for a `web` answer it stopped waiting for),
+   GPT-Live's other server events,
+   each with where it came on the stream (`events.jsonl`: the session's start, with when it
+   expires, and its close, with why; each search's start and end; the context window's
+   `usage_ratio`; and each notice and error), Deepgram's answers (`deepgram-regions.json`), each
+   measured word's window (`windows.jsonl`), the run's check that GPT-Live's adapter counted the
+   stream as the command did (`adapter-clock.json`) and why the run stopped before its questions
+   were done, if it did (`run-end.json`, marked final only once its last status read and
+   interrupt check are over, after the transcription), and deletes them at the end unless
+   `-keep` is given.
+
+   GPT-Live can stop answering a session without closing it: the D23 run of 2026-12-15 went
+   silent 3,305 s into its stream, with no error and no close. When three questions in a row get
+   no answer within 30 s, the last three of `-once` included, GPT-Live closes the session, or its
+   primary stream stops (a stream that brings nothing for 30 s while an answer waits on it), the
+   session ends. If it answered a question, the command closes it, opens a new GPT-Live session
+   and asks again from the first question the old one left unanswered. A web question whose
+   search timed out ends its session too, and the new one asks from the question after it. It
+   keeps each new session's files, all but `run-end.json`, in `session-2`, `session-3` and on
+   under `-out`, and in `run-end.json` why each session ended (`reopened`) and how many
+   questions each asked (`asked`). A session that answered no question stops the run early,
+   UNKNOWN, as the recorder leaving pause does, during a session or the transcription; Ctrl-C
+   stops it too.
 3. Score a kept run again, with the same `systemd-run` line and this command in place of the
    last line:
 
@@ -1852,26 +1879,38 @@ the recorder's transcription provider with its key.
    ```
 
    `-score` opens no session, reads no `/api/status` and needs no paused recorder. It reads the
-   kept files, asks Deepgram only for what `deepgram-regions.json` does not hold (it writes the
-   file then) and for control (b), prints the same report and verdict, and writes
-   `windows.jsonl` again. It keeps what the live run saw that the kept files cannot show: a fault
-   in `adapter-clock.json` FAILs the run again, a reason in `run-end.json` makes it UNKNOWN again,
-   and a kept directory with no `adapter-clock.json`, no `run-end.json`, or a `run-end.json` not
-   marked final (a run killed before it ended) reads UNKNOWN, since every window rests on the
-   adapter's counts and a run cut short looks like a shorter run. A record not marked final comes
-   first: such a run reads UNKNOWN even with a clock fault or a word outside its window. A kept
-   directory with no `questions.jsonl`, from before the kinds, is one `list` question; its report
-   leaves out what needs to know where each answer starts.
-4. Read the report. Each word Deepgram hears is matched to the transcript by its text alone. A
-   word is measured only when its text occurs exactly once in the run's whole transcript and
-   exactly once in all of Deepgram's words for the run: then the two can be nothing but each
-   other, whatever their times, and a word whose audio lies far from its transcript times is
-   still found. The matched pairs, in the transcript's order, must also be in Deepgram's order;
-   when two pairs cross, one of them is a misheard word and nothing tells which, so both are
-   dropped, and the report counts them. Every other word, "the" and any word two answers share,
-   is not measured and decides nothing. A word with no `start_ms` or `end_ms` is not measured
-   either. A word GPT-Live's transcript splits across deltas (" raind", "rops,") is one word.
-   Each measured word belongs to the question whose answer holds its audio.
+   kept files, of the run's directory and of each `session-2` and on under it, as many as
+   `run-end.json` names; asks Deepgram only for what each `deepgram-regions.json` does not hold
+   (it writes the file then) and for control (b); prints the same report and verdict; and writes
+   each `windows.jsonl` again. It keeps what the live run saw that the kept files cannot show: a
+   fault in `adapter-clock.json` FAILs the run again, a reason in `run-end.json` makes it UNKNOWN
+   again, and a kept directory with no `adapter-clock.json`, no `run-end.json`, or a
+   `run-end.json` not marked final (a run killed before it ended) reads UNKNOWN, since every
+   window rests on the adapter's counts and a run cut short looks like a shorter run. A record
+   not marked final comes first: such a run reads UNKNOWN even with a clock fault or a word
+   outside its window. A kept directory with no `questions.jsonl`, from before the kinds, is one
+   `list` question; its report leaves out what needs to know where each answer starts. A later
+   session with no `questions.jsonl`, or a session whose `questions.jsonl` holds fewer or more
+   questions than `run-end.json`'s `asked` says, reads UNKNOWN: a lost question would take its
+   kind out of the verdict. So does a run kept by d11c3210, whose format no kept run uses: a
+   `search_timeout` of `true`, which does not say where the run stopped waiting, or more than
+   one session and no `asked`. One with no `events.jsonl`, from before it, reports no GPT-Live
+   events.
+4. Read the report. Each session is scored on its own stream: its words, their windows and its
+   anchors are its own, since no anchor carries over to a new session (D15), and the verdict
+   takes every session's words per kind. Each word Deepgram hears is matched to the transcript by
+   its text alone. A word is measured only when its text occurs exactly once in its session's
+   whole transcript and exactly once in all of Deepgram's words for that session: then the two
+   can be nothing but each other, whatever their times, and a word whose audio lies far from its
+   transcript times is still found. The matched pairs, in the transcript's order, must also be in
+   Deepgram's order; when two pairs cross, one of them is a misheard word and nothing tells
+   which, so both are dropped, and the report counts them. Every other word, "the" and any word
+   two answers share, is not measured and decides nothing. A word with no `start_ms` or `end_ms`
+   is not measured either. A word GPT-Live's transcript splits across deltas (" raind", "rops,")
+   is one word. Each measured word belongs to the question whose answer holds its audio, but for
+   a word whose audio comes after a search timed out in its session: it belongs to the question
+   whose search timed out and is unknown ("after a search timed out"), since nothing tells a late
+   search's answer from a later question's own.
 
    The rule gives each measured word its window, and decides it as the voice would: unknown when
    it holds text at or after a reset of GPT-Live's transcript timeline (a `start_ms` below the
@@ -1887,10 +1926,15 @@ the recorder's transcription provider with its key.
    window ends, and its decision with H2 (median, 90th percentile, max, min); and the largest gap
    from the latest text to a loud frame's end, against G-b's 1,860 ms. For the run it also gives
    the stream's length, the runs of transcript and their anchors (each run with none, and why),
-   the questions asked and answered and any asked twice, the longest run with no loud frame
-   inside one answer against Z (2 s), each answer the voice split into two speeches, and how
-   many of Deepgram's words were measured at the first five, the last five, the middle and the
-   first word after a pause of at least 1,500 ms of each answer and speech.
+   the questions asked and answered and any asked twice, the `web` questions in whose answers
+   GPT-Live began a search and those it stopped waiting for, the longest run with no loud frame
+   inside one answer against Z (2 s), each answer the voice split into two speeches, and how many
+   of Deepgram's words were measured at the first five, the last five, the middle and the first
+   word after a pause of at least 1,500 ms of each answer and speech. From `events.jsonl` it
+   gives GPT-Live's events by type, when the session expires, its searches (created, ended,
+   failed, never ended), the context window's last and highest `usage_ratio`, each notice and
+   error, and its close and why. With more than one session it gives each session's lines after
+   its number, why each session it went on from ended, and the words of all of them per kind.
 
    It passes when every kind asked has at least 100 measured words, no measured word lies
    outside its window, and, but in `barge`, at most 2% of each kind's measured words are
@@ -1915,19 +1959,24 @@ command (D23). Outside meetings:
 
 1. Make 180 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 25 `back`
    (each right after a `list` or `explain` question) and 25 `barge`, interleaved in a fixed order
-   of names, and `interrupt.wav`. At about 26 s a question they take about 4,600 s.
+   of names, and `interrupt.wav`. At about 26 s a question they take about 4,600 s; each `web`
+   question adds the time its search takes (in the run of 2026-12-15, 10 of the 18 search
+   answers that came began 8 to 37 s after their question).
 2. Run step 2's command, with `-once -keep -out "$HOME/gptlive-run/keep"`, as a transient user
    unit so that it outlives the SSH session.
-3. The run counts only when its stream is at least 3,600 s (`primary.pcm`'s bytes / 48,000),
-   every kind has at least 100 measured words, and no question was asked twice
-   (`questions.jsonl`). Else it is UNKNOWN: run it again with more new questions.
+3. The run counts only when its stream is at least 3,600 s (`primary.pcm`'s bytes / 48,000, of
+   the run's directory and each `session-N` in it, added up), every kind has at least 100
+   measured words, and no question was asked twice in one session (each `questions.jsonl`; a
+   question asked again in a new session, after the old one stopped answering, is not). Else it
+   is UNKNOWN: run it again with more new questions.
 4. Score it with step 3's `-score`: it must PASS.
 5. Copy the kept directory, which holds only GPT-Live's answers to synthesized questions and the
    questions, to the workstation that holds the drift analysis, and run its
-   `recommended.py --score DIR`. It scores the same files with its own matching and window code,
-   sharing only Deepgram's answers, and must report 0 words outside their windows in every kind,
-   the same measured and unknown words per kind as `-score`, and every window within 1 ms of
-   `windows.jsonl`.
+   `recommended.py --score DIR` on the directory and on each `session-N` in it. It scores the
+   same files with its own matching and window code, sharing only Deepgram's answers, and must
+   report 0 words outside their windows in every kind, the same measured and unknown words per
+   kind as `-score`'s lines for that session (`session N: words ...`, or the report's own lines
+   with one session), and every window within 1 ms of that directory's `windows.jsonl`.
 6. Post both reports, per kind, with the delays with and without H2 and G-b's largest gap, on
    dispatch://INFRA-7459. A failure stops the delivery change: the rule's constants change only
    through a new analysis and the plan owner's decision.

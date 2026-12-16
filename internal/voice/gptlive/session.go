@@ -66,10 +66,11 @@ type Config struct {
 	BackendModel string
 	Token        func(context.Context) (string, error)
 	// Trace, when set, is given each output audio delta and each output
-	// transcript delta that holds text, as the reader takes them, in the
-	// order they came, for ghost-wispr measure gptlive-timeline. It runs on
-	// the reader's goroutine while the session's state is locked, so it
-	// must not block or call the conversation. The unit sets none.
+	// transcript delta that holds text, and every other server event, as
+	// the reader takes them, in the order they came, for ghost-wispr measure
+	// gptlive-timeline. It runs on the reader's goroutine while the
+	// session's state is locked, so it must not block or call the
+	// conversation. The unit sets none.
 	Trace func(TraceEvent)
 }
 
@@ -79,12 +80,14 @@ type TraceKind int
 const (
 	TraceAudio      TraceKind = iota + 1 // an output audio delta
 	TraceTranscript                      // an output transcript delta
+	TraceServer                          // any other server event
 )
 
-// TraceEvent is one delta of the primary connection as the reader took it.
+// TraceEvent is one event of the primary connection as the reader took it.
 // N is the primary stream's count of samples: before the delta, for audio,
-// and when it came, for a transcript delta; it counts every audio delta from
-// the first, zeros included, whether or not the Output got it (D1).
+// and when it came, for a transcript delta or another event; it counts every
+// audio delta from the first, zeros included, whether or not the Output got
+// it (D1).
 type TraceEvent struct {
 	Kind TraceKind
 	N    int64
@@ -95,6 +98,9 @@ type TraceEvent struct {
 	Text           string
 	StartMS, EndMS *int64
 	EventID        string
+	// Event is a TraceServer event's JSON as it came, those the session
+	// does not read included; it is valid only during the call.
+	Event []byte
 }
 
 // Voice opens one K1 GPT-Live conversation for a meeting.
@@ -458,11 +464,25 @@ func (s *session) read() {
 			return
 		}
 		var event serverEvent
-		if err := json.Unmarshal(raw, &event); err != nil {
+		err = json.Unmarshal(raw, &event)
+		if s.trace != nil && event.Type != evOutputAudioDelta && event.Type != evOutputTranscriptDelta {
+			s.traceServer(raw)
+		}
+		if err != nil {
 			s.backendError("invalid_event")
 			continue
 		}
 		s.handle(&event)
+	}
+}
+
+// traceServer gives Trace a server event that is neither an output audio nor
+// an output transcript delta, which their handlers trace, as it came.
+func (s *session) traceServer(raw []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.trace(TraceEvent{Kind: TraceServer, N: s.seg.n, Event: raw})
 	}
 }
 
