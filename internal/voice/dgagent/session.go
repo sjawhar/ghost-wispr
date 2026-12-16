@@ -320,7 +320,7 @@ func (s *session) finish(cause error) {
 				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(20*time.Millisecond))
 		}
 		s.abort()
-		s.stopSpeeches(stopped)
+		s.stopSpeeches(stopped, false)
 		s.removeSpeech()
 		s.mu.Lock()
 		unlink := s.unlink
@@ -602,7 +602,7 @@ func (s *session) userSpoke() {
 	s.roomCutLocked()
 	stopped := s.dropAllLocked(false)
 	s.mu.Unlock()
-	s.stopSpeeches(stopped)
+	s.stopSpeeches(stopped, false)
 }
 
 // callRequested takes one client-side function of a FunctionCallRequest: a

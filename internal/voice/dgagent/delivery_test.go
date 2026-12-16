@@ -1,6 +1,7 @@
 package dgagent
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ type talkLog struct {
 	outcome map[string]voice.Outcome   // by fragment key
 	speech  map[string]uint64          // the Delivered's speech, by fragment key
 	closed  bool
+	fences  int
 }
 
 func newTalkLog(t *testing.T, o *opened) *talkLog {
@@ -98,11 +100,26 @@ func (l *talkLog) through(text string) {
 
 // barrier reads every event until Deepgram's answer to a call of a function
 // the session was not given: each message sent before it has been handled,
-// and it changes no reply.
+// and it changes no reply. Then fence reads every event the session queued
+// while it handled them.
 func (l *talkLog) barrier() {
 	l.t.Helper()
 	wireBarrier(l.t, l.o)
-	l.drain()
+	l.fence()
+}
+
+// fence reads every event the session has queued so far: a marker pushed
+// through the session's own event queue (emit) comes back after them all.
+// The marker has no kind; nothing but the log reads it.
+func (l *talkLog) fence() {
+	l.t.Helper()
+	l.fences++
+	marker := fmt.Sprintf("talkLog fence %d", l.fences)
+	l.o.conv.(*session).emit(&voice.TalkEvent{Text: marker})
+	l.until("the event fence", func() bool {
+		n := len(l.events)
+		return n > 0 && l.events[n-1].Kind == 0 && l.events[n-1].Text == marker
+	})
 }
 
 // drain takes the events already queued, without waiting for more.

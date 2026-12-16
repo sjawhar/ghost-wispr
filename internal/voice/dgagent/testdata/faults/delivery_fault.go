@@ -24,6 +24,8 @@ import (
 //	provisional_owner      words take the outcome of the reply they were reported under alone
 //	saved_undecided        Saved gives every word not decided unknown, held and undecided included
 //	close_keeps_undecided  Close decides nothing: words undecided at Close stay undecided past Closed
+//	held_any_loss          a reply a plain hold dropped is held whatever lost its audio, a failure or another Cancel first (Sol's round 4 at 68d4705d)
+//	saved_unknown          Saved gives unknown words once every possible owner's last sample reached a returned device write (Sol's round 4)
 var deliveryFault = os.Getenv("DGAGENT_DELIVERY_FAULT")
 
 // Delivery (K1): what the room heard of the agent's words. Every word of a
@@ -104,11 +106,12 @@ func (s *session) decideAllLocked() {
 // outcomeLocked is the one rule that decides a reply, or 0 while it cannot
 // yet be: unknown at once when something unknown touched it (unknown); else
 // it waits until it is sealed and each received sample is taken by its
-// Playback and settled, or has a disposition: unknown with no sample, or
-// with any sample the room did not hear for a reason other than a plain
-// hold; held when a plain hold kept any from the room; else confirmed. A
-// submitted sample neither settled nor cut is watched (watchLocked). s.mu is
-// held.
+// Playback and settled, or has a disposition: unknown with no sample; held
+// when samples the room did not hear were lost to a plain hold alone (the
+// written ones to its own Cancel, heldCut; the unwritten ones to its drop,
+// heldOnly); unknown when any was lost otherwise (a failure, another
+// Cancel, the backlog, Close); else confirmed. A written sample neither
+// settled nor cut is watched (watchLocked). s.mu is held.
 func (s *session) outcomeLocked(sp *speech) voice.Outcome {
 	if sp.unknown {
 		return voice.OutcomeUnknown
@@ -139,10 +142,12 @@ func (s *session) outcomeLocked(sp *speech) voice.Outcome {
 	switch {
 	case settled >= k && k >= total:
 		return voice.OutcomeConfirmed
-	case sp.dropped && sp.heldOnly:
+	case deliveryFault == "held_any_loss" && sp.dropped && s.hold && !s.discard:
 		return voice.OutcomeHeld
-	default:
+	case settled < k && !sp.heldCut, k < total && !sp.heldOnly:
 		return voice.OutcomeUnknown
+	default:
+		return voice.OutcomeHeld
 	}
 }
 
@@ -268,7 +273,7 @@ func (s *session) Saved() []voice.SeedTurn {
 	room := false   // the last turn holds the room's words
 	for _, t := range s.saved[s.seedTurns:] {
 		if f := t.frag; f != nil {
-			if f.outcome != voice.OutcomeConfirmed && (deliveryFault != "saved_undecided" || f.outcome == voice.OutcomeUnknown) {
+			if f.outcome != voice.OutcomeConfirmed && (deliveryFault != "saved_undecided" || f.outcome == voice.OutcomeUnknown) && !(deliveryFault == "saved_unknown" && unknownAtDevice(f)) {
 				run = nil
 				continue
 			}
@@ -297,4 +302,23 @@ func (s *session) Saved() []voice.SeedTurn {
 type savedTurn struct {
 	voice.SeedTurn
 	frag *fragment
+}
+
+// unknownAtDevice is Sol's saved_unknown fault (round 4, saved_unknown_fault.go):
+// unknown words whose every possible owner's last received sample reached a
+// returned device write.
+func unknownAtDevice(f *fragment) bool {
+	if f.outcome != voice.OutcomeUnknown || len(f.owners) == 0 {
+		return false
+	}
+	for _, sp := range f.owners {
+		total := int64(sp.received / 2)
+		if !sp.sealed || total == 0 || sp.pb == nil {
+			return false
+		}
+		if _, _, ok := sp.pb.SampleTaken(total - 1); !ok {
+			return false
+		}
+	}
+	return true
 }

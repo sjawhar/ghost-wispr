@@ -67,11 +67,12 @@ func (s *session) decideAllLocked() {
 // outcomeLocked is the one rule that decides a reply, or 0 while it cannot
 // yet be: unknown at once when something unknown touched it (unknown); else
 // it waits until it is sealed and each received sample is taken by its
-// Playback and settled, or has a disposition: unknown with no sample, or
-// with any sample the room did not hear for a reason other than a plain
-// hold; held when a plain hold kept any from the room; else confirmed. A
-// submitted sample neither settled nor cut is watched (watchLocked). s.mu is
-// held.
+// Playback and settled, or has a disposition: unknown with no sample; held
+// when samples the room did not hear were lost to a plain hold alone (the
+// written ones to its own Cancel, heldCut; the unwritten ones to its drop,
+// heldOnly); unknown when any was lost otherwise (a failure, another
+// Cancel, the backlog, Close); else confirmed. A written sample neither
+// settled nor cut is watched (watchLocked). s.mu is held.
 func (s *session) outcomeLocked(sp *speech) voice.Outcome {
 	if sp.unknown {
 		return voice.OutcomeUnknown
@@ -99,10 +100,10 @@ func (s *session) outcomeLocked(sp *speech) voice.Outcome {
 	switch {
 	case settled >= k && k >= total:
 		return voice.OutcomeConfirmed
-	case sp.dropped && sp.heldOnly:
-		return voice.OutcomeHeld
-	default:
+	case settled < k && !sp.heldCut, k < total && !sp.heldOnly:
 		return voice.OutcomeUnknown
+	default:
+		return voice.OutcomeHeld
 	}
 }
 

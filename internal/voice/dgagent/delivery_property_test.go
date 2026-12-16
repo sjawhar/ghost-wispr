@@ -234,6 +234,10 @@ func answerLegal(prefix []step) bool {
 // 182 of one, two and three replies): one reply with every pattern, more
 // with the control and two patterns its seed picks.
 //
+// It is checked before and after every step; each step ends with an event
+// fence through the session's own queue (talkLog.fence), so a decision the
+// step caused is checked at that step:
+//
 //   - words decided confirmed, or in Saved, only when the reply they belong
 //     to was sealed by its AgentAudioDone and the device took every sample of
 //     it (positive delivery);
@@ -241,12 +245,18 @@ func answerLegal(prefix []step) bool {
 //     by Closed: unknown never changes;
 //   - words of a reply an act's hold met before its AgentAudioDone, or that
 //     began during an act's hold, or that the room cut before its
-//     AgentAudioDone, unknown;
+//     AgentAudioDone, unknown, and never in Saved, whatever later played; so
+//     too, while the blocked device has taken no voiced frame, every begun
+//     reply an act's hold or a cut meets that no plain hold met first;
 //   - with plain holds alone, no words unknown: what a plain hold kept from
 //     the room is held, which the loop gives the next session as Seed.Held
 //     (TestALateAnswerIsHeldAndPlaysOnGoAhead), never Saved;
 //   - the control, with neither hold nor cut nor answer within a reply:
 //     every reply played whole, so every fragment confirmed and in Saved.
+//
+// Its device never fails and the trace has no Cancel but the session's own:
+// a failure or an outside Cancel, and a plain hold after it, are the
+// deterministic TestReviewR4 tests'.
 func TestEveryInterleavingKeepsTheDeliveryContract(t *testing.T) {
 	for replies := 1; replies <= 3; replies++ {
 		t.Run(fmt.Sprintf("%d replies", replies), func(t *testing.T) {
@@ -294,12 +304,18 @@ type deliveryModel struct {
 	first     []int // the step of each reply's first message, -1 before it
 	sealed    []int // the step of each reply's AgentAudioDone, -1 before it
 	unknown   []string
-	act, held bool // an act's hold, or any hold, lasts
-	onlyPlain bool // no act's hold, cut or answer within a reply so far
+	plainMet  []bool // a plain hold met the reply: it may be decided held first
+	act, held bool   // an act's hold, or any hold, lasts
+	plain     bool   // a plain hold lasts
+	gateOpen  bool   // the device takes voiced frames: before it, no sample of any reply can settle
+	onlyPlain bool   // no act's hold, cut or answer within a reply so far
 }
 
-func newDeliveryModel(replies int) *deliveryModel {
-	m := &deliveryModel{parts: make([]int, replies), first: make([]int, replies), sealed: make([]int, replies), unknown: make([]string, replies), onlyPlain: true}
+func newDeliveryModel(replies int, block bool) *deliveryModel {
+	m := &deliveryModel{
+		parts: make([]int, replies), first: make([]int, replies), sealed: make([]int, replies),
+		unknown: make([]string, replies), plainMet: make([]bool, replies), gateOpen: !block, onlyPlain: true,
+	}
 	for r := range replies {
 		m.samples = append(m.samples, samplePattern(int16(0x1101+0x1100*r), OutputRate*3/100))
 		m.first[r], m.sealed[r] = -1, -1
@@ -334,6 +350,7 @@ func (m *deliveryModel) apply(i int, s step) {
 		}
 		if m.first[s.reply] < 0 {
 			m.first[s.reply] = i
+			m.plainMet[s.reply] = m.plain
 			if m.act {
 				m.unknown[s.reply] = "it began during an act's hold"
 			}
@@ -342,27 +359,41 @@ func (m *deliveryModel) apply(i int, s step) {
 		m.sealed[s.reply] = i
 	case stepAct:
 		m.act, m.held, m.onlyPlain = true, true, false
-		for r := range m.first {
-			if m.begun(r) && m.unknown[r] == "" {
-				m.unknown[r] = "an act's hold met it before its AgentAudioDone"
-			}
-		}
+		m.meet("an act's hold met it before its AgentAudioDone", "an act's hold met it before the device took any audio")
 	case stepPlain:
-		m.held = true
+		m.held, m.plain = true, true
+		for r := range m.first {
+			m.plainMet[r] = m.plainMet[r] || m.first[r] >= 0
+		}
 	case stepRelease:
-		m.act, m.held = false, false
+		m.act, m.held, m.plain = false, false, false
 	case stepCut:
 		m.onlyPlain = false
-		for r := range m.first {
-			if m.begun(r) && m.unknown[r] == "" {
-				m.unknown[r] = "the room cut it before its AgentAudioDone"
-			}
-		}
+		m.meet("the room cut it before its AgentAudioDone", "the room cut it before the device took any audio")
 	case stepAnswer:
 		for r := range m.first {
 			if m.begun(r) {
 				m.onlyPlain = false // an answer within a reply
 			}
+		}
+	case stepDrain, stepPlayed:
+		m.gateOpen = true
+	}
+}
+
+// meet rules unknown each reply an act's hold or the room's cut meets
+// before its AgentAudioDone (unsealed), and, while the device has taken no
+// voiced frame, each reply that has begun at all: none of its samples can
+// have settled, so it cannot have been confirmed first. A reply a plain
+// hold met may have been decided held first, and is left out of the latter.
+func (m *deliveryModel) meet(unsealed, untaken string) {
+	for r := range m.first {
+		switch {
+		case m.unknown[r] != "":
+		case m.begun(r):
+			m.unknown[r] = unsealed
+		case m.first[r] >= 0 && !m.gateOpen && !m.plainMet[r]:
+			m.unknown[r] = untaken
 		}
 	}
 }
@@ -406,8 +437,14 @@ func (m *deliveryModel) check(t *testing.T, l *talkLog, d *sampleDevice, conv vo
 			continue
 		}
 		for r := range m.samples {
-			if strings.Contains(turn.Text, fmt.Sprintf("Reply %d.", r+1)) && !m.delivered(r, d) {
+			if !strings.Contains(turn.Text, fmt.Sprintf("Reply %d.", r+1)) {
+				continue
+			}
+			if !m.delivered(r, d) {
 				t.Fatalf("%s: Saved holds reply %d's words without positive delivery: %+v", where, r+1, conv.Saved())
+			}
+			if m.unknown[r] != "" {
+				t.Fatalf("%s: Saved holds reply %d's words, which must be unknown (%s): %+v", where, r+1, m.unknown[r], conv.Saved())
 			}
 		}
 	}
@@ -418,10 +455,12 @@ func (m *deliveryModel) check(t *testing.T, l *talkLog, d *sampleDevice, conv vo
 func runDeliveryTrace(t *testing.T, replies int, trace []step, block bool, p pattern) {
 	o, d := openSampleOutput(t, block, function("dispatch_read"))
 	l := newTalkLog(t, o)
-	m := newDeliveryModel(replies)
+	m := newDeliveryModel(replies, block)
 	mode := o.conv.(voice.AudioHoldMode)
 	calls := 0
 	for i, s := range trace {
+		l.drain()
+		m.check(t, l, d, o.conv, fmt.Sprintf("before step %d (%s)", i, s))
 		m.apply(i, s)
 		switch s.kind {
 		case stepAudio:

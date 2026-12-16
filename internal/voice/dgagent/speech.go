@@ -3,6 +3,8 @@ package dgagent
 import (
 	"context"
 	"errors"
+	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,15 +47,20 @@ var speechIDs atomic.Uint64
 //
 // Each sample Deepgram sends for it is counted as it comes (received),
 // before it is queued or dropped, and has one disposition: taken by its
-// Playback (written), and then settled or cut by a Cancel; or dropped
-// (dropped), by a plain hold alone (heldOnly: held) or by anything else.
+// Playback (written), and then settled, or lost when the Playback's
+// generation ended (a Cancel, a failure, Close) before it settled; or never
+// written: dropped (dropped). Held is for audio a plain hold alone kept from
+// the room: written samples a plain hold's own Cancel took back (heldCut),
+// and unwritten ones a plain hold dropped (heldOnly).
 type speech struct {
 	id uint64
 	// dropped says its audio does not play from now on: a hold, the room's
 	// cut, a failure, the backlog or Close stopped it. heldOnly says a
-	// plain hold stopped it, so what of it did not play is held (D8).
-	// session.mu.
-	dropped, heldOnly bool
+	// plain hold stopped it while its Playback still played, so what of it
+	// was not written is held (D8). heldCut says a plain hold's Cancel
+	// ended its Playback's generation, so what of it was written and did
+	// not settle is held. session.mu.
+	dropped, heldOnly, heldCut bool
 	// sealed says its AgentAudioDone came: received is all of its audio.
 	// session.mu.
 	sealed bool
@@ -161,15 +168,23 @@ func (s *session) agentAudio(pcm []byte) {
 		signal(s.wake)
 	}
 	s.mu.Unlock()
-	s.stopSpeeches(stopped)
+	s.stopSpeeches(stopped, false)
 }
 
 // dropLocked stops sp's audio, played or waiting, and returns it to stop
 // with stopSpeeches once s.mu is released; nil when it was already dropped.
-// heldOnly says a plain hold drops it. s.mu is held.
+// heldOnly says a plain hold drops it. A Playback whose generation already
+// ended (a failure, a Cancel not the hold's, Close) lost what of it did not
+// play to that end, not to the hold: then sp is not held, whenever that
+// end's settle watch wakes. s.mu is held.
 func (s *session) dropLocked(sp *speech, heldOnly bool) []*speech {
 	if sp.dropped {
 		return nil
+	}
+	if heldOnly && sp.pb != nil {
+		if _, gone := sp.pb.Settled(); gone {
+			heldOnly = false
+		}
 	}
 	sp.dropped, sp.heldOnly = true, heldOnly
 	kept := s.queue[:0]
@@ -198,8 +213,10 @@ func (s *session) dropAllLocked(heldOnly bool) []*speech {
 // Output still holds, with one Cancel, which cuts every speech of the voice
 // input at once: each is judged before it. Speeches the Output has all taken
 // are left alone: another conversation's speech may play on the voice input
-// now. Then each reply is decided that can be.
-func (s *session) stopSpeeches(stopped []*speech) {
+// now. With plain, a plain hold stopped them: each Playback the hold's Cancel
+// ended (heldCut) is held for what of it did not settle; one a failure or
+// another Cancel ended first is not. Then each reply is decided that can be.
+func (s *session) stopSpeeches(stopped []*speech, plain bool) {
 	if len(stopped) == 0 {
 		return
 	}
@@ -207,6 +224,7 @@ func (s *session) stopSpeeches(stopped []*speech) {
 		sp.stop()
 	}
 	cancel := false
+	live := make([]*audio.Playback, 0, len(stopped))
 	for _, sp := range stopped {
 		s.mu.Lock()
 		pb := sp.pb
@@ -219,16 +237,34 @@ func (s *session) stopSpeeches(stopped []*speech) {
 		written := sp.written.Load()
 		sp.writeMu.Unlock()
 		_, played, ended := pb.SpeechProgress()
+		if !ended {
+			live = append(live, pb)
+		}
 		cancel = cancel || !ended && time.Duration(written)*time.Second/OutputRate > played
 	}
-	if cancel {
-		s.out.Cancel(audio.InputVoice)
-	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cancel {
+		// Under s.mu, as GPT-Live's hold cuts: no decision reads a
+		// Playback the Cancel ended before heldCut says whose end it was.
+		s.out.Cancel(audio.InputVoice)
+		for _, sp := range stopped {
+			if plain && slices.Contains(live, sp.pb) && cancelledEnd(sp.pb) {
+				sp.heldCut = true
+			}
+		}
+	}
 	if !s.ended {
 		s.decideAllLocked()
 	}
-	s.mu.Unlock()
+}
+
+// cancelledEnd says pb's generation ended with a Cancel, not with a failure
+// or Close.
+func cancelledEnd(pb *audio.Playback) bool {
+	done, stop := context.WithCancel(context.Background())
+	stop()
+	return errors.Is(pb.WaitSettled(done, math.MaxInt64), audio.ErrCancelled)
 }
 
 // HoldAudio is HoldAudioMode for a hold that keeps the agent's words: the
@@ -241,7 +277,9 @@ func (s *session) HoldAudio(hold bool) { s.HoldAudioMode(hold, false) }
 // for it play, or drops it.
 //
 // A plain hold keeps the agent's words: a reply it drops is held, once it is
-// sealed and each of its samples has played or been dropped (D8, D9). With
+// sealed and each of its samples has played or been dropped (D8, D9), if
+// the hold alone kept them from the room: audio a failure, another Cancel or
+// Close had already cut stays unknown (dropLocked, stopSpeeches). With
 // discard, the hold of an act's read-back and cancel window
 // (voice.AudioHoldMode), each reply not yet confirmed is unknown, before the
 // hold stops any write: first each reply whose audio has all settled is
@@ -269,7 +307,7 @@ func (s *session) HoldAudioMode(hold, discard bool) {
 		go s.play()
 	}
 	s.mu.Unlock()
-	s.stopSpeeches(stopped)
+	s.stopSpeeches(stopped, hold && !discard)
 }
 
 // play writes the agent's speech to the Output in order, a playback for
