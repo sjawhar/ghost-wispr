@@ -1896,8 +1896,9 @@ provider with its key.
    `primary.pcm` into the deltas `deltas.json` gives (100 ms each in a run kept before it), and a
    fragment that did not arrive at a delta's start makes the run UNKNOWN. It reads the kept
    files, of the run's directory and of each `session-2` and on under it, as many as
-   `run-end.json` names; asks Deepgram only for what each `deepgram-regions.json` does not hold
-   (it writes the file then) and for control (b); prints the same report and verdict; and writes
+   `run-end.json` names; asks Deepgram only for what each `deepgram-regions.json` and
+   `deepgram-relisten.json` do not hold (it writes them then) and for control (b); prints the
+   same report and verdict; and writes
    each `windows.jsonl` again. It keeps what the live run saw that the kept files cannot show: a
    fault in `adapter-clock.json` FAILs the run again, a reason in `run-end.json` makes it UNKNOWN
    again, and a kept directory with no `adapter-clock.json`, no `run-end.json`, or a
@@ -1939,7 +1940,15 @@ provider with its key.
    neighbour's audio, where Deepgram's span missed the word's own: it is unknown ("only a
    neighbouring word's audio"), keeps its window but has no coverage, and does not count toward
    its kind's 100 words. The rule never takes a word whose own audio lies outside its window:
-   that word FAILs, its neighbour's span over it or not. Each measured word belongs to the
+   that word FAILs, its neighbour's span over it or not. But Deepgram can leave a word out and
+   stretch the next one's span over it: in the run of 2026-12-16 it heard "engine together" for
+   "engine hum. Together", and gave "together" the audio of "hum" and the pause after it, 105 ms
+   before its window. So each word whose audio lies outside its window is given to Deepgram again,
+   that audio alone (a re-listen, kept in `deepgram-relisten.json`, in the word's `windows.jsonl`
+   line, and named in the report). When Deepgram hears at least one word there and none of them is
+   the word, the word is unknown ("Deepgram's span holds another word: cum"), keeps its window but
+   has no coverage, and does not count toward its kind's 100 words. When it hears the word, hears
+   nothing or gives no answer, the word stays outside and FAILs. Each measured word belongs to the
    question whose answer holds its audio, but for a word whose audio comes after a search timed
    out in its session: it belongs to the question whose search timed out and is unknown ("after
    a search timed out"), since nothing tells a late search's answer from a later question's own.

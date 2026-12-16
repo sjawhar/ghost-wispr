@@ -218,9 +218,19 @@ type fakeListen struct {
 	// answer to a stored region with zeros inserted, control (b)'s, as a transcriber may pad a
 	// word's end over silence in one transcription and not in another.
 	insertPad map[string]float64
-	mu        sync.Mutex
-	asked     []*http.Request
-	answered  map[string]json.RawMessage
+	// clip, when set, answers stored-region runs' audio that is no stored region, a re-listen's
+	// clip (relistenOutside): with its words, or, with status, refused so.
+	clip     *fakeClip
+	mu       sync.Mutex
+	asked    []*http.Request
+	answered map[string]json.RawMessage
+}
+
+// fakeClip is the fake Deepgram's answer to a re-listen's clip, and how many clips it was asked.
+type fakeClip struct {
+	words  []deepgramWord
+	status int
+	asked  int
 }
 
 // storedRegion is one region's audio and Deepgram's words for it.
@@ -275,7 +285,22 @@ func (f *fakeListen) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	words := []deepgramWord{}
 	if f.stored != nil {
-		words = f.storedWords(pcm)
+		stored, ok := f.storedWords(pcm)
+		switch {
+		case ok:
+			words = stored
+		case f.clip != nil:
+			f.mu.Lock()
+			f.clip.asked++
+			f.mu.Unlock()
+			if f.clip.status != 0 {
+				http.Error(w, `{"err_code":"INTERNAL","err_msg":"the fake refuses the clip"}`, f.clip.status)
+				return
+			}
+			words = f.clip.words
+		default:
+			f.t.Errorf("the fake Deepgram was asked for %d samples that are no stored region", len(pcm))
+		}
 	} else {
 		for _, burst := range loudBursts(pcm) {
 			name := fmt.Sprintf("w%d", (burst.peak-3000)/10)
@@ -310,13 +335,14 @@ func (f *fakeListen) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 // storedWords is a stored region's words for pcm: the region itself, or the region with
-// timelineInsert zeros inserted, whose words after the zeros move by them.
-func (f *fakeListen) storedWords(pcm []int16) []deepgramWord {
+// timelineInsert zeros inserted, whose words after the zeros move by them; ok false when pcm is
+// neither.
+func (f *fakeListen) storedWords(pcm []int16) (words []deepgramWord, ok bool) {
 	for _, rg := range f.stored {
 		switch len(pcm) {
 		case len(rg.pcm):
 			if slices.Equal(pcm, rg.pcm) {
-				return rg.words
+				return rg.words, true
 			}
 		case len(rg.pcm) + timelineInsert:
 			cut := 0
@@ -338,11 +364,10 @@ func (f *fakeListen) storedWords(pcm []int16) []deepgramWord {
 				w.End += f.insertPad[w.Word]
 				moved[i] = w
 			}
-			return moved
+			return moved, true
 		}
 	}
-	f.t.Errorf("the fake Deepgram was asked for %d samples that are no stored region", len(pcm))
-	return []deepgramWord{}
+	return nil, false
 }
 
 // decode24kWAV reads the canonical 44-byte header of a 24 kHz mono 16-bit
@@ -1147,17 +1172,19 @@ func TestScoringTheKeptRun2ReproducesTheAnalysis(t *testing.T) {
 // fixed window D18 replaced ([start_ms + 600, end_ms + 2000]) as a test-only rule, does not
 // FAIL with 426 words outside their windows (434 on Deepgram's untrimmed spans; 426 by
 // recommended.py's trimmed spans too, 2026-12-15): the coverage check that passes run 2 can
-// fail.
+// fail. Each of the 426 is heard again alone (relistenOutside); the fake Deepgram hears nothing
+// in those clips, which is no evidence, so each stays outside.
 func TestTheEarlierFixedWindowFailsTheKeptRun2(t *testing.T) {
 	dir, deepgram := keptRun2(t)
+	deepgram.clip = &fakeClip{words: []deepgramWord{}}
 	fixed := func(_ []gptlive.Fragment, words []gptlive.Word, i int, _ gptlive.Anchored) (gptlive.Span, bool) {
 		w := words[i]
 		return gptlive.Span{Start: (w.StartMS + 600) * timelinePerMS, End: (w.EndMS + 2000) * timelinePerMS}, w.Timed
 	}
 	var stdout, stderr strings.Builder
 	code := scoreTimeline(t.Context(), &timelineOptions{score: dir, window: fixed}, deepgram.client(), &stdout, &stderr)
-	if code != 1 || !strings.HasSuffix(stdout.String(), "\nFAIL: 426 of the measured words lie outside their windows (list 426)\n") {
-		t.Fatalf("exit %d with\n%s\nwant 1 and FAIL with 426 words outside their windows", code, stdout.String())
+	if code != 1 || !strings.HasSuffix(stdout.String(), "\nFAIL: 426 of the measured words lie outside their windows (list 426)\n") || deepgram.clip.asked != 426 {
+		t.Fatalf("exit %d, %d clips heard again, with\n%s\nwant 1, 426, and FAIL with 426 words outside their windows", code, deepgram.clip.asked, stdout.String())
 	}
 }
 
@@ -2453,6 +2480,9 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"so every frame that holds a nonzero sample stays in the word, loud or not",
 		"A matched word with only silence inside its span is not measured, and the report's matching line counts it",
 		"it is unknown (\"only a neighbouring word's audio\"), keeps its window but has no coverage, and does not count toward its kind's 100 words. The rule never takes a word whose own audio lies outside its window",
+		"So each word whose audio lies outside its window is given to Deepgram again, that audio alone (a re-listen, kept in `deepgram-relisten.json`, in the word's `windows.jsonl` line, and named in the report)",
+		"When Deepgram hears at least one word there and none of them is the word, the word is unknown (\"Deepgram's span holds another word: cum\")",
+		"When it hears the word, hears nothing or gives no answer, the word stays outside and FAILs",
 		"comparing only words that occur once in each of its two transcriptions and whose loud frames the zeros do not split, in either transcription",
 		`Put each right after a ` + "`list`" + ` question, and ask for new, different items of its kind: "Wispr, name six more different fruits, none you named already."`,
 		"Make 220 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 40 `back`",

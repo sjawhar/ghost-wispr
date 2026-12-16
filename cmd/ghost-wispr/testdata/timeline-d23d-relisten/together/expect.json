@@ -1,0 +1,19 @@
+{
+ "text": "together",
+ "window": [
+  467520,
+  518400
+ ],
+ "audio": [
+  464997.0239999965,
+  484197
+ ],
+ "source": {
+  "run": "run-d23d-20261216-0549/keep",
+  "release": "4c635c2a",
+  "word": 1254,
+  "question": "058-explain.wav",
+  "from": 29886720,
+  "to": 30611520
+ }
+}
