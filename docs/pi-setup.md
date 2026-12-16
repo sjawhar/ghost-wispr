@@ -2002,6 +2002,13 @@ provider with its key.
    result on the measured sample: it says `PASS (sample; ...)` and lists the answers, speeches
    and positions with no measured word.
 
+   Control (a), the two words moved 100 ms past their windows' bounds, is what makes the check
+   able to fail, so the report always gives its two lines (`control (a): ... by 100 ms: FAIL: ...`),
+   live and in `-score`. When either move does not fail the check, the run reads `UNKNOWN: the
+   coverage check cannot fail`, never PASS. A test keeps both: it breaks control (a) on purpose,
+   its moves left on the bounds, and requires UNKNOWN live and in `-score`, and it requires the two
+   lines in every report (`TestControlARunsAndABrokenOneNeverPasses`).
+
 Post the report on dispatch://INFRA-7459.
 
 ### The mixed 60-minute run

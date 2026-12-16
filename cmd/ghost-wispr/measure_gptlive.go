@@ -230,6 +230,10 @@ type timelineOptions struct {
 	// as much: quietAfter, backAfter and interruptAfter count the primary stream's samples, not
 	// the wall clock.
 	playRate int
+	// controlAPastMS is how far past a window's bound control (a) moves a word's audio; nil is
+	// timelineShiftPast. A test gives 0 to break control (a) on purpose: its moves then stay on
+	// the bounds, which the check does not count as outside, and the verdict must not PASS.
+	controlAPastMS *int64
 }
 
 // timelineBackends are what a run talks to: GPT-Live as voice B, with its Trace; Deepgram at the
@@ -2882,7 +2886,11 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	}
 	// Control (a) and the verdict take the one decision, timelineOutside: a control that the
 	// decision lets through means the decision that passes the run cannot fail.
-	s := &timelineSessionResult{tr: tr, scored: scored, tallies: tallies, controlA: controlTimelineCoverage(rep, scored, tr), sample: uncovered}
+	pastMS := int64(timelineShiftPast)
+	if o.controlAPastMS != nil {
+		pastMS = *o.controlAPastMS
+	}
+	s := &timelineSessionResult{tr: tr, scored: scored, tallies: tallies, controlA: controlTimelineCoverage(rep, scored, tr, pastMS), sample: uncovered}
 	for k, rg := range regions {
 		if matched[k] < timelineInsertWords || len(rg.Words) < 4 {
 			continue
@@ -3383,11 +3391,11 @@ func timelineOutsideText(byKind map[string]int, total int) string {
 }
 
 // controlTimelineCoverage is control (a): the measured word with the least margin at its
-// window's start has its audio start moved timelineShiftPast ms before that start, and, apart,
-// the word with the least margin at its window's end has its audio end moved timelineShiftPast
-// ms past that end. Each move must make the coverage check fail; it returns why the check
+// window's start has its audio start moved pastMS ms (timelineShiftPast in a run) before that
+// start, and, apart, the word with the least margin at its window's end has its audio end moved
+// pastMS ms past that end. Each move must make the coverage check fail; it returns why the check
 // cannot fail, "" when both did, or when no measured word has a window.
-func controlTimelineCoverage(rep *timelineReport, scored []timelineScored, tr *timelineTrace) string {
+func controlTimelineCoverage(rep *timelineReport, scored []timelineScored, tr *timelineTrace, pastMS int64) string {
 	byStart, byEnd := -1, -1
 	for i := range scored {
 		s := &scored[i]
@@ -3411,9 +3419,9 @@ func controlTimelineCoverage(rep *timelineReport, scored []timelineScored, tr *t
 		set  func(s *timelineScored)
 	}{
 		{"start before its window's start", byStart, func(s *timelineScored) {
-			s.audioStart = float64(s.window.Start - timelineShiftPast*timelinePerMS)
+			s.audioStart = float64(s.window.Start - pastMS*timelinePerMS)
 		}},
-		{"end past its window's end", byEnd, func(s *timelineScored) { s.audioEnd = float64(s.window.End + timelineShiftPast*timelinePerMS) }},
+		{"end past its window's end", byEnd, func(s *timelineScored) { s.audioEnd = float64(s.window.End + pastMS*timelinePerMS) }},
 	} {
 		moved := slices.Clone(scored)
 		move.set(&moved[move.i])
@@ -3423,7 +3431,7 @@ func controlTimelineCoverage(rep *timelineReport, scored []timelineScored, tr *t
 			result = "PASS"
 			failed = append(failed, "a word's audio "+move.name)
 		}
-		rep.printf("control (a): %q with its audio %s by %d ms: %s", scored[move.i].word.text, move.name, timelineShiftPast, result)
+		rep.printf("control (a): %q with its audio %s by %d ms: %s", scored[move.i].word.text, move.name, pastMS, result)
 	}
 	return strings.Join(failed, ", ")
 }

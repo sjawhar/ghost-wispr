@@ -2484,6 +2484,8 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"When Deepgram hears at least one word there and none of them could be the word, the word is unknown (\"Deepgram's span holds another word: cum\")",
 		"A heard word could be the word when the heard words, joined, hold it (\"to get her\" for \"together\"), or when it is three letters or more that begin or end it (\"her\"), apostrophes aside; a word that is only punctuation is no word",
 		"When Deepgram hears the word, hears nothing or gives no answer, the word stays outside and FAILs. A kept re-listen is used again only for the same audio",
+		"When either move does not fail the check, the run reads `UNKNOWN: the coverage check cannot fail`, never PASS",
+		"it requires the two lines in every report (`TestControlARunsAndABrokenOneNeverPasses`)",
 		"comparing only words that occur once in each of its two transcriptions and whose loud frames the zeros do not split, in either transcription",
 		`Put each right after a ` + "`list`" + ` question, and ask for new, different items of its kind: "Wispr, name six more different fruits, none you named already."`,
 		"Make 220 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 40 `back`",
