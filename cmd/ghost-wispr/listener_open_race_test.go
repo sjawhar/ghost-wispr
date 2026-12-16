@@ -353,6 +353,94 @@ func TestNoListenerReadRunsOnceTheUnitHasLeftListening(t *testing.T) {
 	}
 }
 
+// unwantedCapture is a listener capture that notes each read that begins
+// once its listener is no longer wanted, on unwantedRead, and reads silence.
+type unwantedCapture struct {
+	wanted       *atomic.Bool
+	unwantedRead chan struct{}
+}
+
+func (c unwantedCapture) Read(pcm []int16) (int, error) {
+	if !c.wanted.Load() {
+		select {
+		case c.unwantedRead <- struct{}{}:
+		default:
+		}
+	}
+	clear(pcm)
+	return len(pcm), nil
+}
+
+func (unwantedCapture) Close() error { return nil }
+
+// TestNoListenerReadBeginsWhileTheUnitLeavesListening fails if a read of the
+// paused listener's stream begins while a move out of listening runs
+// (captureDevice.leaveListening), after the move has made the stream
+// unwanted, or if a read once the move has returned does not refuse with
+// local.ErrNotNow: the move must keep reads out from its start to the
+// stream's close, not only wait for the read under way when it was asked
+// for (Sol's review of #279). The move here holds in its leave callback while
+// the read is tried. Control: before the move, the stream reads.
+func TestNoListenerReadBeginsWhileTheUnitLeavesListening(t *testing.T) {
+	var wanted atomic.Bool
+	wanted.Store(true)
+	unwantedRead := make(chan struct{}, 1)
+	d := newCaptureDevice(func() bool { return !wanted.Load() })
+	stream, err := d.openListener(wanted.Load, func() (local.Capture, error) {
+		return unwantedCapture{wanted: &wanted, unwantedRead: unwantedRead}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcm := make([]int16, 160)
+	if n, err := stream.Read(pcm); err != nil || n != len(pcm) {
+		t.Fatalf("control: the stream read %d samples, %v, before the move", n, err)
+	}
+	entered, release, left := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(left)
+		d.leaveListening(func() bool {
+			wanted.Store(false)
+			close(entered)
+			<-release
+			return true
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(testWait):
+		t.Fatal("the move did not reach its leave callback")
+	}
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := stream.Read(make([]int16, 160))
+		readDone <- err
+	}()
+	readWhileLeaving := false
+	select {
+	case <-unwantedRead:
+		readWhileLeaving = true
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-left:
+	case <-time.After(testWait):
+		t.Fatal("the move did not return")
+	}
+	if readWhileLeaving {
+		t.Fatal("a read of the listener's stream began while the move out of listening ran")
+	}
+	select {
+	case err := <-readDone:
+		if !errors.Is(err, local.ErrNotNow) {
+			t.Fatalf("the read tried during the move returned %v once the move had, want local.ErrNotNow", err)
+		}
+	case <-time.After(testWait):
+		t.Fatal("the read tried during the move did not return")
+	}
+}
+
 // TestTheListenersOpenHandsBackNoStreamOnceItIsNotWanted fails if
 // openListener returns a stream that finished opening after want turned
 // false, as when the unit closes while ALSA opens the device, rather than

@@ -269,12 +269,16 @@ func (d *captureDevice) openListener(want func() bool, open func() (local.Captur
 
 // leaveListening runs leave, which moves the unit out of listening and
 // reports whether it did, while no read of the paused listener's stream runs,
-// then closes that stream if the listener no longer wants it, and reports
-// leave's result. A read under way, at most one ALSA period
-// (audio.ALSACapturePeriod), runs to its end first: once leaveListening
-// returns, no read of the stream has run in the state the unit moved to, none
-// can begin, and the stream is closed (INFRA-1027). leave runs under readMu,
-// so it must not wait for a read of the stream, nor for its close.
+// then closes the stream openListener registered if the listener no longer
+// wants it, and reports leave's result. A read under way runs to its end
+// first: about one ALSA period (audio.ALSACapturePeriod), two if ALSA recovers
+// from an overrun. Once leaveListening returns, no read of the stream has run
+// in the state the unit moved to, none can begin, and a registered stream is
+// closed (INFRA-1027). A stream whose ALSA open is still under way is not
+// registered yet, and may still be open then: openListener checks want once
+// the open returns, under readMu, and closes that stream itself, before
+// anything reads it. leave runs under readMu, so it must not wait for a read
+// of the stream, nor for its close.
 func (d *captureDevice) leaveListening(leave func() bool) bool {
 	d.readMu.Lock()
 	defer d.readMu.Unlock()
