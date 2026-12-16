@@ -55,8 +55,9 @@ func voiceTaskIDs(t *testing.T, store *SQLiteStore) []string {
 // rows it holds; or if a new task does not keep its number, through a rekey
 // too, or the highest number is not read back.
 func TestVoiceTasksGainTheirAskedNumber(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "unit.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +80,7 @@ func TestVoiceTasksGainTheirAskedNumber(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +107,7 @@ func TestVoiceTasksGainTheirAskedNumber(t *testing.T) {
 // TestVoiceTasksListInAskedOrderWithinASecond: two tasks asked 0.5 s and
 // 0.55 s into one second list in the order they were asked.
 func TestVoiceTasksListInAskedOrderWithinASecond(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	if err := store.CreateSession("s1", time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
@@ -126,6 +128,7 @@ func TestVoiceTasksListInAskedOrderWithinASecond(t *testing.T) {
 // holder's written answer once, takes the Envoy event id as its id once the
 // question is sent, and records when its answer was spoken.
 func TestAVoiceTaskKeepsItsWrittenAnswer(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	if err := store.CreateSession("s1", time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
@@ -172,6 +175,7 @@ func TestAVoiceTaskKeepsItsWrittenAnswer(t *testing.T) {
 // replaced or cancelled; an answer still lands on a replaced one, for the
 // session's page, without making it done.
 func TestAWorkingVoiceTaskCanBeReplacedOrCancelled(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	if err := store.CreateSession("s1", time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
@@ -206,6 +210,7 @@ func TestAWorkingVoiceTaskCanBeReplacedOrCancelled(t *testing.T) {
 // question still out, its task becomes cancelled; an answered task and
 // another session's working task stay as they are.
 func TestEndingASessionCancelsItsWorkingTasks(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	for _, id := range []string{"s1", "s2"} {
 		if err := store.CreateSession(id, time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)); err != nil {
@@ -229,6 +234,7 @@ func TestEndingASessionCancelsItsWorkingTasks(t *testing.T) {
 // TestAVoiceTaskNeedsItsSession: a task names a session the database holds,
 // so no task outlives the session a delete removed.
 func TestAVoiceTaskNeedsItsSession(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	err := store.CreateVoiceTask(&VoiceTask{ID: "t", SessionID: "no-such-session", AskedAt: time.Now()})
 	if err == nil {
@@ -240,6 +246,7 @@ func TestAVoiceTaskNeedsItsSession(t *testing.T) {
 // merged session removes the voice tasks of it and of the sessions merged
 // into it, and keeps another session's.
 func TestSessionDeleteRemovesVoiceTasks(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)
 	for i, id := range []string{"a", "b", "kept"} {
@@ -270,6 +277,7 @@ func TestSessionDeleteRemovesVoiceTasks(t *testing.T) {
 // TestAgeDeleteRemovesItsVoiceTasks: GC's age delete removes the deleted
 // session's voice tasks with it.
 func TestAgeDeleteRemovesItsVoiceTasks(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	audioDir := t.TempDir()
 	endedAndSynced(t, store, "old", filepath.Join(audioDir, "old.mp3"), RefinementCompleted)
@@ -289,6 +297,7 @@ func TestAgeDeleteRemovesItsVoiceTasks(t *testing.T) {
 // answers are in no file of the database once the delete returns, the
 // write-ahead log included, while a kept session's answer still is.
 func TestWALEraseCoversVoiceTasks(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {
@@ -322,6 +331,7 @@ func TestWALEraseCoversVoiceTasks(t *testing.T) {
 // included; the session's question to an agent keeps only the agent's
 // written answer.
 func TestSegmentDeleteLeavesNoVoiceText(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started, _ := segmentTestSession(t, store, "s")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "s", "recording.mp3", "b")

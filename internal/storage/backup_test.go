@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/sjawhar/ghost-wispr/internal/tempdirtest"
 )
 
 // A re-run of this test binary with dbRoleEnv set plays one process over the
@@ -19,10 +21,14 @@ const (
 	dbPathEnv = "GHOST_WISPR_TEST_DB_PATH"
 )
 
+// TestMain runs the tests with their temporary directories in memory where
+// the machine allows (tempdirtest.InMemory): they keep nothing, and beside a
+// busy disk the package passed go test's 10 minutes. A re-run of the binary
+// with dbRoleEnv set plays one process instead.
 func TestMain(m *testing.M) {
 	switch role := os.Getenv(dbRoleEnv); role {
 	case "":
-		os.Exit(m.Run())
+		os.Exit(tempdirtest.InMemory(m).Run())
 	case "app":
 		os.Exit(runAppProcess(os.Getenv(dbPathEnv)))
 	case "other":
@@ -31,6 +37,13 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "unknown %s %q\n", dbRoleEnv, role)
 		os.Exit(2)
 	}
+}
+
+// TestTheTestsTempDirsAreWhereTestMainChose fails if a test's temporary
+// directory is not where TestMain put them (tempdirtest.CheckTempDirs).
+func TestTheTestsTempDirsAreWhereTestMainChose(t *testing.T) {
+	runParallel(t)
+	tempdirtest.CheckTempDirs(t)
 }
 
 // runAppProcess opens the database as the app does at startup, then creates
@@ -82,6 +95,7 @@ func runOtherProcess(path string) int {
 // take it for its last user and delete the write-ahead log the app's writes
 // are in. Every write the app committed survives the app being killed.
 func TestAWriteSurvivesACrashAfterAnotherProcessOpensTheDatabase(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	// A database from an earlier run, as on every start but the first.
 	earlier, err := NewSQLiteStore(path)
@@ -172,6 +186,7 @@ func TestAWriteSurvivesACrashAfterAnotherProcessOpensTheDatabase(t *testing.T) {
 // The backup holds every committed write, those still in the write-ahead log
 // (not yet copied into the database file) included.
 func TestTheBackupHoldsWritesStillInTheWriteAheadLog(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	running, err := NewSQLiteStore(path)
 	if err != nil {
@@ -207,6 +222,7 @@ func TestTheBackupHoldsWritesStillInTheWriteAheadLog(t *testing.T) {
 // A backup cut off part way (a crash, a power cut) leaves its unfinished copy
 // beside the backup; the next start backs up all the same.
 func TestABackupCutOffPartWayDoesNotStopTheNext(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	first, err := NewSQLiteStore(path)
 	if err != nil {

@@ -8,8 +8,9 @@ import (
 )
 
 func TestSummaryBatchGenerationsSurviveRestart(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "batch.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +23,7 @@ func TestSummaryBatchGenerationsSurviveRestart(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,8 +47,9 @@ func TestSummaryBatchGenerationsSurviveRestart(t *testing.T) {
 // whose summary_batches table has no provider column does not gain it at
 // open, with "" for the jobs it holds.
 func TestABatchRecordedBeforeItsProviderWasKeptReadsNone(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "batch.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +65,7 @@ func TestABatchRecordedBeforeItsProviderWasKeptReadsNone(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,6 +16,7 @@ import (
 // stopping.ErrStopped: each must pass through the store's gate (storeGate),
 // which the stop shuts, and not through a handle of its own.
 func TestAClosedStoreRefusesEverySummaryWriteOfTheProviders(t *testing.T) {
+	runParallel(t)
 	store, path := gatedStore(t)
 	generation := claimTestSession(t, store, "s")
 	attempt, err := store.StartBatchSummary("s")
@@ -49,7 +50,7 @@ func TestAClosedStoreRefusesEverySummaryWriteOfTheProviders(t *testing.T) {
 		}
 	}
 
-	reopened, err := NewSQLiteStore(path)
+	reopened, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package storage
 import "testing"
 
 func TestR3BatchSummaryAtSubmitGenerationIsRefusedAfterRefinedDelete(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "s")
 	revision, segs := publishRefinedSegmentTestSession(t, store, "s", "recording.mp3", "b")

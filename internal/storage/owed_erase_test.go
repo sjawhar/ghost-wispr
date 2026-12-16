@@ -223,6 +223,7 @@ func TestOpeningTheStoreRetriesAnOwedErasure(t *testing.T) {
 // backup whose segments table has no id column leaves any segment of the
 // affected session or rebuilds a canonical transcript from uncertain rows.
 func TestABackupWithoutSegmentIDsLosesTheDeletedWords(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	openWithSecret(t, path)
 	store := openStoreWithBackup(t, path)
@@ -274,6 +275,7 @@ func TestABackupWithoutSegmentIDsLosesTheDeletedWords(t *testing.T) {
 // have the database's schema, so every later deletion would scrub it in place
 // rather than take it again.
 func TestALeftoverScratchTableStaysOutOfTheBackup(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {
@@ -311,6 +313,7 @@ func TestALeftoverScratchTableStaysOutOfTheBackup(t *testing.T) {
 // backup can spill a sort or the search index rebuild over its transcripts to
 // a temporary file, or frees pages without zeroing them.
 func TestTheBackupIsOpenedWithTemporaryDataInMemory(t *testing.T) {
+	runParallel(t)
 	backup, err := sql.Open("sqlite", backupDSN(filepath.Join(t.TempDir(), "backup.db")))
 	if err != nil {
 		t.Fatal(err)
@@ -386,6 +389,7 @@ func TestARetryErasesABackupOfAnOlderSchema(t *testing.T) {
 // its name but could not overwrite (erase.ErrLeftover): its bytes, deleted
 // words included, would stay until the next start.
 func TestADeletionFinishesABackupEraseLeftPartWay(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	openWithSecret(t, path)
 	store := openStoreWithBackup(t, path)

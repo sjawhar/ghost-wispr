@@ -41,6 +41,7 @@ func replacementOwed(t *testing.T, store *SQLiteStore, id string) bool {
 // splice is done the mark must stay, so a first sync does not upload the
 // unspliced recording.
 func TestASegmentDeletionWithNoDriveFolderOwesDriveNothingOnceSpliced(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	span := deleteMiddleSegment(t, store, "unsynced")
 	if !replacementOwed(t, store, "unsynced") {
@@ -66,6 +67,7 @@ func TestASegmentDeletionWithNoDriveFolderOwesDriveNothingOnceSpliced(t *testing
 // made and not recorded yet, or while another splice of the session is open.
 // A sync under way that ends without a folder leaves nothing owed.
 func TestASegmentDeletionStaysOwedWhileDriveMayHoldItsWords(t *testing.T) {
+	runParallel(t)
 	t.Run("its own folder", func(t *testing.T) {
 		store := newTestSQLiteStore(t)
 		segmentTestSession(t, store, "synced")
@@ -158,6 +160,7 @@ func TestASegmentDeletionStaysOwedWhileDriveMayHoldItsWords(t *testing.T) {
 // sync can record that folder after the deletion made its ledger; it still
 // holds the deleted words until the replacement finishes.
 func TestSettlementKeepsADeletionOwedWhenAMergedSourceGainsAFolder(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	base := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
 	recordedSession(t, store, "source", base, base.Add(time.Minute), map[float64]string{1: "kept", 2: "deleted"})

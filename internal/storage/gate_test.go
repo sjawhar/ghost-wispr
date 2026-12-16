@@ -42,6 +42,7 @@ func titleOf(t *testing.T, path, id string) string {
 // reaches SQLite, or fails with any error but stopping.ErrStopped, or if a
 // read does: the store refuses every statement once it is closing.
 func TestAClosedStoreRefusesEveryStatementAtOnce(t *testing.T) {
+	runParallel(t)
 	store, path := gatedStore(t)
 	at := time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("s1", at); err != nil {
@@ -68,6 +69,7 @@ func TestAClosedStoreRefusesEveryStatementAtOnce(t *testing.T) {
 // database, while a transaction it admitted is still open: the transaction
 // must commit, and only then may Close return.
 func TestCloseWaitsForAWriteUnderWay(t *testing.T) {
+	runParallel(t)
 	store, path := gatedStore(t)
 	at := time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("s1", at); err != nil {
@@ -114,6 +116,7 @@ func TestCloseWaitsForAWriteUnderWay(t *testing.T) {
 // it gets it. It is the shutdown's last step when store work outlasts its
 // deadline.
 func TestCloseNeverClosesTheDatabaseUnderAWriterPastItsDeadline(t *testing.T) {
+	runParallel(t)
 	store, path := gatedStore(t)
 	at := time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("s1", at); err != nil {

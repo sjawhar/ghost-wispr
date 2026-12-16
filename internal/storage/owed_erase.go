@@ -152,7 +152,7 @@ func (s *SQLiteStore) refreshOrRemoveBackup() error {
 	case err != nil:
 		slog.Warn("could not read the pre-migration backup; erasing it", "path", backupPath, "error", err)
 	case same:
-		refreshErr := createPreMigrationBackup(s.db, s.path)
+		refreshErr := s.createPreMigrationBackup()
 		if refreshErr == nil {
 			return nil
 		}

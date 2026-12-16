@@ -95,6 +95,7 @@ func assertStoredEventsAre(t *testing.T, store *SQLiteStore, want []string) {
 // id in a shape the manager wrote, and none that names another session, even
 // one whose id begins with the deleted one's.
 func TestDeleteSessionRemovesTheStatusEventsAnOlderBuildStoredAboutIt(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	endedWith(t, store, statusGone, "/audio/gone.mp3", RefinementCompleted)
 	endedWith(t, store, statusKept, "/audio/kept.mp3", RefinementCompleted)
@@ -113,6 +114,7 @@ func TestDeleteSessionRemovesTheStatusEventsAnOlderBuildStoredAboutIt(t *testing
 // session manager wrote, before it takes the pre-migration backup, and none
 // that names a session the database has.
 func TestEveryStartRemovesTheStatusEventsAnOlderBuildStoredAboutADeletedSession(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {
@@ -165,6 +167,7 @@ END;`
 // after a rollback to it and back, removes them and the deleted session's
 // refused cuts and summary requests, before it takes the pre-migration backup.
 func TestTheFirstStartAfterTheBuildBeforeRemovesWhatItsDeletesLeft(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name string
 		// trigger, when set, replaces this build's record of a delete with
@@ -227,6 +230,7 @@ func TestTheFirstStartAfterTheBuildBeforeRemovesWhatItsDeletesLeft(t *testing.T)
 // older build's status event names is the id that ends its message, in a
 // shape the session manager wrote for that component, as a whole session id.
 func TestStoredEventSessionReadsOnlyTheShapesTheManagerWrote(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		component, message, want string
 	}{

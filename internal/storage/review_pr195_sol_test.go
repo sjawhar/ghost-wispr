@@ -18,6 +18,7 @@ import (
 // "Delete text and audio" cuts, before the segment, after it or both, keeps
 // the question heard in the segment, or erases one heard elsewhere.
 func TestSol195MultipleCuts(t *testing.T) {
+	runParallel(t)
 	for _, tc := range []struct {
 		name string
 		cuts []string
@@ -100,6 +101,7 @@ func TestSol195MultipleCuts(t *testing.T) {
 // refusing a late question of its source session once the session is merged
 // twice and renamed, or if deleting the merged session leaves the erasure.
 func TestSol195ErasureFollowsNestedMerge(t *testing.T) {
+	runParallel(t)
 	s := newTestSQLiteStore(t)
 	segmentTestSessionWith(t, s, "s", func(time.Time) {})
 	session, err := s.GetSession("s")
@@ -143,8 +145,9 @@ func TestSol195ErasureFollowsNestedMerge(t *testing.T) {
 // off, as the sqlite3 shell does by default, leaves its erasures once the unit
 // starts again.
 func TestSol195ErasureOutsideDelete(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "review.db")
-	s, err := NewSQLiteStore(path)
+	s, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +172,7 @@ func TestSol195ErasureOutsideDelete(t *testing.T) {
 	if err := outside.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s, err = NewSQLiteStore(path)
+	s, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,6 +187,7 @@ func TestSol195ErasureOutsideDelete(t *testing.T) {
 // another session's: the scrub deletes the rows of every table with a
 // session column, and the erasures have one.
 func TestSol195BackupScrubDropsErasures(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "backup.db")
 	s, err := NewSQLiteStore(path)
 	if err != nil {
@@ -233,6 +237,7 @@ func TestSol195BackupScrubDropsErasures(t *testing.T) {
 // are: a stored time is no capture time, and bounds nothing before it. The
 // control's earlier result is stored promptly.
 func TestSol195UntimedEarlierReceiptNotCapture(t *testing.T) {
+	runParallel(t)
 	for _, late := range []bool{false, true} {
 		name := "prompt earlier result control"
 		earlierStored := 5 * time.Second

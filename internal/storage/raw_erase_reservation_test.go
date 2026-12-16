@@ -12,6 +12,7 @@ import (
 )
 
 func TestOpeningStoreRestoresReservedRawEraseBeforeDeletingLeftovers(t *testing.T) {
+	runParallel(t)
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "ghost-wispr.db")
 	store, err := NewSQLiteStore(dbPath)
@@ -62,6 +63,7 @@ func TestOpeningStoreRestoresReservedRawEraseBeforeDeletingLeftovers(t *testing.
 }
 
 func TestOpeningStoreFinishesReservedRawEraseAfterDeleteCommits(t *testing.T) {
+	runParallel(t)
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "ghost-wispr.db")
 	store, err := NewSQLiteStore(dbPath)

@@ -12,6 +12,7 @@ import (
 // not report the audio_path the row had when it went: the session delete
 // route erases those recordings, not ones it read before the delete.
 func TestDeleteSessionReturnsTheAudioPathItDeleted(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("gone", started); err != nil {
@@ -36,7 +37,8 @@ func TestDeleteSessionReturnsTheAudioPathItDeleted(t *testing.T) {
 // cannot record one: an erase of the recording a stop cut off after the row
 // went would then never be finished as the app starts.
 func TestDeleteSessionRecordsWhereItsRecordingsAreErasedFirst(t *testing.T) {
-	store := newTestSQLiteStore(t)
+	runParallel(t)
+	store := newFlushingTestSQLiteStore(t)
 	started := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
 	end := func(id, audioPath string) {
 		t.Helper()
@@ -80,7 +82,8 @@ func TestDeleteSessionRecordsWhereItsRecordingsAreErasedFirst(t *testing.T) {
 // removes a row without recording the directory of its raw microphone capture:
 // after a stop cuts off its erase, startup must find the hidden raw file.
 func TestDeleteSessionRecordsTheRawPCMsDirectoryFirst(t *testing.T) {
-	store := newTestSQLiteStore(t)
+	runParallel(t)
+	store := newFlushingTestSQLiteStore(t)
 	started := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
 	audioDir, savedDir := t.TempDir(), t.TempDir()
 	raw := filepath.Join(audioDir, "raw.pcm")
@@ -114,7 +117,7 @@ func TestDeleteSessionRecordsTheRawPCMsDirectoryFirst(t *testing.T) {
 func TestRecordingDirectoriesListsWhereARelativeEntryPoints(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	started := time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
 	if err := store.CreateSession("left", started); err != nil {
 		t.Fatal(err)
@@ -139,7 +142,8 @@ func TestRecordingDirectoriesListsWhereARelativeEntryPoints(t *testing.T) {
 // cleanup reached is not forgotten, or a directory that is not there is
 // recorded at all.
 func TestEraseDirectoriesAreForgottenOnlyWhereTheyWereCleaned(t *testing.T) {
-	store := newTestSQLiteStore(t)
+	runParallel(t)
+	store := newFlushingTestSQLiteStore(t)
 	listed := func(dir string) bool {
 		t.Helper()
 		dirs, err := store.RecordingDirectories()
@@ -220,7 +224,8 @@ func eraseDirectoryRows(t *testing.T, store *SQLiteStore, dir string) int {
 // file system it shows and forgets it, and the cut-off erase on the disk is
 // never finished once the disk is back.
 func TestAnEraseDirectoryOwedOnAnotherFileSystemIsKept(t *testing.T) {
-	store := newTestSQLiteStore(t)
+	runParallel(t)
+	store := newFlushingTestSQLiteStore(t)
 	dir := t.TempDir()
 	if err := store.RecordEraseDirectory(dir); err != nil {
 		t.Fatal(err)
@@ -249,6 +254,7 @@ func TestAnEraseDirectoryOwedOnAnotherFileSystemIsKept(t *testing.T) {
 // keyed on the path, so a second file system's erase in the directory
 // overwrites the first.
 func TestEraseDirectoriesOfAnEarlierSchemaAreKeptAndKeyedByFileSystem(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "erase.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {
@@ -294,7 +300,7 @@ func TestEraseDirectoriesOfAnEarlierSchemaAreKeptAndKeyedByFileSystem(t *testing
 func TestEraseDirectoriesAreRecordedAsAbsolutePaths(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
-	store := newTestSQLiteStore(t)
+	store := newFlushingTestSQLiteStore(t)
 	if err := os.Mkdir("audio", 0o700); err != nil {
 		t.Fatal(err)
 	}

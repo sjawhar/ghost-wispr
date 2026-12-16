@@ -58,6 +58,7 @@ func backfillStates(t *testing.T) *SQLiteStore {
 // /api/sessions/batch-backfill during the start's backlog summarized the
 // same session twice. It takes a pending, failed or completed empty summary.
 func TestABackfillLeavesASummaryBeingMadeNow(t *testing.T) {
+	runParallel(t)
 	store := backfillStates(t)
 	got, err := store.GetSessionsForBackfill()
 	if want := []string{"a-pending", "c-failed", "e-empty"}; err != nil || !slices.Equal(got, want) {
@@ -72,6 +73,7 @@ func TestABackfillLeavesASummaryBeingMadeNow(t *testing.T) {
 // the start finishes it. It returns the sessions it recovered, and keeps
 // every other summary state.
 func TestASummaryTheLastRunLeftRunningIsTakenAtTheStart(t *testing.T) {
+	runParallel(t)
 	store := backfillStates(t)
 	recovered, err := store.RecoverInterruptedSummaries()
 	if err != nil || !slices.Equal(recovered, []string{"b-running"}) {
@@ -94,6 +96,7 @@ func TestASummaryTheLastRunLeftRunningIsTakenAtTheStart(t *testing.T) {
 // or completed empty one. A backlog starts each session only through it, so
 // two backlogs listing the same session make its summary once.
 func TestABackfillStartsOnlyASummaryItCanTake(t *testing.T) {
+	runParallel(t)
 	store := backfillStates(t)
 	for id, takes := range map[string]bool{"a-pending": true, "b-running": false, "c-failed": true, "d-completed": false, "e-empty": true} {
 		_, err := store.StartBackfillSummary(id)

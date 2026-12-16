@@ -75,6 +75,7 @@ func recordSessions(t *testing.T, store *SQLiteStore, ids ...string) {
 // span, which no segment deletion could find, or a row of a session the
 // database does not hold.
 func TestTheVoiceRecordKeepsEachKindOfRow(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	recordSessions(t, store, "s1", "s2")
 	from, to := recordStarted.Add(2*time.Second), recordStarted.Add(4*time.Second)
@@ -126,6 +127,7 @@ func TestTheVoiceRecordKeepsEachKindOfRow(t *testing.T) {
 // second delivery does not name the stored row, or if a reply with another
 // event id is refused.
 func TestAReplyDeliveredAgainIsStoredOnce(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	recordSessions(t, store, "s1")
 	reply := VoiceItem{SessionID: "s1", Exchange: 1, At: recordStarted.Add(time.Minute), Kind: "reply", EventID: "evt-9", Text: "Done.", Held: true}
@@ -152,6 +154,7 @@ func TestAReplyDeliveredAgainIsStoredOnce(t *testing.T) {
 // not set, if a status set with no link loses the link the row has, or if an
 // id the record does not hold is taken.
 func TestSetVoiceItemRecordsStatusAndLink(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	recordSessions(t, store, "s1")
 	call := addVoiceItem(t, store, VoiceItem{SessionID: "s1", Exchange: 1, At: recordStarted, Kind: "call", Name: "dispatch_search", Status: "running"})
@@ -178,6 +181,7 @@ func TestSetVoiceItemRecordsStatusAndLink(t *testing.T) {
 }
 
 func TestSetVoiceItemRejectsNilUpdate(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	if err := store.SetVoiceItem(1, nil); err == nil {
 		t.Fatal("nil update succeeded; want an error")
@@ -185,6 +189,7 @@ func TestSetVoiceItemRejectsNilUpdate(t *testing.T) {
 }
 
 func TestSetVoiceItemTextKeepsOneSaidRow(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	recordSessions(t, store, "s1")
 	item := spokenItem("s1", "said", "It ships Fri", recordStarted, recordStarted.Add(time.Second))
@@ -210,6 +215,7 @@ func TestSetVoiceItemTextKeepsOneSaidRow(t *testing.T) {
 // A write retains its text while its cancellation reason or refusal code is
 // updated; a late update cannot recreate a deleted write.
 func TestSetVoiceItemRecordsWriteReasons(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	recordSessions(t, store, "s1", "deleted")
 	paused := addVoiceItem(t, store, VoiceItem{SessionID: "s1", At: recordStarted, Kind: "write", Text: "comment"})
@@ -244,6 +250,7 @@ func TestSetVoiceItemRecordsWriteReasons(t *testing.T) {
 }
 
 func TestSetVoiceItemTextAfterErasureIsANoop(t *testing.T) {
+	runParallel(t)
 	for _, deletion := range []string{"session", "segment text", "segment text and audio"} {
 		t.Run(deletion, func(t *testing.T) {
 			store := newTestSQLiteStore(t)
@@ -284,6 +291,7 @@ func TestSetVoiceItemTextAfterErasureIsANoop(t *testing.T) {
 // TestClearHeldEndsTheSessionsHeldResults fails if a held row of the ended
 // recorder session stays held, or if another session's held row is cleared.
 func TestClearHeldEndsTheSessionsHeldResults(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	recordSessions(t, store, "s1", "s2")
 	for _, item := range []VoiceItem{
@@ -317,6 +325,7 @@ func TestClearHeldEndsTheSessionsHeldResults(t *testing.T) {
 // not found by its Envoy event id, if a row of another kind is, or if an
 // unknown or empty id finds anything: a message not yet sent has no event id.
 func TestAMessageIsFoundByItsEventID(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	recordSessions(t, store, "s1", "s2")
 	addVoiceItem(t, store, VoiceItem{SessionID: "s1", Exchange: 1, At: recordStarted, Kind: "message", Act: "a1", Target: "session:agent-1", Status: "sending", Text: "not sent yet"})
@@ -360,6 +369,7 @@ func recordOfEachKind(t *testing.T, store *SQLiteStore, sessionID, words string,
 // next start) leaves a row of the deleted sessions' record, or takes one of
 // a kept session.
 func TestSessionDeleteRemovesTheVoiceRecord(t *testing.T) {
+	runParallel(t)
 	kept := []string{"kept message message of kept", "kept heard heard of kept", "kept said said of kept", "kept call ", "kept write write of kept", "kept reply reply of kept"}
 	span := func(at time.Time) (time.Time, time.Time) { return at.Add(10 * time.Second), at.Add(12 * time.Second) }
 
@@ -406,7 +416,7 @@ func TestSessionDeleteRemovesTheVoiceRecord(t *testing.T) {
 
 	t.Run("a delete made outside the app", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "voice.db")
-		store, err := NewSQLiteStore(path)
+		store, err := openTestStore(path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -432,7 +442,7 @@ func TestSessionDeleteRemovesTheVoiceRecord(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		store, err = NewSQLiteStore(path)
+		store, err = openTestStore(path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -448,6 +458,7 @@ func TestSessionDeleteRemovesTheVoiceRecord(t *testing.T) {
 // write-ahead log included, while a kept session's is (so the read can see
 // text at all).
 func TestWALEraseCoversTheVoiceRecord(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {
@@ -492,6 +503,7 @@ func TestWALEraseCoversTheVoiceRecord(t *testing.T) {
 // a message's text is what was sent outside the unit, a call holds no words,
 // and a reply is an agent's text.
 func TestSegmentDeleteErasesItsVoiceText(t *testing.T) {
+	runParallel(t)
 	for _, deletion := range []string{"text", "text and audio"} {
 		t.Run(deletion, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "voice.db")
@@ -548,6 +560,7 @@ func TestSegmentDeleteErasesItsVoiceText(t *testing.T) {
 // with any error but ErrVoiceItemErased; or if a heard row heard outside the
 // segment, or a call row inside it, is refused.
 func TestAHeardRowAfterItsSegmentWasDeletedIsRefused(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	var started time.Time
 	segmentTestSessionWith(t, store, "s", func(at time.Time) { started = at })
@@ -575,6 +588,7 @@ func TestAHeardRowAfterItsSegmentWasDeletedIsRefused(t *testing.T) {
 // the pre-migration backup, when a migration ran at this start and the
 // backup, in the older schema, is scrubbed in place.
 func TestSegmentDeleteErasesTheVoiceTextFromAnOlderBackup(t *testing.T) {
+	runParallel(t)
 	const words = "backed-up-record-words-5e1a"
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store, err := NewSQLiteStore(path)
@@ -612,6 +626,7 @@ func TestSegmentDeleteErasesTheVoiceTextFromAnOlderBackup(t *testing.T) {
 }
 
 func TestSetVoiceItemTextCannotReviseAReplacementForAnErasedRow(t *testing.T) {
+	runParallel(t)
 	for _, deletion := range []string{"session", "segment"} {
 		t.Run(deletion, func(t *testing.T) {
 			store := newTestSQLiteStore(t)
@@ -649,8 +664,9 @@ func TestSetVoiceItemTextCannotReviseAReplacementForAnErasedRow(t *testing.T) {
 }
 
 func TestVoiceRecordIDMigrationKeepsRowsAndNeverReusesTheirIDs(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -678,7 +694,7 @@ func TestVoiceRecordIDMigrationKeepsRowsAndNeverReusesTheirIDs(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -697,7 +713,7 @@ func TestVoiceRecordIDMigrationKeepsRowsAndNeverReusesTheirIDs(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -710,8 +726,9 @@ func TestVoiceRecordIDMigrationKeepsRowsAndNeverReusesTheirIDs(t *testing.T) {
 
 // A database made before reasons existed keeps its write and can record one.
 func TestVoiceRecordReasonMigratesAnExistingDatabase(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "old.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -723,7 +740,7 @@ func TestVoiceRecordReasonMigratesAnExistingDatabase(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -738,6 +755,7 @@ func TestVoiceRecordReasonMigratesAnExistingDatabase(t *testing.T) {
 }
 
 func TestVoiceRecordArgumentsMigrateAndDelete(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {
@@ -783,6 +801,7 @@ func TestVoiceRecordArgumentsMigrateAndDelete(t *testing.T) {
 }
 
 func TestSessionDeleteErasesWriteArgumentsFromOlderBackup(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "voice.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {

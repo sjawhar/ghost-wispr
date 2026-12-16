@@ -9,8 +9,9 @@ import (
 // TestANewEmbeddingModelKeepsItsVendorPathOnReopen catches the legacy model
 // migration running again on gateway models written by the current build.
 func TestANewEmbeddingModelKeepsItsVendorPathOnReopen(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +25,7 @@ func TestANewEmbeddingModelKeepsItsVendorPathOnReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		store, err = NewSQLiteStore(path)
+		store, err = openTestStore(path)
 		if err != nil {
 			t.Fatal(err)
 		}

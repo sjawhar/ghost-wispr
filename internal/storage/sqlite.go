@@ -177,6 +177,9 @@ type SQLiteStore struct {
 	// path is the database file, beside which createPreMigrationBackup keeps
 	// its backup.
 	path string
+	// skipFlushes says the store commits, and writes its files, without
+	// flushing them to disk (openSQLiteStore).
+	skipFlushes bool
 	// eraseMu keeps a deletion's erase from the write-ahead log and the
 	// backup, and a retry of an owed one (RetryOwedErasure), from running at
 	// once: both overwrite the log and take the backup again.
@@ -215,6 +218,20 @@ func SkipFlushesForTests() {
 }
 
 func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
+	return openSQLiteStore(dbPath, skipFlushes.Load())
+}
+
+// openSQLiteStore opens the store at dbPath, which, with skip, commits and
+// writes its files without flushing them to disk, as SkipFlushesForTests
+// makes every store do. This package's tests choose per store: one that
+// checks what reaches the disk (durability, the backup, the write-ahead log,
+// the pragmas) flushes, one that checks queries, migrations or logic skips
+// (newTestSQLiteStore). A skip outside a test binary panics, as
+// SkipFlushesForTests does.
+func openSQLiteStore(dbPath string, skip bool) (*SQLiteStore, error) {
+	if skip && !testing.Testing() {
+		panic("storage: a store that skips its flushes opened outside a test binary: a program's stores must flush each commit to disk")
+	}
 	if strings.TrimSpace(dbPath) == "" {
 		dbPath = filepath.Join("data", "ghost-wispr.db")
 	}
@@ -231,10 +248,10 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	// index SQLite spills to a temporary file would leave transcript text in
 	// the blocks it frees), foreign keys (the cascades that remove a session's
 	// rows) and the busy timeout. Set with PRAGMA once, they held for the first
-	// connection only. A test binary's stores also skip the flush of each
-	// commit (SkipFlushesForTests).
+	// connection only. A store that skips its flushes also skips the flush of
+	// each commit.
 	dsn := fmt.Sprintf("%s?_pragma=secure_delete(1)&_pragma=temp_store(2)&_pragma=foreign_keys(1)&_pragma=busy_timeout(%d)", dbPath, busyTimeoutMillis)
-	if skipFlushes.Load() {
+	if skip {
 		dsn += "&_pragma=synchronous(OFF)"
 	}
 	gate := &storeGate{}
@@ -245,7 +262,7 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	store := &SQLiteStore{db: db, gate: gate, path: dbPath}
+	store := &SQLiteStore{db: db, gate: gate, path: dbPath, skipFlushes: skip}
 
 	if err := store.init(dbPath); err != nil {
 		_ = db.Close()
@@ -255,8 +272,8 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	return store, nil
 }
 
-// createPreMigrationBackup writes a copy of the database to dbPath +
-// ".pre-migrate.bak" before migrations run. It copies through db, the store's
+// createPreMigrationBackup writes a copy of the database to s.path +
+// ".pre-migrate.bak" before migrations run. It copies through s.db, the store's
 // own connection, with VACUUM INTO, and never opens the database file itself:
 // closing a second descriptor of that file drops every POSIX lock this
 // process holds on it, the locks SQLite took. Another SQLite process (the
@@ -270,7 +287,8 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 // system frees them (erase): they hold transcripts.
 // If the DB file doesn't exist (fresh install), the backup is skipped.
 // If backup fails, a warning is logged but startup continues (degraded is better than dead).
-func createPreMigrationBackup(db *sql.DB, dbPath string) (err error) {
+func (s *SQLiteStore) createPreMigrationBackup() (err error) {
+	dbPath := s.path
 	// Check if DB file exists (skip backup for fresh installs)
 	_, err = os.Stat(dbPath)
 	if err != nil {
@@ -295,18 +313,18 @@ func createPreMigrationBackup(db *sql.DB, dbPath string) (err error) {
 	}()
 	// VACUUM INTO reads one consistent snapshot of the database, the
 	// write-ahead log included.
-	if err := vacuumInto(db, partPath); err != nil {
+	if err := vacuumInto(s.db, partPath); err != nil {
 		return fmt.Errorf("copy db to backup: %w", err)
 	}
 	// SQLite does not flush the copy VACUUM INTO writes.
-	if err := syncFile(partPath); err != nil {
+	if err := s.syncFile(partPath); err != nil {
 		return fmt.Errorf("flush backup: %w", err)
 	}
 	if err := erase.Replace(partPath, backupPath); err != nil && !errors.Is(err, erase.ErrLeftover) {
 		return fmt.Errorf("replace backup: %w", err)
 	}
 	// The rename lasts only once the directory naming it is on disk.
-	if err := syncFile(filepath.Dir(backupPath)); err != nil {
+	if err := s.syncFile(filepath.Dir(backupPath)); err != nil {
 		return fmt.Errorf("flush backup directory: %w", err)
 	}
 
@@ -322,10 +340,10 @@ var vacuumInto = func(db *sql.DB, path string) error {
 	return err
 }
 
-// syncFile flushes the file at path to disk, except in a test binary
-// (SkipFlushesForTests).
-func syncFile(path string) error {
-	if skipFlushes.Load() {
+// syncFile flushes the file at path to disk, unless the store skips its
+// flushes (openSQLiteStore).
+func (s *SQLiteStore) syncFile(path string) error {
+	if s.skipFlushes {
 		return nil
 	}
 	f, err := os.Open(path)
@@ -381,7 +399,7 @@ func (s *SQLiteStore) init(dbPath string) error {
 
 	// Create pre-migration backup after pragmas are set (which creates the DB file)
 	backupTaken := true
-	if err := createPreMigrationBackup(s.db, dbPath); err != nil {
+	if err := s.createPreMigrationBackup(); err != nil {
 		backupTaken = false
 		slog.Warn("failed to create pre-migration backup", "path", dbPath, "error", err)
 	}

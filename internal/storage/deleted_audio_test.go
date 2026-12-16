@@ -24,6 +24,7 @@ import (
 // names and the raw captures (review 5936938542). A session start never takes
 // a recorded id, and a cleared record frees it.
 func TestDeletesRecordTheSessionsWhoseAudioThePassErases(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	audioDir := t.TempDir()
 	at := func(id string) string { return filepath.Join(audioDir, id+".mp3") }
@@ -86,8 +87,9 @@ func TestDeletesRecordTheSessionsWhoseAudioThePassErases(t *testing.T) {
 // has the delete records table with an audio_path column. Opening it with
 // this build and deleting a session works, and the delete lists its files.
 func TestADeleteWorksOnADatabaseAnEarlierHeadOpened(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +101,7 @@ func TestADeleteWorksOnADatabaseAnEarlierHeadOpened(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = store.Close()
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +126,8 @@ func TestADeleteWorksOnADatabaseAnEarlierHeadOpened(t *testing.T) {
 // that capture. A session with a saved recording beside its capture is
 // deleted as before.
 func TestTheAgeDeleteKeepsASessionWhoseOnlyAudioIsItsRawCapture(t *testing.T) {
-	store := newTestSQLiteStore(t)
+	runParallel(t)
+	store := newFlushingTestSQLiteStore(t)
 	audioDir := t.TempDir()
 	const rawOnly, saved = "20261001100000", "20261001110000"
 	for _, id := range []string{rawOnly, saved} {
@@ -165,6 +168,7 @@ func TestTheAgeDeleteKeepsASessionWhoseOnlyAudioIsItsRawCapture(t *testing.T) {
 // the restored session's Retry refinement downloads under that id. Once the
 // record is cleared, both go ahead.
 func TestARestoreOrMergeWaitsForARecordedDeleteToClear(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	audioDir := t.TempDir()
 	const deleted, source = "20261106140000", "20261106150000"
@@ -203,6 +207,7 @@ func TestARestoreOrMergeWaitsForARecordedDeleteToClear(t *testing.T) {
 // recording's form, and is never resolved against the working directory
 // (review 5936938542).
 func TestNamedAudioHasTheRecordingsOfARestoredSession(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	audioDir := t.TempDir()
 	const live, restoredID = "20261106140000", "20261106150000"

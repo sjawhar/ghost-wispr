@@ -9,7 +9,8 @@ import (
 // TestR10LatestRecordingSHA256UsesInsertionOrder fails if RFC3339Nano's
 // optional fractional seconds make text ordering select an older cut.
 func TestR10LatestRecordingSHA256UsesInsertionOrder(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "recording-restore.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "recording-restore.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

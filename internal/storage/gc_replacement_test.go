@@ -12,6 +12,7 @@ import (
 // keeps the deleted words. The session is synced, so only the owed
 // replacement keeps it.
 func TestGCKeepsASessionThatOwesADriveReplacement(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106100000"
 	started := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)

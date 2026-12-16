@@ -14,6 +14,7 @@ import (
 // (source_session_id) and their recordings, with no session_id column; the
 // scrub removes its rows of the deleted sessions too.
 func TestDeletingAMergedSessionScrubsItsRecordingSourcesFromAnOlderBackup(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {
@@ -95,6 +96,7 @@ func TestDeletingAMergedSessionScrubsItsRecordingSourcesFromAnOlderBackup(t *tes
 // merged sources that held the words, and the reason a summary of theirs
 // failed too, which is about the summary it took away.
 func TestDeleteTextClearsTheSummaryErrorOfTheMergedSourcesItScrubs(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	secret := mergedSessionWithSecretAfter(t, store, func() {
 		if _, err := store.DB().Exec(`UPDATE sessions SET summary_error = 'summarization failed: the model quoted the purple words' WHERE id = 'source-a'`); err != nil {

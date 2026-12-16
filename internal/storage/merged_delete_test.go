@@ -14,6 +14,7 @@ const mergedSourceSecret = "zebraquartzsecret"
 // refined occurrence of a merged session leaves its words in a source row,
 // the search index, stored events, embeddings or database files.
 func TestDeleteRefinedSegmentAudioScrubsMergedSources(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "merged.db")
 	store, err := NewSQLiteStore(path)
 	if err != nil {

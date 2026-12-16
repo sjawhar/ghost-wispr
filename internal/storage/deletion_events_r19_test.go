@@ -95,7 +95,8 @@ func assertDeletionEvents(t *testing.T, where string, db *sql.DB) {
 }
 
 func TestDeletionDropsLiveEventsBySessionAndEditsNoEventText(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "events.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "events.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,6 +112,7 @@ func TestDeletionDropsLiveEventsBySessionAndEditsNoEventText(t *testing.T) {
 // every session that held the segment, as the database does, not only those
 // of the session its row names there, and edits no event text.
 func TestBackupScrubDropsLiveEventsBySessionAndEditsNoEventText(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "events-backup.db")
 	first, err := NewSQLiteStore(path)
 	if err != nil {

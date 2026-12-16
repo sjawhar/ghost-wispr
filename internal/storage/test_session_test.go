@@ -66,6 +66,7 @@ func setColumns(t *testing.T, store *SQLiteStore, set string, ids ...string) {
 // sweep, the embedding backfill, and a merge. It breaks if any one of those
 // queries or claims loses its test_session condition.
 func TestATestSessionIsLeftOutOfEveryPassThatSendsItsWordsOffTheUnit(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	ordinary, test := testSessionPair(t, store)
 
@@ -179,6 +180,7 @@ func TestATestSessionIsLeftOutOfEveryPassThatSendsItsWordsOffTheUnit(t *testing.
 // of a test session the app stopped inside queues its session_ended for
 // Envoy, as it does for the ordinary session beside it (the control).
 func TestARecoveredTestSessionQueuesNoEnvoyEvent(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
 	const ordinary, test = "20261204120000", "20261204120100"
@@ -209,6 +211,7 @@ func TestARecoveredTestSessionQueuesNoEnvoyEvent(t *testing.T) {
 // TestATestSessionIsDeletedAsAnyOther fails if a test session, which its
 // acceptance step deletes, cannot be deleted.
 func TestATestSessionIsDeletedAsAnyOther(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, test := testSessionPair(t, store)
 	if _, err := store.DeleteSession(test, t.TempDir()); err != nil {

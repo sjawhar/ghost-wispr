@@ -24,7 +24,8 @@ func publishHolderScrubWords(t *testing.T, store *SQLiteStore, id string, words 
 }
 
 func TestRefinedDeleteScrubsHolderWhoseOnlyRecordingWasDeleted(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "holder.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "holder.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

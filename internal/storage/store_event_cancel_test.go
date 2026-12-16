@@ -15,13 +15,14 @@ import (
 // that bound for a status store still running when it returns. It also fails
 // if a store whose context lives does not wait for the lock to be released.
 func TestAStoreWaitingOnAWriteLockEndsWithinBusyTimeout(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "locked.db")
-	locker, err := NewSQLiteStore(path)
+	locker, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = locker.Close() }()
-	writer, err := NewSQLiteStore(path)
+	writer, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}

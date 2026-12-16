@@ -8,7 +8,8 @@ import (
 )
 
 func TestDeleteRefinedSegmentDropsLiveTranscriptEvents(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "events.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "events.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,7 +10,8 @@ import (
 )
 
 func TestDeleteRefinedSegmentScrubsMergedSourcesByRecording(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "merged.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "merged.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +95,8 @@ func TestDeleteRefinedSegmentScrubsMergedSourcesByRecording(t *testing.T) {
 }
 
 func TestRefinedDeleteKeepsAnAudiolessSourceText(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "audioless.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "audioless.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

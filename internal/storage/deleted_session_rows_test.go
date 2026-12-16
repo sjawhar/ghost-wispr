@@ -57,6 +57,7 @@ func assertSessionRowsOf(t *testing.T, store *SQLiteStore, want ...string) {
 // Deleting a merged session deletes them for it and for the sessions merged
 // into it, in the delete's transaction; another session's stay.
 func TestDeleteSessionRemovesTheRowsThatNameIt(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 16, 14, 4, 49, 0, time.UTC)
 	for i, id := range []string{"a", "b", "kept"} {
@@ -87,8 +88,9 @@ func TestDeleteSessionRemovesTheRowsThatNameIt(t *testing.T) {
 // delete left a session's refused cuts and summary requests. The next start
 // removes them, and keeps those of a session that exists.
 func TestEveryStartRemovesTheRowsThatNameADeletedSession(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +105,7 @@ func TestEveryStartRemovesTheRowsThatNameADeletedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -113,6 +113,7 @@ func deleteSecret(t *testing.T, store *SQLiteStore, segment refinedSegmentSelect
 // through m1): its row would keep the words and its Drive folder would not be
 // owed a replacement.
 func TestADeletionInANestedMergeReachesEverySourceThatHeldTheWords(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	deleteSecret(t, store, nestedMerge(t, store))
 
@@ -150,6 +151,7 @@ func TestADeletionInANestedMergeReachesEverySourceThatHeldTheWords(t *testing.T)
 // the deletion removes a sibling source's live transcript events that share
 // the deleted segment's stream times.
 func TestSegmentsStayWithTheSourceTheyCameFrom(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	deleteSecret(t, store, nestedMerge(t, store))
 
@@ -175,6 +177,7 @@ func TestSegmentsStayWithTheSourceTheyCameFrom(t *testing.T) {
 // before the first is replaced on Drive, restarts the time the session has
 // owed a replacement.
 func TestDeleteRefinedSegmentKeepsTheFirstOwedTime(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "owed-twice")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "owed-twice", "recording.mp3", "b")
@@ -208,6 +211,7 @@ func TestDeleteRefinedSegmentKeepsTheFirstOwedTime(t *testing.T) {
 // its folder (the deletion took its claim) or leaves that folder, which holds
 // the deleted words, out of the replacement's ledger.
 func TestASyncHoldingTheSessionDuringADeletionOwesItsFolder(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "in-flight")
 	revision, segments := publishRefinedSegmentTestSession(t, store, "in-flight", "recording.mp3", "b")
@@ -243,6 +247,7 @@ func TestASyncHoldingTheSessionDuringADeletionOwesItsFolder(t *testing.T) {
 // an earlier generation finishes a later one, or if a folder is recorded
 // replaced while an old file of it is left.
 func TestFinishWaitsForEveryOwedFolder(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	deleteSecret(t, store, nestedMerge(t, store))
 	generation, err := store.DeletionGeneration("m2")
@@ -293,6 +298,7 @@ func TestFinishWaitsForEveryOwedFolder(t *testing.T) {
 // recursive delete removes a source whose Drive folder a deletion still owes
 // a replacement: the replacement could no longer reach that folder.
 func TestDeleteSessionRefusesAMergedSessionWhoseSourceFolderIsOwed(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	deleteSecret(t, store, nestedMerge(t, store))
 	if _, err := store.DeleteSession("m2", ""); !errors.Is(err, ErrDeleteReplacementPending) {

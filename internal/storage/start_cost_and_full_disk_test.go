@@ -27,6 +27,7 @@ func eraseOwed(t *testing.T, store *SQLiteStore) bool {
 // sessions' summaries changed the index since it was last rebuilt. A delete
 // made the way an older build makes it (the rows only) is still cleared.
 func TestAStartWithNoSessionDeletedDoesNoExtraWork(t *testing.T) {
+	runParallel(t)
 	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "ghost-wispr.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -81,6 +82,7 @@ func TestAStartWithNoSessionDeletedDoesNoExtraWork(t *testing.T) {
 // has never opened holds no record of the sessions deleted on it, so the
 // first start clears what they left.
 func TestTheFirstStartClearsWhatAnOlderBuildAloneLeft(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "ghost-wispr.db")
 	store := openWithIndexedSecret(t, path, func(store *SQLiteStore, id string) {
 		if err := store.StoreEvent(t.Context(), "summary_ready", `{"type":"summary_ready","session_id":"`+id+`","summary":"summary of `+id+`"}`); err != nil {
@@ -114,6 +116,7 @@ func TestTheFirstStartClearsWhatAnOlderBuildAloneLeft(t *testing.T) {
 // clears that record, so it must also clear what the outside delete left;
 // the next start no longer would.
 func TestAnInAppDeleteClearsWhatAnOutsideDeleteLeftBeforeItClearsTheRecord(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)
 	for i, id := range []string{"outside", "in-app", "kept"} {

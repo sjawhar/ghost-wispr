@@ -11,8 +11,9 @@ import (
 // and how many attempts failed in a row; if a failure of an earlier
 // deletion generation counts; or if a finished replacement is still listed.
 func TestOwedDriveReplacementsAreReadFromTheStore(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "owed.db")
-	store, err := NewSQLiteStore(path)
+	store, err := openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +42,7 @@ func TestOwedDriveReplacementsAreReadFromTheStore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store, err = NewSQLiteStore(path)
+	store, err = openTestStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}

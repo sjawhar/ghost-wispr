@@ -23,6 +23,7 @@ func syncState(t *testing.T, store *SQLiteStore, id string) (state, folder strin
 // the sync read and never from SYNCING, so two syncs of a session never run
 // at once; it returns the session as claimed.
 func TestClaimSync(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106140000"
 	endedWith(t, store, id, "/audio/a.mp3", RefinementPending)
@@ -49,6 +50,7 @@ func TestClaimSync(t *testing.T) {
 // MarkSynced marks a session synced only while the sync that claimed it
 // still holds it: never one in another state, or claimed by another sync.
 func TestMarkSyncedOnlyUnderItsClaim(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106140000"
 	endedWith(t, store, id, "/audio/a.mp3", RefinementPending)
@@ -78,6 +80,7 @@ func TestMarkSyncedOnlyUnderItsClaim(t *testing.T) {
 // EndSync records how a sync that did not mark its session synced ended,
 // only while that sync still holds the session, keeping the folder it made.
 func TestEndSync(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106140000"
 	endedWith(t, store, id, "/audio/a.mp3", RefinementPending)
@@ -120,6 +123,7 @@ func TestEndSync(t *testing.T) {
 // cut-off sync counts as a failed attempt, so one with no retries left is
 // FAILED. Sessions in any other state are left alone.
 func TestRecoverInterruptedSyncs(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	for id, retries := range map[string]int{"20261106140000": 0, "20261106140100": 5} {
 		endedWith(t, store, id, "/audio/"+id+".mp3", RefinementPending)
@@ -167,6 +171,7 @@ func TestRecoverInterruptedSyncs(t *testing.T) {
 // The age policy deletes a session only while it is synced, so a change after
 // GC listed it (which sends it back to sync) keeps it.
 func TestAgeDeleteRequiresSync(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106140000"
 	syncedWith(t, store, id, "The first summary.", "folder-1")

@@ -14,6 +14,7 @@ import (
 // prints that its flushes are skipped. A test binary cannot see the refusal
 // itself, as testing.Testing is true in it.
 func TestSkipFlushesRefusesOutsideATestBinary(t *testing.T) {
+	runParallel(t)
 	gocmd, err := exec.LookPath("go")
 	if err != nil {
 		t.Fatalf("no go command on PATH to build the program with: %v", err)

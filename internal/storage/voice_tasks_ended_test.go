@@ -10,6 +10,7 @@ import (
 // session no longer recording are cancelled, and their sessions named; a
 // recording session's, and an answered question, stay as they are.
 func TestCancelWorkingVoiceTasksOfEndedSessions(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	at := time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)
 	for _, id := range []string{"ended", "live", "discarded"} {
@@ -55,6 +56,7 @@ func TestCancelWorkingVoiceTasksOfEndedSessions(t *testing.T) {
 // TestCancelAllWorkingVoiceTasks: every working question, of any session, is
 // cancelled and returned, by session; an answered one stays done.
 func TestCancelAllWorkingVoiceTasks(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	at := time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)
 	for _, id := range []string{"a", "b"} {

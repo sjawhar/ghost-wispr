@@ -7,7 +7,8 @@ import (
 )
 
 func TestMarkSpliceCompleteAdvancesRevisionAndMatchesOnlyItsRecording(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "splice-revision.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "splice-revision.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

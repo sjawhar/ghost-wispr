@@ -10,7 +10,8 @@ import (
 // A source that names itself as the owner of its own recording is the leaf of
 // that recording's chain: deleting one of its words keeps its other words.
 func TestRecordingChainEndsAtASelfNamedOwner(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "self-owner.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "self-owner.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

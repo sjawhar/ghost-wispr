@@ -7,6 +7,7 @@ import (
 )
 
 func TestDeleteRefinedSegmentScrubsOlderBackupSchema(t *testing.T) {
+	runParallel(t)
 	path := filepath.Join(t.TempDir(), "older.db")
 	openWithSecret(t, path)
 	older, err := sql.Open("sqlite", path+"?_pragma=secure_delete(1)")

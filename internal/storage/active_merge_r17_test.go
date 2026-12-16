@@ -8,7 +8,8 @@ import (
 )
 
 func TestMergeSessionsRefusesActiveSourceAndEndDoesNotResurrectMergedRow(t *testing.T) {
-	store, err := NewSQLiteStore(filepath.Join(t.TempDir(), "active-merge.db"))
+	runParallel(t)
+	store, err := openTestStore(filepath.Join(t.TempDir(), "active-merge.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

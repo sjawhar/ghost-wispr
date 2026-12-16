@@ -17,6 +17,7 @@ import (
 // words were said: the question heard in it stays, and its words stay in the
 // database file. The control, with no earlier cut, erases it.
 func TestReview195DeleteAfterEarlierSplice(t *testing.T) {
+	runParallel(t)
 	for _, spliced := range []bool{false, true} {
 		name := "original recording control"
 		if spliced {
@@ -88,6 +89,7 @@ func TestReview195DeleteAfterEarlierSplice(t *testing.T) {
 // late, and it must not bring back words a person deleted. The control: the
 // same question asked outside the deleted segment is stored.
 func TestReview195DelayedInsertCannotRestoreDeletedSegment(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	segmentTestSessionWith(t, store, "s", func(time.Time) {})
 	session, err := store.GetSession("s")

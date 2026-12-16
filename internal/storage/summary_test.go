@@ -45,6 +45,7 @@ func keepsLastGoodSummary(t *testing.T, sess *Session) {
 // never ends (the app stops) takes nothing away. The new one is not yet
 // published to Envoy.
 func TestStartingASummaryKeepsTheLastOne(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106090000"
 	summarizedSyncedSession(t, store, id)
@@ -67,6 +68,7 @@ func TestStartingASummaryKeepsTheLastOne(t *testing.T) {
 // its last good summary, and records the failure as its summary's status and
 // why. FailSummaryAtGeneration returns the session as it then is.
 func TestAFailedSummaryKeepsTheLastGoodOneAndRecordsWhy(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106090000"
 	summarizedSyncedSession(t, store, id)
@@ -94,6 +96,7 @@ func TestAFailedSummaryKeepsTheLastGoodOneAndRecordsWhy(t *testing.T) {
 }
 
 func TestStartAndFailSummaryOfAMissingSession(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	if _, err := store.StartSummary("missing"); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("start summary: %v, want %v", err, sql.ErrNoRows)

@@ -14,6 +14,7 @@ import (
 // migration had run) is read as owing no folder, or if a ledger is rebuilt
 // for a generation the session is no longer at.
 func TestAnEmptyLedgerIsRebuiltForAPendingDeletion(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	deleteSecret(t, store, nestedMerge(t, store))
 	generation, err := store.DeletionGeneration("m2")
@@ -58,6 +59,7 @@ func TestAnEmptyLedgerIsRebuiltForAPendingDeletion(t *testing.T) {
 // session while one of its segments was deleted, and marked it synced, leaves
 // the folder it made (which holds the words) out of the deletion's ledger.
 func TestMarkSyncedOwesTheFolderOfAPendingDeletion(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	_, _ = segmentTestSession(t, store, "marked")
 	if _, claimed, err := store.ClaimSync("marked", SyncStatePending, "first-sync", time.Now().UTC()); err != nil || !claimed {
@@ -92,6 +94,7 @@ func TestMarkSyncedOwesTheFolderOfAPendingDeletion(t *testing.T) {
 // summary.md and transcript.md, each with a row, so a folder with none was
 // never replaced.
 func TestAReplacedMarkNeedsTheFolderReplacement(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	deleteSecret(t, store, nestedMerge(t, store))
 	generation, err := store.DeletionGeneration("m2")
@@ -122,6 +125,7 @@ func TestAReplacedMarkNeedsTheFolderReplacement(t *testing.T) {
 // session whose Drive folder another deletion still owes a replacement as
 // free, as DeleteSession does not.
 func TestGCAndMergeCheckTheLedger(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	started := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
 	for i, id := range []string{"owed-folder", "other"} {

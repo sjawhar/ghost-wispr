@@ -5,6 +5,7 @@ import "testing"
 // A summary that comes back empty (completed with nothing) never replaces the
 // summary a session has: its summary, preset and speaker names stay.
 func TestAnEmptyCompletedSummaryKeepsTheOneTheSessionHas(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106090000"
 	summarizedSyncedSession(t, store, id)
@@ -26,6 +27,7 @@ func TestAnEmptyCompletedSummaryKeepsTheOneTheSessionHas(t *testing.T) {
 // A failed summary records why in its own place: the session's sync error
 // stays as it was.
 func TestASummaryFailureLeavesTheSyncErrorAlone(t *testing.T) {
+	runParallel(t)
 	store := newTestSQLiteStore(t)
 	const id = "20261106090000"
 	summarizedSyncedSession(t, store, id)
