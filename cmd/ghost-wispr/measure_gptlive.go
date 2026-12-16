@@ -1933,10 +1933,11 @@ func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 
 // loadTimelineDeltas is each delta's samples in a kept primary.pcm of size bytes, and whether the
 // run kept deltas.json: as it gives them, or, in a run kept with none, 100 ms each and a shorter
-// last one, as before deltas.json. Every deltas.json that is not one object holding runs of two
-// whole numbers above 0, [samples, count], that add up to primary.pcm's samples exactly, and a
-// primary.pcm of an odd byte count beside it, is a timelineKeptError: no run is expanded, and no
-// product taken, before it is known to fit in what primary.pcm holds.
+// last one, as before deltas.json. Every deltas.json that is not one object holding only the key
+// "runs", once, of runs of two whole numbers above 0, [samples, count], that add up to
+// primary.pcm's samples exactly, and a primary.pcm of an odd byte count beside it, is a
+// timelineKeptError: no run is expanded, and no product taken, before it is known to fit in what
+// primary.pcm holds.
 func loadTimelineDeltas(dir string, size int64) (sizes []int64, kept bool, err error) {
 	data, err := os.ReadFile(filepath.Join(dir, timelineDeltasFile))
 	switch {
@@ -1952,22 +1953,12 @@ func loadTimelineDeltas(dir string, size int64) (sizes []int64, kept bool, err e
 		return nil, true, keptErrorf("primary.pcm holds %d bytes, not whole 16-bit samples, beside %s", size, timelineDeltasFile)
 	}
 	samples := size / 2
-	var file struct {
-		Runs []json.RawMessage `json:"runs"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&file); err != nil {
-		return nil, true, keptErrorf("%s: %v", timelineDeltasFile, err)
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, true, keptErrorf("%s holds more than one JSON value", timelineDeltasFile)
-	}
-	if file.Runs == nil {
-		return nil, true, keptErrorf("%s holds no runs", timelineDeltasFile)
+	runs, err := timelineDeltaRuns(data)
+	if err != nil {
+		return nil, true, err
 	}
 	var total int64
-	for i, raw := range file.Runs {
+	for i, raw := range runs {
 		shown := string(raw)
 		if len(shown) > 64 {
 			shown = shown[:64] + "..."
@@ -1995,6 +1986,57 @@ func loadTimelineDeltas(dir string, size int64) (sizes []int64, kept bool, err e
 		return nil, true, keptErrorf("%s holds %d samples, and primary.pcm %d", timelineDeltasFile, total, samples)
 	}
 	return sizes, true, nil
+}
+
+// timelineDeltaRuns is deltas.json's runs, each as it is written, from data. encoding/json takes
+// a key in any case and keeps the last of two, which would hide an earlier list; so data is
+// walked: it must be one object whose one key is "runs", spelled so, given once, and a list.
+func timelineDeltaRuns(data []byte) ([]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	token := func() (json.Token, error) {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return nil, keptErrorf("%s: %v", timelineDeltasFile, err)
+		}
+		return tok, nil
+	}
+	tok, err := token()
+	if err != nil {
+		return nil, err
+	}
+	if tok != json.Delim('{') {
+		return nil, keptErrorf("%s is not a JSON object", timelineDeltasFile)
+	}
+	var runs []json.RawMessage
+	seen := false
+	for dec.More() {
+		if tok, err = token(); err != nil {
+			return nil, err
+		}
+		switch key, _ := tok.(string); {
+		case key != "runs":
+			return nil, keptErrorf("%s holds the key %q; its one key is \"runs\"", timelineDeltasFile, key)
+		case seen:
+			return nil, keptErrorf("%s holds \"runs\" twice", timelineDeltasFile)
+		}
+		seen = true
+		if err := dec.Decode(&runs); err != nil {
+			return nil, keptErrorf("%s: %v", timelineDeltasFile, err)
+		}
+	}
+	if _, err := token(); err != nil { // the object's '}'
+		return nil, err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, keptErrorf("%s holds more than one JSON value", timelineDeltasFile)
+	}
+	if runs == nil {
+		return nil, keptErrorf("%s holds no runs", timelineDeltasFile)
+	}
+	return runs, nil
 }
 
 // timelineOddDeltas is the report's words for the stream's deltas that are not 100 ms, at most

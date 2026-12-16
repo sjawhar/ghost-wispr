@@ -179,9 +179,18 @@ func TestAMalformedDeltasJSONIsUnknown(t *testing.T) {
 		{"beyond int64", `{"runs":[[2400,92233720368547758070]]}`, bad + " run 1 is [2400,92233720368547758070], not two whole numbers above 0"},
 		{"no runs", `{}`, bad + " holds no runs"},
 		{"null runs", `{"runs":null}`, bad + " holds no runs"},
-		{"another field", `{"runs":[[2400,1199]],"extra":1}`, bad + `: json: unknown field "extra"`},
+		{"another field", `{"runs":[[2400,1199]],"extra":1}`, bad + ` holds the key "extra"; its one key is "runs"`},
 		{"a second value", `{"runs":[[2400,1199]]} {}`, bad + " holds more than one JSON value"},
 		{"cut short", `{"runs":[[2400,1199]`, bad + ": unexpected EOF"},
+		{"the object cut short", `{"runs":[[2400,1199]]`, bad + ": unexpected end of JSON input"},
+		{"not an object", `[[2400,1199]]`, bad + " is not a JSON object"},
+		// Sol's probes on PR #291, round 2: encoding/json keeps the last of two keys and takes
+		// any case, so each of these read PASS on 330cce2a.
+		{"a malformed list then runs again", `{"runs":[[2400,1199,"corrupt"]],"runs":[[2400,1199]]}`, bad + ` holds "runs" twice`},
+		{"a conflicting list then runs again", `{"runs":[[2400,17],[4800,1],[2400,1180]],"runs":[[2400,1199]]}`, bad + ` holds "runs" twice`},
+		{"RUNS", `{"RUNS":[[2400,1199]]}`, bad + ` holds the key "RUNS"; its one key is "runs"`},
+		{"Runs", `{"Runs":[[2400,1199]]}`, bad + ` holds the key "Runs"; its one key is "runs"`},
+		{"runs then RUNS", `{"runs":[[2400,17],[4800,1],[2400,1180]],"RUNS":[[2400,1199]]}`, bad + ` holds the key "RUNS"; its one key is "runs"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := keptSynth(t)
