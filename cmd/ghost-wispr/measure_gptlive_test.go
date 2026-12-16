@@ -1172,8 +1172,8 @@ func TestScoringTheKeptRun2ReproducesTheAnalysis(t *testing.T) {
 // fixed window D18 replaced ([start_ms + 600, end_ms + 2000]) as a test-only rule, does not
 // FAIL with 426 words outside their windows (434 on Deepgram's untrimmed spans; 426 by
 // recommended.py's trimmed spans too, 2026-12-15): the coverage check that passes run 2 can
-// fail. Each of the 426 is heard again alone (relistenOutside); the fake Deepgram hears nothing
-// in those clips, which is no evidence, so each stays outside.
+// fail. Each of the 426 beside a word Deepgram left out is heard again (relistenOutside); the fake
+// Deepgram hears nothing in those clips, which is no evidence, so each stays outside.
 func TestTheEarlierFixedWindowFailsTheKeptRun2(t *testing.T) {
 	dir, deepgram := keptRun2(t)
 	deepgram.clip = &fakeClip{words: []deepgramWord{}}
@@ -1183,8 +1183,29 @@ func TestTheEarlierFixedWindowFailsTheKeptRun2(t *testing.T) {
 	}
 	var stdout, stderr strings.Builder
 	code := scoreTimeline(t.Context(), &timelineOptions{score: dir, window: fixed}, deepgram.client(), &stdout, &stderr)
-	if code != 1 || !strings.HasSuffix(stdout.String(), "\nFAIL: 426 of the measured words lie outside their windows (list 426)\n") || deepgram.clip.asked != 426 {
-		t.Fatalf("exit %d, %d clips heard again, with\n%s\nwant 1, 426, and FAIL with 426 words outside their windows", code, deepgram.clip.asked, stdout.String())
+	if code != 1 || !strings.HasSuffix(stdout.String(), "\nFAIL: 426 of the measured words lie outside their windows (list 426)\n") {
+		t.Fatalf("exit %d with\n%s\nwant 1, and FAIL with 426 words outside their windows", code, stdout.String())
+	}
+	data, err := os.ReadFile(filepath.Join(dir, timelineWindowsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relistened := 0
+	for _, raw := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+		var line relistenLine
+		if err := json.Unmarshal(raw, &line); err != nil {
+			t.Fatal(err)
+		}
+		if line.Relisten == nil {
+			continue
+		}
+		relistened++
+		if len(line.OmittedBeside) == 0 || line.UnknownReason == unknownReheard {
+			t.Errorf("%q: re-heard with %q left out beside it, %q; want a word left out, and it not re-heard inside its window", line.Text, line.OmittedBeside, line.UnknownReason)
+		}
+	}
+	if relistened == 0 || relistened != deepgram.clip.asked {
+		t.Fatalf("%d words re-heard in windows.jsonl, %d clips asked; want the same, and some", relistened, deepgram.clip.asked)
 	}
 }
 
@@ -2480,11 +2501,11 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"so every frame that holds a nonzero sample stays in the word, loud or not",
 		"A matched word with only silence inside its span is not measured, and the report's matching line counts it",
 		"it is unknown (\"only a neighbouring word's audio\"), keeps its window but has no coverage, and does not count toward its kind's 100 words. The rule never takes a word whose own audio lies outside its window",
-		"So each word whose audio lies outside its window is given to Deepgram again, that audio alone (a re-listen, kept with the SHA-256 of that audio in `deepgram-relisten.json`, in the word's `windows.jsonl` line, and named in the report)",
-		"A re-listen alone never takes a word out",
-		"only when both hold: Deepgram's transcript left out the transcript word right before or after it (named in `omitted_beside` and in the report), so its span may hold that word; and Deepgram heard at least one word in the clip, none of which could be the word",
-		"are any part of its start or end (\"to\" for \"together\"), sound the same (\"too\" for \"two\", \"write\" for \"right\"), say the same number (\"21\" for \"twenty-one\"), or say a contraction in full (\"will not\" for \"won't\")",
-		"Otherwise the word stays outside and FAILs. A kept re-listen is used again only for the same audio",
+		"Such a word is unknown (\"re-heard inside its window\"), keeps its window but has no coverage, and does not count toward its kind's 100 words, only when both hold",
+		"the matching left a transcript word right before or after it unmatched, no retained pair holds it, and Deepgram heard it nowhere in the session (named in `omitted_beside` and in the report): a word dropped from the matching as crossing another, or as repeated, does not count",
+		"Deepgram, given a wide clip alone (its span for the word widened by 1.5 s on each side, short of the retained matches beside it), hears the word itself there, its normalised text the same, exactly once, and that audio, moved back to the stream and less its silent ends, lies inside the word's window",
+		"Any other hearing (not at all, twice, a homophone, a clipped, numeral or contracted form) leaves the word outside, and it FAILs",
+		"Deepgram's answer is kept with the SHA-256 of the clip in `deepgram-relisten.json`, and used again only for the same audio",
 		"When either move does not fail the check, the run reads `UNKNOWN: the coverage check cannot fail`, never PASS",
 		"it requires the two lines in every report (`TestControlARunsAndABrokenOneNeverPasses`)",
 		"comparing only words that occur once in each of its two transcriptions and whose loud frames the zeros do not split, in either transcription",

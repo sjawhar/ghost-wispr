@@ -28,8 +28,7 @@ type relistenExpect struct {
 	Audio  [2]float64 `json:"audio"`
 }
 
-// relistenLine is what these tests read of a windows.jsonl line: its own fields, so that the
-// tests build against main's instrument too.
+// relistenLine is what these tests read of a windows.jsonl line.
 type relistenLine struct {
 	Text          string  `json:"text"`
 	WindowStart   *int64  `json:"window_start"`
@@ -40,10 +39,12 @@ type relistenLine struct {
 	Outcome       string  `json:"outcome"`
 	UnknownReason string  `json:"unknown_reason"`
 	Relisten      *struct {
-		Clip  [2]int64 `json:"clip"`
-		Heard []string `json:"heard"`
-		Error string   `json:"error"`
+		Clip  [2]int64       `json:"clip"`
+		Words []deepgramWord `json:"words"`
+		Error string         `json:"error"`
 	} `json:"relisten"`
+	OmittedBeside []string    `json:"omitted_beside"`
+	Retimed       *[2]float64 `json:"retimed"`
 }
 
 func relistenLineOf(t *testing.T, dir, text string) relistenLine {
@@ -65,99 +66,135 @@ func relistenLineOf(t *testing.T, dir, text string) relistenLine {
 	return relistenLine{}
 }
 
-// TestASpanThatHoldsAnotherWordIsUnknown fails if a measured word whose audio lies outside its
-// window is not given to Deepgram again, alone, as the clip the instrument took for it, with the
-// clip and the words heard in windows.jsonl and the report; or if the word is not unknown,
-// "Deepgram's span holds another word: cum", with no coverage, when Deepgram hears a word in the
-// clip and not this one, as it heard "cum" in the D23d run's span of "together" (the run read
-// FAIL on it); or if the word does not stay outside, and the excerpt FAIL, when the clip holds
-// the word, holds nothing, or Deepgram refuses it: none of those is evidence that the span is
-// another word's. A kept re-listen is read again, not asked again.
-func TestASpanThatHoldsAnotherWordIsUnknown(t *testing.T) {
+// relistenRun is one -score of the relisten fixture: its kept directory, the report, the word's
+// windows.jsonl line, the wide clip's bounds, and the fake Deepgram.
+type relistenRun struct {
+	dir, report string
+	line        relistenLine
+	clip        [2]int64
+	deepgram    *fakeListen
+}
+
+// relistenScore is -score of the relisten fixture with the fake Deepgram answering the wide clip
+// with answer, given its bounds (read from a first -score, whose kept re-listen is then removed).
+func relistenScore(t *testing.T, answer func(clip [2]int64) fakeClip) relistenRun {
+	t.Helper()
+	dir, deepgram := keptFixture(t, relistenFixture())
+	deepgram.clip = &fakeClip{words: []deepgramWord{}}
+	var stdout, stderr strings.Builder
+	scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
+	first := relistenLineOf(t, dir, "together")
+	if first.Relisten == nil {
+		t.Fatalf("control: the first -score re-listened to nothing:\n%s", stdout.String())
+	}
+	clip := first.Relisten.Clip
+	if err := os.Remove(filepath.Join(dir, timelineRelistenFile)); err != nil {
+		t.Fatal(err)
+	}
+	a := answer(clip)
+	deepgram.clip = &a
+	stdout.Reset()
+	scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
+	return relistenRun{dir: dir, report: stdout.String(), line: relistenLineOf(t, dir, "together"), clip: clip, deepgram: deepgram}
+}
+
+// at is word w at [from, to) on the excerpt's stream, in samples, timed in clip.
+func at(w string, clip [2]int64, from, to int64) deepgramWord {
+	return deepgramWord{Word: w, Start: float64(from-clip[0]) / timelineRate, End: float64(to-clip[0]) / timelineRate}
+}
+
+// TestAWordReheardOnceInsideItsWindowIsUnknown fails if "together", outside its window in the
+// D23d excerpt beside "hum", which Deepgram left out, is not given to Deepgram again as a wide clip
+// (its span widened by 1.5 s on each side, short of the retained matches beside it), with the
+// clip, its words, the word left out and the word re-timed in windows.jsonl and the report; or if
+// it is not unknown ("re-heard inside its window"), with no coverage, when the clip holds
+// "together" once inside its window, where the run's own audio has it (from 1,265.50 s, short of
+// "with" at 1,265.855 s); or
+// if it does not stay outside, and the excerpt FAIL, when the clip holds it re-timed outside its
+// window, twice, not at all (as "cum", or only "to"), nothing, or Deepgram refuses it.
+func TestAWordReheardOnceInsideItsWindowIsUnknown(t *testing.T) {
 	var want relistenExpect
 	readFixture(t, filepath.Join(relistenFixture(), "expect.json"), &want)
-	clip := [2]int64{int64(math.Floor(want.Audio[0])), int64(math.Ceil(want.Audio[1]))}
+	// "together" at 1,265.50 to 1,265.85 s of the run, on the excerpt's stream (from 29,886,720).
+	own := [2]int64{30372000 - 29886720, 30380400 - 29886720}
 	const fail = "FAIL: 1 of the measured words lie outside their windows (explain 1)"
 	for _, tc := range []struct {
-		name          string
-		clip          fakeClip
-		verdict       string
-		heard, reason string
+		name    string
+		answer  func(clip [2]int64) fakeClip
+		verdict string
+		unknown bool
 	}{
-		{"Deepgram hears another word", fakeClip{words: []deepgramWord{{Word: "cum", Start: 0, End: 0.32}}}, "UNKNOWN", "cum", "Deepgram's span holds another word: cum"},
-		{"control: Deepgram hears the word", fakeClip{words: []deepgramWord{{Word: "hum", Start: 0, End: 0.32}, {Word: "Together", Start: 0.4, End: 0.8}}}, fail, "hum Together", ""},
-		{"control: Deepgram hears nothing", fakeClip{words: []deepgramWord{}}, fail, "", ""},
-		{"control: Deepgram refuses", fakeClip{status: 500}, fail, "", ""},
-		// Sol's probes on PR #294, round 1: each read UNKNOWN at 84a9e130, a FAIL taken out on no
-		// evidence. The word split into words that join to it, or one that begins or ends it, may be
-		// the word itself; an empty or punctuation-only word is no word.
-		{"Deepgram hears the word split", fakeClip{words: []deepgramWord{{Word: "to", End: 0.2}, {Word: "get", Start: 0.2, End: 0.4}, {Word: "her", Start: 0.4, End: 0.6}}}, fail, "to get her", ""},
-		{"Deepgram hears the word's end", fakeClip{words: []deepgramWord{{Word: "her", Start: 0.4, End: 0.6}}}, fail, "her", ""},
-		{"Deepgram hears the word's start", fakeClip{words: []deepgramWord{{Word: "toget", End: 0.4}}}, fail, "toget", ""},
-		// Sol's probe on PR #294, round 2: a clip cut to the word's first letters, at 0ccbb835
-		// UNKNOWN with "hum" left out beside it.
-		{"Deepgram hears the word's first letters", fakeClip{words: []deepgramWord{{Word: "to", End: 0.2}}}, fail, "to", ""},
-		{"Deepgram hears an empty word", fakeClip{words: []deepgramWord{{Word: "", End: 0.3}}}, fail, "", ""},
-		{"Deepgram hears only punctuation", fakeClip{words: []deepgramWord{{Word: "...", End: 0.3}}}, fail, "...", ""},
+		{"Deepgram hears the word once, inside its window", func(c [2]int64) fakeClip {
+			return fakeClip{words: []deepgramWord{at("cum", c, c[0], c[0]+7200), at("together", c, own[0], own[1]), at("with", c, own[1], own[1]+4800)}}
+		}, "UNKNOWN", true},
+		{"control: the word re-timed outside its window", func(c [2]int64) fakeClip {
+			return fakeClip{words: []deepgramWord{at("together", c, c[0], c[0]+7200)}}
+		}, fail, false},
+		{"control: the word twice", func(c [2]int64) fakeClip {
+			return fakeClip{words: []deepgramWord{at("together", c, c[0], c[0]+7200), at("together", c, own[0], own[1])}}
+		}, fail, false},
+		{"control: another word", func(c [2]int64) fakeClip {
+			return fakeClip{words: []deepgramWord{at("cum", c, c[0], c[0]+7200)}}
+		}, fail, false},
+		{"control: only the word's first letters", func(c [2]int64) fakeClip {
+			return fakeClip{words: []deepgramWord{at("to", c, own[0], own[0]+2400)}}
+		}, fail, false},
+		{"control: nothing", func([2]int64) fakeClip { return fakeClip{words: []deepgramWord{}} }, fail, false},
+		{"control: Deepgram refuses", func([2]int64) fakeClip { return fakeClip{status: 500} }, fail, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir, deepgram := keptFixture(t, relistenFixture())
-			deepgram.clip = &tc.clip
-			var stdout, stderr strings.Builder
-			scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
-			report := stdout.String()
+			r := relistenScore(t, tc.answer)
+			report, line, clip, deepgram := r.report, r.line, r.clip, r.deepgram
 			if got := lastLine(report); !strings.HasPrefix(got, tc.verdict) {
 				t.Fatalf("the excerpt reads %q, want %q\n%s", got, tc.verdict, report)
 			}
-			line := relistenLineOf(t, dir, want.Text)
-			if line.WindowStart == nil || line.WindowEnd == nil || *line.WindowStart != want.Window[0] || *line.WindowEnd != want.Window[1] ||
+			if line.WindowStart == nil || *line.WindowStart != want.Window[0] || *line.WindowEnd != want.Window[1] ||
 				math.Abs(line.AudioStart-want.Audio[0]) > 1e-6 || math.Abs(line.AudioEnd-want.Audio[1]) > 1e-6 {
-				t.Fatalf("%q: window %v to %v, audio %.3f to %.3f; want the run's, %v and %v", want.Text, line.WindowStart, line.WindowEnd, line.AudioStart, line.AudioEnd, want.Window, want.Audio)
+				t.Fatalf("window %v to %v, audio %.3f to %.3f; want the run's, %v and %v", line.WindowStart, line.WindowEnd, line.AudioStart, line.AudioEnd, want.Window, want.Audio)
 			}
-			if deepgram.clip.asked != 1 || line.Relisten == nil || line.Relisten.Clip != clip || strings.Join(line.Relisten.Heard, " ") != tc.heard || (tc.clip.status != 0) != (line.Relisten.Error != "") {
-				t.Fatalf("%d clips asked; re-listen %+v, want clip %v heard %q, an error only when refused", deepgram.clip.asked, line.Relisten, clip, tc.heard)
+			if clip[0] > int64(want.Audio[0]) || clip[1] < own[1] || deepgram.clip.asked != 1 || strings.Join(line.OmittedBeside, " ") != "hum" ||
+				line.Relisten == nil || (tc.answer(clip).status != 0) != (line.Relisten.Error != "") {
+				t.Fatalf("clip %v (want it to hold the word's audio and its own, %v), %d asked, left out %q, re-listen %+v", clip, own, deepgram.clip.asked, line.OmittedBeside, line.Relisten)
 			}
-			if !strings.Contains(report, `re-listen: "together" (word `) {
-				t.Errorf("the report names no re-listen:\n%s", report)
+			if !strings.Contains(report, `re-listen: "together" (word `) || !strings.Contains(report, `Deepgram left out "hum" beside it`) {
+				t.Errorf("the report names no re-listen with the word left out:\n%s", report)
 			}
-			if tc.reason == "" {
+			if !tc.unknown {
 				if line.Outcome != "confirmed" || line.Covered == nil || *line.Covered {
-					t.Fatalf("%q: outcome %q, covered %v; want it outside its window", want.Text, line.Outcome, line.Covered)
+					t.Fatalf("outcome %q, covered %v; want it outside its window", line.Outcome, line.Covered)
 				}
 				return
 			}
-			if line.Outcome != "unknown" || line.UnknownReason != tc.reason || line.Covered != nil {
-				t.Fatalf("%q: outcome %q (%q), covered %v; want unknown (%q) with no coverage", want.Text, line.Outcome, line.UnknownReason, line.Covered, tc.reason)
-			}
-			// -score again reads the kept re-listen: a Deepgram that would refuse is not asked.
-			deepgram.clip = &fakeClip{status: 500}
-			stdout.Reset()
-			scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
-			if got := lastLine(stdout.String()); deepgram.clip.asked != 0 || !strings.HasPrefix(got, tc.verdict) {
-				t.Fatalf("again: %d clips asked, %q; want none asked and %q", deepgram.clip.asked, got, tc.verdict)
+			if line.Outcome != "unknown" || line.UnknownReason != unknownReheard || line.Covered != nil || line.Retimed == nil ||
+				line.Retimed[0] < float64(*line.WindowStart) || line.Retimed[1] > float64(*line.WindowEnd) {
+				t.Fatalf("outcome %q (%q), covered %v, re-timed %v; want unknown (%q), no coverage, re-timed inside its window", line.Outcome, line.UnknownReason, line.Covered, line.Retimed, unknownReheard)
 			}
 		})
 	}
 }
 
 // TestAKeptRelistenIsOnlyForItsOwnAudio fails if a re-listen deepgram-relisten.json keeps is used
-// for other audio at the same bounds. Sol's probe on PR #294, round 1: with one sample of the
-// clip changed and its bounds the same, 84a9e130 used the kept "cum", asked Deepgram nothing and
-// left the word unknown; asked again, Deepgram hears the word, and it FAILs.
+// for other audio at the same bounds, or not used again for the same audio. Sol's probe on PR
+// #294, round 1: with one sample of the clip changed and its bounds the same, the kept answer was
+// used, and Deepgram not asked again.
 func TestAKeptRelistenIsOnlyForItsOwnAudio(t *testing.T) {
-	var want relistenExpect
-	readFixture(t, filepath.Join(relistenFixture(), "expect.json"), &want)
-	dir, deepgram := keptFixture(t, relistenFixture())
-	deepgram.clip = &fakeClip{words: []deepgramWord{{Word: "cum", End: 0.32}}}
-	var stdout, stderr strings.Builder
-	scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
-	if line := relistenLineOf(t, dir, want.Text); line.Outcome != "unknown" {
-		t.Fatalf("control: the first -score leaves %q %s, want unknown", want.Text, line.Outcome)
+	own := [2]int64{30372000 - 29886720, 30380400 - 29886720}
+	r := relistenScore(t, func(c [2]int64) fakeClip {
+		return fakeClip{words: []deepgramWord{at("together", c, own[0], own[1])}}
+	})
+	if r.line.Outcome != "unknown" {
+		t.Fatalf("control: the word heard once inside its window is %s\n%s", r.line.Outcome, r.report)
 	}
-	// One sample in the clip's middle negated, in the kept stream and in the fake's region alike:
-	// its loudness, frames and bounds stay as they were.
-	at := int64(math.Ceil((want.Audio[0] + want.Audio[1]) / 2))
-	data, err := os.ReadFile(filepath.Join(dir, "primary.pcm"))
+	// The same audio: the kept answer, and a Deepgram that would refuse is not asked.
+	r.deepgram.clip = &fakeClip{status: 500}
+	var stdout, stderr strings.Builder
+	scoreTimeline(t.Context(), &timelineOptions{score: r.dir}, r.deepgram.client(), &stdout, &stderr)
+	if line := relistenLineOf(t, r.dir, "together"); r.deepgram.clip.asked != 0 || line.Outcome != "unknown" {
+		t.Fatalf("the same audio again: %d asked, %s; want the kept answer, none asked, unknown", r.deepgram.clip.asked, line.Outcome)
+	}
+	// One sample in the wide clip negated, in the kept stream and the fake's region alike: its
+	// loudness, frames and bounds stay as they were; the kept answer is for other audio.
+	data, err := os.ReadFile(filepath.Join(r.dir, "primary.pcm"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,77 +202,25 @@ func TestAKeptRelistenIsOnlyForItsOwnAudio(t *testing.T) {
 	for i := range pcm {
 		pcm[i] = int16(binary.LittleEndian.Uint16(data[2*i:]))
 	}
+	at := (r.clip[0] + r.clip[1]) / 2
 	for pcm[at] == 0 {
 		at++
 	}
 	pcm[at] = -pcm[at]
-	if err := os.WriteFile(filepath.Join(dir, "primary.pcm"), int16Bytes(pcm), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(r.dir, "primary.pcm"), int16Bytes(pcm), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var regions []timelineRegion
 	readFixture(t, filepath.Join(relistenFixture(), timelineRegionsFile), &regions)
 	for k, rg := range regions {
 		if rg.Region[0] <= at && at < rg.Region[1] {
-			deepgram.stored[k].pcm[at-rg.Region[0]] = pcm[at]
+			r.deepgram.stored[k].pcm[at-rg.Region[0]] = pcm[at]
 		}
 	}
-	deepgram.clip = &fakeClip{words: []deepgramWord{{Word: "together", End: 0.5}}}
+	r.deepgram.clip = &fakeClip{words: []deepgramWord{{Word: "cum", End: 0.3}}}
 	stdout.Reset()
-	scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
-	line := relistenLineOf(t, dir, want.Text)
-	if got := lastLine(stdout.String()); deepgram.clip.asked != 1 || !strings.HasPrefix(got, "FAIL") || line.Relisten == nil || strings.Join(line.Relisten.Heard, " ") != "together" {
-		t.Fatalf("with other audio at the clip's bounds: %d clips asked, re-listen %+v, %q; want it asked again, the word heard, and FAIL", deepgram.clip.asked, line.Relisten, got)
-	}
-}
-
-// TestARelistenIsAnotherWordOnlyWhenNoHeardWordsCouldBeTheTarget fails if otherWord takes a clip
-// for another word's when a run of its heard words, normalised, could be the target: the same,
-// joined into it or holding it, any part of its start or end, the same sound, the same number,
-// or a contraction said in full; or when it heard no word that normalises to anything; and if it
-// does not when it heard only other words. Sol's ten rows on PR #294, round 2 (homophones,
-// contractions said in full, a number past twenty, a clip cut to the word's first letters) each
-// read as another word at 0ccbb835.
-func TestARelistenIsAnotherWordOnlyWhenNoHeardWordsCouldBeTheTarget(t *testing.T) {
-	for _, tc := range []struct {
-		target string
-		heard  []string
-		other  bool
-	}{
-		{"together", []string{"cum"}, true},
-		{"together", []string{"engine", "hum"}, true},
-		{"together", []string{"to", "get", "her"}, false},
-		{"together", []string{"Together!"}, false},
-		{"together", []string{"her"}, false},
-		{"together", []string{"toget"}, false},
-		{"lowfrequency", []string{"low", "frequency"}, false},
-		{"can't", []string{"cant"}, false},
-		{"weekend", []string{"week"}, false},
-		{"together", []string{""}, false},
-		{"together", []string{"...", "—"}, false},
-		{"together", []string{}, false},
-		// Sol's rows on PR #294, round 2.
-		{"two", []string{"too"}, false},
-		{"four", []string{"for"}, false},
-		{"right", []string{"write"}, false},
-		{"won't", []string{"will", "not"}, false},
-		{"i'm", []string{"I", "am"}, false},
-		{"we've", []string{"we", "have"}, false},
-		{"twentyone", []string{"21"}, false},
-		{"together", []string{"to"}, false},
-		{"inside", []string{"in"}, false},
-		{"xray", []string{"x"}, false},
-		// More of the same kinds.
-		{"one", []string{"won"}, false},
-		{"twohundredandfive", []string{"205"}, false},
-		{"they're", []string{"they", "are"}, false},
-		{"together", []string{"cum", "hum"}, true},
-	} {
-		rl := timelineRelisten{Heard: tc.heard}
-		if got := rl.otherWord(tc.target); got != tc.other {
-			t.Errorf("otherWord(%q) with %q heard = %v, want %v", tc.target, tc.heard, got, tc.other)
-		}
-	}
-	if rl := (timelineRelisten{Heard: []string{"cum"}, Error: "deepgram: HTTP 500"}); rl.otherWord("together") {
-		t.Error("a re-listen with an error is evidence of another word")
+	scoreTimeline(t.Context(), &timelineOptions{score: r.dir}, r.deepgram.client(), &stdout, &stderr)
+	if line := relistenLineOf(t, r.dir, "together"); r.deepgram.clip.asked != 1 || !strings.HasPrefix(lastLine(stdout.String()), "FAIL") || line.Outcome != "confirmed" {
+		t.Fatalf("other audio at the clip's bounds: %d asked, %s, %q; want it asked again, not heard, and FAIL", r.deepgram.clip.asked, line.Outcome, lastLine(stdout.String()))
 	}
 }
