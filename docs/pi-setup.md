@@ -1944,11 +1944,15 @@ provider with its key.
    stretch the next one's span over it: in the run of 2026-12-16 it heard "engine together" for
    "engine hum. Together", and gave "together" the audio of "hum" and the pause after it, 105 ms
    before its window. So each word whose audio lies outside its window is given to Deepgram again,
-   that audio alone (a re-listen, kept in `deepgram-relisten.json`, in the word's `windows.jsonl`
-   line, and named in the report). When Deepgram hears at least one word there and none of them is
-   the word, the word is unknown ("Deepgram's span holds another word: cum"), keeps its window but
-   has no coverage, and does not count toward its kind's 100 words. When it hears the word, hears
-   nothing or gives no answer, the word stays outside and FAILs. Each measured word belongs to the
+   that audio alone (a re-listen, kept with the SHA-256 of that audio in `deepgram-relisten.json`,
+   in the word's `windows.jsonl` line, and named in the report). When Deepgram hears at least one
+   word there and none of them could be the word, the word is unknown ("Deepgram's span holds
+   another word: cum"), keeps its window but has no coverage, and does not count toward its kind's
+   100 words. A heard word could be the word when the heard words, joined, hold it ("to get her"
+   for "together"), or when it is three letters or more that begin or end it ("her"), apostrophes
+   aside; a word that is only punctuation is no word. When Deepgram hears the word, hears nothing
+   or gives no answer, the word stays outside and FAILs. A kept re-listen is used again only for the
+   same audio. Each measured word belongs to the
    question whose answer holds its audio, but for a word whose audio comes after a search timed
    out in its session: it belongs to the question whose search timed out and is unknown ("after
    a search timed out"), since nothing tells a late search's answer from a later question's own.

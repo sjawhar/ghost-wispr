@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -2468,20 +2470,47 @@ func timelineRegions(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 }
 
 // timelineRelisten is one re-listen (relistenOutside): the audio the instrument took for a word
-// outside its window, [Clip[0], Clip[1]) in samples, given to Deepgram alone, and the words it
-// heard there as it wrote them, or Error, why it gave none. deepgram-relisten.json keeps each
-// re-listen Deepgram answered, as deepgram-regions.json keeps the regions.
+// outside its window, [Clip[0], Clip[1]) in samples, with SHA256, the hex SHA-256 of its PCM
+// bytes, given to Deepgram alone, and the words it heard there as it wrote them, or Error, why it
+// gave none. deepgram-relisten.json keeps each re-listen Deepgram answered, as
+// deepgram-regions.json keeps the regions.
 type timelineRelisten struct {
-	Clip  [2]int64 `json:"clip"`
-	Heard []string `json:"heard"`
-	Error string   `json:"error,omitempty"`
+	Clip   [2]int64 `json:"clip"`
+	SHA256 string   `json:"sha256"`
+	Heard  []string `json:"heard"`
+	Error  string   `json:"error,omitempty"`
 }
 
+// relistenAffixMin is the shortest heard word that, as the start or end of the target, is taken
+// for the target cut short: a clip whose edge cuts the word can be heard as its first or last part.
+const relistenAffixMin = 3
+
 // otherWord says whether the re-listen is positive evidence that its clip holds a word other
-// than target, a normalised transcript word: Deepgram heard at least one word there, and none of
-// them is target. An empty or failed re-listen is no evidence.
+// than target, a normalised transcript word. Only Deepgram's words that normalise to something
+// count: with none, or with no answer, the re-listen is no evidence. Nor is it when the heard
+// words could be the target, compared without apostrophes ("cant" for "can't"): when, joined with
+// no space between them, they hold it (a run of heard words that holds the target is part of the
+// whole: "to get her" holds "together", "low frequency" holds "lowfrequency"), or when one of them
+// of at least relistenAffixMin letters begins or ends it ("her" for "together", "week" for
+// "weekend"). These comparisons only ever keep a word outside, never take it out.
 func (rl *timelineRelisten) otherWord(target string) bool {
-	return rl.Error == "" && len(rl.Heard) > 0 && !slices.ContainsFunc(rl.Heard, func(h string) bool { return gptlive.NormWord(h) == target })
+	if rl.Error != "" {
+		return false
+	}
+	bare := func(w string) string { return strings.ReplaceAll(w, "'", "") }
+	target = bare(target)
+	var heard []string
+	for _, h := range rl.Heard {
+		if w := bare(gptlive.NormWord(h)); w != "" {
+			heard = append(heard, w)
+		}
+	}
+	if len(heard) == 0 || strings.Contains(strings.Join(heard, ""), target) {
+		return false
+	}
+	return !slices.ContainsFunc(heard, func(w string) bool {
+		return len(w) >= relistenAffixMin && (strings.HasPrefix(target, w) || strings.HasSuffix(target, w))
+	})
 }
 
 // relistenOutside asks Deepgram again, for each measured word whose audio lies outside its
@@ -2489,11 +2518,12 @@ func (rl *timelineRelisten) otherWord(target string) bool {
 // which is what lies outside. Deepgram can leave a word out of a region and stretch the next
 // one's span over it: in the D23d run of 2026-12-16 it heard "engine together" for "engine hum.
 // Together", and gave "together" hum's audio and the pause after it, 105 ms before the window
-// of "together", whose own audio lay inside. When the clip holds words and none of them is the
-// word, its span holds another word: the word is unknown (unknownOtherWord) and unattributed.
-// When Deepgram hears the word there, hears nothing, or gives no answer, the word stays outside:
-// that is no evidence its span is another word's. A re-listen deepgram-relisten.json holds for
-// the same clip is read from there, not asked again.
+// of "together", whose own audio lay inside. When the clip holds words and none of them could be
+// the word (otherWord), its span holds another word: the word is unknown (unknownOtherWord) and
+// unattributed. When Deepgram hears the word there, hears nothing, or gives no answer, the word
+// stays outside: that is no evidence its span is another word's. A re-listen
+// deepgram-relisten.json holds for the same clip, its bounds and the SHA-256 of its PCM, is read
+// from there, not asked again; one for other audio at the same bounds is not used.
 func relistenOutside(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram, scored []timelineScored, pcm io.ReaderAt) error {
 	path := filepath.Join(tr.dir, timelineRelistenFile)
 	var kept []timelineRelisten
@@ -2505,9 +2535,13 @@ func relistenOutside(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 	case !errors.Is(err, fs.ErrNotExist):
 		return err
 	}
-	byClip := make(map[[2]int64]timelineRelisten, len(kept))
+	type clipKey struct {
+		clip [2]int64
+		sum  string
+	}
+	byClip := make(map[clipKey]timelineRelisten, len(kept))
 	for _, rl := range kept {
-		byClip[rl.Clip] = rl
+		byClip[clipKey{rl.Clip, rl.SHA256}] = rl
 	}
 	asked := false
 	for i := range scored {
@@ -2516,13 +2550,15 @@ func relistenOutside(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 			continue
 		}
 		clip := [2]int64{max(0, int64(math.Floor(s.audioStart))), min(tr.n, int64(math.Ceil(s.audioEnd)))}
-		rl, ok := byClip[clip]
+		audio := make([]byte, 2*(clip[1]-clip[0]))
+		if _, err := pcm.ReadAt(audio, 2*clip[0]); err != nil {
+			return fmt.Errorf("the primary stream: %w", err)
+		}
+		sum := sha256.Sum256(audio)
+		key := clipKey{clip, hex.EncodeToString(sum[:])}
+		rl, ok := byClip[key]
 		if !ok {
-			rl = timelineRelisten{Clip: clip, Heard: []string{}}
-			audio := make([]byte, 2*(clip[1]-clip[0]))
-			if _, err := pcm.ReadAt(audio, 2*clip[0]); err != nil {
-				return fmt.Errorf("the primary stream: %w", err)
-			}
+			rl = timelineRelisten{Clip: clip, SHA256: key.sum, Heard: []string{}}
 			words, err := dg.words(ctx, audio)
 			if err != nil {
 				rl.Error = err.Error()
@@ -2530,7 +2566,7 @@ func relistenOutside(ctx context.Context, tr *timelineTrace, dg *timelineDeepgra
 				for _, w := range words {
 					rl.Heard = append(rl.Heard, w.Word)
 				}
-				byClip[clip], kept, asked = rl, append(kept, rl), true
+				byClip[key], kept, asked = rl, append(kept, rl), true
 			}
 		}
 		s.relisten = &rl

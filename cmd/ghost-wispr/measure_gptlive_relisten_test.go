@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"math"
 	"os"
@@ -87,6 +88,14 @@ func TestASpanThatHoldsAnotherWordIsUnknown(t *testing.T) {
 		{"control: Deepgram hears the word", fakeClip{words: []deepgramWord{{Word: "hum", Start: 0, End: 0.32}, {Word: "Together", Start: 0.4, End: 0.8}}}, fail, "hum Together", ""},
 		{"control: Deepgram hears nothing", fakeClip{words: []deepgramWord{}}, fail, "", ""},
 		{"control: Deepgram refuses", fakeClip{status: 500}, fail, "", ""},
+		// Sol's probes on PR #294, round 1: each read UNKNOWN at 84a9e130, a FAIL taken out on no
+		// evidence. The word split into words that join to it, or one that begins or ends it, may be
+		// the word itself; an empty or punctuation-only word is no word.
+		{"Deepgram hears the word split", fakeClip{words: []deepgramWord{{Word: "to", End: 0.2}, {Word: "get", Start: 0.2, End: 0.4}, {Word: "her", Start: 0.4, End: 0.6}}}, fail, "to get her", ""},
+		{"Deepgram hears the word's end", fakeClip{words: []deepgramWord{{Word: "her", Start: 0.4, End: 0.6}}}, fail, "her", ""},
+		{"Deepgram hears the word's start", fakeClip{words: []deepgramWord{{Word: "toget", End: 0.4}}}, fail, "toget", ""},
+		{"Deepgram hears an empty word", fakeClip{words: []deepgramWord{{Word: "", End: 0.3}}}, fail, "", ""},
+		{"Deepgram hears only punctuation", fakeClip{words: []deepgramWord{{Word: "...", End: 0.3}}}, fail, "...", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, deepgram := keptFixture(t, relistenFixture())
@@ -125,5 +134,87 @@ func TestASpanThatHoldsAnotherWordIsUnknown(t *testing.T) {
 				t.Fatalf("again: %d clips asked, %q; want none asked and %q", deepgram.clip.asked, got, tc.verdict)
 			}
 		})
+	}
+}
+
+// TestAKeptRelistenIsOnlyForItsOwnAudio fails if a re-listen deepgram-relisten.json keeps is used
+// for other audio at the same bounds. Sol's probe on PR #294, round 1: with one sample of the
+// clip changed and its bounds the same, 84a9e130 used the kept "cum", asked Deepgram nothing and
+// left the word unknown; asked again, Deepgram hears the word, and it FAILs.
+func TestAKeptRelistenIsOnlyForItsOwnAudio(t *testing.T) {
+	var want relistenExpect
+	readFixture(t, filepath.Join(relistenFixture(), "expect.json"), &want)
+	dir, deepgram := keptFixture(t, relistenFixture())
+	deepgram.clip = &fakeClip{words: []deepgramWord{{Word: "cum", End: 0.32}}}
+	var stdout, stderr strings.Builder
+	scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
+	if line := relistenLineOf(t, dir, want.Text); line.Outcome != "unknown" {
+		t.Fatalf("control: the first -score leaves %q %s, want unknown", want.Text, line.Outcome)
+	}
+	// One sample in the clip's middle negated, in the kept stream and in the fake's region alike:
+	// its loudness, frames and bounds stay as they were.
+	at := int64(math.Ceil((want.Audio[0] + want.Audio[1]) / 2))
+	data, err := os.ReadFile(filepath.Join(dir, "primary.pcm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcm := make([]int16, len(data)/2)
+	for i := range pcm {
+		pcm[i] = int16(binary.LittleEndian.Uint16(data[2*i:]))
+	}
+	for pcm[at] == 0 {
+		at++
+	}
+	pcm[at] = -pcm[at]
+	if err := os.WriteFile(filepath.Join(dir, "primary.pcm"), int16Bytes(pcm), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var regions []timelineRegion
+	readFixture(t, filepath.Join(relistenFixture(), timelineRegionsFile), &regions)
+	for k, rg := range regions {
+		if rg.Region[0] <= at && at < rg.Region[1] {
+			deepgram.stored[k].pcm[at-rg.Region[0]] = pcm[at]
+		}
+	}
+	deepgram.clip = &fakeClip{words: []deepgramWord{{Word: "together", End: 0.5}}}
+	stdout.Reset()
+	scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr)
+	line := relistenLineOf(t, dir, want.Text)
+	if got := lastLine(stdout.String()); deepgram.clip.asked != 1 || !strings.HasPrefix(got, "FAIL") || line.Relisten == nil || strings.Join(line.Relisten.Heard, " ") != "together" {
+		t.Fatalf("with other audio at the clip's bounds: %d clips asked, re-listen %+v, %q; want it asked again, the word heard, and FAIL", deepgram.clip.asked, line.Relisten, got)
+	}
+}
+
+// TestARelistenIsAnotherWordOnlyWhenNoHeardWordsCouldBeTheTarget fails if otherWord takes a clip
+// for another word's when its heard words, normalised, could be the target: joined, they hold it,
+// or one of three letters or more begins or ends it, apostrophes aside; or when it heard no word
+// that normalises to anything; and if it does not when it heard only other words.
+func TestARelistenIsAnotherWordOnlyWhenNoHeardWordsCouldBeTheTarget(t *testing.T) {
+	for _, tc := range []struct {
+		target string
+		heard  []string
+		other  bool
+	}{
+		{"together", []string{"cum"}, true},
+		{"together", []string{"engine", "hum"}, true},
+		{"together", []string{"to", "get", "her"}, false},
+		{"together", []string{"Together!"}, false},
+		{"together", []string{"her"}, false},
+		{"together", []string{"toget"}, false},
+		{"together", []string{"to"}, true}, // two letters: no evidence it is the target's start
+		{"lowfrequency", []string{"low", "frequency"}, false},
+		{"can't", []string{"cant"}, false},
+		{"weekend", []string{"week"}, false},
+		{"together", []string{""}, false},
+		{"together", []string{"...", "—"}, false},
+		{"together", []string{}, false},
+	} {
+		rl := timelineRelisten{Heard: tc.heard}
+		if got := rl.otherWord(tc.target); got != tc.other {
+			t.Errorf("otherWord(%q) with %q heard = %v, want %v", tc.target, tc.heard, got, tc.other)
+		}
+	}
+	if rl := (timelineRelisten{Heard: []string{"cum"}, Error: "deepgram: HTTP 500"}); rl.otherWord("together") {
+		t.Error("a re-listen with an error is evidence of another word")
 	}
 }
