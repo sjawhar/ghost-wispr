@@ -151,12 +151,21 @@ func TestAClosingDeliveryMovesToItsFinalOwnersExchange(t *testing.T) {
 				r.l.Stop("button")
 			} else {
 				// Stop's body, split at its lock: the reader has taken start and
-				// waits for this lock while consent closes the talk.
+				// waits for this lock while consent closes the talk. The reader
+				// takes start only once it has handled the event before, which
+				// takes this lock too: offer it while holding the lock, and let
+				// go of the lock between offers until the reader takes it.
 				r.l.cfg.Tap.Reset()
-				r.l.mu.Lock()
-				if !c.deliver(start) {
-					r.l.mu.Unlock()
-					t.Fatal("the loop reader did not take the final owner's start")
+				taken := false
+				for deadline := time.Now().Add(testWait); !taken; {
+					r.l.mu.Lock()
+					if taken = c.offer(start, 10*time.Millisecond); !taken {
+						r.l.mu.Unlock()
+						if time.Now().After(deadline) {
+							t.Fatal("the loop reader did not take the final owner's start")
+						}
+						time.Sleep(time.Millisecond)
+					}
 				}
 				r.l.consentLocked("button", true)
 				r.l.unlock()

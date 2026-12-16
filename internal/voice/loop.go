@@ -1553,9 +1553,19 @@ func (l *Loop) flushSaidLocked(ex *loopExchange) {
 							l.SegmentsDeleted(sessionID)
 						}
 					}
-				} else if err := rec.SetVoiceItemText(row.id, text); err != nil {
-					l.logf("voice: record a said row's transcript: %v", err)
-					l.lostDelivery(tk)
+				} else {
+					// Tried once more, as an insert and a decision are. A row an
+					// erasure removed takes no update, with no error.
+					var err error
+					for range 2 {
+						if err = rec.SetVoiceItemText(row.id, text); err == nil {
+							break
+						}
+						l.logf("voice: record a said row's transcript: %v", err)
+					}
+					if err != nil {
+						l.lostDelivery(tk)
+					}
 				}
 				if notify := l.cfg.Notify; notify != nil {
 					notify(EventRecordUpdated, sessionID)
@@ -2517,8 +2527,9 @@ func (l *Loop) rowLocked(ex *loopExchange, item *storage.VoiceItem, row *loopRow
 	// a call row is not.
 	tk, delivery := ex.talk, add.Kind == "said" || add.Kind == "heard"
 	l.effects.push(func() {
-		if !l.addRow(rec, &add, row) {
-			if delivery {
+		if err := l.addRow(rec, &add, row); err != nil {
+			// A row an erasure refused is gone, not lost.
+			if delivery && !errors.Is(err, storage.ErrVoiceItemErased) {
 				l.lostDelivery(tk)
 			}
 			return
@@ -2529,10 +2540,11 @@ func (l *Loop) rowLocked(ex *loopExchange, item *storage.VoiceItem, row *loopRow
 	})
 }
 
-// addRow stores add, tried once more if the first insert fails, sets row's
-// id and announces a held row once stored. It says whether the row is stored.
-// Only the effects queue calls it.
-func (l *Loop) addRow(rec Recorder, add *storage.VoiceItem, row *loopRow) bool {
+// addRow stores add, tried once more if the first insert fails for any
+// reason but an erasure of its span, sets row's id and announces a held row
+// once stored. It returns the last insert's error. Only the effects queue
+// calls it.
+func (l *Loop) addRow(rec Recorder, add *storage.VoiceItem, row *loopRow) error {
 	if add.Held {
 		l.heldMu.Lock()
 		defer l.heldMu.Unlock()
@@ -2544,13 +2556,13 @@ func (l *Loop) addRow(rec Recorder, add *storage.VoiceItem, row *loopRow) bool {
 		err      error
 	)
 	for range 2 {
-		if id, inserted, err = rec.AddVoiceItem(*add); err == nil {
+		if id, inserted, err = rec.AddVoiceItem(*add); err == nil || errors.Is(err, storage.ErrVoiceItemErased) {
 			break
 		}
 		l.logf("voice: record a %s row: %v", add.Kind, err)
 	}
 	if err != nil {
-		return false
+		return err
 	}
 	if row != nil {
 		row.id = id
@@ -2562,7 +2574,7 @@ func (l *Loop) addRow(rec Recorder, add *storage.VoiceItem, row *loopRow) bool {
 			l.announceHeld(add.SessionID)
 		}
 	}
-	return true
+	return nil
 }
 
 // lostDelivery counts a delivery write of tk that could not be stored: its

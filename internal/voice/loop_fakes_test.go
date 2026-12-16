@@ -429,6 +429,29 @@ func (c *fakeTalk) deliver(e TalkEvent) bool {
 	}
 }
 
+// offer hands e to the loop's reader if it takes it within wait, and reports
+// whether it did. Unlike deliver, a reader that is still handling the event
+// before, perhaps waiting for a lock its caller holds, is not waited for.
+//
+//nolint:gocritic // hugeParam: the events channel carries TalkEvent by value.
+func (c *fakeTalk) offer(e TalkEvent, wait time.Duration) bool {
+	c.sendMu.RLock()
+	defer c.sendMu.RUnlock()
+	select {
+	case <-c.stop:
+		return false
+	default:
+	}
+	select {
+	case c.events <- e:
+		return true
+	case <-c.stop:
+		return false
+	case <-time.After(wait):
+		return false
+	}
+}
+
 // barrier returns once the loop handled every event sent before it.
 func (c *fakeTalk) barrier(t *testing.T) {
 	t.Helper()
