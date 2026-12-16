@@ -1901,6 +1901,10 @@ func (s *session) Saved() []voice.SeedTurn {
 	return out
 }
 
+// Close ends the session within K1's 500 ms bound. Nothing of it plays once
+// Close returns: it cuts the session's playback first (cutPlayback), before it
+// asks the server to close, and returns at its deadline even if the rest of
+// the teardown (finishLocked) is still under way.
 func (s *session) Close() error {
 	// The write, acknowledgement and teardown share this deadline. The
 	// remaining 100 ms of K1's 500 ms bound is for scheduling and return.
@@ -1908,6 +1912,7 @@ func (s *session) Close() error {
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	s.cancel()
+	s.cutPlayback()
 	done := make(chan error, 1)
 	go func() {
 		var result error
@@ -1931,6 +1936,28 @@ func (s *session) Close() error {
 		// must not wait on the speaker or an event consumer.
 		_ = s.conn.Close()
 		return nil
+	}
+}
+
+// cutPlayback stops what the session's speeches still have to play: each
+// speech's play loop stops, and the Output drops what of them it holds
+// (Cancel). The session's context is cancelled first, so no later delta opens
+// a speech, and a play loop's write after the Cancel fails: no speech of the
+// session can start once this returns. The words the speeches held stay, for
+// finishLocked to report.
+func (s *session) cutPlayback() {
+	s.mu.Lock()
+	cut := s.current != nil
+	for _, sp := range s.playing {
+		cut = cut || sp.mayPlay()
+		sp.stop()
+	}
+	for _, sp := range s.speeches {
+		sp.stop()
+	}
+	s.mu.Unlock()
+	if cut {
+		s.start.Out.Cancel(audio.InputVoice)
 	}
 }
 
