@@ -59,7 +59,9 @@ jobs:
       # test (deploy/pi/workflow_pins_test.sh) admits no local composite action. This install
       # timed out six times on 2026-11-11. This runner image gets packages from ports.ubuntu.com
       # alone, with no mirror to fail over to, and keeps apt's 3 retries of 30 s: 5 retries give a
-      # host that answers 503 for a while 31 s of growing pauses to recover, not 7 s.
+      # host that answers 503 for a while 31 s of growing pauses to recover, not 7 s. As in CI,
+      # apt-get update reads only the Ubuntu archive's sources, so packages.microsoft.com, which the
+      # image also lists, cannot fail it.
       - name: Name the apt package cache
         id: apt-key
         run: |
@@ -85,7 +87,8 @@ jobs:
           sudo chmod o+x "$HOME" # so apt's _apt user reaches the directory, and downloads stay sandboxed
           apt_get=(sudo DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::Archives="$archives"
             -o Acquire::Retries=5)
-          "${apt_get[@]}" update
+          "${apt_get[@]}" -o Dir::Etc::SourceList=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::SourceParts=/dev/null -o APT::Get::List-Cleanup=0 update
           "${apt_get[@]}" install -y --no-install-recommends ffmpeg portaudio19-dev
           installed=$(dpkg-query -W -f='${Package}_${Version}\n' | sed 's/:/%3a/g')
           for deb in "$archives"/*.deb; do
