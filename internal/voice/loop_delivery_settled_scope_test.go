@@ -246,27 +246,24 @@ func TestDeliverySettledDoesNotWaitForALateCallStatus(t *testing.T) {
 				if line.complete != true || line.exchanges != "1" {
 					t.Fatalf("delivery_settled complete %v exchanges %q, want true and \"1\" (call status failed: %v)", line.complete, line.exchanges, fail)
 				}
-				var heard, call []storage.VoiceItem
+				var heard []storage.VoiceItem
 				for _, row := range line.rows {
-					switch row.Kind {
-					case "heard":
+					if row.Kind == "heard" {
 						heard = append(heard, row)
-					case "call":
-						call = append(call, row)
 					}
 				}
 				if len(heard) != 1 {
 					t.Fatalf("delivery rows at delivery_settled: heard %+v, want the exchange's heard row", heard)
 				}
-				// The call row is no part of the line: before the line its
-				// status is refused only when the stop came before the reader
-				// ended and the write was stored.
-				want := string(tools.StatusOK)
-				if when == "stop before the reader ends" && !fail {
-					want = string(tools.StatusRefused)
-				}
-				if len(call) != 1 || call[0].Status != want {
-					t.Fatalf("control: call row at delivery_settled = %+v, want %q", call, want)
+				// The call row is no part of the line: when the line was made its
+				// status was refused only when the stop came before the reader
+				// ended and the write was stored. The journal writes the line
+				// after it was made, so the row read then can be later than the
+				// line: the write's own time says on which side of it it came.
+				stored, storedAt := rec.callStatusStored()
+				refusedAtLine := stored && storedAt < line.at
+				if want := when == "stop before the reader ends" && !fail; refusedAtLine != want {
+					t.Fatalf("control: call status stored before delivery_settled = %v, want %v (stored %v at %d, line at %d)", refusedAtLine, want, stored, storedAt, line.at)
 				}
 				if got := r.rec.rows("call"); fail != (got[0].Status == string(tools.StatusOK)) {
 					t.Fatalf("control: call row after the queue drained = %+v (status write failed: %v)", got, fail)

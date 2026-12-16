@@ -34,10 +34,12 @@ type insertFailingRecorder struct {
 	unknownFailures int
 	unknownCalls    int
 
-	heardRelease chan struct{}
-	heardEntered chan struct{}
-	failStatus   bool
-	statusCalls  int
+	heardRelease   chan struct{}
+	heardEntered   chan struct{}
+	failStatus     bool
+	statusCalls    int
+	statusStored   bool
+	statusStoredAt int64 // monoclock nanoseconds when the last call status was stored
 }
 
 // holdHeard holds each heard row's insert until the returned release runs;
@@ -54,21 +56,35 @@ func (r *insertFailingRecorder) holdHeard() (entered <-chan struct{}, release fu
 func (r *insertFailingRecorder) failCallStatus(fail bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.failStatus, r.statusCalls = fail, 0
+	r.failStatus, r.statusCalls, r.statusStored = fail, 0, false
+}
+
+// callStatusStored says whether a call status was stored since
+// failCallStatus, and when, on the clock of timing lines' At.
+func (r *insertFailingRecorder) callStatusStored() (bool, int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.statusStored, r.statusStoredAt
 }
 
 func (r *insertFailingRecorder) SetVoiceItem(id int64, u *storage.VoiceItemUpdate) error {
 	r.mu.Lock()
-	fail := false
+	call, fail := false, false
 	if u.Status != "" && slices.ContainsFunc(r.rows("call"), func(row storage.VoiceItem) bool { return row.ID == id }) {
 		r.statusCalls++
-		fail = r.failStatus
+		call, fail = true, r.failStatus
 	}
 	r.mu.Unlock()
 	if fail {
 		return errRowInsert
 	}
-	return r.fakeLoopRecorder.SetVoiceItem(id, u)
+	err := r.fakeLoopRecorder.SetVoiceItem(id, u)
+	if call && err == nil {
+		r.mu.Lock()
+		r.statusStored, r.statusStoredAt = true, monoclock.Now().Mono
+		r.mu.Unlock()
+	}
+	return err
 }
 
 // failUnknown fails the next failures decisions to delivery_unknown.
