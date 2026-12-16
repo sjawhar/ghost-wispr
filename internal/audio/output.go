@@ -241,6 +241,14 @@ type Output struct {
 	// dropNow asks the mixer to take back what the device holds and play it
 	// again without the inputs Cancel silenced.
 	dropNow bool
+	// takingBack says the mixer took a request to take back what the device
+	// holds (dropNow) or learned that the stream discarded frames by itself
+	// (again), and has yet to build their replay (retake): any position of an
+	// input's history may be written again. replayLeft is how many stream
+	// positions, at the end of the history, the replay under way has yet to
+	// write again (replayed). A playback with audio there is pending.
+	takingBack bool
+	replayLeft int
 	// waiting holds the wake channel of each Write and Drain that waits for
 	// the stream to take audio or a playback to end.
 	waiting []chan struct{}
@@ -708,18 +716,42 @@ func (p *Playback) Played() time.Duration {
 
 // Pending reports whether the stream has yet to take some of the playback's
 // audio, and no Cancel, stream failure or Close ended the playback: a Cancel
-// of its input now would drop that audio. The audio may be queued, or pulled
+// of its input now would drop that audio. The audio may be queued; pulled
 // into the resampler, whose filter holds it for a frame the stream has not
 // taken (render marks the playback for that frame: seq), as the last 57
 // samples of 20 ms at 24 kHz on a 48 kHz stream were (Sol's review of #285,
-// round 4). A playback whose last frame the stream took is not pending, even
-// when no other playback has been pulled since: another owner's playback,
-// queued after it, plays on. It takes only the Output's mu.
+// round 4); or given back by the stream and waiting to be written again
+// (replayHolds), as audio a Cancel of another input takes back is (round 5).
+// A playback whose audio the stream has taken, and holds no more to give
+// back, is not pending, even when no other playback has been pulled since:
+// another owner's playback, queued after it, plays on. It takes only the
+// Output's mu.
 func (p *Playback) Pending() bool {
 	o := p.out
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return p.gen.err == nil && (p.pending > 0 || o.written < p.seq)
+	return p.gen.err == nil && (p.pending > 0 || o.written < p.seq || o.replayHolds(p))
+}
+
+// replayHolds reports whether audio of p may yet be written again: the
+// mixer is taking back what the stream holds, so any position of p's input's
+// history may be (takingBack), or the replay under way has yet to write the
+// positions holding it (replayLeft). A position names the playbacks of its
+// first and last samples (owners): one shorter than a resampling step,
+// between two others in one position, is not seen. The caller holds mu.
+func (o *Output) replayHolds(p *Playback) bool {
+	in := p.in
+	h := len(in.heldBy)
+	n := o.replayLeft
+	if o.takingBack {
+		n = h
+	}
+	for i := range min(n, h) {
+		if w := in.heldBy[(in.histPos-1-i+h)%h]; w.first == p || w.last == p {
+			return true
+		}
+	}
+	return false
 }
 
 // SpeechProgress snapshots the latest Output speech that has taken this
@@ -1398,6 +1430,7 @@ func (o *Output) mix(stream PlaybackStream, rate int) error {
 			// The frame and some before it the device discarded: they play
 			// again before the frame counts as taken, and the stream took
 			// it when the replay's last write returned.
+			o.beginTakeBack()
 			at, err := o.replay(stream, redo, sum, n, lost, again)
 			if err != nil {
 				return err
@@ -1467,6 +1500,9 @@ func (o *Output) replay(stream PlaybackStream, redo []int16, sum []float32, n, b
 			last = o.stamp()
 			o.replayed(back, off, end, last.Wall, last.Mono)
 			off, lost = end, again()
+			if lost > 0 {
+				o.beginTakeBack()
+			}
 			drop = lost == 0 && end < back && o.takeDrop()
 		}
 		unwritten := back - off
@@ -1495,6 +1531,7 @@ func (o *Output) replayed(back, off, end int, now time.Time, nowMono int64) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	from := o.pos - int64(back)
+	o.replayLeft = back - end
 	for _, in := range o.order {
 		if in.speaking && in.takenFrame >= in.lastFrame && in.audioTo > from+int64(off) && in.audioTo <= from+int64(end) {
 			in.takenAt, in.takenMono = now, nowMono
@@ -1551,6 +1588,7 @@ func (o *Output) startStream() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.pos, o.streamFrom = 0, o.mixed+1
+	o.takingBack, o.replayLeft = false, 0
 	// A speech waiting to be timed counts positions on the stream that closed.
 	for _, in := range o.order {
 		in.audiblePending = false
@@ -1573,7 +1611,7 @@ func (o *Output) next(frame []int16, sum []float32, rate, hist int, idleSince *t
 		return stepClose, 0, false
 	}
 	if o.dropNow {
-		o.dropNow = false
+		o.dropNow, o.takingBack = false, true
 		return stepDrop, 0, false
 	}
 	active = o.mixFrame(frame, sum, rate, hist, now)
@@ -1623,7 +1661,16 @@ func (o *Output) takeDrop() bool {
 	defer o.mu.Unlock()
 	drop := o.dropNow
 	o.dropNow = false
+	o.takingBack = o.takingBack || drop
 	return drop
+}
+
+// beginTakeBack records that the stream discarded frames by itself (again):
+// any position of an input's history may be written again (takingBack).
+func (o *Output) beginTakeBack() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.takingBack = true
 }
 
 // wrote records that the stream has taken frame seq, at at (atMono on
@@ -1832,6 +1879,7 @@ func (o *Output) retake(redo []int16, sum []float32) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	back := len(redo)
+	o.takingBack, o.replayLeft = false, back
 	stamp := o.stamp()
 	now := stamp.Wall
 	o.nowMono = stamp.Mono

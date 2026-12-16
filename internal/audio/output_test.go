@@ -1036,6 +1036,137 @@ func (s *holdingStream) Write(frame []int16) error {
 	return s.fakeStream.Write(frame)
 }
 
+// TestPendingCountsAudioWaitingToBeWrittenAgain fails if Pending reports a
+// playback done while the stream has given back some of its audio and the
+// mixer has yet to write it again: a Cancel of another input takes back what
+// the device holds and replays the other inputs' part of it (retake, replay),
+// and gptlive's Close then left the replayed voice to play after it returned
+// (Sol's review of #285, round 5: 2,937 samples past the frame in flight). 100
+// ms of voice and 10 ms of chime are queued before the stream opens; the
+// stream holds its 12th write, when it has taken all the voice's frames. The
+// chime's Cancel then takes back 8 frames, and the test checks Pending while
+// the stream gives them back (Drop, held) and while the mixer writes them
+// again (the replay's first write, held). Once the replay is written, and
+// the voice drained, the voice is not pending.
+func TestPendingCountsAudioWaitingToBeWrittenAgain(t *testing.T) {
+	stream := newGatedReplayStream()
+	out := NewOutput(OutputConfig{Open: func(string) (PlaybackStream, int, error) {
+		<-stream.open
+		return stream, 48000, nil
+	}})
+	t.Cleanup(func() { stream.releaseAll(); _ = out.Close() })
+	ctx := testContext(t)
+	voice, chime := out.Begin(InputVoice, nil), out.Begin(InputChime, nil)
+	if err := voice.WriteAll(ctx, constant(48000, 100*time.Millisecond, 1000), mono48k); err != nil {
+		t.Fatal(err)
+	}
+	if err := chime.WriteAll(ctx, constant(48000, 10*time.Millisecond, 1000), mono48k); err != nil {
+		t.Fatal(err)
+	}
+	close(stream.open)
+	stream.reach(t, stream.normalHeld, "the stream's 12th write")
+	if voice.Pending() {
+		t.Fatal("control: the voice is pending though the stream has taken all its frames")
+	}
+	out.Cancel(InputChime)
+	stream.normalRelease()
+	stream.reach(t, stream.dropHeld, "the chime's take-back (Drop)")
+	if !voice.Pending() {
+		t.Error("the voice is not pending while the stream gives back its audio")
+	}
+	stream.dropRelease()
+	stream.reach(t, stream.replayHeld, "the replay's first write")
+	if !voice.Pending() {
+		t.Error("the voice is not pending while its audio waits to be written again")
+	}
+	stream.replayRelease()
+	if err := voice.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the replay to be written", func() bool { return stream.writeCount() >= 20 })
+	if voice.Pending() {
+		t.Error("the voice is pending once the replay is written")
+	}
+}
+
+// gatedReplayStream takes each write at once, holds its 12th write and its
+// 13th (the first of a replay of 8 frames) until released, and gives back 8
+// frames at its first Drop, which it holds until released.
+type gatedReplayStream struct {
+	open                                      chan struct{}
+	normalHeld, dropHeld, replayHeld          chan struct{}
+	normalGate, dropGate, replayGate          chan struct{}
+	normalRelease, dropRelease, replayRelease func()
+
+	mu            sync.Mutex
+	writes, drops int
+}
+
+func newGatedReplayStream() *gatedReplayStream {
+	s := &gatedReplayStream{
+		open:       make(chan struct{}),
+		normalHeld: make(chan struct{}), dropHeld: make(chan struct{}), replayHeld: make(chan struct{}),
+		normalGate: make(chan struct{}), dropGate: make(chan struct{}), replayGate: make(chan struct{}),
+	}
+	s.normalRelease = sync.OnceFunc(func() { close(s.normalGate) })
+	s.dropRelease = sync.OnceFunc(func() { close(s.dropGate) })
+	s.replayRelease = sync.OnceFunc(func() { close(s.replayGate) })
+	return s
+}
+
+func (s *gatedReplayStream) releaseAll() {
+	s.normalRelease()
+	s.dropRelease()
+	s.replayRelease()
+}
+
+func (s *gatedReplayStream) Write([]int16) error {
+	s.mu.Lock()
+	s.writes++
+	n := s.writes
+	s.mu.Unlock()
+	switch n {
+	case 12:
+		close(s.normalHeld)
+		<-s.normalGate
+	case 13:
+		close(s.replayHeld)
+		<-s.replayGate
+	}
+	return nil
+}
+
+func (s *gatedReplayStream) Drop() (int, error) {
+	s.mu.Lock()
+	s.drops++
+	first := s.drops == 1
+	s.mu.Unlock()
+	if !first {
+		return 0, nil
+	}
+	close(s.dropHeld)
+	<-s.dropGate
+	return 8 * 480, nil
+}
+
+func (*gatedReplayStream) Close() error { return nil }
+
+func (s *gatedReplayStream) writeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writes
+}
+
+// reach fails the test unless held closes within ten seconds.
+func (*gatedReplayStream) reach(t *testing.T, held <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-held:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("control: the mixer did not reach %s", what)
+	}
+}
+
 // TestAShortSpeechEndsNoEarlierThanItStarts fails if a speech whose first
 // write the device held reports an end before its start: its last audio was
 // mixed before the write returned (Sol's review of #133 at 55bdf53).

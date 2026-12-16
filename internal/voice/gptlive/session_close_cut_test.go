@@ -159,6 +159,169 @@ func TestCloseCutsTheResampledTail(t *testing.T) {
 	}
 }
 
+// TestCloseCutsAudioWaitingForReplay fails if Close leaves to play the part
+// of a speech the stream gave back and the speaker has yet to write again
+// (Sol's review of #285, round 5: 2,937 samples after Close). 100 ms of 24 kHz
+// speech and 10 ms of chime are queued before a 48 kHz stream opens. The
+// stream holds its 12th write, when it has taken all the speech's frames;
+// the chime's Cancel then takes back 8 frames, and the stream holds the
+// replay's first write: the replay holds the speech's audio, though the
+// stream took it once. The test holds the session's lock, so the teardown
+// cannot cut it. Close must return within 500 ms with the speech's playback
+// ended, and the stream may then take no more of the speech than the frame it
+// was writing.
+func TestCloseCutsAudioWaitingForReplay(t *testing.T) {
+	const streamRate = 48000
+	stream := &replayGateStream{normalHeld: make(chan struct{}), normalGate: make(chan struct{}), replayHeld: make(chan struct{}), replayGate: make(chan struct{}), written: make(chan struct{}, 128)}
+	normalRelease := sync.OnceFunc(func() { close(stream.normalGate) })
+	replayRelease := sync.OnceFunc(func() { close(stream.replayGate) })
+	openGate := make(chan struct{})
+	open := sync.OnceFunc(func() { close(openGate) })
+	output := audio.NewOutput(audio.OutputConfig{Open: func(string) (audio.PlaybackStream, int, error) {
+		<-openGate
+		return stream, streamRate, nil
+	}})
+	t.Cleanup(func() { open(); normalRelease(); replayRelease(); _ = output.Close() })
+	s, conn := openLifecycleSession(t, output, nil)
+	chime := output.Begin(audio.InputChime, nil)
+	chimePCM := make([]byte, streamRate/100*2)
+	for i := 0; i < len(chimePCM); i += 2 {
+		chimePCM[i], chimePCM[i+1] = 0xe8, 0x03
+	}
+	if err := chime.WriteAll(t.Context(), chimePCM, audio.AudioFormat{SampleRate: streamRate, Channels: 1, Encoding: audio.EncodingPCM16}); err != nil {
+		t.Fatal(err)
+	}
+	speech := make([]int16, SampleRate/10)
+	for i := range speech {
+		speech[i] = 1000
+	}
+	conn.OutputAudio(speech)
+	waitSpeechQueued(t, s, int64(len(speech)))
+	open()
+	lifecycleEvent(t, s, voice.SpeechStarted)
+	reach := func(held <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-held:
+		case <-time.After(10 * time.Second):
+			t.Fatal("control: the stream did not reach " + what)
+		}
+	}
+	reach(stream.normalHeld, "its 12th write")
+	output.Cancel(audio.InputChime)
+	normalRelease()
+	reach(stream.replayHeld, "the replay's first write")
+	s.mu.Lock()
+	letGo := sync.OnceFunc(s.mu.Unlock)
+	t.Cleanup(letGo)
+	active := s.current
+	if active == nil {
+		t.Fatal("control: no speech under way")
+	}
+	closeWithinBound(t, s, "the test held the session's lock")
+	if _, _, ended := active.playback.SpeechProgress(); !ended {
+		t.Error("Close returned with the speech's playback not cancelled")
+	}
+	before := stream.voicedSamples()
+	for drained := false; !drained; {
+		select {
+		case <-stream.written:
+		default:
+			drained = true
+		}
+	}
+	replayRelease()
+	for range 8 {
+		reach(stream.written, "the replay's eight writes")
+	}
+	if n, frame := stream.voicedSamples()-before, streamRate/100; n > frame {
+		t.Errorf("the stream took %d samples of the speech after Close returned, more than the %d of the frame it was writing", n, frame)
+	}
+}
+
+// waitSpeechQueued waits until the session's speech has handed all its n
+// samples to the speaker.
+func waitSpeechQueued(t *testing.T, s *session, n int64) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		s.mu.Lock()
+		active := s.current
+		s.mu.Unlock()
+		if active != nil {
+			active.mu.Lock()
+			done := active.writes > 0 && active.samples == n
+			active.mu.Unlock()
+			if done {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("control: the session did not hand all its speech to the speaker")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// replayGateStream takes each write at once, counting the voiced samples
+// written to it and signalling each write. It holds its 12th write until
+// normalGate closes and its 13th, the first of a replay, until replayGate
+// does, and gives back 8 frames at its first Drop.
+type replayGateStream struct {
+	normalHeld, normalGate, replayHeld, replayGate chan struct{}
+	written                                        chan struct{}
+
+	mu            sync.Mutex
+	writes, drops int
+	voiced        int
+}
+
+func (s *replayGateStream) Write(frame []int16) error {
+	s.mu.Lock()
+	s.writes++
+	n := s.writes
+	s.mu.Unlock()
+	switch n {
+	case 12:
+		close(s.normalHeld)
+		<-s.normalGate
+	case 13:
+		close(s.replayHeld)
+		<-s.replayGate
+	}
+	voiced := 0
+	for _, sample := range frame {
+		if sample != 0 {
+			voiced++
+		}
+	}
+	s.mu.Lock()
+	s.voiced += voiced
+	s.mu.Unlock()
+	select {
+	case s.written <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (s *replayGateStream) Drop() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.drops++; s.drops == 1 {
+		return 8 * 480, nil
+	}
+	return 0, nil
+}
+
+func (*replayGateStream) Close() error { return nil }
+
+func (s *replayGateStream) voicedSamples() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.voiced
+}
+
 // TestCloseCutsWhatTheTeardownHasNotYetCancelled fails if the teardown stops
 // listing a speech whose audio the Output still holds before it cancels that
 // audio: a Close in between finds nothing to cut, and the audio plays after it
