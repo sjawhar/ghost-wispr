@@ -79,17 +79,33 @@ func (b *synthRun) total() int64 { return b.sent + int64(len(b.pending)) }
 
 func (b *synthRun) flush() {
 	for len(b.pending) >= synthDelta {
-		d := b.pending[:synthDelta]
-		b.steps = append(b.steps, synthStep{trace: &gptlive.TraceEvent{Kind: gptlive.TraceAudio, N: b.sent, Audio: int16Bytes(d)}})
-		b.sent += synthDelta
-		b.pending = b.pending[synthDelta:]
-		// D1 closes a speech at the end of the delta in which Z (2 s) with
-		// no loud frame completes; its SpeechEnded comes then.
-		if b.endAt >= 0 && b.sent >= b.endAt {
-			b.steps = append(b.steps, synthStep{speechEnd: true})
-			b.endAt = -1
-		}
+		b.send(synthDelta)
 	}
+}
+
+// send gives the recorder one delta of the next samples pending, zeros past them.
+func (b *synthRun) send(samples int) {
+	if len(b.pending) < samples {
+		b.pending = append(b.pending, make([]int16, samples-len(b.pending))...)
+	}
+	d := b.pending[:samples]
+	b.steps = append(b.steps, synthStep{trace: &gptlive.TraceEvent{Kind: gptlive.TraceAudio, N: b.sent, Audio: int16Bytes(d)}})
+	b.sent += int64(samples)
+	b.pending = b.pending[samples:]
+	// D1 closes a speech at the end of the delta in which Z (2 s) with no
+	// loud frame completes; its SpeechEnded comes then.
+	if b.endAt >= 0 && b.sent >= b.endAt {
+		b.steps = append(b.steps, synthStep{speechEnd: true})
+		b.endAt = -1
+	}
+}
+
+// delta sends what is pending as 100 ms deltas, then one delta of samples: GPT-Live's
+// primary connection sent three deltas that were not 100 ms among its 100 ms ones in session 3
+// of the D23c run of 2026-12-16.
+func (b *synthRun) delta(samples int) {
+	b.flush()
+	b.send(samples)
 }
 
 func (b *synthRun) quiet(ms int) {
@@ -1229,7 +1245,7 @@ func TestAKeptDirectoryThatDisagreesWithItselfIsUnknown(t *testing.T) {
 	if err := os.WriteFile(path, bytes.Replace(data, []byte(`"n":`), []byte(`"n":1`), 1), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code := scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr); code != 1 || !strings.Contains(stdout.String(), "inside a 100 ms delta") {
+	if code := scoreTimeline(t.Context(), &timelineOptions{score: dir}, deepgram.client(), &stdout, &stderr); code != 1 || !strings.Contains(stdout.String(), "inside a delta "+timelineDeltasFile+" gives") {
 		t.Fatalf("a fragment inside a delta: exit %d with %q, want 1 and UNKNOWN", code, stdout.String())
 	}
 	dir = recordSynth(t, synthAnswers()).dir
@@ -2423,8 +2439,12 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"with the unit paused and no session active",
 		"ALSA's `null` PCM",
 		"Deepgram's `nova-3`",
-		"`deepgram-regions.json`", "`windows.jsonl`", "`questions.jsonl`", "`adapter-clock.json`", "`run-end.json`", "`events.jsonl`",
+		"`deepgram-regions.json`", "`windows.jsonl`", "`questions.jsonl`", "`adapter-clock.json`", "`run-end.json`", "`events.jsonl`", "`deltas.json`",
 		"`search_timeout`", "`session-2`", "`asked`",
+		"It cuts each `primary.pcm` into the deltas `deltas.json` gives (100 ms each in a run kept before it), and a fragment that did not arrive at a delta's start makes the run UNKNOWN",
+		"The report's `primary stream` line names the deltas that were not 100 ms",
+		`"the session ended (gptlive: Live connection ended: websocket: close 1006 (abnormal closure))"`,
+		`Ask for a list GPT-Live speaks itself: "Wispr, name fifteen different kinds of tea, one after another."`,
 		"ends the session there, since the late answer could still come in it and would be taken for the next question's",
 		"A later session with no `questions.jsonl`, or a session whose `questions.jsonl` holds fewer or more questions than `run-end.json`'s `asked` says, reads UNKNOWN",
 		"it belongs to the question whose search timed out and is unknown",
@@ -2435,8 +2455,9 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"it is unknown (\"only a neighbouring word's audio\"), keeps its window but has no coverage, and does not count toward its kind's 100 words. The rule never takes a word whose own audio lies outside its window",
 		"comparing only words that occur once in each of its two transcriptions and whose loud frames the zeros do not split, in either transcription",
 		`Put each right after a ` + "`list`" + ` question, and ask for new, different items of its kind: "Wispr, name six more different fruits, none you named already."`,
-		"Make 195 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 40 `back`",
+		"Make 220 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 40 `back`",
 		"40 of them about 190, and at least 100 even at half that rate",
+		"50 of them about 155, and at least 114 at the lowest session's rate",
 		"how low and how many of the questions asked after the highest the session answered",
 		"where on its stream and why each session it went on from ended",
 		"the next question waits for that answer",

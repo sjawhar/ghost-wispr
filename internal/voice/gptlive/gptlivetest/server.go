@@ -526,6 +526,16 @@ func (c *Conn) Events() <-chan ClientEvent { return c.events }
 // Drop ends the connection with no session.closed, as a lost connection does.
 func (c *Conn) Drop() { c.closeServerSide() }
 
+// CloseWith ends the connection with a WebSocket close frame of code and
+// text, and no session.closed, as a server that ends the connection does.
+func (c *Conn) CloseWith(code int, text string) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.closed = true
+	_ = c.ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, text), time.Now().Add(time.Second))
+	_ = c.ws.Close()
+}
+
 // closeServerSide closes the server's side of the connection, after which a
 // send goes nowhere.
 func (c *Conn) closeServerSide() {

@@ -409,6 +409,19 @@ func TestASessionGPTLiveClosesIsReopened(t *testing.T) {
 	})
 }
 
+// TestALostConnectionIsReopenedAndSaysHow fails if a GPT-Live connection lost with no
+// session.closed, as the D23c run of 2026-12-16 lost two, is not followed by a new session, or if
+// run-end.json and the report do not say how it ended: that run's said "the session ended", and
+// its stderr only "gptlive: Live connection ended".
+func TestALostConnectionIsReopenedAndSaysHow(t *testing.T) {
+	runParallel(t)
+	checkReopen(t, &reopenCase{
+		drops: true, newAnswers: true, first: []string{"1-list.wav", "2-list.wav"}, reopened: []string{"2-list.wav", "3-list.wav", "4-list.wav"},
+		ended:   "the session ended (gptlive: Live connection ended: websocket: close 1006 (abnormal closure)) after ",
+		verdict: "PASS: every measured word lies inside its window; list 112 measured, 0 unknown",
+	})
+}
+
 // TestANewSessionThatAnswersNothingEndsTheRun: see TestAStalledSessionIsReopened (the control).
 func TestANewSessionThatAnswersNothingEndsTheRun(t *testing.T) {
 	runParallel(t)
@@ -420,13 +433,13 @@ func TestANewSessionThatAnswersNothingEndsTheRun(t *testing.T) {
 }
 
 // reopenCase is one run of checkReopen: whether GPT-Live closes the first session itself once
-// the second question has played (else it answers none after the first), whether the new
-// session answers, the questions each session must ask, why the first must have ended and the
-// run stopped, and its verdict.
+// the second question has played (closes), or its connection is lost then (drops), else it
+// answers none after the first; whether the new session answers, the questions each session must
+// ask, why the first must have ended and the run stopped, and its verdict.
 type reopenCase struct {
-	closes, newAnswers   bool
-	first, reopened      []string
-	ended, stop, verdict string
+	closes, drops, newAnswers bool
+	first, reopened           []string
+	ended, stop, verdict      string
 }
 
 // verdictIs says whether last is the verdict want names: a PASS by what follows its colon, with
@@ -478,14 +491,19 @@ func checkReopen(t *testing.T, tc *reopenCase) {
 		}
 		return nil
 	})
-	if tc.closes {
+	switch {
+	case tc.closes || tc.drops:
 		for q := range heard {
 			if q == 2 {
-				conn.Send(map[string]any{"type": "session.closed", "reason": "expired"})
+				if tc.drops {
+					conn.Drop()
+				} else {
+					conn.Send(map[string]any{"type": "session.closed", "reason": "expired"})
+				}
 				break
 			}
 		}
-	} else {
+	default:
 		<-closed
 	}
 	second := map[int]*liveAnswer{1: plainAnswer(55), 2: plainAnswer(3), 3: plainAnswer(3)}
@@ -512,7 +530,7 @@ func checkReopen(t *testing.T, tc *reopenCase) {
 	// must ask again from 2-list.wav, the first left unanswered.
 	got := keptNames(t, out)
 	cut := append(slices.Clone(tc.first), "3-list.wav")
-	asked := slices.Equal(got, tc.first) || (tc.closes && slices.Equal(got, cut))
+	asked := slices.Equal(got, tc.first) || ((tc.closes || tc.drops) && slices.Equal(got, cut))
 	if !asked {
 		t.Errorf("the first session asked %v, want %v", got, tc.first)
 	}

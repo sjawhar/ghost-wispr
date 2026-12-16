@@ -53,8 +53,8 @@ const (
 	// percentile) and 852 (99th), as high as a quiet last sound of a word, so nothing but exact
 	// zero tells silence from speech.
 	timelineSilentPeak = 0
-	// timelineDeltaSamples is every audio delta of GPT-Live's primary connection: 100 ms.
-	// -score cuts a kept primary.pcm into deltas of it.
+	// timelineDeltaSamples is every audio delta of GPT-Live's primary connection, but a few: 100 ms.
+	// -score cuts a kept primary.pcm into deltas of it when the run kept no deltas.json.
 	timelineDeltaSamples = timelineRate / 10
 	// timelineRegionPad is how much of the primary stream Deepgram hears before a speech's
 	// first loud frame and after its last.
@@ -100,6 +100,7 @@ const (
 	timelineClockFile     = "adapter-clock.json"
 	timelineEndFile       = "run-end.json"
 	timelineEventsFile    = "events.jsonl"
+	timelineDeltasFile    = "deltas.json"
 )
 
 // runMeasureGPTLiveTimeline checks D18's delivery window rule (dispatch://INFRA-4592, plan
@@ -126,10 +127,10 @@ const (
 // questions in a row within 30 s, or whose stream brings nothing for 30 s while an answer waits
 // on it, is followed by a new one, which asks again from the first left unanswered; one in which
 // a web question's search did not answer within 90 s, by a new one that asks from the question
-// after it. Each
-// session's primary stream, transcript deltas, other server events and questions asked are kept
-// in -out (mode 0700), the first's in -out itself and each later one's in session-N, deleted at
-// the end unless -keep.
+// after it. Each session's primary stream, each of its deltas' length (deltas.json; GPT-Live's
+// are 100 ms but a few), transcript deltas, other server events and questions asked are kept in
+// -out (mode 0700), the first's in -out itself and each later one's in session-N, deleted at the
+// end unless -keep.
 //
 // Then each D1 speech of GPT-Live's own primary audio goes to Deepgram's nova-3, with the
 // recorder's Deepgram host and key, for its word times (deepgram-regions.json). A word is
@@ -992,22 +993,33 @@ func (p *timelinePlay) feed() {
 }
 
 // events takes the conversation's events until they close: each SpeechEnded on the recorder,
-// each error on stderr, and a close that neither the run nor ctx's end asked for as a short
-// end.
+// each error on stderr, and a close that neither the run nor ctx's end asked for as a short end,
+// with the error that came right before it, the session's terminal one, such as how a lost
+// connection closed (an earlier error the session lived past is not why it ended).
 func (p *timelinePlay) events(ctx context.Context, conv voice.Conversation, stderr io.Writer) {
+	var last error
 	for event := range conv.Events() {
+		if event.Kind != voice.Closed {
+			last = nil
+		}
 		switch event.Kind {
 		case voice.SpeechEnded:
 			p.rec.speechEnded()
 		case voice.Err:
+			last = event.Err
 			_, _ = fmt.Fprintf(stderr, "measure gptlive-timeline: GPT-Live: %v\n", event.Err)
 		case voice.Closed:
 			select {
 			case <-p.stop:
 			default:
-				if ctx.Err() == nil {
-					p.end("the session ended")
+				if ctx.Err() != nil {
+					break
 				}
+				why := "the session ended"
+				if last != nil {
+					why = fmt.Sprintf("the session ended (%v)", last)
+				}
+				p.end(why)
 			}
 		}
 	}
@@ -1618,7 +1630,8 @@ func (r *timelineRecorder) resumed(start, end int64) bool {
 }
 
 // close ends the recording: later Trace calls are dropped, and the files are written out,
-// questions.jsonl, adapter-clock.json and, for a run's first recorder, run-end.json among them.
+// questions.jsonl, adapter-clock.json, deltas.json and, for a run's first recorder, run-end.json
+// among them.
 func (r *timelineRecorder) close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1634,6 +1647,7 @@ func (r *timelineRecorder) close() error {
 	r.keep(0, r.evFile.Close())
 	r.keep(0, writeTimelineQuestions(r.dir, r.questions))
 	r.keep(0, writeTimelineClock(r.dir, r.clockFault))
+	r.keep(0, writeTimelineDeltas(r.dir, r.deltas))
 	if !r.later {
 		if r.asked == nil {
 			r.asked = []int{len(r.questions)}
@@ -1657,6 +1671,33 @@ func writeTimelineClock(dir, fault string) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, timelineClockFile), append(data, '\n'), 0o600)
+}
+
+// timelineDeltasLine is deltas.json: how many samples each delta of the primary stream held, in
+// order, as runs of [samples, count]: primary.pcm keeps the samples but not where each delta
+// began, and D1 closes a speech at a delta's end. GPT-Live's primary connection sends 100 ms
+// deltas, and at times one of another length: three in session 3 of the D23c run of 2026-12-16,
+// of 80, 20 and 20 ms or each 100 ms more (that run kept no deltas.json, and its stamps give a
+// delta's length only modulo 100 ms).
+type timelineDeltasLine struct {
+	Runs [][2]int64 `json:"runs"`
+}
+
+// writeTimelineDeltas writes deltas.json for deltas.
+func writeTimelineDeltas(dir string, deltas []timelineDelta) error {
+	line := timelineDeltasLine{Runs: [][2]int64{}}
+	for _, d := range deltas {
+		if n := len(line.Runs); n > 0 && line.Runs[n-1][0] == int64(d.samples) {
+			line.Runs[n-1][1]++
+		} else {
+			line.Runs = append(line.Runs, [2]int64{int64(d.samples), 1})
+		}
+	}
+	data, err := json.Marshal(line)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, timelineDeltasFile), append(data, '\n'), 0o600)
 }
 
 // timelineEndLine is run-end.json: why the live run stopped before its questions were done ("" when
@@ -1716,14 +1757,15 @@ func keptErrorf(format string, args ...any) error {
 	return &timelineKeptError{err: fmt.Errorf(format, args...)}
 }
 
-// loadTimelineTrace reads a kept session's directory for -score: primary.pcm, cut into the 100 ms
-// deltas GPT-Live's primary connection sends; transcript.jsonl; questions.jsonl, or, with none (a
-// run kept before the kinds, as run 2), one list question from the stream's start; events.jsonl,
-// GPT-Live's other server events, when the run kept them; adapter-clock.json, the live run's
-// check of the adapter's count; and run-end.json, why the live run stopped early and why each
-// session it went on from ended. Each SpeechEnded is placed where D1 closes its speech. A later
-// session (later) may have asked no question. An unreadable directory or file is an error; files
-// that disagree are a timelineKeptError.
+// loadTimelineTrace reads a kept session's directory for -score: primary.pcm, cut into the deltas
+// deltas.json gives, or, with none (a run kept before it), into the 100 ms deltas GPT-Live's
+// primary connection sends; transcript.jsonl; questions.jsonl, or, with none (a run kept before
+// the kinds, as run 2), one list question from the stream's start; events.jsonl, GPT-Live's other
+// server events, when the run kept them; adapter-clock.json, the live run's check of the
+// adapter's count; and run-end.json, why the live run stopped early and why each session it went
+// on from ended. Each SpeechEnded is placed where D1 closes its speech. A later session (later)
+// may have asked no question. An unreadable directory or file is an error; files that disagree
+// are a timelineKeptError.
 func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 	tr := &timelineTrace{dir: dir}
 	pcm, err := os.Open(filepath.Join(dir, "primary.pcm"))
@@ -1731,22 +1773,30 @@ func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 		return nil, err
 	}
 	defer func() { _ = pcm.Close() }()
+	info, err := pcm.Stat()
+	if err != nil {
+		return nil, err
+	}
+	sizes, kept, err := loadTimelineDeltas(dir, info.Size()/2)
+	if err != nil {
+		return nil, err
+	}
 	read := bufio.NewReaderSize(pcm, 1<<16)
-	buf := make([]byte, 2*timelineDeltaSamples)
-	for {
-		got, err := io.ReadFull(read, buf)
-		if got >= 2 {
-			d := timelineDeltaOf(tr.n, buf[:got/2*2])
-			tr.deltas = append(tr.deltas, d)
-			tr.n += int64(d.samples)
-		}
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			break
-		}
-		if err != nil {
+	var buf []byte
+	for _, samples := range sizes {
+		buf = slices.Grow(buf[:0], int(2*samples))[:2*samples]
+		if _, err := io.ReadFull(read, buf); err != nil {
 			return nil, err
 		}
+		d := timelineDeltaOf(tr.n, buf)
+		tr.deltas = append(tr.deltas, d)
+		tr.n += samples
 	}
+	starts := make(map[int64]bool, len(tr.deltas)+1)
+	for _, d := range tr.deltas {
+		starts[d.start] = true
+	}
+	starts[tr.n] = true
 	data, err := os.ReadFile(filepath.Join(dir, "transcript.jsonl"))
 	if err != nil {
 		return nil, err
@@ -1762,8 +1812,10 @@ func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 		switch {
 		case f.N < 0 || f.N > tr.n:
 			return nil, keptErrorf("transcript.jsonl line %d arrived at sample %d, outside primary.pcm's %d", k+1, f.N, tr.n)
-		case f.N%timelineDeltaSamples != 0:
-			return nil, keptErrorf("transcript.jsonl line %d arrived at sample %d, inside a 100 ms delta: the kept stream's deltas were not all 100 ms", k+1, f.N)
+		case !starts[f.N] && kept:
+			return nil, keptErrorf("transcript.jsonl line %d arrived at sample %d, inside a delta %s gives", k+1, f.N, timelineDeltasFile)
+		case !starts[f.N]:
+			return nil, keptErrorf("transcript.jsonl line %d arrived at sample %d, inside a 100 ms delta: the kept stream's deltas were not all 100 ms, and it holds no %s", k+1, f.N, timelineDeltasFile)
 		case len(tr.fragments) > 0 && f.N < tr.fragments[len(tr.fragments)-1].N:
 			return nil, keptErrorf("transcript.jsonl line %d arrived before the line above it", k+1)
 		}
@@ -1866,6 +1918,62 @@ func loadTimelineTrace(dir string, later bool) (*timelineTrace, error) {
 		tr.speechEnds = append(tr.speechEnds, sp.out.end)
 	}
 	return tr, nil
+}
+
+// loadTimelineDeltas is each delta's samples in a kept primary stream of samples, and whether the
+// run kept deltas.json: as it gives them, or, in a run kept with none, 100 ms each and a shorter
+// last one. A deltas.json that does not hold the stream is a timelineKeptError.
+func loadTimelineDeltas(dir string, samples int64) (sizes []int64, kept bool, err error) {
+	data, err := os.ReadFile(filepath.Join(dir, timelineDeltasFile))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		for left := samples; left > 0; left -= timelineDeltaSamples {
+			sizes = append(sizes, min(left, timelineDeltaSamples))
+		}
+		return sizes, false, nil
+	case err != nil:
+		return nil, false, err
+	}
+	var line timelineDeltasLine
+	if err := json.Unmarshal(data, &line); err != nil {
+		return nil, true, keptErrorf("%s: %v", timelineDeltasFile, err)
+	}
+	var total int64
+	for _, run := range line.Runs {
+		if run[0] <= 0 || run[1] <= 0 {
+			return nil, true, keptErrorf("%s holds a run of %d deltas of %d samples", timelineDeltasFile, run[1], run[0])
+		}
+		for range run[1] {
+			sizes = append(sizes, run[0])
+		}
+		total += run[0] * run[1]
+	}
+	if total != samples {
+		return nil, true, keptErrorf("%s holds %d samples, and primary.pcm %d", timelineDeltasFile, total, samples)
+	}
+	return sizes, true, nil
+}
+
+// timelineOddDeltas is the report's words for the stream's deltas that are not 100 ms, at most
+// ten of them named, after how many deltas the stream holds; "" when every delta is 100 ms.
+func timelineOddDeltas(deltas []timelineDelta) string {
+	var odd []string
+	count := 0
+	for _, d := range deltas {
+		if d.samples == timelineDeltaSamples {
+			continue
+		}
+		if count++; count <= 10 {
+			odd = append(odd, fmt.Sprintf("%d samples at %.1f s", d.samples, samplesMS(d.start)/1000))
+		}
+	}
+	if count == 0 {
+		return ""
+	}
+	if count > 10 {
+		odd = append(odd, fmt.Sprintf("and %d more", count-10))
+	}
+	return fmt.Sprintf(" in %d deltas, %d of them not 100 ms: %s", len(deltas), count, strings.Join(odd, ", "))
 }
 
 // reportTimelineEvents reports what the session's GPT-Live server events say (events.jsonl): how
@@ -2434,7 +2542,7 @@ func analyseSession(ctx context.Context, tr *timelineTrace, dg *timelineDeepgram
 	} else {
 		rep.printf("gptlive-timeline: %d questions, %.1f s of answer audio; %d words measured in %d regions", len(tr.questions), float64(answers.audio)/timelineRate, len(words), len(regions))
 	}
-	rep.printf("primary stream: %.1f s", samplesMS(tr.n)/1000)
+	rep.printf("primary stream: %.1f s%s", samplesMS(tr.n)/1000, timelineOddDeltas(tr.deltas))
 	if !tr.noQuestions {
 		reportTimelineQuestions(rep, tr, spans)
 		reportTimelineWeb(rep, tr)

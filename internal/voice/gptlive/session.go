@@ -50,10 +50,24 @@ const (
 )
 
 var (
-	ErrUnknownCall  = errors.New("gptlive: no such function call")
-	ErrClosed       = errors.New("gptlive: conversation closed")
+	ErrUnknownCall = errors.New("gptlive: no such function call")
+	ErrClosed      = errors.New("gptlive: conversation closed")
+	// ErrDisconnected is the Err event of a session whose Live connection
+	// ended before Close; it wraps the read's error, with a WebSocket close
+	// frame's code and not its text (withoutCloseText).
 	ErrDisconnected = errors.New("gptlive: Live connection ended")
 )
+
+// withoutCloseText is err with a WebSocket close frame's text taken out: a
+// close reason can quote what the session sent, and the room's words are in
+// that. Its code stays: it tells a server's close from a lost connection.
+func withoutCloseText(err error) error {
+	var closeErr *websocket.CloseError
+	if errors.As(err, &closeErr) {
+		return &websocket.CloseError{Code: closeErr.Code}
+	}
+	return err
+}
 
 // Output delivers queued callbacks to the listeners installed at delivery time.
 // Owners must remain unique when a conversation is replaced on the same Output.
@@ -459,7 +473,7 @@ func (s *session) read() {
 		_, raw, err := s.conn.ReadMessage()
 		if err != nil {
 			if s.ctx.Err() == nil {
-				s.finish(ErrDisconnected)
+				s.finish(fmt.Errorf("%w: %w", ErrDisconnected, withoutCloseText(err)))
 			}
 			return
 		}
