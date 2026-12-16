@@ -347,7 +347,12 @@ func (s *actReadbackSynth) Synthesize(_ context.Context, req tts.SpeechRequest) 
 // timestamp, not the later end-event delivery time.
 func TestCancelAfterAudibleEndBeforeOutputEventCancelsAct(t *testing.T) {
 	runParallel(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	// ctx is the exchange the act runs in, and ends only with the test. A
+	// deadline on it would pause the act, or cancel the call before it ran,
+	// once the setup ran long: the store's fsyncs on a busy disk took longer
+	// than the 12 s this test once gave the whole run. Each wait has its own
+	// bound, testWait from its start.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	store := conciergeStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
@@ -386,12 +391,12 @@ func TestCancelAfterAudibleEndBeforeOutputEventCancelsAct(t *testing.T) {
 	}
 	select {
 	case <-synth.said:
-	case <-ctx.Done():
+	case <-time.After(testWait):
 		t.Fatal("readback was not synthesized")
 	}
 	select {
 	case <-stream.accepted:
-	case <-ctx.Done():
+	case <-time.After(testWait):
 		t.Fatal("readback did not reach the device")
 	}
 	stream.mu.Lock()
@@ -456,7 +461,9 @@ func TestReadbackRefusesAnUnmeasurableAudibleEnd(t *testing.T) {
 
 func TestAnUnmeasurableRealReadbackDoesNotWrite(t *testing.T) {
 	runParallel(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// ctx is the act's exchange, as in TestCancelAfterAudibleEndBeforeOutputEventCancelsAct:
+	// no deadline, so a slow setup cannot cancel the call or pause the act.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	store := conciergeStore(t)
 	if err := store.CreateSession("meeting", time.Now()); err != nil {
@@ -484,15 +491,12 @@ func TestAnUnmeasurableRealReadbackDoesNotWrite(t *testing.T) {
 	}
 	select {
 	case <-sounds:
-	case <-ctx.Done():
+	case <-time.After(testWait):
 		t.Fatal("error sound missing")
 	}
-	for set.Busy() {
-		select {
-		case <-ctx.Done():
+	for deadline := time.Now().Add(testWait); set.Busy(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
 			t.Fatal("runner remained busy")
-		default:
-			time.Sleep(5 * time.Millisecond)
 		}
 	}
 	rows, err := store.VoiceItems("meeting")
