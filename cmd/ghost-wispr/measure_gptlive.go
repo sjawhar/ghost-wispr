@@ -2104,17 +2104,20 @@ func timelineTrimmed(startMS, endMS float64, sound []timelineSpan, from, to int6
 
 // timelineOnlyNeighbours says whether a word's trimmed audio, [startMS, endMS) in ms, lies within
 // one frame of the span of the Deepgram word before it or after it (words, with i the word's
-// index, their times from baseMS): then it holds the edge of a neighbour's audio, where
-// Deepgram's span missed the word's own, and says nothing of where the word was (Sol's probes on
-// PR #288, round 1: a span that missed the word's late audio held the previous word's last
-// frame, and the word was scored inside its window on it).
+// index, their times from baseMS): then it may hold only the edge of a neighbour's audio, where
+// Deepgram's span missed the word's own (Sol's probes on PR #288, round 1: a span that missed
+// the word's late audio held the previous word's last frame, and the word was scored inside its
+// window on it). The bounds are compared in samples, each rounded to the nearest once: a
+// timestamp a microsecond off a frame's edge is that edge (round 2: 20.001 ms for 20). The rule
+// only takes a word that would be covered (timelineRuled.score).
 func timelineOnlyNeighbours(startMS, endMS float64, words []deepgramWord, i int, baseMS float64) bool {
-	frame := samplesMS(timelineFrame)
+	at := func(ms float64) int64 { return int64(math.Round(ms * timelinePerMS)) }
+	start, end := at(startMS), at(endMS)
 	for _, k := range []int{i - 1, i + 1} {
 		if k < 0 || k >= len(words) {
 			continue
 		}
-		if ns, ne := baseMS+words[k].Start*1000, baseMS+words[k].End*1000; startMS >= ns-frame && endMS <= ne+frame {
+		if ns, ne := at(baseMS+words[k].Start*1000), at(baseMS+words[k].End*1000); start >= ns-timelineFrame && end <= ne+timelineFrame {
 			return true
 		}
 	}
@@ -2608,7 +2611,7 @@ func timelineVerdict(run *timelineTrace, sessions []*timelineSessionResult) stri
 			controlA = append(controlA, named(k, s.controlA))
 		}
 		insertRan, insertFailed = insertRan || s.insertRan, insertFailed || s.insertRan && !s.insertOK
-		windowed = windowed || slices.ContainsFunc(s.scored, func(w timelineScored) bool { return w.windowed })
+		windowed = windowed || slices.ContainsFunc(s.scored, func(w timelineScored) bool { return w.windowed && !w.unattributed })
 		clockUnchecked = clockUnchecked || s.tr.clockUnchecked
 		if s.sample != "" {
 			samples = append(samples, named(k, s.sample))
@@ -2722,9 +2725,9 @@ func timelineD18Window(fragments []gptlive.Fragment, words []gptlive.Word, i int
 // Why a measured word with a window is unknown (D18's outcome); a word whose run has no anchor
 // is unknown for its anchor's reason. unknownSearchTimeout is not D18's: the word's audio comes
 // after the run stopped waiting for a web question's search in its session, when its question is
-// not known. Nor is unknownNeighbour: the word's trimmed audio is the edge of a neighbouring
-// word's (timelineOnlyNeighbours); such a word has no window, and does not count toward a kind's
-// minimum of measured words.
+// not known. Nor is unknownNeighbour: the word would be covered, but its trimmed audio may be
+// only the edge of a neighbouring word's (timelineOnlyNeighbours); such a word keeps its window
+// but has no coverage, and does not count toward a kind's minimum of measured words.
 const (
 	unknownGuard         = "G-b"
 	unknownTwoSpeeches   = "two speeches"
@@ -2781,13 +2784,16 @@ func timelineRule(tr *timelineTrace, said []gptlive.Word, loud []gptlive.LoudFra
 
 // timelineScored is one measured word as D18 decides it: its question, run and anchor, its
 // window (windowed false when it has none), its owner, its decision (H2's release, -1 when the
-// stream ended first), why it is unknown ("" when confirmed), and its audio, in samples.
+// stream ended first), why it is unknown ("" when confirmed), its audio, in samples, and whether
+// the neighbour rule took it (unattributed): then it keeps its window but has no coverage or
+// delays.
 type timelineScored struct {
 	word                 timelineWord
 	question, run        int
 	anchor               gptlive.Anchored
 	window               gptlive.Span
 	windowed             bool
+	unattributed         bool
 	owner                uint64
 	ambiguous            bool
 	decided              int64
@@ -2809,8 +2815,13 @@ func (s *timelineScored) outside() bool {
 // audio begins at or after the session's first search timeout is unknown too, and belongs to the
 // question whose search timed out, never to a later one: the timed-out search's answer can still
 // come, and nothing tells it from a later question's own (Sol's reproduction on PR #277: a late
-// web answer made an unanswered list question PASS). A word whose audio is only the edge of a
-// neighbouring word's has no window and is unknown (unknownNeighbour).
+// web answer made an unanswered list question PASS). Last, a word that would be covered, whose
+// audio may be only the edge of a neighbouring word's (timelineWord.neighbour), is unknown
+// (unknownNeighbour) and unattributed: it keeps its window and its question, timeout included,
+// but has no coverage. The neighbour rule never takes a word whose own audio lies outside its
+// window: that word FAILs, ambiguous or not, as a hidden FAIL is the unsafe direction (Sol's
+// reproducer on PR #288, round 2: a neighbour padded over a late word's own audio made the run
+// PASS).
 func (r *timelineRuled) score(tr *timelineTrace, said []gptlive.Word, words []timelineWord, window timelineWindowFunc) []timelineScored {
 	timedOut, timeoutAt := tr.firstSearchTimeout()
 	afterTimeout := func(s *timelineScored) {
@@ -2825,11 +2836,6 @@ func (r *timelineRuled) score(tr *timelineTrace, said []gptlive.Word, words []ti
 		s.anchor = gptlive.Anchored{Reason: gptlive.NoAnchorNoTimes}
 		if s.run >= 0 {
 			s.anchor = r.anchors[s.run]
-		}
-		if w.neighbour { // its audio says nothing of where the word was: no window, never covered
-			s.unknown = unknownNeighbour
-			out[i] = s
-			continue
 		}
 		s.window, s.windowed = window(tr.fragments, said, w.said, s.anchor)
 		invalid := gptlive.Invalid(tr.fragments, &said[w.said], r.reset)
@@ -2858,6 +2864,9 @@ func (r *timelineRuled) score(tr *timelineTrace, said []gptlive.Word, words []ti
 			s.unknown = unknownUndecided
 		}
 		afterTimeout(&s)
+		if w.neighbour && !s.outside() {
+			s.unknown, s.unattributed = unknownNeighbour, true
+		}
 		out[i] = s
 	}
 	return out
@@ -2895,7 +2904,7 @@ func tallyTimeline(tr *timelineTrace, scored []timelineScored, loud []gptlive.Lo
 				t.unknown++
 				t.reasons[s.unknown]++
 			}
-			if s.windowed {
+			if s.windowed && !s.unattributed {
 				t.delays = append(t.delays, (float64(s.window.End)-s.audioEnd)/timelinePerMS)
 				if s.decided >= 0 {
 					t.h2 = append(t.h2, (float64(s.decided)-s.audioEnd)/timelinePerMS)
@@ -3014,7 +3023,7 @@ func controlTimelineCoverage(rep *timelineReport, scored []timelineScored, tr *t
 	byStart, byEnd := -1, -1
 	for i := range scored {
 		s := &scored[i]
-		if !s.windowed {
+		if !s.windowed || s.unattributed {
 			continue
 		}
 		if byStart < 0 || s.audioStart-float64(s.window.Start) < scored[byStart].audioStart-float64(scored[byStart].window.Start) {
@@ -3102,9 +3111,12 @@ func writeTimelineWindows(tr *timelineTrace, said []gptlive.Word, scored []timel
 			line.Owner = unknownTwoSpeeches
 		}
 		if s.windowed {
-			start, end, covered := s.window.Start, s.window.End, !s.outside()
-			delay := (float64(end) - s.audioEnd) / timelinePerMS
-			line.WindowStart, line.WindowEnd, line.Covered, line.DelayMS = &start, &end, &covered, &delay
+			start, end := s.window.Start, s.window.End
+			line.WindowStart, line.WindowEnd = &start, &end
+		}
+		if s.windowed && !s.unattributed { // an unattributed word keeps its window, no coverage
+			covered, delay := !s.outside(), (float64(s.window.End)-s.audioEnd)/timelinePerMS
+			line.Covered, line.DelayMS = &covered, &delay
 			if s.decided >= 0 {
 				h2 := (float64(s.decided) - s.audioEnd) / timelinePerMS
 				line.H2DelayMS = &h2

@@ -312,8 +312,11 @@ func TestANeighboursAudioIsNotTheWords(t *testing.T) {
 		if line.Covered != nil {
 			covered = fmt.Sprint(*line.Covered)
 		}
-		t.Fatalf("w119, whose span holds only w118's last frame: outcome %q (%q), covered %s; want unknown, %q, never covered\n%s",
+		t.Fatalf("w119, whose span holds only w118's last frame: outcome %q (%q), covered %s; want unknown, %q, no coverage\n%s",
 			line.Outcome, line.UnknownReason, covered, unknownNeighbour, report)
+	}
+	if line.WindowStart == nil || line.WindowEnd == nil {
+		t.Fatalf("w119 lost its window: an unattributed word keeps it, so that what reads windows.jsonl finds one\n%s", report)
 	}
 }
 
@@ -398,5 +401,91 @@ func TestControlBSkipsAWordTheZerosSplitInEitherTranscription(t *testing.T) {
 	}
 	if line, ok := insertControl(t.Context(), insertAnswer(t, after), toneAt(tones...), before); !ok {
 		t.Fatalf("control (b) with c's second span across the zeros = %q, false; want true", line)
+	}
+}
+
+// TestALateWordUnderAPaddedNeighbourStillFails fails if a word whose own Deepgram span holds its
+// own audio, past its window, is spared its FAIL because the span of the word before it was
+// padded over it: the neighbour rule only takes a word that would be covered. Sixty answers of 30
+// words; w119's audio 1,800 ms late; w118 renamed "the", so that it is no measured word. Sol's
+// reproducer on PR #288, round 2: with w118's end padded to w119's, the run read PASS.
+func TestALateWordUnderAPaddedNeighbourStillFails(t *testing.T) {
+	for _, pad := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the previous span covers its late audio: %v", pad), func(t *testing.T) {
+			b := paddedRun(1800)
+			for a := 8; a < 60; a++ {
+				b.question(fmt.Sprintf("q%d.wav", a+1))
+				b.offset = int64(700 + 100*a)
+				b.quiet(500)
+				for w := range 30 {
+					pause := 100
+					if w == 29 {
+						pause = 0
+					}
+					b.word(0, pause)
+				}
+				b.quiet(5000)
+			}
+			r := recordSynth(t, b)
+			var previous *deepgramWord
+			report := rescoreWith(t, r.dir, newFakeListen(t), func(w *deepgramWord) {
+				switch {
+				case w.Word == "w118":
+					previous, w.Word = w, "the"
+				case w.Word == "w119" && pad:
+					previous.End = w.End
+				}
+			})
+			if last := lastLine(report); !strings.HasPrefix(last, "FAIL: 1 of the measured words lie outside their windows") {
+				line := windowLine(t, r.dir, "w119")
+				t.Fatalf("w119's own audio past its window: %q (w119 %q %q), want FAIL", last, line.Outcome, line.UnknownReason)
+			}
+		})
+	}
+}
+
+// TestANeighbourEdgeAtSamplePrecision fails if the neighbour rule's bounds are compared as float
+// milliseconds: w118's end moved 20.001 ms early, not 20, leaves the same 20 ms of w118's audio
+// in w119's span, and must leave w119 just as unattributed. Sol's reproducer on PR #288, round 2:
+// w119 read covered.
+func TestANeighbourEdgeAtSamplePrecision(t *testing.T) {
+	r := recordSynth(t, paddedRun(1880))
+	var prevEnd float64
+	report := rescoreWith(t, r.dir, newFakeListen(t), func(w *deepgramWord) {
+		switch w.Word {
+		case "w118":
+			w.End -= 0.020001
+			prevEnd = w.End
+		case "w119":
+			w.Start, w.End = prevEnd, w.Start-0.01
+		}
+	})
+	if line := windowLine(t, r.dir, "w119"); line.Outcome != "unknown" || line.UnknownReason != unknownNeighbour || line.Covered != nil {
+		t.Fatalf("w119, whose span holds only w118's last frame: outcome %q (%q), covered %v; want unknown, %q, no coverage\n%s",
+			line.Outcome, line.UnknownReason, line.Covered != nil && *line.Covered, unknownNeighbour, report)
+	}
+}
+
+// TestANeighbourWordAfterASearchTimeoutKeepsItsQuestion fails if a word unattributed by the
+// neighbour rule, whose audio comes after a search timed out, is given to a later question and
+// not to the one whose search timed out. Sol's reproducer on PR #288, round 2: question 1.
+func TestANeighbourWordAfterASearchTimeoutKeepsItsQuestion(t *testing.T) {
+	start, end := int64(100), int64(200)
+	tr := &timelineTrace{
+		n: 100000,
+		questions: []timelineQuestion{
+			{name: "1-web.wav", kind: kindWeb, start: 0, searchTimeout: 1000, interrupt: -1},
+			{name: "2-list.wav", kind: kindList, start: 2000, searchTimeout: -1, interrupt: -1},
+		},
+		fragments: []gptlive.Fragment{{Text: " word", StartMS: &start, EndMS: &end, EventID: "event_0", N: 2500}},
+	}
+	said := []gptlive.Word{{Norm: "word", StartMS: start, EndMS: end, Timed: true, First: 0, Last: 0, Fragments: []int{0}}}
+	covering := func([]gptlive.Fragment, []gptlive.Word, int, gptlive.Anchored) (gptlive.Span, bool) {
+		return gptlive.Span{Start: 2500, End: 5000}, true
+	}
+	r := &timelineRuled{runOf: []int{-1}, reset: -1}
+	got := r.score(tr, said, []timelineWord{{said: 0, text: "word", audioStartMS: 125, audioEndMS: 145, neighbour: true}}, covering)
+	if got[0].question != 0 || got[0].unknown != unknownNeighbour {
+		t.Fatalf("a neighbour-only word after 1-web.wav's search timed out: question %d, unknown %q; want 0 (1-web.wav), %q", got[0].question, got[0].unknown, unknownNeighbour)
 	}
 }

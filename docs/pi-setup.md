@@ -1923,10 +1923,12 @@ provider with its key.
    faint tail and then exact zeros, 1.94 s and 1.44 s past the end of the audio Deepgram was
    given, and past their windows; less the zeros, each lies inside its window. A matched word
    with only silence inside its span is not measured, and the report's matching line counts it.
-   A word whose remaining audio lies within one frame of the span of the Deepgram word before or
-   after it holds only the edge of that neighbour's audio, where Deepgram's span missed the
-   word's own: it is unknown ("only a neighbouring word's audio"), has no window, is never
-   covered, and does not count toward its kind's 100 words. Each measured word belongs to the
+   A word that would be covered, but whose remaining audio lies within one frame of the span of
+   the Deepgram word before or after it (compared in samples), may hold only the edge of that
+   neighbour's audio, where Deepgram's span missed the word's own: it is unknown ("only a
+   neighbouring word's audio"), keeps its window but has no coverage, and does not count toward
+   its kind's 100 words. The rule never takes a word whose own audio lies outside its window:
+   that word FAILs, its neighbour's span over it or not. Each measured word belongs to the
    question whose answer holds its audio, but for a word whose audio comes after a search timed
    out in its session: it belongs to the question whose search timed out and is unknown ("after
    a search timed out"), since nothing tells a late search's answer from a later question's own.

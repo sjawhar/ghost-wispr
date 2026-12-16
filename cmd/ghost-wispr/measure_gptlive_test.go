@@ -2432,7 +2432,7 @@ func TestRunbookSaysHowToMeasureGPTLiveWordTiming(t *testing.T) {
 		"A measured word's audio is Deepgram's span for it less the silent frames at its ends, inside the speech Deepgram was given, never past Deepgram's span. A 20 ms frame is silent only when every sample in it is zero",
 		"so every frame that holds a nonzero sample stays in the word, loud or not",
 		"A matched word with only silence inside its span is not measured, and the report's matching line counts it",
-		"it is unknown (\"only a neighbouring word's audio\"), has no window, is never covered, and does not count toward its kind's 100 words",
+		"it is unknown (\"only a neighbouring word's audio\"), keeps its window but has no coverage, and does not count toward its kind's 100 words. The rule never takes a word whose own audio lies outside its window",
 		"comparing only words that occur once in each of its two transcriptions and whose loud frames the zeros do not split, in either transcription",
 		`Put each right after a ` + "`list`" + ` question, and ask for new, different items of its kind: "Wispr, name six more different fruits, none you named already."`,
 		"Make 195 distinct questions, as step 1 says: 50 `list`, 50 `explain`, 30 `web`, 40 `back`",
